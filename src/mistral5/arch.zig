@@ -195,7 +195,7 @@ pub fn init(_: std.Io, a: std.mem.Allocator, config: Config, weights: *trunk.Wei
     const m = try runtime.Model.init(a, &config, weights, s);
     if (m.stream) |engine| {
         const st = expertStream(&config);
-        engine.configureCacheBias(
+        _ = engine.configureCacheBias(
             config.effectiveExpertCacheBias(),
             if (st.cache_bias) config.expertCacheBiasSetting().presetName() else null,
             st.cache_bias_auto and config.expertCacheBiasAuto(),
@@ -209,9 +209,12 @@ pub fn init(_: std.Io, a: std.mem.Allocator, config: Config, weights: *trunk.Wei
 pub fn applyCacheBias(xfm: Model, bias: f32, label: ?[]const u8, auto: bool, has_disk_prefix: bool) bool {
     const m = runtime.of(xfm) catch return false;
     const engine = m.stream orelse return true;
-    if (has_disk_prefix and (engine.cache_bias > 0) != (bias > 0)) return false;
-    engine.configureCacheBias(bias, label, auto);
-    return true;
+    if (has_disk_prefix) {
+        const old_key = xfm.config.expertCacheBiasLayoutKey();
+        const new_key: f32 = if (!(bias > 0)) 0 else if (auto) -bias else bias;
+        if (@as(u32, @bitCast(old_key)) != @as(u32, @bitCast(new_key))) return false;
+    }
+    return engine.configureCacheBias(bias, label, auto);
 }
 
 pub fn deinit(xfm: Model) void {
@@ -377,6 +380,7 @@ pub const prefix_traits = traits.make(PrefixTypes, .{
     .restore_disk = prefix.restoreDisk,
     .restore_entry = prefix.restoreEntry,
     .request_capture_backoff = prefix.requestCaptureBackoff,
+    .disk_layout_key = prefix.diskLayoutKey,
 });
 pub const SpecTypes = traits.SpecTraits(drafter.Head, void);
 pub const spec_traits = traits.make(SpecTypes, .{

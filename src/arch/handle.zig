@@ -1009,7 +1009,8 @@ pub fn routerLogits(t: *Trunk, x: mlx.mlx_array, mw: *const trunk_mod.MoeMlpWeig
 /// Optional live cache-bias hot-update for archs whose stream engine does not live on `Trunk.expert_stream`.
 /// Returns null when the arch uses `Trunk.expert_stream`, true when updated, false when rejected (e.g. disk prefix lock).
 pub fn applyCacheBias(t: *Trunk, bias: f32, label: ?[]const u8, auto: bool, has_disk_prefix: bool) ?bool {
-    return switch (handleOf(t)) {
+    const tag = arch_config.tagOf(&t.config) orelse return null;
+    return switch (tag) {
         inline else => |g| if (comptime rt(g).apply_cache_bias) |f| f(t, bias, label, auto, has_disk_prefix) else null,
     };
 }

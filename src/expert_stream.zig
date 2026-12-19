@@ -279,7 +279,7 @@ pub const Engine = struct {
     cache_bias_label: ?[]const u8 = null,
     /// Optional per-layer override of `cache_bias` (from `bias_auto_ratios` scaled to `cache_bias`, or from
     /// `SUSHI_BIAS_PROFILE`); layers past the slice use `cache_bias`.
-    cache_bias_per_layer: ?[]const f32 = null,
+    cache_bias_per_layer: ?[]f32 = null,
     /// Model-intrinsic normalized router-gap ratios (`mean == 1.0`) loaded from disk or calibrated once.
     /// Switching between `low|medium|high|max` rescales `cache_bias_per_layer` from these without recalibrating.
     bias_auto_ratios: ?[]f32 = null,
@@ -1254,7 +1254,7 @@ pub const Engine = struct {
 /// Reads `SUSHI_BIAS_PROFILE`: a text file of f32 values (one per layer, whitespace/comma separated) used by
 /// `cachePenaltyHost` instead of `cache_bias` for the layers it covers. Accepts any finite `(0, 10.0]`.
 /// Null when unset, unreadable, or empty.
-fn biasProfileFromEnv(allocator: std.mem.Allocator) ?[]const f32 {
+fn biasProfileFromEnv(allocator: std.mem.Allocator) ?[]f32 {
     const env = std.c.getenv("SUSHI_BIAS_PROFILE") orelse return null;
     const path = std.mem.span(env);
     const f = std.c.fopen(env, "r") orelse return null;

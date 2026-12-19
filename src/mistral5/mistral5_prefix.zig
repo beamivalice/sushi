@@ -860,3 +860,11 @@ test "mistral5 prefix: setDiskGrownSpec enables RAM, RAM+SSD, and SSD-only round
         try t.expect(!hc.disk.?.entryPoisoned(hc.disk.?.entries.items[0].id));
     }
 }
+
+/// The SSD namespace of a Mistral 5 load: includes `-cbias<hex>` whenever cache bias is active
+/// (and `pick_tolerance == 0`, since pick tolerance suppresses cache bias on Mistral 5), so exact,
+/// raw scalar, and each auto-calibrated bracket stay strictly isolated.
+pub fn diskLayoutKey(allocator: std.mem.Allocator, config: *const @import("../model.zig").ModelConfig, _: []const u8, _: *trunk.Trunk) !?[]u8 {
+    if (@import("../expert_plan.zig").pick_tolerance > 0) return null;
+    return @import("../arch/prefix_controller.zig").cacheBiasDiskLayoutKey(allocator, config);
+}

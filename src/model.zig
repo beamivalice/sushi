@@ -1169,15 +1169,15 @@ pub const ModelConfig = struct {
     }
 
     /// The SSD prefix-cache layout discriminator for `--expert-cache-bias`: 0 where the layout does not bias picks
-    /// or bias is off, one ulp above the resolved preset scalar for auto-calibrated presets (`low|medium|high|max`)
-    /// so auto profiles never share prefix entries with a raw flat override at the exact same mean while keeping
-    /// every bracket distinct, otherwise the raw scalar penalty.
+    /// or bias is off, `-bias` (strictly negative, sign bit 1) for auto-calibrated presets (`low|medium|high|max`)
+    /// so auto profiles live in a namespace mathematically disjoint from every legal raw float in `[0, 2]`,
+    /// otherwise `+bias` (strictly positive) for explicit raw scalar overrides.
     pub fn expertCacheBiasLayoutKey(self: *const ModelConfig) f32 {
         const traits = @import("arch/config.zig").expertStream(self);
         if (!traits.cache_bias) return 0;
         const bias = self.expertCacheBias();
         if (!(bias > 0)) return 0;
-        if (traits.cache_bias_auto and self.expertCacheBiasAuto()) return std.math.nextAfter(f32, bias, std.math.inf(f32));
+        if (traits.cache_bias_auto and self.expertCacheBiasAuto()) return -bias;
         return bias;
     }
 

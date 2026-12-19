@@ -20,6 +20,9 @@ pub const min_ratio_mult: f32 = 0.25;
 pub const max_ratio_mult: f32 = 3.0;
 /// Validation bounds for normalized ratios stored in cache files (`version == 3`).
 pub const max_stored_ratio: f32 = 1000.0;
+/// Allowed mean tolerance for cached v3 normalized ratio profiles (accounts for 4-decimal JSON rounding).
+pub const min_mean_ratio: f64 = 0.95;
+pub const max_mean_ratio: f64 = 1.05;
 
 /// The sampler gates the host logits readback to one layer-forward in this many, so calibrating does not
 /// stall the decode pipeline on every layer of every token (the readback waits on the GPU mid-layer).
@@ -275,6 +278,7 @@ pub fn loadProfileFrom(allocator: std.mem.Allocator, path: [:0]const u8, layers:
     if (values != .array or values.array.items.len != layers) return null;
     const out = allocator.alloc(f32, layers) catch return null;
     var any_positive = false;
+    var sum: f64 = 0;
     for (out, values.array.items) |*o, v| {
         o.* = switch (v) {
             .float => |x| @floatCast(x),
@@ -289,8 +293,10 @@ pub fn loadProfileFrom(allocator: std.mem.Allocator, path: [:0]const u8, layers:
             return null;
         }
         if (o.* > 0.0) any_positive = true;
+        sum += o.*;
     }
-    if (!any_positive) {
+    const mean = sum / @as(f64, @floatFromInt(layers));
+    if (!any_positive or !std.math.isFinite(mean) or mean < min_mean_ratio or mean > max_mean_ratio) {
         allocator.free(out);
         return null;
     }
@@ -375,6 +381,17 @@ test "calibrator: v3 ratio profile round-trips and rejects legacy v2 cache files
     _ = std.c.fwrite(v2_json.ptr, 1, v2_json.len, f);
     _ = std.c.fclose(f);
     try std.testing.expect(loadProfileFrom(a, v2_path, 4, 384) == null);
+    // Tampered / unnormalized v3 cache files (mean far from 1.0) must be rejected and recalibrated.
+    for ([_][]const u8{
+        "{\"version\":3,\"layers\":4,\"experts\":384,\"values\":[1000,1000,1000,1000]}",
+        "{\"version\":3,\"layers\":4,\"experts\":384,\"values\":[0.5,0.5,0.5,0.5]}",
+        "{\"version\":3,\"layers\":4,\"experts\":384,\"values\":[0,0,0,0]}",
+    }) |bad_json| {
+        const bf = std.c.fopen(v2_path.ptr, "w") orelse return error.TestUnexpectedResult;
+        _ = std.c.fwrite(bad_json.ptr, 1, bad_json.len, bf);
+        _ = std.c.fclose(bf);
+        try std.testing.expect(loadProfileFrom(a, v2_path, 4, 384) == null);
+    }
 }
 
 test "calibrator: dense layers stay out and get ratio 1.0" {

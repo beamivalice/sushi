@@ -364,7 +364,7 @@ On arches with `ExpertStreamTraits.cache_bias_auto = true` (DeepSeek-V4.1 STQ, Q
 - Per model: model-settings.json `expert_cache_bias` (the web UI's "Expert cache bias" segmented control: `Off / Low / Medium / High / Max`, offered to any streaming
   pack whose `ExpertStreamTraits.cache_bias` is true; also accepts legacy `"auto"` as an alias for `"medium"` and raw `0..2` floats as flat scalar overrides); the flag outranks it. `ModelConfig.expertCacheBias` resolves presets per load via `arch/admission.cacheBiasScale` and
   the load hands the translated native penalty to its own engine (`Options.cache_bias`) and prefix namespace (`-cbias<hex>`), so a second resident model never reads
-  another's bias and each auto-calibrated preset keeps its own prefix layout key (one ulp above its resolved scalar mean).
+  another's bias and each auto-calibrated preset keeps its own negative-tagged prefix layout key (strictly disjoint from every raw float in `0..2`).
 - Output depends on cache state, so it is not reproducible across runs or prompt histories. `kld capture` refuses a
   non-zero tolerance: the teacher is exact routing. Numbers: [quality-kld](quality-kld.md#lossy-expert-pick).
 
