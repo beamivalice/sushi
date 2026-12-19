@@ -1,5 +1,6 @@
 //! Mistral 5 PAIR1 tuning. Checkpoint wide inputs and the Metal routed sum for block replay.
 const std = @import("std");
+const expectError = @import("test_expect.zig").expectError;
 const types = @import("tune_types.zig");
 const m5 = @import("tune_m5_ops.zig");
 const nax = @import("tune_m5_nax.zig");
@@ -2806,7 +2807,7 @@ test "tune_host: M5 GDP dense and sparse PAIR1 checkpointed KL" {
     defer cov.deinit(a);
     try testing.expectEqualSlices(u64, &.{ 0, 0, 0 }, cov.counts[0..3]);
     try testing.expectEqual(6, cov.counts[3] + cov.counts[4] + cov.counts[5]);
-    try testing.expectError(error.InvalidCoverage, ad.setCoverageWeights(&.{ 0, 0, 0, 1, std.math.nan(f32), 1 }));
+    try expectError(error.InvalidCoverage, ad.setCoverageWeights(&.{ 0, 0, 0, 1, std.math.nan(f32), 1 }));
     const keep = try optim.coverageWeights(a, cov.counts, cfg.min_expert_tokens, cfg.soft_coverage_tau);
     defer a.free(keep);
     try ad.setCoverageWeights(keep);
@@ -2883,9 +2884,9 @@ test "tune_host: M5 GDP dense and sparse PAIR1 checkpointed KL" {
     }
     try testing.expectEqual(2, folded);
     p[scalar.?].data[0] = std.math.nan(f32);
-    try testing.expectError(error.NonFiniteParameter, ad.buildStoredPatches(a, p));
+    try expectError(error.NonFiniteParameter, ad.buildStoredPatches(a, p));
     p[scalar.?].data[0] = -1;
-    try testing.expectError(error.FoldSignOrZeroCorrupt, ad.buildStoredPatches(a, p));
+    try expectError(error.FoldSignOrZeroCorrupt, ad.buildStoredPatches(a, p));
 }
 
 test "tune_host: M5 FAST6 gather reverses the global signed rotation" {
@@ -2907,7 +2908,7 @@ test "tune_host: M5 FAST6 gather reverses the global signed rotation" {
     try gather(ops, weights, &.{0}, &y);
     axpy(&y, &x, -1);
     try testing.expect(dot(&y, &y) < 0.001 * dot(&x, &x));
-    try testing.expectError(error.InvalidToken, gather(ops, weights, &.{1}, &y));
+    try expectError(error.InvalidToken, gather(ops, weights, &.{1}, &y));
 }
 
 test "tune_host: M5 Nano and Flash checkpoint geometry" {
@@ -2921,7 +2922,7 @@ test "tune_host: M5 Nano and Flash checkpoint geometry" {
         try testing.expectEqual(blocks, std.mem.countScalar(u8, pattern, 'M') + std.mem.countScalar(u8, pattern, '*'));
         try testing.expectEqual(latent, c.moe.expert_latent_dim);
         c.n_layers = blocks;
-        try testing.expectError(error.InvalidHybridPattern, c.check());
+        try expectError(error.InvalidHybridPattern, c.check());
     }
 }
 

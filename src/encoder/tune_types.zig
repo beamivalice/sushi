@@ -7,6 +7,7 @@
 //!   implementing `ArchAdapter`. Dropping an architecture requires only removing that
 //!   single file plus its registration line in `root.zig`, `tune_trainer.zig`, and `build.zig`.
 const std = @import("std");
+const expectError = @import("test_expect.zig").expectError;
 
 pub const ParamGroup = enum(u8) {
     experts,
@@ -354,6 +355,6 @@ test "tune_host: GroupMask parse and format round trip" {
     try testing.expectEqualStrings("ebnhgr", m.formatShort(&buf));
     try testing.expect(m.includes(.experts));
     try testing.expect(m.includes(.router));
-    try testing.expectError(error.InvalidGroupMask, GroupMask.parse(""));
-    try testing.expectError(error.InvalidGroupMask, GroupMask.parse("ebz"));
+    try expectError(error.InvalidGroupMask, GroupMask.parse(""));
+    try expectError(error.InvalidGroupMask, GroupMask.parse("ebz"));
 }

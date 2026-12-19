@@ -1,6 +1,7 @@
 //! APFS zero-byte `clonefile` + offset `pwrite` shard exporter and bit-exact pack verifier.
 //! Owned exclusively by Slice 1 (`tune-core-io-dp-optim`).
 const std = @import("std");
+const expectError = @import("test_expect.zig").expectError;
 const types = @import("tune_types.zig");
 
 pub const ExportSummary = struct {
@@ -327,15 +328,15 @@ test "tune_host: private clone patch, immutable source, code refusal and single-
     var patch = types.OwnedPatch{ .tensor_name = &name, .dtype = "F16", .shape = .{ 1, 0, 0, 0 }, .ndim = 1, .bytes = &bytes };
     for ([_][]const u8{ "e.trellis", "e.trellis_pm", "e.TreLLis_PM" }) |code| {
         patch.tensor_name = @constCast(code);
-        try t.expectError(error.CodePatchRefused, writeTunedPack(a, t.io, src, out, &.{patch}, "{}"));
+        try expectError(error.CodePatchRefused, writeTunedPack(a, t.io, src, out, &.{patch}, "{}"));
     }
     patch.tensor_name = &name;
     for (codes) |dt| {
         patch.dtype = dt;
-        try t.expectError(error.CodePatchRefused, writeTunedPack(a, t.io, src, out, &.{patch}, "{}"));
+        try expectError(error.CodePatchRefused, writeTunedPack(a, t.io, src, out, &.{patch}, "{}"));
     }
     patch.dtype = "F16";
-    try t.expectError(error.FileNotFound, tmp.dir.access(t.io, "src-out", .{}));
+    try expectError(error.FileNotFound, tmp.dir.access(t.io, "src-out", .{}));
     const original = try dir.openFile(t.io, file, .{});
     defer original.close(t.io);
     try original.setPermissions(t.io, .fromMode(0o444));
@@ -344,7 +345,7 @@ test "tune_host: private clone patch, immutable source, code refusal and single-
     try t.expectEqual(1, summary.cloned_shards);
     try t.expectEqual(1 + codes.len, summary.code_tensors_verified);
     try t.expectEqual(0o444, (try original.stat(t.io)).permissions.toMode() & 0o777);
-    for (codes) |dt| try t.expectError(error.CodePatchRefused, verifyTunedPack(a, t.io, src, out, &.{ "scale", dt }));
+    for (codes) |dt| try expectError(error.CodePatchRefused, verifyTunedPack(a, t.io, src, out, &.{ "scale", dt }));
     const before = try dir.readFileAlloc(t.io, file, a, .limited(4096));
     defer a.free(before);
     try t.expect(std.mem.endsWith(u8, before, "12345678ab"));
@@ -354,12 +355,12 @@ test "tune_host: private clone patch, immutable source, code refusal and single-
     const provenance = try tmp.dir.readFileAlloc(t.io, "src-out/tune-manifest.json", a, .limited(4096));
     defer a.free(provenance);
     try t.expectEqualStrings("{}", provenance);
-    try t.expectError(error.MissingTensor, verifyTunedPack(a, t.io, src, out, &.{ "scale", "missing" }));
+    try expectError(error.MissingTensor, verifyTunedPack(a, t.io, src, out, &.{ "scale", "missing" }));
     const check = try verifyTunedPack(a, t.io, src, out, &.{"scale"});
     try t.expectEqual(2 + codes.len, check.tensors_checked);
     after[after.len - 10] ^= 1;
     try tmp.dir.writeFile(t.io, .{ .sub_path = "src-out/" ++ file, .data = after });
-    try t.expectError(error.TensorMismatch, verifyTunedPack(a, t.io, src, out, &.{"scale"}));
+    try expectError(error.TensorMismatch, verifyTunedPack(a, t.io, src, out, &.{"scale"}));
 }
 
 test "tune_host: reject aliased output before creating any source subdirectory" {
@@ -374,11 +375,11 @@ test "tune_host: reject aliased output before creating any source subdirectory" 
     const root = try tmp.dir.realPathFileAlloc(t.io, ".", a);
     const src = try std.fs.path.join(a, &.{ root, "src" });
     const out = try std.fs.path.join(a, &.{ root, "alias/new/sub" });
-    try t.expectError(error.OverlappingPacks, writeTunedPack(a, t.io, src, out, &.{}, "{}"));
+    try expectError(error.OverlappingPacks, writeTunedPack(a, t.io, src, out, &.{}, "{}"));
     const indirect = try std.fs.path.join(a, &.{ root, "absent/../alias/new/sub" });
-    try t.expectError(error.OverlappingPacks, writeTunedPack(a, t.io, src, indirect, &.{}, "{}"));
-    try t.expectError(error.FileNotFound, tmp.dir.access(t.io, "src/new", .{}));
-    try t.expectError(error.OverlappingPacks, writeTunedPack(a, t.io, src, root, &.{}, "{}"));
+    try expectError(error.OverlappingPacks, writeTunedPack(a, t.io, src, indirect, &.{}, "{}"));
+    try expectError(error.FileNotFound, tmp.dir.access(t.io, "src/new", .{}));
+    try expectError(error.OverlappingPacks, writeTunedPack(a, t.io, src, root, &.{}, "{}"));
     try t.expect(inside("/", src));
 }
 
@@ -412,11 +413,11 @@ test "tune_host: Mistral 5 consolidated export freezes PAIR1 and FAST6-G1" {
     var frozen = patches[0];
     frozen.tensor_name = @constCast("q.weight");
     frozen.dtype = "I32";
-    try t.expectError(error.CodePatchRefused, writeTunedPack(a, t.io, src, out, &.{frozen}, "{}"));
+    try expectError(error.CodePatchRefused, writeTunedPack(a, t.io, src, out, &.{frozen}, "{}"));
     const summary = try writeTunedPack(a, t.io, src, out, &patches, "{}");
     try t.expectEqual(1, summary.cloned_shards);
     try t.expectEqual(2, summary.code_tensors_verified);
-    try t.expectError(error.CodePatchRefused, verifyTunedPack(a, t.io, src, out, &.{"q.weight"}));
+    try expectError(error.CodePatchRefused, verifyTunedPack(a, t.io, src, out, &.{"q.weight"}));
     const data = try tmp.dir.readFileAlloc(t.io, "src-out/" ++ file, a, .limited(4096));
     defer a.free(data);
     const first = data.len - 4 - bytes.len * names.len - 8;
@@ -425,7 +426,7 @@ test "tune_host: Mistral 5 consolidated export freezes PAIR1 and FAST6-G1" {
     for ([_]usize{ first, data.len - 4 }) |i| {
         data[i] ^= 1;
         try tmp.dir.writeFile(t.io, .{ .sub_path = "src-out/" ++ file, .data = data });
-        try t.expectError(error.TensorMismatch, verifyTunedPack(a, t.io, src, out, &names));
+        try expectError(error.TensorMismatch, verifyTunedPack(a, t.io, src, out, &names));
         data[i] ^= 1;
     }
 }

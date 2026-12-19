@@ -1,6 +1,7 @@
 //! Multi-group Adam/AdamW, LR schedules, Bayes soft coverage, and checkpoint state I/O.
 //! Owned exclusively by Slice 1 (`tune-core-io-dp-optim`).
 const std = @import("std");
+const expectError = @import("test_expect.zig").expectError;
 const pack = @import("pack.zig");
 const shard_mod = @import("shard.zig");
 const types = @import("tune_types.zig");
@@ -625,7 +626,7 @@ test "tune_host: AdamW group rates, noncontiguous unit rollback and safetensors 
     try t.expectApproxEqAbs(@as(f32, 0.673772), vals[0], 1e-5);
     const current = vals;
     specs[2].key = "missing";
-    try t.expectError(error.InvalidState, opt.loadState(t.io, path, &params));
+    try expectError(error.InvalidState, opt.loadState(t.io, path, &params));
     try t.expectEqualSlices(f32, &current, &vals);
     specs[2].key = "y";
     const meta = try opt.loadState(t.io, path, &params);

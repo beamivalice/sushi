@@ -3207,10 +3207,10 @@ test "tune_cli: modes, help and Metal boot" {
     const write = [_][]const u8{ "tune", "--mode", "write", "--pack", "p", "--work", "w", "--out", "o" };
     try t.expect(skipsMetalBoot(&write));
     try t.expectEqual(.write, (try expectParse(&write)).tune.mode);
-    try t.expectError(error.MissingOut, expectParse(write[0..7]));
-    try t.expectError(error.MissingFlagValue, expectParse(tune_base[0..8]));
-    try t.expectError(error.MissingTuneWork, expectParse(tune_base[0..7]));
-    try t.expectError(error.UnknownFlag, expectParse(&(tune_base ++ .{"--bogus"})));
+    try expectError(error.MissingOut, expectParse(write[0..7]));
+    try expectError(error.MissingFlagValue, expectParse(tune_base[0..8]));
+    try expectError(error.MissingTuneWork, expectParse(tune_base[0..7]));
+    try expectError(error.UnknownFlag, expectParse(&(tune_base ++ .{"--bogus"})));
 }
 
 test "tune_cli: all training and distributed options" {
@@ -3276,7 +3276,7 @@ test "tune_cli: refuse invalid policy and rank before boot" {
         .{ "--dp-timeout", "9000000000001" }, .{ "--resident-codes-gb", "17179869184" }, .{ "--min-free-gb", "inf" },   .{ "--resident-codes-gb", "-1" },
     }) |pair| {
         var diag = Diag{};
-        try std.testing.expectError(error.BadFlagValue, parseArgs(&(tune_base ++ pair), &diag));
+        try expectError(error.BadFlagValue, parseArgs(&(tune_base ++ pair), &diag));
         try std.testing.expectEqual(.tune, diag.subcommand);
     }
 }
@@ -3288,9 +3288,9 @@ test "tune_cli: CPU-only Mistral 5 token backfill requires all paths" {
     try std.testing.expectEqualStrings("m", opts.model);
     try std.testing.expectEqualStrings("p", opts.prompts);
     try std.testing.expectEqualStrings("c", opts.capture);
-    try std.testing.expectError(error.MissingM5Prompts, parseArgs(args[0..3], null));
-    try std.testing.expectError(error.MissingM5Capture, parseArgs(args[0..5], null));
-    try std.testing.expectError(error.UnknownFlag, parseArgs(&(args ++ .{ "--workers", "1" }), null));
+    try expectError(error.MissingM5Prompts, parseArgs(args[0..3], null));
+    try expectError(error.MissingM5Capture, parseArgs(args[0..5], null));
+    try expectError(error.UnknownFlag, parseArgs(&(args ++ .{ "--workers", "1" }), null));
 }
 
 test "tune_cli: Mistral 5 calibration layout and prompt windows" {

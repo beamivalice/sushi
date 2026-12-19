@@ -1,6 +1,7 @@
 //! `head_capture` plan reader, train/val split, deterministic same-length batching.
 //! Owned exclusively by Slice 1 (`tune-core-io-dp-optim`).
 const std = @import("std");
+const expectError = @import("test_expect.zig").expectError;
 const pack = @import("pack.zig");
 const types = @import("tune_types.zig");
 
@@ -333,7 +334,7 @@ test "tune_host: plan committed digest, held-out tail, seeded length buckets and
     defer a.free(s.val);
     try t.expectEqualSlices(usize, &.{ 0, 1 }, s.train);
     try t.expectEqualSlices(usize, &.{2}, s.val);
-    try t.expectError(error.InvalidSplit, p.split(a, 0));
+    try expectError(error.InvalidSplit, p.split(a, 0));
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
     const b = try p.batches(arena.allocator(), &.{ 0, 1, 2 }, 4, 42);
@@ -348,19 +349,19 @@ test "tune_host: plan committed digest, held-out tail, seeded length buckets and
     defer batch.deinit(a);
     try t.expectEqualSlices(u32, &.{ 4, 5, 1, 2 }, batch.view.tokens);
     try t.expectEqualSlices(u16, &.{ 7, 8, 9, 10, 1, 2, 3, 4 }, batch.view.teacher_top_bf16);
-    try t.expectError(error.InvalidBatch, p.loadBatch(a, &.{ 0, 1 }));
+    try expectError(error.InvalidBatch, p.loadBatch(a, &.{ 0, 1 }));
     const extra = try tmp.dir.openFile(t.io, "calib/head-in.bf16", .{ .mode = .read_write });
     defer extra.close(t.io);
     try extra.writePositionalAll(t.io, "tail", 20);
     var committed = try Plan.openWithDim(a, t.io, path, 2);
     defer committed.deinit();
     try t.expectEqual(2, committed.hidden_dim);
-    try t.expectError(error.InvalidLayout, Plan.openWithDim(a, t.io, path, 3));
+    try expectError(error.InvalidLayout, Plan.openWithDim(a, t.io, path, 3));
     try tmp.dir.writeFile(t.io, .{ .sub_path = "calib/layout.json", .data = "{\"hidden\":3}" });
-    try t.expectError(error.InvalidLayout, Plan.open(a, t.io, path));
+    try expectError(error.InvalidLayout, Plan.open(a, t.io, path));
     for ([_][]const u8{ "[]", "{\"id\":\"a\",\"tokens\":\"2\",\"token_offset\":0}", "{\"id\":\"a\",\"tokens\":2,\"token_offset\":false}", "{\"id\":0,\"tokens\":2,\"token_offset\":0}", "{\"id\":\"a\",\"tokens\":2,\"token_offset\":1}" }) |bad| {
         try tmp.dir.writeFile(t.io, .{ .sub_path = "windows.jsonl", .data = bad });
-        try t.expectError(error.InvalidWindow, Plan.open(a, t.io, path));
+        try expectError(error.InvalidWindow, Plan.open(a, t.io, path));
     }
 }
 
@@ -389,7 +390,7 @@ test "tune_host: Mistral 5 calibration windows and dim ignore uncommitted rows" 
         defer batch.deinit(a);
         try t.expectEqualSlices(u32, &.{2}, batch.view.tokens);
         try t.expectEqualSlices(u16, &.{ 3, 4 }, batch.view.teacher_top_bf16);
-        try t.expectError(error.TuneHiddenDimMismatch, Plan.openWithDim(a, t.io, path, 3));
+        try expectError(error.TuneHiddenDimMismatch, Plan.openWithDim(a, t.io, path, 3));
     }
 }
 

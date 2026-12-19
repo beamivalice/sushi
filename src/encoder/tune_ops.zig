@@ -1,6 +1,7 @@
 //! Model-independent tune primitives. Null context selects the host reference.
 //! Each Metal call is synchronous. Intermediate STQ activations stay on device.
 const std = @import("std");
+const expectError = @import("test_expect.zig").expectError;
 const metal_ctx = @import("metal_ctx.zig");
 const metal_common = @import("tune_metal_common.zig");
 const metal = metal_ctx.metal;
@@ -5909,10 +5910,10 @@ const shader: [:0]const u8 = metal_common.common_msl_prelude ++
 
 test "tune_host: fold guards the stored half, including overflow and original zeros" {
     try Ops.checkFold(&.{ -1, 0, 1 }, &.{ -0x1p-24, -0.0, 65504 });
-    try std.testing.expectError(error.FoldNonFinite, Ops.checkFold(&.{1}, &.{65520}));
-    try std.testing.expectError(error.FoldSignOrZeroCorrupt, Ops.checkFold(&.{1}, &.{0x1p-25}));
-    try std.testing.expectError(error.FoldSignOrZeroCorrupt, Ops.checkFold(&.{0}, &.{1}));
-    try std.testing.expectError(error.FoldSignOrZeroCorrupt, Ops.checkFold(&.{1}, &.{-1}));
+    try expectError(error.FoldNonFinite, Ops.checkFold(&.{1}, &.{65520}));
+    try expectError(error.FoldSignOrZeroCorrupt, Ops.checkFold(&.{1}, &.{0x1p-25}));
+    try expectError(error.FoldSignOrZeroCorrupt, Ops.checkFold(&.{0}, &.{1}));
+    try expectError(error.FoldSignOrZeroCorrupt, Ops.checkFold(&.{1}, &.{-1}));
 }
 
 const testing = std.testing;
@@ -6147,7 +6148,7 @@ fn decodeCases(ops: *Ops) !void {
     };
     var cpu = try Ops.init(testing.allocator, null);
     defer cpu.deinit();
-    try testing.expectError(error.InvalidRate, ops.decodePair1Inner(&.{}, &.{}, .{ .experts = 0, .it = 1, .ot = 2, .n = 32, .window = .w18 }));
+    try expectError(error.InvalidRate, ops.decodePair1Inner(&.{}, &.{}, .{ .experts = 0, .it = 1, .ot = 2, .n = 32, .window = .w18 }));
     var expected: [16 * 256]f16 = undefined;
     var actual: [16 * 256]f16 = undefined;
     for ([_]fmt.Window{ .w16, .w18, .w15, .w16 }, 0..) |window, j| {
@@ -6284,8 +6285,8 @@ test "tune_host: KL rejects nonfinite scaling before touching logits" {
     defer ops.deinit();
     var s = [_]f32{1};
     for ([_]f32{ std.math.nan(f32), std.math.inf(f32), -std.math.inf(f32) }) |bad| {
-        try testing.expectError(error.ShapeMismatch, ops.klTopKLossAndDLogits(&s, &.{0}, null, 1, 1, 1, 1, bad));
-        try testing.expectError(error.ShapeMismatch, ops.klTopKLossAndDLogits(&s, &.{0}, null, 1, 1, 1, bad, 1));
+        try expectError(error.ShapeMismatch, ops.klTopKLossAndDLogits(&s, &.{0}, null, 1, 1, 1, 1, bad));
+        try expectError(error.ShapeMismatch, ops.klTopKLossAndDLogits(&s, &.{0}, null, 1, 1, 1, bad, 1));
     }
     try testing.expectEqual(@as(f32, 1), s[0]);
 }
@@ -6426,7 +6427,7 @@ test "tune_host: sparseMqaAttnFwd/Bwd finite differences across batches" {
         }
         if (sparse) {
             sel[0] = 2;
-            try testing.expectError(error.IndexShapeMismatch, cpu.sparseMqaAttnFwd(a, &y, &lse));
+            try expectError(error.IndexShapeMismatch, cpu.sparseMqaAttnFwd(a, &y, &lse));
         }
     }
 }

@@ -1347,7 +1347,7 @@ test "tune_host: Mistral 5 native source detection respects HF precedence" {
     try tmp.dir.writeFile(t.io, .{ .sub_path = "params.json", .data =
         \\{"n_layers":2}
     });
-    try t.expectError(error.UnknownSourceFormat, identifySourceDir(t.allocator, t.io, tmp.dir));
+    try expectError(error.UnknownSourceFormat, identifySourceDir(t.allocator, t.io, tmp.dir));
     try tmp.dir.writeFile(t.io, .{ .sub_path = "params.json", .data =
         \\{"hybrid_layer_pattern":"AA","n_layers":2}
     });

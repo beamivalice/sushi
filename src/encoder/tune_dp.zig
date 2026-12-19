@@ -1,6 +1,7 @@
 //! Full-duplex TB5 TCP Data-Parallel communicator (`SDP2` wire-compatible with `dp_tcp.py`).
 //! Owned exclusively by Slice 1 (`tune-core-io-dp-optim`).
 const std = @import("std");
+const expectError = @import("test_expect.zig").expectError;
 const c = std.c;
 const chunk = 16 << 20;
 const Sha = std.crypto.hash.sha2.Sha256;
@@ -388,7 +389,7 @@ test "tune_host: single rank skips transport and rejects invalid timeouts" {
     defer dp.deinit();
     try dp.barrier();
     try dp.allSumF32Slices(&.{}, &.{});
-    try t.expectError(error.InvalidDpArgs, DpGroup.init(t.allocator, 1, 0, "", 0));
+    try expectError(error.InvalidDpArgs, DpGroup.init(t.allocator, 1, 0, "", 0));
 }
 
 const TestRank = struct {
@@ -409,7 +410,7 @@ const TestRank = struct {
         const t = std.testing;
         try group.barrier();
         try group.checkEqualBytes("payload");
-        try t.expectError(error.ValueMismatch, group.checkEqualBytes(if (group.rank == 0) "a" else "b"));
+        try expectError(error.ValueMismatch, group.checkEqualBytes(if (group.rank == 0) "a" else "b"));
         var f = [_]f32{ @floatFromInt(group.rank), -1 };
         try group.broadcastF32Slices(&.{&f});
         try t.expectEqualSlices(f32, &.{ 0, -1 }, &f);
@@ -428,7 +429,7 @@ const TestRank = struct {
         try t.expectEqual(@as(f32, @floatFromInt(n)), data[0]);
         try t.expectEqual(data[0], data[data.len - 1]);
         try t.expectEqual(-@as(f32, @floatFromInt(group.world)), f[1]);
-        try t.expectError(error.FrameMismatch, group.allSumF32Slices(&.{if (group.rank == 1) "wrong" else "ok"}, &.{&f}));
+        try expectError(error.FrameMismatch, group.allSumF32Slices(&.{if (group.rank == 1) "wrong" else "ok"}, &.{&f}));
     }
 };
 
@@ -488,8 +489,8 @@ test "tune_host: interrupted duplex closes the group and joins its sender" {
     const data = try t.allocator.alloc(f32, 262144);
     defer t.allocator.free(data);
     @memset(data, 1);
-    try t.expectError(error.ReceiveFailed, group.allSumF32Slices(&.{"grad"}, &.{data}));
-    try t.expectError(error.GroupClosed, group.barrier());
+    try expectError(error.ReceiveFailed, group.allSumF32Slices(&.{"grad"}, &.{data}));
+    try expectError(error.GroupClosed, group.barrier());
 }
 
 test "tune_host: interrupted accept rechecks readiness at the original deadline" {

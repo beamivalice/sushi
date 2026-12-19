@@ -1,6 +1,7 @@
 //! Model-agnostic `bento tune` training loop, arch registry, and sub-modes (`run`/`preflight`/`probe`/`write`).
 //! Owned exclusively by Slice 4 (`tune-driver-cli`).
 const std = @import("std");
+const expectError = @import("test_expect.zig").expectError;
 const types = @import("tune_types.zig");
 const source = @import("source.zig");
 
@@ -1225,14 +1226,14 @@ test "tune_host: PAUSE stops after a step and guards work identity" {
     try tmp.dir.writeFile(t.io, .{ .sub_path = "PAUSE", .data = "" });
     var s = SyntheticArch{};
     var cfg = types.TuneConfig{ .work_dir = path, .lr = 0.25, .lr_schedule = .constant, .val_windows = 1, .batch_tokens = 1, .min_free_gb = 0 };
-    try t.expectError(error.TunePaused, s.drive(&cfg));
+    try expectError(error.TunePaused, s.drive(&cfg));
     try t.expectEqual(@as(usize, 1), s.steps);
     try tmp.dir.deleteFile(t.io, "PAUSE");
     cfg.seed = 1;
-    try t.expectError(error.TuneWorkMismatch, s.drive(&cfg));
+    try expectError(error.TuneWorkMismatch, s.drive(&cfg));
     cfg.seed = 0;
     try tmp.dir.rename("state.safetensors", tmp.dir, "aside", t.io);
-    try t.expectError(error.InvalidTuneCheckpoint, s.drive(&cfg));
+    try expectError(error.InvalidTuneCheckpoint, s.drive(&cfg));
     try tmp.dir.rename("aside", tmp.dir, "state.safetensors", t.io);
     try tmp.dir.writeFile(t.io, .{ .sub_path = "progress.json", .data = "{}" });
     try s.drive(&cfg);
@@ -1258,7 +1259,7 @@ test "tune_host: PAUSE stops after a step and guards work identity" {
     defer builder.deinit();
     try stale.flush(t.io, work.best, &builder, &digest(raw));
     cfg.out_dir = try std.fmt.allocPrint(tmp_a, "{s}-out", .{path});
-    try t.expectError(error.InvalidTuneCheckpoint, s.drive(&cfg));
+    try expectError(error.InvalidTuneCheckpoint, s.drive(&cfg));
 }
 
 test "tune_host: preflight, gradient ladder and invalid probe index" {
@@ -1266,7 +1267,7 @@ test "tune_host: preflight, gradient ladder and invalid probe index" {
     var s = SyntheticArch{};
     try s.drive(&.{ .mode = .preflight });
     try t.expectEqual(@as(usize, 0), s.steps);
-    try t.expectError(error.InvalidProbeWindow, s.drive(&.{ .mode = .probe, .probe_window = 5 }));
+    try expectError(error.InvalidProbeWindow, s.drive(&.{ .mode = .probe, .probe_window = 5 }));
     try s.drive(&.{ .mode = .probe, .probe_window = 3 });
     try t.expectEqualSlices(f32, &.{ 65536, 4096, 256, 16, 1 }, s.targets[0..s.steps]);
 }
@@ -1278,7 +1279,7 @@ test "tune_host: unsupported source refused before opening plan" {
     const path = try tmp.dir.realPathFileAlloc(t.io, ".", t.allocator);
     defer t.allocator.free(path);
     try tmp.dir.writeFile(t.io, .{ .sub_path = "config.json", .data = "{\"model_type\":\"unknown\"}" });
-    try t.expectError(error.UnsupportedTuneArchitecture, run(t.allocator, t.io, &.{ .source_dir = path }));
+    try expectError(error.UnsupportedTuneArchitecture, run(t.allocator, t.io, &.{ .source_dir = path }));
 }
 
 test "tune_host: no improvement keeps final automatic and best-scored explicit" {
@@ -1286,9 +1287,9 @@ test "tune_host: no improvement keeps final automatic and best-scored explicit" 
     defer arena.deinit();
     const w = try Work.init(arena.allocator(), "work");
     var p = Progress{ .target = 32, .best = 1 };
-    try std.testing.expectError(error.NoScoredCheckpoint, selected(w, p, .best_scored));
+    try expectError(error.NoScoredCheckpoint, selected(w, p, .best_scored));
     p.scored = 2;
-    try std.testing.expectError(error.NoImprovedCheckpoint, selected(w, p, .best));
+    try expectError(error.NoImprovedCheckpoint, selected(w, p, .best));
     try std.testing.expectEqualStrings(w.scored, try selected(w, p, .best_scored));
     try std.testing.expectEqualStrings(w.final, try selected(w, p, .auto));
 }
@@ -1329,8 +1330,8 @@ test "tune_host: work cannot nest under an input alias or contain output" {
     inline for (.{ "source_dir", "plan_dir", "pack_dir", "out_dir" }) |field| {
         var cfg = Config{ .work_dir = work, .val_windows = 1, .min_free_gb = 0 };
         @field(cfg, field) = if (std.mem.eql(u8, field, "out_dir")) try std.fs.path.join(a, &.{ root, "work/out" }) else root;
-        try t.expectError(error.OverlappingPacks, s.drive(&cfg));
-        try t.expectError(error.FileNotFound, tmp.dir.access(t.io, "work", .{}));
+        try expectError(error.OverlappingPacks, s.drive(&cfg));
+        try expectError(error.FileNotFound, tmp.dir.access(t.io, "work", .{}));
     }
 }
 

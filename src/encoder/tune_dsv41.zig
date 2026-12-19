@@ -4,6 +4,7 @@
 //! To drop DSv4.1 from `bento tune`, delete this file and remove its registration line
 //! in `root.zig`, `tune_trainer.zig`, and `build.zig`.
 const std = @import("std");
+const expectError = @import("test_expect.zig").expectError;
 const types = @import("tune_types.zig");
 
 const host = @import("mlx_host");
@@ -3025,9 +3026,9 @@ test "tune_host: DSv4.1 checkpointed KL, routing, finite differences and stored 
 
     for (adapter.paramSpecs(), params) |spec, param| if (spec.group == .group_scales) {
         param.data[0] = 0;
-        try testing.expectError(error.FoldSignOrZeroCorrupt, adapter.buildStoredPatches(a, params));
+        try expectError(error.FoldSignOrZeroCorrupt, adapter.buildStoredPatches(a, params));
         param.data[0] = std.math.nan(f32);
-        try testing.expectError(error.NonFiniteParameter, adapter.buildStoredPatches(a, params));
+        try expectError(error.NonFiniteParameter, adapter.buildStoredPatches(a, params));
         break;
     };
 }
