@@ -1948,7 +1948,7 @@ fn engramGateApply(sc: *Scope, ctx: MoeCtx, e: *const EngramLayer, x: A, kv: A) 
         const kv_dt = mlx.mlx_array_dtype(kv);
         const abl_kernel_ok = ctx.fusedOn(sc) and a.direction.len == ctx.cfg.dim and (x_dt == .bfloat16 or x_dt == .float32) and (kv_dt == .bfloat16 or kv_dt == .float32) and (!mlx.engine.isStream(sc.s) or engramAblMetallibReady(x_dt, kv_dt));
         if (abl_kernel_ok) {
-            const dir = try sc.floats(a.direction, &.{@intCast(a.direction.len)});
+            const dir = try @import("dsv41_projection.zig").directionArray(sc, a);
             return kernels.engramGateAbl(sc, x, kv, e.qk, ctx.cfg.eps, dir, a.strength);
         }
         var sub = sc.child();

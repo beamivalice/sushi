@@ -7818,6 +7818,95 @@ pub const ENGRAM_ABL_SOURCE =
 var engram_def = Def{ .name = "dsv41_engram", .ins = &.{ "x", "kv", "qk", "cst" }, .outs = &.{"out"}, .source = ENGRAM_SOURCE, .header = VEC_LOAD_HEADER };
 var engram_abl_def = Def{ .name = "dsv41_engram_abl", .ins = &.{ "x", "kv", "qk", "cst", "dir" }, .outs = &.{"out"}, .source = ENGRAM_ABL_SOURCE, .header = VEC_LOAD_HEADER };
 
+/// Fused directional ablation projection: `out = OT(float(x) - (dot(float(x), dir) * strength) * dir)`,
+/// one threadgroup per row with register-cached vec4 loads for `D <= TG * 32` (`D = 5120`, `TG = 256` -> 5 vec4s/thread).
+/// `cst = {strength}`. Eliminates the 6-op f32 MLX chain and intermediate allocations at every residual write.
+pub const ABL_PROJ_SOURCE =
+    \\#pragma clang fp contract(off)
+    \\const uint t = thread_position_in_threadgroup.x, lane = thread_index_in_simdgroup, sg = simdgroup_index_in_threadgroup;
+    \\const int TG = threads_per_threadgroup.x, row = threadgroup_position_in_grid.y;
+    \\const int D = dir_shape[0];
+    \\const size_t base = size_t(row) * size_t(D);
+    \\const int blocks = D / (TG * 4);
+    \\const int extra = D - blocks * TG * 4;
+    \\const int n_iters = blocks + (extra > 0 ? 1 : 0);
+    \\const bool cached = n_iters <= 8 && (D & 3) == 0;
+    \\float x_buf[8][4];
+    \\float d_buf[8][4];
+    \\float acc = 0.0f;
+    \\if (cached) {
+    \\  for (int b = 0; b < n_iters; ++b) {
+    \\    const int c0 = b * TG * 4 + int(t) * 4;
+    \\    const bool ok = b < blocks || (int(t) * 4 < extra);
+    \\    if (ok) {
+    \\      const metal::vec<OT, 4> xv = *(const device metal::vec<OT, 4>*)(x + base + c0);
+    \\      const float4 dv = *(const device float4*)(dir + c0);
+    \\      #pragma clang loop unroll(full)
+    \\      for (int i = 0; i < 4; ++i) {
+    \\        x_buf[b][i] = float(xv[i]);
+    \\        d_buf[b][i] = dv[i];
+    \\        acc += x_buf[b][i] * d_buf[b][i];
+    \\      }
+    \\    }
+    \\  }
+    \\} else {
+    \\  for (int c = int(t); c < D; c += TG) acc += float(x[base + c]) * dir[c];
+    \\}
+    \\acc = metal::simd_sum(acc);
+    \\threadgroup float part[32];
+    \\threadgroup float coeff_s;
+    \\if (TG > 32) {
+    \\  if (lane == 0) part[sg] = acc;
+    \\  threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+    \\  const bool own = int(t) < TG / 32;
+    \\  acc = metal::simd_sum(own ? part[t] : 0.0f);
+    \\}
+    \\if (t == 0) coeff_s = acc * cst[0];
+    \\threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+    \\const float coeff = coeff_s;
+    \\if (cached) {
+    \\  for (int b = 0; b < n_iters; ++b) {
+    \\    const int c0 = b * TG * 4 + int(t) * 4;
+    \\    const bool ok = b < blocks || (int(t) * 4 < extra);
+    \\    if (ok) {
+    \\      metal::vec<OT, 4> ov;
+    \\      #pragma clang loop unroll(full)
+    \\      for (int i = 0; i < 4; ++i) ov[i] = OT(x_buf[b][i] - coeff * d_buf[b][i]);
+    \\      *(device metal::vec<OT, 4>*)(out + base + c0) = ov;
+    \\    }
+    \\  }
+    \\} else {
+    \\  for (int c = int(t); c < D; c += TG) out[base + c] = OT(float(x[base + c]) - coeff * dir[c]);
+    \\}
+;
+
+var abl_proj_def = Def{ .name = "dsv41_abl_proj", .ins = &.{ "x", "dir", "cst" }, .outs = &.{"out"}, .source = ABL_PROJ_SOURCE };
+
+pub fn ablProjThreads(d: usize) usize {
+    const tg: usize = if (d <= 64) 32 else if (d <= 512) 64 else if (d <= 2048) 128 else 256;
+    const gen = device.current().generation;
+    return if (gen > 0 and gen <= 14) @min(tg, 256) else tg;
+}
+
+/// Fused directional ablation projection on `x` `[..., D]` with unit `dir` `[D]` (f32) and scalar `strength`.
+pub fn ablProject(sc: *Scope, x: A, dir: A, strength: f32) !A {
+    const sh = mlx.getShape(x);
+    const D = dim(dir, 0);
+    if (D == 0 or sh.len == 0 or dim(x, -1) != D) return error.Dsv41ProjectionShape;
+    var rows: usize = 1;
+    for (sh[0 .. sh.len - 1]) |v| {
+        if (v < 0) return error.Dsv41ProjectionShape;
+        rows = try std.math.mul(usize, rows, @intCast(v));
+    }
+    if (rows == 0) return sc.share(x);
+    const dt = mlx.mlx_array_dtype(x);
+    const tg = ablProjThreads(D);
+    const cst = try f32Const(sc, &.{strength});
+    var o: [1]A = undefined;
+    try launch(sc, &abl_proj_def, &.{ x, dir, cst }, &.{.{ .shape = sh, .dt = dt }}, .{ tg, rows, 1 }, .{ tg, 1, 1 }, &.{}, &.{.{ .name = "OT", .dt = dt }}, &o);
+    return o[0];
+}
+
 /// The Engram gate on the stream `x` `[L, hc, D]` from the `wkv` rows `kv` and `qk` `[hc, D]` (f32): the stream plus
 /// the gated shared value, in `x`'s dtype.
 pub fn engramGate(sc: *Scope, x: A, kv: A, qk: A, eps: f32) !A {

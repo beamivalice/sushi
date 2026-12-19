@@ -731,6 +731,7 @@ pub const Model = struct {
 
     pub fn deinit(self: *Model) void {
         moe_mod.drainQuietly(self.pipeCtx(), null);
+        projection.clearDirCache();
         if (self.adaptive_modes) |modes| modes.release(self);
         if (self.route_stats) |stats| {
             if (stats.visits != 0) stats.report();
@@ -1326,8 +1327,9 @@ pub fn blockWith(sc: *Scope, m: *const Model, st: *State, li: usize, x: A, in_ex
         defer asc.deinit();
         const actx = m.attnCtx();
         // The attention's rotation splits this stage's mixes beside itself, so the FFN stage reads the split.
+        // Under TP, decodeOut/dsparkAttention only split mixes and never fold hcExpand, so ride stays safe with ablation.
         var rode: ?qat_mod.Split = null;
-        const ride: ?RideSplit = if (!project and pa.mix.sp == null) .{ .z = pa.mix.z, .out = &rode, .x = x_attn, .expanded = &expanded } else null;
+        const ride: ?RideSplit = if ((!project or tp.on()) and pa.mix.sp == null) .{ .z = pa.mix.z, .out = &rode, .x = x_attn, .expanded = &expanded } else null;
         const o = if (ds) |d|
             try mla.dsparkAttention(&asc, actx, li, h, d, p0, ride)
         else if (segs.len > 0)

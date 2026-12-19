@@ -569,6 +569,44 @@ test "mixed joined ablation projects only the selected row and preserves comb tr
     var too_many: [@import("dsv41_store.zig").max_joined_slots + 1]proj.Span = @splat(.{ .active = null, .rows = 0 });
     proj.spans = &too_many;
     try expectError(error.Dsv41ProjectionShape, proj.write(&sc, emb, null));
+    proj.spans = saved;
+
+    // Fused dsv41_abl_proj kernel parity at release D=5120 (vec4 cached path) across f32/bf16/f16 + dir cache reuse + uniform spans.
+    defer proj.clearDirCache();
+    const D: usize = 5120;
+    const n_rows: usize = 4;
+    const dir_buf = try std.testing.allocator.alloc(f32, D);
+    defer std.testing.allocator.free(dir_buf);
+    var norm2: f64 = 0;
+    for (dir_buf, 0..) |*v, i| {
+        const x0: f32 = @as(f32, @floatFromInt(@as(i32, @intCast((i * 37) % 19)) - 9)) * 0.1;
+        v.* = x0;
+        norm2 += @as(f64, x0) * @as(f64, x0);
+    }
+    const inv_norm: f32 = @floatCast(1.0 / @sqrt(norm2));
+    for (dir_buf) |*v| v.* *= inv_norm;
+    const x_buf = try std.testing.allocator.alloc(f32, n_rows * D);
+    defer std.testing.allocator.free(x_buf);
+    for (x_buf, 0..) |*v, i| {
+        v.* = @as(f32, @floatFromInt(@as(i32, @intCast((i * 53) % 29)) - 14)) * 0.25;
+    }
+    const act5120: abl.Active = .{ .direction = dir_buf, .strength = 0.75, .hash = 0x12345678, .profile_idx = 0 };
+    for ([_]mlx_api.mlx_dtype{ .float32, .bfloat16, .float16 }) |dt| {
+        const x_f32 = try sc.floats(x_buf, &.{ @intCast(n_rows), @intCast(D) });
+        const x_dt = try sc.astype(x_f32, dt);
+        const x_host = try scopes.hostF32(try sc.astype(x_dt, .float32));
+        const want = try std.testing.allocator.dupe(f32, x_host);
+        defer std.testing.allocator.free(want);
+        for (0..n_rows) |r| abl.project(want[r * D ..][0..D], dir_buf, act5120.strength);
+        const got = try scopes.hostF32(try sc.astype(try proj.project(&sc, x_dt, act5120), .float32));
+        const tol: f32 = if (dt == .float32) 1e-4 else 5e-2;
+        for (want, got) |wv, gv| try std.testing.expectApproxEqAbs(wv, gv, tol);
+        // Second call hits dir_cache and uniform-spans fast path.
+        proj.spans = &.{ .{ .active = act5120, .rows = 2 }, .{ .active = act5120, .rows = 2 } };
+        const got2 = try scopes.hostF32(try sc.astype(try proj.write(&sc, x_dt, null), .float32));
+        proj.spans = saved;
+        for (want, got2) |wv, gv| try std.testing.expectApproxEqAbs(wv, gv, tol);
+    }
 }
 
 test "adaptive TP shards DSpark stages, STQ experts, and markov_head matching full-width bit-for-bit" {
