@@ -913,10 +913,15 @@ pub const G1_SG8X8_W6A16_SOURCE: [:0]const u8 =
     \\const device ushort* meta = (const device ushort*)(wp + K / 128 * 24);
     \\constexpr int splits = 12;
     \\const uint sub = (sg % 2) * 4 + col / 2;
-    \\auto next = fast6_g1_load16(wp + sg / 2 * 24, meta[sg / 2], sub);
+    \\threadgroup uint4 tg_book_u4[256];
+    \\const uint tid = sg * 32u + lane;
+    \\auto next = fast6_g1_load16(wp + (sg >> 1u) * 24u, meta[sg >> 1u], sub);
+    \\if (tid < 256u) tg_book_u4[tid] = ((const constant uint4*)FAST6_G1_BOOK_BF16)[tid];
+    \\threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\const threadgroup bfloat* tg_book = (const threadgroup bfloat*)tg_book_u4;
     \\simdgroup_float8x8 acc = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
     \\for (uint k = sg * 64; k < uint(K); k += splits * 64) {
-    \\  const int g = k / 128;
+    \\  const int g = int(k >> 7u);
     \\  const auto cur = next;
     \\  const int ahead = g + splits / 2;
     \\  if (k + splits * 64 < uint(K)) next = fast6_g1_load16(wp + ahead * 24, meta[ahead], sub);
@@ -926,7 +931,7 @@ pub const G1_SG8X8_W6A16_SOURCE: [:0]const u8 =
     \\  const uint4 a = *(const device uint4*)(xp + int64_t(min(int(col), M - 1)) * K);
     \\  const uint4 b = *(const device uint4*)(xp + int64_t(min(int(col + 1), M - 1)) * K);
     \\  bfloat4 q[4];
-    \\  fast6_g1_decode16(cur, FAST6_G1_BOOK_BF16, sub, q[0], q[1], q[2], q[3]);
+    \\  fast6_g1_decode16_tg(cur, tg_book, sub, q[0], q[1], q[2], q[3]);
     \\  #pragma clang loop unroll(full)
     \\  for (short i = 0; i < 8; i++) {
     \\    simdgroup_bfloat8x8 weights, acts;
@@ -1716,7 +1721,7 @@ pub const G1_GEMV_W6A16_SPLITK_SOURCE: [:0]const u8 =
     \\const device uint* w_row = (const device uint*)(w + int64_t(safe_n) * K_words);
     \\const device ushort* meta_ptr = (const device ushort*)(w_row + int64_t(G) * 24);
     \\float acc[BM_V] = {};
-    \\if constexpr (BM_V == 1) {
+    \\if constexpr (BM_V <= 3) {
     \\  const uint tid = sg * 32u + lane;
     \\  threadgroup uint4 tg_book_u4[256];
     \\  tg_book_u4[tid] = ((const constant uint4*)FAST6_G1_BOOK_F16)[tid];
@@ -1725,33 +1730,37 @@ pub const G1_GEMV_W6A16_SPLITK_SOURCE: [:0]const u8 =
     \\  if (row_base >= M) return;
     \\  const threadgroup half* tg_book = (const threadgroup half*)tg_book_u4;
     \\  const device T* xr = x + int64_t(row_base) * K;
+    \\  const bool x_aligned16 = (reinterpret_cast<size_t>(x) & 15u) == 0u;
     \\  int g = int(sg);
     \\  if (g < G) {
     \\    Fast6G1Block16 next = fast6_g1_load16(w_row + int64_t(g) * 24, meta_ptr[g], lk);
     \\    for (; g < G; g += 4) {
-    \\      const device T* xp = xr + g * 128 + lk * 16;
-    \\      constexpr bool use_h4 = metal::is_same_v<T, half> && !metal::is_same_v<Y, float>;
-    \\      half4 xh0, xh1, xh2, xh3;
-    \\      float4 xf0, xf1, xf2, xf3;
-    \\      if constexpr (use_h4) {
-    \\        const uint4 p0 = ((const device uint4*)xp)[0];
-    \\        const uint4 p1 = ((const device uint4*)xp)[1];
-    \\        xh0 = as_type<half4>(p0.xy);
-    \\        xh1 = as_type<half4>(p0.zw);
-    \\        xh2 = as_type<half4>(p1.xy);
-    \\        xh3 = as_type<half4>(p1.zw);
-    \\      } else if constexpr (sizeof(T) == 2) {
-    \\        const uint4 p0 = ((const device uint4*)xp)[0];
-    \\        const uint4 p1 = ((const device uint4*)xp)[1];
-    \\        xf0 = float4(as_type<vec<T, 4>>(p0.xy));
-    \\        xf1 = float4(as_type<vec<T, 4>>(p0.zw));
-    \\        xf2 = float4(as_type<vec<T, 4>>(p1.xy));
-    \\        xf3 = float4(as_type<vec<T, 4>>(p1.zw));
-    \\      } else {
-    \\        xf0 = ((const device float4*)xp)[0];
-    \\        xf1 = ((const device float4*)xp)[1];
-    \\        xf2 = ((const device float4*)xp)[2];
-    \\        xf3 = ((const device float4*)xp)[3];
+    \\      const int k_off = g * 128 + int(lk) * 16;
+    \\      float4 xf0[BM_V], xf1[BM_V], xf2[BM_V], xf3[BM_V];
+    \\      #pragma clang loop unroll(full)
+    \\      for (short r = 0; r < BM_V; r++) {
+    \\        const device T* xp = xr + int64_t(r) * K + k_off;
+    \\        if constexpr (sizeof(T) == 2) {
+    \\          if (x_aligned16) {
+    \\            const uint4 p0 = ((const device uint4*)xp)[0];
+    \\            const uint4 p1 = ((const device uint4*)xp)[1];
+    \\            xf0[r] = float4(as_type<vec<T, 4>>(p0.xy));
+    \\            xf1[r] = float4(as_type<vec<T, 4>>(p0.zw));
+    \\            xf2[r] = float4(as_type<vec<T, 4>>(p1.xy));
+    \\            xf3[r] = float4(as_type<vec<T, 4>>(p1.zw));
+    \\          } else {
+    \\            const device vec<T, 4>* xv = (const device vec<T, 4>*)xp;
+    \\            xf0[r] = float4(xv[0]);
+    \\            xf1[r] = float4(xv[1]);
+    \\            xf2[r] = float4(xv[2]);
+    \\            xf3[r] = float4(xv[3]);
+    \\          }
+    \\        } else {
+    \\          xf0[r] = ((const device float4*)xp)[0];
+    \\          xf1[r] = ((const device float4*)xp)[1];
+    \\          xf2[r] = ((const device float4*)xp)[2];
+    \\          xf3[r] = ((const device float4*)xp)[3];
+    \\        }
     \\      }
     \\      const Fast6G1Block16 cur = next;
     \\      if (g + 4 < G) {
@@ -1759,12 +1768,10 @@ pub const G1_GEMV_W6A16_SPLITK_SOURCE: [:0]const u8 =
     \\      }
     \\      half4 q0, q1, q2, q3;
     \\      fast6_g1_decode16_tg(cur, tg_book, lk, q0, q1, q2, q3);
-    \\      if constexpr (use_h4) {
-    \\        acc[0] += (float(dot(xh0, q0)) + float(dot(xh1, q1))) +
-    \\                  (float(dot(xh2, q2)) + float(dot(xh3, q3)));
-    \\      } else {
-    \\        acc[0] += (dot(xf0, float4(q0)) + dot(xf1, float4(q1))) +
-    \\                  (dot(xf2, float4(q2)) + dot(xf3, float4(q3)));
+    \\      #pragma clang loop unroll(full)
+    \\      for (short r = 0; r < BM_V; r++) {
+    \\        acc[r] += (dot(xf0[r], float4(q0)) + dot(xf1[r], float4(q1))) +
+    \\                  (dot(xf2[r], float4(q2)) + dot(xf3[r], float4(q3)));
     \\      }
     \\    }
     \\  }
@@ -2855,16 +2862,19 @@ fn gemvG1W6A16(
     defer _ = mlx.mlx_array_free(scc);
 
     // Twelve SIMD groups each need a first K=64 slice. The tile has no N tail.
+    // On NAX, small/medium N (<= 4096) for M=1..3 stays on split-K so 4 SGs share K
+    // with 2x more TGs and TG-staged LUT gathers; large N (>= 5632) keeps the BW-SAT paths.
     const nax = nax_gate.verifyQmmNaxAvailable();
     const sg8x8_min_m = 2;
     const input_dtype = mlx.mlx_array_dtype(x_2d);
+    const splitk_n_limit: c_int = if (nax and rows <= 3) 4096 else 1024;
+    const use_splitk = wi.n <= splitk_n_limit;
     const use_sg8x8 = input_dtype == .bfloat16 and rows >= sg8x8_min_m and rows <= 8 and
-        wi.k >= 12 * 64 and wi.n > 1024 and @mod(wi.n, 8) == 0 and nax;
+        wi.k >= 12 * 64 and !use_splitk and @mod(wi.n, 8) == 0 and nax;
     const use_sg8x8_f16 = !nax and rows >= 2 and rows <= 8 and wi.k >= 4 * 64;
     const sg8x8_f16_bn_tiles: c_int = if (wi.n >= 4096) 2 else 1;
     const sg8x8_f16_splits: c_int = if (wi.n <= 2048 and wi.k >= 8 * 64) 8 else 4;
     const bm_v: c_int = @min(rows, 8);
-    const use_splitk = wi.n <= 1024;
     const use_bm1_w6a16 = !nax and rows == 1 and !use_splitk;
     const threads: c_int = if (use_sg8x8) 12 * 32 else if (use_sg8x8_f16) sg8x8_f16_splits * 32 else if (use_bm1_w6a16) 256 else 128;
 
