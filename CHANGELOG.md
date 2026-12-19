@@ -18,20 +18,21 @@ earlier history is mlx-serve's, in that project's changelog.
 - **Universal Metal 4 NAX `bento tune`**: Unified E2E KL tuner across DeepSeek-V4.1 and Mistral 5 with ragged super-batching, multi-host DP, 4–6× faster packing, and >2 GiB chunked shard I/O.
 - **Key fixes**: 0% prompt cache match under `--kv-offload on` (`#1198`), `--memory-budget-gb` wide-arena billing (`#1207`), 92K+ DSA pool trim & warm-chunk cap, `mistral_common` v15 chat/tool parity, and zero late compiles across NAX & non-NAX.
 
-### Performance (`llmprobe` 8k–128k Triage, M5 Ultra 80c — NAX vs Non-NAX Fallback)
+### Performance (`llmprobe` 8k–128k Triage — Real M1 Max & M5 Ultra 80c NAX / Non-NAX)
 
-| Pack & Mode | Decode | Prefill | `spec:pred` | 8k (dec / pre) | 32k (dec / pre) | 64k (dec / pre) | 128k (dec / pre) | Prefix Cache |
+| Pack & Hardware / Mode | Decode | Prefill | `spec:pred` | 8k (dec / pre) | 32k (dec / pre) | 64k (dec / pre) | 128k (dec / pre) | Prefix Cache |
 |---|---:|---:|---:|---|---|---|---|---|
-| **Nano STQ 2bpw** (NAX) | `187.1` | `5,763` | `241.6` | `194.9` / `5,895` | `216.5` / `5,751` | `203.8` / `5,531` | **`189.7` / `5,095`** (`25.7s`) | `52.2×` (`33 ms`) |
-| **Nano STQ 2bpw** (Non-NAX) | **`218.7`** | `2,318` | `338.3` | `182.3` / `2,356` | `188.8` / `2,336` | `171.1` / `2,294` | **`170.2` / `2,204`** (`59.5s`) | `101.7×` (`42 ms`) |
-| **Nano MXFP4** (NAX) | `199.1` | `5,934` | `333.5` | `184.6` / `6,146` | `205.3` / `5,993` | `166.2` / `5,769` | **`164.5` / `5,297`** (`24.7s`) | `38.6×` (`43 ms`) |
-| **Nano MXFP4** (Non-NAX) | `210.7` | `2,089` | `343.7` | `211.4` / `2,141` | `168.8` / `2,124` | `192.7` / `2,090` | **`181.4` / `2,014`** (`65.1s`) | `105.1×` (`45 ms`) |
-| **Flash STQ 2.4bpw** (NAX) | **`84.4`** | `1,923` | `99.7` | `76.5` / `1,952` | `72.3` / `1,914` | `72.2` / `1,858` | **`76.8` / `1,741`** (`75.3s`) | `73.7×` (`70 ms`) |
-| **Flash STQ 2.4bpw** (Non-NAX) | **`91.7`** | `652` | `158.2` | `76.0` / `657` | `79.2` / `655` | `75.8` / `647` | **`74.7` / `629`** (`208.3s`) | `187.9×` (`81 ms`) |
-| **Flash MXFP4** (NAX) | `80.6` | `1,968` | `168.7` | `76.7` / `2,018` | `92.0` / `1,987` | `73.6` / `1,931` | **`83.5` / `1,810`** (`72.4s`) | `61.8×` (`81 ms`) |
-| **Flash MXFP4** (Non-NAX) | `80.3` | `587` | `148.3` | `80.0` / `595` | `71.5` / `594` | `85.4` / `588` | **`79.8` / `574`** (`228.5s`) | `201.0×` (`84 ms`) |
+| **Nano STQ 2bpw** (**M1 Max**) | **`55.0`** | **`495`** | **`94.1`** | `48.2` / `511` | `48.7` / `486` | `43.9` / `442` | **`33.6` / `289`** (`453.9s`) | — |
+| **Nano STQ 2bpw** (M5U NAX) | `187.1` | `5,763` | `241.6` | `194.9` / `5,895` | `216.5` / `5,751` | `203.8` / `5,531` | **`189.7` / `5,095`** (`25.7s`) | `52.2×` (`33 ms`) |
+| **Nano STQ 2bpw** (M5U Non-NAX) | **`218.7`** | `2,318` | `338.3` | `182.3` / `2,356` | `188.8` / `2,336` | `171.1` / `2,294` | **`170.2` / `2,204`** (`59.5s`) | `101.7×` (`42 ms`) |
+| **Nano MXFP4** (M5U NAX) | `199.1` | `5,934` | `333.5` | `184.6` / `6,146` | `205.3` / `5,993` | `166.2` / `5,769` | **`164.5` / `5,297`** (`24.7s`) | `38.6×` (`43 ms`) |
+| **Nano MXFP4** (M5U Non-NAX) | `210.7` | `2,089` | `343.7` | `211.4` / `2,141` | `168.8` / `2,124` | `192.7` / `2,090` | **`181.4` / `2,014`** (`65.1s`) | `105.1×` (`45 ms`) |
+| **Flash STQ 2.4bpw** (M5U NAX) | **`84.4`** | `1,923` | `99.7` | `76.5` / `1,952` | `72.3` / `1,914` | `72.2` / `1,858` | **`76.8` / `1,741`** (`75.3s`) | `73.7×` (`70 ms`) |
+| **Flash STQ 2.4bpw** (M5U Non-NAX) | **`91.7`** | `652` | `158.2` | `76.0` / `657` | `79.2` / `655` | `75.8` / `647` | **`74.7` / `629`** (`208.3s`) | `187.9×` (`81 ms`) |
+| **Flash MXFP4** (M5U NAX) | `80.6` | `1,968` | `168.7` | `76.7` / `2,018` | `92.0` / `1,987` | `73.6` / `1,931` | **`83.5` / `1,810`** (`72.4s`) | `61.8×` (`81 ms`) |
+| **Flash MXFP4** (M5U Non-NAX) | `80.3` | `587` | `148.3` | `80.0` / `595` | `71.5` / `594` | `85.4` / `588` | **`79.8` / `574`** (`228.5s`) | `201.0×` (`84 ms`) |
 
-*Code/Prose `sushi bench` (M5 Ultra 80c): Flash STQ 2.4bpw NAX hits **`99.0 / 98.2 tok/s`** Code 4k/16k MTP (`153.3 tok/s` agg at `c=4`), Non-NAX **`125.8 tok/s`** Code 4k MTP, and **`39.0 tok/s`** streamed under `--memory-budget-gb 96` (128 GB Mac sim).*
+*M1 Max `Nano STQ 2bpw` (`median of 3`): `61.1 tok/s` decode / `507 tok/s` prefill at `4.2k`, `58.0 / 511` at `16.3k`, `51.2 tok/s` `spec:novel`, scaling cleanly all the way to `131.1k`. M5 Ultra 80c `sushi bench`: Flash STQ 2.4bpw NAX hits **`99.0 / 98.2 tok/s`** Code 4k/16k MTP (`153.3 tok/s` agg at `c=4`), Non-NAX **`125.8 tok/s`** Code 4k MTP, and **`39.0 tok/s`** streamed under `--memory-budget-gb 96` (128 GB Mac sim).*
 
 - **Thanks**: `@DarkJoney`, `@avion23`, `@fastumkruk`, `@ddalcu`, `@STRML`, `@2mawi2`, `@lin16303`, `@cdjlidian2006`, `@nmqanh`, and `@aartiles`.
 
