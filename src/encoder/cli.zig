@@ -3205,3 +3205,23 @@ test "tune_cli: Mistral 5 calibration layout and prompt windows" {
     try capture.testDisabledRows();
     try capture.testPromptWindows();
 }
+
+test "tune_cli: 3-studio TB5 DP flags for Mistral 5" {
+    const t = std.testing;
+    for ([_][]const u8{ "0", "1", "2" }, 0..) |rank_str, rank| {
+        const o = try expectParse(&(tune_base ++ .{
+            "--dp-world", "3", "--dp-rank", rank_str, "--dp-master", "192.168.2.1:29500", "--dp-timeout", "180",
+        }));
+        try t.expectEqual(.tune, o.subcommand);
+        try t.expectEqual(@as(u32, 3), o.tune.dp_world);
+        try t.expectEqual(@as(u32, @intCast(rank)), o.tune.dp_rank);
+        try t.expectEqualStrings("192.168.2.1:29500", o.tune.dp_master);
+        try t.expectEqual(@as(f64, 180), o.tune.dp_timeout_s);
+    }
+    if (parseArgs(&(tune_base ++ .{
+        "--dp-world", "3", "--dp-rank", "3", "--dp-master", "192.168.2.1:29500",
+    }), null)) |_| return error.TestExpectedError else |err| try t.expectEqual(error.BadFlagValue, err);
+    if (parseArgs(&(tune_base ++ .{
+        "--dp-world", "3", "--dp-rank", "0",
+    }), null)) |_| return error.TestExpectedError else |err| try t.expectEqual(error.BadFlagValue, err);
+}

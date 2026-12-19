@@ -234,6 +234,7 @@ pub const StageTimes = struct {
     forward_s: f64 = 0,
     head_s: f64 = 0,
     backward_s: f64 = 0,
+    unscale_s: f64 = 0,
     codes_wait_s: f64 = 0,
     dp_sync_s: f64 = 0,
 };
@@ -266,6 +267,10 @@ pub const ArchVTable = struct {
     buildStoredPatches: *const fn (ptr: *anyopaque, a: std.mem.Allocator, params: []const ParamBuf) anyerror![]OwnedPatch,
     preflight: *const fn (ptr: *anyopaque, a: std.mem.Allocator, plan: PlanRef, val_windows: usize) anyerror!PreflightInfo,
     teacherHeadSha256: *const fn (ptr: *anyopaque) [32]u8,
+    /// Optional: returns `*tune_ops.Ops` as an opaque pointer when the adapter owns a Metal GPU context.
+    gpuOps: ?*const fn (ptr: *anyopaque) ?*anyopaque = null,
+    /// Optional: initializes caller-owned `ParamBuf` slices in-place (zero extra copy when backed by a unified slab).
+    initParamsInto: ?*const fn (ptr: *anyopaque, out: []ParamBuf) anyerror!void = null,
 };
 
 pub const ArchAdapter = struct {
@@ -313,6 +318,14 @@ pub const ArchAdapter = struct {
     }
     pub fn teacherHeadSha256(self: ArchAdapter) [32]u8 {
         return self.vtable.teacherHeadSha256(self.ptr);
+    }
+    pub fn gpuOps(self: ArchAdapter) ?*anyopaque {
+        if (self.vtable.gpuOps) |f| return f(self.ptr);
+        return null;
+    }
+    pub fn initParamsInto(self: ArchAdapter, out: []ParamBuf) !void {
+        if (self.vtable.initParamsInto) |f| return f(self.ptr, out);
+        return error.UnsupportedOperation;
     }
 };
 

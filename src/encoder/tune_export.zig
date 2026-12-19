@@ -429,3 +429,76 @@ test "tune_host: Mistral 5 consolidated export freezes PAIR1 and FAST6-G1" {
         data[i] ^= 1;
     }
 }
+
+test "tune_host: Mistral 5 Flash 422B 41-shard FAST6-G1 embed/output and 52-layer export" {
+    const t = std.testing;
+    const a = t.allocator;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDir(t.io, "src", .default_dir);
+    const src = try tmp.dir.realPathFileAlloc(t.io, "src", a);
+    defer a.free(src);
+    const out = try std.fmt.allocPrint(a, "{s}-out", .{src});
+    defer a.free(out);
+    const dir = try tmp.dir.openDir(t.io, "src", .{});
+    defer dir.close(t.io);
+    for ([_][]const u8{ "params.json", "consolidated.safetensors.index.json", "tekken.json" }) |meta_file|
+        try dir.writeFile(t.io, .{ .sub_path = meta_file, .data = "{}" });
+
+    const shard_count: usize = 41;
+    var shard_name_buf: [64]u8 = undefined;
+    for (1..shard_count + 1) |idx| {
+        const shard_name = try std.fmt.bufPrint(&shard_name_buf, "consolidated-{d:0>5}-of-{d:0>5}.safetensors", .{ idx, shard_count });
+        var builder = pack.ShardBuilder.init(a);
+        defer builder.deinit();
+        if (idx == 1) {
+            try builder.add("tok_embeddings.weight", "I32", &.{2}, "emb0emb1");
+            try builder.add("tok_embeddings.scales", "F32", &.{2}, "00000000");
+            try builder.add("layers.0.moe.w1.trellis_pm", "U16", &.{ 1, 1, 1, 2, 2 }, "pair0000");
+            try builder.add("layers.0.moe.w1.suh", "F32", &.{2}, "00000000");
+        } else if (idx == shard_count) {
+            try builder.add("layers.51.moe.w2.trellis_pm", "U16", &.{ 1, 1, 1, 2, 2 }, "pair0051");
+            try builder.add("layers.51.moe.w2.svh", "F32", &.{2}, "00000000");
+            try builder.add("norm.weight", "F32", &.{2}, "00000000");
+            try builder.add("output.weight", "I32", &.{2}, "out0out1");
+            try builder.add("output.scales", "F32", &.{2}, "00000000");
+        } else {
+            var code_name_buf: [64]u8 = undefined;
+            const code_name = try std.fmt.bufPrint(&code_name_buf, "layers.{d}.moe.w1.trellis_pm", .{idx});
+            try builder.add(code_name, "U16", &.{ 1, 1, 1, 2, 2 }, "pairmid!");
+        }
+        try builder.flush(t.io, dir, shard_name, &.{});
+    }
+
+    var new_bytes = "12345678".*;
+    // Refuse patching FAST6-G1 I32 embed or output codes.
+    const bad_embed = types.OwnedPatch{
+        .tensor_name = @constCast("tok_embeddings.weight"),
+        .dtype = "I32",
+        .shape = .{ 2, 0, 0, 0 },
+        .ndim = 1,
+        .bytes = &new_bytes,
+    };
+    if (writeTunedPack(a, t.io, src, out, &.{bad_embed}, "{}")) |_| return error.TestExpectedError else |err| try t.expectEqual(error.CodePatchRefused, err);
+
+    const tuned_names = [_][]const u8{
+        "tok_embeddings.scales",
+        "layers.0.moe.w1.suh",
+        "layers.51.moe.w2.svh",
+        "norm.weight",
+        "output.scales",
+    };
+    var patches: [tuned_names.len]types.OwnedPatch = undefined;
+    for (tuned_names, &patches) |name, *p| {
+        p.* = .{ .tensor_name = @constCast(name), .dtype = "F32", .shape = .{ 2, 0, 0, 0 }, .ndim = 1, .bytes = &new_bytes };
+    }
+    const summary = try writeTunedPack(a, t.io, src, out, &patches, "{}");
+    try t.expectEqual(shard_count, summary.cloned_shards);
+    try t.expectEqual(@as(usize, 2), summary.patched_shards);
+    try t.expectEqual(tuned_names.len, summary.tuned_tensors);
+    // 2 FAST6-G1 I32 tensors (embed + output) + 41 PAIR1 U16 trellis_pm tensors = 43 code tensors verified.
+    try t.expectEqual(@as(usize, 43), summary.code_tensors_verified);
+    const check = try verifyTunedPack(a, t.io, src, out, &tuned_names);
+    try t.expectEqual(@as(usize, 43), check.code_tensors_identical);
+    try t.expectEqual(tuned_names.len, check.tuned_tensors);
+}

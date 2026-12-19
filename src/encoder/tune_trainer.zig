@@ -21,6 +21,7 @@ const host = @import("mlx_host");
 const Plan = @import("tune_plan.zig").Plan;
 const DpGroup = @import("tune_dp.zig").DpGroup;
 const optim = @import("tune_optim.zig");
+const tune_ops = @import("tune_ops.zig");
 const exporter = @import("tune_export.zig");
 const Allocator = std.mem.Allocator;
 const Config = types.TuneConfig;
@@ -316,10 +317,38 @@ fn drive(a: Allocator, io: std.Io, export_a: Allocator, cfg: *const Config, adap
     const weights = try coverageWeights(a, cfg, adapter, plan, n - cfg.val_windows, &dp);
     defer a.free(weights);
     try adapter.setCoverageWeights(weights);
-    const params = try adapter.initParams(a);
-    defer types.freeParamBufs(a, params);
-    var trainer = Trainer{ .a = a, .io = io, .cfg = cfg, .adapter = adapter, .plan = plan, .dp = &dp, .work = work, .params = params };
-    var opt = try optim.Optimizer.init(a, adapter.paramSpecs(), cfg.weight_decay);
+    const gpu_ops: ?*tune_ops.Ops = if (adapter.gpuOps()) |ptr| @ptrCast(@alignCast(ptr)) else null;
+    var p_slab: ?tune_ops.ParamSlab = null;
+    defer if (p_slab) |*s| s.deinit();
+    var owned_params: ?[]Buf = null;
+    defer if (owned_params) |op| types.freeParamBufs(a, op);
+    const params: []Buf = if (gpu_ops != null) blk: {
+        p_slab = try tune_ops.ParamSlab.init(a, gpu_ops, adapter.paramSpecs());
+        if (adapter.vtable.initParamsInto != null) {
+            try adapter.initParamsInto(p_slab.?.bufs);
+        } else {
+            const tmp_params = try adapter.initParams(a);
+            defer types.freeParamBufs(a, tmp_params);
+            for (p_slab.?.bufs, tmp_params) |dst, src| @memcpy(dst.data, src.data);
+        }
+        break :blk p_slab.?.bufs;
+    } else blk: {
+        owned_params = try adapter.initParams(a);
+        break :blk owned_params.?;
+    };
+    var trainer = Trainer{
+        .a = a,
+        .io = io,
+        .cfg = cfg,
+        .adapter = adapter,
+        .plan = plan,
+        .real_plan = real,
+        .dp = &dp,
+        .work = work,
+        .params = params,
+        .ops = gpu_ops,
+    };
+    var opt = try optim.Optimizer.initWithOps(a, adapter.paramSpecs(), cfg.weight_decay, gpu_ops);
     defer opt.deinit();
     const p = (try trainer.train(&opt, json)) orelse return null;
     return .{
@@ -532,15 +561,178 @@ fn reduceGradients(dp: anytype, totals: *[2]f64, names: []const []const u8, slic
     }
 }
 
+fn elapsedS(io: std.Io, then: std.Io.Timestamp) f64 {
+    return @as(f64, @floatFromInt(then.durationTo(std.Io.Timestamp.now(io, .awake)).nanoseconds)) * 1e-9;
+}
+
+/// 2-slot ping-pong background prefetcher for `Plan` batches (overlaps next-step disk I/O + alloc with GPU).
+const BatchPrefetcher = struct {
+    const Slot = struct {
+        tokens: []u32 = &.{},
+        top: []u16 = &.{},
+    };
+    a: Allocator,
+    plan: *const Plan,
+    slots: [2]Slot = .{ .{}, .{} },
+    next_slot: usize = 0,
+    ids_buf: []usize = &.{},
+    ids_len: usize = 0,
+    thread: ?std.Thread = null,
+    result_view: ?types.BatchView = null,
+    result_err: ?anyerror = null,
+    active: bool = false,
+
+    fn init(a: Allocator, plan: *const Plan) BatchPrefetcher {
+        return .{ .a = a, .plan = plan };
+    }
+
+    fn deinit(self: *BatchPrefetcher) void {
+        if (self.thread) |th| {
+            th.join();
+            self.thread = null;
+        }
+        for (&self.slots) |*s| {
+            if (s.tokens.len > 0) self.a.free(s.tokens);
+            if (s.top.len > 0) self.a.free(s.top);
+            s.* = .{};
+        }
+        if (self.ids_buf.len > 0) {
+            self.a.free(self.ids_buf);
+            self.ids_buf = &.{};
+        }
+        self.active = false;
+    }
+
+    fn worker(self: *BatchPrefetcher) void {
+        const slot = &self.slots[self.next_slot];
+        if (self.ids_len == 0) {
+            self.result_view = null;
+            return;
+        }
+        self.result_view = self.plan.loadBatchInto(self.a, self.ids_buf[0..self.ids_len], &slot.tokens, &slot.top) catch |err| {
+            self.result_err = err;
+            return;
+        };
+    }
+
+    fn start(self: *BatchPrefetcher, step_order: []const usize, dp: *const DpGroup) !void {
+        if (self.thread) |th| {
+            th.join();
+            self.thread = null;
+        }
+        self.result_view = null;
+        self.result_err = null;
+        // Extract local rank window ids without mutating `step_order`.
+        var count: usize = 0;
+        var i: usize = dp.rank;
+        while (i < step_order.len) : (i += dp.world) count += 1;
+        if (self.ids_buf.len < count) {
+            const next = try self.a.alloc(usize, count);
+            if (self.ids_buf.len > 0) self.a.free(self.ids_buf);
+            self.ids_buf = next;
+        }
+        var n: usize = 0;
+        i = dp.rank;
+        while (i < step_order.len) : (i += dp.world) {
+            self.ids_buf[n] = step_order[i];
+            n += 1;
+        }
+        self.ids_len = n;
+        self.active = true;
+        if (n == 0) return;
+        self.thread = std.Thread.spawn(.{}, worker, .{self}) catch null;
+        if (self.thread == null) self.worker();
+    }
+
+    fn take(self: *BatchPrefetcher) !?types.BatchView {
+        if (!self.active) return null;
+        if (self.thread) |th| {
+            th.join();
+            self.thread = null;
+        }
+        self.active = false;
+        if (self.result_err) |err| {
+            self.result_err = null;
+            return err;
+        }
+        const view = self.result_view;
+        self.result_view = null;
+        self.next_slot ^= 1;
+        return view;
+    }
+};
+
+/// Zero-copy background checkpoint writer overlapped with next step's GPU forward/backward.
+/// Safe because `params`, `opt.m`, and `opt.v` are strictly read-only until `wait()` before `opt.applyStep`.
+const AsyncCheckpoint = struct {
+    a: Allocator,
+    io: std.Io,
+    work: Work,
+    opt: *const optim.Optimizer,
+    params: []const Buf,
+    progress: Progress = undefined,
+    thread: ?std.Thread = null,
+    err: ?anyerror = null,
+
+    fn worker(self: *AsyncCheckpoint) void {
+        self.runSync() catch |e| {
+            self.err = e;
+        };
+    }
+
+    fn runSync(self: *AsyncCheckpoint) !void {
+        try self.opt.saveCheckpoint(self.io, self.work.state, self.params, self.progress);
+        const bytes = try std.json.Stringify.valueAlloc(self.a, self.progress, .{});
+        defer self.a.free(bytes);
+        try atomicWrite(self.io, self.work.meta, bytes);
+    }
+
+    fn launch(self: *AsyncCheckpoint, p: Progress) !void {
+        try self.wait();
+        self.progress = p;
+        self.err = null;
+        self.thread = std.Thread.spawn(.{}, worker, .{self}) catch null;
+        if (self.thread == null) try self.runSync();
+    }
+
+    fn wait(self: *AsyncCheckpoint) !void {
+        if (self.thread) |th| {
+            th.join();
+            self.thread = null;
+        }
+        if (self.err) |e| {
+            self.err = null;
+            return e;
+        }
+    }
+
+    fn deinit(self: *AsyncCheckpoint) void {
+        if (self.thread) |th| {
+            th.join();
+            self.thread = null;
+        }
+    }
+};
+
+const GradStepInfo = struct {
+    loss: f64,
+    zero_s: f64 = 0,
+    load_s: f64 = 0,
+    dp_s: f64 = 0,
+    stage: types.StageTimes = .{},
+};
+
 const Trainer = struct {
     a: Allocator,
     io: std.Io,
     cfg: *const Config,
     adapter: Adapter,
     plan: Ref,
+    real_plan: ?*const Plan = null,
     dp: *DpGroup,
     work: Work,
     params: []Buf,
+    ops: ?*tune_ops.Ops = null,
 
     fn writer(t: Trainer) bool {
         return t.dp.rank == 0 and t.cfg.work_dir.len != 0;
@@ -600,27 +792,60 @@ const Trainer = struct {
         try atomicWrite(t.io, t.work.meta, bytes);
     }
 
-    fn gradient(t: Trainer, ids: []const usize, target: f32, grads: []Buf, names: []const []const u8, slices: []const []f32) !f64 {
-        clear(grads);
+    fn gradient(
+        t: Trainer,
+        ids: []const usize,
+        prefetched: ?types.BatchView,
+        target: f32,
+        grads: []Buf,
+        g_slab: ?*tune_ops.ParamSlab,
+        names: []const []const u8,
+        slices: []const []f32,
+    ) !GradStepInfo {
+        var info: GradStepInfo = .{ .loss = 0 };
+        const t_z0 = std.Io.Timestamp.now(t.io, .awake);
+        // When using GPU ParamSlab with a non-empty batch, forwardLossAndGrads clears grads on GPU in 1.7ms.
+        if (g_slab) |slab| {
+            if (ids.len == 0 and prefetched == null) try slab.zero();
+        } else {
+            clear(grads);
+        }
+        info.zero_s = elapsedS(t.io, t_z0);
         var totals = [_]f64{ 0, 0 };
-        if (ids.len != 0) {
+        if (prefetched) |view| {
+            const r = try t.adapter.forwardLossAndGrads(t.params, view, t.cfg.head_chunk, target, grads);
+            info.stage = r.stage;
+            if (r.n_tokens > 0) {
+                totals[1] = @floatFromInt(r.n_tokens);
+                totals[0] = r.mean_kl * totals[1];
+            }
+        } else if (ids.len != 0) {
+            const t_l0 = std.Io.Timestamp.now(t.io, .awake);
             var batch = try t.plan.loadBatch(t.plan.ptr, t.a, ids);
             defer batch.deinit(t.a);
+            info.load_s = elapsedS(t.io, t_l0);
             const r = try t.adapter.forwardLossAndGrads(t.params, batch.view, t.cfg.head_chunk, target, grads);
+            info.stage = r.stage;
             if (r.n_tokens > 0) {
                 totals[1] = @floatFromInt(r.n_tokens);
                 totals[0] = r.mean_kl * totals[1];
             }
         }
-        if (t.dp.world > 1) try reduceGradients(t.dp, &totals, names, slices);
+        if (t.dp.world > 1) {
+            const t_d0 = std.Io.Timestamp.now(t.io, .awake);
+            try reduceGradients(t.dp, &totals, names, slices);
+            info.dp_s = elapsedS(t.io, t_d0);
+        }
         if (totals[1] == 0) return error.EmptyTuneStep;
         if (!std.math.isFinite(totals[0])) return error.NonfiniteTrainingLoss;
-        return totals[0] / totals[1];
+        info.loss = totals[0] / totals[1];
+        return info;
     }
 
     fn train(t: Trainer, opt: *optim.Optimizer, json: []const u8) !?Progress {
         const cfg = t.cfg;
         const a = t.a;
+        const prof_enabled = std.c.getenv("SUSHI_TUNE_PROFILE") != null;
         var arena = std.heap.ArenaAllocator.init(a);
         defer arena.deinit();
         const tmp = arena.allocator();
@@ -628,8 +853,17 @@ const Trainer = struct {
         const end = n - cfg.val_windows;
         const val = try batches(tmp, t.plan, end, n, cfg.eval_batch_tokens, null, t.dp.rank, t.dp.world);
         const specs = t.adapter.paramSpecs();
-        const grads = try buffers(a, specs);
-        defer types.freeParamBufs(a, grads);
+        var g_slab: ?tune_ops.ParamSlab = null;
+        defer if (g_slab) |*s| s.deinit();
+        var owned_grads: ?[]Buf = null;
+        defer if (owned_grads) |og| types.freeParamBufs(a, og);
+        const grads: []Buf = if (t.ops != null) blk: {
+            g_slab = try tune_ops.ParamSlab.init(a, t.ops, specs);
+            break :blk g_slab.?.bufs;
+        } else blk: {
+            owned_grads = try buffers(a, specs);
+            break :blk owned_grads.?;
+        };
         const names = try tmp.alloc([]const u8, specs.len);
         const slices = try tmp.alloc([]f32, specs.len);
         for (specs, grads, 0..) |spec, g, i| {
@@ -642,17 +876,41 @@ const Trainer = struct {
             break :blk initial;
         };
         if (p.epoch > cfg.epochs) return error.InvalidResumeEpoch;
+        var async_ckpt = AsyncCheckpoint{ .a = a, .io = t.io, .work = t.work, .opt = opt, .params = t.params };
+        defer async_ckpt.deinit();
         while (p.epoch < cfg.epochs) {
             var epoch = std.heap.ArenaAllocator.init(a);
             defer epoch.deinit();
             const order = try batches(epoch.allocator(), t.plan, 0, end, cfg.batch_tokens, cfg.seed +% p.epoch, 0, 1);
             const total = std.math.cast(u32, if (cfg.max_steps == 0) order.len else @min(cfg.max_steps, order.len)) orelse return error.TooManyTuneSteps;
             if (p.step > total) return error.InvalidTuneCheckpoint;
+            var prefetcher: ?BatchPrefetcher = if (t.real_plan) |rp| BatchPrefetcher.init(a, rp) else null;
+            defer if (prefetcher) |*pf| pf.deinit();
+            if (prefetcher) |*pf| {
+                if (p.step < total) try pf.start(order[p.step], t.dp);
+            }
             while (p.step < total) {
-                const ids = localIds(order[p.step], t.dp);
-                const loss = try t.gradient(ids, p.target, grads, names, slices);
+                const t_step0 = std.Io.Timestamp.now(t.io, .awake);
+                var batch_wait_s: f64 = 0;
+                var prefetched_view: ?types.BatchView = null;
+                var ids: []const usize = &.{};
+                if (prefetcher) |*pf| {
+                    const t_pf0 = std.Io.Timestamp.now(t.io, .awake);
+                    prefetched_view = try pf.take();
+                    batch_wait_s = elapsedS(t.io, t_pf0);
+                    if (p.step + 1 < total) try pf.start(order[p.step + 1], t.dp);
+                } else {
+                    ids = localIds(order[p.step], t.dp);
+                }
+                const ginfo = try t.gradient(ids, prefetched_view, p.target, grads, if (g_slab != null) &g_slab.? else null, names, slices);
+                const t_cw0 = std.Io.Timestamp.now(t.io, .awake);
+                // Ensure any background checkpoint from the prior step finished reading p/m/v before AdamW mutates them.
+                try async_ckpt.wait();
+                const ckpt_wait_s = elapsedS(t.io, t_cw0);
+                const t_opt0 = std.Io.Timestamp.now(t.io, .awake);
                 const scale = optim.lrScale(cfg.lr_schedule, p.step, total);
-                const outcome = if (testing and t.adapter.vtable == &SyntheticArch.table) syntheticStep(opt, t.params, grads, cfg, scale) else opt.applyStep(t.params, grads, cfg, scale);
+                const outcome = if (testing and t.adapter.vtable == &SyntheticArch.table) syntheticStep(opt, t.params, grads, cfg, scale) else try opt.applyStepTry(t.params, grads, cfg, scale);
+                const optim_s = elapsedS(t.io, t_opt0);
                 if (outcome.nonfinite_units != 0) {
                     p.target *= 0.5;
                     if (p.target == 0) return error.CotangentUnderflow;
@@ -660,10 +918,12 @@ const Trainer = struct {
                 } else if (!outcome.applied) return error.TuneStepNotApplied;
                 p.step += 1;
                 p.updates = opt.steps;
-                if (t.dp.rank == 0) log("epoch {d} step {d}/{d} KL {d}", .{ p.epoch + 1, p.step, total, loss });
+                if (t.dp.rank == 0) log("epoch {d} step {d}/{d} KL {d}", .{ p.epoch + 1, p.step, total, ginfo.loss });
                 const interval: u64 = cfg.evals_per_epoch;
                 const score = p.step * interval / total != (p.step - 1) * interval / total;
+                var eval_s: f64 = 0;
                 if (score) {
+                    const t_ev0 = std.Io.Timestamp.now(t.io, .awake);
                     const kl = try t.evaluate(val);
                     const improved_score = p.scored == null or kl < p.scored.?;
                     p.scored = @min(p.scored orelse kl, kl);
@@ -674,6 +934,7 @@ const Trainer = struct {
                     } else if (!p.accepted and improved_score) {
                         try t.snapshot(t.work.scored, p, json);
                     }
+                    eval_s = elapsedS(t.io, t_ev0);
                     if (t.dp.rank == 0) log("held-out KL {d}, best {d}", .{ kl, p.best });
                 }
                 const free_gb = if (cfg.min_free_gb > 0) freeGiB() else 0;
@@ -682,13 +943,50 @@ const Trainer = struct {
                 const pause = (t.writer() and try exists(t.io, t.work.pause)) or low_mem;
                 var votes = [_]u64{@intFromBool(pause)};
                 try t.dp.allSumU64Slice(&votes);
-                if (votes[0] != 0 or (p.step < total and (score or (cfg.checkpoint_every > 0 and p.step % cfg.checkpoint_every == 0)))) try t.checkpoint(opt, p);
+                var ckpt_s: f64 = 0;
+                const want_ckpt = votes[0] != 0 or (p.step < total and (score or (cfg.checkpoint_every > 0 and p.step % cfg.checkpoint_every == 0)));
+                if (want_ckpt) {
+                    const t_ck0 = std.Io.Timestamp.now(t.io, .awake);
+                    if (votes[0] != 0 or !t.writer()) {
+                        try async_ckpt.wait();
+                        try t.checkpoint(opt, p);
+                    } else {
+                        // Mid-epoch checkpoint: stream p/m/v to disk in background while next step runs GPU fwd/bwd!
+                        try async_ckpt.launch(p);
+                    }
+                    ckpt_s = elapsedS(t.io, t_ck0);
+                }
+                if (prof_enabled and t.dp.rank == 0) {
+                    const step_total = elapsedS(t.io, t_step0);
+                    log(
+                        "profile step {d}/{d}: total={d:.3}s (batch={d:.1}ms zero={d:.1}ms fwd={d:.3}s head={d:.3}s bwd={d:.3}s unscale={d:.1}ms codes={d:.1}ms dp={d:.1}ms ckpt_wait={d:.1}ms optim={d:.1}ms eval={d:.1}ms ckpt={d:.1}ms)",
+                        .{
+                            p.step,
+                            total,
+                            step_total,
+                            (batch_wait_s + ginfo.load_s) * 1e3,
+                            ginfo.zero_s * 1e3,
+                            ginfo.stage.forward_s,
+                            ginfo.stage.head_s,
+                            ginfo.stage.backward_s,
+                            ginfo.stage.unscale_s * 1e3,
+                            ginfo.stage.codes_wait_s * 1e3,
+                            ginfo.dp_s * 1e3,
+                            ckpt_wait_s * 1e3,
+                            optim_s * 1e3,
+                            eval_s * 1e3,
+                            ckpt_s * 1e3,
+                        },
+                    );
+                }
                 if (votes[0] != 0) return error.TunePaused;
             }
+            try async_ckpt.wait();
             p.epoch += 1;
             p.step = 0;
             try t.checkpoint(opt, p);
         }
+        try async_ckpt.wait();
         try t.snapshot(t.work.final, p, json);
         try t.dp.barrier();
         if (t.dp.rank != 0) return null;
@@ -1093,4 +1391,162 @@ test "tune_host: Mistral 5 pack identity includes native params and consolidated
         \\{"hybrid_layer_pattern":"B","n_layers":1}
     });
     try t.expect(!std.mem.eql(u8, &changed, &try packHash(t.allocator, t.io, path, false)));
+}
+
+test "tune_host: BatchPrefetcher ping-pong reuse and AsyncCheckpoint round-trip" {
+    const t = std.testing;
+    const a = t.allocator;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    defer a.free(root);
+    try tmp.dir.createDir(t.io, "calib", .default_dir);
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "windows.jsonl", .data =
+        \\{"id":"w0","tokens":2,"token_offset":0}
+        \\{"id":"w1","tokens":2,"token_offset":2}
+        \\{"id":"w2","tokens":2,"token_offset":4}
+    });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "calib/tokens.bin", .data = std.mem.sliceAsBytes(&[_]u32{ 10, 11, 20, 21, 30, 31 }) });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "calib/head-in.bf16", .data = std.mem.sliceAsBytes(&[_]u16{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12 }) });
+    var plan = try Plan.openWithDim(a, t.io, root, 2);
+    defer plan.deinit();
+    var dp = try DpGroup.init(a, 1, 0, "", 1);
+    defer dp.deinit();
+
+    var pf = BatchPrefetcher.init(a, &plan);
+    defer pf.deinit();
+    const step0 = [_]usize{ 0, 2 };
+    const step1 = [_]usize{1};
+    try pf.start(&step0, &dp);
+    const v0 = (try pf.take()).?;
+    try pf.start(&step1, &dp);
+    // Verify step0 view remains intact while step1 prefetches into the alternate slot.
+    try t.expectEqualSlices(u32, &.{ 10, 11, 30, 31 }, v0.tokens);
+    try t.expectEqualSlices(u16, &.{ 1, 2, 3, 4, 9, 10, 11, 12 }, v0.teacher_top_bf16);
+    const v1 = (try pf.take()).?;
+    try t.expectEqualSlices(u32, &.{ 20, 21 }, v1.tokens);
+    try t.expectEqualSlices(u16, &.{ 5, 6, 7, 8 }, v1.teacher_top_bf16);
+
+    // AsyncCheckpoint streaming write + wait + reload verification.
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const work = try Work.init(arena.allocator(), root);
+    const specs = [_]types.ParamSpec{
+        .{ .unit_idx = 0, .key = "k", .tensor_name = "k", .group = .experts, .kind = .rel_f32, .shape = .{ 3, 0, 0, 0 }, .ndim = 1, .numel = 3 },
+    };
+    var opt = try optim.Optimizer.init(a, &specs, 0);
+    defer opt.deinit();
+    var pvals = [_]f32{ 1.5, -2.25, 3.75 };
+    var params = [_]Buf{.{ .data = &pvals }};
+    var ack = AsyncCheckpoint{ .a = a, .io = t.io, .work = work, .opt = &opt, .params = &params };
+    defer ack.deinit();
+    try ack.launch(.{ .epoch = 0, .step = 2, .updates = 2, .target = 64, .best = 0.5 });
+    try ack.wait();
+    pvals = .{ 0, 0, 0 };
+    const restored = try opt.loadState(t.io, work.state, &params);
+    try t.expectEqual(@as(u32, 2), restored.step);
+    try t.expectEqualSlices(f32, &.{ 1.5, -2.25, 3.75 }, &pvals);
+}
+
+test "tune_host: 3-rank DP BatchPrefetcher sharding and gradient all-reduce parity" {
+    const t = std.testing;
+    const a = t.allocator;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    defer a.free(root);
+    try tmp.dir.createDir(t.io, "calib", .default_dir);
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "calib/calib_meta.json", .data = "{\"shape\":{\"dim\":2}}" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "calib/windows.jsonl", .data =
+        \\{"prompt_index":0,"tokens":2,"offset":0}
+        \\{"prompt_index":1,"tokens":2,"offset":2}
+        \\{"prompt_index":2,"tokens":2,"offset":4}
+        \\{"prompt_index":3,"tokens":2,"offset":6}
+        \\{"prompt_index":4,"tokens":2,"offset":8}
+    });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "calib/tokens.bin", .data = std.mem.sliceAsBytes(&[_]u32{ 10, 11, 20, 21, 30, 31, 40, 41, 50, 51 }) });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "calib/head-in.bf16", .data = std.mem.sliceAsBytes(&[_]u16{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20 }) });
+    var plan = try Plan.openWithDim(a, t.io, root, 2);
+    defer plan.deinit();
+
+    // Verify 3-rank sharding on both a 5-window step (2/2/1 split) and a 2-window step (1/1/0 empty rank-2 split).
+    const step_full = [_]usize{ 0, 1, 2, 3, 4 };
+    const step_short = [_]usize{ 1, 4 };
+    const expected_full = [3][]const u32{ &.{ 10, 11, 40, 41 }, &.{ 20, 21, 50, 51 }, &.{ 30, 31 } };
+    const expected_short = [3]?[]const u32{ &.{ 20, 21 }, &.{ 50, 51 }, null };
+    for (0..3) |r| {
+        const fake_dp = DpGroup{ .allocator = a, .world = 3, .rank = @intCast(r) };
+        var pf = BatchPrefetcher.init(a, &plan);
+        defer pf.deinit();
+        try pf.start(&step_full, &fake_dp);
+        const v_full = (try pf.take()).?;
+        try t.expectEqualSlices(u32, expected_full[r], v_full.tokens);
+        try pf.start(&step_short, &fake_dp);
+        const v_short = try pf.take();
+        if (expected_short[r]) |exp| {
+            try t.expectEqualSlices(u32, exp, v_short.?.tokens);
+        } else {
+            try t.expect(v_short == null);
+        }
+    }
+
+    // Verify 3-rank TCP DP gradient all-reduce matches exact single-rank token-weighted mean (including an empty rank).
+    const port: u16 = blk: {
+        const addr = try std.Io.net.IpAddress.parseIp4("127.0.0.1", 0);
+        var server = try addr.listen(t.io, .{});
+        defer server.deinit(t.io);
+        break :blk server.socket.address.getPort();
+    };
+    var host_buf: [64]u8 = undefined;
+    const master = try std.fmt.bufPrint(&host_buf, "127.0.0.1:{d}", .{port});
+    const Worker = struct {
+        rank: u32,
+        master: []const u8,
+        local_tokens: f64,
+        local_kl_sum: f64,
+        grad: [3]f32,
+        out_totals: [2]f64 = .{ 0, 0 },
+        err: anyerror!void = error.Unfinished,
+        fn run(self: *@This()) void {
+            self.err = self.go();
+        }
+        fn go(self: *@This()) !void {
+            var dp = try DpGroup.init(std.testing.allocator, 3, self.rank, self.master, 5);
+            defer dp.deinit();
+            self.out_totals = .{ self.local_kl_sum, self.local_tokens };
+            var g = self.grad;
+            const slices = [_][]f32{&g};
+            const names = [_][]const u8{"layers.0.moe.w1.suh"};
+            try reduceGradients(&dp, &self.out_totals, &names, &slices);
+            self.grad = g;
+        }
+    };
+    var w1 = Worker{ .rank = 1, .master = master, .local_tokens = 4, .local_kl_sum = 6.0, .grad = .{ 2.0, -1.0, 0.5 } };
+    var w2 = Worker{ .rank = 2, .master = master, .local_tokens = 0, .local_kl_sum = 0.0, .grad = .{ 999.0, -999.0, 999.0 } };
+    var totals0 = [_]f64{ 10.0, 6.0 };
+    var g0 = [_]f32{ 1.0, 3.0, -2.0 };
+    {
+        const t1 = try std.Thread.spawn(.{}, Worker.run, .{&w1});
+        defer t1.join();
+        const t2 = try std.Thread.spawn(.{}, Worker.run, .{&w2});
+        defer t2.join();
+        var dp0 = try DpGroup.init(a, 3, 0, master, 5);
+        defer dp0.deinit();
+        const slices0 = [_][]f32{&g0};
+        const names0 = [_][]const u8{"layers.0.moe.w1.suh"};
+        try reduceGradients(&dp0, &totals0, &names0, &slices0);
+    }
+    try w1.err;
+    try w2.err;
+    // Expected global totals: kl_sum = 10 + 6 + 0 = 16, tokens = 6 + 4 + 0 = 10.
+    // Expected weighted grad: (6*{1, 3, -2} + 4*{2, -1, 0.5} + 0) / 10 = {14, 14, -10} / 10 = {1.4, 1.4, -1.0}.
+    try t.expectEqual(@as(f64, 16.0), totals0[0]);
+    try t.expectEqual(@as(f64, 10.0), totals0[1]);
+    try t.expectEqual(totals0[0], w1.out_totals[0]);
+    try t.expectEqual(totals0[1], w2.out_totals[1]);
+    for ([3]f32{ 1.4, 1.4, -1.0 }, 0..) |exp, idx| {
+        try t.expectApproxEqAbs(exp, g0[idx], 1e-6);
+        try t.expectEqual(g0[idx], w1.grad[idx]);
+        try t.expectEqual(g0[idx], w2.grad[idx]);
+    }
 }

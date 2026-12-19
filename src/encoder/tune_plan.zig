@@ -164,21 +164,47 @@ pub const Plan = struct {
     }
 
     pub fn loadBatch(self: *const Plan, a: std.mem.Allocator, window_indices: []const usize) !types.OwnedBatch {
+        var ids: []u32 = &.{};
+        errdefer if (ids.len > 0) a.free(ids);
+        var rows: []u16 = &.{};
+        errdefer if (rows.len > 0) a.free(rows);
+        const view = try self.loadBatchInto(a, window_indices, &ids, &rows);
+        return .{ .tokens_owned = ids, .top_owned = rows, .view = view };
+    }
+
+    /// Loads a batch into caller-owned reusable buffers (growing only when capacity is exceeded).
+    /// Thread-safe: uses positional reads (`pread`) on immutable file descriptors.
+    pub fn loadBatchInto(
+        self: *const Plan,
+        a: std.mem.Allocator,
+        window_indices: []const usize,
+        tokens_buf: *[]u32,
+        top_buf: *[]u16,
+    ) !types.BatchView {
         if (window_indices.len == 0 or window_indices[0] >= self.windows.len) return error.InvalidBatch;
         const len = self.windows[window_indices[0]].tokens;
         for (window_indices) |i| if (i >= self.windows.len or self.windows[i].tokens != len) return error.InvalidBatch;
         const count = try std.math.mul(usize, len, window_indices.len);
-        const ids = try a.alloc(u32, count);
-        errdefer a.free(ids);
-        const rows = try a.alloc(u16, try std.math.mul(usize, count, self.hidden_dim));
-        errdefer a.free(rows);
+        const top_len = try std.math.mul(usize, count, self.hidden_dim);
+        if (tokens_buf.len < count) {
+            const next = try a.alloc(u32, count);
+            if (tokens_buf.len > 0) a.free(tokens_buf.*);
+            tokens_buf.* = next;
+        }
+        if (top_buf.len < top_len) {
+            const next = try a.alloc(u16, top_len);
+            if (top_buf.len > 0) a.free(top_buf.*);
+            top_buf.* = next;
+        }
+        const ids = tokens_buf.*[0..count];
+        const rows = top_buf.*[0..top_len];
         for (window_indices, 0..) |i, j| {
             const off = self.windows[i].token_offset;
             try pack.readAllChunked(self.tokens_file, self.io, std.mem.sliceAsBytes(ids[j * len ..][0..len]), off * 4, pack.read_chunk);
             const width = len * self.hidden_dim;
             try pack.readAllChunked(self.head, self.io, std.mem.sliceAsBytes(rows[j * width ..][0..width]), off * self.hidden_dim * 2, pack.read_chunk);
         }
-        return .{ .tokens_owned = ids, .top_owned = rows, .view = .{ .tokens = ids, .teacher_top_bf16 = rows, .seq_len = len, .batch_size = window_indices.len, .hidden_dim = self.hidden_dim } };
+        return .{ .tokens = ids, .teacher_top_bf16 = rows, .seq_len = len, .batch_size = window_indices.len, .hidden_dim = self.hidden_dim };
     }
 
     pub fn planRef(self: *const Plan) types.PlanRef {
@@ -287,4 +313,50 @@ test "tune_host: Mistral 5 calibration windows and dim ignore uncommitted rows" 
         try t.expectEqualSlices(u16, &.{ 3, 4 }, batch.view.teacher_top_bf16);
         try t.expectError(error.TuneHiddenDimMismatch, Plan.openWithDim(a, t.io, path, 3));
     }
+}
+
+test "tune_host: Flash 422B plan dim=5120 and loadBatchInto buffer reuse" {
+    const t = std.testing;
+    const a = t.allocator;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    defer a.free(path);
+    try tmp.dir.createDir(t.io, "calib", .default_dir);
+    const dim: usize = 5120;
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "calib/calib_meta.json", .data = "{\"shape\":{\"dim\":5120}}" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "calib/windows.jsonl", .data =
+        \\{"prompt_index":0,"tokens":2,"offset":0}
+        \\{"prompt_index":1,"tokens":2,"offset":2}
+    });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "calib/tokens.bin", .data = std.mem.sliceAsBytes(&[_]u32{ 101, 102, 201, 202 }) });
+    const head_rows = try a.alloc(u16, 4 * dim);
+    defer a.free(head_rows);
+    for (head_rows, 0..) |*v, idx| v.* = @truncate(idx);
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "calib/head-in.bf16", .data = std.mem.sliceAsBytes(head_rows) });
+
+    var plan = try Plan.openWithDim(a, t.io, path, dim);
+    defer plan.deinit();
+    try t.expectEqual(dim, plan.hidden_dim);
+    if (Plan.openWithDim(a, t.io, path, 4096)) |_| return error.TestExpectedError else |err| try t.expectEqual(error.TuneHiddenDimMismatch, err);
+
+    var tok_buf: []u32 = &.{};
+    defer if (tok_buf.len > 0) a.free(tok_buf);
+    var top_buf: []u16 = &.{};
+    defer if (top_buf.len > 0) a.free(top_buf);
+
+    const v0 = try plan.loadBatchInto(a, &.{ 0, 1 }, &tok_buf, &top_buf);
+    try t.expectEqual(@as(usize, 2), v0.batch_size);
+    try t.expectEqual(dim, v0.hidden_dim);
+    try t.expectEqualSlices(u32, &.{ 101, 102, 201, 202 }, v0.tokens);
+    try t.expectEqual(head_rows[3 * dim + 7], v0.teacher_top_bf16[3 * dim + 7]);
+
+    const tok_ptr = tok_buf.ptr;
+    const top_ptr = top_buf.ptr;
+    const v1 = try plan.loadBatchInto(a, &.{1}, &tok_buf, &top_buf);
+    // Smaller batch reuses existing buffers without reallocation.
+    try t.expectEqual(tok_ptr, tok_buf.ptr);
+    try t.expectEqual(top_ptr, top_buf.ptr);
+    try t.expectEqualSlices(u32, &.{ 201, 202 }, v1.tokens);
+    try t.expectEqual(head_rows[2 * dim + 5], v1.teacher_top_bf16[5]);
 }

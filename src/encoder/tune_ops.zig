@@ -4,6 +4,8 @@ const std = @import("std");
 const metal_ctx = @import("metal_ctx.zig");
 const metal = metal_ctx.metal;
 const tune_nax = @import("tune_nax.zig");
+const types = @import("tune_types.zig");
+const Pool = @import("pool.zig").Pool;
 const exl3 = @import("sushi_exl3");
 const fmt = exl3.format;
 
@@ -209,17 +211,181 @@ fn dot32(x: []const f32, y: []const f32) f32 {
     return s;
 }
 
+pub const AdamwTensorDesc = extern struct {
+    offset: u64,
+    numel: u64,
+    start_block: u32,
+    end_block: u32,
+    unit_idx: u32,
+    lr: f32,
+};
+
+pub const AdamwHyper = extern struct {
+    n_descs: u32,
+    _pad: u32 = 0,
+    beta1: f32,
+    beta2: f32,
+    one_minus_b1: f32,
+    one_minus_b2: f32,
+    eps: f32,
+    weight_decay: f32,
+};
+
+pub const SlabReg = struct {
+    buf: metal.Buffer,
+    ptr: [*]u8,
+    cap: usize,
+};
+
+/// Contiguous unified-memory slab backing a `[]types.ParamBuf` (256-byte aligned per tensor).
+/// Registers itself with `Ops` so every tensor and expert-aligned slice binds zero-copy on GPU.
+pub const ParamSlab = struct {
+    allocator: std.mem.Allocator,
+    ops: ?*Ops = null,
+    gpu_buf: ?metal.Buffer = null,
+    gpu_cap: usize = 0,
+    host_backing: ?[]f32 = null,
+    data: []f32 = &.{},
+    bufs: []types.ParamBuf = &.{},
+    offsets: []usize = &.{},
+
+    pub fn init(a: std.mem.Allocator, ops: ?*Ops, specs: []const types.ParamSpec) !ParamSlab {
+        const bufs = try a.alloc(types.ParamBuf, specs.len);
+        errdefer a.free(bufs);
+        const offsets = try a.alloc(usize, specs.len);
+        errdefer a.free(offsets);
+
+        var total: usize = 0;
+        for (specs, 0..) |s, i| {
+            const off = std.mem.alignForward(usize, total, 64); // 64 floats = 256 bytes
+            offsets[i] = off;
+            total = try std.math.add(usize, off, s.numel);
+        }
+
+        var gpu_buf: ?metal.Buffer = null;
+        var gpu_cap: usize = 0;
+        var host_backing: ?[]f32 = null;
+        var data: []f32 = &.{};
+
+        if (total > 0) {
+            const byte_len = try std.math.mul(usize, total, @sizeOf(f32));
+            if (ops) |o| {
+                if (o.ctx) |ctx| {
+                    if (ctx.allocArenaTracked(byte_len)) |buf| {
+                        gpu_buf = buf;
+                        gpu_cap = byte_len;
+                        const raw = buf.bytes()[0..byte_len];
+                        const aligned: []align(@alignOf(f32)) u8 = @alignCast(raw);
+                        data = std.mem.bytesAsSlice(f32, aligned);
+                        o.registerSlab(buf, raw.ptr, byte_len);
+                    } else |_| {}
+                }
+            }
+            if (gpu_buf == null) {
+                host_backing = try a.alloc(f32, total);
+                data = host_backing.?;
+            }
+            if (gpu_buf != null and ops != null and data.len >= 65536) {
+                ops.?.zeroF32(data) catch @memset(data, 0);
+            } else {
+                @memset(data, 0);
+            }
+        }
+
+        for (specs, 0..) |s, i| {
+            bufs[i] = .{ .data = if (s.numel == 0) &.{} else data[offsets[i]..][0..s.numel] };
+        }
+        return .{
+            .allocator = a,
+            .ops = ops,
+            .gpu_buf = gpu_buf,
+            .gpu_cap = gpu_cap,
+            .host_backing = host_backing,
+            .data = data,
+            .bufs = bufs,
+            .offsets = offsets,
+        };
+    }
+
+    pub fn deinit(self: *ParamSlab) void {
+        if (self.gpu_buf) |buf| {
+            if (self.ops) |o| {
+                o.flush() catch {};
+                o.unregisterSlab(buf);
+                if (o.ctx) |ctx| ctx.releaseTracked(buf, self.gpu_cap);
+            }
+            self.gpu_buf = null;
+            self.gpu_cap = 0;
+        }
+        if (self.host_backing) |hb| {
+            self.allocator.free(hb);
+            self.host_backing = null;
+        }
+        self.allocator.free(self.bufs);
+        self.allocator.free(self.offsets);
+        self.data = &.{};
+        self.bufs = &.{};
+        self.offsets = &.{};
+    }
+
+    pub fn bound(self: *const ParamSlab) ?Bound {
+        if (self.gpu_buf) |buf| return .{ .buffer = buf, .offset = 0 };
+        return null;
+    }
+
+    pub fn zero(self: *ParamSlab) !void {
+        if (self.data.len == 0) return;
+        if (self.gpu_buf != null) {
+            if (self.ops) |o| return o.zeroF32(self.data);
+        }
+        @memset(self.data, 0);
+    }
+};
+
 pub const Ops = struct {
     allocator: std.mem.Allocator,
     ctx: ?*metal_ctx.Ctx = null,
-    arenas: [4]?*const metal_ctx.UnifiedArena = @splat(null),
+    arenas: [8]?*const metal_ctx.UnifiedArena = @splat(null),
+    slabs: [16]SlabReg = undefined,
+    slab_count: usize = 0,
+    stream: ?Batch = null,
+    stream_depth: u32 = 0,
 
     pub fn init(a: std.mem.Allocator, ctx: ?*metal_ctx.Ctx) !Ops {
         return .{ .allocator = a, .ctx = ctx };
     }
 
     pub fn deinit(self: *Ops) void {
-        _ = self;
+        self.flush() catch {};
+    }
+
+    /// Opens a command-buffer coalescing scope: pure-GPU zero-copy ops encode into one
+    /// shared Metal Pass with memory barriers instead of `commit().wait()` per op.
+    pub fn beginStream(self: *Ops) void {
+        self.stream_depth += 1;
+    }
+
+    /// Commits and waits for any pending coalesced GPU commands immediately.
+    pub fn flush(self: *Ops) !void {
+        if (self.stream) |*sb| {
+            defer {
+                sb.deinit();
+                self.stream = null;
+            }
+            try sb.finish();
+        }
+    }
+
+    /// Exits a coalescing scope, flushing when the outermost scope closes.
+    pub fn endStream(self: *Ops) !void {
+        if (self.stream_depth > 0) self.stream_depth -= 1;
+        if (self.stream_depth == 0) try self.flush();
+    }
+
+    /// Non-throwing `defer` counterpart for error unwind paths.
+    pub fn endStreamNoErr(self: *Ops) void {
+        if (self.stream_depth > 0) self.stream_depth -= 1;
+        if (self.stream_depth == 0) self.flush() catch {};
     }
 
     /// Registers a persistent `UnifiedArena` so any slice living inside it is bound zero-copy
@@ -238,12 +404,56 @@ pub const Ops = struct {
 
     pub fn clearArenas(self: *Ops) void {
         @memset(&self.arenas, null);
+        self.slab_count = 0;
+    }
+
+    pub fn registerSlab(self: *Ops, buf: metal.Buffer, ptr: [*]u8, cap: usize) void {
+        for (self.slabs[0..self.slab_count]) |s| {
+            if (s.buf.raw == buf.raw) return;
+        }
+        if (self.slab_count < self.slabs.len) {
+            self.slabs[self.slab_count] = .{ .buf = buf, .ptr = ptr, .cap = cap };
+            self.slab_count += 1;
+        }
+    }
+
+    pub fn unregisterSlab(self: *Ops, buf: metal.Buffer) void {
+        for (0..self.slab_count) |i| {
+            if (self.slabs[i].buf.raw == buf.raw) {
+                self.slab_count -= 1;
+                self.slabs[i] = self.slabs[self.slab_count];
+                return;
+            }
+        }
     }
 
     pub fn lookupBound(self: *const Ops, ptr: [*]const u8, byte_len: usize) ?Bound {
+        if (byte_len == 0) return null;
         for (self.arenas) |slot| {
             if (slot) |arena| {
                 if (arena.lookupBound(ptr, byte_len)) |b| return b;
+            }
+        }
+        const addr = @intFromPtr(ptr);
+        for (self.slabs[0..self.slab_count]) |s| {
+            const base = @intFromPtr(s.ptr);
+            if (addr >= base and addr - base <= s.cap and byte_len <= s.cap - (addr - base)) {
+                const off = addr - base;
+                if (off % 16 == 0) return .{ .buffer = s.buf, .offset = off };
+                return null;
+            }
+        }
+        return null;
+    }
+
+    /// Returns the registered `SlabReg` containing `[ptr, ptr + byte_len)`, if any.
+    pub fn lookupSlab(self: *const Ops, ptr: [*]const u8, byte_len: usize) ?SlabReg {
+        if (byte_len == 0) return null;
+        const addr = @intFromPtr(ptr);
+        for (self.slabs[0..self.slab_count]) |s| {
+            const base = @intFromPtr(s.ptr);
+            if (addr >= base and addr - base <= s.cap and byte_len <= s.cap - (addr - base)) {
+                return s;
             }
         }
         return null;
@@ -253,13 +463,72 @@ pub const Ops = struct {
         return .{ .ctx = ctx, .ops = self };
     }
 
-    fn runGpu(self: *const Ops, ctx: *metal_ctx.Ctx, comptime name: [:0]const u8, count: usize, p: Params, args: anytype) !void {
+    const BatchScope = struct {
+        ops: *Ops,
+        local: Batch = undefined,
+        coalesced: bool = false,
+        finished: bool = false,
+
+        fn get(self: *BatchScope) *Batch {
+            return if (self.coalesced) &self.ops.stream.? else &self.local;
+        }
+
+        fn finish(self: *BatchScope) !void {
+            self.finished = true;
+            if (self.coalesced) {
+                if (self.ops.stream) |*sb| {
+                    if (sb.has_host_dst) try self.ops.flush();
+                }
+            } else {
+                defer self.local.deinit();
+                try self.local.finish();
+            }
+        }
+
+        fn deinit(self: *BatchScope) void {
+            if (self.finished) return;
+            if (self.coalesced) {
+                self.ops.flush() catch {};
+            } else {
+                self.local.deinit();
+            }
+        }
+    };
+
+    fn openBatch(self: *Ops, ctx: *metal_ctx.Ctx, allow_coalesce: bool, est_slots: usize) !BatchScope {
+        if (allow_coalesce and self.stream_depth > 0) {
+            if (self.stream) |*sb| {
+                if (sb.used + est_slots > 64 or sb.pooled_bytes >= (512 << 20)) {
+                    try self.flush();
+                }
+            }
+            if (self.stream == null) {
+                self.stream = self.batch(ctx);
+            }
+            return .{ .ops = self, .coalesced = true };
+        }
+        if (self.stream != null) try self.flush();
+        return .{ .ops = self, .local = self.batch(ctx), .coalesced = false };
+    }
+
+    fn runGpu(self: *Ops, ctx: *metal_ctx.Ctx, comptime name: [:0]const u8, count: usize, p: Params, args: anytype) !void {
         if (count == 0) return;
-        var b = self.batch(ctx);
-        defer b.deinit();
+        var scope = try self.openBatch(ctx, true, args.len);
+        defer scope.deinit();
+        const b = scope.get();
         const buffers = try b.prepare(args);
         try b.encode(name, count, p, &buffers);
-        try b.finish();
+        try scope.finish();
+    }
+
+    fn runGpuSync(self: *Ops, ctx: *metal_ctx.Ctx, comptime name: [:0]const u8, count: usize, p: Params, args: anytype) !void {
+        if (count == 0) return;
+        var scope = try self.openBatch(ctx, false, args.len);
+        defer scope.deinit();
+        const b = scope.get();
+        const buffers = try b.prepare(args);
+        try b.encode(name, count, p, &buffers);
+        try scope.finish();
     }
 
     /// Full-vocab KL(softmax(t_logits) || softmax(s_logits)) and in-place d_s_logits = (p_S - p_T) * (seed / denom).
@@ -300,7 +569,7 @@ pub const Ops = struct {
         if (self.ctx) |ctx| {
             const losses = try self.allocator.alloc(f32, rows);
             defer self.allocator.free(losses);
-            try self.runGpu(ctx, "kl", rows, .{ .n = vocab, .k = k, .flag = @intFromBool(ids != null), .value = @floatCast(scale) }, .{ update(s[0 .. rows * vocab]), read(t[0 .. rows * k]), read(ids orelse &.{}), write(losses) });
+            try self.runGpuSync(ctx, "kl", rows, .{ .n = vocab, .k = k, .flag = @intFromBool(ids != null), .value = @floatCast(scale) }, .{ update(s[0 .. rows * vocab]), read(t[0 .. rows * k]), read(ids orelse &.{}), write(losses) });
             for (losses) |loss| total += loss;
             return total;
         }
@@ -362,14 +631,15 @@ pub const Ops = struct {
     pub fn rmsNormBwdOpt(self: *Ops, x: []const f32, w: []const f32, inv_rms: []const f32, dy: []const f32, dx_out: []f32, dw_accum: []f32, rows: usize, dim: usize, add_dx: bool) !void {
         if (dim == 0 or x.len < rows * dim or w.len != dim or inv_rms.len < rows or dy.len < rows * dim or dx_out.len < rows * dim or dw_accum.len != dim) return error.ShapeMismatch;
         if (self.ctx) |ctx| {
-            var b_ctx = self.batch(ctx);
-            defer b_ctx.deinit();
+            var scope = try self.openBatch(ctx, true, 6);
+            defer scope.deinit();
+            const b_ctx = scope.get();
             const dx_arg = if (add_dx) update(dx_out[0 .. rows * dim]) else write(dx_out[0 .. rows * dim]);
             const b = try b_ctx.prepare(.{ read(x[0 .. rows * dim]), read(w), read(inv_rms[0..rows]), read(dy[0 .. rows * dim]), dx_arg, update(dw_accum) });
             const p = Params{ .n = dim, .rows = rows, .flag = @intFromBool(add_dx) };
             try b_ctx.encode("rms_dx", rows, p, b[0..5]);
             try b_ctx.encode("rms_dw", blocks(dim), p, &.{ b[0], b[2], b[3], b[5] });
-            return b_ctx.finish();
+            return scope.finish();
         }
         const width: f32 = @floatFromInt(dim);
         for (0..rows) |r| {
@@ -561,11 +831,12 @@ pub const Ops = struct {
         const y = out[0 .. m * n];
         if (self.ctx) |ctx| {
             if (trans_b and tune_nax.available(ctx)) {
-                var b_ctx = self.batch(ctx);
-                defer b_ctx.deinit();
+                var scope = try self.openBatch(ctx, true, 3);
+                defer scope.deinit();
+                const b_ctx = scope.get();
                 const b = try b_ctx.prepare(.{ read(a[0 .. m * k]), readOrBound(b_bf16[0 .. k * n], b_bound), write(y) });
                 try tune_nax.encodeDenseBf16Nt(ctx, b_ctx.beginPass(), b[0], b[1], b[2], m, n, k, false);
-                return b_ctx.finish();
+                return scope.finish();
             }
             const p = Params{ .rows = m, .n = n, .k = k, .groups = 1, .flag = @intFromBool(trans_b) };
             const count = tiles64(m) * tiles64(n);
@@ -626,15 +897,16 @@ pub const Ops = struct {
         if (m == 0) return;
         const hs_flag: u32 = @as(u32, @intFromBool(narrow)) | (@as(u32, @intFromBool(add_y)) << 1) | (@as(u32, @intFromBool(round_bf16)) << 2);
         if (self.ctx) |ctx| {
-            var b_ctx = self.batch(ctx);
-            defer b_ctx.deinit();
+            var scope = try self.openBatch(ctx, true, 11);
+            defer scope.deinit();
+            const b_ctx = scope.get();
             const y_arg = if (add_y) update(y[0 .. m * cols]) else write(y[0 .. m * cols]);
             const b = try b_ctx.prepare(.{ read(x[0 .. m * inner]), read(a[0 .. inner * n]), read(left), read(right), y_arg, Arg{ .size = m * inner * @sizeOf(@TypeOf(a[0])) }, if (save) |s| write(s[0 .. m * cols]) else scratch(m * cols) });
             const grads = if (back) |d| try b_ctx.prepare(.{ read(d.z[0 .. m * inner]), read(d.x[0 .. m * cols]), update(d.dv), update(d.du) }) else undefined;
             const nt = back != null;
             try b_ctx.encode(if (narrow) "scale_had_f16" else "scale_had", m * inner / 128, .{ .n = inner }, &.{ b[0], b[2], b[5] });
             if (narrow) {
-                try encodeLinearMmF16(&b_ctx, b[5], b[1], b[6], m, g, k, n, nt);
+                try encodeLinearMmF16(b_ctx, b[5], b[1], b[6], m, g, k, n, nt);
             } else {
                 const p = Params{ .rows = m, .n = n, .k = k, .groups = g, .flag = @intFromBool(nt) };
                 if (nt) {
@@ -648,7 +920,7 @@ pub const Ops = struct {
                 try b_ctx.encode("scale_grad", blocks(inner), .{ .n = inner, .rows = m }, &.{ b[0], grads[0], grads[2] });
                 try b_ctx.encode("scale_grad", blocks(cols), .{ .n = cols, .rows = m }, &.{ b[6], grads[1], grads[3] });
             }
-            return b_ctx.finish();
+            return scope.finish();
         }
         const tmp = try self.allocator.alloc(f32, m * inner);
         defer self.allocator.free(tmp);
@@ -692,11 +964,12 @@ pub const Ops = struct {
     pub fn decodeCodesIntoBound(self: *Ops, codes: Codes, dst: Bound) !void {
         const dp = try decodeParams(codes.words.len, codes.bank, codes.codebook == .pair1, codes.expert_ids);
         const ctx = self.ctx orelse return error.ShapeMismatch;
-        var b_ctx = self.batch(ctx);
-        defer b_ctx.deinit();
+        var scope = try self.openBatch(ctx, false, 3);
+        defer scope.deinit();
+        const b_ctx = scope.get();
         const b = try b_ctx.prepare(.{ readOrBound(codes.words, codes.bound), boundRead(dst), read(codes.expert_ids orelse &.{}) });
         try b_ctx.encode("decode_inner", dp.count, dp.p, &b);
-        return b_ctx.finish();
+        return scope.finish();
     }
 
     fn decode(self: *Ops, codes: []const u16, out: []f16, b: Bank, pair: bool) !void {
@@ -706,7 +979,7 @@ pub const Ops = struct {
     fn decodeIndexed(self: *Ops, codes: []const u16, out: []f16, b: Bank, pair: bool, expert_ids: ?[]const u32) !void {
         const dp = try decodeParams(codes.len, b, pair, expert_ids);
         if (out.len != dp.count * 256) return error.ShapeMismatch;
-        if (self.ctx) |ctx| return self.runGpu(ctx, "decode_inner", dp.count, dp.p, .{ read(codes), write(out), read(expert_ids orelse &.{}) });
+        if (self.ctx) |ctx| return self.runGpuSync(ctx, "decode_inner", dp.count, dp.p, .{ read(codes), write(out), read(expert_ids orelse &.{}) });
         var tile: [256]u16 = undefined;
         for (0..b.experts) |e| {
             const src_e: usize = if (expert_ids) |ids| ids[e] else e;
@@ -830,8 +1103,9 @@ pub const Ops = struct {
         if (m == 0) return;
         const hs_flag: u32 = 1 | (@as(u32, @intFromBool(add_y)) << 1) | (@as(u32, @intFromBool(round_bf16)) << 2);
         if (self.ctx) |ctx| {
-            var b_ctx = self.batch(ctx);
-            defer b_ctx.deinit();
+            var scope = try self.openBatch(ctx, true, 13);
+            defer scope.deinit();
+            const b_ctx = scope.get();
             const y_arg = if (add_y) update(y[0 .. m * cols]) else write(y[0 .. m * cols]);
             // For large-M trunk projections (m >= 256) with compact decoded weights (<= 128 MiB),
             // decoding ONCE into pooled GPU scratch + zero-TG BM=128xBN=64 `nax_linear_f16` avoids
@@ -857,7 +1131,7 @@ pub const Ops = struct {
                     try b_ctx.encode("scale_grad", blocks(inner), .{ .n = inner, .rows = m }, &.{ b[0], grads[0], grads[2] });
                     try b_ctx.encode("scale_grad", blocks(cols), .{ .n = cols, .rows = m }, &.{ b[6], grads[1], grads[3] });
                 }
-                return b_ctx.finish();
+                return scope.finish();
             }
             const b = try b_ctx.prepare(.{
                 read(x[0 .. m * inner]),
@@ -873,13 +1147,13 @@ pub const Ops = struct {
             const grads = if (back) |d| try b_ctx.prepare(.{ read(d.z[0 .. m * inner]), read(d.x[0 .. m * cols]), update(d.dv), update(d.du) }) else undefined;
             try b_ctx.encode("decode_inner", dp.count, dp.p, &.{ b[1], b[7], b[8] });
             try b_ctx.encode("scale_had_f16", m * inner / 128, .{ .n = inner }, &.{ b[0], b[2], b[5] });
-            try encodeLinearMmF16(&b_ctx, b[5], b[7], b[6], m, g, k, n, back != null);
+            try encodeLinearMmF16(b_ctx, b[5], b[7], b[6], m, g, k, n, back != null);
             try b_ctx.encode("had_scale", m * cols / 128, .{ .n = cols, .flag = hs_flag }, &.{ b[6], b[3], b[4] });
             if (back != null) {
                 try b_ctx.encode("scale_grad", blocks(inner), .{ .n = inner, .rows = m }, &.{ b[0], grads[0], grads[2] });
                 try b_ctx.encode("scale_grad", blocks(cols), .{ .n = cols, .rows = m }, &.{ b[6], grads[1], grads[3] });
             }
-            return b_ctx.finish();
+            return scope.finish();
         }
         const a_f16 = try self.allocator.alloc(f16, dp.count * 256);
         defer self.allocator.free(a_f16);
@@ -956,6 +1230,7 @@ pub const Ops = struct {
         }
         if (rows == 0) return;
         if (self.ctx) |ctx| {
+            if (self.stream != null) try self.flush();
             var b_ctx = self.batch(ctx);
             defer b_ctx.deinit();
             if (canUseNaxStq(ctx, codes)) {
@@ -1087,6 +1362,7 @@ pub const Ops = struct {
         }
         if (rows == 0) return;
         if (self.ctx) |ctx| {
+            if (self.stream != null) try self.flush();
             var b_ctx = self.batch(ctx);
             defer b_ctx.deinit();
             const max_dim = @max(d, h);
@@ -1289,6 +1565,7 @@ pub const Ops = struct {
         }
         if (rows == 0) return;
         if (self.ctx) |ctx| {
+            if (self.stream != null) try self.flush();
             var b_ctx = self.batch(ctx);
             defer b_ctx.deinit();
             const max_dim = @max(d, h);
@@ -1608,6 +1885,7 @@ pub const Ops = struct {
         if (rows == 0) return 0;
         const scale = @as(f64, seed) / denom;
         if (self.ctx) |ctx| {
+            if (self.stream != null) try self.flush();
             const losses = try self.allocator.alloc(f32, rows);
             defer self.allocator.free(losses);
             var b_ctx = self.batch(ctx);
@@ -1691,6 +1969,7 @@ pub const Ops = struct {
         }
         if (self.ctx) |ctx| {
             if (height == 0) return;
+            if (self.stream != null) try self.flush();
             var b_ctx = self.batch(ctx);
             defer b_ctx.deinit();
             const b = try b_ctx.prepare(.{ read(x), read(a), read(seg_starts), write(y) });
@@ -1708,7 +1987,7 @@ pub const Ops = struct {
         const n = try f.width();
         if (out.len != f.base.len) return error.ShapeMismatch;
         if (self.ctx) |ctx| {
-            try self.runGpu(ctx, "fold", blocks(out.len), .{ .n = n, .rows = out.len, .flag = @intFromBool(f.delta != null) }, .{ read(f.base), read(f.delta orelse &.{}), read(f.keep), read(f.ids), read(f.scales), write(out) });
+            try self.runGpuSync(ctx, "fold", blocks(out.len), .{ .n = n, .rows = out.len, .flag = @intFromBool(f.delta != null) }, .{ read(f.base), read(f.delta orelse &.{}), read(f.keep), read(f.ids), read(f.scales), write(out) });
         } else for (out, 0..) |*v, i| {
             const e = i / n;
             v.* = @as(f16, @floatCast(f.unfolded(i, e) * f.scales[f.ids[e]]));
@@ -1722,6 +2001,7 @@ pub const Ops = struct {
         const n = try f.width();
         if (grad.len != f.base.len or dd.len != (if (f.delta != null) grad.len else 0) or ds.len != f.scales.len) return error.ShapeMismatch;
         if (self.ctx) |ctx| {
+            if (self.stream != null) try self.flush();
             var b_ctx = self.batch(ctx);
             defer b_ctx.deinit();
             const p = Params{ .n = n, .rows = f.ids.len, .flag = @intFromBool(f.delta != null) };
@@ -1818,6 +2098,7 @@ pub const Ops = struct {
         if (self.ctx) |ctx| {
             if (p.n <= 512) return mqaGpu(self, ctx, a, p, y, lse, null);
         }
+        if (self.stream != null) try self.flush();
         const prob = try self.allocator.alloc(f32, p.mult + p.k);
         defer self.allocator.free(prob);
         @memset(y, 0);
@@ -1858,6 +2139,7 @@ pub const Ops = struct {
         if (self.ctx) |ctx| {
             if (p.n <= 512) return mqaGpu(self, ctx, a, p, y, lse, .{ .dy = dy, .g = g });
         }
+        if (self.stream != null) try self.flush();
         for (0..lse.len / p.groups) |r| {
             const win = @min((r + a.row_offset) % a.seq_len + 1, p.mult);
             for (a.sink, 0..) |sink, h| {
@@ -1891,7 +2173,7 @@ pub const Ops = struct {
         const total = keys.len / s.dim / n * s.seq_len;
         if (keys.len % s.dim != 0 or keys.len / s.dim % n != 0 or rows > total or s.row_offset > total - rows or
             scores.len != rows * n or (cand.len != 0 and cand.len != rows * nb)) return error.ShapeMismatch;
-        if (self.ctx) |ctx| return self.runGpu(ctx, "dsa_index_scores", rows * ((n + 31) / 32), .{
+        if (self.ctx) |ctx| return self.runGpuSync(ctx, "dsa_index_scores", rows * ((n + 31) / 32), .{
             .n = s.dim,
             .groups = s.heads,
             .length = s.seq_len,
@@ -1978,24 +2260,260 @@ pub const Ops = struct {
     }
 
     pub fn bf16Pack(self: *Ops, src: []const f32, dst: []u16) !void {
+        return self.bf16PackBound(src, dst, null, null);
+    }
+
+    pub fn bf16PackBound(self: *Ops, src: []const f32, dst: []u16, dst_bound: ?Bound, pool: ?*Pool) !void {
         if (src.len != dst.len) return error.ShapeMismatch;
         if (src.len == 0) return;
-        if (self.ctx) |ctx| return self.runGpu(ctx, "bf16_pack", blocks(src.len), .{ .n = src.len }, .{ read(src), write(dst) });
+        if (self.ctx) |ctx| {
+            const dst_zc = dst_bound != null or self.lookupBound(std.mem.sliceAsBytes(dst).ptr, dst.len * @sizeOf(u16)) != null;
+            if (!dst_zc and pool != null and src.len >= (1 << 20)) {
+                try self.flush();
+                bf16PackHostMt(src, dst, pool.?);
+                return;
+            }
+            return self.runGpu(ctx, "bf16_pack", blocks(src.len), .{ .n = src.len }, .{ read(src), writeOrBound(dst, dst_bound) });
+        }
+        if (pool != null and src.len >= (1 << 20)) {
+            bf16PackHostMt(src, dst, pool.?);
+            return;
+        }
         for (dst, src) |*d, v| d.* = f32ToBf16(v);
     }
 
     pub fn bf16Unpack(self: *Ops, src: []const u16, dst: []f32) !void {
+        return self.bf16UnpackBound(src, null, dst, null);
+    }
+
+    pub fn bf16UnpackBound(self: *Ops, src: []const u16, src_bound: ?Bound, dst: []f32, pool: ?*Pool) !void {
         if (src.len != dst.len) return error.ShapeMismatch;
         if (src.len == 0) return;
-        if (self.ctx) |ctx| return self.runGpu(ctx, "bf16_unpack", blocks(src.len), .{ .n = src.len }, .{ read(src), write(dst) });
+        if (self.ctx) |ctx| {
+            const src_zc = src_bound != null or self.lookupBound(std.mem.sliceAsBytes(src).ptr, src.len * @sizeOf(u16)) != null;
+            if (!src_zc and pool != null and src.len >= (1 << 20)) {
+                try self.flush();
+                bf16UnpackHostMt(src, dst, pool.?);
+                return;
+            }
+            return self.runGpu(ctx, "bf16_unpack", blocks(src.len), .{ .n = src.len }, .{ readOrBound(src, src_bound), write(dst) });
+        }
+        if (pool != null and src.len >= (1 << 20)) {
+            bf16UnpackHostMt(src, dst, pool.?);
+            return;
+        }
         for (dst, src) |*d, u| d.* = @bitCast(@as(u32, u) << 16);
+    }
+
+    pub const UnscaleDecomp = struct {
+        bad: bool,
+        sig: u64,
+        exp: i32,
+        neg: bool,
+    };
+
+    /// Decomposes any `f64` divisor into its exact full 53-bit normalized significand
+    /// (`sig in [2^52, 2^53)`, `|denom| = sig * 2^(exp - 52)`).
+    pub fn decomposeUnscaleDivisor(denom: f64) UnscaleDecomp {
+        if (!std.math.isFinite(denom) or denom == 0) {
+            return .{ .bad = true, .sig = 0, .exp = 0, .neg = false };
+        }
+        const bits: u64 = @bitCast(denom);
+        const neg = (bits >> 63) != 0;
+        const raw_exp: u32 = @intCast((bits >> 52) & 0x7FF);
+        const raw_frac: u64 = bits & ((@as(u64, 1) << 52) - 1);
+        if (raw_exp == 0) {
+            const lz: u6 = @intCast(@clz(raw_frac) - 11);
+            return .{ .bad = false, .sig = raw_frac << lz, .exp = -1022 - @as(i32, lz), .neg = neg };
+        }
+        return .{ .bad = false, .sig = (@as(u64, 1) << 52) | raw_frac, .exp = @as(i32, @intCast(raw_exp)) - 1023, .neg = neg };
+    }
+
+    /// Exact single-rounded IEEE-754 RNE `f32(x / denom)` (no intermediate `f64` double-rounding),
+    /// matching the Metal `unscale_f32` shader bit-for-bit across all normals, subnormals,
+    /// wide exponents, 53-bit midpoint ties, and NaN/Inf.
+    pub fn unscaleElemF32(x: f32, d: UnscaleDecomp) f32 {
+        if (d.bad) return std.math.nan(f32);
+        const xbits: u32 = @bitCast(x);
+        const out_sign: u32 = ((xbits >> 31) ^ @as(u32, @intFromBool(d.neg))) << 31;
+        const x_raw_exp: u32 = (xbits >> 23) & 0xFF;
+        const x_raw_frac: u32 = xbits & 0x7F_FFFF;
+        if (x_raw_exp == 0xFF) {
+            // NaN preserves payload; Inf flips sign if denom < 0.
+            return if (x_raw_frac != 0) x else @bitCast(out_sign | 0x7F80_0000);
+        }
+        if (x_raw_exp == 0 and x_raw_frac == 0) return @bitCast(out_sign);
+
+        var x_sig: u64 = undefined;
+        var x_exp: i32 = undefined;
+        if (x_raw_exp == 0) {
+            const lz: u5 = @intCast(@clz(x_raw_frac) - 8);
+            x_sig = @as(u64, x_raw_frac) << lz;
+            x_exp = -126 - @as(i32, lz);
+        } else {
+            x_sig = (@as(u64, 1) << 23) | @as(u64, x_raw_frac);
+            x_exp = @as(i32, @intCast(x_raw_exp)) - 127;
+        }
+
+        var rem: u64 = x_sig << 29;
+        var q_exp: i32 = x_exp - d.exp;
+        if (rem < d.sig) {
+            rem <<= 1;
+            q_exp -= 1;
+        }
+        if (q_exp > 127) return @bitCast(out_sign | 0x7F80_0000);
+        if (q_exp < -150) return @bitCast(out_sign);
+
+        const nbits: i32 = if (q_exp >= -126) 24 else q_exp + 150;
+        var q_int: u32 = 0;
+        var i: i32 = 0;
+        while (i < nbits) : (i += 1) {
+            q_int <<= 1;
+            if (rem >= d.sig) {
+                rem -= d.sig;
+                q_int |= 1;
+            }
+            rem <<= 1;
+        }
+        if (rem > d.sig or (rem == d.sig and (q_int & 1) != 0)) {
+            q_int += 1;
+        }
+        if (q_exp >= -126) {
+            if (q_int == 0x0100_0000) {
+                q_int = 0x0080_0000;
+                q_exp += 1;
+                if (q_exp > 127) return @bitCast(out_sign | 0x7F80_0000);
+            }
+            return @bitCast(out_sign | (@as(u32, @intCast(q_exp + 127)) << 23) | (q_int & 0x7F_FFFF));
+        }
+        return @bitCast(out_sign | q_int);
+    }
+
+    /// Wide-divisor FP32 unscaling (`x[i] = RNE_f32(x[i] / denom)` with single-rounded exact
+    /// quotient on both CPU and GPU, or NaN if `!isFinite(denom) || denom == 0`).
+    /// Uses full 53-bit `u64` integer division so CPU and GPU match bit-for-bit on all normals,
+    /// subnormals, wide exponents, and midpoint ties without intermediate `f64` double-rounding.
+    pub fn unscaleSlices(self: *Ops, slices: []const []f32, denom: f64) !void {
+        if (slices.len == 0) return;
+        const dc = decomposeUnscaleDivisor(denom);
+        if (self.ctx) |ctx| {
+            var idx: usize = 0;
+            while (idx < slices.len) {
+                var scope = try self.openBatch(ctx, true, 32);
+                defer scope.deinit();
+                const b_ctx = scope.get();
+                var batch_n: usize = 0;
+                while (idx < slices.len and batch_n < 32 and b_ctx.used + 1 < 64) : (idx += 1) {
+                    const sl = slices[idx];
+                    if (sl.len < 4096) continue;
+                    const b = try b_ctx.prepare(.{update(sl)});
+                    try b_ctx.encodeOpt("unscale_f32", blocks(sl.len), .{
+                        .n = sl.len,
+                        .k = dc.sig,
+                        .flag = @intFromBool(dc.bad),
+                        .lo = @bitCast(dc.exp),
+                        .hi = @intFromBool(dc.neg),
+                    }, &b, batch_n == 0);
+                    batch_n += 1;
+                }
+                try scope.finish();
+            }
+            var any_small = false;
+            for (slices) |sl| if (sl.len > 0 and sl.len < 4096) {
+                any_small = true;
+                break;
+            };
+            if (any_small) {
+                try self.flush();
+                for (slices) |sl| {
+                    if (sl.len == 0 or sl.len >= 4096) continue;
+                    if (dc.bad) {
+                        @memset(sl, std.math.nan(f32));
+                    } else for (sl) |*v| v.* = unscaleElemF32(v.*, dc);
+                }
+            }
+            return;
+        }
+        for (slices) |sl| {
+            if (sl.len == 0) continue;
+            if (dc.bad) {
+                @memset(sl, std.math.nan(f32));
+            } else for (sl) |*v| v.* = unscaleElemF32(v.*, dc);
+        }
+    }
+
+    pub const AdamwResult = struct { x: f32, m: f32, v: f32, ok: bool };
+
+    /// Exact elementwise AdamW formula matching the Metal `adamw_check`/`adamw_apply` shaders.
+    pub fn adamwElem(x: f32, g: f32, m: f32, v: f32, lr: f32, beta1: f32, beta2: f32, eps: f32, wd: f32) AdamwResult {
+        const gg = g * g;
+        if (!std.math.isFinite(g) or !std.math.isFinite(gg)) return .{ .x = x, .m = m, .v = v, .ok = false };
+        const one_m_b1: f32 = 1.0 - beta1;
+        const one_m_b2: f32 = 1.0 - beta2;
+        const decay: f32 = 1.0 - lr * wd;
+        const first = beta1 * m + one_m_b1 * g;
+        const second = beta2 * v + (one_m_b2 * g) * g;
+        const nx = x * decay - (lr * first) / (@sqrt(second) + eps);
+        const ok = std.math.isFinite(first) and std.math.isFinite(second) and std.math.isFinite(nx);
+        return .{ .x = nx, .m = first, .v = second, .ok = ok };
+    }
+
+    /// Pre-compiles/checks GPU AdamW PSOs (pure pre-submission check; zero GPU state mutation).
+    pub fn ensureAdamwPipelines(self: *Ops) bool {
+        const ctx = self.ctx orelse return false;
+        if (ctx.getCached("tune:adamw_check") != null and ctx.getCached("tune:adamw_apply") != null) return true;
+        ctx.compileEntries("tune", shader, &entries, true) catch return false;
+        return ctx.getCached("tune:adamw_check") != null and ctx.getCached("tune:adamw_apply") != null;
+    }
+
+    /// Fused two-phase GPU AdamW (`adamw_check` -> barrier -> `adamw_apply`) in ONE Metal command buffer.
+    /// Guarantees atomic per-unit rollback if any element in a unit produces a non-finite value.
+    /// Sets `committed.* = true` immediately before submitting the command buffer so callers never
+    /// fall back to CPU and double-update after submission.
+    pub fn adamwStepBound(
+        self: *Ops,
+        p_bound: Bound,
+        g_bound: Bound,
+        m_bound: Bound,
+        v_bound: Bound,
+        descs: []const AdamwTensorDesc,
+        total_blocks: usize,
+        unit_bad_out: []u32,
+        hyper: AdamwHyper,
+        committed: *bool,
+    ) !void {
+        committed.* = false;
+        if (descs.len == 0 or total_blocks == 0) {
+            @memset(unit_bad_out, 0);
+            return;
+        }
+        const ctx = self.ctx orelse return error.ShapeMismatch;
+        if (self.stream != null) try self.flush();
+        @memset(unit_bad_out, 0);
+        var b_ctx = self.batch(ctx);
+        defer b_ctx.deinit();
+        const hyper_arr = [_]AdamwHyper{hyper};
+        const b = try b_ctx.prepare(.{
+            boundRead(p_bound), // 0
+            boundRead(g_bound), // 1
+            boundRead(m_bound), // 2
+            boundRead(v_bound), // 3
+            read(descs), // 4
+            update(unit_bad_out), // 5
+            read(&hyper_arr), // 6
+        });
+        const p = Params{ .n = total_blocks, .k = descs.len };
+        try b_ctx.encode("adamw_check", total_blocks, p, &b);
+        try b_ctx.encode("adamw_apply", total_blocks, p, &b);
+        committed.* = true;
+        try b_ctx.finish();
     }
 
     pub fn axpyF32(self: *Ops, y: []f32, x: []const f32, s: f32) !void {
         if (y.len != x.len) return error.ShapeMismatch;
         if (y.len == 0) return;
         if (self.ctx) |ctx| {
-            if (y.len >= 4096) return self.runGpu(ctx, "axpy_f32", blocks(y.len), .{ .n = y.len, .value = s }, .{ update(y), read(x) });
+            if (y.len >= 4096 or self.stream != null) return self.runGpu(ctx, "axpy_f32", blocks(y.len), .{ .n = y.len, .value = s }, .{ update(y), read(x) });
         }
         for (y, x) |*dst, v| dst.* += v * s;
     }
@@ -2003,7 +2521,7 @@ pub const Ops = struct {
     pub fn scaleF32(self: *Ops, x: []f32, s: f32) !void {
         if (x.len == 0) return;
         if (self.ctx) |ctx| {
-            if (x.len >= 4096) return self.runGpu(ctx, "scale_f32", blocks(x.len), .{ .n = x.len, .value = s }, .{update(x)});
+            if (x.len >= 4096 or self.stream != null) return self.runGpu(ctx, "scale_f32", blocks(x.len), .{ .n = x.len, .value = s }, .{update(x)});
         }
         for (x) |*v| v.* *= s;
     }
@@ -2022,7 +2540,7 @@ pub const Ops = struct {
         if (src.len != dst.len) return error.ShapeMismatch;
         if (src.len == 0) return;
         if (self.ctx) |ctx| {
-            if (src.len >= 65536) return self.runGpu(ctx, "copy_f32", blocks(src.len), .{ .n = src.len }, .{ read(src), write(dst) });
+            if (src.len >= 65536 or self.stream != null) return self.runGpu(ctx, "copy_f32", blocks(src.len), .{ .n = src.len }, .{ read(src), write(dst) });
         }
         @memcpy(dst, src);
     }
@@ -2216,8 +2734,9 @@ pub const Ops = struct {
             scores_out.len != rows * top_k or w_out.len != rows * top_k) return error.ShapeMismatch;
         if (rows == 0) return;
         if (self.ctx) |ctx| {
-            var b_ctx = self.batch(ctx);
-            defer b_ctx.deinit();
+            var scope = try self.openBatch(ctx, true, 7);
+            defer scope.deinit();
+            const b_ctx = scope.get();
             const b = try b_ctx.prepare(.{
                 read(x), // 0
                 readOrBound(router_w, router_bound), // 1
@@ -2241,7 +2760,9 @@ pub const Ops = struct {
                 .rows = rows,
                 .value = route_scale,
             }, &.{ b[3], b[2], b[4], b[5], b[6] });
-            return b_ctx.finish();
+            try scope.finish();
+            // CPU immediately reads `ids_out` and `w_out` for expert counting sort.
+            return self.flush();
         }
         try self.gemmF32(x, router_w, logits_out, rows, experts, dim, false, true, false);
         try self.routerFwd(logits_out, bias, ids_out, scores_out, w_out, rows, experts, top_k, route_scale);
@@ -2274,8 +2795,9 @@ pub const Ops = struct {
         if (d_router_accum) |dr| if (dr.len != experts * dim) return error.ShapeMismatch;
         if (rows == 0) return;
         if (self.ctx) |ctx| {
-            var b_ctx = self.batch(ctx);
-            defer b_ctx.deinit();
+            var scope = try self.openBatch(ctx, true, 10);
+            defer scope.deinit();
+            const b_ctx = scope.get();
             const b = try b_ctx.prepare(.{
                 read(logits), // 0
                 read(ids), // 1
@@ -2310,7 +2832,7 @@ pub const Ops = struct {
                     .mult = 1,
                 }, &.{ b[5], gb[0], gb[1] });
             }
-            return b_ctx.finish();
+            return scope.finish();
         }
         const dz = try self.allocator.alloc(f32, rows * experts);
         defer self.allocator.free(dz);
@@ -2385,6 +2907,7 @@ pub const Ops = struct {
         for (id_ident, 0..) |*v, i| v.* = @intCast(i);
 
         var err_flag = [_]u32{0};
+        if (self.stream != null) try self.flush();
         var b_ctx = self.batch(ctx);
         defer b_ctx.deinit();
 
@@ -2558,6 +3081,7 @@ pub const Ops = struct {
         for (id_ident, 0..) |*v, i| v.* = @intCast(i);
 
         var err_flag = [_]u32{0};
+        if (self.stream != null) try self.flush();
         var b_ctx = self.batch(ctx);
         defer b_ctx.deinit();
 
@@ -2927,8 +3451,9 @@ pub const Ops = struct {
             pre.len != rows * 4 or dpre.len != pre.len) return error.ShapeMismatch;
         if (rows == 0) return;
         if (self.ctx) |ctx| {
-            var b_ctx = self.batch(ctx);
-            defer b_ctx.deinit();
+            var scope = try self.openBatch(ctx, true, 13);
+            defer scope.deinit();
+            const b_ctx = scope.get();
             const p = Params{ .n = dim4, .k = steps, .rows = rows, .value = eps, .lo = @bitCast(hc_eps) };
             const b = try b_ctx.prepare(.{
                 read(x), // 0
@@ -2947,7 +3472,7 @@ pub const Ops = struct {
             });
             try b_ctx.encode("mix_bwd", rows, p, b[0..11]);
             try b_ctx.encode("mix_bwd_reduce", 1, p, &.{ b[10], b[11], b[12] });
-            return b_ctx.finish();
+            return scope.finish();
         }
         var hist: [200][16]f32 = undefined;
         var denom: [200][4]f32 = undefined;
@@ -3238,9 +3763,10 @@ fn softmax4(x: []f32) void {
     for (x) |*v| v.* *= inv;
 }
 
-fn mqaGpu(ops: *const Ops, ctx: *metal_ctx.Ctx, a: Mqa, params: Params, y: anytype, lse: anytype, back: anytype) !void {
+fn mqaGpu(ops: *Ops, ctx: *metal_ctx.Ctx, a: Mqa, params: Params, y: anytype, lse: anytype, back: anytype) !void {
     const rows = lse.len / params.groups;
     if (rows == 0) return;
+    if (ops.stream != null) try ops.flush();
     if (tune_nax.available(ctx)) {
         const cfg = try tune_nax.MqaConfig.fromMqa(a, rows);
         var b_ctx = ops.batch(ctx);
@@ -3403,7 +3929,8 @@ fn rescaleHost(x: []f32, target: f32) f32 {
     return factor;
 }
 
-fn gpuRescale(ops: *const Ops, ctx: *metal_ctx.Ctx, x: []f32, target: f32, factor: []f32) !void {
+fn gpuRescale(ops: *Ops, ctx: *metal_ctx.Ctx, x: []f32, target: f32, factor: []f32) !void {
+    if (ops.stream != null) try ops.flush();
     var b_ctx = ops.batch(ctx);
     defer b_ctx.deinit();
     const count = blocks(x.len);
@@ -3548,6 +4075,68 @@ fn readOrBound(x: anytype, b: ?Bound) Arg {
     }
     return read(x);
 }
+fn writeOrBound(x: anytype, b: ?Bound) Arg {
+    if (b) |ref| {
+        if (ref.offset % 16 == 0) return boundRead(ref);
+    }
+    return write(x);
+}
+
+fn bf16PackHostMt(src: []const f32, dst: []u16, pool: *Pool) void {
+    const V8u = @Vector(8, u32);
+    const Job = struct {
+        src: []const f32,
+        dst: []u16,
+        workers: usize,
+        fn run(j: *@This(), w: usize) void {
+            const n = j.src.len;
+            const chunk = (n + j.workers - 1) / j.workers;
+            const lo = @min(w * chunk, n);
+            const hi = @min(lo + chunk, n);
+            var i = lo;
+            while (i + 8 <= hi) : (i += 8) {
+                const vf: @Vector(8, f32) = j.src[i..][0..8].*;
+                const bits: V8u = @bitCast(vf);
+                const abs_bits = bits & @as(V8u, @splat(0x7FFF_FFFF));
+                const is_nan = abs_bits > @as(V8u, @splat(0x7F80_0000));
+                const nan_res = (bits >> @splat(16)) | @as(V8u, @splat(0x0040));
+                const rounded = (bits +% @as(V8u, @splat(0x7FFF)) +% ((bits >> @splat(16)) & @as(V8u, @splat(1)))) >> @splat(16);
+                const out_u32 = @select(u32, is_nan, nan_res, rounded);
+                const out_u16: @Vector(8, u16) = @truncate(out_u32);
+                j.dst[i..][0..8].* = out_u16;
+            }
+            while (i < hi) : (i += 1) j.dst[i] = f32ToBf16(j.src[i]);
+        }
+    };
+    const workers = pool.threads.len + 1;
+    var job = Job{ .src = src, .dst = dst, .workers = workers };
+    if (workers > 1) pool.run(workers, &job, Job.run) else job.run(0);
+}
+
+fn bf16UnpackHostMt(src: []const u16, dst: []f32, pool: *Pool) void {
+    const V8u = @Vector(8, u32);
+    const Job = struct {
+        src: []const u16,
+        dst: []f32,
+        workers: usize,
+        fn run(j: *@This(), w: usize) void {
+            const n = j.src.len;
+            const chunk = (n + j.workers - 1) / j.workers;
+            const lo = @min(w * chunk, n);
+            const hi = @min(lo + chunk, n);
+            var i = lo;
+            while (i + 8 <= hi) : (i += 8) {
+                const in_u16: @Vector(8, u16) = j.src[i..][0..8].*;
+                const shifted: V8u = @as(V8u, in_u16) << @splat(16);
+                j.dst[i..][0..8].* = @bitCast(shifted);
+            }
+            while (i < hi) : (i += 1) j.dst[i] = @bitCast(@as(u32, j.src[i]) << 16);
+        }
+    };
+    const workers = pool.threads.len + 1;
+    var job = Job{ .src = src, .dst = dst, .workers = workers };
+    if (workers > 1) pool.run(workers, &job, Job.run) else job.run(0);
+}
 fn write(x: anytype) Arg {
     const bytes = std.mem.sliceAsBytes(x);
     return .{ .size = bytes.len, .dst = bytes };
@@ -3617,6 +4206,9 @@ const entries = [_][:0]const u8{
     "bf16_unpack",
     "axpy_f32",
     "scale_f32",
+    "unscale_f32",
+    "adamw_check",
+    "adamw_apply",
     "collapse_fwd",
     "collapse_bwd",
     "expand_fwd",
@@ -3641,6 +4233,8 @@ const Batch = struct {
     ops: ?*const Ops = null,
     slots: [96]struct { entry: metal_ctx.PoolEntry, dst: ?[]u8 } = undefined,
     used: usize = 0,
+    pooled_bytes: usize = 0,
+    has_host_dst: bool = false,
     pass: ?metal.Pass = null,
 
     fn tryZeroCopy(self: *const Batch, arg: Arg) ?Bound {
@@ -3665,6 +4259,8 @@ const Batch = struct {
                 const entry = try self.ctx.acquirePooled(arg.size);
                 self.slots[self.used] = .{ .entry = entry, .dst = arg.dst };
                 self.used += 1;
+                self.pooled_bytes += entry.cap;
+                if (arg.dst != null) self.has_host_dst = true;
                 buffers[i] = .{ .buffer = entry.buf, .offset = 0 };
                 if (arg.src) |src| @memcpy(entry.buf.bytes()[0..src.len], src);
             }
@@ -3702,6 +4298,7 @@ const Batch = struct {
             std.mem.eql(u8, name, "copy_f32") or
             std.mem.eql(u8, name, "axpy_f32") or
             std.mem.eql(u8, name, "scale_f32") or
+            std.mem.eql(u8, name, "unscale_f32") or
             std.mem.eql(u8, name, "round_bf16") or
             std.mem.eql(u8, name, "bf16_pack") or
             std.mem.eql(u8, name, "bf16_unpack") or
@@ -5332,6 +5929,183 @@ const shader: [:0]const u8 =
     \\kernel void mqa_attn_bwd_dkv(MQA_INPUT, MQA_GRADS, GRID) {
     \\    threadgroup MqaShared tg;
     \\    mqa<KeyGrad>(p,group,lane,tg,q,kv,ck,sel,sink,y,lse,dy,centers,dq,dsink,dk,dc);
+    \\}
+    \\
+    \\inline float unscale_one(float x, ulong denom_sig, int denom_exp, uint denom_neg) {
+    \\    uint xbits = as_type<uint>(x);
+    \\    uint out_sign = ((xbits >> 31) ^ denom_neg) << 31;
+    \\    uint x_raw_exp = (xbits >> 23) & 0xFFu;
+    \\    uint x_raw_frac = xbits & 0x7FFFFFu;
+    \\    if (x_raw_exp == 0xFFu) {
+    \\        return (x_raw_frac != 0u) ? x : as_type<float>(out_sign | 0x7F800000u);
+    \\    }
+    \\    if (x_raw_exp == 0u && x_raw_frac == 0u) return as_type<float>(out_sign);
+    \\    ulong x_sig;
+    \\    int x_exp;
+    \\    if (x_raw_exp == 0u) {
+    \\        uint lz = clz(x_raw_frac) - 8u;
+    \\        x_sig = ulong(x_raw_frac) << lz;
+    \\        x_exp = -126 - int(lz);
+    \\    } else {
+    \\        x_sig = (1ul << 23) | ulong(x_raw_frac);
+    \\        x_exp = int(x_raw_exp) - 127;
+    \\    }
+    \\    ulong rem = x_sig << 29;
+    \\    int q_exp = x_exp - denom_exp;
+    \\    if (rem < denom_sig) {
+    \\        rem <<= 1;
+    \\        q_exp -= 1;
+    \\    }
+    \\    if (q_exp > 127) return as_type<float>(out_sign | 0x7F800000u);
+    \\    if (q_exp < -150) return as_type<float>(out_sign);
+    \\    int nbits = (q_exp >= -126) ? 24 : (q_exp + 150);
+    \\    uint q_int = 0u;
+    \\    for (int i = 0; i < nbits; ++i) {
+    \\        q_int <<= 1u;
+    \\        if (rem >= denom_sig) {
+    \\            rem -= denom_sig;
+    \\            q_int |= 1u;
+    \\        }
+    \\        rem <<= 1;
+    \\    }
+    \\    if (rem > denom_sig || (rem == denom_sig && (q_int & 1u) != 0u)) {
+    \\        q_int += 1u;
+    \\    }
+    \\    if (q_exp >= -126) {
+    \\        if (q_int == 0x01000000u) {
+    \\            q_int = 0x00800000u;
+    \\            q_exp += 1;
+    \\            if (q_exp > 127) return as_type<float>(out_sign | 0x7F800000u);
+    \\        }
+    \\        return as_type<float>(out_sign | (uint(q_exp + 127) << 23) | (q_int & 0x7FFFFFu));
+    \\    }
+    \\    return as_type<float>(out_sign | q_int);
+    \\}
+    \\kernel void unscale_f32(OUT(0,x), GRID) {
+    \\    ulong i = INDEX * 4ul;
+    \\    ulong denom_sig = p.k;
+    \\    int denom_exp = as_type<int>(p.lo);
+    \\    uint denom_neg = p.hi;
+    \\    if (i + 4ul <= p.n) {
+    \\        if (p.flag != 0u) {
+    \\            *(device float4*)(x + i) = float4(NAN);
+    \\        } else {
+    \\            float4 v = *(device float4*)(x + i);
+    \\            v = float4(
+    \\                unscale_one(v.x, denom_sig, denom_exp, denom_neg),
+    \\                unscale_one(v.y, denom_sig, denom_exp, denom_neg),
+    \\                unscale_one(v.z, denom_sig, denom_exp, denom_neg),
+    \\                unscale_one(v.w, denom_sig, denom_exp, denom_neg)
+    \\            );
+    \\            *(device float4*)(x + i) = v;
+    \\        }
+    \\    } else {
+    \\        for (ulong k = i; k < p.n; ++k) {
+    \\            x[k] = (p.flag != 0u) ? NAN : unscale_one(x[k], denom_sig, denom_exp, denom_neg);
+    \\        }
+    \\    }
+    \\}
+    \\
+    \\struct AdamwTensorDesc {
+    \\    ulong offset;
+    \\    ulong numel;
+    \\    uint start_block;
+    \\    uint end_block;
+    \\    uint unit_idx;
+    \\    float lr;
+    \\};
+    \\struct AdamwHyper {
+    \\    uint n_descs;
+    \\    uint _pad;
+    \\    float beta1;
+    \\    float beta2;
+    \\    float one_minus_b1;
+    \\    float one_minus_b2;
+    \\    float eps;
+    \\    float weight_decay;
+    \\};
+    \\inline uint adamw_find_desc(device const AdamwTensorDesc* descs, uint n_descs, uint grp) {
+    \\    uint lo = 0u, hi = n_descs;
+    \\    while (lo < hi) {
+    \\        uint mid = (lo + hi) >> 1;
+    \\        if (grp < descs[mid].end_block) hi = mid;
+    \\        else lo = mid + 1u;
+    \\    }
+    \\    return lo;
+    \\}
+    \\kernel void adamw_check(
+    \\    device const float* p_buf [[buffer(0)]],
+    \\    device const float* g_buf [[buffer(1)]],
+    \\    device const float* m_buf [[buffer(2)]],
+    \\    device const float* v_buf [[buffer(3)]],
+    \\    device const AdamwTensorDesc* descs [[buffer(4)]],
+    \\    device atomic_uint* unit_bad [[buffer(5)]],
+    \\    constant AdamwHyper& h [[buffer(6)]],
+    \\    GRID) {
+    \\    if (h.n_descs == 0u) return;
+    \\    uint ti = adamw_find_desc(descs, h.n_descs, group);
+    \\    if (ti >= h.n_descs) return;
+    \\    AdamwTensorDesc d = descs[ti];
+    \\    ulong base = ulong(group - d.start_block) * 512ul + ulong(lane);
+    \\    float lr = d.lr;
+    \\    float decay = 1.0f - lr * h.weight_decay;
+    \\    uint bad = 0u;
+    \\    for (ulong s = 0ul; s < 512ul; s += 128ul) {
+    \\        ulong i = base + s;
+    \\        if (i < d.numel) {
+    \\            ulong idx = d.offset + i;
+    \\            float xv = p_buf[idx];
+    \\            float gv = g_buf[idx];
+    \\            float mv = m_buf[idx];
+    \\            float vv = v_buf[idx];
+    \\            float gg = gv * gv;
+    \\            bool ok = isfinite(gv) && isfinite(gg);
+    \\            if (ok) {
+    \\                float first = h.beta1 * mv + h.one_minus_b1 * gv;
+    \\                float second = h.beta2 * vv + (h.one_minus_b2 * gv) * gv;
+    \\                float nx = xv * decay - (lr * first) / (sqrt(second) + h.eps);
+    \\                ok = isfinite(first) && isfinite(second) && isfinite(nx);
+    \\            }
+    \\            if (!ok) bad = 1u;
+    \\        }
+    \\    }
+    \\    if (simd_any(bad != 0u) && (lane & 31u) == 0u) {
+    \\        atomic_store_explicit(&unit_bad[d.unit_idx], 1u, memory_order_relaxed);
+    \\    }
+    \\}
+    \\kernel void adamw_apply(
+    \\    device float* p_buf [[buffer(0)]],
+    \\    device const float* g_buf [[buffer(1)]],
+    \\    device float* m_buf [[buffer(2)]],
+    \\    device float* v_buf [[buffer(3)]],
+    \\    device const AdamwTensorDesc* descs [[buffer(4)]],
+    \\    device const uint* unit_bad [[buffer(5)]],
+    \\    constant AdamwHyper& h [[buffer(6)]],
+    \\    GRID) {
+    \\    if (h.n_descs == 0u) return;
+    \\    uint ti = adamw_find_desc(descs, h.n_descs, group);
+    \\    if (ti >= h.n_descs) return;
+    \\    AdamwTensorDesc d = descs[ti];
+    \\    if (unit_bad[d.unit_idx] != 0u) return;
+    \\    ulong base = ulong(group - d.start_block) * 512ul + ulong(lane);
+    \\    float lr = d.lr;
+    \\    float decay = 1.0f - lr * h.weight_decay;
+    \\    for (ulong s = 0ul; s < 512ul; s += 128ul) {
+    \\        ulong i = base + s;
+    \\        if (i < d.numel) {
+    \\            ulong idx = d.offset + i;
+    \\            float xv = p_buf[idx];
+    \\            float gv = g_buf[idx];
+    \\            float mv = m_buf[idx];
+    \\            float vv = v_buf[idx];
+    \\            float first = h.beta1 * mv + h.one_minus_b1 * gv;
+    \\            float second = h.beta2 * vv + (h.one_minus_b2 * gv) * gv;
+    \\            float nx = xv * decay - (lr * first) / (sqrt(second) + h.eps);
+    \\            m_buf[idx] = first;
+    \\            v_buf[idx] = second;
+    \\            p_buf[idx] = nx;
+    \\        }
+    \\    }
     \\}
 ;
 
