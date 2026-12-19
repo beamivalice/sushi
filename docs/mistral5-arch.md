@@ -1,0 +1,139 @@
+# Mistral 5 (`mistral5` / `mistral_large5`) Architecture & Sushi Implementation
+
+Index: [AGENTS.md](../AGENTS.md#docs-index). Related: [pack-format](pack-format.md), [engine-arch-seam](engine-arch-seam.md), [engine-prefix-cache](engine-prefix-cache.md), [engine-expert-streaming](engine-expert-streaming.md).
+
+> Constraints: **Sushi Cooler only** (`cooler = .{ .opt_out = null }`, no MLX fallback; `79` precompiled Metal kernel specs in `src/mistral5/metallib.zig`), **`kv_quant = 8` only** (FP8 DSA cache), and **`pair_major` W16 `PAIR1` only** for STQ packs (`reads_pack_order = false`).
+
+---
+
+## Status & Registry
+
+- **Registry (`src/arch/registry.zig`):** `mistral5`, `model_types = { "mistral5", "mistral_large5" }`, `gate_rank = 6`, `guest = false`, `metallib = src/mistral5/metallib.zig`, `config = src/mistral5/mistral5_config.zig`.
+- **Published Pack Aliases (`src/mistral5/arch.zig`):**
+  - `nemochonk-nano:2bpw` — `beamster/NemoChonk-Nano-95B-A7B-Preview-Sushi-STQ-2bpw` (`32 GB` tier/rec, streamed)
+  - `nemochonk-nano:fast6` *(default)* — `beamster/NemoChonk-Nano-95B-A7B-Preview-Sushi` (`64 GB` tier/rec, streamed)
+  - `nemochonk-flash:2.4bpw` — `beamster/NemoChonk-Flash-422B-A24B-Preview-Sushi-STQ-2.4bpw` (`128 GB` tier/rec, streamed)
+  - `nemochonk-flash:fast6` *(default)* — `beamster/NemoChonk-Flash-422B-A24B-Preview-Sushi` (`128 GB` tier / `256 GB` rec, streamed)
+- **Defaults (`serveDefaults`):** `.ram_budget = true`; `--expert-cache-bias` supports `low` (`0.05`), `medium` (`0.15`), `high` (`0.35`), `max` (`1.0`) plus `auto` (`cache_bias_auto = true`, disabled on `hybrid_probe`).
+
+---
+
+## 1. Architecture Specification
+
+Mistral 5 checkpoints use consolidated Megatron-style sublayer indexing (`params.json` + `consolidated.safetensors.index.json`), parsed by `src/mistral5/mistral5_config.zig`. `hybrid_layer_pattern` maps each sublayer to a block: `M` (GDP mixer) or `*` (NoPE DSA full attention) opens a block, optionally followed by `-` (dense FFN) or `E` (shortcut latent MoE). Blocks without a trailing FFN (`ffn = .none`) are valid (all DSA blocks in Nano and Flash are mixer-only).
+
+| Parameter | NemoChonk Nano-95B-A7B | NemoChonk Flash-422B-A24B |
+|---|---|---|
+| `dim` / `hidden_dim` / `vocab_size` | `3072` / `12288` / `262144` | `5632` / `22528` / `262144` |
+| `n_layers` (sublayers) -> `n_blocks` | `72` -> `40` (`32` GDP, `8` DSA) | `92` -> `52` (`40` GDP, `12` DSA) |
+| FFN blocks | `4` dense (`0, 1, 38, 39`), `28` MoE (`3..37`), `8` none | `4` dense, `36` MoE, `12` none |
+| `max_position_embeddings` / `norm_eps` | `1,048,576` / `1e-5` | `1,048,576` / `1e-5` |
+| Attention (DSA, NoPE MQA) | `16` Q / `1` KV, `head_dim = 256` | `32` Q / `1` KV, `head_dim = 256` |
+| DSA Indexer (`fp8_indexer = true`) | `4` heads × `128`, `topk = 2048`, `eps = 1e-6` | `8` heads × `128`, `topk = 2048`, `eps = 1e-6` |
+| GDP Mixer (`qk=128`, `v=64`, `conv=4`, `hh=3`) | `24` QK/V heads, `lower_bound = null` | `40` QK/V heads, `lower_bound = -20.0` |
+| MoE (`512` experts, `top_k = 10`, `1` shared) | `latent = 768`, `expert_h = 4096`, `bias = score` | `latent = 1536`, `expert_h = 7168`, `bias = logit` |
+| Upstream trunk quantization | `fp8_e4m3` block `1×32` (`fp8_trunk = true`) | BF16 (`fp8_trunk = false`) |
+| MTP head (`n_layers = 1`, `depth = 3`, MoE+DSA) | `shortcut_moe = true`, `4` idx heads | `shortcut_moe = false`, `8` idx heads |
+
+### 1.1 Wide Residuals (`mistral5_wide_res.zig`)
+- Three FP32 residual streams per token (`num_streams = 3`, `max_forget = 0.1`, `dim <= 8192`).
+- **Read:** weighted sum with `sigmoid(read_logit)` across the 3 streams, rounded to **BF16** before RMSNorm (`wide.readRotated` optionally fuses a dual mixer+shortcut read, H128 rotation for `FAST6-G1` decode, or INT8 pre-quantization for `FAST6-G1` NAX prefill).
+- **Write:** `s[k] = s[k] * (1 - max_forget * sigmoid(-retention_logit[k])) + (update + extra) * 2 * sigmoid(write_logit[k])` in FP32.
+- Final readout combines the 3 streams via `wide_residual_readout.read_logit` before `model.norm` and FP32 `lm_head` (`unemb_logits_in_fp32 = true`).
+
+### 1.2 Gated Delta Product (GDP) Mixer (`mistral5_gdp.zig`, `mistral5_gdp_prefill.zig`)
+- Recurrent linear attention with `qk_head_dim = 128`, `v_head_dim = 64`, `conv_kernel_size = 4`, and `num_householder = 3` sequential Householder delta updates per token.
+- Depthwise causal `conv4` + SiLU across `channels = n_heads * (128 + 3 * (128 + 64)) = n_heads * 704`; L2-normalized Q (scaled by `1/sqrt(128)`) and K (`l2_eps = 1e-6`).
+- Softplus log-decay `g = -exp(A_log) * softplus(decay + dt_bias)` clamped by optional `lower_bound` (`-20.0` on Flash); per-update `sigmoid(beta)`.
+- Mamba2-style gated RMSNorm (`norm_before_gate = false`: multiply by `silu(gate)` before RMSNorm).
+- State per GDP block: FP32 recurrent matrix `[n_heads, 64, 128]` + FP32 3-row conv history `[3, channels]` (`31.65 MB` total on Nano, `65.95 MB` on Flash).
+
+### 1.3 NoPE MQA + DSA Sparse Attention (`mistral5_attn.zig`, `mistral5_index.zig`)
+- Pure NoPE MQA (`n_kv_heads = 1`, `head_dim = 256`, scale `1/16 = 0.0625`).
+- Contiguous byte caches: trunk DSA stores FP8 E4M3 K+V with per-128-element F32 scales (`528 B/tok` = `2 × (256 + 2×4)`) plus a `132 B/tok` FP8 E4M3 indexer key (`128 + 4`). Total trunk KV+index: **`660 B/tok`** per DSA layer (`5,280 B/tok` Nano, `7,920 B/tok` Flash).
+- Dense attention for `visible <= 2048`; sparse top-2048 selection (`dsa.topk = 2048`) via causal FP8 indexer beyond 2048 tokens. Long decode merges FP32 split numerators before single BF16 output rounding.
+
+### 1.4 Dense FFN & Shortcut Latent MoE (`mistral5_mlp.zig`, `mistral5_moe.zig`, `mistral5_mxfp4_nax.zig`, `mistral5_pair1_moe.zig`)
+- **Activation:** `squared_relu` with tanh clamp (`scale = 16.0`): `y = max(0, bf16(16 * tanh(bf16(x) / 16)))`, output `bf16(y * y)`.
+- **Shortcut Latent MoE:** reads the pre-attention residual stream via `shortcut_wide_residual` + `shortcut_norm` (`shortcut_moe_pos1 = true`), projects into `latent_dim` (`768` Nano / `1536` Flash) with latent RMSNorm, routes `top_k = 10` of `512` experts (`NORMALIZED_SIGMOID`, `routed_scale = 3.16`, load-balancing bias in `.score` space on Nano and `.logit` space on Flash), runs 2-matrix experts (`w1`: `latent -> expert_h`, `w2`: `expert_h -> latent`), adds 1 shared expert, and projects back to `dim`.
+- **Expert backends:**
+  - **Raw MXFP4** (`mxfp4_w12`): FP4 E2M1 + UE8M0 block-32 scales; NAX INT8-activation path on M5 (`matrix_g17`, `rows >= 16` and 64-aligned dims), FP32-hidden SIMD path otherwise.
+  - **Lossless Ragged MXFP4** (`mxfp4_w12_ragged`, `mistral5_lossless_kernels.zig`): zero-row-trimmed ragged MXFP4 banks (`sushi_mistral5_pack.format = "mistral5_lossless_v1"`). Enters NAX when sorted (`rows >= 25` via `nax_min_rows`, overridable with `SUSHI_M5_NAX_MIN_ROWS` clamped `8..64`, or `pairs > 512`).
+  - **STQ `PAIR1`** (`pair1_w12`, `mistral5_pair1_moe.zig`): `pair_major` W16 `pair1-w16-v1` codebook (`rates` `24..64` in steps of 2; `sushi_mistral5_pack.format = "mistral5_stq_v1"`, `clamp_scale == 16`, `top_k <= 16`). Decode uses FP32 for `m == 1`; on M5 (`matrix_g17`), multi-row `m >= 2` uses INT8 NAX.
+  - **Hybrid Probe (`hybrid_probe = true`):** STQ metadata allowing mixed `PAIR1` + MXFP4 banks in a single resident-only probe (`expertStream` forces `.resident_only = true`).
+
+---
+
+## 2. Pack Formats & Dense Codecs (`mistral5_config.zig`, `mistral5_weights.zig`)
+
+`params.json` optionally carries `sushi_mistral5_pack` (`pack_version = 1`):
+
+| Pack Format | `expert_format` | `trunk_codec` | `output_codec` / `embedding_codec` | `vision_codec` |
+|---|---|---|---|---|
+| Raw upstream | `mxfp4` (dense) | `mxfp8` (Nano) / `bf16` (Flash) | `bf16` | `bf16` |
+| `mistral5_lossless_v1` (`fast6`) | `mxfp4` (ragged) | `fast6_g1` (default) or `fast8` | `fast8` (default), `bf16`, or `fast6_g1` | `fast8` (`bento` default) or `bf16` (omitted-field fallback) |
+| `mistral5_stq_v1` (`2bpw`/`2.4bpw`) | `pair1` (W16 `pair_major`) | `fast6_g1` (default) or `fast8` | `fast8` (default), `bf16`, or `fast6_g1` | `fast8` (`bento` default) or `bf16` (omitted-field fallback) |
+
+- `FAST6-G1` packs weights as INT32 + F32 scales (`fast6_dense.zig`), supports shared multi-projection dispatch (`fast6.linearShared`) and fused H128 rotation / pre-quantization in `mistral5_forward.zig`.
+- `FAST8` stores INT8 weights + F16 per-128 scales (`fast8_dense.zig`). Vision `fast8` quantizes all `213` eligible 2D matrices (`3.34 GiB -> 1.70 GiB` Nano; `3.39 GiB -> 1.72 GiB` Flash).
+- Widened scalar control tensors (`.read_logit`, `.write_logit`, `.retention_logit`, `.A_log`, `.dt_bias`) are promoted from BF16 to FP32 at load and billed `2×` in `heldTensorBytes`.
+
+---
+
+## 3. Speculative Decoding (MTP-1 Recurrent Drafter)
+
+Implemented in `src/mistral5/mistral5_mtp.zig`, `src/mistral5/mistral5_drafter.zig`, and `src/mistral5/mistral5_shortlist.zig` on the shared `drafter_round.Rounds` loop (`head_kind = .mtp`):
+
+- **Single shared layer reused recurrently:** checkpoint trains `n_layers = 1` to `checkpoint_depth = 3` (MoE + NoPE DSA, `shortcut_moe = true` on Nano / `false` on Flash). Sushi reuses the layer up to `depth = 7` (`max_rows = 8`), halting early when cumulative probability `< 0.20` (`early_stop_cum_p`) or step `i >= 1` has `p < 0.28`.
+- **Stays resident beside streamed experts:** `streamed_mtp_head` supports `.mxfp4_w12`, `.mxfp4_w12_ragged`, and `.pair1_w12`; skipped completely when `--no-mtp` (`skips_mtp_weights_when_off = true`).
+- **MTP KV precision:** `applyRuntimeFlags(true)` enables FP8 KV (`660 B/tok`) on the MTP head by default (`--mtp-head-kv-quant` is a no-op alias on Mistral 5); BF16 MTP KV is `1,156 B/tok`.
+- **Greedy & sampled drafting:** greedy drafting uses a persistent coarse-2 sign-bit + row-mean shortlist (`mistral5_shortlist.zig`, `draftTableBytes`) over `lm_head` to pick top-bucket candidates and rerank; stochastic drafting (`draftSampled`, `stochasticDraftEnabled = true`) evaluates full FP32 `lm_head` logits and draws with deterministic RNG salts.
+- **Width exactness & copy arm:** `FAST6-G1`, `FAST8`, and ragged MXFP4 keep bit-exact dot order across `1..8` rows (`widthExact = true`), enabling the prompt-lookup `copyArm`. On M5 (`matrix_g17`) with `PAIR1` experts, `m == 1` uses FP32 decode while `m >= 2` uses INT8 NAX, so `widthExact` returns `false` and `copyArm` is disabled.
+- **Cost priors (`soloCostPriors`, resident loads only):** Nano (`dim <= 4096`): `plain 7.8 / step 0.7 / draft 0.8 ms`; Flash (`dim > 4096`): `plain 20.5 / step 2.2 / draft 1.0 ms`. `SUSHI_MISTRAL5_MTP_ROWS` configures diagnostic row sweeps.
+- **Concurrency & Packed Prefill (`mistral5_sched.zig`):** schedules up to `64` concurrent slots (`max_concurrent_slots`, `row_cap_override = 128` rows) for joined plain decode, variable-width batched MTP drafting/verification (`draftBatch`), and packed multi-prompt text prefill (disabled when `cache_bias != 0`).
+
+---
+
+## 4. Vision (`Pixtral`) & Chat Template (`Tekken v15`)
+
+- **Vision (`mistral5_vision.zig`, `mistral5_media.zig`):**
+  - `30`-layer Pixtral ViT: `hidden = 2048`, `intermediate = 6144`, `16` heads (`head_dim = 128`), `patch = 14`, `spatial_merge = 2`, `max_image_size = 1540` (`110×110` patches -> max `3,025` merged rows), 2D RoPE `theta = 10000`, pre-projector LayerNorm + `patch_merge` (`8192 -> 2048`) + 2-layer tanh-GELU adapter (`2048 -> dim -> dim`, no bias).
+  - Preprocessing matches `mistral_common`: scale longest side to `<= 1540`, round dimensions up to multiples of `28` (`patch * merge`), float32 **bicubic (`INTER_CUBIC`, `a = -0.75`)** resize, CLIP normalization (`mean = [0.48145466, 0.4578275, 0.40821073]`, `std = [0.26862954, 0.26130258, 0.27577711]`).
+  - Token expansion: each merged row emits `(w/2)` copies of `[IMG]` (`10`) followed by `[IMG_BREAK]` (`12`), or `[IMG_END]` (`13`) on the final row. Video is not served (`serves_video = false`).
+- **Chat Template & Effort (`mistral5_chat.zig`, `mistral5_flags.zig`):**
+  - Pinned `mistral_common` v15 template (`renders_own_chat_template = true`, `tests/dump_mistral5_template.py` 29-case oracle): `<s>`, `[SYSTEM_PROMPT]`, `[AVAILABLE_TOOLS]`, `[MODEL_SETTINGS]{"reasoning_effort": "..."}[/MODEL_SETTINGS]`, `[INST]`/`[/INST]`, `[TOOL_RESULTS]`, `</s>` (EOS `2`).
+  - `reasoning_effort`: `low`, `high` *(default)*, `max`; thinking-off is refused with HTTP 400.
+  - Thinking tags: `[THINK]` / `[/THINK]`. Tool calls: Tekken dialect `[TOOL_CALLS]name([CALL_ID]id)?[ARGS]{...}` (parallel calls supported; `orderMessages` reorders tool-result runs to match call order because v15 prompts omit call IDs).
+  - Sampling defaults: `temperature = 1.0`, `top_p = 1.0`, `min_p = 0.005`.
+
+---
+
+## 5. Memory Bill, Prefix Cache & SSD KV-Offload
+
+- **Per-Token & Fixed State (`mistral5_bill.zig`, `mistral5_state.zig`):**
+  - **Billing mode:** runs off-ledger on Cooler's pool via `billing_traits` (`request_bill`, `prefill_chunk_cap`, `session_bytes`, `slot_ring`, `transient_reserve`); `mistral5_bill.ledgerTerms` exists internally, but `src/mistral5/arch.zig` does not wire `billing_traits.ledger_terms` or a D97 `ArenaHost` planner yet.
+  - **Nano:** `5,280 B/tok` trunk (`8 × 660 B`) + `660 B/tok` FP8 MTP (`1,156 B/tok` BF16); fixed GDP state `31,653,888 B` (`30.19 MiB`).
+  - **Flash:** `7,920 B/tok` trunk (`12 × 660 B`) + `660 B/tok` FP8 MTP (`1,156 B/tok` BF16); fixed GDP state `65,945,600 B` (`62.89 MiB`).
+  - Prefill chunk cap (`prefillChunkCap`): allows up to `free / 2` for chunk scratch while reserving `ctx_kv_bytes + 512 MiB` safety floor.
+- **Prefix Cache (`mistral5_prefix.zig`, `arch.zig`):**
+  - Detached restore points on `checkpoint_stride = 4096`; RAM keeps `checkpointMax = 1` (+ replacement), SSD keeps `disk_checkpoint_cap` (`default_disk_checkpoint_cap`).
+  - Cache layout namespaces (`cacheLayoutNamespace`):
+    - RAM/SSD KV: `"mistral5-gdp-dsa-v2"`, `"mistral5-gdp-dsa-mtp-v2"`, `"mistral5-gdp-dsa-mtp-fp8-v2"`.
+    - With `--kv-offload on`: appends `"-kvoff1"` (e.g. `"mistral5-gdp-dsa-mtp-fp8-v2-kvoff1"`).
+  - MTP DSA cache trails trunk position by `1` token (`pos - 1`), plus the `1 × dim` BF16 handover `hidden`.
+- **SSD KV-Offload (`mistral5_offload.zig`, `mistral5_slab_layout.zig`, `bill.kv_offload`):**
+  - Policy: `.host_predictive_exact`. Keeps GDP state, FP8 DSA index keys (`132 B/tok/layer`), and the `u32` page index (`pageIndexBytesPerToken`) resident in RAM; offloads only DSA KV (trunk + optional MTP) to a unified `16 KiB` (`16,384 B`) `MTLStorageModeShared` slab pool.
+  - One `16 KiB` slab packs **`31` FP8 rows** (`16,368 B`, 99.9% density) or **`16` BF16 rows** (`16,384 B`, 100% density); GPU addressing uses bit-packed `phys_row = (slab_id << 5) | sub_row`.
+  - Two runtime read paths: zero-event **Direct-LUT** while pages fit in the RAM slab pool, transitioning seamlessly to **Split-CB SSD** (`MTLSharedEvent`, `W_INFLIGHT = 32`, `ssd_io_governor` coordination with expert streaming) when pool headroom tightens.
+  - Prefix cache persistence under offload writes DSA KV to `<tier.root>/kvp/e<id>.kvp` sidecars instead of copying KV rows back into RAM.
+
+---
+
+## 6. Calibration Capture, Module Tree & Tests
+
+- **Calibration (`mistral5_calib_capture.zig`):** resident capture backing `arch.kld` with resumable `calib_meta.json` (Fisher statistics, token/window offsets, per-bank binary streams).
+- **Module Tree (`src/mistral5/`):**
+  - **Host-tier:** `mistral5_config.zig`, `mistral5_chat.zig`, `mistral5_flags.zig`, `mistral5_bill.zig`, `mistral5_slab_layout.zig`, `mistral5_fixtures.zig`.
+  - **Cooler Kernels (`metallib.zig`, 79 specs):** `mistral5_wide_res.zig`, `mistral5_gdp.zig`, `mistral5_gdp_prefill.zig`, `mistral5_gdp_trace.zig`, `mistral5_attn.zig`, `mistral5_index.zig`, `mistral5_mlp.zig`, `mistral5_moe.zig`, `mistral5_mxfp4_nax.zig`, `mistral5_lossless_kernels.zig`, `mistral5_pair1_moe.zig`, `mistral5_shortlist.zig`.
+  - **Runtime & Serving:** `arch.zig`, `mistral5_model.zig`, `mistral5_forward.zig`, `mistral5_weights.zig`, `mistral5_store.zig`, `mistral5_load.zig`, `mistral5_state.zig`, `mistral5_stream.zig`, `mistral5_mtp.zig`, `mistral5_drafter.zig`, `mistral5_sched.zig`, `mistral5_prefix.zig`, `mistral5_offload.zig`, `mistral5_vision.zig`, `mistral5_media.zig`, `mistral5_contract.zig`, `mistral5_calib_capture.zig`, `arch_tests.zig`, `mistral5_batch_test.zig`, `mistral5_offload_test.zig`.
+- **Tests & Oracles:** `tests/dump_mistral5_template.py`, `tests/dump_mistral5_tiny.py`, `tests/test_mistral5_prompt_tokens.sh`.
