@@ -701,12 +701,9 @@ test "mistral5 Nano non-NAX prefill scratch stays below 2229 MiB headroom throug
     const no_nax = dev.forceMatrix(false);
     defer no_nax.end();
 
-    // Dense scratch dominates at the first two rungs, then the routed peak takes over.
-    const dense_per_row = 3072 * (3 * 4 + 6) + 12288 * 6;
-    for ([_]u64{ 512, 1024 }) |rows| {
-        const dense = 192 * mb + rows * dense_per_row;
-        try t.expectEqual(dense + dense / 4, prefillScratchBytes(&raw_nano, rows));
-    }
+    // Routed peak scales linearly across all prefill rungs after #1265 removed the +192 MiB dense add-on.
+    try t.expectEqual(@as(u64, 512 * 332_800), prefillScratchBytes(&raw_nano, 512));
+    try t.expectEqual(@as(u64, 325 * mb), prefillScratchBytes(&raw_nano, 1024));
     try t.expectEqual(@as(u64, 650 * mb), prefillScratchBytes(&raw_nano, 2048));
     try t.expectEqual(@as(u64, 1300 * mb), prefillScratchBytes(&raw_nano, 4096));
 

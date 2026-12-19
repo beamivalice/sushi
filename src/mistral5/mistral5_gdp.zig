@@ -167,13 +167,13 @@ pub const conv_source =
     \\const size_t t0 = size_t(threadgroup_position_in_grid.y)*32;
     \\const size_t total = size_t(q_shape[0]);
     \\const size_t count = threadgroups_per_grid.y == 1 ? total : min(size_t(32),total-t0);
-    ++ "\n" ++ conv_init ++ "\nfor (int t=0; size_t(t)<count; ++t) {\n" ++ conv_row ++ "\n" ++
+++ "\n" ++ conv_init ++ "\nfor (int t=0; size_t(t)<count; ++t) {\n" ++ conv_row ++ "\n" ++
     // Tile zero owns in-place history so the final tile cannot overwrite its inputs.
     \\if (t0 != 0) return;
     \\if (count < total)
     \\  for (uint r=0; r<3; ++r)
     \\    p[r] = float4(*reinterpret_cast<const device bfloat4*>(src+(total-3+r)*src_stride+src_col));
-    ++ "\n" ++ conv_store;
+++ "\n" ++ conv_store;
 // Each SIMD group owns one Q/K vector or two V vectors.
 const conv_init =
     \\const uint c = thread_position_in_grid.x * 4;
@@ -259,7 +259,7 @@ pub const gate_source =
     \\const size_t i = row*size_t(HEADS)*32u+c;
     \\const size_t off = PACKED ? (row*386u+352u)*size_t(HEADS)+c : i;
     \\float2 y = reinterpret_cast<const device float2*>(result)[i];
-    ++ "\n" ++ gate_body;
+++ "\n" ++ gate_body;
 
 const gate_body =
     \\float2 g = float2(reinterpret_cast<const device bfloat2*>(wo_gate)[off]);
@@ -897,8 +897,8 @@ test "GDP prefill grid covers each state row and convolution tail" {
     const prefill = @import("mistral5_gdp_prefill.zig");
     for ([_]c_int{ 24, 40 }) |nh| {
         const step = prefill.launch(nh);
-        try std.testing.expectEqual(nh * dv * 32, step.grid[0]);
-        try std.testing.expectEqual(nh * 8, @divExact(step.grid[0], step.group[0]));
+        try std.testing.expectEqual(nh * @divExact(dv, 2) * 32, step.grid[0]);
+        try std.testing.expectEqual(nh * 4, @divExact(step.grid[0], step.group[0]));
     }
     for ([_]c_int{ 63, 64, 65, 8192 }, [_]c_int{ 1, 2, 3, 256 }) |rows, tiles|
         try std.testing.expectEqual(tiles, convTiles(rows));
