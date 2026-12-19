@@ -38,17 +38,6 @@ pub const Geometry = struct {
     }
 };
 
-// Default Nano geometry kept for unit tests and reference helpers.
-pub const nano = Geometry.init(24);
-pub const flash = Geometry.init(40);
-pub const heads = nano.heads;
-pub const q_dim = nano.q_dim;
-pub const k_dim = nano.k_dim;
-pub const output_dim = nano.output_dim;
-pub const channels = nano.channels;
-pub const projected = nano.projected;
-pub const gate_dim = nano.gate_dim;
-
 pub const Options = struct {
     eps: f32 = 1e-5,
     lower_bound: ?f32 = null,
@@ -154,16 +143,11 @@ pub fn rowCpuFor(
     }
 }
 
-/// FP32 oracle for one Nano-geometry packed projected row.
-pub fn rowCpu(state: *[heads][dv][dk]f32, history: *[3][channels]f32, x: *const [projected]f32, gates: *const [gate_dim]f32, conv: *const [channels][4]f32, a: [heads]f32, bias: [heads]f32, weight: *const [output_dim]f32, opts: Options, out: *[output_dim]f32) void {
-    rowCpuFor(heads, state, history, x, gates, conv, a, bias, weight, opts, out);
-}
-
 fn convTiles(rows: c_int) c_int {
     return if (rows < 64) 1 else 1 + @divTrunc(rows - 1, 32);
 }
 
-pub const conv_source =
+const conv_source =
     \\const size_t t0 = size_t(threadgroup_position_in_grid.y)*32;
     \\const size_t total = size_t(q_shape[0]);
     \\const size_t count = threadgroups_per_grid.y == 1 ? total : min(size_t(32),total-t0);
@@ -175,7 +159,7 @@ pub const conv_source =
     \\    p[r] = float4(*reinterpret_cast<const device bfloat4*>(src+(total-3+r)*src_stride+src_col));
 ++ "\n" ++ conv_store;
 // Each SIMD group owns one Q/K vector or two V vectors.
-const conv_init =
+pub const conv_setup =
     \\const uint c = thread_position_in_grid.x * 4;
     \\const uint q_dim = uint(HEADS) * 128u;
     \\const uint qk_dim = 4u * q_dim;
@@ -185,17 +169,21 @@ const conv_init =
     \\const device bfloat16_t* src = PACKED || c < q_dim ? q : (c < qk_dim ? k : v);
     \\const size_t src_stride = PACKED ? size_t(HEADS)*772u : c < q_dim ? q_dim : (c < qk_dim ? k_dim : v_dim);
     \\const size_t src_col = PACKED || c < q_dim ? c : (c < qk_dim ? c - q_dim : c - qk_dim);
-    \\device float4* history = reinterpret_cast<device float4*>(hist);
-    \\float4 p[3], w[4];
-    \\for (uint r=0; r<3; ++r) p[r] = t0 != 0
-    \\  ? float4(*reinterpret_cast<const device bfloat4*>(src+(t0-3+r)*src_stride+src_col))
-    \\  : COLD ? float4(0.f) : history[(r*ch+c)/4];
+;
+pub const conv_filter =
     \\for (uint j=0; j<4; ++j) {
     \\  float4 taps = float4(reinterpret_cast<const device bfloat4*>(filter)[c+j]);
     \\  for (uint r=0; r<4; ++r) w[r][j] = taps[r];
     \\}
 ;
-const conv_row =
+const conv_init = conv_setup ++ "\n" ++
+    \\device float4* history = reinterpret_cast<device float4*>(hist);
+    \\float4 p[3], w[4];
+    \\for (uint r=0; r<3; ++r) p[r] = t0 != 0
+    \\  ? float4(*reinterpret_cast<const device bfloat4*>(src+(t0-3+r)*src_stride+src_col))
+    \\  : COLD ? float4(0.f) : history[(r*ch+c)/4];
+++ "\n" ++ conv_filter;
+pub const conv_step =
     \\  const size_t row_in = (t0+t)*src_stride + src_col;
     \\  float4 x = float4(*reinterpret_cast<const device bfloat4*>(src+row_in));
     \\  float4 y = fma(x,w[3],fma(p[2],w[2],fma(p[1],w[1],p[0]*w[0])));
@@ -207,8 +195,8 @@ const conv_row =
     \\  }
     \\  const size_t row_out = (t0+t)*ch + c;
     \\  *reinterpret_cast<device float4*>(z+row_out)=y;
-    \\}
 ;
+const conv_row = conv_step ++ "\n}";
 const conv_store =
     \\for (uint r=0; r<3; ++r)
     \\  history[(r*ch+c)/4]=p[r];
@@ -216,7 +204,7 @@ const conv_store =
 
 // One SIMD group per state row. Prefill keeps the row
 // in registers across the entire chunk, with no scratch for expanded GDN steps.
-pub const step_source = step_init ++ "\nfor (int t=0; t<z_shape[0]; ++t) {\n" ++ step_row;
+const step_source = step_init ++ "\nfor (int t=0; t<z_shape[0]; ++t) {\n" ++ step_row;
 const step_init =
     \\const uint lane = thread_index_in_simdgroup;
     \\const uint i = thread_position_in_grid.x / 32;
@@ -253,7 +241,7 @@ const step_row =
     \\state4[i*32+lane]=s;
 ;
 
-pub const gate_source =
+const gate_source =
     \\const size_t c = thread_position_in_grid.x;
     \\const size_t row = thread_position_in_grid.y;
     \\const size_t i = row*size_t(HEADS)*32u+c;
@@ -271,20 +259,47 @@ const gate_body =
     \\reinterpret_cast<device bfloat2*>(out)[i]=bfloat2(y);
 ;
 
-const wave = 8;
+pub const wave = 8;
+const digits = "01234567";
+
+pub fn slotInputs(comptime prefix: []const u8) [wave]custom.InputSlot {
+    var out: [wave]custom.InputSlot = undefined;
+    for (0..wave) |i| out[i] = mlp.input(prefix ++ digits[i .. i + 1], .float32);
+    return out;
+}
+
+pub fn slotOutputs(comptime prefix: []const u8) [wave]custom.OutputSlot {
+    var out: [wave]custom.OutputSlot = undefined;
+    for (0..wave) |i| out[i] = mlp.output(prefix ++ digits[i .. i + 1], .float32);
+    return out;
+}
+
+pub fn slotSelect(comptime ty: []const u8, comptime dst: []const u8, comptime prefix: []const u8) []const u8 {
+    var s: []const u8 = ty ++ " " ++ dst ++ " = ";
+    for (0..wave) |i| {
+        const digit = digits[i .. i + 1];
+        s = s ++ (if (i == wave - 1) prefix ++ digit ++ ";\n" else "slot_id==" ++ digit ++ " ? " ++ prefix ++ digit ++ " : ");
+    }
+    return s;
+}
+
+fn step1Householder() []const u8 {
+    var s: []const u8 = "";
+    for (0..updates) |h| {
+        const d = digits[h .. h + 1];
+        s = s ++ "  {\n" ++
+            "    const float d0 = (v" ++ d ++ "[c0]-simd_sum(dot(s0,k" ++ d ++ ")))*beta" ++ d ++ ";\n" ++
+            "    const float d1 = (v" ++ d ++ "[c1]-simd_sum(dot(s1,k" ++ d ++ ")))*beta" ++ d ++ ";\n" ++
+            "    s0 = fma(k" ++ d ++ ",float4(d0),s0);\n" ++
+            "    s1 = fma(k" ++ d ++ ",float4(d1),s1);\n" ++
+            "  }\n";
+    }
+    return s;
+}
 
 // Bind the last live slot again for padding. Only live lanes of grid.y run.
 fn batchSpec(comptime serial: custom.KernelSpec, comptime init: []const u8, comptime body: []const u8) custom.KernelSpec {
-    const name = serial.outputs[0].name;
-    var outputs: [wave + 1]custom.OutputSlot = undefined;
-    var select: []const u8 = "device float* " ++ name ++ " = ";
-    for (0..wave) |i| {
-        const digit = std.fmt.comptimePrint("{d}", .{i});
-        outputs[i] = mlp.output("slot" ++ digit, .float32);
-        select = select ++ (if (i == wave - 1) "slot" ++ digit ++ ";\n" else "slot_id==" ++ digit ++ " ? slot" ++ digit ++ " : ");
-    }
-    outputs[wave] = serial.outputs[1];
-    const out = outputs;
+    const out = slotOutputs("slot") ++ [_]custom.OutputSlot{serial.outputs[1]};
     return .{
         .name = serial.name ++ "_batch",
         .inputs = serial.inputs ++ &[_]custom.InputSlot{mlp.input("meta", .uint32)},
@@ -294,23 +309,32 @@ fn batchSpec(comptime serial: custom.KernelSpec, comptime init: []const u8, comp
         \\const uint slot_id = thread_position_in_grid.y;
         \\const int t = int(meta[0]+slot_id);
         \\const bool COLD = (meta[1] & (1u<<slot_id)) != 0;
-        ++ "\n" ++ select ++ init ++ "\n{\n" ++ body,
+        ++ "\n" ++ slotSelect("device float*", serial.outputs[0].name, "slot") ++ init ++ "\n{\n" ++ body,
     };
 }
 
 const serial_specs = [_]custom.KernelSpec{
-    .{ .name = "sushi_mistral5_gdp_conv", .source = conv_source, .inputs = &.{
-        .{ .name = "q", .ty = .{ .fixed = .bfloat16 } }, .{ .name = "k", .ty = .{ .fixed = .bfloat16 } },
-        .{ .name = "v", .ty = .{ .fixed = .bfloat16 } }, .{ .name = "filter", .ty = .{ .fixed = .bfloat16 } },
-    }, .outputs = &.{ .{ .name = "hist", .ty = .{ .fixed = .float32 } }, .{ .name = "z", .ty = .{ .fixed = .float32 } } }, .params = &.{ .{ .name = "HEADS", .kind = .fc_int }, .{ .name = "COLD", .kind = .fc_bool }, .{ .name = "PACKED", .kind = .fc_bool } } },
-    .{ .name = "sushi_mistral5_gdp_step", .source = step_source, .inputs = &.{
-        .{ .name = "z", .ty = .{ .fixed = .float32 } },    .{ .name = "decay", .ty = .{ .fixed = .bfloat16 } }, .{ .name = "beta", .ty = .{ .fixed = .bfloat16 } },
-        .{ .name = "alog", .ty = .{ .fixed = .float32 } }, .{ .name = "bias", .ty = .{ .fixed = .float32 } },
-    }, .outputs = &.{ .{ .name = "state", .ty = .{ .fixed = .float32 } }, .{ .name = "result", .ty = .{ .fixed = .float32 } } }, .params = &.{ .{ .name = "HEADS", .kind = .fc_int }, .{ .name = "COLD", .kind = .fc_bool }, .{ .name = "BOUNDED", .kind = .fc_bool }, .{ .name = "LOWER", .kind = .fc_int }, .{ .name = "PACKED", .kind = .fc_bool } } },
-    .{ .name = "sushi_mistral5_gdp_gate", .source = gate_source, .inputs = &.{
-        .{ .name = "result", .ty = .{ .fixed = .float32 } },  .{ .name = "wo_gate", .ty = .{ .fixed = .bfloat16 } },
-        .{ .name = "weight", .ty = .{ .fixed = .bfloat16 } },
-    }, .outputs = &.{.{ .name = "out", .ty = .{ .fixed = .bfloat16 } }}, .params = &.{ .{ .name = "HEADS", .kind = .fc_int }, .{ .name = "BEFORE", .kind = .fc_bool }, .{ .name = "EPS", .kind = .fc_int }, .{ .name = "PACKED", .kind = .fc_bool } } },
+    .{
+        .name = "sushi_mistral5_gdp_conv",
+        .source = conv_source,
+        .inputs = &.{ mlp.input("q", .bfloat16), mlp.input("k", .bfloat16), mlp.input("v", .bfloat16), mlp.input("filter", .bfloat16) },
+        .outputs = &.{ mlp.output("hist", .float32), mlp.output("z", .float32) },
+        .params = &.{ .{ .name = "HEADS", .kind = .fc_int }, .{ .name = "COLD", .kind = .fc_bool }, .{ .name = "PACKED", .kind = .fc_bool } },
+    },
+    .{
+        .name = "sushi_mistral5_gdp_step",
+        .source = step_source,
+        .inputs = &.{ mlp.input("z", .float32), mlp.input("decay", .bfloat16), mlp.input("beta", .bfloat16), mlp.input("alog", .float32), mlp.input("bias", .float32) },
+        .outputs = &.{ mlp.output("state", .float32), mlp.output("result", .float32) },
+        .params = &.{ .{ .name = "HEADS", .kind = .fc_int }, .{ .name = "COLD", .kind = .fc_bool }, .{ .name = "BOUNDED", .kind = .fc_bool }, .{ .name = "LOWER", .kind = .fc_int }, .{ .name = "PACKED", .kind = .fc_bool } },
+    },
+    .{
+        .name = "sushi_mistral5_gdp_gate",
+        .source = gate_source,
+        .inputs = &.{ mlp.input("result", .float32), mlp.input("wo_gate", .bfloat16), mlp.input("weight", .bfloat16) },
+        .outputs = &.{mlp.output("out", .bfloat16)},
+        .params = &.{ .{ .name = "HEADS", .kind = .fc_int }, .{ .name = "BEFORE", .kind = .fc_bool }, .{ .name = "EPS", .kind = .fc_int }, .{ .name = "PACKED", .kind = .fc_bool } },
+    },
     // One group owns a complete head for the gate's 32-lane float2 reduction.
     .{
         .name = "sushi_m5_gdp_step1",
@@ -378,35 +402,18 @@ const serial_specs = [_]custom.KernelSpec{
         \\  const float4 v1 = vec[144+row0/4];
         \\  const float4 v2 = vec[160+row0/4];
         \\  const uint c0 = row0%4, c1 = c0+1;
-        \\  {
-        \\    const float d0 = (v0[c0]-simd_sum(dot(s0,k0)))*beta0;
-        \\    const float d1 = (v0[c1]-simd_sum(dot(s1,k0)))*beta0;
-        \\    s0 = fma(k0,float4(d0),s0);
-        \\    s1 = fma(k0,float4(d1),s1);
-        \\  }
-        \\  {
-        \\    const float d0 = (v1[c0]-simd_sum(dot(s0,k1)))*beta1;
-        \\    const float d1 = (v1[c1]-simd_sum(dot(s1,k1)))*beta1;
-        \\    s0 = fma(k1,float4(d0),s0);
-        \\    s1 = fma(k1,float4(d1),s1);
-        \\  }
-        \\  {
-        \\    const float d0 = (v2[c0]-simd_sum(dot(s0,k2)))*beta2;
-        \\    const float d1 = (v2[c1]-simd_sum(dot(s1,k2)))*beta2;
-        \\    s0 = fma(k2,float4(d0),s0);
-        \\    s1 = fma(k2,float4(d1),s1);
-        \\  }
-        \\  state4[i0*32+lane] = s0;
-        \\  state4[i1*32+lane] = s1;
-        \\  const float2 pair = float2(simd_sum(dot(s0,qv)), simd_sum(dot(s1,qv)));
-        \\  if (!lane) values[idx] = pair;
-        \\}
-        \\threadgroup_barrier(mem_flags::mem_threadgroup);
-        \\if (sg == 0) {
-        \\  const uint c = head*32+lane, i = c;
-        \\  const uint off = 352*H+c;
-        \\  const device bfloat16_t* wo_gate = packed_in;
-        \\  float2 y = values[lane];
+        ++ "\n" ++ step1Householder() ++
+            \\  state4[i0*32+lane] = s0;
+            \\  state4[i1*32+lane] = s1;
+            \\  const float2 pair = float2(simd_sum(dot(s0,qv)), simd_sum(dot(s1,qv)));
+            \\  if (!lane) values[idx] = pair;
+            \\}
+            \\threadgroup_barrier(mem_flags::mem_threadgroup);
+            \\if (sg == 0) {
+            \\  const uint c = head*32+lane, i = c;
+            \\  const uint off = 352*H+c;
+            \\  const device bfloat16_t* wo_gate = packed_in;
+            \\  float2 y = values[lane];
         ++ "\n" ++ gate_body ++ "\n}",
     },
 };
@@ -435,10 +442,30 @@ pub const Cache = struct {
 };
 
 pub const Params = struct { conv: Arr, a_log: Arr, dt_bias: Arr, o_norm: Arr };
-pub const Weights = struct { wq: Arr, wk: Arr, wv: Arr, wo_gate: Arr, w_decay: Arr, w_beta: Arr, params: Params, wo: Arr };
 
-fn fresh(shape: []const c_int) !Arr {
+pub fn fresh(shape: []const c_int) !Arr {
     return api.core_mod.handle(try api.core_mod.fresh(.float32, shape));
+}
+
+pub fn addConvTemplates(cfg: *api.KernelConfig, n_heads: c_int, cold: ?bool, is_packed: bool) !void {
+    try cfg.addTemplate("HEADS", .{ .int = n_heads });
+    if (cold) |c| try cfg.addTemplate("COLD", .{ .boolean = c });
+    try cfg.addTemplate("PACKED", .{ .boolean = is_packed });
+}
+
+pub fn addStepTemplates(cfg: *api.KernelConfig, n_heads: c_int, cold: ?bool, lower_bound: ?f32, is_packed: ?bool) !void {
+    try cfg.addTemplate("HEADS", .{ .int = n_heads });
+    if (cold) |c| try cfg.addTemplate("COLD", .{ .boolean = c });
+    try cfg.addTemplate("BOUNDED", .{ .boolean = lower_bound != null });
+    try cfg.addTemplate("LOWER", .{ .int = @bitCast(lower_bound orelse @as(f32, 0)) });
+    if (is_packed) |p| try cfg.addTemplate("PACKED", .{ .boolean = p });
+}
+
+pub fn checkCaches(caches: []const *Cache, dims: Dimensions) !void {
+    for (caches) |cache| {
+        try mlp.check(cache.state, .float32, &.{ dims.n_heads, dv, dk });
+        try mlp.check(cache.hist, .float32, &.{ 3, dims.ch });
+    }
 }
 
 /// Each BF16 projection must have contiguous rows.
@@ -470,10 +497,7 @@ fn applyBatch(caches: []const *Cache, is_packed: bool, q: Arr, k: Arr, v: Arr, w
     const ch = dims.ch;
     const out_dim = dims.out_dim;
     if (rows != caches.len) return error.TensorShape;
-    for (caches[1..]) |cache| {
-        try mlp.check(cache.state, .float32, &.{ nh, dv, dk });
-        try mlp.check(cache.hist, .float32, &.{ 3, ch });
-    }
+    try checkCaches(caches[1..], dims);
 
     const y = try fresh(&.{ rows, out_dim });
     defer api.free(y);
@@ -500,13 +524,9 @@ fn applyBatch(caches: []const *Cache, is_packed: bool, q: Arr, k: Arr, v: Arr, w
         histories[wave] = z;
         states[wave] = y;
         try conv.addOutput(&.{ rows, ch }, .float32);
-        try conv.addTemplate("HEADS", .{ .int = nh });
-        try conv.addTemplate("PACKED", .{ .boolean = is_packed });
+        try addConvTemplates(&conv, nh, null, is_packed);
         try step.addOutput(&.{ rows, out_dim }, .float32);
-        try step.addTemplate("HEADS", .{ .int = nh });
-        try step.addTemplate("BOUNDED", .{ .boolean = opts.lower_bound != null });
-        try step.addTemplate("LOWER", .{ .int = @bitCast(opts.lower_bound orelse @as(f32, 0)) });
-        try step.addTemplate("PACKED", .{ .boolean = is_packed });
+        try addStepTemplates(&step, nh, null, opts.lower_bound, is_packed);
 
         // Runtime metadata avoids a pipeline specialization for every cold mask.
         const meta = try api.newData(&[2]u32{ @intCast(base), mask }, &.{2}, .uint32);
@@ -518,9 +538,9 @@ fn applyBatch(caches: []const *Cache, is_packed: bool, q: Arr, k: Arr, v: Arr, w
     return applyGate(y, wo_gate, p.o_norm, rows, nh, is_packed, opts);
 }
 
-const Dimensions = struct { rows: c_int, n_heads: c_int, ch: c_int, out_dim: c_int };
+pub const Dimensions = struct { rows: c_int, n_heads: c_int, ch: c_int, out_dim: c_int };
 
-fn validate(cache: *Cache, is_packed: bool, q: Arr, k: Arr, v: Arr, wo_gate: Arr, decay: Arr, beta: Arr, p: Params, opts: Options) !Dimensions {
+pub fn validate(cache: *Cache, is_packed: bool, q: Arr, k: Arr, v: Arr, wo_gate: Arr, decay: Arr, beta: Arr, p: Params, opts: Options) !Dimensions {
     const state_shape = api.getShape(cache.state);
     if (api.dtype(cache.state) != .float32 or state_shape.len != 3 or state_shape[0] <= 0 or state_shape[0] > 128 or state_shape[1] != dv or state_shape[2] != dk) return error.TensorShape;
     const n_heads: c_int = state_shape[0];
@@ -555,10 +575,7 @@ fn apply(cache: *Cache, is_packed: bool, q: Arr, k: Arr, v: Arr, wo_gate: Arr, d
     var step: api.KernelConfig = if (rows >= 16) prefill.launch(n_heads) else .{ .grid = .{ out_dim * 32, 1, 1 }, .group = .{ 128, 1, 1 } };
     try step.addOutput(&.{ n_heads, dv, dk }, .float32);
     try step.addOutput(&.{ rows, out_dim }, if (fused) .bfloat16 else .float32);
-    try step.addTemplate("HEADS", .{ .int = n_heads });
-    try step.addTemplate("COLD", .{ .boolean = cache.cold });
-    try step.addTemplate("BOUNDED", .{ .boolean = opts.lower_bound != null });
-    try step.addTemplate("LOWER", .{ .int = @bitCast(opts.lower_bound orelse @as(f32, 0)) });
+    try addStepTemplates(&step, n_heads, cache.cold, opts.lower_bound, null);
 
     if (fused) {
         const out = api.core_mod.handle(try api.core_mod.fresh(.bfloat16, &.{ rows, out_dim }));
@@ -592,9 +609,7 @@ fn apply(cache: *Cache, is_packed: bool, q: Arr, k: Arr, v: Arr, wo_gate: Arr, d
         var conv: api.KernelConfig = .{ .grid = .{ conv_threads, convTiles(rows), 1 }, .group = .{ conv_tg, 1, 1 } };
         try conv.addOutput(&.{ 3, ch }, .float32);
         try conv.addOutput(&.{ rows, ch }, .float32);
-        try conv.addTemplate("HEADS", .{ .int = n_heads });
-        try conv.addTemplate("COLD", .{ .boolean = cache.cold });
-        try conv.addTemplate("PACKED", .{ .boolean = is_packed });
+        try addConvTemplates(&conv, n_heads, cache.cold, is_packed);
         try api.launchInPlace(try kernel(specs[0]), &.{ q, k, v, p.conv }, &conv, &.{ cache.hist, z });
 
         try step.addTemplate("PACKED", .{ .boolean = is_packed });
@@ -614,25 +629,6 @@ pub fn applyGate(y: Arr, wo_gate: Arr, weight: Arr, rows: c_int, n_heads: c_int,
     try gate.addTemplate("EPS", .{ .int = @bitCast(opts.eps) });
     try gate.addTemplate("PACKED", .{ .boolean = is_packed });
     return api.launch1(try kernel(specs[2]), &.{ y, wo_gate, weight }, &gate);
-}
-
-/// Dense BF16 projections, checkpoint weights [out,in].
-pub fn forward(cache: *Cache, x: Arr, w: Weights, opts: Options) !Arr {
-    const q = try mlp.linear(x, w.wq);
-    defer api.free(q);
-    const k = try mlp.linear(x, w.wk);
-    defer api.free(k);
-    const v = try mlp.linear(x, w.wv);
-    defer api.free(v);
-    const wo_gate = try mlp.linear(x, w.wo_gate);
-    defer api.free(wo_gate);
-    const decay = try mlp.linear(x, w.w_decay);
-    defer api.free(decay);
-    const beta = try mlp.linear(x, w.w_beta);
-    defer api.free(beta);
-    const y = try applySeparate(cache, q, k, v, wo_gate, decay, beta, w.params, opts);
-    defer api.free(y);
-    return mlp.linear(y, w.wo);
 }
 
 test "GDP fused head matches three expanded GDN steps across token boundaries" {

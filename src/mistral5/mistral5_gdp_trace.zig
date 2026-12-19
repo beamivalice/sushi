@@ -33,44 +33,16 @@ pub const specs = [_]custom.KernelSpec{
         .inputs = gdp.specs[1].inputs,
         .outputs = gdp.specs[1].outputs ++ &[_]custom.OutputSlot{mlp.output("post", .float32)},
         .params = gdp.specs[1].params,
-        .source = step_source,
+        .source = stepTraceSource(false),
     },
     convTraceBatch(),
     stepTraceBatch(),
 };
 
-const wave = 8;
-
-fn slotInputs(comptime prefix: []const u8) [wave]custom.InputSlot {
-    var out: [wave]custom.InputSlot = undefined;
-    for (0..wave) |i| {
-        const digit = std.fmt.comptimePrint("{d}", .{i});
-        out[i] = mlp.input(prefix ++ digit, .float32);
-    }
-    return out;
-}
-
-fn slotOutputs(comptime prefix: []const u8) [wave]custom.OutputSlot {
-    var out: [wave]custom.OutputSlot = undefined;
-    for (0..wave) |i| {
-        const digit = std.fmt.comptimePrint("{d}", .{i});
-        out[i] = mlp.output(prefix ++ digit, .float32);
-    }
-    return out;
-}
-
-fn slotSelect(comptime ty: []const u8, comptime dst: []const u8, comptime prefix: []const u8) []const u8 {
-    var s: []const u8 = ty ++ " " ++ dst ++ " = ";
-    for (0..wave) |i| {
-        const digit = std.fmt.comptimePrint("{d}", .{i});
-        s = s ++ (if (i == wave - 1) prefix ++ digit ++ ";\n" else "slot_id==" ++ digit ++ " ? " ++ prefix ++ digit ++ " : ");
-    }
-    return s;
-}
+const wave = gdp.wave;
 
 fn convTraceBatch() custom.KernelSpec {
-    const hists = slotInputs("hist");
-    const inputs = gdp.specs[0].inputs ++ &[_]custom.InputSlot{mlp.input("meta", .uint32)} ++ hists;
+    const inputs = gdp.specs[0].inputs ++ &[_]custom.InputSlot{mlp.input("meta", .uint32)} ++ gdp.slotInputs("hist");
     const outputs = [_]custom.OutputSlot{
         mlp.output("z", .float32),
         mlp.output("hist_seq", .float32),
@@ -86,41 +58,20 @@ fn convTraceBatch() custom.KernelSpec {
         \\const uint T = meta[2];
         \\const size_t t0 = size_t(meta[0]) + size_t(slot_id) * size_t(T);
         \\const bool COLD = (meta[1] & (1u << slot_id)) != 0;
-        ++ "\n" ++ slotSelect("const device float*", "hist_in", "hist") ++
-            \\const uint c = thread_position_in_grid.x * 4;
-            \\const uint h_cnt = uint(HEADS);
-            \\const uint q_dim = h_cnt * 128u;
-            \\const uint qk_dim = 4u * q_dim;
-            \\const size_t ch = size_t(h_cnt) * 704u;
-            \\const uint k_dim = 3u * q_dim;
-            \\const uint v_dim = h_cnt * 192u;
-            \\const device bfloat16_t* src = PACKED || c < q_dim ? q : (c < qk_dim ? k : v);
-            \\const size_t src_stride = PACKED ? size_t(h_cnt) * 772u : c < q_dim ? q_dim : (c < qk_dim ? k_dim : v_dim);
-            \\const size_t src_col = PACKED || c < q_dim ? c : (c < qk_dim ? c - q_dim : c - qk_dim);
+        ++ "\n" ++ gdp.slotSelect("const device float*", "hist_in", "hist") ++ gdp.conv_setup ++ "\n" ++
             \\const device float4* history = reinterpret_cast<const device float4*>(hist_in);
             \\float4 p[3], w[4];
             \\for (uint r = 0; r < 3; ++r) p[r] = COLD ? float4(0.f) : history[(r * ch + c) / 4];
-            \\for (uint j = 0; j < 4; ++j) {
-            \\  float4 taps = float4(reinterpret_cast<const device bfloat4*>(filter)[c + j]);
-            \\  for (uint r = 0; r < 4; ++r) w[r][j] = taps[r];
-            \\}
+        ++ "\n" ++ gdp.conv_filter ++ "\n" ++
             \\const size_t hs_base = size_t(slot_id) * size_t(T + 1u) * 3u * ch;
             \\for (uint r = 0; r < 3; ++r)
             \\  *reinterpret_cast<device float4*>(hist_seq + hs_base + r * ch + c) = p[r];
             \\for (uint t = 0; t < T; ++t) {
-            \\  const size_t row_in = (t0 + t) * src_stride + src_col;
-            \\  float4 x = float4(*reinterpret_cast<const device bfloat4*>(src + row_in));
-            \\  float4 y = fma(x, w[3], fma(p[2], w[2], fma(p[1], w[1], p[0] * w[0])));
-            \\  p[0] = p[1]; p[1] = p[2]; p[2] = x;
-            \\  y *= 1.f / (1.f + metal::precise::exp(-y));
-            \\  if (c < qk_dim) {
-            \\    float scale = c < q_dim ? 0.08838834764831845f : 1.f;
-            \\    y *= scale * metal::precise::rsqrt(simd_sum(dot(y, y)) + 1.e-6f);
-            \\  }
-            \\  *reinterpret_cast<device float4*>(z + (t0 + t) * ch + c) = y;
+        ++ "\n" ++ gdp.conv_step ++ "\n" ++
             \\  for (uint r = 0; r < 3; ++r)
             \\    *reinterpret_cast<device float4*>(hist_seq + hs_base + (size_t(t + 1u) * 3u + r) * ch + c) = p[r];
             \\}
+            \\const uint h_cnt = uint(HEADS);
             \\if (PACKED && thread_position_in_grid.x < h_cnt) {
             \\  const uint g_off = thread_position_in_grid.x * 4u;
             \\  for (uint t = 0; t < T; ++t) {
@@ -134,114 +85,94 @@ fn convTraceBatch() custom.KernelSpec {
     };
 }
 
+// Replay binds a shorter z view against the original gate rows. Both paths keep
+// eight value rows per group and stage four tokens of Q/K in exactly 8 KiB.
+fn stepTraceSource(comptime batched: bool) []const u8 {
+    return
+    \\const uint tid = thread_position_in_threadgroup.x, lane = tid % 32;
+    ++ (if (batched)
+        "\nconst uint slot_id = thread_position_in_grid.y;\n" ++
+            "const uint T = meta[2];\n" ++
+            "const size_t t_wave_base = size_t(meta[0]);\n" ++
+            "const size_t t_slot_off = size_t(slot_id) * size_t(T);\n" ++
+            "const bool COLD = (meta[1] & (1u << slot_id)) != 0;\n" ++
+            gdp.slotSelect("const device float*", "state_in", "state") ++
+            gdp.slotSelect("device float*", "post_out", "post") ++
+            "const device float4* live = reinterpret_cast<const device float4*>(state_in);\n"
+    else
+        "\nconst uint T = uint(z_shape[0]);\n" ++
+            "const bool replay = T < uint(decay_shape[0]);\n" ++
+            "device float4* live = reinterpret_cast<device float4*>(state);\n") ++
+        \\const uint i = thread_position_in_grid.x / 32, head = i / 64;
+        \\const uint heads = uint(HEADS);
+        \\const size_t ch = size_t(heads) * 704u, q_dim = size_t(heads) * 128u;
+        \\threadgroup float4 tile[4][4][32];
+        \\float4 s = COLD ? float4(0.f) : live[i * 32 + lane];
+        \\const float rate = -metal::precise::exp(alog[head]);
+        \\for (uint t0 = 0; t0 < T; t0 += 4) {
+        \\  const uint tb = min(4u, T - t0);
+        \\  for (uint slot = tid; slot < tb * 128; slot += 256) {
+        \\    const uint dt = slot / 128, plane = (slot / 32) % 4;
+    ++ (if (batched)
+        "\n    const uint col = plane ? uint(q_dim) + (head * 3 + plane - 1) * 128 : head * 128;\n" ++
+            "    tile[dt][plane][lane] = *reinterpret_cast<const device float4*>(z + (t_wave_base + t_slot_off + t0 + dt) * ch + col + lane * 4);\n"
+    else
+        "\n    if (plane || !replay) {\n" ++
+            "      const uint col = plane ? uint(q_dim) + (head * 3 + plane - 1) * 128 : head * 128;\n" ++
+            "      tile[dt][plane][lane] = *reinterpret_cast<const device float4*>(z + size_t(t0 + dt) * ch + col + lane * 4);\n" ++
+            "    }\n") ++
+        \\  }
+        \\  threadgroup_barrier(mem_flags::mem_threadgroup);
+        \\  for (uint dt = 0; dt < tb; ++dt) {
+    ++ (if (batched)
+        "\n    const size_t t_local = t_slot_off + t0 + dt;\n" ++
+            "    const size_t t_global = t_wave_base + t_local;\n"
+    else
+        "\n    const size_t t_local = size_t(t0 + dt);\n" ++
+            "    const size_t t_global = t_local;\n") ++
+        \\    const size_t d = (PACKED ? t_local * 4 : t_global) * size_t(heads) + head;
+        \\    const size_t b = (PACKED ? t_local * 4 + 1 : t_global * 3) * size_t(heads) + head * 3;
+        \\    float x = float(decay[d]) + bias[head];
+        \\    float g = rate * (x > 20.f ? x : metal::precise::log(1.f + metal::precise::exp(x)));
+        \\    if (BOUNDED) g = max(g, as_type<float>(LOWER));
+        \\    s *= metal::precise::exp(g);
+        \\    #pragma clang loop unroll(full)
+        \\    for (uint h = 0; h < 3; ++h) {
+        \\      float4 key = tile[dt][h + 1][lane];
+        \\      float v = z[t_global * ch + 4 * q_dim + (head * 3 + h) * 64 + i % 64];
+        \\      float gain = 1.f / (1.f + metal::precise::exp(-float(beta[b + h])));
+        \\      float delta = (v - simd_sum(dot(s, key))) * gain;
+        \\      s = fma(key, float4(delta), s);
+        \\    }
+    ++ (if (batched)
+        "\n    float y = simd_sum(dot(s, tile[dt][0][lane]));\n" ++
+            "    if (!lane) result[t_global * size_t(heads) * 64u + i] = y;\n"
+    else
+        "\n    if (!replay) {\n" ++
+            "      float y = simd_sum(dot(s, tile[dt][0][lane]));\n" ++
+            "      if (!lane) result[t_global * size_t(heads) * 64u + i] = y;\n" ++
+            "    }\n") ++
+        \\  }
+        \\  if (t0 + 4u < T) threadgroup_barrier(mem_flags::mem_threadgroup);
+        \\}
+    ++ (if (batched)
+        "\nreinterpret_cast<device float4*>(post_out)[i * 32 + lane] = s;\n"
+    else
+        "\nif (replay) live[i * 32 + lane] = s;\n" ++
+            "else reinterpret_cast<device float4*>(post)[i * 32 + lane] = s;\n");
+}
+
 fn stepTraceBatch() custom.KernelSpec {
-    const states = slotInputs("state");
-    const posts = slotOutputs("post");
-    const inputs = gdp.specs[1].inputs ++ &[_]custom.InputSlot{mlp.input("meta", .uint32)} ++ states;
-    const outputs = posts ++ &[_]custom.OutputSlot{mlp.output("result", .float32)};
+    const inputs = gdp.specs[1].inputs ++ &[_]custom.InputSlot{mlp.input("meta", .uint32)} ++ gdp.slotInputs("state");
+    const outputs = gdp.slotOutputs("post") ++ &[_]custom.OutputSlot{mlp.output("result", .float32)};
     return .{
         .name = "sushi_mistral5_gdp_step_trace_batch",
         .inputs = inputs,
         .outputs = outputs,
         .params = gdp.specs[1].params[0..1] ++ gdp.specs[1].params[2..],
-        .source =
-        \\const uint tid = thread_position_in_threadgroup.x, lane = tid % 32;
-        \\const uint slot_id = thread_position_in_grid.y;
-        \\const uint T = meta[2];
-        \\const size_t t_wave_base = size_t(meta[0]);
-        \\const size_t t_slot_off = size_t(slot_id) * size_t(T);
-        \\const bool COLD = (meta[1] & (1u << slot_id)) != 0;
-        ++ "\n" ++ slotSelect("const device float*", "state_in", "state") ++ slotSelect("device float*", "post_out", "post") ++
-            \\const uint i = thread_position_in_grid.x / 32, head = i / 64;
-            \\const uint heads = uint(HEADS);
-            \\const size_t ch = size_t(heads) * 704u, q_dim = size_t(heads) * 128u;
-            \\threadgroup float4 tile[4][4][32];
-            \\const device float4* live = reinterpret_cast<const device float4*>(state_in);
-            \\float4 s = COLD ? float4(0.f) : live[i * 32 + lane];
-            \\const float rate = -metal::precise::exp(alog[head]);
-            \\for (uint t0 = 0; t0 < T; t0 += 4) {
-            \\  const uint tb = min(4u, T - t0);
-            \\  for (uint slot = tid; slot < tb * 128; slot += 256) {
-            \\    const uint dt = slot / 128, plane = (slot / 32) % 4;
-            \\    const uint col = plane ? uint(q_dim) + (head * 3 + plane - 1) * 128 : head * 128;
-            \\    tile[dt][plane][lane] = *reinterpret_cast<const device float4*>(z + (t_wave_base + t_slot_off + t0 + dt) * ch + col + lane * 4);
-            \\  }
-            \\  threadgroup_barrier(mem_flags::mem_threadgroup);
-            \\  for (uint dt = 0; dt < tb; ++dt) {
-            \\    const size_t t_local = t_slot_off + t0 + dt;
-            \\    const size_t t_global = t_wave_base + t_local;
-            \\    const size_t d = (PACKED ? t_local * 4 : t_global) * size_t(heads) + head;
-            \\    const size_t b = (PACKED ? t_local * 4 + 1 : t_global * 3) * size_t(heads) + head * 3;
-            \\    float x = float(decay[d]) + bias[head];
-            \\    float g = rate * (x > 20.f ? x : metal::precise::log(1.f + metal::precise::exp(x)));
-            \\    if (BOUNDED) g = max(g, as_type<float>(LOWER));
-            \\    s *= metal::precise::exp(g);
-            \\    #pragma clang loop unroll(full)
-            \\    for (uint h = 0; h < 3; ++h) {
-            \\      float4 key = tile[dt][h + 1][lane];
-            \\      float v = z[t_global * ch + 4 * q_dim + (head * 3 + h) * 64 + i % 64];
-            \\      float gain = 1.f / (1.f + metal::precise::exp(-float(beta[b + h])));
-            \\      float delta = (v - simd_sum(dot(s, key))) * gain;
-            \\      s = fma(key, float4(delta), s);
-            \\    }
-            \\    float y = simd_sum(dot(s, tile[dt][0][lane]));
-            \\    if (!lane) result[t_global * size_t(heads) * 64u + i] = y;
-            \\  }
-            \\  if (t0 + 4u < T) threadgroup_barrier(mem_flags::mem_threadgroup);
-            \\}
-            \\reinterpret_cast<device float4*>(post_out)[i * 32 + lane] = s;
-        ,
+        .source = stepTraceSource(true),
     };
 }
-
-// Replay binds a shorter z view against the original gate rows. Both paths keep
-// eight value rows per group and stage four tokens of Q/K in exactly 8 KiB.
-const step_source =
-    \\const uint tid = thread_position_in_threadgroup.x, lane = tid % 32;
-    \\const uint i = thread_position_in_grid.x / 32, head = i / 64;
-    \\const uint T = uint(z_shape[0]), heads = uint(HEADS);
-    \\const bool replay = T < uint(decay_shape[0]);
-    \\const uint ch = heads*704, q_dim = heads*128;
-    \\threadgroup float4 tile[4][4][32];
-    \\device float4* live = reinterpret_cast<device float4*>(state);
-    \\float4 s = COLD ? float4(0.f) : live[i*32+lane];
-    \\const float rate = -metal::precise::exp(alog[head]);
-    \\for (uint t0=0; t0<T; t0+=4) {
-    \\  const uint tb = min(4u,T-t0);
-    \\  for (uint slot=tid; slot<tb*128; slot+=256) {
-    \\    const uint dt = slot/128, plane = (slot/32)%4;
-    \\    if (plane || !replay) {
-    \\      const uint col = plane ? q_dim+(head*3+plane-1)*128 : head*128;
-    \\      tile[dt][plane][lane] = *reinterpret_cast<const device float4*>(z+(t0+dt)*ch+col+lane*4);
-    \\    }
-    \\  }
-    \\  threadgroup_barrier(mem_flags::mem_threadgroup);
-    \\  for (uint dt=0; dt<tb; ++dt) {
-    \\    const uint t = t0+dt;
-    \\    const uint d = (PACKED ? t*4 : t)*heads+head;
-    \\    const uint b = (PACKED ? t*4+1 : t*3)*heads+head*3;
-    \\    float x = float(decay[d])+bias[head];
-    \\    float g = rate*(x>20.f ? x : metal::precise::log(1.f+metal::precise::exp(x)));
-    \\    if (BOUNDED) g = max(g,as_type<float>(LOWER));
-    \\    s *= metal::precise::exp(g);
-    \\    #pragma clang loop unroll(full)
-    \\    for (uint h=0; h<3; ++h) {
-    \\      float4 key = tile[dt][h+1][lane];
-    \\      float v = z[t*ch+4*q_dim+(head*3+h)*64+i%64];
-    \\      float gain = 1.f/(1.f+metal::precise::exp(-float(beta[b+h])));
-    \\      float delta = (v-simd_sum(dot(s,key)))*gain;
-    \\      s = fma(key,float4(delta),s);
-    \\    }
-    \\    if (!replay) {
-    \\      float y = simd_sum(dot(s,tile[dt][0][lane]));
-    \\      if (!lane) result[t*heads*64+i] = y;
-    \\    }
-    \\  }
-    \\  if (t0 + 4u < T) threadgroup_barrier(mem_flags::mem_threadgroup);
-    \\}
-    \\if (replay) live[i*32+lane] = s;
-    \\else reinterpret_cast<device float4*>(post)[i*32+lane] = s;
-;
 
 const max_rows = @import("mistral5_mtp.zig").max_rows;
 
@@ -251,21 +182,11 @@ fn traceShape(t: c_int, heads: c_int) !struct { state: [3]c_int, hist: [3]c_int 
     return .{ .state = .{ heads, gdp.dv, gdp.dk }, .hist = .{ t + 1, 3, @intCast(g.channels) } };
 }
 
-fn fresh(shape: []const c_int) !Arr {
-    return api.core_mod.handle(try api.core_mod.fresh(.float32, shape));
-}
-
 /// Each BF16 projection must have contiguous rows.
 /// Derives head count dynamically from `cache.state` (24 for Nano, 40 for Flash).
 /// The caller owns the history trace even if a subsequent step fails.
 pub fn applySeparateTrace(cache: *gdp.Cache, q: Arr, k: Arr, v: Arr, wo_gate: Arr, decay: Arr, beta: Arr, p: gdp.Params, opts: gdp.Options, hold: *Replay, out_hist_seq: *Arr) !Arr {
     return apply(cache, false, q, k, v, wo_gate, decay, beta, p, opts, hold, out_hist_seq);
-}
-
-pub fn applyProjectedTrace(cache: *gdp.Cache, qkv: Arr, gates: Arr, p: gdp.Params, opts: gdp.Options, hold: *Replay, out_hist_seq: *Arr) !Arr {
-    const joined = try api.concat(&.{ qkv, gates }, 1);
-    defer api.free(joined);
-    return applyPackedTrace(cache, joined, p, opts, hold, out_hist_seq);
 }
 
 pub fn applyPackedTrace(cache: *gdp.Cache, packed_in: Arr, p: gdp.Params, opts: gdp.Options, hold: *Replay, out_hist_seq: *Arr) !Arr {
@@ -304,30 +225,14 @@ fn applyBatch(
 ) !Arr {
     if (caches.len == 0 or caches.len != holds.len or caches.len != out_hist_seqs.len) return error.TensorShape;
     for (holds, out_hist_seqs) |h, hs| std.debug.assert(hs.ctx == null and h.post.ctx == null);
-    const state_shape = api.getShape(caches[0].state);
-    if (api.dtype(caches[0].state) != .float32 or state_shape.len != 3 or state_shape[0] <= 0 or state_shape[0] > 128 or state_shape[1] != gdp.dv or state_shape[2] != gdp.dk) return error.TensorShape;
-    const n_heads: c_int = state_shape[0];
-    const g = gdp.Geometry.init(@intCast(n_heads));
-    const ch: c_int = @intCast(g.channels);
-    const out_dim: c_int = @intCast(g.output_dim);
-    const total_rows = try mlp.rows(q, @intCast(if (is_packed) g.projected + g.gate_dim else g.q_dim));
+    const dims = try gdp.validate(caches[0], is_packed, q, k, v, wo_gate, decay, beta, p, opts);
+    const total_rows = dims.rows;
+    const n_heads = dims.n_heads;
+    const ch = dims.ch;
+    const out_dim = dims.out_dim;
     const slot_shape = try traceShape(rows, n_heads);
-    if (total_rows != @as(c_int, @intCast(caches.len)) * rows or !(opts.eps > 0)) return error.TensorShape;
-    if (!is_packed) {
-        try mlp.check(k, .bfloat16, &.{ total_rows, @intCast(g.k_dim) });
-        try mlp.check(v, .bfloat16, &.{ total_rows, gdp.updates * out_dim });
-        try mlp.check(wo_gate, .bfloat16, &.{ total_rows, out_dim });
-        try mlp.check(decay, .bfloat16, &.{ total_rows, n_heads });
-        try mlp.check(beta, .bfloat16, &.{ total_rows, gdp.updates * n_heads });
-    }
-    try mlp.check(p.conv, .bfloat16, &.{ ch, 4 });
-    try mlp.check(p.a_log, .float32, &.{n_heads});
-    try mlp.check(p.dt_bias, .float32, &.{n_heads});
-    try mlp.check(p.o_norm, .bfloat16, &.{out_dim});
-    for (caches) |cache| {
-        try mlp.check(cache.state, .float32, &.{ n_heads, gdp.dv, gdp.dk });
-        try mlp.check(cache.hist, .float32, &.{ 3, ch });
-    }
+    if (total_rows != @as(c_int, @intCast(caches.len)) * rows) return error.TensorShape;
+    try gdp.checkCaches(caches[1..], dims);
 
     var assigned: usize = 0;
     errdefer for (holds[0..assigned], out_hist_seqs[0..assigned]) |*h, *hs| {
@@ -336,9 +241,9 @@ fn applyBatch(
         hs.* = api.none;
     };
 
-    const z_all = try fresh(&.{ total_rows, ch });
+    const z_all = try gdp.fresh(&.{ total_rows, ch });
     defer api.free(z_all);
-    const y_all = try fresh(&.{ total_rows, out_dim });
+    const y_all = try gdp.fresh(&.{ total_rows, out_dim });
     defer api.free(y_all);
 
     var base: usize = 0;
@@ -346,7 +251,7 @@ fn applyBatch(
         const slots = caches[base..][0..@min(wave, caches.len - base)];
         const count: c_int = @intCast(slots.len);
         const wave_rows: c_int = count * rows;
-        const hist_all = try fresh(&.{ count * (rows + 1), 3, ch });
+        const hist_all = try gdp.fresh(&.{ count * (rows + 1), 3, ch });
         defer api.free(hist_all);
         const gates_all = if (is_packed)
             api.core_mod.handle(try api.core_mod.fresh(.bfloat16, &.{ wave_rows, 4 * n_heads }))
@@ -358,7 +263,7 @@ fn applyBatch(
         var posts_owned: usize = 0;
         errdefer for (posts[0..posts_owned]) |post| api.free(post);
         for (0..slots.len) |s| {
-            posts[s] = try fresh(&slot_shape.state);
+            posts[s] = try gdp.fresh(&slot_shape.state);
             posts_owned = s + 1;
         }
         for (slots.len..wave) |s| posts[s] = posts[slots.len - 1];
@@ -396,15 +301,11 @@ fn applyBatch(
         try conv.addOutput(&.{ total_rows, ch }, .float32);
         try conv.addOutput(&.{ count * (rows + 1), 3, ch }, .float32);
         try conv.addOutput(if (is_packed) &.{ wave_rows, 4 * n_heads } else &.{1}, .bfloat16);
-        try conv.addTemplate("HEADS", .{ .int = n_heads });
-        try conv.addTemplate("PACKED", .{ .boolean = is_packed });
+        try gdp.addConvTemplates(&conv, n_heads, null, is_packed);
         try api.launchInPlace(try mlp.kernel(specs[2]), &conv_ins, &conv, &.{ z_all, hist_all, gates_all });
 
         try step.addOutput(&.{ total_rows, out_dim }, .float32);
-        try step.addTemplate("HEADS", .{ .int = n_heads });
-        try step.addTemplate("BOUNDED", .{ .boolean = opts.lower_bound != null });
-        try step.addTemplate("LOWER", .{ .int = @bitCast(opts.lower_bound orelse @as(f32, 0)) });
-        try step.addTemplate("PACKED", .{ .boolean = is_packed });
+        try gdp.addStepTemplates(&step, n_heads, null, opts.lower_bound, is_packed);
         try api.launchInPlace(try mlp.kernel(specs[3]), &step_ins, &step, &step_outs);
 
         const base_row: c_int = @intCast(base * @as(usize, @intCast(rows)));
@@ -449,42 +350,25 @@ fn stepConfig(out_dim: c_int) api.KernelConfig {
 
 fn apply(cache: *gdp.Cache, is_packed: bool, q: Arr, k: Arr, v: Arr, wo_gate: Arr, decay: Arr, beta: Arr, p: gdp.Params, opts: gdp.Options, hold: *Replay, out_hist_seq: *Arr) !Arr {
     std.debug.assert(out_hist_seq.ctx == null and hold.post.ctx == null);
-    const state_shape = api.getShape(cache.state);
-    if (api.dtype(cache.state) != .float32 or state_shape.len != 3 or state_shape[0] <= 0 or state_shape[0] > 128 or state_shape[1] != gdp.dv or state_shape[2] != gdp.dk) return error.TensorShape;
-    const n_heads: c_int = state_shape[0];
-    const g = gdp.Geometry.init(@intCast(n_heads));
-    const ch: c_int = @intCast(g.channels);
-    const out_dim: c_int = @intCast(g.output_dim);
-    const rows = try mlp.rows(q, @intCast(if (is_packed) g.projected + g.gate_dim else g.q_dim));
+    const dims = try gdp.validate(cache, is_packed, q, k, v, wo_gate, decay, beta, p, opts);
+    const rows = dims.rows;
+    const n_heads = dims.n_heads;
+    const ch = dims.ch;
+    const out_dim = dims.out_dim;
     const shape = try traceShape(rows, n_heads);
-    if (!(opts.eps > 0)) return error.TensorShape;
-    if (!is_packed) {
-        try mlp.check(k, .bfloat16, &.{ rows, @intCast(g.k_dim) });
-        try mlp.check(v, .bfloat16, &.{ rows, gdp.updates * out_dim });
-        try mlp.check(wo_gate, .bfloat16, &.{ rows, out_dim });
-        try mlp.check(decay, .bfloat16, &.{ rows, n_heads });
-        try mlp.check(beta, .bfloat16, &.{ rows, gdp.updates * n_heads });
-    }
-    try mlp.check(p.conv, .bfloat16, &.{ ch, 4 });
-    try mlp.check(p.a_log, .float32, &.{n_heads});
-    try mlp.check(p.dt_bias, .float32, &.{n_heads});
-    try mlp.check(p.o_norm, .bfloat16, &.{out_dim});
-    try mlp.check(cache.hist, .float32, &.{ 3, ch });
     var saved: Replay = .{ .is_packed = is_packed, .lower_bound = opts.lower_bound };
     errdefer saved.deinit();
-    saved.post = try fresh(&shape.state);
-    const hist_seq = try fresh(&shape.hist);
+    saved.post = try gdp.fresh(&shape.state);
+    const hist_seq = try gdp.fresh(&shape.hist);
     errdefer if (out_hist_seq.ctx == null) api.free(hist_seq);
-    saved.z = try fresh(&.{ rows, ch });
-    const y = try fresh(&.{ rows, out_dim });
+    saved.z = try gdp.fresh(&.{ rows, ch });
+    const y = try gdp.fresh(&.{ rows, out_dim });
     defer api.free(y);
     var conv = convConfig(ch);
     try conv.addOutput(&.{ 3, ch }, .float32);
     try conv.addOutput(&.{ rows, ch }, .float32);
     try conv.addOutput(&shape.hist, .float32);
-    try conv.addTemplate("HEADS", .{ .int = n_heads });
-    try conv.addTemplate("COLD", .{ .boolean = cache.cold });
-    try conv.addTemplate("PACKED", .{ .boolean = is_packed });
+    try gdp.addConvTemplates(&conv, n_heads, cache.cold, is_packed);
     try api.launchInPlace(try mlp.kernel(specs[0]), &.{ q, k, v, p.conv }, &conv, &.{ cache.hist, saved.z, hist_seq });
     out_hist_seq.* = hist_seq;
 
@@ -525,11 +409,7 @@ pub const Replay = struct {
         try step.addOutput(api.getShape(cache.state), .float32);
         try step.addOutput(api.getShape(y), .float32);
         try step.addOutput(api.getShape(self.post), .float32);
-        try step.addTemplate("HEADS", .{ .int = heads });
-        try step.addTemplate("COLD", .{ .boolean = cache.cold });
-        try step.addTemplate("BOUNDED", .{ .boolean = self.lower_bound != null });
-        try step.addTemplate("LOWER", .{ .int = @bitCast(self.lower_bound orelse @as(f32, 0)) });
-        try step.addTemplate("PACKED", .{ .boolean = self.is_packed });
+        try gdp.addStepTemplates(&step, heads, cache.cold, self.lower_bound, self.is_packed);
         const beta = if (self.is_packed) self.decay else self.beta;
         try api.launchInPlace(try mlp.kernel(specs[1]), &.{ z, self.decay, beta, self.alog, self.bias }, &step, &.{ cache.state, y, self.post });
     }
@@ -542,7 +422,7 @@ pub const Replay = struct {
             const prefix = try api.slice(self.z, &.{ 0, 0 }, &.{ @intCast(kept), api.getShape(self.z)[1] }, &.{ 1, 1 });
             defer api.free(prefix);
             // The replay branch never writes the result slot.
-            const unused = try fresh(&.{1});
+            const unused = try gdp.fresh(&.{1});
             defer api.free(unused);
             try self.run(cache, prefix, unused);
         }

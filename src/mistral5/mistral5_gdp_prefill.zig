@@ -3,6 +3,29 @@ const api = @import("../tensor/api.zig");
 const custom = @import("../tensor/metallib_custom.zig");
 const step = @import("mistral5_gdp.zig").specs[1];
 
+const dt_body =
+    \\      const float d_t = simd_broadcast(dec, ushort(dt));
+    \\      s0 *= d_t;
+    \\      s1 *= d_t;
+    \\      #pragma clang loop unroll(full)
+    \\      for (uint h = 0u; h < 3u; ++h) {
+    \\        const float4 key = k_s[dt][h][lane];
+    \\        const float b_t = simd_broadcast(betas[h], ushort(dt));
+    \\        const float v0_t = simd_broadcast(v0[h], ushort(dt));
+    \\        const float v1_t = simd_broadcast(v1[h], ushort(dt));
+    \\        const float p0 = simd_sum(dot(s0, key));
+    \\        const float p1 = simd_sum(dot(s1, key));
+    \\        const float delta0 = (v0_t - p0) * b_t;
+    \\        const float delta1 = (v1_t - p1) * b_t;
+    \\        s0 = fma(key, float4(delta0), s0);
+    \\        s1 = fma(key, float4(delta1), s1);
+    \\      }
+    \\      const float4 qv = q_s[dt][lane];
+    \\      const float y0 = simd_sum(dot(s0, qv));
+    \\      const float y1 = simd_sum(dot(s1, qv));
+    \\      if (!lane) *reinterpret_cast<device float2*>(result + size_t(t0 + dt) * out_dim + i0) = float2(y0, y1);
+;
+
 pub const specs = [_]custom.KernelSpec{.{
     .name = "sushi_mistral5_gdp_step_prefill",
     .inputs = step.inputs,
@@ -66,55 +89,17 @@ pub const specs = [_]custom.KernelSpec{.{
     \\  if (tb == 4u) {
     \\    #pragma clang loop unroll(full)
     \\    for (uint dt = 0u; dt < 4u; ++dt) {
-    \\      const float d_t = simd_broadcast(dec, ushort(dt));
-    \\      s0 *= d_t;
-    \\      s1 *= d_t;
-    \\      #pragma clang loop unroll(full)
-    \\      for (uint h = 0u; h < 3u; ++h) {
-    \\        const float4 key = k_s[dt][h][lane];
-    \\        const float b_t = simd_broadcast(betas[h], ushort(dt));
-    \\        const float v0_t = simd_broadcast(v0[h], ushort(dt));
-    \\        const float v1_t = simd_broadcast(v1[h], ushort(dt));
-    \\        const float p0 = simd_sum(dot(s0, key));
-    \\        const float p1 = simd_sum(dot(s1, key));
-    \\        const float delta0 = (v0_t - p0) * b_t;
-    \\        const float delta1 = (v1_t - p1) * b_t;
-    \\        s0 = fma(key, float4(delta0), s0);
-    \\        s1 = fma(key, float4(delta1), s1);
-    \\      }
-    \\      const float4 qv = q_s[dt][lane];
-    \\      const float y0 = simd_sum(dot(s0, qv));
-    \\      const float y1 = simd_sum(dot(s1, qv));
-    \\      if (!lane) *reinterpret_cast<device float2*>(result + size_t(t0 + dt) * out_dim + i0) = float2(y0, y1);
-    \\    }
-    \\  } else {
-    \\    for (uint dt = 0u; dt < tb; ++dt) {
-    \\      const float d_t = simd_broadcast(dec, ushort(dt));
-    \\      s0 *= d_t;
-    \\      s1 *= d_t;
-    \\      #pragma clang loop unroll(full)
-    \\      for (uint h = 0u; h < 3u; ++h) {
-    \\        const float4 key = k_s[dt][h][lane];
-    \\        const float b_t = simd_broadcast(betas[h], ushort(dt));
-    \\        const float v0_t = simd_broadcast(v0[h], ushort(dt));
-    \\        const float v1_t = simd_broadcast(v1[h], ushort(dt));
-    \\        const float p0 = simd_sum(dot(s0, key));
-    \\        const float p1 = simd_sum(dot(s1, key));
-    \\        const float delta0 = (v0_t - p0) * b_t;
-    \\        const float delta1 = (v1_t - p1) * b_t;
-    \\        s0 = fma(key, float4(delta0), s0);
-    \\        s1 = fma(key, float4(delta1), s1);
-    \\      }
-    \\      const float4 qv = q_s[dt][lane];
-    \\      const float y0 = simd_sum(dot(s0, qv));
-    \\      const float y1 = simd_sum(dot(s1, qv));
-    \\      if (!lane) *reinterpret_cast<device float2*>(result + size_t(t0 + dt) * out_dim + i0) = float2(y0, y1);
-    \\    }
-    \\  }
-    \\  threadgroup_barrier(mem_flags::mem_threadgroup);
-    \\}
-    \\state4[size_t(i0) * 32u + lane] = s0;
-    \\state4[size_t(i0 + 1u) * 32u + lane] = s1;
+    ++ "\n" ++ dt_body ++ "\n" ++
+        \\    }
+        \\  } else {
+        \\    for (uint dt = 0u; dt < tb; ++dt) {
+    ++ "\n" ++ dt_body ++ "\n" ++
+        \\    }
+        \\  }
+        \\  threadgroup_barrier(mem_flags::mem_threadgroup);
+        \\}
+        \\state4[size_t(i0) * 32u + lane] = s0;
+        \\state4[size_t(i0 + 1u) * 32u + lane] = s1;
     ,
 }};
 
