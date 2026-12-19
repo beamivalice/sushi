@@ -62,6 +62,7 @@ pub const Probe = struct {
     groups: []const u32 = &.{},
     ns: []const usize = &.{},
     accepteds: []const usize = &.{},
+    ablated: bool = false,
 };
 
 /// Both edges `{ lo, hi }` of the non-Ultra `.bm32_bn64` routed MoE INT8 schedule
@@ -606,6 +607,29 @@ fn recordOnePassWith(m: *Model, gpa: std.mem.Allocator, probe: Probe, reach: usi
         local_ids = try gpa.alloc(u32, need_ids);
         break :blk local_ids;
     };
+    var abl_dir_a: ?[]f32 = null;
+    var abl_dir_b: ?[]f32 = null;
+    defer if (abl_dir_a) |d| gpa.free(d);
+    defer if (abl_dir_b) |d| gpa.free(d);
+    var abl_a: ?@import("../ablation.zig").Active = null;
+    var abl_b: ?@import("../ablation.zig").Active = null;
+    if (probe.ablated and m.cfg.dim > 0) {
+        const da = try gpa.alloc(f32, m.cfg.dim);
+        @memset(da, 0);
+        da[0] = 1.0;
+        abl_dir_a = da;
+        const db = try gpa.alloc(f32, m.cfg.dim);
+        @memset(db, 0);
+        db[0] = -1.0;
+        abl_dir_b = db;
+        // hash=0 forces directionArray to allocate inside the dry recorder (worst-case host+scratch ask).
+        abl_a = .{ .direction = da, .strength = 0.75, .profile_idx = 0, .hash = 0 };
+        abl_b = .{ .direction = db, .strength = 0.5, .profile_idx = 1, .hash = 0 };
+    }
+    const prev_bound_abl = if (m.bound) |b| b.ablation else null;
+    defer if (m.bound) |b| {
+        b.ablation = prev_bound_abl;
+    };
     spreadIds(&m.cfg, ids_buf[0..probe.rows], ids_kind, probe.has_img);
     if (opts.bos_override) |bk| {
         if (m.cfg.non_bos_mask.has_any) {
@@ -688,6 +712,34 @@ fn recordOnePassWith(m: *Model, gpa: std.mem.Allocator, probe: Probe, reach: usi
             if (dsv41_model.ensureState(m) catch null) |st| st.dropVerify();
         },
         .joined, .draft_batch, .finish_verify_joined => for (0..probe.groups.len) |i| dsv41_forward.dropVerifyReq(&reqs[i]),
+    };
+
+    var prev_single_abl: ?@import("../ablation.zig").Active = null;
+    const has_single_st = probe.phase == .forward or probe.phase == .wide or probe.phase == .draft or probe.phase == .finish_verify;
+    if (abl_a) |aa| {
+        if (has_single_st) {
+            if (m.bound) |b| b.ablation = aa;
+            if (dsv41_model.currentState(m) catch null) |st| {
+                prev_single_abl = st.ablation;
+                st.ablation = aa;
+            }
+        } else {
+            for (0..probe.groups.len) |i| {
+                const ai = if (i % 2 == 0) aa else abl_b.?;
+                reqs[i].ablation = ai;
+                if (reqs[i].state) |*st| st.ablation = ai;
+            }
+        }
+    }
+    defer if (abl_a != null) {
+        if (has_single_st) {
+            if (dsv41_model.currentState(m) catch null) |st| st.ablation = prev_single_abl;
+        } else {
+            for (0..probe.groups.len) |i| {
+                reqs[i].ablation = null;
+                if (reqs[i].state) |*st| st.ablation = null;
+            }
+        }
     };
 
     var rec = plan.Recorder.begin(gpa);
@@ -1142,6 +1194,90 @@ fn narrowNeed(m: *Model, p: *Plans) !plan.region.Need {
         var ticks: GroupTicks = .{ .m = m, .gpa = gpa, .reach = reach, .joined = p.joined };
         try ticks.widest(Measure{ .p = p });
         probes += ticks.ran;
+    }
+
+    // 5. Ablated narrow worst-case probes so ablated decode/draft/verify/joined stay on the D97 arena.
+    if (max_narrow > 0) {
+        try measureProbe(m, p, .{ .phase = .forward, .rows = 1, .n = reach -| 1, .want = .last, .lazy_head = m.lazy_head, .route_spec = false, .ablated = true });
+        probes += 1;
+        if (max_narrow > 1) {
+            try measureProbe(m, p, .{ .phase = .forward, .rows = max_narrow, .n = reach -| max_narrow, .want = .last, .lazy_head = false, .route_spec = false, .ablated = true });
+            probes += 1;
+        }
+    }
+    if (m.dspark != null) {
+        const block_max: usize = @min(@as(usize, m.cfg.dspark.block), cfg_mod.ring_slack);
+        const v_max = @min(verifyMax(m), reach);
+        if (v_max >= 2) {
+            try measureProbe(m, p, .{ .phase = .forward, .rows = v_max, .n = reach -| v_max, .want = .all, .verify = true, .lazy_head = m.lazy_head, .route_spec = false, .ablated = true });
+            probes += 1;
+        }
+        if (block_max >= 1 and reach >= block_max) {
+            const n_deep = reach -| block_max;
+            const short = n_deep < m.cfg.window;
+            try measureProbe(m, p, .{ .phase = .draft, .rows = block_max, .n = n_deep, .draft_heads = .full, .draft_short = short, .route_spec = false, .ablated = true });
+            probes += 1;
+            if (dsv41_serving.stochasticDraftEnabled()) {
+                try measureProbe(m, p, .{ .phase = .draft, .rows = block_max, .n = n_deep, .draft_heads = .full, .draft_sampled = true, .draft_short = short, .route_spec = false, .ablated = true });
+                probes += 1;
+            }
+        }
+    }
+    if (p.joined > 1) {
+        const was_serves = m.serves_rows;
+        defer m.serves_rows = was_serves;
+        m.serves_rows = true;
+        const slots = @min(p.joined, store_mod.max_joined_slots);
+        var agroups: [store_mod.max_joined_slots]u32 = @splat(1);
+        var ans: [store_mod.max_joined_slots]usize = @splat(reach -| 1);
+        try measureProbe(m, p, .{
+            .phase = .joined,
+            .rows = slots,
+            .groups = agroups[0..slots],
+            .ns = ans[0..slots],
+            .lazy_head = m.lazy_head,
+            .route_spec = false,
+            .ablated = true,
+        });
+        probes += 1;
+        if (m.dspark != null) {
+            const v_w = probeVerifyRows(m, p.joined);
+            if (v_w >= 2 and p.joined >= 3) {
+                var vgroups: [store_mod.max_joined_slots]u32 = @splat(1);
+                vgroups[0] = v_w;
+                const vslots = @min(p.joined - v_w + 1, store_mod.max_joined_slots);
+                var vns: [store_mod.max_joined_slots]usize = @splat(reach -| v_w);
+                try measureProbe(m, p, .{
+                    .phase = .joined,
+                    .rows = p.joined,
+                    .groups = vgroups[0..vslots],
+                    .ns = vns[0..vslots],
+                    .lazy_head = false,
+                    .route_spec = false,
+                    .ablated = true,
+                });
+                probes += 1;
+            }
+            const block_max: usize = @min(@as(usize, m.cfg.dspark.block), cfg_mod.ring_slack);
+            if (block_max >= 1) {
+                const w0: u32 = @intCast(@min(block_max, p.joined / 2));
+                const w1: u32 = @intCast(@min(block_max, p.joined - w0));
+                if (w0 >= 1 and w1 >= 1) {
+                    const dgroups = [_]u32{ w0, w1 };
+                    const dns = [_]usize{ reach -| w0, reach -| w1 };
+                    try measureProbe(m, p, .{
+                        .phase = .draft_batch,
+                        .rows = w0 + w1,
+                        .groups = &dgroups,
+                        .ns = &dns,
+                        .draft_heads = .conf,
+                        .route_spec = false,
+                        .ablated = true,
+                    });
+                    probes += 1;
+                }
+            }
+        }
     }
 
     const narrow_layout = plan.region.withNarrowHeadroom(p.narrow, p.alignment);
@@ -1920,7 +2056,7 @@ fn requestAblated(req: *const dsv41_model.Request) bool {
     return if (req.ablation) |a| a.strength != 0 else false;
 }
 
-/// The arena envelopes are probed with plain forwards.
+/// The wide arena envelopes and macro prefill are probed with plain forwards.
 pub fn forwardPlans(m: *const Model) ?*Plans {
     const p = m.plans orelse return null;
     if (m.bound) |req| return if (requestAblated(req)) null else p;
@@ -1928,8 +2064,12 @@ pub fn forwardPlans(m: *const Model) ?*Plans {
     return p;
 }
 
-pub fn groupForwardPlans(m: *const Model, reqs: []const *dsv41_model.Request) ?*Plans {
-    for (reqs) |req| if (requestAblated(req)) return null;
+/// Narrow probes (`narrowNeed`) include ablated single and alternating mixed-span joined forwards.
+pub fn narrowForwardPlans(m: *const Model) ?*Plans {
+    return m.plans;
+}
+
+pub fn groupForwardPlans(m: *const Model, _: []const *dsv41_model.Request) ?*Plans {
     return m.plans;
 }
 
@@ -1962,7 +2102,7 @@ pub fn run(m: *Model, ids: []const u32, want: Want, vision: ?dsv41_model.VisionR
     const armed = m.arm(.step);
     defer armed.end();
     m.defer_head = dh;
-    const region = try ForwardRegion.begin(m, forwardPlans(m));
+    const region = try ForwardRegion.begin(m, narrowForwardPlans(m));
     defer region.end();
     var narrow: ArenaHost.NarrowGuard = if (region.plans) |plain| try plain.host.beginNarrow() else .{};
     defer narrow.deinit();
@@ -2193,11 +2333,11 @@ pub fn wideState(m: *Model, ids: []const u32, vision: ?dsv41_model.VisionRows, a
 
 pub fn runVerify(m: *Model, ids: []const u32) !mlx.mlx_array {
     if (ids.len == 1) return run(m, ids, .last, null);
-    const region = try ForwardRegion.begin(m, forwardPlans(m));
-    defer region.end();
-    const p = region.plans orelse return dsv41_forward.verify(m, ids);
     const v_max = verifyMax(m);
     const kind = plan.dispatch.execKindFor(.{ .rows = ids.len, .max_narrow = v_max });
+    const region = try ForwardRegion.begin(m, if (kind == .narrow) narrowForwardPlans(m) else forwardPlans(m));
+    defer region.end();
+    const p = region.plans orelse return dsv41_forward.verify(m, ids);
     var guard = try plan.dispatch.enterArena(&p.host, kind, plan.region.wide_band_limit);
     defer guard.deinit();
     const logits = blk: {
@@ -2214,7 +2354,7 @@ pub fn runVerify(m: *Model, ids: []const u32) !mlx.mlx_array {
 }
 
 pub fn runFinishVerify(m: *Model, accepted: usize) !void {
-    const region = try ForwardRegion.begin(m, forwardPlans(m));
+    const region = try ForwardRegion.begin(m, narrowForwardPlans(m));
     defer region.end();
     const p = region.plans orelse return dsv41_forward.finishVerify(m, accepted);
     const st = (try dsv41_model.currentState(m)) orelse return dsv41_forward.finishVerify(m, accepted);
@@ -2231,7 +2371,7 @@ pub fn runFinishVerify(m: *Model, accepted: usize) !void {
 }
 
 pub fn runDraft(m: *Model, t1: u32, heads_wanted: Heads, limit: ?u32, meter: ?*@import("../round_meter.zig").RoundMeter) !dsv41_forward.Draft {
-    const region = try ForwardRegion.begin(m, forwardPlans(m));
+    const region = try ForwardRegion.begin(m, narrowForwardPlans(m));
     defer region.end();
     const p = region.plans orelse return dsv41_forward.draftMeasured(m, t1, heads_wanted, limit, meter);
     var narrow = try p.host.beginNarrow();
@@ -2253,7 +2393,7 @@ pub fn runDraftSampled(
     draft_sample: dsv41_forward.DraftSample,
     meter: ?*@import("../round_meter.zig").RoundMeter,
 ) !dsv41_forward.Draft {
-    const region = try ForwardRegion.begin(m, forwardPlans(m));
+    const region = try ForwardRegion.begin(m, narrowForwardPlans(m));
     defer region.end();
     const p = region.plans orelse return dsv41_forward.draftMeasuredSampled(m, t1, limit, draft_sample, meter);
     var narrow = try p.host.beginNarrow();
@@ -3208,9 +3348,7 @@ pub fn runJoined(m: *Model, segs: []const dsv41_forward.Seg, lazy_head: bool, ou
     const armed = m.arm(.rows);
     defer armed.end();
     armed.lazyHead(lazy_head);
-    var active = false;
-    for (segs) |sg| active = active or requestAblated(sg.request);
-    const region = try ForwardRegion.begin(m, if (active) null else p);
+    const region = try ForwardRegion.begin(m, p);
     defer region.end();
     var narrow: ArenaHost.NarrowGuard = if (region.plans) |plain| try plain.host.beginNarrow() else .{};
     defer narrow.deinit();
