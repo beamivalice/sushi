@@ -1061,12 +1061,13 @@ pub const G1_SMAT_W6A16_SOURCE: [:0]const u8 =
     \\  }
     \\}
     \\
-    \\const uint x_r = tid >> 2u;
-    \\const uint x_c = (tid & 3u) * 8u;
-    \\const int gm = tg_m + int(x_r);
-    \\const bool valid_m = gm < M;
-    \\
     \\const bool w_active = tid < 128u;
+    \\const uint xtid = tid - 128u;
+    \\const uint x_r = xtid >> 1u;
+    \\const uint x_sub = xtid & 1u;
+    \\const int gm = tg_m + int(x_r);
+    \\const bool valid_m = !w_active && (gm < M);
+    \\
     \\const uint w_r = tid >> 1u;
     \\const uint w_sub = tid & 1u;
     \\const int wn = tg_n + int(w_r);
@@ -1081,39 +1082,46 @@ pub const G1_SMAT_W6A16_SOURCE: [:0]const u8 =
     \\  #pragma clang loop unroll(disable)
     \\  for (int sub = 0; sub < 4; sub++) {
     \\    const int k_base = g * 128 + sub * BK;
-    \\    // Load X_tg[64][32] into registers first (all 256 threads, 8 elements/thread).
-    \\    half4 x0 = half4(0.0h);
-    \\    half4 x1 = half4(0.0h);
-    \\    if (valid_m) {
-    \\      const device T* xp = x + int64_t(gm) * K + k_base + int(x_c);
-    \\      if constexpr (sizeof(T) == 2) {
-    \\        const uint4 pair = *(const device uint4*)xp;
-    \\        x0 = half4(as_type<vec<T, 4>>(pair.xy));
-    \\        x1 = half4(as_type<vec<T, 4>>(pair.zw));
-    \\      } else {
-    \\        const float4 v0 = ((const device float4*)xp)[0];
-    \\        const float4 v1 = ((const device float4*)xp)[1];
-    \\        x0 = half4(clamp(v0, float4(-65504.0f), float4(65504.0f)));
-    \\        x1 = half4(clamp(v1, float4(-65504.0f), float4(65504.0f)));
-    \\      }
-    \\    }
-    \\
-    \\    // Decode W_tg[64][32] directly into half4 via FAST6_G1_BOOK_F16 (128 threads, 16 weights/thread).
-    \\    half4 q0 = half4(0.0h), q1 = half4(0.0h), q2 = half4(0.0h), q3 = half4(0.0h);
-    \\    if (valid_n) {
-    \\      const uint lk = uint(sub * 2) + w_sub;
-    \\      fast6_g1_decode16(fast6_g1_load16(blk_ptr, meta_u16, lk), FAST6_G1_BOOK_F16, lk, q0, q1, q2, q3);
-    \\    }
-    \\
-    \\    threadgroup half4* x_dst = (threadgroup half4*)(&tg.s.X[x_r][x_c]);
-    \\    x_dst[0] = x0;
-    \\    x_dst[1] = x1;
+    \\    // Split cooperative loads cleanly across both 128-thread halves (uniform per SG):
+    \\    // sg 0..3 decode W_tg[64][32] while sg 4..7 load X_tg[64][32] in parallel.
     \\    if (w_active) {
+    \\      half4 q0 = half4(0.0h), q1 = half4(0.0h), q2 = half4(0.0h), q3 = half4(0.0h);
+    \\      if (valid_n) {
+    \\        const uint lk = uint(sub * 2) + w_sub;
+    \\        fast6_g1_decode16(fast6_g1_load16(blk_ptr, meta_u16, lk), FAST6_G1_BOOK_F16, lk, q0, q1, q2, q3);
+    \\      }
     \\      threadgroup half4* w_dst = (threadgroup half4*)(&tg.s.W[w_r][w_sub * 16u]);
     \\      w_dst[0] = q0;
     \\      w_dst[1] = q1;
     \\      w_dst[2] = q2;
     \\      w_dst[3] = q3;
+    \\    } else {
+    \\      half4 x0 = half4(0.0h), x1 = half4(0.0h), x2 = half4(0.0h), x3 = half4(0.0h);
+    \\      if (valid_m) {
+    \\        const device T* xp = x + int64_t(gm) * K + k_base + int(x_sub * 16u);
+    \\        if constexpr (sizeof(T) == 2) {
+    \\          const uint4 p0 = ((const device uint4*)xp)[0];
+    \\          const uint4 p1 = ((const device uint4*)xp)[1];
+    \\          x0 = half4(as_type<vec<T, 4>>(p0.xy));
+    \\          x1 = half4(as_type<vec<T, 4>>(p0.zw));
+    \\          x2 = half4(as_type<vec<T, 4>>(p1.xy));
+    \\          x3 = half4(as_type<vec<T, 4>>(p1.zw));
+    \\        } else {
+    \\          const float4 v0 = ((const device float4*)xp)[0];
+    \\          const float4 v1 = ((const device float4*)xp)[1];
+    \\          const float4 v2 = ((const device float4*)xp)[2];
+    \\          const float4 v3 = ((const device float4*)xp)[3];
+    \\          x0 = half4(clamp(v0, float4(-65504.0f), float4(65504.0f)));
+    \\          x1 = half4(clamp(v1, float4(-65504.0f), float4(65504.0f)));
+    \\          x2 = half4(clamp(v2, float4(-65504.0f), float4(65504.0f)));
+    \\          x3 = half4(clamp(v3, float4(-65504.0f), float4(65504.0f)));
+    \\        }
+    \\      }
+    \\      threadgroup half4* x_dst = (threadgroup half4*)(&tg.s.X[x_r][x_sub * 16u]);
+    \\      x_dst[0] = x0;
+    \\      x_dst[1] = x1;
+    \\      x_dst[2] = x2;
+    \\      x_dst[3] = x3;
     \\    }
     \\
     \\    threadgroup_barrier(mem_flags::mem_threadgroup);
