@@ -1,7 +1,9 @@
 //! Project only the new residual write. Hyper-connection expansion subsequently
 //! transports the existing stream with its original comb matrix.
 const std = @import("std");
+const builtin = @import("builtin");
 const mlx = @import("../mlx.zig");
+const plan_api = @import("../tensor/plan/plan_api.zig");
 const sc_mod = @import("dsv41_scope.zig");
 const kernels = @import("dsv41_kernels.zig");
 const catalog = @import("../metallib_catalog.zig");
@@ -17,21 +19,35 @@ const DirEntry = struct {
     len: usize = 0,
     hash: u64 = 0,
     stream: ?*anyopaque = null,
-    on_engine: bool = false,
     arr: A = .{ .ctx = null },
 };
 
-threadlocal var dir_cache: [4]DirEntry = @splat(.{});
-threadlocal var dir_cache_next: usize = 0;
+threadlocal var dir_cache: [2][4]DirEntry = @splat(@splat(.{}));
+threadlocal var dir_cache_next: [2]usize = .{ 0, 0 };
 
-pub fn clearDirCache() void {
-    for (&dir_cache) |*e| {
+/// Frees side `side`'s cached direction arrays (0 = MLX, 1 = Cooler engine).
+pub fn dropSide(side: u1) void {
+    for (&dir_cache[side]) |*e| {
         if (e.arr.ctx != null) {
             _ = mlx.mlx_array_free(e.arr);
             e.* = .{};
         }
     }
-    dir_cache_next = 0;
+    dir_cache_next[side] = 0;
+}
+
+pub fn clearDirCache() void {
+    dropSide(0);
+    dropSide(1);
+}
+
+pub fn dirCacheCountForTest(side: u1) usize {
+    comptime if (!builtin.is_test) @compileError("dirCacheCountForTest is test-only");
+    var n: usize = 0;
+    for (dir_cache[side]) |e| if (e.arr.ctx != null) {
+        n += 1;
+    };
+    return n;
 }
 
 var abl_proj_ready_cache: [3]std.atomic.Value(u8) = @splat(.init(0));
@@ -61,31 +77,58 @@ fn ablProjReady(dt: mlx.mlx_dtype) bool {
     return ok;
 }
 
+fn lookupDir(side: u1, ptr: usize, len: usize, hash: u64, sctx: ?*anyopaque) ?A {
+    for (dir_cache[side]) |e| {
+        if (e.arr.ctx != null and e.ptr == ptr and e.len == len and e.hash == hash and e.stream == sctx) {
+            return e.arr;
+        }
+    }
+    return null;
+}
+
+fn insertDir(s: mlx.mlx_stream, side: u1, on_engine: bool, active: Active) !A {
+    const shape = [_]c_int{@intCast(active.direction.len)};
+    const owned = if (on_engine) mlx.engine.widePhase() else null;
+    defer if (owned) |w| w.end();
+    const host = mlx.engine.enter(s);
+    defer host.end();
+    const arr = try mlx.newData(active.direction.ptr, &shape, .float32);
+    const slot = &dir_cache[side][dir_cache_next[side] % dir_cache[side].len];
+    dir_cache_next[side] +%= 1;
+    if (slot.arr.ctx != null) _ = mlx.mlx_array_free(slot.arr);
+    slot.* = .{ .ptr = @intFromPtr(active.direction.ptr), .len = active.direction.len, .hash = active.hash, .stream = s.ctx, .arr = arr };
+    return arr;
+}
+
+/// Pre-warms `dir_cache` for `active` outside an active plan so `.narrow`/`.wide` arena passes hit read-only.
+pub fn warmDirection(s: mlx.mlx_stream, active: Active) !void {
+    if (active.hash == 0 or mlx.engine.planActive()) return;
+    const on_engine = mlx.engine.isStream(s) or mlx.engine.active;
+    const side: u1 = @intFromBool(on_engine);
+    if (lookupDir(side, @intFromPtr(active.direction.ptr), active.direction.len, active.hash, s.ctx) != null) return;
+    _ = try insertDir(s, side, on_engine, active);
+}
+
 /// Returns a scope-owned handle to `active.direction` `[D]` (f32) on GPU, caching immutable
 /// loaded profiles (`hash != 0`) outside active planning so residual writes avoid re-uploading 20 KB per call.
+/// Under `.narrow`/`.wide` arena execution, cached entries are reused read-only without capturing arena stores;
+/// under `.dry`/`.real` recording, the cache is bypassed to preserve dry/real ask parity.
 pub fn directionArray(sc: *Scope, active: Active) !A {
     const shape = [_]c_int{@intCast(active.direction.len)};
-    if (active.hash == 0 or mlx.engine.planActive()) {
+    if (active.hash == 0 or plan_api.recording()) {
         return sc.floats(active.direction, &shape);
     }
     const ptr = @intFromPtr(active.direction.ptr);
     const len = active.direction.len;
     const on_engine = mlx.engine.isStream(sc.s) or mlx.engine.active;
-    const sctx = sc.s.ctx;
-    for (dir_cache) |e| {
-        if (e.arr.ctx != null and e.ptr == ptr and e.len == len and e.hash == active.hash and e.stream == sctx and e.on_engine == on_engine) {
-            return sc.share(e.arr);
-        }
+    const side: u1 = @intFromBool(on_engine);
+    if (lookupDir(side, ptr, len, active.hash, sc.s.ctx)) |cached| {
+        return sc.share(cached);
     }
-    const owned = if (on_engine) mlx.engine.widePhase() else null;
-    defer if (owned) |w| w.end();
-    const host = mlx.engine.enter(sc.s);
-    defer host.end();
-    const arr = try mlx.newData(active.direction.ptr, &shape, .float32);
-    const slot = &dir_cache[dir_cache_next % dir_cache.len];
-    dir_cache_next +%= 1;
-    if (slot.arr.ctx != null) _ = mlx.mlx_array_free(slot.arr);
-    slot.* = .{ .ptr = ptr, .len = len, .hash = active.hash, .stream = sctx, .on_engine = on_engine, .arr = arr };
+    if (plan_api.arenaActive() or mlx.engine.planActive()) {
+        return sc.floats(active.direction, &shape);
+    }
+    const arr = try insertDir(sc.s, side, on_engine, active);
     return sc.share(arr);
 }
 
