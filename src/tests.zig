@@ -24,6 +24,7 @@ test {
     _ = @import("uncached_read.zig");
     _ = @import("expert_store.zig");
     _ = @import("expert_stream_test.zig");
+    _ = @import("expert_stream/bias_auto.zig");
     _ = @import("expert_stream/store.zig");
     _ = @import("expert_stream/slabs.zig");
     _ = @import("expert_stream/txn.zig");

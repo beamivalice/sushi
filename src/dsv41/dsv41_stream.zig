@@ -536,12 +536,22 @@ pub const StqStream = struct {
         }
     }
 
+    fn gapSampleOpaque(ctx: *anyopaque, layer: usize, values: []const f32, experts: usize) void {
+        const self: *StqStream = @ptrCast(@alignCast(ctx));
+        self.engine.biasAutoSample(layer, values, experts);
+    }
+
+    fn gapSampleActiveOpaque(ctx: *anyopaque, layer: usize) bool {
+        const self: *StqStream = @ptrCast(@alignCast(ctx));
+        return self.engine.biasAutoActive(layer);
+    }
+
     pub fn hook(self: *StqStream) w_mod.Experts.Hook {
         return .{ .ctx = self, .resident_views = .{ .full_bank = fullBank, .bind = bindBanks, .warm = warmBanks, .pin = pinBanks }, .apply = applyOpaque, .lease = leaseOpaque, .release = releaseOpaque, .host_ns = hostNsOpaque, .slot_map = slotMapOpaque, .prefetch = prefetchOpaque, .prefetch_visit = prefetchVisitOpaque, .can_prefetch = canPrefetchOpaque, .spec = .{
             .can = canQueue,
             .queue = queueOpaque,
             .settle = settleOpaque,
-        }, .penalty = penaltyOpaque, .penalty_host = penaltyHostOpaque, .has_penalty = hasPenaltyOpaque, .tight_residency = tightResidencyOpaque, .prefetch_penalty = prefetchPenaltyOpaque, .fix_spec = fixSpecOpaque, .all_resident = allResident, .layer_resident = layerResident };
+        }, .penalty = penaltyOpaque, .penalty_host = penaltyHostOpaque, .has_penalty = hasPenaltyOpaque, .tight_residency = tightResidencyOpaque, .prefetch_penalty = prefetchPenaltyOpaque, .fix_spec = fixSpecOpaque, .all_resident = allResident, .layer_resident = layerResident, .gap_sample = gapSampleOpaque, .gap_sample_active = gapSampleActiveOpaque };
     }
 
     fn warmBanks(ctx: *anyopaque, model_ctx: *const anyopaque) anyerror!void {

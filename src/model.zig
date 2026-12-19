@@ -1165,6 +1165,22 @@ pub const ModelConfig = struct {
         return model_settings_mod.expert_cache_bias_flag orelse self.overrides.expert_cache_bias orelse .off;
     }
 
+    /// The SSD prefix-cache layout discriminator for `--expert-cache-bias`: 0 where the layout does not bias picks,
+    /// a sentinel one ulp above the `medium` preset (`0x3F19_999B`) for `auto` on calibrating arches so auto loads
+    /// never share biased prefix entries with scalar `medium`, otherwise the resolved scalar penalty.
+    pub fn expertCacheBiasLayoutKey(self: *const ModelConfig) f32 {
+        const traits = @import("arch/config.zig").expertStream(self);
+        if (!traits.cache_bias) return 0;
+        if (traits.cache_bias_auto and self.expertCacheBiasAuto()) return @bitCast(@as(u32, 0x3F19_999B));
+        return self.expertCacheBias();
+    }
+
+    /// Whether `--expert-cache-bias auto` was asked: per-layer calibration from the router's own score gaps
+    /// (streamed packs whose router reports decode-width scores, currently DeepSeek-V4.1).
+    pub fn expertCacheBiasAuto(self: *const ModelConfig) bool {
+        return self.expertCacheBiasSetting() == .auto;
+    }
+
     /// The cache-favoring pick's native router penalty (`--expert-cache-bias`): presets resolve per architecture,
     /// raw floats pass through in router units, `off` / `0` is exact.
     pub fn expertCacheBias(self: *const ModelConfig) f32 {
