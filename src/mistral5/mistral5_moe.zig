@@ -96,7 +96,7 @@ pub const gate_mma_source =
     \\uint t=threadgroup_position_in_grid.y*64, e=threadgroup_position_in_grid.x*64;
     \\uint tid=sg*32+lane, row=tid/4, col=(tid%4)*8;
     \\uint arow=min(t+row,T-1), brow=min(e+row,E-1);
-    \\alignas(16) threadgroup half A_s[64][32], B_s[64][32];
+    \\alignas(16) threadgroup half A_s[64][40], B_s[64][40];
     \\uint r0=(sg/2)*16, c0=(sg%2)*32;
     \\simdgroup_float8x8 acc[2][4];
     \\#pragma unroll
@@ -127,17 +127,17 @@ pub const gate_mma_source =
     \\        }
     \\    }
     \\    threadgroup_barrier(mem_flags::mem_threadgroup);
-    \\    #pragma clang loop unroll(disable)
+    \\    #pragma unroll
     \\    for(uint d=0;d<32;d+=8) {
-    \\        simdgroup_matrix<half,8,8> a[2], b;
+    \\        simdgroup_matrix<half,8,8> a[2], b[4];
     \\        #pragma unroll
-    \\        for(uint i=0;i<2;i++) simdgroup_load(a[i],&A_s[r0+i*8][d],32);
+    \\        for(uint i=0;i<2;i++) simdgroup_load(a[i],&A_s[r0+i*8][d],40);
     \\        #pragma unroll
-    \\        for(uint j=0;j<4;j++) {
-    \\            simdgroup_load(b,&B_s[c0+j*8][d],32,ulong2(0),true);
+    \\        for(uint j=0;j<4;j++) simdgroup_load(b[j],&B_s[c0+j*8][d],40,ulong2(0),true);
+    \\        #pragma unroll
+    \\        for(uint i=0;i<2;i++)
     \\            #pragma unroll
-    \\            for(uint i=0;i<2;i++) simdgroup_multiply_accumulate(acc[i][j],a[i],b,acc[i][j]);
-    \\        }
+    \\            for(uint j=0;j<4;j++) simdgroup_multiply_accumulate(acc[i][j],a[i],b[j],acc[i][j]);
     \\    }
     \\}
     \\// Write directly from SIMD matrix lanes (no C_s TG buffer or epilogue barrier).
