@@ -3405,12 +3405,76 @@ test "model_registry.deleteModelWithSettings: deletes inside models_dir, unlinks
     try testing.expect(reg.peek("StalePull") == null);
     try expectError(error.FileNotFound, tmp.dir.statFile(io, "root/StalePull", .{}));
 
-    // 7. Symlinked pack inside root unlinks ONLY the symlink, leaving external/RealTarget intact!
+    // 7. Symlinked pack inside root unlinks ONLY the symlink, leaving external/RealTarget intact and freeing 0 bytes!
     const del_link = try reg.deleteModelWithSettings(a, settings_path, "LinkedPack");
     defer a.free(del_link.id);
+    try testing.expectEqual(@as(u64, 0), del_link.freed_bytes);
     try testing.expect(reg.peek("LinkedPack") == null);
     try expectError(error.FileNotFound, tmp.dir.statFile(io, "root/LinkedPack", .{ .follow_symlinks = false }));
     _ = try tmp.dir.statFile(io, "external/RealTarget/keep.txt", .{});
+
+    // 8. Directory pack with linked shards subtracts `bytes_linked` from `freed_bytes`, and advances `walk_applied`.
+    try tmp.dir.createDirPath(io, "root/LinkedShardsPack");
+    try tmp.dir.writeFile(io, .{ .sub_path = "root/LinkedShardsPack/config.json", .data = "{\"model_type\":\"mistral5\"}" });
+    const linked_shards_path = try std.fmt.allocPrint(a, "{s}/root/LinkedShardsPack", .{base});
+    defer a.free(linked_shards_path);
+    const e_linked_shards = try reg.registerStubWithArch("LinkedShardsPack", linked_shards_path, 4000, "mistral5");
+    e_linked_shards.bytes_total = 5000;
+    e_linked_shards.bytes_linked = 3500;
+    const stale_read = blk: {
+        reg.mutex.lockUncancelable(io);
+        defer reg.mutex.unlock(io);
+        break :blk reg.beginReadLocked();
+    };
+    const del_shards = try reg.deleteModelWithSettings(a, settings_path, "LinkedShardsPack");
+    defer a.free(del_shards.id);
+    try testing.expectEqual(@as(u64, 1500), del_shards.freed_bytes);
+    try testing.expect(reg.walk_applied > stale_read);
+    {
+        reg.mutex.lockUncancelable(io);
+        defer reg.mutex.unlock(io);
+        try testing.expect((try reg.applyWalkLocked(stale_read, &.{}, &.{})) == null);
+    }
+
+    // 9. Already-trashed `<org>` parent inside writable root retires cleanly (0 freed) instead of OutsideModelsDir;
+    //    missing parent outside writable root is still refused with OutsideModelsDir.
+    try tmp.dir.createDirPath(io, "root/GoneOrg/GonePack");
+    const gone_pack_path = try std.fmt.allocPrint(a, "{s}/root/GoneOrg/GonePack", .{base});
+    defer a.free(gone_pack_path);
+    _ = try reg.registerStubWithArch("GoneOrg/GonePack", gone_pack_path, 2048, "mistral5");
+    try tmp.dir.deleteTree(io, "root/GoneOrg");
+    const del_gone_org = try reg.deleteModelWithSettings(a, settings_path, "GoneOrg/GonePack");
+    defer a.free(del_gone_org.id);
+    try testing.expectEqual(@as(u64, 0), del_gone_org.freed_bytes);
+    try testing.expect(reg.peek("GoneOrg/GonePack") == null);
+
+    const outside_gone_path = try std.fmt.allocPrint(a, "{s}/outside/MissingOrg/MissingPack", .{base});
+    defer a.free(outside_gone_path);
+    _ = try reg.registerStubWithArch("OutsideMissing", outside_gone_path, 100, "mistral5");
+    try expectError(error.OutsideModelsDir, reg.deleteModelWithSettings(a, settings_path, "OutsideMissing"));
+
+    // 10. A reserved retirement slot held by an in-flight deleter is never consumed by a concurrent rescan retirement.
+    try tmp.dir.createDirPath(io, "root/RescanVictim");
+    try tmp.dir.writeFile(io, .{ .sub_path = "root/RescanVictim/config.json", .data = "{\"model_type\":\"mistral5\"}" });
+    const victim_path = try std.fmt.allocPrint(a, "{s}/root/RescanVictim", .{base});
+    defer a.free(victim_path);
+    _ = try reg.registerStubWithArch("RescanVictim", victim_path, 100, "mistral5");
+    try tmp.dir.deleteTree(io, "root/RescanVictim");
+    {
+        reg.mutex.lockUncancelable(io);
+        defer reg.mutex.unlock(io);
+        const exact = reg.retired.items.len + 1;
+        try reg.retired.ensureTotalCapacityPrecise(a, exact);
+        reg.retired_reserved = 1;
+    }
+    defer {
+        reg.mutex.lockUncancelable(io);
+        defer reg.mutex.unlock(io);
+        reg.retired_reserved = 0;
+    }
+    _ = try reg.rescanWithSettings(settings_path);
+    try testing.expect(reg.peek("RescanVictim") == null);
+    try testing.expect(reg.retired.capacity - reg.retired.items.len >= 1);
 }
 
 test "model_registry.pruneVanishedOnDisk & rescan: drops trashed folder/config/params/weights even with downloads.loadGate wired, and never re-adds ghosts" {
@@ -3506,7 +3570,18 @@ test "model_registry.pruneVanishedOnDisk & rescan: drops trashed folder/config/p
     try tmp.dir.deleteFile(io, "blobs/shard.bin");
     try tmp.dir.deleteTree(io, "models/LoadedPack");
 
+    const stale_prune_read = blk: {
+        reg.mutex.lockUncancelable(io);
+        defer reg.mutex.unlock(io);
+        break :blk reg.beginReadLocked();
+    };
     try testing.expectEqual(@as(u32, 5), reg.pruneVanishedOnDisk(true));
+    try testing.expect(reg.walk_applied > stale_prune_read);
+    {
+        reg.mutex.lockUncancelable(io);
+        defer reg.mutex.unlock(io);
+        try testing.expect((try reg.applyWalkLocked(stale_prune_read, &.{}, &.{})) == null);
+    }
     try testing.expect(reg.peek("TrashedDir") == null);
     try testing.expect(reg.peek("TrashedWeights") == null);
     try testing.expect(reg.peek("TrashedConfig") == null);
@@ -3515,6 +3590,21 @@ test "model_registry.pruneVanishedOnDisk & rescan: drops trashed folder/config/p
     try testing.expect(reg.peek("LoadedPack") != null);
     try testing.expect(reg.peek("IntactPack") != null);
     try testing.expect(reg.peek("SyntheticStub") != null);
+
+    // Unreadable directory (AccessDenied, not FileNotFound/NotDir) is indeterminate and must NOT be pruned.
+    var intact_path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const intact_z = try std.fmt.bufPrintSentinel(&intact_path_buf, "{s}/models/IntactPack", .{base}, 0);
+    if (std.c.chmod(intact_z.ptr, 0) == 0) {
+        defer _ = std.c.chmod(intact_z.ptr, 0o755);
+        // Skip assertion if running as root where openDir still succeeds despite mode 000.
+        if (tmp.dir.openDir(io, "models/IntactPack", .{ .iterate = true })) |d| {
+            var dir = d;
+            dir.close(io);
+        } else |err| if (err == error.AccessDenied) {
+            try testing.expectEqual(@as(u32, 0), reg.pruneVanishedOnDisk(true));
+            try testing.expect(reg.peek("IntactPack") != null);
+        }
+    }
 
     // Rescan must ALSO drop a model whose .safetensors were trashed (leaving config.json behind) AND
     // must NOT re-add TrashedWeights / DanglingLink.

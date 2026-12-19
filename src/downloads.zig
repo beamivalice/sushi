@@ -33,6 +33,8 @@ const Job = struct {
     repo: []u8,
     /// The pack folder it fills: an installed pack's own folder for an update.
     dest: []u8,
+    /// Canonical folder identity captured when queued so post-delete cleanup still matches after removal.
+    folder: FolderId = .unset,
     update: bool = false,
     phase: Phase = .queued,
     progress: dp.Progress = .{},
@@ -354,6 +356,7 @@ pub fn hasActiveJobFor(io: std.Io, folder: *const FolderId) bool {
     defer unlock();
     for (jobs.items) |j| {
         if (!j.phase.active()) continue;
+        if (j.folder.eql(folder)) return true;
         const filling = FolderId.of(io, j.dest) catch continue;
         if (filling.eql(folder)) return true;
     }
@@ -370,7 +373,7 @@ pub fn forgetFinishedJobFor(io: std.Io, folder: *const FolderId) void {
         const j = jobs.items[i];
         if (!j.phase.active()) {
             const dest_fid = FolderId.of(io, j.dest) catch null;
-            if (dest_fid != null and dest_fid.?.eql(folder)) {
+            if (j.folder.eql(folder) or (dest_fid != null and dest_fid.?.eql(folder))) {
                 _ = jobs.orderedRemove(i);
                 j.destroy();
                 continue;
@@ -549,7 +552,7 @@ fn packPulled(io: std.Io, dest: []const u8) void {
 
 /// Queues `repo` into the pack folder `dest` and starts the download thread when it is idle. False when it is
 /// already queued or running.
-fn enqueue(io: std.Io, repo: []const u8, dest: []const u8, update: bool) !bool {
+fn enqueue(io: std.Io, repo: []const u8, dest: []const u8, folder: FolderId, update: bool) !bool {
     lock();
     defer unlock();
     if (stopping) return error.ShuttingDown;
@@ -563,6 +566,7 @@ fn enqueue(io: std.Io, repo: []const u8, dest: []const u8, update: bool) !bool {
         } else i += 1;
     }
     const job = try Job.create(gpa, repo, dest, update);
+    job.folder = folder;
     errdefer job.destroy();
     try jobs.ensureUnusedCapacity(gpa, 1);
     // The thread waits on `mu` until this returns, so it finds the job; it is spawned before the append, so a failed
@@ -813,7 +817,7 @@ fn claimDest(arena: Allocator, io: std.Io, repo: []const u8, dest: []const u8, f
     defer if (reg) |r| r.mutex.unlock(r.io);
     // A model whose id cannot be copied is still in memory: the claim fails, never queues over it.
     const loaded_as = loadedModelAtLocked(arena, folder) catch |err| return .{ .loaded_as = null, .queued = err };
-    return .{ .loaded_as = loaded_as, .queued = if (loaded_as != null) false else enqueue(io, repo, dest, update) };
+    return .{ .loaded_as = loaded_as, .queued = if (loaded_as != null) false else enqueue(io, repo, dest, folder.*, update) };
 }
 
 /// `POST /v1/downloads {"repo":"beamster/<repo>"}`: only a pack the catalog lists, under its own spelling. A pack
@@ -1721,4 +1725,54 @@ test "downloads: the boot's startup load refuses a folder a stopped pull left" {
     // The boot's own load (`Scheduler.init` -> `claimStartupLoad`) must not skip the gate that refuses it.
     try expectError(error.PackDownloading, reg.claimStartupLoad(e, 0));
     try testing.expect(e.state == .unloaded);
+}
+
+test "downloads: forgetFinishedJobFor and hasActiveJobFor match stored FolderId after symlinked folder is deleted" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "real/Pack");
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
+    const real_path = try std.fmt.allocPrint(testing.allocator, "{s}/real/Pack", .{root});
+    defer testing.allocator.free(real_path);
+    const link_path = try std.fmt.allocPrint(testing.allocator, "{s}/link-pack", .{root});
+    defer testing.allocator.free(link_path);
+    try tmp.dir.symLink(io, real_path, "link-pack", .{ .is_directory = true });
+
+    const real_folder = try FolderId.of(io, real_path);
+    const job = try Job.create(gpa, "beamster/LinkTest", link_path, false);
+    job.folder = real_folder;
+    job.phase = .cancelled;
+
+    lock();
+    const saved = jobs;
+    jobs = .empty;
+    try jobs.append(gpa, job);
+    unlock();
+    defer {
+        lock();
+        for (jobs.items) |j| j.destroy();
+        jobs.deinit(gpa);
+        jobs = saved;
+        unlock();
+    }
+
+    // Delete both the symlink and target directory so FolderId.of(io, j.dest) can no longer match `real_folder`.
+    try tmp.dir.deleteFile(io, "link-pack");
+    try tmp.dir.deleteTree(io, "real/Pack");
+
+    lock();
+    job.phase = .downloading;
+    unlock();
+    try testing.expect(hasActiveJobFor(io, &real_folder));
+
+    lock();
+    job.phase = .cancelled;
+    unlock();
+    forgetFinishedJobFor(io, &real_folder);
+    lock();
+    const remaining = jobs.items.len;
+    unlock();
+    try testing.expectEqual(@as(usize, 0), remaining);
 }

@@ -2340,7 +2340,11 @@ fn sampleGauges(ctx: GaugeSamplerCtx, reset_clock_baseline: bool) bool {
     var sample_eff_bw_mbps: u64 = 0;
     if (cur_step_ns > bw.prev_step_ns and cur_step_bytes >= bw.prev_step_bytes) {
         sample_eff_bw_mbps = instr.effectiveBwMbps(cur_step_bytes - bw.prev_step_bytes, cur_step_ns - bw.prev_step_ns);
-        if (sample_eff_bw_mbps > 0) ctx.metrics.decode_eff_bw_mbps.set(sample_eff_bw_mbps);
+    }
+    if (sample_eff_bw_mbps > 0) {
+        ctx.metrics.decode_eff_bw_mbps.set(sample_eff_bw_mbps);
+    } else if (phases.decoding == 0) {
+        ctx.metrics.decode_eff_bw_mbps.set(0);
     }
     const sample_ssd_mbps = bw.ssd.sample(
         exp_snap.ssd_read_bytes,
@@ -2725,6 +2729,7 @@ test "sampleGauges excludes queued waiting requests from requests_running" {
     var s2 = scheduler_mod.Slot.initForTest(std.testing.io, a, &lm);
 
     // 2 waiting in pending and 1 decoding => 1 running, 2 waiting.
+    m.decode_eff_bw_mbps.set(452_500);
     try sch.pending.append(a, &s0);
     try sch.pending.append(a, &s1);
     try sch.decoding.append(a, &s2);
@@ -2733,13 +2738,15 @@ test "sampleGauges excludes queued waiting requests from requests_running" {
     try std.testing.expectEqual(@as(u64, 1), p1.running());
     try std.testing.expectEqual(@as(u64, 2), p1.pending);
     try std.testing.expectEqual(@as(u64, 1), p1.decoding);
+    try std.testing.expectEqual(@as(u64, 452_500), m.decode_eff_bw_mbps.load());
 
-    // All requests waiting in pending => 0 running, 2 waiting.
+    // All requests waiting in pending => 0 running, 2 waiting, stale decode_eff_bw_mbps resets to 0.
     sch.decoding.clearRetainingCapacity();
     try std.testing.expect(sampleGauges(.{ .metrics = &m, .scheduler = &sch }, false));
     const p2 = m.loadPhases();
     try std.testing.expectEqual(@as(u64, 0), p2.running());
     try std.testing.expectEqual(@as(u64, 2), p2.pending);
+    try std.testing.expectEqual(@as(u64, 0), m.decode_eff_bw_mbps.load());
 }
 
 test "requestHooksReady requires services, startup completion, arch_serve.install, and post-load readiness" {
