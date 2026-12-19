@@ -281,6 +281,27 @@ pub const Optimizer = struct {
         return result;
     }
 
+    pub fn isGpuReady(self: *const Optimizer) bool {
+        return self.ops != null and self.ops.?.ctx != null and self.m_slab != null and self.v_slab != null;
+    }
+
+    pub fn disableGpu(self: *Optimizer) void {
+        self.ops = null;
+    }
+
+    pub fn applyStepTryStrict(
+        self: *Optimizer,
+        params: []types.ParamBuf,
+        grads: []const types.ParamBuf,
+        cfg: *const types.TuneConfig,
+        lr_mult: f32,
+        require_gpu: bool,
+    ) !StepOutcome {
+        if (try self.applyStepGpu(params, grads, cfg, lr_mult)) |res| return res;
+        if (require_gpu) return error.GpuOptimizerUnavailable;
+        return self.applyStepCpu(params, grads, cfg, lr_mult);
+    }
+
     pub fn applyStepTry(
         self: *Optimizer,
         params: []types.ParamBuf,
@@ -288,8 +309,7 @@ pub const Optimizer = struct {
         cfg: *const types.TuneConfig,
         lr_mult: f32,
     ) !StepOutcome {
-        if (try self.applyStepGpu(params, grads, cfg, lr_mult)) |res| return res;
-        return self.applyStepCpu(params, grads, cfg, lr_mult);
+        return self.applyStepTryStrict(params, grads, cfg, lr_mult, false);
     }
 
     pub fn applyStep(

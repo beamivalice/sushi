@@ -185,25 +185,31 @@ pub const OwnedPatch = struct {
 pub const BatchView = struct {
     batch_size: usize,
     seq_len: usize,
-    tokens: []const u32, // [B * L]
-    teacher_top_bf16: []const u16, // [B * L * hidden_dim]
+    tokens: []const u32, // [total_tokens]
+    teacher_top_bf16: []const u16, // [total_tokens * hidden_dim]
     hidden_dim: usize,
+    /// Optional per-window token lengths for ragged super-batches (`sum == tokens.len`).
+    /// Empty means uniform (`batch_size * seq_len == tokens.len`).
+    win_lens: []const usize = &.{},
 };
 
 pub const OwnedBatch = struct {
     view: BatchView,
     tokens_owned: []u32,
     top_owned: []u16,
+    win_lens_owned: []usize = &.{},
 
     pub fn deinit(self: *OwnedBatch, a: std.mem.Allocator) void {
         a.free(self.tokens_owned);
         a.free(self.top_owned);
+        if (self.win_lens_owned.len > 0) a.free(self.win_lens_owned);
     }
 };
 
 pub const PlanRef = struct {
     ptr: *const anyopaque,
     loadBatch: *const fn (ptr: *const anyopaque, a: std.mem.Allocator, window_indices: []const usize) anyerror!OwnedBatch,
+    loadBatchRagged: ?*const fn (ptr: *const anyopaque, a: std.mem.Allocator, window_indices: []const usize) anyerror!OwnedBatch = null,
     windowCount: *const fn (ptr: *const anyopaque) usize,
     windowTokens: *const fn (ptr: *const anyopaque, idx: usize) usize,
 };
@@ -271,6 +277,8 @@ pub const ArchVTable = struct {
     gpuOps: ?*const fn (ptr: *anyopaque) ?*anyopaque = null,
     /// Optional: initializes caller-owned `ParamBuf` slices in-place (zero extra copy when backed by a unified slab).
     initParamsInto: ?*const fn (ptr: *anyopaque, out: []ParamBuf) anyerror!void = null,
+    /// True when the adapter accepts variable-length windows packed contiguously via `BatchView.win_lens`.
+    supports_ragged_batches: bool = false,
 };
 
 pub const ArchAdapter = struct {
