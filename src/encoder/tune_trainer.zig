@@ -2053,12 +2053,40 @@ test "tune_host: --json-out rejects protected pack/work/out/symlink paths withou
     const report_path = try std.fs.path.join(ta, &.{ root, "report.json" });
     try expectError(error.PathAlreadyExists, atomicWrite(t.io, report_path, "{\"overwritten\":true}"));
 
-    // A stale regular .tmp file from an interrupted prior write recovers cleanly.
+    // A stale regular .tmp file from an interrupted prior write does not block subsequent writes.
     try tmp.dir.writeFile(t.io, .{ .sub_path = ".recovered.json.tmp", .data = "partial" });
     const recovered_path = try std.fs.path.join(ta, &.{ root, "recovered.json" });
     try atomicWrite(t.io, recovered_path, "{\"ok\":true}");
     try t.expectEqualStrings("{\"ok\":true}", try tmp.dir.readFileAlloc(t.io, "recovered.json", ta, .limited(1024)));
-    try expectError(error.FileNotFound, tmp.dir.access(t.io, ".recovered.json.tmp", .{}));
+
+    // Concurrent writers targeting the same file publish atomically without clobbering each other's staging file.
+    const conc_path = try std.fs.path.join(ta, &.{ root, "concurrent.json" });
+    const ConcWriter = struct {
+        io: std.Io,
+        path: []const u8,
+        payload: []const u8,
+        err: ?anyerror = null,
+        fn run(self: *@This()) void {
+            for (0..12) |_| {
+                atomicWrite(self.io, self.path, self.payload) catch |e| {
+                    self.err = e;
+                    return;
+                };
+            }
+        }
+    };
+    const payload_a = "{\"writer\":\"A\",\"pad\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}";
+    const payload_b = "{\"writer\":\"B\",\"pad\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"}";
+    var cw_a = ConcWriter{ .io = t.io, .path = conc_path, .payload = payload_a };
+    var cw_b = ConcWriter{ .io = t.io, .path = conc_path, .payload = payload_b };
+    const th_a = try std.Thread.spawn(.{}, ConcWriter.run, .{&cw_a});
+    const th_b = try std.Thread.spawn(.{}, ConcWriter.run, .{&cw_b});
+    th_a.join();
+    th_b.join();
+    try t.expectEqual(@as(?anyerror, null), cw_a.err);
+    try t.expectEqual(@as(?anyerror, null), cw_b.err);
+    const conc_final = try tmp.dir.readFileAlloc(t.io, "concurrent.json", ta, .limited(1024));
+    try t.expect(std.mem.eql(u8, conc_final, payload_a) or std.mem.eql(u8, conc_final, payload_b));
 
     // A directory occupying .tmp preserves error.IsDir.
     try tmp.dir.createDir(t.io, ".dir_blocked.json.tmp", .default_dir);

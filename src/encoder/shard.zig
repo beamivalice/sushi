@@ -154,29 +154,44 @@ pub fn fullSyncDir(dir: std.Io.Dir) !void {
     try fullSync(dir.handle);
 }
 
-/// Writes `data` atomically into `dir/file_name` via `.{file_name}.tmp`, syncing both file data
-/// and the parent directory entry so sudden power loss never leaves a truncated file.
-/// Creates the staging file with `exclusive = true` (`O_CREAT | O_EXCL`) so a pre-existing
-/// symlink at `.{file_name}.tmp` is never followed or overwritten. A stale regular `.tmp` file
-/// from an interrupted prior write is unlinked and recreated exclusively; a directory at `.tmp`
-/// returns `error.IsDir`.
+var atomic_tmp_seq: std.atomic.Value(u64) = .init(0);
+
+/// Writes `data` atomically into `dir/file_name` via a unique exclusively created staging file,
+/// syncing both file data and the parent directory entry so sudden power loss never leaves a
+/// truncated file. Never follows a pre-existing symlink at `.{file_name}.tmp`, preserves
+/// `error.IsDir` when `.{file_name}.tmp` is a directory, and avoids races between concurrent
+/// writers or stale regular `.tmp` files left by interrupted runs.
 pub fn writeAtomicSynced(io: std.Io, dir: std.Io.Dir, file_name: []const u8, data: []const u8) !void {
-    var tmp_buf: [256]u8 = undefined;
-    const tmp_name = try std.fmt.bufPrint(&tmp_buf, ".{s}.tmp", .{file_name});
-    var file = dir.createFile(io, tmp_name, .{ .exclusive = true }) catch |err| switch (err) {
-        error.PathAlreadyExists => blk: {
-            const stat = try dir.statFile(io, tmp_name, .{ .follow_symlinks = false });
-            switch (stat.kind) {
-                .directory => return error.IsDir,
-                .file => {
-                    try dir.deleteFile(io, tmp_name);
-                    break :blk try dir.createFile(io, tmp_name, .{ .exclusive = true });
-                },
-                else => return error.PathAlreadyExists,
-            }
-        },
+    var base_tmp_buf: [256]u8 = undefined;
+    const base_tmp = try std.fmt.bufPrint(&base_tmp_buf, ".{s}.tmp", .{file_name});
+    if (dir.statFile(io, base_tmp, .{ .follow_symlinks = false })) |stat| {
+        switch (stat.kind) {
+            .directory => return error.IsDir,
+            .file => {},
+            else => return error.PathAlreadyExists,
+        }
+    } else |err| switch (err) {
+        error.FileNotFound => {},
         else => return err,
-    };
+    }
+
+    const pid: u64 = @intCast(std.c.getpid());
+    var tmp_buf: [256]u8 = undefined;
+    var tmp_name: []const u8 = "";
+    var file: std.Io.File = undefined;
+    var attempts: usize = 0;
+    while (true) : (attempts += 1) {
+        const seq = atomic_tmp_seq.fetchAdd(1, .monotonic);
+        tmp_name = try std.fmt.bufPrint(&tmp_buf, ".{s}.{d}.{d}.tmp", .{ file_name, pid, seq });
+        file = dir.createFile(io, tmp_name, .{ .exclusive = true }) catch |err| switch (err) {
+            error.PathAlreadyExists => {
+                if (attempts >= 64) return err;
+                continue;
+            },
+            else => return err,
+        };
+        break;
+    }
     errdefer dir.deleteFile(io, tmp_name) catch {};
     {
         defer file.close(io);
