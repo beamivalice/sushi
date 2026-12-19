@@ -18,11 +18,18 @@ fn convTrace() custom.KernelSpec {
         \\for (uint r=0; r<3; ++r)
         \\  *reinterpret_cast<device float4*>(hist_seq+r*ch+c)=p[r];
     ++ "\n" ++ spec.source[start..end] ++ "\n" ++
-        \\  for (uint r=0; r<3; ++r)
-        \\    *reinterpret_cast<device float4*>(hist_seq+(size_t(t + 1)*3+r)*ch+c)=p[r];
+        \\  if (size_t(t + 1) < count) {
+        \\    for (uint r=0; r<3; ++r)
+        \\      *reinterpret_cast<device float4*>(hist_seq+(size_t(t + 1)*3+r)*ch+c)=p[r];
+        \\  }
         \\}
+        \\for (uint r=0; r<3; ++r)
+        \\  *reinterpret_cast<device float4*>(post_hist+r*ch+c)=p[r];
     ;
-    spec.outputs = spec.outputs ++ &[_]custom.OutputSlot{mlp.output("hist_seq", .float32)};
+    spec.outputs = spec.outputs ++ &[_]custom.OutputSlot{
+        mlp.output("hist_seq", .float32),
+        mlp.output("post_hist", .float32),
+    };
     return spec;
 }
 
@@ -47,7 +54,7 @@ fn convTraceBatch() custom.KernelSpec {
         mlp.output("z", .float32),
         mlp.output("hist_seq", .float32),
         mlp.output("gates", .bfloat16),
-    };
+    } ++ gdp.slotOutputs("post_hist");
     return .{
         .name = "sushi_mistral5_gdp_conv_trace_batch",
         .inputs = inputs,
@@ -58,19 +65,25 @@ fn convTraceBatch() custom.KernelSpec {
         \\const uint T = meta[2];
         \\const size_t t0 = size_t(meta[0]) + size_t(slot_id) * size_t(T);
         \\const bool COLD = (meta[1] & (1u << slot_id)) != 0;
-        ++ "\n" ++ gdp.slotSelect("const device float*", "hist_in", "hist") ++ gdp.conv_setup ++ "\n" ++
+        ++ "\n" ++ gdp.slotSelect("const device float*", "hist_in", "hist") ++
+            gdp.slotSelect("device float*", "post_hist_out", "post_hist") ++
+            gdp.conv_setup ++ "\n" ++
             \\const device float4* history = reinterpret_cast<const device float4*>(hist_in);
             \\float4 p[3], w[4];
             \\for (uint r = 0; r < 3; ++r) p[r] = COLD ? float4(0.f) : history[(r * ch + c) / 4];
         ++ "\n" ++ gdp.conv_filter ++ "\n" ++
-            \\const size_t hs_base = size_t(slot_id) * size_t(T + 1u) * 3u * ch;
+            \\const size_t hs_base = size_t(slot_id) * size_t(T) * 3u * ch;
             \\for (uint r = 0; r < 3; ++r)
             \\  *reinterpret_cast<device float4*>(hist_seq + hs_base + r * ch + c) = p[r];
             \\for (uint t = 0; t < T; ++t) {
         ++ "\n" ++ gdp.conv_step ++ "\n" ++
-            \\  for (uint r = 0; r < 3; ++r)
-            \\    *reinterpret_cast<device float4*>(hist_seq + hs_base + (size_t(t + 1u) * 3u + r) * ch + c) = p[r];
+            \\  if (t + 1u < T) {
+            \\    for (uint r = 0; r < 3; ++r)
+            \\      *reinterpret_cast<device float4*>(hist_seq + hs_base + (size_t(t + 1u) * 3u + r) * ch + c) = p[r];
+            \\  }
             \\}
+            \\for (uint r = 0; r < 3; ++r)
+            \\  *reinterpret_cast<device float4*>(post_hist_out + r * ch + c) = p[r];
             \\const uint h_cnt = uint(HEADS);
             \\if (PACKED && thread_position_in_grid.x < h_cnt) {
             \\  const uint g_off = thread_position_in_grid.x * 4u;
@@ -203,7 +216,7 @@ const max_rows = @import("mistral5_mtp.zig").max_rows;
 fn traceShape(t: c_int, heads: c_int) !struct { state: [3]c_int, hist: [3]c_int } {
     if (t < 1 or t > max_rows) return error.TensorShape;
     const g = gdp.Geometry.init(@intCast(heads));
-    return .{ .state = .{ heads, gdp.dv, gdp.dk }, .hist = .{ t + 1, 3, @intCast(g.channels) } };
+    return .{ .state = .{ heads, gdp.dv, gdp.dk }, .hist = .{ t, 3, @intCast(g.channels) } };
 }
 
 /// Each BF16 projection must have contiguous rows.
@@ -275,7 +288,7 @@ fn applyBatch(
         const slots = caches[base..][0..@min(wave, caches.len - base)];
         const count: c_int = @intCast(slots.len);
         const wave_rows: c_int = count * rows;
-        const hist_all = try gdp.fresh(&.{ count * (rows + 1), 3, ch });
+        const hist_all = try gdp.fresh(&.{ count * rows, 3, ch });
         defer api.free(hist_all);
         const gates_all = if (is_packed)
             api.core_mod.handle(try api.core_mod.fresh(.bfloat16, &.{ wave_rows, 4 * n_heads }))
@@ -286,11 +299,19 @@ fn applyBatch(
         var posts: [wave]Arr = @splat(api.none);
         var posts_owned: usize = 0;
         errdefer for (posts[0..posts_owned]) |post| api.free(post);
+        var post_hists: [wave]Arr = @splat(api.none);
+        var post_hists_owned: usize = 0;
+        errdefer for (post_hists[0..post_hists_owned]) |ph| api.free(ph);
         for (0..slots.len) |s| {
             posts[s] = try gdp.fresh(&slot_shape.state);
             posts_owned = s + 1;
+            post_hists[s] = try gdp.fresh(&.{ 3, ch });
+            post_hists_owned = s + 1;
         }
-        for (slots.len..wave) |s| posts[s] = posts[slots.len - 1];
+        for (slots.len..wave) |s| {
+            posts[s] = posts[slots.len - 1];
+            post_hists[s] = post_hists[slots.len - 1];
+        }
 
         var conv: api.KernelConfig = .{ .grid = .{ @divExact(ch, 4), count, 1 }, .group = .{ 32, 1, 1 } };
         var step: api.KernelConfig = .{ .grid = .{ out_dim * 32, count, 1 }, .group = .{ 256, 1, 1 } };
@@ -323,10 +344,18 @@ fn applyBatch(
         step_ins[5] = meta;
 
         try conv.addOutput(&.{ total_rows, ch }, .float32);
-        try conv.addOutput(&.{ count * (rows + 1), 3, ch }, .float32);
+        try conv.addOutput(&.{ count * rows, 3, ch }, .float32);
         try conv.addOutput(if (is_packed) &.{ wave_rows, 4 * n_heads } else &.{1}, .bfloat16);
+        var conv_outs: [3 + wave]Arr = undefined;
+        conv_outs[0] = z_all;
+        conv_outs[1] = hist_all;
+        conv_outs[2] = gates_all;
+        for (0..wave) |s| {
+            conv_outs[3 + s] = post_hists[s];
+            try conv.addOutput(&.{ 3, ch }, .float32);
+        }
         try gdp.addConvTemplates(&conv, n_heads, null, is_packed);
-        try api.launchInPlace(try mlp.kernel(specs[2]), &conv_ins, &conv, &.{ z_all, hist_all, gates_all });
+        try api.launchInPlace(try mlp.kernel(specs[2]), &conv_ins, &conv, &conv_outs);
 
         try step.addOutput(&.{ total_rows, out_dim }, .float32);
         try gdp.addStepTemplates(&step, n_heads, null, opts.lower_bound, is_packed);
@@ -340,6 +369,8 @@ fn applyBatch(
             errdefer saved.deinit();
             saved.post = posts[s];
             posts[s] = api.none;
+            saved.post_hist = post_hists[s];
+            post_hists[s] = api.none;
             if (is_packed) {
                 saved.decay = try api.slice(gates_all, &.{ si * rows, 0 }, &.{ (si + 1) * rows, 4 * n_heads }, &.{ 1, 1 });
             } else {
@@ -348,12 +379,13 @@ fn applyBatch(
             }
             saved.alog = try api.retain(p.a_log);
             saved.bias = try api.retain(p.dt_bias);
-            const hs_start = si * (rows + 1);
-            out_hist_seqs[base + s] = try api.slice(hist_all, &.{ hs_start, 0, 0 }, &.{ hs_start + rows + 1, 3, ch }, &.{ 1, 1, 1 });
+            const hs_start = si * rows;
+            out_hist_seqs[base + s] = try api.slice(hist_all, &.{ hs_start, 0, 0 }, &.{ hs_start + rows, 3, ch }, &.{ 1, 1, 1 });
             holds[base + s] = saved;
             assigned = base + s + 1;
         }
         posts_owned = 0;
+        post_hists_owned = 0;
     }
     // Earlier slices would force a full copy on each subsequent in-place wave.
     for (holds, 0..) |*saved, i| {
@@ -383,6 +415,7 @@ fn apply(cache: *gdp.Cache, is_packed: bool, q: Arr, k: Arr, v: Arr, wo_gate: Ar
     var saved: Replay = .{ .is_packed = is_packed, .lower_bound = opts.lower_bound };
     errdefer saved.deinit();
     saved.post = try gdp.fresh(&shape.state);
+    saved.post_hist = try gdp.fresh(&.{ 3, ch });
     const hist_seq = try gdp.fresh(&shape.hist);
     errdefer if (out_hist_seq.ctx == null) api.free(hist_seq);
     saved.z = try gdp.fresh(&.{ rows, ch });
@@ -392,8 +425,9 @@ fn apply(cache: *gdp.Cache, is_packed: bool, q: Arr, k: Arr, v: Arr, wo_gate: Ar
     try conv.addOutput(&.{ 3, ch }, .float32);
     try conv.addOutput(&.{ rows, ch }, .float32);
     try conv.addOutput(&shape.hist, .float32);
+    try conv.addOutput(&.{ 3, ch }, .float32);
     try gdp.addConvTemplates(&conv, n_heads, cache.cold, is_packed);
-    try api.launchInPlace(try mlp.kernel(specs[0]), &.{ q, k, v, p.conv }, &conv, &.{ cache.hist, saved.z, hist_seq });
+    try api.launchInPlace(try mlp.kernel(specs[0]), &.{ q, k, v, p.conv }, &conv, &.{ cache.hist, saved.z, hist_seq, saved.post_hist });
     out_hist_seq.* = hist_seq;
 
     if (is_packed) {
@@ -414,6 +448,7 @@ fn apply(cache: *gdp.Cache, is_packed: bool, q: Arr, k: Arr, v: Arr, wo_gate: Ar
 
 pub const Replay = struct {
     post: Arr = api.none,
+    post_hist: Arr = api.none,
     z: Arr = api.none,
     decay: Arr = api.none,
     beta: Arr = api.none,
@@ -423,7 +458,7 @@ pub const Replay = struct {
     lower_bound: ?f32 = null,
 
     pub fn deinit(self: *Replay) void {
-        for ([_]Arr{ self.post, self.z, self.decay, self.beta, self.alog, self.bias }) |a| api.free(a);
+        for ([_]Arr{ self.post, self.post_hist, self.z, self.decay, self.beta, self.alog, self.bias }) |a| api.free(a);
         self.* = .{};
     }
 
@@ -442,6 +477,7 @@ pub const Replay = struct {
         if (self.post.ctx == null or api.getShape(self.z)[0] != total or kept == 0 or kept > total) return error.TensorShape;
         if (kept == total) {
             std.mem.swap(Arr, &cache.state, &self.post);
+            if (self.post_hist.ctx != null) std.mem.swap(Arr, &cache.hist, &self.post_hist);
         } else {
             const prefix = try api.slice(self.z, &.{ 0, 0 }, &.{ @intCast(kept), api.getShape(self.z)[1] }, &.{ 1, 1 });
             defer api.free(prefix);
@@ -466,7 +502,7 @@ pub fn checkTraceShapes() !void {
             const t: c_int = @intCast(n);
             const shape = try traceShape(t, heads);
             try std.testing.expectEqualSlices(c_int, &.{ heads, 64, 128 }, &shape.state);
-            try std.testing.expectEqualSlices(c_int, &.{ t + 1, 3, heads * 704 }, &shape.hist);
+            try std.testing.expectEqualSlices(c_int, &.{ t, 3, heads * 704 }, &shape.hist);
         }
     }
     try expectError(error.TensorShape, traceShape(max_rows + 1, 24));
@@ -476,8 +512,9 @@ pub fn checkTraceShapes() !void {
     const step_b = specs[3];
     try std.testing.expectEqualStrings("sushi_mistral5_gdp_conv_trace_batch", conv_b.name);
     try std.testing.expectEqualStrings("sushi_mistral5_gdp_step_trace_batch", step_b.name);
+    try std.testing.expectEqual(@as(usize, 4), specs[0].outputs.len);
     try std.testing.expectEqual(@as(usize, 5 + wave), conv_b.inputs.len);
-    try std.testing.expectEqual(@as(usize, 3), conv_b.outputs.len);
+    try std.testing.expectEqual(@as(usize, 3 + wave), conv_b.outputs.len);
     try std.testing.expectEqual(@as(usize, 6 + wave), step_b.inputs.len);
     try std.testing.expectEqual(@as(usize, wave + 1), step_b.outputs.len);
     try std.testing.expectEqualSlices(u32, &.{ 0, 0b1010, 4 }, &batchMeta(0, 0b1010, 4));
