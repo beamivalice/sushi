@@ -268,7 +268,17 @@ fn pair1Scratch(chunk: u64, ranks: u64, h: u64, l: u64) u64 {
     const up = 4 * h;
     const plane = 4 * l;
     const in_place = rows *| (up + plane);
-    if (!@import("sushi_device").current().has(.matrix_g17)) return metadata +| in_place;
+    if (!@import("sushi_device").current().has(.matrix_g17)) {
+        // Non-NAX decode split-K allocates 4 planes for rows <= 80 (K >= 4096) or 2 planes for rows <= 160 (K >= 256).
+        // `in_place` up (4 * h) stays live alongside the split output planes during W2.
+        const split_parts: u64 = if (h >= 4096 and h % 128 == 0 and rows <= 80)
+            4
+        else if (h >= 256 and h % 128 == 0 and rows <= 160)
+            2
+        else
+            1;
+        return metadata +| rows *| (up + split_parts * plane);
+    }
 
     // Joined requests can reach NAX even when each slot pays for a single token.
     const mid = h + h / 128 * 4;
