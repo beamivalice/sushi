@@ -279,7 +279,10 @@ pub fn diskLayoutKey(allocator: std.mem.Allocator, config: *const @import("../mo
     else
         null;
     const pick_tolerance: f32 = if (xfm.expert_stream != null) @import("../expert_plan.zig").pick_tolerance else 0;
-    const cache_bias: f32 = if (config.expertCacheBiasAuto()) config.expertCacheBiasLayoutKey() else if (xfm.expert_stream) |e| e.cache_bias else 0;
+    const cache_bias: f32 = if (xfm.expert_stream) |e|
+        if (config.expertCacheBiasAuto() and e.cache_bias > 0) config.expertCacheBiasLayoutKey() else e.cache_bias
+    else
+        0;
     const kv_offload_on = xfm.arch_state.qwen4.kv_offload != null or config.kv_offload_active;
     return layoutKeyWithOffload(allocator, config.cacheLayoutNamespace() orelse "", pick_tolerance, cache_bias, loop_key, kv_offload_on);
 }

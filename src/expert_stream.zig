@@ -606,17 +606,28 @@ pub const Engine = struct {
         self.async_task = null;
     }
 
-    /// Router sample for `--expert-cache-bias auto` (`Hook.gap_sample`): the raw logits of a decode-width forward.
+    /// Effective cache-bias penalty for `layer_index`: 0 while bias is off, else the per-layer profile entry if present,
+    /// falling back to the scalar `cache_bias`.
+    pub fn layerBias(self: *const Engine, layer_index: usize) f32 {
+        if (!(self.cache_bias > 0)) return 0;
+        if (self.cache_bias_per_layer) |bl| {
+            if (layer_index < bl.len) return bl[layer_index];
+        }
+        return self.cache_bias;
+    }
+
+    /// Router sample for `--expert-cache-bias auto` (`Hook.gap_sample`): router scores of a decode-width forward.
     pub fn biasAutoSample(self: *Engine, layer: usize, values: []const f32, experts: usize) void {
         const cal = self.bias_auto orelse return;
         if (self.cache_bias_per_layer != null) return;
         cal.addGaps(layer, values, experts);
     }
 
-    /// Whether the auto sampler wants router logits now (Hook.gap_sample_active). Throttled to one
-    /// layer-forward in sample_stride (the readback waits on the GPU mid-layer) and gives up after
-    /// stallLimit queries so a layer whose gaps never complete cannot stall decode forever.
-    pub fn biasAutoActive(self: *Engine) bool {
+    /// Whether the auto sampler wants router scores for `layer` now (`Hook.gap_sample_active`). Throttled per layer
+    /// to one forward in `sample_stride` (staggered by layer index so every layer completes evenly regardless of
+    /// layer count), skipped once `layer` is full, and gives up after `stallLimit` queries so a layer whose gaps
+    /// never complete cannot stall decode forever.
+    pub fn biasAutoActive(self: *Engine, layer: usize) bool {
         const cal = self.bias_auto orelse return false;
         if (self.cache_bias_per_layer != null or cal.complete()) return false;
         self.bias_auto_tick +%= 1;
@@ -626,7 +637,7 @@ pub const Engine = struct {
             self.bias_auto = null;
             return false;
         }
-        return self.bias_auto_tick % bias_auto_mod.sample_stride == 0;
+        return cal.shouldSample(layer);
     }
 
     /// Applies the calibrated per-layer profile once every routed layer is full; keeps the scalar otherwise.
@@ -651,11 +662,13 @@ pub const Engine = struct {
     pub fn deinit(self: *Engine) void {
         self.abortAsyncTask();
         prepare_ops.stopPrefillTask(self);
-        if (self.cache_bias_per_layer) |bl| self.allocator.free(bl);
-        if (self.bias_auto) |cal| cal.deinit();
         expert_stats.process.engine(false, self.plan.cache_bytes);
         borrow_ops.publishLent(self, 0);
         prefetch_ops.stopPrefetch(self);
+        if (self.cache_bias_per_layer) |bl| self.allocator.free(bl);
+        self.cache_bias_per_layer = null;
+        if (self.bias_auto) |cal| cal.deinit();
+        self.bias_auto = null;
         self.drainPendingReaders();
         self.releaseSlabs();
         for (self.layers) |*layer| if (layer.active) layer.cache.deinit();

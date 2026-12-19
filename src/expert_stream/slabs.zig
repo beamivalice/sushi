@@ -518,6 +518,7 @@ pub const LayerState = struct {
             if (a.ctx != null) _ = mlx.mlx_array_free(a.*);
             a.* = .{ .ctx = null };
         }
+        self.spec_bias = -1;
     }
 
     /// An int32 `[experts]` map of `spec_host` for the GPU (`true`) or of it raw (`false`); null context on empty host.
@@ -539,7 +540,9 @@ pub const LayerState = struct {
     /// `cache_bias` > 0 also builds the map's pick-score penalty (`spec_pen`).
     pub fn refreshSpec(self: *LayerState, allocator: std.mem.Allocator, s: mlx.mlx_stream, cache_bias: f32) !void {
         try self.refreshSpecHost(allocator);
-        if (self.spec_pen.ctx != null and self.spec_bias != cache_bias) self.spec_dirty = true;
+        if (self.spec_slots.ctx != null and ((self.spec_pen.ctx != null and self.spec_bias != cache_bias) or (!self.spec_fixed and self.spec_pen.ctx == null and cache_bias > 0))) {
+            self.spec_dirty = true;
+        }
         if (self.spec_fixed and self.spec_slots.ctx != null) {
             if (!self.spec_dirty) return;
             // Write into the pre-allocated idle half of the ping-pong so a pass still binding the live half never stalls
@@ -567,7 +570,7 @@ pub const LayerState = struct {
             self.spec_bias = cache_bias;
             return;
         }
-        if (self.spec_slots.ctx != null) return;
+        if (self.spec_slots.ctx != null and !self.spec_dirty) return;
         const experts = self.spec_host.len;
         errdefer {
             self.freeSpecMaps();
@@ -1161,4 +1164,35 @@ test "SlabOperand.createShapedWithSlab handles 2^64 - 4096 witness without inter
     } else {
         try t.expectError(error.Overflow, res);
     }
+}
+
+test "refreshSpec rebuilds non-fixed spec_pen when bias changes with unchanged cache occupancy" {
+    const t = std.testing;
+    var layer = LayerState{ .cache = try GroupCache.init(t.allocator, 2, 4) };
+    defer {
+        layer.freeSpecMaps();
+        t.allocator.free(layer.spec_host);
+        layer.cache.deinit();
+    }
+    var resolved = try layer.cache.resolve(t.allocator, &.{ 0, 1 });
+    defer resolved.deinit(t.allocator);
+    markResolvedReady(&layer.cache, &resolved);
+    const s = mlx.gpuStream();
+    defer _ = mlx.mlx_stream_free(s);
+
+    // Non-fixed: 0 -> 0.60 builds spec_pen without requiring cache occupancy change.
+    try layer.refreshSpec(t.allocator, s, 0);
+    try t.expect(layer.spec_pen.ctx == null);
+    try layer.refreshSpec(t.allocator, s, 0.60);
+    try t.expect(layer.spec_pen.ctx != null);
+    var pen = mlx.mlx_array_data_float32(layer.spec_pen).?;
+    for (layer.spec_host, 0..) |host, e| try t.expectApproxEqAbs(if (host >= 0) @as(f32, 0) else -0.60, pen[e], 1e-6);
+
+    // Non-fixed: 0.60 -> 1.75 (per-layer auto profile landing) rebuilds spec_pen even with unchanged occupancy.
+    try layer.refreshSpec(t.allocator, s, 1.75);
+    pen = mlx.mlx_array_data_float32(layer.spec_pen).?;
+    for (layer.spec_host, 0..) |host, e| try t.expectApproxEqAbs(if (host >= 0) @as(f32, 0) else -1.75, pen[e], 1e-6);
+
+    layer.freeSpecMaps();
+    try t.expectEqual(@as(f32, -1), layer.spec_bias);
 }

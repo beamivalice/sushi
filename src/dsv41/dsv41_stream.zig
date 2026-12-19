@@ -541,9 +541,9 @@ pub const StqStream = struct {
         self.engine.biasAutoSample(layer, values, experts);
     }
 
-    fn gapSampleActiveOpaque(ctx: *anyopaque) bool {
+    fn gapSampleActiveOpaque(ctx: *anyopaque, layer: usize) bool {
         const self: *StqStream = @ptrCast(@alignCast(ctx));
-        return self.engine.biasAutoActive();
+        return self.engine.biasAutoActive(layer);
     }
 
     pub fn hook(self: *StqStream) w_mod.Experts.Hook {

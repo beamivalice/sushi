@@ -2630,6 +2630,24 @@ test "ModelConfig.expertCacheBias: the launch flag, else the model setting, else
         model_settings_mod.expert_cache_bias_flag = .{ .preset = .max };
         try t.expectEqual(@as(f32, 1.00), s5.effectiveExpertCacheBias());
     }
+    // `auto` layout key: distinct sentinel on calibrating arches (DSV4.1 STQ), scalar medium on non-calibrating
+    // cache-bias arches, and 0 on non-cache-bias layouts so exact prefix caches are never polluted.
+    model_settings_mod.expert_cache_bias_flag = .auto;
+    if (registry.ofModelType("deepseek_v41") != null) {
+        const dsv_stq: ModelConfig = .{ .model_type = "deepseek_v41", .expert_layout = .exl3_k4 };
+        const dsv_mxfp4: ModelConfig = .{ .model_type = "deepseek_v41", .expert_layout = .mxfp4_w123 };
+        try t.expectEqual(@as(f32, @bitCast(@as(u32, 0x3F19_999B))), dsv_stq.expertCacheBiasLayoutKey());
+        try t.expect(dsv_stq.expertCacheBiasLayoutKey() != dsv_stq.effectiveExpertCacheBias());
+        try t.expectEqual(@as(f32, 0), dsv_mxfp4.expertCacheBiasLayoutKey());
+    }
+    if (registry.ofModelType("qwen4_exp") != null) {
+        const qw: ModelConfig = .{ .model_type = "qwen4_exp", .expert_layout = .bf16_fused };
+        try t.expectEqual(@as(f32, 0.50), qw.expertCacheBiasLayoutKey());
+    }
+    if (registry.ofModelType("hy_v4_flash") != null) {
+        const hy_bf16: ModelConfig = .{ .model_type = "hy_v4_flash", .expert_layout = .bf16_fused };
+        try t.expectEqual(@as(f32, 0), hy_bf16.expertCacheBiasLayoutKey());
+    }
 }
 
 test "CheckpointCatalog parity: pack_index, weights_where, QuantStore, and ExpertStore match path-based readers with zero extra parses" {

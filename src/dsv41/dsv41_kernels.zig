@@ -6350,6 +6350,9 @@ pub const SegFfnOut = struct {
     h2: A,
     split: HcSplit,
     routes: Routes,
+    /// Post-nonlinearity router scores (`sqrt(softplus(z))`, `[R, E]` f32) written by the fused `seg_ffn_in`
+    /// kernels; null on the two-stage `segGateRouteSplit` path. Kept separate from `routes.logits` (raw logits).
+    scores: A = .{ .ctx = null },
 };
 
 fn segFfnRg(rows: usize, d: usize) usize {
@@ -6460,7 +6463,8 @@ pub fn segFfnIn(
             .x1 = o[0],
             .h2 = o[1],
             .split = .{ .pre = o[2], .post = o[3], .comb = o[4] },
-            .routes = .{ .idx = o[5], .wts = o[6], .logits = o[9], .local = if (has_map) o[7] else .{ .ctx = null } },
+            .routes = .{ .idx = o[5], .wts = o[6], .local = if (has_map) o[7] else .{ .ctx = null } },
+            .scores = o[9],
         };
     }
     const plain_def = if (r1_fast) &seg_ffn_in_plain_r1_def else &seg_ffn_in_plain_def;
@@ -6481,7 +6485,8 @@ pub fn segFfnIn(
         .x1 = x,
         .h2 = o[0],
         .split = .{ .pre = o[1], .post = o[2], .comb = o[3] },
-        .routes = .{ .idx = o[4], .wts = o[5], .logits = o[8], .local = if (has_map) o[6] else .{ .ctx = null } },
+        .routes = .{ .idx = o[4], .wts = o[5], .local = if (has_map) o[6] else .{ .ctx = null } },
+        .scores = o[8],
     };
 }
 

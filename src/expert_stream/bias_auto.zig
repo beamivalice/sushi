@@ -31,6 +31,7 @@ pub fn stallLimit(layers: usize) u64 {
 
 /// The cache file's format; bump when the layout changes (old files fail validation and recalibrate).
 const cache_format_version = 2;
+var tmp_seq: std.atomic.Value(u64) = .init(0);
 
 /// A cache key for a model: its directory and expert geometry, so a swapped checkpoint or quant recalibrates.
 pub fn key(model_dir: []const u8, layers: u16, experts: u16, per_expert_bytes: u64) u64 {
@@ -49,21 +50,29 @@ pub const Calibrator = struct {
     /// `layers * samples_per_layer` gaps, row-major by layer.
     samples: []f32,
     counts: []u32,
+    /// Per-layer decode-step query counter for staggered `sample_stride` throttling (avoids parity lock when
+    /// `layers` shares a factor with `sample_stride`, e.g. 40 layers with stride 8).
+    seen: []u32,
     total: u64 = 0,
 
     pub fn init(allocator: std.mem.Allocator, layers: usize, experts: usize) !*Calibrator {
+        if (layers == 0 or experts < 2) return error.InvalidGeometry;
         const self = try allocator.create(Calibrator);
         errdefer allocator.destroy(self);
         const samples = try allocator.alloc(f32, layers * samples_per_layer);
         errdefer allocator.free(samples);
         const counts = try allocator.alloc(u32, layers);
+        errdefer allocator.free(counts);
+        const seen = try allocator.alloc(u32, layers);
         @memset(counts, 0);
+        @memset(seen, 0);
         self.* = .{
             .allocator = allocator,
             .layers = layers,
             .experts = experts,
             .samples = samples,
             .counts = counts,
+            .seen = seen,
         };
         return self;
     }
@@ -71,7 +80,17 @@ pub const Calibrator = struct {
     pub fn deinit(self: *Calibrator) void {
         self.allocator.free(self.samples);
         self.allocator.free(self.counts);
+        self.allocator.free(self.seen);
         self.allocator.destroy(self);
+    }
+
+    /// Whether `layer` should read back router scores on this step: false once the layer is full, otherwise
+    /// one step in `sample_stride`, staggered by layer index so every layer completes evenly without parity lock.
+    pub fn shouldSample(self: *Calibrator, layer: usize) bool {
+        if (layer >= self.layers or self.counts[layer] >= samples_per_layer) return false;
+        const s = self.seen[layer];
+        self.seen[layer] = s +% 1;
+        return (@as(u64, s) +% @as(u64, layer)) % sample_stride == 0;
     }
 
     /// Records the top1-top2 logit gap of each row of a decode-width forward's router logits (`values` is
@@ -130,25 +149,34 @@ pub const Calibrator = struct {
             try profiled.append(self.allocator, medians[li]);
         }
         if (profiled.items.len * 2 < self.layers) return null;
-        var sum: f32 = 0;
+        var sum: f64 = 0;
         for (profiled.items) |m| sum += m;
-        if (!(sum > 0)) return null;
-        const scale = target_mean_bias / (sum / @as(f32, @floatFromInt(profiled.items.len)));
+        if (!(sum > 0) or !std.math.isFinite(sum)) return null;
+        const mean_gap = sum / @as(f64, @floatFromInt(profiled.items.len));
+        const scale: f64 = @as(f64, target_mean_bias) / mean_gap;
+        if (!std.math.isFinite(scale)) return null;
         const out = try self.allocator.alloc(f32, self.layers);
         for (out, 0..) |*o, li| {
-            o.* = if (self.counts[li] < samples_per_layer)
-                target_mean_bias
-            else
-                std.math.clamp(scale * medians[li], min_layer_bias, max_layer_bias);
+            if (self.counts[li] < samples_per_layer) {
+                o.* = target_mean_bias;
+            } else {
+                const raw = scale * @as(f64, medians[li]);
+                o.* = if (!std.math.isFinite(raw))
+                    max_layer_bias
+                else
+                    std.math.clamp(@as(f32, @floatCast(raw)), min_layer_bias, max_layer_bias);
+            }
         }
         return out;
     }
 };
 
 fn cacheFilePathZ(buf: []u8, k: u64) ?[:0]const u8 {
+    if (buf.len == 0) return null;
     const home = std.c.getenv("HOME") orelse return null;
-    const s = std.fmt.bufPrint(buf, "{s}/.sushi/cache/bias-auto/{x:0>16}.json", .{ std.mem.span(home), k }) catch return null;
-    if (s.len >= buf.len) return null;
+    const home_s = std.mem.span(home);
+    if (home_s.len == 0) return null;
+    const s = std.fmt.bufPrint(buf[0 .. buf.len - 1], "{s}/.sushi/cache/bias-auto/{x:0>16}.json", .{ home_s, k }) catch return null;
     buf[s.len] = 0;
     return buf[0..s.len :0];
 }
@@ -164,22 +192,28 @@ pub fn saveProfile(profile: []const f32, layers: usize, experts: usize, k: u64) 
 pub fn saveProfileTo(path: [:0]const u8, profile: []const f32, layers: usize, experts: usize) !void {
     const io = std.Io.Threaded.global_single_threaded.io();
     if (std.fs.path.dirname(path)) |dir| try io_util.makeDirPath(io, dir);
-    var buf: [8192]u8 = undefined;
+    var buf: [16384]u8 = undefined;
     var pos: usize = 0;
-    pos += (std.fmt.bufPrint(buf[pos..], "{{\"version\":{d},\"layers\":{d},\"experts\":{d},\"values\":[", .{ cache_format_version, layers, experts }) catch return).len;
+    pos += (try std.fmt.bufPrint(buf[pos..], "{{\"version\":{d},\"layers\":{d},\"experts\":{d},\"values\":[", .{ cache_format_version, layers, experts })).len;
     for (profile, 0..) |v, i| {
-        pos += (std.fmt.bufPrint(buf[pos..], "{s}{d:.4}", .{ if (i == 0) "" else ",", v }) catch return).len;
+        pos += (try std.fmt.bufPrint(buf[pos..], "{s}{d:.4}", .{ if (i == 0) "" else ",", v })).len;
     }
-    pos += (std.fmt.bufPrint(buf[pos..], "]}}", .{}) catch return).len;
+    pos += (try std.fmt.bufPrint(buf[pos..], "]}}", .{})).len;
     // A temp sibling renamed over the target: a crash or a concurrent writer can never leave a torn profile.
     var tmp_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const tmp_len = (try std.fmt.bufPrint(tmp_buf[0 .. tmp_buf.len - 1], "{s}.tmp-{d}", .{ path, std.c.getpid() })).len;
-    tmp_buf[tmp_len] = 0;
-    const tmp = tmp_buf[0..tmp_len :0];
+    const tmp_s = try std.fmt.bufPrint(tmp_buf[0 .. tmp_buf.len - 1], "{s}.tmp-{d}-{d}", .{ path, std.c.getpid(), tmp_seq.fetchAdd(1, .monotonic) });
+    tmp_buf[tmp_s.len] = 0;
+    const tmp = tmp_buf[0..tmp_s.len :0];
+    errdefer _ = std.c.unlink(tmp.ptr);
     {
-        const f = std.c.fopen(tmp, "w") orelse return error.ProfileWriteFailed;
-        defer _ = std.c.fclose(f);
+        const f = std.c.fopen(tmp.ptr, "w") orelse return error.ProfileWriteFailed;
+        var closed = false;
+        errdefer if (!closed) {
+            _ = std.c.fclose(f);
+        };
         if (std.c.fwrite(buf[0..pos].ptr, 1, pos, f) != pos) return error.ProfileWriteFailed;
+        closed = true;
+        if (std.c.fclose(f) != 0) return error.ProfileWriteFailed;
     }
     if (std.c.rename(tmp.ptr, path.ptr) != 0) return error.ProfileRenameFailed;
 }
@@ -193,6 +227,7 @@ pub fn loadProfile(allocator: std.mem.Allocator, k: u64, layers: usize, experts:
 
 /// Reads a profile written by `saveProfileTo`, validating the format version and geometry.
 pub fn loadProfileFrom(allocator: std.mem.Allocator, path: [:0]const u8, layers: usize, experts: usize) ?[]f32 {
+    if (layers == 0 or experts < 2) return null;
     const f = std.c.fopen(path, "r") orelse return null;
     defer _ = std.c.fclose(f);
     var buf: [16384]u8 = undefined;
@@ -298,4 +333,59 @@ test "calibrator: dense layers stay out and get the target mean" {
     try std.testing.expectEqual(@as(f32, target_mean_bias), profile[2]);
     try std.testing.expectEqual(@as(f32, target_mean_bias), profile[3]);
     // Two of four layers profiled: not degenerate (half is the floor).
+}
+
+test "calibrator: staggered per-layer stride samples all 40 layers evenly (no mod-8 parity lock) and stops per full layer" {
+    const a = std.testing.allocator;
+    const layers = 40;
+    const cal = try Calibrator.init(a, layers, 8);
+    defer cal.deinit();
+    var values = [_]f32{ 0, 0, 0, 0, 0, 0, 0, 0 };
+    var per_step_hits: usize = 0;
+    for (0..samples_per_layer * sample_stride) |step| {
+        var step_hits: usize = 0;
+        for (0..layers) |li| {
+            if (!cal.shouldSample(li)) continue;
+            step_hits += 1;
+            values[0] = 0.5 + 0.05 * @as(f32, @floatFromInt(li));
+            cal.addGaps(li, &values, 8);
+        }
+        if (step == 0) per_step_hits = step_hits;
+        try std.testing.expectEqual(@as(usize, layers / sample_stride), step_hits);
+    }
+    try std.testing.expectEqual(@as(usize, 5), per_step_hits);
+    try std.testing.expect(cal.complete());
+    // Every layer is now full: no layer requests further GPU readbacks.
+    for (0..layers) |li| try std.testing.expect(!cal.shouldSample(li));
+    const profile = (try cal.buildProfile()).?;
+    defer a.free(profile);
+    try std.testing.expect(profile[0] < profile[layers - 1]);
+}
+
+test "calibrator: rejects invalid geometry and handles NaN/Inf/zero/subnormal gaps without NaN output" {
+    const a = std.testing.allocator;
+    try std.testing.expectError(error.InvalidGeometry, Calibrator.init(a, 0, 8));
+    try std.testing.expectError(error.InvalidGeometry, Calibrator.init(a, 4, 1));
+    const cal = try Calibrator.init(a, 2, 4);
+    defer cal.deinit();
+    // Non-finite rows are skipped without advancing counts.
+    cal.addGaps(0, &.{ std.math.nan(f32), std.math.nan(f32), 0, 0 }, 4);
+    try std.testing.expectEqual(@as(u32, 1), cal.counts[0]); // two finite zeros -> gap 0
+    cal.addGaps(0, &.{ std.math.inf(f32), 1.0, 0.0, 0.0 }, 4);
+    try std.testing.expectEqual(@as(u32, 1), cal.counts[0]);
+    cal.addGaps(0, &.{ -std.math.inf(f32), -std.math.inf(f32), -std.math.inf(f32), -std.math.inf(f32) }, 4);
+    try std.testing.expectEqual(@as(u32, 1), cal.counts[0]);
+    // Subnormal positive median on layer 0 + zero median on layer 1 must produce finite clamped values, never NaN.
+    const sub: f32 = std.math.floatTrueMin(f32);
+    for (0..samples_per_layer) |_| {
+        cal.addGaps(0, &.{ sub, 0, 0, 0 }, 4);
+        cal.addGaps(1, &.{ 0, 0, 0, 0 }, 4);
+    }
+    try std.testing.expect(cal.complete());
+    const prof = (try cal.buildProfile()).?;
+    defer a.free(prof);
+    for (prof) |v| {
+        try std.testing.expect(std.math.isFinite(v));
+        try std.testing.expect(v >= min_layer_bias and v <= max_layer_bias);
+    }
 }

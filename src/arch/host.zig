@@ -243,7 +243,7 @@ pub fn newExpertEngineWithOptions(
         .tile_major = stream_traits.tile_major,
         .cache_bias = config.effectiveExpertCacheBias(),
         .cache_bias_label = if (stream_traits.cache_bias) config.expertCacheBiasSetting().presetName() else null,
-        .cache_bias_auto = if (stream_traits.cache_bias) config.expertCacheBiasAuto() else false,
+        .cache_bias_auto = if (stream_traits.cache_bias_auto) config.expertCacheBiasAuto() else false,
         .defer_resident_load = engine_opts.defer_resident_load,
         .catalog = cat,
     });
