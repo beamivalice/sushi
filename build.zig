@@ -196,7 +196,7 @@ pub fn build(b: *std.Build) void {
             .link_libc = true,
             .imports = link_imports,
         });
-        attachEngineDepsWithShim(b, link_mod, tp_shim_mod, target, macos_sdk, macos_sdk_frameworks);
+        attachEngineDepsWithShim(b, link_mod, webp_obj, tp_shim_mod, target, macos_sdk, macos_sdk_frameworks);
         const su = shared_units.?;
         link_mod.addObject(su.host);
         link_mod.addObject(su.engine);
@@ -214,7 +214,7 @@ pub fn build(b: *std.Build) void {
             .imports = serve_imports,
         });
         m.addImport("module_root", m);
-        attachEngineDepsWithShim(b, m, tp_shim_mod, target, macos_sdk, macos_sdk_frameworks);
+        attachEngineDepsWithShim(b, m, webp_obj, tp_shim_mod, target, macos_sdk, macos_sdk_frameworks);
         _ = addExl3Module(b, m, device_mod, exl3_spec_mod, target, optimize, strip);
         if (shared_units) |su| {
             m.addObject(su.cooler);
@@ -286,7 +286,7 @@ pub fn build(b: *std.Build) void {
                 .link_libc = true,
                 .imports = dylib_imports,
             });
-            attachEngineDepsWithShim(b, m, tp_shim_mod, target, macos_sdk, macos_sdk_frameworks);
+            attachEngineDepsWithShim(b, m, webp_obj, tp_shim_mod, target, macos_sdk, macos_sdk_frameworks);
             m.addObject(su.host);
             m.addObject(su.engine);
             m.addObject(su.cooler);
@@ -297,7 +297,7 @@ pub fn build(b: *std.Build) void {
         } else blk: {
             const m = b.createModule(.{ .root_source_file = b.path("src/engine_dylib_mono.zig"), .target = target, .optimize = optimize, .strip = strip, .imports = serve_imports });
             m.addImport("module_root", m);
-            attachEngineDepsWithShim(b, m, tp_shim_mod, target, macos_sdk, macos_sdk_frameworks);
+            attachEngineDepsWithShim(b, m, webp_obj, tp_shim_mod, target, macos_sdk, macos_sdk_frameworks);
             _ = addExl3Module(b, m, device_mod, exl3_spec_mod, target, optimize, strip);
             break :blk m;
         };
@@ -329,6 +329,7 @@ pub fn build(b: *std.Build) void {
             target,
             optimize,
             strip,
+            macos_sdk,
             macos_sdk_frameworks,
         );
         check_step.dependOn(&b.addExecutable(.{ .name = "bento", .root_module = bento_res.check_mod }).step);
@@ -476,7 +477,7 @@ pub fn build(b: *std.Build) void {
             _ = addExl3Module(b, host_mod, device_mod, exl3_spec_mod, target, optimize, strip);
             host_mod.addImport("stb", stb_mod);
             host_mod.linkLibrary(native_shims.media);
-            if (bucket.has_arch_bills) host_mod.linkLibrary(native_shims.dflash_cache_space);
+            // Pure-Zig WebP object provides the extern symbols imported via `src/webp/abi.zig`.
             host_mod.linkLibrary(native_shims.volume_space);
             linkVideoFrames(host_mod);
             linkImageIO(host_mod, target);
@@ -1150,6 +1151,7 @@ fn addBento(
     target: std.Build.ResolvedTarget,
     optimize: std.builtin.OptimizeMode,
     strip: bool,
+    macos_sdk: ?[]const u8,
     macos_sdk_frameworks: ?[]const u8,
 ) BentoBuild {
     if (shared_units) |su| {
@@ -1456,6 +1458,7 @@ fn linkImageIO(module: *std.Build.Module, target: std.Build.ResolvedTarget) void
 fn attachEngineDepsWithShim(
     b: *std.Build,
     mod: *std.Build.Module,
+    webp_obj: *std.Build.Step.Compile,
     tp_shim_mod: *std.Build.Module,
     target: std.Build.ResolvedTarget,
     macos_sdk: ?[]const u8,
@@ -1466,9 +1469,7 @@ fn attachEngineDepsWithShim(
     addVideoFrames(b, mod);
     linkImageIO(mod, target);
     mod.addIncludePath(b.path("lib"));
-    mod.addIncludePath(.{ .cwd_relative = "/opt/homebrew/include" });
-    mod.addLibraryPath(.{ .cwd_relative = "/opt/homebrew/lib" });
-    mod.linkSystemLibrary("webp", .{});
+    mod.addObject(webp_obj);
     linkApple(mod, macos_sdk_frameworks);
     addTpShimWithMod(b, mod, tp_shim_mod, macos_sdk);
 }
@@ -1483,7 +1484,6 @@ fn attachEngineDeps(
 ) void {
     _ = b;
     mod.linkLibrary(native_shims.media);
-    mod.linkLibrary(native_shims.dflash_cache_space);
     mod.linkLibrary(native_shims.volume_space);
     linkVideoFrames(mod);
     linkImageIO(mod, target);
@@ -1836,7 +1836,6 @@ const NativeShims = struct {
     tp: TpShim,
     volume_space: *std.Build.Step.Compile,
     media: *std.Build.Step.Compile,
-    dflash_cache_space: *std.Build.Step.Compile,
 };
 
 fn addCShimLib(
@@ -1877,14 +1876,10 @@ fn addNativeShims(
     media.mod.addCSourceFile(.{ .file = b.path("lib/stb_image_impl.c"), .flags = &.{"-O2"} });
     media.mod.addCSourceFile(.{ .file = b.path("lib/video_frames.m"), .flags = &.{ "-O2", "-fobjc-arc" } });
 
-    const dflash = addCShimLib(b, "sushi_dflash_cache_space", target, optimize, strip);
-    dflash.mod.addCSourceFile(.{ .file = b.path("lib/dflash_cache_space.c"), .flags = &.{"-O2"} });
-
     return .{
         .tp = addTpShim(b, target, optimize, strip, macos_sdk),
         .volume_space = volume.lib,
         .media = media.lib,
-        .dflash_cache_space = dflash.lib,
     };
 }
 

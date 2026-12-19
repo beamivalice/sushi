@@ -1785,7 +1785,7 @@ pub fn wideLeaseFor(m: *Model, p: *Plans, ids: []const u32, want: ?Want, has_vis
     if (want == .all or has_vision) return .lease;
     if (m.tap != null or m.trace != null or m.profile != null or m.loop != null or m.kv_offload != null) return .lease;
     if (m.pass_fixed != null or m.vocabSharded() or tp.effSize() != 1) return .lease;
-    if (plan.session.mode != .off or core.isSuspended() or m.pipe.n != 0) return .lease;
+    if (plan.current().mode != .off or core.isSuspended() or m.pipe.n != 0) return .lease;
     const ced_skip = want == null;
     if (ced_skip and (m.ced_split == null or ids.len <= m.cfg.window)) return .lease;
     const st_opt = dsv41_model.currentState(m) catch return .lease;

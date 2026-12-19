@@ -2286,7 +2286,7 @@ test "qwen4 MTP adopt rejects a negative origin before mutating nonempty state" 
         live.qsa_marks.deinit();
     }
 
-    try testing.expectError(error.MtpHeadInvalidOrigin, qwen4MtpAdopt(&xfm, &snapshot, &aux, &.{}, -1, 1));
+    try expectError(error.MtpHeadInvalidOrigin, qwen4MtpAdopt(&xfm, &snapshot, &aux, &.{}, -1, 1));
     try testing.expectEqual(@as(usize, 0), qwen4_state.ofConst(&xfm).mtp.?.cache.step);
     try testing.expectEqual(@as(usize, 0), qwen4_state.ofConst(&xfm).mtp.?.seq_offset);
     try testing.expectEqual(@as(c_int, 7), qwen4_state.ofConst(&xfm).mtp.?.pos_base);

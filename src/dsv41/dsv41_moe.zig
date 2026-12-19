@@ -306,7 +306,7 @@ pub fn router(sc: *Scope, ctx: MoeCtx, li: usize, h: A, img: A, bos: BosBias, mi
         else
             try gateLogitsWide(sc, h, ly.gate_w);
         // `--expert-cache-bias auto`: real decode-width picks feed the per-layer gap calibrator in score space.
-        if (rows <= 16 and img.ctx == null and li < c.layers and plan_api.session.mode != .dry) switch (ctx.experts.*) {
+        if (rows <= 16 and img.ctx == null and li < c.layers and plan_api.current().mode != .dry) switch (ctx.experts.*) {
             .hook => |hk| sampleRouterGaps(sc.a, hk, li, logits, sample_bias, c.experts, false),
             else => {},
         };
@@ -333,7 +333,7 @@ pub fn router(sc: *Scope, ctx: MoeCtx, li: usize, h: A, img: A, bos: BosBias, mi
     const logits = try gateLogitsWide(sc, h, ly.gate_w); // [L, E]
     const scores = try sc.op1(mlx.mlx_sqrt, try sc.op2(mlx.mlx_logaddexp, logits, try sc.f(0)));
     // `--expert-cache-bias auto`: real decode-width picks feed the per-layer gap calibrator in score space.
-    if (rows <= 16 and img.ctx == null and li < c.layers and plan_api.session.mode != .dry) switch (ctx.experts.*) {
+    if (rows <= 16 and img.ctx == null and li < c.layers and plan_api.current().mode != .dry) switch (ctx.experts.*) {
         .hook => |hk| sampleRouterGaps(sc.a, hk, li, scores, sample_bias, c.experts, true),
         else => {},
     };
@@ -383,7 +383,7 @@ fn sqrtSoftplus(x: f32) f32 {
 /// `Hook.gap_sample`. Converts raw logits and adds `bias_arr` on the host when available so `router` and `segFfnIn`
 /// produce identical score-space gaps across Cooler and MLX.
 fn sampleRouterGaps(allocator: std.mem.Allocator, hk: w_mod.Experts.Hook, li: usize, arr: A, bias_arr: A, experts: usize, is_scores: bool) void {
-    if (plan_api.session.mode == .dry) return;
+    if (plan_api.current().mode == .dry) return;
     const active = hk.gap_sample_active orelse return;
     const gs = hk.gap_sample orelse return;
     if (!active(hk.ctx, li)) return;
@@ -511,7 +511,7 @@ pub fn segFfnIn(sc: *Scope, ctx: MoeCtx, li: usize, x_attn: A, a: A, expanded: b
     // --expert-cache-bias auto: the fused kernel already wrote router scores (`sqrt(softplus(z))`); sample
     // them (throttled per layer by the engine) so plain decode calibrates without unfusing anything.
     // Skip `.mixed` batches here because `segFfnIn` uses a single 1D bias vector across all rows.
-    if (li < c.layers and plan_api.session.mode != .dry and sfi.scores.ctx != null and !needsRowBias(ly, bos.kind)) switch (ctx.experts.*) {
+    if (li < c.layers and plan_api.current().mode != .dry and sfi.scores.ctx != null and !needsRowBias(ly, bos.kind)) switch (ctx.experts.*) {
         .hook => |hk| sampleRouterGaps(sc.a, hk, li, sfi.scores, pickBias(ly, bos.kind, false), c.experts, true),
         else => {},
     };

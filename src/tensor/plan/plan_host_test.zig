@@ -1,6 +1,7 @@
 const std = @import("std");
 const plan_api = @import("plan_api.zig");
 const plan_host = @import("plan_host.zig");
+const expectError = @import("../../test_expect.zig").expectError;
 const Session = plan_api.Session;
 const Mode = plan_api.Mode;
 const region = plan_api.region;
@@ -286,7 +287,7 @@ test "arena_host: WideGuard abort/error releases lease, beginNarrow releases lea
     // 2. Mount rollback on installAliasedLayers failure: unaliases partial layers, unbinds tail, destroys narrow arena, AND releases arena refcount.
     var host: TestHost = .{};
     eng.fail_install = true;
-    try t.expectError(error.OutOfMemory, host.mount(.{ .scratch = page, .host = page }, .{ .scratch = 4 * page, .host = page }, 256, 0, &eng, .within_wide));
+    try expectError(error.OutOfMemory, host.mount(.{ .scratch = page, .host = page }, .{ .scratch = 4 * page, .host = page }, 256, 0, &eng, .within_wide));
     try t.expect(!host.has_arena);
     try t.expect(host.narrow_arena == null);
     try t.expectEqual(@as(u32, 0), MockCore.narrow_live);
@@ -301,7 +302,7 @@ test "arena_host: WideGuard abort/error releases lease, beginNarrow releases lea
 
     // 3. Mount rollback on arenaBindTail refusal: releases narrow arena and wide arena refcount cleanly.
     MockCore.fail_tail_null = true;
-    try t.expectError(error.TensorUnsupported, host.mount(.{ .scratch = page, .host = page }, .{ .scratch = 4 * page, .host = page }, 256, 0, &eng, .within_wide));
+    try expectError(error.TensorUnsupported, host.mount(.{ .scratch = page, .host = page }, .{ .scratch = 4 * page, .host = page }, 256, 0, &eng, .within_wide));
     try t.expect(!host.has_arena);
     try t.expect(host.narrow_arena == null);
     try t.expectEqual(@as(u32, 0), MockCore.narrow_live);
@@ -352,7 +353,7 @@ test "arena_host: WideGuard abort/error releases lease, beginNarrow releases lea
 
     // 6. beginWide failure in Core unwinds the acquired alias lease.
     MockCore.fail_begin_wide = true;
-    try t.expectError(error.TensorUnsupported, host.beginWide());
+    try expectError(error.TensorUnsupported, host.beginWide());
     try t.expect(!MockCore.tail_leased);
     try t.expect(!eng.borrowed);
     MockCore.fail_begin_wide = false;
@@ -376,7 +377,7 @@ test "arena_host: WideGuard abort/error releases lease, beginNarrow releases lea
     {
         var w = try host.beginWide();
         defer w.deinit();
-        try t.expectError(error.PlanEscape, w.finish());
+        try expectError(error.PlanEscape, w.finish());
     }
     try t.expectEqual(@as(u32, 1), MockCore.abort_wide_calls); // did NOT double-abort
     try t.expect(!MockCore.tail_leased);
@@ -398,7 +399,7 @@ test "arena_host: WideGuard abort/error releases lease, beginNarrow releases lea
         try t.expect(!eng.borrowed);
         try t.expectEqual(Mode.narrow, MockPlan.session.mode);
         // Nested beginWide while narrow is active refuses without touching alias engine.
-        try t.expectError(error.TensorUnsupported, host.beginWide());
+        try expectError(error.TensorUnsupported, host.beginWide());
         try t.expect(!MockCore.tail_leased);
         try t.expect(!eng.borrowed);
         // Abort narrow by leaving scope without finish().
@@ -411,7 +412,7 @@ test "arena_host: WideGuard abort/error releases lease, beginNarrow releases lea
     {
         var n = try host.beginNarrow();
         defer n.deinit();
-        try t.expectError(error.PlanEscape, n.finish());
+        try expectError(error.PlanEscape, n.finish());
     }
     try t.expectEqual(@as(u32, 1), MockCore.abort_narrow_calls); // did NOT double-abort
     MockCore.fail_end_narrow = false;
@@ -424,7 +425,7 @@ test "arena_host: WideGuard abort/error releases lease, beginNarrow releases lea
     }
     try t.expect(MockCore.tail_leased);
     MockCore.fail_begin_narrow = true;
-    try t.expectError(error.TensorUnsupported, host.beginNarrow());
+    try expectError(error.TensorUnsupported, host.beginNarrow());
     try t.expect(!MockCore.tail_leased);
     try t.expect(!eng.borrowed);
     try t.expectEqual(Mode.off, MockPlan.session.mode);
@@ -449,7 +450,7 @@ test "arena_host: WideGuard abort/error releases lease, beginNarrow releases lea
     }
     try t.expect(MockCore.tail_leased);
     MockCore.suspended = true;
-    try t.expectError(error.TensorUnsupported, host.beginWide());
+    try expectError(error.TensorUnsupported, host.beginWide());
     {
         var n = try host.beginNarrow();
         defer n.deinit();
@@ -674,7 +675,7 @@ test "arena_host: WideGuard abort/error releases lease, beginNarrow releases lea
         // (a) OOM in unaliasToOwnedPools: Model 1 stays aliased and bound; Model 2 rolls back narrow arena cleanly.
         eng1.fail_unalias = true;
         var model2: TestHost = .{};
-        try t.expectError(error.OutOfMemory, model2.mount(.{ .scratch = page, .host = page }, .{ .scratch = 16 * page, .host = 2 * page }, 256, 0, null, .within_wide));
+        try expectError(error.OutOfMemory, model2.mount(.{ .scratch = page, .host = page }, .{ .scratch = 16 * page, .host = 2 * page }, 256, 0, null, .within_wide));
         eng1.fail_unalias = false;
         try t.expect(!model2.has_arena);
         try t.expect(model2.narrow_arena == null);
@@ -688,7 +689,7 @@ test "arena_host: WideGuard abort/error releases lease, beginNarrow releases lea
 
         // (b) OOM in Core.arenaFor after unaliasToOwnedPools: Model 1 has migrated to live owned pools (never destroyed!).
         MockCore.fail_arena_for = true;
-        try t.expectError(error.OutOfMemory, model2.mount(.{ .scratch = page, .host = page }, .{ .scratch = 16 * page, .host = 2 * page }, 256, 0, null, .within_wide));
+        try expectError(error.OutOfMemory, model2.mount(.{ .scratch = page, .host = page }, .{ .scratch = 16 * page, .host = 2 * page }, 256, 0, null, .within_wide));
         MockCore.fail_arena_for = false;
         try t.expect(!model2.has_arena);
         try t.expect(model2.narrow_arena == null);

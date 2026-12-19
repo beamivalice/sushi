@@ -91,5 +91,5 @@ test "Sushi peer snapshot round trip preserves model, tokens and KV rows and rej
     try t.expectEqualSlices(u8, &kv, decoded.rows);
     try t.expect(decoded.has_tools);
     wire[wire.len - 33] ^= 1;
-    try t.expectError(error.BadChecksum, transfer.decode(wire, id));
+    try expectError(error.BadChecksum, transfer.decode(wire, id));
 }

@@ -3,6 +3,7 @@
 const std = @import("std");
 const loop_spec = @import("loop_spec.zig");
 const arch_vtable = @import("arch/vtable.zig");
+const expectError = @import("test_expect.zig").expectError;
 
 pub const CatalogEntry = loop_spec.CatalogEntry;
 pub const max_catalog: usize = arch_vtable.max_loop_catalog;
@@ -166,19 +167,19 @@ test "loop catalog: verifyStagedDir validates qwen4 SHA-256 and geometry, reject
     defer a.free(corrupt);
     corrupt[corrupt.len - 1] ^= 0xFF;
     try tmp.dir.writeFile(io, .{ .sub_path = loop_spec.staged_subdir ++ "/loop_adapter_mlx.safetensors", .data = corrupt });
-    try testing.expectError(error.ChecksumMismatch, loop_spec.verifyStagedDir(a, io, staged, entry));
+    try expectError(error.ChecksumMismatch, loop_spec.verifyStagedDir(a, io, staged, entry));
 
     try tmp.dir.writeFile(io, .{ .sub_path = loop_spec.staged_subdir ++ "/loop_adapter_mlx.safetensors", .data = "tiny" });
-    try testing.expectError(error.InvalidSafetensors, loop_spec.verifyStagedDir(a, io, staged, entry));
+    try expectError(error.InvalidSafetensors, loop_spec.verifyStagedDir(a, io, staged, entry));
 
     try tmp.dir.writeFile(io, .{ .sub_path = loop_spec.staged_subdir ++ "/loop_adapter_mlx.safetensors", .data = st_bytes });
     const bad_geom = try std.fmt.allocPrint(a, "{{\"format\":\"mlx_serve_looped_qwen4_exp_v1\",\"sha256\":\"{s}\",\"num_passes\":3,\"core_start\":12,\"core_end\":28,\"hidden_size\":2560}}", .{&sha});
     defer a.free(bad_geom);
     try tmp.dir.writeFile(io, .{ .sub_path = loop_spec.staged_subdir ++ "/loop_adapter_mlx.json", .data = bad_geom });
-    try testing.expectError(error.GeometryMismatch, loop_spec.verifyStagedDir(a, io, staged, entry));
+    try expectError(error.GeometryMismatch, loop_spec.verifyStagedDir(a, io, staged, entry));
 
     loop_spec.removeStagedDir(io, root);
-    try testing.expectError(error.FileNotFound, tmp.dir.openDir(io, loop_spec.staged_subdir, .{}));
+    try expectError(error.FileNotFound, tmp.dir.openDir(io, loop_spec.staged_subdir, .{}));
     try testing.expect(!loop_spec.hasBakedAdapter(io, root));
 
     try tmp.dir.createDirPath(io, loop_spec.staged_subdir);
@@ -187,7 +188,7 @@ test "loop catalog: verifyStagedDir validates qwen4 SHA-256 and geometry, reject
     try loop_spec.verifyStagedDir(a, io, staged, entry);
     try installStagedDir(io, root, false);
     try testing.expect(loop_spec.hasBakedAdapter(io, root));
-    try testing.expectError(error.FileNotFound, tmp.dir.openDir(io, loop_spec.staged_subdir, .{}));
+    try expectError(error.FileNotFound, tmp.dir.openDir(io, loop_spec.staged_subdir, .{}));
 }
 
 test "loop catalog: verifyStagedDir validates deepseek_v41 entry_sha256 and core/coda adapter_sha256" {
@@ -234,30 +235,30 @@ test "loop catalog: verifyStagedDir validates deepseek_v41 entry_sha256 and core
     const skew_json = try std.fmt.allocPrint(a, "{{\"format\":\"sushi-dsv41-loop-v1\",\"core\":[24,32],\"passes\":3,\"hidden\":5120,\"entry_sha256\":\"{s}\",\"adapters\":{{\"core\":{{\"adapter_sha256\":\"0000000000000000000000000000000000000000000000000000000000000000\"}},\"coda\":{{\"adapter_sha256\":\"{s}\"}}}}}}", .{ &entry_sha, &coda_sha });
     defer a.free(skew_json);
     try tmp.dir.writeFile(io, .{ .sub_path = loop_spec.staged_subdir ++ "/loop.json", .data = skew_json });
-    try testing.expectError(error.ChecksumMismatch, loop_spec.verifyStagedDir(a, io, staged, entry));
+    try expectError(error.ChecksumMismatch, loop_spec.verifyStagedDir(a, io, staged, entry));
 
     const bad_hex_json = try std.fmt.allocPrint(a, "{{\"format\":\"sushi-dsv41-loop-v1\",\"core\":[24,32],\"passes\":3,\"hidden\":5120,\"entry_sha256\":\"{s}\",\"adapters\":{{\"core\":{{\"adapter_sha256\":\"not-hex\"}},\"coda\":{{\"adapter_sha256\":\"{s}\"}}}}}}", .{ &entry_sha, &coda_sha });
     defer a.free(bad_hex_json);
     try tmp.dir.writeFile(io, .{ .sub_path = loop_spec.staged_subdir ++ "/loop.json", .data = bad_hex_json });
-    try testing.expectError(error.InvalidManifest, loop_spec.verifyStagedDir(a, io, staged, entry));
+    try expectError(error.InvalidManifest, loop_spec.verifyStagedDir(a, io, staged, entry));
 
     const empty_adapters_json = try std.fmt.allocPrint(a, "{{\"format\":\"sushi-dsv41-loop-v1\",\"core\":[24,32],\"passes\":3,\"hidden\":5120,\"entry_sha256\":\"{s}\",\"adapters\":{{}}}}", .{&entry_sha});
     defer a.free(empty_adapters_json);
     try tmp.dir.writeFile(io, .{ .sub_path = loop_spec.staged_subdir ++ "/loop.json", .data = empty_adapters_json });
-    try testing.expectError(error.InvalidManifest, loop_spec.verifyStagedDir(a, io, staged, entry));
+    try expectError(error.InvalidManifest, loop_spec.verifyStagedDir(a, io, staged, entry));
 
     const huge = try a.alloc(u8, loop_spec.max_verify_json_bytes + 16);
     defer a.free(huge);
     @memset(huge, ' ');
     try tmp.dir.writeFile(io, .{ .sub_path = loop_spec.staged_subdir ++ "/loop.json", .data = huge });
-    try testing.expectError(error.InvalidManifest, loop_spec.verifyStagedDir(a, io, staged, entry));
+    try expectError(error.InvalidManifest, loop_spec.verifyStagedDir(a, io, staged, entry));
 
     try tmp.dir.writeFile(io, .{ .sub_path = loop_spec.staged_subdir ++ "/loop.json", .data = loop_json });
     var bad_coda = try a.dupe(u8, coda_st);
     defer a.free(bad_coda);
     bad_coda[bad_coda.len - 1] ^= 0x55;
     try tmp.dir.writeFile(io, .{ .sub_path = loop_spec.staged_subdir ++ "/coda/adapter.safetensors", .data = bad_coda });
-    try testing.expectError(error.ChecksumMismatch, loop_spec.verifyStagedDir(a, io, staged, entry));
+    try expectError(error.ChecksumMismatch, loop_spec.verifyStagedDir(a, io, staged, entry));
 
     try tmp.dir.writeFile(io, .{ .sub_path = loop_spec.staged_subdir ++ "/coda/adapter.safetensors", .data = coda_st });
     try loop_spec.verifyStagedDir(a, io, staged, entry);
@@ -334,7 +335,7 @@ test "loop catalog: fingerprint and version extraction detect older manual /loop
     defer a.free(new_m);
     try tmp.dir.writeFile(io, .{ .sub_path = loop_spec.staged_subdir ++ "/loop_adapter_mlx.json", .data = new_m });
     try tmp.dir.writeFile(io, .{ .sub_path = loop_spec.staged_subdir ++ "/loop_adapter_mlx.safetensors", .data = old_st });
-    try testing.expectError(error.ChecksumMismatch, loop_spec.verifyStagedDir(a, io, staged_dir, qwen_entry));
+    try expectError(error.ChecksumMismatch, loop_spec.verifyStagedDir(a, io, staged_dir, qwen_entry));
     loop_spec.removeStagedDir(io, root);
     const still_old = loop_spec.readInstalledInfo(a, io, root, qwen_entry).?;
     try testing.expectEqualSlices(u8, &old_sha, &still_old.fingerprint);
@@ -347,8 +348,8 @@ test "loop catalog: fingerprint and version extraction detect older manual /loop
     try loop_spec.writeLoopMeta(a, io, staged_dir, qwen_entry.repo, "cafebabe9999", &new_sha, "v2.0-t3", 1_700_000_500);
     try installStagedDir(io, root, true);
     try testing.expect(loop_spec.hasBakedAdapter(io, root));
-    try testing.expectError(error.FileNotFound, tmp.dir.openDir(io, loop_spec.staged_subdir, .{}));
-    try testing.expectError(error.FileNotFound, tmp.dir.openDir(io, loop_spec.prev_subdir, .{}));
+    try expectError(error.FileNotFound, tmp.dir.openDir(io, loop_spec.staged_subdir, .{}));
+    try expectError(error.FileNotFound, tmp.dir.openDir(io, loop_spec.prev_subdir, .{}));
     const after_swap = loop_spec.readInstalledInfo(a, io, root, qwen_entry).?;
     try testing.expectEqualSlices(u8, &new_sha, &after_swap.fingerprint);
     try testing.expectEqualStrings("v2.0-t3", after_swap.version());

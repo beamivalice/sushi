@@ -1389,6 +1389,6 @@ test "step5 stq: step5_embed.Gather uses shared butterfly Hadamard rowFromId wit
 
     const bad_suh_f32 = try o.zeros(&.{ 1, @intCast(dim) }, .float32);
     const bad_gpu: step5_embed.Gather = .{ .bank = .{ .w = w, .suh = bad_suh_f32, .svh = svh, .dec = dec } };
-    try testing.expectError(error.BadExl3Shape, bad_gpu.rows(a, es, &.{0}));
-    try testing.expectError(error.TokenOutOfRange, gpu.rows(a, es, &.{ 0, vocab }));
+    try expectError(error.BadExl3Shape, bad_gpu.rows(a, es, &.{0}));
+    try expectError(error.TokenOutOfRange, gpu.rows(a, es, &.{ 0, vocab }));
 }

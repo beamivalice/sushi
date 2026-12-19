@@ -333,7 +333,7 @@ test "io_util.local and rebindThreaded preserve Threaded Io functionality and er
     try std.testing.expect(nowMsMonotonic(rebound_explicit) >= 0);
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    try std.testing.expectError(error.FileNotFound, tmp.dir.openFile(rebound_explicit, "definitely_missing_file", .{}));
+    try expectError(error.FileNotFound, tmp.dir.openFile(rebound_explicit, "definitely_missing_file", .{}));
 
     // Also works on global_single_threaded.
     const g_io = std.Io.Threaded.global_single_threaded.io();
@@ -352,5 +352,5 @@ test "io_util.local and rebindThreaded preserve Threaded Io functionality and er
     try std.testing.expectEqual(io.userdata, rebound_units.userdata);
     try std.testing.expectEqual(io.vtable, rebound_units.vtable);
     try std.testing.expect(rebound_units.vtable != &foreign_vtable);
-    try std.testing.expectError(error.FileNotFound, tmp.dir.openFile(rebound_units, "definitely_missing_file", .{}));
+    try expectError(error.FileNotFound, tmp.dir.openFile(rebound_units, "definitely_missing_file", .{}));
 }

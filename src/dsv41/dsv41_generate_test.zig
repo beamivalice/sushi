@@ -6379,7 +6379,7 @@ test "dsv41 engine: a slot's first forward whose pipeline wait fails, or whose r
     var two: dsv41_model.Request = .{ .state = try dsv41_model.newState(m) };
     defer two.deinit();
     dsv41_state.ctxOf(&ctx).request = &two;
-    try testing.expectError(error.Dsv41TwoStatesResident, forwardIds(&fx.xfm, &ctx, turns[12..13]));
+    try expectError(error.Dsv41TwoStatesResident, forwardIds(&fx.xfm, &ctx, turns[12..13]));
     try testing.expect(m.bound == null and two.state != null);
     try testing.expectEqual(parked, m.dec_state.?.layers.ptr);
     // The wait that succeeds hands the parked state over, and the forward runs on it.

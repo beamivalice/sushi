@@ -433,7 +433,7 @@ pub const Engine = struct {
         engine.cache_bias_per_layer = biasProfileFromEnv(allocator);
         errdefer if (engine.cache_bias_per_layer) |bl| allocator.free(bl);
         engine.bias_auto_key = biasAutoKey(model_dir, geometry.layers, geometry.experts, engine.store.perExpertBytes());
-        if (engine.cache_bias_per_layer == null and opts.cache_bias_auto and !plan.resident and plan_mod.pick_tolerance == 0) {
+        if (engine.cache_bias_per_layer == null and opts.cache_bias_auto and !plan.resident and plan_mod.shared().pick_tolerance == 0) {
             if (bias_auto_mod.loadProfile(allocator, engine.bias_auto_key, geometry.layers, geometry.experts)) |ratios| {
                 engine.bias_auto_ratios = ratios;
                 engine.cache_bias_per_layer = bias_auto_mod.scaleProfile(allocator, ratios, engine.cache_bias) catch null;

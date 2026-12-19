@@ -1,6 +1,7 @@
 //! Unit tests extracted from `src/settings_resolve.zig` so `settings_resolve.zig` stays free of `http.zig`.
 //! Rooted in `src/tests_host_core.zig`.
 const std = @import("std");
+const expectError = @import("test_expect.zig").expectError;
 const testing = std.testing;
 const sr = @import("settings_resolve.zig");
 const settings_schema = @import("settings_schema.zig");
@@ -482,8 +483,8 @@ test "settings_schema: pure CLI value parsers and memory-bill flag table enforce
     try testing.expectEqual(@as(?u16, 16), settings_schema.parseDropExpertCli("16"));
     try testing.expectEqual(@as(?u16, null), settings_schema.parseDropExpertCli("12"));
     try testing.expectEqual(@as(u32, 1), try settings_schema.parseMaxConcurrentCli("1"));
-    try testing.expectError(error.BelowMin, settings_schema.parseMaxConcurrentCli("0"));
-    try testing.expectError(error.AboveMax, settings_schema.parseMaxConcurrentCli("65"));
+    try expectError(error.BelowMin, settings_schema.parseMaxConcurrentCli("0"));
+    try expectError(error.AboveMax, settings_schema.parseMaxConcurrentCli("65"));
     try testing.expect(settings_schema.removedFlagRefusal("--prefill-chunk=4096") != null);
     try testing.expect(settings_schema.removedFlagRefusal("--prefix-cache-entries") != null);
     try testing.expect(settings_schema.removedFlagRefusal("--ctx-size") == null);

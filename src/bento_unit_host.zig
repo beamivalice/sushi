@@ -18,6 +18,7 @@ pub const trunk = @import("trunk.zig");
 pub const dsv41_model = @import("dsv41/dsv41_model.zig");
 pub const dsv41_state = @import("dsv41/dsv41_state.zig");
 pub const dsv41_config = @import("dsv41/dsv41_config.zig");
+pub const dsv41_engram = @import("dsv41/dsv41_engram.zig");
 pub const dsv41_source = @import("dsv41/dsv41_source.zig");
 pub const dsv41_scope = @import("dsv41/dsv41_scope.zig");
 pub const cooler_side = @import("cooler_side.zig");
@@ -37,6 +38,8 @@ pub const model_parse = @import("model_parse.zig");
 pub const model_weights = @import("model_weights.zig");
 pub const qwen4_loop = @import("qwen4/qwen4_loop.zig");
 pub const mistral5_pack = @import("bento/mistral5_lossless_pack.zig");
+pub const mistral5_fixtures = @import("mistral5/mistral5_fixtures.zig");
+pub const mistral5_calib_capture = @import("mistral5/mistral5_calib_capture.zig");
 
 comptime {
     if (mlx.enable_mlx) @compileError("bento.o must compile with enable_mlx = false (zero MLX)");

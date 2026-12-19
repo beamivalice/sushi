@@ -4,21 +4,22 @@ const std = @import("std");
 const tp = @import("tp.zig");
 const model_mod = @import("model.zig");
 const arch_registry = @import("arch/registry.zig");
+const expectError = @import("test_expect.zig").expectError;
 
 test "tp: M-89 peekRankSize, validateConfig, and ModelConfig.tpSlicePlan fail loudly on bad ibv-devices" {
     const t = std.testing;
     defer tp.clearConfig();
 
     try tp.setConfig(t.allocator, .{ .rank = 0, .ibv_devices = "/nonexistent/sushi-tp-missing.json" });
-    try t.expectError(error.SushiTpDevicesFileError, tp.peekRankSize());
+    try expectError(error.SushiTpDevicesFileError, tp.peekRankSize());
 
     try tp.setConfig(t.allocator, .{ .rank = 0, .ibv_devices = "[1, 2]" });
-    try t.expectError(error.SushiTpGeometry, tp.peekRankSize());
+    try expectError(error.SushiTpGeometry, tp.peekRankSize());
 
     // Missing coordinator for valid 2-rank devices JSON fails validateConfig before weight load.
     const valid_mesh2 = "[[null, \"rdma_en4\"], [\"rdma_en4\", null]]";
-    try t.expectError(error.TpMissingCoordinator, tp.validateConfig(.{ .rank = 0, .ibv_devices = valid_mesh2 }));
-    try t.expectError(error.SushiTpDevicesFileError, tp.validateConfig(.{
+    try expectError(error.TpMissingCoordinator, tp.validateConfig(.{ .rank = 0, .ibv_devices = valid_mesh2 }));
+    try expectError(error.SushiTpDevicesFileError, tp.validateConfig(.{
         .rank = 0,
         .coordinator = "127.0.0.1:29500",
         .ibv_devices = "/nonexistent/sushi-tp-missing.json",
@@ -33,15 +34,15 @@ test "tp: M-89 peekRankSize, validateConfig, and ModelConfig.tpSlicePlan fail lo
     // ModelConfig.tpSlicePlan propagates bad ibv-devices and invalid TP geometry instead of catch null.
     var cfg = model_mod.ModelConfig{ .model_type = "deepseek_v41" };
     cfg.tp.ibv_devices = "/nonexistent/sushi-tp-missing.json";
-    try t.expectError(error.SushiTpDevicesFileError, cfg.tpSlicePlan());
+    try expectError(error.SushiTpDevicesFileError, cfg.tpSlicePlan());
     cfg.tp.ibv_devices = valid_mesh2;
     cfg.tp.rank = 2; // rank >= size
-    try t.expectError(error.SushiTpGeometry, cfg.tpSlicePlan());
+    try expectError(error.SushiTpGeometry, cfg.tpSlicePlan());
     if (comptime @hasField(arch_registry.Tag, "dsv41")) {
         const Dsv41Cfg = arch_registry.Mod(.dsv41).OwnConfig;
         cfg.tp.rank = 0;
         cfg.setOwnConfig(Dsv41Cfg{ .o_groups = 8, .moe_inter = 100, .vocab = 129280 }); // moe_inter not % 128
-        try t.expectError(error.SushiTpGeometry, cfg.tpSlicePlan());
+        try expectError(error.SushiTpGeometry, cfg.tpSlicePlan());
         cfg.setOwnConfig(Dsv41Cfg{ .o_groups = 8, .moe_inter = 1152, .vocab = 129280 });
         const pl = (try cfg.tpSlicePlan()) orelse return error.TestUnexpectedResult;
         try t.expectEqual(@as(u32, 2), pl.size);
@@ -57,7 +58,7 @@ test "tp: M-89 peekRankSize, validateConfig, and ModelConfig.tpSlicePlan fail lo
     {
         const h0_c = tp.rpc.Handshake.init(0, 2, cfg2.tpConfigDigest());
         const h1_c = tp.rpc.Handshake.init(1, 2, cfg_conc.tpConfigDigest());
-        try t.expectError(error.SushiTpConfigMismatch, h0_c.verifyCluster(&(h0_c.encode() ++ h1_c.encode())));
+        try expectError(error.SushiTpConfigMismatch, h0_c.verifyCluster(&(h0_c.encode() ++ h1_c.encode())));
     }
     if (comptime @hasField(arch_registry.Tag, "dsv41")) {
         const Dsv41Cfg = arch_registry.Mod(.dsv41).OwnConfig;
@@ -83,7 +84,7 @@ test "tp: M-89 peekRankSize, validateConfig, and ModelConfig.tpSlicePlan fail lo
         // Asymmetric SUSHI_DSV41_PREFILL_PROFILE=1 on just one rank fails cluster handshake.
         const h0 = tp.rpc.Handshake.init(0, 2, d_default);
         const h1_prof = tp.rpc.Handshake.init(1, 2, d_prof_on);
-        try t.expectError(error.SushiTpConfigMismatch, h0.verifyCluster(&(h0.encode() ++ h1_prof.encode())));
+        try expectError(error.SushiTpConfigMismatch, h0.verifyCluster(&(h0.encode() ++ h1_prof.encode())));
         // Mixed-residency TP (one rank resident, one rank streaming) fails cluster handshake so
         // microbatch collective layout and static arena sizing stay uniform across every rank.
         model_mod.ModelConfig.tp_digest_env_for_test = .{};
@@ -91,7 +92,7 @@ test "tp: M-89 peekRankSize, validateConfig, and ModelConfig.tpSlicePlan fail lo
         const d_res = cfg2.tpConfigDigest();
         try t.expect(!std.mem.eql(u8, &d_default, &d_res));
         const h1_res = tp.rpc.Handshake.init(1, 2, d_res);
-        try t.expectError(error.SushiTpConfigMismatch, h0.verifyCluster(&(h0.encode() ++ h1_res.encode())));
+        try expectError(error.SushiTpConfigMismatch, h0.verifyCluster(&(h0.encode() ++ h1_res.encode())));
         // Mixing ledger-backed Cooler (static_ledger != null) with off-ledger (--ds41-mlx-engine /
         // --no-warmup) fails cluster handshake too.
         var dummy_ledger: @import("billing/ledger.zig").Ledger = undefined;
@@ -100,7 +101,7 @@ test "tp: M-89 peekRankSize, validateConfig, and ModelConfig.tpSlicePlan fail lo
         try t.expect(!std.mem.eql(u8, &d_res, &d_ledger));
         const h0_res = tp.rpc.Handshake.init(0, 2, d_res);
         const h1_ledger = tp.rpc.Handshake.init(1, 2, d_ledger);
-        try t.expectError(error.SushiTpConfigMismatch, h0_res.verifyCluster(&(h0_res.encode() ++ h1_ledger.encode())));
+        try expectError(error.SushiTpConfigMismatch, h0_res.verifyCluster(&(h0_res.encode() ++ h1_ledger.encode())));
         // Asymmetric SUSHI_DSV41_CED_CP_STRIDE on a CED-enabled config skips decoder layers on
         // different interior chunks per rank and must fail cluster handshake.
         var ced_cfg = model_mod.ModelConfig{ .model_type = "deepseek_v41", .num_hidden_layers = 4, .hidden_size = 5120 };
@@ -126,7 +127,7 @@ test "tp: M-89 peekRankSize, validateConfig, and ModelConfig.tpSlicePlan fail lo
         try t.expect(!std.mem.eql(u8, &d_ced_zero, &d_ced_8k));
         const h0_ced = tp.rpc.Handshake.init(0, 2, d_ced_default);
         const h1_ced = tp.rpc.Handshake.init(1, 2, d_ced_8k);
-        try t.expectError(error.SushiTpConfigMismatch, h0_ced.verifyCluster(&(h0_ced.encode() ++ h1_ced.encode())));
+        try expectError(error.SushiTpConfigMismatch, h0_ced.verifyCluster(&(h0_ced.encode() ++ h1_ced.encode())));
 
         // Regression witnesses for `TpConfigDigest.lean` (`gap1`..`gap9` & `hardenedDigest_implies_identical_collectiveBehavior`):
         // every collective-shaping knob and model geometry field changes the startup handshake digest.
@@ -219,7 +220,7 @@ test "tp: M-89 peekRankSize, validateConfig, and ModelConfig.tpSlicePlan fail lo
             const h1_w_ok = tp.rpc.Handshake.init(1, 2, d_wired_0);
             try h0_w.verifyCluster(&(h0_w.encode() ++ h1_w_ok.encode()));
             const h1_w_bad = tp.rpc.Handshake.init(1, 2, d_wired_120g);
-            try t.expectError(error.SushiTpConfigMismatch, h0_w.verifyCluster(&(h0_w.encode() ++ h1_w_bad.encode())));
+            try expectError(error.SushiTpConfigMismatch, h0_w.verifyCluster(&(h0_w.encode() ++ h1_w_bad.encode())));
         }
         // Also verify reading live bills_machine.wiredLimitBytes() via wired_limit_mb_override.
         {
@@ -247,7 +248,7 @@ test "tp: M-89 peekRankSize, validateConfig, and ModelConfig.tpSlicePlan fail lo
         const h0_b = tp.rpc.Handshake.init(0, 2, d_base);
         for ([_][16]u8{ d_bf16, d_comp, d_adapt, d_sum_off, d_p01 }) |bad| {
             const h1_b = tp.rpc.Handshake.init(1, 2, bad);
-            try t.expectError(error.SushiTpConfigMismatch, h0_b.verifyCluster(&(h0_b.encode() ++ h1_b.encode())));
+            try expectError(error.SushiTpConfigMismatch, h0_b.verifyCluster(&(h0_b.encode() ++ h1_b.encode())));
         }
     }
 }
@@ -289,7 +290,7 @@ test "splithunt2: tpConfigDigest hashes --loop config so asymmetric looped ranks
     try t.expect(!std.mem.eql(u8, &d_loop3, &d_digest));
     const h0 = tp.rpc.Handshake.init(0, 2, d_plain);
     const h1 = tp.rpc.Handshake.init(1, 2, d_loop3);
-    try t.expectError(error.SushiTpConfigMismatch, h0.verifyCluster(&(h0.encode() ++ h1.encode())));
+    try expectError(error.SushiTpConfigMismatch, h0.verifyCluster(&(h0.encode() ++ h1.encode())));
 }
 
 test "splithunt3: tpConfigDigest distinguishes EXL3 quant rate/codebook/trunk rate, quant_group_size/mode, and SUSHI_LOOP_RING_WINDOW" {

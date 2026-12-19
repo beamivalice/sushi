@@ -570,7 +570,7 @@ test "transfer staging lease reduces admission room until release and a refusal 
         defer relinquish(&rt, 1024);
         try t.expectEqual(held_before + 1024, policy.transferBytes().load(.acquire));
         try t.expectEqual(available - 1024, policy.admissionAvailableFor(&model_config, 1 << 30, 0, 0));
-        try t.expectError(error.NoHeadroom, reserveChecked(&rt, 4097, Check.fit));
+        try expectError(error.NoHeadroom, reserveChecked(&rt, 4097, Check.fit));
         try t.expectEqual(held_before + 1024, policy.transferBytes().load(.acquire));
     }
     try t.expectEqual(held_before, policy.transferBytes().load(.acquire));
@@ -602,7 +602,7 @@ test "evicted default model parks and keeps serving SSD exports across sidecar l
         rt.manager.deinit(t.io);
     }
 
-    try t.expectError(error.IdentityPending, budget(&rt).reserve(1024));
+    try expectError(error.IdentityPending, budget(&rt).reserve(1024));
     (try (transfer.Budget{ .ctx = &rt, .acquire = reserveParkCb, .relinquish = relinquish }).reserve(1024)).release();
 
     const base_id: transfer.Identity = .{ .pack_identity = @splat(0x11), .settings_key = @splat(0x22), .ablation_key = @splat(0x33) };
@@ -743,8 +743,8 @@ test "CE-1: transfer headroom respects default static ledger unseen bytes and pr
 
     // All 16 GiB above 80 GiB active belong exclusively to `l` (unseen = 16 GiB), so a 12 GiB transfer must be refused.
     try t.expectEqual(@as(u64, 0), policy.transferHeadroomNow(&cfg_m, 0).live);
-    try t.expectError(error.NoHeadroom, headroom(&rt, 12 * GiB));
-    try t.expectError(error.NoHeadroom, reserve(&rt, 12 * GiB));
+    try expectError(error.NoHeadroom, headroom(&rt, 12 * GiB));
+    try expectError(error.NoHeadroom, reserve(&rt, 12 * GiB));
     try t.expectEqual(@as(u64, 0), policy.transferBytes().load(.acquire));
     // Meanwhile `l`'s own 16 GiB request admission remains valid inside its 96 GiB budget.
     try t.expectEqual(ledger.Verdict.admit, ledger.decide(l.snapshot(), 16 * GiB));

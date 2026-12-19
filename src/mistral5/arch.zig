@@ -83,7 +83,7 @@ pub const cache_bias_scale: @import("../model_settings.zig").CacheBiasScale = .{
 };
 
 pub fn expertStream(config: *const Config) ac.ExpertStreamTraits {
-    if (config.mistral5) |*c| if (c.hybridProbe()) return .{ .resident_only = true };
+    if (OwnConfig.ofPtr(config)) |c| if (c.hybridProbe()) return .{ .resident_only = true };
     return .{ .cache_bias = true, .cache_bias_auto = true };
 }
 
@@ -156,7 +156,7 @@ pub fn parseConfig(config: *Config, _: std.json.ObjectMap, obj: std.json.ObjectM
         config.expert_layout = .pair1_w12;
         config.expert_tile_order = .pair_major;
     }
-    own_c.applyRuntimeFlags(trunk.Trunk.mtpHeadKvQuantFlag().*);
+    own_c.applyRuntimeFlags(true);
     OwnConfig.set(config, own_c);
     config.model_type = model_types[0];
     config.serve_defaults = serveDefaults(@TypeOf(config.serve_defaults));
@@ -258,7 +258,7 @@ pub fn ownsModuleDecodeState(_: Model) bool {
 pub fn coolerPipelineScope(config: *const Config) [16]u8 {
     const manifest = @import("../pipeline_manifest.zig");
     const cooler_pipelines = @import("../arch/cooler_pipelines.zig");
-    const c = config.mistral5 orelse return @splat('0');
+    const c = OwnConfig.ofPtr(config) orelse return @splat('0');
     const mtp_on = drafterOn(config);
     var d: manifest.Digest = .{};
     d.add("model type", config.model_type);
@@ -349,27 +349,27 @@ pub fn coolerPipelineScope(config: *const Config) [16]u8 {
 }
 
 fn sessionBytes(config: *const Config, kv_bits: u64) ?u64 {
-    const c = config.mistral5 orelse return null;
+    const c = OwnConfig.ofPtr(config) orelse return null;
     const mtp_on = config.stream_mtp_head and c.mtp != null;
-    if (config.kv_offload_active and bill.pageGeometryFor(&c, mtp_on).offloaded_layers > 0) {
-        return bill.indexBytesPerToken(&c, mtp_on) +| bill.pageIndexBytesPerToken(&c, mtp_on);
+    if (config.kv_offload_active and bill.pageGeometryFor(c, mtp_on).offloaded_layers > 0) {
+        return bill.indexBytesPerToken(c, mtp_on) +| bill.pageIndexBytesPerToken(c, mtp_on);
     }
-    return bill.stateBytesPerToken(&c, kv_bits) +| if (mtp_on) bill.drafterBytesPerToken(&c) else 0;
+    return bill.stateBytesPerToken(c, kv_bits) +| if (mtp_on) bill.drafterBytesPerToken(c) else 0;
 }
 
 fn slotRing(config: *const Config, _: u64) ?u64 {
-    const c = config.mistral5 orelse return null;
-    return bill.gdpStateBytes(&c);
+    const c = OwnConfig.ofPtr(config) orelse return null;
+    return bill.gdpStateBytes(c);
 }
 
 fn transientReserve(config: *const Config, kv_bits: u64, chunk: u64, seq: u64) ?u64 {
-    const c = config.mistral5 orelse return null;
+    const c = OwnConfig.ofPtr(config) orelse return null;
     const fwd = @min(chunk, @max(seq, 1));
     const mtp_on = config.stream_mtp_head and c.mtp != null;
-    const base = if (config.kv_offload_active and bill.pageGeometryFor(&c, mtp_on).offloaded_layers > 0)
-        bill.ledgerTermsOffloaded(&c, kv_bits, 1, 0, mtp_on)
+    const base = if (config.kv_offload_active and bill.pageGeometryFor(c, mtp_on).offloaded_layers > 0)
+        bill.ledgerTermsOffloaded(c, kv_bits, 1, 0, mtp_on)
     else
-        bill.ledgerTermsForWithMtp(&c, kv_bits, 1, 0, mtp_on);
+        bill.ledgerTermsForWithMtp(c, kv_bits, 1, 0, mtp_on);
     const total = bill.ledgerTerms(config, kv_bits, fwd) orelse return null;
     return total.fixed -| base.fixed;
 }
@@ -456,7 +456,7 @@ test "mistral5 fixture retains the Nano layout and separates MTP cache keys" {
     const policy = @import("../drafter_rows.zig").Policy.initWithPriors(.{}, drafter.stageBlock(&xfm), priors);
     try std.testing.expectEqual(drafter.max_rows, Ctx.verifyRowsMax(&config));
     try std.testing.expectEqual(8, policy.rows(&@as([drafter.depth]f32, @splat(12))));
-    try std.testing.expect(config.mistral5.?.mtp.?.dsa.fp8_kv_cache);
+    try std.testing.expect(OwnConfig.ofPtr(&config).?.mtp.?.dsa.fp8_kv_cache);
     config.stream_mtp_head = false;
     const plain = cacheLayoutNamespace(&config).?;
     config.stream_mtp_head = true;
@@ -464,7 +464,7 @@ test "mistral5 fixture retains the Nano layout and separates MTP cache keys" {
     try std.testing.expect(!std.mem.eql(u8, plain, cacheLayoutNamespace(&config).?));
 
     // Billing hooks expose un-re-quantized FP8 DSA + MTP rates, offloaded index-only rates, GDP ring, and prefill scratch.
-    const c = config.mistral5.?;
+    const c = OwnConfig.ofPtr(&config).?.*;
     const m_plain = blk: {
         config.stream_mtp_head = false;
         config.kv_offload_active = false;
@@ -566,11 +566,11 @@ test "mistral5 coolerPipelineScope distinguishes geometry, codecs, MTP, streamin
     try std.testing.expect(!std.mem.eql(u8, &s_base, &coolerPipelineScope(&no_mtp)));
 
     var bf16_trunk = base;
-    bf16_trunk.mistral5.?.fp8_trunk = false;
+    OwnConfig.ofMut(&bf16_trunk).?.fp8_trunk = false;
     try std.testing.expect(!std.mem.eql(u8, &s_base, &coolerPipelineScope(&bf16_trunk)));
 
     var pair1 = base;
-    pair1.mistral5.?.pack = .{ .expert_format = .pair1 };
+    OwnConfig.ofMut(&pair1).?.pack = .{ .expert_format = .pair1 };
     try std.testing.expect(!std.mem.eql(u8, &s_base, &coolerPipelineScope(&pair1)));
 
     var streamed = base;
@@ -582,6 +582,6 @@ test "mistral5 coolerPipelineScope distinguishes geometry, codecs, MTP, streamin
     try std.testing.expect(!std.mem.eql(u8, &s_base, &coolerPipelineScope(&tower)));
 
     var mtp_bf16_kv = base;
-    mtp_bf16_kv.mistral5.?.mtp.?.dsa.fp8_kv_cache = false;
+    OwnConfig.ofMut(&mtp_bf16_kv).?.mtp.?.dsa.fp8_kv_cache = false;
     try std.testing.expect(!std.mem.eql(u8, &s_base, &coolerPipelineScope(&mtp_bf16_kv)));
 }

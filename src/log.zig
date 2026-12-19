@@ -1168,11 +1168,12 @@ test "warnYellow: ANSI yellow on TTY, plain text on non-TTY and in the log file 
 
 test "openFile rejects empty paths and paths leaving no room for the .1 rotation suffix and NUL" {
     try expectError(error.InvalidLogPath, openFile("", 0));
-    var over: [sink_path_buf.len]u8 = @splat('a');
+    const cap = state_cell.get().sink_path_buf.len;
+    var over: [cap]u8 = @splat('a');
     @memcpy(over[0..10], "/dev/null/");
-    try expectError(error.OpenLogFileFailed, openFile(over[0 .. sink_path_buf.len - 3], 1024));
-    try expectError(error.InvalidLogPath, openFile(over[0 .. sink_path_buf.len - 2], 1024));
-    try expectError(error.InvalidLogPath, openFile(over[0 .. sink_path_buf.len - 1], 1024));
+    try expectError(error.OpenLogFileFailed, openFile(over[0 .. cap - 3], 1024));
+    try expectError(error.InvalidLogPath, openFile(over[0 .. cap - 2], 1024));
+    try expectError(error.InvalidLogPath, openFile(over[0 .. cap - 1], 1024));
     try expectError(error.InvalidLogPath, openFile(&over, 1024));
 }
 

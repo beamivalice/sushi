@@ -49,10 +49,10 @@ pub const head: KernelSpec = .{
 /// `mlp.rows_max` rows read the table once, each row's logits independent of the others.
 pub const head_rows: KernelSpec = .{
     .name = "sushi_m5_lm_head_rows",
-    .inputs = &.{ mlp.input("x", .bfloat16), mlp.input("w", .bfloat16) },
-    .outputs = &.{mlp.output("out", .float32)},
+    .inputs = &.{ msl.input("x", .bfloat16), msl.input("w", .bfloat16) },
+    .outputs = &.{msl.output("out", .float32)},
     .params = &.{.{ .name = "ROWS", .kind = .fc_int }},
-    .source = mlp.linear_rows_f32_source,
+    .source = msl.mlp.linear_rows_f32_source,
 };
 
 test "mistral5 metallib catalog resolves all 79 Nano and Flash kernel specs" {

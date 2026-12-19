@@ -294,6 +294,8 @@ pub fn serve(
     };
     defer if (drained) scheduler.deinit();
     runtime_state.shared().live_scheduler_launch_fn = server_state.liveSchedulerLaunch;
+    runtime_state.shared().other_ready_arena_fn = server_state.otherReadyArenaHoldsShared;
+    defer runtime_state.shared().other_ready_arena_fn = null;
     server_state.global_scheduler = scheduler;
     defer server_state.global_scheduler = null;
     server_state.global_registry = scheduler.registry;
@@ -2000,7 +2002,7 @@ fn handleDeleteModelStrict(allocator: std.mem.Allocator, stream: *http_conn.Conn
         try http_conn.sendErrorResponse(allocator, stream, "503 Service Unavailable", "internal_error", http.not_ready_message, 503);
         return;
     };
-    if (server_state.shutdown_requested.load(.acquire) or registry.shutting_down.load(.acquire)) {
+    if (runtime_state.shared().shutdown_requested.load(.acquire) or registry.shutting_down.load(.acquire)) {
         try http_conn.sendErrorResponse(allocator, stream, "503 Service Unavailable", http.shutting_down_type, http.shutting_down_message, 503);
         return;
     }

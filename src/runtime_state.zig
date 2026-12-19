@@ -78,6 +78,7 @@ pub const SharedState = struct {
     configured_kv_quant: ?kv_quant_config.KVQuantConfig = null,
     live_scheduler_launch_fn: ?*const fn (*LiveSchedulerLaunch) callconv(.c) bool = null,
     pack_watch_fn: ?*const fn ([*]const u8, usize) callconv(.c) void = null,
+    other_ready_arena_fn: ?*const fn (*const anyopaque) callconv(.c) bool = null,
     loop_flag: loop_spec.LoopSpec = .{},
     prefix_cache_disk_flag: ?prefix_policy.DiskCacheAsk = null,
     prefix_cache_mem_flag: ?prefix_policy.RamCacheAsk = null,
@@ -181,6 +182,11 @@ pub fn liveSchedulerLaunch() ?LiveSchedulerLaunch {
 pub fn watchPack(path: []const u8) void {
     const f = shared().pack_watch_fn orelse return;
     f(path.ptr, path.len);
+}
+
+pub fn otherReadyArenaHoldsShared(config: *const anyopaque) bool {
+    const f = shared().other_ready_arena_fn orelse return false;
+    return f(config);
 }
 
 pub fn setServerDiskCacheGb(gb: ?u32) void {

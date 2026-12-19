@@ -748,7 +748,7 @@ pub fn hasBakedAdapter(io: std.Io, model_dir: []const u8) bool {
     if (!found) return false;
     var buf: [std.fs.max_path_bytes]u8 = undefined;
     const loop_dir = std.fmt.bufPrint(&buf, "{s}/{s}", .{ std.mem.trimEnd(u8, model_dir, "/"), baked_subdir }) catch return true;
-    for (official_catalog) |*entry| {
+    for (@import("loop_catalog.zig").officialCatalog()) |*entry| {
         const wp = entry.weight_probe orelse continue;
         if (wp.incompatible_sha256s.len == 0) continue;
         if (isOfficialAdapterIncompatibleWithModel(std.heap.page_allocator, io, model_dir, loop_dir, entry, true)) {
@@ -1905,7 +1905,7 @@ test "loop spec: an empty, unparseable or adapter-less loop folder never wedges 
     try tmp.dir.writeFile(io, .{ .sub_path = baked_subdir ++ "/notes.txt", .data = "mine" });
     try tmp.dir.createDirPath(io, staged_subdir);
     try tmp.dir.writeFile(io, .{ .sub_path = staged_subdir ++ "/loop_adapter_mlx.json", .data = valid });
-    try testing.expectError(error.DirNotEmpty, installStagedDirWithCatalog(io, root, false, &.{}));
+    try expectError(error.DirNotEmpty, installStagedDirWithCatalog(io, root, false, &.{}));
     _ = try tmp.dir.statFile(io, baked_subdir ++ "/notes.txt", .{});
     try expectError(error.FileNotFound, tmp.dir.statFile(io, staged_subdir, .{}));
     try tmp.dir.deleteFile(io, baked_subdir ++ "/notes.txt");
@@ -1920,7 +1920,7 @@ test "loop spec: an empty, unparseable or adapter-less loop folder never wedges 
     try tmp.dir.createDirPath(io, staged_subdir);
     try tmp.dir.writeFile(io, .{ .sub_path = staged_subdir ++ "/loop_adapter_mlx.json", .data = "{\"sha256\":\"" ++ "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd" ++ "\"}" });
     try installStagedDirWithCatalog(io, root, false, &.{});
-    try testing.expectError(error.FileNotFound, tmp.dir.statFile(io, staged_subdir, .{}));
+    try expectError(error.FileNotFound, tmp.dir.statFile(io, staged_subdir, .{}));
 
     // (c) A stray `loop.json` beside the single-bundle manifest does not shadow it for a single-bundle catalog entry.
     try tmp.dir.writeFile(io, .{ .sub_path = baked_subdir ++ "/loop.json", .data = "{}" });

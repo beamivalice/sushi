@@ -599,7 +599,7 @@ test "qwen4 offload: mixed BF16 MTP head + kv8 trunk on one 16 KiB pool, c=2 con
     qwen4_qsa_state.qsaAccel(&ssm_e).bindOffload(@ptrCast(rt), &vt, 0, 0);
 
     // 1. Beyond-ring rollback must return `QsaRollbackBeyondRing` and leave offload untouched!
-    try testing.expectError(error.QsaRollbackBeyondRing, qwen4_qsa_state.ssm_hooks.rollback_aux(&ssm_e, 0, 12, s).unwrap());
+    try expectError(error.QsaRollbackBeyondRing, qwen4_qsa_state.ssm_hooks.rollback_aux(&ssm_e, 0, 12, s).unwrap());
     try testing.expectEqual(@as(usize, 42), rt.layerState(0, 0).pos);
 
     // 2. Valid rollback (`accepted = 1, verify_len = 6` -> `keep = 38`) atomically rolls back QSA + offload!

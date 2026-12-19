@@ -51,7 +51,7 @@ pub fn load(io: std.Io, allocator: Allocator, model_dir: []const u8, config: *co
 
 /// True when this load streams trunk routed experts from SSD rather than keeping all 512 resident.
 pub fn isStreamingActive(config: *const ModelConfig) bool {
-    if (config.mistral5) |c| if (c.hybridProbe()) return false;
+    if (Config.ofPtr(config)) |c| if (c.hybridProbe()) return false;
     return config.expert_streaming and !config.expert_resident;
 }
 
@@ -188,7 +188,7 @@ pub fn catalogResidentSplit(
 }
 
 pub fn streamedSplit(io: std.Io, allocator: Allocator, model_dir: []const u8, config: *const ModelConfig) !?ResidentSplit {
-    const mtp = if (config.mistral5) |*c| !weight_bill.isPair1(c) or config.stream_mtp_head else true;
+    const mtp = if (Config.ofPtr(config)) |c| !weight_bill.isPair1(c) or config.stream_mtp_head else true;
     if (CheckpointCatalog.currentFor(model_dir)) |cat| {
         return catalogResidentSplit(allocator, cat, config, true, true, mtp, true);
     }
@@ -871,7 +871,8 @@ test "mistral5 PAIR1 catalog charges resident groups and FAST6 vocabulary tables
         var path: [std.fs.max_path_bytes]u8 = undefined;
         var cat = try CheckpointCatalog.open(a, testing.io, path[0..try tmp.dir.realPath(testing.io, &path)]);
         defer cat.deinit();
-        const config = ModelConfig{ .model_type = "mistral5", .mistral5 = c };
+        var config = ModelConfig{ .model_type = "mistral5" };
+        Config.set(&config, c);
         const split = (try catalogResidentSplit(a, &cat, &config, false, false, true, false)).?;
         const poolBytes = @import("../tensor/pool_class.zig").poolBytes;
         const coarse = poolBytes(1024 * 128 / 8) + poolBytes(1024 * 2);
@@ -960,15 +961,15 @@ test "mistral5 PAIR1 streams trunk and keeps hybrid probes resident" {
     defer from_bf16.deinit(a);
     try testing.expect(from_bf16.supportsExpertStreaming());
     try testing.expect(config.supportsExpertStreaming() and config.expertStreamingRequired());
-    config.mistral5.?.pack.?.hybrid_probe = true;
+    Config.ofMut(&config).?.pack.?.hybrid_probe = true;
     const budget = @import("../billing/budget.zig");
     for ([_]u32{ 0, 640 }) |limit| {
         const checked = try budget.resolveBudgetChecked(&config, limit, 0, null, null);
         try testing.expect(!checked.streamed);
     }
     try testing.expect(!config.expertStreamingRequired());
-    config.mistral5.?.pack.?.hybrid_probe = false;
-    config.mistral5.?.pack.?.expert_format = .mxfp4;
+    Config.ofMut(&config).?.pack.?.hybrid_probe = false;
+    Config.ofMut(&config).?.pack.?.expert_format = .mxfp4;
     try testing.expect(config.supportsExpertStreaming() and config.expertStreamingRequired());
 }
 
@@ -1004,8 +1005,8 @@ test "mistral5 PAIR1 Nano and Flash stock RAM tiers choose partial or resident e
     const budget = @import("../billing/budget.zig");
     const es = @import("../expert_store.zig");
     const status = @import("../status.zig");
-    const old = status.total_mem_override;
-    defer status.total_mem_override = old;
+    const old = status.shared().total_mem_override;
+    defer status.shared().total_mem_override = old;
     const gib: u64 = 1 << 30;
     const meta =
         \\{"sushi_mistral5_pack":{"format":"mistral5_stq_v1","pack_version":1,"expert_format":"pair1"},
@@ -1025,7 +1026,7 @@ test "mistral5 PAIR1 Nano and Flash stock RAM tiers choose partial or resident e
         const entries = try a.alloc(@import("../checkpoint_catalog.zig").TensorEntry, layers * 7);
         cat.tensors = entries;
         var pos: usize = 0;
-        for (mc.mistral5.?.layerSlice()) |spec| {
+        for (Config.ofPtr(&mc).?.layerSlice()) |spec| {
             if (spec.ffn != .moe) continue;
             const l: u64 = geom.hidden;
             const h: u64 = geom.intermediate;
@@ -1049,7 +1050,7 @@ test "mistral5 PAIR1 Nano and Flash stock RAM tiers choose partial or resident e
             .bill = bill,
         };
         for (if (flash) [_]u64{ 96, 128, 256 } else [_]u64{ 32, 36, 48 }, 0..) |ram, i| {
-            status.total_mem_override = ram * gib;
+            status.shared().total_mem_override = ram * gib;
             const tier = budget.ramDefaultTierFor(&mc) orelse return error.MissingRamTier;
             const choice = budget.ramDefaultBudget(tier, g.raw_split.trunk + g.raw_split.mtp + bill.shape.all_bytes, 2 * gib, .{
                 .ceiling = ram * gib * 3 / 4,

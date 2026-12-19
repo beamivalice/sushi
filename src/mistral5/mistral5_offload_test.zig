@@ -99,13 +99,13 @@ test "mistral5 offload: D97 billing on M1 Max 32 GB (STQ-2bpw at 32K..256K), arc
 
     var cfg: model_mod.ModelConfig = .{
         .model_type = "mistral5",
-        .mistral5 = nano,
         .stream_mtp_head = true,
         .expert_streaming = true,
         .expert_resident = true,
         .max_concurrent = 1,
         .max_position_embeddings = nano.max_pos,
     };
+    m5_cfg.Config.set(&cfg, nano);
     @import("../cooler_side.zig").forTest(&cfg, true);
 
     // 1. arch/kv_offload discovery & PageGeometry.
@@ -180,7 +180,7 @@ test "mistral5 offload: D97 billing on M1 Max 32 GB (STQ-2bpw at 32K..256K), arc
 
     // 6. Heterogeneous FP8 trunk + BF16 MTP spill calculation.
     var het = off_cfg;
-    het.mistral5.?.mtp.?.dsa.fp8_kv_cache = false;
+    m5_cfg.Config.ofMut(&het).?.mtp.?.dsa.fp8_kv_cache = false;
     const spill_fp8 = arch_kv_offload.spillBytesPerRequest(&off_cfg, 8, 65536);
     const spill_het = arch_kv_offload.spillBytesPerRequest(&het, 8, 65536);
     try testing.expect(spill_het > spill_fp8);
@@ -606,7 +606,8 @@ test "mistral5 offload: prefix cache .kvp sidecar save/restore (Direct-LUT & Two
     hc.disk = try disk.DiskTier.init(a, testing.io, base, "m5-offload-pc", 64 << 20, 128);
     defer hc.deinit();
     hc.disk.?.arrays_on = s;
-    var mc: model_mod.ModelConfig = .{ .model_type = "mistral5", .mistral5 = c, .kv_offload_active = true };
+    var mc: model_mod.ModelConfig = .{ .model_type = "mistral5", .kv_offload_active = true };
+    m5_cfg.Config.set(&mc, c);
     try m5_prefix.setDiskGrownSpec(a, &mc, &hc.disk.?);
     try testing.expect(hc.disk.?.kvp_required);
 
@@ -1151,12 +1152,12 @@ test "mistral5 offload: M1 Max 32 GB keeps 512/512 experts resident by shrinking
     const budget_mod = @import("../billing/budget.zig");
     const bills_machine = @import("../billing/machine.zig");
     const model_weights = @import("../model_weights.zig");
-    const server_state = @import("../server_state.zig");
+    const runtime_state = @import("../runtime_state.zig");
     const dev = @import("sushi_device");
 
-    const saved_ctx = server_state.server_config.max_context_size;
-    defer server_state.server_config.max_context_size = saved_ctx;
-    server_state.server_config.max_context_size = 0;
+    const saved_ctx = runtime_state.shared().server_config.max_context_size;
+    defer runtime_state.shared().server_config.max_context_size = saved_ctx;
+    runtime_state.shared().server_config.max_context_size = 0;
 
     // Force non-NAX Apple7 (M1 Max) bill pricing so numbers match real M1 Max 32 GB.
     const no_nax = dev.forceMatrix(false);
@@ -1172,7 +1173,6 @@ test "mistral5 offload: M1 Max 32 GB keeps 512/512 experts resident by shrinking
 
     var cfg: model_mod.ModelConfig = .{
         .model_type = "mistral5",
-        .mistral5 = nano,
         .vocab_size = nano.vocab_size,
         .hidden_size = nano.dim,
         .num_hidden_layers = nano.n_blocks,
@@ -1193,6 +1193,7 @@ test "mistral5 offload: M1 Max 32 GB keeps 512/512 experts resident by shrinking
         .stream_mtp_head = true,
         .max_concurrent = 1,
     };
+    m5_cfg.Config.set(&cfg, nano);
     cfg.serve_defaults = m5_arch.serveDefaults(@TypeOf(cfg.serve_defaults));
     @import("../cooler_side.zig").forTest(&cfg, true);
 

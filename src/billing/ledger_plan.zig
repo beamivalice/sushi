@@ -366,22 +366,7 @@ fn otherModelHoldsSharedArena(config: *const model_mod.ModelConfig) bool {
             if (gpu_mem.engineHeld().arena != 0) return true;
         }
     }
-    if (launch_state.global_registry) |reg| {
-        if (reg.mutex.tryLock()) {
-            defer reg.mutex.unlock(reg.io);
-            var it = reg.entries.valueIterator();
-            while (it.next()) |ep| {
-                const e = ep.*;
-                if (e.state != .ready) continue;
-                const ec = e.config orelse continue;
-                if (ec == config) continue;
-                if (config.static_ledger != null and ec.static_ledger == config.static_ledger) continue;
-                if (ec.static_ledger != null or cooler_side.onEngine(ec)) return true;
-            }
-        } else {
-            return true;
-        }
-    }
+    if (launch_state.otherReadyArenaHoldsShared(config)) return true;
     return false;
 }
 

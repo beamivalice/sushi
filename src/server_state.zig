@@ -8,8 +8,8 @@ const scheduler_mod = @import("scheduler/state.zig");
 const model_registry_mod = @import("model_registry.zig");
 const vision_queue = @import("vision_queue.zig");
 const mcp_http_server = @import("mcp/http_server.zig");
-const script_ban = @import("text/script_ban.zig");
-const kv_offload_types = @import("kv_offload/types.zig");
+const model_mod = @import("model.zig");
+const cooler_side = @import("cooler_side.zig");
 const expectError = @import("test_expect.zig").expectError;
 
 const ModelRegistry = model_registry_mod.ModelRegistry;
@@ -53,6 +53,27 @@ pub fn liveSchedulerLaunch(out: *runtime_state.LiveSchedulerLaunch) callconv(.c)
     const sch = global_scheduler orelse return false;
     out.* = .{ .mtp = sch.mtp, .kv_quant = sch.kv_quant, .io = sch.io };
     return true;
+}
+
+pub fn otherReadyArenaHoldsShared(cfg_ptr: *const anyopaque) callconv(.c) bool {
+    const config: *const model_mod.ModelConfig = @ptrCast(@alignCast(cfg_ptr));
+    if (global_registry) |reg| {
+        if (reg.mutex.tryLock()) {
+            defer reg.mutex.unlock(reg.io);
+            var it = reg.entries.valueIterator();
+            while (it.next()) |ep| {
+                const e = ep.*;
+                if (e.state != .ready) continue;
+                const ec = e.config orelse continue;
+                if (ec == config) continue;
+                if (config.static_ledger != null and ec.static_ledger == config.static_ledger) continue;
+                if (ec.static_ledger != null or cooler_side.onEngine(ec)) return true;
+            }
+        } else {
+            return true;
+        }
+    }
+    return false;
 }
 
 /// Contended cross-connection completion ID counter isolated from read-mostly server globals.

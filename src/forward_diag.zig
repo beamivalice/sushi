@@ -280,7 +280,7 @@ test "moe dump waits for a real forward before writing tensors" {
     shared().moe_dump_warmup_depth += 1;
     forward(config, s, a);
     shared().moe_dump_warmup_depth -= 1;
-    try t.expectError(error.FileNotFound, tmp.dir.openFile(t.io, "L01_x_1_2_2.f32", .{}));
+    try expectError(error.FileNotFound, tmp.dir.openFile(t.io, "L01_x_1_2_2.f32", .{}));
     try t.expect(!moe_dump_done);
     forward(config, s, a);
     for ([_][]const u8{ "L01_x_1_2_2.f32", "L02_x_1_2_2.f32" }) |name| {

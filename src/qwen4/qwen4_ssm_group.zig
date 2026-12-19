@@ -1371,7 +1371,7 @@ test "persistent group: drop failure exports survivor rows" {
     var failing = std.testing.FailingAllocator.init(alloc, .{ .fail_index = 2 });
     const drop_alloc = qwen4_state.of(&xfm).ssm_group.allocator;
     qwen4_state.of(&xfm).ssm_group.allocator = failing.allocator();
-    try std.testing.expectError(error.OutOfMemory, ssmGroupDrop(&xfm, slots[0].entries));
+    try expectError(error.OutOfMemory, ssmGroupDrop(&xfm, slots[0].entries));
     qwen4_state.of(&xfm).ssm_group.allocator = drop_alloc;
     try std.testing.expect(!qwen4_state.of(&xfm).ssm_group.live);
     try std.testing.expectEqual(@as(f32, 0.0), try attn256MaxDiff(slots[1].entries[0].conv_state, want, s));

@@ -62,11 +62,13 @@ pub const ROTATE_A16_SOURCE: [:0]const u8 =
     \\const ushort l = ushort(thread_index_in_simdgroup);
     \\const int64_t off = int64_t(row) * K + col;
     \\const vec<T, 4> raw = *(const device vec<T, 4>*)(x + off);
-    \\float4 v = float4(
-    \\    float(raw[0]) * sm64_sign_f32(uint(col + 0)),
-    \\    float(raw[1]) * sm64_sign_f32(uint(col + 1)),
-    \\    float(raw[2]) * sm64_sign_f32(uint(col + 2)),
-    \\    float(raw[3]) * sm64_sign_f32(uint(col + 3)));
+    \\float4 v = float4(raw);
+    \\if (col < 8192) {
+    \\  const uint bits = fast8_signs[col >> 5] >> (col & 31);
+    \\  v = as_type<float4>(as_type<uint4>(v) ^ ((uint4(bits) << uint4(31, 30, 29, 28)) & 0x80000000u));
+    \\} else {
+    \\  for (int i = 0; i < 4; ++i) v[i] *= sm64_sign_f32(uint(col + i));
+    \\}
     \\v = fwht128_f32(v, l);
     \\*(device vec<T, 4>*)(y + off) = vec<T, 4>(
     \\    static_cast<T>(v.x),
@@ -266,28 +268,7 @@ pub const SWIGLU_QUANT_A8_SOURCE: [:0]const u8 =
     \\}
 ;
 
-/// Wide W8A16 GEMV (`M = 1..4`, 4 SGs/TG, `NR in {1, 2, 4}` rows/SG, 0 B TG, 0 barriers).
-/// Supports native `OT` (`T` or `float`) for zero-`astype` `applyF32Out`, `G in {64, 128}` FC,
-/// `GROUPED` FC for single-dispatch 3D grouped projections (`[groups, M, K] x [groups, N_g, K]`),
-/// and `NR` FC for multi-row coalesced `half4`/`half2` scales + `x` reuse (requires `N % NR == 0`).
-const GEMV_FOUR: [:0]const u8 =
-    \\const int M = GROUPED ? x_shape[1] : x_shape[0];
-    \\const int K = GROUPED ? x_shape[2] : x_shape[1];
-    \\const int N = GROUPED ? w_shape[1] : w_shape[0];
-    \\const uint sg = simdgroup_index_in_threadgroup;
-    \\const uint l = thread_index_in_simdgroup;
-    \\const int n_base = (int(threadgroup_position_in_grid.x) * 4 + int(sg)) * NR;
-    \\if (n_base >= N) return;
-    \\const int row_base = int(threadgroup_position_in_grid.y) * BM_V;
-    \\if (row_base >= M) return;
-    \\const int g_idx = GROUPED ? int(threadgroup_position_in_grid.z) : 0;
-    \\const int g_shift = (G == 64) ? 6 : 7;
-    \\const device T* x_g = GROUPED ? (x + int64_t(g_idx) * M * K) : x;
-    \\const device int8_t* w_base = w + (GROUPED ? (int64_t(g_idx) * N + n_base) : int64_t(n_base)) * K;
-    \\const device half* sc_g = GROUPED ? (sc + int64_t(g_idx) * (K >> g_shift) * N) : sc;
-    \\device OT* y_g = GROUPED ? (y + int64_t(g_idx) * M * N) : y;
-    \\
-    \\if (BM_V == 1 && NR == 4) {
+const four_dot =
     \\  float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
     \\  const device T* xr = x_g + int64_t(row_base) * K;
     \\  const device int8_t* w0 = w_base;
@@ -380,6 +361,96 @@ const GEMV_FOUR: [:0]const u8 =
     \\  const float y1 = simd_sum(acc1);
     \\  const float y2 = simd_sum(acc2);
     \\  const float y3 = simd_sum(acc3);
+;
+
+// Map IEEE bits to ascending unsigned keys, folding signed zero and NaNs
+// before comparison so fast-math cannot discard the NaN check.
+pub const greedy_tile =
+    \\threadgroup uint2 local[4];
+    \\if (thread_index_in_simdgroup == 0) {
+    \\  uint2 best = uint2(0u, UINT_MAX);
+    \\  for (uint i = 0; i < NR; ++i) {
+    \\    uint b = as_type<uint>(scores[i]);
+    \\    uint mag = b & 0x7fffffffu;
+    \\    if (mag > 0x7f800000u || (suppress_shape[0] > 1 && suppress[first + i])) b = 0xff800000u;
+    \\    else if (!mag) b = 0;
+    \\    uint key = b ^ ((b >> 31) ? UINT_MAX : 0x80000000u);
+    \\    if (key > best.x) best = uint2(key, first + i);
+    \\  }
+    \\  local[sg] = best;
+    \\}
+    \\threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\if (thread_index_in_threadgroup == 0) {
+    \\  uint2 winner = local[0];
+    \\  for (uint i = 1; i < 4; ++i)
+    \\    if (local[i].x > winner.x) winner = local[i];
+    \\  ((device uint2*)pairs)[row_base * (N / (4 * NR)) + threadgroup_position_in_grid.x] = winner;
+    \\}
+;
+
+pub const greedy_pick =
+    \\const uint count = pairs_shape[1];
+    \\const uint row = threadgroup_position_in_grid.y;
+    \\const uint lane = thread_index_in_simdgroup;
+    \\const uint sg = simdgroup_index_in_threadgroup;
+    \\const device uint2* src = (const device uint2*)pairs + row * count;
+    \\uint2 best = uint2(0u, UINT_MAX);
+    \\for (uint i = thread_index_in_threadgroup; i < count; i += 256) {
+    \\  uint2 p = src[i];
+    \\  if (p.x > best.x) best = p;
+    \\}
+    \\threadgroup uint2 partial[8];
+    \\uint high = simd_max(best.x);
+    \\uint id = simd_min(best.x == high ? best.y : UINT_MAX);
+    \\if (!lane) partial[sg] = uint2(high, id);
+    \\threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\if (!sg) {
+    \\  best = lane < 8 ? partial[lane] : uint2(0u, UINT_MAX);
+    \\  high = simd_max(best.x);
+    \\  id = simd_min(best.x == high ? best.y : UINT_MAX);
+    \\  if (!lane) ids[row] = id;
+    \\}
+;
+
+pub const greedy_source =
+    \\using T = bfloat;
+    \\constexpr uint NR = 4;
+    \\const int K = x_shape[1], N = w_shape[0];
+    \\const int g_shift = sc_shape[0] * 64 == K ? 6 : 7;
+    \\const uint sg = simdgroup_index_in_threadgroup, l = thread_index_in_simdgroup;
+    \\const int n_base = (threadgroup_position_in_grid.x * 4 + sg) * NR;
+    \\const int row_base = threadgroup_position_in_grid.y;
+    \\const device T* x_g = x;
+    \\const device int8_t* w_base = w + int64_t(n_base) * K;
+    \\const device half* sc_g = sc;
+++ "\n" ++ four_dot ++ "\n" ++
+    \\const float4 scores = float4(y0, y1, y2, y3);
+    \\const uint first = n_base;
+++ "\n" ++ greedy_tile;
+
+/// Wide W8A16 GEMV (`M = 1..4`, 4 SGs/TG, `NR in {1, 2, 4}` rows/SG, 0 B TG, 0 barriers).
+/// Supports native `OT` (`T` or `float`) for zero-`astype` `applyF32Out`, `G in {64, 128}` FC,
+/// `GROUPED` FC for single-dispatch 3D grouped projections (`[groups, M, K] x [groups, N_g, K]`),
+/// and `NR` FC for multi-row coalesced `half4`/`half2` scales + `x` reuse (requires `N % NR == 0`).
+const GEMV_FOUR: [:0]const u8 =
+    \\const int M = GROUPED ? x_shape[1] : x_shape[0];
+    \\const int K = GROUPED ? x_shape[2] : x_shape[1];
+    \\const int N = GROUPED ? w_shape[1] : w_shape[0];
+    \\const uint sg = simdgroup_index_in_threadgroup;
+    \\const uint l = thread_index_in_simdgroup;
+    \\const int n_base = (int(threadgroup_position_in_grid.x) * 4 + int(sg)) * NR;
+    \\if (n_base >= N) return;
+    \\const int row_base = int(threadgroup_position_in_grid.y) * BM_V;
+    \\if (row_base >= M) return;
+    \\const int g_idx = GROUPED ? int(threadgroup_position_in_grid.z) : 0;
+    \\const int g_shift = (G == 64) ? 6 : 7;
+    \\const device T* x_g = GROUPED ? (x + int64_t(g_idx) * M * K) : x;
+    \\const device int8_t* w_base = w + (GROUPED ? (int64_t(g_idx) * N + n_base) : int64_t(n_base)) * K;
+    \\const device half* sc_g = GROUPED ? (sc + int64_t(g_idx) * (K >> g_shift) * N) : sc;
+    \\device OT* y_g = GROUPED ? (y + int64_t(g_idx) * M * N) : y;
+    \\
+    \\if (BM_V == 1 && NR == 4) {
+++ "\n" ++ four_dot ++ "\n" ++
     \\  if (l == 0u) {
     \\    device OT* yd = y_g + int64_t(row_base) * N + n_base;
 ;
@@ -1170,6 +1241,174 @@ pub const SPLITK_REDUCE_SOURCE: [:0]const u8 =
     \\}
 ;
 
+/// M1-safe non-NAX tiled `simdgroup_half8x8 -> simdgroup_float8x8` W8A16 prefill kernel
+/// (`BM=64, BN=64, BK=32`, 256 threads / 8 SGs arranged 4x2, `10,368 B` TG, `G=128`).
+pub const SMAT_W8A16_SOURCE: [:0]const u8 =
+    \\using Y = metal::remove_addrspace_t<metal::remove_reference_t<decltype(y[0])>>;
+    \\const int M = x_shape[0];
+    \\const int K = x_shape[1];
+    \\const int N = w_shape[0];
+    \\const int G = K >> 7;
+    \\constexpr int BM = 64;
+    \\constexpr int BN = 64;
+    \\constexpr int BK = 32;
+    \\constexpr int X_STRIDE = 40;
+    \\constexpr int W_STRIDE = 40;
+    \\const uint tid = thread_index_in_threadgroup;
+    \\const uint sg = simdgroup_index_in_threadgroup;
+    \\const uint lane = thread_index_in_simdgroup;
+    \\const uint sg_m = sg >> 1u;
+    \\const uint sg_n = sg & 1u;
+    \\const int tg_m = int(threadgroup_position_in_grid.y) * BM;
+    \\const int tg_n = int(threadgroup_position_in_grid.x) * BN;
+    \\if (tg_m >= M || tg_n >= N) return;
+    \\
+    \\threadgroup union {
+    \\  struct {
+    \\    half X[BM][X_STRIDE];
+    \\    half W[BN][W_STRIDE];
+    \\  } s;
+    \\  float out[8][8][36];
+    \\} tg;
+    \\threadgroup half sc_tg[BN];
+    \\
+    \\// Apple Metal simdgroup_matrix<float, 8, 8> lane -> (row, col) mapping.
+    \\const uint row_i = ((lane >> 2u) & 4u) + ((lane >> 1u) & 3u);
+    \\const uint col_j = ((lane >> 1u) & 4u) + 2u * (lane & 1u);
+    \\
+    \\float2 acc[2][4];
+    \\#pragma clang loop unroll(full)
+    \\for (short im = 0; im < 2; im++) {
+    \\  #pragma clang loop unroll(full)
+    \\  for (short in = 0; in < 4; in++) {
+    \\    acc[im][in] = float2(0.0f);
+    \\  }
+    \\}
+    \\
+    \\const uint x_r = tid >> 2u;
+    \\const uint x_c = (tid & 3u) * 8u;
+    \\const int gm = tg_m + int(x_r);
+    \\const bool valid_m = gm < M;
+    \\
+    \\const uint w_r = tid >> 1u;
+    \\const uint w_sub = tid & 1u;
+    \\const int wn = tg_n + int(w_r);
+    \\const bool valid_n = (tid < 128u) && (wn < N);
+    \\
+    \\for (int g = 0; g < G; g++) {
+    \\  if (tid < 64u) {
+    \\    const int sn = tg_n + int(tid);
+    \\    sc_tg[tid] = (sn < N) ? sc[int64_t(g) * N + sn] : 0.0h;
+    \\  }
+    \\
+    \\  simdgroup_float8x8 gacc[2][4];
+    \\  #pragma clang loop unroll(full)
+    \\  for (short im = 0; im < 2; im++) {
+    \\    #pragma clang loop unroll(full)
+    \\    for (short in = 0; in < 4; in++) {
+    \\      gacc[im][in] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    \\    }
+    \\  }
+    \\
+    \\  #pragma clang loop unroll(disable)
+    \\  for (int sub = 0; sub < 4; sub++) {
+    \\    const int k_base = g * 128 + sub * BK;
+    \\
+    \\    // Cooperative load of X[64][32] across all 256 threads (8 elements per thread).
+    \\    threadgroup half4* x_dst = (threadgroup half4*)(&tg.s.X[x_r][x_c]);
+    \\    if (valid_m) {
+    \\      const device T* xp = x + int64_t(gm) * K + k_base + int(x_c);
+    \\      if constexpr (sizeof(T) == 2) {
+    \\        const uint4 pair = *(const device uint4*)xp;
+    \\        const vec<T, 4> a0 = as_type<vec<T, 4>>(pair.xy);
+    \\        const vec<T, 4> a1 = as_type<vec<T, 4>>(pair.zw);
+    \\        x_dst[0] = half4(clamp(float4(float(a0[0]), float(a0[1]), float(a0[2]), float(a0[3])), float4(-65504.0f), float4(65504.0f)));
+    \\        x_dst[1] = half4(clamp(float4(float(a1[0]), float(a1[1]), float(a1[2]), float(a1[3])), float4(-65504.0f), float4(65504.0f)));
+    \\      } else {
+    \\        const float4 a0 = ((const device float4*)xp)[0];
+    \\        const float4 a1 = ((const device float4*)xp)[1];
+    \\        x_dst[0] = half4(clamp(a0, float4(-65504.0f), float4(65504.0f)));
+    \\        x_dst[1] = half4(clamp(a1, float4(-65504.0f), float4(65504.0f)));
+    \\      }
+    \\    } else {
+    \\      x_dst[0] = half4(0.0h);
+    \\      x_dst[1] = half4(0.0h);
+    \\    }
+    \\
+    \\    // Cooperative load of W[64][32] across 128 threads (16 int8 weights per thread via one uint4 load).
+    \\    if (tid < 128u) {
+    \\      threadgroup half4* w_dst = (threadgroup half4*)(&tg.s.W[w_r][w_sub * 16u]);
+    \\      if (valid_n) {
+    \\        const uint4 z = *(const device uint4*)(w + int64_t(wn) * K + k_base + int(w_sub * 16u));
+    \\        w_dst[0] = half4(as_type<char4>(z.x));
+    \\        w_dst[1] = half4(as_type<char4>(z.y));
+    \\        w_dst[2] = half4(as_type<char4>(z.z));
+    \\        w_dst[3] = half4(as_type<char4>(z.w));
+    \\      } else {
+    \\        w_dst[0] = half4(0.0h);
+    \\        w_dst[1] = half4(0.0h);
+    \\        w_dst[2] = half4(0.0h);
+    \\        w_dst[3] = half4(0.0h);
+    \\      }
+    \\    }
+    \\
+    \\    threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\
+    \\    #pragma clang loop unroll(full)
+    \\    for (int kk = 0; kk < BK; kk += 8) {
+    \\      simdgroup_half8x8 a0, a1;
+    \\      simdgroup_load(a0, &tg.s.X[sg_m * 16u][kk], X_STRIDE);
+    \\      simdgroup_load(a1, &tg.s.X[sg_m * 16u + 8u][kk], X_STRIDE);
+    \\      #pragma clang loop unroll(full)
+    \\      for (short in = 0; in < 4; in++) {
+    \\        simdgroup_half8x8 b;
+    \\        simdgroup_load(b, &tg.s.W[sg_n * 32u + uint(in) * 8u][kk], W_STRIDE, ulong2(0, 0), true);
+    \\        simdgroup_multiply_accumulate(gacc[0][in], a0, b, gacc[0][in]);
+    \\        simdgroup_multiply_accumulate(gacc[1][in], a1, b, gacc[1][in]);
+    \\      }
+    \\    }
+    \\
+    \\    threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\  }
+    \\
+    \\  // Fold per-group FP16 weight scales in FP32 with zero underflow.
+    \\  #pragma clang loop unroll(full)
+    \\  for (short in = 0; in < 4; in++) {
+    \\    const uint c = sg_n * 32u + uint(in) * 8u + col_j;
+    \\    const float2 sv = float2(float(sc_tg[c]), float(sc_tg[c + 1u]));
+    \\    acc[0][in] = fma(float2(gacc[0][in].thread_elements()[0], gacc[0][in].thread_elements()[1]), sv, acc[0][in]);
+    \\    acc[1][in] = fma(float2(gacc[1][in].thread_elements()[0], gacc[1][in].thread_elements()[1]), sv, acc[1][in]);
+    \\  }
+    \\  if (g + 1 < G) {
+    \\    threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\  }
+    \\}
+    \\
+    \\// Epilogue: reuse tg.out[sg] for coalesced global stores.
+    \\#pragma clang loop unroll(full)
+    \\for (short im = 0; im < 2; im++) {
+    \\  #pragma clang loop unroll(full)
+    \\  for (short in = 0; in < 4; in++) {
+    \\    const uint c0 = uint(in) * 8u + col_j;
+    \\    tg.out[sg][row_i][c0] = acc[im][in].x;
+    \\    tg.out[sg][row_i][c0 + 1u] = acc[im][in].y;
+    \\  }
+    \\  simdgroup_barrier(mem_flags::mem_threadgroup);
+    \\  const int col = tg_n + int(sg_n) * 32 + int(lane);
+    \\  if (col < N) {
+    \\    const int row0 = tg_m + int(sg_m) * 16 + int(im) * 8;
+    \\    #pragma clang loop unroll(full)
+    \\    for (int r = 0; r < 8; r++) {
+    \\      const int row = row0 + r;
+    \\      if (row < M) {
+    \\        y[int64_t(row) * N + col] = static_cast<Y>(tg.out[sg][r][lane]);
+    \\      }
+    \\    }
+    \\  }
+    \\  if (im == 0) simdgroup_barrier(mem_flags::mem_threadgroup);
+    \\}
+;
+
 const fast8_floats = [_]custom.Dtype{ .bfloat16, .float16, .float32 };
 const fast8_i32_u32 = [_]custom.Dtype{ .int32, .uint32 };
 
@@ -1185,6 +1424,23 @@ fn gemvRopeFilter(vals: []const custom.CtVal) bool {
 }
 
 pub const metallib_specs_array = [_]custom.KernelSpec{
+    .{
+        .name = "sushi_fast8_greedy",
+        .source = if (custom.is_codegen) greedy_source else "",
+        .inputs = &.{
+            .{ .name = "x", .ty = .{ .fixed = .bfloat16 } },
+            .{ .name = "w", .ty = .{ .fixed = .int8 } },
+            .{ .name = "sc", .ty = .{ .fixed = .float16 } },
+            .{ .name = "suppress", .ty = .{ .fixed = .bool_ } },
+        },
+        .outputs = &.{.{ .name = "pairs", .ty = .{ .fixed = .uint32 } }},
+    },
+    .{
+        .name = "sushi_dense_pick",
+        .source = if (custom.is_codegen) greedy_pick else "",
+        .inputs = &.{.{ .name = "pairs", .ty = .{ .fixed = .uint32 } }},
+        .outputs = &.{.{ .name = "ids", .ty = .{ .fixed = .uint32 } }},
+    },
     .{
         .name = "sushi_fast8_rotate_a16",
         .header = if (custom.is_codegen) HAD128_HEADER else "",
@@ -1284,6 +1540,21 @@ pub const metallib_specs_array = [_]custom.KernelSpec{
             .{ .name = "RD", .kind = .fc_int },
         },
         .filter = gemvRopeFilter,
+    },
+    .{
+        .name = "sushi_fast8_smat_w8a16",
+        .source = if (custom.is_codegen) SMAT_W8A16_SOURCE else "",
+        .inputs = &.{
+            .{ .name = "x", .ty = .{ .param = "T" } },
+            .{ .name = "w", .ty = .{ .fixed = .int8 } },
+            .{ .name = "sc", .ty = .{ .fixed = .float16 } },
+        },
+        .outputs = &.{.{ .name = "y", .ty = .{ .param = "Y" } }},
+        .params = &.{
+            .{ .name = "T", .kind = .ct_dtype, .dtypes = &fast8_floats },
+            .{ .name = "Y", .kind = .io_dtype, .dtypes = &fast8_floats },
+        },
+        .filter = gemvOutFilter,
     },
     .{
         .name = "sushi_fast8_w8a8_fallback",
@@ -1443,3 +1714,4 @@ pub const metallib_specs_array = [_]custom.KernelSpec{
 };
 
 pub const metallib_specs: []const custom.KernelSpec = &metallib_specs_array;
+

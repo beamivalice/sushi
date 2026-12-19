@@ -26,7 +26,6 @@ const settings_resolve = @import("../settings_resolve.zig");
 const sched_types = @import("sched_types.zig");
 const sched_policy = @import("../sched_policy.zig");
 const loop_spec = @import("../loop_spec.zig");
-const expectError = @import("../test_expect.zig").expectError;
 
 pub const LaunchFlagUse = config_types.LaunchFlagUse;
 

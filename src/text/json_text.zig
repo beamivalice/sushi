@@ -5,8 +5,6 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const utf8_seq = @import("utf8_seq.zig");
-const reply_tags = @import("../reply_tags.zig");
-const expectError = @import("../test_expect.zig").expectError;
 const reply_lead = @import("tag_lead.zig");
 
 /// `{f}` writes `s` quoted and escaped; invalid UTF-8 sequences become U+FFFD and
@@ -1024,16 +1022,21 @@ test "JsonWriter: non-finite floats emit RFC 8259 null, depth overflow/underflow
 
     // 2) Depth overflow (> 63 nested containers) and underflow (endObject/endArray at root) return WriteFailed cleanly.
     {
+        const expectErr = struct {
+            fn check(want: anyerror, res: anytype) !void {
+                if (res) |_| return error.TestUnexpectedResult else |err| try testing.expectEqual(want, err);
+            }
+        }.check;
         var buf: [256]u8 = undefined;
         var w: std.Io.Writer = .fixed(&buf);
         var jw = JsonWriter.init(&w);
-        try expectError(error.WriteFailed, jw.endObject());
-        try expectError(error.WriteFailed, jw.endArray());
+        try expectErr(error.WriteFailed, jw.endObject());
+        try expectErr(error.WriteFailed, jw.endArray());
         for (0..JsonWriter.max_depth) |_| try jw.beginArray();
-        try expectError(error.WriteFailed, jw.beginArray());
-        try expectError(error.WriteFailed, jw.beginObject());
+        try expectErr(error.WriteFailed, jw.beginArray());
+        try expectErr(error.WriteFailed, jw.beginObject());
         for (0..JsonWriter.max_depth) |_| try jw.endArray();
-        try expectError(error.WriteFailed, jw.endArray());
+        try expectErr(error.WriteFailed, jw.endArray());
     }
 
     // 3) writeAllocating maps Allocating drain OOM (`error.WriteFailed`) strictly to `error.OutOfMemory` with zero leaks.
@@ -1048,6 +1051,6 @@ test "JsonWriter: non-finite floats emit RFC 8259 null, depth overflow/underflow
                 try jw.endObject();
             }
         }.build);
-        try expectError(error.OutOfMemory, res);
+        if (res) |_| return error.TestUnexpectedResult else |err| try testing.expectEqual(error.OutOfMemory, err);
     }
 }

@@ -22,9 +22,10 @@ test "mistral5 packed prefill caps each joined span at the chunk and group limit
     xfm.arch = .mistral5;
     xfm.arch_state = .{};
     xfm.config = .{ .model_type = "mistral5", .static_prefill_chunk = 512 };
+    const mistral5_state = @import("mistral5_state.zig");
     var m: model.Model = undefined;
     m.stream = null;
-    xfm.arch_state.mistral5.model = &m;
+    mistral5_state.of(&xfm).model = &m;
     try std.testing.expectEqual(64, native.packedMaxTokens(&xfm));
     xfm.config.static_prefill_chunk = 12;
     try std.testing.expectEqual(12, native.packedMaxTokens(&xfm));
@@ -34,32 +35,33 @@ test "mistral5 packed prefill caps each joined span at the chunk and group limit
     var slot = Slot.initForTest(std.testing.io, std.testing.allocator, &loaded);
     var prompt: [13]u32 = @splat(1);
     slot.full_prompt = &prompt;
-    slot.request = sched.NativeRequest.of(.mistral5, .{});
-    try std.testing.expect(!native.packedPrefillEligible(&slot));
+    slot.request = try sched.NativeRequest.create(.mistral5, std.testing.allocator, model.Request{});
+    defer if (slot.request) |*r| r.deinit();
+    try std.testing.expect(!native.packedPrefillEligible(&sched.slotViewConst(&slot)));
     slot.full_prompt = prompt[0..12];
-    try std.testing.expect(native.packedPrefillEligible(&slot));
+    try std.testing.expect(native.packedPrefillEligible(&sched.slotViewConst(&slot)));
     slot.cached_tokens = 1;
-    try std.testing.expect(!native.packedPrefillEligible(&slot));
+    try std.testing.expect(!native.packedPrefillEligible(&sched.slotViewConst(&slot)));
     slot.cached_tokens = 0;
     slot.media_start = 0;
-    try std.testing.expect(!native.packedPrefillEligible(&slot));
+    try std.testing.expect(!native.packedPrefillEligible(&sched.slotViewConst(&slot)));
     slot.media_start = null;
     slot.vision_embeddings = @import("../tensor/api.zig").none;
-    try std.testing.expect(!native.packedPrefillEligible(&slot));
+    try std.testing.expect(!native.packedPrefillEligible(&sched.slotViewConst(&slot)));
     slot.vision_embeddings = null;
     var driver: @TypeOf(slot.prefillDriver().?.*) = undefined;
     driver.lookup = .{ .target = null, .rec = .none };
     driver.job = null;
     driver.hot_matched = 0;
     slot.setPrefillDriver(&driver);
-    try std.testing.expect(!native.packedPrefillEligible(&slot));
+    try std.testing.expect(!native.packedPrefillEligible(&sched.slotViewConst(&slot)));
     driver.lookup = null;
-    try std.testing.expect(native.packedPrefillEligible(&slot));
+    try std.testing.expect(native.packedPrefillEligible(&sched.slotViewConst(&slot)));
     xfm.config.pinned_prefill_chunk = 10;
-    try std.testing.expect(!native.packedPrefillEligible(&slot));
+    try std.testing.expect(!native.packedPrefillEligible(&sched.slotViewConst(&slot)));
     xfm.config.pinned_prefill_chunk = 0;
     xfm.config.interleave_prefill_chunk = 8;
-    try std.testing.expect(!native.packedPrefillEligible(&slot));
+    try std.testing.expect(!native.packedPrefillEligible(&sched.slotViewConst(&slot)));
 }
 
 test "mistral5 packed prefill keeps unequal spans independent and rejects overflow before forwarding" {
@@ -80,15 +82,19 @@ test "mistral5 packed prefill keeps unequal spans independent and rejects overfl
 
 test "mistral5 packed prefill honors streamed expert capacity and cache-dependent routing" {
     var xfm: Trunk = undefined;
+    xfm.arch = .mistral5;
     xfm.arch_state = .{};
-    const c = try @import("mistral5_config.zig").Config.parseParamsJson(std.testing.allocator, @import("mistral5_fixtures.zig").flash_config);
-    xfm.config = .{ .model_type = "mistral_large5", .mistral5 = c, .expert_streaming = true, .expert_cache_slots = 128 };
-    defer xfm.config.mistral5.?.deinit(std.testing.allocator);
+    const M5Config = @import("mistral5_config.zig").Config;
+    const mistral5_state = @import("mistral5_state.zig");
+    const c = try M5Config.parseParamsJson(std.testing.allocator, @import("mistral5_fixtures.zig").flash_config);
+    xfm.config = .{ .model_type = "mistral_large5", .expert_streaming = true, .expert_cache_slots = 128 };
+    M5Config.set(&xfm.config, c);
+    defer if (M5Config.ofMut(&xfm.config)) |mc| mc.deinit(std.testing.allocator);
     var m: model.Model = undefined;
     var stream: @import("mistral5_stream.zig").StreamEngine = undefined;
     stream.cache_bias = 0;
     m.stream = &stream;
-    xfm.arch_state.mistral5.model = &m;
+    mistral5_state.of(&xfm).model = &m;
     try std.testing.expect(native.packedMaxTokens(&xfm) >= 2);
     try std.testing.expectEqual(native.coolerRows(&xfm.config).rows, native.packedMaxTokens(&xfm));
     stream.cache_bias = 0.1;

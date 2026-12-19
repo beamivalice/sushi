@@ -91,16 +91,15 @@ pub fn packedMaxTokens(xfm: *const Trunk) usize {
     return limit;
 }
 
-pub fn packedPrefillEligible(slot: *const Slot) bool {
-    const xfm = @import("../arch/handle.zig").trunk(slot.model.handle orelse return false);
+pub fn packedPrefillEligible(slot: *const SlotConst) bool {
+    const xfm = slot.model.trunk orelse return false;
     if (slot.full_prompt.len == 0 or slot.full_prompt.len > packedMaxTokens(xfm)) return false;
     if (slot.cancelled.load(.acquire) or slot.cached_tokens != 0 or slot.cache.step != 0) return false;
-    if (slot.vision_embeddings != null or slot.deferred_media != null or slot.media_start != null or
-        slot.media_chain.len != 0 or slot.mrope.pos != null or slot.top_logprobs != null or slot.dflash != null) return false;
-    if (slot.enable_mtp) if (slot.mtp) |head| if (!head.usesDrafterRounds()) return false;
-    if (slot.prefillDriver()) |sp| if (sp.lookup != null or sp.job != null or sp.hot_matched != 0) return false;
-    const req = &(slot.request orelse return false);
-    return req.member == .mistral5 and req.member.mistral5.verify == null;
+    if (slot.has_vision_embeddings or slot.has_deferred_media or slot.media_start != null or
+        slot.media_chain.len != 0 or slot.mrope_pos != null or slot.top_logprobs != null) return false;
+    if (slot.prefill_driver_started or slot.prefill_hot_matched) return false;
+    const req = if (slot.request.*) |*r| r.asConst(.mistral5, model.Request) orelse return false else return false;
+    return req.verify == null;
 }
 
 // A packed span is shorter than the prime window. Pair its first token only with
@@ -171,7 +170,7 @@ pub fn forwardPrefillRows(xfm: *Trunk, tokens: []const mlx.mlx_array, ctxs: []co
         const len: usize = @intCast(shape[1]);
         if (ctx.vision_embeddings != null or ctx.skip_lm_head != ctxs[0].skip_lm_head or
             row.n_spans >= row.spans.len) return error.PackedPrefillUnsupported;
-        const r = ctx.arch_ctx.mistral5.request orelse return error.Mistral5NoRequest;
+        const r = @import("mistral5_state.zig").ctxOf(ctx).request orelse return error.Mistral5NoRequest;
         for (rows[0..i], ctxs[0..i]) |prev_row, prev_ctx| if (prev_row == row or prev_ctx.cache == ctx.cache) return error.InvalidMistral5Input;
         if (r.verify != null or r.mtp_enabled != m.mtp_enabled or
             (ctx.cache.step != 0 and r.cache.pos != ctx.cache.step)) return error.Mistral5CachePositionMismatch;
@@ -667,9 +666,9 @@ pub fn facts(_: *const Config) sched.Facts {
 }
 
 pub fn prepareCommit(slot: *Slot) !void {
-    const h = slot.model.handle orelse return;
-    const m = model.of(@import("../arch/handle.zig").trunk(h)) catch return;
-    const r = if (slot.request) |*req| req.as(.mistral5) orelse &m.own else &m.own;
+    const xfm = slot.model.trunk orelse return;
+    const m = model.of(xfm) catch return;
+    const r = if (slot.request.*) |*req| req.as(.mistral5, model.Request) orelse &m.own else &m.own;
     m.last_captured_slot = r.offload_slot;
     m.last_captured_pos = r.cache.pos;
 }
@@ -686,14 +685,14 @@ pub fn restoreTarget(slot: *Slot, xfm: *Trunk) ?sched.RestoreTarget {
 
 pub fn restoreResume(slot: *Slot, xfm: *Trunk) void {
     const m = model.of(xfm) catch return;
-    const r = if (slot.request) |*req| req.as(.mistral5) orelse return else &m.own;
+    const r = if (slot.request.*) |*req| req.as(.mistral5, model.Request) orelse return else &m.own;
     if (m.kv_offload) |rt| r.offload_rt = rt;
     m.last_restoring_req = r;
 }
 
 pub fn restoreEnd(slot: *Slot, xfm: *Trunk) void {
     const m = model.of(xfm) catch return;
-    const r = if (slot.request) |*req| req.as(.mistral5) orelse &m.own else &m.own;
+    const r = if (slot.request.*) |*req| req.as(.mistral5, model.Request) orelse &m.own else &m.own;
     m.last_kvp_restored_entry = r.last_kvp_restored_entry;
     r.last_kvp_restored_entry = 0;
     if (m.last_restoring_req == r) m.last_restoring_req = null;
@@ -829,7 +828,7 @@ test "mistral5 packed dispatch rejects empty input" {
     var xfm: Trunk = undefined;
     xfm.arch_state = .{};
     xfm.config = .{ .model_type = "mistral5" };
-    try expectError(error.PackedPrefillUnsupported, sched.forwardPrefillRows(&xfm, &.{}, &.{}, &.{}));
+    try expectError(error.PackedPrefillUnsupported, @import("../arch/sched.zig").forwardPrefillRows(&xfm, &.{}, &.{}, &.{}));
 }
 
 test "mistral5 joined draft budget stays independent of plain slots" {

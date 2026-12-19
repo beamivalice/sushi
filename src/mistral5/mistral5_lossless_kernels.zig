@@ -835,5 +835,5 @@ test "mistral5 forwardRagged matches CPU across grouped and sorted cutovers" {
 }
 
 test "mistral5 lossless m5_scale guards E8M0 NaN sentinel 0xFF" {
-    try std.testing.expect(std.mem.indexOf(u8, decoder_header, "(v==255u)?NAN:") != null);
+    try std.testing.expect(std.mem.indexOf(u8, @import("msl.zig").lossless.scale_header, "(v==255u)?NAN:") != null);
 }

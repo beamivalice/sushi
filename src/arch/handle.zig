@@ -865,9 +865,8 @@ pub fn routerLogits(t: *Trunk, x: mlx.mlx_array, mw: *const trunk_mod.MoeMlpWeig
 /// Returns null when the arch uses `Trunk.expert_stream`, true when updated, false when rejected (e.g. disk prefix lock).
 pub fn applyCacheBias(t: *Trunk, bias: f32, label: ?[]const u8, auto: bool, has_disk_prefix: bool) ?bool {
     const tag = arch_config.tagOf(&t.config) orelse return null;
-    return switch (tag) {
-        inline else => |g| if (comptime rt(g).apply_cache_bias) |f| f(t, bias, label, auto, has_disk_prefix) else null,
-    };
+    const f = vtable.get(tag).runtime.apply_cache_bias orelse return null;
+    return f(t, bias, label, auto, has_disk_prefix);
 }
 
 pub fn biasRouting(t: *const Trunk, logits: mlx.mlx_array, bias: mlx.mlx_array) !Trunk.MoeRouting {
@@ -1322,10 +1321,10 @@ test "a model type no arch names returns ArchitectureUnsupported when meta.defau
         try std.testing.expectEqual(def, try route("mistral"));
         try std.testing.expectEqual(def, try route(""));
     } else {
-        try std.testing.expectError(error.ArchitectureUnsupported, route("mistral"));
-        try std.testing.expectError(error.ArchitectureUnsupported, route("glm5_next"));
-        try std.testing.expectError(error.ArchitectureUnsupported, route("mimo_v2"));
-        try std.testing.expectError(error.ArchitectureUnsupported, route(""));
+        try expectError(error.ArchitectureUnsupported, route("mistral"));
+        try expectError(error.ArchitectureUnsupported, route("glm5_next"));
+        try expectError(error.ArchitectureUnsupported, route("mimo_v2"));
+        try expectError(error.ArchitectureUnsupported, route(""));
     }
 }
 

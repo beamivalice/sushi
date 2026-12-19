@@ -10,7 +10,6 @@ const vtable = @import("vtable.zig");
 const spec_kind = @import("../spec_kind.zig");
 const spec_types = @import("../spec_types.zig");
 const trunk = @import("../trunk.zig");
-const expectError = @import("../test_expect.zig").expectError;
 const Trunk = trunk.Trunk;
 const KVCache = trunk.KVCache;
 

@@ -35,7 +35,6 @@ const err_name = @import("err_name.zig");
 const generate_mod = @import("generate.zig");
 const log = @import("log.zig");
 const pack_state = @import("pack_state.zig");
-const pack_update = @import("pack_update.zig");
 const runtime_state = @import("runtime_state.zig");
 const residency_policy = @import("billing/residency.zig");
 const fast_model_mod = @import("fast_model.zig");

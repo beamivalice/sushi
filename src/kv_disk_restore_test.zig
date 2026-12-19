@@ -2386,7 +2386,7 @@ test "kv_disk_restore: parallel direct-pread refuses symlinks via O_NOFOLLOW and
         try pdir.symLink(io, "0.pack.real", "0.pack", .{});
 
         const rej_before = kv_disk_restore.shared().parallel_restore_stats.symlink_rejections.load(.monotonic);
-        try testing.expectError(error.SymlinkRejected, kv_disk_restore.openPackNoFollowNoCache(tier.fs.vfs.vdir.handle, 0));
+        try expectError(error.SymlinkRejected, kv_disk_restore.openPackNoFollowNoCache(tier.fs.vfs.vdir.handle, 0));
         try testing.expectEqual(rej_before + 1, kv_disk_restore.shared().parallel_restore_stats.symlink_rejections.load(.monotonic));
 
         var sym_cache = try KVCache.init(testing.allocator, 2);
@@ -2400,7 +2400,7 @@ test "kv_disk_restore: parallel direct-pread refuses symlinks via O_NOFOLLOW and
         try tier.fs.vfs.vdir.rename("packs", tier.fs.vfs.vdir, "packs.real", io);
         try tier.fs.vfs.vdir.symLink(io, "packs.real", "packs", .{ .is_directory = true });
         const rej_dir = kv_disk_restore.shared().parallel_restore_stats.symlink_rejections.load(.monotonic);
-        try testing.expectError(error.SymlinkRejected, kv_disk_restore.openPackNoFollowNoCache(tier.fs.vfs.vdir.handle, 0));
+        try expectError(error.SymlinkRejected, kv_disk_restore.openPackNoFollowNoCache(tier.fs.vfs.vdir.handle, 0));
         try testing.expectEqual(rej_dir + 1, kv_disk_restore.shared().parallel_restore_stats.symlink_rejections.load(.monotonic));
     }
 }

@@ -1254,11 +1254,11 @@ test "the loader refuses a model_type this build does not serve, by name, before
     try test_note.needArchs(&.{ "qwen4", "dsv41" });
     const missing = "/nonexistent/sushi-arch-gate";
     const unserved = ModelConfig{ .model_type = "not_a_served_arch" };
-    try std.testing.expectError(error.ArchitectureUnsupported, loadWeightsForConfig(std.testing.io, std.testing.allocator, missing, &unserved, false));
+    try expectError(error.ArchitectureUnsupported, loadWeightsForConfig(std.testing.io, std.testing.allocator, missing, &unserved, false));
     // Retired archs are also refused cleanly.
     for ([_][]const u8{ "glm5_next", "mimo_v2" }) |retired| {
         const cfg = ModelConfig{ .model_type = retired };
-        try std.testing.expectError(error.ArchitectureUnsupported, loadWeightsForConfig(std.testing.io, std.testing.allocator, missing, &cfg, false));
+        try expectError(error.ArchitectureUnsupported, loadWeightsForConfig(std.testing.io, std.testing.allocator, missing, &cfg, false));
     }
     // The served archs pass the gate and fail on the missing directory instead.
     for ([_][]const u8{ "qwen4_exp", "deepseek_v41" }) |mt| {

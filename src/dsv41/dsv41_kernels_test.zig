@@ -3323,7 +3323,7 @@ test "dsv41 wave2 edge cases: attn_merge D=96 S=20/36, dense_f32x odd N, hc_expa
         }
         const x_bad = try trialValues(&sc, &.{ 1, 10 }, .bfloat16, 219, 1.0);
         const w_bad = try trialValues(&sc, &.{ 4, 10 }, .bfloat16, 220, 1.0);
-        try testing.expectError(error.TensorShape, denseF32x(&sc, x_bad, w_bad));
+        try expectError(error.TensorShape, denseF32x(&sc, x_bad, w_bad));
     }
 
     // 3. hcExpandFused: non-multiple-of-4 D=66 fallback + L=1 D=64 + hcExpandFusedInto on engine stream.

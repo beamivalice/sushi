@@ -214,6 +214,8 @@ pub fn applySeparateBatch(caches: []const *Cache, q: Arr, k: Arr, v: Arr, wo_gat
     return applyBatch(caches, false, q, k, v, wo_gate, decay, beta, p, opts);
 }
 
+const wave = 8;
+
 fn applyBatch(caches: []const *Cache, is_packed: bool, q: Arr, k: Arr, v: Arr, wo_gate: Arr, decay: Arr, beta: Arr, p: Params, opts: Options) !Arr {
     if (caches.len == 0) return error.TensorShape;
     const dims = try validate(caches[0], is_packed, q, k, v, wo_gate, decay, beta, p, opts);

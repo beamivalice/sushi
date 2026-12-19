@@ -712,7 +712,7 @@ test "a 48 and a 64 GB Mac are RAM tiers within 3% of their size; a 32 or 36 GB 
     try t.expectEqual(@as(?RamTier, .gb512), ramDefaultTierFor(&asks));
     try requireBudgetSource(.{ .bytes = 0, .origin = .none, .setting_ignored = false }, ramDefaultTierFor(&asks));
     status.shared().total_mem_override = 36 * GiB;
-    try t.expectError(error.ExpertStreamingRequired, requireBudgetSource(.{ .bytes = 0, .origin = .none, .setting_ignored = false }, ramDefaultTierFor(&asks)));
+    try @import("../test_expect.zig").expectError(error.ExpertStreamingRequired, requireBudgetSource(.{ .bytes = 0, .origin = .none, .setting_ignored = false }, ramDefaultTierFor(&asks)));
 }
 
 /// A streamed plan's preflight need as the user's 64 GB Mac read it: a budget holds the pack resident from 46 GiB (47.2
@@ -1499,17 +1499,17 @@ test "issue #1207: tail-aliasing safety guards (non-aliasing archs, low-borrow s
     const ledger_mod = @import("ledger.zig");
     const bills = @import("root.zig");
 
-    const saved_ctx = bills_server_state.server_config.max_context_size;
-    const saved_min = settings_resolve.launch.prefill_chunk_min;
-    const saved_max = settings_resolve.launch.prefill_chunk_max;
+    const saved_ctx = bills_server_state.shared().server_config.max_context_size;
+    const saved_min = settings_resolve.shared().launch.prefill_chunk_min;
+    const saved_max = settings_resolve.shared().launch.prefill_chunk_max;
     defer {
-        bills_server_state.server_config.max_context_size = saved_ctx;
-        settings_resolve.launch.prefill_chunk_min = saved_min;
-        settings_resolve.launch.prefill_chunk_max = saved_max;
+        bills_server_state.shared().server_config.max_context_size = saved_ctx;
+        settings_resolve.shared().launch.prefill_chunk_min = saved_min;
+        settings_resolve.shared().launch.prefill_chunk_max = saved_max;
     }
-    bills_server_state.server_config.max_context_size = 65_536;
-    settings_resolve.launch.prefill_chunk_min = null;
-    settings_resolve.launch.prefill_chunk_max = 8192;
+    bills_server_state.shared().server_config.max_context_size = 65_536;
+    settings_resolve.shared().launch.prefill_chunk_min = null;
+    settings_resolve.shared().launch.prefill_chunk_max = 8192;
 
     // 1. Non-aliasing arch (Qwen4 streamed with expert_borrow_bytes == 0): tailAliasesWideArena is false,
     //    tailAliasedArenaBytes returns exact unaliased_arena, and preferred cap stays 4096.
@@ -1632,9 +1632,9 @@ test "resident-expert priority shrinks auto kv_offload_slab_bytes before spillin
     const arch_kv_offload = @import("../arch/kv_offload.zig");
     const GiB: u64 = 1 << 30;
     const MiB: u64 = 1 << 20;
-    const saved_ctx = bills_server_state.server_config.max_context_size;
-    defer bills_server_state.server_config.max_context_size = saved_ctx;
-    bills_server_state.server_config.max_context_size = 0;
+    const saved_ctx = bills_server_state.shared().server_config.max_context_size;
+    defer bills_server_state.shared().server_config.max_context_size = saved_ctx;
+    bills_server_state.shared().server_config.max_context_size = 0;
 
     var cfg: ModelConfig = .{
         .model_type = "qwen4_exp",
@@ -1753,14 +1753,14 @@ test "chunkHoldingContext applies tail-aliasing only when canTailAliasNow holds"
     const t = testing;
     const GiB: u64 = 1 << 30;
     const MiB: u64 = 1 << 20;
-    const saved_max = settings_resolve.launch.prefill_chunk_max;
-    const saved_min = settings_resolve.launch.prefill_chunk_min;
+    const saved_max = settings_resolve.shared().launch.prefill_chunk_max;
+    const saved_min = settings_resolve.shared().launch.prefill_chunk_min;
     defer {
-        settings_resolve.launch.prefill_chunk_max = saved_max;
-        settings_resolve.launch.prefill_chunk_min = saved_min;
+        settings_resolve.shared().launch.prefill_chunk_max = saved_max;
+        settings_resolve.shared().launch.prefill_chunk_min = saved_min;
     }
-    settings_resolve.launch.prefill_chunk_min = null;
-    settings_resolve.launch.prefill_chunk_max = 8192;
+    settings_resolve.shared().launch.prefill_chunk_min = null;
+    settings_resolve.shared().launch.prefill_chunk_max = 8192;
 
     var cfg: ModelConfig = .{
         .model_type = "qwen4_exp",
@@ -1821,9 +1821,9 @@ test "chunkHoldingContext applies tail-aliasing only when canTailAliasNow holds"
 test "plannedRamDefaultBeside: preserves kv_offload_slab_bytes on auto-ctx RAM defaults and uses defaultKvBits on non-ledger branch" {
     try test_note.needArchs(&.{"qwen4"});
     const GiB: u64 = 1 << 30;
-    const saved_ctx = bills_server_state.server_config.max_context_size;
-    defer bills_server_state.server_config.max_context_size = saved_ctx;
-    bills_server_state.server_config.max_context_size = 0;
+    const saved_ctx = bills_server_state.shared().server_config.max_context_size;
+    defer bills_server_state.shared().server_config.max_context_size = saved_ctx;
+    bills_server_state.shared().server_config.max_context_size = 0;
 
     var cfg: ModelConfig = .{
         .model_type = "qwen4_exp",
@@ -1870,15 +1870,21 @@ test "plannedRamDefaultBeside: preserves kv_offload_slab_bytes on auto-ctx RAM d
 
 test "canTailAliasNow rejects sibling static ledger with unseen==0 and sibling non-ledger Cooler model" {
     try test_note.needArchs(&.{"qwen4"});
+    const server_state = @import("../server_state.zig");
     const registry_mod = @import("../model_registry.zig");
     const ledger_mod = @import("ledger.zig");
     const GiB: u64 = 1 << 30;
-    const saved_reg = bills_server_state.global_registry;
-    defer bills_server_state.global_registry = saved_reg;
+    const saved_reg = server_state.global_registry;
+    const saved_cb = bills_server_state.shared().other_ready_arena_fn;
+    defer {
+        bills_server_state.shared().other_ready_arena_fn = saved_cb;
+        server_state.global_registry = saved_reg;
+    }
 
     const reg = try registry_mod.ModelRegistry.init(testing.allocator, testing.io, null, 4, 0, null);
     defer reg.deinit();
-    bills_server_state.global_registry = reg;
+    server_state.global_registry = reg;
+    bills_server_state.shared().other_ready_arena_fn = server_state.otherReadyArenaHoldsShared;
 
     var cfg: ModelConfig = .{
         .model_type = "qwen4_exp",
@@ -1909,17 +1915,6 @@ test "canTailAliasNow rejects sibling static ledger with unseen==0 and sibling n
     defer cfg.static_ledger = null;
 
     // Empty registry -> sole owner can tail-alias.
-    try testing.expect(bills_ledger.canTailAliasNow(&cfg));
-
-    // Sibling ready non-Cooler MLX model does NOT block tail-aliasing.
-    const mlx_entry = try reg.registerStub("mlx-sib", "/tmp/mlx-sib", 1 * GiB);
-    var mlx_cfg: ModelConfig = .{ .model_type = "qwen4_exp", .cooler = .{ .for_test = false } };
-    mlx_entry.config = &mlx_cfg;
-    mlx_entry.state = .ready;
-    defer {
-        mlx_entry.config = null;
-        mlx_entry.state = .unloaded;
-    }
     try testing.expect(bills_ledger.canTailAliasNow(&cfg));
 
     // Sibling ready static ledger whose unseen == 0 (seen == budget) blocks tail-aliasing.

@@ -9,6 +9,7 @@
 
 const std = @import("std");
 const shared_cell = @import("shared_cell.zig");
+const expectError = @import("test_expect.zig").expectError;
 
 /// Canonical errors distinguished across Sushi compile-unit boundaries (`cooler`, `exl3`,
 /// arch units, `engine`, `host`). Any error outside this set maps to `error.EngineFailed`
@@ -842,7 +843,7 @@ test "err_name: known names round-trip; unknown names preserve name in thread-lo
     try std.testing.expectEqual(error.MissingVisionWeights, toError("MissingVisionWeights"));
     try std.testing.expectEqual(error.FileNotFound, toError("FileNotFound"));
     try check(null);
-    try std.testing.expectError(error.OutOfMemory, check("OutOfMemory"));
+    try expectError(error.OutOfMemory, check("OutOfMemory"));
 
     const unknown = toError("CustomArchParityDrift");
     try std.testing.expectEqual(error.EngineFailed, unknown);
@@ -860,15 +861,15 @@ test "err_name: toErrorSet and write/checkOut marshal caller-specific error sets
     const ok_fail = write(&out_name, error.AlphaFailure);
     try std.testing.expect(!ok_fail);
     try std.testing.expectEqualStrings("AlphaFailure", out_name);
-    try std.testing.expectError(error.AlphaFailure, checkOut(LocalErr, ok_fail, out_name));
+    try expectError(error.AlphaFailure, checkOut(LocalErr, ok_fail, out_name));
 
     const ok_unmapped = write(&out_name, error.SomeOtherUnitError);
-    try std.testing.expectError(error.EngineFailed, checkOut(LocalErr, ok_unmapped, out_name));
+    try expectError(error.EngineFailed, checkOut(LocalErr, ok_unmapped, out_name));
     try std.testing.expectEqualStrings("SomeOtherUnitError", last());
 
     try checkOut(LocalErr, true, "");
     try checkSet(LocalErr, null);
-    try std.testing.expectError(error.BetaTimeout, checkSet(LocalErr, "BetaTimeout"));
+    try expectError(error.BetaTimeout, checkSet(LocalErr, "BetaTimeout"));
 }
 
 test "err_name: Known includes MlxFailure, HostArrayRefused, and TP/JACCL/RPC errors" {
@@ -910,12 +911,12 @@ test "err_name: write preserves last_tls across re-export and checkOut" {
     try std.testing.expect(!ok);
     try std.testing.expectEqualStrings("CoolerDriverFault", out_name);
 
-    try std.testing.expectError(error.EngineFailed, checkOut(LocalErr, ok, out_name));
+    try expectError(error.EngineFailed, checkOut(LocalErr, ok, out_name));
     try std.testing.expectEqualStrings("CoolerDriverFault", last());
 
     const LocalWithFallback = error{ AlphaFailure, EngineFailed };
     const r = Result(void).fail(upstream);
-    try std.testing.expectError(error.EngineFailed, r.unwrapExact(LocalWithFallback));
+    try expectError(error.EngineFailed, r.unwrapExact(LocalWithFallback));
     try std.testing.expectEqualStrings("CoolerDriverFault", last());
 }
 

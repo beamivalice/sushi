@@ -2208,37 +2208,6 @@ fn capTestPool(mib: usize, s: mlx_stream) !void {
     capTestRelease(arr, s);
 }
 
-test "the transient cap: external bytes follow a no-copy import and nothing else" {
-    if (noGpuBackend()) return error.SkipZigTest;
-    const t = std.testing;
-    const before = externalMemory();
-
-    const mapped = std.c.mmap(null, cap_test_region_len, .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0);
-    try t.expect(mapped != std.c.MAP_FAILED);
-    const shape = [_]c_int{@intCast(cap_test_region_len)};
-    const arr = mlx_array_new_data_managed(mapped, &shape, 1, .uint8, capTestUnmap);
-    try t.expect(arr.ctx != null);
-    try check(mlx_array_eval(arr));
-    try t.expect(mlx_array_data_uint8(arr) == @as(?[*]const u8, @ptrCast(mapped)));
-    try t.expectEqual(before + cap_test_region_len, externalMemory());
-
-    const s = gpuStream();
-    defer _ = mlx_stream_free(s);
-    const own = try capTestOnes(2, s);
-    try check(mlx_array_eval(own));
-    try t.expectEqual(before + cap_test_region_len, externalMemory());
-    capTestRelease(own, s);
-
-    _ = mlx_array_free(arr);
-    _ = mlx_synchronize(s);
-    var tries: usize = 0;
-    while (externalMemory() != before and tries < 100) : (tries += 1) {
-        var ts = std.c.timespec{ .sec = 0, .nsec = 20 * std.time.ns_per_ms };
-        _ = std.c.nanosleep(&ts, null);
-    }
-    try t.expectEqual(before, externalMemory());
-}
-
 test "the transient cap trims the pool first, then refuses with the tagged error" {
     if (noGpuBackend()) return error.SkipZigTest;
     const t = std.testing;

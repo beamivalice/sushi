@@ -1241,7 +1241,7 @@ pub fn commitOwn(
     hc.commit_restored = slot.restored_disk;
     hc.commit_media_chain = slot.media_chain;
     hc.commit_slot = @intFromPtr(slot);
-    const st = hc.commitWithMediaState(&slot.cache, tokens, slot.has_tools, media.key, slot.cache_key, media_start, cps, null, null, prompt_len) catch |err| {
+    const st = hc.commitWithMediaState(slot.cache, tokens, slot.has_tools, media.key, slot.cache_key, media_start, cps, null, null, prompt_len) catch |err| {
         log.warn("[dsv41-prefix] kv-offload disk commit failed: {s}\n", .{mlx.settledErrorName(err)});
         return true;
     };
@@ -1588,7 +1588,7 @@ test "a non-thinking DeepSeek slot under armed LoopCD-Hidden bypasses prefix res
 test "issue 1198: dsv41 commitOwn under ssd_first + kvp_required frees finished turn checkpoints without falling through unbound" {
     const gpa = std.testing.allocator;
     var xfm = testTrunk("deepseek_v41");
-    var lm: model_registry.LoadedModel = undefined;
+    var lm: @import("../model_registry.zig").LoadedModel = undefined;
     var slot = sched.testSlot(&xfm, &lm, .{ .model_type = "deepseek_v41" });
     const m = try gpa.create(dsv41_model.Model);
     defer gpa.destroy(m);

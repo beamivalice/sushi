@@ -17,6 +17,7 @@
 const std = @import("std");
 pub const err_name = @import("err_name.zig");
 const io_util = @import("io_util.zig");
+const expectError = @import("test_expect.zig").expectError;
 
 const Entry = *const fn (args: *const anyopaque, out: *anyopaque, err_ptr: *[*]const u8, err_len: *usize) callconv(.c) bool;
 
@@ -220,10 +221,10 @@ test "unit_call: call and callTyped return EngineFailed with preserved last_tls 
     _ = Exporter;
 
     err_name.clearLast();
-    try std.testing.expectError(error.EngineFailed, callTyped("test_unit_call_repro_runKnown", fn () err_name.Known!void, .{}));
+    try expectError(error.EngineFailed, callTyped("test_unit_call_repro_runKnown", fn () err_name.Known!void, .{}));
     try std.testing.expectEqualStrings("DeepUnmappedArchError", err_name.last());
 
     err_name.clearLast();
-    try std.testing.expectError(error.EngineFailed, call("test_unit_call_repro_", Callee, "runLocal", true, .{}));
+    try expectError(error.EngineFailed, call("test_unit_call_repro_", Callee, "runLocal", true, .{}));
     try std.testing.expectEqualStrings("LocalUnmappedUnitError", err_name.last());
 }

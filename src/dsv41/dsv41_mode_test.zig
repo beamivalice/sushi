@@ -216,7 +216,7 @@ fn checkAdaptiveArena(m: *M) !void {
     const need = try plans.measureModes(m, .{ &visits, false }, Probe.run);
     try std.testing.expectEqual(@as(u8, 7), visits);
     try std.testing.expectEqual(Need{ .scratch = 123, .host = 87 }, need);
-    try std.testing.expectError(error.InjectedProbeFailure, plans.measureModes(m, .{ &visits, true }, Probe.run));
+    try expectError(error.InjectedProbeFailure, plans.measureModes(m, .{ &visits, true }, Probe.run));
     try std.testing.expectEqual(@as(u32, 3), tp.shared().planned_size);
     try std.testing.expectEqual(@as(u32, 512), m.cfg.moe_inter);
     var mounted: plans.Plans = .{ .gpa = std.testing.allocator, .reach = 32 };
@@ -550,12 +550,12 @@ test "mixed joined ablation projects only the selected row and preserves comb tr
     for (try scopes.hostF32(want_out), try scopes.hostF32(out)) |want, got| try std.testing.expectApproxEqAbs(want, got, 1e-5);
     // Defensive bounds checks on projection shape & span invariants.
     const bad_dir: abl.Active = .{ .direction = &.{ 1, 0, 0 }, .strength = 0.5, .hash = 8, .profile_idx = 0 };
-    try std.testing.expectError(error.Dsv41ProjectionShape, proj.project(&sc, emb, bad_dir));
+    try expectError(error.Dsv41ProjectionShape, proj.project(&sc, emb, bad_dir));
     proj.shared().spans = &.{.{ .active = a, .rows = 1 }};
-    try std.testing.expectError(error.Dsv41ProjectionShape, proj.write(&sc, emb, null));
+    try expectError(error.Dsv41ProjectionShape, proj.write(&sc, emb, null));
     var too_many: [@import("dsv41_store.zig").max_joined_slots + 1]proj.Span = @splat(.{ .active = null, .rows = 0 });
     proj.shared().spans = &too_many;
-    try std.testing.expectError(error.Dsv41ProjectionShape, proj.write(&sc, emb, null));
+    try expectError(error.Dsv41ProjectionShape, proj.write(&sc, emb, null));
 }
 
 test "adaptive TP shards DSpark stages, STQ experts, and markov_head matching full-width bit-for-bit" {

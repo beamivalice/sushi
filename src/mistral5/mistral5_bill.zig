@@ -139,13 +139,13 @@ pub const kv_offload = struct {
     pub const policy: kv_offload_types.Policy = .host_predictive_exact;
 
     pub fn pageGeometry(config: *const ModelConfig, _: u8) kv_offload_types.PageGeometry {
-        const c = config.mistral5 orelse return .{};
-        return pageGeometryFor(&c, config.stream_mtp_head and c.mtp != null);
+        const c = Config.ofPtr(config) orelse return .{};
+        return pageGeometryFor(c, config.stream_mtp_head and c.mtp != null);
     }
 
     pub fn spillBytesPerRequest(config: *const ModelConfig, _: u8, ctx_tokens: u64) u64 {
-        const c = config.mistral5 orelse return 0;
-        return spillBytesPerRequestFor(&c, config.stream_mtp_head and c.mtp != null, ctx_tokens);
+        const c = Config.ofPtr(config) orelse return 0;
+        return spillBytesPerRequestFor(c, config.stream_mtp_head and c.mtp != null, ctx_tokens);
     }
 };
 
@@ -574,11 +574,13 @@ test "mistral5 non-NAX MXFP4 bills FP32 routed hidden for raw and lossless packs
 
         // Issue #1199: 8193-token warm + 96 reply at 8192-row chunks must cover the 2551 MB (--no-mtp raw)
         // and 2547 MB (lossless + MTP) non-NAX peaks even before BILL_MARGIN_BYTES.
-        var mc_no_mtp: ModelConfig = .{ .model_type = "mistral5", .mistral5 = raw_nano, .stream_mtp_head = false, .expert_streaming = true, .expert_resident = true };
+        var mc_no_mtp: ModelConfig = .{ .model_type = "mistral5", .stream_mtp_head = false, .expert_streaming = true, .expert_resident = true };
+        Config.set(&mc_no_mtp, raw_nano);
         const bill_no_mtp = requestBill(&mc_no_mtp, 8193, 96, 8, 8192, .{}).?;
         try t.expect(bill_no_mtp > 2551 * mb);
 
-        var mc_lossless: ModelConfig = .{ .model_type = "mistral5", .mistral5 = lossless_nano, .stream_mtp_head = true, .expert_streaming = true, .expert_resident = true };
+        var mc_lossless: ModelConfig = .{ .model_type = "mistral5", .stream_mtp_head = true, .expert_streaming = true, .expert_resident = true };
+        Config.set(&mc_lossless, lossless_nano);
         const bill_lossless = requestBill(&mc_lossless, 8193, 96, 8, 8192, .{ .mtp_on = true }).?;
         try t.expect(bill_lossless > 2547 * mb);
 
@@ -633,7 +635,8 @@ test "mistral5 PAIR1 partial cache holds FP32 wave accumulation" {
     var c = try Config.parseParamsJson(t.allocator, @import("mistral5_fixtures.zig").config);
     defer c.deinit(t.allocator);
     c.pack = .{ .expert_format = .pair1 };
-    var mc: ModelConfig = .{ .model_type = "mistral5", .mistral5 = c, .expert_streaming = true, .expert_resident = true };
+    var mc: ModelConfig = .{ .model_type = "mistral5", .expert_streaming = true, .expert_resident = true };
+    Config.set(&mc, c);
     const resident = requestBill(&mc, 8193, 96, 8, 8192, .{}).?;
     mc.expert_resident = false;
     try t.expect(requestBill(&mc, 8193, 96, 8, 8192, .{}).? > resident);
@@ -673,13 +676,15 @@ test "mistral5 Flash non-NAX bills FP32 routed hidden for lossless, PAIR1, and m
         try t.expectEqual(prefillScratchBytes(&pair1_flash, 8192) + extra * 5 / 4, pair1_nax_8192);
         try t.expect(prefillScratchBytes(&pair1_flash, 64) > prefillScratchBytes(&raw_flash, 64));
 
-        var mc_lossless: ModelConfig = .{ .model_type = "mistral5", .mistral5 = lossless_flash, .expert_streaming = true, .expert_resident = true };
+        var mc_lossless: ModelConfig = .{ .model_type = "mistral5", .expert_streaming = true, .expert_resident = true };
+        Config.set(&mc_lossless, lossless_flash);
         const resident_lossless = requestBill(&mc_lossless, 8193, 96, 8, 8192, .{}).?;
         mc_lossless.expert_resident = false;
         const stream_lossless = requestBill(&mc_lossless, 8193, 96, 8, 8192, .{}).?;
         try t.expect(stream_lossless > resident_lossless);
 
-        var mc_pair1: ModelConfig = .{ .model_type = "mistral5", .mistral5 = pair1_flash, .expert_streaming = true, .expert_resident = true };
+        var mc_pair1: ModelConfig = .{ .model_type = "mistral5", .expert_streaming = true, .expert_resident = true };
+        Config.set(&mc_pair1, pair1_flash);
         const resident_pair1 = requestBill(&mc_pair1, 8193, 96, 8, 8192, .{}).?;
         mc_pair1.expert_resident = false;
         const stream_pair1 = requestBill(&mc_pair1, 8193, 96, 8, 8192, .{}).?;
@@ -728,11 +733,11 @@ test "mistral5 prefillChunkCap unlocks 2048 on 32 GB @ 100K while stepping down 
     c.pack = .{ .expert_format = .pair1 };
     var mc: ModelConfig = .{
         .model_type = "mistral5",
-        .mistral5 = c,
         .expert_streaming = true,
         .expert_resident = false,
         .stream_mtp_head = true,
     };
+    Config.set(&mc, c);
 
     const no_nax = dev.forceMatrix(false);
     defer no_nax.end();

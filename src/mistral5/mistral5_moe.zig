@@ -773,5 +773,10 @@ test "mistral5 MoE usesMma honors allow_mma for small streamed waves and m5q_sca
     try std.testing.expect(!usesMma(true, 0, 1536, 7168));
     try std.testing.expect(!usesMma(true, 2, 1500, 7168));
     try std.testing.expect(!usesMma(true, 2, 1536, 7100));
-    try std.testing.expect(std.mem.indexOf(u8, qmv_header, "(e==255u)?NAN:") != null);
+    var qmv_header: ?[]const u8 = null;
+    for (msl.specs) |s| if (std.mem.eql(u8, s.name, "sushi_m5_expert_mv")) {
+        qmv_header = s.header;
+        break;
+    };
+    try std.testing.expect(std.mem.indexOf(u8, qmv_header.?, "(e==255u)?NAN:") != null);
 }

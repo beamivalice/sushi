@@ -18,7 +18,7 @@ pub const OwnConfigBox = OpaqueBox(8192, 16);
 /// Preserves stack-allocated `var xfm: Trunk = ...` test compatibility with zero heap allocation.
 pub const StateBox = struct {
     tag: ?Tag = null,
-    box: OpaqueBox(16384, 16) = .{},
+    box: OpaqueBox(20480, 16) = .{},
 
     pub fn get(self: *const StateBox, comptime T: type) ?*const T {
         return self.box.get(T);

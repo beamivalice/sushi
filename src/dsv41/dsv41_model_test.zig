@@ -4835,7 +4835,7 @@ test "dsv41 weights: loadLin, loadHc, loadBank, loadLayer, and initDspark reject
             .o_lora = 32,
             .moe_inter = 32,
         };
-        try testing.expectError(error.Dsv41WeightLayout, init(testing.allocator, init_cfg, &w, "", s, .{ .experts = false, .dspark = false }));
+        try expectError(error.Dsv41WeightLayout, init(testing.allocator, init_cfg, &w, "", s, .{ .experts = false, .dspark = false }));
     }
 
     // 5. initDspark: rank-1 confidence_head.proj.weight / markov_head.embed.weight return Dsv41WeightLayout.

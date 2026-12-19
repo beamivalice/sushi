@@ -780,7 +780,7 @@ pub const StreamEngine = struct {
 
     /// Effective cache-bias penalty for `moe_idx` (0 when bias is off or `pick_tolerance > 0`).
     pub fn layerBias(self: *const StreamEngine, moe_idx: usize) f32 {
-        if (!(self.cache_bias > 0) or expert_plan.pick_tolerance > 0) return 0;
+        if (!(self.cache_bias > 0) or expert_plan.shared().pick_tolerance > 0) return 0;
         if (self.cache_bias_per_layer) |bl| {
             if (moe_idx < bl.len) return bl[moe_idx];
         }
@@ -797,7 +797,7 @@ pub const StreamEngine = struct {
     /// (`low|medium|high|max`) reuses `cache_bias_per_layer` in-place via `scaleProfileInto` when sizes match.
     /// Returns false without mutating engine state if an initial profile allocation fails.
     pub fn configureCacheBias(self: *StreamEngine, bias: f32, label: ?[]const u8, auto: bool) bool {
-        const can_auto = auto and bias > 0 and self.slots_per_layer < self.num_experts and expert_plan.pick_tolerance == 0;
+        const can_auto = auto and bias > 0 and self.slots_per_layer < self.num_experts and expert_plan.shared().pick_tolerance == 0;
         if (!can_auto) {
             self.cache_bias = bias;
             self.cache_bias_label = label;
@@ -2702,12 +2702,12 @@ test "mistral5_stream: decode-only cache bias guard and zero-recalibration prese
     try t.expectApproxEqAbs(@as(f32, 2.0), eng.layerBias(3), 1e-6);
 
     // pick_tolerance > 0 suppresses cache bias cleanly.
-    const saved_pick = expert_plan.pick_tolerance;
-    defer expert_plan.pick_tolerance = saved_pick;
-    expert_plan.pick_tolerance = 0.25;
+    const saved_pick = expert_plan.shared().pick_tolerance;
+    defer expert_plan.shared().pick_tolerance = saved_pick;
+    expert_plan.shared().pick_tolerance = 0.25;
     try t.expectEqual(@as(f32, 0), eng.layerBias(0));
     try t.expectEqual(@as(f32, 0), eng.layerBiasForRows(0, 1));
-    expert_plan.pick_tolerance = 0;
+    expert_plan.shared().pick_tolerance = 0;
 
     // Explicit raw override disables per-layer profile while preserving cached ratios in memory.
     try t.expect(eng.configureCacheBias(0.42, null, false));

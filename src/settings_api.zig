@@ -1310,11 +1310,7 @@ pub fn handlePost(allocator: std.mem.Allocator, stream: *http_conn.Conn, request
             defer sch.registry.mutex.unlock(sch.io);
             if (!sch.registry.listsLocked(entry) or entry.deleting) break :blk null;
             model_loaded = entry.state == .ready;
-            var row = try heldRow(arena, entry);
-            // A loaded model's Fit is the Cooler state it loaded with; the file (and the save) may since have turned it on.
-            if (plan.model_edits.len > 0) if (entry.config) |c| if (model_loaded) {
-                promoteLoadedLoopFit(&row.fit, c, current, plan.model_edits);
-            };
+            const row = try heldRow(arena, entry);
             break :blk row;
         } orelse {
             try http_conn.sendErrorResponse(allocator, stream, "404 Not Found", "model_not_found", "Unknown model id", 404);

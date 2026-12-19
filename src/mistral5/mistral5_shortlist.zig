@@ -18,6 +18,7 @@ fn candidateCount(v: c_int) c_int {
 pub const Pick = struct { id: u32, conf: f32 };
 
 const Model = @import("mistral5_model.zig").Model;
+const fast6 = @import("../fast6_dense.zig");
 const fast8 = @import("../fast8_dense.zig");
 var full: ?bool = null;
 
@@ -47,10 +48,10 @@ fn coarse(m: *Model, d: c_int, v: c_int) !?[2]A {
     const pair = switch (o.mode) {
         .fast6_g1 => blk: {
             try cfg.addTemplate("G", .{ .int = @divExact(d, 128) });
-            break :blk try api.launch2(try mlp.kernel(build_g1), &.{ o.weight, o.scales }, &cfg);
+            break :blk try api.launch2(try mlp.kernel(specs[specs.len - 3]), &.{ o.weight, o.scales }, &cfg);
         },
-        .bf16 => try api.launch2(try mlp.kernel(build_bf16), &.{o.weight}, &cfg),
-        else => try api.launch2(try mlp.kernel(scalar[0]), &.{ o.weight, o.scales }, &cfg),
+        .bf16 => try api.launch2(try mlp.kernel(specs[specs.len - 2]), &.{o.weight}, &cfg),
+        else => try api.launch2(try mlp.kernel(specs[0]), &.{ o.weight, o.scales }, &cfg),
     };
     store.map.putAssumeCapacityNoClobber(k, pair[0]);
     store.map.putAssumeCapacityNoClobber(sk, pair[1]);
@@ -96,7 +97,7 @@ fn rerankDraft(m: *Model, x: A, ids: A, groups: c_int, n: c_int) !A {
     if (o.mode == .bf16) {
         var cfg: api.KernelConfig = .{ .grid = .{ 32 * groups, n, 1 }, .group = .{ 128, 1, 1 } };
         try cfg.addOutput(shape, .float32);
-        return api.launch1(try mlp.kernel(bf16_rerank), &.{ x, o.weight, ids }, &cfg);
+        return api.launch1(try mlp.kernel(specs[specs.len - 1]), &.{ x, o.weight, ids }, &cfg);
     }
     if (o.mode == .fast6_g1) {
         const flat = try api.reshape(ids, &.{n * groups});

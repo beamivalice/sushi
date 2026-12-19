@@ -1014,7 +1014,6 @@ fn estimateForPreview(
             cfg.overrides.yarn_factor = o.yarn_factor;
             cfg.overrides.mtp = o.mtp;
             cfg.cooler = probe_cfg.cooler;
-            cfg.overrides.cooler = probe_cfg.overrides.cooler;
             @import("settings_resolve.zig").resolveConcurrencyWith(cfg, .{
                 .max_concurrent_flag = runtime_state.shared().max_concurrent_flag,
                 .server_max_concurrent = model_settings.server(settings).max_concurrent,

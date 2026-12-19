@@ -2596,7 +2596,7 @@ test "issue #1147: 42 GiB streamed DeepSeek-V4.1 2.7bpw keeps 2048 chunk instead
     const saved_conc = bills_server_state.shared().max_concurrent_flag;
     const saved_min_chunk = settings_resolve.shared().launch.prefill_chunk_min;
     const saved_max_chunk = settings_resolve.shared().launch.prefill_chunk_max;
-    const saved_margin = bills_machine.bill_margin_override.*;
+    const saved_margin = bills_machine.shared().bill_margin_override;
     const saved_mem = status_mod.shared().total_mem_override;
     const saved_disk = bills_server_state.shared().prefix_cache_disk_flag;
     const saved_ram = bills_server_state.shared().prefix_cache_mem_flag;
@@ -2605,7 +2605,7 @@ test "issue #1147: 42 GiB streamed DeepSeek-V4.1 2.7bpw keeps 2048 chunk instead
         bills_server_state.shared().max_concurrent_flag = saved_conc;
         settings_resolve.shared().launch.prefill_chunk_min = saved_min_chunk;
         settings_resolve.shared().launch.prefill_chunk_max = saved_max_chunk;
-        bills_machine.bill_margin_override.* = saved_margin;
+        bills_machine.shared().bill_margin_override = saved_margin;
         status_mod.shared().total_mem_override = saved_mem;
         bills_server_state.shared().prefix_cache_disk_flag = saved_disk;
         bills_server_state.shared().prefix_cache_mem_flag = saved_ram;
@@ -2615,7 +2615,7 @@ test "issue #1147: 42 GiB streamed DeepSeek-V4.1 2.7bpw keeps 2048 chunk instead
     bills_server_state.shared().max_concurrent_flag = 1;
     settings_resolve.shared().launch.prefill_chunk_min = null;
     settings_resolve.shared().launch.prefill_chunk_max = 8192;
-    bills_machine.bill_margin_override.* = bills_machine.MEASURED_G17_BILL_MARGIN_BYTES;
+    bills_machine.shared().bill_margin_override = bills_machine.MEASURED_G17_BILL_MARGIN_BYTES;
     status_mod.shared().total_mem_override = 48 * GiB;
     bills_server_state.shared().prefix_cache_disk_flag = .{ .mode = .off, .bytes = 0, .source = .flag };
     bills_server_state.shared().prefix_cache_mem_flag = .{ .enabled = false, .bytes = 0, .source = .flag };
@@ -2804,7 +2804,7 @@ test "issue #1207: streamed DSv4.1 STQ tail-aliasing lets --memory-budget-gb mat
     const saved_min = settings_resolve.shared().launch.prefill_chunk_min;
     const saved_max = settings_resolve.shared().launch.prefill_chunk_max;
     const saved_ctx = bills_server_state.shared().server_config.max_context_size;
-    const saved_margin = bills_machine.bill_margin_override.*;
+    const saved_margin = bills_machine.shared().bill_margin_override;
     const saved_total = status_mod.shared().total_mem_override;
     const saved_disk = bills_server_state.shared().prefix_cache_disk_flag;
     const saved_mem = bills_server_state.shared().prefix_cache_mem_flag;
@@ -2812,7 +2812,7 @@ test "issue #1207: streamed DSv4.1 STQ tail-aliasing lets --memory-budget-gb mat
         settings_resolve.shared().launch.prefill_chunk_min = saved_min;
         settings_resolve.shared().launch.prefill_chunk_max = saved_max;
         bills_server_state.shared().server_config.max_context_size = saved_ctx;
-        bills_machine.bill_margin_override.* = saved_margin;
+        bills_machine.shared().bill_margin_override = saved_margin;
         status_mod.shared().total_mem_override = saved_total;
         bills_server_state.shared().prefix_cache_disk_flag = saved_disk;
         bills_server_state.shared().prefix_cache_mem_flag = saved_mem;
@@ -2821,7 +2821,7 @@ test "issue #1207: streamed DSv4.1 STQ tail-aliasing lets --memory-budget-gb mat
     settings_resolve.shared().launch.prefill_chunk_min = null;
     settings_resolve.shared().launch.prefill_chunk_max = 8192;
     bills_server_state.shared().server_config.max_context_size = 262_144;
-    bills_machine.bill_margin_override.* = bills_machine.MEASURED_G17_BILL_MARGIN_BYTES;
+    bills_machine.shared().bill_margin_override = bills_machine.MEASURED_G17_BILL_MARGIN_BYTES;
     status_mod.shared().total_mem_override = 64 * GiB;
     bills_server_state.shared().prefix_cache_disk_flag = .{ .mode = .off, .bytes = 0, .source = .flag };
     bills_server_state.shared().prefix_cache_mem_flag = .{ .enabled = false, .bytes = 0, .source = .flag };

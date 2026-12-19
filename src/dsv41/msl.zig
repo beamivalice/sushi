@@ -596,15 +596,18 @@ pub const k = struct {
         \\  sc = as_type<float>(uint(e) << 23);
         \\  inv_sc = (e < 254) ? as_type<float>(uint(254 - e) << 23) : (1.0f / sc);
         \\}
-        \\template <typename OT>
-        \\inline metal::vec<OT, 4> dsv41_qat_round0_vec4(float4 v, float s, float inv_s) {
+        \\inline float4 dsv41_qat_round0_f4(float4 v, float s, float inv_s) {
         \\  const float4 t = metal::clamp(v * inv_s, float4(-448.0f), float4(448.0f));
         \\  const float4 a = metal::fabs(t);
         \\  const int4 e = metal::max(int4((as_type<uint4>(a) >> uint4(23)) & uint4(0xFFu)) - int4(127), int4(-6));
         \\  const float4 step = as_type<float4>(uint4(e + int4(124)) << uint4(23));
         \\  const float4 inv_step = as_type<float4>(uint4(int4(130) - e) << uint4(23));
         \\  const float4 r = metal::select(metal::min(metal::rint(a * inv_step) * step, float4(448.0f)), float4(0.0f), a == float4(0.0f));
-        \\  const float4 o = metal::copysign(r, t) * s;
+        \\  return metal::copysign(r, t) * s;
+        \\}
+        \\template <typename OT>
+        \\inline metal::vec<OT, 4> dsv41_qat_round0_vec4(float4 v, float s, float inv_s) {
+        \\  const float4 o = dsv41_qat_round0_f4(v, s, inv_s);
         \\  return metal::vec<OT, 4>(static_cast<OT>(o[0]), static_cast<OT>(o[1]), static_cast<OT>(o[2]), static_cast<OT>(o[3]));
         \\}
         \\

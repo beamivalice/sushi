@@ -51,6 +51,7 @@ pub const Options = struct {
     wired_margin_bytes: ?u64 = null,
     /// `--mtp` / `--no-mtp`; null = not given (the head stays off).
     mtp: ?bool = null,
+    resident_calibration: bool = false,
     /// `SUSHI_HIDDEN_OUT`: capture appends each prompt forward's block boundaries here.
     hidden_out: []const u8 = "",
     /// `SUSHI_IMATRIX_OUT`: a native GLM capture also accumulates the experts' imatrix and writes it here.

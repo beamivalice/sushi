@@ -47,7 +47,7 @@ pub const disk_checkpoint_cap: u32 = @import("../arch/prefix_controller.zig").de
 
 pub fn setDiskGrownSpec(allocator: Allocator, config: *const @import("../model.zig").ModelConfig, d: *disk.DiskTier) !void {
     d.points_hold_state = true;
-    const c = config.mistral5 orelse return;
+    const c = @import("mistral5_config.zig").Config.ofPtr(config) orelse return;
     d.kvp_required = config.kv_offload_active and c.num_dsa_blocks > 0;
     if (d.kvp_required) {
         const gdp_n: usize = c.num_gdp_blocks;
@@ -56,10 +56,10 @@ pub fn setDiskGrownSpec(allocator: Allocator, config: *const @import("../model.z
         defer allocator.free(divs);
         @memset(divs[0..gdp_n], 0);
         @memset(divs[gdp_n..], 1);
-        try d.setGrownSpec(@intCast(checkpoint_stride), divs, @import("mistral5_bill.zig").indexBytesPerToken(&c, false));
+        try d.setGrownSpec(@intCast(checkpoint_stride), divs, @import("mistral5_bill.zig").indexBytesPerToken(c, false));
         return;
     }
-    try setRowSpan(allocator, &c, d, @intCast(checkpoint_stride));
+    try setRowSpan(allocator, c, d, @intCast(checkpoint_stride));
 }
 
 pub fn setRowSpan(allocator: Allocator, c: *const @import("mistral5_config.zig").Config, d: *disk.DiskTier, span: u32) !void {
@@ -428,12 +428,12 @@ const DiskJob = struct {
     into: DiskInto,
     point: *disk.DiskTier.PointJob,
 
-    fn step(ctx: *anyopaque, max_bytes: u64) anyerror!bool {
+    fn step(ctx: *anyopaque, max_bytes: u64) @import("../err_name.zig").Result(bool) {
         const job: *DiskJob = @ptrCast(@alignCast(ctx));
-        return job.point.step(max_bytes);
+        return .from(job.point.step(max_bytes));
     }
 
-    fn finish(ctx: *anyopaque, failed: ?anyerror) ?pc.LookupResult {
+    fn finish(ctx: *anyopaque, failed: @import("../err_name.zig").Result(void)) ?pc.LookupResult {
         const job: *DiskJob = @ptrCast(@alignCast(ctx));
         defer job.hc.allocator.destroy(job);
         defer job.point.deinit();
@@ -443,7 +443,8 @@ const DiskJob = struct {
         defer mlx.engine.capped(cap);
         const had_error = mlx.errorPending();
         const refusals = mlx.memoryRefusals();
-        const err = failed orelse blk: {
+        const err = blk: {
+            failed.unwrap() catch |e| break :blk e;
             job.d.endPoint(job.point, job.target, job.s) catch |e| break :blk e;
             job.into.validate() catch |e| break :blk e;
             if (job.d.kvp_required and job.r.offload_rt != null) {
@@ -614,7 +615,15 @@ test "mistral5 prefix digest tags absent MTP history after plain decode" {
 test "mistral5 prefix request hooks follow per-arch dispatch without GLM-5 fixed stride bleed" {
     const prefix_arch = @import("../arch/prefix.zig");
     var r: model.Request = .{ .limit = 4096 };
-    const ref = @import("../arch/handle.zig").RequestRef{ .member = .{ .mistral5 = &r } };
+    const ref = @import("../arch/handles.zig").RequestRef{
+        .tag = .mistral5,
+        .ptr = &r,
+        .position_fn = &struct {
+            fn f(p: *const anyopaque) usize {
+                return @as(*const model.Request, @ptrCast(@alignCast(p))).cache.pos;
+            }
+        }.f,
+    };
     try std.testing.expectEqual(@as(?usize, null), prefix_arch.requestCheckpointStride(ref));
     try std.testing.expectEqual(@as(?usize, null), prefix_arch.requestCaptureStride(ref));
     try std.testing.expectEqual(@as(usize, 0), prefix_arch.requestCaptureBackoff(ref, 4, 0, 100));
@@ -642,8 +651,9 @@ test "mistral5 prefix: setDiskGrownSpec enables RAM, RAM+SSD, and SSD-only round
     const dim: u32 = 4;
 
     var cfg: @import("../model.zig").ModelConfig = .{};
-    cfg.mistral5 = try @import("mistral5_config.zig").Config.parseParamsJson(a, @import("mistral5_fixtures.zig").config);
-    defer cfg.mistral5.?.deinit(a);
+    var m5c = try @import("mistral5_config.zig").Config.parseParamsJson(a, @import("mistral5_fixtures.zig").config);
+    defer m5c.deinit(a);
+    @import("mistral5_config.zig").Config.set(&cfg, m5c);
 
     var tmp = t.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
@@ -661,7 +671,7 @@ test "mistral5 prefix: setDiskGrownSpec enables RAM, RAM+SSD, and SSD-only round
         try t.expectEqual(@as(usize, 40), g.divs.len);
         for (g.divs[0..32]) |dv| try t.expectEqual(@as(u32, 0), dv);
         for (g.divs[32..40]) |dv| try t.expectEqual(@as(u32, 1), dv);
-        try t.expectEqual(@import("mistral5_bill.zig").kvBytesPerToken(&cfg.mistral5.?), g.row_bytes);
+        try t.expectEqual(@import("mistral5_bill.zig").kvBytesPerToken(&m5c), g.row_bytes);
     }
 
     const max_len: usize = 740;
@@ -884,6 +894,6 @@ test "mistral5 prefix: setDiskGrownSpec enables RAM, RAM+SSD, and SSD-only round
 /// (and `pick_tolerance == 0`, since pick tolerance suppresses cache bias on Mistral 5), so exact,
 /// raw scalar, and each auto-calibrated bracket stay strictly isolated.
 pub fn diskLayoutKey(allocator: std.mem.Allocator, config: *const @import("../model.zig").ModelConfig, _: []const u8, _: *trunk.Trunk) !?[]u8 {
-    if (@import("../expert_plan.zig").pick_tolerance > 0) return null;
+    if (@import("../expert_plan.zig").shared().pick_tolerance > 0) return null;
     return @import("../arch/prefix_controller.zig").cacheBiasDiskLayoutKey(allocator, config);
 }

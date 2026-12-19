@@ -440,7 +440,7 @@ fn checkOneUpstreamBody(io: std.Io, idx: usize) bool {
     const cat = loop_catalog.officialCatalog();
     if (idx >= cat.len) return false;
     const entry = &cat[idx];
-    var remote = fetchRemoteManifest(gpa, io, entry) catch null;
+    var remote = fetchRemoteManifest(gpa, io, idx, entry) catch null;
     defer if (remote) |*r| r.deinit(gpa);
     const now = io_util.nowMsMonotonic(io);
     const ok = remote != null;

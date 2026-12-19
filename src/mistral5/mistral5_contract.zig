@@ -137,7 +137,7 @@ pub fn greedyRows(a: Allocator, xfm: *Trunk, prompts: []const []const u32, n: u3
         caches_made += 1;
         var ctx = xfm.defaultCtx();
         ctx.cache = &caches[i];
-        ctx.arch_ctx.mistral5.request = &reqs[i];
+        @import("mistral5_state.zig").ctxOf(&ctx).request = &reqs[i];
         if (p.len > 1) {
             ctx.skip_lm_head = true;
             api.free(try forwardIds(xfm, &ctx, p[0 .. p.len - 1]));

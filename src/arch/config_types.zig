@@ -134,6 +134,8 @@ pub const ExpertStreamTraits = struct {
     tile_major: bool = false,
     stq_experts: bool = false,
     cache_bias: bool = false,
+    cache_bias_auto: bool = false,
+    resident_only: bool = false,
 };
 
 /// A chat template the arch serves instead of the one in the checkpoint.

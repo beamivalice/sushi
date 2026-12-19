@@ -198,7 +198,7 @@ test "mistral5 copy arm and stage meter follow the verify contract" {
     var m: model.Model = undefined;
     m.config = std.mem.zeroes(@TypeOf(m.config));
     m.config.pack = .{ .expert_format = .pair1 };
-    xfm.arch_state.mistral5.model = &m;
+    @import("mistral5_state.zig").of(&xfm).model = &m;
     if (@import("sushi_device").current().has(.matrix_g17)) {
         try std.testing.expect(!Hooks.widthExact(&xfm));
         try std.testing.expectEqual(@as(?dr.CopyArm, null), Hooks.copyArm(&xfm));

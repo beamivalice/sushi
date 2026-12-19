@@ -74,7 +74,7 @@ test "a trial on the engine's GPU stream fails the load on launch error; making 
     try testing.expectEqual(@as(u1, 1), making());
     try testing.expect(try run(gpu, Fake.passes, .{}));
     try testing.expect(!try run(gpu, Fake.differs, .{}));
-    try testing.expectError(error.MlxError, run(gpu, Fake.cannotRun, .{}));
+    try expectError(error.MlxError, run(gpu, Fake.cannotRun, .{}));
     var said: [128]u8 = undefined;
     try testing.expect(mlx.takeError(&said) != null);
 

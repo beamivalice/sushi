@@ -13,7 +13,6 @@ const prefix_policy = @import("prefix_policy.zig");
 const disk_placement = @import("disk_placement.zig");
 const loop_spec = @import("loop_spec.zig");
 const status = @import("status.zig");
-const expectError = @import("test_expect.zig").expectError;
 const server_state = @import("runtime_state.zig");
 
 comptime {

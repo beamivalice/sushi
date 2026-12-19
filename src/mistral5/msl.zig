@@ -748,7 +748,7 @@ pub const lossless = struct {
 
 
 
-    const bank_inputs = [_]custom.InputSlot{
+    pub const bank_inputs = [_]custom.InputSlot{
         input("expert_h", .uint32), input("w", .uint8),        input("offs16", .uint32),  input("bases", .uint32),
         input("raw", .uint8),       input("codes", .uint8),    input("modes", .uint8),    input("lut", .uint8),
         input("row_base", .uint8),  input("row_off", .uint32), input("esc_off", .uint32), input("esc_idx", .uint32),

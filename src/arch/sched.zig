@@ -100,7 +100,7 @@ pub fn publishCtx(sch: *Scheduler) PublishCtx {
 
 pub fn slotView(slot: *Slot, orig_idx: u16) SlotView {
     const pref_driver_started = switch (slot.exec_phase) {
-        .prefilling => |p| if (p.driver) |sp| (sp.phase != .restore or sp.hot_matched != 0) else false,
+        .prefilling => |p| if (p.driver) |sp| (sp.lookup != null or sp.job != null) else false,
         else => false,
     };
     const pref_hot_matched = switch (slot.exec_phase) {
@@ -130,6 +130,7 @@ pub fn slotView(slot: *Slot, orig_idx: u16) SlotView {
         .enable_mtp = slot.enable_mtp,
         .has_mtp = slot.mtp != null,
         .vision_key = slot.vision_key,
+        .cache_key = slot.cache_key,
         .media_start = slot.media_start,
         .media_chain = slot.media_chain,
         .mrope_pos = slot.mrope.pos,
@@ -152,7 +153,7 @@ pub fn slotView(slot: *Slot, orig_idx: u16) SlotView {
 
 pub fn slotViewConst(slot: *const Slot) SlotConstView {
     const pref_driver_started = switch (slot.exec_phase) {
-        .prefilling => |p| if (p.driver) |sp| (sp.phase != .restore or sp.hot_matched != 0) else false,
+        .prefilling => |p| if (p.driver) |sp| (sp.lookup != null or sp.job != null) else false,
         else => false,
     };
     const pref_hot_matched = switch (slot.exec_phase) {
@@ -177,6 +178,7 @@ pub fn slotViewConst(slot: *const Slot) SlotConstView {
         .enable_mtp = slot.enable_mtp,
         .has_mtp = slot.mtp != null,
         .vision_key = slot.vision_key,
+        .cache_key = slot.cache_key,
         .media_start = slot.media_start,
         .media_chain = slot.media_chain,
         .mrope_pos = slot.mrope.pos,
