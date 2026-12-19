@@ -1,4 +1,4 @@
-# Encoder: `bento` (`pack`, `quant`, `dequant`, `verify`, `fold`, `vision`)
+# Encoder: `bento` (`pack`, `quant`, `dequant`, `verify`, `fold`, `vision`, `tune`)
 
 Turns a source checkpoint of a model Sushi serves into a Sushi pack: the routed experts as EXL3, everything else in the
 format that model's packs serve. Anyone can reproduce a pack with a fixed rate and judge it with `sushi kld`. The format
@@ -7,6 +7,65 @@ the engine reads is [pack-format](pack-format.md); the numerical core and the sh
 
 Index: [AGENTS.md](../AGENTS.md#docs-index). Related: [quality-kld](quality-kld.md),
 [engine-expert-streaming](engine-expert-streaming.md), [flags](flags.md).
+
+## `bento tune`
+
+Tune selected pack tensors against a captured teacher plan. The registered adapters cover DeepSeek-V4.1 and Mistral 5.
+
+```sh
+bento tune --pack pack --source source --plan capture --work work --mode preflight
+bento tune --pack pack --source source --plan capture --mode probe --probe-window 0
+bento tune --pack pack --source source --plan capture --work work --groups ebn --epochs 2
+bento tune --mode write --pack pack --work work --which auto --out tuned
+```
+
+- **Preflight** checks geometry and estimates shard rewrites. **Probe** compares gradients at cotangent
+  targets from 2^16 down to 1 in four-bit steps. Use `--json-out FILE` for a machine-readable summary.
+- **Run** (default) holds out the last `--val-windows` windows. Set `--batch-tokens`, `--eval-batch-tokens`,
+  `--head-chunk`, `--seed`, `--epochs`, `--max-steps` (per epoch, 0 unlimited), and `--evals-per-epoch`.
+  A nonfinite gradient skips its unit and halves `--cotangent-target` for subsequent steps.
+- **Groups** default to `ebn`. Use `e` for experts (`--lr`), `b` for banks (`--trunk-lr`), `n` for norms and sinks
+  and `h` for mixes (`--norm-lr`), `g` for group scales (`--group-scale-lr`), and `r` for routers (`--router-lr`).
+  Set `--weight-decay` and `--lr-schedule cosine|constant`. Every `--coverage-stride` windows, sample expert
+  counts and scale by the stride. Positive `--soft-coverage-tau` uses n/(n+tau) in place of `--min-expert-tokens`.
+- **Resume** by repeating the command. The work directory binds inputs and training policy in `run.json`.
+  Evaluations and epoch boundaries save state. `--checkpoint-every N` adds periodic saves. Create `work/PAUSE`
+  or let free plus inactive memory fall below `--min-free-gb` (30 GiB, 0 disables) to save after a step and exit 75.
+  Remove the marker or free memory before resuming. `--resident-codes-gb 0` requests streaming.
+- **Write** exports to a new directory and verifies the pack. Keep the original source available.
+  `--which auto` picks the lowest held-out KL that beat the starting pack (`best`), otherwise `final`.
+  `best-scored` picks the lowest scored training step even without improvement. Run also exports when given `--out`.
+- **TB5 data parallelism** uses TCP over the Thunderbolt link. Start one run per Mac with the same inputs,
+  policy, `--dp-world N`, `--dp-master HOST:PORT` (rank 0), and `--dp-timeout` in seconds. Give each a distinct
+  `--dp-rank` from 0 to N−1. Rank 0 owns checkpoints and export. Gradients are weighted by local token count.
+
+### Mistral 5 capture and tuning
+
+Use a PAIR1 pack with FAST6-G1 embeddings, trunk and output, and the original source directory.
+New layer-major captures include token IDs. For an older capture with head rows, regenerate the IDs
+from the original tokenizer and the exact JSONL rows in capture order, including any window limit.
+
+```sh
+bento backfill-mistral5-tokens --model source --prompts prompts.jsonl --capture capture/calib
+bento tune --pack pack --source source --plan capture --work work --mode preflight
+```
+
+Backfill runs on CPU and atomically replaces `tokens.bin` after checking prompt indices, lengths and
+offsets against `windows.jsonl`. These checks cannot distinguish equal-length replacements.
+Pass the parent of `calib/` to `--plan`. The adapter maps the pack, checkpoints three residual streams
+per mixer block, and replays one block and one routed expert at a time. The hard indexer shortlist is
+detached. The frozen head computes teacher and student KL in vocabulary tiles of `--head-chunk` rows.
+
+### Adapter integration
+
+Each architecture implements `ArchAdapter` in one `src/encoder/tune_<arch>.zig` file. Register its opener in
+`tune_trainer.zig` and include the file in the encoder root and build list. The source config's `model_type` or native Mistral 5 `params.json`
+selects the adapter. Shared training code handles batching, synchronization and checkpoint selection.
+
+Sparse multi-query attention processes up to 512 query rows per Metal dispatch. Backward uses the saved
+FP32 output and log-sum-exp, accumulating shared key and sink gradients across chunks. The indexer
+scores at most 128 MiB of rows at a time. CPU workers select keys by descending score, breaking ties
+by lower key index, then emit them in key order. With GPU execution disabled, both ops use CPU references.
 
 ## Command
 

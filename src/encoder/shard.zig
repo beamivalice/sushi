@@ -154,23 +154,63 @@ pub fn fullSyncDir(dir: std.Io.Dir) !void {
     try fullSync(dir.handle);
 }
 
-/// Writes `data` atomically into `dir/file_name` via `.{file_name}.tmp`, syncing both file data
-/// and the parent directory entry so sudden power loss never leaves a truncated file.
+var atomic_tmp_seq: std.atomic.Value(u64) = .init(0);
+
+/// Writes `data` atomically into `dir/file_name` via a unique exclusively created staging file,
+/// syncing both file data and the parent directory entry so sudden power loss never leaves a
+/// truncated file. Never follows a pre-existing symlink at `.{file_name}.tmp`, preserves
+/// `error.IsDir` when `.{file_name}.tmp` is a directory, and avoids races between concurrent
+/// writers or stale regular `.tmp` files left by interrupted runs.
 pub fn writeAtomicSynced(io: std.Io, dir: std.Io.Dir, file_name: []const u8, data: []const u8) !void {
+    var base_tmp_buf: [256]u8 = undefined;
+    const base_tmp = try std.fmt.bufPrint(&base_tmp_buf, ".{s}.tmp", .{file_name});
+    if (dir.statFile(io, base_tmp, .{ .follow_symlinks = false })) |stat| {
+        switch (stat.kind) {
+            .directory => return error.IsDir,
+            .file => {},
+            else => return error.PathAlreadyExists,
+        }
+    } else |err| switch (err) {
+        error.FileNotFound => {},
+        else => return err,
+    }
+
+    const pid: u64 = @intCast(std.c.getpid());
     var tmp_buf: [256]u8 = undefined;
-    const tmp_name = try std.fmt.bufPrint(&tmp_buf, ".{s}.tmp", .{file_name});
+    var tmp_name: []const u8 = "";
+    var file: std.Io.File = undefined;
+    var attempts: usize = 0;
+    while (true) : (attempts += 1) {
+        const seq = atomic_tmp_seq.fetchAdd(1, .monotonic);
+        tmp_name = try std.fmt.bufPrint(&tmp_buf, ".{s}.{d}.{d}.tmp", .{ file_name, pid, seq });
+        file = dir.createFile(io, tmp_name, .{ .exclusive = true }) catch |err| switch (err) {
+            error.PathAlreadyExists => {
+                if (attempts >= 64) return err;
+                continue;
+            },
+            else => return err,
+        };
+        break;
+    }
     errdefer dir.deleteFile(io, tmp_name) catch {};
-    try writeFileChunked(io, dir, tmp_name, data, write_chunk);
+    {
+        defer file.close(io);
+        try writeAllChunked(io, file, data, write_chunk);
+    }
     try dir.rename(tmp_name, dir, file_name, io);
     try fullSyncDir(dir);
+}
+
+fn writeAllChunked(io: std.Io, file: std.Io.File, bytes: []const u8, chunk: usize) !void {
+    var at: usize = 0;
+    while (at < bytes.len) : (at += chunk) try file.writeStreamingAll(io, bytes[at..][0..@min(chunk, bytes.len - at)]);
+    try fullSync(file.handle);
 }
 
 fn writeFileChunked(io: std.Io, dir: std.Io.Dir, sub_path: []const u8, bytes: []const u8, chunk: usize) !void {
     var file = try dir.createFile(io, sub_path, .{});
     defer file.close(io);
-    var at: usize = 0;
-    while (at < bytes.len) : (at += chunk) try file.writeStreamingAll(io, bytes[at..][0..@min(chunk, bytes.len - at)]);
-    try fullSync(file.handle);
+    try writeAllChunked(io, file, bytes, chunk);
 }
 
 fn prefixOk(prefix: []const u8) bool {

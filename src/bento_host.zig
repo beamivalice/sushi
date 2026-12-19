@@ -20,6 +20,7 @@ pub const model_handle = @import("model_handle.zig");
 pub const trunk = @import("trunk.zig");
 pub const dsv41_model = @import("dsv41/dsv41_model.zig");
 pub const dsv41_config = @import("dsv41/dsv41_config.zig");
+pub const dsv41_engram = @import("dsv41/dsv41_engram.zig");
 pub const dsv41_source = @import("dsv41/dsv41_source.zig");
 pub const dsv41_scope = @import("dsv41/dsv41_scope.zig");
 pub const cooler_side = @import("cooler_side.zig");
@@ -41,6 +42,7 @@ pub const model = @import("model.zig");
 pub const model_parse = @import("model_parse.zig");
 pub const model_weights = @import("model_weights.zig");
 pub const qwen4_loop = @import("qwen4/qwen4_loop.zig");
+pub const mistral5_calib_capture = @import("mistral5/mistral5_calib_capture.zig");
 pub const mistral5_pack = @import("encoder/mistral5_lossless_pack.zig");
 
 // Entrypoint helpers consumed by `src/bento_main.zig` (kept in `bento_host` so `src/` files

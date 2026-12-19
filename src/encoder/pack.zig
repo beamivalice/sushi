@@ -110,6 +110,11 @@ pub const ShardBuilder = struct {
         errdefer dir.deleteFile(io, tmp_name) catch {};
         {
             defer file.close(io);
+            if (comptime @import("builtin").os.tag == .macos) {
+                if (self.payload.items.len >= 64 << 20) {
+                    _ = std.c.fcntl(file.handle, std.c.F.NOCACHE, @as(c_int, 1));
+                }
+            }
             try file.writeStreamingAll(io, &len_buf);
             try file.writeStreamingAll(io, head.items);
             try writeAllChunked(file, io, self.payload.items);

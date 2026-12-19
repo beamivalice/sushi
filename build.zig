@@ -264,13 +264,13 @@ pub fn build(b: *std.Build) void {
     const count_guard = addCountGuard(b, target);
 
     // Keep GPU tests out of the host binary even when the runtime filter is broad.
-    const cpu_filters = [_][]const u8{ "test.pair_kernel:", "test.hessians_cpu:", "test.metal_search_cpu:", "test.convert: nonfinite Hessian", "test.dsv41 fisher resume key", "test.dsv41 fisher combo", "test.dsv41 fisher prewarm", "test.cli dsv41 embed-bits", "test.dsv41 embed-bits", "test.convert: Fisher Scaler", "test.fisher:", "test.cli dsv41 fisher", "test.driver fisher resume key", "test.M5 PAIR1 CLI", "test.M5 PAIR1 CPU rate table", "test.M5 PAIR1 CPU dead banks", "test.M5 hybrid probe projection" };
+    const cpu_filters = [_][]const u8{ "test.pair_kernel:", "test.hessians_cpu:", "test.metal_search_cpu:", "test.convert: nonfinite Hessian", "test.dsv41 fisher resume key", "test.dsv41 fisher combo", "test.dsv41 fisher prewarm", "test.cli dsv41 embed-bits", "test.dsv41 embed-bits", "test.convert: Fisher Scaler", "test.fisher:", "test.cli dsv41 fisher", "test.driver fisher resume key", "test.tune_host:", "test.tune_cli:", "test.tune_m5_cpu", "test.tune_metal_common:", "test.source:", "test.convert cli:", "test.bento pair1 i8", "test.pair1 window 18 CLI", "test.pair1 window auto", "test.M5 PAIR1 CLI", "test.M5 PAIR1 CPU rate table", "test.M5 PAIR1 CPU dead banks", "test.M5 hybrid probe projection" };
     const encoder_host_name = "test-host-encoder";
     runs.registerKnown(encoder_host_name, .{ "test-host", null, null });
     const run_encoder_host = if (test_filter) |u| tp.filesMatchUserFilter(
         b,
         "src/encoder",
-        &.{ "cli", "convert", "driver", "dsv41", "fisher", "hessians", "metal_search", "pair_kernel", "mistral5_stq_pack", "mistral5_stq_probe" },
+        &.{ "cli", "convert", "driver", "dsv41", "fisher", "hessians", "metal_search", "pair_kernel", "mistral5_stq_pack", "mistral5_stq_probe", "tune_types", "tune_plan", "tune_dp", "tune_optim", "tune_export", "tune_metal_common", "tune_ops", "tune_nax", "tune_dsv41", "tune_m5_ops", "tune_mistral5", "source", "tune_trainer" },
         b.fmt("*{s}", .{std.mem.join(b.allocator, "\n*", &cpu_filters) catch @panic("OOM")}),
         u,
     ) else true;
@@ -280,7 +280,7 @@ pub fn build(b: *std.Build) void {
             .root_module = encoder_nomlx_mod,
             .filters = &cpu_filters,
             .test_runner = testRunner(b),
-            .max_rss = 7 * tp.gib,
+            .max_rss = 12 * tp.gib,
         });
         const run = b.addRunArtifact(encoder_host);
         run.has_side_effects = true;
@@ -530,7 +530,7 @@ pub fn build(b: *std.Build) void {
     if (run_encoder) {
         const encoder_tests = b.addTest(.{
             .test_runner = testRunner(b),
-            .max_rss = 7 * tp.gib,
+            .max_rss = 12 * tp.gib,
             .name = "test-encoder",
             .root_module = encoder_mod,
         });
@@ -550,7 +550,7 @@ pub fn build(b: *std.Build) void {
     // Zero-libmlxc encoder test binary (`enable_mlx = false`, no `addMlxLib`, no `libc++`).
     const encoder_nomlx_tests = b.addTest(.{
         .test_runner = testRunner(b),
-        .max_rss = 7 * tp.gib,
+        .max_rss = 12 * tp.gib,
         .name = "test-encoder-nomlx",
         .root_module = encoder_nomlx_mod,
     });
