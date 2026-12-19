@@ -29,6 +29,13 @@ const gate_header =
     \\inline float m5g_dot8(uint4 x,uint4 w){
     \\    return m5g_dot8_w(x,float4(as_type<bfloat4>(w.xy)),float4(as_type<bfloat4>(w.zw)));
     \\}
+    \\inline float m5g_dot8_bf(const device bfloat16_t* x,const device bfloat16_t* w){
+    \\    return dot(float4(x[0],x[1],x[2],x[3]),float4(w[0],w[1],w[2],w[3]))
+    \\         + dot(float4(x[4],x[5],x[6],x[7]),float4(w[4],w[5],w[6],w[7]));
+    \\}
+    \\inline float m5g_dot4_bf(const device bfloat16_t* x,const device bfloat16_t* w){
+    \\    return dot(float4(x[0],x[1],x[2],x[3]),float4(w[0],w[1],w[2],w[3]));
+    \\}
     \\inline half4 m5g_clamp_bf4(bfloat4 v){
     \\    return half4(clamp(float4(v),float4(-65504.0f),float4(65504.0f)));
     \\}
@@ -42,60 +49,82 @@ const gate_header =
     \\}
 ;
 
-// One expert and up to four token rows per single-SIMD-group TG. Uses two
-// alternating accumulators for the singleton aligned fast path and four for
-// multi-row or unaligned tiles.
+// One expert per TG. Split rows across SIMD groups so each lane keeps its
+// K accumulation order and needs at most two scalar accumulators.
 pub const gate_source =
-    \\uint lane=thread_index_in_simdgroup;
-    \\uint T=uint(shortcut_shape[0]), E=gate_shape[0], K=gate_shape[1];
-    \\uint e=threadgroup_position_in_grid.x;
-    \\uint t=threadgroup_position_in_grid.y*4u;
-    \\if(e>=E || t>=T) return;
-    \\uint n=min(4u,T-t);
+    \\uint lane=thread_index_in_simdgroup, sg=simdgroup_index_in_threadgroup;
+    \\uint e=threadgroup_position_in_grid.x, t=threadgroup_position_in_grid.y*8u;
+    \\uint n=min(8u,uint(shortcut_shape[0])-t), E=gate_shape[0], K=gate_shape[1];
+    \\if(sg>=n) return;
     \\const device bfloat16_t* g_row=gate+size_t(e)*K;
-    \\const device bfloat16_t* x_base=shortcut+size_t(t)*K;
+    \\const device bfloat16_t* x_base=shortcut+size_t(t+sg)*K;
+    \\float a0=0.f, a1=0.f;
+    \\bool second=sg+4u<n;
     \\if(!(K&7u)) {
-    \\    if(n==1u && (t&7u)==0u) {
-    \\        float acc0=0.f, acc1=0.f;
-    \\        uint k=lane*8u;
-    \\        for(;k+256u<K;k+=512u) {
-    \\            uint4 w0=*reinterpret_cast<const device uint4*>(g_row+k), x0=*reinterpret_cast<const device uint4*>(x_base+k);
-    \\            uint4 w1=*reinterpret_cast<const device uint4*>(g_row+k+256u), x1=*reinterpret_cast<const device uint4*>(x_base+k+256u);
-    \\            acc0+=m5g_dot8(x0,w0);
-    \\            acc1+=m5g_dot8(x1,w1);
+    \\    const bool aligned16=(((reinterpret_cast<size_t>(x_base)|reinterpret_cast<size_t>(g_row))&15u)==0u);
+    \\    if(aligned16) {
+    \\        if(n==1u) {
+    \\            float acc0=0.f, acc1=0.f;
+    \\            uint k=lane*8u;
+    \\            for(;k+256u<K;k+=512u) {
+    \\                uint4 w0=*reinterpret_cast<const device uint4*>(g_row+k), x0=*reinterpret_cast<const device uint4*>(x_base+k);
+    \\                uint4 w1=*reinterpret_cast<const device uint4*>(g_row+k+256u), x1=*reinterpret_cast<const device uint4*>(x_base+k+256u);
+    \\                acc0+=m5g_dot8(x0,w0);
+    \\                acc1+=m5g_dot8(x1,w1);
+    \\            }
+    \\            for(;k<K;k+=256u)
+    \\                acc0+=m5g_dot8(*reinterpret_cast<const device uint4*>(x_base+k),*reinterpret_cast<const device uint4*>(g_row+k));
+    \\            float y=simd_sum(acc0+acc1);
+    \\            if(!lane) logits[size_t(t)*E+e]=y;
+    \\            return;
     \\        }
-    \\        for(;k<K;k+=256u)
-    \\            acc0+=m5g_dot8(*reinterpret_cast<const device uint4*>(x_base+k),*reinterpret_cast<const device uint4*>(g_row+k));
-    \\        float y=simd_sum(acc0+acc1);
-    \\        if(!lane) logits[size_t(t)*E+e]=y;
-    \\        return;
+    \\        for(uint k=lane*8u;k<K;k+=256u) {
+    \\            uint4 w=*reinterpret_cast<const device uint4*>(g_row+k);
+    \\            float4 lo=float4(as_type<bfloat4>(w.xy)), hi=float4(as_type<bfloat4>(w.zw));
+    \\            a0+=m5g_dot8_w(*reinterpret_cast<const device uint4*>(x_base+k),lo,hi);
+    \\            if(second) a1+=m5g_dot8_w(*reinterpret_cast<const device uint4*>(x_base+size_t(4u)*K+k),lo,hi);
+    \\        }
+    \\    } else {
+    \\        if(n==1u) {
+    \\            float acc0=0.f, acc1=0.f;
+    \\            uint k=lane*8u;
+    \\            for(;k+256u<K;k+=512u) {
+    \\                acc0+=m5g_dot8_bf(x_base+k,g_row+k);
+    \\                acc1+=m5g_dot8_bf(x_base+k+256u,g_row+k+256u);
+    \\            }
+    \\            for(;k<K;k+=256u)
+    \\                acc0+=m5g_dot8_bf(x_base+k,g_row+k);
+    \\            float y=simd_sum(acc0+acc1);
+    \\            if(!lane) logits[size_t(t)*E+e]=y;
+    \\            return;
+    \\        }
+    \\        for(uint k=lane*8u;k<K;k+=256u) {
+    \\            const device bfloat16_t* gp=g_row+k;
+    \\            a0+=m5g_dot8_bf(x_base+k,gp);
+    \\            if(second) a1+=m5g_dot8_bf(x_base+size_t(4u)*K+k,gp);
+    \\        }
     \\    }
-    \\    float acc[4]={};
-    \\    for(uint k=lane*8u;k<K;k+=256u) {
-    \\        uint4 w=*reinterpret_cast<const device uint4*>(g_row+k);
-    \\        float4 lo=float4(as_type<bfloat4>(w.xy)), hi=float4(as_type<bfloat4>(w.zw));
-    \\        #pragma unroll
-    \\        for(uint r=0;r<4u;r++) if(r<n)
-    \\            acc[r]+=m5g_dot8_w(*reinterpret_cast<const device uint4*>(x_base+size_t(r)*K+k),lo,hi);
+    \\} else {
+    \\    const bool aligned8=(((reinterpret_cast<size_t>(x_base)|reinterpret_cast<size_t>(g_row))&7u)==0u);
+    \\    if(aligned8) {
+    \\        for(uint k=lane*4u;k<K;k+=128u) {
+    \\            float4 w=float4(*reinterpret_cast<const device bfloat4*>(g_row+k));
+    \\            a0+=dot(float4(*reinterpret_cast<const device bfloat4*>(x_base+k)),w);
+    \\            if(second) a1+=dot(float4(*reinterpret_cast<const device bfloat4*>(x_base+size_t(4u)*K+k)),w);
+    \\        }
+    \\    } else {
+    \\        for(uint k=lane*4u;k<K;k+=128u) {
+    \\            const device bfloat16_t* gp=g_row+k;
+    \\            a0+=m5g_dot4_bf(x_base+k,gp);
+    \\            if(second) a1+=m5g_dot4_bf(x_base+size_t(4u)*K+k,gp);
+    \\        }
     \\    }
-    \\    #pragma unroll
-    \\    for(uint r=0;r<4u;r++) if(r<n) {
-    \\        float y=simd_sum(acc[r]);
-    \\        if(!lane) logits[size_t(t+r)*E+e]=y;
-    \\    }
-    \\    return;
     \\}
-    \\float acc[4]={};
-    \\for(uint k=lane*4u;k<K;k+=128u) {
-    \\    float4 w=float4(*reinterpret_cast<const device bfloat4*>(g_row+k));
-    \\    #pragma unroll
-    \\    for(uint r=0;r<4u;r++) if(r<n)
-    \\        acc[r]+=dot(float4(*reinterpret_cast<const device bfloat4*>(x_base+size_t(r)*K+k)),w);
-    \\}
-    \\#pragma unroll
-    \\for(uint r=0;r<4u;r++) if(r<n) {
-    \\    float y=simd_sum(acc[r]);
-    \\    if(!lane) logits[size_t(t+r)*E+e]=y;
+    \\float y=simd_sum(a0);
+    \\if(!lane) logits[size_t(t+sg)*E+e]=y;
+    \\if(second) {
+    \\    y=simd_sum(a1);
+    \\    if(!lane) logits[size_t(t+sg+4u)*E+e]=y;
     \\}
 ;
 
@@ -641,8 +670,8 @@ const gate_mma_min_rows: c_int = 64;
 
 fn gateConfig(e: c_int, t: c_int) api.KernelConfig {
     const cols: c_int = if (t >= gate_mma_min_rows) 64 else 1;
-    const rows: c_int = if (t >= gate_mma_min_rows) 64 else 4;
-    const group: c_int = if (t >= gate_mma_min_rows) 256 else 32;
+    const rows: c_int = if (t >= gate_mma_min_rows) 64 else 8;
+    const group: c_int = if (t >= gate_mma_min_rows) 256 else @as(c_int, @min(t, 4)) * 32;
     return .{ .grid = .{ (@divTrunc(e - 1, cols) + 1) * group, @divTrunc(t - 1, rows) + 1, 1 }, .group = .{ group, 1, 1 } };
 }
 
@@ -992,11 +1021,11 @@ test "mistral5 prefill expert tiles match the reference pairs across split windo
 }
 
 test "mistral5 gate tiles cover partial expert and token groups" {
-    for (1..5) |t| try std.testing.expectEqual(1, gateConfig(512, @intCast(t)).grid[1]);
+    for (1..9) |t| try std.testing.expectEqual(1, gateConfig(512, @intCast(t)).grid[1]);
     const decode = gateConfig(511, 63);
-    try std.testing.expectEqual(32, decode.group[0]);
-    try std.testing.expectEqual(511 * 32, decode.grid[0]);
-    try std.testing.expectEqual(16, decode.grid[1]);
+    try std.testing.expectEqual(128, decode.group[0]);
+    try std.testing.expectEqual(511 * 128, decode.grid[0]);
+    try std.testing.expectEqual(8, decode.grid[1]);
     try std.testing.expectEqual(256, gateConfig(33, 64).grid[0]);
     const prefill = gateConfig(33, 65);
     try std.testing.expectEqual(256, prefill.group[0]);
@@ -1030,6 +1059,59 @@ test "mistral5 gate logits preserve lane accumulation across full and singleton 
             var want: [9]f32 = @splat(1);
             if (stride == 256 and t_n == 9) want[8] = 2;
             try std.testing.expectEqualSlices(f32, want[0..t_n], (try api.data(f32, y))[0..t_n]);
+        }
+    }
+}
+
+test "mistral5 gate logits handle unaligned views and partial second rows" {
+    try api.requireGpu();
+    const was = api.engine.enabled;
+    api.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was);
+    const scope = api.enter(api.stream());
+    defer scope.end();
+
+    for ([_]usize{ 256, 128 }) |stride| {
+        const k = 3 * stride + stride / 32;
+        var w_buf: [776 + 4]u16 = @splat(0);
+        var x_buf: [9 * 776 + 4]u16 = @splat(0);
+        for (0..k) |j| {
+            const v: f32 = if (j % stride == 0) 1.0 else 0.0;
+            w_buf[j + 1] = @truncate(@as(u32, @bitCast(v)) >> 16);
+        }
+        for (0..9) |r| {
+            const rv: f32 = @floatFromInt(r + 1);
+            const bits: u16 = @truncate(@as(u32, @bitCast(rv)) >> 16);
+            for (0..k) |j| x_buf[1 + r * k + j] = bits;
+        }
+        const w_flat = try api.newData(&w_buf, &.{@intCast(w_buf.len)}, .bfloat16);
+        defer api.free(w_flat);
+        const x_flat = try api.newData(&x_buf, &.{@intCast(x_buf.len)}, .bfloat16);
+        defer api.free(x_flat);
+        for ([_]c_int{ 0, 1 }) |off| {
+            const w_view = try api.slice(w_flat, &.{off}, &.{off + @as(c_int, @intCast(k))}, &.{1});
+            defer api.free(w_view);
+            const w = try api.reshape(w_view, &.{ 1, @intCast(k) });
+            defer api.free(w);
+            for ([_]usize{ 1, 5, 9 }) |t_n| {
+                const len: c_int = @intCast(t_n * k);
+                const x_view = try api.slice(x_flat, &.{off}, &.{off + len}, &.{1});
+                defer api.free(x_view);
+                const x = try api.reshape(x_view, &.{ @intCast(t_n), @intCast(k) });
+                defer api.free(x);
+                const y = try gateLogits(x, w);
+                defer api.free(y);
+                const got = (try api.data(f32, y))[0..t_n];
+                for (0..t_n) |r| {
+                    var ref: f32 = 0;
+                    for (0..k) |j| {
+                        const xv = @as(f32, @bitCast(@as(u32, x_buf[@intCast(off + @as(c_int, @intCast(r * k + j)))]) << 16));
+                        const wv = @as(f32, @bitCast(@as(u32, w_buf[@intCast(off + @as(c_int, @intCast(j)))]) << 16));
+                        ref += xv * wv;
+                    }
+                    try std.testing.expectEqual(ref, got[r]);
+                }
+            }
         }
     }
 }
@@ -1144,7 +1226,7 @@ pub fn testFlashNonNaxMoeShapes() !void {
         try std.testing.expect(!qmvFits(1536, 7168, 512));
     }
     try std.testing.expectEqual(@as(c_int, 512 * 32), gateConfig(512, 1).grid[0]);
-    try std.testing.expectEqual(@as(c_int, 2), gateConfig(512, 8).grid[1]);
+    try std.testing.expectEqual(@as(c_int, 1), gateConfig(512, 8).grid[1]);
     try std.testing.expectEqual(@as(c_int, 8 * 256), gateConfig(512, 64).grid[0]);
     try std.testing.expectEqual(@as(c_int, 1), gateConfig(512, 64).grid[1]);
 }
