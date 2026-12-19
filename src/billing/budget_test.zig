@@ -2253,3 +2253,136 @@ test "chunkHoldingContext applies tail-aliasing only when canTailAliasNow holds"
     l1.open_sole_arena = false;
     try t.expect((try bills_ledger.chunkHoldingContext(&cfg, bounds, 8192, 65_536, held, budget, MockArena.iface)) != @as(?u32, 4096));
 }
+
+test "plannedRamDefaultBeside: preserves kv_offload_slab_bytes on auto-ctx RAM defaults and uses defaultKvBits on non-ledger branch" {
+    try test_note.needArchs(&.{"qwen4"});
+    const GiB: u64 = 1 << 30;
+    const saved_ctx = bills_server_state.server_config.max_context_size;
+    defer bills_server_state.server_config.max_context_size = saved_ctx;
+    bills_server_state.server_config.max_context_size = 0;
+
+    var cfg: ModelConfig = .{
+        .model_type = "qwen4_exp",
+        .max_position_embeddings = 1_048_576,
+        .num_hidden_layers = 48,
+        .full_attention_interval = 4,
+        .num_attention_heads = 16,
+        .num_key_value_heads = 2,
+        .head_dim = 256,
+        .linear_num_key_heads = 16,
+        .linear_num_value_heads = 32,
+        .linear_key_head_dim = 128,
+        .linear_value_head_dim = 128,
+        .linear_conv_kernel_dim = 4,
+        .serve_defaults = .{ .context = 262_144 },
+        .expert_streaming = true,
+        .expert_resident = true,
+        .max_concurrent = 1,
+        .cooler = .{ .for_test = true },
+    };
+    cfg.prefix_cache.stamped = true;
+    cfg.prefix_cache.plan = .{
+        .disk = .{ .mode = .off, .bytes = 0, .source = .flag },
+        .ram = .{ .enabled = false, .bytes = 0, .source = .flag },
+    };
+    const without_slab = plannedRamDefaultBeside(&cfg);
+    cfg.kv_offload_active = true;
+    cfg.kv_offload_slab_bytes = 1 * GiB;
+    const with_slab = plannedRamDefaultBeside(&cfg);
+    try testing.expectEqual(without_slab + 1 * GiB, with_slab);
+
+    // Off-ledger MLX branch respects defaultKvBits instead of hardcoded 16-bit.
+    var mcfg = cfg;
+    mcfg.cooler = .{ .for_test = false };
+    mcfg.pinned_context = 65_536;
+    mcfg.kv_offload_active = false;
+    mcfg.kv_offload_slab_bytes = 0;
+    mcfg.overrides.kv_quant = .{ .scheme = .affine, .bits = 8, .group_size = 64 };
+    const q8_beside = plannedRamDefaultBeside(&mcfg);
+    mcfg.overrides.kv_quant = .dense;
+    const fp16_beside = plannedRamDefaultBeside(&mcfg);
+    try testing.expect(q8_beside < fp16_beside);
+}
+
+test "canTailAliasNow rejects sibling static ledger with unseen==0 and sibling non-ledger Cooler model" {
+    try test_note.needArchs(&.{"qwen4"});
+    const registry_mod = @import("../model_registry.zig");
+    const ledger_mod = @import("ledger.zig");
+    const GiB: u64 = 1 << 30;
+    const saved_reg = bills_server_state.global_registry;
+    defer bills_server_state.global_registry = saved_reg;
+
+    const reg = try registry_mod.ModelRegistry.init(testing.allocator, testing.io, null, 4, 0, null);
+    defer reg.deinit();
+    bills_server_state.global_registry = reg;
+
+    var cfg: ModelConfig = .{
+        .model_type = "qwen4_exp",
+        .max_position_embeddings = 1_048_576,
+        .num_hidden_layers = 48,
+        .full_attention_interval = 4,
+        .num_attention_heads = 24,
+        .num_key_value_heads = 2,
+        .head_dim = 256,
+        .hidden_size = 2560,
+        .num_experts = 512,
+        .num_experts_per_tok = 8,
+        .linear_num_key_heads = 16,
+        .linear_num_value_heads = 32,
+        .linear_key_head_dim = 128,
+        .linear_value_head_dim = 128,
+        .linear_conv_kernel_dim = 4,
+        .expert_streaming = true,
+        .expert_cache_bytes = 24 * GiB,
+        .expert_borrow_bytes = 12 * GiB,
+        .cooler = .{ .for_test = true },
+    };
+    var l1: ledger_mod.Ledger = .{};
+    l1.setBudget(40 * GiB);
+    l1.open_sole_arena = true;
+    defer l1.letGo();
+    cfg.static_ledger = &l1;
+    defer cfg.static_ledger = null;
+
+    // Empty registry -> sole owner can tail-alias.
+    try testing.expect(bills_ledger.canTailAliasNow(&cfg));
+
+    // Sibling ready non-Cooler MLX model does NOT block tail-aliasing.
+    const mlx_entry = try reg.registerStub("mlx-sib", "/tmp/mlx-sib", 1 * GiB);
+    var mlx_cfg: ModelConfig = .{ .model_type = "qwen4_exp", .cooler = .{ .for_test = false } };
+    mlx_entry.config = &mlx_cfg;
+    mlx_entry.state = .ready;
+    defer {
+        mlx_entry.config = null;
+        mlx_entry.state = .unloaded;
+    }
+    try testing.expect(bills_ledger.canTailAliasNow(&cfg));
+
+    // Sibling ready static ledger whose unseen == 0 (seen == budget) blocks tail-aliasing.
+    var l2: ledger_mod.Ledger = .{};
+    l2.setBudget(20 * GiB);
+    l2.holdWhole(20 * GiB);
+    defer l2.letGo();
+    try testing.expectEqual(@as(u64, 0), ledger_mod.unseenBeside(&l1));
+    const led_entry = try reg.registerStub("led-sib", "/tmp/led-sib", 1 * GiB);
+    var led_cfg: ModelConfig = .{ .model_type = "qwen4_exp", .cooler = .{ .for_test = true }, .static_ledger = &l2 };
+    led_entry.config = &led_cfg;
+    led_entry.state = .ready;
+    defer {
+        led_entry.config = null;
+        led_entry.state = .unloaded;
+    }
+    try testing.expect(!bills_ledger.canTailAliasNow(&cfg));
+    led_entry.state = .unloaded;
+
+    // Sibling ready non-ledger Cooler model blocks tail-aliasing.
+    const cooler_entry = try reg.registerStub("cooler-sib", "/tmp/cooler-sib", 1 * GiB);
+    var cooler_cfg: ModelConfig = .{ .model_type = "qwen4_exp", .cooler = .{ .for_test = true } };
+    cooler_entry.config = &cooler_cfg;
+    cooler_entry.state = .ready;
+    defer {
+        cooler_entry.config = null;
+        cooler_entry.state = .unloaded;
+    }
+    try testing.expect(!bills_ledger.canTailAliasNow(&cfg));
+}

@@ -622,8 +622,10 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
                 if (settings.mtpStreamingVerdict(mtp, head_supported) == .keep)
                     params.config.stream_mtp_head = true;
             }
-            var pf_reader = streaming.PreflightReader{ .io = sch.io, .config = params.config };
-            settings.replanKvOffloadForStreamedBudget(params.config, streaming_budget.bytes, pf_reader.read());
+            var pf_reader = streaming.PreflightReader{ .io = sch.io, .config = params.config, .cedable_bytes = sch.registry.cedableLedgerBytes(params.entry.id) };
+            _ = pf_reader.read();
+            const plan_ceiling: ?u64 = if (pf_reader.readings.ceiling.planning() > 0) pf_reader.readings.ceiling.planning() else null;
+            settings.replanKvOffloadForStreamedBudget(params.config, streaming_budget.bytes, plan_ceiling);
         }
         refusal_len = 0;
         const rs = streaming.resolveStreamingBudgetPlan(sch.io, sch.allocator, .{
@@ -717,7 +719,12 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
         const weights_bytes = streaming_resident_bytes orelse streaming.modelDiskBytes(sch.io, params.model_dir);
         var reader = streaming.PreflightReader{ .io = sch.io, .config = params.config };
         var avail_bytes = reader.read();
-        settings.replanKvOffloadForHeadroom(params.config, weights_bytes, avail_bytes);
+        const cedable_pre = sch.registry.cedableLedgerBytes(params.entry.id);
+        const replan_avail: ?u64 = if (cedable_pre > 0)
+            bills_machine.FitReadings.nowForWithCedable(bills_ledger.ledgerArch(params.config), cedable_pre).preflightAvailable().bytes
+        else
+            avail_bytes;
+        settings.replanKvOffloadForHeadroom(params.config, weights_bytes, replan_avail);
         const mtp_on = settings.mtpChoiceFor(params.mtp, params.config).on;
         var priced = settings.preflightServing(params.config, weights_bytes, mtp_on, reader.last.?, sch.services.storage.load_serving_bill);
         var serving = priced.serving;
@@ -733,6 +740,7 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
                 needed;
             if (cooler_lifecycle.cedeDonorsToFit(sch.allocator, sch.registry, params.entry.id, &txn, params.config, params.warmup_eager, want_preflight, needed, false, donor_protect.hook())) {
                 avail_bytes = reader.read();
+                settings.replanKvOffloadForHeadroom(params.config, weights_bytes, avail_bytes);
                 priced = settings.preflightServing(params.config, weights_bytes, mtp_on, reader.last.?, sch.services.storage.load_serving_bill);
                 serving = priced.serving;
                 needed = priced.needed;

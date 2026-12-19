@@ -693,7 +693,8 @@ fn renderModelSnapshot(
                 settings.lookup(s.path)
             else if (streaming_candidate or arch_flags.archDeclaresLoop(effective_arch)) blk: {
                 var path_buf: [std.fs.max_path_bytes]u8 = undefined;
-                var settings = model_settings.load(allocator, io, model_settings.defaultPath(&path_buf));
+                const settings_path = if (server_state.global_registry) |r| r.settings_path orelse model_settings.defaultPath(&path_buf) else model_settings.defaultPath(&path_buf);
+                var settings = model_settings.load(allocator, io, settings_path);
                 defer settings.deinit();
                 break :blk settings.lookup(s.path);
             } else .{};
@@ -859,7 +860,7 @@ pub fn handleModels(allocator: std.mem.Allocator, stream: *Conn) !void {
 
     var path_buf: [std.fs.max_path_bytes]u8 = undefined;
     var loaded_settings: ?model_settings.Settings = if (has_stub)
-        model_settings.load(allocator, stream.io, model_settings.defaultPath(&path_buf))
+        model_settings.load(allocator, stream.io, registry.settings_path orelse model_settings.defaultPath(&path_buf))
     else
         null;
     defer if (loaded_settings) |*s| s.deinit();
@@ -903,7 +904,14 @@ pub fn handleModelGet(allocator: std.mem.Allocator, stream: *Conn, raw_id: []con
         if (registry.peekLocked(id)) |entry| snap_opt = try ModelRowSnapshot.capture(snap_arena.allocator(), entry);
     }
     if (snap_opt) |*snap| {
-        const row = try renderModelSnapshot(allocator, stream.io, snap, null);
+        var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+        var loaded_settings: ?model_settings.Settings = if (snap.* == .stub)
+            model_settings.load(allocator, stream.io, registry.settings_path orelse model_settings.defaultPath(&path_buf))
+        else
+            null;
+        defer if (loaded_settings) |*s| s.deinit();
+        const settings_ptr: ?*const model_settings.Settings = if (loaded_settings) |*s| s else null;
+        const row = try renderModelSnapshot(allocator, stream.io, snap, settings_ptr);
         defer allocator.free(row);
         try http_conn.sendResponse(stream, "200 OK", "application/json", row);
         return;
@@ -1013,7 +1021,7 @@ fn estimateForPreview(
                         .gb128 => if (limits.wired_limit >= 120_000 << 20) 108 << 30 else 96 << 30,
                         else => plan_cap,
                     };
-                    const cap = if (plan_cap > 0) @min(tier_cap, plan_cap) else tier_cap;
+                    const cap = @min(tier_cap, plan_cap);
                     if (cap > 0) break :blk @min(disk_est, cap);
                 }
             }
@@ -1037,12 +1045,22 @@ fn estimateForPreview(
             });
             const conc = @max(cfg.max_concurrent, 1);
             const mtp_choice = model_settings.MtpChoice.resolve(if (server_state.global_scheduler) |sch| sch.mtp else null, o.mtp, model_settings.default_mtp);
-            cfg.stream_mtp_head = mtp_choice.on;
+            const is_streamed_preview = @import("expert_plan.zig").expertStreamingEngaged(supports_streaming, cfg.expertStreamingRequired(), budget.bytes);
+            cfg.stream_mtp_head = if (mtp_choice.on) blk_mtp: {
+                const ships = arch_serve.shipsHead(io, allocator, cfg, path) orelse sm.has_mtp;
+                if (!ships) break :blk_mtp false;
+                if (is_streamed_preview) {
+                    const geometry = cfg.expertGeometry();
+                    const layout = @import("expert_plan.zig").quant.streamingLayoutOfDirRange(allocator, io, cfg.model_type, path, geometry.layers, geometry.first_moe_layer, geometry.last_moe_layer_excl) catch break :blk_mtp false;
+                    if (!@import("model_load/settings.zig").headLayoutSupported(cfg, layout)) break :blk_mtp false;
+                }
+                break :blk_mtp true;
+            } else false;
             const kv_flag = if (server_state.global_scheduler) |sch| sch.kv_quant else null;
             const kv_launch = bills_policy.kvCacheForLaunch(cfg, kv_flag);
             const kv_bits: u8 = if (kv_launch.config.isQuant()) kv_launch.config.bits else 16;
             const total_room: u64 = blk: {
-                const ceiling = if (on_ledger) bills_machine.ceilingNowStatic().planning() else metrics.getTotalMemBytes();
+                const ceiling = (if (on_ledger) bills_machine.ceilingNowStatic() else bills_machine.ceilingNow()).planning();
                 break :blk if (ceiling > 0) ceiling else metrics.getTotalMemBytes();
             };
             const avail_room: u64 = if (supports_streaming)

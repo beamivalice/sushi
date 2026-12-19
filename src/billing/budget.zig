@@ -521,7 +521,8 @@ pub fn plannedRamDefaultBeside(config: *const ModelConfig) u64 {
             @min(arch_config.staticChunkMax(config), settings_resolve.chunk_rung_top),
         .refused => @min(arch_config.staticChunkMax(config), settings_resolve.chunk_rung_top),
     };
-    const reqs: u64 = if (bills_ledger.ledgerTermsAt(config, bills_policy.defaultKvBits(config), chunk)) |terms|
+    const kv_bits = bills_policy.defaultKvBits(config);
+    const reqs: u64 = if (bills_ledger.ledgerTermsAt(config, kv_bits, chunk)) |terms|
         if (conc > 1) @max(terms.at(def_ctx), conc *| terms.at(auto_conc_floor)) else terms.at(def_ctx)
     else blk: {
         var probe = config.*;
@@ -532,19 +533,18 @@ pub fn plannedRamDefaultBeside(config: *const ModelConfig) u64 {
             &probe,
             def_ctx,
             0,
-            16,
+            kv_bits,
             floor_chunk,
             .{},
         );
-        const kv_bits = bills_policy.defaultKvBits(config);
         const slot_floor = bills_policy.sessionBytesPerToken(config, kv_bits) *| auto_conc_floor +| bills_policy.slotRingBytes(config, kv_bits);
         const conc_floor = if (conc > 1)
-            bills_mlx.prefillNeededAtChunk(&probe, auto_conc_floor, 0, 16, floor_chunk, .{}) +| (conc -| 1) *| slot_floor
+            bills_mlx.prefillNeededAtChunk(&probe, auto_conc_floor, 0, kv_bits, floor_chunk, .{}) +| (conc -| 1) *| slot_floor
         else
             0;
         break :blk @max(one, conc_floor);
     };
-    return @max(reqs +| config.expert_vision_encode_bytes, budget_beside) +| streamed_cooler;
+    return @max(reqs +| config.expert_vision_encode_bytes +| config.kv_offload_slab_bytes, budget_beside) +| streamed_cooler;
 }
 
 /// Plan-aware `ramDefaultBudget`: evaluates `plannedRamDefaultBeside` at each candidate weights budget so

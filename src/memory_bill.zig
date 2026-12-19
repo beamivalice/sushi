@@ -1430,7 +1430,8 @@ pub fn compute(
     config.keeps_tower = vision_on;
     settings_resolve.resolveConcurrencyWith(&config, resolve_env);
     const available = resolve_env.total_mem_bytes orelse status.getTotalMemBytes();
-    bill_env.planKvOffload(&config, @intCast(bills_policy.defaultKvBits(&config)), if (wants_stream_plan) @min(available, effective_budget) / 4 else available);
+    const kv_offload_budget: u64 = if (given_mem_budget > 0) effective_budget else if (opts.ssd_budget_bytes > 0) opts.ssd_budget_bytes else effective_budget;
+    bill_env.planKvOffload(&config, @intCast(bills_policy.defaultKvBits(&config)), if (wants_stream_plan) @min(available, kv_offload_budget) / 4 else available);
 
     const kv_cfg = bills_policy.configuredKvQuantFor(&config);
     const kv_bits = bills_policy.defaultKvBits(&config);
@@ -1577,6 +1578,19 @@ pub fn compute(
             if (opts.ctx_size == 0 and ssd_bill.max_fitting_context >= 256) {
                 report.effective_context_tokens = ssd_bill.max_fitting_context;
                 report.max_fitting_context_tokens = @min(report.max_fitting_context_tokens, ssd_bill.max_fitting_context);
+                const conc: u64 = @max(1, report.max_concurrent);
+                const capped_ctx = report.effective_context_tokens;
+                if (is_ledger) {
+                    if (bills_ledger.ledgerTermsAt(&config, kv_bits, report.admitted_chunk_rows)) |terms| {
+                        report.kv_per_request_bytes = if (capped_ctx > 0) terms.at(capped_ctx) else terms.fixed +| terms.points;
+                    } else {
+                        report.kv_per_request_bytes = report.request_fixed_bytes +| report.request_points_bytes +| report.kv_bytes_per_token *| capped_ctx;
+                    }
+                } else {
+                    report.kv_per_request_bytes = report.request_fixed_bytes +| report.kv_bytes_per_token *| capped_ctx;
+                }
+                report.kv_total_bytes = conc *| report.kv_per_request_bytes;
+                report.total_need_bytes = report.model_bill_bytes +| report.kv_total_bytes;
                 ssd_bill = arch_kv_offload.ssdSpillBill(&config, @intCast(kv_bits), report.effective_context_tokens, report.max_concurrent, free_bytes);
             } else {
                 report.fits = false;

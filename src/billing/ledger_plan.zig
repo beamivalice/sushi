@@ -11,6 +11,7 @@ const model_settings = @import("../model_settings.zig");
 const ledger_mod = @import("ledger.zig");
 const prefill_plan = @import("../prefill_plan.zig");
 const launch_state = @import("../server_state.zig");
+const gpu_mem = @import("../gpu_mem.zig");
 const bills_machine = @import("machine.zig");
 const bills_policy = @import("policy.zig");
 
@@ -350,9 +351,43 @@ pub fn streamedPreferredChunkCapFor(config: *const model_mod.ModelConfig, b: Chu
     return streamedPreferredChunkCap(b);
 }
 
+/// True when another model already owns the shared Cooler wide arena or has a live static ledger:
+/// - checks `ledger_mod.unseenBeside(config.static_ledger) != 0` for any other static ledger holding unseen bytes;
+/// - on GPU builds before `static_bill.open` attaches `config.static_ledger`, checks `gpu_mem.engineHeld().arena != 0`
+///   (matching `static_bill.open`'s `b.held.arena == 0` and `ArenaHost.mount`'s `wide_baseline == null` gate);
+/// - scans `launch_state.global_registry` (when present) for any sibling `.ready` entry on a static ledger
+///   (catching `unseen == 0` siblings) or on Cooler (`cooler_side.onEngine`), using `tryLock` so a contended
+///   caller never deadlocks.
+fn otherModelHoldsSharedArena(config: *const model_mod.ModelConfig) bool {
+    if (ledger_mod.unseenBeside(config.static_ledger) != 0) return true;
+    if (config.static_ledger == null) {
+        if (comptime !@import("build_options").host_tier) {
+            if (gpu_mem.engineHeld().arena != 0) return true;
+        }
+    }
+    if (launch_state.global_registry) |reg| {
+        if (reg.mutex.tryLock()) {
+            defer reg.mutex.unlock(reg.io);
+            var it = reg.entries.valueIterator();
+            while (it.next()) |ep| {
+                const e = ep.*;
+                if (e.state != .ready) continue;
+                const ec = e.config orelse continue;
+                if (ec == config) continue;
+                if (config.static_ledger != null and ec.static_ledger == config.static_ledger) continue;
+                if (ec.static_ledger != null or cooler_side.onEngine(ec)) return true;
+            }
+        } else {
+            return true;
+        }
+    }
+    return false;
+}
+
 /// Whether `chooseLedgerPrefillChunk` / `streamedWiderChunkHint` may credit tail-aliasing for this load:
 /// requires `tailAliasesWideArena(config)`, sole ownership of the shared wide arena (`choice.can_tail_alias` when
-/// provided, else `l.open_sole_arena` on an open `static_ledger`), and no other active static ledger.
+/// provided, else `l.open_sole_arena` on an open `static_ledger`), and no sibling static ledger or Cooler model
+/// already holding the shared wide arena.
 fn choiceCanTailAlias(config: *const model_mod.ModelConfig, choice: anytype) bool {
     if (!tailAliasesWideArena(config)) return false;
     const C = @TypeOf(choice);
@@ -362,7 +397,7 @@ fn choiceCanTailAlias(config: *const model_mod.ModelConfig, choice: anytype) boo
     } else if (config.static_ledger) |l| {
         if (!l.open_sole_arena) return false;
     }
-    return ledger_mod.unseenBeside(config.static_ledger) == 0;
+    return !otherModelHoldsSharedArena(config);
 }
 
 /// Whether tail-aliasing credit is currently legal for `config`: requires `tailAliasesWideArena(config)`,

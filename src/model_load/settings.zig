@@ -148,8 +148,15 @@ pub fn replanKvOffloadForHeadroom(config: *ModelConfig, weights_bytes: u64, avai
     const kv_bits: u8 = @intCast(bills_policy.defaultKvBits(config));
     const min_bytes: u64 = if (arch_kv_offload.minSlabPool(config, kv_bits)) |m| m.min_bytes else 0;
     const cap_slab = @max(prev_slab, min_bytes);
-    if (config.expert_streaming and prev_slab > 0 and server_state.kvOffloadRamOverrideBytes() == 0 and config.kv_offload_slab_bytes > cap_slab) {
-        config.kv_offload_slab_bytes = cap_slab;
+    if (config.expert_streaming and prev_slab > 0 and server_state.kvOffloadRamOverrideBytes() == 0) {
+        if (config.kv_offload_slab_bytes > cap_slab) config.kv_offload_slab_bytes = cap_slab;
+        if (config.kv_offload_slab_bytes > prev_slab) {
+            log.warn("[kv-offload] slab pool raised from {d} MiB to admission minimum {d} MiB (exceeds solved reserve by {d} MiB)\n", .{
+                prev_slab >> 20,
+                config.kv_offload_slab_bytes >> 20,
+                (config.kv_offload_slab_bytes - prev_slab) >> 20,
+            });
+        }
     }
 }
 
