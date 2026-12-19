@@ -535,7 +535,7 @@ async function chartPicker(browser) {
     const { page, errors, context } = await openPage(browser, '/dashboard', { mode: 'advanced' });
     await page.waitForFunction(() => /Live/.test(document.getElementById('dashStatus').textContent));
     const all = await shown(page);
-    assert.equal(all.length, 10, 'Advanced shows all 10 balanced reporting cards until a choice is made');
+    assert.equal(all.length, 11, 'Advanced shows all 11 balanced reporting cards until a choice is made');
     const widths = await page.evaluate(() => {
       const grid = document.getElementById('dashCharts').getBoundingClientRect(), gap = parseFloat(getComputedStyle(document.getElementById('dashCharts')).columnGap);
       return { half: (grid.width - gap) / 2, cards: [...document.querySelectorAll('#dashCharts .chart:not([hidden])')].map((c) => [c.dataset.chart, c.getBoundingClientRect().width]) };
@@ -815,7 +815,7 @@ async function chartAudit(browser) {
     assert.match(await textOf(page, 'dashHLen'), /Not reported by this server/, 'a histogram the server does not export says so instead of drawing nothing');
     assert.equal(await page.getByRole('group', { name: 'Prompt cache health' }).count(), 1, 'each chart card is a named group');
     const named = await page.$$eval('#dashCharts .chart[role="group"]', (cards) => cards.map((c) => [c.getAttribute('aria-label'), c.querySelector('h2 [data-tip]').textContent.replace(/ \([^)]*\)$/, '')]));
-    assert.equal(named.length, 10, 'chart cards');
+    assert.equal(named.length, 11, 'chart cards');
     assert.deepEqual(named.filter(([a, t]) => a !== t), [], 'a chart has one name: the picker, the card and its title agree');
     assert.deepEqual(errors, []);
     await context.close();
@@ -825,7 +825,7 @@ async function chartAudit(browser) {
     const { page, errors, context } = await openPage(browser, '/dashboard', { mode: 'advanced', specData: specFixture() });
     await page.waitForFunction(() => /Live/.test(document.getElementById('dashStatus').textContent));
     const titles = await page.$$eval('#dashCharts .chart', (cards) => cards.map((c) => { const a = c.querySelector('h2 [data-tip]'); return { id: c.dataset.chart, tip: a?.dataset.tip ?? '', tab: a?.tabIndex }; }));
-    assert.equal(titles.length, 10, 'every chart was checked');
+    assert.equal(titles.length, 11, 'every chart was checked');
     for (const t of titles) assert.ok(t.tip.length > 20 && t.tab === 0, `${t.id}: its title has a focusable tooltip`);
     const heads = await page.$$eval('table.sessions thead th', (ths) => ths.filter((th) => th.textContent.trim()).map((th) => ({ text: th.textContent, tip: th.querySelector('[data-tip]')?.dataset.tip ?? '' })));
     for (const h of heads) assert.ok(h.tip.length > 10, `Sessions column ${h.text} has a tooltip`);
@@ -865,6 +865,7 @@ async function chartAudit(browser) {
     const charts = await page.$$eval('#dashCharts .chart', (cards) => Object.fromEntries(cards.map((c) => [c.dataset.chart, c.querySelector('h2 [data-tip]')?.dataset.term ?? ''])));
     const chartTerms = {
       prefill: /prefill/, decode: /decode/, gpu: /utilization/, memory: /footprint.*MLX active.*MLX cache/,
+      bandwidth: /eff_bw_mbps.*soc_peak_mem_bw_gbps/,
       requests: /prefill.*batched/, latency: /TTFT.*prefill.*decode.*e2e.*requests_.*decode_serial/,
       cachereuse: /prefix cache.*hit.*computed.*evict.*prefix_cache_writes/, length: /prompt_tokens.*output_tokens/,
       specaccept: /draft acceptance.*MTP.*DFlash2.*DSpark.*verifier rows/, experts: /expert cache/,
@@ -959,7 +960,7 @@ const RETIRED_REPLY = /\\brepl(?:y|ies)\\s+(?:speed|length|tok|done|[\\d-])|\\br
 const ALL_ON = { 'sushi-dash:charts': JSON.stringify({ order: [], hidden: [] }) };
 // The merged cards: a saved choice that names the cards they replaced migrates, motion honours reduced motion and a
 // hidden tab, and an empty server gets a readable note in every card.
-const MERGED_IDS = ['prefill', 'decode', 'gpu', 'memory', 'requests', 'latency', 'cachereuse', 'length', 'specaccept', 'experts'];
+const MERGED_IDS = ['prefill', 'decode', 'gpu', 'memory', 'bandwidth', 'requests', 'latency', 'cachereuse', 'length', 'specaccept', 'experts'];
 // The Expert streaming card: hits and SSD reads as bars of the routes, the rates between polls in its foot, and a line
 // saying why it is empty on a server that streams nothing.
 async function expertCard(browser) {
@@ -1031,22 +1032,22 @@ async function dashboardV2(browser) {
   {
     const { page, errors, context } = await openPage(browser, '/dashboard', { mode: 'advanced' });
     await live(page);
-    assert.deepEqual(await page.$$eval('#dashCharts .chart', (c) => c.map((x) => x.dataset.chart)), MERGED_IDS, 'ten cards, two per row in this order');
-    assert.deepEqual(await shown(page), MERGED_IDS, 'Advanced shows all 10 balanced cards until a choice is made');
+    assert.deepEqual(await page.$$eval('#dashCharts .chart', (c) => c.map((x) => x.dataset.chart)), MERGED_IDS, 'eleven cards in this order');
+    assert.deepEqual(await shown(page), MERGED_IDS, 'Advanced shows all 11 reporting cards until a choice is made');
     assert.equal(await page.isVisible('.cm-strip'), true, 'unified runtime strip stays visible in Advanced mode');
     assert.ok(await page.$eval('.cm-strip', (el) => el.getBoundingClientRect().height < 70), 'runtime strip stays compact (< 70px)');
     const wrapped = await page.$$eval('section.adv.tiles .tile .k', (ks) => ks.filter((k) => k.offsetHeight > 1.5 * parseFloat(getComputedStyle(k).lineHeight)).map((k) => k.textContent));
     assert.deepEqual(wrapped, [], 'every KPI tile label fits on one line');
     await page.click('#dashChartsBtn');
-    assert.deepEqual((await page.$$eval('#dashPickList input', (c) => c.map((x) => x.dataset.chart))).sort(), [...MERGED_IDS].sort(), 'the picker lists all 10 merged cards');
+    assert.deepEqual((await page.$$eval('#dashPickList input', (c) => c.map((x) => x.dataset.chart))).sort(), [...MERGED_IDS].sort(), 'the picker lists all 11 cards');
     assert.equal(await page.locator('#dashPickList .pick-group').count(), 4, 'the picker groups cards into 4 domains');
-    assert.equal(await page.textContent('#dashPickCount'), '10 / 10 shown');
+    assert.equal(await page.textContent('#dashPickCount'), '11 / 11 shown');
     await page.click('#dashPickEssentials');
     assert.deepEqual(await shown(page), ['prefill', 'decode', 'gpu', 'memory'], 'Essentials (4) preset keeps the 4 primary charts');
-    assert.equal(await page.textContent('#dashPickCount'), '4 / 10 shown');
+    assert.equal(await page.textContent('#dashPickCount'), '4 / 11 shown');
     await page.click('#dashPickAll');
-    assert.equal((await shown(page)).length, 10, 'All 10 preset restores all 10 charts');
-    assert.equal(await page.textContent('#dashPickCount'), '10 / 10 shown');
+    assert.equal((await shown(page)).length, 11, 'All 11 preset restores all 11 charts');
+    assert.equal(await page.textContent('#dashPickCount'), '11 / 11 shown');
     assert.deepEqual(errors, []);
     await context.close();
   }
@@ -1056,9 +1057,9 @@ async function dashboardV2(browser) {
     const hidden = ['ttft', 'e2e', 'latency', 'outcomes', 'serial', 'memsplit', 'memory', 'otok', 'specrows', 'cachewrites'];
     const { page, errors, context } = await openPage(browser, '/dashboard', { mode: 'advanced', storage: { 'sushi-dash:charts': JSON.stringify({ order: old, hidden }) } });
     await live(page);
-    assert.deepEqual(await shown(page), ['prefill', 'decode', 'requests', 'gpu', 'specaccept', 'cachereuse', 'length', 'experts'], 'merged cards take the first place of any part; one hides only when every part was hidden');
+    assert.deepEqual(await shown(page), ['prefill', 'decode', 'requests', 'gpu', 'specaccept', 'cachereuse', 'length', 'bandwidth', 'experts'], 'merged cards take the first place of any part; one hides only when every part was hidden');
     const saved = await page.evaluate(() => JSON.parse(localStorage.getItem('sushi-dash:charts')));
-    assert.deepEqual([...saved.order].sort(), MERGED_IDS.filter((id) => id !== 'experts').sort(), 'the stored order is rewritten with the merged ids only (a card added since is shown, not stored)');
+    assert.deepEqual([...saved.order].sort(), MERGED_IDS.filter((id) => id !== 'experts' && id !== 'bandwidth').sort(), 'the stored order is rewritten with the merged ids only (a card added since is shown, not stored)');
     assert.deepEqual([...saved.hidden].sort(), ['latency', 'memory'], 'and so is the hidden list');
     const blanks = await page.$$eval('#dashCharts .chart:not([hidden])', (cards) => cards.filter((c) => !c.querySelector('h2 [data-tip]')?.textContent || c.getBoundingClientRect().height < 150).map((c) => c.dataset.chart));
     assert.deepEqual(blanks, [], 'no migrated card is blank');
@@ -2149,6 +2150,11 @@ async function main() {
       await page.route(`${ORIGIN}/**`, (route) => route.fulfill({ status: 200, contentType: 'text/html; charset=utf-8', body: html }));
       await page.addInitScript(() => {
         localStorage.setItem('sushi-ui-mode', 'advanced');
+        window.__axis = {};
+        const realClear = CanvasRenderingContext2D.prototype.clearRect;
+        CanvasRenderingContext2D.prototype.clearRect = function (...args) { window.__axis[this.canvas.id] = []; return realClear.apply(this, args); };
+        const realText = CanvasRenderingContext2D.prototype.fillText;
+        CanvasRenderingContext2D.prototype.fillText = function (text, ...args) { window.__axis[this.canvas.id]?.push(String(text)); return realText.call(this, text, ...args); };
         const GiB = 1024 ** 3;
         const now = Date.now();
         window.__bwPoll = 0;
@@ -2160,7 +2166,15 @@ async function main() {
             window.__bwPoll += 1;
             const p = window.__bwPoll;
             return Promise.resolve(new Response(JSON.stringify({
-              history: { started_ms: now - 30_000, samples: [[now, 100 * p, 0, 1, 0, 0, 1, 92, 32 * 1024, 24 * GiB, 2 * GiB, 1500, 452_500, 4_800]] },
+              history: {
+                started_ms: now - 30_000,
+                fields: ['t_ms', 'gen_tokens', 'prefill_tokens', 'running', 'waiting', 'prefilling', 'batched', 'gpu_pct', 'memory_mb', 'mlx_active', 'mlx_cache', 'gpu_mhz', 'eff_bw_mbps', 'ssd_read_mbps'],
+                samples: [
+                  [now - 4_000, 50, 0, 1, 0, 0, 1, 90, 32 * 1024, 24 * GiB, 2 * GiB, 1500, 440_000, 4_200],
+                  [now - 2_000, 100, 0, 1, 0, 0, 1, 92, 32 * 1024, 24 * GiB, 2 * GiB, 1500, 452_500, 4_800],
+                  [now, 100 * p, 0, 1, 0, 0, 1, 92, 32 * 1024, 24 * GiB, 2 * GiB, 1500, 452_500, 4_800],
+                ],
+              },
               gauges: {
                 memory_mb: 32 * 1024, requests_running: 1, requests_decoding: 1, requests_waiting: 0,
                 gpu_utilization_pct: 92, gpu_clock_mhz: 1500, gpu_clock_max_mhz: 1620,
@@ -2184,12 +2198,17 @@ async function main() {
       });
       await page.goto(`${ORIGIN}/dashboard`, { waitUntil: 'domcontentloaded' });
       await page.waitForFunction(() => /452\.5/.test(document.getElementById('dashTBw')?.textContent || ''));
+      await page.waitForFunction(() => (window.__axis.dashCBw ?? []).some((t) => /614 GB\/s SoC peak/.test(t)), null, { timeout: 10000 });
       const wide = await page.evaluate(() => ({
         val: document.getElementById('dashTBw').innerText.replace(/\s+/g, ' ').trim(),
         sub: document.getElementById('dashTBwS').innerText.trim(),
         ssd: document.getElementById('dashTBwSsd').innerText.trim(),
         ssdHidden: document.getElementById('dashTBwSsd').hidden,
         tip: document.querySelector('[data-tile="bw"]').getAttribute('data-tip'),
+        chartPill: document.getElementById('dashCardPillBandwidth').innerText.trim(),
+        chartPeakLegend: document.getElementById('dashCBwPeakL').innerText.trim(),
+        chartPeakHidden: document.getElementById('dashCBwPeakK').hidden,
+        chartAxis: window.__axis.dashCBw ?? [],
         hasDecodeWord: /\bdecode\b/i.test(document.getElementById('dashPanel').innerText),
       }));
       assert.equal(wide.val, '452.5 GB/s');
@@ -2197,9 +2216,23 @@ async function main() {
       assert.equal(wide.ssdHidden, false);
       assert.match(wide.ssd, /GB\/s SSD$/);
       assert.ok(wide.tip.includes('Estimated active weights + KV read per decode step (not hardware DRAM counters)'));
+      assert.equal(wide.chartPill, '452.5 GB/s · 74%');
+      assert.equal(wide.chartPeakHidden, false);
+      assert.equal(wide.chartPeakLegend, '614 GB/s peak');
+      assert.ok(wide.chartAxis.includes('614 GB/s SoC peak'), `bandwidth chart marks SoC peak (${wide.chartAxis})`);
       assert.equal(wide.hasDecodeWord, false, 'no visible "decode" word in Dashboard text');
 
-      // Narrow screen (390 px) must keep zero horizontal overflow with the 3-tile Hardware & Memory group.
+      // Keyboard-scrubbing #dashCBw opens the hover tooltip with Eff. BW, % of SoC peak, and SSD expert read.
+      await page.locator('#dashCBw').focus();
+      await page.keyboard.press('ArrowLeft');
+      await page.waitForFunction(() => document.getElementById('dashTip').style.display === 'block', null, { timeout: 5000 });
+      const bwTip = await page.textContent('#dashTip');
+      assert.match(bwTip, /Effective memory bandwidth.*452\.5 GB\/s/, `bandwidth tooltip shows GB/s (${bwTip})`);
+      assert.match(bwTip, /Share of SoC peak.*74% of 614 GB\/s/, `bandwidth tooltip shows % of peak (${bwTip})`);
+      assert.match(bwTip, /SSD expert read.*4\.8 GB\/s/, `bandwidth tooltip shows SSD read when streaming (${bwTip})`);
+      await page.keyboard.press('Escape');
+
+      // Narrow screen (390 px) must keep zero horizontal overflow with the 3-tile Hardware & Memory group & bandwidth chart.
       await page.setViewportSize({ width: 390, height: 844 });
       await page.waitForTimeout(200);
       const overflow = await page.evaluate(() => document.getElementById('dashPanel').scrollWidth - document.getElementById('dashPanel').clientWidth);

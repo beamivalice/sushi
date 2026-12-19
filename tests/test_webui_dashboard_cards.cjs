@@ -187,7 +187,7 @@ function extractFn(src, startSig, endSig) {
   });
   vm.runInContext(snippet + '\nthis.ALL = ALL; this.MERGED = MERGED; this.COMPACT_SET = COMPACT_SET; this.ADVANCED_OFF = ADVANCED_OFF; this.migrateLayout = migrateLayout;', ctx);
 
-  assert.deepEqual([...ctx.ALL], ['prefill', 'decode', 'gpu', 'memory', 'requests', 'latency', 'cachereuse', 'length', 'specaccept', 'experts']);
+  assert.deepEqual([...ctx.ALL], ['prefill', 'decode', 'gpu', 'memory', 'bandwidth', 'requests', 'latency', 'cachereuse', 'length', 'specaccept', 'experts']);
   assert.deepEqual([...ctx.COMPACT_SET], ['prefill', 'decode', 'gpu', 'memory']);
   assert.deepEqual([...ctx.ADVANCED_OFF], []);
 
@@ -1163,6 +1163,79 @@ function collectElements(root, pred, out = []) {
     assert.equal(d8.getElementById('dashTBwSsd').hidden, true, 'SSD read line hidden when not streaming');
     assert.equal(d8.getElementById('dashCmMemBw').textContent, 'Eff. Mem BW 312.4 GB/s');
     assert.equal(d8.getElementById('dashCmMemBw').textContent.includes('%'), false);
+    assert.equal(d8.getElementById('dashCardPillBandwidth').textContent, '312.4 GB/s', 'bandwidth chart pill omits % when SoC peak is unknown');
+    assert.equal(d8.getElementById('dashCardPillBandwidth').dataset.tone, 'ok');
+    assert.equal(d8.getElementById('dashCBwPeakK').hidden, true, 'SoC peak legend hidden when SoC peak is unknown');
+
+    // 8E. Effective Memory Bandwidth vs Time chart panel: history ingestion (default + reordered + omitted fields),
+    //     pill live/idle transitions, and SoC peak legend sync.
+    const bwCard = d8.querySelector('[data-chart="bandwidth"]');
+    assert.ok(bwCard, 'Dashboard includes Effective memory bandwidth chart card');
+    assert.equal(bwCard.dataset.domain, 'hardware');
+    assert.ok(d8.getElementById('dashCBw'), 'Effective memory bandwidth card has canvas #dashCBw');
+
+    // Active burst followed by idle sample in history ring (default column order, 14 fields)
+    dash8.update({
+      history: {
+        started_ms: baseNow - 20_000,
+        fields: ['t_ms', 'gen_tokens', 'prefill_tokens', 'running', 'waiting', 'prefilling', 'batched', 'gpu_pct', 'memory_mb', 'mlx_active', 'mlx_cache', 'gpu_mhz', 'eff_bw_mbps', 'ssd_read_mbps'],
+        samples: [
+          [baseNow - 6_000, 100, 0, 1, 0, 0, 1, 95, 32 * 1024, 24e9, 2e9, 1500, 452_500, 4_800],
+          [baseNow - 4_000, 200, 0, 1, 0, 0, 1, 96, 32 * 1024, 24e9, 2e9, 1500, 468_000, 3_200],
+          [baseNow - 2_000, 200, 0, 0, 0, 0, 0, 5, 32 * 1024, 24e9, 2e9, 0, 0, 0],
+        ],
+      },
+      gauges: { requests_running: 1, requests_decoding: 1, requests_waiting: 0, gpu_utilization_pct: 96, memory_mb: 32 * 1024, soc_peak_mem_bw_gbps: 614, decode_eff_bw_mbps: 452_500, ssd_read_mbps: 4_800 },
+      counters: { decode_steps_total: 10, decode_step_bytes_total: 181_000_000_000, decode_step_ns_total: 400_000_000 },
+      histograms: {},
+      expert_stream: { engines: 1, cache_bytes: 12e9, forwards: 10, forward_ns: 4e8, routes: 1000, hits: 850, fill_bytes: 2e9, fill_ns: 4e7, ssd_read_bytes: 4_000_000_000 },
+      requests: [],
+      sessions: [],
+    }, true);
+    assert.deepEqual([...dash8.series.bw], [452.5, 468, 0], 'series.bw converts eff_bw_mbps (SI MB/s) to GB/s and keeps 0 when idle');
+    assert.deepEqual([...dash8.series.ssdBw], [4.8, 3.2, 0], 'series.ssdBw converts ssd_read_mbps (SI MB/s) to GB/s');
+    assert.equal(d8.getElementById('dashCardPillBandwidth').textContent, '452.5 GB/s · 74%');
+    assert.equal(d8.getElementById('dashCardPillBandwidth').dataset.tone, 'ok');
+    assert.equal(d8.getElementById('dashCBwPeakK').hidden, false, 'SoC peak legend shown when peak is known');
+    assert.equal(d8.getElementById('dashCBwPeakL').textContent, '614 GB/s peak');
+
+    // Reordered history.fields still extracts eff_bw_mbps & ssd_read_mbps accurately, and idle resets pill to Idle
+    dash8.update({
+      history: {
+        started_ms: baseNow - 20_000,
+        fields: ['eff_bw_mbps', 'ssd_read_mbps', 't_ms', 'gen_tokens', 'prefill_tokens', 'running', 'waiting', 'prefilling', 'batched', 'gpu_pct', 'memory_mb', 'mlx_active', 'mlx_cache', 'gpu_mhz'],
+        samples: [
+          [512_000, 6_400, baseNow, 250, 0, 0, 0, 0, 0, 8, 32 * 1024, 24e9, 2e9, 0],
+        ],
+      },
+      gauges: { requests_running: 0, requests_decoding: 0, requests_waiting: 0, gpu_utilization_pct: 8, memory_mb: 32 * 1024, soc_peak_mem_bw_gbps: 614, decode_eff_bw_mbps: 0, ssd_read_mbps: 0 },
+      counters: { decode_steps_total: 10, decode_step_bytes_total: 181_000_000_000, decode_step_ns_total: 400_000_000 },
+      histograms: {},
+      expert_stream: { engines: 1, cache_bytes: 12e9, forwards: 10, forward_ns: 4e8, routes: 1000, hits: 850, fill_bytes: 2e9, fill_ns: 4e7, ssd_read_bytes: 4_000_000_000 },
+      requests: [],
+      sessions: [],
+    }, false);
+    assert.equal(dash8.series.bw.at(-1), 512, 'reordered history.fields resolves eff_bw_mbps by name');
+    assert.equal(dash8.series.ssdBw.at(-1), 6.4, 'reordered history.fields resolves ssd_read_mbps by name');
+    assert.equal(d8.getElementById('dashCardPillBandwidth').textContent, 'Idle');
+    assert.equal(d8.getElementById('dashCardPillBandwidth').dataset.tone, 'neutral');
+
+    // Older server omitting eff_bw_mbps / ssd_read_mbps gracefully ingests 0 without NaN
+    dash8.update({
+      history: {
+        started_ms: baseNow - 20_000,
+        fields: ['t_ms', 'gen_tokens', 'prefill_tokens', 'running', 'waiting', 'prefilling', 'batched', 'gpu_pct', 'memory_mb', 'mlx_active', 'mlx_cache', 'gpu_mhz'],
+        samples: [[baseNow + 2_000, 250, 0, 0, 0, 0, 0, 4, 32 * 1024, 24e9, 2e9, 0]],
+      },
+      gauges: { requests_running: 0, requests_decoding: 0, requests_waiting: 0, gpu_utilization_pct: 4, memory_mb: 32 * 1024 },
+      counters: {},
+      histograms: {},
+      requests: [],
+      sessions: [],
+    }, false);
+    assert.equal(dash8.series.bw.at(-1), 0, 'missing eff_bw_mbps defaults cleanly to 0');
+    assert.equal(dash8.series.ssdBw.at(-1), 0, 'missing ssd_read_mbps defaults cleanly to 0');
+    assert.equal(/\bdecode\b/i.test(d8.getElementById('dashPanel').textContent), false, 'no visible "decode" word with bandwidth chart active');
   }
 
   // Flush any remaining cancel timers harmlessly
