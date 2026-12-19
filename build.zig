@@ -114,6 +114,7 @@ pub fn build(b: *std.Build) void {
     const stb_mod = addCHeaderModule(b, b.path("lib/stb_image.h"), b.path("lib"), target, optimize, strip);
     const webp_obj = addWebpObject(b, target, optimize, strip);
     const webp_abi_mod = addWebpAbiModule(b, target, optimize, strip);
+    const native_shims = addNativeShims(b, target, optimize, strip, macos_sdk, macos_sdk_frameworks);
     const device_mod = addDeviceModule(b, target, optimize, strip);
     const webui_mod = webui_gen.addWebuiModule(b, target, optimize, strip);
 
@@ -133,7 +134,7 @@ pub fn build(b: *std.Build) void {
         .strip = strip,
         .imports = serve_imports,
     });
-    attachEngineDeps(b, mod, webp_obj, target, optimize, strip, macos_sdk, macos_sdk_frameworks, enable_mlx);
+    attachEngineDeps(b, mod, webp_obj, native_shims, target, macos_sdk_frameworks, enable_mlx);
     _ = addExl3Module(b, mod, device_mod, target, optimize, strip);
 
     const exe = b.addExecutable(.{ .name = "sushi", .root_module = mod });
@@ -160,7 +161,7 @@ pub fn build(b: *std.Build) void {
         engine_step.dependOn(&b.addFail("engine-dylib links no MLX: pass -Denable-mlx=false").step);
     } else {
         const engine_mod = b.createModule(.{ .root_source_file = b.path("src/engine_dylib.zig"), .target = target, .optimize = optimize, .strip = strip, .imports = serve_imports });
-        attachEngineDeps(b, engine_mod, webp_obj, target, optimize, strip, macos_sdk, macos_sdk_frameworks, false);
+        attachEngineDeps(b, engine_mod, webp_obj, native_shims, target, macos_sdk_frameworks, false);
         _ = addExl3Module(b, engine_mod, device_mod, target, optimize, strip);
         const engine_lib = b.addLibrary(.{ .linkage = .dynamic, .name = "sushi_engine", .root_module = engine_mod });
         engine_lib.headerpad_max_install_names = true;
@@ -183,10 +184,10 @@ pub fn build(b: *std.Build) void {
             ship_engine_digest_mod,
             version_options_mod,
             device_mod,
+            native_shims,
             target,
             optimize,
             strip,
-            macos_sdk,
             macos_sdk_frameworks,
         );
         const install_bento = b.addInstallArtifact(bento_exe, .{});
@@ -210,7 +211,6 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
         .strip = strip,
-        .macos_sdk = macos_sdk,
         .macos_sdk_frameworks = macos_sdk_frameworks,
         .opts_cfg = opts_cfg,
         .archs = archs,
@@ -222,6 +222,7 @@ pub fn build(b: *std.Build) void {
         .stb_mod = stb_mod,
         .webp_mod = webp_abi_mod,
         .webp_obj = webp_obj,
+        .native_shims = native_shims,
         .device_mod = device_mod,
     };
     const exl3_test_mod = makeMlxTestModule(test_env, "src/tests_exl3_host.zig", false, false, false, null, enable_mlx).exl3;
@@ -316,15 +317,14 @@ pub fn build(b: *std.Build) void {
         if (bucket.needs_engine_deps) {
             _ = addExl3Module(b, host_mod, device_mod, target, optimize, strip);
             host_mod.addImport("stb", stb_mod);
-            host_mod.addCSourceFile(.{ .file = b.path("lib/stb_image_impl.c"), .flags = &.{"-O2"} });
-            if (bucket.has_arch_bills) host_mod.addCSourceFile(.{ .file = b.path("lib/dflash_cache_space.c"), .flags = &.{"-O2"} });
-            host_mod.addCSourceFile(.{ .file = b.path("lib/volume_space.m"), .flags = &.{ "-O2", "-fobjc-arc" } });
-            addVideoFrames(b, host_mod);
+            host_mod.linkLibrary(native_shims.media);
+            if (bucket.has_arch_bills) host_mod.linkLibrary(native_shims.dflash_cache_space);
+            host_mod.linkLibrary(native_shims.volume_space);
+            linkVideoFrames(host_mod);
             linkImageIO(host_mod, target);
-            host_mod.addIncludePath(b.path("lib"));
             host_mod.addImport("webp", webp_abi_mod);
             host_mod.addObject(webp_obj);
-            addTpShim(b, host_mod, target, optimize, strip, macos_sdk);
+            attachTpShim(host_mod, native_shims.tp);
         }
         linkApple(host_mod, macos_sdk_frameworks);
         const host_tests = b.addTest(.{
@@ -605,10 +605,14 @@ pub fn build(b: *std.Build) void {
 
     runs.finish();
 
+    const ubench_tp_shim = if (optimize == .fast)
+        native_shims.tp
+    else
+        addTpShim(b, target, .ReleaseFast, resolveStrip(strip_opt, .ReleaseFast), macos_sdk);
     const ubench_step = b.step("ubench", "Build zig-out/bin/sushi-ubench (always ReleaseFast): the microbenches, which no test step builds");
     ubench_step.dependOn(&install_metallib.step);
     ubench_step.dependOn(&install_ubench_metallib.step);
-    ubench_step.dependOn(&b.addInstallArtifact(addUbench(b, ubench_options, &engine_tree, opts_cfg, target, strip_opt, macos_sdk, macos_sdk_frameworks, enable_mlx), .{}).step);
+    ubench_step.dependOn(&b.addInstallArtifact(addUbench(b, ubench_options, &engine_tree, opts_cfg, ubench_tp_shim, target, strip_opt, macos_sdk_frameworks, enable_mlx), .{}).step);
 
     addLiteGpuTest(b, target, optimize, strip, macos_sdk_frameworks, archs, sushi_metallibs.gen_exe);
 
@@ -678,10 +682,10 @@ fn addBento(
     engine_digest_mod: *std.Build.Module,
     version_options_mod: *std.Build.Module,
     device_mod: *std.Build.Module,
+    native_shims: NativeShims,
     target: std.Build.ResolvedTarget,
     optimize: std.builtin.OptimizeMode,
     strip: bool,
-    macos_sdk: ?[]const u8,
     macos_sdk_frameworks: ?[]const u8,
 ) *std.Build.Step.Compile {
     const bento_archs: []const []const u8 = &.{ "qwen4", "dsv41" };
@@ -701,9 +705,9 @@ fn addBento(
         },
     });
     // Zero MLX, zero libc++, zero webp/stb/AVFoundation/ImageIO/webui.
-    host_mod.addCSourceFile(.{ .file = b.path("lib/volume_space.m"), .flags = &.{ "-O2", "-fobjc-arc" } });
+    host_mod.linkLibrary(native_shims.volume_space);
     linkApple(host_mod, macos_sdk_frameworks);
-    addTpShim(b, host_mod, target, optimize, strip, macos_sdk);
+    attachTpShim(host_mod, native_shims.tp);
 
     const exl3_mod = addExl3Module(b, host_mod, device_mod, target, optimize, strip);
     const enc_mod = addEncoderModule(b, host_mod, exl3_mod, device_mod, target, optimize, strip);
@@ -746,7 +750,7 @@ fn sushibarModule(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std
     return mod;
 }
 
-fn addUbench(b: *std.Build, build_options: *std.Build.Step.Options, engine_tree: *const engine_digest.TreeHashes, opts_cfg: BuildOptionsConfig, target: std.Build.ResolvedTarget, strip_opt: ?bool, macos_sdk: ?[]const u8, macos_sdk_frameworks: ?[]const u8, enable_mlx: bool) *std.Build.Step.Compile {
+fn addUbench(b: *std.Build, build_options: *std.Build.Step.Options, engine_tree: *const engine_digest.TreeHashes, opts_cfg: BuildOptionsConfig, tp_shim: TpShim, target: std.Build.ResolvedTarget, strip_opt: ?bool, macos_sdk_frameworks: ?[]const u8, enable_mlx: bool) *std.Build.Step.Compile {
     const ubench_strip = resolveStrip(strip_opt, .ReleaseFast);
     const stamp_run = b.addSystemCommand(&.{ "sh", "-c", stamp_script });
     stamp_run.setCwd(b.path("."));
@@ -792,7 +796,7 @@ fn addUbench(b: *std.Build, build_options: *std.Build.Step.Options, engine_tree:
         },
     }));
     linkApple(mod, macos_sdk_frameworks);
-    addTpShim(b, mod, target, .ReleaseFast, ubench_strip, macos_sdk);
+    attachTpShim(mod, tp_shim);
     return b.addExecutable(.{ .name = "sushi-ubench", .root_module = mod });
 }
 
@@ -810,8 +814,7 @@ fn linkApple(module: *std.Build.Module, macos_sdk_frameworks: ?[]const u8) void 
     module.linkFramework("IOSurface", .{});
 }
 
-fn addVideoFrames(b: *std.Build, module: *std.Build.Module) void {
-    module.addCSourceFile(.{ .file = b.path("lib/video_frames.m"), .flags = &.{ "-O2", "-fobjc-arc" } });
+fn linkVideoFrames(module: *std.Build.Module) void {
     module.linkFramework("AVFoundation", .{});
     module.linkFramework("CoreMedia", .{});
     module.linkFramework("CoreGraphics", .{});
@@ -827,23 +830,20 @@ fn attachEngineDeps(
     b: *std.Build,
     mod: *std.Build.Module,
     webp_obj: *std.Build.Step.Compile,
+    native_shims: NativeShims,
     target: std.Build.ResolvedTarget,
-    optimize: std.builtin.OptimizeMode,
-    strip: bool,
-    macos_sdk: ?[]const u8,
     macos_sdk_frameworks: ?[]const u8,
     enable_mlx: bool,
 ) void {
-    mod.addCSourceFile(.{ .file = b.path("lib/stb_image_impl.c"), .flags = &.{"-O2"} });
-    mod.addCSourceFile(.{ .file = b.path("lib/dflash_cache_space.c"), .flags = &.{"-O2"} });
-    mod.addCSourceFile(.{ .file = b.path("lib/volume_space.m"), .flags = &.{ "-O2", "-fobjc-arc" } });
-    addVideoFrames(b, mod);
+    mod.linkLibrary(native_shims.media);
+    mod.linkLibrary(native_shims.dflash_cache_space);
+    mod.linkLibrary(native_shims.volume_space);
+    linkVideoFrames(mod);
     linkImageIO(mod, target);
-    mod.addIncludePath(b.path("lib"));
     if (enable_mlx) addMlxLib(b, mod);
     mod.addObject(webp_obj);
     linkApple(mod, macos_sdk_frameworks);
-    addTpShim(b, mod, target, optimize, strip, macos_sdk);
+    attachTpShim(mod, native_shims.tp);
 }
 
 const MlxTestEnv = struct {
@@ -851,7 +851,6 @@ const MlxTestEnv = struct {
     target: std.Build.ResolvedTarget,
     optimize: std.builtin.OptimizeMode,
     strip: bool,
-    macos_sdk: ?[]const u8,
     macos_sdk_frameworks: ?[]const u8,
     opts_cfg: BuildOptionsConfig,
     archs: []const []const u8,
@@ -863,6 +862,7 @@ const MlxTestEnv = struct {
     stb_mod: *std.Build.Module,
     webp_mod: *std.Build.Module,
     webp_obj: *std.Build.Step.Compile,
+    native_shims: NativeShims,
     device_mod: *std.Build.Module,
 };
 
@@ -905,7 +905,7 @@ fn makeMlxTestModule(
     if (needs_version) m.addImport("version_options", env.version_options_mod);
     if (needs_webui) m.addImport("webui_generated", env.webui_mod);
     if (mod_enable_mlx) m.linkSystemLibrary("c++", .{});
-    attachEngineDeps(b, m, env.webp_obj, env.target, env.optimize, env.strip, env.macos_sdk, env.macos_sdk_frameworks, mod_enable_mlx);
+    attachEngineDeps(b, m, env.webp_obj, env.native_shims, env.target, env.macos_sdk_frameworks, mod_enable_mlx);
     const exl3 = addExl3Module(b, m, env.device_mod, env.target, env.optimize, env.strip);
     const encoder: ?*std.Build.Module = if (needs_encoder) blk: {
         const enc = addEncoderModule(b, m, exl3, env.device_mod, env.target, env.optimize, env.strip);
@@ -1167,19 +1167,82 @@ fn addEncoderModule(b: *std.Build, host: *std.Build.Module, exl3: *std.Build.Mod
     return mod;
 }
 
-fn addTpShim(b: *std.Build, module: *std.Build.Module, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, strip: bool, macos_sdk: ?[]const u8) void {
-    const translate = b.addTranslateC(.{
-        .root_source_file = b.path("src/tp/tp_c.h"),
+const TpShim = struct {
+    mod: *std.Build.Module,
+    lib: *std.Build.Step.Compile,
+};
+
+const NativeShims = struct {
+    tp: TpShim,
+    volume_space: *std.Build.Step.Compile,
+    media: *std.Build.Step.Compile,
+    dflash_cache_space: *std.Build.Step.Compile,
+};
+
+fn addCShimLib(
+    b: *std.Build,
+    name: []const u8,
+    target: std.Build.ResolvedTarget,
+    optimize: std.builtin.OptimizeMode,
+    strip: bool,
+) struct { lib: *std.Build.Step.Compile, mod: *std.Build.Module } {
+    const mod = b.createModule(.{
         .target = target,
         .optimize = optimize,
+        .strip = strip,
+        .pic = true,
+        .link_libc = true,
     });
-    translate.addIncludePath(b.path("src/tp"));
-    const shim_mod = translate.createModule();
-    shim_mod.strip = strip;
-    module.addImport("ibv_shim", shim_mod);
-    module.addIncludePath(b.path("src/tp"));
-    module.addCSourceFile(.{ .file = b.path("src/tp/ibv_shim.c"), .flags = &.{"-O2"} });
-    if (macos_sdk) |sdk| module.addSystemIncludePath(.{ .cwd_relative = b.fmt("{s}/usr/include", .{sdk}) });
+    return .{
+        .lib = b.addLibrary(.{ .linkage = .static, .name = name, .root_module = mod }),
+        .mod = mod,
+    };
+}
+
+fn addNativeShims(
+    b: *std.Build,
+    target: std.Build.ResolvedTarget,
+    optimize: std.builtin.OptimizeMode,
+    strip: bool,
+    macos_sdk: ?[]const u8,
+    macos_sdk_frameworks: ?[]const u8,
+) NativeShims {
+    const volume = addCShimLib(b, "sushi_volume_space", target, optimize, strip);
+    if (macos_sdk_frameworks) |fw_path| volume.mod.addFrameworkPath(.{ .cwd_relative = fw_path });
+    volume.mod.addCSourceFile(.{ .file = b.path("lib/volume_space.m"), .flags = &.{ "-O2", "-fobjc-arc" } });
+
+    const media = addCShimLib(b, "sushi_media_shims", target, optimize, strip);
+    media.mod.addIncludePath(b.path("lib"));
+    if (macos_sdk_frameworks) |fw_path| media.mod.addFrameworkPath(.{ .cwd_relative = fw_path });
+    media.mod.addCSourceFile(.{ .file = b.path("lib/stb_image_impl.c"), .flags = &.{"-O2"} });
+    media.mod.addCSourceFile(.{ .file = b.path("lib/video_frames.m"), .flags = &.{ "-O2", "-fobjc-arc" } });
+
+    const dflash = addCShimLib(b, "sushi_dflash_cache_space", target, optimize, strip);
+    dflash.mod.addCSourceFile(.{ .file = b.path("lib/dflash_cache_space.c"), .flags = &.{"-O2"} });
+
+    return .{
+        .tp = addTpShim(b, target, optimize, strip, macos_sdk),
+        .volume_space = volume.lib,
+        .media = media.lib,
+        .dflash_cache_space = dflash.lib,
+    };
+}
+
+fn addTpShim(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, strip: bool, macos_sdk: ?[]const u8) TpShim {
+    const mod = addCHeaderModule(b, b.path("src/tp/tp_c.h"), b.path("src/tp"), target, optimize, strip);
+    const ibv = addCShimLib(b, "sushi_ibv_shim", target, optimize, strip);
+    ibv.mod.addIncludePath(b.path("src/tp"));
+    if (macos_sdk) |sdk| ibv.mod.addSystemIncludePath(.{ .cwd_relative = b.fmt("{s}/usr/include", .{sdk}) });
+    ibv.mod.addCSourceFile(.{ .file = b.path("src/tp/ibv_shim.c"), .flags = &.{"-O2"} });
+    return .{
+        .mod = mod,
+        .lib = ibv.lib,
+    };
+}
+
+fn attachTpShim(module: *std.Build.Module, tp_shim: TpShim) void {
+    module.addImport("ibv_shim", tp_shim.mod);
+    module.linkLibrary(tp_shim.lib);
 }
 
 fn addMlxLib(b: *std.Build, module: *std.Build.Module) void {
