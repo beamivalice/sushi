@@ -1731,7 +1731,7 @@ pub const Runtime = struct {
                     .int32,
                 );
             } else {
-                job.reqs[i].counts_ptr = try arch_kv.stageInt32(cnt_ext, t_off, r.counts_arr);
+                job.reqs[i].counts_ptr = try arch_kv.stageInt32(cnt_ext, t_off, r.rows, r.counts_arr);
             }
         }
 
@@ -1803,7 +1803,7 @@ pub const Runtime = struct {
         if (self.la_slot_seq[la_idx] != 0 and self.la_slot_done[la_idx].load(.acquire) < self.la_slot_seq[la_idx]) return 0;
         self.la_ring_next += 1;
         const byte_off: usize = la_idx * @as(usize, self.entries_per_window) * @sizeOf(i32);
-        const blocks_ptr = try arch_kv.stageInt32(self.la_blocks_ext, byte_off, r.blocks_arr);
+        const blocks_ptr = try arch_kv.stageInt32(self.la_blocks_ext, byte_off, elems, r.blocks_arr);
 
         const seq = self.next_seq + 1;
         Engine.advanceSeq(self, seq);

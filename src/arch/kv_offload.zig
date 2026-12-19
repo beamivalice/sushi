@@ -457,6 +457,7 @@ pub const DedupTable = struct {
     }
 
     pub inline fn intern(self: *DedupTable, epoch: u32, key: u32, count: *u32, cap: usize) error{TooManyMisses}!InternResult {
+        std.debug.assert(epoch != 0);
         const mask = self.mask;
         var slot = (key *% 0x9E37_79B1) & mask;
         while (true) {
@@ -511,6 +512,7 @@ pub const EpochSet = struct {
     }
 
     pub inline fn insert(self: *EpochSet, epoch: u32, key: u32) void {
+        std.debug.assert(epoch != 0);
         const mask = self.mask;
         var slot = (key *% 0x9E37_79B1) & mask;
         while (self.gen[slot] == epoch and self.keys[slot] != key) {
@@ -521,6 +523,7 @@ pub const EpochSet = struct {
     }
 
     pub inline fn contains(self: *const EpochSet, epoch: u32, key: u32) bool {
+        if (epoch == 0) return false;
         const mask = self.mask;
         var slot = (key *% 0x9E37_79B1) & mask;
         while (self.gen[slot] == epoch) {
@@ -776,11 +779,24 @@ pub const SlabPoolView = struct {
     }
 };
 
+fn shapeElems(shape: []const c_int) error{TensorShape}!usize {
+    var total: usize = 1;
+    for (shape) |d| {
+        if (d < 0) return error.TensorShape;
+        total = std.math.mul(usize, total, @intCast(d)) catch return error.TensorShape;
+    }
+    return total;
+}
+
 /// Stages an `int32` GPU tensor into persistent `.mapped` external slab `ext` at `byte_off`
 /// (freeing the ephemeral wrapper immediately -> zero `PlanEscape`) and returns the CPU address.
-pub fn stageInt32(ext: *api.ExternalSlab, byte_off: usize, src: api.Arr) !usize {
-    const t = try api.core_mod.ready(src);
-    const dst = try api.wrapExternalSlab(ext, byte_off, t.dims(), .int32);
+/// Validates `src.ctx != null` and `api.size(src) == expected_elems` (using `api.getShape` so both
+/// Cooler and MLX-boundary arrays are accepted without tripping `core.of` assertions, and oversized
+/// sources can never overwrite an adjacent window/sub-request slice).
+pub fn stageInt32(ext: *api.ExternalSlab, byte_off: usize, expected_elems: usize, src: api.Arr) !usize {
+    if (src.ctx == null) return error.TensorNull;
+    if (api.size(src) != expected_elems) return error.TensorShape;
+    const dst = try api.wrapExternalSlab(ext, byte_off, api.getShape(src), .int32);
     defer api.free(dst);
     try api.copyInto(dst, src);
     return @intFromPtr(ext.ptr) + byte_off;
@@ -937,7 +953,8 @@ pub const SlabPool = struct {
     ) !StagedTopk {
         const stage_ext = if (use_prefill) self.prefill_topk_stage_ext else self.topk_stage_ext;
         const phys_ext = if (use_prefill) self.prefill_phys_ext else self.phys_ext;
-        const topk_ptr = try stageInt32(stage_ext, byte_off, picks);
+        const dst_elems = try shapeElems(dst_shape);
+        const topk_ptr = try stageInt32(stage_ext, byte_off, dst_elems, picks);
         const phys = try api.wrapExternalSlab(phys_ext, byte_off, dst_shape, .int32);
         return .{ .topk_ptr = topk_ptr, .phys = phys };
     }
@@ -1829,14 +1846,19 @@ pub fn OffloadEngine(comptime Rt: type) type {
                 return error.Poisoned;
             }
             const seq = rt.next_seq + 1;
-            try rt.q.enqueue(&rt.poisoned, .{ .seq = seq, .drain_only = true });
             advanceSeq(rt, seq);
             api.encodeExternalSignal(rt.ev_gpu_step, seq) catch |e| {
                 abortCallback(rt, seq);
                 return e;
             };
-            try api.synchronize(s);
-            rt.q.waitDone(seq, &rt.poisoned);
+            api.synchronize(s) catch |e| {
+                abortCallback(rt, seq);
+                return e;
+            };
+            if (!rt.poisoned.load(.acquire)) {
+                try rt.q.enqueue(&rt.poisoned, .{ .seq = seq, .drain_only = true });
+                rt.q.waitDone(seq, &rt.poisoned);
+            }
             if (comptime @hasDecl(Rt, "onFlushEpochDone")) rt.onFlushEpochDone();
             if (timeline.enabled()) timeline.recordKvPoolSnapshot(-1, rt.manager.pool.traceSnap());
             if (rt.poisoned.load(.acquire)) return error.Poisoned;
@@ -2646,9 +2668,10 @@ test "arch/kv_offload: flushKvpReadBatch tracks CRC by req.tag across in-place p
 test "arch/kv_offload: EpochSet, DeferredSealQueueOf queries, and atomicFetchMax" {
     const testing = std.testing;
 
-    // 1. Heap EpochSet: insert, contains, epoch reset, and wrap-around.
+    // 1. Heap EpochSet: fresh epoch=0 guard (no infinite loop on zero-initialized gen), insert, contains, and wrap-around.
     var es = try EpochSet.init(testing.allocator, 16);
     defer es.deinit(testing.allocator);
+    try testing.expect(!es.contains(es.epoch, 42));
     const ep1 = es.nextEpoch();
     try testing.expect(!es.contains(ep1, 42));
     es.insert(ep1, 42);
@@ -2660,6 +2683,12 @@ test "arch/kv_offload: EpochSet, DeferredSealQueueOf queries, and atomicFetchMax
     const ep_wrap = es.nextEpoch();
     try testing.expectEqual(@as(u32, 1), ep_wrap);
     try testing.expect(!es.contains(ep_wrap, 42));
+
+    // 1b. stageInt32 rejects null Arr without tripping core.of assertion, and shapeElems validates bounds.
+    const expectError = @import("../test_expect.zig").expectError;
+    try expectError(error.TensorNull, stageInt32(undefined, 0, 4, api.none));
+    try testing.expectEqual(@as(usize, 24), try shapeElems(&.{ 1, 4, 6 }));
+    try expectError(error.TensorShape, shapeElems(&.{ 1, -1, 4 }));
 
     // 2. DeferredSealQueueOf custom capacity & slot/layer queries.
     var q: DeferredSealQueueOf(1024) = .{};
