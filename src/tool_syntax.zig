@@ -38,10 +38,10 @@ pub const MistralCallSpan = struct {
 };
 
 pub fn isMistralNameByte(b: u8) bool {
-    return std.ascii.isAlphanumeric(b) or b == '_' or b == '-' or b == '.' or b == ':' or b == '/';
+    return b != '[' and b != ']' and !std.ascii.isWhitespace(b) and !std.ascii.isControl(b);
 }
 
-fn isMistralAtom(s: []const u8) bool {
+pub fn isMistralAtom(s: []const u8) bool {
     if (s.len == 0) return false;
     for (s) |b| if (!isMistralNameByte(b)) return false;
     return true;
@@ -1470,16 +1470,26 @@ test "tool_syntax.mistralCallSpan: tolerates repeated [ARGS] delimiters before J
         const span = mistralCallSpan(bad, 0).?;
         try testing.expect(span.end == null);
     }
-    // `/` tool names are valid atoms.
+    // `/` and punctuation atom characters (`+`, `=`, `$`, `@`, `!`) are valid Mistral atoms.
     const slash = mistralCallSpan("[TOOL_CALLS]mcp/read[CALL_ID]id-1:a/b[ARGS]{\"p\":1}", 0).?;
     try testing.expectEqualStrings("mcp/read", slash.name);
-    // Invalid header atoms, empty/duplicate [CALL_ID], and prose before [ARGS] are rejected.
+    for ([_][]const u8{
+        "[TOOL_CALLS]a+b=c$d@e!f[ARGS]{}",
+        "[TOOL_CALLS]fn[CALL_ID]id+1=2$3@4[ARGS]{}",
+    }) |ok| {
+        const sp = mistralCallSpan(ok, 0).?;
+        try testing.expect(sp.end != null);
+    }
+    // Invalid header atoms (`[`, `]`, whitespace, control), empty/duplicate [CALL_ID], and prose before [ARGS] are rejected.
     for ([_][]const u8{
         "[TOOL_CALLS]foo bar[ARGS]{}",
         "[TOOL_CALLS]f[CALL_ID][ARGS]{}",
         "[TOOL_CALLS]f[CALL_ID]id extra[ARGS]{}",
         "[TOOL_CALLS]f[CALL_ID]a[CALL_ID]b[ARGS]{}",
-        "[TOOL_CALLS]bad!name[ARGS]{}",
+        "[TOOL_CALLS]bad]name[ARGS]{}",
+        "[TOOL_CALLS]bad[name[ARGS]{}",
+        "[TOOL_CALLS]bad\x00name[ARGS]{}",
+        "[TOOL_CALLS]bad\x7fname[ARGS]{}",
     }) |bad| {
         try testing.expect(mistralCallSpan(bad, 0) == null);
     }

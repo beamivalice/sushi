@@ -754,7 +754,9 @@ fn endsWithThinkCloseTag(reading: Reading, text: []const u8) ?usize {
 
 /// Tag length when a rendered PROMPT's `text` ENDS with a complete think-open tag.
 fn endsWithThinkOpenTag(text: []const u8) ?usize {
-    if (text.len == 0 or text[text.len - 1] != '>') return null;
+    if (text.len == 0) return null;
+    if (std.mem.endsWith(u8, text, reply_tags.bracket_open)) return reply_tags.bracket_open.len;
+    if (text[text.len - 1] != '>') return null;
     const lt = std.mem.lastIndexOfScalar(u8, text, '<') orelse return null;
     const l = thinkOpenTagLenAt(text[lt..]) orelse return null;
     return if (lt + l == text.len) l else null;
@@ -1298,8 +1300,11 @@ pub fn tailThinkOpener(rendered: []const u8) ?struct { start: usize, end: usize 
 /// cases would drift apart.
 pub fn contentChannelTail(rendered: []const u8) []const u8 {
     const tail = std.mem.trimEnd(u8, rendered[rendered.len -| 64..], "\n\r\t ");
-    if (promptTailOpensThink(tail)) return "</think>";
-    return "";
+    return switch (promptThinkTailClass(tail)) {
+        .bracket => reply_tags.bracket_close,
+        .bare => BARE_THINK_CLOSER,
+        .none => if (promptTailOpensThink(tail)) BARE_THINK_CLOSER else "",
+    };
 }
 
 /// Split model output into reasoning_content and content.
@@ -2059,16 +2064,29 @@ pub fn normalizeEmbeddedThinkBlocks(reading: Reading, allocator: std.mem.Allocat
     if (cross_boundary) try out.appendSlice(allocator, Reading.token.lead());
     try out.append(allocator, '\n');
     if (need_escape_closer) {
-        // Both closer families appear unescaped in `joined`: break inner matches of the chosen closer with
-        // `tag_lead` (which `withoutLead` strips at every output surface) so `splitThinkBlock` reads past them.
+        // Inner closer matches are broken with `tag_lead` (which `withoutLead` strips at every output surface) so
+        // `splitThinkBlock` reads past them. In non-text readings both `</think>` and `[/THINK]` tokens close thoughts,
+        // so escape both when `use_bracket_wrap` is false (or true).
         const needle = wrap_close;
+        const alt_needle: ?[]const u8 = if (style_think and reading != .text)
+            (if (use_bracket_wrap) reading.close() else comptime Reading.token.lead() ++ reply_tags.bracket_close)
+        else
+            null;
         const split_at: usize = if (style_think) reading.lead().len + 2 else 1;
         var from: usize = 0;
-        while (std.mem.indexOfPos(u8, joined.items, from, needle)) |at| {
-            try out.appendSlice(allocator, joined.items[from .. at + split_at]);
+        while (true) {
+            const p1 = std.mem.indexOfPos(u8, joined.items, from, needle);
+            const p2 = if (alt_needle) |an| std.mem.indexOfPos(u8, joined.items, from, an) else null;
+            const hit: struct { at: usize, n: []const u8 } = if (p1) |a|
+                (if (p2) |b| (if (a <= b) .{ .at = a, .n = needle } else .{ .at = b, .n = alt_needle.? }) else .{ .at = a, .n = needle })
+            else if (p2) |b|
+                .{ .at = b, .n = alt_needle.? }
+            else
+                break;
+            try out.appendSlice(allocator, joined.items[from .. hit.at + split_at]);
             try out.appendSlice(allocator, Reading.token.lead());
-            try out.appendSlice(allocator, needle[split_at..]);
-            from = at + needle.len;
+            try out.appendSlice(allocator, hit.n[split_at..]);
+            from = hit.at + hit.n.len;
         }
         try out.appendSlice(allocator, joined.items[from..]);
     } else {

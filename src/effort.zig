@@ -343,9 +343,15 @@ pub fn checkTable(t: Table) ?Problem {
 pub fn servable(f: Family, edits: Edits) Edits {
     var out = edits;
     const b = builtin(f);
-    for (&out.rows, b.rows, table_words) |*e, r, w| {
-        if ((e.offered orelse r.offered) and w != .off and (e.sends orelse r.sends) == .none and r.fold_to == null) {
-            e.offered = null;
+    const merged = merge(f, out);
+    for (&out.rows, b.rows, merged.rows, table_words) |*e, br, mr, w| {
+        if (mr.offered and w != .off and mr.sends == .none and mr.fold_to == null) {
+            if (e.sends) |s| if (s == .none and br.sends != .none) {
+                e.sends = null;
+            };
+            if (e.offered != null and (!br.offered or br.fold_to != null or br.sends == .none)) {
+                e.offered = null;
+            }
         }
     }
     if (checkTable(merge(f, out)) == null) return out;
@@ -960,4 +966,31 @@ test "effort table: CLI effort selection matches resolve on edited Hy4 tables wi
     try testing.expectEqual(@as(?Effort, null), cli.acceptedEffort(.low, info.arms.slice()));
     try testing.expectEqual(@as(?Effort, null), cli.acceptedEffort(.minimal, info.arms.slice()));
     try testing.expectEqual(@as(?Effort, .on), cli.acceptedEffort(.on, info.arms.slice()));
+}
+
+test "effort.servable guarantees checkTable passes for fold rows and sends=.none edits" {
+    for (std.enums.values(Family)) |f| {
+        if (!f.built()) continue;
+        const b = builtin(f);
+        for (b.rows, table_words, 0..) |br, w, idx| {
+            if (w == .off) continue;
+            // Fold row with sends == .none edited with offered = true and no sends.
+            if (br.fold_to != null and br.sends == .none) {
+                var e: Edits = .{};
+                e.rows[idx].offered = true;
+                const s = servable(f, e);
+                try testing.expectEqual(@as(?Problem, null), checkTable(merge(f, s)));
+            }
+            // Built-in offered non-off row edited with sends = .none (with and without offered = true).
+            if (br.offered and br.sends != .none) {
+                var e1: Edits = .{};
+                e1.rows[idx].sends = .none;
+                try testing.expectEqual(@as(?Problem, null), checkTable(merge(f, servable(f, e1))));
+                var e2: Edits = .{};
+                e2.rows[idx].offered = true;
+                e2.rows[idx].sends = .none;
+                try testing.expectEqual(@as(?Problem, null), checkTable(merge(f, servable(f, e2))));
+            }
+        }
+    }
 }

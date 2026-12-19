@@ -4,6 +4,7 @@ const std = @import("std");
 const eff = @import("../effort.zig");
 const chat = @import("../chat.zig");
 const tpl = @import("../template/template.zig");
+const tool_syntax = @import("../tool_syntax.zig");
 const expectError = @import("../test_expect.zig").expectError;
 const testing = std.testing;
 
@@ -52,7 +53,7 @@ pub const release_template =
     \\      {%- for t in tools -%}
     \\        {%- set f = t.function -%}
     \\        {{- ', ' if not loop.first -}}
-    \\        {"type": "function", "function": {"name": {{ f.name | tojson(ensure_ascii=false) }}, "description": {{ (f.description or '') | tojson(ensure_ascii=false) }}, "parameters": {{ f.parameters | tojson(ensure_ascii=false) }}}}
+    \\        {"type": "function", "function": {"name": {{ f.name | tojson(ensure_ascii=false) }}, "description": {{ (f.description or '') | tojson(ensure_ascii=false) }}, "parameters": {{ (f.parameters if f.parameters is defined and f.parameters is not none else {}) | tojson(ensure_ascii=false) }}}}
     \\      {%- endfor -%}
     \\      ][/AVAILABLE_TOOLS]
     \\    {%- endif -%}
@@ -142,7 +143,7 @@ pub const release_template =
     \\    {%- for t in tools -%}
     \\      {%- set f = t.function -%}
     \\      {{- ', ' if not loop.first -}}
-    \\      {"type": "function", "function": {"name": {{ f.name | tojson(ensure_ascii=false) }}, "description": {{ (f.description or '') | tojson(ensure_ascii=false) }}, "parameters": {{ f.parameters | tojson(ensure_ascii=false) }}}}
+    \\      {"type": "function", "function": {"name": {{ f.name | tojson(ensure_ascii=false) }}, "description": {{ (f.description or '') | tojson(ensure_ascii=false) }}, "parameters": {{ (f.parameters if f.parameters is defined and f.parameters is not none else {}) | tojson(ensure_ascii=false) }}}}
     \\    {%- endfor -%}
     \\    ][/AVAILABLE_TOOLS]
     \\  {%- endif -%}
@@ -229,7 +230,7 @@ fn lastResult(run: anytype, id: ?[]const u8) usize {
 }
 
 fn validAtom(s: []const u8) bool {
-    return s.len != 0 and std.mem.indexOfAny(u8, s, "[] \t\r\n") == null;
+    return tool_syntax.isMistralAtom(s);
 }
 
 /// The caller owns the array. Its strings borrow text. Native ID-less
@@ -342,7 +343,6 @@ test "Mistral v15 sampling defaults preserve explicit settings" {
 }
 
 test "Mistral v15 chat config loads without tokenizer_config.json and reports dialect/think facts" {
-    const tool_syntax = @import("../tool_syntax.zig");
     const a = testing.allocator;
     const io = testing.io;
 
@@ -808,4 +808,76 @@ test "mistral5 renders every mistral_common case byte-exact, and id-exact throug
         }
     }
     try testing.expectEqual(@as(usize, 0), failed);
+}
+
+test "mistral5 renders zero-arg tools without parameters and shares atom validation with tool_syntax" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const ar = arena.allocator();
+    const zero_arg_tools = "[{\"type\":\"function\",\"function\":{\"name\":\"ping\",\"description\":\"Ping\"}}]";
+    const null_param_tools = "[{\"type\":\"function\",\"function\":{\"name\":\"ping\",\"description\":\"Ping\",\"parameters\":null}}]";
+    const want = "{\"type\": \"function\", \"function\": {\"name\": \"ping\", \"description\": \"Ping\", \"parameters\": {}}}";
+
+    // Both template branches: with a non-system message (line 55) and system-only (line 145).
+    for ([_][]const u8{ zero_arg_tools, null_param_tools }) |tools| {
+        const with_user = try renderPrompt(ar, "[{\"role\":\"user\",\"content\":\"Hi\"}]", tools, .high);
+        try testing.expect(std.mem.indexOf(u8, with_user, want) != null);
+        const sys_only = try renderPrompt(ar, "[{\"role\":\"system\",\"content\":\"S\"}]", tools, .high);
+        try testing.expect(std.mem.indexOf(u8, sys_only, want) != null);
+    }
+
+    // Shared atom validation accepts `+`, `=`, `$`, `@` and rejects `[`, `]`, whitespace, and control bytes.
+    const valid = "[TOOL_CALLS]a+b=c$d@e[CALL_ID]id+1=2$3@4[ARGS]{\"k\":1}";
+    const calls = (try parseToolCalls(testing.allocator, valid)).?;
+    defer testing.allocator.free(calls);
+    try testing.expectEqual(@as(usize, 1), calls.len);
+    try testing.expectEqualStrings("a+b=c$d@e", calls[0].name);
+    try testing.expectEqualStrings("id+1=2$3@4", calls[0].id);
+    const span = tool_syntax.mistralCallSpan(valid, 0).?;
+    try testing.expectEqualStrings(calls[0].name, span.name);
+
+    for ([_][]const u8{
+        "[TOOL_CALLS]bad[name[ARGS]{}",
+        "[TOOL_CALLS]bad]name[ARGS]{}",
+        "[TOOL_CALLS]bad name[ARGS]{}",
+        "[TOOL_CALLS]bad\x00name[ARGS]{}",
+        "[TOOL_CALLS]bad\x7fname[ARGS]{}",
+    }) |bad| {
+        try testing.expect(try parseToolCalls(testing.allocator, bad) == null);
+        try testing.expect(tool_syntax.mistralCallSpan(bad, 0) == null);
+    }
+}
+
+test "think_tags: normalizeEmbeddedThinkBlocks handles bracket closer when falling back to angle wrap" {
+    const think_tags = @import("../think_tags.zig");
+    const reply_tags = @import("../reply_tags.zig");
+    const a = testing.allocator;
+    const lead = comptime reply_tags.Reading.token.lead();
+    // Both angle and bracket tokens appear in `text`, forcing `use_bracket_wrap = false` (angle wrap).
+    // Even with a stray `[/THINK]` token in the reply, normalization and split stay consistent and preserve content.
+    const text = "pre " ++ lead ++ "<think>first" ++ lead ++ "</think> mid " ++
+        lead ++ "[THINK]second" ++ lead ++ "[/THINK] post";
+    const norm = (try think_tags.normalizeEmbeddedThinkBlocks(.token, a, text, false)).?;
+    defer a.free(norm);
+    try testing.expect(std.mem.startsWith(u8, norm, lead ++ "<think>"));
+    const split = think_tags.splitThinkBlock(.token, norm, true, false);
+    const got_r = (try reply_tags.withoutLead(a, split.reasoning_content.?)) orelse try a.dupe(u8, split.reasoning_content.?);
+    defer a.free(got_r);
+    try testing.expectEqualStrings("first\n\nsecond", got_r);
+    try testing.expectEqualStrings("pre\nmid\npost", split.content);
+    try testing.expect(split.closed);
+}
+
+test "think_tags: prompt tail helpers handle trailing [THINK] consistently" {
+    const think_tags = @import("../think_tags.zig");
+    const prompt = "<s>[INST]hi[/INST][THINK]\n";
+    try testing.expectEqual(think_tags.ThinkTailClass.bracket, think_tags.promptThinkTailClass(prompt));
+    try testing.expect(think_tags.promptTailOpensThink(prompt));
+    const at = think_tags.tailThinkOpener(prompt).?;
+    try testing.expectEqualStrings("[THINK]", prompt[at.start..at.end]);
+    try testing.expectEqualStrings("[/THINK]", think_tags.contentChannelTail(prompt));
+    try testing.expectEqualStrings("[/THINK]", think_tags.noThinkTailSuffix(prompt, false).?);
+    try testing.expectEqual(@as(?[]const u8, null), think_tags.noThinkTailSuffix(prompt, true));
+    // Bare `<think>` keeps `</think>`.
+    try testing.expectEqualStrings("</think>", think_tags.contentChannelTail("<|im_start|>assistant\n<think>\n"));
 }
