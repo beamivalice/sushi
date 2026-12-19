@@ -125,6 +125,7 @@ pub const BillingTraits = struct {
     neutral_chunk_width: ?*const fn (*const ModelConfig) ?u32 = null,
     page_cache_claim: ?*const fn () u64 = null,
     parked_bytes: ?*const fn (*const ModelConfig, u64) ?u64 = null,
+    prefill_chunk_cap: ?*const fn (*const ModelConfig, u64, u64, u64, u64) ?u64 = null,
     prefill_chunk_load_line: ?*const fn (*const ModelConfig, []u8, u32, usize) ?[]const u8 = null,
     request_bill: ?*const fn (*const ModelConfig, u64, u32, u64, u64, bills_policy.WarmPrefix) ?u64 = null,
     request_bill_context_upper: ?*const fn (*const ModelConfig) ?u32 = null,

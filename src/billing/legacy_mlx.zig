@@ -348,6 +348,7 @@ pub fn prefillChunkCap(
     ctx_kv_bytes: u64,
     hot_cache_ask: u64,
 ) u64 {
+    if (bills_policy.billingOf(config).prefill_chunk_cap) |f| if (f(config, ceiling, active_mem, ctx_kv_bytes, hot_cache_ask)) |cap| return cap;
     if (!config.longCtxGated()) {
         // Ungated: the ask is spoken for, and a quarter of what is left is the whole cap.
         const spoken_for: u64 = active_mem +| hot_cache_ask;

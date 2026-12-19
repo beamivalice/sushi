@@ -205,56 +205,60 @@ pub const score_mma_source =
     \\        if(j<n) scores[size_t(t)*n+j]=-INFINITY;
     \\    return;
     \\}
-    \\threadgroup half K_s[32][136], Q_s[64][136];
-    \\threadgroup float ks_s[32], qw_s[64];
+    \\// Keep TG SRAM at 13,248 B (<16 KiB -> 2 TGs/core on M1 Max 32 KiB cores) while reusing K_s across all 64 Q rows.
+    \\threadgroup half K_s[32][136], Q_s[16][136];
+    \\threadgroup float ks_s[32], qw_s[16];
     \\for(uint i=tid/32;i<32;i+=8) {
     \\    const device uchar* p=keys+size_t(min(s0+i,end_key-1))*132;
-    \\    half4 v=half4(m5_decode(reinterpret_cast<const device uchar4*>(p)[c]));
-    \\    *reinterpret_cast<threadgroup half4*>(&K_s[i][4*c])=v;
+    \\    uchar4 raw=reinterpret_cast<const device uchar4*>(p)[c];
+    \\    ushort4 m=ushort4(raw)&ushort(127);
+    \\    ushort4 bits=(m<<7)|((ushort4(raw)&ushort(128))<<8);
+    \\    *reinterpret_cast<threadgroup half4*>(&K_s[i][4*c])=select(as_type<half4>(bits)*half(256.h),half4(NAN),m==ushort(127));
     \\    if(c==0) ks_s[i]=*reinterpret_cast<const device float*>(p+128);
     \\}
-    \\uint r0=(sg>>1)*16, c0=(sg&1)*16;
-    \\// Each SIMD matrix lane owns two neighboring columns in each fragment.
-    \\uint row0=r0+((c>>2)&4)+((c>>1)&3), row1=row0+8, col=c0+((c>>1)&4)+2*(c&1);
-    \\float2 l0=0.f, r0s=0.f, l1=0.f, r1s=0.f;
-    \\for(uint h=0;h<heads;h++) {
-    \\    for(uint r=tid/32;r<64;r+=8) {
-    \\        size_t id=size_t(min(t0+r,rows-1))*heads+h;
-    \\        const device uchar* p=q+id*132;
-    \\        half4 v=half4(m5_decode(reinterpret_cast<const device uchar4*>(p)[c]));
-    \\        *reinterpret_cast<threadgroup half4*>(&Q_s[r][4*c])=v;
-    \\        if(c==0) qw_s[r]=float(weights[id])*(*reinterpret_cast<const device float*>(p+128))*as_type<float>(WSCALE);
+    \\uint r0=(sg>>2)*8, c0=(sg&3)*8;
+    \\// Each SIMD matrix lane owns two neighboring columns in each 8x8 fragment.
+    \\uint row=r0+((c>>2)&4)+((c>>1)&3), col=c0+((c>>1)&4)+2*(c&1);
+    \\for(uint mb=0;mb<64u;mb+=16u) {
+    \\    if(t0+mb>=rows) break;
+    \\    uint m_stop=min(t0+mb+16u,rows);
+    \\    if(s0>=p0+m_stop) {
+    \\        for(uint t=t0+mb+tid/32;t<m_stop;t+=8)
+    \\            if(j<n) scores[size_t(t)*n+j]=-INFINITY;
+    \\        continue;
     \\    }
-    \\    threadgroup_barrier(mem_flags::mem_threadgroup);
-    \\    simdgroup_float8x8 a0=make_filled_simdgroup_matrix<float,8,8>(0.f), b0=a0, a1=a0, b1=a0;
-    \\    for(uint k=0;k<128;k+=8) {
-    \\        simdgroup_half8x8 x0,x1,y,z;
-    \\        simdgroup_load(x0,&Q_s[r0][k],136);
-    \\        simdgroup_load(x1,&Q_s[r0+8][k],136);
-    \\        simdgroup_load(y,&K_s[c0][k],136,ulong2(0),true);
-    \\        simdgroup_load(z,&K_s[c0+8][k],136,ulong2(0),true);
-    \\        simdgroup_multiply_accumulate(a0,x0,y,a0);
-    \\        simdgroup_multiply_accumulate(b0,x0,z,b0);
-    \\        simdgroup_multiply_accumulate(a1,x1,y,a1);
-    \\        simdgroup_multiply_accumulate(b1,x1,z,b1);
+    \\    float2 l=0.f;
+    \\    for(uint h=0;h<heads;h++) {
+    \\        for(uint r=tid/32;r<16;r+=8) {
+    \\            size_t id=size_t(min(t0+mb+r,rows-1))*heads+h;
+    \\            const device uchar* p=q+id*132;
+    \\            uchar4 raw=reinterpret_cast<const device uchar4*>(p)[c];
+    \\            ushort4 m=ushort4(raw)&ushort(127);
+    \\            ushort4 bits=(m<<7)|((ushort4(raw)&ushort(128))<<8);
+    \\            *reinterpret_cast<threadgroup half4*>(&Q_s[r][4*c])=select(as_type<half4>(bits)*half(256.h),half4(NAN),m==ushort(127));
+    \\            if(c==0) qw_s[r]=float(weights[id])*(*reinterpret_cast<const device float*>(p+128))*as_type<float>(WSCALE);
+    \\        }
+    \\        threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\        simdgroup_float8x8 a=make_filled_simdgroup_matrix<float,8,8>(0.f);
+    \\        #pragma unroll 4
+    \\        for(uint k=0;k<128;k+=8) {
+    \\            simdgroup_half8x8 x,y;
+    \\            simdgroup_load(x,&Q_s[r0][k],136);
+    \\            simdgroup_load(y,&K_s[c0][k],136,ulong2(0),true);
+    \\            simdgroup_multiply_accumulate(a,x,y,a);
+    \\        }
+    \\        float w=qw_s[row];
+    \\        l[0]+=w*max(a.thread_elements()[0],0.f);
+    \\        l[1]+=w*max(a.thread_elements()[1],0.f);
+    \\        if(h+1u<heads || (mb+16u<64u && t0+mb+16u<rows)) threadgroup_barrier(mem_flags::mem_threadgroup);
     \\    }
-    \\    float w0=qw_s[row0], w1=qw_s[row1];
-    \\    for(uint u=0;u<2;u++) {
-    \\        l0[u]+=w0*max(a0.thread_elements()[u],0.f);
-    \\        r0s[u]+=w0*max(b0.thread_elements()[u],0.f);
-    \\        l1[u]+=w1*max(a1.thread_elements()[u],0.f);
-    \\        r1s[u]+=w1*max(b1.thread_elements()[u],0.f);
+    \\    uint t_a=t0+mb+row;
+    \\    if(t_a<rows) {
+    \\        uint x=col;
+    \\        if(s0+x<n) scores[size_t(t_a)*n+s0+x]=s0+x<=p0+t_a ? l[0]*ks_s[x] : -INFINITY;
+    \\        x+=1;
+    \\        if(s0+x<n) scores[size_t(t_a)*n+s0+x]=s0+x<=p0+t_a ? l[1]*ks_s[x] : -INFINITY;
     \\    }
-    \\    if(h+1u<heads) threadgroup_barrier(mem_flags::mem_threadgroup);
-    \\}
-    \\uint t_a=t0+row0, t_b=t0+row1;
-    \\for(uint u=0;u<2;u++) {
-    \\    uint x=col+u;
-    \\    if(t_a<rows && s0+x<n) scores[size_t(t_a)*n+s0+x]=s0+x<=p0+t_a ? l0[u]*ks_s[x] : -INFINITY;
-    \\    if(t_b<rows && s0+x<n) scores[size_t(t_b)*n+s0+x]=s0+x<=p0+t_b ? l1[u]*ks_s[x] : -INFINITY;
-    \\    x+=8;
-    \\    if(t_a<rows && s0+x<n) scores[size_t(t_a)*n+s0+x]=s0+x<=p0+t_a ? r0s[u]*ks_s[x] : -INFINITY;
-    \\    if(t_b<rows && s0+x<n) scores[size_t(t_b)*n+s0+x]=s0+x<=p0+t_b ? r1s[u]*ks_s[x] : -INFINITY;
     \\}
 ;
 pub const specs: []const mlp.custom.KernelSpec = &.{

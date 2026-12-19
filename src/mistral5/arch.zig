@@ -376,6 +376,7 @@ pub const billing_traits = traits.make(traits.BillingTraits, .{
     .cooler_pipeline_scope = coolerPipelineScope,
     .load_ships_head = shipsHead,
     .load_warmup = bill.loadWarmup,
+    .prefill_chunk_cap = bill.prefillChunkCap,
     .request_bill = bill.requestBill,
     .session_bytes = sessionBytes,
     .slot_ring = slotRing,
