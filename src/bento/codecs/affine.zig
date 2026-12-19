@@ -7,39 +7,17 @@ const std = @import("std");
 const pool_mod = @import("../core/pool.zig");
 const source = @import("../core/source.zig");
 const st = @import("../core/safetensors.zig");
+const types = @import("types.zig");
 
-pub const AffineTriple = source.AffineTriple;
+pub const AffineTriple = types.affine.AffineTriple;
+pub const Error = types.affine.Error;
 
 const Vec4 = @Vector(4, f32);
 const Vec4U32 = @Vector(4, u32);
 
-pub const Quantized = struct {
-    weight: []u32,
-    scales: []u16,
-    biases: []u16,
-    rows: usize,
-    w_cols: usize,
-    s_cols: usize,
-
-    pub fn deinit(self: *Quantized, allocator: std.mem.Allocator) void {
-        allocator.free(self.weight);
-        allocator.free(self.scales);
-        allocator.free(self.biases);
-        self.* = undefined;
-    }
-};
-
-pub inline fn bf16ToF32(bits: u16) f32 {
-    return @bitCast(@as(u32, bits) << 16);
-}
-
-/// Round-to-nearest-even float32 -> BF16, matching MLX's `_MLX_BFloat16(float)`.
-pub inline fn bf16FromF32(v: f32) u16 {
-    if (std.math.isNan(v)) return 0x7FC0;
-    const bits: u32 = @bitCast(v);
-    const out: u32 = (bits +% 0x7FFF +% ((bits >> 16) & 1)) >> 16;
-    return @truncate(out);
-}
+pub const Quantized = types.affine.Quantized;
+pub const bf16ToF32 = types.affine.bf16ToF32;
+pub const bf16FromF32 = types.affine.bf16FromF32;
 
 inline fn bf16VecToF32(src: *const [4]u16) Vec4 {
     const raw: @Vector(4, u16) = src.*;
@@ -388,7 +366,7 @@ pub fn quantizeF32(
     bits: u32,
     group_size: u32,
     pool: ?*pool_mod.Pool,
-) !Quantized {
+) Error!Quantized {
     return quantizeImpl(f32, allocator, raw_f32, rows, cols, bits, group_size, pool);
 }
 
@@ -496,7 +474,7 @@ pub fn dequantizeToF32(
     bits: u32,
     group_size: u32,
     dst: []f32,
-) !void {
+) Error!void {
     try validateGeometry(rows, cols, bits, group_size);
     const w_cols = cols * bits / 32;
     const s_cols = cols / group_size;
@@ -664,7 +642,7 @@ pub fn quantizeAffineBf16(
     cols: usize,
     bits: u32,
     group_size: u32,
-) !AffineTriple {
+) Error!AffineTriple {
     if (rows == 0 or cols == 0) return error.EmptyTensor;
     if (raw_bf16.len != rows * cols) return error.ShapeMismatch;
     if (bits != 2 and bits != 3 and bits != 4 and bits != 5 and bits != 6 and bits != 8) return error.GeometryUnsupported;

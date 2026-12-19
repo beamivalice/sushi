@@ -1,4 +1,6 @@
 const std = @import("std");
+const host = @import("mlx_host");
+const use_shared = @hasDecl(host, "shared_cell") and @hasDecl(host, "unit_split") and host.unit_split.units_enabled;
 
 /// Persistent worker threads for `run`: one LDLQ step dispatches two parallel loops, and spawning
 /// fresh threads for each cost more than the loop bodies. One caller at a time per pool.
@@ -141,17 +143,26 @@ test "pool: every index runs exactly once across repeated dispatches" {
     for (&hits) |*h| try t.expectEqual(@as(u32, 60), h.load(.monotonic));
 }
 
-var cpu_cap: ?u32 = null;
+pub const cpu_cap_cell = if (use_shared)
+    host.shared_cell.SharedOwned(.bento_codecs, ?u32, "bento_pool_cpu_cap", null)
+else
+    struct {
+        var storage: ?u32 = null;
+        pub inline fn get() *?u32 {
+            return &storage;
+        }
+        pub inline fn keep() void {}
+    };
 
 /// Caps `cpuCount` for the rest of the run (`--cpu-threads`); call it before any pool exists. Work splits use fixed
 /// chunk sizes, so the pack bytes do not depend on it.
 pub fn setCpuCap(cap: ?u32) void {
-    cpu_cap = cap;
+    cpu_cap_cell.get().* = cap;
 }
 
 /// The CPU count every encoder pool is sized from.
 pub fn cpuCount() usize {
-    return capped(std.Thread.getCpuCount() catch 1, cpu_cap);
+    return capped(std.Thread.getCpuCount() catch 1, cpu_cap_cell.get().*);
 }
 
 fn capped(cpus: usize, cap: ?u32) usize {

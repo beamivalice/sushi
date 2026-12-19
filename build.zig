@@ -865,6 +865,7 @@ const SharedUnits = struct {
     mistral5: ?*std.Build.Step.Compile,
     bento: ?*std.Build.Step.Compile,
     bento_tune: ?*std.Build.Step.Compile,
+    bento_codecs: ?*std.Build.Step.Compile,
 };
 
 const SharedUnitsCfg = struct {
@@ -1040,6 +1041,7 @@ fn addSharedUnits(b: *std.Build, cfg: SharedUnitsCfg) SharedUnits {
     const bento_objs: struct {
         bento: ?*std.Build.Step.Compile,
         bento_tune: ?*std.Build.Step.Compile,
+        bento_codecs: ?*std.Build.Step.Compile,
     } = if (cfg.build_bento) blk: {
         const bento_host_mod = b.createModule(.{
             .root_source_file = b.path("src/bento_unit_host.zig"),
@@ -1083,11 +1085,20 @@ fn addSharedUnits(b: *std.Build, cfg: SharedUnitsCfg) SharedUnits {
             .link_libc = true,
             .imports = bento_imports,
         });
+        const bento_codecs_unit_mod = b.createModule(.{
+            .root_source_file = b.path("src/bento/codecs_unit.zig"),
+            .target = cfg.target,
+            .optimize = cfg.optimize,
+            .strip = cfg.strip,
+            .link_libc = true,
+            .imports = bento_imports,
+        });
         break :blk .{
             .bento = b.addObject(.{ .name = "bento", .root_module = bento_unit_mod }),
             .bento_tune = b.addObject(.{ .name = "bento_tune", .root_module = bento_tune_unit_mod }),
+            .bento_codecs = b.addObject(.{ .name = "bento_codecs", .root_module = bento_codecs_unit_mod }),
         };
-    } else .{ .bento = null, .bento_tune = null };
+    } else .{ .bento = null, .bento_tune = null, .bento_codecs = null };
 
     return .{
         .unit_opts_mod = unit_opts_mod,
@@ -1101,6 +1112,7 @@ fn addSharedUnits(b: *std.Build, cfg: SharedUnitsCfg) SharedUnits {
         .mistral5 = mistral5_obj,
         .bento = bento_objs.bento,
         .bento_tune = bento_objs.bento_tune,
+        .bento_codecs = bento_objs.bento_codecs,
     };
 }
 
@@ -1127,6 +1139,7 @@ fn installSharedUnits(b: *std.Build, step: *std.Build.Step, su: SharedUnits) voi
     if (su.mistral5) |o| step.dependOn(&b.addInstallFile(o.getEmittedBin(), "units/mistral5.o").step);
     if (su.bento) |o| step.dependOn(&b.addInstallFile(o.getEmittedBin(), "units/bento.o").step);
     if (su.bento_tune) |o| step.dependOn(&b.addInstallFile(o.getEmittedBin(), "units/bento_tune.o").step);
+    if (su.bento_codecs) |o| step.dependOn(&b.addInstallFile(o.getEmittedBin(), "units/bento_codecs.o").step);
 }
 
 fn addSharedUnitsCheck(b: *std.Build, step: *std.Build.Step, su: SharedUnits) void {
@@ -1140,6 +1153,7 @@ fn addSharedUnitsCheck(b: *std.Build, step: *std.Build.Step, su: SharedUnits) vo
     if (su.mistral5) |o| step.dependOn(&b.addObject(.{ .name = "mistral5", .root_module = o.root_module }).step);
     if (su.bento) |o| step.dependOn(&b.addObject(.{ .name = "bento", .root_module = o.root_module }).step);
     if (su.bento_tune) |o| step.dependOn(&b.addObject(.{ .name = "bento_tune", .root_module = o.root_module }).step);
+    if (su.bento_codecs) |o| step.dependOn(&b.addObject(.{ .name = "bento_codecs", .root_module = o.root_module }).step);
 }
 
 fn addMetallibExl3Module(
@@ -1261,6 +1275,7 @@ fn addBento(
         addTpShimWithMod(b, bento_mod, tp_shim_mod, macos_sdk);
         bento_mod.addObject(su.bento.?);
         bento_mod.addObject(su.bento_tune.?);
+        bento_mod.addObject(su.bento_codecs.?);
         bento_mod.addObject(su.cooler);
         bento_mod.addObject(su.exl3);
         bento_mod.addObject(metallib_resolve_obj.?);
@@ -1417,6 +1432,7 @@ fn addUnitChecks(b: *std.Build, cfg: UnitCheckCfg) void {
     if (su.mistral5) |o| globals_run.addFileArg(o.getEmittedBin());
     if (su.bento) |o| globals_run.addFileArg(o.getEmittedBin());
     if (su.bento_tune) |o| globals_run.addFileArg(o.getEmittedBin());
+    if (su.bento_codecs) |o| globals_run.addFileArg(o.getEmittedBin());
     globals_run.addFileArg(dbg_mr.getEmittedBin());
     globals_run.setCwd(b.path("."));
     globals_run.has_side_effects = true;

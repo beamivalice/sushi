@@ -6,7 +6,7 @@ const std = @import("std");
 const format = @import("sushi_exl3").format;
 const max_groups = @import("sushi_exl3").group_layout.max_groups;
 const convert = @import("convert.zig");
-const encode = @import("../codecs/encode.zig");
+const encode = @import("../codecs/call.zig").encode;
 const expectError = @import("../core/test_expect.zig").expectError;
 
 pub const plan_format = "exls-rate-plan-1";

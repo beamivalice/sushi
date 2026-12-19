@@ -5,8 +5,10 @@ const std = @import("std");
 const builtin = @import("builtin");
 const quantize = @import("quantize.zig");
 const pool_mod = @import("../core/pool.zig");
+const types = @import("types.zig");
 const expectError = @import("../core/test_expect.zig").expectError;
 
+pub const Error = types.gptq.Error;
 pub const damp: f32 = 0.01;
 const block = 128;
 /// Output rows rounded together: they share each streamed row of U.
@@ -15,28 +17,10 @@ const quant_row_tile = if (builtin.os.tag == .macos) 32 else row_tile;
 
 const cblas_row_major: c_int = 101;
 const cblas_no_trans: c_int = 111;
-const blas_threading_single: c_uint = 1;
 
 extern "c" fn dpotrf_(uplo: *u8, n: *c_int, a: [*]f64, lda: *c_int, info: *c_int) c_int;
 extern "c" fn dtrtri_(uplo: *u8, diag: *u8, n: *c_int, a: [*]f64, lda: *c_int, info: *c_int) c_int;
-extern "c" fn BLASSetThreading(threading: c_uint) c_int;
-extern "c" fn BLASGetThreading() c_uint;
-pub extern "c" fn cblas_sgemm(
-    order: c_int,
-    trans_a: c_int,
-    trans_b: c_int,
-    m: c_int,
-    n: c_int,
-    k: c_int,
-    alpha: f32,
-    a: [*]const f32,
-    lda: c_int,
-    b: [*]const f32,
-    ldb: c_int,
-    beta: f32,
-    c: [*]f32,
-    ldc: c_int,
-) void;
+pub const cblas_sgemm = types.gptq.cblas_sgemm;
 
 fn reverseCast(comptime D: type, comptime S: type, dst: []D, src: []const S) void {
     std.debug.assert(dst.len == src.len);
@@ -48,39 +32,14 @@ fn reverseCast(comptime D: type, comptime S: type, dst: []D, src: []const S) voi
     while (i < dst.len) : (i += 1) dst[i] = @floatCast(src[src.len - 1 - i]);
 }
 
-pub const BlasSingleThreadScope = struct {
-    active: bool,
-    prev: c_uint,
+pub const BlasSingleThreadScope = types.gptq.BlasSingleThreadScope;
+pub const Grid = types.gptq.Grid;
+pub const Factor = types.gptq.Factor;
 
-    pub fn enter(enable: bool) BlasSingleThreadScope {
-        if (comptime builtin.os.tag != .macos) return .{ .active = false, .prev = 0 };
-        if (!enable) return .{ .active = false, .prev = 0 };
-        const prev = BLASGetThreading();
-        if (prev == blas_threading_single) return .{ .active = false, .prev = prev };
-        _ = BLASSetThreading(blas_threading_single);
-        return .{ .active = true, .prev = prev };
-    }
-
-    pub fn exit(self: BlasSingleThreadScope) void {
-        if (comptime builtin.os.tag != .macos) return;
-        if (self.active) _ = BLASSetThreading(self.prev);
-    }
-};
-
-pub const Grid = struct { bits: u8, group: usize };
-
-/// U of one input Gram, shared by every linear that reads that input.
-pub const Factor = struct {
-    n: usize,
-    /// Row-major upper triangle, float32 as the rounding loop reads it.
-    u: []f32,
-    /// Input columns with no energy: their weights are zeroed before rounding.
-    dead: []bool,
-
-    /// `h` is X'X / rows ([n, n]). Dead diagonal entries become the mean of live (`> 0`) diagonals (falling back to
-    /// `1.0` only if all diagonals are dead), the diagonal gains `damp` times its mean, and U = R^-1 for the flipped
-    /// Cholesky H = R R' (R upper), which is chol(H^-1)' computed without the inverse.
-    pub fn init(allocator: std.mem.Allocator, pool: ?*pool_mod.Pool, h: []const f32, n: usize) !Factor {
+/// `h` is X'X / rows ([n, n]). Dead diagonal entries become the mean of live (`> 0`) diagonals (falling back to
+/// `1.0` only if all diagonals are dead), the diagonal gains `damp` times its mean, and U = R^-1 for the flipped
+/// Cholesky H = R R' (R upper), which is chol(H^-1)' computed without the inverse.
+pub fn factorInit(allocator: std.mem.Allocator, pool: ?*pool_mod.Pool, h: []const f32, n: usize) Error!Factor {
         std.debug.assert(h.len == n * n);
         const dead = try allocator.alloc(bool, n);
         errdefer allocator.free(dead);
@@ -190,12 +149,6 @@ pub const Factor = struct {
         return .{ .n = n, .u = u, .dead = dead };
     }
 
-    pub fn deinit(self: *Factor, allocator: std.mem.Allocator) void {
-        allocator.free(self.u);
-        allocator.free(self.dead);
-    }
-};
-
 const Inverse = struct {
     m: []const f64,
     lt: []f64,
@@ -213,24 +166,10 @@ const Inverse = struct {
     }
 };
 
-pub const Rounded = struct {
-    /// [out, in], one code per weight.
-    codes: []u8,
-    /// [out, in / group] bf16 bit patterns.
-    scales: []u16,
-    biases: []u16,
-    /// [out, in]: the weight the codes reconstruct.
-    deq: []f32,
+pub const Rounded = types.gptq.Rounded;
 
-    pub fn deinit(self: *Rounded, allocator: std.mem.Allocator) void {
-        allocator.free(self.codes);
-        allocator.free(self.scales);
-        allocator.free(self.biases);
-        allocator.free(self.deq);
-    }
-
-    /// The codes packed as mlx stores them: 32 / bits consecutive codes per u32, little end first.
-    pub fn packed32(self: *const Rounded, allocator: std.mem.Allocator, bits: u8) ![]u32 {
+/// The codes packed as mlx stores them: 32 / bits consecutive codes per u32, little end first.
+pub fn roundedPacked32(self: *const Rounded, allocator: std.mem.Allocator, bits: u8) Error![]u32 {
         const per: usize = 32 / @as(usize, bits);
         if (self.codes.len % per != 0) return error.GptqShape;
         const out = try allocator.alloc(u32, self.codes.len / per);
@@ -293,15 +232,12 @@ pub const Rounded = struct {
         }
         return out;
     }
-};
 
 /// The widths `packed32` can pack: whole codes per u32, which is not MLX's layout for 3, 5 and 6 bits.
-pub fn bitsRounded(bits: u32) bool {
-    return bits >= 1 and bits <= 8 and 32 % bits == 0;
-}
+pub const bitsRounded = types.gptq.bitsRounded;
 
 /// Rounds `w` ([out, in] row-major) under `f`. Rows are independent, so row tiles spread over `pool`.
-pub fn quantizeRows(allocator: std.mem.Allocator, pool: ?*pool_mod.Pool, w: []const f32, out: usize, in: usize, f: *const Factor, grid: Grid) !Rounded {
+pub fn quantizeRows(allocator: std.mem.Allocator, pool: ?*pool_mod.Pool, w: []const f32, out: usize, in: usize, f: *const Factor, grid: Grid) Error!Rounded {
     if (w.len != out * in or f.n != in or in % grid.group != 0 or !bitsRounded(grid.bits)) return error.GptqShape;
     const groups = in / grid.group;
     var r = Rounded{
@@ -629,7 +565,7 @@ test "gptq: rounds a deterministic case as the reference GPTQ does" {
     const out = 12;
     const h = try gramOf(t.allocator, x, rows, in);
     defer t.allocator.free(h);
-    var f = try Factor.init(t.allocator, null, h, in);
+    var f = try factorInit(t.allocator, null, h, in);
     defer f.deinit(t.allocator);
     try t.expect(f.dead[70]);
     for ([_]usize{ 64, 32 }) |group| {
@@ -645,7 +581,7 @@ test "gptq: rounds a deterministic case as the reference GPTQ does" {
         try t.expectEqualSlices(u16, want_s, r.scales);
         try t.expectEqualSlices(u16, want_b, r.biases);
         try t.expectEqualSlices(f32, want_d, r.deq);
-        const words = try r.packed32(t.allocator, 8);
+        const words = try roundedPacked32(&r, t.allocator, 8);
         defer t.allocator.free(words);
         try t.expectEqualSlices(u32, want_c, words);
     }
@@ -664,7 +600,7 @@ test "gptq: with an identity Gram every column rounds to its nearest grid point"
     defer t.allocator.free(h);
     @memset(h, 0);
     for (0..in) |i| h[i * in + i] = 1;
-    var f = try Factor.init(t.allocator, null, h, in);
+    var f = try factorInit(t.allocator, null, h, in);
     defer f.deinit(t.allocator);
     var r = try quantizeRows(t.allocator, null, w, out, in, &f, .{ .bits = 4, .group = 32 });
     defer r.deinit(t.allocator);
@@ -693,9 +629,9 @@ test "gptq: a pool rounds and factors to the same bytes as one thread" {
     defer t.allocator.free(h);
     const pool = try pool_mod.Pool.init(t.allocator, 5);
     defer pool.deinit();
-    var f1 = try Factor.init(t.allocator, null, h, in);
+    var f1 = try factorInit(t.allocator, null, h, in);
     defer f1.deinit(t.allocator);
-    var f2 = try Factor.init(t.allocator, pool, h, in);
+    var f2 = try factorInit(t.allocator, pool, h, in);
     defer f2.deinit(t.allocator);
     try t.expectEqualSlices(f32, f1.u, f2.u);
     var r1 = try quantizeRows(t.allocator, null, w, out, in, &f1, .{ .bits = 8, .group = 64 });
@@ -988,7 +924,7 @@ test "gptq: vectorized packed32, minMaxSlice, and relErr match scalar across edg
             defer t.allocator.free(codes);
             for (codes) |*c| c.* = rnd.int(u8) & mask;
             const dummy = Rounded{ .codes = codes, .scales = &.{}, .biases = &.{}, .deq = &.{} };
-            const got = try dummy.packed32(t.allocator, bits);
+            const got = try roundedPacked32(&dummy, t.allocator, bits);
             defer t.allocator.free(got);
             try t.expectEqual(words, got.len);
             for (got, 0..) |g, wi| {
@@ -1078,7 +1014,7 @@ test "gptq: Factor.init rejects non-PD matrices and matches choleskyLower refere
         1.0, 2.0,
         2.0, 1.0,
     };
-    try expectError(error.GptqNotPositiveDefinite, Factor.init(t.allocator, null, &bad_h, 2));
+    try expectError(error.GptqNotPositiveDefinite, factorInit(t.allocator, null, &bad_h, 2));
 
     // 2. Verify U^T U = H_damped^{-1} on a 64x64 random Gram with a dead column.
     var prng = std.Random.DefaultPrng.init(0xFAC7_0064);
@@ -1089,7 +1025,7 @@ test "gptq: Factor.init rejects non-PD matrices and matches choleskyLower refere
     for (x, 0..) |*v, idx| v.* = if (idx % n == 17) 0 else rnd.floatNorm(f32);
     const h = try gramOf(t.allocator, x, 200, n);
     defer t.allocator.free(h);
-    var f = try Factor.init(t.allocator, null, h, n);
+    var f = try factorInit(t.allocator, null, h, n);
     defer f.deinit(t.allocator);
     try t.expect(f.dead[17]);
 
@@ -1166,7 +1102,7 @@ test "gptq: dead-diagonal Factor.init and quantizeRows are scale-invariant acros
     defer t.allocator.free(w);
     for (w) |*v| v.* = rnd.floatNorm(f32) * 0.1;
 
-    var f_ref = try Factor.init(t.allocator, null, h_base, in);
+    var f_ref = try factorInit(t.allocator, null, h_base, in);
     defer f_ref.deinit(t.allocator);
     try t.expect(f_ref.dead[0] and f_ref.dead[37]);
     var r_ref = try quantizeRows(t.allocator, null, w, out, in, &f_ref, .{ .bits = 4, .group = 64 });
@@ -1177,7 +1113,7 @@ test "gptq: dead-diagonal Factor.init and quantizeRows are scale-invariant acros
         defer t.allocator.free(h_scaled);
         for (h_scaled, h_base) |*dst, src| dst.* = src * c;
 
-        var f_got = try Factor.init(t.allocator, null, h_scaled, in);
+        var f_got = try factorInit(t.allocator, null, h_scaled, in);
         defer f_got.deinit(t.allocator);
         try t.expectEqualSlices(bool, f_ref.dead, f_got.dead);
         // Normalized GPTQ feedback U[j, k] / U[j, j] must be invariant to c.
@@ -1204,7 +1140,7 @@ test "splithunt2: gptq Factor.init rejects f32-overflowing ridge instead of retu
     // Calling quantizeRows with u[i,i] == 0.0 then divides by zero (gptq.zig:375), poisoning weights with NaN.
     const huge: f32 = 3.4e38;
     const h_ovf = [_]f32{ huge, 0.0, 0.0, huge };
-    if (Factor.init(t.allocator, null, &h_ovf, 2)) |*f_bad| {
+    if (factorInit(t.allocator, null, &h_ovf, 2)) |*f_bad| {
         var fb = f_bad.*;
         defer fb.deinit(t.allocator);
         return error.TestExpectedError;
@@ -1222,7 +1158,7 @@ test "splithunt3: gptq quantizeRows must not overflow (mm.hi - mm.lo) to +Inf sc
     @memset(h, 0.0);
     for (0..in) |i| h[i * in + i] = 1.0;
 
-    var f = try Factor.init(t.allocator, null, h, in);
+    var f = try factorInit(t.allocator, null, h, in);
     defer f.deinit(t.allocator);
 
     // Group 0 has finite weights spanning +-2^127 (mm.hi - mm.lo overflows f32 to +Inf -> bf16Round(+Inf) = +Inf ->

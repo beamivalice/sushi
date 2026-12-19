@@ -2,13 +2,14 @@ const std = @import("std");
 const builtin = @import("builtin");
 const convert = @import("convert.zig");
 const metal_ctx = @import("../core/metal_ctx.zig");
-const metal_ops = @import("../codecs/metal_ops.zig");
-const metal_search = @import("../codecs/metal_search.zig");
+const codecs_call = @import("../codecs/call.zig");
+const metal_ops = codecs_call.metal_ops;
+const metal_search = codecs_call.metal_search;
 const source = @import("../core/source.zig");
 const stages_mod = @import("../core/stages.zig");
 
 const metal = metal_ctx.metal;
-const blas = @import("../codecs/gptq.zig");
+const blas = codecs_call.gptq;
 const expectError = @import("../core/test_expect.zig").expectError;
 const row_major = 101;
 const lower = 122;

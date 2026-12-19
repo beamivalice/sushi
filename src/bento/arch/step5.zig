@@ -25,10 +25,11 @@ const pack = @import("../core/pack.zig");
 const st = @import("../core/safetensors.zig");
 const rate_plan = @import("../pipeline/rate_plan.zig");
 const pool_mod = @import("../core/pool.zig");
-const encode = @import("../codecs/encode.zig");
+const codecs_call = @import("../codecs/call.zig");
+const encode = codecs_call.encode;
 const drv = @import("../pipeline/stq_driver.zig");
 const metal_ctx = @import("../core/metal_ctx.zig");
-const pair_search = @import("../codecs/pair_search.zig");
+const pair_search = codecs_call.pair_search;
 const expectError = @import("../core/test_expect.zig").expectError;
 
 const step5_config = host.step5_config;
@@ -389,7 +390,7 @@ fn revisionId(buf: []u8, opts: *const Options, source_config: []const u8, index:
     var h = std.crypto.hash.sha2.Sha256.init(.{});
     var k_buf: [16]u8 = undefined;
     h.update("step5");
-    drv.hashCommonRevisionPrefix(&h, opts.version, opts.rate, opts.plan, opts.seed, opts.codes, opts.expert_dec, opts.pin_pass, opts.pair1_i8_aware orelse pair_search.i8_aware);
+    drv.hashCommonRevisionPrefix(&h, opts.version, opts.rate, opts.plan, opts.seed, opts.codes, opts.expert_dec, opts.pin_pass, opts.pair1_i8_aware orelse pair_search.getI8Aware());
     h.update(&.{@intFromBool(opts.include_mtp)});
     h.update(opts.trunk_rate.kText(&k_buf));
     h.update(opts.head_rate.kText(&k_buf));
@@ -403,9 +404,9 @@ pub fn run(a: std.mem.Allocator, io: std.Io, opts: Options, sink: ?Sink) !Summar
 
 /// `run` with explicit tile order; `pair_major = false` is test-only reference against which pair-major output is checked.
 fn runLayout(a: std.mem.Allocator, io: std.Io, opts: Options, sink: ?Sink, pair_major: bool) !Summary {
-    const prev_i8 = pair_search.i8_aware;
-    if (opts.pair1_i8_aware) |m| pair_search.i8_aware = m;
-    defer pair_search.i8_aware = prev_i8;
+    const prev_i8 = pair_search.getI8Aware();
+    if (opts.pair1_i8_aware) |m| pair_search.setI8Aware(m);
+    defer pair_search.setI8Aware(prev_i8);
     if (!encode.searchable(opts.expert_dec, opts.rate) or !encode.searchable(trunk_dec, opts.trunk_rate) or !encode.searchable(trunk_dec, opts.head_rate))
         return error.RateUnsupported;
     const cwd = std.Io.Dir.cwd();
@@ -1639,9 +1640,9 @@ test "step5 convert: revisionId hashes pin_pass, expert_dec window/table, and in
     try testing.expect(!std.mem.eql(u8, id_base, id_mtp));
 
     // PAIR1 i8_aware mode binds into revisionId for PAIR1, preserves off, and leaves SPEC1 unchanged.
-    const prev_i8 = pair_search.i8_aware;
-    defer pair_search.i8_aware = prev_i8;
-    pair_search.i8_aware = .off;
+    const prev_i8 = pair_search.getI8Aware();
+    defer pair_search.setI8Aware(prev_i8);
+    pair_search.setI8Aware(.off);
     var i8_bufs: [4][64]u8 = undefined;
     var o_off = base;
     o_off.pair1_i8_aware = .off;

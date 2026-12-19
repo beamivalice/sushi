@@ -10,6 +10,7 @@ const metal = metal_ctx.metal;
 const quantize = @import("quantize.zig");
 const stages_mod = @import("../core/stages.zig");
 const pool_mod = @import("../core/pool.zig");
+const types = @import("types.zig");
 const expectError = @import("../core/test_expect.zig").expectError;
 
 pub const Error = metal.Error || error{
@@ -20,13 +21,8 @@ pub const Error = metal.Error || error{
 };
 
 /// 64 factors on the CPU in float64 (the default and the oracle); 32 factors on the GPU in float32.
-pub const Precision = enum { f64, f32 };
-
-pub const Stats = struct {
-    retries: usize = 0,
-    fallbacks: usize = 0,
-    ns: u64 = 0,
-};
+pub const Precision = types.gpu_factor.Precision;
+pub const Stats = types.gpu_factor.Stats;
 
 pub const Options = struct {
     gpu_retries: usize = quantize.max_cholesky_retries,

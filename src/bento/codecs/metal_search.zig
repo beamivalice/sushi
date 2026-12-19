@@ -11,6 +11,7 @@ const gpu_factor = @import("gpu_factor.zig");
 const pair_search = @import("pair_search.zig");
 const pair_kernel = @import("pair_kernel.zig");
 const spec1_kernel = @import("spec1_kernel.zig");
+const types = @import("types.zig");
 const expectError = @import("../core/test_expect.zig").expectError;
 pub const Pool = @import("../core/pool.zig").Pool;
 
@@ -18,12 +19,7 @@ pub const tile_len = encode.tile_len;
 const max_scratch_bytes: usize = 2048 * 1024 * 1024;
 const launch_tiles_cap: usize = 4096;
 
-pub const Error = encode.Error || metal.Error || error{
-    EmptyTensor,
-    GeometryUnsupported,
-    MetalKernelCompileFailed,
-    HessianNotPositiveDefinite,
-};
+pub const Error = types.metal_search.Error;
 
 const Phase = struct {
     k: u32,
@@ -1527,7 +1523,7 @@ const SearchTrace = struct {
 
 fn emitBentoSearch(rate: format.Rate, dec: format.Decode, kernel: []const u8, span: [2]u64, tensors: u64, tiles: u64, pin_pass: u32) void {
     timeline.recordBentoSearch(
-        stages_mod.current_layer,
+        stages_mod.currentLayer(),
         span[0],
         span[1],
         kernel,
@@ -3895,14 +3891,7 @@ fn feedbackUpdate(prod: []f32, cols: usize, err: []const f32, lt: []const f32, c
     }
 }
 
-pub const TensorJob = struct {
-    w: []const f32,
-    h: []const f32,
-    sign_in: []const f32,
-    sign_out: []const f32,
-    /// Output scales to use instead of the regularizer's rule (`quantize.regularizeScaled`).
-    out_scales: ?[]const f32 = null,
-};
+pub const TensorJob = types.metal_search.TensorJob;
 
 fn workerCount(jobs: usize) usize {
     const cpus = @import("../core/pool.zig").cpuCount();
@@ -3940,31 +3929,7 @@ fn parallelFor(count: usize, ctx: anytype, comptime body: fn (@TypeOf(ctx), usiz
 /// The host half of `quantizeBatch` for `jobs`: regularized inner matrices and LDL factors. It makes no MLX
 /// call, so it can run on any thread beside a GPU search. At float32 precision the factors stay unbuilt: the
 /// damped Hessians wait in `damped` for `finishBatch` to factor them on the GPU.
-pub const Prepared = struct {
-    allocator: std.mem.Allocator,
-    in: usize,
-    out: usize,
-    reg: []quantize.Regularized,
-    l: [][]f32,
-    damped: [][]f32,
-    means: []f64,
-    factor_owner: []usize,
-    precision: gpu_factor.Precision,
-    factor_stats: gpu_factor.Stats = .{},
-
-    pub fn deinit(self: *Prepared) void {
-        for (self.reg, self.l, self.damped) |*r, l, d| {
-            r.deinit(self.allocator);
-            self.allocator.free(l);
-            self.allocator.free(d);
-        }
-        self.allocator.free(self.reg);
-        self.allocator.free(self.l);
-        self.allocator.free(self.damped);
-        self.allocator.free(self.means);
-        self.allocator.free(self.factor_owner);
-    }
-};
+pub const Prepared = types.metal_search.Prepared;
 
 const Prep = struct {
     jobs: []const TensorJob,
@@ -4102,10 +4067,7 @@ fn runParallel(pool: ?*Pool, count: usize, ctx: anytype, comptime body: fn (@Typ
 
 /// Main-thread work the LDLQ runs between its steps while the GPU has a search queued: `step` does one
 /// piece and returns whether more remain. It charges its own stage time.
-pub const Side = struct {
-    ctx: *anyopaque,
-    step: *const fn (*anyopaque) anyerror!bool,
-};
+pub const Side = types.metal_search.Side;
 
 /// The GPU half of `quantizeBatch`: the global scale and the LDLQ search of every prepared tensor.
 pub fn finishBatch(

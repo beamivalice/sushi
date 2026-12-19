@@ -8,6 +8,7 @@ pub const sushi_unit = .bento;
 const std = @import("std");
 const host = @import("mlx_host");
 const cli = @import("cli.zig");
+const codecs_call = @import("codecs/call.zig");
 
 fn bentoVersion(out_ptr: *[*]const u8, out_len: *usize) callconv(.c) void {
     out_ptr.* = cli.version.ptr;
@@ -32,6 +33,7 @@ fn bentoCmdConvert(
     err_len: *usize,
 ) callconv(.c) bool {
     const local_io = host.io_util.local(io_ptr.*);
+    codecs_call.keepShared();
     cli.cmdConvert(alloc_ptr.*, local_io, args_ptr[0..args_len]) catch |err| {
         const name = host.unit_call.err_name.format(err);
         err_ptr.* = name.ptr;

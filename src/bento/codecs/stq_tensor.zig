@@ -19,6 +19,7 @@ const pack = @import("../core/pack.zig");
 const quantize = @import("quantize.zig");
 const shard_mod = @import("../core/shard.zig");
 const source = @import("../core/source.zig");
+const types = @import("types.zig");
 const expectError = @import("../core/test_expect.zig").expectError;
 
 pub const stq_version = "1";
@@ -27,24 +28,10 @@ const pad_prefix = shard_mod.pad_prefix;
 const max_header_bytes: usize = 64 << 20;
 const max_dims: usize = 8;
 
-pub const Mode = enum { quantize, dequantize, verify };
-pub const OutDtype = enum { bf16, f16, f32 };
-
-/// Per-tensor mixed-precision rule matching tensor names by glob (`*`, `?`).
-/// Later matching rules override earlier ones; `skip = true` passes matching tensors through unquantized.
-pub const Rule = struct {
-    pattern: []const u8,
-    skip: bool = false,
-    rate: ?format.Rate = null,
-    codebook: ?format.Codebook = null,
-    table_name: []const u8 = "",
-    window: ?format.Window = null,
-};
-
-pub const ResolvedSpec = struct {
-    rate: format.Rate,
-    dec: format.Decode,
-};
+pub const Mode = types.stq_tensor.Mode;
+pub const OutDtype = types.stq_tensor.OutDtype;
+pub const Rule = types.stq_tensor.Rule;
+pub const ResolvedSpec = types.stq_tensor.ResolvedSpec;
 
 pub const Recipe = struct {
     arena: std.heap.ArenaAllocator,
@@ -55,69 +42,10 @@ pub const Recipe = struct {
     }
 };
 
-pub const Options = struct {
-    mode: Mode = .quantize,
-    in_path: []const u8 = "",
-    out_path: []const u8 = "",
-    stq_path: []const u8 = "",
-    hessians_path: []const u8 = "",
-    recipe_path: []const u8 = "",
-    rate: format.Rate = .{ .n = 64 },
-    dec: format.Decode = .{ .codebook = .spec1, .window = .w16, .table = null },
-    tile_order: format.TileOrder = .pair_major,
-    pin_pass: u32 = encode.default_pin_pass,
-    seed: u64 = 0,
-    min_numel: usize = 16384,
-    transpose: bool = true,
-    include: []const []const u8 = &.{},
-    exclude: []const []const u8 = &.{},
-    rules: []const Rule = &.{},
-    out_dtype: OutDtype = .bf16,
-    version: []const u8 = "sushi-encoder-1",
-};
-
-pub const Summary = struct {
-    shards: usize = 0,
-    quantized: usize = 0,
-    passthrough: usize = 0,
-    hessian_used: usize = 0,
-    bytes_before: u64 = 0,
-    bytes_after: u64 = 0,
-    weighted_nmse: f64 = 0,
-    max_abs_err: f32 = 0,
-};
-
-pub const Error = error{
-    SameInOutPath,
-    InputNotFound,
-    InputDirEmpty,
-    OutputExists,
-    BadSafetensorsHeader,
-    BadStqMetadata,
-    BadStqRecipe,
-    UnsupportedDtype,
-    MissingStqTensor,
-    ShapeMismatch,
-    HessianShapeMismatch,
-    SourceOpenFailed,
-    ReadFailed,
-    ShortRead,
-    EmptyTensor,
-    GeometryUnsupported,
-    RateUnsupported,
-    WindowUnsupported,
-    CodebookUnsupported,
-    CodebookTableMismatch,
-    Pair1WindowNot16,
-    Pair1RateUnsupported,
-    PinPassUnsupported,
-    Exl3CodebookTableUnknown,
-    MlxError,
-    SyncFailed,
-    OutOfMemory,
-};
-
-pub const ReportFn = *const fn (ctx: ?*anyopaque, line: []const u8) void;
+pub const Options = types.stq_tensor.Options;
+pub const Summary = types.stq_tensor.Summary;
+pub const Error = types.stq_tensor.Error;
+pub const ReportFn = types.stq_tensor.ReportFn;
 
 /// Parses a bit rate `K` in `1.5..8.0` (0.125 steps) into a `format.Rate` (`n = 16 * K`, even).
 pub fn parseRateFloat(k: f64) ?format.Rate {
@@ -180,7 +108,7 @@ pub fn resolveDecodeSpec(rate: format.Rate, cb: format.Codebook, table_name: []c
 }
 
 /// Parses a CLI `--k-rule` spec: `<glob>=skip` or `<glob>=<K>[:<codebook>[:<table>]]`.
-pub fn parseRuleSpec(spec: []const u8) !Rule {
+pub fn parseRuleSpec(spec: []const u8) Error!Rule {
     const eq = std.mem.indexOfScalar(u8, spec, '=') orelse return error.BadStqRecipe;
     const pattern = spec[0..eq];
     const rhs = spec[eq + 1 ..];
@@ -278,7 +206,7 @@ pub fn parseRecipeJson(allocator: std.mem.Allocator, text: []const u8) !Recipe {
 /// Resolves a single non-skip rule merged over the default `(base_rate, base_dec)`.
 /// When the rule overrides `codebook` without giving `table_name` or `window`, defaults are
 /// re-derived for the new codebook instead of carrying an incompatible table from `base_dec`.
-pub fn resolveRuleSpec(rule: Rule, base_rate: format.Rate, base_dec: format.Decode) !ResolvedSpec {
+pub fn resolveRuleSpec(rule: Rule, base_rate: format.Rate, base_dec: format.Decode) Error!ResolvedSpec {
     const rate = rule.rate orelse base_rate;
     const cb = rule.codebook orelse base_dec.codebook;
     const same_cb = rule.codebook == null or rule.codebook.? == base_dec.codebook;

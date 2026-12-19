@@ -13,34 +13,16 @@ const affine = @import("affine.zig");
 const pack = @import("../core/pack.zig");
 const shard = @import("../core/shard.zig");
 const trunk_from = @import("../core/trunk_from.zig");
+const types = @import("types.zig");
 const expectError = @import("../core/test_expect.zig").expectError;
 
 const has_step5 = !@hasDecl(host, "has_step5") or host.has_step5;
 
-pub const vision_file = "model-vision.safetensors";
+pub const vision_file = types.vision_affine.vision_file;
 pub const bits: u32 = 8;
 
-pub const Options = struct {
-    model_dir: []const u8,
-    out_dir: []const u8,
-    version: []const u8,
-};
-
-pub const Summary = struct {
-    /// Matrices written as affine triples.
-    quantized: usize = 0,
-    /// Vision tensors kept as stored, and among them the matrices no group fits (`vision_quant.bf16_kept`).
-    stored: usize = 0,
-    kept: usize = 0,
-    kept_bytes: u64 = 0,
-    /// Shards written again without their vision tensors.
-    rewritten: usize = 0,
-    cloned: usize = 0,
-    group: u32 = 0,
-    /// The tower's data bytes before and after.
-    bytes_before: u64 = 0,
-    bytes_after: u64 = 0,
-};
+pub const Options = types.vision_affine.Options;
+pub const Summary = types.vision_affine.Summary;
 
 extern "c" fn clonefile(src: [*:0]const u8, dst: [*:0]const u8, flags: u32) c_int;
 

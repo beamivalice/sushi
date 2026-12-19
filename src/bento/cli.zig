@@ -1,16 +1,17 @@
 const std = @import("std");
 const tune_types = @import("tune/tune_types.zig");
 const host = @import("mlx_host");
-const pair_search = @import("codecs/pair_search.zig");
+const codecs_call = @import("codecs/call.zig");
+const pair_search = codecs_call.pair_search;
 const format = @import("sushi_exl3").format;
 const calib = @import("core/calib.zig");
 const capture_mod = @import("arch/qwen4_capture.zig");
 const driver = @import("arch/qwen4.zig");
 const pool = @import("core/pool.zig");
-const encode = @import("codecs/encode.zig");
+const encode = codecs_call.encode;
 const codebook_tables = @import("sushi_exl3").codebook_tables;
 const rate_plan = @import("pipeline/rate_plan.zig");
-const gpu_factor = @import("codecs/gpu_factor.zig");
+const gpu_factor = codecs_call.gpu_factor;
 const source = @import("core/source.zig");
 const dsv41 = @import("arch/dsv41.zig");
 const dsv41_dspark_fold = @import("arch/dsv41_dspark_fold.zig");
@@ -19,8 +20,8 @@ const qwen4_loop_fold = @import("arch/qwen4_loop_fold.zig");
 const step5 = @import("arch/step5.zig");
 const trunk = @import("arch/qwen4_trunk.zig");
 const trunk_stq = @import("arch/qwen4_trunk_stq.zig");
-const stq_tensor = @import("codecs/stq_tensor.zig");
-const vision_affine = @import("codecs/vision_affine.zig");
+const stq_tensor = codecs_call.stq_tensor;
+const vision_affine = codecs_call.vision_affine;
 const expectError = @import("core/test_expect.zig").expectError;
 
 pub const version = "sushi-encoder-1";
@@ -1689,9 +1690,9 @@ pub fn cmdConvert(allocator: std.mem.Allocator, io: std.Io, args: []const []cons
         }
         std.process.exit(1);
     };
-    const previous = pair_search.i8_aware;
-    pair_search.i8_aware = opts.pair1_i8_aware;
-    defer pair_search.i8_aware = previous;
+    const previous = pair_search.getI8Aware();
+    pair_search.setI8Aware(opts.pair1_i8_aware);
+    defer pair_search.setI8Aware(previous);
     if (opts.help) {
         printOut("{s}", .{usageFor(opts.subcommand)});
         return;
@@ -1860,9 +1861,9 @@ pub fn errorDetail(err: anyerror) ?[]const u8 {
 
 fn printConvertError(err: anyerror, context: []const u8) void {
     if (errorDetail(err)) |detail| {
-        printOut("bento pack: {s} ({s}): {s}\n", .{ @errorName(err), context, detail });
+        printOut("bento pack: {s} ({s}): {s}\n", .{ formatErrName(err), context, detail });
     } else {
-        printOut("bento pack: {s} ({s})\n", .{ @errorName(err), context });
+        printOut("bento pack: {s} ({s})\n", .{ formatErrName(err), context });
     }
 }
 
@@ -2003,9 +2004,13 @@ fn runTune(allocator: std.mem.Allocator, io: std.Io, cfg: *const tune_types.Tune
     return @import("tune/tune_trainer.zig").run(allocator, io, cfg);
 }
 
+fn formatErrName(err: anyerror) []const u8 {
+    return if (comptime @hasDecl(host, "unit_call")) host.unit_call.err_name.format(err) else @errorName(err);
+}
+
 fn convertVisionAffine(allocator: std.mem.Allocator, io: std.Io, opts: Options) !void {
     const s = vision_affine.run(allocator, io, .{ .model_dir = opts.model, .out_dir = opts.out, .version = version }) catch |err| {
-        printOut("bento vision: {s} ({s})\n", .{ @errorName(err), opts.model });
+        printOut("bento vision: {s} ({s})\n", .{ formatErrName(err), opts.model });
         return err;
     };
     printOut("wrote {s} into {s}: {d} matrices affine 8 at group {d}, {d} matrices kept BF16 ({d} bytes, named in vision_quant.bf16_kept), {d} tensors as stored in all, {d} -> {d} bytes; {d} shards rewritten without the tower, {d} files cloned\n", .{ vision_affine.vision_file, opts.out, s.quantized, s.group, s.kept, s.kept_bytes, s.stored, s.bytes_before, s.bytes_after, s.rewritten, s.cloned });
@@ -2036,7 +2041,7 @@ fn convertFoldLoop(allocator: std.mem.Allocator, io: std.Io, opts: Options) !voi
         var q_opts = opts.qwen4_fold_loop;
         q_opts.version = version;
         const s = qwen4_loop_fold.run(allocator, io, q_opts, .{ .write = progress }) catch |err| {
-            printOut("bento fold loop (qwen4): {s}\n", .{@errorName(err)});
+            printOut("bento fold loop (qwen4): {s}\n", .{formatErrName(err)});
             return err;
         };
         printOut("fold-loop done (qwen4): {d} core + {d} coda layers ({d} matrices folded [{d} stq + {d} affine + {d} bf16], rate_n={d}, {d:.1} MB, zero live LoRA tax)\n", .{
@@ -2054,7 +2059,7 @@ fn convertFoldLoop(allocator: std.mem.Allocator, io: std.Io, opts: Options) !voi
     var fl_opts = opts.fold_loop;
     fl_opts.version = version;
     const s = dsv41_loop_fold.run(allocator, io, fl_opts, .{ .write = progress }) catch |err| {
-        printOut("bento fold loop: {s}\n", .{@errorName(err)});
+        printOut("bento fold loop: {s}\n", .{formatErrName(err)});
         return err;
     };
     printOut("fold-loop done: {d} core + {d} coda layers ({d} matrices, rate_n={d}, {d} calib rows, {d:.1} MB)\n", .{
@@ -2071,7 +2076,7 @@ fn convertFoldDspark(allocator: std.mem.Allocator, io: std.Io, opts: Options) !v
     var fd_opts = opts.fold_dspark;
     fd_opts.version = version;
     const s = dsv41_dspark_fold.run(allocator, io, fd_opts, .{ .write = progress }) catch |err| {
-        printOut("bento fold dspark: {s}\n", .{@errorName(err)});
+        printOut("bento fold dspark: {s}\n", .{formatErrName(err)});
         return err;
     };
     printOut("fold-dspark done: {d} stage(s) + main_proj ({d} matrices, {d} LoRA pairs, rate_n={d}, markov={s}, extras={d}, block_size={d}, grams={s}, {d:.1} MB)\n", .{
@@ -2099,7 +2104,7 @@ fn convertStq(allocator: std.mem.Allocator, io: std.Io, opts: Options) !void {
         }
     }.print;
     const s = stq_tensor.run(allocator, io, stq_opts, rep, null) catch |err| {
-        printOut("bento {s}: {s}\n", .{ subcommandLabel(opts.subcommand), @errorName(err) });
+        printOut("bento {s}: {s}\n", .{ subcommandLabel(opts.subcommand), formatErrName(err) });
         return err;
     };
     const ratio = @as(f64, @floatFromInt(s.bytes_before)) / @as(f64, @floatFromInt(@max(s.bytes_after, 1)));

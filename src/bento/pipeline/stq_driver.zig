@@ -18,15 +18,17 @@ const pack = @import("../core/pack.zig");
 const st = @import("../core/safetensors.zig");
 const rate_plan = @import("rate_plan.zig");
 const pool_mod = @import("../core/pool.zig");
-const encode = @import("../codecs/encode.zig");
+const codecs_call = @import("../codecs/call.zig");
+const encode = codecs_call.encode;
 const hessians = @import("hessians.zig");
 const stages_mod = @import("../core/stages.zig");
 const trunk_from = @import("../core/trunk_from.zig");
-const quantize = @import("../codecs/quantize.zig");
+const quantize = codecs_call.quantize;
 const metal_ctx = @import("../core/metal_ctx.zig");
-const metal_ops = @import("../codecs/metal_ops.zig");
-const metal_search = @import("../codecs/metal_search.zig");
-const pair_search = @import("../codecs/pair_search.zig");
+const metal_ops = codecs_call.metal_ops;
+const metal_search = codecs_call.metal_search;
+const pair_search = codecs_call.pair_search;
+const gpu_factor = codecs_call.gpu_factor;
 const expectError = @import("../core/test_expect.zig").expectError;
 
 pub const default_min_rows: u64 = 64;
@@ -310,7 +312,7 @@ pub fn quantizeDense(a: std.mem.Allocator, pool: *pool_mod.Pool, w: []const f32,
     return quantizeDensePrec(a, pool, w, h_in, in, out, rate, pin_pass, name, stages, .f64);
 }
 
-pub fn quantizeDensePrec(a: std.mem.Allocator, pool: *pool_mod.Pool, w: []const f32, h_in: ?[]const f32, in: usize, out: usize, rate: format.Rate, pin_pass: u32, name: []const u8, stages: *stages_mod.Stages, prec: @import("../codecs/gpu_factor.zig").Precision) !Dense {
+pub fn quantizeDensePrec(a: std.mem.Allocator, pool: *pool_mod.Pool, w: []const f32, h_in: ?[]const f32, in: usize, out: usize, rate: format.Rate, pin_pass: u32, name: []const u8, stages: *stages_mod.Stages, prec: gpu_factor.Precision) !Dense {
     const h = try a.alloc(f32, in * in);
     defer a.free(h);
     if (h_in) |given| {

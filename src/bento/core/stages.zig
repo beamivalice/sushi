@@ -1,5 +1,7 @@
 const std = @import("std");
-const timeline = @import("mlx_host").timeline;
+const host = @import("mlx_host");
+const timeline = host.timeline;
+const use_shared = @hasDecl(host, "shared_cell") and @hasDecl(host, "unit_split") and host.unit_split.units_enabled;
 
 pub const Stage = enum { read, hessian, prep, target, factor, wait, scale, feedback, search, pack };
 
@@ -39,27 +41,50 @@ pub const Stages = struct {
 };
 
 /// This thread's time blocked on GPU results; a lap charges its share to `Stages.blocked`.
-pub threadlocal var gpu_wait_ns: u64 = 0;
+pub const gpu_wait_ns_cell = if (use_shared)
+    host.shared_cell.SharedThreadLocalOwned(.bento_codecs, u64, "bento_stages_gpu_wait_ns", 0)
+else
+    struct {
+        threadlocal var storage: u64 = 0;
+        pub inline fn get() *u64 {
+            return &storage;
+        }
+        pub inline fn keep() void {}
+    };
 
 /// Active encoder layer on this thread for timeline attribution (`-1` when outside a trunk layer).
-pub threadlocal var current_layer: i32 = -1;
+pub const current_layer_cell = if (use_shared)
+    host.shared_cell.SharedThreadLocalOwned(.bento_codecs, i32, "bento_stages_current_layer", -1)
+else
+    struct {
+        threadlocal var storage: i32 = -1;
+        pub inline fn get() *i32 {
+            return &storage;
+        }
+        pub inline fn keep() void {}
+    };
+
+pub inline fn currentLayer() i32 {
+    return current_layer_cell.get().*;
+}
 
 pub const LayerScope = struct {
     prev: i32,
 
     pub fn enter(layer: i32) LayerScope {
-        const prev = current_layer;
-        current_layer = layer;
+        const slot = current_layer_cell.get();
+        const prev = slot.*;
+        slot.* = layer;
         return .{ .prev = prev };
     }
 
     pub fn exit(self: LayerScope) void {
-        current_layer = self.prev;
+        current_layer_cell.get().* = self.prev;
     }
 };
 
 pub fn waitedSince(t0: u64) void {
-    gpu_wait_ns += nowNs() - t0;
+    gpu_wait_ns_cell.get().* += nowNs() - t0;
 }
 
 pub fn nowNs() u64 {
@@ -80,10 +105,10 @@ pub const Lap = struct {
         const trace_on = stages != null and timeline.enabled();
         return .{
             .last = if (stages != null) nowNs() else 0,
-            .last_blocked = gpu_wait_ns,
+            .last_blocked = gpu_wait_ns_cell.get().*,
             .stages = stages,
             .trace_ts = if (trace_on) timeline.nowNs() else 0,
-            .layer = if (trace_on) current_layer else -1,
+            .layer = if (trace_on) current_layer_cell.get().* else -1,
         };
     }
 
@@ -93,26 +118,27 @@ pub const Lap = struct {
             self.last = nowNs();
             if (timeline.enabled()) self.trace_ts = timeline.nowNs();
         }
-        self.last_blocked = gpu_wait_ns;
+        self.last_blocked = gpu_wait_ns_cell.get().*;
     }
 
     pub fn mark(self: *Lap, stage: Stage) void {
         const s = self.stages orelse return;
         const now = nowNs();
         const dur_ns = now - self.last;
-        const blocked_delta = gpu_wait_ns - self.last_blocked;
+        const wait_now = gpu_wait_ns_cell.get().*;
+        const blocked_delta = wait_now - self.last_blocked;
         s.add(stage, dur_ns);
         _ = @atomicRmw(u64, &s.blocked[@intFromEnum(stage)], .Add, blocked_delta, .monotonic);
         if (timeline.enabled()) {
             const end_ts = timeline.nowNs();
             const start_ts = if (self.trace_ts != 0) self.trace_ts else (end_ts -| dur_ns);
             const trace_dur = if (self.trace_ts != 0) end_ts -| self.trace_ts else dur_ns;
-            const layer = if (self.layer >= 0) self.layer else current_layer;
+            const layer = if (self.layer >= 0) self.layer else current_layer_cell.get().*;
             timeline.recordBentoStage(@tagName(stage), layer, start_ts, trace_dur, blocked_delta, 0);
             self.trace_ts = end_ts;
         }
         self.last = now;
-        self.last_blocked = gpu_wait_ns;
+        self.last_blocked = wait_now;
     }
 };
 
@@ -154,19 +180,19 @@ test "stages: Lap.mark emits bento.stage timeline spans with layer and gpu_block
     defer timeline.closeForTest();
 
     var s = Stages{};
-    const saved_wait = gpu_wait_ns;
-    defer gpu_wait_ns = saved_wait;
+    const saved_wait = gpu_wait_ns_cell.get().*;
+    defer gpu_wait_ns_cell.get().* = saved_wait;
     {
         const scope = LayerScope.enter(7);
         defer scope.exit();
         var lap = Lap.start(&s);
         try t.expect(lap.trace_ts > 0);
-        gpu_wait_ns += 123_456;
+        gpu_wait_ns_cell.get().* += 123_456;
         lap.mark(.search);
         lap.skip();
         lap.mark(.pack);
     }
-    try t.expectEqual(@as(i32, -1), current_layer);
+    try t.expectEqual(@as(i32, -1), currentLayer());
     timeline.flush();
 
     try t.expectEqual(@as(u64, 0), timeline.droppedCount());

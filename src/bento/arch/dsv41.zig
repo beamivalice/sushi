@@ -13,24 +13,26 @@ const format = api.format;
 const codebook_tables = api.codebook_tables;
 const cooler_ops = @import("../pipeline/cooler_ops.zig");
 const metal_ctx = @import("../core/metal_ctx.zig");
-const metal_ops = @import("../codecs/metal_ops.zig");
+const codecs_call = @import("../codecs/call.zig");
+const metal_ops = codecs_call.metal_ops;
 const source = @import("../core/source.zig");
-const affine = @import("../codecs/affine.zig");
+const affine = codecs_call.affine;
 const convert = @import("../pipeline/convert.zig");
 const fisher = @import("../core/fisher.zig");
-const metal_search = @import("../codecs/metal_search.zig");
-const quantize = @import("../codecs/quantize.zig");
+const metal_search = codecs_call.metal_search;
+const quantize = codecs_call.quantize;
 const hessians = @import("../pipeline/hessians.zig");
 const pack = @import("../core/pack.zig");
 const shard_mod = @import("../core/shard.zig");
 const st = @import("../core/safetensors.zig");
 const rate_plan = @import("../pipeline/rate_plan.zig");
 const stages_mod = @import("../core/stages.zig");
-const encode = @import("../codecs/encode.zig");
-const gpu_factor = @import("../codecs/gpu_factor.zig");
+const encode = codecs_call.encode;
+const gpu_factor = codecs_call.gpu_factor;
 const pool_mod = @import("../core/pool.zig");
 const drv = @import("../pipeline/stq_driver.zig");
-const pair_search = @import("../codecs/pair_search.zig");
+const pair_search = codecs_call.pair_search;
+const gptq = codecs_call.gptq;
 const expectError = @import("../core/test_expect.zig").expectError;
 
 const dsv = host.dsv41_model;
@@ -839,7 +841,7 @@ const LocalFisher = struct {
             .up = try alloc.alloc(f32, h * inter),
             .rows = try alloc.alloc(f32, size.rows),
         };
-        const scope = @import("../codecs/gptq.zig").BlasSingleThreadScope.enter(true);
+        const scope = gptq.BlasSingleThreadScope.enter(true);
         defer scope.exit();
         while (true) {
             const e = self.next_expert.fetchAdd(1, .monotonic);
@@ -1102,7 +1104,7 @@ const NextLayerPrewarm = struct {
         if (self.cfg.top_k == 0 or ids.len % self.cfg.top_k != 0) return error.CaptureRowsMismatch;
         const tokens = ids.len / self.cfg.top_k;
         if (try fileSize(self.a, self.rows_path) != tokens * hidden * 2) return error.CaptureRowsMismatch;
-        var pf = metal_ops.PrefetchedMatrix.read(self.a, self.rows_path, tokens, hidden, .bf16) catch |err| return switch (err) {
+        var pf = metal_ops.prefetchedRead(self.a, self.rows_path, tokens, hidden, .bf16) catch |err| return switch (err) {
             error.OpsFileMissing => error.CaptureFileMissing,
             error.OpsFileShort => error.CaptureRowsMismatch,
             else => err,
@@ -1132,7 +1134,7 @@ const NextLayerPrewarm = struct {
         self.prefetched_rows = null;
         errdefer pf.deinit();
         const ctx = try metal_ctx.default();
-        const x = try pf.intoMappedMatrix(ctx);
+        const x = try metal_ops.prefetchedIntoMapped(&pf, ctx);
         self.x = x;
 
         const geom = convert.Geometry{ .experts = self.cfg.experts, .hidden = self.cfg.dim, .inter = self.cfg.moe_inter };
@@ -1538,7 +1540,7 @@ fn policyKey(a: std.mem.Allocator, opts: *const Options, tokens: u64) ![]u8 {
     defer a.free(base);
     // A drafter trunk at the trunk's rate leaves the key as it was before the flag existed; the order the shards are in is part of it.
     const f_tag: []const u8 = if (opts.factor_precision == .f32) "|factor f32" else "";
-    const i8_mode = opts.pair1_i8_aware orelse pair_search.i8_aware;
+    const i8_mode = opts.pair1_i8_aware orelse pair_search.getI8Aware();
     var i8_buf: [24]u8 = undefined;
     const i8_tag: []const u8 = if (i8_mode != .off) try std.fmt.bufPrint(&i8_buf, "|pair1_i8={s}", .{@tagName(i8_mode)}) else "";
     const fisher_tag = if (opts.fisher_dir != null)
@@ -1642,9 +1644,9 @@ pub fn run(a: std.mem.Allocator, io: std.Io, opts: Options, sink: ?Sink) !Summar
     if (opts.embed_bits != 4 and opts.embed_bits != 8) return error.BadFlagValue;
     if (opts.fisher_swiglu and opts.fisher_dir != null and !opts.fisher_config.down_only) return error.FisherSourceConflict;
     if (opts.fisher_config.down_only and opts.fisher_dir == null) return error.FisherDirectoryRequired;
-    const prev_i8 = pair_search.i8_aware;
-    if (opts.pair1_i8_aware) |m| pair_search.i8_aware = m;
-    defer pair_search.i8_aware = prev_i8;
+    const prev_i8 = pair_search.getI8Aware();
+    if (opts.pair1_i8_aware) |m| pair_search.setI8Aware(m);
+    defer pair_search.setI8Aware(prev_i8);
     const cwd = std.Io.Dir.cwd();
     var src_dir = try cwd.openDir(io, opts.model_dir, .{ .iterate = true });
     defer src_dir.close(io);
@@ -2853,9 +2855,9 @@ test "encoder v41: double-buffer PreparedTrunk CPU prep matches single-buffer bi
     try testing.expectEqualStrings(k_sb, k_db);
 
     // 1b. policyKey must separate off, blend, and pure PAIR1 objectives while preserving off.
-    const prev_i8 = pair_search.i8_aware;
-    defer pair_search.i8_aware = prev_i8;
-    pair_search.i8_aware = .off;
+    const prev_i8 = pair_search.getI8Aware();
+    defer pair_search.setI8Aware(prev_i8);
+    pair_search.setI8Aware(.off);
     var o_i8 = o_db;
     o_i8.pair1_i8_aware = .off;
     const k_off = try policyKey(a, &o_i8, 1024);
@@ -3312,7 +3314,7 @@ test "dsv41 fisher combo: streamed projections match untiled weighted SGEMMs acr
     const u = try a.alloc(f32, rows * inter);
     defer a.free(u);
     var w: [h * inter]f32 = undefined;
-    const scope = @import("../codecs/gptq.zig").BlasSingleThreadScope.enter(true);
+    const scope = gptq.BlasSingleThreadScope.enter(true);
     defer scope.exit();
     for ([_]source.ProjRole{ .gate, .up }, [_][]f32{ z, u }) |role, dst| {
         try src.readExpertPublic(a, .deepseek_v41, 3, false, role, 5, h, inter, &w);

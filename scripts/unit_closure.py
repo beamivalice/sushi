@@ -236,6 +236,23 @@ def _allow_bento_tune(path):
     return True
 
 
+def _allow_bento_codecs(path):
+    if path == "src/arch/registry.zig":
+        return False
+    if _matches_any(path, HOST_ONLY_PREFIXES):
+        return False
+    if path == "src/scheduler.zig" or path.startswith("src/scheduler/"):
+        return False
+    # `bento_codecs.o` may only depend on `src/bento/core/` + `src/bento/codecs/` inside `src/bento/`.
+    if path.startswith(("src/bento/pipeline/", "src/bento/arch/", "src/bento/tune/")) or path in (
+        "src/bento/cli.zig",
+        "src/bento/unit.zig",
+        "src/bento/tune_unit.zig",
+    ):
+        return False
+    return True
+
+
 def _allow_engine(path):
     if path in COMMON_LEAVES:
         return True
@@ -308,6 +325,11 @@ UNITS = {
         "allow": _allow_bento_tune,
         "target_note": "isolated bento tune/trainer unit",
     },
+    "bento_codecs": {
+        "root": "src/bento/codecs_unit.zig",
+        "allow": _allow_bento_codecs,
+        "target_note": "isolated bento GPU/quant codecs unit",
+    },
     "engine": {
         "root": "src/engine_unit.zig",
         "allow": _allow_engine,
@@ -331,6 +353,7 @@ UNIT_ORDER = (
     "mistral5",
     "bento",
     "bento_tune",
+    "bento_codecs",
     "engine",
     "host",
 )

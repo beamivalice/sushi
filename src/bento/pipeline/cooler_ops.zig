@@ -7,7 +7,7 @@
 const std = @import("std");
 const host = @import("mlx_host");
 const metal_ctx = @import("../core/metal_ctx.zig");
-const metal_ops = @import("../codecs/metal_ops.zig");
+const metal_ops = @import("../codecs/call.zig").metal_ops;
 
 /// Sushi Cooler native tensor engine (`src/tensor/route.zig`) and C-ABI routed ops (`src/mlx.zig`).
 pub const mlx = host.mlx;

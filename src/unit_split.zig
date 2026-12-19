@@ -23,6 +23,7 @@ pub const Unit = enum {
     mistral5,
     bento,
     bento_tune,
+    bento_codecs,
     metallib_resolve,
     link,
 };
@@ -36,7 +37,7 @@ else if (@hasDecl(root, "sushi_unit"))
 else
     .host;
 
-pub const is_bento: bool = units_enabled and (current == .bento or current == .bento_tune);
+pub const is_bento: bool = units_enabled and (current == .bento or current == .bento_tune or current == .bento_codecs);
 
 /// True when `bento.o` calls `bento_tune.o` via C-ABI (`sushi_bento_tune_run`) instead of
 /// compiling the `tune_*` LoRA/QAT/KD trainer subsystem into `bento.o`.
@@ -44,6 +45,13 @@ pub const call_bento_tune_extern: bool = units_enabled and current == .bento;
 
 /// True when this compile unit (`bento_tune.o`) exports `sushi_bento_tune_run`.
 pub const export_bento_tune: bool = units_enabled and current == .bento_tune;
+
+/// True when this compile unit calls `bento_codecs.o` via C-ABI `extern` symbols
+/// (`sushi_bento_codecs_*`) instead of compiling heavy GPU/quantization codec bodies locally.
+pub const call_bento_codecs_extern: bool = units_enabled and current != .bento_codecs;
+
+/// True when this compile unit (`bento_codecs.o`) exports `sushi_bento_codecs_*` C-ABI symbols.
+pub const export_bento_codecs: bool = units_enabled and current == .bento_codecs;
 
 /// True when this compile unit calls Cooler via C-ABI `extern` symbols (`sushi_cooler_*`)
 /// instead of compiling Cooler implementation bodies locally.
