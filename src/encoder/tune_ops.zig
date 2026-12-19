@@ -2,6 +2,7 @@
 //! Each Metal call is synchronous. Intermediate STQ activations stay on device.
 const std = @import("std");
 const metal_ctx = @import("metal_ctx.zig");
+const metal_common = @import("tune_metal_common.zig");
 const metal = metal_ctx.metal;
 const tune_nax = @import("tune_nax.zig");
 const types = @import("tune_types.zig");
@@ -9,7 +10,10 @@ const Pool = @import("pool.zig").Pool;
 const exl3 = @import("sushi_exl3");
 const fmt = exl3.format;
 
-pub const Bound = metal.Bound;
+pub const Bound = metal_common.Bound;
+pub const GpuBuf = metal_common.GpuBuf;
+pub const GpuArena = metal_common.GpuArena;
+pub const CmdStream = metal_common.CmdStream;
 
 pub const Codebook = enum { pair1, spec1 };
 
@@ -531,6 +535,26 @@ pub const Ops = struct {
         try scope.finish();
     }
 
+    fn runCommon1D(self: *Ops, ctx: *metal_ctx.Ctx, comptime name: [:0]const u8, threads: usize, params: anytype, args: anytype) !void {
+        if (threads == 0) return;
+        var scope = try self.openBatch(ctx, true, args.len);
+        defer scope.deinit();
+        const b = scope.get();
+        const buffers = try b.prepare(args);
+        try b.encodeCommon1D(name, threads, params, &buffers, true);
+        try scope.finish();
+    }
+
+    fn runCommonSimdRows(self: *Ops, ctx: *metal_ctx.Ctx, comptime name: [:0]const u8, num_rows: usize, params: anytype, args: anytype) !void {
+        if (num_rows == 0) return;
+        var scope = try self.openBatch(ctx, true, args.len);
+        defer scope.deinit();
+        const b = scope.get();
+        const buffers = try b.prepare(args);
+        try b.encodeCommonSimdRows(name, num_rows, params, &buffers, true);
+        try scope.finish();
+    }
+
     /// Full-vocab KL(softmax(t_logits) || softmax(s_logits)) and in-place d_s_logits = (p_S - p_T) * (seed / denom).
     pub fn klLossAndDLogits(
         self: *Ops,
@@ -608,7 +632,7 @@ pub const Ops = struct {
 
     pub fn rmsNormFwdOpt(self: *Ops, x: []const f32, w: []const f32, out: []f32, inv_rms_out: []f32, rows: usize, dim: usize, eps: f32, round_bf16: bool) !void {
         if (dim == 0 or x.len < rows * dim or w.len != dim or out.len < rows * dim or inv_rms_out.len < rows) return error.ShapeMismatch;
-        if (self.ctx) |ctx| return self.runGpu(ctx, "rms", rows, .{ .n = dim, .value = eps, .flag = @intFromBool(round_bf16) }, .{ read(x[0 .. rows * dim]), read(w), write(out[0 .. rows * dim]), write(inv_rms_out[0..rows]) });
+        if (self.ctx) |ctx| return self.runCommonSimdRows(ctx, "rms_fwd", rows, .{ dim, @as(u32, @bitCast(eps)), @intFromBool(round_bf16), @as(u32, 0) }, .{ read(x[0 .. rows * dim]), read(w), write(out[0 .. rows * dim]), write(inv_rms_out[0..rows]) });
         const width: f32 = @floatFromInt(dim);
         for (0..rows) |r| {
             const xr = x[r * dim ..][0..dim];
@@ -631,14 +655,14 @@ pub const Ops = struct {
     pub fn rmsNormBwdOpt(self: *Ops, x: []const f32, w: []const f32, inv_rms: []const f32, dy: []const f32, dx_out: []f32, dw_accum: []f32, rows: usize, dim: usize, add_dx: bool) !void {
         if (dim == 0 or x.len < rows * dim or w.len != dim or inv_rms.len < rows or dy.len < rows * dim or dx_out.len < rows * dim or dw_accum.len != dim) return error.ShapeMismatch;
         if (self.ctx) |ctx| {
+            if (rows == 0) return;
             var scope = try self.openBatch(ctx, true, 6);
             defer scope.deinit();
             const b_ctx = scope.get();
             const dx_arg = if (add_dx) update(dx_out[0 .. rows * dim]) else write(dx_out[0 .. rows * dim]);
             const b = try b_ctx.prepare(.{ read(x[0 .. rows * dim]), read(w), read(inv_rms[0..rows]), read(dy[0 .. rows * dim]), dx_arg, update(dw_accum) });
-            const p = Params{ .n = dim, .rows = rows, .flag = @intFromBool(add_dx) };
-            try b_ctx.encode("rms_dx", rows, p, b[0..5]);
-            try b_ctx.encode("rms_dw", blocks(dim), p, &.{ b[0], b[2], b[3], b[5] });
+            try b_ctx.encodeCommonSimdRows("rms_dx", rows, .{ dim, @intFromBool(add_dx), @as(u32, 0) }, b[0..5], true);
+            try b_ctx.encodeCommon1D("rms_dw", dim, .{ dim, rows, @as(u32, 1) }, &.{ b[0], b[2], b[3], b[5] }, true);
             return scope.finish();
         }
         const width: f32 = @floatFromInt(dim);
@@ -702,7 +726,15 @@ pub const Ops = struct {
 
     pub fn hadamard128(self: *Ops, data: []f32, rows: usize, dim: usize) !void {
         if (dim % 128 != 0 or data.len < rows * dim) return error.ShapeMismatch;
-        if (self.ctx) |ctx| return self.runGpu(ctx, "had", rows * dim / 128, .{}, .{update(data[0 .. rows * dim])});
+        if (self.ctx) |ctx| {
+            if (rows == 0 or dim == 0) return;
+            var scope = try self.openBatch(ctx, true, 1);
+            defer scope.deinit();
+            const b_ctx = scope.get();
+            const b = try b_ctx.prepare(.{update(data[0 .. rows * dim])});
+            try b_ctx.encodeCommon1D("hadamard128", rows * (dim / 4), .{ dim, @as(u32, 0), @as(u32, 3), @as(u32, 0), @as(u32, 0), @as(u32, 0) }, &.{ b[0], b[0], b[0], b[0] }, true);
+            return scope.finish();
+        }
         for (0..rows) |r| {
             const row = data[r * dim ..][0..dim];
             var off: usize = 0;
@@ -2255,7 +2287,7 @@ pub const Ops = struct {
     /// In-place IEEE-754 RNE BF16 rounding (bit-exact match to `pack.bf16FromF32`).
     pub fn roundBf16(self: *Ops, x: []f32) !void {
         if (x.len == 0) return;
-        if (self.ctx) |ctx| return self.runGpu(ctx, "round_bf16", blocks(x.len), .{ .n = x.len }, .{update(x)});
+        if (self.ctx) |ctx| return self.runCommon1D(ctx, "round_bf16", x.len, .{x.len}, .{update(x)});
         for (x) |*v| v.* = bf16RoundF32(v.*);
     }
 
@@ -2305,89 +2337,9 @@ pub const Ops = struct {
         for (dst, src) |*d, u| d.* = @bitCast(@as(u32, u) << 16);
     }
 
-    pub const UnscaleDecomp = struct {
-        bad: bool,
-        sig: u64,
-        exp: i32,
-        neg: bool,
-    };
-
-    /// Decomposes any `f64` divisor into its exact full 53-bit normalized significand
-    /// (`sig in [2^52, 2^53)`, `|denom| = sig * 2^(exp - 52)`).
-    pub fn decomposeUnscaleDivisor(denom: f64) UnscaleDecomp {
-        if (!std.math.isFinite(denom) or denom == 0) {
-            return .{ .bad = true, .sig = 0, .exp = 0, .neg = false };
-        }
-        const bits: u64 = @bitCast(denom);
-        const neg = (bits >> 63) != 0;
-        const raw_exp: u32 = @intCast((bits >> 52) & 0x7FF);
-        const raw_frac: u64 = bits & ((@as(u64, 1) << 52) - 1);
-        if (raw_exp == 0) {
-            const lz: u6 = @intCast(@clz(raw_frac) - 11);
-            return .{ .bad = false, .sig = raw_frac << lz, .exp = -1022 - @as(i32, lz), .neg = neg };
-        }
-        return .{ .bad = false, .sig = (@as(u64, 1) << 52) | raw_frac, .exp = @as(i32, @intCast(raw_exp)) - 1023, .neg = neg };
-    }
-
-    /// Exact single-rounded IEEE-754 RNE `f32(x / denom)` (no intermediate `f64` double-rounding),
-    /// matching the Metal `unscale_f32` shader bit-for-bit across all normals, subnormals,
-    /// wide exponents, 53-bit midpoint ties, and NaN/Inf.
-    pub fn unscaleElemF32(x: f32, d: UnscaleDecomp) f32 {
-        if (d.bad) return std.math.nan(f32);
-        const xbits: u32 = @bitCast(x);
-        const out_sign: u32 = ((xbits >> 31) ^ @as(u32, @intFromBool(d.neg))) << 31;
-        const x_raw_exp: u32 = (xbits >> 23) & 0xFF;
-        const x_raw_frac: u32 = xbits & 0x7F_FFFF;
-        if (x_raw_exp == 0xFF) {
-            // NaN preserves payload; Inf flips sign if denom < 0.
-            return if (x_raw_frac != 0) x else @bitCast(out_sign | 0x7F80_0000);
-        }
-        if (x_raw_exp == 0 and x_raw_frac == 0) return @bitCast(out_sign);
-
-        var x_sig: u64 = undefined;
-        var x_exp: i32 = undefined;
-        if (x_raw_exp == 0) {
-            const lz: u5 = @intCast(@clz(x_raw_frac) - 8);
-            x_sig = @as(u64, x_raw_frac) << lz;
-            x_exp = -126 - @as(i32, lz);
-        } else {
-            x_sig = (@as(u64, 1) << 23) | @as(u64, x_raw_frac);
-            x_exp = @as(i32, @intCast(x_raw_exp)) - 127;
-        }
-
-        var rem: u64 = x_sig << 29;
-        var q_exp: i32 = x_exp - d.exp;
-        if (rem < d.sig) {
-            rem <<= 1;
-            q_exp -= 1;
-        }
-        if (q_exp > 127) return @bitCast(out_sign | 0x7F80_0000);
-        if (q_exp < -150) return @bitCast(out_sign);
-
-        const nbits: i32 = if (q_exp >= -126) 24 else q_exp + 150;
-        var q_int: u32 = 0;
-        var i: i32 = 0;
-        while (i < nbits) : (i += 1) {
-            q_int <<= 1;
-            if (rem >= d.sig) {
-                rem -= d.sig;
-                q_int |= 1;
-            }
-            rem <<= 1;
-        }
-        if (rem > d.sig or (rem == d.sig and (q_int & 1) != 0)) {
-            q_int += 1;
-        }
-        if (q_exp >= -126) {
-            if (q_int == 0x0100_0000) {
-                q_int = 0x0080_0000;
-                q_exp += 1;
-                if (q_exp > 127) return @bitCast(out_sign | 0x7F80_0000);
-            }
-            return @bitCast(out_sign | (@as(u32, @intCast(q_exp + 127)) << 23) | (q_int & 0x7F_FFFF));
-        }
-        return @bitCast(out_sign | q_int);
-    }
+    pub const UnscaleDecomp = metal_common.UnscaleDecomp;
+    pub const decomposeUnscaleDivisor = metal_common.decomposeUnscaleDivisor;
+    pub const unscaleElemF32 = metal_common.unscaleElemF32Decomp;
 
     /// Wide-divisor FP32 unscaling (`x[i] = RNE_f32(x[i] / denom)` with single-rounded exact
     /// quotient on both CPU and GPU, or NaN if `!isFinite(denom) || denom == 0`).
@@ -2397,6 +2349,9 @@ pub const Ops = struct {
         if (slices.len == 0) return;
         const dc = decomposeUnscaleDivisor(denom);
         if (self.ctx) |ctx| {
+            const d_bits: u64 = @bitCast(if (dc.bad) std.math.nan(f64) else denom);
+            const d_lo: u32 = @truncate(d_bits);
+            const d_hi: u32 = @truncate(d_bits >> 32);
             var idx: usize = 0;
             while (idx < slices.len) {
                 var scope = try self.openBatch(ctx, true, 32);
@@ -2407,13 +2362,7 @@ pub const Ops = struct {
                     const sl = slices[idx];
                     if (sl.len < 4096) continue;
                     const b = try b_ctx.prepare(.{update(sl)});
-                    try b_ctx.encodeOpt("unscale_f32", blocks(sl.len), .{
-                        .n = sl.len,
-                        .k = dc.sig,
-                        .flag = @intFromBool(dc.bad),
-                        .lo = @bitCast(dc.exp),
-                        .hi = @intFromBool(dc.neg),
-                    }, &b, batch_n == 0);
+                    try b_ctx.encodeCommon1D("unscale_f32", sl.len, .{ sl.len, d_lo, d_hi, @as(u32, 0) }, &.{ b[0], b[0] }, batch_n == 0);
                     batch_n += 1;
                 }
                 try scope.finish();
@@ -2513,7 +2462,7 @@ pub const Ops = struct {
         if (y.len != x.len) return error.ShapeMismatch;
         if (y.len == 0) return;
         if (self.ctx) |ctx| {
-            if (y.len >= 4096 or self.stream != null) return self.runGpu(ctx, "axpy_f32", blocks(y.len), .{ .n = y.len, .value = s }, .{ update(y), read(x) });
+            if (y.len >= 4096 or self.stream != null) return self.runCommon1D(ctx, "axpy", y.len, .{ y.len, @as(u32, @bitCast(s)) }, .{ update(y), read(x) });
         }
         for (y, x) |*dst, v| dst.* += v * s;
     }
@@ -2530,7 +2479,7 @@ pub const Ops = struct {
     pub fn zeroF32(self: *Ops, x: []f32) !void {
         if (x.len == 0) return;
         if (self.ctx) |ctx| {
-            if (x.len >= 65536) return self.runGpu(ctx, "zero_f32", blocks(x.len), .{ .n = x.len }, .{write(x)});
+            if (x.len >= 65536) return self.runCommon1D(ctx, "zero", x.len, .{x.len}, .{write(x)});
         }
         @memset(x, 0);
     }
@@ -2540,7 +2489,7 @@ pub const Ops = struct {
         if (src.len != dst.len) return error.ShapeMismatch;
         if (src.len == 0) return;
         if (self.ctx) |ctx| {
-            if (src.len >= 65536 or self.stream != null) return self.runGpu(ctx, "copy_f32", blocks(src.len), .{ .n = src.len }, .{ read(src), write(dst) });
+            if (src.len >= 65536 or self.stream != null) return self.runCommon1D(ctx, "copy", src.len, .{src.len}, .{ read(src), write(dst) });
         }
         @memcpy(dst, src);
     }
@@ -4152,14 +4101,10 @@ fn scratch(count: usize) Arg {
 
 const entries = [_][:0]const u8{
     "kl",
-    "rms",
-    "rms_dx",
-    "rms_dw",
     "swiglu",
     "swiglu_grad",
     "swiglu_weighted",
     "swiglu_weighted_bwd",
-    "had",
     "scale_had",
     "had_scale",
     "scale_grad",
@@ -4195,18 +4140,13 @@ const entries = [_][:0]const u8{
     "peak",
     "factor",
     "scale",
-    "zero_f32",
-    "copy_f32",
     "embed_lookup",
     "engram_dequant_fp8",
     "fold_expert_scales_f16",
     "grad_expert_scales_f16",
-    "round_bf16",
     "bf16_pack",
     "bf16_unpack",
-    "axpy_f32",
     "scale_f32",
-    "unscale_f32",
     "adamw_check",
     "adamw_apply",
     "collapse_fwd",
@@ -4288,18 +4228,12 @@ const Batch = struct {
 
     fn encodeOpt(self: *Batch, comptime name: [:0]const u8, count: usize, p: Params, b: []const Bound, barrier: bool) !void {
         if (count == 0) return;
-        const is_had = comptime (std.mem.eql(u8, name, "had") or
-            std.mem.eql(u8, name, "scale_had") or
+        const is_had = comptime (std.mem.eql(u8, name, "scale_had") or
             std.mem.eql(u8, name, "scale_had_f16") or
             std.mem.eql(u8, name, "had_scale") or
             std.mem.eql(u8, name, "ragged_scale_had_f16") or
             std.mem.eql(u8, name, "ragged_had_scale"));
-        const is_vec4_1d = comptime (std.mem.eql(u8, name, "zero_f32") or
-            std.mem.eql(u8, name, "copy_f32") or
-            std.mem.eql(u8, name, "axpy_f32") or
-            std.mem.eql(u8, name, "scale_f32") or
-            std.mem.eql(u8, name, "unscale_f32") or
-            std.mem.eql(u8, name, "round_bf16") or
+        const is_vec4_1d = comptime (std.mem.eql(u8, name, "scale_f32") or
             std.mem.eql(u8, name, "bf16_pack") or
             std.mem.eql(u8, name, "bf16_unpack") or
             std.mem.eql(u8, name, "swiglu") or
@@ -4311,8 +4245,7 @@ const Batch = struct {
             std.mem.eql(u8, name, "expand_fwd"));
         const is_vec4_rope = comptime (std.mem.eql(u8, name, "rope_copy") or
             std.mem.eql(u8, name, "rope_bwd_add"));
-        const is_split_r = comptime (std.mem.eql(u8, name, "scale_grad") or
-            std.mem.eql(u8, name, "rms_dw"));
+        const is_split_r = comptime std.mem.eql(u8, name, "scale_grad");
         const is_rag_sg = comptime std.mem.eql(u8, name, "ragged_scale_grad");
         var p_eff = p;
         var dispatch_count = count;
@@ -4358,6 +4291,42 @@ const Batch = struct {
         pass.dispatchGroups(.{ .x = dispatch_count }, .{ .x = 128 });
     }
 
+    fn ensureCommon(self: *Batch) !void {
+        if (self.ctx.getCached(metal_common.common_prefix ++ ":zero") != null) return;
+        try self.ctx.compileEntriesVersion(metal_common.common_prefix, metal_common.common_msl_source, &metal_common.common_entries, true, false);
+    }
+
+    fn encodeCommon1D(self: *Batch, comptime name: [:0]const u8, threads: usize, params: anytype, b: []const Bound, barrier: bool) !void {
+        if (threads == 0) return;
+        if (threads > std.math.maxInt(u32)) return error.ShapeMismatch;
+        try self.ensureCommon();
+        const pipe = self.ctx.getCached(metal_common.common_prefix ++ ":" ++ name) orelse return error.MetalCompile;
+        const pass = self.beginPassOpt(barrier);
+        var values: [params.len]u32 = undefined;
+        inline for (params, 0..) |v, i| values[i] = @intCast(v);
+        pass.pipeline(pipe);
+        pass.bytes(std.mem.asBytes(&values), 0);
+        for (b, 1..) |buf, i| pass.buffer(buf.buffer, buf.offset, i);
+        const tg = @min(threads, @min(@as(usize, 256), pipe.max_threads));
+        pass.dispatch(.{ .x = threads }, .{ .x = tg });
+    }
+
+    fn encodeCommonSimdRows(self: *Batch, comptime name: [:0]const u8, num_rows: usize, params: anytype, b: []const Bound, barrier: bool) !void {
+        if (num_rows == 0) return;
+        const threads = std.math.mul(usize, num_rows, 32) catch return error.ShapeMismatch;
+        if (threads > std.math.maxInt(u32)) return error.ShapeMismatch;
+        try self.ensureCommon();
+        const pipe = self.ctx.getCached(metal_common.common_prefix ++ ":" ++ name) orelse return error.MetalCompile;
+        const pass = self.beginPassOpt(barrier);
+        var values: [params.len]u32 = undefined;
+        inline for (params, 0..) |v, i| values[i] = @intCast(v);
+        pass.pipeline(pipe);
+        pass.bytes(std.mem.asBytes(&values), 0);
+        for (b, 1..) |buf, i| pass.buffer(buf.buffer, buf.offset, i);
+        const tg = @min(threads, @min(@as(usize, 256), pipe.max_threads - (pipe.max_threads % 32)));
+        pass.dispatch(.{ .x = threads }, .{ .x = tg });
+    }
+
     fn finish(self: *Batch) !void {
         if (self.pass) |pass| {
             self.pass = null;
@@ -4374,10 +4343,8 @@ const Batch = struct {
     }
 };
 
-const shader: [:0]const u8 =
-    \\#include <metal_stdlib>
+const shader: [:0]const u8 = metal_common.common_msl_prelude ++
     \\#include <metal_simdgroup_matrix>
-    \\using namespace metal;
     \\
     \\struct Params {
     \\    ulong n, k, rows, groups, length;
@@ -4398,14 +4365,6 @@ const shader: [:0]const u8 =
     \\    float v = Max ? max(max(tmp[0],tmp[1]),max(tmp[2],tmp[3])) : (tmp[0]+tmp[1])+(tmp[2]+tmp[3]);
     \\    threadgroup_barrier(mem_flags::mem_threadgroup);
     \\    return v;
-    \\}
-    \\inline ushort f32_to_bf16(float v) {
-    \\    uint bits=as_type<uint>(v);
-    \\    if((bits & 0x7FFFFFFFu) > 0x7F800000u) return ushort((bits>>16) | 0x0040u);
-    \\    return ushort((bits + 0x7FFFu + ((bits>>16) & 1u)) >> 16);
-    \\}
-    \\inline float bf16_to_f32(ushort u) {
-    \\    return as_type<float>(uint(u)<<16);
     \\}
     \\
     \\kernel void kl(OUT(0,s), IN(1,t), device const uint* ids [[buffer(2)]], OUT(3,loss), GRID) {
@@ -4439,52 +4398,6 @@ const shader: [:0]const u8 =
     \\    }
     \\    sum=reduce(sum,tmp,lane);
     \\    if(lane==0) loss[group]=sum;
-    \\}
-    \\
-    \\kernel void rms(IN(0,x), IN(1,w), OUT(2,y), OUT(3,inv), GRID) {
-    \\    threadgroup float tmp[4];
-    \\    ulong off=ulong(group)*p.n;
-    \\    float sq=0;
-    \\    for(ulong j=lane;j<p.n;j+=128) sq+=x[off+j]*x[off+j];
-    \\    float r=rsqrt(reduce(sq,tmp,lane)/float(p.n)+p.value);
-    \\    if(!lane) inv[group]=r;
-    \\    for(ulong j=lane;j<p.n;j+=128) {
-    \\        float v=x[off+j]*r*w[j];
-    \\        y[off+j]=(p.flag & 1u) ? bf16_to_f32(f32_to_bf16(v)) : v;
-    \\    }
-    \\}
-    \\kernel void rms_dx(IN(0,x), IN(1,w), IN(2,inv), IN(3,dy), OUT(4,dx), GRID) {
-    \\    threadgroup float tmp[4];
-    \\    ulong off=ulong(group)*p.n;
-    \\    float d=0,r=inv[group];
-    \\    for(ulong j=lane;j<p.n;j+=128) d+=dy[off+j]*w[j]*x[off+j];
-    \\    float coeff=reduce(d,tmp,lane)*r*r*r/float(p.n);
-    \\    for(ulong j=lane;j<p.n;j+=128) {
-    \\        float v=dy[off+j]*w[j]*r-x[off+j]*coeff;
-    \\        dx[off+j]=(p.flag & 1u) ? (dx[off+j]+v) : v;
-    \\    }
-    \\}
-    \\kernel void rms_dw(IN(0,x), IN(1,inv), IN(2,dy), device atomic<float>* dw [[buffer(3)]], GRID) {
-    \\    if(p.groups>1ul) {
-    \\        ulong col_blocks=p.length;
-    \\        ulong s=group/col_blocks;
-    \\        ulong j=(group%col_blocks)*128ul+lane;
-    \\        if(j>=p.n) return;
-    \\        ulong r0=(p.rows*s)/p.groups;
-    \\        ulong r1=(p.rows*(s+1ul))/p.groups;
-    \\        float d=0.0f;
-    \\        for(ulong r=r0;r<r1;++r) {
-    \\            ulong idx=r*p.n+j;
-    \\            d+=dy[idx]*(x[idx]*inv[r]);
-    \\        }
-    \\        atomic_fetch_add_explicit(dw+j,d,memory_order_relaxed);
-    \\        return;
-    \\    }
-    \\    ulong j=INDEX;
-    \\    if(j>=p.n) return;
-    \\    float d=atomic_load_explicit(dw+j,memory_order_relaxed);
-    \\    for(ulong r=0;r<p.rows;r++) d+=dy[r*p.n+j]*(x[r*p.n+j]*inv[r]);
-    \\    atomic_store_explicit(dw+j,d,memory_order_relaxed);
     \\}
     \\
     \\inline float limit_of(float l) { return l>0 && isfinite(l) ? l : INFINITY; }
@@ -4582,25 +4495,6 @@ const shader: [:0]const u8 =
     \\    if(lane==0) drw[group]=dw;
     \\}
     \\
-    \\// Register-only 128-point Walsh-Hadamard transform: 1 simdgroup (32 lanes x float4),
-    \\// zero threadgroup memory, zero threadgroup_barrier, 128-bit coalesced vector I/O!
-    \\inline float4 walsh128_simd(float4 v, uint sg_lane) {
-    \\    float a0=v.x+v.y, a1=v.x-v.y, a2=v.z+v.w, a3=v.z-v.w;
-    \\    v=float4(a0+a2, a1+a3, a0-a2, a1-a3);
-    \\    #pragma unroll
-    \\    for(ushort d=1u;d<32u;d<<=1u) {
-    \\        float4 o=simd_shuffle_xor(v,d);
-    \\        v=(sg_lane & d) ? (o-v) : (v+o);
-    \\    }
-    \\    return v*0.08838834764831845f;
-    \\}
-    \\kernel void had(OUT(0,x), GRID) {
-    \\    ulong blk=ulong(group)*4ul+(lane>>5);
-    \\    if(blk>=p.length) return;
-    \\    uint sl=lane & 31u;
-    \\    ulong base=blk*128ul+ulong(sl)*4ul;
-    \\    *(device float4*)(x+base)=walsh128_simd(*(device const float4*)(x+base),sl);
-    \\}
     \\kernel void scale_had(IN(0,x), IN(1,w), OUT(2,y), GRID) {
     \\    ulong blk=ulong(group)*4ul+(lane>>5);
     \\    if(blk>=p.length) return;
@@ -5182,18 +5076,7 @@ const shader: [:0]const u8 =
     \\    float u=1.0f+x;
     \\    return (u==1.0f) ? x : log(u)*(x/(u-1.0f));
     \\}
-    \\inline float sigmoid_f32(float x) { return 1.0f/(1.0f+exp(-x)); }
     \\
-    \\kernel void zero_f32(OUT(0,x), GRID) {
-    \\    ulong i=INDEX*4ul;
-    \\    if(i+4ul<=p.n) { *(device float4*)(x+i)=float4(0.0f); }
-    \\    else { for(ulong k=i;k<p.n;++k) x[k]=0.0f; }
-    \\}
-    \\kernel void copy_f32(IN(0,src), OUT(1,dst), GRID) {
-    \\    ulong i=INDEX*4ul;
-    \\    if(i+4ul<=p.n) { *(device float4*)(dst+i)=*(device const float4*)(src+i); }
-    \\    else { for(ulong k=i;k<p.n;++k) dst[k]=src[k]; }
-    \\}
     \\kernel void embed_lookup(device const uint* ids [[buffer(0)]], device const uchar* w [[buffer(1)]],
     \\                         device const ushort* sc [[buffer(2)]], device const ushort* bi [[buffer(3)]],
     \\                         OUT(4,x), OUT(5,pre), GRID) {
@@ -5296,11 +5179,6 @@ const shader: [:0]const u8 =
     \\    }
     \\}
     \\
-    \\kernel void round_bf16(OUT(0,x), GRID) {
-    \\    ulong i=INDEX*4ul;
-    \\    if(i+4ul<=p.n) { *(device float4*)(x+i)=bf16_round4(*(device const float4*)(x+i)); }
-    \\    else { for(ulong k=i;k<p.n;++k) x[k]=bf16_to_f32(f32_to_bf16(x[k])); }
-    \\}
     \\kernel void bf16_pack(IN(0,x), device ushort* out [[buffer(1)]], GRID) {
     \\    ulong i=INDEX*4ul;
     \\    if(i+4ul<=p.n) {
@@ -5314,11 +5192,6 @@ const shader: [:0]const u8 =
     \\        ushort4 u=*(device const ushort4*)(x+i);
     \\        *(device float4*)(out+i)=float4(bf16_to_f32(u.x),bf16_to_f32(u.y),bf16_to_f32(u.z),bf16_to_f32(u.w));
     \\    } else { for(ulong k=i;k<p.n;++k) out[k]=bf16_to_f32(x[k]); }
-    \\}
-    \\kernel void axpy_f32(OUT(0,y), IN(1,x), GRID) {
-    \\    ulong i=INDEX*4ul;
-    \\    if(i+4ul<=p.n) { *(device float4*)(y+i)+=*(device const float4*)(x+i)*p.value; }
-    \\    else { for(ulong k=i;k<p.n;++k) y[k]+=x[k]*p.value; }
     \\}
     \\kernel void scale_f32(OUT(0,x), GRID) {
     \\    ulong i=INDEX*4ul;
@@ -5459,8 +5332,8 @@ const shader: [:0]const u8 =
     \\    for(uint i=0;i<4;++i) y[r*24+i]=0.0f;
     \\    for(uint i=0;i<24;++i) {
     \\        float a=proj[r*24+i]*inv*sc[min(i/4u,2u)]+base[i];
-    \\        if(i<4) pre[4*r+i]=sigmoid_f32(a)+hc_eps;
-    \\        else if(i<8) y[r*24+i]=2.0f*sigmoid_f32(a);
+    \\        if(i<4) pre[4*r+i]=sig(a)+hc_eps;
+    \\        else if(i<8) y[r*24+i]=2.0f*sig(a);
     \\        else cur[i-8]=a;
     \\    }
     \\    for(uint j=0;j<4;++j) {
@@ -5621,7 +5494,7 @@ const shader: [:0]const u8 =
     \\        float s=scores[r*k+u];
     \\        if(s==0.0f) continue;
     \\        ulong j=r*e+ulong(ids[r*k+u]);
-    \\        dz[j]=(p.value*dw[r*k+u]-center)/sum*sigmoid_f32(logits[j])/(2.0f*s);
+    \\        dz[j]=(p.value*dw[r*k+u]-center)/sum*sig(logits[j])/(2.0f*s);
     \\    }
     \\}
     \\
@@ -5643,7 +5516,7 @@ const shader: [:0]const u8 =
     \\    float s=a*b*rsqrt(df);
     \\    float z=reduce(zr,tmp,lane)*s;
     \\    float mag=sqrt(max(abs(z),1e-6f));
-    \\    float g=sigmoid_f32(z<0 ? -mag : mag);
+    \\    float g=sig(z<0 ? -mag : mag);
     \\    for(ulong j=lane;j<d;j+=128) {
     \\        float out_v=x[x_off+j]+kv[v_off+j]*g;
     \\        y[x_off+j]=p.flag ? bf16_to_f32(f32_to_bf16(out_v)) : out_v;
@@ -5671,7 +5544,7 @@ const shader: [:0]const u8 =
     \\        float z=reduce(zr,tmp,lane)*s;
     \\        float gv_dot=reduce(dv_dot,tmp,lane);
     \\        float mag=sqrt(max(abs(z),1e-6f));
-    \\        float g=sigmoid_f32(z<0 ? -mag : mag);
+    \\        float g=sig(z<0 ? -mag : mag);
     \\        bool active=abs(z)>1e-6f;
     \\        float dz=active ? (gv_dot*g*(1.0f-g)*0.5f/mag) : 0.0f;
     \\        for(ulong j=lane;j<d;j+=128) {
@@ -5929,81 +5802,6 @@ const shader: [:0]const u8 =
     \\kernel void mqa_attn_bwd_dkv(MQA_INPUT, MQA_GRADS, GRID) {
     \\    threadgroup MqaShared tg;
     \\    mqa<KeyGrad>(p,group,lane,tg,q,kv,ck,sel,sink,y,lse,dy,centers,dq,dsink,dk,dc);
-    \\}
-    \\
-    \\inline float unscale_one(float x, ulong denom_sig, int denom_exp, uint denom_neg) {
-    \\    uint xbits = as_type<uint>(x);
-    \\    uint out_sign = ((xbits >> 31) ^ denom_neg) << 31;
-    \\    uint x_raw_exp = (xbits >> 23) & 0xFFu;
-    \\    uint x_raw_frac = xbits & 0x7FFFFFu;
-    \\    if (x_raw_exp == 0xFFu) {
-    \\        return (x_raw_frac != 0u) ? x : as_type<float>(out_sign | 0x7F800000u);
-    \\    }
-    \\    if (x_raw_exp == 0u && x_raw_frac == 0u) return as_type<float>(out_sign);
-    \\    ulong x_sig;
-    \\    int x_exp;
-    \\    if (x_raw_exp == 0u) {
-    \\        uint lz = clz(x_raw_frac) - 8u;
-    \\        x_sig = ulong(x_raw_frac) << lz;
-    \\        x_exp = -126 - int(lz);
-    \\    } else {
-    \\        x_sig = (1ul << 23) | ulong(x_raw_frac);
-    \\        x_exp = int(x_raw_exp) - 127;
-    \\    }
-    \\    ulong rem = x_sig << 29;
-    \\    int q_exp = x_exp - denom_exp;
-    \\    if (rem < denom_sig) {
-    \\        rem <<= 1;
-    \\        q_exp -= 1;
-    \\    }
-    \\    if (q_exp > 127) return as_type<float>(out_sign | 0x7F800000u);
-    \\    if (q_exp < -150) return as_type<float>(out_sign);
-    \\    int nbits = (q_exp >= -126) ? 24 : (q_exp + 150);
-    \\    uint q_int = 0u;
-    \\    for (int i = 0; i < nbits; ++i) {
-    \\        q_int <<= 1u;
-    \\        if (rem >= denom_sig) {
-    \\            rem -= denom_sig;
-    \\            q_int |= 1u;
-    \\        }
-    \\        rem <<= 1;
-    \\    }
-    \\    if (rem > denom_sig || (rem == denom_sig && (q_int & 1u) != 0u)) {
-    \\        q_int += 1u;
-    \\    }
-    \\    if (q_exp >= -126) {
-    \\        if (q_int == 0x01000000u) {
-    \\            q_int = 0x00800000u;
-    \\            q_exp += 1;
-    \\            if (q_exp > 127) return as_type<float>(out_sign | 0x7F800000u);
-    \\        }
-    \\        return as_type<float>(out_sign | (uint(q_exp + 127) << 23) | (q_int & 0x7FFFFFu));
-    \\    }
-    \\    return as_type<float>(out_sign | q_int);
-    \\}
-    \\kernel void unscale_f32(OUT(0,x), GRID) {
-    \\    ulong i = INDEX * 4ul;
-    \\    ulong denom_sig = p.k;
-    \\    int denom_exp = as_type<int>(p.lo);
-    \\    uint denom_neg = p.hi;
-    \\    if (i + 4ul <= p.n) {
-    \\        if (p.flag != 0u) {
-    \\            *(device float4*)(x + i) = float4(NAN);
-    \\        } else {
-    \\            float4 v = *(device float4*)(x + i);
-    \\            v = float4(
-    \\                unscale_one(v.x, denom_sig, denom_exp, denom_neg),
-    \\                unscale_one(v.y, denom_sig, denom_exp, denom_neg),
-    \\                unscale_one(v.z, denom_sig, denom_exp, denom_neg),
-    \\                unscale_one(v.w, denom_sig, denom_exp, denom_neg)
-    \\            );
-    \\            *(device float4*)(x + i) = v;
-    \\        }
-    \\    } else {
-    \\        for (ulong k = i; k < p.n; ++k) {
-    \\            x[k] = (p.flag != 0u) ? NAN : unscale_one(x[k], denom_sig, denom_exp, denom_neg);
-    \\        }
-    \\    }
     \\}
     \\
     \\struct AdamwTensorDesc {

@@ -11,12 +11,13 @@
 //! All kernels use direct `execution_simdgroup` `16x32x16` cooperative NAX tensors (`Alloca=0` in AIR).
 const std = @import("std");
 const metal_ctx = @import("metal_ctx.zig");
+const common = @import("tune_metal_common.zig");
 const metal = metal_ctx.metal;
 const tune_ops = @import("tune_ops.zig");
 const exl3 = @import("sushi_exl3");
 const fmt = exl3.format;
 
-pub const Bound = metal.Bound;
+pub const Bound = common.Bound;
 
 pub const TileMapEntry = extern struct {
     slot: u32,
@@ -947,14 +948,13 @@ pub fn runMqaAttnBwd(ctx: *metal_ctx.Ctx, a: tune_ops.Mqa, y: []const f32, dy: [
     @memcpy(std.mem.sliceAsBytes(g.dsink), e_dsink.buf.bytes()[0 .. g.dsink.len * @sizeOf(f32)]);
 }
 
-pub const msl_source: [:0]const u8 =
-    \\#include <metal_stdlib>
+pub const msl_source: [:0]const u8 = common.common_msl_prelude ++
     \\#include <metal_tensor>
     \\#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
-    \\using namespace metal;
     \\using namespace mpp::tensor_ops;
     \\#define NAX_UNROLL _Pragma("clang loop unroll(full)")
     \\
+++ common.pair1_books_msl ++ common.pair1_window_msl ++
     \\struct StqParams {
     \\    uint m, k, n, groups;
     \\    uint it, ot, n_hw, pair_major;
@@ -1087,14 +1087,9 @@ pub const msl_source: [:0]const u8 =
     \\        const uint c = c_hi | g;
     \\        half w0, w1;
     \\        if constexpr (PAIR1) {
-    \\            const uint end = ((2u * pair + 2u) * p.n_hw) >> 4;
-    \\            const uint last = (end - 1u) >> 5;
-    \\            const ulong bits = (ulong(tc[last ? last - 1u : words - 1u]) << 32) | tc[last];
-    \\            const uint hash = (uint(bits >> (32u * (last + 1u) - end)) & p.mask) * p.mult;
-    \\            const half2 h0 = as_type<half2>(hash & p.lo);
-    \\            const half2 h1 = as_type<half2>(rotate(hash, p.rot) & p.hi);
-    \\            w0 = (h0.x + h0.y) * sc;
-    \\            w1 = (h1.x + h1.y) * sc;
+    \\            const half2 w = Pair1Window::decode_tile_pair(tc, p.n_hw, pair, p.mult, p.rot, p.lo, p.hi, p.mask, sc);
+    \\            w0 = w.x;
+    \\            w1 = w.y;
     \\        } else {
     \\            const uint t0 = 2u * pair;
     \\            const uint end0 = ((t0 + 1u) * p.n_hw) >> 4;
