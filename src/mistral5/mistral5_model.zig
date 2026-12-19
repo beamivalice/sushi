@@ -186,6 +186,76 @@ pub const Request = struct {
     }
 };
 
+fn warmIndexScore(n_heads: u32) !void {
+    if (n_heads == 0 or n_heads > 64) return;
+    const mlp = @import("mistral5_mlp.zig");
+    const idx = @import("mistral5_index.zig");
+    const h: c_int = @intCast(n_heads);
+    const start = try api.zeros(&.{1}, .int32);
+    defer api.free(start);
+    const keys = try api.zeros(&.{ 8, 132 }, .uint8);
+    defer api.free(keys);
+    const wscale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(n_heads * 128)));
+    const wbits: c_int = @bitCast(wscale);
+    inline for (.{ .{ 1, idx.specs[2], 32, 8 }, .{ 8, idx.specs[3], 128, 32 } }) |row| {
+        const t: c_int = row[0];
+        const spec = row[1];
+        const group: c_int = row[2];
+        const ktile: c_int = row[3];
+        const fq = try api.zeros(&.{ t * h, 132 }, .uint8);
+        defer api.free(fq);
+        const weights = try api.zeros(&.{ t, h }, .bfloat16);
+        defer api.free(weights);
+        var cfg: api.KernelConfig = .{
+            .grid = .{ @divTrunc(idx.topk + ktile - 1, ktile) * group, 1, 1 },
+            .group = .{ group, 1, 1 },
+        };
+        try cfg.addOutput(&.{ t, idx.topk }, .float32);
+        try cfg.addTemplate("N_HEADS", .{ .int = h });
+        try cfg.addTemplate("WSCALE", .{ .int = wbits });
+        const scores = try api.launch1(try mlp.kernel(spec), &.{ fq, keys, weights, start }, &cfg);
+        defer api.free(scores);
+        try api.evalAll(&.{scores});
+    }
+}
+
+fn warmNonNaxLatePipelines(s: api.Stream, c: *const config.Config, fast6_head: bool) !void {
+    const scope = api.enter(s);
+    defer scope.end();
+
+    if (fast6_head) {
+        const mlp = @import("mistral5_mlp.zig");
+        const fast6 = @import("../fast6_dense.zig");
+        // Dummy FAST6-G1 weight with N > 1024 so gemvG1W6A16 takes sushi_fast6_g1_gemv_w6a16
+        // (not the N <= 1024 split-K variant) for every verify/decode row width 1..rows_max.
+        const k_words: c_int = 26; // fast6_g1_tables.wordsForK(128)
+        const dw = try api.zeros(&.{ 1032, k_words }, .int32);
+        defer api.free(dw);
+        const dsc = try api.zeros(&.{ 1, 1032 }, .float32);
+        defer api.free(dsc);
+        var t: c_int = 1;
+        while (t <= mlp.rows_max) : (t += 1) {
+            const x = try api.zeros(&.{ t, 128 }, .bfloat16);
+            defer api.free(x);
+            const y = try fast6.linearF32Out(s, x, dw, dsc);
+            defer api.free(y);
+            try api.evalAll(&.{y});
+        }
+    }
+
+    var trunk_heads: u32 = 0;
+    for (c.layerSlice()) |l| {
+        if (l.has_indexer) {
+            trunk_heads = c.dsa.n_heads;
+            break;
+        }
+    }
+    if (trunk_heads != 0) try warmIndexScore(trunk_heads);
+    if (c.mtp) |m| {
+        if (m.dsa.n_heads != 0 and m.dsa.n_heads != trunk_heads) try warmIndexScore(m.dsa.n_heads);
+    }
+}
+
 pub fn rows(x: Arr, start: usize, end: usize) !Arr {
     if (start == 0 and end == api.getShape(x)[0]) return api.retain(x);
     return api.slice(x, &.{ @intCast(start), 0 }, &.{ @intCast(end), api.getShape(x)[1] }, &.{ 1, 1 });
@@ -255,6 +325,9 @@ pub const Model = struct {
         if (api.streamIsGpu(s)) {
             _ = @import("../tensor/matmul.zig").matrixUnits();
             try @import("../sparse_select.zig").probeTopk(s);
+            if (!@import("sushi_device").current().has(.matrix_g17)) {
+                try warmNonNaxLatePipelines(s, &c, bound.output.mode == .fast6_g1);
+            }
         }
         m.* = .{
             .allocator = a,
