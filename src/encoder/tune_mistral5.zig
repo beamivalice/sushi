@@ -4,7 +4,8 @@ const types = @import("tune_types.zig");
 const m5 = @import("tune_m5_ops.zig");
 const tune = @import("tune_ops.zig");
 const metal = @import("metal_ctx.zig");
-const wire = @import("mlx_host").mistral5_pack;
+const host = @import("mlx_host");
+const wire = host.mistral5_pack;
 const optim = @import("tune_optim.zig");
 const pack = @import("pack.zig");
 const A = std.mem.Allocator;
@@ -13,6 +14,11 @@ const Bytes = []const u8;
 const Buf = types.ParamBuf;
 const fmt = std.fmt.allocPrint;
 const testing = std.testing;
+
+const GiB: usize = 1 << 30;
+const default_max_super_tokens: usize = 8192;
+const default_ckpt_budget_bytes: usize = 16 * GiB;
+const default_gdp_state_budget_bytes: usize = 4 * GiB;
 
 fn eq(x: Bytes, y: Bytes) bool {
     return std.mem.eql(u8, x, y);
@@ -147,25 +153,211 @@ const Mlp = struct { up: Linear, down: Linear };
 const Pair = struct { codes: Tensor, u: Weight, v: Weight };
 const Group = struct { start: usize, count: usize, up: Pair, down: Pair };
 const Moe = struct { reader: Weight, pre: Weight, gate: Weight, bias: Weight, down: Linear, up: Linear, norm: Weight, groups: []Group };
-const GDP = struct { gate: Linear, decay: Linear, beta: Linear, a: Weight, bias: Weight, norm: Weight, conv: [3]Tensor };
+const GDP = struct { gate: Linear, decay: Linear, beta: Linear, a: Weight, bias: Weight, norm: Weight, conv: [3]Tensor, conv_f32: [3][]f32 = .{ &.{}, &.{}, &.{} } };
 const Indexer = struct { q: Linear, k: Weight, w: Weight, qn: Weight, qb: Weight, kn: Weight, kb: Weight };
 const Ffn = struct { conn: Conn, mlp: Mlp, moe: ?Moe };
 const Layer = struct { conn: Conn, q: Linear, k: Linear, v: Linear, o: Linear, mixer: union(enum) { gdp: GDP, dsa: Indexer }, ffn: ?Ffn = null };
 const Mapping = struct { data: []align(std.heap.page_size_min) const u8, tuned: bool = false };
+
+const Prof = struct {
+    enabled: bool = false,
+    fwd_trunk: f64 = 0,
+    fwd_moe: f64 = 0,
+    fwd_head: f64 = 0,
+    bwd_head: f64 = 0,
+    bwd_moe: f64 = 0,
+    bwd_trunk: f64 = 0,
+    ckpt: f64 = 0,
+    grad_accum: f64 = 0,
+
+    fn start(self: Prof, io: std.Io) std.Io.Timestamp {
+        return if (self.enabled) std.Io.Timestamp.now(io, .awake) else .{ .nanoseconds = 0 };
+    }
+
+    fn stop(self: Prof, io: std.Io, ts: std.Io.Timestamp, dst: *f64) void {
+        if (!self.enabled) return;
+        dst.* += elapsed(io, ts);
+    }
+
+    fn report(self: Prof, tokens: usize, super_k: usize, n_windows: usize) void {
+        if (!self.enabled) return;
+        std.debug.print(
+            "[tune-m5-prof] tok={d} win={d} super_k={d} fwd_trunk={d:.3}s fwd_moe={d:.3}s fwd_head={d:.3}s bwd_head={d:.3}s bwd_moe={d:.3}s bwd_trunk={d:.3}s ckpt={d:.3}s grad_accum={d:.3}s\n",
+            .{ tokens, n_windows, super_k, self.fwd_trunk, self.fwd_moe, self.fwd_head, self.bwd_head, self.bwd_moe, self.bwd_trunk, self.ckpt, self.grad_accum },
+        );
+    }
+};
+
+const MemoryPlan = struct {
+    n_blocks: usize = 0,
+    n_moe_layers: usize = 0,
+    ckpt_bytes_per_token: usize = 0,
+    gdp_state_bytes_per_token: usize = 0,
+    resident_budget_bytes: usize = 0,
+    streaming_codes: bool = false,
+    max_super_tokens: usize = default_max_super_tokens,
+
+    fn init(c: Config, resident_codes_gb: ?f64, working_set_bytes: usize, pack_code_bytes: usize, executing: bool) !MemoryPlan {
+        const pattern = c.hybrid_layer_pattern;
+        const n_blocks = std.mem.countScalar(u8, pattern, 'M') + std.mem.countScalar(u8, pattern, '*');
+        const n_moe_layers = std.mem.countScalar(u8, pattern, 'E');
+        const has_gdp = std.mem.indexOfScalar(u8, pattern, 'M') != null;
+        const stream_bytes_per_tok = (n_blocks + 1) * 3 * c.dim * @sizeOf(f32);
+        const routed_bytes_per_tok = n_moe_layers * c.moe.expert_latent_dim * @sizeOf(f32);
+        const ckpt_bytes_per_token = stream_bytes_per_tok + routed_bytes_per_tok;
+        const gdp_state_bytes_per_token = if (has_gdp)
+            c.gdp.n_v_heads * c.gdp.qk_head_dim * c.gdp.v_head_dim * @sizeOf(f32)
+        else
+            0;
+        const resident_budget_bytes: usize = if (!executing) 0 else if (resident_codes_gb) |gb| blk: {
+            if (!(gb >= 0 and gb < 0x1p34)) return error.InvalidBudget;
+            break :blk @intFromFloat(gb * @as(f64, @floatFromInt(GiB)));
+        } else working_set_bytes -| (60 * GiB);
+        const ckpt_budget = if (working_set_bytes > 0)
+            @min(default_ckpt_budget_bytes, @max(2 * GiB, working_set_bytes / 12))
+        else
+            default_ckpt_budget_bytes;
+        const max_tok_by_ckpt = if (ckpt_bytes_per_token > 0) @max(@as(usize, 1), ckpt_budget / ckpt_bytes_per_token) else default_max_super_tokens;
+        return .{
+            .n_blocks = n_blocks,
+            .n_moe_layers = n_moe_layers,
+            .ckpt_bytes_per_token = ckpt_bytes_per_token,
+            .gdp_state_bytes_per_token = gdp_state_bytes_per_token,
+            .resident_budget_bytes = resident_budget_bytes,
+            .streaming_codes = executing and pack_code_bytes > resident_budget_bytes,
+            .max_super_tokens = @min(default_max_super_tokens, max_tok_by_ckpt),
+        };
+    }
+
+    fn superBatchWindows(self: MemoryPlan, seq_len: usize, batch_size: usize) usize {
+        if (batch_size <= 1 or seq_len == 0) return batch_size;
+        const by_tok = @max(@as(usize, 1), self.max_super_tokens / seq_len);
+        return @min(batch_size, by_tok);
+    }
+
+    fn recomputeGdpState(self: MemoryPlan, win_count: usize, win_len: usize) bool {
+        if (self.gdp_state_bytes_per_token == 0 or win_count <= 1) return false;
+        const need = std.math.mul(usize, win_count * win_len, self.gdp_state_bytes_per_token) catch return true;
+        return need > default_gdp_state_budget_bytes;
+    }
+};
+
+const CkptSlot = struct {
+    stream: []f32 = &.{},
+    routed_sum: []f32 = &.{},
+};
+
+const CkptPool = struct {
+    slots: []CkptSlot = &.{},
+    embeds: []f32 = &.{},
+    dy: []f32 = &.{},
+    cap_tokens: usize = 0,
+    cap_slots: usize = 0,
+    has_routed: bool = false,
+    alloc_count: usize = 0,
+
+    fn deinit(self: *CkptPool, a: A) void {
+        for (self.slots) |slot| {
+            if (slot.stream.len > 0) a.free(slot.stream);
+            if (slot.routed_sum.len > 0) a.free(slot.routed_sum);
+        }
+        if (self.slots.len > 0) a.free(self.slots);
+        if (self.embeds.len > 0) a.free(self.embeds);
+        if (self.dy.len > 0) a.free(self.dy);
+        self.* = .{};
+    }
+
+    fn ensure(self: *CkptPool, a: A, layers: []const Layer, c: Config, need_tokens: usize, training: bool, has_gpu: bool) !void {
+        const need_slots: usize = if (training) layers.len + 1 else 1;
+        const need_routed = training and has_gpu;
+        const need_dy = training;
+        if (need_tokens <= self.cap_tokens and
+            need_slots <= self.cap_slots and
+            (!need_routed or self.has_routed) and
+            (!need_dy or self.dy.len >= need_tokens * 3 * c.dim))
+        {
+            return;
+        }
+        const new_tokens = @max(self.cap_tokens, need_tokens);
+        const new_slots = @max(self.cap_slots, need_slots);
+        const new_routed = self.has_routed or need_routed;
+        if (self.slots.len < layers.len + 1) {
+            const slots = try a.alloc(CkptSlot, layers.len + 1);
+            @memset(slots, .{});
+            @memcpy(slots[0..self.slots.len], self.slots);
+            if (self.slots.len > 0) a.free(self.slots);
+            self.slots = slots;
+            self.alloc_count += 1;
+        }
+        const stream_len = new_tokens * 3 * c.dim;
+        for (self.slots[0..new_slots]) |*slot| {
+            if (slot.stream.len < stream_len) {
+                const buf = try a.alloc(f32, stream_len);
+                if (slot.stream.len > 0) a.free(slot.stream);
+                slot.stream = buf;
+                self.alloc_count += 1;
+            }
+        }
+        if (new_routed) {
+            const r_len = new_tokens * c.moe.expert_latent_dim;
+            for (layers, 0..) |l, i| {
+                if (l.ffn != null and l.ffn.?.moe != null and self.slots[i].routed_sum.len < r_len) {
+                    const buf = try a.alloc(f32, r_len);
+                    if (self.slots[i].routed_sum.len > 0) a.free(self.slots[i].routed_sum);
+                    self.slots[i].routed_sum = buf;
+                    self.alloc_count += 1;
+                }
+            }
+        }
+        const emb_len = new_tokens * c.dim;
+        if (self.embeds.len < emb_len) {
+            const buf = try a.alloc(f32, emb_len);
+            if (self.embeds.len > 0) a.free(self.embeds);
+            self.embeds = buf;
+            self.alloc_count += 1;
+        }
+        if (need_dy and self.dy.len < stream_len) {
+            const buf = try a.alloc(f32, stream_len);
+            if (self.dy.len > 0) a.free(self.dy);
+            self.dy = buf;
+            self.alloc_count += 1;
+        }
+        self.cap_tokens = new_tokens;
+        self.cap_slots = new_slots;
+        self.has_routed = new_routed;
+    }
+};
+
+fn evictColdPages(raw: []const u8) void {
+    const page = std.heap.page_size_min;
+    const addr = @intFromPtr(raw.ptr);
+    const start = std.mem.alignForward(usize, addr, page);
+    const end = std.mem.alignBackward(usize, addr + raw.len, page);
+    if (end <= start) return;
+    const ptr: [*]align(std.heap.page_size_min) u8 = @ptrFromInt(start);
+    _ = std.posix.madvise(ptr, end - start, std.c.MADV.DONTNEED) catch {};
+}
+
 const Model = struct {
     a: A,
     arena: Arena,
+    cpu_tmp: Arena,
     io: std.Io,
     src: wire.Source,
     mask: types.GroupMask,
     c: Config,
+    plan: MemoryPlan = .{},
+    prof: Prof = .{},
+    ckpt: CkptPool = .{},
     files: std.AutoHashMapUnmanaged(std.Io.File.Handle, Mapping) = .empty,
     specs: std.ArrayList(types.ParamSpec) = .empty,
     weights: std.ArrayList(Weight) = .empty,
     layers: []Layer = undefined,
     keep: []f32 = undefined,
     embed: Linear = undefined,
+    embed_scales: []f32 = &.{},
     head: Linear = undefined,
+    head_scales: []f32 = &.{},
     readout: Weight = undefined,
     norm: Weight = undefined,
     sha: [32]u8 = undefined,
@@ -177,12 +369,16 @@ const Model = struct {
     fn alloc(m: *Model) A {
         return m.arena.allocator();
     }
-    fn layerAllocator(m: *Model, tmp: *Arena) A {
-        if (m.ctx == null) return tmp.allocator();
+    fn layerAllocator(m: *Model) A {
+        if (m.ctx == null) {
+            _ = m.cpu_tmp.reset(.retain_capacity);
+            return m.cpu_tmp.allocator();
+        }
         m.layer.reset();
         return m.layer.allocator();
     }
     fn destroy(m: *Model) void {
+        m.ckpt.deinit(m.a);
         if (m.ctx) |*ctx| {
             m.scratch.deinit();
             m.layer.deinit();
@@ -191,6 +387,7 @@ const Model = struct {
         var it = m.files.valueIterator();
         while (it.next()) |v| std.posix.munmap(v.data);
         m.src.close();
+        m.cpu_tmp.deinit();
         m.arena.deinit();
         m.a.destroy(m);
     }
@@ -270,7 +467,7 @@ const Reader = struct {
         return .{ .up = try r.lin(s ++ ".w1", h, d), .down = try r.lin(s ++ ".w2", d, h) };
     }
     fn pair(r: Reader, comptime s: Bytes, n: usize, k: usize, rate: usize, start: usize, count: usize, scalar: ?usize) !Pair {
-        if (std.mem.indexOfScalar(usize, &.{ 24, 28, 32, 36, 40, 44, 48, 56, 64 }, rate) == null) return error.InvalidRate;
+        if (rate < 24 or rate > 64 or rate % 2 != 0) return error.InvalidRate;
         const first = r.l * r.m.c.moe.num_experts + start;
         return .{
             .codes = try r.m.tensor(try r.name(s ++ ".trellis_pm"), "U16", &.{ count, n / 32, k / 16, 2, rate }),
@@ -335,17 +532,24 @@ const Reader = struct {
         };
         if (is_gdp) {
             var conv: [3]Tensor = undefined;
+            var conv_f32: [3][]f32 = undefined;
             for ([_]Bytes{
                 "attention.q_conv1d.weight",
                 "attention.k_conv1d.weight",
                 "attention.v_conv1d.weight",
-            }, [_]usize{ q, k, v }, &conv) |s, n, *t| t.* = try r.m.tensor(try r.name(s), "BF16", &.{
-                n,
-                g.conv_kernel_size,
-            });
+            }, [_]usize{ q, k, v }, &conv, &conv_f32) |s, n, *t, *cf| {
+                t.* = try r.m.tensor(try r.name(s), "BF16", &.{
+                    n,
+                    g.conv_kernel_size,
+                });
+                const buf = try r.m.alloc().alloc(f32, t.raw.len / 2);
+                for (buf, 0..) |*dst, idx| dst.* = t.at(idx);
+                cf.* = buf;
+            }
             l.mixer = .{
                 .gdp = .{
                     .conv = conv,
+                    .conv_f32 = conv_f32,
                     .gate = try r.lin("attention.wo_gate", o, d),
                     .decay = try r.lin("attention.w_decay", h, d),
                     .beta = try r.lin("attention.w_beta", h * g.num_householder, d),
@@ -377,7 +581,7 @@ pub fn open(a: A, io: std.Io, cfg: *const types.TuneConfig) !types.ArchAdapter {
     var dir = try std.Io.Dir.cwd().openDir(io, cfg.pack_dir, .{});
     defer dir.close(io);
     const m = try a.create(Model);
-    m.* = .{ .a = a, .io = io, .arena = Arena.init(a), .mask = cfg.groups, .src = .{ .io = io }, .c = undefined };
+    m.* = .{ .a = a, .io = io, .arena = Arena.init(a), .cpu_tmp = Arena.init(a), .mask = cfg.groups, .src = .{ .io = io }, .c = undefined };
     errdefer m.destroy();
     const al = m.alloc();
     m.c = try wire.jsonFile(Config, al, io, dir, "params.json");
@@ -417,18 +621,28 @@ pub fn open(a: A, io: std.Io, cfg: *const types.TuneConfig) !types.ArchAdapter {
     @memset(m.keep, 1);
     const r = Reader{ .m = m, .l = m.layers.len, .p = "" };
     m.embed = try r.lin("tok_embeddings", c.vocab_size, c.dim);
+    m.embed_scales = try frozenScales(al, m.embed);
     m.head = try r.lin("output", c.vocab_size, c.dim);
+    m.head_scales = try frozenScales(al, m.head);
     m.norm = try r.norm("norm", c.dim);
     m.readout = try r.hc("wide_residual_readout.read_logit", 3);
+    var pack_code_bytes: usize = 0;
+    for (m.layers) |l| if (l.ffn) |f| if (f.moe) |moe| for (moe.groups) |g| {
+        pack_code_bytes += g.up.codes.raw.len + g.down.codes.raw.len;
+    };
     var hash = std.crypto.hash.sha2.Sha256.init(.{});
     hash.update(m.head.codes.raw);
     hash.update(m.head.sc.tensor.raw);
     hash.final(&m.sha);
-    const cpu = cfg.force_cpu or cfg.mode == .write or cfg.mode == .preflight;
+    const executing = cfg.mode != .write and cfg.mode != .preflight;
+    const cpu = cfg.force_cpu or !executing;
+    const working_set: usize = if (!cpu) host.metal.Device.recommendedMaxWorkingSetSize() else 0;
+    m.plan = try MemoryPlan.init(c, cfg.resident_codes_gb, working_set, pack_code_bytes, executing);
     if (!cpu) {
         m.ctx = try metal.Ctx.init(a);
-        m.layer = metal.UnifiedArena.init(&m.ctx.?, 64 << 20);
-        m.scratch = metal.UnifiedArena.init(&m.ctx.?, 64 << 20);
+        const slab: usize = if (c.dim >= 4096) 128 << 20 else 64 << 20;
+        m.layer = metal.UnifiedArena.init(&m.ctx.?, slab);
+        m.scratch = metal.UnifiedArena.init(&m.ctx.?, slab);
     }
     const ctx = if (m.ctx) |*context| context else null;
     m.ops = try tune.Ops.init(a, ctx);
@@ -617,6 +831,8 @@ const Tape = struct {
     grads: ?[]Buf = null,
     divisor: f64 = 1,
     routed_sum: ?[]f32 = null,
+    win_count: usize = 1,
+    win_len: usize = 0,
     pulls: std.ArrayList(Pull) = .empty,
     temp_grad: []f32 = &.{},
     fn tempGrad(t: *Tape, n: usize) ![]f32 {
@@ -683,20 +899,42 @@ fn make(t: *Tape, n: usize) !V {
     return V.make(t.a, n, t.grads != null);
 }
 
-const Leaf = struct {
-    w: Weight,
-    y: V,
-    start: usize,
-    fn back(o: Leaf, t: *Tape) !void {
+/// Clean integration seam for fused NAX (`tune_m5_nax`) and GPU-resident tape (`tune_m5_ops`).
+const Backend = struct {
+    fn fast6LinearFwd(m: *Model, w: m5.Fast6, x: []const f32, y: []f32) !void {
+        try m.kernels.fast6G1LinearFwd(w, x, y);
+        try m.ops.roundBf16(y);
+    }
+
+    fn fast6LinearBwd(m: *Model, w: m5.Fast6, x: []const f32, dy: []const f32, dx: []f32, ds: ?[]f32) !void {
+        try m.kernels.fast6G1LinearBwd(w, x, dy, dx, ds);
+    }
+
+    fn routedExperts(m: *Model, jobs: []const m5.Routed, x: []const f32, y: []f32, dy: []const f32, dx: []f32) !void {
+        try m5.routedGpu(m.kernels, jobs, x, y, dy, dx);
+    }
+
+    fn accumulateLeafGrad(o: Leaf, t: *Tape) void {
+        const ts = t.m.prof.start(t.m.io);
+        defer t.m.prof.stop(t.m.io, ts, &t.m.prof.grad_accum);
         const w = o.w;
         const g = t.grads.?;
-        // Unscale before accumulation because each independent window has its own cotangent history.
+        // Unscale before accumulation because each super-batch chunk has its own cotangent history.
         const s = if (w.scalar) |j| t.p[j].data[0] else 1;
         for (o.y.g, o.start..) |dy, i| {
             const z: f32 = @floatCast(@as(f64, if (w.add) dy else dy * w.tensor.at(i) * w.keep(t.m, i)) / t.divisor);
             if (w.idx) |j| g[j].data[i] += z * s;
             if (w.scalar) |j| g[j].data[0] += z * (1 + if (w.idx) |k| t.p[k].data[i] else 0);
         }
+    }
+};
+
+const Leaf = struct {
+    w: Weight,
+    y: V,
+    start: usize,
+    fn back(o: Leaf, t: *Tape) !void {
+        Backend.accumulateLeafGrad(o, t);
     }
 };
 
@@ -719,10 +957,10 @@ fn fast(w: Linear, scales: []const f32) m5.Fast6 {
     return .{ .words = std.mem.bytesAsSlice(i32, w.codes.raw), .scales = scales, .dim = w.k };
 }
 
-fn frozen(a: A, w: Linear) !m5.Fast6 {
+fn frozenScales(a: A, w: Linear) ![]f32 {
     const scales = try a.alloc(f32, w.n);
     for (scales, 0..) |*v, i| v.* = w.sc.tensor.at(i);
-    return fast(w, scales);
+    return scales;
 }
 
 fn gather(ops: m5.Ops, w: m5.Fast6, ids: []const u32, y: []f32) !void {
@@ -739,7 +977,7 @@ const Dense = struct {
         // Several projections share each normalized input. Ops overwrites dx.
         const dx = try t.tempGrad(o.x.x.len);
         defer if (t.m.ctx == null) t.m.a.free(dx);
-        try t.m.kernels.fast6G1LinearBwd(o.w, o.x.x, o.y.g, dx, o.ds);
+        try Backend.fast6LinearBwd(t.m, o.w, o.x.x, o.y.g, dx, o.ds);
         axpy(o.x.g, dx, 1);
     }
 };
@@ -748,8 +986,7 @@ fn linear(t: *Tape, x: V, w: Linear) !V {
     const sc = try read(t, w.sc);
     const y = try make(t, x.x.len / w.k * w.n);
     const op = Dense{ .x = x, .y = y, .w = fast(w, sc.x), .ds = if (w.sc.idx != null) sc.g else null };
-    try t.m.kernels.fast6G1LinearFwd(op.w, x.x, y.x);
-    try t.m.ops.roundBf16(y.x);
+    try Backend.fast6LinearFwd(t.m, op.w, x.x, y.x);
     try t.record(op);
     return y;
 }
@@ -866,17 +1103,24 @@ fn activate(t: *Tape, x: V, routed: bool) !V {
 const Conv = struct {
     x: V,
     y: V,
-    w: []f32,
+    w: []const f32,
     fn back(o: Conv, t: *Tape) !void {
-        try t.m.kernels.gdpConvBwd(o.x.x, o.w, o.y.g, o.x.g, try t.a.alloc(f32, o.w.len));
+        const win_stride = o.x.x.len / t.win_count;
+        const dw_discard = try t.a.alloc(f32, o.w.len);
+        for (0..t.win_count) |wi| {
+            const off = wi * win_stride;
+            try t.m.kernels.gdpConvBwd(o.x.x[off..][0..win_stride], o.w, o.y.g[off..][0..win_stride], o.x.g[off..][0..win_stride], dw_discard);
+        }
     }
 };
 
-fn convolve(t: *Tape, x: V, w: Tensor) !V {
-    const weights = try t.a.alloc(f32, w.raw.len / 2);
-    for (weights, 0..) |*v, i| v.* = w.at(i);
+fn convolve(t: *Tape, x: V, weights: []const f32) !V {
     const y = try make(t, x.x.len);
-    try t.m.kernels.gdpConvFwd(x.x, weights, y.x);
+    const win_stride = x.x.len / t.win_count;
+    for (0..t.win_count) |wi| {
+        const off = wi * win_stride;
+        try t.m.kernels.gdpConvFwd(x.x[off..][0..win_stride], weights, y.x[off..][0..win_stride]);
+    }
     try t.record(Conv{ .x = x, .y = y, .w = weights });
     return y;
 }
@@ -892,16 +1136,56 @@ const Delta = struct {
     dw: []f32,
     fn back(o: Delta, t: *Tape) !void {
         try t.m.kernels.gdpNormGateBwd(o.gate, o.y.g, o.raw.g, o.dg, o.dw);
-        try t.m.kernels.gdpRecurrenceBwd(o.args, o.state, o.raw.g, o.grad);
+        if (t.win_count == 1) {
+            try t.m.kernels.gdpRecurrenceBwd(o.args, o.state, o.raw.g, o.grad);
+            return;
+        }
+        const h = o.args.a_log.len;
+        const q_stride = o.args.q.len / t.win_count;
+        const k_stride = o.args.k.len / t.win_count;
+        const v_stride = o.args.v.len / t.win_count;
+        const decay_stride = o.args.decay.len / t.win_count;
+        const beta_stride = o.args.beta.len / t.win_count;
+        const y_stride = o.raw.g.len / t.win_count;
+        const state_stride = q_stride * o.args.dv;
+        const da_tmp = try t.a.alloc(f32, h);
+        const dbias_tmp = try t.a.alloc(f32, h);
+        const recompute = o.state.len == 0;
+        const state_tmp: []f32 = if (recompute) try t.a.alloc(f32, state_stride) else &.{};
+        const raw_tmp: []f32 = if (recompute) try t.a.alloc(f32, y_stride) else &.{};
+        for (0..t.win_count) |wi| {
+            var args_w = o.args;
+            args_w.q = o.args.q[wi * q_stride ..][0..q_stride];
+            args_w.k = o.args.k[wi * k_stride ..][0..k_stride];
+            args_w.v = o.args.v[wi * v_stride ..][0..v_stride];
+            args_w.decay = o.args.decay[wi * decay_stride ..][0..decay_stride];
+            args_w.beta = o.args.beta[wi * beta_stride ..][0..beta_stride];
+            const st_w = if (recompute) blk: {
+                try t.m.kernels.gdpRecurrenceFwd(args_w, raw_tmp, state_tmp);
+                break :blk state_tmp;
+            } else o.state[wi * state_stride ..][0..state_stride];
+            const grad_w = m5.GdpGrad{
+                .q = o.grad.q[wi * q_stride ..][0..q_stride],
+                .k = o.grad.k[wi * k_stride ..][0..k_stride],
+                .v = o.grad.v[wi * v_stride ..][0..v_stride],
+                .decay = o.grad.decay[wi * decay_stride ..][0..decay_stride],
+                .beta = o.grad.beta[wi * beta_stride ..][0..beta_stride],
+                .a_log = da_tmp,
+                .dt_bias = dbias_tmp,
+            };
+            try t.m.kernels.gdpRecurrenceBwd(args_w, st_w, o.raw.g[wi * y_stride ..][0..y_stride], grad_w);
+            axpy(o.grad.a_log, da_tmp, 1);
+            axpy(o.grad.dt_bias, dbias_tmp, 1);
+        }
     }
 };
 
 fn gdp(t: *Tape, x: V, q: V, k: V, v: V, w: GDP) !V {
     const c = t.m.c.gdp;
     const gate = try linear(t, x, w.gate);
-    const qc = try convolve(t, q, w.conv[0]);
-    const kc = try convolve(t, k, w.conv[1]);
-    const vc = try convolve(t, v, w.conv[2]);
+    const qc = try convolve(t, q, w.conv_f32[0]);
+    const kc = try convolve(t, k, w.conv_f32[1]);
+    const vc = try convolve(t, v, w.conv_f32[2]);
     const decay = try linear(t, x, w.decay);
     const beta = try linear(t, x, w.beta);
     const a = try read(t, w.a);
@@ -910,12 +1194,30 @@ fn gdp(t: *Tape, x: V, q: V, k: V, v: V, w: GDP) !V {
     const args = m5.Gdp{ .q = qc.x, .k = kc.x, .v = vc.x, .decay = decay.x, .beta = beta.x, .a_log = a.x, .dt_bias = bias.x, .dk = c.qk_head_dim, .dv = c.v_head_dim, .rank = c.num_householder, .lower_bound = (if (c.decay) |d| d.lower_bound else null) orelse -std.math.inf(f32) };
     const raw = try make(t, gate.x.len);
     const y = try make(t, gate.x.len);
-    const state = try t.a.alloc(f32, args.tapeLen());
-    try t.m.kernels.gdpRecurrenceFwd(args, raw.x, state);
+    const q_stride = args.q.len / t.win_count;
+    const k_stride = args.k.len / t.win_count;
+    const v_stride = args.v.len / t.win_count;
+    const decay_stride = args.decay.len / t.win_count;
+    const beta_stride = args.beta.len / t.win_count;
+    const y_stride = raw.x.len / t.win_count;
+    const state_stride = q_stride * c.v_head_dim;
+    const recompute = t.grads != null and t.m.plan.recomputeGdpState(t.win_count, t.win_len);
+    const keep_all_state = t.grads != null and !recompute;
+    const state = try t.a.alloc(f32, if (keep_all_state) t.win_count * state_stride else state_stride);
+    for (0..t.win_count) |wi| {
+        var args_w = args;
+        args_w.q = args.q[wi * q_stride ..][0..q_stride];
+        args_w.k = args.k[wi * k_stride ..][0..k_stride];
+        args_w.v = args.v[wi * v_stride ..][0..v_stride];
+        args_w.decay = args.decay[wi * decay_stride ..][0..decay_stride];
+        args_w.beta = args.beta[wi * beta_stride ..][0..beta_stride];
+        const st_w = if (keep_all_state) state[wi * state_stride ..][0..state_stride] else state;
+        try t.m.kernels.gdpRecurrenceFwd(args_w, raw.x[wi * y_stride ..][0..y_stride], st_w);
+    }
     const ng = m5.NormGate{ .x = raw.x, .gate = gate.x, .weight = gain.x, .dim = c.v_head_dim, .eps = t.m.c.norm_eps };
     try t.m.kernels.gdpNormGateFwd(ng, y.x);
     try t.m.ops.roundBf16(y.x);
-    try t.record(Delta{ .args = args, .state = state, .raw = raw, .y = y, .gate = ng, .dg = gate.g, .dw = gain.g, .grad = .{ .q = qc.g, .k = kc.g, .v = vc.g, .decay = decay.g, .beta = beta.g, .a_log = a.g, .dt_bias = bias.g } });
+    try t.record(Delta{ .args = args, .state = if (keep_all_state) state else &.{}, .raw = raw, .y = y, .gate = ng, .dg = gate.g, .dw = gain.g, .grad = .{ .q = qc.g, .k = kc.g, .v = vc.g, .decay = decay.g, .beta = beta.g, .a_log = a.g, .dt_bias = bias.g } });
     return y;
 }
 
@@ -941,17 +1243,18 @@ fn layerNorm(x: []f32, w: Weight, b: Weight, eps: f32) void {
 
 fn picks(t: *Tape, x: V, w: Indexer) ![]u32 {
     const c = t.m.c.dsa;
-    const len = x.x.len / t.m.c.dim;
-    const top = @min(len, c.topk);
-    const ids = try t.a.alloc(u32, len * top);
-    if (len <= top) {
+    const total_len = x.x.len / t.m.c.dim;
+    const win_len = t.win_len;
+    const top = @min(win_len, c.topk);
+    const ids = try t.a.alloc(u32, total_len * top);
+    if (win_len <= top) {
         for (ids, 0..) |*id, i| id.* = @intCast(i % top);
         return ids;
     }
     var tmp = Arena.init(t.m.a);
     defer tmp.deinit();
     // The hard shortlist has no derivative. Never retain its projection tape.
-    var s = Tape{ .a = tmp.allocator(), .m = t.m, .p = t.p };
+    var s = Tape{ .a = tmp.allocator(), .m = t.m, .p = t.p, .win_count = t.win_count, .win_len = win_len };
     const xn = try s.a.dupe(f32, x.x);
     layerNorm(xn, w.qn, w.qb, c.norm_eps);
     const q = try linear(&s, .{ .x = xn }, w.q);
@@ -959,7 +1262,20 @@ fn picks(t: *Tape, x: V, w: Indexer) ![]u32 {
     layerNorm(k.x, w.kn, w.kb, c.norm_eps);
     const weights = try exact(&s, x, w.w);
     try t.m.ops.roundBf16(weights.x);
-    try t.m.kernels.dsaIndexerTopKFwd(.{ .q = q.x, .k = k.x, .weights = weights.x, .dim = c.head_dim, .top_k = top, .fp8 = c.fp8_indexer }, ids);
+    const q_stride = q.x.len / t.win_count;
+    const k_stride = k.x.len / t.win_count;
+    const w_stride = weights.x.len / t.win_count;
+    const id_stride = win_len * top;
+    for (0..t.win_count) |wi| {
+        try t.m.kernels.dsaIndexerTopKFwd(.{
+            .q = q.x[wi * q_stride ..][0..q_stride],
+            .k = k.x[wi * k_stride ..][0..k_stride],
+            .weights = weights.x[wi * w_stride ..][0..w_stride],
+            .dim = c.head_dim,
+            .top_k = top,
+            .fp8 = c.fp8_indexer,
+        }, ids[wi * id_stride ..][0..id_stride]);
+    }
     return ids;
 }
 
@@ -970,15 +1286,49 @@ const Attention = struct {
     dk: []f32,
     dv: []f32,
     fn back(o: Attention, t: *Tape) !void {
-        try t.m.kernels.dsaSparseMqaBwd(o.args, o.y.g, o.dq, o.dk, o.dv);
+        if (t.win_count == 1) {
+            try t.m.kernels.dsaSparseMqaBwd(o.args, o.y.g, o.dq, o.dk, o.dv);
+            return;
+        }
+        const q_stride = o.args.q.len / t.win_count;
+        const kv_stride = o.args.k.len / t.win_count;
+        const id_stride = o.args.indices.len / t.win_count;
+        for (0..t.win_count) |wi| {
+            var args_w = o.args;
+            args_w.q = o.args.q[wi * q_stride ..][0..q_stride];
+            args_w.k = o.args.k[wi * kv_stride ..][0..kv_stride];
+            args_w.v = o.args.v[wi * kv_stride ..][0..kv_stride];
+            args_w.indices = o.args.indices[wi * id_stride ..][0..id_stride];
+            try t.m.kernels.dsaSparseMqaBwd(
+                args_w,
+                o.y.g[wi * q_stride ..][0..q_stride],
+                o.dq[wi * q_stride ..][0..q_stride],
+                o.dk[wi * kv_stride ..][0..kv_stride],
+                o.dv[wi * kv_stride ..][0..kv_stride],
+            );
+        }
     }
 };
 
 fn attention(t: *Tape, x: V, q: V, k: V, v: V, w: Indexer) !V {
     const c = t.m.c;
-    const args = m5.Mqa{ .q = q.x, .k = k.x, .v = v.x, .dim = c.head_dim, .storage = if (c.dsa.fp8_kv_cache) .fp8_kv else .bf16, .indices = try picks(t, x, w), .top_k = @min(x.x.len / c.dim, c.dsa.topk) };
+    const args = m5.Mqa{ .q = q.x, .k = k.x, .v = v.x, .dim = c.head_dim, .storage = if (c.dsa.fp8_kv_cache) .fp8_kv else .bf16, .indices = try picks(t, x, w), .top_k = @min(t.win_len, c.dsa.topk) };
     const y = try make(t, q.x.len);
-    try t.m.kernels.dsaSparseMqaFwd(args, y.x);
+    if (t.win_count == 1) {
+        try t.m.kernels.dsaSparseMqaFwd(args, y.x);
+    } else {
+        const q_stride = q.x.len / t.win_count;
+        const kv_stride = k.x.len / t.win_count;
+        const id_stride = args.indices.len / t.win_count;
+        for (0..t.win_count) |wi| {
+            var args_w = args;
+            args_w.q = q.x[wi * q_stride ..][0..q_stride];
+            args_w.k = k.x[wi * kv_stride ..][0..kv_stride];
+            args_w.v = v.x[wi * kv_stride ..][0..kv_stride];
+            args_w.indices = args.indices[wi * id_stride ..][0..id_stride];
+            try t.m.kernels.dsaSparseMqaFwd(args_w, y.x[wi * q_stride ..][0..q_stride]);
+        }
+    }
     try t.record(Attention{ .args = args, .y = y, .dq = q.g, .dk = k.g, .dv = v.g });
     return y;
 }
@@ -1059,7 +1409,7 @@ const Route = struct {
             jobs[count] = .{ .up = try projection(&s, group.up, j), .down = try projection(&s, group.down, j), .count = n };
             count += 1;
         };
-        try m5.routedGpu(t.m.kernels, jobs[0..count], input, out, dy, dx);
+        try Backend.routedExperts(t.m, jobs[0..count], input, out, dy, dx);
         for (slots, 0..) |slot, i| {
             const dst = o.y.row(slot / k, d);
             if (backward) {
@@ -1111,6 +1461,12 @@ const Route = struct {
                 for (indices, 0..) |slot, i| axpy(o.x.row(slot / k, d).g, input.row(i, d).g, 1);
             }
         };
+        if (t.m.plan.streaming_codes) {
+            for (o.groups) |g| {
+                evictColdPages(g.up.codes.raw);
+                evictColdPages(g.down.codes.raw);
+            }
+        }
         if (backward) for (0..len) |i| {
             const avg = dot(row(dw, i, k), row(o.weights, i, k)) / c.routed_scale;
             for (i * k..i * k + k) |slot| {
@@ -1120,7 +1476,14 @@ const Route = struct {
         };
     }
     fn back(o: Route, t: *Tape) !void {
+        const ga_before = t.m.prof.grad_accum;
+        const ts = t.m.prof.start(t.m.io);
         try o.apply(t, true);
+        if (t.m.prof.enabled) {
+            const dt = elapsed(t.m.io, ts);
+            const ga = t.m.prof.grad_accum - ga_before;
+            t.m.prof.bwd_moe += @max(0, dt - ga);
+        }
     }
 };
 
@@ -1174,7 +1537,9 @@ fn routeExperts(t: *Tape, x: V, w: Moe, counts: ?[]u64) !V {
     if (t.grads != null and t.routed_sum != null) {
         @memcpy(op.y.x, t.routed_sum.?);
     } else {
+        const ts_moe = t.m.prof.start(t.m.io);
         try op.apply(t, false);
+        t.m.prof.stop(t.m.io, ts_moe, &t.m.prof.fwd_moe);
         if (t.routed_sum) |sum| @memcpy(sum, op.y.x);
     }
     try t.record(op);
@@ -1203,12 +1568,16 @@ fn block(t: *Tape, l: Layer, x: V, counts: ?[]u64) !V {
 
 fn headLoss(t: *Tape, x: V, teacher: []const u16, chunk: usize) !f64 {
     const m = t.m;
+    const ts_fwd = m.prof.start(m.io);
     const h = try collapse(t, x, m.readout, m.norm);
     const ref = try t.a.alloc(f32, teacher.len);
     try m.ops.bf16Unpack(teacher, ref);
-    const loss = try m.kernels.fast6G1ChunkedKlFwdBwd(try frozen(t.a, m.head), h.x, ref, chunk, h.g);
+    const loss = try m.kernels.fast6G1ChunkedKlFwdBwd(fast(m.head, m.head_scales), h.x, ref, chunk, h.g);
+    m.prof.stop(m.io, ts_fwd, &m.prof.fwd_head);
     if (!std.math.isFinite(loss.kl_sum)) return error.NonfiniteTrainingLoss;
+    const ts_bwd = m.prof.start(m.io);
     try t.reverse();
+    m.prof.stop(m.io, ts_bwd, &m.prof.bwd_head);
     return loss.kl_sum;
 }
 
@@ -1230,67 +1599,110 @@ fn runBatch(m: *Model, p: []const Buf, batch: types.BatchView, chunk: usize, tar
     const denom: f64 = @floatFromInt(n);
     var total: f64 = 0;
     var times: types.StageTimes = .{};
-    // Windows are independent. Replay each before advancing to the next one.
-    for (0..batch.batch_size) |b| {
-        var ts = std.Io.Timestamp.now(m.io, .awake);
-        var arena = Arena.init(m.a);
-        defer arena.deinit();
-        const a = arena.allocator();
-        const size = len * 3 * d;
-        const saved = try a.alloc([]f32, if (grads != null) m.layers.len + 1 else 1);
-        for (saved) |*v| v.* = try a.alloc(f32, size);
-        const routed = try a.alloc(?[]f32, m.layers.len);
-        for (m.layers, routed) |l, *sum| {
-            sum.* = if (grads != null and m.ctx != null and l.ffn != null and l.ffn.?.moe != null)
-                try a.alloc(f32, len * m.c.moe.expert_latent_dim)
-            else
-                null;
+    m.prof = .{ .enabled = std.c.getenv("SUSHI_TUNE_PROFILE") != null };
+    const super_k = m.plan.superBatchWindows(len, batch.batch_size);
+    const training = grads != null;
+    const has_gpu = m.ctx != null;
+    {
+        const ts_ckpt = m.prof.start(m.io);
+        try m.ckpt.ensure(m.a, m.layers, m.c, super_k * len, training, has_gpu);
+        m.prof.stop(m.io, ts_ckpt, &m.prof.ckpt);
+    }
+    defer {
+        if (m.ctx != null) {
+            m.layer.trimTo(1024 << 20);
+            m.scratch.trimTo(1024 << 20);
         }
-        var x = saved[0];
-        const embeds = try a.alloc(f32, len * d);
-        try gather(m.kernels, try frozen(a, m.embed), batch.tokens[b * len ..][0..len], embeds);
-        for (0..len) |i| {
+    }
+    // Pack up to super_k independent windows into one super-batch so MoE and trunk
+    // projections saturate 64x64 tiles while GDP/DSA respect per-window boundaries.
+    var b_start: usize = 0;
+    while (b_start < batch.batch_size) {
+        const k_win = @min(super_k, batch.batch_size - b_start);
+        const t_total = k_win * len;
+        const size = t_total * 3 * d;
+        var ts = std.Io.Timestamp.now(m.io, .awake);
+        const fwd_moe_before = m.prof.fwd_moe;
+        const ckpt_before = m.prof.ckpt;
+        var x = m.ckpt.slots[0].stream[0..size];
+        const embeds = m.ckpt.embeds[0 .. t_total * d];
+        try gather(m.kernels, fast(m.embed, m.embed_scales), batch.tokens[b_start * len ..][0..t_total], embeds);
+        for (0..t_total) |i| {
             const emb = row(embeds, i, d);
             @memcpy(row(x, i * 3, d), emb);
             @memcpy(row(x, i * 3 + 1, d), emb);
             @memcpy(row(x, i * 3 + 2, d), emb);
         }
         for (m.layers, 0..) |l, i| {
-            var tmp = Arena.init(m.a);
-            defer tmp.deinit();
-            var t = Tape{ .a = m.layerAllocator(&tmp), .m = m, .p = p, .routed_sum = routed[i] };
+            const routed_slice: ?[]f32 = if (training and has_gpu and l.ffn != null and l.ffn.?.moe != null)
+                m.ckpt.slots[i].routed_sum[0 .. t_total * m.c.moe.expert_latent_dim]
+            else
+                null;
+            var t = Tape{ .a = m.layerAllocator(), .m = m, .p = p, .routed_sum = routed_slice, .win_count = k_win, .win_len = len };
             const y = try block(&t, l, .{ .x = x }, if (counts) |cnt| cnt[i * e ..][0..e] else null);
-            x = if (grads != null) saved[i + 1] else saved[0];
+            const ts_cp = m.prof.start(m.io);
+            x = if (training) m.ckpt.slots[i + 1].stream[0..size] else m.ckpt.slots[0].stream[0..size];
             @memcpy(x, y.x);
+            m.prof.stop(m.io, ts_cp, &m.prof.ckpt);
         }
-        times.forward_s += elapsed(m.io, ts);
+        const fwd_dt = elapsed(m.io, ts);
+        times.forward_s += fwd_dt;
+        if (m.prof.enabled) {
+            const moe_dt = m.prof.fwd_moe - fwd_moe_before;
+            const cp_dt = m.prof.ckpt - ckpt_before;
+            m.prof.fwd_trunk += @max(0, fwd_dt - moe_dt - cp_dt);
+        }
         ts = std.Io.Timestamp.now(m.io, .awake);
-        const dy: []f32 = if (grads != null) try zeros(a, size) else &.{};
+        const dy: []f32 = if (training) blk: {
+            const buf = m.ckpt.dy[0..size];
+            @memset(buf, 0);
+            break :blk buf;
+        } else &.{};
         {
-            var tmp = Arena.init(m.a);
-            defer tmp.deinit();
-            var t = Tape{ .a = m.layerAllocator(&tmp), .m = m, .p = p, .grads = grads, .divisor = denom };
-            total += try headLoss(&t, .{ .x = x, .g = dy }, batch.teacher_top_bf16[b * len * d ..][0 .. len * d], chunk);
+            var t = Tape{ .a = m.layerAllocator(), .m = m, .p = p, .grads = grads, .divisor = denom, .win_count = k_win, .win_len = len };
+            total += try headLoss(&t, .{ .x = x, .g = dy }, batch.teacher_top_bf16[b_start * len * d ..][0 .. t_total * d], chunk);
         }
         times.head_s += elapsed(m.io, ts);
-        if (grads == null) continue;
+        if (!training) {
+            b_start += k_win;
+            continue;
+        }
         ts = std.Io.Timestamp.now(m.io, .awake);
+        const bwd_moe_before = m.prof.bwd_moe;
+        const ga_before = m.prof.grad_accum;
+        const bwd_ckpt_before = m.prof.ckpt;
         var divisor = denom;
         var i = m.layers.len;
         while (i != 0) {
             i -= 1;
-            var tmp = Arena.init(m.a);
-            defer tmp.deinit();
+            const l = m.layers[i];
             divisor *= m.ops.rescaledCotangent(dy, target);
-            var t = Tape{ .a = m.layerAllocator(&tmp), .m = m, .p = p, .grads = grads, .divisor = divisor, .routed_sum = routed[i] };
-            const input = V{ .x = saved[i], .g = try zeros(t.a, size) };
-            const y = try block(&t, m.layers[i], input, null);
+            const routed_slice: ?[]f32 = if (has_gpu and l.ffn != null and l.ffn.?.moe != null)
+                m.ckpt.slots[i].routed_sum[0 .. t_total * m.c.moe.expert_latent_dim]
+            else
+                null;
+            var t = Tape{ .a = m.layerAllocator(), .m = m, .p = p, .grads = grads, .divisor = divisor, .routed_sum = routed_slice, .win_count = k_win, .win_len = len };
+            const input = V{ .x = m.ckpt.slots[i].stream[0..size], .g = try zeros(t.a, size) };
+            const y = try block(&t, l, input, null);
+            const ts_cp = m.prof.start(m.io);
             @memcpy(y.g, dy);
+            m.prof.stop(m.io, ts_cp, &m.prof.ckpt);
             try t.reverse();
+            const ts_cp2 = m.prof.start(m.io);
             @memcpy(dy, input.g);
+            m.prof.stop(m.io, ts_cp2, &m.prof.ckpt);
         }
-        times.backward_s += elapsed(m.io, ts);
+        const bwd_dt = elapsed(m.io, ts);
+        times.backward_s += bwd_dt;
+        if (m.prof.enabled) {
+            const moe_dt = m.prof.bwd_moe - bwd_moe_before;
+            const ga_dt = m.prof.grad_accum - ga_before;
+            const cp_dt = m.prof.ckpt - bwd_ckpt_before;
+            m.prof.bwd_trunk += @max(0, bwd_dt - moe_dt - ga_dt - cp_dt);
+        }
+        b_start += k_win;
     }
+    m.prof.report(n, super_k, batch.batch_size);
 
     return .{ .mean_kl = total / @as(f64, @floatFromInt(n)), .n_tokens = n, .stage = times };
 }
@@ -1649,4 +2061,240 @@ test "tune_host: M5 Nano and Flash checkpoint geometry" {
         c.n_layers = blocks;
         try testing.expectError(error.InvalidHybridPattern, c.check());
     }
+}
+
+test "tune_host: M5 super-batch K=4 parity vs K=1 single-window and CkptPool reuse" {
+    const a = testing.allocator;
+    var td = testing.tmpDir(.{});
+    defer td.cleanup();
+    {
+        var arena = Arena.init(a);
+        defer arena.deinit();
+        var t = Tiny{ .a = arena.allocator(), .sb = pack.ShardBuilder.init(arena.allocator()) };
+        try t.write(td.dir);
+    }
+    var path: [1024]u8 = undefined;
+    const cfg = types.TuneConfig{
+        .pack_dir = path[0..try td.dir.realPath(testing.io, &path)],
+        .force_cpu = true,
+        .groups = try types.GroupMask.parse("ebnhgr"),
+        .head_chunk = 4,
+        .min_expert_tokens = 1,
+        .norm_lr = 0.005,
+        .trunk_lr = 0.001,
+        .resident_codes_gb = 0, // exercises streaming_codes path too
+    };
+    const ad = try open(a, testing.io, &cfg);
+    defer ad.deinit();
+    const m = model(ad.ptr);
+    try testing.expect(m.plan.streaming_codes);
+    const p = try ad.initParams(a);
+    defer types.freeParamBufs(a, p);
+    const g_k1 = try ad.initParams(a);
+    defer types.freeParamBufs(a, g_k1);
+    for (g_k1) |v| @memset(v.data, 0);
+    const g_tmp = try ad.initParams(a);
+    defer types.freeParamBufs(a, g_tmp);
+    const g_k4 = try ad.initParams(a);
+    defer types.freeParamBufs(a, g_k4);
+
+    // 4 distinct windows of length 4 (> dsa.topk=2, exercising DSA indexer + GDP conv/recurrence boundaries).
+    const win_len: usize = 4;
+    const k_windows: usize = 4;
+    const tokens = [_]u32{
+        1,  2,  3,  4,
+        5,  6,  7,  8,
+        9,  10, 11, 12,
+        13, 14, 15, 0,
+    };
+    var teacher: [k_windows * win_len * 128]u16 = undefined;
+    var rng = std.Random.DefaultPrng.init(99);
+    for (&teacher) |*v| v.* = wire.bf((rng.random().float(f32) - 0.5) * 0.5);
+
+    // Reference: run each window individually (K=1) and average loss + gradients.
+    var ref_kl_sum: f64 = 0;
+    for (0..k_windows) |w| {
+        const sub = types.BatchView{
+            .batch_size = 1,
+            .seq_len = win_len,
+            .tokens = tokens[w * win_len ..][0..win_len],
+            .teacher_top_bf16 = teacher[w * win_len * 128 ..][0 .. win_len * 128],
+            .hidden_dim = 128,
+        };
+        const step = try ad.forwardLossAndGrads(p, sub, 4, 0, g_tmp);
+        ref_kl_sum += step.mean_kl * @as(f64, @floatFromInt(step.n_tokens));
+        for (g_k1, g_tmp) |acc, cur| {
+            for (acc.data, cur.data) |*dst, src| dst.* += src / @as(f32, @floatFromInt(k_windows));
+        }
+    }
+    const ref_mean_kl = ref_kl_sum / @as(f64, @floatFromInt(k_windows * win_len));
+
+    // Super-batched: all K=4 windows together in one super-batch.
+    const super_batch = types.BatchView{
+        .batch_size = k_windows,
+        .seq_len = win_len,
+        .tokens = &tokens,
+        .teacher_top_bf16 = &teacher,
+        .hidden_dim = 128,
+    };
+    try testing.expectEqual(@as(usize, k_windows), m.plan.superBatchWindows(win_len, k_windows));
+    const super_step = try ad.forwardLossAndGrads(p, super_batch, 4, 0, g_k4);
+    try testing.expectApproxEqAbs(ref_mean_kl, super_step.mean_kl, 1e-6);
+    for (g_k1, g_k4) |expected, actual| {
+        for (expected.data, actual.data) |e_val, a_val| {
+            try testing.expectApproxEqAbs(e_val, a_val, 1e-5 * @max(@as(f32, 1.0), @abs(e_val)));
+        }
+    }
+
+    // Verify persistent CkptPool reuse: repeated steps must do ZERO new allocations.
+    const allocs_after_first = m.ckpt.alloc_count;
+    try testing.expect(allocs_after_first > 0);
+    for (0..3) |_| {
+        _ = try ad.forwardLossAndGrads(p, super_batch, 4, 64, g_tmp);
+    }
+    try testing.expectEqual(allocs_after_first, m.ckpt.alloc_count);
+
+    // Also verify GDP state recompute path (used when K * window_state > 4 GiB, e.g. Flash 422B) has exact parity.
+    const saved_gdp_bpt = m.plan.gdp_state_bytes_per_token;
+    m.plan.gdp_state_bytes_per_token = default_gdp_state_budget_bytes;
+    defer m.plan.gdp_state_bytes_per_token = saved_gdp_bpt;
+    try testing.expect(m.plan.recomputeGdpState(k_windows, win_len));
+    const recompute_step = try ad.forwardLossAndGrads(p, super_batch, 4, 0, g_tmp);
+    try testing.expectApproxEqAbs(ref_mean_kl, recompute_step.mean_kl, 1e-6);
+    for (g_k1, g_tmp) |expected, actual| {
+        for (expected.data, actual.data) |e_val, a_val| {
+            try testing.expectApproxEqAbs(e_val, a_val, 1e-5 * @max(@as(f32, 1.0), @abs(e_val)));
+        }
+    }
+}
+
+test "tune_host: M5 Flash 422B and Nano 95B MemoryPlan budget verification" {
+    const fixtures = host.mistral5_fixtures;
+    const flash_parsed = try std.json.parseFromSlice(Config, testing.allocator, fixtures.flash_config, .{ .ignore_unknown_fields = true });
+    defer flash_parsed.deinit();
+    const fc = flash_parsed.value;
+    try fc.check();
+    try testing.expectEqual(@as(usize, 5632), fc.dim);
+    try testing.expectEqual(@as(usize, 1536), fc.moe.expert_latent_dim);
+    try testing.expectEqual(@as(usize, 7168), fc.moe.expert_hidden_dim);
+    try testing.expectEqual(@as(usize, 262144), fc.vocab_size);
+
+    // 256 GB M5 Ultra (~218 GiB working set), ~112 GiB Flash STQ pack.
+    const ws_256g: usize = 218 * GiB;
+    const flash_pack: usize = 112 * GiB;
+    const fp_auto = try MemoryPlan.init(fc, null, ws_256g, flash_pack, true);
+    try testing.expectEqual(@as(usize, 52), fp_auto.n_blocks);
+    try testing.expectEqual(@as(usize, 36), fp_auto.n_moe_layers);
+    try testing.expect(!fp_auto.streaming_codes);
+    // Super-batch caps Flash to ~4096-4517 tokens (K=4..7 for 617-tok windows) so ckpt <= 16 GiB.
+    const flash_k = fp_auto.superBatchWindows(617, 13);
+    try testing.expect(flash_k >= 4 and flash_k <= 8);
+    try testing.expect(flash_k * 617 * fp_auto.ckpt_bytes_per_token <= default_ckpt_budget_bytes);
+    try testing.expect(fp_auto.recomputeGdpState(flash_k, 617));
+
+    // --resident-codes-gb 0 forces streaming mode cleanly.
+    const fp_stream = try MemoryPlan.init(fc, 0, ws_256g, flash_pack, true);
+    try testing.expect(fp_stream.streaming_codes);
+    try testing.expectEqual(@as(usize, 0), fp_stream.resident_budget_bytes);
+
+    // Nano 95B: fits full 8192-token super-batch (K=13 for 617-tok windows).
+    const nano_parsed = try std.json.parseFromSlice(Config, testing.allocator, fixtures.config, .{ .ignore_unknown_fields = true });
+    defer nano_parsed.deinit();
+    const nc = nano_parsed.value;
+    try nc.check();
+    const np = try MemoryPlan.init(nc, null, ws_256g, 28 * GiB, true);
+    try testing.expectEqual(@as(usize, 40), np.n_blocks);
+    try testing.expectEqual(@as(usize, 28), np.n_moe_layers);
+    try testing.expectEqual(@as(usize, 13), np.superBatchWindows(617, 13));
+    try testing.expect(!np.recomputeGdpState(4, 617));
+}
+
+test "tune_gpu: M5 super-batch K=4 Metal parity vs K=1" {
+    try metal.requireGpu();
+    const a = testing.allocator;
+    var td = testing.tmpDir(.{});
+    defer td.cleanup();
+    {
+        var arena = Arena.init(a);
+        defer arena.deinit();
+        var t = Tiny{ .a = arena.allocator(), .sb = pack.ShardBuilder.init(arena.allocator()) };
+        try t.write(td.dir);
+    }
+    var path: [1024]u8 = undefined;
+    const cfg = types.TuneConfig{
+        .pack_dir = path[0..try td.dir.realPath(testing.io, &path)],
+        .force_cpu = false,
+        .groups = try types.GroupMask.parse("ebnhgr"),
+        .head_chunk = 4,
+        .min_expert_tokens = 1,
+        .norm_lr = 0.005,
+        .trunk_lr = 0.001,
+    };
+    const ad = try open(a, testing.io, &cfg);
+    defer ad.deinit();
+    const m = model(ad.ptr);
+    const p = try ad.initParams(a);
+    defer types.freeParamBufs(a, p);
+    const g_k1 = try ad.initParams(a);
+    defer types.freeParamBufs(a, g_k1);
+    for (g_k1) |v| @memset(v.data, 0);
+    const g_tmp = try ad.initParams(a);
+    defer types.freeParamBufs(a, g_tmp);
+    const g_k4 = try ad.initParams(a);
+    defer types.freeParamBufs(a, g_k4);
+
+    const win_len: usize = 4;
+    const k_windows: usize = 4;
+    const tokens = [_]u32{
+        1,  2,  3,  4,
+        5,  6,  7,  8,
+        9,  10, 11, 12,
+        13, 14, 15, 0,
+    };
+    var teacher: [k_windows * win_len * 128]u16 = undefined;
+    var rng = std.Random.DefaultPrng.init(101);
+    for (&teacher) |*v| v.* = wire.bf((rng.random().float(f32) - 0.5) * 0.5);
+
+    var ref_kl_sum: f64 = 0;
+    for (0..k_windows) |w| {
+        const sub = types.BatchView{
+            .batch_size = 1,
+            .seq_len = win_len,
+            .tokens = tokens[w * win_len ..][0..win_len],
+            .teacher_top_bf16 = teacher[w * win_len * 128 ..][0 .. win_len * 128],
+            .hidden_dim = 128,
+        };
+        const step = try ad.forwardLossAndGrads(p, sub, 4, 0, g_tmp);
+        ref_kl_sum += step.mean_kl * @as(f64, @floatFromInt(step.n_tokens));
+        for (g_k1, g_tmp) |acc, cur| {
+            for (acc.data, cur.data) |*dst, src| dst.* += src / @as(f32, @floatFromInt(k_windows));
+        }
+    }
+    const ref_mean_kl = ref_kl_sum / @as(f64, @floatFromInt(k_windows * win_len));
+
+    const super_batch = types.BatchView{
+        .batch_size = k_windows,
+        .seq_len = win_len,
+        .tokens = &tokens,
+        .teacher_top_bf16 = &teacher,
+        .hidden_dim = 128,
+    };
+    const super_step = try ad.forwardLossAndGrads(p, super_batch, 4, 0, g_k4);
+    try testing.expectApproxEqRel(ref_mean_kl, super_step.mean_kl, 1e-4);
+    for (g_k1, g_k4, 0..) |expected, actual, idx| {
+        var delta: f64 = 0;
+        var norm2: f64 = 0;
+        for (expected.data, actual.data) |u, v| {
+            const diff = @as(f64, u) - v;
+            delta += diff * diff;
+            norm2 += @as(f64, u) * u;
+        }
+        if (!(delta <= 1e-6 * @max(norm2, 1e-12))) {
+            std.debug.print("M5 super-batch GPU param {d} relative L2 {d}\n", .{ idx, @sqrt(delta / @max(norm2, 1e-12)) });
+            return error.GradientMismatch;
+        }
+    }
+    const allocs_after = m.ckpt.alloc_count;
+    _ = try ad.forwardLossAndGrads(p, super_batch, 4, 64, g_tmp);
+    try testing.expectEqual(allocs_after, m.ckpt.alloc_count);
 }
