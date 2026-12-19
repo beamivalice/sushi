@@ -18,6 +18,7 @@ const ForwardCtx = @import("../trunk.zig").ForwardCtx;
 const model = @import("mistral5_model.zig");
 const Config = @import("../model.zig").ModelConfig;
 const sched = @import("../arch/sched.zig");
+const expectError = @import("../test_expect.zig").expectError;
 const Slot = @import("../scheduler.zig").Slot;
 const Trunk = @import("../trunk.zig").Trunk;
 
@@ -790,7 +791,7 @@ test "mistral5 packed dispatch rejects empty input" {
     var xfm: Trunk = undefined;
     xfm.arch_state = .{};
     xfm.config = .{ .model_type = "mistral5" };
-    try std.testing.expectError(error.PackedPrefillUnsupported, sched.forwardPrefillRows(&xfm, &.{}, &.{}, &.{}));
+    try expectError(error.PackedPrefillUnsupported, sched.forwardPrefillRows(&xfm, &.{}, &.{}, &.{}));
 }
 
 test "mistral5 joined draft budget stays independent of plain slots" {
@@ -817,5 +818,5 @@ test "mistral5 plain tick rejects duplicate requests at the slot ceiling" {
     for (&requests, 0..) |*r, i| reqs[i] = r;
     reqs[reqs.len - 1] = reqs[0];
     const ids: [reqs.len]u32 = @splat(1);
-    try std.testing.expectError(error.InvalidMistral5Input, m.joinPlain(&reqs, &ids, false));
+    try expectError(error.InvalidMistral5Input, m.joinPlain(&reqs, &ids, false));
 }

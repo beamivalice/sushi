@@ -11,6 +11,7 @@ const custom = @import("metallib_custom.zig");
 const core = @import("core.zig");
 const ops = @import("ops.zig");
 const stock = @import("stock.zig");
+const expectError = @import("../test_expect.zig").expectError;
 
 const Tensor = core.Tensor;
 const Dtype = core.Dtype;
@@ -1113,7 +1114,7 @@ test "kernel: a launch's output is the tensor `core.into` names, recorded state-
         const g = try core.into(dst);
         defer g.end();
         var out: [1]*Tensor = undefined;
-        try testing.expectError(error.TensorUnsupported, launch(def, &.{dst}, &cfg, &out));
+        try expectError(error.TensorUnsupported, launch(def, &.{dst}, &cfg, &out));
     }
     {
         // An elementwise op's output, an input's copy or a cast as often as a result, takes no `into`.
@@ -1122,8 +1123,8 @@ test "kernel: a launch's output is the tensor `core.into` names, recorded state-
         const sum = try ops.binary(.add, x, x);
         defer core.release(sum);
         try testing.expect(sum.store != dst.store);
-        try testing.expectError(error.TensorUnsupported, g.taken(sum));
-        try testing.expectError(error.TensorUnsupported, core.beginRecording(.real, &rec));
+        try expectError(error.TensorUnsupported, g.taken(sum));
+        try expectError(error.TensorUnsupported, core.beginRecording(.real, &rec));
     }
 }
 
@@ -1180,7 +1181,7 @@ test "kernel: an unregistered custom kernel is refused with MetalCompile and com
     try oneOutput(&cfg, 4);
     var out: [1]*Tensor = undefined;
     const before = core.pipelines;
-    try testing.expectError(error.MetalCompile, launch(def, &.{x}, &cfg, &out));
+    try expectError(error.MetalCompile, launch(def, &.{x}, &cfg, &out));
     try testing.expectEqual(before, core.pipelines);
 }
 
@@ -1222,12 +1223,12 @@ test "kernel: launch and launchInPlace refuse binding counts past Metal buffer s
     var cfg: Config = .{};
     try oneOutput(&cfg, 1);
     var out: [1]*Tensor = undefined;
-    try testing.expectError(error.TensorUnsupported, launch(def, &ins, &cfg, &out));
+    try expectError(error.TensorUnsupported, launch(def, &ins, &cfg, &out));
 
     const dst = try floats(&.{0.0});
     defer core.release(dst);
     var dsts = [_]*Tensor{dst};
-    try testing.expectError(error.TensorUnsupported, launchInPlace(def, &ins, &cfg, &dsts));
+    try expectError(error.TensorUnsupported, launchInPlace(def, &ins, &cfg, &dsts));
 }
 
 test "kernel: Def.createPrecompiled and launchPrecompiled dispatch with zero source duplication and zero key builds" {
@@ -1284,24 +1285,24 @@ test "kernel: Def.createPrecompiled and launchPrecompiled dispatch with zero sou
     };
     const ins8 = [_]*Tensor{ x, x, x, x, x, x, x, x };
     var over_out: [1]*Tensor = undefined;
-    try testing.expectError(error.TensorUnsupported, launchPrecompiled(over_spec, &ins8, .{
+    try expectError(error.TensorUnsupported, launchPrecompiled(over_spec, &ins8, .{
         .grid = .{ 1, 1, 1 },
         .group = .{ 1, 1, 1 },
         .outs = &.{.{ .shape = &.{1}, .dtype = .float32 }},
     }, &over_out));
-    try testing.expectError(error.TensorShape, launchPrecompiled(direct_spec, &.{x}, .{
+    try expectError(error.TensorShape, launchPrecompiled(direct_spec, &.{x}, .{
         .grid = .{ 0, 1, 1 },
         .group = .{ 1, 1, 1 },
         .outs = &.{.{ .shape = &.{4}, .dtype = .float32 }},
     }, &over_out));
-    try testing.expectError(error.TensorShape, launchPrecompiledInPlace(direct_spec, &.{x}, .{ 4, 1, 1 }, .{ -1, 1, 1 }, &dsts));
+    try expectError(error.TensorShape, launchPrecompiledInPlace(direct_spec, &.{x}, .{ 4, 1, 1 }, .{ -1, 1, 1 }, &dsts));
     var empty_outs: [0]*Tensor = .{};
-    try testing.expectError(error.TensorShape, launchPrecompiledInto(direct_spec, &.{x}, .{ .grid = .{ 1, 1, 1 }, .group = .{ 1, 1, 1 } }, &empty_outs, dst));
-    try testing.expectError(error.TensorShape, launchPrecompiledCounted(direct_spec, &.{x}, .{ .grid = .{ 1, 1, 1 }, .group = .{ 1, 1, 1 } }, &empty_outs));
+    try expectError(error.TensorShape, launchPrecompiledInto(direct_spec, &.{x}, .{ .grid = .{ 1, 1, 1 }, .group = .{ 1, 1, 1 } }, &empty_outs, dst));
+    try expectError(error.TensorShape, launchPrecompiledCounted(direct_spec, &.{x}, .{ .grid = .{ 1, 1, 1 }, .group = .{ 1, 1, 1 } }, &empty_outs));
 
     // Duplicate FC slot indices are rejected; unsorted FC slices canonicalize to the exact same hash key (zero new PSOs).
     const dup_ints = [_]metal.IntConstant{ .{ .index = 0, .value = 1 }, .{ .index = 0, .value = 2 } };
-    try testing.expectError(error.TensorShape, precompiledPipeline(.{ .fn_name = resolved.fnName(), .ints = &dup_ints }));
+    try expectError(error.TensorShape, precompiledPipeline(.{ .fn_name = resolved.fnName(), .ints = &dup_ints }));
     const rev_flags = [_]metal.Flag{ .{ .index = 9, .value = true }, .{ .index = 2, .value = false } };
     const fwd_flags = [_]metal.Flag{ .{ .index = 2, .value = false }, .{ .index = 9, .value = true } };
     const rev_ints = [_]metal.IntConstant{ .{ .index = 7, .value = 11 }, .{ .index = 1, .value = 3 } };
@@ -1327,8 +1328,8 @@ test "kernel: Def.createPrecompiled and launchPrecompiled dispatch with zero sou
     // 5. Cross-type FC slot collision (bool + int at the same index) must be rejected.
     const x_flags = [_]metal.Flag{.{ .index = 3, .value = true }};
     const x_ints = [_]metal.IntConstant{.{ .index = 3, .value = 7 }};
-    try testing.expectError(error.TensorShape, canonicalizeFcs(&x_flags, &x_ints, &cf1, &ci1));
-    try testing.expectError(error.TensorShape, precompiledPipeline(.{ .fn_name = resolved.fnName(), .flags = &x_flags, .ints = &x_ints }));
+    try expectError(error.TensorShape, canonicalizeFcs(&x_flags, &x_ints, &cf1, &ci1));
+    try expectError(error.TensorShape, precompiledPipeline(.{ .fn_name = resolved.fnName(), .flags = &x_flags, .ints = &x_ints }));
 
     // 6. launchPrecompiledInto with `into == null` binds output 0 disjointly (`lev_whole == 0`, unlike `.fresh`),
     //    so a follow-up `into` write shares the buffer cleanly.
@@ -1369,15 +1370,15 @@ test "kernel: Def.createPrecompiled and launchPrecompiled dispatch with zero sou
     var bad_cfg: Config = .{ .grid = .{ 0, 1, 1 }, .group = .{ 1, 1, 1 } };
     try bad_cfg.addOutput(&.{4}, .float32);
     try bad_cfg.addTemplate("K", .{ .int = 173 });
-    try testing.expectError(error.TensorShape, launch(pre_def, &.{x}, &bad_cfg, &over_out));
-    try testing.expectError(error.TensorShape, launchInPlace(pre_def, &.{x}, &bad_cfg, &dsts));
+    try expectError(error.TensorShape, launch(pre_def, &.{x}, &bad_cfg, &over_out));
+    try expectError(error.TensorShape, launchInPlace(pre_def, &.{x}, &bad_cfg, &dsts));
     bad_cfg.grid = .{ -4, 1, 1 };
-    try testing.expectError(error.TensorShape, launch(pre_def, &.{x}, &bad_cfg, &over_out));
-    try testing.expectError(error.TensorShape, launchInPlace(pre_def, &.{x}, &bad_cfg, &dsts));
+    try expectError(error.TensorShape, launch(pre_def, &.{x}, &bad_cfg, &over_out));
+    try expectError(error.TensorShape, launchInPlace(pre_def, &.{x}, &bad_cfg, &dsts));
     const zero_out_def = try Def.createPrecompiled("sushi_test_zero_out_guard", &.{"x"}, &.{}, &.{}, true);
     var zero_out_cfg: Config = .{ .grid = .{ 1, 1, 1 }, .group = .{ 1, 1, 1 } };
-    try testing.expectError(error.TensorShape, launchInto(zero_out_def, &.{x}, &zero_out_cfg, &empty_outs, dst));
-    try testing.expectError(error.TensorShape, launchCounted(zero_out_def, &.{x}, &zero_out_cfg, &empty_outs));
+    try expectError(error.TensorShape, launchInto(zero_out_def, &.{x}, &zero_out_cfg, &empty_outs, dst));
+    try expectError(error.TensorShape, launchCounted(zero_out_def, &.{x}, &zero_out_cfg, &empty_outs));
 }
 
 test "kernel: launchInPlace and launchPrecompiledInPlace refuse non-sole persistent store inside active arena without escaping" {
@@ -1414,9 +1415,9 @@ test "kernel: launchInPlace and launchPrecompiledInPlace refuse non-sole persist
         try oneOutput(&cfg, 4);
         try cfg.addTemplate("K", .{ .int = 173 });
         var dsts = [_]*Tensor{owner};
-        try testing.expectError(error.PlanEscape, launchInPlace(def, &.{x}, &cfg, &dsts));
+        try expectError(error.PlanEscape, launchInPlace(def, &.{x}, &cfg, &dsts));
         _ = core.takeRefusal();
-        try testing.expectError(error.PlanEscape, launchPrecompiledInPlace(pre_spec, &.{x}, .{ 4, 1, 1 }, .{ 4, 1, 1 }, &dsts));
+        try expectError(error.PlanEscape, launchPrecompiledInPlace(pre_spec, &.{x}, .{ 4, 1, 1 }, .{ 4, 1, 1 }, &dsts));
         _ = core.takeRefusal();
     }
     try core.endWide();

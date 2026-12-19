@@ -20,6 +20,7 @@ const moe_mod = @import("dsv41_moe.zig");
 const dsv41_model = @import("dsv41_model.zig");
 const dsv41_forward = @import("dsv41_forward.zig");
 const dsv41_snapshot = @import("dsv41_snapshot.zig");
+const expectError = @import("../test_expect.zig").expectError;
 
 const A = sc_mod.A;
 const S = sc_mod.S;
@@ -871,7 +872,7 @@ test "dsv41 DSpark: a one-row verify round opens no verify and leaves the rings 
     }
     var d = try draft(one, t, true);
     defer d.deinit();
-    try testing.expectError(error.Dsv41NoVerify, finishVerify(one, 1));
+    try expectError(error.Dsv41NoVerify, finishVerify(one, 1));
 }
 
 test "dsv41 DSpark: a verify round waits on neither its head, its main rows nor a rolled-back group, and gives the waited round's rows, drafts and steps (DSV41_TINY)" {
@@ -1179,10 +1180,10 @@ test "dsv41 restore point: a checkpoint of another position or shape is refused 
     }
     try captureState(m, cp);
     // the rows say position 9; claiming 12 would read rows that are not there
-    try testing.expectError(error.Dsv41CheckpointMismatch, restoreState(m, cp, 12, ids));
+    try expectError(error.Dsv41CheckpointMismatch, restoreState(m, cp, 12, ids));
     try testing.expectEqual(@as(usize, 0), (try ensureState(m)).n);
-    try testing.expectError(error.Dsv41CheckpointMismatch, restoreState(m, cp[1..], 9, ids));
-    try testing.expectError(error.Dsv41CheckpointMismatch, restoreState(m, cp, 9, ids[0..4]));
+    try expectError(error.Dsv41CheckpointMismatch, restoreState(m, cp[1..], 9, ids));
+    try expectError(error.Dsv41CheckpointMismatch, restoreState(m, cp, 9, ids[0..4]));
 }
 /// Cosine and the largest absolute difference over the peak of two rows.
 fn rowDiff(a: []const f32, b: []const f32) struct { cos: f64, err: f64, same_max: bool } {
@@ -1657,7 +1658,7 @@ test "dsv41 Engram: the carried look-ahead is freed by a reset, by a failed pass
     _ = mlx.mlx_array_free(try extendAhead(m, ids[0..20], .last, 5, null, ids[20..]));
     try testing.expect(m.engram_ahead != null);
     const short: VisionRows = .{ .rows = try routerRows(&sc, m.cfg.dim, 2, 7), .offset = 0 };
-    try testing.expectError(error.Dsv41VisionRowsShort, extendAhead(m, ids[20..], .last, 5, short, &.{}));
+    try expectError(error.Dsv41VisionRowsShort, extendAhead(m, ids[20..], .last, 5, short, &.{}));
     try testing.expect(m.engram_ahead == null);
 
     // A request that ends here leaves its look-ahead to the unload.
@@ -2037,7 +2038,7 @@ test "dsv41 NAX trials on the engine's stream: the release shapes pass with noth
 
     // A trial that meets an MLX stream there: the refusal comes back, the arm is not declined.
     const had = mlx.errorPending();
-    try testing.expectError(error.MlxError, kernels.attnNaxTrial(testing.allocator, mlx.gpuStream(), 64, 512, 64, 8, kernels.attn_nax_bar));
+    try expectError(error.MlxError, kernels.attnNaxTrial(testing.allocator, mlx.gpuStream(), 64, 512, 64, 8, kernels.attn_nax_bar));
     mlx.dropLatchedErrorUnless(had);
 }
 
@@ -2585,10 +2586,10 @@ test "dsv41 vision: a pack without the image bias, or a span longer than its row
     defer t.m.layers[2].gate_bias_vl = bias;
     t.m.layers[2].gate_bias_vl = none;
     const rows = try routerRows(&sc, t.m.cfg.dim, 2, 7);
-    try testing.expectError(error.Dsv41VisionBiasMissing, extendVision(t.m, &ids, .last, 64, .{ .rows = rows, .offset = 0 }));
+    try expectError(error.Dsv41VisionBiasMissing, extendVision(t.m, &ids, .last, 64, .{ .rows = rows, .offset = 0 }));
     t.m.layers[2].gate_bias_vl = bias;
     resetState(t.m);
-    try testing.expectError(error.Dsv41VisionRowsShort, extendVision(t.m, &ids, .last, 64, .{ .rows = rows, .offset = 1 }));
+    try expectError(error.Dsv41VisionRowsShort, extendVision(t.m, &ids, .last, 64, .{ .rows = rows, .offset = 1 }));
 }
 
 test "dsv41 vision: an image row picks its experts by the image bias, a text row by the text one (DSV41_TINY)" {
@@ -2913,7 +2914,7 @@ test "dsv41 rows write in place only into a buffer on MLX's page grid, whichever
     try mlx.check(mlx.mlx_zeros(&made, &[_]c_int{ 1000, 512 }, 2, .bfloat16, s));
     var off = mlx_pages.InPlace.adopt(made, .paged);
     defer off.deinit();
-    try std.testing.expectError(error.InPlaceBufferOffPageGrid, Rows.put(&off, row, 0, s));
+    try expectError(error.InPlaceBufferOffPageGrid, Rows.put(&off, row, 0, s));
     var on = try mlx_pages.inPlaceBuffer(&.{ 1008, 512 }, .bfloat16, s);
     defer on.deinit();
     try Rows.put(&on, row, 0, s);
@@ -2989,7 +2990,7 @@ test "dsv41 rows: a grow that fails at any MLX call leaves both parts, the rows 
                 break;
             }
             calls += 1;
-            try std.testing.expectError(error.MlxError, res);
+            try expectError(error.MlxError, res);
             try std.testing.expectEqual(c.cap, rows.cap);
             try std.testing.expectEqual(c.used, rows.used);
             try expectPartsAgree(&rows, &codes, &scales, s);
@@ -3072,7 +3073,7 @@ test "dsv41 rows: nine through sixteen joined queries and KV inputs keep their s
     for (&verified, 9..) |*result, width| {
         var capture = none;
         m.tap = .{ .ctx = &capture, .input = Capture.query, .routes = Capture.unexpected, .expert_act = Capture.unexpected };
-        try testing.expectError(error.QueryCaptured, attention(&sc, m.attnCtx(), &state, 0, try sc.slice(x, 0, 0, width), 0, &shared, width, null));
+        try expectError(error.QueryCaptured, attention(&sc, m.attnCtx(), &state, 0, try sc.slice(x, 0, 0, width), 0, &shared, width, null));
         result.* = try sc.keep(capture);
     }
     m.tap = null;
@@ -3467,10 +3468,10 @@ test "dsv41 fused normedRing and linearRope match ropeKvRing bit-for-bit at r=1 
     const qr1 = try mkU16.gauss(&sc, &.{ 1, tp4_in }, 0xA600, .bfloat16);
     var bad_svh = tp4_p;
     bad_svh.svh = try sc.slice(tp4_svh, 1, 0, tp4_out - 16);
-    try testing.expectError(error.BadExl3Shape, exl3.linear.linearRope(s, qr1, bad_svh, dec, .{ .rows = .{ .exact = false } }, .{ .freqs = tp4_freqs, .pos = pos1, .hd = kv_dim, .rd = @intCast(rd) }));
+    try expectError(error.BadExl3Shape, exl3.linear.linearRope(s, qr1, bad_svh, dec, .{ .rows = .{ .exact = false } }, .{ .freqs = tp4_freqs, .pos = pos1, .hd = kv_dim, .rd = @intCast(rd) }));
     var bad_tr = tp4_p;
     bad_tr.trellis = try sc.astype(tp4_tr, .float16);
-    try testing.expectError(error.BadExl3Shape, exl3.linear.linearRope(s, qr1, bad_tr, dec, .{ .rows = .{ .exact = false } }, .{ .freqs = tp4_freqs, .pos = pos1, .hd = kv_dim, .rd = @intCast(rd) }));
+    try expectError(error.BadExl3Shape, exl3.linear.linearRope(s, qr1, bad_tr, dec, .{ .rows = .{ .exact = false } }, .{ .freqs = tp4_freqs, .pos = pos1, .hd = kv_dim, .rd = @intCast(rd) }));
 }
 
 test "dsv41 column-sliced linearRope matches linearWith+ropeTail bit-for-bit on Cooler (folded and split-K)" {
@@ -3824,7 +3825,7 @@ test "dsv41 initEngram: mid-loop failure unwinds without double-free or uninitia
     defer m.deinit();
 
     var lc = m.loadCtx();
-    try testing.expectError(error.MissingWeight, initEngram(&lc, &w, dir));
+    try expectError(error.MissingWeight, initEngram(&lc, &w, dir));
     try testing.expectEqual(@as(usize, 0), m.engrams.len);
     try testing.expect(m.engram_pool == null);
     try testing.expectEqual(@as(usize, 0), m.token_map.len);
@@ -3906,7 +3907,7 @@ test "dsv41 initDspark: head layout mismatch unwinds without double-freeing bank
     defer m.deinit();
 
     var lc = m.loadCtx();
-    try testing.expectError(error.Dsv41WeightLayout, initDspark(&lc, &w));
+    try expectError(error.Dsv41WeightLayout, initDspark(&lc, &w));
     try testing.expect(m.dspark == null);
 }
 
@@ -4553,7 +4554,7 @@ test "dsv41 sharedApply frees trailing output handles when Scope.keep hits OOM" 
     var sc = Scope.plain(fail.allocator(), es);
     defer sc.deinit();
     var outs: [2]A = undefined;
-    try testing.expectError(error.OutOfMemory, w_mod.sharedApply(&sc, sh, dec, x, &outs));
+    try expectError(error.OutOfMemory, w_mod.sharedApply(&sc, sh, dec, x, &outs));
     try mlx.engine.sync();
     const used_after = mlx.engine.poolTotal() - mlx.engine.poolFree();
     try testing.expectEqual(used_before, used_after);
@@ -4604,7 +4605,7 @@ test "dsv41 warmKernelsFor unwinds ownBegin on error and joined forward ignores 
         m.gpa = testing.allocator;
         m.deinit();
     }
-    try testing.expectError(error.OutOfMemory, dsv41_warm.warmKernelsFor(m, .all));
+    try expectError(error.OutOfMemory, dsv41_warm.warmKernelsFor(m, .all));
     try testing.expectEqual(@as(u32, 0), m.own_depth);
     try testing.expectEqual(cpu_s.ctx, m.s.ctx);
 
@@ -4798,13 +4799,13 @@ test "dsv41 weights: loadLin, loadHc, loadBank, loadLayer, and initDspark reject
         defer w.deinit();
         try putZeros(&w, "p.weight", &.{ 32, 32 }, .uint8, s);
         try putZeros(&w, "p.scale", &.{1}, .uint8, s);
-        try testing.expectError(error.Dsv41WeightLayout, w_mod.loadLin(&lc, &w, "p", .bfloat16));
+        try expectError(error.Dsv41WeightLayout, w_mod.loadLin(&lc, &w, "p", .bfloat16));
     }
     {
         var w = model_weights.Weights.init(testing.allocator);
         defer w.deinit();
         try putZeros(&w, "p.weight", &.{32}, .bfloat16, s);
-        try testing.expectError(error.Dsv41WeightLayout, w_mod.loadLin(&lc, &w, "p", .bfloat16));
+        try expectError(error.Dsv41WeightLayout, w_mod.loadLin(&lc, &w, "p", .bfloat16));
     }
 
     // 2. loadHc: rank-1 fn_w, rank-2 scale, rank-2 base all return Dsv41WeightLayout.
@@ -4814,7 +4815,7 @@ test "dsv41 weights: loadLin, loadHc, loadBank, loadLayer, and initDspark reject
         try putZeros(&w, "layers.0.hc_attn_fn", &.{24}, .float32, s);
         try putZeros(&w, "layers.0.hc_attn_scale", &.{3}, .float32, s);
         try putZeros(&w, "layers.0.hc_attn_base", &.{24}, .float32, s);
-        try testing.expectError(error.Dsv41WeightLayout, w_mod.loadHc(&lc, &w, "layers", 0, "attn"));
+        try expectError(error.Dsv41WeightLayout, w_mod.loadHc(&lc, &w, "layers", 0, "attn"));
     }
     {
         var w = model_weights.Weights.init(testing.allocator);
@@ -4822,7 +4823,7 @@ test "dsv41 weights: loadLin, loadHc, loadBank, loadLayer, and initDspark reject
         try putZeros(&w, "layers.0.hc_attn_fn", &.{ 24, 128 }, .float32, s);
         try putZeros(&w, "layers.0.hc_attn_scale", &.{ 1, 3 }, .float32, s);
         try putZeros(&w, "layers.0.hc_attn_base", &.{24}, .float32, s);
-        try testing.expectError(error.Dsv41WeightLayout, w_mod.loadHc(&lc, &w, "layers", 0, "attn"));
+        try expectError(error.Dsv41WeightLayout, w_mod.loadHc(&lc, &w, "layers", 0, "attn"));
     }
     {
         var w = model_weights.Weights.init(testing.allocator);
@@ -4830,7 +4831,7 @@ test "dsv41 weights: loadLin, loadHc, loadBank, loadLayer, and initDspark reject
         try putZeros(&w, "layers.0.hc_attn_fn", &.{ 24, 128 }, .float32, s);
         try putZeros(&w, "layers.0.hc_attn_scale", &.{3}, .float32, s);
         try putZeros(&w, "layers.0.hc_attn_base", &.{ 1, 24 }, .float32, s);
-        try testing.expectError(error.Dsv41WeightLayout, w_mod.loadHc(&lc, &w, "layers", 0, "attn"));
+        try expectError(error.Dsv41WeightLayout, w_mod.loadHc(&lc, &w, "layers", 0, "attn"));
     }
 
     // 3. loadBank: rank-1 expert weight or rank-1 expert scale returns Dsv41WeightLayout.
@@ -4839,14 +4840,14 @@ test "dsv41 weights: loadLin, loadHc, loadBank, loadLayer, and initDspark reject
         defer w.deinit();
         try putZeros(&w, "layers.0.ffn.experts.0.w1.weight", &.{32}, .int8, s);
         try putZeros(&w, "layers.0.ffn.experts.0.w1.scale", &.{ 32, 1 }, .uint8, s);
-        try testing.expectError(error.Dsv41WeightLayout, w_mod.loadBank(&lc, &w, "layers", 0, "w1", 1, 32, 32));
+        try expectError(error.Dsv41WeightLayout, w_mod.loadBank(&lc, &w, "layers", 0, "w1", 1, 32, 32));
     }
     {
         var w = model_weights.Weights.init(testing.allocator);
         defer w.deinit();
         try putZeros(&w, "layers.0.ffn.experts.0.w1.weight", &.{ 32, 16 }, .int8, s);
         try putZeros(&w, "layers.0.ffn.experts.0.w1.scale", &.{32}, .uint8, s);
-        try testing.expectError(error.Dsv41WeightLayout, w_mod.loadBank(&lc, &w, "layers", 0, "w1", 1, 32, 32));
+        try expectError(error.Dsv41WeightLayout, w_mod.loadBank(&lc, &w, "layers", 0, "w1", 1, 32, 32));
     }
 
     // 4. loadLayer: rank-1 dense wo_a.weight and rank-1 ffn.gate.weight return Dsv41WeightLayout before dim() / ownReshape.
@@ -4854,14 +4855,14 @@ test "dsv41 weights: loadLin, loadHc, loadBank, loadLayer, and initDspark reject
         var w = model_weights.Weights.init(testing.allocator);
         defer w.deinit();
         try putZeros(&w, "layers.0.attn.wo_a.weight", &.{32}, .bfloat16, s);
-        try testing.expectError(error.Dsv41WeightLayout, w_mod.loadLayer(&lc, &w, "layers", 0, 0));
+        try expectError(error.Dsv41WeightLayout, w_mod.loadLayer(&lc, &w, "layers", 0, 0));
     }
     {
         var w = model_weights.Weights.init(testing.allocator);
         defer w.deinit();
         try putZeros(&w, "layers.0.attn.wo_a.weight", &.{ 32, 32 }, .bfloat16, s);
         try putZeros(&w, "layers.0.ffn.gate.weight", &.{32}, .bfloat16, s);
-        try testing.expectError(error.Dsv41WeightLayout, w_mod.loadLayer(&lc, &w, "layers", 0, 0));
+        try expectError(error.Dsv41WeightLayout, w_mod.loadLayer(&lc, &w, "layers", 0, 0));
     }
 
     // 4b. loadEmbed and dsv41_model.init: rank-1 dense embed.weight and rank-1 dense head.weight return Dsv41WeightLayout.
@@ -4869,7 +4870,7 @@ test "dsv41 weights: loadLin, loadHc, loadBank, loadLayer, and initDspark reject
         var w = model_weights.Weights.init(testing.allocator);
         defer w.deinit();
         try putZeros(&w, "embed.weight", &.{32}, .bfloat16, s);
-        try testing.expectError(error.Dsv41WeightLayout, w_mod.loadEmbed(&lc, &w));
+        try expectError(error.Dsv41WeightLayout, w_mod.loadEmbed(&lc, &w));
     }
     {
         var w = model_weights.Weights.init(testing.allocator);
@@ -4888,7 +4889,7 @@ test "dsv41 weights: loadLin, loadHc, loadBank, loadLayer, and initDspark reject
             .o_lora = 32,
             .moe_inter = 32,
         };
-        try testing.expectError(error.Dsv41WeightLayout, init(testing.allocator, init_cfg, &w, "", s, .{ .experts = false, .dspark = false, .on_engine = false }));
+        try expectError(error.Dsv41WeightLayout, init(testing.allocator, init_cfg, &w, "", s, .{ .experts = false, .dspark = false, .on_engine = false }));
     }
 
     // 5. initDspark: rank-1 confidence_head.proj.weight / markov_head.embed.weight return Dsv41WeightLayout.
@@ -4928,7 +4929,7 @@ test "dsv41 weights: loadLin, loadHc, loadBank, loadLayer, and initDspark reject
             try putZeros(&w, "mtp.0.markov_head.embed.weight", &.{ 4, 16 }, .bfloat16, s);
         }
         try putZeros(&w, "mtp.0.markov_head.head.weight", &.{ 4, 16 }, .bfloat16, s);
-        try testing.expectError(error.Dsv41WeightLayout, initDspark(&lc, &w));
+        try expectError(error.Dsv41WeightLayout, initDspark(&lc, &w));
     }
 }
 

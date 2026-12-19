@@ -12,6 +12,7 @@ const vision_mod = @import("mistral5_vision.zig");
 const load_mod = @import("mistral5_load.zig");
 const stream_mod = @import("mistral5_stream.zig");
 const offload = @import("mistral5_offload.zig");
+const expectError = @import("../test_expect.zig").expectError;
 const Arr = api.Arr;
 const Allocator = std.mem.Allocator;
 const Mode = enum { last, all, hidden, greedy };
@@ -813,19 +814,19 @@ test "mistral5 multi-row head logits equal each row's own launch and the FP32 su
 test "mistral5 refuses invalid verify widths and context overflow before allocation" {
     var r: Request = .{ .limit = 4, .mtp_enabled = true };
     defer r.deinit();
-    try std.testing.expectError(error.SpecDecodeUnsupported, r.beginVerify(&.{}));
-    try std.testing.expectError(error.SpecDecodeUnsupported, r.beginVerify(&@as([verify_max + 1]u32, @splat(0))));
-    try std.testing.expectError(error.Mistral5ContextExceeded, r.reserve(5));
+    try expectError(error.SpecDecodeUnsupported, r.beginVerify(&.{}));
+    try expectError(error.SpecDecodeUnsupported, r.beginVerify(&@as([verify_max + 1]u32, @splat(0))));
+    try expectError(error.Mistral5ContextExceeded, r.reserve(5));
     r.limit = 1;
-    try std.testing.expectError(error.Mistral5ContextExceeded, r.beginVerify(&.{ 1, 2 }));
+    try expectError(error.Mistral5ContextExceeded, r.beginVerify(&.{ 1, 2 }));
     try std.testing.expectEqual(0, r.residentBytes());
 }
 
 test "mistral5 verify keeps the seed and exactly the accepted drafts" {
     for (1..verify_max + 1) |n| {
         var v: Verify = .{ .mark_pos = 17, .hidden = api.none, .n = n };
-        try std.testing.expectError(error.SpecDecodeUnsupported, v.commitPos(n));
-        try std.testing.expectError(error.SpecDecodeUnsupported, v.commitPos(std.math.maxInt(usize)));
+        try expectError(error.SpecDecodeUnsupported, v.commitPos(n));
+        try expectError(error.SpecDecodeUnsupported, v.commitPos(std.math.maxInt(usize)));
         for (0..n) |accepted| {
             try std.testing.expectEqual(18 + accepted, try v.commitPos(accepted));
         }

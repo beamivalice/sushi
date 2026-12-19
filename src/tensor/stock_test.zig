@@ -10,6 +10,7 @@ const matmul = @import("matmul.zig");
 const registry = @import("pipeline_registry.zig");
 const manifest = @import("../pipeline_manifest.zig");
 const device = @import("sushi_device");
+const expectError = @import("../test_expect.zig").expectError;
 
 const Tensor = core.Tensor;
 const Dtype = core.Dtype;
@@ -423,7 +424,7 @@ test "stock metallib: every kernel src/tensor can construct across all GPU class
         "affine_qmm_t_nax_bfloat16_t_gs_64_b_4_bm64_bn64_bk64_wm2_wn2_alN_true_batch_0",
         "affine_gather_qmm_rhs_nax_nt_bfloat16_t_gs_64_b_4_bm_64_bn_64_bk_64_wm_2_wn_2",
     }) |absent| try testing.expect(!have.contains(absent));
-    try testing.expectError(error.MetalCompile, dev.pipelineOf(l, "no_such_sushi_kernel"));
+    try expectError(error.MetalCompile, dev.pipelineOf(l, "no_such_sushi_kernel"));
 
     // An unregistered custom kernel launched on the engine is refused by name, never source-compiled.
     const kernel_mod = @import("kernel.zig");
@@ -435,7 +436,7 @@ test "stock metallib: every kernel src/tensor can construct across all GPU class
     cfg.grid = .{ 4, 1, 1 };
     cfg.group = .{ 4, 1, 1 };
     var out: [1]*Tensor = undefined;
-    try testing.expectError(error.MetalCompile, kernel_mod.launch(bogus, &.{x}, &cfg, &out));
+    try expectError(error.MetalCompile, kernel_mod.launch(bogus, &.{x}, &cfg, &out));
     try testing.expect(std.mem.indexOf(u8, metal.lastError(), "no_such_sushi_custom_kernel") != null);
 }
 
@@ -5218,7 +5219,7 @@ test "stock installPreloadedInto does not release borrowed stock pipeline or bum
             while (it.next()) |k| failing.allocator().free(k.*);
             map.deinit(failing.allocator());
         }
-        try testing.expectError(error.OutOfMemory, stock.test_hooks.installPreloadedIntoForTest(&map, failing.allocator(), "preloaded_oom_test", sentinel_p));
+        try expectError(error.OutOfMemory, stock.test_hooks.installPreloadedIntoForTest(&map, failing.allocator(), "preloaded_oom_test", sentinel_p));
         try testing.expectEqual(@as(usize, 0), map.count());
         try testing.expectEqual(preloaded_before, core.pipelines_preloaded);
     }
@@ -6784,8 +6785,8 @@ test "stock loop_ops Into: entryUpMixInto, entryApplyInto, loopCdHiddenInto, loo
         // 6. Validation errors: too-small destination or mismatched dtype.
         const tiny_dst = try loopMakeTensor(s, anc_h[0..d], &.{ 1, d }, dt);
         defer _ = mlx.mlx_array_free(tiny_dst);
-        try testing.expectError(error.TensorShape, loop_ops.loopCdHiddenInto(s, tiny_dst, prv_t, anc_t, 0.15, 0xFFFF_FFFF));
-        try testing.expectError(error.TensorShape, loop_ops.entryApplyInto(s, tiny_dst, anc_t, prv_t, .{ .gs = gs_t, .gm = gm_t, .a_t = a_t, .b = b_t }));
+        try expectError(error.TensorShape, loop_ops.loopCdHiddenInto(s, tiny_dst, prv_t, anc_t, 0.15, 0xFFFF_FFFF));
+        try expectError(error.TensorShape, loop_ops.entryApplyInto(s, tiny_dst, anc_t, prv_t, .{ .gs = gs_t, .gm = gm_t, .a_t = a_t, .b = b_t }));
     }
 
     // Zero late Metal pipeline compilations across all Into variants!
@@ -7490,9 +7491,9 @@ test "stock loop_ops warmLoopPipelines: zero late pipelines after seal, mlx_at_r
     defer _ = mlx.mlx_array_free(t4x4);
     const t2x8_f32 = try loopMakeTensor(s, &buf16, &.{ 2, 8 }, .float32);
     defer _ = mlx.mlx_array_free(t2x8_f32);
-    try testing.expectError(error.TensorShape, loop_ops.loopCdHidden(s, t2x8, t4x4, 0.5, 0xFFFF_FFFF));
-    try testing.expectError(error.TensorDtype, loop_ops.loopCdHidden(s, t2x8, t2x8_f32, 0.5, 0xFFFF_FFFF));
-    try testing.expectError(error.TensorShape, loop_ops.loraAdd(s, t2x8, t4x4, .{ .a_t = t2x8_f32, .b = t2x8_f32 }));
+    try expectError(error.TensorShape, loop_ops.loopCdHidden(s, t2x8, t4x4, 0.5, 0xFFFF_FFFF));
+    try expectError(error.TensorDtype, loop_ops.loopCdHidden(s, t2x8, t2x8_f32, 0.5, 0xFFFF_FFFF));
+    try expectError(error.TensorShape, loop_ops.loraAdd(s, t2x8, t4x4, .{ .a_t = t2x8_f32, .b = t2x8_f32 }));
 
     var z_rank_a = mlx.mlx_array_new();
     try mlx.check(mlx.mlx_zeros(&z_rank_a, &[_]c_int{ 0, 8 }, 2, .float32, s));
@@ -7500,7 +7501,7 @@ test "stock loop_ops warmLoopPipelines: zero late pipelines after seal, mlx_at_r
     var z_rank_b = mlx.mlx_array_new();
     try mlx.check(mlx.mlx_zeros(&z_rank_b, &[_]c_int{ 0, 8 }, 2, .float32, s));
     defer _ = mlx.mlx_array_free(z_rank_b);
-    try testing.expectError(error.TensorShape, loop_ops.loraAdd(s, t2x8, t2x8, .{ .a_t = z_rank_a, .b = z_rank_b, .scale = 0.0, .zero = true }));
+    try expectError(error.TensorShape, loop_ops.loraAdd(s, t2x8, t2x8, .{ .a_t = z_rank_a, .b = z_rank_b, .scale = 0.0, .zero = true }));
     var z_in = mlx.mlx_array_new();
     try mlx.check(mlx.mlx_zeros(&z_in, &[_]c_int{ 2, 0 }, 2, .bfloat16, s));
     defer _ = mlx.mlx_array_free(z_in);
@@ -7510,14 +7511,14 @@ test "stock loop_ops warmLoopPipelines: zero late pipelines after seal, mlx_at_r
     var z_b2 = mlx.mlx_array_new();
     try mlx.check(mlx.mlx_zeros(&z_b2, &[_]c_int{ 4, 8 }, 2, .float32, s));
     defer _ = mlx.mlx_array_free(z_b2);
-    try testing.expectError(error.TensorShape, loop_ops.loraAdd(s, t2x8, z_in, .{ .a_t = z_a2, .b = z_b2, .scale = 0.0, .zero = true }));
-    try testing.expectError(error.TensorShape, loop_ops.loraAddRowMajor(s, t2x8, t2x8, .{ .a_t = t2x8_f32, .b = t2x8_f32 }));
-    try testing.expectError(error.TensorShape, loop_ops.loraUpPairSwiglu(s, t2x8, t4x4, t2x8_f32, t2x8_f32, t2x8_f32, t2x8_f32, 1.0, 1.0, .sushi, .sushi, 7.0, .bfloat16));
-    try testing.expectError(error.TensorShape, loop_ops.loraUpAddRmsNorm(s, t2x8, t2x8_f32, t2x8_f32, 1.0, .sushi, t2x8, 1e-6, .bfloat16));
+    try expectError(error.TensorShape, loop_ops.loraAdd(s, t2x8, z_in, .{ .a_t = z_a2, .b = z_b2, .scale = 0.0, .zero = true }));
+    try expectError(error.TensorShape, loop_ops.loraAddRowMajor(s, t2x8, t2x8, .{ .a_t = t2x8_f32, .b = t2x8_f32 }));
+    try expectError(error.TensorShape, loop_ops.loraUpPairSwiglu(s, t2x8, t4x4, t2x8_f32, t2x8_f32, t2x8_f32, t2x8_f32, 1.0, 1.0, .sushi, .sushi, 7.0, .bfloat16));
+    try expectError(error.TensorShape, loop_ops.loraUpAddRmsNorm(s, t2x8, t2x8_f32, t2x8_f32, 1.0, .sushi, t2x8, 1e-6, .bfloat16));
     var t1x8 = mlx.mlx_array_new();
     try mlx.check(mlx.mlx_zeros(&t1x8, &[_]c_int{8}, 1, .bfloat16, s));
     defer _ = mlx.mlx_array_free(t1x8);
-    try testing.expectError(error.TensorShape, loop_ops.loraUpAddRmsNorm(s, t2x8, t2x8_f32, t2x8_f32, 1.0, .sushi, t1x8, 1e-6, .bfloat16));
+    try expectError(error.TensorShape, loop_ops.loraUpAddRmsNorm(s, t2x8, t2x8_f32, t2x8_f32, 1.0, .sushi, t1x8, 1e-6, .bfloat16));
     var bad_ex_x = mlx.mlx_array_new();
     try mlx.check(mlx.mlx_zeros(&bad_ex_x, &[_]c_int{ 2, 9, 8 }, 3, .bfloat16, s));
     defer _ = mlx.mlx_array_free(bad_ex_x);
@@ -7527,7 +7528,7 @@ test "stock loop_ops warmLoopPipelines: zero late pipelines after seal, mlx_at_r
     var bad_comb = mlx.mlx_array_new();
     try mlx.check(mlx.mlx_zeros(&bad_comb, &[_]c_int{ 2, 9, 9 }, 3, .float32, s));
     defer _ = mlx.mlx_array_free(bad_comb);
-    try testing.expectError(error.TensorShape, loop_ops.loraAddExpand(s, t2x8, t2x8, .{ .a_t = t2x8_f32, .b = t2x8_f32 }, .{ .x = bad_ex_x, .post = bad_post, .comb = bad_comb }));
+    try expectError(error.TensorShape, loop_ops.loraAddExpand(s, t2x8, t2x8, .{ .a_t = t2x8_f32, .b = t2x8_f32 }, .{ .x = bad_ex_x, .post = bad_post, .comb = bad_comb }));
 }
 
 fn loopRefClampedSwiglu(s: @import("../mlx.zig").mlx_stream, gate: @import("../mlx.zig").mlx_array, up: @import("../mlx.zig").mlx_array, limit: f32, out_dt: @import("../mlx.zig").mlx_dtype) !@import("../mlx.zig").mlx_array {
@@ -8659,14 +8660,14 @@ test "stock loop_ops loraUpAddRope: bit-exact parity across L=1..32, R=16..140, 
         break :blk_pos2 try mlx.newData(&pv, &.{2}, .int32);
     };
     defer _ = mlx.mlx_array_free(pos2);
-    try testing.expectError(error.TensorShape, loop_ops.loraUpAddRope(s, t2x16, m2x4, w4x16, 1.0, .sushi, fr4, pos2, 16, 8, .bfloat16)); // wsh[0]=2 != msh[1]=4
+    try expectError(error.TensorShape, loop_ops.loraUpAddRope(s, t2x16, m2x4, w4x16, 1.0, .sushi, fr4, pos2, 16, 8, .bfloat16)); // wsh[0]=2 != msh[1]=4
     const m2x2 = try loopMakeTensor(s, buf_sm[0..4], &.{ 2, 2 }, .float32);
     defer _ = mlx.mlx_array_free(m2x2);
-    try testing.expectError(error.TensorShape, loop_ops.loraUpAddRope(s, t2x16, m2x2, w4x16, 1.0, .sushi, fr4, pos2, 16, 0, .bfloat16)); // rd == 0
-    try testing.expectError(error.TensorShape, loop_ops.loraUpAddRope(s, t2x16, m2x2, w4x16, 1.0, .sushi, fr4, pos2, 16, 7, .bfloat16)); // rd odd
-    try testing.expectError(error.TensorShape, loop_ops.loraUpAddRope(s, t2x16, m2x2, w4x16, 1.0, .sushi, fr4, pos2, 14, 8, .bfloat16)); // N % hd != 0
-    try testing.expectError(error.TensorShape, loop_ops.loraUpAddRope(s, t2x16, m2x2, w4x16, 1.0, .sushi, fr4, pos2, 8, 16, .bfloat16)); // rd > hd
-    try testing.expectError(error.TensorDtype, loop_ops.loraUpAddRope(s, t2x16, m2x2, w4x16, 1.0, .sushi, fr4, m2x2, 16, 8, .bfloat16)); // pos not int32
+    try expectError(error.TensorShape, loop_ops.loraUpAddRope(s, t2x16, m2x2, w4x16, 1.0, .sushi, fr4, pos2, 16, 0, .bfloat16)); // rd == 0
+    try expectError(error.TensorShape, loop_ops.loraUpAddRope(s, t2x16, m2x2, w4x16, 1.0, .sushi, fr4, pos2, 16, 7, .bfloat16)); // rd odd
+    try expectError(error.TensorShape, loop_ops.loraUpAddRope(s, t2x16, m2x2, w4x16, 1.0, .sushi, fr4, pos2, 14, 8, .bfloat16)); // N % hd != 0
+    try expectError(error.TensorShape, loop_ops.loraUpAddRope(s, t2x16, m2x2, w4x16, 1.0, .sushi, fr4, pos2, 8, 16, .bfloat16)); // rd > hd
+    try expectError(error.TensorDtype, loop_ops.loraUpAddRope(s, t2x16, m2x2, w4x16, 1.0, .sushi, fr4, m2x2, 16, 8, .bfloat16)); // pos not int32
 
     // 6. Cooler pool fault sweep (`core.fault`): every allocation fault inside loraUpAddRope unwinds with 0 leaks.
     const asks_before = core.fault.count();

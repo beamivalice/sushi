@@ -2,6 +2,16 @@
 //! permuting router rows. The alive census is required again on JSON import
 //! because exls-rate-plan-1 stores rates only.
 const std = @import("std");
+fn expectError(expected: anyerror, actual: anytype) !void {
+    if (actual) |_| {
+        const Payload = @typeInfo(@TypeOf(actual)).error_union.payload;
+        std.debug.print("expected error.{s}, found a {s}\n", .{ @errorName(expected), @typeName(Payload) });
+        return error.TestExpectedError;
+    } else |err| if (err != expected) {
+        std.debug.print("expected error.{s}, found error.{s}\n", .{ @errorName(expected), @errorName(err) });
+        return error.TestUnexpectedError;
+    }
+}
 const Allocator = std.mem.Allocator;
 const schema = "exls-rate-plan-1";
 
@@ -427,9 +437,9 @@ test "M5 PAIR1 aligned pruning, Fisher order, budget refusal and Bento round tri
     var copy = try parse(a, .nano24, json, &.{7}, &inputs, 10, .{});
     defer copy.deinit(a);
     try std.testing.expectEqualSlices(Entry, plan.entries, copy.entries);
-    try std.testing.expectError(error.OverBudget, allocate(a, .nano24, &inputs, 10, .{ .trunk = 35_000_000_000 }));
+    try expectError(error.OverBudget, allocate(a, .nano24, &inputs, 10, .{ .trunk = 35_000_000_000 }));
     inputs[1].fisher = std.math.nan(f32);
-    try std.testing.expectError(error.InvalidExpert, allocate(a, .nano24, &inputs, 10, .{}));
+    try expectError(error.InvalidExpert, allocate(a, .nano24, &inputs, 10, .{}));
 }
 
 test "M5 PAIR1 Flash rate applies to live neurons, not padded zeros" {
@@ -441,7 +451,7 @@ test "M5 PAIR1 Flash rate applies to live neurons, not padded zeros" {
         \\ "gate_up":[1.75,1.75,1.75,2,2,2,2,2,2,2.5],
         \\ "down":[1.75,1.75,1.75,2,2,2,2,2,2,2.5]}}}
     ;
-    try std.testing.expectError(error.OverBudget, parse(a, .flash20, json, &.{4}, &census, 10, .{}));
+    try expectError(error.OverBudget, parse(a, .flash20, json, &.{4}, &census, 10, .{}));
     const plan = try allocate(a, .flash20, &census, 10, .{});
     defer plan.deinit(a);
     var live: u64 = 0;
@@ -452,10 +462,10 @@ test "M5 PAIR1 Flash rate applies to live neurons, not padded zeros" {
 test "M5 PAIR1 import rejects floor dumping and off-recipe means" {
     const a = std.testing.allocator;
     const census: [2]Expert = @splat(.{ .alive = 128, .fisher = 1 });
-    try std.testing.expectError(error.FloorCap, parse(a, .nano35,
+    try expectError(error.FloorCap, parse(a, .nano35,
         \\{"format":"exls-rate-plan-1","layers":{"0":{"gate_up":[3,4],"down":[3,4]}}}
     , &.{0}, &census, 2, .{}));
-    try std.testing.expectError(error.RatePlanInvalid, parse(a, .nano35,
+    try expectError(error.RatePlanInvalid, parse(a, .nano35,
         \\{"format":"exls-rate-plan-1","layers":{"0":{"gate_up":[3.5,3.5],"down":[3,4]}}}
     , &.{0}, &census, 2, .{}));
 }
@@ -569,7 +579,7 @@ test "M5 PAIR1 Flash 2.4 reserves scrubbed layers before Fisher upgrades" {
     }
     try t.expectEqual(bytes, p.bytes);
     try t.expect(bytes <= cfg.cap and spent <= live * 384 / 10);
-    try t.expectError(error.OverBudget, allocateConfig(t.allocator, cfg, inputs[0..512], 512, .{}));
+    try expectError(error.OverBudget, allocateConfig(t.allocator, cfg, inputs[0..512], 512, .{}));
 }
 
 test "M5 PAIR1 Flash scrub floor uses live counts before padding and survives a tight cap" {
@@ -589,7 +599,7 @@ test "M5 PAIR1 Flash scrub floor uses live counts before padding and survives a 
     try t.expectEqual(32, p.entries[2].mean());
     try t.expectEqual(cfg.cap, p.bytes);
     cfg.cap -= 24 * 128 * 4 + 1;
-    try t.expectError(error.OverBudget, allocateConfig(t.allocator, cfg, &inputs, 2, .{}));
+    try expectError(error.OverBudget, allocateConfig(t.allocator, cfg, &inputs, 2, .{}));
 }
 
 test "M5 PAIR1 Nano keeps legacy splits with no scrubbed layers" {

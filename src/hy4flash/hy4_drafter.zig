@@ -10,6 +10,7 @@ const hy4_dfly = @import("hy4_dfly.zig");
 const hy4_drafter_head = @import("hy4_drafter_head.zig");
 const hy4_plan = @import("hy4_plan.zig");
 const hy4_forward = @import("hy4_forward.zig");
+const expectError = @import("../test_expect.zig").expectError;
 const Trunk = trunk_mod.Trunk;
 const ForwardCtx = trunk_mod.ForwardCtx;
 
@@ -124,7 +125,7 @@ test "hy4 drafter: finish keeps r.verify intact on rollback failure so abort dro
     var ctx = ForwardCtx{ .cache = &kv, .moe_seq_offset = &off, .ssm_entries = null, .capture_hidden = null, .vision_embeddings = null };
     ctx.arch_ctx.hy4flash.request = &req;
 
-    try testing.expectError(error.Hy4PointMismatch, finishGroupVerify(&xfm, &ctx, 0));
+    try expectError(error.Hy4PointMismatch, finishGroupVerify(&xfm, &ctx, 0));
     // r.verify must still be open so caller errdefer -> Hooks.abort / dropVerifyReq resets the request!
     try testing.expect(req.verify != null);
     try testing.expectEqual(@as(usize, 4), req.pos);
@@ -250,7 +251,7 @@ test "cooler_kit: finish updates ctx.cache.step before afterFinishVerify error a
     ctx.arch_ctx.hy4flash.request = &req;
 
     // `accepted = 1` -> keep == v.n == 2 (no rollback), clears r.verify, updates ctx.cache.step = r.pos, then fails in afterFinishVerify.
-    try testing.expectError(error.OutOfMemory, FailingKit.Hooks.finish(&xfm, &ctx, 1));
+    try expectError(error.OutOfMemory, FailingKit.Hooks.finish(&xfm, &ctx, 1));
     try testing.expect(req.verify == null);
     try testing.expect(!req.marked);
     try testing.expectEqual(@as(usize, 4), req.pos);

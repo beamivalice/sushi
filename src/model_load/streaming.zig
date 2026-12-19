@@ -30,6 +30,7 @@ const admission = @import("../arch/config.zig");
 const load_clock = @import("../load_clock.zig");
 const log = @import("../log.zig");
 const mlx = @import("../mlx.zig");
+const expectError = @import("../test_expect.zig").expectError;
 
 const ModelConfig = model_mod.ModelConfig;
 const CheckpointCatalog = catalog_mod.CheckpointCatalog;
@@ -1029,7 +1030,7 @@ test "resolveBudgetChecked and resolveStreamingBudgetPlan: shared conflict, KLD 
         cfg.overrides.budget_settings_conflict = true;
         var rbuf: [640]u8 = undefined;
         var rlen: usize = 0;
-        try testing.expectError(error.ConflictingBudgetSettings, streaming_budget_mod.resolveBudgetChecked(&cfg, 0, 0, &rbuf, &rlen));
+        try expectError(error.ConflictingBudgetSettings, streaming_budget_mod.resolveBudgetChecked(&cfg, 0, 0, &rbuf, &rlen));
         try testing.expectEqualStrings(streaming_budget_mod.budget_settings_conflict_msg, rbuf[0..rlen]);
     }
 
@@ -1097,7 +1098,7 @@ test "resolveBudgetChecked and resolveStreamingBudgetPlan: shared conflict, KLD 
         const checked = try streaming_budget_mod.resolveBudgetChecked(&cfg, 160, 0, null, null);
         try testing.expect(checked.streamed);
         var settle: bills_machine.SettleBudget = .{};
-        try testing.expectError(error.ExpertStreamingMtpUnsupported, resolveStreamingBudgetPlan(io, a, .{
+        try expectError(error.ExpertStreamingMtpUnsupported, resolveStreamingBudgetPlan(io, a, .{
             .profile = .kld,
             .model_dir = root,
             .config = &cfg,

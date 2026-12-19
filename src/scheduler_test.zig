@@ -266,7 +266,7 @@ test "a spec cache handed to Generator init is out of the caller's errdefer reac
     };
     var frees: u32 = 0;
     var held: ?Owned = .{ .frees = &frees };
-    try testing.expectError(error.Cancelled, Run.run(&held));
+    try expectError(error.Cancelled, Run.run(&held));
     try testing.expectEqual(@as(u32, 1), frees);
 }
 
@@ -1585,8 +1585,8 @@ test "a shutdown refuses a submit that comes after its first step, and the one w
     sch.beginShutdown();
     sch.complete(held);
     waiter.join();
-    try testing.expectError(error.Shutdown, waited);
-    try testing.expectError(error.Shutdown, sch.submit(params));
+    try expectError(error.Shutdown, waited);
+    try expectError(error.Shutdown, sch.submit(params));
     var batch: [16]*Slot = undefined;
     const take = takeTeardownLocked(&sch, &batch);
     for (batch[0..take.cleanup_n]) |s| s.deinit();
@@ -1615,7 +1615,7 @@ test "a shutdown asked and not yet begun admits no waiting request, takes no new
         try testing.expectEqual(@as(usize, 0), admitPendingLocked(&sch));
         try testing.expect(!hasWorkPendingLocked(&sch));
     }
-    try testing.expectError(error.Shutdown, sch.submit(params));
+    try expectError(error.Shutdown, sch.submit(params));
     sch.beginShutdown();
     try testing.expect(waiting.waitNext() == .err);
     sch.complete(waiting);
@@ -1795,16 +1795,16 @@ test "prefillPhases aborts immediately on cancel in encode, plan, and retried re
 
     // Cancelled in .encode must return error.Cancelled immediately without starting MediaEncode (which would fail VisionEncoderNotLoaded).
     sp.phase = .encode;
-    try testing.expectError(error.Cancelled, sp.phases(&host, &sv));
+    try expectError(error.Cancelled, sp.phases(&host, &sv));
     try testing.expect(sp.media == null);
 
     // Cancelled in .plan must return error.Cancelled immediately without touching model.handle or hot cache.
     sp.phase = .plan;
-    try testing.expectError(error.Cancelled, sp.phases(&host, &sv));
+    try expectError(error.Cancelled, sp.phases(&host, &sv));
 
     // Cancelled in .restore (e.g. after QSA-gap retry) must return error.Cancelled immediately.
     sp.phase = .restore;
-    try testing.expectError(error.Cancelled, sp.phases(&host, &sv));
+    try expectError(error.Cancelled, sp.phases(&host, &sv));
 }
 
 test "loopUnit advances work_epoch on pre-start cancel and preserves owed decode share on mid-prefill cancel" {
@@ -2439,7 +2439,7 @@ test "ensureLoaded: a load refused because every other resident model is pinned 
     sch.kv_quant = null;
     sch.ctx_size_flag = 0;
 
-    try testing.expectError(error.ResidentModelsCapReached, sch.ensureLoaded("b", null));
+    try expectError(error.ResidentModelsCapReached, sch.ensureLoaded("b", null));
     try testing.expectEqual(model_registry_mod.LoadState.unloaded, target.state);
     try testing.expectEqual(@as(u32, 0), target.refcount.load(.acquire));
     // The failed claim unlocked once: a second unlock would leave this free or release another thread's hold.
@@ -2448,7 +2448,7 @@ test "ensureLoaded: a load refused because every other resident model is pinned 
 
     // A model of no served arch is refused as that before the eviction gate plans for it.
     try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = "{\"model_type\":\"not_a_served_arch\"}" });
-    try testing.expectError(error.ArchitectureUnsupported, sch.ensureLoaded("b", null));
+    try expectError(error.ArchitectureUnsupported, sch.ensureLoaded("b", null));
     try testing.expectEqual(model_registry_mod.LoadState.ready, resident.state);
     try testing.expect(reg.mutex.tryLock());
     reg.mutex.unlock(io);
@@ -2486,11 +2486,11 @@ test "ensureLoadedFresh: a model whose load failed is tried again, not answered 
     sch.ctx_size_flag = 0;
 
     // An ordinary request keeps failing fast, and the failure stays on /v1/models.
-    try testing.expectError(error.InsufficientMemory, sch.ensureLoaded("b", null));
+    try expectError(error.InsufficientMemory, sch.ensureLoaded("b", null));
     try testing.expectEqual(model_registry_mod.LoadState.error_state, target.state);
     // An explicit load runs the whole attempt again: here it reaches the eviction gate and its own verdict, which
     // decides nothing about the model, so the stored failure stays as it was.
-    try testing.expectError(error.ResidentModelsCapReached, sch.ensureLoadedFresh("b", null));
+    try expectError(error.ResidentModelsCapReached, sch.ensureLoadedFresh("b", null));
     try testing.expectEqual(model_registry_mod.LoadState.error_state, target.state);
     try testing.expectEqualStrings("OutOfMemory", target.error_name.?);
     try testing.expectEqual(@as(u32, 0), target.refcount.load(.acquire));
@@ -2543,7 +2543,7 @@ test "an unload ended before the inference thread takes it leaves its model read
         var failing = std.testing.FailingAllocator.init(testing.allocator, .{ .fail_index = 0 });
         sch.allocator = if (asked) testing.allocator else failing.allocator();
         defer sch.allocator = testing.allocator;
-        try testing.expectError(if (asked) error.Shutdown else error.OutOfMemory, sch.unloadModel("m"));
+        try expectError(if (asked) error.Shutdown else error.OutOfMemory, sch.unloadModel("m"));
         try testing.expectEqual(model_registry_mod.LoadState.ready, e.state);
     }
 
@@ -2565,7 +2565,7 @@ test "an unload ended before the inference thread takes it leaves its model read
         }
         t.join();
         try testing.expect(answered);
-        try testing.expectError(error.Shutdown, call.got);
+        try expectError(error.Shutdown, call.got);
         try testing.expectEqual(state, e.state);
     }
 }
@@ -2627,7 +2627,7 @@ test "a cold load ended before the inference thread takes it returns its model a
         defer shutdown_flag.store(false, .release);
         Gate.mode = if (asked) .none else .fail_post;
         defer sch.allocator = testing.allocator;
-        try testing.expectError(if (asked) error.Shutdown else error.OutOfMemory, sch.ensureLoaded("b", null));
+        try expectError(if (asked) error.Shutdown else error.OutOfMemory, sch.ensureLoaded("b", null));
         try testing.expectEqual(model_registry_mod.LoadState.ready, victim.state);
         try testing.expectEqual(model_registry_mod.LoadState.unloaded, target.state);
         try testing.expectEqual(@as(u32, 0), target.refcount.load(.acquire));
@@ -2648,7 +2648,7 @@ test "a cold load ended before the inference thread takes it returns its model a
     }
     t.join();
     try testing.expect(answered);
-    try testing.expectError(error.Shutdown, call.got);
+    try expectError(error.Shutdown, call.got);
     target.state = .unloaded;
 }
 
@@ -2683,13 +2683,13 @@ test "ensureLoaded: a load whose files fail to read stores the failure only on a
     reg.load_gate = Meanwhile.gate;
     for ([_]model_registry_mod.LoadState{ .ready, .loading }) |state| {
         Meanwhile.to = state;
-        try testing.expectError(error.LoadFailed, sch.ensureLoaded("b", null));
+        try expectError(error.LoadFailed, sch.ensureLoaded("b", null));
         try testing.expectEqual(state, target.state);
         target.state = .unloaded;
     }
     // With nothing meanwhile the failure is stored.
     Meanwhile.to = null;
-    try testing.expectError(error.LoadFailed, sch.ensureLoaded("b", null));
+    try expectError(error.LoadFailed, sch.ensureLoaded("b", null));
     try testing.expectEqual(model_registry_mod.LoadState.error_state, target.state);
 }
 
@@ -2734,7 +2734,7 @@ test "ensureLoaded: a streamed pack with no ssd budget is gated at its RAM-tier 
     sch.primary_model_dir = "";
 
     // The plan the gate bills reaches the eviction verdict: the pinned resident model cannot go.
-    try testing.expectError(error.ResidentModelsCapReached, sch.ensureLoaded("b", null));
+    try expectError(error.ResidentModelsCapReached, sch.ensureLoaded("b", null));
     try testing.expectEqual(model_registry_mod.LoadState.unloaded, target.state);
     resident.refcount.store(0, .release);
 }
@@ -2900,7 +2900,7 @@ test "a setting saved after a cold load read its settings and before it claims t
         Preload.on_started_for_test = Save.afterSettings;
         defer Preload.on_started_for_test = null;
         var report: LoadReport = .{};
-        try testing.expectError(error.LoadFailed, sch.ensureLoaded("b", &report));
+        try expectError(error.LoadFailed, sch.ensureLoaded("b", &report));
         try testing.expect(save.before_claim);
         try testing.expectEqual(@as(?anyerror, if (row.tokenizer[0] == '{') error.FileNotFound else error.SyntaxError), report.failed);
         // The load ran on the settings read before the save: the next request loads again.
@@ -2956,7 +2956,7 @@ test "a queued cold load a shutdown ends with no memory left for its answer stil
     reg.mutex.unlock(io);
     try testing.expect(posted);
     try testing.expect(answered);
-    try testing.expectError(error.Shutdown, call.got);
+    try expectError(error.Shutdown, call.got);
     try testing.expectEqual(model_registry_mod.LoadState.unloaded, target_state);
     try testing.expectEqual(model_registry_mod.LoadState.ready, victim_state);
 }
@@ -2990,7 +2990,7 @@ test "an explicit load of a failed model refused at its claim keeps the stored f
     };
     Gate.r = reg;
     reg.load_gate = Gate.check;
-    try testing.expectError(error.PackDownloading, sch.ensureLoadedFresh("b", null));
+    try expectError(error.PackDownloading, sch.ensureLoadedFresh("b", null));
     try testing.expectEqual(model_registry_mod.LoadState.error_state, target.state);
     try testing.expectEqualStrings("Exl3ShardStampMismatch", target.error_name.?);
     try testing.expectEqual(@as(u32, 0), target.refcount.load(.acquire));
@@ -3016,7 +3016,7 @@ test "a cold load whose files read runs out of memory is not stored, as a load's
     sch.allocator = failing.allocator();
     const got = sch.ensureLoaded("b", null);
     sch.allocator = testing.allocator;
-    try testing.expectError(error.InsufficientMemory, got);
+    try expectError(error.InsufficientMemory, got);
     try testing.expectEqual(model_registry_mod.LoadState.unloaded, target.state);
 }
 
@@ -3062,7 +3062,7 @@ test "a files-read failure is not stored on a model another request loaded and u
     Churn.current = &churn;
     Preload.on_started_for_test = Churn.duringRead;
     defer Preload.on_started_for_test = null;
-    try testing.expectError(error.LoadFailed, sch.ensureLoaded("b", null));
+    try expectError(error.LoadFailed, sch.ensureLoaded("b", null));
     try testing.expect(churn.began);
     try testing.expectEqual(model_registry_mod.LoadState.unloaded, target.state);
 }
@@ -3235,7 +3235,7 @@ test "a request answered fast from a stored failure carries that failure's name 
     reg.mutex.unlock(testing.io);
     var sch = coldLoadTestScheduler(reg);
     var report: LoadReport = .{};
-    try testing.expectError(error.LoadFailed, sch.ensureLoaded("b", &report));
+    try expectError(error.LoadFailed, sch.ensureLoaded("b", &report));
     try testing.expectEqualStrings("FileNotFound", report.stored.get().?);
     try testing.expect(report.failed == null);
 }
@@ -3293,7 +3293,7 @@ test "beginShutdown fails a queued unload with error.Shutdown and restores the e
         std.debug.print("beginShutdown left queued unload waiting past 10000 ms\n", .{});
         return error.QueuedUnloadOutlivedShutdown;
     }
-    try testing.expectError(error.Shutdown, st.got);
+    try expectError(error.Shutdown, st.got);
     try testing.expectEqual(model_registry_mod.LoadState.ready, state_after);
 }
 
@@ -3344,7 +3344,7 @@ test "beginShutdown fails a queued prefix-cache clear with error.Shutdown" {
         std.debug.print("beginShutdown left queued prefix clear waiting past 10000 ms\n", .{});
         return error.QueuedClearOutlivedShutdown;
     }
-    try testing.expectError(error.Shutdown, st.got);
+    try expectError(error.Shutdown, st.got);
 }
 
 test "beginShutdown wakes orphanVision when the orphan queue is full" {
@@ -3886,7 +3886,7 @@ test "prefillUnitsLeft returns 1 in prefix_done and PrefillJob.step honors cance
     // If cancelled while yielded between last chunk and finish(), step() aborts with Cancelled
     // and salvages forwarded progress instead of running `finish()`.
     slot.cancelled.store(true, .release);
-    try testing.expectError(error.Cancelled, sp.job.?.step(0));
+    try expectError(error.Cancelled, sp.job.?.step(0));
     try testing.expectEqual(@as(usize, 3), slot.cancelledPrefillSalvage().?.forwarded);
 }
 
@@ -5048,7 +5048,7 @@ test "Scheduler.init frees load_error_name on startup load refusal" {
     var cpu = try model_load.headlessStubCpuState(testing.allocator);
     defer model_load.freeCpuState(testing.allocator, &cpu);
 
-    try testing.expectError(error.LoadFailed, Scheduler.init(testing.allocator, testing.io, .{
+    try expectError(error.LoadFailed, Scheduler.init(testing.allocator, testing.io, .{
         .registry = reg,
         .entry = entry,
         .config = cpu.config,
@@ -6210,7 +6210,7 @@ test "ensureLoaded Stage-1 gate stamps --memory-budget-gb before billing Engram 
         const res = sch.ensureLoaded("m", null);
         fail_load.end();
         th.join();
-        try testing.expectError(error.LoadFailed, res);
+        try expectError(error.LoadFailed, res);
     }
 
     // 2. Reverse under-billing: model-settings `memory_budget_gb=32` overridden by CLI `--memory-budget-gb 192`
@@ -6272,7 +6272,7 @@ test "ensureLoaded Stage-1 gate stamps --memory-budget-gb before billing Engram 
         const res2 = sch2.ensureLoaded("m", null);
         fail_load2.end();
         th2.join();
-        try testing.expectError(error.NotEnoughMemory, res2);
+        try expectError(error.NotEnoughMemory, res2);
     }
 }
 
@@ -6572,7 +6572,7 @@ test "verifyTpProfilesWith detects cross-rank profile mismatch before commit and
             return v;
         }
     };
-    try testing.expectError(
+    try expectError(
         error.SushiTpConfigMismatch,
         model_load.verifyTpProfilesWith(null, MismatchTransport.bcast, MismatchTransport.minU32),
     );
@@ -6583,7 +6583,7 @@ test "verifyTpProfilesWith detects cross-rank profile mismatch before commit and
             return 0;
         }
     };
-    try testing.expectError(
+    try expectError(
         error.SushiTpConfigMismatch,
         model_load.verifyTpProfilesWith(null, FollowerMismatchTransport.bcast, FollowerMismatchTransport.minU32),
     );

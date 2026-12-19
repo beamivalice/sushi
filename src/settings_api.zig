@@ -49,6 +49,7 @@ const loop_download = @import("loop_download.zig");
 const status_mod = @import("status.zig");
 const script_ban = @import("text/script_ban.zig");
 const kv_offload_types = @import("kv_offload/types.zig");
+const expectError = @import("test_expect.zig").expectError;
 
 const Edit = model_settings.Edit;
 
@@ -4035,7 +4036,7 @@ test "settings api: a save whose write fails leaves the file and the running ser
     const a = arena_state.allocator();
     var host: TestHost = .{ .io = testing.io, .path = path, .fail_section = "/m/a" };
     const plan = parseRequest(a, "{\"server\":{\"wired_margin_gib\":8},\"model\":\"m\",\"set\":{\"ctx_size\":4096}}").ok;
-    try testing.expectError(error.NoSpaceLeft, save(&host, a, testing.io, path, plan, "/m/a", null));
+    try expectError(error.NoSpaceLeft, save(&host, a, testing.io, path, plan, "/m/a", null));
     const kept = try tmp.dir.readFileAlloc(testing.io, "model-settings.json", a, .limited(1 << 16));
     try testing.expectEqualStrings(before, kept);
     try testing.expectEqual(@as(u64, 2) << 30, server_state.wiredMarginBytes());

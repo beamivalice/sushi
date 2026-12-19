@@ -22,6 +22,7 @@ const w_mod = @import("dsv41_weights.zig");
 const catalog = @import("../metallib_catalog.zig");
 const metal_def = @import("../metal_def.zig");
 const io_util = @import("../io_util.zig");
+const expectError = @import("../test_expect.zig").expectError;
 
 fn catalogDtype(dt: mlx.mlx_dtype) ?catalog.Dtype {
     return switch (dt) {
@@ -2715,7 +2716,7 @@ test "dsv41 non-BOS mask precedence, deduplication and bounds" {
     defer testing.allocator.free(top);
     const invalid_bos = try std.mem.replaceOwned(u8, testing.allocator, nested, "\"bos_token_id\": 0", "\"bos_token_id\": null");
     defer testing.allocator.free(invalid_bos);
-    try testing.expectError(error.UnsupportedDsv41Config, cfg_mod.parseText(invalid_bos));
+    try expectError(error.UnsupportedDsv41Config, cfg_mod.parseText(invalid_bos));
     const over = try cfg_mod.parseText(top);
     try testing.expectEqual(42, over.bos_token_id);
     try testing.expectEqual(0, over.non_bos_mask.layerSlice(15).len);
@@ -2723,7 +2724,7 @@ test "dsv41 non-BOS mask precedence, deduplication and bounds" {
     for ([_][]const u8{ "null", "[]", "{\"40\":[1]}", "{\"-1\":[]}", "{\"1_2\":[]}", "{\"1\":1}", "{\"1\":[-1]}", "{\"1\":[384]}", "{\"1\":[1.5]}", "{\"1\":[0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16]}" }) |bad| {
         const json = try std.fmt.allocPrint(testing.allocator, "{{\"non_bos_expert_mask\":{s},{s}", .{ bad, release_config[1..] });
         defer testing.allocator.free(json);
-        try testing.expectError(error.UnsupportedDsv41Config, cfg_mod.parseText(json));
+        try expectError(error.UnsupportedDsv41Config, cfg_mod.parseText(json));
     }
 }
 

@@ -6,6 +6,7 @@ const mcp_http = @import("http_client.zig");
 const worker_tools = @import("worker_tools.zig");
 const posix = std.posix;
 const sut = @import("stdio.zig");
+const expectError = @import("../test_expect.zig").expectError;
 const ChatMessage = sut.ChatMessage;
 const MAX_SESSION_MESSAGES = sut.MAX_SESSION_MESSAGES;
 const MaxTurnsParse = sut.MaxTurnsParse;
@@ -92,7 +93,7 @@ test "mcp_stdio: parseOptions supports space and equals flags and rejects remove
     try std.testing.expectEqualStrings("/var/tmp", opts2.root.?);
 
     const argv_removed = [_][]const u8{ "--agent", "omp" };
-    try std.testing.expectError(error.InvalidArgument, parseOptions(&argv_removed));
+    try expectError(error.InvalidArgument, parseOptions(&argv_removed));
 }
 
 test "mcp_stdio: unregisterCall by pointer isolates duplicate request ids and cancelCall cancels all matches" {
@@ -1463,7 +1464,7 @@ test "mcp_stdio: readConfinedFilesBlock refuses a FIFO without blocking" {
     defer parsed.deinit();
     var err_buf: std.ArrayList(u8) = .empty;
     defer err_buf.deinit(a);
-    try std.testing.expectError(
+    try expectError(
         error.InvalidFiles,
         readConfinedFilesBlock(a, io, root_real, parsed.value.object.get("files").?, &err_buf),
     );
@@ -1488,7 +1489,7 @@ test "mcp_stdio: commitSessionTurn refuses a partial turn at MAX_SESSION_MESSAGE
     ctx.sessions_mu.unlock(io);
 
     const msgs = [_]ChatMessage{.{ .role = @constCast("user"), .content = @constCast("hi") }};
-    try std.testing.expectError(error.SessionFull, ctx.commitSessionTurn("s1", &msgs, "reply"));
+    try expectError(error.SessionFull, ctx.commitSessionTurn("s1", &msgs, "reply"));
     // No partial mutation: the session still holds exactly the pre-turn messages.
     try std.testing.expectEqual(MAX_SESSION_MESSAGES - 1, ctx.sessions.items[0].messages.items.len);
 }
@@ -1518,7 +1519,7 @@ test "mcp_stdio: commitSessionTurn is atomic and leak-free on OOM for new and ex
         var ctx = try ServerCtx.init(fa.allocator(), io, "http://127.0.0.1:1", ".", null, &builtin_tools, false, null);
         defer ctx.deinit();
         fa.fail_index = fa.alloc_index + offset;
-        try std.testing.expectError(error.OutOfMemory, ctx.commitSessionTurn("s-new", &delta, "reply"));
+        try expectError(error.OutOfMemory, ctx.commitSessionTurn("s-new", &delta, "reply"));
         try std.testing.expectEqual(@as(usize, 0), ctx.sessions.items.len);
     }
 
@@ -1540,7 +1541,7 @@ test "mcp_stdio: commitSessionTurn is atomic and leak-free on OOM for new and ex
         defer ctx.deinit();
         _ = try ctx.commitSessionTurn("s-ex", delta[1..], "first");
         fa.fail_index = fa.alloc_index + offset;
-        try std.testing.expectError(error.OutOfMemory, ctx.commitSessionTurn("s-ex", &delta, "second"));
+        try expectError(error.OutOfMemory, ctx.commitSessionTurn("s-ex", &delta, "second"));
         try std.testing.expectEqual(@as(usize, 1), ctx.sessions.items.len);
         try std.testing.expectEqual(@as(usize, 2), ctx.sessions.items[0].messages.items.len);
     }

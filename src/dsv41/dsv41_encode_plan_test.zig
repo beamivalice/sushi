@@ -17,6 +17,7 @@ const dsv41_vision = @import("dsv41_vision.zig");
 const dsv41_media = @import("dsv41_media.zig");
 const dsv41_plan = @import("dsv41_plan.zig");
 const dsv41_encode_plan = @import("dsv41_encode_plan.zig");
+const expectError = @import("../test_expect.zig").expectError;
 
 const test_dim: u32 = 128;
 
@@ -237,7 +238,7 @@ test "dsv41 encode plan: ask past measured wide region is refused with WideFull"
         .gpa = a,
         .reach = 1,
     };
-    try testing.expectError(error.WideFull, dsv41_encode_plan.run(&dummy_plans, &tower, &media, 0, std.mem.sliceAsBytes(vals), g[0], g[1]));
+    try expectError(error.WideFull, dsv41_encode_plan.run(&dummy_plans, &tower, &media, 0, std.mem.sliceAsBytes(vals), g[0], g[1]));
     var said: [512]u8 = undefined;
     try testing.expect(std.mem.indexOf(u8, mlx.takeError(&said) orelse "", "WideFull:") != null);
     try testing.expectEqual(@as(u64, 64), core.refused_wide.?.room >> 10);
@@ -293,7 +294,7 @@ test "dsv41 encode plan: mid-encode failure releases wide-arena tail lease clean
 
     // Passing truncated pixels fails mid-wide inside encodeInto: WideGuard MUST abortWide AND release the lease.
     try testing.expect(!core.arenaLeaseHeld());
-    try testing.expectError(error.InvalidPatchGrid, dsv41_encode_plan.run(&plans, &tower, &media, 0, &.{}, 4, 4));
+    try expectError(error.InvalidPatchGrid, dsv41_encode_plan.run(&plans, &tower, &media, 0, &.{}, 4, 4));
     try testing.expect(!core.arenaLeaseHeld());
 }
 
@@ -332,18 +333,18 @@ test "dsv41 encode plan: huge max_image_tokens is rejected in parseVision and pr
     const needle = "\"max_image_tokens\": 1024";
     const huge_json = try std.mem.replaceOwned(u8, a, cfg_mod.release_config, needle, "\"max_image_tokens\": 4294967295");
     defer a.free(huge_json);
-    try testing.expectError(error.UnsupportedDsv41Config, cfg_mod.parseText(huge_json));
+    try expectError(error.UnsupportedDsv41Config, cfg_mod.parseText(huge_json));
 
     const ds_needle = "\"downsample_ratio\": 3";
     const huge_ds_json = try std.mem.replaceOwned(u8, a, cfg_mod.release_config, ds_needle, "\"downsample_ratio\": 2147483648");
     defer a.free(huge_ds_json);
-    try testing.expectError(error.UnsupportedDsv41Config, cfg_mod.parseText(huge_ds_json));
+    try expectError(error.UnsupportedDsv41Config, cfg_mod.parseText(huge_ds_json));
 
     const ds_max_tmp = try std.mem.replaceOwned(u8, a, cfg_mod.release_config, ds_needle, "\"downsample_ratio\": 4294967295");
     defer a.free(ds_max_tmp);
     const ds_max_json = try std.mem.replaceOwned(u8, a, ds_max_tmp, needle, "\"max_image_tokens\": 4");
     defer a.free(ds_max_json);
-    try testing.expectError(error.UnsupportedDsv41Config, cfg_mod.parseText(ds_max_json));
+    try expectError(error.UnsupportedDsv41Config, cfg_mod.parseText(ds_max_json));
 
     // 2. probeGrids refuses overflowing max_patches directly without panicking in ReleaseSafe or truncating in ReleaseFast.
     const huge_vis: cfg_mod.Vision = .{
@@ -358,6 +359,6 @@ test "dsv41 encode plan: huge max_image_tokens is rejected in parseVision and pr
         .min_pixels = 0,
         .max_wh_ratio = 0,
     };
-    try testing.expectError(error.InvalidPatchGrid, dsv41_encode_plan.probeGrids(a, huge_vis, test_dim, huge_vis.maxPatches()));
-    try testing.expectError(error.InvalidPatchGrid, dsv41_encode_plan.probeGrids(a, huge_vis, test_dim, @as(u64, std.math.maxInt(c_int)) + 1));
+    try expectError(error.InvalidPatchGrid, dsv41_encode_plan.probeGrids(a, huge_vis, test_dim, huge_vis.maxPatches()));
+    try expectError(error.InvalidPatchGrid, dsv41_encode_plan.probeGrids(a, huge_vis, test_dim, @as(u64, std.math.maxInt(c_int)) + 1));
 }

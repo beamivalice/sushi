@@ -6,6 +6,7 @@ const testing = std.testing;
 const Config = @import("mistral5_config.zig").Config;
 const ModelConfig = @import("../model.zig").ModelConfig;
 const model_weights = @import("../model_weights.zig");
+const expectError = @import("../test_expect.zig").expectError;
 const Weights = model_weights.Weights;
 const ResidentSplit = model_weights.ResidentSplit;
 const CheckpointCatalog = @import("../checkpoint_catalog.zig").CheckpointCatalog;
@@ -281,8 +282,8 @@ test "mistral5 consolidated shards stack MXFP4 by numeric expert id" {
     try testing.expect(src.entries.contains("pre_mm_projector_norm.weight"));
     var dst: [4]u8 = undefined;
     var ops: [2]store.ReadOp = undefined;
-    try testing.expectError(error.InvalidWeightShape, src.stack("layers.5.", "w1.weight", &.{ 2, 2, 1 }));
-    try testing.expectError(error.MissingWeight, src.stack("layers.5.", "w1.weight", &.{ 3, 1, 2 }));
+    try expectError(error.InvalidWeightShape, src.stack("layers.5.", "w1.weight", &.{ 2, 2, 1 }));
+    try expectError(error.MissingWeight, src.stack("layers.5.", "w1.weight", &.{ 3, 1, 2 }));
     const parts = try src.stack("layers.5.", "w1.weight", &.{ 2, 1, 2 });
     store.enqueue(parts, &dst, &ops);
     try store.readBatch(testing.allocator, &ops);
@@ -917,9 +918,9 @@ test "mistral5 PAIR1 catalog charges resident groups and FAST6 vocabulary tables
     }
     for ([_][]const u32{ &.{ 4, 128, 25, 24, 6, 256, 36, 28 }, &.{ 4, 128, 40, 25, 6, 256, 36, 28 } }) |bad| {
         var writer = TestWriter{ .aa = arena.allocator(), .pair1_meta = bad };
-        try testing.expectError(error.InvalidWeightShape, schema.describe(arena.allocator(), &c, &writer, false));
+        try expectError(error.InvalidWeightShape, schema.describe(arena.allocator(), &c, &writer, false));
     }
-    try testing.expectError(error.InvalidWeightShape, schema.Pair1Meta.length(&.{ 2, 5 }));
+    try expectError(error.InvalidWeightShape, schema.Pair1Meta.length(&.{ 2, 5 }));
 }
 
 test "mistral5 PAIR1 draft head codec selection" {

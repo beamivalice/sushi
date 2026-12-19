@@ -24,6 +24,7 @@ const qwen4_plan = @import("qwen4_plan.zig");
 const qwen4_prefix = @import("qwen4_prefix.zig");
 const qwen4_qsa_state = @import("qwen4_qsa_state.zig");
 const qwen4_sched = @import("qwen4_sched.zig");
+const expectError = @import("../test_expect.zig").expectError;
 const Slot = @import("qwen4_test_support.zig").Qwen4TestSlot;
 
 const io = std.Io.Threaded.global_single_threaded.io();
@@ -1202,7 +1203,7 @@ test "qwen4 loop: T=1 stock parity, T=2 default_t2 math/router/joined/MTP-rollba
                         le.pending_b = try mlx.newData(&bad_hdr, &[_]c_int{24}, .uint8);
                         host.end();
                         le.pending_is_qsa = true;
-                        try testing.expectError(error.MlxError, qwen4_qsa_state.unpackPendingLoopExtra(&bad_entry, ld.xfm.s));
+                        try expectError(error.MlxError, qwen4_qsa_state.unpackPendingLoopExtra(&bad_entry, ld.xfm.s));
                     }
 
                     // SSD DiskTier round-trip at MIN_PERSIST_TOKENS (512): also exercises wide-prefill loop kernels!
@@ -1977,7 +1978,7 @@ test "ensureQsaLayerFixed preserves live entry.qsa_pooled and qa.pooled_blocks o
         }
         const err_res = qwen4_store.ensureQsaLayerFixed(&entries[0], 1, 128, 4, 4, 1024, &cfg, false, s);
         try testing.expect(!mlx.engine.fault.armed());
-        try testing.expectError(error.MlxError, err_res);
+        try expectError(error.MlxError, err_res);
         try testing.expect(entries[0].qsa_pooled.ctx != null);
         try testing.expectEqual(@as(c_int, 64), mlx.getShape(entries[0].qsa_pooled)[1]);
         try testing.expectEqual(@as(c_int, 64), qa.pooled_blocks);
@@ -2001,7 +2002,7 @@ test "ensureQsaLayerFixed preserves live entry.qsa_pooled and qa.pooled_blocks o
             break;
         }
         fault_sites += 1;
-        try testing.expectError(error.MlxError, res);
+        try expectError(error.MlxError, res);
         try testing.expect(entries[0].qsa_pooled.ctx != null);
         try testing.expectEqual(@as(c_int, 64), mlx.getShape(entries[0].qsa_pooled)[1]);
         try testing.expectEqual(@as(c_int, 64), qa.pooled_blocks);
@@ -2348,15 +2349,15 @@ test "qwen4_moe: fused loraUpPairSwigluStacked / loraUpPairSwiglu matches unfuse
         var bad_neg: qwen4_common.LayerLoraGpu = .{};
         bad_neg.shared_gate = .{ .b = b_g, .rank = r_g, .r_off = -1 };
         bad_neg.shared_up = .{ .b = b_u, .rank = r_u, .r_off = r_g };
-        try testing.expectError(error.TensorShape, qwen4_moe.applySharedGateUpSwiglu(&tr, sg, su, mid_gu, &bad_neg));
+        try expectError(error.TensorShape, qwen4_moe.applySharedGateUpSwiglu(&tr, sg, su, mid_gu, &bad_neg));
 
         var bad_oob: qwen4_common.LayerLoraGpu = .{};
         bad_oob.shared_gate = .{ .b = b_g, .rank = r_g, .r_off = r_g + 1 };
-        try testing.expectError(error.TensorShape, qwen4_moe.applySharedGateUpSwiglu(&tr, sg, su, mid_gu, &bad_oob));
+        try expectError(error.TensorShape, qwen4_moe.applySharedGateUpSwiglu(&tr, sg, su, mid_gu, &bad_oob));
 
         var ok_pair: qwen4_common.LayerLoraGpu = .{};
         ok_pair.shared_gate = .{ .b = b_g, .rank = r_g, .r_off = 0 };
-        try testing.expectError(error.TensorShape, qwen4_moe.applySharedGateUpSwiglu(&tr, sg, su, .{ .ctx = null }, &ok_pair));
+        try expectError(error.TensorShape, qwen4_moe.applySharedGateUpSwiglu(&tr, sg, su, .{ .ctx = null }, &ok_pair));
     }
 }
 

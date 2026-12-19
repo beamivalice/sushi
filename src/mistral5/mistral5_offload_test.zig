@@ -13,6 +13,7 @@
 //! 6. `plan.Mode.dry` strict no-op and `ExternalEventAbort` / `resetAfterAbort` recovery.
 const std = @import("std");
 const testing = std.testing;
+const expectError = @import("../test_expect.zig").expectError;
 const api = @import("../tensor/api.zig");
 const plan = @import("../tensor/plan/plan_api.zig");
 const arch_kv_offload = @import("../arch/kv_offload.zig");
@@ -454,7 +455,7 @@ test "mistral5 offload: concurrent multi-slot (c=2) isolation and reconfigSeats 
     const s1 = try rt.allocSlot();
     defer rt.freeSlot(s1);
     try testing.expect(s0 != s1);
-    try testing.expectError(error.NoSlots, rt.allocSlot());
+    try expectError(error.NoSlots, rt.allocSlot());
 
     // Write distinct data to slot 0 and slot 1, verify zero cross-slot aliasing!
     const raw0 = try a.alloc(u8, 70 * 528);
@@ -718,7 +719,7 @@ test "mistral5 offload: plan.Mode.dry strict no-op and ExternalEventAbort resetA
     // 2. Abort poisons runtime & advances `ev_cpu_ready`; `resetAfterAbort` re-arms cleanly!
     rt.poisoned.store(true, .release);
     rt.manager.poison();
-    try testing.expectError(error.Poisoned, rt.waitReady(1));
+    try expectError(error.Poisoned, rt.waitReady(1));
     rt.resetAfterAbort();
     try testing.expect(!rt.poisoned.load(.acquire));
 
@@ -1077,7 +1078,7 @@ test "mistral5 offload: Request.reset releases offload slot before deinit (no No
             try req_a.reserve(32);
             try testing.expect(req_a.offload_slot != null);
             // While req_a is live, req_b cannot acquire (only 1 slot).
-            try testing.expectError(error.NoSlots, req_b.attachOffload(rt1));
+            try expectError(error.NoSlots, req_b.attachOffload(rt1));
             // Inference thread finishes req_a -> calls `reset()` (NOT `deinit()`, HTTP response still open!).
             req_a.reset();
             try testing.expect(req_a.offload_slot == null);

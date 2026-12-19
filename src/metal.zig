@@ -9,6 +9,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const log = @import("log.zig");
 const timeline = @import("timeline_trace.zig");
+const expectError = @import("test_expect.zig").expectError;
 
 pub const id = ?*anyopaque;
 const SEL = ?*anyopaque;
@@ -3715,7 +3716,7 @@ test "a missing metallib function is an error that names the function" {
     const t = std.testing;
     const dev = device() catch return error.SkipZigTest;
     const lib = try loadTestLibrary(dev);
-    try t.expectError(error.MetalCompile, dev.pipelineOf(lib, "no_such_function"));
+    try expectError(error.MetalCompile, dev.pipelineOf(lib, "no_such_function"));
     try t.expect(std.mem.indexOf(u8, lastError(), "no_such_function") != null);
 }
 
@@ -3746,7 +3747,7 @@ test "a binary archive serializes compiled GPU pipelines and serves them with fa
     defer p2.release();
     try t.expect(p2.max_threads > 0);
     // A function not added to the archive fails when fail_on_miss is enforced.
-    try t.expectError(error.MetalCompile, dev.pipelineFromArchive(reader, lib, "rms_loopedfloat16", &.{}, &.{}, true));
+    try expectError(error.MetalCompile, dev.pipelineFromArchive(reader, lib, "rms_loopedfloat16", &.{}, &.{}, true));
 }
 
 test "metal recorder snapshots dense and sparse bindings across slot replacement" {
@@ -3789,8 +3790,8 @@ test "Recorder rejects buffer and bytes indices at or past max_buffer_slots with
 
     const arena_before = r.arena.items.len;
     for ([_]usize{ max_buffer_slots, 32, 64, 136 }) |bad| {
-        try t.expectError(error.SlotOutOfRange, r.trySetBuffer(null, 0, bad));
-        try t.expectError(error.SlotOutOfRange, r.trySetBytes(&.{ 9, 9 }, bad));
+        try expectError(error.SlotOutOfRange, r.trySetBuffer(null, 0, bad));
+        try expectError(error.SlotOutOfRange, r.trySetBytes(&.{ 9, 9 }, bad));
     }
     try t.expectEqual(arena_before, r.arena.items.len);
     try t.expectEqual(@as(u32, 0), r.buf_set);
@@ -4419,7 +4420,7 @@ test "Metal 4 failed canaries latch unhealthy and refuse new passes" {
     try t.expectEqualStrings("metal_queue_stalled", healthFault().?);
     const refused = dev.begin().commit();
     try t.expect(!refused.hasTiming());
-    try t.expectError(error.MetalCommand, refused.wait());
+    try expectError(error.MetalCommand, refused.wait());
 }
 
 test "Metal 4 partial progress keeps a later slot quarantined through replacement" {

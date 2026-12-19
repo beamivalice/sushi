@@ -19,6 +19,7 @@ const qwen4_qsa_select = @import("qwen4_qsa_select.zig");
 const qwen4_qsa_gather = @import("qwen4_qsa_gather.zig");
 const qwen4_qsa_attn = @import("qwen4_qsa_attn.zig");
 const qwen4_qsa = @import("qwen4_qsa.zig");
+const expectError = @import("../test_expect.zig").expectError;
 
 const Trunk = trunk_mod.Trunk;
 const ForwardCtx = trunk_mod.ForwardCtx;
@@ -164,7 +165,7 @@ test "qwen4 MTP head: a clamp below the raw ring is named, not an emptied histor
     try ssmRestore(&m.entry, &head_aux, s);
     m.seq_offset = @intCast(L);
     m.cache.step = @intCast(L);
-    try t.expectError(error.MtpHeadQsaRingGap, qwen4_mtp.qwen4MtpTruncate(&xfm, @intCast(want)));
+    try expectError(error.MtpHeadQsaRingGap, qwen4_mtp.qwen4MtpTruncate(&xfm, @intCast(want)));
 
     // The guard is not the ring: a clamp the ring CAN serve still trims, and the append after
     // it re-pools from that leftover exactly as a full bank would.
@@ -352,7 +353,7 @@ test "qwen4 MTP head: a clamp whose retained ring is shorter than the kept lefto
 
             const ring_serves = QSA_RING_ROWS - drop_tail >= @mod(keep, ratio);
             if (!with_mark and !ring_serves) {
-                try t.expectError(error.MtpHeadQsaRingGap, qwen4_mtp.qwen4MtpTruncate(&xfm, @intCast(keep)));
+                try expectError(error.MtpHeadQsaRingGap, qwen4_mtp.qwen4MtpTruncate(&xfm, @intCast(keep)));
                 continue;
             }
             try qwen4_mtp.qwen4MtpTruncate(&xfm, @intCast(keep));
@@ -1394,7 +1395,7 @@ test "qsaBatchedAttn: allocation failure after views does not deinit uninitializ
     slot.arch_ctx.qwen4.qsa_blocks = dummy;
     const slots = [_]*ForwardCtx{&slot};
 
-    try testing.expectError(error.OutOfMemory, qwen4_qsa.qsaBatchedAttn(xfm, &ctx, &slots, dummy, 0, 1, 1.0));
+    try expectError(error.OutOfMemory, qwen4_qsa.qsaBatchedAttn(xfm, &ctx, &slots, dummy, 0, 1, 1.0));
 }
 
 test "VerifyRollback: restoring after a verify ring swap preserves qsa_key_buf contents for qsaResliceToKeep" {
@@ -1868,9 +1869,9 @@ test "issue #1053: ensureQsaLayerFixed detaches shared key_buf/key_alt and qsaIn
             var k_chunk = mlx.mlx_array_new();
             defer _ = mlx.mlx_array_free(k_chunk);
             try mlx.check(mlx.mlx_ones(&k_chunk, &[_]c_int{ 1, 4, 8 }, 3, .bfloat16, s));
-            try testing.expectError(error.FixedBlocksHeld, qwen4_qsa_state.qsaInstallRing(&xfm, &entry, k_chunk, s, false));
+            try expectError(error.FixedBlocksHeld, qwen4_qsa_state.qsaInstallRing(&xfm, &entry, k_chunk, s, false));
             _ = core.takeRefusal();
-            try testing.expectError(error.FixedBlocksHeld, qwen4_qsa_state.capBufAppend(s, &acc.key_buf, &entry.aux_state, &acc.key_rows, k_chunk, 1, .{ .reserve = 256, .end = 256 }, 1));
+            try expectError(error.FixedBlocksHeld, qwen4_qsa_state.capBufAppend(s, &acc.key_buf, &entry.aux_state, &acc.key_rows, k_chunk, 1, .{ .reserve = 256, .end = 256 }, 1));
             _ = core.takeRefusal();
         }
         try core.endWide();
@@ -1943,7 +1944,7 @@ test "issue #1053: rollbackQsaAux fallback refuses inside active narrow arena wi
         const ssm_cache = @import("../ssm_cache.zig");
         try core.beginNarrow();
         errdefer core.abortNarrow();
-        try testing.expectError(
+        try expectError(
             error.FixedBlocksHeld,
             ssm_cache.ssmRollbackFromCaptureWith(&entry, 1, 4, s, &qwen4_qsa_state.ssm_hooks),
         );

@@ -20,6 +20,7 @@ const step5_kv = @import("step5_kv.zig");
 const step5_index = @import("step5_index.zig");
 const step5_attn = @import("step5_attn.zig");
 const step5_offload = @import("step5_offload.zig");
+const expectError = @import("../test_expect.zig").expectError;
 const Arr = api.Arr;
 
 /// Growth divisor for `row_store.Store` (matches `step5_bill.zig` `rows_grow_div = 16`).
@@ -1256,7 +1257,7 @@ test "step5 store: DsaState.truncate refuses cross-region mid-block truncation a
     defer st.deinit();
     try st.appendKv(try o.slice(kv_all, 0, 0, 16), try o.slice(kv_all, 0, 0, 16), s);
     try st.appendIndex(try o.slice(k_all, 0, 0, 16), try o.slice(z_all, 0, 0, 16), s, true);
-    try testing.expectError(error.Step5TruncateMidRegion, st.truncate(11));
+    try expectError(error.Step5TruncateMidRegion, st.truncate(11));
     try testing.expectEqual(@as(usize, 16), st.pos);
     try testing.expectEqual(@as(usize, 2), st.completeRegions());
     try testing.expectEqual(@as(usize, 0), st.pending_len);
@@ -1270,7 +1271,7 @@ test "step5 store: DsaState.truncate refuses cross-region mid-block truncation a
     // 2. Append 11 more (total 19 -> 2 complete + 3 pending): cross-region mid-block truncate(11) MUST fail!
     try st.appendKv(try o.slice(kv_all, 0, 8, 19), try o.slice(kv_all, 0, 8, 19), s);
     try st.appendIndex(try o.slice(k_all, 0, 8, 19), try o.slice(z_all, 0, 8, 19), s, true);
-    try testing.expectError(error.Step5TruncateMidRegion, st.truncate(11));
+    try expectError(error.Step5TruncateMidRegion, st.truncate(11));
     try testing.expectEqual(@as(usize, 19), st.pos);
     try testing.expectEqual(@as(usize, 3), st.pending_len);
 
@@ -1312,11 +1313,11 @@ test "step5 store: SlidingState.ensureAllocated refills missing scale/bias buffe
     // Non-multiple-of-64 head_dim refused on quantized sliding and DSA stores.
     var bad_sl = SlidingState.init(8, 2, 96, kv_quant.KVQuantConfig.affine(8));
     defer bad_sl.deinit();
-    try testing.expectError(error.Step5KvWidthUnsupported, bad_sl.reserve(s));
+    try expectError(error.Step5KvWidthUnsupported, bad_sl.reserve(s));
 
     var bad_dsa = DsaState.init(2, 96, 64, 8, kv_quant.KVQuantConfig.affine(4));
     defer bad_dsa.deinit();
-    try testing.expectError(error.Step5KvWidthUnsupported, bad_dsa.reserveFor(8, s));
+    try expectError(error.Step5KvWidthUnsupported, bad_dsa.reserveFor(8, s));
 
     // Partial quant allocation (e.g. `k_s` or `v_b` dropped as non-sole while `k_q`/`v_q` remain) must reallocate all 6.
     var sl = SlidingState.init(8, 2, 192, kv_quant.KVQuantConfig.affine(8));
@@ -1370,11 +1371,11 @@ test "step5 store: writeFixedAt refuses held, missing, or mismatched slots insid
 
             var empty_slot: ?Arr = null;
             defer if (empty_slot) |a| api.free(a);
-            try testing.expectError(error.FixedBlocksHeld, writeFixedAt(&empty_slot, src, 0, &.{ 4, 2 }, s));
+            try expectError(error.FixedBlocksHeld, writeFixedAt(&empty_slot, src, 0, &.{ 4, 2 }, s));
             try testing.expect(empty_slot == null);
-            try testing.expectError(error.FixedBlocksHeld, writeFixedAt(&slot, src, 0, &.{ 4, 2 }, s));
-            try testing.expectError(error.FixedBlocksHeld, writeFixedAt(&slot, src, 0, &.{ 8, 2 }, s));
-            try testing.expectError(error.Step5PointMismatch, writeFixedAt(&slot, src, 0, &.{ 4, 2, 1 }, s));
+            try expectError(error.FixedBlocksHeld, writeFixedAt(&slot, src, 0, &.{ 4, 2 }, s));
+            try expectError(error.FixedBlocksHeld, writeFixedAt(&slot, src, 0, &.{ 8, 2 }, s));
+            try expectError(error.Step5PointMismatch, writeFixedAt(&slot, src, 0, &.{ 4, 2, 1 }, s));
             try testing.expectEqual(ptr0, api.engine.storePointer(slot.?));
             _ = core.takeRefusal();
         }

@@ -11,6 +11,7 @@ const vt = @import("prefix_vfs_tensors.zig");
 const safetensors = @import("safetensors.zig");
 const disk_writer = @import("kv_disk_writer.zig");
 const write_stats = @import("disk_write_stats.zig");
+const expectError = @import("test_expect.zig").expectError;
 
 const Allocator = std.mem.Allocator;
 const Vfs = prefix_vfs.Store;
@@ -800,7 +801,7 @@ test "kv_disk_fs: multi-part stageSafetensorsBytes fails with WriteTicketAborted
     // Inject submit failure on part 1 so its ticket is aborted before part 2 calls Vfs.holdPart.
     w.injectFailure("s0000128.safetensors", .submit);
     defer w.injectFailure(null, .submit);
-    try testing.expectError(error.WriteTicketAborted, fs.stageSafetensorsBytes(&w, path, image, .ssm));
+    try expectError(error.WriteTicketAborted, fs.stageSafetensorsBytes(&w, path, image, .ssm));
     w.drain();
     try testing.expect(fs.stat(probe) == null);
     try testing.expect(!w.isPending(probe));
@@ -841,16 +842,16 @@ test "kv_disk_fs: tryDeleteFile/tryDeleteTree and checked helpers surface real f
         try testing.expectEqual(fails0, deleteFailures());
 
         // Real errors: IsDir on tryDeleteFile, BadPathName outside root, OutOfMemory via fail_apply_once.
-        try testing.expectError(error.IsDir, fs.tryDeleteFile(e1_dir));
+        try expectError(error.IsDir, fs.tryDeleteFile(e1_dir));
         try testing.expect(!fs.deleteFileChecked(e1_dir));
-        try testing.expectError(error.BadPathName, fs.tryDeleteFile(outside));
+        try expectError(error.BadPathName, fs.tryDeleteFile(outside));
         try testing.expect(!fs.deleteFileChecked(outside));
-        try testing.expectError(error.BadPathName, fs.tryDeleteTree(outside));
+        try expectError(error.BadPathName, fs.tryDeleteTree(outside));
         try testing.expect(!fs.deleteTreeChecked(outside));
         try testing.expectEqual(fails0 + 3, deleteFailures());
 
         fs.vfs.fail_apply_once = true;
-        try testing.expectError(error.OutOfMemory, fs.tryDeleteFile(f1));
+        try expectError(error.OutOfMemory, fs.tryDeleteFile(f1));
         try testing.expect(fs.stat(f1) != null);
         fs.vfs.fail_apply_once = true;
         try testing.expect(!fs.deleteFileChecked(f1));
@@ -881,9 +882,9 @@ test "kv_disk_fs: tryDeleteFile/tryDeleteTree and checked helpers surface real f
         defer ro_fs.close();
 
         const fails_ro = deleteFailures();
-        try testing.expectError(error.AccessDenied, ro_fs.tryDeleteFile(f2));
+        try expectError(error.AccessDenied, ro_fs.tryDeleteFile(f2));
         try testing.expect(!ro_fs.deleteFileChecked(f2));
-        try testing.expectError(error.AccessDenied, ro_fs.tryDeleteTree(e1_dir));
+        try expectError(error.AccessDenied, ro_fs.tryDeleteTree(e1_dir));
         try testing.expect(!ro_fs.deleteTreeChecked(e1_dir));
         try testing.expectEqual(fails_ro + 2, deleteFailures());
         try testing.expect(ro_fs.stat(f2) != null);

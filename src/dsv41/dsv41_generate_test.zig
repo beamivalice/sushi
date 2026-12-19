@@ -39,6 +39,7 @@ const ThinkBound = decode_constraints.ThinkBound;
 const generate = @import("../generate.zig");
 const prefill_job = @import("../prefill_job.zig");
 const dsv41_dspark = @import("dsv41_dspark.zig");
+const expectError = @import("../test_expect.zig").expectError;
 const DrafterDiag = dsv41_dspark.DrafterDiag;
 const Generator = generate.Generator;
 const SchemaConstraint = decode_constraints.SchemaConstraint;
@@ -2476,7 +2477,7 @@ test "dsv41 engine: a Cooler load that fails beside a resident Cooler model leav
     var failed: EngineFixture = undefined;
     const got = failed.openWarmed(dir);
     dsv41_borrow.warm_budget_override = null;
-    try testing.expectError(error.PoolOverBudget, got);
+    try expectError(error.PoolOverBudget, got);
     try testing.expect(mlx.engine.holding());
     try testing.expect(mlx.engine.sealed());
 }
@@ -2497,7 +2498,7 @@ test "dsv41 engine: a NAX GEMM kernel that cannot be proven on the engine is the
     mlx.engine.fault.arm(1);
     const refused = exl3.kernels.prepareGemmNax(dec, .pack, s);
     mlx.engine.fault.disarm();
-    try testing.expectError(error.MetalKernelCompileFailed, refused);
+    try expectError(error.MetalKernelCompileFailed, refused);
     try testing.expect(mlx.takeErrorIf("PoolOverBudget"));
     try testing.expect(exl3.kernels.gemmNaxOn());
     try exl3.kernels.prepareGemmNax(dec, .pack, s);
@@ -2605,10 +2606,10 @@ test "dsv41 engine: the load's warm runs every engine forward, decode-width and 
     try dsv41_serving.warmWide(&xfm, m, stq, 256);
     // No budget fits: the decode-width forwards fail the load, wide chunks or not.
     dsv41_borrow.warm_budget_override = 0;
-    try testing.expectError(error.PoolOverBudget, dsv41_serving.warmAllAt(&xfm, m, stq, .all, 256));
+    try expectError(error.PoolOverBudget, dsv41_serving.warmAllAt(&xfm, m, stq, .all, 256));
     // And the wide chunks do when the decode-width forwards come from a manifest.
     dsv41_borrow.warm_budget = true;
-    try testing.expectError(error.MlxError, dsv41_serving.warmWide(&xfm, m, stq, 256));
+    try expectError(error.MlxError, dsv41_serving.warmWide(&xfm, m, stq, 256));
     try testing.expect(mlx.takeErrorIf("PoolOverBudget"));
 }
 
@@ -2956,12 +2957,12 @@ test "dsv41 engine: a streamed expert cache with working-set headroom unlocks jo
     try testing.expect(!eng.plan.resident);
     try testing.expect(slots >= 2 * m.cfg.top_k and slots < m.cfg.experts);
     // Tight cache (below multi-row working-set headroom) is refused by name; rows past the cache-aware cap are refused too.
-    try testing.expectError(error.Dsv41ResidencyMismatch, dsv41_serving.applyRowsWithSlots(m, 2, false, 2 * m.cfg.top_k - 1));
+    try expectError(error.Dsv41ResidencyMismatch, dsv41_serving.applyRowsWithSlots(m, 2, false, 2 * m.cfg.top_k - 1));
     try testing.expect(!m.serves_rows);
     fx.xfm.config.expert_cache_slots = @intCast(slots);
     const rows = dsv41_sched.coolerRows(&fx.xfm.config);
     try testing.expect(rows.rows >= 2);
-    try testing.expectError(error.Dsv41ResidencyMismatch, dsv41_serving.applyRowsWithSlots(m, rows.rows + 1, eng.plan.resident, slots));
+    try expectError(error.Dsv41ResidencyMismatch, dsv41_serving.applyRowsWithSlots(m, rows.rows + 1, eng.plan.resident, slots));
     try dsv41_serving.applyRowsWithSlots(m, rows.rows, eng.plan.resident, slots);
     defer {
         m.serves_rows = false;
@@ -4358,11 +4359,11 @@ test "dsv41 engine: with joined rows a forward runs its own request's state for 
 
     // Off a forward, every read of a state (a restore, a write-through, a thought or end point, a bill) is refused until
     // a hook lends the state it means.
-    try testing.expectError(error.Dsv41StateNotLent, dsv41_model.checkLent(m));
-    try testing.expectError(error.Dsv41StateNotLent, dsv41_model.currentState(m));
-    try testing.expectError(error.Dsv41StateNotLent, dsv41_model.ensureState(m));
-    try testing.expectError(error.Dsv41StateNotLent, dsv41_prefix.capture(a, m, prompt.len));
-    try testing.expectError(error.Dsv41StateNotLent, dsv41_snapshot.liveRowsFit(m, prompt.len));
+    try expectError(error.Dsv41StateNotLent, dsv41_model.checkLent(m));
+    try expectError(error.Dsv41StateNotLent, dsv41_model.currentState(m));
+    try expectError(error.Dsv41StateNotLent, dsv41_model.ensureState(m));
+    try expectError(error.Dsv41StateNotLent, dsv41_prefix.capture(a, m, prompt.len));
+    try expectError(error.Dsv41StateNotLent, dsv41_snapshot.liveRowsFit(m, prompt.len));
 
     // A prefill's checkpoint lends its own request.
     {
@@ -4409,8 +4410,8 @@ test "dsv41 engine: a fully resident load joins as many rows as a joined forward
     try testing.expect(std.mem.indexOf(u8, resident.note.?, "exact arm") != null);
     try dsv41_serving.applyRows(m, 1, false);
     try testing.expect(!m.serves_rows);
-    try testing.expectError(error.Dsv41ResidencyMismatch, dsv41_serving.applyRows(m, resident.rows, false));
-    try testing.expectError(error.Dsv41RowsPastJoinCap, dsv41_serving.applyRows(m, resident.rows + 1, true));
+    try expectError(error.Dsv41ResidencyMismatch, dsv41_serving.applyRows(m, resident.rows, false));
+    try expectError(error.Dsv41RowsPastJoinCap, dsv41_serving.applyRows(m, resident.rows + 1, true));
     try testing.expect(!m.serves_rows);
     try testing.expect(fx.xfm.ownsModuleDecodeState());
     try dsv41_serving.applyRows(m, resident.rows, true);
@@ -4430,7 +4431,7 @@ test "dsv41 engine: the release's layout (FP8 trunk, MXFP4 experts) serves one r
     const rows = dsv41_sched.coolerRows(&config);
     try testing.expectEqual(@as(usize, 1), rows.rows);
     try testing.expect(std.mem.indexOf(u8, rows.why.?, "beside other rows") != null);
-    try testing.expectError(error.Dsv41RowsNotWidthExact, dsv41_serving.applyRows(m, 2, true));
+    try expectError(error.Dsv41RowsNotWidthExact, dsv41_serving.applyRows(m, 2, true));
     try testing.expect(!m.serves_rows);
 }
 
@@ -5678,14 +5679,14 @@ test "dsv41 engine: GEMM inputs the pool refused are an error, nothing of them i
         mlx.engine.fault.arm(k);
         const refused = lin.gemmInputs(3, 770 + k, 32);
         mlx.engine.fault.disarm();
-        try testing.expectError(error.HostArrayRefused, refused);
+        try expectError(error.HostArrayRefused, refused);
         try testing.expect(mlx.takeErrorIf("PoolOverBudget"));
         const made = try lin.gemmInputs(3, 770 + k, 32);
         for ([_]mlx.mlx_array{ made.slots, made.tab.starts, made.tab.nlives }) |arr| try testing.expect(arr.ctx != null);
     }
     var out = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(out);
-    try testing.expectError(error.MlxError, mlx.check(mlx.mlx_reshape(&out, mlx.mlx_array_new(), &[_]c_int{1}, 1, mlx.engine.stream())));
+    try expectError(error.MlxError, mlx.check(mlx.mlx_reshape(&out, mlx.mlx_array_new(), &[_]c_int{1}, 1, mlx.engine.stream())));
     try testing.expect(mlx.takeErrorIf("TensorNull"));
     try testing.expectEqual(@as(usize, 0), mlx.getShape(mlx.mlx_array_new()).len);
 }
@@ -6275,7 +6276,7 @@ test "dsv41 generator: a DFlash round is refused by name, not asserted (DSV41_TI
     defer tok.deinit();
     var g = try prefill_job.initWithOptions(io, a, xfm, &tok, hfx.ids[0..30], 8, .{ .temperature = 0.0 }, &.{}, .{});
     defer g.deinit(a);
-    try testing.expectError(error.DrafterUnsupported, spec_dispatch.nextDflash(&g, a));
+    try expectError(error.DrafterUnsupported, spec_dispatch.nextDflash(&g, a));
 }
 
 test "dsv41 engine: a request's first token and every serial step put no op on MLX, greedy, seeded, penalized or with a mask (DSV41_STQ_TINY)" {
@@ -7014,7 +7015,7 @@ test "dsv41 engine: a slot's first forward whose pipeline wait fails, or whose r
     ctx.arch_ctx.dsv41.request = &r;
     ctx.cache.step = 12;
     m.drain_fault = error.Dsv41TestDrainFault;
-    try testing.expectError(error.Dsv41TestDrainFault, forwardIds(&fx.xfm, &ctx, turns[12..13]));
+    try expectError(error.Dsv41TestDrainFault, forwardIds(&fx.xfm, &ctx, turns[12..13]));
     m.drain_fault = null;
     try testing.expect(m.bound == null and r.state == null);
     try testing.expectEqual(parked, m.dec_state.?.layers.ptr);
@@ -7022,7 +7023,7 @@ test "dsv41 engine: a slot's first forward whose pipeline wait fails, or whose r
     var two: dsv41_model.Request = .{ .state = try dsv41_model.newState(m) };
     defer two.deinit();
     ctx.arch_ctx.dsv41.request = &two;
-    try testing.expectError(error.Dsv41TwoStatesResident, forwardIds(&fx.xfm, &ctx, turns[12..13]));
+    try expectError(error.Dsv41TwoStatesResident, forwardIds(&fx.xfm, &ctx, turns[12..13]));
     try testing.expect(m.bound == null and two.state != null);
     try testing.expectEqual(parked, m.dec_state.?.layers.ptr);
     // The wait that succeeds hands the parked state over, and the forward runs on it.
@@ -7495,7 +7496,7 @@ test "dsv41 DSpark: the widest verify probe also traces the following serial row
     try std.testing.expectEqual(@as(usize, 0), try WidthProbe.at(std.testing.allocator, &fx.xfm, fx.ids[0..8], cont[0 .. w + 1], w, false));
     try std.testing.expectEqual(@as(usize, 0), try WidthProbe.at(std.testing.allocator, &fx.xfm, fx.ids[0..8], cont[0 .. w + 1], 1, false));
     for ([_]usize{ 0, dsv41_max_verify_rows + 1 }) |invalid| {
-        try std.testing.expectError(error.BadProbeWidth, WidthProbe.at(std.testing.allocator, &fx.xfm, fx.ids[0..8], cont[0 .. w + 1], invalid, false));
+        try expectError(error.BadProbeWidth, WidthProbe.at(std.testing.allocator, &fx.xfm, fx.ids[0..8], cont[0 .. w + 1], invalid, false));
     }
 }
 
@@ -7780,9 +7781,9 @@ fn checkPlannedAblation(dir: []const u8, adaptive: bool) !void {
                 tp.rank = 1;
                 defer tp.rank = 0;
                 fx.xfm.suppress_mask = null;
-                try testing.expectError(error.Dsv41InvalidTpPayload, dsv41_serving.dsv41VerifyImpl(&fx.xfm, &vctx, &verify_ids));
+                try expectError(error.Dsv41InvalidTpPayload, dsv41_serving.dsv41VerifyImpl(&fx.xfm, &vctx, &verify_ids));
                 fx.xfm.suppress_mask = tiny_mask;
-                try testing.expectError(error.Dsv41InvalidTpPayload, dsv41_serving.dsv41VerifyImpl(&fx.xfm, &vctx, &verify_ids));
+                try expectError(error.Dsv41InvalidTpPayload, dsv41_serving.dsv41VerifyImpl(&fx.xfm, &vctx, &verify_ids));
             }
             const draft_base = Peak.begin();
             const sharded_cap = bill.forwardCapOnWith(&m.cfg, true, dsv41_config.verify_rows, step + 1, true);
@@ -7955,10 +7956,10 @@ test "dsv41 serving: 64-slot joined decode executes B=20, B=32, B=64 via forward
         defer simd_scope.end();
         try testing.expectEqual(@as(usize, 16), dsv41_store.joinedSlotsCap());
         try testing.expectEqual(@as(usize, 16), m.maxJoinedRows());
-        try testing.expectError(error.Dsv41RowsWidth, dsv41_serving.forwardRowsDeferred(&fx.xfm, segs[0..17]));
+        try expectError(error.Dsv41RowsWidth, dsv41_serving.forwardRowsDeferred(&fx.xfm, segs[0..17]));
         var views17: [17]mlx.mlx_array = @splat(.{ .ctx = null });
-        try testing.expectError(error.Dsv41RowsWidth, dsv41_serving.forwardRowsViews(&fx.xfm, segs[0..17], false, &views17));
-        try testing.expectError(error.Dsv41RowsWidth, dsv41_plan.runJoined(m, segs[0..17], false, &views17));
+        try expectError(error.Dsv41RowsWidth, dsv41_serving.forwardRowsViews(&fx.xfm, segs[0..17], false, &views17));
+        try expectError(error.Dsv41RowsWidth, dsv41_plan.runJoined(m, segs[0..17], false, &views17));
         var views16: [16]mlx.mlx_array = @splat(.{ .ctx = null });
         defer for (&views16) |*v| if (v.ctx != null) {
             _ = mlx.mlx_array_free(v.*);

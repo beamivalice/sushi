@@ -4,6 +4,7 @@
 const std = @import("std");
 const log = @import("log.zig");
 const catalog_mod = @import("checkpoint_catalog.zig");
+const expectError = @import("test_expect.zig").expectError;
 const CheckpointCatalog = catalog_mod.CheckpointCatalog;
 
 pub const Revision = struct {
@@ -169,7 +170,7 @@ test "pack revision: a malformed field is refused" {
     for ([_][]const u8{ "{\"pack_revision\":\"2.0\"}", "{\"pack_revision\":{}}", "{\"pack_revision\":{\"id\":2}}", "{\"pack_revision\":{\"id\":\"2\",\"unstamped\":[1]}}" }) |j| {
         const parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, j, .{});
         defer parsed.deinit();
-        try testing.expectError(error.InvalidPackRevision, fromConfig(testing.allocator, parsed.value.object));
+        try expectError(error.InvalidPackRevision, fromConfig(testing.allocator, parsed.value.object));
     }
 }
 
@@ -202,7 +203,7 @@ test "pack revision: an unstamped entry matches a pack-relative path as well as 
     try verify(testing.io, testing.allocator, dir_path, by_name);
     var none = try revisionOf("{\"pack_revision\":{\"id\":\"2.0\"}}");
     defer none.deinit(testing.allocator);
-    try testing.expectError(error.PackRevisionMixed, verify(testing.io, testing.allocator, dir_path, none));
+    try expectError(error.PackRevisionMixed, verify(testing.io, testing.allocator, dir_path, none));
 }
 
 test "pack revision: an unstamped shard is refused" {
@@ -213,7 +214,7 @@ test "pack revision: an unstamped shard is refused" {
     var path: [std.fs.max_path_bytes]u8 = undefined;
     var rev = try revisionOf(rev_2);
     defer rev.deinit(testing.allocator);
-    try testing.expectError(error.PackRevisionMixed, verify(testing.io, testing.allocator, try tmpPath(&tmp, &path), rev));
+    try expectError(error.PackRevisionMixed, verify(testing.io, testing.allocator, try tmpPath(&tmp, &path), rev));
 }
 
 test "pack revision: a shard stamped with another revision is refused" {
@@ -223,7 +224,7 @@ test "pack revision: a shard stamped with another revision is refused" {
     var path: [std.fs.max_path_bytes]u8 = undefined;
     var rev = try revisionOf(rev_2);
     defer rev.deinit(testing.allocator);
-    try testing.expectError(error.PackRevisionMixed, verify(testing.io, testing.allocator, try tmpPath(&tmp, &path), rev));
+    try expectError(error.PackRevisionMixed, verify(testing.io, testing.allocator, try tmpPath(&tmp, &path), rev));
 }
 
 test "pack revision: the index's MTP shard is checked, a shard it does not name is not" {
@@ -240,7 +241,7 @@ test "pack revision: the index's MTP shard is checked, a shard it does not name 
     var rev = try revisionOf(rev_2);
     defer rev.deinit(testing.allocator);
     const dir_path = try tmpPath(&tmp, &path);
-    try testing.expectError(error.PackRevisionMixed, verify(testing.io, testing.allocator, dir_path, rev));
+    try expectError(error.PackRevisionMixed, verify(testing.io, testing.allocator, dir_path, rev));
     try writeShard(mtp, "weights.safetensors", "2.0");
     try verify(testing.io, testing.allocator, dir_path, rev);
 }

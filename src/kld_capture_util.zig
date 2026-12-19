@@ -3,6 +3,7 @@
 const std = @import("std");
 const kld = @import("kld.zig");
 const fixture = @import("kld_fixture.zig");
+const expectError = @import("test_expect.zig").expectError;
 const Sha256 = std.crypto.hash.sha2.Sha256;
 
 pub fn json(a: std.mem.Allocator, io: std.Io, directory: []const u8, name: []const u8, value: anytype) !void {
@@ -344,7 +345,7 @@ test "kld capture mode: head_rows is on by default, explicit opt-outs disable it
     try t.expect(lean_def.head_rows);
     try t.expectEqual(Mode{ .head_rows = true, .lean = true }, try lean_def.check());
     try t.expectEqualStrings("head-rows-lean", lean_def.tag().?);
-    try t.expectError(error.TestLeanNeedsHeadRows, (Mode{ .head_rows = false, .lean = true }).check());
+    try expectError(error.TestLeanNeedsHeadRows, (Mode{ .head_rows = false, .lean = true }).check());
 
     // Pure env-value parser cases.
     try t.expect(envDefaultOnValue(null));
@@ -405,10 +406,10 @@ test "kld capture mode: head_rows is on by default, explicit opt-outs disable it
         // Lean works cleanly with default head_rows (unset env), and refuses explicit env or CLI opt-out.
         _ = setenv(pair.lean, "1", 1);
         try t.expectEqual(Mode{ .head_rows = true, .lean = true }, try Mode.fromEnvAndOpts(pair.head, pair.lean, .{}));
-        try t.expectError(error.TestLeanNeedsHeadRows, Mode.fromEnvAndOpts(pair.head, pair.lean, .{ .no_head_rows = true }));
+        try expectError(error.TestLeanNeedsHeadRows, Mode.fromEnvAndOpts(pair.head, pair.lean, .{ .no_head_rows = true }));
         for ([_][*:0]const u8{ "0", "false", "off" }) |v| {
             _ = setenv(pair.head, v, 1);
-            try t.expectError(error.TestLeanNeedsHeadRows, Mode.fromEnvAndOpts(pair.head, pair.lean, .{}));
+            try expectError(error.TestLeanNeedsHeadRows, Mode.fromEnvAndOpts(pair.head, pair.lean, .{}));
         }
 
         // Lean=false / Lean=off disables lean.
@@ -425,8 +426,8 @@ test "kld capture mode: head_rows is on by default, explicit opt-outs disable it
     try t.expect(!cap_default.no_head_rows);
     const cap_opt_out = try kld.parseArgs(&.{ "capture", "--model", "/m", "--prompts", "standard4", "--out", "/o", "--layer-major", "--tokens", "1", "--no-head-rows" });
     try t.expect(cap_opt_out.no_head_rows);
-    try t.expectError(error.LayerMajorFlagWithoutLayerMajor, kld.parseArgs(&.{ "capture", "--model", "/m", "--prompts", "standard4", "--out", "/o", "--no-head-rows" }));
-    try t.expectError(error.ConflictingFlags, kld.parseArgs(&.{ "compare", "--model", "/m", "--fixture", "/f", "--layer-major", "--no-head-rows" }));
+    try expectError(error.LayerMajorFlagWithoutLayerMajor, kld.parseArgs(&.{ "capture", "--model", "/m", "--prompts", "standard4", "--out", "/o", "--no-head-rows" }));
+    try expectError(error.ConflictingFlags, kld.parseArgs(&.{ "compare", "--model", "/m", "--fixture", "/f", "--layer-major", "--no-head-rows" }));
     try t.expect(std.mem.indexOf(u8, kld.USAGE, "--no-head-rows") != null);
     try t.expect(std.mem.indexOf(u8, cli_error.describe(error.LayerMajorFlagWithoutLayerMajor), "--no-head-rows") != null);
 }
@@ -471,7 +472,7 @@ test "kld layer-major CalibFiles: default opens head-in.f32, opt-out omits it, l
         defer files.close();
         try t.expect(files.head_fd < 0);
         try t.expectEqual(@as(u64, 0), files.headRowBytes(64));
-        try t.expectError(error.FileNotFound, tmp.dir.access(io, lm.head_rows_file, .{}));
+        try expectError(error.FileNotFound, tmp.dir.access(io, lm.head_rows_file, .{}));
         try tmp.dir.access(io, "mlp-in-01.bf16", .{});
     }
 
@@ -485,6 +486,6 @@ test "kld layer-major CalibFiles: default opens head-in.f32, opt-out omits it, l
         defer files.close();
         try t.expect(files.head_fd >= 0);
         try tmp.dir.access(io, lm.head_rows_file, .{});
-        try t.expectError(error.FileNotFound, tmp.dir.access(io, "mlp-in-01.bf16", .{}));
+        try expectError(error.FileNotFound, tmp.dir.access(io, "mlp-in-01.bf16", .{}));
     }
 }

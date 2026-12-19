@@ -9,6 +9,7 @@ const seen_penalty = @import("seen_penalty.zig");
 const random = @import("tensor/random.zig");
 const sampler_draw = @import("sampler_draw.zig");
 const sut = @import("sampler.zig");
+const expectError = @import("test_expect.zig").expectError;
 const testing = std.testing;
 const CallForce = sut.CallForce;
 const Constraint = sut.Constraint;
@@ -1765,7 +1766,7 @@ test "a lazy penalty allocation failure fails the request instead of sampling un
     defer _ = mlx.mlx_array_free(logits);
     for (0..1) |fail_index| {
         var failing = testing.FailingAllocator.init(testing.allocator, .{ .fail_index = fail_index });
-        try testing.expectError(error.OutOfMemory, penalizedSampleLazy(failing.allocator(), logits, .{ .temperature = 0, .presence_penalty = 2 }, &.{0}, s));
+        try expectError(error.OutOfMemory, penalizedSampleLazy(failing.allocator(), logits, .{ .temperature = 0, .presence_penalty = 2 }, &.{0}, s));
     }
 }
 
@@ -2140,8 +2141,8 @@ test "shortlistProposalRows: supports MAX_BATCH_ROWS rows on MLX and Cooler and 
     const sampling = SamplingParams{ .temperature = 0.7, .top_p = 0.95, .top_k = 16, .draw_root = 1 };
     var too_many_rows: [N + 1]usize = @splat(0);
     var too_many_draws: [N + 1]SamplingParams = @splat(sampling);
-    try testing.expectError(error.BatchTooWide, shortlistProposalRows(&.{}, &.{}, sampling, &.{}, mlx.gpuStream()));
-    try testing.expectError(error.BatchTooWide, shortlistProposalRows(&.{}, &too_many_rows, sampling, &too_many_draws, mlx.gpuStream()));
+    try expectError(error.BatchTooWide, shortlistProposalRows(&.{}, &.{}, sampling, &.{}, mlx.gpuStream()));
+    try expectError(error.BatchTooWide, shortlistProposalRows(&.{}, &too_many_rows, sampling, &too_many_draws, mlx.gpuStream()));
 
     var cands_host: [M]u32 = undefined;
     var exact_host: [M]f32 = undefined;
@@ -2223,7 +2224,7 @@ test "sampler top_p validates rank even when the nucleus is disabled" {
     defer _ = mlx.mlx_array_free(scalar);
     var out = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(out);
-    try testing.expectError(error.UnsupportedSamplerRank, applyTopP(&out, scalar, 1, 0, s));
+    try expectError(error.UnsupportedSamplerRank, applyTopP(&out, scalar, 1, 0, s));
 }
 
 test "splithunt2: applyTopP treats NaN top_p as disabled matching filterTopKTopP" {

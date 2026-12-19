@@ -6,6 +6,7 @@ const template_engine = @import("../template/template.zig");
 const utf8_seq = @import("utf8_seq.zig");
 const tokenizer_unicode = @import("tokenizer_unicode.zig");
 const sut = @import("tokenizer.zig");
+const expectError = @import("../test_expect.zig").expectError;
 const wordRulesFromPreTokenizer = sut.wordRulesFromPreTokenizer;
 const ruleLetter = sut.ruleLetter;
 const ruleNumber = sut.ruleNumber;
@@ -54,7 +55,7 @@ test "speller: a run decodes to its bytes, an added token bounds it, and an id w
     try sp.decode(sp.ctx, std.testing.allocator, &.{ 'o', 'k', '\n' }, &out);
     try std.testing.expectEqualStrings("ok\n", out.items);
     try std.testing.expect(sp.is_special(sp.ctx, 256) and !sp.is_special(sp.ctx, 'o') and !sp.is_special(sp.ctx, 9999));
-    try std.testing.expectError(error.TokenWithoutText, sp.decode(sp.ctx, std.testing.allocator, &.{ 'o', 9999 }, &out));
+    try expectError(error.TokenWithoutText, sp.decode(sp.ctx, std.testing.allocator, &.{ 'o', 9999 }, &out));
     // Decoding into a pre-reserved buffer allocates zero intermediate heap slices.
     try out.ensureTotalCapacity(std.testing.allocator, 64);
     out.clearRetainingCapacity();
@@ -706,7 +707,7 @@ test "tokenizer: a tokenizer.json of valid JSON but the wrong shape fails by nam
         "{\"model\": {\"vocab\": {}}, \"added_tokens\": {}}",                                      "{\"model\": {\"vocab\": {}}, \"added_tokens\": [7]}",                                  "{\"model\": {\"vocab\": {}}, \"added_tokens\": [{\"id\": 1}]}",
         "{\"model\": {\"vocab\": {}}, \"added_tokens\": [{\"id\": \"1\", \"content\": \"<s>\"}]}", "{\"model\": {\"vocab\": {}}, \"added_tokens\": [{\"id\": -2, \"content\": \"<s>\"}]}",
     };
-    for (bodies) |body| try testing.expectError(error.InvalidTokenizerJson, parseTokenizerContent(testing.io, testing.allocator, body));
+    for (bodies) |body| try expectError(error.InvalidTokenizerJson, parseTokenizerContent(testing.io, testing.allocator, body));
 }
 
 test "tokenizer: the special-token matcher is built once, at load" {
@@ -869,7 +870,7 @@ test "tokenizer: an added token with empty content is a named load error" {
         \\{"model": {"type": "BPE", "vocab": {"a": 0, "b": 1}, "merges": []},
         \\ "added_tokens": [{"id": 9, "content": "<s>", "special": true}, {"id": 12, "content": "", "special": true}]}
     ;
-    try testing.expectError(error.InvalidTokenizerJson, parseTokenizerContent(testing.io, testing.allocator, content));
+    try expectError(error.InvalidTokenizerJson, parseTokenizerContent(testing.io, testing.allocator, content));
 }
 
 test "tokenizer: a longer special that is not recognised hides neither a shorter one at its start nor one in its tail" {
@@ -916,7 +917,7 @@ test "tokenizer: the vocab.json and merges.txt load takes only a vocab.json that
     // The last one is not one JSON value: pasted into the document as text, it would add a key of its own.
     for ([_][]const u8{ "[]", "7", "{\"a\": \"x\"}", "{\"a\": 0, \"b\": 1}, \"ignore_merges\": true" }) |body| {
         try tmp.dir.writeFile(io, .{ .sub_path = "vocab.json", .data = body });
-        try testing.expectError(error.InvalidTokenizerJson, loadTokenizerSlow(io, testing.allocator, dir));
+        try expectError(error.InvalidTokenizerJson, loadTokenizerSlow(io, testing.allocator, dir));
     }
     try tmp.dir.writeFile(io, .{ .sub_path = "vocab.json", .data = "{\"a\": 0, \"b\": 1, \"ab\": 2}" });
     var tok = try loadTokenizerSlow(io, testing.allocator, dir);

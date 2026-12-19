@@ -17,6 +17,7 @@ const Tokenizer = @import("text/tokenizer.zig").Tokenizer;
 const SamplingParams = @import("sampler.zig").SamplingParams;
 const io = std.Io.Threaded.global_single_threaded.io();
 const contract = @import("cooler_contract_test.zig");
+const expectError = @import("test_expect.zig").expectError;
 const ContractOf = contract.ContractOf;
 const Load = contract.Load;
 const MixedTick = contract.MixedTick;
@@ -2129,7 +2130,7 @@ test "cooler contract: a prefill cancelled between two chunks commits the rows i
             // are no entry a request could restore.
             sch.setCancelAfterChunksForTest(2);
             defer sch.setCancelAfterChunksForTest(null);
-            try testing.expectError(error.Cancelled, scheduler.runPrefill(sch, slot));
+            try expectError(error.Cancelled, scheduler.runPrefill(sch, slot));
             scheduler.commitCancelledAtCleanup(sch, slot, scheduler.commitSlotIfApplicable);
             const hc = &sv.entry.prefix_cache.?;
             hc.flushPendingDisk(arch_handle.trunk(sv.entry.handle.?).s);

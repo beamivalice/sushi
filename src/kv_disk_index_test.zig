@@ -11,6 +11,7 @@ const write_stats = @import("disk_write_stats.zig");
 const kv_disk_fs = @import("kv_disk_fs.zig");
 const disk = @import("kv_disk_cache.zig");
 const util = @import("kv_disk_helpers_test.zig");
+const expectError = @import("test_expect.zig").expectError;
 
 const KVCache = trunk.KVCache;
 const SSMCacheEntry = trunk.SSMCacheEntry;
@@ -763,7 +764,7 @@ test "DiskTier write counters: the synchronous manifest write counts meta on suc
         .ssm_bytes = &no_sz,
         .last_used = 0,
     };
-    try testing.expectError(error.FileNotFound, tier.writeMeta(e));
+    try expectError(error.FileNotFound, tier.writeMeta(e));
     const missing_dir = tier.stats.snapshot();
     try testing.expect(missing_dir.failed > 0);
     try testing.expectEqual(@as(u64, 0), missing_dir.totalWritten());
@@ -2825,20 +2826,20 @@ test "EntryPath: formats every entry file path without heap allocation and retur
     // Overflow during init: root + "/e1/" > max_path_bytes.
     var long_root: [std.fs.max_path_bytes]u8 = @splat('a');
     long_root[0] = '/';
-    try testing.expectError(error.NameTooLong, EntryPath.init(&long_root, 1));
-    try testing.expectError(error.NameTooLong, EntryPath.init(long_root[0 .. std.fs.max_path_bytes - 3], 1));
+    try expectError(error.NameTooLong, EntryPath.init(&long_root, 1));
+    try expectError(error.NameTooLong, EntryPath.init(long_root[0 .. std.fs.max_path_bytes - 3], 1));
 
     // Exact-fit prefix leaves 0 bytes for any non-empty filename tail.
     var tight = try EntryPath.init(long_root[0 .. std.fs.max_path_bytes - 4], 1);
     try testing.expectEqual(std.fs.max_path_bytes, tight.dirSlash().len);
-    try testing.expectError(error.NameTooLong, tight.file("a"));
-    try testing.expectError(error.NameTooLong, tight.chunk(0));
+    try expectError(error.NameTooLong, tight.file("a"));
+    try expectError(error.NameTooLong, tight.chunk(0));
 
     // Room for short name, overflow for longer chunk filename.
     var near = try EntryPath.init(long_root[0 .. std.fs.max_path_bytes - 14], 1);
     try testing.expectEqual(std.fs.max_path_bytes - 1, (try near.file("meta.json")).len);
-    try testing.expectError(error.NameTooLong, near.chunk(0));
-    try testing.expectError(error.NameTooLong, near.ssm(128));
+    try expectError(error.NameTooLong, near.chunk(0));
+    try expectError(error.NameTooLong, near.ssm(128));
 }
 
 test "DiskTier: cutEntryTo write failure on tokens.bin or meta.json never leaves stale metadata pointing at deleted chunks on restart" {
@@ -3584,7 +3585,7 @@ test "DiskTier kvp: a planted symlink anywhere under kvp/ is refused, never foll
     const moved = try std.fmt.bufPrintSentinel(&rn2, "{s}/kvp/real_copy", .{tier.root}, 0);
     try testing.expectEqual(@as(c_int, 0), std.c.rename(real.ptr, moved.ptr));
     try testing.expectEqual(@as(c_int, 0), std.c.symlink(moved.ptr, real.ptr));
-    try testing.expectError(error.SymlinkRejected, tier.adoptSealedKvp(a, null, 0, 0));
+    try expectError(error.SymlinkRejected, tier.adoptSealedKvp(a, null, 0, 0));
     try testing.expectEqual(@as(u64, 0), tier.kvp_live_bytes);
     try testing.expectEqual(@as(u64, 0), tier.entries.items[0].kvp_bytes);
     // A live-file name that is a link is refused for the rename adoption too.
@@ -3593,10 +3594,10 @@ test "DiskTier kvp: a planted symlink anywhere under kvp/ is refused, never foll
     var lk: [std.fs.max_path_bytes:0]u8 = undefined;
     const live = try std.fmt.bufPrintSentinel(&lk, "{s}/kvp/live_r1_g1.kvp", .{tier.root}, 0);
     try testing.expectEqual(@as(c_int, 0), std.c.symlink(real.ptr, live.ptr));
-    try testing.expectError(error.SymlinkRejected, tier.adoptSealedKvp(a, "live_r1_g1.kvp", 0, 0));
+    try expectError(error.SymlinkRejected, tier.adoptSealedKvp(a, "live_r1_g1.kvp", 0, 0));
     // A name that is not a live page file never reaches rename.
-    try testing.expectError(error.InvalidArgument, tier.adoptSealedKvp(a, "../e1.kvp", 0, 0));
-    try testing.expectError(error.InvalidArgument, tier.adoptSealedKvp(a, "e1.kvp", 0, 0));
+    try expectError(error.InvalidArgument, tier.adoptSealedKvp(a, "../e1.kvp", 0, 0));
+    try expectError(error.InvalidArgument, tier.adoptSealedKvp(a, "e1.kvp", 0, 0));
     // The whole directory a link: every operation is refused.
     var kd: [std.fs.max_path_bytes:0]u8 = undefined;
     var kd2: [std.fs.max_path_bytes:0]u8 = undefined;
@@ -3605,8 +3606,8 @@ test "DiskTier kvp: a planted symlink anywhere under kvp/ is refused, never foll
     try testing.expectEqual(@as(c_int, 0), std.c.unlink(live.ptr));
     try testing.expectEqual(@as(c_int, 0), std.c.rename(kvp_dir.ptr, kvp_away.ptr));
     try testing.expectEqual(@as(c_int, 0), std.c.symlink(kvp_away.ptr, kvp_dir.ptr));
-    try testing.expectError(error.SymlinkRejected, tier.adoptSealedKvp(a, null, 0, 0));
-    try testing.expectError(error.KvpEntryNotFound, tier.openKvpBase(a));
+    try expectError(error.SymlinkRejected, tier.adoptSealedKvp(a, null, 0, 0));
+    try expectError(error.KvpEntryNotFound, tier.openKvpBase(a));
     try testing.expectEqual(@as(c_int, 0), std.c.unlink(kvp_dir.ptr));
     try testing.expectEqual(@as(c_int, 0), std.c.rename(kvp_away.ptr, kvp_dir.ptr));
     // And with the real directory back the same adopt now works.
@@ -3633,7 +3634,7 @@ test "DiskTier kvp: c > 1 readers hold entries against the budget until every on
     var r2 = try tier.openKvpBase(2);
     try testing.expect(r1a.kvp_fd >= 0 and r1a.kvi_fd >= 0 and r1a.kvp_bytes > 0);
     try testing.expect(tier.isKvpPinned(1) and tier.isKvpPinned(2) and !tier.isKvpPinned(3));
-    try testing.expectError(error.KvpEntryNotFound, tier.openKvpBase(99));
+    try expectError(error.KvpEntryNotFound, tier.openKvpBase(99));
     // The cap fits the newest entry's sidecar and no more: e3 (unpinned, not newest) goes at once; pinned e1/e2 stay.
     tier.max_bytes = (tier.budgetBytes() - tier.kvp_live_bytes) + tier.kvp_live_bytes / 4;
     tier.enforceBudget();
@@ -3716,9 +3717,9 @@ test "DiskTier kvp: adopt promotes a live page file by rename (same inode, no co
     const kvi_to = try std.fmt.bufPrintSentinel(&t2, "{s}/kvp/e7.kvi", .{tier.root}, 0);
     try testing.expectEqual(@as(c_int, 0), std.c.rename(kvi_from.ptr, kvi_to.ptr));
     const inode = kvpInode(&tier, "live_r2_g3.kvp").?;
-    try testing.expectError(error.KvpEntryNotFound, tier.adoptSealedKvp(12345, "live_r2_g3.kvp", 0, 0));
+    try expectError(error.KvpEntryNotFound, tier.adoptSealedKvp(12345, "live_r2_g3.kvp", 0, 0));
     try testing.expect(kvpFileExists(&tier, "live_r2_g3.kvp")); // the refused adopt moved nothing
-    try testing.expectError(error.KvpSizeMismatch, tier.adoptSealedKvp(id, "live_r2_g3.kvp", 0, 12345));
+    try expectError(error.KvpSizeMismatch, tier.adoptSealedKvp(id, "live_r2_g3.kvp", 0, 12345));
     try testing.expectEqual(@as(u64, 0), tier.kvp_live_bytes);
     try tier.adoptSealedKvp(id, "live_r2_g3.kvp", 0, 0);
     try testing.expect(!kvpFileExists(&tier, "live_r2_g3.kvp"));

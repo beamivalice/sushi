@@ -5,6 +5,7 @@ const testing = std.testing;
 const prefill_plan = @import("prefill_plan.zig");
 
 const settings_resolve = @import("settings_resolve.zig");
+const expectError = @import("test_expect.zig").expectError;
 const naxAvailable = @import("nax_gate.zig").verifyQmmNaxAvailable;
 const MAX_BATCH_ROWS = @import("kv_cache.zig").MAX_BATCH_ROWS;
 
@@ -380,7 +381,7 @@ test "hc_prefill: sigmoidTable refuses active arena miss without double-free or 
     {
         try core.beginNarrow();
         errdefer core.abortNarrow();
-        try testing.expectError(error.CacheFillDry, sigmoidTable(s));
+        try expectError(error.CacheFillDry, sigmoidTable(s));
         try testing.expect(sigmoid_tables.get(1, {}) == null);
         try core.endNarrow();
     }

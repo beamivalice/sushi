@@ -4,6 +4,7 @@
 const std = @import("std");
 const exl3 = @import("sushi_exl3");
 const hy4_held = @import("hy4_held.zig");
+const expectError = @import("../test_expect.zig").expectError;
 
 const tile_layout = exl3.group_layout;
 
@@ -265,7 +266,7 @@ test "hy4 pair-major: a pack of the pack order is refused by name at parse, nami
         var buf: [std.fs.max_path_bytes]u8 = undefined;
         const path = try tmpPath(&tmp, &buf);
         if (c.want) |err| {
-            try testing.expectError(err, model_parse.parseConfig(io, a, path));
+            try expectError(err, model_parse.parseConfig(io, a, path));
         } else {
             var config = try model_parse.parseConfig(io, a, path);
             defer config.deinit(a);

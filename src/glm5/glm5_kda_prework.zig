@@ -4,6 +4,7 @@ const mlx = @import("../mlx.zig");
 const metal_def = @import("../metal_def.zig");
 const side_cache = @import("sushi_exl3").side_cache;
 const unary = @import("glm5_kda_fused.zig");
+const expectError = @import("../test_expect.zig").expectError;
 const Arr = mlx.mlx_array;
 pub const Inputs = struct {
     qkv: Arr,
@@ -652,7 +653,7 @@ test "GLM KDA tree prework rejects malformed parents and checked geometry" {
     };
     const before = treeDispatchCount();
     for ([_][]const i32{ &.{}, &.{0}, &.{ -1, 1, 0 }, &.{ -1, -1, 0 }, &.{ -1, 2, 0 }, &.{-1} }) |parents|
-        try std.testing.expectError(error.InvalidGlmDraftTree, applyTree(ops.s, in, parents));
+        try expectError(error.InvalidGlmDraftTree, applyTree(ops.s, in, parents));
     var bad = in;
     bad.heads = std.math.maxInt(c_int);
     try std.testing.expect((try applyTree(ops.s, bad, &.{ -1, 0, 1 })) == null);

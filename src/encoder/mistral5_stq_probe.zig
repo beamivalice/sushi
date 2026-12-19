@@ -1,4 +1,5 @@
 const std = @import("std");
+const expectError = @import("test_expect.zig").expectError;
 const base = @import("mlx_host").mistral5_pack;
 const t = std.testing;
 
@@ -290,7 +291,7 @@ pub fn run(gpa: Alloc, io: Io, opts: Options) !void {
 }
 
 test "M5 hybrid probe CPU entry rejects absent input before spawn" {
-    try t.expectError(error.FileNotFound, run(t.allocator, t.io, .{ .partial = "" }));
+    try expectError(error.FileNotFound, run(t.allocator, t.io, .{ .partial = "" }));
 }
 
 test "M5 hybrid probe position weighted categories and p95" {
@@ -382,5 +383,5 @@ test "M5 hybrid probe preserves compare fields and checks position totals" {
         \\{"mean_kld":0.01,"mean_top1":1,"mean_cosine_similarity":0.99,"positions":2,"prompts":[{"id":"a","kld":0.01,"top1":1,"positions":1,"per_position_kld":[0.01]}]}
     ;
     const score = try json.parseFromSliceLeaky(Compare, a, raw, .{ .ignore_unknown_fields = true });
-    try t.expectError(error.InvalidKld, summary(a, score, 0.01, &.{true}, null));
+    try expectError(error.InvalidKld, summary(a, score, 0.01, &.{true}, null));
 }

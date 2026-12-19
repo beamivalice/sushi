@@ -30,6 +30,7 @@ const spec_types = @import("spec_types.zig");
 const registry = @import("arch/registry.zig");
 const generate_mod = @import("generate.zig");
 const exl3 = @import("sushi_exl3");
+const expectError = @import("test_expect.zig").expectError;
 
 const Trunk = trunk.Trunk;
 const Tokenizer = tokenizer_mod.Tokenizer;
@@ -1835,7 +1836,7 @@ test "PrefillJob.step returns error.Cancelled on a 1-token prompt and at pos == 
     job1.ssm_cp_offset = 10;
     job1.ssm_checkpoints = .empty;
     job1.options = .{ .cancel_flag = &cancel, .cancelled_checkpoint_sink = &sink };
-    try testing.expectError(error.Cancelled, job1.step(0));
+    try expectError(error.Cancelled, job1.step(0));
     try testing.expectEqual(@as(usize, 0), sink.forwarded);
 
     // pos == loop_end after chunks forwarded: step must abort before closePrefix and salvage forwarded progress.
@@ -1851,7 +1852,7 @@ test "PrefillJob.step returns error.Cancelled on a 1-token prompt and at pos == 
     job2.ssm_checkpoints = .empty;
     job2.ctx = .{ .cache = undefined, .moe_seq_offset = undefined, .ssm_entries = null, .capture_hidden = null, .vision_embeddings = null };
     job2.options = .{ .cancel_flag = &cancel, .cancelled_checkpoint_sink = &sink };
-    try testing.expectError(error.Cancelled, job2.step(0));
+    try expectError(error.Cancelled, job2.step(0));
     try testing.expectEqual(@as(usize, 12), sink.forwarded);
 
     // Cancelled between step() returning .done and finish() (interleaved yieldBeforePrefillFinish):
@@ -1864,7 +1865,7 @@ test "PrefillJob.step returns error.Cancelled on a 1-token prompt and at pos == 
     job3.ssm_cp_offset = 10;
     job3.ssm_checkpoints = .empty;
     job3.options = .{ .cancel_flag = &cancel, .cancelled_checkpoint_sink = &sink };
-    try testing.expectError(error.Cancelled, job3.finish());
+    try expectError(error.Cancelled, job3.finish());
     try testing.expectEqual(.failed, job3.phase);
     try testing.expectEqual(@as(usize, 14), sink.forwarded);
 }
@@ -1924,7 +1925,7 @@ test "PrefillJob.init frees unadopted restored DFlash context on early error or 
         var active_with: usize = 0;
         _ = mlx.mlx_get_active_memory(&active_with);
         try testing.expect(active_with > base_active);
-        try testing.expectError(error.EmptyPrompt, PrefillJob.init(
+        try expectError(error.EmptyPrompt, PrefillJob.init(
             io,
             a,
             &xfm,
@@ -1944,7 +1945,7 @@ test "PrefillJob.init frees unadopted restored DFlash context on early error or 
     // (b) PromptTokenOutOfVocab
     {
         const restored = try makeRestored(a, s);
-        try testing.expectError(error.PromptTokenOutOfVocab, PrefillJob.init(
+        try expectError(error.PromptTokenOutOfVocab, PrefillJob.init(
             io,
             a,
             &xfm,
@@ -1986,7 +1987,7 @@ test "PrefillJob.init frees unadopted restored DFlash context on early error or 
     {
         const restored = try makeRestored(a, s);
         var failing = testing.FailingAllocator.init(a, .{ .fail_index = 0 });
-        try testing.expectError(error.OutOfMemory, PrefillJob.init(
+        try expectError(error.OutOfMemory, PrefillJob.init(
             io,
             failing.allocator(),
             &xfm,
@@ -2046,7 +2047,7 @@ test "PrefillJob transitions to .failed on error in step and allows idempotent d
     );
     defer job.deinit();
     try testing.expectEqual(.stepping, job.phase);
-    try testing.expectError(error.Cancelled, job.step(0));
+    try expectError(error.Cancelled, job.step(0));
     try testing.expectEqual(.failed, job.phase);
     job.deinit();
     try testing.expectEqual(.finished, job.phase);

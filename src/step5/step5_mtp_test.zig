@@ -26,6 +26,7 @@ const step5_contract = @import("step5_contract.zig");
 const step5_held = @import("step5_held.zig");
 const step5_fixtures = @import("step5_fixtures.zig");
 const fwd = @import("step5_forward.zig");
+const expectError = @import("../test_expect.zig").expectError;
 const Arr = mlx.mlx_array;
 
 const CoolerScope = struct {
@@ -485,7 +486,7 @@ test "step5 mtp: multi-round partial accept, ring wrap, rollback, and re-draft z
 
         // Mark at P = 48 (already wrapped 6x around window = 8), double-mark must fail cleanly.
         const mk1 = try st.mark(s);
-        try testing.expectError(error.Step5MtpMarkHeld, st.mark(s));
+        try expectError(error.Step5MtpMarkHeld, st.mark(s));
 
         var ref_caps1: [3]step5_mtp.StepCapture = @splat(.{});
         defer for (&ref_caps1) |*c| c.deinit();
@@ -540,7 +541,7 @@ test "step5 mtp: multi-round partial accept, ring wrap, rollback, and re-draft z
         // Stale epoch rollback fails cleanly.
         var stale = mk2;
         stale.epoch +%= 1;
-        try testing.expectError(error.Step5MtpMarkMismatch, st.rollback(&stale, s));
+        try expectError(error.Step5MtpMarkMismatch, st.rollback(&stale, s));
         st.dropMark(&mk2);
     }
 }
@@ -727,9 +728,9 @@ test "step5 mtp: missing MTP weights returns null cleanly and billing helpers ma
                 try missing_tensor.map.put(key, e.value_ptr.*);
             }
         }
-        try testing.expectError(error.Step5MtpPartialStack, step5_mtp.Drafter.init(a, &cfg, &trunc, .{}, non_gpu));
-        try testing.expectError(error.Step5MtpPartialStack, step5_mtp.Drafter.init(a, &cfg, &gapped, .{}, non_gpu));
-        try testing.expectError(error.Step5MtpTensorMissing, step5_mtp.Drafter.init(a, &cfg, &missing_tensor, .{}, non_gpu));
+        try expectError(error.Step5MtpPartialStack, step5_mtp.Drafter.init(a, &cfg, &trunc, .{}, non_gpu));
+        try expectError(error.Step5MtpPartialStack, step5_mtp.Drafter.init(a, &cfg, &gapped, .{}, non_gpu));
+        try expectError(error.Step5MtpTensorMissing, step5_mtp.Drafter.init(a, &cfg, &missing_tensor, .{}, non_gpu));
     }
 
     // Verify Step-5 `Ctx.verifyRowsMax` caps `[mtp] depth range` at 3 (not fallback 8) when exposed.
@@ -816,7 +817,7 @@ test "step5 mtp: step5_drafter slot contract, Rounds instantiation, and rollback
     };
     ctx.arch_ctx.step5.request = &req;
 
-    try testing.expectError(error.Step5PointMismatch, step5_drafter.finishGroupVerify(&xfm, &ctx, 0));
+    try expectError(error.Step5PointMismatch, step5_drafter.finishGroupVerify(&xfm, &ctx, 0));
     try testing.expect(req.verify != null);
     try testing.expectEqual(@as(usize, 4), req.pos);
 

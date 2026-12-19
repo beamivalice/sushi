@@ -16,6 +16,7 @@ const admission = @import("../arch/config.zig");
 const registry = @import("../arch/registry.zig");
 const traits = @import("../arch/traits.zig");
 const tp = @import("../tp.zig");
+const expectError = @import("../test_expect.zig").expectError;
 const Trunk = trunk.Trunk;
 
 pub const model_types = chat.model_types;
@@ -878,6 +879,6 @@ test "dsv41 arch: reconfigSeats enforces joined plan and PassFixed slot_cap boun
     // makePassFixed OOM leaves m.pass_fixed == null (no dangling pointer / UAF).
     m.gpa = t.failing_allocator;
     defer m.gpa = t.allocator;
-    try t.expectError(error.OutOfMemory, m.makePassFixed(64));
+    try expectError(error.OutOfMemory, m.makePassFixed(64));
     try t.expect(m.pass_fixed == null);
 }

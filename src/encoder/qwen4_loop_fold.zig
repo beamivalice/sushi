@@ -29,6 +29,7 @@ const pack = @import("pack.zig");
 const pool_mod = @import("pool.zig");
 const st = @import("safetensors.zig");
 const stages_mod = @import("stages.zig");
+const expectError = @import("test_expect.zig").expectError;
 const qwen4_loop = host.qwen4_loop;
 
 pub const Options = struct {
@@ -555,5 +556,5 @@ test "qwen4_loop_fold: relative pack_dir is canonicalized before parseConfig" {
     const rel = tmp_abs[cwd_abs.len + 1 ..];
     try testing.expect(!std.fs.path.isAbsolute(rel));
     // Reaches parseConfig and refuses non-qwen4 model_type instead of tripping isAbsolute / InvalidPackModelPath.
-    try testing.expectError(error.ArchitectureNotConvertible, run(testing.allocator, io, .{ .pack_dir = rel }, null));
+    try expectError(error.ArchitectureNotConvertible, run(testing.allocator, io, .{ .pack_dir = rel }, null));
 }

@@ -23,6 +23,7 @@ const pool_mod = @import("pool.zig");
 const source = @import("source.zig");
 const st = @import("safetensors.zig");
 const stages_mod = @import("stages.zig");
+const expectError = @import("test_expect.zig").expectError;
 
 const dsv_loop = host.dsv41_model.loop_mod;
 const dsv_lora = host.dsv41_model.lora_mod;
@@ -1316,8 +1317,8 @@ test "dspark fold: GramReader loads F64 and F32 Grams, normalizes by mean diag, 
 
     try testing.expect((try gr.loadNormalizedF32("mtp.0.missing.gram", 2)) == null);
     try testing.expect((try gr.loadNormalizedF32("mtp.0.ffn_in.gram", 2)) == null);
-    try testing.expectError(error.FoldGramShapeMismatch, gr.loadNormalizedF32("mtp.0.attn_in.gram", 4));
-    try testing.expectError(error.FoldGramNonFinite, gr.loadNormalizedF32("mtp.0.bad.gram", 2));
+    try expectError(error.FoldGramShapeMismatch, gr.loadNormalizedF32("mtp.0.attn_in.gram", 4));
+    try expectError(error.FoldGramNonFinite, gr.loadNormalizedF32("mtp.0.bad.gram", 2));
 }
 
 test "dspark fold: parseAdapterScale and applyLoraIfPresent validate metadata, shapes, half-pairs, and exact f64 merge" {
@@ -1363,18 +1364,18 @@ test "dspark fold: parseAdapterScale and applyLoraIfPresent validate metadata, s
     try testing.expectApproxEqAbs(@as(f32, 27.0), w[1], 1e-6);
 
     try testing.expect(!(try applyLoraIfPresent(a, &sf, "mtp.0.absent", &w, 3, 2, sc)));
-    try testing.expectError(error.DsparkAdapterMalformed, applyLoraIfPresent(a, &sf, "mtp.0.half", &w, 1, 2, sc));
-    try testing.expectError(error.DsparkAdapterShape, applyLoraIfPresent(a, &sf, "mtp.0.main_proj", &w, 2, 2, sc));
-    try testing.expectError(error.DsparkAdapterNonFinite, applyLoraIfPresent(a, &sf, "mtp.0.nan", &w, 3, 2, sc));
+    try expectError(error.DsparkAdapterMalformed, applyLoraIfPresent(a, &sf, "mtp.0.half", &w, 1, 2, sc));
+    try expectError(error.DsparkAdapterShape, applyLoraIfPresent(a, &sf, "mtp.0.main_proj", &w, 2, 2, sc));
+    try expectError(error.DsparkAdapterNonFinite, applyLoraIfPresent(a, &sf, "mtp.0.nan", &w, 3, 2, sc));
 
     // BF16 finiteness guard for merged Markov head tensors.
     const ok_bf16 = [_]u16{ 0x0000, 0x3F80, 0xBF80, 0x7F7F }; // 0, 1, -1, max finite
     const inf_bf16 = [_]u16{ 0x3F80, 0x7F80 }; // +Inf
     const nan_bf16 = [_]u16{ 0x3F80, 0x7FC0 }; // qNaN
     try checkBf16Finite(std.mem.sliceAsBytes(&ok_bf16));
-    try testing.expectError(error.DsparkMarkovNonFinite, checkBf16Finite(std.mem.sliceAsBytes(&inf_bf16)));
-    try testing.expectError(error.DsparkMarkovNonFinite, checkBf16Finite(std.mem.sliceAsBytes(&nan_bf16)));
-    try testing.expectError(error.DsparkMarkovShape, checkBf16Finite(&[_]u8{ 0x00, 0x3F, 0x80 }));
+    try expectError(error.DsparkMarkovNonFinite, checkBf16Finite(std.mem.sliceAsBytes(&inf_bf16)));
+    try expectError(error.DsparkMarkovNonFinite, checkBf16Finite(std.mem.sliceAsBytes(&nan_bf16)));
+    try expectError(error.DsparkMarkovShape, checkBf16Finite(&[_]u8{ 0x00, 0x3F, 0x80 }));
 }
 
 test "dspark fold: f32ToBf16 RNE and processExtras convert all v2 extras to canonical dtypes/shapes and reject corrupt inputs" {
@@ -1491,14 +1492,14 @@ test "dspark fold: f32ToBf16 RNE and processExtras convert all v2 extras to cano
         defer a.free(raw);
         var sf = try st.parse(a, raw);
         defer sf.deinit(a);
-        try testing.expectError(error.DsparkExtrasIncomplete, processExtras(a, &sf, geom, null));
+        try expectError(error.DsparkExtrasIncomplete, processExtras(a, &sf, geom, null));
     }
     {
         const raw = try makeExtras(a, io, tmp.dir, "nan.st", geom, false, false, true);
         defer a.free(raw);
         var sf = try st.parse(a, raw);
         defer sf.deinit(a);
-        try testing.expectError(error.DsparkExtrasNonFinite, processExtras(a, &sf, geom, null));
+        try expectError(error.DsparkExtrasNonFinite, processExtras(a, &sf, geom, null));
     }
 }
 
@@ -1566,16 +1567,16 @@ test "dspark fold: vectorized finite scans, Gram scalers, and F32->BF16 match sc
             // Non-finite detection in last lane (covers both vector and tail paths).
             std.mem.writeInt(u32, f32_bytes[(n - 1) * 4 ..][0..4], @bitCast(std.math.nan(f32)), .little);
             try t.expect(!isLeF32Finite(f32_bytes));
-            try t.expectError(error.DsparkAdapterNonFinite, copyF32FiniteSlice(a, f32_bytes));
-            try t.expectError(error.DsparkExtrasNonFinite, convertLeF32ToBf16Finite(f32_bytes, got_bf16));
+            try expectError(error.DsparkAdapterNonFinite, copyF32FiniteSlice(a, f32_bytes));
+            try expectError(error.DsparkExtrasNonFinite, convertLeF32ToBf16Finite(f32_bytes, got_bf16));
 
             // BF16 rounding overflow from finite f32 max (`3.4028235e38` -> BF16 +Inf).
             std.mem.writeInt(u32, f32_bytes[(n - 1) * 4 ..][0..4], @bitCast(std.math.floatMax(f32)), .little);
-            try t.expectError(error.DsparkExtrasNonFinite, convertLeF32ToBf16Finite(f32_bytes, got_bf16));
+            try expectError(error.DsparkExtrasNonFinite, convertLeF32ToBf16Finite(f32_bytes, got_bf16));
 
             // F64 -> F32 scaling overflow (`1e300 * 1.0` -> F32 Inf).
             std.mem.writeInt(u64, f64_bytes[(n - 1) * 8 ..][0..8], @bitCast(@as(f64, 1e300)), .little);
-            try t.expectError(error.FoldGramNonFinite, scaleLeF64ToF32Finite(f64_bytes, 1.0, got_scaled));
+            try expectError(error.FoldGramNonFinite, scaleLeF64ToF32Finite(f64_bytes, 1.0, got_scaled));
 
             std.mem.writeInt(u64, f64_bytes[(n - 1) * 8 ..][0..8], @bitCast(std.math.inf(f64)), .little);
             try t.expect(!isLeF64Finite(f64_bytes));

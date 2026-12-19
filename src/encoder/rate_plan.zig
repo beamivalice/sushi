@@ -7,6 +7,7 @@ const format = @import("sushi_exl3").format;
 const max_groups = @import("sushi_exl3").group_layout.max_groups;
 const convert = @import("convert.zig");
 const encode = @import("encode.zig");
+const expectError = @import("test_expect.zig").expectError;
 
 pub const plan_format = "exls-rate-plan-1";
 
@@ -154,7 +155,7 @@ test "rate plan: a malformed plan is refused" {
         "{\"format\":\"exls-rate-plan-1\",\"layers\":{\"5\":{\"gate_up\":[2,2],\"down\":[2,2]}}}",
         "{\"format\":\"exls-rate-plan-1\",\"layers\":{\"0\":{\"gate_up\":[2,2]}}}",
     };
-    for (bad) |text| try t.expectError(error.RatePlanInvalid, parse(t.allocator, text, 2, 2));
+    for (bad) |text| try expectError(error.RatePlanInvalid, parse(t.allocator, text, 2, 2));
 }
 
 test "rate plan: a rate the GPU search cannot run is refused by name, and the ends of its range are not" {
@@ -164,7 +165,7 @@ test "rate plan: a rate the GPU search cannot run is refused by name, and the en
     for ([_][]const u8{ "2.0625,2", "1,1", "1.375,2", "1.4375,2" }) |gate_up| {
         const text = try std.fmt.allocPrint(t.allocator, "{s}{s}{s}", .{ head, gate_up, tail });
         defer t.allocator.free(text);
-        try t.expectError(error.RatePlanRateUnsupported, parse(t.allocator, text, 2, 2));
+        try expectError(error.RatePlanRateUnsupported, parse(t.allocator, text, 2, 2));
     }
     const text = try std.fmt.allocPrint(t.allocator, "{s}1.5,8{s}", .{ head, tail });
     defer t.allocator.free(text);

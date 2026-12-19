@@ -496,7 +496,7 @@ test "ModelRegistry: a shutdown ends a wait on a loading or evicting entry and a
         }
         t.join();
         try testing.expect(answered);
-        try testing.expectError(error.Shutdown, w.got.?);
+        try expectError(error.Shutdown, w.got.?);
     }
     // The drain an unload waits in, its model held by a request a shutdown has not ended yet.
     var reg = try ModelRegistry.init(testing.allocator, testing.io, null, 3, 0, null);
@@ -522,7 +522,7 @@ test "ModelRegistry: a shutdown ends a wait on a loading or evicting entry and a
         var waiting: @import("test_wait.zig").Bounded = .{ .what = "the drain to wait on the entry" };
         while (reg.state_waiters.load(.acquire) == 0) try waiting.tick();
     }
-    try testing.expectError(error.Shutdown, drained);
+    try expectError(error.Shutdown, drained);
 }
 
 test "ModelRegistry: a startup load that fails reaches the waiting request by name" {
@@ -1483,7 +1483,7 @@ test "ModelRegistry: a rescan drops a model whose folder is gone, keeps one a lo
     const listed = try reg.snapshot(testing.allocator);
     defer testing.allocator.free(listed);
     for (listed) |m| try testing.expect(!std.mem.eql(u8, m.id, "org/gone"));
-    try testing.expectError(error.UnknownModelId, reg.resolveEntry("org/gone"));
+    try expectError(error.UnknownModelId, reg.resolveEntry("org/gone"));
 
     // The folder comes back: the next rescan lists it again.
     try tmp.dir.createDirPath(io, "org/gone");
@@ -2294,7 +2294,7 @@ test "a load claims only an entry the registry still lists: one a rescan retired
     {
         reg.mutex.lockUncancelable(io);
         defer reg.mutex.unlock(io);
-        try testing.expectError(error.EntryRetired, attempt.claimLocked());
+        try expectError(error.EntryRetired, attempt.claimLocked());
     }
     try testing.expectEqual(LoadState.unloaded, b.state);
     try testing.expectEqual(@as(u64, 0), reg.current_resident_bytes);
@@ -2597,7 +2597,7 @@ test "ModelRegistry: waitForRefcountZeroLocked ends with error.Shutdown on begin
         std.debug.print("waitForRefcountZeroLocked waiting on beginShutdown did not wake within 10000 ms\n", .{});
         return error.WaitOutlivedShutdown;
     }
-    try testing.expectError(error.Shutdown, w.got);
+    try expectError(error.Shutdown, w.got);
 }
 
 test "ModelRegistry: a load a memory budget refuses at its chunk or seal is a refusal, not the pack's stored failure, and a request answers it as insufficient memory" {
@@ -2830,7 +2830,7 @@ test "R4M-04: retireLocked clears retired explicit default and promotes live cha
         try testing.expectEqual(@as(u32, 1), stats.removed);
         try testing.expectEqualStrings("", reg.default_id);
         try testing.expectEqual(DefaultSource.none, reg.default_source);
-        try testing.expectError(error.NoDefaultModel, reg.resolveEntry("sushi"));
+        try expectError(error.NoDefaultModel, reg.resolveEntry("sushi"));
 
         const beta = reg.peek("beta") orelse return error.TestUnexpectedResult;
         const cfg = try testing.allocator.create(model_mod.ModelConfig);
@@ -3187,7 +3187,7 @@ test "issue #1155: registerLaunchFolderWithAlias registers, renames discovered e
         try testing.expectEqual(entry, try reg.resolveEntry(""));
         try testing.expectEqual(entry, try reg.resolveEntry("sushi"));
         try testing.expectEqual(entry, try reg.resolveEntry("claude-sonnet-4-5"));
-        try testing.expectError(error.UnknownModelId, reg.resolveEntry("SoloPack"));
+        try expectError(error.UnknownModelId, reg.resolveEntry("SoloPack"));
     }
 
     // 2. Discovered folder gets renamed in-place to alias, survives rescan without duplication,
@@ -3198,7 +3198,7 @@ test "issue #1155: registerLaunchFolderWithAlias registers, renames discovered e
         defer reg.deinit();
 
         // Conflict with another discovered model refuses cleanly without mutating registry.
-        try testing.expectError(error.AliasConflict, reg.registerLaunchFolderWithAlias(model_a_path, "beamster/ModelB"));
+        try expectError(error.AliasConflict, reg.registerLaunchFolderWithAlias(model_a_path, "beamster/ModelB"));
         try testing.expect(reg.peek("beamster/ModelA") != null);
         try testing.expect(reg.peek("beamster/ModelB") != null);
         try testing.expectEqual(@as(usize, 2), reg.entries.count());
@@ -3226,11 +3226,11 @@ test "issue #1155: registerLaunchFolderWithAlias registers, renames discovered e
         try testing.expect(reg.peek("beamster/ModelA") == null);
 
         // External folder colliding with an existing registered ID also refuses with AliasConflict.
-        try testing.expectError(error.AliasConflict, reg.registerLaunchFolderWithAlias(solo_path, "beamster/ModelB"));
-        try testing.expectError(error.AliasConflict, reg.registerLaunchFolderWithAlias(solo_path, "openai/gpt-4o"));
+        try expectError(error.AliasConflict, reg.registerLaunchFolderWithAlias(solo_path, "beamster/ModelB"));
+        try expectError(error.AliasConflict, reg.registerLaunchFolderWithAlias(solo_path, "openai/gpt-4o"));
         // Empty alias is refused defensively so no unreachable empty key enters the map.
-        try testing.expectError(error.InvalidAlias, reg.registerLaunchFolderWithAlias(model_a_path, ""));
-        try testing.expectError(error.InvalidAlias, reg.registerLaunchFolderWithAlias(solo_path, ""));
+        try expectError(error.InvalidAlias, reg.registerLaunchFolderWithAlias(model_a_path, ""));
+        try expectError(error.InvalidAlias, reg.registerLaunchFolderWithAlias(solo_path, ""));
     }
 }
 

@@ -18,6 +18,7 @@ const tokenizer_mod = @import("../text/tokenizer.zig");
 const step5_config = @import("step5_config.zig");
 const step5_flags = @import("step5_flags.zig");
 const layer_major = @import("step5_layer_major.zig");
+const expectError = @import("../test_expect.zig").expectError;
 
 const has_step5_config = @hasField(model.ModelConfig, "step5");
 const has_step5_state = @hasField(@FieldType(@import("../trunk.zig").Trunk, "arch_state"), "step5");
@@ -219,16 +220,16 @@ test "kld: step5_vl takes its supported KV widths (off, kv8/6/4 group 64) and re
     const config = model.ModelConfig{ .model_type = "step5_vl" };
     try refuse(&config, .{});
     for ([_]u8{ 8, 6, 4 }) |bits| try refuse(&config, .{ .kv_quant_config = kv_quant.KVQuantConfig.affine(bits) });
-    for ([_]u8{ 2, 5 }) |bits| try testing.expectError(error.Step5KvQuantUnsupported, refuse(&config, .{ .kv_quant_config = .{ .scheme = .affine, .bits = bits, .group_size = 64 } }));
+    for ([_]u8{ 2, 5 }) |bits| try expectError(error.Step5KvQuantUnsupported, refuse(&config, .{ .kv_quant_config = .{ .scheme = .affine, .bits = bits, .group_size = 64 } }));
     var wide = kv_quant.KVQuantConfig.affine(8);
     wide.group_size = 128;
-    try testing.expectError(error.Step5KvQuantUnsupported, refuse(&config, .{ .kv_quant_config = wide }));
-    try testing.expectError(error.Step5HasNoQwenGdnState, refuse(&config, .{ .qwen_gdn_f32 = false }));
-    try testing.expectError(error.Step5HiddenCaptureUnsupported, refuse(&config, .{ .hidden_out = "/x" }));
-    try testing.expectError(error.Step5ImatrixCaptureUnsupported, refuse(&config, .{ .imatrix_out = "/x.safetensors" }));
-    try testing.expectError(error.Step5ExpertPickToleranceUnsupported, refuse(&config, .{ .command = .compare, .pick_tolerance = 0.2 }));
+    try expectError(error.Step5KvQuantUnsupported, refuse(&config, .{ .kv_quant_config = wide }));
+    try expectError(error.Step5HasNoQwenGdnState, refuse(&config, .{ .qwen_gdn_f32 = false }));
+    try expectError(error.Step5HiddenCaptureUnsupported, refuse(&config, .{ .hidden_out = "/x" }));
+    try expectError(error.Step5ImatrixCaptureUnsupported, refuse(&config, .{ .imatrix_out = "/x.safetensors" }));
+    try expectError(error.Step5ExpertPickToleranceUnsupported, refuse(&config, .{ .command = .compare, .pick_tolerance = 0.2 }));
     try refuse(&config, .{ .command = .compare, .cache_bias = .{ .raw = 0.5 } });
-    try testing.expectError(error.Step5DropExpertUnsupported, refuse(&config, .{ .command = .compare, .drop_expert = 8 }));
+    try expectError(error.Step5DropExpertUnsupported, refuse(&config, .{ .command = .compare, .drop_expert = 8 }));
 }
 
 test "kld: step5 beforeLoad refuses TF32=1, sets TF32=0 cleanly, and disables expert_union_within_cache on layer-major" {
@@ -242,7 +243,7 @@ test "kld: step5 beforeLoad refuses TF32=1, sets TF32=0 cleanly, and disables ex
     };
     _ = setenv("MLX_ENABLE_TF32", "1", 1);
     var config = model.ModelConfig{ .model_type = "step5_vl", .expert_union_within_cache = true };
-    try testing.expectError(error.Step5KldNeedsTf32Off, beforeLoad(&config, .{}));
+    try expectError(error.Step5KldNeedsTf32Off, beforeLoad(&config, .{}));
 
     const matmul = @import("../tensor/matmul.zig");
     if ((try matmul.gpu()).nax) {
@@ -253,7 +254,7 @@ test "kld: step5 beforeLoad refuses TF32=1, sets TF32=0 cleanly, and disables ex
         _ = unsetenv("MLX_ENABLE_TF32");
         matmul.cacheTf32ForTest(true);
         matmul.mlx_tf32_for_test = true;
-        try testing.expectError(error.Step5KldTf32AlreadyRead, beforeLoad(&config, .{}));
+        try expectError(error.Step5KldTf32AlreadyRead, beforeLoad(&config, .{}));
 
         _ = unsetenv("MLX_ENABLE_TF32");
         matmul.cacheTf32ForTest(true);
@@ -276,27 +277,27 @@ test "kld: step5 layer-major accepts lossless 1-row capture and refuses incompat
         try testing.expect(!try accepts(&cfg, .{ .command = .capture, .no_template = true, .tokens = 1 }));
         var bad = ok;
         bad.tokens = 4;
-        try testing.expectError(error.Step5LayerMajorNeedsOneRow, accepts(&cfg, bad));
+        try expectError(error.Step5LayerMajorNeedsOneRow, accepts(&cfg, bad));
         bad = ok;
         bad.kv_quant_config = kv_quant.KVQuantConfig.affine(8);
-        try testing.expectError(error.Step5LayerMajorNeedsBf16Kv, accepts(&cfg, bad));
+        try expectError(error.Step5LayerMajorNeedsBf16Kv, accepts(&cfg, bad));
         bad = ok;
         bad.no_template = false;
-        try testing.expectError(error.Step5CaptureNeedsLosslessStreaming, accepts(&cfg, bad));
+        try expectError(error.Step5CaptureNeedsLosslessStreaming, accepts(&cfg, bad));
         var margin = ok;
         margin.wired_margin_bytes = 0;
         try testing.expect(try accepts(&cfg, margin));
         margin.wired_margin_bytes = 1 << 30;
-        try testing.expectError(error.Step5CaptureNeedsLosslessStreaming, accepts(&cfg, margin));
+        try expectError(error.Step5CaptureNeedsLosslessStreaming, accepts(&cfg, margin));
         bad = ok;
         bad.imatrix_windows = 8;
-        try testing.expectError(error.Step5ImatrixWindowsUnsupported, accepts(&cfg, bad));
+        try expectError(error.Step5ImatrixWindowsUnsupported, accepts(&cfg, bad));
         bad = ok;
         bad.hidden_out = "/x";
-        try testing.expectError(error.Step5HiddenCaptureUnsupported, accepts(&cfg, bad));
+        try expectError(error.Step5HiddenCaptureUnsupported, accepts(&cfg, bad));
         bad = ok;
         bad.imatrix_out = "/x.safetensors";
-        try testing.expectError(error.Step5ImatrixCaptureUnsupported, accepts(&cfg, bad));
+        try expectError(error.Step5ImatrixCaptureUnsupported, accepts(&cfg, bad));
     }
     try testing.expect(!try accepts(&model.ModelConfig{ .model_type = "hy_v4_flash" }, .{ .command = .capture, .layer_major = true, .no_template = true, .tokens = 1 }));
 }
@@ -330,7 +331,7 @@ test "kld: step5 capture floor matches exact 2-slot-per-MoE-layer + full union w
     );
     try testing.expectEqual(@as(u16, 2), ledger.slots_per_layer);
     try testing.expectEqual(@as(u64, c.moe_num_experts) * got.per_expert, ledger.workspace_bytes);
-    try testing.expectError(error.SsdBudgetBelowResident, expert_plan.budgetLedger(
+    try expectError(error.SsdBudgetBelowResident, expert_plan.budgetLedger(
         got.floor - 1,
         resident,
         0,
@@ -445,7 +446,7 @@ test "kld: step5 captureFloorForConfig on grouped STQ (exl3_k4) pack bills union
         streamed_shape,
     );
     try testing.expectEqual(want_slots, ledger.slots_per_layer);
-    try testing.expectError(error.SsdBudgetBelowResident, expert_plan.budgetLedger(
+    try expectError(error.SsdBudgetBelowResident, expert_plan.budgetLedger(
         got.floor - 1,
         resident,
         0,
@@ -460,7 +461,7 @@ test "kld: step5 captureFloorForConfig on grouped STQ (exl3_k4) pack bills union
     // Confirm the old unshaped formula would fail `SsdBudgetBelowResident` on this grouped STQ pack.
     const old_unshaped_floor = try layer_major.floorBudget(&c, resident, got.per_expert, .{});
     try testing.expect(old_unshaped_floor < got.floor);
-    try testing.expectError(error.SsdBudgetBelowResident, expert_plan.budgetLedger(
+    try expectError(error.SsdBudgetBelowResident, expert_plan.budgetLedger(
         old_unshaped_floor,
         resident,
         0,

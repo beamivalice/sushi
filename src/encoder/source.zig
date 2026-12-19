@@ -2,6 +2,7 @@ const std = @import("std");
 const affine = @import("affine.zig");
 const format = @import("sushi_exl3").format;
 const st = @import("safetensors.zig");
+const expectError = @import("test_expect.zig").expectError;
 
 pub const Arch = enum {
     qwen4_exp,
@@ -807,7 +808,7 @@ test "source: a safetensors header whose data_offsets run backwards is refused" 
     std.mem.writeInt(u64, bytes[0..8], header.len, .little);
     @memcpy(bytes[8..], header);
     try tmp.dir.writeFile(io, .{ .sub_path = "model.safetensors", .data = &bytes });
-    try t.expectError(error.BadSafetensorsHeader, SafetensorsSource.open(t.allocator, io, tmp.dir));
+    try expectError(error.BadSafetensorsHeader, SafetensorsSource.open(t.allocator, io, tmp.dir));
 }
 
 test "source: BF16 and MXFP4 readers match the reference dequant fixtures" {
@@ -837,9 +838,9 @@ test "source: BF16 and MXFP4 readers match the reference dequant fixtures" {
     try publicFromMxfp4(mxfp4_w, mxfp4_s, 64, 128, mxfp4_pub_got);
     try t.expectEqualSlices(f32, mxfp4_pub_want, mxfp4_pub_got);
 
-    try t.expectError(error.NonFiniteSourceWeight, decodeFp8E4m3Byte(0x7F));
-    try t.expectError(error.NonFiniteSourceWeight, decodeFp8E4m3Byte(0xFF));
-    try t.expectError(error.NonFiniteSourceWeight, e8m0Value(0xFF));
+    try expectError(error.NonFiniteSourceWeight, decodeFp8E4m3Byte(0x7F));
+    try expectError(error.NonFiniteSourceWeight, decodeFp8E4m3Byte(0xFF));
+    try expectError(error.NonFiniteSourceWeight, e8m0Value(0xFF));
 }
 
 test "source: trunk affine quantization matches mlx_quantize bit for bit" {
@@ -872,8 +873,8 @@ test "source: architecture identification and per-tensor trunk rules match serve
     try t.expectEqual(Arch.qwen4_exp, try identifyConfigJson(t.allocator, "{\"model_type\":\"qwen4_exp\"}"));
     try t.expectEqual(Arch.mimo_v2, try identifyConfigJson(t.allocator, "{\"model_type\":\"mimo_v2\"}"));
     try t.expectEqual(Arch.glm5_next, try identifyConfigJson(t.allocator, "{\"model_type\":\"glm5_next\"}"));
-    try t.expectError(error.ArchitectureUnsupported, identifyConfigJson(t.allocator, "{\"model_type\":\"llama\"}"));
-    try t.expectError(error.UnknownSourceFormat, identifyConfigJson(t.allocator, "{}"));
+    try expectError(error.ArchitectureUnsupported, identifyConfigJson(t.allocator, "{\"model_type\":\"llama\"}"));
+    try expectError(error.UnknownSourceFormat, identifyConfigJson(t.allocator, "{}"));
 
     const q_in_proj_a = trunkSpecForTensor(.qwen4_exp, "language_model.model.layers.0.linear_attn.in_proj_a.weight", "BF16", &.{ 48, 2560 }, 8, 64);
     try t.expectEqual(@as(u32, 64), q_in_proj_a.affine.group_size);
@@ -906,7 +907,7 @@ test "source: SafetensorsSource streams per-expert public weights for Qwen, GLM 
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
     try tmp.dir.writeFile(io, .{ .sub_path = "model.gguf", .data = "GGUF" });
-    try t.expectError(error.ModelFormatUnsupported, identifySourceDir(t.allocator, io, tmp.dir));
+    try expectError(error.ModelFormatUnsupported, identifySourceDir(t.allocator, io, tmp.dir));
     try tmp.dir.deleteFile(io, "model.gguf");
     try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = "{\"model_type\":\"mimo_v2\"}" });
     try t.expectEqual(Arch.mimo_v2, try identifySourceDir(t.allocator, io, tmp.dir));
@@ -996,9 +997,9 @@ test "source: DeepSeek-V4.1 FP4 experts (I8 e2m1 pairs, F8_E8M0 per 32) read as 
     }
     var scratch: [dim * inter]f32 = undefined;
     var big: [dim * inter * 2]f32 = undefined;
-    try t.expectError(error.MissingTensor, src.readExpertPublic(t.allocator, .deepseek_v41, 3, false, .gate, 6, dim, inter, &scratch));
-    try t.expectError(error.BadShape, src.readExpertPublic(t.allocator, .deepseek_v41, 3, false, .gate, 5, dim, inter * 2, &big));
-    try t.expectError(error.MissingTensor, src.readExpertPublic(t.allocator, .deepseek_v41, 3, true, .gate, 5, dim, inter, &scratch));
+    try expectError(error.MissingTensor, src.readExpertPublic(t.allocator, .deepseek_v41, 3, false, .gate, 6, dim, inter, &scratch));
+    try expectError(error.BadShape, src.readExpertPublic(t.allocator, .deepseek_v41, 3, false, .gate, 5, dim, inter * 2, &big));
+    try expectError(error.MissingTensor, src.readExpertPublic(t.allocator, .deepseek_v41, 3, true, .gate, 5, dim, inter, &scratch));
 }
 
 test "source: a DeepSeek-V4.1 FP8 linear (E4M3 codes, one E8M0 scale per 32 x 32 block) and a BF16 one read as public [in, out]" {
@@ -1042,8 +1043,8 @@ test "source: a DeepSeek-V4.1 FP8 linear (E4M3 codes, one E8M0 scale per 32 x 32
     var got_b: [32 * 128]f32 = undefined;
     try src.readLinearPublic(t.allocator, "b", 32, 128, &got_b);
     for (0..32) |r| for (0..128) |c| try t.expectEqual(bfValue(r * 128 + c), got_b[c * 32 + r]);
-    try t.expectError(error.BadShape, src.readLinearPublic(t.allocator, "q", in, out, &got));
-    try t.expectError(error.MissingTensor, src.readLinearPublic(t.allocator, "nope", out, in, &got));
+    try expectError(error.BadShape, src.readLinearPublic(t.allocator, "q", in, out, &got));
+    try expectError(error.MissingTensor, src.readLinearPublic(t.allocator, "nope", out, in, &got));
 }
 
 fn bfValue(i: usize) f32 {
@@ -1111,9 +1112,9 @@ test "source: Step-5 bf16_split 3D routed experts identify and read as public [i
         try src.readExpertPublic(t.allocator, .step5_vl, 3, false, .down, e, I, H, &got_dn);
         for (0..H) |r| for (0..I) |c| try t.expectEqual(bfValue((e * H + r) * I + c + 5), got_dn[c * H + r]);
     }
-    try t.expectError(error.BadShape, src.readExpertPublic(t.allocator, .step5_vl, 3, false, .gate, E, H, I, &got_gu));
-    try t.expectError(error.MissingTensor, src.readExpertPublic(t.allocator, .step5_vl, 3, true, .gate, 0, H, I, &got_gu));
-    try t.expectError(error.MissingTensor, src.readExpertPublic(t.allocator, .step5_vl, 0, false, .gate, 0, H, I, &got_gu));
+    try expectError(error.BadShape, src.readExpertPublic(t.allocator, .step5_vl, 3, false, .gate, E, H, I, &got_gu));
+    try expectError(error.MissingTensor, src.readExpertPublic(t.allocator, .step5_vl, 3, true, .gate, 0, H, I, &got_gu));
+    try expectError(error.MissingTensor, src.readExpertPublic(t.allocator, .step5_vl, 0, false, .gate, 0, H, I, &got_gu));
 }
 
 test "source: preadAllChunked stitches multi-chunk reads, handles >2 GiB sparse offsets, and rejects truncation" {
@@ -1133,7 +1134,7 @@ test "source: preadAllChunked stitches multi-chunk reads, handles >2 GiB sparse 
     try preadAllChunked(f.handle, &got, 10, 7);
     try t.expectEqualSlices(u8, data[10..], &got);
     var long: [995]u8 = undefined;
-    try t.expectError(error.TruncatedSafetensors, preadAllChunked(f.handle, &long, 10, 7));
+    try expectError(error.TruncatedSafetensors, preadAllChunked(f.handle, &long, 10, 7));
 
     // Sparse file with bytes beyond 2 GiB verifies 64-bit off_t progression without allocating >2 GiB RAM.
     const high_off: u64 = (@as(u64, 2) << 30) + 123;
@@ -1180,7 +1181,7 @@ test "source: vectorized BF16 decode, transpose, finite scan, and MXFP4 decode m
             const saved = raw[n - 1];
             raw[n - 1] = bad_w;
             try t.expect(!isBf16SliceFinite(raw));
-            try t.expectError(error.NonFiniteSourceWeight, decodeBf16ToF32(raw, got));
+            try expectError(error.NonFiniteSourceWeight, decodeBf16ToF32(raw, got));
             raw[n - 1] = saved;
         }
     }
@@ -1210,10 +1211,10 @@ test "source: vectorized BF16 decode, transpose, finite scan, and MXFP4 decode m
 
         // Non-finite in vector interior and in tail.
         raw[rows * cols - 1] = 0x7F80;
-        try t.expectError(error.NonFiniteSourceWeight, publicFromBf16(raw, rows, cols, got));
+        try expectError(error.NonFiniteSourceWeight, publicFromBf16(raw, rows, cols, got));
         raw[rows * cols - 1] = 0x3F80;
         raw[0] = 0x7FC0;
-        try t.expectError(error.NonFiniteSourceWeight, publicFromBf16(raw, rows, cols, got));
+        try expectError(error.NonFiniteSourceWeight, publicFromBf16(raw, rows, cols, got));
     }
 
     // 3. publicFromMxfp4 over 1, 3, 4, 5, 7, 13 rows x 32/64 cols (including -0.0, scale=0, and overflow).
@@ -1248,7 +1249,7 @@ test "source: vectorized BF16 decode, transpose, finite scan, and MXFP4 decode m
             // Overflow: e8m0 code 254 (= 2^127) * e2m1 6.0 overflows f32 -> Inf -> NonFiniteSourceWeight.
             s[rows * scale_cols - 1] = 254;
             w[(rows - 1) * half_cols + (scale_cols - 1) * 16] = 0x07;
-            try t.expectError(error.NonFiniteSourceWeight, publicFromMxfp4(w, s, rows, cols, got));
+            try expectError(error.NonFiniteSourceWeight, publicFromMxfp4(w, s, rows, cols, got));
         }
     }
 }
@@ -1263,12 +1264,12 @@ test "source: publicFromMxfp4Bf16 matches publicFromMxfp4 bit-exact across edge 
     var dummy_out: [32]u16 = undefined;
     var dummy_w: [16]u8 = @splat(0);
     var dummy_s: [1]u8 = @splat(127);
-    try t.expectError(error.EmptyTensor, publicFromMxfp4Bf16(&dummy_w, &dummy_s, 0, 32, dummy_out[0..0]));
-    try t.expectError(error.EmptyTensor, publicFromMxfp4Bf16(&dummy_w, &dummy_s, 1, 0, dummy_out[0..0]));
-    try t.expectError(error.GeometryUnsupported, publicFromMxfp4Bf16(&dummy_w, &dummy_s, 1, 16, dummy_out[0..16]));
-    try t.expectError(error.ShapeMismatch, publicFromMxfp4Bf16(dummy_w[0..15], &dummy_s, 1, 32, &dummy_out));
-    try t.expectError(error.ShapeMismatch, publicFromMxfp4Bf16(&dummy_w, dummy_s[0..0], 1, 32, &dummy_out));
-    try t.expectError(error.ShapeMismatch, publicFromMxfp4Bf16(&dummy_w, &dummy_s, 1, 32, dummy_out[0..31]));
+    try expectError(error.EmptyTensor, publicFromMxfp4Bf16(&dummy_w, &dummy_s, 0, 32, dummy_out[0..0]));
+    try expectError(error.EmptyTensor, publicFromMxfp4Bf16(&dummy_w, &dummy_s, 1, 0, dummy_out[0..0]));
+    try expectError(error.GeometryUnsupported, publicFromMxfp4Bf16(&dummy_w, &dummy_s, 1, 16, dummy_out[0..16]));
+    try expectError(error.ShapeMismatch, publicFromMxfp4Bf16(dummy_w[0..15], &dummy_s, 1, 32, &dummy_out));
+    try expectError(error.ShapeMismatch, publicFromMxfp4Bf16(&dummy_w, dummy_s[0..0], 1, 32, &dummy_out));
+    try expectError(error.ShapeMismatch, publicFromMxfp4Bf16(&dummy_w, &dummy_s, 1, 32, dummy_out[0..31]));
 
     // Subnormal ±0.5 * 2^-126 = ±2^-127 (e8m0 code 1, e2m1 nibble 1/+0.5 and 9/-0.5) -> BF16 0x0040 / 0x8040.
     dummy_w[0] = 0x91; // low nibble = 1 (+0.5), high nibble = 9 (-0.5)
@@ -1279,7 +1280,7 @@ test "source: publicFromMxfp4Bf16 matches publicFromMxfp4 bit-exact across edge 
 
     // Scale 0xFF -> NonFiniteSourceWeight.
     dummy_s[0] = 0xFF;
-    try t.expectError(error.NonFiniteSourceWeight, publicFromMxfp4Bf16(&dummy_w, &dummy_s, 1, 32, &dummy_out));
+    try expectError(error.NonFiniteSourceWeight, publicFromMxfp4Bf16(&dummy_w, &dummy_s, 1, 32, &dummy_out));
 
     // Bit-exact match against publicFromMxfp4 across sub-tile, exact 32-tile, and tail row counts.
     for ([_]usize{ 1, 3, 4, 31, 32, 33, 37 }) |rows| {
@@ -1313,7 +1314,7 @@ test "source: publicFromMxfp4Bf16 matches publicFromMxfp4 bit-exact across edge 
             // Overflow: scale 254 * 6.0 -> Inf -> NonFiniteSourceWeight.
             s[rows * scale_cols - 1] = 254;
             w[(rows - 1) * half_cols + (scale_cols - 1) * 16] = 0x07;
-            try t.expectError(error.NonFiniteSourceWeight, publicFromMxfp4Bf16(w, s, rows, cols, got_bf16));
+            try expectError(error.NonFiniteSourceWeight, publicFromMxfp4Bf16(w, s, rows, cols, got_bf16));
         }
     }
 }

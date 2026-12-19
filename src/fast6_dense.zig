@@ -26,6 +26,7 @@ const nax_gate = @import("nax_gate.zig");
 const fast8_dense = @import("fast8_dense.zig");
 const fast6_g1_tables = @import("fast6_g1_tables.zig");
 const test_support = @import("test_support.zig");
+const expectError = @import("test_expect.zig").expectError;
 const testing = std.testing;
 
 pub const QuantizedActivation = fast8_dense.QuantizedActivation;
@@ -3521,11 +3522,11 @@ test "fast6_dense: linearPreQuant rejects tight NAX tiles and mismatched scale r
         defer _ = mlx.mlx_array_free(grouped);
         var qa = QuantizedActivation{ .xq = q, .xs = xs, .batch = 1, .rows = 9, .rpad = pad, .k = 128 };
         if (pad == 31) {
-            try testing.expectError(error.InvalidQuantizedActivation, linearPreQuant(s, qa, g1.w_arr, g1.sc_arr, .bfloat16));
-            try testing.expectError(error.InvalidQuantizedActivation, linearPreQuant(s, qa, v1.w_arr, v1.sc_arr, .bfloat16));
+            try expectError(error.InvalidQuantizedActivation, linearPreQuant(s, qa, g1.w_arr, g1.sc_arr, .bfloat16));
+            try expectError(error.InvalidQuantizedActivation, linearPreQuant(s, qa, v1.w_arr, v1.sc_arr, .bfloat16));
         } else {
             qa.xs = grouped;
-            try testing.expectError(error.InvalidQuantizedActivation, linearPreQuant(s, qa, v1.w_arr, v1.sc_arr, .bfloat16));
+            try expectError(error.InvalidQuantizedActivation, linearPreQuant(s, qa, v1.w_arr, v1.sc_arr, .bfloat16));
         }
     }
 }

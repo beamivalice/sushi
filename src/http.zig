@@ -7,6 +7,7 @@ const instr = @import("metrics.zig");
 const log = @import("log.zig");
 const server_state = @import("server_state.zig");
 const std = @import("std");
+const expectError = @import("test_expect.zig").expectError;
 const testing = std.testing;
 
 /// Thin re-export for callers outside the HTTP surface (e.g. `prefix_cache_admin.zig`).
@@ -492,9 +493,9 @@ test "bindAddress: localhost is loopback; wildcards stay" {
 }
 
 test "bindAddress: garbage is refused by name" {
-    try std.testing.expectError(error.InvalidHost, bindAddress("example.com", 80));
-    try std.testing.expectError(error.InvalidHost, bindAddress("999.1.2.3", 80));
-    try std.testing.expectError(error.InvalidHost, bindAddress("1.2.3", 80));
+    try expectError(error.InvalidHost, bindAddress("example.com", 80));
+    try expectError(error.InvalidHost, bindAddress("999.1.2.3", 80));
+    try expectError(error.InvalidHost, bindAddress("1.2.3", 80));
     var buf: [512]u8 = undefined;
     try std.testing.expectEqualStrings("invalid --host 'example.com'", startupRefusal(error.InvalidHost, "example.com", 80, &buf).?);
     try std.testing.expectEqualStrings("invalid --host '999.1.2.3'", startupRefusal(error.InvalidHost, "999.1.2.3", 80, &buf).?);

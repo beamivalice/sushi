@@ -36,6 +36,7 @@ const stream_pump = @import("stream_pump.zig");
 const tool_progress = @import("tool_progress.zig");
 const tool_syntax = @import("tool_syntax.zig");
 const server_state = @import("server_state.zig");
+const expectError = @import("test_expect.zig").expectError;
 
 const Tokenizer = tokenizer_mod.Tokenizer;
 const LoadedModel = model_registry_mod.LoadedModel;
@@ -3251,7 +3252,7 @@ test "L-89: readAnthropicMessages refuses missing or empty tool_use_id, id, or n
         var wire = WireMessages.init(t.allocator);
         defer wire.deinit();
         const msgs = parsed.value.object.get("messages").?.array.items;
-        try t.expectError(c.want, readAnthropicMessages(&wire, msgs, .{}));
+        try expectError(c.want, readAnthropicMessages(&wire, msgs, .{}));
     }
 }
 

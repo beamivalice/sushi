@@ -6,6 +6,7 @@ const model = @import("../model.zig");
 const chat = @import("../chat.zig");
 const arch_media = @import("../arch/media.zig");
 const buffers = @import("../tensor/plan/encode_media.zig");
+const expectError = @import("../test_expect.zig").expectError;
 const Ops = @import("../mlx_ops.zig").Ops;
 const Allocator = std.mem.Allocator;
 const patch = vision.patch;
@@ -214,7 +215,7 @@ test "mistral5 Tekken placement counts only image rows and ends each image" {
     try std.testing.expectEqual(6, try expand(a, &ids, 4, 6));
     try std.testing.expectEqual(1, try expand(a, &ids, 2, 2));
     try std.testing.expectEqualSlices(u32, &.{ 10, 10, 10, 12, 10, 10, 10, 13, 10, 13 }, ids.items);
-    try std.testing.expectError(error.InvalidImageGrid, expand(a, &ids, 3, 2));
+    try expectError(error.InvalidImageGrid, expand(a, &ids, 3, 2));
 }
 
 test "mistral5 float cubic RGB normalization and raster CHW patches" {

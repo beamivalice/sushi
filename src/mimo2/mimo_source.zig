@@ -1401,7 +1401,7 @@ test "mimo source refuses an EXL3 trellis the kernels cannot decode" {
     var config = try model_parse.parseConfig(io, t.allocator, path);
     defer config.deinit(t.allocator);
     config.expert_layout = .exl3_k4;
-    try t.expectError(error.Exl3TrellisGeometry, residentBytesWithConfig(io, t.allocator, path, &config));
+    try expectError(error.Exl3TrellisGeometry, residentBytesWithConfig(io, t.allocator, path, &config));
 }
 
 test "mimo source refuses an EXL3 shard whose stamp disagrees with the config" {
@@ -1441,7 +1441,7 @@ test "mimo source refuses an EXL3 shard whose stamp disagrees with the config" {
         config.expert_quant_window = case.window;
         if (case.rate) |r| config.expert_quant_rate = r;
         const got = residentBytesWithConfig(io, t.allocator, path, &config);
-        if (case.want) |want| try t.expectError(want, got) else _ = try got;
+        if (case.want) |want| try expectError(want, got) else _ = try got;
     }
 }
 
@@ -1463,7 +1463,7 @@ test "mimo source rejects QKV input width that differs from hidden size" {
     scales.shape = &.{ 4, 2 };
     scales.data_start = 0;
     scales.data_end = 4 * 2 * 4;
-    try t.expectError(error.InvalidFp8Shape, validateFp8Pair(&source, arena.allocator(), &fixture.config, key, meta));
+    try expectError(error.InvalidFp8Shape, validateFp8Pair(&source, arena.allocator(), &fixture.config, key, meta));
 }
 
 test "mimo source rejects malformed FP8 scale grids" {
@@ -1480,11 +1480,10 @@ test "mimo source rejects malformed FP8 scale grids" {
     // Five tiles explain no rank count of [128 | 128 | 128] rows.
     scales.shape = &.{ 5, 1 };
     scales.data_end = scales.data_start + 5 * 4;
-    try t.expectError(error.InvalidQkvGeometry, validateFp8Pair(&source, arena.allocator(), &fixture.config, key, source.tensors.get(key).?));
+    try expectError(error.InvalidQkvGeometry, validateFp8Pair(&source, arena.allocator(), &fixture.config, key, source.tensors.get(key).?));
 }
 
 test "mimo source refuses NaN codes and scales whose products leave bf16" {
-    const t = std.testing;
     const bf16_max: f32 = @bitCast(@as(u32, 0x7f7f0000));
     const cases = [_]struct { code: u8, scale: f32, want: ?anyerror }{
         .{ .code = 0x7f, .scale = 1, .want = error.InvalidFp8Value },
@@ -1499,7 +1498,7 @@ test "mimo source refuses NaN codes and scales whose products leave bf16" {
         var scales: [4]u8 = undefined;
         std.mem.writeInt(u32, &scales, @bitCast(case.scale), .little);
         if (case.want) |want| {
-            try t.expectError(want, validateFp8Payload(&codes, &scales));
+            try expectError(want, validateFp8Payload(&codes, &scales));
         } else try validateFp8Payload(&codes, &scales);
     }
 }
@@ -1582,8 +1581,8 @@ test "mimo source refuses a stored affine trunk triple that is incomplete or doe
             try tensors.append(a, .{ .key = try std.fmt.allocPrint(a, "{s}.{s}", .{ o, part }), .dtype = dtype, .shape = shape, .bytes = try a.alloc(u8, shape[0] * shape[1] * elem) });
         }
         try redirectToNewShard(io, a, &tmp, tensors.items);
-        try t.expectError(case.want, residentBytesWithConfig(io, t.allocator, fixture.path, &fixture.config));
-        try t.expectError(case.want, loadWeights(io, t.allocator, fixture.path, &fixture.config));
+        try expectError(case.want, residentBytesWithConfig(io, t.allocator, fixture.path, &fixture.config));
+        try expectError(case.want, loadWeights(io, t.allocator, fixture.path, &fixture.config));
     }
 }
 
@@ -1709,10 +1708,10 @@ test "mimo EXL3 preflight rejects dimensions outside H128" {
         .data_base = 0,
         .file = "experts.safetensors",
     };
-    try std.testing.expectError(error.MimoTensorShapeMismatch, validateExl3Expert("model.layers.1.mlp.switch_mlp.gate_proj.trellis", meta, &config));
+    try expectError(error.MimoTensorShapeMismatch, validateExl3Expert("model.layers.1.mlp.switch_mlp.gate_proj.trellis", meta, &config));
     var down_meta = meta;
     down_meta.shape = &.{ 2, 9, 8, 40 };
-    try std.testing.expectError(error.MimoTensorShapeMismatch, validateExl3Expert("model.layers.1.mlp.switch_mlp.down_proj.trellis", down_meta, &config));
+    try expectError(error.MimoTensorShapeMismatch, validateExl3Expert("model.layers.1.mlp.switch_mlp.down_proj.trellis", down_meta, &config));
     config.moe_intermediate_size = 256;
     var valid_meta = meta;
     valid_meta.shape = &.{ 2, 8, 16, 40 };
@@ -1846,13 +1845,13 @@ test "sushi coder MiMo ragged bill equals all stored tensors" {
     const table = 3 * @import("sushi_exl3").rate_groups.META_WORDS * 4;
     try t.expectEqual(before - old_experts + new_experts + 128 * 6 + 4 + table, try countResidentBytes(&source, alloc, &config));
     config.num_experts_per_tok = 4;
-    try t.expectError(error.Exl3TopKExceedsExperts, validatePlan(&source, alloc, &config));
+    try expectError(error.Exl3TopKExceedsExperts, validatePlan(&source, alloc, &config));
     config.num_experts_per_tok = 1;
     config.moe_n_group = 2;
-    try t.expectError(error.Exl3RouterGroupsUnsupported, validatePlan(&source, alloc, &config));
+    try expectError(error.Exl3RouterGroupsUnsupported, validatePlan(&source, alloc, &config));
     config.moe_n_group = 1;
     config.expert_streaming = true;
-    try t.expectError(error.Exl3RaggedStreamingUnsupported, validatePlan(&source, alloc, &config));
+    try expectError(error.Exl3RaggedStreamingUnsupported, validatePlan(&source, alloc, &config));
 }
 
 test "sushi coder incomplete grouped EXL3 index refuses instead of guessing a layout" {

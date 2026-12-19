@@ -14,6 +14,7 @@ const KVQuantConfig = kv_quant.KVQuantConfig;
 const model_mod = @import("../model.zig");
 const model_weights = @import("../model_weights.zig");
 const arch_registry = @import("../arch/registry.zig");
+const expectError = @import("../test_expect.zig").expectError;
 const ModelConfig = model_mod.ModelConfig;
 const Weights = model_weights.Weights;
 const testing = std.testing;
@@ -206,7 +207,7 @@ test "GLM serving dispatch matches native forward across prefill decode and rese
     try testing.expectEqual(@as(usize, 1), glm5_state.ownRequestOf(&xfm).?.offset);
     var ctx = xfm.defaultCtx();
     ctx.cache.step = 2;
-    try testing.expectError(error.GlmCachePositionMismatch, xfm.forwardWith(&ctx, ids));
+    try expectError(error.GlmCachePositionMismatch, xfm.forwardWith(&ctx, ids));
     try xfm.resetCache();
     var out = [_]mlx.mlx_array{mlx.mlx_array_new()};
     defer _ = mlx.mlx_array_free(out[0]);
@@ -269,7 +270,7 @@ test "GLM forward contexts carry their own request: interleaved streams equal ea
     orphan.arch_ctx = .{};
     const ids = mlx.mlx_array_new_data(&[_]u32{0}, &[_]c_int{ 1, 1 }, 2, .uint32);
     defer _ = mlx.mlx_array_free(ids);
-    try testing.expectError(error.GlmRequestMissing, xfm.forwardWith(&orphan, ids));
+    try expectError(error.GlmRequestMissing, xfm.forwardWith(&orphan, ids));
 }
 
 test "a GLM prefill interleaved with another stream's decode builds the solo prefill's cache bits" {
@@ -375,7 +376,7 @@ test "GLM serving stores the latent its slot cache names and refuses kv4 by name
     defer _ = mlx.mlx_array_free(ids);
     try xfm.cache.reinit(cfg.num_hidden_layers, KVQuantConfig.affine(4));
     try xfm.resetCache();
-    try testing.expectError(error.GlmKvQuantUnsupported, xfm.forward(ids));
+    try expectError(error.GlmKvQuantUnsupported, xfm.forward(ids));
     try xfm.cache.reinit(cfg.num_hidden_layers, KVQuantConfig.dense);
     try xfm.resetCache();
     const plain = try xfm.forward(ids);

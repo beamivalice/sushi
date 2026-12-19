@@ -5,6 +5,7 @@
 const std = @import("std");
 const mlx = @import("mlx_host").mlx;
 const host_side = @import("host_side.zig");
+const expectError = @import("test_expect.zig").expectError;
 
 const Node = struct {
     drop: *const fn (*Node, u1) void,
@@ -120,7 +121,7 @@ const testing = std.testing;
 test "a side cache refuses an empty handle and keeps nothing, and keeps a made one for its side alone" {
     var c: SideCache(u8, 2) = .{};
     defer c.deinit();
-    try testing.expectError(error.HostArrayRefused, c.put(0, 1, .{}));
+    try expectError(error.HostArrayRefused, c.put(0, 1, .{}));
     try testing.expect(c.get(0, 1) == null);
     const a = try c.put(0, 1, mlx.mlx_array_new_int(7));
     try testing.expectEqual(a.ctx, c.get(0, 1).?.ctx);

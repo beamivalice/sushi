@@ -3,6 +3,7 @@
 //! pass; every later read of the head (`value`, `hasToken`, `framing`) walks those checked lines with the same field
 //! grammar, and the chunk-size and Content-Length digits go through `digits`. No reader has a grammar of its own.
 const std = @import("std");
+const expectError = @import("test_expect.zig").expectError;
 
 const ows = " \t";
 
@@ -569,7 +570,6 @@ test "http_head: a field is found whatever its whitespace and case, by its whole
 }
 
 test "http_head: a head is checked whole: what a field line, a request line and a line end may be" {
-    const t = std.testing;
     try check("POST /x HTTP/1.1\r\nContent-Length: 16\r\nX-A: b\r\n\r\n");
     try check("\r\nGET /health HTTP/1.0\r\n\r\n");
     inline for (.{
@@ -584,7 +584,7 @@ test "http_head: a head is checked whole: what a field line, a request line and 
         "GET\r\n\r\n",
         "GET  /health HTTP/1.1\r\n\r\n",
         "GET /health HTTP/2\r\n\r\n",
-    }) |h| try t.expectError(error.BadHead, check(h));
+    }) |h| try expectError(error.BadHead, check(h));
 }
 
 test "http_head: a list field is read across its lines" {
@@ -614,9 +614,9 @@ test "http_head: the framing a head declares, and the ones refused" {
         try t.expectEqual(Framing{ .length = 16 }, try framing(line ++ f));
     try t.expectEqual(Framing.chunked, try framing(line ++ "Transfer-Encoding: Chunked"));
     inline for (.{ "Content-Length: 1_6", "Content-Length: +16", "Content-Length: ", "Content-Length: 0\r\nContent-Length: 16", "Content-Length: 16, 17", "Transfer-Encoding: chunked\r\nTransfer-Encoding: chunked", "Transfer-Encoding: chunked, chunked", "Transfer-Encoding: chunked\r\nContent-Length: 5", "Transfer-Encoding: chunked, gzip", "Transfer-Encoding: gzip" }) |f|
-        try t.expectError(error.BadFraming, framing(line ++ f));
-    try t.expectError(error.UnsupportedCoding, framing(line ++ "Transfer-Encoding: gzip, chunked"));
-    try t.expectError(error.BadFraming, framing("POST /x HTTP/1.0\r\nTransfer-Encoding: chunked"));
+        try expectError(error.BadFraming, framing(line ++ f));
+    try expectError(error.UnsupportedCoding, framing(line ++ "Transfer-Encoding: gzip, chunked"));
+    try expectError(error.BadFraming, framing("POST /x HTTP/1.0\r\nTransfer-Encoding: chunked"));
 }
 
 test "http_head: the request line's method and target, whole or cut short" {
@@ -790,7 +790,7 @@ test "http_head: isFieldValue, isTarget, isToken, hasBareCrLf, and check match s
         "GET /ok HTTP/1.1\r\nHost: h\r\n\r",
     };
     for (bad_cases) |bad| {
-        try t.expectError(error.BadHead, check(bad));
+        try expectError(error.BadHead, check(bad));
     }
 
     // Dynamic check() with valid CRLF crossing index 15->16 and 31->32.
@@ -868,7 +868,7 @@ test "http_head: single-pass parse matches check, requestLine, framing, value, a
     try t.expect(dup.x_session_key_multi);
     try t.expect(!dup.expect_supported);
     try t.expect(dup.expect_100_continue);
-    try t.expectError(error.UnsupportedCoding, dup.framing());
+    try expectError(error.UnsupportedCoding, dup.framing());
 
     // Malformed heads fail identically to check().
     inline for (.{
@@ -883,8 +883,8 @@ test "http_head: single-pass parse matches check, requestLine, framing, value, a
         "POST /x HTTP/1.1\r\nNo colon here\r\n\r\n",
         "GET /ok HTTP/1.1\r\nX-A: b\x00c\r\n\r\n",
     }) |bad| {
-        try t.expectError(error.BadHead, check(bad));
-        try t.expectError(error.BadHead, parse(bad));
+        try expectError(error.BadHead, check(bad));
+        try expectError(error.BadHead, parse(bad));
     }
 
     // Differential parity against check + requestLine + framing + value + hasToken across valid and bad-framing heads.

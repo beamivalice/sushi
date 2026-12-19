@@ -10,6 +10,7 @@ const arch_state = @import("../arch/handle.zig");
 const step5_config = @import("step5_config.zig");
 const step5_model = @import("step5_model.zig");
 const step5_mtp = @import("step5_mtp.zig");
+const expectError = @import("../test_expect.zig").expectError;
 
 pub var joined_ticks_for_test: u64 = 0;
 pub var group_ticks_for_test: u64 = 0;
@@ -251,12 +252,12 @@ test "step5 model: initWith refuses non-whole STQ swiglu_limits and missing tens
 
     var cfg = try step5_config.parseText(step5_config.tiny_oracle_config);
     // Missing weight surfaces Step5TensorMissing (not bare MissingWeight).
-    try testing.expectError(error.Step5TensorMissing, step5_model.Model.initWith(a, cfg, &w, s, .{}));
+    try expectError(error.Step5TensorMissing, step5_model.Model.initWith(a, cfg, &w, s, .{}));
 
     // Non-whole swiglu_limits on an STQ expert pack fails at load time with SwigluLimitNotWhole.
     cfg.swiglu_limits[3] = 7.5;
     const q = try @import("step5_stq.zig").parseQuantText(a,
         \\{"expert_quant":{"format":"stq","k":2,"codebook":"pair1","window":16,"codebook_table":"pair1-w16-v1","codebook_digest":"c089b4eb","tile_order":"pair_major"}}
     );
-    try testing.expectError(error.SwigluLimitNotWhole, step5_model.Model.initWith(a, cfg, &w, s, .{ .quant = q }));
+    try expectError(error.SwigluLimitNotWhole, step5_model.Model.initWith(a, cfg, &w, s, .{ .quant = q }));
 }

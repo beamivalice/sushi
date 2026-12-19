@@ -9,6 +9,7 @@ const kv_disk_cache = @import("../kv_disk_cache.zig");
 const log = @import("../log.zig");
 const restore_dump = @import("../restore_dump.zig");
 const prefill_plan = @import("../prefill_plan.zig");
+const expectError = @import("../test_expect.zig").expectError;
 const KVCache = trunk_mod.KVCache;
 const SSMCacheEntry = trunk_mod.SSMCacheEntry;
 const SSMCheckpoint = trunk_mod.SSMCheckpoint;
@@ -510,7 +511,7 @@ test "HotPrefixCache: a history tensor shorter than the checkpoint is a miss, no
         var target = pcEmptySsm();
         defer pcFreeQsaHybrid(&target);
         var moe_off: usize = 0;
-        try testing.expectError(error.QsaHistoryGap, hc.lookupAndRestore(&target_cache, &moe_off, &target, s, lookup, false, 0, null, null));
+        try expectError(error.QsaHistoryGap, hc.lookupAndRestore(&target_cache, &moe_off, &target, s, lookup, false, 0, null, null));
         try testing.expectEqual(@as(usize, 0), target_cache.step);
         try testing.expect(target[0].aux_state.ctx == null);
     }
@@ -545,7 +546,7 @@ test "HotPrefixCache: a lookup that fails after binding the KV leaves nothing be
     var target = pcEmptySsm();
     defer pcFreeQsaHybrid(&target);
     var moe_off: usize = 7;
-    try testing.expectError(error.QsaHistoryGap, hc.lookupAndRestore(&target_cache, &moe_off, &target, s, &lookup, false, 0, null, null));
+    try expectError(error.QsaHistoryGap, hc.lookupAndRestore(&target_cache, &moe_off, &target, s, &lookup, false, 0, null, null));
     try testing.expectEqual(@as(usize, 0), target_cache.step);
     try testing.expectEqual(@as(usize, 0), moe_off);
     for (&target) |*e| {
@@ -2151,7 +2152,7 @@ test "sliceQsaHistoryOntoCheckpoint fails when any of its MLX calls fails" {
             try testing.expect(checkpointHasQsaPooled(&dst));
             break;
         }
-        try testing.expectError(error.MlxError, r);
+        try expectError(error.MlxError, r);
         try testing.expect(!checkpointHasQsaPooled(&dst));
         try testing.expect(dst.layers[1].conv_state.ctx != null);
         // Strong exception safety at every fault site (including `mlx_eval` at `k == eval_call`):
@@ -2191,7 +2192,7 @@ test "attach/handoff/commit QSA history fail whole when any of their MLX calls f
                 try testing.expect(checkpointHasQsaPooled(&cps[0]));
                 break;
             }
-            try testing.expectError(error.MlxError, r);
+            try expectError(error.MlxError, r);
             try testing.expect(!checkpointHasQsaPooled(&cps[0]));
         }
     }
@@ -2574,7 +2575,7 @@ test "splithunt3: ssmGroupReleaseCtx (n > 1) must tear down group and export/inv
     const res = qwen4_ssm_group.ssmGroupReleaseCtx(&group, s, &ctx0);
     group.allocator = saved_alloc;
 
-    try testing.expectError(error.OutOfMemory, res);
+    try expectError(error.OutOfMemory, res);
     // `e0` was already exported/detached (`e0[0].group == null`); `group` MUST NOT remain live holding
     // a stale/dangling `group.member_entries[0]` or leave survivor `e1` unexported & bound to a zombie group!
     try testing.expect(!group.live);
@@ -2685,7 +2686,7 @@ test "splithunt3: ssmGroupReleaseCtx export fault and ssmBindTickState repack fa
         var failing = std.testing.FailingAllocator.init(a, .{ .fail_index = 0 });
         const res = qwen4_ssm_group.ssmBindTickState(failing.allocator(), s, &group, &ctxs12, &kinds, true);
 
-        try testing.expectError(error.OutOfMemory, res);
+        try expectError(error.OutOfMemory, res);
         try testing.expect(!group.live);
         try testing.expect(e0[0].group == null);
         try testing.expect(e1[0].group == null);

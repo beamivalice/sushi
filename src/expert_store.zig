@@ -6,6 +6,7 @@ const arch_config = @import("arch/config.zig");
 const expert_drop = @import("expert_drop.zig");
 const expert_usage = @import("expert_usage.zig");
 const catalog_mod = @import("checkpoint_catalog.zig");
+const expectError = @import("test_expect.zig").expectError;
 const CheckpointCatalog = catalog_mod.CheckpointCatalog;
 pub const expert_exl3 = @import("sushi_exl3").format;
 const pack = @import("sushi_exl3").pack;
@@ -2379,7 +2380,7 @@ test "mxfp4 individual source rejects missing and malformed weights or scales" {
     const missing_index = try std.mem.replaceOwned(u8, t.allocator, index, missing_needle, "");
     defer t.allocator.free(missing_index);
     try tmp.dir.writeFile(io, .{ .sub_path = "model.safetensors.index.json", .data = missing_index });
-    try t.expectError(
+    try expectError(
         error.MissingExpertTensor,
         QuantStore.openForLayout(t.allocator, model_path, geometry, .mxfp4_individual),
     );
@@ -2393,7 +2394,7 @@ test "mxfp4 individual source rejects missing and malformed weights or scales" {
     const malformed_weight = try std.mem.replaceOwned(u8, t.allocator, raw_file, old_weight, new_weight);
     defer t.allocator.free(malformed_weight);
     try tmp.dir.writeFile(io, .{ .sub_path = "mxfp4-individual.safetensors", .data = malformed_weight });
-    try t.expectError(
+    try expectError(
         error.InvalidExpertTensor,
         QuantStore.openForLayout(t.allocator, model_path, geometry, .mxfp4_individual),
     );
@@ -2406,7 +2407,7 @@ test "mxfp4 individual source rejects missing and malformed weights or scales" {
     const malformed_scale = try std.mem.replaceOwned(u8, t.allocator, raw_file, old_scale, new_scale);
     defer t.allocator.free(malformed_scale);
     try tmp.dir.writeFile(io, .{ .sub_path = "mxfp4-individual.safetensors", .data = malformed_scale });
-    try t.expectError(
+    try expectError(
         error.InvalidExpertTensor,
         QuantStore.openForLayout(t.allocator, model_path, geometry, .mxfp4_individual),
     );
@@ -2499,7 +2500,7 @@ test "DeepSeek expert keys round trip and the layout claims only the trunk's exp
         "layers.1.engram.embed.weight",
         "layers.1.ffn.experts.0.w1.bias",
     }) |key| try t.expect(!isRoutedExpertKey(.mxfp4_w123, key));
-    try t.expectError(error.Mxfp4BiasUnsupported, mxfp4W123TensorKey(&buf, 0, 0, .gate, .biases));
+    try expectError(error.Mxfp4BiasUnsupported, mxfp4W123TensorKey(&buf, 0, 0, .gate, .biases));
 }
 
 test "GLM EXL3 index uses native source nesting and refuses mixed expert formats" {
@@ -2579,9 +2580,9 @@ test "streamingLayoutOfDir names the layout of a supported arch and refuses any 
     var path_buf: [std.fs.max_path_bytes]u8 = undefined;
     const path = path_buf[0..try tmp.dir.realPath(t.io, &path_buf)];
     try t.expectEqual(Layout.bf16_fused, try streamingLayoutOfDir(t.allocator, t.io, "qwen4_exp", path, 1, 0));
-    try t.expectError(error.ExpertStreamingUnsupportedLayout, streamingLayoutOfDir(t.allocator, t.io, "not_a_served_arch", path, 1, 0));
+    try expectError(error.ExpertStreamingUnsupportedLayout, streamingLayoutOfDir(t.allocator, t.io, "not_a_served_arch", path, 1, 0));
     try tmp.dir.writeFile(t.io, .{ .sub_path = "model.safetensors.index.json", .data = "{\"weight_map\":3}" });
-    try t.expectError(error.InvalidSafetensorsIndex, streamingLayoutOfDir(t.allocator, t.io, "qwen4_exp", path, 1, 0));
+    try expectError(error.InvalidSafetensorsIndex, streamingLayoutOfDir(t.allocator, t.io, "qwen4_exp", path, 1, 0));
 }
 
 /// Writes a synthetic three-bank BF16 checkpoint (`model.layers.{L}.moe.{gate,up,down}_proj.weight`)
@@ -2764,8 +2765,8 @@ test "bf16_split detection, trailing dense layer skipping, exact billing, and sp
 
     const buf = try t.allocator.alloc(u8, @intCast(store.expertBytes()));
     defer t.allocator.free(buf);
-    try t.expectError(error.ExpertLayerAbsent, store.readExpert(0, 0, buf));
-    try t.expectError(error.ExpertLayerAbsent, store.readExpert(5, 0, buf));
+    try expectError(error.ExpertLayerAbsent, store.readExpert(0, 0, buf));
+    try expectError(error.ExpertLayerAbsent, store.readExpert(5, 0, buf));
     for ([_]u16{ 2, 3, 4 }) |layer| {
         for (0..geometry.experts) |e_usize| {
             const e: u16 = @intCast(e_usize);

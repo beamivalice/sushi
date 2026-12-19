@@ -7,6 +7,7 @@ const manifest = @import("../pipeline_manifest.zig");
 const registry = @import("pipeline_registry.zig");
 const core = @import("core.zig");
 const stock = @import("stock.zig");
+const expectError = @import("../test_expect.zig").expectError;
 
 const Recipe = manifest.Recipe;
 const gpa = std.heap.c_allocator;
@@ -369,7 +370,7 @@ test "pipeline cache: writeArchiveAtomic cleans up partial temp file when serial
             return error.ArchiveSerializeFailed;
         }
     };
-    try testing.expectError(
+    try expectError(
         error.ArchiveSerializeFailed,
         writeArchiveAtomic(testing.io, archive_path, FailingSerializer{ .io = testing.io }, FailingSerializer.run),
     );

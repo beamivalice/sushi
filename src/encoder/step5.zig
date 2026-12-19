@@ -29,6 +29,7 @@ const encode = @import("encode.zig");
 const drv = @import("stq_driver.zig");
 const metal_ctx = @import("metal_ctx.zig");
 const pair_search = @import("pair_search.zig");
+const expectError = @import("test_expect.zig").expectError;
 
 const step5_config = host.step5_config;
 const census = host.step5_census;
@@ -959,7 +960,7 @@ fn verifyPack(a: std.mem.Allocator, io: std.Io, src: *const source.SafetensorsSo
     const last_layer = cfg.num_hidden_layers - 1;
     try testing.expect(cfg.isDenseLayer(last_layer));
     var lbuf: [64]u8 = undefined;
-    try testing.expectError(error.FileNotFound, out.statFile(io, try layerExpertsFile(&lbuf, last_layer), .{}));
+    try expectError(error.FileNotFound, out.statFile(io, try layerExpertsFile(&lbuf, last_layer), .{}));
     var nb: [192]u8 = undefined;
     try testing.expect(pk.get(try std.fmt.bufPrint(&nb, "model.layers.{d}.mlp.gate_proj.trellis", .{last_layer})) != null);
     try testing.expect(pk.get(try std.fmt.bufPrint(&nb, "model.layers.{d}.mlp.down_proj.trellis", .{last_layer})) != null);
@@ -1088,8 +1089,8 @@ test "step5 convert: non-128-aligned oracle tiny experts are refused before anyt
     const root = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
     const out_dir = try std.fmt.allocPrint(a, "{s}/pack", .{root});
     defer a.free(out_dir);
-    try testing.expectError(error.Step5ExpertsOffGrid, run(a, io, .{ .model_dir = std.mem.span(src_env), .out_dir = out_dir, .rate = .{ .n = 64 }, .codes = .synthetic, .version = "test" }, null));
-    try testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "pack", .{}));
+    try expectError(error.Step5ExpertsOffGrid, run(a, io, .{ .model_dir = std.mem.span(src_env), .out_dir = out_dir, .rate = .{ .n = 64 }, .codes = .synthetic, .version = "test" }, null));
+    try expectError(error.FileNotFound, tmp.dir.statFile(io, "pack", .{}));
 }
 
 test "step5 convert: synthetic pack with rate plan holds every census tensor, reorders router+bias, and preserves trailing dense layer (STEP5_BF16_TINY_STQ)" {
@@ -1343,7 +1344,7 @@ test "step5 convert: f32 mlp-in matches bf16 twin and ambiguous both-forms captu
 
     var both = opts;
     both.out_dir = paths[2];
-    try testing.expectError(error.CaptureRowsAmbiguous, run(a, io, both, null));
+    try expectError(error.CaptureRowsAmbiguous, run(a, io, both, null));
     try calib_d.deleteFile(io, bf);
     _ = try run(a, io, both, null);
 
@@ -1393,9 +1394,9 @@ test "step5 convert: --resume keeps matching revision shards and produces byte-i
         }
     }
     var cut = Options{ .model_dir = src_root, .out_dir = paths[2], .rate = .{ .n = 64 }, .codes = .identity_hessian, .version = "test" };
-    try testing.expectError(error.OutputNotEmpty, run(a, io, cut, null));
+    try expectError(error.OutputNotEmpty, run(a, io, cut, null));
     cut.resuming = true;
-    try testing.expectError(error.ResumePackComplete, run(a, io, cut, null));
+    try expectError(error.ResumePackComplete, run(a, io, cut, null));
 
     var eb: [64]u8 = undefined;
     var tb0: [64]u8 = undefined;
@@ -1404,7 +1405,7 @@ test "step5 convert: --resume keeps matching revision shards and produces byte-i
     for (dropped) |f| try b_dir.deleteFile(io, f);
     var other = cut;
     other.rate = .{ .n = 48 };
-    try testing.expectError(error.ResumeRevisionMismatch, run(a, io, other, null));
+    try expectError(error.ResumeRevisionMismatch, run(a, io, other, null));
 
     const resumed = try run(a, io, cut, null);
     var files: usize = 0;
@@ -1505,9 +1506,9 @@ test "step5 convert: pair_major routed tiles match pack-order through tileMajor,
     var res_opts = opts;
     res_opts.resuming = true;
     res_opts.out_dir = paths[2];
-    try testing.expectError(error.ResumeTileOrderMismatch, run(a, io, res_opts, null));
+    try expectError(error.ResumeTileOrderMismatch, run(a, io, res_opts, null));
     res_opts.out_dir = paths[1];
-    try testing.expectError(error.ResumeTileOrderMismatch, runLayout(a, io, res_opts, null, false));
+    try expectError(error.ResumeTileOrderMismatch, runLayout(a, io, res_opts, null, false));
 }
 
 test "step5 convert: every 2D text-layer linear maps to a capture sum and missing sums/routes are refused (STEP5_BF16_TINY_STQ)" {
@@ -1555,7 +1556,7 @@ test "step5 convert: every 2D text-layer linear maps to a capture sum and missin
             defer cd.close(io);
             try cd.deleteFile(io, cs.drop);
         }
-        try testing.expectError(cs.err, run(a, io, .{ .model_dir = src_root, .out_dir = paths[1], .rate = .{ .n = 64 }, .codes = .capture, .capture_dir = paths[0], .version = "test" }, null));
+        try expectError(cs.err, run(a, io, .{ .model_dir = src_root, .out_dir = paths[1], .rate = .{ .n = 64 }, .codes = .capture, .capture_dir = paths[0], .version = "test" }, null));
         var out = try std.Io.Dir.cwd().openDir(io, paths[1], .{ .iterate = true });
         defer out.close(io);
         var oit = out.iterate();
@@ -1677,7 +1678,7 @@ test "step5 convert: revisionId hashes pin_pass, expert_dec window/table, and in
     var bad_pin = run_opts;
     bad_pin.resuming = true;
     bad_pin.pin_pass = run_opts.pin_pass + 1;
-    try testing.expectError(error.ResumeRevisionMismatch, run(a, io, bad_pin, null));
+    try expectError(error.ResumeRevisionMismatch, run(a, io, bad_pin, null));
 }
 
 test "step5 convert: MTP layers L>=num_hidden_layers encode STQ policy, support capture fallback+calibration, and honor include_mtp=false (STEP5_BF16_TINY_STQ)" {
@@ -1849,7 +1850,7 @@ test "step5 convert: MTP layers L>=num_hidden_layers encode STQ policy, support 
         defer pk.deinit(a);
         try testing.expect(pk.fileOf(try std.fmt.bufPrint(&nb, "model.layers.{d}.eh_proj.weight", .{mtp_l})) == null);
         try testing.expect(pk.fileOf(try std.fmt.bufPrint(&nb, "model.layers.{d}.eh_proj.trellis", .{mtp_l})) == null);
-        try testing.expectError(error.FileNotFound, od.access(io, mtp_file, .{}));
+        try expectError(error.FileNotFound, od.access(io, mtp_file, .{}));
     }
 
     // 2. Default `include_mtp = true` with `--trunk-k 5`: exact STQ policy (trunk K5, shared_head.output K6, 10 kept BF16/F32) across all MTP layers.
@@ -2073,7 +2074,7 @@ test "step5 convert: checkCapture verifies layer-major.json source hashes and pr
     const saved_manifest = try tmp.dir.readFileAlloc(io, "layer-major.json", a, .limited(1 << 20));
     defer a.free(saved_manifest);
     try tmp.dir.deleteFile(io, "layer-major.json");
-    try testing.expectError(error.CaptureManifestMissing, run(a, io, base_opts, null));
+    try expectError(error.CaptureManifestMissing, run(a, io, base_opts, null));
 
     // 2. Mismatched config_sha256 -> CaptureSourceMismatch.
     const z64: [64]u8 = @splat('0');
@@ -2081,19 +2082,19 @@ test "step5 convert: checkCapture verifies layer-major.json source hashes and pr
     const bad_cfg_manifest = try std.fmt.allocPrint(a, "{{\"config_sha256\":\"{s}\",\"index_sha256\":\"{s}\"}}\n", .{ z64, z64 });
     defer a.free(bad_cfg_manifest);
     try tmp.dir.writeFile(io, .{ .sub_path = "layer-major.json", .data = bad_cfg_manifest });
-    try testing.expectError(error.CaptureSourceMismatch, run(a, io, base_opts, null));
+    try expectError(error.CaptureSourceMismatch, run(a, io, base_opts, null));
 
     // 3. Matching config_sha256 but mismatched index_sha256 -> CaptureSourceMismatch.
     const good_cfg_sha = sha256Hex(conf.raw);
     const bad_idx_manifest = try std.fmt.allocPrint(a, "{{\"config_sha256\":\"{s}\",\"index_sha256\":\"{s}\"}}\n", .{ good_cfg_sha, f64_hex });
     defer a.free(bad_idx_manifest);
     try tmp.dir.writeFile(io, .{ .sub_path = "layer-major.json", .data = bad_idx_manifest });
-    try testing.expectError(error.CaptureSourceMismatch, run(a, io, base_opts, null));
+    try expectError(error.CaptureSourceMismatch, run(a, io, base_opts, null));
 
     // 4. Valid manifest + progress.json with complete=false -> CaptureIncomplete.
     try tmp.dir.writeFile(io, .{ .sub_path = "layer-major.json", .data = saved_manifest });
     try tmp.dir.writeFile(io, .{ .sub_path = "progress.json", .data = "{\"complete\":false}\n" });
-    try testing.expectError(error.CaptureIncomplete, run(a, io, base_opts, null));
+    try expectError(error.CaptureIncomplete, run(a, io, base_opts, null));
 }
 
 test "step5 convert: --resume refuses missing, empty, or shardless --out without creating it (STEP5_BF16_TINY_STQ)" {
@@ -2109,7 +2110,7 @@ test "step5 convert: --resume refuses missing, empty, or shardless --out without
     // 1. Missing --out -> ResumeNothingToResume and directory is NOT created.
     const missing_out = try std.fmt.allocPrint(a, "{s}/does-not-exist", .{root});
     defer a.free(missing_out);
-    try testing.expectError(error.ResumeNothingToResume, run(a, io, .{
+    try expectError(error.ResumeNothingToResume, run(a, io, .{
         .model_dir = src_root,
         .out_dir = missing_out,
         .rate = .{ .n = 64 },
@@ -2117,13 +2118,13 @@ test "step5 convert: --resume refuses missing, empty, or shardless --out without
         .resuming = true,
         .version = "test",
     }, null));
-    try testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "does-not-exist", .{}));
+    try expectError(error.FileNotFound, tmp.dir.statFile(io, "does-not-exist", .{}));
 
     // 2. Empty existing --out -> ResumeNothingToResume.
     try tmp.dir.createDirPath(io, "empty-out");
     const empty_out = try std.fmt.allocPrint(a, "{s}/empty-out", .{root});
     defer a.free(empty_out);
-    try testing.expectError(error.ResumeNothingToResume, run(a, io, .{
+    try expectError(error.ResumeNothingToResume, run(a, io, .{
         .model_dir = src_root,
         .out_dir = empty_out,
         .rate = .{ .n = 64 },
@@ -2134,7 +2135,7 @@ test "step5 convert: --resume refuses missing, empty, or shardless --out without
 
     // 3. Non-empty --out holding only unrelated files (0 matching shards) -> ResumeNothingToResume.
     try tmp.dir.writeFile(io, .{ .sub_path = "empty-out/notes.txt", .data = "not a shard\n" });
-    try testing.expectError(error.ResumeNothingToResume, run(a, io, .{
+    try expectError(error.ResumeNothingToResume, run(a, io, .{
         .model_dir = src_root,
         .out_dir = empty_out,
         .rate = .{ .n = 64 },
@@ -2177,7 +2178,7 @@ test "step5 convert: --resume refuses a truncated shard whose payload is shorter
 
     var res_opts = opts;
     res_opts.resuming = true;
-    try testing.expectError(error.TruncatedSafetensors, run(a, io, res_opts, null));
+    try expectError(error.TruncatedSafetensors, run(a, io, res_opts, null));
 }
 
 test "step5 convert: capture-mode revisionId binds per-layer capture inputs beyond trunk-head.safetensors" {

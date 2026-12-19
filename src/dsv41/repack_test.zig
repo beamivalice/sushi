@@ -5,6 +5,7 @@ const exl3 = @import("sushi_exl3");
 const repack = @import("../repack.zig");
 const model_parse = @import("../model_parse.zig");
 const dsv41_source = @import("dsv41_source.zig");
+const expectError = @import("../test_expect.zig").expectError;
 
 const page: usize = 16384;
 const hidden: u32 = 256;
@@ -476,7 +477,7 @@ test "repack: an interrupted run leaves a pack the loader refuses by name, and t
     const legacy = try Snapshot.take(a, cut.path);
     _ = try repack.repackPack(testing.allocator, io(), whole.path, runOpts());
 
-    try testing.expectError(error.RepackInterrupted, repack.repackPack(testing.allocator, io(), cut.path, .{ .workers = 2, .fail_after_shards = 1 }));
+    try expectError(error.RepackInterrupted, repack.repackPack(testing.allocator, io(), cut.path, .{ .workers = 2, .fail_after_shards = 1 }));
     // Shard 1 is pair-major and the index and config still say the pack order.
     var config = try model_parse.parseConfig(io(), testing.allocator, cut.path);
     defer config.deinit(testing.allocator);
@@ -521,7 +522,7 @@ test "repack: every refusal is named and happens before a byte of the pack chang
         defer tmp.deinit();
         try writeLegacyPack(a, tmp.path, c.fault);
         const before = try Snapshot.take(a, tmp.path);
-        testing.expectError(c.want, repack.repackPack(testing.allocator, io(), tmp.path, runOpts())) catch |e| {
+        expectError(c.want, repack.repackPack(testing.allocator, io(), tmp.path, runOpts())) catch |e| {
             std.debug.print("case '{s}'\n", .{c.name});
             return e;
         };
@@ -538,13 +539,13 @@ test "repack: a full disk, a live lock and an open shard are refused, and a miss
     try writeLegacyPack(a, tmp.path, .{});
     const before = try Snapshot.take(a, tmp.path);
 
-    try testing.expectError(error.RepackNoSpace, repack.repackPack(testing.allocator, io(), tmp.path, .{ .workers = 2, .free_bytes = 1 << 30 }));
+    try expectError(error.RepackNoSpace, repack.repackPack(testing.allocator, io(), tmp.path, .{ .workers = 2, .free_bytes = 1 << 30 }));
     try before.expectEqual(try Snapshot.take(a, tmp.path));
 
     // The lock names this live process.
     const pid = try std.fmt.allocPrint(a, "{d}\n", .{std.c.getpid()});
     try writeFile(tmp.path, ".sushi-repack.lock", pid);
-    try testing.expectError(error.RepackPackLocked, repack.repackPack(testing.allocator, io(), tmp.path, runOpts()));
+    try expectError(error.RepackPackLocked, repack.repackPack(testing.allocator, io(), tmp.path, runOpts()));
     var d = try std.Io.Dir.openDirAbsolute(io(), tmp.path, .{});
     try d.deleteFile(io(), ".sushi-repack.lock");
     d.close(io());
@@ -555,13 +556,13 @@ test "repack: a full disk, a live lock and an open shard are refused, and a miss
     const fd = std.c.open(shard_path.ptr, .{ .ACCMODE = .RDONLY });
     try testing.expect(fd >= 0);
     defer _ = std.c.close(fd);
-    try testing.expectError(error.RepackPackInUse, repack.repackPack(testing.allocator, io(), tmp.path, .{ .workers = 2, .count_self = true }));
+    try expectError(error.RepackPackInUse, repack.repackPack(testing.allocator, io(), tmp.path, .{ .workers = 2, .count_self = true }));
     try before.expectEqual(try Snapshot.take(a, tmp.path));
 
     var home = try Tmp.make();
     defer home.deinit();
-    try testing.expectError(error.RepackNotDownloaded, repack.resolvePack(testing.allocator, io(), "deepseek-v4.1-flash", home.path));
-    try testing.expectError(error.UnknownModel, repack.resolvePack(testing.allocator, io(), "no-such-pack", home.path));
+    try expectError(error.RepackNotDownloaded, repack.resolvePack(testing.allocator, io(), "deepseek-v4.1-flash", home.path));
+    try expectError(error.UnknownModel, repack.resolvePack(testing.allocator, io(), "no-such-pack", home.path));
     const abs = try repack.resolvePack(testing.allocator, io(), tmp.path, home.path);
     defer testing.allocator.free(abs);
     try testing.expectEqualStrings(tmp.path, abs);

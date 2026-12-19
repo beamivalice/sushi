@@ -7,6 +7,7 @@ const http_routes = @import("http_routes.zig");
 const ByteBudget = @import("byte_budget.zig").ByteBudget;
 const server_state = @import("server_state.zig");
 const sut = @import("http_conn.zig");
+const expectError = @import("test_expect.zig").expectError;
 const testing = std.testing;
 const ChunkDecoder = sut.ChunkDecoder;
 const Conn = sut.Conn;
@@ -812,7 +813,7 @@ test "startListener: a second bind on the same port is refused" {
     }
     if (!got) return error.NoFreeTestPort;
     defer a.deinit(io);
-    try std.testing.expectError(error.AddressInUse, startListener("127.0.0.1", p));
+    try expectError(error.AddressInUse, startListener("127.0.0.1", p));
 }
 
 test "one-shot listener reports its private ephemeral port" {
@@ -1061,12 +1062,12 @@ test "chunked decoder: a bad size, an over-cap body and a bare line are refused"
     defer out.deinit(t.allocator);
     var roomy = ByteBudget.init(1024);
     var bad: ChunkDecoder = .{};
-    try t.expectError(error.BadChunk, bad.feed(t.allocator, &out, "zz\r\nab\r\n", &roomy));
+    try expectError(error.BadChunk, bad.feed(t.allocator, &out, "zz\r\nab\r\n", &roomy));
     var small = ByteBudget.init(8);
     var big: ChunkDecoder = .{};
-    try t.expectError(error.TooLarge, big.feed(t.allocator, &out, "20\r\n" ++ "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx" ++ "\r\n", &small));
+    try expectError(error.TooLarge, big.feed(t.allocator, &out, "20\r\n" ++ "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx" ++ "\r\n", &small));
     var stray: ChunkDecoder = .{};
-    try t.expectError(error.BadChunk, stray.feed(t.allocator, &out, "1\r\nab\r\n", &roomy));
+    try expectError(error.BadChunk, stray.feed(t.allocator, &out, "1\r\nab\r\n", &roomy));
 }
 
 /// A client for the read tests: sends `sent` whole (a wide socket, so the first read can take past the head), then
@@ -1344,11 +1345,11 @@ test "Conn.read: a shutdown ends a read with bytes waiting, held by the reader o
     try t.expect(conn.reader().bufferedLen() > 0);
     server_state.shutdown_requested.store(true, .release);
     defer server_state.shutdown_requested.store(false, .release);
-    try t.expectError(error.Shutdown, conn.read(&buf, null));
+    try expectError(error.Shutdown, conn.read(&buf, null));
     // Bytes in the socket and none held.
     conn.reader().tossBuffered();
     _ = std.c.send(sv[1], &sent, sent.len, 0);
-    try t.expectError(error.Shutdown, conn.read(&buf, 1000));
+    try expectError(error.Shutdown, conn.read(&buf, 1000));
 }
 
 test "Conn.read: unbounded wait with wake pipe wakes immediately on shutdown" {
@@ -1887,7 +1888,7 @@ test "Conn.close does not wait out a second send limit after a write fails" {
     Conn.init(&conn, .{ .socket = .{ .handle = sv[0], .address = undefined } }, t.io);
     conn.length_framed = true;
     var chunk: [4096]u8 = @splat('y');
-    try t.expectError(error.WriteFailed, conn.writeAll(&chunk));
+    try expectError(error.WriteFailed, conn.writeAll(&chunk));
     try t.expectEqual(@as(?anyerror, error.SendTimedOut), conn.write_state.err);
     const Watch = struct {
         io: std.Io,
@@ -1933,7 +1934,7 @@ test "chunked decoder: an unterminated trailer line trips FramingOverAllowance a
     try t.expect(d.state == .trailer);
     var junk: [9000]u8 = undefined;
     @memset(&junk, 'a');
-    try t.expectError(error.FramingOverAllowance, d.feed(t.allocator, &out, &junk, &budget));
+    try expectError(error.FramingOverAllowance, d.feed(t.allocator, &out, &junk, &budget));
 }
 
 test "readRequest: chunked head exceeding max_request_bytes is refused 413 and expired head deadline stalls immediately" {
@@ -2293,7 +2294,7 @@ test "Conn.close closes immediately for silent/stalled sockets and errored strea
             _ = std.c.setsockopt(sv[1], std.posix.SOL.SOCKET, std.posix.SO.RCVBUF, std.mem.asBytes(&small), @sizeOf(c_int));
             fillSocketNonBlocking(sv[0]);
             var chunk: [4096]u8 = @splat('y');
-            try t.expectError(error.WriteFailed, conn.writeAll(&chunk));
+            try expectError(error.WriteFailed, conn.writeAll(&chunk));
             try t.expectEqual(@as(?anyerror, error.SendTimedOut), conn.write_state.err);
         }
         var watch: Watch = .{ .io = t.io, .peer = sv[1], .timeout_ms = 1_500 };
@@ -2384,7 +2385,7 @@ test "SocketWriter.drain short-circuits immediately when w.err is latched withou
     defer _ = std.c.close(sv[0]);
 
     var chunk: [4096]u8 = @splat('y');
-    try t.expectError(error.WriteFailed, conn.writeAll(&chunk));
+    try expectError(error.WriteFailed, conn.writeAll(&chunk));
     try t.expectEqual(@as(?anyerror, error.SendTimedOut), conn.write_state.err);
 
     // Simulate a slow peer resuming reads so the socket buffer becomes writable again.
@@ -2402,7 +2403,7 @@ test "SocketWriter.drain short-circuits immediately when w.err is latched withou
     // with zero bytes written and preserve the original latched error.
     sut.send_limit_ms = 5_000;
     const t0 = nowMsMonotonic(t.io);
-    try t.expectError(error.WriteFailed, conn.writeAll("SHOULD_NOT_APPEAR"));
+    try expectError(error.WriteFailed, conn.writeAll("SHOULD_NOT_APPEAR"));
     const elapsed_ms = nowMsMonotonic(t.io) - t0;
     try t.expect(elapsed_ms < 500);
     try t.expectEqual(@as(?anyerror, error.SendTimedOut), conn.write_state.err);
@@ -2478,7 +2479,7 @@ test "readChunkedRequest: read error mid-chunked body does not double-free out b
         _ = std.c.setsockopt(pair.client_fd, std.posix.SOL.SOCKET, std.posix.SO.LINGER, @ptrCast(&rst), @sizeOf(Linger));
         _ = std.c.close(pair.client_fd);
 
-        try t.expectError(error.ReadFailed, readChunkedRequest(t.allocator, &conn, 2_000, head, "10\r\nabc", 64 * 1024));
+        try expectError(error.ReadFailed, readChunkedRequest(t.allocator, &conn, 2_000, head, "10\r\nabc", 64 * 1024));
     }
 
     // Case 2: shutdown fires mid-chunked body while client is gone (refuseAtShutdown fails -> WriteFailed).
@@ -2498,7 +2499,7 @@ test "readChunkedRequest: read error mid-chunked body does not double-free out b
         const prev_shutdown = server_state.shutdown_requested.swap(true, .acq_rel);
         defer server_state.shutdown_requested.store(prev_shutdown, .release);
 
-        try t.expectError(error.WriteFailed, readChunkedRequest(t.allocator, &conn, 2_000, head, "10\r\nabc", 64 * 1024));
+        try expectError(error.WriteFailed, readChunkedRequest(t.allocator, &conn, 2_000, head, "10\r\nabc", 64 * 1024));
     }
 
     // Case 3 (F2b): Conn.init on a socket whose peer already sent RST must not panic in setsockopt(SO_SNDTIMEO).

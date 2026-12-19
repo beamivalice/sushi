@@ -1,6 +1,7 @@
 //! What one execution asked the engine for, as the recorder saw it in dry or real mode: a flat timeline of asks,
 //! frees, and GPU waits (D97 everywhere). Pure: the host tier builds it.
 const std = @import("std");
+const expectError = @import("../../test_expect.zig").expectError;
 
 pub const none = std.math.maxInt(u32);
 
@@ -172,7 +173,7 @@ test "consecutive waits collapse to latest deaths and external asks may remain a
     defer r.deinit();
     _ = try r.ask(8, false, true);
     const left = try r.ask(8, false, false);
-    try t.expectError(error.PlanEscape, r.end());
+    try expectError(error.PlanEscape, r.end());
     try t.expectEqual(left, r.escape.?);
     r.free(left);
     try r.wait();
@@ -190,7 +191,7 @@ test "plan trace: Recorder.ask keeps asks and events in lockstep on OOM" {
     var fail = t.FailingAllocator.init(t.allocator, .{ .fail_index = 1 });
     var r = Recorder.begin(fail.allocator());
     defer r.deinit();
-    try t.expectError(error.OutOfMemory, r.ask(64, false, false));
+    try expectError(error.OutOfMemory, r.ask(64, false, false));
     try t.expectEqual(@as(usize, 0), r.asks.items.len);
     try t.expectEqual(@as(usize, 0), r.events.items.len);
 }

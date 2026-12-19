@@ -3,6 +3,7 @@
 //! Supports simple lossy (`VP8 `), simple lossless (`VP8L`), extended (`VP8X` + `ALPH`,
 //! skipping metadata chunks `ICCP`/`EXIF`/`XMP `), and animated (`ANIM`/`ANMF` first-frame).
 const std = @import("std");
+const expectError = @import("test_expect.zig").expectError;
 pub const limits = @import("limits.zig");
 pub const riff = @import("riff.zig");
 pub const vp8 = @import("vp8.zig");
@@ -376,7 +377,7 @@ test "webp adversarial fuzz: truncations, bit flips, oversized headers, and corr
     std.mem.writeInt(u32, bad_chunk_sz[4..8], 0xffffffff, .little);
     @memcpy(bad_chunk_sz[8..16], "WEBPVP8 ");
     std.mem.writeInt(u32, bad_chunk_sz[16..20], 0xffffffff, .little);
-    try std.testing.expectError(error.Truncated, decodeRgbInto(a, &bad_chunk_sz, &scratch));
+    try expectError(error.Truncated, decodeRgbInto(a, &bad_chunk_sz, &scratch));
 
     // 5. All-0xff VP8 bitstream payload (stresses arithmetic decoder high-value renormalization).
     var ff_vp8: [64]u8 = @splat(0xff);

@@ -27,6 +27,7 @@ const layer_weights = @import("../layer_weights.zig");
 const bindLinears = layer_weights.bindLinears;
 const mlx_util = @import("../mlx_util.zig");
 const mtp_policy = @import("../mtp_policy.zig");
+const expectError = @import("../test_expect.zig").expectError;
 
 /// A trellis projection through the kernels against its host-decoded dense twin in bf16: the kernels' bar plus the
 /// twin's own weight rounding (a GDN layer on it measures 3.6e-3 and 4.7e-3).
@@ -101,7 +102,7 @@ test "trunk STQ: qmatmul serves a trellis triple as its decoded dense twin and r
         try testing.expect(rms < barForRows(rows));
     }
     xfm.config.trunk_quant = null;
-    try testing.expectError(error.TrunkQuantMissing, Linear.bind(&xfm.config, stq.w, stq.s, stq.b));
+    try expectError(error.TrunkQuantMissing, Linear.bind(&xfm.config, stq.w, stq.s, stq.b));
 }
 
 test "trunk STQ: the joined decode and verify projections decline a trellis triple and leave it to the per-slot path" {
@@ -274,7 +275,7 @@ test "trunk STQ: a layer loads each projection as the pack stores it, trellis be
 
     // A trellis bank with no trunk_quant block is a named refusal.
     config.trunk_quant = null;
-    try testing.expectError(error.TrunkQuantMissing, trunk_mod.initMoeLayers(testing.allocator, config, &weights, &name_buf, s));
+    try expectError(error.TrunkQuantMissing, trunk_mod.initMoeLayers(testing.allocator, config, &weights, &name_buf, s));
 }
 
 test "trunk STQ: a trellis lm_head reads through the full head and keeps no coarse rerank copy" {

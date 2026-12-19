@@ -1,5 +1,6 @@
 const std = @import("std");
 const format = @import("expert_exl3.zig");
+const expectError = @import("test_expect.zig").expectError;
 
 pub const max_groups = 32;
 /// Key prefix of the zero pad tensors a pair-major shard carries to put the next trellis on a page; they are no weight.
@@ -184,8 +185,8 @@ test "exl3 layout: a pair-major trellis is named trellis_pm and its 5-D shape is
     try std.testing.expect(name.pair_major and name.part == 0 and name.group == 1);
     try std.testing.expectEqual(format.TileOrder.pair_major, name.tileOrder());
     try std.testing.expect(!(try Name.parse("gate_proj.g1.trellis")).pair_major);
-    try std.testing.expectError(error.Exl3GroupNameInvalid, Name.parse("gate_proj.g1.suh_pm"));
-    try std.testing.expectError(error.Exl3GroupNameInvalid, Name.parse("gate_proj.trellis_pm.x"));
+    try expectError(error.Exl3GroupNameInvalid, Name.parse("gate_proj.g1.suh_pm"));
+    try expectError(error.Exl3GroupNameInvalid, Name.parse("gate_proj.trellis_pm.x"));
 
     const d = tileDims(.pair_major, &.{ 3, 4, 16, 2, 24 }).?;
     try std.testing.expectEqual(TileDims{ .it = 16, .ot = 8, .n = 24 }, d);
@@ -207,18 +208,18 @@ test "exl3 layout: a layer admits a pair-major bank by its 5-D shape and refuses
 
     var wrong = Layout.init(256, 128, .{ .n = 64 });
     // The legacy grid of gate (16 x 8 tiles) under the pair-major rank, and a pair axis that is not 2.
-    try t.expectError(error.Exl3GroupGeometry, wrong.add("gate_proj.g0.trellis_pm", &.{ 3, 16, 8, 32 }, .u16));
-    try t.expectError(error.Exl3GroupGeometry, wrong.add("gate_proj.g0.trellis_pm", &.{ 3, 4, 16, 4, 32 }, .u16));
+    try expectError(error.Exl3GroupGeometry, wrong.add("gate_proj.g0.trellis_pm", &.{ 3, 16, 8, 32 }, .u16));
+    try expectError(error.Exl3GroupGeometry, wrong.add("gate_proj.g0.trellis_pm", &.{ 3, 4, 16, 4, 32 }, .u16));
     // Out tiles halved wrongly (OT/2 = 8 would mean 16 output tiles) and an input grid that is the output's.
-    try t.expectError(error.Exl3GroupGeometry, wrong.add("gate_proj.g0.trellis_pm", &.{ 3, 8, 16, 2, 32 }, .u16));
-    try t.expectError(error.Exl3GroupGeometry, wrong.add("gate_proj.g0.trellis_pm", &.{ 3, 16, 4, 2, 32 }, .u16));
-    try t.expectError(error.Exl3TrellisGeometry, wrong.add("gate_proj.g0.trellis_pm", &.{ 3, 4, 16, 2, 66 }, .u16));
+    try expectError(error.Exl3GroupGeometry, wrong.add("gate_proj.g0.trellis_pm", &.{ 3, 8, 16, 2, 32 }, .u16));
+    try expectError(error.Exl3GroupGeometry, wrong.add("gate_proj.g0.trellis_pm", &.{ 3, 16, 4, 2, 32 }, .u16));
+    try expectError(error.Exl3TrellisGeometry, wrong.add("gate_proj.g0.trellis_pm", &.{ 3, 4, 16, 2, 66 }, .u16));
     // The legacy 4-D shape under the legacy name does not read a pair-major tensor.
-    try t.expectError(error.Exl3GroupGeometry, wrong.add("gate_proj.g0.trellis", &.{ 3, 4, 16, 2, 32 }, .u16));
+    try expectError(error.Exl3GroupGeometry, wrong.add("gate_proj.g0.trellis", &.{ 3, 4, 16, 2, 32 }, .u16));
 
     var mixed = Layout.init(256, 128, .{ .n = 64 });
     _ = try mixed.add("gate_proj.g0.trellis_pm", &.{ 3, 4, 16, 2, 32 }, .u16);
-    try t.expectError(error.Exl3TileOrderMixed, mixed.add("up_proj.g0.trellis", &.{ 3, 16, 8, 32 }, .u16));
+    try expectError(error.Exl3TileOrderMixed, mixed.add("up_proj.g0.trellis", &.{ 3, 16, 8, 32 }, .u16));
 }
 
 test "exl3 layout: tile-major inverse returns the pack order for odd and even grids" {
@@ -241,5 +242,5 @@ test "exl3 layout: R3W-09 pair-major shape[1]*2 overflow returns null and Exl3Gr
     const bad_shape = [_]u64{ 1, (@as(u64, 1) << 63) + 4, 16, 2, 32 };
     try std.testing.expectEqual(@as(?TileDims, null), tileDims(.pair_major, &bad_shape));
     var layout = Layout.init(256, 128, .{ .n = 64 });
-    try std.testing.expectError(error.Exl3GroupGeometry, layout.add("gate_proj.g0.trellis_pm", &bad_shape, .u16));
+    try expectError(error.Exl3GroupGeometry, layout.add("gate_proj.g0.trellis_pm", &bad_shape, .u16));
 }

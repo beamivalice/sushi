@@ -4,6 +4,7 @@
 //! symlink guards), atomic writes, bounded reads, exact text edits, directory listing, and
 //! confined file search across `repl_tools`, `mcp/native_worker`, and `mcp/stdio`.
 const std = @import("std");
+const expectError = @import("test_expect.zig").expectError;
 const posix = std.posix;
 
 // ── Secret & Policy Confinement ─────────────────────────────────────────
@@ -937,14 +938,14 @@ test "workspace_fs: FIFO refusal without blocking and directory error distinctio
     try testing.expectEqual(@as(c_int, 0), mkfifo(fifo_z.ptr, 0o600));
 
     // Direct open and bounded read immediately refuse the FIFO with NotRegularFile.
-    try testing.expectError(error.NotRegularFile, openRegularFile(io, fifo_path));
-    try testing.expectError(error.NotRegularFile, openRegularFileAt(io, tmp.dir, "pipe"));
-    try testing.expectError(error.NotRegularFile, readRegularFileAlloc(a, io, fifo_path, 1024));
+    try expectError(error.NotRegularFile, openRegularFile(io, fifo_path));
+    try expectError(error.NotRegularFile, openRegularFileAt(io, tmp.dir, "pipe"));
+    try expectError(error.NotRegularFile, readRegularFileAlloc(a, io, fifo_path, 1024));
 
     // Directories are distinguished with IsDir.
     const sub_path = try std.fs.path.join(a, &.{ root, "sub" });
     defer a.free(sub_path);
-    try testing.expectError(error.IsDir, openRegularFile(io, sub_path));
+    try expectError(error.IsDir, openRegularFile(io, sub_path));
 
     // searchDir skips the FIFO without blocking and finds matches in regular files.
     const Literal = struct {
@@ -1130,11 +1131,11 @@ test "workspace_fs: adversarial confinement, atomic symlink/non-regular guards, 
     const dotdot_target = try std.fs.path.join(a, &.{ root, ".." });
     defer a.free(dotdot_target);
 
-    try testing.expectError(error.NotRegularFile, writeFileAtomic(io, sym_victim, "pwned", .{}));
-    try testing.expectError(error.NotRegularFile, writeFileAtomic(io, sym_victim, "pwned", .{ .preserve_permissions = false }));
-    try testing.expectError(error.IsDir, writeFileAtomic(io, sub_dir, "pwned", .{}));
-    try testing.expectError(error.NotRegularFile, writeFileAtomic(io, fifo_path, "pwned", .{}));
-    try testing.expectError(error.InvalidTarget, writeFileAtomic(io, dotdot_target, "pwned", .{}));
+    try expectError(error.NotRegularFile, writeFileAtomic(io, sym_victim, "pwned", .{}));
+    try expectError(error.NotRegularFile, writeFileAtomic(io, sym_victim, "pwned", .{ .preserve_permissions = false }));
+    try expectError(error.IsDir, writeFileAtomic(io, sub_dir, "pwned", .{}));
+    try expectError(error.NotRegularFile, writeFileAtomic(io, fifo_path, "pwned", .{}));
+    try expectError(error.InvalidTarget, writeFileAtomic(io, dotdot_target, "pwned", .{}));
 
     const victim_abs = try tmp.dir.realPathFileAlloc(io, "outside/victim.txt", a);
     defer a.free(victim_abs);

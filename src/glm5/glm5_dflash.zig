@@ -7,6 +7,7 @@ const forward = @import("glm5_forward.zig");
 const draft = @import("../dflash.zig");
 const tree = @import("glm5_dflash_tree.zig");
 const policy = @import("../dflash_policy.zig");
+const expectError = @import("../test_expect.zig").expectError;
 const Ops = @import("glm5_model.zig").Ops;
 const Arr = mlx.mlx_array;
 
@@ -41,9 +42,9 @@ test "GLM rows default to 2..8 and the flags move either end inside them" {
     try std.testing.expectEqual(draft.RowBounds{ .min = 2, .max = 4 }, try rowBounds(null, 4));
     try std.testing.expectEqual(draft.RowBounds{ .min = 3, .max = 8 }, try rowBounds(3, null));
     try std.testing.expectEqual(draft.RowBounds{ .min = 5, .max = 5 }, try rowBounds(5, 5));
-    try std.testing.expectError(error.DrafterDepthUnsupported, rowBounds(null, 9));
-    try std.testing.expectError(error.DrafterDepthUnsupported, rowBounds(4, 3));
-    try std.testing.expectError(error.DrafterDepthUnsupported, rowBounds(1, null));
+    try expectError(error.DrafterDepthUnsupported, rowBounds(null, 9));
+    try expectError(error.DrafterDepthUnsupported, rowBounds(4, 3));
+    try expectError(error.DrafterDepthUnsupported, rowBounds(1, null));
 }
 
 test "GLM ladder: certain drafts take four rows or more, weak ones two, and the cost never falls" {
@@ -95,7 +96,7 @@ test "GLM DFlash request fork keeps rejected pool and recurrence state isolated"
     try mlx.check(mlx.mlx_array_eval(source.layers[0].recurrent.ssm_state));
     try std.testing.expectEqual(@as(f32, 1), mlx.mlx_array_data_float32(source.layers[0].recurrent.ssm_state).?[0]);
     source.failed = true;
-    try std.testing.expectError(error.GlmRequestNeedsReset, cloneRequest(&source));
+    try expectError(error.GlmRequestNeedsReset, cloneRequest(&source));
 }
 
 /// All arrays are immutable values; retaining handles keeps each parent's history alive.
@@ -465,8 +466,8 @@ test "GLM DFlash actual branch oracle and commit match independent serial states
     const chain = try proposeTreeWithChildren(&assistant, &context, &target, 1, 3, 1);
     try std.testing.expectEqual(@as(usize, 4), chain.count);
     try std.testing.expectEqualSlices(i32, &.{ -1, 0, 1, 2 }, chain.parents[0..chain.count]);
-    try std.testing.expectError(error.InvalidGlmDraftTree, proposeTreeWithChildren(&assistant, &context, &target, 1, 3, 0));
-    try std.testing.expectError(error.InvalidGlmDraftTree, proposeTreeWithChildren(&assistant, &context, &target, 1, 3, 17));
+    try expectError(error.InvalidGlmDraftTree, proposeTreeWithChildren(&assistant, &context, &target, 1, 3, 0));
+    try expectError(error.InvalidGlmDraftTree, proposeTreeWithChildren(&assistant, &context, &target, 1, 3, 17));
     try std.testing.expectEqual(@as(usize, 3), context.absLen());
     // The fixture head ties at token zero; its ancestry is root 1 -> token 0 -> token 0.
     const tokens = [_]u32{ 1, 0, 2, 0, 3 };
@@ -533,7 +534,7 @@ test "GLM DFlash actual branch oracle and commit match independent serial states
     try std.testing.expectEqualSlices(u32, &.{ 0, 1, 3 }, accepted.rows[0..accepted.count]);
     try std.testing.expectEqual(@as(usize, 6), request.offset);
     try std.testing.expectEqual(request.offset, context.absLen());
-    try std.testing.expectError(error.InvalidGlmDraftOffset, commitVerified(&assistant, &context, &request, &verified, 3, &.{}));
+    try expectError(error.InvalidGlmDraftOffset, commitVerified(&assistant, &context, &request, &verified, 3, &.{}));
     request.reset();
     context.deinit();
     context = try draft.DflashCtx.init(allocator, &assistant, 0);
@@ -963,21 +964,21 @@ test "GLM draft stored BF16 A4 A6 and A8 validate packed geometry without changi
         try std.testing.expectEqual(scale.ctx, linear.biases.ctx);
         try std.testing.expectEqualStrings(if (bits == 4) "A4g64" else if (bits == 6) "A6g128" else "A8g128", storage.label());
         linear.group_size = if (group == 64) 128 else 64;
-        try std.testing.expectError(error.UnsupportedGlmDraftStorage, storage.add(&linear));
+        try expectError(error.UnsupportedGlmDraftStorage, storage.add(&linear));
         linear.group_size = group;
         linear.biases = nil;
-        try std.testing.expectError(error.UnsupportedGlmDraftStorage, storage.add(&linear));
+        try expectError(error.UnsupportedGlmDraftStorage, storage.add(&linear));
         const bad = mlx.mlx_array_new_data(&scales, &[_]c_int{ 1, 2 }, 2, .bfloat16);
         defer _ = mlx.mlx_array_free(bad);
         linear.biases = bad;
-        try std.testing.expectError(error.UnsupportedGlmDraftStorage, storage.add(&linear));
+        try expectError(error.UnsupportedGlmDraftStorage, storage.add(&linear));
         linear.scales = bad;
-        try std.testing.expectError(error.UnsupportedGlmDraftStorage, storage.add(&linear));
+        try expectError(error.UnsupportedGlmDraftStorage, storage.add(&linear));
         linear.scales = scale;
         linear.biases = scale;
         linear.bits = if (bits == 6) 8 else 6;
         linear.group_size = 128;
-        try std.testing.expectError(error.UnsupportedGlmDraftStorage, storage.add(&linear));
+        try expectError(error.UnsupportedGlmDraftStorage, storage.add(&linear));
     }
     const w = mlx.mlx_array_new_data(&scales, &[_]c_int{ 1, 2 }, 2, .bfloat16);
     defer _ = mlx.mlx_array_free(w);

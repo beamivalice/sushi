@@ -10,6 +10,7 @@ const cache_stats = @import("cache_stats.zig");
 const kv_disk_fs = @import("kv_disk_fs.zig");
 const disk = @import("kv_disk_cache.zig");
 const util = @import("kv_disk_helpers_test.zig");
+const expectError = @import("test_expect.zig").expectError;
 
 const KVCache = trunk.KVCache;
 const SSMCacheEntry = trunk.SSMCacheEntry;
@@ -379,7 +380,7 @@ test "DiskTier: a token record that differs from the index poisons the entry and
 
     var out = try KVCache.init(testing.allocator, 1);
     defer out.deinit();
-    try testing.expectError(error.DiskCacheTokenMismatch, tier.restoreInto(&out, 0, s));
+    try expectError(error.DiskCacheTokenMismatch, tier.restoreInto(&out, 0, s));
     try testing.expect(tier.entries.items[0].poisoned);
     try testing.expect(tier.bestMatch(&tokens, false, kv_quant.KVQuantConfig.dense, .{}) == null);
 }
@@ -1006,7 +1007,7 @@ test "DiskTier: a failed restore drops the latch it raised and keeps a foreign o
 
     var target = try KVCache.init(testing.allocator, 2);
     defer target.deinit();
-    try testing.expectError(error.MlxError, tier.restoreInto(&target, m.idx, s));
+    try expectError(error.MlxError, tier.restoreInto(&target, m.idx, s));
     try testing.expect(!mlx.errorPending());
 
     mlx.latchErrorForTest("foreign pre-existing error");
@@ -1641,7 +1642,7 @@ test "DiskTier: endPoint on points_hold_state skips stub chunk reads, resets cac
     const job2 = try tier.beginPoint(0, pos, 3, sink, s);
     defer job2.deinit();
     while (try job2.step(std.math.maxInt(u64))) {}
-    try testing.expectError(error.DiskCacheTokenMismatch, tier.endPoint(job2, &out_cache2, s));
+    try expectError(error.DiskCacheTokenMismatch, tier.endPoint(job2, &out_cache2, s));
     try testing.expect(tier.entries.items[0].poisoned);
 }
 
@@ -1832,13 +1833,13 @@ test "DiskTier: beginPoint returns error.RestoreBusy while active and endPoint r
     defer if (job_live) job.deinit();
 
     // A second concurrent beginPoint must fail cleanly with error.RestoreBusy.
-    try testing.expectError(error.RestoreBusy, tier.beginPoint(0, len, 3, sink, s));
+    try expectError(error.RestoreBusy, tier.beginPoint(0, len, 3, sink, s));
 
     // endPoint before draining all planned bytes must fail cleanly with error.RestoreIncomplete.
     try testing.expect(job.bytesLeft() > 0);
     var out_cache = try KVCache.init(testing.allocator, 3);
     defer out_cache.deinit();
-    try testing.expectError(error.RestoreIncomplete, tier.endPoint(job, &out_cache, s));
+    try expectError(error.RestoreIncomplete, tier.endPoint(job, &out_cache, s));
 
     // Once the active job is torn down, beginPoint succeeds again.
     job.deinit();
@@ -1938,7 +1939,7 @@ test "R3S-02: joinGrownSegments rejects g00002 missing a growing tensor" {
     tier.fs.deleteFile(g2_path);
     _ = try tier.fs.saveSafetensorsBytesNow(g2_path, bad_seg, .ssm);
 
-    try testing.expectError(error.DiskCacheCorruptSsm, tier.loadSsmFile(id, 300, 4));
+    try expectError(error.DiskCacheCorruptSsm, tier.loadSsmFile(id, 300, 4));
 }
 
 test "R3S-02: joinGrownSegments rejects empty g00001 instead of returning only tail rows" {
@@ -1969,7 +1970,7 @@ test "R3S-02: joinGrownSegments rejects empty g00001 instead of returning only t
     tier.fs.deleteFile(g1_path);
     _ = try tier.fs.saveSafetensorsBytesNow(g1_path, empty_st, .ssm);
 
-    try testing.expectError(error.DiskCacheCorruptSsm, tier.loadSsmFile(id, 200, 4));
+    try expectError(error.DiskCacheCorruptSsm, tier.loadSsmFile(id, 200, 4));
 }
 
 test "R3S-03: restoreKvInto rejects cross-chunk dtype mismatch between c000000 and c000001" {
@@ -2011,7 +2012,7 @@ test "R3S-03: restoreKvInto rejects cross-chunk dtype mismatch between c000000 a
 
     var cache2 = try KVCache.init(testing.allocator, 1);
     defer cache2.deinit();
-    try testing.expectError(error.DiskCacheCorruptChunk, tier.restorePrefixInto(&cache2, 0, 512, s));
+    try expectError(error.DiskCacheCorruptChunk, tier.restorePrefixInto(&cache2, 0, 512, s));
 }
 
 test "R3S-04: restoreKvInto rejects all-empty chunk files instead of installing uninitialized cache" {
@@ -2046,7 +2047,7 @@ test "R3S-04: restoreKvInto rejects all-empty chunk files instead of installing 
 
     var cache2 = try KVCache.init(testing.allocator, 2);
     defer cache2.deinit();
-    try testing.expectError(error.DiskCacheCorruptChunk, tier.restorePrefixInto(&cache2, 0, 512, s));
+    try expectError(error.DiskCacheCorruptChunk, tier.restorePrefixInto(&cache2, 0, 512, s));
 }
 
 test "R2D-01: Reading.end does not free a borrowed arrays_on MLX stream" {
@@ -2143,7 +2144,7 @@ test "C2: DiskTier restoreCheckpointIntoWithAlt accepts alternate cross-dspark l
     defer restored.deinit();
 
     // Strict restoreCheckpointInto with n_layers=4 rejects 6-layer file.
-    try testing.expectError(error.DiskCacheSsmLayerMismatch, tier.restoreCheckpointInto(&restored, 0, 512, 4, s));
+    try expectError(error.DiskCacheSsmLayerMismatch, tier.restoreCheckpointInto(&restored, 0, 512, 4, s));
 
     // restoreCheckpointIntoWithAlt(n_layers=4, alt_n_layers=6) succeeds with all 6 recorded layers intact!
     var got = try tier.restoreCheckpointIntoWithAlt(&restored, 0, 512, 4, 6, s);
@@ -2153,7 +2154,7 @@ test "C2: DiskTier restoreCheckpointIntoWithAlt accepts alternate cross-dspark l
     try testing.expectEqual(@as(usize, 512), restored.step);
 
     // Unrelated alt_n_layers (e.g. 8) still fails cleanly with DiskCacheSsmLayerMismatch.
-    try testing.expectError(error.DiskCacheSsmLayerMismatch, tier.restoreCheckpointIntoWithAlt(&restored, 0, 512, 4, 8, s));
+    try expectError(error.DiskCacheSsmLayerMismatch, tier.restoreCheckpointIntoWithAlt(&restored, 0, 512, 4, 8, s));
 }
 
 fn expectKvCachesBitExact(a: *const KVCache, b: *const KVCache, s: mlx.mlx_stream) !void {
@@ -2362,7 +2363,7 @@ test "kv_disk_restore: parallel direct-pread refuses symlinks via O_NOFOLLOW and
 
         var bad_cache = try KVCache.init(testing.allocator, 2);
         defer bad_cache.deinit();
-        try testing.expectError(error.MlxError, tier.restorePrefixInto(&bad_cache, 0, 512, s));
+        try expectError(error.MlxError, tier.restorePrefixInto(&bad_cache, 0, 512, s));
         try testing.expectEqual(@as(usize, 0), bad_cache.step);
         try testing.expect(!bad_cache.entries[0].initialized);
     }
@@ -2385,12 +2386,12 @@ test "kv_disk_restore: parallel direct-pread refuses symlinks via O_NOFOLLOW and
         try pdir.symLink(io, "0.pack.real", "0.pack", .{});
 
         const rej_before = kv_disk_restore.parallel_restore_stats.symlink_rejections.load(.monotonic);
-        try testing.expectError(error.SymlinkRejected, kv_disk_restore.openPackNoFollowNoCache(tier.fs.vfs.vdir.handle, 0));
+        try expectError(error.SymlinkRejected, kv_disk_restore.openPackNoFollowNoCache(tier.fs.vfs.vdir.handle, 0));
         try testing.expectEqual(rej_before + 1, kv_disk_restore.parallel_restore_stats.symlink_rejections.load(.monotonic));
 
         var sym_cache = try KVCache.init(testing.allocator, 2);
         defer sym_cache.deinit();
-        try testing.expectError(error.MlxError, tier.restorePrefixInto(&sym_cache, 0, 512, s));
+        try expectError(error.MlxError, tier.restorePrefixInto(&sym_cache, 0, 512, s));
         try testing.expectEqual(@as(usize, 0), sym_cache.step);
         try testing.expect(!sym_cache.entries[0].initialized);
         try testing.expect(kv_disk_restore.parallel_restore_stats.symlink_rejections.load(.monotonic) >= rej_before + 2);
@@ -2399,7 +2400,7 @@ test "kv_disk_restore: parallel direct-pread refuses symlinks via O_NOFOLLOW and
         try tier.fs.vfs.vdir.rename("packs", tier.fs.vfs.vdir, "packs.real", io);
         try tier.fs.vfs.vdir.symLink(io, "packs.real", "packs", .{ .is_directory = true });
         const rej_dir = kv_disk_restore.parallel_restore_stats.symlink_rejections.load(.monotonic);
-        try testing.expectError(error.SymlinkRejected, kv_disk_restore.openPackNoFollowNoCache(tier.fs.vfs.vdir.handle, 0));
+        try expectError(error.SymlinkRejected, kv_disk_restore.openPackNoFollowNoCache(tier.fs.vfs.vdir.handle, 0));
         try testing.expectEqual(rej_dir + 1, kv_disk_restore.parallel_restore_stats.symlink_rejections.load(.monotonic));
     }
 }

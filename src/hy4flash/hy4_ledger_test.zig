@@ -15,6 +15,7 @@ const sched = @import("../arch/sched.zig");
 const contract = @import("../cooler_contract_test.zig");
 const hy4_contract = @import("hy4_contract.zig");
 const hy4_held = @import("hy4_held.zig");
+const expectError = @import("../test_expect.zig").expectError;
 const Load = contract.Load;
 const Served = contract.Served;
 
@@ -137,7 +138,7 @@ test "hy4 ledger: an image request reserves its Media and its pixels with its st
         defer ended(&sv, slot);
         l.setBudget(committed + text + media + host - @intFromBool(!fits));
         if (!fits) {
-            try testing.expectError(error.PrefillDoesNotFit, static_bill.admit(slot));
+            try expectError(error.PrefillDoesNotFit, static_bill.admit(slot));
             try testing.expectEqual(committed, l.committed());
             continue;
         }
@@ -806,7 +807,7 @@ test "hy4 ledger: a fixed context the seal's lines no longer hold refuses the lo
             defer ld.discard();
             const l = ld.config.static_ledger.?;
             try testing.expectEqual(@as(u32, 0), l.context.load(.acquire));
-            try testing.expectError(error.ContextDoesNotFit, t.sealed);
+            try expectError(error.ContextDoesNotFit, t.sealed);
             var buf: [256]u8 = undefined;
             const b = switch (bills_ledger.prefillChunkBounds(&buf, &ld.config)) {
                 .bounds => |b| b,

@@ -12,6 +12,7 @@ const builtin = @import("builtin");
 const posix = std.posix;
 const io_util = @import("../io_util.zig");
 const json_text = @import("../text/json_text.zig");
+const expectError = @import("../test_expect.zig").expectError;
 
 pub const MAX_LOG_ENTRIES: usize = 512;
 pub const DEFAULT_QUERY_LIMIT: usize = 200;
@@ -811,7 +812,7 @@ test "worker_log: category parsing, UTF-8 safe truncation/tail, and log dir reso
     try std.testing.expectEqual(@as(?LogCategory, .lifecycle), try parseCategoryFilter("lifecycle"));
     try std.testing.expectEqual(@as(?LogCategory, .assistant), try parseCategoryFilter("assistant"));
     try std.testing.expectEqual(@as(?LogCategory, .usage), try parseCategoryFilter("usage"));
-    try std.testing.expectError(error.InvalidCategory, parseCategoryFilter("bogus"));
+    try expectError(error.InvalidCategory, parseCategoryFilter("bogus"));
 
     // Multi-byte UTF-8: 4-byte emoji (🚀 = F0 9F 9A 80) straddling boundary.
     const utf8_sample = "ab\xF0\x9F\x9A\x80cd";

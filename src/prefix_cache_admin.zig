@@ -12,6 +12,7 @@ const prefix_cache_mod = @import("prefix_cache.zig");
 const prefix_policy = @import("prefix_policy.zig");
 const http_conn = @import("http_conn.zig");
 const server_state = @import("server_state.zig");
+const expectError = @import("test_expect.zig").expectError;
 
 pub const ns_name_len = disk_placement.ns_name_len;
 pub const isNamespaceName = disk_placement.isNamespaceName;
@@ -783,7 +784,7 @@ test "prefix cache admin: deleteUnused: keeps the named namespaces and non-cache
     try tmp.dir.access(io, "root/00000000000000c3/e1/c0.safetensors", .{});
     try tmp.dir.access(io, "root/notes/keep.txt", .{});
     try tmp.dir.access(io, "outside/precious.bin", .{});
-    try testing.expectError(error.FileNotFound, tmp.dir.access(io, "root/00000000000000b2", .{}));
+    try expectError(error.FileNotFound, tmp.dir.access(io, "root/00000000000000b2", .{}));
 }
 
 test "prefix cache admin: clearModelId: a model-scope clear names its model, a missing or non-string one is refused" {
@@ -846,7 +847,7 @@ test "prefix cache admin: deleteNamespaces: one namespace by id; a held, symlink
     try testing.expectEqual(@as(u32, 1), one.namespaces);
     try testing.expectEqual(@as(u64, 200), one.bytes);
     try tmp.dir.access(io, "root/00000000000000a1/e1/c0.safetensors", .{});
-    try testing.expectError(error.FileNotFound, tmp.dir.access(io, "root/00000000000000b2", .{}));
+    try expectError(error.FileNotFound, tmp.dir.access(io, "root/00000000000000b2", .{}));
 
     const live = deleteNamespaces(testing.allocator, io, root, &.{}, 0xc3);
     try testing.expectEqual(@as(u32, 0), live.namespaces);
@@ -1200,8 +1201,8 @@ test "prefix cache admin: kvp scope parses, the listing carries kvp bytes, and d
 
     // The unused namespace keeps its entry; only its sidecars are gone. The kept one is untouched.
     try tmp.dir.access(io, "root/00000000000000b2/e1/meta.json", .{});
-    try testing.expectError(error.FileNotFound, tmp.dir.access(io, "root/00000000000000b2/kvp", .{}));
-    try testing.expectError(error.FileNotFound, tmp.dir.access(io, "root/00000000000000b2/p9-0/kvp", .{}));
+    try expectError(error.FileNotFound, tmp.dir.access(io, "root/00000000000000b2/kvp", .{}));
+    try expectError(error.FileNotFound, tmp.dir.access(io, "root/00000000000000b2/p9-0/kvp", .{}));
     try tmp.dir.access(io, "root/00000000000000a1/kvp/e1.kvp", .{});
     try tmp.dir.access(io, "root/00000000000000a1/p7-0/kvp/e1.kvp", .{});
     try testing.expectEqual(@as(u64, 0), scanNamespace(a, io, root, 0xb2).kvp_bytes);

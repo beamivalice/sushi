@@ -71,6 +71,7 @@ const bills_machine = @import("billing/machine.zig");
 const bills_refusal = @import("billing/refusal.zig");
 const streaming_budget = @import("billing/budget.zig");
 const gpu_mem = @import("gpu_mem.zig");
+const expectError = @import("test_expect.zig").expectError;
 
 /// Number of live per-connection threads. Incremented before each spawn,
 /// decremented when the thread's handler returns. On shutdown, `serve` waits
@@ -2669,7 +2670,7 @@ test "serve keeps arch_serve installed until stopServing and scheduler.deinit fi
         .test_skip_warm = true,
     };
 
-    try std.testing.expectError(error.TestAbortAfterInstall, serve(std.testing.io, a, load_params, stub.config, "127.0.0.1", 0, cfg));
+    try expectError(error.TestAbortAfterInstall, serve(std.testing.io, a, load_params, stub.config, "127.0.0.1", 0, cfg));
     try std.testing.expect(Probe.scheduler_live_during_stop);
     try std.testing.expect(Probe.installed_during_stop);
     try std.testing.expect(!arch_serve.isInstalled());

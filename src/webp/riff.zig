@@ -3,6 +3,7 @@
 const std = @import("std");
 const limits = @import("limits.zig");
 const vp8l = @import("vp8l.zig");
+const expectError = @import("test_expect.zig").expectError;
 
 pub const Container = struct {
     info: limits.ImageInfo,
@@ -351,14 +352,14 @@ test "parseContainer handles odd-size chunks, metadata skipping, and rejects mal
     try std.testing.expectEqual(@as(usize, 5), c.vp8l_chunk.?.len);
 
     // Reject truncated, bad magic, 0xffffffff chunk size.
-    try std.testing.expectError(error.Truncated, getInfo(""));
-    try std.testing.expectError(error.InvalidHeader, getInfo("NOT_RIFF_DATA"));
+    try expectError(error.Truncated, getInfo(""));
+    try expectError(error.InvalidHeader, getInfo("NOT_RIFF_DATA"));
     var huge_chunk: [20]u8 = @splat(0);
     @memcpy(huge_chunk[0..4], "RIFF");
     std.mem.writeInt(u32, huge_chunk[4..8], 12, .little);
     @memcpy(huge_chunk[8..16], "WEBPVP8L");
     std.mem.writeInt(u32, huge_chunk[16..20], 0xffffffff, .little);
-    try std.testing.expectError(error.Truncated, parseContainer(&huge_chunk));
+    try expectError(error.Truncated, parseContainer(&huge_chunk));
 }
 
 test "riff container strictness: VP8X size==10, RIFF truncation, ANIM ordering, show_frame, getInfo parity" {
@@ -368,8 +369,8 @@ test "riff container strictness: VP8X size==10, RIFF truncation, ANIM ordering, 
     std.mem.writeInt(u32, bad_vp8x[4..8], 24, .little);
     @memcpy(bad_vp8x[8..16], "WEBPVP8X");
     std.mem.writeInt(u32, bad_vp8x[16..20], 12, .little);
-    try std.testing.expectError(error.InvalidHeader, getInfo(&bad_vp8x));
-    try std.testing.expectError(error.InvalidHeader, parseContainer(&bad_vp8x));
+    try expectError(error.InvalidHeader, getInfo(&bad_vp8x));
+    try expectError(error.InvalidHeader, parseContainer(&bad_vp8x));
 
     // 2. Truncated RIFF (riff_size > data.len - 8): getInfo works on header prefix, parseContainer returns Truncated.
     var trunc_riff: [25]u8 = @splat(0);
@@ -379,7 +380,7 @@ test "riff container strictness: VP8X size==10, RIFF truncation, ANIM ordering, 
     std.mem.writeInt(u32, trunc_riff[16..20], 5, .little);
     trunc_riff[20] = 0x2f;
     _ = try getInfo(&trunc_riff);
-    try std.testing.expectError(error.Truncated, parseContainer(&trunc_riff));
+    try expectError(error.Truncated, parseContainer(&trunc_riff));
 
     // 3. Animated VP8X missing ANIM rejected; ANIM after ANMF rejected; stray top-level VP8L rejected.
     var anim_no_anim: [30 + 24]u8 = @splat(0);
@@ -390,7 +391,7 @@ test "riff container strictness: VP8X size==10, RIFF truncation, ANIM ordering, 
     anim_no_anim[20] = 0x02; // is_animated
     @memcpy(anim_no_anim[30..34], "ANMF");
     std.mem.writeInt(u32, anim_no_anim[34..38], 16, .little);
-    try std.testing.expectError(error.InvalidHeader, parseContainer(&anim_no_anim));
+    try expectError(error.InvalidHeader, parseContainer(&anim_no_anim));
 
     var anim_after_anmf: [30 + 24 + 14]u8 = @splat(0);
     @memcpy(anim_after_anmf[0..4], "RIFF");
@@ -402,7 +403,7 @@ test "riff container strictness: VP8X size==10, RIFF truncation, ANIM ordering, 
     std.mem.writeInt(u32, anim_after_anmf[34..38], 16, .little);
     @memcpy(anim_after_anmf[54..58], "ANIM");
     std.mem.writeInt(u32, anim_after_anmf[58..62], 6, .little);
-    try std.testing.expectError(error.InvalidHeader, parseContainer(&anim_after_anmf));
+    try expectError(error.InvalidHeader, parseContainer(&anim_after_anmf));
 
     var anim_stray_vp8l: [30 + 14 + 14]u8 = @splat(0);
     @memcpy(anim_stray_vp8l[0..4], "RIFF");
@@ -415,7 +416,7 @@ test "riff container strictness: VP8X size==10, RIFF truncation, ANIM ordering, 
     @memcpy(anim_stray_vp8l[44..48], "VP8L");
     std.mem.writeInt(u32, anim_stray_vp8l[48..52], 5, .little);
     anim_stray_vp8l[52] = 0x2f;
-    try std.testing.expectError(error.InvalidHeader, parseContainer(&anim_stray_vp8l));
+    try expectError(error.InvalidHeader, parseContainer(&anim_stray_vp8l));
 
     // 4. VP8 show_frame == 0 rejected with UnsupportedFormat.
     var bad_show: [30]u8 = @splat(0);
@@ -429,8 +430,8 @@ test "riff container strictness: VP8X size==10, RIFF truncation, ANIM ordering, 
     bad_show[25] = 0x2a;
     std.mem.writeInt(u16, bad_show[26..28], 16, .little);
     std.mem.writeInt(u16, bad_show[28..30], 16, .little);
-    try std.testing.expectError(error.UnsupportedFormat, getInfo(&bad_show));
-    try std.testing.expectError(error.UnsupportedFormat, parseContainer(&bad_show));
+    try expectError(error.UnsupportedFormat, getInfo(&bad_show));
+    try expectError(error.UnsupportedFormat, parseContainer(&bad_show));
 
     // 5. getInfo scans trailing VP8L alpha when VP8X flags == 0 so getInfo agrees with parseContainer.
     var vp8x_vp8l: [30 + 14]u8 = @splat(0);

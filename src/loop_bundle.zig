@@ -6,6 +6,7 @@
 //! each architecture's `*_loop.zig`.
 const std = @import("std");
 const loop_spec = @import("loop_spec.zig");
+const expectError = @import("test_expect.zig").expectError;
 
 pub const LoopSpec = loop_spec.LoopSpec;
 pub const baked_subdir = loop_spec.baked_subdir;
@@ -612,7 +613,7 @@ test "loop_bundle: safetensors header parsing, SHA-256 verification, and F32/wor
 
     // Non-finite F32 rejected.
     std.mem.writeInt(u32, payload[8 + hdr_json.len ..][0..4], @bitCast(std.math.nan(f32)), .little);
-    try testing.expectError(error.NonFinite, readF32Tensor2D(a, th, payload[st.data_start..], 2, 2));
+    try expectError(error.NonFinite, readF32Tensor2D(a, th, payload[st.data_start..], 2, 2));
 }
 
 test "loop_bundle: resolveDirForSpec skips disk when unrequested and resolves baked manifest when present" {
@@ -655,8 +656,8 @@ test "loop_bundle: rejects path traversal, non-regular files, and out-of-bounds 
     defer sub_dir.close(io);
     const sub_path = sub_buf[0..try sub_dir.realPath(io, &sub_buf)];
 
-    try testing.expectError(error.Missing, readDirFile(a, io, sub_path, "../outside.json", 4096));
-    try testing.expectError(error.Missing, readSafetensorsHeaderFile(a, io, sub_dir, "../outside.json", 4096));
+    try expectError(error.Missing, readDirFile(a, io, sub_path, "../outside.json", 4096));
+    try expectError(error.Missing, readSafetensorsHeaderFile(a, io, sub_dir, "../outside.json", 4096));
 
     // Directory entry named like a shard is rejected as non-regular file in hashSafetensorsShardHeaders.
     try tmp.dir.createDirPath(io, "sub/dir_shard");
@@ -667,21 +668,21 @@ test "loop_bundle: rejects path traversal, non-regular files, and out-of-bounds 
     var bad_shards = [_][]u8{bad_shard};
     var dir_shards = [_][]u8{dir_shard};
     var h = std.crypto.hash.sha2.Sha256.init(.{});
-    try testing.expectError(error.Missing, hashSafetensorsShardHeaders(a, io, sub_dir, &bad_shards, 4096, &h));
-    try testing.expectError(error.Missing, hashSafetensorsShardHeaders(a, io, sub_dir, &dir_shards, 4096, &h));
+    try expectError(error.Missing, hashSafetensorsShardHeaders(a, io, sub_dir, &bad_shards, 4096, &h));
+    try expectError(error.Missing, hashSafetensorsShardHeaders(a, io, sub_dir, &dir_shards, 4096, &h));
 
     // Out-of-bounds TensorHeader slices fail cleanly with error.Shape instead of panicking.
     const oob_f32: TensorHeader = .{ .dtype = "F32", .shape = .{ 2, 2, 0, 0 }, .ndim = 2, .start = 0, .end = 16 };
-    try testing.expectError(error.Shape, readF32Tensor2D(a, oob_f32, &.{ 0, 1, 2, 3 }, 2, 2));
+    try expectError(error.Shape, readF32Tensor2D(a, oob_f32, &.{ 0, 1, 2, 3 }, 2, 2));
     const rev_f32: TensorHeader = .{ .dtype = "F32", .shape = .{ 1, 1, 0, 0 }, .ndim = 2, .start = 8, .end = 4 };
-    try testing.expectError(error.Shape, readF32Tensor2D(a, rev_f32, &.{ 0, 0, 0, 0, 0, 0, 0, 0 }, 1, 1));
+    try expectError(error.Shape, readF32Tensor2D(a, rev_f32, &.{ 0, 0, 0, 0, 0, 0, 0, 0 }, 1, 1));
     const oob_u16: TensorHeader = .{ .dtype = "BF16", .shape = .{ 2, 2, 0, 0 }, .ndim = 2, .start = 0, .end = 8 };
     const alwaysFinite = struct {
         fn f(_: u16) bool {
             return true;
         }
     }.f;
-    try testing.expectError(error.Shape, readWordTensor2D(a, oob_u16, &.{ 0, 1 }, "BF16", alwaysFinite, 2, 2));
+    try expectError(error.Shape, readWordTensor2D(a, oob_u16, &.{ 0, 1 }, "BF16", alwaysFinite, 2, 2));
 }
 
 test "loop_bundle: metaF32 rejects f64 values that overflow f32 to infinity" {

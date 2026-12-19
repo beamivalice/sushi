@@ -345,7 +345,7 @@ test "expert stream warm cache leaves an active layer reusable after a fill erro
     const bad_index = (1 * @as(usize, 8) + 0) * 2 + @backingInt(Component.down);
     const good = engine.store.spans[bad_index];
     engine.store.spans[bad_index] = .{ .file = good.file, .offset = 1 << 40, .len = good.len };
-    try t.expectError(error.FillSpanPastEof, engine.warmCache());
+    try expectError(error.FillSpanPastEof, engine.warmCache());
     engine.store.spans[bad_index] = good;
 
     try t.expectEqual(@as(u64, 0), engine.fill_experts_total);
@@ -688,7 +688,7 @@ test "expert stream a streamed reader holds its slab lease until the next route 
     first.deinit();
     try t.expectEqual(@as(usize, 2), engine.pendingReaders());
     try t.expectEqual(@as(usize, 1), slab.readerCount());
-    try t.expectError(error.SlabLeased, slab.tryBeginFill());
+    try expectError(error.SlabLeased, slab.tryBeginFill());
 
     var second = try engine.prepareHost(0, &.{2});
     try t.expectEqual(@as(usize, 0), engine.pendingReaders());
@@ -1370,13 +1370,13 @@ test "expert stream: multi-rate-group routeMayOverflow reads only active caches,
         defer dry.deinit();
         try t.expect(!dry.workspace);
         try t.expectEqualSlices(u16, &.{ 0, 1 }, dry.remapped);
-        try t.expectError(error.ExpertDryNoWorkspace, eng.prepareDry(1, &.{ 0, 2 }, true));
+        try expectError(error.ExpertDryNoWorkspace, eng.prepareDry(1, &.{ 0, 2 }, true));
 
         // Fitting route (1 expert per 1-slot group) succeeds; wide route (2 experts in 1-slot group 0) fails.
         var ok = try eng.prepareHost(1, &.{ 0, 2 });
         ok.deinit();
         eng.drainPendingReaders();
-        try t.expectError(error.RouteWiderThanCache, eng.prepareHost(1, &.{ 0, 1 }));
+        try expectError(error.RouteWiderThanCache, eng.prepareHost(1, &.{ 0, 1 }));
 
         // layerPools exposes exact per-group capacity and membership.
         const pools = eng.layerPools(1);
@@ -1440,7 +1440,7 @@ test "expert stream a warm that fails before its read leaves each ready slot the
 
     // Layer 2 cannot begin its fill: the warm ends after layer 1's slots are taken and before anything is read.
     _ = try eng.layers[2].slabs[0].slab.?.tryBeginFill();
-    try t.expectError(error.SlabFilling, eng.warmCache());
+    try expectError(error.SlabFilling, eng.warmCache());
     slabs_mod.abortFill(&eng.layers[2].slabs[0]);
     try expectReadySlotsHoldTheirExperts(eng, fx.source_file);
 }
@@ -1566,7 +1566,7 @@ test "expert stream stageEnd partial lease OOM releases leases, aborts remaining
     failing.fail_index = failing.alloc_index + 2;
     const end_res = eng.stageEnd(&p);
     failing.fail_index = std.math.maxInt(usize);
-    try t.expectError(error.OutOfMemory, end_res);
+    try expectError(error.OutOfMemory, end_res);
 
     // stageEnd must mark Staged as ended so p.deinit() does not double-abort, release all partial leases,
     // abort remaining filling slabs, and never promote unready slots on error.
@@ -1587,7 +1587,7 @@ test "expert stream stageEnd partial lease OOM releases leases, aborts remaining
 
     // Calling stageEnd again on an aborted route must keep rejecting instead of silently succeeding,
     // and subsequent wide routes work cleanly.
-    try t.expectError(error.StagedFillIncomplete, eng.stageEnd(&p));
+    try expectError(error.StagedFillIncomplete, eng.stageEnd(&p));
     var ok = try eng.prepareHostWide(1, &.{ 0, 1, 2, 3 });
     ok.deinit();
     eng.drainPendingReaders();
@@ -1612,7 +1612,7 @@ test "expert stream stageEnd rejects premature finalization when scales or requi
         var p = try eng.prepareHostStagedRanged(1, &.{ 0, 1, 2, 3 });
         defer p.deinit();
         try t.expect(p.staged.?.admitted.items.len > 0);
-        try t.expectError(error.StagedFillIncomplete, eng.stageEnd(&p));
+        try expectError(error.StagedFillIncomplete, eng.stageEnd(&p));
         try t.expect(p.staged.?.ended);
         for (layer.slabs) |op| try t.expectEqual(io_mod.SlabState.reclaimable, op.slab.?.stateOf());
         for (eng.grouped_union) |op| try t.expectEqual(io_mod.SlabState.reclaimable, op.slab.?.stateOf());
@@ -1621,9 +1621,9 @@ test "expert stream stageEnd rejects premature finalization when scales or requi
         }
         try t.expectEqual(base_marks, fill_marks.live.load(.acquire));
         // Second stageEnd keeps rejecting the aborted route; subsequent stageScales/stageGroup reject ended route.
-        try t.expectError(error.StagedFillIncomplete, eng.stageEnd(&p));
-        try t.expectError(error.StagedFillEnded, eng.stageScales(&p));
-        try t.expectError(error.StagedFillEnded, eng.stageGroup(&p, 0));
+        try expectError(error.StagedFillIncomplete, eng.stageEnd(&p));
+        try expectError(error.StagedFillEnded, eng.stageScales(&p));
+        try expectError(error.StagedFillEnded, eng.stageGroup(&p, 0));
     }
 
     // 2. Calling stageEnd after stageScales alone (required group reads skipped) fails and aborts cleanly.
@@ -1632,7 +1632,7 @@ test "expert stream stageEnd rejects premature finalization when scales or requi
         var p = try eng.prepareHostStagedRanged(1, &.{ 0, 1, 2, 3 });
         defer p.deinit();
         try eng.stageScales(&p);
-        try t.expectError(error.StagedFillIncomplete, eng.stageEnd(&p));
+        try expectError(error.StagedFillIncomplete, eng.stageEnd(&p));
         try t.expect(p.staged.?.ended);
         for (gl.caches[0..gl.groups.count]) |*cache| {
             for (cache.ready) |flag| try t.expect(!flag);
@@ -1646,7 +1646,7 @@ test "expert stream stageEnd rejects premature finalization when scales or requi
         var p = try eng.prepareHostStagedRanged(1, &.{ 0, 1, 2, 3 });
         defer p.deinit();
         for (0..p.staged.?.groups) |g| try eng.stageGroup(&p, g);
-        try t.expectError(error.StagedFillIncomplete, eng.stageEnd(&p));
+        try expectError(error.StagedFillIncomplete, eng.stageEnd(&p));
         try t.expect(p.staged.?.ended);
         for (gl.caches[0..gl.groups.count]) |*cache| {
             for (cache.ready) |flag| try t.expect(!flag);
@@ -1676,9 +1676,9 @@ test "splithunt #1114: repeated stageEnd after StagedFillIncomplete must not sil
 
     var p = try eng.prepareHostStagedRanged(1, &.{ 0, 1, 2, 3 });
     defer p.deinit();
-    try t.expectError(error.StagedFillIncomplete, eng.stageEnd(&p));
+    try expectError(error.StagedFillIncomplete, eng.stageEnd(&p));
     // A second call on the aborted staged route MUST NOT silently return ok!
-    try t.expectError(error.StagedFillIncomplete, eng.stageEnd(&p));
+    try expectError(error.StagedFillIncomplete, eng.stageEnd(&p));
 }
 
 test "expert stream prepareSplit hitting SlabLeased mid-acquisition wedges zero slabs and preserves caches" {
@@ -1704,7 +1704,7 @@ test "expert stream prepareSplit hitting SlabLeased mid-acquisition wedges zero 
     _ = try blocker_slab.publish();
     const blocker_lease = try blocker_slab.lease();
 
-    try t.expectError(error.SlabLeased, eng.prepareHostStaged(1, &.{ 0, 1, 2, 3 }));
+    try expectError(error.SlabLeased, eng.prepareHostStaged(1, &.{ 0, 1, 2, 3 }));
 
     // ZERO slabs in sets[0] or sets[1] may remain wedged in .filling, and zero fill_marks may leak!
     for (layer.slabs) |op| try t.expect(op.slab.?.stateOf() != .filling);
@@ -1789,7 +1789,7 @@ test "expert stream installAliasedLayers rolls back cleanly on buildCacheBank fa
             const orig_slabs_2 = eng.layers[2].slabs.ptr;
             slabs_mod.alias_bank_fail_after_for_test = fail_after;
             defer slabs_mod.alias_bank_fail_after_for_test = null;
-            try t.expectError(error.AliasCacheBankFailed, eng.installAliasedLayers(1, tail));
+            try expectError(error.AliasCacheBankFailed, eng.installAliasedLayers(1, tail));
             for ([_]u16{ 1, 2 }) |li| {
                 try t.expect(!eng.layers[li].aliased);
                 try t.expectEqual(@as(usize, 0), eng.layers[li].alias_slices.len);
@@ -1853,7 +1853,7 @@ test "expert stream installAliasedLayers rolls back cleanly on buildCacheBank fa
         // buildCacheBank failure after staging layer 1 tears down both layer 1's staging and created_union.
         slabs_mod.alias_bank_fail_after_for_test = 1;
         defer slabs_mod.alias_bank_fail_after_for_test = null;
-        try t.expectError(error.AliasCacheBankFailed, eng.installAliasedLayers(1, tail));
+        try expectError(error.AliasCacheBankFailed, eng.installAliasedLayers(1, tail));
         try t.expectEqual(@as(usize, 0), eng.grouped_union.len);
         for ([_]u16{ 1, 2 }) |li| try t.expect(!eng.layers[li].aliased);
     }
@@ -1903,7 +1903,7 @@ test "expert stream acquireAliasLease leaves zero layers borrowed or wiped on ar
 
     // 1. Direct arenaTakeLease failure (no static arena mapped -> error.TensorUnsupported): zero layers mutated.
     try t.expect(!core.arenaLeaseHeld());
-    try t.expectError(error.TensorUnsupported, eng.acquireAliasLease());
+    try expectError(error.TensorUnsupported, eng.acquireAliasLease());
     for ([_]u16{ 1, 2 }, 0..) |li, idx| {
         const layer = &eng.layers[li];
         const gl = layer.grouped.?;
@@ -1925,9 +1925,9 @@ test "expert stream acquireAliasLease leaves zero layers borrowed or wiped on ar
         failing.fail_index = std.math.maxInt(usize);
         failing.resize_fail_index = std.math.maxInt(usize);
         if (failing.has_induced_failure) {
-            try t.expectError(error.OutOfMemory, outcome);
+            try expectError(error.OutOfMemory, outcome);
         } else {
-            try t.expectError(error.TensorUnsupported, outcome);
+            try expectError(error.TensorUnsupported, outcome);
         }
         for ([_]u16{ 1, 2 }, 0..) |li, idx| {
             const layer = &eng.layers[li];
@@ -1976,7 +1976,7 @@ test "expert stream unaliasToOwnedPools migrates warm and borrowed aliased layer
         for ([_]usize{ 0, 1 }) |fail_after| {
             slabs_mod.alias_bank_fail_after_for_test = fail_after;
             defer slabs_mod.alias_bank_fail_after_for_test = null;
-            try t.expectError(error.AliasCacheBankFailed, eng.unaliasToOwnedPools());
+            try expectError(error.AliasCacheBankFailed, eng.unaliasToOwnedPools());
             for ([_]u16{ 1, 2 }) |li| {
                 try t.expect(eng.layers[li].aliased);
                 try t.expect(!eng.layers[li].borrowed);
@@ -2024,7 +2024,7 @@ test "expert stream unaliasToOwnedPools migrates warm and borrowed aliased layer
             try t.expect(core.arenaLeaseHeld());
             for ([_]u16{ 1, 2 }) |li| {
                 try t.expect(eng.layers[li].borrowed);
-                try t.expectError(error.ExpertDryBorrowed, eng.prepareDry(li, &.{0}, false));
+                try expectError(error.ExpertDryBorrowed, eng.prepareDry(li, &.{0}, false));
             }
             // Simulate wide forward overwriting the leased tail.
             @memset(tail, 0xEE);
@@ -2300,7 +2300,7 @@ test "expert stream: warm_cache_only clamps uncached picks per rate group with z
         try expectReadySlotsHoldTheirExperts(&eng, source_file);
 
         // Out-of-range expert ids are still rejected instead of clamped to a cached expert.
-        try t.expectError(error.ExpertOutOfRange, eng.prepareHost(1, &.{8}));
+        try expectError(error.ExpertOutOfRange, eng.prepareHost(1, &.{8}));
 
         // Speculative route map rejects uncached picks even after clamping, and matches when all picks are ready.
         const spec = (try eng.specGrouped(1)).?;
@@ -2396,7 +2396,7 @@ test "expert stream: warm_cache_only clamps uncached picks per rate group with z
         // Empty cache -> unchanged, and out-of-range fails.
         try cache_mod.clampCacheToReady(t.allocator, &cache, &src, &dst);
         try t.expectEqualSlices(u16, &src, &dst);
-        try t.expectError(error.ExpertOutOfRange, cache_mod.clampCacheToReady(t.allocator, &cache, &.{6}, dst[0..1]));
+        try expectError(error.ExpertOutOfRange, cache_mod.clampCacheToReady(t.allocator, &cache, &.{6}, dst[0..1]));
         // Mark experts 1 and 4 ready.
         cache.slot_to_expert[0] = 1;
         cache.expert_to_slot[1] = 0;
@@ -2410,7 +2410,7 @@ test "expert stream: warm_cache_only clamps uncached picks per rate group with z
         for (dst) |e| try t.expect(e == 1 or e == 4);
         // Deterministic spread hits both ready experts across uncached ids.
         try t.expect(dst[0] != dst[3]);
-        try t.expectError(error.ExpertOutOfRange, cache_mod.clampCacheToReady(t.allocator, &cache, &.{6}, dst[0..1]));
+        try expectError(error.ExpertOutOfRange, cache_mod.clampCacheToReady(t.allocator, &cache, &.{6}, dst[0..1]));
     }
 }
 
@@ -2687,7 +2687,7 @@ test "expert stream GroupCache.resolveInto skips union_slots and remapped when !
 
             var snap = try CacheSnapshot.take(t.allocator, &cache);
             defer snap.deinit(t.allocator);
-            try t.expectError(error.ExpertOutOfRange, cache.resolveInto(&scratch, &.{ 1, 5 }, true));
+            try expectError(error.ExpertOutOfRange, cache.resolveInto(&scratch, &.{ 1, 5 }, true));
             try expectCacheIs(&snap, &cache);
         }
     }
@@ -3265,7 +3265,7 @@ test "expert stream: tryConfirmSpecHit and prepareGrouped zero-miss route skip f
         try t.expect(!eng.tryConfirmSpecHit(1, &.{ 1, 3 }, &map));
         try t.expectEqual(stats_pre.groups, layer.stats.groups);
         try t.expectEqual(tick_pre, gl.caches[0].tick);
-        try t.expectError(error.SlabFilling, eng.prepareHost(1, &.{ 1, 3 }));
+        try expectError(error.SlabFilling, eng.prepareHost(1, &.{ 1, 3 }));
         try t.expectEqual(snaps_pre, eng.cache_snapshots);
         try t.expectEqual(tick_pre, gl.caches[0].tick);
     }
@@ -3348,7 +3348,7 @@ test "expert stream: DecodeOverlap keeps layer.slabs unmarked during async union
         // so `stqRoutedNoLora` fallback reads of `ov.cacheBank()` cannot race with a concurrent `Prefetcher` fill.
         for (eng.grouped_union) |op| try t.expectEqual(io_mod.SlabState.leased, op.slab.?.stateOf());
         for (layer.slabs) |op| try t.expectEqual(io_mod.SlabState.leased, op.slab.?.stateOf());
-        try t.expectError(error.SlabLeased, layer.slabs[0].slab.?.tryBeginFill());
+        try expectError(error.SlabLeased, layer.slabs[0].slab.?.tryBeginFill());
 
         // Verify missed expert 3 landed byte-exact in both grouped_union and admitted layer.slabs, and cache is ready.
         const g1_slot = gl.caches[1].expert_to_slot[1];
@@ -3373,7 +3373,7 @@ test "expert stream: DecodeOverlap keeps layer.slabs unmarked during async union
     try t.expectEqual(@as(usize, 2 * quant.component_count), eng.pendingReaders());
     for (eng.grouped_union) |op| try t.expectEqual(io_mod.SlabState.leased, op.slab.?.stateOf());
     for (layer.slabs) |op| try t.expectEqual(io_mod.SlabState.leased, op.slab.?.stateOf());
-    try t.expectError(error.SlabLeased, layer.slabs[0].slab.?.tryBeginFill());
+    try expectError(error.SlabLeased, layer.slabs[0].slab.?.tryBeginFill());
     eng.drainPendingReaders();
     try t.expectEqual(@as(usize, 0), eng.pendingReaders());
     for (eng.grouped_union) |op| try t.expectEqual(io_mod.SlabState.reclaimable, op.slab.?.stateOf());
@@ -3444,7 +3444,7 @@ test "expert stream: DecodeOverlap keeps layer.slabs unmarked during async union
     dummy_task.kind = .warm_cache;
     eng.async_task = &dummy_task;
     defer eng.async_task = null;
-    try t.expectError(error.AsyncLoadActive, eng.setVisitSchedule(&.{ 0, 1 }));
+    try expectError(error.AsyncLoadActive, eng.setVisitSchedule(&.{ 0, 1 }));
     eng.async_task = null;
     try eng.setVisitSchedule(&.{ 0, 1 });
     try eng.setVisitSchedule(null);
@@ -3564,8 +3564,8 @@ test "expert stream: resident ensureUnionFrom initializes union_ragged below bor
         _ = try eng.borrowLayer(2);
         try t.expect(eng.layers[2].grouped.?.union_ragged.meta.ctx != null);
         try t.expect(eng.layers[1].grouped.?.union_ragged.meta.ctx == null);
-        try t.expectError(error.ExpertDryNoWorkspace, eng.prepareDry(1, &.{0}, true));
-        try t.expectError(error.ExpertDryNoWorkspace, eng.prepareDrySplit(1, &.{0}));
+        try expectError(error.ExpertDryNoWorkspace, eng.prepareDry(1, &.{0}, true));
+        try expectError(error.ExpertDryNoWorkspace, eng.prepareDrySplit(1, &.{0}));
         try t.expect((try eng.beginDecodeOverlap(1, &.{ 0, 1 })) == null);
 
         _ = try eng.borrowLayer(1);
@@ -3586,9 +3586,9 @@ test "expert stream: resident ensureUnionFrom initializes union_ragged below bor
         eng.layers[1].grouped.?.union_ragged.deinit();
         try t.expect(eng.grouped_union.len == quant.component_count);
         try t.expect(eng.layers[1].grouped.?.union_ragged.meta.ctx == null);
-        try t.expectError(error.ExpertDryNoWorkspace, eng.prepareDrySplit(1, &.{ 0, 1 }));
-        try t.expectError(error.MissingExpertSlab, eng.prepareHost(1, &.{ 0, 1 }));
-        try t.expectError(error.MissingExpertSlab, eng.prepareHostWide(1, &.{ 0, 1 }));
+        try expectError(error.ExpertDryNoWorkspace, eng.prepareDrySplit(1, &.{ 0, 1 }));
+        try expectError(error.MissingExpertSlab, eng.prepareHost(1, &.{ 0, 1 }));
+        try expectError(error.MissingExpertSlab, eng.prepareHostWide(1, &.{ 0, 1 }));
         try t.expect((try eng.beginDecodeOverlap(1, &.{ 1, 2 })) == null);
     }
 }
@@ -3617,14 +3617,14 @@ test "expert stream: borrowLayer and restoreLayer refuse aliased layers with Exp
     try t.expect(eng.layers[1].aliased);
 
     // borrowLayer refuses aliased layer and leaves slabs intact.
-    try t.expectError(error.ExpertLayerAliased, eng.borrowLayer(1));
+    try expectError(error.ExpertLayerAliased, eng.borrowLayer(1));
     try t.expect(eng.layers[1].aliased);
     try t.expect(!eng.layers[1].borrowed);
     try t.expectEqual(@as(usize, quant.component_count), eng.layers[1].slabs.len);
 
     // restoreLayer refuses aliased+borrowed layer without leaking slabs or clearing borrowed.
     eng.layers[1].borrowed = true;
-    try t.expectError(error.ExpertLayerAliased, eng.restoreLayer(1));
+    try expectError(error.ExpertLayerAliased, eng.restoreLayer(1));
     try t.expect(eng.layers[1].aliased);
     try t.expect(eng.layers[1].borrowed);
     try t.expectEqual(@as(usize, quant.component_count), eng.layers[1].slabs.len);

@@ -1,5 +1,6 @@
 const std = @import("std");
 const cfg = @import("mistral5_config.zig");
+const expectError = @import("../test_expect.zig").expectError;
 const Config = cfg.Config;
 const DsaConfig = cfg.DsaConfig;
 
@@ -576,7 +577,7 @@ test "M5 PAIR1 Flash bank prefix and byte counts cover the last expert" {
         const n: u32 = @intCast(24 + i * 2);
         try bank.append(1, 128, n, 88 - n);
     }
-    for ([_]u32{ 22, 43, 66 }) |n| try t.expectError(error.InvalidWeightShape, bank.append(1, 128, 32, n));
+    for ([_]u32{ 22, 43, 66 }) |n| try expectError(error.InvalidWeightShape, bank.append(1, 128, 32, n));
 }
 
 test "mistral5 PAIR1 partial cache holds FP32 wave accumulation" {

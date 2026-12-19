@@ -19,6 +19,7 @@ const bills_server_state = @import("../server_state.zig");
 const test_note = @import("../test_note.zig");
 const ModelConfig = model_mod.ModelConfig;
 const budget_mod = @import("budget.zig");
+const expectError = @import("../test_expect.zig").expectError;
 const testing = std.testing;
 const BudgetMode = budget_mod.BudgetMode;
 const ExpertCacheRefusal = budget_mod.ExpertCacheRefusal;
@@ -86,9 +87,9 @@ test "ssd budget parses GiB and admits against the wired limit" {
     const t = std.testing;
     const GiB: u64 = 1 << 30;
     try t.expectEqual(100 * GiB, try parseSsdBudgetGb("100"));
-    try t.expectError(error.InvalidSsdBudgetGb, parseSsdBudgetGb("0"));
-    try t.expectError(error.InvalidSsdBudgetGb, parseSsdBudgetGb("513"));
-    try t.expectError(error.InvalidSsdBudgetGb, parseSsdBudgetGb("100.5"));
+    try expectError(error.InvalidSsdBudgetGb, parseSsdBudgetGb("0"));
+    try expectError(error.InvalidSsdBudgetGb, parseSsdBudgetGb("513"));
+    try expectError(error.InvalidSsdBudgetGb, parseSsdBudgetGb("100.5"));
     // The sysctl is the limit when it is set; otherwise Metal's recommended working set.
     try t.expectEqual(120 * GiB, (bills_machine.Ceiling{ .declared = 120 * GiB, .working_set = 96 * GiB }).planning());
     try t.expectEqual(96 * GiB, (bills_machine.Ceiling{ .working_set = 96 * GiB }).planning());
@@ -285,8 +286,8 @@ test "parseMemoryBudgetGbTenths: strict 1-decimal-digit parser and exact GiB byt
         "-1",  "-0.5", "+46",    "45_0",  "512.1", "513", "abc",
         " 46", "46 ",  "45.5.0", "1e2",
     }) |bad| {
-        try t.expectError(error.InvalidMemoryBudgetGb, parseMemoryBudgetGbTenths(bad));
-        try t.expectError(error.InvalidMemoryBudgetGb, parseMemoryBudgetGb(bad));
+        try expectError(error.InvalidMemoryBudgetGb, parseMemoryBudgetGbTenths(bad));
+        try expectError(error.InvalidMemoryBudgetGb, parseMemoryBudgetGb(bad));
     }
 
     // Exact rounding invariant: passing the rounded-up tenths always yields >= bytes, and tenths-1 yields < bytes.
@@ -319,7 +320,7 @@ test "budget flags: mutual exclusion and Sushi 2.0 deprecation messages" {
     try checkBudgetFlagConflict(0, 0);
     try checkBudgetFlagConflict(460, 0);
     try checkBudgetFlagConflict(0, 41 << 30);
-    try t.expectError(error.ConflictingBudgetFlags, checkBudgetFlagConflict(460, 41 << 30));
+    try expectError(error.ConflictingBudgetFlags, checkBudgetFlagConflict(460, 41 << 30));
     try t.expect(std.mem.indexOf(u8, budget_flags_conflict_msg, "--memory-budget-gb") != null);
     try t.expect(std.mem.indexOf(u8, budget_flags_conflict_msg, "--ssd-budget-gb") != null);
     try t.expect(std.mem.indexOf(u8, ssd_budget_flag_deprecated_msg, "--memory-budget-gb") != null);
@@ -407,7 +408,7 @@ test "the expert cache resolves from --ssd-budget-gb" {
     try t.expectEqual(@as(u64, 0), no_budget.cache_bytes);
     try t.expect(no_budget.ledger == null);
 
-    try t.expectError(error.SsdBudgetBelowResident, resolveExpertCache(14 * GiB, &cfg, split, false, fused));
+    try expectError(error.SsdBudgetBelowResident, resolveExpertCache(14 * GiB, &cfg, split, false, fused));
 }
 
 test "streamed vision: the tower comes out of the ssd budget only when asked, refused by name when it does not fit" {
@@ -450,8 +451,8 @@ test "streamed vision: the tower comes out of the ssd budget only when asked, re
     const fixed = split.trunk + 522 * fused + expert_plan.BOUNCE_BYTES;
     const tight = fixed + 2 * 48 * fused;
     try t.expectEqual(@as(?u16, null), (try resolveStreamedVision(tight, &cfg, split, fused, false)).cost.slots_with);
-    try t.expectError(error.SsdBudgetBelowVision, resolveStreamedVision(tight, &cfg, split, fused, true));
-    try t.expectError(error.SsdBudgetBelowResident, resolveStreamedVision(14 * GiB, &cfg, split, fused, true));
+    try expectError(error.SsdBudgetBelowVision, resolveStreamedVision(tight, &cfg, split, fused, true));
+    try expectError(error.SsdBudgetBelowResident, resolveStreamedVision(14 * GiB, &cfg, split, fused, true));
 
     var bare = split;
     bare.vision = 0;
@@ -695,7 +696,7 @@ test "a 48 and a 64 GB Mac are RAM tiers within 3% of their size; a 32 or 36 GB 
     try t.expectEqual(@as(?RamTier, .gb512), ramDefaultTierFor(&asks));
     try requireBudgetSource(.{ .bytes = 0, .origin = .none, .setting_ignored = false }, ramDefaultTierFor(&asks));
     status.total_mem_override = 36 * GiB;
-    try t.expectError(error.ExpertStreamingRequired, requireBudgetSource(.{ .bytes = 0, .origin = .none, .setting_ignored = false }, ramDefaultTierFor(&asks)));
+    try expectError(error.ExpertStreamingRequired, requireBudgetSource(.{ .bytes = 0, .origin = .none, .setting_ignored = false }, ramDefaultTierFor(&asks)));
 }
 
 /// A streamed plan's preflight need as the user's 64 GB Mac read it: a budget holds the pack resident from 46 GiB (47.2
@@ -1185,21 +1186,21 @@ test "R4M-08: resolveExpertCache, solveMemoryBudgetForPack, and checkedExpertGeo
     var cfg = try @import("../model_parse.zig").parseConfigFromJson(t.allocator, raw);
     defer cfg.deinit(t.allocator);
 
-    try t.expectError(error.InvalidExpertGeometry, cfg.checkedExpertGeometry());
-    try t.expectError(error.InvalidExpertGeometry, resolveExpertCache(1 << 30, &cfg, .{ .trunk = 0, .mtp = 0 }, false, 1024));
+    try expectError(error.InvalidExpertGeometry, cfg.checkedExpertGeometry());
+    try expectError(error.InvalidExpertGeometry, resolveExpertCache(1 << 30, &cfg, .{ .trunk = 0, .mtp = 0 }, false, 1024));
     const pack = StreamingPack{ .streamed = cfg, .split = .{ .trunk = 0, .mtp = 0 }, .per_expert = 1024 };
-    try t.expectError(error.InvalidExpertGeometry, solveMemoryBudgetForPack(&pack, 1 << 30, false, 0, false));
+    try expectError(error.InvalidExpertGeometry, solveMemoryBudgetForPack(&pack, 1 << 30, false, 0, false));
 
     // Also verify layers and top_k exceeding maxInt(u16) return InvalidExpertGeometry cleanly, and expertGeometry clamps without panic.
     var hi_layers = model_mod.ModelConfig{ .num_hidden_layers = 70_000, .num_experts = 8, .num_experts_per_tok = 2 };
-    try t.expectError(error.InvalidExpertGeometry, hi_layers.checkedExpertGeometry());
-    try t.expectError(error.InvalidExpertGeometry, resolveExpertCache(1 << 30, &hi_layers, .{ .trunk = 0, .mtp = 0 }, false, 1024));
+    try expectError(error.InvalidExpertGeometry, hi_layers.checkedExpertGeometry());
+    try expectError(error.InvalidExpertGeometry, resolveExpertCache(1 << 30, &hi_layers, .{ .trunk = 0, .mtp = 0 }, false, 1024));
     try t.expectEqual(std.math.maxInt(u16), hi_layers.expertGeometry().layers);
 
     var hi_topk = model_mod.ModelConfig{ .num_hidden_layers = 4, .num_experts = 8, .num_experts_per_tok = 70_000 };
-    try t.expectError(error.InvalidExpertGeometry, resolveExpertCache(1 << 30, &hi_topk, .{ .trunk = 0, .mtp = 0 }, false, 1024));
+    try expectError(error.InvalidExpertGeometry, resolveExpertCache(1 << 30, &hi_topk, .{ .trunk = 0, .mtp = 0 }, false, 1024));
     const pack_topk = StreamingPack{ .streamed = hi_topk, .split = .{ .trunk = 0, .mtp = 0 }, .per_expert = 1024 };
-    try t.expectError(error.InvalidExpertGeometry, solveMemoryBudgetForPack(&pack_topk, 1 << 30, false, 0, false));
+    try expectError(error.InvalidExpertGeometry, solveMemoryBudgetForPack(&pack_topk, 1 << 30, false, 0, false));
 }
 
 test "solveMemoryBudgetForPack: --max-concurrent scales planned KV and serving across Cooler and off-ledger MLX with zero gap at min_tenths" {

@@ -31,6 +31,7 @@ const qwen4_qsa_attn = @import("qwen4_qsa_attn.zig");
 const qwen4_qsa_gather = @import("qwen4_qsa_gather.zig");
 const qwen4_qsa_state = @import("qwen4_qsa_state.zig");
 const slab_layout = @import("qwen4_slab_layout.zig");
+const expectError = @import("../test_expect.zig").expectError;
 
 const SlabLayout = slab_layout.SlabLayout;
 const KVQuantConfig = kv_quant.KVQuantConfig;
@@ -603,7 +604,7 @@ test "qwen4 offload: mixed BF16 MTP head + kv8 trunk on one 16 KiB pool, c=2 con
     qwen4_qsa_state.qsaAccel(&ssm_e).bindOffload(@ptrCast(rt), &vt, 0, 0);
 
     // 1. Beyond-ring rollback must return `QsaRollbackBeyondRing` and leave offload untouched!
-    try testing.expectError(error.QsaRollbackBeyondRing, qwen4_qsa_state.ssm_hooks.rollback_aux(&ssm_e, 0, 12, s));
+    try expectError(error.QsaRollbackBeyondRing, qwen4_qsa_state.ssm_hooks.rollback_aux(&ssm_e, 0, 12, s));
     try testing.expectEqual(@as(usize, 42), rt.layerState(0, 0).pos);
 
     // 2. Valid rollback (`accepted = 1, verify_len = 6` -> `keep = 38`) atomically rolls back QSA + offload!
@@ -1858,7 +1859,7 @@ test "qwen4 offload: Early-Residual Lookahead populates slab_pool ahead of Exact
     rt.la_slot_seq[2] = 0;
 
     rt.fail_lookahead_signal = true;
-    try testing.expectError(error.InjectedSignalFailure, rt.scheduleLookahead(orphan_req));
+    try expectError(error.InjectedSignalFailure, rt.scheduleLookahead(orphan_req));
     try testing.expect(rt.poisoned.load(.acquire));
     try testing.expectEqual(rt.next_seq + 65536, rt.ev_cpu_ready.signaledValue());
     const tail = try rt.manager.allocTail(0, 0, 80);
@@ -2344,7 +2345,7 @@ test "qwen4 offload: mc=4 pending_mtp_pairs isolation + bit-exact .kvp prefix sn
         _ = try rt_fast.endRequest(slot1, null);
 
         // Turn 2 (warm Direct LUT restore): restore e77.kvp straight into slab_pool, staying in Direct LUT!
-        try testing.expectError(error.PageNotOnDisk, rt_fast.restoreSlotFromKvp(0x3333, 0x4444, kvp_dir, entry_id, prefix_len, prefix_len + layout.page_tokens, s));
+        try expectError(error.PageNotOnDisk, rt_fast.restoreSlotFromKvp(0x3333, 0x4444, kvp_dir, entry_id, prefix_len, prefix_len + layout.page_tokens, s));
         const slot2 = try rt_fast.restoreSlotFromKvp(0x3333, 0x4444, kvp_dir, entry_id, prefix_len, prefix_len, s);
         try testing.expect(rt_fast.isDirectLutActive());
         try testing.expectEqual(prefix_len, rt_fast.layerState(slot2, 0).pos);
@@ -2430,7 +2431,7 @@ test "qwen4 offload: mc=4 pending_mtp_pairs isolation + bit-exact .kvp prefix sn
         defer cache.deinit();
         var mtp = try kv_cache.KVCache.initWithConfig(testing.allocator, 2, kv_cfg);
         defer mtp.deinit();
-        try testing.expectError(error.PageNotOnDisk, prefix.restoreKvOffloadSidecar(&xfm, &cache, null, &mtp, &tier, entry_id, prefix_len, prefix_len + layout.page_tokens, s));
+        try expectError(error.PageNotOnDisk, prefix.restoreKvOffloadSidecar(&xfm, &cache, null, &mtp, &tier, entry_id, prefix_len, prefix_len + layout.page_tokens, s));
         try testing.expect(!tier.isKvpPinned(entry_id));
         try testing.expect(try prefix.restoreKvOffloadSidecar(&xfm, &cache, null, &mtp, &tier, entry_id, prefix_len, prefix_len, s));
         try testing.expect(tier.isKvpPinned(entry_id));

@@ -19,6 +19,7 @@ const glm5_prefix = @import("glm5_prefix.zig");
 const flags = @import("glm5_flags.zig");
 const rows_tick = @import("glm5_rows_tick.zig");
 const glm5_load = @import("glm5_load.zig");
+const expectError = @import("../test_expect.zig").expectError;
 
 const Slot = scheduler.Slot;
 const Scheduler = scheduler.Scheduler;
@@ -161,7 +162,7 @@ test "an arch with a native request restores into it with the assistant context 
     slotRequest(&slot).?.offset = 4;
     sched.releaseState(&slot);
     try std.testing.expectEqual(@as(usize, 0), slotRequest(&slot).?.offset);
-    try std.testing.expectError(error.GlmKvQuantUnsupported, sched.checkKvQuant(&xfm.config, .{ .scheme = .affine, .bits = 4, .group_size = 64 }));
+    try expectError(error.GlmKvQuantUnsupported, sched.checkKvQuant(&xfm.config, .{ .scheme = .affine, .bits = 4, .group_size = 64 }));
 }
 
 test "a KV scheme is refused at submit exactly when the request-side check refuses it" {
@@ -170,7 +171,7 @@ test "a KV scheme is refused at submit exactly when the request-side check refus
     for (schemes) |kv| {
         const refused = flags.kvQuantRequestRefusal(kv) != null;
         if (refused) {
-            try std.testing.expectError(error.GlmKvQuantUnsupported, checkKvQuant(kv));
+            try expectError(error.GlmKvQuantUnsupported, checkKvQuant(kv));
         } else {
             try checkKvQuant(kv);
         }

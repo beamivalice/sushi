@@ -33,6 +33,7 @@ const safetensors = @import("safetensors.zig");
 const log = @import("log.zig");
 const calib = @import("kld_calib.zig");
 const offline = @import("arch/offline.zig");
+const expectError = @import("test_expect.zig").expectError;
 
 pub const ENV_VAR = "SUSHI_IMATRIX_OUT";
 
@@ -887,7 +888,7 @@ test "imatrix records a dense linear's input rows under its source weight name" 
     const ha = mlx.mlx_array_new_data(&h, &[_]c_int{ 1, 3, 2 }, 3, .float32);
     defer _ = mlx.mlx_array_free(ha);
     try col.observeLinear(.lm_head, ha);
-    try testing.expectError(error.ImatrixLayerOutOfRange, col.observeLinear(.{ .o_proj = 3 }, xa));
+    try expectError(error.ImatrixLayerOutOfRange, col.observeLinear(.{ .o_proj = 3 }, xa));
     try testing.expect(try col.flush() > 0);
 
     const cpu = mlx.mlx_default_cpu_stream_new();
@@ -917,7 +918,7 @@ test "imatrix keeps the armed layer's MLP input rows and routing ids for the enc
     const alloc = testing.allocator;
     const col = try Collector.init(alloc, s, "/dev/null", 3, 4, fused);
     defer col.deinit();
-    try testing.expectError(error.ImatrixNoRows, col.takeRows());
+    try expectError(error.ImatrixNoRows, col.takeRows());
     col.armRows(1);
 
     const x0 = [_]f32{ 1, 2, 3, 4 };
@@ -948,7 +949,7 @@ test "imatrix keeps the armed layer's MLP input rows and routing ids for the enc
     try mlx.check(mlx.mlx_array_eval(got.x));
     const data = mlx.mlx_array_data_float32(got.x).?;
     try testing.expectEqualSlices(f32, &.{ 1, 2, 3, 4, 5, 6 }, data[0..6]);
-    try testing.expectError(error.ImatrixNoRows, col.takeRows());
+    try expectError(error.ImatrixNoRows, col.takeRows());
 }
 
 test "rows captured out of order come back in the order asked, ids with their rows" {
@@ -971,7 +972,7 @@ test "rows captured out of order come back in the order asked, ids with their ro
     defer _ = mlx.mlx_array_free(ia1);
     try col.observeGateUp(0, a1, ia1);
     try col.observeGateUp(0, a0, ia0);
-    try testing.expectError(error.ImatrixBadShape, col.takeRowsInOrder(&.{0}));
+    try expectError(error.ImatrixBadShape, col.takeRowsInOrder(&.{0}));
 
     const got = try col.takeRowsInOrder(&.{ 1, 0 });
     defer _ = mlx.mlx_array_free(got.x);
@@ -1041,8 +1042,8 @@ test "imatrix: a state tensor's byte span is a checked multiply" {
     try t.expectEqual(@as(usize, 12), try bytesOf(3, @sizeOf(f32)));
     try t.expectEqual(@as(usize, 8), try bytesOf(2, @sizeOf(u32)));
     // A header whose shape multiplies out past the address space is a corrupt state file, not a huge one.
-    try t.expectError(error.ImatrixStateCorrupt, bytesOf(std.math.maxInt(usize) / 2, @sizeOf(f32)));
-    try t.expectError(error.ImatrixStateCorrupt, bytesOf(std.math.maxInt(usize), @sizeOf(u32)));
+    try expectError(error.ImatrixStateCorrupt, bytesOf(std.math.maxInt(usize) / 2, @sizeOf(f32)));
+    try expectError(error.ImatrixStateCorrupt, bytesOf(std.math.maxInt(usize), @sizeOf(u32)));
 }
 
 test "imatrix: the eight-lane LE f32 decode keeps NaN, Inf, subnormals and signed zeros" {

@@ -26,6 +26,7 @@ const spec_types = @import("../spec_types.zig");
 const tokenizer_mod = @import("../text/tokenizer.zig");
 const trunk = @import("../trunk.zig");
 const registry = @import("registry.zig");
+const expectError = @import("../test_expect.zig").expectError;
 
 const ModelConfig = model.ModelConfig;
 const Trunk = trunk.Trunk;
@@ -554,7 +555,7 @@ test "traits: make validates defaults, exact pass-through, widens non-optional r
         .refs = .{ .ssd_budget_below_vision = "low budget" },
     });
     var t: Trunk = undefined;
-    try testing.expectError(error.Boom, d.f.?(&t));
+    try expectError(error.Boom, d.f.?(&t));
     try testing.expectEqual(@as(?u64, 7), try d.g.?(&cfg));
     try testing.expectEqualStrings("low budget", d.refs.ssd_budget_below_vision.?);
     try testing.expectEqual(@as(?[]const u8, null), d.refs.exl3_rate_groups_unsupported);

@@ -15,6 +15,7 @@ const kv_quant = @import("kv_quant.zig");
 const pipeline_manifest = @import("pipeline_manifest.zig");
 const pool_class = @import("tensor/pool_class.zig");
 const server_state = @import("server_state.zig");
+const expectError = @import("test_expect.zig").expectError;
 
 const testing = std.testing;
 const MiB: u64 = 1 << 20;
@@ -346,7 +347,7 @@ test "memory-bill: static-bill fixture applies S6 per-GPU margin, vision toggle,
     // 3. Explicit --plan-envelope pointing to a missing or corrupt file fails loudly instead of silently falling back.
     const bad_env = try std.fmt.allocPrint(a, "{s}/does-not-exist.plan.bin", .{dir_path});
     defer a.free(bad_env);
-    try testing.expectError(error.FileNotFound, compute(a, io, dir_path, .{
+    try expectError(error.FileNotFound, compute(a, io, dir_path, .{
         .pack = dir_path,
         .plan_envelope_path = bad_env,
     }, m_ultra));

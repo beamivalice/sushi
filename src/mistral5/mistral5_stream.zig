@@ -20,6 +20,7 @@ const mxfp4_nax = @import("mistral5_mxfp4_nax.zig");
 const store = @import("mistral5_store.zig");
 const pair1_moe = @import("mistral5_pair1_moe.zig");
 const SlotLayout = @import("../pair1_slots.zig").Layer;
+const expectError = @import("../test_expect.zig").expectError;
 
 const Allocator = std.mem.Allocator;
 const Arr = api.Arr;
@@ -1694,7 +1695,7 @@ test "mistral5_stream: decodeRaggedScales matches Mode 0, Mode 1 LUT, and Mode 2
 
     // Rejects unsorted / mismatched escape index
     const bad_idx = [_]u32{ 1, 3 };
-    try t.expectError(error.InvalidScale, decodeRaggedScales(2, &m2_codes, &row_base, std.mem.sliceAsBytes(&bad_idx), &m2_esc_val, 2, 3, out[0..6]));
+    try expectError(error.InvalidScale, decodeRaggedScales(2, &m2_codes, &row_base, std.mem.sliceAsBytes(&bad_idx), &m2_esc_val, 2, 3, out[0..6]));
 }
 
 test "mistral5_stream: collectHitsFirst places cached experts before misses in deterministic order" {
@@ -2051,7 +2052,7 @@ test "mistral5_stream: dense MXFP4 end-to-end parity vs resident under forced ca
 
             if (cache_slots == top_k and ci == 1) {
                 try engine.pinLayer(0);
-                try std.testing.expectError(error.PinnedLayerMiss, engine.routedLatent(0, inp.latent, inp.logits, inp.bias, inp.norm, 1e-5, opts));
+                try expectError(error.PinnedLayerMiss, engine.routedLatent(0, inp.latent, inp.logits, inp.bias, inp.norm, 1e-5, opts));
                 engine.unpinLayer(0);
                 try std.testing.expectEqual(0, engine.stats().evictions);
             }
@@ -2312,8 +2313,8 @@ test "mistral5_stream: compacted ragged MXFP4 parity vs resident (Mode 0/1/2, de
             const tail = try api.slice(inp.latent, &.{ 13, 0 }, &.{ 16, L }, &.{ 1, 1 });
             defer api.free(tail);
             const bank = engine.layers[0].bank.ragged.bank;
-            try std.testing.expectError(error.TensorShape, shortNaxPairs(tail, &.{ 0, 0 }, bank, opts.clamp_scale));
-            try std.testing.expectError(error.ExpertOutOfRange, shortNaxPairs(tail, &.{ 0, 0, cache_slots }, bank, opts.clamp_scale));
+            try expectError(error.TensorShape, shortNaxPairs(tail, &.{ 0, 0 }, bank, opts.clamp_scale));
+            try expectError(error.ExpertOutOfRange, shortNaxPairs(tail, &.{ 0, 0, cache_slots }, bank, opts.clamp_scale));
             var scores: [16][E]f32 = @splat(@splat(-10));
             for (&scores, 0..) |*row, i| row[if (i < 13) hit else miss] = 10;
             const logits = try api.newData(&scores, &.{ 16, E }, .float32);

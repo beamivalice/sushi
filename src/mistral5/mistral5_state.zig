@@ -4,6 +4,7 @@ const api = @import("../tensor/api.zig");
 const cfg = @import("mistral5_config.zig");
 const linear = @import("mistral5_gdp.zig");
 const model_mod = @import("mistral5_model.zig");
+const expectError = @import("../test_expect.zig").expectError;
 const Arr = api.Arr;
 
 pub const max_gdp: usize = 64;
@@ -315,7 +316,7 @@ test "Mistral slot rejects overrun and invalidates active GDP state on reset" {
     try std.testing.expectEqual(@as(usize, 40), slot.gdpSlice().len);
     try std.testing.expectEqual(@as(usize, 13), slot.dsaSlice().len);
     try slot.advance(4);
-    try std.testing.expectError(error.TensorShape, slot.advance(1));
+    try expectError(error.TensorShape, slot.advance(1));
     try std.testing.expectEqual(@as(usize, 4), slot.position());
     slot.reset();
     try std.testing.expectEqual(@as(usize, 0), slot.position());

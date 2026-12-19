@@ -27,6 +27,7 @@ const metal_ctx = @import("metal_ctx.zig");
 const metal_ops = @import("metal_ops.zig");
 const metal_search = @import("metal_search.zig");
 const pair_search = @import("pair_search.zig");
+const expectError = @import("test_expect.zig").expectError;
 
 pub const default_min_rows: u64 = 64;
 /// The seed the expert converter's signs use (`convert.Policy.seed`).
@@ -1205,37 +1206,37 @@ test "stq_driver: validateShardFile and resumableShard reject truncated payload 
     try testing.expect(try validateShardFile(a, io, tmp.dir, "good.safetensors"));
     try testing.expect(!try validateShardFile(a, io, tmp.dir, "missing.safetensors"));
     try testing.expect(try resumableShard(a, io, tmp.dir, "good.safetensors", "synthetic-deadbeef1234", false));
-    try testing.expectError(error.ResumeRevisionMismatch, resumableShard(a, io, tmp.dir, "good.safetensors", "synthetic-000000000000", false));
-    try testing.expectError(error.ResumeTileOrderMismatch, resumableShard(a, io, tmp.dir, "good.safetensors", "synthetic-deadbeef1234", true));
+    try expectError(error.ResumeRevisionMismatch, resumableShard(a, io, tmp.dir, "good.safetensors", "synthetic-000000000000", false));
+    try expectError(error.ResumeTileOrderMismatch, resumableShard(a, io, tmp.dir, "good.safetensors", "synthetic-deadbeef1234", true));
 
     // Chop 1 byte off the tail: header still parses, payload falls short of data_offsets[1].
     const full = try tmp.dir.readFileAlloc(io, "good.safetensors", a, .limited(1 << 20));
     defer a.free(full);
     try tmp.dir.writeFile(io, .{ .sub_path = "trunc.safetensors", .data = full[0 .. full.len - 1] });
-    try testing.expectError(error.TruncatedSafetensors, validateShardFile(a, io, tmp.dir, "trunc.safetensors"));
-    try testing.expectError(error.TruncatedSafetensors, resumableShard(a, io, tmp.dir, "trunc.safetensors", "synthetic-deadbeef1234", false));
+    try expectError(error.TruncatedSafetensors, validateShardFile(a, io, tmp.dir, "trunc.safetensors"));
+    try expectError(error.TruncatedSafetensors, resumableShard(a, io, tmp.dir, "trunc.safetensors", "synthetic-deadbeef1234", false));
 
     // Empty/zero-byte shard, short (<8 byte) prefix, zero-length header, oversized header len, and malformed JSON.
     try tmp.dir.writeFile(io, .{ .sub_path = "empty.safetensors", .data = "" });
-    try testing.expectError(error.TruncatedSafetensors, validateShardFile(a, io, tmp.dir, "empty.safetensors"));
-    try testing.expectError(error.TruncatedSafetensors, resumableShard(a, io, tmp.dir, "empty.safetensors", "synthetic-deadbeef1234", false));
+    try expectError(error.TruncatedSafetensors, validateShardFile(a, io, tmp.dir, "empty.safetensors"));
+    try expectError(error.TruncatedSafetensors, resumableShard(a, io, tmp.dir, "empty.safetensors", "synthetic-deadbeef1234", false));
 
     try tmp.dir.writeFile(io, .{ .sub_path = "short4.safetensors", .data = "1234" });
-    try testing.expectError(error.TruncatedSafetensors, validateShardFile(a, io, tmp.dir, "short4.safetensors"));
+    try expectError(error.TruncatedSafetensors, validateShardFile(a, io, tmp.dir, "short4.safetensors"));
 
     var bogus_hdr: [16]u8 = @splat(0);
     try tmp.dir.writeFile(io, .{ .sub_path = "zero_hlen.safetensors", .data = &bogus_hdr });
-    try testing.expectError(error.TruncatedSafetensors, validateShardFile(a, io, tmp.dir, "zero_hlen.safetensors"));
+    try expectError(error.TruncatedSafetensors, validateShardFile(a, io, tmp.dir, "zero_hlen.safetensors"));
 
     // Huge header length (500 MiB) on a 16-byte file must reject before allocating.
     std.mem.writeInt(u64, bogus_hdr[0..8], 500 << 20, .little);
     try tmp.dir.writeFile(io, .{ .sub_path = "huge_hlen.safetensors", .data = &bogus_hdr });
-    try testing.expectError(error.TruncatedSafetensors, validateShardFile(a, io, tmp.dir, "huge_hlen.safetensors"));
+    try expectError(error.TruncatedSafetensors, validateShardFile(a, io, tmp.dir, "huge_hlen.safetensors"));
 
     // u64 overflow in header length (maxInt(u64) - 4).
     std.mem.writeInt(u64, bogus_hdr[0..8], std.math.maxInt(u64) - 4, .little);
     try tmp.dir.writeFile(io, .{ .sub_path = "overflow_hlen.safetensors", .data = &bogus_hdr });
-    try testing.expectError(error.TruncatedSafetensors, validateShardFile(a, io, tmp.dir, "overflow_hlen.safetensors"));
+    try expectError(error.TruncatedSafetensors, validateShardFile(a, io, tmp.dir, "overflow_hlen.safetensors"));
 
     // Malformed JSON header and non-object JSON header.
     const writeRawShard = struct {
@@ -1252,31 +1253,31 @@ test "stq_driver: validateShardFile and resumableShard reject truncated payload 
     }.call;
 
     try writeRawShard(a, io, tmp.dir, "malformed.safetensors", "{not valid json", &payload);
-    try testing.expectError(error.TruncatedSafetensors, validateShardFile(a, io, tmp.dir, "malformed.safetensors"));
-    try testing.expectError(error.TruncatedSafetensors, resumableShard(a, io, tmp.dir, "malformed.safetensors", "synthetic-deadbeef1234", false));
+    try expectError(error.TruncatedSafetensors, validateShardFile(a, io, tmp.dir, "malformed.safetensors"));
+    try expectError(error.TruncatedSafetensors, resumableShard(a, io, tmp.dir, "malformed.safetensors", "synthetic-deadbeef1234", false));
 
     try writeRawShard(a, io, tmp.dir, "array_root.safetensors", "[1,2,3]", &payload);
-    try testing.expectError(error.TruncatedSafetensors, validateShardFile(a, io, tmp.dir, "array_root.safetensors"));
+    try expectError(error.TruncatedSafetensors, validateShardFile(a, io, tmp.dir, "array_root.safetensors"));
 
     // Inverted data_offsets (lo > hi), negative lo, and huge >i64::MAX hi.
     try writeRawShard(a, io, tmp.dir, "inverted.safetensors", "{\"t\":{\"dtype\":\"BF16\",\"shape\":[4],\"data_offsets\":[16,8]}}", &payload);
-    try testing.expectError(error.TruncatedSafetensors, validateShardFile(a, io, tmp.dir, "inverted.safetensors"));
+    try expectError(error.TruncatedSafetensors, validateShardFile(a, io, tmp.dir, "inverted.safetensors"));
 
     try writeRawShard(a, io, tmp.dir, "negative.safetensors", "{\"t\":{\"dtype\":\"BF16\",\"shape\":[4],\"data_offsets\":[-1,8]}}", &payload);
-    try testing.expectError(error.TruncatedSafetensors, validateShardFile(a, io, tmp.dir, "negative.safetensors"));
+    try expectError(error.TruncatedSafetensors, validateShardFile(a, io, tmp.dir, "negative.safetensors"));
 
     try writeRawShard(a, io, tmp.dir, "u64max_hi.safetensors", "{\"t\":{\"dtype\":\"BF16\",\"shape\":[4],\"data_offsets\":[0,18446744073709551615]}}", &payload);
-    try testing.expectError(error.TruncatedSafetensors, validateShardFile(a, io, tmp.dir, "u64max_hi.safetensors"));
+    try expectError(error.TruncatedSafetensors, validateShardFile(a, io, tmp.dir, "u64max_hi.safetensors"));
 
     // Direct validateShardPayload call with crafted header.len near maxInt(u64) must not overflow 8 + header.len.
     var parsed_good = try std.json.parseFromSlice(std.json.Value, a, "{}", .{});
     defer parsed_good.deinit();
     const crafted = trunk_from.Header{ .parsed = parsed_good, .len = std.math.maxInt(u64) - 4, .root = parsed_good.value.object };
-    try testing.expectError(error.TruncatedSafetensors, validateShardPayload(io, tmp.dir, "good.safetensors", &crafted));
+    try expectError(error.TruncatedSafetensors, validateShardPayload(io, tmp.dir, "good.safetensors", &crafted));
 
     // OOM during header allocation/parse propagates error.OutOfMemory cleanly without leaking fds.
     var failing = testing.FailingAllocator.init(a, .{ .fail_index = 0 });
-    try testing.expectError(error.OutOfMemory, validateShardFile(failing.allocator(), io, tmp.dir, "good.safetensors"));
+    try expectError(error.OutOfMemory, validateShardFile(failing.allocator(), io, tmp.dir, "good.safetensors"));
 }
 
 test "stq_driver: readRoutes rejects odd-byte truncated files" {
@@ -1289,7 +1290,7 @@ test "stq_driver: readRoutes rejects odd-byte truncated files" {
     const dir_path = pbuf[0..try tmp.dir.realPath(io, &pbuf)];
     const full_path = try std.fmt.allocPrint(a, "{s}/odd.u16", .{dir_path});
     defer a.free(full_path);
-    try testing.expectError(error.CaptureRowsMismatch, readRoutes(a, io, full_path, 8));
+    try expectError(error.CaptureRowsMismatch, readRoutes(a, io, full_path, 8));
 }
 
 test "stq_driver: trunkHessian rejects non-I64 rows dtype and negative row counts" {
@@ -1385,9 +1386,9 @@ test "stq_driver: trunkHessian rejects non-I64 rows dtype and negative row count
         try sb.add("head_in", "F32", &.{ 2, 2 }, std.mem.sliceAsBytes(&gram));
         try sb.add("head_in.rows", "F64", &.{1}, std.mem.asBytes(&bad_rows));
         try sb.flush(io, tmp.dir, "trunk-head.safetensors", &.{});
-        try testing.expectError(error.CaptureSumShape, checkCaptureCore(a, io, &src, dir_path, &.{}, true, 1, &cfg, DummyArch));
+        try expectError(error.CaptureSumShape, checkCaptureCore(a, io, &src, dir_path, &.{}, true, 1, &cfg, DummyArch));
         var h_buf: [4]f32 = undefined;
-        try testing.expectError(error.CaptureSumShape, w.trunkHessian("lm_head", &h_buf));
+        try expectError(error.CaptureSumShape, w.trunkHessian("lm_head", &h_buf));
     }
 
     // 2. Negative I64 `.rows` must be rejected with error.CaptureSumShape (not silently treated as `.short`).
@@ -1400,7 +1401,7 @@ test "stq_driver: trunkHessian rejects non-I64 rows dtype and negative row count
         try sb.add("head_in.rows", "I64", &.{1}, std.mem.asBytes(&neg_rows));
         try sb.flush(io, tmp.dir, "trunk-head.safetensors", &.{});
         var h_buf: [4]f32 = undefined;
-        try testing.expectError(error.CaptureSumShape, w.trunkHessian("lm_head", &h_buf));
+        try expectError(error.CaptureSumShape, w.trunkHessian("lm_head", &h_buf));
     }
 }
 
@@ -1483,5 +1484,5 @@ test "stq_driver: synthetic writeExperts frees partial banks when p>0 fails befo
     const classes = [_]convert.Class{.{ .gate_up = .{ .n = 32 }, .down = .{ .n = 32 }, .ids = &ids }};
     // p==0 (gate) and p==1 (up) allocate SynthBanks; p==2 (down) fails in synthExpertSeed before SynthBank.init.
     // testing.allocator asserts zero leaked bytes on exit.
-    try testing.expectError(error.NoSpaceLeft, w.writeExperts(0, &classes, "unused.safetensors"));
+    try expectError(error.NoSpaceLeft, w.writeExperts(0, &classes, "unused.safetensors"));
 }

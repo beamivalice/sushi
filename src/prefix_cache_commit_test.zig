@@ -11,6 +11,7 @@ const kv_disk_fs = @import("kv_disk_fs.zig");
 const cache_stats = @import("cache_stats.zig");
 const pc = @import("prefix_cache.zig");
 const util = @import("prefix_cache_helpers_test.zig");
+const expectError = @import("test_expect.zig").expectError;
 
 const KVCache = trunk_mod.KVCache;
 const SSMCacheEntry = trunk_mod.SSMCacheEntry;
@@ -3934,7 +3935,7 @@ test "R2P-03: commitImpl OOM on normal commit does not wipe an unrelated prior o
     var toks_b: [64]u32 = undefined;
     for (&toks_b, 0..) |*t, i| t.* = @intCast(50_000 + i);
     failing.fail_index = failing.alloc_index;
-    try testing.expectError(error.OutOfMemory, hc.commit(&cache_small, &toks_b, false));
+    try expectError(error.OutOfMemory, hc.commit(&cache_small, &toks_b, false));
     failing.fail_index = std.math.maxInt(usize);
 
     // Commit A's unrelated pending_disk and disk_dirty must survive Commit B's OOM.
