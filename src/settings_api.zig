@@ -1798,6 +1798,27 @@ fn isLocked(locks: *const model_settings.LaunchLocks, key: []const u8) bool {
     return if (locks.model(key)) |l| l.set else false;
 }
 
+pub const MemResolverFn = *const fn (*model_mod.ModelConfig, u64, scheduler.BudgetRevise, *u64) u64;
+
+fn resolveLiveRamBudget(
+    c: *model_mod.ModelConfig,
+    ram_ask: prefix_policy.RamCacheAsk,
+    exclude_bytes: u64,
+    ssd_first: bool,
+    mem_resolver: ?MemResolverFn,
+    ssd_idle_out: *u64,
+) u64 {
+    const resolve = mem_resolver orelse {
+        ssd_idle_out.* = if (ssd_first) ram_ask.bytes else 0;
+        return ram_ask.bytes;
+    };
+    const prev_ram = c.prefix_cache.plan.ram;
+    c.prefix_cache.plan.ram = ram_ask;
+    defer c.prefix_cache.plan.ram = prev_ram;
+    ssd_idle_out.* = 0;
+    return resolve(c, ram_ask.bytes, .{ .exclude_bytes = exclude_bytes, .quiet = true }, ssd_idle_out);
+}
+
 /// Pure, inference-thread-safe hot-reconfig engine over a ready `LoadedModel`.
 /// Never corrupts live inference state: structural knobs require `entry.refcount == 0`,
 /// Cooler-planned envelopes never exceed recorded reach/host-ring bounds, and unsupported
@@ -1807,6 +1828,16 @@ pub fn applyModelEditsOnEntry(
     entry: *model_registry_mod.LoadedModel,
     edits: []const Edit,
     locks: *const model_settings.LaunchLocks,
+) EntryReconfigResult {
+    return applyModelEditsOnEntryWithResolver(allocator, entry, edits, locks, null);
+}
+
+pub fn applyModelEditsOnEntryWithResolver(
+    allocator: std.mem.Allocator,
+    entry: *model_registry_mod.LoadedModel,
+    edits: []const Edit,
+    locks: *const model_settings.LaunchLocks,
+    mem_resolver: ?MemResolverFn,
 ) EntryReconfigResult {
     var out: EntryReconfigResult = .{};
     if (entry.state != .ready) return out;
@@ -1952,7 +1983,10 @@ pub fn applyModelEditsOnEntry(
             const new_bias = probe.effectiveExpertCacheBias();
             const new_label = if (stream_traits.cache_bias) probe.expertCacheBiasSetting().presetName() else null;
             const new_auto = stream_traits.cache_bias_auto and probe.expertCacheBiasAuto();
-            const has_prefix = entry.prefix_cache != null;
+            const has_prefix = if (entry.prefix_cache) |*hc|
+                (hc.disk != null or hc.ram_enabled or hc.seats_ram_enabled)
+            else
+                false;
             const old_layout_key = if (xfm) |x| x.config.expertCacheBiasLayoutKey() else c.expertCacheBiasLayoutKey();
             const new_layout_key = probe.expertCacheBiasLayoutKey();
             // Never change cache-bias layout identity (exact vs raw vs each auto bracket) while a RAM or SSD
@@ -2147,17 +2181,44 @@ pub fn applyModelEditsOnEntry(
                     c.prefix_cache.setResolvedRamBytes(ram_ask.bytes);
                     c.prefix_cache.setRamActive(true);
                 } else if (hc.ssd_first) {
-                    hc.ssd_idle_mem = if (ram_ask.enabled) ram_ask.bytes else 0;
                     if (ram_ask.enabled) {
-                        c.prefix_cache.setResolvedRamBytes(ram_ask.bytes);
+                        const was_off = !hc.ram_enabled;
+                        if (was_off and !idle) continue;
+                        var ssd_idle_mem: u64 = 0;
+                        const budget = resolveLiveRamBudget(c, ram_ask, hc.residentBytes(), true, mem_resolver, &ssd_idle_mem);
+                        hc.ram_enabled = true;
+                        if (was_off) {
+                            const traits = prefix_arch.traits(c, true);
+                            hc.qsa_history_required = traits.qsa_history_required;
+                            hc.cp_thin = traits.ram_cp_thin;
+                            hc.arrays_on = prefix_arch.arraysOn(c);
+                            if (hc.disk) |*d| {
+                                d.arrays_on = hc.arrays_on;
+                                d.qsa_history_required = hc.qsa_history_required;
+                            }
+                        }
+                        hc.ssd_idle_mem = ssd_idle_mem;
+                        hc.setBudget(budget);
+                        hc.setMaxEntries(prefix_attach.hotCacheMaxEntries(c, budget));
+                        hc.lazy_disk_persist = prefix_cache_mod.lazyDiskPersistActive(hc.disk != null, hc.ram_enabled, hc.ssd_first);
+                        c.prefix_cache.setResolvedRamBytes(ssd_idle_mem);
                         c.prefix_cache.setRamActive(true);
                     } else {
+                        if (!idle or hc.hasDirtyEntries()) continue;
+                        hc.clearRamEntries("prefix_cache_mem_gb disabled");
+                        hc.ssd_idle_mem = 0;
+                        hc.ram_enabled = false;
+                        hc.max_kv_bytes = 0;
+                        hc.max_entries = 0;
+                        hc.lazy_disk_persist = false;
                         c.prefix_cache.setRamActive(false);
                         c.prefix_cache.clearResolvedRamBytes();
                     }
                 } else if (ram_ask.enabled) {
                     const was_off = !hc.ram_enabled;
                     if (was_off and !idle) continue;
+                    var ssd_idle_mem: u64 = 0;
+                    const budget = resolveLiveRamBudget(c, ram_ask, hc.residentBytes(), false, mem_resolver, &ssd_idle_mem);
                     hc.ram_enabled = true;
                     if (was_off) {
                         const traits = prefix_arch.traits(c, true);
@@ -2169,10 +2230,10 @@ pub fn applyModelEditsOnEntry(
                             d.qsa_history_required = hc.qsa_history_required;
                         }
                     }
-                    hc.setBudget(ram_ask.bytes);
-                    hc.setMaxEntries(prefix_attach.hotCacheMaxEntries(c, ram_ask.bytes));
+                    hc.setBudget(budget);
+                    hc.setMaxEntries(prefix_attach.hotCacheMaxEntries(c, budget));
                     hc.lazy_disk_persist = prefix_cache_mod.lazyDiskPersistActive(hc.disk != null, hc.ram_enabled, hc.ssd_first);
-                    c.prefix_cache.setResolvedRamBytes(ram_ask.bytes);
+                    c.prefix_cache.setResolvedRamBytes(budget);
                     c.prefix_cache.setRamActive(true);
                 } else {
                     if (!idle or hc.hasDirtyEntries()) continue;
@@ -2181,6 +2242,12 @@ pub fn applyModelEditsOnEntry(
                     hc.max_kv_bytes = 0;
                     hc.max_entries = 0;
                     hc.lazy_disk_persist = false;
+                    if (hc.disk) |*d| {
+                        if (prefix_cache_mod.ssdFirstActive(c, true, false)) {
+                            hc.ssd_first = true;
+                            d.ssd_first = true;
+                        }
+                    }
                     c.prefix_cache.setRamActive(false);
                     c.prefix_cache.clearResolvedRamBytes();
                 }
@@ -2188,18 +2255,36 @@ pub fn applyModelEditsOnEntry(
                 static_bill.syncParked(entry);
             } else if (ram_ask.enabled) {
                 if (!idle or c.full_attention_interval > 0 or !prefix_cache_mod.HotPrefixCache.shouldUse(c, false)) continue;
-                const traits = prefix_arch.traits(c, true);
-                entry.prefix_cache = prefix_cache_mod.HotPrefixCache.initWithMem(
-                    allocator,
-                    prefix_attach.hotCacheMaxEntries(c, ram_ask.bytes),
-                    ram_ask.bytes,
-                );
-                entry.prefix_cache.?.session_floor = if (c.static_ledger != null) c.max_concurrent else 1;
-                entry.prefix_cache.?.qsa_history_required = traits.qsa_history_required;
-                entry.prefix_cache.?.cp_thin = traits.ram_cp_thin;
-                entry.prefix_cache.?.arrays_on = prefix_arch.arraysOn(c);
+                const ram_backing: prefix_arch.RamBacking = if (xfm) |x| prefix_arch.ramBacking(x) else .snapshots;
+                const seats_ram = ram_backing == .seats;
+                const traits = prefix_arch.traits(c, !seats_ram);
+                var ssd_idle_mem: u64 = 0;
+                const clamped_mem = resolveLiveRamBudget(c, ram_ask, 0, false, mem_resolver, &ssd_idle_mem);
+                if (seats_ram) {
+                    var hc = prefix_cache_mod.HotPrefixCache.initWithMem(allocator, 0, 0);
+                    hc.seats_ram_enabled = true;
+                    hc.seat_ram_cap = clamped_mem;
+                    hc.session_floor = if (c.static_ledger != null) c.max_concurrent else 1;
+                    hc.qsa_history_required = traits.qsa_history_required;
+                    hc.cp_thin = traits.ram_cp_thin;
+                    hc.arrays_on = prefix_arch.arraysOn(c);
+                    hc.ssd_idle_mem = ssd_idle_mem;
+                    entry.prefix_cache = hc;
+                } else {
+                    var hc = prefix_cache_mod.HotPrefixCache.initWithMem(
+                        allocator,
+                        prefix_attach.hotCacheMaxEntries(c, clamped_mem),
+                        clamped_mem,
+                    );
+                    hc.session_floor = if (c.static_ledger != null) c.max_concurrent else 1;
+                    hc.qsa_history_required = traits.qsa_history_required;
+                    hc.cp_thin = traits.ram_cp_thin;
+                    hc.arrays_on = prefix_arch.arraysOn(c);
+                    hc.ssd_idle_mem = ssd_idle_mem;
+                    entry.prefix_cache = hc;
+                }
                 c.prefix_cache.plan.ram = ram_ask;
-                c.prefix_cache.setResolvedRamBytes(ram_ask.bytes);
+                c.prefix_cache.setResolvedRamBytes(clamped_mem);
                 c.prefix_cache.setRamActive(true);
                 static_bill.syncParked(entry);
             } else {
@@ -2226,10 +2311,19 @@ pub fn applyModelEditsOnEntry(
                 }
             }
             entry.disk_stats.publish(.{});
+            const off_ask: prefix_policy.DiskCacheAsk = .{ .mode = .off, .bytes = 0, .source = .model_key };
+            c.prefix_cache.setDiskAsk(off_ask);
             c.prefix_cache.setModelDiskGb(0);
             c.prefix_cache.setDiskDeclined(false);
             c.overrides.prefix_cache_disk_gb = 0;
-            if (xfm) |x| x.config.overrides.prefix_cache_disk_gb = 0;
+            if (xfm) |x| {
+                if (&x.config != c) {
+                    x.config.prefix_cache.setDiskAsk(off_ask);
+                    x.config.prefix_cache.setModelDiskGb(0);
+                    x.config.prefix_cache.setDiskDeclined(false);
+                }
+                x.config.overrides.prefix_cache_disk_gb = 0;
+            }
             out.applied += 1;
         } else if (eql(u8, e.key, "max_concurrent")) {
             if (isLocked(locks, e.key) or !idle) continue;
@@ -2344,7 +2438,7 @@ const ReconfigWork = struct {
             if (w.entry.state == .ready and w.entry.config != null) {
                 const turn = arch_handle.turnFor(w.entry.handle, w.entry.config);
                 defer turn.end();
-                const res = applyModelEditsOnEntry(w.sch.allocator, w.entry, w.edits, &model_settings.launch_locks);
+                const res = applyModelEditsOnEntryWithResolver(w.sch.allocator, w.entry, w.edits, &model_settings.launch_locks, w.sch.prefix_cache_mem_resolver);
                 w.applied = res.applied;
                 detached = res.detached_disk;
             }
@@ -6063,11 +6157,14 @@ test "settings api: expert_cache_bias hot-swap rescales cached ratios across pre
         try testing.expect(eng.cache_bias_label == null);
     }
 
-    // 7. Attached prefix cache blocks any layout-key change (low -> max or medium -> raw at same mean).
+    // 7. Active prefix cache blocks any layout-key change (low -> max or medium -> raw at same mean);
+    // an attached HotPrefixCache with no active tier allows it.
     {
-        const dummy_pc: prefix_cache_mod.HotPrefixCache = undefined;
-        entry.prefix_cache = dummy_pc;
-        defer entry.prefix_cache = null;
+        entry.prefix_cache = prefix_cache_mod.HotPrefixCache.initWithMem(a, 4, 1024);
+        defer {
+            if (entry.prefix_cache) |*hc| hc.deinit();
+            entry.prefix_cache = null;
+        }
         cfg.model_type = "deepseek_v41";
         cfg.expert_layout = .exl3_k4;
         cfg.overrides.expert_cache_bias = .{ .preset = .medium };
@@ -6078,6 +6175,11 @@ test "settings api: expert_cache_bias hot-swap rescales cached ratios across pre
         try testing.expectEqual(@as(usize, 0), applyModelEditsOnEntry(a, entry, &.{.{ .key = "expert_cache_bias", .value = .{ .float = 0.70 } }}, &empty_locks).applied);
         // Same layout key (medium -> legacy "auto") is still allowed live.
         try testing.expectEqual(@as(usize, 1), applyModelEditsOnEntry(a, entry, &.{.{ .key = "expert_cache_bias", .value = .{ .string = "auto" } }}, &empty_locks).applied);
+        // With all tiers inactive (`ram_enabled = false`, `seats_ram_enabled = false`, `disk = null`), layout change succeeds.
+        entry.prefix_cache.?.ram_enabled = false;
+        entry.prefix_cache.?.seats_ram_enabled = false;
+        try testing.expectEqual(@as(usize, 1), applyModelEditsOnEntry(a, entry, &.{.{ .key = "expert_cache_bias", .value = .{ .string = "max" } }}, &empty_locks).applied);
+        try testing.expectApproxEqAbs(@as(f32, 1.00), eng.cache_bias, 1e-6);
     }
 
     // 8. Non-auto arch (hy_v4_flash) switching to preset does NOT arm a calibrator or apply per-layer profile.
@@ -6144,4 +6246,128 @@ test "settings api: expert_cache_bias hot-swap rescales cached ratios across pre
         try testing.expectApproxEqAbs(@as(f32, 0.5), eng.cache_bias, 1e-6);
         layers[0].spec_pen = .{ .ctx = null };
     }
+}
+
+test "settings api: live prefix_cache_mem_gb and disk detach respect resolver, ssd_first, and disk ask" {
+    const a = testing.allocator;
+    const empty_locks: model_settings.LaunchLocks = .{};
+
+    const Resolver = struct {
+        fn clampHalf(_: *model_mod.ModelConfig, requested: u64, _: scheduler.BudgetRevise, idle_out: *u64) u64 {
+            const clamped = requested / 2;
+            idle_out.* = clamped / 2;
+            return clamped;
+        }
+    };
+
+    var cfg: model_mod.ModelConfig = .{
+        .model_type = "llama",
+        .full_attention_interval = 0,
+        .max_concurrent = 2,
+    };
+    cfg.prefix_cache.stamped = true;
+    cfg.prefix_cache.plan.disk = .{ .mode = .cap, .bytes = 8 << 30, .source = .model_key };
+    cfg.prefix_cache.setDiskAsk(cfg.prefix_cache.plan.disk);
+
+    var xfm: trunk_mod.Trunk = undefined;
+    xfm.config = cfg;
+    xfm.expert_stream = null;
+
+    var entry = try a.create(model_registry_mod.LoadedModel);
+    defer a.destroy(entry);
+    entry.* = .{ .id = "test-pc", .path = "/tmp/test-pc", .state = .ready, .config = &cfg, .handle = arch_handle.handleOf(&xfm) };
+    defer {
+        if (entry.prefix_cache) |*hc| hc.deinit();
+        entry.prefix_cache = null;
+        entry.handle = null;
+        entry.config = null;
+    }
+
+    // 1. Null prefix_cache enabling 2 GiB live clamps via mem_resolver.
+    const r_on = applyModelEditsOnEntryWithResolver(
+        a,
+        entry,
+        &.{.{ .key = "prefix_cache_mem_gb", .value = .{ .integer = 2 } }},
+        &empty_locks,
+        Resolver.clampHalf,
+    );
+    try testing.expectEqual(@as(usize, 1), r_on.applied);
+    try testing.expect(entry.prefix_cache != null);
+    try testing.expectEqual(@as(u64, 1 << 30), entry.prefix_cache.?.max_kv_bytes);
+    try testing.expectEqual(@as(u64, 1 << 30), cfg.prefix_cache.resolvedRamBytes());
+    try testing.expect(entry.prefix_cache.?.ram_enabled);
+    try testing.expect(cfg.prefix_cache.ramActive());
+
+    // 2. SSD-first model updates ram_enabled, max_kv_bytes, max_entries, ssd_idle_mem on edit and clears on 0.
+    entry.prefix_cache.?.ssd_first = true;
+    const r_ssd_edit = applyModelEditsOnEntryWithResolver(
+        a,
+        entry,
+        &.{.{ .key = "prefix_cache_mem_gb", .value = .{ .integer = 4 } }},
+        &empty_locks,
+        Resolver.clampHalf,
+    );
+    try testing.expectEqual(@as(usize, 1), r_ssd_edit.applied);
+    try testing.expect(entry.prefix_cache.?.ram_enabled);
+    try testing.expectEqual(@as(u64, 2 << 30), entry.prefix_cache.?.max_kv_bytes);
+    try testing.expectEqual(@as(u64, 1 << 30), entry.prefix_cache.?.ssd_idle_mem);
+    try testing.expectEqual(@as(u64, 1 << 30), cfg.prefix_cache.resolvedRamBytes());
+    try testing.expect(entry.prefix_cache.?.max_entries > 0);
+
+    const r_ssd_off = applyModelEditsOnEntryWithResolver(
+        a,
+        entry,
+        &.{.{ .key = "prefix_cache_mem_gb", .value = .{ .integer = 0 } }},
+        &empty_locks,
+        Resolver.clampHalf,
+    );
+    try testing.expectEqual(@as(usize, 1), r_ssd_off.applied);
+    try testing.expect(!entry.prefix_cache.?.ram_enabled);
+    try testing.expectEqual(@as(u64, 0), entry.prefix_cache.?.max_kv_bytes);
+    try testing.expectEqual(@as(u64, 0), entry.prefix_cache.?.max_entries);
+    try testing.expectEqual(@as(u64, 0), entry.prefix_cache.?.ssd_idle_mem);
+    try testing.expect(!cfg.prefix_cache.ramActive());
+    try testing.expect(!cfg.prefix_cache.hasResolvedRamBytes());
+
+    // 3. Non-SSD-first model with disk != null promotes hc.ssd_first & d.ssd_first when RAM is disabled live.
+    var fake_disk: kv_disk_cache.DiskTier = undefined;
+    fake_disk.ssd_first = false;
+    fake_disk.kvp_required = false;
+    fake_disk.writer = null;
+    entry.prefix_cache.?.ssd_first = false;
+    entry.prefix_cache.?.ram_enabled = true;
+    entry.prefix_cache.?.max_kv_bytes = 1 << 30;
+    entry.prefix_cache.?.max_entries = 32;
+    entry.prefix_cache.?.disk = fake_disk;
+    const saved_ssd_first = prefix_cache_mod.ssd_first_override;
+    prefix_cache_mod.ssd_first_override = true;
+    defer prefix_cache_mod.ssd_first_override = saved_ssd_first;
+    const r_promote = applyModelEditsOnEntry(
+        a,
+        entry,
+        &.{.{ .key = "prefix_cache_mem_gb", .value = .{ .integer = 0 } }},
+        &empty_locks,
+    );
+    try testing.expectEqual(@as(usize, 1), r_promote.applied);
+    try testing.expect(entry.prefix_cache.?.ssd_first);
+    try testing.expect(entry.prefix_cache.?.disk.?.ssd_first);
+    try testing.expect(!entry.prefix_cache.?.ram_enabled);
+
+    // 4. Live prefix_cache_disk_gb: >0 -> 0 detach updates disk ask on both entry.config and xfm.config.
+    entry.prefix_cache.?.ssd_first = false;
+    const r_detach = applyModelEditsOnEntry(
+        a,
+        entry,
+        &.{.{ .key = "prefix_cache_disk_gb", .value = .{ .integer = 0 } }},
+        &empty_locks,
+    );
+    try testing.expectEqual(@as(usize, 1), r_detach.applied);
+    try testing.expect(r_detach.detached_disk != null);
+    try testing.expect(entry.prefix_cache.?.disk == null);
+    try testing.expectEqual(prefix_policy.DiskCacheMode.off, bills_policy.diskAskFor(&cfg).mode);
+    try testing.expect(!bills_policy.diskTierOn(&cfg));
+    try testing.expectEqual(@as(u64, 0), bills_policy.diskBytesFor(&cfg));
+    try testing.expectEqual(@as(u32, 0), bills_policy.effectiveSsmCheckpointStride(256, bills_policy.ramTierOn(&cfg), bills_policy.diskBytesFor(&cfg)));
+    try testing.expectEqual(prefix_policy.DiskCacheMode.off, xfm.config.prefix_cache.diskAsk().mode);
+    try testing.expectEqual(@as(u64, 0), xfm.config.prefix_cache.diskAsk().bytes);
 }

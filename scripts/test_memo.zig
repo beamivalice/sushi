@@ -610,10 +610,72 @@ fn hashFile(io: Io, path: []const u8) ![digest_len]u8 {
     return out;
 }
 
+pub const InputDigests = struct {
+    exe_path: []const u8,
+    exe_digest: [digest_len]u8,
+    fixture_digest: [digest_len]u8,
+    metallib_path: ?[]const u8,
+    metallib: MetallibState,
+    mlx_lib_path: []const u8 = "lib/mlx/lib",
+    mlx_lib_digest: ?[digest_len]u8,
+    home: ?[]const u8,
+    models_dir_digest: ?[digest_len]u8,
+};
+
+fn optDigestEql(a: ?[digest_len]u8, b: ?[digest_len]u8) bool {
+    if (a == null and b == null) return true;
+    const x = a orelse return false;
+    const y = b orelse return false;
+    return std.mem.eql(u8, &x, &y);
+}
+
+fn metallibStateEql(a: MetallibState, b: MetallibState) bool {
+    return switch (a) {
+        .unset => b == .unset,
+        .dev_null => b == .dev_null,
+        .digest => |da| switch (b) {
+            .digest => |db| std.mem.eql(u8, &da, &db),
+            else => false,
+        },
+    };
+}
+
+/// Re-verifies every mutable on-disk input digest captured before tests ran, refusing to stamp
+/// if any input changed or became unreadable mid-run.
+pub fn verifyInputsUnchanged(io: Io, gpa: Allocator, base_dir: Io.Dir, expected: InputDigests) bool {
+    const cur_exe = hashFile(io, expected.exe_path) catch return false;
+    if (!std.mem.eql(u8, &cur_exe, &expected.exe_digest)) return false;
+
+    const cur_fixture = hashFixtures(io, gpa, base_dir) orelse return false;
+    if (!std.mem.eql(u8, &cur_fixture, &expected.fixture_digest)) return false;
+
+    const cur_metallib: MetallibState = if (expected.metallib_path) |p| blk: {
+        if (p.len == 0) break :blk .unset;
+        if (std.mem.eql(u8, p, "/dev/null")) break :blk .dev_null;
+        break :blk .{ .digest = hashFile(io, p) catch return false };
+    } else .unset;
+    if (!metallibStateEql(cur_metallib, expected.metallib)) return false;
+
+    const cur_mlx_lib = hashMlxLibDir(io, gpa, base_dir, expected.mlx_lib_path) catch return false;
+    if (!optDigestEql(cur_mlx_lib, expected.mlx_lib_digest)) return false;
+
+    const cur_models = hashModelsDirState(io, gpa, expected.home) catch return false;
+    if (!optDigestEql(cur_models, expected.models_dir_digest)) return false;
+
+    return true;
+}
+
 pub const Memo = struct {
     step: []const u8,
     rel_path_buf: [128]u8,
     rel_path_len: usize,
+    exe_digest: [digest_len]u8,
+    fixture_digest: [digest_len]u8,
+    metallib_path: ?[]const u8,
+    metallib: MetallibState,
+    mlx_lib_digest: ?[digest_len]u8,
+    home: ?[]const u8,
+    models_dir_digest: ?[digest_len]u8,
     key: [digest_len]u8,
     hit: bool,
 
@@ -715,12 +777,34 @@ pub const Memo = struct {
             .step = step,
             .rel_path_buf = rel_path_buf,
             .rel_path_len = rel_path.len,
+            .exe_digest = exe_digest,
+            .fixture_digest = fixture_digest,
+            .metallib_path = metallib_path,
+            .metallib = metallib,
+            .mlx_lib_digest = mlx_lib_digest,
+            .home = home,
+            .models_dir_digest = models_dir_digest,
             .key = key,
             .hit = hit,
         };
     }
 
     pub fn recordPass(self: *const Memo, io: Io) void {
+        var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+        defer arena.deinit();
+        const gpa = arena.allocator();
+        const exe_path = std.process.executablePathAlloc(io, gpa) catch return;
+        const inputs: InputDigests = .{
+            .exe_path = exe_path,
+            .exe_digest = self.exe_digest,
+            .fixture_digest = self.fixture_digest,
+            .metallib_path = self.metallib_path,
+            .metallib = self.metallib,
+            .mlx_lib_digest = self.mlx_lib_digest,
+            .home = self.home,
+            .models_dir_digest = self.models_dir_digest,
+        };
+        if (!verifyInputsUnchanged(io, gpa, Io.Dir.cwd(), inputs)) return;
         writeStamp(io, Io.Dir.cwd(), self.rel_path_buf[0..self.rel_path_len], self.key) catch {};
     }
 };
@@ -1092,4 +1176,71 @@ test "hashMlxLibDir tracks file metadata/content and fails closed on broken syml
 
     try tmp.dir.symLink(io, "missing.dylib", "lib/mlx/lib/broken.dylib", .{});
     try std.testing.expectError(error.FileNotFound, hashMlxLibDir(io, gpa, tmp.dir, "lib/mlx/lib"));
+}
+
+test "verifyInputsUnchanged detects mutation of exe, fixtures, metallib, mlx_lib, and models_dir" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const root_path = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root_path);
+
+    const exe_path = try std.fs.path.join(gpa, &.{ root_path, "test_exe" });
+    defer gpa.free(exe_path);
+    const mlib_path = try std.fs.path.join(gpa, &.{ root_path, "mlx.metallib" });
+    defer gpa.free(mlib_path);
+    const home_path = try std.fs.path.join(gpa, &.{ root_path, "home" });
+    defer gpa.free(home_path);
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "test_exe", .data = "exe-v1" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "mlx.metallib", .data = "mlib-v1" });
+    try tmp.dir.createDirPath(io, "lib/mlx/lib");
+    try tmp.dir.writeFile(io, .{ .sub_path = "lib/mlx/lib/libmlx.dylib", .data = "dylib-v1" });
+    try tmp.dir.createDirPath(io, "home/.sushi/models/pack");
+    try tmp.dir.writeFile(io, .{ .sub_path = "home/.sushi/models/pack/config.json", .data = "{}" });
+    try tmp.dir.createDirPath(io, "tests/fixtures");
+    try tmp.dir.writeFile(io, .{ .sub_path = "tests/fixtures/sample.json", .data = "fix-v1" });
+
+    const snap: InputDigests = .{
+        .exe_path = exe_path,
+        .exe_digest = try hashFile(io, exe_path),
+        .fixture_digest = hashFixtures(io, gpa, tmp.dir) orelse return error.MissingFixtureDigest,
+        .metallib_path = mlib_path,
+        .metallib = .{ .digest = try hashFile(io, mlib_path) },
+        .mlx_lib_digest = try hashMlxLibDir(io, gpa, tmp.dir, "lib/mlx/lib"),
+        .home = home_path,
+        .models_dir_digest = try hashModelsDirState(io, gpa, home_path),
+    };
+
+    try std.testing.expect(verifyInputsUnchanged(io, gpa, tmp.dir, snap));
+
+    // Mutate exe.
+    try tmp.dir.writeFile(io, .{ .sub_path = "test_exe", .data = "exe-v2" });
+    try std.testing.expect(!verifyInputsUnchanged(io, gpa, tmp.dir, snap));
+    try tmp.dir.writeFile(io, .{ .sub_path = "test_exe", .data = "exe-v1" });
+    try std.testing.expect(verifyInputsUnchanged(io, gpa, tmp.dir, snap));
+
+    // Mutate fixture.
+    try tmp.dir.writeFile(io, .{ .sub_path = "tests/fixtures/sample.json", .data = "fix-v2" });
+    try std.testing.expect(!verifyInputsUnchanged(io, gpa, tmp.dir, snap));
+    try tmp.dir.writeFile(io, .{ .sub_path = "tests/fixtures/sample.json", .data = "fix-v1" });
+    try std.testing.expect(verifyInputsUnchanged(io, gpa, tmp.dir, snap));
+
+    // Mutate metallib.
+    try tmp.dir.writeFile(io, .{ .sub_path = "mlx.metallib", .data = "mlib-v2" });
+    try std.testing.expect(!verifyInputsUnchanged(io, gpa, tmp.dir, snap));
+    try tmp.dir.writeFile(io, .{ .sub_path = "mlx.metallib", .data = "mlib-v1" });
+    try std.testing.expect(verifyInputsUnchanged(io, gpa, tmp.dir, snap));
+
+    // Mutate mlx_lib.
+    try tmp.dir.writeFile(io, .{ .sub_path = "lib/mlx/lib/libmlx.dylib", .data = "dylib-v2" });
+    try std.testing.expect(!verifyInputsUnchanged(io, gpa, tmp.dir, snap));
+    try tmp.dir.writeFile(io, .{ .sub_path = "lib/mlx/lib/libmlx.dylib", .data = "dylib-v1" });
+    try std.testing.expect(verifyInputsUnchanged(io, gpa, tmp.dir, snap));
+
+    // Mutate models_dir.
+    try tmp.dir.writeFile(io, .{ .sub_path = "home/.sushi/models/pack/config.json", .data = "{\"m\":1}" });
+    try std.testing.expect(!verifyInputsUnchanged(io, gpa, tmp.dir, snap));
 }
