@@ -2053,6 +2053,17 @@ test "tune_host: --json-out rejects protected pack/work/out/symlink paths withou
     const report_path = try std.fs.path.join(ta, &.{ root, "report.json" });
     try expectError(error.PathAlreadyExists, atomicWrite(t.io, report_path, "{\"overwritten\":true}"));
 
+    // A stale regular .tmp file from an interrupted prior write recovers cleanly.
+    try tmp.dir.writeFile(t.io, .{ .sub_path = ".recovered.json.tmp", .data = "partial" });
+    const recovered_path = try std.fs.path.join(ta, &.{ root, "recovered.json" });
+    try atomicWrite(t.io, recovered_path, "{\"ok\":true}");
+    try t.expectEqualStrings("{\"ok\":true}", try tmp.dir.readFileAlloc(t.io, "recovered.json", ta, .limited(1024)));
+    try expectError(error.FileNotFound, tmp.dir.access(t.io, ".recovered.json.tmp", .{}));
+
+    // A directory occupying .tmp preserves error.IsDir.
+    try tmp.dir.createDir(t.io, ".dir_blocked.json.tmp", .default_dir);
+    try expectError(error.IsDir, atomicWrite(t.io, try std.fs.path.join(ta, &.{ root, "dir_blocked.json" }), "{\"ok\":true}"));
+
     // Verify originals are byte-identical.
     try t.expectEqualStrings(orig_params, try tmp.dir.readFileAlloc(t.io, "pack/config.json", ta, .limited(1024)));
     try t.expectEqualStrings("outside-sentinel", try tmp.dir.readFileAlloc(t.io, "outside.json", ta, .limited(1024)));

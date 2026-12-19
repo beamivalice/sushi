@@ -157,11 +157,26 @@ pub fn fullSyncDir(dir: std.Io.Dir) !void {
 /// Writes `data` atomically into `dir/file_name` via `.{file_name}.tmp`, syncing both file data
 /// and the parent directory entry so sudden power loss never leaves a truncated file.
 /// Creates the staging file with `exclusive = true` (`O_CREAT | O_EXCL`) so a pre-existing
-/// symlink at `.{file_name}.tmp` is never followed or overwritten.
+/// symlink at `.{file_name}.tmp` is never followed or overwritten. A stale regular `.tmp` file
+/// from an interrupted prior write is unlinked and recreated exclusively; a directory at `.tmp`
+/// returns `error.IsDir`.
 pub fn writeAtomicSynced(io: std.Io, dir: std.Io.Dir, file_name: []const u8, data: []const u8) !void {
     var tmp_buf: [256]u8 = undefined;
     const tmp_name = try std.fmt.bufPrint(&tmp_buf, ".{s}.tmp", .{file_name});
-    var file = try dir.createFile(io, tmp_name, .{ .exclusive = true });
+    var file = dir.createFile(io, tmp_name, .{ .exclusive = true }) catch |err| switch (err) {
+        error.PathAlreadyExists => blk: {
+            const stat = try dir.statFile(io, tmp_name, .{ .follow_symlinks = false });
+            switch (stat.kind) {
+                .directory => return error.IsDir,
+                .file => {
+                    try dir.deleteFile(io, tmp_name);
+                    break :blk try dir.createFile(io, tmp_name, .{ .exclusive = true });
+                },
+                else => return error.PathAlreadyExists,
+            }
+        },
+        else => return err,
+    };
     errdefer dir.deleteFile(io, tmp_name) catch {};
     {
         defer file.close(io);

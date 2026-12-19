@@ -88,7 +88,7 @@ pub const MqaConfig = struct {
     }
 
     pub fn ckvBlocks(self: MqaConfig) u32 {
-        return (self.n_ckv + 31) / 32;
+        return (self.n_ckv / 32) + @intFromBool(self.n_ckv % 32 != 0);
     }
 };
 
@@ -876,6 +876,7 @@ pub fn runMqaAttnBwd(ctx: *metal_ctx.Ctx, a: tune_ops.Mqa, y: []const f32, dy: [
         g.dkv.len != a.kv.len or g.dckv.len != a.ckv.len or g.dsink.len != a.sink.len) return error.ShapeMismatch;
     const cfg = try MqaConfig.fromMqa(a, rows);
     const max_dups = try mqaBwdMaxDups(cfg);
+    _ = try mqaBwdMaskWords(cfg);
     const sz = mqaBwdScratchSizes(cfg);
 
     const e_q = try ctx.acquirePooled(a.q.len * @sizeOf(f32));
@@ -3547,4 +3548,13 @@ test "tune_host: tune_nax MQA backward mask_words checks u32 overflow cleanly (C
     cfg_ovf.rows = 1_000_000;
     cfg_ovf.n_ckv = 200_000;
     try expectError(error.Overflow, mqaBwdMaskWords(cfg_ovf));
+
+    // Overflow-safe ckvBlocks() at maxInt(u32) never wraps n_ckv + 31.
+    var cfg_max = cfg_ok;
+    cfg_max.rows = 1;
+    cfg_max.n_ckv = std.math.maxInt(u32);
+    try std.testing.expectEqual(@as(u32, (std.math.maxInt(u32) / 32) + 1), cfg_max.ckvBlocks());
+    try std.testing.expectEqual(@as(u32, (std.math.maxInt(u32) / 32) + 1), try mqaBwdMaskWords(cfg_max));
+    cfg_max.rows = 64;
+    try expectError(error.Overflow, mqaBwdMaskWords(cfg_max));
 }
