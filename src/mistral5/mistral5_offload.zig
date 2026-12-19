@@ -489,7 +489,7 @@ pub const Runtime = struct {
             .max_slots = opts.max_slots,
             .max_pages = opts.max_pages,
             .max_window_rows = max_window_rows,
-            .keep_unsealed_tails = opts.keep_unsealed_tails,
+            .keep_unsealed_tails = @min(opts.keep_unsealed_tails, @as(u8, max_tail_frames - 2)),
             .register_cooler_hooks = opts.register_cooler_hooks,
             .lru_headroom_slabs = opts.lru_headroom_slabs,
             .gov = gov,
@@ -818,6 +818,19 @@ pub const Runtime = struct {
         return self.manager.stats().free_slabs <= self.minHeadroom();
     }
 
+    fn sealOldestFullTail(self: *Runtime, ls: *LayerState, full_pages: u32) bool {
+        var i: usize = 0;
+        while (i < ls.tails.len) : (i += 1) {
+            if (ls.tails.frames[i].page_id < full_pages) {
+                const removed = ls.tails.orderedRemove(i);
+                self.manager.sealTail(removed.slab);
+                ls.max_sealed_page = @max(ls.max_sealed_page, removed.page_id + 1);
+                return true;
+            }
+        }
+        return false;
+    }
+
     pub fn transitionDirectToSsd(self: *Runtime) void {
         if (!self.direct_lut_enabled) return;
         self.flushEpoch() catch {};
@@ -846,7 +859,10 @@ pub const Runtime = struct {
                         if (pg < full_pages) {
                             self.manager.sealTail(@intCast(raw_id));
                             ls.max_sealed_page = @max(ls.max_sealed_page, @as(u32, @intCast(pg + 1)));
-                        } else if (ls.used_rows > 0 and pg == (ls.used_rows - 1) / rps and @as(usize, ls.tails.len) < max_tail_frames) {
+                        } else if (ls.used_rows > 0 and pg == (ls.used_rows - 1) / rps) {
+                            if (@as(usize, ls.tails.len) >= max_tail_frames) {
+                                _ = self.sealOldestFullTail(ls, full_pages);
+                            }
                             // Keep partial boundary page unsealed in `ls.tails` so future appends do not split it.
                             ls.tails.append(.{ .page_id = @intCast(pg), .slab = @intCast(raw_id), .mode = .sealed_file }) catch {
                                 self.manager.sealTail(@intCast(raw_id));
@@ -1221,6 +1237,12 @@ pub const Runtime = struct {
                 if (h == .absent) @memset(tmp, 0);
                 @memset(tmp[lo * row_bytes .. hi * row_bytes], 0);
                 if (!self.manager.flushAll(5000)) return error.IoFailed;
+                // Allocate and fill the replacement tail under a sentinel page_id BEFORE mutating
+                // `base_limit` or invalidating the pool, so `PoolExhausted` never drops page `pg`
+                // and `Pool.unhash` never sees duplicate `(req_slot, gen, layer_ord, pg)` keys.
+                const slab = try self.manager.allocTail(req_slot, layer_ord, std.math.maxInt(u32));
+                errdefer self.manager.releaseTail(slab);
+                @memcpy(self.manager.pool.slabBytes(slab), tmp);
                 {
                     const io_ = io();
                     self.manager.flush_mu.lockUncancelable(io_);
@@ -1231,9 +1253,8 @@ pub const Runtime = struct {
                         try d.lowerBaseLimit(layer_ord, pg);
                     }
                     _ = self.manager.pool.invalidateFromPageLayer(req_slot, self.slot_req_gen[req_slot], layer_ord, pg);
+                    self.manager.retagTail(slab, pg);
                 }
-                const slab = try self.manager.allocTail(req_slot, layer_ord, pg);
-                @memcpy(self.manager.pool.slabBytes(slab), tmp);
                 self.manager.sealTail(slab);
                 continue;
             } else {
@@ -1629,6 +1650,72 @@ pub const Runtime = struct {
         win_slot: ?*kv_offload.window.Slot = null,
     };
 
+    /// Acquires the next ring slot not held by a deferred-unpin Pass 1 window (`unpin_seq == maxInt(u64)`),
+    /// so a Regime C multi-window resolve in Pass 2 never collides with a sibling Regime A/B group's
+    /// pinned window in the same sub-batch.
+    fn acquireNonDeferredRingSlot(self: *Runtime) !*kv_offload.window.Slot {
+        const ring = &self.manager.ring;
+        const io_ = io();
+        var need_flush = false;
+        {
+            ring.mu.lockUncancelable(io_);
+            defer ring.mu.unlock(io_);
+            const start: usize = @intCast(ring.next_window % W_INFLIGHT);
+            const s0 = &ring.slots[start];
+            if (s0.state == .committed and s0.unpin_seq == std.math.maxInt(u64)) {
+                var free_idx: ?usize = null;
+                var retired_idx: ?usize = null;
+                var flush_idx: ?usize = null;
+                const now_gpu = ring.gpu_step.load(.acquire);
+                for (1..W_INFLIGHT) |off| {
+                    const idx = (start + off) % W_INFLIGHT;
+                    const cand = &ring.slots[idx];
+                    switch (cand.state) {
+                        .free => {
+                            free_idx = idx;
+                            break;
+                        },
+                        .committed => {
+                            if (cand.unpin_seq == std.math.maxInt(u64)) continue;
+                            if (cand.unpin_seq <= now_gpu) {
+                                if (retired_idx == null) retired_idx = idx;
+                            } else if (flush_idx == null) {
+                                flush_idx = idx;
+                            }
+                        },
+                        .encoding => {},
+                    }
+                }
+                if (free_idx) |idx| {
+                    ring.next_window = idx;
+                } else if (retired_idx) |idx| {
+                    ring.next_window = idx;
+                } else if (flush_idx) |idx| {
+                    ring.next_window = idx;
+                    need_flush = true;
+                } else {
+                    return error.UnpinNotCommitted;
+                }
+            }
+        }
+        if (need_flush) {
+            try self.flushEpoch();
+            ring.mu.lockUncancelable(io_);
+            defer ring.mu.unlock(io_);
+            const start: usize = @intCast(ring.next_window % W_INFLIGHT);
+            if (ring.slots[start].state == .committed and ring.slots[start].unpin_seq == std.math.maxInt(u64)) {
+                for (1..W_INFLIGHT) |off| {
+                    const idx = (start + off) % W_INFLIGHT;
+                    if (ring.slots[idx].state == .free) {
+                        ring.next_window = idx;
+                        break;
+                    }
+                }
+            }
+        }
+        return ring.acquire(10_000 * std.time.ns_per_ms);
+    }
+
     fn scheduleResolve(
         self: *Runtime,
         kind: ResolveKind,
@@ -1652,7 +1739,10 @@ pub const Runtime = struct {
 
         // 1. Acquire a ring window slot (even for prefill, so fetched slabs stay pinned in `slab_pool`
         //    until GPU passes `unpin_seq` with zero extra 32 MiB staging buffer or memcpy!).
-        const win_slot = try self.manager.ring.acquire(10_000 * std.time.ns_per_ms);
+        const win_slot = if (!defer_unpin)
+            try self.acquireNonDeferredRingSlot()
+        else
+            try self.manager.ring.acquire(10_000 * std.time.ns_per_ms);
         var need_abort = true;
         errdefer if (need_abort) {
             abortCallback(self, 0);
