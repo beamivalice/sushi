@@ -27,10 +27,14 @@ pub const EnvPair = struct {
 pub const KeyInputs = struct {
     arch: []const u8,
     filter: []const u8 = "",
+    os_build: []const u8,
+    hw_id: []const u8,
     exe_digest: [digest_len]u8,
     metallib_digest: [digest_len]u8,
     extra_env: []const EnvPair = &.{},
 };
+
+pub const KeyError = Allocator.Error || error{DuplicateEnvName};
 
 pub const BypassOptions = struct {
     no_test_cache: bool = false,
@@ -105,11 +109,13 @@ fn updateLenPrefixed(h: *Sha256, tag: u8, bytes: []const u8) void {
     h.update(bytes);
 }
 
-pub fn computeKey(gpa: Allocator, inputs: KeyInputs) Allocator.Error![digest_len]u8 {
+pub fn computeKey(gpa: Allocator, inputs: KeyInputs) KeyError![digest_len]u8 {
     var h = Sha256.init(.{});
     h.update(key_version);
     updateLenPrefixed(&h, 'A', inputs.arch);
     updateLenPrefixed(&h, 'F', inputs.filter);
+    updateLenPrefixed(&h, 'O', inputs.os_build);
+    updateLenPrefixed(&h, 'H', inputs.hw_id);
     updateLenPrefixed(&h, 'B', &inputs.exe_digest);
     updateLenPrefixed(&h, 'M', &inputs.metallib_digest);
 
@@ -117,6 +123,9 @@ pub fn computeKey(gpa: Allocator, inputs: KeyInputs) Allocator.Error![digest_len
         const sorted = try gpa.dupe(EnvPair, inputs.extra_env);
         defer gpa.free(sorted);
         std.mem.sort(EnvPair, sorted, {}, EnvPair.lessThan);
+        for (sorted[1..], 0..) |pair, idx| {
+            if (std.mem.eql(u8, sorted[idx].name, pair.name)) return error.DuplicateEnvName;
+        }
         for (sorted) |pair| {
             updateLenPrefixed(&h, 'E', pair.name);
             updateLenPrefixed(&h, '=', pair.value);
@@ -192,9 +201,53 @@ fn hashFile(io: Io, path: []const u8) ![digest_len]u8 {
     return out;
 }
 
+fn querySysctlString(name: [:0]const u8, buf: []u8) ?[]const u8 {
+    if (comptime builtin.os.tag != .macos) return null;
+    var len: usize = buf.len;
+    if (std.c.sysctlbyname(name.ptr, buf.ptr, &len, null, 0) != 0) return null;
+    if (len == 0) return null;
+    const trimmed = std.mem.trimEnd(u8, buf[0..len], "\x00");
+    if (trimmed.len == 0) return null;
+    return trimmed;
+}
+
+/// Verifies both the executable and resolved metallib still match the SHA-256 digests captured
+/// before tests ran, refusing to stamp if either file was replaced or became unreadable mid-run.
+pub fn verifyInputsUnchanged(
+    io: Io,
+    exe_path: []const u8,
+    expected_exe: [digest_len]u8,
+    metallib_path: []const u8,
+    expected_metallib: [digest_len]u8,
+) bool {
+    const cur_exe = hashFile(io, exe_path) catch return false;
+    if (!std.mem.eql(u8, &cur_exe, &expected_exe)) return false;
+    const cur_mlib = hashFile(io, metallib_path) catch return false;
+    return std.mem.eql(u8, &cur_mlib, &expected_metallib);
+}
+
+pub fn writeStampIfUnchanged(
+    io: Io,
+    base_dir: Io.Dir,
+    rel_path: []const u8,
+    digest: [digest_len]u8,
+    exe_path: []const u8,
+    expected_exe: [digest_len]u8,
+    metallib_path: []const u8,
+    expected_metallib: [digest_len]u8,
+) bool {
+    if (!verifyInputsUnchanged(io, exe_path, expected_exe, metallib_path, expected_metallib)) return false;
+    writeStamp(io, base_dir, rel_path, digest) catch return false;
+    return true;
+}
+
 pub const Memo = struct {
     rel_path_buf: [128]u8,
     rel_path_len: usize,
+    /// Borrowed from `opts.default_metallib`; must outlive `recordPass`.
+    metallib_path: []const u8,
+    exe_digest: [digest_len]u8,
+    metallib_digest: [digest_len]u8,
     key: [digest_len]u8,
     hit: bool,
 
@@ -210,6 +263,15 @@ pub const Memo = struct {
             .default_metallib = opts.default_metallib,
         };
         if (shouldBypass(bypass_opts, &.{})) return null;
+
+        var os_buf: [128]u8 = undefined;
+        const os_build = querySysctlString("kern.osversion", &os_buf) orelse return null;
+        var cpu_buf: [256]u8 = undefined;
+        const cpu_brand = querySysctlString("machdep.cpu.brand_string", &cpu_buf) orelse return null;
+        var model_buf: [128]u8 = undefined;
+        const hw_model = querySysctlString("hw.model", &model_buf) orelse return null;
+        var hw_buf: [385]u8 = undefined;
+        const hw_id = std.fmt.bufPrint(&hw_buf, "{s}\x00{s}", .{ cpu_brand, hw_model }) catch return null;
 
         var extra_env: std.ArrayList(EnvPair) = .empty;
         defer extra_env.deinit(gpa);
@@ -235,6 +297,8 @@ pub const Memo = struct {
         const key = computeKey(gpa, .{
             .arch = opts.arch,
             .filter = filter,
+            .os_build = os_build,
+            .hw_id = hw_id,
             .exe_digest = exe_digest,
             .metallib_digest = metallib_digest,
             .extra_env = extra_env.items,
@@ -248,13 +312,27 @@ pub const Memo = struct {
         return .{
             .rel_path_buf = rel_path_buf,
             .rel_path_len = rel_path.len,
+            .metallib_path = metallib_path,
+            .exe_digest = exe_digest,
+            .metallib_digest = metallib_digest,
             .key = key,
             .hit = hit,
         };
     }
 
-    pub fn recordPass(self: *const Memo, io: Io) void {
-        writeStamp(io, Io.Dir.cwd(), self.rel_path_buf[0..self.rel_path_len], self.key) catch {};
+    pub fn recordPass(self: *const Memo, io: Io, gpa: Allocator) void {
+        const exe_path = std.process.executablePathAlloc(io, gpa) catch return;
+        defer gpa.free(exe_path);
+        _ = writeStampIfUnchanged(
+            io,
+            Io.Dir.cwd(),
+            self.rel_path_buf[0..self.rel_path_len],
+            self.key,
+            exe_path,
+            self.exe_digest,
+            self.metallib_path,
+            self.metallib_digest,
+        );
     }
 };
 
@@ -269,6 +347,8 @@ test "litegpu memo computeKey reacts to exe, metallib, arch, filter, and MTL/MET
     const base_in: KeyInputs = .{
         .arch = "all",
         .filter = "gemv",
+        .os_build = "25A100",
+        .hw_id = "Apple M5 Ultra\x00Mac16,1",
         .exe_digest = base_exe,
         .metallib_digest = base_mlib,
         .extra_env = &.{
@@ -289,6 +369,14 @@ test "litegpu memo computeKey reacts to exe, metallib, arch, filter, and MTL/MET
     try t.expectEqualSlices(u8, &base, &(try computeKey(gpa, reordered)));
 
     var mod = base_in;
+    mod.os_build = "25B200";
+    try t.expect(!std.mem.eql(u8, &base, &(try computeKey(gpa, mod))));
+
+    mod = base_in;
+    mod.hw_id = "Apple M5 Max\x00Mac16,2";
+    try t.expect(!std.mem.eql(u8, &base, &(try computeKey(gpa, mod))));
+
+    mod = base_in;
     mod.exe_digest = other_exe;
     try t.expect(!std.mem.eql(u8, &base, &(try computeKey(gpa, mod))));
 
@@ -407,4 +495,58 @@ test "litegpu memo fails closed on bypass flags, env overrides, and failed/empty
     try t.expect(!shouldStamp(0, 0, true));
     try t.expect(!shouldStamp(5, 1, true));
     try t.expect(!shouldStamp(5, 0, false));
+}
+
+test "litegpu memo rejects duplicate env names and refuses to stamp when inputs change mid-run" {
+    const t = std.testing;
+    const gpa = t.allocator;
+    const io = t.io;
+
+    const dup_res = computeKey(gpa, .{
+        .arch = "all",
+        .os_build = "25A100",
+        .hw_id = "Apple M5 Ultra\x00Mac16,1",
+        .exe_digest = @splat(0x11),
+        .metallib_digest = @splat(0x22),
+        .extra_env = &.{
+            .{ .name = "MTL_DEBUG_LAYER", .value = "0" },
+            .{ .name = "MTL_DEBUG_LAYER", .value = "1" },
+        },
+    });
+    if (dup_res) |_| {
+        return error.TestUnexpectedResult;
+    } else |err| {
+        try t.expectEqual(error.DuplicateEnvName, err);
+    }
+
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "exe", .data = "exe-v1" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "sushi.metallib", .data = "mlib-v1" });
+    const exe_abs = try tmp.dir.realPathFileAlloc(io, "exe", gpa);
+    defer gpa.free(exe_abs);
+    const mlib_abs = try tmp.dir.realPathFileAlloc(io, "sushi.metallib", gpa);
+    defer gpa.free(mlib_abs);
+
+    const exe_d1 = try hashFile(io, exe_abs);
+    const mlib_d1 = try hashFile(io, mlib_abs);
+    var path_buf: [128]u8 = undefined;
+    const rel = stampRelPath(&path_buf, "shared", "");
+    const key: [digest_len]u8 = @splat(0xef);
+
+    // Matching inputs write the stamp.
+    try t.expect(writeStampIfUnchanged(io, tmp.dir, rel, key, exe_abs, exe_d1, mlib_abs, mlib_d1));
+    try t.expectEqualSlices(u8, &key, &(readStamp(io, tmp.dir, rel) orelse return error.MissingStamp));
+
+    // Delete stamp, mutate metallib, confirm write is refused and no stamp is created.
+    try tmp.dir.deleteFile(io, rel);
+    try tmp.dir.writeFile(io, .{ .sub_path = "sushi.metallib", .data = "mlib-v2" });
+    try t.expect(!writeStampIfUnchanged(io, tmp.dir, rel, key, exe_abs, exe_d1, mlib_abs, mlib_d1));
+    try t.expectEqual(@as(?[digest_len]u8, null), readStamp(io, tmp.dir, rel));
+
+    // Restore metallib, mutate exe, confirm write is refused and no stamp is created.
+    try tmp.dir.writeFile(io, .{ .sub_path = "sushi.metallib", .data = "mlib-v1" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "exe", .data = "exe-v2" });
+    try t.expect(!writeStampIfUnchanged(io, tmp.dir, rel, key, exe_abs, exe_d1, mlib_abs, mlib_d1));
+    try t.expectEqual(@as(?[digest_len]u8, null), readStamp(io, tmp.dir, rel));
 }

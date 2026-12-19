@@ -193,7 +193,7 @@ pub fn main(init: std.process.Init) !void {
     }
     if (memo_state) |m| {
         if (memo.shouldStamp(total_selected, total_fail, budget_ok)) {
-            m.recordPass(init.io);
+            m.recordPass(init.io, init.gpa);
         }
     }
 }
