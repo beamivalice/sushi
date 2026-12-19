@@ -9,7 +9,7 @@ const rule = @import("rule.zig");
 pub const name = "testing-expect-error";
 pub const reason = "std.testing.expectError formats success payloads with {any}, bloating ReleaseFast compile RSS; use test_expect.expectError";
 
-const BindingKind = enum { std, testing, other };
+const BindingKind = enum { std, testing, unknown, other };
 
 const Scope = struct {
     first: u32,
@@ -60,7 +60,7 @@ fn lookup(scopes: []const Scope, bindings: []const Binding, start_scope: usize, 
             if (b.scope_idx != scope_idx) continue;
             if (!std.mem.eql(u8, b.name, ident)) continue;
             if (sc.is_container) {
-                if (matched == null or b.kind != .other) matched = b;
+                if (matched == null or b.kind == .std or b.kind == .testing) matched = b;
             } else {
                 if (b.visible_after >= at_tok) continue;
                 if (matched == null or b.visible_after > matched.?.visible_after) matched = b;
@@ -90,7 +90,9 @@ fn classify(
         .identifier => {
             const tok = tree.nodeMainToken(n);
             const ident = tree.tokenSlice(tok);
-            if (lookup(scopes, bindings, scope_idx, at_tok, ident)) |kind| return kind;
+            if (lookup(scopes, bindings, scope_idx, at_tok, ident)) |kind| {
+                if (kind != .unknown) return kind;
+            }
             return if (std.mem.eql(u8, ident, "std")) .std else .other;
         },
         .field_access => {
@@ -98,6 +100,14 @@ fn classify(
             if (!std.mem.eql(u8, tree.tokenSlice(pair[1]), "testing")) return .other;
             return if ((try classify(arena, tree, scopes, bindings, scope_idx, at_tok, pair[0])) == .std) .testing else .other;
         },
+        else => .other,
+    };
+}
+
+fn initialKind(tree: *const Ast, init_node: ?Ast.Node.Index) BindingKind {
+    const raw = init_node orelse return .other;
+    return switch (tree.nodeTag(unwrap(tree, raw))) {
+        .identifier, .field_access => .unknown,
         else => .other,
     };
 }
@@ -151,11 +161,13 @@ pub fn check(arena: std.mem.Allocator, tree: *const Ast, report: rule.Report) !v
             const mut_tok = decl.ast.mut_token;
             const is_const = tree.tokenTag(mut_tok) == .keyword_const;
             const scope_idx = innermostScope(scopes.items, mut_tok);
+            const init_opt = if (is_const) decl.ast.init_node.unwrap() else null;
             try bindings.append(arena, .{
                 .name = tree.tokenSlice(mut_tok + 1),
                 .scope_idx = scope_idx,
                 .visible_after = tree.lastToken(node),
-                .init_node = if (is_const) decl.ast.init_node.unwrap() else null,
+                .init_node = init_opt,
+                .kind = initialKind(tree, init_opt),
             });
             continue;
         }
@@ -181,10 +193,10 @@ pub fn check(arena: std.mem.Allocator, tree: *const Ast, report: rule.Report) !v
     while (changed) {
         changed = false;
         for (bindings.items) |*b| {
-            if (b.kind != .other) continue;
+            if (b.kind == .std or b.kind == .testing) continue;
             const init_node = b.init_node orelse continue;
             const next = try classify(arena, tree, scopes.items, bindings.items, b.scope_idx, tree.firstToken(init_node), init_node);
-            if (next != .other) {
+            if (next == .std or next == .testing) {
                 b.kind = next;
                 changed = true;
             }

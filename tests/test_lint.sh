@@ -2826,6 +2826,10 @@ printf '%s\n' 'const std = @import("std");' 'const s = std;' 'const ee = s.testi
 expect_red "chained std alias expectError ref" "src/p.zig:3:22 \[testing-expect-error\] -: std.testing.expectError formats payloads"
 
 tree
+printf '%s\n' 'const Lib = struct { const zig_std = @import("std"); };' 'const std = Lib.zig_std;' 'test "unresolved std alias" {' '    try std.testing.expectError(error.Boom, error.Boom);' '}' > "$TMP/t/src/p.zig"
+expect_red "unresolved field-access std alias" "src/p.zig:4:21 \[testing-expect-error\] unresolved_std_alias: std.testing.expectError formats payloads"
+
+tree
 printf '%s\n' 'const std = @import("std");' 'const expectError = @import("test_expect.zig").expectError;' 'const te = @import("test_expect.zig");' \
   'const Fake = struct { fn expectError(_: Fake) void {} };' \
   'const A = struct { const t = std.testing; };' \

@@ -88,7 +88,7 @@ Zig's build runner (`Maker.zig`) shuffles direct step dependencies and drains `m
 `zig build test-litegpu` builds and runs a standalone pure-Metal GPU shader test runner (`src/litegpu_main.zig`) with zero MLX/libc++ linkage so shader correctness checks stay fast and safe alongside a live server:
 
 - **Memory safety guards:** Hard `32 MiB` GPU buffer cap (`canary.default_gpu_cap_bytes`) plus `64`-byte leading and trailing canary zones around payload buffers to catch 1-byte OOB writes on unaligned sizes.
-- **Targeting flags:** `-Dlite-arch=all|shared|dsv41|qwen4` selects the metallib suite(s) and `-Dlite-filter=<substr>` filters cases by name; supports `-Dtest-cache=false` to bypass memoization when enabled.
+- **Targeting flags:** `-Dlite-arch=all|shared|dsv41|qwen4` selects the metallib suite(s) and `-Dlite-filter=<substr>` filters cases by name; supports `-Dtest-cache=false` to bypass memoization.
 
 ### 5. Test-Body Patterns (Zero Coverage Loss)
 
