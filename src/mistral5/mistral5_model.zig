@@ -98,10 +98,6 @@ pub const Request = struct {
         return .{};
     }
 
-    pub fn isOffloaded(self: *const Request) bool {
-        return self.offload_rt != null;
-    }
-
     pub fn attachOffload(self: *Request, rt: *offload.Runtime) !u8 {
         self.offload_rt = rt;
         if (self.offload_slot) |slot| return slot;
@@ -183,9 +179,13 @@ pub const Request = struct {
         self.detachOffload();
     }
 
+    fn clearMtpRows(self: *Request, lo: usize, hi: usize) !void {
+        try self.cache.dsa[self.spec.dsa_count].clearRows(lo, hi);
+        if (self.offload_rt) |rt| if (self.offload_slot) |slot| try rt.clearRows(slot, @intCast(self.spec.dsa_count), lo, hi);
+    }
+
     pub fn deinit(self: *Request) void {
         self.reset();
-        self.detachOffload();
         self.cache.deinit();
     }
 
@@ -299,19 +299,12 @@ fn warmNonNaxLatePipelines(s: api.Stream, c: *const config.Config, fast6_head: b
         const dsc = try api.zeros(&.{ 1, 1032 }, .float32);
         defer api.free(dsc);
         var t: c_int = 1;
-        while (t <= mlp.rows_max) : (t += 1) {
+        while (t <= mlp.rows_max + 1) : (t += 1) {
             const x = try api.zeros(&.{ t, 128 }, .bfloat16);
             defer api.free(x);
             const y = try fast6.linearF32Out(s, x, dw, dsc);
             defer api.free(y);
             try api.evalAll(&.{y});
-        }
-        {
-            const x9 = try api.zeros(&.{ 9, 128 }, .bfloat16);
-            defer api.free(x9);
-            const y9 = try fast6.linearF32Out(s, x9, dw, dsc);
-            defer api.free(y9);
-            try api.evalAll(&.{y9});
         }
     }
     try @import("../fast6_dense.zig").warmNonNaxGemmTile(s);
@@ -350,7 +343,6 @@ pub const max_batch = 64;
 pub const max_group_rows: usize = max_batch;
 pub const GroupSpec = struct { req: *Request, ids: []const u32 };
 
-pub const Mistral5Model = Model;
 pub const Model = struct {
     allocator: Allocator,
     config: config.Config,
@@ -619,10 +611,7 @@ pub const Model = struct {
     }
 
     fn discardHandover(r: *Request) !void {
-        const lo = r.cache.pos -| 1;
-        const hi = r.cache.pos;
-        try r.cache.dsa[r.spec.dsa_count].clearRows(lo, hi);
-        if (r.offload_rt) |rt| if (r.offload_slot) |slot| try rt.clearRows(slot, @intCast(r.spec.dsa_count), lo, hi);
+        try r.clearMtpRows(r.cache.pos -| 1, r.cache.pos);
         api.free(r.hidden);
         r.hidden = api.none;
     }
@@ -642,8 +631,7 @@ pub const Model = struct {
         if (r.mtp_enabled) {
             const first = @max(skip, @as(usize, @intFromBool(base == 0 or r.hidden.ctx == null)));
             const pos = (base + first) -| 1;
-            try r.cache.dsa[r.spec.dsa_count].clearRows(base -| 1, pos);
-            if (r.offload_rt) |rt| if (r.offload_slot) |slot| try rt.clearRows(slot, @intCast(r.spec.dsa_count), base -| 1, pos);
+            try r.clearMtpRows(base -| 1, pos);
             if (n > first) {
                 const e = try rows(emb, first, n);
                 defer api.free(e);

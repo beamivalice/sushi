@@ -40,6 +40,28 @@ fn alignUp(n: usize, a: usize) usize {
     return std.mem.alignForward(usize, n, a);
 }
 
+fn freeAll(arrs: []const Arr) void {
+    for (arrs) |a| api.free(a);
+}
+
+fn sortReadOps(ops: []expert_io.ReadOp) void {
+    std.mem.sort(expert_io.ReadOp, ops, {}, struct {
+        fn lt(_: void, a: expert_io.ReadOp, b: expert_io.ReadOp) bool {
+            return if (a.fd != b.fd) a.fd < b.fd else a.offset < b.offset;
+        }
+    }.lt);
+}
+
+const SlabCursor = struct {
+    pos: usize = 0,
+
+    fn next(self: *SlabCursor, size: usize) usize {
+        const p = self.pos;
+        self.pos = alignUp(p + size, slab_align);
+        return p;
+    }
+};
+
 pub const FileSpan = struct {
     file_idx: u16 = 0,
     offset: u64 = 0,
@@ -95,10 +117,7 @@ const DenseSlotBank = struct {
     slot_ws2: usize = 0,
 
     fn deinit(self: *DenseSlotBank) void {
-        api.free(self.w1);
-        api.free(self.w1_scale);
-        api.free(self.w2);
-        api.free(self.w2_scale);
+        freeAll(&.{ self.w1, self.w1_scale, self.w2, self.w2_scale });
         self.* = .{};
     }
 };
@@ -117,27 +136,13 @@ const RaggedSlotBank = struct {
     slot_ws1: usize = 0,
     slot_ws2: usize = 0,
 
-    fn freeScales(s: *lossless.Scales) void {
-        api.free(s.raw);
-        api.free(s.codes);
-        api.free(s.scale_mode);
-        api.free(s.lut);
-        api.free(s.row_base);
-        api.free(s.row_off);
-        api.free(s.esc_off);
-        api.free(s.esc_idx);
-        api.free(s.esc_val);
+    fn freeScales(s: *const lossless.Scales) void {
+        freeAll(&.{ s.raw, s.codes, s.scale_mode, s.lut, s.row_base, s.row_off, s.esc_off, s.esc_idx, s.esc_val });
     }
 
     fn deinit(self: *RaggedSlotBank) void {
         if (!self.initialized) return;
-        api.free(self.bank.expert_h);
-        api.free(self.bank.w1_data);
-        api.free(self.bank.w2_data);
-        api.free(self.bank.w1_offs16);
-        api.free(self.bank.w2_offs16);
-        api.free(self.bank.ws1_offs);
-        api.free(self.bank.ws2_offs);
+        freeAll(&.{ self.bank.expert_h, self.bank.w1_data, self.bank.w2_data, self.bank.w1_offs16, self.bank.w2_offs16, self.bank.ws1_offs, self.bank.ws2_offs });
         freeScales(&self.bank.ws1);
         freeScales(&self.bank.ws2);
         self.initialized = false;
@@ -213,7 +218,7 @@ pub const Pair1SlotBank = struct {
 
     fn deinit(self: *Pair1SlotBank) void {
         api.free(self.meta);
-        for (self.fields) |field| api.free(field);
+        freeAll(&self.fields);
     }
 
     pub fn asBank(self: Pair1SlotBank) pair1_moe.Pair1MoeBank {
@@ -640,23 +645,18 @@ pub const StreamEngine = struct {
                     dst.total_len = total_len;
                     dst.h = h;
 
-                    const w1_key = try std.fmt.bufPrint(&key_buf, "layers.{d}.experts.{d}.w1.weight", .{ spec.mixer_sublayer, e });
-                    const w1_p = src.entries.get(w1_key) orelse return error.MissingWeight;
-                    const expected_w1_bytes = @as(u64, h) * @as(u64, m.latent_dim / 2);
-                    if (w1_p.fd != h_part.fd or w1_p.entry.offset < start_rel or w1_p.entry.offset + w1_p.entry.nbytes > end_rel or w1_p.entry.nbytes != expected_w1_bytes)
-                        return error.InvalidExpertOffset;
-                    dst.w1_rel = @intCast(w1_p.entry.offset - start_rel);
-                    dst.w1_len = @intCast(w1_p.entry.nbytes);
-                    dst.ws1 = try inspectRaggedScale(src, spec.mixer_sublayer, e, 1, h_part.fd, start_rel, end_rel);
-
-                    const w2_key = try std.fmt.bufPrint(&key_buf, "layers.{d}.experts.{d}.w2.weight", .{ spec.mixer_sublayer, e });
-                    const w2_p = src.entries.get(w2_key) orelse return error.MissingWeight;
-                    const expected_w2_bytes = @as(u64, m.latent_dim) * @as(u64, h / 2);
-                    if (w2_p.fd != h_part.fd or w2_p.entry.offset < start_rel or w2_p.entry.offset + w2_p.entry.nbytes > end_rel or w2_p.entry.nbytes != expected_w2_bytes)
-                        return error.InvalidExpertOffset;
-                    dst.w2_rel = @intCast(w2_p.entry.offset - start_rel);
-                    dst.w2_len = @intCast(w2_p.entry.nbytes);
-                    dst.ws2 = try inspectRaggedScale(src, spec.mixer_sublayer, e, 2, h_part.fd, start_rel, end_rel);
+                    inline for (.{
+                        .{ 1, @as(u64, h) * @as(u64, m.latent_dim / 2), &dst.w1_rel, &dst.w1_len, &dst.ws1 },
+                        .{ 2, @as(u64, m.latent_dim) * @as(u64, h / 2), &dst.w2_rel, &dst.w2_len, &dst.ws2 },
+                    }) |mat| {
+                        const w_key = try std.fmt.bufPrint(&key_buf, "layers.{d}.experts.{d}.w{d}.weight", .{ spec.mixer_sublayer, e, mat[0] });
+                        const wp = src.entries.get(w_key) orelse return error.MissingWeight;
+                        try checkExpertPart(wp, h_part.fd, start_rel, end_rel);
+                        if (wp.entry.nbytes != mat[1]) return error.InvalidExpertOffset;
+                        mat[2].* = @intCast(wp.entry.offset - start_rel);
+                        mat[3].* = @intCast(wp.entry.nbytes);
+                        mat[4].* = try inspectRaggedScale(src, spec.mixer_sublayer, e, mat[0], h_part.fd, start_rel, end_rel);
+                    }
                 }
                 layer_max_hs[moe_idx] = max_h;
                 moe_idx += 1;
@@ -793,27 +793,25 @@ pub const StreamEngine = struct {
         return self.layerBias(moe_idx);
     }
 
+    fn clearBiasAuto(self: *StreamEngine) void {
+        if (self.bias_auto) |cal| {
+            cal.deinit();
+            self.bias_auto = null;
+        }
+    }
+
     /// Configures load-time or hot-swapped cache bias on Mistral 5. Switching between auto-calibrated presets
     /// (`low|medium|high|max`) reuses `cache_bias_per_layer` in-place via `scaleProfileInto` when sizes match.
     /// Returns false without mutating engine state if an initial profile allocation fails.
     pub fn configureCacheBias(self: *StreamEngine, bias: f32, label: ?[]const u8, auto: bool) bool {
         const can_auto = auto and bias > 0 and self.slots_per_layer < self.num_experts and expert_plan.pick_tolerance == 0;
         if (!can_auto) {
-            self.cache_bias = bias;
-            self.cache_bias_label = label;
-            self.cache_bias_auto = auto;
-            self.bias_logged = false;
             if (self.cache_bias_per_layer) |bl| {
                 self.allocator.free(bl);
                 self.cache_bias_per_layer = null;
             }
-            if (self.bias_auto) |cal| {
-                cal.deinit();
-                self.bias_auto = null;
-            }
-            return true;
-        }
-        if (self.bias_auto_ratios) |ratios| {
+            self.clearBiasAuto();
+        } else if (self.bias_auto_ratios) |ratios| {
             if (self.cache_bias_per_layer) |existing| {
                 if (existing.len == ratios.len) {
                     bias_auto_mod.scaleProfileInto(existing, ratios, bias);
@@ -823,49 +821,29 @@ pub const StreamEngine = struct {
                     self.cache_bias_per_layer = scaled;
                 }
             } else {
-                const scaled = bias_auto_mod.scaleProfile(self.allocator, ratios, bias) catch return false;
+                self.cache_bias_per_layer = bias_auto_mod.scaleProfile(self.allocator, ratios, bias) catch return false;
+            }
+            self.clearBiasAuto();
+        } else if (self.bias_auto == null) {
+            if (bias_auto_mod.loadProfile(self.allocator, self.bias_auto_key, self.layers.len, self.num_experts)) |ratios| {
+                const scaled = bias_auto_mod.scaleProfile(self.allocator, ratios, bias) catch {
+                    self.allocator.free(ratios);
+                    return false;
+                };
+                self.bias_auto_ratios = ratios;
+                if (self.cache_bias_per_layer) |old| self.allocator.free(old);
                 self.cache_bias_per_layer = scaled;
+                log.info("[mistral5-stream] cache bias auto ({s}): loaded cached per-layer ratio profile ({d} layers, target mean {d:.2})\n", .{ label orelse "preset", ratios.len, bias });
+            } else {
+                self.bias_auto = bias_auto_mod.Calibrator.init(self.allocator, self.layers.len, self.num_experts) catch return false;
+                self.bias_auto_tick = 0;
+                log.info("[mistral5-stream] cache bias auto ({s}): calibrating per-layer router gaps ({d} layers x {d} samples)\n", .{ label orelse "preset", self.layers.len, bias_auto_mod.samples_per_layer });
             }
-            self.cache_bias = bias;
-            self.cache_bias_label = label;
-            self.cache_bias_auto = auto;
-            self.bias_logged = false;
-            if (self.bias_auto) |cal| {
-                cal.deinit();
-                self.bias_auto = null;
-            }
-            return true;
         }
-        if (self.bias_auto != null) {
-            self.cache_bias = bias;
-            self.cache_bias_label = label;
-            self.cache_bias_auto = auto;
-            self.bias_logged = false;
-            return true;
-        }
-        if (bias_auto_mod.loadProfile(self.allocator, self.bias_auto_key, self.layers.len, self.num_experts)) |ratios| {
-            const scaled = bias_auto_mod.scaleProfile(self.allocator, ratios, bias) catch {
-                self.allocator.free(ratios);
-                return false;
-            };
-            self.bias_auto_ratios = ratios;
-            if (self.cache_bias_per_layer) |old| self.allocator.free(old);
-            self.cache_bias_per_layer = scaled;
-            self.cache_bias = bias;
-            self.cache_bias_label = label;
-            self.cache_bias_auto = auto;
-            self.bias_logged = false;
-            log.info("[mistral5-stream] cache bias auto ({s}): loaded cached per-layer ratio profile ({d} layers, target mean {d:.2})\n", .{ label orelse "preset", ratios.len, bias });
-            return true;
-        }
-        const cal = bias_auto_mod.Calibrator.init(self.allocator, self.layers.len, self.num_experts) catch return false;
-        self.bias_auto = cal;
-        self.bias_auto_tick = 0;
         self.cache_bias = bias;
         self.cache_bias_label = label;
         self.cache_bias_auto = auto;
         self.bias_logged = false;
-        log.info("[mistral5-stream] cache bias auto ({s}): calibrating per-layer router gaps ({d} layers x {d} samples)\n", .{ label orelse "preset", self.layers.len, bias_auto_mod.samples_per_layer });
         return true;
     }
 
@@ -1091,26 +1069,7 @@ pub const StreamEngine = struct {
         if (t <= decode_bias_max_rows) self.sampleRouterGaps(moe_idx, logits, bias, opts);
         self.applyBiasAuto();
         const eff_bias = self.layerBiasForRows(moe_idx, t);
-        // Only shift selection keys at decode widths (`t <= decode_bias_max_rows`); wide prefill chunks stay exact.
-        // The router still weights picks from the original logits.
-        const routes = if (eff_bias > 0) blk: {
-            if (!self.bias_logged) {
-                if (self.cache_bias_label) |label| {
-                    log.info("[mistral5-stream] expert-bias engaged: {s} (target mean={d:.2})\n", .{ label, self.cache_bias });
-                } else {
-                    log.info("[mistral5-stream] expert-bias engaged: bias={d:.2}\n", .{self.cache_bias});
-                }
-                self.bias_logged = true;
-            }
-            if (!std.mem.eql(c_int, api.getShape(bias), &.{self.num_experts}) or api.dtype(bias) != .float32) return error.TensorShape;
-            var penalty: [512]f32 = undefined;
-            expert_plan.biasPenalty(lc.cache.expert_to_slot, eff_bias, penalty[0..self.num_experts]);
-            const delta = try api.newData(&penalty, &.{self.num_experts}, .float32);
-            defer api.free(delta);
-            const adjusted = try api.binary(.add, bias, delta);
-            defer api.free(adjusted);
-            break :blk try moe_mod.router(logits, adjusted, opts);
-        } else try moe_mod.router(logits, bias, opts);
+        const routes = try self.routeTokens(lc, logits, bias, eff_bias, opts);
         defer api.free(routes[0]);
         defer api.free(routes[1]);
 
@@ -1299,6 +1258,28 @@ pub const StreamEngine = struct {
         return moe_mod.mixNorm(pairs, routes[1], norm, eps, latent_dim, topk_i);
     }
 
+    // Only shift selection keys at decode widths (`t <= decode_bias_max_rows`); wide prefill chunks stay exact.
+    // The router still weights picks from the original logits.
+    fn routeTokens(self: *StreamEngine, lc: *const LayerCache, logits: Arr, bias: Arr, eff_bias: f32, opts: moe_mod.RouteOpts) ![2]Arr {
+        if (!(eff_bias > 0)) return moe_mod.router(logits, bias, opts);
+        if (!self.bias_logged) {
+            if (self.cache_bias_label) |label| {
+                log.info("[mistral5-stream] expert-bias engaged: {s} (target mean={d:.2})\n", .{ label, self.cache_bias });
+            } else {
+                log.info("[mistral5-stream] expert-bias engaged: bias={d:.2}\n", .{self.cache_bias});
+            }
+            self.bias_logged = true;
+        }
+        if (!std.mem.eql(c_int, api.getShape(bias), &.{self.num_experts}) or api.dtype(bias) != .float32) return error.TensorShape;
+        var penalty: [512]f32 = undefined;
+        expert_plan.biasPenalty(lc.cache.expert_to_slot, eff_bias, penalty[0..self.num_experts]);
+        const delta = try api.newData(&penalty, &.{self.num_experts}, .float32);
+        defer api.free(delta);
+        const adjusted = try api.binary(.add, bias, delta);
+        defer api.free(adjusted);
+        return moe_mod.router(logits, adjusted, opts);
+    }
+
     fn singleWave(self: *const StreamEngine, lc: *const LayerCache, latent: Arr, remapped: Arr, weights: Arr, norm: Arr, eps: f32, clamp_scale: f32, dense_use_nax: bool) !Arr {
         const topk_i = api.getShape(remapped)[1];
         const latent_dim: c_int = @intCast(self.latent_dim);
@@ -1360,28 +1341,19 @@ pub const StreamEngine = struct {
                     const parts = try self.allocator.alloc(Arr, n_chunks);
                     @memset(parts, api.none);
                     defer {
-                        for (parts) |part| api.free(part);
+                        freeAll(parts);
                         self.allocator.free(parts);
                     }
                     for (0..n_chunks) |ci| {
                         const lo = ci * max_chunk;
                         const hi = @min(lo + max_chunk, p);
-                        const len = hi - lo;
                         const sub_x = try api.slice(wave_latent, &.{ @intCast(lo), 0 }, &.{ @intCast(hi), @intCast(self.latent_dim) }, &.{ 1, 1 });
                         defer api.free(sub_x);
-                        const sub_ids = try api.newData(slots[lo..hi].ptr, &.{ @intCast(len), 1 }, .uint32);
-                        defer api.free(sub_ids);
-                        const sub_w = try api.slice(pair_weights, &.{ 0, 0 }, &.{ @intCast(len), 1 }, &.{ 1, 1 });
-                        defer api.free(sub_w);
-                        parts[ci] = try lossless.forwardRaggedPairs(sub_x, sub_ids, sub_w, b.bank, clamp_scale);
+                        parts[ci] = try runRaggedChunk(sub_x, slots[lo..hi], pair_weights, b.bank, clamp_scale);
                     }
                     return api.concat(parts, 0);
                 }
-                const wave_ids = try api.newData(slots.ptr, &.{ @intCast(p), 1 }, .uint32);
-                defer api.free(wave_ids);
-                const wave_w = try api.slice(pair_weights, &.{ 0, 0 }, &.{ @intCast(p), 1 }, &.{ 1, 1 });
-                defer api.free(wave_w);
-                return lossless.forwardRaggedPairs(wave_latent, wave_ids, wave_w, b.bank, clamp_scale);
+                return runRaggedChunk(wave_latent, slots, pair_weights, b.bank, clamp_scale);
             },
         }
     }
@@ -1469,12 +1441,7 @@ pub const StreamEngine = struct {
                         total_bytes += p.sp.len;
                     }
                 }
-                std.mem.sort(expert_io.ReadOp, ops[0..n_ops], {}, struct {
-                    fn lt(_: void, a: expert_io.ReadOp, c: expert_io.ReadOp) bool {
-                        if (a.fd != c.fd) return a.fd < c.fd;
-                        return a.offset < c.offset;
-                    }
-                }.lt);
+                sortReadOps(ops[0..n_ops]);
                 try self.io_pool.readBatch(ops[0..n_ops]);
                 return total_bytes;
             },
@@ -1516,12 +1483,7 @@ pub const StreamEngine = struct {
                         total_bytes += span.total_len;
                     }
                     if (n_ops > 0) {
-                        std.mem.sort(expert_io.ReadOp, ops[0..n_ops], {}, struct {
-                            fn lt(_: void, a: expert_io.ReadOp, c: expert_io.ReadOp) bool {
-                                if (a.fd != c.fd) return a.fd < c.fd;
-                                return a.offset < c.offset;
-                            }
-                        }.lt);
+                        sortReadOps(ops[0..n_ops]);
                         try self.io_pool.readBatch(ops[0..n_ops]);
                     }
 
@@ -1560,6 +1522,20 @@ pub const StreamEngine = struct {
         }
     }
 };
+
+fn runRaggedChunk(x: Arr, slots: []const u32, pair_weights: Arr, bank: lossless.RaggedBank, clamp_scale: f32) !Arr {
+    const len: c_int = @intCast(slots.len);
+    const ids = try api.newData(slots.ptr, &.{ len, 1 }, .uint32);
+    defer api.free(ids);
+    const w = try api.slice(pair_weights, &.{ 0, 0 }, &.{ len, 1 }, &.{ 1, 1 });
+    defer api.free(w);
+    return lossless.forwardRaggedPairs(x, ids, w, bank, clamp_scale);
+}
+
+fn checkExpertPart(p: anytype, expected_fd: std.c.fd_t, start_rel: u64, end_rel: u64) !void {
+    if (p.fd != expected_fd or p.entry.offset < start_rel or p.entry.offset + p.entry.nbytes > end_rel)
+        return error.InvalidExpertOffset;
+}
 
 // Resident G17 prefill quantizes both projections. Group the short wave on the
 // host so it keeps that arithmetic without a sort dispatch or dummy pairs.
@@ -1666,52 +1642,34 @@ fn inspectRaggedScale(
     end_rel: u64,
 ) !RaggedScaleMeta {
     var buf: [192]u8 = undefined;
-    const mode_key = try std.fmt.bufPrint(&buf, "layers.{d}.experts.{d}.w{d}.weight_scale.mode", .{ sublayer, expert, which });
-    const mode_p = src.entries.get(mode_key) orelse return error.MissingWeight;
-    if (mode_p.fd != expected_fd or mode_p.entry.offset < start_rel or mode_p.entry.offset + mode_p.entry.nbytes > end_rel)
-        return error.InvalidExpertOffset;
-
+    const mode_p = src.entries.get(try std.fmt.bufPrint(&buf, "layers.{d}.experts.{d}.w{d}.weight_scale.mode", .{ sublayer, expert, which })) orelse return error.MissingWeight;
+    try checkExpertPart(mode_p, expected_fd, start_rel, end_rel);
     var meta: RaggedScaleMeta = .{ .mode_rel = @intCast(mode_p.entry.offset - start_rel) };
 
-    const raw_key = try std.fmt.bufPrint(&buf, "layers.{d}.experts.{d}.w{d}.weight_scale", .{ sublayer, expert, which });
-    if (src.entries.get(raw_key)) |raw_p| {
-        if (raw_p.fd != expected_fd or raw_p.entry.offset < start_rel or raw_p.entry.offset + raw_p.entry.nbytes > end_rel)
-            return error.InvalidExpertOffset;
+    if (src.entries.get(try std.fmt.bufPrint(&buf, "layers.{d}.experts.{d}.w{d}.weight_scale", .{ sublayer, expert, which }))) |raw_p| {
+        try checkExpertPart(raw_p, expected_fd, start_rel, end_rel);
         meta.mode = 0;
         meta.data_rel = @intCast(raw_p.entry.offset - start_rel);
         meta.data_len = @intCast(raw_p.entry.nbytes);
         return meta;
     }
 
-    const lut_key = try std.fmt.bufPrint(&buf, "layers.{d}.experts.{d}.w{d}.weight_scale.lut", .{ sublayer, expert, which });
-    if (src.entries.get(lut_key)) |lut_p| {
-        if (lut_p.fd != expected_fd or lut_p.entry.offset < start_rel or lut_p.entry.offset + lut_p.entry.nbytes > end_rel)
-            return error.InvalidExpertOffset;
+    if (src.entries.get(try std.fmt.bufPrint(&buf, "layers.{d}.experts.{d}.w{d}.weight_scale.lut", .{ sublayer, expert, which }))) |lut_p| {
+        try checkExpertPart(lut_p, expected_fd, start_rel, end_rel);
         meta.mode = 1;
         meta.aux_rel = @intCast(lut_p.entry.offset - start_rel);
         meta.aux_len = @intCast(lut_p.entry.nbytes);
-    } else {
-        const row_key = try std.fmt.bufPrint(&buf, "layers.{d}.experts.{d}.w{d}.weight_scale.row_base", .{ sublayer, expert, which });
-        if (src.entries.get(row_key)) |row_p| {
-            if (row_p.fd != expected_fd or row_p.entry.offset < start_rel or row_p.entry.offset + row_p.entry.nbytes > end_rel)
-                return error.InvalidExpertOffset;
-            meta.mode = 2;
-            meta.aux_rel = @intCast(row_p.entry.offset - start_rel);
-            meta.aux_len = @intCast(row_p.entry.nbytes);
-        } else return error.MissingWeight;
-    }
+    } else if (src.entries.get(try std.fmt.bufPrint(&buf, "layers.{d}.experts.{d}.w{d}.weight_scale.row_base", .{ sublayer, expert, which }))) |row_p| {
+        try checkExpertPart(row_p, expected_fd, start_rel, end_rel);
+        meta.mode = 2;
+        meta.aux_rel = @intCast(row_p.entry.offset - start_rel);
+        meta.aux_len = @intCast(row_p.entry.nbytes);
+    } else return error.MissingWeight;
 
-    const codes_key = try std.fmt.bufPrint(&buf, "layers.{d}.experts.{d}.w{d}.weight_scale.codes", .{ sublayer, expert, which });
-    const codes_p = src.entries.get(codes_key) orelse return error.MissingWeight;
-    const esc_idx_key = try std.fmt.bufPrint(&buf, "layers.{d}.experts.{d}.w{d}.weight_scale.esc_idx", .{ sublayer, expert, which });
-    const esc_idx_p = src.entries.get(esc_idx_key) orelse return error.MissingWeight;
-    const esc_val_key = try std.fmt.bufPrint(&buf, "layers.{d}.experts.{d}.w{d}.weight_scale.esc_val", .{ sublayer, expert, which });
-    const esc_val_p = src.entries.get(esc_val_key) orelse return error.MissingWeight;
-
-    for ([_]*const @TypeOf(codes_p){ &codes_p, &esc_idx_p, &esc_val_p }) |p| {
-        if (p.fd != expected_fd or p.entry.offset < start_rel or p.entry.offset + p.entry.nbytes > end_rel)
-            return error.InvalidExpertOffset;
-    }
+    const codes_p = src.entries.get(try std.fmt.bufPrint(&buf, "layers.{d}.experts.{d}.w{d}.weight_scale.codes", .{ sublayer, expert, which })) orelse return error.MissingWeight;
+    const esc_idx_p = src.entries.get(try std.fmt.bufPrint(&buf, "layers.{d}.experts.{d}.w{d}.weight_scale.esc_idx", .{ sublayer, expert, which })) orelse return error.MissingWeight;
+    const esc_val_p = src.entries.get(try std.fmt.bufPrint(&buf, "layers.{d}.experts.{d}.w{d}.weight_scale.esc_val", .{ sublayer, expert, which })) orelse return error.MissingWeight;
+    for ([_]*const @TypeOf(codes_p){ &codes_p, &esc_idx_p, &esc_val_p }) |p| try checkExpertPart(p.*, expected_fd, start_rel, end_rel);
     if (esc_idx_p.entry.nbytes != esc_val_p.entry.nbytes * 4) return error.InvalidScale;
     meta.data_rel = @intCast(codes_p.entry.offset - start_rel);
     meta.data_len = @intCast(codes_p.entry.nbytes);
@@ -1719,6 +1677,38 @@ fn inspectRaggedScale(
     meta.esc_val_rel = @intCast(esc_val_p.entry.offset - start_rel);
     meta.esc_count = @intCast(esc_val_p.entry.nbytes);
     return meta;
+}
+
+const empty_scales: lossless.Scales = .{
+    .raw = api.none,
+    .codes = api.none,
+    .scale_mode = api.none,
+    .lut = api.none,
+    .row_base = api.none,
+    .row_off = api.none,
+    .esc_off = api.none,
+    .esc_idx = api.none,
+    .esc_val = api.none,
+};
+
+fn finishLayerCache(
+    cache: GroupCache,
+    slots: u16,
+    num_experts: u16,
+    slab: *api.ExternalSlab,
+    spec_offset: usize,
+    bank: SlotBank,
+    max_h: u32,
+) !LayerCache {
+    return .{
+        .cache = cache,
+        .slots = slots,
+        .spec_offset = spec_offset,
+        .spec_map = try api.wrapExternalSlab(slab, spec_offset, &.{num_experts}, .uint32),
+        .slab = slab,
+        .bank = bank,
+        .max_h = max_h,
+    };
 }
 
 fn initLayerCache(
@@ -1746,16 +1736,7 @@ fn initLayerCache(
             field.* = try api.wrapExternalSlab(slab, strides.offset(slots, col), &.{len}, if (col % 3 == 0) .uint16 else .float16);
         }
         b.meta = try api.wrapExternalSlab(slab, strides.offset(slots, 6), &.{ slots, 3 }, .uint32);
-        const spec_offset = strides.specOffset(slots);
-        return .{
-            .cache = cache,
-            .slots = slots,
-            .spec_offset = spec_offset,
-            .spec_map = try api.wrapExternalSlab(slab, spec_offset, &.{num_experts}, .uint32),
-            .slab = slab,
-            .bank = .{ .pair1 = b },
-            .max_h = max_h,
-        };
+        return finishLayerCache(cache, slots, num_experts, slab, strides.specOffset(slots), .{ .pair1 = b }, max_h);
     }
 
     const s_u: usize = slots;
@@ -1765,20 +1746,19 @@ fn initLayerCache(
     const slot_ws1 = h_u * (l_u / 32);
     const slot_w2 = l_u * (h_u / 2);
     const slot_ws2 = l_u * (h_u / 32);
+    const s_i: c_int = @intCast(slots);
+    var cur: SlabCursor = .{};
 
     if (layout == .dense) {
-        const off_w1: usize = 0;
-        const off_ws1 = alignUp(off_w1 + s_u * slot_w1, slab_align);
-        const off_w2 = alignUp(off_ws1 + s_u * slot_ws1, slab_align);
-        const off_ws2 = alignUp(off_w2 + s_u * slot_w2, slab_align);
-        const spec_offset = alignUp(off_ws2 + s_u * slot_ws2, slab_align);
-        const total = alignUp(spec_offset + @as(usize, num_experts) * 4, page_align);
-
-        const slab = try api.allocExternalSlab(total);
+        const off_w1 = cur.next(s_u * slot_w1);
+        const off_ws1 = cur.next(s_u * slot_ws1);
+        const off_w2 = cur.next(s_u * slot_w2);
+        const off_ws2 = cur.next(s_u * slot_ws2);
+        const spec_offset = cur.pos;
+        const slab = try api.allocExternalSlab(alignUp(spec_offset + @as(usize, num_experts) * 4, page_align));
         errdefer api.freeExternalSlab(slab);
         @memset(slab.bytes(), 0);
 
-        const s_i: c_int = @intCast(slots);
         const h_i: c_int = @intCast(max_h);
         const l_i: c_int = @intCast(latent_dim);
         var b = DenseSlotBank{
@@ -1796,37 +1776,28 @@ fn initLayerCache(
         b.w1_scale = try api.wrapExternalSlab(slab, off_ws1, &.{ s_i, h_i, @divExact(l_i, 32) }, .uint8);
         b.w2 = try api.wrapExternalSlab(slab, off_w2, &.{ s_i, l_i, @divExact(h_i, 2) }, .uint8);
         b.w2_scale = try api.wrapExternalSlab(slab, off_ws2, &.{ s_i, l_i, @divExact(h_i, 32) }, .uint8);
-        return .{
-            .cache = cache,
-            .slots = slots,
-            .spec_offset = spec_offset,
-            .spec_map = try api.wrapExternalSlab(slab, spec_offset, &.{num_experts}, .uint32),
-            .slab = slab,
-            .bank = .{ .dense = b },
-            .max_h = max_h,
-        };
+        return finishLayerCache(cache, slots, num_experts, slab, spec_offset, .{ .dense = b }, max_h);
     }
 
     // Compacted ragged slot bank (Mode 0 decoded scales in slab; fixed per-slot stride).
-    const off_w1: usize = 0;
-    const off_w2 = alignUp(off_w1 + s_u * slot_w1, slab_align);
-    const off_ws1 = alignUp(off_w2 + s_u * slot_w2, slab_align);
-    const off_ws2 = alignUp(off_ws1 + s_u * slot_ws1, slab_align);
-    const off_expert_h = alignUp(off_ws2 + s_u * slot_ws2, slab_align);
-    const off_w1_offs = alignUp(off_expert_h + s_u * 4, slab_align);
-    const off_w2_offs = alignUp(off_w1_offs + s_u * 4, slab_align);
-    const off_ws1_offs = alignUp(off_w2_offs + s_u * 4, slab_align);
-    const off_ws2_offs = alignUp(off_ws1_offs + s_u * 4, slab_align);
-    const off_mode = alignUp(off_ws2_offs + s_u * 4, slab_align);
-    const off_lut = alignUp(off_mode + s_u, slab_align);
-    const off_row_off = alignUp(off_lut + s_u * 4, slab_align);
-    const off_esc_off = alignUp(off_row_off + s_u * 4, slab_align);
-    const off_dummy_u32 = alignUp(off_esc_off + (s_u + 1) * 4, slab_align);
-    const off_dummy_u8 = alignUp(off_dummy_u32 + 4, slab_align);
-    const spec_offset = alignUp(off_dummy_u8 + 16, slab_align);
-    const total = alignUp(spec_offset + @as(usize, num_experts) * 4, page_align);
+    const off_w1 = cur.next(s_u * slot_w1);
+    const off_w2 = cur.next(s_u * slot_w2);
+    const off_ws1 = cur.next(s_u * slot_ws1);
+    const off_ws2 = cur.next(s_u * slot_ws2);
+    const off_expert_h = cur.next(s_u * 4);
+    const off_w1_offs = cur.next(s_u * 4);
+    const off_w2_offs = cur.next(s_u * 4);
+    const off_ws1_offs = cur.next(s_u * 4);
+    const off_ws2_offs = cur.next(s_u * 4);
+    const off_mode = cur.next(s_u);
+    const off_lut = cur.next(s_u * 4);
+    const off_row_off = cur.next(s_u * 4);
+    const off_esc_off = cur.next((s_u + 1) * 4);
+    const off_dummy_u32 = cur.next(4);
+    const off_dummy_u8 = cur.next(16);
+    const spec_offset = cur.pos;
 
-    const slab = try api.allocExternalSlab(total);
+    const slab = try api.allocExternalSlab(alignUp(spec_offset + @as(usize, num_experts) * 4, page_align));
     errdefer api.freeExternalSlab(slab);
     const bytes = slab.bytes();
     @memset(bytes, 0);
@@ -1845,7 +1816,6 @@ fn initLayerCache(
         ws2_offs_host[s] = @intCast(s * slot_ws2);
     }
 
-    const s_i: c_int = @intCast(slots);
     var rb = RaggedSlotBank{
         .max_h = max_h,
         .off_w1 = off_w1,
@@ -1866,8 +1836,8 @@ fn initLayerCache(
             .w2_offs16 = api.none,
             .ws1_offs = api.none,
             .ws2_offs = api.none,
-            .ws1 = .{ .raw = api.none, .codes = api.none, .scale_mode = api.none, .lut = api.none, .row_base = api.none, .row_off = api.none, .esc_off = api.none, .esc_idx = api.none, .esc_val = api.none },
-            .ws2 = .{ .raw = api.none, .codes = api.none, .scale_mode = api.none, .lut = api.none, .row_base = api.none, .row_off = api.none, .esc_off = api.none, .esc_idx = api.none, .esc_val = api.none },
+            .ws1 = empty_scales,
+            .ws2 = empty_scales,
         },
         .initialized = true,
     };
@@ -1893,15 +1863,7 @@ fn initLayerCache(
         pair[0].esc_val = try api.wrapExternalSlab(slab, off_dummy_u8, &.{1}, .uint8);
     }
 
-    return .{
-        .cache = cache,
-        .slots = slots,
-        .spec_offset = spec_offset,
-        .spec_map = try api.wrapExternalSlab(slab, spec_offset, &.{num_experts}, .uint32),
-        .slab = slab,
-        .bank = .{ .ragged = rb },
-        .max_h = max_h,
-    };
+    return finishLayerCache(cache, slots, num_experts, slab, spec_offset, .{ .ragged = rb }, max_h);
 }
 
 // ── Unit & Synthetic End-to-End Parity Tests ──
@@ -1990,45 +1952,37 @@ const SynthShard = struct {
     }
 
     fn write(self: *const SynthShard, io: std.Io, dir: std.Io.Dir, shard_name: []const u8) !void {
+        const a = self.allocator;
         var hdr: std.ArrayList(u8) = .empty;
-        defer hdr.deinit(self.allocator);
+        defer hdr.deinit(a);
         var idx: std.ArrayList(u8) = .empty;
-        defer idx.deinit(self.allocator);
+        defer idx.deinit(a);
 
-        try hdr.append(self.allocator, '{');
-        try idx.appendSlice(self.allocator, "{\"weight_map\":{");
+        try hdr.append(a, '{');
+        try idx.appendSlice(a, "{\"weight_map\":{");
         for (self.entries.items, 0..) |e, i| {
             if (i > 0) {
-                try hdr.append(self.allocator, ',');
-                try idx.append(self.allocator, ',');
+                try hdr.append(a, ',');
+                try idx.append(a, ',');
             }
-            const h_prefix = try std.fmt.allocPrint(self.allocator, "\"{s}\":{{\"dtype\":\"{s}\",\"shape\":[", .{ e.key, e.dtype });
-            defer self.allocator.free(h_prefix);
-            try hdr.appendSlice(self.allocator, h_prefix);
+            try hdr.print(a, "\"{s}\":{{\"dtype\":\"{s}\",\"shape\":[", .{ e.key, e.dtype });
             for (e.shape, 0..) |dim, di| {
-                if (di > 0) try hdr.append(self.allocator, ',');
-                const ds = try std.fmt.allocPrint(self.allocator, "{d}", .{dim});
-                defer self.allocator.free(ds);
-                try hdr.appendSlice(self.allocator, ds);
+                if (di > 0) try hdr.append(a, ',');
+                try hdr.print(a, "{d}", .{dim});
             }
-            const h_suffix = try std.fmt.allocPrint(self.allocator, "],\"data_offsets\":[{d},{d}]}}", .{ e.start, e.end });
-            defer self.allocator.free(h_suffix);
-            try hdr.appendSlice(self.allocator, h_suffix);
-
-            const idx_item = try std.fmt.allocPrint(self.allocator, "\"{s}\":\"{s}\"", .{ e.key, shard_name });
-            defer self.allocator.free(idx_item);
-            try idx.appendSlice(self.allocator, idx_item);
+            try hdr.print(a, "],\"data_offsets\":[{d},{d}]}}", .{ e.start, e.end });
+            try idx.print(a, "\"{s}\":\"{s}\"", .{ e.key, shard_name });
         }
-        try hdr.append(self.allocator, '}');
-        try idx.appendSlice(self.allocator, "}}");
+        try hdr.append(a, '}');
+        try idx.appendSlice(a, "}}");
 
         var file_bytes: std.ArrayList(u8) = .empty;
-        defer file_bytes.deinit(self.allocator);
+        defer file_bytes.deinit(a);
         var hdr_len: [8]u8 = undefined;
         std.mem.writeInt(u64, &hdr_len, hdr.items.len, .little);
-        try file_bytes.appendSlice(self.allocator, &hdr_len);
-        try file_bytes.appendSlice(self.allocator, hdr.items);
-        try file_bytes.appendSlice(self.allocator, self.data.items);
+        try file_bytes.appendSlice(a, &hdr_len);
+        try file_bytes.appendSlice(a, hdr.items);
+        try file_bytes.appendSlice(a, self.data.items);
         try dir.writeFile(io, .{ .sub_path = shard_name, .data = file_bytes.items });
         try dir.writeFile(io, .{ .sub_path = store.index_name, .data = idx.items });
     }
@@ -2098,6 +2052,17 @@ fn maxAbsDiffBf16(a: Arr, b: Arr) !f32 {
     return worst;
 }
 
+const SynthInputs = struct {
+    latent: Arr,
+    logits: Arr,
+    bias: Arr,
+    norm: Arr,
+
+    fn deinit(self: SynthInputs) void {
+        freeAll(&.{ self.latent, self.logits, self.bias, self.norm });
+    }
+};
+
 fn synthInputs(
     allocator: Allocator,
     rng: std.Random,
@@ -2105,7 +2070,7 @@ fn synthInputs(
     latent_dim: usize,
     num_experts: usize,
     forced_top: ?[]const usize,
-) !struct { latent: Arr, logits: Arr, bias: Arr, norm: Arr } {
+) !SynthInputs {
     const lat = try allocator.alloc(u16, t_rows * latent_dim);
     defer allocator.free(lat);
     for (lat) |*v| v.* = bf16FromF32(rng.float(f32) * 1.5 - 0.75);
@@ -2282,10 +2247,7 @@ test "mistral5_stream: dense MXFP4 end-to-end parity vs resident under forced ca
         };
         for (cases, 0..) |tc, ci| {
             const inp = try synthInputs(allocator, rng, tc.t, L, E, tc.forced);
-            defer api.free(inp.latent);
-            defer api.free(inp.logits);
-            defer api.free(inp.bias);
-            defer api.free(inp.norm);
+            defer inp.deinit();
 
             if (cache_slots == top_k and ci == 1) {
                 try engine.pinLayer(0);
@@ -2336,10 +2298,7 @@ test "mistral5_stream: dense MXFP4 end-to-end parity vs resident under forced ca
         }
         if (cache_slots == top_k) {
             const inp = try synthInputs(allocator, rng, 1, L, E, null);
-            defer api.free(inp.latent);
-            defer api.free(inp.logits);
-            defer api.free(inp.bias);
-            defer api.free(inp.norm);
+            defer inp.deinit();
             var scores: [E]f32 = undefined;
             for (&scores, engine.layers[0].cache.expert_to_slot) |*v, slot| v.* = if (slot >= 0) 0 else 0.5;
             const logits = try api.newData(&scores, &.{ 1, E }, .float32);
@@ -2369,6 +2328,52 @@ test "mistral5_stream: dense MXFP4 end-to-end parity vs resident under forced ca
     }
 }
 
+fn addSynthRaggedMatrix(
+    allocator: Allocator,
+    rng: std.Random,
+    shard: *SynthShard,
+    e: usize,
+    which: usize,
+    rows: usize,
+    cols_in: usize,
+    mode: u8,
+) !void {
+    var key_buf: [160]u8 = undefined;
+    const w = try allocator.alloc(u8, rows * (cols_in / 2));
+    defer allocator.free(w);
+    rng.bytes(w);
+    try shard.add(try std.fmt.bufPrint(&key_buf, "layers.0.experts.{d}.w{d}.weight", .{ e, which }), "U8", &.{ rows, cols_in / 2 }, w);
+    try shard.add(try std.fmt.bufPrint(&key_buf, "layers.0.experts.{d}.w{d}.weight_scale.mode", .{ e, which }), "U8", &.{1}, &.{mode});
+
+    const cols = cols_in / 32;
+    const ws_raw = try allocator.alloc(u8, rows * cols);
+    defer allocator.free(ws_raw);
+    for (ws_raw) |*v| v.* = if (rng.int(u8) % 9 == 0) 131 else (125 + (rng.int(u8) % 3));
+    if (mode == 0) {
+        try shard.add(try std.fmt.bufPrint(&key_buf, "layers.0.experts.{d}.w{d}.weight_scale", .{ e, which }), "U8", &.{ rows, cols }, ws_raw);
+    } else if (mode == 1) {
+        const lut = [4]u8{ 125, 126, 127, 0 };
+        const enc = try encodeMode1Scale(allocator, ws_raw, lut);
+        defer allocator.free(enc.codes);
+        defer allocator.free(enc.esc_idx);
+        defer allocator.free(enc.esc_val);
+        try shard.add(try std.fmt.bufPrint(&key_buf, "layers.0.experts.{d}.w{d}.weight_scale.lut", .{ e, which }), "U8", &.{4}, &lut);
+        try shard.add(try std.fmt.bufPrint(&key_buf, "layers.0.experts.{d}.w{d}.weight_scale.codes", .{ e, which }), "U8", &.{enc.codes.len}, enc.codes);
+        try shard.add(try std.fmt.bufPrint(&key_buf, "layers.0.experts.{d}.w{d}.weight_scale.esc_idx", .{ e, which }), "U32", &.{enc.esc_idx.len}, std.mem.sliceAsBytes(enc.esc_idx));
+        try shard.add(try std.fmt.bufPrint(&key_buf, "layers.0.experts.{d}.w{d}.weight_scale.esc_val", .{ e, which }), "U8", &.{enc.esc_val.len}, enc.esc_val);
+    } else {
+        const enc = try encodeMode2Scale(allocator, ws_raw, rows, cols);
+        defer allocator.free(enc.row_base);
+        defer allocator.free(enc.codes);
+        defer allocator.free(enc.esc_idx);
+        defer allocator.free(enc.esc_val);
+        try shard.add(try std.fmt.bufPrint(&key_buf, "layers.0.experts.{d}.w{d}.weight_scale.row_base", .{ e, which }), "U8", &.{rows}, enc.row_base);
+        try shard.add(try std.fmt.bufPrint(&key_buf, "layers.0.experts.{d}.w{d}.weight_scale.codes", .{ e, which }), "U8", &.{ rows, (cols + 3) / 4 }, enc.codes);
+        try shard.add(try std.fmt.bufPrint(&key_buf, "layers.0.experts.{d}.w{d}.weight_scale.esc_idx", .{ e, which }), "U32", &.{enc.esc_idx.len}, std.mem.sliceAsBytes(enc.esc_idx));
+        try shard.add(try std.fmt.bufPrint(&key_buf, "layers.0.experts.{d}.w{d}.weight_scale.esc_val", .{ e, which }), "U8", &.{enc.esc_val.len}, enc.esc_val);
+    }
+}
+
 test "mistral5_stream: compacted ragged MXFP4 parity vs resident (Mode 0/1/2, dead expert, T=1, T=3, T=12, T=20)" {
     try api.requireGpu();
     const was = api.engine.enabled;
@@ -2394,81 +2399,12 @@ test "mistral5_stream: compacted ragged MXFP4 parity vs resident (Mode 0/1/2, de
     defer shard.deinit();
 
     var offsets: [E + 1]u64 = undefined;
-    var key_buf: [160]u8 = undefined;
     for (0..E) |e| {
         offsets[e] = shard.data.items.len;
         const h: usize = heights[e];
         const mode: u8 = if (h == 0) 0 else @intCast(e % 3);
-
-        // W1: [h, L/2], WS1: [h, L/32]
-        const w1 = try allocator.alloc(u8, h * (L / 2));
-        defer allocator.free(w1);
-        rng.bytes(w1);
-        try shard.add(try std.fmt.bufPrint(&key_buf, "layers.0.experts.{d}.w1.weight", .{e}), "U8", &.{ h, L / 2 }, w1);
-        try shard.add(try std.fmt.bufPrint(&key_buf, "layers.0.experts.{d}.w1.weight_scale.mode", .{e}), "U8", &.{1}, &.{mode});
-
-        const ws1_raw = try allocator.alloc(u8, h * (L / 32));
-        defer allocator.free(ws1_raw);
-        for (ws1_raw) |*v| v.* = if (rng.int(u8) % 9 == 0) 131 else (125 + (rng.int(u8) % 3));
-        if (mode == 0) {
-            try shard.add(try std.fmt.bufPrint(&key_buf, "layers.0.experts.{d}.w1.weight_scale", .{e}), "U8", &.{ h, L / 32 }, ws1_raw);
-        } else if (mode == 1) {
-            const lut = [4]u8{ 125, 126, 127, 0 };
-            const enc = try encodeMode1Scale(allocator, ws1_raw, lut);
-            defer allocator.free(enc.codes);
-            defer allocator.free(enc.esc_idx);
-            defer allocator.free(enc.esc_val);
-            try shard.add(try std.fmt.bufPrint(&key_buf, "layers.0.experts.{d}.w1.weight_scale.lut", .{e}), "U8", &.{4}, &lut);
-            try shard.add(try std.fmt.bufPrint(&key_buf, "layers.0.experts.{d}.w1.weight_scale.codes", .{e}), "U8", &.{enc.codes.len}, enc.codes);
-            try shard.add(try std.fmt.bufPrint(&key_buf, "layers.0.experts.{d}.w1.weight_scale.esc_idx", .{e}), "U32", &.{enc.esc_idx.len}, std.mem.sliceAsBytes(enc.esc_idx));
-            try shard.add(try std.fmt.bufPrint(&key_buf, "layers.0.experts.{d}.w1.weight_scale.esc_val", .{e}), "U8", &.{enc.esc_val.len}, enc.esc_val);
-        } else {
-            const cols = L / 32;
-            const enc = try encodeMode2Scale(allocator, ws1_raw, h, cols);
-            defer allocator.free(enc.row_base);
-            defer allocator.free(enc.codes);
-            defer allocator.free(enc.esc_idx);
-            defer allocator.free(enc.esc_val);
-            try shard.add(try std.fmt.bufPrint(&key_buf, "layers.0.experts.{d}.w1.weight_scale.row_base", .{e}), "U8", &.{h}, enc.row_base);
-            try shard.add(try std.fmt.bufPrint(&key_buf, "layers.0.experts.{d}.w1.weight_scale.codes", .{e}), "U8", &.{ h, (cols + 3) / 4 }, enc.codes);
-            try shard.add(try std.fmt.bufPrint(&key_buf, "layers.0.experts.{d}.w1.weight_scale.esc_idx", .{e}), "U32", &.{enc.esc_idx.len}, std.mem.sliceAsBytes(enc.esc_idx));
-            try shard.add(try std.fmt.bufPrint(&key_buf, "layers.0.experts.{d}.w1.weight_scale.esc_val", .{e}), "U8", &.{enc.esc_val.len}, enc.esc_val);
-        }
-
-        // W2: [L, h/2], WS2: [L, h/32]
-        const w2 = try allocator.alloc(u8, L * (h / 2));
-        defer allocator.free(w2);
-        rng.bytes(w2);
-        try shard.add(try std.fmt.bufPrint(&key_buf, "layers.0.experts.{d}.w2.weight", .{e}), "U8", &.{ L, h / 2 }, w2);
-        try shard.add(try std.fmt.bufPrint(&key_buf, "layers.0.experts.{d}.w2.weight_scale.mode", .{e}), "U8", &.{1}, &.{mode});
-
-        const cols2 = h / 32;
-        const ws2_raw = try allocator.alloc(u8, L * cols2);
-        defer allocator.free(ws2_raw);
-        for (ws2_raw) |*v| v.* = if (rng.int(u8) % 9 == 0) 131 else (125 + (rng.int(u8) % 3));
-        if (mode == 0) {
-            try shard.add(try std.fmt.bufPrint(&key_buf, "layers.0.experts.{d}.w2.weight_scale", .{e}), "U8", &.{ L, cols2 }, ws2_raw);
-        } else if (mode == 1) {
-            const lut = [4]u8{ 125, 126, 127, 0 };
-            const enc = try encodeMode1Scale(allocator, ws2_raw, lut);
-            defer allocator.free(enc.codes);
-            defer allocator.free(enc.esc_idx);
-            defer allocator.free(enc.esc_val);
-            try shard.add(try std.fmt.bufPrint(&key_buf, "layers.0.experts.{d}.w2.weight_scale.lut", .{e}), "U8", &.{4}, &lut);
-            try shard.add(try std.fmt.bufPrint(&key_buf, "layers.0.experts.{d}.w2.weight_scale.codes", .{e}), "U8", &.{enc.codes.len}, enc.codes);
-            try shard.add(try std.fmt.bufPrint(&key_buf, "layers.0.experts.{d}.w2.weight_scale.esc_idx", .{e}), "U32", &.{enc.esc_idx.len}, std.mem.sliceAsBytes(enc.esc_idx));
-            try shard.add(try std.fmt.bufPrint(&key_buf, "layers.0.experts.{d}.w2.weight_scale.esc_val", .{e}), "U8", &.{enc.esc_val.len}, enc.esc_val);
-        } else {
-            const enc = try encodeMode2Scale(allocator, ws2_raw, L, cols2);
-            defer allocator.free(enc.row_base);
-            defer allocator.free(enc.codes);
-            defer allocator.free(enc.esc_idx);
-            defer allocator.free(enc.esc_val);
-            try shard.add(try std.fmt.bufPrint(&key_buf, "layers.0.experts.{d}.w2.weight_scale.row_base", .{e}), "U8", &.{L}, enc.row_base);
-            try shard.add(try std.fmt.bufPrint(&key_buf, "layers.0.experts.{d}.w2.weight_scale.codes", .{e}), "U8", &.{ L, (cols2 + 3) / 4 }, enc.codes);
-            try shard.add(try std.fmt.bufPrint(&key_buf, "layers.0.experts.{d}.w2.weight_scale.esc_idx", .{e}), "U32", &.{enc.esc_idx.len}, std.mem.sliceAsBytes(enc.esc_idx));
-            try shard.add(try std.fmt.bufPrint(&key_buf, "layers.0.experts.{d}.w2.weight_scale.esc_val", .{e}), "U8", &.{enc.esc_val.len}, enc.esc_val);
-        }
+        try addSynthRaggedMatrix(allocator, rng, &shard, e, 1, h, L, mode);
+        try addSynthRaggedMatrix(allocator, rng, &shard, e, 2, L, h, mode);
     }
     offsets[E] = shard.data.items.len;
     try shard.add("layers.0.experts.expert_h", "U32", &.{E}, std.mem.sliceAsBytes(&heights));
@@ -2514,10 +2450,7 @@ test "mistral5_stream: compacted ragged MXFP4 parity vs resident (Mode 0/1/2, de
         };
         for (cases, 0..) |tc, ci| {
             const inp = try synthInputs(allocator, rng, tc.t, L, E, tc.forced);
-            defer api.free(inp.latent);
-            defer api.free(inp.logits);
-            defer api.free(inp.bias);
-            defer api.free(inp.norm);
+            defer inp.deinit();
 
             const misses_before = engine.stats().misses;
             engine.beginForward();
@@ -2543,10 +2476,7 @@ test "mistral5_stream: compacted ragged MXFP4 parity vs resident (Mode 0/1/2, de
             var miss: usize = 1;
             while (engine.layers[0].cache.expert_to_slot[miss] >= 0) miss += 1;
             const inp = try synthInputs(allocator, rng, 16, L, E, null);
-            defer api.free(inp.latent);
-            defer api.free(inp.logits);
-            defer api.free(inp.bias);
-            defer api.free(inp.norm);
+            defer inp.deinit();
             const tail = try api.slice(inp.latent, &.{ 13, 0 }, &.{ 16, L }, &.{ 1, 1 });
             defer api.free(tail);
             const bank = engine.layers[0].bank.ragged.bank;

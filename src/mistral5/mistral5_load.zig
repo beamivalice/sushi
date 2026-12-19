@@ -10,43 +10,12 @@ const expectError = @import("../test_expect.zig").expectError;
 const Weights = model_weights.Weights;
 const ResidentSplit = model_weights.ResidentSplit;
 const CheckpointCatalog = @import("../checkpoint_catalog.zig").CheckpointCatalog;
-const ModelWeights = schema.ModelWeights;
 const Allocator = std.mem.Allocator;
-
-pub const Resident = struct {
-    storage: Weights,
-    model: ModelWeights,
-
-    pub fn deinit(self: *Resident) void {
-        self.model.deinit(self.storage.allocator);
-        self.storage.deinit();
-        self.* = undefined;
-    }
-};
 
 fn open(io: std.Io, allocator: Allocator, model_dir: []const u8) !store.Source {
     var dir = try std.Io.Dir.cwd().openDir(io, model_dir, .{});
     defer dir.close(io);
     return store.Source.open(io, allocator, dir);
-}
-
-pub fn loadOpt(io: std.Io, allocator: Allocator, model_dir: []const u8, config: *const Config, load_vision: bool) !Resident {
-    var src = try open(io, allocator, model_dir);
-    defer src.deinit();
-    var plan = try store.Plan.init(&src, config, load_vision);
-    var storage = try plan.load(allocator);
-    errdefer storage.deinit();
-    return .{ .storage = storage, .model = try ModelWeights.init(allocator, config, &storage, src.has_vision and load_vision) };
-}
-
-pub fn load(io: std.Io, allocator: Allocator, model_dir: []const u8, config: *const Config) !Resident {
-    var src = try open(io, allocator, model_dir);
-    defer src.deinit();
-    const with_vision = config.vision != null and src.has_vision;
-    var plan = try store.Plan.init(&src, config, with_vision);
-    var storage = try plan.load(allocator);
-    errdefer storage.deinit();
-    return .{ .storage = storage, .model = try ModelWeights.init(allocator, config, &storage, with_vision) };
 }
 
 /// True when this load streams trunk routed experts from SSD rather than keeping all 512 resident.
@@ -427,11 +396,8 @@ test "mistral5 Plan prices raw and converted lossless trunks with vision and MTP
 
         // Verify compacted ragged checkpoint integrates with CheckpointCatalog, expert_store,
         // expert_plan, catalogResidentSplit, and skip_trunk_experts Plan!
-        var cwd_buf: [std.fs.max_path_bytes]u8 = undefined;
-        const cwd_ptr = std.c.getcwd(&cwd_buf, cwd_buf.len) orelse return error.NoCwd;
-        const cwd = std.mem.span(@as([*:0]const u8, @ptrCast(cwd_ptr)));
-        const dest_path = try std.fmt.allocPrint(aa, "{s}/.zig-cache/tmp/{s}", .{ cwd, dest.sub_path });
-        var dest_cat = try CheckpointCatalog.open(a, io, dest_path);
+        var dest_path_buf: [std.fs.max_path_bytes]u8 = undefined;
+        var dest_cat = try CheckpointCatalog.open(a, io, dest_path_buf[0..try dest.dir.realPath(io, &dest_path_buf)]);
         defer dest_cat.deinit();
 
         var mcfg = ModelConfig{
@@ -500,11 +466,8 @@ test "mistral5 Plan prices raw and converted lossless trunks with vision and MTP
     }
 
     // Verify uncut dense MXFP4 checkpoint catalog detection, billing, and auto-streaming decision!
-    var dense_cwd_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const dense_cwd_ptr = std.c.getcwd(&dense_cwd_buf, dense_cwd_buf.len) orelse return error.NoCwd;
-    const dense_cwd = std.mem.span(@as([*:0]const u8, @ptrCast(dense_cwd_ptr)));
-    const dense_path = try std.fmt.allocPrint(aa, "{s}/.zig-cache/tmp/{s}", .{ dense_cwd, tmp.sub_path });
-    var dense_cat = try CheckpointCatalog.open(a, io, dense_path);
+    var dense_path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    var dense_cat = try CheckpointCatalog.open(a, io, dense_path_buf[0..try tmp.dir.realPath(io, &dense_path_buf)]);
     defer dense_cat.deinit();
     var dense_cfg = ModelConfig{
         .model_type = "mistral5",
