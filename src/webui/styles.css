@@ -961,7 +961,7 @@ dialog.confirm .acts { display: flex; justify-content: flex-end; gap: var(--s2);
 #dashPanel .cached-tiers-badges:empty { display: none; }
 #dashPanel .cached-wrap { max-height: 260px; overflow: auto; border-top: 1px solid var(--border); }
 
-/* 10 Consolidated Reporting Cards Grid (2x5 balanced desktop, 1-col mobile) */
+/* 11 Consolidated Reporting Cards Grid (2-col desktop, 1-col mobile) */
 #dashPanel .dash-charts { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--s3); }
 @media (min-width: 900px) { #dashPanel .dash-charts { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
 #dashPanel .dash-charts > [hidden] { display: none; }

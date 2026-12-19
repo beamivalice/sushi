@@ -2758,6 +2758,55 @@ test "sampleGauges excludes queued waiting requests from requests_running" {
     try std.testing.expectEqual(@as(u64, 0), m.decode_eff_bw_mbps.load());
 }
 
+test "sampleGauges records live eff_bw_mbps into metrics_history and drops to 0 when idle" {
+    const a = std.testing.allocator;
+    var sch = scheduler_mod.submitTestScheduler(a, 4);
+    defer sch.pending.deinit(a);
+    defer sch.prefilling.deinit(a);
+    defer sch.decoding.deinit(a);
+    var m = instr.Metrics.init();
+    var bw: GaugeBwState = .{};
+
+    // Seed baseline while idle: emits 0 MB/s.
+    _ = sampleGauges(.{ .metrics = &m, .scheduler = &sch, .bw = &bw }, false);
+    try std.testing.expectEqual(@as(u64, 0), m.decode_eff_bw_mbps.load());
+
+    // Record active decode steps: 18.1 GB read over 40 ms => 452,500 MB/s (452.5 GB/s).
+    m.recordDecodeStep(18_000_000_000, 100_000_000, 40_000_000);
+    _ = sampleGauges(.{ .metrics = &m, .scheduler = &sch, .bw = &bw }, false);
+    try std.testing.expectEqual(@as(u64, 452_500), m.decode_eff_bw_mbps.load());
+
+    // Verify latest sample in metrics_history.process carries eff_bw_mbps = 452_500.
+    var out: std.Io.Writer.Allocating = .init(a);
+    defer out.deinit();
+    try out.writer.writeAll("{");
+    try metrics_history.process.writeSince(std.testing.io, 0, &out.writer);
+    try out.writer.writeAll("}");
+    const parsed_active = try std.json.parseFromSlice(std.json.Value, a, out.written(), .{});
+    defer parsed_active.deinit();
+    const h_obj = parsed_active.value.object.get("history").?.object;
+    const fields = h_obj.get("fields").?.array.items;
+    const rows = h_obj.get("samples").?.array.items;
+    var bw_idx: ?usize = null;
+    for (fields, 0..) |f, i| {
+        if (std.mem.eql(u8, f.string, "eff_bw_mbps")) bw_idx = i;
+    }
+    try std.testing.expect(bw_idx != null);
+    try std.testing.expectEqual(@as(i64, 452_500), rows[rows.len - 1].array.items[bw_idx.?].integer);
+
+    // Subsequent idle tick with no new steps => 0 MB/s in both gauge and history ring.
+    _ = sampleGauges(.{ .metrics = &m, .scheduler = &sch, .bw = &bw }, false);
+    try std.testing.expectEqual(@as(u64, 0), m.decode_eff_bw_mbps.load());
+    out.clearRetainingCapacity();
+    try out.writer.writeAll("{");
+    try metrics_history.process.writeSince(std.testing.io, 0, &out.writer);
+    try out.writer.writeAll("}");
+    const parsed_idle = try std.json.parseFromSlice(std.json.Value, a, out.written(), .{});
+    defer parsed_idle.deinit();
+    const idle_rows = parsed_idle.value.object.get("history").?.object.get("samples").?.array.items;
+    try std.testing.expectEqual(@as(i64, 0), idle_rows[idle_rows.len - 1].array.items[bw_idx.?].integer);
+}
+
 test "requestHooksReady requires services, startup completion, arch_serve.install, and post-load readiness" {
     var sch = scheduler_mod.Scheduler.initForTest(std.testing.io, std.testing.allocator);
     try std.testing.expect(!requestHooksReady(&sch, false));

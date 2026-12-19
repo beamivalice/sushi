@@ -272,12 +272,12 @@
     <div class="ui-pane-head pk-head">
       <div class="pk-h-left">
         <strong class="pk-title">Charts</strong>
-        <span class="ui-pill" id="dashPickCount" data-ui="status-pill" data-tone="ok">10 / 10 shown</span>
+        <span class="ui-pill" id="dashPickCount" data-ui="status-pill" data-tone="ok">11 / 11 shown</span>
         <span class="pk-sub">Tick reporting cards to show. Drag a card by its strip, or use its arrows, to reorder.</span>
       </div>
       <div class="pk-f">
         <button id="dashPickEssentials" class="btn sm ghost" type="button">Essentials (4)</button>
-        <button id="dashPickAll" class="btn sm ghost" type="button">All 10</button>
+        <button id="dashPickAll" class="btn sm ghost" type="button">All 11</button>
         <button id="dashPickReset" class="btn sm" type="button">Reset</button>
         <button id="dashPickDone" class="btn sm primary" type="button">Done</button>
       </div>
@@ -394,6 +394,10 @@
     <div class="card chart" data-chart="memory" data-domain="hardware" data-inactive="false">
       <div class="chart-head"><h2><span class="tip-u" tabindex="0" data-term="process footprint: MLX active, MLX cache, other" data-tip="Memory sushi held over time, split into what is in use (the model and its working memory), freed memory kept as a reusable cache, and the rest. The top edge is all of it; the dashed line is the machine's memory. Close to the line, long requests may be refused.">Memory (GiB)</span><span class="chart-head-r"><span class="ui-pill" id="dashCardPillMemory" data-ui="status-pill" data-tone="neutral">-</span><span class="legend"><span><i style="background:var(--c2)"></i>in use</span><span><i style="background:var(--c4)"></i>reusable cache</span><span><i style="background:var(--c1)"></i>other</span><span style="color:var(--text-2)"><i class="dash"></i><span id="dashCmCeilL">machine memory</span></span></span></span></h2></div>
       <div class="chart-body"><canvas id="dashCMem" role="img" aria-label="Memory split into in use, reusable cache and other"></canvas></div>
+    </div>
+    <div class="card chart" data-chart="bandwidth" data-domain="hardware" data-inactive="false">
+      <div class="chart-head"><h2><span class="tip-u" tabindex="0" data-term="effective memory bandwidth (eff_bw_mbps, soc_peak_mem_bw_gbps, ssd_read_mbps)" data-tip="Estimated active weights and KV read per generation step over time, in GB/s (not hardware DRAM counters). Gaps are idle time; the dashed line is this Mac's theoretical peak memory bandwidth when known.">Effective memory bandwidth (GB/s)</span><span class="chart-head-r"><span class="ui-pill" id="dashCardPillBandwidth" data-ui="status-pill" data-tone="neutral">Idle</span><span class="legend"><span><i style="background:var(--c3)"></i>effective</span><span id="dashCBwPeakK" style="color:var(--text-2)" hidden><i class="dash"></i><span id="dashCBwPeakL">SoC peak</span></span></span></span></h2></div>
+      <div class="chart-body"><canvas id="dashCBw" role="img" aria-label="Effective memory bandwidth over time"></canvas></div>
     </div>
     <div class="card chart" data-chart="requests" data-domain="throughput" data-inactive="false">
       <div class="chart-head"><h2><span class="tip-u" tabindex="0" data-term="running (decoding + prefilling) / waiting / batched requests" data-tip="Requests the server held, stacked: generating, reading their prompt, and waiting their turn on top, so the top edge is all of them. The line is how many were answered together in one shared pass.">Requests</span><span class="chart-head-r"><span class="ui-pill" id="dashCardPillRequests" data-ui="status-pill" data-tone="neutral">Idle</span><span class="legend"><span><i style="background:var(--c1)"></i>generating</span><span><i style="background:var(--c2)"></i>reading prompt</span><span><i style="background:var(--text-3)"></i>waiting</span><span><i style="background:var(--c4)"></i>answered together</span></span></span></h2></div>
