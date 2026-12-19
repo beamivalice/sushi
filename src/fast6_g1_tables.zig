@@ -376,6 +376,14 @@ const msl_decode =
     \\  uint i3 = ((pm4 & 8u) << 3u) | ((uint(l8) & 192u) >> 2u) | ((q16 >> 12u) & 15u);
     \\  return vec<Q, 4>(row[i0], row[i1], row[i2], row[i3]);
     \\}
+    \\template <typename Q>
+    \\__attribute__((always_inline)) static inline vec<Q, 4> fast6_g1_decode4_tg(const threadgroup Q* row, ushort q16, uchar l8, uint pm4) {
+    \\  uint i0 = ((pm4 & 1u) << 6u) | ((uint(l8) &   3u) << 4u) | ( q16         & 15u);
+    \\  uint i1 = ((pm4 & 2u) << 5u) | ((uint(l8) &  12u) << 2u) | ((q16 >>  4u) & 15u);
+    \\  uint i2 = ((pm4 & 4u) << 4u) | ( uint(l8) &  48u       ) | ((q16 >>  8u) & 15u);
+    \\  uint i3 = ((pm4 & 8u) << 3u) | ((uint(l8) & 192u) >> 2u) | ((q16 >> 12u) & 15u);
+    \\  return vec<Q, 4>(row[i0], row[i1], row[i2], row[i3]);
+    \\}
     \\
     \\struct Fast6G1Block16 {
     \\  uint2 h2;
@@ -403,6 +411,25 @@ const msl_decode =
     \\  q1 = fast6_g1_decode4(row, ushort(h2.x >> 16u),    uchar((l4 >>  8u) & 0xFFu), (mask16 >>  4u) & 15u);
     \\  q2 = fast6_g1_decode4(row, ushort(h2.y & 0xFFFFu), uchar((l4 >> 16u) & 0xFFu), (mask16 >>  8u) & 15u);
     \\  q3 = fast6_g1_decode4(row, ushort(h2.y >> 16u),    uchar((l4 >> 24u) & 0xFFu), (mask16 >> 12u) & 15u);
+    \\}
+    \\template <typename Q>
+    \\__attribute__((always_inline)) static inline void fast6_g1_decode16_tg(
+    \\    Fast6G1Block16 data,
+    \\    const threadgroup Q* book,
+    \\    uint sub16,
+    \\    thread vec<Q, 4>& q0,
+    \\    thread vec<Q, 4>& q1,
+    \\    thread vec<Q, 4>& q2,
+    \\    thread vec<Q, 4>& q3
+    \\) {
+    \\  const uint2 h2 = data.h2;
+    \\  const uint l4 = data.l4, meta_u16 = data.meta;
+    \\  const threadgroup Q* row = book + ((meta_u16 & 15u) << 7u);
+    \\  const uint mask16 = fast6_g1_ebch12_sub16_mask(meta_u16 >> 4u, sub16);
+    \\  q0 = fast6_g1_decode4_tg(row, ushort(h2.x & 0xFFFFu), uchar( l4         & 0xFFu),  mask16         & 15u);
+    \\  q1 = fast6_g1_decode4_tg(row, ushort(h2.x >> 16u),    uchar((l4 >>  8u) & 0xFFu), (mask16 >>  4u) & 15u);
+    \\  q2 = fast6_g1_decode4_tg(row, ushort(h2.y & 0xFFFFu), uchar((l4 >> 16u) & 0xFFu), (mask16 >>  8u) & 15u);
+    \\  q3 = fast6_g1_decode4_tg(row, ushort(h2.y >> 16u),    uchar((l4 >> 24u) & 0xFFu), (mask16 >> 12u) & 15u);
     \\}
     \\__attribute__((always_inline)) static inline void fast6_g1_decode16(
     \\    const device uint* blk,
@@ -468,7 +495,7 @@ const msl_gemv_mask = "constant ushort g1_high[128] = {" ++ maskTable(true) ++ "
 
 // All signed book entries are exact in half. GEMV can reuse them across rows with FP32 dots.
 pub const MSL_GEMV_HEADER: [:0]const u8 = msl_gemv_mask ++ "\n" ++ msl_decode ++ "\n" ++
-    \\constant half FAST6_G1_BOOK_F16[2048] = {
+    \\alignas(16) constant half FAST6_G1_BOOK_F16[2048] = {
 ++ "\n" ++ msl_book_values ++ "\n" ++
     \\};
     \\template <bool Wide> static inline auto fast6_g1_gemv_book() {

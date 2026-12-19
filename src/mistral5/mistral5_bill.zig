@@ -323,8 +323,7 @@ fn prefillScratchBytesFor(c: *const Config, chunk: u64, multi_wave: bool) u64 {
     const routes = if (isPair1(c)) pair1Scratch(chunk, c.moe.top_k, h, l) else chunk *| c.moe.top_k *| routed;
     const moe_peak = routes +| chunk *| (accumulator +|
         @as(u64, c.moe.num_shared_experts) *| c.moe.expert_hidden_dim *| 4);
-    const dense_peak = chunk *| c.hidden_dim *| 6 +|
-        if (!@import("sushi_device").current().has(.matrix_g17) and chunk >= 512) @as(u64, 192 << 20) else 0;
+    const dense_peak = chunk *| c.hidden_dim *| 6;
     const dsa_peak = chunk *| (@as(u64, c.n_heads) *| c.head_dim *| 6 +| (@as(u64, c.dsa.topk) +| chunk) *| 4);
     const block_peak = @max(@max(gdp_peak, moe_peak), @max(dense_peak, dsa_peak));
     const raw = streams +| emb +| block_peak;
@@ -759,6 +758,14 @@ test "mistral5 prefillChunkCap unlocks 2048 on 32 GB @ 100K while stepping down 
     // Verify prefillChunkCap leaves >= 512 MiB safety floor after KV + scratch on 32 GB @ 100K.
     const cap_32 = prefillChunkCap(&mc, active + 2160 * mb, active, kv_100k_mtp, 0).?;
     try t.expect(kv_100k_mtp + cap_32 + 512 * mb <= 2160 * mb);
+    // Warm admission must also respect prefillChunkCap so 32 GB `--no-mtp` (~3150 MiB headroom)
+    // never attempts an 8192-row warm chunk that overshoots wired memory.
+    mc.stream_mtp_head = false;
+    const warm_nomtp_32 = bills_mlx.warmChunkAdmitted(&mc, 8, 8192, 3150 * mb);
+    try t.expect(warm_nomtp_32 >= 2048 and warm_nomtp_32 <= 4096);
+    mc.stream_mtp_head = true;
+    try t.expectEqual(@as(u32, 2048), bills_mlx.warmChunkAdmitted(&mc, 8, 8192, 2160 * mb));
+    try t.expectEqual(@as(u32, 8192), bills_mlx.warmChunkAdmitted(&mc, 8, 8192, 40960 * mb));
 }
 
 test "mistral5 PAIR1 split finish holds two scattered planes and the mixed output" {

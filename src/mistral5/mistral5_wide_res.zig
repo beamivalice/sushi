@@ -106,7 +106,7 @@ pub const read_source =
     \\const uint sg = simdgroup_index_in_threadgroup;
     \\const size_t row = size_t(threadgroup_position_in_grid.x);
     \\const size_t d = size_t(D);
-    \\threadgroup float2 partial[16];
+    \\threadgroup float2 partial[32];
     \\float2 g0 = float2(0.f), g1 = float2(0.f), g2 = float2(0.f);
     \\if (lane == 0u) {
     \\  g0.x = 1.f / (1.f + metal::precise::exp(-logits[0]));
@@ -123,10 +123,10 @@ pub const read_source =
     \\  metal::simd_broadcast(g1, ushort(0)),
     \\  metal::simd_broadcast(g2, ushort(0)),
     \\};
-    \\const uint threads = D>4096 ? 512 : 256;
+    \\const uint threads = ((D & 3) == 0) ? (D <= 1024 ? 256u : (D <= 2048 ? 512u : 768u)) : (D > 4096 ? 512u : 256u);
     \\constexpr bool quant = sizeof(*out) == 1;
     \\float4 rot[4] = {};
-    \\threadgroup float maxima[16];
+    \\threadgroup float maxima[32];
     \\if (quant && row >= uint(streams_shape[0])) {
     \\  device char* bytes = (device char*)out;
     \\  for (uint i=tid; i<d/4; i+=threads) ((device char4*)bytes)[row*(d/4)+i] = char4(0);
@@ -141,14 +141,56 @@ pub const read_source =
     \\  const device float4* s4 = reinterpret_cast<const device float4*>(streams);
     \\  const uint d4_u = uint(d4);
     \\  const uint row_base4 = uint(3 * row) * d4_u;
+    \\  if (d4_u <= threads) {
+    \\    bfloat4 mx0 = bfloat4(bfloat16_t(0.f)), my0 = bfloat4(bfloat16_t(0.f)), w0 = bfloat4(bfloat16_t(0.f)), w1 = bfloat4(bfloat16_t(0.f));
+    \\    if (tid < d4_u) {
+    \\      w0 = reinterpret_cast<const device bfloat4*>(weight)[tid];
+    \\      if (DUAL) w1 = reinterpret_cast<const device bfloat4*>(weight2)[tid];
+    \\      const uint col = row_base4 + tid;
+    \\      const float4 v0 = s4[col];
+    \\      const float4 v1 = s4[col + d4_u];
+    \\      const float4 v2 = s4[col + 2u * d4_u];
+    \\      float4 mx = fma(float4(g[0].x), v0, float4(0.f));
+    \\      mx = fma(float4(g[1].x), v1, mx);
+    \\      mx = fma(float4(g[2].x), v2, mx);
+    \\      mx0 = bfloat4(mx);
+    \\      float4 fx = float4(mx0);
+    \\      ss.x = dot(fx, fx);
+    \\      if (DUAL) {
+    \\        float4 my = fma(float4(g[0].y), v0, float4(0.f));
+    \\        my = fma(float4(g[1].y), v1, my);
+    \\        my = fma(float4(g[2].y), v2, my);
+    \\        my0 = bfloat4(my);
+    \\        float4 fy = float4(my0);
+    \\        ss.y = dot(fy, fy);
+    \\      }
+    \\    }
+    \\    ss = simd_sum(ss);
+    \\    if (!lane) partial[sg] = ss;
+    \\    threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\    ss = simd_sum(lane < threads/32 ? partial[lane] : float2(0.f));
+    \\    float2 inv = metal::precise::rsqrt(ss/float(D)+float2(as_type<float>(EPS),as_type<float>(EPS2)));
+    \\    if (tid < d4_u) {
+    \\      device bfloat4* out4 = reinterpret_cast<device bfloat4*>(out);
+    \\      const uint out_row = uint(row) * d4_u;
+    \\      bfloat4 x = bfloat4(float4(mx0)*inv.x*float4(w0));
+    \\      if (quant) rot[0] = rotate_f32(x, tid*4, lane);
+    \\      else out4[out_row + tid] = ROTATE0 ? rotate_bf16(x, tid*4, lane) : x;
+    \\      if (DUAL) {
+    \\        const uint out_row2 = uint(row + size_t(streams_shape[0])) * d4_u;
+    \\        bfloat4 y = bfloat4(float4(my0)*inv.y*float4(w1));
+    \\        out4[out_row2 + tid] = ROTATE1 ? rotate_bf16(y, tid*4, lane) : y;
+    \\      }
+    \\    }
+    \\    if (quant) store_a8(rot, (device char*)out, row, threads_per_grid.x/threads, D, tid, threads, maxima);
+    \\    return;
+    \\  }
     \\  #pragma clang loop unroll(full)
     \\  for (uint j=0; j<4; ++j) {
     \\    uint i = tid + j*threads;
     \\    if (i >= d4_u) continue;
-    \\    if (DUAL || ROTATE0) {
-    \\      wx[j] = reinterpret_cast<const device bfloat4*>(weight)[i];
-    \\      if (DUAL) wy[j] = reinterpret_cast<const device bfloat4*>(weight2)[i];
-    \\    }
+    \\    wx[j] = reinterpret_cast<const device bfloat4*>(weight)[i];
+    \\    if (DUAL) wy[j] = reinterpret_cast<const device bfloat4*>(weight2)[i];
     \\    const uint col = row_base4 + i;
     \\    const float4 v0 = s4[col];
     \\    const float4 v1 = s4[col + d4_u];
@@ -196,7 +238,7 @@ pub const read_source =
     \\  for (uint j=0; j<4; ++j) {
     \\    uint i = tid + j*threads;
     \\    if (i >= d4_u) continue;
-    \\    float4 w = float4((DUAL || ROTATE0) ? wx[j] : reinterpret_cast<const device bfloat4*>(weight)[i]);
+    \\    float4 w = float4(wx[j]);
     \\    bfloat4 x = bfloat4(float4(mixed_x[j])*inv.x*w);
     \\    if (quant) rot[j] = rotate_f32(x, i*4, lane);
     \\    else out4[out_row + i] = ROTATE0 ? rotate_bf16(x, i*4, lane) : x;
@@ -237,17 +279,26 @@ pub const specs = [_]custom.KernelSpec{
 
 fn shape(x: Arr) ![2]c_int {
     const sh = api.getShape(x);
-    if (sh.len != 2 or sh[0] <= 0 or sh[1] <= 0 or sh[1] > 3 * max_dim or sh[0] > std.math.maxInt(c_int) / 256 or api.dtype(x) != .float32 or @rem(sh[1], 3) != 0 or api.size(x) > std.math.maxInt(c_int)) return error.TensorShape;
+    if (sh.len != 2 or sh[0] <= 0 or sh[1] <= 0 or sh[1] > 3 * max_dim or sh[0] > std.math.maxInt(c_int) / 768 or api.dtype(x) != .float32 or @rem(sh[1], 3) != 0 or api.size(x) > std.math.maxInt(c_int)) return error.TensorShape;
     return .{ sh[0], @divExact(sh[1], 3) };
 }
 
 fn writeConfig(rows: c_int, d: c_int) api.KernelConfig {
     const n = rows * (if (@rem(d, 4) == 0) @divExact(d, 4) else d);
-    return .{ .grid = .{ n, 1, 1 }, .group = .{ @min(256, n), 1, 1 } };
+    const max_tg: c_int = if (rows <= 2) 32 else if (rows <= 8) 64 else 256;
+    return .{ .grid = .{ n, 1, 1 }, .group = .{ @min(max_tg, n), 1, 1 } };
+}
+
+fn readThreads(d: c_int) c_int {
+    if (@rem(d, 4) != 0) return if (d > 4096) 512 else 256;
+    const d4 = @divExact(d, 4);
+    if (d4 <= 256) return 256;
+    if (d4 <= 512) return 512;
+    return 768;
 }
 
 fn readConfig(rows: c_int, d: c_int) api.KernelConfig {
-    const threads: c_int = if (d > 4096) 512 else 256;
+    const threads = readThreads(d);
     return .{ .grid = .{ rows * threads, 1, 1 }, .group = .{ threads, 1, 1 } };
 }
 
@@ -337,12 +388,18 @@ test "wide retention protects positive logits and writes independently per strea
 
 test "mistral5 wide residual launch and CPU oracle across vector and scalar widths" {
     const zero: [3]f32 = @splat(0);
-    for ([_][3]c_int{ .{ 3072, 768, 256 }, .{ 5632, 1408, 512 }, .{ 7, 7, 256 }, .{ 8192, 2048, 512 } }) |case| {
+    for ([_][3]c_int{ .{ 3072, 768, 768 }, .{ 5632, 1408, 768 }, .{ 7, 7, 256 }, .{ 8192, 2048, 768 } }) |case| {
         const d, const writes, const threads = case;
+        const wc1 = writeConfig(1, d);
         const wc = writeConfig(2, d);
+        const wc4 = writeConfig(4, d);
         const rc = readConfig(2, d);
+        try std.testing.expectEqual(writes, wc1.grid[0]);
+        try std.testing.expectEqual(@min(32, writes), wc1.group[0]);
         try std.testing.expectEqual(2 * writes, wc.grid[0]);
-        try std.testing.expectEqual(@min(256, 2 * writes), wc.group[0]);
+        try std.testing.expectEqual(@min(32, 2 * writes), wc.group[0]);
+        try std.testing.expectEqual(4 * writes, wc4.grid[0]);
+        try std.testing.expectEqual(@min(64, 4 * writes), wc4.group[0]);
         try std.testing.expectEqual(2 * threads, rc.grid[0]);
         try std.testing.expectEqual(threads, rc.group[0]);
 

@@ -1382,9 +1382,15 @@ pub fn warmChunkPeakBytes(config: *const model_mod.ModelConfig, kv_bits: u64, ch
 }
 
 /// The widest rung up to `top` whose served warm fits `headroom` (`warmChunkPeakBytes`); 0 when none does.
+/// Archs defining `prefill_chunk_cap` apply the same safety cap during warm admission so tight-RAM
+/// `--no-mtp` loads cannot pick an oversized warm chunk that overshoots the wired memory limit.
 pub fn warmChunkAdmitted(config: *const model_mod.ModelConfig, kv_bits: u64, top: u64, headroom: u64) u32 {
+    const budget: u64 = if (bills_policy.billingOf(config).prefill_chunk_cap) |cap|
+        cap(config, headroom, 0, 0, 0) orelse headroom
+    else
+        headroom;
     for (bills_policy.PREFILL_CHUNK_LADDER) |w| {
-        if (w <= top and warmChunkPeakBytes(config, kv_bits, w) <= headroom) return w;
+        if (w <= top and warmChunkPeakBytes(config, kv_bits, w) <= budget) return w;
     }
     return 0;
 }
