@@ -65,6 +65,17 @@ pub const Plan = struct {
             windows.appendAssumeCapacity(.{ .id = id, .tokens = length, .token_offset = total });
             total = try std.math.add(usize, total, length);
         }
+        const meta = try readMeta(a, io, dir);
+        if (meta.committed_windows) |cw| {
+            if (cw == 0 or cw > windows.items.len) return error.InvalidWindow;
+            for (windows.items[cw..]) |w| a.free(w.id);
+            windows.shrinkRetainingCapacity(cw);
+            total = 0;
+            for (windows.items) |w| total = try std.math.add(usize, total, w.tokens);
+        }
+        if (meta.committed_tokens) |ct| {
+            if (ct == 0 or total != ct) return error.InvalidWindow;
+        }
         if (total == 0) return error.InvalidWindow;
         const tokens = try dir.openFile(io, "calib/tokens.bin", .{});
         errdefer tokens.close(io);
@@ -73,7 +84,7 @@ pub const Plan = struct {
         const nbytes = try std.math.mul(usize, total, 4);
         if ((try tokens.stat(io)).size < nbytes) return error.FileTooShort;
         const size = (try head.stat(io)).size;
-        const layout = try layoutDim(a, io, dir);
+        const layout = meta.hidden_dim;
         if (layout != null and expected_hidden_dim != null and layout != expected_hidden_dim) return error.TuneHiddenDimMismatch;
         const hidden = layout orelse expected_hidden_dim orelse blk: {
             if (size % (total * 2) != 0) return error.InvalidLayout;
@@ -96,8 +107,23 @@ pub const Plan = struct {
         return .{ .allocator = a, .io = io, .tokens_file = tokens, .head = head, .windows = try windows.toOwnedSlice(a), .plan_dir = path, .hidden_dim = hidden, .digest = sha.finalResult() };
     }
 
-    fn layoutDim(a: std.mem.Allocator, io: std.Io, dir: std.Io.Dir) !?usize {
-        const Layout = struct { hidden: ?usize = null, hidden_dim: ?usize = null, hidden_size: ?usize = null, dim: ?usize = null, shape: ?struct { dim: ?usize = null } = null };
+    const CaptureMeta = struct {
+        hidden_dim: ?usize = null,
+        committed_windows: ?usize = null,
+        committed_tokens: ?usize = null,
+    };
+
+    fn readMeta(a: std.mem.Allocator, io: std.Io, dir: std.Io.Dir) !CaptureMeta {
+        const Layout = struct {
+            hidden: ?usize = null,
+            hidden_dim: ?usize = null,
+            hidden_size: ?usize = null,
+            dim: ?usize = null,
+            shape: ?struct { dim: ?usize = null } = null,
+            windows: ?usize = null,
+            tokens: ?usize = null,
+        };
+        var out: CaptureMeta = .{};
         for ([_][]const u8{ "calib/layout.json", "layout.json", "calib/calib_meta.json" }) |name| {
             const raw = dir.readFileAlloc(io, name, a, .limited(16 << 20)) catch |err| switch (err) {
                 error.FileNotFound => continue,
@@ -107,10 +133,16 @@ pub const Plan = struct {
             const parsed = try std.json.parseFromSlice(Layout, a, raw, .{ .ignore_unknown_fields = true });
             defer parsed.deinit();
             const l = parsed.value;
-            if (l.hidden orelse l.hidden_dim orelse l.hidden_size orelse l.dim) |d| return d;
-            if (l.shape) |shape| if (shape.dim) |d| return d;
+            const dim = l.hidden orelse l.hidden_dim orelse l.hidden_size orelse l.dim orelse if (l.shape) |shape| shape.dim else null;
+            if (dim) |d| {
+                if (out.hidden_dim == null) out.hidden_dim = d;
+            }
+            if (std.mem.eql(u8, name, "calib/calib_meta.json")) {
+                out.committed_windows = l.windows;
+                out.committed_tokens = l.tokens;
+            }
         }
-        return null;
+        return out;
     }
 
     pub fn deinit(self: *Plan) void {
@@ -438,4 +470,34 @@ test "tune_host: Flash 422B plan dim=5120 and loadBatchInto buffer reuse" {
     try t.expectEqual(top_ptr, top_buf.ptr);
     try t.expectEqualSlices(u32, &.{ 201, 202 }, v1.tokens);
     try t.expectEqual(head_rows[2 * dim + 5], v1.teacher_top_bf16[5]);
+}
+
+test "tune_host: Plan enforces calib_meta.json committed windows and tokens boundary" {
+    const t = std.testing;
+    const a = t.allocator;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    defer a.free(path);
+    try tmp.dir.createDir(t.io, "calib", .default_dir);
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "calib/windows.jsonl", .data =
+        \\{"prompt_index":0,"tokens":2,"offset":0}
+        \\{"prompt_index":1,"tokens":1,"offset":2}
+        \\{"prompt_index":2,"tokens":2,"offset":3}
+    });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "calib/tokens.bin", .data = std.mem.sliceAsBytes(&[_]u32{ 10, 11, 20, 30, 31 }) });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "calib/head-in.bf16", .data = std.mem.sliceAsBytes(&[_]u16{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10 }) });
+    // Committed prefix is 2 windows / 3 tokens; trailing uncommitted 3rd window must be ignored.
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "calib/calib_meta.json", .data = "{\"shape\":{\"dim\":2},\"windows\":2,\"tokens\":3}" });
+    var plan = try Plan.open(a, t.io, path);
+    defer plan.deinit();
+    try t.expectEqual(@as(usize, 2), plan.windows.len);
+    try t.expectEqual(@as(usize, 2), plan.windows[0].tokens);
+    try t.expectEqual(@as(usize, 1), plan.windows[1].tokens);
+    // Inconsistent committed token count must be rejected.
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "calib/calib_meta.json", .data = "{\"shape\":{\"dim\":2},\"windows\":2,\"tokens\":4}" });
+    try expectError(error.InvalidWindow, Plan.open(a, t.io, path));
+    // Committed window count exceeding windows.jsonl must be rejected.
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "calib/calib_meta.json", .data = "{\"shape\":{\"dim\":2},\"windows\":4,\"tokens\":5}" });
+    try expectError(error.InvalidWindow, Plan.open(a, t.io, path));
 }

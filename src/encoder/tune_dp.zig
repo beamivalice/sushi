@@ -178,6 +178,12 @@ pub const DpGroup = struct {
         }
     }
 
+    pub fn initFromListener(a: std.mem.Allocator, world: u32, listener: Fd, timeout_s: f64) !DpGroup {
+        if (world < 1 or !(timeout_s > 0 and timeout_s <= 9e12)) return error.InvalidDpArgs;
+        if (world == 1) return .{ .allocator = a, .world = 1, .rank = 0 };
+        return acceptGroup(a, world, listener, timeout_s);
+    }
+
     fn acceptGroup(a: std.mem.Allocator, world: u32, listener: Fd, seconds: f64) !DpGroup {
         var group = DpGroup{ .allocator = a, .world = world, .rank = 0, .peers = try a.alloc(Fd, world - 1) };
         @memset(group.peers, -1);
@@ -450,7 +456,7 @@ fn loopback(comptime world: u32) !void {
             thread.* = try std.Thread.spawn(.{}, TestRank.run, .{worker});
             started += 1;
         }
-        var group = try DpGroup.acceptGroup(t.allocator, world, server.socket.handle, 5);
+        var group = try DpGroup.initFromListener(t.allocator, world, server.socket.handle, 5);
         defer group.deinit();
         try TestRank.exercise(&group);
     }

@@ -388,6 +388,23 @@ pub fn backfillTokens(a: Allocator, io: Io, model_dir: []const u8, prompts_path:
 
 fn writeTokens(a: Allocator, io: Io, dir: Io.Dir, inputs: []const []const u32) !void {
     const Window = struct { prompt_index: usize, tokens: usize, offset: usize };
+    const Committed = struct { windows: ?usize = null, tokens: ?usize = null };
+    var committed_windows: ?usize = null;
+    var committed_tokens: ?usize = null;
+    if (dir.readFileAlloc(io, "calib_meta.json", a, .limited(16 << 20))) |meta_raw| {
+        defer a.free(meta_raw);
+        const parsed_meta = try std.json.parseFromSlice(Committed, a, meta_raw, .{ .ignore_unknown_fields = true });
+        defer parsed_meta.deinit();
+        committed_windows = parsed_meta.value.windows;
+        committed_tokens = parsed_meta.value.tokens;
+    } else |err| switch (err) {
+        error.FileNotFound => {},
+        else => return err,
+    }
+    const target_windows = if (committed_windows) |cw| blk: {
+        if (cw == 0 or cw > inputs.len) return error.CaptureMismatch;
+        break :blk cw;
+    } else inputs.len;
     const raw = try dir.readFileAlloc(io, "windows.jsonl", a, .limited(256 << 20));
     defer a.free(raw);
     var lines = std.mem.tokenizeScalar(u8, raw, '\n');
@@ -396,7 +413,7 @@ fn writeTokens(a: Allocator, io: Io, dir: Io.Dir, inputs: []const []const u32) !
     var buf: [16384]u8 = undefined;
     var writer = staged.file.writer(io, &buf);
     var offset: usize = 0;
-    for (inputs, 0..) |ids, i| {
+    for (inputs[0..target_windows], 0..) |ids, i| {
         const line = lines.next() orelse return error.CaptureMismatch;
         const parsed = try std.json.parseFromSlice(Window, a, line, .{});
         defer parsed.deinit();
@@ -405,7 +422,10 @@ fn writeTokens(a: Allocator, io: Io, dir: Io.Dir, inputs: []const []const u32) !
         for (ids) |id| try writer.interface.writeInt(u32, id, .little);
         offset += ids.len;
     }
-    if (lines.next() != null) return error.CaptureMismatch;
+    if (committed_windows == null and lines.next() != null) return error.CaptureMismatch;
+    if (committed_tokens) |ct| {
+        if (ct == 0 or offset != ct) return error.CaptureMismatch;
+    }
     try writer.interface.flush();
     try staged.file.sync(io);
     try staged.replace(io);
@@ -650,6 +670,21 @@ fn testTokenBackfill() !void {
     const bytes = try tmp.dir.readFileAlloc(io, "tokens.bin", a, .limited(64));
     defer a.free(bytes);
     try std.testing.expectEqualSlices(u8, &.{ 2, 0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0 }, bytes);
+
+    // When calib_meta.json specifies committed (windows, tokens), backfillTokens consumes strictly that prefix
+    // and rejects inconsistent committed token/window counts.
+    try tmp.dir.writeFile(io, .{ .sub_path = "windows.jsonl", .data =
+        \\{"prompt_index":0,"tokens":2,"offset":0}
+        \\{"prompt_index":1,"tokens":1,"offset":2}
+    });
+    try tmp.dir.writeFile(io, .{ .sub_path = "calib_meta.json", .data = "{\"windows\":1,\"tokens\":2}" });
+    try backfillTokens(a, io, model, prompts, tmp.dir);
+    const prefix_bytes = try tmp.dir.readFileAlloc(io, "tokens.bin", a, .limited(64));
+    defer a.free(prefix_bytes);
+    try std.testing.expectEqualSlices(u8, &.{ 2, 0, 0, 0, 1, 0, 0, 0 }, prefix_bytes);
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "calib_meta.json", .data = "{\"windows\":1,\"tokens\":3}" });
+    try expectError(error.CaptureMismatch, backfillTokens(a, io, model, prompts, tmp.dir));
 }
 
 pub fn testFlashCapture() !void {

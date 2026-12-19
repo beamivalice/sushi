@@ -39,6 +39,8 @@ pub const Progress = struct {
     best: f64 = 0,
     scored: ?f64 = null,
     accepted: bool = false,
+    best_gen: u32 = 0,
+    scored_gen: u32 = 0,
 
     pub fn flush(p: Progress, io: std.Io, path: []const u8, b: *pack.ShardBuilder, run_hash: ?[]const u8) !void {
         const dir = try std.Io.Dir.cwd().openDir(io, std.fs.path.dirname(path) orelse ".", .{});
@@ -233,13 +235,19 @@ pub const Optimizer = struct {
         return null;
     }
 
-    fn applyStepGpu(
-        self: *Optimizer,
-        params: []types.ParamBuf,
+    const GpuBindings = struct {
+        ops: *tune_ops.Ops,
+        p: tune_ops.Bound,
+        g: tune_ops.Bound,
+        m: tune_ops.Bound,
+        v: tune_ops.Bound,
+    };
+
+    fn resolveGpuBindings(
+        self: *const Optimizer,
+        params: []const types.ParamBuf,
         grads: []const types.ParamBuf,
-        cfg: *const types.TuneConfig,
-        lr_mult: f32,
-    ) !?StepOutcome {
+    ) ?GpuBindings {
         const ops = self.ops orelse return null;
         if (ops.ctx == null) return null;
         const m_slab = &(self.m_slab orelse return null);
@@ -249,6 +257,17 @@ pub const Optimizer = struct {
         const p_b = self.resolveContiguousSlab(params, m_slab.offsets) orelse return null;
         const g_b = self.resolveContiguousSlab(grads, m_slab.offsets) orelse return null;
         if (!ops.ensureAdamwPipelines()) return null;
+        return .{ .ops = ops, .p = p_b, .g = g_b, .m = m_b, .v = v_b };
+    }
+
+    fn applyStepGpu(
+        self: *Optimizer,
+        params: []types.ParamBuf,
+        grads: []const types.ParamBuf,
+        cfg: *const types.TuneConfig,
+        lr_mult: f32,
+    ) !?StepOutcome {
+        const b = self.resolveGpuBindings(params, grads) orelse return null;
 
         for (self.descs, self.desc_spec_idx) |*d, si| {
             d.lr = cfg.lrForGroup(self.specs[si].group) * lr_mult;
@@ -263,7 +282,7 @@ pub const Optimizer = struct {
             .weight_decay = self.weight_decay,
         };
         var committed = false;
-        ops.adamwStepBound(p_b, g_b, m_b, v_b, self.descs, self.total_blocks, self.unit_bad, hyper, &committed) catch |err| {
+        b.ops.adamwStepBound(b.p, b.g, b.m, b.v, self.descs, self.total_blocks, self.unit_bad, hyper, &committed) catch |err| {
             // Never fall back to CPU after a Metal CB has been committed (would risk double-updating state).
             if (committed) return err;
             return null;
@@ -282,8 +301,8 @@ pub const Optimizer = struct {
         return result;
     }
 
-    pub fn isGpuReady(self: *const Optimizer) bool {
-        return self.ops != null and self.ops.?.ctx != null and self.m_slab != null and self.v_slab != null;
+    pub fn isGpuReady(self: *const Optimizer, params: []const types.ParamBuf, grads: []const types.ParamBuf) bool {
+        return self.resolveGpuBindings(params, grads) != null;
     }
 
     pub fn disableGpu(self: *Optimizer) void {
@@ -444,11 +463,11 @@ pub const Optimizer = struct {
     }
 
     pub fn saveState(self: *const Optimizer, io: std.Io, path: []const u8, params: []const types.ParamBuf, epoch: u32, step: u32, best_kl: f64) !void {
-        return self.saveCheckpoint(io, path, params, .{ .epoch = epoch, .step = step, .updates = step, .best = best_kl, .target = 1 });
+        return self.saveCheckpoint(io, path, params, .{ .epoch = epoch, .step = step, .updates = step, .best = best_kl, .target = 1 }, null);
     }
 
     /// Zero-copy streaming safetensors checkpoint writer (avoids duplicating 4-5.5 GiB of p/m/v in RAM).
-    pub fn saveCheckpoint(self: *const Optimizer, io: std.Io, path: []const u8, params: []const types.ParamBuf, persisted: Progress) !void {
+    pub fn saveCheckpoint(self: *const Optimizer, io: std.Io, path: []const u8, params: []const types.ParamBuf, persisted: Progress, run_hash: ?[]const u8) !void {
         const a = self.allocator;
         if (params.len != self.specs.len) return error.InvalidState;
         var head: std.ArrayList(u8) = .empty;
@@ -463,9 +482,11 @@ pub const Optimizer = struct {
             .{ "epoch", try std.fmt.bufPrint(&e_buf, "{d}", .{persisted.epoch}) },
             .{ "step", try std.fmt.bufPrint(&s_buf, "{d}", .{persisted.step}) },
             .{ "best_kl", try std.fmt.bufPrint(&k_buf, "{e}", .{persisted.best}) },
+            .{ "tune_run", run_hash orelse "" },
         };
+        const meta_slice = metadata[0 .. metadata.len - @as(usize, @intFromBool(run_hash == null))];
         try head.appendSlice(a, "{\"__metadata__\":{");
-        for (metadata, 0..) |pair, mi| {
+        for (meta_slice, 0..) |pair, mi| {
             try head.print(a, "{s}{f}:{f}", .{ if (mi == 0) "" else ",", std.json.fmt(pair[0], .{}), std.json.fmt(pair[1], .{}) });
         }
         try head.append(a, '}');
@@ -530,7 +551,7 @@ pub const Optimizer = struct {
         try shard_mod.fullSyncDir(dir);
     }
 
-    pub fn loadState(self: *Optimizer, io: std.Io, path: []const u8, params: []types.ParamBuf) !struct { epoch: u32, step: u32, best_kl: f64, progress: ?Progress } {
+    pub fn loadState(self: *Optimizer, io: std.Io, path: []const u8, params: []types.ParamBuf, expected_run: ?[]const u8) !struct { epoch: u32, step: u32, best_kl: f64, progress: ?Progress } {
         const a = self.allocator;
         const f = try std.Io.Dir.cwd().openFile(io, path, .{});
         defer f.close(io);
@@ -539,6 +560,10 @@ pub const Optimizer = struct {
         try pack.readAllChunked(f, io, raw, 0, pack.read_chunk);
         var parsed = try @import("safetensors.zig").parse(a, raw);
         defer parsed.deinit(a);
+        if (expected_run) |want_run| {
+            const got_run = parsed.metadata.get("tune_run") orelse return error.TuneWorkMismatch;
+            if (!std.mem.eql(u8, got_run, want_run)) return error.TuneWorkMismatch;
+        }
         const epoch = try std.fmt.parseInt(u32, parsed.metadata.get("epoch") orelse return error.InvalidState, 10);
         const step = try std.fmt.parseInt(u32, parsed.metadata.get("step") orelse return error.InvalidState, 10);
         const best = try std.fmt.parseFloat(f64, parsed.metadata.get("best_kl") orelse return error.InvalidState);
@@ -626,10 +651,10 @@ test "tune_host: AdamW group rates, noncontiguous unit rollback and safetensors 
     try t.expectApproxEqAbs(@as(f32, 0.673772), vals[0], 1e-5);
     const current = vals;
     specs[2].key = "missing";
-    try expectError(error.InvalidState, opt.loadState(t.io, path, &params));
+    try expectError(error.InvalidState, opt.loadState(t.io, path, &params, null));
     try t.expectEqualSlices(f32, &current, &vals);
     specs[2].key = "y";
-    const meta = try opt.loadState(t.io, path, &params);
+    const meta = try opt.loadState(t.io, path, &params, null);
     try t.expectEqual(17, opt.steps);
     try t.expectEqual(3, meta.epoch);
     try t.expectEqual(17, meta.step);
@@ -725,16 +750,28 @@ test "tune_host: GPU AdamW formula parity, ParamSlab layout, and wide unscale pa
     defer a.free(root);
     const ckpt_path = try std.fs.path.join(a, &.{ root, "stream-state.safetensors" });
     defer a.free(ckpt_path);
-    try opt.saveCheckpoint(t.io, ckpt_path, p_slab.bufs, .{ .epoch = 1, .step = 4, .updates = opt.steps, .best = 0.25, .target = 64 });
+    try opt.saveCheckpoint(t.io, ckpt_path, p_slab.bufs, .{ .epoch = 1, .step = 4, .updates = opt.steps, .best = 0.25, .target = 64 }, "run-a");
     const snap_p0 = p_slab.bufs[0].data[0];
     const snap_p1 = p_slab.bufs[1].data[4];
     p_slab.bufs[0].data[0] = -999;
     p_slab.bufs[1].data[4] = -999;
-    const loaded = try opt.loadState(t.io, ckpt_path, p_slab.bufs);
+    // Wrong run digest must be rejected before mutating any params or moments.
+    try expectError(error.TuneWorkMismatch, opt.loadState(t.io, ckpt_path, p_slab.bufs, "run-b"));
+    try t.expectEqual(@as(f32, -999), p_slab.bufs[0].data[0]);
+    try t.expectEqual(@as(f32, -999), p_slab.bufs[1].data[4]);
+    const loaded = try opt.loadState(t.io, ckpt_path, p_slab.bufs, "run-a");
     try t.expectEqual(@as(u32, 1), loaded.epoch);
     try t.expectEqual(@as(u32, 4), loaded.step);
     try t.expectEqual(snap_p0, p_slab.bufs[0].data[0]);
     try t.expectEqual(snap_p1, p_slab.bufs[1].data[4]);
+
+    // Host-backed slabs / null GPU ctx must report isGpuReady() == false.
+    try t.expect(!opt.isGpuReady(p_slab.bufs, g_slab.bufs));
+    var host_ops = try tune_ops.Ops.init(a, null);
+    defer host_ops.deinit();
+    var opt_host_ops = try Optimizer.initWithOps(a, &specs, 0.01, &host_ops);
+    defer opt_host_ops.deinit();
+    try t.expect(!opt_host_ops.isGpuReady(p_slab.bufs, g_slab.bufs));
 
     // Wide-divisor unscaleSlices & 0-ULP unscaleElemF32 bit-exact parity (including 5/3, subnormals, >3.4e38, NaN/Inf).
     var ops = try tune_ops.Ops.init(a, null);

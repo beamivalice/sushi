@@ -18,6 +18,7 @@ pub const arch_registry = [_]ArchEntry{
 
 const shard = @import("shard.zig");
 const pack_io = @import("pack.zig");
+const Pool = @import("pool.zig").Pool;
 const host = @import("mlx_host");
 const Plan = @import("tune_plan.zig").Plan;
 const DpGroup = @import("tune_dp.zig").DpGroup;
@@ -39,6 +40,11 @@ fn log(comptime fmt: []const u8, args: anytype) void {
 
 fn report(a: Allocator, io: std.Io, cfg: *const Config, value: anytype) !void {
     if (cfg.dp_rank != 0) return;
+    if (cfg.json_out.len != 0) {
+        var arena = std.heap.ArenaAllocator.init(a);
+        defer arena.deinit();
+        try validateJsonOut(arena.allocator(), io, cfg);
+    }
     const json = try std.json.Stringify.valueAlloc(a, value, .{});
     defer a.free(json);
     log("{s}", .{json});
@@ -58,26 +64,41 @@ fn hashFile(a: Allocator, io: std.Io, dir: std.Io.Dir, name: []const u8) ![64]u8
 }
 
 fn hashPrefix(a: Allocator, io: std.Io, f: std.Io.File, size: u64) ![64]u8 {
-    const buf = try a.alloc(u8, 1 << 20);
-    defer a.free(buf);
     var sha = Sha.init(.{});
-    var offset: u64 = 0;
-    while (offset < size) {
-        const n = try f.readPositional(io, &.{buf[0..@min(buf.len, size - offset)]}, offset);
-        if (n == 0) return error.FileTooShort;
-        sha.update(buf[0..n]);
-        offset += n;
+    if (size > 0) {
+        const chunk_len: usize = @intCast(@min(@as(u64, 4 << 20), size));
+        const buf = try a.alloc(u8, chunk_len);
+        defer a.free(buf);
+        var offset: u64 = 0;
+        while (offset < size) {
+            const n = try f.readPositional(io, &.{buf[0..@min(buf.len, size - offset)]}, offset);
+            if (n == 0) return error.FileTooShort;
+            sha.update(buf[0..n]);
+            offset += n;
+        }
     }
     return std.fmt.bytesToHex(sha.finalResult(), .lower);
 }
 
-fn packHash(a: Allocator, io: std.Io, path: []const u8, local: bool) ![64]u8 {
+const PackHashes = struct {
+    content: [64]u8,
+    local: [64]u8,
+};
+
+fn packHashes(a: Allocator, io: std.Io, path: []const u8) !PackHashes {
     var dir = try cwd().openDir(io, path, .{ .iterate = true });
     defer dir.close(io);
     var sha = Sha.init(.{});
     const native = try source.identifySourceDir(a, io, dir) == .mistral5;
     sha.update(&try hashFile(a, io, dir, if (native) "params.json" else "config.json"));
     sha.update(&try hashFile(a, io, dir, if (native) "consolidated.safetensors.index.json" else "model.safetensors.index.json"));
+    if (hashFile(a, io, dir, "engram_token_map.json")) |engram_digest| {
+        sha.update("engram_token_map.json:present:");
+        sha.update(&engram_digest);
+    } else |err| switch (err) {
+        error.FileNotFound => sha.update("engram_token_map.json:absent"),
+        else => return err,
+    }
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
     const tmp = arena.allocator();
@@ -94,16 +115,83 @@ fn packHash(a: Allocator, io: std.Io, path: []const u8, local: bool) ![64]u8 {
             return std.mem.lessThan(u8, x, y);
         }
     }.less);
-    for (names.items) |name| {
-        const stat = try dir.statFile(io, name, .{});
-        sha.update(name);
-        sha.update(std.mem.asBytes(&stat.size));
-        if (local) {
-            sha.update(std.mem.asBytes(&stat.inode));
-            sha.update(std.mem.asBytes(&stat.mtime.nanoseconds));
+
+    const shard_hashes = try tmp.alloc([64]u8, names.items.len);
+    const shard_stats = try tmp.alloc(std.Io.File.Stat, names.items.len);
+    const HashCtx = struct {
+        a: Allocator,
+        io: std.Io,
+        dir: std.Io.Dir,
+        names: []const []const u8,
+        hashes: [][64]u8,
+        stats: []std.Io.File.Stat,
+        mu: std.c.pthread_mutex_t = .{},
+        err: ?anyerror = null,
+
+        fn run(self: *@This(), idx: usize) void {
+            const name = self.names[idx];
+            const stat = self.dir.statFile(self.io, name, .{}) catch |e| {
+                self.recordErr(e);
+                return;
+            };
+            const h = hashFile(self.a, self.io, self.dir, name) catch |e| {
+                self.recordErr(e);
+                return;
+            };
+            self.stats[idx] = stat;
+            self.hashes[idx] = h;
         }
+
+        fn recordErr(self: *@This(), e: anyerror) void {
+            _ = std.c.pthread_mutex_lock(&self.mu);
+            defer _ = std.c.pthread_mutex_unlock(&self.mu);
+            if (self.err == null) self.err = e;
+        }
+    };
+    var hctx = HashCtx{
+        .a = a,
+        .io = io,
+        .dir = dir,
+        .names = names.items,
+        .hashes = shard_hashes,
+        .stats = shard_stats,
+    };
+    defer _ = std.c.pthread_mutex_destroy(&hctx.mu);
+    const workers = @min(names.items.len, @min(@as(usize, 8), std.Thread.getCpuCount() catch 4));
+    if (workers > 1) {
+        if (Pool.init(a, workers - 1)) |pool| {
+            defer pool.deinit();
+            pool.run(names.items.len, &hctx, HashCtx.run);
+        } else |_| {
+            for (0..names.items.len) |i| hctx.run(i);
+        }
+    } else {
+        for (0..names.items.len) |i| hctx.run(i);
     }
-    return std.fmt.bytesToHex(sha.finalResult(), .lower);
+    if (hctx.err) |e| return e;
+
+    for (names.items, shard_stats, shard_hashes) |name, stat, h| {
+        sha.update(name);
+        sha.update(&[_]u8{0});
+        sha.update(std.mem.asBytes(&stat.size));
+        sha.update(&h);
+    }
+    const content = std.fmt.bytesToHex(sha.finalResult(), .lower);
+    var local_sha = Sha.init(.{});
+    local_sha.update(&content);
+    for (names.items, shard_stats) |name, stat| {
+        local_sha.update(name);
+        local_sha.update(&[_]u8{0});
+        local_sha.update(std.mem.asBytes(&stat.size));
+        local_sha.update(std.mem.asBytes(&stat.inode));
+        local_sha.update(std.mem.asBytes(&stat.mtime.nanoseconds));
+    }
+    return .{ .content = content, .local = std.fmt.bytesToHex(local_sha.finalResult(), .lower) };
+}
+
+fn packHash(a: Allocator, io: std.Io, path: []const u8, local: bool) ![64]u8 {
+    const h = try packHashes(a, io, path);
+    return if (local) h.local else h.content;
 }
 
 const Manifest = struct {
@@ -161,7 +249,8 @@ fn manifest(a: Allocator, io: std.Io, cfg: *const Config, adapter: Adapter, plan
         }
     }
     const empty = digest("");
-    const pack = if (dp.world > 1 and cfg.pack_dir.len > 0) try packHash(a, io, cfg.pack_dir, false) else empty;
+    const hashes: ?PackHashes = if (cfg.pack_dir.len > 0 and (dp.world > 1 or dp.rank == 0)) try packHashes(a, io, cfg.pack_dir) else null;
+    const pack = if (dp.world > 1 and hashes != null) hashes.?.content else empty;
     const top = if (real) |p| blk: {
         const last = p.windows[p.windows.len - 1];
         break :blk try hashPrefix(a, io, p.head, (last.token_offset + last.tokens) * p.hidden_dim * 2);
@@ -172,7 +261,7 @@ fn manifest(a: Allocator, io: std.Io, cfg: *const Config, adapter: Adapter, plan
     var id = Manifest.Identity{ .pack = "", .source = "", .plan = "", .pack_sha256 = &pack, .teacher_rows_sha256 = &top, .windows_sha256 = &lengths, .teacher_head_sha256 = &head, .params_sha256 = &specs };
     if (dp.world > 1) try dp.checkEqualBytes(try Manifest.encode(tmp, id, policy));
     if (dp.rank != 0) return a.alloc(u8, 0);
-    const local = if (cfg.pack_dir.len > 0) try packHash(a, io, cfg.pack_dir, true) else empty;
+    const local = if (hashes) |h| h.local else empty;
     id.pack_sha256 = &local;
     if (cfg.pack_dir.len > 0) id.pack = try cwd().realPathFileAlloc(io, cfg.pack_dir, tmp);
     if (cfg.source_dir.len > 0) id.source = try cwd().realPathFileAlloc(io, cfg.source_dir, tmp);
@@ -189,7 +278,52 @@ fn exists(io: std.Io, path: []const u8) !bool {
     return true;
 }
 
+fn isReservedWorkFile(name: []const u8) bool {
+    for ([_][]const u8{
+        "run.json",
+        "state.safetensors",
+        "best.safetensors",
+        "best-scored.safetensors",
+        "final.safetensors",
+        "PAUSE",
+        "progress.json",
+    }) |reserved| {
+        if (std.mem.eql(u8, name, reserved)) return true;
+    }
+    if ((std.mem.startsWith(u8, name, "best.") or std.mem.startsWith(u8, name, "best-scored.")) and
+        std.mem.endsWith(u8, name, ".safetensors")) return true;
+    if (std.mem.endsWith(u8, name, ".tmp")) return true;
+    return false;
+}
+
+fn validateJsonOut(a: Allocator, io: std.Io, cfg: *const Config) !void {
+    if (cfg.dp_rank != 0 or cfg.json_out.len == 0) return;
+    const target = try exporter.canonicalPath(a, io, cfg.json_out);
+    if (cwd().statFile(io, target, .{})) |stat| {
+        if (stat.kind == .directory) return error.InvalidTuneOutput;
+    } else |err| switch (err) {
+        error.FileNotFound => {},
+        else => return err,
+    }
+    for ([_][]const u8{ cfg.pack_dir, cfg.source_dir, cfg.plan_dir, cfg.out_dir }) |other| {
+        if (other.len == 0) continue;
+        if (exporter.overlaps(target, try exporter.canonicalPath(a, io, other))) return error.OverlappingPacks;
+    }
+    if (cfg.work_dir.len != 0) {
+        const work_canon = try exporter.canonicalPath(a, io, cfg.work_dir);
+        if (std.mem.eql(u8, target, work_canon)) return error.InvalidTuneOutput;
+        if (exporter.overlaps(work_canon, target)) {
+            if (!std.mem.startsWith(u8, target, work_canon)) return error.InvalidTuneOutput;
+            const parent = std.fs.path.dirname(target) orelse "";
+            if (std.mem.eql(u8, parent, work_canon) and isReservedWorkFile(std.fs.path.basename(target))) {
+                return error.InvalidTuneOutput;
+            }
+        }
+    }
+}
+
 const Work = struct {
+    dir_path: []const u8,
     state: []const u8,
     best: []const u8,
     scored: []const u8,
@@ -200,10 +334,57 @@ const Work = struct {
 
     fn init(a: Allocator, path: []const u8) !Work {
         var w: Work = undefined;
+        w.dir_path = try a.dupe(u8, path);
         inline for (.{ "state", "best", "scored", "final", "pause", "meta", "run" }, .{ "state.safetensors", "best.safetensors", "best-scored.safetensors", "final.safetensors", "PAUSE", "progress.json", "run.json" }) |field, name| {
             @field(w, field) = try std.fs.path.join(a, &.{ path, name });
         }
         return w;
+    }
+
+    fn bestGenPath(w: Work, a: Allocator, gen: u32) ![]u8 {
+        var buf: [64]u8 = undefined;
+        const name = try std.fmt.bufPrint(&buf, "best.{d}.safetensors", .{gen});
+        return std.fs.path.join(a, &.{ w.dir_path, name });
+    }
+
+    fn scoredGenPath(w: Work, a: Allocator, gen: u32) ![]u8 {
+        var buf: [64]u8 = undefined;
+        const name = try std.fmt.bufPrint(&buf, "best-scored.{d}.safetensors", .{gen});
+        return std.fs.path.join(a, &.{ w.dir_path, name });
+    }
+
+    fn promoteKind(dir: std.Io.Dir, io: std.Io, prefix: []const u8, canonical: []const u8, gen: u32) !void {
+        if (gen == 0) return;
+        var name_buf: [64]u8 = undefined;
+        const gen_name = try std.fmt.bufPrint(&name_buf, "{s}.{d}.safetensors", .{ prefix, gen });
+        var renamed = false;
+        if (dir.rename(gen_name, dir, canonical, io)) {
+            renamed = true;
+        } else |err| switch (err) {
+            error.FileNotFound => {},
+            else => return err,
+        }
+        var it = dir.iterate();
+        while (try it.next(io)) |entry| {
+            if (entry.kind != .file) continue;
+            if (std.mem.startsWith(u8, entry.name, prefix) and
+                entry.name.len > prefix.len + ".safetensors".len and
+                entry.name[prefix.len] == '.' and
+                std.mem.endsWith(u8, entry.name, ".safetensors") and
+                !std.mem.eql(u8, entry.name, gen_name))
+            {
+                dir.deleteFile(io, entry.name) catch {};
+            }
+        }
+        if (renamed) try shard.fullSyncDir(dir);
+    }
+
+    fn publishSnapshots(w: Work, io: std.Io, p: Progress) !void {
+        if (w.dir_path.len == 0 or (p.best_gen == 0 and p.scored_gen == 0)) return;
+        var dir = try cwd().openDir(io, w.dir_path, .{ .iterate = true });
+        defer dir.close(io);
+        try promoteKind(dir, io, "best", "best.safetensors", p.best_gen);
+        try promoteKind(dir, io, "best-scored", "best-scored.safetensors", p.scored_gen);
     }
 
     fn check(w: Work, a: Allocator, io: std.Io, path: []const u8, json: []const u8) !void {
@@ -214,6 +395,13 @@ const Work = struct {
             if (!std.mem.eql(u8, json, old)) return error.TuneWorkMismatch;
         } else {
             for ([_][]const u8{ w.state, w.meta, w.best, w.scored, w.final }) |file| if (try exists(io, file)) return error.TuneWorkMismatch;
+            var dir = try cwd().openDir(io, path, .{ .iterate = true });
+            defer dir.close(io);
+            var it = dir.iterate();
+            while (try it.next(io)) |entry| {
+                if ((std.mem.startsWith(u8, entry.name, "best.") or std.mem.startsWith(u8, entry.name, "best-scored.")) and
+                    std.mem.endsWith(u8, entry.name, ".safetensors")) return error.TuneWorkMismatch;
+            }
             try atomicWrite(io, w.run, json);
         }
     }
@@ -239,6 +427,7 @@ pub fn run(a: Allocator, io: std.Io, cfg: *const Config) !void {
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
     const tmp = arena.allocator();
+    try validateJsonOut(tmp, io, cfg);
     var saved: []const u8 = "";
     if (cfg.mode == .write) {
         if (cfg.dp_rank != 0) return;
@@ -282,6 +471,7 @@ pub fn runWithAdapter(a: Allocator, io: std.Io, cfg: *const Config, adapter: Ada
     if (cfg.mode == .write) return run(a, io, cfg);
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
+    try validateJsonOut(arena.allocator(), io, cfg);
     if (try drive(a, io, arena.allocator(), cfg, adapter, plan_ref, null)) |ex| {
         try exportPack(a, io, cfg, ex.work, ex.progress, ex.json);
     }
@@ -701,6 +891,7 @@ const AsyncCheckpoint = struct {
     work: Work,
     opt: *const optim.Optimizer,
     params: []const Buf,
+    run_hash: ?[64]u8 = null,
     progress: Progress = undefined,
     thread: ?std.Thread = null,
     err: ?anyerror = null,
@@ -712,10 +903,12 @@ const AsyncCheckpoint = struct {
     }
 
     fn runSync(self: *AsyncCheckpoint) !void {
-        try self.opt.saveCheckpoint(self.io, self.work.state, self.params, self.progress);
+        const rh: ?[]const u8 = if (self.run_hash) |*h| h[0..] else null;
+        try self.opt.saveCheckpoint(self.io, self.work.state, self.params, self.progress, rh);
         const bytes = try std.json.Stringify.valueAlloc(self.a, self.progress, .{});
         defer self.a.free(bytes);
         try atomicWrite(self.io, self.work.meta, bytes);
+        try self.work.publishSnapshots(self.io, self.progress);
     }
 
     fn launch(self: *AsyncCheckpoint, p: Progress) !void {
@@ -777,12 +970,13 @@ const Trainer = struct {
         return totals[0] / totals[1];
     }
 
-    fn restore(t: Trainer, opt: *optim.Optimizer) !?Progress {
+    fn restore(t: Trainer, opt: *optim.Optimizer, run_hash: ?[]const u8) !?Progress {
         var p: ?Progress = null;
         if (t.writer() and try exists(t.io, t.work.state)) {
-            const m = try opt.loadState(t.io, t.work.state, t.params);
+            const m = try opt.loadState(t.io, t.work.state, t.params, run_hash);
             const saved = m.progress orelse try legacyProgress(t.a, t.io, t.work);
             if (saved.step != m.step or saved.epoch != m.epoch or saved.best != m.best_kl) return error.InvalidTuneCheckpoint;
+            try t.work.publishSnapshots(t.io, saved);
             opt.steps = saved.updates;
             p = saved;
         } else if (t.writer() and try exists(t.io, t.work.meta)) return error.InvalidTuneCheckpoint;
@@ -815,12 +1009,13 @@ const Trainer = struct {
         try p.flush(t.io, path, &builder, &digest(json));
     }
 
-    fn checkpoint(t: Trainer, opt: *optim.Optimizer, p: Progress) !void {
+    fn checkpoint(t: Trainer, opt: *optim.Optimizer, p: Progress, run_hash: ?[]const u8) !void {
         if (!t.writer()) return;
-        try opt.saveCheckpoint(t.io, t.work.state, t.params, p);
+        try opt.saveCheckpoint(t.io, t.work.state, t.params, p, run_hash);
         const bytes = try std.json.Stringify.valueAlloc(t.a, p, .{});
         defer t.a.free(bytes);
         try atomicWrite(t.io, t.work.meta, bytes);
+        try t.work.publishSnapshots(t.io, p);
     }
 
     fn gradient(
@@ -905,13 +1100,15 @@ const Trainer = struct {
             names[i] = try schemaKey(tmp, spec);
             slices[i] = g.data;
         }
-        var p = try t.restore(opt) orelse blk: {
+        const run_hash_buf: ?[64]u8 = if (json.len > 0) digest(json) else null;
+        const run_hash: ?[]const u8 = if (run_hash_buf) |*h| h[0..] else null;
+        var p = try t.restore(opt, run_hash) orelse blk: {
             const initial = Progress{ .target = cfg.cotangent_target, .best = try t.evaluate(val) };
-            try t.checkpoint(opt, initial);
+            try t.checkpoint(opt, initial, run_hash);
             break :blk initial;
         };
         if (p.epoch > cfg.epochs) return error.InvalidResumeEpoch;
-        var async_ckpt = AsyncCheckpoint{ .a = a, .io = t.io, .work = t.work, .opt = opt, .params = t.params };
+        var async_ckpt = AsyncCheckpoint{ .a = a, .io = t.io, .work = t.work, .opt = opt, .params = t.params, .run_hash = run_hash_buf };
         defer async_ckpt.deinit();
         while (p.epoch < cfg.epochs) {
             var epoch = std.heap.ArenaAllocator.init(a);
@@ -926,7 +1123,7 @@ const Trainer = struct {
             }
             var dp_require_gpu = false;
             if (t.dp.world > 1) {
-                var gpu_ready = [_]u64{@intFromBool(opt.isGpuReady())};
+                var gpu_ready = [_]u64{@intFromBool(opt.isGpuReady(t.params, grads))};
                 try t.dp.allSumU64Slice(&gpu_ready);
                 if (gpu_ready[0] == t.dp.world) {
                     dp_require_gpu = true;
@@ -975,9 +1172,19 @@ const Trainer = struct {
                     if (kl < p.best) {
                         p.best = kl;
                         p.accepted = true;
-                        try t.snapshot(t.work.best, p, json);
+                        p.best_gen += 1;
+                        if (t.writer()) {
+                            const gen_path = try t.work.bestGenPath(a, p.best_gen);
+                            defer a.free(gen_path);
+                            try t.snapshot(gen_path, p, json);
+                        }
                     } else if (!p.accepted and improved_score) {
-                        try t.snapshot(t.work.scored, p, json);
+                        p.scored_gen += 1;
+                        if (t.writer()) {
+                            const gen_path = try t.work.scoredGenPath(a, p.scored_gen);
+                            defer a.free(gen_path);
+                            try t.snapshot(gen_path, p, json);
+                        }
                     }
                     eval_s = elapsedS(t.io, t_ev0);
                     if (t.dp.rank == 0) log("held-out KL {d}, best {d}", .{ kl, p.best });
@@ -989,12 +1196,32 @@ const Trainer = struct {
                 var votes = [_]u64{@intFromBool(pause)};
                 try t.dp.allSumU64Slice(&votes);
                 var ckpt_s: f64 = 0;
+                var pause_ckpt_err: ?anyerror = null;
                 const want_ckpt = votes[0] != 0 or (p.step < total and (score or (cfg.checkpoint_every > 0 and p.step % cfg.checkpoint_every == 0)));
                 if (want_ckpt) {
                     const t_ck0 = std.Io.Timestamp.now(t.io, .awake);
-                    if (votes[0] != 0 or !t.writer()) {
+                    if (votes[0] != 0) {
+                        if (t.writer()) {
+                            async_ckpt.wait() catch |err| {
+                                pause_ckpt_err = err;
+                            };
+                            if (pause_ckpt_err == null) {
+                                t.checkpoint(opt, p, run_hash) catch |err| {
+                                    pause_ckpt_err = err;
+                                };
+                            }
+                        }
+                        if (t.dp.world > 1) {
+                            var failed = [_]u64{@intFromBool(pause_ckpt_err != null)};
+                            try t.dp.allSumU64Slice(&failed);
+                            if (pause_ckpt_err) |err| return err;
+                            if (failed[0] != 0) return error.PauseCheckpointFailed;
+                        } else if (pause_ckpt_err) |err| {
+                            return err;
+                        }
+                    } else if (!t.writer()) {
                         try async_ckpt.wait();
-                        try t.checkpoint(opt, p);
+                        try t.checkpoint(opt, p, run_hash);
                     } else {
                         // Mid-epoch checkpoint: stream p/m/v to disk in background while next step runs GPU fwd/bwd!
                         try async_ckpt.launch(p);
@@ -1029,7 +1256,7 @@ const Trainer = struct {
             try async_ckpt.wait();
             p.epoch += 1;
             p.step = 0;
-            try t.checkpoint(opt, p);
+            try t.checkpoint(opt, p, run_hash);
         }
         try async_ckpt.wait();
         try t.snapshot(t.work.final, p, json);
@@ -1047,6 +1274,20 @@ fn selected(w: Work, p: Progress, which: types.ExportWhich) ![]const u8 {
         .best_scored => if (p.scored == null) error.NoScoredCheckpoint else if (p.accepted) w.best else w.scored,
         .final => w.final,
     };
+}
+
+fn selectedPath(a: Allocator, io: std.Io, w: Work, p: Progress, which: types.ExportWhich) ![]u8 {
+    const canonical = try selected(w, p, which);
+    if (std.mem.eql(u8, canonical, w.best) and p.best_gen > 0) {
+        const gen_path = try w.bestGenPath(a, p.best_gen);
+        if (try exists(io, gen_path)) return gen_path;
+        a.free(gen_path);
+    } else if (std.mem.eql(u8, canonical, w.scored) and p.scored_gen > 0) {
+        const gen_path = try w.scoredGenPath(a, p.scored_gen);
+        if (try exists(io, gen_path)) return gen_path;
+        a.free(gen_path);
+    }
+    return a.dupe(u8, canonical);
 }
 
 fn legacyProgress(a: Allocator, io: std.Io, w: Work) !Progress {
@@ -1071,8 +1312,11 @@ fn write(a: Allocator, io: std.Io, cfg: *const Config, json: []const u8) !void {
     if (n > 128 << 20 or n + 8 > try state.length(io)) return error.InvalidTuneCheckpoint;
     const header = try tmp.alloc(u8, n);
     try pack_io.readAllChunked(state, io, header, 8, pack_io.read_chunk);
-    const Header = struct { __metadata__: struct { progress: ?[]const u8 = null } };
+    const Header = struct { __metadata__: struct { progress: ?[]const u8 = null, tune_run: ?[]const u8 = null } };
     const h = try std.json.parseFromSliceLeaky(Header, tmp, header, .{ .ignore_unknown_fields = true });
+    const want_run = digest(json);
+    const got_run = h.__metadata__.tune_run orelse return error.TuneWorkMismatch;
+    if (!std.mem.eql(u8, got_run, &want_run)) return error.TuneWorkMismatch;
     const p = if (h.__metadata__.progress) |raw| try std.json.parseFromSliceLeaky(Progress, tmp, raw, .{}) else try legacyProgress(tmp, io, work);
     try exportPack(a, io, cfg, work, p, json);
     try report(a, io, cfg, .{ .checkpoint = std.fs.path.basename(try selected(work, p, cfg.export_which)), .out = cfg.out_dir });
@@ -1080,7 +1324,9 @@ fn write(a: Allocator, io: std.Io, cfg: *const Config, json: []const u8) !void {
 
 fn exportPack(a: Allocator, io: std.Io, cfg: *const Config, work: Work, p: Progress, json: []const u8) !void {
     if (cfg.out_dir.len == 0 or try exists(io, cfg.out_dir)) return error.InvalidTuneOutput;
-    const path = try selected(work, p, cfg.export_which);
+    const canonical = try selected(work, p, cfg.export_which);
+    const path = try selectedPath(a, io, work, p, cfg.export_which);
+    defer a.free(path);
     const file = try cwd().openFile(io, path, .{});
     defer file.close(io);
     const raw = try a.alloc(u8, try file.length(io));
@@ -1092,8 +1338,8 @@ fn exportPack(a: Allocator, io: std.Io, cfg: *const Config, work: Work, p: Progr
     if (!std.mem.eql(u8, run_hash, &digest(json))) return error.TuneWorkMismatch;
     const loaded = try std.json.parseFromSliceLeaky(Progress, a, snapshot.metadata.get("progress") orelse return error.InvalidTuneCheckpoint, .{});
     const best_kl = try std.fmt.parseFloat(f64, snapshot.metadata.get("best_kl") orelse return error.InvalidTuneCheckpoint);
-    if (best_kl != p.best or loaded.best != p.best or (std.mem.eql(u8, path, work.final) and !std.meta.eql(loaded, p)) or
-        (std.mem.eql(u8, path, work.scored) and loaded.scored != p.scored)) return error.InvalidTuneCheckpoint;
+    if (best_kl != p.best or loaded.best != p.best or (std.mem.eql(u8, canonical, work.final) and !std.meta.eql(loaded, p)) or
+        (std.mem.eql(u8, canonical, work.scored) and loaded.scored != p.scored)) return error.InvalidTuneCheckpoint;
     const patches = try a.alloc(types.OwnedPatch, snapshot.tensors.count());
     defer a.free(patches);
     var it = snapshot.tensors.iterator();
@@ -1488,7 +1734,7 @@ test "tune_host: BatchPrefetcher ping-pong reuse and AsyncCheckpoint round-trip"
     try ack.launch(.{ .epoch = 0, .step = 2, .updates = 2, .target = 64, .best = 0.5 });
     try ack.wait();
     pvals = .{ 0, 0, 0 };
-    const restored = try opt.loadState(t.io, work.state, &params);
+    const restored = try opt.loadState(t.io, work.state, &params, null);
     try t.expectEqual(@as(u32, 2), restored.step);
     try t.expectEqualSlices(f32, &.{ 1.5, -2.25, 3.75 }, &pvals);
 }
@@ -1536,12 +1782,10 @@ test "tune_host: 3-rank DP BatchPrefetcher sharding and gradient all-reduce pari
     }
 
     // Verify 3-rank TCP DP gradient all-reduce matches exact single-rank token-weighted mean (including an empty rank).
-    const port: u16 = blk: {
-        const addr = try std.Io.net.IpAddress.parseIp4("127.0.0.1", 0);
-        var server = try addr.listen(t.io, .{});
-        defer server.deinit(t.io);
-        break :blk server.socket.address.getPort();
-    };
+    const addr = try std.Io.net.IpAddress.parseIp4("127.0.0.1", 0);
+    var server = try addr.listen(t.io, .{});
+    defer server.deinit(t.io);
+    const port: u16 = server.socket.address.getPort();
     var host_buf: [64]u8 = undefined;
     const master = try std.fmt.bufPrint(&host_buf, "127.0.0.1:{d}", .{port});
     const Worker = struct {
@@ -1575,7 +1819,7 @@ test "tune_host: 3-rank DP BatchPrefetcher sharding and gradient all-reduce pari
         defer t1.join();
         const t2 = try std.Thread.spawn(.{}, Worker.run, .{&w2});
         defer t2.join();
-        var dp0 = try DpGroup.init(a, 3, 0, master, 5);
+        var dp0 = try DpGroup.initFromListener(a, 3, server.socket.handle, 5);
         defer dp0.deinit();
         const slices0 = [_][]f32{&g0};
         const names0 = [_][]const u8{"layers.0.moe.w1.suh"};
@@ -1594,4 +1838,361 @@ test "tune_host: 3-rank DP BatchPrefetcher sharding and gradient all-reduce pari
         try t.expectEqual(g0[idx], w1.grad[idx]);
         try t.expectEqual(g0[idx], w2.grad[idx]);
     }
+}
+
+test "tune_host: distributed pack identity rejects 1-byte shard diff and local resume rejects engram_token_map change" {
+    const t = std.testing;
+    const a = t.allocator;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const ta = arena.allocator();
+    const root = try tmp.dir.realPathFileAlloc(t.io, ".", ta);
+
+    // Build two identical-size packs differing by 1 byte inside x.safetensors.
+    for ([_][]const u8{ "pack0", "pack1" }, [_]f32{ 1.0, 2.0 }) |sub, val| {
+        try tmp.dir.createDir(t.io, sub, .default_dir);
+        var d = try tmp.dir.openDir(t.io, sub, .{});
+        defer d.close(t.io);
+        try d.writeFile(t.io, .{ .sub_path = "config.json", .data = "{\"model_type\":\"deepseek_v41\"}" });
+        try d.writeFile(t.io, .{ .sub_path = "model.safetensors.index.json", .data = "{}" });
+        try d.writeFile(t.io, .{ .sub_path = "engram_token_map.json", .data = "{\"v\":1}" });
+        var b = pack_io.ShardBuilder.init(a);
+        defer b.deinit();
+        try b.add("x", "F32", &.{1}, std.mem.asBytes(&val));
+        try b.flush(t.io, d, "x.safetensors", &.{});
+    }
+    const p0 = try std.fs.path.join(ta, &.{ root, "pack0" });
+    const p1 = try std.fs.path.join(ta, &.{ root, "pack1" });
+    // Verify sizes are identical, yet content hashes differ.
+    const s0 = try tmp.dir.statFile(t.io, "pack0/x.safetensors", .{});
+    const s1 = try tmp.dir.statFile(t.io, "pack1/x.safetensors", .{});
+    try t.expectEqual(s0.size, s1.size);
+    const h0 = try packHash(a, t.io, p0, false);
+    const h1 = try packHash(a, t.io, p1, false);
+    try t.expect(!std.mem.eql(u8, &h0, &h1));
+
+    // (a) Cross-rank distributed manifest() must reject the 1-byte shard content mismatch.
+    const addr = try std.Io.net.IpAddress.parseIp4("127.0.0.1", 0);
+    var server = try addr.listen(t.io, .{});
+    defer server.deinit(t.io);
+    var host_buf: [64]u8 = undefined;
+    const master = try std.fmt.bufPrint(&host_buf, "127.0.0.1:{d}", .{server.socket.address.getPort()});
+    const Rank1 = struct {
+        master: []const u8,
+        pack_dir: []const u8,
+        err: anyerror!void = error.Unfinished,
+        fn run(self: *@This()) void {
+            self.err = self.go();
+        }
+        fn go(self: *@This()) !void {
+            var dp = try DpGroup.init(std.testing.allocator, 2, 1, self.master, 5);
+            defer dp.deinit();
+            var s = SyntheticArch{};
+            const cfg = Config{ .pack_dir = self.pack_dir, .dp_world = 2, .dp_rank = 1, .dp_master = self.master };
+            const plan = Ref{ .ptr = &s, .loadBatch = SyntheticArch.load, .windowCount = SyntheticArch.count, .windowTokens = SyntheticArch.length };
+            const out = try manifest(std.testing.allocator, std.testing.io, &cfg, .{ .ptr = &s, .vtable = &SyntheticArch.table }, plan, null, &dp);
+            std.testing.allocator.free(out);
+        }
+    };
+    var r1 = Rank1{ .master = master, .pack_dir = p1 };
+    {
+        const th = try std.Thread.spawn(.{}, Rank1.run, .{&r1});
+        defer th.join();
+        var dp0 = try DpGroup.initFromListener(a, 2, server.socket.handle, 5);
+        defer dp0.deinit();
+        var s = SyntheticArch{};
+        const cfg0 = Config{ .pack_dir = p0, .dp_world = 2, .dp_rank = 0, .dp_master = master };
+        const plan = Ref{ .ptr = &s, .loadBatch = SyntheticArch.load, .windowCount = SyntheticArch.count, .windowTokens = SyntheticArch.length };
+        try expectError(error.ValueMismatch, manifest(a, t.io, &cfg0, .{ .ptr = &s, .vtable = &SyntheticArch.table }, plan, null, &dp0));
+    }
+    try expectError(error.ValueMismatch, r1.err);
+
+    // (b) Modifying engram_token_map.json must cause local resume to reject with TuneWorkMismatch.
+    const work_dir = try std.fs.path.join(ta, &.{ root, "work" });
+    var s = SyntheticArch{};
+    const cfg = Config{ .pack_dir = p0, .work_dir = work_dir, .lr = 0.25, .lr_schedule = .constant, .val_windows = 1, .batch_tokens = 1, .min_free_gb = 0 };
+    try tmp.dir.createDir(t.io, "work", .default_dir);
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "work/PAUSE", .data = "" });
+    try expectError(error.TunePaused, s.drive(&cfg));
+    try tmp.dir.deleteFile(t.io, "work/PAUSE");
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "pack0/engram_token_map.json", .data = "{\"v\":2}" });
+    try expectError(error.TuneWorkMismatch, s.drive(&cfg));
+}
+
+test "tune_host: --json-out rejects protected pack/work/out/symlink paths without modifying originals" {
+    const t = std.testing;
+    const a = t.allocator;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const ta = arena.allocator();
+    const root = try tmp.dir.realPathFileAlloc(t.io, ".", ta);
+
+    try tmp.dir.createDir(t.io, "pack", .default_dir);
+    try tmp.dir.createDir(t.io, "source", .default_dir);
+    try tmp.dir.createDir(t.io, "plan", .default_dir);
+    try tmp.dir.createDir(t.io, "work", .default_dir);
+    try tmp.dir.symLink(t.io, "pack", "pack_alias", .{});
+    const orig_params = "{\"model_type\":\"deepseek_v41\"}";
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "pack/config.json", .data = orig_params });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "pack/model.safetensors.index.json", .data = "{}" });
+    {
+        var d = try tmp.dir.openDir(t.io, "pack", .{});
+        defer d.close(t.io);
+        var b = pack_io.ShardBuilder.init(a);
+        defer b.deinit();
+        try b.add("x", "F32", &.{1}, std.mem.asBytes(&@as(f32, 0)));
+        try b.flush(t.io, d, "x.safetensors", &.{});
+    }
+    const orig_work = "sentinel-run";
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "work/run.json", .data = orig_work });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "work/state.safetensors", .data = orig_work });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "work/best.1.safetensors", .data = orig_work });
+
+    const pack_dir = try std.fs.path.join(ta, &.{ root, "pack" });
+    const source_dir = try std.fs.path.join(ta, &.{ root, "source" });
+    const plan_dir = try std.fs.path.join(ta, &.{ root, "plan" });
+    const work_dir = try std.fs.path.join(ta, &.{ root, "work" });
+    const out_dir = try std.fs.path.join(ta, &.{ root, "out" });
+
+    var s = SyntheticArch{};
+    const bad_pack_targets = [_][]const u8{
+        try std.fs.path.join(ta, &.{ root, "pack/config.json" }),
+        try std.fs.path.join(ta, &.{ root, "pack_alias/config.json" }),
+        try std.fs.path.join(ta, &.{ root, "source/report.json" }),
+        try std.fs.path.join(ta, &.{ root, "plan/report.json" }),
+        try std.fs.path.join(ta, &.{ root, "out/shard.json" }),
+    };
+    for (bad_pack_targets) |bad| {
+        for ([_]types.TuneMode{ .preflight, .run, .write }) |mode| {
+            const cfg = Config{
+                .mode = mode,
+                .pack_dir = pack_dir,
+                .source_dir = source_dir,
+                .plan_dir = plan_dir,
+                .work_dir = work_dir,
+                .out_dir = out_dir,
+                .json_out = bad,
+                .val_windows = 1,
+                .min_free_gb = 0,
+            };
+            try expectError(error.OverlappingPacks, s.drive(&cfg));
+        }
+    }
+    const bad_work_targets = [_][]const u8{
+        try std.fs.path.join(ta, &.{ root, "work/run.json" }),
+        try std.fs.path.join(ta, &.{ root, "work/state.safetensors" }),
+        try std.fs.path.join(ta, &.{ root, "work/best.safetensors" }),
+        try std.fs.path.join(ta, &.{ root, "work/best.1.safetensors" }),
+        try std.fs.path.join(ta, &.{ root, "work/final.safetensors" }),
+        try std.fs.path.join(ta, &.{ root, "work/PAUSE" }),
+    };
+    for (bad_work_targets) |bad| {
+        for ([_]types.TuneMode{ .preflight, .run, .write }) |mode| {
+            const cfg = Config{
+                .mode = mode,
+                .pack_dir = pack_dir,
+                .source_dir = source_dir,
+                .plan_dir = plan_dir,
+                .work_dir = work_dir,
+                .out_dir = out_dir,
+                .json_out = bad,
+                .val_windows = 1,
+                .min_free_gb = 0,
+            };
+            try expectError(error.InvalidTuneOutput, s.drive(&cfg));
+        }
+    }
+    // Verify originals are byte-identical.
+    try t.expectEqualStrings(orig_params, try tmp.dir.readFileAlloc(t.io, "pack/config.json", ta, .limited(1024)));
+    try t.expectEqualStrings(orig_work, try tmp.dir.readFileAlloc(t.io, "work/run.json", ta, .limited(1024)));
+    try t.expectEqualStrings(orig_work, try tmp.dir.readFileAlloc(t.io, "work/state.safetensors", ta, .limited(1024)));
+    try t.expectEqualStrings(orig_work, try tmp.dir.readFileAlloc(t.io, "work/best.1.safetensors", ta, .limited(1024)));
+}
+
+test "tune_host: swapped state.safetensors from another run rejected with TuneWorkMismatch" {
+    const t = std.testing;
+    const a = t.allocator;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const ta = arena.allocator();
+    const root = try tmp.dir.realPathFileAlloc(t.io, ".", ta);
+
+    try tmp.dir.createDir(t.io, "pack", .default_dir);
+    {
+        var d = try tmp.dir.openDir(t.io, "pack", .{});
+        defer d.close(t.io);
+        try d.writeFile(t.io, .{ .sub_path = "config.json", .data = "{\"model_type\":\"deepseek_v41\"}" });
+        try d.writeFile(t.io, .{ .sub_path = "model.safetensors.index.json", .data = "{}" });
+        var b = pack_io.ShardBuilder.init(a);
+        defer b.deinit();
+        try b.add("x", "F32", &.{1}, std.mem.asBytes(&@as(f32, 0)));
+        try b.flush(t.io, d, "x.safetensors", &.{});
+    }
+    const pack_dir = try std.fs.path.join(ta, &.{ root, "pack" });
+    const work_a = try std.fs.path.join(ta, &.{ root, "work_a" });
+    const work_b = try std.fs.path.join(ta, &.{ root, "work_b" });
+    try tmp.dir.createDir(t.io, "work_a", .default_dir);
+    try tmp.dir.createDir(t.io, "work_b", .default_dir);
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "work_a/PAUSE", .data = "" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "work_b/PAUSE", .data = "" });
+
+    var s_a = SyntheticArch{};
+    var cfg_a = Config{ .pack_dir = pack_dir, .work_dir = work_a, .seed = 1, .lr = 0.25, .lr_schedule = .constant, .val_windows = 1, .batch_tokens = 1, .min_free_gb = 0 };
+    try expectError(error.TunePaused, s_a.drive(&cfg_a));
+    var s_b = SyntheticArch{};
+    var cfg_b = Config{ .pack_dir = pack_dir, .work_dir = work_b, .seed = 2, .lr = 0.25, .lr_schedule = .constant, .val_windows = 1, .batch_tokens = 1, .min_free_gb = 0 };
+    try expectError(error.TunePaused, s_b.drive(&cfg_b));
+
+    // Swap work_b's state.safetensors into work_a.
+    const b_state = try tmp.dir.readFileAlloc(t.io, "work_b/state.safetensors", ta, .limited(1 << 20));
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "work_a/state.safetensors", .data = b_state });
+    try tmp.dir.deleteFile(t.io, "work_a/PAUSE");
+
+    // Both resume and write mode must reject swapped state.safetensors with TuneWorkMismatch.
+    try expectError(error.TuneWorkMismatch, s_a.drive(&cfg_a));
+    cfg_a.mode = .write;
+    cfg_a.out_dir = try std.fs.path.join(ta, &.{ root, "out" });
+    try expectError(error.TuneWorkMismatch, run(a, t.io, &cfg_a));
+}
+
+test "tune_host: DP PAUSE waits for rank-0 checkpoint and propagates rank-0 checkpoint failure" {
+    const t = std.testing;
+    const a = t.allocator;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const ta = arena.allocator();
+    const root = try tmp.dir.realPathFileAlloc(t.io, ".", ta);
+    const work_dir = try std.fs.path.join(ta, &.{ root, "work" });
+    try tmp.dir.createDir(t.io, "work", .default_dir);
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "work/PAUSE", .data = "" });
+
+    const addr = try std.Io.net.IpAddress.parseIp4("127.0.0.1", 0);
+    var server = try addr.listen(t.io, .{});
+    defer server.deinit(t.io);
+    var host_buf: [64]u8 = undefined;
+    const master = try std.fmt.bufPrint(&host_buf, "127.0.0.1:{d}", .{server.socket.address.getPort()});
+
+    const Worker1 = struct {
+        master: []const u8,
+        work_dir: []const u8,
+        state_seen: bool = false,
+        err: anyerror!void = error.Unfinished,
+        fn run(self: *@This()) void {
+            self.err = self.go();
+        }
+        fn go(self: *@This()) !void {
+            var dp = try DpGroup.init(std.testing.allocator, 2, 1, self.master, 5);
+            defer dp.deinit();
+            var s = SyntheticArch{};
+            const cfg = Config{ .work_dir = self.work_dir, .dp_world = 2, .dp_rank = 1, .dp_master = self.master, .lr = 0.25, .lr_schedule = .constant, .val_windows = 1, .batch_tokens = 1, .min_free_gb = 0 };
+            const plan = Ref{ .ptr = &s, .loadBatch = SyntheticArch.load, .windowCount = SyntheticArch.count, .windowTokens = SyntheticArch.length };
+            const adapter = Adapter{ .ptr = &s, .vtable = &SyntheticArch.table };
+            const params = try adapter.initParams(std.testing.allocator);
+            defer types.freeParamBufs(std.testing.allocator, params);
+            var opt = try optim.Optimizer.init(std.testing.allocator, adapter.paramSpecs(), 0);
+            defer opt.deinit();
+            var w_arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+            defer w_arena.deinit();
+            var trainer = Trainer{ .a = std.testing.allocator, .io = std.testing.io, .cfg = &cfg, .adapter = adapter, .plan = plan, .dp = &dp, .work = try Work.init(w_arena.allocator(), ""), .params = params };
+            const res = trainer.train(&opt, "");
+            // By the time rank 1 exits train(), rank 0's state.safetensors must already be on disk.
+            const state_path = try std.fs.path.join(w_arena.allocator(), &.{ self.work_dir, "state.safetensors" });
+            self.state_seen = try exists(std.testing.io, state_path);
+            _ = try res;
+        }
+    };
+    var w1 = Worker1{ .master = master, .work_dir = work_dir };
+    {
+        const th = try std.Thread.spawn(.{}, Worker1.run, .{&w1});
+        defer th.join();
+        var dp0 = try DpGroup.initFromListener(a, 2, server.socket.handle, 5);
+        defer dp0.deinit();
+        var s = SyntheticArch{};
+        const cfg0 = Config{ .work_dir = work_dir, .dp_world = 2, .dp_rank = 0, .dp_master = master, .lr = 0.25, .lr_schedule = .constant, .val_windows = 1, .batch_tokens = 1, .min_free_gb = 0 };
+        const plan = Ref{ .ptr = &s, .loadBatch = SyntheticArch.load, .windowCount = SyntheticArch.count, .windowTokens = SyntheticArch.length };
+        const adapter = Adapter{ .ptr = &s, .vtable = &SyntheticArch.table };
+        const params = try adapter.initParams(a);
+        defer types.freeParamBufs(a, params);
+        var opt = try optim.Optimizer.init(a, adapter.paramSpecs(), 0);
+        defer opt.deinit();
+        var trainer = Trainer{ .a = a, .io = t.io, .cfg = &cfg0, .adapter = adapter, .plan = plan, .dp = &dp0, .work = try Work.init(ta, work_dir), .params = params };
+        try expectError(error.TunePaused, trainer.train(&opt, ""));
+    }
+    try expectError(error.TunePaused, w1.err);
+    try t.expect(w1.state_seen);
+}
+
+test "tune_host: generation-specific best snapshots survive crash before or after state publish" {
+    const t = std.testing;
+    const a = t.allocator;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const ta = arena.allocator();
+    const root = try tmp.dir.realPathFileAlloc(t.io, ".", ta);
+
+    try tmp.dir.createDir(t.io, "pack", .default_dir);
+    try tmp.dir.createDir(t.io, "work", .default_dir);
+    {
+        var d = try tmp.dir.openDir(t.io, "pack", .{});
+        defer d.close(t.io);
+        try d.writeFile(t.io, .{ .sub_path = "config.json", .data = "{\"model_type\":\"deepseek_v41\"}" });
+        try d.writeFile(t.io, .{ .sub_path = "model.safetensors.index.json", .data = "{}" });
+        var b = pack_io.ShardBuilder.init(a);
+        defer b.deinit();
+        try b.add("x", "F32", &.{1}, std.mem.asBytes(&@as(f32, 0)));
+        try b.flush(t.io, d, "x.safetensors", &.{});
+    }
+    const pack_dir = try std.fs.path.join(ta, &.{ root, "pack" });
+    const work_dir = try std.fs.path.join(ta, &.{ root, "work" });
+    const work = try Work.init(ta, work_dir);
+    const json = "{\"run\":\"test\"}";
+    const rh = digest(json);
+
+    // Gen 1 is published at best.safetensors with best = 0.5, weight = 0.25.
+    const p1 = Progress{ .epoch = 0, .step = 1, .updates = 1, .target = 32, .best = 0.5, .scored = 0.5, .accepted = true, .best_gen = 1 };
+    {
+        var b = pack_io.ShardBuilder.init(a);
+        defer b.deinit();
+        try b.add("x", "F32", &.{1}, std.mem.asBytes(&@as(f32, 0.25)));
+        try p1.flush(t.io, work.best, &b, &rh);
+    }
+    // Gen 2 is written to best.2.safetensors with best = 0.25, weight = 0.75 (simulating pre-state-publish crash).
+    const p2 = Progress{ .epoch = 0, .step = 2, .updates = 2, .target = 32, .best = 0.25, .scored = 0.25, .accepted = true, .best_gen = 2 };
+    const gen2_path = try work.bestGenPath(ta, 2);
+    {
+        var b = pack_io.ShardBuilder.init(a);
+        defer b.deinit();
+        try b.add("x", "F32", &.{1}, std.mem.asBytes(&@as(f32, 0.75)));
+        try p2.flush(t.io, gen2_path, &b, &rh);
+    }
+
+    // Case A: state.safetensors still has p1 (gen 1) -> exportPack uses best.safetensors (0.25) cleanly.
+    const out1 = try std.fs.path.join(ta, &.{ root, "out1" });
+    try exportPack(a, t.io, &.{ .pack_dir = pack_dir, .work_dir = work_dir, .out_dir = out1, .export_which = .best }, work, p1, json);
+    const bytes1 = try tmp.dir.readFileAlloc(t.io, "out1/x.safetensors", ta, .limited(4096));
+    try t.expect(std.mem.endsWith(u8, bytes1, std.mem.asBytes(&@as(f32, 0.25))));
+
+    // Case B: state.safetensors has p2 (gen 2) before best.2.safetensors was promoted -> exportPack finds best.2.safetensors (0.75) cleanly.
+    const out2 = try std.fs.path.join(ta, &.{ root, "out2" });
+    try exportPack(a, t.io, &.{ .pack_dir = pack_dir, .work_dir = work_dir, .out_dir = out2, .export_which = .best }, work, p2, json);
+    const bytes2 = try tmp.dir.readFileAlloc(t.io, "out2/x.safetensors", ta, .limited(4096));
+    try t.expect(std.mem.endsWith(u8, bytes2, std.mem.asBytes(&@as(f32, 0.75))));
+
+    // Publishing p2 promotes best.2.safetensors -> best.safetensors and removes best.2.safetensors.
+    try work.publishSnapshots(t.io, p2);
+    try t.expect(!(try exists(t.io, gen2_path)));
+    const out3 = try std.fs.path.join(ta, &.{ root, "out3" });
+    try exportPack(a, t.io, &.{ .pack_dir = pack_dir, .work_dir = work_dir, .out_dir = out3, .export_which = .best }, work, p2, json);
+    const bytes3 = try tmp.dir.readFileAlloc(t.io, "out3/x.safetensors", ta, .limited(4096));
+    try t.expect(std.mem.endsWith(u8, bytes3, std.mem.asBytes(&@as(f32, 0.75))));
 }
