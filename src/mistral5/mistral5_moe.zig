@@ -885,7 +885,7 @@ test "mistral5 mix H128 matches standalone Fast8 on Nano and Flash" {
     }
 }
 
-test "mistral5 Flash non-NAX qmvFits and gateConfig accept 5632/1536/7168/512" {
+pub fn testFlashNonNaxMoeShapes() !void {
     const dev = @import("sushi_device");
     {
         const no_nax = dev.forceMatrix(false);
@@ -903,4 +903,8 @@ test "mistral5 Flash non-NAX qmvFits and gateConfig accept 5632/1536/7168/512" {
     try std.testing.expectEqual(@as(c_int, 1), gateConfig(512, 8).grid[1]);
     try std.testing.expectEqual(@as(c_int, 16 * 128), gateConfig(512, 64).grid[0]);
     try std.testing.expectEqual(@as(c_int, 4), gateConfig(512, 64).grid[1]);
+}
+
+test "mistral5 Flash non-NAX qmvFits and gateConfig accept 5632/1536/7168/512" {
+    try testFlashNonNaxMoeShapes();
 }

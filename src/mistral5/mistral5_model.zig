@@ -1335,8 +1335,12 @@ test "mistral5 greedy head CPU plain batch capacity" {
     try std.testing.expect(max_group_rows >= max_batch);
 }
 
-test "mistral5 non-NAX FAST8 head warm width matches NR=4 threshold for Flash and Nano" {
+pub fn testFlashFast8HeadWarmWidth() !void {
     try std.testing.expectEqual(@as(c_int, 2560), fast8HeadWarmWidth(262144));
     try std.testing.expectEqual(@as(c_int, 1032), fast8HeadWarmWidth(1024));
     try std.testing.expectEqual(@as(c_int, 1032), fast8HeadWarmWidth(2561));
+}
+
+test "mistral5 non-NAX FAST8 head warm width matches NR=4 threshold for Flash and Nano" {
+    try testFlashFast8HeadWarmWidth();
 }

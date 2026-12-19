@@ -988,7 +988,7 @@ test "M5 PAIR1 ragged group prefix selects the same expert as separate matrices"
     try std.testing.expectEqualSlices(u32, std.mem.bytesAsSlice(u32, std.mem.asBytes(&expected)), std.mem.bytesAsSlice(u32, std.mem.asBytes(&got)));
 }
 
-test "M5 PAIR1 Flash STQ rates (34/38/42/46/52) decode windows and map into m5_books" {
+pub fn testFlashNonNaxPair1() !void {
     try testPairWindows();
     try testPairDecode();
     const flash_rates = [_]u32{ 34, 38, 42, 46, 52 };
@@ -1009,4 +1009,8 @@ test "M5 PAIR1 Flash STQ rates (34/38/42/46/52) decode windows and map into m5_b
     try std.testing.expectEqual(Path.decode, selectPath(1, false));
     try std.testing.expectEqual(Path.decode, selectPath(24, false));
     try std.testing.expectEqual(Path.matrix, selectPath(25, false));
+}
+
+test "M5 PAIR1 Flash STQ rates (34/38/42/46/52) decode windows and map into m5_books" {
+    try testFlashNonNaxPair1();
 }
