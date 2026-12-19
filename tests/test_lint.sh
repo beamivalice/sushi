@@ -2796,6 +2796,35 @@ printf '%s\n' 'test "fixtures keep tests" {}' > "$TMP/t/src/ubench_report_fixtur
 printf '%s\n' '// test "comment only" {}' 'pub const s = "test \"string\" {}";' > "$TMP/t/src/ubench_shared.zig"
 expect_green "bench-no-tests allows ubench_report.zig, *_test.zig, and comments/strings in benches"
 
+# rule testing-expect-error
+tree
+printf '%s\n' 'const std = @import("std");' 'test "raw std" {' '    try std.testing.expectError(error.Boom, error.Boom);' '}' > "$TMP/t/src/p.zig"
+expect_red "raw std.testing.expectError" "src/p.zig:3:21 \[testing-expect-error\] raw_std: std.testing.expectError formats payloads"
+
+tree
+printf '%s\n' 'const std = @import("std");' 'const testing = std.testing;' 'test "alias testing" {' '    try testing.expectError(error.Boom, error.Boom);' '}' > "$TMP/t/src/p.zig"
+expect_red "testing.expectError alias" "src/p.zig:4:17 \[testing-expect-error\] alias_testing: testing.expectError formats payloads"
+
+tree
+printf '%s\n' 'const std = @import("std");' 'test "alias t" {' '    const t = std.testing;' '    try t.expectError(error.Boom, error.Boom);' '}' > "$TMP/t/src/p.zig"
+expect_red "local t = std.testing alias" "src/p.zig:4:11 \[testing-expect-error\] alias_t: t.expectError formats payloads"
+
+tree
+printf '%s\n' 'test "inline import" {' '    try @import("std").testing.expectError(error.Boom, error.Boom);' '}' > "$TMP/t/src/p.zig"
+expect_red "inline @import(\"std\").testing.expectError" "src/p.zig:2:32 \[testing-expect-error\] inline_import: std.testing.expectError formats payloads"
+
+tree
+printf '%s\n' 'const std = @import("std");' 'const ee = std.testing.expectError;' 'pub fn f() void { _ = ee; }' > "$TMP/t/src/p.zig"
+expect_red "aliased std.testing.expectError reference" "src/p.zig:2:24 \[testing-expect-error\] -: std.testing.expectError formats payloads"
+
+tree
+printf '%s\n' 'const std = @import("std");' 'const expectError = @import("test_expect.zig").expectError;' 'const te = @import("test_expect.zig");' \
+  'test "helper" {' '    try expectError(error.Boom, error.Boom);' '    try te.expectError(error.Boom, error.Boom);' '}' \
+  'test "local t" {' '    const t = std.testing;' '    _ = t;' '}' \
+  'const Fake = struct { fn expectError(_: Fake) void {} };' 'fn other(t: Fake) void {' '    t.expectError();' '}' > "$TMP/t/src/p.zig"
+printf '%s\n' 'const std = @import("std");' 'pub fn expectError(e: anyerror, a: anytype) !void { try std.testing.expectError(e, a); }' > "$TMP/t/src/test_expect.zig"
+expect_green "test_expect.expectError, test_expect.zig itself, and unrelated local t.expectError"
+
 # the allowlist
 tree
 printf '%s\n' 'const S = struct { x: u32 };' 'fn handleOf(s: *S) *S { return s; }' 'fn f(self: *const S) *S {' \

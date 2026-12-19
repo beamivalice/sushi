@@ -403,3 +403,45 @@ arch-test-scope src/vision_common.zig:qwen_pixel_minimum_cannot_raise_the_engine
 arch-test-scope src/vision_common.zig:qwen_roundHalfEven_matches_python_banker_s_rounding shared code tested at qwen4 geometry
 arch-test-scope src/vision_common.zig:qwen_smart_resize_honors_checkpoint_processor_pixel_bounds shared code tested at qwen4 geometry
 arch-test-scope src/vision_common.zig:qwen_smart_resize_matches_reference_table shared code tested at qwen4 geometry
+testing-expect-error src/expert_stream/bias_auto.zig:calibrator__rejects_invalid_geometry_and_handles_NaN_Inf_zero_subnormal_gaps_without_NaN_output existing std.testing.expectError site predating lint rule; migrate to test_expect.expectError
+testing-expect-error src/mistral5/mistral5_load.zig:mistral5_PAIR1_undeclared_group_fails_resident_and_streamed_plans existing testing.expectError site predating lint rule; migrate to test_expect.expectError
+testing-expect-error src/mistral5/mistral5_stream.zig:testPair1Waves existing t.expectError site predating lint rule; migrate to test_expect.expectError
+testing-expect-error src/prefix_policy.zig:prefix_policy__parseSizeArg_takes_any_case_mix_of_its_suffix_and_plain_digits_only existing t.expectError site predating lint rule; migrate to test_expect.expectError
+testing-expect-error src/tensor/arena.zig:arena__wide_band_refuses_reach_past_aligned_scratchCap_without_overlap_or_underflow existing t.expectError site predating lint rule; migrate to test_expect.expectError
+testing-expect-error src/tensor/pass.zig:pass_InlineStoreSet_handles_inline_inserts__deduplication__spill_past_16__remove__and_clear_reuse existing t.expectError site predating lint rule; migrate to test_expect.expectError
+testing-expect-error src/tensor/pass.zig:pass_Scheduler_commitPassWithSignal_defers_take_back_fn_until_open_pass_commits_so_OOM_dropStore_cannot_skip_open_pass existing t.expectError site predating lint rule; migrate to test_expect.expectError
+testing-expect-error src/tensor/pass.zig:pass_Scheduler_recovers_a_stalled_wait__drains_timing__and_switches_to_Metal_3_fences existing t.expectError site predating lint rule; migrate to test_expect.expectError
+testing-expect-error src/tensor/pass.zig:pass_Scheduler_waitUpto_runs_full_recovery_when_a_piggybacked_ended_pass_fails_and_keeps_untimed_clean existing t.expectError site predating lint rule; migrate to test_expect.expectError
+testing-expect-error src/tensor/pass.zig:the_double_switch_is_off_at_0__off_or_empty__names_a_kernel_by_its_text__and_refuses_a_number_or_other_characters existing std.testing.expectError site predating lint rule; migrate to test_expect.expectError
+testing-expect-error src/tensor/route_test.zig:a_slice_update_whose_write_was_refused_is_still_owed__the_next_read_of_the_result_writes_it existing t_std.expectError site predating lint rule; migrate to test_expect.expectError
+testing-expect-error src/tensor/route_test.zig:an_MLX_stream_inside_a_forward_of_the_engine_is_refused_by_name existing t_std.expectError site predating lint rule; migrate to test_expect.expectError
+testing-expect-error src/tensor/route_test.zig:an_op_the_engine_lacks__and_a_threadgroup_past_the_pipeline_s_limit__are_refused_by_name existing t_std.expectError site predating lint rule; migrate to test_expect.expectError
+testing-expect-error src/tensor/route_test.zig:engine_arange_gives_MLX_s_bytes_at_fractional_and_negative_steps_in_float32_and_int32__in_uint32__and_refuses_what_MLX_refuses existing t_std.expectError site predating lint rule; migrate to test_expect.expectError
+testing-expect-error src/tensor/route_test.zig:engine_quantized_matmul_handles_1_D_through_4_D_non_contiguous_broadcast_x_across_all_arms_and_leaks_zero_tensors_on_success_or_OOM existing t_std.expectError site predating lint rule; migrate to test_expect.expectError
+testing-expect-error src/tensor/route_test.zig:engine_quantized_products_refuse_by_name_and_reason_what_MLX_takes_and_the_port_does_not__and_a_negative_group_or_width existing t_std.expectError site predating lint rule; migrate to test_expect.expectError
+testing-expect-error src/text/json_grammar.zig:R5C_10__JSON_grammar_must_reject_invalid_lone_UTF_16_surrogate_escapes_that_fail_strict_std_json_parsing std-only leaf module under src/text/
+testing-expect-error src/text/json_grammar.zig:grammar_enforces_a__ref_into__defs_like_the_inlined_schema std-only leaf module under src/text/
+testing-expect-error src/text/json_grammar.zig:grammar_enforces_a_recursive__ref_at_every_depth std-only leaf module under src/text/
+testing-expect-error src/text/json_grammar.zig:grammar_enforces_enum_values std-only leaf module under src/text/
+testing-expect-error src/text/json_grammar.zig:grammar_rejects_float_in_integer_array std-only leaf module under src/text/
+testing-expect-error src/text/json_grammar.zig:grammar_rejects_missing_required std-only leaf module under src/text/
+testing-expect-error src/text/json_grammar.zig:grammar_rejects_unescaped_control_char_in_string std-only leaf module under src/text/
+testing-expect-error src/text/json_grammar.zig:grammar_rejects_unknown_property_when_additional_false std-only leaf module under src/text/
+testing-expect-error src/text/json_grammar.zig:grammar_respects_minItems_and_maxItems std-only leaf module under src/text/
+testing-expect-error src/text/json_grammar.zig:grammar_respects_minLength_and_maxLength std-only leaf module under src/text/
+testing-expect-error src/text/json_schema.zig:a_schema_the_parser_refuses_names_the_construct std-only leaf module under src/text/
+testing-expect-error src/text/json_schema.zig:schema_nesting_beyond_the_depth_limit_is_refused__ordinary_depth_parses std-only leaf module under src/text/
+testing-expect-error src/text/json_schema.zig:schema_pattern_count__cumulative_regex_state_budget__and_deep_regex_nesting_are_refused__M_88__M_05_ std-only leaf module under src/text/
+testing-expect-error src/text/json_schema.zig:type_list_length_cap_and_global_SchemaVisitBudget_refuse_adversarial_branching_schemas__M_43_ std-only leaf module under src/text/
+testing-expect-error src/text/json_schema.zig:unsupported_tuple_form_items_returns_error std-only leaf module under src/text/
+testing-expect-error src/text/regex.zig:backreferences_and_unsupported_escapes_return_explicit_compile_errors_instead_of_matching_literals__M_03_ std-only leaf module under src/text/
+testing-expect-error src/text/regex.zig:deeply_nested_regex_groups_fail_cleanly_instead_of_overflowing_stack__M_05_ std-only leaf module under src/text/
+testing-expect-error src/text/regex.zig:flattened_NFA_holds_flat_CSR_invariants_across_constructs_and_zero_edge_states std-only leaf module under src/text/
+testing-expect-error src/text/regex.zig:hex___xHH_and_unicode___uXXXX_escapes_work_outside_and_inside_char_classes__M_03_ std-only leaf module under src/text/
+testing-expect-error src/text/regex.zig:literal_multi_byte_UTF_8_atoms_quantify_as_whole_codepoints_and_______rejects_non_ASCII std-only leaf module under src/text/
+testing-expect-error src/text/regex.zig:possessive_quantifiers_return_UnsupportedConstruct_instead_of_degrading_to_greedy std-only leaf module under src/text/
+testing-expect-error src/text/regex.zig:repeat_counts_and_NFA_size_are_capped std-only leaf module under src/text/
+testing-expect-error src/text/regex.zig:single_pattern_state_count_and_caller_state_limits_are_enforced__M_88_ std-only leaf module under src/text/
+testing-expect-error src/text/tokenizer_tekken.zig:Tekken_ranks_override_leftmost_position__ties_choose_left__specials_choose_longest std-only leaf module under src/text/
+testing-expect-error src/text/tokenizer_tekken.zig:Tekken_revisits_newly_adjacent_pairs_and_rejects_corrupt_ranks std-only leaf module under src/text/
+testing-expect-error src/tp/rpc.zig:v1_and_v2_peers_cannot_join_a_v3_group_using_wide_RDMA_collectives existing @import("std").testing.expectError site predating lint rule; migrate to test_expect.expectError

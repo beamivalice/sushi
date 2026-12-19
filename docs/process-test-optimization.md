@@ -79,8 +79,18 @@ Zig's build runner (`Maker.zig`) shuffles direct step dependencies and drains `m
 - **Auto-scoped arch test domains:** The 6 arch-owned domains (`deepseek`, `qwen`, `hy4`, `step5`, `glm`, `mimo`) declare `.scoped_arch` and compile only their own architecture when `-Darchs` is unset, cutting compile time 37–57% and peak compile RSS 60–68%.
 - **3-way `test-host` split:** `test-host` compiles and runs as 3 parallel MLX-free binaries (`test-host-text`, `test-host-bills`, `test-host-core`) behind the `-Dtest-step=test-host` umbrella alias, cutting wall time 57% and peak RSS 71%.
 - **Zero-subprocess configure & shared cache:** Fast `/opt/homebrew/opt/<dep>` symlink version parsing and `SDKROOT` lookup avoid spawning `brew`/`xcrun` on every configure; worktrees reuse pure-Zig artifacts via `--cache-dir <dir>/zig-cache` (with sibling `<dir>/lib/mlx` symlink).
+- **Shared C/ObjC shim libs & single `ibv_shim` `translate-c` (#1221):** Compiles shared `.pic` static C/ObjC shim archives once and reuses a single `ibv_shim` `translate-c` module across targets instead of rebuilding per binary.
+- **Payload-discarding `test_expect.expectError` (#1227):** Replaces raw `std.testing.expectError` (whose `{any}` formatter instantiates large printers per payload type and inflates `ReleaseFast` compile RSS) with `src/test_expect.zig`'s type-name-only helper, enforced by the `testing-expect-error` lint rule.
+- **Fail-closed local step memoization (#1223):** `zig build test` and `test-host` cache passing step results by SHA-256 in `.zig-cache/test-results/`. Opt out with `-Dtest-cache=false` (passes `--no-test-cache`) or `SUSHI_TEST_CACHE=0`; inspect cache decisions with `SUSHI_TEST_CACHE_VERBOSE=1`. `tests/gate.sh` auto-bypasses via `SUSHI_TEST_LOG`.
 
-### 4. Test-Body Patterns (Zero Coverage Loss)
+### 4. Zero-MLX Shader Runner (`zig build test-litegpu`)
+
+`zig build test-litegpu` builds and runs a standalone pure-Metal GPU shader test runner (`src/litegpu_main.zig`) with zero MLX/libc++ linkage so shader correctness checks stay fast and safe alongside a live server:
+
+- **Memory safety guards:** Hard `32 MiB` GPU buffer cap (`canary.default_gpu_cap_bytes`) plus `64`-byte leading and trailing canary zones around payload buffers to catch 1-byte OOB writes on unaligned sizes.
+- **Targeting flags:** `-Dlite-arch=all|shared|dsv41|qwen4` selects the metallib suite(s) and `-Dlite-filter=<substr>` filters cases by name; supports `-Dtest-cache=false` to bypass memoization when enabled.
+
+### 5. Test-Body Patterns (Zero Coverage Loss)
 
 - **Parallel PSO specialization:** When a test compiles many independent Metal kernels or tile shapes, specialize pipelines concurrently before dispatching rather than compiling serially inside a loop.
 - **Fixture & warm sharing:** Reuse process-local held loads (`heldLoad` in `cooler_held_*_test.zig`), `ManifestCache` (keeping only `"served warm"` markers on repeated fault sweeps), or `loadLight` when a test only verifies ledger/admission state rather than served decode.
