@@ -2079,10 +2079,12 @@ test "tune_host: --json-out rejects protected pack/work/out/symlink paths withou
     const payload_b = "{\"writer\":\"B\",\"pad\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"}";
     var cw_a = ConcWriter{ .io = t.io, .path = conc_path, .payload = payload_a };
     var cw_b = ConcWriter{ .io = t.io, .path = conc_path, .payload = payload_b };
-    const th_a = try std.Thread.spawn(.{}, ConcWriter.run, .{&cw_a});
-    const th_b = try std.Thread.spawn(.{}, ConcWriter.run, .{&cw_b});
-    th_a.join();
-    th_b.join();
+    {
+        const th_a = try std.Thread.spawn(.{}, ConcWriter.run, .{&cw_a});
+        defer th_a.join();
+        const th_b = try std.Thread.spawn(.{}, ConcWriter.run, .{&cw_b});
+        defer th_b.join();
+    }
     try t.expectEqual(@as(?anyerror, null), cw_a.err);
     try t.expectEqual(@as(?anyerror, null), cw_b.err);
     const conc_final = try tmp.dir.readFileAlloc(t.io, "concurrent.json", ta, .limited(1024));
