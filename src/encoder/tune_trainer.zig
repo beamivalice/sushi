@@ -387,6 +387,10 @@ fn coverageWeights(a: Allocator, cfg: *const Config, adapter: Adapter, plan: Ref
 
 // Batch through the erased plan so custom adapters and file-backed plans use the same order.
 fn batches(a: Allocator, plan: Ref, start: usize, end: usize, budget: usize, seed: ?u64, rank: usize, world: usize) ![][]usize {
+    return batchesOpts(a, plan, start, end, budget, seed, rank, world, false);
+}
+
+fn batchesOpts(a: Allocator, plan: Ref, start: usize, end: usize, budget: usize, seed: ?u64, rank: usize, world: usize, ragged: bool) ![][]usize {
     const ids = try a.alloc(usize, std.math.divCeil(usize, (end - start) -| rank, world) catch unreachable);
     for (ids, 0..) |*id, i| id.* = start + rank + i * world;
     std.mem.sort(usize, ids, plan, struct {
@@ -397,17 +401,36 @@ fn batches(a: Allocator, plan: Ref, start: usize, end: usize, budget: usize, see
     var rng = std.Random.DefaultPrng.init(seed orelse 0);
     var list: std.ArrayList([]usize) = .empty;
     var pos: usize = 0;
-    while (pos < ids.len) {
-        const len = plan.windowTokens(plan.ptr, ids[pos]);
-        if (len == 0) return error.EmptyTuneWindow;
-        var stop = pos + 1;
-        while (stop < ids.len and plan.windowTokens(plan.ptr, ids[stop]) == len) stop += 1;
-        if (seed != null) rng.random().shuffle(usize, ids[pos..stop]);
-        const per = @max(1, budget / len);
-        while (pos < stop) {
-            const next = @min(pos +| per, stop);
+    if (ragged) {
+        // Greedily pack adjacent length-sorted windows into saturated token-budget super-batches.
+        while (pos < ids.len) {
+            const first_len = plan.windowTokens(plan.ptr, ids[pos]);
+            if (first_len == 0) return error.EmptyTuneWindow;
+            var batch_tok: usize = first_len;
+            var next = pos + 1;
+            while (next < ids.len) {
+                const wl = plan.windowTokens(plan.ptr, ids[next]);
+                if (wl == 0) return error.EmptyTuneWindow;
+                if (batch_tok +| wl > budget) break;
+                batch_tok += wl;
+                next += 1;
+            }
             try list.append(a, ids[pos..next]);
             pos = next;
+        }
+    } else {
+        while (pos < ids.len) {
+            const len = plan.windowTokens(plan.ptr, ids[pos]);
+            if (len == 0) return error.EmptyTuneWindow;
+            var stop = pos + 1;
+            while (stop < ids.len and plan.windowTokens(plan.ptr, ids[stop]) == len) stop += 1;
+            if (seed != null) rng.random().shuffle(usize, ids[pos..stop]);
+            const per = @max(1, budget / len);
+            while (pos < stop) {
+                const next = @min(pos +| per, stop);
+                try list.append(a, ids[pos..next]);
+                pos = next;
+            }
         }
     }
     if (seed != null) rng.random().shuffle([]usize, list.items);
@@ -570,9 +593,11 @@ const BatchPrefetcher = struct {
     const Slot = struct {
         tokens: []u32 = &.{},
         top: []u16 = &.{},
+        win_lens: []usize = &.{},
     };
     a: Allocator,
     plan: *const Plan,
+    ragged: bool = false,
     slots: [2]Slot = .{ .{}, .{} },
     next_slot: usize = 0,
     ids_buf: []usize = &.{},
@@ -582,8 +607,8 @@ const BatchPrefetcher = struct {
     result_err: ?anyerror = null,
     active: bool = false,
 
-    fn init(a: Allocator, plan: *const Plan) BatchPrefetcher {
-        return .{ .a = a, .plan = plan };
+    fn init(a: Allocator, plan: *const Plan, ragged: bool) BatchPrefetcher {
+        return .{ .a = a, .plan = plan, .ragged = ragged };
     }
 
     fn deinit(self: *BatchPrefetcher) void {
@@ -594,6 +619,7 @@ const BatchPrefetcher = struct {
         for (&self.slots) |*s| {
             if (s.tokens.len > 0) self.a.free(s.tokens);
             if (s.top.len > 0) self.a.free(s.top);
+            if (s.win_lens.len > 0) self.a.free(s.win_lens);
             s.* = .{};
         }
         if (self.ids_buf.len > 0) {
@@ -609,7 +635,11 @@ const BatchPrefetcher = struct {
             self.result_view = null;
             return;
         }
-        self.result_view = self.plan.loadBatchInto(self.a, self.ids_buf[0..self.ids_len], &slot.tokens, &slot.top) catch |err| {
+        const loaded = if (self.ragged)
+            self.plan.loadBatchIntoRagged(self.a, self.ids_buf[0..self.ids_len], &slot.tokens, &slot.top, &slot.win_lens)
+        else
+            self.plan.loadBatchInto(self.a, self.ids_buf[0..self.ids_len], &slot.tokens, &slot.top);
+        self.result_view = loaded catch |err| {
             self.result_err = err;
             return;
         };
@@ -821,7 +851,10 @@ const Trainer = struct {
             }
         } else if (ids.len != 0) {
             const t_l0 = std.Io.Timestamp.now(t.io, .awake);
-            var batch = try t.plan.loadBatch(t.plan.ptr, t.a, ids);
+            var batch = if (t.adapter.vtable.supports_ragged_batches and t.plan.loadBatchRagged != null)
+                try t.plan.loadBatchRagged.?(t.plan.ptr, t.a, ids)
+            else
+                try t.plan.loadBatch(t.plan.ptr, t.a, ids);
             defer batch.deinit(t.a);
             info.load_s = elapsedS(t.io, t_l0);
             const r = try t.adapter.forwardLossAndGrads(t.params, batch.view, t.cfg.head_chunk, target, grads);
@@ -851,7 +884,8 @@ const Trainer = struct {
         const tmp = arena.allocator();
         const n = t.plan.windowCount(t.plan.ptr);
         const end = n - cfg.val_windows;
-        const val = try batches(tmp, t.plan, end, n, cfg.eval_batch_tokens, null, t.dp.rank, t.dp.world);
+        const ragged = t.adapter.vtable.supports_ragged_batches;
+        const val = try batchesOpts(tmp, t.plan, end, n, cfg.eval_batch_tokens, null, t.dp.rank, t.dp.world, ragged);
         const specs = t.adapter.paramSpecs();
         var g_slab: ?tune_ops.ParamSlab = null;
         defer if (g_slab) |*s| s.deinit();
@@ -881,13 +915,23 @@ const Trainer = struct {
         while (p.epoch < cfg.epochs) {
             var epoch = std.heap.ArenaAllocator.init(a);
             defer epoch.deinit();
-            const order = try batches(epoch.allocator(), t.plan, 0, end, cfg.batch_tokens, cfg.seed +% p.epoch, 0, 1);
+            const order = try batchesOpts(epoch.allocator(), t.plan, 0, end, cfg.batch_tokens, cfg.seed +% p.epoch, 0, 1, ragged);
             const total = std.math.cast(u32, if (cfg.max_steps == 0) order.len else @min(cfg.max_steps, order.len)) orelse return error.TooManyTuneSteps;
             if (p.step > total) return error.InvalidTuneCheckpoint;
-            var prefetcher: ?BatchPrefetcher = if (t.real_plan) |rp| BatchPrefetcher.init(a, rp) else null;
+            var prefetcher: ?BatchPrefetcher = if (t.real_plan) |rp| BatchPrefetcher.init(a, rp, ragged) else null;
             defer if (prefetcher) |*pf| pf.deinit();
             if (prefetcher) |*pf| {
                 if (p.step < total) try pf.start(order[p.step], t.dp);
+            }
+            var dp_require_gpu = false;
+            if (t.dp.world > 1) {
+                var gpu_ready = [_]u64{@intFromBool(opt.isGpuReady())};
+                try t.dp.allSumU64Slice(&gpu_ready);
+                if (gpu_ready[0] == t.dp.world) {
+                    dp_require_gpu = true;
+                } else {
+                    opt.disableGpu();
+                }
             }
             while (p.step < total) {
                 const t_step0 = std.Io.Timestamp.now(t.io, .awake);
@@ -909,7 +953,7 @@ const Trainer = struct {
                 const ckpt_wait_s = elapsedS(t.io, t_cw0);
                 const t_opt0 = std.Io.Timestamp.now(t.io, .awake);
                 const scale = optim.lrScale(cfg.lr_schedule, p.step, total);
-                const outcome = if (testing and t.adapter.vtable == &SyntheticArch.table) syntheticStep(opt, t.params, grads, cfg, scale) else try opt.applyStepTry(t.params, grads, cfg, scale);
+                const outcome = if (testing and t.adapter.vtable == &SyntheticArch.table) syntheticStep(opt, t.params, grads, cfg, scale) else try opt.applyStepTryStrict(t.params, grads, cfg, scale, dp_require_gpu);
                 const optim_s = elapsedS(t.io, t_opt0);
                 if (outcome.nonfinite_units != 0) {
                     p.target *= 0.5;
@@ -1413,7 +1457,7 @@ test "tune_host: BatchPrefetcher ping-pong reuse and AsyncCheckpoint round-trip"
     var dp = try DpGroup.init(a, 1, 0, "", 1);
     defer dp.deinit();
 
-    var pf = BatchPrefetcher.init(a, &plan);
+    var pf = BatchPrefetcher.init(a, &plan, false);
     defer pf.deinit();
     const step0 = [_]usize{ 0, 2 };
     const step1 = [_]usize{1};
@@ -1476,7 +1520,7 @@ test "tune_host: 3-rank DP BatchPrefetcher sharding and gradient all-reduce pari
     const expected_short = [3]?[]const u32{ &.{ 20, 21 }, &.{ 50, 51 }, null };
     for (0..3) |r| {
         const fake_dp = DpGroup{ .allocator = a, .world = 3, .rank = @intCast(r) };
-        var pf = BatchPrefetcher.init(a, &plan);
+        var pf = BatchPrefetcher.init(a, &plan, false);
         defer pf.deinit();
         try pf.start(&step_full, &fake_dp);
         const v_full = (try pf.take()).?;

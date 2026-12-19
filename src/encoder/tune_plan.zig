@@ -207,13 +207,91 @@ pub const Plan = struct {
         return .{ .tokens = ids, .teacher_top_bf16 = rows, .seq_len = len, .batch_size = window_indices.len, .hidden_dim = self.hidden_dim };
     }
 
+    pub fn loadBatchRagged(self: *const Plan, a: std.mem.Allocator, window_indices: []const usize) !types.OwnedBatch {
+        var ids: []u32 = &.{};
+        errdefer if (ids.len > 0) a.free(ids);
+        var rows: []u16 = &.{};
+        errdefer if (rows.len > 0) a.free(rows);
+        var lens: []usize = &.{};
+        errdefer if (lens.len > 0) a.free(lens);
+        const view = try self.loadBatchIntoRagged(a, window_indices, &ids, &rows, &lens);
+        return .{ .tokens_owned = ids, .top_owned = rows, .win_lens_owned = lens, .view = view };
+    }
+
+    /// Loads variable-length windows contiguously (zero padding) into reusable buffers.
+    pub fn loadBatchIntoRagged(
+        self: *const Plan,
+        a: std.mem.Allocator,
+        window_indices: []const usize,
+        tokens_buf: *[]u32,
+        top_buf: *[]u16,
+        win_lens_buf: *[]usize,
+    ) !types.BatchView {
+        if (window_indices.len == 0) return error.InvalidBatch;
+        var count: usize = 0;
+        var max_len: usize = 0;
+        var uniform = true;
+        const first_len = if (window_indices[0] < self.windows.len) self.windows[window_indices[0]].tokens else return error.InvalidBatch;
+        for (window_indices) |i| {
+            if (i >= self.windows.len) return error.InvalidBatch;
+            const wl = self.windows[i].tokens;
+            if (wl == 0) return error.InvalidBatch;
+            if (wl != first_len) uniform = false;
+            if (wl > max_len) max_len = wl;
+            count = try std.math.add(usize, count, wl);
+        }
+        const top_len = try std.math.mul(usize, count, self.hidden_dim);
+        if (tokens_buf.len < count) {
+            const next = try a.alloc(u32, count);
+            if (tokens_buf.len > 0) a.free(tokens_buf.*);
+            tokens_buf.* = next;
+        }
+        if (top_buf.len < top_len) {
+            const next = try a.alloc(u16, top_len);
+            if (top_buf.len > 0) a.free(top_buf.*);
+            top_buf.* = next;
+        }
+        if (win_lens_buf.len < window_indices.len) {
+            const next = try a.alloc(usize, window_indices.len);
+            if (win_lens_buf.len > 0) a.free(win_lens_buf.*);
+            win_lens_buf.* = next;
+        }
+        const ids = tokens_buf.*[0..count];
+        const rows = top_buf.*[0..top_len];
+        const lens = win_lens_buf.*[0..window_indices.len];
+        var tok_off: usize = 0;
+        for (window_indices, 0..) |i, j| {
+            const wl = self.windows[i].tokens;
+            lens[j] = wl;
+            const off = self.windows[i].token_offset;
+            try pack.readAllChunked(self.tokens_file, self.io, std.mem.sliceAsBytes(ids[tok_off..][0..wl]), off * 4, pack.read_chunk);
+            const width = wl * self.hidden_dim;
+            try pack.readAllChunked(self.head, self.io, std.mem.sliceAsBytes(rows[tok_off * self.hidden_dim ..][0..width]), off * self.hidden_dim * 2, pack.read_chunk);
+            tok_off += wl;
+        }
+        return .{
+            .tokens = ids,
+            .teacher_top_bf16 = rows,
+            .seq_len = if (uniform) first_len else max_len,
+            .batch_size = window_indices.len,
+            .hidden_dim = self.hidden_dim,
+            .win_lens = if (uniform) &.{} else lens,
+        };
+    }
+
     pub fn planRef(self: *const Plan) types.PlanRef {
         return .{
             .ptr = self,
             .loadBatch = loadBatchErased,
+            .loadBatchRagged = loadBatchRaggedErased,
             .windowCount = windowCountErased,
             .windowTokens = windowTokensErased,
         };
+    }
+
+    fn loadBatchRaggedErased(ptr: *const anyopaque, a: std.mem.Allocator, window_indices: []const usize) anyerror!types.OwnedBatch {
+        const self: *const Plan = @ptrCast(@alignCast(ptr));
+        return self.loadBatchRagged(a, window_indices);
     }
 
     fn loadBatchErased(ptr: *const anyopaque, a: std.mem.Allocator, window_indices: []const usize) anyerror!types.OwnedBatch {

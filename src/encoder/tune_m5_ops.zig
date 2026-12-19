@@ -392,7 +392,7 @@ const batch_source = prelude ++ "\n" ++
     \\kernel void m5_mask(P,device const uint* indices [[buffer(1)]],device uint* mask [[buffer(2)]],ID){
     \\    mask+=id*p[0];
     \\    for(uint i=0;i<p[0];i++) mask[i]=0;
-    \\    for(uint i=0;i<min(id+1,p[1]);i++) mask[indices[id*p[1]+i]]++;
+    \\    for(uint i=0;i<min(p[2]+id+1,p[1]);i++) mask[indices[id*p[1]+i]]++;
     \\}
     \\kernel void m5_probs(P,OUT(1,s),OUT(2,dp),device const uint* mask [[buffer(3)]],ID){
     \\    uint r=id/32,l=id%32,T=p[0];
@@ -609,7 +609,7 @@ fn attentionGpu(op: Ops, a: Mqa, q: F, k: F, v: F, y: D, dy: ?F, dq: D, dk: D, d
     const kg = try work.bind(dk, false);
     const vg = try work.bind(dv, false);
     const pass = c.begin();
-    dispatch(c, pass, "m5_mask", t, .{ t, a.top_k }, &.{ ids, mask });
+    dispatch(c, pass, "m5_mask", t, .{ t, a.top_k, 0 }, &.{ ids, mask });
     mm(c, pass, qb, kb, scores, m, t, d, false, false);
     if (dy != null) mm(c, pass, grad, vb, dp, m, t, d, false, false);
     dispatch(c, pass, "m5_probs", m * 32, .{ t, m / t, bits(1 / @sqrt(fl(d))), @intFromBool(dy != null) }, &.{ scores, dp, mask });
@@ -2135,35 +2135,55 @@ pub const CmdStream = struct {
 
     /// Commits the open command buffer asynchronously without waiting for GPU completion.
     pub fn flush(self: *CmdStream) !void {
-        const p = self.pass orelse return;
-        self.pass = null;
+        if (self.pass == null) return;
         if (self.inflight_count >= max_inflight) {
-            if (self.inflight[0]) |oldest| {
-                try oldest.wait();
-            }
+            const oldest = self.inflight[0];
             for (0..max_inflight - 1) |i| self.inflight[i] = self.inflight[i + 1];
             self.inflight[max_inflight - 1] = null;
             self.inflight_count -= 1;
+            if (oldest) |c| try c.wait();
         }
+        const p = self.pass.?;
+        self.pass = null;
         self.inflight[self.inflight_count] = p.commit();
         self.inflight_count += 1;
         self.submissions += 1;
     }
 
-    /// Commits any open command buffer, waits for all in-flight work to complete,
-    /// and rewinds the internal scratch arena.
-    pub fn sync(self: *CmdStream) !void {
-        try self.flush();
+    /// Commits any open command buffer and waits for all in-flight work to complete
+    /// without rewinding `scratch` (caller reads scratch outputs, then calls `resetScratch()`).
+    pub fn waitInflight(self: *CmdStream) !void {
+        var first_err: ?anyerror = null;
+        self.flush() catch |err| {
+            first_err = err;
+            if (self.pass) |p| {
+                p.discard();
+                self.pass = null;
+            }
+        };
         for (self.inflight[0..self.inflight_count]) |*slot| {
             if (slot.*) |c| {
-                try c.wait();
                 slot.* = null;
+                c.wait() catch |err| {
+                    if (first_err == null) first_err = err;
+                };
             }
         }
         self.inflight_count = 0;
+        if (first_err) |err| return err;
+    }
+
+    pub fn resetScratch(self: *CmdStream) void {
         self.scratch.reset();
         self.table_buf = null;
         self.masks_buf = null;
+    }
+
+    /// Commits any open command buffer, waits for all in-flight work to complete,
+    /// and rewinds the internal scratch arena.
+    pub fn sync(self: *CmdStream) !void {
+        defer self.resetScratch();
+        try self.waitInflight();
     }
 
     fn allocScratch(self: *CmdStream, comptime T: type, count: usize) !GpuBuf {
@@ -2247,6 +2267,7 @@ const m5_gpu_entries = [_][:0]const u8{
     "m5g_index",
     "m5g_rope",
     "m5g_attend",
+    "m5g_fp8_blocks",
 };
 
 const m5_gpu_source = prelude ++ "\n" ++
@@ -2584,11 +2605,18 @@ const m5_gpu_source = prelude ++ "\n" ++
     \\    float w_sum = 0.f;
     \\    float w[16];
     \\    for (uint j = 0u; j < K; j++) {
-    \\        topk_ids[id * K + j] = best_id[j];
-    \\        w[j] = sig(row[best_id[j]]);
-    \\        w_sum += w[j];
+    \\        uint eid = best_id[j];
+    \\        if (eid >= E) {
+    \\            eid = j < E ? j : 0u;
+    \\            topk_ids[id * K + j] = eid;
+    \\            w[j] = 0.f;
+    \\        } else {
+    \\            topk_ids[id * K + j] = eid;
+    \\            w[j] = sig(row[eid]);
+    \\            w_sum += w[j];
+    \\        }
     \\    }
-    \\    float scale = routed_scale / w_sum;
+    \\    float scale = (w_sum > 0.f && isfinite(w_sum)) ? (routed_scale / w_sum) : 0.f;
     \\    for (uint j = 0u; j < K; j++) topk_w[id * K + j] = w[j] * scale;
     \\}
     \\// Router weighted mix forward: y[t,d] = bf(sum_{j<K} w[t,j] * exp_out[(t*K+j)*D + d], round_bf).
@@ -2615,6 +2643,7 @@ const m5_gpu_source = prelude ++ "\n" ++
     \\    float routed_scale = as_type<float>(p[3]);
     \\    if (!add_dl) {
     \\        for (uint e = lane; e < E; e += 32u) d_logits[row * E + e] = 0.f;
+    \\        simdgroup_barrier(mem_flags::mem_device);
     \\    }
     \\    float dw[16];
     \\    for (uint j = 0u; j < K; j++) {
@@ -2629,8 +2658,10 @@ const m5_gpu_source = prelude ++ "\n" ++
     \\        for (uint j = 0u; j < K; j++) avg += dw[j] * topk_w[row * K + j];
     \\        avg /= routed_scale;
     \\        for (uint j = 0u; j < K; j++) {
-    \\            uint idx = row * E + topk_ids[row * K + j];
+    \\            uint eid = topk_ids[row * K + j];
     \\            float wj = topk_w[row * K + j];
+    \\            if (wj == 0.f || eid >= E) continue;
+    \\            uint idx = row * E + eid;
     \\            d_logits[idx] += (dw[j] - avg) * wj * (1.f - sig(logits[idx]));
     \\        }
     \\    }
@@ -2817,6 +2848,26 @@ const m5_gpu_source = prelude ++ "\n" ++
     \\    }
     \\}
     \\// Sparse MQA attention fwd/bwd.
+    \\kernel void m5g_fp8_blocks(P, IN(1,x), OUT(2,y), ID) {
+    \\    uint blk = id / 32u, l = id % 32u;
+    \\    uint base = blk * 128u;
+    \\    float v0 = bf(x[base + l], 1u);
+    \\    float v1 = bf(x[base + l + 32u], 1u);
+    \\    float v2 = bf(x[base + l + 64u], 1u);
+    \\    float v3 = bf(x[base + l + 96u], 1u);
+    \\    float peak = simd_max(max(max(fabs(v0), fabs(v1)), max(fabs(v2), fabs(v3))));
+    \\    float scale = as_type<float>((as_type<uint>(peak / 448.f) + 0x7fffffu) & 0x7f800000u);
+    \\    float vals[4] = { v0, v1, v2, v3 };
+    \\    for (uint i = 0u; i < 4u; i++) {
+    \\        float a = (scale == 0.f) ? 0.f : (vals[i] / scale);
+    \\        float aa = fabs(a);
+    \\        uint b = as_type<uint>(aa);
+    \\        uint m = (b < (121u << 23u)) ? (as_type<uint>(aa + 16384.f) & 127u) : min(126u, ((b + 0x7ffffu + ((b >> 20u) & 1u)) >> 20u) - 960u);
+    \\        float val = (m < 8u) ? (float(m) / 512.f) : as_type<float>((m + 960u) << 20u);
+    \\        y[base + l + i * 32u] = (a < 0.f) ? (-val * scale) : (val * scale);
+    \\    }
+    \\}
+    \\
     \\kernel void m5g_attend(P, IN(1,q), IN(2,k), IN(3,v), device const uint* u_idx [[buffer(4)]],
     \\                       OUT(5,y), IN(6,dy), OUT(7,dq), OUT(8,dk), OUT(9,dv), ID) {
     \\    uint t = id / p[0], D = p[1], n = p[2], o = id * D;
@@ -3387,28 +3438,47 @@ pub fn dsaSparseMqaFwdGpu(stream: *CmdStream, a: MqaGpu, y: GpuBuf) !void {
     const has_rope = a.cos != null and a.sin != null and a.rope_dim > 0;
     var q_buf = a.q;
     var k_buf = a.k;
+    var v_buf = a.v;
     if (has_rope) {
         q_buf = try stream.allocScratch(f32, m * a.dim);
         k_buf = try stream.allocScratch(f32, a.t * a.dim);
         try stream.encode1D("m5g_rope", m, .{ a.dim, a.h, a.rope_dim, 0 }, &.{ a.q, q_buf, a.cos.?, a.sin.? });
         try stream.encode1D("m5g_rope", a.t, .{ a.dim, 1, a.rope_dim, 0 }, &.{ a.k, k_buf, a.cos.?, a.sin.? });
     }
+    if (a.storage == .fp8_kv) {
+        if (a.dim % 128 != 0) return error.InvalidShape;
+        const k_fp8 = try stream.allocScratch(f32, a.t * a.dim);
+        const v_fp8 = try stream.allocScratch(f32, a.t * a.dim);
+        try stream.encodeSimdRows("m5g_fp8_blocks", (a.t * a.dim) / 128, .{0}, &.{ k_buf, k_fp8 });
+        try stream.encodeSimdRows("m5g_fp8_blocks", (a.t * a.dim) / 128, .{0}, &.{ v_buf, v_fp8 });
+        k_buf = k_fp8;
+        v_buf = v_fp8;
+    }
     const scale = 1.0 / @sqrt(fl(a.dim));
-    if (!has_rope and a.t * a.h <= (128 << 20) / a.t and a.t <= 4 * a.top_k) {
-        const mask = try stream.allocScratch(u32, a.t * a.t);
-        const scores = try stream.allocScratch(f32, m * a.t);
-        try stream.encodeBatch("m5_mask", a.t, .{ a.t, a.top_k }, &.{ a.indices, mask }, &.{});
-        try encodeMmGpu(stream, q_buf, k_buf, scores, m, a.t, a.dim, false, false);
-        try stream.encodeBatch("m5_probs", m * 32, .{ a.t, a.h, bits(scale), 0 }, &.{ scores, scores, mask }, &.{});
-        try encodeMmGpu(stream, scores, a.v, y, m, a.dim, a.t, true, false);
-        if (a.storage != .fp32) try roundBf16Gpu(stream, y, m * a.dim);
+    if (!has_rope and a.t <= 4 * a.top_k) {
+        const q_chunk = @max(@as(usize, 1), @min(a.t, (32 << 20) / @max(a.h * a.t, 1)));
+        const mask = try stream.allocScratch(u32, q_chunk * a.t);
+        const scores = try stream.allocScratch(f32, q_chunk * a.h * a.t);
+        var q_start: usize = 0;
+        while (q_start < a.t) : (q_start += q_chunk) {
+            const qt = @min(q_chunk, a.t - q_start);
+            const mc_rows = qt * a.h;
+            const q_sub = q_buf.slice(f32, q_start * a.h * a.dim, mc_rows * a.dim);
+            const y_sub = y.slice(f32, q_start * a.h * a.dim, mc_rows * a.dim);
+            const idx_sub = a.indices.slice(u32, q_start * a.top_k, qt * a.top_k);
+            try stream.encodeBatch("m5_mask", qt, .{ a.t, a.top_k, q_start }, &.{ idx_sub, mask }, &.{});
+            try encodeMmGpu(stream, q_sub, k_buf, scores, mc_rows, a.t, a.dim, false, false);
+            try stream.encodeBatch("m5_probs", mc_rows * 32, .{ a.t, a.h, bits(scale), 0 }, &.{ scores, scores, mask }, &.{});
+            try encodeMmGpu(stream, scores, v_buf, y_sub, mc_rows, a.dim, a.t, true, false);
+            if (a.storage != .fp32) try roundBf16Gpu(stream, y_sub, mc_rows * a.dim);
+        }
         return;
     }
     try stream.encode1D(
         "m5g_attend",
         m,
         .{ a.h, a.dim, a.top_k, bits(scale), 0, @intFromBool(a.storage != .fp32) },
-        &.{ q_buf, k_buf, a.v, a.indices, y, y, y, y, y },
+        &.{ q_buf, k_buf, v_buf, a.indices, y, y, y, y, y },
     );
 }
 
@@ -3418,27 +3488,48 @@ pub fn dsaSparseMqaBwdGpu(stream: *CmdStream, a: MqaGpu, dy: GpuBuf, dq: GpuBuf,
     const has_rope = a.cos != null and a.sin != null and a.rope_dim > 0;
     var q_buf = a.q;
     var k_buf = a.k;
+    var v_buf = a.v;
     if (has_rope) {
         q_buf = try stream.allocScratch(f32, m * a.dim);
         k_buf = try stream.allocScratch(f32, a.t * a.dim);
         try stream.encode1D("m5g_rope", m, .{ a.dim, a.h, a.rope_dim, 0 }, &.{ a.q, q_buf, a.cos.?, a.sin.? });
         try stream.encode1D("m5g_rope", a.t, .{ a.dim, 1, a.rope_dim, 0 }, &.{ a.k, k_buf, a.cos.?, a.sin.? });
     }
+    if (a.storage == .fp8_kv) {
+        if (a.dim % 128 != 0) return error.InvalidShape;
+        const k_fp8 = try stream.allocScratch(f32, a.t * a.dim);
+        const v_fp8 = try stream.allocScratch(f32, a.t * a.dim);
+        try stream.encodeSimdRows("m5g_fp8_blocks", (a.t * a.dim) / 128, .{0}, &.{ k_buf, k_fp8 });
+        try stream.encodeSimdRows("m5g_fp8_blocks", (a.t * a.dim) / 128, .{0}, &.{ v_buf, v_fp8 });
+        k_buf = k_fp8;
+        v_buf = v_fp8;
+    }
     const scale = 1.0 / @sqrt(fl(a.dim));
-    if (!has_rope and a.t * a.h <= (128 << 20) / a.t and a.t <= 4 * a.top_k) {
-        const mask = try stream.allocScratch(u32, a.t * a.t);
-        const scores = try stream.allocScratch(f32, m * a.t);
-        const dp = try stream.allocScratch(f32, m * a.t);
-        const trans = try stream.allocScratch(f32, m * a.t);
-        try stream.encodeBatch("m5_mask", a.t, .{ a.t, a.top_k }, &.{ a.indices, mask }, &.{});
-        try encodeMmGpu(stream, q_buf, k_buf, scores, m, a.t, a.dim, false, false);
-        try encodeMmGpu(stream, dy, a.v, dp, m, a.t, a.dim, false, false);
-        try stream.encodeBatch("m5_probs", m * 32, .{ a.t, a.h, bits(scale), 1 }, &.{ scores, dp, mask }, &.{});
-        try encodeMmGpu(stream, dp, k_buf, dq, m, a.dim, a.t, true, false);
-        try stream.encodeBatch("m5_transpose", m * a.t, .{ a.t, m }, &.{ dp, trans }, &.{});
-        try encodeMmGpu(stream, trans, q_buf, dk, a.t, a.dim, m, true, false);
-        try stream.encodeBatch("m5_transpose", m * a.t, .{ a.t, m }, &.{ scores, trans }, &.{});
-        try encodeMmGpu(stream, trans, dy, dv, a.t, a.dim, m, true, false);
+    if (!has_rope and a.t <= 4 * a.top_k) {
+        const q_chunk = @max(@as(usize, 1), @min(a.t, (32 << 20) / @max(a.h * a.t, 1)));
+        const mask = try stream.allocScratch(u32, q_chunk * a.t);
+        const scores = try stream.allocScratch(f32, q_chunk * a.h * a.t);
+        const dp = try stream.allocScratch(f32, q_chunk * a.h * a.t);
+        const trans = try stream.allocScratch(f32, q_chunk * a.h * a.t);
+        var q_start: usize = 0;
+        while (q_start < a.t) : (q_start += q_chunk) {
+            const qt = @min(q_chunk, a.t - q_start);
+            const mc_rows = qt * a.h;
+            const q_sub = q_buf.slice(f32, q_start * a.h * a.dim, mc_rows * a.dim);
+            const dy_sub = dy.slice(f32, q_start * a.h * a.dim, mc_rows * a.dim);
+            const dq_sub = dq.slice(f32, q_start * a.h * a.dim, mc_rows * a.dim);
+            const idx_sub = a.indices.slice(u32, q_start * a.top_k, qt * a.top_k);
+            const add_kv = q_start != 0;
+            try stream.encodeBatch("m5_mask", qt, .{ a.t, a.top_k, q_start }, &.{ idx_sub, mask }, &.{});
+            try encodeMmGpu(stream, q_sub, k_buf, scores, mc_rows, a.t, a.dim, false, false);
+            try encodeMmGpu(stream, dy_sub, v_buf, dp, mc_rows, a.t, a.dim, false, false);
+            try stream.encodeBatch("m5_probs", mc_rows * 32, .{ a.t, a.h, bits(scale), 1 }, &.{ scores, dp, mask }, &.{});
+            try encodeMmGpu(stream, dp, k_buf, dq_sub, mc_rows, a.dim, a.t, true, false);
+            try stream.encodeBatch("m5_transpose", mc_rows * a.t, .{ a.t, mc_rows }, &.{ dp, trans }, &.{});
+            try encodeMmGpu(stream, trans, q_sub, dk, a.t, a.dim, mc_rows, true, add_kv);
+            try stream.encodeBatch("m5_transpose", mc_rows * a.t, .{ a.t, mc_rows }, &.{ scores, trans }, &.{});
+            try encodeMmGpu(stream, trans, dy_sub, dv, a.t, a.dim, mc_rows, true, add_kv);
+        }
         return;
     }
     try zeroGpu(stream, dk, a.t * a.dim);
@@ -3447,7 +3538,7 @@ pub fn dsaSparseMqaBwdGpu(stream: *CmdStream, a: MqaGpu, dy: GpuBuf, dq: GpuBuf,
         "m5g_attend",
         m,
         .{ a.h, a.dim, a.top_k, bits(scale), 1, @intFromBool(a.storage != .fp32) },
-        &.{ q_buf, k_buf, a.v, a.indices, dy, dy, dq, dk, dv },
+        &.{ q_buf, k_buf, v_buf, a.indices, dy, dy, dq, dk, dv },
     );
     if (has_rope) {
         try stream.encode1D("m5g_rope", m, .{ a.dim, a.h, a.rope_dim, 1 }, &.{ dq, dq, a.cos.?, a.sin.? });
@@ -3462,6 +3553,49 @@ fn encodeMmGpu(stream: *CmdStream, x: GpuBuf, w: GpuBuf, y: GpuBuf, m: usize, n:
     } else {
         try stream.encodeBatch("m5_mm", 0, params, &.{ x, w, y }, &.{});
     }
+}
+
+/// Coalesced FP32 GEMM appended to `CmdStream`:
+/// `c[m, n] (+)= op(a)[m, k] @ op(b)[k, n]`.
+pub fn gemmF32Gpu(
+    stream: *CmdStream,
+    a: GpuBuf,
+    b: GpuBuf,
+    c: GpuBuf,
+    m: usize,
+    n: usize,
+    k: usize,
+    trans_a: bool,
+    trans_b: bool,
+    add_c: bool,
+) !void {
+    if (m == 0 or n == 0 or k == 0) return;
+    if (!trans_a) {
+        // encodeMmGpu: trans=false means b is [n, k] (trans_b=true); trans=true means b is [k, n] (trans_b=false).
+        try encodeMmGpu(stream, a, b, c, m, n, k, !trans_b, add_c);
+        return;
+    }
+    // Transpose a from [k, m] -> a_t [m, k] into stream scratch.
+    const a_t = try stream.allocScratch(f32, m * k);
+    try stream.encodeBatch("m5_transpose", k * m, .{ m, k }, &.{ a, a_t }, &.{});
+    try encodeMmGpu(stream, a_t, b, c, m, n, k, !trans_b, add_c);
+}
+
+/// Coalesced chunked-KL log-sum-exp / gradient partition kernel appended to `CmdStream`.
+pub fn chunkedKlPartitionGpu(
+    stream: *CmdStream,
+    logits: GpuBuf,
+    ref: GpuBuf,
+    scales: GpuBuf,
+    stats: GpuBuf,
+    losses_out: GpuBuf,
+    m: usize,
+    n: usize,
+    phase: usize,
+    start: usize,
+) !void {
+    if (m == 0 or n == 0) return;
+    try stream.encodeBatch("m5_partition", m * 32, .{ n, phase, start }, &.{ logits, ref, scales, stats, losses_out }, &.{});
 }
 
 pub const Fast6Gpu = struct {
@@ -4454,4 +4588,11 @@ test "tune_gpu: tune_m5_ops chained multi-op layer sequence in 1 CB + timing vs 
         .{ @as(f64, @floatFromInt(sync_ns)) / 1e6, @as(f64, @floatFromInt(coal_ns)) / 1e6, speedup },
     );
     try std.testing.expect(coal_ns < sync_ns);
+}
+
+test "tune_host: M5 router zero-weight NaN guard and Q-chunked DSA source checks" {
+    try std.testing.expect(std.mem.indexOf(u8, m5_gpu_source, "if (wj == 0.f || eid >= E) continue;") != null);
+    try std.testing.expect(std.mem.indexOf(u8, m5_gpu_source, "simdgroup_barrier(mem_flags::mem_device);") != null);
+    try std.testing.expect(std.mem.indexOf(u8, m5_gpu_source, "w_sum > 0.f && isfinite(w_sum)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, batch_source, "min(p[2]+id+1,p[1])") != null);
 }
