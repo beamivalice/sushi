@@ -4739,7 +4739,7 @@ pub fn waitHead(m: *Model, logits: A, rows: usize) !void {
 pub var dry_greedy_heads_for_test: usize = 0;
 /// Set by `dsv41_plan.recordSweepAt`: `headLogits` runs after all 40 layers on `want == .last` (1 row),
 /// independent of chunk start `p0`. `wideNeed`'s `p0_hi` probe covers both greedy and non-greedy branches.
-pub var dry_skip_greedy_choose: bool = false;
+pub threadlocal var dry_skip_greedy_choose: bool = false;
 
 fn headLogits(m: *Model, p: *const Pass, want: Want) !A {
     const L = p.ids.len;
@@ -4751,7 +4751,7 @@ fn headLogits(m: *Model, p: *const Pass, want: Want) !A {
     const rows: usize = if (want == .last) 1 else L;
     const greedy = m.greedy_head and !m.want_logprobs;
     if (m.vocabSharded() and (want == .last or L == 1 or (m.logits_rows > 0 and rows <= @as(usize, @intCast(m.logits_rows)))) and
-        (if (m.adaptive_tp) (!dry_skip_greedy_choose and plan_api.choose(@src(), bool, greedy)) else greedy and plan_api.session.mode != .dry))
+        (if (m.adaptive_tp) (!(dry_skip_greedy_choose and plan_api.session.mode == .dry) and plan_api.choose(@src(), bool, greedy)) else greedy and plan_api.session.mode != .dry))
     {
         if (@import("builtin").is_test and plan_api.session.mode == .dry) dry_greedy_heads_for_test += 1;
         const mask_opt: ?A = if (m.use_suppress) m.suppress_slice else null;

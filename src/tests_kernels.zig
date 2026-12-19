@@ -25,6 +25,7 @@ test {
     _ = @import("kv_offload_gpu_test.zig");
     _ = @import("linear.zig");
     _ = @import("metal.zig");
+    _ = @import("metal_def.zig");
     _ = @import("metal_mlx.zig");
     _ = @import("mlx.zig");
     _ = @import("mlx_kernel_keys.zig");

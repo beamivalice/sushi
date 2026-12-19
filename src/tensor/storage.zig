@@ -444,10 +444,19 @@ pub const dry_ptr: [*]u8 = @ptrFromInt(page_bytes);
 
 var dry_store_pool: std.ArrayList(*Store) = .empty;
 
+pub fn dryStorePoolLen() usize {
+    return dry_store_pool.items.len;
+}
+
 pub fn deinitDryStorePool() void {
     for (dry_store_pool.items) |s| gpa.destroy(s);
     dry_store_pool.deinit(gpa);
     dry_store_pool = .empty;
+}
+
+pub fn freeDryStore(store: *Store) void {
+    if (store.origin.dry) |b| freeDryScratch(b);
+    gpa.destroy(store);
 }
 
 pub fn recycleDryStore(store: *Store) void {

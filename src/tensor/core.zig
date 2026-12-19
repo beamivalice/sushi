@@ -812,7 +812,7 @@ fn dropStore(store: *Store) void {
     const s = &state.?;
     if (recordingOn()) noteDeath(store);
     switch (store.origin) {
-        .dry => storage.recycleDryStore(store),
+        .dry => if (dry_store_pool_holds > 0 or dryOn()) storage.recycleDryStore(store) else storage.freeDryStore(store),
         .pool => |class| s.pool.dropPoolStore(store, class, &s.sched, execEnv(s), &peaks, peak_trace_hook, free_cap),
         .held => {},
         .arena => |a| arena_mgr.dropArenaStore(store, a.owner, a.at, a.len, a.host, &s.sched, execEnv(s), &arena_check.inner),
@@ -1134,6 +1134,24 @@ pub fn beginRecording(how: How, recorder: *plan.Recorder) Error!void {
     }
 }
 
+/// Refcount of scopes holding `storage`'s dry `Store` free-list across multiple dry recordings.
+/// When zero, `endRecording()` drains the pool automatically so unheld callers retain zero idle stores.
+var dry_store_pool_holds: usize = 0;
+
+pub fn holdDryStorePool() void {
+    dry_store_pool_holds += 1;
+}
+
+pub fn releaseDryStorePool() void {
+    std.debug.assert(dry_store_pool_holds > 0);
+    dry_store_pool_holds -= 1;
+    if (dry_store_pool_holds == 0 and !dryOn()) storage.deinitDryStorePool();
+}
+
+pub fn dryStorePoolLen() usize {
+    return storage.dryStorePoolLen();
+}
+
 /// The recording's end.
 pub fn endRecording() Error!void {
     if (dryOn()) {
@@ -1145,6 +1163,7 @@ pub fn endRecording() Error!void {
     into_taken = null;
     recording.deinit();
     recording = .{};
+    if (dry_store_pool_holds == 0) storage.deinitDryStorePool();
 }
 
 // ── Arena lifecycle & suspend/resume orchestration ──

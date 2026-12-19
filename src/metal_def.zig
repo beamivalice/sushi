@@ -235,6 +235,7 @@ pub const CfgCache = struct {
     pub fn deinit(self: *CfgCache) void {
         for (self.slots[0..self.len]) |s| _ = mlx.mlx_fast_metal_kernel_config_free(s.cfg);
         self.len = 0;
+        self.last = 0;
         self.tick = 0;
         self.hashes = @splat(0);
         self.used = @splat(0);
@@ -394,3 +395,58 @@ pub const NAX_HEADER =
     \\}
     \\
 ;
+
+test "metal_def CfgCache: MRU hit, non-MRU promotion, and deinit resets last before re-acquire" {
+    const t = std.testing;
+    var cache: CfgCache = .{};
+    defer cache.deinit();
+
+    const s0 = [_]c_int{ 16, 64 };
+    const s1 = [_]c_int{ 32, 64 };
+    const s2 = [_]c_int{ 64, 64 };
+    const o0 = [_]OutSpec{.{ .shape = &s0, .dt = .float32 }};
+    const o1 = [_]OutSpec{.{ .shape = &s1, .dt = .float32 }};
+    const o2 = [_]OutSpec{.{ .shape = &s2, .dt = .float32 }};
+    const ints0 = [_]Tmpl{.{ .name = "K", .v = 1 }};
+    const ints1 = [_]Tmpl{.{ .name = "K", .v = 2 }};
+    const dts = [_]TDtype{.{ .name = "T", .dt = .bfloat16 }};
+
+    // Populate two entries: last points at slot 1.
+    const a0 = try cache.acquire(&o0, .{ 64, 1, 1 }, .{ 32, 1, 1 }, &ints0, &dts);
+    try t.expect(a0.cached);
+    try t.expectEqual(@as(u8, 0), cache.last);
+    try t.expectEqual(@as(usize, 1), cache.builds);
+
+    const a1 = try cache.acquire(&o1, .{ 64, 1, 1 }, .{ 32, 1, 1 }, &ints1, &dts);
+    try t.expect(a1.cached);
+    try t.expectEqual(@as(u8, 1), cache.last);
+    try t.expectEqual(@as(usize, 2), cache.builds);
+
+    // Repeat slot 1: MRU fast-path hit without rebuilding.
+    const a1_hit = try cache.acquire(&o1, .{ 64, 1, 1 }, .{ 32, 1, 1 }, &ints1, &dts);
+    try t.expectEqual(a1.cfg.ctx, a1_hit.cfg.ctx);
+    try t.expectEqual(@as(u8, 1), cache.last);
+    try t.expectEqual(@as(usize, 2), cache.builds);
+
+    // Non-MRU hit on slot 0 promotes last back to 0 without rebuilding.
+    const a0_hit = try cache.acquire(&o0, .{ 64, 1, 1 }, .{ 32, 1, 1 }, &ints0, &dts);
+    try t.expectEqual(a0.cfg.ctx, a0_hit.cfg.ctx);
+    try t.expectEqual(@as(u8, 0), cache.last);
+    try t.expectEqual(@as(usize, 2), cache.builds);
+
+    // Advance last to slot 2, then deinit: last must reset to 0 so re-acquire never reads an out-of-bounds slot.
+    const a2 = try cache.acquire(&o2, .{ 64, 1, 1 }, .{ 32, 1, 1 }, &ints0, &dts);
+    try t.expect(a2.cached);
+    try t.expectEqual(@as(u8, 2), cache.last);
+
+    cache.deinit();
+    try t.expectEqual(@as(u8, 0), cache.len);
+    try t.expectEqual(@as(u8, 0), cache.last);
+    try t.expectEqual(@as(u64, 0), cache.tick);
+
+    const after = try cache.acquire(&o0, .{ 64, 1, 1 }, .{ 32, 1, 1 }, &ints0, &dts);
+    try t.expect(after.cached);
+    try t.expectEqual(@as(u8, 1), cache.len);
+    try t.expectEqual(@as(u8, 0), cache.last);
+    try t.expectEqual(@as(usize, 4), cache.builds);
+}

@@ -1161,7 +1161,7 @@ fn catalogDtypeIdx(dt: catalog.Dtype) usize {
         .float32 => 2,
         .int32 => 3,
         .uint32 => 4,
-        else => 0,
+        else => unreachable,
     };
 }
 
