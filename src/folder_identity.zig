@@ -22,48 +22,58 @@ pub const FolderId = struct {
             return id;
         } else |_| {}
 
-        // Lexical names: `.` and `//` vanish, `..` drops the name before it. Safe only because none of these exist.
-        var names: [64][]const u8 = undefined;
-        var n: usize = 0;
+        // Resolve existing ancestor symlinks before collapsing `..` so `<root>/symlink_sub/../missing`
+        // resolves to the symlink target's parent rather than `<root>/missing`.
+        var cur_buf: [std.fs.max_path_bytes]u8 = undefined;
+        var real_buf: [std.fs.max_path_bytes]u8 = undefined;
+        var cur_len: usize = 0;
+        var resolved_len: usize = 0;
+        if (std.fs.path.isAbsolute(path)) {
+            cur_buf[0] = '/';
+            cur_len = 1;
+            resolved_len = 1;
+        } else {
+            cur_len = std.Io.Dir.cwd().realPathFile(io, ".", &cur_buf) catch return error.InvalidFolderPath;
+            if (cur_len == 0) return error.InvalidFolderPath;
+            resolved_len = cur_len;
+        }
         var it = std.mem.tokenizeScalar(u8, path, '/');
         while (it.next()) |name| {
             if (std.mem.eql(u8, name, ".")) continue;
             if (std.mem.eql(u8, name, "..")) {
-                if (n == 0) {
-                    if (std.fs.path.isAbsolute(path)) continue;
-                    return error.InvalidFolderPath;
+                if (cur_len > 1) {
+                    const trimmed = std.mem.trimEnd(u8, cur_buf[0..cur_len], "/");
+                    if (std.mem.lastIndexOfScalar(u8, trimmed, '/')) |slash| {
+                        cur_len = if (slash == 0) 1 else slash;
+                    } else {
+                        cur_len = 1;
+                    }
+                    if (cur_len < resolved_len) resolved_len = cur_len;
                 }
-                n -= 1;
                 continue;
             }
-            if (n == names.len) return error.InvalidFolderPath;
-            names[n] = name;
-            n += 1;
-        }
-        const absolute = std.fs.path.isAbsolute(path);
-        var prefix: [std.fs.max_path_bytes]u8 = undefined;
-        var keep = n;
-        while (true) : (keep -= 1) {
-            var w = std.Io.Writer.fixed(&prefix);
-            if (absolute) w.writeByte('/') catch return error.InvalidFolderPath;
-            for (names[0..keep], 0..) |name, i| {
-                if (i > 0) w.writeByte('/') catch return error.InvalidFolderPath;
-                w.writeAll(name) catch return error.InvalidFolderPath;
+            const prev_len = cur_len;
+            const needs_slash = cur_len > 0 and cur_buf[cur_len - 1] != '/';
+            const sep_len: usize = if (needs_slash) 1 else 0;
+            if (cur_len + sep_len + name.len > cur_buf.len) return error.InvalidFolderPath;
+            if (needs_slash) {
+                cur_buf[cur_len] = '/';
+                cur_len += 1;
             }
-            const head = if (w.buffered().len == 0) "." else w.buffered();
-            if (std.Io.Dir.cwd().realPathFile(io, head, &id.buf)) |len| {
-                id.len = len;
-                break;
-            } else |_| {}
-            if (keep == 0) return error.InvalidFolderPath;
+            @memcpy(cur_buf[cur_len..][0..name.len], name);
+            cur_len += name.len;
+            if (prev_len == resolved_len) {
+                if (std.Io.Dir.cwd().realPathFile(io, cur_buf[0..cur_len], &real_buf)) |rn| {
+                    if (rn == 0 or rn > cur_buf.len) return error.InvalidFolderPath;
+                    @memcpy(cur_buf[0..rn], real_buf[0..rn]);
+                    cur_len = rn;
+                    resolved_len = rn;
+                } else |_| {}
+            }
         }
-        id.len = std.mem.trimEnd(u8, id.buf[0..id.len], "/").len;
-        for (names[keep..n]) |name| {
-            if (id.len + 1 + name.len > id.buf.len) return error.InvalidFolderPath;
-            id.buf[id.len] = '/';
-            @memcpy(id.buf[id.len + 1 ..][0..name.len], name);
-            id.len += 1 + name.len;
-        }
+        if (cur_len > 1) cur_len = std.mem.trimEnd(u8, cur_buf[0..cur_len], "/").len;
+        @memcpy(id.buf[0..cur_len], cur_buf[0..cur_len]);
+        id.len = cur_len;
         return id;
     }
 
@@ -101,4 +111,18 @@ test "FolderId: every spelling of one folder is one identity, and a missing fold
     try testing.expectEqualStrings(try std.fmt.bufPrint(&eb, "{s}/org/new", .{root}), made.bytes());
     try testing.expect(!exact.eql(&made));
     try testing.expect(!FolderId.unset.eql(&FolderId.unset));
+}
+
+test "FolderId: resolves existing symlink ancestor before collapsing .. in a missing tail" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "real/parent/sub");
+    try tmp.dir.symLink(io, "real/parent/sub", "link_sub", .{ .is_directory = true });
+    var rb: [std.fs.max_path_bytes]u8 = undefined;
+    const root = rb[0..try tmp.dir.realPath(io, &rb)];
+
+    const got = try idAt(root, "{s}/link_sub/../missing");
+    var eb: [std.fs.max_path_bytes]u8 = undefined;
+    try testing.expectEqualStrings(try std.fmt.bufPrint(&eb, "{s}/real/parent/missing", .{root}), got.bytes());
 }

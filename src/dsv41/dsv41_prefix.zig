@@ -762,7 +762,7 @@ pub fn diskLayoutKey(allocator: std.mem.Allocator, config: *const @import("../mo
         (if (lp.depth > 1 or lp.meta.control) .{
             .digest = lp.digest,
             .depth = @intCast(lp.depth),
-            .cd_omega_bits = @bitCast(lp.cd_omega),
+            .cd_omega_bits = @bitCast(@as(f32, if (lp.cd_omega == 0.0) 0.0 else lp.cd_omega)),
             .cd_ref = @backingInt(lp.cd_ref),
             .early_exit_cos_bits = if (lp.earlyExitActive()) @bitCast(lp.early_exit_cos) else 0,
             .ring_window = lp.ring_window,

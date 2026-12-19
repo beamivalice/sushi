@@ -268,6 +268,7 @@ pub fn router(sc: *Scope, ctx: MoeCtx, li: usize, h: A, img: A, bos: BosBias, mi
         if (vl.ctx != null) bias = try bsc.where(try bsc.expand(img, -1), vl, bias);
     }
     if (needsRowBias(ly, bos.kind)) bias = try bsc.where(try bsc.expand(bos.mask, -1), ly.gate_bias, bias);
+    const sample_bias = bias;
     // An expert the layer's cache lacks scores lower in a decode-width text pick; the weights stay unbiased.
     if (img.ctx == null and li < c.layers and rows <= exl3.kernels.DECODE_ROWS_MAX) switch (ctx.experts.*) {
         .hook => |hk| if (mlx.engine.isStream(sc.s)) {
@@ -303,7 +304,7 @@ pub fn router(sc: *Scope, ctx: MoeCtx, li: usize, h: A, img: A, bos: BosBias, mi
             try gateLogitsWide(sc, h, ly.gate_w);
         // `--expert-cache-bias auto`: real decode-width picks feed the per-layer gap calibrator in score space.
         if (rows <= 16 and img.ctx == null and li < c.layers and plan_api.session.mode != .dry) switch (ctx.experts.*) {
-            .hook => |hk| sampleRouterGaps(sc.a, hk, li, logits, pickBias(ly, bos.kind, false), c.experts, false),
+            .hook => |hk| sampleRouterGaps(sc.a, hk, li, logits, sample_bias, c.experts, false),
             else => {},
         };
         var r = if (mix) |mx| blk: {
@@ -330,7 +331,7 @@ pub fn router(sc: *Scope, ctx: MoeCtx, li: usize, h: A, img: A, bos: BosBias, mi
     const scores = try sc.op1(mlx.mlx_sqrt, try sc.op2(mlx.mlx_logaddexp, logits, try sc.f(0)));
     // `--expert-cache-bias auto`: real decode-width picks feed the per-layer gap calibrator in score space.
     if (rows <= 16 and img.ctx == null and li < c.layers and plan_api.session.mode != .dry) switch (ctx.experts.*) {
-        .hook => |hk| sampleRouterGaps(sc.a, hk, li, scores, pickBias(ly, bos.kind, false), c.experts, true),
+        .hook => |hk| sampleRouterGaps(sc.a, hk, li, scores, sample_bias, c.experts, true),
         else => {},
     };
     const idx = try w_mod.topkRows(sc, ctx.fused, try sc.add(scores, bias), K);
@@ -392,7 +393,8 @@ fn sampleRouterGaps(allocator: std.mem.Allocator, hk: w_mod.Experts.Hook, li: us
     defer mlx.dropLatchedErrorUnless(had);
     const vals = sc_mod.hostResultF32Async(arr) catch return;
     if (experts < 2) return;
-    const bvals: ?[]const f32 = if (bias_arr.ctx != null and mlx.mlx_array_dtype(bias_arr) == .float32 and mlx.mlx_array_size(bias_arr) == experts)
+    const bsize = if (bias_arr.ctx != null and mlx.mlx_array_dtype(bias_arr) == .float32) mlx.mlx_array_size(bias_arr) else 0;
+    const bvals: ?[]const f32 = if (bsize == experts or bsize == vals.len)
         sc_mod.hostResultF32Async(bias_arr) catch null
     else
         null;
@@ -409,7 +411,8 @@ fn sampleRouterGaps(allocator: std.mem.Allocator, hk: w_mod.Experts.Hook, li: us
     defer if (experts > stack_buf.len) allocator.free(row_buf);
     for (0..rows) |r| {
         const src = vals[r * experts ..][0..experts];
-        if (bvals) |bv| {
+        if (bvals) |all_b| {
+            const bv = if (all_b.len == vals.len) all_b[r * experts ..][0..experts] else all_b;
             for (src, bv, row_buf) |x, b, *dst| dst.* = (if (is_scores) x else sqrtSoftplus(x)) + b;
         } else {
             for (src, row_buf) |x, *dst| dst.* = sqrtSoftplus(x);
@@ -509,7 +512,8 @@ pub fn segFfnIn(sc: *Scope, ctx: MoeCtx, li: usize, x_attn: A, a: A, expanded: b
     );
     // --expert-cache-bias auto: the fused kernel already wrote router scores (`sqrt(softplus(z))`); sample
     // them (throttled per layer by the engine) so plain decode calibrates without unfusing anything.
-    if (li < c.layers and plan_api.session.mode != .dry and sfi.scores.ctx != null) switch (ctx.experts.*) {
+    // Skip `.mixed` batches here because `segFfnIn` uses a single 1D bias vector across all rows.
+    if (li < c.layers and plan_api.session.mode != .dry and sfi.scores.ctx != null and !needsRowBias(ly, bos.kind)) switch (ctx.experts.*) {
         .hook => |hk| sampleRouterGaps(sc.a, hk, li, sfi.scores, pickBias(ly, bos.kind, false), c.experts, true),
         else => {},
     };

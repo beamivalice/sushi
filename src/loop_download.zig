@@ -131,6 +131,8 @@ const ProbeCacheEntry = struct {
     folder: FolderId = .unset,
     catalog_idx: usize = 0,
     dir_mtime: i96 = 0,
+    idx_mtime: i96 = 0,
+    idx_size: u64 = 0,
     sig_mtime: i96 = 0,
     sig_size: u64 = 0,
     matched: bool = false,
@@ -140,6 +142,12 @@ var mu: std.c.pthread_mutex_t = .{};
 var jobs: std.ArrayList(*Job) = .empty;
 const catalog_slots: usize = @max(1, loop_spec.official_catalog.len);
 var upstream_cache: [catalog_slots]UpstreamCacheEntry = @splat(.{});
+var manifest_pids: [catalog_slots]?std.posix.pid_t = @splat(null);
+var manifest_cancels: [catalog_slots]std.atomic.Value(bool) = blk: {
+    var arr: [catalog_slots]std.atomic.Value(bool) = undefined;
+    for (&arr) |*c| c.* = .init(false);
+    break :blk arr;
+};
 var probe_cache: std.ArrayList(ProbeCacheEntry) = .empty;
 var test_weight_probe_override: ?bool = null;
 var stopping = false;
@@ -177,9 +185,10 @@ pub fn start() void {
     lock();
     defer unlock();
     stopping = false;
+    for (&manifest_cancels) |*c| c.store(false, .monotonic);
 }
 
-/// Server shutdown hook: signals any active loop download curl process to terminate and blocks new ones.
+/// Server shutdown hook: signals any active loop download or manifest-check curl process to terminate and blocks new ones.
 pub fn stop() void {
     lock();
     defer unlock();
@@ -188,6 +197,20 @@ pub fn stop() void {
         j.cancel.store(true, .monotonic);
         if (j.pid) |pid| _ = std.c.kill(pid, .TERM);
     }
+    for (&manifest_pids, &manifest_cancels) |pid_opt, *c| {
+        c.store(true, .monotonic);
+        if (pid_opt) |pid| _ = std.c.kill(pid, .TERM);
+    }
+}
+
+/// True iff any loop adapter download/update worker is actively running (fail-closed fallback when `FolderId.of` fails).
+pub fn hasAnyActiveJob() bool {
+    lock();
+    defer unlock();
+    for (jobs.items) |j| {
+        if (j.isActive() or j.running) return true;
+    }
+    return false;
 }
 
 /// Whether a loop download worker is currently reading the registry; waited on by `server.stopServing`.
@@ -324,7 +347,7 @@ const RemoteManifest = struct {
 };
 
 /// Fetches ONLY the lightweight `< 2 KB` remote manifest JSON + `X-Repo-Commit` header from Hugging Face.
-fn fetchRemoteManifest(allocator: Allocator, io: std.Io, entry: *const loop_spec.CatalogEntry) !RemoteManifest {
+fn fetchRemoteManifest(allocator: Allocator, io: std.Io, catalog_idx: usize, entry: *const loop_spec.CatalogEntry) !RemoteManifest {
     const tmp_dir = if (std.c.getenv("TMPDIR")) |t| std.mem.trimEnd(u8, std.mem.span(t), "/") else "/tmp";
     const seq = hf_header_seq.fetchAdd(1, .monotonic);
     const body_path = try std.fmt.allocPrint(allocator, "{s}/sushi-loop-chk-{d}-{d}.json", .{ tmp_dir, std.c.getpid(), seq });
@@ -360,6 +383,12 @@ fn fetchRemoteManifest(allocator: Allocator, io: std.Io, entry: *const loop_spec
     if (auth.arg) |hdr| try argv.appendSlice(allocator, &.{ "-H", hdr });
     try argv.append(allocator, url);
 
+    {
+        lock();
+        defer unlock();
+        if (stopping) return error.ShuttingDown;
+        manifest_cancels[catalog_idx].store(false, .monotonic);
+    }
     var child = std.process.spawn(io, .{
         .argv = argv.items,
         .stdin = .ignore,
@@ -368,6 +397,22 @@ fn fetchRemoteManifest(allocator: Allocator, io: std.Io, entry: *const loop_spec
     }) catch return error.FetchFailed;
     body_file.close(io);
     body_open = false;
+    const pid = child.id.?;
+    {
+        lock();
+        defer unlock();
+        if (stopping) {
+            child.kill(io);
+            return error.ShuttingDown;
+        }
+        manifest_pids[catalog_idx] = pid;
+    }
+    waitExitedUnreaped(pid, &manifest_cancels[catalog_idx]);
+    {
+        lock();
+        defer unlock();
+        manifest_pids[catalog_idx] = null;
+    }
     const term = child.wait(io) catch return error.FetchFailed;
     switch (term) {
         .exited => |code| if (code != 0) return error.FetchFailed,
@@ -393,7 +438,7 @@ fn fetchRemoteManifest(allocator: Allocator, io: std.Io, entry: *const loop_spec
 fn checkOneUpstreamBody(io: std.Io, idx: usize) bool {
     if (comptime loop_spec.official_catalog.len == 0) return false;
     const entry = &loop_spec.official_catalog[idx];
-    var remote = fetchRemoteManifest(gpa, io, entry) catch null;
+    var remote = fetchRemoteManifest(gpa, io, idx, entry) catch null;
     defer if (remote) |*r| r.deinit(gpa);
     const now = io_util.nowMsMonotonic(io);
     const ok = remote != null;
@@ -562,19 +607,35 @@ pub fn statusFor(allocator: Allocator, io: std.Io, model_path: []const u8, baked
     };
 }
 
-fn weightProbeSignature(io: std.Io, model_path: []const u8, probe: loop_spec.WeightProbe) struct { dir_mtime: i96, mtime: i96, size: u64 } {
+const ProbeSig = struct { dir_mtime: i96, idx_mtime: i96, idx_size: u64, mtime: i96, size: u64 };
+
+fn weightProbeSignature(allocator: Allocator, io: std.Io, model_path: []const u8, probe: loop_spec.WeightProbe) ProbeSig {
     var dir = if (std.fs.path.isAbsolute(model_path))
-        std.Io.Dir.openDirAbsolute(io, model_path, .{}) catch return .{ .dir_mtime = 0, .mtime = 0, .size = 0 }
+        std.Io.Dir.openDirAbsolute(io, model_path, .{}) catch return .{ .dir_mtime = 0, .idx_mtime = 0, .idx_size = 0, .mtime = 0, .size = 0 }
     else
-        std.Io.Dir.cwd().openDir(io, model_path, .{}) catch return .{ .dir_mtime = 0, .mtime = 0, .size = 0 };
+        std.Io.Dir.cwd().openDir(io, model_path, .{}) catch return .{ .dir_mtime = 0, .idx_mtime = 0, .idx_size = 0, .mtime = 0, .size = 0 };
     defer dir.close(io);
     const dir_mtime: i96 = if (dir.stat(io)) |ds| ds.mtime.nanoseconds else |_| 0;
     if (probe.fast_shard) |shard| {
-        if (dir.statFile(io, shard, .{})) |st| return .{ .dir_mtime = dir_mtime, .mtime = st.mtime.nanoseconds, .size = st.size } else |_| {}
+        if (dir.statFile(io, shard, .{})) |st| return .{ .dir_mtime = dir_mtime, .idx_mtime = 0, .idx_size = 0, .mtime = st.mtime.nanoseconds, .size = st.size } else |_| {}
     }
-    if (dir.statFile(io, "model.safetensors.index.json", .{})) |st| return .{ .dir_mtime = dir_mtime, .mtime = st.mtime.nanoseconds, .size = st.size } else |_| {}
-    if (dir.statFile(io, "model.safetensors", .{})) |st| return .{ .dir_mtime = dir_mtime, .mtime = st.mtime.nanoseconds, .size = st.size } else |_| {}
-    return .{ .dir_mtime = dir_mtime, .mtime = 0, .size = 0 };
+    if (dir.statFile(io, "model.safetensors.index.json", .{})) |idx_st| {
+        if (loop_spec.findShardInIndex(allocator, io, dir, probe.tensor_name)) |shard| {
+            defer allocator.free(shard);
+            if (dir.statFile(io, shard, .{})) |st| {
+                return .{
+                    .dir_mtime = dir_mtime,
+                    .idx_mtime = idx_st.mtime.nanoseconds,
+                    .idx_size = idx_st.size,
+                    .mtime = st.mtime.nanoseconds,
+                    .size = st.size,
+                };
+            } else |_| {}
+        }
+        return .{ .dir_mtime = dir_mtime, .idx_mtime = idx_st.mtime.nanoseconds, .idx_size = idx_st.size, .mtime = 0, .size = 0 };
+    } else |_| {}
+    if (dir.statFile(io, "model.safetensors", .{})) |st| return .{ .dir_mtime = dir_mtime, .idx_mtime = 0, .idx_size = 0, .mtime = st.mtime.nanoseconds, .size = st.size } else |_| {}
+    return .{ .dir_mtime = dir_mtime, .idx_mtime = 0, .idx_size = 0, .mtime = 0, .size = 0 };
 }
 
 fn matchesWeightProbeCached(
@@ -588,13 +649,14 @@ fn matchesWeightProbeCached(
         if (test_weight_probe_override) |v| return v;
     }
     const fid = FolderId.of(io, model_path) catch null;
-    const sig = weightProbeSignature(io, model_path, probe);
+    const sig = weightProbeSignature(allocator, io, model_path, probe);
     if (fid) |f| {
         lock();
         defer unlock();
         for (probe_cache.items) |entry| {
             if (entry.catalog_idx == catalog_idx and entry.folder.eql(&f) and
                 entry.dir_mtime == sig.dir_mtime and
+                entry.idx_mtime == sig.idx_mtime and entry.idx_size == sig.idx_size and
                 entry.sig_mtime == sig.mtime and entry.sig_size == sig.size)
             {
                 return entry.matched;
@@ -608,6 +670,8 @@ fn matchesWeightProbeCached(
         for (probe_cache.items) |*entry| {
             if (entry.catalog_idx == catalog_idx and entry.folder.eql(&f)) {
                 entry.dir_mtime = sig.dir_mtime;
+                entry.idx_mtime = sig.idx_mtime;
+                entry.idx_size = sig.idx_size;
                 entry.sig_mtime = sig.mtime;
                 entry.sig_size = sig.size;
                 entry.matched = matched;
@@ -619,6 +683,8 @@ fn matchesWeightProbeCached(
             .folder = f,
             .catalog_idx = catalog_idx,
             .dir_mtime = sig.dir_mtime,
+            .idx_mtime = sig.idx_mtime,
+            .idx_size = sig.idx_size,
             .sig_mtime = sig.mtime,
             .sig_size = sig.size,
             .matched = matched,
@@ -1055,6 +1121,29 @@ pub fn startDownload(
     var canon_buf: [std.fs.max_path_bytes]u8 = undefined;
     const canon_path = canonicalizeDirInto(io, model_path, &canon_buf);
     const folder = try FolderId.of(io, canon_path);
+    const already_baked = !is_update and loop_spec.hasBakedAdapter(io, canon_path);
+
+    const job = try reserveDownloadJob(io, model_id, canon_path, folder, entry, is_update, already_baked) orelse {
+        return if (already_baked) .already_installed else .already_downloading;
+    };
+    spawnReservedJob(io, job) catch |err| {
+        dropReservedJob(job);
+        return err;
+    };
+    return .started;
+}
+
+fn reserveDownloadJob(
+    _: std.Io,
+    model_id: []const u8,
+    canon_path: []const u8,
+    folder: FolderId,
+    entry: *const loop_spec.CatalogEntry,
+    is_update: bool,
+    already_baked: bool,
+) !?*Job {
+    const new_job = if (already_baked) null else try Job.create(gpa, model_id, canon_path, folder, entry, is_update);
+    errdefer if (new_job) |j| j.destroy();
 
     lock();
     defer unlock();
@@ -1064,21 +1153,36 @@ pub fn startDownload(
     while (i < jobs.items.len) {
         const j = jobs.items[i];
         if (std.mem.eql(u8, j.model_path, canon_path) or j.folder.eql(&folder)) {
-            if (j.isActive() or j.running) return .already_downloading;
+            if (j.isActive() or j.running) {
+                if (new_job) |nj| nj.destroy();
+                return null;
+            }
             _ = jobs.orderedRemove(i);
             j.destroy();
         } else i += 1;
     }
 
-    if (!is_update and loop_spec.hasBakedAdapter(io, canon_path)) return .already_installed;
+    if (already_baked) return null;
+    const job = new_job.?;
+    try jobs.append(gpa, job);
+    return job;
+}
 
-    const job = try Job.create(gpa, model_id, canon_path, folder, entry, is_update);
-    errdefer job.destroy();
-    try jobs.ensureUnusedCapacity(gpa, 1);
+fn spawnReservedJob(io: std.Io, job: *Job) !void {
     const t = try std.Thread.spawn(.{}, workerRun, .{ io, job });
     t.detach();
-    jobs.appendAssumeCapacity(job);
-    return .started;
+}
+
+fn dropReservedJob(job: *Job) void {
+    lock();
+    defer unlock();
+    for (jobs.items, 0..) |j, i| {
+        if (j == job) {
+            _ = jobs.orderedRemove(i);
+            break;
+        }
+    }
+    job.destroy();
 }
 
 // ── HTTP Routes: POST /v1/models/loop/download & POST /v1/models/loop/check ──
@@ -1123,9 +1227,11 @@ fn parseCheckModelId(arena: Allocator, body: []const u8) error{InvalidRequest}!?
     return mv.string;
 }
 
-/// Starts a loop adapter download only if `entry` is still listed in `registry` and not mid-delete.
-/// Holds `registry.mutex` across the check and `startDownload` (lock order: `registry.mutex -> loop_download.mu`)
-/// so a concurrent `deleteModelWithSettings` cannot race with spawning a download worker.
+/// Starts a loop adapter download only if `entry` is still listed in `registry`, not mid-delete,
+/// still resolves to the same canonical `FolderId`, and is not blocked (e.g. symlinked into HF cache).
+/// Disk I/O (`canonicalizeDirInto`, `hasBakedAdapter`, `blockedReason`) and `Thread.spawn` run
+/// outside `registry.mutex` and `loop_download.mu`; only the final listing + folder-identity check
+/// and job reservation hold `registry.mutex -> loop_download.mu`.
 fn startDownloadIfListed(
     io: std.Io,
     registry: *ModelRegistry,
@@ -1135,10 +1241,29 @@ fn startDownloadIfListed(
     cat_entry: *const loop_spec.CatalogEntry,
     is_update: bool,
 ) !StartOutcome {
-    registry.mutex.lockUncancelable(io);
-    defer registry.mutex.unlock(io);
-    if (!registry.listsLocked(entry) or entry.deleting) return error.UnknownModelId;
-    return startDownload(io, model_id, model_path, cat_entry, is_update);
+    var canon_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const canon_path = canonicalizeDirInto(io, model_path, &canon_buf);
+    const folder = try FolderId.of(io, canon_path);
+    if (blockedReason(gpa, io, canon_path, false)) |reason| {
+        return if (std.mem.eql(u8, reason, "hf_cache")) error.HfCacheReadOnly else error.DownloadBlocked;
+    }
+    const already_baked = !is_update and loop_spec.hasBakedAdapter(io, canon_path);
+
+    const job: ?*Job = blk: {
+        registry.mutex.lockUncancelable(io);
+        defer registry.mutex.unlock(io);
+        if (!registry.listsLocked(entry) or entry.deleting) return error.UnknownModelId;
+        if (entry.from_hf_cache) return error.HfCacheReadOnly;
+        const cur_folder = entry.folderNow(io) catch return error.ModelPathChanged;
+        if (!cur_folder.eql(&folder)) return error.ModelPathChanged;
+        break :blk try reserveDownloadJob(io, model_id, canon_path, folder, cat_entry, is_update, already_baked);
+    };
+    const reserved = job orelse return if (already_baked) .already_installed else .already_downloading;
+    spawnReservedJob(io, reserved) catch |err| {
+        dropReservedJob(reserved);
+        return err;
+    };
+    return .started;
 }
 
 const ResolvedModel = struct {
@@ -1270,6 +1395,9 @@ pub fn handleDownload(allocator: Allocator, stream: *http_conn.Conn, body: []con
 
     const outcome = startDownloadIfListed(stream.io, registry, rm.entry, req.model, rm.path, cat_entry, is_update) catch |err| switch (err) {
         error.UnknownModelId => return http_conn.sendErrorResponse(allocator, stream, "404 Not Found", "model_not_found", "Unknown model id", 404),
+        error.HfCacheReadOnly => return http_conn.sendErrorResponse(allocator, stream, "400 Bad Request", "hf_cache_read_only", "This model lives in the read-only Hugging Face Hub cache; copy or pull it into your models folder to install a loop adapter", 400),
+        error.DownloadBlocked => return http_conn.sendErrorResponse(allocator, stream, "400 Bad Request", "download_blocked", "Loop adapter installation is blocked for this model folder", 400),
+        error.ModelPathChanged => return http_conn.sendErrorResponse(allocator, stream, "409 Conflict", "invalid_request_error", "Model folder changed while preparing the loop adapter download; please retry", 409),
         error.ShuttingDown => return http_conn.sendErrorResponse(allocator, stream, "503 Service Unavailable", http.shutting_down_type, http.shutting_down_message, 503),
         else => return http_conn.sendErrorResponse(allocator, stream, "500 Internal Server Error", "internal_error", "Could not start loop adapter download", 500),
     };
@@ -1857,4 +1985,34 @@ test "loop_download: startDownloadIfListed refuses deleting or retired entries u
     const count = jobs.items.len;
     unlock();
     try testing.expectEqual(@as(usize, 0), count);
+}
+
+test "loop_download: weightProbeSignature tracks mapped shard replacement when fast_shard is absent" {
+    const a = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var pbuf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = pbuf[0..try tmp.dir.realPath(io, &pbuf)];
+
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "model.safetensors.index.json",
+        .data = "{\"weight_map\":{\"layers.0.hc_attn_fn\":\"shard-00001.safetensors\"}}",
+    });
+    try tmp.dir.writeFile(io, .{ .sub_path = "shard-00001.safetensors", .data = "1234" });
+
+    const probe: loop_spec.WeightProbe = .{
+        .tensor_name = "layers.0.hc_attn_fn",
+        .fast_shard = null,
+        .head_bytes = 4096,
+        .sha256 = @splat('0'),
+    };
+    const sig1 = weightProbeSignature(a, io, dir, probe);
+    try testing.expectEqual(@as(u64, 4), sig1.size);
+    try testing.expect(sig1.idx_size > 0);
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "shard-00001.safetensors", .data = "1234567890" });
+    const sig2 = weightProbeSignature(a, io, dir, probe);
+    try testing.expectEqual(@as(u64, 10), sig2.size);
+    try testing.expect(sig1.size != sig2.size);
 }

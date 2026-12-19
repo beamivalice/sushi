@@ -30,6 +30,7 @@ const Phase = dp.Phase;
 
 const Job = struct {
     allocator: Allocator,
+    seq: u64 = 0,
     repo: []u8,
     /// The pack folder it fills: an installed pack's own folder for an update.
     dest: []u8,
@@ -51,7 +52,7 @@ const Job = struct {
 
     fn create(allocator: Allocator, repo: []const u8, dest: []const u8, update: bool) !*Job {
         const job = try allocator.create(Job);
-        job.* = .{ .allocator = allocator, .repo = &.{}, .dest = &.{}, .update = update };
+        job.* = .{ .allocator = allocator, .seq = next_job_seq.fetchAdd(1, .monotonic), .repo = &.{}, .dest = &.{}, .update = update };
         errdefer job.destroy();
         job.repo = try allocator.dupe(u8, repo);
         job.dest = try allocator.dupe(u8, dest);
@@ -95,6 +96,7 @@ fn partialSize(io: std.Io, dir: []const u8, file: []const u8, expected_size: u64
 const gpa = std.heap.smp_allocator;
 
 var mu: std.c.pthread_mutex_t = .{};
+var next_job_seq = std.atomic.Value(u64).init(1);
 var jobs: std.ArrayList(*Job) = .empty;
 var worker_running = false;
 var stopping = false;
@@ -348,6 +350,16 @@ fn loadedModelAtLocked(allocator: Allocator, folder: *const FolderId) Allocator.
     return try allocator.dupe(u8, e.id);
 }
 
+/// True iff any pack download job is currently active (used as a fail-closed fallback when `FolderId.of` fails).
+pub fn hasAnyActiveJob() bool {
+    lock();
+    defer unlock();
+    for (jobs.items) |j| {
+        if (j.phase.active()) return true;
+    }
+    return false;
+}
+
 /// True iff an active (queued/listing/checking/downloading/verifying) pack download targets `folder`.
 /// Unlike `loadGate`, this never inspects `pack_state.of` on disk, so trashed/missing/incomplete folders
 /// do not falsely appear as actively downloading.
@@ -394,8 +406,10 @@ pub fn loadGate(io: std.Io, buf: []u8, folder: *const FolderId) ?[]const u8 {
         defer unlock();
         for (jobs.items) |j| {
             if (!j.phase.active()) continue;
-            const filling = FolderId.of(io, j.dest) catch continue;
-            if (!filling.eql(folder)) continue;
+            if (!j.folder.eql(folder)) {
+                const filling = FolderId.of(io, j.dest) catch continue;
+                if (!filling.eql(folder)) continue;
+            }
             return std.fmt.bufPrint(buf, "{s} is being {s} on Downloads: wait for it to finish, or stop it there, then load it", .{ j.repo, if (j.update) "updated" else "downloaded" }) catch
                 "This model is being downloaded on Downloads: wait for it to finish, or stop it there, then load it";
         }
@@ -678,27 +692,103 @@ pub fn writePack(w: *std.Io.Writer, p: PackView, ram_gb: u64) !void {
     }, .{}, w);
 }
 
-fn writeJob(w: *std.Io.Writer, j: *Job, io: std.Io, now_ms: i64) !void {
-    const live = j.phase.active();
-    const at = j.progress.now(if (live) j.partialNow(io) else 0);
-    if (j.phase == .downloading) j.meter.add(now_ms, at.fetched);
-    const speed = if (j.phase == .downloading or j.phase == .verifying) j.meter.rate() else null;
-    const eta: ?u64 = if (speed) |s| if (s >= 1) @intFromFloat(@as(f64, @floatFromInt(j.progress.total -| at.done)) / s) else null else null;
-    const file = j.progress.file;
-    try std.json.Stringify.value(.{
-        .repo = j.repo,
-        .dest = j.dest,
-        .phase = @tagName(j.phase),
-        .stopping = live and j.cancel.load(.monotonic),
-        .files = j.progress.files,
-        .file_index = j.progress.file_index,
-        .total_bytes = j.progress.total,
-        .done_bytes = at.done,
-        .file = if (file.len > 0 and live) @as(?struct { path: []const u8, size: u64, done: u64 }, .{ .path = file, .size = j.progress.file_size, .done = at.done - j.progress.done }) else null,
-        .speed_bps = if (speed) |s| @as(?u64, @intFromFloat(s)) else null,
-        .eta_s = eta,
-        .message = if (j.message.len > 0) @as(?[]const u8, j.message) else null,
-    }, .{}, w);
+const JobSnap = struct {
+    seq: u64,
+    repo: []const u8,
+    dest: []const u8,
+    phase: Phase,
+    live: bool,
+    stopping: bool,
+    progress: dp.Progress,
+    live_file_bytes: ?u64,
+    message: []const u8,
+    speed: ?f64,
+    fetched: u64 = 0,
+    done: u64 = 0,
+};
+
+fn renderJobs(w: *std.Io.Writer, arena: Allocator, io: std.Io) !void {
+    var snaps: []JobSnap = &.{};
+    {
+        lock();
+        defer unlock();
+        snaps = try arena.alloc(JobSnap, jobs.items.len);
+        for (jobs.items, snaps) |j, *s| {
+            const live = j.phase.active();
+            s.* = .{
+                .seq = j.seq,
+                .repo = try arena.dupe(u8, j.repo),
+                .dest = try arena.dupe(u8, j.dest),
+                .phase = j.phase,
+                .live = live,
+                .stopping = live and j.cancel.load(.monotonic),
+                .progress = .{
+                    .files = j.progress.files,
+                    .file_index = j.progress.file_index,
+                    .total = j.progress.total,
+                    .done = j.progress.done,
+                    .file = if (j.progress.file.len > 0) try arena.dupe(u8, j.progress.file) else &.{},
+                    .file_size = j.progress.file_size,
+                    .resume_from = j.progress.resume_from,
+                    .fetched = j.progress.fetched,
+                },
+                .live_file_bytes = j.live_file_bytes,
+                .message = if (j.message.len > 0) try arena.dupe(u8, j.message) else &.{},
+                .speed = if (j.phase == .downloading or j.phase == .verifying) j.meter.rate() else null,
+            };
+        }
+    }
+
+    // Perform slow-volume partial stat/chunk inspection strictly outside `downloads.mu`.
+    var any_downloading = false;
+    for (snaps) |*s| {
+        const partial: u64 = if (!s.live or s.progress.file.len == 0)
+            0
+        else if (s.phase == .verifying)
+            s.progress.file_size
+        else if (s.live_file_bytes) |live_b|
+            @min(live_b, s.progress.file_size)
+        else
+            partialSize(io, s.dest, s.progress.file, s.progress.file_size);
+        const at = s.progress.now(partial);
+        s.done = at.done;
+        s.fetched = at.fetched;
+        if (s.phase == .downloading) any_downloading = true;
+    }
+
+    if (any_downloading) {
+        const now_ms = io_util.nowMsMonotonic(io);
+        lock();
+        defer unlock();
+        for (snaps) |*s| {
+            if (s.phase != .downloading) continue;
+            for (jobs.items) |j| {
+                if (j.seq != s.seq) continue;
+                if (j.phase == .downloading) j.meter.add(now_ms, s.fetched);
+                s.speed = if (j.phase == .downloading or j.phase == .verifying) j.meter.rate() else null;
+                break;
+            }
+        }
+    }
+
+    for (snaps, 0..) |*s, i| {
+        if (i > 0) try w.writeAll(",");
+        const eta: ?u64 = if (s.speed) |sp| if (sp >= 1) @intFromFloat(@as(f64, @floatFromInt(s.progress.total -| s.done)) / sp) else null else null;
+        try std.json.Stringify.value(.{
+            .repo = s.repo,
+            .dest = s.dest,
+            .phase = @tagName(s.phase),
+            .stopping = s.stopping,
+            .files = s.progress.files,
+            .file_index = s.progress.file_index,
+            .total_bytes = s.progress.total,
+            .done_bytes = s.done,
+            .file = if (s.progress.file.len > 0 and s.live) @as(?struct { path: []const u8, size: u64, done: u64 }, .{ .path = s.progress.file, .size = s.progress.file_size, .done = s.done - s.progress.done }) else null,
+            .speed_bps = if (s.speed) |sp| @as(?u64, @intFromFloat(sp)) else null,
+            .eta_s = eta,
+            .message = if (s.message.len > 0) @as(?[]const u8, s.message) else null,
+        }, .{}, w);
+    }
 }
 
 fn render(allocator: Allocator, io: std.Io) ![]u8 {
@@ -770,15 +860,7 @@ fn render(allocator: Allocator, io: std.Io) ![]u8 {
         try writePack(w, .{ .repo = e.repo, .size = e.size, .installed = installed, .partial_bytes = partial, .update = if (installed != null) e.update else null }, ram_gb);
     }
     try w.writeAll("],\"jobs\":[");
-    {
-        lock();
-        defer unlock();
-        const now = io_util.nowMsMonotonic(io);
-        for (jobs.items, 0..) |j, i| {
-            if (i > 0) try w.writeAll(",");
-            try writeJob(w, j, io, now);
-        }
-    }
+    try renderJobs(w, arena, io);
     try w.writeAll("]}");
     return out.toOwnedSlice();
 }
@@ -1766,6 +1848,8 @@ test "downloads: forgetFinishedJobFor and hasActiveJobFor match stored FolderId 
     job.phase = .downloading;
     unlock();
     try testing.expect(hasActiveJobFor(io, &real_folder));
+    var gate_buf: [256]u8 = undefined;
+    try testing.expect(loadGate(io, &gate_buf, &real_folder) != null);
 
     lock();
     job.phase = .cancelled;

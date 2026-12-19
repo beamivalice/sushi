@@ -117,6 +117,10 @@ pub const WeightProbe = struct {
     head_bytes: u32 = 4096,
     /// Expected lowercase 64-hex SHA-256 digest of those leading bytes.
     sha256: [64]u8,
+    /// Optional known-incompatible checkpoint digests (e.g. `1214` for a `1017`-only adapter).
+    /// When a baked adapter identifies as this official entry on a model matching one of these
+    /// digests, `hasBakedAdapter` reports `false` without breaking synthetic fixtures lacking the shard.
+    incompatible_sha256s: []const [64]u8 = &.{},
 };
 
 /// Official loop adapter catalog entry keyed by architecture + exact model geometry so an
@@ -139,6 +143,9 @@ pub const CatalogEntry = struct {
     files: []const CatalogFile,
     /// Optional base-checkpoint weight fingerprint required for this official adapter.
     weight_probe: ?WeightProbe = null,
+    /// Optional known `entry_sha256` values identifying this official split-bundle adapter even without
+    /// `.sushi-loop-meta.json` or adapter config fallback hashes.
+    manifest_entry_sha256s: []const [64]u8 = &.{},
 
     pub fn matchesModelType(self: *const CatalogEntry, model_type: []const u8) bool {
         for (self.model_types) |mt| {
@@ -189,6 +196,33 @@ pub fn catalogEntryForDir(
 
 const max_index_json_bytes: usize = 32 << 20;
 
+/// Computes the lowercase 64-hex SHA-256 of the leading `probe.head_bytes` bytes of `probe.tensor_name`
+/// inside `model_dir`, or `null` if the directory, shard, or tensor is missing/unreadable/malformed.
+pub fn probeTensorDigest(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    model_dir: []const u8,
+    probe: WeightProbe,
+) ?[64]u8 {
+    if (model_dir.len == 0 or probe.tensor_name.len == 0 or probe.head_bytes == 0) return null;
+    var dir = if (std.fs.path.isAbsolute(model_dir))
+        std.Io.Dir.openDirAbsolute(io, model_dir, .{}) catch return null
+    else
+        std.Io.Dir.cwd().openDir(io, model_dir, .{}) catch return null;
+    defer dir.close(io);
+
+    if (probe.fast_shard) |shard| {
+        if (probeTensorDigestInShard(allocator, io, dir, shard, probe)) |res| return res;
+    }
+    if (findShardInIndex(allocator, io, dir, probe.tensor_name)) |shard| {
+        defer allocator.free(shard);
+        if (probeTensorDigestInShard(allocator, io, dir, shard, probe)) |res| return res;
+        return null;
+    }
+    if (probeTensorDigestInShard(allocator, io, dir, "model.safetensors", probe)) |res| return res;
+    return null;
+}
+
 /// Checks whether `model_dir` contains `probe.tensor_name` whose leading `probe.head_bytes` bytes
 /// match `probe.sha256`. Fails closed (`false`) if the directory, shard, or tensor is missing,
 /// unreadable, malformed, or hashes to a different digest.
@@ -198,63 +232,151 @@ pub fn matchesWeightProbe(
     model_dir: []const u8,
     probe: WeightProbe,
 ) bool {
-    if (model_dir.len == 0 or probe.tensor_name.len == 0 or probe.head_bytes == 0) return false;
-    var dir = if (std.fs.path.isAbsolute(model_dir))
-        std.Io.Dir.openDirAbsolute(io, model_dir, .{}) catch return false
-    else
-        std.Io.Dir.cwd().openDir(io, model_dir, .{}) catch return false;
-    defer dir.close(io);
+    const hex = probeTensorDigest(allocator, io, model_dir, probe) orelse return false;
+    return std.ascii.eqlIgnoreCase(&hex, &probe.sha256);
+}
 
-    if (probe.fast_shard) |shard| {
-        if (probeTensorInShard(allocator, io, dir, shard, probe)) |matched| return matched;
+/// Returns `true` iff `model_dir` contains `probe.tensor_name` and its leading bytes match one of
+/// `probe.incompatible_sha256s`. Returns `false` if the tensor is absent or unknown.
+pub fn matchesIncompatibleWeightProbe(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    model_dir: []const u8,
+    probe: WeightProbe,
+) bool {
+    if (probe.incompatible_sha256s.len == 0) return false;
+    const hex = probeTensorDigest(allocator, io, model_dir, probe) orelse return false;
+    for (probe.incompatible_sha256s) |bad| {
+        if (std.ascii.eqlIgnoreCase(&hex, &bad)) return true;
     }
-    if (findShardInIndex(allocator, io, dir, probe.tensor_name)) |shard| {
-        defer allocator.free(shard);
-        if (probeTensorInShard(allocator, io, dir, shard, probe)) |matched| return matched;
-        return false;
-    }
-    if (probeTensorInShard(allocator, io, dir, "model.safetensors", probe)) |matched| return matched;
     return false;
 }
 
-/// Returns `true`/`false` if `shard` exists and contains `probe.tensor_name`, or `null` if the
-/// shard is absent or does not contain `probe.tensor_name`.
-fn probeTensorInShard(
+/// Returns `true` iff `loop_dir` identifies as the official catalog adapter `entry` via its known
+/// `entry_sha256`, `.sushi-loop-meta.json` `repo`, or manifest content `fingerprint`.
+pub fn isOfficialAdapterDir(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    loop_dir: []const u8,
+    entry: *const CatalogEntry,
+) bool {
+    if (loop_dir.len == 0) return false;
+    var sub = if (std.fs.path.isAbsolute(loop_dir))
+        std.Io.Dir.openDirAbsolute(io, loop_dir, .{}) catch return false
+    else
+        std.Io.Dir.cwd().openDir(io, loop_dir, .{}) catch return false;
+    defer sub.close(io);
+
+    if (entry.format == .split_bundle) {
+        if (sub.readFileAlloc(io, "loop.json", allocator, .limited(max_verify_json_bytes))) |raw| {
+            defer allocator.free(raw);
+            if (entry.manifest_entry_sha256s.len > 0) {
+                if (std.json.parseFromSlice(std.json.Value, allocator, raw, .{})) |parsed| {
+                    defer parsed.deinit();
+                    if (parsed.value == .object) {
+                        if (parsed.value.object.get("entry_sha256")) |ev| if (ev == .string and isHex64(ev.string)) {
+                            for (entry.manifest_entry_sha256s) |known| {
+                                if (std.ascii.eqlIgnoreCase(ev.string, &known)) return true;
+                            }
+                        };
+                    }
+                } else |_| {}
+            }
+            var core_buf: [64]u8 = undefined;
+            var coda_buf: [64]u8 = undefined;
+            const core_fb = readAdapterConfigSha(allocator, io, sub, "core", &core_buf);
+            const coda_fb = readAdapterConfigSha(allocator, io, sub, "coda", &coda_buf);
+            if (manifestIdentityFromJson(allocator, .split_bundle, raw, core_fb, coda_fb, entry)) |id| {
+                if (std.ascii.eqlIgnoreCase(&id.fingerprint, &entry.fingerprint)) return true;
+            }
+        } else |_| {}
+    } else {
+        if (sub.readFileAlloc(io, "loop_adapter_mlx.json", allocator, .limited(max_verify_json_bytes))) |raw| {
+            defer allocator.free(raw);
+            if (manifestIdentityFromJson(allocator, .single_bundle, raw, null, null, entry)) |id| {
+                if (std.ascii.eqlIgnoreCase(&id.fingerprint, &entry.fingerprint)) return true;
+            }
+        } else |_| {}
+    }
+
+    if (sub.readFileAlloc(io, meta_filename, allocator, .limited(64 * 1024))) |meta_raw| {
+        defer allocator.free(meta_raw);
+        if (std.json.parseFromSlice(std.json.Value, allocator, meta_raw, .{})) |mp| {
+            defer mp.deinit();
+            if (mp.value == .object) {
+                if (mp.value.object.get("repo")) |rv| if (rv == .string and std.mem.eql(u8, rv.string, entry.repo)) {
+                    return true;
+                };
+            }
+        } else |_| {}
+    } else |_| {}
+
+    return false;
+}
+
+/// Returns `true` iff `loop_dir` is the official adapter `entry` AND `model_dir` is incompatible with it.
+/// - When `require_known_incompatible` is `true` (used by `hasBakedAdapter`), returns `true` only when
+///   `model_dir`'s probed tensor matches `entry.weight_probe.incompatible_sha256s` (e.g. `1214`).
+/// - When `require_known_incompatible` is `false` (used by load-time guards), returns `true` whenever
+///   `model_dir`'s probed tensor is present and fails `entry.weight_probe.sha256`.
+/// Always returns `false` when the probed tensor is absent (so synthetic tiny test fixtures keep working).
+pub fn isOfficialAdapterIncompatibleWithModel(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    model_dir: []const u8,
+    loop_dir: []const u8,
+    entry: *const CatalogEntry,
+    require_known_incompatible: bool,
+) bool {
+    const wp = entry.weight_probe orelse return false;
+    if (!isOfficialAdapterDir(allocator, io, loop_dir, entry)) return false;
+    const hex = probeTensorDigest(allocator, io, model_dir, wp) orelse return false;
+    if (require_known_incompatible) {
+        for (wp.incompatible_sha256s) |bad| {
+            if (std.ascii.eqlIgnoreCase(&hex, &bad)) return true;
+        }
+        return false;
+    }
+    return !std.ascii.eqlIgnoreCase(&hex, &wp.sha256);
+}
+
+/// Returns the digest if `shard` exists and contains `probe.tensor_name`, or `null` if the
+/// shard is absent, unreadable, malformed, or does not contain `probe.tensor_name`.
+fn probeTensorDigestInShard(
     allocator: std.mem.Allocator,
     io: std.Io,
     dir: std.Io.Dir,
     shard: []const u8,
     probe: WeightProbe,
-) ?bool {
-    if (!safeRelativePath(shard)) return false;
+) ?[64]u8 {
+    if (!safeRelativePath(shard)) return null;
     const f = dir.openFile(io, shard, .{}) catch return null;
     defer f.close(io);
-    const st = f.stat(io) catch return false;
-    if (st.kind != .file or st.size < 8) return false;
+    const st = f.stat(io) catch return null;
+    if (st.kind != .file or st.size < 8) return null;
     var hdr_len_bytes: [8]u8 = undefined;
-    if ((f.readPositionalAll(io, &hdr_len_bytes, 0) catch return false) != 8) return false;
+    if ((f.readPositionalAll(io, &hdr_len_bytes, 0) catch return null) != 8) return null;
     const hdr_len = std.mem.readInt(u64, &hdr_len_bytes, .little);
-    if (hdr_len == 0 or hdr_len > max_safetensors_hdr_bytes or hdr_len > st.size - 8) return false;
+    if (hdr_len == 0 or hdr_len > max_safetensors_hdr_bytes or hdr_len > st.size - 8) return null;
 
-    const hdr = allocator.alloc(u8, @intCast(hdr_len)) catch return false;
+    const hdr = allocator.alloc(u8, @intCast(hdr_len)) catch return null;
     defer allocator.free(hdr);
-    if ((f.readPositionalAll(io, hdr, 8) catch return false) != hdr.len) return false;
+    if ((f.readPositionalAll(io, hdr, 8) catch return null) != hdr.len) return null;
 
-    const offsets = findTensorOffsetsInHeader(allocator, hdr, probe.tensor_name) catch return false;
+    const offsets = findTensorOffsetsInHeader(allocator, hdr, probe.tensor_name) catch return null;
     const span = offsets orelse return null;
     const data_len: u64 = st.size - 8 - hdr_len;
-    if (span.lo > span.hi or span.hi > data_len) return false;
+    if (span.lo > span.hi or span.hi > data_len) return null;
     const avail = span.hi - span.lo;
-    if (avail == 0) return false;
+    if (avail == 0) return null;
     const to_read: usize = @intCast(@min(avail, @as(u64, probe.head_bytes)));
-    const buf = allocator.alloc(u8, to_read) catch return false;
+    const buf = allocator.alloc(u8, to_read) catch return null;
     defer allocator.free(buf);
-    if ((f.readPositionalAll(io, buf, 8 + hdr_len + span.lo) catch return false) != to_read) return false;
+    if ((f.readPositionalAll(io, buf, 8 + hdr_len + span.lo) catch return null) != to_read) return null;
 
     var digest: [32]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash(buf, &digest, .{});
-    const hex = std.fmt.bytesToHex(digest, .lower);
-    return std.ascii.eqlIgnoreCase(&hex, &probe.sha256);
+    return std.fmt.bytesToHex(digest, .lower);
 }
 
 const TensorSpan = struct { lo: u64, hi: u64 };
@@ -329,7 +451,7 @@ fn scanU64Token(scanner: *std.json.Scanner, allocator: std.mem.Allocator) !u64 {
 
 /// Streaming lookup of `weight_map[tensor_name]` inside `model.safetensors.index.json`.
 /// Returns an owned shard filename, or `null` if absent/unreadable.
-fn findShardInIndex(allocator: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, tensor_name: []const u8) ?[]u8 {
+pub fn findShardInIndex(allocator: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, tensor_name: []const u8) ?[]u8 {
     const raw = dir.readFileAlloc(io, "model.safetensors.index.json", allocator, .limited(max_index_json_bytes)) catch return null;
     defer allocator.free(raw);
     var scanner = std.json.Scanner.initCompleteInput(allocator, raw);
@@ -457,11 +579,12 @@ pub fn parseDepth(value: []const u8) ?u32 {
     return n;
 }
 
-/// Parses `--loopcd-omega` (`0..max_cd_omega`, parsed as f64 and rounded once to f32).
+/// Parses `--loopcd-omega` (`0..max_cd_omega`, parsed as f64 and rounded once to f32; `-0.0` canonicalized to `+0.0`).
 pub fn parseCdOmega(value: []const u8) ?f32 {
     const x = std.fmt.parseFloat(f64, value) catch return null;
     if (!std.math.isFinite(x) or x < 0 or x > max_cd_omega) return null;
-    return @floatCast(x);
+    const f: f32 = @floatCast(x);
+    return if (f == 0.0) 0.0 else f;
 }
 
 /// Parses `--loopcd-ref` (`first` or `prev`).
@@ -650,17 +773,34 @@ pub fn findManifest(io: std.Io, dir_path: []const u8) ?[]const u8 {
 }
 
 /// True iff `<model_dir>/loop/` contains a recognized baked loop manifest (`loop.json` or `loop_adapter_mlx.json`)
-/// that is non-empty (<= 1 MiB) and parses as a valid JSON object (zero heap allocations for <= 16 KiB shallow manifests).
+/// that is non-empty (<= 1 MiB) and parses as a valid JSON object (zero heap allocations for <= 16 KiB shallow manifests),
+/// and is not an official adapter known to be incompatible with `model_dir` (e.g. `1017` adapter inside a `1214` pack).
 pub fn hasBakedAdapter(io: std.Io, model_dir: []const u8) bool {
     if (model_dir.len == 0) return false;
-    var root = std.Io.Dir.cwd().openDir(io, model_dir, .{}) catch return false;
-    defer root.close(io);
-    var sub = root.openDir(io, baked_subdir, .{}) catch return false;
-    defer sub.close(io);
-    for (baked_manifests) |name| {
-        if (dirHasManifest(io, sub, name)) return true;
+    var found = false;
+    {
+        var root = std.Io.Dir.cwd().openDir(io, model_dir, .{}) catch return false;
+        defer root.close(io);
+        var sub = root.openDir(io, baked_subdir, .{}) catch return false;
+        defer sub.close(io);
+        for (baked_manifests) |name| {
+            if (dirHasManifest(io, sub, name)) {
+                found = true;
+                break;
+            }
+        }
     }
-    return false;
+    if (!found) return false;
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const loop_dir = std.fmt.bufPrint(&buf, "{s}/{s}", .{ std.mem.trimEnd(u8, model_dir, "/"), baked_subdir }) catch return true;
+    for (official_catalog) |*entry| {
+        const wp = entry.weight_probe orelse continue;
+        if (wp.incompatible_sha256s.len == 0) continue;
+        if (isOfficialAdapterIncompatibleWithModel(std.heap.page_allocator, io, model_dir, loop_dir, entry, true)) {
+            return false;
+        }
+    }
+    return true;
 }
 
 /// Resolves the loop adapter directory to load:
@@ -2485,4 +2625,10 @@ test "loop_spec: matchesWeightProbe and catalogEntryForDir gate checkpoints by u
         });
         try testing.expect(!matchesWeightProbe(a, io, dir, probe));
     }
+}
+
+test "loop spec: parseCdOmega canonicalizes -0.0 to +0.0" {
+    const v = parseCdOmega("-0.0") orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(@as(u32, 0), @as(u32, @bitCast(v)));
+    try testing.expectEqual(@as(u32, 0), @as(u32, @bitCast(parseCdOmega("0").?)));
 }
