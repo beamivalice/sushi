@@ -47,6 +47,7 @@ Mistral 5 checkpoints use consolidated Megatron-style sublayer indexing (`params
 - Softplus log-decay `g = -exp(A_log) * softplus(decay + dt_bias)` clamped by optional `lower_bound` (`-20.0` on Flash); per-update `sigmoid(beta)`.
 - Mamba2-style gated RMSNorm (`norm_before_gate = false`: multiply by `silu(gate)` before RMSNorm).
 - State per GDP block: FP32 recurrent matrix `[n_heads, 64, 128]` + FP32 3-row conv history `[3, channels]` (`31.65 MB` total on Nano, `65.95 MB` on Flash).
+- Speculative verify trace (`mistral5_gdp_trace.zig`): writes a `T`-row `hist_seq` (`t=0..T-1`) plus a standalone `post_hist` (`t=T`) buffer and zero-copy swaps `post_hist` into `cache.hist` on full accept (`0` extra VRAM).
 
 ### 1.3 NoPE MQA + DSA Sparse Attention (`mistral5_attn.zig`, `mistral5_index.zig`)
 - Pure NoPE MQA (`n_kv_heads = 1`, `head_dim = 256`, scale `1/16 = 0.0625`).
@@ -55,11 +56,11 @@ Mistral 5 checkpoints use consolidated Megatron-style sublayer indexing (`params
 
 ### 1.4 Dense FFN & Shortcut Latent MoE (`mistral5_mlp.zig`, `mistral5_moe.zig`, `mistral5_mxfp4_nax.zig`, `mistral5_pair1_moe.zig`)
 - **Activation:** `squared_relu` with tanh clamp (`scale = 16.0`): `y = max(0, bf16(16 * tanh(bf16(x) / 16)))`, output `bf16(y * y)`.
-- **Shortcut Latent MoE:** reads the pre-attention residual stream via `shortcut_wide_residual` + `shortcut_norm` (`shortcut_moe_pos1 = true`), projects into `latent_dim` (`768` Nano / `1536` Flash) with latent RMSNorm, routes `top_k = 10` of `512` experts (`NORMALIZED_SIGMOID`, `routed_scale = 3.16`, load-balancing bias in `.score` space on Nano and `.logit` space on Flash), runs 2-matrix experts (`w1`: `latent -> expert_h`, `w2`: `expert_h -> latent`), adds 1 shared expert, and projects back to `dim`.
+- **Shortcut Latent MoE:** reads the pre-attention residual stream via `shortcut_wide_residual` + `shortcut_norm` (`shortcut_moe_pos1 = true`), projects into `latent_dim` (`768` Nano / `1536` Flash) with latent RMSNorm, routes `top_k = 10` of `512` experts (`NORMALIZED_SIGMOID`, `routed_scale = 3.16`, load-balancing bias in `.score` space on Nano and `.logit` space on Flash; `sushi_m5_gate_logits` uses multi-SG `rows=8, cols=1, group=min(t,4)*32` with 16B/8B alignment guards), runs 2-matrix experts (`w1`: `latent -> expert_h`, `w2`: `expert_h -> latent`), adds 1 shared expert, and projects back to `dim`.
 - **Expert backends:**
   - **Raw MXFP4** (`mxfp4_w12`): FP4 E2M1 + UE8M0 block-32 scales; NAX INT8-activation path on M5 (`matrix_g17`, `rows >= 16` and 64-aligned dims), FP32-hidden SIMD path otherwise.
-  - **Lossless Ragged MXFP4** (`mxfp4_w12_ragged`, `mistral5_lossless_kernels.zig`): zero-row-trimmed ragged MXFP4 banks (`sushi_mistral5_pack.format = "mistral5_lossless_v1"`). Enters NAX when sorted (`rows >= 25` via `nax_min_rows`, overridable with `SUSHI_M5_NAX_MIN_ROWS` clamped `8..64`, or `pairs > 512`).
-  - **STQ `PAIR1`** (`pair1_w12`, `mistral5_pair1_moe.zig`): `pair_major` W16 `pair1-w16-v1` codebook (`rates` `24..64` in steps of 2; `sushi_mistral5_pack.format = "mistral5_stq_v1"`, `clamp_scale == 16`, `top_k <= 16`). Decode uses FP32 for `m == 1`; on M5 (`matrix_g17`), multi-row `m >= 2` uses INT8 NAX.
+  - **Lossless Ragged MXFP4** (`mxfp4_w12_ragged`, `mistral5_lossless_kernels.zig`): zero-row-trimmed ragged MXFP4 banks (`sushi_mistral5_pack.format = "mistral5_lossless_v1"`). Enters NAX when sorted (`rows >= 25` via `nax_min_rows`, overridable with `SUSHI_M5_NAX_MIN_ROWS` clamped `8..64`, or `pairs > 512`). Below that cutover, `m5_mxfp4_ragged_decode_grouped` provides an `ns==1` uniform fast path plus compile-time `fc_bool ACT_ALIGNED16` 16B BF16 activation loads.
+  - **STQ `PAIR1`** (`pair1_w12`, `mistral5_pair1_moe.zig`): `pair_major` W16 `pair1-w16-v1` codebook (`byRate` specializes all 21 `rates` `24..64` in steps of 2; `sushi_mistral5_pack.format = "mistral5_stq_v1"`, `clamp_scale == 16`, `top_k <= 16`). On M5 (`matrix_g17`), `decodeTokensG17(expert_hidden)` selects FP32 `.decode` up to `m <= 16` for `<= 4096` (Nano STQ) and up to `m <= 4` for `> 4096` (Flash STQ), switching to INT8 NAX above.
   - **Hybrid Probe (`hybrid_probe = true`):** STQ metadata allowing mixed `PAIR1` + MXFP4 banks in a single resident-only probe (`expertStream` forces `.resident_only = true`).
 
 ---
@@ -74,7 +75,7 @@ Mistral 5 checkpoints use consolidated Megatron-style sublayer indexing (`params
 | `mistral5_lossless_v1` (`fast6`) | `mxfp4` (ragged) | `fast6_g1` (default) or `fast8` | `fast8` (default), `bf16`, or `fast6_g1` | `fast8` (`bento` default) or `bf16` (omitted-field fallback) |
 | `mistral5_stq_v1` (`2bpw`/`2.4bpw`) | `pair1` (W16 `pair_major`) | `fast6_g1` (default) or `fast8` | `fast8` (default), `bf16`, or `fast6_g1` | `fast8` (`bento` default) or `bf16` (omitted-field fallback) |
 
-- `FAST6-G1` packs weights as INT32 + F32 scales (`fast6_dense.zig`), supports shared multi-projection dispatch (`fast6.linearShared`) and fused H128 rotation / pre-quantization in `mistral5_forward.zig`.
+- `FAST6-G1` packs weights as INT32 + F32 scales (`fast6_dense.zig`), supports shared multi-projection dispatch (`fast6.linearShared`) and fused H128 rotation / pre-quantization in `mistral5_forward.zig`. When `shared` and `shortcut` alias the same unrotated `.fast6_g1`/`.fast8` tensor (Flash MTP), `canShareExpertInput` deduplicates `rotateA16Rows`/`quantizeRowsG1` via `projections()`.
 - `FAST8` stores INT8 weights + F16 per-128 scales (`fast8_dense.zig`). Vision `fast8` quantizes all `213` eligible 2D matrices (`3.34 GiB -> 1.70 GiB` Nano; `3.39 GiB -> 1.72 GiB` Flash).
 - Widened scalar control tensors (`.read_logit`, `.write_logit`, `.retention_logit`, `.A_log`, `.dt_bias`) are promoted from BF16 to FP32 at load and billed `2×` in `heldTensorBytes`.
 
@@ -88,7 +89,7 @@ Implemented in `src/mistral5/mistral5_mtp.zig`, `src/mistral5/mistral5_drafter.z
 - **Stays resident beside streamed experts:** `streamed_mtp_head` supports `.mxfp4_w12`, `.mxfp4_w12_ragged`, and `.pair1_w12`; skipped completely when `--no-mtp` (`skips_mtp_weights_when_off = true`).
 - **MTP KV precision:** `applyRuntimeFlags(true)` enables FP8 KV (`660 B/tok`) on the MTP head by default (`--mtp-head-kv-quant` is a no-op alias on Mistral 5); BF16 MTP KV is `1,156 B/tok`.
 - **Greedy & sampled drafting:** greedy drafting uses a persistent coarse-2 sign-bit + row-mean shortlist (`mistral5_shortlist.zig`, `draftTableBytes`) over `lm_head` to pick top-bucket candidates and rerank; stochastic drafting (`draftSampled`, `stochasticDraftEnabled = true`) evaluates full FP32 `lm_head` logits and draws with deterministic RNG salts.
-- **Width exactness & copy arm:** `FAST6-G1`, `FAST8`, and ragged MXFP4 keep bit-exact dot order across `1..8` rows (`widthExact = true`), enabling the prompt-lookup `copyArm`. On M5 (`matrix_g17`) with `PAIR1` experts, `m == 1` uses FP32 decode while `m >= 2` uses INT8 NAX, so `widthExact` returns `false` and `copyArm` is disabled.
+- **Width exactness & copy arm:** `FAST6-G1`, `FAST8`, and ragged MXFP4 keep bit-exact dot order across `1..8` rows (`widthExact = true`), enabling the prompt-lookup `copyArm`. On M5 (`matrix_g17`) with `PAIR1` experts, FP32 `.decode` switches to INT8 NAX above `decodeTokensG17(expert_hidden)` (`<= 4096`: `m <= 16`; `> 4096`: `m <= 4`), so `widthExact` returns `false` and `copyArm` is disabled.
 - **Cost priors (`soloCostPriors`, resident loads only):** Nano (`dim <= 4096`): `plain 7.8 / step 0.7 / draft 0.8 ms`; Flash (`dim > 4096`): `plain 20.5 / step 2.2 / draft 1.0 ms`. `SUSHI_MISTRAL5_MTP_ROWS` configures diagnostic row sweeps.
 - **Concurrency & Packed Prefill (`mistral5_sched.zig`):** schedules up to `64` concurrent slots (`max_concurrent_slots`, `row_cap_override = 128` rows) for joined plain decode, variable-width batched MTP drafting/verification (`draftBatch`), and packed multi-prompt text prefill (disabled when `cache_bias != 0`).
 
