@@ -508,6 +508,14 @@ pub const Pool = struct {
         self.pool_limit = limit;
     }
 
+    /// Non-blocking: evicts already-finished idle pool buffers (largest size classes first) until `pool_free <= cap`.
+    pub fn trimFreeAbove(self: *Pool, cap: u64, sched: *Scheduler, rdma_cfg: ?RdmaSync, stats: *Stats, peaks: *PeakTracker, take_back_fn: *const fn () void) void {
+        take_back_fn();
+        if (stats.pool_free <= cap) return;
+        const excess = stats.pool_free - cap;
+        _ = self.evict(stats.pool_bytes -| excess, sched, rdma_cfg, stats, peaks);
+    }
+
     /// From here Metal holds at most `bytes` for the pool beyond the buffers of the tensors in use, free buffers and the
     /// size rounding of what is made from here included: a forward's cap, installed as it begins. Free buffers past it
     /// go now.

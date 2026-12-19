@@ -866,6 +866,7 @@ pub const stats = core.stats;
 pub const poolLimit = core.poolLimit;
 pub const poolTotal = core.poolTotal;
 pub const poolFree = core.poolFree;
+pub const trimFreeAbove = core.trimFreeAbove;
 pub const fault = core.fault;
 pub const poison = core.poison;
 pub fn poolRefusals() u64 {

@@ -1053,7 +1053,18 @@ pub const PrefillJob = struct {
             // A chunk that left nothing to materialize asks for no eval.
             if (mlx.mlx_vector_array_size(eval_vec) > 0) try mlx.check(mlx.mlx_eval(eval_vec));
         }
-        if (prefill_plan.clearsPoolAfterChunk(mlx.engine.isStream(xfm.outStream()), end >= self.loop_end)) generate_mod.clearPool(xfm);
+        if (prefill_plan.clearsPoolAfterChunk(mlx.engine.isStream(xfm.outStream()), end >= self.loop_end)) {
+            generate_mod.clearPool(xfm);
+        } else if (mlx.engine.isStream(xfm.outStream())) {
+            // Non-blocking: evict largest idle pool buckets past the chunk's working-set
+            // transient peak so growing per-chunk tensors (e.g. DSA [tile, n] score buffers
+            // sweeping across 16 size classes) cannot hoard gigabytes of dead buffers across
+            // long prefills and overflow wired GPU memory.
+            const in_use = mlx.engine.poolTotal() -| mlx.engine.poolFree();
+            const transient_peak = mlx.engine.poolPeak(.process) -| in_use;
+            const free_cap_chunk = @max(transient_peak +| (256 << 20), 512 << 20);
+            mlx.engine.trimFreeAbove(free_cap_chunk);
+        }
         if (self.trace_enabled) {
             const eval_dt = self.prefill_sw.read() - eval_start_ns;
             self.eval_ns += eval_dt;
