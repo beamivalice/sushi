@@ -1011,7 +1011,13 @@ fn projectThreads(path: Path, rows: c_int) c_int {
 }
 
 pub const decode_tokens = 24;
-pub const decode_tokens_g17: c_int = 4;
+/// Expert-size-aware NAX decode cutover: smaller experts (`max_h <= 4096`, e.g. Nano STQ
+/// `dim=3072, expert_hidden_dim=4096`) stay in L2 through `m=16` on FP32 decode; larger
+/// experts (`max_h > 4096`, e.g. Flash STQ `dim=5632, expert_hidden_dim=7168`) switch to
+/// INT8 NAX after `m=4`.
+pub fn decodeTokensG17(expert_hidden: usize) c_int {
+    return if (expert_hidden <= 4096) 16 else 4;
+}
 pub const decode_splits = [_]struct { min_k: comptime_int, max_rows: comptime_int, parts: comptime_int }{
     .{ .min_k = 4096, .max_rows = 80, .parts = 4 },
     .{ .min_k = 256, .max_rows = 160, .parts = 2 },
@@ -1100,9 +1106,9 @@ pub const Layout = struct {
     }
 };
 
-fn selectPath(m: c_int, has_g17: bool) Path {
+fn selectPath(m: c_int, has_g17: bool, max_h: c_int) Path {
     if (m == 1) return .decode;
-    if (has_g17) return if (m <= decode_tokens_g17) .decode else .int8;
+    if (has_g17) return if (m <= decodeTokensG17(@intCast(@max(0, max_h)))) .decode else .int8;
     return if (m > decode_tokens) .matrix else .decode;
 }
 fn bucketCapacity(rows: c_int, experts: c_int, win: c_int) c_int {
@@ -1207,7 +1213,7 @@ fn forward(latent: A, ids: A, weights: ?A, bank: Pair1MoeBank, top_k: c_int) !A 
     const rows = m * top_k;
     var r = Run{ .bank = bank, .ids = ids, .order = ids, .windows = ids, .rows = rows, .capacity = rows };
     if (m == 1) return r.apply(latent, weights, .decode);
-    const path = selectPath(m, @import("sushi_device").current().has(.matrix_g17));
+    const path = selectPath(m, @import("sushi_device").current().has(.matrix_g17), bank.max_h);
     const win: c_int = if (path == .matrix) 32 else 16;
     r.capacity = bucketCapacity(rows, bank.experts, win);
     var cfg: api.KernelConfig = .{ .grid = .{ 512, 1, 1 }, .group = .{ 512, 1, 1 } };
@@ -1420,7 +1426,7 @@ test "M5 PAIR1 last route selects the correct token in decode and sorted prefill
         const last = got[(m - 1) * l ..][0..l];
         if (m == 1) {
             single = last.*;
-        } else if (selectPath(shape[0], @import("sushi_device").current().has(.matrix_g17)) == .decode) {
+        } else if (selectPath(shape[0], @import("sushi_device").current().has(.matrix_g17), bank.max_h) == .decode) {
             try std.testing.expectEqualSlices(f32, &single, last);
         } else {
             for (single, last) |want, actual| try std.testing.expectApproxEqAbs(want, actual, 0.03 * peak);
@@ -1443,12 +1449,26 @@ test "M5 PAIR1 ragged offsets span independent rates and maximum bank" {
 }
 
 test "M5 PAIR1 ragged bucket bounds and decode cutover" {
-    try std.testing.expectEqual(Path.decode, selectPath(1, true));
-    try std.testing.expectEqual(Path.decode, selectPath(decode_tokens_g17, true));
-    try std.testing.expectEqual(Path.int8, selectPath(decode_tokens_g17 + 1, true));
-    try std.testing.expectEqual(Path.int8, selectPath(25, true));
-    try std.testing.expectEqual(Path.decode, selectPath(24, false));
-    try std.testing.expectEqual(Path.matrix, selectPath(25, false));
+    // Nano (expert_hidden_dim=4096): FP32 decode through m=16, INT8 NAX from m=17.
+    try std.testing.expectEqual(@as(c_int, 16), decodeTokensG17(4096));
+    try std.testing.expectEqual(Path.decode, selectPath(1, true, 4096));
+    try std.testing.expectEqual(Path.decode, selectPath(4, true, 4096));
+    try std.testing.expectEqual(Path.decode, selectPath(5, true, 4096));
+    try std.testing.expectEqual(Path.decode, selectPath(16, true, 4096));
+    try std.testing.expectEqual(Path.int8, selectPath(17, true, 4096));
+    try std.testing.expectEqual(Path.int8, selectPath(25, true, 4096));
+    // Flash (expert_hidden_dim=7168): FP32 decode through m=4, INT8 NAX from m=5.
+    try std.testing.expectEqual(@as(c_int, 4), decodeTokensG17(7168));
+    try std.testing.expectEqual(Path.decode, selectPath(1, true, 7168));
+    try std.testing.expectEqual(Path.decode, selectPath(4, true, 7168));
+    try std.testing.expectEqual(Path.int8, selectPath(5, true, 7168));
+    try std.testing.expectEqual(Path.int8, selectPath(16, true, 7168));
+    try std.testing.expectEqual(Path.int8, selectPath(17, true, 7168));
+    // Non-NAX devices keep the 24-token cutover for both shapes.
+    try std.testing.expectEqual(Path.decode, selectPath(24, false, 4096));
+    try std.testing.expectEqual(Path.matrix, selectPath(25, false, 4096));
+    try std.testing.expectEqual(Path.decode, selectPath(24, false, 7168));
+    try std.testing.expectEqual(Path.matrix, selectPath(25, false, 7168));
     for ([_][4]c_int{ .{ 0, 1, 15, 17 }, .{ 16, 32, 0, 0 }, .{ 1, 1, 1, 33 } }) |counts| {
         var rows: c_int = 0;
         var tiles: c_int = 0;
@@ -1520,9 +1540,9 @@ pub fn testFlashNonNaxPair1() !void {
         try std.testing.expectEqual(@as(u32, 44), ((tag[2] & 31) + 1) * 2);
     }
     // Decode, matrix, and int8 all dispatch through 12-rate byRate with project<0> fallback.
-    try std.testing.expectEqual(Path.decode, selectPath(1, false));
-    try std.testing.expectEqual(Path.decode, selectPath(24, false));
-    try std.testing.expectEqual(Path.matrix, selectPath(25, false));
+    try std.testing.expectEqual(Path.decode, selectPath(1, false, 7168));
+    try std.testing.expectEqual(Path.decode, selectPath(24, false, 7168));
+    try std.testing.expectEqual(Path.matrix, selectPath(25, false, 7168));
 }
 
 test "M5 PAIR1 Flash STQ rates (34/38/42/46/52) decode windows and map into m5_books" {
