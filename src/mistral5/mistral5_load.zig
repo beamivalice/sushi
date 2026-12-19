@@ -78,9 +78,76 @@ pub fn residentLoadBytes(io: std.Io, allocator: Allocator, model_dir: []const u8
 
 const weight_bill = @import("mistral5_bill.zig");
 
+const api = @import("../tensor/api.zig");
+const es_store = @import("../expert_store.zig");
+
+// Walk the loader schema in reservation order. The catalog contains enough
+// information to size the six coalesced columns without reading metadata rows.
+const ArenaBill = struct {
+    a: Allocator,
+    catalog: *const CheckpointCatalog,
+    full: std.ArrayList(u64) = .empty,
+    partial: std.ArrayList(u64) = .empty,
+    trunk_end: ?[2]usize = null,
+
+    fn append(self: *ArenaBill, size: u64, routed: bool) !void {
+        try self.full.append(self.a, size);
+        if (!routed) try self.partial.append(self.a, size);
+    }
+
+    pub fn get(self: *ArenaBill, p: []const u8, suffix: []const u8, shape: []const c_int, kind: schema.Kind) !api.Arr {
+        if (self.trunk_end == null and (std.mem.startsWith(u8, p, "mtp_") or std.mem.startsWith(u8, suffix, "mtp_")))
+            self.trunk_end = .{ self.partial.items.len, self.full.items.len };
+        try self.append(try store.outputBytes(shape, kind), false);
+        return api.none;
+    }
+
+    pub fn conv(self: *ArenaBill, p: []const u8, rows: [3]c_int, k: c_int) !api.Arr {
+        return self.get(p, "attention.conv", &.{ try schema.convRows(rows), k }, .bf16);
+    }
+
+    pub fn fusedFast6G1(self: *ArenaBill, p: []const u8, name: []const u8, _: []const []const u8, rows: []const c_int, k: c_int) !schema.DenseLin {
+        const total = try schema.projectionRows(rows);
+        _ = try self.get(p, name, &.{ total, schema.fast6Words(k) }, .i32);
+        _ = try self.get(p, name, &.{ 1, total }, .f32);
+        return .{ .mode = .fast6_g1, .weight = api.none };
+    }
+
+    pub fn pair1Sizes(self: *ArenaBill, p: []const u8, experts: u32) !void {
+        var buf: [192]u8 = undefined;
+        const key = try std.fmt.bufPrint(&buf, "{s}experts.pair1_meta", .{p});
+        const meta = self.catalog.get(key) orelse return error.MissingWeight;
+        const layer = try es_store.pair1Layer(self.catalog, meta, experts);
+        for (layer.sizes) |size| try self.append(size, std.mem.startsWith(u8, p, "layers."));
+    }
+
+    fn split(self: *ArenaBill, config: Config, streamed: bool, vision: bool, mtp: bool) !ResidentSplit {
+        var c = config;
+        if (!mtp or !self.catalog.hasWeight("mtp_linear.weight")) c.mtp = null;
+        _ = try schema.describe(self.a, &c, self, false);
+        const end = [2]usize{ self.partial.items.len, self.full.items.len };
+        if (vision and self.catalog.hasWeight("vision_encoder.patch_conv.weight")) try schema.describeVision(&c, self);
+        const mapped = model_weights.WeightArena.plannedMappedBytes;
+        const i = @intFromBool(!streamed);
+        const sizes = if (streamed) self.partial.items else self.full.items;
+        const trunk = mapped(sizes[0..(self.trunk_end orelse end)[i]]);
+        const text = mapped(sizes[0..end[i]]);
+        const total = mapped(sizes);
+        return .{
+            .trunk = trunk,
+            .mtp = text - trunk + weight_bill.draftTableBytes(&c),
+            .vision = total - text,
+            .resident_experts = if (streamed) .{
+                .text = mapped(self.full.items[0..end[1]]) - text,
+                .vision = mapped(self.full.items) - total,
+            } else null,
+        };
+    }
+};
+
 /// Pure header-only `(trunk, mtp, vision)` resident weight split over `catalog` for `memory-bill` and streaming plans.
 pub fn catalogResidentSplit(
-    _: Allocator,
+    allocator: Allocator,
     catalog: *const CheckpointCatalog,
     config: *const ModelConfig,
     streamed: bool,
@@ -89,6 +156,12 @@ pub fn catalogResidentSplit(
     _: bool,
 ) !?ResidentSplit {
     const c = config.mistral5 orelse return null;
+    if (weight_bill.isPair1(&c) and !c.hybridProbe()) {
+        var arena = std.heap.ArenaAllocator.init(allocator);
+        defer arena.deinit();
+        var bill = ArenaBill{ .a = arena.allocator(), .catalog = catalog };
+        return try bill.split(c, streamed, want_vision, mtp_on);
+    }
     var trunk: u64 = 0;
     var mtp: u64 = 0;
     var vision: u64 = 0;
@@ -114,12 +187,13 @@ pub fn catalogResidentSplit(
 }
 
 pub fn streamedSplit(io: std.Io, allocator: Allocator, model_dir: []const u8, config: *const ModelConfig) !?ResidentSplit {
+    const mtp = if (config.mistral5) |*c| !weight_bill.isPair1(c) or config.stream_mtp_head else true;
     if (CheckpointCatalog.currentFor(model_dir)) |cat| {
-        return catalogResidentSplit(allocator, cat, config, true, true, true, true);
+        return catalogResidentSplit(allocator, cat, config, true, true, mtp, true);
     }
     var cat = try CheckpointCatalog.openWithOptions(allocator, io, model_dir, .{ .tolerate_bad_index = true });
     defer cat.deinit();
-    return catalogResidentSplit(allocator, &cat, config, true, true, true, true);
+    return catalogResidentSplit(allocator, &cat, config, true, true, mtp, true);
 }
 
 const ManifestCollector = struct {
@@ -538,6 +612,7 @@ const TestWriter = struct {
 
     meta_offsets: std.ArrayList(usize) = .empty,
     pair1_meta: []const u32 = &.{},
+    extra_group: bool = false,
 
     pub fn pair1Meta(self: *TestWriter, prefix: []const u8) !schema.Pair1Meta {
         const stride = self.pair1_meta.len / 2;
@@ -553,6 +628,7 @@ const TestWriter = struct {
         var dummy = try schema.describe(aa, cfg, w, vision);
         dummy.deinit(aa);
         if (vision) try schema.describeVision(cfg, w);
+        if (w.extra_group) try w.emit("layers.0.experts.g2.w1.suh", &.{ 1, 128 }, "F16", 2);
         try w.hdr.append(aa, '}');
         try w.idx.appendSlice(aa, "}}");
         try dir.writeFile(testing.io, .{ .sub_path = store.index_name, .data = w.idx.items });
@@ -709,16 +785,13 @@ test "mistral5 model_discovery parseStubMeta counts hybrid blocks" {
     try testing.expectEqual(@as(u32, 52), flash.num_hidden_layers);
 }
 
-test "mistral5 PAIR1 catalog charges resident groups and FAST6 vocabulary tables" {
-    const a = testing.allocator;
+fn tinyPair1(a: Allocator, temp: Allocator) !Config {
     const meta =
         \\{"sushi_mistral5_pack":{"format":"mistral5_stq_v1","pack_version":1,"expert_format":"pair1","embedding_codec":"fast6_g1","output_codec":"fast6_g1"},
     ;
     var c = try Config.parseParamsJson(a, meta ++ fixtures.config[1..]);
     try testing.expect(c.pack.?.output_codec == .fast6_g1 and c.pack.?.embedding_codec == .fast6_g1);
-    var arena = std.heap.ArenaAllocator.init(a);
-    defer arena.deinit();
-    const layout = try @import("mistral5_config.zig").parseHybridPattern(arena.allocator(), "ME");
+    const layout = try @import("mistral5_config.zig").parseHybridPattern(temp, "ME");
     c.n_blocks = 1;
     c.n_sublayers = 2;
     c.layers_buf[0] = layout.layers[0];
@@ -731,6 +804,55 @@ test "mistral5 PAIR1 catalog charges resident groups and FAST6 vocabulary tables
     c.gdp.n_qk_heads = 2;
     c.gdp.n_v_heads = 2;
     c.n_heads = 2;
+    return c;
+}
+
+test "mistral5 PAIR1 consolidated index discovery" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "params.json", .data = fixtures.config });
+    try tmp.dir.writeFile(io, .{ .sub_path = store.index_name, .data =
+        \\{"weight_map":{"layers.6.experts.pair1_meta":"s.safetensors","layers.6.experts.g0.w1.trellis_pm":"s.safetensors"}}
+    });
+    try tmp.dir.writeFile(io, .{ .sub_path = "s.safetensors", .data = "" });
+    var path: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = path[0..try tmp.dir.realPath(io, &path)];
+    const discover = @import("../model_discovery.zig").streamingIndexComplete;
+    try testing.expectEqual(.pair1_w12, discover(io, testing.allocator, dir));
+    try tmp.dir.deleteFile(io, "s.safetensors");
+    try testing.expect(discover(io, testing.allocator, dir) == null);
+}
+
+test "mistral5 PAIR1 undeclared group fails resident and streamed plans" {
+    const a = testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const c = try tinyPair1(a, arena.allocator());
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var writer = TestWriter{ .aa = arena.allocator(), .pair1_meta = &.{ 4, 128, 32, 6, 256, 44 }, .extra_group = true };
+    const shard = try writer.makeShard(tmp.dir, &c, false);
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "s.safetensors", .data = shard });
+    var src = try store.Source.open(testing.io, a, tmp.dir);
+    defer src.deinit();
+    for ([_]bool{ false, true }) |skip|
+        try testing.expectError(error.UnknownWeight, store.Plan.initWithOptions(&src, &c, false, skip));
+    var path: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = path[0..try tmp.dir.realPath(testing.io, &path)];
+    try testing.expectError(error.UnknownWeight, @import("mistral5_stream.zig").testPair1Slots(&src, dir, c.moe, 0));
+    var cat = try CheckpointCatalog.open(a, testing.io, dir);
+    defer cat.deinit();
+    try testing.expectError(error.UnknownWeight, @import("../expert_plan.zig").expertBillFromCatalog(a, &cat, .{
+        .layers = 1, .experts = 10, .hidden = 128, .intermediate = 256,
+    }, .pair1_w12));
+}
+
+test "mistral5 PAIR1 catalog charges resident groups and FAST6 vocabulary tables" {
+    const a = testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const c = try tinyPair1(a, arena.allocator());
     for ([_][]const u32{ &.{ 4, 128, 32, 6, 256, 44 }, &.{ 4, 128, 40, 24, 6, 256, 36, 28 } }) |words| {
         const legacy = words.len == 6;
         var tmp = testing.tmpDir(.{});
@@ -746,21 +868,15 @@ test "mistral5 PAIR1 catalog charges resident groups and FAST6 vocabulary tables
         defer cat.deinit();
         const config = ModelConfig{ .model_type = "mistral5", .mistral5 = c };
         const split = (try catalogResidentSplit(a, &cat, &config, false, false, true, false)).?;
-        var trunk: u64 = 0;
-        var mtp: u64 = 0;
-        for (plan.outputs.items) |out| {
-            if (std.mem.startsWith(u8, out.name, "mtp_")) mtp += out.size else trunk += out.size;
-        }
-        try testing.expectEqual(trunk, split.trunk);
-        try testing.expect(mtp > 0);
         const poolBytes = @import("../tensor/pool_class.zig").poolBytes;
         const coarse = poolBytes(1024 * 128 / 8) + poolBytes(1024 * 2);
-        try testing.expectEqual(mtp + coarse, split.mtp);
+        try testing.expect(split.mtp > coarse);
+        try testing.expectEqual(try plan.residentBytes() + coarse, split.trunk + split.mtp);
         const dir = path[0..try tmp.dir.realPath(testing.io, &path)];
         try testing.expectEqual(try plan.residentBytes() + coarse, (try residentLoadBytes(testing.io, a, dir, &config, false, true)).?);
         const partial = (try catalogResidentSplit(a, &cat, &config, true, false, true, false)).?;
         try testing.expect(partial.trunk < split.trunk);
-        try testing.expectEqual(split.mtp, partial.mtp);
+
         const streaming_plan = try store.Plan.initWithOptions(&src, &c, false, true);
         for (streaming_plan.outputs.items) |out| try testing.expect(!store.isTrunkExpertKey(out.name));
         const es = @import("../expert_store.zig");
@@ -769,8 +885,26 @@ test "mistral5 PAIR1 catalog charges resident groups and FAST6 vocabulary tables
         const bill = try @import("../expert_plan.zig").expertBillFromCatalog(a, &cat, .{
             .layers = 1, .experts = 10, .hidden = 128, .intermediate = 256,
         }, layout_kind);
-        try testing.expectEqual(split.trunk - partial.trunk, bill.shape.all_bytes);
-        try @import("mistral5_stream.zig").testPair1Slots(&src, dir, c.moe, bill.shape.pair1_slabs.?.bytesFor(2, 10));
+        try testing.expectEqual(try streaming_plan.residentBytes() + coarse, partial.trunk + partial.mtp);
+        const budget = @import("../billing/budget.zig");
+        var cfg = config;
+        cfg.num_hidden_layers = c.n_blocks;
+        cfg.num_experts = c.moe.num_experts;
+        cfg.num_experts_per_tok = c.moe.top_k;
+        cfg.expert_hidden = c.moe.latent_dim;
+        cfg.moe_intermediate_size = c.moe.expert_hidden_dim;
+        cfg.stream_mtp_head = true;
+        const pack = budget.packFromGeometry(&.{ .layout = layout_kind, .raw_split = partial, .bill = bill }, &cfg, 0);
+        const full_bytes = try plan.residentBytes() + coarse;
+        const full = try budget.planFromPack(&pack, full_bytes, false);
+        try testing.expect(full.cache.resident);
+        try testing.expectEqual(full_bytes, full.split.trunk + full.split.mtp + full.cache.cache_bytes);
+        const slab = bill.shape.pair1_slabs.?.bytesFor(2, 10);
+        const cached = try budget.planFromPack(&pack, try streaming_plan.residentBytes() + coarse + slab, false);
+        try testing.expect(!cached.cache.resident);
+        try testing.expectEqual(2, cached.cache.slots_per_layer);
+        try testing.expectEqual(slab, cached.cache.cache_bytes);
+        try @import("mistral5_stream.zig").testPair1Slots(&src, dir, c.moe, slab);
         try testing.expectEqual(0, (try catalogResidentSplit(a, &cat, &config, false, false, false, false)).?.mtp);
         try testing.expectEqualSlices(c_int, &.{ 6, 8, 8, 2, if (legacy) 44 else 36 }, src.entries.get("layers.0.experts.g1.w1.trellis_pm").?.entry.shape);
         try testing.expectEqualSlices(c_int, &.{ 6, 4, 16, 2, if (legacy) 44 else 28 }, src.entries.get("mtp_layers.0.experts.g1.w2.trellis_pm").?.entry.shape);

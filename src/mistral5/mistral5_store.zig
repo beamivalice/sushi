@@ -41,6 +41,15 @@ fn checkedBytes(shape: []const c_int, elem_bytes: usize) !usize {
     return total;
 }
 
+pub fn outputBytes(shape: []const c_int, kind: schema.Kind) !usize {
+    const elem: usize = switch (kind) {
+        .bf16, .f16, .u16 => 2,
+        .f32, .widen, .i32, .u32 => 4,
+        else => 1,
+    };
+    return checkedBytes(shape, elem);
+}
+
 pub const Source = struct {
     io: std.Io,
     arena: std.heap.ArenaAllocator,
@@ -122,6 +131,29 @@ pub const Source = struct {
         const wire_bytes = try checkedBytes(shape, dt.itemSize());
         if (part.entry.nbytes != wire_bytes) return error.InvalidWeightShape;
         return part;
+    }
+
+    pub fn pair1Count(self: *const Source, p: []const u8) !usize {
+        var buf: [192]u8 = undefined;
+        const key = try std.fmt.bufPrint(&buf, "{s}experts.pair1_meta", .{p});
+        const part = self.entries.get(key) orelse return error.MissingWeight;
+        _ = try schema.Pair1Meta.length(part.entry.shape);
+        const groups: usize = @intCast(part.entry.shape[0]);
+        const prefix = key[0 .. key.len - "pair1_meta".len];
+        var count: usize = 0;
+        var keys = self.entries.keyIterator();
+        while (keys.next()) |name| {
+            if (std.mem.startsWith(u8, name.*, prefix)) count += 1;
+        }
+        const columns = @import("../pair1_slots.zig").columns;
+        if (count != 1 + groups * columns.len) return error.UnknownWeight;
+        for (0..groups) |g| {
+            for (columns) |column| {
+                const field = try std.fmt.bufPrint(&buf, "{s}experts.g{d}.{s}", .{ p, g, column });
+                if (!self.entries.contains(field)) return error.UnknownWeight;
+            }
+        }
+        return count;
     }
 
     pub fn stack(self: *Source, prefix: []const u8, suffix: []const u8, shape: *const [3]c_int) ![]const Piece {
@@ -240,12 +272,7 @@ pub const Plan = struct {
             single[0] = try self.src.piece(name, shape, kind);
             break :blk single;
         };
-        const elem: usize = switch (kind) {
-            .bf16, .f16, .u16 => 2,
-            .f32, .widen, .i32, .u32 => 4,
-            else => 1,
-        };
-        const size = try checkedBytes(shape, elem);
+        const size = try outputBytes(shape, kind);
         const out = Output{ .name = name, .shape = try a.dupe(c_int, shape), .kind = kind, .parts = parts, .size = size };
         if (kind == .fp8) {
             // linear() schedules a scale immediately before its matching projection.
@@ -277,7 +304,13 @@ pub const Plan = struct {
                 if (isVisionKey(key.*)) self.consumed += 1;
             }
         }
-        if (skip_trunk_experts) {
+        if (skip_trunk_experts and @import("mistral5_bill.zig").isPair1(config)) {
+            for (config.layerSlice()) |layer| {
+                if (layer.ffn != .moe) continue;
+                var buf: [32]u8 = undefined;
+                self.consumed += try src.pair1Count(try std.fmt.bufPrint(&buf, "layers.{d}.", .{layer.mixer_sublayer}));
+            }
+        } else if (skip_trunk_experts) {
             var keys = src.entries.keyIterator();
             while (keys.next()) |key| {
                 if (isTrunkExpertKey(key.*)) self.consumed += 1;

@@ -608,6 +608,7 @@ and Flash-422B store W16 PAIR1 groups in router order. Cooler can stream
 trunk experts from SSD or keep all 512 per layer resident when they fit.
 The MTP head stays resident when enabled. Hybrid probes are resident-only.
 The squared-ReLU tanh clamp is 16 and the router selects at most 16 experts.
+Resident and streamed loaders require exactly one metadata tensor and six tensors per declared group, numbered 0 through G−1.
 Each row of `experts.pair1_meta` (U32, G × 4) gives the expert count, padded hidden
 width, W1 rate and W2 rate. A legacy G × 3 row uses its last value for
 both projections. Each rate is an even integer from 24 through 64 in

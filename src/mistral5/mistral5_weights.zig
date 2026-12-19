@@ -585,7 +585,10 @@ fn moe(a: std.mem.Allocator, r: anytype, p: []const u8, config: *const Config, i
         .shared_experts = try mlp(r, p, "shared_experts", dim, shared_hidden, config.fp8_trunk, config.pack),
         .bank = if (skip_bank)
             .{ .streamed = moe_idx }
-        else if (try usesPair1(r, p, config.pack))
+        else if (@hasDecl(@TypeOf(r.*), "pair1Sizes")) blk: {
+            try r.pair1Sizes(p, m.num_experts);
+            break :blk .{ .streamed = moe_idx };
+        } else if (try usesPair1(r, p, config.pack))
             .{ .pair1 = if (@hasDecl(@TypeOf(r.*), "pair1Meta")) try pair1Bank(a, r, p, m, try r.pair1Meta(p)) else return error.InvalidMistral5Pack }
         else if (config.pack != null)
             .{ .ragged = if (@hasDecl(@TypeOf(r.*), "bank")) try r.bank(p, m) else return error.InvalidMistral5Pack }

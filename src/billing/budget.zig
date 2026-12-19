@@ -795,6 +795,7 @@ pub fn packFromGeometry(
         bills_policy.fp8ExpertScratchBytes(geom.layout, geometry) +| assistant_bytes +|
         admission.residentExtra(&streamed);
     streamed.expert_shape = geom.bill.shape;
+    streamed.expert_shape.all_bytes = split.expertCharge(false, geom.bill.shape.all_bytes);
     streamed.expert_shape.pool_bytes = config.expertPoolBytes();
     streamed.expert_shape.kept_bytes = if (config.expertKeepsScales()) geom.bill.shape.scale_bytes else 0;
     return .{ .streamed = streamed, .split = split, .per_expert = geom.bill.expert_bytes };
@@ -807,7 +808,9 @@ pub fn planFromPack(pack: *const StreamingPack, budget_bytes: u64, vision: bool)
     if (!picked.cost.on) split.vision = 0;
     // A budget of 0 (a RAM default the GPU memory limit left no room for) holds no expert cache.
     if (budget_bytes == 0) return error.SsdBudgetBelowResident;
-    const cache = try expert_plan.cachePlanBytesForGeometry(picked.resolved.cache_bytes, try pack.streamed.checkedExpertGeometry(), pack.per_expert);
+    var geometry = try pack.streamed.checkedExpertGeometry();
+    geometry.shape.all_bytes = split.expertCharge(vision, geometry.shape.all_bytes);
+    const cache = try expert_plan.cachePlanBytesForGeometry(picked.resolved.cache_bytes, geometry, pack.per_expert);
     return .{ .layout = pack.streamed.expert_layout, .split = split, .resolved = picked.resolved, .cache = cache, .vision = picked.cost };
 }
 
@@ -934,7 +937,8 @@ pub fn solveMemoryBudgetForPack(
     const top_k = std.math.cast(u16, pack.streamed.num_experts_per_tok) orelse return error.InvalidExpertGeometry;
     const per_expert: u64 = pack.per_expert;
     if (layers == 0 or experts == 0 or top_k == 0 or per_expert == 0) return error.InvalidExpertGeometry;
-    const shape = expert_plan.servedShape(try pack.streamed.checkedExpertGeometry(), pack.streamed.expert_shape);
+    var shape = expert_plan.servedShape(try pack.streamed.checkedExpertGeometry(), pack.streamed.expert_shape);
+    shape.all_bytes = pack.split.expertCharge(vision, shape.all_bytes);
     const vision_bytes: u64 = if (vision) pack.split.vision else 0;
     const mtp_bytes: u64 = if (pack.streamed.stream_mtp_head) pack.split.mtp else 0;
     const trunk_bytes: u64 = pack.split.trunk;
@@ -1361,6 +1365,8 @@ pub fn resolveExpertCache(
     const experts = std.math.cast(u16, config.keptExperts()) orelse return error.InvalidExpertGeometry;
     const top_k = std.math.cast(u16, config.num_experts_per_tok) orelse return error.InvalidExpertGeometry;
     const geom = try config.checkedExpertGeometry();
+    var shape = expert_plan.servedShape(geom, config.expert_shape);
+    shape.all_bytes = split.expertCharge(split.vision != 0, shape.all_bytes);
     const ledger = try expert_plan.budgetLedger(
         budget_bytes,
         split.trunk,
@@ -1371,7 +1377,7 @@ pub fn resolveExpertCache(
         top_k,
         per_expert,
         expert_plan.BOUNCE_BYTES,
-        expert_plan.servedShape(geom, config.expert_shape),
+        shape,
     );
     return .{ .cache_bytes = ledger.cache_bytes, .ledger = ledger };
 }

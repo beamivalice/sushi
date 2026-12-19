@@ -1225,52 +1225,88 @@ pub fn mxfp4RaggedResidentBytes(catalog: *const CheckpointCatalog, entry: *const
     return bytes;
 }
 
-fn pair1Bill(catalog: *const CheckpointCatalog, geometry: Geometry) !Mxfp4W12Bill {
+const Pair1Layer = struct {
+    sizes: [7]u64 = @splat(0),
+    layout: @import("pair1_slots.zig").Layer = .{},
+};
+
+pub fn pair1Layer(catalog: *const CheckpointCatalog, meta: *const catalog_mod.TensorEntry, experts: u32) !Pair1Layer {
+    const slots = @import("pair1_slots.zig");
+    if (meta.ndim != 2 or meta.wire_dtype != .u32 or meta.shape[0] == 0 or meta.shape[0] > experts or
+        (meta.shape[1] != 3 and meta.shape[1] != 4)) return error.InvalidExpertGeometry;
+    const prefix = meta.name[0 .. meta.name.len - "pair1_meta".len];
+    var result: Pair1Layer = .{};
+    result.sizes[0] = meta.nbytes;
+    var count: u64 = 0;
+    for (0..meta.shape[0]) |g| {
+        var group: u64 = 0;
+        for (slots.columns, 0..) |suffix, col| {
+            var buf: [192]u8 = undefined;
+            const key = try std.fmt.bufPrint(&buf, "{s}g{d}.{s}", .{ prefix, g, suffix });
+            const part = catalog.get(key) orelse return error.MissingWeight;
+            if (col == 0) group = part.shape[0];
+            if (group == 0 or group > experts or part.shape[0] != group or part.nbytes % group != 0)
+                return error.InvalidExpertGeometry;
+            const bytes = part.nbytes / group;
+            if (bytes == 0 or bytes % 256 != 0 or bytes > 2048 * 7168 / 2) return error.InvalidExpertGeometry;
+            result.layout.include(col, bytes);
+            result.sizes[col + 1] = try std.math.add(u64, result.sizes[col + 1], part.nbytes);
+        }
+        count += group;
+    }
+    if (count != experts) return error.InvalidExpertGeometry;
+    return result;
+}
+
+fn pair1Bill(allocator: std.mem.Allocator, catalog: *const CheckpointCatalog, geometry: Geometry) !Mxfp4W12Bill {
     const slots = @import("pair1_slots.zig");
     var slabs: slots.Slabs = .{};
-    var resident: u64 = 0;
     var widest: u64 = 0;
+    var actual: usize = 0;
+    var expected: usize = 0;
+    const Bank = struct {
+        id: u16,
+        sizes: [7]u64,
+
+        fn before(_: void, a: @This(), b: @This()) bool {
+            return a.id < b.id;
+        }
+    };
+    const banks = try allocator.alloc(Bank, moeLayerCount(geometry));
+    defer allocator.free(banks);
     var layers: usize = 0;
     for (catalog.tensors) |*meta| {
         if (!isRoutedExpertKey(.pair1_w12, meta.name) or catalog.get(meta.name) != meta) continue;
-        resident = try std.math.add(u64, resident, meta.nbytes);
-        if (!std.mem.endsWith(u8, meta.name, ".experts.pair1_meta")) continue;
-        if (meta.ndim != 2 or meta.wire_dtype != .u32 or meta.shape[0] == 0 or meta.shape[0] > geometry.experts or
-            (meta.shape[1] != 3 and meta.shape[1] != 4)) return error.InvalidExpertGeometry;
-        const prefix = meta.name[0 .. meta.name.len - "pair1_meta".len];
-        var layer: slots.Layer = .{};
-        var count: u64 = 0;
-        for (0..meta.shape[0]) |g| {
-            var group: u64 = 0;
-            for (slots.columns, 0..) |suffix, col| {
-                var buf: [192]u8 = undefined;
-                const key = try std.fmt.bufPrint(&buf, "{s}g{d}.{s}", .{ prefix, g, suffix });
-                const part = catalog.get(key) orelse return error.MissingWeight;
-                if (col == 0) group = part.shape[0];
-                if (group == 0 or group > geometry.experts or part.shape[0] != group or part.nbytes % group != 0)
-                    return error.InvalidExpertGeometry;
-                const bytes = part.nbytes / group;
-                if (bytes == 0 or bytes % 256 != 0 or bytes > 2048 * 7168 / 2) return error.InvalidExpertGeometry;
-                layer.include(col, bytes);
-            }
-            count += group;
-        }
-        if (count != geometry.experts) return error.InvalidExpertGeometry;
-        try slabs.add(layer);
-        widest = @max(widest, layer.offset(1, 6));
+        actual += 1;
+        const suffix = ".experts.pair1_meta";
+        if (!std.mem.endsWith(u8, meta.name, suffix)) continue;
+        if (layers == banks.len or meta.name.len <= "layers.".len + suffix.len) return error.UnknownWeight;
+        const id = std.fmt.parseInt(u16, meta.name["layers.".len .. meta.name.len - suffix.len], 10) catch return error.UnknownWeight;
+        const bank = try pair1Layer(catalog, meta, geometry.experts);
+        expected += 1 + slots.columns.len * meta.shape[0];
+        try slabs.add(bank.layout);
+        widest = @max(widest, bank.layout.offset(1, 6));
+        banks[layers] = .{ .id = id, .sizes = bank.sizes };
         layers += 1;
     }
-    if (layers != moeLayerCount(geometry)) return error.InvalidExpertGeometry;
+    // Every declared column was looked up above. Any remainder is undeclared.
+    if (actual != expected) return error.UnknownWeight;
+    if (layers != banks.len) return error.InvalidExpertGeometry;
+    std.mem.sort(Bank, banks, {}, Bank.before);
+    const sizes = try allocator.alloc(u64, layers * 7);
+    defer allocator.free(sizes);
+    for (banks, 0..) |bank, i| sizes[i * 7 ..][0..7].* = bank.sizes;
+    const resident = @import("model_weights.zig").WeightArena.plannedMappedBytes(sizes);
     return .{ .expert_bytes = widest, .shape = .{ .union_sets = 0, .all_bytes = resident, .pair1_slabs = slabs } };
 }
 
 /// Header-only billing for two-matrix routed experts.
 /// Uses `union_sets = 0` because multi-wave execution streams directly through the per-layer cache slab.
-pub fn mxfp4W12BillFromCatalog(catalog: *const CheckpointCatalog, geometry: Geometry, layout: Layout) !Mxfp4W12Bill {
+pub fn mxfp4W12BillFromCatalog(allocator: std.mem.Allocator, catalog: *const CheckpointCatalog, geometry: Geometry, layout: Layout) !Mxfp4W12Bill {
     const layers: u64 = moeLayerCount(geometry);
     const experts: u64 = geometry.kept();
     if (layers == 0 or experts == 0) return error.InvalidExpertGeometry;
-    if (layout == .pair1_w12) return pair1Bill(catalog, geometry);
+    if (layout == .pair1_w12) return pair1Bill(allocator, catalog, geometry);
     const dense_per = try mxfp4W12ExpertBytes(geometry.hidden, geometry.intermediate);
     const dense_all = try std.math.mul(u64, try std.math.mul(u64, layers, experts), dense_per);
     if (layout == .mxfp4_w12) {

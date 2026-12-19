@@ -100,7 +100,7 @@ pub fn expertBillFromCatalog(allocator: std.mem.Allocator, catalog: *const Check
     switch (layout) {
         .bf16_fused => return .{ .expert_bytes = try expertBytes(2 * geometry.intermediate, geometry.hidden, geometry.intermediate), .shape = .{ .union_sets = if (geometry.union_within_cache) 0 else 1 } },
         .mxfp4_w12, .mxfp4_w12_ragged, .pair1_w12 => {
-            const b = try quant.mxfp4W12BillFromCatalog(catalog, geometry, layout);
+            const b = try quant.mxfp4W12BillFromCatalog(allocator, catalog, geometry, layout);
             return .{ .expert_bytes = b.expert_bytes, .shape = b.shape };
         },
         .bf16_split, .bf16_individual, .fp8_individual, .quantized_split, .mxfp4_split, .mxfp4_individual, .mxfp4_w123, .exl3_k4 => {

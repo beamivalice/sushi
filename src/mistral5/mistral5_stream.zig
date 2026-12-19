@@ -179,6 +179,7 @@ pub const Pair1ExpertSpan = struct {
 fn pair1Spans(src: *store.Source, prefix: []const u8, m: cfg.MoeConfig, out: []Pair1ExpertSpan, lookup: *ShardLookup) !SlotLayout {
     const schema = @import("mistral5_weights.zig");
     var plan = store.Plan{ .src = src };
+    _ = try src.pair1Count(prefix);
     const meta = try plan.pair1Meta(prefix);
     _ = try schema.pair1Bank(src.arena.allocator(), &plan, prefix, m, meta);
     var layout: SlotLayout = .{};
