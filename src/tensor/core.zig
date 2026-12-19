@@ -757,6 +757,12 @@ pub fn trim() void {
     s.pool.trim(&s.sched, rdma_sync, &s.stats, &peaks, takeBack);
 }
 
+/// Non-blocking: evicts already-finished idle pool buffers (largest classes first) until `pool_free <= cap`.
+pub fn trimFreeAbove(cap: u64) void {
+    const s = &(state orelse return);
+    s.pool.trimFreeAbove(cap, &s.sched, rdma_sync, &s.stats, &peaks, takeBack);
+}
+
 /// From here Metal holds at most `bytes` for the pool beyond the buffers of the tensors in use.
 pub fn budget(bytes: u64) Error!void {
     const s = &(state orelse return);
