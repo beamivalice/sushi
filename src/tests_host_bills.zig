@@ -46,6 +46,7 @@ test {
     _ = @import("billing/budget_test.zig");
     _ = @import("memory_bill.zig");
     _ = @import("memory_bill_test.zig");
+    _ = @import("inspect.zig");
     _ = @import("arch/chat.zig");
     _ = @import("arch/config.zig");
     _ = @import("arch/catalog_loader.zig");

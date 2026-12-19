@@ -15,6 +15,7 @@ const flag_value = @import("flag_value.zig");
 const arch_flags = @import("arch/flags.zig");
 const bench_mod = @import("bench.zig");
 const memory_bill_mod = @import("memory_bill.zig");
+const inspect_mod = @import("inspect.zig");
 const launch_mod = @import("launch.zig");
 const log = @import("log.zig");
 const version_mod = @import("version.zig");
@@ -70,7 +71,7 @@ pub const convert_moved_msg = "sushi convert has moved to the standalone `bento`
 pub fn firstCommandSkipsGpu(cmd: []const u8) bool {
     return std.mem.eql(u8, cmd, "pull") or std.mem.eql(u8, cmd, "list") or std.mem.eql(u8, cmd, "launch") or
         std.mem.eql(u8, cmd, "update") or std.mem.eql(u8, cmd, "repack") or std.mem.eql(u8, cmd, "memory-bill") or
-        std.mem.eql(u8, cmd, "convert") or std.mem.eql(u8, cmd, "mcp") or
+        std.mem.eql(u8, cmd, "inspect") or std.mem.eql(u8, cmd, "convert") or std.mem.eql(u8, cmd, "mcp") or
         arch_flags.commandSkipsGpu(cmd);
 }
 
@@ -170,6 +171,7 @@ test "cli dispatch: removed convert subcommand skips GPU init and points to bent
     const t = std.testing;
     try t.expect(firstCommandSkipsGpu("convert"));
     try t.expect(firstCommandSkipsGpu("pull"));
+    try t.expect(firstCommandSkipsGpu("inspect"));
     try t.expect(!firstCommandSkipsGpu("serve"));
     try t.expect(!firstCommandSkipsGpu("run"));
     try t.expect(!firstCommandSkipsGpu("kld"));
@@ -201,6 +203,9 @@ pub fn dispatchSubcommand(
         return .done;
     } else if (asks_help and std.mem.eql(u8, cmd, "list")) {
         printText(io, help.list_usage);
+        return .done;
+    } else if (asks_help and std.mem.eql(u8, cmd, "inspect")) {
+        printText(io, help.inspect_usage);
         return .done;
     } else if (asks_help and (std.mem.eql(u8, cmd, "run") or std.mem.eql(u8, cmd, "serve"))) {
         printUsage(io);
@@ -303,6 +308,9 @@ pub fn dispatchSubcommand(
         return .done;
     } else if (std.mem.eql(u8, cmd, "memory-bill")) {
         try memory_bill_mod.cmdMemoryBill(allocator, io, initial_args[2..]);
+        return .done;
+    } else if (std.mem.eql(u8, cmd, "inspect")) {
+        try inspect_mod.cmdInspect(allocator, io, initial_args[2..], .{ .app = version_mod.current, .git = version_mod.git_describe });
         return .done;
     } else if (std.mem.eql(u8, cmd, "update")) {
         try update_mod.cmdUpdate(allocator, io, initial_args[2..]);

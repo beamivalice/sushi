@@ -80,6 +80,10 @@ const shared =
     \\                      arenas/scratch, S6 Metal margin, admitted chunk,
     \\                      and context fit (or refusal breakdown).
     \\                      `sushi memory-bill --help` for options
+    \\  inspect [<pack>]    Offline host-readiness and pack inspection (zero GPU /
+    \\                      zero MLX). Reports macOS/NAX/metallib/sysctl readiness,
+    \\                      quant/STQ/EXL3 metadata, capabilities, speculative heads,
+    \\                      and memory admission. `sushi inspect --help` for options
     \\  update              Replace this install with the newest release,
     \\                      after checking its SHA-256, its signature and
     \\                      that it runs; the old one stays as
@@ -599,11 +603,25 @@ pub const memory_bill_usage =
     \\
 ;
 
+pub const inspect_usage =
+    \\usage: sushi inspect [<pack>] [options]
+    \\  Offline host-readiness and model-pack inspection without waking MLX or
+    \\  allocating GPU memory. Omit <pack> to inspect host macOS/NAX/metallib/sysctl
+    \\  readiness only. Exits 0 whenever a valid report is emitted (including
+    \\  unsupported packs or non-fitting budgets).
+    \\
+    \\Options:
+    \\
+++ settings_schema.comptimeMemoryBillOptionsHelp(memory_bill_arch_options, "--drop-expert") ++
+    \\  -h, --help                Show this help text
+    \\
+;
+
 /// `--think`'s accepted words, derived at comptime from each arch's `Chat(t).effort`.
 pub const think_values = thinkRefusalParts(", ");
 
 /// The commands the launcher takes: its own, the archs', and the rest.
-pub const known_commands = "run, pull, list, launch, mcp, kld, bench, repack, memory-bill, " ++ archCommands() ++ "update, or serve";
+pub const known_commands = "run, pull, list, launch, mcp, kld, bench, repack, memory-bill, inspect, " ++ archCommands() ++ "update, or serve";
 
 fn archCommands() []const u8 {
     comptime {
@@ -690,5 +708,5 @@ test "the arch gate order and the packs' product names make the refusal lists" {
     try std.testing.expectEqualStrings("qwen4_exp, mimo_v2, glm5_next, deepseek_v41, hy_v4_flash or step5_vl", packs.served_types_or);
     try std.testing.expectEqualStrings("GLM low|high|max, Hy4 off|high|max, Step-5 low|medium|high|xhigh|max, Qwen off|low|medium|xhigh, MiMo off or any level (on)", think_values);
     try std.testing.expectEqualStrings("qwen3.8-flash-next[:tag], qwen4-35b-a3b[:tag], glm-5.3-flash[:tag], deepseek-v4.1-flash[:tag], hy4-flash[:tag]", packs.pull_short_names);
-    try std.testing.expectEqualStrings("run, pull, list, launch, mcp, kld, bench, repack, memory-bill, update, or serve", known_commands);
+    try std.testing.expectEqualStrings("run, pull, list, launch, mcp, kld, bench, repack, memory-bill, inspect, update, or serve", known_commands);
 }
