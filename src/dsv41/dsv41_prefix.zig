@@ -168,16 +168,22 @@ fn orPlaceholder(a: mlx.mlx_array, first: *mlx.mlx_array, placeholder_src: ?mlx.
 
 /// The model's state at `pos`, which must be where the request stands, as an owned checkpoint.
 pub fn capture(allocator: std.mem.Allocator, m: *model.Model, pos: usize) !transformer.SSMCheckpoint {
-    return captureWith(allocator, m, pos, false);
+    return captureWith(allocator, m, pos, false, false);
+}
+
+/// `capture` omitting offloaded `ls.comp` rows (which ride `.kvp` sidecars on SSD) while still owning
+/// non-offloaded arrays when a short prefill point cannot share live row buffers across forwards.
+pub fn captureOwnedForDisk(allocator: std.mem.Allocator, m: *model.Model, pos: usize) !transformer.SSMCheckpoint {
+    return captureWith(allocator, m, pos, false, true);
 }
 
 /// `capture` whose rows share the request's own (`dsv41_snapshot.captureStateShared`): for a restore point the SSD tier stages
 /// and releases before the next forward, so the prefill holds no copy of the state.
 pub fn captureShared(allocator: std.mem.Allocator, m: *model.Model, pos: usize) !transformer.SSMCheckpoint {
-    return captureWith(allocator, m, pos, true);
+    return captureWith(allocator, m, pos, true, true);
 }
 
-fn captureWith(allocator: std.mem.Allocator, m: *model.Model, pos: usize, share: bool) !transformer.SSMCheckpoint {
+fn captureWith(allocator: std.mem.Allocator, m: *model.Model, pos: usize, share: bool, omit_offload_comp: bool) !transformer.SSMCheckpoint {
     const st = try model.ensureState(m);
     if (st.n != pos) return error.Dsv41CachePositionMismatch;
     const base_slots = dsv41_snapshot.slotCount(m);
@@ -185,7 +191,12 @@ fn captureWith(allocator: std.mem.Allocator, m: *model.Model, pos: usize, share:
     const slots = try allocator.alloc(store.Slot, base_slots + extra);
     defer allocator.free(slots);
     @memset(slots, store.nil_slot);
-    try if (share) dsv41_snapshot.captureStateShared(m, slots[0..base_slots]) else dsv41_snapshot.captureState(m, slots[0..base_slots]);
+    try if (share)
+        dsv41_snapshot.captureStateShared(m, slots[0..base_slots])
+    else if (omit_offload_comp)
+        dsv41_snapshot.captureStateOmittingOffloadComp(m, slots[0..base_slots])
+    else
+        dsv41_snapshot.captureState(m, slots[0..base_slots]);
     if (extra > 0) {
         errdefer for (slots[0..base_slots]) |*sl| dsv41_snapshot.freeSlot(sl);
         try store.captureExtraSlots(st, slots[base_slots..], share, model.stateStream(m));
@@ -635,7 +646,13 @@ pub fn captureCheckpoint(allocator: std.mem.Allocator, xfm: *transformer.Trunk, 
     const m = dsv41_state.modelOf(xfm) orelse return null;
     const lent = model.lendFor(m, dsv41_state.requestOf(ctx));
     defer if (lent) |l| l.end();
-    return if (to_ssd and pos >= kv_disk_cache.MIN_PERSIST_TOKENS) try captureShared(allocator, m, pos) else try capture(allocator, m, pos);
+    if (to_ssd) {
+        return if (pos >= kv_disk_cache.MIN_PERSIST_TOKENS)
+            try captureShared(allocator, m, pos)
+        else
+            try captureOwnedForDisk(allocator, m, pos);
+    }
+    return try capture(allocator, m, pos);
 }
 
 /// Gives the SSD tier this model's split of its restore points.
@@ -998,8 +1015,8 @@ fn kvOffloadRowCounts(m: *const dsv41_model.Model, pos: usize, counts: *[dsv41_o
 
 /// Snapshots the live state's offloaded `ls.comp` rows at `pos` into the entry's `.kvp` sidecar and
 /// registers it with the tier; a no-op without a KV-offload runtime/slot. Called after the entry's
-/// index record exists (`entry_id`), from write-through and live-flush completion.
-fn commitKvOffloadSidecar(m: *dsv41_model.Model, disk: *kv_disk_cache.DiskTier, entry_id: u64, pos: usize) void {
+/// index record exists (`entry_id`), from write-through, live-flush, and end-of-turn disk commits.
+pub fn commitKvOffloadSidecarFor(m: *dsv41_model.Model, disk: *kv_disk_cache.DiskTier, entry_id: u64, pos: usize) void {
     const rt = m.kv_offload orelse return;
     const st = (model.currentState(m) catch return) orelse return;
     const slot = st.offload_slot orelse return;
@@ -1017,6 +1034,22 @@ fn commitKvOffloadSidecar(m: *dsv41_model.Model, disk: *kv_disk_cache.DiskTier, 
         log.warn("  [dsv41-prefix] .kvp sidecar e{d} adopt failed: {s}\n", .{ entry_id, @errorName(err) });
         disk.dropUnadoptedKvp(entry_id);
     };
+}
+
+/// Arch prefix-seam hook (`arch/prefix.zig:commitKvOffloadSidecar`): snapshots the currently bound
+/// (or single-row) DeepSeek-V4.1 state's offloaded `ls.comp` rows into `<tier.root>/kvp/e<entry_id>.kvp`.
+pub fn commitKvOffloadSidecar(
+    xfm: *transformer.Trunk,
+    _: *KVCache,
+    _: ?*const KVCache,
+    _: usize,
+    tier: *kv_disk_cache.DiskTier,
+    entry_id: u64,
+    limit_pos: usize,
+    _: mlx.mlx_stream,
+) void {
+    const m = dsv41_state.modelOf(xfm) orelse return;
+    commitKvOffloadSidecarFor(m, tier, entry_id, limit_pos);
 }
 
 /// Zero-pool Cooler SSD restore, its plan: `m`'s buffers readied for entry `idx`'s point at `pos` (`restoreBegin`)
@@ -1454,11 +1487,11 @@ const Adapter = struct {
     }
 
     pub fn afterWriteThrough(disk: *kv_disk_cache.DiskTier, m: State, id: u64, pos: usize) void {
-        commitKvOffloadSidecar(m, disk, id, pos);
+        commitKvOffloadSidecarFor(m, disk, id, pos);
     }
 
     pub fn afterFlush(disk: *kv_disk_cache.DiskTier, m: State, f: prefix_controller.FlushResult) void {
-        if (f.id) |id| if (f.top > 0) commitKvOffloadSidecar(m, disk, id, f.top);
+        if (f.id) |id| if (f.top > 0) commitKvOffloadSidecarFor(m, disk, id, f.top);
     }
 
     pub fn logWriteThrough(prompt_len: usize, stage: live_points.Stage, w: prefix_controller.WrittenResult) void {

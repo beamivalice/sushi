@@ -2547,11 +2547,19 @@ test "issue #1156: streamed DeepSeek-V4.1 2.7bpw 300 MB weight delta stays monot
     const room_40_b = budget_40 -| ev_40_b.breakdown.weights_budget_bytes -| margin;
     const chunk_40_a = (try bills_ledger.chooseLedgerPrefillChunk(&ev_40_a.config, bounds, .{ .room = room_40_a, .arena = MeasuredArena1156.iface })).chunk;
     const chunk_40_b = (try bills_ledger.chooseLedgerPrefillChunk(&ev_40_b.config, bounds, .{ .room = room_40_b, .arena = MeasuredArena1156.iface })).chunk;
-    try t.expectEqual(@as(u32, 2048), chunk_40_a);
-    try t.expectEqual(@as(u32, 2048), chunk_40_b);
+    // DSv4.1 STQ with CED tail-aliases the wide arena into borrowable decoder slabs (#1207), so both packs land on 8192.
+    try t.expectEqual(@as(u32, 8192), chunk_40_a);
+    try t.expectEqual(@as(u32, 8192), chunk_40_b);
+    // When tail-aliasing is disabled (co-resident wide arena owner), both packs fall back cleanly to 1024/2048 without dropping.
+    const unaliased_40_a = (try bills_ledger.chooseLedgerPrefillChunk(&ev_40_a.config, bounds, .{ .room = room_40_a, .arena = MeasuredArena1156.iface, .can_tail_alias = false })).chunk;
+    const unaliased_40_b = (try bills_ledger.chooseLedgerPrefillChunk(&ev_40_b.config, bounds, .{ .room = room_40_b, .arena = MeasuredArena1156.iface, .can_tail_alias = false })).chunk;
+    try t.expect(unaliased_40_b >= unaliased_40_a);
 
     // 2. Default (~53 GB) on M2 Max 64 GB (`ramDefaultBudgetForPlan`): Pack A (10,323 MB), Pack B (10,023 MB),
-    //    and a 1,800 MB downward sweep all land cleanly on chunk 4096 without flipping 2048 <-> 4096.
+    //    and a 1,800 MB downward sweep all stay monotonic without flipping between rungs:
+    //    - with unbounded mount room, tail-aliasing admits 8192 across the entire sweep;
+    //    - with `mount_room = ceil_53 -| def.bytes` (transient `ArenaHost.mount` peak), the guard holds a safe
+    //      monotonic rung (`>= 4096`) without OOMing Metal during `Core.arenaFor`.
     const ceil_53 = 53 * GiB;
     const lim_53 = bills_machine.BudgetLimits{
         .wired_limit = 0,
@@ -2582,6 +2590,7 @@ test "issue #1156: streamed DeepSeek-V4.1 2.7bpw 300 MB weight delta stays monot
     };
 
     var prev_53_chunk: u32 = 0;
+    var prev_53_mount_chunk: u32 = 0;
     var w53_mib: u64 = 10_923;
     while (w53_mib >= 9_123) : (w53_mib -= 100) {
         const pk = mkPack(cfg, w53_mib, per_expert);
@@ -2596,9 +2605,20 @@ test "issue #1156: streamed DeepSeek-V4.1 2.7bpw 300 MB weight delta stays monot
             .arena = MeasuredArena1156.iface,
         });
         try t.expect(pick == .chunk);
-        try t.expectEqual(@as(u32, 4096), pick.chunk);
+        try t.expectEqual(@as(u32, 8192), pick.chunk);
         try t.expect(pick.chunk >= prev_53_chunk);
         prev_53_chunk = pick.chunk;
+
+        const realistic_held = at.resident +| at.config.expert_cache_bytes;
+        const pick_mount = try bills_ledger.chooseLedgerPrefillChunk(&at.config, bounds, .{
+            .room = open_room,
+            .mount_room = ceil_53 -| realistic_held,
+            .arena = MeasuredArena1156.iface,
+        });
+        try t.expect(pick_mount == .chunk);
+        try t.expect(pick_mount.chunk >= 4096);
+        try t.expect(pick_mount.chunk >= prev_53_mount_chunk);
+        prev_53_mount_chunk = pick_mount.chunk;
     }
 
     // 3. Explicit --prefill-chunk-min/max pin invariance: pinning 2048/2048 leaves bounds exact, trades 0 slots,
@@ -2909,18 +2929,35 @@ test "issue #1147: 42 GiB streamed DeepSeek-V4.1 2.7bpw keeps 2048 chunk instead
     };
     const ev_42 = (try streaming_budget.solveMemoryBudgetForPack(&pk, budget_42, false, 0, false)).fits;
     try t.expect(!ev_42.breakdown.resident);
-    // Wide 12x ratio keeps 42 GiB at chunk 2048 instead of burning ~2.4 GB / 5 slots for 4096.
-    try t.expectEqual(@as(u32, 2048), ev_42.breakdown.reserved_chunk);
+    // Tail-aliasing DSv4.1 STQ (CED borrow_from=20) fits chunk 8192 without trading away 5 slots (#1207).
+    try t.expectEqual(@as(u32, 8192), ev_42.breakdown.reserved_chunk);
 
-    // Compare against explicit --prefill-chunk-min 4096: keeping 2048 recovers multiple expert slots/layer.
+    // Non-aliasing streamed pack (e.g. MXFP4 experts where `plannedBorrowBytes == 0`): the 12x wide ratio
+    // still keeps 42 GiB at chunk 2048 instead of burning ~2.4 GB / 5 slots for 4096 (#1147).
+    var fp4_cfg = cfg;
+    fp4_cfg.expert_layout = .mxfp4_w12;
+    const pk_unaliased = streaming_budget.StreamingPack{
+        .streamed = fp4_cfg,
+        .split = pk.split,
+        .per_expert = per_expert,
+    };
+    const ev_42_u = (try streaming_budget.solveMemoryBudgetForPack(&pk_unaliased, budget_42, false, 0, false)).fits;
+    try t.expect(!ev_42_u.breakdown.resident);
+    try t.expectEqual(@as(u32, 2048), ev_42_u.breakdown.reserved_chunk);
+
+    // Compare against explicit --prefill-chunk-min 4096 on the non-aliasing pack: keeping 2048 recovers slots/layer,
+    // while tail-aliasing STQ already gets 8192 with >= as many slots as non-aliasing 2048.
     settings_resolve.launch.prefill_chunk_min = 4096;
-    const ev_42_at_4096 = (try streaming_budget.solveMemoryBudgetForPack(&pk, budget_42, false, 0, false)).fits;
+    const ev_42_u_at_4096 = (try streaming_budget.solveMemoryBudgetForPack(&pk_unaliased, budget_42, false, 0, false)).fits;
     settings_resolve.launch.prefill_chunk_min = null;
-    try t.expectEqual(@as(u32, 4096), ev_42_at_4096.breakdown.reserved_chunk);
-    try t.expect(ev_42.breakdown.slots_per_layer >= ev_42_at_4096.breakdown.slots_per_layer + 2);
+    try t.expectEqual(@as(u32, 4096), ev_42_u_at_4096.breakdown.reserved_chunk);
+    try t.expect(ev_42_u.breakdown.slots_per_layer >= ev_42_u_at_4096.breakdown.slots_per_layer + 2);
+    try t.expect(ev_42.breakdown.slots_per_layer >= ev_42_u.breakdown.slots_per_layer);
 
-    // Monotonicity across a 1.8 GB downward weight sweep at 42 GiB: reserved_chunk never drops as weights shrink.
+    // Monotonicity across a 1.8 GB downward weight sweep at 42 GiB: reserved_chunk never drops as weights shrink
+    // on both tail-aliasing STQ and non-aliasing FP4 packs.
     var prev_res: u32 = 0;
+    var prev_res_u: u32 = 0;
     var w_mib: u64 = 10_923;
     while (w_mib >= 9_123) : (w_mib -= 150) {
         const p_w = streaming_budget.StreamingPack{
@@ -2931,20 +2968,310 @@ test "issue #1147: 42 GiB streamed DeepSeek-V4.1 2.7bpw keeps 2048 chunk instead
         const ev_w = (try streaming_budget.solveMemoryBudgetForPack(&p_w, budget_42, false, 0, false)).fits;
         try t.expect(ev_w.breakdown.reserved_chunk >= prev_res);
         prev_res = ev_w.breakdown.reserved_chunk;
+
+        const p_wu = streaming_budget.StreamingPack{
+            .streamed = fp4_cfg,
+            .split = .{ .trunk = w_mib * MiB, .mtp = 0, .vision = 0 },
+            .per_expert = per_expert,
+        };
+        const ev_wu = (try streaming_budget.solveMemoryBudgetForPack(&p_wu, budget_42, false, 0, false)).fits;
+        try t.expect(ev_wu.breakdown.reserved_chunk >= prev_res_u);
+        prev_res_u = ev_wu.breakdown.reserved_chunk;
     }
 
-    // Roomy 96+ GB Mac budget (80 GiB) still reserves 4096 cleanly under the 12x wide ratio
-    // (holds for both INT8 NAX and FP16 host wide-byte estimates), and the exact 12x boundary flips 2048 -> 4096.
+    // Roomy 96+ GB Mac budget (80 GiB): tail-aliasing STQ reserves 8192 while non-aliasing reserves 4096 cleanly
+    // under the 12x wide ratio, and the exact 12x boundary flips 2048 -> 4096 on non-aliasing configs.
     status_mod.total_mem_override = 96 * GiB;
     const ev_80 = (try streaming_budget.solveMemoryBudgetForPack(&pk, 80 * GiB, false, 0, false)).fits;
-    try t.expectEqual(@as(u32, 4096), ev_80.breakdown.reserved_chunk);
+    try t.expectEqual(@as(u32, 8192), ev_80.breakdown.reserved_chunk);
+    const ev_80_u = (try streaming_budget.solveMemoryBudgetForPack(&pk_unaliased, 80 * GiB, false, 0, false)).fits;
+    try t.expectEqual(@as(u32, 4096), ev_80_u.breakdown.reserved_chunk);
 
-    const kv = bills_policy.defaultKvBits(&ev_42.config);
-    const delta_4096 = bills_mlx.warmChunkPeakBytes(&ev_42.config, kv, 4096) -| bills_mlx.warmChunkPeakBytes(&ev_42.config, kv, 512);
-    var boundary_cfg = ev_42.config;
+    const kv = bills_policy.defaultKvBits(&ev_42_u.config);
+    const delta_4096 = bills_mlx.warmChunkPeakBytes(&ev_42_u.config, kv, 4096) -| bills_mlx.warmChunkPeakBytes(&ev_42_u.config, kv, 512);
+    var boundary_cfg = ev_42_u.config;
+    boundary_cfg.expert_borrow_bytes = 0;
     boundary_cfg.expert_cache_slots = 64;
     boundary_cfg.expert_cache_bytes = bills_ledger.STREAMED_WIDE_ARENA_CACHE_RATIO *| delta_4096 -| 1;
     try t.expectEqual(@as(u32, 2048), bills_mlx.streamedLedgerArenaChunk(&boundary_cfg));
     boundary_cfg.expert_cache_bytes = bills_ledger.STREAMED_WIDE_ARENA_CACHE_RATIO *| delta_4096;
     try t.expectEqual(@as(u32, 4096), bills_mlx.streamedLedgerArenaChunk(&boundary_cfg));
+}
+
+test "issue 1198: DeepSeek-V4.1 with kv_offload_active engages SSD-first, exposes commitKvOffloadSidecar, and drops phantom RAM checkpoints" {
+    const t = std.testing;
+    const pc = @import("../prefix_cache.zig");
+    const dsv41_prefix = @import("dsv41_prefix.zig");
+    const kv_disk_index = @import("../kv_disk_index.zig");
+    const kv_disk_types = @import("../kv_disk_types.zig");
+
+    // 1. Both arch prefix-seam sidecar hooks must be public declarations so `arch/prefix.zig` dispatches them.
+    try t.expect(@hasDecl(dsv41_prefix, "commitKvOffloadSidecar"));
+    try t.expect(@hasDecl(dsv41_prefix, "restoreKvOffloadSidecar"));
+
+    // 2. DeepSeek-V4.1 has ssdFirstCapable() == false, so without kv_offload_active `--prefix-cache-mem > 0`
+    //    disables SSD-first; WITH kv_offload_active (`--kv-offload on`), disk-backed loads MUST engage SSD-first
+    //    so write-through, live seats, and `.kvp` sidecars stay active even with `--prefix-cache-mem 2GB`.
+    const c = try dsv41_config.parseText(dsv41_config.release_config);
+    var cfg = model_mod.ModelConfig{ .model_type = "deepseek_v41", .dsv41 = c };
+    cfg.prefix_cache.plan = .{
+        .disk = .{ .mode = .cap, .bytes = 100 << 30, .source = .flag },
+        .ram = .{ .enabled = true, .bytes = 2 << 30, .source = .flag },
+    };
+    cfg.prefix_cache.setDiskAsk(cfg.prefix_cache.plan.disk);
+    cfg.prefix_cache.stamped = true;
+
+    try t.expect(!cfg.ssdFirstCapable());
+    try t.expect(!pc.ssdFirstActive(&cfg, true, true));
+    try t.expect(pc.ssdFirstActive(&cfg, true, false));
+    try t.expect(dsv41_bill.ramCheckpointCount(&cfg, 4096) > 0);
+    const terms_ram = dsv41_bill.ledgerTerms(&cfg, 16, 4096).?;
+    try t.expectEqual(@as(u64, 0), terms_ram.copy_cap);
+
+    cfg.kv_offload_active = true;
+    try t.expect(pc.ssdFirstActive(&cfg, true, true));
+    try t.expect(pc.ssdFirstActive(&cfg, true, false));
+    try t.expect(!pc.ssdFirstActive(&cfg, false, true));
+    try t.expectEqual(@as(u64, 0), dsv41_bill.ramCheckpointCount(&cfg, 4096));
+    const terms_off = dsv41_bill.ledgerTerms(&cfg, 16, 4096).?;
+    try t.expectEqual(bills_server_state.disk_writer_permit_bytes, terms_off.copy_cap);
+
+    // RAM-only offload (`--prefix-cache-disk off --prefix-cache-mem 2GB --kv-offload on`) still keeps RAM checkpoints.
+    cfg.prefix_cache.plan.disk = .{ .mode = .off, .bytes = 0, .source = .flag };
+    cfg.prefix_cache.setDiskAsk(cfg.prefix_cache.plan.disk);
+    try t.expect(dsv41_bill.ramCheckpointCount(&cfg, 4096) > 0);
+
+    // 3. `kvpBlockedIn` protects a pinned entry id even if `kvp_bytes == 0` mid-extension.
+    const items = [_]kv_disk_types.IndexEntry{.{
+        .id = 42,
+        .tokens = &.{},
+        .tokens_hash = 0,
+        .kv_len = 512,
+        .has_tools = false,
+        .quant = .dense,
+        .bytes = 0,
+        .chunk_bytes = &.{},
+        .ssm_positions = &.{},
+        .ssm_bytes = &.{},
+        .last_used = 0,
+        .kvp_bytes = 0,
+    }};
+    const pinned = [_]u64{42};
+    try t.expect(kv_disk_index.kvpBlockedIn(&items, &pinned, 0));
+    try t.expect(!kv_disk_index.kvpBlockedIn(&items, &.{}, 0));
+}
+
+test "issue #1207: streamed DSv4.1 STQ tail-aliasing lets --memory-budget-gb match --ssd-budget-gb on 64 GB Mac at 256K ctx" {
+    const t = std.testing;
+    const settings_resolve = @import("../settings_resolve.zig");
+    const status_mod = @import("../status.zig");
+    const GiB: u64 = 1 << 30;
+    const MiB: u64 = 1 << 20;
+    const sushi_exl3 = @import("sushi_exl3");
+
+    const saved_min = settings_resolve.launch.prefill_chunk_min;
+    const saved_max = settings_resolve.launch.prefill_chunk_max;
+    const saved_ctx = bills_server_state.server_config.max_context_size;
+    const saved_margin = bills_machine.bill_margin_override.*;
+    const saved_total = status_mod.total_mem_override;
+    const saved_disk = bills_server_state.prefix_cache_disk_flag;
+    const saved_mem = bills_server_state.prefix_cache_mem_flag;
+    defer {
+        settings_resolve.launch.prefill_chunk_min = saved_min;
+        settings_resolve.launch.prefill_chunk_max = saved_max;
+        bills_server_state.server_config.max_context_size = saved_ctx;
+        bills_machine.bill_margin_override.* = saved_margin;
+        status_mod.total_mem_override = saved_total;
+        bills_server_state.prefix_cache_disk_flag = saved_disk;
+        bills_server_state.prefix_cache_mem_flag = saved_mem;
+    }
+
+    settings_resolve.launch.prefill_chunk_min = null;
+    settings_resolve.launch.prefill_chunk_max = 8192;
+    bills_server_state.server_config.max_context_size = 262_144;
+    bills_machine.bill_margin_override.* = bills_machine.MEASURED_G17_BILL_MARGIN_BYTES;
+    status_mod.total_mem_override = 64 * GiB;
+    bills_server_state.prefix_cache_disk_flag = .{ .mode = .off, .bytes = 0, .source = .flag };
+    bills_server_state.prefix_cache_mem_flag = .{ .enabled = false, .bytes = 0, .source = .flag };
+
+    var cfg = model_mod.ModelConfig{
+        .model_type = "deepseek_v41",
+        .expert_streaming = true,
+        .expert_layout = .exl3_k4,
+        .stream_mtp_head = false,
+        .has_vision = false,
+        .max_concurrent = 1,
+    };
+    cfg.dsv41 = try dsv41_config.releaseStqForTest();
+    const own = &cfg.dsv41.?;
+    cfg.num_hidden_layers = own.layers;
+    cfg.first_k_dense_replace = 0;
+    cfg.num_experts = own.experts;
+    cfg.num_experts_per_tok = own.top_k;
+    cfg.hidden_size = own.dim;
+    cfg.moe_intermediate_size = own.moe_inter;
+    cfg.expert_hidden = own.moe_inter;
+    cfg.max_position_embeddings = 1_048_576;
+    cfg.serve_defaults = dsv41_config.Config.serveDefaults(model_mod.ServeDefaults);
+    @import("../cooler_side.zig").forTest(&cfg, true);
+    defer @import("../cooler_side.zig").forTest(&cfg, false);
+
+    // Exact #1207 pack geometry: DeepSeek-V4.1-Flash-1214-Sushi-STQ-1.75bpw on M5 Max 64 GB (55.9 GiB ceiling),
+    // ~285 MiB/slot across 40 MoE layers, trunk ~11.0 GiB (including DSpark + Engram), 384 routed experts.
+    const layers: u64 = cfg.expertLayerCount();
+    const experts: u64 = cfg.keptExperts();
+    const per_slot_target: u64 = 285 * MiB;
+    const per_expert: u64 = per_slot_target / layers;
+    cfg.expert_shape = .{
+        .union_sets = 2,
+        .all_bytes = layers * experts * per_expert,
+        .pool_bytes = cfg.expertPoolBytes(),
+    };
+    const pk = streaming_budget.StreamingPack{
+        .streamed = cfg,
+        .split = .{ .trunk = 11_264 * MiB, .mtp = 0, .vision = 0 },
+        .per_expert = per_expert,
+    };
+
+    // Measured Cooler arena sizes (narrow ~270 MiB + wide) for DSv4.1 STQ across the chunk ladder.
+    const MeasuredArena1207 = struct {
+        fn at(_: *anyopaque, chunk: u32) anyerror!u64 {
+            return switch (chunk) {
+                512 => 1000 * MiB,
+                1024 => 1452 * MiB,
+                2048 => 2109 * MiB,
+                4096 => 3748 * MiB,
+                8192 => 7200 * MiB,
+                else => 14_000 * MiB,
+            };
+        }
+        var tok: u8 = 0;
+        const iface: bills.ArenaAt = .{ .ctx = &tok, .at = at };
+    };
+
+    var bbuf: [256]u8 = undefined;
+    const bounds = bills_ledger.prefillChunkBounds(&bbuf, &cfg).bounds;
+    const margin = bills_machine.billMarginBytes();
+    const ceiling_64: u64 = (559 * GiB) / 10; // 55.9 GiB working-set ceiling on 64 GB Mac
+
+    // Baseline: deprecated --ssd-budget-gb 44 (weights/cache/scratch budget only, open against 55.9 GiB ceiling).
+    const ssd_44_plan = try streaming_budget.planFromPack(&pk, 44 * GiB, false);
+    const ssd_44_slots = ssd_44_plan.cache.slots_per_layer;
+    try t.expect(ssd_44_slots >= 95 and ssd_44_slots <= 115);
+
+    // 1. Both NAX (M5) and non-NAX (M2) modes: --memory-budget-gb 44, 50, 50 + min 8192, and 55 + min 8192.
+    for ([_]bool{ true, false }) |nax| {
+        const nax_scope = sushi_exl3.device.forceMatrix(nax);
+        defer nax_scope.end();
+
+        const ev_44 = (try streaming_budget.solveMemoryBudgetForPack(&pk, 44 * GiB, false, 0, false)).fits;
+        const ev_50 = (try streaming_budget.solveMemoryBudgetForPack(&pk, 50 * GiB, false, 0, false)).fits;
+        settings_resolve.launch.prefill_chunk_min = 8192;
+        const ev_50_min8k = (try streaming_budget.solveMemoryBudgetForPack(&pk, 50 * GiB, false, 0, false)).fits;
+        const ev_55_min8k = (try streaming_budget.solveMemoryBudgetForPack(&pk, 55 * GiB, false, 0, false)).fits;
+        settings_resolve.launch.prefill_chunk_min = null;
+
+        // Every --memory-budget-gb arm reserves chunk 8192 via tail-aliasing without sacrificing slots.
+        try t.expectEqual(@as(u32, 8192), ev_44.breakdown.reserved_chunk);
+        try t.expectEqual(@as(u32, 8192), ev_50.breakdown.reserved_chunk);
+        try t.expectEqual(@as(u32, 8192), ev_50_min8k.breakdown.reserved_chunk);
+        try t.expectEqual(@as(u32, 8192), ev_55_min8k.breakdown.reserved_chunk);
+
+        // --memory-budget-gb 50 matches/beats --ssd-budget-gb 44's slot count AND matches --prefill-chunk-min 8192.
+        try t.expect(ev_50.breakdown.slots_per_layer >= ssd_44_slots);
+        try t.expectEqual(ev_50.breakdown.slots_per_layer, ev_50_min8k.breakdown.slots_per_layer);
+        try t.expect(ev_55_min8k.breakdown.slots_per_layer > ev_50.breakdown.slots_per_layer);
+
+        // At openLedger, 44 GiB and 50 GiB both fit 8192 under BOTH steady-state budget AND 55.9 GiB mount ceiling,
+        // and actual post-alias steady-state bill (narrow + keep + 1-layer remainder) stays well inside budget.
+        for ([_]struct { budget: u64, ev: streaming_budget.TotalMemoryEval }{
+            .{ .budget = 44 * GiB, .ev = ev_44 },
+            .{ .budget = 50 * GiB, .ev = ev_50 },
+        }) |arm| {
+            const held = arm.ev.resident +| arm.ev.breakdown.cache_bytes;
+            const open_room = arm.budget -| held -| margin -| bills_policy.heldPointsBill(&arm.ev.config);
+            const mount_room = ceiling_64 -| held;
+            const pick = try bills_ledger.chooseLedgerPrefillChunk(&arm.ev.config, bounds, .{
+                .room = open_room,
+                .mount_room = mount_room,
+                .arena = MeasuredArena1207.iface,
+            });
+            try t.expect(pick == .chunk);
+            try t.expectEqual(@as(u32, 8192), pick.chunk);
+
+            // Envelope chain invariant: actual_seal_net <= open_time_bound <= pre_load_reservation.
+            const raw_8k = try MeasuredArena1207.iface.of(8192);
+            const raw_512 = try MeasuredArena1207.iface.of(512);
+            const avg_layer = arm.ev.config.expert_cache_bytes / layers;
+            // Realistic worst-case post-alias net: narrow_arena (~300 MiB) + keep+2*h_wide (~320 MiB) + <1 layer remainder.
+            const actual_seal_net = 620 * MiB + avg_layer;
+            const open_bound = bills_ledger.tailAliasedMeasuredArenaBytes(&arm.ev.config, raw_8k, raw_512);
+            const preload_res = bills_mlx.ledgerArenaFloorBytes(&arm.ev.config);
+            try t.expect(actual_seal_net <= open_bound);
+            try t.expect(open_bound <= preload_res);
+
+            // Steady-state seal conservation: held + actual_seal_net + margin + 256K request <= budget.
+            const kv = bills_policy.defaultKvBits(&arm.ev.config);
+            const terms_8k = bills_ledger.ledgerTermsAt(&arm.ev.config, kv, 8192).?;
+            try t.expect(held + actual_seal_net + margin + terms_8k.at(262_144) <= arm.budget);
+        }
+
+        // 2. Transient mount OOM guard at --memory-budget-gb 55 when held reaches `weights_budget_bytes` near
+        //    the 55.9 GiB ceiling (`open_room <= mount_room < 7200 MiB`): even though steady-state post-alias 8192
+        //    fits inside `open_room`, `mount_room < 7200 MiB` must step down to 4096 (<= mount_room) so
+        //    `Core.arenaFor` never OOMs Metal before `installAliasedLayers` drops old slabs.
+        const ev_55 = (try streaming_budget.solveMemoryBudgetForPack(&pk, 55 * GiB, false, 0, false)).fits;
+        const held_55_full = ev_55.breakdown.weights_budget_bytes;
+        const open_room_55 = 55 * GiB -| held_55_full -| margin -| bills_policy.heldPointsBill(&ev_55.config);
+        const tight_mount_room = 5000 * MiB; // >= open_room_55, < 7200 MiB (8192), >= 3748 MiB (4096)
+        try t.expect(open_room_55 <= tight_mount_room);
+        const pick_guarded = try bills_ledger.chooseLedgerPrefillChunk(&ev_55.config, bounds, .{
+            .room = open_room_55,
+            .mount_room = tight_mount_room,
+            .arena = MeasuredArena1207.iface,
+        });
+        try t.expect(pick_guarded == .chunk);
+        try t.expectEqual(@as(u32, 4096), pick_guarded.chunk);
+        // Advisory wider-chunk hint reflects the exact mount-room slot drop needed to fit 8192.
+        const hint = (try bills_ledger.streamedWiderChunkHint(&ev_55.config, bounds, 4096, .{
+            .room = open_room_55,
+            .mount_room = tight_mount_room,
+            .arena = MeasuredArena1207.iface,
+        })).?;
+        try t.expectEqual(@as(u32, 8192), hint.wider_chunk);
+        try t.expect(hint.fits_slots < ev_55.breakdown.slots_per_layer);
+
+        // 3. Multi-model co-residency guard (`can_tail_alias = false`): disables tail-aliasing credit so a second
+        //    model beside an already-mounted shared wide arena is never under-billed.
+        const held_44_full = ev_44.breakdown.weights_budget_bytes;
+        const open_room_44 = 44 * GiB -| held_44_full -| margin -| bills_policy.heldPointsBill(&ev_44.config);
+        const pick_co = try bills_ledger.chooseLedgerPrefillChunk(&ev_44.config, bounds, .{
+            .room = open_room_44,
+            .can_tail_alias = false,
+            .arena = MeasuredArena1207.iface,
+        });
+        try t.expect(pick_co == .chunk);
+        try t.expect(pick_co.chunk < 8192);
+    }
+
+    // 4. Tight-budget / low-borrow guard & strict monotonicity of `total_need(s)` and `reserved_chunk(s)`
+    //    across the slot ladder (verifying `min_tenths` stays exact at the minimum viable budget).
+    const probe = try streaming_budget.solveMemoryBudgetForPack(&pk, 1 * GiB, false, 0, false);
+    try t.expect(probe == .too_small);
+    const min_t = probe.too_small.min_tenths;
+    try t.expect((try streaming_budget.solveMemoryBudgetForPack(&pk, streaming_budget.memoryBudgetTenthsToBytes(min_t - 1), false, 0, false)) == .too_small);
+    const at_min = (try streaming_budget.solveMemoryBudgetForPack(&pk, streaming_budget.memoryBudgetTenthsToBytes(min_t), false, 0, false)).fits;
+    try t.expect(at_min.breakdown.total_need_bytes <= streaming_budget.memoryBudgetTenthsToBytes(min_t));
+
+    // Sweep budgets from min_tenths up to 60 GiB: both `slots_per_layer` and `reserved_chunk` are strictly monotonic.
+    var prev_slots: u16 = 0;
+    var prev_res_chunk: u32 = 0;
+    var gb: u64 = (streaming_budget.memoryBudgetTenthsToBytes(min_t) + GiB - 1) / GiB;
+    while (gb <= 60) : (gb += 2) {
+        const ev = (try streaming_budget.solveMemoryBudgetForPack(&pk, gb * GiB, false, 0, false)).fits;
+        try t.expect(ev.breakdown.slots_per_layer >= prev_slots);
+        try t.expect(ev.breakdown.reserved_chunk >= prev_res_chunk);
+        prev_slots = ev.breakdown.slots_per_layer;
+        prev_res_chunk = ev.breakdown.reserved_chunk;
+    }
 }

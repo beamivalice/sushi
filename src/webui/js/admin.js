@@ -1,6 +1,6 @@
 /* Thinking effort tables (GET/POST /v1/settings `effort`): one per family, edited on the Settings page. */
 const EFFORT_WORDS = ["off", "low", "medium", "high", "xhigh", "max"];
-const EFFORT_FAMILY_LABEL = { qwen4_exp: "Qwen", qwen4_moe: "Qwen4", deepseek_v41: "DeepSeek", glm5_next: "GLM", hy_v4_flash: "Hy4 Flash", step5_vl: "Step-5" };
+const EFFORT_FAMILY_LABEL = { qwen4_exp: "Qwen", qwen4_moe: "Qwen4", deepseek_v41: "DeepSeek", glm5_next: "GLM", hy_v4_flash: "Hy4 Flash", step5_vl: "Step-5", mistral5: "Mistral 5" };
 // A word the family has no level for (Qwen high/max, GLM medium/xhigh) that still uses a near one: accepted, served
 // as that word with a notice. Picking a value or a cap serves the word as itself; unticking refuses it.
 function effortIsFold(row, d) {
@@ -11,6 +11,7 @@ function effortTemplateText(family, sends) {
   if (family === "deepseek_v41") return `Reasoning Effort: ${sends} (range 1-100, the higher the value, the more thorough the reasoning)`;
   if (family === "glm5_next") return `Reasoning Effort: ${String(sends).charAt(0).toUpperCase()}${String(sends).slice(1)}`;
   if (family === "qwen4_moe") return `Reasoning effort is set to ${sends}.`;
+  if (family === "mistral5") return `[MODEL_SETTINGS]{"reasoning_effort":"${sends}"}[/MODEL_SETTINGS]`;
   if (sends === "low") return "Reasoning effort is set to low. Keep your thinking brief and focused, moving directly to the conclusion without unnecessary elaboration.";
   if (sends === "xhigh") return "Reasoning effort is set to xhigh. Please think carefully through the task, validate key assumptions, consider plausible alternatives, and prioritize correctness, consistency, and clarity in the final answer.";
   return `reasoning_effort = ${sends} (the template adds no instruction line)`;
@@ -72,7 +73,8 @@ function effortPreview(fam, word, drafts) {
 function effortSummary(m) {
   const words = m?.reasoning_efforts;
   if (!Array.isArray(words) || !words.length) return null;
-  const family = m.meta?.architecture;
+  const rawFamily = m.meta?.architecture;
+  const family = rawFamily === "mistral_large5" ? "mistral5" : rawFamily;
   if (!(family in EFFORT_FAMILY_LABEL)) return null;
   const caps = Object.entries(m.reasoning_effort_budgets ?? {}).map(([w, n]) => `${w} ${n}`);
   const parts = [`Thinking: ${m.default_reasoning_effort ?? words[0]} by default`, caps.length ? `${caps.join(" / ")} tokens` : "no token caps"];

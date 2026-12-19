@@ -3892,3 +3892,82 @@ test "kv_disk: worker unpin leaves required sidecar eviction to the owner" {
     try testing.expectEqual(0, tier.entryCount());
     try testing.expectEqual(0, tier.kvp_live_bytes);
 }
+
+test "issue 1198: extending an entry with an adopted kvp sidecar releases old kvp_live_bytes on growth and preserves kvp_bytes when kv_len is unchanged" {
+    try mlx.requireGpu();
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var buf: [512]u8 = undefined;
+    const root = try tmpRoot(&tmp, testing.io, &buf);
+    var tier = try DiskTier.init(testing.allocator, testing.io, root, "fp-kvp-extend", 0, 512);
+    defer tier.deinit();
+    tier.points_hold_state = true;
+    tier.kvp_required = true;
+
+    const s = mlx.gpuStream();
+    var toks: [1024]u32 = undefined;
+    for (&toks, 0..) |*tk, i| tk.* = @intCast(100 + i);
+    var dummy_layer = try testing.allocator.alloc(trunk.SSMCacheEntrySnapshot, 1);
+    defer testing.allocator.free(dummy_layer);
+    var one = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(one);
+    try mlx.check(mlx.mlx_zeros(&one, &[_]c_int{1}, 1, .uint8, s));
+    dummy_layer[0] = .{ .conv_state = one, .ssm_state = one, .initialized = true };
+
+    // 1. Initial commit at 512 tokens + adopt 4-page `.kvp` sidecar.
+    var cp512 = [_]trunk.SSMCheckpoint{.{ .pos = 512, .layers = dummy_layer }};
+    try testing.expectEqual(PersistOutcome.persisted, try tier.appendCommitWith(.{
+        .kv_entries = &.{},
+        .step = 512,
+        .config = .dense,
+        .tokens = toks[0..512],
+        .has_tools = false,
+        .ssm_checkpoints = &cp512,
+    }, s, .{ .whole = true }));
+    const id = tier.last_store_id.?;
+    try kvpSeal(&tier, id, null, 0, 4);
+    try tier.adoptSealedKvp(id, null, 0, 0);
+    const kvp_512 = tier.entries.items[0].kvp_bytes;
+    try testing.expect(kvp_512 > 0);
+    try testing.expectEqual(kvp_512, tier.kvp_live_bytes);
+
+    // 2. Extend entry in place to 1024 tokens: old `kvp_512` MUST be released from `kvp_live_bytes`
+    //    and `e.kvp_bytes` cleared until the new extended `.kvp` is adopted.
+    var cp1024 = [_]trunk.SSMCheckpoint{.{ .pos = 1024, .layers = dummy_layer }};
+    try testing.expectEqual(PersistOutcome.persisted, try tier.appendCommitWith(.{
+        .kv_entries = &.{},
+        .step = 1024,
+        .config = .dense,
+        .tokens = toks[0..1024],
+        .has_tools = false,
+        .ssm_checkpoints = &cp1024,
+    }, s, .{ .whole = true }));
+    try testing.expectEqual(@as(usize, 1), tier.entryCount());
+    try testing.expectEqual(id, tier.entries.items[0].id);
+    try testing.expectEqual(@as(u64, 0), tier.entries.items[0].kvp_bytes);
+    try testing.expectEqual(@as(u64, 0), tier.kvp_live_bytes);
+    try testing.expect(tier.bestHybridMatch(&toks, false, .dense, 1024, .{}) == null);
+
+    // 3. Adopt the new 8-page `.kvp` sidecar: `kvp_live_bytes` equals ONLY the new sidecar (zero leak!).
+    try kvpSeal(&tier, id, null, 0, 8);
+    try tier.adoptSealedKvp(id, null, 0, 0);
+    const kvp_1024 = tier.entries.items[0].kvp_bytes;
+    try testing.expect(kvp_1024 > kvp_512);
+    try testing.expectEqual(kvp_1024, tier.kvp_live_bytes);
+    try testing.expect(tier.bestHybridMatch(&toks, false, .dense, 1024, .{}) != null);
+
+    // 4. In-place extend at the same `kv_len = 1024` (e.g. adding an interior checkpoint at 768)
+    //    must preserve `kvp_bytes` and `kvp_live_bytes` intact.
+    var cp768 = [_]trunk.SSMCheckpoint{.{ .pos = 768, .layers = dummy_layer }};
+    try testing.expectEqual(PersistOutcome.persisted, try tier.appendCommitWith(.{
+        .kv_entries = &.{},
+        .step = 1024,
+        .config = .dense,
+        .tokens = toks[0..1024],
+        .has_tools = false,
+        .ssm_checkpoints = &cp768,
+    }, s, .{ .whole = true }));
+    try testing.expectEqual(kvp_1024, tier.entries.items[0].kvp_bytes);
+    try testing.expectEqual(kvp_1024, tier.kvp_live_bytes);
+    try testing.expect(tier.bestHybridMatch(&toks, false, .dense, 1024, .{}) != null);
+}

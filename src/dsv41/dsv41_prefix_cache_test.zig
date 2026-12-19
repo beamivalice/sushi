@@ -2890,3 +2890,73 @@ test "Sushi parkExportsForUnload archives multi-seat Cooler sessions on evicting
         try testing.expect(snap.payload.len > 0);
     }
 }
+
+test "issue 1198: attachPrefixCache on DeepSeek-V4.1 with kv_offload_active + disk + mem engages SSD-first and skips dead RAM snapshot tier" {
+    const prefix_attach = @import("../model_load/prefix_attach.zig");
+    const arch_config = @import("../arch/config.zig");
+    const own = try arch_config.releaseOwn("dsv41") orelse return error.SkipZigTest;
+    // (a) --kv-offload on --prefix-cache-disk 100GB --prefix-cache-mem 2GB (exact issue #1198 flags):
+    //     kvp_required is true, so snapshot RAM retention is disabled and SSD-first engages.
+    {
+        var f: prefix_attach.AttachFixture = undefined;
+        try f.init();
+        defer f.deinit();
+        f.config.model_type = "deepseek_v41";
+        f.config.dsv41 = own;
+        f.config.kv_offload_active = true;
+        f.setPlan(true, 2 << 30, 100 << 30);
+        var s = prefix_attach.AttachFixture.settings();
+        s.ssm_checkpoint_stride = 512;
+        prefix_attach.attachPrefixCache(testing.allocator, testing.io, f.entry, s, .load);
+
+        const hc = &f.entry.prefix_cache.?;
+        const disk = &hc.disk.?;
+        try testing.expect(disk.kvp_required);
+        try testing.expect(hc.ssd_first);
+        try testing.expect(disk.ssd_first);
+        try testing.expect(!hc.ram_enabled);
+        try testing.expect(!hc.lazy_disk_persist);
+        try testing.expect(!f.config.prefix_cache.ram_active);
+        try testing.expectEqual(@as(u32, 160), disk.ssm_max_per_entry);
+        try testing.expectEqual(trunk_mod.ThinPolicy.min_span_recency, disk.cp_thin);
+    }
+    // (b) Contrast: --kv-offload off with the same disk + mem flags keeps RAM retention and non-SSD-first.
+    {
+        var f: prefix_attach.AttachFixture = undefined;
+        try f.init();
+        defer f.deinit();
+        f.config.model_type = "deepseek_v41";
+        f.config.dsv41 = own;
+        f.config.kv_offload_active = false;
+        f.setPlan(true, 2 << 30, 100 << 30);
+        var s = prefix_attach.AttachFixture.settings();
+        s.ssm_checkpoint_stride = 512;
+        prefix_attach.attachPrefixCache(testing.allocator, testing.io, f.entry, s, .load);
+
+        const hc = &f.entry.prefix_cache.?;
+        const disk = &hc.disk.?;
+        try testing.expect(!disk.kvp_required);
+        try testing.expect(!hc.ssd_first);
+        try testing.expect(hc.ram_enabled);
+        try testing.expect(f.config.prefix_cache.ram_active);
+    }
+    // (c) Contrast: --kv-offload on --prefix-cache-disk off --prefix-cache-mem 2GB keeps RAM-only mode.
+    {
+        var f: prefix_attach.AttachFixture = undefined;
+        try f.init();
+        defer f.deinit();
+        f.config.model_type = "deepseek_v41";
+        f.config.dsv41 = own;
+        f.config.kv_offload_active = true;
+        f.setPlan(true, 2 << 30, 0);
+        var s = prefix_attach.AttachFixture.settings();
+        s.ssm_checkpoint_stride = 512;
+        prefix_attach.attachPrefixCache(testing.allocator, testing.io, f.entry, s, .load);
+
+        const hc = &f.entry.prefix_cache.?;
+        try testing.expect(hc.disk == null);
+        try testing.expect(!hc.ssd_first);
+        try testing.expect(hc.ram_enabled);
+        try testing.expect(f.config.prefix_cache.ram_active);
+    }
+}

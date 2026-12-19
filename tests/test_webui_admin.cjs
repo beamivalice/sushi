@@ -7,7 +7,7 @@ const assert = require('node:assert/strict');
 const { assembleWebuiHtml } = require('./lib/webui_html.cjs');
 const source = assembleWebuiHtml();
 const script = source.match(/<script id="adminScript">([\s\S]*?)<\/script>/)[1];
-const slice = script.slice(script.indexOf('function adminBytes('), script.indexOf('(() => {'));
+const slice = script.slice(0, script.indexOf('(() => {'));
 const page = vm.createContext({});
 vm.runInContext(slice, page);
 const main = source.match(/<script>([\s\S]*?)<\/script>/)[1];
@@ -629,4 +629,41 @@ storeChecks.then(() => console.log('Web UI admin views: passed'), (e) => { conso
   assert.equal(page.downloadConnectionsValue(null), 2);
   assert.equal(page.downloadConnectionsValue(undefined), 2);
   assert.ok(Number.isNaN(page.downloadConnectionsValue('0', 1, 16, NaN)));
+}
+
+// Mistral 5 thinking-effort family wiring (`mistral5` and `mistral_large5` alias).
+{
+  const m5 = {
+    reasoning_efforts: ['low', 'high', 'max'],
+    reasoning_effort_budgets: { low: 1024 },
+    default_reasoning_effort: 'high',
+    meta: { architecture: 'mistral5' },
+  };
+  assert.deepEqual(JSON.parse(JSON.stringify(page.effortSummary(m5))), {
+    text: 'Thinking: high by default · low 1024 tokens',
+    family: 'mistral5',
+  });
+  const m5Large = { ...m5, meta: { architecture: 'mistral_large5' }, reasoning_effort_budgets: {} };
+  assert.deepEqual(JSON.parse(JSON.stringify(page.effortSummary(m5Large))), {
+    text: 'Thinking: high by default · no token caps',
+    family: 'mistral5',
+  });
+  assert.equal(
+    page.effortTemplateText('mistral5', 'high'),
+    '[MODEL_SETTINGS]{"reasoning_effort":"high"}[/MODEL_SETTINGS]',
+  );
+  const fam = {
+    family: 'mistral5',
+    sends: { kind: 'word', choices: ['low', 'high', 'max'] },
+    off_offerable: false,
+    default: { locked: false, value: 'high' },
+    rows: [
+      { word: 'off', builtin: { offered: false, sends: null, cap: null, fold_to: null } },
+      { word: 'low', builtin: { offered: true, sends: 'low', cap: null, fold_to: null } },
+      { word: 'high', builtin: { offered: true, sends: 'high', cap: null, fold_to: null } },
+      { word: 'max', builtin: { offered: true, sends: 'max', cap: null, fold_to: null } },
+    ],
+  };
+  assert.match(page.effortRowProblem(fam, 'low', { offered: true, own: true, sends: 'medium', cap: '' }, 'high'), /Mistral 5 takes low, high, max/);
+  assert.match(page.effortRowProblem(fam, 'off', { offered: true, own: true, sends: '', cap: '' }, 'high'), /no thinking-off switch/);
 }

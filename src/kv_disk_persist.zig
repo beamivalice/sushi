@@ -2197,6 +2197,12 @@ pub fn Ops(comptime DiskTier: type, comptime prefix_arch: type, comptime chunkSh
 
             if (extend_idx) |i| {
                 const e = &self.entries.items[i];
+                const old_kvp_bytes = e.kvp_bytes;
+                const keep_kvp = old_kvp_bytes > 0 and kv_len <= e.kv_len;
+                if (keep_kvp) {
+                    new_entry.kvp_bytes = old_kvp_bytes;
+                    new_entry.kvp_base = e.kvp_base;
+                }
                 var delta: i64 = @as(i64, @intCast(non_chunk)) - @as(i64, @intCast(nonChunkBytes(e)));
                 for (new_entry.chunk_bytes[@min(keep, new_entry.chunk_bytes.len)..]) |b| delta += @as(i64, @intCast(b));
                 if (e.chunk_bytes.len > keep and keep >= e.inherited_chunks) delta -= @as(i64, @intCast(e.chunk_bytes[keep]));
@@ -2204,6 +2210,12 @@ pub fn Ops(comptime DiskTier: type, comptime prefix_arch: type, comptime chunkSh
                 // meta.json is the commit point: written last, atomically. Superseded restore-point
                 // and ring files are unlinked ONLY AFTER the index commit succeeds.
                 try index.writeMeta(self, new_entry);
+                if (old_kvp_bytes > 0 and !keep_kvp) {
+                    // Entry grew past what its previous `.kvp` sidecar covered: release the old
+                    // sidecar's byte bill so the subsequent `adoptSealedKvp` never double-counts
+                    // `kvp_live_bytes`, and `bestHybridMatch` waits for the extended sidecar.
+                    self.kvp_live_bytes -|= old_kvp_bytes;
+                }
                 const ssm_unfreed = deleteSupersededSsmFiles(self, id, old_ssm_pos, old_ssm_bytes, new_entry.ssm_positions);
                 const ring_unfreed = deleteSupersededRingFiles(self, id, old_rings, new_entry.rings);
                 self.total_bytes = clampAdd(self.total_bytes, delta + @as(i64, @intCast(ssm_unfreed + ring_unfreed + qsa_unfreed)) - @as(i64, @intCast(unlinked_inherited_freed)));

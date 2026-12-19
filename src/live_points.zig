@@ -89,6 +89,7 @@ pub fn write(
 ) Written {
     const d = if (hc.disk) |*dd| dd else return .{ .bytes = 0, .id = null };
     const before = d.point_bytes_written;
+    d.last_store_id = null;
     d.rows_base = @intCast(@min(base, std.math.maxInt(u32)));
     defer d.rows_base = std.math.maxInt(u32);
     hc.commit_media_chain = media_chain;
