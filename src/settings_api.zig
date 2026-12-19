@@ -1918,6 +1918,17 @@ pub fn applyModelEditsOnEntry(
             const stream_traits = arch_config.expertStream(&probe);
             const new_bias = probe.effectiveExpertCacheBias();
             const new_label = if (stream_traits.cache_bias) probe.expertCacheBiasSetting().presetName() else null;
+            const new_auto = stream_traits.cache_bias_auto and probe.expertCacheBiasAuto();
+            const has_disk = entry.prefix_cache != null and entry.prefix_cache.?.disk != null;
+            if (xfm) |x| {
+                if (arch_handle.applyCacheBias(x, new_bias, new_label, new_auto, has_disk)) |applied| {
+                    if (!applied) continue;
+                    c.overrides.expert_cache_bias = val;
+                    x.config.overrides.expert_cache_bias = val;
+                    out.applied += 1;
+                    continue;
+                }
+            }
             const eng_opt = if (xfm) |x| x.expert_stream else null;
             if (eng_opt) |eng| {
                 if (!eng.plan.resident) {
@@ -1925,7 +1936,6 @@ pub fn applyModelEditsOnEntry(
                     const old_label = eng.cache_bias_label;
                     const old_bias_logged = eng.bias_logged;
                     const old_tick = eng.bias_auto_tick;
-                    const has_disk = entry.prefix_cache != null and entry.prefix_cache.?.disk != null;
                     // Preserve exact vs lossy (`-cbias`) SSD prefix cache isolation.
                     if (has_disk and (old_bias > 0) != (new_bias > 0)) continue;
                     // On sealed Cooler plans (`spec_fixed` / `static_ledger`), toggling `0 -> >0` requires host-ring
@@ -1941,28 +1951,37 @@ pub fn applyModelEditsOnEntry(
                         }
                         if (missing_pen) continue;
                     }
-                    const new_auto = stream_traits.cache_bias_auto and probe.expertCacheBiasAuto();
                     eng.prefetchQuiesce();
-                    // Auto -> scalar: detach the per-layer profile and any in-flight calibration so both can be
-                    // restored on refresh failure and freed only after scalar maps succeed. `auto -> auto` leaves
-                    // live profile/calibrator pointers untouched (never freed).
-                    const detached_per_layer = if (!new_auto) blk: {
-                        const v = eng.cache_bias_per_layer;
+                    // Transitioning to scalar (`off` or `.raw`): detach per-layer profile and any in-flight calibrator
+                    // (keep `bias_auto_ratios` cached in memory so switching back to a preset is instantaneous).
+                    // Transitioning between auto presets (`low|medium|high|max`): rescale from `bias_auto_ratios`
+                    // without recalibrating; if calibration is still running, keep the calibrator alive untouched.
+                    const old_per_layer = eng.cache_bias_per_layer;
+                    var new_per_layer: ?[]f32 = null;
+                    var adopted_ratios: ?[]f32 = null;
+                    var replace_per_layer = false;
+                    var detached_per_layer: ?[]const f32 = null;
+                    var detached_cal: ?*bias_auto_mod.Calibrator = null;
+                    if (!new_auto) {
+                        detached_per_layer = eng.cache_bias_per_layer;
                         eng.cache_bias_per_layer = null;
-                        break :blk v;
-                    } else null;
-                    const detached_cal = if (!new_auto) blk: {
-                        const v = eng.bias_auto;
+                        detached_cal = eng.bias_auto;
                         eng.bias_auto = null;
-                        break :blk v;
-                    } else null;
-                    // Scalar -> auto: adopt a cached profile before refreshing spec maps so GPU penalty maps
-                    // reflect per-layer values immediately (freed on rollback).
-                    var adopted_profile: ?[]f32 = null;
-                    if (new_auto and eng.cache_bias_per_layer == null and eng.bias_auto == null and expert_plan.pick_tolerance == 0) {
-                        if (bias_auto_mod.loadProfile(eng.allocator, eng.bias_auto_key, eng.geometry.layers, eng.geometry.experts)) |profile| {
-                            adopted_profile = profile;
-                            eng.cache_bias_per_layer = profile;
+                    } else if (eng.bias_auto_ratios) |ratios| {
+                        if (bias_auto_mod.scaleProfile(eng.allocator, ratios, new_bias) catch null) |scaled| {
+                            new_per_layer = scaled;
+                            eng.cache_bias_per_layer = scaled;
+                            replace_per_layer = true;
+                        }
+                    } else if (eng.cache_bias_per_layer == null and eng.bias_auto == null and expert_plan.pick_tolerance == 0) {
+                        if (bias_auto_mod.loadProfile(eng.allocator, eng.bias_auto_key, eng.geometry.layers, eng.geometry.experts)) |ratios| {
+                            adopted_ratios = ratios;
+                            eng.bias_auto_ratios = ratios;
+                            if (bias_auto_mod.scaleProfile(eng.allocator, ratios, new_bias) catch null) |scaled| {
+                                new_per_layer = scaled;
+                                eng.cache_bias_per_layer = scaled;
+                                replace_per_layer = true;
+                            }
                         }
                     }
                     eng.cache_bias = new_bias;
@@ -1980,9 +1999,13 @@ pub fn applyModelEditsOnEntry(
                         }
                     }
                     if (!refresh_ok) {
-                        if (adopted_profile) |p| {
-                            eng.cache_bias_per_layer = null;
-                            eng.allocator.free(p);
+                        if (replace_per_layer) {
+                            eng.cache_bias_per_layer = old_per_layer;
+                            if (new_per_layer) |np| eng.allocator.free(np);
+                        }
+                        if (adopted_ratios) |r| {
+                            eng.bias_auto_ratios = null;
+                            eng.allocator.free(r);
                         }
                         eng.cache_bias = old_bias;
                         eng.cache_bias_label = old_label;
@@ -2001,15 +2024,18 @@ pub fn applyModelEditsOnEntry(
                         }
                         continue;
                     }
+                    if (replace_per_layer) {
+                        if (old_per_layer) |bl| eng.allocator.free(bl);
+                    }
                     if (detached_per_layer) |bl| eng.allocator.free(bl);
                     if (detached_cal) |cal| cal.deinit();
-                    if (adopted_profile) |profile| {
-                        log.info("expert-stream: --expert-cache-bias auto: cached per-layer profile ({d} layers)\n", .{profile.len});
+                    if (adopted_ratios) |ratios| {
+                        log.info("expert-stream: cache bias auto ({s}): loaded cached per-layer ratio profile ({d} layers, target mean {d:.2})\n", .{ new_label orelse "preset", ratios.len, new_bias });
                     } else if (new_auto and eng.cache_bias_per_layer == null and eng.bias_auto == null and expert_plan.pick_tolerance == 0) {
                         if (bias_auto_mod.Calibrator.init(eng.allocator, eng.geometry.layers, eng.geometry.experts) catch null) |cal| {
                             eng.bias_auto = cal;
                             eng.bias_auto_tick = 0;
-                            log.info("expert-stream: --expert-cache-bias auto: calibrating per-layer router gaps ({d} layers x {d} samples)\n", .{ eng.geometry.layers, bias_auto_mod.samples_per_layer });
+                            log.info("expert-stream: cache bias auto ({s}): calibrating per-layer router gaps ({d} layers x {d} samples)\n", .{ new_label orelse "preset", eng.geometry.layers, bias_auto_mod.samples_per_layer });
                         }
                     }
                 }
@@ -5837,7 +5863,7 @@ test "settings api: engram RAM by choice accounts for disk scales and clamped ta
     try testing.expectEqual(@as(i64, 512), limits.get("engram_resident_scales").?.object.get("on_bytes").?.integer);
 }
 
-test "settings api: expert_cache_bias hot-swap preserves auto pointers on auto->auto, frees on auto->scalar, and gates calibrator by arch" {
+test "settings api: expert_cache_bias hot-swap rescales cached ratios across presets, preserves live calibrator, and clears on raw" {
     if (arch_config.ofConfigType("deepseek_v41") == null) return error.SkipZigTest;
     const a = testing.allocator;
     var reg = try model_registry_mod.ModelRegistry.init(a, testing.io, null, 2, 0, null);
@@ -5857,12 +5883,13 @@ test "settings api: expert_cache_bias hot-swap preserves auto pointers on auto->
         .layers = &.{},
         .s = .{ .ctx = null },
         .forward_clock = undefined,
-        .cache_bias = 0.60,
-        .cache_bias_label = "auto",
+        .cache_bias = 0.70,
+        .cache_bias_label = "medium",
         .bias_auto_key = 0xdead_beef_cafe_1234,
     };
     defer {
         if (eng.cache_bias_per_layer) |bl| a.free(bl);
+        if (eng.bias_auto_ratios) |r| a.free(r);
         if (eng.bias_auto) |cal| cal.deinit();
     }
     const prof = try a.dupe(f32, &.{ 0.4, 0.8, 1.2, 1.6 });
@@ -5875,7 +5902,7 @@ test "settings api: expert_cache_bias hot-swap preserves auto pointers on auto->
         .model_type = "deepseek_v41",
         .expert_layout = .exl3_k4,
     };
-    cfg.overrides.expert_cache_bias = .auto;
+    cfg.overrides.expert_cache_bias = .{ .preset = .medium };
     var xfm: trunk_mod.Trunk = undefined;
     xfm.arch = @import("arch/registry.zig").ofModelType("deepseek_v41").?;
     xfm.config = cfg;
@@ -5889,36 +5916,59 @@ test "settings api: expert_cache_bias hot-swap preserves auto pointers on auto->
     }
 
     const empty_locks: model_settings.LaunchLocks = .{};
-    // 1. auto -> auto MUST NOT free live cache_bias_per_layer or bias_auto pointers.
+    // 1. Preset -> legacy "auto" (aliased to .medium) while calibrating MUST preserve live pointers and update target mean.
     const r_same = applyModelEditsOnEntry(a, entry, &.{.{ .key = "expert_cache_bias", .value = .{ .string = "auto" } }}, &empty_locks);
     try testing.expectEqual(@as(usize, 1), r_same.applied);
     try testing.expectEqual(@as(?[]const f32, prof), eng.cache_bias_per_layer);
     try testing.expectEqual(@as(?*bias_auto_mod.Calibrator, cal0), eng.bias_auto);
-    try testing.expectEqual(@as(f32, 0.4), eng.cache_bias_per_layer.?[0]);
+    try testing.expectApproxEqAbs(@as(f32, 0.70), eng.cache_bias, 1e-6);
 
-    // 2. auto -> high detaches and frees both profile and calibrator cleanly.
-    const r_scalar = applyModelEditsOnEntry(a, entry, &.{.{ .key = "expert_cache_bias", .value = .{ .string = "high" } }}, &empty_locks);
-    try testing.expectEqual(@as(usize, 1), r_scalar.applied);
+    // 2. Preset -> explicit raw float detaches and frees both profile and calibrator cleanly.
+    const r_raw = applyModelEditsOnEntry(a, entry, &.{.{ .key = "expert_cache_bias", .value = .{ .float = 0.75 } }}, &empty_locks);
+    try testing.expectEqual(@as(usize, 1), r_raw.applied);
     try testing.expect(eng.cache_bias_per_layer == null);
     try testing.expect(eng.bias_auto == null);
-    try testing.expectApproxEqAbs(@as(f32, 0.90), eng.cache_bias, 1e-6);
+    try testing.expectApproxEqAbs(@as(f32, 0.75), eng.cache_bias, 1e-6);
 
-    // 3. high -> auto arms a fresh calibrator and resets bias_auto_tick to 0.
-    const r_auto = applyModelEditsOnEntry(a, entry, &.{.{ .key = "expert_cache_bias", .value = .{ .string = "auto" } }}, &empty_locks);
-    try testing.expectEqual(@as(usize, 1), r_auto.applied);
+    // 3. Raw -> preset with no cached ratios arms a fresh calibrator and resets bias_auto_tick to 0.
+    const r_cal = applyModelEditsOnEntry(a, entry, &.{.{ .key = "expert_cache_bias", .value = .{ .string = "high" } }}, &empty_locks);
+    try testing.expectEqual(@as(usize, 1), r_cal.applied);
     try testing.expect(eng.bias_auto != null);
     try testing.expectEqual(@as(u64, 0), eng.bias_auto_tick);
 
-    // 4. Non-calibrating arch (e.g. qwen4_exp) switching to auto does NOT allocate an orphaned calibrator.
+    // 4. With cached ratios in memory, preset -> preset rescales instantaneously with zero recalibration.
+    if (eng.bias_auto) |c_old| c_old.deinit();
+    eng.bias_auto = null;
+    const ratios = try a.dupe(f32, &.{ 0.5, 1.0, 1.0, 1.5 });
+    eng.bias_auto_ratios = ratios;
+    const r_low = applyModelEditsOnEntry(a, entry, &.{.{ .key = "expert_cache_bias", .value = .{ .string = "low" } }}, &empty_locks);
+    try testing.expectEqual(@as(usize, 1), r_low.applied);
+    try testing.expect(eng.bias_auto == null);
+    try testing.expectApproxEqAbs(@as(f32, 0.175), eng.cache_bias_per_layer.?[0], 1e-6);
+    try testing.expectApproxEqAbs(@as(f32, 0.525), eng.cache_bias_per_layer.?[3], 1e-6);
+
+    // 5. Qwen4 (now cache_bias_auto = true) switching between presets rescales from cached ratios cleanly.
     if (arch_config.ofConfigType("qwen4_exp") != null) {
-        if (eng.bias_auto) |c_old| c_old.deinit();
-        eng.bias_auto = null;
         cfg.model_type = "qwen4_exp";
         cfg.expert_layout = .bf16_fused;
         xfm.config = cfg;
-        const r_qw = applyModelEditsOnEntry(a, entry, &.{.{ .key = "expert_cache_bias", .value = .{ .string = "auto" } }}, &empty_locks);
+        const r_qw = applyModelEditsOnEntry(a, entry, &.{.{ .key = "expert_cache_bias", .value = .{ .string = "medium" } }}, &empty_locks);
         try testing.expectEqual(@as(usize, 1), r_qw.applied);
         try testing.expect(eng.bias_auto == null);
         try testing.expectApproxEqAbs(@as(f32, 0.50), eng.cache_bias, 1e-6);
+        try testing.expectApproxEqAbs(@as(f32, 0.25), eng.cache_bias_per_layer.?[0], 1e-6);
+        try testing.expectApproxEqAbs(@as(f32, 0.75), eng.cache_bias_per_layer.?[3], 1e-6);
+    }
+
+    // 6. Non-auto arch (hy_v4_flash) switching to preset does NOT arm a calibrator or apply per-layer profile.
+    if (arch_config.ofConfigType("hy_v4_flash") != null) {
+        cfg.model_type = "hy_v4_flash";
+        cfg.expert_layout = .exl3_k4;
+        xfm.config = cfg;
+        const r_hy = applyModelEditsOnEntry(a, entry, &.{.{ .key = "expert_cache_bias", .value = .{ .string = "medium" } }}, &empty_locks);
+        try testing.expectEqual(@as(usize, 1), r_hy.applied);
+        try testing.expect(eng.bias_auto == null);
+        try testing.expect(eng.cache_bias_per_layer == null);
+        try testing.expectApproxEqAbs(@as(f32, 0.15), eng.cache_bias, 1e-6);
     }
 }

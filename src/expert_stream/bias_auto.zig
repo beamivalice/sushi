@@ -1,24 +1,25 @@
-//! Per-layer `--expert-cache-bias auto` calibration for streamed packs.
+//! Per-layer router-gap auto calibration for streamed packs.
 //!
 //! A scalar cache bias is one number for every layer, but the router's confidence varies widely by layer: on
 //! DeepSeek-V4.1 the median top1-top2 logit gap ranges from ~0.5 (a layer where a large bias flips real picks)
 //! to ~5.8 (a layer that tolerates a several-times larger bias with no pick change). The calibrator observes the
-//! router's gaps on real decode-width forwards and, once every routed layer has enough samples, builds a per-layer
-//! penalty: confident layers get a larger one (more cache hits, faster decode), uncertain layers a smaller one
-//! (picks stay exact). The profile is cached under `~/.sushi/cache/bias-auto/`, keyed by the model directory and
-//! expert geometry, so later loads skip calibration.
+//! router's gaps on real decode-width forwards and, once every routed layer has enough samples, computes
+//! model-intrinsic normalized ratios `r_l = median_gap[l] / mean(median_gap)` (mean == 1.0; layers without samples
+//! get 1.0). Those ratios are cached once under `~/.sushi/cache/bias-auto/`, keyed by the model directory and
+//! expert geometry, and `scaleProfile` scales them to any bracket's target mean (`low|medium|high|max`) clamped
+//! to `[target_mean * 0.25, target_mean * 3.0]` — switching brackets reuses the cached ratios instantaneously.
 
 const std = @import("std");
 const io_util = @import("../io_util.zig");
+const expectError = @import("../test_expect.zig").expectError;
 
 /// Samples collected per layer before the layer joins the profile.
 pub const samples_per_layer = 512;
-/// The profile's mean penalty across layers, in the router's score units: near the `high` preset, the point the
-/// calibration was validated at on DeepSeek-V4.1 (decode +13% vs scalar `high` at ~5% lower KLD).
-pub const target_mean_bias: f32 = 0.99;
-/// A layer's penalty stays within these bounds whatever its observed gaps say.
-pub const min_layer_bias: f32 = 0.25;
-pub const max_layer_bias: f32 = 3.0;
+/// Relative bounds applied by `scaleProfile` around any bracket's `target_mean`: `[0.25 * M, 3.0 * M]`.
+pub const min_ratio_mult: f32 = 0.25;
+pub const max_ratio_mult: f32 = 3.0;
+/// Validation bounds for normalized ratios stored in cache files (`version == 3`).
+pub const max_stored_ratio: f32 = 1000.0;
 
 /// The sampler gates the host logits readback to one layer-forward in this many, so calibrating does not
 /// stall the decode pipeline on every layer of every token (the readback waits on the GPU mid-layer).
@@ -30,7 +31,8 @@ pub fn stallLimit(layers: usize) u64 {
 }
 
 /// The cache file's format; bump when the layout changes (old files fail validation and recalibrate).
-const cache_format_version = 2;
+/// v3 stores model-intrinsic normalized ratios (mean == 1.0) instead of target-mean-baked penalties.
+pub const cache_format_version = 3;
 var tmp_seq: std.atomic.Value(u64) = .init(0);
 
 /// A cache key for a model: its directory and expert geometry, so a swapped checkpoint or quant recalibrates.
@@ -132,16 +134,16 @@ pub const Calibrator = struct {
         return full * 2 >= self.layers;
     }
 
-    /// Builds the per-layer penalty: each full layer's median gap scaled so the profile means `target_mean_bias`,
-    /// clamped to `[min_layer_bias, max_layer_bias]`; layers without samples take `target_mean_bias`. Null when
-    /// fewer than half the layers have samples (degenerate input: the scalar penalty should stay).
-    pub fn buildProfile(self: *Calibrator) !?[]f32 {
+    /// Builds model-intrinsic normalized per-layer ratios `r_l = median_gap[l] / mean(median_gap)` (mean == 1.0
+    /// across profiled layers; layers without samples take 1.0). Null when fewer than half the layers have samples
+    /// or the mean gap is non-positive/non-finite (the caller keeps its scalar penalty).
+    pub fn buildRatios(self: *Calibrator) !?[]f32 {
         const medians = try self.allocator.alloc(f32, self.layers);
         defer self.allocator.free(medians);
         var profiled: std.ArrayList(f32) = .empty;
         defer profiled.deinit(self.allocator);
         for (0..self.layers) |li| {
-            medians[li] = target_mean_bias;
+            medians[li] = 0;
             if (self.counts[li] < samples_per_layer) continue;
             const s = self.samples[li * samples_per_layer ..][0..samples_per_layer];
             std.mem.sort(f32, s, {}, std.sort.asc(f32));
@@ -153,23 +155,49 @@ pub const Calibrator = struct {
         for (profiled.items) |m| sum += m;
         if (!(sum > 0) or !std.math.isFinite(sum)) return null;
         const mean_gap = sum / @as(f64, @floatFromInt(profiled.items.len));
-        const scale: f64 = @as(f64, target_mean_bias) / mean_gap;
-        if (!std.math.isFinite(scale)) return null;
+        if (!(mean_gap > 0) or !std.math.isFinite(mean_gap)) return null;
         const out = try self.allocator.alloc(f32, self.layers);
         for (out, 0..) |*o, li| {
             if (self.counts[li] < samples_per_layer) {
-                o.* = target_mean_bias;
+                o.* = 1.0;
             } else {
-                const raw = scale * @as(f64, medians[li]);
+                const raw = @as(f64, medians[li]) / mean_gap;
                 o.* = if (!std.math.isFinite(raw))
-                    max_layer_bias
+                    max_stored_ratio
                 else
-                    std.math.clamp(@as(f32, @floatCast(raw)), min_layer_bias, max_layer_bias);
+                    std.math.clamp(@as(f32, @floatCast(raw)), 0.0, max_stored_ratio);
             }
         }
         return out;
     }
 };
+
+/// Scales model-intrinsic normalized router-gap ratios (`mean == 1.0`) to `target_mean`, clamping each layer
+/// to `[target_mean * 0.25, target_mean * 3.0]` so relative bounds work cleanly across architectures and brackets.
+pub fn scaleProfile(allocator: std.mem.Allocator, ratios: []const f32, target_mean: f32) ![]f32 {
+    const out = try allocator.alloc(f32, ratios.len);
+    scaleProfileInto(out, ratios, target_mean);
+    return out;
+}
+
+/// Writes `scaleProfile` output into caller-provided `out` (`out.len == ratios.len`).
+pub fn scaleProfileInto(out: []f32, ratios: []const f32, target_mean: f32) void {
+    std.debug.assert(out.len == ratios.len);
+    const valid = target_mean > 0 and std.math.isFinite(target_mean);
+    const lo = target_mean * min_ratio_mult;
+    const hi = target_mean * max_ratio_mult;
+    for (out, ratios) |*o, r| {
+        if (!valid) {
+            o.* = 0;
+            continue;
+        }
+        const raw = @as(f64, target_mean) * @as(f64, r);
+        o.* = if (!std.math.isFinite(raw))
+            hi
+        else
+            std.math.clamp(@as(f32, @floatCast(raw)), lo, hi);
+    }
+}
 
 fn cacheFilePathZ(buf: []u8, k: u64) ?[:0]const u8 {
     if (buf.len == 0) return null;
@@ -246,6 +274,7 @@ pub fn loadProfileFrom(allocator: std.mem.Allocator, path: [:0]const u8, layers:
     const values = root.get("values") orelse return null;
     if (values != .array or values.array.items.len != layers) return null;
     const out = allocator.alloc(f32, layers) catch return null;
+    var any_positive = false;
     for (out, values.array.items) |*o, v| {
         o.* = switch (v) {
             .float => |x| @floatCast(x),
@@ -255,15 +284,20 @@ pub fn loadProfileFrom(allocator: std.mem.Allocator, path: [:0]const u8, layers:
                 return null;
             },
         };
-        if (!std.math.isFinite(o.*) or o.* < min_layer_bias or o.* > max_layer_bias) {
+        if (!std.math.isFinite(o.*) or o.* < 0.0 or o.* > max_stored_ratio) {
             allocator.free(out);
             return null;
         }
+        if (o.* > 0.0) any_positive = true;
+    }
+    if (!any_positive) {
+        allocator.free(out);
+        return null;
     }
     return out;
 }
 
-test "calibrator: confident layers earn a larger penalty, uncertain layers a smaller one" {
+test "calibrator: buildRatios yields mean-1.0 ratios and scaleProfile applies relative [0.25*M, 3.0*M] bounds across archs" {
     const a = std.testing.allocator;
     const cal = try Calibrator.init(a, 4, 8);
     defer cal.deinit();
@@ -279,22 +313,42 @@ test "calibrator: confident layers earn a larger penalty, uncertain layers a sma
         }
     }
     try std.testing.expect(cal.complete());
-    const profile = (try cal.buildProfile()).?;
-    defer a.free(profile);
-    try std.testing.expect(profile[0] < profile[1]);
-    try std.testing.expect(profile[1] < profile[2]);
-    try std.testing.expect(profile[2] < profile[3]);
-    var mean: f32 = 0;
-    for (profile) |v| mean += v;
-    mean /= @floatFromInt(profile.len);
-    try std.testing.expect(@abs(mean - target_mean_bias) < 0.15);
-    for (profile) |v| {
-        try std.testing.expect(v >= min_layer_bias);
-        try std.testing.expect(v <= max_layer_bias);
+    const ratios = (try cal.buildRatios()).?;
+    defer a.free(ratios);
+    try std.testing.expect(ratios[0] < ratios[1]);
+    try std.testing.expect(ratios[1] < ratios[2]);
+    try std.testing.expect(ratios[2] < ratios[3]);
+    var ratio_mean: f32 = 0;
+    for (ratios) |r| ratio_mean += r;
+    ratio_mean /= @floatFromInt(ratios.len);
+    try std.testing.expectApproxEqAbs(@as(f32, 1.0), ratio_mean, 1e-4);
+
+    // Zero-recalibration bracket switching across DeepSeek, Qwen 4, and Mistral 5 scales.
+    const targets = [_]f32{ 0.35, 0.70, 1.10, 1.50, 0.20, 0.50, 1.00, 2.00, 0.05, 0.15, 0.35, 1.00 };
+    for (targets) |m| {
+        const scaled = try scaleProfile(a, ratios, m);
+        defer a.free(scaled);
+        try std.testing.expect(scaled[0] < scaled[3]);
+        for (scaled) |v| {
+            try std.testing.expect(v >= m * min_ratio_mult - 1e-6);
+            try std.testing.expect(v <= m * max_ratio_mult + 1e-6);
+        }
     }
+    // Extreme ratios clamp cleanly to [0.25 * M, 3.0 * M] with no hardcoded 0.25 floor.
+    const extreme = [_]f32{ 0.0, 0.1, 1.0, 5.0 };
+    const low_m5 = try scaleProfile(a, &extreme, 0.05);
+    defer a.free(low_m5);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.0125), low_m5[0], 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.0125), low_m5[1], 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.05), low_m5[2], 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.15), low_m5[3], 1e-6);
+    // Turning bias off (target_mean == 0) yields zeros cleanly.
+    const off_prof = try scaleProfile(a, &extreme, 0.0);
+    defer a.free(off_prof);
+    for (off_prof) |v| try std.testing.expectEqual(@as(f32, 0.0), v);
 }
 
-test "calibrator: a profile round-trips through the cache file" {
+test "calibrator: v3 ratio profile round-trips and rejects legacy v2 cache files" {
     const a = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -304,7 +358,7 @@ test "calibrator: a profile round-trips through the cache file" {
     const rel = try std.fmt.bufPrint(&path_buf, "{s}/nested/profile.json", .{sub});
     path_buf[rel.len] = 0;
     const path = path_buf[0..rel.len :0];
-    const want = [_]f32{ 0.32, 0.58, 0.99, 1.5, 3.0 };
+    const want = [_]f32{ 0.32, 0.58, 1.00, 1.5, 1.6 };
     try saveProfileTo(path, &want, want.len, 384);
     const got = loadProfileFrom(a, path, want.len, 384).?;
     defer a.free(got);
@@ -312,9 +366,18 @@ test "calibrator: a profile round-trips through the cache file" {
     // A geometry mismatch must not load another model's profile.
     try std.testing.expect(loadProfileFrom(a, path, want.len, 256) == null);
     try std.testing.expect(loadProfileFrom(a, path, want.len + 1, 384) == null);
+    // Legacy v2 cache file must fail validation so it cleanly recalibrates once.
+    const v2_json = "{\"version\":2,\"layers\":4,\"experts\":384,\"values\":[0.5,0.8,1.0,1.5]}";
+    const v2_rel = try std.fmt.bufPrint(&path_buf, "{s}/nested/v2.json", .{sub});
+    path_buf[v2_rel.len] = 0;
+    const v2_path = path_buf[0..v2_rel.len :0];
+    const f = std.c.fopen(v2_path.ptr, "w") orelse return error.TestUnexpectedResult;
+    _ = std.c.fwrite(v2_json.ptr, 1, v2_json.len, f);
+    _ = std.c.fclose(f);
+    try std.testing.expect(loadProfileFrom(a, v2_path, 4, 384) == null);
 }
 
-test "calibrator: dense layers stay out and get the target mean" {
+test "calibrator: dense layers stay out and get ratio 1.0" {
     const a = std.testing.allocator;
     const cal = try Calibrator.init(a, 4, 8);
     defer cal.deinit();
@@ -328,10 +391,10 @@ test "calibrator: dense layers stay out and get the target mean" {
         }
     }
     try std.testing.expect(cal.complete());
-    const profile = (try cal.buildProfile()).?;
-    defer a.free(profile);
-    try std.testing.expectEqual(@as(f32, target_mean_bias), profile[2]);
-    try std.testing.expectEqual(@as(f32, target_mean_bias), profile[3]);
+    const ratios = (try cal.buildRatios()).?;
+    defer a.free(ratios);
+    try std.testing.expectEqual(@as(f32, 1.0), ratios[2]);
+    try std.testing.expectEqual(@as(f32, 1.0), ratios[3]);
     // Two of four layers profiled: not degenerate (half is the floor).
 }
 
@@ -357,15 +420,15 @@ test "calibrator: staggered per-layer stride samples all 40 layers evenly (no mo
     try std.testing.expect(cal.complete());
     // Every layer is now full: no layer requests further GPU readbacks.
     for (0..layers) |li| try std.testing.expect(!cal.shouldSample(li));
-    const profile = (try cal.buildProfile()).?;
-    defer a.free(profile);
-    try std.testing.expect(profile[0] < profile[layers - 1]);
+    const ratios = (try cal.buildRatios()).?;
+    defer a.free(ratios);
+    try std.testing.expect(ratios[0] < ratios[layers - 1]);
 }
 
 test "calibrator: rejects invalid geometry and handles NaN/Inf/zero/subnormal gaps without NaN output" {
     const a = std.testing.allocator;
-    try std.testing.expectError(error.InvalidGeometry, Calibrator.init(a, 0, 8));
-    try std.testing.expectError(error.InvalidGeometry, Calibrator.init(a, 4, 1));
+    try expectError(error.InvalidGeometry, Calibrator.init(a, 0, 8));
+    try expectError(error.InvalidGeometry, Calibrator.init(a, 4, 1));
     const cal = try Calibrator.init(a, 2, 4);
     defer cal.deinit();
     // Non-finite rows are skipped without advancing counts.
@@ -382,10 +445,16 @@ test "calibrator: rejects invalid geometry and handles NaN/Inf/zero/subnormal ga
         cal.addGaps(1, &.{ 0, 0, 0, 0 }, 4);
     }
     try std.testing.expect(cal.complete());
-    const prof = (try cal.buildProfile()).?;
+    const ratios = (try cal.buildRatios()).?;
+    defer a.free(ratios);
+    for (ratios) |r| {
+        try std.testing.expect(std.math.isFinite(r));
+        try std.testing.expect(r >= 0.0 and r <= max_stored_ratio);
+    }
+    const prof = try scaleProfile(a, ratios, 0.60);
     defer a.free(prof);
     for (prof) |v| {
         try std.testing.expect(std.math.isFinite(v));
-        try std.testing.expect(v >= min_layer_bias and v <= max_layer_bias);
+        try std.testing.expect(v >= 0.60 * min_ratio_mult and v <= 0.60 * max_ratio_mult);
     }
 }

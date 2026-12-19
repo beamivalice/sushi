@@ -996,6 +996,7 @@ test "expert cache bias accepts presets (off|low|medium|high|max) or 0 through 2
     try t.expectEqual(ExpertCacheBias{ .preset = .medium }, try parseCacheBias("medium"));
     try t.expectEqual(ExpertCacheBias{ .preset = .high }, try parseCacheBias("high"));
     try t.expectEqual(ExpertCacheBias{ .preset = .max }, try parseCacheBias("max"));
+    try t.expectEqual(ExpertCacheBias{ .preset = .medium }, try parseCacheBias("auto"));
     try t.expectEqual(ExpertCacheBias{ .raw = 0.2 }, try parseCacheBias("0.2"));
     try t.expectEqual(ExpertCacheBias{ .raw = 2.0 }, try parseCacheBias("2"));
     for ([_][]const u8{ "med", "MED", "Low", "OFF", "2.5", "8", "-0.1", "nan", "inf", "nope", "" }) |bad| try expectError(error.InvalidCacheBias, parseCacheBias(bad));

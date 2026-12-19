@@ -82,7 +82,7 @@ pub const cache_bias_scale: @import("../model_settings.zig").CacheBiasScale = .{
 
 pub fn expertStream(config: *const Config) ac.ExpertStreamTraits {
     if (config.mistral5) |*c| if (c.hybridProbe()) return .{ .resident_only = true };
-    return .{ .cache_bias = true };
+    return .{ .cache_bias = true, .cache_bias_auto = true };
 }
 
 pub const memory_bill = struct {
@@ -193,10 +193,25 @@ pub fn init(_: std.Io, a: std.mem.Allocator, config: Config, weights: *trunk.Wei
     var shell = try host.initHost(a, config, s);
     errdefer host.deinitHost(&shell);
     const m = try runtime.Model.init(a, &config, weights, s);
-    if (m.stream) |engine| engine.cache_bias = config.effectiveExpertCacheBias();
+    if (m.stream) |engine| {
+        const st = expertStream(&config);
+        engine.configureCacheBias(
+            config.effectiveExpertCacheBias(),
+            if (st.cache_bias) config.expertCacheBiasSetting().presetName() else null,
+            st.cache_bias_auto and config.expertCacheBiasAuto(),
+        );
+    }
     shell.arch_state.mistral5 = .{ .model = m, .weights = &m.storage };
     host.finishCoolerBoot(&config);
     return shell;
+}
+
+pub fn applyCacheBias(xfm: Model, bias: f32, label: ?[]const u8, auto: bool, has_disk_prefix: bool) bool {
+    const m = runtime.of(xfm) catch return false;
+    const engine = m.stream orelse return true;
+    if (has_disk_prefix and (engine.cache_bias > 0) != (bias > 0)) return false;
+    engine.configureCacheBias(bias, label, auto);
+    return true;
 }
 
 pub fn deinit(xfm: Model) void {
@@ -346,6 +361,7 @@ pub const runtime_traits = traits.make(traits.RuntimeTraits, .{
     .load_weights = load.weights,
     .load_resident_bytes = load.residentLoadBytes,
     .reconfig_seats = reconfigSeats,
+    .apply_cache_bias = applyCacheBias,
 });
 pub const PrefixTypes = traits.PrefixTraits(prefix.State, void, void);
 pub const prefix_traits = traits.make(PrefixTypes, .{

@@ -403,7 +403,6 @@ arch-test-scope src/vision_common.zig:qwen_pixel_minimum_cannot_raise_the_engine
 arch-test-scope src/vision_common.zig:qwen_roundHalfEven_matches_python_banker_s_rounding shared code tested at qwen4 geometry
 arch-test-scope src/vision_common.zig:qwen_smart_resize_honors_checkpoint_processor_pixel_bounds shared code tested at qwen4 geometry
 arch-test-scope src/vision_common.zig:qwen_smart_resize_matches_reference_table shared code tested at qwen4 geometry
-testing-expect-error src/expert_stream/bias_auto.zig:calibrator__rejects_invalid_geometry_and_handles_NaN_Inf_zero_subnormal_gaps_without_NaN_output existing std.testing.expectError site predating lint rule; migrate to test_expect.expectError
 testing-expect-error src/mistral5/mistral5_load.zig:mistral5_PAIR1_undeclared_group_fails_resident_and_streamed_plans existing testing.expectError site predating lint rule; migrate to test_expect.expectError
 testing-expect-error src/mistral5/mistral5_stream.zig:testPair1Waves existing t.expectError site predating lint rule; migrate to test_expect.expectError
 testing-expect-error src/prefix_policy.zig:prefix_policy__parseSizeArg_takes_any_case_mix_of_its_suffix_and_plain_digits_only existing t.expectError site predating lint rule; migrate to test_expect.expectError

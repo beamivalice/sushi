@@ -336,10 +336,12 @@ has no single slot size, so it keeps one slot pool per rate group instead of one
 - A streamed GLM has no pick: `glm5_stream` always fetches a miss, so the flag does nothing there.
 
 <a id="cache-bias"></a>
-## Cache-favoring pick (`--expert-cache-bias <off|low|medium|high|max|auto|0..2>`, default `off` = exact)
+## Cache-favoring pick (`--expert-cache-bias <off|low|medium|high|max|0..2>`, default `off` = exact)
 
-An arch takes it where `ExpertStreamTraits.cache_bias` says so (DeepSeek-V4.1 STQ, Qwen4 `qwen4_exp`/`qwen4_moe` STQ/affine/BF16, Hy4-Flash STQ, Step-5 STQ/BF16); the settings page and
-its reason read that trait. Named presets (`off`, `low`, `medium`, `high`, `max`) translate per architecture via `cache_bias_scale` (`arch/admission.cacheBiasScale`) into each router's native score units (DeepSeek-V4.1: `0.35 / 0.60 / 0.90 / 1.50`, Qwen4: `0.20 / 0.50 / 1.00 / 2.00`, Hy4-Flash & Step-5: `0.05 / 0.15 / 0.35 / 1.00`), while bounded floats (`0..2`) pass through directly in native router units.
+An arch takes it where `ExpertStreamTraits.cache_bias` says so (DeepSeek-V4.1 STQ, Qwen4 `qwen4_exp`/`qwen4_moe` STQ/affine/BF16, Mistral 5, Hy4-Flash STQ, Step-5 STQ/BF16); the settings page and
+its reason read that trait. Named presets (`off`, `low`, `medium`, `high`, `max`) translate per architecture via `cache_bias_scale` (`arch/admission.cacheBiasScale`) into each router's native score units (DeepSeek-V4.1: `0.35 / 0.70 / 1.10 / 1.50`, Qwen4: `0.20 / 0.50 / 1.00 / 2.00`, Mistral 5, Hy4-Flash & Step-5: `0.05 / 0.15 / 0.35 / 1.00`), while bounded floats (`0..2`) pass through directly as a flat scalar override in native router units. Legacy `"auto"` is accepted in CLI and `model-settings.json` as an alias for `medium`.
+
+On arches with `ExpertStreamTraits.cache_bias_auto = true` (DeepSeek-V4.1 STQ, Qwen4 `qwen4_exp`/`qwen4_moe`, and streamable Mistral 5), **every active named preset (`low`, `medium`, `high`, `max`) is per-layer auto-calibrated** from decode-width top1-top2 router score gaps (512 samples/layer, 1-in-8 staggered stride). Model-intrinsic normalized ratios `r_l = median_gap[l] / mean(median_gap)` (mean `1.0`; unsampled dense layers `1.0`) are cached once under `~/.sushi/cache/bias-auto/<key>.json` (format version `3`) and scaled to any bracket's target mean clamped to `[0.25 * target_mean, 3.0 * target_mean]`. Switching between `low`, `medium`, `high`, and `max` reuses the cached ratios instantaneously without recalibrating; explicit raw floats (`0..2`) bypass auto calibration.
 
 - DeepSeek-V4.1 STQ and Qwen4 (`qwen4_exp`/`qwen4_moe`, any streamed layout including `bf16_fused`), decode widths (DSpark and MTP verify rows included, up to `DECODE_ROWS_MAX`): the pick
   scores an expert the layer's cache lacks `n` lower (`Engine.cachePenalty`, f32 `[experts]` rebuilt with the GPU cache
@@ -359,10 +361,10 @@ its reason read that trait. Named presets (`off`, `low`, `medium`, `high`, `max`
   archs whose router takes it; another arch's engine keeps the bias 0. The prefix-cache namespace names a non-zero bias
   (`-cbias`, and `-pick` for a tolerance: `dsv41_prefix.layoutKey`, `qwen4_prefix.diskLayoutKey`), so its states never mix with an exact boot's. A load whose arch has no such pick says so (`[expert-bias] ignored`).
   `kld compare` takes it; `capture` refuses the flag and ignores a model setting, with a log line.
-- Per model: model-settings.json `expert_cache_bias` (the web UI's "Expert cache bias" segmented control: `Off / Low / Medium / High / Max / Auto`, offered to any streaming
-  pack whose `ExpertStreamTraits.cache_bias` is true; also accepts legacy/raw `0..2` floats); the flag outranks it. `ModelConfig.expertCacheBias` resolves presets per load via `arch/admission.cacheBiasScale` and
+- Per model: model-settings.json `expert_cache_bias` (the web UI's "Expert cache bias" segmented control: `Off / Low / Medium / High / Max`, offered to any streaming
+  pack whose `ExpertStreamTraits.cache_bias` is true; also accepts legacy `"auto"` as an alias for `"medium"` and raw `0..2` floats as flat scalar overrides); the flag outranks it. `ModelConfig.expertCacheBias` resolves presets per load via `arch/admission.cacheBiasScale` and
   the load hands the translated native penalty to its own engine (`Options.cache_bias`) and prefix namespace (`-cbias<hex>`), so a second resident model never reads
-  another's bias and re-calibrating a preset automatically invalidates old prefix entries.
+  another's bias and each auto-calibrated preset keeps its own prefix layout key (one ulp above its resolved scalar mean).
 - Output depends on cache state, so it is not reproducible across runs or prompt histories. `kld capture` refuses a
   non-zero tolerance: the teacher is exact routing. Numbers: [quality-kld](quality-kld.md#lossy-expert-pick).
 
