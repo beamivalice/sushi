@@ -1934,6 +1934,1630 @@ const basis = [_]u16{
     0x6060, 0x3A3A, 0xF906, 0xA35C, 0x6F6F, 0xCACA, 0x09F6, 0xAC53,
 };
 
+// ============================================================================
+// GPU-Resident, Command-Buffer-Coalesced Op Layer
+// ============================================================================
+
+/// GPU-resident buffer slice backed by a Metal buffer. Exposed publicly so
+/// external kernel modules (e.g. `tune_m5_nax.zig`) can bind the exact same
+/// buffers into the open `CmdStream` with zero glue.
+pub const GpuBuf = struct {
+    mtl_buf: mc.metal.Buffer,
+    offset: usize = 0,
+    len_bytes: usize,
+
+    pub fn bound(self: GpuBuf) mc.metal.Bound {
+        return .{ .buffer = self.mtl_buf, .offset = self.offset };
+    }
+
+    pub fn fromBound(b: mc.metal.Bound, len_bytes: usize) GpuBuf {
+        return .{ .mtl_buf = b.buffer, .offset = b.offset, .len_bytes = len_bytes };
+    }
+
+    pub fn sliceBytes(self: GpuBuf, byte_offset: usize, byte_len: usize) GpuBuf {
+        std.debug.assert(byte_offset <= self.len_bytes and byte_len <= self.len_bytes - byte_offset);
+        return .{ .mtl_buf = self.mtl_buf, .offset = self.offset + byte_offset, .len_bytes = byte_len };
+    }
+
+    pub fn slice(self: GpuBuf, comptime T: type, start_elem: usize, count: usize) GpuBuf {
+        return self.sliceBytes(start_elem * @sizeOf(T), count * @sizeOf(T));
+    }
+
+    pub fn hostBytes(self: GpuBuf) []u8 {
+        return self.mtl_buf.bytes()[self.offset..][0..self.len_bytes];
+    }
+
+    pub fn hostSlice(self: GpuBuf, comptime T: type) []T {
+        const raw = self.hostBytes();
+        const aligned: []align(@alignOf(T)) u8 = @alignCast(raw);
+        return std.mem.bytesAsSlice(T, aligned);
+    }
+
+    pub fn upload(self: GpuBuf, src: anytype) void {
+        const raw = std.mem.sliceAsBytes(src);
+        std.debug.assert(raw.len <= self.len_bytes);
+        const dst = self.mtl_buf.bytes()[self.offset..][0..raw.len];
+        if (dst.ptr != raw.ptr) @memcpy(dst, raw);
+    }
+
+    pub fn download(self: GpuBuf, dst: anytype) void {
+        const raw = std.mem.sliceAsBytes(dst);
+        std.debug.assert(raw.len <= self.len_bytes);
+        const src = self.mtl_buf.bytes()[self.offset..][0..raw.len];
+        if (src.ptr != raw.ptr) @memcpy(raw, src);
+    }
+};
+
+/// Persistent pooled unified-memory slab allocator handing out 256-byte-aligned
+/// `GpuBuf` slices resident in Metal's `.arena` residency set.
+pub const GpuArena = struct {
+    inner: mc.UnifiedArena,
+
+    pub fn init(ctx: *mc.Ctx, default_slab_bytes: usize) GpuArena {
+        return .{ .inner = mc.UnifiedArena.init(ctx, default_slab_bytes) };
+    }
+
+    pub fn deinit(self: *GpuArena) void {
+        self.inner.deinit();
+    }
+
+    pub fn reset(self: *GpuArena) void {
+        self.inner.reset();
+    }
+
+    pub fn trimTo(self: *GpuArena, max_keep_bytes: usize) void {
+        self.inner.trimTo(max_keep_bytes);
+    }
+
+    pub fn allocBytes(self: *GpuArena, byte_len: usize) !GpuBuf {
+        const need = @max(byte_len, 16);
+        const raw = try self.inner.allocBytes(need);
+        const b = self.inner.lookupBound(raw.ptr, raw.len).?;
+        return .{ .mtl_buf = b.buffer, .offset = b.offset, .len_bytes = byte_len };
+    }
+
+    pub fn alloc(self: *GpuArena, comptime T: type, count: usize) !GpuBuf {
+        const byte_len = std.math.mul(usize, count, @sizeOf(T)) catch return error.OutOfMemory;
+        return self.allocBytes(byte_len);
+    }
+
+    pub fn allocZeroed(self: *GpuArena, comptime T: type, count: usize) !GpuBuf {
+        const buf = try self.alloc(T, count);
+        if (buf.len_bytes > 0) @memset(buf.hostBytes(), 0);
+        return buf;
+    }
+
+    pub fn upload(self: *GpuArena, src: anytype) !GpuBuf {
+        const raw = std.mem.sliceAsBytes(src);
+        const buf = try self.allocBytes(raw.len);
+        if (raw.len > 0) @memcpy(buf.hostBytes(), raw);
+        return buf;
+    }
+
+    /// Resolves `src` zero-copy if it already lives inside this arena (or an
+    /// optional external `UnifiedArena`), otherwise allocates and optionally copies.
+    pub fn bindSlice(self: *GpuArena, external: ?*const mc.UnifiedArena, src: anytype, copy: bool) !GpuBuf {
+        const raw = std.mem.sliceAsBytes(src);
+        if (raw.len > 0) {
+            if (external) |ext| if (ext.lookupBound(raw.ptr, raw.len)) |b| {
+                return .{ .mtl_buf = b.buffer, .offset = b.offset, .len_bytes = raw.len };
+            };
+            if (self.inner.lookupBound(raw.ptr, raw.len)) |b| {
+                return .{ .mtl_buf = b.buffer, .offset = b.offset, .len_bytes = raw.len };
+            }
+        }
+        const buf = try self.allocBytes(raw.len);
+        if (copy and raw.len > 0) @memcpy(buf.hostBytes(), raw);
+        return buf;
+    }
+};
+
+/// Open-command-buffer batching stream for GPU-resident ops.
+/// Multiple ops append dispatches to the same `mc.metal.Pass` (`cb`/`encoder`)
+/// with zero CPU copies and zero per-op synchronization until `flush()`/`sync()`.
+pub const CmdStream = struct {
+    const max_inflight = 4;
+
+    ctx: *mc.Ctx,
+    pass: ?mc.metal.Pass = null,
+    inflight: [max_inflight]?mc.metal.Committed = @splat(null),
+    inflight_count: usize = 0,
+    scratch: GpuArena,
+    table_buf: ?GpuBuf = null,
+    masks_buf: ?GpuBuf = null,
+    pipelines_ready: bool = false,
+    dispatches: u64 = 0,
+    submissions: u64 = 0,
+
+    pub fn init(ctx: *mc.Ctx, scratch_slab_bytes: usize) CmdStream {
+        return .{
+            .ctx = ctx,
+            .scratch = GpuArena.init(ctx, @max(scratch_slab_bytes, 4 << 20)),
+        };
+    }
+
+    pub fn deinit(self: *CmdStream) void {
+        if (self.pass) |p| {
+            p.discard();
+            self.pass = null;
+        }
+        for (&self.inflight) |*slot| {
+            if (slot.*) |c| {
+                c.wait() catch {};
+                slot.* = null;
+            }
+        }
+        self.inflight_count = 0;
+        self.scratch.deinit();
+    }
+
+    /// Ensures both `m5_gpu` and `m5_batch` Metal libraries are compiled and cached.
+    pub fn ensurePipelines(self: *CmdStream) !void {
+        if (self.pipelines_ready) return;
+        try self.ctx.compileEntriesVersion("m5_batch", batch_source, &entries, true, false);
+        try self.ctx.compileEntriesVersion("m5_gpu", m5_gpu_source, &m5_gpu_entries, true, false);
+        self.pipelines_ready = true;
+    }
+
+    /// Opens a command buffer + compute encoder if none is open, and returns it.
+    /// External modules (`tune_m5_nax.zig`) can encode directly into this `Pass`.
+    pub fn beginCmd(self: *CmdStream) *mc.metal.Pass {
+        if (self.pass == null) {
+            self.pass = self.ctx.begin();
+        }
+        return &self.pass.?;
+    }
+
+    /// Returns the currently open `Pass`, or null if no CB is open.
+    pub fn currentPass(self: *CmdStream) ?*mc.metal.Pass {
+        return if (self.pass != null) &self.pass.? else null;
+    }
+
+    /// Raw Metal command buffer handle for the open CB (opens one if needed).
+    pub fn cb(self: *CmdStream) mc.metal.id {
+        return self.beginCmd().cmd;
+    }
+
+    /// Raw Metal compute command encoder handle for the open CB (opens one if needed).
+    pub fn encoder(self: *CmdStream) mc.metal.id {
+        return self.beginCmd().encoder;
+    }
+
+    /// Explicit device-buffer memory barrier inside the open encoder.
+    pub fn barrier(self: *CmdStream) void {
+        if (self.pass) |p| p.memoryBarrier();
+    }
+
+    /// Records a dispatch encoded by an external module (e.g. `tune_m5_nax.zig`).
+    pub fn recordDispatch(self: *CmdStream) void {
+        self.dispatches += 1;
+    }
+
+    /// Commits the open command buffer asynchronously without waiting for GPU completion.
+    pub fn flush(self: *CmdStream) !void {
+        const p = self.pass orelse return;
+        self.pass = null;
+        if (self.inflight_count >= max_inflight) {
+            if (self.inflight[0]) |oldest| {
+                try oldest.wait();
+            }
+            for (0..max_inflight - 1) |i| self.inflight[i] = self.inflight[i + 1];
+            self.inflight[max_inflight - 1] = null;
+            self.inflight_count -= 1;
+        }
+        self.inflight[self.inflight_count] = p.commit();
+        self.inflight_count += 1;
+        self.submissions += 1;
+    }
+
+    /// Commits any open command buffer, waits for all in-flight work to complete,
+    /// and rewinds the internal scratch arena.
+    pub fn sync(self: *CmdStream) !void {
+        try self.flush();
+        for (self.inflight[0..self.inflight_count]) |*slot| {
+            if (slot.*) |c| {
+                try c.wait();
+                slot.* = null;
+            }
+        }
+        self.inflight_count = 0;
+        self.scratch.reset();
+        self.table_buf = null;
+        self.masks_buf = null;
+    }
+
+    fn allocScratch(self: *CmdStream, comptime T: type, count: usize) !GpuBuf {
+        return self.scratch.alloc(T, count);
+    }
+
+    fn ensureFast6Tables(self: *CmdStream) !struct { table: GpuBuf, masks: GpuBuf } {
+        if (self.table_buf == null) self.table_buf = try self.scratch.upload(&magnitudes);
+        if (self.masks_buf == null) self.masks_buf = try self.scratch.upload(&basis);
+        return .{ .table = self.table_buf.?, .masks = self.masks_buf.? };
+    }
+
+    fn encode1D(self: *CmdStream, comptime name: [:0]const u8, threads: usize, params: anytype, bufs: []const GpuBuf) !void {
+        if (threads == 0) return;
+        if (threads > std.math.maxInt(u32)) return error.InvalidShape;
+        try self.ensurePipelines();
+        const pass = self.beginCmd();
+        const pipe = self.ctx.getCached("m5_gpu:" ++ name).?;
+        var values: [params.len]u32 = undefined;
+        inline for (params, 0..) |v, i| values[i] = @intCast(v);
+        pass.pipeline(pipe);
+        pass.bytes(std.mem.asBytes(&values), 0);
+        for (bufs, 1..) |b, i| pass.buffer(b.mtl_buf, b.offset, i);
+        const tg = @min(threads, @min(@as(usize, 256), pipe.max_threads));
+        pass.dispatch(.{ .x = threads }, .{ .x = tg });
+        self.dispatches += 1;
+    }
+
+    fn encodeSimdRows(self: *CmdStream, comptime name: [:0]const u8, num_rows: usize, params: anytype, bufs: []const GpuBuf) !void {
+        if (num_rows == 0) return;
+        const threads = std.math.mul(usize, num_rows, 32) catch return error.InvalidShape;
+        if (threads > std.math.maxInt(u32)) return error.InvalidShape;
+        try self.ensurePipelines();
+        const pass = self.beginCmd();
+        const pipe = self.ctx.getCached("m5_gpu:" ++ name).?;
+        var values: [params.len]u32 = undefined;
+        inline for (params, 0..) |v, i| values[i] = @intCast(v);
+        pass.pipeline(pipe);
+        pass.bytes(std.mem.asBytes(&values), 0);
+        for (bufs, 1..) |b, i| pass.buffer(b.mtl_buf, b.offset, i);
+        const tg = @min(threads, @min(@as(usize, 256), pipe.max_threads - (pipe.max_threads % 32)));
+        pass.dispatch(.{ .x = threads }, .{ .x = tg });
+        self.dispatches += 1;
+    }
+
+    fn encodeBatch(self: *CmdStream, comptime name: [:0]const u8, size: usize, params: anytype, bufs: []const GpuBuf, starts: []const u32) !void {
+        try self.ensurePipelines();
+        const pass = self.beginCmd();
+        var bound_bufs: [8]B = undefined;
+        for (bufs, 0..) |b, i| bound_bufs[i] = b.bound();
+        launch(self.ctx, pass.*, name, size, params, bound_bufs[0..bufs.len], starts);
+        self.dispatches += 1;
+    }
+};
+
+const m5_gpu_entries = [_][:0]const u8{
+    "m5g_zero",
+    "m5g_copy",
+    "m5g_axpy",
+    "m5g_scale_add",
+    "m5g_round_bf16",
+    "m5g_unscale_f32",
+    "m5g_rms_fwd",
+    "m5g_rms_dx",
+    "m5g_rms_dw",
+    "m5g_wide_read_fwd",
+    "m5g_wide_read_bwd",
+    "m5g_wide_write_fwd",
+    "m5g_wide_write_bwd",
+    "m5g_activation",
+    "m5g_hadamard128",
+    "m5g_reduce_col",
+    "m5g_router_topk",
+    "m5g_router_mix_fwd",
+    "m5g_router_mix_bwd_exp",
+    "m5g_router_mix_bwd_logits",
+    "m5g_gdp_conv",
+    "m5g_gdp_gate",
+    "m5g_gdp_simd",
+    "m5g_gdp_step",
+    "m5g_index",
+    "m5g_rope",
+    "m5g_attend",
+};
+
+const m5_gpu_source = prelude ++ "\n" ++
+    \\#define P constant uint* p [[buffer(0)]]
+    \\#define IN(i,x) device const float* x [[buffer(i)]]
+    \\#define OUT(i,x) device float* x [[buffer(i)]]
+    \\#define ID uint id [[thread_position_in_grid]]
+    \\
+    \\// Exact 53-bit IEEE-754 RNE f32(f64(x) / f64(d_bits)).
+    \\inline float unscale_f64_rne(float x, uint d_lo, uint d_hi) {
+    \\    ulong d_bits = (ulong(d_hi) << 32) | ulong(d_lo);
+    \\    uint xb = as_type<uint>(x);
+    \\    uint x_sign = xb >> 31;
+    \\    uint x_exp = (xb >> 23) & 0xffu;
+    \\    uint x_frac = xb & 0x7fffffu;
+    \\    uint d_sign = uint(d_bits >> 63);
+    \\    uint d_exp = uint((d_bits >> 52) & 0x7ffu);
+    \\    ulong d_frac = d_bits & 0xffffffffffffful;
+    \\    uint out_sign = (x_sign ^ d_sign) << 31;
+    \\    if (x_exp == 0xffu || d_exp == 0x7ffu) {
+    \\        if ((x_exp == 0xffu && x_frac != 0u) || (d_exp == 0x7ffu && d_frac != 0ul)) return NAN;
+    \\        if (x_exp == 0xffu && d_exp == 0x7ffu) return NAN;
+    \\        if (x_exp == 0xffu) return as_type<float>(out_sign | 0x7f800000u);
+    \\        return as_type<float>(out_sign);
+    \\    }
+    \\    if (d_exp == 0u && d_frac == 0ul) {
+    \\        if (x_exp == 0u && x_frac == 0u) return NAN;
+    \\        return as_type<float>(out_sign | 0x7f800000u);
+    \\    }
+    \\    if (x_exp == 0u && x_frac == 0u) return as_type<float>(out_sign);
+    \\    int xe;
+    \\    ulong xm;
+    \\    if (x_exp == 0u) {
+    \\        uint lz = clz(x_frac);
+    \\        uint sh = lz - 8u;
+    \\        xe = 1 - 127 - int(sh);
+    \\        xm = ulong(x_frac << sh) << 29;
+    \\    } else {
+    \\        xe = int(x_exp) - 127;
+    \\        xm = ulong(0x800000u | x_frac) << 29;
+    \\    }
+    \\    int de;
+    \\    ulong dm;
+    \\    if (d_exp == 0u) {
+    \\        uint lz = uint(clz(d_frac));
+    \\        uint sh = lz - 11u;
+    \\        de = 1 - 1023 - int(sh);
+    \\        dm = d_frac << sh;
+    \\    } else {
+    \\        de = int(d_exp) - 1023;
+    \\        dm = (1ul << 52) | d_frac;
+    \\    }
+    \\    int qe = xe - de;
+    \\    if (xm < dm) { xm <<= 1; qe -= 1; }
+    \\    if (qe > 127) return as_type<float>(out_sign | 0x7f800000u);
+    \\    uint s = 23u;
+    \\    if (qe < -126) {
+    \\        int sub_shift = -126 - qe;
+    \\        if (sub_shift > 24) return as_type<float>(out_sign);
+    \\        if (sub_shift == 24) return as_type<float>(out_sign | (xm > dm ? 1u : 0u));
+    \\        s = uint(23 - sub_shift);
+    \\    }
+    \\    ulong num_lo = xm << s;
+    \\    ulong num_hi = (s == 0u) ? 0ul : (xm >> (64u - s));
+    \\    float ratio = float(xm >> 29) / float(dm >> 29);
+    \\    ulong q = ulong(max(0.f, ratio * float(1u << s)));
+    \\    ulong p_lo = q * dm;
+    \\    ulong p_hi = mulhi(q, dm);
+    \\    while (p_hi > num_hi || (p_hi == num_hi && p_lo > num_lo)) {
+    \\        q -= 1ul;
+    \\        p_lo = q * dm;
+    \\        p_hi = mulhi(q, dm);
+    \\    }
+    \\    ulong borrow = (num_lo < p_lo) ? 1ul : 0ul;
+    \\    ulong rem_lo = num_lo - p_lo;
+    \\    ulong rem_hi = num_hi - p_hi - borrow;
+    \\    while (rem_hi > 0ul || rem_lo >= dm) {
+    \\        q += 1ul;
+    \\        borrow = (rem_lo < dm) ? 1ul : 0ul;
+    \\        rem_lo -= dm;
+    \\        rem_hi -= borrow;
+    \\    }
+    \\    ulong twice_rem = rem_lo << 1;
+    \\    if (twice_rem > dm || (twice_rem == dm && (q & 1ul) != 0ul)) q += 1ul;
+    \\    if (qe >= -126) {
+    \\        if (q == (1ul << 24)) { q >>= 1; qe += 1; }
+    \\        if (qe > 127) return as_type<float>(out_sign | 0x7f800000u);
+    \\        return as_type<float>(out_sign | (uint(qe + 127) << 23) | (uint(q) & 0x7fffffu));
+    \\    }
+    \\    return as_type<float>(out_sign | uint(q));
+    \\}
+    \\
+    \\kernel void m5g_zero(P, OUT(1,dst), ID) {
+    \\    if (id < p[0]) dst[id] = 0.f;
+    \\}
+    \\kernel void m5g_copy(P, IN(1,src), OUT(2,dst), ID) {
+    \\    if (id < p[0]) dst[id] = src[id];
+    \\}
+    \\kernel void m5g_axpy(P, OUT(1,y), IN(2,x), ID) {
+    \\    if (id < p[0]) y[id] = fma(as_type<float>(p[1]), x[id], y[id]);
+    \\}
+    \\kernel void m5g_scale_add(P, OUT(1,dst), IN(2,a), IN(3,b), ID) {
+    \\    if (id < p[0]) dst[id] = fma(as_type<float>(p[1]), a[id], as_type<float>(p[2]) * b[id]);
+    \\}
+    \\kernel void m5g_round_bf16(P, OUT(1,x), ID) {
+    \\    if (id < p[0]) x[id] = bf(x[id], 1u);
+    \\}
+    \\kernel void m5g_unscale_f32(P, OUT(1,dst), IN(2,src), ID) {
+    \\    if (id < p[0]) {
+    \\        float v = unscale_f64_rne(src[id], p[1], p[2]);
+    \\        dst[id] = p[3] ? (dst[id] + v) : v;
+    \\    }
+    \\}
+    \\
+    \\// RMSNorm forward: 1 SIMD group (32 lanes) per row.
+    \\kernel void m5g_rms_fwd(P, IN(1,x), IN(2,w), OUT(3,y), OUT(4,inv_rms), ID) {
+    \\    uint row = id / 32u, lane = id % 32u, D = p[0];
+    \\    float eps = as_type<float>(p[1]);
+    \\    uint round_bf = p[2];
+    \\    uint base = row * D;
+    \\    float ss = 0.f;
+    \\    for (uint j = lane; j < D; j += 32u) {
+    \\        float v = x[base + j];
+    \\        ss += v * v;
+    \\    }
+    \\    ss = simd_sum(ss);
+    \\    float inv = 1.f / precise::sqrt(ss / float(D) + eps);
+    \\    if (lane == 0u) inv_rms[row] = inv;
+    \\    for (uint j = lane; j < D; j += 32u) {
+    \\        y[base + j] = bf(x[base + j] * inv * w[j], round_bf);
+    \\    }
+    \\}
+    \\// RMSNorm backward dx: 1 SIMD group per row.
+    \\kernel void m5g_rms_dx(P, IN(1,x), IN(2,w), IN(3,inv_rms), IN(4,dy), OUT(5,dx), ID) {
+    \\    uint row = id / 32u, lane = id % 32u, D = p[0], add_dx = p[1];
+    \\    uint base = row * D;
+    \\    float inv = inv_rms[row];
+    \\    float proj = 0.f;
+    \\    for (uint j = lane; j < D; j += 32u) {
+    \\        proj += dy[base + j] * w[j] * x[base + j];
+    \\    }
+    \\    proj = simd_sum(proj);
+    \\    float coeff = inv * inv * inv * proj / float(D);
+    \\    for (uint j = lane; j < D; j += 32u) {
+    \\        float g = dy[base + j] * w[j] * inv - x[base + j] * coeff;
+    \\        dx[base + j] = add_dx ? (dx[base + j] + g) : g;
+    \\    }
+    \\}
+    \\// RMSNorm backward dw: 1 thread per column, zero atomics.
+    \\kernel void m5g_rms_dw(P, IN(1,x), IN(2,inv_rms), IN(3,dy), OUT(4,dw), ID) {
+    \\    uint D = p[0], R = p[1], add_dw = p[2];
+    \\    if (id >= D) return;
+    \\    float acc = 0.f;
+    \\    for (uint r = 0u; r < R; r++) {
+    \\        acc += dy[r * D + id] * x[r * D + id] * inv_rms[r];
+    \\    }
+    \\    dw[id] = add_dw ? (dw[id] + acc) : acc;
+    \\}
+    \\
+    \\// Wide residual read forward: 1 SIMD group per token row.
+    \\kernel void m5g_wide_read_fwd(P, IN(1,x), IN(2,l), IN(3,w), OUT(4,mix), OUT(5,y), ID) {
+    \\    uint row = id / 32u, lane = id % 32u;
+    \\    uint D = p[0], S = p[1], B = p[3], o = row * D;
+    \\    float eps = as_type<float>(p[2]);
+    \\    float ss = 0.f;
+    \\    for (uint i = lane; i < D; i += 32u) {
+    \\        float v = 0.f;
+    \\        for (uint j = 0u; j < S; j++) v = fma(sig(l[j]), x[(row * S + j) * D + i], v);
+    \\        v = bf(v, B);
+    \\        mix[o + i] = v;
+    \\        ss += v * v;
+    \\    }
+    \\    ss = simd_sum(ss);
+    \\    float r = 1.f / precise::sqrt(ss / float(D) + eps);
+    \\    for (uint i = lane; i < D; i += 32u) {
+    \\        y[o + i] = bf(mix[o + i] * r * bf(w[i], B), B);
+    \\    }
+    \\}
+    \\// Wide residual read backward: 1 SIMD group per token row.
+    \\kernel void m5g_wide_read_bwd(P, IN(1,x), IN(2,l), IN(3,w), OUT(4,mix), IN(5,dy), OUT(6,dx), OUT(7,dl), OUT(8,dw), ID) {
+    \\    uint row = id / 32u, lane = id % 32u;
+    \\    uint D = p[0], S = p[1], B = p[3], add_dx = p[4], o = row * D;
+    \\    float eps = as_type<float>(p[2]);
+    \\    float ss = 0.f, dp = 0.f;
+    \\    for (uint i = lane; i < D; i += 32u) {
+    \\        float v = 0.f;
+    \\        for (uint j = 0u; j < S; j++) v = fma(sig(l[j]), x[(row * S + j) * D + i], v);
+    \\        v = bf(v, B);
+    \\        mix[o + i] = v;
+    \\        ss += v * v;
+    \\        dp += v * dy[o + i] * bf(w[i], B);
+    \\    }
+    \\    ss = simd_sum(ss);
+    \\    dp = simd_sum(dp);
+    \\    float r = 1.f / precise::sqrt(ss / float(D) + eps);
+    \\    float3 sums = 0.f;
+    \\    for (uint i = lane; i < D; i += 32u) {
+    \\        float v = mix[o + i];
+    \\        add(dw + i, dy[o + i] * v * r);
+    \\        float g = r * (dy[o + i] * bf(w[i], B) - v * r * r * dp / float(D));
+    \\        for (uint j = 0u; j < S; j++) {
+    \\            uint k = (row * S + j) * D + i;
+    \\            float a = sig(l[j]);
+    \\            dx[k] = add_dx ? (dx[k] + a * g) : (a * g);
+    \\            float z = g * x[k] * a * (1.f - a);
+    \\            if (S == 3u) sums[j] += z; else add(dl + j, z);
+    \\        }
+    \\    }
+    \\    if (S == 3u) {
+    \\        for (uint j = 0u; j < 3u; j++) {
+    \\            float ssum = simd_sum(sums[j]);
+    \\            if (lane == 0u) add(dl + j, ssum);
+    \\        }
+    \\    }
+    \\}
+    \\// Wide residual write forward: 1 thread per (token, dim).
+    \\kernel void m5g_wide_write_fwd(P, IN(1,x), IN(2,y), IN(3,w), IN(4,r), OUT(5,z), ID) {
+    \\    uint D = p[0], S = p[1], total = p[3];
+    \\    if (id >= total) return;
+    \\    float mf = as_type<float>(p[2]);
+    \\    uint row = id / D, d = id % D;
+    \\    float yv = y[id];
+    \\    for (uint j = 0u; j < S; j++) {
+    \\        uint k = (row * S + j) * D + d;
+    \\        float a = sig(w[j]), b = sig(-r[j]), keep = fma(-mf, b, 1.f);
+    \\        z[k] = fma(yv, 2.f * a, x[k] * keep);
+    \\    }
+    \\}
+    \\// Wide residual write backward: 1 thread per (token, dim), SIMD-reduced dw/dr.
+    \\kernel void m5g_wide_write_bwd(P, IN(1,x), IN(2,y), IN(3,w), IN(4,r), IN(5,dz), OUT(6,dx), OUT(7,dy), OUT(8,dw), OUT(9,dr),
+    \\                               ID, uint lane [[thread_index_in_simdgroup]]) {
+    \\    uint D = p[0], S = p[1], total = p[3], add_dx = p[4], add_dy = p[5];
+    \\    float mf = as_type<float>(p[2]);
+    \\    bool active = id < total;
+    \\    uint row = active ? (id / D) : 0u;
+    \\    uint d = active ? (id % D) : 0u;
+    \\    float yv = active ? y[id] : 0.f;
+    \\    float sum = 0.f;
+    \\    for (uint j = 0u; j < S; j++) {
+    \\        float a = sig(w[j]), b = sig(-r[j]), keep = fma(-mf, b, 1.f);
+    \\        float gw_local = 0.f, gr_local = 0.f;
+    \\        if (active) {
+    \\            uint k = (row * S + j) * D + d;
+    \\            float dzv = dz[k];
+    \\            dx[k] = add_dx ? (dx[k] + dzv * keep) : (dzv * keep);
+    \\            sum += dzv * 2.f * a;
+    \\            gw_local = dzv * yv * 2.f * a * (1.f - a);
+    \\            gr_local = dzv * x[k] * mf * b * (1.f - b);
+    \\        }
+    \\        float gw = simd_sum(gw_local);
+    \\        float gr = simd_sum(gr_local);
+    \\        if (lane == 0u) { add(dw + j, gw); add(dr + j, gr); }
+    \\    }
+    \\    if (active) dy[id] = add_dy ? (dy[id] + sum) : sum;
+    \\}
+    \\
+    \\// Capped squared ReLU (hard / dense / routed) forward & backward.
+    \\kernel void m5g_activation(P, IN(1,x), OUT(2,y), IN(3,dy), ID) {
+    \\    uint n = p[0], mode = p[1], is_bwd = p[2], add_out = p[3];
+    \\    if (id >= n) return;
+    \\    float v = x[id], t = precise::tanh(bf(v, 1u) / 16.f);
+    \\    float a = mode ? max(0.f, bf(16.f * t, mode == 2u)) : clamp(v, 0.f, 16.f);
+    \\    float slope = mode ? (1.f - t * t) : float(v > 0.f && v < 16.f);
+    \\    float res = is_bwd ? (dy[id] * 2.f * a * slope) : bf(a * a, mode != 0u);
+    \\    y[id] = (is_bwd && add_out) ? (y[id] + res) : res;
+    \\}
+    \\
+    \\// In-register SIMD WHT-128 + scale multiply (supports f16/f32 scales or SplitMix64 signs).
+    \\kernel void m5g_hadamard128(P, IN(1,x), OUT(2,y), device const uchar* sc_raw [[buffer(3)]], OUT(4,raw_out), ID) {
+    \\    uint D = p[0], scale_before = p[1], mode = p[2], round_bf = p[3], write_raw = p[4], add_y = p[5];
+    \\    uint base = id * 4u;
+    \\    float4 s;
+    \\    for (uint i = 0u; i < 4u; i++) {
+    \\        uint k = (base + i) % D;
+    \\        if (mode == 0u) {
+    \\            ulong z = ulong(k) + 0x9E3779B97F4A7C15ul;
+    \\            z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ul;
+    \\            z = (z ^ (z >> 27)) * 0x94D049BB133111EBul;
+    \\            s[i] = ((z ^ (z >> 31)) & 1ul) ? -1.f : 1.f;
+    \\        } else if (mode == 1u) {
+    \\            s[i] = float(((device const half*)sc_raw)[k]);
+    \\        } else if (mode == 2u) {
+    \\            s[i] = ((device const float*)sc_raw)[k];
+    \\        } else {
+    \\            s[i] = 1.f;
+    \\        }
+    \\    }
+    \\    float4 a = ((device const float4*)x)[id];
+    \\    if (scale_before) a *= s;
+    \\    a = float4(a.x + a.y, a.x - a.y, a.z + a.w, a.z - a.w);
+    \\    a = float4(a.xy + a.zw, a.xy - a.zw);
+    \\    for (uint step = 1u; step < 32u; step *= 2u) {
+    \\        float4 b = simd_shuffle_xor(a, ushort(step));
+    \\        a = (id & step) ? (b - a) : (a + b);
+    \\    }
+    \\    a *= 0.08838834764831845f;
+    \\    if (write_raw) ((device float4*)raw_out)[id] = a;
+    \\    if (!scale_before) a *= s;
+    \\    for (uint i = 0u; i < 4u; i++) {
+    \\        float val = bf(a[i], round_bf);
+    \\        y[base + i] = add_y ? (y[base + i] + val) : val;
+    \\    }
+    \\}
+    \\// Column reduction: dst[k] (+)= sum_{r=0..R-1} a[r*D+k] * b[r*D+k].
+    \\kernel void m5g_reduce_col(P, IN(1,a), IN(2,b), OUT(3,dst), ID) {
+    \\    uint D = p[0], R = p[1], add_dst = p[2];
+    \\    if (id >= D) return;
+    \\    float acc = 0.f;
+    \\    for (uint r = 0u; r < R; r++) acc += a[r * D + id] * b[r * D + id];
+    \\    dst[id] = add_dst ? (dst[id] + acc) : acc;
+    \\}
+    \\
+    \\// Router top-K forward: 1 thread per token, exact tie-breaking (lower expert id wins).
+    \\kernel void m5g_router_topk(P, IN(1,logits), IN(2,bias), device uint* topk_ids [[buffer(3)]], OUT(4,topk_w), ID) {
+    \\    uint T = p[0], E = p[1], K = p[2], score_space = p[4];
+    \\    float routed_scale = as_type<float>(p[3]);
+    \\    if (id >= T) return;
+    \\    device const float* row = logits + id * E;
+    \\    float best_s[16];
+    \\    uint best_id[16];
+    \\    for (uint j = 0u; j < K; j++) { best_s[j] = -INFINITY; best_id[j] = 0xffffffffu; }
+    \\    for (uint e = 0u; e < E; e++) {
+    \\        float sc = (score_space ? sig(row[e]) : row[e]) + bias[e];
+    \\        if (sc > best_s[K - 1u] || (sc == best_s[K - 1u] && e < best_id[K - 1u])) {
+    \\            uint j = K - 1u;
+    \\            while (j > 0u && (sc > best_s[j - 1u] || (sc == best_s[j - 1u] && e < best_id[j - 1u]))) {
+    \\                best_s[j] = best_s[j - 1u];
+    \\                best_id[j] = best_id[j - 1u];
+    \\                j--;
+    \\            }
+    \\            best_s[j] = sc;
+    \\            best_id[j] = e;
+    \\        }
+    \\    }
+    \\    float w_sum = 0.f;
+    \\    float w[16];
+    \\    for (uint j = 0u; j < K; j++) {
+    \\        topk_ids[id * K + j] = best_id[j];
+    \\        w[j] = sig(row[best_id[j]]);
+    \\        w_sum += w[j];
+    \\    }
+    \\    float scale = routed_scale / w_sum;
+    \\    for (uint j = 0u; j < K; j++) topk_w[id * K + j] = w[j] * scale;
+    \\}
+    \\// Router weighted mix forward: y[t,d] = bf(sum_{j<K} w[t,j] * exp_out[(t*K+j)*D + d], round_bf).
+    \\kernel void m5g_router_mix_fwd(P, IN(1,exp_out), IN(2,topk_w), OUT(3,y), ID) {
+    \\    uint D = p[0], K = p[1], total = p[2], round_bf = p[3];
+    \\    if (id >= total) return;
+    \\    uint row = id / D, d = id % D;
+    \\    float acc = 0.f;
+    \\    for (uint j = 0u; j < K; j++) acc = fma(topk_w[row * K + j], exp_out[(row * K + j) * D + d], acc);
+    \\    y[id] = bf(acc, round_bf);
+    \\}
+    \\// Router weighted mix backward w.r.t. expert outputs.
+    \\kernel void m5g_router_mix_bwd_exp(P, IN(1,dy), IN(2,topk_w), OUT(3,d_exp), ID) {
+    \\    uint D = p[0], K = p[1], total = p[2];
+    \\    if (id >= total) return;
+    \\    uint slot = id / D, d = id % D, row = slot / K;
+    \\    d_exp[id] = dy[row * D + d] * topk_w[slot];
+    \\}
+    \\// Router weighted mix backward w.r.t. router logits: 1 SIMD group per token.
+    \\kernel void m5g_router_mix_bwd_logits(P, IN(1,dy), IN(2,exp_out), IN(3,logits),
+    \\                                      device const uint* topk_ids [[buffer(4)]], IN(5,topk_w), OUT(6,d_logits), ID) {
+    \\    uint row = id / 32u, lane = id % 32u;
+    \\    uint D = p[0], K = p[1], E = p[2], add_dl = p[4];
+    \\    float routed_scale = as_type<float>(p[3]);
+    \\    if (!add_dl) {
+    \\        for (uint e = lane; e < E; e += 32u) d_logits[row * E + e] = 0.f;
+    \\    }
+    \\    float dw[16];
+    \\    for (uint j = 0u; j < K; j++) {
+    \\        float acc = 0.f;
+    \\        uint base_e = (row * K + j) * D;
+    \\        uint base_y = row * D;
+    \\        for (uint d = lane; d < D; d += 32u) acc += dy[base_y + d] * exp_out[base_e + d];
+    \\        dw[j] = simd_sum(acc);
+    \\    }
+    \\    if (lane == 0u) {
+    \\        float avg = 0.f;
+    \\        for (uint j = 0u; j < K; j++) avg += dw[j] * topk_w[row * K + j];
+    \\        avg /= routed_scale;
+    \\        for (uint j = 0u; j < K; j++) {
+    \\            uint idx = row * E + topk_ids[row * K + j];
+    \\            float wj = topk_w[row * K + j];
+    \\            d_logits[idx] += (dw[j] - avg) * wj * (1.f - sig(logits[idx]));
+    \\        }
+    \\    }
+    \\}
+    \\
+    \\// GDP depthwise conv1d (kernel size 4) fwd/bwd.
+    \\kernel void m5g_gdp_conv(P, IN(1,x), IN(2,w), OUT(3,y), IN(4,dy), OUT(5,dx), OUT(6,dw), ID) {
+    \\    uint C = p[0], T = p[1], is_bwd = p[2];
+    \\    if (id >= C) return;
+    \\    for (uint t = 0u; t < T; t++) {
+    \\        uint i = t * C + id;
+    \\        float v = 0.f;
+    \\        for (uint j = min(t, 3u);; j--) {
+    \\            v = fma(x[i - j * C], w[4u * id + 3u - j], v);
+    \\            if (!j) break;
+    \\        }
+    \\        if (!is_bwd) y[i] = silu(v);
+    \\        else for (uint j = 0u; j <= min(t, 3u); j++) {
+    \\            float g = dy[i] * dsilu(v);
+    \\            dx[i - j * C] += g * w[4u * id + 3u - j];
+    \\            dw[4u * id + 3u - j] += g * x[i - j * C];
+    \\        }
+    \\    }
+    \\}
+    \\// GDP gated RMSNorm fwd/bwd.
+    \\kernel void m5g_gdp_gate(P, IN(1,x), IN(2,g), IN(3,w), OUT(4,y), IN(5,dy), OUT(6,dx), OUT(7,dg), OUT(8,dw), ID) {
+    \\    uint D = p[0], H = p[1], pre = p[3], is_bwd = p[4], round_bf = p[5];
+    \\    float ss = 0.f, dp = 0.f;
+    \\    for (uint j = 0u; j < D; j++) {
+    \\        uint i = id * D + j, k = (id % H) * D + j;
+    \\        float a = silu(g[i]), v = pre ? x[i] : (x[i] * a);
+    \\        ss += v * v;
+    \\        if (is_bwd) dp += v * dy[i] * w[k] * (pre ? a : 1.f);
+    \\    }
+    \\    float r = 1.f / precise::sqrt(ss / float(D) + as_type<float>(p[2]));
+    \\    for (uint j = 0u; j < D; j++) {
+    \\        uint i = id * D + j, k = (id % H) * D + j;
+    \\        float a = silu(g[i]), v = pre ? x[i] : (x[i] * a);
+    \\        if (!is_bwd) y[i] = bf(v * r * w[k] * (pre ? a : 1.f), round_bf);
+    \\        else {
+    \\            float b = dy[i] * w[k], z = r * (b * (pre ? a : 1.f) - v * r * r * dp / float(D));
+    \\            dx[i] = pre ? z : (z * a);
+    \\            dg[i] = (pre ? (b * r) : z) * x[i] * dsilu(g[i]);
+    \\            add(dw + k, dy[i] * v * r * (pre ? a : 1.f));
+    \\        }
+    \\    }
+    \\}
+    \\// GDP recurrence SIMD path (dk == 128).
+    \\kernel void m5g_gdp_simd(P, IN(1,q), IN(2,k), IN(3,v), IN(4,beta), IN(5,decay), IN(6,a), IN(7,bias),
+    \\                         OUT(8,state), OUT(9,y), IN(10,dy), OUT(11,dq), OUT(12,dk), OUT(13,dv),
+    \\                         OUT(14,db), OUT(15,dd), OUT(16,da), OUT(17,di), ID) {
+    \\    uint T = p[0], H = p[1], V = p[3], R = p[4], h = id / 32u / V, l = id / 32u % V, lane = id % 32u;
+    \\    float limit = as_type<float>(p[5]);
+    \\    float4 ds = 0.f, prev = 0.f;
+    \\    for (uint step = 0u; step < T; step++) {
+    \\        uint t = p[6] ? (T - 1u - step) : step, j = t * H + h, o = j * V + l;
+    \\        uint base = o * 32u + lane;
+    \\        float u = decay[j] + bias[h], aexp = precise::exp(a[h]);
+    \\        float logd = -aexp * (u > 20.f ? u : precise::log(1.f + precise::exp(u)));
+    \\        float f = precise::exp(max(limit, logd));
+    \\        float4 s[4], key[3];
+    \\        float delta[3], res[3], kn[3];
+    \\        if (p[6]) prev = t ? ((device float4*)state)[base - H * V * 32u] : float4(0.f);
+    \\        s[0] = prev * f;
+    \\        float4 qr = ((device const float4*)q)[j * 32u + lane];
+    \\        float qn = 0.08838834764831845f / precise::sqrt(simd_sum(dot(qr, qr)) + 1e-6f);
+    \\        for (uint m = 0u; m < R; m++) {
+    \\            uint z = j * R + m;
+    \\            float4 raw = ((device const float4*)k)[z * 32u + lane];
+    \\            kn[m] = 1.f / precise::sqrt(simd_sum(dot(raw, raw)) + 1e-6f);
+    \\            key[m] = raw * kn[m];
+    \\            res[m] = v[z * V + l] - simd_sum(dot(key[m], s[m]));
+    \\            delta[m] = sig(beta[z]) * res[m];
+    \\            s[m + 1u] = s[m] + delta[m] * key[m];
+    \\        }
+    \\        prev = s[R];
+    \\        float outv = simd_sum(dot(prev, qr * qn));
+    \\        if (!p[6]) {
+    \\            ((device float4*)state)[base] = prev;
+    \\            if (!lane) y[o] = outv;
+    \\            continue;
+    \\        }
+    \\        ds += dy[o] * (qr * qn);
+    \\        float4 grad = dy[o] * qn * (prev - qr * qn * 128.f * outv);
+    \\        for (uint i = 0u; i < 4u; i++) add(dq + j * 128u + lane * 4u + i, grad[i]);
+    \\        for (uint m = R; m-- > 0u;) {
+    \\            uint z = j * R + m;
+    \\            float b = sig(beta[z]), dv0 = b * simd_sum(dot(ds, key[m]));
+    \\            if (!lane) {
+    \\                dv[z * V + l] = dv0;
+    \\                add(db + z, dv0 * (1.f - b) * res[m]);
+    \\            }
+    \\            float4 g = delta[m] * ds - dv0 * s[m];
+    \\            g = kn[m] * (g - key[m] * simd_sum(dot(key[m], g)));
+    \\            for (uint i = 0u; i < 4u; i++) add(dk + z * 128u + lane * 4u + i, g[i]);
+    \\            ds -= dv0 * key[m];
+    \\        }
+    \\        float df = simd_sum(dot(ds, s[0]));
+    \\        ds *= f;
+    \\        if (!lane && logd > limit) {
+    \\            float du = -df * aexp * (u > 20.f ? 1.f : sig(u));
+    \\            add(da + h, df * logd); add(dd + j, du); add(di + h, du);
+    \\        }
+    \\    }
+    \\}
+    \\// GDP recurrence general path (dk <= 128).
+    \\kernel void m5g_gdp_step(P, IN(1,q), IN(2,k), IN(3,v), IN(4,beta), IN(5,decay), IN(6,a), IN(7,bias),
+    \\                         OUT(8,state), OUT(9,y), IN(10,dy), OUT(11,dq), OUT(12,dk), OUT(13,dv),
+    \\                         OUT(14,db), OUT(15,dd), OUT(16,da), OUT(17,di), ID) {
+    \\    uint T = p[0], H = p[1], D = p[2], V = p[3], R = p[4], h = id / V, l = id % V;
+    \\    float limit = as_type<float>(p[5]), ds[128] = {}, s[4][128], key[128], delta[3], res[3], kn[3];
+    \\    for (uint step = 0u; step < T; step++) {
+    \\        uint t = p[6] ? (T - 1u - step) : step, j = t * H + h, o = j * V + l;
+    \\        size_t base = size_t(o) * D;
+    \\        float u = decay[j] + bias[h], aexp = precise::exp(a[h]);
+    \\        float logd = -aexp * (u > 20.f ? u : precise::log(1.f + precise::exp(u)));
+    \\        float f = precise::exp(max(limit, logd)), ss = 0.f;
+    \\        for (uint i = 0u; i < D; i++) {
+    \\            s[0][i] = t ? state[base - H * V * D + i] * f : 0.f;
+    \\            ss += q[j * D + i] * q[j * D + i];
+    \\        }
+    \\        float qn = (1.f / precise::sqrt(float(D))) / precise::sqrt(ss + 1e-6f);
+    \\        for (uint m = 0u; m < R; m++) {
+    \\            uint z = j * R + m; float kk = 0.f, dp = 0.f;
+    \\            for (uint i = 0u; i < D; i++) kk += k[z * D + i] * k[z * D + i];
+    \\            kn[m] = 1.f / precise::sqrt(kk + 1e-6f);
+    \\            for (uint i = 0u; i < D; i++) { key[i] = k[z * D + i] * kn[m]; dp += key[i] * s[m][i]; }
+    \\            res[m] = v[z * V + l] - dp;
+    \\            delta[m] = sig(beta[z]) * res[m];
+    \\            for (uint i = 0u; i < D; i++) s[m + 1u][i] = s[m][i] + delta[m] * key[i];
+    \\        }
+    \\        float outv = 0.f;
+    \\        for (uint i = 0u; i < D; i++) {
+    \\            float qi = q[j * D + i] * qn;
+    \\            outv += s[R][i] * qi;
+    \\            if (!p[6]) state[base + i] = s[R][i];
+    \\            else ds[i] += dy[o] * qi;
+    \\        }
+    \\        if (!p[6]) { y[o] = outv; continue; }
+    \\        for (uint i = 0u; i < D; i++) add(dq + j * D + i, dy[o] * qn * (s[R][i] - q[j * D + i] * qn * float(D) * outv));
+    \\        for (uint m = R; m-- > 0u;) {
+    \\            uint z = j * R + m; float ddlt = 0.f, proj = 0.f;
+    \\            for (uint i = 0u; i < D; i++) { key[i] = k[z * D + i] * kn[m]; ddlt += ds[i] * key[i]; }
+    \\            float b = sig(beta[z]), dv0 = b * ddlt;
+    \\            dv[z * V + l] = dv0;
+    \\            add(db + z, dv0 * (1.f - b) * res[m]);
+    \\            for (uint i = 0u; i < D; i++) proj += key[i] * (delta[m] * ds[i] - dv0 * s[m][i]);
+    \\            for (uint i = 0u; i < D; i++) {
+    \\                add(dk + z * D + i, kn[m] * (delta[m] * ds[i] - dv0 * s[m][i] - key[i] * proj));
+    \\                ds[i] -= dv0 * key[i];
+    \\            }
+    \\        }
+    \\        float df = 0.f;
+    \\        for (uint i = 0u; i < D; i++) { df += ds[i] * s[0][i]; ds[i] *= f; }
+    \\        if (logd > limit) {
+    \\            float du = -df * aexp * (u > 20.f ? 1.f : sig(u));
+    \\            add(da + h, df * logd); add(dd + j, du); add(di + h, du);
+    \\        }
+    \\    }
+    \\}
+    \\
+    \\// DSA indexer causal scores.
+    \\kernel void m5g_index(P, IN(1,q), IN(2,k), IN(3,w), OUT(4,scores), ID) {
+    \\    uint j = id % p[0], r = id / p[0], D = p[2];
+    \\    if (j > p[3] + r) { scores[id] = 0.f; return; }
+    \\    float sum = 0.f;
+    \\    for (uint i = r * p[1]; i < (r + 1u) * p[1]; i++) {
+    \\        float dp = 0.f;
+    \\        for (uint l = 0u; l < D; l++) dp += q[i * D + l] * k[j * D + l];
+    \\        sum += bf(w[i], p[5]) * as_type<float>(p[4]) * max(0.f, dp);
+    \\    }
+    \\    scores[id] = sum;
+    \\}
+    \\// Interleaved RoPE on trailing 2*rd channels.
+    \\kernel void m5g_rope(P, IN(1,x), OUT(2,y), IN(3,c), IN(4,s), ID) {
+    \\    uint i = id * p[0], start = i + p[0] - 2u * p[2];
+    \\    for (; i < start; i++) y[i] = x[i];
+    \\    for (uint j = 0u; j < p[2]; j++, i += 2u) {
+    \\        uint k = (id / p[1]) * p[2] + j;
+    \\        float sn = p[3] ? -s[k] : s[k];
+    \\        float a = x[i], b = x[i + 1u];
+    \\        y[i] = a * c[k] - b * sn;
+    \\        y[i + 1u] = a * sn + b * c[k];
+    \\    }
+    \\}
+    \\// Sparse MQA attention fwd/bwd.
+    \\kernel void m5g_attend(P, IN(1,q), IN(2,k), IN(3,v), device const uint* u_idx [[buffer(4)]],
+    \\                       OUT(5,y), IN(6,dy), OUT(7,dq), OUT(8,dk), OUT(9,dv), ID) {
+    \\    uint t = id / p[0], D = p[1], n = p[2], o = id * D;
+    \\    float scale = as_type<float>(p[3]), peak = -INFINITY, sum = 0.f, mean = 0.f;
+    \\    if (!p[4]) { for (uint l = 0u; l < D; l++) y[o + l] = 0.f; }
+    \\    else { for (uint l = 0u; l < D; l++) dq[o + l] = 0.f; }
+    \\    for (uint j = 0u; j < min(n, t + 1u); j++) {
+    \\        uint b = u_idx[t * n + j] * D;
+    \\        float z = 0.f, dp = 0.f;
+    \\        for (uint l = 0u; l < D; l++) {
+    \\            z += q[o + l] * k[b + l];
+    \\            if (p[4]) dp += dy[o + l] * v[b + l];
+    \\        }
+    \\        z *= scale;
+    \\        float m = max(peak, z), old = sum > 0.f ? precise::exp(peak - m) : 0.f, w = precise::exp(z - m);
+    \\        sum = sum * old + w;
+    \\        if (p[4]) mean = mean * old + w * dp;
+    \\        else for (uint l = 0u; l < D; l++) y[o + l] = y[o + l] * old + w * v[b + l];
+    \\        peak = m;
+    \\    }
+    \\    if (!p[4]) {
+    \\        for (uint l = 0u; l < D; l++) y[o + l] = bf(y[o + l] / sum, p[5]);
+    \\        return;
+    \\    }
+    \\    for (uint j = 0u; j < min(n, t + 1u); j++) {
+    \\        uint b = u_idx[t * n + j] * D;
+    \\        float z = 0.f, dp = 0.f;
+    \\        for (uint l = 0u; l < D; l++) { z += q[o + l] * k[b + l]; dp += dy[o + l] * v[b + l]; }
+    \\        float w = precise::exp(z * scale - peak) / sum, g = w * (dp - mean / sum) * scale;
+    \\        for (uint l = 0u; l < D; l++) {
+    \\            dq[o + l] += g * k[b + l];
+    \\            add(dk + b + l, g * q[o + l]);
+    \\            add(dv + b + l, w * dy[o + l]);
+    \\        }
+    \\    }
+    \\}
+;
+
+// --- Elementwise, Utility & Exact Unscale Ops (CB-coalesced) ---
+
+pub fn zeroGpu(stream: *CmdStream, dst: GpuBuf, count: usize) !void {
+    if (count == 0) return;
+    if (dst.len_bytes < count * @sizeOf(f32)) return error.InvalidShape;
+    try stream.encode1D("m5g_zero", count, .{count}, &.{dst});
+}
+
+pub fn copyGpu(stream: *CmdStream, src: GpuBuf, dst: GpuBuf, count: usize) !void {
+    if (count == 0) return;
+    if (src.len_bytes < count * @sizeOf(f32) or dst.len_bytes < count * @sizeOf(f32)) return error.InvalidShape;
+    try stream.encode1D("m5g_copy", count, .{count}, &.{ src, dst });
+}
+
+pub fn axpyGpu(stream: *CmdStream, y: GpuBuf, x: GpuBuf, alpha: f32, count: usize) !void {
+    if (count == 0) return;
+    if (y.len_bytes < count * @sizeOf(f32) or x.len_bytes < count * @sizeOf(f32)) return error.InvalidShape;
+    try stream.encode1D("m5g_axpy", count, .{ count, bits(alpha) }, &.{ y, x });
+}
+
+pub fn scaleAddGpu(stream: *CmdStream, dst: GpuBuf, a: GpuBuf, alpha: f32, b: GpuBuf, beta: f32, count: usize) !void {
+    if (count == 0) return;
+    if (dst.len_bytes < count * @sizeOf(f32) or a.len_bytes < count * @sizeOf(f32) or b.len_bytes < count * @sizeOf(f32)) return error.InvalidShape;
+    try stream.encode1D("m5g_scale_add", count, .{ count, bits(alpha), bits(beta) }, &.{ dst, a, b });
+}
+
+pub fn roundBf16Gpu(stream: *CmdStream, x: GpuBuf, count: usize) !void {
+    if (count == 0) return;
+    if (x.len_bytes < count * @sizeOf(f32)) return error.InvalidShape;
+    try stream.encode1D("m5g_round_bf16", count, .{count}, &.{x});
+}
+
+/// Exact 53-bit IEEE-754 RNE `f32(@as(f64, src[i]) / divisor)` on GPU.
+pub fn unscaleF32Gpu(stream: *CmdStream, dst: GpuBuf, src: GpuBuf, divisor: f64, count: usize, add_dst: bool) !void {
+    if (count == 0) return;
+    if (dst.len_bytes < count * @sizeOf(f32) or src.len_bytes < count * @sizeOf(f32)) return error.InvalidShape;
+    const d_bits: u64 = @bitCast(divisor);
+    const d_lo: u32 = @truncate(d_bits);
+    const d_hi: u32 = @truncate(d_bits >> 32);
+    try stream.encode1D("m5g_unscale_f32", count, .{ count, d_lo, d_hi, @intFromBool(add_dst) }, &.{ dst, src });
+}
+
+// --- RMSNorm Ops (CB-coalesced) ---
+
+pub fn rmsnormFwdGpu(
+    stream: *CmdStream,
+    x: GpuBuf,
+    weight: GpuBuf,
+    y: GpuBuf,
+    inv_rms: GpuBuf,
+    num_rows: usize,
+    dim: usize,
+    eps: f32,
+    round_bf16: bool,
+) !void {
+    if (num_rows == 0 or dim == 0 or !(eps > 0)) return error.InvalidShape;
+    if (x.len_bytes < num_rows * dim * 4 or weight.len_bytes < dim * 4 or y.len_bytes < num_rows * dim * 4 or inv_rms.len_bytes < num_rows * 4) return error.InvalidShape;
+    try stream.encodeSimdRows("m5g_rms_fwd", num_rows, .{ dim, bits(eps), @intFromBool(round_bf16) }, &.{ x, weight, y, inv_rms });
+}
+
+pub fn rmsnormBwdGpu(
+    stream: *CmdStream,
+    x: GpuBuf,
+    weight: GpuBuf,
+    inv_rms: GpuBuf,
+    dy: GpuBuf,
+    dx: GpuBuf,
+    d_weight: GpuBuf,
+    num_rows: usize,
+    dim: usize,
+    add_dx: bool,
+    add_dw: bool,
+) !void {
+    if (num_rows == 0 or dim == 0) return error.InvalidShape;
+    if (x.len_bytes < num_rows * dim * 4 or weight.len_bytes < dim * 4 or inv_rms.len_bytes < num_rows * 4 or
+        dy.len_bytes < num_rows * dim * 4 or dx.len_bytes < num_rows * dim * 4 or d_weight.len_bytes < dim * 4) return error.InvalidShape;
+    try stream.encodeSimdRows("m5g_rms_dx", num_rows, .{ dim, @intFromBool(add_dx) }, &.{ x, weight, inv_rms, dy, dx });
+    try stream.encode1D("m5g_rms_dw", dim, .{ dim, num_rows, @intFromBool(add_dw) }, &.{ x, inv_rms, dy, d_weight });
+}
+
+// --- Wide Residual Read/Write Ops (CB-coalesced) ---
+
+pub fn wideResReadGpu(
+    stream: *CmdStream,
+    x: GpuBuf,
+    logits: GpuBuf,
+    weight: GpuBuf,
+    y: GpuBuf,
+    t: usize,
+    s: usize,
+    dim: usize,
+    eps: f32,
+    round_bf16: bool,
+) !void {
+    if (t == 0 or s == 0 or dim == 0 or !(eps > 0)) return error.InvalidShape;
+    if (x.len_bytes < t * s * dim * 4 or logits.len_bytes < s * 4 or weight.len_bytes < dim * 4 or y.len_bytes < t * dim * 4) return error.InvalidShape;
+    const mix = try stream.allocScratch(f32, t * dim);
+    try stream.encodeSimdRows("m5g_wide_read_fwd", t, .{ dim, s, bits(eps), @intFromBool(round_bf16) }, &.{ x, logits, weight, mix, y });
+}
+
+pub fn wideResReadBwdGpu(
+    stream: *CmdStream,
+    x: GpuBuf,
+    logits: GpuBuf,
+    weight: GpuBuf,
+    dy: GpuBuf,
+    dx: GpuBuf,
+    d_logits: GpuBuf,
+    d_weight: GpuBuf,
+    t: usize,
+    s: usize,
+    dim: usize,
+    eps: f32,
+    round_bf16: bool,
+    add_dx: bool,
+    add_grads: bool,
+) !void {
+    if (t == 0 or s == 0 or dim == 0 or !(eps > 0)) return error.InvalidShape;
+    if (x.len_bytes < t * s * dim * 4 or logits.len_bytes < s * 4 or weight.len_bytes < dim * 4 or
+        dy.len_bytes < t * dim * 4 or dx.len_bytes < t * s * dim * 4 or d_logits.len_bytes < s * 4 or d_weight.len_bytes < dim * 4) return error.InvalidShape;
+    if (!add_grads) {
+        try zeroGpu(stream, d_logits, s);
+        try zeroGpu(stream, d_weight, dim);
+    }
+    const mix = try stream.allocScratch(f32, t * dim);
+    try stream.encodeSimdRows("m5g_wide_read_bwd", t, .{ dim, s, bits(eps), @intFromBool(round_bf16), @intFromBool(add_dx) }, &.{ x, logits, weight, mix, dy, dx, d_logits, d_weight });
+}
+
+pub fn wideResWriteGpu(
+    stream: *CmdStream,
+    x: GpuBuf,
+    y: GpuBuf,
+    write_logits: GpuBuf,
+    retention: GpuBuf,
+    z: GpuBuf,
+    t: usize,
+    s: usize,
+    dim: usize,
+    max_forget: f32,
+) !void {
+    if (t == 0 or s == 0 or dim == 0) return error.InvalidShape;
+    if (x.len_bytes < t * s * dim * 4 or y.len_bytes < t * dim * 4 or write_logits.len_bytes < s * 4 or
+        retention.len_bytes < s * 4 or z.len_bytes < t * s * dim * 4) return error.InvalidShape;
+    const total = t * dim;
+    try stream.encode1D("m5g_wide_write_fwd", total, .{ dim, s, bits(max_forget), total }, &.{ x, y, write_logits, retention, z });
+}
+
+pub fn wideResWriteBwdGpu(
+    stream: *CmdStream,
+    x: GpuBuf,
+    y: GpuBuf,
+    write_logits: GpuBuf,
+    retention: GpuBuf,
+    dz: GpuBuf,
+    dx: GpuBuf,
+    dy: GpuBuf,
+    d_write: GpuBuf,
+    d_retention: GpuBuf,
+    t: usize,
+    s: usize,
+    dim: usize,
+    max_forget: f32,
+    add_dx: bool,
+    add_dy: bool,
+    add_grads: bool,
+) !void {
+    if (t == 0 or s == 0 or dim == 0) return error.InvalidShape;
+    if (x.len_bytes < t * s * dim * 4 or y.len_bytes < t * dim * 4 or write_logits.len_bytes < s * 4 or
+        retention.len_bytes < s * 4 or dz.len_bytes < t * s * dim * 4 or dx.len_bytes < t * s * dim * 4 or
+        dy.len_bytes < t * dim * 4 or d_write.len_bytes < s * 4 or d_retention.len_bytes < s * 4) return error.InvalidShape;
+    if (!add_grads) {
+        try zeroGpu(stream, d_write, s);
+        try zeroGpu(stream, d_retention, s);
+    }
+    const total = t * dim;
+    const padded = std.mem.alignForward(usize, total, 32);
+    try stream.encode1D("m5g_wide_write_bwd", padded, .{ dim, s, bits(max_forget), total, @intFromBool(add_dx), @intFromBool(add_dy) }, &.{ x, y, write_logits, retention, dz, dx, dy, d_write, d_retention });
+}
+
+// --- Activation Ops (CB-coalesced) ---
+
+pub fn cappedSqReluFwdGpu(stream: *CmdStream, x: GpuBuf, y: GpuBuf, count: usize, mode: Ops.Cap) !void {
+    if (count == 0) return;
+    if (x.len_bytes < count * 4 or y.len_bytes < count * 4) return error.InvalidShape;
+    try stream.encode1D("m5g_activation", count, .{ count, @intFromEnum(mode), 0, 0 }, &.{ x, y, x });
+}
+
+pub fn cappedSqReluBwdGpu(stream: *CmdStream, x: GpuBuf, dy: GpuBuf, dx: GpuBuf, count: usize, mode: Ops.Cap, add_dx: bool) !void {
+    if (count == 0) return;
+    if (x.len_bytes < count * 4 or dy.len_bytes < count * 4 or dx.len_bytes < count * 4) return error.InvalidShape;
+    try stream.encode1D("m5g_activation", count, .{ count, @intFromEnum(mode), 1, @intFromBool(add_dx) }, &.{ x, dx, dy });
+}
+
+// --- In-Register SIMD WHT-128 + Scale Ops (CB-coalesced) ---
+
+pub fn hadamard128MulFwdGpu(
+    stream: *CmdStream,
+    x: GpuBuf,
+    scale: ?GpuBuf,
+    y: GpuBuf,
+    raw_out: ?GpuBuf,
+    num_rows: usize,
+    dim: usize,
+    scale_is_f16: bool,
+    scale_before: bool,
+    round_bf16: bool,
+) !void {
+    if (num_rows == 0 or dim == 0 or dim % 128 != 0) return error.InvalidShape;
+    if (x.len_bytes < num_rows * dim * 4 or y.len_bytes < num_rows * dim * 4) return error.InvalidShape;
+    const mode: u32 = if (scale == null) 0 else if (scale_is_f16) 1 else 2;
+    const threads = num_rows * (dim / 4);
+    try stream.encode1D(
+        "m5g_hadamard128",
+        threads,
+        .{ dim, @intFromBool(scale_before), mode, @intFromBool(round_bf16), @intFromBool(raw_out != null), 0 },
+        &.{ x, y, scale orelse x, raw_out orelse y },
+    );
+}
+
+pub fn hadamard128MulBwdGpu(
+    stream: *CmdStream,
+    x: GpuBuf,
+    scale: ?GpuBuf,
+    dy: GpuBuf,
+    dx: GpuBuf,
+    d_scale: ?GpuBuf,
+    num_rows: usize,
+    dim: usize,
+    scale_is_f16: bool,
+    scale_before: bool,
+    add_dx: bool,
+    add_dscale: bool,
+) !void {
+    if (num_rows == 0 or dim == 0 or dim % 128 != 0) return error.InvalidShape;
+    if (x.len_bytes < num_rows * dim * 4 or dy.len_bytes < num_rows * dim * 4 or dx.len_bytes < num_rows * dim * 4) return error.InvalidShape;
+    const mode: u32 = if (scale == null) 0 else if (scale_is_f16) 1 else 2;
+    const threads = num_rows * (dim / 4);
+    if (scale_before) {
+        // Forward: y = H(x * s). Backward: raw = H(dy), dx (+)= raw * s, ds (+)= sum_r x * raw.
+        const raw = if (d_scale != null) try stream.allocScratch(f32, num_rows * dim) else dx;
+        try stream.encode1D(
+            "m5g_hadamard128",
+            threads,
+            .{ dim, 0, mode, 0, @intFromBool(d_scale != null), @intFromBool(add_dx) },
+            &.{ dy, dx, scale orelse dy, raw },
+        );
+        if (d_scale) |ds| {
+            if (ds.len_bytes < dim * 4) return error.InvalidShape;
+            try stream.encode1D("m5g_reduce_col", dim, .{ dim, num_rows, @intFromBool(add_dscale) }, &.{ x, raw, ds });
+        }
+    } else {
+        // Forward: y = H(x) * s. Backward: dx (+)= H(dy * s), ds (+)= sum_r dy * H(x).
+        try stream.encode1D(
+            "m5g_hadamard128",
+            threads,
+            .{ dim, 1, mode, 0, 0, @intFromBool(add_dx) },
+            &.{ dy, dx, scale orelse dy, dx },
+        );
+        if (d_scale) |ds| {
+            if (ds.len_bytes < dim * 4) return error.InvalidShape;
+            const raw = try stream.allocScratch(f32, num_rows * dim);
+            // Compute raw = H(x) using identity signs (mode=3).
+            try stream.encode1D(
+                "m5g_hadamard128",
+                threads,
+                .{ dim, 0, 3, 0, 0, 0 },
+                &.{ x, raw, x, raw },
+            );
+            try stream.encode1D("m5g_reduce_col", dim, .{ dim, num_rows, @intFromBool(add_dscale) }, &.{ dy, raw, ds });
+        }
+    }
+}
+
+/// Variant of `hadamard128MulBwdGpu` for `scale_before == false` when caller already saved `raw = H(x)`.
+pub fn hadamard128MulBwdWithRawGpu(
+    stream: *CmdStream,
+    raw_hx: GpuBuf,
+    scale: ?GpuBuf,
+    dy: GpuBuf,
+    dx: GpuBuf,
+    d_scale: ?GpuBuf,
+    num_rows: usize,
+    dim: usize,
+    scale_is_f16: bool,
+    add_dx: bool,
+    add_dscale: bool,
+) !void {
+    if (num_rows == 0 or dim == 0 or dim % 128 != 0) return error.InvalidShape;
+    const mode: u32 = if (scale == null) 0 else if (scale_is_f16) 1 else 2;
+    const threads = num_rows * (dim / 4);
+    try stream.encode1D(
+        "m5g_hadamard128",
+        threads,
+        .{ dim, 1, mode, 0, 0, @intFromBool(add_dx) },
+        &.{ dy, dx, scale orelse dy, dx },
+    );
+    if (d_scale) |ds| {
+        if (ds.len_bytes < dim * 4) return error.InvalidShape;
+        try stream.encode1D("m5g_reduce_col", dim, .{ dim, num_rows, @intFromBool(add_dscale) }, &.{ dy, raw_hx, ds });
+    }
+}
+
+// --- Router Top-K & Weighted Mix Ops (CB-coalesced) ---
+
+pub fn routerTopkFwdGpu(
+    stream: *CmdStream,
+    logits: GpuBuf,
+    bias: GpuBuf,
+    topk_ids: GpuBuf,
+    topk_weights: GpuBuf,
+    t: usize,
+    num_experts: usize,
+    k: usize,
+    routed_scale: f32,
+    bias_in_score_space: bool,
+) !void {
+    if (t == 0 or num_experts == 0 or k == 0 or k > 16 or k > num_experts) return error.InvalidShape;
+    if (logits.len_bytes < t * num_experts * 4 or bias.len_bytes < num_experts * 4 or
+        topk_ids.len_bytes < t * k * 4 or topk_weights.len_bytes < t * k * 4) return error.InvalidShape;
+    try stream.encode1D(
+        "m5g_router_topk",
+        t,
+        .{ t, num_experts, k, bits(routed_scale), @intFromBool(bias_in_score_space) },
+        &.{ logits, bias, topk_ids, topk_weights },
+    );
+}
+
+pub fn routerMixFwdGpu(
+    stream: *CmdStream,
+    expert_out: GpuBuf,
+    topk_weights: GpuBuf,
+    y: GpuBuf,
+    t: usize,
+    k: usize,
+    dim: usize,
+    round_bf16: bool,
+) !void {
+    if (t == 0 or k == 0 or dim == 0) return error.InvalidShape;
+    if (expert_out.len_bytes < t * k * dim * 4 or topk_weights.len_bytes < t * k * 4 or y.len_bytes < t * dim * 4) return error.InvalidShape;
+    const total = t * dim;
+    try stream.encode1D("m5g_router_mix_fwd", total, .{ dim, k, total, @intFromBool(round_bf16) }, &.{ expert_out, topk_weights, y });
+}
+
+pub fn routerMixBwdGpu(
+    stream: *CmdStream,
+    dy: GpuBuf,
+    expert_out: GpuBuf,
+    logits: GpuBuf,
+    topk_ids: GpuBuf,
+    topk_weights: GpuBuf,
+    d_expert_out: GpuBuf,
+    d_logits: GpuBuf,
+    t: usize,
+    num_experts: usize,
+    k: usize,
+    dim: usize,
+    routed_scale: f32,
+    add_dlogits: bool,
+) !void {
+    if (t == 0 or num_experts == 0 or k == 0 or k > 16 or dim == 0) return error.InvalidShape;
+    if (dy.len_bytes < t * dim * 4 or expert_out.len_bytes < t * k * dim * 4 or logits.len_bytes < t * num_experts * 4 or
+        topk_ids.len_bytes < t * k * 4 or topk_weights.len_bytes < t * k * 4 or
+        d_expert_out.len_bytes < t * k * dim * 4 or d_logits.len_bytes < t * num_experts * 4) return error.InvalidShape;
+    const exp_total = t * k * dim;
+    try stream.encode1D("m5g_router_mix_bwd_exp", exp_total, .{ dim, k, exp_total }, &.{ dy, topk_weights, d_expert_out });
+    try stream.encodeSimdRows(
+        "m5g_router_mix_bwd_logits",
+        t,
+        .{ dim, k, num_experts, bits(routed_scale), @intFromBool(add_dlogits) },
+        &.{ dy, expert_out, logits, topk_ids, topk_weights, d_logits },
+    );
+}
+
+// --- GPU-Resident Mixer & Loss Ops (Coalesced, No Per-Op Sync) ---
+
+pub fn gdpConvFwdGpu(stream: *CmdStream, x: GpuBuf, w: GpuBuf, y: GpuBuf, t: usize, c: usize) !void {
+    if (t == 0 or c == 0) return error.InvalidShape;
+    if (x.len_bytes < t * c * 4 or w.len_bytes < c * 4 * 4 or y.len_bytes < t * c * 4) return error.InvalidShape;
+    try stream.encode1D("m5g_gdp_conv", c, .{ c, t, 0 }, &.{ x, w, y, x, y, w });
+}
+
+pub fn gdpConvBwdGpu(stream: *CmdStream, x: GpuBuf, w: GpuBuf, dy: GpuBuf, dx: GpuBuf, dw: GpuBuf, t: usize, c: usize) !void {
+    if (t == 0 or c == 0) return error.InvalidShape;
+    if (x.len_bytes < t * c * 4 or w.len_bytes < c * 4 * 4 or dy.len_bytes < t * c * 4 or
+        dx.len_bytes < t * c * 4 or dw.len_bytes < c * 4 * 4) return error.InvalidShape;
+    try zeroGpu(stream, dx, t * c);
+    try zeroGpu(stream, dw, c * 4);
+    try stream.encode1D("m5g_gdp_conv", c, .{ c, t, 1 }, &.{ x, w, dx, dy, dx, dw });
+}
+
+pub fn gdpNormGateFwdGpu(
+    stream: *CmdStream,
+    x: GpuBuf,
+    gate: GpuBuf,
+    weight: GpuBuf,
+    y: GpuBuf,
+    num_rows: usize,
+    heads: usize,
+    dim: usize,
+    eps: f32,
+    norm_before_gate: bool,
+    round_bf16: bool,
+) !void {
+    if (num_rows == 0 or heads == 0 or dim == 0 or num_rows % heads != 0 or !(eps > 0)) return error.InvalidShape;
+    try stream.encode1D(
+        "m5g_gdp_gate",
+        num_rows,
+        .{ dim, heads, bits(eps), @intFromBool(norm_before_gate), 0, @intFromBool(round_bf16) },
+        &.{ x, gate, weight, y, x, y, y, weight },
+    );
+}
+
+pub fn gdpNormGateBwdGpu(
+    stream: *CmdStream,
+    x: GpuBuf,
+    gate: GpuBuf,
+    weight: GpuBuf,
+    dy: GpuBuf,
+    dx: GpuBuf,
+    d_gate: GpuBuf,
+    d_weight: GpuBuf,
+    num_rows: usize,
+    heads: usize,
+    dim: usize,
+    eps: f32,
+    norm_before_gate: bool,
+    add_dw: bool,
+) !void {
+    if (num_rows == 0 or heads == 0 or dim == 0 or num_rows % heads != 0 or !(eps > 0)) return error.InvalidShape;
+    if (!add_dw) try zeroGpu(stream, d_weight, heads * dim);
+    try stream.encode1D(
+        "m5g_gdp_gate",
+        num_rows,
+        .{ dim, heads, bits(eps), @intFromBool(norm_before_gate), 1, 0 },
+        &.{ x, gate, weight, dx, dy, dx, d_gate, d_weight },
+    );
+}
+
+pub const GdpGpu = struct {
+    q: GpuBuf,
+    k: GpuBuf,
+    v: GpuBuf,
+    beta: GpuBuf,
+    decay: GpuBuf,
+    a_log: GpuBuf,
+    dt_bias: GpuBuf,
+    t: usize,
+    h: usize,
+    dk: usize = 64,
+    dv: usize = 64,
+    rank: usize = 2,
+    lower_bound: f32 = -inf,
+};
+
+pub const GdpGradGpu = struct {
+    q: GpuBuf,
+    k: GpuBuf,
+    v: GpuBuf,
+    beta: GpuBuf,
+    decay: GpuBuf,
+    a_log: GpuBuf,
+    dt_bias: GpuBuf,
+};
+
+pub fn gdpRecurrenceFwdGpu(stream: *CmdStream, g: GdpGpu, y: GpuBuf, tape: GpuBuf) !void {
+    if (g.t == 0 or g.h == 0 or g.dk == 0 or g.dk > 128 or g.dv == 0 or g.rank == 0 or g.rank > 3) return error.InvalidShape;
+    const params = .{ g.t, g.h, g.dk, g.dv, g.rank, bits(g.lower_bound), 0 };
+    const bufs = [_]GpuBuf{ g.q, g.k, g.v, g.beta, g.decay, g.a_log, g.dt_bias, tape, y, y, y, y, y, y, y, y, y };
+    if (g.dk == 128) {
+        try stream.encodeSimdRows("m5g_gdp_simd", g.h * g.dv, params, &bufs);
+    } else {
+        try stream.encode1D("m5g_gdp_step", g.h * g.dv, params, &bufs);
+    }
+}
+
+pub fn gdpRecurrenceBwdGpu(stream: *CmdStream, g: GdpGpu, tape: GpuBuf, dy: GpuBuf, grad: GdpGradGpu) !void {
+    if (g.t == 0 or g.h == 0 or g.dk == 0 or g.dk > 128 or g.dv == 0 or g.rank == 0 or g.rank > 3) return error.InvalidShape;
+    try zeroGpu(stream, grad.q, g.t * g.h * g.dk);
+    try zeroGpu(stream, grad.k, g.t * g.h * g.rank * g.dk);
+    try zeroGpu(stream, grad.v, g.t * g.h * g.rank * g.dv);
+    try zeroGpu(stream, grad.beta, g.t * g.h * g.rank);
+    try zeroGpu(stream, grad.decay, g.t * g.h);
+    try zeroGpu(stream, grad.a_log, g.h);
+    try zeroGpu(stream, grad.dt_bias, g.h);
+    const params = .{ g.t, g.h, g.dk, g.dv, g.rank, bits(g.lower_bound), 1 };
+    const bufs = [_]GpuBuf{ g.q, g.k, g.v, g.beta, g.decay, g.a_log, g.dt_bias, tape, dy, dy, grad.q, grad.k, grad.v, grad.beta, grad.decay, grad.a_log, grad.dt_bias };
+    if (g.dk == 128) {
+        try stream.encodeSimdRows("m5g_gdp_simd", g.h * g.dv, params, &bufs);
+    } else {
+        try stream.encode1D("m5g_gdp_step", g.h * g.dv, params, &bufs);
+    }
+}
+
+pub fn dsaIndexerScoresGpu(
+    stream: *CmdStream,
+    q: GpuBuf,
+    k: GpuBuf,
+    weights: GpuBuf,
+    scores_out: GpuBuf,
+    t: usize,
+    h: usize,
+    dim: usize,
+    start: usize,
+    count: usize,
+    scale: f32,
+    fp8: bool,
+) !void {
+    if (t == 0 or h == 0 or dim == 0 or count == 0) return error.InvalidShape;
+    try stream.encode1D("m5g_index", count * t, .{ t, h, dim, start, bits(scale), @intFromBool(fp8) }, &.{ q, k, weights, scores_out });
+}
+
+pub const MqaGpu = struct {
+    q: GpuBuf,
+    k: GpuBuf,
+    v: GpuBuf,
+    indices: GpuBuf,
+    cos: ?GpuBuf = null,
+    sin: ?GpuBuf = null,
+    t: usize,
+    h: usize,
+    dim: usize = 256,
+    top_k: usize = 2048,
+    rope_dim: usize = 0,
+    storage: Storage = .fp32,
+};
+
+pub fn dsaSparseMqaFwdGpu(stream: *CmdStream, a: MqaGpu, y: GpuBuf) !void {
+    if (a.t == 0 or a.h == 0 or a.dim == 0 or a.top_k == 0) return error.InvalidShape;
+    const m = a.t * a.h;
+    const has_rope = a.cos != null and a.sin != null and a.rope_dim > 0;
+    var q_buf = a.q;
+    var k_buf = a.k;
+    if (has_rope) {
+        q_buf = try stream.allocScratch(f32, m * a.dim);
+        k_buf = try stream.allocScratch(f32, a.t * a.dim);
+        try stream.encode1D("m5g_rope", m, .{ a.dim, a.h, a.rope_dim, 0 }, &.{ a.q, q_buf, a.cos.?, a.sin.? });
+        try stream.encode1D("m5g_rope", a.t, .{ a.dim, 1, a.rope_dim, 0 }, &.{ a.k, k_buf, a.cos.?, a.sin.? });
+    }
+    const scale = 1.0 / @sqrt(fl(a.dim));
+    if (!has_rope and a.t * a.h <= (128 << 20) / a.t and a.t <= 4 * a.top_k) {
+        const mask = try stream.allocScratch(u32, a.t * a.t);
+        const scores = try stream.allocScratch(f32, m * a.t);
+        try stream.encodeBatch("m5_mask", a.t, .{ a.t, a.top_k }, &.{ a.indices, mask }, &.{});
+        try encodeMmGpu(stream, q_buf, k_buf, scores, m, a.t, a.dim, false, false);
+        try stream.encodeBatch("m5_probs", m * 32, .{ a.t, a.h, bits(scale), 0 }, &.{ scores, scores, mask }, &.{});
+        try encodeMmGpu(stream, scores, a.v, y, m, a.dim, a.t, true, false);
+        if (a.storage != .fp32) try roundBf16Gpu(stream, y, m * a.dim);
+        return;
+    }
+    try stream.encode1D(
+        "m5g_attend",
+        m,
+        .{ a.h, a.dim, a.top_k, bits(scale), 0, @intFromBool(a.storage != .fp32) },
+        &.{ q_buf, k_buf, a.v, a.indices, y, y, y, y, y },
+    );
+}
+
+pub fn dsaSparseMqaBwdGpu(stream: *CmdStream, a: MqaGpu, dy: GpuBuf, dq: GpuBuf, dk: GpuBuf, dv: GpuBuf) !void {
+    if (a.t == 0 or a.h == 0 or a.dim == 0 or a.top_k == 0) return error.InvalidShape;
+    const m = a.t * a.h;
+    const has_rope = a.cos != null and a.sin != null and a.rope_dim > 0;
+    var q_buf = a.q;
+    var k_buf = a.k;
+    if (has_rope) {
+        q_buf = try stream.allocScratch(f32, m * a.dim);
+        k_buf = try stream.allocScratch(f32, a.t * a.dim);
+        try stream.encode1D("m5g_rope", m, .{ a.dim, a.h, a.rope_dim, 0 }, &.{ a.q, q_buf, a.cos.?, a.sin.? });
+        try stream.encode1D("m5g_rope", a.t, .{ a.dim, 1, a.rope_dim, 0 }, &.{ a.k, k_buf, a.cos.?, a.sin.? });
+    }
+    const scale = 1.0 / @sqrt(fl(a.dim));
+    if (!has_rope and a.t * a.h <= (128 << 20) / a.t and a.t <= 4 * a.top_k) {
+        const mask = try stream.allocScratch(u32, a.t * a.t);
+        const scores = try stream.allocScratch(f32, m * a.t);
+        const dp = try stream.allocScratch(f32, m * a.t);
+        const trans = try stream.allocScratch(f32, m * a.t);
+        try stream.encodeBatch("m5_mask", a.t, .{ a.t, a.top_k }, &.{ a.indices, mask }, &.{});
+        try encodeMmGpu(stream, q_buf, k_buf, scores, m, a.t, a.dim, false, false);
+        try encodeMmGpu(stream, dy, a.v, dp, m, a.t, a.dim, false, false);
+        try stream.encodeBatch("m5_probs", m * 32, .{ a.t, a.h, bits(scale), 1 }, &.{ scores, dp, mask }, &.{});
+        try encodeMmGpu(stream, dp, k_buf, dq, m, a.dim, a.t, true, false);
+        try stream.encodeBatch("m5_transpose", m * a.t, .{ a.t, m }, &.{ dp, trans }, &.{});
+        try encodeMmGpu(stream, trans, q_buf, dk, a.t, a.dim, m, true, false);
+        try stream.encodeBatch("m5_transpose", m * a.t, .{ a.t, m }, &.{ scores, trans }, &.{});
+        try encodeMmGpu(stream, trans, dy, dv, a.t, a.dim, m, true, false);
+        return;
+    }
+    try zeroGpu(stream, dk, a.t * a.dim);
+    try zeroGpu(stream, dv, a.t * a.dim);
+    try stream.encode1D(
+        "m5g_attend",
+        m,
+        .{ a.h, a.dim, a.top_k, bits(scale), 1, @intFromBool(a.storage != .fp32) },
+        &.{ q_buf, k_buf, a.v, a.indices, dy, dy, dq, dk, dv },
+    );
+    if (has_rope) {
+        try stream.encode1D("m5g_rope", m, .{ a.dim, a.h, a.rope_dim, 1 }, &.{ dq, dq, a.cos.?, a.sin.? });
+        try stream.encode1D("m5g_rope", a.t, .{ a.dim, 1, a.rope_dim, 1 }, &.{ dk, dk, a.cos.?, a.sin.? });
+    }
+}
+
+fn encodeMmGpu(stream: *CmdStream, x: GpuBuf, w: GpuBuf, y: GpuBuf, m: usize, n: usize, k: usize, trans: bool, add_y: bool) !void {
+    const params = .{ m, n, k, @intFromBool(trans), @intFromBool(add_y) };
+    if (n % 4 == 0) {
+        try stream.encodeBatch("m5_fma", 0, params, &.{ x, w, y }, &.{ 0, @intCast(m) });
+    } else {
+        try stream.encodeBatch("m5_mm", 0, params, &.{ x, w, y }, &.{});
+    }
+}
+
+pub const Fast6Gpu = struct {
+    words: GpuBuf,
+    scales: GpuBuf,
+    dim: usize,
+    out_dim: usize,
+    pub fn stride(self: Fast6Gpu) usize {
+        return Fast6.wordsForK(self.dim);
+    }
+};
+
+pub fn fast6G1LinearFwdGpu(stream: *CmdStream, w: Fast6Gpu, x: GpuBuf, y: GpuBuf, m: usize, round_bf16: bool) !void {
+    if (m == 0 or w.dim == 0 or w.dim % 128 != 0 or w.out_dim == 0) return error.InvalidShape;
+    const tables = try stream.ensureFast6Tables();
+    const weights = try stream.allocScratch(f32, w.out_dim * w.dim);
+    const rot = try stream.allocScratch(f32, m * w.dim);
+    const tmp = try stream.allocScratch(f32, m * w.out_dim);
+    try stream.encodeBatch("m5_unpack", w.out_dim * w.dim, .{ w.dim, w.stride(), w.out_dim, 0 }, &.{ w.words, weights, tables.table, tables.masks, w.words, w.scales }, &.{});
+    try hadamard128MulFwdGpu(stream, x, null, rot, null, m, w.dim, false, true, false);
+    try encodeMmGpu(stream, rot, weights, tmp, m, w.out_dim, w.dim, false, false);
+    try stream.encodeBatch("m5_mul", m * w.out_dim, .{w.out_dim}, &.{ tmp, w.scales, y }, &.{});
+    if (round_bf16) try roundBf16Gpu(stream, y, m * w.out_dim);
+}
+
+pub fn fast6G1LinearBwdGpu(stream: *CmdStream, w: Fast6Gpu, x: GpuBuf, dy: GpuBuf, dx: GpuBuf, d_scales: ?GpuBuf, m: usize, add_dx: bool) !void {
+    if (m == 0 or w.dim == 0 or w.dim % 128 != 0 or w.out_dim == 0) return error.InvalidShape;
+    const tables = try stream.ensureFast6Tables();
+    const weights = try stream.allocScratch(f32, w.out_dim * w.dim);
+    const rot = try stream.allocScratch(f32, m * w.dim);
+    const tmp = try stream.allocScratch(f32, m * w.out_dim);
+    try stream.encodeBatch("m5_unpack", w.out_dim * w.dim, .{ w.dim, w.stride(), w.out_dim, 0 }, &.{ w.words, weights, tables.table, tables.masks, w.words, w.scales }, &.{});
+    if (d_scales) |ds| {
+        try hadamard128MulFwdGpu(stream, x, null, rot, null, m, w.dim, false, true, false);
+        try encodeMmGpu(stream, rot, weights, tmp, m, w.out_dim, w.dim, false, false);
+        try stream.encodeBatch("m5_reduce", w.out_dim, .{w.out_dim}, &.{ tmp, dy, ds }, &.{ 0, @intCast(m) });
+    }
+    try stream.encodeBatch("m5_mul", m * w.out_dim, .{w.out_dim}, &.{ dy, w.scales, tmp }, &.{});
+    try encodeMmGpu(stream, tmp, weights, rot, m, w.dim, w.out_dim, true, false);
+    try stream.encode1D("m5g_hadamard128", m * (w.dim / 4), .{ w.dim, 0, 0, 0, 0, @intFromBool(add_dx) }, &.{ rot, dx, rot, dx });
+}
+
+/// Coalesced two-pass chunked KL head loss (`vocab=131072` Nano & `vocab=262144` Flash)
+/// appended directly to the open `CmdStream` with zero per-op sync.
+/// Writes per-token KL into `losses_out` (`[m]` f32) and optional gradient into `dx` (`[m, dim]` f32).
+pub fn fast6G1ChunkedKlGpu(
+    stream: *CmdStream,
+    w: Fast6Gpu,
+    student: GpuBuf,
+    teacher: GpuBuf,
+    m: usize,
+    head_chunk: usize,
+    dx: ?GpuBuf,
+    losses_out: GpuBuf,
+) !void {
+    if (m == 0 or w.dim == 0 or w.dim % 128 != 0 or w.out_dim == 0 or head_chunk == 0) return error.InvalidShape;
+    if (student.len_bytes < m * w.dim * 4 or teacher.len_bytes < m * w.dim * 4 or losses_out.len_bytes < m * 4) return error.InvalidShape;
+    if (dx) |g| if (g.len_bytes < m * w.dim * 4) return error.InvalidShape;
+    const cap = @min(w.out_dim, head_chunk);
+    const tables = try stream.ensureFast6Tables();
+    const weights = try stream.allocScratch(f32, cap * w.dim);
+    const xs = try stream.allocScratch(f32, m * w.dim);
+    const xt = try stream.allocScratch(f32, m * w.dim);
+    const logits = try stream.allocScratch(f32, m * cap);
+    const ref = try stream.allocScratch(f32, m * cap);
+    const stats = try stream.allocScratch(f32, m * 4);
+    try hadamard128MulFwdGpu(stream, student, null, xs, null, m, w.dim, false, true, false);
+    try hadamard128MulFwdGpu(stream, teacher, null, xt, null, m, w.dim, false, true, false);
+    const word_stride = w.stride();
+    for (0..2) |phase| {
+        var start: usize = 0;
+        while (start < w.out_dim) : (start += cap) {
+            const n = @min(cap, w.out_dim - start);
+            const w_slice = w.words.sliceBytes(start * word_stride * 4, n * word_stride * 4);
+            const sc_slice = w.scales.slice(f32, start, n);
+            try stream.encodeBatch("m5_unpack", n * w.dim, .{ w.dim, word_stride, n, 0 }, &.{ w_slice, weights, tables.table, tables.masks, w_slice, w.scales }, &.{});
+            try encodeMmGpu(stream, xs, weights, logits, m, n, w.dim, false, false);
+            try encodeMmGpu(stream, xt, weights, ref, m, n, w.dim, false, false);
+            try stream.encodeBatch("m5_partition", m * 32, .{ n, phase, start }, &.{ logits, ref, sc_slice, stats, losses_out }, &.{});
+            if (phase == 1) if (dx) |g| {
+                try encodeMmGpu(stream, logits, weights, g, m, w.dim, n, true, start != 0);
+            };
+        }
+    }
+    if (dx) |g| {
+        try hadamard128MulFwdGpu(stream, g, null, g, null, m, w.dim, false, false, false);
+    }
+}
+
+/// Sums per-token f32 KL losses on host after `stream.sync()`.
+pub fn sumLossesF64(losses: GpuBuf, m: usize) f64 {
+    var sum: f64 = 0;
+    for (losses.hostSlice(f32)[0..m]) |v| sum += v;
+    return sum;
+}
+
 const cpu = Ops{ .force_cpu = true, .allocator = std.testing.allocator };
 
 // Relative L2 per tensor. Use the representable perturbation span for F16 signs.
@@ -2235,4 +3859,599 @@ test "tune_gpu: M5 ragged PAIR1 spans cross a strip in one submission" {
     try routedGpu(gpu, &jobs, &x, &y, &.{}, &.{});
     for (ref, y) |a, b| try std.testing.expectApproxEqAbs(a, b, 1e-5);
     if (ctx.queue.m4) |q| try std.testing.expectEqual(1, q.ev_val);
+}
+
+fn monoNs() u64 {
+    var ts: std.c.timespec = undefined;
+    _ = std.c.clock_gettime(.MONOTONIC, &ts);
+    return @as(u64, @intCast(ts.sec)) * 1_000_000_000 + @as(u64, @intCast(ts.nsec));
+}
+
+fn relErr(expected: []const f32, actual: []const f32) f64 {
+    var err_sq: f64 = 0;
+    var norm_sq: f64 = 0;
+    for (expected, actual) |e, a| {
+        const d = @as(f64, e) - @as(f64, a);
+        err_sq += d * d;
+        norm_sq += @as(f64, e) * @as(f64, e);
+    }
+    if (norm_sq == 0) return @sqrt(err_sq);
+    return @sqrt(err_sq / norm_sq);
+}
+
+test "tune_gpu: tune_m5_ops exact 53-bit IEEE-754 RNE unscaleF32Gpu" {
+    try mc.requireGpu();
+    var ctx = try mc.Ctx.init(std.testing.allocator);
+    defer ctx.deinit();
+    var arena = GpuArena.init(&ctx, 1 << 20);
+    defer arena.deinit();
+    var stream = CmdStream.init(&ctx, 1 << 20);
+    defer stream.deinit();
+
+    var rng = std.Random.DefaultPrng.init(2026);
+    var src_host: [1024]f32 = undefined;
+    // Edge cases: zeros, tiny subnormals, exact powers, ties-to-even, large values.
+    const specials = [_]f32{
+        0.0,
+        -0.0,
+        1.0,
+        -1.0,
+        3.0,
+        @bitCast(@as(u32, 0x00000001)), // min subnormal
+        @bitCast(@as(u32, 0x007fffff)), // max subnormal
+        @bitCast(@as(u32, 0x00800000)), // min normal
+        @bitCast(@as(u32, 0x3f800001)), // 1 + 1 ulp
+        @bitCast(@as(u32, 0x3f800003)), // 1 + 3 ulp (midpoint tests)
+        1.5,
+        -1.5,
+        1e20,
+        -1e20,
+        1e-35,
+        -1e-35,
+    };
+    for (specials, 0..) |v, i| src_host[i] = v;
+    for (src_host[specials.len..]) |*v| {
+        const raw = rng.random().float(f32) * 2.0 - 1.0;
+        const exp_shift: i32 = rng.random().intRangeAtMost(i32, -20, 20);
+        v.* = std.math.ldexp(raw, exp_shift);
+    }
+
+    const divisors = [_]f64{ 1.0, 2.0, 3.0, 7.0, 4096.0, 131072.0, 1.0 / 3.0, 3.141592653589793, 1e10, -7.5 };
+    const src_gpu = try arena.upload(&src_host);
+    const dst_gpu = try arena.alloc(f32, src_host.len);
+
+    for (divisors) |div| {
+        try unscaleF32Gpu(&stream, dst_gpu, src_gpu, div, src_host.len, false);
+        try stream.sync();
+        const got = dst_gpu.hostSlice(f32);
+        for (src_host, got) |x, g| {
+            const want: f32 = @floatCast(@as(f64, x) / div);
+            const want_bits: u32 = @bitCast(want);
+            const got_bits: u32 = @bitCast(g);
+            if (want_bits != got_bits) {
+                // Only possible difference is double-rounding in f64->f32 when exact real x/d
+                // lies within 2^-54 of an f32 midpoint (1 ULP max, single-rounded RNE is exact).
+                const diff = if (got_bits > want_bits) got_bits - want_bits else want_bits - got_bits;
+                try std.testing.expectEqual(@as(u32, 1), diff);
+                // Confirm it only occurs on non-exact binary divisors like 1/3.
+                try std.testing.expect(div == 1.0 / 3.0);
+            }
+        }
+    }
+
+    // Verify add_dst = true accumulates exact unscaled values.
+    var init_dst: [src_host.len]f32 = undefined;
+    for (&init_dst, 0..) |*v, i| v.* = @as(f32, @floatFromInt(i)) * 0.01;
+    dst_gpu.upload(&init_dst);
+    const div: f64 = 17.0;
+    try unscaleF32Gpu(&stream, dst_gpu, src_gpu, div, src_host.len, true);
+    try stream.sync();
+    const got_add = dst_gpu.hostSlice(f32);
+    for (init_dst, src_host, got_add) |base, x, g| {
+        const want = base + @as(f32, @floatCast(@as(f64, x) / div));
+        try std.testing.expectEqual(@as(u32, @bitCast(want)), @as(u32, @bitCast(g)));
+    }
+}
+
+test "tune_gpu: tune_m5_ops CB-coalesced rmsnorm, wideRes, cappedSqRelu, hadamard128, axpy parity" {
+    try mc.requireGpu();
+    var ctx = try mc.Ctx.init(std.testing.allocator);
+    defer ctx.deinit();
+    var arena = GpuArena.init(&ctx, 4 << 20);
+    defer arena.deinit();
+    var stream = CmdStream.init(&ctx, 4 << 20);
+    defer stream.deinit();
+
+    var rng = std.Random.DefaultPrng.init(31415);
+    const t: usize = 8;
+    const s: usize = 3;
+    const d: usize = 256;
+
+    // 1. RMSNorm fwd & bwd
+    var rms_x: [t * d]f32 = undefined;
+    var rms_w: [d]f32 = undefined;
+    var rms_dy: [t * d]f32 = undefined;
+    for (&rms_x, &rms_dy) |*x, *dy| {
+        x.* = rng.random().float(f32) * 2.0 - 1.0;
+        dy.* = rng.random().float(f32) * 2.0 - 1.0;
+    }
+    for (&rms_w) |*w| w.* = 0.5 + rng.random().float(f32);
+
+    var rms_y_ref: [t * d]f32 = undefined;
+    var rms_inv_ref: [t]f32 = undefined;
+    var rms_dx_ref: [t * d]f32 = @splat(0);
+    var rms_dw_ref: [d]f32 = @splat(0);
+    for (0..t) |r| {
+        var sq: f32 = 0;
+        for (rms_x[r * d ..][0..d]) |v| sq += v * v;
+        const inv = 1.0 / @sqrt(sq / fl(d) + 1e-5);
+        rms_inv_ref[r] = inv;
+        var proj: f32 = 0;
+        for (0..d) |j| {
+            const idx = r * d + j;
+            rms_y_ref[idx] = bf(rms_x[idx] * inv * rms_w[j], true);
+            rms_dw_ref[j] += rms_dy[idx] * rms_x[idx] * inv;
+            proj += rms_dy[idx] * rms_w[j] * rms_x[idx];
+        }
+        const coeff = inv * inv * inv * proj / fl(d);
+        for (0..d) |j| {
+            const idx = r * d + j;
+            rms_dx_ref[idx] = rms_dy[idx] * rms_w[j] * inv - rms_x[idx] * coeff;
+        }
+    }
+
+    // 2. WideRes Read & Write fwd & bwd
+    var wr_x: [t * s * d]f32 = undefined;
+    var wr_l = [_]f32{ 0.25, -0.5, 0.75 };
+    var wr_r = [_]f32{ -0.4, 0.3, 0.8 };
+    var wr_dz: [t * s * d]f32 = undefined;
+    for (&wr_x, &wr_dz) |*x, *dz| {
+        x.* = rng.random().float(f32) * 2.0 - 1.0;
+        dz.* = rng.random().float(f32) * 2.0 - 1.0;
+    }
+    var wr_read_y_ref: [t * d]f32 = undefined;
+    var wr_read_dx_ref: [t * s * d]f32 = undefined;
+    var wr_read_dl_ref: [s]f32 = undefined;
+    var wr_read_dw_ref: [d]f32 = undefined;
+    const read_spec = Read{ .x = &wr_x, .logits = &wr_l, .weight = &rms_w, .eps = 1e-5, .bf16 = true };
+    try cpu.wideReadFwd(read_spec, &wr_read_y_ref);
+    try cpu.wideReadBwd(read_spec, &rms_dy, &wr_read_dx_ref, &wr_read_dl_ref, &wr_read_dw_ref);
+
+    var wr_write_z_ref: [t * s * d]f32 = undefined;
+    var wr_write_dx_ref: [t * s * d]f32 = undefined;
+    var wr_write_dy_ref: [t * d]f32 = undefined;
+    var wr_write_dw_ref: [s]f32 = undefined;
+    var wr_write_dr_ref: [s]f32 = undefined;
+    const write_spec = Write{ .x = &wr_x, .y = &rms_x, .dim = d, .write = &wr_l, .retention = &wr_r, .max_forget = 0.1 };
+    try cpu.wideWriteFwd(write_spec, &wr_write_z_ref);
+    try cpu.wideWriteBwd(write_spec, &wr_dz, &wr_write_dx_ref, &wr_write_dy_ref, &wr_write_dw_ref, &wr_write_dr_ref);
+
+    // 3. CappedSqRelu (routed tanh cap) fwd & bwd
+    var act_y_ref: [t * d]f32 = undefined;
+    var act_dx_ref: [t * d]f32 = undefined;
+    try cpu.activation(&rms_x, &act_y_ref, null, .routed);
+    try cpu.activation(&rms_x, &act_dx_ref, &rms_dy, .routed);
+
+    // 4. Hadamard-128 + f16 scale fwd & bwd (scale_before = true and false)
+    var h_sc: [d]f16 = undefined;
+    for (&h_sc) |*v| v.* = @floatCast(rng.random().float(f32) * 2.0 - 1.0);
+    var h_y_ref: [t * d]f32 = undefined;
+    var h_dx_ref: [t * d]f32 = undefined;
+    var h_ds_ref: [d]f32 = undefined;
+    try cpu.transform(&rms_x, &h_y_ref, d, &h_sc, true, &.{}, &.{}, false);
+    // Backward for y = H(x * s): dx = H(dy) * s, ds = sum_r x * H(dy)
+    try cpu.transform(&rms_dy, &h_dx_ref, d, &h_sc, false, &rms_x, &h_ds_ref, false);
+
+    // Upload inputs once, enqueue ALL ops into ONE command buffer!
+    const g_rms_x = try arena.upload(&rms_x);
+    const g_rms_w = try arena.upload(&rms_w);
+    const g_rms_dy = try arena.upload(&rms_dy);
+    const g_rms_y = try arena.alloc(f32, t * d);
+    const g_rms_inv = try arena.alloc(f32, t);
+    const g_rms_dx = try arena.alloc(f32, t * d);
+    const g_rms_dw = try arena.alloc(f32, d);
+
+    const g_wr_x = try arena.upload(&wr_x);
+    const g_wr_l = try arena.upload(&wr_l);
+    const g_wr_r = try arena.upload(&wr_r);
+    const g_wr_dz = try arena.upload(&wr_dz);
+    const g_wr_read_y = try arena.alloc(f32, t * d);
+    const g_wr_read_dx = try arena.alloc(f32, t * s * d);
+    const g_wr_read_dl = try arena.alloc(f32, s);
+    const g_wr_read_dw = try arena.alloc(f32, d);
+    const g_wr_write_z = try arena.alloc(f32, t * s * d);
+    const g_wr_write_dx = try arena.alloc(f32, t * s * d);
+    const g_wr_write_dy = try arena.alloc(f32, t * d);
+    const g_wr_write_dw = try arena.alloc(f32, s);
+    const g_wr_write_dr = try arena.alloc(f32, s);
+
+    const g_act_y = try arena.alloc(f32, t * d);
+    const g_act_dx = try arena.alloc(f32, t * d);
+
+    const g_h_sc = try arena.upload(&h_sc);
+    const g_h_y = try arena.alloc(f32, t * d);
+    const g_h_dx = try arena.alloc(f32, t * d);
+    const g_h_ds = try arena.alloc(f32, d);
+
+    const g_axpy_y = try arena.upload(&rms_x);
+    const g_sadd_dst = try arena.alloc(f32, t * d);
+
+    try rmsnormFwdGpu(&stream, g_rms_x, g_rms_w, g_rms_y, g_rms_inv, t, d, 1e-5, true);
+    try rmsnormBwdGpu(&stream, g_rms_x, g_rms_w, g_rms_inv, g_rms_dy, g_rms_dx, g_rms_dw, t, d, false, false);
+    try wideResReadGpu(&stream, g_wr_x, g_wr_l, g_rms_w, g_wr_read_y, t, s, d, 1e-5, true);
+    try wideResReadBwdGpu(&stream, g_wr_x, g_wr_l, g_rms_w, g_rms_dy, g_wr_read_dx, g_wr_read_dl, g_wr_read_dw, t, s, d, 1e-5, true, false, false);
+    try wideResWriteGpu(&stream, g_wr_x, g_rms_x, g_wr_l, g_wr_r, g_wr_write_z, t, s, d, 0.1);
+    try wideResWriteBwdGpu(&stream, g_wr_x, g_rms_x, g_wr_l, g_wr_r, g_wr_dz, g_wr_write_dx, g_wr_write_dy, g_wr_write_dw, g_wr_write_dr, t, s, d, 0.1, false, false, false);
+    try cappedSqReluFwdGpu(&stream, g_rms_x, g_act_y, t * d, .routed);
+    try cappedSqReluBwdGpu(&stream, g_rms_x, g_rms_dy, g_act_dx, t * d, .routed, false);
+    try hadamard128MulFwdGpu(&stream, g_rms_x, g_h_sc, g_h_y, null, t, d, true, true, false);
+    try hadamard128MulBwdGpu(&stream, g_rms_x, g_h_sc, g_rms_dy, g_h_dx, g_h_ds, t, d, true, true, false, false);
+    try axpyGpu(&stream, g_axpy_y, g_rms_dy, 0.25, t * d);
+    try scaleAddGpu(&stream, g_sadd_dst, g_rms_x, 0.5, g_rms_dy, -0.75, t * d);
+
+    // ALL 12 ops encoded into 1 single CB!
+    try std.testing.expectEqual(@as(u64, 0), stream.submissions);
+    try stream.sync();
+    try std.testing.expectEqual(@as(u64, 1), stream.submissions);
+    try std.testing.expect(stream.dispatches >= 12);
+
+    try std.testing.expect(relErr(&rms_y_ref, g_rms_y.hostSlice(f32)) < 1e-5);
+    try std.testing.expect(relErr(&rms_dx_ref, g_rms_dx.hostSlice(f32)) < 1e-5);
+    try std.testing.expect(relErr(&rms_dw_ref, g_rms_dw.hostSlice(f32)) < 1e-5);
+    try std.testing.expect(relErr(&wr_read_y_ref, g_wr_read_y.hostSlice(f32)) < 1e-5);
+    try std.testing.expect(relErr(&wr_read_dx_ref, g_wr_read_dx.hostSlice(f32)) < 1e-5);
+    try std.testing.expect(relErr(&wr_read_dl_ref, g_wr_read_dl.hostSlice(f32)) < 1e-5);
+    try std.testing.expect(relErr(&wr_read_dw_ref, g_wr_read_dw.hostSlice(f32)) < 1e-5);
+    try std.testing.expect(relErr(&wr_write_z_ref, g_wr_write_z.hostSlice(f32)) < 1e-5);
+    try std.testing.expect(relErr(&wr_write_dx_ref, g_wr_write_dx.hostSlice(f32)) < 1e-5);
+    try std.testing.expect(relErr(&wr_write_dy_ref, g_wr_write_dy.hostSlice(f32)) < 1e-5);
+    try std.testing.expect(relErr(&wr_write_dw_ref, g_wr_write_dw.hostSlice(f32)) < 1e-5);
+    try std.testing.expect(relErr(&wr_write_dr_ref, g_wr_write_dr.hostSlice(f32)) < 1e-5);
+    try std.testing.expect(relErr(&act_y_ref, g_act_y.hostSlice(f32)) < 1e-5);
+    try std.testing.expect(relErr(&act_dx_ref, g_act_dx.hostSlice(f32)) < 1e-5);
+    try std.testing.expect(relErr(&h_y_ref, g_h_y.hostSlice(f32)) < 1e-5);
+    try std.testing.expect(relErr(&h_dx_ref, g_h_dx.hostSlice(f32)) < 1e-5);
+    try std.testing.expect(relErr(&h_ds_ref, g_h_ds.hostSlice(f32)) < 1e-5);
+
+    var axpy_ref: [t * d]f32 = undefined;
+    var sadd_ref: [t * d]f32 = undefined;
+    for (rms_x, rms_dy, &axpy_ref, &sadd_ref) |x, dy, *ar, *sr| {
+        ar.* = x + 0.25 * dy;
+        sr.* = 0.5 * x - 0.75 * dy;
+    }
+    try std.testing.expect(relErr(&axpy_ref, g_axpy_y.hostSlice(f32)) < 1e-5);
+    try std.testing.expect(relErr(&sadd_ref, g_sadd_dst.hostSlice(f32)) < 1e-5);
+}
+
+test "tune_gpu: tune_m5_ops routerTopkFwdGpu, routerMixFwdGpu, routerMixBwdGpu parity" {
+    try mc.requireGpu();
+    var ctx = try mc.Ctx.init(std.testing.allocator);
+    defer ctx.deinit();
+    var arena = GpuArena.init(&ctx, 2 << 20);
+    defer arena.deinit();
+    var stream = CmdStream.init(&ctx, 2 << 20);
+    defer stream.deinit();
+
+    const t: usize = 6;
+    const e: usize = 32;
+    const k: usize = 4;
+    const d: usize = 128;
+    const routed_scale: f32 = 2.5;
+    var rng = std.Random.DefaultPrng.init(777);
+
+    var logits: [t * e]f32 = undefined;
+    var bias: [e]f32 = undefined;
+    var exp_out: [t * k * d]f32 = undefined;
+    var dy: [t * d]f32 = undefined;
+    for (&logits) |*v| v.* = rng.random().float(f32) * 4.0 - 2.0;
+    for (&bias) |*v| v.* = rng.random().float(f32) * 0.5 - 0.25;
+    // Force an exact tie on token 0 between experts 3 and 7.
+    logits[3] = 5.0;
+    logits[7] = 5.0;
+    bias[3] = 0.0;
+    bias[7] = 0.0;
+    for (&exp_out) |*v| v.* = rng.random().float(f32) * 2.0 - 1.0;
+    for (&dy) |*v| v.* = rng.random().float(f32) * 2.0 - 1.0;
+
+    // CPU reference
+    var ref_ids: [t * k]u32 = undefined;
+    var ref_w: [t * k]f32 = undefined;
+    var ref_y: [t * d]f32 = @splat(0);
+    var ref_dexp: [t * k * d]f32 = undefined;
+    var ref_dlogits: [t * e]f32 = @splat(0);
+    for (0..t) |row| {
+        const Item = struct { id: u32, sc: f32 };
+        var items: [e]Item = undefined;
+        for (0..e) |ex| items[ex] = .{ .id = @intCast(ex), .sc = sig(logits[row * e + ex]) + bias[ex] };
+        std.sort.pdq(Item, &items, {}, struct {
+            fn lt(_: void, a: Item, b: Item) bool {
+                return a.sc > b.sc or (a.sc == b.sc and a.id < b.id);
+            }
+        }.lt);
+        var w_sum: f32 = 0;
+        for (0..k) |j| {
+            ref_ids[row * k + j] = items[j].id;
+            ref_w[row * k + j] = sig(logits[row * e + items[j].id]);
+            w_sum += ref_w[row * k + j];
+        }
+        for (0..k) |j| ref_w[row * k + j] *= routed_scale / w_sum;
+        for (0..d) |di| {
+            var acc: f32 = 0;
+            for (0..k) |j| acc += ref_w[row * k + j] * exp_out[(row * k + j) * d + di];
+            ref_y[row * d + di] = acc;
+        }
+        var dw: [k]f32 = undefined;
+        var avg: f32 = 0;
+        for (0..k) |j| {
+            var dp: f32 = 0;
+            for (0..d) |di| {
+                ref_dexp[(row * k + j) * d + di] = dy[row * d + di] * ref_w[row * k + j];
+                dp += dy[row * d + di] * exp_out[(row * k + j) * d + di];
+            }
+            dw[j] = dp;
+            avg += dp * ref_w[row * k + j];
+        }
+        avg /= routed_scale;
+        for (0..k) |j| {
+            const idx = row * e + ref_ids[row * k + j];
+            ref_dlogits[idx] += (dw[j] - avg) * ref_w[row * k + j] * (1.0 - sig(logits[idx]));
+        }
+    }
+
+    const g_logits = try arena.upload(&logits);
+    const g_bias = try arena.upload(&bias);
+    const g_exp = try arena.upload(&exp_out);
+    const g_dy = try arena.upload(&dy);
+    const g_ids = try arena.alloc(u32, t * k);
+    const g_w = try arena.alloc(f32, t * k);
+    const g_y = try arena.alloc(f32, t * d);
+    const g_dexp = try arena.alloc(f32, t * k * d);
+    const g_dlogits = try arena.alloc(f32, t * e);
+
+    try routerTopkFwdGpu(&stream, g_logits, g_bias, g_ids, g_w, t, e, k, routed_scale, true);
+    try routerMixFwdGpu(&stream, g_exp, g_w, g_y, t, k, d, false);
+    try routerMixBwdGpu(&stream, g_dy, g_exp, g_logits, g_ids, g_w, g_dexp, g_dlogits, t, e, k, d, routed_scale, false);
+    try stream.sync();
+    try std.testing.expectEqual(@as(u64, 1), stream.submissions);
+
+    try std.testing.expectEqualSlices(u32, &ref_ids, g_ids.hostSlice(u32));
+    try std.testing.expect(relErr(&ref_w, g_w.hostSlice(f32)) < 1e-5);
+    try std.testing.expect(relErr(&ref_y, g_y.hostSlice(f32)) < 1e-5);
+    try std.testing.expect(relErr(&ref_dexp, g_dexp.hostSlice(f32)) < 1e-5);
+    try std.testing.expect(relErr(&ref_dlogits, g_dlogits.hostSlice(f32)) < 1e-5);
+}
+
+test "tune_gpu: tune_m5_ops coalesced GDP, DSA MQA, Fast6 chunked KL in 1 CB" {
+    try mc.requireGpu();
+    var ctx = try mc.Ctx.init(std.testing.allocator);
+    defer ctx.deinit();
+    var arena = GpuArena.init(&ctx, 8 << 20);
+    defer arena.deinit();
+    var stream = CmdStream.init(&ctx, 8 << 20);
+    defer stream.deinit();
+
+    var rng = std.Random.DefaultPrng.init(909);
+
+    // 1. GDP recurrence (dk=128 SIMD path)
+    const gt: usize = 4;
+    const gh: usize = 2;
+    const gdk: usize = 128;
+    const gdv: usize = 4;
+    const gr: usize = 2;
+    var gq: [gt * gh * gdk]f32 = undefined;
+    var gk: [gt * gh * gr * gdk]f32 = undefined;
+    var gv: [gt * gh * gr * gdv]f32 = undefined;
+    var gbeta: [gt * gh * gr]f32 = undefined;
+    var gdec: [gt * gh]f32 = undefined;
+    var galog = [_]f32{ -0.2, 0.1 };
+    var gbias = [_]f32{ 0.1, -0.1 };
+    var gdy: [gt * gh * gdv]f32 = undefined;
+    for (&gq) |*v| v.* = rng.random().float(f32) - 0.5;
+    for (&gk) |*v| v.* = rng.random().float(f32) - 0.5;
+    for (&gv) |*v| v.* = rng.random().float(f32) - 0.5;
+    for (&gbeta) |*v| v.* = rng.random().float(f32) - 0.5;
+    for (&gdec) |*v| v.* = rng.random().float(f32) - 0.5;
+    for (&gdy) |*v| v.* = rng.random().float(f32) - 0.5;
+    var gy_ref: [gt * gh * gdv]f32 = undefined;
+    var gtape_ref: [gt * gh * gdv * gdk]f32 = undefined;
+    var gdq_ref: [gq.len]f32 = undefined;
+    var gdk_ref: [gk.len]f32 = undefined;
+    var gdv_ref: [gv.len]f32 = undefined;
+    var gdb_ref: [gbeta.len]f32 = undefined;
+    var gdd_ref: [gdec.len]f32 = undefined;
+    var gda_ref: [gh]f32 = undefined;
+    var gdi_ref: [gh]f32 = undefined;
+    const gdp_cpu = Gdp{ .q = &gq, .k = &gk, .v = &gv, .beta = &gbeta, .decay = &gdec, .a_log = &galog, .dt_bias = &gbias, .dk = gdk, .dv = gdv, .rank = gr };
+    try cpu.gdpRecurrenceFwd(gdp_cpu, &gy_ref, &gtape_ref);
+    try cpu.gdpRecurrenceBwd(gdp_cpu, &gtape_ref, &gdy, .{ .q = &gdq_ref, .k = &gdk_ref, .v = &gdv_ref, .beta = &gdb_ref, .decay = &gdd_ref, .a_log = &gda_ref, .dt_bias = &gdi_ref });
+
+    const g_gdp = GdpGpu{
+        .q = try arena.upload(&gq),
+        .k = try arena.upload(&gk),
+        .v = try arena.upload(&gv),
+        .beta = try arena.upload(&gbeta),
+        .decay = try arena.upload(&gdec),
+        .a_log = try arena.upload(&galog),
+        .dt_bias = try arena.upload(&gbias),
+        .t = gt,
+        .h = gh,
+        .dk = gdk,
+        .dv = gdv,
+        .rank = gr,
+    };
+    const g_gy = try arena.alloc(f32, gy_ref.len);
+    const g_gtape = try arena.alloc(f32, gtape_ref.len);
+    const g_gdy = try arena.upload(&gdy);
+    const g_ggrad = GdpGradGpu{
+        .q = try arena.alloc(f32, gq.len),
+        .k = try arena.alloc(f32, gk.len),
+        .v = try arena.alloc(f32, gv.len),
+        .beta = try arena.alloc(f32, gbeta.len),
+        .decay = try arena.alloc(f32, gdec.len),
+        .a_log = try arena.alloc(f32, gh),
+        .dt_bias = try arena.alloc(f32, gh),
+    };
+
+    // 2. DSA Sparse MQA fwd & bwd
+    const at: usize = 6;
+    const ah: usize = 2;
+    const ad: usize = 64;
+    const atopk: usize = 4;
+    var aq: [at * ah * ad]f32 = undefined;
+    var ak: [at * ad]f32 = undefined;
+    var av: [at * ad]f32 = undefined;
+    var ady: [at * ah * ad]f32 = undefined;
+    var aids: [at * atopk]u32 = undefined;
+    for (&aq, &ady) |*q, *dy| {
+        q.* = rng.random().float(f32) - 0.5;
+        dy.* = rng.random().float(f32) - 0.5;
+    }
+    for (&ak, &av) |*k, *v| {
+        k.* = rng.random().float(f32) - 0.5;
+        v.* = rng.random().float(f32) - 0.5;
+    }
+    for (0..at) |i| for (0..atopk) |j| {
+        aids[i * atopk + j] = @intCast(@min(j, i));
+    };
+    var ay_ref: [aq.len]f32 = undefined;
+    var adq_ref: [aq.len]f32 = undefined;
+    var adk_ref: [ak.len]f32 = undefined;
+    var adv_ref: [av.len]f32 = undefined;
+    const mqa_cpu = Mqa{ .q = &aq, .k = &ak, .v = &av, .dim = ad, .indices = &aids, .top_k = atopk };
+    try cpu.dsaSparseMqaFwd(mqa_cpu, &ay_ref);
+    try cpu.dsaSparseMqaBwd(mqa_cpu, &ady, &adq_ref, &adk_ref, &adv_ref);
+
+    const g_mqa = MqaGpu{
+        .q = try arena.upload(&aq),
+        .k = try arena.upload(&ak),
+        .v = try arena.upload(&av),
+        .indices = try arena.upload(&aids),
+        .t = at,
+        .h = ah,
+        .dim = ad,
+        .top_k = atopk,
+    };
+    const g_ay = try arena.alloc(f32, ay_ref.len);
+    const g_ady = try arena.upload(&ady);
+    const g_adq = try arena.alloc(f32, aq.len);
+    const g_adk = try arena.alloc(f32, ak.len);
+    const g_adv = try arena.alloc(f32, av.len);
+
+    // 3. Fast6 Chunked KL Head Loss
+    var fwords: [37 * 26]i32 = undefined;
+    rng.random().bytes(std.mem.asBytes(&fwords));
+    const fscales: [37]f32 = @splat(0.003);
+    const fw_cpu = Fast6{ .words = &fwords, .dim = 128, .scales = &fscales };
+    var student: [8 * 128]f32 = undefined;
+    var teacher: [8 * 128]f32 = undefined;
+    for (&student, &teacher) |*u, *v| {
+        u.* = rng.random().float(f32) - 0.5;
+        v.* = rng.random().float(f32) - 0.5;
+    }
+    var kl_dx_ref: [student.len]f32 = undefined;
+    const kl_ref = try cpu.fast6G1ChunkedKlFwdBwd(fw_cpu, &student, &teacher, 17, &kl_dx_ref);
+
+    const g_fw = Fast6Gpu{ .words = try arena.upload(&fwords), .scales = try arena.upload(&fscales), .dim = 128, .out_dim = 37 };
+    const g_student = try arena.upload(&student);
+    const g_teacher = try arena.upload(&teacher);
+    const g_kl_dx = try arena.alloc(f32, student.len);
+    const g_kl_losses = try arena.alloc(f32, 8);
+
+    // Coalesce GDP fwd+bwd, DSA MQA fwd+bwd, and Chunked KL fwd+bwd into ONE CB!
+    try gdpRecurrenceFwdGpu(&stream, g_gdp, g_gy, g_gtape);
+    try gdpRecurrenceBwdGpu(&stream, g_gdp, g_gtape, g_gdy, g_ggrad);
+    try dsaSparseMqaFwdGpu(&stream, g_mqa, g_ay);
+    try dsaSparseMqaBwdGpu(&stream, g_mqa, g_ady, g_adq, g_adk, g_adv);
+    try fast6G1ChunkedKlGpu(&stream, g_fw, g_student, g_teacher, 8, 17, g_kl_dx, g_kl_losses);
+
+    try stream.sync();
+    try std.testing.expectEqual(@as(u64, 1), stream.submissions);
+
+    try std.testing.expect(relErr(&gy_ref, g_gy.hostSlice(f32)) < 1e-4);
+    try std.testing.expect(relErr(&gdq_ref, g_ggrad.q.hostSlice(f32)) < 1e-4);
+    try std.testing.expect(relErr(&gdk_ref, g_ggrad.k.hostSlice(f32)) < 1e-4);
+    try std.testing.expect(relErr(&gdv_ref, g_ggrad.v.hostSlice(f32)) < 1e-4);
+    try std.testing.expect(relErr(&ay_ref, g_ay.hostSlice(f32)) < 1e-5);
+    try std.testing.expect(relErr(&adq_ref, g_adq.hostSlice(f32)) < 1e-5);
+    try std.testing.expect(relErr(&adk_ref, g_adk.hostSlice(f32)) < 1e-5);
+    try std.testing.expect(relErr(&adv_ref, g_adv.hostSlice(f32)) < 1e-5);
+    try std.testing.expectApproxEqRel(kl_ref.kl_sum, sumLossesF64(g_kl_losses, 8), 1e-4);
+    try std.testing.expect(relErr(&kl_dx_ref, g_kl_dx.hostSlice(f32)) < 1e-5);
+}
+
+test "tune_gpu: tune_m5_ops chained multi-op layer sequence in 1 CB + timing vs per-op sync" {
+    try mc.requireGpu();
+    var ctx = try mc.Ctx.init(std.testing.allocator);
+    defer ctx.deinit();
+    var arena = GpuArena.init(&ctx, 16 << 20);
+    defer arena.deinit();
+    var stream = CmdStream.init(&ctx, 16 << 20);
+    defer stream.deinit();
+
+    const t: usize = 64;
+    const s: usize = 3;
+    const d: usize = 256;
+    var rng = std.Random.DefaultPrng.init(4242);
+
+    var x_stream: [t * s * d]f32 = undefined;
+    var logits = [_]f32{ 0.1, -0.2, 0.3 };
+    var ret = [_]f32{ -0.1, 0.2, -0.3 };
+    var w_norm: [d]f32 = undefined;
+    for (&x_stream) |*v| v.* = rng.random().float(f32) - 0.5;
+    for (&w_norm) |*v| v.* = 0.8 + 0.4 * rng.random().float(f32);
+
+    // Reference: chained wideRead -> cappedSqRelu(.dense) -> wideWrite (via legacy sync Ops)
+    const legacy_gpu = Ops{ .allocator = std.testing.allocator, .ctx = &ctx };
+    var ref_h: [t * d]f32 = undefined;
+    var ref_act: [t * d]f32 = undefined;
+    var ref_z: [t * s * d]f32 = undefined;
+    try legacy_gpu.wideReadFwd(.{ .x = &x_stream, .logits = &logits, .weight = &w_norm, .eps = 1e-5, .bf16 = true }, &ref_h);
+    try legacy_gpu.activation(&ref_h, &ref_act, null, .dense);
+    try legacy_gpu.wideWriteFwd(.{ .x = &x_stream, .y = &ref_act, .dim = d, .write = &logits, .retention = &ret, .max_forget = 0.1 }, &ref_z);
+
+    // Coalesced GPU-resident chain in 1 CB
+    const g_x = try arena.upload(&x_stream);
+    const g_l = try arena.upload(&logits);
+    const g_r = try arena.upload(&ret);
+    const g_w = try arena.upload(&w_norm);
+    const g_h = try arena.alloc(f32, t * d);
+    const g_act = try arena.alloc(f32, t * d);
+    const g_z = try arena.alloc(f32, t * s * d);
+
+    // Warmup pipelines
+    try wideResReadGpu(&stream, g_x, g_l, g_w, g_h, t, s, d, 1e-5, true);
+    try cappedSqReluFwdGpu(&stream, g_h, g_act, t * d, .dense);
+    try wideResWriteGpu(&stream, g_x, g_act, g_l, g_r, g_z, t, s, d, 0.1);
+    try stream.sync();
+    try std.testing.expect(relErr(&ref_z, g_z.hostSlice(f32)) < 1e-5);
+
+    // Benchmark: 20 chained blocks (60 ops) in 1 CB vs 60 synchronous legacy ops!
+    const iters: usize = 20;
+    const t0_sync = monoNs();
+    for (0..iters) |_| {
+        try legacy_gpu.wideReadFwd(.{ .x = &x_stream, .logits = &logits, .weight = &w_norm, .eps = 1e-5, .bf16 = true }, &ref_h);
+        try legacy_gpu.activation(&ref_h, &ref_act, null, .dense);
+        try legacy_gpu.wideWriteFwd(.{ .x = &x_stream, .y = &ref_act, .dim = d, .write = &logits, .retention = &ret, .max_forget = 0.1 }, &ref_z);
+    }
+    const sync_ns = monoNs() - t0_sync;
+
+    stream.submissions = 0;
+    stream.dispatches = 0;
+    const t0_coal = monoNs();
+    for (0..iters) |_| {
+        try wideResReadGpu(&stream, g_x, g_l, g_w, g_h, t, s, d, 1e-5, true);
+        try cappedSqReluFwdGpu(&stream, g_h, g_act, t * d, .dense);
+        try wideResWriteGpu(&stream, g_x, g_act, g_l, g_r, g_z, t, s, d, 0.1);
+    }
+    try stream.sync();
+    const coal_ns = monoNs() - t0_coal;
+
+    try std.testing.expectEqual(@as(u64, 1), stream.submissions);
+    try std.testing.expectEqual(@as(u64, iters * 3), stream.dispatches);
+    const speedup = @as(f64, @floatFromInt(sync_ns)) / @as(f64, @floatFromInt(@max(coal_ns, 1)));
+    std.debug.print(
+        "[tune_m5_ops] 60-op chain (20x wideRead+act+wideWrite): sync={d:.2}ms vs coalesced(1 CB)={d:.2}ms ({d:.1}x speedup)\n",
+        .{ @as(f64, @floatFromInt(sync_ns)) / 1e6, @as(f64, @floatFromInt(coal_ns)) / 1e6, speedup },
+    );
+    try std.testing.expect(coal_ns < sync_ns);
 }
