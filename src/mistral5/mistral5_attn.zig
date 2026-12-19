@@ -340,12 +340,138 @@ pub const mma_source =
     \\}
 ;
 
+/// GPUs without NAX, sixteen heads of one token a threadgroup over 32-key blocks: FP32 SIMD matrices on the exactly decoded
+/// rows (`QK^T` eight keys a group, `PV` 64 channels a group) between one shared online softmax.
+pub const simd_source =
+    \\const uint h0=threadgroup_position_in_grid.x*16, t=threadgroup_position_in_grid.y;
+    \\const uint tid=thread_index_in_threadgroup, sg=simdgroup_index_in_threadgroup, lane=thread_index_in_simdgroup;
+    \\const uint visible=uint(start[0])+t+1, n=min(visible,2048u);
+    \\const size_t base=(size_t(t)*N_HEADS+h0)*256;
+    \\const uint fr=((lane>>2)&4)+((lane>>1)&3), fc=((lane>>1)&4)+2*(lane&1);
+    \\threadgroup bfloat Qs[16*256];
+    \\threadgroup uchar Ks[32*256], Vs[32*256];
+    \\threadgroup float Sc[32*4], Ps[16*33], Al[16];
+    \\threadgroup uint Ok[32];
+    \\for(uint i=tid;i<16*64;i+=128) reinterpret_cast<threadgroup bfloat4*>(Qs)[i]=reinterpret_cast<const device bfloat4*>(q+base)[i];
+    \\float m=-INFINITY, l=0;
+    \\simdgroup_float8x8 acc[2][8];
+    \\#pragma clang loop unroll(full)
+    \\for(uint i=0;i<2;i++)
+    \\    #pragma clang loop unroll(full)
+    \\    for(uint j=0;j<8;j++) acc[i][j]=make_filled_simdgroup_matrix<float,8,8>(0.f);
+    \\for(uint b=0;b<n;b+=32){
+    \\    threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\    {
+    \\        const uint r=tid/4, q4=tid%4, p=b+r;
+    \\        const uint j=p<n ? (visible<=2048u ? p : uint(ids[size_t(t)*2048u+p])) : visible;
+    \\        const bool ok=j<visible;
+    \\        const device uint4* src=reinterpret_cast<const device uint4*>(cache+size_t(ok?j:0)*528+q4*128);
+    \\        threadgroup uint4* dst=reinterpret_cast<threadgroup uint4*>((q4<2?Ks:Vs)+r*256+(q4&1)*128);
+    \\        #pragma clang loop unroll(full)
+    \\        for(uint i=0;i<8;i++) dst[i]=ok?src[i]:uint4(0);
+    \\        Sc[r*4+q4]=ok?reinterpret_cast<const device float*>(cache+size_t(j)*528+512)[q4]:0.f;
+    \\        if(q4==0) Ok[r]=ok;
+    \\    }
+    \\    threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\    {
+    \\        // Four interleaved channel chains a score: one 256-term chain rounds visibly more often than a SIMD sum.
+    \\        simdgroup_float8x8 s0[4],s1[4];
+    \\        #pragma clang loop unroll(full)
+    \\        for(uint i=0;i<4;i++) s0[i]=s1[i]=make_filled_simdgroup_matrix<float,8,8>(0.f);
+    \\        const uint k0=8*sg+fc;
+    \\        for(uint ch0=0;ch0<256;ch0+=32){
+    \\            #pragma clang loop unroll(full)
+    \\            for(uint i=0;i<4;i++){
+    \\                const uint ch=ch0+8*i, g=ch/128;
+    \\                simdgroup_float8x8 a0,a1,bk;
+    \\                a0.thread_elements()[0]=float(Qs[fr*256+ch+fc]);
+    \\                a0.thread_elements()[1]=float(Qs[fr*256+ch+fc+1]);
+    \\                a1.thread_elements()[0]=float(Qs[(fr+8)*256+ch+fc]);
+    \\                a1.thread_elements()[1]=float(Qs[(fr+8)*256+ch+fc+1]);
+    \\                bk.thread_elements()[0]=m5_decode(Ks[k0*256+ch+fr])*Sc[k0*4+g];
+    \\                bk.thread_elements()[1]=m5_decode(Ks[(k0+1)*256+ch+fr])*Sc[(k0+1)*4+g];
+    \\                simdgroup_multiply_accumulate(s0[i],a0,bk,s0[i]);
+    \\                simdgroup_multiply_accumulate(s1[i],a1,bk,s1[i]);
+    \\            }
+    \\        }
+    \\        const float2 t0=float2(s0[0].thread_elements()[0],s0[0].thread_elements()[1])+float2(s0[1].thread_elements()[0],s0[1].thread_elements()[1])+(float2(s0[2].thread_elements()[0],s0[2].thread_elements()[1])+float2(s0[3].thread_elements()[0],s0[3].thread_elements()[1]));
+    \\        const float2 t1=float2(s1[0].thread_elements()[0],s1[0].thread_elements()[1])+float2(s1[1].thread_elements()[0],s1[1].thread_elements()[1])+(float2(s1[2].thread_elements()[0],s1[2].thread_elements()[1])+float2(s1[3].thread_elements()[0],s1[3].thread_elements()[1]));
+    \\        const bool o0=Ok[k0], o1=Ok[k0+1];
+    \\        Ps[fr*33+k0]=o0?t0.x*0.0625f:-INFINITY;
+    \\        Ps[fr*33+k0+1]=o1?t0.y*0.0625f:-INFINITY;
+    \\        Ps[(fr+8)*33+k0]=o0?t1.x*0.0625f:-INFINITY;
+    \\        Ps[(fr+8)*33+k0+1]=o1?t1.y*0.0625f:-INFINITY;
+    \\    }
+    \\    threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\    {
+    \\        const uint h=tid/8, k4=(tid%8)*4;
+    \\        threadgroup float* row=Ps+h*33+k4;
+    \\        float4 sv=float4(row[0],row[1],row[2],row[3]);
+    \\        float peak=max(max(sv.x,sv.y),max(sv.z,sv.w));
+    \\        peak=max(peak,simd_shuffle_xor(peak,ushort(1)));
+    \\        peak=max(peak,simd_shuffle_xor(peak,ushort(2)));
+    \\        peak=max(peak,simd_shuffle_xor(peak,ushort(4)));
+    \\        const float next=max(m,peak);
+    \\        const float alpha=l>0 ? precise::exp(m-next) : 0.f;
+    \\        const float4 p=select(precise::exp(sv-next),float4(0),sv==-INFINITY);
+    \\        float sum=(p.x+p.y)+(p.z+p.w);
+    \\        sum+=simd_shuffle_xor(sum,ushort(1));
+    \\        sum+=simd_shuffle_xor(sum,ushort(2));
+    \\        sum+=simd_shuffle_xor(sum,ushort(4));
+    \\        l=l*alpha+sum;
+    \\        m=next;
+    \\        row[0]=p.x; row[1]=p.y; row[2]=p.z; row[3]=p.w;
+    \\        if(tid%8==0) Al[h]=alpha;
+    \\    }
+    \\    threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\    {
+    \\        const float al0=Al[fr], al1=Al[fr+8];
+    \\        #pragma clang loop unroll(full)
+    \\        for(uint cf=0;cf<8;cf++){
+    \\            acc[0][cf].thread_elements()[0]*=al0;
+    \\            acc[0][cf].thread_elements()[1]*=al0;
+    \\            acc[1][cf].thread_elements()[0]*=al1;
+    \\            acc[1][cf].thread_elements()[1]*=al1;
+    \\        }
+    \\        #pragma clang loop unroll(full)
+    \\        for(uint kk=0;kk<4;kk++){
+    \\            simdgroup_float8x8 p0,p1;
+    \\            simdgroup_load(p0,Ps+8*kk,33);
+    \\            simdgroup_load(p1,Ps+8*33+8*kk,33);
+    \\            const uint vk=8*kk+fr;
+    \\            #pragma clang loop unroll(full)
+    \\            for(uint cf=0;cf<8;cf++){
+    \\                const uint ch=64*sg+8*cf+fc;
+    \\                const float sc=Sc[vk*4+2+ch/128];
+    \\                simdgroup_float8x8 bv;
+    \\                bv.thread_elements()[0]=m5_decode(Vs[vk*256+ch])*sc;
+    \\                bv.thread_elements()[1]=m5_decode(Vs[vk*256+ch+1])*sc;
+    \\                simdgroup_multiply_accumulate(acc[0][cf],p0,bv,acc[0][cf]);
+    \\                simdgroup_multiply_accumulate(acc[1][cf],p1,bv,acc[1][cf]);
+    \\            }
+    \\        }
+    \\    }
+    \\}
+    \\threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\if(tid%8==0) Al[tid/8]=l;
+    \\threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\const float l0=Al[fr], l1=Al[fr+8];
+    \\#pragma clang loop unroll(full)
+    \\for(uint cf=0;cf<8;cf++){
+    \\    const uint ch=64*sg+8*cf+fc;
+    \\    const float2 v0=float2(acc[0][cf].thread_elements()[0],acc[0][cf].thread_elements()[1]), v1=float2(acc[1][cf].thread_elements()[0],acc[1][cf].thread_elements()[1]);
+    \\    *reinterpret_cast<device bfloat2*>(out+base+fr*256+ch)=bfloat2(l0>0?v0/l0:float2(0));
+    \\    *reinterpret_cast<device bfloat2*>(out+base+(fr+8)*256+ch)=bfloat2(l1>0?v1/l1:float2(0));
+    \\}
+;
+
 pub const specs: []const mlp.custom.KernelSpec = &.{
     .{ .name = "sushi_m5_kv_write", .source = store_source, .header = idx.fp8_header, .inputs = &.{ input("k", .bfloat16), input("v", .bfloat16), input("start", .int32) }, .outputs = &.{output("cache", .uint8)}, .params = &.{.{ .name = "FP8", .kind = .fc_bool }} },
     .{ .name = "sushi_m5_sparse_mqa", .source = attention_source, .header = idx.fp8_header, .inputs = &.{ input("q", .bfloat16), input("cache", .uint8), input("ids", .int32), input("start", .int32) }, .outputs = &.{output("out", .bfloat16)}, .params = &.{ .{ .name = "N_HEADS", .kind = .fc_int }, .{ .name = "FP8", .kind = .fc_bool } } },
     .{ .name = "sushi_m5_sparse_mqa_mma", .source = mma_source, .nax = true, .header = mma_header, .inputs = &.{ input("q", .bfloat16), input("cache", .uint8), input("ids", .int32), input("start", .int32) }, .outputs = &.{output("out", .bfloat16)}, .params = &.{ .{ .name = "N_HEADS", .kind = .fc_int }, .{ .name = "FP8", .kind = .fc_bool } } },
     .{ .name = "sushi_m5_sparse_mqa_split", .source = split_source, .header = idx.fp8_header, .inputs = &.{ input("q", .bfloat16), input("cache", .uint8), input("ids", .int32), input("start", .int32) }, .outputs = &.{ output("part_out", .float32), output("part_ml", .float32) }, .params = &.{ .{ .name = "N_HEADS", .kind = .fc_int }, .{ .name = "FP8", .kind = .fc_bool } } },
     .{ .name = "sushi_m5_sparse_mqa_reduce", .source = reduce_source, .inputs = &.{ input("part_out", .float32), input("part_ml", .float32) }, .outputs = &.{output("out", .bfloat16)}, .params = &.{.{ .name = "N_HEADS", .kind = .fc_int }} },
+    .{ .name = "sushi_m5_sparse_mqa_simd", .source = simd_source, .header = idx.fp8_header, .inputs = &.{ input("q", .bfloat16), input("cache", .uint8), input("ids", .int32), input("start", .int32) }, .outputs = &.{output("out", .bfloat16)}, .params = &.{ .{ .name = "N_HEADS", .kind = .fc_int }, .{ .name = "FP8", .kind = .fc_bool } } },
 };
 
 /// Auto-detects head count (16 Nano / 32 Flash) from `q` and FP8 (528 B) vs BF16 (1024 B) from `cache`.
@@ -400,7 +526,7 @@ fn attentionImpl(q: A, k: A, v: A, cache: A, p0: c_int, picks: ?A, dst: A) !A {
     var cfg: api.KernelConfig = .{};
     const inputs = [_]A{ q, cache, picks orelse start, start };
     switch (try attentionConfig(&cfg, t, n_heads, fp8, p0, @import("sushi_device").current().has(.matrix_g17))) {
-        inline 1, 2 => |i| return api.launchInto(try mlp.kernel(specs[i]), &inputs, &cfg, dst),
+        inline 1, 2, 5 => |i| return api.launchInto(try mlp.kernel(specs[i]), &inputs, &cfg, dst),
         3 => {
             const parts = try api.launch2(try mlp.kernel(specs[3]), &inputs, &cfg);
             defer for (parts) |part| api.free(part);
@@ -420,6 +546,13 @@ fn reduceConfig(cfg: *api.KernelConfig, t: c_int, n_heads: c_int) !void {
 fn attentionConfig(cfg: *api.KernelConfig, t: c_int, n_heads: c_int, fp8: bool, p0: c_int, nax: bool) !usize {
     const mma = nax and @rem(n_heads, 16) == 0 and t >= 16;
     const split = @rem(n_heads, 16) == 0 and t < 16 and p0 + t >= 256;
+    if (!nax and fp8 and @rem(n_heads, 16) == 0 and t >= 16) {
+        cfg.* = .{ .grid = .{ @divExact(n_heads, 16) * 128, t, 1 }, .group = .{ 128, 1, 1 } };
+        try cfg.addOutput(&.{ t, n_heads * 256 }, .bfloat16);
+        try cfg.addTemplate("N_HEADS", .{ .int = n_heads });
+        try cfg.addTemplate("FP8", .{ .boolean = fp8 });
+        return 5;
+    }
     if (split) {
         const splits: c_int = 8;
         // Keep enough independent groups for narrow decode. Wider batches share each decoded row.
@@ -578,8 +711,13 @@ test "mistral5 NoPE FP8 and BF16 row scales, causal mask and sparse gather" {
 test "mistral5 sparse MQA Nano and Flash launch geometry and cache modes" {
     try std.testing.expect(specs[2].nax);
     var scalar: api.KernelConfig = .{};
-    try std.testing.expectEqual(1, try attentionConfig(&scalar, 16, 32, true, 4096, false));
+    try std.testing.expectEqual(1, try attentionConfig(&scalar, 16, 32, false, 4096, false));
     try std.testing.expectEqual([3]c_int{ 32 * 256, 16, 1 }, scalar.grid);
+    var simd: api.KernelConfig = .{};
+    try std.testing.expectEqualStrings("sushi_m5_sparse_mqa_simd", specs[try attentionConfig(&simd, 16, 32, true, 4096, false)].name);
+    try std.testing.expectEqual([3]c_int{ 2 * 128, 16, 1 }, simd.grid);
+    try std.testing.expectEqual([3]c_int{ 128, 1, 1 }, simd.group);
+    try std.testing.expectEqual(1, try attentionConfig(&simd, 16, 17, true, 4096, false));
     for ([_]c_int{ 1, 2, 4, 8, 16, 32, 17 }) |heads| {
         for ([_]bool{ true, false }) |fp8| {
             for ([_]c_int{ 1, 2, 3, 5, 6, 7, 15, 16, 19 }) |t| {
@@ -648,6 +786,71 @@ test "mistral5 split MQA matches attendRef after BF16 rounding" {
         }
         try std.testing.expectEqualSlices(f32, &expected, &mergeRef(&parts).finish());
         @memset(&ids, -1);
+    }
+}
+
+test "mistral5 SIMD prefill MQA matches attendRef across the dense and sparse ranges" {
+    try api.requireGpu();
+    const was = api.engine.enabled;
+    api.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was);
+    const scope = api.enter(api.stream());
+    defer scope.end();
+    const heads = 16;
+    const t = 20;
+    const p0 = 2040;
+    const cap = p0 + t;
+    const a = std.testing.allocator;
+    var prng = std.Random.DefaultPrng.init(23);
+    const r = prng.random();
+    const cache_rows = try a.alloc(Row, cap);
+    defer a.free(cache_rows);
+    for (cache_rows) |*row| {
+        var k: [256]f32 = undefined;
+        var v: [256]f32 = undefined;
+        for (&k) |*x| x.* = r.floatNorm(f32) * 2;
+        for (&v) |*x| x.* = r.floatNorm(f32);
+        row.* = packRef(&k, &v);
+    }
+    const q_host = try a.alloc(u16, t * heads * 256);
+    defer a.free(q_host);
+    for (q_host) |*x| x.* = @intCast(@as(u32, @bitCast(mlp.bf(r.floatNorm(f32)))) >> 16);
+    const kv_host = try a.alloc(u16, t * 256);
+    defer a.free(kv_host);
+    for (kv_host) |*x| x.* = @intCast(@as(u32, @bitCast(mlp.bf(r.floatNorm(f32)))) >> 16);
+    // Rows past the 2048-key budget attend a shuffled pick list with a few holes.
+    const ids = try a.alloc(i32, t * idx.topk);
+    defer a.free(ids);
+    for (0..t) |row| {
+        const picks = ids[row * idx.topk ..][0..idx.topk];
+        for (picks, 0..) |*id, i| id.* = @intCast(i);
+        r.shuffle(i32, picks);
+        picks[3] = -1;
+        picks[700] = @intCast(p0 + row);
+    }
+    const cache = try api.newData(std.mem.sliceAsBytes(cache_rows).ptr, &.{ cap, fp8_row_bytes }, .uint8);
+    defer api.free(cache);
+    const q = try api.newData(q_host.ptr, &.{ t, heads * 256 }, .bfloat16);
+    defer api.free(q);
+    const kv = try api.newData(kv_host.ptr, &.{ t, 256 }, .bfloat16);
+    defer api.free(kv);
+    const picks = try api.newData(ids.ptr, &.{ t, idx.topk }, .int32);
+    defer api.free(picks);
+    const out = try attention(q, kv, kv, cache, p0, picks);
+    defer api.free(out);
+    const got = try api.data(u16, out);
+    @memcpy(std.mem.sliceAsBytes(cache_rows), try api.data(u8, cache));
+    for (0..t) |row| {
+        const visible = p0 + row + 1;
+        for (0..heads) |h| {
+            var query: [256]f32 = undefined;
+            for (&query, q_host[(row * heads + h) * 256 ..][0..256]) |*dst, bits| dst.* = @bitCast(@as(u32, bits) << 16);
+            const want = attendRef(&query, cache_rows, visible, if (visible > idx.topk) ids[row * idx.topk ..][0..idx.topk] else null);
+            for (want, got[(row * heads + h) * 256 ..][0..256]) |w, bits| {
+                const v: f32 = @bitCast(@as(u32, bits) << 16);
+                try std.testing.expect(@abs(v - w) <= 1.0 / 64.0 * @max(1, @abs(w)));
+            }
+        }
     }
 }
 
