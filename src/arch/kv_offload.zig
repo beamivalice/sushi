@@ -16,6 +16,13 @@ const model = @import("../model.zig");
 const registry = @import("registry.zig");
 const arch_config = @import("config.zig");
 const types = @import("../kv_offload/types.zig");
+const api = @import("../tensor/api.zig");
+const kv_offload_mod = @import("../kv_offload/mod.zig");
+const governor_mod = @import("../ssd_io_governor.zig");
+const timeline = @import("../timeline_trace.zig");
+const io_util = @import("../io_util.zig");
+
+const SlabId = kv_offload_mod.SlabId;
 
 const tags = std.enums.values(registry.Tag);
 
@@ -191,6 +198,1677 @@ pub fn planOnConfig(config: *model.ModelConfig, cfg: types.Config, kv_bits: u8, 
     config.kv_offload_active = true;
 }
 
+// ── Shared KV Offload Runtime Core (MLX-free, architecture-agnostic) ─────────────────────────────
+// Composable runtime primitives and comptime `OffloadEngine(Rt)` shared by architecture offload
+// runtimes bridging Cooler's `MTLSharedEvent` sync (`src/tensor/api.zig`) with `kv_offload.Manager`.
+
+pub const W_INFLIGHT = kv_offload_mod.window.W_INFLIGHT;
+pub const max_tail_frames: usize = 128;
+pub const max_batch_pages: usize = 128;
+pub const default_keep_unsealed_tails: u8 = 2;
+pub const job_queue_cap: usize = W_INFLIGHT * 2;
+pub const max_deferred_seals: usize = 256;
+
+/// `SUSHI_KV_OFFLOAD_DIRECT_LUT=0` forces Split-CB mode; any other value (or unset) allows it.
+pub fn directLutEnvOff() bool {
+    const v = std.c.getenv("SUSHI_KV_OFFLOAD_DIRECT_LUT") orelse return false;
+    return v[0] == '0' and v[1] == 0;
+}
+
+pub fn runtimeIo() std.Io {
+    return std.Io.Threaded.global_single_threaded.io();
+}
+
+pub const KvpPinGuard = struct {
+    ctx: ?*anyopaque,
+    entry_id: u64,
+    unpin_fn: *const fn (?*anyopaque, u64) void,
+};
+
+pub const TailFrame = struct {
+    page_id: u32 = 0,
+    slab: SlabId = types.invalid_slab,
+    mode: enum { sealed_file, pinned_direct } = .sealed_file,
+};
+
+pub fn TailTracker(comptime overflow_err: anyerror) type {
+    return struct {
+        const Self = @This();
+        frames: [max_tail_frames]TailFrame = @splat(.{}),
+        len: u8 = 0,
+
+        pub fn find(self: *const Self, page_id: u32) ?usize {
+            for (0..self.len) |i| {
+                if (self.frames[i].page_id == page_id) return i;
+            }
+            return null;
+        }
+
+        pub fn append(self: *Self, frame: TailFrame) !void {
+            if (self.len >= max_tail_frames) return overflow_err;
+            self.frames[self.len] = frame;
+            self.len += 1;
+        }
+
+        pub fn orderedRemove(self: *Self, idx: usize) TailFrame {
+            const out = self.frames[idx];
+            var i = idx;
+            while (i + 1 < self.len) : (i += 1) {
+                self.frames[i] = self.frames[i + 1];
+            }
+            self.len -= 1;
+            self.frames[self.len] = .{};
+            return out;
+        }
+    };
+}
+
+/// Per-(req_slot, layer_ord) offload bookkeeping shared across architectures.
+pub fn LayerState(comptime overflow_err: anyerror) type {
+    return struct {
+        used_rows: usize = 0,
+        direct_unsealed_hi: u32 = 0,
+        max_sealed_page: u32 = 0,
+        active: bool = false,
+        tails: TailTracker(overflow_err) = .{},
+        prev_pages: []u32 = &.{},
+        prev_pages_len: u32 = 0,
+    };
+}
+
+pub const DeferredSeal = struct {
+    slab: SlabId = types.invalid_slab,
+    ready_seq: u64 = 0,
+    req_slot: u8 = 0,
+    layer_ord: u8 = 0,
+    page_id: u32 = 0,
+};
+
+/// 64-slot atomic ring pairing worker `ev_cpu_ready` signal timestamps with GPU `waitReady` spans.
+pub const TimelineRing = struct {
+    ts: [64]std.atomic.Value(u64) = @splat(.init(0)),
+    seq: [64]std.atomic.Value(u64) = @splat(.init(0)),
+    layer: [64]std.atomic.Value(i32) = @splat(.init(-1)),
+
+    pub fn recordSignal(self: *TimelineRing, seq: u64, layer_id: i32, sig_ts: u64) void {
+        const idx = seq & 63;
+        self.ts[idx].store(sig_ts, .monotonic);
+        self.layer[idx].store(layer_id, .monotonic);
+        self.seq[idx].store(seq, .release);
+    }
+
+    pub fn recordWaitReady(self: *const TimelineRing, seq: u64, t0: u64) void {
+        const tl_end = timeline.nowNs();
+        const idx = seq & 63;
+        const matched = self.seq[idx].load(.acquire) == seq;
+        const sig_ts: ?u64 = if (matched) self.ts[idx].load(.monotonic) else null;
+        const layer_id: i32 = if (matched) self.layer[idx].load(.monotonic) else -1;
+        const dur = if (tl_end > t0) tl_end - t0 else 0;
+        timeline.recordKvWaitReady(t0, dur, layer_id, sig_ts);
+    }
+};
+
+/// Shared atomic runtime event counters (excluding `worker_errors`, which lives directly on each
+/// concrete runtime for test inspection compatibility).
+pub const AtomicCounters = struct {
+    jobs_resolved: std.atomic.Value(u64) = .init(0),
+    direct_lut_hits: std.atomic.Value(u64) = .init(0),
+    prefetches_issued: std.atomic.Value(u64) = .init(0),
+    prefetches_skipped_expert: std.atomic.Value(u64) = .init(0),
+    aborts: std.atomic.Value(u64) = .init(0),
+    direct_to_ssd_transitions: std.atomic.Value(u64) = .init(0),
+    tail_warmups: std.atomic.Value(u64) = .init(0),
+};
+
+/// Generation-stamped open-addressing hash table for worker-exclusive zero-alloc deduplication.
+pub const DedupTable = struct {
+    keys: []u32,
+    vals: []u32,
+    gen: []u32,
+    mask: u32,
+    epoch: u32 = 0,
+
+    pub const InternResult = struct {
+        idx: u32,
+        inserted: bool,
+    };
+
+    pub fn init(gpa: std.mem.Allocator, min_entries: usize) !DedupTable {
+        var ht_cap: usize = 64;
+        while (ht_cap < min_entries * 2) ht_cap *= 2;
+        const keys = try gpa.alloc(u32, ht_cap);
+        errdefer gpa.free(keys);
+        const vals = try gpa.alloc(u32, ht_cap);
+        errdefer gpa.free(vals);
+        const gen = try gpa.alloc(u32, ht_cap);
+        errdefer gpa.free(gen);
+        @memset(gen, 0);
+        return .{
+            .keys = keys,
+            .vals = vals,
+            .gen = gen,
+            .mask = @intCast(ht_cap - 1),
+        };
+    }
+
+    pub fn deinit(self: *DedupTable, gpa: std.mem.Allocator) void {
+        gpa.free(self.keys);
+        gpa.free(self.vals);
+        gpa.free(self.gen);
+        self.* = undefined;
+    }
+
+    pub inline fn nextEpoch(self: *DedupTable) u32 {
+        self.epoch +%= 1;
+        if (self.epoch == 0) {
+            @memset(self.gen, 0);
+            self.epoch = 1;
+        }
+        return self.epoch;
+    }
+
+    pub inline fn intern(self: *DedupTable, epoch: u32, key: u32, count: *u32, cap: usize) error{TooManyMisses}!InternResult {
+        const mask = self.mask;
+        var slot = (key *% 0x9E37_79B1) & mask;
+        while (true) {
+            if (self.gen[slot] != epoch) {
+                if (count.* >= cap) return error.TooManyMisses;
+                const assigned = count.*;
+                self.gen[slot] = epoch;
+                self.keys[slot] = key;
+                self.vals[slot] = assigned;
+                count.* = assigned + 1;
+                return .{ .idx = assigned, .inserted = true };
+            }
+            if (self.keys[slot] == key) {
+                return .{ .idx = self.vals[slot], .inserted = false };
+            }
+            slot = (slot + 1) & mask;
+        }
+    }
+};
+
+/// Mutex-guarded deferred tail seal queue that waits until `ev_gpu_step >= ready_seq` before
+/// exposing GPU-written slabs to the manager's evictor/flusher.
+pub const DeferredSealQueue = struct {
+    mu: std.Io.Mutex = .init,
+    items: [max_deferred_seals]DeferredSeal = @splat(.{}),
+    len: usize = 0,
+    count: std.atomic.Value(usize) = .init(0),
+
+    pub fn pushOrTry(self: *DeferredSealQueue, entry: DeferredSeal) bool {
+        const io_ = runtimeIo();
+        self.mu.lockUncancelable(io_);
+        defer self.mu.unlock(io_);
+        if (self.len < max_deferred_seals) {
+            self.items[self.len] = entry;
+            self.len += 1;
+            self.count.store(self.len, .release);
+            return true;
+        }
+        return false;
+    }
+
+    pub fn drainReady(self: *DeferredSealQueue, manager: *kv_offload_mod.Manager, observed_seq: u64) void {
+        if (self.count.load(.acquire) == 0) return;
+        const io_ = runtimeIo();
+        var to_seal: [32]SlabId = undefined;
+        while (true) {
+            var n: usize = 0;
+            self.mu.lockUncancelable(io_);
+            var i: usize = 0;
+            while (i < self.len and n < to_seal.len) {
+                if (self.items[i].ready_seq <= observed_seq) {
+                    to_seal[n] = self.items[i].slab;
+                    n += 1;
+                    self.len -= 1;
+                    self.items[i] = self.items[self.len];
+                } else {
+                    i += 1;
+                }
+            }
+            self.count.store(self.len, .release);
+            self.mu.unlock(io_);
+            if (n == 0) break;
+            for (to_seal[0..n]) |id| manager.sealTail(id);
+        }
+    }
+
+    pub fn flushForSlot(
+        self: *DeferredSealQueue,
+        manager: *kv_offload_mod.Manager,
+        req_slot: u8,
+        drop_from_page: ?u32,
+        release_all: bool,
+    ) void {
+        if (self.count.load(.acquire) == 0) return;
+        const io_ = runtimeIo();
+        var batch: [32]DeferredSeal = undefined;
+        while (true) {
+            var n: usize = 0;
+            self.mu.lockUncancelable(io_);
+            var i: usize = 0;
+            while (i < self.len and n < batch.len) {
+                if (self.items[i].req_slot == req_slot) {
+                    batch[n] = self.items[i];
+                    n += 1;
+                    self.len -= 1;
+                    self.items[i] = self.items[self.len];
+                } else {
+                    i += 1;
+                }
+            }
+            self.count.store(self.len, .release);
+            self.mu.unlock(io_);
+            if (n == 0) break;
+            for (batch[0..n]) |ds| {
+                const drop = release_all or (if (drop_from_page) |p| ds.page_id >= p else false);
+                if (drop) manager.releaseTail(ds.slab) else manager.sealTail(ds.slab);
+            }
+        }
+    }
+
+    pub fn flushAll(self: *DeferredSealQueue, manager: *kv_offload_mod.Manager) void {
+        if (self.count.load(.acquire) == 0) return;
+        const io_ = runtimeIo();
+        var batch: [32]DeferredSeal = undefined;
+        while (true) {
+            var n: usize = 0;
+            self.mu.lockUncancelable(io_);
+            while (self.len > 0 and n < batch.len) {
+                self.len -= 1;
+                batch[n] = self.items[self.len];
+                n += 1;
+            }
+            self.count.store(self.len, .release);
+            self.mu.unlock(io_);
+            if (n == 0) break;
+            for (batch[0..n]) |ds| manager.sealTail(ds.slab);
+        }
+    }
+};
+
+/// Bounded ring queue + completion watermark coordinating the main GPU encoder thread and the CPU
+/// Split-CB listener/resolver worker thread.
+pub fn JobQueue(comptime Job: type) type {
+    return struct {
+        const Self = @This();
+        mu: std.Io.Mutex = .init,
+        cv: std.Io.Condition = .init,
+        buf: [job_queue_cap]Job = @splat(.{}),
+        head: usize = 0,
+        tail: usize = 0,
+        len: usize = 0,
+        done_seq: u64 = 0,
+        stop: bool = false,
+        worker_busy: std.atomic.Value(bool) = .init(false),
+
+        pub fn enqueue(self: *Self, poisoned: *const std.atomic.Value(bool), job: Job) !void {
+            const io_ = runtimeIo();
+            self.mu.lockUncancelable(io_);
+            defer self.mu.unlock(io_);
+            while (self.len == job_queue_cap) {
+                if (self.stop or poisoned.load(.acquire)) return error.Poisoned;
+                self.cv.wait(io_, &self.mu) catch {};
+            }
+            self.buf[self.tail] = job;
+            self.tail = (self.tail + 1) % job_queue_cap;
+            self.len += 1;
+            self.cv.broadcast(io_);
+        }
+
+        pub fn popOrStop(self: *Self) ?Job {
+            const io_ = runtimeIo();
+            self.mu.lockUncancelable(io_);
+            while (self.len == 0 and !self.stop) {
+                self.cv.wait(io_, &self.mu) catch {};
+            }
+            if (self.stop) {
+                self.mu.unlock(io_);
+                return null;
+            }
+            const job = self.buf[self.head];
+            self.head = (self.head + 1) % job_queue_cap;
+            self.len -= 1;
+            self.worker_busy.store(true, .release);
+            self.cv.broadcast(io_);
+            self.mu.unlock(io_);
+            return job;
+        }
+
+        pub fn waitDone(self: *Self, seq: u64, poisoned: *const std.atomic.Value(bool)) void {
+            const io_ = runtimeIo();
+            self.mu.lockUncancelable(io_);
+            defer self.mu.unlock(io_);
+            while (self.done_seq < seq and !self.stop and !poisoned.load(.acquire)) {
+                self.cv.waitTimeout(io_, &self.mu, .{ .duration = .{
+                    .raw = .fromNanoseconds(50 * std.time.ns_per_ms),
+                    .clock = .awake,
+                } }) catch {};
+            }
+        }
+
+        pub fn signalStop(self: *Self) void {
+            const io_ = runtimeIo();
+            self.mu.lockUncancelable(io_);
+            self.stop = true;
+            self.cv.broadcast(io_);
+            self.mu.unlock(io_);
+        }
+    };
+}
+
+/// Owns the six shared GPU-visible `MTLStorageModeShared` slabs common to every slab-paged
+/// offload runtime: `slab_pool`, `page_lut`, decode/verify `phys` + `topk_stage` rings, and
+/// single-slot `prefill_phys` + `prefill_topk_stage` buffers.
+pub const SlabPool = struct {
+    slab_pool_ext: *api.ExternalSlab,
+    slab_pool_arr: api.Arr,
+    page_lut_ext: *api.ExternalSlab,
+    page_lut_arr: api.Arr,
+    phys_ext: *api.ExternalSlab,
+    topk_stage_ext: *api.ExternalSlab,
+    prefill_phys_ext: *api.ExternalSlab,
+    prefill_topk_stage_ext: *api.ExternalSlab,
+    phys_per_window: u32,
+    prefill_phys_cap: u32,
+
+    pub fn init(
+        n_slabs: u32,
+        page_bytes: u32,
+        max_slots: u8,
+        n_layers: u32,
+        max_pages: u32,
+        phys_per_window: u32,
+        prefill_phys_cap: u32,
+    ) !SlabPool {
+        const pool_bytes: usize = @as(usize, n_slabs) * @as(usize, page_bytes);
+        const slab_pool_ext = try api.allocExternalSlab(pool_bytes);
+        errdefer api.freeExternalSlab(slab_pool_ext);
+        const slab_pool_arr = try api.wrapExternalSlab(
+            slab_pool_ext,
+            0,
+            &.{ @intCast(n_slabs), @intCast(page_bytes) },
+            .uint8,
+        );
+        errdefer api.free(slab_pool_arr);
+
+        const lut_elems: usize = @as(usize, max_slots) * @as(usize, n_layers) * @as(usize, max_pages);
+        const lut_bytes: usize = @max(lut_elems * @sizeOf(i32), 4096);
+        const page_lut_ext = try api.allocExternalSlab(lut_bytes);
+        errdefer api.freeExternalSlab(page_lut_ext);
+        @memset(page_lut_ext.bytes(), 0xFF);
+        const page_lut_arr = try api.wrapExternalSlab(page_lut_ext, 0, &.{@intCast(lut_elems)}, .int32);
+        errdefer api.free(page_lut_arr);
+
+        const phys_bytes: usize = @max(@as(usize, W_INFLIGHT) * @as(usize, phys_per_window) * @sizeOf(i32), 4096);
+        const phys_ext = try api.allocExternalSlab(phys_bytes);
+        errdefer api.freeExternalSlab(phys_ext);
+        @memset(phys_ext.bytes(), 0xFF);
+
+        const topk_stage_ext = try api.allocExternalSlab(phys_bytes);
+        errdefer api.freeExternalSlab(topk_stage_ext);
+        @memset(topk_stage_ext.bytes(), 0xFF);
+
+        const prefill_bytes: usize = @max(@as(usize, prefill_phys_cap) * @sizeOf(i32), 4096);
+        const prefill_phys_ext = try api.allocExternalSlab(prefill_bytes);
+        errdefer api.freeExternalSlab(prefill_phys_ext);
+        @memset(prefill_phys_ext.bytes(), 0xFF);
+
+        const prefill_topk_stage_ext = try api.allocExternalSlab(prefill_bytes);
+        errdefer api.freeExternalSlab(prefill_topk_stage_ext);
+        @memset(prefill_topk_stage_ext.bytes(), 0xFF);
+
+        return .{
+            .slab_pool_ext = slab_pool_ext,
+            .slab_pool_arr = slab_pool_arr,
+            .page_lut_ext = page_lut_ext,
+            .page_lut_arr = page_lut_arr,
+            .phys_ext = phys_ext,
+            .topk_stage_ext = topk_stage_ext,
+            .prefill_phys_ext = prefill_phys_ext,
+            .prefill_topk_stage_ext = prefill_topk_stage_ext,
+            .phys_per_window = phys_per_window,
+            .prefill_phys_cap = prefill_phys_cap,
+        };
+    }
+
+    pub fn deinit(self: *SlabPool, comptime sync: bool) void {
+        api.free(self.slab_pool_arr);
+        api.free(self.page_lut_arr);
+        const freeExt = if (sync) api.freeExternalSlab else api.freeExternalSlabNoSync;
+        freeExt(self.prefill_topk_stage_ext);
+        freeExt(self.prefill_phys_ext);
+        freeExt(self.topk_stage_ext);
+        freeExt(self.phys_ext);
+        freeExt(self.page_lut_ext);
+        freeExt(self.slab_pool_ext);
+    }
+
+    pub const StagedTopk = struct {
+        topk_ptr: usize,
+        phys: api.Arr,
+    };
+
+    /// Copies `picks` into the persistent `.mapped` staging slab and wraps the corresponding
+    /// output `phys` view BEFORE ring commit / `next_seq` bump (zero `PlanEscape`).
+    pub fn stageTopkAndWrapPhys(
+        self: *const SlabPool,
+        use_prefill: bool,
+        win_idx: u32,
+        shape: []const c_int,
+        picks: api.Arr,
+    ) !StagedTopk {
+        const stage_ext = if (use_prefill) self.prefill_topk_stage_ext else self.topk_stage_ext;
+        const phys_ext = if (use_prefill) self.prefill_phys_ext else self.phys_ext;
+        const byte_off: usize = if (use_prefill) 0 else @as(usize, win_idx) * @as(usize, self.phys_per_window) * @sizeOf(i32);
+        const dst_stage = try api.wrapExternalSlab(stage_ext, byte_off, shape, .int32);
+        defer api.free(dst_stage);
+        try api.copyInto(dst_stage, picks);
+        const phys = try api.wrapExternalSlab(phys_ext, byte_off, shape, .int32);
+        return .{ .topk_ptr = @intFromPtr(stage_ext.ptr) + byte_off, .phys = phys };
+    }
+};
+
+pub const SyncBundle = struct {
+    manager: *kv_offload_mod.Manager,
+    ev_gpu_step: api.SharedEvent,
+    ev_cpu_ready: api.SharedEvent,
+    listener: api.SharedEventListener,
+
+    pub fn init(gpa: std.mem.Allocator, mgr_opts: kv_offload_mod.Options) !SyncBundle {
+        const manager = try kv_offload_mod.Manager.create(gpa, mgr_opts);
+        errdefer manager.destroy();
+        const ev_gpu_step = try api.newSharedEvent();
+        errdefer ev_gpu_step.release();
+        const ev_cpu_ready = try api.newSharedEvent();
+        errdefer ev_cpu_ready.release();
+        const listener = try api.SharedEventListener.init();
+        return .{
+            .manager = manager,
+            .ev_gpu_step = ev_gpu_step,
+            .ev_cpu_ready = ev_cpu_ready,
+            .listener = listener,
+        };
+    }
+
+    pub fn deinit(self: *SyncBundle) void {
+        self.listener.deinit();
+        self.ev_cpu_ready.release();
+        self.ev_gpu_step.release();
+        self.manager.destroy();
+    }
+};
+
+pub const EngineConfig = struct {
+    max_slots_cap: usize,
+    max_layers_cap: usize,
+    tail_overflow_err: anyerror,
+    worker_err: anyerror,
+    fast_tail_truncate: bool = false,
+    write_host_keep_all_tails: bool = true,
+    write_host_check_transition: bool = true,
+    has_prefill_retain_seq: bool = false,
+};
+
+/// Comptime-parameterized KV offload runtime engine shared across architectures.
+/// `Rt` provides `pub const engine_cfg: EngineConfig`, `pub const Job: type`, and the arch hooks
+/// `rowsPerSlab`, `resolveJob`, `prefetchNextLayer` (plus optional `shouldInjectPoolExhausted`).
+pub fn OffloadEngine(comptime Rt: type) type {
+    const cfg: EngineConfig = Rt.engine_cfg;
+    const Layer = LayerState(cfg.tail_overflow_err);
+
+    return struct {
+        const E = @This();
+
+        pub fn initLayers(gpa: std.mem.Allocator, n_pairs: usize, prev_cap: u32) ![]Layer {
+            const layers = try gpa.alloc(Layer, n_pairs);
+            errdefer gpa.free(layers);
+            for (layers) |*ls| ls.* = .{};
+            errdefer for (layers) |*ls| if (ls.prev_pages.len != 0) gpa.free(ls.prev_pages);
+            for (layers) |*ls| {
+                ls.prev_pages = try gpa.alloc(u32, prev_cap);
+                @memset(ls.prev_pages, 0);
+            }
+            return layers;
+        }
+
+        pub fn deinitLayers(gpa: std.mem.Allocator, layers: []Layer) void {
+            for (layers) |*ls| if (ls.prev_pages.len != 0) gpa.free(ls.prev_pages);
+            gpa.free(layers);
+        }
+
+        pub fn activeSlotCount(rt: *const Rt) u32 {
+            var n: u32 = 0;
+            for (rt.slot_free[0..rt.max_slots]) |free| {
+                if (!free) n += 1;
+            }
+            return @max(n, 1);
+        }
+
+        pub fn lutBase(rt: *const Rt, req_slot: u8, layer_ord: u8) usize {
+            return ((@as(usize, req_slot) * @as(usize, rt.n_layers)) + layer_ord) * @as(usize, rt.max_pages);
+        }
+
+        pub fn lutPtr(rt: *Rt, req_slot: u8, layer_ord: u8, page: u32) *i32 {
+            const all: [*]i32 = @ptrCast(@alignCast(rt.slabs.page_lut_ext.ptr));
+            return &all[lutBase(rt, req_slot, layer_ord) + page];
+        }
+
+        pub fn layerState(rt: *Rt, req_slot: u8, layer_ord: u8) *Layer {
+            return &rt.layers[@as(usize, req_slot) * @as(usize, rt.n_layers) + layer_ord];
+        }
+
+        pub fn layerStateConst(rt: *const Rt, req_slot: u8, layer_ord: u8) *const Layer {
+            return &rt.layers[@as(usize, req_slot) * @as(usize, rt.n_layers) + layer_ord];
+        }
+
+        pub fn setKvpPin(rt: *Rt, slot: u8, pin: ?KvpPinGuard) void {
+            const previous = rt.kvp_pins[slot];
+            rt.kvp_pins[slot] = pin;
+            if (previous) |old| old.unpin_fn(old.ctx, old.entry_id);
+        }
+
+        pub fn recordDirectHit(rt: *Rt, layer_ord: u8) void {
+            _ = rt.ctr.direct_lut_hits.fetchAdd(1, .acq_rel);
+            if (timeline.enabled()) {
+                const now = timeline.nowNs();
+                timeline.recordKvResolve(now, 0, @intCast(layer_ord), true, 0, 0, now);
+            }
+        }
+
+        // ── Worker Lifecycle & Cooler Hooks ──────────────────────────────────────────────────
+
+        pub fn startWorkerAndHooks(rt: *Rt) !void {
+            rt.worker = try std.Thread.spawn(.{}, workerMain, .{rt});
+            errdefer stopWorker(rt);
+            if (rt.register_cooler_hooks) {
+                rt.cooler_hook.register(.{
+                    .abort_fn = abortCallback,
+                    .reset_fn = resetCallback,
+                    .inflight_fn = inflightCallback,
+                    .drain_fn = drainCallback,
+                    .ctx = rt,
+                });
+            }
+        }
+
+        pub fn stopWorker(rt: *Rt) void {
+            rt.q.signalStop();
+            rt.listener.abort();
+            if (rt.worker) |th| {
+                th.join();
+                rt.worker = null;
+            }
+        }
+
+        /// Stops the worker and releases manager, KVP pins, listener, and shared events.
+        /// Caller syncs GPU and unregisters `cooler_hook` beforehand, and frees slabs/scratch after.
+        pub fn deinitManagerAndEvents(rt: *Rt) void {
+            rt.manager.destroy();
+            for (0..rt.max_slots) |slot| setKvpPin(rt, @intCast(slot), null);
+            rt.listener.deinit();
+            rt.ev_cpu_ready.release();
+            rt.ev_gpu_step.release();
+        }
+
+        pub fn resetCallback(raw: ?*anyopaque) void {
+            const rt: *Rt = @ptrCast(@alignCast(raw.?));
+            if (rt.poisoned.load(.acquire)) resetAfterAbort(rt);
+        }
+
+        pub fn abortCallback(raw: *anyopaque, failed_seq: u64) void {
+            const rt: *Rt = @ptrCast(@alignCast(raw));
+            rt.poisoned.store(true, .release);
+            _ = rt.ctr.aborts.fetchAdd(1, .acq_rel);
+            rt.manager.poison();
+            const io_ = runtimeIo();
+            rt.q.mu.lockUncancelable(io_);
+            const watermark = @max(
+                failed_seq,
+                rt.next_seq_atomic.load(.acquire),
+                rt.ev_gpu_step.signaledValue(),
+                rt.ev_cpu_ready.signaledValue(),
+            );
+            const target_ready = watermark + 65536;
+            if (target_ready > rt.ev_cpu_ready.signaledValue()) {
+                rt.ev_cpu_ready.setSignaledValue(target_ready);
+            }
+            rt.listener.abort();
+            if (!rt.q.worker_busy.load(.acquire) and rt.q.len == 0) {
+                rt.manager.abort();
+            }
+            rt.q.cv.broadcast(io_);
+            rt.q.mu.unlock(io_);
+        }
+
+        pub fn inflightCallback(raw: *anyopaque) bool {
+            const rt: *Rt = @ptrCast(@alignCast(raw));
+            const io_ = runtimeIo();
+            rt.q.mu.lockUncancelable(io_);
+            defer rt.q.mu.unlock(io_);
+            if (rt.q.worker_busy.load(.acquire) or rt.q.len > 0) return true;
+            return rt.manager.ring.heldPins() > 0;
+        }
+
+        pub fn drainCallback(raw: *anyopaque) void {
+            const rt: *Rt = @ptrCast(@alignCast(raw));
+            flushEpoch(rt) catch {};
+        }
+
+        pub fn resetAfterAbort(rt: *Rt) void {
+            const io_ = runtimeIo();
+            rt.q.mu.lockUncancelable(io_);
+            rt.q.head = 0;
+            rt.q.tail = 0;
+            rt.q.len = 0;
+            while (rt.q.worker_busy.load(.acquire)) {
+                rt.q.cv.waitTimeout(io_, &rt.q.mu, .{ .duration = .{
+                    .raw = .fromNanoseconds(50 * std.time.ns_per_ms),
+                    .clock = .awake,
+                } }) catch {};
+            }
+            for (0..@as(usize, rt.max_slots)) |slot| {
+                rt.seals.flushForSlot(rt.manager, @intCast(slot), null, true);
+            }
+            rt.manager.abort();
+            rt.last_prefill_seq = 0;
+            if (comptime cfg.has_prefill_retain_seq) rt.prefill_retain_seq = 0;
+            const base_seq = @max(rt.next_seq, rt.ev_gpu_step.signaledValue(), rt.ev_cpu_ready.signaledValue()) + 1;
+            rt.next_seq = base_seq;
+            rt.next_seq_atomic.store(base_seq, .release);
+            rt.ev_gpu_step.setSignaledValue(base_seq);
+            rt.ev_cpu_ready.setSignaledValue(base_seq);
+            rt.worker_errors.store(0, .release);
+            rt.manager.ring.reset(base_seq);
+            rt.listener.resetAbort();
+            rt.poisoned.store(false, .release);
+            rt.q.done_seq = base_seq;
+            rt.q.mu.unlock(io_);
+        }
+
+        pub fn canAccommodateConcurrency(rt: *const Rt, new_conc: u32) bool {
+            if (new_conc == 0 or new_conc > cfg.max_slots_cap or new_conc > rt.max_slots) return false;
+            return @as(u64, rt.n_slabs) >= rt.geometry.requiredSlabs(new_conc, rt.lru_headroom_slabs);
+        }
+
+        pub fn maxAdmittedConcurrency(rt: *const Rt) u32 {
+            var admitted: u32 = 0;
+            var c: u32 = 1;
+            while (c <= rt.max_slots) : (c += 1) {
+                if (!canAccommodateConcurrency(rt, c)) break;
+                admitted = c;
+            }
+            return admitted;
+        }
+
+        // ── Slot Lifecycle ───────────────────────────────────────────────────────────────────
+
+        pub fn allocSlot(rt: *Rt) !u8 {
+            for (0..@as(usize, rt.max_slots)) |i| {
+                if (rt.slot_free[i]) {
+                    rt.slot_free[i] = false;
+                    const slot: u8 = @intCast(i);
+                    const gen = rt.next_req_gen;
+                    rt.next_req_gen +%= 1;
+                    if (rt.next_req_gen == 0) rt.next_req_gen = 1;
+                    rt.slot_req_gen[i] = gen;
+                    rt.manager.beginRequest(slot, gen, null) catch |e| {
+                        rt.slot_free[i] = true;
+                        return e;
+                    };
+                    for (0..@as(usize, rt.n_layers)) |k| {
+                        const ls = layerState(rt, slot, @intCast(k));
+                        ls.used_rows = 0;
+                        ls.direct_unsealed_hi = 0;
+                        ls.max_sealed_page = 0;
+                        ls.active = true;
+                        ls.tails = .{};
+                        ls.prev_pages_len = 0;
+                    }
+                    return slot;
+                }
+            }
+            return error.NoSlots;
+        }
+
+        fn clearLayerState(rt: *Rt, req_slot: u8, ord: u8, active_after: bool, truncate_mgr: bool) !void {
+            releaseDirectUnsealedPages(rt, req_slot, ord, 0, false);
+            const ls = layerState(rt, req_slot, ord);
+            for (ls.tails.frames[0..ls.tails.len]) |f| rt.manager.releaseTail(f.slab);
+            ls.tails = .{};
+            if (truncate_mgr) _ = try rt.manager.truncateLayer(req_slot, ord, 0);
+            const all_lut: [*]i32 = @ptrCast(@alignCast(rt.slabs.page_lut_ext.ptr));
+            @memset(all_lut[lutBase(rt, req_slot, ord)..][0..rt.max_pages], -1);
+            ls.used_rows = 0;
+            ls.direct_unsealed_hi = 0;
+            ls.max_sealed_page = 0;
+            ls.active = active_after;
+            ls.prev_pages_len = 0;
+        }
+
+        pub fn freeSlot(rt: *Rt, req_slot: u8) void {
+            if (req_slot >= rt.max_slots or rt.slot_free[req_slot]) return;
+            flushEpoch(rt) catch {};
+            rt.seals.flushForSlot(rt.manager, req_slot, null, true);
+            for (0..@as(usize, rt.n_layers)) |k| clearLayerState(rt, req_slot, @intCast(k), false, false) catch {};
+            _ = rt.manager.endRequest(req_slot, null) catch {};
+            setKvpPin(rt, req_slot, null);
+            rt.slot_free[req_slot] = true;
+        }
+
+        pub fn resetSlot(rt: *Rt, req_slot: u8) !void {
+            if (api.core_mod.dryOn()) return;
+            if (req_slot >= rt.max_slots) return error.InvalidSlot;
+            if (rt.slot_free[req_slot]) {
+                for (0..@as(usize, rt.n_layers)) |k| {
+                    const ls = layerState(rt, req_slot, @intCast(k));
+                    ls.used_rows = 0;
+                    ls.direct_unsealed_hi = 0;
+                    ls.max_sealed_page = 0;
+                    ls.prev_pages_len = 0;
+                }
+                return;
+            }
+            flushEpoch(rt) catch {};
+            rt.seals.flushForSlot(rt.manager, req_slot, null, true);
+            for (0..@as(usize, rt.n_layers)) |k| {
+                clearLayerState(rt, req_slot, @intCast(k), true, true) catch {};
+            }
+            setKvpPin(rt, req_slot, null);
+        }
+
+        pub fn resetAllSlots(rt: *Rt) void {
+            for (0..@as(usize, rt.max_slots)) |i| {
+                if (!rt.slot_free[i]) resetSlot(rt, @intCast(i)) catch {};
+            }
+        }
+
+        // ── Direct-LUT Helpers & Transition ──────────────────────────────────────────────────
+
+        pub fn releaseDirectUnsealedPages(rt: *Rt, req_slot: u8, layer_ord: u8, from_page: u32, commit_seal: bool) void {
+            const ls = layerState(rt, req_slot, layer_ord);
+            const lut_base = lutBase(rt, req_slot, layer_ord);
+            const all_lut: [*]i32 = @ptrCast(@alignCast(rt.slabs.page_lut_ext.ptr));
+            const hi: usize = @min(@as(usize, ls.direct_unsealed_hi), @as(usize, rt.max_pages));
+            if (@as(usize, from_page) < hi) {
+                var pg: usize = from_page;
+                while (pg < hi) : (pg += 1) {
+                    const raw_id = all_lut[lut_base + pg];
+                    if (raw_id >= 0 and ls.tails.find(@intCast(pg)) == null) {
+                        if (commit_seal) {
+                            rt.manager.sealTail(@intCast(raw_id));
+                            ls.max_sealed_page = @max(ls.max_sealed_page, @as(u32, @intCast(pg + 1)));
+                        } else {
+                            rt.manager.releaseTail(@intCast(raw_id));
+                        }
+                    }
+                    all_lut[lut_base + pg] = -1;
+                }
+            }
+            if (from_page < ls.direct_unsealed_hi) ls.direct_unsealed_hi = from_page;
+        }
+
+        pub fn ageDirectTails(ls: *Layer, before_page: u32, keep: usize) void {
+            var i: usize = 0;
+            while (i < ls.tails.len and @as(usize, ls.tails.len) > keep) {
+                const f = ls.tails.frames[i];
+                if (f.page_id < before_page) {
+                    const removed = ls.tails.orderedRemove(i);
+                    ls.direct_unsealed_hi = @max(ls.direct_unsealed_hi, removed.page_id + 1);
+                } else {
+                    i += 1;
+                }
+            }
+        }
+
+        pub fn minHeadroom(rt: *const Rt) u32 {
+            return @max(rt.lru_headroom_slabs, 4) + @as(u32, rt.n_layers) * @as(u32, rt.max_slots);
+        }
+
+        pub fn shouldTransition(rt: *Rt) bool {
+            if (!rt.direct_lut_enabled) return false;
+            if (rt.manager.stats().evictions > 0) return true;
+            return rt.manager.stats().free_slabs <= minHeadroom(rt);
+        }
+
+        fn sealOldestFullTail(rt: *Rt, ls: *Layer, full_pages: u32) bool {
+            var i: usize = 0;
+            while (i < ls.tails.len) : (i += 1) {
+                if (ls.tails.frames[i].page_id < full_pages) {
+                    const removed = ls.tails.orderedRemove(i);
+                    rt.manager.sealTail(removed.slab);
+                    ls.max_sealed_page = @max(ls.max_sealed_page, removed.page_id + 1);
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        pub fn transitionDirectToSsd(rt: *Rt) void {
+            if (!rt.direct_lut_enabled) return;
+            flushEpoch(rt) catch {};
+            rt.seals.flushAll(rt.manager);
+            const keep: u32 = rt.keep_unsealed_tails;
+            const all_lut: [*]i32 = @ptrCast(@alignCast(rt.slabs.page_lut_ext.ptr));
+            for (0..@as(usize, rt.max_slots)) |slot| {
+                const slot_u8: u8 = @intCast(slot);
+                for (0..@as(usize, rt.n_layers)) |k| {
+                    const ord: u8 = @intCast(k);
+                    const ls = layerState(rt, slot_u8, ord);
+                    const lut = lutBase(rt, slot_u8, ord);
+                    if (rt.slot_free[slot] or (ls.direct_unsealed_hi == 0 and ls.tails.len == 0)) {
+                        @memset(all_lut[lut..][0..rt.max_pages], -1);
+                        ls.direct_unsealed_hi = 0;
+                        continue;
+                    }
+                    const orig_hi = ls.direct_unsealed_hi;
+                    const rps: usize = rt.rowsPerSlab(ord);
+                    const full_pages: u32 = @intCast(ls.used_rows / rps);
+                    const hi: usize = @min(@as(usize, orig_hi), @as(usize, rt.max_pages));
+                    var pg: usize = 0;
+                    while (pg < hi) : (pg += 1) {
+                        const raw_id = all_lut[lut + pg];
+                        if (raw_id >= 0 and ls.tails.find(@intCast(pg)) == null) {
+                            if (pg < full_pages) {
+                                rt.manager.sealTail(@intCast(raw_id));
+                                ls.max_sealed_page = @max(ls.max_sealed_page, @as(u32, @intCast(pg + 1)));
+                            } else if (ls.used_rows > 0 and pg == (ls.used_rows - 1) / rps) {
+                                if (@as(usize, ls.tails.len) >= max_tail_frames) {
+                                    _ = sealOldestFullTail(rt, ls, full_pages);
+                                }
+                                ls.tails.append(.{ .page_id = @intCast(pg), .slab = @intCast(raw_id), .mode = .sealed_file }) catch {
+                                    rt.manager.sealTail(@intCast(raw_id));
+                                    ls.max_sealed_page = @max(ls.max_sealed_page, @as(u32, @intCast(pg + 1)));
+                                };
+                            } else if (@as(u64, pg) * rps >= ls.used_rows) {
+                                rt.manager.releaseTail(@intCast(raw_id));
+                            } else {
+                                rt.manager.sealTail(@intCast(raw_id));
+                                ls.max_sealed_page = @max(ls.max_sealed_page, @as(u32, @intCast(pg + 1)));
+                            }
+                        }
+                        all_lut[lut + pg] = -1;
+                    }
+                    const seal_below: u32 = @min(if (orig_hi > keep) orig_hi - keep else 0, full_pages);
+                    var i: usize = 0;
+                    while (i < ls.tails.len) {
+                        const f = ls.tails.frames[i];
+                        if (f.page_id < seal_below) {
+                            const removed = ls.tails.orderedRemove(i);
+                            rt.manager.sealTail(removed.slab);
+                            ls.max_sealed_page = @max(ls.max_sealed_page, removed.page_id + 1);
+                        } else {
+                            ls.tails.frames[i].mode = .sealed_file;
+                            i += 1;
+                        }
+                    }
+                    @memset(all_lut[lut..][0..rt.max_pages], -1);
+                    ls.direct_unsealed_hi = 0;
+                }
+            }
+            rt.direct_lut_enabled = false;
+            _ = rt.ctr.direct_to_ssd_transitions.fetchAdd(1, .acq_rel);
+        }
+
+        pub fn canDirectLut(rt: *const Rt, req_slot: u8, layer_ord: u8, end_row: usize) bool {
+            if (!rt.direct_lut_enabled) return false;
+            if (req_slot >= rt.max_slots or layer_ord >= rt.n_layers) return false;
+            if (end_row == 0) return false;
+            const rps = rt.rowsPerSlab(layer_ord);
+            const pages = (end_row + rps - 1) / rps;
+            if (pages > rt.max_pages) return false;
+            const ls = layerStateConst(rt, req_slot, layer_ord);
+            return @as(u64, ls.direct_unsealed_hi) >= pages;
+        }
+
+        // ── Deferred Seals ───────────────────────────────────────────────────────────────────
+
+        pub fn deferSeal(rt: *Rt, req_slot: u8, layer_ord: u8, page_id: u32, slab: SlabId, ready_seq: u64) void {
+            const ls = layerState(rt, req_slot, layer_ord);
+            ls.max_sealed_page = @max(ls.max_sealed_page, page_id + 1);
+            if (ready_seq == 0 or rt.ev_gpu_step.signaledValue() >= ready_seq) {
+                rt.manager.sealTail(slab);
+                return;
+            }
+            const entry: DeferredSeal = .{
+                .slab = slab,
+                .ready_seq = ready_seq,
+                .req_slot = req_slot,
+                .layer_ord = layer_ord,
+                .page_id = page_id,
+            };
+            if (rt.seals.pushOrTry(entry)) return;
+            rt.seals.drainReady(rt.manager, rt.ev_gpu_step.signaledValue());
+            if (rt.seals.pushOrTry(entry)) return;
+            if (ready_seq > rt.next_seq) {
+                rt.next_seq = ready_seq;
+                rt.next_seq_atomic.store(ready_seq, .release);
+                api.encodeExternalSignal(rt.ev_gpu_step, ready_seq) catch {};
+            }
+            _ = rt.ev_gpu_step.waitHybrid(ready_seq, api.SharedEvent.default_spin_us, 5000, &rt.poisoned);
+            rt.seals.drainReady(rt.manager, rt.ev_gpu_step.signaledValue());
+            rt.manager.sealTail(slab);
+        }
+
+        // ── Append Tail Allocation & Sealing ─────────────────────────────────────────────────
+
+        pub fn collectTailPages(
+            rt: *Rt,
+            req_slot: u8,
+            layer_ord: u8,
+            start_row: usize,
+            n_rows: usize,
+            phys_pages_out: *[max_batch_pages]i32,
+            n_phys_out: *usize,
+            transition_out: *bool,
+        ) !usize {
+            const rps: usize = rt.rowsPerSlab(layer_ord);
+            const start_page: u32 = @intCast(start_row / rps);
+            const end_row: usize = start_row + n_rows;
+            const end_page: u32 = @intCast((end_row - 1) / rps);
+            if (end_page >= rt.max_pages) return error.PageOutOfRange;
+            if (shouldTransition(rt)) transitionDirectToSsd(rt);
+            const ls = layerState(rt, req_slot, layer_ord);
+
+            // Pre-allocation pressure check: leave Direct-LUT or drain deferred seals BEFORE allocating.
+            {
+                var need_new: u32 = 0;
+                var pp: u32 = start_page;
+                while (pp <= end_page) : (pp += 1) {
+                    if (ls.tails.find(pp) != null) continue;
+                    if (rt.direct_lut_enabled and pp < rt.max_pages and lutPtr(rt, req_slot, layer_ord, pp).* >= 0) continue;
+                    need_new += 1;
+                }
+                const stats_now = rt.manager.stats();
+                const active_slots: u64 = @max(@as(u64, activeSlotCount(rt)), 1);
+                const window_slabs: u64 = active_slots * @as(u64, rt.geometry.max_unique_pages_per_window) * @as(u64, rt.geometry.max_pinned_windows);
+                const headroom: u64 = @as(u64, need_new) + window_slabs + @as(u64, rt.lru_headroom_slabs);
+                if (rt.direct_lut_enabled) {
+                    if (@as(u64, stats_now.free_slabs) <= headroom) transitionDirectToSsd(rt);
+                } else if (rt.seals.count.load(.acquire) > 0 and @as(u64, stats_now.free_slabs) < headroom) {
+                    try flushEpoch(rt);
+                }
+            }
+
+            var n_phys: usize = 0;
+            var transition = false;
+            var p: u32 = start_page;
+            while (p <= end_page) : (p += 1) {
+                const split_for_tails = !rt.direct_lut_enabled and @as(usize, ls.tails.len) >= max_tail_frames and ls.tails.find(p) == null and n_phys > 0;
+                if (n_phys >= max_batch_pages or split_for_tails) break;
+                if (ls.tails.find(p)) |idx| {
+                    phys_pages_out[n_phys] = @intCast(ls.tails.frames[idx].slab);
+                } else if (rt.direct_lut_enabled and p < rt.max_pages and lutPtr(rt, req_slot, layer_ord, p).* >= 0) {
+                    phys_pages_out[n_phys] = lutPtr(rt, req_slot, layer_ord, p).*;
+                } else {
+                    const injected = comptime @hasDecl(Rt, "shouldInjectPoolExhausted");
+                    const alloc_res = if (injected and rt.shouldInjectPoolExhausted(p))
+                        error.PoolExhausted
+                    else
+                        rt.manager.allocTail(req_slot, layer_ord, p);
+                    const slab = alloc_res catch |e| blk: {
+                        if (e != error.PoolExhausted) return e;
+                        if (rt.direct_lut_enabled and n_phys > 0) {
+                            transition = true;
+                            break;
+                        }
+                        if (rt.direct_lut_enabled) transitionDirectToSsd(rt);
+                        break :blk try rt.manager.allocTail(req_slot, layer_ord, p);
+                    };
+                    errdefer rt.manager.releaseTail(slab);
+                    if (rt.direct_lut_enabled and @as(usize, ls.tails.len) >= max_tail_frames) {
+                        const keep_cap = @min(@as(usize, rt.keep_unsealed_tails), max_tail_frames - 1);
+                        ageDirectTails(ls, start_page, keep_cap);
+                        if (@as(usize, ls.tails.len) >= max_tail_frames) ageDirectTails(ls, p, keep_cap);
+                    }
+                    try ls.tails.append(.{
+                        .page_id = p,
+                        .slab = slab,
+                        .mode = if (rt.direct_lut_enabled) .pinned_direct else .sealed_file,
+                    });
+                    phys_pages_out[n_phys] = @intCast(slab);
+                    if (rt.direct_lut_enabled) {
+                        lutPtr(rt, req_slot, layer_ord, p).* = @intCast(slab);
+                        ls.direct_unsealed_hi = @max(ls.direct_unsealed_hi, p + 1);
+                    }
+                }
+                n_phys += 1;
+            }
+            n_phys_out.* = n_phys;
+            transition_out.* = transition;
+            return @min(n_phys * rps - start_row % rps, n_rows);
+        }
+
+        pub fn finishAppendTails(rt: *Rt, req_slot: u8, layer_ord: u8, end_row: usize) void {
+            const ls = layerState(rt, req_slot, layer_ord);
+            ls.used_rows = @max(ls.used_rows, end_row);
+            if (end_row == 0) return;
+            const rps: usize = rt.rowsPerSlab(layer_ord);
+            const end_page: u32 = @intCast((end_row - 1) / rps);
+            const keep: u32 = rt.keep_unsealed_tails;
+            if (rt.direct_lut_enabled) {
+                const age_below: u32 = if (end_page + 1 > keep) end_page + 1 - keep else 0;
+                ageDirectTails(ls, age_below, keep);
+                return;
+            }
+            const seal_below: u32 = if (end_page + 1 > keep) end_page + 1 - keep else 0;
+            const ready_seq = rt.next_seq + 1;
+            var i: usize = 0;
+            while (i < ls.tails.len) {
+                const f = ls.tails.frames[i];
+                if (f.page_id < seal_below and f.mode == .sealed_file) {
+                    const removed = ls.tails.orderedRemove(i);
+                    deferSeal(rt, req_slot, layer_ord, removed.page_id, removed.slab, ready_seq);
+                } else {
+                    i += 1;
+                }
+            }
+        }
+
+        // ── Split-CB Synchronization & Worker Loop ───────────────────────────────────────────
+
+        pub fn waitReady(rt: *Rt, seq: u64) !void {
+            if (rt.poisoned.load(.acquire)) return error.Poisoned;
+            if (api.core_mod.dryOn() or seq == 0) return;
+            const tl_on = timeline.enabled();
+            const tl_t0 = if (tl_on) timeline.nowNs() else 0;
+            try api.flushEncoderAndWaitEvent(rt.ev_cpu_ready, seq);
+            if (tl_on) rt.tl.recordWaitReady(seq, tl_t0);
+            if (rt.poisoned.load(.acquire)) return error.Poisoned;
+        }
+
+        pub fn flushEpoch(rt: *Rt) !void {
+            if (api.core_mod.dryOn()) return;
+            if (rt.poisoned.load(.acquire)) {
+                api.synchronize(api.stream()) catch {};
+                return error.Poisoned;
+            }
+            const seq = rt.next_seq + 1;
+            try rt.q.enqueue(&rt.poisoned, .{ .seq = seq, .drain_only = true });
+            rt.next_seq = seq;
+            rt.next_seq_atomic.store(seq, .release);
+            api.encodeExternalSignal(rt.ev_gpu_step, seq) catch |e| {
+                abortCallback(rt, seq);
+                return e;
+            };
+            try api.synchronize(api.stream());
+            rt.q.waitDone(seq, &rt.poisoned);
+            if (rt.poisoned.load(.acquire)) return error.Poisoned;
+            if (rt.worker_errors.load(.acquire) != 0) return cfg.worker_err;
+            if (timeline.enabled()) timeline.recordKvPoolSnapshot(-1, rt.manager.pool.traceSnap());
+        }
+
+        pub fn signalCpuReadyMonotonic(rt: *Rt, seq: u64) void {
+            const io_ = runtimeIo();
+            rt.q.mu.lockUncancelable(io_);
+            defer rt.q.mu.unlock(io_);
+            if (seq > rt.ev_cpu_ready.signaledValue()) {
+                rt.ev_cpu_ready.setSignaledValue(seq);
+            }
+        }
+
+        pub fn workerMain(rt: *Rt) void {
+            kv_offload_mod.io_engine.setThreadUserInteractiveQos();
+            const io_ = runtimeIo();
+            while (rt.q.popOrStop()) |job| {
+                processJob(rt, job);
+                rt.q.mu.lockUncancelable(io_);
+                if (rt.poisoned.load(.acquire)) {
+                    rt.manager.abort();
+                }
+                if (job.seq > rt.q.done_seq) rt.q.done_seq = job.seq;
+                rt.q.worker_busy.store(false, .release);
+                rt.q.cv.broadcast(io_);
+                rt.q.mu.unlock(io_);
+            }
+        }
+
+        fn processJob(rt: *Rt, job: Rt.Job) void {
+            const outcome = rt.listener.waitHybrid(rt.ev_gpu_step, job.seq, api.SharedEvent.default_spin_us, 10_000);
+            if (outcome != .signaled) {
+                if (!rt.poisoned.load(.acquire)) _ = rt.worker_errors.fetchAdd(1, .acq_rel);
+                signalCpuReadyMonotonic(rt, job.seq);
+                return;
+            }
+
+            rt.manager.ring.observeGpuStep(job.seq);
+            rt.seals.drainReady(rt.manager, job.seq);
+            if (job.drain_only) return;
+
+            const tl_on = timeline.enabled();
+            const tl_t0 = if (tl_on) timeline.nowNs() else 0;
+            var ok = true;
+            const fres: kv_offload_mod.FetchResult = rt.resolveJob(job) catch blk: {
+                rt.poisoned.store(true, .release);
+                rt.manager.poison();
+                _ = rt.worker_errors.fetchAdd(1, .acq_rel);
+                ok = false;
+                break :blk .{};
+            };
+
+            signalCpuReadyMonotonic(rt, job.seq);
+            if (tl_on) {
+                const tl_sig_ts = timeline.nowNs();
+                const layer_id: i32 = @intCast(job.layer_ord);
+                rt.tl.recordSignal(job.seq, layer_id, tl_sig_ts);
+                const dur = if (tl_sig_ts > tl_t0) tl_sig_ts - tl_t0 else 0;
+                timeline.recordKvResolve(tl_t0, dur, layer_id, false, fres.hits, fres.misses, tl_sig_ts);
+                if (job.layer_ord + 1 == rt.n_layers) {
+                    timeline.recordKvPoolSnapshot(layer_id, rt.manager.pool.traceSnap());
+                }
+            }
+            _ = rt.ctr.jobs_resolved.fetchAdd(1, .acq_rel);
+
+            if (!ok or rt.poisoned.load(.acquire) or job.is_prefill) return;
+
+            // Phase-1 host-predictive prefetch (yields immediately while expert reads are active).
+            if (rt.gov.expert_active.load(.acquire) > 0) {
+                _ = rt.ctr.prefetches_skipped_expert.fetchAdd(1, .acq_rel);
+                if (tl_on) timeline.recordKvP1Prefetch(timeline.nowNs(), 0, @intCast(job.layer_ord), 0, 0, rt.manager.st.devLabel(), "expert_active");
+                return;
+            }
+            const next_ord = rt.prefetchNextLayer(job) orelse return;
+            const ls = layerState(rt, job.req_slot, next_ord);
+            const prev_n = ls.prev_pages_len;
+            if (prev_n == 0) return;
+            const n_pred = kv_offload_mod.hostPredict(ls.prev_pages[0..prev_n], job.page_count, rt.predict_scratch);
+            if (n_pred == 0) return;
+            _ = rt.manager.prefetch(job.req_slot, next_ord, rt.predict_scratch[0..n_pred]) catch return;
+            _ = rt.ctr.prefetches_issued.fetchAdd(1, .acq_rel);
+        }
+
+        // ── Layer Truncation & Rollback ──────────────────────────────────────────────────────
+
+        fn dropTailsPast(rt: *Rt, ls: *Layer, lut: usize, all_lut: [*]i32, last_page: u32) void {
+            var i: usize = 0;
+            while (i < ls.tails.len) {
+                const f = ls.tails.frames[i];
+                if (f.page_id > last_page) {
+                    const removed = ls.tails.orderedRemove(i);
+                    if (removed.page_id < rt.max_pages) all_lut[lut + removed.page_id] = -1;
+                    rt.manager.releaseTail(removed.slab);
+                } else {
+                    i += 1;
+                }
+            }
+        }
+
+        pub fn truncateLayer(rt: *Rt, req_slot: u8, layer_ord: u8, new_rows: usize) !void {
+            if (api.core_mod.dryOn()) return;
+            if (req_slot >= rt.max_slots or layer_ord >= rt.n_layers) return error.InvalidSlot;
+            const ls = layerState(rt, req_slot, layer_ord);
+            const rps: usize = rt.rowsPerSlab(layer_ord);
+            const lut = lutBase(rt, req_slot, layer_ord);
+            const all_lut: [*]i32 = @ptrCast(@alignCast(rt.slabs.page_lut_ext.ptr));
+
+            if (comptime cfg.fast_tail_truncate) {
+                const target_pages: u32 = if (new_rows == 0) 0 else @intCast((new_rows + rps - 1) / rps);
+                const has_uncommitted_tails = blk: {
+                    if (rt.direct_lut_enabled and ls.direct_unsealed_hi > target_pages) break :blk true;
+                    for (ls.tails.frames[0..ls.tails.len]) |f| {
+                        if (f.page_id >= target_pages) break :blk true;
+                    }
+                    break :blk false;
+                };
+                if (new_rows >= ls.used_rows and !has_uncommitted_tails) return;
+            }
+
+            if (new_rows == 0) {
+                try flushEpoch(rt);
+                if (comptime cfg.fast_tail_truncate) {
+                    rt.seals.flushForSlot(rt.manager, req_slot, 0, false);
+                } else {
+                    rt.seals.flushAll(rt.manager);
+                }
+                try clearLayerState(rt, req_slot, layer_ord, ls.active, true);
+                return;
+            }
+
+            const last_page: u32 = @intCast((new_rows - 1) / rps);
+            const rem: usize = new_rows % rps;
+
+            if (comptime cfg.fast_tail_truncate) {
+                const boundary_in_tail = (rem == 0) or (ls.tails.find(last_page) != null) or
+                    (rt.direct_lut_enabled and last_page < rt.max_pages and all_lut[lut + last_page] >= 0);
+                if (ls.max_sealed_page <= last_page + 1 and boundary_in_tail and (rem == 0 or ls.max_sealed_page <= last_page)) {
+                    var any_released = false;
+                    for (ls.tails.frames[0..ls.tails.len]) |f| {
+                        if (f.page_id > last_page) {
+                            any_released = true;
+                            break;
+                        }
+                    }
+                    if (rt.direct_lut_enabled and ls.used_rows > new_rows and rem != 0 and
+                        ls.direct_unsealed_hi <= last_page + 1 + rt.keep_unsealed_tails)
+                    {
+                        ls.used_rows = new_rows;
+                        return;
+                    }
+                    if (any_released or (rt.direct_lut_enabled and ls.direct_unsealed_hi > last_page + 1)) {
+                        if (!rt.direct_lut_enabled or rt.next_seq > rt.ev_gpu_step.signaledValue()) {
+                            try flushEpoch(rt);
+                        } else {
+                            try api.synchronize(api.stream());
+                        }
+                        dropTailsPast(rt, ls, lut, all_lut, last_page);
+                        if (rt.direct_lut_enabled) releaseDirectUnsealedPages(rt, req_slot, layer_ord, last_page + 1, false);
+                    }
+                    ls.used_rows = @min(ls.used_rows, new_rows);
+                    return;
+                }
+            }
+
+            try flushEpoch(rt);
+            rt.seals.flushAll(rt.manager);
+            dropTailsPast(rt, ls, lut, all_lut, last_page);
+            if (rt.direct_lut_enabled) {
+                releaseDirectUnsealedPages(rt, req_slot, layer_ord, last_page + 1, false);
+                if (rem != 0 and ls.tails.find(last_page) == null and last_page < rt.max_pages) {
+                    const raw_id = all_lut[lut + last_page];
+                    if (raw_id >= 0) {
+                        if (@as(usize, ls.tails.len) >= max_tail_frames) ageDirectTails(ls, last_page, max_tail_frames - 1);
+                        try ls.tails.append(.{ .page_id = last_page, .slab = @intCast(raw_id), .mode = .pinned_direct });
+                    }
+                }
+            }
+
+            const need_hydrate = (rem != 0 and ls.tails.find(last_page) == null);
+            var hydrated_buf: ?[]u8 = null;
+            defer if (hydrated_buf) |b| rt.gpa.free(b);
+            if (need_hydrate) {
+                const tmp = try rt.gpa.alloc(u8, rt.geometry.page_bytes);
+                const h = rt.manager.hydrateBoundary(req_slot, layer_ord, last_page, tmp) catch |e| {
+                    rt.gpa.free(tmp);
+                    return e;
+                };
+                if (h != .absent) {
+                    hydrated_buf = tmp;
+                } else {
+                    rt.gpa.free(tmp);
+                }
+            }
+
+            const trunc_from: u32 = if (need_hydrate) last_page else last_page + 1;
+            _ = try rt.manager.truncateLayer(req_slot, layer_ord, trunc_from);
+            var pg: u32 = trunc_from;
+            while (pg < rt.max_pages) : (pg += 1) all_lut[lut + pg] = -1;
+            ls.direct_unsealed_hi = @min(ls.direct_unsealed_hi, trunc_from);
+            ls.max_sealed_page = @min(ls.max_sealed_page, trunc_from);
+
+            if (hydrated_buf) |tmp| {
+                const slab = try rt.manager.allocTail(req_slot, layer_ord, last_page);
+                errdefer rt.manager.releaseTail(slab);
+                @memcpy(rt.manager.pool.slabBytes(slab), tmp);
+                try ls.tails.append(.{
+                    .page_id = last_page,
+                    .slab = slab,
+                    .mode = if (rt.direct_lut_enabled) .pinned_direct else .sealed_file,
+                });
+                if (rt.direct_lut_enabled) {
+                    all_lut[lut + last_page] = @intCast(slab);
+                    ls.direct_unsealed_hi = @max(ls.direct_unsealed_hi, last_page + 1);
+                }
+            }
+            ls.used_rows = new_rows;
+            ls.prev_pages_len = 0;
+        }
+
+        // ── Prefill Tail Warm-Up ─────────────────────────────────────────────────────────────
+
+        pub fn warmPrefillTail(rt: *Rt, req_slot: u8, layer_rows: []const usize) void {
+            if (api.core_mod.dryOn() or rt.direct_lut_enabled) return;
+            if (req_slot >= rt.max_slots or rt.slot_free[req_slot]) return;
+            const active = activeSlotCount(rt);
+            var warmer = kv_offload_mod.warmup.Warmer.init(&rt.manager.pool, active);
+            if (warmer.budget == 0) return;
+            const gen = rt.slot_req_gen[req_slot];
+            var touched: u32 = 0;
+            for (0..@min(@as(usize, rt.n_layers), layer_rows.len)) |k| {
+                const ord: u8 = @intCast(k);
+                const pos = layer_rows[k];
+                const rps = rt.rowsPerSlab(ord);
+                const total_pages: u32 = if (pos == 0) 0 else @intCast((pos + rps - 1) / rps);
+                if (total_pages == 0) continue;
+                const plan = kv_offload_mod.warmup.tailPlan(total_pages, rt.n_layers, rt.n_slabs, active);
+                touched += warmer.warmLayer(req_slot, gen, ord, plan);
+                if (warmer.remaining() == 0) break;
+            }
+            if (touched > 0) _ = rt.ctr.tail_warmups.fetchAdd(1, .acq_rel);
+        }
+
+        // ── Host Page Read/Write Helpers ─────────────────────────────────────────────────────
+
+        pub fn readPagesHost(
+            rt: *Rt,
+            req_slot: u8,
+            layer_ord: u8,
+            n_rows: usize,
+            copy_ctx: anytype,
+            comptime copy_fn: fn (@TypeOf(copy_ctx), []const u8, usize, usize) void,
+        ) !void {
+            if (req_slot >= rt.max_slots or layer_ord >= rt.n_layers) return error.InvalidSlot;
+            try flushEpoch(rt);
+            rt.seals.flushAll(rt.manager);
+
+            const rps: usize = rt.rowsPerSlab(layer_ord);
+            const n_pages: usize = if (n_rows == 0) 0 else (n_rows + rps - 1) / rps;
+            if (n_pages > rt.max_pages) return error.PageOutOfRange;
+            const ls = layerState(rt, req_slot, layer_ord);
+
+            var page: u32 = 0;
+            while (page < n_pages) : (page += 1) {
+                var slab_opt: ?SlabId = null;
+                var pinned_tail = false;
+                if (ls.tails.find(page)) |idx| {
+                    slab_opt = ls.tails.frames[idx].slab;
+                    pinned_tail = true;
+                } else if (rt.direct_lut_enabled and page < rt.max_pages and lutPtr(rt, req_slot, layer_ord, page).* >= 0) {
+                    slab_opt = @intCast(lutPtr(rt, req_slot, layer_ord, page).*);
+                    pinned_tail = true;
+                }
+                var fetched: [1]SlabId = undefined;
+                if (slab_opt == null) {
+                    _ = try rt.manager.fetch(req_slot, layer_ord, &.{page}, &fetched, null);
+                    slab_opt = fetched[0];
+                }
+                const slab = slab_opt.?;
+                const src = rt.manager.pool.slabBytes(slab);
+                const row0: usize = @as(usize, page) * rps;
+                const rows_here: usize = @min(rps, n_rows - row0);
+                copy_fn(copy_ctx, src, row0, rows_here);
+                if (!pinned_tail) rt.manager.pool.unpinSlab(slab);
+            }
+        }
+
+        pub fn writePagesHost(
+            rt: *Rt,
+            req_slot: u8,
+            layer_ord: u8,
+            n_rows: usize,
+            copy_ctx: anytype,
+            comptime copy_fn: fn (@TypeOf(copy_ctx), []u8, usize, usize) void,
+        ) !void {
+            if (api.core_mod.dryOn()) return;
+            if (req_slot >= rt.max_slots or layer_ord >= rt.n_layers) return error.InvalidSlot;
+            try truncateLayer(rt, req_slot, layer_ord, 0);
+            if (n_rows == 0) return;
+
+            const rps: usize = rt.rowsPerSlab(layer_ord);
+            const n_pages: usize = (n_rows + rps - 1) / rps;
+            if (n_pages > rt.max_pages) return error.PageOutOfRange;
+            const ls = layerState(rt, req_slot, layer_ord);
+            const lut = lutBase(rt, req_slot, layer_ord);
+            const all_lut: [*]i32 = @ptrCast(@alignCast(rt.slabs.page_lut_ext.ptr));
+
+            var page: u32 = 0;
+            while (page < n_pages) : (page += 1) {
+                if (comptime cfg.write_host_check_transition) {
+                    if (shouldTransition(rt)) transitionDirectToSsd(rt);
+                }
+                const slab = rt.manager.allocTail(req_slot, layer_ord, page) catch |e| blk: {
+                    if (!(comptime cfg.write_host_check_transition) or e != error.PoolExhausted) return e;
+                    if (rt.direct_lut_enabled) transitionDirectToSsd(rt);
+                    break :blk try rt.manager.allocTail(req_slot, layer_ord, page);
+                };
+                errdefer rt.manager.releaseTail(slab);
+                const dst_bytes = rt.manager.pool.slabBytes(slab);
+                @memset(dst_bytes, 0);
+                const row0: usize = @as(usize, page) * rps;
+                const rows_here: usize = @min(rps, n_rows - row0);
+                copy_fn(copy_ctx, dst_bytes, row0, rows_here);
+                const keep_direct_tail = page + rt.keep_unsealed_tails >= n_pages;
+                const keep_ssd_tail = if (comptime cfg.write_host_keep_all_tails) keep_direct_tail else (page + 1 == n_pages);
+                if (rt.direct_lut_enabled) {
+                    if (keep_direct_tail) try ls.tails.append(.{ .page_id = page, .slab = slab, .mode = .pinned_direct });
+                    all_lut[lut + page] = @intCast(slab);
+                    ls.direct_unsealed_hi = @max(ls.direct_unsealed_hi, page + 1);
+                } else if (keep_ssd_tail) {
+                    try ls.tails.append(.{ .page_id = page, .slab = slab, .mode = .sealed_file });
+                } else {
+                    rt.manager.sealTail(slab);
+                    ls.max_sealed_page = @max(ls.max_sealed_page, page + 1);
+                }
+            }
+            ls.used_rows = n_rows;
+            ls.prev_pages_len = 0;
+        }
+
+        // ── Two-FD `.kvp` Sidecar Snapshot & Restore ─────────────────────────────────────────
+
+        fn flushKvpWriteBatch(
+            delta: anytype,
+            slices: []const []const u8,
+            crcs: []u32,
+            batch_l: []const u32,
+            batch_pg: []const u32,
+        ) !void {
+            if (slices.len == 0) return;
+            const wres = try delta.appendPages(slices, crcs, true);
+            if (wres.written != slices.len) return error.IoFailed;
+            for (0..slices.len) |k| delta.commit(batch_l[k], batch_pg[k], wres.first_file_idx + @as(u32, @intCast(k)), crcs[k]);
+        }
+
+        fn flushKvpReadBatch(
+            manager: *kv_offload_mod.Manager,
+            reqs: []kv_offload_mod.io_engine.ReadReq,
+            req_crcs: []const u32,
+        ) !void {
+            if (reqs.len == 0) return;
+            if (manager.engine.preadBatch(reqs, .p0) != .ok) return error.IoFailed;
+            if (manager.st.verify_reads) {
+                for (reqs, req_crcs) |req, want_crc| {
+                    if (kv_offload_mod.store.crc32c(req.dst) != want_crc) return error.BadChecksum;
+                }
+            }
+        }
+
+        pub fn snapshotSlotToKvp(
+            rt: *Rt,
+            req_slot: u8,
+            kvp_dir: []const u8,
+            entry_id: u64,
+            row_counts: []const usize,
+        ) !bool {
+            if (api.core_mod.dryOn() or req_slot >= rt.max_slots or rt.slot_free[req_slot] or row_counts.len < rt.n_layers) return false;
+            try flushEpoch(rt);
+            rt.seals.flushAll(rt.manager);
+
+            var n_pages: [cfg.max_layers_cap]u32 = @splat(0);
+            var max_pages_snap: u32 = 0;
+            for (0..@as(usize, rt.n_layers)) |ord| {
+                const ord8: u8 = @intCast(ord);
+                const ls = layerState(rt, req_slot, ord8);
+                const rows = @min(row_counts[ord], ls.used_rows);
+                if (rows > 0) {
+                    const rps = rt.rowsPerSlab(ord8);
+                    n_pages[ord] = @intCast((rows + rps - 1) / rps);
+                    max_pages_snap = @max(max_pages_snap, n_pages[ord]);
+                }
+            }
+            if (max_pages_snap == 0) return false;
+
+            try io_util.makeDirPath(runtimeIo(), kvp_dir);
+            var snap_store = try kv_offload_mod.store.Store.openAtDir(rt.gpa, kvp_dir, .{
+                .page_bytes = rt.geometry.page_bytes,
+                .layers = rt.n_layers,
+                .max_pages = max_pages_snap,
+                .gov = rt.gov,
+                .verify_reads = false,
+            });
+            defer snap_store.close();
+
+            const snap_gen: u32 = @truncate(entry_id +% 1);
+            const delta = try snap_store.createDelta(std.math.maxInt(u8), if (snap_gen == 0) 1 else snap_gen, null, 0);
+            var sealed = false;
+            errdefer if (!sealed) delta.abandon();
+
+            const page_bytes: usize = rt.geometry.page_bytes;
+            const batch_cap: usize = 16;
+            const scratch = try rt.gpa.alloc(u8, batch_cap * page_bytes);
+            defer rt.gpa.free(scratch);
+            var slices: [batch_cap][]const u8 = undefined;
+            var crcs: [batch_cap]u32 = undefined;
+            var batch_l: [batch_cap]u32 = undefined;
+            var batch_pg: [batch_cap]u32 = undefined;
+            var n_batch: usize = 0;
+
+            for (0..@as(usize, rt.n_layers)) |ord| {
+                const ord8: u8 = @intCast(ord);
+                const ls = layerState(rt, req_slot, ord8);
+                var pg: u32 = 0;
+                while (pg < n_pages[ord]) : (pg += 1) {
+                    const dst_slice = scratch[n_batch * page_bytes ..][0..page_bytes];
+                    if (rt.direct_lut_enabled and pg < rt.max_pages and lutPtr(rt, req_slot, ord8, pg).* >= 0) {
+                        @memcpy(dst_slice, rt.manager.pool.slabBytes(@intCast(lutPtr(rt, req_slot, ord8, pg).*)));
+                    } else if (ls.tails.find(pg)) |idx| {
+                        @memcpy(dst_slice, rt.manager.pool.slabBytes(ls.tails.frames[idx].slab));
+                    } else {
+                        const h = try rt.manager.hydrateBoundary(req_slot, ord8, pg, dst_slice);
+                        if (h == .absent) return error.PageNotOnDisk;
+                    }
+                    slices[n_batch] = dst_slice;
+                    batch_l[n_batch] = @intCast(ord);
+                    batch_pg[n_batch] = pg;
+                    n_batch += 1;
+                    if (n_batch == batch_cap) {
+                        try flushKvpWriteBatch(delta, slices[0..n_batch], crcs[0..n_batch], batch_l[0..n_batch], batch_pg[0..n_batch]);
+                        n_batch = 0;
+                    }
+                }
+            }
+            try flushKvpWriteBatch(delta, slices[0..n_batch], crcs[0..n_batch], batch_l[0..n_batch], batch_pg[0..n_batch]);
+            _ = try delta.seal(entry_id);
+            sealed = true;
+            delta.destroy();
+            return true;
+        }
+
+        /// Restores sealed `e<entry_id>.kvp` + `e<entry_id>.kvi` from `kvp_dir` into `req_slot`.
+        /// Returns `true` if a read-only Two-FD base remains attached, or `false` if restored
+        /// directly into RAM via Direct-LUT (or empty).
+        pub fn restoreSlotFromKvp(
+            rt: *Rt,
+            req_slot: u8,
+            kvp_dir: []const u8,
+            entry_id: u64,
+            row_counts: []const usize,
+        ) !bool {
+            if (api.core_mod.dryOn() or req_slot >= rt.max_slots or rt.slot_free[req_slot] or row_counts.len < rt.n_layers) return error.InvalidSlot;
+            const base = try kv_offload_mod.store.Store.openBaseAtDir(rt.gpa, kvp_dir, entry_id);
+            var base_owned = true;
+            errdefer if (base_owned) base.close();
+            if (base.page_bytes != rt.geometry.page_bytes or base.layers != rt.n_layers) return error.InvalidGeometry;
+
+            var n_pages: [cfg.max_layers_cap]u32 = @splat(0);
+            var total_pages: usize = 0;
+            var max_page_id: u32 = 0;
+            for (0..@as(usize, rt.n_layers)) |ord| {
+                const ord8: u8 = @intCast(ord);
+                const rows = row_counts[ord];
+                if (rows == 0) continue;
+                const rps = rt.rowsPerSlab(ord8);
+                const np: u32 = @intCast((rows + rps - 1) / rps);
+                var pg: u32 = 0;
+                while (pg < np) : (pg += 1) {
+                    if (base.locate(@intCast(ord), pg) == null) return error.PageNotOnDisk;
+                }
+                n_pages[ord] = np;
+                total_pages += np;
+                if (np > 0) max_page_id = @max(max_page_id, np - 1);
+            }
+            if (total_pages == 0) {
+                base.close();
+                base_owned = false;
+                try resetSlot(rt, req_slot);
+                return false;
+            }
+            if (max_page_id >= rt.max_pages) return error.PageOutOfRange;
+
+            try resetSlot(rt, req_slot);
+
+            const direct_fits = rt.direct_lut_enabled and max_page_id < rt.max_pages and
+                rt.manager.stats().free_slabs > total_pages +
+                    @max(@as(u64, activeSlotCount(rt)), 1) * @as(u64, rt.geometry.max_unique_pages_per_window) * @as(u64, rt.geometry.max_pinned_windows) +
+                    @as(u64, rt.lru_headroom_slabs);
+            if (direct_fits) {
+                errdefer resetSlot(rt, req_slot) catch {};
+                const read_batch_cap: usize = 64;
+                var reqs: [read_batch_cap]kv_offload_mod.io_engine.ReadReq = undefined;
+                var req_crcs: [read_batch_cap]u32 = undefined;
+                var n_req: usize = 0;
+                for (0..@as(usize, rt.n_layers)) |ord| {
+                    const ord8: u8 = @intCast(ord);
+                    const np = n_pages[ord];
+                    if (np == 0) continue;
+                    const ls = layerState(rt, req_slot, ord8);
+                    var pg: u32 = 0;
+                    while (pg < np) : (pg += 1) {
+                        const loc = base.locate(@intCast(ord), pg).?;
+                        const slab = try rt.manager.allocTail(req_slot, ord8, pg);
+                        ls.direct_unsealed_hi = pg + 1;
+                        lutPtr(rt, req_slot, ord8, pg).* = @intCast(slab);
+                        if (pg + rt.keep_unsealed_tails >= np) {
+                            try ls.tails.append(.{ .page_id = pg, .slab = slab, .mode = .pinned_direct });
+                        }
+                        reqs[n_req] = .{ .fd = loc.fd, .offset = loc.offset, .dst = rt.manager.pool.slabBytes(slab) };
+                        req_crcs[n_req] = loc.crc;
+                        n_req += 1;
+                        if (n_req == read_batch_cap) {
+                            try flushKvpReadBatch(rt.manager, reqs[0..n_req], req_crcs[0..n_req]);
+                            n_req = 0;
+                        }
+                    }
+                    ls.used_rows = row_counts[ord];
+                    ls.direct_unsealed_hi = np;
+                    ls.max_sealed_page = 0;
+                    ls.prev_pages_len = 0;
+                }
+                try flushKvpReadBatch(rt.manager, reqs[0..n_req], req_crcs[0..n_req]);
+                base.close();
+                base_owned = false;
+                return false;
+            }
+
+            if (rt.direct_lut_enabled) transitionDirectToSsd(rt);
+            var layer_limits: [cfg.max_layers_cap]u32 = @splat(0);
+            for (0..@as(usize, rt.n_layers)) |ord| {
+                const rps: usize = rt.rowsPerSlab(@intCast(ord));
+                layer_limits[ord] = @intCast(row_counts[ord] / rps);
+            }
+            try rt.manager.attachExternalBase(req_slot, base, layer_limits[0..rt.n_layers]);
+            base_owned = false;
+            errdefer resetSlot(rt, req_slot) catch {};
+            for (0..@as(usize, rt.n_layers)) |ord| {
+                const ord8: u8 = @intCast(ord);
+                const rps: usize = rt.rowsPerSlab(ord8);
+                const rows = row_counts[ord];
+                const ls = layerState(rt, req_slot, ord8);
+                ls.used_rows = rows;
+                ls.direct_unsealed_hi = 0;
+                ls.max_sealed_page = layer_limits[ord];
+                ls.prev_pages_len = 0;
+                if (rows > 0 and rows % rps != 0) {
+                    const partial_pg: u32 = @intCast(rows / rps);
+                    const tmp = try rt.gpa.alloc(u8, rt.geometry.page_bytes);
+                    defer rt.gpa.free(tmp);
+                    if (try rt.manager.hydrateBoundary(req_slot, ord8, partial_pg, tmp) == .absent) return error.PageNotOnDisk;
+                    const slab = try rt.manager.allocTail(req_slot, ord8, partial_pg);
+                    errdefer rt.manager.releaseTail(slab);
+                    @memcpy(rt.manager.pool.slabBytes(slab), tmp);
+                    try ls.tails.append(.{ .page_id = partial_pg, .slab = slab, .mode = .sealed_file });
+                }
+            }
+            return true;
+        }
+    };
+}
+
+/// Ensures `governor_mod` is available to callers through `arch/kv_offload.zig`.
+pub fn resolveGovernor(opt: ?*governor_mod.Governor) *governor_mod.Governor {
+    return opt orelse governor_mod.global();
+}
+
 test "arch/kv_offload: every enabled arch defaults to unsupported empty geometry unless it declares kv_offload" {
     const testing = std.testing;
     const unknown: model.ModelConfig = .{ .model_type = "unknown_dense_test" };
@@ -289,4 +1967,67 @@ test "arch/kv_offload: opting out of Cooler clears an active plan" {
     planOnConfig(&cfg, .{ .mode = .on }, 8, 32 << 30, 0);
     try std.testing.expect(!cfg.kv_offload_active);
     try std.testing.expectEqual(0, cfg.kv_offload_slab_bytes);
+}
+
+test "arch/kv_offload: shared TailTracker, DedupTable, DeferredSealQueue, JobQueue, and TimelineRing" {
+    const testing = std.testing;
+    const expectError = @import("../test_expect.zig").expectError;
+
+    // 1. TailTracker find / append / orderedRemove / overflow.
+    var tt: TailTracker(error.TestTailOverflow) = .{};
+    for (0..max_tail_frames) |i| {
+        try tt.append(.{ .page_id = @intCast(i * 3), .slab = @intCast(i), .mode = .pinned_direct });
+    }
+    try expectError(error.TestTailOverflow, tt.append(.{ .page_id = 999, .slab = 0 }));
+    try testing.expectEqual(@as(?usize, 5), tt.find(15));
+    const rem = tt.orderedRemove(5);
+    try testing.expectEqual(@as(u32, 15), rem.page_id);
+    try testing.expectEqual(@as(?usize, null), tt.find(15));
+    try testing.expectEqual(@as(u8, max_tail_frames - 1), tt.len);
+
+    // 2. DedupTable intern, duplicate hits, epoch wrap-around, and capacity cap.
+    var dt = try DedupTable.init(testing.allocator, 32);
+    defer dt.deinit(testing.allocator);
+    const ep1 = dt.nextEpoch();
+    var count: u32 = 0;
+    const r0 = try dt.intern(ep1, 42, &count, 2);
+    try testing.expect(r0.inserted and r0.idx == 0 and count == 1);
+    const r0_dup = try dt.intern(ep1, 42, &count, 2);
+    try testing.expect(!r0_dup.inserted and r0_dup.idx == 0 and count == 1);
+    const r1 = try dt.intern(ep1, 99, &count, 2);
+    try testing.expect(r1.inserted and r1.idx == 1 and count == 2);
+    try expectError(error.TooManyMisses, dt.intern(ep1, 100, &count, 2));
+    // Force epoch wrap to 0 -> clears gen table cleanly and re-inserts 42.
+    dt.epoch = std.math.maxInt(u32);
+    const ep_wrap = dt.nextEpoch();
+    try testing.expectEqual(@as(u32, 1), ep_wrap);
+    count = 0;
+    const r_after = try dt.intern(ep_wrap, 42, &count, 2);
+    try testing.expect(r_after.inserted and r_after.idx == 0);
+
+    // 3. DeferredSealQueue bounded push & atomic count.
+    var dsq: DeferredSealQueue = .{};
+    for (0..max_deferred_seals) |i| {
+        try testing.expect(dsq.pushOrTry(.{ .slab = @intCast(i), .ready_seq = i + 1, .req_slot = 0, .layer_ord = 0, .page_id = @intCast(i) }));
+    }
+    try testing.expect(!dsq.pushOrTry(.{ .slab = 0, .ready_seq = 1 }));
+    try testing.expectEqual(@as(usize, max_deferred_seals), dsq.count.load(.acquire));
+
+    // 4. JobQueue enqueue / pop / stop / poisoned rejection.
+    const MiniJob = struct { seq: u64 = 0 };
+    var jq: JobQueue(MiniJob) = .{};
+    const poisoned = std.atomic.Value(bool).init(false);
+    try jq.enqueue(&poisoned, .{ .seq = 7 });
+    try jq.enqueue(&poisoned, .{ .seq = 8 });
+    try testing.expectEqual(@as(u64, 7), jq.popOrStop().?.seq);
+    try testing.expectEqual(@as(u64, 8), jq.popOrStop().?.seq);
+    jq.signalStop();
+    try testing.expectEqual(@as(?MiniJob, null), jq.popOrStop());
+
+    // 5. TimelineRing records and indexes modulo 64.
+    var tr: TimelineRing = .{};
+    tr.recordSignal(65, 3, 123456);
+    try testing.expectEqual(@as(u64, 65), tr.seq[1].load(.acquire));
+    try testing.expectEqual(@as(u64, 123456), tr.ts[1].load(.monotonic));
+    try testing.expectEqual(@as(i32, 3), tr.layer[1].load(.monotonic));
 }
