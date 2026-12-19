@@ -120,11 +120,18 @@ pub const Plan = struct {
             hidden_size: ?usize = null,
             dim: ?usize = null,
             shape: ?struct { dim: ?usize = null } = null,
+        };
+        const CalibMeta = struct {
+            hidden: ?usize = null,
+            hidden_dim: ?usize = null,
+            hidden_size: ?usize = null,
+            dim: ?usize = null,
+            shape: ?struct { dim: ?usize = null } = null,
             windows: ?usize = null,
             tokens: ?usize = null,
         };
         var out: CaptureMeta = .{};
-        for ([_][]const u8{ "calib/layout.json", "layout.json", "calib/calib_meta.json" }) |name| {
+        for ([_][]const u8{ "calib/layout.json", "layout.json" }) |name| {
             const raw = dir.readFileAlloc(io, name, a, .limited(16 << 20)) catch |err| switch (err) {
                 error.FileNotFound => continue,
                 else => return err,
@@ -137,10 +144,21 @@ pub const Plan = struct {
             if (dim) |d| {
                 if (out.hidden_dim == null) out.hidden_dim = d;
             }
-            if (std.mem.eql(u8, name, "calib/calib_meta.json")) {
-                out.committed_windows = l.windows;
-                out.committed_tokens = l.tokens;
+        }
+        if (dir.readFileAlloc(io, "calib/calib_meta.json", a, .limited(16 << 20))) |raw| {
+            defer a.free(raw);
+            const parsed = try std.json.parseFromSlice(CalibMeta, a, raw, .{ .ignore_unknown_fields = true });
+            defer parsed.deinit();
+            const m = parsed.value;
+            const dim = m.hidden orelse m.hidden_dim orelse m.hidden_size orelse m.dim orelse if (m.shape) |shape| shape.dim else null;
+            if (dim) |d| {
+                if (out.hidden_dim == null) out.hidden_dim = d;
             }
+            out.committed_windows = m.windows;
+            out.committed_tokens = m.tokens;
+        } else |err| switch (err) {
+            error.FileNotFound => {},
+            else => return err,
         }
         return out;
     }
@@ -500,4 +518,31 @@ test "tune_host: Plan enforces calib_meta.json committed windows and tokens boun
     // Committed window count exceeding windows.jsonl must be rejected.
     try tmp.dir.writeFile(t.io, .{ .sub_path = "calib/calib_meta.json", .data = "{\"shape\":{\"dim\":2},\"windows\":4,\"tokens\":5}" });
     try expectError(error.InvalidWindow, Plan.open(a, t.io, path));
+}
+
+test "tune_host: Plan parses real DeepSeek layout.json with string tokens field" {
+    const t = std.testing;
+    const a = t.allocator;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    defer a.free(path);
+    try tmp.dir.createDir(t.io, "calib", .default_dir);
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "windows.jsonl", .data =
+        \\{"id":"w0","tokens":2,"token_offset":0}
+        \\{"id":"w1","tokens":1,"token_offset":2}
+    });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "calib/tokens.bin", .data = std.mem.sliceAsBytes(&[_]u32{ 10, 11, 20 }) });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "calib/head-in.bf16", .data = std.mem.sliceAsBytes(&[_]u16{ 1, 2, 3, 4, 5, 6 }) });
+    // Real DeepSeek layout.json has string "tokens" description (see src/dsv41/kld_capture.zig).
+    try tmp.dir.writeFile(t.io, .{
+        .sub_path = "calib/layout.json",
+        .data = "{\"schema\":\"sushi-dsv41-calibration-v1\",\"layers\":2,\"hidden\":2,\"experts\":4,\"top_k\":2,\"tokens\":\"tokens.u32\"}",
+    });
+    var plan = try Plan.open(a, t.io, path);
+    defer plan.deinit();
+    try t.expectEqual(@as(usize, 2), plan.hidden_dim);
+    try t.expectEqual(@as(usize, 2), plan.windows.len);
+    try t.expectEqual(@as(usize, 2), plan.windows[0].tokens);
+    try t.expectEqual(@as(usize, 1), plan.windows[1].tokens);
 }

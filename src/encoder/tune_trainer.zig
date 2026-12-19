@@ -278,6 +278,18 @@ fn exists(io: std.Io, path: []const u8) !bool {
     return true;
 }
 
+fn isGenSnapshotName(name: []const u8, prefix: []const u8) bool {
+    const suffix = ".safetensors";
+    if (!std.mem.startsWith(u8, name, prefix)) return false;
+    if (!std.mem.endsWith(u8, name, suffix)) return false;
+    if (name.len <= prefix.len + 1 + suffix.len) return false;
+    if (name[prefix.len] != '.') return false;
+    const digits = name[prefix.len + 1 .. name.len - suffix.len];
+    if (digits.len == 0) return false;
+    for (digits) |c| if (!std.ascii.isDigit(c)) return false;
+    return true;
+}
+
 fn isReservedWorkFile(name: []const u8) bool {
     for ([_][]const u8{
         "run.json",
@@ -290,14 +302,39 @@ fn isReservedWorkFile(name: []const u8) bool {
     }) |reserved| {
         if (std.mem.eql(u8, name, reserved)) return true;
     }
-    if ((std.mem.startsWith(u8, name, "best.") or std.mem.startsWith(u8, name, "best-scored.")) and
-        std.mem.endsWith(u8, name, ".safetensors")) return true;
+    if (isGenSnapshotName(name, "best") or isGenSnapshotName(name, "best-scored")) return true;
     if (std.mem.endsWith(u8, name, ".tmp")) return true;
     return false;
 }
 
+fn validateJsonOutCandidate(a: Allocator, io: std.Io, cfg: *const Config, candidate: []const u8) !void {
+    for ([_][]const u8{ cfg.pack_dir, cfg.source_dir, cfg.plan_dir, cfg.out_dir }) |other| {
+        if (other.len == 0) continue;
+        if (exporter.overlaps(candidate, try exporter.canonicalPath(a, io, other))) return error.OverlappingPacks;
+    }
+    if (cfg.work_dir.len != 0) {
+        const work_canon = try exporter.canonicalPath(a, io, cfg.work_dir);
+        if (std.mem.eql(u8, candidate, work_canon)) return error.InvalidTuneOutput;
+        if (exporter.overlaps(work_canon, candidate)) {
+            if (!std.mem.startsWith(u8, candidate, work_canon)) return error.InvalidTuneOutput;
+            const parent = std.fs.path.dirname(candidate) orelse "";
+            if (std.mem.eql(u8, parent, work_canon) and isReservedWorkFile(std.fs.path.basename(candidate))) {
+                return error.InvalidTuneOutput;
+            }
+        }
+    }
+}
+
 fn validateJsonOut(a: Allocator, io: std.Io, cfg: *const Config) !void {
     if (cfg.dp_rank != 0 or cfg.json_out.len == 0) return;
+    const base = std.fs.path.basename(cfg.json_out);
+    if (std.mem.endsWith(u8, cfg.json_out, "/") or base.len == 0 or std.mem.eql(u8, base, ".") or std.mem.eql(u8, base, "..")) {
+        return error.InvalidTuneOutput;
+    }
+    // Validate BOTH the actual publication path (canonical parent + literal basename, so a symlink
+    // inside pack/source/plan/out/work pointing outside cannot be replaced) AND the resolved target.
+    const parent_canon = try exporter.canonicalPath(a, io, std.fs.path.dirname(cfg.json_out) orelse ".");
+    const pub_path = try std.fs.path.join(a, &.{ parent_canon, base });
     const target = try exporter.canonicalPath(a, io, cfg.json_out);
     if (cwd().statFile(io, target, .{})) |stat| {
         if (stat.kind == .directory) return error.InvalidTuneOutput;
@@ -305,21 +342,8 @@ fn validateJsonOut(a: Allocator, io: std.Io, cfg: *const Config) !void {
         error.FileNotFound => {},
         else => return err,
     }
-    for ([_][]const u8{ cfg.pack_dir, cfg.source_dir, cfg.plan_dir, cfg.out_dir }) |other| {
-        if (other.len == 0) continue;
-        if (exporter.overlaps(target, try exporter.canonicalPath(a, io, other))) return error.OverlappingPacks;
-    }
-    if (cfg.work_dir.len != 0) {
-        const work_canon = try exporter.canonicalPath(a, io, cfg.work_dir);
-        if (std.mem.eql(u8, target, work_canon)) return error.InvalidTuneOutput;
-        if (exporter.overlaps(work_canon, target)) {
-            if (!std.mem.startsWith(u8, target, work_canon)) return error.InvalidTuneOutput;
-            const parent = std.fs.path.dirname(target) orelse "";
-            if (std.mem.eql(u8, parent, work_canon) and isReservedWorkFile(std.fs.path.basename(target))) {
-                return error.InvalidTuneOutput;
-            }
-        }
-    }
+    try validateJsonOutCandidate(a, io, cfg, pub_path);
+    try validateJsonOutCandidate(a, io, cfg, target);
 }
 
 const Work = struct {
@@ -365,18 +389,15 @@ const Work = struct {
             else => return err,
         }
         var it = dir.iterate();
+        var removed = false;
         while (try it.next(io)) |entry| {
             if (entry.kind != .file) continue;
-            if (std.mem.startsWith(u8, entry.name, prefix) and
-                entry.name.len > prefix.len + ".safetensors".len and
-                entry.name[prefix.len] == '.' and
-                std.mem.endsWith(u8, entry.name, ".safetensors") and
-                !std.mem.eql(u8, entry.name, gen_name))
-            {
-                dir.deleteFile(io, entry.name) catch {};
+            if (isGenSnapshotName(entry.name, prefix) and !std.mem.eql(u8, entry.name, gen_name)) {
+                dir.deleteFile(io, entry.name) catch continue;
+                removed = true;
             }
         }
-        if (renamed) try shard.fullSyncDir(dir);
+        if (renamed or removed) try shard.fullSyncDir(dir);
     }
 
     fn publishSnapshots(w: Work, io: std.Io, p: Progress) !void {
@@ -957,6 +978,7 @@ const Trainer = struct {
     work: Work,
     params: []Buf,
     ops: ?*tune_ops.Ops = null,
+    test_fail_checkpoint_step: ?u32 = null,
 
     fn writer(t: Trainer) bool {
         return t.dp.rank == 0 and t.cfg.work_dir.len != 0;
@@ -1011,6 +1033,9 @@ const Trainer = struct {
 
     fn checkpoint(t: Trainer, opt: *optim.Optimizer, p: Progress, run_hash: ?[]const u8) !void {
         if (!t.writer()) return;
+        if (testing and t.test_fail_checkpoint_step != null and p.step == t.test_fail_checkpoint_step.?) {
+            return error.InjectedCheckpointFailure;
+        }
         try opt.saveCheckpoint(t.io, t.work.state, t.params, p, run_hash);
         const bytes = try std.json.Stringify.valueAlloc(t.a, p, .{});
         defer t.a.free(bytes);
@@ -2006,8 +2031,31 @@ test "tune_host: --json-out rejects protected pack/work/out/symlink paths withou
             try expectError(error.InvalidTuneOutput, s.drive(&cfg));
         }
     }
+    // Symlink inside pack/ pointing outside must be rejected (publication parent is inside pack/).
+    const outside_target = try std.fs.path.join(ta, &.{ root, "outside.json" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "outside.json", .data = "outside-sentinel" });
+    try tmp.dir.symLink(t.io, outside_target, "pack/escape.json", .{});
+    const escape_cfg = Config{
+        .mode = .preflight,
+        .pack_dir = pack_dir,
+        .source_dir = source_dir,
+        .plan_dir = plan_dir,
+        .work_dir = work_dir,
+        .out_dir = out_dir,
+        .json_out = try std.fs.path.join(ta, &.{ root, "pack/escape.json" }),
+        .val_windows = 1,
+        .min_free_gb = 0,
+    };
+    try expectError(error.OverlappingPacks, s.drive(&escape_cfg));
+
+    // Pre-existing .tmp staging symlink pointing to a protected file must never be followed.
+    try tmp.dir.symLink(t.io, try std.fs.path.join(ta, &.{ root, "pack/config.json" }), ".report.json.tmp", .{});
+    const report_path = try std.fs.path.join(ta, &.{ root, "report.json" });
+    try expectError(error.PathAlreadyExists, atomicWrite(t.io, report_path, "{\"overwritten\":true}"));
+
     // Verify originals are byte-identical.
     try t.expectEqualStrings(orig_params, try tmp.dir.readFileAlloc(t.io, "pack/config.json", ta, .limited(1024)));
+    try t.expectEqualStrings("outside-sentinel", try tmp.dir.readFileAlloc(t.io, "outside.json", ta, .limited(1024)));
     try t.expectEqualStrings(orig_work, try tmp.dir.readFileAlloc(t.io, "work/run.json", ta, .limited(1024)));
     try t.expectEqualStrings(orig_work, try tmp.dir.readFileAlloc(t.io, "work/state.safetensors", ta, .limited(1024)));
     try t.expectEqualStrings(orig_work, try tmp.dir.readFileAlloc(t.io, "work/best.1.safetensors", ta, .limited(1024)));
@@ -2083,7 +2131,7 @@ test "tune_host: DP PAUSE waits for rank-0 checkpoint and propagates rank-0 chec
     const Worker1 = struct {
         master: []const u8,
         work_dir: []const u8,
-        state_seen: bool = false,
+        persisted_step: ?u32 = null,
         err: anyerror!void = error.Unfinished,
         fn run(self: *@This()) void {
             self.err = self.go();
@@ -2103,9 +2151,11 @@ test "tune_host: DP PAUSE waits for rank-0 checkpoint and propagates rank-0 chec
             defer w_arena.deinit();
             var trainer = Trainer{ .a = std.testing.allocator, .io = std.testing.io, .cfg = &cfg, .adapter = adapter, .plan = plan, .dp = &dp, .work = try Work.init(w_arena.allocator(), ""), .params = params };
             const res = trainer.train(&opt, "");
-            // By the time rank 1 exits train(), rank 0's state.safetensors must already be on disk.
+            // By the time rank 1 exits train(), rank 0's paused step-1 state.safetensors must already be persisted.
             const state_path = try std.fs.path.join(w_arena.allocator(), &.{ self.work_dir, "state.safetensors" });
-            self.state_seen = try exists(std.testing.io, state_path);
+            if (opt.loadState(std.testing.io, state_path, params, null)) |loaded| {
+                self.persisted_step = loaded.step;
+            } else |_| {}
             _ = try res;
         }
     };
@@ -2127,7 +2177,47 @@ test "tune_host: DP PAUSE waits for rank-0 checkpoint and propagates rank-0 chec
         try expectError(error.TunePaused, trainer.train(&opt, ""));
     }
     try expectError(error.TunePaused, w1.err);
-    try t.expect(w1.state_seen);
+    try t.expectEqual(@as(?u32, 1), w1.persisted_step);
+
+    // Deterministic rank-0 checkpoint failure on the paused step must propagate to BOTH ranks
+    // (rank 0 sees the root error, rank 1 gets error.PauseCheckpointFailed, not error.TunePaused).
+    const work_fail = try std.fs.path.join(ta, &.{ root, "work_fail" });
+    try tmp.dir.createDir(t.io, "work_fail", .default_dir);
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "work_fail/PAUSE", .data = "" });
+    var server_fail = try addr.listen(t.io, .{});
+    defer server_fail.deinit(t.io);
+    var host_fail_buf: [64]u8 = undefined;
+    const master_fail = try std.fmt.bufPrint(&host_fail_buf, "127.0.0.1:{d}", .{server_fail.socket.address.getPort()});
+    var w1_fail = Worker1{ .master = master_fail, .work_dir = work_fail };
+    {
+        const th = try std.Thread.spawn(.{}, Worker1.run, .{&w1_fail});
+        defer th.join();
+        var dp0 = try DpGroup.initFromListener(a, 2, server_fail.socket.handle, 5);
+        defer dp0.deinit();
+        var s = SyntheticArch{};
+        const cfg0 = Config{ .work_dir = work_fail, .dp_world = 2, .dp_rank = 0, .dp_master = master_fail, .lr = 0.25, .lr_schedule = .constant, .val_windows = 1, .batch_tokens = 1, .min_free_gb = 0 };
+        const plan = Ref{ .ptr = &s, .loadBatch = SyntheticArch.load, .windowCount = SyntheticArch.count, .windowTokens = SyntheticArch.length };
+        const adapter = Adapter{ .ptr = &s, .vtable = &SyntheticArch.table };
+        const params = try adapter.initParams(a);
+        defer types.freeParamBufs(a, params);
+        var opt = try optim.Optimizer.init(a, adapter.paramSpecs(), 0);
+        defer opt.deinit();
+        var trainer = Trainer{
+            .a = a,
+            .io = t.io,
+            .cfg = &cfg0,
+            .adapter = adapter,
+            .plan = plan,
+            .dp = &dp0,
+            .work = try Work.init(ta, work_fail),
+            .params = params,
+            .test_fail_checkpoint_step = 1,
+        };
+        try expectError(error.InjectedCheckpointFailure, trainer.train(&opt, ""));
+    }
+    try expectError(error.PauseCheckpointFailed, w1_fail.err);
+    // Only the initial step-0 checkpoint succeeded before the step-1 pause failure.
+    try t.expectEqual(@as(?u32, 0), w1_fail.persisted_step);
 }
 
 test "tune_host: generation-specific best snapshots survive crash before or after state publish" {
@@ -2188,9 +2278,14 @@ test "tune_host: generation-specific best snapshots survive crash before or afte
     const bytes2 = try tmp.dir.readFileAlloc(t.io, "out2/x.safetensors", ta, .limited(4096));
     try t.expect(std.mem.endsWith(u8, bytes2, std.mem.asBytes(&@as(f32, 0.75))));
 
-    // Publishing p2 promotes best.2.safetensors -> best.safetensors and removes best.2.safetensors.
+    // Publishing p2 promotes best.2.safetensors -> best.safetensors, removes numeric generations
+    // (best.1.safetensors, best.2.safetensors), and preserves unrelated best.backup.safetensors.
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "work/best.1.safetensors", .data = "old-gen-1" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "work/best.backup.safetensors", .data = "keep-user-backup" });
     try work.publishSnapshots(t.io, p2);
     try t.expect(!(try exists(t.io, gen2_path)));
+    try t.expect(!(try exists(t.io, try work.bestGenPath(ta, 1))));
+    try t.expectEqualStrings("keep-user-backup", try tmp.dir.readFileAlloc(t.io, "work/best.backup.safetensors", ta, .limited(1024)));
     const out3 = try std.fs.path.join(ta, &.{ root, "out3" });
     try exportPack(a, t.io, &.{ .pack_dir = pack_dir, .work_dir = work_dir, .out_dir = out3, .export_which = .best }, work, p2, json);
     const bytes3 = try tmp.dir.readFileAlloc(t.io, "out3/x.safetensors", ta, .limited(4096));

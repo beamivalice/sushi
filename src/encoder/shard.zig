@@ -156,21 +156,31 @@ pub fn fullSyncDir(dir: std.Io.Dir) !void {
 
 /// Writes `data` atomically into `dir/file_name` via `.{file_name}.tmp`, syncing both file data
 /// and the parent directory entry so sudden power loss never leaves a truncated file.
+/// Creates the staging file with `exclusive = true` (`O_CREAT | O_EXCL`) so a pre-existing
+/// symlink at `.{file_name}.tmp` is never followed or overwritten.
 pub fn writeAtomicSynced(io: std.Io, dir: std.Io.Dir, file_name: []const u8, data: []const u8) !void {
     var tmp_buf: [256]u8 = undefined;
     const tmp_name = try std.fmt.bufPrint(&tmp_buf, ".{s}.tmp", .{file_name});
+    var file = try dir.createFile(io, tmp_name, .{ .exclusive = true });
     errdefer dir.deleteFile(io, tmp_name) catch {};
-    try writeFileChunked(io, dir, tmp_name, data, write_chunk);
+    {
+        defer file.close(io);
+        try writeAllChunked(io, file, data, write_chunk);
+    }
     try dir.rename(tmp_name, dir, file_name, io);
     try fullSyncDir(dir);
+}
+
+fn writeAllChunked(io: std.Io, file: std.Io.File, bytes: []const u8, chunk: usize) !void {
+    var at: usize = 0;
+    while (at < bytes.len) : (at += chunk) try file.writeStreamingAll(io, bytes[at..][0..@min(chunk, bytes.len - at)]);
+    try fullSync(file.handle);
 }
 
 fn writeFileChunked(io: std.Io, dir: std.Io.Dir, sub_path: []const u8, bytes: []const u8, chunk: usize) !void {
     var file = try dir.createFile(io, sub_path, .{});
     defer file.close(io);
-    var at: usize = 0;
-    while (at < bytes.len) : (at += chunk) try file.writeStreamingAll(io, bytes[at..][0..@min(chunk, bytes.len - at)]);
-    try fullSync(file.handle);
+    try writeAllChunked(io, file, bytes, chunk);
 }
 
 fn prefixOk(prefix: []const u8) bool {

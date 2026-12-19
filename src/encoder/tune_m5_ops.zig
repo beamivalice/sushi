@@ -2325,10 +2325,14 @@ fn validateMqaGpu(a: MqaGpu, y: ?GpuBuf, dy: ?GpuBuf, dq: ?GpuBuf, dk: ?GpuBuf, 
     const idx_bytes = std.math.mul(usize, idx_elems, @sizeOf(u32)) catch return error.InvalidShape;
 
     if (a.q.len_bytes < q_bytes or a.k.len_bytes < kv_bytes or a.v.len_bytes < kv_bytes or a.indices.len_bytes < idx_bytes) return error.InvalidShape;
-    if (a.indices.offset % @alignOf(u32) != 0) return error.MisalignedBuffer;
-    if (y) |yb| if (yb.len_bytes < q_bytes) return error.InvalidShape;
+    if (a.q.offset % @alignOf(f32) != 0 or a.k.offset % @alignOf(f32) != 0 or a.v.offset % @alignOf(f32) != 0 or a.indices.offset % @alignOf(u32) != 0) return error.MisalignedBuffer;
+    if (y) |yb| {
+        if (yb.len_bytes < q_bytes) return error.InvalidShape;
+        if (yb.offset % @alignOf(f32) != 0) return error.MisalignedBuffer;
+    }
     if (dy) |dyb| {
         if (dyb.len_bytes < q_bytes or dq.?.len_bytes < q_bytes or dk.?.len_bytes < kv_bytes or dv.?.len_bytes < kv_bytes) return error.InvalidShape;
+        if (dyb.offset % @alignOf(f32) != 0 or dq.?.offset % @alignOf(f32) != 0 or dk.?.offset % @alignOf(f32) != 0 or dv.?.offset % @alignOf(f32) != 0) return error.MisalignedBuffer;
     }
 
     // Validate paired rotary tables and rope_dim <= dim / 2.
@@ -2340,6 +2344,7 @@ fn validateMqaGpu(a: MqaGpu, y: ?GpuBuf, dy: ?GpuBuf, dq: ?GpuBuf, dk: ?GpuBuf, 
         const rope_elems = std.math.mul(usize, a.t, a.rope_dim) catch return error.InvalidShape;
         const rope_bytes = std.math.mul(usize, rope_elems, @sizeOf(f32)) catch return error.InvalidShape;
         if (a.cos.?.len_bytes < rope_bytes or a.sin.?.len_bytes < rope_bytes) return error.InvalidShape;
+        if (a.cos.?.offset % @alignOf(f32) != 0 or a.sin.?.offset % @alignOf(f32) != 0) return error.MisalignedBuffer;
     }
     if (a.storage == .fp8_kv and a.dim % 128 != 0) return error.InvalidShape;
 
@@ -2494,9 +2499,15 @@ pub fn dsaSparseMqaBwdGpu(stream: *CmdStream, a: MqaGpu, dy: GpuBuf, dq: GpuBuf,
     }
 }
 
+/// `m5_fma` writes `y` via `device float4*`, which requires both `n % 4 == 0`
+/// and 16-byte alignment on `y.offset`. Misaligned `y` falls back to scalar-safe `m5_mm`.
+fn useM5Fma(n: usize, y: GpuBuf) bool {
+    return n % 4 == 0 and y.offset % 16 == 0;
+}
+
 fn encodeMmGpu(stream: *CmdStream, x: GpuBuf, w: GpuBuf, y: GpuBuf, m: usize, n: usize, k: usize, trans: bool, add_y: bool) !void {
     const params = .{ m, n, k, @intFromBool(trans), @intFromBool(add_y) };
-    if (n % 4 == 0) {
+    if (useM5Fma(n, y)) {
         try encodeBatch(stream, "m5_fma", 0, params, &.{ x, w, y }, &.{ 0, @intCast(m) });
     } else {
         try encodeBatch(stream, "m5_mm", 0, params, &.{ x, w, y }, &.{});
@@ -3595,6 +3606,22 @@ test "tune_host: M5 GPU MQA geometry/selection validation and GDP tape capacity 
     try expectError(error.InvalidSelection, validateMqaIndicesBytes(std.mem.sliceAsBytes(&oob_ids), t, top_k));
     const noncausal_ids = [_]u32{ 1, 0, 0, 1, 0, 1, 0, 1 }; // row 0 active slot has idx=1 > 0
     try expectError(error.InvalidSelection, validateMqaIndicesBytes(std.mem.sliceAsBytes(&noncausal_ids), t, top_k));
+
+    // Misaligned offset-4 outputs must NOT select float4* m5_fma (must fall back to scalar-safe m5_mm),
+    // while sub-f32 offsets (offset=2) must be rejected by validateMqaGpu.
+    const y_off0 = GpuBuf.fromBound(.{ .buffer = fake_mtl, .offset = 0 }, t * h * dim * @sizeOf(f32));
+    const y_off4 = GpuBuf.fromBound(.{ .buffer = fake_mtl, .offset = 4 }, t * h * dim * @sizeOf(f32));
+    const kv_off4 = GpuBuf.fromBound(.{ .buffer = fake_mtl, .offset = 4 }, t * dim * @sizeOf(f32));
+    const y_off2 = GpuBuf.fromBound(.{ .buffer = fake_mtl, .offset = 2 }, t * h * dim * @sizeOf(f32));
+    try std.testing.expect(useM5Fma(dim, y_off0));
+    try std.testing.expect(!useM5Fma(dim, y_off4));
+    try std.testing.expect(!useM5Fma(dim, kv_off4));
+    // 4-byte aligned offset-4 outputs pass validateMqaGpu (dense path safely selects m5_mm).
+    _ = try validateMqaGpu(base_mqa, y_off4, null, null, null, null);
+    _ = try validateMqaGpu(base_mqa, null, q_buf, y_off4, kv_off4, kv_off4);
+    // 2-byte aligned outputs are rejected cleanly.
+    try expectError(error.MisalignedBuffer, validateMqaGpu(base_mqa, y_off2, null, null, null, null));
+    try expectError(error.MisalignedBuffer, validateMqaGpu(base_mqa, null, q_buf, y_off2, kv_buf, kv_buf));
 
     // 2. GDP GPU tape capacity & alignment validation (fwd + bwd)
     const gt: usize = 4;

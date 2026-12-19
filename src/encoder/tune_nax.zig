@@ -543,6 +543,15 @@ pub fn mqaBwdMaxDups(cfg: MqaConfig) !u32 {
     return @intCast(dups);
 }
 
+/// Exact number of 32-bit block-mask words required for sparse compressed-key backward.
+/// Checked against `u32` limits so `MqaParams.n_items` can never overflow or truncate.
+pub fn mqaBwdMaskWords(cfg: MqaConfig) !u32 {
+    if (cfg.rows == 0 or cfg.topk == 0 or cfg.n_ckv == 0) return 0;
+    const words = std.math.mul(usize, cfg.rows, cfg.ckvBlocks()) catch return error.Overflow;
+    if (words > std.math.maxInt(u32)) return error.Overflow;
+    return @intCast(words);
+}
+
 /// Scratch buffer byte sizes required by `encodeMqaAttnBwd`.
 pub fn mqaBwdScratchSizes(cfg: MqaConfig) MqaBwdScratchSizes {
     const dp: usize = cfg.dimPad();
@@ -652,6 +661,7 @@ pub fn encodeMqaAttnBwd(
     const total_ckv = batch_n * cfg.n_ckv;
     const n_blocks = cfg.ckvBlocks();
     const max_dups: u32 = try mqaBwdMaxDups(cfg);
+    const mask_words: u32 = try mqaBwdMaskWords(cfg);
     var p = MqaParams{
         .rows = cfg.rows,
         .heads = cfg.heads,
@@ -705,13 +715,12 @@ pub fn encodeMqaAttnBwd(
     const has_sparse = cfg.topk > 0 and cfg.n_ckv > 0;
     if (has_sparse) {
         const p_zero = try getPipe(ctx, "nax_mqa_ckv_zero_masks");
-        const mask_words = @as(usize, cfg.rows) * n_blocks;
-        p.n_items = @intCast(mask_words);
+        p.n_items = mask_words;
         pass.pipeline(p_zero);
         pass.buffer(b.block_masks.buffer, b.block_masks.offset, 0);
         pass.buffer(b.dup_count.buffer, b.dup_count.offset, 1);
         pass.constant(p, 2);
-        pass.dispatchGroups(.{ .x = divCeil(mask_words, 128) }, .{ .x = 128 });
+        pass.dispatchGroups(.{ .x = divCeil(@as(usize, mask_words), 128) }, .{ .x = 128 });
     }
 
     pass.memoryBarrier();
@@ -3476,7 +3485,7 @@ test "bench_nax_gpu: M5 Ultra target workloads" {
     }
 }
 
-test "tune_nax: MQA backward duplicate-list capacity scales dynamically without 1<<20 cap and detects overflow (CPU-only)" {
+test "tune_host: tune_nax MQA backward duplicate-list capacity scales dynamically without 1<<20 cap and detects overflow (CPU-only)" {
     const cfg_large = MqaConfig{
         .rows = 4096,
         .heads = 32,
@@ -3509,4 +3518,33 @@ test "tune_nax: MQA backward duplicate-list capacity scales dynamically without 
     cfg_ovf.rows = 1_000_000;
     cfg_ovf.topk = 10_000;
     try expectError(error.Overflow, mqaBwdMaxDups(cfg_ovf));
+}
+
+test "tune_host: tune_nax MQA backward mask_words checks u32 overflow cleanly (CPU-only)" {
+    const cfg_ok = MqaConfig{
+        .rows = 4096,
+        .heads = 32,
+        .dim = 512,
+        .seq_len = 4096,
+        .total_kv = 4096,
+        .n_ckv = 4096,
+        .window = 512,
+        .topk = 2048,
+        .row_offset = 0,
+        .scale = 1.0 / @sqrt(@as(f32, 512)),
+    };
+    try std.testing.expectEqual(@as(u32, 4096 * 128), try mqaBwdMaskWords(cfg_ok));
+
+    var cfg_none = cfg_ok;
+    cfg_none.topk = 0;
+    try std.testing.expectEqual(@as(u32, 0), try mqaBwdMaskWords(cfg_none));
+    cfg_none.topk = 2048;
+    cfg_none.n_ckv = 0;
+    try std.testing.expectEqual(@as(u32, 0), try mqaBwdMaskWords(cfg_none));
+
+    // rows * ckvBlocks() = 1_000_000 * 6250 = 6.25e9 > maxInt(u32) -> error.Overflow.
+    var cfg_ovf = cfg_ok;
+    cfg_ovf.rows = 1_000_000;
+    cfg_ovf.n_ckv = 200_000;
+    try expectError(error.Overflow, mqaBwdMaskWords(cfg_ovf));
 }

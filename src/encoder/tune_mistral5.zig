@@ -367,16 +367,22 @@ const CkptPool = struct {
             }
             const stream_len = eval_tokens * 3 * c.dim;
             const emb_len = eval_tokens * c.dim;
+            // Free mismatched buffers before allocating replacements so peak live bytes never exceed budget.
+            self.eval_cap_tokens = 0;
+            if (self.eval_stream.len != stream_len and self.eval_stream.len > 0) {
+                a.free(self.eval_stream);
+                self.eval_stream = &.{};
+            }
+            if (self.eval_embeds.len != emb_len and self.eval_embeds.len > 0) {
+                a.free(self.eval_embeds);
+                self.eval_embeds = &.{};
+            }
             if (self.eval_stream.len != stream_len) {
-                const buf = try a.alloc(f32, stream_len);
-                if (self.eval_stream.len > 0) a.free(self.eval_stream);
-                self.eval_stream = buf;
+                self.eval_stream = try a.alloc(f32, stream_len);
                 self.alloc_count += 1;
             }
             if (self.eval_embeds.len != emb_len) {
-                const buf = try a.alloc(f32, emb_len);
-                if (self.eval_embeds.len > 0) a.free(self.eval_embeds);
-                self.eval_embeds = buf;
+                self.eval_embeds = try a.alloc(f32, emb_len);
                 self.alloc_count += 1;
             }
             self.eval_cap_tokens = eval_tokens;
@@ -411,6 +417,29 @@ const CkptPool = struct {
                 self.freeEval(a);
             }
         }
+        const stream_len = train_tokens * 3 * c.dim;
+        const r_len = train_tokens * c.moe.expert_latent_dim;
+        const emb_len = train_tokens * c.dim;
+        // Free mismatched buffers before allocating replacements so peak live bytes never exceed budget.
+        self.train_cap_tokens = 0;
+        for (self.slots) |*slot| {
+            if (slot.stream.len != stream_len and slot.stream.len > 0) {
+                a.free(slot.stream);
+                slot.stream = &.{};
+            }
+            if ((!effective_routed or slot.routed_sum.len != r_len) and slot.routed_sum.len > 0) {
+                a.free(slot.routed_sum);
+                slot.routed_sum = &.{};
+            }
+        }
+        if (self.embeds.len != emb_len and self.embeds.len > 0) {
+            a.free(self.embeds);
+            self.embeds = &.{};
+        }
+        if (self.dy.len != stream_len and self.dy.len > 0) {
+            a.free(self.dy);
+            self.dy = &.{};
+        }
         if (self.slots.len < need_slots) {
             const slots = try a.alloc(CkptSlot, need_slots);
             @memset(slots, .{});
@@ -419,44 +448,26 @@ const CkptPool = struct {
             self.slots = slots;
             self.alloc_count += 1;
         }
-        const stream_len = train_tokens * 3 * c.dim;
         for (self.slots[0..need_slots]) |*slot| {
             if (slot.stream.len != stream_len) {
-                const buf = try a.alloc(f32, stream_len);
-                if (slot.stream.len > 0) a.free(slot.stream);
-                slot.stream = buf;
+                slot.stream = try a.alloc(f32, stream_len);
                 self.alloc_count += 1;
             }
         }
         if (effective_routed) {
-            const r_len = train_tokens * c.moe.expert_latent_dim;
             for (layers, 0..) |l, i| {
                 if (l.ffn != null and l.ffn.?.moe != null and self.slots[i].routed_sum.len != r_len) {
-                    const buf = try a.alloc(f32, r_len);
-                    if (self.slots[i].routed_sum.len > 0) a.free(self.slots[i].routed_sum);
-                    self.slots[i].routed_sum = buf;
+                    self.slots[i].routed_sum = try a.alloc(f32, r_len);
                     self.alloc_count += 1;
                 }
             }
-        } else {
-            for (self.slots[0..need_slots]) |*slot| {
-                if (slot.routed_sum.len > 0) {
-                    a.free(slot.routed_sum);
-                    slot.routed_sum = &.{};
-                }
-            }
         }
-        const emb_len = train_tokens * c.dim;
         if (self.embeds.len != emb_len) {
-            const buf = try a.alloc(f32, emb_len);
-            if (self.embeds.len > 0) a.free(self.embeds);
-            self.embeds = buf;
+            self.embeds = try a.alloc(f32, emb_len);
             self.alloc_count += 1;
         }
         if (self.dy.len != stream_len) {
-            const buf = try a.alloc(f32, stream_len);
-            if (self.dy.len > 0) a.free(self.dy);
-            self.dy = buf;
+            self.dy = try a.alloc(f32, stream_len);
             self.alloc_count += 1;
         }
         self.train_cap_tokens = train_tokens;
@@ -3292,6 +3303,101 @@ test "tune_host: M5 CkptPool enforces budget across long eval and short train tr
         // Training slots must never be inflated to long_tok during eval.
         try testing.expect(m.ckpt.train_cap_tokens <= short_tok);
     }
+}
+
+test "tune_host: M5 CkptPool resize never exceeds budget during growth" {
+    const BoundedAlloc = struct {
+        child: A,
+        limit: usize,
+        live: usize = 0,
+        peak: usize = 0,
+
+        fn allocator(self: *@This()) A {
+            return .{
+                .ptr = self,
+                .vtable = &.{
+                    .alloc = allocFn,
+                    .resize = resizeFn,
+                    .remap = remapFn,
+                    .free = freeFn,
+                },
+            };
+        }
+
+        fn allocFn(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (self.live +| len > self.limit) return null;
+            const ptr = self.child.rawAlloc(len, alignment, ret_addr) orelse return null;
+            self.live += len;
+            self.peak = @max(self.peak, self.live);
+            return ptr;
+        }
+
+        fn resizeFn(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) bool {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (new_len > memory.len and self.live - memory.len +| new_len > self.limit) return false;
+            if (!self.child.rawResize(memory, alignment, new_len, ret_addr)) return false;
+            self.live = self.live - memory.len + new_len;
+            self.peak = @max(self.peak, self.live);
+            return true;
+        }
+
+        fn remapFn(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) ?[*]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (new_len > memory.len and self.live - memory.len +| new_len > self.limit) return null;
+            const ptr = self.child.rawRemap(memory, alignment, new_len, ret_addr) orelse return null;
+            self.live = self.live - memory.len + new_len;
+            self.peak = @max(self.peak, self.live);
+            return ptr;
+        }
+
+        fn freeFn(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.child.rawFree(memory, alignment, ret_addr);
+            self.live -= memory.len;
+        }
+    };
+
+    const a = testing.allocator;
+    var td = testing.tmpDir(.{});
+    defer td.cleanup();
+    {
+        var arena = Arena.init(a);
+        defer arena.deinit();
+        var t = Tiny{ .a = arena.allocator(), .sb = pack.ShardBuilder.init(arena.allocator()) };
+        try t.write(td.dir);
+    }
+    var path: [1024]u8 = undefined;
+    const cfg = types.TuneConfig{
+        .pack_dir = path[0..try td.dir.realPath(testing.io, &path)],
+        .force_cpu = true,
+        .groups = try types.GroupMask.parse("ebnhgr"),
+        .head_chunk = 4,
+    };
+    const ad = try open(a, testing.io, &cfg);
+    defer ad.deinit();
+    const m = model(ad.ptr);
+
+    // 1. Eval growth (2 -> 4 tokens) with exact 4-token budget.
+    const eval_budget = try CkptPool.evalBytesFor(m.c, 4);
+    var eval_alloc = BoundedAlloc{ .child = a, .limit = eval_budget };
+    var eval_pool: CkptPool = .{};
+    defer eval_pool.deinit(eval_alloc.allocator());
+    try eval_pool.ensure(eval_alloc.allocator(), m.layers, m.c, 2, false, false, eval_budget);
+    try eval_pool.ensure(eval_alloc.allocator(), m.layers, m.c, 4, false, false, eval_budget);
+    try testing.expect(eval_alloc.peak <= eval_budget);
+    try testing.expectEqual(eval_alloc.live, eval_alloc.peak);
+
+    // 2. Train growth (2 -> 4 tokens) with exact 4-token tensor budget + CkptSlot table overhead.
+    const train_budget = try CkptPool.trainBytesFor(m.layers, m.c, 4, false);
+    const slots_overhead = (m.layers.len + 1) * @sizeOf(CkptSlot);
+    var train_alloc = BoundedAlloc{ .child = a, .limit = train_budget + slots_overhead };
+    var train_pool: CkptPool = .{};
+    defer train_pool.deinit(train_alloc.allocator());
+    try train_pool.ensure(train_alloc.allocator(), m.layers, m.c, 2, true, false, train_budget);
+    try train_pool.ensure(train_alloc.allocator(), m.layers, m.c, 4, true, false, train_budget);
+    try testing.expect(train_alloc.peak <= train_budget + slots_overhead);
+    try testing.expectEqual(train_alloc.live, train_alloc.peak);
 }
 
 test "tune_host: M5 ragged K=3 mixed-length super-batch parity vs 3x K=1" {

@@ -270,7 +270,7 @@ pub fn build(b: *std.Build) void {
     const run_encoder_host = if (test_filter) |u| tp.filesMatchUserFilter(
         b,
         "src/encoder",
-        &.{ "cli", "convert", "driver", "dsv41", "fisher", "hessians", "metal_search", "pair_kernel", "mistral5_stq_pack", "mistral5_stq_probe", "tune_types", "tune_plan", "tune_dp", "tune_optim", "tune_export", "tune_metal_common", "tune_ops", "tune_dsv41", "tune_m5_ops", "tune_mistral5", "source", "tune_trainer" },
+        &.{ "cli", "convert", "driver", "dsv41", "fisher", "hessians", "metal_search", "pair_kernel", "mistral5_stq_pack", "mistral5_stq_probe", "tune_types", "tune_plan", "tune_dp", "tune_optim", "tune_export", "tune_metal_common", "tune_ops", "tune_nax", "tune_dsv41", "tune_m5_ops", "tune_mistral5", "source", "tune_trainer" },
         b.fmt("*{s}", .{std.mem.join(b.allocator, "\n*", &cpu_filters) catch @panic("OOM")}),
         u,
     ) else true;

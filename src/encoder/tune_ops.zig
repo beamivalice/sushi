@@ -8277,7 +8277,7 @@ test "tune_gpu: MQA zero-dy tiny-gmax and router all-NaN safety" {
     }
 }
 
-test "tune_ops: sparseMqa FP32 precision contract (large >65504, sub-FP16, near-tied) and zeroF32 stream ordering (CPU-only)" {
+test "tune_host: tune_ops sparseMqa FP32 precision contract (large >65504, sub-FP16, near-tied) and zeroF32 stream ordering (CPU-only)" {
     // 1. Verify zeroF32 routes small slices to GPU whenever a stream is active.
     var fake_ctx: metal_ctx.Ctx = undefined;
     var ops_cpu = try Ops.init(testing.allocator, null);
