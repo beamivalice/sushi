@@ -1407,6 +1407,21 @@ async function main() {
 
     await openModel('QFN-Active');
     assert.ok(pillsOf().some((p) => p.text === 'Looped · T=2' && p.tone === 'accent'), 'active loop shows accent Looped · T=2 pill');
+    // expert_cache_bias hot-swap matches settings_api.zig:1929 prefix-cache guard.
+    const ctx = vm.createContext({});
+    vm.runInContext(modelsCode, ctx);
+    const SM = ctx.SushiModels;
+    const biasWithDisk = { state: 'ready', loaded_with: { expert_cache_bias: 'low', prefix_cache_disk_gb: 20, prefix_cache_mem_gb: 0 } };
+    assert.equal(SM.keyApplyMode(biasWithDisk, 'expert_cache_bias', 'high'), 'next-load', 'bracket change with SSD prefix cache defers to next load');
+    assert.equal(SM.keyApplyMode(biasWithDisk, 'expert_cache_bias', 'low'), 'now', 'unchanged bias stays live');
+    assert.equal(SM.computeSaveImpact(biasWithDisk, ['expert_cache_bias'], [], { expert_cache_bias: 'high' }).canSaveAndReload, true, 'Save & Reload offered when prefix cache defers bias switch');
+    const biasWithRam = { state: 'ready', loaded_with: { expert_cache_bias: 'medium', prefix_cache_disk_gb: 0, prefix_cache_mem_gb: 2 } };
+    assert.equal(SM.keyApplyMode(biasWithRam, 'expert_cache_bias', 'high'), 'next-load', 'bracket change with RAM prefix cache defers to next load');
+    assert.equal(SM.keyApplyMode(biasWithRam, 'expert_cache_bias', 'auto'), 'now', 'medium -> auto keeps same layout key');
+    const biasNoCache = { state: 'ready', loaded_with: { expert_cache_bias: 'low', prefix_cache_disk_gb: 0, prefix_cache_mem_gb: 0 } };
+    assert.equal(SM.keyApplyMode(biasNoCache, 'expert_cache_bias', 'high'), 'now', 'bracket change with no prefix cache applies live');
+    const biasUnknownCache = { state: 'ready', loaded_with: { expert_cache_bias: 'low' } };
+    assert.equal(SM.keyApplyMode(biasUnknownCache, 'expert_cache_bias', 'high'), 'next-load', 'unknown prefix cache state conservatively offers Save & Reload');
   }
 
   // 8. Security & CSS Hygiene

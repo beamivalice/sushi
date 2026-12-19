@@ -398,6 +398,44 @@ pub const HotPrefixCache = struct {
         prefix_cache_types.logResident(self.current_kv_bytes, self.max_kv_bytes, self.entries.items.len, self.max_entries);
     }
 
+    /// Drop all RAM-resident entries while leaving `self.disk` and its on-disk entries intact.
+    /// Used when disabling RAM prefix caching live (`prefix_cache_mem_gb: 0`) after verifying no
+    /// dirty RAM entries remain (`!hasDirtyEntries()`).
+    pub fn clearRamEntries(self: *HotPrefixCache, reason: []const u8) void {
+        if (self.entries.items.len == 0) return;
+        log.info("  [hot-cache] clearing {d} RAM entries: {s}\n", .{ self.entries.items.len, reason });
+        for (self.entries.items) |*e| {
+            freeEntryOwnedState(self.allocator, e);
+        }
+        self.entries.clearRetainingCapacity();
+        self.current_kv_bytes = 0;
+    }
+
+    /// Detach the SSD tier for teardown outside locks, freeing any queued disk-only flush snapshot
+    /// or deferred eviction entries and clearing all disk-dirty flags on remaining RAM entries.
+    pub fn detachDisk(self: *HotPrefixCache) ?kv_disk_cache.DiskTier {
+        const d = self.disk orelse return null;
+        self.disk = null;
+        self.lazy_disk_persist = false;
+        self.disk_dirty = false;
+        self.disk_only_written_id = null;
+        self.disk_only_written_seq = 0;
+        self.last_restored_disk_id = null;
+        self.last_restored_held = false;
+        if (self.pending_disk) |*p| {
+            p.deinit(self.allocator);
+            self.pending_disk = null;
+        }
+        while (self.deferred_evicts.popFront()) |ev| {
+            var e = ev;
+            freeEntryOwnedState(self.allocator, &e);
+        }
+        for (self.entries.items) |*e| {
+            e.disk_dirty = false;
+        }
+        return d;
+    }
+
     /// Drop all entries. Called when the cache is suspect (pad-only generation, image-bearing
     /// prompt, tools toggle change).
     pub fn invalidateAll(self: *HotPrefixCache, reason: []const u8) void {
@@ -958,4 +996,82 @@ test "kvp budget: stepped restore hands eviction protection to the request pin" 
     d.unpinKvpEntry(1);
     try testing.expectEqual(0, d.entryCount());
     try testing.expect(!d.budget_deferred);
+}
+
+test "HotPrefixCache: clearRamEntries preserves disk tier and detachDisk frees pending/deferred state" {
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var buf: [512]u8 = undefined;
+    const base = buf[0..try tmp.dir.realPath(testing.io, &buf)];
+
+    var hc = HotPrefixCache.initWithMem(testing.allocator, 2, 1 << 20);
+    defer hc.deinit();
+    hc.disk = try kv_disk_cache.DiskTier.init(testing.allocator, testing.io, base, "ram-clear-keep-disk", 0, 128);
+    try hc.disk.?.entries.append(testing.allocator, .{
+        .id = 7,
+        .tokens = &.{},
+        .kv_len = 0,
+        .has_tools = false,
+        .quant = .dense,
+        .bytes = 0,
+        .chunk_bytes = &.{},
+        .ssm_positions = &.{},
+        .ssm_bytes = &.{},
+        .last_used = 0,
+    });
+    const toks = try testing.allocator.dupe(u32, &.{ 1, 2, 3 });
+    try hc.entries.append(testing.allocator, .{
+        .id = 1,
+        .tokens = toks,
+        .kv_bytes = 512,
+        .last_used = 1,
+        .disk_dirty = true,
+        .cache = try trunk_mod.KVCache.init(testing.allocator, 0),
+    });
+    hc.current_kv_bytes = 512;
+
+    hc.clearRamEntries("prefix_cache_mem_gb disabled");
+    try testing.expectEqual(@as(usize, 0), hc.entries.items.len);
+    try testing.expectEqual(@as(u64, 0), hc.current_kv_bytes);
+    try testing.expectEqual(@as(usize, 1), hc.disk.?.entryCount());
+
+    // Re-populate one dirty RAM entry + deferred evict + dirty flags, then detachDisk.
+    const toks2 = try testing.allocator.dupe(u32, &.{ 4, 5 });
+    try hc.entries.append(testing.allocator, .{
+        .id = 2,
+        .tokens = toks2,
+        .kv_bytes = 256,
+        .last_used = 2,
+        .disk_dirty = true,
+        .cache = try trunk_mod.KVCache.init(testing.allocator, 0),
+    });
+    hc.current_kv_bytes = 256;
+    const ev_toks = try testing.allocator.dupe(u32, &.{ 6, 7 });
+    try hc.deferred_evicts.pushBack(testing.allocator, .{
+        .id = 3,
+        .tokens = ev_toks,
+        .kv_bytes = 128,
+        .last_used = 3,
+        .disk_dirty = true,
+        .cache = try trunk_mod.KVCache.init(testing.allocator, 0),
+    });
+    hc.disk_dirty = true;
+    hc.disk_only_written_id = 7;
+    hc.disk_only_written_seq = 9;
+    hc.last_restored_disk_id = 7;
+    hc.last_restored_held = true;
+    hc.lazy_disk_persist = true;
+
+    var detached = hc.detachDisk().?;
+    defer detached.deinit();
+    try testing.expect(hc.disk == null);
+    try testing.expect(!hc.lazy_disk_persist);
+    try testing.expect(!hc.disk_dirty);
+    try testing.expectEqual(@as(?u64, null), hc.disk_only_written_id);
+    try testing.expectEqual(@as(u64, 0), hc.disk_only_written_seq);
+    try testing.expectEqual(@as(?u64, null), hc.last_restored_disk_id);
+    try testing.expect(!hc.last_restored_held);
+    try testing.expectEqual(@as(usize, 0), hc.deferred_evicts.len);
+    try testing.expect(!hc.entries.items[0].disk_dirty);
+    try testing.expect(!hc.hasDirtyEntries());
 }

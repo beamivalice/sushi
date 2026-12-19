@@ -112,6 +112,32 @@ fn initialKind(tree: *const Ast, init_node: ?Ast.Node.Index) BindingKind {
     };
 }
 
+fn addCaptureBindings(
+    arena: std.mem.Allocator,
+    tree: *const Ast,
+    scopes: []const Scope,
+    bindings: *std.ArrayList(Binding),
+    first_tok: u32,
+    body_node: Ast.Node.Index,
+) !void {
+    const body_scope = innermostScope(scopes, tree.firstToken(body_node));
+    var tok = first_tok;
+    while (tok < tree.tokens.len) : (tok += 1) {
+        switch (tree.tokenTag(tok)) {
+            .pipe => break,
+            .identifier => try bindings.append(arena, .{
+                .name = tree.tokenSlice(tok),
+                .scope_idx = body_scope,
+                .visible_after = first_tok -| 1,
+                .init_node = null,
+                .kind = .other,
+            }),
+            .asterisk, .comma => {},
+            else => break,
+        }
+    }
+}
+
 pub fn check(arena: std.mem.Allocator, tree: *const Ast, report: rule.Report) !void {
     if (std.mem.eql(u8, std.fs.path.basename(report.file), "test_expect.zig")) return;
 
@@ -130,12 +156,47 @@ pub fn check(arena: std.mem.Allocator, tree: *const Ast, report: rule.Report) !v
             else => false,
         };
         const is_fn = tag == .fn_decl;
-        if (!is_container and !is_block and !is_fn) continue;
-        try scopes.append(arena, .{
-            .first = tree.firstToken(node),
-            .last = tree.lastToken(node),
-            .is_container = is_container,
-        });
+        if (is_container or is_block or is_fn) {
+            try scopes.append(arena, .{
+                .first = tree.firstToken(node),
+                .last = tree.lastToken(node),
+                .is_container = is_container,
+            });
+        }
+        // Push tight scopes for payload-bearing expressions so single-expression bodies do not leak captures.
+        if (tree.fullIf(node)) |if_node| {
+            if (if_node.payload_token != null) {
+                try scopes.append(arena, .{ .first = tree.firstToken(if_node.ast.then_expr), .last = tree.lastToken(if_node.ast.then_expr), .is_container = false });
+            }
+            if (if_node.error_token != null) if (if_node.ast.else_expr.unwrap()) |else_expr| {
+                try scopes.append(arena, .{ .first = tree.firstToken(else_expr), .last = tree.lastToken(else_expr), .is_container = false });
+            };
+        } else if (tree.fullWhile(node)) |while_node| {
+            if (while_node.payload_token != null) {
+                try scopes.append(arena, .{ .first = tree.firstToken(while_node.ast.then_expr), .last = tree.lastToken(while_node.ast.then_expr), .is_container = false });
+            }
+            if (while_node.error_token != null) if (while_node.ast.else_expr.unwrap()) |else_expr| {
+                try scopes.append(arena, .{ .first = tree.firstToken(else_expr), .last = tree.lastToken(else_expr), .is_container = false });
+            };
+        } else if (tree.fullFor(node)) |for_node| {
+            try scopes.append(arena, .{ .first = tree.firstToken(for_node.ast.then_expr), .last = tree.lastToken(for_node.ast.then_expr), .is_container = false });
+        } else if (tree.fullSwitchCase(node)) |sc| {
+            if (sc.payload_token != null) {
+                try scopes.append(arena, .{ .first = tree.firstToken(sc.ast.target_expr), .last = tree.lastToken(sc.ast.target_expr), .is_container = false });
+            }
+        } else if (tag == .@"catch") {
+            const catch_tok = tree.nodeMainToken(node);
+            if (catch_tok + 1 < tree.tokens.len and tree.tokenTag(catch_tok + 1) == .pipe) {
+                const rhs = tree.nodeData(node).node_and_node[1];
+                try scopes.append(arena, .{ .first = tree.firstToken(rhs), .last = tree.lastToken(rhs), .is_container = false });
+            }
+        } else if (tag == .@"errdefer") {
+            const errdefer_tok = tree.nodeMainToken(node);
+            if (errdefer_tok + 1 < tree.tokens.len and tree.tokenTag(errdefer_tok + 1) == .pipe) {
+                const body = tree.nodeData(node).node;
+                try scopes.append(arena, .{ .first = tree.firstToken(body), .last = tree.lastToken(body), .is_container = false });
+            }
+        }
     }
 
     for (scopes.items[1..], 1..) |*s, idx| {
@@ -186,6 +247,40 @@ pub fn check(arena: std.mem.Allocator, tree: *const Ast, report: rule.Report) !v
                     .kind = .other,
                 });
             }
+            continue;
+        }
+        if (tree.fullIf(node)) |if_node| {
+            if (if_node.payload_token) |pt| {
+                try addCaptureBindings(arena, tree, scopes.items, &bindings, pt, if_node.ast.then_expr);
+            }
+            if (if_node.error_token) |et| if (if_node.ast.else_expr.unwrap()) |else_expr| {
+                try addCaptureBindings(arena, tree, scopes.items, &bindings, et, else_expr);
+            };
+        } else if (tree.fullWhile(node)) |while_node| {
+            if (while_node.payload_token) |pt| {
+                try addCaptureBindings(arena, tree, scopes.items, &bindings, pt, while_node.ast.then_expr);
+            }
+            if (while_node.error_token) |et| if (while_node.ast.else_expr.unwrap()) |else_expr| {
+                try addCaptureBindings(arena, tree, scopes.items, &bindings, et, else_expr);
+            };
+        } else if (tree.fullFor(node)) |for_node| {
+            try addCaptureBindings(arena, tree, scopes.items, &bindings, for_node.payload_token, for_node.ast.then_expr);
+        } else if (tree.fullSwitchCase(node)) |sc| {
+            if (sc.payload_token) |pt| {
+                try addCaptureBindings(arena, tree, scopes.items, &bindings, pt, sc.ast.target_expr);
+            }
+        } else if (tree.nodeTag(node) == .@"catch") {
+            const catch_tok = tree.nodeMainToken(node);
+            if (catch_tok + 1 < tree.tokens.len and tree.tokenTag(catch_tok + 1) == .pipe) {
+                const rhs = tree.nodeData(node).node_and_node[1];
+                try addCaptureBindings(arena, tree, scopes.items, &bindings, catch_tok + 2, rhs);
+            }
+        } else if (tree.nodeTag(node) == .@"errdefer") {
+            const errdefer_tok = tree.nodeMainToken(node);
+            if (errdefer_tok + 1 < tree.tokens.len and tree.tokenTag(errdefer_tok + 1) == .pipe) {
+                const body = tree.nodeData(node).node;
+                try addCaptureBindings(arena, tree, scopes.items, &bindings, errdefer_tok + 2, body);
+            }
         }
     }
 
@@ -202,6 +297,8 @@ pub fn check(arena: std.mem.Allocator, tree: *const Ast, report: rule.Report) !v
             }
         }
     }
+    // Note: intentionally leave unresolved `.unknown` bindings as `.unknown` rather than `.other`
+    // so `const std = Lib.zig_std;` preserves the `.std` fallback required by `tests/test_lint.sh:2828-2830`.
 
     for (0..tree.nodes.len) |i| {
         const node: Ast.Node.Index = @fromBackingInt(@intCast(i));

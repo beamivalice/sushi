@@ -666,4 +666,21 @@ storeChecks.then(() => console.log('Web UI admin views: passed'), (e) => { conso
   };
   assert.match(page.effortRowProblem(fam, 'low', { offered: true, own: true, sends: 'medium', cap: '' }, 'high'), /Mistral 5 takes low, high, max/);
   assert.match(page.effortRowProblem(fam, 'off', { offered: true, own: true, sends: '', cap: '' }, 'high'), /no thinking-off switch/);
+  const m5WithNullRows = {
+    ...fam,
+    rows: [
+      ...fam.rows,
+      { word: 'medium', builtin: { offered: false, sends: null, cap: null, fold_to: null }, value: { offered: false, sends_kind: 'word' } },
+      { word: 'xhigh', builtin: { offered: false, sends: null, cap: null, fold_to: null }, value: { offered: false, sends_kind: 'word' } },
+    ],
+  };
+  assert.equal(page.effortRowProblem(m5WithNullRows, 'medium', { offered: false, own: false, sends: '', cap: '' }, 'high'), null);
+  assert.match(page.effortRowProblem(m5WithNullRows, 'medium', { offered: true, own: true, sends: '', cap: '' }, 'high'), /Sends: choose a value \(low, high, max\)/);
+  assert.equal(page.effortRowProblem(m5WithNullRows, 'medium', { offered: true, own: true, sends: 'high', cap: '' }, 'high'), null);
+  assert.equal(page.effortRowProblem(m5WithNullRows, 'xhigh', { offered: true, own: true, sends: '', cap: '' }, 'high'), 'Sends: choose a value (low, high, max).');
+  const nullDrafts = Object.fromEntries(['off', 'low', 'medium', 'high', 'xhigh', 'max'].map((w) => [w, { offered: w === 'medium' || w === 'high', own: w === 'medium' || w === 'high', sends: '', cap: '' }]));
+  assert.deepEqual(JSON.parse(JSON.stringify(page.effortPreview(m5WithNullRows, 'medium', nullDrafts))), {
+    head: 'medium needs a Sends value before it can be offered.',
+    text: '',
+  });
 }

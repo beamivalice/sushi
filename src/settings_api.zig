@@ -24,6 +24,7 @@ const arch_handle = @import("arch/handle.zig");
 const bills_ledger = @import("billing/ledger_plan.zig");
 const static_bill = @import("billing/static_bill.zig");
 const prefix_attach = @import("model_load/prefix_attach.zig");
+const prefix_arch = @import("arch/prefix.zig");
 const prefix_cache_mod = @import("prefix_cache.zig");
 const kv_disk_cache = @import("kv_disk_cache.zig");
 const trunk_mod = @import("trunk.zig");
@@ -1342,6 +1343,7 @@ pub fn handlePost(allocator: std.mem.Allocator, stream: *http_conn.Conn, request
         var row = blk: {
             sch.registry.mutex.lockUncancelable(sch.io);
             defer sch.registry.mutex.unlock(sch.io);
+            if (!sch.registry.listsLocked(entry) or entry.deleting) break :blk null;
             model_loaded = entry.state == .ready;
             var row = try heldRow(arena, entry);
             // A loaded model's Fit is the Cooler state it loaded with; the file (and the save) may since have turned it on.
@@ -1349,6 +1351,9 @@ pub fn handlePost(allocator: std.mem.Allocator, stream: *http_conn.Conn, request
                 promoteLoadedLoopFit(&row.fit, c, current, plan.model_edits);
             };
             break :blk row;
+        } orelse {
+            try http_conn.sendErrorResponse(allocator, stream, "404 Not Found", "model_not_found", "Unknown model id", 404);
+            return;
         };
         if (plan.model_edits.len > 0) {
             const held = row;
@@ -1362,7 +1367,13 @@ pub fn handlePost(allocator: std.mem.Allocator, stream: *http_conn.Conn, request
     }
 
     var live: Live = .{ .sch = sch, .io = stream.io, .path = path, .model = model_entry };
-    const saved = save(&live, arena, stream.io, path, plan, model_path, model_fit) catch |err| return writeFailed(allocator, stream, err);
+    const saved = save(&live, arena, stream.io, path, plan, model_path, model_fit) catch |err| {
+        if (err == error.ModelDeleting) {
+            try http_conn.sendErrorResponse(allocator, stream, "404 Not Found", "model_not_found", "Unknown model id", 404);
+            return;
+        }
+        return writeFailed(allocator, stream, err);
+    };
     const messages = switch (saved) {
         .refused => |message| {
             try http_conn.sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_setting", message, 400);
@@ -1418,6 +1429,12 @@ const Live = struct {
     model_apply: LiveModelApply = .{},
 
     fn write(self: *Live, arena: std.mem.Allocator, sections: []const model_settings.SectionEdits) !void {
+        if (self.model) |entry| {
+            self.sch.registry.mutex.lockUncancelable(self.sch.io);
+            const live = self.sch.registry.listsLocked(entry) and !entry.deleting;
+            self.sch.registry.mutex.unlock(self.sch.io);
+            if (!live) return error.ModelDeleting;
+        }
         return model_settings.writeSectionsLocked(arena, self.io, self.path, sections);
     }
 
@@ -1728,7 +1745,10 @@ fn applyServerRamCache(locks: *const model_settings.LaunchLocks, value: ?std.jso
 fn applyModelCacheBudget(sch: *@import("scheduler.zig").Scheduler, entry: *model_registry_mod.LoadedModel, value: ?std.json.Value) bool {
     if (model_settings.launch_locks.prefix_cache_disk_gb.set) return false;
     const model_gb: ?u32 = if (value) |v| std.math.cast(u32, v.integer) else null;
+    const probe: model_mod.ModelConfig = .{ .overrides = .{ .prefix_cache_disk_gb = model_gb } };
+    const ask = settings_resolve.diskCacheAsk(&probe);
     var orig_cfg: ?*model_mod.ModelConfig = null;
+    var prev_model_gb_raw: u32 = 0;
     const can_resize = blk: {
         sch.registry.mutex.lockUncancelable(sch.io);
         defer sch.registry.mutex.unlock(sch.io);
@@ -1738,19 +1758,30 @@ fn applyModelCacheBudget(sch: *@import("scheduler.zig").Scheduler, entry: *model
             if (c.prefix_cache.diskDeclined()) c.prefix_cache.setModelDiskGb(model_gb);
             break :blk false;
         }
+        if (!ask.enabled() or !ask.explicit()) break :blk false;
         orig_cfg = c;
+        // Publish `model_disk_gb` BEFORE posting `.set_cap` so a concurrent server-level
+        // `applyCacheBudget` sees the new override instead of overwriting it.
+        prev_model_gb_raw = @atomicLoad(u32, &c.prefix_cache.model_disk_gb, .acquire);
+        c.prefix_cache.setModelDiskGb(model_gb);
         break :blk true;
     };
     if (!can_resize) return false;
-    const probe: model_mod.ModelConfig = .{ .overrides = .{ .prefix_cache_disk_gb = model_gb } };
-    const ask = settings_resolve.diskCacheAsk(&probe);
-    if (!ask.enabled() or !ask.explicit()) return false;
-    const r = sch.prefixAdmin(.{ .entry = entry, .action = .set_cap, .cap_bytes = ask.bytes, .disk_ask = ask }) catch return false;
-    if (r.outcome != .cleared) return false;
-    sch.registry.mutex.lockUncancelable(sch.io);
-    defer sch.registry.mutex.unlock(sch.io);
-    if (entry.state == .ready and entry.config == orig_cfg) {
-        orig_cfg.?.prefix_cache.setModelDiskGb(model_gb);
+    const r = sch.prefixAdmin(.{ .entry = entry, .action = .set_cap, .cap_bytes = ask.bytes, .disk_ask = ask }) catch {
+        sch.registry.mutex.lockUncancelable(sch.io);
+        defer sch.registry.mutex.unlock(sch.io);
+        if (entry.state == .ready and entry.config == orig_cfg) {
+            @atomicStore(u32, &orig_cfg.?.prefix_cache.model_disk_gb, prev_model_gb_raw, .release);
+        }
+        return false;
+    };
+    if (r.outcome != .cleared) {
+        sch.registry.mutex.lockUncancelable(sch.io);
+        defer sch.registry.mutex.unlock(sch.io);
+        if (entry.state == .ready and entry.config == orig_cfg) {
+            @atomicStore(u32, &orig_cfg.?.prefix_cache.model_disk_gb, prev_model_gb_raw, .release);
+        }
+        return false;
     }
     return true;
 }
@@ -1943,13 +1974,16 @@ pub fn applyModelEditsOnEntry(
                     const old_label = eng.cache_bias_label;
                     const old_bias_logged = eng.bias_logged;
                     const old_tick = eng.bias_auto_tick;
+                    // `SUSHI_BIAS_PROFILE` overrides scalar/preset `cache_bias` from load time; refuse live edits
+                    // so we never free the env profile or claim a switch applied while it still dominates.
+                    if (eng.cache_bias_per_layer != null and eng.bias_auto_ratios == null and eng.bias_auto == null) continue;
                     // On sealed Cooler plans (`spec_fixed` / `static_ledger`), toggling `0 -> >0` requires host-ring
-                    // penalty budgeting and `spec_pen` allocation from load time; active -> active updates in ~28 us.
+                    // penalty budgeting and `spec_pen` allocation from load time; if `spec_pen` is already allocated
+                    // (e.g. `>0 -> off -> >0`), `refreshSpec` updates it in place with zero allocation.
                     if (old_bias == 0 and new_bias > 0) {
-                        if (c.static_ledger != null) continue;
                         var missing_pen = false;
                         for (eng.layers) |*layer| {
-                            if (layer.active and !layer.borrowed and layer.resident_map.ctx == null and layer.spec_fixed and layer.spec_pen.ctx == null) {
+                            if (layer.active and !layer.borrowed and layer.resident_map.ctx == null and (c.static_ledger != null or layer.spec_fixed) and layer.spec_pen.ctx == null) {
                                 missing_pen = true;
                                 break;
                             }
@@ -2122,8 +2156,19 @@ pub fn applyModelEditsOnEntry(
                         c.prefix_cache.clearResolvedRamBytes();
                     }
                 } else if (ram_ask.enabled) {
-                    if (!hc.ram_enabled and !idle) continue;
+                    const was_off = !hc.ram_enabled;
+                    if (was_off and !idle) continue;
                     hc.ram_enabled = true;
+                    if (was_off) {
+                        const traits = prefix_arch.traits(c, true);
+                        hc.qsa_history_required = traits.qsa_history_required;
+                        hc.cp_thin = traits.ram_cp_thin;
+                        hc.arrays_on = prefix_arch.arraysOn(c);
+                        if (hc.disk) |*d| {
+                            d.arrays_on = hc.arrays_on;
+                            d.qsa_history_required = hc.qsa_history_required;
+                        }
+                    }
                     hc.setBudget(ram_ask.bytes);
                     hc.setMaxEntries(prefix_attach.hotCacheMaxEntries(c, ram_ask.bytes));
                     hc.lazy_disk_persist = prefix_cache_mod.lazyDiskPersistActive(hc.disk != null, hc.ram_enabled, hc.ssd_first);
@@ -2131,7 +2176,7 @@ pub fn applyModelEditsOnEntry(
                     c.prefix_cache.setRamActive(true);
                 } else {
                     if (!idle or hc.hasDirtyEntries()) continue;
-                    hc.invalidateAll("prefix_cache_mem_gb disabled");
+                    hc.clearRamEntries("prefix_cache_mem_gb disabled");
                     hc.ram_enabled = false;
                     hc.max_kv_bytes = 0;
                     hc.max_entries = 0;
@@ -2143,15 +2188,20 @@ pub fn applyModelEditsOnEntry(
                 static_bill.syncParked(entry);
             } else if (ram_ask.enabled) {
                 if (!idle or c.full_attention_interval > 0 or !prefix_cache_mod.HotPrefixCache.shouldUse(c, false)) continue;
+                const traits = prefix_arch.traits(c, true);
                 entry.prefix_cache = prefix_cache_mod.HotPrefixCache.initWithMem(
                     allocator,
                     prefix_attach.hotCacheMaxEntries(c, ram_ask.bytes),
                     ram_ask.bytes,
                 );
                 entry.prefix_cache.?.session_floor = if (c.static_ledger != null) c.max_concurrent else 1;
+                entry.prefix_cache.?.qsa_history_required = traits.qsa_history_required;
+                entry.prefix_cache.?.cp_thin = traits.ram_cp_thin;
+                entry.prefix_cache.?.arrays_on = prefix_arch.arraysOn(c);
                 c.prefix_cache.plan.ram = ram_ask;
                 c.prefix_cache.setResolvedRamBytes(ram_ask.bytes);
                 c.prefix_cache.setRamActive(true);
+                static_bill.syncParked(entry);
             } else {
                 c.prefix_cache.plan.ram = ram_ask;
                 c.prefix_cache.setRamActive(false);
@@ -2171,10 +2221,8 @@ pub fn applyModelEditsOnEntry(
             if (model_gb != @as(?u32, 0)) continue;
             if (entry.prefix_cache) |*hc| {
                 if (hc.ssd_first) continue;
-                if (hc.disk) |d| {
+                if (hc.detachDisk()) |d| {
                     out.detached_disk = d;
-                    hc.disk = null;
-                    hc.lazy_disk_persist = false;
                 }
             }
             entry.disk_stats.publish(.{});
@@ -6042,5 +6090,58 @@ test "settings api: expert_cache_bias hot-swap rescales cached ratios across pre
         try testing.expect(eng.bias_auto == null);
         try testing.expect(eng.cache_bias_per_layer == null);
         try testing.expectApproxEqAbs(@as(f32, 0.15), eng.cache_bias, 1e-6);
+    }
+
+    // 9. Static `SUSHI_BIAS_PROFILE` (`cache_bias_per_layer != null`, `bias_auto_ratios == null`, `bias_auto == null`)
+    // refuses live edits instead of destroying the env profile or claiming a switch applied.
+    {
+        const env_prof = try a.dupe(f32, &.{ 0.3, 0.6, 0.9, 1.2 });
+        eng.cache_bias_per_layer = env_prof;
+        const saved_ratios = eng.bias_auto_ratios;
+        eng.bias_auto_ratios = null;
+        eng.bias_auto = null;
+        defer {
+            eng.bias_auto_ratios = saved_ratios;
+            if (eng.cache_bias_per_layer) |bl| a.free(bl);
+            eng.cache_bias_per_layer = null;
+        }
+        eng.cache_bias = 0.50;
+        eng.cache_bias_label = "medium";
+        cfg.model_type = "deepseek_v41";
+        cfg.expert_layout = .exl3_k4;
+        cfg.overrides.expert_cache_bias = .{ .preset = .medium };
+        xfm.config = cfg;
+        try testing.expectEqual(@as(usize, 0), applyModelEditsOnEntry(a, entry, &.{.{ .key = "expert_cache_bias", .value = .{ .string = "off" } }}, &empty_locks).applied);
+        try testing.expectEqual(@as(usize, 0), applyModelEditsOnEntry(a, entry, &.{.{ .key = "expert_cache_bias", .value = .{ .string = "high" } }}, &empty_locks).applied);
+        try testing.expectEqual(@as(?[]f32, env_prof), eng.cache_bias_per_layer);
+        try testing.expectApproxEqAbs(@as(f32, 0.50), eng.cache_bias, 1e-6);
+    }
+
+    // 10. Sealed Cooler (`static_ledger != null`) allows `off -> >0` iff `spec_pen` is already allocated (`>0 -> off -> >0` symmetry).
+    {
+        var dummy_ledger: model_mod.StaticLedger = .{};
+        cfg.static_ledger = &dummy_ledger;
+        xfm.config = cfg;
+        defer {
+            cfg.static_ledger = null;
+            xfm.config = cfg;
+            eng.layers = &.{};
+        }
+        var layers = [_]@import("expert_stream.zig").LayerState{.{
+            .active = true,
+            .borrowed = false,
+            .spec_fixed = true,
+            .spec_pen = .{ .ctx = null },
+        }};
+        eng.layers = &layers;
+        eng.cache_bias = 0.0;
+        eng.cache_bias_label = null;
+        // Missing `spec_pen` refuses `0 -> >0`.
+        try testing.expectEqual(@as(usize, 0), applyModelEditsOnEntry(a, entry, &.{.{ .key = "expert_cache_bias", .value = .{ .float = 0.5 } }}, &empty_locks).applied);
+        // Pre-allocated `spec_pen` allows `0 -> >0` symmetrically (e.g. after `>0 -> off`).
+        layers[0].spec_pen = .{ .ctx = @ptrFromInt(0x1000) };
+        try testing.expectEqual(@as(usize, 1), applyModelEditsOnEntry(a, entry, &.{.{ .key = "expert_cache_bias", .value = .{ .float = 0.5 } }}, &empty_locks).applied);
+        try testing.expectApproxEqAbs(@as(f32, 0.5), eng.cache_bias, 1e-6);
+        layers[0].spec_pen = .{ .ctx = null };
     }
 }
