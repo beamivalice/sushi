@@ -22,66 +22,125 @@ pub const RouteOpts = struct {
 
 const lossless = @import("mistral5_lossless_kernels.zig");
 
-// One SIMD group per expert (4 experts/TG, zero TG SRAM, zero barriers).
-// Share each gate row across up to 8 verify tokens; specialize n==1 for single-token decode.
+// One expert per TG (4 SIMD groups/TG, 128 B TG SRAM, 1 barrier).
+// Share each gate row across up to 8 verify tokens; specialize n==1..4 with scalar accumulators
+// and fully unroll r=0..7 so a[8] never spills to thread-local stack memory.
 pub const gate_source =
     \\uint lane=thread_index_in_simdgroup, sg=simdgroup_index_in_threadgroup;
-    \\uint E=gate_shape[0], K=gate_shape[1];
-    \\uint e=threadgroup_position_in_grid.x*4u+sg;
-    \\if(e>=E) return;
-    \\uint t=threadgroup_position_in_grid.y*8u;
-    \\uint n=min(8u,uint(shortcut_shape[0])-t);
+    \\uint e=threadgroup_position_in_grid.x, t=threadgroup_position_in_grid.y*8u;
+    \\uint n=min(8u,uint(shortcut_shape[0])-t), E=gate_shape[0], K=gate_shape[1];
+    \\uint tid=sg*32u+lane;
     \\const device bfloat16_t* g_row=gate+size_t(e)*K;
     \\const device bfloat16_t* x_base=shortcut+size_t(t)*K;
-    \\if(!(K&7u)) {
-    \\    if(n==1u) {
-    \\        float acc0=0.f, acc1=0.f;
-    \\        uint k=lane*8u;
-    \\        for(;k+256u<K;k+=512u) {
-    \\            uint4 w0=*reinterpret_cast<const device uint4*>(g_row+k);
-    \\            uint4 x0=*reinterpret_cast<const device uint4*>(x_base+k);
-    \\            uint4 w1=*reinterpret_cast<const device uint4*>(g_row+k+256u);
-    \\            uint4 x1=*reinterpret_cast<const device uint4*>(x_base+k+256u);
-    \\            acc0+=dot(float4(as_type<bfloat4>(x0.xy)),float4(as_type<bfloat4>(w0.xy)))
-    \\                +dot(float4(as_type<bfloat4>(x0.zw)),float4(as_type<bfloat4>(w0.zw)));
-    \\            acc1+=dot(float4(as_type<bfloat4>(x1.xy)),float4(as_type<bfloat4>(w1.xy)))
-    \\                +dot(float4(as_type<bfloat4>(x1.zw)),float4(as_type<bfloat4>(w1.zw)));
-    \\        }
-    \\        for(;k<K;k+=256u) {
-    \\            uint4 w0=*reinterpret_cast<const device uint4*>(g_row+k);
-    \\            uint4 x0=*reinterpret_cast<const device uint4*>(x_base+k);
-    \\            acc0+=dot(float4(as_type<bfloat4>(x0.xy)),float4(as_type<bfloat4>(w0.xy)))
-    \\                +dot(float4(as_type<bfloat4>(x0.zw)),float4(as_type<bfloat4>(w0.zw)));
-    \\        }
-    \\        float y=simd_sum(acc0+acc1);
-    \\        if(!lane) logits[size_t(t)*E+e]=y;
-    \\        return;
+    \\threadgroup float red[8][4];
+    \\if(!(K&7u) && n==1u) {
+    \\    float acc0=0.f, acc1=0.f;
+    \\    uint k=tid*8u;
+    \\    for(;k+1024u<K;k+=2048u) {
+    \\        uint4 w0=*reinterpret_cast<const device uint4*>(g_row+k);
+    \\        uint4 x0=*reinterpret_cast<const device uint4*>(x_base+k);
+    \\        acc0+=dot(float4(as_type<bfloat4>(x0.xy)),float4(as_type<bfloat4>(w0.xy)))
+    \\            +dot(float4(as_type<bfloat4>(x0.zw)),float4(as_type<bfloat4>(w0.zw)));
+    \\        uint4 w1=*reinterpret_cast<const device uint4*>(g_row+k+1024u);
+    \\        uint4 x1=*reinterpret_cast<const device uint4*>(x_base+k+1024u);
+    \\        acc1+=dot(float4(as_type<bfloat4>(x1.xy)),float4(as_type<bfloat4>(w1.xy)))
+    \\            +dot(float4(as_type<bfloat4>(x1.zw)),float4(as_type<bfloat4>(w1.zw)));
     \\    }
-    \\    float a[8]={};
-    \\    for(uint k=lane*8u;k<K;k+=256u) {
+    \\    for(;k<K;k+=1024u) {
+    \\        uint4 w0=*reinterpret_cast<const device uint4*>(g_row+k);
+    \\        uint4 x0=*reinterpret_cast<const device uint4*>(x_base+k);
+    \\        acc0+=dot(float4(as_type<bfloat4>(x0.xy)),float4(as_type<bfloat4>(w0.xy)))
+    \\            +dot(float4(as_type<bfloat4>(x0.zw)),float4(as_type<bfloat4>(w0.zw)));
+    \\    }
+    \\    float v=simd_sum(acc0+acc1);
+    \\    if(!lane) red[0][sg]=v;
+    \\    threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\    if(!tid) logits[size_t(t)*E+e]=(red[0][0]+red[0][1])+(red[0][2]+red[0][3]);
+    \\    return;
+    \\}
+    \\if(!(K&7u) && n==2u) {
+    \\    float a0=0.f, a1=0.f;
+    \\    for(uint k=tid*8u;k<K;k+=1024u) {
     \\        uint4 w=*reinterpret_cast<const device uint4*>(g_row+k);
     \\        float4 lo=float4(as_type<bfloat4>(w.xy)), hi=float4(as_type<bfloat4>(w.zw));
-    \\        for(uint r=0;r<n;r++) {
+    \\        uint4 x0=*reinterpret_cast<const device uint4*>(x_base+k);
+    \\        a0+=dot(float4(as_type<bfloat4>(x0.xy)),lo)+dot(float4(as_type<bfloat4>(x0.zw)),hi);
+    \\        uint4 x1=*reinterpret_cast<const device uint4*>(x_base+size_t(K)+k);
+    \\        a1+=dot(float4(as_type<bfloat4>(x1.xy)),lo)+dot(float4(as_type<bfloat4>(x1.zw)),hi);
+    \\    }
+    \\    float v=simd_sum(a0); if(!lane) red[0][sg]=v;
+    \\    v=simd_sum(a1); if(!lane) red[1][sg]=v;
+    \\    threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\    if(tid<2u) logits[size_t(t+tid)*E+e]=(red[tid][0]+red[tid][1])+(red[tid][2]+red[tid][3]);
+    \\    return;
+    \\}
+    \\if(!(K&7u) && n==3u) {
+    \\    float a0=0.f, a1=0.f, a2=0.f;
+    \\    for(uint k=tid*8u;k<K;k+=1024u) {
+    \\        uint4 w=*reinterpret_cast<const device uint4*>(g_row+k);
+    \\        float4 lo=float4(as_type<bfloat4>(w.xy)), hi=float4(as_type<bfloat4>(w.zw));
+    \\        uint4 x0=*reinterpret_cast<const device uint4*>(x_base+k);
+    \\        a0+=dot(float4(as_type<bfloat4>(x0.xy)),lo)+dot(float4(as_type<bfloat4>(x0.zw)),hi);
+    \\        uint4 x1=*reinterpret_cast<const device uint4*>(x_base+size_t(K)+k);
+    \\        a1+=dot(float4(as_type<bfloat4>(x1.xy)),lo)+dot(float4(as_type<bfloat4>(x1.zw)),hi);
+    \\        uint4 x2=*reinterpret_cast<const device uint4*>(x_base+size_t(2u)*K+k);
+    \\        a2+=dot(float4(as_type<bfloat4>(x2.xy)),lo)+dot(float4(as_type<bfloat4>(x2.zw)),hi);
+    \\    }
+    \\    float v=simd_sum(a0); if(!lane) red[0][sg]=v;
+    \\    v=simd_sum(a1); if(!lane) red[1][sg]=v;
+    \\    v=simd_sum(a2); if(!lane) red[2][sg]=v;
+    \\    threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\    if(tid<3u) logits[size_t(t+tid)*E+e]=(red[tid][0]+red[tid][1])+(red[tid][2]+red[tid][3]);
+    \\    return;
+    \\}
+    \\if(!(K&7u) && n==4u) {
+    \\    float a0=0.f, a1=0.f, a2=0.f, a3=0.f;
+    \\    for(uint k=tid*8u;k<K;k+=1024u) {
+    \\        uint4 w=*reinterpret_cast<const device uint4*>(g_row+k);
+    \\        float4 lo=float4(as_type<bfloat4>(w.xy)), hi=float4(as_type<bfloat4>(w.zw));
+    \\        uint4 x0=*reinterpret_cast<const device uint4*>(x_base+k);
+    \\        a0+=dot(float4(as_type<bfloat4>(x0.xy)),lo)+dot(float4(as_type<bfloat4>(x0.zw)),hi);
+    \\        uint4 x1=*reinterpret_cast<const device uint4*>(x_base+size_t(K)+k);
+    \\        a1+=dot(float4(as_type<bfloat4>(x1.xy)),lo)+dot(float4(as_type<bfloat4>(x1.zw)),hi);
+    \\        uint4 x2=*reinterpret_cast<const device uint4*>(x_base+size_t(2u)*K+k);
+    \\        a2+=dot(float4(as_type<bfloat4>(x2.xy)),lo)+dot(float4(as_type<bfloat4>(x2.zw)),hi);
+    \\        uint4 x3=*reinterpret_cast<const device uint4*>(x_base+size_t(3u)*K+k);
+    \\        a3+=dot(float4(as_type<bfloat4>(x3.xy)),lo)+dot(float4(as_type<bfloat4>(x3.zw)),hi);
+    \\    }
+    \\    float v=simd_sum(a0); if(!lane) red[0][sg]=v;
+    \\    v=simd_sum(a1); if(!lane) red[1][sg]=v;
+    \\    v=simd_sum(a2); if(!lane) red[2][sg]=v;
+    \\    v=simd_sum(a3); if(!lane) red[3][sg]=v;
+    \\    threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\    if(tid<4u) logits[size_t(t+tid)*E+e]=(red[tid][0]+red[tid][1])+(red[tid][2]+red[tid][3]);
+    \\    return;
+    \\}
+    \\float a[8]={};
+    \\if(!(K&7u)) {
+    \\    for(uint k=tid*8u;k<K;k+=1024u) {
+    \\        uint4 w=*reinterpret_cast<const device uint4*>(g_row+k);
+    \\        float4 lo=float4(as_type<bfloat4>(w.xy)), hi=float4(as_type<bfloat4>(w.zw));
+    \\        #pragma clang loop unroll(full)
+    \\        for(uint r=0;r<8u;r++) if(r<n) {
     \\            uint4 x=*reinterpret_cast<const device uint4*>(x_base+size_t(r)*K+k);
     \\            a[r]+=dot(float4(as_type<bfloat4>(x.xy)),lo)+dot(float4(as_type<bfloat4>(x.zw)),hi);
     \\        }
     \\    }
-    \\    for(uint r=0;r<n;r++) {
-    \\        float y=simd_sum(a[r]);
-    \\        if(!lane) logits[size_t(t+r)*E+e]=y;
-    \\    }
     \\} else {
-    \\    float a[8]={};
-    \\    for(uint k=lane*4u;k<K;k+=128u) {
+    \\    for(uint k=tid*4u;k<K;k+=512u) {
     \\        float4 w=float4(*reinterpret_cast<const device bfloat4*>(g_row+k));
-    \\        for(uint r=0;r<n;r++)
+    \\        #pragma clang loop unroll(full)
+    \\        for(uint r=0;r<8u;r++) if(r<n)
     \\            a[r]+=dot(float4(*reinterpret_cast<const device bfloat4*>(x_base+size_t(r)*K+k)),w);
     \\    }
-    \\    for(uint r=0;r<n;r++) {
-    \\        float y=simd_sum(a[r]);
-    \\        if(!lane) logits[size_t(t+r)*E+e]=y;
-    \\    }
     \\}
+    \\#pragma clang loop unroll(full)
+    \\for(uint r=0;r<8u;r++) if(r<n) {
+    \\    float v=simd_sum(a[r]);
+    \\    if(!lane) red[r][sg]=v;
+    \\}
+    \\threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\if(tid<n) logits[size_t(t+tid)*E+e]=(red[tid][0]+red[tid][1])+(red[tid][2]+red[tid][3]);
 ;
 
 pub const gate_mma_source =
@@ -635,7 +694,7 @@ pub fn routedLatentRotated(latent: A, logits: A, bias: A, bank: Bank, norm: A, e
 const gate_mma_min_rows: c_int = 64;
 
 fn gateConfig(e: c_int, t: c_int) api.KernelConfig {
-    const cols: c_int = if (t >= gate_mma_min_rows) 64 else 4;
+    const cols: c_int = if (t >= gate_mma_min_rows) 64 else 1;
     const rows: c_int = if (t >= gate_mma_min_rows) 64 else 8;
     const group: c_int = if (t >= gate_mma_min_rows) 256 else 128;
     return .{ .grid = .{ (@divTrunc(e - 1, cols) + 1) * group, @divTrunc(t - 1, rows) + 1, 1 }, .group = .{ group, 1, 1 } };
@@ -1024,7 +1083,7 @@ test "mistral5 gate tiles cover partial expert and token groups" {
     for (1..9) |t| try std.testing.expectEqual(1, gateConfig(512, @intCast(t)).grid[1]);
     const decode = gateConfig(511, 63);
     try std.testing.expectEqual(128, decode.group[0]);
-    try std.testing.expectEqual(128 * 128, decode.grid[0]);
+    try std.testing.expectEqual(511 * 128, decode.grid[0]);
     try std.testing.expectEqual(8, decode.grid[1]);
     try std.testing.expectEqual(256, gateConfig(33, 64).grid[0]);
     const prefill = gateConfig(33, 65);
@@ -1142,7 +1201,7 @@ pub fn testFlashNonNaxMoeShapes() !void {
         defer nax.end();
         try std.testing.expect(!qmvFits(1536, 7168, 512));
     }
-    try std.testing.expectEqual(@as(c_int, 128 * 128), gateConfig(512, 1).grid[0]);
+    try std.testing.expectEqual(@as(c_int, 512 * 128), gateConfig(512, 1).grid[0]);
     try std.testing.expectEqual(@as(c_int, 1), gateConfig(512, 8).grid[1]);
     try std.testing.expectEqual(@as(c_int, 8 * 256), gateConfig(512, 64).grid[0]);
     try std.testing.expectEqual(@as(c_int, 1), gateConfig(512, 64).grid[1]);
