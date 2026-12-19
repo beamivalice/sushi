@@ -3,25 +3,11 @@
 const std = @import("std");
 const Alloc = std.mem.Allocator;
 const Bytes = []const u8;
+const types = @import("types.zig").fast_dense;
 
-pub const DenseCodec = enum { fast6_g1, fast8 };
-pub const OutputCodec = enum { fast8, bf16, fast6_g1 };
-
-pub const Accuracy = struct {
-    signal: f64 = 0,
-    noise: f64 = 0,
-    max_abs_err: f64 = 0,
-
-    pub fn add(self: *Accuracy, x: f64, y: f64) void {
-        self.signal += x * x;
-        self.noise += (x - y) * (x - y);
-        self.max_abs_err = @max(self.max_abs_err, @abs(x - y));
-    }
-
-    pub fn sqnr(self: Accuracy) f64 {
-        return if (self.noise == 0) std.math.inf(f64) else 10 * @log10(self.signal / self.noise);
-    }
-};
+pub const DenseCodec = types.DenseCodec;
+pub const OutputCodec = types.OutputCodec;
+pub const Accuracy = types.Accuracy;
 
 pub const Block = [128]f32;
 pub const Vec = @Vector(128, f32);

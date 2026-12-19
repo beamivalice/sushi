@@ -1,6 +1,7 @@
 const std = @import("std");
 const expectError = @import("../core/test_expect.zig").expectError;
 const base = @import("mistral5_lossless_pack.zig");
+const mt = @import("mistral5_types.zig");
 const t = std.testing;
 
 const fmt = std.fmt.allocPrint;
@@ -12,17 +13,7 @@ const json = std.json;
 const index_name = "consolidated.safetensors.index.json";
 const Map = json.ArrayHashMap(Bytes);
 
-pub const Options = struct {
-    partial: Bytes = "",
-    base_dir: Bytes = "",
-    ref: Bytes = "",
-    capture: ?Bytes = null,
-    sushi: ?Bytes = null,
-    baseline: f64 = 0.0052,
-    ctx: u32 = 2048,
-    out_json: ?Bytes = null,
-    keep: bool = false,
-};
+pub const Options = mt.ProbeOptions;
 
 const Codecs = struct {
     format: Bytes = "mistral5_stq_v1",

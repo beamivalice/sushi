@@ -38,8 +38,13 @@ pub const model = @import("model.zig");
 pub const model_parse = @import("model_parse.zig");
 pub const model_weights = @import("model_weights.zig");
 pub const qwen4_loop = @import("qwen4/qwen4_loop.zig");
-pub const mistral5_fixtures = @import("mistral5/mistral5_fixtures.zig");
-pub const mistral5_calib_capture = @import("mistral5/mistral5_calib_capture.zig");
+const mistral5_decls = struct {
+    pub const fixtures = @import("mistral5/mistral5_fixtures.zig"); // arch:mistral5
+    pub const calib_capture = @import("mistral5/mistral5_calib_capture.zig"); // arch:mistral5
+};
+pub const has_mistral5: bool = @hasDecl(mistral5_decls, "calib_capture");
+pub const mistral5_fixtures = if (has_mistral5) mistral5_decls.fixtures else struct {};
+pub const mistral5_calib_capture = if (has_mistral5) mistral5_decls.calib_capture else struct {};
 
 comptime {
     if (mlx.enable_mlx) @compileError("bento.o must compile with enable_mlx = false (zero MLX)");

@@ -321,6 +321,7 @@ pub fn build(b: *std.Build) void {
         const bento_res = addBento(
             b,
             opts_cfg,
+            archs,
             ship_engine_digest_mod,
             version_options_mod,
             device_mod,
@@ -866,6 +867,10 @@ const SharedUnits = struct {
     bento: ?*std.Build.Step.Compile,
     bento_tune: ?*std.Build.Step.Compile,
     bento_codecs: ?*std.Build.Step.Compile,
+    bento_qwen4: ?*std.Build.Step.Compile,
+    bento_dsv41: ?*std.Build.Step.Compile,
+    bento_step5: ?*std.Build.Step.Compile,
+    bento_mistral5: ?*std.Build.Step.Compile,
 };
 
 const SharedUnitsCfg = struct {
@@ -1042,6 +1047,10 @@ fn addSharedUnits(b: *std.Build, cfg: SharedUnitsCfg) SharedUnits {
         bento: ?*std.Build.Step.Compile,
         bento_tune: ?*std.Build.Step.Compile,
         bento_codecs: ?*std.Build.Step.Compile,
+        bento_qwen4: ?*std.Build.Step.Compile,
+        bento_dsv41: ?*std.Build.Step.Compile,
+        bento_step5: ?*std.Build.Step.Compile,
+        bento_mistral5: ?*std.Build.Step.Compile,
     } = if (cfg.build_bento) blk: {
         const bento_host_mod = b.createModule(.{
             .root_source_file = b.path("src/bento_unit_host.zig"),
@@ -1069,36 +1078,49 @@ fn addSharedUnits(b: *std.Build, cfg: SharedUnitsCfg) SharedUnits {
             .{ .name = "sushi_mxfp8", .module = cfg.mxfp8_mod },
             .{ .name = "build_options", .module = unit_opts_mod },
         };
-        const bento_unit_mod = b.createModule(.{
-            .root_source_file = b.path("src/bento/unit.zig"),
-            .target = cfg.target,
-            .optimize = cfg.optimize,
-            .strip = cfg.strip,
-            .link_libc = true,
-            .imports = bento_imports,
-        });
-        const bento_tune_unit_mod = b.createModule(.{
-            .root_source_file = b.path("src/bento/tune_unit.zig"),
-            .target = cfg.target,
-            .optimize = cfg.optimize,
-            .strip = cfg.strip,
-            .link_libc = true,
-            .imports = bento_imports,
-        });
-        const bento_codecs_unit_mod = b.createModule(.{
-            .root_source_file = b.path("src/bento/codecs_unit.zig"),
-            .target = cfg.target,
-            .optimize = cfg.optimize,
-            .strip = cfg.strip,
-            .link_libc = true,
-            .imports = bento_imports,
-        });
+        const makeBentoObj = struct {
+            fn f(
+                bld: *std.Build,
+                obj_name: []const u8,
+                root_file: []const u8,
+                scfg: SharedUnitsCfg,
+                imports: []const std.Build.Module.Import,
+            ) *std.Build.Step.Compile {
+                const m = bld.createModule(.{
+                    .root_source_file = bld.path(root_file),
+                    .target = scfg.target,
+                    .optimize = scfg.optimize,
+                    .strip = scfg.strip,
+                    .link_libc = true,
+                    .imports = imports,
+                });
+                return bld.addObject(.{ .name = obj_name, .root_module = m });
+            }
+        }.f;
         break :blk .{
-            .bento = b.addObject(.{ .name = "bento", .root_module = bento_unit_mod }),
-            .bento_tune = b.addObject(.{ .name = "bento_tune", .root_module = bento_tune_unit_mod }),
-            .bento_codecs = b.addObject(.{ .name = "bento_codecs", .root_module = bento_codecs_unit_mod }),
+            .bento = makeBentoObj(b, "bento", "src/bento/unit.zig", cfg, bento_imports),
+            .bento_tune = makeBentoObj(b, "bento_tune", "src/bento/tune_unit.zig", cfg, bento_imports),
+            .bento_codecs = makeBentoObj(b, "bento_codecs", "src/bento/codecs_unit.zig", cfg, bento_imports),
+            .bento_qwen4 = makeBentoObj(b, "bento_qwen4", "src/bento/arch_qwen4_unit.zig", cfg, bento_imports),
+            .bento_dsv41 = makeBentoObj(b, "bento_dsv41", "src/bento/arch_dsv41_unit.zig", cfg, bento_imports),
+            .bento_step5 = if (hasFolder(cfg.folders, "step5"))
+                makeBentoObj(b, "bento_step5", "src/bento/arch_step5_unit.zig", cfg, bento_imports)
+            else
+                null,
+            .bento_mistral5 = if (hasFolder(cfg.folders, "mistral5"))
+                makeBentoObj(b, "bento_mistral5", "src/bento/arch_mistral5_unit.zig", cfg, bento_imports)
+            else
+                null,
         };
-    } else .{ .bento = null, .bento_tune = null, .bento_codecs = null };
+    } else .{
+        .bento = null,
+        .bento_tune = null,
+        .bento_codecs = null,
+        .bento_qwen4 = null,
+        .bento_dsv41 = null,
+        .bento_step5 = null,
+        .bento_mistral5 = null,
+    };
 
     return .{
         .unit_opts_mod = unit_opts_mod,
@@ -1113,6 +1135,10 @@ fn addSharedUnits(b: *std.Build, cfg: SharedUnitsCfg) SharedUnits {
         .bento = bento_objs.bento,
         .bento_tune = bento_objs.bento_tune,
         .bento_codecs = bento_objs.bento_codecs,
+        .bento_qwen4 = bento_objs.bento_qwen4,
+        .bento_dsv41 = bento_objs.bento_dsv41,
+        .bento_step5 = bento_objs.bento_step5,
+        .bento_mistral5 = bento_objs.bento_mistral5,
     };
 }
 
@@ -1140,6 +1166,10 @@ fn installSharedUnits(b: *std.Build, step: *std.Build.Step, su: SharedUnits) voi
     if (su.bento) |o| step.dependOn(&b.addInstallFile(o.getEmittedBin(), "units/bento.o").step);
     if (su.bento_tune) |o| step.dependOn(&b.addInstallFile(o.getEmittedBin(), "units/bento_tune.o").step);
     if (su.bento_codecs) |o| step.dependOn(&b.addInstallFile(o.getEmittedBin(), "units/bento_codecs.o").step);
+    if (su.bento_qwen4) |o| step.dependOn(&b.addInstallFile(o.getEmittedBin(), "units/bento_qwen4.o").step);
+    if (su.bento_dsv41) |o| step.dependOn(&b.addInstallFile(o.getEmittedBin(), "units/bento_dsv41.o").step);
+    if (su.bento_step5) |o| step.dependOn(&b.addInstallFile(o.getEmittedBin(), "units/bento_step5.o").step);
+    if (su.bento_mistral5) |o| step.dependOn(&b.addInstallFile(o.getEmittedBin(), "units/bento_mistral5.o").step);
 }
 
 fn addSharedUnitsCheck(b: *std.Build, step: *std.Build.Step, su: SharedUnits) void {
@@ -1154,6 +1184,10 @@ fn addSharedUnitsCheck(b: *std.Build, step: *std.Build.Step, su: SharedUnits) vo
     if (su.bento) |o| step.dependOn(&b.addObject(.{ .name = "bento", .root_module = o.root_module }).step);
     if (su.bento_tune) |o| step.dependOn(&b.addObject(.{ .name = "bento_tune", .root_module = o.root_module }).step);
     if (su.bento_codecs) |o| step.dependOn(&b.addObject(.{ .name = "bento_codecs", .root_module = o.root_module }).step);
+    if (su.bento_qwen4) |o| step.dependOn(&b.addObject(.{ .name = "bento_qwen4", .root_module = o.root_module }).step);
+    if (su.bento_dsv41) |o| step.dependOn(&b.addObject(.{ .name = "bento_dsv41", .root_module = o.root_module }).step);
+    if (su.bento_step5) |o| step.dependOn(&b.addObject(.{ .name = "bento_step5", .root_module = o.root_module }).step);
+    if (su.bento_mistral5) |o| step.dependOn(&b.addObject(.{ .name = "bento_mistral5", .root_module = o.root_module }).step);
 }
 
 fn addMetallibExl3Module(
@@ -1213,6 +1247,7 @@ const BentoBuild = struct {
 fn addBento(
     b: *std.Build,
     opts_cfg: BuildOptionsConfig,
+    archs: []const []const u8,
     engine_digest_mod: *std.Build.Module,
     version_options_mod: *std.Build.Module,
     device_mod: *std.Build.Module,
@@ -1229,6 +1264,18 @@ fn addBento(
     macos_sdk_frameworks: ?[]const u8,
 ) BentoBuild {
     if (shared_units) |su| {
+        const link_bento_step5 = su.bento_step5 != null and (archs.len == 0 or hasFolder(archs, "step5"));
+        const link_bento_mistral5 = su.bento_mistral5 != null and (archs.len == 0 or hasFolder(archs, "mistral5"));
+        const bento_link_opts = b.addOptions();
+        bento_link_opts.addOption(bool, "host_tier", false);
+        bento_link_opts.addOption(bool, "metallib_codegen", false);
+        bento_link_opts.addOption(bool, "include_test_kernels", false);
+        bento_link_opts.addOption(bool, "units", true);
+        bento_link_opts.addOption(bool, "link_bento_step5", link_bento_step5);
+        bento_link_opts.addOption(bool, "link_bento_mistral5", link_bento_mistral5);
+        const bento_link_opts_mod = bento_link_opts.createModule();
+        bento_link_opts_mod.strip = strip;
+
         const unit_host_mod = b.createModule(.{
             .root_source_file = b.path("src/bento_link_host.zig"),
             .target = target,
@@ -1236,7 +1283,7 @@ fn addBento(
             .strip = strip,
             .link_libc = true,
             .imports = &.{
-                .{ .name = "build_options", .module = su.unit_opts_mod },
+                .{ .name = "build_options", .module = bento_link_opts_mod },
                 .{ .name = "sushi_device", .module = device_mod },
                 .{ .name = "sushi_exl3_spec", .module = exl3_spec_mod },
                 .{ .name = "sushi_exl3", .module = metallib_exl3_mod },
@@ -1276,6 +1323,10 @@ fn addBento(
         bento_mod.addObject(su.bento.?);
         bento_mod.addObject(su.bento_tune.?);
         bento_mod.addObject(su.bento_codecs.?);
+        bento_mod.addObject(su.bento_qwen4.?);
+        bento_mod.addObject(su.bento_dsv41.?);
+        if (link_bento_step5) bento_mod.addObject(su.bento_step5.?);
+        if (link_bento_mistral5) bento_mod.addObject(su.bento_mistral5.?);
         bento_mod.addObject(su.cooler);
         bento_mod.addObject(su.exl3);
         bento_mod.addObject(metallib_resolve_obj.?);
@@ -1433,6 +1484,10 @@ fn addUnitChecks(b: *std.Build, cfg: UnitCheckCfg) void {
     if (su.bento) |o| globals_run.addFileArg(o.getEmittedBin());
     if (su.bento_tune) |o| globals_run.addFileArg(o.getEmittedBin());
     if (su.bento_codecs) |o| globals_run.addFileArg(o.getEmittedBin());
+    if (su.bento_qwen4) |o| globals_run.addFileArg(o.getEmittedBin());
+    if (su.bento_dsv41) |o| globals_run.addFileArg(o.getEmittedBin());
+    if (su.bento_step5) |o| globals_run.addFileArg(o.getEmittedBin());
+    if (su.bento_mistral5) |o| globals_run.addFileArg(o.getEmittedBin());
     globals_run.addFileArg(dbg_mr.getEmittedBin());
     globals_run.setCwd(b.path("."));
     globals_run.has_side_effects = true;

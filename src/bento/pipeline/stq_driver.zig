@@ -11,6 +11,7 @@ const std = @import("std");
 const api = @import("sushi_exl3");
 const format = api.format;
 const codebook_tables = api.codebook_tables;
+const sink_mod = @import("../core/sink.zig");
 const source = @import("../core/source.zig");
 const convert = @import("convert.zig");
 const shard = @import("../core/shard.zig");
@@ -46,25 +47,8 @@ pub fn trunkJobBytes(in: usize, out: usize) usize {
 pub const trunk_dec = format.Decode{ .codebook = .spec1, .window = .w15, .table = codebook_tables.indexOf("spec1-w15") };
 pub const default_expert_dec = format.Decode{ .codebook = .pair1, .window = .w16, .table = codebook_tables.indexOf("pair1-w16-v1") };
 
-pub const Codes = enum {
-    synthetic,
-    identity_hessian,
-    capture,
-
-    /// The `hessian` stamp of the pack's banks.
-    pub fn hessian(self: Codes) []const u8 {
-        return switch (self) {
-            .synthetic => "none",
-            .identity_hessian => "identity",
-            .capture => "capture",
-        };
-    }
-};
-
-pub const Sink = struct {
-    ctx: ?*anyopaque = null,
-    write: *const fn (?*anyopaque, []const u8) void,
-};
+pub const Codes = sink_mod.Codes;
+pub const Sink = sink_mod.Sink;
 
 pub fn say(sink: ?Sink, comptime fmt: []const u8, args: anytype) void {
     const s = sink orelse return;

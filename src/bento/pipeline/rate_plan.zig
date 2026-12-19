@@ -30,6 +30,30 @@ pub const Plan = struct {
     }
 };
 
+pub const PlanShape = struct { experts: usize, layers: u32 };
+
+fn textConfigInt(obj: std.json.ObjectMap, key: []const u8) error{SourceConfigInvalid}!usize {
+    const v = obj.get(key) orelse return error.SourceConfigInvalid;
+    if (v != .integer or v.integer <= 0) return error.SourceConfigInvalid;
+    return @intCast(v.integer);
+}
+
+/// The routed experts per layer and the layer count a source config states, for reading a rate plan.
+pub fn planShape(allocator: std.mem.Allocator, config_json: []const u8) (error{SourceConfigInvalid} || std.mem.Allocator.Error)!PlanShape {
+    const parsed = std.json.parseFromSlice(std.json.Value, allocator, config_json, .{}) catch return error.SourceConfigInvalid;
+    defer parsed.deinit();
+    if (parsed.value != .object) return error.SourceConfigInvalid;
+    const text_obj = if (parsed.value.object.get("text_config")) |tc| blk: {
+        if (tc != .object) return error.SourceConfigInvalid;
+        break :blk tc.object;
+    } else parsed.value.object;
+    // DeepSeek-V4.1 names its routed experts `n_routed_experts`; Step-5 names them `moe_num_experts`.
+    const experts = textConfigInt(text_obj, "num_experts") catch
+        textConfigInt(text_obj, "n_routed_experts") catch
+        try textConfigInt(text_obj, "moe_num_experts");
+    return .{ .experts = experts, .layers = @intCast(try textConfigInt(text_obj, "num_hidden_layers")) };
+}
+
 fn rateOf(v: std.json.Value) ?format.Rate {
     const k: f64 = switch (v) {
         .float => |f| f,

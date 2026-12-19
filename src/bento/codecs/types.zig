@@ -610,3 +610,26 @@ pub const target = struct {
         }
     };
 };
+
+// ── Fast Dense codec types ───────────────────────────────────────────────────────────────────────────
+
+pub const fast_dense = struct {
+    pub const DenseCodec = enum { fast6_g1, fast8 };
+    pub const OutputCodec = enum { fast8, bf16, fast6_g1 };
+
+    pub const Accuracy = struct {
+        signal: f64 = 0,
+        noise: f64 = 0,
+        max_abs_err: f64 = 0,
+
+        pub fn add(self: *Accuracy, x: f64, y: f64) void {
+            self.signal += x * x;
+            self.noise += (x - y) * (x - y);
+            self.max_abs_err = @max(self.max_abs_err, @abs(x - y));
+        }
+
+        pub fn sqnr(self: Accuracy) f64 {
+            return if (self.noise == 0) std.math.inf(f64) else 10 * @log10(self.signal / self.noise);
+        }
+    };
+};

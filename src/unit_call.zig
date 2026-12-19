@@ -19,7 +19,7 @@ pub const err_name = @import("err_name.zig");
 const io_util = @import("io_util.zig");
 const expectError = @import("test_expect.zig").expectError;
 
-const Entry = *const fn (args: *const anyopaque, out: *anyopaque, err_ptr: *[*]const u8, err_len: *usize) callconv(.c) bool;
+pub const Entry = *const fn (args: *const anyopaque, out: *anyopaque, err_ptr: *[*]const u8, err_len: *usize) callconv(.c) bool;
 
 pub fn FnOf(comptime fns: type, comptime name: []const u8) type {
     return @TypeOf(@field(fns, name));
@@ -94,12 +94,11 @@ pub inline fn call(
     return out;
 }
 
-/// Calls an already-exported C-ABI trampoline `sym` whose Zig function signature is `Fn`
-/// without importing the callee module (keeps caller `.o` cache manifests completely isolated
-/// from the callee's implementation files).
-pub inline fn callTyped(
-    comptime sym: []const u8,
+/// Invokes a resolved C-ABI trampoline `entry` whose Zig function signature is `Fn`.
+pub inline fn callEntry(
     comptime Fn: type,
+    entry: Entry,
+    comptime sym: []const u8,
     args: std.meta.ArgsTuple(Fn),
 ) @typeInfo(Fn).@"fn".return_type.? {
     const Ret = @typeInfo(Fn).@"fn".return_type.?;
@@ -108,7 +107,6 @@ pub inline fn callTyped(
         else => Ret,
     };
     const Args = std.meta.ArgsTuple(Fn);
-    const entry = @extern(Entry, .{ .name = sym });
 
     var dummy_arg: u8 = 0;
     const args_ptr: *const anyopaque = if (comptime @sizeOf(Args) == 0)
@@ -133,6 +131,18 @@ pub inline fn callTyped(
         }
     }
     return out;
+}
+
+/// Calls an already-exported C-ABI trampoline `sym` whose Zig function signature is `Fn`
+/// without importing the callee module (keeps caller `.o` cache manifests completely isolated
+/// from the callee's implementation files).
+pub inline fn callTyped(
+    comptime sym: []const u8,
+    comptime Fn: type,
+    args: std.meta.ArgsTuple(Fn),
+) @typeInfo(Fn).@"fn".return_type.? {
+    const entry = @extern(Entry, .{ .name = sym });
+    return callEntry(Fn, entry, sym, args);
 }
 
 /// Comptime-checks that every declaration in `sigs` (a struct of `pub const <name> = fn (...) ...;`)

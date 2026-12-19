@@ -32,38 +32,15 @@ const st = @import("../core/safetensors.zig");
 const stages_mod = @import("../core/stages.zig");
 const expectError = @import("../core/test_expect.zig").expectError;
 const qwen4_loop = host.qwen4_loop;
+const qt = @import("qwen4_types.zig");
 
-pub const Options = struct {
-    pack_dir: []const u8,
-    loop_dir: ?[]const u8 = null,
-    out_path: ?[]const u8 = null,
-    /// Target STQ packed rate `n` (default 96 = 6.0 bpw, matching the pack trunk).
-    rate: format.Rate = .{ .n = qwen4_loop.folded_default_rate_n },
-    pin_pass: u32 = encode.default_pin_pass,
-    /// Calibration text path; when set its mere presence is recorded (`calib_rows`
-    /// counts captured rows if a capture is supplied) — the fold itself always uses the
-    /// identity Hessian fallback unless a calibrated Gram capture is wired in, exactly
-    /// like `dsv41_loop_fold`'s `min_rows` fallback. Kept for CLI parity / provenance.
-    calib_path: ?[]const u8 = null,
-    version: []const u8 = "sushi-encoder-1",
-};
+comptime {
+    std.debug.assert(qt.default_folded_rate_n == qwen4_loop.folded_default_rate_n);
+}
 
-pub const Summary = struct {
-    core_layers: usize = 0,
-    coda_layers: usize = 0,
-    matrices_folded: usize = 0,
-    stq_banks: usize = 0,
-    affine_banks: usize = 0,
-    bf16_banks: usize = 0,
-    passes_folded: usize = 0,
-    rate_n: u32 = 0,
-    out_bytes: usize = 0,
-};
-
-pub const Sink = struct {
-    ctx: ?*anyopaque = null,
-    write: *const fn (?*anyopaque, []const u8) void,
-};
+pub const Options = qt.LoopFoldOptions;
+pub const Summary = qt.LoopFoldSummary;
+pub const Sink = qt.Sink;
 
 fn say(sink: ?Sink, comptime fmt: []const u8, args: anytype) void {
     const s = sink orelse return;

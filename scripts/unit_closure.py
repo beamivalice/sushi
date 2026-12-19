@@ -207,6 +207,24 @@ def _make_arch_allow(arch):
     return _allow
 
 
+BENTO_ARCH_FAMILIES = ("qwen4", "dsv41", "step5", "mistral5")
+BENTO_ARCH_CLI_ALLOW = {
+    "src/bento/arch/qwen4_types.zig",
+    "src/bento/arch/qwen4_sigs.zig",
+    "src/bento/arch/qwen4_call.zig",
+    "src/bento/arch/dsv41_types.zig",
+    "src/bento/arch/dsv41_sigs.zig",
+    "src/bento/arch/dsv41_call.zig",
+    "src/bento/arch/step5_types.zig",
+    "src/bento/arch/step5_sigs.zig",
+    "src/bento/arch/step5_call.zig",
+    "src/bento/arch/mistral5_types.zig",
+    "src/bento/arch/mistral5_sigs.zig",
+    "src/bento/arch/mistral5_call.zig",
+    "src/bento/arch/mistral5_stq_plan.zig",
+}
+
+
 def _allow_bento(path):
     if path == "src/arch/registry.zig":
         return False
@@ -218,6 +236,18 @@ def _allow_bento(path):
     if path.startswith("src/bento/tune/") and path not in (
         "src/bento/tune/tune_types.zig",
         "src/bento/tune/tune_dp.zig",
+    ):
+        return False
+    # Per-arch converter/packer implementations live in `bento_<arch>.o`.
+    if path.startswith("src/bento/arch/") and path not in BENTO_ARCH_CLI_ALLOW:
+        return False
+    if path in (
+        "src/bento/tune_unit.zig",
+        "src/bento/codecs_unit.zig",
+        "src/bento/arch_qwen4_unit.zig",
+        "src/bento/arch_dsv41_unit.zig",
+        "src/bento/arch_step5_unit.zig",
+        "src/bento/arch_mistral5_unit.zig",
     ):
         return False
     return True
@@ -248,9 +278,39 @@ def _allow_bento_codecs(path):
         "src/bento/cli.zig",
         "src/bento/unit.zig",
         "src/bento/tune_unit.zig",
+        "src/bento/arch_qwen4_unit.zig",
+        "src/bento/arch_dsv41_unit.zig",
+        "src/bento/arch_step5_unit.zig",
+        "src/bento/arch_mistral5_unit.zig",
     ):
         return False
     return True
+
+
+def _make_bento_arch_allow(arch):
+    other_unit_roots = {
+        "src/bento/cli.zig",
+        "src/bento/unit.zig",
+        "src/bento/tune_unit.zig",
+        "src/bento/codecs_unit.zig",
+    } | {f"src/bento/arch_{a}_unit.zig" for a in BENTO_ARCH_FAMILIES if a != arch}
+
+    def _allow(path):
+        if path == "src/arch/registry.zig":
+            return False
+        if _matches_any(path, HOST_ONLY_PREFIXES):
+            return False
+        if path == "src/scheduler.zig" or path.startswith("src/scheduler/"):
+            return False
+        if path.startswith("src/bento/tune/") or path in other_unit_roots:
+            return False
+        if path.startswith("src/bento/arch/"):
+            base = path[len("src/bento/arch/"):]
+            if not (base == f"{arch}.zig" or base.startswith(f"{arch}_")):
+                return False
+        return True
+
+    return _allow
 
 
 def _allow_engine(path):
@@ -330,6 +390,26 @@ UNITS = {
         "allow": _allow_bento_codecs,
         "target_note": "isolated bento GPU/quant codecs unit",
     },
+    "bento_qwen4": {
+        "root": "src/bento/arch_qwen4_unit.zig",
+        "allow": _make_bento_arch_allow("qwen4"),
+        "target_note": "isolated bento Qwen4 converter unit",
+    },
+    "bento_dsv41": {
+        "root": "src/bento/arch_dsv41_unit.zig",
+        "allow": _make_bento_arch_allow("dsv41"),
+        "target_note": "isolated bento DeepSeek-V4.1 converter unit",
+    },
+    "bento_step5": {
+        "root": "src/bento/arch_step5_unit.zig",
+        "allow": _make_bento_arch_allow("step5"),
+        "target_note": "isolated bento Step-5 converter unit",
+    },
+    "bento_mistral5": {
+        "root": "src/bento/arch_mistral5_unit.zig",
+        "allow": _make_bento_arch_allow("mistral5"),
+        "target_note": "isolated bento Mistral-5 converter unit",
+    },
     "engine": {
         "root": "src/engine_unit.zig",
         "allow": _allow_engine,
@@ -354,6 +434,10 @@ UNIT_ORDER = (
     "bento",
     "bento_tune",
     "bento_codecs",
+    "bento_qwen4",
+    "bento_dsv41",
+    "bento_step5",
+    "bento_mistral5",
     "engine",
     "host",
 )

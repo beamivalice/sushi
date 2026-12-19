@@ -5,21 +5,17 @@ const codecs_call = @import("codecs/call.zig");
 const pair_search = codecs_call.pair_search;
 const format = @import("sushi_exl3").format;
 const calib = @import("core/calib.zig");
-const capture_mod = @import("arch/qwen4_capture.zig");
-const driver = @import("arch/qwen4.zig");
+const qwen4 = @import("arch/qwen4_call.zig");
+const driver = qwen4;
 const pool = @import("core/pool.zig");
 const encode = codecs_call.encode;
 const codebook_tables = @import("sushi_exl3").codebook_tables;
 const rate_plan = @import("pipeline/rate_plan.zig");
 const gpu_factor = codecs_call.gpu_factor;
 const source = @import("core/source.zig");
-const dsv41 = @import("arch/dsv41.zig");
-const dsv41_dspark_fold = @import("arch/dsv41_dspark_fold.zig");
-const dsv41_loop_fold = @import("arch/dsv41_loop_fold.zig");
-const qwen4_loop_fold = @import("arch/qwen4_loop_fold.zig");
-const step5 = @import("arch/step5.zig");
-const trunk = @import("arch/qwen4_trunk.zig");
-const trunk_stq = @import("arch/qwen4_trunk_stq.zig");
+const dsv41 = @import("arch/dsv41_call.zig");
+const step5 = @import("arch/step5_call.zig");
+const mistral5 = @import("arch/mistral5_call.zig");
 const stq_tensor = codecs_call.stq_tensor;
 const vision_affine = codecs_call.vision_affine;
 const expectError = @import("core/test_expect.zig").expectError;
@@ -62,8 +58,6 @@ pub const ArgError = error{
     MissingProbeInputs,
 };
 
-const mistral5 = @import("arch/mistral5_lossless_pack.zig");
-
 pub const Subcommand = enum {
     top,
     pack,
@@ -87,9 +81,9 @@ pub const Options = struct {
     help: bool = false,
     subcommand: Subcommand = .pack,
     m5: mistral5.Options = .{},
-    probe: @import("arch/mistral5_stq_probe.zig").Options = .{},
-    m5_rates: @import("arch/mistral5_stq_plan.zig").Options = .{},
-    m5_layer_range: ?@import("arch/mistral5_stq_pack.zig").LayerRange = null,
+    probe: mistral5.ProbeOptions = .{},
+    m5_rates: mistral5.PlanOptions = .{},
+    m5_layer_range: ?mistral5.LayerRange = null,
     model: []const u8 = "",
     out: []const u8 = "",
     experts_n: u32 = 40,
@@ -99,9 +93,9 @@ pub const Options = struct {
     trunk_codebook: ?format.Codebook = null,
     trunk_codebook_table: ?*const codebook_tables.Table = null,
     /// The trunk codec after the defaults and the refusals (`trunkDecode`).
-    trunk_decode: format.Decode = (trunk.Stq{}).decode,
+    trunk_decode: format.Decode = (qwen4.Stq{}).decode,
     /// With `--trunk stq`, the rate of the trunk banks (`--trunk-k`); `lm_head` stays K6.
-    trunk_rate: format.Rate = (trunk.Stq{}).rate,
+    trunk_rate: format.Rate = (qwen4.Stq{}).rate,
     trunk_k_given: bool = false,
     /// The drafter's bank rate (`--drafter-k`): DeepSeek-V4.1's DSpark trunk; null: the trunk's.
     drafter_rate: ?format.Rate = null,
@@ -143,13 +137,13 @@ pub const Options = struct {
     layer_cooldown: u32 = 0,
     cpu_threads: ?u32 = null,
     /// `bento fold loop` options.
-    fold_loop: dsv41_loop_fold.Options = .{ .pack_dir = "" },
+    fold_loop: dsv41.LoopFoldOptions = .{ .pack_dir = "" },
     fold_loop_max_tokens_given: bool = false,
     /// Qwen4 (`qwen4_exp`/`qwen4_moe`) arm of `bento fold loop` (auto-detected from
     /// `<pack-dir>/config.json` `model_type` at dispatch; shares pack/loop/out args).
-    qwen4_fold_loop: qwen4_loop_fold.Options = .{ .pack_dir = "" },
+    qwen4_fold_loop: qwen4.LoopFoldOptions = .{ .pack_dir = "" },
     /// `bento fold dspark` options.
-    fold_dspark: dsv41_dspark_fold.Options = .{ .pack_dir = "", .adapter_dir = "" },
+    fold_dspark: dsv41.DsparkFoldOptions = .{ .pack_dir = "", .adapter_dir = "" },
     /// `bento quant` / `dequant` / `verify` options; include/exclude globs and CLI rules live in the fixed buffers below.
     stq: stq_tensor.Options = .{},
     stq_include_buf: [16][]const u8 = undefined,
@@ -820,7 +814,7 @@ fn parseMistral5(args: []const []const u8, diag: ?*Diag, sub: Subcommand) ArgErr
             if (!(target >= 2 and target <= 4) or @round(target * 100) / 100 != target) return error.BadFlagValue;
             o.m5_rates.target_tenths = @round(target * 100) / 10;
         } else if (stq and std.mem.eql(u8, flag, "--scrub-floor")) {
-            o.m5_rates.scrub_floor = std.meta.stringToEnum(@import("arch/mistral5_stq_plan.zig").ScrubFloor, try nextValue(args, &i, flag, diag)) orelse return error.BadFlagValue;
+            o.m5_rates.scrub_floor = std.meta.stringToEnum(mistral5.ScrubFloor, try nextValue(args, &i, flag, diag)) orelse return error.BadFlagValue;
         } else if (stq and std.mem.eql(u8, flag, "--w1-bonus")) {
             const bonus = std.fmt.parseFloat(f64, try nextValue(args, &i, flag, diag)) catch return error.BadFlagValue;
             if (!(bonus >= 0 and bonus <= 2.5) or @round(bonus * 4) != bonus * 4) return error.BadFlagValue;
@@ -1072,7 +1066,7 @@ fn parseFoldDsparkArgs(args: []const []const u8, diag: ?*Diag) ArgError!Options 
                 if (diag) |d| d.flag = a;
                 return error.BadFlagValue;
             };
-            if (bs > host.dsv41_model.loop_mod.folded_dspark_max_block) {
+            if (bs > dsv41.max_dspark_block) {
                 if (diag) |d| d.flag = a;
                 return error.BadFlagValue;
             }
@@ -1700,9 +1694,9 @@ pub fn cmdConvert(allocator: std.mem.Allocator, io: std.Io, args: []const []cons
     if (opts.subcommand == .backfill_mistral5_tokens) {
         const dir = try std.Io.Dir.cwd().openDir(io, opts.capture, .{});
         defer dir.close(io);
-        return host.mistral5_calib_capture.backfillTokens(allocator, io, opts.model, opts.prompts, dir);
+        return mistral5.backfillTokens(allocator, io, opts.model, opts.prompts, dir);
     }
-    if (opts.subcommand == .probe_mistral5_stq) return @import("arch/mistral5_stq_probe.zig").run(allocator, io, opts.probe);
+    if (opts.subcommand == .probe_mistral5_stq) return mistral5.probeRun(allocator, io, opts.probe);
     if (opts.subcommand == .pack_mistral5 or opts.subcommand == .pack_mistral5_stq or opts.subcommand == .vision_mistral5) {
         const root = std.Io.Dir.cwd();
         const model = try root.openDir(io, opts.model, .{});
@@ -1720,7 +1714,7 @@ pub fn cmdConvert(allocator: std.mem.Allocator, io: std.Io, args: []const []cons
         const s = if (opts.subcommand == .pack_mistral5_stq) blk: {
             const cap = try root.openDir(io, opts.capture, .{});
             defer cap.close(io);
-            break :blk try @import("arch/mistral5_stq_pack.zig").packRange(allocator, io, model, cap, out, opts.m5.workers, opts.resuming, opts.m5_rates, opts.m5_layer_range);
+            break :blk try mistral5.packRange(allocator, io, model, cap, out, opts.m5.workers, opts.resuming, opts.m5_rates, opts.m5_layer_range);
         } else try mistral5.convert(allocator, io, model, out, opts.m5);
         printOut("{d} shards, {d} experts, {d} FAST6-G1 and {d} FAST8 matrices, {d} -> {d} bytes\n", .{ s.shards, s.experts, s.fast6_matrices, s.fast8_matrices, s.input_bytes, s.output_bytes });
         return;
@@ -1762,7 +1756,7 @@ pub fn cmdConvert(allocator: std.mem.Allocator, io: std.Io, args: []const []cons
     if (opts.rate_plan.len != 0) {
         const cfg = try model_dir.readFileAlloc(io, "config.json", allocator, .limited(16 << 20));
         defer allocator.free(cfg);
-        const shape = try driver.planShape(allocator, cfg);
+        const shape = try rate_plan.planShape(allocator, cfg);
         const text = try cwd.readFileAlloc(io, opts.rate_plan, allocator, .limited(64 << 20));
         defer allocator.free(text);
         plan = rate_plan.parse(allocator, text, shape.experts, shape.layers) catch |err| {
@@ -1798,8 +1792,6 @@ pub fn cmdConvert(allocator: std.mem.Allocator, io: std.Io, args: []const []cons
     defer if (windows) |*w| w.deinit();
     var src: ?source.SafetensorsSource = null;
     defer if (src) |*v| v.deinit();
-    var capture: ?capture_mod.Capture = null;
-    defer if (capture) |*c| c.deinit();
     if (arch == .qwen4_exp) {
         var tokenizer = try host.tokenizer.loadTokenizerAny(io, allocator, model_abs);
         defer tokenizer.deinit();
@@ -1814,12 +1806,11 @@ pub fn cmdConvert(allocator: std.mem.Allocator, io: std.Io, args: []const []cons
             windows = try calib.defaultWindows(allocator, io, &tokenizer, cache, opts.calib_tokens, .{ .fetch = calib.curlFetch });
         }
         src = try source.SafetensorsSource.open(allocator, io, model_dir);
-        capture = capture_mod.Capture.init(allocator, io, &windows.?, &src.?, capture_budget_bytes);
         progress(null, "calibration windows ready");
     }
 
     pool.setCpuCap(opts.cpu_threads);
-    const summary = driver.run(allocator, io, .{
+    const summary = qwen4.run(allocator, io, .{
         .model_dir = model_abs,
         .out_dir = opts.out,
         .rate = .{ .n = opts.experts_n },
@@ -1844,7 +1835,7 @@ pub fn cmdConvert(allocator: std.mem.Allocator, io: std.Io, args: []const []cons
         .resuming = opts.resuming,
         .layer_cooldown = opts.layer_cooldown,
         .version = version,
-    }, if (capture) |*c| c.calibrator() else null, .{ .write = progress }) catch |err| {
+    }, if (windows) |*w| w else null, if (src) |*s| s else null, capture_budget_bytes, .{ .write = progress }) catch |err| {
         printConvertError(err, @tagName(arch));
         return err;
     };
@@ -1962,12 +1953,10 @@ fn convertStqTrunk(allocator: std.mem.Allocator, io: std.Io, opts: Options, mode
     defer windows.deinit();
     var src = try source.SafetensorsSource.open(allocator, io, model_dir);
     defer src.deinit();
-    var capture = capture_mod.Capture.init(allocator, io, &windows, &src, capture_budget_bytes);
-    defer capture.deinit();
     pool.setCpuCap(opts.cpu_threads);
     // Dev lever: round only the first N layers (a timing run); the pack is left without `config.json`.
     const only: ?u32 = if (std.c.getenv("SUSHI_ENCODER_STQ_LAYERS")) |raw| try std.fmt.parseInt(u32, std.mem.span(raw), 10) else null;
-    const summary = trunk_stq.run(allocator, io, .{
+    const summary = qwen4.runTrunkStq(allocator, io, .{
         .model_dir = model_abs,
         .base_dir = base_abs,
         .out_dir = opts.out,
@@ -1977,7 +1966,7 @@ fn convertStqTrunk(allocator: std.mem.Allocator, io: std.Io, opts: Options, mode
         .resuming = opts.resuming,
         .version = version,
         .only_layers = only,
-    }, &capture, .{ .write = progress }) catch |err| return fail(err, "qwen4_exp");
+    }, &windows, &src, capture_budget_bytes, .{ .write = progress }) catch |err| return fail(err, "qwen4_exp");
     printOut("rounded {d} layers ({d} resumed) and {d} banks into {s}\n", .{ summary.layers_written, summary.layers_resumed, summary.banks, opts.out });
 }
 
@@ -2040,7 +2029,7 @@ fn convertFoldLoop(allocator: std.mem.Allocator, io: std.Io, opts: Options) !voi
         }
         var q_opts = opts.qwen4_fold_loop;
         q_opts.version = version;
-        const s = qwen4_loop_fold.run(allocator, io, q_opts, .{ .write = progress }) catch |err| {
+        const s = qwen4.runLoopFold(allocator, io, q_opts, .{ .write = progress }) catch |err| {
             printOut("bento fold loop (qwen4): {s}\n", .{formatErrName(err)});
             return err;
         };
@@ -2058,7 +2047,7 @@ fn convertFoldLoop(allocator: std.mem.Allocator, io: std.Io, opts: Options) !voi
     }
     var fl_opts = opts.fold_loop;
     fl_opts.version = version;
-    const s = dsv41_loop_fold.run(allocator, io, fl_opts, .{ .write = progress }) catch |err| {
+    const s = dsv41.runLoopFold(allocator, io, fl_opts, .{ .write = progress }) catch |err| {
         printOut("bento fold loop: {s}\n", .{formatErrName(err)});
         return err;
     };
@@ -2075,7 +2064,7 @@ fn convertFoldLoop(allocator: std.mem.Allocator, io: std.Io, opts: Options) !voi
 fn convertFoldDspark(allocator: std.mem.Allocator, io: std.Io, opts: Options) !void {
     var fd_opts = opts.fold_dspark;
     fd_opts.version = version;
-    const s = dsv41_dspark_fold.run(allocator, io, fd_opts, .{ .write = progress }) catch |err| {
+    const s = dsv41.runDsparkFold(allocator, io, fd_opts, .{ .write = progress }) catch |err| {
         printOut("bento fold dspark: {s}\n", .{formatErrName(err)});
         return err;
     };
@@ -3258,6 +3247,7 @@ test "tune_cli: CPU-only Mistral 5 token backfill requires all paths" {
 }
 
 test "tune_cli: Mistral 5 calibration layout and prompt windows" {
+    if (comptime @hasDecl(host, "has_mistral5") and !host.has_mistral5) return;
     const capture = host.mistral5_calib_capture;
     try capture.testCaptureLayout();
     try capture.testDisabledRows();

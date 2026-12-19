@@ -10,6 +10,7 @@ const Alloc = std.mem.Allocator;
 const Io = std.Io;
 const Bytes = []const u8;
 const plan = @import("mistral5_stq_plan.zig");
+const mt = @import("mistral5_types.zig");
 const api = @import("sushi_exl3");
 const format = api.format;
 const codecs_call = @import("../codecs/call.zig");
@@ -1761,10 +1762,7 @@ fn allocate(pool: *Pool, a: Alloc, src: *const base.Source, c: Config, layers: [
 }
 
 /// 1-based inclusive layer range matching the printed `layer i/N` indices.
-pub const LayerRange = struct {
-    start: usize,
-    end: usize,
-};
+pub const LayerRange = mt.LayerRange;
 
 const QuantRecipe = struct {
     factor_precision: gpu_factor.Precision = .f32,

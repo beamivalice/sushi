@@ -33,6 +33,10 @@ DEFAULT_OWNERS = (
     "bento",
     "bento_tune",
     "bento_codecs",
+    "bento_qwen4",
+    "bento_dsv41",
+    "bento_step5",
+    "bento_mistral5",
     "metallib_resolve",
 )
 

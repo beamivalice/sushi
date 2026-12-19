@@ -13,6 +13,7 @@ const pack = @import("../core/pack.zig");
 const source = @import("../core/source.zig");
 const trunk_from = @import("../core/trunk_from.zig");
 const trunk_mod = @import("qwen4_trunk.zig");
+const qt = @import("qwen4_types.zig");
 const stages_mod = @import("../core/stages.zig");
 
 pub const Error = error{
@@ -28,29 +29,9 @@ pub const Error = error{
     PinPassUnsupported,
 } || std.mem.Allocator.Error;
 
-pub const Options = struct {
-    /// The BF16 checkpoint the trunk is rounded from.
-    model_dir: []const u8,
-    /// The pack whose experts and every other tensor stay; its trunk is the GPTQ-rounded affine one (`trunk-LNN`).
-    base_dir: []const u8,
-    out_dir: []const u8,
-    stq: trunk_mod.Stq = .{},
-    calib_sha256: []const u8 = "none",
-    calib_tokens: usize = 0,
-    resuming: bool = false,
-    version: []const u8,
-    /// Round only the first `n` layers and stop: no head, no config (a timing or test run).
-    only_layers: ?u32 = null,
-};
-
-pub const Summary = struct {
-    layers_written: usize = 0,
-    layers_resumed: usize = 0,
-    banks: usize = 0,
-    head_written: bool = false,
-};
-
-pub const Sink = driver.Sink;
+pub const Options = qt.TrunkStqOptions;
+pub const Summary = qt.TrunkStqSummary;
+pub const Sink = qt.Sink;
 
 fn say(sink: ?Sink, comptime fmt: []const u8, args: anytype) void {
     const s = sink orelse return;

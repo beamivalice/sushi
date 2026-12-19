@@ -34,77 +34,23 @@ const drv = @import("../pipeline/stq_driver.zig");
 const pair_search = codecs_call.pair_search;
 const gptq = codecs_call.gptq;
 const expectError = @import("../core/test_expect.zig").expectError;
+const dsv41_t = @import("dsv41_types.zig");
 
 const dsv = host.dsv41_model;
 const dsv_cfg = host.dsv41_config;
 const A = cooler_ops.Arr;
 
 /// The recipe every DeepSeek-V4.1 STQ pack of this converter follows, unless `Options` says another rate.
-pub const default_trunk_rate = format.Rate{ .n = 64 };
-pub const head_rate = format.Rate{ .n = 96 };
-pub const default_stage_rate = format.Rate{ .n = 32 };
-pub const default_embed_bits: u32 = 4;
-pub const embed_group: u32 = 64;
-pub const trunk_dec = drv.trunk_dec;
-pub const expert_dec = drv.default_expert_dec;
-
-pub const Options = struct {
-    expert_window: format.Window = .w16,
-
-    model_dir: []const u8,
-    out_dir: []const u8,
-    /// The capture's `calib/` directory.
-    capture_dir: []const u8,
-    /// The routed experts' rate where the plan names none.
-    rate: format.Rate,
-    plan: ?*const rate_plan.Plan = null,
-    fisher_dir: ?[]const u8 = null,
-    fisher_config: fisher.ScaleConfig = .{},
-    fisher_swiglu: bool = false,
-    embed_bits: u32 = default_embed_bits,
-    pin_pass: u32 = encode.default_pin_pass,
-    factor_precision: gpu_factor.Precision = .f64,
-    pair1_i8_aware: ?pair_search.Pair1I8Aware = null,
-    batch: usize = 16,
-    min_rows: u64 = 64,
-    resuming: bool = false,
-    /// Double-buffer trunk CPU prep alongside expert quantization and write shards asynchronously.
-    double_buffer: bool = true,
-    version: []const u8,
-    /// Only these backbone layers and nothing else (a timing run); the pack is left without `config.json`.
-    only_layers: ?[]const u32 = null,
-    /// Every `anchor_stride`-th position of a window drafts a DSpark block in the stages' calibration.
-    anchor_stride: usize = 8,
-    /// Anchors per DSpark calibration forward.
-    anchor_batch: usize = 128,
-    /// The rate of every block's trunk banks; the head stays `head_rate`.
-    trunk_rate: format.Rate = default_trunk_rate,
-    /// The DSpark stages' trunk banks' rate; null: `trunk_rate`.
-    drafter_rate: ?format.Rate = null,
-    /// The DSpark stages' routed experts' rate (PAIR1).
-    drafter_experts_rate: format.Rate = default_stage_rate,
-
-    fn drafterTrunkRate(self: *const Options) format.Rate {
-        return self.drafter_rate orelse self.trunk_rate;
-    }
-
-    fn expertDecode(self: *const Options) format.Decode {
-        var dec = expert_dec;
-        dec.window = self.expert_window;
-        return dec;
-    }
-};
-
-pub const Summary = struct {
-    layers_written: usize = 0,
-    layers_reused: usize = 0,
-    stages_written: usize = 0,
-    gate_up_identity: usize = 0,
-    down_identity: usize = 0,
-    trunk_identity: usize = 0,
-};
-
-pub const Sink = drv.Sink;
+pub const default_trunk_rate = dsv41_t.default_trunk_rate;
+pub const head_rate = dsv41_t.head_rate;
+pub const default_stage_rate = dsv41_t.default_stage_rate;
+pub const default_embed_bits = dsv41_t.default_embed_bits;
+pub const embed_group = dsv41_t.embed_group;
+pub const trunk_dec = dsv41_t.trunk_dec;
+pub const expert_dec = dsv41_t.expert_dec;
+pub const Options = dsv41_t.Options;
+pub const Summary = dsv41_t.Summary;
+pub const Sink = dsv41_t.Sink;
 const say = drv.say;
 
 const progress_name = "convert-progress.json";
