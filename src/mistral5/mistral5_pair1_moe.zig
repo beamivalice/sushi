@@ -141,7 +141,11 @@ const mid =
     \\size_t i=size_t(row)*threads_per_grid.x*4+col,s=d.y+col;
     \\float4 v=m5_h128(*(const device float4*)(up+i),lane)*float4(*(const device half4*)(svh+s));
     \\float4 vb=float4(bfloat4(v));
-    \\float4 c=float4(bfloat4(16.f*precise::tanh(max(vb,0.f)*0.0625f)));
+    \\float4 c=0.f;
+    \\if(vb.x>0.f) c.x=float(bfloat(16.f*precise::tanh(vb.x*0.0625f)));
+    \\if(vb.y>0.f) c.y=float(bfloat(16.f*precise::tanh(vb.y*0.0625f)));
+    \\if(vb.z>0.f) c.z=float(bfloat(16.f*precise::tanh(vb.z*0.0625f)));
+    \\if(vb.w>0.f) c.w=float(bfloat(16.f*precise::tanh(vb.w*0.0625f)));
     \\v=float4(bfloat4(c*c));
     \\
 ;
@@ -393,13 +397,12 @@ const simd_header = window_header ++
     \\        return;
     \\    }
     \\    if(rem<=4) {
-    \\        const device float2* a0=(const device float2*)(x+size_t(first)*pitch+fn);
-    \\        const device float2* a1=a0+pf2;
-    \\        const device float2* a2=a0+2*pf2;
-    \\        const device float2* a3=a0+(rem==4?3:2)*pf2;
+    \\        const device float2* base=(const device float2*)(x+size_t(first)*pitch+fn);
+    \\        uint o2=2u;
+    \\        uint o3=(rem==4?3u:2u);
     \\        const device uint* tile=tiles;
     \\        float4 acc0=0.f,acc1=0.f;
-    \\        #pragma clang loop unroll_count(2)
+    \\        #pragma clang loop unroll_count(1)
     \\        for(uint k=0;k<K;k+=16) {
     \\            half4 h0,h1;
     \\            if(N!=0 && N<=42) {
@@ -410,16 +413,19 @@ const simd_header = window_header ++
     \\                pwin.read2_wide<false>(tile,book,h0,h1);
     \\            }
     \\            float4 w0=float4(h0),w1=float4(h1);
-    \\            float4 x0=float4(a0[0],a0[4]);
-    \\            float4 x1=float4(a1[0],a1[4]);
-    \\            float4 x2=float4(a2[0],a2[4]);
-    \\            float4 x3=float4(a3[0],a3[4]);
+    \\            float4 x0=float4(base[0],base[4]);
     \\            acc0.x+=dot(x0,w0); acc1.x+=dot(x0,w1);
+    \\            const device float2* a1=base+pf2;
+    \\            float4 x1=float4(a1[0],a1[4]);
     \\            acc0.y+=dot(x1,w0); acc1.y+=dot(x1,w1);
+    \\            const device float2* a2=base+o2*pf2;
+    \\            float4 x2=float4(a2[0],a2[4]);
     \\            acc0.z+=dot(x2,w0); acc1.z+=dot(x2,w1);
+    \\            const device float2* a3=base+o3*pf2;
+    \\            float4 x3=float4(a3[0],a3[4]);
     \\            acc0.w+=dot(x3,w0); acc1.w+=dot(x3,w1);
     \\            tile+=2*W;
-    \\            a0+=8; a1+=8; a2+=8; a3+=8;
+    \\            base+=8;
     \\        }
     \\        acc0+=simd_shuffle_xor(acc0,1);
     \\        acc0+=simd_shuffle_xor(acc0,2);
@@ -437,17 +443,8 @@ const simd_header = window_header ++
     \\    for(uint row=first;row<stop;row+=8) {
     \\        uint count=min(8u,stop-row);
     \\        const device float2* base=(const device float2*)(x+size_t(row)*pitch+fn);
-    \\        const device float2* p0=base;
-    \\        const device float2* p1=base+min(1u,count-1)*pf2;
-    \\        const device float2* p2=base+min(2u,count-1)*pf2;
-    \\        const device float2* p3=base+min(3u,count-1)*pf2;
-    \\        const device float2* p4=base+min(4u,count-1)*pf2;
-    \\        const device float2* p5=base+min(5u,count-1)*pf2;
-    \\        const device float2* p6=base+min(6u,count-1)*pf2;
-    \\        const device float2* p7=base+min(7u,count-1)*pf2;
     \\        const device uint* tile=tiles;
     \\        float4 acc0a=0.f,acc0b=0.f,acc1a=0.f,acc1b=0.f;
-    \\        #pragma clang loop unroll_count(2)
     \\        for(uint k=0;k<K;k+=16) {
     \\            half4 h0,h1;
     \\            if(N!=0 && N<=42) {
@@ -458,16 +455,20 @@ const simd_header = window_header ++
     \\                pwin.read2_wide<false>(tile,book,h0,h1);
     \\            }
     \\            float4 w0=float4(h0),w1=float4(h1);
-    \\            float4 x0=float4(p0[0],p0[4]); acc0a.x+=dot(x0,w0); acc1a.x+=dot(x0,w1);
-    \\            float4 x1=float4(p1[0],p1[4]); acc0a.y+=dot(x1,w0); acc1a.y+=dot(x1,w1);
-    \\            float4 x2=float4(p2[0],p2[4]); acc0a.z+=dot(x2,w0); acc1a.z+=dot(x2,w1);
-    \\            float4 x3=float4(p3[0],p3[4]); acc0a.w+=dot(x3,w0); acc1a.w+=dot(x3,w1);
-    \\            float4 x4=float4(p4[0],p4[4]); acc0b.x+=dot(x4,w0); acc1b.x+=dot(x4,w1);
-    \\            float4 x5=float4(p5[0],p5[4]); acc0b.y+=dot(x5,w0); acc1b.y+=dot(x5,w1);
-    \\            float4 x6=float4(p6[0],p6[4]); acc0b.z+=dot(x6,w0); acc1b.z+=dot(x6,w1);
-    \\            float4 x7=float4(p7[0],p7[4]); acc0b.w+=dot(x7,w0); acc1b.w+=dot(x7,w1);
+    \\            #pragma clang loop unroll(full)
+    \\            for(uint r=0;r<4;r++) {
+    \\                const device float2* pr=base+min(r,count-1)*pf2;
+    \\                float4 xr=float4(pr[0],pr[4]);
+    \\                acc0a[r]+=dot(xr,w0); acc1a[r]+=dot(xr,w1);
+    \\            }
+    \\            #pragma clang loop unroll(full)
+    \\            for(uint r=0;r<4;r++) {
+    \\                const device float2* pr=base+min(r+4,count-1)*pf2;
+    \\                float4 xr=float4(pr[0],pr[4]);
+    \\                acc0b[r]+=dot(xr,w0); acc1b[r]+=dot(xr,w1);
+    \\            }
     \\            tile+=2*W;
-    \\            p0+=8; p1+=8; p2+=8; p3+=8; p4+=8; p5+=8; p6+=8; p7+=8;
+    \\            base+=8;
     \\        }
     \\        acc0a+=simd_shuffle_xor(acc0a,1); acc0a+=simd_shuffle_xor(acc0a,2);
     \\        acc1a+=simd_shuffle_xor(acc1a,1); acc1a+=simd_shuffle_xor(acc1a,2);
@@ -741,13 +742,12 @@ const nax_header = window_header ++
     \\    auto c=op.get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(a)>,metal::remove_addrspace_t<decltype(b)>,int32_t>();
     \\    thread uint *ap=(thread uint*)&a,*bp=(thread uint*)&b;
     \\    uint r0=min(first+fm,stop-1),r1=min(first+fm+8,stop-1);
-    \\    bool same_row=(r0==r1);
     \\    size_t x_off0=size_t(r0)*pitch,x_off1=size_t(r1)*pitch;
     \\    const device float* xs0=xs+size_t(r0)*(pitch>>7)+(k0>>7);
     \\    const device float* xs1=xs+size_t(r1)*(pitch>>7)+(k0>>7);
     \\    float4 acc[4]={};
     \\    uint buf=0;
-    \\    if constexpr(!SINGLE_SG) {
+    \\    if constexpr(DOUBLE_BUF) {
     \\        if(k0<K) {
     \\            const device int8_t* xp0=x+x_off0+k0+32*sg+fn;
     \\            const device int8_t* xp1=x+x_off1+k0+32*sg+fn;
@@ -760,8 +760,8 @@ const nax_header = window_header ++
     \\        }
     \\    }
     \\    for(uint k=k0;k<K;k+=128) {
-    \\        threadgroup uint* cur=shared+buf*512;
-    \\        if constexpr(!SINGLE_SG) {
+    \\        threadgroup uint* cur=DOUBLE_BUF?(shared+buf*512):shared;
+    \\        if constexpr(DOUBLE_BUF) {
     \\            uint kn=k+128;
     \\            if(kn<K) {
     \\                threadgroup uint* nxt=shared+(buf^1u)*512;
@@ -773,15 +773,24 @@ const nax_header = window_header ++
     \\                    nxt[sg*128+(2*d+1)*32+lane]=*(const device uint*)(xp1+16*d);
     \\                }
     \\            }
+    \\        } else if constexpr(!SINGLE_SG) {
+    \\            threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\            const device int8_t* xp0=x+x_off0+k+32*sg+fn;
+    \\            const device int8_t* xp1=x+x_off1+k+32*sg+fn;
+    \\            #pragma clang loop unroll(full)
+    \\            for(uint d=0;d<2;d++) {
+    \\                shared[sg*128+(2*d)*32+lane]=*(const device uint*)(xp0+16*d);
+    \\                shared[sg*128+(2*d+1)*32+lane]=*(const device uint*)(xp1+16*d);
+    \\            }
+    \\            threadgroup_barrier(mem_flags::mem_threadgroup);
     \\        }
     \\        const device int8_t* xp0_s=SINGLE_SG?(x+x_off0+k+fn):nullptr;
     \\        const device int8_t* xp1_s=SINGLE_SG?(x+x_off1+k+fn):nullptr;
     \\        for(uint sub=0;sub<4;sub++) {
     \\            for(uint d=0;d<2;d++) {
     \\                if constexpr(SINGLE_SG) {
-    \\                    uint v0=*(const device uint*)(xp0_s+32*sub+16*d);
-    \\                    ap[2*d]=v0;
-    \\                    ap[2*d+1]=same_row?v0:*(const device uint*)(xp1_s+32*sub+16*d);
+    \\                    ap[2*d]=*(const device uint*)(xp0_s+32*sub+16*d);
+    \\                    ap[2*d+1]=*(const device uint*)(xp1_s+32*sub+16*d);
     \\                } else {
     \\                    ap[2*d]=cur[sub*128+(2*d)*32+lane];
     \\                    ap[2*d+1]=cur[sub*128+(2*d+1)*32+lane];
@@ -801,8 +810,7 @@ const nax_header = window_header ++
     \\            if(sub==0) op.run(a,b,c); else add.run(a,b,c);
     \\        }
     \\        float s0=*xs0++;
-    \\        float s1=same_row?s0:*xs1;
-    \\        xs1++;
+    \\        float s1=*xs1++;
     \\        #pragma clang loop unroll(full)
     \\        for(uint h=0;h<4;h++) {
     \\            float scale=(h&1u)?s1:s0;
@@ -815,7 +823,7 @@ const nax_header = window_header ++
     \\                for(uint i=0;i<4;i++) acc[h][i]=fma(float(c[4*h+i]),scale,acc[h][i]);
     \\            }
     \\        }
-    \\        if constexpr(!SINGLE_SG) {
+    \\        if constexpr(DOUBLE_BUF) {
     \\            threadgroup_barrier(mem_flags::mem_threadgroup);
     \\            buf^=1u;
     \\        }
@@ -833,7 +841,7 @@ const nax_header = window_header ++
 // their packed bytes after quantization to restore the NAX stride of four.
 // Only the four-group variant shares K=32 fragments across output tiles.
 fn nax(comptime single: bool, comptime down: bool) []const u8 {
-    const staging = if (single) "threadgroup uint* shared=nullptr;\n" else "threadgroup uint shared[1024];\n";
+    const staging = if (single) "threadgroup uint* shared=nullptr;\n" else if (down) "threadgroup uint shared[512];\n" else "threadgroup uint shared[1024];\n";
     const slices = if (single and down)
         \\uint ks=threadgroup_position_in_grid.z;
         \\uint cut=(K/256u)*128u;
@@ -935,7 +943,7 @@ fn projectSpec(comptime path: Path, comptime down: bool) custom.KernelSpec {
         .header = switch (path) {
             .matrix => matrix_header,
             .decode => simd_header,
-            .int8 => "constexpr constant bool SINGLE_SG=false;\n" ++ nax_header,
+            .int8 => (if (!down) "constexpr constant bool DOUBLE_BUF=true;\n" else "constexpr constant bool DOUBLE_BUF=false;\n") ++ "constexpr constant bool SINGLE_SG=false;\n" ++ nax_header,
         },
         .source = switch (path) {
             .decode => simd,
@@ -952,7 +960,7 @@ fn projectSpec(comptime path: Path, comptime down: bool) custom.KernelSpec {
 fn singleInt8Spec(comptime down: bool) custom.KernelSpec {
     var spec = projectSpec(.int8, down);
     spec.name = spec.name ++ "_single";
-    spec.header = "constexpr constant bool SINGLE_SG=true;\n" ++ nax_header;
+    spec.header = "constexpr constant bool DOUBLE_BUF=false;\nconstexpr constant bool SINGLE_SG=true;\n" ++ nax_header;
     spec.source = nax(true, down);
     return spec;
 }
