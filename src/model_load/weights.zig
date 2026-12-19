@@ -31,6 +31,7 @@ const arch_state = @import("../arch/handle.zig");
 const arch_load = @import("../arch/handle.zig");
 const arch_packs = @import("../arch/config.zig");
 const drafter_mod = @import("../arch/drafter.zig");
+const expectError = @import("../test_expect.zig").expectError;
 
 const ModelConfig = model_mod.ModelConfig;
 const Weights = model_weights.Weights;
@@ -514,7 +515,7 @@ test "issue #790: settleWiredPin retries failed regions/slabs and enforces --wir
     try testing.expectEqual(unp0 + slab.bytes.len + reg_len, wired_pin.unpinnedBytes());
 
     // Still failing under --wired on => error.WiredPinFailed.
-    try testing.expectError(error.WiredPinFailed, settleWiredPin());
+    try expectError(error.WiredPinFailed, settleWiredPin());
 
     // Under --wired auto, degradation succeeds without failing the load.
     wired_pin.setMode(.auto);

@@ -11,6 +11,7 @@ const hy4_prefix = @import("hy4_prefix.zig");
 const hy4_state = @import("hy4_state.zig");
 const hy4_contract = @import("hy4_contract.zig");
 const hy4_held = @import("hy4_held.zig");
+const expectError = @import("../test_expect.zig").expectError;
 const Load = contract.Load;
 const Served = contract.Served;
 const scheduler = Served.scheduler;
@@ -142,7 +143,7 @@ test "hy4 request: two requests interleaved tick by tick match solo tokens and e
     sv.sch.queue_cap = 4;
     const xfm = @import("../arch/handle.zig").trunk(sv.entry.handle.?);
     const m = xfm.arch_state.hy4flash.model.?;
-    try testing.expectError(error.Hy4StateNotLent, hy4_prefix.checkLent(m));
+    try expectError(error.Hy4StateNotLent, hy4_prefix.checkLent(m));
     try testing.expect(!slot_admission.modelExclusiveDecode(sv.entry));
     const prompt_a = ids[0..@min(ids.len, 24)];
     const prompt_b = ids[5..@min(ids.len, 35)];
@@ -390,7 +391,7 @@ test "hy4 seats: parked seat keeps logits_fixed on the slot Request so mid-decod
             defer _ = mlx.mlx_array_free(v2);
             var narrow = try m.plans.?.host.beginNarrow();
             defer narrow.deinit();
-            try testing.expectError(error.Hy4LogitsBlocksHeld, hy4_kv.pickSolePair(&req_b.logits_fixed, &req_b.logits_turn, m.s));
+            try expectError(error.Hy4LogitsBlocksHeld, hy4_kv.pickSolePair(&req_b.logits_fixed, &req_b.logits_turn, m.s));
         }
         const after = core.stats();
         try testing.expectEqual(before.wide_executions, after.wide_executions);

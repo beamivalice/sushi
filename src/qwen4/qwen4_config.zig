@@ -428,7 +428,7 @@ pub fn supportsBatchedGdnDecode(config: *const ModelConfig) bool {
 }
 
 test "qwen4 convolution transform rejects a non-unit channel axis" {
-    try std.testing.expectError(error.InvalidFusedConvShape, fusedConvShape(&.{ 4, 2, 8 }));
+    try expectError(error.InvalidFusedConvShape, fusedConvShape(&.{ 4, 2, 8 }));
     try fusedConvShape(&.{ 4, 1, 8 });
 }
 

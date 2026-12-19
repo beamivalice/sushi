@@ -31,6 +31,7 @@ const qwen_vision = @import("qwen_vision.zig");
 const manifest = @import("../pipeline_manifest.zig");
 const cooler_pipelines = @import("../arch/cooler_pipelines.zig");
 const exl3 = @import("sushi_exl3");
+const expectError = @import("../test_expect.zig").expectError;
 
 const Trunk = trunk_mod.Trunk;
 const KVCache = kv_cache.KVCache;
@@ -3687,7 +3688,7 @@ test "R4P-02 qwen4 plan: capture_layers retains slices in fixed ring without Pla
 
         const tok20 = (try idsInput(xfm, &over_ids)) orelse return error.ExpectedIdsInput;
         defer _ = mlx.mlx_array_free(tok20);
-        try t.expectError(error.Qwen4FixedBlocksHeld, qwen4_forward.forwardQwen4With(xfm, &sl.ctx, tok20));
+        try expectError(error.Qwen4FixedBlocksHeld, qwen4_forward.forwardQwen4With(xfm, &sl.ctx, tok20));
         try t.expect(cap_in.ctx == null);
         try t.expectEqual(ref0, core.pool_refusals);
     }

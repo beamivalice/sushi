@@ -9,6 +9,7 @@ const wide = @import("mistral5_wide_res.zig");
 const mlp = @import("mistral5_mlp.zig");
 const model = @import("mistral5_model.zig");
 const stream_mod = @import("mistral5_stream.zig");
+const expectError = @import("../test_expect.zig").expectError;
 const core = api.core_mod;
 
 fn packedWords(w: Arr) !Arr {
@@ -25,7 +26,7 @@ pub fn linear(o: *Ops, x: Arr, w: W.DenseLin) !Arr {
         .bf16 => try mlp.linear(x, w.weight),
         .fast6_g1 => try fast6.linear(o.s, x, w.weight, w.scales),
         .fast8 => try fast8.linear(o.s, x, w.weight, w.scales),
-        .mxfp8 => blk: {
+        .mxfp8 => if (mlp.mxfp8RowsFit(x, w.weight, w.scales)) try mlp.mxfp8Rows(x, w.weight, w.scales) else blk: {
             const words = try packedWords(w.weight);
             defer api.free(words);
             break :blk try api.quantizedMatmul(x, words, w.scales, api.none, true, 32, 8, .mxfp8);
@@ -67,6 +68,16 @@ fn projections(o: *Ops, x: Arr, comptime n: usize, layers: [n]W.DenseLin) ![n]Ar
     var scales: [n]Arr = undefined;
     var out: [n]Arr = undefined;
     const mode = layers[0].mode;
+    if (n == 6 and mode == .bf16) one: {
+        for (layers, &weights) |w, *dst| {
+            if (w.mode != .bf16 or !mlp.rowsFit(x, w.weight)) break :one;
+            dst.* = w.weight;
+        }
+        if (o.values.len - o.count < n) return error.GraphTooLarge;
+        out = try mlp.linearRows6(x, weights);
+        for (out) |arr| _ = try o.own(arr);
+        return out;
+    }
     for (layers, 0..) |w, i| {
         if (w.mode != mode or (mode != .fast6_g1 and mode != .fast8)) {
             for (layers, 0..) |layer, j| out[j] = try linear(o, x, layer);
@@ -376,7 +387,14 @@ pub fn attentionBatch(o: *Ops, reqs: []const *model.Request, slot: usize, x: Arr
 fn attentionGroups(o: *Ops, groups: []const Group, slot: usize, x: Arr, w: W.DsaW, dsa_cfg: cfg.DsaConfig) !Arr {
     const idx_mod = @import("mistral5_index.zig");
     const attn_mod = @import("mistral5_attn.zig");
-    const qkv = try projectQkv(o, x, w);
+    const offload = @import("mistral5_offload.zig");
+    var any_offload = false;
+    for (groups) |g| {
+        if (g.req.offload_rt != null) {
+            any_offload = true;
+            break;
+        }
+    }
     var need_scores = false;
     for (groups) |g| {
         if (g.req.cache.pos + g.rows > idx_mod.topk) {
@@ -384,6 +402,51 @@ fn attentionGroups(o: *Ops, groups: []const Group, slot: usize, x: Arr, w: W.Dsa
             break;
         }
     }
+    if (any_offload) {
+        var proj = try idx_mod.projectBatch(o.s, x, idxWeights(w), dsa_cfg.norm_eps, need_scores);
+        defer proj.deinit();
+        var picks_arr: [model.max_batch]?Arr = @splat(null);
+        defer for (picks_arr[0..groups.len]) |p| if (p) |ids| api.free(ids);
+        var preps: [model.max_batch]offload.PreparedAttn = @splat(.{});
+        defer for (preps[0..groups.len]) |*pr| pr.deinit();
+        var off: usize = 0;
+        for (groups, 0..) |g, i| {
+            const r = g.req;
+            const cache = &r.cache.dsaSlice()[slot];
+            const p: c_int = @intCast(r.cache.pos);
+            picks_arr[i] = try idx_mod.selectFromBatch(o.s, &proj, @intCast(off), @intCast(g.rows), cache.index, p);
+            if (r.offload_rt) |rt| {
+                const req_slot = r.offload_slot orelse return error.InvalidSlot;
+                const is_verify = r.verify != null;
+                const is_prefill = g.rows > 1 and !is_verify;
+                preps[i] = try rt.prepareAttention(req_slot, @intCast(slot), r.cache.pos, g.rows, picks_arr[i], is_prefill, is_verify);
+            }
+            off += g.rows;
+        }
+        const qkv = try projectQkv(o, x, w);
+        const out = try o.own(api.core_mod.handle(try api.core_mod.fresh(.bfloat16, api.getShape(qkv[0]))));
+        off = 0;
+        for (groups, 0..) |g, i| {
+            const r = g.req;
+            const end = off + g.rows;
+            var tmp: Ops = .{ .s = o.s };
+            defer tmp.deinit();
+            const a = try rowViews(&tmp, qkv, off, end);
+            if (r.offload_rt) |rt| {
+                const is_verify = r.verify != null;
+                const is_prefill = g.rows > 1 and !is_verify;
+                const dst = try tmp.own(try model.rows(out, off, end));
+                api.free(try rt.finishAttention(&preps[i], a[0], a[1], a[2], picks_arr[i], dst, is_prefill, is_verify));
+            } else {
+                const cache = &r.cache.dsaSlice()[slot];
+                try attn_mod.attentionInto(a[0], a[1], a[2], cache.kv, @intCast(r.cache.pos), picks_arr[i], out, @intCast(off));
+            }
+            off = end;
+        }
+        return linear(o, out, w.wo);
+    }
+
+    const qkv = try projectQkv(o, x, w);
     var proj = try idx_mod.projectBatch(o.s, x, idxWeights(w), dsa_cfg.norm_eps, need_scores);
     defer proj.deinit();
     const out = try o.own(api.core_mod.handle(try api.core_mod.fresh(.bfloat16, api.getShape(qkv[0]))));
@@ -409,6 +472,17 @@ pub fn attention(o: *Ops, req: *model.Request, slot: usize, pos: usize, x: Arr, 
     const cache = &req.cache.dsaSlice()[slot];
     const picks = try indexPicks(o, x, w, cache.index, p, dsa_cfg);
     defer if (picks) |ids| api.free(ids);
+    if (req.offload_rt) |rt| {
+        const req_slot = req.offload_slot orelse return error.InvalidSlot;
+        const n_rows: usize = @intCast(api.getShape(x)[0]);
+        const is_verify = req.verify != null;
+        const is_prefill = n_rows > 1 and !is_verify;
+        var prep = try rt.prepareAttention(req_slot, @intCast(slot), pos, n_rows, picks, is_prefill, is_verify);
+        defer prep.deinit();
+        const qkv = try projectQkv(o, x, w);
+        const y = try o.own(try rt.finishAttention(&prep, qkv[0], qkv[1], qkv[2], picks, api.none, is_prefill, is_verify));
+        return linear(o, y, w.wo);
+    }
     const qkv = try projectQkv(o, x, w);
     const y = try o.own(try @import("mistral5_attn.zig").attention(qkv[0], qkv[1], qkv[2], cache.kv, p, picks));
     return linear(o, y, w.wo);
@@ -491,7 +565,7 @@ test "mistral5 shortcut precedes mixer write and shared expert sees updated stre
 test "mistral5 single-row requests must cover the joined attention output" {
     var buf: [model.max_batch]Group = undefined;
     var req: model.Request = undefined;
-    try std.testing.expectError(error.InvalidMistral5Input, singleRows(&.{&req}, &buf, &.{ 2, 128 }));
+    try expectError(error.InvalidMistral5Input, singleRows(&.{&req}, &buf, &.{ 2, 128 }));
     try std.testing.expectEqual(1, (try singleRows(&.{&req}, &buf, &.{ 1, 128 })).len);
 }
 

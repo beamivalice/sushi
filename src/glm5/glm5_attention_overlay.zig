@@ -5,6 +5,7 @@ const metal_def = @import("../metal_def.zig");
 const mlx_pages = @import("../mlx_pages.zig");
 const Ops = @import("glm5_model.zig").Ops;
 const latent_store = @import("glm5_latent.zig");
+const expectError = @import("../test_expect.zig").expectError;
 const Latent = latent_store.Latent;
 const Arr = mlx.mlx_array;
 
@@ -139,7 +140,7 @@ test "GLM latent overlay byte bill excludes immutable prefix" {
     try std.testing.expectEqual(@as(usize, 6144), try tailBytes(512, 3, 4));
     try std.testing.expectEqual(@as(usize, 4096), try tailBytes(512, 4, 2));
     try std.testing.expectEqual(@as(usize, 8192), try tailBytes(512, 8, 2));
-    try std.testing.expectError(error.InvalidGlmOverlay, tailBytes(512, max_rows + 1, 2));
+    try expectError(error.InvalidGlmOverlay, tailBytes(512, max_rows + 1, 2));
 }
 
 fn fork(source: *const @import("glm5_attention.zig").State) !@import("glm5_attention.zig").State {

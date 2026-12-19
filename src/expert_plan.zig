@@ -3,6 +3,7 @@
 const std = @import("std");
 pub const quant = @import("expert_quant.zig");
 const expert_usage = @import("expert_usage.zig");
+const expectError = @import("test_expect.zig").expectError;
 const CheckpointCatalog = @import("checkpoint_catalog.zig").CheckpointCatalog;
 
 pub const Geometry = quant.Geometry;
@@ -99,8 +100,8 @@ pub const ExpertBill = struct { expert_bytes: u64, shape: quant.StoreShape = .{}
 pub fn expertBillFromCatalog(allocator: std.mem.Allocator, catalog: *const CheckpointCatalog, geometry: Geometry, layout: quant.Layout) !ExpertBill {
     switch (layout) {
         .bf16_fused => return .{ .expert_bytes = try expertBytes(2 * geometry.intermediate, geometry.hidden, geometry.intermediate), .shape = .{ .union_sets = if (geometry.union_within_cache) 0 else 1 } },
-        .mxfp4_w12, .mxfp4_w12_ragged => {
-            const b = try quant.mxfp4W12BillFromCatalog(catalog, geometry, layout);
+        .mxfp4_w12, .mxfp4_w12_ragged, .pair1_w12 => {
+            const b = try quant.mxfp4W12BillFromCatalog(allocator, catalog, geometry, layout);
             return .{ .expert_bytes = b.expert_bytes, .shape = b.shape };
         },
         .bf16_split, .bf16_individual, .fp8_individual, .quantized_split, .mxfp4_split, .mxfp4_individual, .mxfp4_w123, .exl3_k4 => {
@@ -115,7 +116,7 @@ pub fn expertBillFromCatalog(allocator: std.mem.Allocator, catalog: *const Check
 pub fn expertBillFor(allocator: std.mem.Allocator, model_dir: []const u8, geometry: Geometry, layout: quant.Layout) !ExpertBill {
     switch (layout) {
         .bf16_fused => return .{ .expert_bytes = try expertBytes(2 * geometry.intermediate, geometry.hidden, geometry.intermediate), .shape = .{ .union_sets = if (geometry.union_within_cache) 0 else 1 } },
-        .mxfp4_w12, .mxfp4_w12_ragged => {
+        .mxfp4_w12, .mxfp4_w12_ragged, .pair1_w12 => {
             if (CheckpointCatalog.currentFor(model_dir)) |cat| {
                 return expertBillFromCatalog(allocator, cat, geometry, layout);
             }
@@ -147,6 +148,28 @@ pub fn exl3ExpertBytes(geometry: Geometry) !u64 {
     return std.math.add(u64, both, down) catch return error.InvalidExpertGeometry;
 }
 
+pub const SlotLadder = struct {
+    shape: quant.StoreShape,
+    experts: u16,
+    per_slot: u64,
+
+    pub fn bytes(self: SlotLadder, slots: u64) u64 {
+        if (self.shape.pair1_slabs) |slabs| return slabs.bytesFor(slots, self.experts);
+        return self.per_slot *| slots;
+    }
+
+    pub fn fit(self: SlotLadder, budget: u64) u64 {
+        if (self.shape.pair1_slabs == null) return @min(budget / self.per_slot, self.experts);
+        var lo: u64 = 0;
+        var hi: u64 = self.experts;
+        while (lo < hi) {
+            const mid = (lo + hi + 1) / 2;
+            if (self.bytes(mid) <= budget) lo = mid else hi = mid - 1;
+        }
+        return lo;
+    }
+};
+
 pub fn cachePlanBytes(requested_bytes: u64, layers: u16, experts: u16, expert_bytes: u64, shape: quant.StoreShape) !CachePlan {
     if (layers == 0 or experts == 0 or expert_bytes == 0) return error.InvalidExpertGeometry;
     if (shape.all_bytes > 0 and requested_bytes >= shape.all_bytes) return .{
@@ -160,21 +183,22 @@ pub fn cachePlanBytes(requested_bytes: u64, layers: u16, experts: u16, expert_by
         .resident = true,
     };
     const per_slot_all_layers = std.math.mul(u64, layers, expert_bytes) catch return error.InvalidExpertGeometry;
-    const slots_u64 = @min(requested_bytes / per_slot_all_layers, experts);
+    const ladder = SlotLadder{ .shape = shape, .experts = experts, .per_slot = per_slot_all_layers };
+    const slots_u64 = ladder.fit(requested_bytes);
     if (slots_u64 == 0) return error.ExpertCacheTooSmall;
     const slots: u16 = @intCast(slots_u64);
     const workspace_bytes = workspaceBytes(experts, expert_bytes, shape) catch return error.InvalidExpertGeometry;
-    const bounce_bytes: u64 = BOUNCE_BYTES;
+    const bounce_bytes: u64 = if (shape.pair1_slabs != null) 0 else BOUNCE_BYTES;
     const layer_bytes = std.math.mul(u64, slots, expert_bytes) catch return error.InvalidExpertGeometry;
     return .{
         .slots_per_layer = slots,
         .expert_bytes = expert_bytes,
-        .cache_bytes = std.math.mul(u64, std.math.mul(u64, layers, slots) catch return error.InvalidExpertGeometry, expert_bytes) catch return error.InvalidExpertGeometry,
+        .cache_bytes = ladder.bytes(slots),
         .workspace_bytes = workspace_bytes,
         .bounce_bytes = bounce_bytes,
-        .layer_bytes = layer_bytes,
+        .layer_bytes = if (shape.pair1_slabs != null) @import("pair1_slots.zig").allocation(layer_bytes, slots, experts) else layer_bytes,
         // A store with no union workspace fills at most the cache's slots a route.
-        .prefill_peak_bytes = fillPeakBytes(expert_bytes, if (shape.union_sets == 0) slots else experts, slots, bounce_bytes),
+        .prefill_peak_bytes = if (shape.pair1_slabs != null) 0 else fillPeakBytes(expert_bytes, if (shape.union_sets == 0) slots else experts, slots, bounce_bytes),
     };
 }
 
@@ -263,9 +287,10 @@ pub fn budgetLedger(
     experts: u16,
     top_k: u16,
     expert_bytes: u64,
-    bounce_bytes: u64,
+    requested_bounce: u64,
     shape: quant.StoreShape,
 ) !BudgetLedger {
+    const bounce_bytes = if (shape.pair1_slabs != null) 0 else requested_bounce;
     if (layers == 0 or experts == 0 or top_k == 0 or expert_bytes == 0) return error.InvalidExpertGeometry;
     const beside = trunk_bytes +| mtp_bytes +| vision_bytes +| shape.pool_bytes;
     if (shape.all_bytes > 0 and budget_bytes -| beside >= shape.all_bytes) return .{
@@ -282,11 +307,11 @@ pub fn budgetLedger(
         .resident = true,
     };
     const workspace_bytes = workspaceBytes(experts, expert_bytes, shape) catch return error.InvalidExpertGeometry;
-    const selected_bytes = @as(u64, @min(top_k, experts)) *| expert_bytes;
+    const selected_bytes = if (shape.pair1_slabs != null) 0 else @as(u64, @min(top_k, experts)) *| expert_bytes;
     const fixed = trunk_bytes +| mtp_bytes +| vision_bytes +| workspace_bytes +| selected_bytes +| bounce_bytes +| shape.pool_bytes +| shape.kept_bytes;
     if (fixed >= budget_bytes) return error.SsdBudgetBelowResident;
-    const per_slot = @as(u64, layers) *| expert_bytes;
-    const slots_u64 = @min((budget_bytes - fixed) / per_slot, experts);
+    const ladder = SlotLadder{ .shape = shape, .experts = experts, .per_slot = @as(u64, layers) *| expert_bytes };
+    const slots_u64 = ladder.fit(budget_bytes - fixed);
     // A layer's cache needs two slots, and a grouped layer one expert of every rate group.
     if (slots_u64 < @max(2, std.math.divCeil(u64, shape.layer_floor_bytes, expert_bytes) catch unreachable)) return error.SsdBudgetBelowResident;
     const slots: u16 = @intCast(slots_u64);
@@ -300,7 +325,7 @@ pub fn budgetLedger(
         .bounce_bytes = bounce_bytes,
         .pool_bytes = shape.pool_bytes,
         .kept_bytes = shape.kept_bytes,
-        .cache_bytes = @as(u64, slots) *| per_slot,
+        .cache_bytes = ladder.bytes(slots),
         .slots_per_layer = slots,
     };
 }
@@ -666,7 +691,7 @@ test "expert stream span adapter derives fused first middle and last slices" {
     try t.expectEqual(Span{ .offset = 12288, .len = 100 }, try layout.expertSpan(0));
     try t.expectEqual(Span{ .offset = 12388, .len = 100 }, try layout.expertSpan(1));
     try t.expectEqual(Span{ .offset = 12488, .len = 100 }, try layout.expertSpan(2));
-    try t.expectError(error.ExpertOutOfRange, layout.expertSpan(3));
+    try expectError(error.ExpertOutOfRange, layout.expertSpan(3));
 }
 
 test "expert stream cache plan uses decimal gigabytes and reserves full workspace" {
@@ -693,8 +718,8 @@ test "expert stream MXFP4 byte plan and dense prefix use absolute layers" {
     const plan = try cachePlanBytesForGeometry(60_000_000_000, geometry, try mxfp4ExpertBytes(4096, 2048));
     try t.expectEqual(@as(u16, 95), plan.slots_per_layer);
     try t.expectEqual(@as(u64, 47 * 95 * 13_369_344), plan.cache_bytes);
-    try t.expectError(error.InvalidExpertGeometry, mxfp4ExpertBytes(4096, 2050));
-    try t.expectError(error.ExpertCacheTooSmall, cachePlanBytesForGeometry(47 * 13_369_344 - 1, geometry, 13_369_344));
+    try expectError(error.InvalidExpertGeometry, mxfp4ExpertBytes(4096, 2050));
+    try expectError(error.ExpertCacheTooSmall, cachePlanBytesForGeometry(47 * 13_369_344 - 1, geometry, 13_369_344));
 }
 
 test "expert stream a drop counts its experts out of the plan: workspace, slot cap and the ledger" {
@@ -739,7 +764,7 @@ test "exl3 expert bytes bill the pack's own halfwords per tile" {
         const down = (i / 16) * (h / 16) * tile * 2 + i * 2 + h * 2;
         try t.expectEqual(gate_up * 2 + down, b);
     }
-    try t.expectError(error.InvalidExpertGeometry, exl3ExpertBytes(.{ .layers = 48, .experts = 512, .hidden = h, .intermediate = i, .exl3_n = 41 }));
+    try expectError(error.InvalidExpertGeometry, exl3ExpertBytes(.{ .layers = 48, .experts = 512, .hidden = h, .intermediate = i, .exl3_n = 41 }));
 }
 
 test "exl3 expert bytes at the MiMo K2.5 geometry size the resident admission" {
@@ -803,13 +828,13 @@ test "expert stream ssd budget ledger derives the cache and refuses by name" {
     try t.expectEqual(@as(u64, 5_200_000_000), with_vision.vision_bytes);
     try t.expectEqual(@as(u16, 183), with_vision.slots_per_layer);
 
-    try t.expectError(error.SsdBudgetBelowResident, budgetLedger(14 * GiB, trunk, 0, 0, 48, 512, 10, expert_bytes, bounce, .{}));
+    try expectError(error.SsdBudgetBelowResident, budgetLedger(14 * GiB, trunk, 0, 0, 48, 512, 10, expert_bytes, bounce, .{}));
     const fixed = trunk + 512 * expert_bytes + 10 * expert_bytes + bounce;
     const per_slot = 48 * expert_bytes;
-    try t.expectError(error.SsdBudgetBelowResident, budgetLedger(fixed + 2 * per_slot - 1, trunk, 0, 0, 48, 512, 10, expert_bytes, bounce, .{}));
+    try expectError(error.SsdBudgetBelowResident, budgetLedger(fixed + 2 * per_slot - 1, trunk, 0, 0, 48, 512, 10, expert_bytes, bounce, .{}));
     const two = try budgetLedger(fixed + 2 * per_slot, trunk, 0, 0, 48, 512, 10, expert_bytes, bounce, .{});
     try t.expectEqual(@as(u16, 2), two.slots_per_layer);
-    try t.expectError(error.SsdBudgetBelowResident, budgetLedger(fixed + 2 * per_slot, trunk, 0, 1, 48, 512, 10, expert_bytes, bounce, .{}));
+    try expectError(error.SsdBudgetBelowResident, budgetLedger(fixed + 2 * per_slot, trunk, 0, 1, 48, 512, 10, expert_bytes, bounce, .{}));
 }
 
 test "expert stream: a budget that holds every routed expert beside the trunk serves them resident, with no union, selected slab or bounce" {
@@ -846,7 +871,7 @@ test "expert stream ssd budget ledger refuses a grouped store below one expert o
     const shape: quant.StoreShape = .{ .layer_floor_bytes = 17_960_000, .union_sets = 1 };
     const fixed = trunk + 512 * expert_bytes + 10 * expert_bytes + bounce;
     const per_slot = 48 * expert_bytes;
-    try t.expectError(error.SsdBudgetBelowResident, budgetLedger(fixed + 13 * per_slot, trunk, 0, 0, 48, 512, 10, expert_bytes, bounce, shape));
+    try expectError(error.SsdBudgetBelowResident, budgetLedger(fixed + 13 * per_slot, trunk, 0, 0, 48, 512, 10, expert_bytes, bounce, shape));
     const at_floor = try budgetLedger(fixed + 14 * per_slot, trunk, 0, 0, 48, 512, 10, expert_bytes, bounce, shape);
     try t.expectEqual(@as(u16, 14), at_floor.slots_per_layer);
     // A uniform store has no floor beyond its two slots.
@@ -870,7 +895,7 @@ test "expert stream ssd budget ledger bills the MLX pool beside the fixed terms 
     try t.expect(fixed + pooled.cache_bytes + 48 * expert_bytes > 100 * GiB);
     // A budget the pool alone tips under two slots a layer is refused.
     const floor = fixed + 2 * 48 * expert_bytes;
-    try t.expectError(error.SsdBudgetBelowResident, budgetLedger(floor - 1, trunk, 0, 0, 48, 512, 10, expert_bytes, BOUNCE_BYTES, .{ .pool_bytes = 6 * GiB }));
+    try expectError(error.SsdBudgetBelowResident, budgetLedger(floor - 1, trunk, 0, 0, 48, 512, 10, expert_bytes, BOUNCE_BYTES, .{ .pool_bytes = 6 * GiB }));
 }
 
 test "expert stream ssd budget ledger bills the kept scales beside the cache, and a resident store bills none" {
@@ -954,13 +979,13 @@ test "expert pick tolerance accepts 0 through 0.6 and names a bad value" {
     try t.expectEqual(@as(f32, 0.0), try parsePickTolerance("0"));
     try t.expectEqual(@as(f32, 0.3), try parsePickTolerance("0.3"));
     try t.expectEqual(@as(f32, 0.6), try parsePickTolerance("0.6"));
-    try t.expectError(error.InvalidPickTolerance, parsePickTolerance("0.61"));
-    try t.expectError(error.InvalidPickTolerance, parsePickTolerance("1"));
-    try t.expectError(error.InvalidPickTolerance, parsePickTolerance("1.5"));
-    try t.expectError(error.InvalidPickTolerance, parsePickTolerance("-0.1"));
-    try t.expectError(error.InvalidPickTolerance, parsePickTolerance("nan"));
-    try t.expectError(error.InvalidPickTolerance, parsePickTolerance("nope"));
-    try t.expectError(error.InvalidPickTolerance, parsePickTolerance(""));
+    try expectError(error.InvalidPickTolerance, parsePickTolerance("0.61"));
+    try expectError(error.InvalidPickTolerance, parsePickTolerance("1"));
+    try expectError(error.InvalidPickTolerance, parsePickTolerance("1.5"));
+    try expectError(error.InvalidPickTolerance, parsePickTolerance("-0.1"));
+    try expectError(error.InvalidPickTolerance, parsePickTolerance("nan"));
+    try expectError(error.InvalidPickTolerance, parsePickTolerance("nope"));
+    try expectError(error.InvalidPickTolerance, parsePickTolerance(""));
 }
 
 test "expert cache bias accepts presets (off|low|medium|high|max) or 0 through 2 and penalizes only the experts the cache lacks" {
@@ -971,9 +996,10 @@ test "expert cache bias accepts presets (off|low|medium|high|max) or 0 through 2
     try t.expectEqual(ExpertCacheBias{ .preset = .medium }, try parseCacheBias("medium"));
     try t.expectEqual(ExpertCacheBias{ .preset = .high }, try parseCacheBias("high"));
     try t.expectEqual(ExpertCacheBias{ .preset = .max }, try parseCacheBias("max"));
+    try t.expectEqual(ExpertCacheBias{ .preset = .medium }, try parseCacheBias("auto"));
     try t.expectEqual(ExpertCacheBias{ .raw = 0.2 }, try parseCacheBias("0.2"));
     try t.expectEqual(ExpertCacheBias{ .raw = 2.0 }, try parseCacheBias("2"));
-    for ([_][]const u8{ "med", "MED", "Low", "OFF", "2.5", "8", "-0.1", "nan", "inf", "nope", "" }) |bad| try t.expectError(error.InvalidCacheBias, parseCacheBias(bad));
+    for ([_][]const u8{ "med", "MED", "Low", "OFF", "2.5", "8", "-0.1", "nan", "inf", "nope", "" }) |bad| try expectError(error.InvalidCacheBias, parseCacheBias(bad));
     var pen: [4]f32 = undefined;
     biasPenalty(&.{ 3, -1, 0, -1 }, 0.25, &pen);
     try t.expectEqualSlices(f32, &.{ 0, -0.25, 0, -0.25 }, &pen);
@@ -1241,7 +1267,7 @@ test "TensorLayout.expertSpan rejects exclusive end exceeding u64 max" {
         .tensor_bytes = 2,
         .experts = 1,
     };
-    try t.expectError(error.InvalidExpertTensor, overflow_layout.expertSpan(0));
+    try expectError(error.InvalidExpertTensor, overflow_layout.expertSpan(0));
 
     // Exact boundary: start + len == maxInt(u64) succeeds; +1 fails.
     const exact_layout: TensorLayout = .{
@@ -1257,5 +1283,5 @@ test "TensorLayout.expertSpan rejects exclusive end exceeding u64 max" {
         .tensor_bytes = 2,
         .experts = 1,
     };
-    try t.expectError(error.InvalidExpertTensor, one_past.expertSpan(0));
+    try expectError(error.InvalidExpertTensor, one_past.expertSpan(0));
 }

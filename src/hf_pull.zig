@@ -4,6 +4,7 @@
 const std = @import("std");
 const json_text = @import("text/json_text.zig");
 const pull_chunks = @import("pull_chunks.zig");
+const expectError = @import("test_expect.zig").expectError;
 
 pub const default_endpoint = "https://huggingface.co";
 
@@ -622,8 +623,8 @@ test "hf pull: a manifest survives a round trip" {
     try testing.expectEqualStrings("d/m \"1\".safetensors", back.files[1].path);
     try testing.expect(back.files[1].lfs and !back.files[0].lfs);
     try testing.expectEqualStrings("aa11", back.files[0].oid);
-    try testing.expectError(error.InvalidManifest, parseManifest(arena.allocator(), "{\"version\":3}"));
-    try testing.expectError(error.InvalidManifest, parseManifest(arena.allocator(), "nope"));
+    try expectError(error.InvalidManifest, parseManifest(arena.allocator(), "{\"version\":3}"));
+    try expectError(error.InvalidManifest, parseManifest(arena.allocator(), "nope"));
 }
 
 test "hf pull: a record keeps the seal of a weights row and none on a small file" {
@@ -669,12 +670,12 @@ test "hf pull: the weights index names each shard once" {
     defer arena.deinit();
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
-    try testing.expectError(error.NoIndex, indexedFiles(arena.allocator(), testing.io, tmp.dir));
+    try expectError(error.NoIndex, indexedFiles(arena.allocator(), testing.io, tmp.dir));
     try tmp.dir.writeFile(testing.io, .{ .sub_path = weights_index_name, .data = "{\"weight_map\":{\"a\":\"s1.safetensors\",\"b\":\"s2.safetensors\",\"c\":\"s1.safetensors\"}}" });
     const names = try indexedFiles(arena.allocator(), testing.io, tmp.dir);
     try testing.expectEqual(@as(usize, 2), names.len);
     try tmp.dir.writeFile(testing.io, .{ .sub_path = weights_index_name, .data = "{\"weight_map\":{\"a\":3}}" });
-    try testing.expectError(error.InvalidIndex, indexedFiles(arena.allocator(), testing.io, tmp.dir));
+    try expectError(error.InvalidIndex, indexedFiles(arena.allocator(), testing.io, tmp.dir));
 }
 
 test "hf pull: a file is skipped only when its content id matches" {
@@ -781,15 +782,15 @@ test "hf pull: claiming a partial discards an unkeyed or foreign one and keeps i
     const f: RepoFile = .{ .path = @constCast("m"), .size = 4, .oid = @constCast("abc") };
     try tmp.dir.writeFile(testing.io, .{ .sub_path = "m.partial", .data = "xx" });
     _ = try claimPartial(testing.io, partial, f);
-    try testing.expectError(error.FileNotFound, tmp.dir.statFile(testing.io, "m.partial", .{}));
+    try expectError(error.FileNotFound, tmp.dir.statFile(testing.io, "m.partial", .{}));
     try tmp.dir.writeFile(testing.io, .{ .sub_path = "m.partial", .data = "xx" });
     _ = try claimPartial(testing.io, partial, f);
     _ = try tmp.dir.statFile(testing.io, "m.partial", .{});
     try tmp.dir.writeFile(testing.io, .{ .sub_path = "m.partial.oid", .data = "other 4\n" });
     _ = try claimPartial(testing.io, partial, f);
-    try testing.expectError(error.FileNotFound, tmp.dir.statFile(testing.io, "m.partial", .{}));
+    try expectError(error.FileNotFound, tmp.dir.statFile(testing.io, "m.partial", .{}));
     dropPartial(testing.io, partial);
-    try testing.expectError(error.FileNotFound, tmp.dir.statFile(testing.io, "m.partial.oid", .{}));
+    try expectError(error.FileNotFound, tmp.dir.statFile(testing.io, "m.partial.oid", .{}));
 }
 
 test "hf pull: revision change discards both .partial and .partial.state, and bytesPresent reads chunk state" {
@@ -818,8 +819,8 @@ test "hf pull: revision change discards both .partial and .partial.state, and by
     // Revision change (oid changes) must discard both .partial and .partial.state
     const f_rev2: RepoFile = .{ .path = @constCast("m"), .size = 10, .oid = @constCast("rev2") };
     try testing.expect(try claimPartial(testing.io, partial, f_rev2));
-    try testing.expectError(error.FileNotFound, tmp.dir.statFile(testing.io, "m.partial", .{}));
-    try testing.expectError(error.FileNotFound, tmp.dir.statFile(testing.io, "m.partial.state", .{}));
+    try expectError(error.FileNotFound, tmp.dir.statFile(testing.io, "m.partial", .{}));
+    try expectError(error.FileNotFound, tmp.dir.statFile(testing.io, "m.partial.state", .{}));
 }
 
 test "hf pull: a stale partial is not resumed for a listing entry with no content id" {
@@ -856,7 +857,7 @@ test "hf pull: only files the old manifest named and the repo dropped are remove
     } };
     const listing = [_]RepoFile{.{ .path = @constCast("kept"), .size = 1 }};
     try testing.expectEqual(@as(usize, 1), removeDropped(testing.io, p[0..n], old, &listing));
-    try testing.expectError(error.FileNotFound, tmp.dir.statFile(testing.io, "dropped", .{}));
+    try expectError(error.FileNotFound, tmp.dir.statFile(testing.io, "dropped", .{}));
     _ = try tmp.dir.statFile(testing.io, "kept", .{});
     _ = try tmp.dir.statFile(testing.io, "mine.txt", .{});
     try testing.expect(!safeRelative("/etc/passwd") and !safeRelative("a/../b") and safeRelative("mtp/x.safetensors"));
@@ -905,7 +906,7 @@ test "hf pull: on a volume that tells two spellings apart only the dropped one i
     const old: Manifest = .{ .files = &.{.{ .path = @constCast("shard.safetensors"), .size = 5 }} };
     const listing = [_]RepoFile{.{ .path = @constCast("Shard.safetensors"), .size = 5 }};
     try testing.expectEqual(@as(usize, 1), removeDropped(io, dir, old, &listing));
-    try testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "shard.safetensors", .{}));
+    try expectError(error.FileNotFound, tmp.dir.statFile(io, "shard.safetensors", .{}));
     _ = tmp.dir.statFile(io, "Shard.safetensors", .{}) catch return error.ListedFileDeleted;
 }
 
@@ -932,9 +933,9 @@ test "M-62: parseNextLink extracts rel=next from the final HTTP response block a
     defer a.free(rel);
     try testing.expectEqualStrings("http://127.0.0.1:9999/api/models/o/r/tree/main?cursor=2", rel);
 
-    try testing.expectError(error.UnsafeNextLink, resolveNextLink(a, "https://huggingface.co", "https://evil.example/api/models/o/r/tree/main"));
-    try testing.expectError(error.UnsafeNextLink, resolveNextLink(a, "https://huggingface.co", "//evil.example/steal"));
-    try testing.expectError(error.UnsafeNextLink, resolveNextLink(a, "https://huggingface.co", "https://huggingface.co.evil.example/x"));
+    try expectError(error.UnsafeNextLink, resolveNextLink(a, "https://huggingface.co", "https://evil.example/api/models/o/r/tree/main"));
+    try expectError(error.UnsafeNextLink, resolveNextLink(a, "https://huggingface.co", "//evil.example/steal"));
+    try expectError(error.UnsafeNextLink, resolveNextLink(a, "https://huggingface.co", "https://huggingface.co.evil.example/x"));
 }
 
 test "hf pull: bytesPresent and hashMatches refuse path traversal outside dir_path and saturate sums" {

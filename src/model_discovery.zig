@@ -31,6 +31,7 @@ const expert_quant = @import("expert_quant.zig");
 const expert_io = @import("expert_io.zig");
 const sushi_exl3 = @import("sushi_exl3");
 const arch_config = @import("arch/config.zig");
+const expectError = @import("test_expect.zig").expectError;
 
 /// Discovery silently skips any subdirectory whose `config.json` declares a `model_type` no served arch lists, so
 /// `--model-dir` never picks up a partially-downloaded or unsupported checkpoint that would crash the tokenizer load.
@@ -281,7 +282,10 @@ pub fn streamingIndexComplete(io: std.Io, allocator: std.mem.Allocator, model_di
     };
     var dir = std.Io.Dir.openDirAbsolute(io, model_dir, .{}) catch return null;
     defer dir.close(io);
-    const raw = dir.readFileAlloc(io, "model.safetensors.index.json", allocator, .limited(64 * 1024 * 1024)) catch return null;
+    const raw = dir.readFileAlloc(io, "model.safetensors.index.json", allocator, .limited(64 * 1024 * 1024)) catch |err| switch (err) {
+        error.FileNotFound => dir.readFileAlloc(io, "consolidated.safetensors.index.json", allocator, .limited(64 * 1024 * 1024)) catch return null,
+        else => return null,
+    };
     defer allocator.free(raw);
     const ple_shards: u16 = if (meta.has_ple) meta.split_ngram_parts else 0;
     const layout = streamingIndexLayoutRange(allocator, meta.modelType(), raw, geometry.layers, geometry.first_moe_layer, geometry.last_moe_layer_excl, ple_shards) orelse return null;
@@ -324,7 +328,7 @@ pub fn streamingIndexComplete(io: std.Io, allocator: std.mem.Allocator, model_di
             var experts = expert_quant.QuantStore.open(allocator, model_dir, geometry) catch return null;
             experts.deinit();
         },
-        .mxfp4_w12, .mxfp4_w12_ragged => {},
+        .mxfp4_w12, .mxfp4_w12_ragged, .pair1_w12 => {},
         .bf16_individual, .bf16_split, .fp8_individual, .mxfp4_split, .mxfp4_individual, .mxfp4_w123 => {
             var experts = expert_quant.QuantStore.openForLayout(allocator, model_dir, geometry, layout) catch return null;
             experts.deinit();
@@ -458,6 +462,10 @@ pub const DiscoveredModel = struct {
     streaming_index_complete: bool = false,
     /// True when discovered from the opt-in Hugging Face Hub cache root (not from an explicit `--model-dir` / `models_dir`).
     from_hf_cache: bool = false,
+    /// Disk presence snapshot recorded during discovery outside any registry mutex.
+    has_dir: bool = false,
+    has_config: bool = false,
+    has_safetensors: bool = false,
 };
 
 pub const DiscoveryResult = struct {
@@ -953,6 +961,7 @@ fn appendDiscoveredModel(
     const streaming_index_complete = expert_quant.isExpertStreamingArch(model_type) and
         streamingIndexComplete(io, allocator, path) != null;
     const total = folderBytes(io, sub, 3);
+    const has_st = weights.bytes != null or hasAnySafetensorsFile(io, sub);
     try found.append(allocator, .{
         .id = id,
         .path = path,
@@ -962,7 +971,20 @@ fn appendDiscoveredModel(
         .bytes_total = if (total > 0) total else null,
         .model_type = model_type,
         .streaming_index_complete = streaming_index_complete,
+        .has_dir = true,
+        .has_config = true,
+        .has_safetensors = has_st,
     });
+}
+
+fn hasAnySafetensorsFile(io: std.Io, dir: std.Io.Dir) bool {
+    var it = dir.iterate();
+    while (it.next(io) catch null) |ent| {
+        if (!std.mem.endsWith(u8, ent.name, ".safetensors")) continue;
+        const st = dir.statFile(io, ent.name, .{}) catch continue;
+        if (st.kind == .file) return true;
+    }
+    return false;
 }
 
 /// Inspect `parent/<name>` as a model-dir candidate; append to `found` if
@@ -2636,7 +2658,7 @@ test "StubMetaCache keeps every entry when an insert runs out of memory" {
     }
     // A full cache whose next key copy fails: nothing may be evicted.
     var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
-    try std.testing.expectError(error.OutOfMemory, cache.put(failing.allocator(), io, "/models/new", fp, .{ .found = true }));
+    try expectError(error.OutOfMemory, cache.put(failing.allocator(), io, "/models/new", fp, .{ .found = true }));
     try std.testing.expectEqual(StubMetaCache.capacity, cache.entries.items.len);
     try std.testing.expectEqual(@as(u32, 0), cache.get(io, "/models/m0", &fp).?.hidden_size);
 }

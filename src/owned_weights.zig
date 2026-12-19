@@ -6,6 +6,7 @@ const mlx = @import("mlx.zig");
 const model = @import("model.zig");
 const model_weights = @import("model_weights.zig");
 const exl3 = @import("sushi_exl3");
+const expectError = @import("test_expect.zig").expectError;
 
 const A = mlx.mlx_array;
 
@@ -576,7 +577,7 @@ test "owned weights: a stack whose wrap fails gives its region back once, on MLX
         const got = stack(&parts, .experts);
         mlx.fault.disarm();
         try testing.expect(mlx.fault.didFire());
-        try testing.expectError(error.MlxError, got);
+        try expectError(error.MlxError, got);
         mlx.engine.close();
         try testing.expectEqual(owned0, model.owned_bytes.load(.monotonic));
         try testing.expectEqual(regions0, model_weights.ownedRegionCount());
@@ -596,10 +597,10 @@ fn expectStackRefused(rng: *std.Random.DefaultPrng, kind: StackKind, axis: c_int
     defer _ = mlx.mlx_vector_array_free(vec);
     var want = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(want);
-    try testing.expectError(error.MlxError, mlx.check(mlx.mlx_concatenate_axis(&want, vec, axis, cpu)));
+    try expectError(error.MlxError, mlx.check(mlx.mlx_concatenate_axis(&want, vec, axis, cpu)));
     var msg: [300]u8 = undefined;
     _ = mlx.takeError(&msg);
-    try testing.expectError(error.OwnedSourceLayout, stack(parts[0..shapes.len], kind));
+    try expectError(error.OwnedSourceLayout, stack(parts[0..shapes.len], kind));
 }
 
 test "owned weights: a stack whose parts disagree off the joined axis is refused, as mlx_concatenate_axis refuses it" {
@@ -625,12 +626,12 @@ test "owned weights: stack rejects empty parts and 3D trellis, and matches mlx_c
     model.import_min_bytes = 1;
     defer model.import_min_bytes = min;
 
-    try testing.expectError(error.OwnedSourceLayout, stack(&.{}, .rows));
+    try expectError(error.OwnedSourceLayout, stack(&.{}, .rows));
 
     var rng = std.Random.DefaultPrng.init(19);
     const t3d = try randomArray(&rng, &.{ 8, 6, 32 }, .uint16);
     defer _ = mlx.mlx_array_free(t3d);
-    try testing.expectError(error.OwnedSourceLayout, stack(&.{ t3d, t3d }, .trellis));
+    try expectError(error.OwnedSourceLayout, stack(&.{ t3d, t3d }, .trellis));
 
     // Multi-batch trellis [2, 4, 6, 32] + [2, 4, 4, 32] on axis 2.
     var trel = [_]A{

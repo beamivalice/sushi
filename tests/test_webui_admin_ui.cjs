@@ -89,7 +89,7 @@ function makeServer(opts = {}) {
   };
   const modelsBody = () => ({ data: state.models.map((m) => ({ id: m.id, object: 'model', loaded: m.state === 'ready', state: m.state === 'error_state' ? 'error' : m.state, bytes_resident: m.bytes_resident ?? 0, bytes_on_disk: m.bytes_on_disk, bytes_total: m.bytes_total, bytes_linked: m.bytes_linked ?? 0, streaming: !!m.streaming, streaming_required: !!m.streaming_required, ...(m.error ? { error: m.error } : {}), ssd_budget_gb: m.ssd_budget_gb, context_length: m.context_length, input_modalities: m.input_modalities, capabilities: ['chat'], meta: { architecture: 'qwen4_exp', quantization: '2.75-bit', ...(m.pack_update ? { pack_update: m.pack_update } : {}), ...(m.loop ? { loop: m.loop } : {}) } })) });
   const settingsBody = () => ({ file: '/h/.sushi/model-settings.json', applies: 'next load of the model', model_keys: KEYS, server: state.server, gpu_limit: state.gpuLimit,
-    models: state.models.map((m) => ({ id: m.id, path: `/models/${m.id}`, state: m.state, bytes_on_disk: m.bytes_on_disk, settings: m.settings, keys: m.keys, loaded_with: m.loaded_with ?? null, kv_offload: m.kv_offload, rope: m.rope ?? null, defaults: m.defaults ?? null, ...(m.loop ? { loop: m.loop } : {}), ...(opts.limits && m.limits ? { limits: m.limits } : {}) })) });
+    models: state.models.map((m) => ({ id: m.id, path: `/models/${m.id}`, state: m.state, from_hf_cache: Boolean(m.from_hf_cache), bytes_on_disk: m.bytes_on_disk, settings: m.settings, keys: m.keys, loaded_with: m.loaded_with ?? null, kv_offload: m.kv_offload, rope: m.rope ?? null, defaults: m.defaults ?? null, ...(m.loop ? { loop: m.loop } : {}), ...(opts.limits && m.limits ? { limits: m.limits } : {}) })) });
   if (opts.limits) {
     state.models[0].limits = { ctx_size: { max: 131072, why: "This model's context window is 131072 tokens." }, kv_quant: { choices: ['off', '8'], why: '4-bit and 6-bit need a different cache layout.' } };
     state.models[2].keys = ['ctx_size', 'mtp', 'memory_budget_gb', 'ssd_budget_gb', 'ssd_prefetch', 'vision'];
@@ -151,6 +151,18 @@ function makeServer(opts = {}) {
       }
       case '/v1/unload-model': { state.models.find((x) => x.id === body.model).state = 'unloaded'; return route.fulfill(json({ ok: true })); }
       case '/v1/models/rescan': return route.fulfill(json({ added: 2 }));
+      case '/v1/models/delete': {
+        if (state.deleteFails) {
+          const msg = typeof state.deleteFails === 'string' ? state.deleteFails : 'The model is currently busy or loading: delete refused';
+          return route.fulfill(json({ error: { message: msg } }, 409));
+        }
+        const idx = state.models.findIndex((x) => x.id === body.model);
+        if (idx < 0) return route.fulfill(json({ error: { message: 'Unknown model id' } }, 404));
+        const removed = state.models[idx];
+        if (removed.from_hf_cache) return route.fulfill(json({ error: { message: 'Models discovered from the Hugging Face Hub cache are read-only and cannot be deleted here' } }, 403));
+        state.models.splice(idx, 1);
+        return route.fulfill(json({ deleted: true, id: removed.id, freed_bytes: removed.bytes_total ?? removed.bytes_on_disk ?? 0 }));
+      }
       case '/props': {
         const mid = url.searchParams.get('model');
         const pm = mid ? state.models.find((x) => x.id === mid) : state.models.find((x) => x.state === 'ready');
@@ -3235,6 +3247,83 @@ async function main() {
       await page.click('.list [data-id="Deep-C"]');
       await page.waitForSelector('.ui-domain-pane[data-domain="memory"] .deprecated-note');
       assert.equal(await page.getAttribute('.ui-domain-pane[data-domain="memory"]', 'data-customized-count'), '1');
+    });
+    await scenario('Models detail trash icon button with inline Yes/No confirmation deletes model and disables read-only HF cache models', {
+      path: '/models#GLM-B',
+      setup: (s) => {
+        s.state.models[2].from_hf_cache = true;
+      },
+    }, async ({ page, server }) => {
+      // Unloaded model shows trash icon button; clicking it opens inline "Delete? [Yes] [No]" (no modal dialog).
+      await page.waitForSelector('.d-actions button[data-action="delete-model"]');
+      assert.equal(await page.isDisabled('.d-actions button[data-action="delete-model"]'), false);
+      await page.click('.d-actions button[data-action="delete-model"]');
+      await page.waitForSelector('.d-actions .inline-confirm');
+      assert.equal(await page.textContent('.d-actions .inline-confirm-label'), 'Delete?');
+      assert.equal(await page.isVisible('dialog.confirm[open]'), false, 'confirmation must be inline, not a modal dialog');
+
+      // Clicking "No" cancels without calling /v1/models/delete and restores focus to the trash button.
+      await page.click('.d-actions button[data-action="delete-no"]');
+      await page.waitForSelector('.d-actions button[data-action="delete-model"]');
+      assert.equal(server.calls.filter((r) => r.path === '/v1/models/delete').length, 0);
+      assert.equal(await page.evaluate(() => document.activeElement?.dataset?.action), 'delete-model');
+
+      // Escape key also dismisses inline confirmation and restores focus to the trash button.
+      await page.click('.d-actions button[data-action="delete-model"]');
+      await page.waitForSelector('.d-actions .inline-confirm');
+      await page.keyboard.press('Escape');
+      await page.waitForSelector('.d-actions button[data-action="delete-model"]');
+      assert.equal(await page.evaluate(() => document.activeElement?.dataset?.action), 'delete-model');
+
+      // Loaded model prompts "Unload & delete?" when trash is clicked, and fits on a 375px mobile viewport without horizontal overflow.
+      await page.click('.list [data-id="Qwen-A"]');
+      await page.waitForSelector('.d-actions button[data-action="delete-model"]');
+      await page.click('.d-actions button[data-action="delete-model"]');
+      assert.equal(await page.textContent('.d-actions .inline-confirm-label'), 'Unload & delete?');
+      await page.setViewportSize({ width: 375, height: 667 });
+      const overflowPx = await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);
+      assert.ok(overflowPx <= 0, `mobile inline-confirm overflowed by ${overflowPx}px`);
+      await page.setViewportSize({ width: 1280, height: 900 });
+
+      // Switching models clears the open inline confirmation; HF cache model has disabled trash button.
+      await page.click('.list [data-id="Deep-C"]');
+      await page.waitForSelector('.d-actions button[data-action="delete-model"]');
+      assert.equal(await page.isDisabled('.d-actions button[data-action="delete-model"]'), true);
+
+      // Failed delete recovers UI controls, keeps model in list, shows error toast, and preserves unsaved edits.
+      await page.click('.list [data-id="GLM-B"]');
+      await page.waitForSelector('.d-actions button[data-action="delete-model"]');
+      await page.waitForSelector(`${row('ctx_size')} input`);
+      await page.fill(`${row('ctx_size')} input`, '16384');
+      await page.waitForSelector('.savebar:not([hidden])');
+      server.state.deleteFails = 'The model is currently busy or loading: delete refused';
+      await page.click('.d-actions button[data-action="delete-model"]');
+      await page.click('.d-actions button[data-action="delete-yes"]');
+      await page.waitForSelector('.d-actions button[data-action="delete-model"]');
+      assert.match(await page.textContent('#toastHost'), /Delete model failed:.*busy or loading/);
+      assert.equal(await page.isVisible('.savebar'), true, 'unsaved edits must remain after failed delete');
+      assert.ok(await page.$('#modelsList .row[data-id="GLM-B"]'), 'model must stay listed after failed delete');
+      server.state.deleteFails = false;
+
+      // Confirming "Yes" on GLM-B posts /v1/models/delete, clears unsaved edits, shows toast, and removes GLM-B from list and chat picker.
+      await page.click('.d-actions button[data-action="delete-model"]');
+      await page.click('.d-actions button[data-action="delete-yes"]');
+      await page.waitForFunction(() => ![...document.querySelectorAll('#modelsList .row')].some((n) => n.dataset.id === 'GLM-B'));
+      const dels = server.calls.filter((r) => r.path === '/v1/models/delete');
+      assert.equal(dels.length, 2);
+      assert.deepEqual(dels[1].body, { model: 'GLM-B' });
+      assert.match(await page.textContent('#toastHost'), /Deleted GLM-B/);
+      assert.equal(await page.evaluate(() => [...document.querySelectorAll('#modelSelect option')].some((o) => o.value === 'GLM-B')), false);
+
+      // External Trash removal reflected on background poll drops model from "On disk" list, detail view, and #modelSelect.
+      await page.click('.list [data-id="Deep-C"]');
+      await page.waitForSelector('.d-head h2');
+      assert.equal(await page.textContent('.d-head h2'), 'Deep-C');
+      server.state.models = server.state.models.filter((m) => m.id !== 'Deep-C');
+      await page.evaluate(() => modelStore.refresh());
+      await page.waitForFunction(() => ![...document.querySelectorAll('#modelsList .row')].some((n) => n.dataset.id === 'Deep-C'));
+      assert.equal(await page.evaluate(() => [...document.querySelectorAll('#modelSelect option')].some((o) => o.value === 'Deep-C')), false);
+      assert.match(await page.textContent('#modelsDetail'), /Model Deep-C was not found/);
     });
     if (failures.length) throw new Error(`${failures.length} admin scenario(s) failed:\n  ${failures.join('\n  ')}`);
     console.log('Web UI admin views (browser): passed');

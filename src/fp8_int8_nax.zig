@@ -15,6 +15,7 @@ const nax_gate = @import("nax_gate.zig");
 const affine_int8_nax = @import("affine_int8_nax.zig");
 const fp8_block = @import("fp8_block.zig");
 const test_support = @import("test_support.zig");
+const expectError = @import("test_expect.zig").expectError;
 const testing = std.testing;
 
 /// Optimal routing bounds tuned via A/B/B/A microbenchmark (`shared.fp8_int8_prefill`):
@@ -3810,7 +3811,7 @@ test "fp8_int8_nax: Cooler metallib engine parity across all 6 fused producers a
         defer driver.deinit();
         try core.beginRecording(.{ .dry = .{ .driver = &driver } }, &rec);
         defer core.endRecording() catch {};
-        try testing.expectError(error.CacheFillDry, affine_int8_nax.swigluSigTable(s, .bfloat16, al));
+        try expectError(error.CacheFillDry, affine_int8_nax.swigluSigTable(s, .bfloat16, al));
     }
     try testing.expect(!affine_int8_nax.swigluSigTableCached(1, .bfloat16));
 

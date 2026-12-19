@@ -21,6 +21,7 @@ pub const spec_rounds = @import("mistral5_drafter.zig");
 pub const sched = @import("mistral5_sched.zig");
 pub const prefix = @import("mistral5_prefix.zig");
 pub const bill = @import("mistral5_bill.zig");
+pub const kv_offload = bill.kv_offload;
 pub const load = @import("mistral5_load.zig");
 pub const kld = @import("mistral5_calib_capture.zig");
 pub const cooler: ac.Cooler = .{ .opt_out = null };
@@ -60,11 +61,11 @@ pub fn serveDefaults(comptime D: type) D {
     return .{ .ram_budget = true };
 }
 
-/// Mistral 5 MTP head (with its own 1 MoE layer) stays resident beside streamed trunk experts on both dense and ragged packs.
+/// Mistral 5 MTP head (with its own 1 MoE layer) stays resident beside streamed trunk experts on MXFP4 and PAIR1 packs.
 pub const streamed_mtp_head = struct {
     pub const phrase = "a Mistral 5 pack that ships MTP";
     pub fn supported(layout: @import("../expert_quant.zig").Layout) bool {
-        return layout == .mxfp4_w12 or layout == .mxfp4_w12_ragged;
+        return layout == .mxfp4_w12 or layout == .mxfp4_w12_ragged or layout == .pair1_w12;
     }
 };
 
@@ -80,8 +81,8 @@ pub const cache_bias_scale: @import("../model_settings.zig").CacheBiasScale = .{
 };
 
 pub fn expertStream(config: *const Config) ac.ExpertStreamTraits {
-    if (config.mistral5) |*c| if (bill.isPair1(c)) return .{ .resident_only = true };
-    return .{ .cache_bias = true };
+    if (config.mistral5) |*c| if (c.hybridProbe()) return .{ .resident_only = true };
+    return .{ .cache_bias = true, .cache_bias_auto = true };
 }
 
 pub const memory_bill = struct {
@@ -115,9 +116,15 @@ pub fn drafterOn(config: *const Config) bool {
 }
 
 pub fn cacheLayoutNamespace(config: *const Config) ?[]const u8 {
-    if (!drafterOn(config)) return "mistral5-gdp-dsa-v1";
-    if (config.mistral5) |c| if (c.mtp) |h| if (h.dsa.fp8_kv_cache) return "mistral5-gdp-dsa-mtp-fp8-v1";
-    return "mistral5-gdp-dsa-mtp-v1";
+    // v2 isolates post-bias-upgrade caches from legacy v1 entries that mixed exact and biased runs.
+    if (config.kv_offload_active) {
+        if (!drafterOn(config)) return "mistral5-gdp-dsa-v2-kvoff1";
+        if (config.mistral5) |c| if (c.mtp) |h| if (h.dsa.fp8_kv_cache) return "mistral5-gdp-dsa-mtp-fp8-v2-kvoff1";
+        return "mistral5-gdp-dsa-mtp-v2-kvoff1";
+    }
+    if (!drafterOn(config)) return "mistral5-gdp-dsa-v2";
+    if (config.mistral5) |c| if (c.mtp) |h| if (h.dsa.fp8_kv_cache) return "mistral5-gdp-dsa-mtp-fp8-v2";
+    return "mistral5-gdp-dsa-mtp-v2";
 }
 
 pub fn parseConfig(config: *Config, _: std.json.ObjectMap, obj: std.json.ObjectMap) !void {
@@ -143,6 +150,10 @@ pub fn parseConfig(config: *Config, _: std.json.ObjectMap, obj: std.json.ObjectM
             return error.Mistral5UnsupportedMtp;
     }
     config.mistral5 = c;
+    if (bill.isPair1(&c) and !c.hybridProbe()) {
+        config.expert_layout = .pair1_w12;
+        config.expert_tile_order = .pair_major;
+    }
     config.mistral5.?.applyRuntimeFlags(true);
     config.model_type = model_types[0];
     config.serve_defaults = serveDefaults(@TypeOf(config.serve_defaults));
@@ -183,10 +194,29 @@ pub fn init(_: std.Io, a: std.mem.Allocator, config: Config, weights: *trunk.Wei
     var shell = try host.initHost(a, config, s);
     errdefer host.deinitHost(&shell);
     const m = try runtime.Model.init(a, &config, weights, s);
-    if (m.stream) |engine| engine.cache_bias = config.effectiveExpertCacheBias();
+    errdefer m.deinit();
+    if (m.stream) |engine| {
+        const st = expertStream(&config);
+        if (!engine.configureCacheBias(
+            config.effectiveExpertCacheBias(),
+            if (st.cache_bias) config.expertCacheBiasSetting().presetName() else null,
+            st.cache_bias_auto and config.expertCacheBiasAuto(),
+        )) return error.OutOfMemory;
+    }
     shell.arch_state.mistral5 = .{ .model = m, .weights = &m.storage };
     host.finishCoolerBoot(&config);
     return shell;
+}
+
+pub fn applyCacheBias(xfm: Model, bias: f32, label: ?[]const u8, auto: bool, has_disk_prefix: bool) bool {
+    const m = runtime.of(xfm) catch return false;
+    const engine = m.stream orelse return true;
+    if (has_disk_prefix) {
+        const old_key = xfm.config.expertCacheBiasLayoutKey();
+        const new_key: f32 = if (!(bias > 0)) 0 else if (auto) -bias else bias;
+        if (@as(u32, @bitCast(old_key)) != @as(u32, @bitCast(new_key))) return false;
+    }
+    return engine.configureCacheBias(bias, label, auto);
 }
 
 pub fn deinit(xfm: Model) void {
@@ -195,11 +225,25 @@ pub fn deinit(xfm: Model) void {
 }
 
 pub fn resetCache(xfm: Model) !void {
-    (try runtime.of(xfm)).own.reset();
+    const m = try runtime.of(xfm);
+    m.own.reset();
+    m.own.detachOffload();
     try host.resetHost(xfm);
 }
 
-pub const warmup = host.warmupHost;
+pub fn reconfigSeats(xfm: Model, n: u32) bool {
+    const m = runtime.of(xfm) catch return false;
+    if (m.kv_offload) |rt| return rt.canAccommodateConcurrency(n);
+    return true;
+}
+
+pub fn warmup(xfm: Model) !void {
+    try host.warmupHost(xfm);
+    const m = try runtime.of(xfm);
+    const scope = api.enter(m.s);
+    defer scope.end();
+    try @import("mistral5_mlp.zig").warmRows(@import("metallib.zig").head_rows);
+}
 pub const forward = runtime.forwardTrunk;
 pub fn lmHeadForDraft(xfm: Model, x: api.Arr) !api.Arr {
     return (try runtime.of(xfm)).lmHead(x);
@@ -208,8 +252,102 @@ pub fn ownsModuleDecodeState(_: Model) bool {
     return false;
 }
 
+pub fn coolerPipelineScope(config: *const Config) [16]u8 {
+    const manifest = @import("../pipeline_manifest.zig");
+    const cooler_pipelines = @import("../arch/cooler_pipelines.zig");
+    const c = config.mistral5 orelse return @splat('0');
+    const mtp_on = drafterOn(config);
+    var d: manifest.Digest = .{};
+    d.add("model type", config.model_type);
+    for ([_]struct { []const u8, u64 }{
+        .{ "blocks", c.n_blocks },
+        .{ "sublayers", c.n_sublayers },
+        .{ "dim", c.dim },
+        .{ "vocab", c.vocab_size },
+        .{ "head dim", c.head_dim },
+        .{ "hidden dim", c.hidden_dim },
+        .{ "heads", c.n_heads },
+        .{ "kv heads", c.n_kv_heads },
+        .{ "clamp scale", @as(u32, @bitCast(c.clamp_scale)) },
+        .{ "unemb fp32", @intFromBool(c.unemb_fp32) },
+        .{ "fp8 trunk", @intFromBool(c.fp8_trunk) },
+        .{ "quant attn", @intFromBool(c.quantize_attn_projections) },
+        .{ "quant idx q", @intFromBool(c.quantize_indexer_q_projection) },
+        .{ "wide streams", c.wide_res.num_streams },
+        .{ "gdp qk heads", c.gdp.n_qk_heads },
+        .{ "gdp v heads", c.gdp.n_v_heads },
+        .{ "gdp qk dim", c.gdp.qk_head_dim },
+        .{ "gdp v dim", c.gdp.v_head_dim },
+        .{ "gdp conv", c.gdp.conv_kernel_size },
+        .{ "gdp hh", c.gdp.num_householder },
+        .{ "gdp lb on", @intFromBool(c.gdp.lower_bound != null) },
+        .{ "gdp lb", if (c.gdp.lower_bound) |lb| @as(u32, @bitCast(lb)) else 0 },
+        .{ "dsa topk", c.dsa.topk },
+        .{ "dsa heads", c.dsa.n_heads },
+        .{ "dsa head dim", c.dsa.head_dim },
+        .{ "dsa fp8 idx", @intFromBool(c.dsa.fp8_indexer) },
+        .{ "dsa fp8 kv", @intFromBool(c.dsa.fp8_kv_cache) },
+        .{ "experts", c.moe.num_experts },
+        .{ "top k", c.moe.top_k },
+        .{ "moe inter", c.moe.expert_hidden_dim },
+        .{ "shared experts", c.moe.num_shared_experts },
+        .{ "latent dim", c.moe.latent_dim },
+        .{ "latent norm", @intFromBool(c.moe.latent_rms_norm) },
+        .{ "shortcut moe", @intFromBool(c.moe.shortcut_moe) },
+        .{ "router bias", @intFromBool(c.moe.use_load_balancing_bias) },
+        .{ "bias on score", @intFromBool(c.moe.bias_on_score) },
+        .{ "moe mxfp4", @intFromBool(c.moe.mxfp4) },
+        .{ "pack", @intFromBool(c.pack != null) },
+        .{ "pack exp", if (c.pack) |pk| @backingInt(pk.expert_format) else 0 },
+        .{ "pack hybrid", if (c.pack) |pk| @intFromBool(pk.hybrid_probe) else 0 },
+        .{ "pack trunk", if (c.pack) |pk| @backingInt(pk.trunk_codec) else 0 },
+        .{ "pack out", if (c.pack) |pk| @backingInt(pk.output_codec) else 0 },
+        .{ "pack vision", if (c.pack) |pk| @backingInt(pk.vision_codec) else 0 },
+        .{ "pack embed", if (c.pack) |pk| @backingInt(pk.embedding_codec) else 0 },
+        .{ "mtp", @intFromBool(mtp_on) },
+        .{ "mtp layers", if (mtp_on) c.mtp.?.n_layers else 0 },
+        .{ "mtp depth", if (mtp_on) c.mtp.?.depth else 0 },
+        .{ "mtp moe", if (mtp_on) @intFromBool(c.mtp.?.is_moe) else 0 },
+        .{ "mtp shortcut", if (mtp_on) @intFromBool(c.mtp.?.shortcut_moe) else 0 },
+        .{ "mtp dsa topk", if (mtp_on) c.mtp.?.dsa.topk else 0 },
+        .{ "mtp dsa heads", if (mtp_on) c.mtp.?.dsa.n_heads else 0 },
+        .{ "mtp dsa dim", if (mtp_on) c.mtp.?.dsa.head_dim else 0 },
+        .{ "mtp dsa fp8 idx", if (mtp_on) @intFromBool(c.mtp.?.dsa.fp8_indexer) else 0 },
+        .{ "mtp dsa fp8 kv", if (mtp_on) @intFromBool(c.mtp.?.dsa.fp8_kv_cache) else 0 },
+        .{ "keeps tower", @intFromBool(config.keeps_tower) },
+        .{ "vision", @intFromBool(c.vision != null) },
+        .{ "vision hidden", if (c.vision) |v| v.hidden_size else 0 },
+        .{ "vision inter", if (c.vision) |v| v.intermediate_size else 0 },
+        .{ "vision layers", if (c.vision) |v| v.num_hidden_layers else 0 },
+        .{ "vision heads", if (c.vision) |v| v.num_attention_heads else 0 },
+        .{ "vision patch", if (c.vision) |v| v.patch_size else 0 },
+        .{ "vision merge", if (c.vision) |v| v.spatial_merge_size else 0 },
+        .{ "vision pre norm", if (c.vision) |v| @intFromBool(v.add_pre_mm_projector_layer_norm) else 0 },
+        .{ "vision bias", if (c.vision) |v| @intFromBool(v.adapter_bias) else 0 },
+        .{ "vision gelu tanh", if (c.vision) |v| @intFromBool(v.projector_gelu_tanh_approximate) else 0 },
+        .{ "expert layout", @backingInt(config.expert_layout) },
+        .{ "tile order", @backingInt(config.expert_tile_order) },
+        .{ "streamed", @intFromBool(config.expert_streaming) },
+        .{ "expert resident", @intFromBool(config.expert_resident) },
+        .{ "kv offload", @intFromBool(config.kv_offload_active) },
+        .{ "start width", config.prefillStartWidth() },
+    }) |f| d.addInt(f[0], f[1]);
+    for (c.layerSlice()) |l| {
+        const tag: u64 = @as(u64, @backingInt(l.mixer)) |
+            (@as(u64, @backingInt(l.ffn)) << 4) |
+            (@as(u64, @intFromBool(l.use_sparse)) << 8) |
+            (@as(u64, @intFromBool(l.has_indexer)) << 9);
+        d.addInt("block", tag);
+    }
+    if (std.c.getenv("SUSHI_M5_GREEDY_HEAD")) |v| d.add("SUSHI_M5_GREEDY_HEAD", std.mem.span(v));
+    cooler_pipelines.addQuantConfigDigest(&d, config);
+    cooler_pipelines.addRecipeEnv(&d);
+    return d.hex();
+}
+
 pub const kernel_traits: traits.KernelTraits = .{};
 pub const billing_traits = traits.make(traits.BillingTraits, .{
+    .cooler_pipeline_scope = coolerPipelineScope,
     .load_ships_head = shipsHead,
     .load_warmup = bill.loadWarmup,
     .request_bill = bill.requestBill,
@@ -227,6 +365,8 @@ pub const runtime_traits = traits.make(traits.RuntimeTraits, .{
     .owns_module_decode_state = ownsModuleDecodeState,
     .load_weights = load.weights,
     .load_resident_bytes = load.residentLoadBytes,
+    .reconfig_seats = reconfigSeats,
+    .apply_cache_bias = applyCacheBias,
 });
 pub const PrefixTypes = traits.PrefixTraits(prefix.State, void, void);
 pub const prefix_traits = traits.make(PrefixTypes, .{
@@ -238,12 +378,11 @@ pub const prefix_traits = traits.make(PrefixTypes, .{
     .capture_checkpoint = prefix.captureCheckpoint,
     .reset = prefix.reset,
     .state_digest = prefix.stateDigest,
+    .plan_disk_restore = prefix.planDiskRestore,
     .restore_disk = prefix.restoreDisk,
     .restore_entry = prefix.restoreEntry,
-    .request_checkpoint_stride = prefix.requestCheckpointStride,
-    .request_capture_stride = prefix.requestCaptureStride,
     .request_capture_backoff = prefix.requestCaptureBackoff,
-    .request_chunk_end = prefix.requestChunkEnd,
+    .disk_layout_key = prefix.diskLayoutKey,
 });
 pub const SpecTypes = traits.SpecTraits(drafter.Head, void);
 pub const spec_traits = traits.make(SpecTypes, .{
@@ -288,7 +427,7 @@ test "mistral5 fixture retains the Nano layout and separates MTP cache keys" {
     config.stream_mtp_head = false;
     const plain = cacheLayoutNamespace(&config).?;
     config.stream_mtp_head = true;
-    try std.testing.expectEqualStrings("mistral5-gdp-dsa-mtp-fp8-v1", cacheLayoutNamespace(&config).?);
+    try std.testing.expectEqualStrings("mistral5-gdp-dsa-mtp-fp8-v2", cacheLayoutNamespace(&config).?);
     try std.testing.expect(!std.mem.eql(u8, plain, cacheLayoutNamespace(&config).?));
 }
 
@@ -360,4 +499,38 @@ test "mistral5 params.json stub meta and consolidated index MTP advertisement" {
 
 test "mistral5 resident calibration capture" {
     try kld.testCaptureOptions();
+}
+
+test "mistral5 coolerPipelineScope distinguishes geometry, codecs, MTP, streaming, and vision" {
+    const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, chat.fixtures.config, .{});
+    defer parsed.deinit();
+    var base: Config = .{};
+    try parseConfig(&base, parsed.value.object, parsed.value.object);
+    base.stream_mtp_head = true;
+    const s_base = coolerPipelineScope(&base);
+    try std.testing.expectEqualSlices(u8, &s_base, &coolerPipelineScope(&base));
+
+    var no_mtp = base;
+    no_mtp.stream_mtp_head = false;
+    try std.testing.expect(!std.mem.eql(u8, &s_base, &coolerPipelineScope(&no_mtp)));
+
+    var bf16_trunk = base;
+    bf16_trunk.mistral5.?.fp8_trunk = false;
+    try std.testing.expect(!std.mem.eql(u8, &s_base, &coolerPipelineScope(&bf16_trunk)));
+
+    var pair1 = base;
+    pair1.mistral5.?.pack = .{ .expert_format = .pair1 };
+    try std.testing.expect(!std.mem.eql(u8, &s_base, &coolerPipelineScope(&pair1)));
+
+    var streamed = base;
+    streamed.expert_streaming = true;
+    try std.testing.expect(!std.mem.eql(u8, &s_base, &coolerPipelineScope(&streamed)));
+
+    var tower = base;
+    tower.keeps_tower = true;
+    try std.testing.expect(!std.mem.eql(u8, &s_base, &coolerPipelineScope(&tower)));
+
+    var mtp_bf16_kv = base;
+    mtp_bf16_kv.mistral5.?.mtp.?.dsa.fp8_kv_cache = false;
+    try std.testing.expect(!std.mem.eql(u8, &s_base, &coolerPipelineScope(&mtp_bf16_kv)));
 }

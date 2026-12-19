@@ -3,6 +3,7 @@ const std = @import("std");
 const mlx = @import("../mlx.zig");
 const mlx_pages = @import("../mlx_pages.zig");
 const attention = @import("glm5_attention.zig");
+const expectError = @import("../test_expect.zig").expectError;
 const Ops = @import("glm5_model.zig").Ops;
 const Arr = mlx.mlx_array;
 
@@ -141,7 +142,7 @@ pub fn reserve(request: anytype, total_tokens: usize, available_peak_bytes: usiz
 
 test "GLM reserve ledger admits the 128K verifier" {
     const scratch = @import("glm5_dflash_memory.zig");
-    try std.testing.expectError(error.GlmTreeScratchLimit, scratch.plan(131072, 131072, 32768, 512, 128, 64, scratch.overlay_rows + 1, 2));
+    try expectError(error.GlmTreeScratchLimit, scratch.plan(131072, 131072, 32768, 512, 128, 64, scratch.overlay_rows + 1, 2));
     const p = try plan(131072, 131072, 32768, &.{1024}, 128, 2, 131072 + 256 + 3);
     try std.testing.expectEqual(@as(usize, 131584), p.latent_capacity);
     try std.testing.expectEqual(@as(usize, 33024), p.pool_capacity);
@@ -151,11 +152,11 @@ test "GLM reserve ledger admits the 128K verifier" {
     const admitted = try scratch.plan(131328, p.latent_capacity, p.pool_capacity, 512, 128, 64, 3, 2);
     try std.testing.expectEqual(@as(usize, 3), admitted.branches);
     try std.testing.expect(admitted.live_bytes <= scratch.limit_bytes);
-    try std.testing.expectError(error.InvalidGlmReserveShape, plan(4, 3, 1, &.{1024}, 128, 2, 16));
-    try std.testing.expectError(error.InvalidGlmReserveShape, plan(4, 4, 1, &.{1024}, 128, 1, 16));
-    try std.testing.expectError(error.InvalidGlmReserveShape, plan(4, 4, 1, &.{1024}, 128, 2, 3));
-    try std.testing.expectError(error.GlmReserveOverflow, plan(4, 4, 1, &.{std.math.maxInt(u64)}, 128, 2, 16));
-    try std.testing.expectError(error.GlmReserveOverflow, capacity(std.math.maxInt(usize), &.{1024}));
+    try expectError(error.InvalidGlmReserveShape, plan(4, 3, 1, &.{1024}, 128, 2, 16));
+    try expectError(error.InvalidGlmReserveShape, plan(4, 4, 1, &.{1024}, 128, 1, 16));
+    try expectError(error.InvalidGlmReserveShape, plan(4, 4, 1, &.{1024}, 128, 2, 3));
+    try expectError(error.GlmReserveOverflow, plan(4, 4, 1, &.{std.math.maxInt(u64)}, 128, 2, 16));
+    try expectError(error.GlmReserveOverflow, capacity(std.math.maxInt(usize), &.{1024}));
 }
 
 fn equal(a: Arr, b: Arr, _: mlx.mlx_stream) !void {
@@ -213,11 +214,11 @@ test "GLM reserve preserves cache bits and subsequent append and attention on BF
         const bill = try statesPeak(2, p);
         const old = layers[0].attention.latent.array.ctx;
         const tail = layers[0].attention.tail_keys.ctx;
-        try std.testing.expectError(error.GlmReserveMemoryLimit, reserve(&request, total, bill - 1, stream));
+        try expectError(error.GlmReserveMemoryLimit, reserve(&request, total, bill - 1, stream));
         try std.testing.expect(layers[0].attention.latent.array.ctx == old);
         const valid = layers[1].attention.pooled;
         layers[1].attention.pooled = mlx_pages.InPlace.adopt(try ops.result(try ops.zeros(&.{ @intCast(mlx.getShape(valid.array)[0]), 4 }, .int32)), .paged);
-        try std.testing.expectError(error.InvalidGlmReserveShape, reserve(&request, total, bill, stream));
+        try expectError(error.InvalidGlmReserveShape, reserve(&request, total, bill, stream));
         _ = mlx.mlx_array_free(layers[1].attention.pooled.array);
         layers[1].attention.pooled = valid;
         try std.testing.expect(layers[0].attention.latent.array.ctx == old);
@@ -279,7 +280,7 @@ fn reserveQuantizedCase(bits: u8) !void {
     try std.testing.expectEqual(@as(usize, 2048), p.latent_capacity);
     try std.testing.expectEqual(1024 * row + 256 * 4 * 2, p.growth_bytes);
     try std.testing.expectEqual((2048 + 1024) * row, p.peak_bytes);
-    try std.testing.expectError(error.GlmReserveMemoryLimit, reserve(&request, total, p.peak_bytes - 1, stream));
+    try expectError(error.GlmReserveMemoryLimit, reserve(&request, total, p.peak_bytes - 1, stream));
     try std.testing.expectEqual(p.peak_bytes, try reserve(&request, total, p.peak_bytes, stream));
     const view = layers[0].attention.latentView();
     try std.testing.expect(view.rowMajor() and view.rows() == 2048);

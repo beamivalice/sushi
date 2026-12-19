@@ -6,6 +6,7 @@
 
 const std = @import("std");
 const metal = @import("metal.zig");
+const expectError = @import("test_expect.zig").expectError;
 
 pub const version: u32 = 3;
 const magic = "SUSHIPLM";
@@ -977,7 +978,7 @@ test "pipeline manifest: a marker recipe and a manifest of the format before int
     var sum: [digest_len]u8 = undefined;
     Sha256.hash(old[0 .. old.len - digest_len], &sum, .{});
     @memcpy(old[old.len - digest_len ..], &sum);
-    try testing.expectError(error.ManifestVersion, decode(testing.allocator, old));
+    try expectError(error.ManifestVersion, decode(testing.allocator, old));
     var now: Digest = .{};
     now.addInt("manifest version", version);
     var before: Digest = .{};
@@ -1001,11 +1002,11 @@ test "pipeline manifest: a file cut short, changed in one byte or not a manifest
     const copy = try testing.allocator.dupe(u8, bytes);
     defer testing.allocator.free(copy);
     copy[copy.len / 2] ^= 1;
-    try testing.expectError(error.ManifestChecksum, decode(testing.allocator, copy));
+    try expectError(error.ManifestChecksum, decode(testing.allocator, copy));
     copy[copy.len / 2] ^= 1;
     copy[0] = 'X';
-    try testing.expectError(error.ManifestMagic, decode(testing.allocator, copy));
-    try testing.expectError(error.ManifestTruncated, decode(testing.allocator, "SUSHIPLM"));
+    try expectError(error.ManifestMagic, decode(testing.allocator, copy));
+    try expectError(error.ManifestTruncated, decode(testing.allocator, "SUSHIPLM"));
 }
 
 test "pipeline manifest: a count that outruns the file is corrupt even when its checksum is right" {
@@ -1018,7 +1019,7 @@ test "pipeline manifest: a count that outruns the file is corrupt even when its 
     var sum: [digest_len]u8 = undefined;
     Sha256.hash(out.items, &sum, .{});
     try out.appendSlice(testing.allocator, &sum);
-    try testing.expectError(error.ManifestCorrupt, decode(testing.allocator, out.items));
+    try expectError(error.ManifestCorrupt, decode(testing.allocator, out.items));
 }
 
 test "pipeline manifest: a key digest differs in any part, and in where a part ends" {
@@ -1217,8 +1218,8 @@ test "pipeline manifest: prune removes stale manifest-less directories of the sc
     try testing.expect(saw_legacy);
 
     // Stale orphans are gone; valid other build, active manifest-less dirs, and foreign stale dir remain.
-    try testing.expectError(error.FileNotFound, tmp.dir.openDir(io, d_stale_empty, .{}));
-    try testing.expectError(error.FileNotFound, tmp.dir.openDir(io, d_stale_legacy, .{}));
+    try expectError(error.FileNotFound, tmp.dir.openDir(io, d_stale_empty, .{}));
+    try expectError(error.FileNotFound, tmp.dir.openDir(io, d_stale_legacy, .{}));
     for ([_][]const u8{ d_active_fresh, d_active_by_file, d_foreign_stale }) |kept_dir| {
         var d = try tmp.dir.openDir(io, kept_dir, .{});
         d.close(io);
@@ -1308,7 +1309,7 @@ test "pipeline manifest: prune handles nested subdirs, broken symlinks, clock sk
 
     try testing.expectEqual(@as(usize, 3), removed.items.len);
     for ([_][]const u8{ d_stale_nested, d_stale_link, d_exact }) |gone| {
-        try testing.expectError(error.FileNotFound, tmp.dir.openDir(io, gone, .{}));
+        try expectError(error.FileNotFound, tmp.dir.openDir(io, gone, .{}));
     }
     for ([_][]const u8{ d_active_nested, d_future, d_under }) |kept_dir| {
         var d = try tmp.dir.openDir(io, kept_dir, .{});
@@ -1676,30 +1677,30 @@ test "pipeline manifest: plan envelope round-trips bit-exact and rejects corrupt
     // Wrong key & wrong arch refused cleanly.
     var bad_key = key;
     bad_key[0] ^= 1;
-    try testing.expectError(error.EnvelopeKey, decodePlanEnvelope(a, bytes, "test_arch", bad_key));
-    try testing.expectError(error.EnvelopeArch, decodePlanEnvelope(a, bytes, "other_arch", key));
+    try expectError(error.EnvelopeKey, decodePlanEnvelope(a, bytes, "test_arch", bad_key));
+    try expectError(error.EnvelopeArch, decodePlanEnvelope(a, bytes, "other_arch", key));
 
     // Bit flip -> checksum failure; bad magic -> EnvelopeMagic; bad version -> EnvelopeVersion.
     const copy = try a.dupe(u8, bytes);
     defer a.free(copy);
     copy[copy.len / 2] ^= 0x80;
-    try testing.expectError(error.EnvelopeChecksum, decodePlanEnvelope(a, copy, "test_arch", key));
+    try expectError(error.EnvelopeChecksum, decodePlanEnvelope(a, copy, "test_arch", key));
     copy[copy.len / 2] ^= 0x80;
     copy[0] = 'X';
-    try testing.expectError(error.EnvelopeMagic, decodePlanEnvelope(a, copy, "test_arch", key));
+    try expectError(error.EnvelopeMagic, decodePlanEnvelope(a, copy, "test_arch", key));
     copy[0] = envelope_magic[0];
     std.mem.writeInt(u32, copy[envelope_magic.len..][0..4], envelope_version + 1, .little);
     var sum: [digest_len]u8 = undefined;
     Sha256.hash(copy[0 .. copy.len - digest_len], &sum, .{});
     @memcpy(copy[copy.len - digest_len ..], &sum);
-    try testing.expectError(error.EnvelopeVersion, decodePlanEnvelope(a, copy, "test_arch", key));
+    try expectError(error.EnvelopeVersion, decodePlanEnvelope(a, copy, "test_arch", key));
 
     // Sidecar write + read + truncation on disk.
     const io = testing.io;
     var tmp = testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
     const mk = testKey("aaaaaaaaaaaaaaaa", "1111111111111111");
-    try testing.expectError(error.EnvelopeMissing, readPlanEnvelope(a, io, tmp.dir, mk, "test_arch", key));
+    try expectError(error.EnvelopeMissing, readPlanEnvelope(a, io, tmp.dir, mk, "test_arch", key));
     try writePlanEnvelope(a, io, tmp.dir, mk, env);
     var disk = try readPlanEnvelope(a, io, tmp.dir, mk, "test_arch", key);
     defer disk.deinit(a);
@@ -1719,10 +1720,10 @@ test "pipeline manifest: plan envelope round-trips bit-exact and rejects corrupt
     // Encoder rejects empty or oversized arch names.
     var bad_env = env;
     bad_env.arch = "";
-    try testing.expectError(error.EnvelopeCorrupt, encodePlanEnvelope(a, bad_env));
+    try expectError(error.EnvelopeCorrupt, encodePlanEnvelope(a, bad_env));
     const long_arch: [max_envelope_arch_bytes + 1]u8 = @splat('a');
     bad_env.arch = &long_arch;
-    try testing.expectError(error.EnvelopeCorrupt, encodePlanEnvelope(a, bad_env));
+    try expectError(error.EnvelopeCorrupt, encodePlanEnvelope(a, bad_env));
 
     // Crafted valid-checksum payloads with unbounded wide_count, extra_len, or trailing bytes are rejected cleanly.
     const finalize = struct {
@@ -1745,7 +1746,7 @@ test "pipeline manifest: plan envelope round-trips bit-exact and rejects corrupt
         try putU32(&raw, a, 1 << 30);
         try putU32(&raw, a, 0);
         try finalize(&raw, a);
-        try testing.expectError(error.EnvelopeCorrupt, decodePlanEnvelope(a, raw.items, "test_arch", key));
+        try expectError(error.EnvelopeCorrupt, decodePlanEnvelope(a, raw.items, "test_arch", key));
     }
     // 2. Trailing byte after extra with valid checksum -> EnvelopeCorrupt.
     {
@@ -1754,7 +1755,7 @@ test "pipeline manifest: plan envelope round-trips bit-exact and rejects corrupt
         try raw.appendSlice(a, bytes[0 .. bytes.len - digest_len]);
         try raw.append(a, 0x00);
         try finalize(&raw, a);
-        try testing.expectError(error.EnvelopeCorrupt, decodePlanEnvelope(a, raw.items, "test_arch", key));
+        try expectError(error.EnvelopeCorrupt, decodePlanEnvelope(a, raw.items, "test_arch", key));
     }
     // 3. Oversized extra (> max_envelope_extra_bytes) with valid checksum -> EnvelopeCorrupt.
     {
@@ -1769,7 +1770,7 @@ test "pipeline manifest: plan envelope round-trips bit-exact and rejects corrupt
         try putU32(&raw, a, max_envelope_extra_bytes + 1);
         try raw.appendNTimes(a, 0, max_envelope_extra_bytes + 1);
         try finalize(&raw, a);
-        try testing.expectError(error.EnvelopeCorrupt, decodePlanEnvelope(a, raw.items, "test_arch", key));
+        try expectError(error.EnvelopeCorrupt, decodePlanEnvelope(a, raw.items, "test_arch", key));
     }
 }
 
@@ -1888,9 +1889,9 @@ test "plan identity ignores pipeline builds but binds scope, engine, hardware an
     inline for (.{ "generation", "ram_bytes", "gpu_cores", "os" }) |field| {
         var unknown = profile;
         @field(unknown, field) = std.mem.zeroes(@TypeOf(@field(unknown, field)));
-        try testing.expectError(error.PlanDeviceUnknown, planIdentity(a, "engine", "g17s", unknown, pack));
+        try expectError(error.PlanDeviceUnknown, planIdentity(a, "engine", "g17s", unknown, pack));
     }
-    try testing.expectError(error.PlanDeviceUnknown, planIdentity(a, "engine", "", profile, pack));
+    try expectError(error.PlanDeviceUnknown, planIdentity(a, "engine", "", profile, pack));
     const key = try planIdentity(a, "engine", "g17s", profile, pack);
     try testing.expectEqual(key, try planIdentity(b, "engine", "g17s", profile, pack));
     b.scope = @splat('b');

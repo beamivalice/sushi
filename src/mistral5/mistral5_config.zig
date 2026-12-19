@@ -1,5 +1,6 @@
 //! Mistral 5 consolidated text and vision parameters. Sublayer numbers are checkpoint indices.
 const std = @import("std");
+const expectError = @import("../test_expect.zig").expectError;
 const Allocator = std.mem.Allocator;
 
 pub const max_blocks: usize = 128;
@@ -129,6 +130,7 @@ pub const OutputCodec = enum { fast8, bf16, fast6_g1 };
 pub const ExpertFormat = enum { mxfp4, pair1 };
 pub const PackConfig = struct {
     expert_format: ExpertFormat = .mxfp4,
+    hybrid_probe: bool = false,
     trunk_codec: DenseCodec = .fast6_g1,
     output_codec: OutputCodec = .fast8,
     vision_codec: OutputCodec = .bf16,
@@ -144,6 +146,7 @@ const Params = struct {
         vision_codec: OutputCodec = .bf16,
         embedding_codec: OutputCodec = .fast8,
         expert_format: ExpertFormat = .mxfp4,
+        hybrid_probe: bool = false,
         codebook: []const u8 = "pair1",
         codebook_table: []const u8 = "pair1-w16-v1",
         window: u32 = 16,
@@ -288,6 +291,10 @@ pub const Config = struct {
         if (self.mtp) |*head| head.dsa.fp8_kv_cache = true;
     }
 
+    pub fn hybridProbe(self: *const Config) bool {
+        return self.pack != null and self.pack.?.hybrid_probe;
+    }
+
     pub fn layerSlice(self: *const Config) []const LayerSpec {
         return self.layers_buf[0..self.n_blocks];
     }
@@ -312,14 +319,14 @@ pub const Config = struct {
         const p = parsed.value;
         const pack: ?PackConfig = if (p.sushi_mistral5_pack) |meta| blk: {
             const stq = meta.expert_format == .pair1;
-            if (meta.vision_codec == .fast6_g1 or meta.pack_version != 1 or
+            if ((meta.hybrid_probe and !stq) or meta.vision_codec == .fast6_g1 or meta.pack_version != 1 or
                 !std.mem.eql(u8, meta.format, if (stq) "mistral5_stq_v1" else "mistral5_lossless_v1"))
                 return error.InvalidMistral5Pack;
             if (stq and (p.squared_relu_tanh_clamp_scale != 16 or p.moe.num_experts_per_tok > 16 or
                 meta.window != 16 or !std.mem.eql(u8, meta.codebook, "pair1") or
                 !std.mem.eql(u8, meta.codebook_table, "pair1-w16-v1") or !std.mem.eql(u8, meta.tile_order, "pair_major")))
                 return error.InvalidMistral5Pack;
-            break :blk .{ .expert_format = meta.expert_format, .trunk_codec = meta.trunk_codec, .output_codec = meta.output_codec, .vision_codec = meta.vision_codec, .embedding_codec = meta.embedding_codec };
+            break :blk .{ .expert_format = meta.expert_format, .hybrid_probe = meta.hybrid_probe, .trunk_codec = meta.trunk_codec, .output_codec = meta.output_codec, .vision_codec = meta.vision_codec, .embedding_codec = meta.embedding_codec };
         } else null;
         const gp = p.gdp;
         const w = p.residual.wide_residual;
@@ -595,7 +602,7 @@ test "mistral5 Flash-422B params parse cleanly by value" {
 
 test "mistral5 hybrid grammar accepts adjacent and final mixers only" {
     for ([_][]const u8{ "", "-M", "E", "M--", "*EE", "M?", "M E" }) |bad|
-        try testing.expectError(error.InvalidHybridPattern, parseHybridPattern(testing.allocator, bad));
+        try expectError(error.InvalidHybridPattern, parseHybridPattern(testing.allocator, bad));
     var layout = try parseHybridPattern(testing.allocator, "M**EM");
     defer layout.deinit(testing.allocator);
     try testing.expectEqualSlices(u16, &.{ 0, 1, 2, 2, 3 }, layout.sublayer_to_block);
@@ -623,7 +630,7 @@ test "mistral5 consolidated names use sublayers, including the shortcut branch" 
         "x.image_tokens_fake_quantizer",
     }) |name|
         try testing.expect(try mapWeightName(&buf, name, &blocks) == null);
-    try testing.expectError(error.InvalidSublayer, mapWeightName(&buf, "layers.3.w", &blocks));
+    try expectError(error.InvalidSublayer, mapWeightName(&buf, "layers.3.w", &blocks));
 }
 
 test "mistral5 DSA sharing is indexed by sublayer and requires an earlier provider" {
@@ -634,7 +641,7 @@ test "mistral5 DSA sharing is indexed by sublayer and requires an earlier provid
         "off,off,full,shared,off",
         "off,off,full,shared,off,off,off",
         "off,full,off,off,off,off",
-    }) |modes| try testing.expectError(error.InvalidDsaSharing, applySharing(layout, modes));
+    }) |modes| try expectError(error.InvalidDsaSharing, applySharing(layout, modes));
     try applySharing(layout, "off,off,full,shared,off,off");
     try testing.expect(layout.layers[1].has_indexer);
     try testing.expect(layout.layers[2].use_sparse and !layout.layers[2].has_indexer);
@@ -645,16 +652,16 @@ test "mistral5 params reject mismatched counts and invalid geometry" {
     const a = testing.allocator;
     const count = try std.mem.replaceOwned(u8, a, fixture, "\"n_layers\": 72", "\"n_layers\": 40");
     defer a.free(count);
-    try testing.expectError(error.SublayerCountMismatch, Config.parseParamsJson(a, count));
+    try expectError(error.SublayerCountMismatch, Config.parseParamsJson(a, count));
     const gdp = try std.mem.replaceOwned(u8, a, fixture, "\"conv_kernel_size\": 4", "\"conv_kernel_size\": 0");
     defer a.free(gdp);
-    try testing.expectError(error.InvalidGdp, Config.parseParamsJson(a, gdp));
+    try expectError(error.InvalidGdp, Config.parseParamsJson(a, gdp));
     const bad_lb = try std.mem.replaceOwned(u8, a, fixtures.flash_config, "\"lower_bound\": -20.0", "\"lower_bound\": 1.0");
     defer a.free(bad_lb);
-    try testing.expectError(error.InvalidGdp, Config.parseParamsJson(a, bad_lb));
+    try expectError(error.InvalidGdp, Config.parseParamsJson(a, bad_lb));
     const bad_latent = try std.mem.replaceOwned(u8, a, fixture, "\"expert_latent_dim\": 768", "\"expert_latent_dim\": 770");
     defer a.free(bad_latent);
-    try testing.expectError(error.InvalidMoe, Config.parseParamsJson(a, bad_latent));
+    try expectError(error.InvalidMoe, Config.parseParamsJson(a, bad_latent));
 }
 
 test "mistral5 pack defaults and version gate preserve raw Nano quantization" {
@@ -672,7 +679,7 @@ test "mistral5 pack defaults and version gate preserve raw Nano quantization" {
     inline for (.{ "lossless_v1", "version\":1" }, .{ "lossless_v2", "version\":2" }) |from, to| {
         const bad = try std.mem.replaceOwned(u8, a, json, from, to);
         defer a.free(bad);
-        try testing.expectError(error.InvalidMistral5Pack, Config.parseParamsJson(a, bad));
+        try expectError(error.InvalidMistral5Pack, Config.parseParamsJson(a, bad));
     }
 }
 
@@ -745,6 +752,13 @@ test "mistral5 PAIR1 rejects unsupported clamp and router width before loading" 
     inline for (.{ "clamp_scale\": 16.0", "num_experts_per_tok\": 10" }, .{ "clamp_scale\": 8.0", "num_experts_per_tok\": 17" }) |from, to| {
         const bad = try std.mem.replaceOwned(u8, a, json, from, to);
         defer a.free(bad);
-        try testing.expectError(error.InvalidMistral5Pack, Config.parseParamsJson(a, bad));
+        try expectError(error.InvalidMistral5Pack, Config.parseParamsJson(a, bad));
     }
+}
+
+test "M5 hybrid probe marker requires STQ metadata" {
+    const json =
+        \\{"sushi_mistral5_pack":{"format":"mistral5_lossless_v1","pack_version":1,"expert_format":"mxfp4","hybrid_probe":true},
+    ++ fixture[1..];
+    try expectError(error.InvalidMistral5Pack, Config.parseParamsJson(testing.allocator, json));
 }

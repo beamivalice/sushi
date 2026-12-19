@@ -268,7 +268,9 @@ pub fn singleRequestStreamedOneRow(config: *const ModelConfig) bool {
 
 /// The load line of a Cooler load's rows; null for a load on MLX.
 pub fn coolerRowsLine(buf: []u8, config: *const ModelConfig) ?[]const u8 {
-    const rows = coolerRows(config);
+    var rows = coolerRows(config);
+    // A scheduling ceiling can exceed the shared forward's row buffers.
+    rows.rows = @min(rows.rows, trunk.MAX_BATCH_ROWS);
     if (singleRequestStreamedOneRow(config) and rows.rows > 1) {
         return coolerRowsLineOf(buf, cooler_side.onEngine(config), .{
             .rows = 1,
@@ -817,6 +819,7 @@ const internal_exports = [_][]const u8{
     "groupBudget",
     "allocateDraftWidthsWithFloor",
     "groupCostPolicy",
+    "PackedLayout",
 };
 
 fn isInternalExport(comptime name: []const u8) bool {

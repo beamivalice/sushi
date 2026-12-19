@@ -15,6 +15,7 @@ const sushi_exl3 = @import("sushi_exl3");
 const cache_mod = @import("cache.zig");
 const metrics = @import("metrics.zig");
 const store_mod = @import("store.zig");
+const expectError = @import("../test_expect.zig").expectError;
 
 const GroupCache = cache_mod.GroupCache;
 const ExpertStore = store_mod.ExpertStore;
@@ -486,6 +487,9 @@ pub const LayerState = struct {
     /// True once pre-allocated on Cooler so subsequent updates overwrite in place (`hostWritable`) with zero allocs.
     spec_fixed: bool = false,
     spec_dirty: bool = false,
+    /// The bias the live spec penalty map was built with; a changed bias re-dirties the map even when
+    /// occupancy is unchanged (the per-layer profile lands after the scalar maps were built).
+    spec_bias: f32 = -1,
 
     pub const RouteTraceAcc = struct {
         flips: u64 = 0,
@@ -515,6 +519,7 @@ pub const LayerState = struct {
             if (a.ctx != null) _ = mlx.mlx_array_free(a.*);
             a.* = .{ .ctx = null };
         }
+        self.spec_bias = -1;
     }
 
     /// An int32 `[experts]` map of `spec_host` for the GPU (`true`) or of it raw (`false`); null context on empty host.
@@ -536,6 +541,9 @@ pub const LayerState = struct {
     /// `cache_bias` > 0 also builds the map's pick-score penalty (`spec_pen`).
     pub fn refreshSpec(self: *LayerState, allocator: std.mem.Allocator, s: mlx.mlx_stream, cache_bias: f32) !void {
         try self.refreshSpecHost(allocator);
+        if (self.spec_slots.ctx != null and ((self.spec_pen.ctx != null and self.spec_bias != cache_bias) or (!self.spec_fixed and self.spec_pen.ctx == null and cache_bias > 0))) {
+            self.spec_dirty = true;
+        }
         if (self.spec_fixed and self.spec_slots.ctx != null) {
             if (!self.spec_dirty) return;
             // Write into the pre-allocated idle half of the ping-pong so a pass still binding the live half never stalls
@@ -560,9 +568,10 @@ pub const LayerState = struct {
             if (swap_raw) std.mem.swap(mlx.mlx_array, &self.spec_raw, &self.spec_raw_idle);
             if (swap_pen) std.mem.swap(mlx.mlx_array, &self.spec_pen, &self.spec_pen_idle);
             self.spec_dirty = false;
+            self.spec_bias = cache_bias;
             return;
         }
-        if (self.spec_slots.ctx != null) return;
+        if (self.spec_slots.ctx != null and !self.spec_dirty) return;
         const experts = self.spec_host.len;
         errdefer {
             self.freeSpecMaps();
@@ -612,6 +621,7 @@ pub const LayerState = struct {
         self.spec_pen_idle = pen_idle;
         // Freshly allocated `spec_slots`/`spec_raw`/`spec_pen` (and idle halves when fixed) already match `spec_host`.
         self.spec_dirty = false;
+        self.spec_bias = cache_bias;
     }
 
     /// Brings the host map up to the cache; a GPU copy it no longer matches goes, for `refreshSpec` to make again.
@@ -819,7 +829,7 @@ test "expert stream rate-grouped pools stay within the layer's bill and pin a gr
 
     try layer.sizePools(minimum);
     try t.expectEqualSlices(u32, &.{ 1, 1, 1 }, layer.slots[0..3]);
-    try t.expectError(error.ExpertCacheTooSmall, layer.sizePools(minimum - 1));
+    try expectError(error.ExpertCacheTooSmall, layer.sizePools(minimum - 1));
 }
 
 test "expert stream rate-grouped pools and the union hold the kept experts of each group only" {
@@ -919,7 +929,7 @@ test "a failed spec map refresh leaves no GPU map until a rebuild matches the ca
     defer second.deinit(t.allocator);
     markResolvedReady(&layer.cache, &second);
     spec_alloc_fail_for_test = true;
-    try t.expectError(error.ExpertSpecMapAlloc, layer.refreshSpec(t.allocator, s, 0));
+    try expectError(error.ExpertSpecMapAlloc, layer.refreshSpec(t.allocator, s, 0));
     try t.expect(layer.spec_slots.ctx == null);
     try layer.refreshSpec(t.allocator, s, 0);
     const gpu = mlx.mlx_array_data_int32(layer.spec_slots).?;
@@ -1151,8 +1161,39 @@ test "SlabOperand.createShapedWithSlab handles 2^64 - 4096 witness without inter
     // on 16 KiB pages it returns error.Overflow. Neither panics or wraps.
     const res = SlabOperand.createShapedWithSlab(t.allocator, 30720, &.{ 13421773, 22369621 }, .bfloat16, 2, s, &backing);
     if (io_mod.pageSize() == 4096) {
-        try t.expectError(error.InvalidExpertGeometry, res);
+        try expectError(error.InvalidExpertGeometry, res);
     } else {
-        try t.expectError(error.Overflow, res);
+        try expectError(error.Overflow, res);
     }
+}
+
+test "refreshSpec rebuilds non-fixed spec_pen when bias changes with unchanged cache occupancy" {
+    const t = std.testing;
+    var layer = LayerState{ .cache = try GroupCache.init(t.allocator, 2, 4) };
+    defer {
+        layer.freeSpecMaps();
+        t.allocator.free(layer.spec_host);
+        layer.cache.deinit();
+    }
+    var resolved = try layer.cache.resolve(t.allocator, &.{ 0, 1 });
+    defer resolved.deinit(t.allocator);
+    markResolvedReady(&layer.cache, &resolved);
+    const s = mlx.gpuStream();
+    defer _ = mlx.mlx_stream_free(s);
+
+    // Non-fixed: 0 -> 0.60 builds spec_pen without requiring cache occupancy change.
+    try layer.refreshSpec(t.allocator, s, 0);
+    try t.expect(layer.spec_pen.ctx == null);
+    try layer.refreshSpec(t.allocator, s, 0.60);
+    try t.expect(layer.spec_pen.ctx != null);
+    var pen = mlx.mlx_array_data_float32(layer.spec_pen).?;
+    for (layer.spec_host, 0..) |host, e| try t.expectApproxEqAbs(if (host >= 0) @as(f32, 0) else -0.60, pen[e], 1e-6);
+
+    // Non-fixed: 0.60 -> 1.75 (per-layer auto profile landing) rebuilds spec_pen even with unchanged occupancy.
+    try layer.refreshSpec(t.allocator, s, 1.75);
+    pen = mlx.mlx_array_data_float32(layer.spec_pen).?;
+    for (layer.spec_host, 0..) |host, e| try t.expectApproxEqAbs(if (host >= 0) @as(f32, 0) else -1.75, pen[e], 1e-6);
+
+    layer.freeSpecMaps();
+    try t.expectEqual(@as(f32, -1), layer.spec_bias);
 }

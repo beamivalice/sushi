@@ -18,6 +18,7 @@ const live_points = @import("../live_points.zig");
 const prefix_arch = @import("../arch/prefix.zig");
 const prefix_controller = @import("../arch/prefix_controller.zig");
 const kv_quant = @import("../kv_quant.zig");
+const expectError = @import("../test_expect.zig").expectError;
 
 const per_layer = 4;
 const snap_slots = [per_layer][2]?usize{ .{ 0, 1 }, .{ 2, 3 }, .{ 4, null }, .{ 5, null } };
@@ -351,7 +352,7 @@ test "R3S-09: hy4_prefix.pack frees layers and point arrays when m.placeholder i
     var z = [_]u8{42};
     points[0][0] = try api.newData(&z, &.{1}, .uint8);
 
-    try std.testing.expectError(error.Hy4CheckpointPlaceholder, pack(a, &dummy_model, points, 4));
+    try expectError(error.Hy4CheckpointPlaceholder, pack(a, &dummy_model, points, 4));
     try std.testing.expect(points[0][0] == null);
 
     var ph_data = [_]u8{0};
@@ -359,6 +360,6 @@ test "R3S-09: hy4_prefix.pack frees layers and point arrays when m.placeholder i
     defer api.free(ph);
     dummy_model.placeholder = ph;
     points[0][0] = try api.newData(&z, &.{1}, .uint8);
-    try std.testing.expectError(error.Hy4CheckpointMismatch, pack(a, &dummy_model, points[0..1], 4));
+    try expectError(error.Hy4CheckpointMismatch, pack(a, &dummy_model, points[0..1], 4));
     try std.testing.expect(points[0][0] == null);
 }

@@ -10,6 +10,7 @@ const core = @import("tensor/core.zig");
 const stock = @import("tensor/stock.zig");
 const route = @import("tensor/route.zig");
 const log = @import("log.zig");
+const expectError = @import("test_expect.zig").expectError;
 
 pub const jaccl = @import("tp/jaccl.zig");
 pub const slice_plan = @import("tp/slice_plan.zig");
@@ -1567,21 +1568,21 @@ test "tp: H-02 link loss surfaces TpLost across all entrypoints and deinit reset
     };
     var dummy_sc: DummyScope = .{};
     const dummy_arr: mlx.mlx_array = .{};
-    try t.expectError(error.TpLost, sum(&dummy_sc, dummy_arr));
-    try t.expectError(error.TpLost, sumBegin(&dummy_sc, dummy_arr));
-    try t.expectError(error.TpLost, allGather(&dummy_sc, dummy_arr));
-    try t.expectError(error.TpLost, allGatherBytes(t.allocator, "abc", 16));
+    try expectError(error.TpLost, sum(&dummy_sc, dummy_arr));
+    try expectError(error.TpLost, sumBegin(&dummy_sc, dummy_arr));
+    try expectError(error.TpLost, allGather(&dummy_sc, dummy_arr));
+    try expectError(error.TpLost, allGatherBytes(t.allocator, "abc", 16));
 
     var buf = [_]u8{ 1, 2, 3, 4 };
-    try t.expectError(error.TpLost, bcastBytes(&buf));
-    try t.expectError(error.TpLost, barrier());
-    try t.expectError(error.TpLost, lead(.end, .{}, &.{}));
-    try t.expectError(error.TpLost, queue(.reset, .{ 0, 0, 0, 0 }));
-    try t.expectError(error.TpLost, minU32(7));
-    try t.expectError(error.TpLost, minUsize(7));
+    try expectError(error.TpLost, bcastBytes(&buf));
+    try expectError(error.TpLost, barrier());
+    try expectError(error.TpLost, lead(.end, .{}, &.{}));
+    try expectError(error.TpLost, queue(.reset, .{ 0, 0, 0, 0 }));
+    try expectError(error.TpLost, minU32(7));
+    try expectError(error.TpLost, minUsize(7));
     var body: std.ArrayList(u32) = .empty;
     defer body.deinit(t.allocator);
-    try t.expectError(error.TpLost, follow(t.allocator, &body));
+    try expectError(error.TpLost, follow(t.allocator, &body));
 
     // Unconditional, idempotent deinit must clear lost state even though on() == false.
     deinit();
@@ -1600,15 +1601,15 @@ test "tp: M-89 peekRankSize, validateConfig, and ModelConfig.tpSlicePlan fail lo
     defer clearConfig();
 
     try setConfig(t.allocator, .{ .rank = 0, .ibv_devices = "/nonexistent/sushi-tp-missing.json" });
-    try t.expectError(error.SushiTpDevicesFileError, peekRankSize());
+    try expectError(error.SushiTpDevicesFileError, peekRankSize());
 
     try setConfig(t.allocator, .{ .rank = 0, .ibv_devices = "[1, 2]" });
-    try t.expectError(error.SushiTpGeometry, peekRankSize());
+    try expectError(error.SushiTpGeometry, peekRankSize());
 
     // Missing coordinator for valid 2-rank devices JSON fails validateConfig before weight load.
     const valid_mesh2 = "[[null, \"rdma_en4\"], [\"rdma_en4\", null]]";
-    try t.expectError(error.TpMissingCoordinator, validateConfig(.{ .rank = 0, .ibv_devices = valid_mesh2 }));
-    try t.expectError(error.SushiTpDevicesFileError, validateConfig(.{
+    try expectError(error.TpMissingCoordinator, validateConfig(.{ .rank = 0, .ibv_devices = valid_mesh2 }));
+    try expectError(error.SushiTpDevicesFileError, validateConfig(.{
         .rank = 0,
         .coordinator = "127.0.0.1:29500",
         .ibv_devices = "/nonexistent/sushi-tp-missing.json",
@@ -1623,14 +1624,14 @@ test "tp: M-89 peekRankSize, validateConfig, and ModelConfig.tpSlicePlan fail lo
     // ModelConfig.tpSlicePlan propagates bad ibv-devices and invalid TP geometry instead of catch null.
     var cfg = model_mod.ModelConfig{ .model_type = "deepseek_v41" };
     cfg.tp.ibv_devices = "/nonexistent/sushi-tp-missing.json";
-    try t.expectError(error.SushiTpDevicesFileError, cfg.tpSlicePlan());
+    try expectError(error.SushiTpDevicesFileError, cfg.tpSlicePlan());
     cfg.tp.ibv_devices = valid_mesh2;
     cfg.tp.rank = 2; // rank >= size
-    try t.expectError(error.SushiTpGeometry, cfg.tpSlicePlan());
+    try expectError(error.SushiTpGeometry, cfg.tpSlicePlan());
     if (comptime @hasField(@import("arch/config.zig").Tag, "dsv41")) {
         cfg.tp.rank = 0;
         cfg.dsv41 = .{ .o_groups = 8, .moe_inter = 100, .vocab = 129280 }; // moe_inter not % 128
-        try t.expectError(error.SushiTpGeometry, cfg.tpSlicePlan());
+        try expectError(error.SushiTpGeometry, cfg.tpSlicePlan());
         cfg.dsv41 = .{ .o_groups = 8, .moe_inter = 1152, .vocab = 129280 };
         const pl = (try cfg.tpSlicePlan()) orelse return error.TestUnexpectedResult;
         try t.expectEqual(@as(u32, 2), pl.size);
@@ -1646,7 +1647,7 @@ test "tp: M-89 peekRankSize, validateConfig, and ModelConfig.tpSlicePlan fail lo
     {
         const h0_c = rpc.Handshake.init(0, 2, cfg2.tpConfigDigest());
         const h1_c = rpc.Handshake.init(1, 2, cfg_conc.tpConfigDigest());
-        try t.expectError(error.SushiTpConfigMismatch, h0_c.verifyCluster(&(h0_c.encode() ++ h1_c.encode())));
+        try expectError(error.SushiTpConfigMismatch, h0_c.verifyCluster(&(h0_c.encode() ++ h1_c.encode())));
     }
     if (comptime @hasField(@import("arch/config.zig").Tag, "dsv41")) {
         defer model_mod.ModelConfig.tp_digest_env_for_test = null;
@@ -1671,7 +1672,7 @@ test "tp: M-89 peekRankSize, validateConfig, and ModelConfig.tpSlicePlan fail lo
         // Asymmetric SUSHI_DSV41_PREFILL_PROFILE=1 on just one rank fails cluster handshake.
         const h0 = rpc.Handshake.init(0, 2, d_default);
         const h1_prof = rpc.Handshake.init(1, 2, d_prof_on);
-        try t.expectError(error.SushiTpConfigMismatch, h0.verifyCluster(&(h0.encode() ++ h1_prof.encode())));
+        try expectError(error.SushiTpConfigMismatch, h0.verifyCluster(&(h0.encode() ++ h1_prof.encode())));
         // Mixed-residency TP (one rank resident, one rank streaming) fails cluster handshake so
         // microbatch collective layout and static arena sizing stay uniform across every rank.
         model_mod.ModelConfig.tp_digest_env_for_test = .{};
@@ -1679,7 +1680,7 @@ test "tp: M-89 peekRankSize, validateConfig, and ModelConfig.tpSlicePlan fail lo
         const d_res = cfg2.tpConfigDigest();
         try t.expect(!std.mem.eql(u8, &d_default, &d_res));
         const h1_res = rpc.Handshake.init(1, 2, d_res);
-        try t.expectError(error.SushiTpConfigMismatch, h0.verifyCluster(&(h0.encode() ++ h1_res.encode())));
+        try expectError(error.SushiTpConfigMismatch, h0.verifyCluster(&(h0.encode() ++ h1_res.encode())));
         // Mixing ledger-backed Cooler (static_ledger != null) with off-ledger (--ds41-mlx-engine /
         // --no-warmup) fails cluster handshake too.
         var dummy_ledger: @import("billing/ledger.zig").Ledger = undefined;
@@ -1688,7 +1689,7 @@ test "tp: M-89 peekRankSize, validateConfig, and ModelConfig.tpSlicePlan fail lo
         try t.expect(!std.mem.eql(u8, &d_res, &d_ledger));
         const h0_res = rpc.Handshake.init(0, 2, d_res);
         const h1_ledger = rpc.Handshake.init(1, 2, d_ledger);
-        try t.expectError(error.SushiTpConfigMismatch, h0_res.verifyCluster(&(h0_res.encode() ++ h1_ledger.encode())));
+        try expectError(error.SushiTpConfigMismatch, h0_res.verifyCluster(&(h0_res.encode() ++ h1_ledger.encode())));
         // Asymmetric SUSHI_DSV41_CED_CP_STRIDE on a CED-enabled config skips decoder layers on
         // different interior chunks per rank and must fail cluster handshake.
         var ced_cfg = model_mod.ModelConfig{ .model_type = "deepseek_v41", .num_hidden_layers = 4, .hidden_size = 5120 };
@@ -1714,7 +1715,7 @@ test "tp: M-89 peekRankSize, validateConfig, and ModelConfig.tpSlicePlan fail lo
         try t.expect(!std.mem.eql(u8, &d_ced_zero, &d_ced_8k));
         const h0_ced = rpc.Handshake.init(0, 2, d_ced_default);
         const h1_ced = rpc.Handshake.init(1, 2, d_ced_8k);
-        try t.expectError(error.SushiTpConfigMismatch, h0_ced.verifyCluster(&(h0_ced.encode() ++ h1_ced.encode())));
+        try expectError(error.SushiTpConfigMismatch, h0_ced.verifyCluster(&(h0_ced.encode() ++ h1_ced.encode())));
 
         // Regression witnesses for `TpConfigDigest.lean` (`gap1`..`gap9` & `hardenedDigest_implies_identical_collectiveBehavior`):
         // every collective-shaping knob and model geometry field changes the startup handshake digest.
@@ -1807,7 +1808,7 @@ test "tp: M-89 peekRankSize, validateConfig, and ModelConfig.tpSlicePlan fail lo
             const h1_w_ok = rpc.Handshake.init(1, 2, d_wired_0);
             try h0_w.verifyCluster(&(h0_w.encode() ++ h1_w_ok.encode()));
             const h1_w_bad = rpc.Handshake.init(1, 2, d_wired_120g);
-            try t.expectError(error.SushiTpConfigMismatch, h0_w.verifyCluster(&(h0_w.encode() ++ h1_w_bad.encode())));
+            try expectError(error.SushiTpConfigMismatch, h0_w.verifyCluster(&(h0_w.encode() ++ h1_w_bad.encode())));
         }
         // Also verify reading live bills_machine.wiredLimitBytes() via wired_limit_mb_override.
         {
@@ -1835,7 +1836,7 @@ test "tp: M-89 peekRankSize, validateConfig, and ModelConfig.tpSlicePlan fail lo
         const h0_b = rpc.Handshake.init(0, 2, d_base);
         for ([_][16]u8{ d_bf16, d_comp, d_adapt, d_sum_off, d_p01 }) |bad| {
             const h1_b = rpc.Handshake.init(1, 2, bad);
-            try t.expectError(error.SushiTpConfigMismatch, h0_b.verifyCluster(&(h0_b.encode() ++ h1_b.encode())));
+            try expectError(error.SushiTpConfigMismatch, h0_b.verifyCluster(&(h0_b.encode() ++ h1_b.encode())));
         }
     }
 }
@@ -1870,7 +1871,7 @@ test "tp: M-27 waitRdmaSeq monotonic timeout latches TpLost, wakes parked worker
     while (rdma_queue.parked.load(.acquire) == 0) std.atomic.spinLoopHint();
 
     const t0 = core.nowNs();
-    try t.expectError(error.MetalCommand, waitRdmaSeq(&rdma_queue, 1));
+    try expectError(error.MetalCommand, waitRdmaSeq(&rdma_queue, 1));
     const elapsed_ms = (core.nowNs() -| t0) / std.time.ns_per_ms;
     try t.expect(elapsed_ms >= 4 and elapsed_ms < 500);
     try t.expect(isLost());
@@ -1886,7 +1887,7 @@ test "tp: M-27 waitRdmaSeq monotonic timeout latches TpLost, wakes parked worker
         std.atomic.spinLoopHint();
     }
     try t.expect(pw.exited.load(.acquire));
-    try t.expectError(error.TpLost, barrier());
+    try expectError(error.TpLost, barrier());
 }
 
 test "tp: M-26 cancelForShutdown and deinit abort wedged worker promptly before tensor teardown" {
@@ -1945,7 +1946,7 @@ test "tp: M-26 cancelForShutdown and deinit abort wedged worker promptly before 
 
         // Subsequent pool teardown calling waitRdmaSeq(1) must return immediately (0ms, not 30s).
         const wt0 = core.nowNs();
-        try t.expectError(error.MetalCommand, waitRdmaSeq(&rdma_queue, 1));
+        try expectError(error.MetalCommand, waitRdmaSeq(&rdma_queue, 1));
         try t.expect((core.nowNs() -| wt0) / std.time.ns_per_ms < 100);
         deinit();
         try t.expect(!isLost());
@@ -2140,7 +2141,7 @@ test "tp: D3-02 warm abort header (arg=0) fails follower fast with TpLost and ab
     try t.expect(!isLost());
 
     // 3. Follower receiving Op.warm with arg == 0 (lead warm abort) marks lost and returns error.TpLost.
-    try t.expectError(error.TpLost, validateFollowHeader(.{ .op = @backingInt(Op.warm), .arg = 0 }));
+    try expectError(error.TpLost, validateFollowHeader(.{ .op = @backingInt(Op.warm), .arg = 0 }));
     try t.expect(isLost());
     deinit();
 
@@ -2186,7 +2187,7 @@ test "tp: a live formation that misses its deadline leaves the rank in TP1" {
     defer deinit();
 
     const t0 = core.nowNs();
-    try t.expectError(error.JacclCoordinatorTimeout, form(t.allocator, .{
+    try expectError(error.JacclCoordinatorTimeout, form(t.allocator, .{
         .rank = 1,
         .world_size = 2,
         .coordinator = test_dead_coordinator,
@@ -2200,10 +2201,10 @@ test "tp: a live formation that misses its deadline leaves the rank in TP1" {
     // A budget of less than nothing ends at once, and the largest one is still only a budget.
     var spec: FormSpec = .{ .rank = 0, .world_size = 2, .coordinator = "127.0.0.1:0", .ibv_devices = test_pair_mesh };
     spec.deadline_ms = std.math.minInt(i64);
-    try t.expectError(error.JacclCoordinatorTimeout, form(t.allocator, spec));
+    try expectError(error.JacclCoordinatorTimeout, form(t.allocator, spec));
     spec.deadline_ms = std.math.maxInt(i64);
     cancelLink();
-    try t.expectError(error.JacclCancelled, form(t.allocator, spec));
+    try expectError(error.JacclCancelled, form(t.allocator, spec));
     try expectTp1();
 }
 
@@ -2233,11 +2234,11 @@ test "tp: a live switch takes its role from the spec and pins TP1 on release" {
     }
     try t.expectEqual(slice_plan.RankSize{ .rank = 0, .size = 4 }, try peekRankSize());
     const pair: FormSpec = .{ .rank = 1, .world_size = 2, .coordinator = test_dead_coordinator, .ibv_devices = test_pair_mesh, .deadline_ms = 40 };
-    try t.expectError(error.JacclCoordinatorTimeout, form(t.allocator, pair));
+    try expectError(error.JacclCoordinatorTimeout, form(t.allocator, pair));
     try expectTp1();
 
     // The same rank then joins four as rank 2, and a pair again.
-    try t.expectError(error.JacclCoordinatorTimeout, form(t.allocator, .{
+    try expectError(error.JacclCoordinatorTimeout, form(t.allocator, .{
         .rank = 2,
         .world_size = 4,
         .coordinator = test_dead_coordinator,
@@ -2245,10 +2246,10 @@ test "tp: a live switch takes its role from the spec and pins TP1 on release" {
         .deadline_ms = 40,
     }));
     try expectTp1();
-    try t.expectError(error.JacclCoordinatorTimeout, form(t.allocator, pair));
+    try expectError(error.JacclCoordinatorTimeout, form(t.allocator, pair));
 
-    try t.expectError(error.SushiTpGeometry, form(t.allocator, .{ .rank = 2, .world_size = 2, .coordinator = test_dead_coordinator, .ibv_devices = test_pair_mesh }));
-    try t.expectError(error.SushiTpGeometry, form(t.allocator, .{ .rank = 0, .world_size = 1, .coordinator = test_dead_coordinator, .ibv_devices = test_pair_mesh }));
+    try expectError(error.SushiTpGeometry, form(t.allocator, .{ .rank = 2, .world_size = 2, .coordinator = test_dead_coordinator, .ibv_devices = test_pair_mesh }));
+    try expectError(error.SushiTpGeometry, form(t.allocator, .{ .rank = 0, .world_size = 1, .coordinator = test_dead_coordinator, .ibv_devices = test_pair_mesh }));
     try release();
     try expectTp1();
 }
@@ -2274,15 +2275,15 @@ test "tp: cancelLink ends a formation in flight and latches only until the rank 
     const formed = form(t.allocator, patient);
     const took_ms = (core.nowNs() -| t0) / std.time.ns_per_ms;
     thread.join();
-    try t.expectError(error.JacclCancelled, formed);
+    try expectError(error.JacclCancelled, formed);
     try t.expect(took_ms < 2_000);
     try expectTp1();
-    try t.expectError(error.JacclCoordinatorTimeout, form(t.allocator, brief));
+    try expectError(error.JacclCoordinatorTimeout, form(t.allocator, brief));
 
     // A cancel that lands before its formation starts still stops it, once.
     cancelLink();
-    try t.expectError(error.JacclCancelled, form(t.allocator, patient));
-    try t.expectError(error.JacclCoordinatorTimeout, form(t.allocator, brief));
+    try expectError(error.JacclCancelled, form(t.allocator, patient));
+    try expectError(error.JacclCoordinatorTimeout, form(t.allocator, brief));
     try expectTp1();
 
     // With no formation to stop, the release that follows a cancel drops it.
@@ -2293,14 +2294,14 @@ test "tp: cancelLink ends a formation in flight and latches only until the rank 
     // A cancelled launch bring-up drops it too, so a reload is not refused.
     try setConfig(t.allocator, .{ .rank = 1, .world_size = 2, .coordinator = test_dead_coordinator, .ibv_devices = test_pair_mesh });
     cancelLink();
-    try t.expectError(error.JacclCancelled, init(t.allocator));
+    try expectError(error.JacclCancelled, init(t.allocator));
     try t.expect(!link_failure.isCancelled());
 
     // Left alone, a launch bring-up is still waiting for its peers when the cancel arrives.
     const again = try std.Thread.spawn(.{}, Later.run, .{});
     const launched = init(t.allocator);
     again.join();
-    try t.expectError(error.JacclCancelled, launched);
+    try expectError(error.JacclCancelled, launched);
     try t.expect(!link_failure.isCancelled() and !leaving());
 }
 
@@ -2334,12 +2335,12 @@ test "tp: a forming leader reports its listener once, and never when the bind fa
 
     // Port 0 binds a free port; no follower ever joins it.
     var open: TestListener = .{};
-    try t.expectError(error.JacclCoordinatorTimeout, form(t.allocator, open.spec("127.0.0.1:0")));
+    try expectError(error.JacclCoordinatorTimeout, form(t.allocator, open.spec("127.0.0.1:0")));
     try t.expectEqual(@as(u32, 1), open.reports);
     try expectTp1();
 
     var refused: TestListener = .{};
-    try t.expectError(error.JacclTcpBindFailed, form(t.allocator, refused.spec(test_dead_coordinator)));
+    try expectError(error.JacclTcpBindFailed, form(t.allocator, refused.spec(test_dead_coordinator)));
     try t.expectEqual(@as(u32, 0), refused.reports);
     try expectTp1();
 }
@@ -2350,7 +2351,7 @@ test "tp: a release the device refused anywhere inside a formation is reported a
     defer deinit();
 
     var leaky: TestListener = .{ .refuse_release = true };
-    try t.expectError(error.TpTeardownFailed, form(t.allocator, leaky.spec("127.0.0.1:0")));
+    try expectError(error.TpTeardownFailed, form(t.allocator, leaky.spec("127.0.0.1:0")));
     try t.expectEqual(@as(u32, 1), leaky.reports);
     try expectTp1();
     try release();
@@ -2376,7 +2377,7 @@ test "tp: a formation that cannot even store its settings leaves the rank in TP1
     try t.expectEqual(slice_plan.RankSize{ .rank = 1, .size = 2 }, try peekRankSize());
 
     var failing = std.testing.FailingAllocator.init(t.allocator, .{ .fail_index = 0 });
-    try t.expectError(error.OutOfMemory, form(failing.allocator(), .{
+    try expectError(error.OutOfMemory, form(failing.allocator(), .{
         .rank = 1,
         .world_size = 2,
         .coordinator = test_dead_coordinator,
@@ -2397,7 +2398,7 @@ test "tp: a cancel survives the teardown of the group a formation replaces, and 
     size = 2;
     markLost();
     link_failure.cancel();
-    try t.expectError(error.JacclCoordinatorTimeout, form(t.allocator, .{
+    try expectError(error.JacclCoordinatorTimeout, form(t.allocator, .{
         .rank = 1,
         .world_size = 2,
         .coordinator = test_dead_coordinator,
@@ -2412,7 +2413,7 @@ test "tp: a cancel survives the teardown of the group a formation replaces, and 
     cancelLink();
     try t.expect(leaving());
     const t0 = core.nowNs();
-    try t.expectError(error.JacclCancelled, form(t.allocator, .{
+    try expectError(error.JacclCancelled, form(t.allocator, .{
         .rank = 1,
         .world_size = 2,
         .coordinator = test_dead_coordinator,
@@ -2449,7 +2450,7 @@ test "tp: tearing down the group a formation replaces spends that formation's on
     // The old group takes 300 of the 400 ms: the formation gets the 100 left, not a second 400.
     try TestSlowWorker.hold(300);
     const t0 = core.nowNs();
-    try t.expectError(error.JacclCoordinatorTimeout, form(t.allocator, .{
+    try expectError(error.JacclCoordinatorTimeout, form(t.allocator, .{
         .rank = 1,
         .world_size = 2,
         .coordinator = test_dead_coordinator,
@@ -2463,7 +2464,7 @@ test "tp: tearing down the group a formation replaces spends that formation's on
     // The old group outlasts the whole budget: nothing is left, and a leader never opens its listener.
     try TestSlowWorker.hold(150);
     var late: TestListener = .{};
-    try t.expectError(error.JacclCoordinatorTimeout, form(t.allocator, late.spec("127.0.0.1:0")));
+    try expectError(error.JacclCoordinatorTimeout, form(t.allocator, late.spec("127.0.0.1:0")));
     try t.expectEqual(@as(u32, 0), late.reports);
     try expectTp1();
 }
@@ -2516,14 +2517,14 @@ test "tp: a group that is already live answers a live switch only inside that sw
 
     // Out of time, the switch fails as a formation would, and the rank is back in TP1.
     pair.deadline_ms = 0;
-    try t.expectError(error.JacclCoordinatorTimeout, form(t.allocator, pair));
+    try expectError(error.JacclCoordinatorTimeout, form(t.allocator, pair));
     try t.expect(grp == null);
     try expectTp1();
 
     // A cancel outranks the spent deadline, as it does when the group has to be formed.
     try testSeedLiveGroup(t.allocator, pair);
     cancelLink();
-    try t.expectError(error.JacclCancelled, form(t.allocator, pair));
+    try expectError(error.JacclCancelled, form(t.allocator, pair));
     try expectTp1();
 }
 
@@ -2608,7 +2609,7 @@ test "tp: AsyncSum passthrough, dryOn, pipelined 2-in-flight ordering, and abort
     try t.expect(!hp.active);
     try t.expectEqual(@as(usize, 0), dsc.keeps);
     // Second sumAwait on consumed handle fails cleanly; deinit is an idempotent no-op.
-    try t.expectError(error.TpInvalidHandle, sumAwait(&dsc, &hp));
+    try expectError(error.TpInvalidHandle, sumAwait(&dsc, &hp));
     hp.deinit();
 
     // 2. allGatherBytes TP1 passthrough (empty, non-empty, and max_peer_bytes guard) + local_forward passthrough.
@@ -2627,7 +2628,7 @@ test "tp: AsyncSum passthrough, dryOn, pipelined 2-in-flight ordering, and abort
         try t.expectEqual(@as(usize, 14), g_nonempty.lens[0]);
         try t.expectEqualStrings("engram-shard-0", g_nonempty.slice(0));
 
-        try t.expectError(error.JacclSendTooLarge, allGatherBytes(t.allocator, "engram-shard-0", 4));
+        try expectError(error.JacclSendTooLarge, allGatherBytes(t.allocator, "engram-shard-0", 4));
     }
 
     // 3. Pipelined 2-in-flight ordering + abandoned handle cleanup with mock exec_fn on rdma_queue
@@ -2738,7 +2739,7 @@ test "tp: AsyncSum passthrough, dryOn, pipelined 2-in-flight ordering, and abort
     // 5. Link loss during sumAwait returns error.TpLost and marks handle inactive.
     markLost();
     var h_lost: AsyncSum = .{ .result = .{}, .seq = 0, .owns_result = false, .active = true };
-    try t.expectError(error.TpLost, sumAwait(&dsc, &h_lost));
+    try expectError(error.TpLost, sumAwait(&dsc, &h_lost));
     try t.expect(!h_lost.active);
 
     // 6. tp_sum_off passthrough even with a live configured group.
@@ -2776,7 +2777,7 @@ test "tp: AsyncSum passthrough, dryOn, pipelined 2-in-flight ordering, and abort
         };
         var fsc: FailingScope = .{};
         var h_oom: AsyncSum = .{ .result = sentinel, .seq = 0, .owns_result = true, .active = true };
-        try t.expectError(error.OutOfMemory, sumAwait(&fsc, &h_oom));
+        try expectError(error.OutOfMemory, sumAwait(&fsc, &h_oom));
         try t.expectEqual(@as(usize, 1), fsc.freed);
         try t.expect(!h_oom.owns_result);
         try t.expect(!h_oom.active);
@@ -2833,7 +2834,7 @@ test "tp: AsyncSum passthrough, dryOn, pipelined 2-in-flight ordering, and abort
         stopWorker();
         try t.expectEqual(@as(usize, 0), dctx.exec_calls.load(.acquire));
         try t.expect(isLost());
-        try t.expectError(error.TpLost, sumBegin(&dsc, sentinel));
+        try expectError(error.TpLost, sumBegin(&dsc, sentinel));
     }
 
     // 10. Voted pre-transfer aborts in `allGatherBytes` retire every rank coherently (`TpLost`),
@@ -2844,8 +2845,8 @@ test "tp: AsyncSum passthrough, dryOn, pipelined 2-in-flight ordering, and abort
         try testSeedLiveGroup(t.allocator, pair);
         try t.expectEqual(error.TpLost, allGatherBytesDisposition(e, false, true));
         try t.expect(isLost());
-        try t.expectError(error.TpLost, allGatherBytes(t.allocator, "retry", 32));
-        try t.expectError(error.TpLost, sumBegin(&dsc, sentinel));
+        try expectError(error.TpLost, allGatherBytes(t.allocator, "retry", 32));
+        try expectError(error.TpLost, sumBegin(&dsc, sentinel));
     }
     {
         deinit();
@@ -2890,7 +2891,7 @@ test "tp: maybeRolloverFenceEpoch multi-epoch rollover, waitRdmaSeq timeout, and
         rank = 0;
         rdma_seq = 1;
         rdma_queue = .{ .wait_timeout_ns = .init(2 * std.time.ns_per_ms) };
-        try t.expectError(error.MetalCommand, waitRdmaSeq(&rdma_queue, 1));
+        try expectError(error.MetalCommand, waitRdmaSeq(&rdma_queue, 1));
         try t.expect(isLost());
         try t.expect(rdma_queue.stop.load(.acquire));
         try t.expectEqual(@as(?anyerror, error.JacclCollectiveTimeout), rdma_queue.firstError());
@@ -2933,7 +2934,7 @@ test "tp: maybeRolloverFenceEpoch multi-epoch rollover, waitRdmaSeq timeout, and
             }
         };
         var oom_sc: OomKeepScope = .{ .inner = &real_sc };
-        try t.expectError(error.OutOfMemory, sum(&oom_sc, x));
+        try expectError(error.OutOfMemory, sum(&oom_sc, x));
         try t.expectEqual(@as(usize, 1), oom_sc.freed);
     }
 
@@ -3217,7 +3218,7 @@ test "tp: workerLoop early ReadySignal wakeup, idempotent fallback fire, and err
     try t.expectEqual(@as(u64, 3), rdma_queue.err_seq.load(.acquire));
     try t.expectEqual(@as(?anyerror, error.JacclPostRecvFailed), rdma_queue.firstError());
     try t.expect(isLost());
-    try t.expectError(error.MetalCommand, waitRdmaSeq(&rdma_queue, 3));
+    try expectError(error.MetalCommand, waitRdmaSeq(&rdma_queue, 3));
 }
 
 test "tp: workerLoop keeps FIFO order across mixed staged (wait_gpu) and host_synced (no wait_gpu) jobs" {
@@ -3323,7 +3324,7 @@ test "splithunt2: tpConfigDigest hashes --loop config so asymmetric looped ranks
     try t.expect(!std.mem.eql(u8, &d_loop3, &d_digest));
     const h0 = rpc.Handshake.init(0, 2, d_plain);
     const h1 = rpc.Handshake.init(1, 2, d_loop3);
-    try t.expectError(error.SushiTpConfigMismatch, h0.verifyCluster(&(h0.encode() ++ h1.encode())));
+    try expectError(error.SushiTpConfigMismatch, h0.verifyCluster(&(h0.encode() ++ h1.encode())));
 }
 
 test "splithunt3: tpConfigDigest distinguishes EXL3 quant rate/codebook/trunk rate, quant_group_size/mode, and SUSHI_LOOP_RING_WINDOW" {

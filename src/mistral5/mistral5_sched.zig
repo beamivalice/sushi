@@ -18,6 +18,7 @@ const ForwardCtx = @import("../trunk.zig").ForwardCtx;
 const model = @import("mistral5_model.zig");
 const Config = @import("../model.zig").ModelConfig;
 const sched = @import("../arch/sched.zig");
+const expectError = @import("../test_expect.zig").expectError;
 const Slot = @import("../scheduler.zig").Slot;
 const Trunk = @import("../trunk.zig").Trunk;
 
@@ -36,14 +37,15 @@ pub fn checkKvQuant(kv: @import("../kv_quant_config.zig").KVQuantConfig) !void {
 }
 
 pub const row_cap_override: sched.RowCapOverride = .{
-    .rows = model.max_group_rows,
-    .why = "Mistral 5 batched decode joins up to 32 rows across 16 slots",
+    .rows = 128,
+    .why = "Mistral 5 schedules up to 64 slots in model-sized batches",
 };
 pub const joined_rows_min = GroupTraits.joined_rows_min;
 
 pub fn coolerRows(config: *const Config) sched.CoolerRows {
-    return sched.joinedCoolerRows(.{
-        .expert_resident = !@import("mistral5_load.zig").isStreamingActive(config),
+    const resident = !@import("mistral5_load.zig").isStreamingActive(config);
+    var result = sched.joinedCoolerRows(.{
+        .expert_resident = resident,
         .experts = if (config.mistral5) |*c| c.moe.num_experts else 0,
         .top_k = if (config.mistral5) |*c| c.moe.top_k else 0,
         .cache_slots = config.expert_cache_slots,
@@ -52,6 +54,8 @@ pub fn coolerRows(config: *const Config) sched.CoolerRows {
         .streamed_why = "expert cache too small for joined decode",
         .mlx_why = "Mistral 5 requires Cooler",
     });
+    if (resident and @import("sushi_exl3").kernels.gemmNaxOn()) result.rows = row_cap_override.rows;
+    return result;
 }
 
 pub fn batches(config: *const Config) bool {
@@ -103,6 +107,7 @@ fn primeSpan(m: *model.Model, r: *model.Request, emb: api.Arr, h: api.Arr, start
     const base = r.cache.pos;
     if (end == start + 1 and !(m.plain_keep_hidden and r.plain_keep_hidden)) {
         try r.cache.dsa[r.spec.dsa_count].clearRows(base -| 1, base);
+        if (r.offload_rt) |rt| if (r.offload_slot) |slot| try rt.clearRows(slot, @intCast(r.spec.dsa_count), base -| 1, base);
         api.free(r.hidden);
         r.hidden = api.none;
         return;
@@ -111,6 +116,7 @@ fn primeSpan(m: *model.Model, r: *model.Request, emb: api.Arr, h: api.Arr, start
     const first = start + @as(usize, @intFromBool(!from_prev));
     const pos = if (from_prev) base - 1 else base;
     try r.cache.dsa[r.spec.dsa_count].clearRows(base -| 1, pos);
+    if (r.offload_rt) |rt| if (r.offload_slot) |slot| try rt.clearRows(slot, @intCast(r.spec.dsa_count), base -| 1, pos);
     if (first < end) {
         const e = try model.rows(emb, first, end);
         defer api.free(e);
@@ -183,6 +189,7 @@ pub fn forwardPrefillRows(xfm: *Trunk, tokens: []const mlx.mlx_array, ctxs: []co
     };
     for (groups, ctxs) |g, ctx| {
         if (ctx.cache.step == 0) g.req.reset();
+        try m.ensureOffload(g.req);
         try g.req.reserve(@max(ctx.cache.step + g.rows, @min(g.req.limit, ctx.cache.end_tokens)));
     }
     const emb = try m.embed(ids[0..total]);
@@ -196,6 +203,9 @@ pub fn forwardPrefillRows(xfm: *Trunk, tokens: []const mlx.mlx_array, ctxs: []co
         defer api.free(last);
         if (m.mtp_enabled) try primeSpan(m, g.req, emb, h, start, end, last);
         try g.req.cache.advance(g.rows);
+        if (g.rows > 1) {
+            if (g.req.offload_rt) |rt| if (g.req.offload_slot) |slot| rt.warmPrefillTail(slot, g.req.cache.pos, g.req.cache.pos -| 1);
+        }
         ctx.cache.step = g.req.cache.pos;
         const span = &row.spans[row.n_spans];
         span.len = g.rows;
@@ -232,6 +242,11 @@ pub fn batchArm(xfm: *Trunk, ctxs: []const *ForwardCtx) ?sched.BatchArm {
 }
 
 var groups_on_for_test = true;
+
+fn draftBudget(rows: usize) usize {
+    // Copy probes, greedy drafts and final widths must share the same verify budget.
+    return @min(rows, 32);
+}
 
 const GroupTraits = struct {
     pub const Model = *model.Model;
@@ -278,7 +293,7 @@ const GroupTraits = struct {
     }
 
     pub fn joinedCap(xfm: *const Trunk, _: Model) usize {
-        return coolerRows(&xfm.config).rows;
+        return draftBudget(coolerRows(&xfm.config).rows);
     }
 
     pub fn plainRowsCap(_: Model) usize {
@@ -290,7 +305,7 @@ const GroupTraits = struct {
     }
 
     pub fn groupFitsCap(_: Model, cap: usize, n: usize) bool {
-        return n <= max_concurrent_slots and cap >= 2 * n;
+        return n <= model.max_batch and draftBudget(cap) >= 2 * n;
     }
 
     pub fn groupEligible(gen: *const Generator) bool {
@@ -649,9 +664,19 @@ pub fn facts(_: *const Config) sched.Facts {
     return .{ .bills_checkpoints = true, .caps_ssm_checkpoints = true };
 }
 
+pub fn prepareCommit(slot: *Slot) !void {
+    const h = slot.model.handle orelse return;
+    const m = model.of(@import("../arch/handle.zig").trunk(h)) catch return;
+    const r = if (slot.request) |*req| req.as(.mistral5) orelse &m.own else &m.own;
+    m.last_captured_slot = r.offload_slot;
+    m.last_captured_pos = r.cache.pos;
+}
+
 pub fn restoreTarget(slot: *Slot, xfm: *Trunk) ?sched.RestoreTarget {
     const m = model.of(xfm) catch return null;
     const r = if (slot.request) |*req| req.as(.mistral5) orelse return null else &m.own;
+    if (m.kv_offload) |rt| r.offload_rt = rt;
+    m.last_restoring_req = r;
     return .{ .rec = @import("../arch/prefix.zig").recurrent("mistral5", r), .log_tag = "[mistral5-prefix]" };
 }
 
@@ -663,17 +688,19 @@ test "mistral5 joined decode resident and streamed row limits" {
         const c = try @import("mistral5_config.zig").Config.parseParamsJson(std.testing.allocator, json);
         var config: Config = .{ .model_type = name, .mistral5 = c };
         try std.testing.expect(sched.batches(&config));
-        try std.testing.expectEqual(16, sched.staticRowCap(&config).?);
-        try std.testing.expectEqual(16, sched.rowCap(&config).?);
+        try std.testing.expectEqual(64, sched.staticRowCap(&config).?);
+        try std.testing.expectEqual(64, sched.rowCap(&config).?);
         try std.testing.expect(!sched.facts(&config).pads_batch);
-        try std.testing.expectEqual(32, coolerRows(&config).rows);
+        try std.testing.expectEqual(128, coolerRows(&config).rows);
+        var buf: [128]u8 = undefined;
+        try std.testing.expectEqualStrings("[cooler] one forward carries 64 rows", sched.coolerRowsLine(&buf, &config).?);
         config.expert_streaming = true;
         config.expert_cache_slots = 2;
         try std.testing.expectEqual(1, coolerRows(&config).rows);
         config.expert_cache_slots = 128;
-        try std.testing.expectEqual(sched.streamedRowsCap(c.moe.num_experts, c.moe.top_k, 128, 32), coolerRows(&config).rows);
+        try std.testing.expectEqual(sched.streamedRowsCap(c.moe.num_experts, c.moe.top_k, 128, sched.hwJoinedRowsMax()), coolerRows(&config).rows);
         config.expert_resident = true;
-        try std.testing.expectEqual(32, coolerRows(&config).rows);
+        try std.testing.expectEqual(128, coolerRows(&config).rows);
         const simd = @import("sushi_exl3").device.forceMatrix(false);
         defer simd.end();
         try std.testing.expectEqual(16, coolerRows(&config).rows);
@@ -704,7 +731,7 @@ test "mistral5 joined decode eligibility and per-slot cache positions" {
         xfm.config.expert_cache_slots = 128;
         try std.testing.expect(modelBatches(&xfm));
         try std.testing.expect(!padsBatch(&xfm.config));
-        try std.testing.expectEqual(@min(16, coolerRows(&xfm.config).rows), rowCap(&xfm.config).?);
+        try std.testing.expectEqual(@min(64, coolerRows(&xfm.config).rows), rowCap(&xfm.config).?);
         slot.state = .decoding;
         slot.legacy_gen = null;
         slot.enable_mtp = false;
@@ -764,5 +791,32 @@ test "mistral5 packed dispatch rejects empty input" {
     var xfm: Trunk = undefined;
     xfm.arch_state = .{};
     xfm.config = .{ .model_type = "mistral5" };
-    try std.testing.expectError(error.PackedPrefillUnsupported, sched.forwardPrefillRows(&xfm, &.{}, &.{}, &.{}));
+    try expectError(error.PackedPrefillUnsupported, sched.forwardPrefillRows(&xfm, &.{}, &.{}, &.{}));
+}
+
+test "mistral5 joined draft budget stays independent of plain slots" {
+    var m: model.Model = undefined;
+    const matrix = @import("sushi_exl3").device.forceMatrix(true);
+    defer matrix.end();
+    var xfm: Trunk = undefined;
+    xfm.config = .{ .model_type = "mistral5", .expert_resident = true };
+    const cap = GroupTraits.joinedCap(&xfm, &m);
+    try std.testing.expectEqual(32, cap);
+    for ([_]usize{ 4, 8, 16, 17, 32, 64 }, [_]usize{ 7, 3, 1, 0, 0, 0 }) |n, depth| {
+        try std.testing.expect(n <= GroupTraits.plainRowsCap(&m));
+        try std.testing.expectEqual(depth, cap / n -| 1);
+        try std.testing.expectEqual(depth != 0, GroupTraits.groupFitsCap(&m, cap, n));
+    }
+    try std.testing.expectEqual(12, draftBudget(12));
+}
+
+test "mistral5 plain tick rejects duplicate requests at the slot ceiling" {
+    var m: model.Model = undefined;
+    m.mtp_enabled = false;
+    var requests: [model.max_batch]model.Request = @splat(.{});
+    var reqs: [model.max_batch]*model.Request = undefined;
+    for (&requests, 0..) |*r, i| reqs[i] = r;
+    reqs[reqs.len - 1] = reqs[0];
+    const ids: [reqs.len]u32 = @splat(1);
+    try expectError(error.InvalidMistral5Input, m.joinPlain(&reqs, &ids, false));
 }

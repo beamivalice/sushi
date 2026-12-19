@@ -3,6 +3,7 @@
 //! minimal framing rides free with the bytes it carries), and framing that carries nothing (chunk extensions and
 //! padding, the last chunk and trailers, empty fragments) against a fixed allowance, so it cannot run on.
 const std = @import("std");
+const expectError = @import("test_expect.zig").expectError;
 
 pub const ByteBudget = struct {
     payload_cap: usize,
@@ -41,10 +42,10 @@ pub const ByteBudget = struct {
 test "ByteBudget: a payload of exactly the cap is taken, a byte more is not, and idle framing has its own allowance" {
     var b = ByteBudget.init(8);
     try b.take(8, 0);
-    try std.testing.expectError(error.TooLarge, b.take(1, 0));
+    try expectError(error.TooLarge, b.take(1, 0));
     var c = ByteBudget.init(8);
     try c.take(0, ByteBudget.idle_framing_cap);
-    try std.testing.expectError(error.FramingOverAllowance, c.take(0, 1));
+    try expectError(error.FramingOverAllowance, c.take(0, 1));
 }
 
 test "ByteBudget: wire_shortcut guards maxInt(usize) cap and preserves counter updates and precedence (proof/sched-batch/Admission.lean)" {
@@ -53,14 +54,14 @@ test "ByteBudget: wire_shortcut guards maxInt(usize) cap and preserves counter u
     var b = ByteBudget.init(top);
     try b.take(top, ByteBudget.idle_framing_cap);
     try b.take(0, 0);
-    try std.testing.expectError(error.TooLarge, b.take(1, 0));
+    try expectError(error.TooLarge, b.take(1, 0));
     try std.testing.expectEqual(top, b.payload);
-    try std.testing.expectError(error.FramingOverAllowance, b.take(0, 1));
+    try expectError(error.FramingOverAllowance, b.take(0, 1));
 
     // `Admission.wire_priority`: payload error beats framing error while both counters still update.
     var p = ByteBudget.init(8);
     try p.take(8, ByteBudget.idle_framing_cap);
-    try std.testing.expectError(error.TooLarge, p.take(1, 1));
+    try expectError(error.TooLarge, p.take(1, 1));
     try std.testing.expectEqual(@as(usize, 9), p.payload);
     try std.testing.expectEqual(ByteBudget.idle_framing_cap + 1, p.idle);
 }

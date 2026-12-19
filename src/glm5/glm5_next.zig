@@ -2,6 +2,7 @@
 const std = @import("std");
 const mlx = @import("../mlx.zig");
 const metal_def = @import("../metal_def.zig");
+const expectError = @import("../test_expect.zig").expectError;
 const side_cache = @import("sushi_exl3").side_cache;
 
 pub const HcResult = struct {
@@ -590,10 +591,10 @@ test "GLM KDA chunked and serial execution preserve identical outputs and FP32 s
         try mlx.check(mlx.mlx_astype(&rounded_state, initial, .bfloat16, s));
         var invalid = args;
         invalid.state = rounded_state;
-        try t.expectError(error.InvalidKdaDtype, kda(invalid, s));
+        try expectError(error.InvalidKdaDtype, kda(invalid, s));
         invalid = args;
         invalid.decay = beta;
-        try t.expectError(error.InvalidKdaShape, kda(invalid, s));
+        try expectError(error.InvalidKdaShape, kda(invalid, s));
     }
 }
 

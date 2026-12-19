@@ -20,6 +20,7 @@ const sched_policy = @import("../sched_policy.zig");
 const services_mod = @import("services.zig");
 const tokenizer_mod = @import("../text/tokenizer.zig");
 const trunk = @import("../trunk.zig");
+const expectError = @import("../test_expect.zig").expectError;
 
 const LoadedModel = model_registry_mod.LoadedModel;
 const ModelRegistry = model_registry_mod.ModelRegistry;
@@ -823,7 +824,7 @@ test "control_plane: single AdminCmd queue preserves FIFO order, enforces drain 
     try queue.post(testing.allocator, testing.io, &mu, &cond, Cmd{ .unload_model = &unload_req }, gate);
     try queue.post(testing.allocator, testing.io, &mu, &cond, Cmd{ .prefix_admin = &clear_req }, gate);
     draining = true;
-    try testing.expectError(error.Shutdown, queue.post(testing.allocator, testing.io, &mu, &cond, Cmd{ .unload_model = &unload_req }, gate));
+    try expectError(error.Shutdown, queue.post(testing.allocator, testing.io, &mu, &cond, Cmd{ .unload_model = &unload_req }, gate));
 
     queue.failQueuedWaiters(testing.io);
     try testing.expectEqual(@as(usize, 0), queue.len());

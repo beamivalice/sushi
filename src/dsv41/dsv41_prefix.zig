@@ -26,6 +26,7 @@ const dsv41_offload = @import("dsv41_offload.zig");
 const store = @import("dsv41_store.zig");
 const cfg_mod = @import("dsv41_config.zig");
 const live_points = @import("../live_points.zig");
+const expectError = @import("../test_expect.zig").expectError;
 
 const Bridge = prefix_controller.EngineBridge(.{
     .pc = pc,
@@ -168,16 +169,22 @@ fn orPlaceholder(a: mlx.mlx_array, first: *mlx.mlx_array, placeholder_src: ?mlx.
 
 /// The model's state at `pos`, which must be where the request stands, as an owned checkpoint.
 pub fn capture(allocator: std.mem.Allocator, m: *model.Model, pos: usize) !transformer.SSMCheckpoint {
-    return captureWith(allocator, m, pos, false);
+    return captureWith(allocator, m, pos, false, false);
+}
+
+/// `capture` omitting offloaded `ls.comp` rows (which ride `.kvp` sidecars on SSD) while still owning
+/// non-offloaded arrays when a short prefill point cannot share live row buffers across forwards.
+pub fn captureOwnedForDisk(allocator: std.mem.Allocator, m: *model.Model, pos: usize) !transformer.SSMCheckpoint {
+    return captureWith(allocator, m, pos, false, true);
 }
 
 /// `capture` whose rows share the request's own (`dsv41_snapshot.captureStateShared`): for a restore point the SSD tier stages
 /// and releases before the next forward, so the prefill holds no copy of the state.
 pub fn captureShared(allocator: std.mem.Allocator, m: *model.Model, pos: usize) !transformer.SSMCheckpoint {
-    return captureWith(allocator, m, pos, true);
+    return captureWith(allocator, m, pos, true, true);
 }
 
-fn captureWith(allocator: std.mem.Allocator, m: *model.Model, pos: usize, share: bool) !transformer.SSMCheckpoint {
+fn captureWith(allocator: std.mem.Allocator, m: *model.Model, pos: usize, share: bool, omit_offload_comp: bool) !transformer.SSMCheckpoint {
     const st = try model.ensureState(m);
     if (st.n != pos) return error.Dsv41CachePositionMismatch;
     const base_slots = dsv41_snapshot.slotCount(m);
@@ -185,7 +192,12 @@ fn captureWith(allocator: std.mem.Allocator, m: *model.Model, pos: usize, share:
     const slots = try allocator.alloc(store.Slot, base_slots + extra);
     defer allocator.free(slots);
     @memset(slots, store.nil_slot);
-    try if (share) dsv41_snapshot.captureStateShared(m, slots[0..base_slots]) else dsv41_snapshot.captureState(m, slots[0..base_slots]);
+    try if (share)
+        dsv41_snapshot.captureStateShared(m, slots[0..base_slots])
+    else if (omit_offload_comp)
+        dsv41_snapshot.captureStateOmittingOffloadComp(m, slots[0..base_slots])
+    else
+        dsv41_snapshot.captureState(m, slots[0..base_slots]);
     if (extra > 0) {
         errdefer for (slots[0..base_slots]) |*sl| dsv41_snapshot.freeSlot(sl);
         try store.captureExtraSlots(st, slots[base_slots..], share, model.stateStream(m));
@@ -635,7 +647,13 @@ pub fn captureCheckpoint(allocator: std.mem.Allocator, xfm: *transformer.Trunk, 
     const m = dsv41_state.modelOf(xfm) orelse return null;
     const lent = model.lendFor(m, dsv41_state.requestOf(ctx));
     defer if (lent) |l| l.end();
-    return if (to_ssd and pos >= kv_disk_cache.MIN_PERSIST_TOKENS) try captureShared(allocator, m, pos) else try capture(allocator, m, pos);
+    if (to_ssd) {
+        return if (pos >= kv_disk_cache.MIN_PERSIST_TOKENS)
+            try captureShared(allocator, m, pos)
+        else
+            try captureOwnedForDisk(allocator, m, pos);
+    }
+    return try capture(allocator, m, pos);
 }
 
 /// Gives the SSD tier this model's split of its restore points.
@@ -762,7 +780,7 @@ pub fn diskLayoutKeyWithLoop(allocator: std.mem.Allocator, config: *const @impor
         pl.size
     else
         1;
-    const key = try layoutKeyWithLoopOffload(allocator, config.drafterOn(), m.attn_nax, m.fused, m.dspark_exact, if (drop) |*d| d else null, @import("../expert_plan.zig").pick_tolerance, m.hc_mix_nax, config.effectiveExpertCacheBias(), tp_world_size, loop_key, m.kv_offload != null or config.kv_offload_active);
+    const key = try layoutKeyWithLoopOffload(allocator, config.drafterOn(), m.attn_nax, m.fused, m.dspark_exact, if (drop) |*d| d else null, @import("../expert_plan.zig").pick_tolerance, m.hc_mix_nax, config.expertCacheBiasLayoutKey(), tp_world_size, loop_key, m.kv_offload != null or config.kv_offload_active);
     if (m.token_map.len == 0) return key;
     defer allocator.free(key);
     return try std.fmt.allocPrint(allocator, "{s}-map{x:0>16}", .{ key, std.hash.XxHash64.hash(0, std.mem.sliceAsBytes(m.token_map)) });
@@ -796,7 +814,9 @@ pub fn layoutKeyWithLoopOffload(allocator: std.mem.Allocator, dspark: bool, attn
     if (dspark and !dspark_exact) try key.appendSlice(allocator, "-dsparkinexact");
     if (drop) |d| try key.print(allocator, "-drop{d}-{x:0>16}", .{ d.n, d.digest() });
     if (pick_tolerance > 0) try key.print(allocator, "-pick{x:0>8}", .{@as(u32, @bitCast(pick_tolerance))});
-    if (cache_bias > 0) try key.print(allocator, "-cbias{x:0>8}", .{@as(u32, @bitCast(cache_bias))});
+    // v2 tag (`-cbias2-`) isolates new biased namespaces (negative-tagged auto keys + raw scalars) from legacy
+    // `-cbias3f19999b` entries where auto could collide with raw float 0x3F19999B.
+    if (cache_bias != 0) try key.print(allocator, "-cbias2-{x:0>8}", .{@as(u32, @bitCast(cache_bias))});
     if (tp_world_size > 1) try key.print(allocator, "-tp{d}", .{tp_world_size});
     if (kv_offload_on) try key.appendSlice(allocator, "-kvoff2");
     if (loop_key.active()) {
@@ -998,8 +1018,8 @@ fn kvOffloadRowCounts(m: *const dsv41_model.Model, pos: usize, counts: *[dsv41_o
 
 /// Snapshots the live state's offloaded `ls.comp` rows at `pos` into the entry's `.kvp` sidecar and
 /// registers it with the tier; a no-op without a KV-offload runtime/slot. Called after the entry's
-/// index record exists (`entry_id`), from write-through and live-flush completion.
-fn commitKvOffloadSidecar(m: *dsv41_model.Model, disk: *kv_disk_cache.DiskTier, entry_id: u64, pos: usize) void {
+/// index record exists (`entry_id`), from write-through, live-flush, and end-of-turn disk commits.
+pub fn commitKvOffloadSidecarFor(m: *dsv41_model.Model, disk: *kv_disk_cache.DiskTier, entry_id: u64, pos: usize) void {
     const rt = m.kv_offload orelse return;
     const st = (model.currentState(m) catch return) orelse return;
     const slot = st.offload_slot orelse return;
@@ -1017,6 +1037,22 @@ fn commitKvOffloadSidecar(m: *dsv41_model.Model, disk: *kv_disk_cache.DiskTier, 
         log.warn("  [dsv41-prefix] .kvp sidecar e{d} adopt failed: {s}\n", .{ entry_id, @errorName(err) });
         disk.dropUnadoptedKvp(entry_id);
     };
+}
+
+/// Arch prefix-seam hook (`arch/prefix.zig:commitKvOffloadSidecar`): snapshots the currently bound
+/// (or single-row) DeepSeek-V4.1 state's offloaded `ls.comp` rows into `<tier.root>/kvp/e<entry_id>.kvp`.
+pub fn commitKvOffloadSidecar(
+    xfm: *transformer.Trunk,
+    _: *KVCache,
+    _: ?*const KVCache,
+    _: usize,
+    tier: *kv_disk_cache.DiskTier,
+    entry_id: u64,
+    limit_pos: usize,
+    _: mlx.mlx_stream,
+) void {
+    const m = dsv41_state.modelOf(xfm) orelse return;
+    commitKvOffloadSidecarFor(m, tier, entry_id, limit_pos);
 }
 
 /// Zero-pool Cooler SSD restore, its plan: `m`'s buffers readied for entry `idx`'s point at `pos` (`restoreBegin`)
@@ -1454,11 +1490,11 @@ const Adapter = struct {
     }
 
     pub fn afterWriteThrough(disk: *kv_disk_cache.DiskTier, m: State, id: u64, pos: usize) void {
-        commitKvOffloadSidecar(m, disk, id, pos);
+        commitKvOffloadSidecarFor(m, disk, id, pos);
     }
 
     pub fn afterFlush(disk: *kv_disk_cache.DiskTier, m: State, f: prefix_controller.FlushResult) void {
-        if (f.id) |id| if (f.top > 0) commitKvOffloadSidecar(m, disk, id, f.top);
+        if (f.id) |id| if (f.top > 0) commitKvOffloadSidecarFor(m, disk, id, f.top);
     }
 
     pub fn logWriteThrough(prompt_len: usize, stage: live_points.Stage, w: prefix_controller.WrittenResult) void {
@@ -1728,10 +1764,18 @@ test "layoutKey: a boot that drops other experts or picks leniently has its own 
     const distinct = [_][]const u8{ full, k8, k8_other, k16, k_lossy, k_lossier, k8_lossy, k_simd, k8_simd, k_composed, k_composed_simd, k_dspark_inexact, k_dspark_composed, k_tp2, k_tp4 };
     for (distinct, 0..) |x, i| for (distinct[i + 1 ..]) |y| try testing.expect(!std.mem.eql(u8, x, y));
 
-    // A cache-biased boot stores states no exact boot may read.
+    // A cache-biased boot stores states no exact boot may read, and `-cbias2-` isolates from legacy `-cbias<hex>` entries
+    // where the old auto sentinel `0x3F19999B` could collide with a raw float override.
     const k_bias = try layoutKey(a, false, true, true, true, null, 0, true, 0.2, 1);
     defer a.free(k_bias);
     try testing.expect(std.mem.startsWith(u8, k_bias, full) and k_bias.len > full.len);
+    const k_legacy_raw = try layoutKey(a, false, true, true, true, null, 0, true, @bitCast(@as(u32, 0x3F19_999B)), 1);
+    defer a.free(k_legacy_raw);
+    try testing.expect(std.mem.indexOf(u8, k_legacy_raw, "-cbias2-3f19999b") != null);
+    try testing.expect(std.mem.indexOf(u8, k_legacy_raw, "-cbias3f19999b") == null);
+    const k_auto_med = try layoutKey(a, false, true, true, true, null, 0, true, -0.70, 1);
+    defer a.free(k_auto_med);
+    try testing.expect(!std.mem.eql(u8, k_auto_med, k_legacy_raw));
 }
 
 test "diskLayoutKey: L-70 separates single-node and TP boots sharing one SSD prefix-cache dir" {
@@ -1982,7 +2026,7 @@ test "dsv41 prefix: extra_rings checkpoint persist/restore round-trip and zero e
     defer cp_loop.deinit(testing.allocator);
     try testing.expectEqual(2 * store.slotCountWithExtra(&c, false, 2), cp_loop.layers.len);
     // Non-loop checkpoint must not restore into a looped state.
-    try testing.expectError(error.Dsv41CheckpointMismatch, restore(&mdl, &cp0, &ids));
+    try expectError(error.Dsv41CheckpointMismatch, restore(&mdl, &cp0, &ids));
 
     // Overwrite all rings and reset position, then restore from cp_loop.
     try writeF32(&mdl.dec_state.?.layers[0].win, 0.0, s);
@@ -2033,7 +2077,7 @@ test "dsv41 prefix: extra_rings checkpoint persist/restore round-trip and zero e
     defer testing.allocator.free(bad_layers);
     bad_layers[2 * (2 * c.layers)].conv_state = bad_ring;
     const bad_cp: transformer.SSMCheckpoint = .{ .pos = 1, .layers = bad_layers };
-    try testing.expectError(error.Dsv41CheckpointMismatch, restore(&mdl2, &bad_cp, &ids));
+    try expectError(error.Dsv41CheckpointMismatch, restore(&mdl2, &bad_cp, &ids));
     try testing.expectEqual(@as(usize, 3), mdl2.dec_state.?.n);
     try testing.expectEqual(@as(f32, 110.0), (try readF32(&mdl2.dec_state.?.extra_rings[0].win, s))[0]);
 
@@ -2044,7 +2088,7 @@ test "dsv41 prefix: extra_rings checkpoint persist/restore round-trip and zero e
     const short_slots = try testing.allocator.alloc(store.Slot, 2 * c.layers);
     @memset(short_slots, store.nil_slot);
     try live.points.append(testing.allocator, .{ .pos = 1, .slots = short_slots });
-    try testing.expectError(error.Dsv41CheckpointMismatch, live.rollback(testing.allocator, &mdl2, 0, &ids));
+    try expectError(error.Dsv41CheckpointMismatch, live.rollback(testing.allocator, &mdl2, 0, &ids));
     try testing.expectEqual(@as(usize, 3), mdl2.dec_state.?.n);
 }
 

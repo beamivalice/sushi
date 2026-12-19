@@ -19,9 +19,16 @@ pub const Hooks = struct {
     pub const diag_env = mtp.diag_env;
     pub const stageBlock = mtp.stageBlock;
 
+    pub fn widthExactFor(is_pair1: bool, has_g17: bool) bool {
+        return !(is_pair1 and has_g17);
+    }
+
     // FAST6-G1, FAST8 and ragged MXFP4 keep the same per-row dot order through eight rows.
-    pub fn widthExact(_: *Trunk) bool {
-        return true;
+    // On G17, PAIR1 uses FP32 decode for m == 1 and INT8 NAX for m >= 2, so multi-row
+    // verification does not share identical arithmetic with single-row decode.
+    pub fn widthExact(xfm: *Trunk) bool {
+        const is_pair1 = if (model.of(xfm)) |m| @import("mistral5_bill.zig").isPair1(&m.config) else |_| false;
+        return widthExactFor(is_pair1, @import("sushi_device").current().has(.matrix_g17));
     }
 
     pub fn copyArm(xfm: *Trunk) ?dr.CopyArm {
@@ -169,20 +176,35 @@ pub const drafterResumeAfterForced = rounds.drafterResumeAfterForced;
 
 test "mistral5 greedy verification keeps adaptive widths through eight rows" {
     var xfm: Trunk = undefined;
+    xfm.arch_state = .{};
     const exact = Hooks.widthExact(&xfm);
     try std.testing.expectEqual(8, Hooks.max_verify_rows);
     try std.testing.expectEqual(null, rounds.drafterFixedRows(.{ .temperature = 0 }, .{
         .min_rows = 1,
         .max_rows = Hooks.max_verify_rows,
     }, false, exact));
+    try std.testing.expect(!Hooks.widthExactFor(true, true));
+    try std.testing.expect(Hooks.widthExactFor(true, false));
+    try std.testing.expect(Hooks.widthExactFor(false, true));
 }
 
 test "mistral5 copy arm and stage meter follow the verify contract" {
     var xfm: Trunk = undefined;
+    xfm.arch_state = .{};
     const arm = Hooks.copyArm(&xfm) orelse return error.MissingCopyArm;
     try std.testing.expectEqual(mtp.max_rows, arm.exact_rows);
     try std.testing.expectEqual(mtp.depth, arm.block);
     try std.testing.expectEqual(mtp.depth, Hooks.copy_narrow);
+    var m: model.Model = undefined;
+    m.config = std.mem.zeroes(@TypeOf(m.config));
+    m.config.pack = .{ .expert_format = .pair1 };
+    xfm.arch_state.mistral5.model = &m;
+    if (@import("sushi_device").current().has(.matrix_g17)) {
+        try std.testing.expect(!Hooks.widthExact(&xfm));
+        try std.testing.expectEqual(@as(?dr.CopyArm, null), Hooks.copyArm(&xfm));
+    } else {
+        try std.testing.expect(Hooks.widthExact(&xfm));
+    }
     const cfg = rounds.meterConfig();
     try std.testing.expectEqualStrings("SUSHI_MISTRAL5_MTP_STAGE_TIMES", cfg.stage_env.?);
     try std.testing.expectEqualStrings("[m5-mtp-stage]", cfg.stage_tag);

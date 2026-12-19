@@ -23,6 +23,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const types = @import("types.zig");
 const timeline = @import("../timeline_trace.zig");
+const expectError = @import("../test_expect.zig").expectError;
 
 pub const PageKey = types.PageKey;
 pub const SlabId = types.SlabId;
@@ -1702,8 +1703,8 @@ test "pool: one flat 4096-aligned buffer, slabs index it, minRequiredSlabs match
     try testing.expectEqual(@intFromPtr(p.backing.ptr) + 3 * 16384, @intFromPtr(p.slabBytes(3).ptr));
     const g: types.PageGeometry = .{ .offloaded_layers = 4, .pinned_tail_slabs_per_layer = 3, .max_unique_pages_per_window = 10, .max_pinned_windows = 2 };
     try testing.expectEqual(@as(u64, 2 * 4 * 3 + 2 * 10 * 2 + 5), Pool.minRequiredSlabs(g, 2, 5));
-    try testing.expectError(error.InvalidGeometry, Pool.init(testing.allocator, .{ .n_slabs = 0 }));
-    try testing.expectError(error.InvalidGeometry, Pool.init(testing.allocator, .{ .n_slabs = 4, .page_bytes = 5000 }));
+    try expectError(error.InvalidGeometry, Pool.init(testing.allocator, .{ .n_slabs = 0 }));
+    try expectError(error.InvalidGeometry, Pool.init(testing.allocator, .{ .n_slabs = 4, .page_bytes = 5000 }));
 }
 
 test "pool: exact LRU evicts the least recently used unpinned resident page" {
@@ -1751,7 +1752,7 @@ test "pool: pinned, filling, soft-pinned and dirty slabs are never evicted; exha
     p.setSoftPin(c.slab, true);
     try testing.expectEqual(State.soft_pinned, p.stateOf(c.slab));
     const t = try p.allocTail(pk(0, 0, 1, 3));
-    try testing.expectError(error.PoolExhausted, p.acquire(pk(0, 0, 1, 99)));
+    try expectError(error.PoolExhausted, p.acquire(pk(0, 0, 1, 99)));
     // Releasing the soft pin and the pin makes room, in LRU order.
     p.setSoftPin(c.slab, false);
     const d = try p.acquire(pk(0, 0, 1, 50));
@@ -2151,7 +2152,7 @@ test "pool: P1 acquirePrefetch evicts probation oldest-first without touching pr
         for (held_pf) |s| p.unpinSlab(s);
     }
     // A 3rd P1 micro-batch for the SAME layer 2 refuses (never self-cannibalizes layer 2 or evicts protected!).
-    try testing.expectError(error.PoolExhausted, p.acquirePrefetch(pk(0, 2, 1, 999)));
+    try expectError(error.PoolExhausted, p.acquirePrefetch(pk(0, 2, 1, 999)));
     // All 32 protected hot pages and all 32 layer-2 prefetched pages remain 100% resident.
     for (0..32) |pg| {
         const s = p.lookupPin(pk(0, 0, 1, @intCast(pg))) orelse return error.ProtectedEvictedByPrefetch;

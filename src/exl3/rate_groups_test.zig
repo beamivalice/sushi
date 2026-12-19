@@ -15,6 +15,7 @@ const riders = @import("riders_gated.zig");
 const shared_trellis = @import("shared_trellis.zig");
 const project_rows = @import("project_rows.zig");
 const policy = @import("policy.zig");
+const expectError = @import("test_expect.zig").expectError;
 
 const Spec = struct {
     hidden: usize = 256,
@@ -880,9 +881,9 @@ test "exl3 rate groups: post-SiLU clamped SwiGLU limit=7 distinguishes gate>7 fr
                 try mlx.check(mlx.mlx_reshape(&sc3, f.scores, &[_]c_int{ 1, @intCast(rows), 2 }, 3, s));
 
                 if (rows == 1) {
-                    try t.expectError(error.InvalidExl3Clamp, root.moePostSiluClamped(s, x3, f.banks[0], ids3, sc3, dec, 0));
-                    try t.expectError(error.InvalidExl3Clamp, root.moePostSiluClamped(s, x3, f.banks[0], ids3, sc3, dec, -7));
-                    try t.expectError(error.InvalidExl3Clamp, root.moePostSiluClamped(s, x3, f.banks[0], ids3, sc3, dec, 129));
+                    try expectError(error.InvalidExl3Clamp, root.moePostSiluClamped(s, x3, f.banks[0], ids3, sc3, dec, 0));
+                    try expectError(error.InvalidExl3Clamp, root.moePostSiluClamped(s, x3, f.banks[0], ids3, sc3, dec, -7));
+                    try expectError(error.InvalidExl3Clamp, root.moePostSiluClamped(s, x3, f.banks[0], ids3, sc3, dec, 129));
                 }
                 const want = try hostTruthClamped(alloc, &f, dec, -7.0);
                 const y = try root.moePostSiluClamped(s, x3, f.banks[0], ids3, sc3, dec, 7);
@@ -1131,6 +1132,8 @@ fn sharedFusedCase(t: std.mem.Allocator, s: mlx.mlx_stream, f: *const Fixture, s
     bound.lane = &lane;
     for (1..kernels.DECODE_ROWS_MAX + 1) |r| try std.testing.expectEqual(rg.sharedRate(se, &f.rb, r), rg.sharedRate(bound, &f.rb, r));
     const nax_active = rg.sharedNaxActive(@intCast(rows), &f.rb, se);
+    const smat_active = rg.sharedSmatActive(@intCast(rows), &f.rb, se);
+    const exact_ref = !nax_active and !smat_active;
     const Variant = struct { first: bool, expert: rg.SharedExpert };
     const all_vars = [_]Variant{
         .{ .first = false, .expert = se },
@@ -1191,7 +1194,7 @@ fn sharedFusedCase(t: std.mem.Allocator, s: mlx.mlx_stream, f: *const Fixture, s
     var ref_fused: []const u8 = &.{};
     for (0..variants.len) |vi| {
         const got_bytes = try sliceOf(cgs[vi]);
-        if (!nax_active) {
+        if (exact_ref) {
             try std.testing.expectEqualSlices(u8, want_bytes, got_bytes);
         } else if (ref_fused.len == 0) {
             ref_fused = got_bytes;
@@ -1211,7 +1214,7 @@ fn sharedFusedCase(t: std.mem.Allocator, s: mlx.mlx_stream, f: *const Fixture, s
         // OutT=.bfloat16 must match f32 fused reduce followed by bf16 cast bit for bit.
         try std.testing.expectEqualSlices(u8, try sliceOf(cwbs[vi]), try sliceOf(cgbs[vi]));
     }
-    if (opts.with_expand) try expandedReduceCase(t, s, f, se, limit, dec, if (nax_active) ref_fused else want_bytes, hidden, rows, seed);
+    if (opts.with_expand) try expandedReduceCase(t, s, f, se, limit, dec, if (!exact_ref) ref_fused else want_bytes, hidden, rows, seed);
 }
 
 fn truncMantissa(v: f32) f32 {
@@ -2121,7 +2124,7 @@ test "exl3 rate groups: adjacent shared rows use one weight walk and match indep
                     .b_first = false,
                 };
                 const shape = (try rg.sharedPart(a, k, "")).launch.tgs;
-                const span: usize = if (rows == 3 or rows == 5 or rows == 6) 3 else 2;
+                const span: usize = @intCast(policy.sharedRowsSpan(@intCast(rows)));
                 try t.expectEqual(@as(c_int, @intCast((rows + span - 1) / span)), shape[1]);
             }
         }
@@ -2453,7 +2456,7 @@ test "exl3 rate groups: sortAndWindows matches groupWindows across expert counts
         const one_slot = [_]u32{0};
         const sa = try host_side.made(mlx.mlx_array_new_data(&one_slot, &.{1}, 1, .uint32));
         defer _ = mlx.mlx_array_free(sa);
-        try t.expectError(error.Exl3RaggedPrefillExperts, rg.sortAndWindows(ms, &rb513, sa, 1, 32));
+        try expectError(error.Exl3RaggedPrefillExperts, rg.sortAndWindows(ms, &rb513, sa, 1, 32));
     }
     {
         var meta16: [16 * rg.META_WORDS]u32 = @splat(0);
@@ -2620,7 +2623,7 @@ test "exl3 rate groups: reduceFused separates bf16 and f32 outputs, rejects zero
         };
 
         // topk < 1 must be refused cleanly.
-        try t.expectError(error.BadExl3Shape, rg.reduceFused(s, ifin, &rb, slots, sc, sdown, se, rows, 0, .bfloat16, null, null, 1));
+        try expectError(error.BadExl3Shape, rg.reduceFused(s, ifin, &rb, slots, sc, sdown, se, rows, 0, .bfloat16, null, null, 1));
 
         // Same (hidden, rows, topk) requested first as bf16 then as f32 must return distinct dtypes (no ReduceKey collision).
         const y_bf = try rg.reduceFused(s, ifin, &rb, slots, sc, sdown, se, rows, topk, .bfloat16, null, null, 1);
@@ -2652,7 +2655,7 @@ test "exl3 rate groups: initPoolsAligned rejects odd alignment and tileMajorCopy
         .{ .slots = 2, .rates = .{ 64, 64, 64 } },
     };
     const dummy = [_]mlx.mlx_array{ .{}, .{}, .{} };
-    try t.expectError(error.Exl3GroupMissing, rg.Ragged.initPoolsAligned(s, 256, 128, &pools, 3, dummy, dummy, dummy));
+    try expectError(error.Exl3GroupMissing, rg.Ragged.initPoolsAligned(s, 256, 128, &pools, 3, dummy, dummy, dummy));
 
     // Build a 2-group aligned Ragged (align_words=256) and verify tileMajorCopy aligns every group offset and matches decode.
     var arena = std.heap.ArenaAllocator.init(t.allocator);
@@ -4048,7 +4051,7 @@ test "exl3 rate groups: moeDecodeClampedWith shared expand is 0-ULP bit-exact an
             const ca = try host_side.made(mlx.mlx_array_new_data(z_c.ptr, &[_]c_int{ 1, 4, 4 }, 3, .float32));
             defer _ = mlx.mlx_array_free(ca);
             kernels.setDecodeParams(dec);
-            try t.expectError(error.BadExl3Shape, rg.moeDecodeClampedWith(s, xb, &f.rb, f.slots, f.scores, f.topk(), .float32, null, null, limit, .{ .expand = .{ .x = xa, .post = pa, .comb = ca } }));
+            try expectError(error.BadExl3Shape, rg.moeDecodeClampedWith(s, xb, &f.rb, f.slots, f.scores, f.topk(), .float32, null, null, limit, .{ .expand = .{ .x = xa, .post = pa, .comb = ca } }));
         }
 
         var lends_warmed: u64 = 0;
@@ -4502,7 +4505,7 @@ test "exl3 rate groups: moeDecodeClampedSharedFusedWith shared_lora matches unfu
             .shared_lora = sl,
         })) orelse return error.TestUnexpectedResult;
         defer _ = mlx.mlx_array_free(got_nax);
-        if (!rg.sharedNaxActive(r, &f.rb, se)) {
+        if (!rg.sharedNaxActive(r, &f.rb, se) and !rg.sharedSmatActive(r, &f.rb, se)) {
             var c_nax = mlx.mlx_array_new();
             defer _ = mlx.mlx_array_free(c_nax);
             try t.expectEqualSlices(u8, pair_b[0], try bytesOf(s, got_nax, &c_nax));
@@ -5727,5 +5730,125 @@ pub fn checkWideVerify(comptime ragged: bool) !void {
                 }
             }
         }
+    }
+}
+
+test "exl3 rate groups: non-NAX shared expert keeps 1..8 bit-exact and runs single-pass SMAT at 9..16 rows" {
+    const t = std.testing;
+    const ms = mlx.gpuStream();
+    if (!mlx.streamIsGpu(ms)) return error.SkipZigTest;
+    const simd_scope = root.device.forceMatrix(false);
+    defer simd_scope.end();
+    const was_eng = mlx.engine.enabled;
+    defer mlx.engine.enabled = was_eng;
+    defer kernels.setDecodeParams(.mul1);
+    defer {
+        rg.prepared_force = null;
+        rg.fused_shared_first = null;
+        rg.shared_nax_off = false;
+    }
+    rg.prepared_force = true;
+    const rates = [_][3]u32{ .{ 24, 24, 24 }, .{ 40, 40, 40 } };
+    const experts = [_]u32{ 4, 4 };
+    const limit: c_int = 10;
+    const dec: exl3.Decode = .{ .codebook = .pair1, .window = .w16 };
+
+    // 1. Cooler (precompiled sushi.metallib) across rows = 1, 2, 3, 4, 5, 8, 9, 12, 16.
+    {
+        const prev_eng = mlx.engine.enabled;
+        defer mlx.engine.enabled = prev_eng;
+        mlx.engine.enabled = true;
+        const es = mlx.engine.stream();
+        const scope = mlx.engine.enter(es);
+        defer scope.end();
+
+        var arena = std.heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        var f = try sharedLayer(arena.allocator(), es, 1024, 512, &rates, &experts, 6, 0x5aa7);
+        defer f.deinit();
+        var se = try sharedOf(&f);
+        defer freeBank(&se.bank);
+
+        for ([_]usize{ 1, 2, 3, 4, 5, 8, 9, 12, 16 }) |rows| {
+            try t.expect(!rg.sharedNaxActive(@intCast(rows), &f.rb, se));
+            try t.expectEqual(rows >= 9, rg.sharedSmatActive(@intCast(rows), &f.rb, se));
+            try f.redraw(arena.allocator(), rows, 400, null, 0x5aa7 + rows);
+            try sharedFusedCase(t.allocator, es, &f, se, 0x5aa7 + rows, .{
+                .all_variants = rows == 4 or rows == 12,
+                .with_expand = rows == 4 or rows == 9 or rows == 16,
+                .first = rows == 8 or rows == 16,
+                .use_bound = true,
+            });
+            if (rows >= 9) {
+                const xb = try rg.cast(es, f.x, .bfloat16);
+                defer _ = mlx.mlx_array_free(xb);
+                kernels.setDecodeParams(se.dec);
+                const want = try separateShared(es, xb, &f.rb, f.slots, f.scores, f.topk(), se, limit, dec);
+                defer _ = mlx.mlx_array_free(want);
+                var cw = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(cw);
+                const want_bytes = try bytesOf(es, want, &cw);
+
+                // `shared_nax_off = true` keeps one-row sum order even at 9..16 rows.
+                var kept_exact: rg.Kept = .{};
+                defer kept_exact.deinit();
+                kernels.setDecodeParams(dec);
+                const got_exact = (try rg.moeDecodeClampedSharedFusedWith(es, xb, &f.rb, f.slots, f.scores, f.topk(), .float32, se, limit, .{
+                    .keep = &kept_exact,
+                    .shared_nax_off = true,
+                })) orelse return error.TestUnexpectedResult;
+                defer _ = mlx.mlx_array_free(got_exact);
+                var cg = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(cg);
+                try t.expectEqualSlices(u8, want_bytes, try bytesOf(es, got_exact, &cg));
+                try t.expectEqual(@as(c_int, 1), kept_exact.shared_nsplit);
+
+                // Default `shared_nax_off = false` uses single-pass split-K SMAT on non-NAX.
+                var kept_fast: rg.Kept = .{};
+                defer kept_fast.deinit();
+                kernels.setDecodeParams(dec);
+                const got_fast = (try rg.moeDecodeClampedSharedFusedWith(es, xb, &f.rb, f.slots, f.scores, f.topk(), .float32, se, limit, .{
+                    .keep = &kept_fast,
+                })) orelse return error.TestUnexpectedResult;
+                defer _ = mlx.mlx_array_free(got_fast);
+                try mlx.check(mlx.mlx_array_eval(got_fast));
+                try t.expectEqual(@as(c_int, 4), kept_fast.shared_nsplit);
+            }
+        }
+
+        // Odd tail row (`rows = 11`) with a lane-first (`pair1`) shared bank covers `EXL3_LANE_FIRST == 1u`
+        // across both `fz_pair_g2_smat` and `fz_down_g2_smat`.
+        var se_pair1 = se;
+        se_pair1.dec = dec;
+        try t.expect(rg.sharedSmatActive(11, &f.rb, se_pair1));
+        try f.redraw(arena.allocator(), 11, 400, null, 0x5aa7 + 11);
+        try sharedFusedCase(t.allocator, es, &f, se_pair1, 0x5aa7 + 11, .{
+            .all_variants = false,
+            .with_expand = true,
+            .first = true,
+            .use_bound = true,
+        });
+    }
+
+    // 2. MLX JIT path verification for `ROWS_SMAT_PREPPED_SOURCE` at `rows = 12`.
+    {
+        const prev_jit = mlx.engine.enabled;
+        defer mlx.engine.enabled = prev_jit;
+        mlx.engine.enabled = false;
+        const scope_jit = host_side.enter(ms);
+        defer scope_jit.end();
+        var arena_jit = std.heap.ArenaAllocator.init(t.allocator);
+        defer arena_jit.deinit();
+        var f_jit = try sharedLayer(arena_jit.allocator(), ms, 1024, 512, &rates, &experts, 6, 0x5ab1);
+        defer f_jit.deinit();
+        var se_jit = try sharedOf(&f_jit);
+        defer freeBank(&se_jit.bank);
+        try f_jit.redraw(arena_jit.allocator(), 12, 400, null, 0x5ab1 + 12);
+        try sharedFusedCase(t.allocator, ms, &f_jit, se_jit, 0x5ab1 + 12, .{
+            .all_variants = false,
+            .with_expand = false,
+            .first = true,
+            .use_bound = true,
+        });
     }
 }

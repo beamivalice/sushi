@@ -44,8 +44,8 @@ test "GLM BF16 individual source preserves shard bytes and leaves dense prefix a
             for (0..512) |i| try t.expectEqual(fixture.value(expert, pi), std.mem.readInt(u16, got[pi * 1024 + i * 2 ..][0..2], .little));
         }
     }
-    try t.expectError(error.ExpertLayerAbsent, store.readExpert(0, 0, &got));
-    try t.expectError(error.ExpertOutOfRange, store.readExpert(3, 4, &got));
+    try expectError(error.ExpertLayerAbsent, store.readExpert(0, 0, &got));
+    try expectError(error.ExpertOutOfRange, store.readExpert(3, 4, &got));
 }
 
 test "GLM FP8 individual source resolves its layout and keeps e4m3 codes and block scales as stored" {
@@ -79,7 +79,7 @@ test "GLM FP8 individual source resolves its layout and keeps e4m3 codes and blo
     try fixture.writeStorage(t.allocator, missing.dir, .fp8_scale, 128, 128, .fp8);
     const missing_path = path_buf[0..try missing.dir.realPath(t.io, &path_buf)];
     try t.expect(layoutOfDirWithFirstMoe(t.allocator, t.io, "glm5_next", missing_path, 4, 3) == null);
-    try t.expectError(error.MissingExpertTensor, QuantStore.openForLayout(t.allocator, missing_path, geometry, .fp8_individual));
+    try expectError(error.MissingExpertTensor, QuantStore.openForLayout(t.allocator, missing_path, geometry, .fp8_individual));
 }
 
 test "GLM BF16 individual source rejects incomplete quantized or malformed banks" {
@@ -100,7 +100,7 @@ test "GLM BF16 individual source rejects incomplete quantized or malformed banks
             .mixed => error.MixedExpertBankGeometry,
             .none => unreachable,
         };
-        try t.expectError(expected, result);
+        try expectError(expected, result);
     }
 }
 

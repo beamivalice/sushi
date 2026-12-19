@@ -5,6 +5,7 @@
 //! One slab = one DSA region = `page_tokens = 8` consecutive tokens of one layer, K and V together, so a single `pread`
 //! lands every plane a sparse attention tile needs. Planes are token-major exactly like the all-RAM row store.
 const std = @import("std");
+const expectError = @import("../test_expect.zig").expectError;
 
 /// Exact byte offsets of every plane inside one slab, shared by the pack kernel, the attention kernels (through
 /// `meta[10..16]`) and the host/billing side (`page_bytes`). Single source of truth: Metal never recomputes offsets.
@@ -171,7 +172,7 @@ test "SlabLayout: planes never overlap, stay 16-byte aligned, and fit the page f
             }
         }
     }
-    try t.expectError(error.Step5SlabLayoutUnsupported, SlabLayout.init(4, 192, 5));
-    try t.expectError(error.Step5SlabLayoutUnsupported, SlabLayout.init(0, 192, 8));
-    try t.expectError(error.Step5SlabLayoutUnsupported, SlabLayout.init(4, 100, 8));
+    try expectError(error.Step5SlabLayoutUnsupported, SlabLayout.init(4, 192, 5));
+    try expectError(error.Step5SlabLayoutUnsupported, SlabLayout.init(0, 192, 8));
+    try expectError(error.Step5SlabLayoutUnsupported, SlabLayout.init(4, 100, 8));
 }

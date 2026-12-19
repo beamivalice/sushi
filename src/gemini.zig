@@ -11,6 +11,7 @@ const json_text = @import("text/json_text.zig");
 const request_parse = @import("request_parse.zig");
 const stop_sequences = @import("stop_sequences.zig");
 const tool_calls_mod = @import("tool_calls.zig");
+const expectError = @import("test_expect.zig").expectError;
 
 /// First non-null JSON value among aliased keys (`a`, then `b`): an explicit JSON
 /// `null` under the camelCase key must not shadow a snake_case (or legacy) alias
@@ -2414,7 +2415,7 @@ test "formatChunk preserves last value for duplicate functionCall arg keys, prop
         var out: std.Io.Writer.Allocating = .init(a);
         defer out.deinit();
         var failing = testing.FailingAllocator.init(a, .{ .fail_index = 0 });
-        try testing.expectError(error.OutOfMemory, writeFunctionCallArgs(&out.writer, failing.allocator(), "{\"k\":\"v\"}"));
+        try expectError(error.OutOfMemory, writeFunctionCallArgs(&out.writer, failing.allocator(), "{\"k\":\"v\"}"));
     }
 
     // thoughts_tokens > completion_tokens clamps thoughtsTokenCount to preserve exact sum identity.

@@ -1,6 +1,7 @@
 const std = @import("std");
 const transfer = @import("cache_transfer.zig");
 const rdma = @import("cache_rdma.zig");
+const expectError = @import("test_expect.zig").expectError;
 const t = std.testing;
 const a = t.allocator;
 
@@ -185,7 +186,7 @@ test "cache envelope carries little-endian token IDs, opaque payload and a trail
         try t.expectEqualSlices(u8, token_bytes[0 .. count * 4], decoded.token_bytes);
         try t.expectEqualSlices(u8, payload[0 .. count * 2], decoded.payload);
         blob[blob.len - 33] ^= 1;
-        try t.expectError(error.BadChecksum, transfer.decode(blob, identity));
+        try expectError(error.BadChecksum, transfer.decode(blob, identity));
     }
 }
 
@@ -215,7 +216,7 @@ test "valid envelope checksum cannot authorize a token count beyond the body" {
     const count_offset = "SUSHICACHE01".len + 4 + 3 * 32;
     std.mem.writeInt(u32, blob[count_offset..][0..4], std.math.maxInt(u32), .little);
     blob[blob.len - 32 ..][0..32].* = hash(blob[0 .. blob.len - 32]);
-    try t.expectError(error.InvalidEnvelope, transfer.decode(blob, identity));
+    try expectError(error.InvalidEnvelope, transfer.decode(blob, identity));
 }
 
 test "export rejects snapshots from before a settings reload" {
@@ -1002,7 +1003,7 @@ test "ParkedExportStore serves HTTP export and RDMA offer while unloaded, fails 
 
     var store: transfer.ParkedExportStore = .{ .allocator = a };
     defer store.deinit(t.io);
-    try t.expectError(error.BadRequest, store.beginPark(t.io, "relative/path", "default-model", identity));
+    try expectError(error.BadRequest, store.beginPark(t.io, "relative/path", "default-model", identity));
     try store.beginPark(t.io, root, "default-model", identity);
     try t.expect(store.exportIdentity(t.io) == null);
     const ids2 = [_]u32{ 7, 8 };
@@ -1117,8 +1118,8 @@ test "ParkedExportStore serves HTTP export and RDMA offer while unloaded, fails 
     const cap_ids = [_]u32{ 1, 2 };
     const cap_payload = "0123456789abcdef"; // 8 + 16 = 24 bytes (fits cap)
     try store.put(t.io, hash(session), .{ .identity = identity, .ids = @constCast(&cap_ids), .payload = @constCast(cap_payload), .import_peak = 4096 });
-    try t.expectError(error.NoHeadroom, store.put(t.io, hash("session-99"), .{ .identity = identity, .ids = @constCast(&cap_ids), .payload = @constCast("x"), .import_peak = 4096 }));
-    try t.expectError(error.IdentityPending, store.load(t.io, a, session, c_budget));
+    try expectError(error.NoHeadroom, store.put(t.io, hash("session-99"), .{ .identity = identity, .ids = @constCast(&cap_ids), .payload = @constCast("x"), .import_peak = 4096 }));
+    try expectError(error.IdentityPending, store.load(t.io, a, session, c_budget));
     store.publish(t.io);
     {
         const loaded = try store.load(t.io, a, session, c_budget);

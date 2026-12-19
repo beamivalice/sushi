@@ -3,6 +3,7 @@ const std = @import("std");
 const rpc = @import("rpc.zig");
 const c = @import("ibv_shim");
 const sut = @import("jaccl.zig");
+const expectError = @import("../test_expect.zig").expectError;
 const f32ToBf16 = sut.f32ToBf16;
 const bf16ToF32 = sut.bf16ToF32;
 const ArrivedRecv = sut.ArrivedRecv;
@@ -159,9 +160,9 @@ test "jaccl: parses TP2, TP4, multi-wire mesh and ring-only JSON topologies" {
     try t.expect(r4.isValidRing(2));
 
     // Invalid diagonal non-null
-    try t.expectError(error.JacclInvalidDevicesJson, parseDevicesJson(a, "[[\"rdma_en4\", \"rdma_en4\"], [\"rdma_en4\", null]]"));
+    try expectError(error.JacclInvalidDevicesJson, parseDevicesJson(a, "[[\"rdma_en4\", \"rdma_en4\"], [\"rdma_en4\", null]]"));
     // Non-square
-    try t.expectError(error.JacclInvalidDevicesJson, parseDevicesJson(a, "[[null, \"rdma_en4\"]]"));
+    try expectError(error.JacclInvalidDevicesJson, parseDevicesJson(a, "[[null, \"rdma_en4\"]]"));
 
     // Multi-wire mesh exceeding RING_MAX_CONNS must be rejected so allSumMultiWire cannot overflow stack arrays.
     var over_wired = try parseDevicesJson(a,
@@ -507,9 +508,9 @@ test "jaccl: Connection postReadyRecv and announceReady fail fast when peer fail
     var fail: FailureState = .{};
     fail.failed.store(true, .release);
     var cn: Connection = .{ .failure = &fail };
-    try std.testing.expectError(error.JacclPeerFailed, cn.postReadyRecv());
+    try expectError(error.JacclPeerFailed, cn.postReadyRecv());
     try std.testing.expectEqual(@as(usize, 0), cn.next_ready_offset);
-    try std.testing.expectError(error.JacclPeerFailed, cn.announceReady());
+    try expectError(error.JacclPeerFailed, cn.announceReady());
     try std.testing.expectEqual(@as(usize, 0), cn.next_ready_offset);
 }
 
@@ -703,7 +704,7 @@ test "jaccl: Connection ready credit offset alternation and CQE accounting" {
     try t.expectEqual(@as(usize, 0), cn.pending_sends);
     try t.expectEqual(@as(usize, 0), done[0]);
     try t.expectEqual(@as(usize, 1), done[1]);
-    try t.expectError(error.JacclUnexpectedSendWc, cn.applyWc(data_send_wc, &done));
+    try expectError(error.JacclUnexpectedSendWc, cn.applyWc(data_send_wc, &done));
 
     // Data recv completions enqueue into arrived FIFO and guard against overflow.
     for (0..RECV_POOL) |slot| {
@@ -716,7 +717,7 @@ test "jaccl: Connection ready credit offset alternation and CQE accounting" {
         }, &done);
     }
     try t.expectEqual(RECV_POOL, cn.arrived_len);
-    try t.expectError(error.JacclRecvQueueOverflow, cn.applyWc(.{
+    try expectError(error.JacclRecvQueueOverflow, cn.applyWc(.{
         .wr_id = RECV_WR << 16,
         .status = 0,
         .opcode = 0,
@@ -1081,7 +1082,7 @@ test "jaccl: sumFourFixed latches failure and drains peer sends on unexpected fi
             fixed_peers[p] = FixedPeer.from(BadPeer, peer);
         }
         var row: [5120]u16 = @splat(f32ToBf16(1.0));
-        try t.expectError(error.JacclUnexpectedFixedSum, sumFourFixed(&fixed_peers, 0, &tx, std.mem.sliceAsBytes(&row), @ptrCast(&row)));
+        try expectError(error.JacclUnexpectedFixedSum, sumFourFixed(&fixed_peers, 0, &tx, std.mem.sliceAsBytes(&row), @ptrCast(&row)));
         try t.expect(failure.failed.load(.acquire));
         for (peers, 0..) |peer, p| {
             if (p == 0) continue;
@@ -1091,7 +1092,7 @@ test "jaccl: sumFourFixed latches failure and drains peer sends on unexpected fi
         // Subsequent calls fail immediately without overwriting tx or posting sends.
         @memset(&tx_mem, 0xaa);
         @memset(&row, f32ToBf16(2.0));
-        try t.expectError(error.JacclPeerFailed, sumFourFixed(&fixed_peers, 0, &tx, std.mem.sliceAsBytes(&row), @ptrCast(&row)));
+        try expectError(error.JacclPeerFailed, sumFourFixed(&fixed_peers, 0, &tx, std.mem.sliceAsBytes(&row), @ptrCast(&row)));
         try t.expectEqual(@as(u8, 0xaa), tx_mem[0]);
         for (peers, 0..) |peer, p| {
             if (p == 0) continue;
@@ -1508,7 +1509,7 @@ test "jaccl: sumFixed and gatherFixed errdefer drains prior slot, clears bucket,
                 gatherFixed(&fp, 0, wire_bytes, &tx, 1, 1, &tracker, null, &input, &out)
             else
                 sumFixed(&fp, 0, wire_bytes, &tx, 1, 1, &tracker, null, &input, &out);
-            try t.expectError(error.JacclSendTooLarge, res);
+            try expectError(error.JacclSendTooLarge, res);
             try t.expect(failure.isFailed());
             try t.expectEqual(@as(usize, 0), tracker.pending[0]);
             try t.expectEqual(@as(usize, 0), tracker.pending[1]);
@@ -1526,7 +1527,7 @@ test "jaccl: sumFixed and gatherFixed errdefer drains prior slot, clears bucket,
                 gatherFixed(&fp, 0, wire_bytes, &tx, 0, 1, &tracker, null, &input, &out)
             else
                 sumFixed(&fp, 0, wire_bytes, &tx, 0, 1, &tracker, null, &input, &out);
-            try t.expectError(error.JacclPeerFailed, res2);
+            try expectError(error.JacclPeerFailed, res2);
         }
 
         // Case 2: JacclUnexpectedFixedSum with tracker != null drains once (not twice), clears bucket, latches failure.
@@ -1555,7 +1556,7 @@ test "jaccl: sumFixed and gatherFixed errdefer drains prior slot, clears bucket,
                 gatherFixed(&fp, 0, wire_bytes, &tx, 0, 0, &tracker, null, &input, &out)
             else
                 sumFixed(&fp, 0, wire_bytes, &tx, 0, 0, &tracker, null, &input, &out);
-            try t.expectError(error.JacclUnexpectedFixedSum, res);
+            try expectError(error.JacclUnexpectedFixedSum, res);
             try t.expect(failure.isFailed());
             try t.expectEqual(@as(usize, 0), tracker.pending[0]);
             try t.expectEqual(@as(?usize, null), tracker.bucket[0]);
@@ -1596,7 +1597,7 @@ test "jaccl: sumFixed and gatherFixed errdefer drains prior slot, clears bucket,
                 gatherFixed(&fp, 0, wire_bytes, &tx, 0, 0, &tracker, &sig, &input, &out)
             else
                 sumFixed(&fp, 0, wire_bytes, &tx, 0, 0, &tracker, &sig, &input, &out);
-            try t.expectError(error.JacclPostRecvFailed, res);
+            try expectError(error.JacclPostRecvFailed, res);
             try t.expect(sig.signalled);
             try t.expectEqual(@as(u32, 42), rdma_val.load(.acquire));
             try t.expect(failure.isFailed());
@@ -1722,13 +1723,13 @@ test "jaccl: M-27 stalled awaitReady/pollEvents hits monotonic deadline and hono
     var fail: FailureState = .{};
     var cn: Connection = .{ .failure = &fail, .timeout_ns = 5 * std.time.ns_per_ms };
     const t0 = Connection.nowNs();
-    try t.expectError(error.JacclCollectiveTimeout, cn.awaitReady(null));
+    try expectError(error.JacclCollectiveTimeout, cn.awaitReady(null));
     const elapsed_ms = @divTrunc(Connection.nowNs() - t0, std.time.ns_per_ms);
     try t.expect(elapsed_ms >= 4 and elapsed_ms < 500);
     try t.expect(fail.isFailed());
     try t.expect(fail.timed_out.load(.acquire));
     // Subsequent waits fail immediately with JacclPeerFailed.
-    try t.expectError(error.JacclPeerFailed, cn.pollEvents(null));
+    try expectError(error.JacclPeerFailed, cn.pollEvents(null));
 
     // 2. External shutdown cancellation aborts a long-deadline awaitReady immediately.
     var cancel_fail: FailureState = .{};
@@ -1743,7 +1744,7 @@ test "jaccl: M-27 stalled awaitReady/pollEvents hits monotonic deadline and hono
     };
     const ct0 = Connection.nowNs();
     const thr = try std.Thread.spawn(.{}, Canceller.run, .{Canceller{ .f = &cancel_fail }});
-    try t.expectError(error.JacclCancelled, cancel_cn.awaitReady(null));
+    try expectError(error.JacclCancelled, cancel_cn.awaitReady(null));
     thr.join();
     try t.expect(@divTrunc(Connection.nowNs() - ct0, std.time.ns_per_ms) < 500);
 
@@ -1769,7 +1770,7 @@ test "jaccl: M-27 stalled awaitReady/pollEvents hits monotonic deadline and hono
         .peer_closed_ctx = &closed_flag,
     };
     const trip_thr = try std.Thread.spawn(.{}, ClosedProbe.trip, .{&closed_flag});
-    try t.expectError(error.JacclTcpClosed, idle_cn.awaitReady(null));
+    try expectError(error.JacclTcpClosed, idle_cn.awaitReady(null));
     trip_thr.join();
     try t.expect(idle_fail.isFailed());
 
@@ -1827,7 +1828,7 @@ test "jaccl: M-29 follower connect retries across full coordinator deadline past
     const dead_addr = try std.fmt.allocPrint(a, "127.0.0.1:{d}", .{dead_port});
     defer a.free(dead_addr);
     const t0 = monotonicMs();
-    try t.expectError(error.JacclCoordinatorTimeout, TcpSideChannel.initWithOptions(a, 1, 2, dead_addr, 60, .{
+    try expectError(error.JacclCoordinatorTimeout, TcpSideChannel.initWithOptions(a, 1, 2, dead_addr, 60, .{
         .initial_wait_ms = 1,
         .max_wait_ms = 2,
     }));
@@ -1845,7 +1846,7 @@ test "jaccl: M-29 follower connect retries across full coordinator deadline past
     };
     const cth = try std.Thread.spawn(.{}, CancelSoon.run, .{CancelSoon{ .flag = &cancel }});
     const ct0 = monotonicMs();
-    try t.expectError(error.JacclCancelled, TcpSideChannel.initWithOptions(a, 1, 2, dead_addr, 5_000, .{
+    try expectError(error.JacclCancelled, TcpSideChannel.initWithOptions(a, 1, 2, dead_addr, 5_000, .{
         .initial_wait_ms = 1,
         .max_wait_ms = 5,
         .cancel = &cancel,
@@ -1898,17 +1899,17 @@ test "jaccl: M-30 loopback TcpSideChannel startup Handshake passes on match and 
     const th2 = try std.Thread.spawn(.{}, Peer.run, .{&p2});
     var sc0_bad = try TcpSideChannel.init(a, 0, 2, addr2, 2_000);
     defer sc0_bad.deinit();
-    try t.expectError(error.SushiTpConfigMismatch, rpc.exchangeHandshake(rpc.Channel.from(TcpSideChannel, &sc0_bad), rpc.Handshake.init(0, 2, cfg_a)));
+    try expectError(error.SushiTpConfigMismatch, rpc.exchangeHandshake(rpc.Channel.from(TcpSideChannel, &sc0_bad), rpc.Handshake.init(0, 2, cfg_a)));
     th2.join();
     try t.expectEqual(@as(?anyerror, error.SushiTpConfigMismatch), p2.err);
 }
 
 test "jaccl: R3W-12 TcpSideChannel validates rank/size and u8 reduce slices accept larger dst" {
     const t = std.testing;
-    try t.expectError(error.JacclInvalidRank, TcpSideChannel.initWithOptions(t.allocator, 0, 0, "127.0.0.1:0", 100, .{}));
-    try t.expectError(error.JacclInvalidRank, TcpSideChannel.initWithOptions(t.allocator, 0, 1, "127.0.0.1:0", 100, .{}));
-    try t.expectError(error.JacclInvalidRank, TcpSideChannel.initWithOptions(t.allocator, 0, MAX_PEERS + 1, "127.0.0.1:0", 100, .{}));
-    try t.expectError(error.JacclInvalidRank, TcpSideChannel.initWithOptions(t.allocator, 2, 2, "127.0.0.1:0", 100, .{}));
+    try expectError(error.JacclInvalidRank, TcpSideChannel.initWithOptions(t.allocator, 0, 0, "127.0.0.1:0", 100, .{}));
+    try expectError(error.JacclInvalidRank, TcpSideChannel.initWithOptions(t.allocator, 0, 1, "127.0.0.1:0", 100, .{}));
+    try expectError(error.JacclInvalidRank, TcpSideChannel.initWithOptions(t.allocator, 0, MAX_PEERS + 1, "127.0.0.1:0", 100, .{}));
+    try expectError(error.JacclInvalidRank, TcpSideChannel.initWithOptions(t.allocator, 2, 2, "127.0.0.1:0", 100, .{}));
 
     const src = [_]u8{ 1, 2, 3, 4 };
     var dst = [_]u8{ 10, 20, 30, 40, 50, 60, 70, 80 };
@@ -1983,13 +1984,13 @@ test "jaccl: a formation ends at its deadline on either rank and leaves no socke
     // Rank 0 listens on the same port every round: a port a failed formation still held would refuse the bind.
     for ([_]u32{ 1, 0, 0, 1, 0 }) |rank| {
         const t0 = monotonicMs();
-        try t.expectError(error.JacclCoordinatorTimeout, JacclGroup.initWithOptions(a, rank, 2, test_two_rank_mesh, addr, true, .{ .deadline_ms = 60 }));
+        try expectError(error.JacclCoordinatorTimeout, JacclGroup.initWithOptions(a, rank, 2, test_two_rank_mesh, addr, true, .{ .deadline_ms = 60 }));
         const took_ms = monotonicMs() - t0;
         try t.expect(took_ms >= 50 and took_ms < 1500);
     }
     // No budget, a negative one, an instant from before the clock started: each ends at once, none waits forever.
     for ([_]FormOptions{ .{ .deadline_ms = 0 }, .{ .deadline_ms = std.math.minInt(i64) }, .{ .deadline_at_ms = 0 }, .{ .deadline_at_ms = -1 } }) |spent| {
-        try t.expectError(error.JacclCoordinatorTimeout, JacclGroup.initWithOptions(a, 0, 2, test_two_rank_mesh, addr, true, spent));
+        try expectError(error.JacclCoordinatorTimeout, JacclGroup.initWithOptions(a, 0, 2, test_two_rank_mesh, addr, true, spent));
     }
     try t.expectEqual(fds, testOpenFds());
 
@@ -2018,13 +2019,13 @@ test "jaccl: cancel ends a formation in flight and stays latched until the owner
         const formed = JacclGroup.initWithOptions(a, rank, 2, test_two_rank_mesh, addr, true, .{ .deadline_ms = 20_000, .failure = &failure });
         const took_ms = monotonicMs() - t0;
         thread.join();
-        try t.expectError(error.JacclCancelled, formed);
+        try expectError(error.JacclCancelled, formed);
         try t.expect(took_ms < 2_000);
         try t.expect(!failure.isFailed() and !failure.timed_out.load(.acquire));
 
-        try t.expectError(error.JacclCancelled, JacclGroup.initWithOptions(a, rank, 2, test_two_rank_mesh, addr, true, .{ .deadline_ms = 20_000, .failure = &failure }));
+        try expectError(error.JacclCancelled, JacclGroup.initWithOptions(a, rank, 2, test_two_rank_mesh, addr, true, .{ .deadline_ms = 20_000, .failure = &failure }));
         failure.reset();
-        try t.expectError(error.JacclCoordinatorTimeout, JacclGroup.initWithOptions(a, rank, 2, test_two_rank_mesh, addr, true, .{ .deadline_ms = 40, .failure = &failure }));
+        try expectError(error.JacclCoordinatorTimeout, JacclGroup.initWithOptions(a, rank, 2, test_two_rank_mesh, addr, true, .{ .deadline_ms = 40, .failure = &failure }));
     }
     try t.expectEqual(fds, testOpenFds());
 }
@@ -2062,13 +2063,13 @@ test "jaccl: side-channel exchanges share one formation deadline" {
     try sc0.barrier();
     // The peer answers nothing more: this exchange ends at the formation deadline, far inside its own 10 s.
     const t0 = monotonicMs();
-    try t.expectError(error.JacclCoordinatorTimeout, sc0.barrier());
+    try expectError(error.JacclCoordinatorTimeout, sc0.barrier());
     try t.expect(monotonicMs() - t0 < 3_000);
     // A formation with a long budget never stretches an exchange past the channel's own timeout.
     sc0.form_deadline_ms = monotonicMs() + 60_000;
     sc0.io_timeout_ms = 100;
     const t1 = monotonicMs();
-    try t.expectError(error.JacclCoordinatorTimeout, sc0.barrier());
+    try expectError(error.JacclCoordinatorTimeout, sc0.barrier());
     try t.expect(monotonicMs() - t1 < 3_000);
     try t.expect(peer.err == null);
 }
@@ -2106,7 +2107,7 @@ test "jaccl: an idle wait settles into sleeps under 1% CPU and ends on cancel" {
     const waited = cn.awaitReady(null);
     const woke_ns = Connection.nowNs();
     thread.join();
-    try t.expectError(error.JacclCancelled, waited);
+    try expectError(error.JacclCancelled, waited);
     try t.expect(woke_ns - later.cancelled_at_ns < 100 * std.time.ns_per_ms);
 }
 
@@ -2234,7 +2235,7 @@ test "jaccl: side-channel sockets never block, and a peer that stopped reading e
     defer a.free(all);
     sc1.form_deadline_ms = monotonicMs() + 200;
     const t0 = monotonicMs();
-    try t.expectError(error.JacclCoordinatorTimeout, sc1.allGather(big, all));
+    try expectError(error.JacclCoordinatorTimeout, sc1.allGather(big, all));
     try t.expect(monotonicMs() - t0 < 3_000);
     try t.expect(leader.err == null);
 }
@@ -2251,7 +2252,7 @@ test "jaccl: a connect still pending ends at the deadline or on cancel, and comp
     while (c.send(pair[0], &chunk, chunk.len, 0) > 0) {}
 
     const t0 = monotonicMs();
-    try t.expectError(error.JacclCoordinatorTimeout, finishConnect(pair[0], t0 + 60, null));
+    try expectError(error.JacclCoordinatorTimeout, finishConnect(pair[0], t0 + 60, null));
     const took_ms = monotonicMs() - t0;
     try t.expect(took_ms >= 50 and took_ms < 1500);
 
@@ -2261,7 +2262,7 @@ test "jaccl: a connect still pending ends at the deadline or on cancel, and comp
     const t1 = monotonicMs();
     const cancelled = finishConnect(pair[0], t1 + 20_000, &failure.cancelled);
     thread.join();
-    try t.expectError(error.JacclCancelled, cancelled);
+    try expectError(error.JacclCancelled, cancelled);
     try t.expect(monotonicMs() - t1 < 1500);
 
     try setNonBlocking(pair[1]);
@@ -2321,15 +2322,15 @@ test "jaccl: rank 0 reports its listener before any follower connects, and a fai
     const taken = try TestTakenPort.open(a);
     defer taken.close(a);
     var blocked: Leader = .{ .addr = taken.addr };
-    try t.expectError(error.JacclTcpBindFailed, blocked.form(a, 200));
+    try expectError(error.JacclTcpBindFailed, blocked.form(a, 200));
     try t.expectEqual(@as(u32, 0), blocked.listening.load(.acquire));
 
     // A group formation hands the same report through, once, even when no follower ever arrives.
     var alone: Leader = .{ .addr = addr };
     const listening: Listening = .{ .ctx = &alone, .ready = Leader.ready };
-    try t.expectError(error.JacclCoordinatorTimeout, JacclGroup.initWithOptions(a, 0, 2, test_two_rank_mesh, addr, true, .{ .deadline_ms = 60, .listening = listening }));
+    try expectError(error.JacclCoordinatorTimeout, JacclGroup.initWithOptions(a, 0, 2, test_two_rank_mesh, addr, true, .{ .deadline_ms = 60, .listening = listening }));
     try t.expectEqual(@as(u32, 1), alone.listening.load(.acquire));
-    try t.expectError(error.JacclCoordinatorTimeout, JacclGroup.initWithOptions(a, 1, 2, test_two_rank_mesh, addr, true, .{ .deadline_ms = 60, .listening = listening }));
+    try expectError(error.JacclCoordinatorTimeout, JacclGroup.initWithOptions(a, 1, 2, test_two_rank_mesh, addr, true, .{ .deadline_ms = 60, .listening = listening }));
     try t.expectEqual(@as(u32, 1), alone.listening.load(.acquire));
 }
 
@@ -2342,15 +2343,15 @@ test "jaccl: a leader cancelled or out of time before it listens opens no listen
 
     // This port refuses a bind, so an attempt that got as far as its listener would answer with the bind error.
     var cancelled: std.atomic.Value(bool) = .init(true);
-    try t.expectError(error.JacclCancelled, TcpSideChannel.initWithOptions(a, 0, 2, taken.addr, 10_000, .{ .cancel = &cancelled, .listening = count.hook() }));
-    try t.expectError(error.JacclCoordinatorTimeout, TcpSideChannel.initWithOptions(a, 0, 2, taken.addr, 10_000, .{ .deadline_at_ms = monotonicMs(), .listening = count.hook() }));
-    try t.expectError(error.JacclTcpBindFailed, TcpSideChannel.initWithOptions(a, 0, 2, taken.addr, 200, .{ .listening = count.hook() }));
+    try expectError(error.JacclCancelled, TcpSideChannel.initWithOptions(a, 0, 2, taken.addr, 10_000, .{ .cancel = &cancelled, .listening = count.hook() }));
+    try expectError(error.JacclCoordinatorTimeout, TcpSideChannel.initWithOptions(a, 0, 2, taken.addr, 10_000, .{ .deadline_at_ms = monotonicMs(), .listening = count.hook() }));
+    try expectError(error.JacclTcpBindFailed, TcpSideChannel.initWithOptions(a, 0, 2, taken.addr, 200, .{ .listening = count.hook() }));
     try t.expectEqual(@as(u32, 0), count.n.load(.acquire));
 
     // The listener is open and the cancel or the deadline lands before the report: still no report.
-    try t.expectError(error.JacclCancelled, reportListening(.{ .cancel = &cancelled, .listening = count.hook() }, monotonicMs() + 10_000));
+    try expectError(error.JacclCancelled, reportListening(.{ .cancel = &cancelled, .listening = count.hook() }, monotonicMs() + 10_000));
     cancelled.store(false, .release);
-    try t.expectError(error.JacclCoordinatorTimeout, reportListening(.{ .cancel = &cancelled, .listening = count.hook() }, monotonicMs()));
+    try expectError(error.JacclCoordinatorTimeout, reportListening(.{ .cancel = &cancelled, .listening = count.hook() }, monotonicMs()));
     try t.expectEqual(@as(u32, 0), count.n.load(.acquire));
     try reportListening(.{ .cancel = &cancelled, .listening = count.hook() }, monotonicMs() + 10_000);
     try t.expectEqual(@as(u32, 1), count.n.load(.acquire));
@@ -2368,14 +2369,14 @@ test "jaccl: a formation given its end instant gets no new window after earlier 
     const end_ms = monotonicMs() + 600;
     sleepMs(400);
     const t0 = monotonicMs();
-    try t.expectError(error.JacclCoordinatorTimeout, JacclGroup.initWithOptions(a, 0, 2, test_two_rank_mesh, addr, true, .{ .deadline_at_ms = end_ms, .listening = count.hook() }));
+    try expectError(error.JacclCoordinatorTimeout, JacclGroup.initWithOptions(a, 0, 2, test_two_rank_mesh, addr, true, .{ .deadline_at_ms = end_ms, .listening = count.hook() }));
     try t.expect(monotonicMs() - t0 < 900);
     try t.expectEqual(@as(u32, 1), count.n.load(.acquire));
 
     // Nothing left at entry: either rank ends at once, and the leader never claims to listen.
     for ([_]u32{ 0, 1 }) |rank| {
         const t1 = monotonicMs();
-        try t.expectError(error.JacclCoordinatorTimeout, JacclGroup.initWithOptions(a, rank, 2, test_two_rank_mesh, addr, true, .{ .deadline_at_ms = t1, .listening = count.hook() }));
+        try expectError(error.JacclCoordinatorTimeout, JacclGroup.initWithOptions(a, rank, 2, test_two_rank_mesh, addr, true, .{ .deadline_at_ms = t1, .listening = count.hook() }));
         try t.expect(monotonicMs() - t1 < 900);
     }
     try t.expectEqual(@as(u32, 1), count.n.load(.acquire));
@@ -2383,7 +2384,7 @@ test "jaccl: a formation given its end instant gets no new window after earlier 
 
     // The side channel takes the instant as given: its longer per-call timeout does not extend it.
     const t2 = monotonicMs();
-    try t.expectError(error.JacclCoordinatorTimeout, TcpSideChannel.initWithOptions(a, 1, 2, addr, 60_000, .{
+    try expectError(error.JacclCoordinatorTimeout, TcpSideChannel.initWithOptions(a, 1, 2, addr, 60_000, .{
         .initial_wait_ms = 1,
         .max_wait_ms = 2,
         .deadline_at_ms = t2 + 60,
@@ -2409,11 +2410,11 @@ test "jaccl: a formation that was cancelled or ran out is refused at its end" {
 
     sc.form_deadline_ms = monotonicMs();
     sleepMs(2);
-    try t.expectError(error.JacclCoordinatorTimeout, sc.endFormation());
+    try expectError(error.JacclCoordinatorTimeout, sc.endFormation());
 
     sc.form_deadline_ms = monotonicMs() + 10_000;
     cancelled.store(true, .release);
-    try t.expectError(error.JacclCancelled, sc.endFormation());
+    try expectError(error.JacclCancelled, sc.endFormation());
     try t.expect(sc.form_deadline_ms != 0);
 }
 
@@ -2915,7 +2916,7 @@ test "jaccl: Connection.applyWc rejects out-of-range SEND_WR buffer index and Tc
             .byte_len = 64,
             .qp_num = 1,
         };
-        try t.expectError(error.JacclUnexpectedSendWc, conn.applyWc(wc, &done));
+        try expectError(error.JacclUnexpectedSendWc, conn.applyWc(wc, &done));
     }
     try t.expectEqual(@as(usize, 2), conn.pending_sends);
     for (done) |d| try t.expectEqual(@as(usize, 0), d);
@@ -2924,7 +2925,7 @@ test "jaccl: Connection.applyWc rejects out-of-range SEND_WR buffer index and Tc
     const taken = try TestTakenPort.open(t.allocator);
     defer taken.close(t.allocator);
     for ([_]i64{ 0, -1, std.math.minInt(i64) }) |expired| {
-        try t.expectError(error.JacclCoordinatorTimeout, TcpSideChannel.initWithOptions(
+        try expectError(error.JacclCoordinatorTimeout, TcpSideChannel.initWithOptions(
             t.allocator,
             0,
             2,
@@ -3180,7 +3181,7 @@ test "jaccl: FailureState.claimFirstLog fires once per failure epoch and resets 
         .peer_rank = 1,
         .wire_idx = 0,
     };
-    try t.expectError(error.JacclCollectiveTimeout, cn.awaitReady(null));
+    try expectError(error.JacclCollectiveTimeout, cn.awaitReady(null));
     try t.expect(fail.isFailed());
     try t.expect(!fail.claimFirstLog());
 }

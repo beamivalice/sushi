@@ -627,3 +627,79 @@ BF16 is read directly, FP8 e4m3 with 128x128 block scales through the `fp8_block
 e8m0 scale per 32) through the MiMo source reader plus a dequant; DeepSeek-V4.1's routed experts (`I8` e2m1 pairs, low nibble
 first, `F8_E8M0` scales, `layers.L.ffn.experts.E.w1|w3|w2`) are the same decode behind `Arch.deepseek_v41`. A fixture pins each
 against the source's own dequant. The dequantized source is the target. A source the reader cannot identify is refused.
+
+## Mistral 5 STQ planning
+
+For Flash, use `bento pack-mistral5-stq --model <source> --capture <calib-dir> --out <dir> --target-bpw 2.4`.
+The 36 trunk MoE banks use mean rates of 2, 2.25, 2.625 and 3 bpw.
+The default W1 bonus splits these into W1/W2 rates of 36/28, 40/32,
+46/38 and 52/44 in sixteenths of a bit. The live-weight target and
+120,000,000,000-byte cap both apply. The cap includes padded channels,
+signs, dense weights, metadata allowances and the separate 2 bpw MTP bank.
+
+`--scrub-floor auto` enables layer floors for Flash 2.4 only. Use `on` to
+apply them to another ladder or `off` to disable them. The planner sums
+live channels before padding across all experts in each trunk layer.
+When at least 50% of channels are dead, every expert gets the highest rate.
+When 25% to under 50% are dead, each gets at least the second highest.
+The planner charges these minima before global Fisher upgrades and returns
+`OverBudget` if the minima cannot fit. Start a fresh output directory
+for older Flash conversions or when changing the effective policy.
+
+Calibration keeps experts resident and writes inputs and routes per
+prefill chunk. Enable MTP when capturing a source with an MTP bank.
+Capture indices follow MoE order, with MTP separate from the trunk.
+Packing loads one layer of capture rows at a time.
+
+### Multi-host layer-range sharding
+
+Use `--layer-range <start>..<end>` (1-based inclusive, matching the printed
+`layer i/N` index where the MTP bank is layer `N`; a single `<n>` is shorthand
+for `<n>..<n>`) to pack a subset of MoE layers on a secondary host into its own
+output directory:
+
+```bash
+SUSHI_ENCODER_CPU_HESSIAN=0 bento pack-mistral5-stq \
+  --model <source> --capture <calib-dir> --out <worker-out> \
+  --target-bpw 2.4 --workers 16 --layer-range 19..37
+```
+
+A `--layer-range` run computes the deterministic full-model rate plan and base
+shard numbering without writing non-expert trunk shards, emits only the
+selected `consolidated-000NN.safetensors` shards plus `.mistral5-stq-metrics.jsonl`,
+and exits before writing `params.json` or `consolidated.safetensors.index.json`.
+Reported stats reflect only the shards, experts, and bytes newly emitted by
+that range run (a fully reused range reports 0 emitted shards/bytes); a full
+finalizing `--resume` run reports full-pack totals.
+An interrupted range can be continued with `--resume --layer-range <start>..<end>`.
+
+To merge worker shards into a primary run, copy each completed
+`consolidated-000NN.safetensors` shard and append its `.mistral5-stq-metrics.jsonl`
+lines into the primary `--out` directory, then run `bento pack-mistral5-stq ... --resume`
+without `--layer-range`. Every shard header records a portable
+`__metadata__.sushi_m5_provenance` digest bound to source files, capture files,
+rate plan, and effective quantization recipe (independent of filesystem inodes
+or mtimes); `--resume` validates every reused shard's header and provenance,
+rewrites `.mistral5-stq-metrics.jsonl` in canonical layer order with recomputed
+cumulative averages, and publishes `params.json` and the consolidated index.
+
+## Mistral 5 STQ indicators
+
+`bento pack-mistral5-stq` appends one provenance-tagged record per newly
+committed layer to `.mistral5-stq-metrics.jsonl` for crash recovery, then
+rewrites the file in canonical layer order at the end of the run (including
+after noncontiguous `--layer-range --resume` passes). W1 and W2 HMSE divide
+total squared projection error by reference energy over routed rows. W2 uses
+the same weighted, quantized hidden rows for both projections. `sqrelu`
+compares the clamped squared-ReLU outputs before routing weights. Rates
+include padded rows. Cumulative values average layers with available records.
+Resume removes duplicate, torn, and foreign-provenance records and skips
+measurements missing from older runs.
+
+`bento probe-mistral5-stq --partial <dir> --base <lossless-pack> --ref <teacher-dir>`
+runs a GPU KLD comparison using the committed PAIR1 layers and the matching
+base checkpoint's remaining MXFP4 banks. Use `--baseline-kld` for the same
+trunk and teacher fixture. The default 0.0052 is for FAST6-G1 Nano.
+The projection scales the positive KLD increase by the fraction of completed
+MoE layers or their Fisher share with `--capture <dir>`. It is an estimate.
+Use a full-pack comparison for the release gate.

@@ -83,20 +83,24 @@ test "drafter rows: the confidence is a probability until the rounds say otherwi
 
 test "drafter rows: drafts that keep losing back the next ones off, doubling to a cap, and a paying block clears it" {
     var p = Policy{};
-    var owed_seen: [12]u32 = undefined;
+    // Establish a measured plain baseline (post-probe) so fast-backoff is active without relying on pre-probe leaks.
+    p.observePlain(40);
+    p.cost.plain_ms = 40;
+    p.cost.plain_measured = true;
+    p.gate.serial_ms = 40;
+    p.gate.edge = 0;
+    var owed_seen: [10]u32 = undefined;
     for (&owed_seen) |*o| {
         while (p.next() == .plain) p.observePlain(40);
         p.observeRound(&.{ -3, -3, -3, -3, -3 }, 1, 0, 6, 40);
         o.* = p.gate.owed;
     }
-    try testing.expectEqualSlices(u32, &.{ 0, 0, 1, 2, 4, 8, 16, 16, 16, 16, 16, 16 }, &owed_seen);
-    var cleared = false;
-    for (0..8) |_| {
-        while (p.next() == .plain) p.observePlain(40);
-        p.observeRound(&.{ 4, 4, 4, 4, 4 }, 6, 5, 6, 108);
-        cleared = cleared or p.gate.period == 1;
-    }
-    try testing.expect(cleared);
+    // Requires min_loss_streak (3) consecutive losing rounds before backing off, then doubles 1 -> 2 -> 4 -> 8 -> 16.
+    try testing.expectEqualSlices(u32, &.{ 0, 0, 1, 2, 4, 8, 16, 16, 16, 16 }, &owed_seen);
+    // A single paying block immediately clears period back to 1 under only_on_loss.
+    while (p.next() == .plain) p.observePlain(40);
+    p.observeRound(&.{ 4, 4, 4, 4, 4 }, 6, 5, 6, 108);
+    try testing.expectEqual(@as(u32, 1), p.gate.period);
 }
 
 test "drafter rows: one dismissed block among paying ones owes no plain step" {
@@ -249,20 +253,40 @@ const fresh_prompt = [_]Logged{
 };
 
 test "drafter rows: a stretch of plain steps ends after the three that price the step afresh when the tripping window pays against them" {
-    var p = Policy{};
     const conf: [5]f32 = @splat(0);
-    for (fresh_prompt) |r| {
-        const want: spec_cost_gate.Action = if (r[2] == 0) .plain else .round;
-        try testing.expectEqual(want, p.next());
-        if (r[2] == 0) p.observePlain(r[3]) else p.observeRound(&conf, r[0], r[1], r[2], r[3]);
+    // 1. On the logged fresh_prompt trace, isolated single-round SSD-miss spikes (rounds 82 & 85) no longer
+    //    inject spurious 1-tick fast_backoff plain steps, and warm-probe margin keeps the paying stream in `.rounds`.
+    {
+        var p = Policy{};
+        var plain_count: usize = 0;
+        for (fresh_prompt) |r| {
+            if (r[2] == 0) continue; // replay only the drafted rounds; let policy schedule its own probes
+            while (p.next() == .plain) {
+                p.observePlain(18.2);
+                plain_count += 1;
+            }
+            p.observeRound(&conf, r[0], r[1], r[2], r[3]);
+        }
+        try testing.expectEqual(@as(usize, 3), plain_count); // only the 3-tick serial probe
+        try testing.expectEqual(@TypeOf(p.gate.mode).rounds, p.gate.mode);
     }
-    // The gate trips here on its early probe's 18 ms; the stretch's own plain steps (the log's next three) price the
-    // step at 22.5 ms, which the 20 ms a token the window paid beats, so the stretch ends after them.
-    for ([_]f32{ 18.5, 20.7, 24.3 }) |ms| {
-        try testing.expectEqual(spec_cost_gate.Action.plain, p.next());
-        p.observePlain(ms);
+
+    // 2. When a genuinely slow window (22 ms/tok) trips `.plain` against a warm early probe (18 ms),
+    //    three fresh plain steps pricing at 23.5 ms trigger `episode_reprice` and resume `.round` on tick 4.
+    var q = Policy{};
+    var steps: usize = 0;
+    while (q.gate.mode != .plain) : (steps += 1) {
+        try testing.expect(steps < 40);
+        switch (q.next()) {
+            .plain => q.observePlain(18.0),
+            .round => q.observeRound(&conf, 3, 1, 5.0, 39.0), // 44 ms / 2 tok = 22 ms/tok > 18 * 1.12
+        }
     }
-    try testing.expectEqual(spec_cost_gate.Action.round, p.next());
+    for ([_]f32{ 18.5, 22.5, 24.5 }) |ms| {
+        try testing.expectEqual(spec_cost_gate.Action.plain, q.next());
+        q.observePlain(ms);
+    }
+    try testing.expectEqual(spec_cost_gate.Action.round, q.next());
 }
 
 test "drafter rows: rounds dearer per token than the plain step it measures stop drafting for the whole stretch" {
@@ -763,13 +787,17 @@ test "drafter rows: draftLimit skips short_drafts clamping on fast resident draf
     try testing.expectEqual(@as(u2, 3), tp4.low_stages);
     try testing.expectEqual(@as(?u32, null), tp4.draftLimit());
 
-    // Streamed drafter (default prior_step = 9 ms): clamps to short_drafts after 3 consecutive accepted < short_drafts
-    // rounds even when draft_ms is ~3.2 ms (< 0.20 * plain_ms), and clears once accepted >= short_drafts.
+    // Streamed drafter (default prior_step = 9 ms): healthy accepted == 1 rounds do NOT advance low_stages
+    // (avoiding trapping ~1.0-1.5 tok/round prompts at short_drafts = 2), while 3 consecutive accepted == 0
+    // rounds still clamp even when draft_ms is ~3.2 ms (< 0.20 * plain_ms) and a single accepted == 1 clears it.
     var slow = Policy.init(.{}, 5);
-    for (0..3) |_| slow.observeRound(&conf, 4, 1, 3.2, 35.0);
+    for (0..4) |_| slow.observeRound(&conf, 4, 1, 3.2, 35.0);
+    try testing.expectEqual(@as(u2, 0), slow.low_stages);
+    try testing.expectEqual(@as(?u32, null), slow.draftLimit());
+    for (0..3) |_| slow.observeRound(&conf, 4, 0, 3.2, 35.0);
     try testing.expectEqual(@as(u2, 3), slow.low_stages);
     try testing.expectEqual(@as(?u32, Policy.short_drafts), slow.draftLimit());
-    slow.observeRound(&conf, 3, 2, 3.2, 32.0);
+    slow.observeRound(&conf, 3, 1, 3.2, 32.0);
     try testing.expectEqual(@as(u2, 0), slow.low_stages);
     try testing.expectEqual(@as(?u32, null), slow.draftLimit());
 }
@@ -995,4 +1023,132 @@ test "drafter rows: PLD-extended rounds preserve draft_ladder promotions without
     pg.observeGroupedRound(conf[0..2], 10, 9);
     pg.observeGroupedRound(conf[0..2], 10, 1);
     try testing.expectEqual(@as(?u32, 5), pg.draftLimit());
+}
+
+test "issue #1147: streamed fast_backoff resets period on winning rounds under only_on_loss and ignores isolated SSD-miss spikes" {
+    const conf = [_]f32{ logit(0.65), logit(0.55), logit(0.45), logit(0.35), logit(0.30) };
+
+    // 1. Under only_on_loss, a winning round while edge < 0 MUST reset period to 1 so the next loss cannot jump to 8/16.
+    var p = Policy.init(.{}, 5);
+    p.cost.plain_ms = 70.0;
+    p.cost.plain_measured = true;
+    p.cost.streamed_backoff_ms = 70.0;
+    p.gate.serial_ms = 70.0;
+    p.gate.edge = -30.0;
+    p.gate.period = 8;
+    p.gate.owed = 0;
+    p.gate.loss_streak = 4;
+    // Winning 1-accept round (2 * 70 - 95 = +45 ms): edge remains negative (-30*0.8 + 45*0.2 = -15), but period & loss_streak reset!
+    p.observeRound(&conf, 3, 1, 5.0, 90.0);
+    try testing.expect(p.gate.edge < 0);
+    try testing.expectEqual(@as(u32, 0), p.gate.owed);
+    try testing.expectEqual(@as(u32, 1), p.gate.period);
+    try testing.expectEqual(@as(u32, 0), p.gate.loss_streak);
+    // Subsequent single SSD-miss losing round does not fire owed because min_loss_streak == 3.
+    p.observeRound(&conf, 3, 0, 5.0, 150.0);
+    try testing.expectEqual(@as(u32, 0), p.gate.owed);
+    try testing.expectEqual(@as(u32, 1), p.gate.period);
+
+    // 2. Interleaved 1-2 round SSD-miss spikes on healthy streamed prose never trigger fast_backoff debt.
+    var q = Policy.init(.{}, 5);
+    q.cost.plain_ms = 70.0;
+    q.cost.plain_measured = true;
+    q.cost.streamed_backoff_ms = 70.0;
+    q.gate.serial_ms = 70.0;
+    q.gate.edge = 35.0;
+    const misses = [_]struct { acc: u32, vms: f32 }{
+        .{ .acc = 0, .vms = 160.0 },
+        .{ .acc = 0, .vms = 155.0 },
+        .{ .acc = 1, .vms = 90.0 },
+        .{ .acc = 2, .vms = 92.0 },
+        .{ .acc = 0, .vms = 165.0 },
+        .{ .acc = 1, .vms = 88.0 },
+    };
+    for (0..30) |i| {
+        const s = misses[i % misses.len];
+        q.observeRound(&conf, 3, s.acc, 5.0, s.vms);
+        try testing.expectEqual(@as(u32, 0), q.gate.owed);
+    }
+}
+
+test "issue #1147: dismissed 1-row drafted blocks never leak plain_measured pre-probe and avoid dismissing profitable d1" {
+    // 1. Pre-probe dismissed round with verify_ms = 38 ms (inside [0.7*28, 1.5*28]) must NOT set plain_measured,
+    //    must NOT enable pre-probe fast_backoff, and must NOT fit step_ms on the next multi-row round.
+    var p = Policy.init(.{}, 5);
+    const conf = [_]f32{ logit(0.55), logit(0.45), logit(0.35), logit(0.25), logit(0.20) };
+    p.observeRound(&conf, 1, 0, 5.0, 38.0);
+    try testing.expect(!p.cost.plain_measured);
+    try testing.expectEqual(@as(u32, 0), p.gate.owed);
+    p.observeRound(&conf, 3, 1, 5.0, 100.0);
+    try testing.expect(!p.cost.plain_measured);
+    try testing.expectApproxEqAbs(p.cost.prior, p.cost.step_ms, 1e-4);
+
+    // Direct observeVerifyBase (dismissed drafted block) also must not flip plain_measured on unpipelined SoloCost.
+    var c = Cost{};
+    c.observeVerifyBase(35.0);
+    try testing.expect(!c.plain_measured);
+    c.observePlain(35.0);
+    try testing.expect(c.plain_measured);
+
+    // 2. Pre-probe streamed Policy avoids dismissing moderate-confidence blocks (p0 = 0.30) to 1 row,
+    //    while still dismissing genuinely hopeless blocks (logit(-2) ~ 0.12).
+    const fresh = Policy.init(.{}, 5);
+    try testing.expectEqual(@as(u32, 2), fresh.rows(&.{ logit(0.30), -3, -3, -3, -3 }));
+    try testing.expectEqual(@as(u32, 1), fresh.rows(&.{ -2, -2, -2, -2, -2 }));
+
+    // 3. Post-probe: when d1 strictly beats 1-row throughput (even within ROW_TIE = 2%), verify 2 rows instead of dismissing.
+    var probed = Policy.init(.{}, 5);
+    probed.cost.plain_ms = 65.0;
+    probed.cost.draft_ms = 5.0;
+    probed.cost.step_ms = 10.0;
+    probed.cost.plain_measured = true;
+    probed.gate.serial_ms = 65.0;
+    // costs[1] = 70, costs[2] = 80 -> break-even p0 = 10/70 = 0.1429; at p0 = 0.155, r2 beats r1 by ~1% (inside ROW_TIE).
+    try testing.expectEqual(@as(u32, 2), probed.rows(&.{ logit(0.155), -4, -4, -4, -4 }));
+    try testing.expectEqual(@as(u32, 1), probed.rows(&.{ logit(0.10), -4, -4, -4, -4 }));
+}
+
+test "issue #1147: streamed SoloCost 5-sample median rejects SSD-miss spikes and healthy bimodal prose stays in rounds" {
+    var p = Policy.init(.{}, 5);
+    const conf = [_]f32{ logit(0.60), logit(0.50), logit(0.40), logit(0.30), logit(0.25) };
+
+    // Simulate 160 rounds of healthy streamed DSv4.1 bimodal prose (~1.15 avg accepted/round) with:
+    // - warm-biased 1-row prefetched serial probe (58 ms vs true ~65 ms steady plain),
+    // - normal 3-row verify = 85 ms (step ~10 ms),
+    // - 20% cold SSD-miss verify spikes (+55 ms -> 140 ms).
+    const pattern = [_]struct { acc: u32, spike: bool }{
+        .{ .acc = 0, .spike = false },
+        .{ .acc = 1, .spike = false },
+        .{ .acc = 2, .spike = false },
+        .{ .acc = 0, .spike = true },
+        .{ .acc = 2, .spike = false },
+        .{ .acc = 1, .spike = false },
+        .{ .acc = 0, .spike = false },
+        .{ .acc = 3, .spike = false },
+        .{ .acc = 1, .spike = true },
+        .{ .acc = 2, .spike = false },
+    };
+    var plain_ticks: usize = 0;
+    var clamped_rounds: usize = 0;
+    for (0..160) |i| {
+        switch (p.next()) {
+            .plain => {
+                p.observePlain(58.0);
+                plain_ticks += 1;
+            },
+            .round => {
+                const pat = pattern[i % pattern.len];
+                const r = p.rows(&conf);
+                try testing.expect(r >= 2);
+                const acc = @min(pat.acc, r - 1);
+                const verify_ms = 65.0 + 10.0 * @as(f32, @floatFromInt(r - 1)) + (if (pat.spike) @as(f32, 55.0) else 0.0);
+                p.observeRound(&conf, r, acc, 5.0, verify_ms);
+                if (p.draftLimit() != null) clamped_rounds += 1;
+            },
+        }
+    }
+    try testing.expectEqual(@TypeOf(p.gate.mode).rounds, p.gate.mode);
+    try testing.expect(p.cost.step_ms < 16.0);
+    try testing.expect(plain_ticks <= 9); // initial probe + periodic reprobes only; zero .plain collapses
+    try testing.expectEqual(@as(usize, 0), clamped_rounds);
 }

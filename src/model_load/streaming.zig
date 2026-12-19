@@ -30,6 +30,7 @@ const admission = @import("../arch/config.zig");
 const load_clock = @import("../load_clock.zig");
 const log = @import("../log.zig");
 const mlx = @import("../mlx.zig");
+const expectError = @import("../test_expect.zig").expectError;
 
 const ModelConfig = model_mod.ModelConfig;
 const CheckpointCatalog = catalog_mod.CheckpointCatalog;
@@ -112,40 +113,36 @@ pub fn ramDefaultFromGeometryWithCedable(
     cedable_bytes: u64,
 ) streaming_budget_mod.RamDefault {
     // A streamed plan's requirement does not read `mtp_on`.
-    const plan = streaming_budget_mod.PreparedBudgetPlanner{
-        .config = config,
+    const limits = bills_machine.defaultBudgetLimitsFor(bills_ledger.ledgerArch(config));
+    const unbound = blk: {
+        if (geom) |g| {
+            break :blk streaming_budget_mod.resolveRamDefaultWithKvOffload(config, g, tier, load_vision, assistant_bytes, limits, null);
+        }
+        const plan = streaming_budget_mod.PreparedBudgetPlanner{
+            .config = config,
+            .geom = null,
+            .vision = load_vision,
+            .assistant = assistant_bytes,
+            .beside = 0,
+            .mtp_on = false,
+        };
+        const resident_beside = streaming_budget_mod.plannedRamDefaultBeside(config);
+        break :blk streaming_budget_mod.ramDefaultBudget(tier, 0, resident_beside, limits, streaming_budget_mod.NeedPlanner.from(streaming_budget_mod.PreparedBudgetPlanner, &plan));
+    };
+    const budget = settle orelse return unbound;
+    var settle_cfg = config.*;
+    if (unbound.kv_offload_slab_bytes) |shrunk| settle_cfg.kv_offload_slab_bytes = shrunk;
+    const settle_plan = streaming_budget_mod.PreparedBudgetPlanner{
+        .config = &settle_cfg,
         .geom = if (geom) |g| g.* else null,
         .vision = load_vision,
         .assistant = assistant_bytes,
         .beside = 0,
         .mtp_on = false,
     };
-    const limits = bills_machine.defaultBudgetLimitsFor(bills_ledger.ledgerArch(config));
-    const plan_src = streaming_budget_mod.BudgetPlanSource.from(streaming_budget_mod.PreparedBudgetPlanner, &plan);
-    var resident_need: u64 = 0;
-    var resident_beside: u64 = 0;
-    const unbound = blk: {
-        if (geom) |g| {
-            const unbounded: u64 = 1 << 50;
-            if (streaming_budget_mod.planFromGeometry(g, config, unbounded, load_vision, assistant_bytes, false) catch null) |p| {
-                var probe_cfg = config.*;
-                streaming_budget_mod.applyStreamingPlan(&probe_cfg, p, unbounded);
-                resident_beside = streaming_budget_mod.plannedRamDefaultBeside(&probe_cfg);
-                if (p.resolved.ledger) |led| if (led.resident) {
-                    resident_need = led.trunk_bytes +| led.mtp_bytes +| led.vision_bytes +| led.pool_bytes +| led.cache_bytes;
-                };
-            } else {
-                resident_beside = streaming_budget_mod.plannedRamDefaultBeside(config);
-            }
-            break :blk streaming_budget_mod.ramDefaultBudgetForPlan(tier, resident_need, resident_beside, limits, plan_src, streaming_budget_mod.NeedPlanner.from(streaming_budget_mod.PreparedBudgetPlanner, &plan));
-        }
-        resident_beside = streaming_budget_mod.plannedRamDefaultBeside(config);
-        break :blk streaming_budget_mod.ramDefaultBudget(tier, resident_need, resident_beside, limits, streaming_budget_mod.NeedPlanner.from(streaming_budget_mod.PreparedBudgetPlanner, &plan));
-    };
-    const budget = settle orelse return unbound;
-    var reader = PreflightReader{ .io = io, .config = config, .cedable_bytes = cedable_bytes };
+    var reader = PreflightReader{ .io = io, .config = &settle_cfg, .cedable_bytes = cedable_bytes };
     const first = reader.read();
-    const needed = plan.needAt(unbound.bytes) orelse 0;
+    const needed = settle_plan.needAt(unbound.bytes) orelse 0;
     if (first) |f| if (f < needed and reader.freeRamBinds()) log.info("[expert-stream] {d:.2} GB available of {d:.2} GB needed at the default ssd budget; waiting while memory is still being released\n", .{
         @as(f64, @floatFromInt(f)) / (1024.0 * 1024.0 * 1024.0),
         @as(f64, @floatFromInt(needed)) / (1024.0 * 1024.0 * 1024.0),
@@ -154,10 +151,12 @@ pub fn ramDefaultFromGeometryWithCedable(
     var give_up_buf: [320]u8 = undefined;
     const gave_up = settled.giveUpLine(&give_up_buf);
     if (gave_up.len > 0) log.info("[expert-stream] {s}\n", .{gave_up});
-    if (geom != null) {
-        return streaming_budget_mod.ramDefaultAtLoadForPlan(tier, resident_need, resident_beside, limits, plan_src, reader.readings);
+    if (geom) |g| {
+        return streaming_budget_mod.resolveRamDefaultWithKvOffload(config, g, tier, load_vision, assistant_bytes, limits, reader.readings);
     }
-    return streaming_budget_mod.ramDefaultAtLoad(tier, resident_need, resident_beside, limits, plan_src, reader.readings);
+    const resident_beside = streaming_budget_mod.plannedRamDefaultBeside(config);
+    const plan_src = streaming_budget_mod.BudgetPlanSource.from(streaming_budget_mod.PreparedBudgetPlanner, &settle_plan);
+    return streaming_budget_mod.ramDefaultAtLoad(tier, 0, resident_beside, limits, plan_src, reader.readings);
 }
 
 /// The budget a DeepSeek load takes from its Mac's RAM tier. The planner is asked what holding every routed expert
@@ -180,7 +179,7 @@ pub fn withRamDefaultFromGeometryWithCedable(io: std.Io, config: *const ModelCon
     const d = ramDefaultFromGeometryWithCedable(io, config, geom, tier.?, load_vision, assistant_bytes, settle, cedable_bytes);
     var buf: [256]u8 = undefined;
     if (d.bound_by.len > 0) log.warn("{s}\n", .{streaming_budget_mod.stepDownLine(&buf, d)});
-    return .{ .bytes = d.bytes, .origin = .ram_default, .setting_ignored = false, .wired_limit_mb = d.wired_limit_mb, .resident = d.resident };
+    return .{ .bytes = d.bytes, .origin = .ram_default, .setting_ignored = false, .wired_limit_mb = d.wired_limit_mb, .resident = d.resident, .kv_offload_slab_bytes = d.kv_offload_slab_bytes };
 }
 
 /// The one place a streamed load with no flag and no setting takes its budget: every load path that takes `--ssd-budget-gb`
@@ -191,7 +190,7 @@ pub fn withRamDefault(io: std.Io, allocator: std.mem.Allocator, config: *const M
     const d = ramDefaultFor(io, allocator, config, model_dir, tier.?, load_vision, assistant_bytes, settle);
     var buf: [256]u8 = undefined;
     if (d.bound_by.len > 0) log.warn("{s}\n", .{streaming_budget_mod.stepDownLine(&buf, d)});
-    return .{ .bytes = d.bytes, .origin = .ram_default, .setting_ignored = false, .wired_limit_mb = d.wired_limit_mb, .resident = d.resident };
+    return .{ .bytes = d.bytes, .origin = .ram_default, .setting_ignored = false, .wired_limit_mb = d.wired_limit_mb, .resident = d.resident, .kv_offload_slab_bytes = d.kv_offload_slab_bytes };
 }
 
 /// Computes `StreamingGeometry` once from an already-opened `CheckpointCatalog` (zero shard FDs opened).
@@ -574,10 +573,14 @@ pub fn resolveStreamingBudgetPlan(
             try computeStreamingGeometryForDir(io, allocator, req.model_dir, req.config);
     };
     budget = try withRamDefaultFromGeometryWithCedable(io, req.config, &geom, budget, tier, req.load_vision, assistant_bytes, req.settle_budget, req.cedable_bytes);
+    if (budget.kv_offload_slab_bytes) |shrunk| if (req.config.kv_offload_active and shrunk < req.config.kv_offload_slab_bytes) {
+        log.info("[kv-offload] slab pool shrunk from {d} MiB to {d} MiB to keep all routed experts resident\n", .{ req.config.kv_offload_slab_bytes >> 20, shrunk >> 20 });
+        req.config.kv_offload_slab_bytes = shrunk;
+    };
     var planned_pack: ?streaming_budget_mod.StreamingPack = null;
     var origin_buf: [160]u8 = undefined;
     const mtp_on = if (req.profile == .kld) false else settings.mtpChoiceFor(req.mtp_flag, req.config).on;
-    const resolved_stream: struct { plan: streaming_budget_mod.StreamingPlan, weights_budget: u64 } = if (budget.mode == .total_memory) blk: {
+    const resolved_stream: struct { plan: streaming_budget_mod.StreamingPlan, weights_budget: u64, kv_offload_slab_bytes: u64 } = if (budget.mode == .total_memory) blk: {
         // Stamp the active total-memory budget onto a planning copy BEFORE `packFromGeometry` so
         // `admission.residentExtra` (e.g. headroom-gated host RowCaches) prices the exact tier runtime will allocate.
         var plan_cfg = req.config.*;
@@ -619,7 +622,7 @@ pub fn resolveStreamingBudgetPlan(
                 if (streaming_budget_mod.streamedChunkTradeLine(&ct_buf, ev)) |ct| log.info("{s}\n", .{ct});
                 var td_buf: [256]u8 = undefined;
                 if (streaming_budget_mod.residentContextTradeDownLine(&td_buf, budget.tenths, budget.bytes, ev)) |td| log.info("{s}\n", .{td});
-                break :blk .{ .plan = ev.plan, .weights_budget = ev.breakdown.weights_budget_bytes };
+                break :blk .{ .plan = ev.plan, .weights_budget = ev.breakdown.weights_budget_bytes, .kv_offload_slab_bytes = ev.config.kv_offload_slab_bytes };
             },
         }
     } else blk: {
@@ -650,11 +653,15 @@ pub fn resolveStreamingBudgetPlan(
                 if (led.resident) ", every routed expert resident" else "",
             });
         }
-        break :blk .{ .plan = p, .weights_budget = budget.bytes };
+        break :blk .{ .plan = p, .weights_budget = budget.bytes, .kv_offload_slab_bytes = req.config.kv_offload_slab_bytes };
     };
 
     const plan = resolved_stream.plan;
     const effective_weights_budget = resolved_stream.weights_budget;
+    if (req.config.kv_offload_active and resolved_stream.kv_offload_slab_bytes < req.config.kv_offload_slab_bytes) {
+        log.info("[kv-offload] slab pool shrunk from {d} MiB to {d} MiB to keep all routed experts resident\n", .{ req.config.kv_offload_slab_bytes >> 20, resolved_stream.kv_offload_slab_bytes >> 20 });
+        req.config.kv_offload_slab_bytes = resolved_stream.kv_offload_slab_bytes;
+    }
     streaming_budget_mod.applyStreamingPlan(req.config, plan, effective_weights_budget);
     if (budget.mode == .total_memory) req.config.expert_memory_budget_tenths = budget.tenths;
     var expert_source_assigned = false;
@@ -1023,7 +1030,7 @@ test "resolveBudgetChecked and resolveStreamingBudgetPlan: shared conflict, KLD 
         cfg.overrides.budget_settings_conflict = true;
         var rbuf: [640]u8 = undefined;
         var rlen: usize = 0;
-        try testing.expectError(error.ConflictingBudgetSettings, streaming_budget_mod.resolveBudgetChecked(&cfg, 0, 0, &rbuf, &rlen));
+        try expectError(error.ConflictingBudgetSettings, streaming_budget_mod.resolveBudgetChecked(&cfg, 0, 0, &rbuf, &rlen));
         try testing.expectEqualStrings(streaming_budget_mod.budget_settings_conflict_msg, rbuf[0..rlen]);
     }
 
@@ -1091,7 +1098,7 @@ test "resolveBudgetChecked and resolveStreamingBudgetPlan: shared conflict, KLD 
         const checked = try streaming_budget_mod.resolveBudgetChecked(&cfg, 160, 0, null, null);
         try testing.expect(checked.streamed);
         var settle: bills_machine.SettleBudget = .{};
-        try testing.expectError(error.ExpertStreamingMtpUnsupported, resolveStreamingBudgetPlan(io, a, .{
+        try expectError(error.ExpertStreamingMtpUnsupported, resolveStreamingBudgetPlan(io, a, .{
             .profile = .kld,
             .model_dir = root,
             .config = &cfg,

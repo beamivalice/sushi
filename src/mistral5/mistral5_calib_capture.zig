@@ -1,5 +1,6 @@
 //! Resident calibration. Binary streams share the token offset committed in calib_meta.json.
 const std = @import("std");
+const expectError = @import("../test_expect.zig").expectError;
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 
@@ -555,14 +556,14 @@ pub fn testCaptureLayout() !void {
     try std.testing.expectEqual(2, result.value.tokens);
     try std.testing.expectEqualSlices(f64, &.{ 0.5, 0, 12.5 }, &result.value.layers.@"0");
     try std.testing.expectEqual(result.value.layers.@"0", result.value.mtp_0);
-    try std.testing.expectError(error.CaptureMismatch, Capture.open(a, io, tmp.dir, shape, "model", "other"));
+    try expectError(error.CaptureMismatch, Capture.open(a, io, tmp.dir, shape, "model", "other"));
 }
 
 pub fn testCaptureOptions() !void {
     const opts = try kld.parseArgs(&.{ "capture", "--model", "/m", "--prompts", "/p", "--out", "/o", "--layer-major", "--tokens", "2", "--max-windows", "3", "--no-template" });
     try std.testing.expectEqual(3, opts.limit);
     var out: kld.Out = .{ .silent = true };
-    try std.testing.expectError(error.InvalidCalibrationOptions, run(std.testing.allocator, std.testing.io, opts, &out));
+    try expectError(error.InvalidCalibrationOptions, run(std.testing.allocator, std.testing.io, opts, &out));
 }
 
 pub fn testDisabledRows() !void {
@@ -581,8 +582,8 @@ pub fn testDisabledRows() !void {
         });
         try s.finish(&.{&.{1}});
     }
-    try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "head-in.bf16", .{}));
-    try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "mtp-in-00.bf16", .{}));
+    try expectError(error.FileNotFound, tmp.dir.access(io, "head-in.bf16", .{}));
+    try expectError(error.FileNotFound, tmp.dir.access(io, "mtp-in-00.bf16", .{}));
     const json = try tmp.dir.readFileAlloc(io, "fisher-experts.json", a, .limited(1024));
     defer a.free(json);
     const parsed = try std.json.parseFromSlice(std.json.Value, a, json, .{});
@@ -590,7 +591,7 @@ pub fn testDisabledRows() !void {
     if (parsed.value != .object) return error.InvalidFisherJson;
     try std.testing.expect(parsed.value.object.get("mtp_0") == null);
     try tmp.dir.writeFile(io, .{ .sub_path = "weights-00.f32", .data = "" });
-    try std.testing.expectError(error.ShortCapture, Capture.open(a, io, tmp.dir, shape, "m", "key"));
+    try expectError(error.ShortCapture, Capture.open(a, io, tmp.dir, shape, "m", "key"));
 }
 
 pub fn testPromptWindows() !void {
@@ -645,8 +646,38 @@ fn testTokenBackfill() !void {
         \\{"prompt_index":0,"tokens":1,"offset":0}
         \\{"prompt_index":1,"tokens":2,"offset":1}
     });
-    try std.testing.expectError(error.CaptureMismatch, backfillTokens(a, io, model, prompts, tmp.dir));
+    try expectError(error.CaptureMismatch, backfillTokens(a, io, model, prompts, tmp.dir));
     const bytes = try tmp.dir.readFileAlloc(io, "tokens.bin", a, .limited(64));
     defer a.free(bytes);
     try std.testing.expectEqualSlices(u8, &.{ 2, 0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0 }, bytes);
+}
+
+pub fn testFlashCapture() !void {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const shape: Shape = .{ .num_layers = 36, .num_experts = 512, .top_k = 10, .latent = 1536, .dim = 5632, .mtp = true, .head = false };
+    var s = try Capture.open(t.allocator, t.io, tmp.dir, shape, "flash", "key");
+    defer s.close();
+    const input: [1536]u16 = @splat(0x3f80);
+    const ids = [_]u32{ 511, 0, 1, 2, 3, 4, 5, 6, 7, 8 };
+    const weights: [10]f32 = @splat(0.5);
+    for (0..shape.banks()) |i| {
+        const energy: [10]f32 = @splat(@floatFromInt(i + 1));
+        try s.rows(i, &input, &ids, &weights, &energy);
+    }
+    try s.commit(1, 1);
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "windows.jsonl", .data =
+        \\{"prompt_index":0,"tokens":1,"offset":0}
+    });
+    try s.finish(&.{&.{1}});
+    for ([_][]const u8{ "mlp-in-35.bf16", "mtp-in-00.bf16", "routes-35.u32", "mtp-weights-00.f32" }, [_]usize{ 3072, 3072, 40, 40 }) |name, size|
+        try t.expectEqual(size, (try tmp.dir.statFile(t.io, name, .{})).size);
+    const raw = try tmp.dir.readFileAlloc(t.io, "fisher-experts.json", t.allocator, .limited(1 << 20));
+    defer t.allocator.free(raw);
+    const parsed = try std.json.parseFromSlice(struct { layers: std.json.ArrayHashMap([]f32), mtp_0: []f32 }, t.allocator, raw, .{ .ignore_unknown_fields = true });
+    defer parsed.deinit();
+    try t.expectEqual(36, parsed.value.layers.map.count());
+    try t.expectEqual(9, parsed.value.layers.map.get("35").?[511]);
+    try t.expectEqual(9.25, parsed.value.mtp_0[511]);
 }

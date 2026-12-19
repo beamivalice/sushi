@@ -26,6 +26,7 @@ const spec_types = @import("../spec_types.zig");
 const tokenizer_mod = @import("../text/tokenizer.zig");
 const trunk = @import("../trunk.zig");
 const registry = @import("registry.zig");
+const expectError = @import("../test_expect.zig").expectError;
 
 const ModelConfig = model.ModelConfig;
 const Trunk = trunk.Trunk;
@@ -227,6 +228,8 @@ pub const RuntimeTraits = struct {
 
     // Optional MoE routing hooks.
     moe_router_logits: ?*const fn (*Trunk, mlx.mlx_array, *const trunk.MoeMlpWeights) anyerror!?mlx.mlx_array = null,
+    /// Optional live cache-bias hot-update hook for archs whose stream engine does not live on `Trunk.expert_stream`.
+    apply_cache_bias: ?*const fn (*Trunk, f32, ?[]const u8, bool, bool) bool = null,
     moe_bias_routing: ?*const fn (*const Trunk, mlx.mlx_array, mlx.mlx_array) anyerror!Trunk.MoeRouting = null,
     moe_widens_router: ?*const fn (*const ModelConfig) bool = null,
 
@@ -554,7 +557,7 @@ test "traits: make validates defaults, exact pass-through, widens non-optional r
         .refs = .{ .ssd_budget_below_vision = "low budget" },
     });
     var t: Trunk = undefined;
-    try testing.expectError(error.Boom, d.f.?(&t));
+    try expectError(error.Boom, d.f.?(&t));
     try testing.expectEqual(@as(?u64, 7), try d.g.?(&cfg));
     try testing.expectEqualStrings("low budget", d.refs.ssd_budget_below_vision.?);
     try testing.expectEqual(@as(?[]const u8, null), d.refs.exl3_rate_groups_unsupported);

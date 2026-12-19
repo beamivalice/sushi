@@ -18,6 +18,7 @@ const tokenizer_mod = @import("../text/tokenizer.zig");
 const step5_vision = @import("step5_vision.zig");
 const step5_encode_plan = @import("step5_encode_plan.zig");
 const step5_fixtures = @import("step5_fixtures.zig");
+const expectError = @import("../test_expect.zig").expectError;
 
 pub const mode = .step5;
 
@@ -890,13 +891,13 @@ test "step5 media: preproc bounds overflow, squareSide has no 728 fallback, and 
     // 3. decodeImageChecked returns exact error causes instead of swallowing them into null.
     const cfg = testConfig();
     const vp = preproc(&cfg);
-    try testing.expectError(error.InvalidImageDimensions, decodeImageChecked(a, &.{}, 0, 16, vp));
-    try testing.expectError(error.InvalidImageBuffer, decodeImageChecked(a, &.{ 0, 1, 2 }, 4, 4, vp));
+    try expectError(error.InvalidImageDimensions, decodeImageChecked(a, &.{}, 0, 16, vp));
+    try expectError(error.InvalidImageBuffer, decodeImageChecked(a, &.{ 0, 1, 2 }, 4, 4, vp));
 
     // OOM is preserved by decodeImageChecked.
     var rgb: [4 * 4 * 3]u8 = @splat(128);
     var fail = testing.FailingAllocator.init(a, .{ .fail_index = 0 });
-    try testing.expectError(error.OutOfMemory, decodeImageChecked(fail.allocator(), &rgb, 4, 4, vp));
+    try expectError(error.OutOfMemory, decodeImageChecked(fail.allocator(), &rgb, 4, 4, vp));
 
     // 4. OpenAI CLIP normalization check on pure black and pure white pixels.
     var tiny_cfg = testConfig();
@@ -1056,7 +1057,7 @@ test "step5 media: expandImage wraps overview with <im_start>/<im_end> and place
         defer out.deinit(a);
         var items: std.ArrayList(Span) = .empty;
         defer items.deinit(a);
-        try testing.expectError(error.MediaLayoutUnsupported, expandImage(a, &out, &items, &cfg, null, .{ .pixels = &.{}, .width = 512, .height = 512, .grid_h = 52, .grid_w = 52 }, img_tok));
+        try expectError(error.MediaLayoutUnsupported, expandImage(a, &out, &items, &cfg, null, .{ .pixels = &.{}, .width = 512, .height = 512, .grid_h = 52, .grid_w = 52 }, img_tok));
     }
 }
 

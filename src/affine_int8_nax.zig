@@ -13,6 +13,7 @@ const log = @import("log.zig");
 const model_mod = @import("model.zig");
 const nax_gate = @import("nax_gate.zig");
 const test_support = @import("test_support.zig");
+const expectError = @import("test_expect.zig").expectError;
 const testing = std.testing;
 
 /// Minimum batch row count where zero-copy INT8 NAX prefill beats stock/DQ on M5.
@@ -3939,7 +3940,7 @@ test "affine_int8_nax: swigluSigTable refuses active arena miss without double-f
     {
         try core.beginNarrow();
         errdefer core.abortNarrow();
-        try testing.expectError(error.CacheFillDry, swigluSigTable(s, .bfloat16, testing.allocator));
+        try expectError(error.CacheFillDry, swigluSigTable(s, .bfloat16, testing.allocator));
         try testing.expect(!swigluSigTableCached(1, .bfloat16));
         try core.endNarrow();
     }

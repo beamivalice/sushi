@@ -23,6 +23,7 @@ const greedy = contract.greedy;
 const Generator = @import("generate.zig").Generator;
 const mtp_round = @import("mtp_round.zig");
 const prefill_job = @import("prefill_job.zig");
+const expectError = @import("test_expect.zig").expectError;
 const Tokenizer = @import("text/tokenizer.zig").Tokenizer;
 const SamplingParams = @import("sampler.zig").SamplingParams;
 const ContractOf = contract.ContractOf;
@@ -89,8 +90,22 @@ test "cooler contract: a decode after a long Cooler prefill grows the engine's p
                     while (try gen.next(testing.allocator)) |_| steps += 1;
                     mlx.engine.close();
                     const grew = mlx.engine.poolHeldPeak(.process) -| in0;
-                    const cap = @import("arch/handle.zig").restCap(&ld.config);
-                    if (grew > cap) std.debug.print("cooler contract: {d} decode steps after a {d}-token prefill grew the pool {d} KB over its {d} KB resting cap\n", .{ steps, len, grew >> 10, cap >> 10 });
+                    const is_ledger = @import("billing/ledger_plan.zig").ledgerArch(&ld.config);
+                    const cap = if (is_ledger)
+                        @import("arch/handle.zig").restCap(&ld.config)
+                    else blk: {
+                        const bp = @import("billing/policy.zig");
+                        const step_scratch: u64 = if (bp.billingOf(&ld.config).request_bill) |f| sblk: {
+                            const kv_bits = bp.defaultKvBits(&ld.config);
+                            const warm = bp.WarmPrefix{ .matched_tokens = len };
+                            const with_step = f(&ld.config, len, @intCast(steps), kv_bits, 1, warm) orelse break :sblk 0;
+                            const state_only = f(&ld.config, len, @intCast(steps), kv_bits, 0, warm) orelse break :sblk 0;
+                            break :sblk with_step -| state_only;
+                        } else 0;
+                        break :blk bp.BILL_MARGIN_BYTES +| step_scratch;
+                    };
+                    if (!is_ledger) try testing.expect(Sheet.now().in_use <= in0);
+                    if (grew > cap) std.debug.print("cooler contract: {d} decode steps after a {d}-token prefill grew the pool {d} KB over its {d} KB {s}\n", .{ steps, len, grew >> 10, cap >> 10, if (is_ledger) "resting cap" else "decode cap" });
                     try testing.expect(grew <= cap);
                 }
             };
@@ -267,7 +282,7 @@ test "cooler contract: a prompt token id outside the model's vocabulary is refus
         fn run(comptime C: type, dir: []const u8, ids: []const u32) !void {
             const cooler = try heldLoad(C, dir);
             const past: u32 = @intCast(cooler.config.vocab_size);
-            try testing.expectError(error.PromptTokenOutOfVocab, greedy(cooler, &.{ ids[0], past }, 1));
+            try expectError(error.PromptTokenOutOfVocab, greedy(cooler, &.{ ids[0], past }, 1));
         }
     }.run);
 }
@@ -1756,7 +1771,7 @@ test "cooler contract: a prefill unit that fails leaves the request before its f
             // The client leaves between two chunks: the next unit fails, and nothing of the job is left for a retry
             // to resume over a cache it no longer matches.
             slot.cancelled.store(true, .release);
-            try testing.expectError(error.Cancelled, scheduler.prefillUnit(sch, slot));
+            try expectError(error.Cancelled, scheduler.prefillUnit(sch, slot));
             try testing.expect(slot.prefillDriver().?.job == null and slot.prefillDriver().?.phase == .restore);
             try testing.expectEqual(@as(u32, 0), slot.prefillDriver().?.hot_matched);
         }
@@ -2035,7 +2050,7 @@ test "cooler contract: PrefillJob cancel_flag salvages checkpoints into cancelle
                 const cp_count = job.ssm_checkpoints.items.len;
                 const cp_pos = job.ssm_checkpoints.items[0].pos;
                 cancelled.store(true, .release);
-                try testing.expectError(error.Cancelled, job.step(0));
+                try expectError(error.Cancelled, job.step(0));
                 try testing.expectEqual(.failed, job.phase);
                 try testing.expectEqual(forwarded, sink.forwarded);
                 try testing.expectEqual(cp_count, sink.checkpoints.len);

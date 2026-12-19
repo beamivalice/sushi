@@ -22,6 +22,7 @@ const w_mod = @import("dsv41_weights.zig");
 const catalog = @import("../metallib_catalog.zig");
 const metal_def = @import("../metal_def.zig");
 const io_util = @import("../io_util.zig");
+const expectError = @import("../test_expect.zig").expectError;
 
 fn catalogDtype(dt: mlx.mlx_dtype) ?catalog.Dtype {
     return switch (dt) {
@@ -300,6 +301,11 @@ pub fn router(sc: *Scope, ctx: MoeCtx, li: usize, h: A, img: A, bos: BosBias, mi
             try kernels.gateLogitsNax(sc, h, ly.gate_w)
         else
             try gateLogitsWide(sc, h, ly.gate_w);
+        // `--expert-cache-bias auto`: real decode-width picks feed the per-layer gap calibrator in score space.
+        if (rows <= 16 and img.ctx == null and li < c.layers and plan_api.session.mode != .dry) switch (ctx.experts.*) {
+            .hook => |hk| sampleRouterGaps(sc.a, hk, li, logits, c.experts, false),
+            else => {},
+        };
         var r = if (mix) |mx| blk: {
             if (mx.sp != null or mx.z.ctx == null) break :blk try kernels.route(sc, logits, bias, K, norm, c.route_scale);
             // The FFN stage's mixes are split in the router's launch, and a resident layer's slots are mapped in it.
@@ -322,6 +328,11 @@ pub fn router(sc: *Scope, ctx: MoeCtx, li: usize, h: A, img: A, bos: BosBias, mi
     }
     const logits = try gateLogitsWide(sc, h, ly.gate_w); // [L, E]
     const scores = try sc.op1(mlx.mlx_sqrt, try sc.op2(mlx.mlx_logaddexp, logits, try sc.f(0)));
+    // `--expert-cache-bias auto`: real decode-width picks feed the per-layer gap calibrator in score space.
+    if (rows <= 16 and img.ctx == null and li < c.layers and plan_api.session.mode != .dry) switch (ctx.experts.*) {
+        .hook => |hk| sampleRouterGaps(sc.a, hk, li, scores, c.experts, true),
+        else => {},
+    };
     const idx = try w_mod.topkRows(sc, ctx.fused, try sc.add(scores, bias), K);
     var wts = try sc.takeAlong(scores, idx, -1);
     if (norm) wts = try sc.div(wts, try sc.add(try sc.sum(wts, -1, true), try sc.f(1e-20)));
@@ -361,6 +372,38 @@ pub fn gateLogitsWide(sc: *Scope, h: A, w: A) !A {
         tile.* = try sc.slice(try sc.matmul(padded, wt), 0, 0, hi - lo);
     }
     return if (n_tiles == 1) tiles[0] else sc.concat(tiles, 0);
+}
+
+/// Router score transform matching `dsv41_seg_ffn_in` (`sqrt(softplus(x))`), safe for any finite f32.
+fn sqrtSoftplus(x: f32) f32 {
+    if (std.math.isNan(x) or x == std.math.inf(f32)) return x;
+    return @sqrt(@max(x, 0) + std.math.log1p(@exp(-@abs(x))));
+}
+
+/// Feeds decode-width router scores (`sqrt(softplus(z))`, the native space where `cache_bias` is added) to
+/// `Hook.gap_sample`. Converts raw logits on the host when `is_scores` is false so `router` and `segFfnIn`
+/// produce identical score-space gaps across Cooler and MLX.
+fn sampleRouterGaps(allocator: std.mem.Allocator, hk: w_mod.Experts.Hook, li: usize, arr: A, experts: usize, is_scores: bool) void {
+    const active = hk.gap_sample_active orelse return;
+    const gs = hk.gap_sample orelse return;
+    if (!active(hk.ctx, li)) return;
+    const vals = sc_mod.hostResultF32Async(arr) catch return;
+    if (is_scores) {
+        gs(hk.ctx, li, vals, experts);
+        return;
+    }
+    if (experts < 2) return;
+    const rows = vals.len / experts;
+    var stack_buf: [1024]f32 = undefined;
+    const row_buf: []f32 = if (experts <= stack_buf.len)
+        stack_buf[0..experts]
+    else
+        allocator.alloc(f32, experts) catch return;
+    defer if (experts > stack_buf.len) allocator.free(row_buf);
+    for (0..rows) |r| {
+        for (vals[r * experts ..][0..experts], row_buf) |x, *dst| dst.* = sqrtSoftplus(x);
+        gs(hk.ctx, li, row_buf, experts);
+    }
 }
 
 /// The router's logits and picks, for tests that compare two forwards: a pick may differ only where scores tie.
@@ -452,6 +495,12 @@ pub fn segFfnIn(sc: *Scope, ctx: MoeCtx, li: usize, x_attn: A, a: A, expanded: b
         eps,
         map,
     );
+    // --expert-cache-bias auto: the fused kernel already wrote router scores (`sqrt(softplus(z))`); sample
+    // them (throttled per layer by the engine) so plain decode calibrates without unfusing anything.
+    if (li < c.layers and plan_api.session.mode != .dry and sfi.scores.ctx != null) switch (ctx.experts.*) {
+        .hook => |hk| sampleRouterGaps(sc.a, hk, li, sfi.scores, c.experts, true),
+        else => {},
+    };
     return .{
         .x1 = sfi.x1,
         .h2 = sfi.h2,
@@ -542,6 +591,10 @@ fn sharedBankRaw(ly: *const Layer) ?exl3.rate_groups.SharedExpert {
     };
 }
 
+fn sharedNaxOff(rows: exl3.project_rows.Mode) bool {
+    return rows.exact and !rows.wide and !exl3.kernels.gemmNaxOn();
+}
+
 fn routedWithShared(sc: *Scope, sl: SharedLayer, out_dt: mlx.mlx_dtype, limit: c_int, rb: *const exl3.Ragged, x: A, flat: A, scores: A, k: c_int, expand: ?Expand, keep: ?*exl3.rate_groups.Kept, allow_shared_lora: bool) !?A {
     const ly = sl.ly;
     const has_lora = w_mod.sharedLora(ly);
@@ -590,14 +643,14 @@ fn routedWithShared(sc: *Scope, sl: SharedLayer, out_dt: mlx.mlx_dtype, limit: c
         };
         shared_lora = cfg;
     }
-    // `shared_nax` runs the same `16x32x16` NAX MMA and fixed split-K across `rows = 1..16`, so rows
-    // keep their one-row bytes at every width even under `sc.rows.exact`. Only `5..16`-row routed NAX
-    // changes sum order relative to 1-row decode and stays gated on `lm_head_nax`.
+    // `shared_smat` engages at `9..16` rows under `.wide` matching trunk `ROWS_SMAT`, while non-`.wide`
+    // `.exact` stays on exact SIMD `SHARED_ROWS_COOP_SOURCE`.
+    // Only `5..16`-row routed NAX changes routed sum order relative to 1-row decode and stays gated on `lm_head_nax`.
     const allow_routed_nax = sc.rows.lm_head_nax and dim(x, 0) >= @as(usize, @intCast(exl3.policy.ROUTED_NAX_I8_MIN_ROWS));
     const y = try exl3.rate_groups.moeDecodeClampedSharedFusedWith(sc.s, x, rb, flat, scores, k, out_dt, se, limit, .{
         .expand = epi,
         .keep = keep,
-        .shared_nax_off = false,
+        .shared_nax_off = sharedNaxOff(sc.rows),
         .routed_nax_off = sc.rows.exact and !allow_routed_nax,
         .shared_lora = shared_lora,
     }) orelse return null;
@@ -2607,6 +2660,43 @@ test "dsv41 non-BOS classification, bias selection and override" {
     for ([_][]const u8{ "0", "false", "OFF" }) |s| try t.expect(!cfg_mod.guardEnabledWith(s));
 }
 
+test "dsv41 sharedNaxOff preserves shared_smat under exact wide and keeps non-wide exact on SIMD" {
+    const t = std.testing;
+    const os: exl3.device.Os = .{ .major = 26, .minor = 4 };
+    const m4 = exl3.device.Profile.from("applegpu_g16s", os, false);
+    const m5 = exl3.device.Profile.from("applegpu_g17d", os, false);
+    const geo: exl3.policy.Geometry = .{ .hidden = 5120, .inter = 2304, .experts = 384, .topk = 6, .tile_major = true };
+    const wide_rows: exl3.project_rows.Mode = .{ .exact = true, .wide = true };
+    const strict_exact: exl3.project_rows.Mode = .{ .exact = true, .wide = false };
+
+    {
+        const sc = exl3.device.forceMatrix(false);
+        defer sc.end();
+        try t.expect(!sharedNaxOff(wide_rows));
+        try t.expect(sharedNaxOff(strict_exact));
+        for ([_]c_int{ 9, 12, 16 }) |r| {
+            const dp_wide = exl3.policy.decodePolicy(.ungated_fused, geo, r, r * 6, m4, true, .{ .shared_nax_off = sharedNaxOff(wide_rows) });
+            try t.expect(dp_wide.shared_smat);
+            try t.expect(!dp_wide.shared_nax);
+            const dp_exact = exl3.policy.decodePolicy(.ungated_fused, geo, r, r * 6, m4, true, .{ .shared_nax_off = sharedNaxOff(strict_exact) });
+            try t.expect(!dp_exact.shared_smat);
+            try t.expect(!dp_exact.shared_nax);
+        }
+        const dp_8 = exl3.policy.decodePolicy(.ungated_fused, geo, 8, 8 * 6, m4, true, .{ .shared_nax_off = sharedNaxOff(wide_rows) });
+        try t.expect(!dp_8.shared_smat);
+        try t.expectEqual(@as(c_int, 4), dp_8.shared_rows_span);
+    }
+    {
+        const sc = exl3.device.forceMatrix(true);
+        defer sc.end();
+        try t.expect(!sharedNaxOff(wide_rows));
+        try t.expect(!sharedNaxOff(strict_exact));
+        const dp_nax = exl3.policy.decodePolicy(.ungated_fused, geo, 12, 12 * 6, m5, true, .{ .shared_nax_off = sharedNaxOff(strict_exact) });
+        try t.expect(dp_nax.shared_nax);
+        try t.expect(!dp_nax.shared_smat);
+    }
+}
+
 test "dsv41 non-BOS mask precedence, deduplication and bounds" {
     const testing = std.testing;
     const release_config = cfg_mod.release_config;
@@ -2626,7 +2716,7 @@ test "dsv41 non-BOS mask precedence, deduplication and bounds" {
     defer testing.allocator.free(top);
     const invalid_bos = try std.mem.replaceOwned(u8, testing.allocator, nested, "\"bos_token_id\": 0", "\"bos_token_id\": null");
     defer testing.allocator.free(invalid_bos);
-    try testing.expectError(error.UnsupportedDsv41Config, cfg_mod.parseText(invalid_bos));
+    try expectError(error.UnsupportedDsv41Config, cfg_mod.parseText(invalid_bos));
     const over = try cfg_mod.parseText(top);
     try testing.expectEqual(42, over.bos_token_id);
     try testing.expectEqual(0, over.non_bos_mask.layerSlice(15).len);
@@ -2634,6 +2724,17 @@ test "dsv41 non-BOS mask precedence, deduplication and bounds" {
     for ([_][]const u8{ "null", "[]", "{\"40\":[1]}", "{\"-1\":[]}", "{\"1_2\":[]}", "{\"1\":1}", "{\"1\":[-1]}", "{\"1\":[384]}", "{\"1\":[1.5]}", "{\"1\":[0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16]}" }) |bad| {
         const json = try std.fmt.allocPrint(testing.allocator, "{{\"non_bos_expert_mask\":{s},{s}", .{ bad, release_config[1..] });
         defer testing.allocator.free(json);
-        try testing.expectError(error.UnsupportedDsv41Config, cfg_mod.parseText(json));
+        try expectError(error.UnsupportedDsv41Config, cfg_mod.parseText(json));
     }
+}
+
+test "dsv41 sqrtSoftplus matches sqrt(log1p(exp(x))) across finite, extreme, and non-finite inputs" {
+    const testing = std.testing;
+    try testing.expectApproxEqAbs(@sqrt(@log(@as(f32, 2.0))), sqrtSoftplus(0.0), 1e-6);
+    try testing.expectApproxEqAbs(@sqrt(@as(f32, 25.0)), sqrtSoftplus(25.0), 1e-5);
+    try testing.expectApproxEqAbs(@sqrt(std.math.log1p(@exp(@as(f32, -3.0)))), sqrtSoftplus(-3.0), 1e-6);
+    try testing.expectEqual(@as(f32, 0.0), sqrtSoftplus(-1000.0));
+    try testing.expectEqual(@as(f32, 0.0), sqrtSoftplus(-std.math.inf(f32)));
+    try testing.expect(std.math.isPositiveInf(sqrtSoftplus(std.math.inf(f32))));
+    try testing.expect(std.math.isNan(sqrtSoftplus(std.math.nan(f32))));
 }

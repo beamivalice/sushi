@@ -8,6 +8,7 @@ const model_parse = @import("../model_parse.zig");
 const model_weights = @import("../model_weights.zig");
 const shared = @import("../arch/cooler_pipelines.zig");
 const dsv41_loop = @import("dsv41_loop.zig");
+const expectError = @import("../test_expect.zig").expectError;
 
 const ModelConfig = model_mod.ModelConfig;
 
@@ -583,14 +584,14 @@ test "dsv41 setSeats: resizes idle seats in place and refuses when held or parke
     // Held seat refuses live resize without corrupting existing seats.
     var dummy_req: dsv41_model.Request = .{};
     m.seats[0].holder = &dummy_req;
-    try testing.expectError(error.Dsv41SeatsInUse, dsv41_model.setSeats(&m, 3));
+    try expectError(error.Dsv41SeatsInUse, dsv41_model.setSeats(&m, 3));
     try testing.expectEqual(@as(usize, 2), m.seats.len);
     m.seats[0].holder = null;
 
     // Parked live state refuses live resize.
     const parked_state: @TypeOf(m.seats[1].req.state.?) = undefined;
     m.seats[1].req.state = parked_state;
-    try testing.expectError(error.Dsv41SeatsInUse, dsv41_model.setSeats(&m, 3));
+    try expectError(error.Dsv41SeatsInUse, dsv41_model.setSeats(&m, 3));
     try testing.expectEqual(@as(usize, 2), m.seats.len);
     m.seats[1].req.state = null;
 }

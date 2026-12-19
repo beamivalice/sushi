@@ -4,6 +4,7 @@ const pool_mod = @import("pool.zig");
 const format = @import("sushi_exl3").format;
 const encode = @import("encode.zig");
 const st = @import("safetensors.zig");
+const expectError = @import("test_expect.zig").expectError;
 
 extern "c" fn dpotrf_(uplo: *u8, n: *c_int, a: [*]f64, lda: *c_int, info: *c_int) c_int;
 
@@ -129,7 +130,7 @@ inline fn fwhtVecF64(v: *[had_vecs64]HadVec64) void {
 
 /// Keep all seven stages on a 128-column panel. Contiguous SIMD butterflies
 /// apply the vertical transform without materializing a transposed matrix.
-fn hadamardRows(comptime T: type, m: []T, rows: usize, cols: usize) void {
+pub fn hadamardRows(comptime T: type, m: []T, rows: usize, cols: usize) void {
     const V = if (T == f64) HadVec64 else HadVec;
     const lanes = @typeInfo(V).vector.len;
     const scale: T = 1.0 / @sqrt(@as(T, had_dim));
@@ -166,7 +167,7 @@ fn hadamardRows(comptime T: type, m: []T, rows: usize, cols: usize) void {
     }
 }
 
-fn hadamardCols(comptime T: type, m: []T, rows: usize, cols: usize) void {
+pub fn hadamardCols(comptime T: type, m: []T, rows: usize, cols: usize) void {
     if (comptime T == f32) return hadamardColsF32(m, rows, cols);
     if (comptime T == f64) return hadamardColsF64(m, rows, cols);
     var v: [had_dim]T = undefined;
@@ -1386,21 +1387,21 @@ test "quantize: in, out, rate, window and slice length are refused before any bu
     defer t.allocator.free(so);
     @memset(si, 1);
     @memset(so, 1);
-    try t.expectError(error.GeometryUnsupported, quantizeTensor(t.allocator, wide, h192, 192, 128, si, so, .{ .n = 32 }, dec, .never));
-    try t.expectError(error.EmptyTensor, quantizeTensor(t.allocator, w[0..0], h128[0..0], 0, 0, si[0..0], so[0..0], .{ .n = 32 }, dec, .never));
-    try t.expectError(error.ShapeMismatch, quantizeTensor(t.allocator, w[0..10], h128, 128, 128, si[0..128], so, .{ .n = 32 }, dec, .never));
-    try t.expectError(error.RateUnsupported, quantizeTensor(t.allocator, w, h128, 128, 128, si[0..128], so, .{ .n = 15 }, dec, .never));
-    try t.expectError(error.RateUnsupported, quantizeTensor(t.allocator, w, h128, 128, 128, si[0..128], so, .{ .n = 130 }, dec, .never));
-    try t.expectError(error.WindowUnsupported, quantizeTensor(t.allocator, w, h128, 128, 128, si[0..128], so, .{ .n = 32 }, .{ .codebook = .spec1, .window = .w11, .table = spec1_tid }, .never));
-    try t.expectError(error.WindowUnsupported, quantizeNamed(t.allocator, w, h128, 128, 128, 1, "gate", .{ .n = 32 }, .{ .codebook = .spec1, .window = .w8, .table = spec1_tid }, .never));
-    try t.expectError(error.CodebookUnsupported, quantizeTensor(t.allocator, w, h128, 128, 128, si[0..128], so, .{ .n = 32 }, .{ .codebook = .mcg, .window = .w15 }, .never));
-    try t.expectError(error.CodebookUnsupported, quantizeTensor(t.allocator, w, h128, 128, 128, si[0..128], so, .{ .n = 32 }, .{ .codebook = .mul1, .window = .w15 }, .never));
-    try t.expectError(error.GeometryUnsupported, ldlFactor(t.allocator, h128[0 .. 20 * 20], 20));
+    try expectError(error.GeometryUnsupported, quantizeTensor(t.allocator, wide, h192, 192, 128, si, so, .{ .n = 32 }, dec, .never));
+    try expectError(error.EmptyTensor, quantizeTensor(t.allocator, w[0..0], h128[0..0], 0, 0, si[0..0], so[0..0], .{ .n = 32 }, dec, .never));
+    try expectError(error.ShapeMismatch, quantizeTensor(t.allocator, w[0..10], h128, 128, 128, si[0..128], so, .{ .n = 32 }, dec, .never));
+    try expectError(error.RateUnsupported, quantizeTensor(t.allocator, w, h128, 128, 128, si[0..128], so, .{ .n = 15 }, dec, .never));
+    try expectError(error.RateUnsupported, quantizeTensor(t.allocator, w, h128, 128, 128, si[0..128], so, .{ .n = 130 }, dec, .never));
+    try expectError(error.WindowUnsupported, quantizeTensor(t.allocator, w, h128, 128, 128, si[0..128], so, .{ .n = 32 }, .{ .codebook = .spec1, .window = .w11, .table = spec1_tid }, .never));
+    try expectError(error.WindowUnsupported, quantizeNamed(t.allocator, w, h128, 128, 128, 1, "gate", .{ .n = 32 }, .{ .codebook = .spec1, .window = .w8, .table = spec1_tid }, .never));
+    try expectError(error.CodebookUnsupported, quantizeTensor(t.allocator, w, h128, 128, 128, si[0..128], so, .{ .n = 32 }, .{ .codebook = .mcg, .window = .w15 }, .never));
+    try expectError(error.CodebookUnsupported, quantizeTensor(t.allocator, w, h128, 128, 128, si[0..128], so, .{ .n = 32 }, .{ .codebook = .mul1, .window = .w15 }, .never));
+    try expectError(error.GeometryUnsupported, ldlFactor(t.allocator, h128[0 .. 20 * 20], 20));
     var enc = try encode.Encoder.init(t.allocator, .{ .n = 32 }, dec);
     defer enc.deinit();
-    try t.expectError(error.GeometryUnsupported, globalScale(t.allocator, &enc, .spec1, wide, 192, 128));
-    try t.expectError(error.ShapeMismatch, globalScale(t.allocator, &enc, .spec1, w[0..10], 128, 128));
-    try t.expectError(error.EmptyTensor, globalScale(t.allocator, &enc, .spec1, w[0..0], 0, 0));
+    try expectError(error.GeometryUnsupported, globalScale(t.allocator, &enc, .spec1, wide, 192, 128));
+    try expectError(error.ShapeMismatch, globalScale(t.allocator, &enc, .spec1, w[0..10], 128, 128));
+    try expectError(error.EmptyTensor, globalScale(t.allocator, &enc, .spec1, w[0..0], 0, 0));
 }
 
 test "quantize: the lower Cholesky factor reproduces a symmetric positive definite matrix and names a failing pivot" {
@@ -2301,9 +2302,9 @@ test "quantize: dampDiagonal and ldlFactorDamped handle empty, nonfinite, and no
         try t.expectEqual(@as(f64, 0.0), dampDiagonal(&h, 16));
         try t.expectEqual(@as(f32, 0.0), h[1 * 16 + 1]);
         try t.expectEqual(@as(f32, 2.0), h[2 * 16 + 2]);
-        try t.expectError(error.HessianNotPositiveDefinite, ldlFactorDamped(t.allocator, &h, 16, 0.0));
-        try t.expectError(error.HessianNotPositiveDefinite, ldlFactorDamped(t.allocator, &h, 16, std.math.nan(f64)));
-        try t.expectError(error.HessianNotPositiveDefinite, ldlFactorDamped(t.allocator, &h, 16, std.math.inf(f64)));
+        try expectError(error.HessianNotPositiveDefinite, ldlFactorDamped(t.allocator, &h, 16, 0.0));
+        try expectError(error.HessianNotPositiveDefinite, ldlFactorDamped(t.allocator, &h, 16, std.math.nan(f64)));
+        try expectError(error.HessianNotPositiveDefinite, ldlFactorDamped(t.allocator, &h, 16, std.math.inf(f64)));
         // Confirm zero retry bumps touched finite diagonals when damped_mean is NaN/+Inf.
         try t.expectEqual(@as(f32, 2.0), h[2 * 16 + 2]);
     }
@@ -2312,14 +2313,14 @@ test "quantize: dampDiagonal and ldlFactorDamped handle empty, nonfinite, and no
     var h_bal: [16 * 16]f32 = @splat(0);
     for (0..16) |i| h_bal[i * 16 + i] = if (i < 8) -1.0 else 1.0;
     try t.expectEqual(@as(f64, 0.0), dampDiagonal(&h_bal, 16));
-    try t.expectError(error.HessianNotPositiveDefinite, ldlFactorDamped(t.allocator, &h_bal, 16, 0.0));
+    try expectError(error.HessianNotPositiveDefinite, ldlFactorDamped(t.allocator, &h_bal, 16, 0.0));
 
     // Retry exhaustion witness diag(-1, 3, 1, ..., 1): fails cleanly after max_cholesky_retries.
     var h_exh: [16 * 16]f32 = @splat(0);
     h_exh[0] = -1.0;
     h_exh[1 * 16 + 1] = 3.0;
     for (2..16) |i| h_exh[i * 16 + i] = 1.0;
-    try t.expectError(error.HessianNotPositiveDefinite, ldlFactor(t.allocator, &h_exh, 16));
+    try expectError(error.HessianNotPositiveDefinite, ldlFactor(t.allocator, &h_exh, 16));
 }
 
 // Proof-anchored regression for `proof/bento-ldlq/BlockLdlqAlgebra.lean` (`aligned16`, `partial_tile_hazard`, `full_feedback`).
@@ -2327,9 +2328,9 @@ test "quantize: low-level ldlFactorDamped and ldlq reject empty, unaligned, and 
     const t = std.testing;
     var h17: [17 * 17]f32 = @splat(0);
     for (0..17) |i| h17[i * 17 + i] = 1.0;
-    try t.expectError(error.EmptyTensor, ldlFactorDamped(t.allocator, h17[0..0], 0, 1.0));
-    try t.expectError(error.GeometryUnsupported, ldlFactorDamped(t.allocator, &h17, 17, 1.0));
-    try t.expectError(error.ShapeMismatch, ldlFactorDamped(t.allocator, h17[0..10], 16, 1.0));
+    try expectError(error.EmptyTensor, ldlFactorDamped(t.allocator, h17[0..0], 0, 1.0));
+    try expectError(error.GeometryUnsupported, ldlFactorDamped(t.allocator, &h17, 17, 1.0));
+    try expectError(error.ShapeMismatch, ldlFactorDamped(t.allocator, h17[0..10], 16, 1.0));
 
     const dec = format.Decode{ .codebook = .spec1, .window = .w12, .table = @import("sushi_exl3").codebook_tables.indexOf("spec1-w15") };
     var enc = try encode.Encoder.init(t.allocator, .{ .n = 32 }, dec);
@@ -2340,13 +2341,13 @@ test "quantize: low-level ldlFactorDamped and ldlq reject empty, unaligned, and 
     var packed_buf: [32]u16 = @splat(0);
     var recon_bad: [16]f32 = @splat(0);
 
-    try t.expectError(error.EmptyTensor, ldlq(t.allocator, &enc, inner17[0..0], l17[0..0], 0, 16, packed_buf[0..0], null));
-    try t.expectError(error.EmptyTensor, ldlq(t.allocator, &enc, inner17[0..0], l17[0..0], 16, 0, packed_buf[0..0], null));
-    try t.expectError(error.GeometryUnsupported, ldlq(t.allocator, &enc, &inner17, l17[0 .. 16 * 16], 16, 17, &packed_buf, null));
-    try t.expectError(error.GeometryUnsupported, ldlq(t.allocator, &enc, &inner17, &l17, 17, 16, &packed_buf, null));
-    try t.expectError(error.ShapeMismatch, ldlq(t.allocator, &enc, inner17[0..10], l17[0 .. 16 * 16], 16, 16, &packed_buf, null));
-    try t.expectError(error.ShapeMismatch, ldlq(t.allocator, &enc, inner17[0 .. 16 * 16], l17[0 .. 16 * 16], 16, 16, packed_buf[0..16], null));
-    try t.expectError(error.ShapeMismatch, ldlq(t.allocator, &enc, inner17[0 .. 16 * 16], l17[0 .. 16 * 16], 16, 16, &packed_buf, &recon_bad));
+    try expectError(error.EmptyTensor, ldlq(t.allocator, &enc, inner17[0..0], l17[0..0], 0, 16, packed_buf[0..0], null));
+    try expectError(error.EmptyTensor, ldlq(t.allocator, &enc, inner17[0..0], l17[0..0], 16, 0, packed_buf[0..0], null));
+    try expectError(error.GeometryUnsupported, ldlq(t.allocator, &enc, &inner17, l17[0 .. 16 * 16], 16, 17, &packed_buf, null));
+    try expectError(error.GeometryUnsupported, ldlq(t.allocator, &enc, &inner17, &l17, 17, 16, &packed_buf, null));
+    try expectError(error.ShapeMismatch, ldlq(t.allocator, &enc, inner17[0..10], l17[0 .. 16 * 16], 16, 16, &packed_buf, null));
+    try expectError(error.ShapeMismatch, ldlq(t.allocator, &enc, inner17[0 .. 16 * 16], l17[0 .. 16 * 16], 16, 16, packed_buf[0..16], null));
+    try expectError(error.ShapeMismatch, ldlq(t.allocator, &enc, inner17[0 .. 16 * 16], l17[0 .. 16 * 16], 16, 16, &packed_buf, &recon_bad));
 }
 
 // Proof-anchored regression for `proof/bento-ldlq/FisherHadamard.lean` (`divisor_cancellation`, `diagonal_congruence`).
@@ -2404,7 +2405,7 @@ test "quantize: rotatedHessianInto reuses dirty scratch and matches both scalar 
     }
     for (0..ref.len / had_dim) |k| fwht(f64, ref[k * had_dim ..][0..had_dim]);
     try t.expectEqualSlices(u8, std.mem.sliceAsBytes(ref), std.mem.sliceAsBytes(buf));
-    try t.expectError(error.ShapeMismatch, rotatedHessianInto(buf[1..], h, &suh));
+    try expectError(error.ShapeMismatch, rotatedHessianInto(buf[1..], h, &suh));
 }
 
 test "quantize: ldlFactorInto preserves f32 damping and retries on reused rotation storage" {
@@ -2424,7 +2425,7 @@ test "quantize: ldlFactorInto preserves f32 damping and retries on reused rotati
 }
 
 test "quantize: ldlFactorInto rejects an overflowing square before touching scratch" {
-    try std.testing.expectError(error.ShapeMismatch, ldlFactorInto(&.{}, &.{}, 1 << 32));
+    try expectError(error.ShapeMismatch, ldlFactorInto(&.{}, &.{}, 1 << 32));
 }
 
 test "quantize: heap output scales agree with repeated 128-column blocks" {

@@ -1,5 +1,6 @@
 const std = @import("std");
 const codebook_tables = @import("codebook_tables.zig");
+const expectError = @import("test_expect.zig").expectError;
 
 pub const TILE: usize = 16;
 pub const TILE_VALUES: usize = TILE * TILE;
@@ -1125,7 +1126,7 @@ test "exl3 std1 decodes as spec1 does with the same pair at every rate" {
         try t.expectEqual(HashMask{ .mult = 0x840C1F37, .mask = 0x8FFE8FD0 }, hm);
         // `tableAt` rejects a `.std1` table index under `.spec1` (cf. `Sushi.Spec1.HashMaskTable.bug_expert_exl3_1069_as_spec1_returns_none`).
         try t.expectEqual(@as(?HashMask, null), as_spec1.hashMask(.{ .n = n }));
-        try t.expectError(error.Exl3CodebookTableUnknown, as_spec1.requireTable());
+        try expectError(error.Exl3CodebookTableUnknown, as_spec1.requireTable());
         // Decoding with `.std1` matches `decodeHashMask` directly using the same pair.
         var perm: [TILE_VALUES]usize = undefined;
         tensorCorePerm(&perm);

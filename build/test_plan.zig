@@ -301,6 +301,7 @@ pub const alone_tests = [_]AloneTest{
     .{ .step = "cooler-late-dsv41-group-dspark", .domain = "cooler-requests", .holds_cut = false, .weight = 14, .file = "cooler_requests_test", .name = "cooler contract: a warmed DeepSeek load runs grouped DSpark" },
     .{ .step = "cooler-late-hy4", .domain = "cooler", .holds_cut = false, .weight = 14, .file = "cooler_late_test", .name = "cooler contract: after a Cooler load's served warm, lengths, restore and bench compile no kernel, on Hy4" },
     .{ .step = "cooler-late-step5", .domain = "cooler", .holds_cut = false, .env = step5_tf32_off, .file = "cooler_late_test", .name = "cooler contract: after a Cooler load's served warm, lengths, restore and bench compile no kernel, on Step5" },
+    .{ .step = "cooler-late-mistral5", .domain = "cooler", .holds_cut = false, .file = "cooler_late_test", .name = "cooler contract: after a Cooler load's served warm, lengths, restore and bench compile no kernel, on Mistral 5" },
     .{ .step = "cooler-late-lend", .domain = "cooler", .holds_cut = false, .weight = 14, .file = "cooler_late_test", .name = "cooler contract: after a Cooler load's warm, and after one" },
     .{ .step = "deepseek-late-new-row-count", .domain = "deepseek", .file = "dsv41/dsv41_kernels_test", .name = "dsv41 kernels: a new row count" },
     .{ .step = "deepseek-late-group-dspark-plans", .domain = "deepseek", .weight = 8, .file = "dsv41/dsv41_close_test", .name = "dsv41 plans: the pipelines made for grouped DSpark ticks" },
@@ -711,25 +712,29 @@ pub fn hostBucketMatchesUserFilter(
     return false;
 }
 
-pub fn encoderMatchesUserFilter(b: *std.Build, user: []const []const u8) bool {
+pub fn dirMatchesUserFilter(b: *std.Build, rel_dir: []const u8, user: []const []const u8) bool {
     const io = b.graph.io;
-    var dir = deps.buildRootHandle(b).openDir(io, "src/encoder", .{ .iterate = true }) catch return false;
+    var dir = deps.buildRootHandle(b).openDir(io, rel_dir, .{ .iterate = true }) catch return false;
     defer dir.close(io);
-    b.dependOnDirectoryContents(b.path("src/encoder"));
+    b.dependOnDirectoryContents(b.path(rel_dir));
     var walker = dir.walk(b.allocator) catch @panic("OOM");
     defer walker.deinit();
     while (walker.next(io) catch null) |entry| {
         if (entry.kind == .directory) {
-            b.dependOnDirectoryContents(b.path(b.fmt("src/encoder/{s}", .{entry.path})));
+            b.dependOnDirectoryContents(b.path(b.fmt("{s}/{s}", .{ rel_dir, entry.path })));
             continue;
         }
         if (entry.kind != .file or !std.mem.endsWith(u8, entry.path, ".zig")) continue;
         const no_ext = entry.path[0 .. entry.path.len - ".zig".len];
         const pfx = dotPrefix(b, no_ext);
-        const rel = b.fmt("src/encoder/{s}", .{entry.path});
+        const rel = b.fmt("{s}/{s}", .{ rel_dir, entry.path });
         if (fileHasMatchingTest(b, rel, pfx, "", user)) return true;
     }
     return false;
+}
+
+pub fn encoderMatchesUserFilter(b: *std.Build, user: []const []const u8) bool {
+    return dirMatchesUserFilter(b, "src/encoder", user);
 }
 
 /// Plans all run steps for one MLX domain from its manifest file list (zero full-repo scanning).
@@ -876,11 +881,18 @@ pub fn planExl3Steps(b: *std.Build, area: Exl3Bin, user: ?[]const []const u8, kn
     return planned.items;
 }
 
+/// Pass local step-memoization opt-out flag directly to `scripts/test_runner.zig` without
+/// touching `test-plan.json` or colliding with an inherited `SUSHI_TEST_CACHE=1`.
+pub fn addMemoArgs(run: *std.Build.Step.Run, test_cache: bool) void {
+    if (!test_cache) run.addArg("--no-test-cache");
+}
+
 /// The test run steps, each a process of one test binary, and their plan (`zig-out/test-plan.json`).
 pub const TestRuns = struct {
     b: *std.Build,
     log: ?[]const u8,
     fixture_cut: bool,
+    test_cache: bool = true,
     slot_caps: SlotCaps = .{},
     user_filter_env: ?[]const u8 = null,
     skip: []const []const u8,
@@ -951,6 +963,7 @@ pub const TestRuns = struct {
         for (all.items) |kv| run.addArg(b.fmt("--env={s}={s}", .{ kv[0], kv[1] }));
         if (self.user_filter_env) |uf| run.addArg(b.fmt("--env=SUSHI_TEST_FILTER={s}", .{uf}));
         if (self.log) |path| run.addArg(b.fmt("--env=SUSHI_TEST_LOG={s}", .{path}));
+        addMemoArgs(run, self.test_cache);
         addLaneArgs(b, run, lane, self.slot_caps);
         run.step.max_rss = (if (self.fixture_cut and holds_cut) cut_run_gib else run_gib) * gib;
         return run;

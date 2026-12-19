@@ -125,8 +125,9 @@ pub fn attachPrefixCache(allocator: std.mem.Allocator, io: std.Io, entry: *Loade
     if (mode == .rearm and disk_tier == null) return;
     config.prefix_cache.setDiskDeclined(disk_bytes > 0 and disk_tier == null);
     const disk_prefix_cache = disk_tier != null;
+    const kvp_disk_only = if (disk_tier) |*tier| tier.kvp_required else false;
     const ram_backing: prefix_arch.RamBacking = if (xfm) |x| prefix_arch.ramBacking(x) else .snapshots;
-    const snapshots_ram = cache_applies and ram_ask.enabled and ram_backing == .snapshots;
+    const snapshots_ram = cache_applies and ram_ask.enabled and ram_backing == .snapshots and !kvp_disk_only;
     const seats_ram = cache_applies and ram_ask.enabled and ram_backing == .seats;
     const ram_active = snapshots_ram or seats_ram;
     const traits = prefix_arch.traits(config, snapshots_ram);
@@ -318,14 +319,14 @@ extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int
 extern "c" fn unsetenv(name: [*:0]const u8) c_int;
 
 /// A one-shard model dir and a private cache dir (`SUSHI_PREFIX_CACHE_DIR`) under a tmp dir, and a stub entry.
-const AttachFixture = struct {
+pub const AttachFixture = struct {
     tmp: std.testing.TmpDir,
     reg: *ModelRegistry,
     entry: *LoadedModel,
     config: ModelConfig = .{},
     cache_dir: [:0]u8,
 
-    fn init(self: *AttachFixture) !void {
+    pub fn init(self: *AttachFixture) !void {
         const io = testing.io;
         const a = testing.allocator;
         self.tmp = testing.tmpDir(.{});
@@ -347,7 +348,7 @@ const AttachFixture = struct {
         _ = setenv("SUSHI_PREFIX_CACHE_DIR", self.cache_dir.ptr, 1);
     }
 
-    fn deinit(self: *AttachFixture) void {
+    pub fn deinit(self: *AttachFixture) void {
         _ = unsetenv("SUSHI_PREFIX_CACHE_DIR");
         if (self.entry.prefix_cache) |*hc| hc.deinit();
         self.entry.prefix_cache = null;
@@ -357,11 +358,11 @@ const AttachFixture = struct {
         self.tmp.cleanup();
     }
 
-    fn settings() CacheAttach {
+    pub fn settings() CacheAttach {
         return .{ .mem_resolver = null, .disk_resolver = null, .ssm_checkpoint_stride = 0, .ssm_checkpoint_max = 16 };
     }
 
-    fn setPlan(self: *AttachFixture, ram_enabled: bool, ram_bytes: u64, disk_bytes: u64) void {
+    pub fn setPlan(self: *AttachFixture, ram_enabled: bool, ram_bytes: u64, disk_bytes: u64) void {
         const disk_ask: @import("../prefix_policy.zig").DiskCacheAsk = .{
             .mode = if (disk_bytes == 0) .off else .cap,
             .bytes = disk_bytes,

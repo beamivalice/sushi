@@ -8,6 +8,7 @@
 const builtin = @import("builtin");
 
 const std = @import("std");
+const test_memo = @import("test_memo.zig");
 const Io = std.Io;
 const fatal = std.process.fatal;
 const testing = std.testing;
@@ -95,6 +96,7 @@ fn writeUtc(w: *std.Io.Writer, t: Io.Timestamp) !void {
 }
 
 var test_log: ?TestLog = null;
+var memo: ?test_memo.Memo = null;
 
 /// `SUSHI_TEST_SELECT`: one test-name prefix a line, `*<substr>` lines matching anywhere, and `!<prefix>` lines
 /// that drop what they match; the process runs only the tests it selects, so several run steps of one binary each
@@ -609,6 +611,7 @@ pub fn main(start: std.process.Init.Minimal) void {
     const init: std.process.Init.Minimal = .{ .environ = runner_environ, .args = start.args };
 
     var listen = false;
+    var cli_no_test_cache = false;
     var opt_cache_dir: ?[]const u8 = null;
 
     for (if (args.len > 1) args[1..] else &.{}) |arg| {
@@ -625,6 +628,8 @@ pub fn main(start: std.process.Init.Minimal) void {
             opt_cache_dir = arg["--cache-dir=".len..];
         } else if (std.mem.startsWith(u8, arg, "--env=")) {
             // Taken by `applyStepEnv` above.
+        } else if (std.mem.eql(u8, arg, "--no-test-cache")) {
+            cli_no_test_cache = true;
         } else if (std.mem.startsWith(u8, arg, "--lane=")) {
             const raw = arg["--lane=".len..];
             slot_cfg.lane = std.meta.stringToEnum(SlotLane, raw) orelse
@@ -658,6 +663,9 @@ pub fn main(start: std.process.Init.Minimal) void {
         shard = init.environ.getPosix("SUSHI_TEST_SHARD");
     }
     selectTests(std.heap.page_allocator, init.environ.getPosix("SUSHI_TEST_STEP"));
+    if (!builtin.fuzz and !alone_child) {
+        memo = test_memo.Memo.init(runner_threaded_io, std.heap.page_allocator, runner_environ, alone_child or cli_no_test_cache);
+    }
 
     if (builtin.fuzz) {
         const cache_dir = opt_cache_dir orelse @panic("missing --cache-dir=[path] argument");
@@ -683,16 +691,42 @@ fn mainServer(init: std.process.Init.Minimal) !void {
     };
     try server.serveStringMessage(.zig_version, builtin.zig_version_string);
 
+    var cache_hit_served = false;
+    var saw_query_metadata = false;
+    var ran_tests: usize = 0;
+    var skipped_count: usize = 0;
+    var any_bad = false;
+
     while (true) {
         const hdr = try server.receiveMessage();
         switch (hdr.tag) {
             .exit => {
+                if (cache_hit_served) {
+                    slots.release();
+                    return std.process.exit(0);
+                }
                 const ok = afterAll();
                 logDone();
+                if (test_memo.shouldStamp(ok, any_bad, skipped_count, saw_query_metadata, ran_tests, selected_tests.len)) {
+                    if (memo) |*m| m.recordPass(runner_threaded_io);
+                }
                 slots.release();
                 return std.process.exit(if (ok) 0 else 1);
             },
             .query_test_metadata => {
+                saw_query_metadata = true;
+                if (ran_tests == 0) if (memo) |m| if (m.hit) {
+                    cache_hit_served = true;
+                    if (init.environ.getPosix("SUSHI_TEST_CACHE_VERBOSE")) |v| {
+                        if (std.mem.eql(u8, v, "1")) std.debug.print("[cached] {s}\n", .{m.step});
+                    }
+                    try server.serveTestMetadata(.{
+                        .names = &.{},
+                        .expected_panic_msgs = &.{},
+                        .string_bytes = &.{0},
+                    });
+                    continue;
+                };
                 var sa: std.heap.SafeAllocator = .init(std.heap.page_allocator, .{});
                 defer if (sa.deinit() != 0) @panic("internal test runner memory leak");
                 const gpa = sa.allocator();
@@ -773,6 +807,9 @@ fn mainServer(init: std.process.Init.Minimal) !void {
                 }
                 if (!logTest(test_fn.name, TestLog.status(status == .pass, status == .skip, leak_count != 0, log_err_count != 0)))
                     status = .fail;
+                ran_tests += 1;
+                if (status == .skip) skipped_count += 1;
+                if (status == .fail or leak_count != 0 or log_err_count != 0) any_bad = true;
                 try server.serveTestResults(.{
                     .index = index,
                     .flags = .{
@@ -877,6 +914,10 @@ fn mainServer(init: std.process.Init.Minimal) !void {
 fn mainTerminal(init: std.process.Init.Minimal) void {
     @disableInstrumentation();
     if (builtin.fuzz) @panic("fuzz test requires server");
+    if (memo) |m| if (m.hit) {
+        std.debug.print("[cached] {s}\n", .{m.step});
+        std.process.exit(0);
+    };
 
     var ok_count: usize = 0;
     var skip_count: usize = 0;
@@ -1005,6 +1046,9 @@ fn mainTerminal(init: std.process.Init.Minimal) void {
     }
     if (leaks != 0 or log_err_count != 0 or fail_count != 0) {
         std.process.exit(1);
+    }
+    if (skip_count == 0) {
+        if (memo) |*m| m.recordPass(runner_threaded_io);
     }
 }
 

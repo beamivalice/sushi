@@ -13,6 +13,7 @@ const status = @import("status.zig");
 const catalog_mod = @import("checkpoint_catalog.zig");
 const CheckpointCatalog = catalog_mod.CheckpointCatalog;
 const engram_store = @import("engram_store.zig");
+const expectError = @import("test_expect.zig").expectError;
 
 /// Unified small-row SSD table offload namespace (`src/engram_store.zig`).
 pub const EngramStore = engram_store;
@@ -2288,8 +2289,8 @@ const testing = std.testing;
 
 test "engram: Prefetch.sliceIds rejects overflowing slice extents" {
     const ids = [_]u32{ 1, 2, 3, 4 };
-    try testing.expectError(error.EngramRead, Prefetch.sliceIds(testing.allocator, &ids, 2, &.{.{ 0, std.math.maxInt(usize) }}));
-    try testing.expectError(error.EngramRead, Prefetch.sliceIds(testing.allocator, &ids, 0, &.{ .{ 0, std.math.maxInt(usize) }, .{ 0, 1 } }));
+    try expectError(error.EngramRead, Prefetch.sliceIds(testing.allocator, &ids, 2, &.{.{ 0, std.math.maxInt(usize) }}));
+    try expectError(error.EngramRead, Prefetch.sliceIds(testing.allocator, &ids, 0, &.{ .{ 0, std.math.maxInt(usize) }, .{ 0, 1 } }));
 }
 
 test "engram: TP shard reads, exchange, cache and cancellation" {
@@ -2418,9 +2419,9 @@ test "engram: a table of the wrong size or geometry is refused by name" {
     try writeFp8Fixture(io, td.dir, true);
     var buf: [512]u8 = undefined;
     const dir = buf[0..try td.dir.realPath(io, &buf)];
-    try testing.expectError(error.EngramTableSize, Table.open(testing.allocator, dir, layer1, 5, 64));
-    try testing.expectError(error.EngramTableGeometry, Table.open(testing.allocator, dir, layer1, 4, 128));
-    try testing.expectError(error.EngramTableMissing, Table.open(testing.allocator, dir, layer3, 4, 64));
+    try expectError(error.EngramTableSize, Table.open(testing.allocator, dir, layer1, 5, 64));
+    try expectError(error.EngramTableGeometry, Table.open(testing.allocator, dir, layer1, 4, 128));
+    try expectError(error.EngramTableMissing, Table.open(testing.allocator, dir, layer3, 4, 64));
 }
 
 test "engram: an id past the table is refused by a plain read and by one split over threads" {
@@ -2431,7 +2432,7 @@ test "engram: an id past the table is refused by a plain read and by one split o
     var buf: [512]u8 = undefined;
     var t = try Table.open(testing.allocator, buf[0..try td.dir.realPath(io, &buf)], layer1, 4, 64);
     defer t.close();
-    try testing.expectError(error.EngramRead, t.read(testing.allocator, &.{ 3, 1, 7 }));
+    try expectError(error.EngramRead, t.read(testing.allocator, &.{ 3, 1, 7 }));
     var ids: [144]u32 = undefined;
     for (&ids, 0..) |*id, i| id.* = @intCast((i * 7 + i / 5) % 4);
     const raw = try t.read(testing.allocator, &ids);
@@ -2442,7 +2443,7 @@ test "engram: an id past the table is refused by a plain read and by one split o
         try testing.expect(std.mem.allEqual(u8, raw.w[64 * i ..][0..64], 0x38));
     }
     ids[100] = 7;
-    try testing.expectError(error.EngramRead, t.read(testing.allocator, &ids));
+    try expectError(error.EngramRead, t.read(testing.allocator, &ids));
 }
 
 /// Layer 1's table of `rows` rows of head_dim 64, every byte a function of its row and column.
@@ -2508,8 +2509,8 @@ test "engram: rows read together equal rows read one at a time, in any order, wi
     var bad = ids;
     for ([_]u32{ rows, rows + 1, std.math.maxInt(u32) }) |id| {
         bad[450] = id;
-        try testing.expectError(error.EngramRead, t.read(testing.allocator, &bad));
-        try testing.expectError(error.EngramRead, t.read(testing.allocator, &.{ 5, id }));
+        try expectError(error.EngramRead, t.read(testing.allocator, &bad));
+        try expectError(error.EngramRead, t.read(testing.allocator, &.{ 5, id }));
     }
 }
 
@@ -2601,7 +2602,7 @@ test "engram: a row cache serves repeats from RAM with the bytes a pread gives, 
     // {3, 0, 3}: row 3 is read once; {3}: a hit.
     try testing.expect(cache.hits >= 2);
     try testing.expectEqual(@as(u64, 12), cache.hits + cache.misses);
-    try testing.expectError(error.EngramRead, cached.read(testing.allocator, &.{ 1, 7 }));
+    try expectError(error.EngramRead, cached.read(testing.allocator, &.{ 1, 7 }));
 }
 
 test "engram: a full row-cache set gates eviction on 2-hit doorkeeper and gives up its least recent row on 2nd sighting" {
@@ -2849,8 +2850,8 @@ test "engram: a prefetch of a rank's slices reads exactly those tokens' rows, in
     defer testing.allocator.free(mine);
     try testing.expectEqualSlices(u32, ids[4..12], mine[0..8]);
     try testing.expectEqualSlices(u32, ids[16..24], mine[8..16]);
-    try testing.expectError(error.EngramRead, Prefetch.sliceIds(testing.allocator, &ids, 4, &.{.{ 5, 7 }}));
-    try testing.expectError(error.EngramRead, Prefetch.sliceIds(testing.allocator, &ids, 4, &.{.{ 3, 2 }}));
+    try expectError(error.EngramRead, Prefetch.sliceIds(testing.allocator, &ids, 4, &.{.{ 5, 7 }}));
+    try expectError(error.EngramRead, Prefetch.sliceIds(testing.allocator, &ids, 4, &.{.{ 3, 2 }}));
     const tables = [_]*const Table{ &t, &t };
     var pf = try Prefetch.start(testing.allocator, &tables, &.{.{ .at = 0, .len = 4, .ids = mine }}, 2, 4);
     defer pf.finish();
@@ -2893,7 +2894,7 @@ test "engram: an id repeated within a batch is read from the shard once and fill
             try testing.expect(std.mem.allEqual(u8, got.w[64 * i ..][0..64], 0x38));
         }
     }
-    try testing.expectError(error.EngramRead, t.read(testing.allocator, &.{ 7, 7 }));
+    try expectError(error.EngramRead, t.read(testing.allocator, &.{ 7, 7 }));
 }
 
 test "engram: with a row cache a repeated missed id is read once, and a cached one not at all" {
@@ -2938,7 +2939,7 @@ test "engram: a bad id in a helper thread's rows fails the read" {
     var sc: [64 * 2]u8 = undefined;
     try t.readInto(&ids, null, &w, &sc);
     ids[17] = 7;
-    try testing.expectError(error.EngramRead, t.readInto(&ids, null, &w, &sc));
+    try expectError(error.EngramRead, t.readInto(&ids, null, &w, &sc));
 }
 
 test "engram: a prefetch is the next chunk's only when its grid starts there and holds the same row ids" {
@@ -3189,7 +3190,7 @@ test "engram: RowCache ignores the EMPTY sentinel so tryReadCached and read reje
     try testing.expect((try table.tryReadCached(testing.allocator, &sentinel)) == null);
     try testing.expectEqual(@as(u64, 0), cache.hits);
     try testing.expectEqual(@as(u64, 0), cache.misses);
-    try testing.expectError(error.EngramRead, table.read(testing.allocator, &sentinel));
+    try expectError(error.EngramRead, table.read(testing.allocator, &sentinel));
 
     var w: [64]u8 = @splat(0xaa);
     var sc: [2]u8 = @splat(0xbb);
@@ -3213,15 +3214,15 @@ test "engram: Prefetch refuses invalid specs and out-of-range take indices witho
     for (&pf_ids, 0..) |*id, i| id.* = @intCast((i * 7 + 5) % rows);
     const tables = [_]*const Table{ &table, &table };
 
-    try testing.expectError(error.EngramRead, Prefetch.startWithPool(pool, testing.allocator, &.{}, &.{.{ .at = 0, .len = 4, .ids = &pf_ids }}, 2, 2));
-    try testing.expectError(error.EngramRead, Prefetch.startWithPool(pool, testing.allocator, &tables, &.{.{ .at = 0, .len = 4, .ids = &pf_ids }}, 2, 0));
-    try testing.expectError(error.EngramRead, Prefetch.startWithPool(pool, testing.allocator, &tables, &.{.{ .at = 0, .len = 4, .ids = pf_ids[0..4] }}, 2, 2));
+    try expectError(error.EngramRead, Prefetch.startWithPool(pool, testing.allocator, &.{}, &.{.{ .at = 0, .len = 4, .ids = &pf_ids }}, 2, 2));
+    try expectError(error.EngramRead, Prefetch.startWithPool(pool, testing.allocator, &tables, &.{.{ .at = 0, .len = 4, .ids = &pf_ids }}, 2, 0));
+    try expectError(error.EngramRead, Prefetch.startWithPool(pool, testing.allocator, &tables, &.{.{ .at = 0, .len = 4, .ids = pf_ids[0..4] }}, 2, 2));
 
     const pf = try Prefetch.startWithPool(pool, testing.allocator, &tables, &.{.{ .at = 0, .len = 4, .ids = &pf_ids }}, 2, 2);
     defer pf.finish();
     // Out-of-range span k must refuse instead of stealing layer 1's span 0.
-    try testing.expectError(error.EngramRead, pf.take(0, 0, 2));
-    try testing.expectError(error.EngramRead, pf.take(0, 2, 0));
+    try expectError(error.EngramRead, pf.take(0, 0, 2));
+    try expectError(error.EngramRead, pf.take(0, 2, 0));
     // Layer 1's span 0 must still be intact.
     const raw = try pf.take(0, 1, 0);
     defer raw.deinit(testing.allocator);
@@ -3293,7 +3294,7 @@ test "engram: Prefetch.take wakes and returns EngramRead when stopped or submitt
     const pf = try Prefetch.startWithPool(pool, testing.allocator, &tables, &.{.{ .at = 0, .len = 4, .ids = &pf_ids }}, 2, 2);
     defer pf.finish();
     try testing.expect(pf.finished());
-    try testing.expectError(error.EngramRead, pf.take(0, 0, 0));
+    try expectError(error.EngramRead, pf.take(0, 0, 0));
 
     // 2. A waiter already asleep in Prefetch.take wakes when markEnded fires on a pending item.
     var items = [_]Prefetch.Item{.{}};
@@ -3616,7 +3617,7 @@ test "engram: stuck pread times out, quarantines pool, serves fresh Prefetch, an
     const pf_queued = try Prefetch.startWithPool(pool, testing.allocator, &healthy_tables, &.{.{ .at = 0, .len = 1, .ids = &queued_ids }}, 2, 1);
 
     // 1. pf1.take emits slow-read heartbeat(s), hits deadline, quarantines core1, and returns EngramReadTimeout.
-    try testing.expectError(error.EngramReadTimeout, pf1.take(0, 0, 0));
+    try expectError(error.EngramReadTimeout, pf1.take(0, 0, 0));
     try testing.expect(FaultHarness.slow_events >= 1);
     try testing.expectEqual(@as(u32, 0), FaultHarness.last_slow.layer);
     try testing.expectEqual(expected_off, FaultHarness.last_slow.offset);
@@ -3627,12 +3628,12 @@ test "engram: stuck pread times out, quarantines pool, serves fresh Prefetch, an
 
     // 2. Subsequent take on abandoned pf1 fails immediately without waiting another timeout.
     const t_again = std.Io.Timestamp.now(io, .awake);
-    try testing.expectError(error.EngramReadTimeout, pf1.take(0, 1, 0));
+    try expectError(error.EngramReadTimeout, pf1.take(0, 1, 0));
     try testing.expect(elapsedSince(io, t_again) < 5 * std.time.ns_per_ms);
 
     // 3. Queued prefetch behind stuck pf1 was drained on quarantine and returns immediately.
     try testing.expect(pf_queued.finished());
-    try testing.expectError(error.EngramRead, pf_queued.take(0, 0, 0));
+    try expectError(error.EngramRead, pf_queued.take(0, 0, 0));
     pf_queued.finish();
 
     // 4. pf1.finish returns immediately while worker #1 is STILL blocked.
@@ -3720,7 +3721,7 @@ test "engram: multi-part stuck partWorkerMain quarantines cleanly and recovers w
     const pf1 = try Prefetch.startWithPool(pool, testing.allocator, &tables1, &.{.{ .at = 0, .len = 16, .ids = &ids32 }}, 2, 16);
     try FaultHarness.waitBlocked(1);
 
-    try testing.expectError(error.EngramReadTimeout, pf1.take(0, 0, 0));
+    try expectError(error.EngramReadTimeout, pf1.take(0, 0, 0));
     try testing.expectEqual(expected_off, FaultHarness.last_timeout.offset);
     try testing.expectEqual(@as(u32, 1), FaultHarness.quarantine_events);
     pf1.finish();
@@ -3789,12 +3790,12 @@ test "engram: standalone Prefetch timeout detaches thread without blocking finis
     defer FaultHarness.unblockAll();
 
     try FaultHarness.waitBlocked(1);
-    try testing.expectError(error.EngramReadTimeout, pf.take(0, 0, 0));
+    try expectError(error.EngramReadTimeout, pf.take(0, 0, 0));
     try testing.expect(FaultHarness.slow_events >= 1);
     try testing.expectEqual(expected_off, FaultHarness.last_timeout.offset);
 
     const t_again = std.Io.Timestamp.now(io, .awake);
-    try testing.expectError(error.EngramReadTimeout, pf.take(0, 0, 0));
+    try expectError(error.EngramReadTimeout, pf.take(0, 0, 0));
     try testing.expect(elapsedSince(io, t_again) < 5 * std.time.ns_per_ms);
 
     const t_fin = std.Io.Timestamp.now(io, .awake);
@@ -3966,7 +3967,7 @@ test "engram: RAM-resident e8m0 scales match disk bit-for-bit, issue zero scale 
     const tables = [_]*const Table{heap_table};
     const pf = try Prefetch.startWithPool(qpool, testing.allocator, &tables, &.{.{ .at = 0, .len = 1, .ids = &pf_ids }}, 2, 1);
     try FaultHarness.waitBlocked(1);
-    try testing.expectError(error.EngramReadTimeout, pf.take(0, 0, 0));
+    try expectError(error.EngramReadTimeout, pf.take(0, 0, 0));
     pf.finish();
     qpool.destroy();
     qpool_alive = false;
@@ -4385,7 +4386,7 @@ test "engram: sharded exchange preserves EngramReadTimeout and OutOfMemory acros
         defer pf.finish();
         defer pf.abandoned.store(false, .release);
         pf.abandoned.store(true, .release);
-        try testing.expectError(error.EngramReadTimeout, pf.exchangeSharded(0, 0, 0));
+        try expectError(error.EngramReadTimeout, pf.exchangeSharded(0, 0, 0));
         try testing.expectEqual(@as(usize, 1), mock.votes_seen);
         try testing.expectEqual(@backingInt(ShardExchange.Status.failed), mock.last_vote);
     }
@@ -4426,7 +4427,7 @@ test "engram: sharded exchange preserves EngramReadTimeout and OutOfMemory acros
         defer shard.deinit(testing.allocator);
         // Fail only the 1st allocation (`allocRaw`'s `w` buffer) so the subsequent `.failed` vote can run.
         var ffa: NthFailAlloc = .{ .parent = testing.allocator, .fail_at = 0 };
-        try testing.expectError(error.OutOfMemory, shard.exchange(&table, ffa.allocator(), ex));
+        try expectError(error.OutOfMemory, shard.exchange(&table, ffa.allocator(), ex));
         try testing.expectEqual(@as(usize, 1), mock.votes_seen);
         try testing.expectEqual(@backingInt(ShardExchange.Status.failed), mock.last_vote);
     }
@@ -4440,7 +4441,7 @@ test "engram: sharded exchange preserves EngramReadTimeout and OutOfMemory acros
         try testing.expect(shard.stripe == null);
         // Allocs: 0=raw.w, 1=raw.s, 2=first vote buffer, 3=Stripe.init order buffer (fail here), 4=abortVote buffer.
         var ffa: NthFailAlloc = .{ .parent = testing.allocator, .fail_at = 3 };
-        try testing.expectError(error.OutOfMemory, shard.exchange(&table, ffa.allocator(), ex));
+        try expectError(error.OutOfMemory, shard.exchange(&table, ffa.allocator(), ex));
         try testing.expectEqual(@as(usize, 2), mock.votes_seen);
         try testing.expectEqual(@backingInt(ShardExchange.Status.failed), mock.last_vote);
     }
@@ -4453,7 +4454,7 @@ test "engram: sharded exchange preserves EngramReadTimeout and OutOfMemory acros
         defer pf.finish();
         defer pf.abandoned.store(false, .release);
         pf.abandoned.store(true, .release);
-        try testing.expectError(error.TpLost, pf.exchangeSharded(0, 0, 0));
+        try expectError(error.TpLost, pf.exchangeSharded(0, 0, 0));
     }
 }
 
@@ -5045,8 +5046,8 @@ test "engram Table page-cache arm: zero-syscall mmap gather is bit-identical to 
     // Zero-syscall: the mapped gather never touched pread.
     try testing.expectEqual(@as(usize, 0), Watch.calls);
     // Bad ids fail cleanly on the mapping (never a fault).
-    try testing.expectError(error.EngramRead, t.read(testing.allocator, &.{7}));
-    try testing.expectError(error.EngramRead, t.read(testing.allocator, &.{std.math.maxInt(u32)}));
+    try expectError(error.EngramRead, t.read(testing.allocator, &.{7}));
+    try expectError(error.EngramRead, t.read(testing.allocator, &.{std.math.maxInt(u32)}));
     try testing.expect(t.mappedRowSlice(t.w_off, std.math.maxInt(u64), 64) == null);
 
     // 3. Warm touches every byte of both regions, then disablePageCache restores pread.
@@ -5338,7 +5339,7 @@ test "engram Table.mapped refcount keeps mapping alive across mid-read disablePa
         try blocking.waitEntered();
         try testing.expectEqual(@as(u32, 2), mb.refs.load(.acquire));
 
-        try testing.expectError(error.EngramReadTimeout, pf.take(0, 0, 0));
+        try expectError(error.EngramReadTimeout, pf.take(0, 0, 0));
         quarantined = true;
         pf.finish();
         pf_opt = null;

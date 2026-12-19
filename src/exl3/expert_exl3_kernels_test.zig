@@ -12,6 +12,7 @@ const kernels = @import("expert_exl3_kernels.zig");
 const project_rows = @import("project_rows.zig");
 const src_f16 = @import("kernels_source_f16.zig");
 const src_fused = @import("kernels_source_fused.zig");
+const expectError = @import("test_expect.zig").expectError;
 
 test "exl3 packedRate reads n from the last dim and refuses outside K1..K8" {
     const t = std.testing;
@@ -20,9 +21,9 @@ test "exl3 packedRate reads n from the last dim and refuses outside K1..K8" {
     try t.expectEqual(@as(u32, 44), (try kernels.packedRate(44)).n);
     try t.expectEqual(@as(u32, 48), (try kernels.packedRate(48)).n);
     try t.expectEqual(@as(u32, 64), (try kernels.packedRate(64)).n);
-    try t.expectError(error.BadExl3Shape, kernels.packedRate(14));
-    try t.expectError(error.BadExl3Shape, kernels.packedRate(41));
-    try t.expectError(error.BadExl3Shape, kernels.packedRate(130));
+    try expectError(error.BadExl3Shape, kernels.packedRate(14));
+    try expectError(error.BadExl3Shape, kernels.packedRate(41));
+    try expectError(error.BadExl3Shape, kernels.packedRate(130));
 }
 
 fn indexedParityStats(rate: exl3.Rate, in_dim: usize, out_dim: usize, e: usize, topk: usize, seed: u64, dec: exl3.Decode, mutate: kernels.Exl3Mutation) !kernels.Exl3GemmParityStats {
@@ -2396,8 +2397,8 @@ test "exl3 a window wider than the kernel row capacity refuses" {
     defer _ = mlx.mlx_array_free(eid_a);
     // 32 rows is what both kernel bodies accumulate; past it their own
     // `n > WIN` guard still admits the window and the extra rows go unwritten.
-    try t.expectError(error.BadExl3Shape, kernels.innerGemmSortedWin(s, x_arr, tr_arr, eid_a, 33));
-    try t.expectError(error.BadExl3Shape, kernels.innerGemmSortedWin(s, x_arr, tr_arr, eid_a, 64));
+    try expectError(error.BadExl3Shape, kernels.innerGemmSortedWin(s, x_arr, tr_arr, eid_a, 33));
+    try expectError(error.BadExl3Shape, kernels.innerGemmSortedWin(s, x_arr, tr_arr, eid_a, 64));
     const ok = try kernels.innerGemmSortedWin(s, x_arr, tr_arr, eid_a, 32);
     defer _ = mlx.mlx_array_free(ok);
     try t.expectEqual(@as(c_int, n), mlx.getShape(ok)[0]);
@@ -2438,7 +2439,7 @@ test "exl3 prepareIndexed refuses a row count that is not the slot count" {
     defer _ = mlx.mlx_array_free(suh_a);
     const sl = mlx.mlx_array_new_data(&slots, &[_]c_int{topk}, 1, .uint32);
     defer _ = mlx.mlx_array_free(sl);
-    try t.expectError(error.BadExl3Shape, kernels.prepareIndexed(s, x1, suh_a, sl));
+    try expectError(error.BadExl3Shape, kernels.prepareIndexed(s, x1, suh_a, sl));
     const x0 = mlx.mlx_array_new_data(xh.ptr, &[_]c_int{dim}, 1, .float16);
     defer _ = mlx.mlx_array_free(x0);
     const ok = try kernels.prepareIndexed(s, x0, suh_a, sl);
@@ -7142,10 +7143,10 @@ test "exl3 row32: host shape/dtype guards and Cooler unentered side-scope slots 
     // 1. Bad suh dtype (.bfloat16) and bad grouped suh size (1 group instead of 2) fail with BadExl3Shape.
     const suh_bf16 = mlx.mlx_array_new_data(suh_h.ptr, &[_]c_int{ 1, @intCast(in_dim) }, 2, .bfloat16);
     defer _ = mlx.mlx_array_free(suh_bf16);
-    try t.expectError(error.BadExl3Shape, project_rows.projectRowsI8(s, x, trellis, suh_bf16, svh_ok, 1));
-    try t.expectError(error.BadExl3Shape, project_rows.projectRowsI8SinglePass(s, x, trellis, suh_bf16, svh_ok, 1));
-    try t.expectError(error.BadExl3Shape, project_rows.projectRowsNax32(s, x, trellis, suh_bf16, svh_ok, 1));
-    try t.expectError(error.BadExl3Shape, project_rows.projectRowsNax32Prepared(s, x, trellis, suh_bf16, svh_ok, 1));
+    try expectError(error.BadExl3Shape, project_rows.projectRowsI8(s, x, trellis, suh_bf16, svh_ok, 1));
+    try expectError(error.BadExl3Shape, project_rows.projectRowsI8SinglePass(s, x, trellis, suh_bf16, svh_ok, 1));
+    try expectError(error.BadExl3Shape, project_rows.projectRowsNax32(s, x, trellis, suh_bf16, svh_ok, 1));
+    try expectError(error.BadExl3Shape, project_rows.projectRowsNax32Prepared(s, x, trellis, suh_bf16, svh_ok, 1));
 
     const tr2_h = try alloc.alloc(u16, 2 * (in_dim / 16) * (out_dim / 16) * rate_n);
     defer alloc.free(tr2_h);
@@ -7160,13 +7161,13 @@ test "exl3 row32: host shape/dtype guards and Cooler unentered side-scope slots 
     const svh_g2 = mlx.mlx_array_new_data(svh2_h.ptr, &[_]c_int{ 2, @intCast(out_dim) }, 2, .float16);
     defer _ = mlx.mlx_array_free(svh_g2);
     // 1-group suh passed to 2-group projection must be rejected before GPU launch.
-    try t.expectError(error.BadExl3Shape, project_rows.projectRowsI8(s, x_g2, trellis_g2, suh_ok, svh_g2, 1));
-    try t.expectError(error.BadExl3Shape, project_rows.projectRowsI8SinglePass(s, x_g2, trellis_g2, suh_ok, svh_g2, 1));
-    try t.expectError(error.BadExl3Shape, project_rows.projectRowsNax32(s, x_g2, trellis_g2, suh_ok, svh_g2, 1));
-    try t.expectError(error.BadExl3Shape, project_rows.projectRowsNax32Prepared(s, x_g2, trellis_g2, suh_ok, svh_g2, 1));
+    try expectError(error.BadExl3Shape, project_rows.projectRowsI8(s, x_g2, trellis_g2, suh_ok, svh_g2, 1));
+    try expectError(error.BadExl3Shape, project_rows.projectRowsI8SinglePass(s, x_g2, trellis_g2, suh_ok, svh_g2, 1));
+    try expectError(error.BadExl3Shape, project_rows.projectRowsNax32(s, x_g2, trellis_g2, suh_ok, svh_g2, 1));
+    try expectError(error.BadExl3Shape, project_rows.projectRowsNax32Prepared(s, x_g2, trellis_g2, suh_ok, svh_g2, 1));
     // Invalid nsplit and mismatched svh rejected up front by projectRowsI8.
-    try t.expectError(error.BadExl3Shape, project_rows.projectRowsI8(s, x, trellis, suh_ok, svh_g2, 1));
-    try t.expectError(error.BadExl3Shape, project_rows.projectRowsI8(s, x, trellis, suh_ok, svh_ok, 0));
+    try expectError(error.BadExl3Shape, project_rows.projectRowsI8(s, x, trellis, suh_ok, svh_g2, 1));
+    try expectError(error.BadExl3Shape, project_rows.projectRowsI8(s, x, trellis, suh_ok, svh_ok, 0));
 
     // 2. out_tiles == 0 rejected with BadExl3Shape (no div-by-zero in row32AutoNsplit).
     var trellis_zero = mlx.mlx_array_new();
@@ -7175,10 +7176,10 @@ test "exl3 row32: host shape/dtype guards and Cooler unentered side-scope slots 
     var svh_zero = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(svh_zero);
     try mlx.check(mlx.mlx_zeros(&svh_zero, &[_]c_int{ 1, 0 }, 2, .float16, s));
-    try t.expectError(error.BadExl3Shape, project_rows.projectRowsI8(s, x, trellis_zero, suh_ok, svh_zero, null));
-    try t.expectError(error.BadExl3Shape, project_rows.projectRowsI8SinglePass(s, x, trellis_zero, suh_ok, svh_zero, null));
-    try t.expectError(error.BadExl3Shape, project_rows.projectRowsNax32(s, x, trellis_zero, suh_ok, svh_zero, null));
-    try t.expectError(error.BadExl3Shape, project_rows.projectRowsNax32Prepared(s, x, trellis_zero, suh_ok, svh_zero, null));
+    try expectError(error.BadExl3Shape, project_rows.projectRowsI8(s, x, trellis_zero, suh_ok, svh_zero, null));
+    try expectError(error.BadExl3Shape, project_rows.projectRowsI8SinglePass(s, x, trellis_zero, suh_ok, svh_zero, null));
+    try expectError(error.BadExl3Shape, project_rows.projectRowsNax32(s, x, trellis_zero, suh_ok, svh_zero, null));
+    try expectError(error.BadExl3Shape, project_rows.projectRowsNax32Prepared(s, x, trellis_zero, suh_ok, svh_zero, null));
     const slots_h = try alloc.alloc(u32, rows);
     defer alloc.free(slots_h);
     @memset(slots_h, 0);
@@ -7186,7 +7187,7 @@ test "exl3 row32: host shape/dtype guards and Cooler unentered side-scope slots 
     defer _ = mlx.mlx_array_free(slots_m);
     var prep_ok = try kernels.prepareIndexedI8(s, x, suh_ok, slots_m);
     defer prep_ok.deinit();
-    try t.expectError(error.BadExl3Shape, project_rows.projectRowsI8Prepared(s, prep_ok, trellis_zero, svh_zero, .bfloat16, null));
+    try expectError(error.BadExl3Shape, project_rows.projectRowsI8Prepared(s, prep_ok, trellis_zero, svh_zero, .bfloat16, null));
 
     // 3. Cooler stream call WITHOUT an outer `mlx.engine.enter(es)` scope: getRow32Slots must enter `host_side.enter(s)`
     // itself so the cached slots handle belongs to side 1 and frees cleanly on `side_cache.dropAll(1)`.
@@ -7271,7 +7272,7 @@ test "exl3 int8 sorted gemm rejects zero rows or zero out_dim and Cooler NAX pro
     defer _ = mlx.mlx_array_free(xq_zero);
     const xs_zero = mlx.mlx_array_new_data(null, &[_]c_int{ 0, @intCast(in_dim / 128) }, 2, .float32);
     defer _ = mlx.mlx_array_free(xs_zero);
-    try t.expectError(error.BadExl3Shape, kernels.innerGemmSortedTableOrderedI8(s, .{ .q = xq_zero, .scales = xs_zero }, tr_ok, eids, 32, true, tab, .pack));
+    try expectError(error.BadExl3Shape, kernels.innerGemmSortedTableOrderedI8(s, .{ .q = xq_zero, .scales = xs_zero }, tr_ok, eids, 32, true, tab, .pack));
 
     const xq_h = std.mem.zeroes([in_dim]i8);
     const xs_h = [_]f32{1.0};
@@ -7281,7 +7282,7 @@ test "exl3 int8 sorted gemm rejects zero rows or zero out_dim and Cooler NAX pro
     defer _ = mlx.mlx_array_free(xs_one);
     const tr_zero = mlx.mlx_array_new_data(null, &[_]c_int{ 1, @intCast(in_dim / 16), 0, @intCast(rate_n) }, 4, .uint16);
     defer _ = mlx.mlx_array_free(tr_zero);
-    try t.expectError(error.BadExl3Shape, kernels.innerGemmSortedTableOrderedI8(s, .{ .q = xq_one, .scales = xs_one }, tr_zero, eids, 32, true, tab, .pack));
+    try expectError(error.BadExl3Shape, kernels.innerGemmSortedTableOrderedI8(s, .{ .q = xq_one, .scales = xs_one }, tr_zero, eids, 32, true, tab, .pack));
 
     // 2. Cooler-stream NAX probe and window-table builders enter host_side.enter(es) themselves so calls without an
     // outer mlx.engine.enter(es) scope never touch MLX or fail under mlx_at_rest.
@@ -7573,9 +7574,9 @@ test "exl3 dense i8 fast: column slices OT_STRIDE/OT_LO, bf16/f16/f32 outputs, R
         defer bad_prep.deinit();
         for ([_]c_int{ 1, 4 }) |bad_lo| {
             const bad_view: kernels.TileView = .{ .it = @intCast(it), .it_lo = 0, .ot = @intCast(slice_ot), .ot_lo = bad_lo };
-            try t.expectError(error.BadExl3Shape, kernels.innerDenseNaxI8OnTheFly(es, bad_prep, trellis, bad_view));
-            try t.expectError(error.BadExl3Shape, kernels.innerDenseNaxI8Fast(es, bad_prep, trellis, bad_view));
-            try t.expectError(error.BadExl3Shape, kernels.denseNaxI8FastFused(es, bad_prep, trellis, svh, bad_view, .bfloat16, false));
+            try expectError(error.BadExl3Shape, kernels.innerDenseNaxI8OnTheFly(es, bad_prep, trellis, bad_view));
+            try expectError(error.BadExl3Shape, kernels.innerDenseNaxI8Fast(es, bad_prep, trellis, bad_view));
+            try expectError(error.BadExl3Shape, kernels.denseNaxI8FastFused(es, bad_prep, trellis, svh, bad_view, .bfloat16, false));
         }
     }
 
@@ -7811,7 +7812,7 @@ test "exl3 moe_i8_bn128 sparse routing, resident bounds and grid" {
     try t.expect(!bn.serves(.{ .it = 8, .ot = 4 }, .pack));
     try t.expectEqual([2]c_int{ 640, 11 }, try bn.grid(640, 11, false));
     try t.expectEqual([2]c_int{ 1408, 5 }, try bn.grid(640, 11, true));
-    try t.expectError(error.BadExl3Shape, bn.grid(640, std.math.maxInt(c_int), true));
+    try expectError(error.BadExl3Shape, bn.grid(640, std.math.maxInt(c_int), true));
 }
 
 test "exl3 moe_i8_bn128 matches BN32 on sliced pack and pair-major runs of 1 7 16 17 33 48" {
@@ -7908,8 +7909,8 @@ test "exl3 moe_i8_bm32 and moe_i8_bn64: serves bounds, pair-major ot_lo guard, a
     try t.expectEqual([2]c_int{ 1408, 5 }, try bm32.grid(320, 11, true));
     try t.expectEqual([2]c_int{ 1280, 11 }, try bn64.grid(320, 11, false));
     try t.expectEqual([2]c_int{ 2816, 5 }, try bn64.grid(320, 11, true));
-    try t.expectError(error.BadExl3Shape, bm32.grid(96, 1, false));
-    try t.expectError(error.BadExl3Shape, bn64.grid(96, 1, false));
+    try expectError(error.BadExl3Shape, bm32.grid(96, 1, false));
+    try expectError(error.BadExl3Shape, bn64.grid(96, 1, false));
 }
 
 test "exl3 PAIR1 NAX 3-tier parity: BM=16 BN=128, BM=32 BN=64, 8-SG 64x64, and BN=32 match exact host reference and each other across M=1..128, odd K/N, tile slices, negative scales, pack/tile_major, and PAIR1 rates 1.5..4.0 bpw" {

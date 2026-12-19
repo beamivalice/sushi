@@ -5,6 +5,7 @@ const model_mod = @import("model.zig");
 const tokenizer_mod = @import("text/tokenizer.zig");
 const tokenize_cache_mod = @import("text/tokenize_cache.zig");
 const model_discovery = @import("model_discovery.zig");
+const model_settings = @import("model_settings.zig");
 const FolderId = @import("folder_identity.zig").FolderId;
 const io_util = @import("io_util.zig");
 const residency_policy = @import("billing/residency.zig");
@@ -496,7 +497,7 @@ test "ModelRegistry: a shutdown ends a wait on a loading or evicting entry and a
         }
         t.join();
         try testing.expect(answered);
-        try testing.expectError(error.Shutdown, w.got.?);
+        try expectError(error.Shutdown, w.got.?);
     }
     // The drain an unload waits in, its model held by a request a shutdown has not ended yet.
     var reg = try ModelRegistry.init(testing.allocator, testing.io, null, 3, 0, null);
@@ -522,7 +523,7 @@ test "ModelRegistry: a shutdown ends a wait on a loading or evicting entry and a
         var waiting: @import("test_wait.zig").Bounded = .{ .what = "the drain to wait on the entry" };
         while (reg.state_waiters.load(.acquire) == 0) try waiting.tick();
     }
-    try testing.expectError(error.Shutdown, drained);
+    try expectError(error.Shutdown, drained);
 }
 
 test "ModelRegistry: a startup load that fails reaches the waiting request by name" {
@@ -1483,7 +1484,7 @@ test "ModelRegistry: a rescan drops a model whose folder is gone, keeps one a lo
     const listed = try reg.snapshot(testing.allocator);
     defer testing.allocator.free(listed);
     for (listed) |m| try testing.expect(!std.mem.eql(u8, m.id, "org/gone"));
-    try testing.expectError(error.UnknownModelId, reg.resolveEntry("org/gone"));
+    try expectError(error.UnknownModelId, reg.resolveEntry("org/gone"));
 
     // The folder comes back: the next rescan lists it again.
     try tmp.dir.createDirPath(io, "org/gone");
@@ -2294,7 +2295,7 @@ test "a load claims only an entry the registry still lists: one a rescan retired
     {
         reg.mutex.lockUncancelable(io);
         defer reg.mutex.unlock(io);
-        try testing.expectError(error.EntryRetired, attempt.claimLocked());
+        try expectError(error.EntryRetired, attempt.claimLocked());
     }
     try testing.expectEqual(LoadState.unloaded, b.state);
     try testing.expectEqual(@as(u64, 0), reg.current_resident_bytes);
@@ -2597,7 +2598,7 @@ test "ModelRegistry: waitForRefcountZeroLocked ends with error.Shutdown on begin
         std.debug.print("waitForRefcountZeroLocked waiting on beginShutdown did not wake within 10000 ms\n", .{});
         return error.WaitOutlivedShutdown;
     }
-    try testing.expectError(error.Shutdown, w.got);
+    try expectError(error.Shutdown, w.got);
 }
 
 test "ModelRegistry: a load a memory budget refuses at its chunk or seal is a refusal, not the pack's stored failure, and a request answers it as insufficient memory" {
@@ -2830,7 +2831,7 @@ test "R4M-04: retireLocked clears retired explicit default and promotes live cha
         try testing.expectEqual(@as(u32, 1), stats.removed);
         try testing.expectEqualStrings("", reg.default_id);
         try testing.expectEqual(DefaultSource.none, reg.default_source);
-        try testing.expectError(error.NoDefaultModel, reg.resolveEntry("sushi"));
+        try expectError(error.NoDefaultModel, reg.resolveEntry("sushi"));
 
         const beta = reg.peek("beta") orelse return error.TestUnexpectedResult;
         const cfg = try testing.allocator.create(model_mod.ModelConfig);
@@ -3187,7 +3188,7 @@ test "issue #1155: registerLaunchFolderWithAlias registers, renames discovered e
         try testing.expectEqual(entry, try reg.resolveEntry(""));
         try testing.expectEqual(entry, try reg.resolveEntry("sushi"));
         try testing.expectEqual(entry, try reg.resolveEntry("claude-sonnet-4-5"));
-        try testing.expectError(error.UnknownModelId, reg.resolveEntry("SoloPack"));
+        try expectError(error.UnknownModelId, reg.resolveEntry("SoloPack"));
     }
 
     // 2. Discovered folder gets renamed in-place to alias, survives rescan without duplication,
@@ -3198,7 +3199,7 @@ test "issue #1155: registerLaunchFolderWithAlias registers, renames discovered e
         defer reg.deinit();
 
         // Conflict with another discovered model refuses cleanly without mutating registry.
-        try testing.expectError(error.AliasConflict, reg.registerLaunchFolderWithAlias(model_a_path, "beamster/ModelB"));
+        try expectError(error.AliasConflict, reg.registerLaunchFolderWithAlias(model_a_path, "beamster/ModelB"));
         try testing.expect(reg.peek("beamster/ModelA") != null);
         try testing.expect(reg.peek("beamster/ModelB") != null);
         try testing.expectEqual(@as(usize, 2), reg.entries.count());
@@ -3226,11 +3227,11 @@ test "issue #1155: registerLaunchFolderWithAlias registers, renames discovered e
         try testing.expect(reg.peek("beamster/ModelA") == null);
 
         // External folder colliding with an existing registered ID also refuses with AliasConflict.
-        try testing.expectError(error.AliasConflict, reg.registerLaunchFolderWithAlias(solo_path, "beamster/ModelB"));
-        try testing.expectError(error.AliasConflict, reg.registerLaunchFolderWithAlias(solo_path, "openai/gpt-4o"));
+        try expectError(error.AliasConflict, reg.registerLaunchFolderWithAlias(solo_path, "beamster/ModelB"));
+        try expectError(error.AliasConflict, reg.registerLaunchFolderWithAlias(solo_path, "openai/gpt-4o"));
         // Empty alias is refused defensively so no unreachable empty key enters the map.
-        try testing.expectError(error.InvalidAlias, reg.registerLaunchFolderWithAlias(model_a_path, ""));
-        try testing.expectError(error.InvalidAlias, reg.registerLaunchFolderWithAlias(solo_path, ""));
+        try expectError(error.InvalidAlias, reg.registerLaunchFolderWithAlias(model_a_path, ""));
+        try expectError(error.InvalidAlias, reg.registerLaunchFolderWithAlias(solo_path, ""));
     }
 }
 
@@ -3256,4 +3257,272 @@ test "issue #1155: registerLaunchFolderWithAlias rename is leak-free and rolls b
         }
     }.run;
     try testing.checkAllAllocationFailures(testing.allocator, check, .{pack_path});
+}
+
+test "model_registry.deleteModelWithSettings: deletes inside models_dir, unlinks symlinks safely, cleans saved settings, and refuses unsafe or busy targets" {
+    const io = testing.io;
+    const a = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(io, "root/org/PackA");
+    try tmp.dir.writeFile(io, .{ .sub_path = "root/org/PackA/config.json", .data = "{\"model_type\":\"mistral5\"}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "root/org/PackA/weights.bin", .data = "0123456789" });
+    try tmp.dir.createDirPath(io, "root/StalePull");
+    try tmp.dir.writeFile(io, .{ .sub_path = "root/StalePull/config.json", .data = "{\"model_type\":\"mistral5\"}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "root/StalePull/.pull-incomplete", .data = "" });
+    try tmp.dir.createDirPath(io, "root/ActiveDl");
+    try tmp.dir.writeFile(io, .{ .sub_path = "root/ActiveDl/config.json", .data = "{\"model_type\":\"mistral5\"}" });
+    try tmp.dir.createDirPath(io, "external/RealTarget");
+    try tmp.dir.writeFile(io, .{ .sub_path = "external/RealTarget/keep.txt", .data = "safe" });
+    try tmp.dir.createDirPath(io, "external/OrgTarget/SubPack");
+    try tmp.dir.writeFile(io, .{ .sub_path = "external/OrgTarget/SubPack/config.json", .data = "{\"model_type\":\"mistral5\"}" });
+    try tmp.dir.createDirPath(io, "outside/OutsidePack");
+    try tmp.dir.writeFile(io, .{ .sub_path = "outside/OutsidePack/config.json", .data = "{\"model_type\":\"mistral5\"}" });
+    try tmp.dir.createDirPath(io, "root/HfPack");
+    try tmp.dir.writeFile(io, .{ .sub_path = "root/HfPack/config.json", .data = "{\"model_type\":\"mistral5\"}" });
+    try tmp.dir.createDirPath(io, "root/models--org--repo/snapshots/rev1");
+    try tmp.dir.writeFile(io, .{ .sub_path = "root/models--org--repo/snapshots/rev1/config.json", .data = "{\"model_type\":\"mistral5\"}" });
+    try tmp.dir.createDirPath(io, "root/BusyPack");
+    try tmp.dir.writeFile(io, .{ .sub_path = "root/BusyPack/config.json", .data = "{\"model_type\":\"mistral5\"}" });
+
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const base = buf[0..try tmp.dir.realPath(io, &buf)];
+    const root_path = try std.fmt.allocPrint(a, "{s}/root/", .{base});
+    defer a.free(root_path);
+    const pack_a_path = try std.fmt.allocPrint(a, "{s}/root/org/PackA", .{base});
+    defer a.free(pack_a_path);
+    const stale_pull_path = try std.fmt.allocPrint(a, "{s}/root/StalePull", .{base});
+    defer a.free(stale_pull_path);
+    const active_dl_path = try std.fmt.allocPrint(a, "{s}/root/ActiveDl", .{base});
+    defer a.free(active_dl_path);
+    const ext_target_path = try std.fmt.allocPrint(a, "{s}/external/RealTarget", .{base});
+    defer a.free(ext_target_path);
+    const ext_org_path = try std.fmt.allocPrint(a, "{s}/external/OrgTarget", .{base});
+    defer a.free(ext_org_path);
+    const link_pack_path = try std.fmt.allocPrint(a, "{s}/root/LinkedPack", .{base});
+    defer a.free(link_pack_path);
+    const symlink_org_pack_path = try std.fmt.allocPrint(a, "{s}/root/EvilOrg/SubPack", .{base});
+    defer a.free(symlink_org_pack_path);
+    const outside_path = try std.fmt.allocPrint(a, "{s}/outside/OutsidePack", .{base});
+    defer a.free(outside_path);
+    const hf_path = try std.fmt.allocPrint(a, "{s}/root/HfPack", .{base});
+    defer a.free(hf_path);
+    const hf_snap_path = try std.fmt.allocPrint(a, "{s}/root/models--org--repo/snapshots/rev1", .{base});
+    defer a.free(hf_snap_path);
+    const busy_path = try std.fmt.allocPrint(a, "{s}/root/BusyPack", .{base});
+    defer a.free(busy_path);
+
+    // Symlink inside root pointing to external/RealTarget, and intermediate symlinked <org> pointing outside root.
+    try tmp.dir.symLink(io, ext_target_path, "root/LinkedPack", .{ .is_directory = true });
+    try tmp.dir.symLink(io, ext_org_path, "root/EvilOrg", .{ .is_directory = true });
+
+    const settings_json = try std.fmt.allocPrint(
+        a,
+        "{{\"server\":{{\"models_dir\":\"{s}\"}},\"{s}\":{{\"ctx_size\":32768}},\"{s}\":{{\"ctx_size\":16384}}}}",
+        .{ root_path, pack_a_path, busy_path },
+    );
+    defer a.free(settings_json);
+    try tmp.dir.writeFile(io, .{ .sub_path = "settings.json", .data = settings_json });
+    const settings_path = try std.fmt.allocPrint(a, "{s}/settings.json", .{base});
+    defer a.free(settings_path);
+
+    var reg = try ModelRegistry.init(a, io, null, 2, 0, null);
+    defer reg.deinit();
+
+    const GateCtx = struct {
+        var blocked_folder: FolderId = .unset;
+        fn activeDownload(_: std.Io, folder: *const FolderId) bool {
+            return blocked_folder.eql(folder);
+        }
+        fn strictLoadGate(test_io: std.Io, out: []u8, folder: *const FolderId) ?[]const u8 {
+            const state = @import("pack_state.zig").of(test_io, folder.bytes());
+            if (state.loadable()) return null;
+            const n = @min(out.len, state.reason().len);
+            @memcpy(out[0..n], state.reason()[0..n]);
+            return out[0..n];
+        }
+    };
+    GateCtx.blocked_folder = try FolderId.of(io, active_dl_path);
+    defer GateCtx.blocked_folder = .unset;
+    reg.load_gate = &GateCtx.strictLoadGate;
+    reg.active_download_gate = &GateCtx.activeDownload;
+
+    const e_a = try reg.registerStubWithArch("org/PackA", pack_a_path, 1234, "mistral5");
+    e_a.bytes_total = 5678;
+    _ = try reg.registerStubWithArch("StalePull", stale_pull_path, 100, "mistral5");
+    _ = try reg.registerStubWithArch("ActiveDl", active_dl_path, 100, "mistral5");
+    _ = try reg.registerStubWithArch("LinkedPack", link_pack_path, 100, "mistral5");
+    _ = try reg.registerStubWithArch("EvilOrg/SubPack", symlink_org_pack_path, 100, "mistral5");
+    _ = try reg.registerStubWithArch("OutsidePack", outside_path, 100, "mistral5");
+    const e_hf = try reg.registerStubWithArch("HfPack", hf_path, 100, "mistral5");
+    e_hf.from_hf_cache = true;
+    _ = try reg.registerStubWithArch("HfSnapByPath", hf_snap_path, 100, "mistral5");
+    const e_busy = try reg.registerStubWithArch("BusyPack", busy_path, 100, "mistral5");
+    e_busy.state = .ready;
+    _ = try reg.registerStubWithArch("RootItself", root_path, 100, "mistral5");
+
+    // 1. HF cache entry (by flag OR snapshot path) refused; files intact.
+    try expectError(error.HfCacheReadOnly, reg.deleteModelWithSettings(a, settings_path, "HfPack"));
+    try testing.expect(reg.peek("HfPack") != null);
+    _ = try tmp.dir.statFile(io, "root/HfPack/config.json", .{});
+    try expectError(error.HfCacheReadOnly, reg.deleteModelWithSettings(a, settings_path, "HfSnapByPath"));
+    _ = try tmp.dir.statFile(io, "root/models--org--repo/snapshots/rev1/config.json", .{});
+
+    // 2. Folder outside active models_dir, intermediate symlinked <org>, and root itself refused; files intact.
+    try expectError(error.OutsideModelsDir, reg.deleteModelWithSettings(a, settings_path, "OutsidePack"));
+    _ = try tmp.dir.statFile(io, "outside/OutsidePack/config.json", .{});
+    try expectError(error.OutsideModelsDir, reg.deleteModelWithSettings(a, settings_path, "EvilOrg/SubPack"));
+    _ = try tmp.dir.statFile(io, "external/OrgTarget/SubPack/config.json", .{});
+    try expectError(error.OutsideModelsDir, reg.deleteModelWithSettings(a, settings_path, "RootItself"));
+
+    // 3. Ready/busy entry and active download refused; files intact.
+    try expectError(error.ModelBusy, reg.deleteModelWithSettings(a, settings_path, "BusyPack"));
+    try expectError(error.DownloadInProgress, reg.deleteModelWithSettings(a, settings_path, "ActiveDl"));
+    _ = try tmp.dir.statFile(io, "root/ActiveDl/config.json", .{});
+
+    // 4. Unknown id refused.
+    try expectError(error.UnknownModelId, reg.deleteModelWithSettings(a, settings_path, "NoSuchModel"));
+
+    // 5. Valid delete inside root removes pack dir + empty <org> dir, prunes saved overrides, and retires entry.
+    const del_a = try reg.deleteModelWithSettings(a, settings_path, "org/PackA");
+    defer a.free(del_a.id);
+    try testing.expectEqualStrings("org/PackA", del_a.id);
+    try testing.expectEqual(@as(u64, 5678), del_a.freed_bytes);
+    try testing.expect(reg.peek("org/PackA") == null);
+    try expectError(error.FileNotFound, tmp.dir.statFile(io, "root/org/PackA", .{}));
+    try expectError(error.FileNotFound, tmp.dir.statFile(io, "root/org", .{}));
+    {
+        var loaded = model_settings.load(a, io, settings_path);
+        defer loaded.deinit();
+        try testing.expect(loaded.lookup(pack_a_path).isEmpty());
+        try testing.expectEqual(@as(?u32, 16384), loaded.lookup(busy_path).ctx_size);
+    }
+
+    // 6. Stale `.pull-incomplete` with NO active download job is still deletable (even with load_gate set!).
+    const del_stale = try reg.deleteModelWithSettings(a, settings_path, "StalePull");
+    defer a.free(del_stale.id);
+    try testing.expect(reg.peek("StalePull") == null);
+    try expectError(error.FileNotFound, tmp.dir.statFile(io, "root/StalePull", .{}));
+
+    // 7. Symlinked pack inside root unlinks ONLY the symlink, leaving external/RealTarget intact!
+    const del_link = try reg.deleteModelWithSettings(a, settings_path, "LinkedPack");
+    defer a.free(del_link.id);
+    try testing.expect(reg.peek("LinkedPack") == null);
+    try expectError(error.FileNotFound, tmp.dir.statFile(io, "root/LinkedPack", .{ .follow_symlinks = false }));
+    _ = try tmp.dir.statFile(io, "external/RealTarget/keep.txt", .{});
+}
+
+test "model_registry.pruneVanishedOnDisk & rescan: drops trashed folder/config/params/weights even with downloads.loadGate wired, and never re-adds ghosts" {
+    try test_note.needArchs(&.{"mistral5"});
+    const io = testing.io;
+    const a = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(io, "models/TrashedDir");
+    try tmp.dir.writeFile(io, .{ .sub_path = "models/TrashedDir/config.json", .data = "{\"model_type\":\"mistral5\"}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "models/TrashedDir/model.safetensors", .data = "abc" });
+
+    try tmp.dir.createDirPath(io, "models/TrashedWeights");
+    try tmp.dir.writeFile(io, .{ .sub_path = "models/TrashedWeights/config.json", .data = "{\"model_type\":\"mistral5\"}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "models/TrashedWeights/model.safetensors", .data = "abc" });
+
+    try tmp.dir.createDirPath(io, "models/TrashedConfig");
+    try tmp.dir.writeFile(io, .{ .sub_path = "models/TrashedConfig/config.json", .data = "{\"model_type\":\"mistral5\"}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "models/TrashedConfig/model.safetensors", .data = "abc" });
+
+    try tmp.dir.createDirPath(io, "models/TrashedParams");
+    try tmp.dir.writeFile(io, .{ .sub_path = "models/TrashedParams/params.json", .data = "{\"hybrid_layer_pattern\":\"M\",\"gdp\":{}}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "models/TrashedParams/model.safetensors", .data = "abc" });
+
+    try tmp.dir.createDirPath(io, "blobs");
+    try tmp.dir.writeFile(io, .{ .sub_path = "blobs/shard.bin", .data = "abc" });
+    try tmp.dir.createDirPath(io, "models/DanglingLink");
+    try tmp.dir.writeFile(io, .{ .sub_path = "models/DanglingLink/config.json", .data = "{\"model_type\":\"mistral5\"}" });
+
+    try tmp.dir.createDirPath(io, "models/RescanTrashedWeights");
+    try tmp.dir.writeFile(io, .{ .sub_path = "models/RescanTrashedWeights/config.json", .data = "{\"model_type\":\"mistral5\"}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "models/RescanTrashedWeights/model.safetensors", .data = "abc" });
+
+    try tmp.dir.createDirPath(io, "models/LoadedPack");
+    try tmp.dir.writeFile(io, .{ .sub_path = "models/LoadedPack/config.json", .data = "{\"model_type\":\"mistral5\"}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "models/LoadedPack/model.safetensors", .data = "abc" });
+
+    try tmp.dir.createDirPath(io, "models/IntactPack");
+    try tmp.dir.writeFile(io, .{ .sub_path = "models/IntactPack/config.json", .data = "{\"model_type\":\"mistral5\"}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "models/IntactPack/model.safetensors", .data = "abc" });
+
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const base = buf[0..try tmp.dir.realPath(io, &buf)];
+    const models_root = try std.fmt.allocPrint(a, "{s}/models", .{base});
+    defer a.free(models_root);
+    const blob_path = try std.fmt.allocPrint(a, "{s}/blobs/shard.bin", .{base});
+    defer a.free(blob_path);
+    try tmp.dir.symLink(io, blob_path, "models/DanglingLink/model.safetensors", .{});
+
+    const p_synthetic = try std.fmt.allocPrint(a, "{s}/never-existed-synthetic", .{base});
+    defer a.free(p_synthetic);
+
+    const settings_json = try std.fmt.allocPrint(a, "{{\"server\":{{\"models_dir\":\"{s}\"}}}}", .{models_root});
+    defer a.free(settings_json);
+    try tmp.dir.writeFile(io, .{ .sub_path = "settings.json", .data = settings_json });
+    const settings_path = try std.fmt.allocPrint(a, "{s}/settings.json", .{base});
+    defer a.free(settings_path);
+
+    const disc = try model_discovery.discoverModelsMany(io, a, &.{models_root});
+    var reg = try ModelRegistry.init(a, io, disc, 2, 0, null);
+    defer reg.deinit();
+
+    // Wire a production-faithful `load_gate` (`pack_state.of` returns non-null on trashed/missing folders!)
+    // plus an idle `active_download_gate` so we verify trashed folders are NEVER mistaken for active downloads.
+    const ProdGate = struct {
+        fn loadGate(test_io: std.Io, out: []u8, folder: *const FolderId) ?[]const u8 {
+            const state = @import("pack_state.zig").of(test_io, folder.bytes());
+            if (state.loadable()) return null;
+            const n = @min(out.len, state.reason().len);
+            @memcpy(out[0..n], state.reason()[0..n]);
+            return out[0..n];
+        }
+        fn activeDownload(_: std.Io, _: *const FolderId) bool {
+            return false;
+        }
+    };
+    reg.load_gate = &ProdGate.loadGate;
+    reg.active_download_gate = &ProdGate.activeDownload;
+
+    reg.peek("LoadedPack").?.state = .ready;
+    // Also register a synthetic stub whose path never existed on disk: prune must leave it alone.
+    _ = try reg.registerStubWithArch("SyntheticStub", p_synthetic, 16, "mistral5");
+
+    // All real packs intact: prune removes nothing.
+    try testing.expectEqual(@as(u32, 0), reg.pruneVanishedOnDisk(true));
+
+    // Simulate Finder Trash operations:
+    try tmp.dir.deleteTree(io, "models/TrashedDir");
+    try tmp.dir.deleteFile(io, "models/TrashedWeights/model.safetensors");
+    try tmp.dir.deleteFile(io, "models/TrashedConfig/config.json");
+    try tmp.dir.deleteFile(io, "models/TrashedParams/params.json");
+    try tmp.dir.deleteFile(io, "blobs/shard.bin");
+    try tmp.dir.deleteTree(io, "models/LoadedPack");
+
+    try testing.expectEqual(@as(u32, 5), reg.pruneVanishedOnDisk(true));
+    try testing.expect(reg.peek("TrashedDir") == null);
+    try testing.expect(reg.peek("TrashedWeights") == null);
+    try testing.expect(reg.peek("TrashedConfig") == null);
+    try testing.expect(reg.peek("TrashedParams") == null);
+    try testing.expect(reg.peek("DanglingLink") == null);
+    try testing.expect(reg.peek("LoadedPack") != null);
+    try testing.expect(reg.peek("IntactPack") != null);
+    try testing.expect(reg.peek("SyntheticStub") != null);
+
+    // Rescan must ALSO drop a model whose .safetensors were trashed (leaving config.json behind) AND
+    // must NOT re-add TrashedWeights / DanglingLink.
+    try tmp.dir.deleteFile(io, "models/RescanTrashedWeights/model.safetensors");
+    const rescanned = try reg.rescanWithSettings(settings_path);
+    try testing.expectEqual(@as(u32, 0), rescanned.added);
+    try testing.expect(reg.peek("RescanTrashedWeights") == null);
+    try testing.expect(reg.peek("TrashedWeights") == null);
+    try testing.expect(reg.peek("DanglingLink") == null);
+    try testing.expect(reg.peek("IntactPack") != null);
 }

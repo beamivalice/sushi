@@ -58,6 +58,7 @@ const slot_admission = @import("slot_admission.zig");
 const scheduler_mod = @import("scheduler.zig");
 const services_mod = @import("scheduler/services.zig");
 const control_plane = @import("scheduler/control_plane.zig");
+const expectError = @import("test_expect.zig").expectError;
 
 const CheckpointCatalog = catalog_mod.CheckpointCatalog;
 const Trunk = trunk.Trunk;
@@ -1274,7 +1275,7 @@ test "preloadCpuState refuses an unsupported checkpoint format by name" {
     const root_len = try tmp.dir.realPath(io, &buf);
     const path = try std.fmt.allocPrint(testing.allocator, "{s}/g", .{buf[0..root_len]});
     defer testing.allocator.free(path);
-    try testing.expectError(error.ModelFormatUnsupported, preloadCpuState(testing.allocator, io, path));
+    try expectError(error.ModelFormatUnsupported, preloadCpuState(testing.allocator, io, path));
 }
 
 test "preloadCpuState frees the parsed config when the tokenizer then fails to read" {

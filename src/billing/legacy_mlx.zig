@@ -86,14 +86,23 @@ pub fn streamedLedgerArenaChunk(config: *const model_mod.ModelConfig) u32 {
         if (config.expert_cache_bytes -| per_slot < layers *| config.expert_shape.layer_floor_bytes) return b.min;
     }
     const kv = bills_policy.defaultKvBits(config);
-    const floor_arena = warmChunkPeakBytes(config, kv, b.min);
-    const cap = bills_ledger.streamedPreferredChunkCap(b);
+    const ladder_min: u32 = bills_policy.PREFILL_CHUNK_LADDER[bills_policy.PREFILL_CHUNK_LADDER.len - 1];
+    const base_chunk: u32 = @min(b.min, ladder_min);
+    const base_floor = warmChunkPeakBytes(config, kv, base_chunk);
+    const floor_arena = bills_ledger.tailAliasedArenaBytes(
+        config,
+        if (b.min == base_chunk) base_floor else warmChunkPeakBytes(config, kv, b.min),
+        base_floor,
+        base_floor,
+    );
+    const cap = bills_ledger.streamedPreferredChunkCapFor(config, b);
     var cands_buf: [settings_resolve.static_chunk_rungs.len]u32 = undefined;
     for (bills_ledger.staticChunkCandidates(b, &cands_buf)) |c| {
         if (c <= b.min) break;
         if (c > cap) continue;
-        const delta = warmChunkPeakBytes(config, kv, c) -| floor_arena;
-        if (config.expert_cache_bytes >= bills_ledger.STREAMED_ARENA_CACHE_RATIO *| delta or delta <= per_slot) return c;
+        const net = bills_ledger.tailAliasedArenaBytes(config, warmChunkPeakBytes(config, kv, c), base_floor, base_floor);
+        const delta = net -| floor_arena;
+        if (config.expert_cache_bytes >= bills_ledger.streamedArenaCacheRatio(c) *| delta or delta <= per_slot) return c;
     }
     return b.min;
 }
@@ -101,8 +110,18 @@ pub fn streamedLedgerArenaChunk(config: *const model_mod.ModelConfig) u32 {
 /// Arena bytes reserved beside a static-bill ledger load before load-time plan recording:
 /// `warmFloorChunkBytes` (`b.min`) on resident/pinned/floor loads, or `streamedLedgerArenaChunk(config)`
 /// on streamed static-bill loads so marginal expert slots do not displace a wider prefill chunk rung (#1156).
+/// On tail-aliasing streamed Cooler loads (`tailAliasesWideArena`, e.g. DSv4.1 STQ with CED), returns the
+/// conservative post-aliasing net arena bytes (`tailAliasedArenaBytes`) matching `ArenaHost.mount(..., .within_wide)`
+/// so `--memory-budget-gb` does not double-bill decoder expert slabs that alias into the wide arena tail (#1207).
 pub fn ledgerArenaFloorBytes(config: *const model_mod.ModelConfig) u64 {
-    return warmChunkPeakBytes(config, bills_policy.defaultKvBits(config), streamedLedgerArenaChunk(config));
+    const kv = bills_policy.defaultKvBits(config);
+    const chunk = streamedLedgerArenaChunk(config);
+    const unaliased = warmChunkPeakBytes(config, kv, chunk);
+    if (!bills_ledger.tailAliasesWideArena(config)) return unaliased;
+    const ladder_min: u32 = bills_policy.PREFILL_CHUNK_LADDER[bills_policy.PREFILL_CHUNK_LADDER.len - 1];
+    const base_chunk: u32 = @min(chunk, ladder_min);
+    const base_floor = if (chunk == base_chunk) unaliased else warmChunkPeakBytes(config, kv, base_chunk);
+    return bills_ledger.tailAliasedArenaBytes(config, unaliased, base_floor, base_floor);
 }
 
 /// What a load on the ledger commits beside its weights and slots that is known before it loads: the bill's margin,

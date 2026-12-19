@@ -28,6 +28,7 @@ const services_mod = @import("../scheduler/services.zig");
 const load_clock = @import("../load_clock.zig");
 const loop_spec = @import("../loop_spec.zig");
 const log = @import("../log.zig");
+const expectError = @import("../test_expect.zig").expectError;
 
 const ModelConfig = model_mod.ModelConfig;
 const CheckpointCatalog = catalog_mod.CheckpointCatalog;
@@ -555,7 +556,7 @@ test "a resident load keeps the drafting head the pack ships, drops a default on
     try testing.expect(kept.kept and !kept.missing);
     const dropped = try residentHead(on_default, false);
     try testing.expect(!dropped.kept and dropped.missing);
-    try testing.expectError(error.MtpHeadMissing, residentHead(on_flag, false));
+    try expectError(error.MtpHeadMissing, residentHead(on_flag, false));
     const off = try residentHead(off_flag, true);
     try testing.expect(!off.kept and !off.missing);
 }
@@ -1042,7 +1043,7 @@ test "ScopedMtpOverride: restores original overrides.mtp on normal exit and on e
             try testing.expectEqual(resolved, try Helper.run(&cfg, resolved, false));
             try testing.expectEqual(orig, cfg.overrides.mtp);
 
-            try testing.expectError(error.SimulatedLoadFailure, Helper.run(&cfg, resolved, true));
+            try expectError(error.SimulatedLoadFailure, Helper.run(&cfg, resolved, true));
             try testing.expectEqual(orig, cfg.overrides.mtp);
         }
     }
@@ -1276,5 +1277,5 @@ test "tpConfigDigest distinguishes resolved max_concurrent across TP ranks" {
     try testing.expect(!std.mem.eql(u8, &a.tpConfigDigest(), &b.tpConfigDigest()));
     const h0 = rpc.Handshake.init(0, 2, a.tpConfigDigest());
     const h1 = rpc.Handshake.init(1, 2, b.tpConfigDigest());
-    try testing.expectError(error.SushiTpConfigMismatch, h0.verifyCluster(&(h0.encode() ++ h1.encode())));
+    try expectError(error.SushiTpConfigMismatch, h0.verifyCluster(&(h0.encode() ++ h1.encode())));
 }

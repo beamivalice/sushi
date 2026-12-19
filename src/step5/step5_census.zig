@@ -5,6 +5,7 @@
 const std = @import("std");
 const log = @import("../log.zig");
 const step5_config = @import("step5_config.zig");
+const expectError = @import("../test_expect.zig").expectError;
 
 pub const Role = enum {
     embed,
@@ -484,7 +485,7 @@ test "step5 census: STQ trunk, vision affine, and resident classification helper
     }) |kept_name| try testing.expectEqual(MtpQuant.none, mtpQuantOf(&c, kept_name));
 
     // Affine-8 vision grids require `vision_quant` on config and only match affine vision/projector matrices.
-    try testing.expectError(error.UnknownStep5Tensor, roleOf(&c, "vit_large_projector.scales"));
+    try expectError(error.UnknownStep5Tensor, roleOf(&c, "vit_large_projector.scales"));
     var c_vq = c;
     c_vq.vision_config.?.quant = .{ .bits = 8, .group = 128 };
     try testing.expectEqual(Role.projector, (try roleOf(&c_vq, "vit_large_projector.scales")).role);
@@ -492,7 +493,7 @@ test "step5 census: STQ trunk, vision affine, and resident classification helper
     try testing.expectEqual(Role.vision, (try roleOf(&c_vq, "vision_model.vit_downsampler1.scales")).role);
     try testing.expectEqual(Role.vision, (try roleOf(&c_vq, "vision_model.transformer.resblocks.0.attn.in_proj_weight.scales")).role);
     try testing.expectEqual(Role.vision, (try roleOf(&c_vq, "vision_model.transformer.resblocks.0.mlp.c_fc.biases")).role);
-    try testing.expectError(error.UnknownStep5Tensor, roleOf(&c_vq, "vision_model.conv1.scales"));
+    try expectError(error.UnknownStep5Tensor, roleOf(&c_vq, "vision_model.conv1.scales"));
 
     // Vision affine: all 47*4 resblock linears + 2 downsamplers + projector = 191 matrices at group 128; conv1 is NOT affine.
     try testing.expectEqual(@as(?u32, 128), step5_config.visionGroup(v.width));
@@ -543,10 +544,10 @@ test "step5 census: out-of-geometry, non-pair-major, and unknown tensor names ar
         "vit_large_projector.bias", // projector_bias=false
         "lm_head.bias",
     };
-    for (refused) |name| try testing.expectError(error.UnknownStep5Tensor, roleOf(&c, name));
+    for (refused) |name| try expectError(error.UnknownStep5Tensor, roleOf(&c, name));
 
     var no_vision = c;
     no_vision.vision_config = null;
-    try testing.expectError(error.UnknownStep5Tensor, roleOf(&no_vision, "vision_model.conv1.weight"));
-    try testing.expectError(error.UnknownStep5Tensor, roleOf(&no_vision, "vit_large_projector.weight"));
+    try expectError(error.UnknownStep5Tensor, roleOf(&no_vision, "vision_model.conv1.weight"));
+    try expectError(error.UnknownStep5Tensor, roleOf(&no_vision, "vit_large_projector.weight"));
 }

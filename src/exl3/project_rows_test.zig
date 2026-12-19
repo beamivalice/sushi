@@ -13,6 +13,7 @@ const src_f16 = @import("kernels_source_f16.zig");
 const src = @import("project_rows_source.zig");
 const dispatch = @import("project_rows_dispatch.zig");
 const pr = @import("project_rows.zig");
+const expectError = @import("test_expect.zig").expectError;
 
 const Mode = pr.Mode;
 const RowsGeom = pr.RowsGeom;
@@ -2776,7 +2777,7 @@ pub fn testCase21() !void {
                 // A grouped bank's segmented launch is refused, not mis-finished.
                 const seg: [3]c_int = .{ 512, @intCast(c.out), @intCast(c.out) };
                 if (c.out > 512) {
-                    try t.expectError(error.BadExl3Shape, launchRowsCountedBounded(es, x, up.tr, up.suh, up.svh, l_st, g, seg, .stored));
+                    try expectError(error.BadExl3Shape, launchRowsCountedBounded(es, x, up.tr, up.suh, up.svh, l_st, g, seg, .stored));
                     try t.expect((try tryCountedBf16(es, x, up.tr, up.suh, up.svh, l_st, g, seg)) == null);
                 }
 
@@ -2889,9 +2890,9 @@ pub fn testCase22() !void {
         try t.expectEqualSlices(c_int, &.{ 0, 256, 512, 768 }, p4.starts[0..4]);
         try t.expectEqualSlices(c_int, &.{ 256, 512, 768, 1024 }, p4.ends[0..4]);
 
-        try t.expectError(error.BadExl3Shape, parseSegBounds(1792, .{ 1200, 1792, 1792 }));
-        try t.expectError(error.BadExl3Shape, parseSegBounds(1792, .{ 1280, 1024, 1792 }));
-        try t.expectError(error.BadExl3Shape, parseSegBounds(1792, .{ 1280, 2048, 2048 }));
+        try expectError(error.BadExl3Shape, parseSegBounds(1792, .{ 1200, 1792, 1792 }));
+        try expectError(error.BadExl3Shape, parseSegBounds(1792, .{ 1280, 1024, 1792 }));
+        try expectError(error.BadExl3Shape, parseSegBounds(1792, .{ 1280, 2048, 2048 }));
     }
 
     // 2. Strict 1..16 guardrail: rows <= 16 never route to row-32 INT8 or row-32 epilogues.
@@ -2978,7 +2979,7 @@ pub fn testCase23() !void {
     defer for (outs) |a| {
         _ = mlx.mlx_array_free(a);
     };
-    try t.expectError(error.MlxError, Partial.run(&outs));
+    try expectError(error.MlxError, Partial.run(&outs));
     try t.expect(outs[0].ctx == null);
     try t.expect(outs[1].ctx == null);
     try t.expect(outs[2].ctx == null);

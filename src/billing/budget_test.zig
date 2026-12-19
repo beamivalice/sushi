@@ -19,6 +19,7 @@ const bills_server_state = @import("../server_state.zig");
 const test_note = @import("../test_note.zig");
 const ModelConfig = model_mod.ModelConfig;
 const budget_mod = @import("budget.zig");
+const expectError = @import("../test_expect.zig").expectError;
 const testing = std.testing;
 const BudgetMode = budget_mod.BudgetMode;
 const ExpertCacheRefusal = budget_mod.ExpertCacheRefusal;
@@ -86,9 +87,9 @@ test "ssd budget parses GiB and admits against the wired limit" {
     const t = std.testing;
     const GiB: u64 = 1 << 30;
     try t.expectEqual(100 * GiB, try parseSsdBudgetGb("100"));
-    try t.expectError(error.InvalidSsdBudgetGb, parseSsdBudgetGb("0"));
-    try t.expectError(error.InvalidSsdBudgetGb, parseSsdBudgetGb("513"));
-    try t.expectError(error.InvalidSsdBudgetGb, parseSsdBudgetGb("100.5"));
+    try expectError(error.InvalidSsdBudgetGb, parseSsdBudgetGb("0"));
+    try expectError(error.InvalidSsdBudgetGb, parseSsdBudgetGb("513"));
+    try expectError(error.InvalidSsdBudgetGb, parseSsdBudgetGb("100.5"));
     // The sysctl is the limit when it is set; otherwise Metal's recommended working set.
     try t.expectEqual(120 * GiB, (bills_machine.Ceiling{ .declared = 120 * GiB, .working_set = 96 * GiB }).planning());
     try t.expectEqual(96 * GiB, (bills_machine.Ceiling{ .working_set = 96 * GiB }).planning());
@@ -285,8 +286,8 @@ test "parseMemoryBudgetGbTenths: strict 1-decimal-digit parser and exact GiB byt
         "-1",  "-0.5", "+46",    "45_0",  "512.1", "513", "abc",
         " 46", "46 ",  "45.5.0", "1e2",
     }) |bad| {
-        try t.expectError(error.InvalidMemoryBudgetGb, parseMemoryBudgetGbTenths(bad));
-        try t.expectError(error.InvalidMemoryBudgetGb, parseMemoryBudgetGb(bad));
+        try expectError(error.InvalidMemoryBudgetGb, parseMemoryBudgetGbTenths(bad));
+        try expectError(error.InvalidMemoryBudgetGb, parseMemoryBudgetGb(bad));
     }
 
     // Exact rounding invariant: passing the rounded-up tenths always yields >= bytes, and tenths-1 yields < bytes.
@@ -319,7 +320,7 @@ test "budget flags: mutual exclusion and Sushi 2.0 deprecation messages" {
     try checkBudgetFlagConflict(0, 0);
     try checkBudgetFlagConflict(460, 0);
     try checkBudgetFlagConflict(0, 41 << 30);
-    try t.expectError(error.ConflictingBudgetFlags, checkBudgetFlagConflict(460, 41 << 30));
+    try expectError(error.ConflictingBudgetFlags, checkBudgetFlagConflict(460, 41 << 30));
     try t.expect(std.mem.indexOf(u8, budget_flags_conflict_msg, "--memory-budget-gb") != null);
     try t.expect(std.mem.indexOf(u8, budget_flags_conflict_msg, "--ssd-budget-gb") != null);
     try t.expect(std.mem.indexOf(u8, ssd_budget_flag_deprecated_msg, "--memory-budget-gb") != null);
@@ -407,7 +408,7 @@ test "the expert cache resolves from --ssd-budget-gb" {
     try t.expectEqual(@as(u64, 0), no_budget.cache_bytes);
     try t.expect(no_budget.ledger == null);
 
-    try t.expectError(error.SsdBudgetBelowResident, resolveExpertCache(14 * GiB, &cfg, split, false, fused));
+    try expectError(error.SsdBudgetBelowResident, resolveExpertCache(14 * GiB, &cfg, split, false, fused));
 }
 
 test "streamed vision: the tower comes out of the ssd budget only when asked, refused by name when it does not fit" {
@@ -450,8 +451,8 @@ test "streamed vision: the tower comes out of the ssd budget only when asked, re
     const fixed = split.trunk + 522 * fused + expert_plan.BOUNCE_BYTES;
     const tight = fixed + 2 * 48 * fused;
     try t.expectEqual(@as(?u16, null), (try resolveStreamedVision(tight, &cfg, split, fused, false)).cost.slots_with);
-    try t.expectError(error.SsdBudgetBelowVision, resolveStreamedVision(tight, &cfg, split, fused, true));
-    try t.expectError(error.SsdBudgetBelowResident, resolveStreamedVision(14 * GiB, &cfg, split, fused, true));
+    try expectError(error.SsdBudgetBelowVision, resolveStreamedVision(tight, &cfg, split, fused, true));
+    try expectError(error.SsdBudgetBelowResident, resolveStreamedVision(14 * GiB, &cfg, split, fused, true));
 
     var bare = split;
     bare.vision = 0;
@@ -535,14 +536,31 @@ test "a load with no flag and no setting takes its RAM tier's budget" {
     try t.expect(stepped.bytes < 108 * GiB);
     try t.expectEqual(108 * GiB, stepped.wanted_bytes);
     try t.expectEqualStrings("the GPU working set", stepped.bound_by);
-    // The user-wire cap binds when it is the lower one, and holds what stands beside the weights as the ceiling does.
-    const wired = bills_machine.BudgetLimits{ .wired_limit = 125_000 << 20, .ceiling = 125 * GB, .ceiling_name = "iogpu.wired_limit_mb", .margin = GiB, .user_wire = 100 * GB, .user_wire_name = "vm.global_user_wire_limit", .user_wire_margin = GiB };
+    // With no GPU limit declared the user-wire cap binds when it is the lower one, and holds what stands beside the weights as the ceiling does.
+    const wired = bills_machine.BudgetLimits{ .ceiling = 125 * GB, .ceiling_name = "the GPU working set", .margin = GiB, .user_wire = 100 * GB, .user_wire_name = "vm.global_user_wire_limit", .user_wire_margin = GiB };
     const by_wire = ramDefaultBudget(.gb128, 0, beside, wired, tp0.needPlanner());
     try t.expect(beside > 0);
     try t.expectEqual((100 * GB - GiB - beside) / GiB * GiB, by_wire.bytes);
     try t.expectEqualStrings("vm.global_user_wire_limit", by_wire.bound_by);
     // The step-down never lands on a budget the wired-limit preflight refuses.
     try t.expect(by_wire.bytes + beside + GiB <= 125 * GB);
+}
+
+test "a declared GPU limit above the user-wire sysctls keeps a 36 GB Mac's pack resident" {
+    const t = testing;
+    const GiB: u64 = 1 << 30;
+    const tp0: TestPreflight = .{};
+    const need: u64 = 27 * GiB;
+    const beside: u64 = 1_400_000_000;
+    const declared = bills_machine.BudgetLimits{ .wired_limit = 34_000 << 20, .ceiling = 33_247 << 20, .ceiling_name = "iogpu.wired_limit_mb", .margin = 0, .user_wire = 30_537_217_474, .user_wire_name = "vm.global_user_wire_limit", .user_wire_margin = GiB };
+    const d = ramDefaultBudget(.gb36, need, beside, declared, tp0.needPlanner());
+    try t.expect(d.resident);
+    try t.expectEqual(need, d.bytes);
+    var undeclared = declared;
+    undeclared.wired_limit = 0;
+    const s = ramDefaultBudget(.gb36, need, beside, undeclared, tp0.needPlanner());
+    try t.expect(!s.resident);
+    try t.expectEqualStrings("vm.global_user_wire_limit", s.bound_by);
 }
 
 test "192, 256 and 512 GB Macs load the shipped pack fully resident, a pack too big for the limits streams instead" {
@@ -695,7 +713,7 @@ test "a 48 and a 64 GB Mac are RAM tiers within 3% of their size; a 32 or 36 GB 
     try t.expectEqual(@as(?RamTier, .gb512), ramDefaultTierFor(&asks));
     try requireBudgetSource(.{ .bytes = 0, .origin = .none, .setting_ignored = false }, ramDefaultTierFor(&asks));
     status.total_mem_override = 36 * GiB;
-    try t.expectError(error.ExpertStreamingRequired, requireBudgetSource(.{ .bytes = 0, .origin = .none, .setting_ignored = false }, ramDefaultTierFor(&asks)));
+    try expectError(error.ExpertStreamingRequired, requireBudgetSource(.{ .bytes = 0, .origin = .none, .setting_ignored = false }, ramDefaultTierFor(&asks)));
 }
 
 /// A streamed plan's preflight need as the user's 64 GB Mac read it: a budget holds the pack resident from 46 GiB (47.2
@@ -1185,21 +1203,21 @@ test "R4M-08: resolveExpertCache, solveMemoryBudgetForPack, and checkedExpertGeo
     var cfg = try @import("../model_parse.zig").parseConfigFromJson(t.allocator, raw);
     defer cfg.deinit(t.allocator);
 
-    try t.expectError(error.InvalidExpertGeometry, cfg.checkedExpertGeometry());
-    try t.expectError(error.InvalidExpertGeometry, resolveExpertCache(1 << 30, &cfg, .{ .trunk = 0, .mtp = 0 }, false, 1024));
+    try expectError(error.InvalidExpertGeometry, cfg.checkedExpertGeometry());
+    try expectError(error.InvalidExpertGeometry, resolveExpertCache(1 << 30, &cfg, .{ .trunk = 0, .mtp = 0 }, false, 1024));
     const pack = StreamingPack{ .streamed = cfg, .split = .{ .trunk = 0, .mtp = 0 }, .per_expert = 1024 };
-    try t.expectError(error.InvalidExpertGeometry, solveMemoryBudgetForPack(&pack, 1 << 30, false, 0, false));
+    try expectError(error.InvalidExpertGeometry, solveMemoryBudgetForPack(&pack, 1 << 30, false, 0, false));
 
     // Also verify layers and top_k exceeding maxInt(u16) return InvalidExpertGeometry cleanly, and expertGeometry clamps without panic.
     var hi_layers = model_mod.ModelConfig{ .num_hidden_layers = 70_000, .num_experts = 8, .num_experts_per_tok = 2 };
-    try t.expectError(error.InvalidExpertGeometry, hi_layers.checkedExpertGeometry());
-    try t.expectError(error.InvalidExpertGeometry, resolveExpertCache(1 << 30, &hi_layers, .{ .trunk = 0, .mtp = 0 }, false, 1024));
+    try expectError(error.InvalidExpertGeometry, hi_layers.checkedExpertGeometry());
+    try expectError(error.InvalidExpertGeometry, resolveExpertCache(1 << 30, &hi_layers, .{ .trunk = 0, .mtp = 0 }, false, 1024));
     try t.expectEqual(std.math.maxInt(u16), hi_layers.expertGeometry().layers);
 
     var hi_topk = model_mod.ModelConfig{ .num_hidden_layers = 4, .num_experts = 8, .num_experts_per_tok = 70_000 };
-    try t.expectError(error.InvalidExpertGeometry, resolveExpertCache(1 << 30, &hi_topk, .{ .trunk = 0, .mtp = 0 }, false, 1024));
+    try expectError(error.InvalidExpertGeometry, resolveExpertCache(1 << 30, &hi_topk, .{ .trunk = 0, .mtp = 0 }, false, 1024));
     const pack_topk = StreamingPack{ .streamed = hi_topk, .split = .{ .trunk = 0, .mtp = 0 }, .per_expert = 1024 };
-    try t.expectError(error.InvalidExpertGeometry, solveMemoryBudgetForPack(&pack_topk, 1 << 30, false, 0, false));
+    try expectError(error.InvalidExpertGeometry, solveMemoryBudgetForPack(&pack_topk, 1 << 30, false, 0, false));
 }
 
 test "solveMemoryBudgetForPack: --max-concurrent scales planned KV and serving across Cooler and off-ledger MLX with zero gap at min_tenths" {
@@ -1908,4 +1926,217 @@ test "plannedRamDefaultBeside: auto-ctx conc floor preserves single-request, exp
     const m_wide = plannedRamDefaultBeside(&mcfg);
     const m_slot_64k = bills_policy.sessionBytesPerToken(&mcfg, m_kv) *| bills_ledger.AUTO_CONC_FLOOR_TOKENS +| bills_policy.slotRingBytes(&mcfg, m_kv);
     try testing.expect(m_wide > 8 *| m_slot_64k);
+}
+
+test "issue #1207: tail-aliasing safety guards (non-aliasing archs, low-borrow spillover, sole-arena, and co-resident ledger)" {
+    try test_note.needArchs(&.{"qwen4"});
+    const GiB: u64 = 1 << 30;
+    const MiB: u64 = 1 << 20;
+    const ledger_mod = @import("ledger.zig");
+    const bills = @import("root.zig");
+
+    const saved_ctx = bills_server_state.server_config.max_context_size;
+    const saved_min = settings_resolve.launch.prefill_chunk_min;
+    const saved_max = settings_resolve.launch.prefill_chunk_max;
+    defer {
+        bills_server_state.server_config.max_context_size = saved_ctx;
+        settings_resolve.launch.prefill_chunk_min = saved_min;
+        settings_resolve.launch.prefill_chunk_max = saved_max;
+    }
+    bills_server_state.server_config.max_context_size = 65_536;
+    settings_resolve.launch.prefill_chunk_min = null;
+    settings_resolve.launch.prefill_chunk_max = 8192;
+
+    // 1. Non-aliasing arch (Qwen4 streamed with expert_borrow_bytes == 0): tailAliasesWideArena is false,
+    //    tailAliasedArenaBytes returns exact unaliased_arena, and preferred cap stays 4096.
+    var qcfg: ModelConfig = .{
+        .model_type = "qwen4_exp",
+        .max_position_embeddings = 1_048_576,
+        .num_hidden_layers = 48,
+        .full_attention_interval = 4,
+        .num_attention_heads = 24,
+        .num_key_value_heads = 2,
+        .head_dim = 256,
+        .hidden_size = 2560,
+        .num_experts = 512,
+        .num_experts_per_tok = 8,
+        .linear_num_key_heads = 16,
+        .linear_num_value_heads = 32,
+        .linear_key_head_dim = 128,
+        .linear_value_head_dim = 128,
+        .linear_conv_kernel_dim = 4,
+        .expert_streaming = true,
+        .expert_cache_bytes = 24 * GiB,
+        .expert_borrow_bytes = 0,
+        .cooler = .{ .for_test = true },
+    };
+    try testing.expect(!bills_ledger.tailAliasesWideArena(&qcfg));
+    try testing.expectEqual(@as(u64, 7200 * MiB), bills_ledger.tailAliasedArenaBytes(&qcfg, 7200 * MiB, 1000 * MiB, 1000 * MiB));
+    var bbuf: [256]u8 = undefined;
+    const qbounds = bills_ledger.prefillChunkBounds(&bbuf, &qcfg).bounds;
+    try testing.expectEqual(@as(u32, 4096), bills_ledger.streamedPreferredChunkCapFor(&qcfg, qbounds));
+
+    // Resident load with borrow_bytes > 0 still never tail-aliases (`isStreamedExperts == false`).
+    var res_cfg = qcfg;
+    res_cfg.expert_resident = true;
+    res_cfg.expert_borrow_bytes = 12 * GiB;
+    try testing.expect(!bills_ledger.tailAliasesWideArena(&res_cfg));
+    try testing.expectEqual(@as(u64, 7200 * MiB), bills_ledger.tailAliasedArenaBytes(&res_cfg, 7200 * MiB, 1000 * MiB, 1000 * MiB));
+
+    // 2. Low-borrow spillover guard: when `7/8 * expert_borrow_bytes` is smaller than the wide arena,
+    //    `tailAliasedArenaBytes` bills the exact unaliased spillover (`unaliased - 7/8 * borrow`).
+    var low_cfg = qcfg;
+    low_cfg.expert_borrow_bytes = 4 * GiB; // 7/8 * 4 GiB = 3.5 GiB = 3584 MiB
+    try testing.expect(bills_ledger.tailAliasesWideArena(&low_cfg));
+    const low_net = bills_ledger.tailAliasedArenaBytes(&low_cfg, 7200 * MiB, 1000 * MiB, 1000 * MiB);
+    try testing.expectEqual(@as(u64, 7200 * MiB - 3584 * MiB), low_net);
+    // At base rung (512), unaliased == base_arena -> exact identity (`min_tenths` unchanged).
+    try testing.expectEqual(@as(u64, 1000 * MiB), bills_ledger.tailAliasedArenaBytes(&low_cfg, 1000 * MiB, 1000 * MiB, 1000 * MiB));
+
+    // 3. Static ledger co-residency & sole-arena guards in `chooseLedgerPrefillChunk`:
+    //    - sole ledger with `open_sole_arena = true` and sufficient `open_mount_room` admits 8192;
+    //    - `open_sole_arena = false` (another model owns the wide arena) disables tail-aliasing credit;
+    //    - `open_mount_room < 7200 MiB` enforces transient mount OOM safety;
+    //    - a second active ledger (`unseenBeside(l) > 0`) disables tail-aliasing credit.
+    var alias_cfg = qcfg;
+    alias_cfg.expert_borrow_bytes = 12 * GiB;
+    alias_cfg.prefix_cache.stamped = true;
+    alias_cfg.prefix_cache.plan = .{
+        .disk = .{ .mode = .off, .bytes = 0, .source = .flag },
+        .ram = .{ .enabled = false, .bytes = 0, .source = .flag },
+    };
+    const MockArena = struct {
+        fn at(_: *anyopaque, chunk: u32) anyerror!u64 {
+            return switch (chunk) {
+                512 => 1000 * MiB,
+                1024 => 1452 * MiB,
+                2048 => 2109 * MiB,
+                4096 => 3748 * MiB,
+                8192 => 7200 * MiB,
+                else => 14_000 * MiB,
+            };
+        }
+        var tok: u8 = 0;
+        const iface: bills.ArenaAt = .{ .ctx = &tok, .at = at };
+    };
+    const kv = bills_policy.defaultKvBits(&alias_cfg);
+    const req_8k = bills_ledger.ledgerTermsAt(&alias_cfg, kv, 8192).?.at(65_536);
+    const eff_8k = bills_ledger.tailAliasedMeasuredArenaBytes(&alias_cfg, 7200 * MiB, 1000 * MiB);
+    // Pick room that fits tail-aliased 8192 (`eff_8k + req_8k`) and unaliased 2048, but NOT unaliased 8192 (`7200 MiB + req_8k`).
+    const room = @max(eff_8k + req_8k + 128 * MiB, 2109 * MiB + req_8k + 128 * MiB);
+    try testing.expect(room < 7200 * MiB + req_8k);
+
+    var l1: ledger_mod.Ledger = .{};
+    l1.setBudget(50 * GiB);
+    l1.open_sole_arena = true;
+    l1.open_mount_room = 10 * GiB;
+    defer l1.letGo();
+    alias_cfg.static_ledger = &l1;
+    defer alias_cfg.static_ledger = null;
+
+    // Sole ledger + generous mount_room -> 8192 admitted via tail-aliasing.
+    const p_sole = try bills_ledger.chooseLedgerPrefillChunk(&alias_cfg, qbounds, .{ .room = room, .arena = MockArena.iface });
+    try testing.expect(p_sole == .chunk);
+    try testing.expectEqual(@as(u32, 8192), p_sole.chunk);
+
+    // Tight `open_mount_room` (5 GiB < 7200 MiB) -> steps down to 4096 (3748 MiB <= 5 GiB).
+    l1.open_mount_room = 5 * GiB;
+    const p_mount = try bills_ledger.chooseLedgerPrefillChunk(&alias_cfg, qbounds, .{ .room = room, .arena = MockArena.iface });
+    try testing.expect(p_mount == .chunk);
+    try testing.expectEqual(@as(u32, 4096), p_mount.chunk);
+    l1.open_mount_room = 10 * GiB;
+
+    // `open_sole_arena = false` -> disables tail-aliasing credit, drops below 8192.
+    l1.open_sole_arena = false;
+    const p_shared = try bills_ledger.chooseLedgerPrefillChunk(&alias_cfg, qbounds, .{ .room = room, .arena = MockArena.iface });
+    try testing.expect(p_shared == .chunk);
+    try testing.expect(p_shared.chunk < 8192);
+    l1.open_sole_arena = true;
+
+    // Second live ledger (`unseenBeside(&l1) > 0`) -> disables tail-aliasing credit, drops below 8192.
+    var l2: ledger_mod.Ledger = .{};
+    l2.setBudget(20 * GiB);
+    l2.holdWhole(4 * GiB);
+    defer l2.letGo();
+    const p_beside = try bills_ledger.chooseLedgerPrefillChunk(&alias_cfg, qbounds, .{ .room = room, .arena = MockArena.iface });
+    try testing.expect(p_beside == .chunk);
+    try testing.expect(p_beside.chunk < 8192);
+}
+
+test "resident-expert priority shrinks auto kv_offload_slab_bytes before spilling experts to SSD" {
+    try test_note.needArchs(&.{"qwen4"});
+    const arch_kv_offload = @import("../arch/kv_offload.zig");
+    const GiB: u64 = 1 << 30;
+    const MiB: u64 = 1 << 20;
+    const saved_ctx = bills_server_state.server_config.max_context_size;
+    defer bills_server_state.server_config.max_context_size = saved_ctx;
+    bills_server_state.server_config.max_context_size = 0;
+
+    var cfg: ModelConfig = .{
+        .model_type = "qwen4_exp",
+        .max_position_embeddings = 1_048_576,
+        .num_hidden_layers = 40,
+        .full_attention_interval = 4,
+        .num_attention_heads = 24,
+        .num_key_value_heads = 2,
+        .head_dim = 256,
+        .hidden_size = 2560,
+        .indexer_budget = 2048,
+        .indexer_compress_ratio = 4,
+        .num_experts = 512,
+        .num_experts_per_tok = 8,
+        .linear_num_key_heads = 16,
+        .linear_num_value_heads = 32,
+        .linear_key_head_dim = 128,
+        .linear_value_head_dim = 128,
+        .linear_conv_kernel_dim = 4,
+        .expert_layout = .exl3_k4,
+        .expert_quant_codebook = .spec1,
+        .stream_mtp_head = true,
+        .max_concurrent = 1,
+        .cooler = .{ .for_test = true },
+    };
+    const kv_bits: u8 = @intCast(bills_policy.defaultKvBits(&cfg));
+    const floor = arch_kv_offload.minSlabPool(&cfg, kv_bits).?;
+    arch_kv_offload.planOnConfig(&cfg, .{ .mode = .on }, kv_bits, 28 * GiB / 4, 0);
+    try testing.expect(cfg.kv_offload_active);
+    try testing.expect(!cfg.kv_offload_slab_pinned);
+    const planned_slab = cfg.kv_offload_slab_bytes;
+    try testing.expect(planned_slab > floor.min_bytes + 256 * MiB);
+
+    const per_expert: u64 = 950_000; // ~19.45 GB total across 40 × 512 experts
+    const all_experts: u64 = per_expert * 40 * 512;
+    const geom: StreamingGeometry = .{
+        .layout = .exl3_k4,
+        .raw_split = .{ .trunk = 5 * GiB, .mtp = 1 * GiB, .vision = 0 },
+        .bill = .{ .expert_bytes = per_expert, .shape = .{ .all_bytes = all_experts } },
+    };
+
+    var cfg_min = cfg;
+    cfg_min.kv_offload_slab_bytes = floor.min_bytes;
+    const pack_min = packFromGeometry(&geom, &cfg_min, 0);
+    const pack_full = packFromGeometry(&geom, &cfg, 0);
+    const w_res = pack_full.split.trunk +| pack_full.split.mtp +| all_experts;
+    const ev_min = budget_mod.evaluateWeightsBudget(&pack_min, w_res, false, 0, true).?;
+    const ev_full = budget_mod.evaluateWeightsBudget(&pack_full, w_res, false, 0, true).?;
+    const tight_budget = ev_min.breakdown.total_need_bytes + 500 * MiB;
+    try testing.expect(tight_budget < ev_full.breakdown.total_need_bytes);
+
+    // Pinned override does NOT shrink -> spills experts to SSD streaming.
+    var cfg_pinned = cfg;
+    cfg_pinned.kv_offload_slab_pinned = true;
+    const pack_pinned = packFromGeometry(&geom, &cfg_pinned, 0);
+    const ev_pinned = (try solveMemoryBudgetForPack(&pack_pinned, tight_budget, false, 0, true)).fits;
+    try testing.expect(!ev_pinned.breakdown.resident);
+    try testing.expect(ev_pinned.breakdown.slots_per_layer < 512);
+
+    // Auto shrinks slab pool while keeping all 512/512 experts resident AND reserving >= 384 MiB dynamic headroom.
+    const ev_auto = (try solveMemoryBudgetForPack(&pack_full, tight_budget, false, 0, true)).fits;
+    try testing.expect(ev_auto.breakdown.resident);
+    try testing.expect(ev_auto.config.expert_resident);
+    try testing.expectEqual(@as(u16, 512), ev_auto.breakdown.slots_per_layer);
+    try testing.expect(ev_auto.config.kv_offload_slab_bytes >= floor.min_bytes);
+    try testing.expect(ev_auto.config.kv_offload_slab_bytes < planned_slab);
+    try testing.expectEqual(@as(u64, 0), ev_auto.config.kv_offload_slab_bytes % floor.page_bytes);
+    try testing.expect(ev_auto.breakdown.total_need_bytes + budget_mod.resident_kv_slab_headroom_reserve_bytes <= tight_budget);
 }

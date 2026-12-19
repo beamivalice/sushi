@@ -14,6 +14,7 @@ const VisionEncoder = vision_mod.VisionEncoder;
 const LoadedModel = model_registry_mod.LoadedModel;
 const testing = std.testing;
 const scheduler_mod = @import("scheduler.zig");
+const expectError = @import("test_expect.zig").expectError;
 const Scheduler = scheduler_mod.Scheduler;
 const Slot = scheduler_mod.Slot;
 const destroyAbandoned = scheduler_mod.destroyAbandoned;
@@ -254,7 +255,7 @@ pub fn freeVisionArray(ve: mlx.mlx_array) void {
 }
 
 /// Phase A4: pixel data for a single image, decoded by the connection
-/// thread (CPU only — stb_image / libwebp). The inference thread wraps this
+/// thread (CPU only — stb_image / pure-Zig WebP). The inference thread wraps this
 /// in an `mlx_array` via `mlx_array_new_data` and runs the vision encoder.
 pub const VisionImagePixels = struct {
     /// Raw bytes holding float32 pixel data. Qwen3-VL:
@@ -1255,7 +1256,7 @@ test "undecoded images are decoded a window at a time, freed after their tower c
 
     // A file that will not decode refuses the request by its place in it.
     Probe.fail_id = 7;
-    try testing.expectError(error.MediaRefused, encodeMediaAfterRestore(&sch, &model, &lazy, 0, .{}, &refusal));
+    try expectError(error.MediaRefused, encodeMediaAfterRestore(&sch, &model, &lazy, 0, .{}, &refusal));
     try testing.expect(std.mem.startsWith(u8, refusal.?.text(), "image 7 could not be decoded"));
     try testing.expect(!refusal.?.server_error);
 }
@@ -1292,11 +1293,11 @@ test "an encode refused for headroom after the restore names the bill of what it
     const blocks = [_]MediaBlock{ .{ .kind = .image, .rows = 4 }, .{ .kind = .image, .rows = 2 } };
     const media = DeferredMedia{ .allocator = testing.allocator, .images = &images, .videos = &.{}, .blocks = &blocks };
     var refusal: ?MediaRefusal = null;
-    try testing.expectError(error.MediaRefused, encodeMediaAfterRestore(&sch, &model, &media, 0, .{}, &refusal));
+    try expectError(error.MediaRefused, encodeMediaAfterRestore(&sch, &model, &media, 0, .{}, &refusal));
     try testing.expectEqualStrings("2 images, 10 free", refusal.?.text());
     try testing.expect(!refusal.?.server_error);
     refusal = null;
-    try testing.expectError(error.MediaRefused, encodeMediaAfterRestore(&sch, &model, &media, 4, .{}, &refusal));
+    try expectError(error.MediaRefused, encodeMediaAfterRestore(&sch, &model, &media, 4, .{}, &refusal));
     try testing.expectEqualStrings("1 images, 10 free", refusal.?.text());
 }
 
@@ -1341,21 +1342,21 @@ test "an encode the engine or MLX refused settles its error: the request gets th
 
     // The two spans take the pool's first two buffers; the join of them takes the third.
     mlx.engine.fault.arm(3);
-    try testing.expectError(error.TransientCapExceeded, encodeMediaAfterRestore(&sch, &model, &media, 0, .{}, &refusal));
+    try expectError(error.TransientCapExceeded, encodeMediaAfterRestore(&sch, &model, &media, 0, .{}, &refusal));
     try testing.expect(!mlx.errorPending());
 
     mlx.engine.fault.disarm();
     Probe.latch = "[engine] kernel_apply: PoolOverBudget: a buffer of 16 KB with 10 MB held for the pool, 4 MB of it asked by tensors in use, under a limit of 4 MB";
-    try testing.expectError(error.TransientCapExceeded, encodeMediaAfterRestore(&sch, &model, &media, 0, .{}, &refusal));
+    try expectError(error.TransientCapExceeded, encodeMediaAfterRestore(&sch, &model, &media, 0, .{}, &refusal));
     try testing.expect(!mlx.errorPending());
 
     Probe.latch = "[METAL] Command buffer execution failed: Insufficient Memory";
-    try testing.expectError(error.OutOfMemory, encodeMediaAfterRestore(&sch, &model, &media, 0, .{}, &refusal));
+    try expectError(error.OutOfMemory, encodeMediaAfterRestore(&sch, &model, &media, 0, .{}, &refusal));
     try testing.expect(!mlx.errorPending());
 
     Probe.latch = "[metal] a kernel failed for a reason of its own";
     refusal = null;
-    try testing.expectError(error.MediaRefused, encodeMediaAfterRestore(&sch, &model, &media, 0, .{}, &refusal));
+    try expectError(error.MediaRefused, encodeMediaAfterRestore(&sch, &model, &media, 0, .{}, &refusal));
     try testing.expectEqualStrings("vision encoding failed: MlxError", refusal.?.text());
     try testing.expect(refusal.?.server_error);
     try testing.expect(!mlx.errorPending());
@@ -1393,7 +1394,7 @@ test "a refused encode logs its failure, never an encoded count" {
     const blocks = [_]MediaBlock{.{ .kind = .image, .rows = 3 }};
     const media = DeferredMedia{ .allocator = testing.allocator, .images = &images, .videos = &.{}, .blocks = &blocks };
     var refusal: ?MediaRefusal = null;
-    try testing.expectError(error.MediaRefused, encodeMediaAfterRestore(&sch, &model, &media, 0, .{}, &refusal));
+    try expectError(error.MediaRefused, encodeMediaAfterRestore(&sch, &model, &media, 0, .{}, &refusal));
 
     var buf: [2048]u8 = undefined;
     const fd = std.c.open(path, .{ .ACCMODE = .RDONLY }, @as(std.c.mode_t, 0));
@@ -1506,7 +1507,7 @@ test "a media encode runs one image or frame group a step, and a cancel between 
     try testing.expectEqual(@as(u32, 2), left.stepsLeft());
     StepProbe.cancel.store(true, .release);
     try testing.expectEqual(EncodeRun.Step.done, left.step());
-    try testing.expectError(error.Cancelled, left.finish(&refusal));
+    try expectError(error.Cancelled, left.finish(&refusal));
     try testing.expectEqualStrings("iv", StepProbe.trail());
     try testing.expectEqual(@as(usize, 2), StepProbe.made);
     try testing.expectEqual(StepProbe.made, StepProbe.freed);

@@ -10,6 +10,7 @@ const matmul = @import("matmul.zig");
 const registry = @import("pipeline_registry.zig");
 const manifest = @import("../pipeline_manifest.zig");
 const device = @import("sushi_device");
+const expectError = @import("../test_expect.zig").expectError;
 
 const Tensor = core.Tensor;
 const Dtype = core.Dtype;
@@ -423,7 +424,7 @@ test "stock metallib: every kernel src/tensor can construct across all GPU class
         "affine_qmm_t_nax_bfloat16_t_gs_64_b_4_bm64_bn64_bk64_wm2_wn2_alN_true_batch_0",
         "affine_gather_qmm_rhs_nax_nt_bfloat16_t_gs_64_b_4_bm_64_bn_64_bk_64_wm_2_wn_2",
     }) |absent| try testing.expect(!have.contains(absent));
-    try testing.expectError(error.MetalCompile, dev.pipelineOf(l, "no_such_sushi_kernel"));
+    try expectError(error.MetalCompile, dev.pipelineOf(l, "no_such_sushi_kernel"));
 
     // An unregistered custom kernel launched on the engine is refused by name, never source-compiled.
     const kernel_mod = @import("kernel.zig");
@@ -435,7 +436,7 @@ test "stock metallib: every kernel src/tensor can construct across all GPU class
     cfg.grid = .{ 4, 1, 1 };
     cfg.group = .{ 4, 1, 1 };
     var out: [1]*Tensor = undefined;
-    try testing.expectError(error.MetalCompile, kernel_mod.launch(bogus, &.{x}, &cfg, &out));
+    try expectError(error.MetalCompile, kernel_mod.launch(bogus, &.{x}, &cfg, &out));
     try testing.expect(std.mem.indexOf(u8, metal.lastError(), "no_such_sushi_custom_kernel") != null);
 }
 
@@ -1447,7 +1448,7 @@ test "stock metallib: fused EXL3 FC resolution, slot disjointness, PSO headroom,
     var nbuf: [192]u8 = undefined;
 
     // 1. Resolution + disjoint FC slots + live PSO headroom across all 4 (Part A, Part B) codebook pairings,
-    //    all SIMD modes (lane/one/shared_rows 2 & 3), snax (UNR 1 & 2), and rg_fold/gated_fold (affine & trellis).
+    //    all SIMD modes (lane/one/shared_rows 2..4/smat), snax (UNR 1 & 2), and rg_fold/gated_fold (affine & trellis).
     const fz_down_ins = [_]catalog.RuntimeInput{
         .{ .name = "middle", .dtype = .float16, .scalar = false },
         .{ .name = "trellis", .dtype = .uint16, .scalar = false },
@@ -1527,12 +1528,13 @@ test "stock metallib: fused EXL3 FC resolution, slot disjointness, PSO headroom,
     for (ab_pairs) |ab| {
         const b_dig = if (ab.b_is_p1) "" else "_t37f72431";
         for (ab.b_rates) |bn| {
-            // Check fz_down SIMD modes: lane, one, shared_rows(2), shared_rows(3)
+            // Check fz_down SIMD modes: lane, one, shared_rows(2, 3, 4)
             for ([_]struct { suf: []const u8, sr: i32 }{
                 .{ .suf = "", .sr = 2 },
                 .{ .suf = "_one", .sr = 2 },
                 .{ .suf = "_shared_rows", .sr = 2 },
                 .{ .suf = "_shared_rows", .sr = 3 },
+                .{ .suf = "_shared_rows", .sr = 4 },
             }) |m| {
                 const nm = try std.fmt.bufPrint(&nbuf, "sushi_exl3_fz_down_{s}_s{s}_n{d}{s}_{s}_g0{s}_tm", .{ ab.a_tag, ab.b_tag, bn, b_dig, ab.a_cls, m.suf });
                 const targs = [_]catalog.RuntimeTarg{
@@ -1558,6 +1560,43 @@ test "stock metallib: fused EXL3 FC resolution, slot disjointness, PSO headroom,
                 try testing.expect(have.contains(res.fnName()));
                 try assertDisjointFcs(&res);
                 if (bn == ab.b_rates[0] or (m.suf.len == 0 and bn == ab.b_rates[ab.b_rates.len - 1])) {
+                    try pso_batch.addResolved(testing.allocator, &res, 640);
+                }
+            }
+
+            // Check fz_down_smat (UNR=1 & UNR=2)
+            for ([_]i32{ 1, 2 }) |unr| {
+                const nm = try std.fmt.bufPrint(&nbuf, "sushi_exl3_fz_down_{s}_s{s}_n{d}{s}_{s}_g2_smat_tm", .{ ab.a_tag, ab.b_tag, bn, b_dig, ab.a_cls });
+                const targs = [_]catalog.RuntimeTarg{
+                    .{ .name = "GROUP", .value = .{ .int = 2 } },
+                    .{ .name = "OTPT", .value = .{ .int = 2 } },
+                    .{ .name = "NSPLIT", .value = .{ .int = 1 } },
+                    .{ .name = "IDIM", .value = .{ .int = 2304 } },
+                    .{ .name = "ODIM", .value = .{ .int = 5120 } },
+                    .{ .name = "FUNNEL", .value = .{ .int = 1 } },
+                    .{ .name = "NSLOTS", .value = .{ .int = 96 } },
+                    .{ .name = "S_IDIM", .value = .{ .int = 2304 } },
+                    .{ .name = "S_ODIM", .value = .{ .int = 5120 } },
+                    .{ .name = "S_ROWS", .value = .{ .int = 16 } },
+                    .{ .name = "S_GROUPS", .value = .{ .int = 1 } },
+                    .{ .name = "S_TGRP", .value = .{ .int = 4 } },
+                    .{ .name = "S_KPH", .value = .{ .int = 1 } },
+                    .{ .name = "S_NSPLIT", .value = .{ .int = 4 } },
+                    .{ .name = "S_FOLD", .value = .{ .int = 0 } },
+                    .{ .name = "S_NHW", .value = .{ .int = bn } },
+                    .{ .name = "S_UNR", .value = .{ .int = unr } },
+                    .{ .name = "FZ_AX", .value = .{ .int = 160 } },
+                    .{ .name = "FZ_AY", .value = .{ .int = 48 } },
+                    .{ .name = "FZ_BX", .value = .{ .int = 40 } },
+                    .{ .name = "FZ_BY", .value = .{ .int = 4 } },
+                    .{ .name = "FZ_NA", .value = .{ .int = 7680 } },
+                    .{ .name = "FZ_NB", .value = .{ .int = 160 } },
+                    .{ .name = "FZ_B_FIRST", .value = .{ .int = 0 } },
+                };
+                try testing.expect(catalog.resolve(nm, fz_down_snax_ins[0..6], &.{ .float16, .float32 }, &targs, &res));
+                try testing.expect(have.contains(res.fnName()));
+                try assertDisjointFcs(&res);
+                if (bn == ab.b_rates[0] or (unr == 2 and bn == ab.b_rates[ab.b_rates.len - 1])) {
                     try pso_batch.addResolved(testing.allocator, &res, 640);
                 }
             }
@@ -1931,9 +1970,9 @@ test "stock metallib: fused EXL3 FC resolution, slot disjointness, PSO headroom,
         };
         // S_NHW=32 mismatches name _n64
         try testing.expect(!catalog.resolve("sushi_exl3_fz_down_pair1_w16_spair1_w16_n64_32x0_g0_shared_rows", &fz_down_ins, &.{ .float16, .float16 }, &bad_targs, &res));
-        // Bad S_SHARED_ROWS=4
+        // Bad S_SHARED_ROWS=5
         bad_targs[7].value = .{ .int = 64 };
-        bad_targs[9].value = .{ .int = 4 };
+        bad_targs[9].value = .{ .int = 5 };
         try testing.expect(!catalog.resolve("sushi_exl3_fz_down_pair1_w16_spair1_w16_n64_32x0_g0_shared_rows", &fz_down_ins, &.{ .float16, .float16 }, &bad_targs, &res));
         // Out-of-range PAIR1 rate n=66
         bad_targs[7].value = .{ .int = 66 };
@@ -2363,8 +2402,8 @@ test "stock metallib: fused EXL3 FC resolution, slot disjointness, PSO headroom,
                 try expectMatmulU16(want_tiles[1][0..16], got[16..32]);
             }
 
-            // (c) Part B `_shared_rows` for both S_SHARED_ROWS=2 (FC_I34=2) and S_SHARED_ROWS=3 (FC_I34=3)
-            if (run_all_modes) for ([_]struct { sr: i32, by: i32 }{ .{ .sr = 2, .by = 3 }, .{ .sr = 3, .by = 2 } }) |sr| {
+            // (c) Part B `_shared_rows` for S_SHARED_ROWS=2, 3, and 4
+            if (run_all_modes) for ([_]struct { sr: i32, by: i32 }{ .{ .sr = 2, .by = 3 }, .{ .sr = 3, .by = 2 }, .{ .sr = 4, .by = 2 } }) |sr| {
                 const kn = try std.fmt.bufPrint(&nbuf, "sushi_exl3_fz_down_{s}_s{s}_n{d}{s}_{s}_g0_shared_rows", .{ fc.a_tag, fc.b_tag, n, fc.b_dig, fc.a_cls });
                 const def = try kernel_mod.Def.create(kn, fz_in_names, &.{ "y", "s_y" }, "", "", true, false);
                 var cfg: kernel_mod.Config = .{ .grid = .{ sr.by * 128, 1, 1 }, .group = .{ 128, 1, 1 } };
@@ -2394,6 +2433,58 @@ test "stock metallib: fused EXL3 FC resolution, slot disjointness, PSO headroom,
                 const got = try readU16(outs[1]);
                 try expectMatmulU16(want_tiles[0][0 .. 6 * 16], got);
             };
+
+            // (c2) Part B `_smat` (`exl3_fz_simd`, S_UNR=1 and S_UNR=2): 11×128 and 16×128 SMAT decode match host bit-for-bit
+            {
+                const slice_64 = tr_buf[0 .. 64 * n];
+                for (slice_64[8 * n ..]) |*w| w.* = 0;
+                const tr_smat = try core.fromHost(std.mem.sliceAsBytes(slice_64), .uint16, &.{ 1, 8, 8, n_c });
+                defer core.release(tr_smat);
+                const unrs: []const i32 = if (run_all_modes) &.{ 1, 2 } else &.{2};
+                const s_rows_list: []const i32 = if (run_all_modes) &.{ 11, 16 } else &.{11};
+                for (unrs) |unr| for (s_rows_list) |s_rows| {
+                    const kn = try std.fmt.bufPrint(&nbuf, "sushi_exl3_fz_down_{s}_s{s}_n{d}{s}_{s}_g0_smat", .{ fc.a_tag, fc.b_tag, n, fc.b_dig, fc.a_cls });
+                    const def = try kernel_mod.Def.create(kn, fz_snax_in_names[0..6], &.{ "y", "s_y" }, "", "", true, false);
+                    var cfg: kernel_mod.Config = .{ .grid = .{ 128, 1, 1 }, .group = .{ 128, 1, 1 } };
+                    try cfg.addOutput(&.{ 1, 16 }, .float16);
+                    try cfg.addOutput(&.{ s_rows, 128 }, .float32);
+                    try cfg.addTemplate("OTPT", .{ .int = 1 });
+                    try cfg.addTemplate("NSPLIT", .{ .int = 1 });
+                    try cfg.addTemplate("IDIM", .{ .int = 128 });
+                    try cfg.addTemplate("ODIM", .{ .int = 16 });
+                    try cfg.addTemplate("FUNNEL", .{ .int = 1 });
+                    try cfg.addTemplate("S_IDIM", .{ .int = 128 });
+                    try cfg.addTemplate("S_ODIM", .{ .int = 128 });
+                    try cfg.addTemplate("S_ROWS", .{ .int = s_rows });
+                    try cfg.addTemplate("S_GROUPS", .{ .int = 1 });
+                    try cfg.addTemplate("S_TGRP", .{ .int = 4 });
+                    try cfg.addTemplate("S_KPH", .{ .int = 1 });
+                    try cfg.addTemplate("S_NSPLIT", .{ .int = 1 });
+                    try cfg.addTemplate("S_FOLD", .{ .int = 0 });
+                    try cfg.addTemplate("S_NHW", .{ .int = n_c });
+                    try cfg.addTemplate("S_UNR", .{ .int = unr });
+                    try cfg.addTemplate("FZ_AX", .{ .int = 1 });
+                    try cfg.addTemplate("FZ_AY", .{ .int = 1 });
+                    try cfg.addTemplate("FZ_BX", .{ .int = 1 });
+                    try cfg.addTemplate("FZ_BY", .{ .int = 1 });
+                    try cfg.addTemplate("FZ_NA", .{ .int = 0 });
+                    try cfg.addTemplate("FZ_NB", .{ .int = 1 });
+                    try cfg.addTemplate("FZ_B_FIRST", .{ .int = 1 });
+                    var outs: [2]*Tensor = undefined;
+                    try kernel_mod.launch(def, &.{ x_plain16, tr_1, slots16_t, meta_dummy_t, x_plain16, tr_smat }, &cfg, &outs);
+                    defer core.release(outs[0]);
+                    defer core.release(outs[1]);
+                    const got = try readF32(outs[1]);
+                    for (0..@intCast(s_rows)) |r| {
+                        for (0..8) |ti| {
+                            for (0..16) |c| {
+                                const want_f: f32 = @floatCast(@as(f16, @bitCast(want_tiles[ti][r * 16 + c])));
+                                try testing.expectEqual(want_f, got[r * 128 + ti * 16 + c]);
+                            }
+                        }
+                    }
+                };
+            }
 
             // (d) Part B `_snax` (`exl3_fz_nax`, both S_UNR=1 and S_UNR=2): 16×128 NAX decode matches host bit-for-bit
             if (has_nax) {
@@ -5128,7 +5219,7 @@ test "stock installPreloadedInto does not release borrowed stock pipeline or bum
             while (it.next()) |k| failing.allocator().free(k.*);
             map.deinit(failing.allocator());
         }
-        try testing.expectError(error.OutOfMemory, stock.test_hooks.installPreloadedIntoForTest(&map, failing.allocator(), "preloaded_oom_test", sentinel_p));
+        try expectError(error.OutOfMemory, stock.test_hooks.installPreloadedIntoForTest(&map, failing.allocator(), "preloaded_oom_test", sentinel_p));
         try testing.expectEqual(@as(usize, 0), map.count());
         try testing.expectEqual(preloaded_before, core.pipelines_preloaded);
     }
@@ -6694,8 +6785,8 @@ test "stock loop_ops Into: entryUpMixInto, entryApplyInto, loopCdHiddenInto, loo
         // 6. Validation errors: too-small destination or mismatched dtype.
         const tiny_dst = try loopMakeTensor(s, anc_h[0..d], &.{ 1, d }, dt);
         defer _ = mlx.mlx_array_free(tiny_dst);
-        try testing.expectError(error.TensorShape, loop_ops.loopCdHiddenInto(s, tiny_dst, prv_t, anc_t, 0.15, 0xFFFF_FFFF));
-        try testing.expectError(error.TensorShape, loop_ops.entryApplyInto(s, tiny_dst, anc_t, prv_t, .{ .gs = gs_t, .gm = gm_t, .a_t = a_t, .b = b_t }));
+        try expectError(error.TensorShape, loop_ops.loopCdHiddenInto(s, tiny_dst, prv_t, anc_t, 0.15, 0xFFFF_FFFF));
+        try expectError(error.TensorShape, loop_ops.entryApplyInto(s, tiny_dst, anc_t, prv_t, .{ .gs = gs_t, .gm = gm_t, .a_t = a_t, .b = b_t }));
     }
 
     // Zero late Metal pipeline compilations across all Into variants!
@@ -7400,9 +7491,9 @@ test "stock loop_ops warmLoopPipelines: zero late pipelines after seal, mlx_at_r
     defer _ = mlx.mlx_array_free(t4x4);
     const t2x8_f32 = try loopMakeTensor(s, &buf16, &.{ 2, 8 }, .float32);
     defer _ = mlx.mlx_array_free(t2x8_f32);
-    try testing.expectError(error.TensorShape, loop_ops.loopCdHidden(s, t2x8, t4x4, 0.5, 0xFFFF_FFFF));
-    try testing.expectError(error.TensorDtype, loop_ops.loopCdHidden(s, t2x8, t2x8_f32, 0.5, 0xFFFF_FFFF));
-    try testing.expectError(error.TensorShape, loop_ops.loraAdd(s, t2x8, t4x4, .{ .a_t = t2x8_f32, .b = t2x8_f32 }));
+    try expectError(error.TensorShape, loop_ops.loopCdHidden(s, t2x8, t4x4, 0.5, 0xFFFF_FFFF));
+    try expectError(error.TensorDtype, loop_ops.loopCdHidden(s, t2x8, t2x8_f32, 0.5, 0xFFFF_FFFF));
+    try expectError(error.TensorShape, loop_ops.loraAdd(s, t2x8, t4x4, .{ .a_t = t2x8_f32, .b = t2x8_f32 }));
 
     var z_rank_a = mlx.mlx_array_new();
     try mlx.check(mlx.mlx_zeros(&z_rank_a, &[_]c_int{ 0, 8 }, 2, .float32, s));
@@ -7410,7 +7501,7 @@ test "stock loop_ops warmLoopPipelines: zero late pipelines after seal, mlx_at_r
     var z_rank_b = mlx.mlx_array_new();
     try mlx.check(mlx.mlx_zeros(&z_rank_b, &[_]c_int{ 0, 8 }, 2, .float32, s));
     defer _ = mlx.mlx_array_free(z_rank_b);
-    try testing.expectError(error.TensorShape, loop_ops.loraAdd(s, t2x8, t2x8, .{ .a_t = z_rank_a, .b = z_rank_b, .scale = 0.0, .zero = true }));
+    try expectError(error.TensorShape, loop_ops.loraAdd(s, t2x8, t2x8, .{ .a_t = z_rank_a, .b = z_rank_b, .scale = 0.0, .zero = true }));
     var z_in = mlx.mlx_array_new();
     try mlx.check(mlx.mlx_zeros(&z_in, &[_]c_int{ 2, 0 }, 2, .bfloat16, s));
     defer _ = mlx.mlx_array_free(z_in);
@@ -7420,14 +7511,14 @@ test "stock loop_ops warmLoopPipelines: zero late pipelines after seal, mlx_at_r
     var z_b2 = mlx.mlx_array_new();
     try mlx.check(mlx.mlx_zeros(&z_b2, &[_]c_int{ 4, 8 }, 2, .float32, s));
     defer _ = mlx.mlx_array_free(z_b2);
-    try testing.expectError(error.TensorShape, loop_ops.loraAdd(s, t2x8, z_in, .{ .a_t = z_a2, .b = z_b2, .scale = 0.0, .zero = true }));
-    try testing.expectError(error.TensorShape, loop_ops.loraAddRowMajor(s, t2x8, t2x8, .{ .a_t = t2x8_f32, .b = t2x8_f32 }));
-    try testing.expectError(error.TensorShape, loop_ops.loraUpPairSwiglu(s, t2x8, t4x4, t2x8_f32, t2x8_f32, t2x8_f32, t2x8_f32, 1.0, 1.0, .sushi, .sushi, 7.0, .bfloat16));
-    try testing.expectError(error.TensorShape, loop_ops.loraUpAddRmsNorm(s, t2x8, t2x8_f32, t2x8_f32, 1.0, .sushi, t2x8, 1e-6, .bfloat16));
+    try expectError(error.TensorShape, loop_ops.loraAdd(s, t2x8, z_in, .{ .a_t = z_a2, .b = z_b2, .scale = 0.0, .zero = true }));
+    try expectError(error.TensorShape, loop_ops.loraAddRowMajor(s, t2x8, t2x8, .{ .a_t = t2x8_f32, .b = t2x8_f32 }));
+    try expectError(error.TensorShape, loop_ops.loraUpPairSwiglu(s, t2x8, t4x4, t2x8_f32, t2x8_f32, t2x8_f32, t2x8_f32, 1.0, 1.0, .sushi, .sushi, 7.0, .bfloat16));
+    try expectError(error.TensorShape, loop_ops.loraUpAddRmsNorm(s, t2x8, t2x8_f32, t2x8_f32, 1.0, .sushi, t2x8, 1e-6, .bfloat16));
     var t1x8 = mlx.mlx_array_new();
     try mlx.check(mlx.mlx_zeros(&t1x8, &[_]c_int{8}, 1, .bfloat16, s));
     defer _ = mlx.mlx_array_free(t1x8);
-    try testing.expectError(error.TensorShape, loop_ops.loraUpAddRmsNorm(s, t2x8, t2x8_f32, t2x8_f32, 1.0, .sushi, t1x8, 1e-6, .bfloat16));
+    try expectError(error.TensorShape, loop_ops.loraUpAddRmsNorm(s, t2x8, t2x8_f32, t2x8_f32, 1.0, .sushi, t1x8, 1e-6, .bfloat16));
     var bad_ex_x = mlx.mlx_array_new();
     try mlx.check(mlx.mlx_zeros(&bad_ex_x, &[_]c_int{ 2, 9, 8 }, 3, .bfloat16, s));
     defer _ = mlx.mlx_array_free(bad_ex_x);
@@ -7437,7 +7528,7 @@ test "stock loop_ops warmLoopPipelines: zero late pipelines after seal, mlx_at_r
     var bad_comb = mlx.mlx_array_new();
     try mlx.check(mlx.mlx_zeros(&bad_comb, &[_]c_int{ 2, 9, 9 }, 3, .float32, s));
     defer _ = mlx.mlx_array_free(bad_comb);
-    try testing.expectError(error.TensorShape, loop_ops.loraAddExpand(s, t2x8, t2x8, .{ .a_t = t2x8_f32, .b = t2x8_f32 }, .{ .x = bad_ex_x, .post = bad_post, .comb = bad_comb }));
+    try expectError(error.TensorShape, loop_ops.loraAddExpand(s, t2x8, t2x8, .{ .a_t = t2x8_f32, .b = t2x8_f32 }, .{ .x = bad_ex_x, .post = bad_post, .comb = bad_comb }));
 }
 
 fn loopRefClampedSwiglu(s: @import("../mlx.zig").mlx_stream, gate: @import("../mlx.zig").mlx_array, up: @import("../mlx.zig").mlx_array, limit: f32, out_dt: @import("../mlx.zig").mlx_dtype) !@import("../mlx.zig").mlx_array {
@@ -8569,14 +8660,14 @@ test "stock loop_ops loraUpAddRope: bit-exact parity across L=1..32, R=16..140, 
         break :blk_pos2 try mlx.newData(&pv, &.{2}, .int32);
     };
     defer _ = mlx.mlx_array_free(pos2);
-    try testing.expectError(error.TensorShape, loop_ops.loraUpAddRope(s, t2x16, m2x4, w4x16, 1.0, .sushi, fr4, pos2, 16, 8, .bfloat16)); // wsh[0]=2 != msh[1]=4
+    try expectError(error.TensorShape, loop_ops.loraUpAddRope(s, t2x16, m2x4, w4x16, 1.0, .sushi, fr4, pos2, 16, 8, .bfloat16)); // wsh[0]=2 != msh[1]=4
     const m2x2 = try loopMakeTensor(s, buf_sm[0..4], &.{ 2, 2 }, .float32);
     defer _ = mlx.mlx_array_free(m2x2);
-    try testing.expectError(error.TensorShape, loop_ops.loraUpAddRope(s, t2x16, m2x2, w4x16, 1.0, .sushi, fr4, pos2, 16, 0, .bfloat16)); // rd == 0
-    try testing.expectError(error.TensorShape, loop_ops.loraUpAddRope(s, t2x16, m2x2, w4x16, 1.0, .sushi, fr4, pos2, 16, 7, .bfloat16)); // rd odd
-    try testing.expectError(error.TensorShape, loop_ops.loraUpAddRope(s, t2x16, m2x2, w4x16, 1.0, .sushi, fr4, pos2, 14, 8, .bfloat16)); // N % hd != 0
-    try testing.expectError(error.TensorShape, loop_ops.loraUpAddRope(s, t2x16, m2x2, w4x16, 1.0, .sushi, fr4, pos2, 8, 16, .bfloat16)); // rd > hd
-    try testing.expectError(error.TensorDtype, loop_ops.loraUpAddRope(s, t2x16, m2x2, w4x16, 1.0, .sushi, fr4, m2x2, 16, 8, .bfloat16)); // pos not int32
+    try expectError(error.TensorShape, loop_ops.loraUpAddRope(s, t2x16, m2x2, w4x16, 1.0, .sushi, fr4, pos2, 16, 0, .bfloat16)); // rd == 0
+    try expectError(error.TensorShape, loop_ops.loraUpAddRope(s, t2x16, m2x2, w4x16, 1.0, .sushi, fr4, pos2, 16, 7, .bfloat16)); // rd odd
+    try expectError(error.TensorShape, loop_ops.loraUpAddRope(s, t2x16, m2x2, w4x16, 1.0, .sushi, fr4, pos2, 14, 8, .bfloat16)); // N % hd != 0
+    try expectError(error.TensorShape, loop_ops.loraUpAddRope(s, t2x16, m2x2, w4x16, 1.0, .sushi, fr4, pos2, 8, 16, .bfloat16)); // rd > hd
+    try expectError(error.TensorDtype, loop_ops.loraUpAddRope(s, t2x16, m2x2, w4x16, 1.0, .sushi, fr4, m2x2, 16, 8, .bfloat16)); // pos not int32
 
     // 6. Cooler pool fault sweep (`core.fault`): every allocation fault inside loraUpAddRope unwinds with 0 leaks.
     const asks_before = core.fault.count();

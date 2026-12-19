@@ -26,6 +26,7 @@ pub var forward_need: u64 = 0;
 
 const forward_bill = @import("dsv41_bill.zig");
 const policy = @import("../billing/policy.zig");
+const expectError = @import("../test_expect.zig").expectError;
 
 /// The widest verify block: up to it a forward is a decode forward, whose cap admission always reserves.
 pub const verify_rows = cfg_mod.verify_rows;
@@ -700,10 +701,10 @@ const FailingRelease = struct {
 test "dsv41 borrow: a release that fails stops the borrow, planned or one at a time: no pool after it is released" {
     const pools = [_]u64{ 2, 2, 2 };
     var planned: FailingRelease = .{ .pools = &pools, .fail_at = 0 };
-    try testing.expectError(error.ImportFailed, releaseUntil(&planned, pools.len, 2, 4));
+    try expectError(error.ImportFailed, releaseUntil(&planned, pools.len, 2, 4));
     try testing.expectEqual(@as(usize, 1), planned.count);
     var late: FailingRelease = .{ .pools = &pools, .fail_at = 1 };
-    try testing.expectError(error.ImportFailed, releaseUntil(&late, pools.len, 1, 6));
+    try expectError(error.ImportFailed, releaseUntil(&late, pools.len, 1, 6));
     try testing.expectEqual(@as(usize, 2), late.count);
 }
 
@@ -1390,7 +1391,7 @@ test "dsv41 borrow: a DeepSeek load on MLX that fails after its plan capped the 
             sch.ctx_size_flag = 0;
             RefusingFit.free_cap_seen = null;
             const params: model_load.LoadParams = .{ .registry = reg, .entry = entry, .config = &config, .tok = undefined, .chat_config = undefined, .model_dir = dir, .ssd_budget_bytes = 16 << 30, .expert_cache_fit_resolver = &RefusingFit.fit };
-            try testing.expectError(error.ExpertCacheDoesNotFit, model_load.doLoadOnInferenceThread(&sch, params));
+            try expectError(error.ExpertCacheDoesNotFit, model_load.doLoadOnInferenceThread(&sch, params));
             try testing.expect(RefusingFit.free_cap_seen.? < ram);
             var now: usize = 0;
             try mlx.check(mlx.mlx_set_cache_limit(&now, ram));

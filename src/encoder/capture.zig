@@ -22,6 +22,7 @@ const api = @import("sushi_exl3");
 const format = api.format;
 const pool_mod = @import("pool.zig");
 const rate_plan = @import("rate_plan.zig");
+const expectError = @import("test_expect.zig").expectError;
 
 const stage_a = "stage-capture";
 const stage_b = "stage-forward";
@@ -2324,7 +2325,7 @@ test "capture: a hidden boundary survives a save and a load, an older boundary i
     try t.expectEqualSlices(u8, want, cap.hidden.?.bytes);
     try t.expectEqual(cooler_ops.Dtype.bfloat16, cap.hidden.?.dtype);
     try t.expectEqualSlices(c_int, &.{ 1, 4, 16 }, cap.hidden.?.dims());
-    try t.expectError(error.FileNotFound, cap.loadBoundary(4));
+    try expectError(error.FileNotFound, cap.loadBoundary(4));
 
     cap.hidden.?.boundary = 4;
     try cap.saveBoundary(4);
@@ -2341,7 +2342,7 @@ test "capture: a hidden boundary survives a save and a load, an older boundary i
     try t.expectEqualSlices(c_int, &.{ 1, 8, 16 }, cooler_ops.shape(arr));
     try copy.store(1, arr);
     try t.expectEqualSlices(u8, want[4 * 16 * 2 ..], copy.window(1));
-    try t.expectError(error.HiddenShapeMismatch, copy.store(0, arr));
+    try expectError(error.HiddenShapeMismatch, copy.store(0, arr));
 }
 
 test "capture: loadBoundary rejects corrupt headers (negative/overflow dims, bad itemsize, bad dtype, bad rank) before allocating" {
@@ -2376,7 +2377,7 @@ test "capture: loadBoundary rejects corrupt headers (negative/overflow dims, bad
         var nb: [48]u8 = undefined;
         const name = try hiddenName(&nb, @intCast(i));
         try cap.scratch.writeFile(io, .{ .sub_path = name, .data = std.mem.sliceAsBytes(&hdr) });
-        try t.expectError(error.HiddenScratchCorrupt, cap.loadBoundary(@intCast(i)));
+        try expectError(error.HiddenScratchCorrupt, cap.loadBoundary(@intCast(i)));
     }
 }
 
@@ -2432,8 +2433,8 @@ test "capture: the in-run BF16 path's first boundary is each calibration token's
     for (ids, 0..) |id, i| for (0..hc) |s| {
         try t.expectEqualSlices(u8, table[id * 16 ..][0..16], got[(i * hc + s) * 16 ..][0..16]);
     };
-    try t.expectError(error.FileNotFound, tmp.dir.access(io, ".boundary-00.u16.tmp", .{}));
-    try t.expectError(error.BoundaryFileShape, cap.writeEmbeddingBoundary(tmp.dir, "boundary-00.u16", hc, 6, 4));
+    try expectError(error.FileNotFound, tmp.dir.access(io, ".boundary-00.u16.tmp", .{}));
+    try expectError(error.BoundaryFileShape, cap.writeEmbeddingBoundary(tmp.dir, "boundary-00.u16", hc, 6, 4));
 }
 
 test "capture: a batch's layer output rows land at the batch's own rows of the next boundary, and only BF16 is taken" {
@@ -2464,10 +2465,10 @@ test "capture: a batch's layer output rows land at the batch's own rows of the n
     try t.expectEqualSlices(u16, &rows, &got);
     const wide = cooler_ops.newData(&rows, &.{ 1, 4, hc, hidden }, .float32);
     defer cooler_ops.free(wide);
-    try t.expectError(error.BoundaryDtype, cap.writeNext(st, .{ .first = 0, .count = 1, .len = 4 }, wide));
+    try expectError(error.BoundaryDtype, cap.writeNext(st, .{ .first = 0, .count = 1, .len = 4 }, wide));
     const short = cooler_ops.newData(&rows, &.{ 1, 4, hc, hidden }, .bfloat16);
     defer cooler_ops.free(short);
-    try t.expectError(error.BoundaryRowsMismatch, cap.writeNext(st, .{ .first = 1, .count = 2, .len = 4 }, short));
+    try expectError(error.BoundaryRowsMismatch, cap.writeNext(st, .{ .first = 1, .count = 2, .len = 4 }, short));
 }
 
 test "capture: a run stopped after any step of the boundary roll resumes with both boundaries of its layer on disk" {
@@ -2491,7 +2492,7 @@ test "capture: a run stopped after any step of the boundary roll resumes with bo
         try tmp.dir.writeFile(io, .{ .sub_path = "hidden-3.bin", .data = "q" });
         try tmp.dir.writeFile(io, .{ .sub_path = ".boundary-04.u16.tmp", .data = "b" });
         cap.stop_after = step;
-        try t.expectError(error.InjectedStop, cap.saveBoundaries(4, true));
+        try expectError(error.InjectedStop, cap.saveBoundaries(4, true));
         // Layer 3 is redone from boundary 3 unless hidden-4 is there, and then layer 4 starts from boundary 4.
         const advanced = Capture.ready(&cap, 3, false);
         const from: []const u8 = if (advanced) "4" else "3";
@@ -2521,13 +2522,13 @@ test "capture: the in-run BF16 boundary rolls with the quantized one and drops t
     try tmp.dir.writeFile(io, .{ .sub_path = ".boundary-04.u16.tmp", .data = "b" });
     try cap.saveBoundaries(4, true);
     try tmp.dir.access(io, "hidden-4.bin", .{});
-    try t.expectError(error.FileNotFound, tmp.dir.access(io, "hidden-3.bin", .{}));
-    try t.expectError(error.FileNotFound, tmp.dir.access(io, "boundary-03.u16", .{}));
+    try expectError(error.FileNotFound, tmp.dir.access(io, "hidden-3.bin", .{}));
+    try expectError(error.FileNotFound, tmp.dir.access(io, "boundary-03.u16", .{}));
     const next = try tmp.dir.readFileAlloc(io, "boundary-04.u16", t.allocator, .limited(16));
     defer t.allocator.free(next);
     try t.expectEqualStrings("b", next);
     // No next BF16 boundary: nothing is published or dropped.
-    try t.expectError(error.FileNotFound, cap.saveBoundaries(5, true));
+    try expectError(error.FileNotFound, cap.saveBoundaries(5, true));
     try tmp.dir.access(io, "boundary-04.u16", .{});
     try tmp.dir.access(io, "hidden-4.bin", .{});
 }
@@ -2617,7 +2618,7 @@ test "capture: enable_mlx=false kld.loadModel refuses coolerGap config with Cool
     });
     const poisoned = host.mlx.errorPending();
     _ = host.mlx.takeError(&scratch);
-    try t.expectError(error.CoolerRequired, res);
+    try expectError(error.CoolerRequired, res);
     try t.expect(!poisoned);
 }
 

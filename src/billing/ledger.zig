@@ -108,6 +108,12 @@ pub const Ledger = struct {
     /// Non-cedable budget floor fixed at the seal (`@min(budget, model_bill + max(1, max_concurrent) * terms.at(ctx))`).
     /// Defaults to `maxInt(u64)` before `sealFloor`, so an unsealed ledger never cedes.
     floor: std.atomic.Value(u64) = .init(std.math.maxInt(u64)),
+    /// Machine GPU room (`budgetFor(before) -| held`) recorded at `static_bill.open` for transient wide-arena mount
+    /// safety before `ArenaHost.mount` frees replaced tail-aliased decoder slabs; null when unset (pure unit tests).
+    open_mount_room: ?u64 = null,
+    /// True when no prior Cooler model owned the shared wide arena at `static_bill.open` (`before.held.arena == 0`),
+    /// matching `ArenaHost.mount`'s `allow_alias = (self.wide_baseline == null)` gate.
+    open_sole_arena: bool = true,
 
     fn writeLock(l: *Ledger) u64 {
         while (true) {

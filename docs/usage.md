@@ -402,3 +402,12 @@ manually)", base URL `http://127.0.0.1:12345/v1`, a blank API key, Enter at each
 the detected model, the context read from the server). Its tools are on by default. Hermes refuses a context under
 64,000 tokens ("below the minimum 64,000 required by Hermes Agent"): on a Mac whose auto context lands under it, serve
 with `--ctx-size 65536` or more.
+
+## Troubleshooting
+
+- **Experts stream on a Mac that should hold the pack resident** (load log: `slots/layer` below the pack's expert count,
+  `does not fit vm.global_user_wire_limit`): check `sysctl iogpu.wired_limit_mb vm.global_user_wire_limit vm.user_wire_limit`.
+  A declared `iogpu.wired_limit_mb` above the user-wire limits sets the budget, so the pack loads resident; the bytes
+  past the user-wire cap stay resident but unwired (`[wired] N MB left unwired (errno=35, EAGAIN ...)`), and macOS may
+  compress them under memory pressure. To wire everything, raise all three together (reset on reboot):
+  `sudo sysctl iogpu.wired_limit_mb=<mb> vm.global_user_wire_limit=<mb*1048576> vm.user_wire_limit=<mb*1048576>`.

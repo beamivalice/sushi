@@ -1318,8 +1318,8 @@ pub fn Controller(comptime B: type, comptime A: type) type {
 
 /// Shared SSD namespace key suffix for cache-biased loads (`--expert-cache-bias`): returns null for exact loads.
 pub fn cacheBiasDiskLayoutKey(allocator: std.mem.Allocator, config: anytype) !?[]u8 {
-    const bias = config.effectiveExpertCacheBias();
-    if (!(bias > 0)) return null;
+    const bias = config.expertCacheBiasLayoutKey();
+    if (bias == 0) return null;
     const ns = config.cacheLayoutNamespace() orelse "";
     return try std.fmt.allocPrint(allocator, "{s}{s}cbias{x:0>8}", .{ ns, if (ns.len > 0) "-" else "", @as(u32, @bitCast(bias)) });
 }

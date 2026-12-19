@@ -11,6 +11,7 @@ const std = @import("std");
 const loop_spec = @import("../loop_spec.zig");
 const bundle = @import("../loop_bundle.zig");
 const lora = @import("dsv41_lora.zig");
+const expectError = @import("../test_expect.zig").expectError;
 
 pub const format = "sushi-dsv41-loop-v1";
 pub const folded_filename = "folded_trunk.safetensors";
@@ -1711,17 +1712,17 @@ test "dsv41 loop: load reads entries plus core/coda adapters, checks layer spans
     eo_ok.deinit();
     var bad_dim_geom = lora.toy;
     bad_dim_geom.dim = 16;
-    try testing.expectError(error.LoopEntryShape, load(a, io, eo_dir, bad_dim_geom));
+    try expectError(error.LoopEntryShape, load(a, io, eo_dir, bad_dim_geom));
     var bad_layers_geom = lora.toy;
     bad_layers_geom.layers = 2;
-    try testing.expectError(error.LoopCore, load(a, io, eo_dir, bad_layers_geom));
+    try expectError(error.LoopCore, load(a, io, eo_dir, bad_layers_geom));
 
     // Core adapter referencing a layer outside [1, 3) is refused.
     const bad_core = try lora.fakeAdapter(2, &.{0}, false, "");
     defer bad_core.deinit();
     try tmp.dir.writeFile(io, .{ .sub_path = "exp/core/adapter_config.json", .data = bad_core.config });
     try tmp.dir.writeFile(io, .{ .sub_path = "exp/core/adapter.safetensors", .data = bad_core.payload });
-    try testing.expectError(error.LoopAdapterLayers, load(a, io, exp_dir, lora.toy));
+    try expectError(error.LoopAdapterLayers, load(a, io, exp_dir, lora.toy));
 }
 
 test "dsv41 loop: every mismatch between loop.json and entry.safetensors is refused by name" {
@@ -1744,7 +1745,7 @@ test "dsv41 loop: every mismatch between loop.json and entry.safetensors is refu
         const j = try std.mem.replaceOwned(u8, a, f.json, cs.from, cs.to);
         defer a.free(j);
         try testing.expect(!std.mem.eql(u8, j, f.json));
-        try testing.expectError(cs.err, parseMeta(a, j));
+        try expectError(cs.err, parseMeta(a, j));
     }
     const mt = try parseMeta(a, f.json);
     for ([_]struct { Meta, anyerror }{
@@ -1763,15 +1764,15 @@ test "dsv41 loop: every mismatch between loop.json and entry.safetensors is refu
             m.entry_rank = 4;
             break :blk m;
         }, error.LoopEntryShape },
-    }) |cs| try testing.expectError(cs[1], parseEntries(a, cs[0], f.entry));
+    }) |cs| try expectError(cs[1], parseEntries(a, cs[0], f.entry));
     const bad = try a.dupe(u8, f.entry);
     defer a.free(bad);
     bad[bad.len - 1] ^= 0x7f;
-    try testing.expectError(error.LoopEntryChecksum, parseEntries(a, mt, bad));
+    try expectError(error.LoopEntryChecksum, parseEntries(a, mt, bad));
     std.mem.writeInt(u32, bad[bad.len - 4 ..][0..4], 0x7fc00000, .little);
     var m2 = mt;
     std.crypto.hash.sha2.Sha256.hash(bad, &m2.entry_sha256, .{});
-    try testing.expectError(error.LoopEntryNonFinite, parseEntries(a, m2, bad));
+    try expectError(error.LoopEntryNonFinite, parseEntries(a, m2, bad));
 
     // Crafted u32 dimensions whose `shape[0] * shape[1] * 4` overflows usize return LoopEntryShape (no ReleaseSafe panic).
     const big: u32 = std.math.maxInt(u32);
@@ -1794,7 +1795,7 @@ test "dsv41 loop: every mismatch between loop.json and entry.safetensors is refu
     m_ovf.dim = big;
     m_ovf.entry_rank = big;
     std.crypto.hash.sha2.Sha256.hash(ovf_payload, &m_ovf.entry_sha256, .{});
-    try testing.expectError(error.LoopEntryShape, parseEntries(a, m_ovf, ovf_payload));
+    try expectError(error.LoopEntryShape, parseEntries(a, m_ovf, ovf_payload));
 }
 
 test "dsv41 loop: baked <model-dir>/loop/ discovery, hasBakedAdapter, explicit override, and default-off invariant" {
@@ -1819,9 +1820,9 @@ test "dsv41 loop: baked <model-dir>/loop/ discovery, hasBakedAdapter, explicit o
     // Non-empty corrupt baked manifest: hasBakedAdapter stays false while resolveDir propagates LoopMalformed / LoopFormat.
     try tmp.dir.writeFile(io, .{ .sub_path = "loop/loop.json", .data = "{not json" });
     try testing.expect(!hasBakedAdapter(io, root));
-    try testing.expectError(error.LoopMalformed, resolveDir(a, io, root, null));
+    try expectError(error.LoopMalformed, resolveDir(a, io, root, null));
     try tmp.dir.writeFile(io, .{ .sub_path = "loop/loop.json", .data = "{\"format\":\"wrong\"}" });
-    try testing.expectError(error.LoopFormat, resolveDir(a, io, root, null));
+    try expectError(error.LoopFormat, resolveDir(a, io, root, null));
 
     // Baked `<model-dir>/loop/loop.json`: discovered when requested, untouched when loop is OFF.
     try tmp.dir.writeFile(io, .{ .sub_path = "loop/loop.json", .data = f.json });
@@ -1852,7 +1853,7 @@ test "dsv41 loop: baked <model-dir>/loop/ discovery, hasBakedAdapter, explicit o
     try tmp.dir.writeFile(io, .{ .sub_path = "corrupt/loop.json", .data = "{\"format\":\"wrong\"}" });
     const corrupt_dir = try std.fs.path.join(a, &.{ root, "corrupt" });
     defer a.free(corrupt_dir);
-    try testing.expectError(error.LoopFormat, resolveDir(a, io, root, corrupt_dir));
+    try expectError(error.LoopFormat, resolveDir(a, io, root, corrupt_dir));
 }
 
 test "dsv41 loop: refusal validates LoopSpec against Meta and layers without global state" {
@@ -2046,14 +2047,14 @@ test "R2L-08: dsv41_loop parseMeta rejects lora_scale overflowing f32 to +inf or
         \\"entry_sha256":"0000000000000000000000000000000000000000000000000000000000000000",
         \\"adapters":{},"entry_rank":4,"hidden":8,"hc_mult":4}
     ;
-    try testing.expectError(error.LoopScale, parseMeta(a, json_inf));
+    try expectError(error.LoopScale, parseMeta(a, json_inf));
 
     const json_zero =
         \\{"format":"sushi-dsv41-loop-v1","core":[0,2],"passes":2,"lora_round":"trainer","lora_scale":1e-100,
         \\"entry_sha256":"0000000000000000000000000000000000000000000000000000000000000000",
         \\"adapters":{},"entry_rank":4,"hidden":8,"hc_mult":4}
     ;
-    try testing.expectError(error.LoopScale, parseMeta(a, json_zero));
+    try expectError(error.LoopScale, parseMeta(a, json_zero));
 }
 
 test "dsv41 loop: .sushi-loop-meta.json sidecar does not interfere with load" {
@@ -2359,7 +2360,7 @@ test "dsv41 loop: delta_rms_match manifest parsing and backward-compatible diges
     }) |bad| {
         const j_bad = try std.mem.replaceOwned(u8, a, f.json, "\"control\":false", bad);
         defer a.free(j_bad);
-        try testing.expectError(error.LoopMalformed, parseMeta(a, j_bad));
+        try expectError(error.LoopMalformed, parseMeta(a, j_bad));
     }
 
     // Digest: absent and explicit false match the unsalted historical digest identically,

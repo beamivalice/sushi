@@ -49,7 +49,7 @@ test "a streamed GLM load leaves a found assistant unloaded and refuses an asked
     try testing.expect(!try glmStreamedDrafterOff(&glm, "/assistant"));
     glm.expert_streaming = true;
     try testing.expect(try glmStreamedDrafterOff(&glm, ""));
-    try testing.expectError(error.GlmStreamingSpecUnsupported, glmStreamedDrafterOff(&glm, "/assistant"));
+    try expectError(error.GlmStreamingSpecUnsupported, glmStreamedDrafterOff(&glm, "/assistant"));
     const qwen = ModelConfig{ .model_type = "qwen4_exp", .expert_streaming = true };
     try testing.expect(!try glmStreamedDrafterOff(&qwen, ""));
 }

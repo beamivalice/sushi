@@ -26,122 +26,317 @@ fn ints(vals: []const i32) !A {
     return mlx.newData(vals.ptr, &.{ci(vals.len)}, .int32);
 }
 
-/// The K largest of each row of `x` [L, n] f32 (K <= n), as their indices in ascending order, ties to the lower
-/// index: a radix select of the order-preserving uint keys, 8 bits a pass, then one pass writing every key above
-/// the threshold and the first ties (or direct ascending emission when n <= K, per
-/// proof/dsv41-route/SparseSelectSoundness.lean: full_scan). One threadgroup a row; the split variant runs it on G
-/// chunks of a row, then on the chunks' candidates (ascending in the row's index, so a tie still goes to the lower
-/// index). A variant defines `n`, `xr`, `ELEM(i)` (the key of element i) and `EMIT(p, i)` (pick p is element i).
+/// The K largest of each row of `x` [L, n] f32 (K <= n), ascending with ties to the lower index: 11+11+10-bit
+/// radix select with threadgroup candidate compaction (direct ascending emission when n <= K per
+/// proof/dsv41-route/SparseSelectSoundness.lean: full_scan; no-op when K == 0 or n <= 0). A variant defines `n`, `xr`, `ELEM(i)`, and `EMIT(p, i)`.
 pub const TOPK_BODY =
-    \\threadgroup atomic_uint hist[8][256];
-    \\threadgroup uint t_sel[3], t_gt[32], t_eq[32];
+    \\threadgroup atomic_uint _tk_hist[2048];
+    \\threadgroup uint _tk_cand[2048];
+    \\threadgroup atomic_uint _tk_gt[32], _tk_eq[32], _tk_cand_n;
+    \\threadgroup uint _tk_sel[4], _tk_sg_tot[32];
     \\const uint K = uint(kk[0]);
-    \\if (n <= int(K)) {
-    \\  for (int i = int(tid); i < n; i += TG) EMIT(uint(i), i);
+    \\if (K == 0u || n <= 0) {
+    \\} else if (n <= int(K)) {
+    \\  for (int _tk_i = int(tid); _tk_i < n; _tk_i += TG) EMIT(uint(_tk_i), _tk_i);
     \\} else {
-    \\  const uint bank = sg & 7u;
-    \\  uint prefix = 0, krem = K;
-    \\  bool exact_cut = false;
-    \\  for (int pass = 0; pass < 4; ++pass) {
-    \\    const int shift = 24 - 8 * pass;
-    \\    const uint hmask = pass == 0 ? 0u : (0xFFFFFFFFu << (shift + 8));
-    \\    for (uint b = tid; b < 8u * 256u; b += uint(TG)) atomic_store_explicit(&hist[b >> 8][b & 255u], 0u, metal::memory_order_relaxed);
+    \\  const int _tk_nsg = TG / 32;
+    \\  const int _tk_sc = (((n + _tk_nsg - 1) / _tk_nsg) + 31) & ~31;
+    \\  const int _tk_s0 = int(sg) * _tk_sc, _tk_s1 = metal::min(n, _tk_s0 + _tk_sc);
+    \\  auto _tk_add_bin = [&](bool m, uint b) {
+    \\    const uint m_mask = uint(static_cast<metal::simd_vote::vote_t>(metal::simd_ballot(m)));
+    \\    if (m_mask != 0u) {
+    \\      const uint lead0 = metal::ctz(m_mask);
+    \\      const uint b0 = metal::simd_broadcast(b, ushort(lead0));
+    \\      const uint h0 = uint(static_cast<metal::simd_vote::vote_t>(metal::simd_ballot(m && b == b0)));
+    \\      if (lane == lead0) atomic_fetch_add_explicit(&_tk_hist[b0], metal::popcount(h0), metal::memory_order_relaxed);
+    \\      const uint rem = m_mask & ~h0;
+    \\      if (rem != 0u) {
+    \\        const uint lead1 = metal::ctz(rem);
+    \\        const uint b1 = metal::simd_broadcast(b, ushort(lead1));
+    \\        const uint h1 = uint(static_cast<metal::simd_vote::vote_t>(metal::simd_ballot(((rem & (1u << lane)) != 0u) && b == b1)));
+    \\        if (lane == lead1) atomic_fetch_add_explicit(&_tk_hist[b1], metal::popcount(h1), metal::memory_order_relaxed);
+    \\        if (((rem & ~h1) & (1u << lane)) != 0u) atomic_fetch_add_explicit(&_tk_hist[b], 1u, metal::memory_order_relaxed);
+    \\      }
+    \\    }
+    \\  };
+    \\  auto _tk_pick_bin = [&](uint nbins, uint shift, uint prefix_in, uint krem_in) {
+    \\    const uint b_per_lane = (nbins + uint(TG) - 1u) / uint(TG);
+    \\    const uint b_per_sg = b_per_lane * 32u;
+    \\    const uint sg_base = uint(sg) * b_per_sg;
+    \\    uint l_tot = 0u;
+    \\    for (uint j = 0u; j < b_per_lane; ++j) {
+    \\      const uint off = sg_base + lane * b_per_lane + j;
+    \\      if (off < nbins) l_tot += atomic_load_explicit(&_tk_hist[(nbins - 1u) - off], metal::memory_order_relaxed);
+    \\    }
+    \\    const uint sg_sum = metal::simd_sum(l_tot);
+    \\    if (lane == 0u) _tk_sg_tot[sg] = sg_sum;
     \\    threadgroup_barrier(metal::mem_flags::mem_threadgroup);
-    \\    for (int base = int(sg) * 32; base < n; base += TG) {
-    \\      const int i = base + int(lane);
-    \\      const bool valid = i < n;
-    \\      const uint key = valid ? ELEM(i) : 0u;
-    \\      const bool m = valid && ((key & hmask) == prefix);
-    \\      const uint m_mask = uint(static_cast<metal::simd_vote::vote_t>(metal::simd_ballot(m)));
-    \\      if (m_mask != 0u) {
-    \\        const uint b = (key >> shift) & 255u;
-    \\        const uint lead0 = metal::ctz(m_mask);
-    \\        const uint b0 = metal::simd_broadcast(b, ushort(lead0));
-    \\        const uint h0 = uint(static_cast<metal::simd_vote::vote_t>(metal::simd_ballot(m && b == b0)));
-    \\        if (lane == lead0) atomic_fetch_add_explicit(&hist[bank][b0], metal::popcount(h0), metal::memory_order_relaxed);
-    \\        const uint rem = m_mask & ~h0;
-    \\        if (rem != 0u) {
-    \\          const uint lead1 = metal::ctz(rem);
-    \\          const uint b1 = metal::simd_broadcast(b, ushort(lead1));
-    \\          const uint h1 = uint(static_cast<metal::simd_vote::vote_t>(metal::simd_ballot(((rem & (1u << lane)) != 0u) && b == b1)));
-    \\          if (lane == lead1) atomic_fetch_add_explicit(&hist[bank][b1], metal::popcount(h1), metal::memory_order_relaxed);
-    \\          if (((rem & ~h1) & (1u << lane)) != 0u) atomic_fetch_add_explicit(&hist[bank][b], 1u, metal::memory_order_relaxed);
+    \\    const uint g_val = lane < uint(_tk_nsg) ? _tk_sg_tot[lane] : 0u;
+    \\    const uint g_before = metal::simd_prefix_exclusive_sum(g_val);
+    \\    const uint sg_before = metal::simd_broadcast(g_before, ushort(sg));
+    \\    if (sg_before < krem_in && sg_before + sg_sum >= krem_in) {
+    \\      const uint l_before = sg_before + metal::simd_prefix_exclusive_sum(l_tot);
+    \\      if (l_before < krem_in && l_before + l_tot >= krem_in) {
+    \\        uint acc = l_before;
+    \\        uint j = 0u, cj = 0u;
+    \\        for (; j < b_per_lane; ++j) {
+    \\          const uint off = sg_base + lane * b_per_lane + j;
+    \\          if (off >= nbins) break;
+    \\          cj = atomic_load_explicit(&_tk_hist[(nbins - 1u) - off], metal::memory_order_relaxed);
+    \\          if (acc + cj >= krem_in) break;
+    \\          acc += cj;
+    \\        }
+    \\        _tk_sel[0] = prefix_in | (((nbins - 1u) - (sg_base + lane * b_per_lane + j)) << shift);
+    \\        _tk_sel[1] = krem_in - acc;
+    \\        _tk_sel[2] = (acc + cj == krem_in) ? 1u : 0u;
+    \\        _tk_sel[3] = cj;
+    \\      }
+    \\    }
+    \\    if (tid == 0u) atomic_store_explicit(&_tk_cand_n, 0u, metal::memory_order_relaxed);
+    \\  };
+    \\#define _TK_COUNT_EMIT(KEY_AT, COUNTS_READY) do { \
+    \\  uint _tk_sg_gt = 0u, _tk_sg_eq = 0u; \
+    \\  if (!(COUNTS_READY)) { \
+    \\    for (int _tk_base = _tk_s0; _tk_base < _tk_s1; _tk_base += 32) { \
+    \\      const int _tk_i = _tk_base + int(lane); \
+    \\      const bool _tk_v = _tk_i < _tk_s1; \
+    \\      const uint _tk_k = _tk_v ? (KEY_AT) : 0u; \
+    \\      const bool _tk_is_gt = _tk_v && (_tk_exact ? (_tk_k >= _tk_prefix) : (_tk_k > _tk_prefix)); \
+    \\      const bool _tk_is_eq = _tk_v && !_tk_exact && (_tk_k == _tk_prefix); \
+    \\      _tk_sg_gt += metal::popcount(uint(static_cast<metal::simd_vote::vote_t>(metal::simd_ballot(_tk_is_gt)))); \
+    \\      _tk_sg_eq += metal::popcount(uint(static_cast<metal::simd_vote::vote_t>(metal::simd_ballot(_tk_is_eq)))); \
+    \\    } \
+    \\    if (lane == 0u) { \
+    \\      atomic_store_explicit(&_tk_gt[sg], _tk_sg_gt, metal::memory_order_relaxed); \
+    \\      atomic_store_explicit(&_tk_eq[sg], _tk_sg_eq, metal::memory_order_relaxed); \
+    \\    } \
+    \\    threadgroup_barrier(metal::mem_flags::mem_threadgroup); \
+    \\  } else { \
+    \\    _tk_sg_gt = atomic_load_explicit(&_tk_gt[sg], metal::memory_order_relaxed); \
+    \\    _tk_sg_eq = atomic_load_explicit(&_tk_eq[sg], metal::memory_order_relaxed); \
+    \\  } \
+    \\  uint _tk_eq_before = 0u, _tk_pos = 0u; \
+    \\  for (uint _tk_g = 0u; _tk_g < sg; ++_tk_g) { \
+    \\    const uint _tk_geq = atomic_load_explicit(&_tk_eq[_tk_g], metal::memory_order_relaxed); \
+    \\    const uint _tk_gtake = _tk_eq_before >= _tk_krem ? 0u : metal::min(_tk_geq, _tk_krem - _tk_eq_before); \
+    \\    _tk_eq_before += _tk_geq; \
+    \\    _tk_pos += atomic_load_explicit(&_tk_gt[_tk_g], metal::memory_order_relaxed) + _tk_gtake; \
+    \\  } \
+    \\  const uint _tk_take_sg = _tk_eq_before >= _tk_krem ? 0u : metal::min(_tk_sg_eq, _tk_krem - _tk_eq_before); \
+    \\  if (_tk_sg_gt + _tk_take_sg > 0u) { \
+    \\    uint _tk_taken = 0u; \
+    \\    for (int _tk_base = _tk_s0; _tk_base < _tk_s1; _tk_base += 32) { \
+    \\      const int _tk_i = _tk_base + int(lane); \
+    \\      const bool _tk_v = _tk_i < _tk_s1; \
+    \\      const uint _tk_k = _tk_v ? (KEY_AT) : 0u; \
+    \\      const bool _tk_is_gt = _tk_v && (_tk_exact ? (_tk_k >= _tk_prefix) : (_tk_k > _tk_prefix)); \
+    \\      const bool _tk_is_eq = _tk_v && !_tk_exact && (_tk_k == _tk_prefix); \
+    \\      const uint _tk_eq_m = uint(static_cast<metal::simd_vote::vote_t>(metal::simd_ballot(_tk_is_eq))); \
+    \\      const uint _tk_eq_bl = metal::popcount(_tk_eq_m & ((1u << lane) - 1u)); \
+    \\      const bool _tk_take_me = _tk_is_eq && (_tk_taken + _tk_eq_bl < _tk_take_sg); \
+    \\      const bool _tk_pick = _tk_is_gt || _tk_take_me; \
+    \\      const uint _tk_pk_m = uint(static_cast<metal::simd_vote::vote_t>(metal::simd_ballot(_tk_pick))); \
+    \\      if (_tk_pick) { \
+    \\        const uint _tk_off = metal::popcount(_tk_pk_m & ((1u << lane) - 1u)); \
+    \\        EMIT(_tk_pos + _tk_off, _tk_i); \
+    \\      } \
+    \\      _tk_pos += metal::popcount(_tk_pk_m); \
+    \\      _tk_taken += metal::popcount(_tk_eq_m); \
+    \\    } \
+    \\  } \
+    \\} while (false)
+    \\  uint _tk_prefix = 0u, _tk_krem = K, _tk_cnt = 0u;
+    \\  bool _tk_exact = false;
+    \\  if (n <= 2048) {
+    \\    // Single global read: cache all n keys in TG `_tk_cand`, then finish all radix passes, count and emit from TG SRAM.
+    \\    for (uint _tk_b = tid; _tk_b < 2048u; _tk_b += uint(TG)) atomic_store_explicit(&_tk_hist[_tk_b], 0u, metal::memory_order_relaxed);
+    \\    threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+    \\    for (int _tk_base = int(sg) * 32; _tk_base < n; _tk_base += TG) {
+    \\      const int _tk_i = _tk_base + int(lane);
+    \\      const bool _tk_v = _tk_i < n;
+    \\      const uint _tk_k = _tk_v ? ELEM(_tk_i) : 0u;
+    \\      if (_tk_v) _tk_cand[_tk_i] = _tk_k;
+    \\      _tk_add_bin(_tk_v, _tk_k >> 21);
+    \\    }
+    \\    threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+    \\    _tk_pick_bin(2048u, 21u, _tk_prefix, _tk_krem);
+    \\    threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+    \\    _tk_prefix = _tk_sel[0]; _tk_krem = _tk_sel[1]; _tk_exact = _tk_sel[2] != 0u;
+    \\    if (!_tk_exact) {
+    \\      for (uint _tk_b = tid; _tk_b < 2048u; _tk_b += uint(TG)) atomic_store_explicit(&_tk_hist[_tk_b], 0u, metal::memory_order_relaxed);
+    \\      threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+    \\      for (int _tk_base = int(sg) * 32; _tk_base < n; _tk_base += TG) {
+    \\        const int _tk_i = _tk_base + int(lane);
+    \\        const bool _tk_v = _tk_i < n;
+    \\        const uint _tk_k = _tk_v ? _tk_cand[_tk_i] : 0u;
+    \\        _tk_add_bin(_tk_v && ((_tk_k & 0xFFE00000u) == _tk_prefix), (_tk_k >> 10) & 2047u);
+    \\      }
+    \\      threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+    \\      _tk_pick_bin(2048u, 10u, _tk_prefix, _tk_krem);
+    \\      threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+    \\      _tk_prefix = _tk_sel[0]; _tk_krem = _tk_sel[1]; _tk_exact = _tk_sel[2] != 0u;
+    \\    }
+    \\    if (!_tk_exact) {
+    \\      for (uint _tk_b = tid; _tk_b < 1024u; _tk_b += uint(TG)) atomic_store_explicit(&_tk_hist[_tk_b], 0u, metal::memory_order_relaxed);
+    \\      threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+    \\      for (int _tk_base = int(sg) * 32; _tk_base < n; _tk_base += TG) {
+    \\        const int _tk_i = _tk_base + int(lane);
+    \\        const bool _tk_v = _tk_i < n;
+    \\        const uint _tk_k = _tk_v ? _tk_cand[_tk_i] : 0u;
+    \\        _tk_add_bin(_tk_v && ((_tk_k & 0xFFFFFC00u) == _tk_prefix), _tk_k & 1023u);
+    \\      }
+    \\      threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+    \\      _tk_pick_bin(1024u, 0u, _tk_prefix, _tk_krem);
+    \\      threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+    \\      _tk_prefix = _tk_sel[0]; _tk_krem = _tk_sel[1]; _tk_exact = _tk_sel[2] != 0u;
+    \\    }
+    \\    _TK_COUNT_EMIT(_tk_cand[_tk_i], false);
+    \\  } else {
+    \\    for (uint _tk_b = tid; _tk_b < 2048u; _tk_b += uint(TG)) atomic_store_explicit(&_tk_hist[_tk_b], 0u, metal::memory_order_relaxed);
+    \\    threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+    \\    for (int _tk_base = int(sg) * 32; _tk_base < n; _tk_base += TG) {
+    \\      const int _tk_i = _tk_base + int(lane);
+    \\      const bool _tk_v = _tk_i < n;
+    \\      const uint _tk_k = _tk_v ? ELEM(_tk_i) : 0u;
+    \\      _tk_add_bin(_tk_v, _tk_k >> 21);
+    \\    }
+    \\    threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+    \\    _tk_pick_bin(2048u, 21u, _tk_prefix, _tk_krem);
+    \\    threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+    \\    _tk_prefix = _tk_sel[0]; _tk_krem = _tk_sel[1]; _tk_exact = _tk_sel[2] != 0u; _tk_cnt = _tk_sel[3];
+    \\    bool _tk_counts_ready = false;
+    \\    if (!_tk_exact && _tk_cnt <= 2048u) {
+    \\      uint _tk_gt_hi = 0u;
+    \\      for (int _tk_base = _tk_s0; _tk_base < _tk_s1; _tk_base += 32) {
+    \\        const int _tk_i = _tk_base + int(lane);
+    \\        const bool _tk_v = _tk_i < _tk_s1;
+    \\        const uint _tk_k = _tk_v ? ELEM(_tk_i) : 0u;
+    \\        const uint _tk_hi = _tk_k & 0xFFE00000u;
+    \\        const bool _tk_is_gt_hi = _tk_v && (_tk_hi > _tk_prefix);
+    \\        const bool _tk_is_eq_hi = _tk_v && (_tk_hi == _tk_prefix);
+    \\        _tk_gt_hi += metal::popcount(uint(static_cast<metal::simd_vote::vote_t>(metal::simd_ballot(_tk_is_gt_hi))));
+    \\        const uint _tk_eq_m = uint(static_cast<metal::simd_vote::vote_t>(metal::simd_ballot(_tk_is_eq_hi)));
+    \\        if (_tk_eq_m != 0u) {
+    \\          uint _tk_slot = 0u;
+    \\          if (lane == 0u) _tk_slot = atomic_fetch_add_explicit(&_tk_cand_n, metal::popcount(_tk_eq_m), metal::memory_order_relaxed);
+    \\          _tk_slot = metal::simd_broadcast(_tk_slot, ushort(0));
+    \\          if (_tk_is_eq_hi) {
+    \\            const uint _tk_off = metal::popcount(_tk_eq_m & ((1u << lane) - 1u));
+    \\            _tk_cand[_tk_slot + _tk_off] = (sg << 21) | (_tk_k & 0x1FFFFFu);
+    \\          }
     \\        }
     \\      }
-    \\    }
-    \\    threadgroup_barrier(metal::mem_flags::mem_threadgroup);
-    \\    if (sg == 0u) {
-    \\      uint c[8], tot = 0;
-    \\      for (int j = 0; j < 8; ++j) {
-    \\        const uint idx_b = 255u - (lane * 8u + uint(j));
-    \\        uint sum_b = 0u;
-    \\        #pragma clang loop unroll(full)
-    \\        for (uint bk = 0u; bk < 8u; ++bk) sum_b += atomic_load_explicit(&hist[bk][idx_b], metal::memory_order_relaxed);
-    \\        c[j] = sum_b;
-    \\        tot += sum_b;
+    \\      if (lane == 0u) {
+    \\        atomic_store_explicit(&_tk_gt[sg], _tk_gt_hi, metal::memory_order_relaxed);
+    \\        atomic_store_explicit(&_tk_eq[sg], 0u, metal::memory_order_relaxed);
     \\      }
-    \\      const uint before = metal::simd_prefix_exclusive_sum(tot);
-    \\      const bool mine = before < krem && before + tot >= krem;
-    \\      if (mine) {
-    \\        uint acc = before;
-    \\        int j = 0;
-    \\        for (; j < 8; ++j) { if (acc + c[j] >= krem) break; acc += c[j]; }
-    \\        t_sel[0] = prefix | (uint(255u - (lane * 8u + uint(j))) << shift);
-    \\        t_sel[1] = krem - acc;
-    \\        t_sel[2] = (acc + c[j] == krem) ? 1u : 0u;
+    \\      for (uint _tk_b = tid; _tk_b < 2048u; _tk_b += uint(TG)) atomic_store_explicit(&_tk_hist[_tk_b], 0u, metal::memory_order_relaxed);
+    \\      threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+    \\      for (uint _tk_idx = tid; _tk_idx < _tk_cnt; _tk_idx += uint(TG)) {
+    \\        atomic_fetch_add_explicit(&_tk_hist[(_tk_cand[_tk_idx] >> 10) & 2047u], 1u, metal::memory_order_relaxed);
+    \\      }
+    \\      threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+    \\      _tk_pick_bin(2048u, 10u, _tk_prefix, _tk_krem);
+    \\      threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+    \\      _tk_prefix = _tk_sel[0]; _tk_krem = _tk_sel[1]; _tk_exact = _tk_sel[2] != 0u;
+    \\      if (!_tk_exact) {
+    \\        for (uint _tk_b = tid; _tk_b < 1024u; _tk_b += uint(TG)) atomic_store_explicit(&_tk_hist[_tk_b], 0u, metal::memory_order_relaxed);
+    \\        threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+    \\        const uint _tk_pmid = (_tk_prefix >> 10) & 2047u;
+    \\        for (uint _tk_idx = tid; _tk_idx < _tk_cnt; _tk_idx += uint(TG)) {
+    \\          const uint _tk_e = _tk_cand[_tk_idx];
+    \\          if (((_tk_e >> 10) & 2047u) == _tk_pmid) atomic_fetch_add_explicit(&_tk_hist[_tk_e & 1023u], 1u, metal::memory_order_relaxed);
+    \\        }
+    \\        threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+    \\        _tk_pick_bin(1024u, 0u, _tk_prefix, _tk_krem);
+    \\        threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+    \\        _tk_prefix = _tk_sel[0]; _tk_krem = _tk_sel[1]; _tk_exact = _tk_sel[2] != 0u;
+    \\      }
+    \\      const uint _tk_plo21 = _tk_prefix & 0x1FFFFFu;
+    \\      for (uint _tk_idx = tid; _tk_idx < _tk_cnt; _tk_idx += uint(TG)) {
+    \\        const uint _tk_e = _tk_cand[_tk_idx];
+    \\        const uint _tk_csg = _tk_e >> 21;
+    \\        const uint _tk_clo = _tk_e & 0x1FFFFFu;
+    \\        if (_tk_exact ? (_tk_clo >= _tk_plo21) : (_tk_clo > _tk_plo21)) atomic_fetch_add_explicit(&_tk_gt[_tk_csg], 1u, metal::memory_order_relaxed);
+    \\        else if (!_tk_exact && _tk_clo == _tk_plo21) atomic_fetch_add_explicit(&_tk_eq[_tk_csg], 1u, metal::memory_order_relaxed);
+    \\      }
+    \\      threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+    \\      _tk_counts_ready = true;
+    \\    } else if (!_tk_exact) {
+    \\      for (uint _tk_b = tid; _tk_b < 2048u; _tk_b += uint(TG)) atomic_store_explicit(&_tk_hist[_tk_b], 0u, metal::memory_order_relaxed);
+    \\      threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+    \\      for (int _tk_base = int(sg) * 32; _tk_base < n; _tk_base += TG) {
+    \\        const int _tk_i = _tk_base + int(lane);
+    \\        const bool _tk_v = _tk_i < n;
+    \\        const uint _tk_k = _tk_v ? ELEM(_tk_i) : 0u;
+    \\        _tk_add_bin(_tk_v && ((_tk_k & 0xFFE00000u) == _tk_prefix), (_tk_k >> 10) & 2047u);
+    \\      }
+    \\      threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+    \\      _tk_pick_bin(2048u, 10u, _tk_prefix, _tk_krem);
+    \\      threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+    \\      _tk_prefix = _tk_sel[0]; _tk_krem = _tk_sel[1]; _tk_exact = _tk_sel[2] != 0u; _tk_cnt = _tk_sel[3];
+    \\      if (!_tk_exact && _tk_cnt <= 2048u) {
+    \\        uint _tk_gt_hi = 0u;
+    \\        for (int _tk_base = _tk_s0; _tk_base < _tk_s1; _tk_base += 32) {
+    \\          const int _tk_i = _tk_base + int(lane);
+    \\          const bool _tk_v = _tk_i < _tk_s1;
+    \\          const uint _tk_k = _tk_v ? ELEM(_tk_i) : 0u;
+    \\          const uint _tk_hi = _tk_k & 0xFFFFFC00u;
+    \\          const bool _tk_is_gt_hi = _tk_v && (_tk_hi > _tk_prefix);
+    \\          const bool _tk_is_eq_hi = _tk_v && (_tk_hi == _tk_prefix);
+    \\          _tk_gt_hi += metal::popcount(uint(static_cast<metal::simd_vote::vote_t>(metal::simd_ballot(_tk_is_gt_hi))));
+    \\          const uint _tk_eq_m = uint(static_cast<metal::simd_vote::vote_t>(metal::simd_ballot(_tk_is_eq_hi)));
+    \\          if (_tk_eq_m != 0u) {
+    \\            uint _tk_slot = 0u;
+    \\            if (lane == 0u) _tk_slot = atomic_fetch_add_explicit(&_tk_cand_n, metal::popcount(_tk_eq_m), metal::memory_order_relaxed);
+    \\            _tk_slot = metal::simd_broadcast(_tk_slot, ushort(0));
+    \\            if (_tk_is_eq_hi) {
+    \\              const uint _tk_off = metal::popcount(_tk_eq_m & ((1u << lane) - 1u));
+    \\              _tk_cand[_tk_slot + _tk_off] = (sg << 10) | (_tk_k & 1023u);
+    \\            }
+    \\          }
+    \\        }
+    \\        if (lane == 0u) {
+    \\          atomic_store_explicit(&_tk_gt[sg], _tk_gt_hi, metal::memory_order_relaxed);
+    \\          atomic_store_explicit(&_tk_eq[sg], 0u, metal::memory_order_relaxed);
+    \\        }
+    \\        for (uint _tk_b = tid; _tk_b < 1024u; _tk_b += uint(TG)) atomic_store_explicit(&_tk_hist[_tk_b], 0u, metal::memory_order_relaxed);
+    \\        threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+    \\        for (uint _tk_idx = tid; _tk_idx < _tk_cnt; _tk_idx += uint(TG)) {
+    \\          atomic_fetch_add_explicit(&_tk_hist[_tk_cand[_tk_idx] & 1023u], 1u, metal::memory_order_relaxed);
+    \\        }
+    \\        threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+    \\        _tk_pick_bin(1024u, 0u, _tk_prefix, _tk_krem);
+    \\        threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+    \\        _tk_prefix = _tk_sel[0]; _tk_krem = _tk_sel[1]; _tk_exact = _tk_sel[2] != 0u;
+    \\        const uint _tk_plo10 = _tk_prefix & 1023u;
+    \\        for (uint _tk_idx = tid; _tk_idx < _tk_cnt; _tk_idx += uint(TG)) {
+    \\          const uint _tk_e = _tk_cand[_tk_idx];
+    \\          const uint _tk_csg = _tk_e >> 10;
+    \\          const uint _tk_clo = _tk_e & 1023u;
+    \\          if (_tk_exact ? (_tk_clo >= _tk_plo10) : (_tk_clo > _tk_plo10)) atomic_fetch_add_explicit(&_tk_gt[_tk_csg], 1u, metal::memory_order_relaxed);
+    \\          else if (!_tk_exact && _tk_clo == _tk_plo10) atomic_fetch_add_explicit(&_tk_eq[_tk_csg], 1u, metal::memory_order_relaxed);
+    \\        }
+    \\        threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+    \\        _tk_counts_ready = true;
+    \\      } else if (!_tk_exact) {
+    \\        for (uint _tk_b = tid; _tk_b < 1024u; _tk_b += uint(TG)) atomic_store_explicit(&_tk_hist[_tk_b], 0u, metal::memory_order_relaxed);
+    \\        threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+    \\        for (int _tk_base = int(sg) * 32; _tk_base < n; _tk_base += TG) {
+    \\          const int _tk_i = _tk_base + int(lane);
+    \\          const bool _tk_v = _tk_i < n;
+    \\          const uint _tk_k = _tk_v ? ELEM(_tk_i) : 0u;
+    \\          _tk_add_bin(_tk_v && ((_tk_k & 0xFFFFFC00u) == _tk_prefix), _tk_k & 1023u);
+    \\        }
+    \\        threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+    \\        _tk_pick_bin(1024u, 0u, _tk_prefix, _tk_krem);
+    \\        threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+    \\        _tk_prefix = _tk_sel[0]; _tk_krem = _tk_sel[1]; _tk_exact = _tk_sel[2] != 0u;
     \\      }
     \\    }
-    \\    threadgroup_barrier(metal::mem_flags::mem_threadgroup);
-    \\    prefix = t_sel[0];
-    \\    krem = t_sel[1];
-    \\    exact_cut = t_sel[2] != 0u;
-    \\    threadgroup_barrier(metal::mem_flags::mem_threadgroup);
-    \\    if (exact_cut) break;
+    \\    _TK_COUNT_EMIT(ELEM(_tk_i), _tk_counts_ready);
     \\  }
-    \\  const int nsg = TG / 32;
-    \\  const int sc = (n + nsg - 1) / nsg;
-    \\  const int s0 = int(sg) * sc, s1 = metal::min(n, s0 + sc);
-    \\  uint sg_gt = 0u, sg_eq = 0u;
-    \\  for (int base = s0; base < s1; base += 32) {
-    \\    const int i = base + int(lane);
-    \\    const bool valid = i < s1;
-    \\    const uint key = valid ? ELEM(i) : 0u;
-    \\    const bool is_gt = valid && (exact_cut ? (key >= prefix) : (key > prefix));
-    \\    const bool is_eq = valid && !exact_cut && (key == prefix);
-    \\    sg_gt += metal::popcount(uint(static_cast<metal::simd_vote::vote_t>(metal::simd_ballot(is_gt))));
-    \\    sg_eq += metal::popcount(uint(static_cast<metal::simd_vote::vote_t>(metal::simd_ballot(is_eq))));
-    \\  }
-    \\  if (lane == 0u) { t_gt[sg] = sg_gt; t_eq[sg] = sg_eq; }
-    \\  threadgroup_barrier(metal::mem_flags::mem_threadgroup);
-    \\  uint eq_before = 0u, pos = 0u;
-    \\  for (uint g = 0u; g < sg; ++g) {
-    \\    const uint geq = t_eq[g];
-    \\    const uint gtake = eq_before >= krem ? 0u : metal::min(geq, krem - eq_before);
-    \\    eq_before += geq;
-    \\    pos += t_gt[g] + gtake;
-    \\  }
-    \\  const uint take_sg = eq_before >= krem ? 0u : metal::min(sg_eq, krem - eq_before);
-    \\  if (sg_gt + take_sg > 0u) {
-    \\    uint taken = 0u;
-    \\    for (int base = s0; base < s1; base += 32) {
-    \\      const int i = base + int(lane);
-    \\      const bool valid = i < s1;
-    \\      const uint key = valid ? ELEM(i) : 0u;
-    \\      const bool is_gt = valid && (exact_cut ? (key >= prefix) : (key > prefix));
-    \\      const bool is_eq = valid && !exact_cut && (key == prefix);
-    \\      const uint eq_m = uint(static_cast<metal::simd_vote::vote_t>(metal::simd_ballot(is_eq)));
-    \\      const uint eq_before_lane = metal::popcount(eq_m & ((1u << lane) - 1u));
-    \\      const bool take_me = is_eq && (taken + eq_before_lane < take_sg);
-    \\      const bool pick = is_gt || take_me;
-    \\      const uint pk_m = uint(static_cast<metal::simd_vote::vote_t>(metal::simd_ballot(pick)));
-    \\      if (pick) {
-    \\        const uint off_lane = metal::popcount(pk_m & ((1u << lane) - 1u));
-    \\        EMIT(pos + off_lane, i);
-    \\      }
-    \\      pos += metal::popcount(pk_m);
-    \\      taken += metal::popcount(eq_m);
-    \\    }
-    \\  }
+    \\#undef _TK_COUNT_EMIT
     \\}
 ;
 
@@ -242,85 +437,136 @@ pub const IDX_SCORE_SOURCE: [:0]const u8 = IDX_SCORE_FIRST ++
     \\
 ++ IDX_SCORE_LAST;
 
-/// `IDX_SCORE_SOURCE` for a wide block: one threadgroup a (query, KT-key tile), its four simdgroups each KT/4 keys x
-/// every head on 8x8 matrix ops over the keys staged in threadgroup memory; a head tile is relu'd, weighted and
-/// summed as it completes, so no [L, IH, nb] scratch. A tile the query cannot see is -inf without the work. `q`
-/// arrives in the keys' dtype, so the cast is exact. meta = {p0, ratio, key offset}: `keys` may be a slice of a longer
-/// key list starting at that offset.
+/// `IDX_SCORE_SOURCE` for a wide block: one 256-thread threadgroup scores 8 query rows across two padded
+/// `KT / 2` key sub-tiles, reducing heads directly from `thread_elements()` with no reduction barriers.
+/// Unseen tiles write -inf without compute; `q` is in keys' dtype and `meta = {p0, ratio, key offset}`.
 pub const IDX_TILE_SOURCE =
-    \\const int l = threadgroup_position_in_grid.y, n0 = threadgroup_position_in_grid.x * KT;
+    \\const int L = q_shape[0], nb = keys_shape[0];
+    \\const int l0 = int(threadgroup_position_in_grid.y) * 8;
+    \\const int n0 = int(threadgroup_position_in_grid.x) * KT;
     \\const uint tid = thread_index_in_threadgroup, lane = thread_index_in_simdgroup, sg = simdgroup_index_in_threadgroup;
-    \\const int nb = keys_shape[0];
-    \\const int seen = (meta[0] + l + 1) / meta[1] - meta[2];
+    \\const int l = l0 + int(sg);
+    \\const int l_max = metal::min(l0 + 7, L - 1);
+    \\const int max_seen = (meta[0] + l_max + 1) / meta[1] - meta[2];
     \\const int end = metal::min(nb, n0 + KT);
-    \\if (n0 >= seen) {
-    \\  for (int n = n0 + int(tid); n < end; n += 128) scores[size_t(l) * nb + n] = -INFINITY;
+    \\if (n0 >= max_seen) {
+    \\  for (int rr = l0; rr <= l_max; ++rr)
+    \\    for (int n = n0 + int(tid); n < end; n += 256) scores[size_t(rr) * nb + n] = -INFINITY;
     \\  return;
     \\}
+    \\const int seen = l < L ? ((meta[0] + l + 1) / meta[1] - meta[2]) : 0;
     \\#ifdef SUSHI_METALLIB
-    \\constexpr int IH_CAP = 64, IHD_CAP = 128, RT_CAP = IH_CAP / 8;
+    \\constexpr int IHD_CAP = 128;
     \\#else
-    \\constexpr int IH_CAP = IH, IHD_CAP = IHD, RT_CAP = IH / 8;
+    \\constexpr int IHD_CAP = IHD;
     \\#endif
-    \\const int RT = IH / 8, C4 = IHD / 4;
-    \\constexpr int CT = KT / 32;
+    \\constexpr int KSTEP = KT / 2;
+    \\constexpr int CK = KSTEP / 8;
+    \\constexpr int PAD = 4;
+    \\const int RT = IH / 8, C4 = IHD / 4, KS = IHD + PAD, CS4 = C4 + 1;
     \\using T4 = metal::vec<T, 4>;
-    \\threadgroup T kt[KT * IHD_CAP];
-    \\threadgroup float wt[IH_CAP], red[4][64];
-    \\for (uint i = tid; i < uint(KT * C4); i += 128) {
-    \\  const int n = n0 + int(i / uint(C4));
-    \\  ((threadgroup T4*)kt)[i] = n < nb ? ((const device T4*)keys)[size_t(n) * C4 + i % uint(C4)] : T4(0);
-    \\}
-    \\if (int(tid) < IH) wt[tid] = float(w[size_t(l) * IH + tid]) * wsc[0];
-    \\threadgroup_barrier(metal::mem_flags::mem_threadgroup);
-    \\const device T* qr = q + size_t(l) * IH * IHD;
-    \\const threadgroup T* kr = kt + sg * (KT / 4) * IHD;
-    \\metal::simdgroup_matrix<float, 8, 8> acc[RT_CAP][CT];
-    \\#pragma clang loop unroll(full)
-    \\for (int r = 0; r < RT_CAP; ++r) {
-    \\  if (r >= RT) break;
+    \\alignas(T4) threadgroup T kt[KSTEP * (IHD_CAP + PAD)];
+    \\const ushort qid = lane >> 2;
+    \\const int fm = int((qid & 4u) | ((lane >> 1) & 3u));
+    \\const int fn = int(((qid & 2u) << 1) | ((lane & 1u) << 1));
+    \\const float wsc_v = wsc[0];
+    \\float w_reg[8];
+    \\if (l < L) {
+    \\  const size_t wb = size_t(l) * IH;
     \\  #pragma clang loop unroll(full)
-    \\  for (int c = 0; c < CT; ++c) acc[r][c] = metal::make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
-    \\}
-    \\for (int d = 0; d < IHD; d += 8) {
-    \\  metal::simdgroup_matrix<T, 8, 8> a[RT_CAP], b[CT];
-    \\  #pragma clang loop unroll(full)
-    \\  for (int r = 0; r < RT_CAP; ++r) { if (r >= RT) break; metal::simdgroup_load(a[r], qr + r * 8 * IHD + d, IHD); }
-    \\  #pragma clang loop unroll(full)
-    \\  for (int c = 0; c < CT; ++c) metal::simdgroup_load(b[c], kr + c * 8 * IHD + d, IHD, metal::ulong2(0, 0), true);
-    \\  #pragma clang loop unroll(full)
-    \\  for (int r = 0; r < RT_CAP; ++r) {
+    \\  for (int r = 0; r < 8; ++r) {
     \\    if (r >= RT) break;
-    \\    #pragma clang loop unroll(full)
-    \\    for (int c = 0; c < CT; ++c) metal::simdgroup_multiply_accumulate(acc[r][c], a[r], b[c], acc[r][c]);
+    \\    w_reg[r] = float(w[wb + size_t(r * 8 + fm)]) * wsc_v;
     \\  }
     \\}
-    \\// A finished tile's rows are heads: relu, weight and sum them through this simdgroup's scratch.
-    \\// Threadgroup barriers: on M1 a simdgroup barrier let lanes read the scratch before the store landed.
-    \\const int col = lane & 7, row = (lane >> 3) * 2;
-    \\float s[CT];
-    \\#pragma clang loop unroll(full)
-    \\for (int c = 0; c < CT; ++c) s[c] = 0.0f;
-    \\#pragma clang loop unroll(full)
-    \\for (int r = 0; r < RT_CAP; ++r) {
-    \\  if (r < RT) {
-    \\    #pragma clang loop unroll(full)
-    \\    for (int c = 0; c < CT; ++c) {
-    \\      metal::simdgroup_store(acc[r][c], red[sg], 8);
-    \\      metal::threadgroup_barrier(metal::mem_flags::mem_threadgroup);
-    \\      float p = metal::max(red[sg][row * 8 + col], 0.0f) * wt[r * 8 + row] + metal::max(red[sg][(row + 1) * 8 + col], 0.0f) * wt[r * 8 + row + 1];
-    \\      p += metal::simd_shuffle_xor(p, 8);
-    \\      p += metal::simd_shuffle_xor(p, 16);
-    \\      s[c] += p;
-    \\      metal::threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+    \\const device T* qr = (l < L) ? (q + size_t(l) * IH * IHD) : nullptr;
+    \\const uint total_t4 = uint(KSTEP * C4);
+    \\for (int step = 0; step < 2; ++step) {
+    \\  const int ns = n0 + step * KSTEP;
+    \\  if (ns >= nb) break;
+    \\  if (ns >= max_seen) {
+    \\    const int send = metal::min(nb, ns + KSTEP);
+    \\    for (int rr = l0; rr <= l_max; ++rr)
+    \\      for (int n = ns + int(tid); n < send; n += 256) scores[size_t(rr) * nb + n] = -INFINITY;
+    \\    break;
+    \\  }
+    \\  for (uint i = tid; i < total_t4; i += 256) {
+    \\    const int row = int(i / uint(C4));
+    \\    const int col4 = int(i % uint(C4));
+    \\    const int n = ns + row;
+    \\    ((threadgroup T4*)kt)[row * CS4 + col4] = n < nb ? ((const device T4*)keys)[size_t(n) * C4 + col4] : T4(0);
+    \\  }
+    \\  threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+    \\  if (l < L) {
+    \\    if (ns >= seen) {
+    \\      const int send = metal::min(nb, ns + KSTEP);
+    \\      for (int n = ns + int(lane); n < send; n += 32) scores[size_t(l) * nb + n] = -INFINITY;
+    \\    } else {
+    \\      float s0[CK], s1[CK];
+    \\      #pragma clang loop unroll(full)
+    \\      for (int c = 0; c < CK; ++c) { s0[c] = 0.0f; s1[c] = 0.0f; }
+    \\      #pragma clang loop unroll(full)
+    \\      for (int r0 = 0; r0 < 8; r0 += 4) {
+    \\        if (r0 >= RT) break;
+    \\        metal::simdgroup_matrix<float, 8, 8> acc[4][CK];
+    \\        #pragma clang loop unroll(full)
+    \\        for (int r = 0; r < 4; ++r) {
+    \\          if (r0 + r >= RT) break;
+    \\          #pragma clang loop unroll(full)
+    \\          for (int c = 0; c < CK; ++c) acc[r][c] = metal::make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    \\        }
+    \\        #pragma clang loop unroll_count(2)
+    \\        for (int d = 0; d < IHD; d += 8) {
+    \\          metal::simdgroup_matrix<T, 8, 8> a[4], b[CK];
+    \\          #pragma clang loop unroll(full)
+    \\          for (int r = 0; r < 4; ++r) {
+    \\            if (r0 + r >= RT) break;
+    \\            metal::simdgroup_load(a[r], qr + (r0 + r) * 8 * IHD + d, IHD);
+    \\          }
+    \\          #pragma clang loop unroll(full)
+    \\          for (int c = 0; c < CK; ++c) {
+    \\            metal::simdgroup_load(b[c], kt + c * 8 * KS + d, KS, metal::ulong2(0, 0), true);
+    \\          }
+    \\          #pragma clang loop unroll(full)
+    \\          for (int r = 0; r < 4; ++r) {
+    \\            if (r0 + r >= RT) break;
+    \\            #pragma clang loop unroll(full)
+    \\            for (int c = 0; c < CK; ++c) metal::simdgroup_multiply_accumulate(acc[r][c], a[r], b[c], acc[r][c]);
+    \\          }
+    \\        }
+    \\        #pragma clang loop unroll(full)
+    \\        for (int r = 0; r < 4; ++r) {
+    \\          if (r0 + r >= RT) break;
+    \\          const float w_head = w_reg[r0 + r];
+    \\          #pragma clang loop unroll(full)
+    \\          for (int c = 0; c < CK; ++c) {
+    \\            const auto e = acc[r][c].thread_elements();
+    \\            s0[c] += metal::max(e[0], 0.0f) * w_head;
+    \\            s1[c] += metal::max(e[1], 0.0f) * w_head;
+    \\          }
+    \\        }
+    \\      }
+    \\      #pragma clang loop unroll(full)
+    \\      for (int c = 0; c < CK; ++c) {
+    \\        s0[c] += metal::simd_shuffle_xor(s0[c], ushort(2));
+    \\        s0[c] += metal::simd_shuffle_xor(s0[c], ushort(4));
+    \\        s0[c] += metal::simd_shuffle_xor(s0[c], ushort(16));
+    \\        s1[c] += metal::simd_shuffle_xor(s1[c], ushort(2));
+    \\        s1[c] += metal::simd_shuffle_xor(s1[c], ushort(4));
+    \\        s1[c] += metal::simd_shuffle_xor(s1[c], ushort(16));
+    \\      }
+    \\      if (fm == 0) {
+    \\        #pragma clang loop unroll(full)
+    \\        for (int c = 0; c < CK; ++c) {
+    \\          const int n_even = ns + c * 8 + fn;
+    \\          if (n_even < nb) scores[size_t(l) * nb + n_even] = n_even < seen ? s0[c] : -INFINITY;
+    \\          if (n_even + 1 < nb) scores[size_t(l) * nb + n_even + 1] = (n_even + 1) < seen ? s1[c] : -INFINITY;
+    \\        }
+    \\      }
     \\    }
     \\  }
+    \\  if (step == 0) threadgroup_barrier(metal::mem_flags::mem_threadgroup);
     \\}
-    \\if (lane < 8)
-    \\  for (int c = 0; c < CT; ++c) {
-    \\    const int n = n0 + int(sg) * (KT / 4) + c * 8 + col;
-    \\    if (n < nb) scores[size_t(l) * nb + n] = n < seen ? s[c] : -INFINITY;
-    \\  }
 ;
 
 var topk_def = Def{ .name = "sushi_topk", .ins = &.{ "x", "kk" }, .outs = &.{"out"}, .source = TOPK_SOURCE, .header = TOPK_HEADER };
@@ -620,7 +866,7 @@ pub fn indexScoresTile(s: mlx.mlx_stream, q: A, keys: A, w: A, wscale: f32, p0: 
         }, &.{}, &o);
         return o[0];
     }
-    try launch(s, &idx_tile_def, &.{ q, keys, w, meta, wsc }, &.{.{ .shape = &.{ ci(L), ci(nb) }, .dt = .float32 }}, .{ (nb + kt - 1) / kt * 128, L, 1 }, .{ 128, 1, 1 }, &.{
+    try launch(s, &idx_tile_def, &.{ q, keys, w, meta, wsc }, &.{.{ .shape = &.{ ci(L), ci(nb) }, .dt = .float32 }}, .{ (nb + kt - 1) / kt * 256, (L + 7) / 8, 1 }, .{ 256, 1, 1 }, &.{
         .{ .name = "IH", .v = ci(ih) }, .{ .name = "IHD", .v = ci(ihd) }, .{ .name = "KT", .v = ci(kt) },
     }, &.{.{ .name = "T", .dt = dt }}, &o);
     return o[0];

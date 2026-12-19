@@ -9,6 +9,7 @@ const fill_marks = @import("fill_marks.zig");
 const timeline = @import("timeline_trace.zig");
 const safetensors = @import("safetensors.zig");
 const catalog_mod = @import("checkpoint_catalog.zig");
+const expectError = @import("test_expect.zig").expectError;
 const layout = @import("sushi_exl3").group_layout;
 
 pub const align_bytes: usize = std.heap.page_size_max;
@@ -1370,7 +1371,7 @@ test "a shard that cannot be opened is named, with the missing target of a dangl
     try tmp.dir.symLink(io, "/nonexistent-sushi-test/model-00047.safetensors", "engram.safetensors", .{});
     const link = try std.fmt.allocPrintSentinel(a, "{s}/engram.safetensors", .{root}, 0);
     defer a.free(link);
-    try std.testing.expectError(error.FillOpenFailed, openHinted(link, .{}));
+    try expectError(error.FillOpenFailed, openHinted(link, .{}));
     var buf: [2 * std.fs.max_path_bytes + 128]u8 = undefined;
     const dangling = openFailureLine(&buf, link, .NOENT);
     try std.testing.expect(std.mem.indexOf(u8, dangling, link) != null);
@@ -1550,7 +1551,7 @@ test "expert io fill attributes a span past eof while other spans complete" {
     defer plan.deinit();
     const pool = try FillPool.create(t.allocator, .{ .workers = 2 });
     defer pool.destroy();
-    try t.expectError(error.FillSpanPastEof, pool.run(&.{fd}, &plan));
+    try expectError(error.FillSpanPastEof, pool.run(&.{fd}, &plan));
     const failure = pool.firstFailure().?;
     try t.expectEqual(@as(u64, 8000), failure.offset);
     try t.expectEqual(@as(*u8, &bad[0]), @as(*u8, @ptrCast(failure.dst)));
@@ -1644,7 +1645,7 @@ test "expert io fill cancel drains accepted work and reports" {
     const thread = try std.Thread.spawn(.{}, Canceller.main, .{&canceller});
     const outcome = pool.run(&.{fd}, &plan);
     thread.join();
-    try t.expectError(error.FillCancelled, outcome);
+    try expectError(error.FillCancelled, outcome);
     try t.expectEqualSlices(u8, file.bytes[0..chunk], dst[0..chunk]);
     try t.expectEqual(@as(u64, chunk), pool.stats().bytes_read);
 }
@@ -2162,9 +2163,9 @@ test "expert io slab blocks a refill while a reader holds the epoch" {
     const held = try slab.lease();
     try t.expectEqual(epoch, held.epoch);
     try t.expectEqual(SlabState.leased, slab.stateOf());
-    try t.expectError(error.SlabLeased, slab.tryBeginFill());
-    try t.expectError(error.SlabRefillTimeout, slab.beginFillTimeout(20 * std.time.ns_per_ms));
-    try t.expectError(error.SlabLeased, slab.retire());
+    try expectError(error.SlabLeased, slab.tryBeginFill());
+    try expectError(error.SlabRefillTimeout, slab.beginFillTimeout(20 * std.time.ns_per_ms));
+    try expectError(error.SlabLeased, slab.retire());
     try slab.release(held);
     try t.expectEqual(SlabState.readers_complete, slab.stateOf());
     try slab.retire();
@@ -2185,10 +2186,10 @@ test "expert io slab releases leases out of order and rejects a double release" 
     try slab.release(b);
     try slab.release(a);
     try t.expectEqual(SlabState.leased, slab.stateOf());
-    try t.expectError(error.SlabLeaseUnknown, slab.release(b));
+    try expectError(error.SlabLeaseUnknown, slab.release(b));
     try slab.release(c);
     try t.expectEqual(SlabState.readers_complete, slab.stateOf());
-    try t.expectError(error.SlabNotLeased, slab.release(c));
+    try expectError(error.SlabNotLeased, slab.release(c));
 }
 
 test "expert io slab names an error for every illegal transition" {
@@ -2197,36 +2198,36 @@ test "expert io slab names an error for every illegal transition" {
     defer slab.destroy();
 
     try t.expectEqual(SlabState.free, slab.stateOf());
-    try t.expectError(error.SlabNotFilling, slab.writable());
-    try t.expectError(error.SlabNotFilling, slab.publish());
-    try t.expectError(error.SlabNotReady, slab.lease());
+    try expectError(error.SlabNotFilling, slab.writable());
+    try expectError(error.SlabNotFilling, slab.publish());
+    try expectError(error.SlabNotReady, slab.lease());
     try slab.retire();
 
     _ = try slab.tryBeginFill();
     try t.expectEqual(SlabState.filling, slab.stateOf());
-    try t.expectError(error.SlabFilling, slab.tryBeginFill());
-    try t.expectError(error.SlabFilling, slab.lease());
-    try t.expectError(error.SlabFilling, slab.retire());
+    try expectError(error.SlabFilling, slab.tryBeginFill());
+    try expectError(error.SlabFilling, slab.lease());
+    try expectError(error.SlabFilling, slab.retire());
 
     _ = try slab.publish();
     try t.expectEqual(SlabState.ready, slab.stateOf());
-    try t.expectError(error.SlabPublished, slab.writable());
-    try t.expectError(error.SlabPublished, slab.publish());
-    try t.expectError(error.SlabPublished, slab.tryBeginFill());
+    try expectError(error.SlabPublished, slab.writable());
+    try expectError(error.SlabPublished, slab.publish());
+    try expectError(error.SlabPublished, slab.tryBeginFill());
 
     const held = try slab.lease();
-    try t.expectError(error.SlabPublished, slab.writable());
-    try t.expectError(error.SlabEpochMismatch, slab.release(.{ .epoch = held.epoch + 7, .id = held.id }));
+    try expectError(error.SlabPublished, slab.writable());
+    try expectError(error.SlabEpochMismatch, slab.release(.{ .epoch = held.epoch + 7, .id = held.id }));
     try slab.release(held);
 
     try t.expectEqual(SlabState.readers_complete, slab.stateOf());
-    try t.expectError(error.SlabRetired, slab.lease());
-    try t.expectError(error.SlabPublished, slab.tryBeginFill());
+    try expectError(error.SlabRetired, slab.lease());
+    try expectError(error.SlabPublished, slab.tryBeginFill());
 
     try slab.retire();
     try t.expectEqual(SlabState.reclaimable, slab.stateOf());
-    try t.expectError(error.SlabNotReady, slab.lease());
-    try t.expectError(error.SlabNotFilling, slab.writable());
+    try expectError(error.SlabNotReady, slab.lease());
+    try expectError(error.SlabNotFilling, slab.writable());
     _ = try slab.tryBeginFill();
 }
 
@@ -2445,7 +2446,7 @@ test "IoPool reads out-of-order multi-shard jobs, splits large reads across pers
         // Short read / EOF propagates cleanly without leaving the pool poisoned for subsequent reads.
         const past = try t.allocator.alloc(u8, 3 * page);
         defer t.allocator.free(past);
-        try t.expectError(error.FillShortRead, pool.readOne(fda, past, size_a - page));
+        try expectError(error.FillShortRead, pool.readOne(fda, past, size_a - page));
 
         // Pool remains healthy after an error.
         try pool.readOne(fdb, tiny[0..16], 10);
@@ -2506,7 +2507,7 @@ test "IoPool handles zero-length reads, exact chunk boundaries, dynamic worker g
             .{ .fd = fd, .offset = 2 * chunk, .dst = scratch[2 * chunk .. 3 * chunk] },
             .{ .fd = fd, .offset = 4 * chunk, .dst = scratch[3 * chunk .. 4 * chunk] }, // past EOF -> FillShortRead
         };
-        try t.expectError(error.FillShortRead, pool.readBatch(&fail_ops));
+        try expectError(error.FillShortRead, pool.readBatch(&fail_ops));
     }
 }
 
@@ -2558,9 +2559,9 @@ test "preadBatch reads multiple files and unaligned offsets in parallel and repo
     try t.expectEqualSlices(u8, b_bytes[24000..][0..dst3.len], &dst3);
 
     var past: [64]u8 = undefined;
-    try t.expectError(error.FillShortRead, preadBatch(t.allocator, &.{.{ .fd = fda, .offset = a_bytes.len - 10, .dst = &past }}, 2));
-    try t.expectError(error.FillReadFailed, preadBatch(t.allocator, &.{.{ .fd = fda, .offset = std.math.maxInt(u64) - 4, .dst = &past }}, 2));
-    try t.expectError(error.FillReadFailed, preadBatch(t.allocator, &.{.{ .fd = fda, .offset = @intCast(std.math.maxInt(std.c.off_t)), .dst = &past }}, 2));
+    try expectError(error.FillShortRead, preadBatch(t.allocator, &.{.{ .fd = fda, .offset = a_bytes.len - 10, .dst = &past }}, 2));
+    try expectError(error.FillReadFailed, preadBatch(t.allocator, &.{.{ .fd = fda, .offset = std.math.maxInt(u64) - 4, .dst = &past }}, 2));
+    try expectError(error.FillReadFailed, preadBatch(t.allocator, &.{.{ .fd = fda, .offset = @intCast(std.math.maxInt(std.c.off_t)), .dst = &past }}, 2));
 }
 
 test "aliased PageSlab does not touch slab_bytes or unmap caller backing" {
@@ -2609,16 +2610,16 @@ test "expert io preadInto, FillPool, and IoPool reject off_t overflows" {
         };
         var plan = try FillPlan.init(t.allocator, &spans, 64 * 1024 * 1024, 1, false);
         defer plan.deinit();
-        try t.expectError(error.FillReadFailed, pool.run(&.{fd}, &plan));
+        try expectError(error.FillReadFailed, pool.run(&.{fd}, &plan));
     }
 
     // 3. IoPool rejects u64 and off_t overflows cleanly (single and batched).
     var io_pool = IoPool.initWithChunk(t.allocator, 2, pageSize());
     defer io_pool.deinit();
-    try t.expectError(error.FillReadFailed, io_pool.readOne(fd, &dst, std.math.maxInt(u64) - 4));
-    try t.expectError(error.FillReadFailed, io_pool.readOne(fd, &dst, max_off));
-    try t.expectError(error.FillReadFailed, io_pool.readOne(fd, &dst, max_off - 4));
-    try t.expectError(error.FillReadFailed, io_pool.readBatch(&.{
+    try expectError(error.FillReadFailed, io_pool.readOne(fd, &dst, std.math.maxInt(u64) - 4));
+    try expectError(error.FillReadFailed, io_pool.readOne(fd, &dst, max_off));
+    try expectError(error.FillReadFailed, io_pool.readOne(fd, &dst, max_off - 4));
+    try expectError(error.FillReadFailed, io_pool.readBatch(&.{
         .{ .fd = fd, .offset = 0, .dst = dst[0..8] },
         .{ .fd = fd, .offset = max_off - 4, .dst = &dst },
     }));
@@ -2637,7 +2638,7 @@ test "expert io preadInto, FillPool, and IoPool reject off_t overflows" {
             .{ .file = 0, .offset = 0, .len = 8, .dst = &dst },
             .{ .file = 0, .offset = 8, .len = std.math.maxInt(u64), .dst = dst[8..].ptr },
         };
-        try t.expectError(error.InvalidFillSpan, coalesceSpans(t.allocator, &overflow_len, 4096));
+        try expectError(error.InvalidFillSpan, coalesceSpans(t.allocator, &overflow_len, 4096));
     }
 }
 
@@ -2771,7 +2772,7 @@ test "L2 differential parity: SIMD validateFp8Codes and validateFp8Scales match 
                 sl[pos] = bad;
                 defer sl[pos] = 0x38;
                 try t.expectEqual(scalarCodes(sl), validateFp8Codes(sl));
-                try t.expectError(error.InvalidFp8Value, validateFp8Codes(sl));
+                try expectError(error.InvalidFp8Value, validateFp8Codes(sl));
             }
         }
     }
@@ -2780,7 +2781,7 @@ test "L2 differential parity: SIMD validateFp8Codes and validateFp8Scales match 
     var bad_len_buf: [7]u8 = @splat(0);
     for ([_]usize{ 1, 2, 3, 5, 6, 7 }) |n| {
         try t.expectEqual(scalarScales(bad_len_buf[0..n]), validateFp8Scales(bad_len_buf[0..n]));
-        try t.expectError(error.SafetensorsPayloadMismatch, validateFp8Scales(bad_len_buf[0..n]));
+        try expectError(error.SafetensorsPayloadMismatch, validateFp8Scales(bad_len_buf[0..n]));
     }
 
     const bf16_max: f32 = @bitCast(@as(u32, 0x7f7f0000));
@@ -2900,7 +2901,7 @@ test "L2+L5 differential parity: IoPool.readBatch coalesced strided reads and in
     defer a.free(dst);
     var pool = IoPool.initWithChunk(a, 8, 32 << 10);
     defer pool.deinit();
-    try t.expectError(error.InvalidFp8Value, pool.readBatch(&.{.{
+    try expectError(error.InvalidFp8Value, pool.readBatch(&.{.{
         .fd = bad_fd,
         .offset = 0,
         .dst = dst,
@@ -2945,7 +2946,7 @@ test "expert io coalescing: KV offload clamps merging to the governor cap but ne
     try t.expectEqual(@as(usize, 1), plan_big.jobs.len);
     try t.expectEqual(@as(u64, big), plan_big.jobs[0].len);
     // A span above the caller's own bound still refuses exactly as before.
-    try t.expectError(error.InvalidFillSpan, FillPlan.init(t.allocator, &lone, @intCast(big - 1), 1, false));
+    try expectError(error.InvalidFillSpan, FillPlan.init(t.allocator, &lone, @intCast(big - 1), 1, false));
 
     const pool = try FillPool.create(t.allocator, .{ .workers = 1 });
     defer pool.destroy();
@@ -3046,7 +3047,7 @@ test "FillPool skips scratch on aligned direct/bounced jobs and preserves partia
         var plan = try FillPlan.init(a, &spans, page, 1, false);
         defer plan.deinit();
         try t.expectEqual(@as(usize, 1), plan.jobs.len);
-        try t.expectError(error.FillSpanPastEof, pool.run(&.{fd}, &plan));
+        try expectError(error.FillSpanPastEof, pool.run(&.{fd}, &plan));
         try t.expect(pool.workers[0].scratch.len >= page);
         try t.expectEqualSlices(u8, data[@intCast(off0)..][0..s0_len], dst0);
         const fail = pool.firstFailure().?;
@@ -3110,7 +3111,7 @@ test "expert io FillPool priority: serving marks P0 and prefetch aborts cleanly 
         }
     }.hook;
     defer pool.job_hook = null;
-    try t.expectError(error.FillCancelled, pool.run(&fds, &plan));
+    try expectError(error.FillCancelled, pool.run(&fds, &plan));
     try t.expectEqual(@as(u8, 0), dst[0]);
 }
 
@@ -3140,7 +3141,7 @@ test "expert io FillPool CancelWatch: pre-submit generation bump cancels without
     // Bump generation BEFORE submitWithWatch (simulating detach arriving before pool.submit).
     _ = gen.fetchAdd(1, .release);
     const fds = [_]std.c.fd_t{f.handle};
-    try t.expectError(error.FillCancelled, pool.runWithWatch(&fds, &plan, .{ .ptr = &gen, .expected = expected }));
+    try expectError(error.FillCancelled, pool.runWithWatch(&fds, &plan, .{ .ptr = &gen, .expected = expected }));
     // Destination buffer was never overwritten by a cancelled read.
     try t.expectEqual(@as(u8, 0), dst[0]);
 }
@@ -3197,18 +3198,18 @@ test "expert io FillPlan: rejects malformed strided spans before bounce allocati
     var dst: [256]u8 = undefined;
     // 1. stride < piece with outer > 1 would make spanFileLen < span.len.
     const bad_stride = [_]FillSpan{.{ .file = 0, .offset = 0, .len = 128, .dst = &dst, .strided = .{ .outer = 2, .piece = 64, .stride = 32 } }};
-    try t.expectError(error.InvalidFillSpan, FillPlan.init(t.allocator, &bad_stride, 1 << 20, 1, false));
+    try expectError(error.InvalidFillSpan, FillPlan.init(t.allocator, &bad_stride, 1 << 20, 1, false));
     // 2. outer * piece != len.
     const bad_prod = [_]FillSpan{.{ .file = 0, .offset = 0, .len = 128, .dst = &dst, .strided = .{ .outer = 2, .piece = 32, .stride = 64 } }};
-    try t.expectError(error.InvalidFillSpan, FillPlan.init(t.allocator, &bad_prod, 1 << 20, 1, false));
+    try expectError(error.InvalidFillSpan, FillPlan.init(t.allocator, &bad_prod, 1 << 20, 1, false));
     // 3. outer == 0.
     const bad_outer = [_]FillSpan{.{ .file = 0, .offset = 0, .len = 128, .dst = &dst, .strided = .{ .outer = 0, .piece = 64, .stride = 64 } }};
-    try t.expectError(error.InvalidFillSpan, FillPlan.init(t.allocator, &bad_outer, 1 << 20, 1, false));
+    try expectError(error.InvalidFillSpan, FillPlan.init(t.allocator, &bad_outer, 1 << 20, 1, false));
     // 4. u64 overflow in (outer - 1) * stride + piece must reject with InvalidFillSpan, never wrap or panic.
     const bad_overflow_add = [_]FillSpan{.{ .file = 0, .offset = 0, .len = 128, .dst = &dst, .strided = .{ .outer = 2, .piece = 64, .stride = std.math.maxInt(u64) } }};
-    try t.expectError(error.InvalidFillSpan, FillPlan.init(t.allocator, &bad_overflow_add, 1 << 20, 1, false));
+    try expectError(error.InvalidFillSpan, FillPlan.init(t.allocator, &bad_overflow_add, 1 << 20, 1, false));
     const bad_overflow_mul = [_]FillSpan{.{ .file = 0, .offset = 0, .len = 192, .dst = &dst, .strided = .{ .outer = 3, .piece = 64, .stride = (@as(u64, 1) << 63) + 1 } }};
-    try t.expectError(error.InvalidFillSpan, FillPlan.init(t.allocator, &bad_overflow_mul, 1 << 20, 1, false));
+    try expectError(error.InvalidFillSpan, FillPlan.init(t.allocator, &bad_overflow_mul, 1 << 20, 1, false));
 }
 
 test "expert io FillPool CancelWatch: mid-run watch bump + notifyCancelWatch stops remaining jobs without poisoning next run" {
@@ -3252,7 +3253,7 @@ test "expert io FillPool CancelWatch: mid-run watch bump + notifyCancelWatch sto
     defer pool.job_hook = null;
 
     const fds = [_]std.c.fd_t{f.handle};
-    try t.expectError(error.FillCancelled, pool.runWithWatch(&fds, &plan, .{ .ptr = &Hook.gen, .expected = 10 }));
+    try expectError(error.FillCancelled, pool.runWithWatch(&fds, &plan, .{ .ptr = &Hook.gen, .expected = 10 }));
     try t.expect(Hook.ran.load(.acquire) <= 2);
 
     // Subsequent run with matching watch MUST succeed (no poisoned cancel latch).
@@ -3328,15 +3329,15 @@ test "expert io: checkedRoundUp avoids u64 intermediate overflow and effectiveCo
     const witness = try std.math.mul(u64, stride, 30720);
     try t.expectEqual(std.math.maxInt(u64) - 4095, witness);
     try t.expectEqual(witness, try checkedRoundUp(witness, 4096));
-    try t.expectError(error.Overflow, checkedRoundUp(witness + 1, 4096));
+    try expectError(error.Overflow, checkedRoundUp(witness + 1, 4096));
 
     // Runtime pageSize() boundary: max aligned multiple succeeds, +1 returns Overflow, pageRoundUp never wraps/panics.
     const max_aligned = std.math.maxInt(u64) - (p - 1);
     try t.expectEqual(max_aligned, try checkedPageRoundUp(max_aligned));
     try t.expectEqual(max_aligned, pageRoundUp(max_aligned));
-    try t.expectError(error.Overflow, checkedPageRoundUp(max_aligned + 1));
+    try expectError(error.Overflow, checkedPageRoundUp(max_aligned + 1));
     try t.expectEqual(std.math.maxInt(u64), pageRoundUp(max_aligned + 1));
-    try t.expectError(error.Overflow, PageSlab.create(t.allocator, @intCast(max_aligned + 1)));
+    try expectError(error.Overflow, PageSlab.create(t.allocator, @intCast(max_aligned + 1)));
 
     // PrefetchGovernor.effective_fused + large_span_exception: @min(requested, @max(window, largest)).
     const gov = ssd_io_governor.global();

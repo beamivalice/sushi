@@ -30,6 +30,7 @@ const metal = @import("../metal.zig");
 const manifest = @import("../pipeline_manifest.zig");
 const io_util = @import("../io_util.zig");
 const plan_api = @import("../tensor/plan/plan_api.zig");
+const expectError = @import("../test_expect.zig").expectError;
 
 const A = sc_mod.A;
 const Scope = sc_mod.Scope;
@@ -1552,7 +1553,7 @@ test "dsv41 vision: a Cooler load refuses a tower the engine does not port by na
     var cooler = configOf(engine_vision, tiny_dim);
     cooler.cooler.for_test = true;
     const calls = mlx.engine.mlxCalls();
-    try testing.expectError(error.VisionTowerNotPorted, Dsv41Vision.init(testing.allocator, cooler, &w));
+    try expectError(error.VisionTowerNotPorted, Dsv41Vision.init(testing.allocator, cooler, &w));
     try testing.expectEqual(calls, mlx.engine.mlxCalls());
     var mlx_side = configOf(engine_vision, tiny_dim);
     mlx_side.cooler.for_test = false;
@@ -1914,7 +1915,7 @@ test "dsv41 vision: letterbox clamps extreme aspect ratios to >= 1 px and prepro
 
     // Exact canvas size with truncated RGB buffer must return an error, never panic on OOB indexing.
     const small: Processor = .{ .patch = 14, .downsample = 3, .max_tokens = 16, .min_pixels = 0, .max_wh_ratio = 0 };
-    try testing.expectError(error.InvalidImageBuffer, preprocess(testing.allocator, &.{ 1, 2, 3 }, 42, 42, small));
+    try expectError(error.InvalidImageBuffer, preprocess(testing.allocator, &.{ 1, 2, 3 }, 42, 42, small));
 }
 
 test "dsv41 vision: llmCells and planGrid avoid u32 overflow and preprocess works with 1-byte-aligned allocators" {

@@ -1,5 +1,6 @@
 //! Value rules the launch-flag parser applies before anything loads. MLX-free, so a host test pins them.
 const std = @import("std");
+const expectError = @import("test_expect.zig").expectError;
 
 pub const EngramRows = enum(u32) {
     auto = std.math.maxInt(u32),
@@ -554,10 +555,10 @@ test "flag value: parseModelAlias accepts harness model IDs and rejects invalid/
     var exact_max: [MAX_ALIAS_BYTES]u8 = @splat('a');
     try t.expectEqualStrings(&exact_max, try parseModelAlias(&exact_max));
     var overlong: [MAX_ALIAS_BYTES + 1]u8 = @splat('a');
-    try t.expectError(error.TooLong, parseModelAlias(&overlong));
+    try expectError(error.TooLong, parseModelAlias(&overlong));
 
     for ([_][]const u8{ "", "   ", "\t\n" }) |empty| {
-        try t.expectError(error.Empty, parseModelAlias(empty));
+        try expectError(error.Empty, parseModelAlias(empty));
     }
     for ([_][]const u8{
         " gpt-4o",
@@ -574,7 +575,7 @@ test "flag value: parseModelAlias accepts harness model IDs and rejects invalid/
         "caf\xc3\xa9",
         "bad\xff\xfeid",
     }) |bad_char| {
-        try t.expectError(error.InvalidChar, parseModelAlias(bad_char));
+        try expectError(error.InvalidChar, parseModelAlias(bad_char));
     }
     for ([_][]const u8{
         "/gpt-4o",
@@ -589,7 +590,7 @@ test "flag value: parseModelAlias accepts harness model IDs and rejects invalid/
         "openai/../gpt-4o",
         "openai/..",
     }) |bad_path| {
-        try t.expectError(error.InvalidPath, parseModelAlias(bad_path));
+        try expectError(error.InvalidPath, parseModelAlias(bad_path));
     }
     for ([_][]const u8{
         "sushi",
@@ -598,7 +599,7 @@ test "flag value: parseModelAlias accepts harness model IDs and rejects invalid/
         "loop/download",
         "loop/check",
     }) |res| {
-        try t.expectError(error.Reserved, parseModelAlias(res));
+        try expectError(error.Reserved, parseModelAlias(res));
     }
     for ([_]AliasError{ error.Empty, error.TooLong, error.InvalidChar, error.InvalidPath, error.Reserved }) |e| {
         try t.expect(aliasErrorReason(e).len > 0);

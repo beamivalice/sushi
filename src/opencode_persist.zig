@@ -1,6 +1,7 @@
 //! Opt-in OpenCode global configuration persistence. Invalid input fails closed.
 const std = @import("std");
 const io_util = @import("io_util.zig");
+const expectError = @import("test_expect.zig").expectError;
 
 /// Strip JSONC syntax outside strings before strict JSON parsing.
 fn normalize(a: std.mem.Allocator, input: []const u8) ![]u8 {
@@ -221,7 +222,7 @@ test "opencode persistence JSONC merge preserves unrelated settings and omitted 
     try std.testing.expectEqual(@as(i64, 248000), model.get("limit").?.object.get("context").?.integer);
     try std.testing.expect(!model.get("variants").?.object.contains("bad"));
     try std.testing.expectEqualStrings("https://host/a//b", p.value.object.get("plugin").?.array.items[0].string);
-    try std.testing.expectError(error.InvalidConfig, merged(a, "{/*", generated, &entries));
-    try std.testing.expectError(error.InvalidConfig, merged(a, "[]", generated, &entries));
-    try std.testing.expectError(error.InvalidConfig, merged(a, "{\"provider\":false}", generated, &entries));
+    try expectError(error.InvalidConfig, merged(a, "{/*", generated, &entries));
+    try expectError(error.InvalidConfig, merged(a, "[]", generated, &entries));
+    try expectError(error.InvalidConfig, merged(a, "{\"provider\":false}", generated, &entries));
 }

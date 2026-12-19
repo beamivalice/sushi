@@ -144,7 +144,7 @@ test "loadWeights on a weightless dir (incomplete download) errors clearly, not 
     // not be mistaken for one (it ends in .json, not .safetensors).
     try tmp.dir.writeFile(io, .{ .sub_path = "model.safetensors.index.json", .data = "{}" });
 
-    try std.testing.expectError(
+    try expectError(
         error.NoWeightFiles,
         loadWeightsFromOpenDir(io, allocator, tmp.dir, "/incomplete-model", false),
     );
@@ -501,7 +501,7 @@ test "parseGenerationDefaultsFromJson: reads default_chat_template_kwargs.enable
 
 test "parseGenerationDefaultsFromJson: an eos_token_id that is no token id fails by name" {
     for ([_][]const u8{ "{\"eos_token_id\": 99999999999}", "{\"eos_token_id\": -1}", "{\"eos_token_id\": [1, 99999999999]}", "{\"eos_token_id\": [-2]}" }) |body|
-        try testing.expectError(error.InvalidGenerationConfig, parseGenerationDefaultsFromJson(body));
+        try expectError(error.InvalidGenerationConfig, parseGenerationDefaultsFromJson(body));
 }
 
 test "parseGenerationDefaultsFromJson: eos_token_id list merges additively into the stop set" {
@@ -905,10 +905,10 @@ test "a streamed load that fails mid-transform frees the tensor it was holding" 
             return n;
         }
     };
-    try t.expectError(error.InvalidFusedConvShape, loadWeightsStreaming(io, allocator, model_dir, .bf16_fused, false, false));
+    try expectError(error.InvalidFusedConvShape, loadWeightsStreaming(io, allocator, model_dir, .bf16_fused, false, false));
     const before = FdProbe.count(io);
     for (0..8) |_| {
-        try t.expectError(error.InvalidFusedConvShape, loadWeightsStreaming(io, allocator, model_dir, .bf16_fused, false, false));
+        try expectError(error.InvalidFusedConvShape, loadWeightsStreaming(io, allocator, model_dir, .bf16_fused, false, false));
     }
     const after = FdProbe.count(io);
     try t.expect(after <= before + 1);
@@ -1199,8 +1199,8 @@ test "splitFusedGateUpDirect splits multi-expert 3D BF16 bank bit-exactly into o
 
     // Threshold skips direct split for small banks; odd or non-positive middle dim refuses by name.
     try t.expect((try model_weights_mod.splitFusedGateUpDirect(std.mem.sliceAsBytes(&raw), &shape, .bfloat16, 1 << 20)) == null);
-    try t.expectError(error.BadPackedGateUpShape, model_weights_mod.splitFusedGateUpDirect(std.mem.sliceAsBytes(&raw), &[_]c_int{ 3, 3, 2 }, .bfloat16, 1));
-    try t.expectError(error.BadPackedGateUpShape, model_weights_mod.splitFusedGateUpDirect(std.mem.sliceAsBytes(&raw), &[_]c_int{ 3, -2, 2 }, .bfloat16, 1));
+    try expectError(error.BadPackedGateUpShape, model_weights_mod.splitFusedGateUpDirect(std.mem.sliceAsBytes(&raw), &[_]c_int{ 3, 3, 2 }, .bfloat16, 1));
+    try expectError(error.BadPackedGateUpShape, model_weights_mod.splitFusedGateUpDirect(std.mem.sliceAsBytes(&raw), &[_]c_int{ 3, -2, 2 }, .bfloat16, 1));
 }
 
 test "layer value width and sink placement preserve existing defaults" {
@@ -1259,14 +1259,14 @@ test "the loader refuses a mixed-revision pack by name before reading any weight
     var cfg = try parseConfigFromJson(std.testing.allocator, stamped_json);
     defer cfg.deinit(std.testing.allocator);
     try std.testing.expectEqualStrings("2.0", cfg.pack_revision.?.id);
-    try std.testing.expectError(error.PackRevisionMixed, loadWeightsForConfig(std.testing.io, std.testing.allocator, path[0..n], &cfg, false));
+    try expectError(error.PackRevisionMixed, loadWeightsForConfig(std.testing.io, std.testing.allocator, path[0..n], &cfg, false));
 }
 
 test "the loader refuses a model_type this build does not serve, by name, before reading the checkpoint" {
     try test_note.needArchs(&.{ "qwen4", "mimo2" });
     const missing = "/nonexistent/sushi-arch-gate";
     const unserved = ModelConfig{ .model_type = "not_a_served_arch" };
-    try std.testing.expectError(error.ArchitectureUnsupported, loadWeightsForConfig(std.testing.io, std.testing.allocator, missing, &unserved, false));
+    try expectError(error.ArchitectureUnsupported, loadWeightsForConfig(std.testing.io, std.testing.allocator, missing, &unserved, false));
     // The served archs pass the gate and fail on the missing directory instead.
     for ([_][]const u8{ "qwen4_exp", "mimo_v2" }) |mt| {
         const cfg = ModelConfig{ .model_type = mt };
@@ -1873,7 +1873,7 @@ test "wrapOwned: an empty region is refused as OwnedImportCopied and the owned b
 
     // Empty.
     var empty: ?*MappedRegion = try ownedRegion(1);
-    try testing.expectError(error.OwnedImportCopied, wrapOwned(&empty, &.{0}, .uint8));
+    try expectError(error.OwnedImportCopied, wrapOwned(&empty, &.{0}, .uint8));
     try testing.expect(empty == null);
     try testing.expectEqual(start, model.owned_bytes.load(.monotonic));
     try testing.expectEqual(refused + 1, model.refused_imports.load(.monotonic));
@@ -2132,9 +2132,9 @@ test "WeightArena overflow guards, sorted spans boundary probes, and ownInPlaceB
     // 1. WeightArena.reserve, ownedRegion, and plannedMappedBytes handle near-max sizes without overflow panics.
     var arena = model_weights_mod.WeightArena.init(a);
     defer arena.deinit();
-    try testing.expectError(error.OutOfMemory, arena.reserve(std.math.maxInt(usize)));
-    try testing.expectError(error.OutOfMemory, arena.reserve(std.math.maxInt(usize) - 100));
-    try testing.expectError(error.OutOfMemory, model_weights_mod.ownedRegion(std.math.maxInt(usize)));
+    try expectError(error.OutOfMemory, arena.reserve(std.math.maxInt(usize)));
+    try expectError(error.OutOfMemory, arena.reserve(std.math.maxInt(usize) - 100));
+    try expectError(error.OutOfMemory, model_weights_mod.ownedRegion(std.math.maxInt(usize)));
     try testing.expectEqual(std.math.maxInt(u64), model_weights_mod.WeightArena.plannedMappedBytes(&.{std.math.maxInt(u64)}));
     try testing.expectEqual(@as(u64, 0), model_weights_mod.WeightArena.plannedMappedBytes(&.{ 0, 0 }));
 
@@ -2209,7 +2209,7 @@ test "WeightArena overflow guards, sorted spans boundary probes, and ownInPlaceB
         var holder = mlx.raw.mlx_array_new();
         defer _ = mlx.raw.mlx_array_free(holder);
         try mlx.check(mlx.raw.mlx_array_set(&holder, lent));
-        try testing.expectError(error.EngineWeightWrap, model_weights_mod.ownInPlaceBatch(a, &.{ b0, b1 }));
+        try expectError(error.EngineWeightWrap, model_weights_mod.ownInPlaceBatch(a, &.{ b0, b1 }));
         try testing.expect(!mlx.engine.isMapped(b0));
         try testing.expect(!mlx.engine.isMapped(b1));
         try testing.expectEqual(regions0, ownedRegionCount());
@@ -2252,7 +2252,7 @@ test "a pair-major pack is refused by name by an architecture that reads only th
         try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = c.config });
         var buf: [std.fs.max_path_bytes]u8 = undefined;
         const n = try tmp.dir.realPath(io, &buf);
-        try testing.expectError(error.Exl3TileOrderUnsupported, parseConfig(io, testing.allocator, buf[0..n]));
+        try expectError(error.Exl3TileOrderUnsupported, parseConfig(io, testing.allocator, buf[0..n]));
     }
 }
 
@@ -2306,7 +2306,7 @@ test "step5 parseConfig refuses pack-order and mismatched tile orders and accept
         var buf: [std.fs.max_path_bytes]u8 = undefined;
         const n = try tmp.dir.realPath(io, &buf);
         if (c.want_err) |e| {
-            try testing.expectError(e, parseConfig(io, testing.allocator, buf[0..n]));
+            try expectError(e, parseConfig(io, testing.allocator, buf[0..n]));
         } else {
             var got = try parseConfig(io, testing.allocator, buf[0..n]);
             defer got.deinit(testing.allocator);
@@ -2563,10 +2563,10 @@ test "yarnOverrideDoc: the overlay nests under text_config only where the config
     const flat_native = try yarnOverrideDoc(testing.allocator, "{\"max_position_embeddings\":1000}", 1);
     defer testing.allocator.free(flat_native);
     try testing.expectEqualStrings("{\"max_position_embeddings\":1000,\"rope_parameters\":{\"rope_type\":\"default\"}}", flat_native);
-    try testing.expectError(error.YarnNativeWindowUnknown, yarnOverrideDoc(testing.allocator, "{\"model_type\":\"x\"}", 2));
-    try testing.expectError(error.YarnNativeWindowUnknown, yarnOverrideDoc(testing.allocator, "{\"model_type\":\"x\"}", 1));
-    try testing.expectError(error.InvalidRopeScalingFactor, yarnOverrideDoc(testing.allocator, "{\"max_position_embeddings\":1000}", 0));
-    try testing.expectError(error.YarnWindowTooLarge, yarnOverrideDoc(testing.allocator, "{\"max_position_embeddings\":4294967295}", 2));
+    try expectError(error.YarnNativeWindowUnknown, yarnOverrideDoc(testing.allocator, "{\"model_type\":\"x\"}", 2));
+    try expectError(error.YarnNativeWindowUnknown, yarnOverrideDoc(testing.allocator, "{\"model_type\":\"x\"}", 1));
+    try expectError(error.InvalidRopeScalingFactor, yarnOverrideDoc(testing.allocator, "{\"max_position_embeddings\":1000}", 0));
+    try expectError(error.YarnWindowTooLarge, yarnOverrideDoc(testing.allocator, "{\"max_position_embeddings\":4294967295}", 2));
 }
 
 test "configOverridesSetRope: only an override that names the RoPE or the window outranks the setting" {
@@ -2598,11 +2598,13 @@ test "ModelConfig.expertCacheBias: the launch flag, else the model setting, else
     try t.expectEqual(@as(f32, 0.5), c.expertCacheBias());
     if (registry.ofModelType("deepseek_v41") != null) {
         model_settings_mod.expert_cache_bias_flag = .{ .preset = .medium };
-        try t.expectEqual(@as(f32, 0.60), c.expertCacheBias());
+        try t.expectEqual(@as(f32, 0.70), c.expertCacheBias());
         const dsv_stq: ModelConfig = .{ .model_type = "deepseek_v41", .expert_layout = .exl3_k4 };
         const dsv_mxfp4: ModelConfig = .{ .model_type = "deepseek_v41", .expert_layout = .mxfp4_w123 };
-        try t.expectEqual(@as(f32, 0.60), dsv_stq.effectiveExpertCacheBias());
+        try t.expectEqual(@as(f32, 0.70), dsv_stq.effectiveExpertCacheBias());
         try t.expectEqual(@as(f32, 0), dsv_mxfp4.effectiveExpertCacheBias());
+        model_settings_mod.expert_cache_bias_flag = .{ .preset = .high };
+        try t.expectEqual(@as(f32, 1.10), c.expertCacheBias());
         model_settings_mod.expert_cache_bias_flag = .{ .preset = .max };
         try t.expectEqual(@as(f32, 1.50), c.expertCacheBias());
     }
@@ -2629,6 +2631,86 @@ test "ModelConfig.expertCacheBias: the launch flag, else the model setting, else
         try t.expectEqual(@as(f32, 0.15), s5.effectiveExpertCacheBias());
         model_settings_mod.expert_cache_bias_flag = .{ .preset = .max };
         try t.expectEqual(@as(f32, 1.00), s5.effectiveExpertCacheBias());
+    }
+    // Every active preset (`low|medium|high|max`) on auto-calibrating arches (`dsv41` STQ, `qwen4`, `mistral5`)
+    // produces a strictly negative tagged layout key (`-bias`) mathematically disjoint from every legal raw float
+    // in `[0, 2]` (including both `M` and `nextAfter(M, +inf)`); legacy `"auto"` aliases to `.medium`;
+    // non-cache-bias layouts stay 0.
+    model_settings_mod.expert_cache_bias_flag = .{ .preset = .medium };
+    if (registry.ofModelType("deepseek_v41") != null) {
+        const dsv_stq: ModelConfig = .{ .model_type = "deepseek_v41", .expert_layout = .exl3_k4 };
+        const dsv_mxfp4: ModelConfig = .{ .model_type = "deepseek_v41", .expert_layout = .mxfp4_w123 };
+        try t.expect(dsv_stq.expertCacheBiasAuto());
+        try t.expectEqual(@as(f32, -0.70), dsv_stq.expertCacheBiasLayoutKey());
+        try t.expect(dsv_stq.expertCacheBiasLayoutKey() < 0);
+        try t.expectEqual(@as(f32, 0), dsv_mxfp4.expertCacheBiasLayoutKey());
+        // Distinct negative keys across low/medium/high/max, disjoint from raw `M` AND `nextAfter(M, +inf)`.
+        var keys: [4]f32 = undefined;
+        for ([_]model_settings_mod.CacheBiasPreset{ .low, .medium, .high, .max }, 0..) |p, idx| {
+            model_settings_mod.expert_cache_bias_flag = .{ .preset = p };
+            keys[idx] = dsv_stq.expertCacheBiasLayoutKey();
+            const scalar = dsv_stq.effectiveExpertCacheBias();
+            try t.expect(keys[idx] < 0);
+            try t.expect(keys[idx] != scalar);
+            try t.expect(keys[idx] != std.math.nextAfter(f32, scalar, std.math.inf(f32)));
+        }
+        for (0..4) |i| for (i + 1..4) |j| try t.expect(keys[i] != keys[j]);
+        model_settings_mod.expert_cache_bias_flag = .{ .raw = 0.70 };
+        try t.expect(!dsv_stq.expertCacheBiasAuto());
+        try t.expectEqual(@as(f32, 0.70), dsv_stq.expertCacheBiasLayoutKey());
+        model_settings_mod.expert_cache_bias_flag = .{ .raw = std.math.nextAfter(f32, 0.70, std.math.inf(f32)) };
+        try t.expect(!dsv_stq.expertCacheBiasAuto());
+        try t.expect(dsv_stq.expertCacheBiasLayoutKey() > 0);
+        try t.expect(dsv_stq.expertCacheBiasLayoutKey() != keys[1]);
+        model_settings_mod.expert_cache_bias_flag = try model_settings_mod.ExpertCacheBias.parse("auto");
+        try t.expectEqual(model_settings_mod.ExpertCacheBias{ .preset = .medium }, model_settings_mod.expert_cache_bias_flag.?);
+        try t.expectEqual(keys[1], dsv_stq.expertCacheBiasLayoutKey());
+    }
+    model_settings_mod.expert_cache_bias_flag = .{ .preset = .medium };
+    if (registry.ofModelType("qwen4_exp") != null) {
+        const qw: ModelConfig = .{ .model_type = "qwen4_exp", .expert_layout = .bf16_fused };
+        try t.expect(qw.expertCacheBiasAuto());
+        try t.expectEqual(@as(f32, -0.50), qw.expertCacheBiasLayoutKey());
+    }
+    if (registry.ofModelType("mistral5") != null) {
+        const m5: ModelConfig = .{ .model_type = "mistral5", .expert_layout = .mxfp4_w12 };
+        try t.expect(m5.expertCacheBiasAuto());
+        try t.expectEqual(@as(f32, -0.15), m5.expertCacheBiasLayoutKey());
+        // Verify Mistral 5 `prefix_traits.disk_layout_key` isolates exact, raw, and all 4 brackets via arch dispatch.
+        const prefix_arch = @import("arch/prefix.zig");
+        const trunk_mod = @import("trunk.zig");
+        const saved_pick = @import("expert_plan.zig").pick_tolerance;
+        defer @import("expert_plan.zig").pick_tolerance = saved_pick;
+        @import("expert_plan.zig").pick_tolerance = 0;
+        var m5_cfg = m5;
+        var m5_xfm: trunk_mod.Trunk = undefined;
+        m5_xfm.arch = registry.ofModelType("mistral5").?;
+        m5_xfm.config = m5_cfg;
+        model_settings_mod.expert_cache_bias_flag = .off;
+        try t.expect((try prefix_arch.diskLayoutKey(t.allocator, &m5_cfg, "/tmp/m5", &m5_xfm)) == null);
+        model_settings_mod.expert_cache_bias_flag = .{ .raw = 0.15 };
+        const raw_k = (try prefix_arch.diskLayoutKey(t.allocator, &m5_cfg, "/tmp/m5", &m5_xfm)) orelse return error.TestUnexpectedResult;
+        defer t.allocator.free(raw_k);
+        // v2 namespace isolates upgraded Mistral 5 loads from legacy v1 entries that mixed exact and biased runs.
+        try t.expect(std.mem.startsWith(u8, raw_k, "mistral5-gdp-dsa-v2-"));
+        try t.expect(std.mem.indexOf(u8, raw_k, "v1") == null);
+        var auto_keys: [4][]u8 = undefined;
+        var built: usize = 0;
+        defer for (auto_keys[0..built]) |ak| t.allocator.free(ak);
+        for ([_]model_settings_mod.CacheBiasPreset{ .low, .medium, .high, .max }, 0..) |p, idx| {
+            model_settings_mod.expert_cache_bias_flag = .{ .preset = p };
+            auto_keys[idx] = (try prefix_arch.diskLayoutKey(t.allocator, &m5_cfg, "/tmp/m5", &m5_xfm)) orelse return error.TestUnexpectedResult;
+            built += 1;
+            try t.expect(!std.mem.eql(u8, raw_k, auto_keys[idx]));
+        }
+        for (0..4) |i| for (i + 1..4) |j| try t.expect(!std.mem.eql(u8, auto_keys[i], auto_keys[j]));
+        // pick_tolerance > 0 suppresses Mistral 5 cache bias key.
+        @import("expert_plan.zig").pick_tolerance = 0.25;
+        try t.expect((try prefix_arch.diskLayoutKey(t.allocator, &m5_cfg, "/tmp/m5", &m5_xfm)) == null);
+    }
+    if (registry.ofModelType("hy_v4_flash") != null) {
+        const hy_bf16: ModelConfig = .{ .model_type = "hy_v4_flash", .expert_layout = .bf16_fused };
+        try t.expectEqual(@as(f32, 0), hy_bf16.expertCacheBiasLayoutKey());
     }
 }
 
@@ -2996,10 +3078,10 @@ test "R4M-06: parseVisionProcessorDefaultsFromJson and parseGenerationDefaultsFr
     try bad_gbuf.appendSlice(a, "{\"pad\":\"");
     try bad_gbuf.appendNTimes(a, 'z', 18 * 1024);
     try bad_gbuf.appendSlice(a, "\",\"eos_token_id\":-1}");
-    try testing.expectError(error.InvalidGenerationConfig, parseGenerationDefaultsFromJson(bad_gbuf.items));
+    try expectError(error.InvalidGenerationConfig, parseGenerationDefaultsFromJson(bad_gbuf.items));
 
     // Negative eos_token_id past the 8-element cap in an array must also fail.
-    try testing.expectError(
+    try expectError(
         error.InvalidGenerationConfig,
         parseGenerationDefaultsFromJson("{\"eos_token_id\":[1,2,3,4,5,6,7,8,-1]}"),
     );
@@ -3009,16 +3091,16 @@ test "R4M-07: model_parse rejects invalid sliding_window_pattern / partial_rotar
     const a = testing.allocator;
 
     // 1. Parse-time rejections.
-    try testing.expectError(error.InvalidConfigField, parseConfigFromJson(a,
+    try expectError(error.InvalidConfigField, parseConfigFromJson(a,
         \\{"model_type":"gemma3","sliding_window":1024,"sliding_window_pattern":0,"num_hidden_layers":4,"hidden_size":256,"num_attention_heads":4,"num_key_value_heads":2,"head_dim":64}
     ));
-    try testing.expectError(error.InvalidConfigField, parseConfigFromJson(a,
+    try expectError(error.InvalidConfigField, parseConfigFromJson(a,
         \\{"model_type":"qwen3_5","head_dim":256,"rope_parameters":{"partial_rotary_factor":-0.25}}
     ));
-    try testing.expectError(error.InvalidConfigField, parseConfigFromJson(a,
+    try expectError(error.InvalidConfigField, parseConfigFromJson(a,
         \\{"model_type":"qwen3_5","head_dim":256,"rope_parameters":{"partial_rotary_factor":0.0}}
     ));
-    try testing.expectError(error.InvalidConfigField, parseConfigFromJson(a,
+    try expectError(error.InvalidConfigField, parseConfigFromJson(a,
         \\{"model_type":"qwen3_5","head_dim":256,"rope_parameters":{"partial_rotary_factor":1e39}}
     ));
 

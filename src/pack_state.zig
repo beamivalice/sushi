@@ -5,6 +5,7 @@
 const std = @import("std");
 const hf_pull = @import("hf_pull.zig");
 const ngram_header = @import("ngram_header.zig");
+const expectError = @import("test_expect.zig").expectError;
 
 /// Present for the whole of a pull and removed only after the record is written: a refused request leaves no
 /// `.partial`, so the files alone cannot tell an interrupted pull from a finished one.
@@ -75,6 +76,15 @@ pub fn of(io: std.Io, dir_path: []const u8) State {
         return State.refuse(.not_a_pack, "{s} is not a readable folder", .{dir_path});
     defer dir.close(io);
     return ofDir(io, dir, std.fs.path.basename(std.mem.trimEnd(u8, dir_path, "/")));
+}
+
+/// Lightweight check for whether `dir_path` currently exists and carries the pull-incomplete marker.
+pub fn isPulling(io: std.Io, dir_path: []const u8) bool {
+    if (dir_path.len == 0) return false;
+    var dir = std.Io.Dir.cwd().openDir(io, dir_path, .{}) catch return false;
+    defer dir.close(io);
+    _ = dir.statFile(io, pull_marker, .{}) catch return false;
+    return true;
 }
 
 /// The repo a folder says it holds, whatever its state: the marker's text while a pull runs or has stopped (the pull
@@ -379,7 +389,7 @@ test "pack state: a record parses with and without seals, and a half-sealed row 
     try testing.expect(v1.files[0].seal == null);
     const v2 = try hf_pull.parseManifest(arena.allocator(), "{\"version\":2,\"files\":[{\"path\":\"m.safetensors\",\"size\":5,\"sha256\":\"aa\",\"inode\":7,\"mtime_ns\":9}]}");
     try testing.expectEqual(@as(u64, 7), v2.files[0].seal.?.inode);
-    try testing.expectError(error.InvalidManifest, hf_pull.parseManifest(arena.allocator(), "{\"version\":2,\"files\":[{\"path\":\"m\",\"inode\":7}]}"));
+    try expectError(error.InvalidManifest, hf_pull.parseManifest(arena.allocator(), "{\"version\":2,\"files\":[{\"path\":\"m\",\"inode\":7}]}"));
 }
 
 test "pack state: a record that does not parse, or is from a newer sushi, reads changed and never the content rule" {

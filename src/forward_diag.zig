@@ -3,6 +3,7 @@ const std = @import("std");
 const mlx = @import("mlx.zig");
 const model_mod = @import("model.zig");
 const io_util_mod = @import("io_util.zig");
+const expectError = @import("test_expect.zig").expectError;
 const ModelConfig = model_mod.ModelConfig;
 const diagEnvOn = io_util_mod.diagEnvOn;
 const testing = std.testing;
@@ -255,7 +256,7 @@ test "moe dump waits for a real forward before writing tensors" {
     const a = mlx.mlx_array_new_data(&values, &.{ 1, 2, 2 }, 3, .float32);
     defer _ = mlx.mlx_array_free(a);
     moeDumpTensor(s, "x", 1, a);
-    try t.expectError(error.FileNotFound, tmp.dir.openFile(t.io, "L01_x_1_2_2.f32", .{}));
+    try expectError(error.FileNotFound, tmp.dir.openFile(t.io, "L01_x_1_2_2.f32", .{}));
 
     const config = ModelConfig{ .model_type = "mimo_v2", .num_hidden_layers = 3, .first_k_dense_replace = 1 };
     const forward = struct {
@@ -271,7 +272,7 @@ test "moe dump waits for a real forward before writing tensors" {
     moe_dump_warmup_depth += 1;
     forward(config, s, a);
     moe_dump_warmup_depth -= 1;
-    try t.expectError(error.FileNotFound, tmp.dir.openFile(t.io, "L01_x_1_2_2.f32", .{}));
+    try expectError(error.FileNotFound, tmp.dir.openFile(t.io, "L01_x_1_2_2.f32", .{}));
     try t.expect(!moe_dump_done);
     forward(config, s, a);
     for ([_][]const u8{ "L01_x_1_2_2.f32", "L02_x_1_2_2.f32" }) |name| {
@@ -398,7 +399,7 @@ test "constTableAs and standinOnes never capture arena stores under planActive" 
     try core.beginNarrow();
     errdefer core.abortNarrow();
     // Cache miss in constTableAs refuses with CacheFillDry instead of capturing an arena store in cache.arr.
-    try testing.expectError(error.CacheFillDry, constTableAs(table, .bfloat16, &cache, s));
+    try expectError(error.CacheFillDry, constTableAs(table, .bfloat16, &cache, s));
     try testing.expect(cache.arr.ctx == null);
     // standinOnes returns a transient owned tensor on miss without populating global `standin_ones`.
     {

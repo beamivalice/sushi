@@ -10,6 +10,7 @@ const arch_config = @import("../arch/config.zig");
 const registry = @import("../arch/registry.zig");
 const traits = @import("../arch/traits.zig");
 const config_file = @import("hy4_config.zig");
+const expectError = @import("../test_expect.zig").expectError;
 const Trunk = trunk.Trunk;
 
 pub const model_types = chat.model_types;
@@ -530,7 +531,7 @@ test "hy4 arch: planRecord refuses keeps_tower without vision weights and avoids
     xfm.arch_state.hy4flash.loader_weights = &w;
 
     // Without clearing keeps_tower on MissingVisionWeights, planRecord crashes with Hy4TowerUnbilled.
-    try std.testing.expectError(error.Hy4TowerUnbilled, planRecord(&xfm, null));
+    try expectError(error.Hy4TowerUnbilled, planRecord(&xfm, null));
 
     // After degrading keeps_tower to false on both configs, the invariant matches (both false) and
     // the warm marker reflects vision=false.

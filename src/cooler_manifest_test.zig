@@ -12,6 +12,7 @@ const load_warmup = @import("model_load/warmup.zig");
 const arch_sched = @import("arch/sched.zig");
 const io = std.Io.Threaded.global_single_threaded.io();
 const contract = @import("cooler_contract_test.zig");
+const expectError = @import("test_expect.zig").expectError;
 const Load = contract.Load;
 const Served = contract.Served;
 const eachArch = contract.eachArch;
@@ -245,6 +246,7 @@ test "cooler contract: a pipeline a Cooler request compiles late is written to t
             {
                 // A kernel no warm makes: a unary op over int16, made by a cell's own ops, which a served request on
                 // the ledger never asks of its closed pool.
+                mlx.engine.allowLatePipelines("this cell compiles a late int16 unary op to verify manifest rewrite");
                 const turn = test_support.openTurn(cooler.h, &cooler.config);
                 defer turn.end();
                 defer arch_sched.endRequest(&cooler.config);
@@ -262,7 +264,8 @@ test "cooler contract: a pipeline a Cooler request compiles late is written to t
                 .same => |l| l.recipes,
                 else => return error.NoManifestWritten,
             };
-            for (recipes) |r| if (std.mem.indexOf(u8, r.function, "Abs") != null and std.mem.indexOf(u8, r.function, "int16") != null) return;
+            for (recipes) |r| if ((std.mem.indexOf(u8, r.function, "un_same") != null and std.mem.indexOf(u8, r.function, "i16") != null) or
+                (std.mem.indexOf(u8, r.function, "Abs") != null and std.mem.indexOf(u8, r.function, "int16") != null)) return;
             return error.LatePipelineNotWritten;
         }
     }.run);
@@ -346,7 +349,7 @@ test "cooler contract: a load that fails after its manifest settled leaves the n
                 state.ssm_checkpoint_stride = stride_was + 1;
                 cooler_warm.bill_for_test = 0;
                 defer cooler_warm.bill_for_test = null;
-                try testing.expectError(error.WarmOverBill, warmRuns(C, dir, 2048));
+                try expectError(error.WarmOverBill, warmRuns(C, dir, 2048));
             }
             var msg: [512]u8 = undefined;
             _ = mlx.takeError(&msg);
@@ -517,7 +520,7 @@ test "cooler contract: a served-warm marker one pack's warm recorded is not writ
     } else {
         cooler_warm.bill_for_test = 1 << 20;
         defer cooler_warm.bill_for_test = null;
-        try testing.expectError(error.WarmOverBill, warmRunsOpts(C, two.packs.b, two_packs_opts, null));
+        try expectError(error.WarmOverBill, warmRunsOpts(C, two.packs.b, two_packs_opts, null));
         var msg: [512]u8 = undefined;
         _ = mlx.takeError(&msg);
     }
@@ -549,7 +552,7 @@ test "cooler contract: two packs whose served warms have one shape and one bill 
     } else {
         cooler_warm.bill_for_test = 1 << 20;
         defer cooler_warm.bill_for_test = null;
-        try testing.expectError(error.WarmOverBill, warmRunsOpts(C, two.packs.b, two_packs_opts, null));
+        try expectError(error.WarmOverBill, warmRunsOpts(C, two.packs.b, two_packs_opts, null));
         var msg: [512]u8 = undefined;
         _ = mlx.takeError(&msg);
     }

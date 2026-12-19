@@ -8,7 +8,7 @@ release tarball and checks it against the tarball's `.sha256`.
 
 `zig build engine-dylib -Doptimize=ReleaseFast -Denable-mlx=false -Darchs=qwen4,dsv41,hy4flash` builds
 `zig-out/lib/libsushi_engine.dylib` (an MLX build is refused by name). The release ships it in the CLI tarball's `lib/`,
-beside `sushi.metallib` and the webp libraries it reads, under the tarball's licenses, signature and notarization
+beside `sushi.metallib`, under the tarball's licenses, signature and notarization
 (`tests/test_release_workflow_gates.sh`). It links no MLX and exports one symbol, `mlx_serve_engine_v1`: mlx-serve's
 engine table, version 1 (its `src/abi/engine.zig`), whose layouts `src/engine_abi.zig` vendors and pins by test. It
 finds `sushi.metallib` beside its own image (`metallib_path.imagePath`), not beside the host's executable.

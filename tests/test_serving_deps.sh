@@ -9,7 +9,7 @@
 #
 # Checks:
 #   1. zig-out/bin/sushi exists (build it first)
-#   2. otool -L lists no non-system dylib beyond the staged MLX and libwebp
+#   2. otool -L lists no non-system dylib beyond the staged MLX (zero libwebp/libsharpyuv/Homebrew)
 #   3. the staged MLX is still linked (the contract is "no stray deps", not "no deps")
 #   4. an unknown flag is REJECTED BY NAME, never silently eaten — a script that
 #      passes one must fail loudly, not serve under different settings (the
@@ -42,11 +42,17 @@ echo "== linked libraries =="
 LINKED=$(otool -L "$BIN" | tail -n +2)
 echo "$LINKED" | sed 's/^/    /'
 
-STRAY=$(echo "$LINKED" | awk '{print $1}' | grep -v -E '^(/System/|/usr/lib/)' | grep -v -E '/libmlxc\.dylib$|/libwebp[.0-9]*\.dylib$')
+STRAY=$(echo "$LINKED" | awk '{print $1}' | grep -v -E '^(/System/|/usr/lib/)' | grep -v -E '/libmlxc\.dylib$')
 if [ -n "$STRAY" ]; then
   fail "unexpected non-system dylib(s): $(echo "$STRAY" | tr '\n' ' ')"
 else
-  ok "no non-system dylib beyond libmlxc and libwebp"
+  ok "no non-system dylib beyond libmlxc"
+fi
+
+if echo "$LINKED" | grep -qiE 'libwebp|libsharpyuv|/opt/homebrew/'; then
+  fail "libwebp, libsharpyuv, or /opt/homebrew/ path is linked"
+else
+  ok "zero libwebp, libsharpyuv, or /opt/homebrew/ linkage"
 fi
 
 if echo "$LINKED" | grep -q "IOReport"; then

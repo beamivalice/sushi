@@ -821,6 +821,7 @@ pub fn handleModels(allocator: std.mem.Allocator, stream: *Conn) !void {
         try http_conn.sendErrorResponse(allocator, stream, "503 Service Unavailable", "internal_error", http.not_ready_message, 503);
         return;
     };
+    _ = registry.pruneVanishedOnDisk(false);
 
     var snap_arena = std.heap.ArenaAllocator.init(allocator);
     defer snap_arena.deinit();
@@ -886,6 +887,7 @@ pub fn handleModelGet(allocator: std.mem.Allocator, stream: *Conn, raw_id: []con
         try http_conn.sendErrorResponse(allocator, stream, "503 Service Unavailable", "internal_error", http.not_ready_message, 503);
         return;
     };
+    _ = registry.pruneVanishedOnDisk(false);
     var id_buf: [3 * flag_value.MAX_ALIAS_BYTES]u8 = undefined;
     const id = if (raw_id.len <= id_buf.len) blk: {
         @memcpy(id_buf[0..raw_id.len], raw_id);

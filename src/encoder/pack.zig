@@ -4,6 +4,7 @@ const st = @import("safetensors.zig");
 const shard_mod = @import("shard.zig");
 const io_util = @import("mlx_host").io_util;
 const exl3 = @import("sushi_exl3");
+const expectError = @import("test_expect.zig").expectError;
 
 pub const Error = error{ UnknownSourceTensor, TrunkShapeUnsupported } || std.mem.Allocator.Error;
 
@@ -915,7 +916,7 @@ test "pack: the Qwen trunk is renamed, affine-quantized by rule, and the experts
 
     try t.expectEqual(@as(usize, 0), trunk.overrides.items.len);
     var nb: [32]u8 = undefined;
-    try t.expectError(error.UnknownSourceTensor, qwenServedName(&nb, "unknown.tensor"));
+    try expectError(error.UnknownSourceTensor, qwenServedName(&nb, "unknown.tensor"));
 }
 
 test "pack: the Qwen trunk stores norm weights as one plus the source, conv kernels as [C,K,1] and the patch embedding channels-last" {
@@ -1098,7 +1099,7 @@ test "pack: config gains the quantization block, the n-gram table and the expert
     defer out_dir.cleanup();
     try t.expectEqual(@as(usize, 2), try copySidecars(t.allocator, io, src_dir.dir, out_dir.dir));
     try out_dir.dir.access(io, "tokenizer.json", .{});
-    try t.expectError(error.FileNotFound, out_dir.dir.access(io, "config.json", .{}));
+    try expectError(error.FileNotFound, out_dir.dir.access(io, "config.json", .{}));
 }
 
 test "pack: a table codebook's stamp names its table and digest, and the engine's config parser takes it" {
@@ -1215,7 +1216,7 @@ test "pack: a file read in chunks gives the bytes of one read, and a short file 
     try readAllChunked(file, io, &got, 10, 7);
     try t.expectEqualSlices(u8, data[10..], &got);
     var long: [995]u8 = undefined;
-    try t.expectError(error.FileTooShort, readAllChunked(file, io, &long, 10, 7));
+    try expectError(error.FileTooShort, readAllChunked(file, io, &long, 10, 7));
 }
 
 test "pack: a config states an unquantized n-gram table as 16 bits, group 0" {
@@ -1239,19 +1240,19 @@ test "pack: openOutputDir refuses --resume on missing or empty dir without creat
 
     const missing = try std.fmt.allocPrint(t.allocator, "{s}/missing", .{root});
     defer t.allocator.free(missing);
-    try t.expectError(error.ResumeNothingToResume, openOutputDir(io, missing, true));
-    try t.expectError(error.FileNotFound, tmp.dir.access(io, "missing", .{}));
+    try expectError(error.ResumeNothingToResume, openOutputDir(io, missing, true));
+    try expectError(error.FileNotFound, tmp.dir.access(io, "missing", .{}));
 
     try tmp.dir.createDirPath(io, "empty");
     const empty_p = try std.fmt.allocPrint(t.allocator, "{s}/empty", .{root});
     defer t.allocator.free(empty_p);
-    try t.expectError(error.ResumeNothingToResume, openOutputDir(io, empty_p, true));
+    try expectError(error.ResumeNothingToResume, openOutputDir(io, empty_p, true));
 
     // Fresh open succeeds on empty dir; non-empty dir refuses with OutputNotEmpty.
     var fresh = try openOutputDir(io, empty_p, false);
     defer fresh.close(io);
     try fresh.writeFile(io, .{ .sub_path = ".layer-0.safetensors.tmp", .data = "tmp" });
-    try t.expectError(error.OutputNotEmpty, openOutputDir(io, empty_p, false));
+    try expectError(error.OutputNotEmpty, openOutputDir(io, empty_p, false));
 
     // Hidden temp shard does not count as a published shard.
     var resumed = try openOutputDir(io, empty_p, true);
@@ -1262,7 +1263,7 @@ test "pack: openOutputDir refuses --resume on missing or empty dir without creat
 
     // Completed pack with config.json returns ResumePackComplete.
     try resumed.writeFile(io, .{ .sub_path = "config.json", .data = "{}" });
-    try t.expectError(error.ResumePackComplete, openOutputDir(io, empty_p, true));
+    try expectError(error.ResumePackComplete, openOutputDir(io, empty_p, true));
 }
 
 test "pack: copySidecars promotes tokenizer-compat/tokenizer.json when root tokenizer.json is absent" {
@@ -1302,11 +1303,11 @@ test "pack: cloneOrCopyShard stages through temp file so failures preserve exist
 
     try out.dir.writeFile(io, .{ .sub_path = "ngram-00000.safetensors", .data = "OLD_CONTENT" });
     // Missing source must fail without deleting the existing destination or leaving a temp file.
-    try t.expectError(error.FileNotFound, cloneOrCopyShard(io, src.dir, "missing.safetensors", out.dir, "ngram-00000.safetensors"));
+    try expectError(error.FileNotFound, cloneOrCopyShard(io, src.dir, "missing.safetensors", out.dir, "ngram-00000.safetensors"));
     const preserved = try out.dir.readFileAlloc(io, "ngram-00000.safetensors", t.allocator, .limited(1024));
     defer t.allocator.free(preserved);
     try t.expectEqualStrings("OLD_CONTENT", preserved);
-    try t.expectError(error.FileNotFound, out.dir.access(io, ".ngram-00000.safetensors.tmp", .{}));
+    try expectError(error.FileNotFound, out.dir.access(io, ".ngram-00000.safetensors.tmp", .{}));
 
     // Present source atomically replaces destination and leaves no temp file.
     try src.dir.writeFile(io, .{ .sub_path = "src.safetensors", .data = "NEW_CONTENT" });
@@ -1314,19 +1315,19 @@ test "pack: cloneOrCopyShard stages through temp file so failures preserve exist
     const replaced = try out.dir.readFileAlloc(io, "ngram-00000.safetensors", t.allocator, .limited(1024));
     defer t.allocator.free(replaced);
     try t.expectEqualStrings("NEW_CONTENT", replaced);
-    try t.expectError(error.FileNotFound, out.dir.access(io, ".ngram-00000.safetensors.tmp", .{}));
+    try expectError(error.FileNotFound, out.dir.access(io, ".ngram-00000.safetensors.tmp", .{}));
 
     // A failed publish (a directory blocks the rename) removes the staged temp file.
     try out.dir.createDirPath(io, "blocked.safetensors");
-    try t.expectError(error.IsDir, cloneOrCopyShard(io, src.dir, "src.safetensors", out.dir, "blocked.safetensors"));
-    try t.expectError(error.FileNotFound, out.dir.access(io, ".blocked.safetensors.tmp", .{}));
+    try expectError(error.IsDir, cloneOrCopyShard(io, src.dir, "src.safetensors", out.dir, "blocked.safetensors"));
+    try expectError(error.FileNotFound, out.dir.access(io, ".blocked.safetensors.tmp", .{}));
 }
 
 test "pack: an n-gram key shorter than the prefix is refused, not sliced backwards" {
     const t = std.testing;
     try t.expect((try ngramShardIndex("model.language_model.embed_tokens.weight")) == null);
     try t.expect((try ngramShardIndex("ple.ple_embedding.ngram_embedding.shard_0.weight")) == null);
-    try t.expectError(error.UnknownSourceTensor, ngramShardIndex(".ple.ple_embedding.ngram_embedding.shard_0.weight"));
+    try expectError(error.UnknownSourceTensor, ngramShardIndex(".ple.ple_embedding.ngram_embedding.shard_0.weight"));
     const parsed = (try ngramShardIndex("model.language_model.layers.7.ple.ple_embedding.ngram_embedding.shard_3.weight")).?;
     try t.expectEqual(@as(usize, 7), parsed.layer);
     try t.expectEqual(@as(usize, 3), parsed.shard);
@@ -1356,8 +1357,8 @@ test "pack: an n-gram table write that fails removes its temp file" {
     defer std.posix.sigaction(std.posix.SIG.XFSZ, &saved_act, null);
     try std.posix.setrlimit(.FSIZE, .{ .cur = 4, .max = saved.max });
 
-    try t.expectError(error.FileTooBig, writeNgramTable(t.allocator, io, out_dir.dir, &src, .{}));
-    try t.expectError(error.FileNotFound, out_dir.dir.access(io, ".ngram_table.bin.tmp", .{}));
+    try expectError(error.FileTooBig, writeNgramTable(t.allocator, io, out_dir.dir, &src, .{}));
+    try expectError(error.FileNotFound, out_dir.dir.access(io, ".ngram_table.bin.tmp", .{}));
 }
 
 test "pack: a shard write that fails removes its temp file" {
@@ -1378,8 +1379,8 @@ test "pack: a shard write that fails removes its temp file" {
     defer std.posix.sigaction(std.posix.SIG.XFSZ, &saved_act, null);
     try std.posix.setrlimit(.FSIZE, .{ .cur = 4, .max = saved.max });
 
-    try t.expectError(error.FileTooBig, b.flush(io, tmp.dir, "model.safetensors", &.{}));
-    try t.expectError(error.FileNotFound, tmp.dir.access(io, ".model.safetensors.tmp", .{}));
+    try expectError(error.FileTooBig, b.flush(io, tmp.dir, "model.safetensors", &.{}));
+    try expectError(error.FileNotFound, tmp.dir.access(io, ".model.safetensors.tmp", .{}));
 }
 
 test "pack: the eight-lane bf16 narrowing equals bf16FromF32 for every input" {

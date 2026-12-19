@@ -13,6 +13,7 @@ const quant = @import("../expert_quant.zig");
 const sushi_exl3 = @import("sushi_exl3");
 const cache_mod = @import("cache.zig");
 const slabs_mod = @import("slabs.zig");
+const expectError = @import("../test_expect.zig").expectError;
 
 const GroupCache = cache_mod.GroupCache;
 const CacheSnapshot = cache_mod.CacheSnapshot;
@@ -532,7 +533,7 @@ test "expert stream: a staged route's range whose record cannot be kept is not l
     var st: Staged = .{ .layer = 0, .gl = undefined, .groups = 1, .sets = 1 };
     defer for (&st.marks) |*list| list.deinit(t.allocator);
     var failing = std.testing.FailingAllocator.init(t.allocator, .{ .fail_index = 0 });
-    try t.expectError(error.OutOfMemory, st.mark(failing.allocator(), 1, .{ 1 << 20, 2 << 20 }));
+    try expectError(error.OutOfMemory, st.mark(failing.allocator(), 1, .{ 1 << 20, 2 << 20 }));
     // Nothing unmarks a range the route does not hold: left marked, every pass that binds it is refused for good.
     try t.expectEqual(live, fill_marks.live.load(.acquire));
     try t.expect(!fill_marks.snapshot().meets(1 << 20, 1));
@@ -563,7 +564,7 @@ test "FillTxn: partial beginSlabs failure, pre-barrier restore vs post-barrier i
     {
         var txn = FillTxn.init(t.allocator, null);
         defer txn.deinit();
-        try t.expectError(error.SlabLeased, txn.beginSlabs(&slabs, .all));
+        try expectError(error.SlabLeased, txn.beginSlabs(&slabs, .all));
         try t.expectEqual(io_mod.SlabState.reclaimable, slabs[0].slab.?.stateOf());
         try t.expectEqual(io_mod.SlabState.reclaimable, slabs[1].slab.?.stateOf());
         try t.expectEqual(io_mod.SlabState.leased, slabs[2].slab.?.stateOf());
@@ -639,7 +640,7 @@ test "FillTxn: partial beginSlabs failure, pre-barrier restore vs post-barrier i
     {
         var txn = FillTxn.init(failing.allocator(), null);
         defer txn.deinit();
-        try t.expectError(error.OutOfMemory, txn.markRange(.{ 4 << 20, 5 << 20 }));
+        try expectError(error.OutOfMemory, txn.markRange(.{ 4 << 20, 5 << 20 }));
         try t.expectEqual(base_marks, fill_marks.live.load(.acquire));
     }
     {
@@ -701,7 +702,7 @@ test "FillTxn: partial beginSlabs failure, pre-barrier restore vs post-barrier i
             const set_idx = try txn.beginSlabs(&oom_slabs, .all);
             lease_fail.fail_index = lease_fail.alloc_index + 2;
             defer lease_fail.fail_index = std.math.maxInt(usize);
-            try t.expectError(error.OutOfMemory, txn.publishAndLease(set_idx));
+            try expectError(error.OutOfMemory, txn.publishAndLease(set_idx));
             try t.expectEqual(io_mod.SlabState.leased, oom_slabs[0].slab.?.stateOf());
             try t.expectEqual(io_mod.SlabState.leased, oom_slabs[1].slab.?.stateOf());
             try t.expectEqual(io_mod.SlabState.ready, oom_slabs[2].slab.?.stateOf());

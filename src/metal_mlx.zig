@@ -7,6 +7,7 @@
 const std = @import("std");
 const metal = @import("metal.zig");
 const mlx = @import("mlx.zig");
+const expectError = @import("test_expect.zig").expectError;
 
 pub const Error = metal.Error || error{ MlxError, NotEvaluated, NotRowContiguous };
 
@@ -155,5 +156,5 @@ test "an unevaluated array is refused by name, and a strided view is covered fro
     var lazy = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(lazy);
     try mlx.check(mlx.mlx_multiply(&lazy, ramp, ramp, s));
-    try t.expectError(error.NotEvaluated, bufferOf(lazy));
+    try expectError(error.NotEvaluated, bufferOf(lazy));
 }

@@ -11,6 +11,7 @@ const sc_mod = @import("dsv41_scope.zig");
 const qat_mod = @import("dsv41_qat.zig");
 const dsv41_offload = @import("dsv41_offload.zig");
 const exl3 = @import("sushi_exl3");
+const expectError = @import("../test_expect.zig").expectError;
 
 pub const A = sc_mod.A;
 pub const S = sc_mod.S;
@@ -1774,9 +1775,9 @@ pub const PassFixed = struct {
             self.unres_pred_cap = ci(spec_cap * c.experts);
             self.unres_kept_down_cap = ci(spec_cap * c.top_k * c.dim);
             self.unres_kept_shared_cap = ci(spec_cap * c.dim);
-            const nax_rows = @min(spec_cap, @as(usize, @intCast(exl3.project_rows.ROWS_NAX_BF16_MAX)));
+            const linear_rows = @min(spec_cap, @as(usize, @intCast(@max(exl3.project_rows.ROWS_NAX_BF16_MAX, exl3.project_rows.ROWS_SMAT_MAX))));
             const shared_nsplit: usize = @intCast(exl3.rate_groups.sharedDownNsplit(ci(c.moe_inter)));
-            self.unres_kept_shared_f32_cap = ci(nax_rows * shared_nsplit * c.dim);
+            self.unres_kept_shared_f32_cap = ci(linear_rows * shared_nsplit * c.dim);
             for (&self.unres) |*u| {
                 try fixed_ring.ensureCap(&u.h, self.unres_h_cap, act, s);
                 try fixed_ring.ensureCap(&u.idx, self.unres_idx_cap, .int32, s);
@@ -1789,7 +1790,7 @@ pub const PassFixed = struct {
                 if (c.expert_dec != null) {
                     try fixed_ring.ensureCap(&u.kept_down, self.unres_kept_down_cap, .float16, s);
                     try fixed_ring.ensureCap(&u.kept_shared, self.unres_kept_shared_cap, .float16, s);
-                    if (exl3.kernels.gemmNaxOn()) {
+                    if (exl3.kernels.gemmNaxOn() or spec_cap > @as(usize, @intCast(exl3.project_rows.PROJECT_ROWS_MAX))) {
                         try fixed_ring.ensureCap(&u.kept_shared_f32, self.unres_kept_shared_f32_cap, .float32, s);
                     }
                 }
@@ -1916,8 +1917,8 @@ test "dsv41 store: rowBytes handles 0-row arrays and Ring.read handles windows w
     const got = (mlx.mlx_array_data_float32(cont) orelse return error.HostRead)[0 .. cap * 2];
     try testing.expectEqualSlices(f32, &data, got);
 
-    try testing.expectError(error.Dsv41RingBounds, ring.read(&sc, 20, 10));
-    try testing.expectError(error.Dsv41RingBounds, ring.read(&sc, 0, cap + 1));
+    try expectError(error.Dsv41RingBounds, ring.read(&sc, 20, 10));
+    try expectError(error.Dsv41RingBounds, ring.read(&sc, 0, cap + 1));
 }
 
 test "dsv41 store: restoreDest rejects null-ctx sbuf, negative shapes, and overflowing rows, and restoreEnd is atomic on mismatch" {
@@ -1952,10 +1953,10 @@ test "dsv41 store: restoreDest rejects null-ctx sbuf, negative shapes, and overf
     try reserveState(&st, &c, .float32, false, true, 8, s);
 
     // Layer 0 comp has pack == null so sbuf.array.ctx == null; restoreDest must return mismatch, not crash.
-    try testing.expectError(error.Dsv41CheckpointMismatch, restoreDest(&st, &c, 2, 1, 0, .uint8, &.{ 1, 4 }));
+    try expectError(error.Dsv41CheckpointMismatch, restoreDest(&st, &c, 2, 1, 0, .uint8, &.{ 1, 4 }));
     // Negative shape dims and overflowing row + n must return mismatch, not panic.
-    try testing.expectError(error.Dsv41CheckpointMismatch, restoreDest(&st, &c, 0, 0, 0, .float32, &.{ -1, 4 }));
-    try testing.expectError(error.Dsv41CheckpointMismatch, restoreDest(&st, &c, 2, 0, std.math.maxInt(usize) - 1, .float32, &.{ 2, 4 }));
+    try expectError(error.Dsv41CheckpointMismatch, restoreDest(&st, &c, 0, 0, 0, .float32, &.{ -1, 4 }));
+    try expectError(error.Dsv41CheckpointMismatch, restoreDest(&st, &c, 2, 0, std.math.maxInt(usize) - 1, .float32, &.{ 2, 4 }));
 
     // Layer 0 counts valid for pos=5 (open_want=1, want_rows=1), layer 1 mismatched -> must leave layer 0 untouched!
     const ids = [_]u32{ 1, 2, 3, 4, 5 };
@@ -1968,7 +1969,7 @@ test "dsv41 store: restoreDest rejects null-ctx sbuf, negative shapes, and overf
             return t;
         }
     }.f;
-    try testing.expectError(error.Dsv41CheckpointMismatch, restoreEnd(&st, &c, true, {}, idFn, 5, &ids, &bad_counts, s));
+    try expectError(error.Dsv41CheckpointMismatch, restoreEnd(&st, &c, true, {}, idFn, 5, &ids, &bad_counts, s));
     try testing.expectEqual(@as(usize, 0), st.n);
     try testing.expectEqual(@as(usize, 0), st.layers[0].comp.?.used);
     try testing.expect(st.layers[0].pend_kv.ctx == null);
@@ -1991,8 +1992,8 @@ test "dsv41 store: writeFixed and storeFixed reject overflowing shapes and handl
     var big = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(big);
     try mlx.check(mlx.mlx_zeros(&big, &[_]c_int{ 2, 4 }, 2, .float32, s));
-    try testing.expectError(error.Dsv41FixedOverflow, writeFixed(&buf, big, &.{ 1, 4 }, s));
-    try testing.expectError(error.Dsv41FixedOverflow, storeFixed(&buf, big, 4, s));
+    try expectError(error.Dsv41FixedOverflow, writeFixed(&buf, big, &.{ 1, 4 }, s));
+    try expectError(error.Dsv41FixedOverflow, storeFixed(&buf, big, 4, s));
 
     // Zero-element tensor must not crash mlx_reshape on null headRows.
     var empty = mlx.mlx_array_new();
@@ -2012,7 +2013,7 @@ test "dsv41 store: writeFixed and storeFixed reject overflowing shapes and handl
     try ensureFixedOwners(&st, &c, .float32, false, s);
     var src_slots = [_]Slot{ nil_slot, nil_slot };
     var out_slots = [_]Slot{ nil_slot, nil_slot };
-    try testing.expectError(error.Dsv41CheckpointMismatch, copyCheckpointIntoFixedSlot(&st, &c, &src_slots, s, &out_slots));
+    try expectError(error.Dsv41CheckpointMismatch, copyCheckpointIntoFixedSlot(&st, &c, &src_slots, s, &out_slots));
 }
 
 test "dsv41 store: ensureFixedOwners sizes spec_undo.win to window without DSpark and skips pending buffers on non-KV-source layers" {
@@ -2170,6 +2171,28 @@ test "dsv41 store: PassFixed.init allocates full slot_row_cap urows across all j
         try testing.expectEqual(simd_joined_slots, pf_simd.slot_cap);
         for (0..simd_joined_slots) |slot| try testing.expect(pf_simd.urows[slot] != null);
         for (simd_joined_slots..max_joined_slots) |slot| try testing.expect(pf_simd.urows[slot] == null);
+
+        // Non-NAX `shared_smat` at `9..16` rows produces `[rows * shared_nsplit, dim]` f32 partials,
+        // so `PassFixed` must allocate `kept_shared_f32` when `spec_cap > PROJECT_ROWS_MAX`.
+        var c_spec = c;
+        c_spec.moe_inter = 2304;
+        c_spec.experts = 8;
+        c_spec.top_k = 2;
+        c_spec.expert_dec = .{ .codebook = .pair1, .window = .w16 };
+        var pf_smat = try PassFixed.initWithSlots(&c_spec, .bfloat16, false, true, false, 0, 1, 64, s);
+        defer pf_smat.deinit();
+        const want_rows = @min(spec_cap, @as(usize, @intCast(@max(exl3.project_rows.ROWS_NAX_BF16_MAX, exl3.project_rows.ROWS_SMAT_MAX))));
+        const want_nsplit: usize = @intCast(exl3.rate_groups.sharedDownNsplit(ci(c_spec.moe_inter)));
+        try testing.expectEqual(ci(want_rows * want_nsplit * c_spec.dim), pf_smat.unres_kept_shared_f32_cap);
+        for (&pf_smat.unres) |*u| {
+            try testing.expect(u.kept_shared_f32 != null);
+            var src = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(src);
+            try mlx.check(mlx.mlx_zeros(&src, &[_]c_int{ ci(16 * want_nsplit), ci(c_spec.dim) }, 2, .float32, s));
+            const out = try storeFixed(&u.kept_shared_f32, src, pf_smat.unres_kept_shared_f32_cap, s);
+            defer _ = mlx.mlx_array_free(out);
+            try testing.expectEqual(16 * want_nsplit, dim(out, 0));
+        }
     }
 }
 
@@ -2327,7 +2350,7 @@ test "dsv41 store: extra_rings init, swapPassRing, Verify rollback, Points snaps
     const base_snap = 2 * (2 * c.layers);
     const dst_bytes = try restoreDest(&st, &c, base_snap, 0, 0, .float32, &.{ ci(c.window), ci(c.head_dim) });
     try testing.expectEqual(c.window * c.head_dim * @sizeOf(f32), dst_bytes.len);
-    try testing.expectError(error.Dsv41CheckpointMismatch, restoreDest(&st, &c, base_snap + 4, 0, 0, .float32, &.{ ci(c.window), ci(c.head_dim) }));
+    try expectError(error.Dsv41CheckpointMismatch, restoreDest(&st, &c, base_snap + 4, 0, 0, .float32, &.{ ci(c.window), ci(c.head_dim) }));
 
     const idFn = struct {
         fn f(_: void, t: u32) u32 {
@@ -2340,7 +2363,7 @@ test "dsv41 store: extra_rings init, swapPassRing, Verify rollback, Points snaps
     counts[4][0] = c.window;
     counts[8][0] = c.window;
     counts[10][0] = c.window - 1; // mismatched extra ring 1 count
-    try testing.expectError(error.Dsv41CheckpointMismatch, restoreEnd(&st, &c, false, {}, idFn, 3, &ids, &counts, s));
+    try expectError(error.Dsv41CheckpointMismatch, restoreEnd(&st, &c, false, {}, idFn, 3, &ids, &counts, s));
     try testing.expectEqual(@as(usize, 0), st.n);
     counts[10][0] = c.window;
     try restoreEnd(&st, &c, false, {}, idFn, 3, &ids, &counts, s);
@@ -2461,7 +2484,7 @@ test "dsv41 store: pinFixedSlot swaps matching sole owners zero-copy, viewFixed 
         defer _ = mlx.mlx_array_free(empty_v);
         try testing.expectEqualSlices(c_int, &.{ 0, 4 }, mlx.getShape(empty_v));
     }
-    try testing.expectError(error.Dsv41FixedOverflow, viewFixed(live_slot.?, &.{ 17, 4 }, s));
+    try expectError(error.Dsv41FixedOverflow, viewFixed(live_slot.?, &.{ 17, 4 }, s));
 
     // Releasing views restores sole ownership on pin_slot.
     _ = mlx.mlx_array_free(live_view);

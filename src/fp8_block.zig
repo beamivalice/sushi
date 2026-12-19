@@ -9,6 +9,7 @@ const std = @import("std");
 const mlx = @import("mlx.zig");
 const log = @import("log.zig");
 const nax_gate = @import("nax_gate.zig");
+const expectError = @import("test_expect.zig").expectError;
 
 pub const BLOCK: u32 = 128;
 
@@ -1711,11 +1712,11 @@ test "fp8 block refuses weights outside its contract by name" {
     const x = mlx.mlx_array_new_data(&xs, &[_]c_int{ 1, 128 }, 2, .float32);
     defer _ = mlx.mlx_array_free(x);
     var out: [3]mlx.mlx_array = .{ .{}, .{}, .{} };
-    try testing.expectError(error.Fp8WeightNotU8, project(s, x, sc, sc, RowSplit.dense(128), &out));
-    try testing.expectError(error.Fp8ShapeMismatch, project(s, x, w, sc, RowSplit.dense(64), &out));
-    try testing.expectError(error.Fp8ScaleGridMismatch, project(s, x, w, sc, .{ .tp = 2, .parts = .{ 32, 16, 16 } }, &out));
-    try testing.expectError(error.InvalidQkvGeometry, RowSplit.qkv(128, 96, 64, 5));
+    try expectError(error.Fp8WeightNotU8, project(s, x, sc, sc, RowSplit.dense(128), &out));
+    try expectError(error.Fp8ShapeMismatch, project(s, x, w, sc, RowSplit.dense(64), &out));
+    try expectError(error.Fp8ScaleGridMismatch, project(s, x, w, sc, .{ .tp = 2, .parts = .{ 32, 16, 16 } }, &out));
+    try expectError(error.InvalidQkvGeometry, RowSplit.qkv(128, 96, 64, 5));
     const xw = mlx.mlx_array_new_data(&xs, &[_]c_int{ 2, 64 }, 2, .float32);
     defer _ = mlx.mlx_array_free(xw);
-    try testing.expectError(error.Fp8ShapeMismatch, project(s, xw, w, sc, RowSplit.dense(128), &out));
+    try expectError(error.Fp8ShapeMismatch, project(s, xw, w, sc, RowSplit.dense(128), &out));
 }

@@ -989,7 +989,7 @@ fn planWeightsAndExperts(
         } else null;
         const pack_res_ptr: ?*const streaming_budget.StreamingPack = if (pack_res != null) &pack_res.? else null;
 
-        report.expert_all_bytes = expert_bill.shape.all_bytes;
+        report.expert_all_bytes = raw_split.expertCharge(vision_on, expert_bill.shape.all_bytes);
         report.expert_total_per_layer = @intCast(config.keptExperts());
         report.weights_trunk_bytes = raw_split.trunk;
         report.weights_extra_bytes = pack.split.trunk -| raw_split.trunk;
@@ -1043,9 +1043,13 @@ fn planWeightsAndExperts(
         if (streaming_layout) |lay| {
             // Separate routed expert banks from trunk so resident MoE output matches the streamed breakdown layout.
             const raw_split = try catalogResidentSplit(allocator, catalog, config, lay, vision_on, mtp_on);
-            const routed_all = split.trunk -| raw_split.trunk;
+            const routed_all = raw_split.expertCharge(vision_on, split.trunk -| raw_split.trunk);
             report.weights_trunk_bytes = if (raw_split.trunk <= split.trunk) raw_split.trunk else split.trunk;
-            report.weights_resident_total_bytes = report.weights_trunk_bytes +| split.mtp +| split.vision +| extra_resident;
+            if (raw_split.resident_experts != null) {
+                report.weights_mtp_bytes = raw_split.mtp;
+                report.weights_vision_bytes = raw_split.vision;
+            }
+            report.weights_resident_total_bytes = report.weights_trunk_bytes +| report.weights_mtp_bytes +| report.weights_vision_bytes +| extra_resident;
             report.expert_all_bytes = routed_all;
             report.expert_cache_bytes = routed_all;
             report.expert_slots_per_layer = @intCast(config.keptExperts());
@@ -1094,8 +1098,24 @@ fn sizeLedgerAdmission(
     const room_before_arena = effective_budget -| fixed_before_arena;
 
     const narrow_terms = bills_ledger.ledgerTermsAt(config, kv_bits, chunk_bounds.min).?;
-    const min_arena = arenaBytesForChunk(env_ptr, config, kv_bits, vision_on, chunk_bounds.min);
-    const min_arena_total = min_arena.narrow +| min_arena.wide;
+    const tail_alias = bills_ledger.tailAliasesWideArena(config);
+    const mount_room: ?u64 = if (tail_alias and report.planning_ceiling_bytes > 0)
+        report.planning_ceiling_bytes -| report.weights_and_slots_total_bytes -| report.kv_offload_slab_bytes
+    else
+        null;
+    const ladder_min: u32 = settings_resolve.static_chunk_rungs[settings_resolve.static_chunk_rungs.len - 1];
+    const base_chunk: u32 = @min(chunk_bounds.min, ladder_min);
+    const base_arena = arenaBytesForChunk(env_ptr, config, kv_bits, vision_on, base_chunk);
+    const base_arena_total = base_arena.narrow +| base_arena.wide;
+    const min_arena = if (chunk_bounds.min == base_chunk) base_arena else arenaBytesForChunk(env_ptr, config, kv_bits, vision_on, chunk_bounds.min);
+    const min_arena_raw = min_arena.narrow +| min_arena.wide;
+    const min_arena_total = if (tail_alias and (mount_room == null or min_arena_raw <= mount_room.?))
+        (if (min_arena.cached)
+            bills_ledger.tailAliasedMeasuredArenaBytes(config, min_arena_raw, base_arena_total)
+        else
+            bills_ledger.tailAliasedArenaBytes(config, min_arena_raw, base_arena_total, base_arena_total))
+    else
+        min_arena_raw;
     const room_at_min = room_before_arena -| min_arena_total;
     const max_fits_single = ledger.contextFor(room_at_min, narrow_terms, report.window_tokens);
     const max_fits_conc = ledger.contextFor(room_at_min / conc, narrow_terms, report.window_tokens);
@@ -1104,7 +1124,7 @@ fn sizeLedgerAdmission(
     const auto_window = bills_ledger.ledgerAutoWindow(config);
     const auto_conc_floor: u64 = @min(@as(u64, auto_window), bills_ledger.AUTO_CONC_FLOOR_TOKENS);
     const streamed_auto_pref = opts.ctx_size == 0 and bills_ledger.isStreamedExperts(config) and !chunk_bounds.min_given and auto_conc_floor > 0;
-    const pref_cap = bills_ledger.streamedPreferredChunkCap(chunk_bounds);
+    const pref_cap = bills_ledger.streamedPreferredChunkCapFor(config, chunk_bounds);
     var target_ctx: u32 = if (opts.ctx_size > 0) opts.ctx_size else @min(max_fits_conc, auto_window);
 
     var cands_buf: [settings_resolve.static_chunk_rungs.len]u32 = undefined;
@@ -1112,25 +1132,35 @@ fn sizeLedgerAdmission(
 
     var chosen_chunk: u32 = 0;
     var chosen_narrow: u64 = min_arena.narrow;
-    var chosen_wide: u64 = min_arena.wide;
+    var chosen_wide: u64 = min_arena_total -| min_arena.narrow;
     var chosen_cached: bool = min_arena.cached;
     var chosen_terms: ledger.RequestTerms = narrow_terms;
 
     if (!budget_too_small_refusal and early_refusal.* == null and target_ctx > 0) {
         for (cands) |rows| {
             const a = arenaBytesForChunk(env_ptr, config, kv_bits, vision_on, rows);
+            const a_raw = a.narrow +| a.wide;
             const t = bills_ledger.ledgerTermsAt(config, kv_bits, rows).?;
             const use_streamed_floor = streamed_auto_pref and rows > chunk_bounds.min and rows <= pref_cap;
             const req_need: u64 = if (use_streamed_floor) conc *| t.at(auto_conc_floor) else conc *| t.at(target_ctx);
-            const need_beside = a.narrow +| a.wide +| req_need;
+            const eff_arena = if (a_raw +| req_need <= room_before_arena)
+                a_raw
+            else if (tail_alias and (mount_room == null or a_raw <= mount_room.?))
+                (if (a.cached)
+                    bills_ledger.tailAliasedMeasuredArenaBytes(config, a_raw, base_arena_total)
+                else
+                    bills_ledger.tailAliasedArenaBytes(config, a_raw, base_arena_total, base_arena_total))
+            else
+                a_raw;
+            const need_beside = eff_arena +| req_need;
             if (need_beside <= room_before_arena and fixed_before_arena <= effective_budget) {
                 chosen_chunk = rows;
                 chosen_narrow = a.narrow;
-                chosen_wide = a.wide;
+                chosen_wide = eff_arena -| a.narrow;
                 chosen_cached = a.cached;
                 chosen_terms = t;
                 if (use_streamed_floor) {
-                    const room_at_chosen = room_before_arena -| (a.narrow +| a.wide);
+                    const room_at_chosen = room_before_arena -| eff_arena;
                     const max_fits_chosen = ledger.contextFor(room_at_chosen / conc, t, report.window_tokens);
                     report.max_fitting_context_tokens = max_fits_chosen;
                     target_ctx = @min(max_fits_chosen, auto_window);

@@ -171,14 +171,10 @@ jobs:
           cp lib/mlx/lib/*.dylib "$STAGING/lib/"
           cp lib/mlx/lib/mlx.metallib "$STAGING/lib/"
           cp zig-out/lib/sushi.metallib "$STAGING/lib/"
-          # mlx-serve's engine: it reads the sushi.metallib and the webp libraries beside it.
+          # mlx-serve's engine: it reads sushi.metallib beside it (zero non-system dylib deps).
           cp zig-out/engine/lib/libsushi_engine.dylib "$STAGING/lib/"
 
-          # WebP libraries for vision pipeline
-          WEBP_LIB="$(brew --prefix webp)/lib"
-          [ -f "$WEBP_LIB/libwebp.dylib" ] && cp "$WEBP_LIB/libwebp.dylib" "$STAGING/lib/"
-          [ -f "$WEBP_LIB/libsharpyuv.dylib" ] && cp "$WEBP_LIB/libsharpyuv.dylib" "$STAGING/lib/"
-          # Homebrew Cellar dylibs are often 0444; ensure write permission before install_name_tool/codesign.
+          # Ensure write permission on staged dylibs before install_name_tool/codesign.
           chmod u+w "$STAGING/lib/"*.dylib
 
           install_name_tool -change \
@@ -194,29 +190,6 @@ jobs:
           # Add @loader_path to libmlx.dylib's rpath so its @rpath/libjaccl.dylib (and any
           # future @rpath sibling deps) resolves to the same lib/ dir we just populated.
           install_name_tool -add_rpath @loader_path "$STAGING/lib/libmlx.dylib" 2>/dev/null || true
-
-          # Fix webp install names and rpaths
-          if [ -f "$STAGING/lib/libwebp.dylib" ]; then
-            WEBP_DEP="$(otool -L "$STAGING/sushi" | awk '/libwebp/ && !seen {print $1; seen=1}')"
-            if [ -n "$WEBP_DEP" ]; then
-              install_name_tool -change \
-                "$WEBP_DEP" \
-                @executable_path/lib/libwebp.dylib \
-                "$STAGING/sushi"
-              install_name_tool -change "$WEBP_DEP" @loader_path/libwebp.dylib "$STAGING/lib/libsushi_engine.dylib"
-            fi
-            install_name_tool -id @loader_path/libwebp.dylib "$STAGING/lib/libwebp.dylib"
-            SHARPYUV_DEP="$(otool -L "$STAGING/lib/libwebp.dylib" | awk '/libsharpyuv/ && !seen {print $1; seen=1}')"
-            if [ -n "$SHARPYUV_DEP" ]; then
-              install_name_tool -change \
-                "$SHARPYUV_DEP" \
-                @loader_path/libsharpyuv.dylib \
-                "$STAGING/lib/libwebp.dylib"
-            fi
-          fi
-          if [ -f "$STAGING/lib/libsharpyuv.dylib" ]; then
-            install_name_tool -id @loader_path/libsharpyuv.dylib "$STAGING/lib/libsharpyuv.dylib"
-          fi
 
           # The hardened runtime rejects libraries without a Team ID, so an ad-hoc build must go without it.
           RUNTIME_FLAG=(--options runtime)
@@ -272,13 +245,20 @@ jobs:
               FAIL=1
               continue
             fi
+            case "$bin" in
+              *libwebp*|*libsharpyuv*)
+                echo "::error::disallowed staged webp dylib: $bin" >&2
+                FAIL=1
+                continue
+                ;;
+            esac
             DEPS="$(otool -L "$bin" | tail -n +2 | sed -E 's/^[[:space:]]+//; s/ \(compatibility version.*$//')"
             while IFS= read -r dep; do
               [ -n "$dep" ] || continue
               if [ "$bin" = "$STAGING/bento" ]; then
                 case "$dep" in
-                  /usr/lib/libc++*)
-                    echo "::error::disallowed C++ runtime dylib in $bin: $dep" >&2
+                  /usr/lib/libc++*|*libwebp*|*libsharpyuv*)
+                    echo "::error::disallowed C++ or webp runtime dylib in $bin: $dep" >&2
                     FAIL=1
                     ;;
                   /System/Library/*|/usr/lib/*)
@@ -290,19 +270,25 @@ jobs:
                 esac
               elif [ "$bin" = "$STAGING/lib/libsushi_engine.dylib" ]; then
                 case "$dep" in
-                  /usr/lib/libc++*|*libmlx*|*libmlxc*)
-                    echo "::error::disallowed MLX or C++ runtime dylib in $bin: $dep" >&2
+                  @rpath/libsushi_engine.dylib|@loader_path/libsushi_engine.dylib)
+                    ;;
+                  /usr/lib/libc++*|*libmlx*|*libmlxc*|*libwebp*|*libsharpyuv*)
+                    echo "::error::disallowed MLX, C++, or webp runtime dylib in $bin: $dep" >&2
                     FAIL=1
                     ;;
-                  /System/Library/*|/usr/lib/*|@loader_path/*|@rpath/*)
+                  /System/Library/*|/usr/lib/*)
                     ;;
                   *)
-                    echo "::error::disallowed dylib reference in $bin: $dep" >&2
+                    echo "::error::disallowed non-system dylib reference in $bin: $dep" >&2
                     FAIL=1
                     ;;
                 esac
               else
                 case "$dep" in
+                  *libwebp*|*libsharpyuv*)
+                    echo "::error::disallowed webp dylib reference in $bin: $dep" >&2
+                    FAIL=1
+                    ;;
                   /System/Library/*|/usr/lib/*|@executable_path/*|@loader_path/*|@rpath/*)
                     ;;
                   /opt/homebrew/*|/usr/local/*|/Users/*|*)

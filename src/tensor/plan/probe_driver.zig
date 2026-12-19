@@ -8,6 +8,7 @@ const core = @import("../core.zig");
 const plan = @import("plan_api.zig");
 const plan_trace = @import("plan_trace.zig");
 const region = @import("plan_region.zig");
+const expectError = @import("../../test_expect.zig").expectError;
 
 /// Resets `rec` for reuse across dry passes without freeing retained backing capacity.
 pub fn resetRecorder(rec: *plan.Recorder) void {
@@ -345,7 +346,7 @@ test "probe_driver: recordPasses explores all driver branches and cleans up on e
 
     // Mid-sweep failure frees earlier traces without leaking.
     var fail_calls: usize = 0;
-    try t.expectError(error.OutOfMemory, recordPasses(t.allocator, Ctx{ .fail_on = 1, .calls = &fail_calls }, recordOne));
+    try expectError(error.OutOfMemory, recordPasses(t.allocator, Ctx{ .fail_on = 1, .calls = &fail_calls }, recordOne));
     try t.expectEqual(@as(usize, 2), fail_calls);
 }
 
@@ -385,7 +386,7 @@ test "probe_driver: recordChecked passes identical fills and reports pass_count 
     try t.expectEqual(@as(usize, 2), ok.traces.len);
 
     // 2. Data-dependent ask size fails with exact `Mismatch.trace` byte pair.
-    try t.expectError(error.ProbeDataSteers, recordChecked(t.allocator, Seed.zero, Seed.ramp, &mm, Mode.size_steers, recordSeeded));
+    try expectError(error.ProbeDataSteers, recordChecked(t.allocator, Seed.zero, Seed.ramp, &mm, Mode.size_steers, recordSeeded));
     switch (mm) {
         .trace => |tr| {
             try t.expectEqual(@as(usize, 1), tr.pass);
@@ -398,7 +399,7 @@ test "probe_driver: recordChecked passes identical fills and reports pass_count 
     }
 
     // 3. Data-dependent branching fails with exact `Mismatch.pass_count`.
-    try t.expectError(error.ProbeDataSteers, recordChecked(t.allocator, Seed.zero, Seed.ramp, &mm, Mode.branch_steers, recordSeeded));
+    try expectError(error.ProbeDataSteers, recordChecked(t.allocator, Seed.zero, Seed.ramp, &mm, Mode.branch_steers, recordSeeded));
     switch (mm) {
         .pass_count => |pc| {
             try t.expectEqual(@as(usize, 2), pc.first);
@@ -452,12 +453,12 @@ test "probe_driver: DryMakesGuard restores dry_makes on normal, nested, and erro
     }.f;
 
     MockCore.dry_makes = false;
-    try t.expectError(error.OutOfMemory, failUnderGuard());
+    try expectError(error.OutOfMemory, failUnderGuard());
     try t.expect(!MockCore.dry_makes);
 
     MockCore.dry_makes = true;
     defer MockCore.dry_makes = false;
-    try t.expectError(error.OutOfMemory, failUnderGuard());
+    try expectError(error.OutOfMemory, failUnderGuard());
     try t.expect(MockCore.dry_makes);
 }
 
@@ -533,7 +534,7 @@ test "probe_driver: DryStage and runDryPasses explore every choose arm, skip Pla
 
     // 2. Body error mid-sweep calls endRecording and restores dry_makes.
     var err_calls: usize = 0;
-    try t.expectError(error.TestExpectedError, runDryPassesWith(MockCore, t.allocator, Ctx{
+    try expectError(error.TestExpectedError, runDryPassesWith(MockCore, t.allocator, Ctx{
         .seen = &seen,
         .fail_on = 1,
         .calls = &err_calls,
@@ -552,7 +553,7 @@ test "probe_driver: DryStage and runDryPasses explore every choose arm, skip Pla
 
     // 3. Recorder OOM flag propagates as error.OutOfMemory and restores dry_makes.
     var oom_calls: usize = 0;
-    try t.expectError(error.OutOfMemory, runDryPassesWith(MockCore, t.allocator, Ctx{
+    try expectError(error.OutOfMemory, runDryPassesWith(MockCore, t.allocator, Ctx{
         .seen = &seen,
         .oom_on = 0,
         .calls = &oom_calls,

@@ -17,6 +17,7 @@ pub const fromJson = value.fromJson;
 pub const JsonError = value.JsonError;
 pub const Dict = value.Dict;
 const facts_mod = @import("facts.zig");
+const expectError = @import("../test_expect.zig").expectError;
 
 pub const Facts = facts_mod.Facts;
 
@@ -343,7 +344,7 @@ test "template: a template compiled once renders on many threads at once, each a
 
 test "template: a template that does not compile fails at compile, with its place" {
     var diag = Diagnostic{};
-    try testing.expectError(error.TemplateSyntax, Template.compile(testing.allocator, "ok\n{% for x in %}", &diag));
+    try expectError(error.TemplateSyntax, Template.compile(testing.allocator, "ok\n{% for x in %}", &diag));
     try testing.expectEqual(@as(u32, 2), diag.line);
     try testing.expect(diag.message().len > 0);
 }
@@ -351,7 +352,7 @@ test "template: a template that does not compile fails at compile, with its plac
 test "template: a macro or call block that names one argument twice does not compile" {
     for ([_][]const u8{ "{% macro m(a, a) %}{% endmacro %}", "{% macro m(a, b, a=1) %}{% endmacro %}", "{% call(a, a) m() %}{% endcall %}" }) |src| {
         var diag = Diagnostic{};
-        try testing.expectError(error.TemplateSyntax, Template.compile(testing.allocator, src, &diag));
+        try expectError(error.TemplateSyntax, Template.compile(testing.allocator, src, &diag));
         try testing.expectEqualStrings("duplicate argument 'a' in function definition", diag.message());
     }
 }
@@ -392,7 +393,7 @@ test "template: a function, which Python prints with its address, is refused by 
         var arena = std.heap.ArenaAllocator.init(testing.allocator);
         defer arena.deinit();
         var diag = Diagnostic{};
-        try testing.expectError(error.TemplateRuntime, renderForTest(arena.allocator(), src, "[]", "{}", .{}, &diag));
+        try expectError(error.TemplateRuntime, renderForTest(arena.allocator(), src, "[]", "{}", .{}, &diag));
         try testing.expectEqualStrings("a function cannot be printed: Python prints it with its address", diag.message());
     }
 }
@@ -411,7 +412,7 @@ test "template: str.format takes automatic and numbered fields and refuses what 
         var arena = std.heap.ArenaAllocator.init(testing.allocator);
         defer arena.deinit();
         var diag = Diagnostic{};
-        try testing.expectError(error.TemplateRuntime, renderForTest(arena.allocator(), c.src, "[]", "{}", .{}, &diag));
+        try expectError(error.TemplateRuntime, renderForTest(arena.allocator(), c.src, "[]", "{}", .{}, &diag));
         try testing.expectEqualStrings(c.why, diag.message());
     }
 }
@@ -420,7 +421,7 @@ test "template: a raise reports its text and where it was raised" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     var diag = Diagnostic{};
-    try testing.expectError(error.TemplateRaised, renderForTest(arena.allocator(), "ok\n  {{ raise_exception('No user query found in messages.') }}", "[]", "{}", .{}, &diag));
+    try expectError(error.TemplateRaised, renderForTest(arena.allocator(), "ok\n  {{ raise_exception('No user query found in messages.') }}", "[]", "{}", .{}, &diag));
     try testing.expectEqualStrings("No user query found in messages.", diag.message());
     try testing.expectEqual(@as(u32, 2), diag.line);
     try testing.expectEqual(@as(u32, 6), diag.column);
@@ -431,14 +432,14 @@ test "template: a raise longer than the diagnostic is cut at a character and nev
     defer arena.deinit();
     var diag = Diagnostic{};
     // 'é' is two bytes after one 'x': a cut at the buffer's even length would split one.
-    try testing.expectError(error.TemplateRaised, renderForTest(arena.allocator(), "{{ raise_exception('x' ~ 'é' * 1500) }}", "[]", "{}", .{}, &diag));
+    try expectError(error.TemplateRaised, renderForTest(arena.allocator(), "{{ raise_exception('x' ~ 'é' * 1500) }}", "[]", "{}", .{}, &diag));
     try testing.expect(diag.truncated);
     try testing.expect(diag.message().len <= diag.buf.len);
     try testing.expect(std.unicode.utf8ValidateSlice(diag.message()));
     try testing.expect(!diag.messageIs(diag.message()));
 
     var short = Diagnostic{};
-    try testing.expectError(error.TemplateRaised, renderForTest(arena.allocator(), "{{ raise_exception('No user query found in messages.') }}", "[]", "{}", .{}, &short));
+    try expectError(error.TemplateRaised, renderForTest(arena.allocator(), "{{ raise_exception('No user query found in messages.') }}", "[]", "{}", .{}, &short));
     try testing.expect(!short.truncated);
     try testing.expect(short.messageIs("No user query found in messages."));
 }
@@ -536,7 +537,7 @@ fn expectLimit(text: []const u8, limits: Limits, message_part: []const u8) !void
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     var diag = Diagnostic{};
-    try testing.expectError(error.TemplateRuntime, renderForTest(arena.allocator(), text, "[]", "{}", limits, &diag));
+    try expectError(error.TemplateRuntime, renderForTest(arena.allocator(), text, "[]", "{}", limits, &diag));
     if (std.mem.indexOf(u8, diag.message(), message_part) == null) {
         std.debug.print("limit message: {s}\n", .{diag.message()});
         return error.TestUnexpectedResult;
@@ -605,9 +606,9 @@ test "template: arithmetic past 64 bits is a runtime error, never a wrong number
     defer arena.deinit();
     var diag = Diagnostic{};
     try testing.expectEqualStrings("18446744073709551616", try renderForTest(arena.allocator(), "{{ x }}", "[]", "{\"x\": 18446744073709551616}", .{}, &diag));
-    try testing.expectError(error.TemplateRuntime, renderForTest(arena.allocator(), "{{ x + 1 }}", "[]", "{\"x\": 18446744073709551616}", .{}, &diag));
-    try testing.expectError(error.TemplateRuntime, renderForTest(arena.allocator(), "{{ 9223372036854775807 + 1 }}", "[]", "{}", .{}, &diag));
-    try testing.expectError(error.TemplateRuntime, renderForTest(arena.allocator(), "{{ '99999999999999999999'|int }}", "[]", "{}", .{}, &diag));
+    try expectError(error.TemplateRuntime, renderForTest(arena.allocator(), "{{ x + 1 }}", "[]", "{\"x\": 18446744073709551616}", .{}, &diag));
+    try expectError(error.TemplateRuntime, renderForTest(arena.allocator(), "{{ 9223372036854775807 + 1 }}", "[]", "{}", .{}, &diag));
+    try expectError(error.TemplateRuntime, renderForTest(arena.allocator(), "{{ '99999999999999999999'|int }}", "[]", "{}", .{}, &diag));
 }
 
 test "template: integers at the i64 edges in slices, ranges, counts and lengths never abort a render" {
@@ -855,9 +856,9 @@ test "template: an input nested past the value limit is named as that, not as in
     defer arena.deinit();
     var diag = Diagnostic{};
     const deep = try repeated(arena.allocator(), "", "[", 600, try repeated(arena.allocator(), "", "]", 600, ""));
-    try testing.expectError(error.TemplateRuntime, renderForTest(arena.allocator(), "x", deep, "{}", .{}, &diag));
+    try expectError(error.TemplateRuntime, renderForTest(arena.allocator(), "x", deep, "{}", .{}, &diag));
     try testing.expectEqualStrings("the messages nest deeper than 512", diag.message());
-    try testing.expectError(error.TemplateRuntime, renderForTest(arena.allocator(), "x", "[1,", "{}", .{}, &diag));
+    try expectError(error.TemplateRuntime, renderForTest(arena.allocator(), "x", "[1,", "{}", .{}, &diag));
     try testing.expectEqualStrings("the messages are not valid JSON", diag.message());
 }
 
@@ -952,7 +953,7 @@ test "template: **kwargs key hashing is metered against Limits.max_steps" {
         "{% set big = 'k' * 200000 %}" ++
         "{% set m = {big: 1} %}" ++
         "{% for i in range(100) %}{% set _ = dict(**m) %}{% endfor %}";
-    try testing.expectError(
+    try expectError(
         error.TemplateRuntime,
         renderForTest(arena_state.allocator(), src, "[]", "{}", .{ .max_steps = 50_000 }, &diag),
     );
@@ -985,9 +986,9 @@ test "template: a sort whose keys hold a NaN fails by name, whatever its length"
     for (0..1200) |i| try xs.print(arena.allocator(), "{s}\"{s}\"", .{ if (i > 0) "," else "", if (i % 3 == 0) "nan" else try std.fmt.allocPrint(arena.allocator(), "{d}", .{i * 7919 % 101}) });
     try xs.appendSlice(arena.allocator(), "]}");
     var diag = Diagnostic{};
-    try testing.expectError(error.TemplateRuntime, renderForTest(arena.allocator(), "{{ xs|map('float')|sort|length }}", "[]", xs.items, .{}, &diag));
+    try expectError(error.TemplateRuntime, renderForTest(arena.allocator(), "{{ xs|map('float')|sort|length }}", "[]", xs.items, .{}, &diag));
     try testing.expectEqualStrings("sort: a NaN cannot be ordered", diag.message());
-    try testing.expectError(error.TemplateRuntime, renderForTest(arena.allocator(), "{{ {1.5: 1, (1e308 * 10 - 1e308 * 10): 2}|tojson(sort_keys=true) }}", "[]", "{}", .{}, &diag));
+    try expectError(error.TemplateRuntime, renderForTest(arena.allocator(), "{{ {1.5: 1, (1e308 * 10 - 1e308 * 10): 2}|tojson(sort_keys=true) }}", "[]", "{}", .{}, &diag));
 }
 
 /// Each byte of `s` as 't', 'a' or 'i': the template's, an assistant message's, or other input's.
@@ -1145,7 +1146,7 @@ test "template: a context built from Zig values with text that is not UTF-8 fail
         defer t.deinit();
         var arena = std.heap.ArenaAllocator.init(testing.allocator);
         defer arena.deinit();
-        try testing.expectError(error.TemplateRuntime, t.render(arena.allocator(), .{ .context = .{ .ptr = &ctx, .build = Ctx.build }, .add_generation_prompt = false }, &diag));
+        try expectError(error.TemplateRuntime, t.render(arena.allocator(), .{ .context = .{ .ptr = &ctx, .build = Ctx.build }, .add_generation_prompt = false }, &diag));
         try testing.expectEqualStrings("the messages are not valid UTF-8", diag.message());
     }
 }
@@ -1173,7 +1174,7 @@ test "template: a set block, a filter block and a generation body keep their set
     }
     // A generation body is a call block's: a break in it does not reach an enclosing loop.
     var diag = Diagnostic{};
-    try testing.expectError(error.TemplateSyntax, renderForTest(a, "{% for i in [1] %}{% generation %}{% break %}{% endgeneration %}{% endfor %}", "[]", "{}", .{}, &diag));
+    try expectError(error.TemplateSyntax, renderForTest(a, "{% for i in [1] %}{% generation %}{% break %}{% endgeneration %}{% endfor %}", "[]", "{}", .{}, &diag));
     try testing.expectEqualStrings("'break' outside a for loop", diag.message());
 }
 
@@ -1273,7 +1274,7 @@ test "template: mutated served templates compile and render to a result or a nam
                 try testing.expectEqualStrings(x, try r2);
                 try testing.expect(std.unicode.utf8ValidateSlice(x));
             } else |e| {
-                try testing.expectError(e, r2);
+                try expectError(e, r2);
                 try testing.expectEqualStrings(d1.message(), d2.message());
                 try testing.expect(e == error.TemplateRaised or e == error.TemplateRuntime);
                 if (e == error.TemplateRuntime) {

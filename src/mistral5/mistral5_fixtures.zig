@@ -1,4 +1,4 @@
-//! Text and vision geometry from NemoChonk Nano-95B and Flash-422B params.json.
+//! Text and vision geometry from NemoChonk Nano-95B and Flash-422B params.json, and the chat oracle cases.
 pub const config =
     \\{
     \\"dim": 3072,
@@ -51,3 +51,6 @@ pub const flash_config =
     \\"residual": {"residual_discount": null, "wide_residual": {"num_residuals": 3, "wide_embedding": false, "write_init_scale": 0.01, "retention": {"init": 0.999, "max_forget": 0.1}}}
     \\}
 ;
+
+/// mistral_common's renders of request-shaped conversations (`tests/dump_mistral5_template.py`).
+pub const template_cases = @embedFile("fixtures/mistral5_template_cases.json");

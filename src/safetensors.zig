@@ -6,6 +6,7 @@ const std = @import("std");
 const mlx = @import("mlx.zig");
 const disk_format = @import("disk_format.zig");
 const io_util = @import("io_util.zig");
+const expectError = @import("test_expect.zig").expectError;
 
 const Allocator = std.mem.Allocator;
 
@@ -893,24 +894,24 @@ test "safetensors: malformed headers, bad offsets, and truncated payloads are re
     const s = mlx.mlx_default_cpu_stream_new();
     defer _ = mlx.mlx_stream_free(s);
 
-    try testing.expectError(error.SafetensorsCorrupt, loadBytes(a, "short", s));
+    try expectError(error.SafetensorsCorrupt, loadBytes(a, "short", s));
     // Header claims more bytes than exist.
     var bad_len = [_]u8{ 0xff, 0, 0, 0, 0, 0, 0, 0, '{', '}' };
-    try testing.expectError(error.SafetensorsCorrupt, loadBytes(a, &bad_len, s));
+    try expectError(error.SafetensorsCorrupt, loadBytes(a, &bad_len, s));
     // Valid JSON header whose data_offsets exceed payload length.
     const hdr = "{\"w\":{\"dtype\":\"F32\",\"shape\":[4],\"data_offsets\":[0,16]}}";
     var buf: [8 + hdr.len + 4]u8 = undefined;
     std.mem.writeInt(u64, buf[0..8], hdr.len, .little);
     @memcpy(buf[8..][0..hdr.len], hdr);
     @memset(buf[8 + hdr.len ..], 0);
-    try testing.expectError(error.SafetensorsCorrupt, loadBytes(a, &buf, s));
+    try expectError(error.SafetensorsCorrupt, loadBytes(a, &buf, s));
     // Mismatched byte length vs shape.
     const bad_span = "{\"w\":{\"dtype\":\"F32\",\"shape\":[4],\"data_offsets\":[0,8]}}";
     var buf2: [8 + bad_span.len + 8]u8 = undefined;
     std.mem.writeInt(u64, buf2[0..8], bad_span.len, .little);
     @memcpy(buf2[8..][0..bad_span.len], bad_span);
     @memset(buf2[8 + bad_span.len ..], 0);
-    try testing.expectError(error.SafetensorsCorrupt, loadBytes(a, &buf2, s));
+    try expectError(error.SafetensorsCorrupt, loadBytes(a, &buf2, s));
 
     // Null __metadata__ (as written by Python safetensors / MLX when metadata is absent) is accepted.
     const null_meta = "{\"__metadata__\":null,\"w\":{\"dtype\":\"F32\",\"shape\":[2],\"data_offsets\":[0,8]}}";

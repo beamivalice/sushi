@@ -10,6 +10,7 @@ const fp8_int8_nax = @import("../fp8_int8_nax.zig");
 const primitive = @import("glm5_next.zig");
 const exl3 = @import("sushi_exl3");
 const sampler = @import("../sampler.zig");
+const expectError = @import("../test_expect.zig").expectError;
 const Arr = mlx.mlx_array;
 const Ops = base.Ops;
 const Linear = base.Linear;
@@ -1466,7 +1467,7 @@ test "GLM post-layer capture and shared draft projections retain their contracts
     for (mlx.mlx_array_data_float32(f).?[0..12]) |v| try std.testing.expectEqual(@as(f32, 256), v);
     request.reset();
     capture.ids = &.{ 3, 0 };
-    try std.testing.expectError(error.InvalidGlmCapture, net.forwardLast(&request, ids, true));
+    try expectError(error.InvalidGlmCapture, net.forwardLast(&request, ids, true));
     try std.testing.expectEqual(@as(usize, 0), request.offset);
 }
 
@@ -1618,7 +1619,7 @@ test "GLM DFlash asynchronous schedules preserve nonzero tapes captures and comm
             if (x.*) |*left| try expectRequestBits(left, &y.*.?);
         }
     }
-    try std.testing.expectError(error.InvalidGlmVerifySchedule, verifier.bindSchedule(3));
+    try expectError(error.InvalidGlmVerifySchedule, verifier.bindSchedule(3));
 }
 
 test "GLM bounded prefill schedules preserve cache bits and reject invalid intervals" {
@@ -1663,7 +1664,7 @@ test "GLM bounded prefill schedules preserve cache bits and reject invalid inter
     defer _ = mlx.mlx_array_free(ids);
     for ([_]u8{ 0, 9, 255 }) |interval| {
         request.prefill_sync_layers = interval;
-        try std.testing.expectError(error.InvalidGlmPrefillSchedule, net.forwardLast(&request, ids, true));
+        try expectError(error.InvalidGlmPrefillSchedule, net.forwardLast(&request, ids, true));
         try std.testing.expectEqual(@as(usize, 0), request.offset);
         try std.testing.expect(!request.failed);
     }
@@ -1741,15 +1742,15 @@ test "GLM stream GPU native forward binds BF16 experts and releases request admi
     try mlx.check(mlx.mlx_array_eval(y));
     try std.testing.expectEqual(@as(usize, 3), request.offset);
     try std.testing.expect(store.engine.fill_bytes_total > 0);
-    try std.testing.expectError(error.GlmStreamRequestBusy, net.forward(&other, ids));
+    try expectError(error.GlmStreamRequestBusy, net.forward(&other, ids));
     try std.testing.expectEqual(@as(usize, 0), other.offset);
     request.reset();
     const z = try net.forward(&other, ids);
     defer _ = mlx.mlx_array_free(z);
     try mlx.check(mlx.mlx_array_eval(z));
     try std.testing.expectEqualSlices(u16, mlx.mlx_array_data_bfloat16(y).?[0..12], mlx.mlx_array_data_bfloat16(z).?[0..12]);
-    try std.testing.expectError(error.GlmStreamingSpecUnsupported, @import("glm5_dflash_ffn.zig").apply(&net, 3, undefined, undefined));
-    try std.testing.expectError(error.GlmStreamRequestBudgetExceeded, store.admit(7, 3));
+    try expectError(error.GlmStreamingSpecUnsupported, @import("glm5_dflash_ffn.zig").apply(&net, 3, undefined, undefined));
+    try expectError(error.GlmStreamRequestBudgetExceeded, store.admit(7, 3));
 }
 
 test "GLM kv8 and kv6 dense prefill expands the stored latent exactly as BF16 over the round-tripped rows" {
@@ -1787,14 +1788,14 @@ test "GLM request picks its latent storage before the first token and keeps the 
     try req.setLatentBits(6);
     for (req.layers) |layer| try std.testing.expectEqual(@as(u8, 6), layer.attention.latent_bits);
     try req.setLatentBits(8);
-    try std.testing.expectError(error.GlmKvQuantUnsupported, req.setLatentBits(4));
+    try expectError(error.GlmKvQuantUnsupported, req.setLatentBits(4));
     req.offset = 3;
-    try std.testing.expectError(error.GlmLatentBitsAfterStart, req.setLatentBits(0));
+    try expectError(error.GlmLatentBitsAfterStart, req.setLatentBits(0));
     req.reset();
     for (req.layers) |layer| try std.testing.expectEqual(@as(u8, 8), layer.attention.latent_bits);
     base.enterTeacher();
     defer base.leaveTeacher();
-    try std.testing.expectError(error.GlmTeacherLatentMustBeBf16, req.setLatentBits(8));
+    try expectError(error.GlmTeacherLatentMustBeBf16, req.setLatentBits(8));
     try req.setLatentBits(0);
 }
 
@@ -1853,5 +1854,5 @@ test "GLM frozen FFN prefix recomposes native layers and releases independent-wi
     }
     cached.reset();
     original.reset();
-    try std.testing.expectError(error.InvalidGlmLayer, mdl.prepareFfnLayer(&cached, cfg.num_hidden_layers, h));
+    try expectError(error.InvalidGlmLayer, mdl.prepareFfnLayer(&cached, cfg.num_hidden_layers, h));
 }

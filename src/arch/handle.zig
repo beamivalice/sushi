@@ -30,6 +30,7 @@ const trunk_mod = @import("../trunk.zig");
 const arch_config = @import("config.zig");
 const registry = @import("registry.zig");
 const traits = @import("traits.zig");
+const expectError = @import("../test_expect.zig").expectError;
 
 const Trunk = trunk_mod.Trunk;
 const ForwardCtx = trunk_mod.ForwardCtx;
@@ -1005,6 +1006,15 @@ pub fn routerLogits(t: *Trunk, x: mlx.mlx_array, mw: *const trunk_mod.MoeMlpWeig
     };
 }
 
+/// Optional live cache-bias hot-update for archs whose stream engine does not live on `Trunk.expert_stream`.
+/// Returns null when the arch uses `Trunk.expert_stream`, true when updated, false when rejected (e.g. disk prefix lock).
+pub fn applyCacheBias(t: *Trunk, bias: f32, label: ?[]const u8, auto: bool, has_disk_prefix: bool) ?bool {
+    const tag = arch_config.tagOf(&t.config) orelse return null;
+    return switch (tag) {
+        inline else => |g| if (comptime rt(g).apply_cache_bias) |f| f(t, bias, label, auto, has_disk_prefix) else null,
+    };
+}
+
 pub fn biasRouting(t: *const Trunk, logits: mlx.mlx_array, bias: mlx.mlx_array) !Trunk.MoeRouting {
     const tag = arch_config.tagOf(&t.config) orelse return error.BiasRoutingUnsupported;
     return switch (tag) {
@@ -1597,7 +1607,7 @@ test "a served type the build left out is refused, a built one is routed to its 
         if (registry.ofModelType(t)) |tag| {
             try std.testing.expectEqual(tag, try route(t));
         } else {
-            try std.testing.expectError(error.ArchitectureUnsupported, route(t));
+            try expectError(error.ArchitectureUnsupported, route(t));
         }
     }
 }

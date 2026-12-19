@@ -10,6 +10,7 @@ const arch = @import("arch/handle.zig");
 const Loaded = @import("model_registry.zig").LoadedModel;
 const Scheduler = @import("scheduler.zig").Scheduler;
 const handle = @import("arch/handle.zig");
+const expectError = @import("test_expect.zig").expectError;
 
 pub var current: ?*Runtime = null;
 
@@ -432,15 +433,24 @@ fn work(rt: *Runtime, a: std.mem.Allocator, session: []const u8, ms: ?u64) Snaps
 fn exportSession(ctx: *anyopaque, a: std.mem.Allocator, session: []const u8, ms: ?u64) !transfer.Snapshot {
     const rt = cast(ctx);
     if (rt.distributed.load(.acquire)) return error.Unavailable;
+    var live_err: ?anyerror = null;
     if (rt.holdDefault()) |lm| {
         const has_id = lm.config != null and lm.config.?.cache_identity != null;
         rt.scheduler.registry.releaseStatus(lm);
         if (has_id) {
             var w = work(rt, a, session, ms);
-            if (w.dispatch()) |_| return w.output.? else |err| if (err != error.IdentityPending and err != error.UnsupportedModel) return err;
+            if (w.dispatch()) |_| return w.output.? else |err| {
+                if (err != error.IdentityPending and err != error.UnsupportedModel) return err;
+                live_err = err;
+            }
+        } else {
+            live_err = error.UnsupportedModel;
         }
     } else |_| {}
-    return rt.parked_exports.load(rt.scheduler.io, a, session, budget(rt));
+    return rt.parked_exports.load(rt.scheduler.io, a, session, budget(rt)) catch |err| {
+        if (err == error.IdentityPending) if (live_err) |orig| return orig;
+        return err;
+    };
 }
 
 fn importSession(ctx: *anyopaque, session: []const u8, view: transfer.Decoded, ms: ?u64) !void {
@@ -502,7 +512,7 @@ test "transfer staging lease reduces admission room until release and a refusal 
         defer relinquish(&rt, 1024);
         try t.expectEqual(held_before + 1024, policy.transfer_bytes.load(.acquire));
         try t.expectEqual(available - 1024, policy.admissionAvailableFor(&model_config, 1 << 30, 0, 0));
-        try t.expectError(error.NoHeadroom, reserveChecked(&rt, 4097, Check.fit));
+        try expectError(error.NoHeadroom, reserveChecked(&rt, 4097, Check.fit));
         try t.expectEqual(held_before + 1024, policy.transfer_bytes.load(.acquire));
     }
     try t.expectEqual(held_before, policy.transfer_bytes.load(.acquire));
@@ -534,7 +544,7 @@ test "evicted default model parks and keeps serving SSD exports across sidecar l
         rt.manager.deinit(t.io);
     }
 
-    try t.expectError(error.IdentityPending, budget(&rt).reserve(1024));
+    try expectError(error.IdentityPending, budget(&rt).reserve(1024));
     (try (transfer.Budget{ .ctx = &rt, .acquire = reservePark, .relinquish = relinquish }).reserve(1024)).release();
 
     const base_id: transfer.Identity = .{ .pack_identity = @splat(0x11), .settings_key = @splat(0x22), .ablation_key = @splat(0x33) };
@@ -543,15 +553,15 @@ test "evicted default model parks and keeps serving SSD exports across sidecar l
     std.crypto.hash.sha2.Sha256.hash("sid-after-unload", &tag, .{});
     const ids_in = [_]u32{ 10, 20, 30 };
     try rt.parked_exports.put(t.io, tag, .{ .identity = base_id, .ids = @constCast(&ids_in), .payload = @constCast("parked-kv"), .import_peak = 4096 });
-    try t.expectError(error.IdentityPending, exportIdentity(&rt));
+    try expectError(error.IdentityPending, exportIdentity(&rt));
     rt.parked_exports.publish(t.io);
 
     sch.registry.mutex.lockUncancelable(t.io);
     sch.registry.finalizeEvictionLocked(model_a);
     sch.registry.mutex.unlock(t.io);
 
-    try t.expectError(error.IdentityPending, identity(&rt));
-    try t.expectError(error.IdentityPending, headroom(&rt, 1024));
+    try expectError(error.IdentityPending, identity(&rt));
+    try expectError(error.IdentityPending, headroom(&rt, 1024));
     try t.expectEqualDeep(base_id, try exportIdentity(&rt));
     const held_before = policy.transfer_bytes.load(.acquire);
     {
@@ -564,7 +574,7 @@ test "evicted default model parks and keeps serving SSD exports across sidecar l
         try t.expect(policy.transfer_bytes.load(.acquire) > held_before);
         try t.expectEqualSlices(u32, &ids_in, snap.ids);
         try t.expectEqualStrings("parked-kv", snap.payload);
-        try t.expectError(error.NotFound, exportSession(&rt, t.allocator, "missing-sid", 5000));
+        try expectError(error.NotFound, exportSession(&rt, t.allocator, "missing-sid", 5000));
     }
     try t.expectEqual(held_before, policy.transfer_bytes.load(.acquire));
 
@@ -582,7 +592,7 @@ test "evicted default model parks and keeps serving SSD exports across sidecar l
     sch.registry.mutex.unlock(t.io);
     try t.expectEqualStrings("model-b", sch.registry.default_id);
     rt.onModelReady(model_b);
-    try t.expectError(error.UnsupportedModel, identity(&rt));
+    try expectError(error.UnsupportedModel, identity(&rt));
     try t.expectEqualDeep(base_id, try exportIdentity(&rt));
     {
         const snap = try exportSession(&rt, t.allocator, "sid-after-unload", 5000);
@@ -607,7 +617,8 @@ test "evicted default model parks and keeps serving SSD exports across sidecar l
     try rt.parked_exports.put(t.io, tag, .{ .identity = base_id, .ids = @constCast(&ids_in), .payload = @constCast("parked-kv"), .import_peak = 4096 });
     rt.parked_exports.publish(t.io);
     rt.onModelReady(model_a);
-    try t.expectError(error.UnsupportedModel, exportIdentity(&rt));
+    try expectError(error.UnsupportedModel, exportIdentity(&rt));
+    try expectError(error.UnsupportedModel, exportSession(&rt, t.allocator, "sid-after-unload", 5000));
 }
 
 // Proof anchor: `proof/bill-dsv41/LedgerSoundness.lean` (`transfer_static_ledger_double_lending_counterexample`, `repaired_transfer_ledger_safety`).
@@ -674,8 +685,8 @@ test "CE-1: transfer headroom respects default static ledger unseen bytes and pr
 
     // All 16 GiB above 80 GiB active belong exclusively to `l` (unseen = 16 GiB), so a 12 GiB transfer must be refused.
     try t.expectEqual(@as(u64, 0), policy.transferHeadroomNow(&cfg_m, 0).live);
-    try t.expectError(error.NoHeadroom, headroom(&rt, 12 * GiB));
-    try t.expectError(error.NoHeadroom, reserve(&rt, 12 * GiB));
+    try expectError(error.NoHeadroom, headroom(&rt, 12 * GiB));
+    try expectError(error.NoHeadroom, reserve(&rt, 12 * GiB));
     try t.expectEqual(@as(u64, 0), policy.transfer_bytes.load(.acquire));
     // Meanwhile `l`'s own 16 GiB request admission remains valid inside its 96 GiB budget.
     try t.expectEqual(ledger.Verdict.admit, ledger.decide(l.snapshot(), 16 * GiB));
@@ -688,7 +699,7 @@ test "CE-1: transfer headroom respects default static ledger unseen bytes and pr
     defer relinquish(&rt, 12 * GiB);
     try t.expectEqual(12 * GiB, policy.transfer_bytes.load(.acquire));
     try t.expectEqual(4 * GiB, policy.transferHeadroomNow(&cfg_m, 0).live);
-    try t.expectError(error.NoHeadroom, headroom(&rt, 5 * GiB));
+    try expectError(error.NoHeadroom, headroom(&rt, 5 * GiB));
     try headroom(&rt, 4 * GiB);
 }
 
@@ -782,7 +793,7 @@ test "CE-4: ledger.decide matches reserveMany at budget = maxInt(u64) without sa
 
     // Need = 200 exceeds remaining 100: both decide and reserveMany must refuse.
     try t.expectEqual(ledger.Verdict.refuse, ledger.decide(l.snapshot(), 200));
-    try t.expectError(error.OverBudget, l.reserve(.state, 200, null));
+    try expectError(error.OverBudget, l.reserve(.state, 200, null));
 
     // Need = 100 fits exactly: both decide and reserveMany must admit.
     try t.expectEqual(ledger.Verdict.admit, ledger.decide(l.snapshot(), 100));
@@ -943,5 +954,5 @@ test "splithunt2: #1094 RawMemoryReadings and FitReadings must deduct active tra
     // admitting `avail - 2 GiB` (`24 - 2 = 22 GiB`) and refusing `22 GiB + 1`.
     var dummy_ctx: u8 = 0;
     try unloadedHeadroom(&dummy_ctx, 22 * GiB);
-    try t.expectError(error.NoHeadroom, unloadedHeadroom(&dummy_ctx, 22 * GiB + 1));
+    try expectError(error.NoHeadroom, unloadedHeadroom(&dummy_ctx, 22 * GiB + 1));
 }

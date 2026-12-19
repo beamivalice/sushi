@@ -3,6 +3,7 @@ const expert_stats = @import("expert_stats.zig");
 const mlx = @import("mlx.zig");
 const gpu_mem = @import("gpu_mem.zig");
 const log = @import("log.zig");
+const bias_auto_mod = @import("expert_stream/bias_auto.zig");
 const io_mod = @import("expert_io.zig");
 pub const quant = @import("expert_quant.zig");
 const plan_mod = @import("expert_plan.zig");
@@ -77,6 +78,9 @@ pub const Options = struct {
     /// When true on a resident pack, skip the synchronous `loadResident()` during `initWithOptions` so the caller can
     /// overlap it via `startAsyncResidentLoad()` / `awaitAsyncResidentLoad()`.
     defer_resident_load: bool = false,
+    /// `--expert-cache-bias auto`: calibrate a per-layer penalty from the router's decode-width gaps, then apply
+    /// and cache it. The scalar `cache_bias` serves until the profile lands.
+    cache_bias_auto: bool = false,
     /// Pre-opened checkpoint catalog to avoid re-reading `index.json` and shard headers.
     catalog: ?*const CheckpointCatalog = null,
     /// Optional visit-to-physical-layer schedule (`visit_layers[visit] = physical_layer`).
@@ -273,6 +277,17 @@ pub const Engine = struct {
     /// `Options.cache_bias`: this load's, never another's.
     cache_bias: f32 = 0,
     cache_bias_label: ?[]const u8 = null,
+    /// Optional per-layer override of `cache_bias` (from `bias_auto_ratios` scaled to `cache_bias`, or from
+    /// `SUSHI_BIAS_PROFILE`); layers past the slice use `cache_bias`.
+    cache_bias_per_layer: ?[]f32 = null,
+    /// Model-intrinsic normalized router-gap ratios (`mean == 1.0`) loaded from disk or calibrated once.
+    /// Switching between `low|medium|high|max` rescales `cache_bias_per_layer` from these without recalibrating.
+    bias_auto_ratios: ?[]f32 = null,
+    /// Live per-layer gap calibration; null once the profile is applied, loaded from cache, or never asked.
+    bias_auto: ?*bias_auto_mod.Calibrator = null,
+    bias_auto_tick: u64 = 0,
+    /// The auto profile's cache key (`~/.sushi/cache/bias-auto/<key>.json`).
+    bias_auto_key: u64 = 0,
     /// Active background load (`startAsyncResidentLoad` or `startAsyncWarmCache`); joined before use or in `deinit`.
     async_task: ?*AsyncTask = null,
     resident_pending: bool = false,
@@ -405,6 +420,21 @@ pub const Engine = struct {
             .cache_bias = opts.cache_bias,
             .cache_bias_label = opts.cache_bias_label,
         };
+        engine.cache_bias_per_layer = biasProfileFromEnv(allocator);
+        errdefer if (engine.cache_bias_per_layer) |bl| allocator.free(bl);
+        engine.bias_auto_key = bias_auto_mod.key(model_dir, geometry.layers, geometry.experts, engine.store.perExpertBytes());
+        if (engine.cache_bias_per_layer == null and opts.cache_bias_auto and !plan.resident and plan_mod.pick_tolerance == 0) {
+            if (bias_auto_mod.loadProfile(allocator, engine.bias_auto_key, geometry.layers, geometry.experts)) |ratios| {
+                engine.bias_auto_ratios = ratios;
+                engine.cache_bias_per_layer = bias_auto_mod.scaleProfile(allocator, ratios, engine.cache_bias) catch null;
+                log.info("expert-stream: cache bias auto ({s}): loaded cached per-layer ratio profile ({d} layers, target mean {d:.2})\n", .{ engine.cache_bias_label orelse "preset", ratios.len, engine.cache_bias });
+            } else if (bias_auto_mod.Calibrator.init(allocator, geometry.layers, geometry.experts) catch null) |cal| {
+                engine.bias_auto = cal;
+                log.info("expert-stream: cache bias auto ({s}): calibrating per-layer router gaps ({d} layers x {d} samples)\n", .{ engine.cache_bias_label orelse "preset", geometry.layers, bias_auto_mod.samples_per_layer });
+            }
+        }
+        errdefer if (engine.bias_auto_ratios) |r| allocator.free(r);
+        errdefer if (engine.bias_auto) |cal| cal.deinit();
         errdefer engine.releaseSlabs();
         errdefer engine.age_log.deinit(allocator);
         errdefer engine.route_scratch.deinit(allocator);
@@ -581,12 +611,77 @@ pub const Engine = struct {
         self.async_task = null;
     }
 
+    /// Effective cache-bias penalty for `layer_index`: 0 while bias is off, else the per-layer profile entry if present,
+    /// falling back to the scalar `cache_bias`.
+    pub fn layerBias(self: *const Engine, layer_index: usize) f32 {
+        if (!(self.cache_bias > 0)) return 0;
+        if (self.cache_bias_per_layer) |bl| {
+            if (layer_index < bl.len) return bl[layer_index];
+        }
+        return self.cache_bias;
+    }
+
+    /// Router sample for `--expert-cache-bias auto` (`Hook.gap_sample`): router scores of a decode-width forward.
+    pub fn biasAutoSample(self: *Engine, layer: usize, values: []const f32, experts: usize) void {
+        const cal = self.bias_auto orelse return;
+        if (self.cache_bias_per_layer != null) return;
+        cal.addGaps(layer, values, experts);
+    }
+
+    /// Whether the auto sampler wants router scores for `layer` now (`Hook.gap_sample_active`). Throttled per layer
+    /// to one forward in `sample_stride` (staggered by layer index so every layer completes evenly regardless of
+    /// layer count), skipped once `layer` is full, and gives up after `stallLimit` queries so a layer whose gaps
+    /// never complete cannot stall decode forever.
+    pub fn biasAutoActive(self: *Engine, layer: usize) bool {
+        const cal = self.bias_auto orelse return false;
+        if (self.cache_bias_per_layer != null or cal.complete()) return false;
+        self.bias_auto_tick +%= 1;
+        if (self.bias_auto_tick > bias_auto_mod.stallLimit(cal.layers)) {
+            log.warn("expert-stream: --expert-cache-bias auto: router gaps never completed, keeping the scalar penalty\n", .{});
+            cal.deinit();
+            self.bias_auto = null;
+            return false;
+        }
+        return cal.shouldSample(layer);
+    }
+
+    /// Applies the calibrated per-layer ratio profile once every routed layer is full; keeps the scalar otherwise.
+    pub fn applyBiasAuto(self: *Engine) void {
+        const cal = self.bias_auto orelse return;
+        if (self.cache_bias_per_layer != null or !cal.complete()) return;
+        defer {
+            cal.deinit();
+            self.bias_auto = null;
+        }
+        const ratios = (cal.buildRatios() catch null) orelse {
+            log.info("expert-stream: cache bias auto: no usable router gaps, keeping the scalar penalty\n", .{});
+            return;
+        };
+        const scaled = bias_auto_mod.scaleProfile(self.allocator, ratios, self.cache_bias) catch {
+            self.allocator.free(ratios);
+            return;
+        };
+        if (self.bias_auto_ratios) |old| self.allocator.free(old);
+        self.bias_auto_ratios = ratios;
+        self.cache_bias_per_layer = scaled;
+        bias_auto_mod.saveProfile(ratios, cal.layers, cal.experts, self.bias_auto_key);
+        var mean: f32 = 0;
+        for (scaled) |v| mean += v;
+        log.info("expert-stream: cache bias auto ({s}): applied per-layer profile ({d} layers, mean {d:.2})\n", .{ self.cache_bias_label orelse "preset", scaled.len, mean / @as(f32, @floatFromInt(scaled.len)) });
+    }
+
     pub fn deinit(self: *Engine) void {
         self.abortAsyncTask();
         prepare_ops.stopPrefillTask(self);
         expert_stats.process.engine(false, self.plan.cache_bytes);
         borrow_ops.publishLent(self, 0);
         prefetch_ops.stopPrefetch(self);
+        if (self.cache_bias_per_layer) |bl| self.allocator.free(bl);
+        self.cache_bias_per_layer = null;
+        if (self.bias_auto_ratios) |r| self.allocator.free(r);
+        self.bias_auto_ratios = null;
+        if (self.bias_auto) |cal| cal.deinit();
+        self.bias_auto = null;
         self.drainPendingReaders();
         self.releaseSlabs();
         for (self.layers) |*layer| if (layer.active) layer.cache.deinit();
@@ -1155,3 +1250,31 @@ pub const Engine = struct {
 
     pub const noReady = prepare_mod.noReady;
 };
+
+/// Reads `SUSHI_BIAS_PROFILE`: a text file of f32 values (one per layer, whitespace/comma separated) used by
+/// `cachePenaltyHost` instead of `cache_bias` for the layers it covers. Accepts any finite `(0, 10.0]`.
+/// Null when unset, unreadable, or empty.
+fn biasProfileFromEnv(allocator: std.mem.Allocator) ?[]f32 {
+    const env = std.c.getenv("SUSHI_BIAS_PROFILE") orelse return null;
+    const path = std.mem.span(env);
+    const f = std.c.fopen(env, "r") orelse return null;
+    defer _ = std.c.fclose(f);
+    var buf: [16384]u8 = undefined;
+    const n = std.c.fread(&buf, 1, buf.len, f);
+    var list: std.ArrayList(f32) = .empty;
+    defer list.deinit(allocator);
+    var it = std.mem.tokenizeAny(u8, buf[0..n], " \t\r\n,");
+    const max_env_bias: f32 = 10.0;
+    while (it.next()) |tok| {
+        const v = std.fmt.parseFloat(f32, tok) catch continue;
+        if (!std.math.isFinite(v) or !(v > 0.0) or v > max_env_bias) {
+            log.warn("expert-stream: SUSHI_BIAS_PROFILE value {s} is outside (0, {d}], ignoring the file\n", .{ tok, max_env_bias });
+            return null;
+        }
+        list.append(allocator, v) catch return null;
+    }
+    if (list.items.len == 0) return null;
+    const owned = list.toOwnedSlice(allocator) catch return null;
+    log.info("expert-stream: per-layer cache bias profile {s} ({d} layers)\n", .{ path, owned.len });
+    return owned;
+}

@@ -636,6 +636,9 @@ pub const ModelConfig = struct {
     kv_offload_active: bool = false,
     /// Bytes of the slab pool the load plan reserved for offload (0 when off); the `kv_slab` ledger line commits it.
     kv_offload_slab_bytes: u64 = 0,
+    /// True when `kv_offload_slab_bytes` was pinned by the internal `SUSHI_KV_OFFLOAD_RAM_MB` override
+    /// (must not be auto-shrunk to preserve resident MoE experts).
+    kv_offload_slab_pinned: bool = false,
     /// Auto-context ceiling imposed by available SSD space on `--kv-offload-dir` when `--ctx-size` is auto (`0` = uncapped).
     kv_offload_ssd_ctx_cap: u32 = 0,
 
@@ -1163,6 +1166,30 @@ pub const ModelConfig = struct {
     /// The unresolved `--expert-cache-bias` setting: the launch flag, else the model setting, else `off`.
     pub fn expertCacheBiasSetting(self: *const ModelConfig) model_settings_mod.ExpertCacheBias {
         return model_settings_mod.expert_cache_bias_flag orelse self.overrides.expert_cache_bias orelse .off;
+    }
+
+    /// The SSD prefix-cache layout discriminator for `--expert-cache-bias`: 0 where the layout does not bias picks
+    /// or bias is off, `-bias` (strictly negative, sign bit 1) for auto-calibrated presets (`low|medium|high|max`)
+    /// so auto profiles live in a namespace mathematically disjoint from every legal raw float in `[0, 2]`,
+    /// otherwise `+bias` (strictly positive) for explicit raw scalar overrides.
+    pub fn expertCacheBiasLayoutKey(self: *const ModelConfig) f32 {
+        const traits = @import("arch/config.zig").expertStream(self);
+        if (!traits.cache_bias) return 0;
+        const bias = self.expertCacheBias();
+        if (!(bias > 0)) return 0;
+        if (traits.cache_bias_auto and self.expertCacheBiasAuto()) return -bias;
+        return bias;
+    }
+
+    /// Whether per-layer router-gap auto calibration is active: true on arches with `traits.cache_bias_auto == true`
+    /// for every active named preset (`low|medium|high|max`; legacy `"auto"` aliases to `.medium`), false for `off`
+    /// and explicit raw float overrides (`.raw`).
+    pub fn expertCacheBiasAuto(self: *const ModelConfig) bool {
+        if (!@import("arch/config.zig").expertStream(self).cache_bias_auto) return false;
+        return switch (self.expertCacheBiasSetting()) {
+            .preset => |p| p != .off,
+            .raw => false,
+        };
     }
 
     /// The cache-favoring pick's native router penalty (`--expert-cache-bias`): presets resolve per architecture,

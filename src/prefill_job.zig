@@ -30,6 +30,7 @@ const spec_types = @import("spec_types.zig");
 const registry = @import("arch/registry.zig");
 const generate_mod = @import("generate.zig");
 const exl3 = @import("sushi_exl3");
+const expectError = @import("test_expect.zig").expectError;
 
 const Trunk = trunk.Trunk;
 const Tokenizer = tokenizer_mod.Tokenizer;
@@ -511,8 +512,8 @@ pub const PrefillJob = struct {
         const cp_stride_base: usize = @import("billing/ledger_plan.zig").walkStrideBase(&xfm.config, PREFILL_CHUNK, options.adaptive_chunk_width);
         const raw_ssm_cp_stride: usize = if (!want_ssm_cp)
             0
-        else if (arch_request != null)
-            prefix_arch.requestCheckpointStride()
+        else if (arch_request) |req|
+            prefix_arch.requestCheckpointStride(req) orelse prefill_plan.effectiveSsmCheckpointStride(@intCast(options.ssm_checkpoint_stride), cp_stride_base)
         else
             prefill_plan.effectiveSsmCheckpointStride(@intCast(options.ssm_checkpoint_stride), cp_stride_base);
         const arch_capture_min: usize = if (want_ssm_cp and arch_request == null and (xfm.config.static_prefill_chunk != 0 or cp_stride_base >= 2048))
@@ -525,7 +526,7 @@ pub const PrefillJob = struct {
             raw_ssm_cp_stride;
         // Where a checkpoint is captured: GLM chunks on its chunk grid but keeps points only on the wider
         // restore-point grid; CED archs lift both stride and capture grid together so interior chunks skip the decoder.
-        const cp_grid: usize = if (arch_request != null and want_ssm_cp) prefix_arch.requestCaptureStride() else ssm_cp_stride;
+        const cp_grid: usize = if (want_ssm_cp) (if (arch_request) |req| prefix_arch.requestCaptureStride(req) orelse ssm_cp_stride else ssm_cp_stride) else ssm_cp_stride;
         // Absolute KV position of `prompt_ids[0]`. Warm-path callers (the
         // scheduler after restoring a checkpoint) pass the matched prefix
         // length so the snapshots stamp positions valid in the full original
@@ -620,7 +621,7 @@ pub const PrefillJob = struct {
         const snapshot_backoff = if (prefix_len == 0)
             0
         else if (arch_request != null and want_state_cp)
-            prefix_arch.requestCaptureBackoff(options.ssm_checkpoint_max, ssm_cp_offset, prompt_ids.len)
+            prefix_arch.requestCaptureBackoff(arch_request.?, options.ssm_checkpoint_max, ssm_cp_offset, prompt_ids.len)
         else
             prefill_plan.snapshotBackoffOf(want_state_cp, prefix_len, ssm_cp_offset > 0, arch_config.snapshotBackoff(&xfm.config, arch_config.TokenLookup.from(Tokenizer, tok), prompt_ids) orelse prefill_plan.SSM_SNAPSHOT_BACKOFF);
         const loop_end = prefix_len - snapshot_backoff;
@@ -888,8 +889,9 @@ pub const PrefillJob = struct {
             arch_cooler.macroPrefillChunkMax(xfm, ctx, base_step)
         else
             base_step;
-        var end = if (pack_end) |pe| pe else if (self.arch_request != null)
-            prefix_arch.requestChunkEnd(self.pos, self.loop_end, step_chunk, self.ssm_cp_stride, self.ssm_cp_offset, self.width_is_adaptive)
+        var end = if (pack_end) |pe| pe else if (self.arch_request) |req|
+            prefix_arch.requestChunkEnd(req, self.pos, self.loop_end, step_chunk, self.ssm_cp_stride, self.ssm_cp_offset, self.width_is_adaptive) orelse
+                prefill_plan.chunkEndFor(xfm.config.static_prefill_chunk != 0, self.pos, self.loop_end, step_chunk, self.want_ssm_cp, self.ssm_cp_stride, self.ssm_cp_offset, self.width_is_adaptive)
         else
             prefill_plan.chunkEndFor(xfm.config.static_prefill_chunk != 0, self.pos, self.loop_end, step_chunk, self.want_ssm_cp, self.ssm_cp_stride, self.ssm_cp_offset, self.width_is_adaptive);
         const is_macro_chunk = step_chunk > base_step and (end - self.pos) > base_step;
@@ -1834,7 +1836,7 @@ test "PrefillJob.step returns error.Cancelled on a 1-token prompt and at pos == 
     job1.ssm_cp_offset = 10;
     job1.ssm_checkpoints = .empty;
     job1.options = .{ .cancel_flag = &cancel, .cancelled_checkpoint_sink = &sink };
-    try testing.expectError(error.Cancelled, job1.step(0));
+    try expectError(error.Cancelled, job1.step(0));
     try testing.expectEqual(@as(usize, 0), sink.forwarded);
 
     // pos == loop_end after chunks forwarded: step must abort before closePrefix and salvage forwarded progress.
@@ -1850,7 +1852,7 @@ test "PrefillJob.step returns error.Cancelled on a 1-token prompt and at pos == 
     job2.ssm_checkpoints = .empty;
     job2.ctx = .{ .cache = undefined, .moe_seq_offset = undefined, .ssm_entries = null, .capture_hidden = null, .vision_embeddings = null };
     job2.options = .{ .cancel_flag = &cancel, .cancelled_checkpoint_sink = &sink };
-    try testing.expectError(error.Cancelled, job2.step(0));
+    try expectError(error.Cancelled, job2.step(0));
     try testing.expectEqual(@as(usize, 12), sink.forwarded);
 
     // Cancelled between step() returning .done and finish() (interleaved yieldBeforePrefillFinish):
@@ -1863,7 +1865,7 @@ test "PrefillJob.step returns error.Cancelled on a 1-token prompt and at pos == 
     job3.ssm_cp_offset = 10;
     job3.ssm_checkpoints = .empty;
     job3.options = .{ .cancel_flag = &cancel, .cancelled_checkpoint_sink = &sink };
-    try testing.expectError(error.Cancelled, job3.finish());
+    try expectError(error.Cancelled, job3.finish());
     try testing.expectEqual(.failed, job3.phase);
     try testing.expectEqual(@as(usize, 14), sink.forwarded);
 }
@@ -1923,7 +1925,7 @@ test "PrefillJob.init frees unadopted restored DFlash context on early error or 
         var active_with: usize = 0;
         _ = mlx.mlx_get_active_memory(&active_with);
         try testing.expect(active_with > base_active);
-        try testing.expectError(error.EmptyPrompt, PrefillJob.init(
+        try expectError(error.EmptyPrompt, PrefillJob.init(
             io,
             a,
             &xfm,
@@ -1943,7 +1945,7 @@ test "PrefillJob.init frees unadopted restored DFlash context on early error or 
     // (b) PromptTokenOutOfVocab
     {
         const restored = try makeRestored(a, s);
-        try testing.expectError(error.PromptTokenOutOfVocab, PrefillJob.init(
+        try expectError(error.PromptTokenOutOfVocab, PrefillJob.init(
             io,
             a,
             &xfm,
@@ -1985,7 +1987,7 @@ test "PrefillJob.init frees unadopted restored DFlash context on early error or 
     {
         const restored = try makeRestored(a, s);
         var failing = testing.FailingAllocator.init(a, .{ .fail_index = 0 });
-        try testing.expectError(error.OutOfMemory, PrefillJob.init(
+        try expectError(error.OutOfMemory, PrefillJob.init(
             io,
             failing.allocator(),
             &xfm,
@@ -2045,7 +2047,7 @@ test "PrefillJob transitions to .failed on error in step and allows idempotent d
     );
     defer job.deinit();
     try testing.expectEqual(.stepping, job.phase);
-    try testing.expectError(error.Cancelled, job.step(0));
+    try expectError(error.Cancelled, job.step(0));
     try testing.expectEqual(.failed, job.phase);
     job.deinit();
     try testing.expectEqual(.finished, job.phase);

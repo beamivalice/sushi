@@ -5,6 +5,7 @@ const sched = @import("../arch/sched.zig");
 const Trunk = @import("../trunk.zig").Trunk;
 const Slot = @import("../scheduler.zig").Slot;
 const idx_mod = @import("mistral5_index.zig");
+const expectError = @import("../test_expect.zig").expectError;
 const needsScores = @import("mistral5_mtp.zig").needsScores;
 
 test "mistral5 draft score boundary includes the step and every slot" {
@@ -24,7 +25,7 @@ test "mistral5 packed prefill caps each joined span at the chunk and group limit
     var m: model.Model = undefined;
     m.stream = null;
     xfm.arch_state.mistral5.model = &m;
-    try std.testing.expectEqual(32, native.packedMaxTokens(&xfm));
+    try std.testing.expectEqual(64, native.packedMaxTokens(&xfm));
     xfm.config.static_prefill_chunk = 12;
     try std.testing.expectEqual(12, native.packedMaxTokens(&xfm));
     var loaded: @import("../model_registry.zig").LoadedModel = undefined;
@@ -65,12 +66,12 @@ test "mistral5 packed prefill keeps unequal spans independent and rejects overfl
     var a: model.Request = .{ .limit = 5 };
     var b: model.Request = .{ .limit = 7 };
     var layout: native.PackedLayout = .{ .limit = 12 };
-    try std.testing.expectError(error.Mistral5ContextExceeded, layout.append(&a, 0, 6));
-    try std.testing.expectError(error.Mistral5ContextExceeded, layout.append(&a, 4, 2));
-    try std.testing.expectError(error.Mistral5ContextExceeded, layout.append(&a, std.math.maxInt(usize), 1));
+    try expectError(error.Mistral5ContextExceeded, layout.append(&a, 0, 6));
+    try expectError(error.Mistral5ContextExceeded, layout.append(&a, 4, 2));
+    try expectError(error.Mistral5ContextExceeded, layout.append(&a, std.math.maxInt(usize), 1));
     try std.testing.expectEqual(0, try layout.append(&a, 0, 5));
-    try std.testing.expectError(error.InvalidMistral5Input, layout.append(&a, 0, 1));
-    try std.testing.expectError(error.PackedPrefillUnsupported, layout.append(&b, 0, 8));
+    try expectError(error.InvalidMistral5Input, layout.append(&a, 0, 1));
+    try expectError(error.PackedPrefillUnsupported, layout.append(&b, 0, 8));
     try std.testing.expectEqual(5, try layout.append(&b, 0, 7));
     try std.testing.expectEqual(12, layout.total);
     try std.testing.expect(layout.groups[0].req == &a and layout.groups[0].rows == 5);

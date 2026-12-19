@@ -19,6 +19,7 @@ const pack = @import("pack.zig");
 const quantize = @import("quantize.zig");
 const shard_mod = @import("shard.zig");
 const source = @import("source.zig");
+const expectError = @import("test_expect.zig").expectError;
 
 pub const stq_version = "1";
 const page: usize = shard_mod.page;
@@ -1992,13 +1993,13 @@ test "R2L-07: StqTensorMeta.parse and decodeSpec reject invalid codebook, table,
     ;
     const parsed_ovf = try std.json.parseFromSlice(std.json.Value, t.allocator, overflow_n, .{});
     defer parsed_ovf.deinit();
-    try t.expectError(error.BadStqMetadata, StqTensorMeta.parse(parsed_ovf.value));
+    try expectError(error.BadStqMetadata, StqTensorMeta.parse(parsed_ovf.value));
 
     // Odd byte length in decodeFloatToF32 must return ShapeMismatch instead of bytesAsSlice panic.
     var odd_buf align(8) = [_]u8{ 0, 1, 2 };
     var dst_f32: [1]f32 = undefined;
-    try t.expectError(error.ShapeMismatch, decodeFloatToF32("BF16", &odd_buf, &dst_f32));
-    try t.expectError(error.ShapeMismatch, decodeFloatToF32("F32", &odd_buf, &dst_f32));
+    try expectError(error.ShapeMismatch, decodeFloatToF32("BF16", &odd_buf, &dst_f32));
+    try expectError(error.ShapeMismatch, decodeFloatToF32("F32", &odd_buf, &dst_f32));
 }
 
 test "stq_tensor: parseRuleSpec, parseRecipeJson, and resolveTensorSpec handle mixed rules, precedence, skip, and validation" {
@@ -2019,7 +2020,7 @@ test "stq_tensor: parseRuleSpec, parseRecipeJson, and resolveTensorSpec handle m
     try t.expect(r3.skip);
 
     for ([_][]const u8{ "", "noequals", "=4", "a=", "a=9", "a=4:bogus", "a=4:spec1:", "a=4:spec1:spec1-w16:extra" }) |bad| {
-        try t.expectError(error.BadStqRecipe, parseRuleSpec(bad));
+        try expectError(error.BadStqRecipe, parseRuleSpec(bad));
     }
 
     // JSON recipe parsing and precedence (last match wins; CLI rules override recipe rules).
@@ -2081,20 +2082,20 @@ test "stq_tensor: parseRuleSpec, parseRecipeJson, and resolveTensorSpec handle m
         "{\"rules\":[{\"match\":\"\",\"k\":4}]}",
         "{\"rules\":[{\"match\":\"*\",\"k\":4,\"window\":99}]}",
     };
-    for (bad_recipes) |txt| try t.expectError(error.BadStqRecipe, parseRecipeJson(t.allocator, txt));
+    for (bad_recipes) |txt| try expectError(error.BadStqRecipe, parseRecipeJson(t.allocator, txt));
 
     // Incompatible rate/codebook combinations fail eagerly during resolution.
     const pair1_base = try resolveDecodeSpec(.{ .n = 48 }, .pair1, "", null);
-    try t.expectError(error.Pair1RateUnsupported, resolveRuleSpec(try parseRuleSpec("*=6"), .{ .n = 48 }, pair1_base));
+    try expectError(error.Pair1RateUnsupported, resolveRuleSpec(try parseRuleSpec("*=6"), .{ .n = 48 }, pair1_base));
     const ok_override = try resolveRuleSpec(try parseRuleSpec("*=6:spec1"), .{ .n = 48 }, pair1_base);
     try t.expectEqual(format.Codebook.spec1, ok_override.dec.codebook);
     try t.expectEqual(@as(u32, 96), ok_override.rate.n);
 
     // Direct resolveDecodeSpec callers cannot bypass the 12..16 window floor or select retired codebooks.
-    try t.expectError(error.CodebookUnsupported, resolveDecodeSpec(.{ .n = 64 }, .mcg, "", .w15));
-    try t.expectError(error.CodebookUnsupported, resolveDecodeSpec(.{ .n = 64 }, .mul1, "", .w15));
-    try t.expectError(error.CodebookUnsupported, resolveDecodeSpec(.{ .n = 64 }, .std1, "", .w15));
-    try t.expectError(error.WindowUnsupported, resolveDecodeSpec(.{ .n = 64 }, .spec1, "", .w11));
+    try expectError(error.CodebookUnsupported, resolveDecodeSpec(.{ .n = 64 }, .mcg, "", .w15));
+    try expectError(error.CodebookUnsupported, resolveDecodeSpec(.{ .n = 64 }, .mul1, "", .w15));
+    try expectError(error.CodebookUnsupported, resolveDecodeSpec(.{ .n = 64 }, .std1, "", .w15));
+    try expectError(error.WindowUnsupported, resolveDecodeSpec(.{ .n = 64 }, .spec1, "", .w11));
     for ([_][]const u8{ "mcg", "mul1", "std1", "exl3-mcg", "exl3-mul1", "stq-std1" }) |retired| {
         try t.expect(parseCodebookName(retired) == null);
     }
@@ -2381,7 +2382,7 @@ test "stq_tensor: mixed-precision recipe, 3D stacked/per-slice/shared Hessians, 
     }
     const in_l1 = try std.fmt.allocPrint(t.allocator, "{s}/layer-001.safetensors", .{in_path});
     defer t.allocator.free(in_l1);
-    try t.expectError(error.HessianShapeMismatch, run(t.allocator, io, .{
+    try expectError(error.HessianShapeMismatch, run(t.allocator, io, .{
         .mode = .quantize,
         .in_path = in_l1,
         .out_path = bad_out_path,
@@ -2426,7 +2427,7 @@ test "stq_tensor: readBytesReported names failing tensor and byte size through r
         }
     };
     var cap = Capture{};
-    try t.expectError(error.TruncatedSafetensors, opened.readBytesReported(t.allocator, entries[0], Capture.cb, &cap));
+    try expectError(error.TruncatedSafetensors, opened.readBytesReported(t.allocator, entries[0], Capture.cb, &cap));
     const msg = cap.buf[0..cap.len];
     try t.expect(std.mem.indexOf(u8, msg, "big.experts.weight") != null);
     try t.expect(std.mem.indexOf(u8, msg, "16 bytes") != null);
@@ -2629,7 +2630,7 @@ test "stq_tensor: dequant/verify refuses pair1 with window != 16 even without ta
         const parsed = try std.json.parseFromSlice(std.json.Value, t.allocator, json_txt, .{});
         defer parsed.deinit();
         const meta = try StqTensorMeta.parse(parsed.value);
-        try t.expectError(error.Pair1WindowNot16, meta.decodeSpec());
+        try expectError(error.Pair1WindowNot16, meta.decodeSpec());
     }
 
     // 1b. Retired std1 at n=96 (outside std1 table range) still refuses as CodebookUnsupported first.
@@ -2640,7 +2641,7 @@ test "stq_tensor: dequant/verify refuses pair1 with window != 16 even without ta
         const parsed = try std.json.parseFromSlice(std.json.Value, t.allocator, json_txt, .{});
         defer parsed.deinit();
         const meta = try StqTensorMeta.parse(parsed.value);
-        try t.expectError(error.CodebookUnsupported, meta.decodeSpec());
+        try expectError(error.CodebookUnsupported, meta.decodeSpec());
     }
 
     // 2. End-to-end bento dequant on an existing retired std1 / mcg / mul1 STQ file refuses cleanly with CodebookUnsupported.
@@ -2675,7 +2676,7 @@ test "stq_tensor: dequant/verify refuses pair1 with window != 16 even without ta
         defer t.allocator.free(in_path);
         const out_path = try std.fmt.allocPrint(t.allocator, "{s}/out_{s}", .{ tmp_path, rm.fname });
         defer t.allocator.free(out_path);
-        try t.expectError(error.CodebookUnsupported, run(t.allocator, io, .{
+        try expectError(error.CodebookUnsupported, run(t.allocator, io, .{
             .mode = .dequantize,
             .in_path = in_path,
             .out_path = out_path,
@@ -2698,7 +2699,7 @@ test "stq_tensor: dequant/verify refuses pair1 with window != 16 even without ta
         defer t.allocator.free(in_path);
         const out_path = try std.fmt.allocPrint(t.allocator, "{s}/out_corrupt_pair1_w12.safetensors", .{tmp_path});
         defer t.allocator.free(out_path);
-        try t.expectError(error.Pair1WindowNot16, run(t.allocator, io, .{
+        try expectError(error.Pair1WindowNot16, run(t.allocator, io, .{
             .mode = .dequantize,
             .in_path = in_path,
             .out_path = out_path,

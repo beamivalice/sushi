@@ -13,6 +13,7 @@
 //! Pure MLX-free leaf module.
 const std = @import("std");
 const dsv41_config = @import("dsv41_config.zig");
+const expectError = @import("../test_expect.zig").expectError;
 
 pub const format = "exl3-mlx-deepseek-short-text-v1";
 /// Any target set beyond `wq_a` + `wo_b`: a format older loaders refuse.
@@ -722,13 +723,13 @@ test "dsv41 lora: every mismatch between config, payload and model is refused by
     const a = testing.allocator;
     const f = try fakeAdapter(2, &.{ 1, 2 }, false, "");
     defer f.deinit();
-    try testing.expectError(error.LoraShape, parse(a, f.config, f.payload, null, .{ .dim = 8, .q_lora = 5, .o_in = 6, .layers = 4 }));
-    try testing.expectError(error.LoraShape, parse(a, f.config, f.payload, null, .{ .dim = 8, .q_lora = 4, .o_in = 7, .layers = 4 }));
-    try testing.expectError(error.LoraLayerOutOfRange, parse(a, f.config, f.payload, null, .{ .dim = 8, .q_lora = 4, .o_in = 6, .layers = 2 }));
+    try expectError(error.LoraShape, parse(a, f.config, f.payload, null, .{ .dim = 8, .q_lora = 5, .o_in = 6, .layers = 4 }));
+    try expectError(error.LoraShape, parse(a, f.config, f.payload, null, .{ .dim = 8, .q_lora = 4, .o_in = 7, .layers = 4 }));
+    try expectError(error.LoraLayerOutOfRange, parse(a, f.config, f.payload, null, .{ .dim = 8, .q_lora = 4, .o_in = 6, .layers = 2 }));
     const bad = try a.dupe(u8, f.payload);
     defer a.free(bad);
     bad[bad.len - 1] ^= 1;
-    try testing.expectError(error.LoraChecksum, parse(a, f.config, bad, null, toy));
+    try expectError(error.LoraChecksum, parse(a, f.config, bad, null, toy));
 
     const Case = struct { from: []const u8, to: []const u8, err: Error };
     for ([_]Case{
@@ -749,10 +750,10 @@ test "dsv41 lora: every mismatch between config, payload and model is refused by
         const cfg = try std.mem.replaceOwned(u8, a, f.config, cs.from, cs.to);
         defer a.free(cfg);
         try testing.expect(!std.mem.eql(u8, cfg, f.config));
-        try testing.expectError(cs.err, parse(a, cfg, f.payload, null, toy));
+        try expectError(cs.err, parse(a, cfg, f.payload, null, toy));
     }
-    try testing.expectError(error.LoraConfigMalformed, parse(a, "[1]", f.payload, null, toy));
-    try testing.expectError(error.LoraConfigMalformed, parse(a, "{\"format\":", f.payload, null, toy));
+    try expectError(error.LoraConfigMalformed, parse(a, "[1]", f.payload, null, toy));
+    try expectError(error.LoraConfigMalformed, parse(a, "{\"format\":", f.payload, null, toy));
 }
 
 test "dsv41 lora: a NaN, an F16 factor or a gap in the data is refused" {
@@ -769,7 +770,7 @@ test "dsv41 lora: a NaN, an F16 factor or a gap in the data is refused" {
         @memcpy(f.payload[at .. at + cs.to.len], cs.to);
         const cfg = try restamp(f.config, f.payload);
         defer a.free(cfg);
-        try testing.expectError(cs.err, parse(a, cfg, f.payload, null, toy));
+        try expectError(cs.err, parse(a, cfg, f.payload, null, toy));
     }
     const f = try fakeAdapter(2, &.{0}, false, "");
     defer f.deinit();
@@ -777,7 +778,7 @@ test "dsv41 lora: a NaN, an F16 factor or a gap in the data is refused" {
     std.mem.writeInt(u32, f.payload[f.payload.len - 4 ..][0..4], nan, .little);
     const cfg = try restamp(f.config, f.payload);
     defer a.free(cfg);
-    try testing.expectError(error.LoraNonFinite, parse(a, cfg, f.payload, null, toy));
+    try expectError(error.LoraNonFinite, parse(a, cfg, f.payload, null, toy));
 }
 
 fn restamp(config: []const u8, payload: []const u8) ![]u8 {
@@ -804,8 +805,8 @@ test "dsv41 lora: trainer_state.json must name the same payload and config" {
     ad.deinit();
     const other = try std.fmt.allocPrint(a, "{{\"files\":{{\"adapter.safetensors\":\"{s}\"}}}}", .{&std.fmt.bytesToHex(cs, .lower)});
     defer a.free(other);
-    try testing.expectError(error.LoraTrainerState, parse(a, f.config, f.payload, other, toy));
-    try testing.expectError(error.LoraTrainerState, parse(a, f.config, f.payload, "{\"files\":{}}", toy));
+    try expectError(error.LoraTrainerState, parse(a, f.config, f.payload, other, toy));
+    try expectError(error.LoraTrainerState, parse(a, f.config, f.payload, "{\"files\":{}}", toy));
 }
 
 test "dsv41 lora: load reads the adapter directory and names a missing file" {
@@ -818,9 +819,9 @@ test "dsv41 lora: load reads the adapter directory and names a missing file" {
     try tmp.dir.createDirPath(io, "ad");
     const root = try tmp.dir.realPathFileAlloc(io, "ad", a);
     defer a.free(root);
-    try testing.expectError(error.LoraConfigMissing, load(a, io, root, toy));
+    try expectError(error.LoraConfigMissing, load(a, io, root, toy));
     try tmp.dir.writeFile(io, .{ .sub_path = "ad/adapter_config.json", .data = f.config });
-    try testing.expectError(error.LoraPayloadMissing, load(a, io, root, toy));
+    try expectError(error.LoraPayloadMissing, load(a, io, root, toy));
     try tmp.dir.writeFile(io, .{ .sub_path = "ad/adapter.safetensors", .data = f.payload });
     var ad = try load(a, io, root, toy);
     defer ad.deinit();
@@ -894,12 +895,12 @@ test "dsv41 lora wide: config and payload mismatches are refused by name" {
     const a = testing.allocator;
     const f = try fakeWide(2, &.{ 1, 2 }, &all_targets, false, "");
     defer f.deinit();
-    try testing.expectError(error.LoraShape, parse(a, f.config, f.payload, null, blk: {
+    try expectError(error.LoraShape, parse(a, f.config, f.payload, null, blk: {
         var g = toy_wide;
         g.inter = 6;
         break :blk g;
     }));
-    try testing.expectError(error.LoraShape, parse(a, f.config, f.payload, null, blk: {
+    try expectError(error.LoraShape, parse(a, f.config, f.payload, null, blk: {
         var g = toy_wide;
         g.q_out = 10;
         break :blk g;
@@ -919,16 +920,16 @@ test "dsv41 lora wide: config and payload mismatches are refused by name" {
         const cfg = try std.mem.replaceOwned(u8, a, f.config, cs.from, cs.to);
         defer a.free(cfg);
         try testing.expect(!std.mem.eql(u8, cfg, f.config));
-        try testing.expectError(cs.err, parse(a, cfg, f.payload, null, toy_wide));
+        try expectError(cs.err, parse(a, cfg, f.payload, null, toy_wide));
     }
     const s = try fakeWide(2, &.{1}, &.{ .wkv, .wo_b, .wq_a }, false, "");
     defer s.deinit();
     const more = try std.mem.replaceOwned(u8, a, s.config, "[\"wkv\",", "[\"shexp_w1\",\"wkv\",");
     defer a.free(more);
-    try testing.expectError(error.LoraKeys, parse(a, more, s.payload, null, toy_wide));
+    try expectError(error.LoraKeys, parse(a, more, s.payload, null, toy_wide));
     const r = try std.mem.replaceOwned(u8, a, s.config, "\"expert_adapter_layers\":[]", "\"expert_adapter_layers\":[1]");
     defer a.free(r);
-    try testing.expectError(error.LoraRoutedConfig, parse(a, r, s.payload, null, toy_wide));
+    try expectError(error.LoraRoutedConfig, parse(a, r, s.payload, null, toy_wide));
 }
 
 test "R2L-08: dsv41_lora parse rejects alpha overflowing f32 scale to +inf or underflowing to 0" {
@@ -939,10 +940,10 @@ test "R2L-08: dsv41_lora parse rejects alpha overflowing f32 scale to +inf or un
     const cfg_inf = try std.mem.replaceOwned(u8, a, f.config, "\"alpha\":32.0", "\"alpha\":1e300");
     defer a.free(cfg_inf);
     try testing.expect(!std.mem.eql(u8, cfg_inf, f.config));
-    try testing.expectError(error.LoraAlpha, parse(a, cfg_inf, f.payload, null, toy));
+    try expectError(error.LoraAlpha, parse(a, cfg_inf, f.payload, null, toy));
 
     const cfg_zero = try std.mem.replaceOwned(u8, a, f.config, "\"alpha\":32.0", "\"alpha\":1e-100");
     defer a.free(cfg_zero);
     try testing.expect(!std.mem.eql(u8, cfg_zero, f.config));
-    try testing.expectError(error.LoraAlpha, parse(a, cfg_zero, f.payload, null, toy));
+    try expectError(error.LoraAlpha, parse(a, cfg_zero, f.payload, null, toy));
 }

@@ -27,6 +27,7 @@ const encode = @import("encode.zig");
 const drv = @import("stq_driver.zig");
 const metal_ctx = @import("metal_ctx.zig");
 const pair_search = @import("pair_search.zig");
+const expectError = @import("test_expect.zig").expectError;
 
 const hy4_config = host.hy4_config;
 const census = host.hy4_census;
@@ -552,8 +553,8 @@ test "hy4 convert: the release-layout tiny's 32-wide experts are refused by name
     const root = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
     const out_dir = try std.fmt.allocPrint(a, "{s}/pack", .{root});
     defer a.free(out_dir);
-    try testing.expectError(error.Hy4ExpertsOffGrid, run(a, io, .{ .model_dir = std.mem.span(src_env), .out_dir = out_dir, .rate = .{ .n = 64 }, .codes = .synthetic, .version = "test" }, null));
-    try testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "pack", .{}));
+    try expectError(error.Hy4ExpertsOffGrid, run(a, io, .{ .model_dir = std.mem.span(src_env), .out_dir = out_dir, .rate = .{ .n = 64 }, .codes = .synthetic, .version = "test" }, null));
+    try expectError(error.FileNotFound, tmp.dir.statFile(io, "pack", .{}));
 }
 
 /// A whole pack file, its header parsed.
@@ -1128,7 +1129,7 @@ test "hy4 convert: a capture at f32 products (mlp-in-LL.f32) gives its BF16 twin
     }
     var both = opts;
     both.out_dir = paths[2];
-    try testing.expectError(error.CaptureRowsAmbiguous, run(a, io, both, null));
+    try expectError(error.CaptureRowsAmbiguous, run(a, io, both, null));
     var out_dir = try std.Io.Dir.cwd().openDir(io, paths[2], .{ .iterate = true });
     var it_out = out_dir.iterate();
     try testing.expect(try it_out.next(io) == null);
@@ -1191,9 +1192,9 @@ test "hy4 convert: --resume keeps the shards of this revision and writes the res
         }
     }
     var cut = Options{ .model_dir = src_root, .out_dir = paths[2], .rate = .{ .n = 64 }, .codes = .identity_hessian, .version = "test" };
-    try testing.expectError(error.OutputNotEmpty, run(a, io, cut, null));
+    try expectError(error.OutputNotEmpty, run(a, io, cut, null));
     cut.resuming = true;
-    try testing.expectError(error.ResumePackComplete, run(a, io, cut, null));
+    try expectError(error.ResumePackComplete, run(a, io, cut, null));
     // Cut where a run can stop: before the config and index, an expert shard and a trunk shard not yet written.
     var eb: [64]u8 = undefined;
     var tb: [64]u8 = undefined;
@@ -1201,7 +1202,7 @@ test "hy4 convert: --resume keeps the shards of this revision and writes the res
     for (dropped) |f| try b_dir.deleteFile(io, f);
     var other = cut;
     other.rate = .{ .n = 48 };
-    try testing.expectError(error.ResumeRevisionMismatch, run(a, io, other, null));
+    try expectError(error.ResumeRevisionMismatch, run(a, io, other, null));
     const resumed = try run(a, io, cut, null);
     var files: usize = 0;
     var it = a_dir.iterate();
@@ -1500,7 +1501,7 @@ test "hy4 convert: a capture missing a tapped sum or a layer's rows is refused b
             defer cd.close(io);
             try cd.deleteFile(io, cs.drop);
         }
-        try testing.expectError(cs.err, run(a, io, .{ .model_dir = src_root, .out_dir = paths[1], .rate = .{ .n = 64 }, .codes = .capture, .capture_dir = paths[0], .version = "test" }, null));
+        try expectError(cs.err, run(a, io, .{ .model_dir = src_root, .out_dir = paths[1], .rate = .{ .n = 64 }, .codes = .capture, .capture_dir = paths[0], .version = "test" }, null));
         var out = try std.Io.Dir.cwd().openDir(io, paths[1], .{ .iterate = true });
         defer out.close(io);
         var oit = out.iterate();
@@ -1718,9 +1719,9 @@ test "hy4 convert: --resume across the two orders is refused by name, in both di
     cut.only_layers = null;
     cut.resuming = true;
     cut.out_dir = paths[1];
-    try testing.expectError(error.ResumeTileOrderMismatch, run(a, io, cut, null));
+    try expectError(error.ResumeTileOrderMismatch, run(a, io, cut, null));
     cut.out_dir = paths[2];
-    try testing.expectError(error.ResumeTileOrderMismatch, runLayout(a, io, cut, null, false));
+    try expectError(error.ResumeTileOrderMismatch, runLayout(a, io, cut, null, false));
 }
 
 test "hy4 convert: --resume into a missing, empty, or shardless --out refuses with ResumeNothingToResume and creates nothing" {
@@ -1775,15 +1776,15 @@ test "hy4 convert: --resume into a missing, empty, or shardless --out refuses wi
     const missing = try std.fmt.allocPrint(a, "{s}/missing", .{root});
     defer a.free(missing);
     const base_opts: Options = .{ .model_dir = model_dir, .out_dir = missing, .rate = .{ .n = 64 }, .codes = .synthetic, .version = "test", .resuming = true };
-    try testing.expectError(error.ResumeNothingToResume, run(a, io, base_opts, null));
-    try testing.expectError(error.FileNotFound, tmp.dir.access(io, "missing", .{}));
+    try expectError(error.ResumeNothingToResume, run(a, io, base_opts, null));
+    try expectError(error.FileNotFound, tmp.dir.access(io, "missing", .{}));
 
     try tmp.dir.createDirPath(io, "empty");
     const empty_out = try std.fmt.allocPrint(a, "{s}/empty", .{root});
     defer a.free(empty_out);
     var empty_opts = base_opts;
     empty_opts.out_dir = empty_out;
-    try testing.expectError(error.ResumeNothingToResume, run(a, io, empty_opts, null));
+    try expectError(error.ResumeNothingToResume, run(a, io, empty_opts, null));
 
     try tmp.dir.createDirPath(io, "stray");
     try tmp.dir.writeFile(io, .{ .sub_path = "stray/notes.txt", .data = "x" });
@@ -1791,7 +1792,7 @@ test "hy4 convert: --resume into a missing, empty, or shardless --out refuses wi
     defer a.free(stray_out);
     var stray_opts = base_opts;
     stray_opts.out_dir = stray_out;
-    try testing.expectError(error.ResumeNothingToResume, run(a, io, stray_opts, null));
+    try expectError(error.ResumeNothingToResume, run(a, io, stray_opts, null));
 
     try tmp.dir.createDirPath(io, "done");
     try tmp.dir.writeFile(io, .{ .sub_path = "done/config.json", .data = "{}" });
@@ -1799,7 +1800,7 @@ test "hy4 convert: --resume into a missing, empty, or shardless --out refuses wi
     defer a.free(done_out);
     var done_opts = base_opts;
     done_opts.out_dir = done_out;
-    try testing.expectError(error.ResumePackComplete, run(a, io, done_opts, null));
+    try expectError(error.ResumePackComplete, run(a, io, done_opts, null));
 
     // Regression: --resume refuses a truncated shard whose on-disk payload is shorter than data_offsets.
     const trunc_out = try std.fmt.allocPrint(a, "{s}/trunc-pack", .{root});
@@ -1815,7 +1816,7 @@ test "hy4 convert: --resume into a missing, empty, or shardless --out refuses wi
     try od.writeFile(io, .{ .sub_path = globals_file, .data = full[0 .. full.len - 1] });
     var res_opts = write_opts;
     res_opts.resuming = true;
-    try testing.expectError(error.TruncatedSafetensors, run(a, io, res_opts, null));
+    try expectError(error.TruncatedSafetensors, run(a, io, res_opts, null));
 }
 
 test "hy4 convert: revisionId hashes pin_pass, expert_dec window/table, and per-layer capture inputs" {

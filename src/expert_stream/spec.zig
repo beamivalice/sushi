@@ -98,7 +98,7 @@ pub fn SpecFor(comptime Engine: type) type {
         /// store is not quantized.
         pub fn specRoute(self: *Engine, layer_index: u16) !?SpecRoute {
             const layer = routeLayer(self, layer_index) orelse return null;
-            try layer.refreshSpec(self.allocator, self.s, self.cache_bias);
+            try layer.refreshSpec(self.allocator, self.s, self.layerBias(layer_index));
             var operands: [quant.component_count]mlx.mlx_array = @splat(.{ .ctx = null });
             for (layer.slabs, 0..) |operand, ci| operands[ci] = operand.array;
             return .{ .slots = layer.spec_slots, .raw = layer.spec_raw, .starved = layer.cache.swap_starved, .host = layer.spec_host, .operands = operands };
@@ -109,7 +109,7 @@ pub fn SpecFor(comptime Engine: type) type {
         /// resident (its own GPU map) or not rate-grouped.
         pub fn specGrouped(self: *Engine, layer_index: u16) !?GroupedSpec {
             const layer = groupedLayer(self, layer_index) orelse return null;
-            try layer.refreshSpec(self.allocator, self.s, self.cache_bias);
+            try layer.refreshSpec(self.allocator, self.s, self.layerBias(layer_index));
             return .{ .slots = layer.spec_slots, .host = layer.spec_host, .bank = &layer.grouped.?.cache_ragged };
         }
 
@@ -209,7 +209,7 @@ pub fn SpecFor(comptime Engine: type) type {
                 } else if (target.spec_slots.ctx != null) {
                     target.spec_dirty = true;
                 }
-                try target.refreshSpec(self.allocator, self.s, self.cache_bias);
+                try target.refreshSpec(self.allocator, self.s, self.layerBias(li));
                 _ = layer;
             }
         }
@@ -268,8 +268,9 @@ pub fn SpecFor(comptime Engine: type) type {
         /// The pick-score penalty `--expert-cache-bias` gives a layer's decode-width router (f32 `[experts]`); null where
         /// `biasedLayer` is.
         pub fn cachePenalty(self: *Engine, layer_index: u16) !?mlx.mlx_array {
+            self.applyBiasAuto();
             const layer = biasedLayer(self, layer_index) orelse return null;
-            try layer.refreshSpec(self.allocator, self.s, self.cache_bias);
+            try layer.refreshSpec(self.allocator, self.s, self.layerBias(layer_index));
             if (layer.spec_pen.ctx == null) return null;
             biasEngaged(self);
             return layer.spec_pen;
@@ -278,10 +279,11 @@ pub fn SpecFor(comptime Engine: type) type {
         /// `cachePenalty`'s scores written into `out` (f32 `[experts]`) for a forward that makes its own array of them, a
         /// planned forward's host ask (D102); false where `biasedLayer` is null. No GPU map is made.
         pub fn cachePenaltyHost(self: *Engine, layer_index: u16, out: []f32) !bool {
+            self.applyBiasAuto();
             const layer = biasedLayer(self, layer_index) orelse return false;
             try layer.refreshSpecHost(self.allocator);
             if (out.len != layer.spec_host.len) return error.ExpertPenaltyWidth;
-            plan_mod.biasPenalty(layer.spec_host, self.cache_bias, out);
+            plan_mod.biasPenalty(layer.spec_host, self.layerBias(layer_index), out);
             biasEngaged(self);
             return true;
         }

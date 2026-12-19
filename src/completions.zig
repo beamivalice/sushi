@@ -22,6 +22,7 @@ const bills_policy = @import("billing/policy.zig");
 const io_util = @import("io_util.zig");
 const sampler = @import("sampler.zig");
 const server_state = @import("server_state.zig");
+const expectError = @import("test_expect.zig").expectError;
 
 const Conn = http_conn.Conn;
 const Tokenizer = tokenizer_mod.Tokenizer;
@@ -1084,8 +1085,8 @@ test "idsJob: a host's token ids refuse an empty or full prompt, clamp max_token
     lm.dflash = &head;
     const ids: [64]u32 = @splat(7);
     const eos = [_]u32{2};
-    try testing.expectError(error.EmptyPrompt, idsJob(&lm, ids[0..0], 8, .{}, &eos, false));
-    try testing.expectError(error.PromptExceedsContext, idsJob(&lm, &ids, 8, .{}, &eos, false));
+    try expectError(error.EmptyPrompt, idsJob(&lm, ids[0..0], 8, .{}, &eos, false));
+    try expectError(error.PromptExceedsContext, idsJob(&lm, &ids, 8, .{}, &eos, false));
     const job = try idsJob(&lm, ids[0..60], 100, .{ .temperature = 0.5 }, &eos, false);
     try testing.expectEqual(@as(u32, 4), job.max_tokens);
     try testing.expectEqual(@as(f32, 0.5), job.sampling.temperature);

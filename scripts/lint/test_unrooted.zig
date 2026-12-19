@@ -36,6 +36,7 @@ const roots = [_][]const u8{
     "encoder/root.zig",
     "sushibar_main.zig",
     "device.zig",
+    "webp/root.zig",
 };
 
 pub fn check(arena: std.mem.Allocator, tree: *const Ast, report: rule.Report) !void {

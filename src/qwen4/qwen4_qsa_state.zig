@@ -13,6 +13,7 @@ const round_cost_mod = @import("../round_cost.zig");
 const log = @import("../log.zig");
 const testing = std.testing;
 const test_support = @import("../test_support.zig");
+const expectError = @import("../test_expect.zig").expectError;
 const testTrunk = test_support.testTrunk;
 const attn256MaxDiff = test_support.attn256MaxDiff;
 const attn256RandBf16 = test_support.attn256RandBf16;
@@ -4119,8 +4120,8 @@ pub fn sliceQsaHistoryOntoCheckpoint(dst: *SSMCheckpoint, src: *const SSMCheckpo
 }
 
 test "checkQsaCompressRatio: a ratio the ring cannot hold is refused by name" {
-    try std.testing.expectError(error.UnsupportedQsaCompressRatio, checkQsaCompressRatio(0));
-    try std.testing.expectError(error.UnsupportedQsaCompressRatio, checkQsaCompressRatio(@intCast(QSA_MAX_COMPRESS_RATIO + 1)));
+    try expectError(error.UnsupportedQsaCompressRatio, checkQsaCompressRatio(0));
+    try expectError(error.UnsupportedQsaCompressRatio, checkQsaCompressRatio(@intCast(QSA_MAX_COMPRESS_RATIO + 1)));
     try checkQsaCompressRatio(@intCast(QSA_MAX_COMPRESS_RATIO));
 }
 
@@ -4561,7 +4562,6 @@ test "qsa rollback: a partial accept keeps the raw-key buffer and re-slices to k
 
 test "qsa rollback: a rollback that reaches past the ring is a named error, not a negative slice" {
     try mlx.requireGpu();
-    const t = std.testing;
     const s = mlx.gpuStream();
     const hd: c_int = 16;
     const ratio: c_int = 4;
@@ -4578,7 +4578,7 @@ test "qsa rollback: a rollback that reaches past the ring is a named error, not 
     qsaAccel(&entry).pooled_blocks = 11;
     entry.qsa_hist_rows = 46;
 
-    try t.expectError(error.QsaRollbackBeyondRing, ssmRollbackFromCapture(&entry, 0, 16, s));
+    try expectError(error.QsaRollbackBeyondRing, ssmRollbackFromCapture(&entry, 0, 16, s));
 }
 
 test "checkpointQsaCoversPos: a bank-less leftover does not cover pos" {
@@ -5629,7 +5629,7 @@ test "QSA checkpoint copy failure preserves the destination pooled bank" {
     const original = dst.layers[0].qsa_pooled.ctx;
     mlx.fault.arm(1);
     defer mlx.fault.disarm();
-    try testing.expectError(error.MlxError, sliceQsaHistoryOntoCheckpoint(&dst, &src, 8, s));
+    try expectError(error.MlxError, sliceQsaHistoryOntoCheckpoint(&dst, &src, 8, s));
     try testing.expect(mlx.fault.didFire());
     try testing.expectEqual(original, dst.layers[0].qsa_pooled.ctx);
     try testing.expectEqualSlices(c_int, &shape, mlx.getShape(dst.layers[0].qsa_pooled));
@@ -5927,7 +5927,7 @@ test "commitQsaHistoryToLatest drops partial pooled banks on mid-layer failure a
                 _ = mlx.takeError(&buf);
             }
         }
-        try testing.expectError(error.MlxError, commitQsaHistoryToLatest(&cps, &live, s));
+        try expectError(error.MlxError, commitQsaHistoryToLatest(&cps, &live, s));
         try testing.expect(!mlx.engine.fault.armed());
         errdefer std.debug.print("commitQsaHistoryToLatest partial failure: hasQsaPooled={} l0_null={} l1_null={}\n", .{ checkpointHasQsaPooled(&cps[0]), cps[0].layers[0].qsa_pooled.ctx == null, cps[0].layers[1].qsa_pooled.ctx == null });
         try testing.expect(!checkpointHasQsaPooled(&cps[0]));
@@ -5986,7 +5986,7 @@ test "commitQsaHistoryToLatest drops partial pooled banks on mid-layer failure a
 
         mlx.fault.arm(eval_call);
         defer mlx.fault.disarm();
-        try testing.expectError(error.MlxError, attachQsaHistoryToLatest(&cps, &live, s));
+        try expectError(error.MlxError, attachQsaHistoryToLatest(&cps, &live, s));
         try testing.expect(mlx.fault.didFire());
         try testing.expect(!checkpointHasQsaPooled(&cps[1]));
         try testing.expect(checkpointHasQsaPooled(&cps[0]));
@@ -6215,7 +6215,7 @@ test "a capacity buffer an append finds off MLX's page grid is refused, never wr
     var view: mlx.mlx_array = .{ .ctx = null };
     defer _ = mlx.mlx_array_free(view);
     var count: c_int = 1000;
-    try testing.expectError(error.InPlaceBufferOffPageGrid, capBufAppend(s, &buf, &view, &count, row, 1, .{ .end = 1100 }, 1));
+    try expectError(error.InPlaceBufferOffPageGrid, capBufAppend(s, &buf, &view, &count, row, 1, .{ .end = 1100 }, 1));
 }
 
 test "R2L-01: sliceQsaHistoryOntoCheckpoint preserves core QSA qsa_pooled when loop extra K/V sits in conv_state" {
@@ -6562,7 +6562,7 @@ test "unpackLoopGdnBlob rejects corrupt headers without trapping" {
         fn run(le_in: *LoopLayerExtra, bytes: []const u8, st: mlx.mlx_stream) !void {
             const arr = try mlx.newData(bytes.ptr, &[_]c_int{@intCast(bytes.len)}, .uint8);
             defer _ = mlx.mlx_array_free(arr);
-            try testing.expectError(error.MlxError, unpackLoopGdnBlob(le_in, arr, st));
+            try expectError(error.MlxError, unpackLoopGdnBlob(le_in, arr, st));
         }
     }.run;
 
@@ -6631,7 +6631,7 @@ test "ensureLoopLayerExtra OOM leaves extra_kv null (no double-free) and frees p
 
         // Fail the next allocation inside KVCache.initWithConfig.
         fa.fail_index = fa.alloc_index;
-        try testing.expectError(error.OutOfMemory, ensureLoopLayerExtra(&entry, alloc, 2, cfg_b));
+        try expectError(error.OutOfMemory, ensureLoopLayerExtra(&entry, alloc, 2, cfg_b));
         try testing.expect(le.extra_kv == null);
     }
 
@@ -6644,7 +6644,7 @@ test "ensureLoopLayerExtra OOM leaves extra_kv null (no double-free) and frees p
         try mlx.check(mlx.mlx_ones(&le.pending_a, &[_]c_int{ 2, 4 }, 2, .float32, s));
         try mlx.check(mlx.mlx_ones(&le.pending_b, &[_]c_int{ 2, 4 }, 2, .float32, s));
 
-        try testing.expectError(error.OutOfMemory, ensureLoopLayerExtra(&entry, testing.failing_allocator, 2, null));
+        try expectError(error.OutOfMemory, ensureLoopLayerExtra(&entry, testing.failing_allocator, 2, null));
         try testing.expect(loopExtraOf(&entry) == null);
     }
 }
@@ -6662,7 +6662,7 @@ test "deephunt: unpackPendingLoopExtra rejects loop pass-count mismatch and asym
         try mlx.check(mlx.mlx_ones(&le.pending_a, &[_]c_int{ 2, 2, 8, 16 }, 4, .bfloat16, s));
         try mlx.check(mlx.mlx_ones(&le.pending_b, &[_]c_int{ 2, 2, 8, 16 }, 4, .bfloat16, s));
         le.pending_is_qsa = true;
-        try testing.expectError(error.MlxError, unpackPendingLoopExtra(&entry, s));
+        try expectError(error.MlxError, unpackPendingLoopExtra(&entry, s));
         try testing.expect(!le.extra_kv.?.entries[0].initialized);
     }
 
@@ -6674,7 +6674,7 @@ test "deephunt: unpackPendingLoopExtra rejects loop pass-count mismatch and asym
         try mlx.check(mlx.mlx_ones(&le.pending_a, &[_]c_int{ 2, 2, 8, 16 }, 4, .bfloat16, s));
         try mlx.check(mlx.mlx_ones(&le.pending_b, &[_]c_int{ 1, 2, 8, 16 }, 4, .bfloat16, s));
         le.pending_is_qsa = true;
-        try testing.expectError(error.MlxError, unpackPendingLoopExtra(&entry, s));
+        try expectError(error.MlxError, unpackPendingLoopExtra(&entry, s));
     }
 
     // 3. Core GDN stacked extra-pass state with E=2 unpacked into E=1 slot must return an error, not silently succeed.
@@ -6685,7 +6685,7 @@ test "deephunt: unpackPendingLoopExtra rejects loop pass-count mismatch and asym
         try mlx.check(mlx.mlx_ones(&le.pending_a, &[_]c_int{ 2, 3, 8 }, 3, .bfloat16, s));
         try mlx.check(mlx.mlx_ones(&le.pending_b, &[_]c_int{ 2, 2, 4, 4 }, 4, .float32, s));
         le.pending_is_qsa = false;
-        try testing.expectError(error.MlxError, unpackPendingLoopExtra(&entry, s));
+        try expectError(error.MlxError, unpackPendingLoopExtra(&entry, s));
         try testing.expect(!le.extra_ssm[0].initialized);
     }
 
@@ -6697,14 +6697,14 @@ test "deephunt: unpackPendingLoopExtra rejects loop pass-count mismatch and asym
         var v_bf = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(v_bf);
         try mlx.check(mlx.mlx_ones(&v_bf, &[_]c_int{ 1, 2, 8, 16 }, 4, .bfloat16, s));
-        try testing.expectError(error.MlxError, sliceExtraKvToPos(a, k_u8, v_bf, 4, s));
-        try testing.expectError(error.MlxError, splitExtraKvForDisk(a, k_u8, v_bf, s));
+        try expectError(error.MlxError, sliceExtraKvToPos(a, k_u8, v_bf, 4, s));
+        try expectError(error.MlxError, splitExtraKvForDisk(a, k_u8, v_bf, s));
 
         var k_f32 = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(k_f32);
         try mlx.check(mlx.mlx_ones(&k_f32, &[_]c_int{ 1, 2, 8, 16 }, 4, .float32, s));
-        try testing.expectError(error.MlxError, sliceExtraKvToPos(a, k_f32, v_bf, 4, s));
-        try testing.expectError(error.MlxError, splitExtraKvForDisk(a, k_f32, v_bf, s));
+        try expectError(error.MlxError, sliceExtraKvToPos(a, k_f32, v_bf, 4, s));
+        try expectError(error.MlxError, splitExtraKvForDisk(a, k_f32, v_bf, s));
 
         var entry: SSMCacheEntry = .{ .conv_state = .{ .ctx = null }, .ssm_state = .{ .ctx = null }, .initialized = false };
         defer ssmFreeQsaState(&entry);
@@ -6712,7 +6712,7 @@ test "deephunt: unpackPendingLoopExtra rejects loop pass-count mismatch and asym
         try mlx.check(mlx.mlx_ones(&le.pending_a, &[_]c_int{ 1, 2, 8, 16 }, 4, .float32, s));
         try mlx.check(mlx.mlx_ones(&le.pending_b, &[_]c_int{ 1, 2, 8, 16 }, 4, .bfloat16, s));
         le.pending_is_qsa = true;
-        try testing.expectError(error.MlxError, unpackPendingLoopExtra(&entry, s));
+        try expectError(error.MlxError, unpackPendingLoopExtra(&entry, s));
     }
 }
 
@@ -6984,7 +6984,7 @@ test "sliceQsaHistoryOntoCheckpoint refuses a loop slice past the source's rows 
     dst_layers[1] = .{ .conv_state = .{ .ctx = null }, .ssm_state = .{ .ctx = null }, .initialized = false, .qsa_ratio = 4, .qsa_rows = 0 };
     var dst: SSMCheckpoint = .{ .pos = 24, .layers = dst_layers };
     defer dst.deinit(a);
-    try t.expectError(error.QsaHistoryGap, sliceQsaHistoryOntoCheckpoint(&dst, &src, 24, s));
+    try expectError(error.QsaHistoryGap, sliceQsaHistoryOntoCheckpoint(&dst, &src, 24, s));
     // Layer 0 succeeded before layer 1 failed; rollback must leave layer 0 untouched.
     try t.expect(dst.layers[0].conv_state.ctx == null);
     try t.expect(dst.layers[0].ssm_state.ctx == null);
@@ -7021,7 +7021,7 @@ test "sliceQsaHistoryOntoCheckpoint preserves dst pre-existing aux_state leftove
     var dst: SSMCheckpoint = .{ .pos = 25, .layers = dst_layers };
     defer dst.deinit(a);
 
-    try t.expectError(error.QsaHistoryGap, sliceQsaHistoryOntoCheckpoint(&dst, &src, 25, s));
+    try expectError(error.QsaHistoryGap, sliceQsaHistoryOntoCheckpoint(&dst, &src, 25, s));
     // Strong exception safety: `dst` must keep its original `aux_state` handle and metadata intact,
     // and must NOT retain any partially sliced `qsa_pooled` from pass 1.
     try t.expectEqual(orig_aux_ctx, dst.layers[0].aux_state.ctx);
@@ -7068,7 +7068,7 @@ test "rollbackQsaAux fallback clears stale score_bank/pooled_buf, updates pooled
         defer ssmFreeQsaState(&e);
         e.qsa_pooled = mlx.mlx_array_new();
         try mlx.check(mlx.mlx_ones(&e.qsa_pooled, &[_]c_int{ 1, 2, 8 }, 3, .bfloat16, s));
-        try t.expectError(error.QsaRollbackBeyondRing, rollbackQsaAux(&e, 0, 3, s));
+        try expectError(error.QsaRollbackBeyondRing, rollbackQsaAux(&e, 0, 3, s));
     }
 
     // Case 3: aux_state != null without key_buf (restored entry) whose ring holds 3 rows at hist=9 (rows 6..9).
@@ -7083,7 +7083,7 @@ test "rollbackQsaAux fallback clears stale score_bank/pooled_buf, updates pooled
         e.qsa_pooled = mlx.mlx_array_new();
         try mlx.check(mlx.mlx_ones(&e.qsa_pooled, &[_]c_int{ 1, 2, 8 }, 3, .bfloat16, s));
         qsaAccel(&e).pooled_blocks = 2;
-        try t.expectError(error.QsaRollbackBeyondRing, rollbackQsaAux(&e, 0, 4, s));
+        try expectError(error.QsaRollbackBeyondRing, rollbackQsaAux(&e, 0, 4, s));
     }
 
     // Case 4: valid restored fallback rollback updates acc.pooled_blocks and nulls aux_state when new_held == 0.

@@ -528,8 +528,9 @@ fn coolerJoinedMax(config: *const model_mod.ModelConfig) u64 {
 /// (`SUSHI_PREFIX_DISK_WRITE_THROUGH=1`), prefill still holds `checkpointMax` copies before `commitImpl` trims the
 /// hot entry to `CHECKPOINT_HOT_KEPT` (`2`).
 pub fn ramCheckpointCount(config: *const model_mod.ModelConfig, chunk: u64) u64 {
-    if (config.dsv41 == null) return 0;
+    const c = config.dsv41 orelse return 0;
     if (!bills_policy.ramTierOn(config)) return 0;
+    if (offloadActive(config, &c) and bills_policy.diskTierOn(config)) return 0;
     const base = bills_policy.launchCheckpointStride(config);
     if (bills_ledger.walkStride(config, base, chunk) == 0) return 0;
     return dsv41_prefix.checkpointMax(bills_server_state.ssm_checkpoint_max);
@@ -613,7 +614,8 @@ pub fn ledgerTerms(config: *const model_mod.ModelConfig, kv_bits: u64, chunk: u6
     const points = point_slots *| point_slot_bytes +| ram_cps *| cp_fixed;
     const base = bills_policy.launchCheckpointStride(config);
     const stride: u64 = bills_ledger.walkStride(config, base, chunk);
-    const copy_cap: u64 = if (stride == 0 or bills_policy.ramTierOn(config) or bills_policy.diskBytesFor(config) == 0) 0 else bills_server_state.disk_writer_permit_bytes;
+    const ssd_first = prefix_cache_mod.ssdFirstActive(config, bills_policy.diskTierOn(config), bills_policy.ramTierOn(config));
+    const copy_cap: u64 = if (stride == 0 or !ssd_first or bills_policy.diskBytesFor(config) == 0) 0 else bills_server_state.disk_writer_permit_bytes;
     const active_tail: u64 = if (offloaded) @as(u64, g.offloaded_layers) * g.pinned_tail_slabs_per_layer * g.page_bytes else 0;
     return .{
         .per_token = (1 +| ram_cps) *| rate,

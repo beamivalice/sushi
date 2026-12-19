@@ -33,7 +33,7 @@ Two arms that trade speed, memory or exactness, or a policy a user may want to m
 | `SUSHI_QSA_SCORE_SHEET_MB` | `qwen4_qsa_attn.zig:1242` | QSA block-score sheet budget in MB (default 256); the memory bill reads it too, and a moved value is logged | once | no |
 | `SUSHI_ROUND_COST_PERSIST` | `round_cost.zig:759` | `1` persists the measured MTP round-cost table across boots (default off) | once | yes: engine-mtp, mimo2-perf, qwen4-perf, ... |
 
-## Diagnostics (92)
+## Diagnostics (95)
 
 Log, trace or dump output, off by default, and the knobs a correctness test needs (the test is named in the row).
 
@@ -45,6 +45,9 @@ Log, trace or dump output, off by default, and the knobs a correctness test need
 | `SUSHI_ENCODER_EXACT_FP32_DOWN` | `encoder/hessians.zig` | `1` forces hybrid down products to use FP32 inputs | per source and resume key | yes: encoder |
 | `SUSHI_ENCODER_PAIR1_INDIRECT_FB` | `encoder/metal_search.zig` | default on, `0` forces host submission of all pinned fallback work | per search | yes: engine-exl3-encoder |
 | `SUSHI_ENCODER_PAIR1_LANES` | `encoder/metal_search.zig` | automatic, `1` forces one PAIR1 WAVA lane | per batch | yes: engine-exl3-encoder |
+| `SUSHI_M5_PROFILE` | `encoder/mistral5_stq_pack.zig` | off (default), `1` prints per-layer phase and `metal_search` stage wall-clock breakdowns during `pack-mistral5-stq` | per layer | yes: encoder |
+| `SUSHI_M5_FULL_PIN` | `encoder/mistral5_stq_pack.zig` | off (default uses W=64 FP-WAVA + fast scale), `1` forces exact 2-pass `full_pin_pass` search (changes `v3` resume/provenance key) | per pack | yes: encoder |
+| `SUSHI_M5_F64_FACTOR` | `encoder/mistral5_stq_pack.zig` | off (default uses GPU f32 block-LDL factoring), `1` forces CPU f64 Cholesky factoring (changes `v3` resume/provenance key) | per pack | yes: encoder |
 | `SUSHI_ENCODER_HY4_LAYERS` | `encoder/cli.zig:841` (`convertHy4`) | `<L,L,...>` writes only those layers' expert and trunk shards of a Hy4-Flash convert, each timed (a one-layer encode timing), no config or index | once | yes: encoder |
 | `SUSHI_ENCODER_DSV41_LAYERS` | `encoder/cli.zig:902` (`convertDsv41`) | `<L,L,...>` converts only those DeepSeek-V4.1 backbone layers (comma list), for a timing run | once | yes: encoder |
 | `SUSHI_ENCODER_STQ_LAYERS` | `encoder/cli.zig:791` (`convertQwen4`) | `<N>` rounds only the first N layers of a Qwen4 STQ trunk (timing run; leaves pack without `config.json`) | once | yes: encoder |
@@ -158,6 +161,7 @@ Inputs and hooks that real-pack tests and scripts use.
 | `DSV41_STQ_SRC`, `DSV41_RT_PACK`, `DSV41_RT_SRC`, `DSV41_RT_PLAN`, `DSV41_RT_CAPTURE`, `DSV41_RT_LAYER`, `SUSHI_DSV41_CONVERT_OUT`, `SUSHI_DSV41_REAL_USAGE` | `encoder/dsv41.zig:1377, 1433, 1527-1531`, `dsv41_exl3_real_test.zig:29`, `dsv41_stream.zig:2017` | DeepSeek-V4.1 encoder convert/round-trip fixtures, kept output dir (`CONVERT_OUT`), and real-pack expert usage dir (`REAL_USAGE`) | test | yes: engine-exl3-experts (`DSV41_RT_PACK`) |
 | `HY4_BF16_TINY`, `HY4_BF16_TINY_STQ`, `HY4_STQ_TINY` | `encoder/hy4.zig:1159, 1258`, `hy4_late_test.zig:45`, `cooler_load_test.zig:620`, `hy4_stq_test.zig:29-30` | tiny Hy4-Flash BF16, STQ-geometry BF16, and STQ fixture packs for parity, contract and encoder tests | test | yes: encoder, testsuite, hy4-parity |
 | `STEP5_BF16_TINY`, `STEP5_BF16_TINY_STQ`, `STEP5_BF16_TINY_MTP`, `STEP5_REAL_SHARDS` | `step5_oracle_test.zig`, `step5_mtp_test.zig`, `step5_contract.zig`, `step5_late_test.zig`, `step5_layer_major.zig`, `encoder/step5.zig`, `encoder/vision_affine.zig` | tiny Step-5 BF16+vision oracle fixture, 128-grid STQ-geometry fixture, MTP-3 fixture, and optional real checkpoint shard dir for partial-shard smoke checks | test | yes: step5-arch, encoder, tests/CLAUDE |
+| `MISTRAL5_TINY` | `mistral5_contract.zig`, `cooler_late_test.zig` | tiny Mistral 5 raw consolidated checkpoint (`params.json`, `consolidated.safetensors` and its index) for the Cooler contract and late-kernel cells | test | yes: testsuite, tests/AGENTS |
 | `QWEN4_STQ_TINY`, `QWEN4_BF16_TINY` | `qwen4_contract.zig:10, 50`, `cooler_contract_test.zig:626, 654`, `cooler_load_test.zig:339` | tiny Qwen4 STQ and BF16 fixture packs for Cooler contract, pool, and held-request tests | test | yes: testsuite, qwen4-arch, tests/CLAUDE |
 | `SUSHI_ENCODER_REAL_MODEL`, `ENCODER_SLICE_OUT`, `ENCODER_SLICE_LAYERS`, `ENCODER_SLICE_EXPERTS`, `SUSHI_ENCODER_STQ_KEEP_DIR`, `SUSHI_TEST_WIKITEXT_DIR` | `encoder/capture.zig:1057, 1899`, `encoder/slice.zig:179-184`, `encoder/calib.zig:513` | `1` opts encoder real-Qwen tests into `$SUSHI_MODELS_DIR/Qwen/Qwen3.8-Flash-Next`; slice output dir/counts, kept STQ slice fixture dir, and offline wikitext cache dir | test | yes: encoder, testsuite |
 | `SUSHI_CONTRACT_FIXTURE` | `cooler_contract_test.zig:452` (`selection`) | unset: every contract fixture, and a cell skips before any load when one is unset; a comma-separated list of fixture envs (`QWEN4_STQ_TINY,DSV41_STQ_TINY`): only those, and a cell that ran on them passes | test | yes: testsuite |

@@ -11,6 +11,7 @@ const kv_disk_fs = @import("kv_disk_fs.zig");
 const disk_placement = @import("disk_placement.zig");
 const io_util = @import("io_util.zig");
 const prefix_vfs = @import("prefix_vfs.zig");
+const expectError = @import("test_expect.zig").expectError;
 
 const sweepBase = disk_placement.sweepBase;
 const rootIsLive = disk_placement.rootIsLive;
@@ -144,7 +145,7 @@ test "DiskTier: SSD-first stages the flush off-thread and indexes LAST" {
     try testing.expectEqual(kv_disk_cache.PersistOutcome.persisted, complete);
     try testing.expect(tier.writer.?.pendingBytes() > 0);
     try testing.expectEqual(@as(u64, 0), tier.writer.?.filesWritten());
-    try testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "fp-ssd-writer/e1/meta.json", .{}));
+    try expectError(error.FileNotFound, tmp.dir.statFile(io, "fp-ssd-writer/e1/meta.json", .{}));
 
     var paths = std.ArrayList([]const u8).empty;
     defer {
@@ -308,8 +309,8 @@ test "DiskTier: a content-addressed tier deletes legacy plain-file records under
         for (&tokens, 0..) |*t, i| t.* = @intCast(i + 300_000);
         _ = try layer.appendCommit(cache.entries, 640, cache.config, &tokens, false, null, s);
     }
-    try testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "fp-up/e1/meta.json", .{}));
-    try testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "fp-up/e2/meta.json", .{}));
+    try expectError(error.FileNotFound, tmp.dir.statFile(io, "fp-up/e1/meta.json", .{}));
+    try expectError(error.FileNotFound, tmp.dir.statFile(io, "fp-up/e2/meta.json", .{}));
     try testing.expect(tmp.dir.statFile(io, "fp-up/notes/keep.txt", .{}) catch null != null);
     try testing.expect(tmp.dir.statFile(io, "fp-up/e7", .{}) catch null != null);
     var e1x = try tmp.dir.openDir(io, "fp-up/e1x", .{});
@@ -528,7 +529,7 @@ test "DiskTier: the root-wide sweep drops strays and never touches the live tier
     live.max_bytes = 1 << 40;
     sweepBase(testing.allocator, io, base, live.root, live.max_bytes);
 
-    try testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "fp-stray/e9/c000000.safetensors", .{}));
+    try expectError(error.FileNotFound, tmp.dir.statFile(io, "fp-stray/e9/c000000.safetensors", .{}));
     try testing.expect(tmp.dir.statFile(io, "fp-inflight/e3/c000000.safetensors", .{}) catch null != null);
     try testing.expect(kv_disk_fs.testStatAt(io, base, "fp-sibling/e1/meta.json") != null);
     try testing.expect(tmp.dir.statFile(io, "fp-live/e1/c000000.safetensors", .{}) catch null != null);

@@ -6,6 +6,7 @@ const api = @import("../tensor/api.zig");
 const mw = @import("../model_weights.zig");
 const schema = @import("mistral5_weights.zig");
 const Config = @import("mistral5_config.zig").Config;
+const mxfp8 = @import("../encoder/mistral5_mxfp8.zig");
 const Allocator = std.mem.Allocator;
 pub const ReadOp = expert_io.ReadOp;
 pub const index_name = "consolidated.safetensors.index.json";
@@ -40,10 +41,20 @@ fn checkedBytes(shape: []const c_int, elem_bytes: usize) !usize {
     return total;
 }
 
+pub fn outputBytes(shape: []const c_int, kind: schema.Kind) !usize {
+    const elem: usize = switch (kind) {
+        .bf16, .f16, .u16 => 2,
+        .f32, .widen, .i32, .u32 => 4,
+        else => 1,
+    };
+    return checkedBytes(shape, elem);
+}
+
 pub const Source = struct {
     io: std.Io,
     arena: std.heap.ArenaAllocator,
     files: std.ArrayList(std.Io.File) = .empty,
+    shard_names: std.AutoHashMapUnmanaged(std.c.fd_t, []const u8) = .empty,
     entries: std.StringHashMapUnmanaged(Piece) = .empty,
     has_vision: bool = false,
 
@@ -68,6 +79,7 @@ pub const Source = struct {
         while (it.next()) |path| {
             const file = try dir.openFile(io, path.*, .{});
             self.files.appendAssumeCapacity(file);
+            try self.shard_names.put(a, file.handle, path.*);
             const header = try st.readHeaderFile(io, a, file);
             for (header.entries) |entry| {
                 const assigned = map.object.get(entry.key) orelse return error.UnindexedWeight;
@@ -119,6 +131,29 @@ pub const Source = struct {
         const wire_bytes = try checkedBytes(shape, dt.itemSize());
         if (part.entry.nbytes != wire_bytes) return error.InvalidWeightShape;
         return part;
+    }
+
+    pub fn pair1Count(self: *const Source, p: []const u8) !usize {
+        var buf: [192]u8 = undefined;
+        const key = try std.fmt.bufPrint(&buf, "{s}experts.pair1_meta", .{p});
+        const part = self.entries.get(key) orelse return error.MissingWeight;
+        _ = try schema.Pair1Meta.length(part.entry.shape);
+        const groups: usize = @intCast(part.entry.shape[0]);
+        const prefix = key[0 .. key.len - "pair1_meta".len];
+        var count: usize = 0;
+        var keys = self.entries.keyIterator();
+        while (keys.next()) |name| {
+            if (std.mem.startsWith(u8, name.*, prefix)) count += 1;
+        }
+        const columns = @import("../pair1_slots.zig").columns;
+        if (count != 1 + groups * columns.len) return error.UnknownWeight;
+        for (0..groups) |g| {
+            for (columns) |column| {
+                const field = try std.fmt.bufPrint(&buf, "{s}experts.g{d}.{s}", .{ p, g, column });
+                if (!self.entries.contains(field)) return error.UnknownWeight;
+            }
+        }
+        return count;
     }
 
     pub fn stack(self: *Source, prefix: []const u8, suffix: []const u8, shape: *const [3]c_int) ![]const Piece {
@@ -203,6 +238,12 @@ pub const Plan = struct {
         return api.none;
     }
 
+    pub fn hasField(self: *const Plan, p: []const u8, suffix: []const u8) bool {
+        var buf: [192]u8 = undefined;
+        const key = std.fmt.bufPrint(&buf, "{s}experts.{s}", .{ p, suffix }) catch return false;
+        return self.src.entries.get(key) != null;
+    }
+
     pub fn pair1Meta(self: *Plan, p: []const u8) !schema.Pair1Meta {
         const a = self.src.arena.allocator();
         const key = try std.mem.concat(a, u8, &.{ p, "experts.pair1_meta" });
@@ -231,12 +272,7 @@ pub const Plan = struct {
             single[0] = try self.src.piece(name, shape, kind);
             break :blk single;
         };
-        const elem: usize = switch (kind) {
-            .bf16, .f16, .u16 => 2,
-            .f32, .widen, .i32, .u32 => 4,
-            else => 1,
-        };
-        const size = try checkedBytes(shape, elem);
+        const size = try outputBytes(shape, kind);
         const out = Output{ .name = name, .shape = try a.dupe(c_int, shape), .kind = kind, .parts = parts, .size = size };
         if (kind == .fp8) {
             // linear() schedules a scale immediately before its matching projection.
@@ -268,7 +304,13 @@ pub const Plan = struct {
                 if (isVisionKey(key.*)) self.consumed += 1;
             }
         }
-        if (skip_trunk_experts) {
+        if (skip_trunk_experts and @import("mistral5_bill.zig").isPair1(config)) {
+            for (config.layerSlice()) |layer| {
+                if (layer.ffn != .moe) continue;
+                var buf: [32]u8 = undefined;
+                self.consumed += try src.pair1Count(try std.fmt.bufPrint(&buf, "layers.{d}.", .{layer.mixer_sublayer}));
+            }
+        } else if (skip_trunk_experts) {
             var keys = src.entries.keyIterator();
             while (keys.next()) |key| {
                 if (isTrunkExpertKey(key.*)) self.consumed += 1;
@@ -369,7 +411,7 @@ fn readScales(part: Piece, dst: []u8, scratch: []u32) !void {
     while (pos < dst.len) {
         const chunk = scratch[0..@min(scratch.len, dst.len - pos)];
         try readExact(part.fd, std.mem.sliceAsBytes(chunk), part.offset + 4 * pos);
-        for (chunk, 0..) |bits, i| dst[pos + i] = try exponent(@bitCast(bits));
+        for (chunk, 0..) |bits, i| dst[pos + i] = try mxfp8.exponent(@bitCast(bits));
         pos += chunk.len;
     }
 }
@@ -379,65 +421,8 @@ fn readBf16(part: Piece, dst: []u8, scales: []const u8, scratch: []u16) !void {
     while (pos < dst.len) {
         const chunk = scratch[0..@min(scratch.len, dst.len - pos)];
         try readExact(part.fd, std.mem.sliceAsBytes(chunk), part.offset + 2 * pos);
-        try quantize(chunk, scales[pos / 32 ..][0 .. chunk.len / 32], dst[pos..][0..chunk.len]);
+        try mxfp8.quantize(chunk, scales[pos / 32 ..][0 .. chunk.len / 32], dst[pos..][0..chunk.len]);
         pos += chunk.len;
-    }
-}
-
-pub fn exponent(value: f32) !u8 {
-    const bits: u32 = @bitCast(value);
-    const e: u8 = @truncate(bits >> 23);
-    if (bits & 0x807fffff != 0 or e == 0 or e == 255) return error.InvalidScale;
-    return e;
-}
-
-/// BF16 and E8M0 share the same exponent bias. Normalize subnormals and shift
-/// the significand directly to round once to nearest-even, including across
-/// the E4M3 normal boundary.
-pub fn quantize(input: []const u16, scales: []const u8, codes: []u8) !void {
-    if (input.len != codes.len or input.len != scales.len * 32) return error.InvalidWeightShape;
-    for (scales, 0..) |s, i| {
-        if (s == 0 or s == 255) return error.InvalidScale;
-        for (input[i * 32 ..][0..32], codes[i * 32 ..][0..32]) |bits, *code| {
-            const sign: u8 = @intCast((bits >> 8) & 128);
-            const mag: u16 = bits & 0x7fff;
-            if (mag == 0) {
-                code.* = sign;
-                continue;
-            }
-            const e: i16 = @intCast((mag >> 7) & 255);
-            if (e == 255) return error.InvalidWeight;
-            var power: i16 = undefined;
-            var mant: u16 = undefined;
-            if (e == 0) {
-                const m7: u8 = @truncate(mag & 127);
-                const lz: u4 = @clz(m7);
-                power = 1 - @as(i16, lz) - @as(i16, s);
-                mant = @as(u16, m7) << lz;
-            } else {
-                power = e - @as(i16, s);
-                mant = (mag & 127) | 128;
-            }
-            const shift: u4 = @intCast(std.math.clamp(-power - 2, 4, 9));
-            const half = @as(u16, 1) << (shift - 1);
-            const rounded = (mant + half - 1 + ((mant >> shift) & 1)) >> shift;
-            const base: u16 = @intCast(@max(power + 6, 0) * 8);
-            code.* = sign | @as(u8, @intCast(@min(126, base + rounded)));
-        }
-    }
-}
-
-pub fn dequantize(codes: []const u8, scales: []const u8, output: []u16) !void {
-    if (codes.len != output.len or codes.len != scales.len * 32) return error.InvalidWeightShape;
-    for (codes, output, 0..) |code, *out, i| {
-        const s = scales[i / 32];
-        if (s == 0 or s == 255) return error.InvalidScale;
-        const mag = code & 127;
-        if (mag == 127) return error.InvalidWeight;
-        const value: f32 = if (mag < 8) @as(f32, @floatFromInt(mag)) / 512 else @bitCast((@as(u32, mag) + 960) << 20);
-        const scale: f32 = @bitCast(@as(u32, s) << 23);
-        const bits: u32 = @bitCast(value * scale);
-        out.* = (@as(u16, code & 128) << 8) | @as(u16, @intCast((bits + 0x7fff + ((bits >> 16) & 1)) >> 16));
     }
 }
 

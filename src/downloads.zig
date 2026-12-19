@@ -21,6 +21,7 @@ const log = @import("log.zig");
 const http_conn = @import("http_conn.zig");
 const loop_download = @import("loop_download.zig");
 const server_state = @import("server_state.zig");
+const expectError = @import("test_expect.zig").expectError;
 const FolderId = @import("folder_identity.zig").FolderId;
 const ModelRegistry = @import("model_registry.zig").ModelRegistry;
 
@@ -337,11 +338,46 @@ fn precheckNeed(io: std.Io, dest: []const u8, size: u64, files: []const hf_pull.
 fn loadedModelAtLocked(allocator: Allocator, folder: *const FolderId) Allocator.Error!?[]u8 {
     const reg = server_state.global_registry orelse return null;
     const e = reg.peekByPathLocked(folder) orelse return null;
+    if (e.deleting) return try allocator.dupe(u8, e.id);
     switch (e.state) {
         .unloaded, .error_state => return null,
         .loading, .ready, .evicting => {},
     }
     return try allocator.dupe(u8, e.id);
+}
+
+/// True iff an active (queued/listing/checking/downloading/verifying) pack download targets `folder`.
+/// Unlike `loadGate`, this never inspects `pack_state.of` on disk, so trashed/missing/incomplete folders
+/// do not falsely appear as actively downloading.
+pub fn hasActiveJobFor(io: std.Io, folder: *const FolderId) bool {
+    lock();
+    defer unlock();
+    for (jobs.items) |j| {
+        if (!j.phase.active()) continue;
+        const filling = FolderId.of(io, j.dest) catch continue;
+        if (filling.eql(folder)) return true;
+    }
+    return false;
+}
+
+/// Drop any finished/cancelled/failed job record for a deleted folder so the Available tab does not
+/// keep stale "Stopped / Resume" state after the user deletes the pack from disk.
+pub fn forgetFinishedJobFor(io: std.Io, folder: *const FolderId) void {
+    lock();
+    defer unlock();
+    var i: usize = 0;
+    while (i < jobs.items.len) {
+        const j = jobs.items[i];
+        if (!j.phase.active()) {
+            const dest_fid = FolderId.of(io, j.dest) catch null;
+            if (dest_fid != null and dest_fid.?.eql(folder)) {
+                _ = jobs.orderedRemove(i);
+                j.destroy();
+                continue;
+            }
+        }
+        i += 1;
+    }
 }
 
 /// The registry's load gate on `folder`, the one the entry's path opens now: a pack folder a queued or running download
@@ -964,7 +1000,7 @@ test "downloads: an update is refused for a model in memory, also while it loads
         try testing.expectEqual(in_memory, id != null);
         // A copy of the id that fails is an error, never "no model here": an update must not start over it.
         var failing = std.testing.FailingAllocator.init(testing.allocator, .{ .fail_index = 0 });
-        if (in_memory) try testing.expectError(error.OutOfMemory, loadedModelAtLocked(failing.allocator(), &folder));
+        if (in_memory) try expectError(error.OutOfMemory, loadedModelAtLocked(failing.allocator(), &folder));
     }
     e.state = .unloaded;
 }
@@ -1503,7 +1539,7 @@ test "downloads: a catalog refresh that starts after the server stopped reads no
     defer arena_state.deinit();
     stop();
     defer start();
-    try testing.expectError(error.ShuttingDown, catalogRoots(arena_state.allocator(), io));
+    try expectError(error.ShuttingDown, catalogRoots(arena_state.allocator(), io));
     try testing.expect(!registryBusy());
 }
 
@@ -1683,6 +1719,6 @@ test "downloads: the boot's startup load refuses a folder a stopped pull left" {
         return error.RequestGateOpen;
     }
     // The boot's own load (`Scheduler.init` -> `claimStartupLoad`) must not skip the gate that refuses it.
-    try testing.expectError(error.PackDownloading, reg.claimStartupLoad(e, 0));
+    try expectError(error.PackDownloading, reg.claimStartupLoad(e, 0));
     try testing.expect(e.state == .unloaded);
 }

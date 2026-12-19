@@ -11,6 +11,7 @@ const write_stats = @import("disk_write_stats.zig");
 const kv_disk_fs = @import("kv_disk_fs.zig");
 const disk = @import("kv_disk_cache.zig");
 const util = @import("kv_disk_helpers_test.zig");
+const expectError = @import("test_expect.zig").expectError;
 
 const KVCache = trunk.KVCache;
 const SSMCacheEntry = trunk.SSMCacheEntry;
@@ -763,7 +764,7 @@ test "DiskTier write counters: the synchronous manifest write counts meta on suc
         .ssm_bytes = &no_sz,
         .last_used = 0,
     };
-    try testing.expectError(error.FileNotFound, tier.writeMeta(e));
+    try expectError(error.FileNotFound, tier.writeMeta(e));
     const missing_dir = tier.stats.snapshot();
     try testing.expect(missing_dir.failed > 0);
     try testing.expectEqual(@as(u64, 0), missing_dir.totalWritten());
@@ -2825,20 +2826,20 @@ test "EntryPath: formats every entry file path without heap allocation and retur
     // Overflow during init: root + "/e1/" > max_path_bytes.
     var long_root: [std.fs.max_path_bytes]u8 = @splat('a');
     long_root[0] = '/';
-    try testing.expectError(error.NameTooLong, EntryPath.init(&long_root, 1));
-    try testing.expectError(error.NameTooLong, EntryPath.init(long_root[0 .. std.fs.max_path_bytes - 3], 1));
+    try expectError(error.NameTooLong, EntryPath.init(&long_root, 1));
+    try expectError(error.NameTooLong, EntryPath.init(long_root[0 .. std.fs.max_path_bytes - 3], 1));
 
     // Exact-fit prefix leaves 0 bytes for any non-empty filename tail.
     var tight = try EntryPath.init(long_root[0 .. std.fs.max_path_bytes - 4], 1);
     try testing.expectEqual(std.fs.max_path_bytes, tight.dirSlash().len);
-    try testing.expectError(error.NameTooLong, tight.file("a"));
-    try testing.expectError(error.NameTooLong, tight.chunk(0));
+    try expectError(error.NameTooLong, tight.file("a"));
+    try expectError(error.NameTooLong, tight.chunk(0));
 
     // Room for short name, overflow for longer chunk filename.
     var near = try EntryPath.init(long_root[0 .. std.fs.max_path_bytes - 14], 1);
     try testing.expectEqual(std.fs.max_path_bytes - 1, (try near.file("meta.json")).len);
-    try testing.expectError(error.NameTooLong, near.chunk(0));
-    try testing.expectError(error.NameTooLong, near.ssm(128));
+    try expectError(error.NameTooLong, near.chunk(0));
+    try expectError(error.NameTooLong, near.ssm(128));
 }
 
 test "DiskTier: cutEntryTo write failure on tokens.bin or meta.json never leaves stale metadata pointing at deleted chunks on restart" {
@@ -3584,7 +3585,7 @@ test "DiskTier kvp: a planted symlink anywhere under kvp/ is refused, never foll
     const moved = try std.fmt.bufPrintSentinel(&rn2, "{s}/kvp/real_copy", .{tier.root}, 0);
     try testing.expectEqual(@as(c_int, 0), std.c.rename(real.ptr, moved.ptr));
     try testing.expectEqual(@as(c_int, 0), std.c.symlink(moved.ptr, real.ptr));
-    try testing.expectError(error.SymlinkRejected, tier.adoptSealedKvp(a, null, 0, 0));
+    try expectError(error.SymlinkRejected, tier.adoptSealedKvp(a, null, 0, 0));
     try testing.expectEqual(@as(u64, 0), tier.kvp_live_bytes);
     try testing.expectEqual(@as(u64, 0), tier.entries.items[0].kvp_bytes);
     // A live-file name that is a link is refused for the rename adoption too.
@@ -3593,10 +3594,10 @@ test "DiskTier kvp: a planted symlink anywhere under kvp/ is refused, never foll
     var lk: [std.fs.max_path_bytes:0]u8 = undefined;
     const live = try std.fmt.bufPrintSentinel(&lk, "{s}/kvp/live_r1_g1.kvp", .{tier.root}, 0);
     try testing.expectEqual(@as(c_int, 0), std.c.symlink(real.ptr, live.ptr));
-    try testing.expectError(error.SymlinkRejected, tier.adoptSealedKvp(a, "live_r1_g1.kvp", 0, 0));
+    try expectError(error.SymlinkRejected, tier.adoptSealedKvp(a, "live_r1_g1.kvp", 0, 0));
     // A name that is not a live page file never reaches rename.
-    try testing.expectError(error.InvalidArgument, tier.adoptSealedKvp(a, "../e1.kvp", 0, 0));
-    try testing.expectError(error.InvalidArgument, tier.adoptSealedKvp(a, "e1.kvp", 0, 0));
+    try expectError(error.InvalidArgument, tier.adoptSealedKvp(a, "../e1.kvp", 0, 0));
+    try expectError(error.InvalidArgument, tier.adoptSealedKvp(a, "e1.kvp", 0, 0));
     // The whole directory a link: every operation is refused.
     var kd: [std.fs.max_path_bytes:0]u8 = undefined;
     var kd2: [std.fs.max_path_bytes:0]u8 = undefined;
@@ -3605,8 +3606,8 @@ test "DiskTier kvp: a planted symlink anywhere under kvp/ is refused, never foll
     try testing.expectEqual(@as(c_int, 0), std.c.unlink(live.ptr));
     try testing.expectEqual(@as(c_int, 0), std.c.rename(kvp_dir.ptr, kvp_away.ptr));
     try testing.expectEqual(@as(c_int, 0), std.c.symlink(kvp_away.ptr, kvp_dir.ptr));
-    try testing.expectError(error.SymlinkRejected, tier.adoptSealedKvp(a, null, 0, 0));
-    try testing.expectError(error.KvpEntryNotFound, tier.openKvpBase(a));
+    try expectError(error.SymlinkRejected, tier.adoptSealedKvp(a, null, 0, 0));
+    try expectError(error.KvpEntryNotFound, tier.openKvpBase(a));
     try testing.expectEqual(@as(c_int, 0), std.c.unlink(kvp_dir.ptr));
     try testing.expectEqual(@as(c_int, 0), std.c.rename(kvp_away.ptr, kvp_dir.ptr));
     // And with the real directory back the same adopt now works.
@@ -3633,7 +3634,7 @@ test "DiskTier kvp: c > 1 readers hold entries against the budget until every on
     var r2 = try tier.openKvpBase(2);
     try testing.expect(r1a.kvp_fd >= 0 and r1a.kvi_fd >= 0 and r1a.kvp_bytes > 0);
     try testing.expect(tier.isKvpPinned(1) and tier.isKvpPinned(2) and !tier.isKvpPinned(3));
-    try testing.expectError(error.KvpEntryNotFound, tier.openKvpBase(99));
+    try expectError(error.KvpEntryNotFound, tier.openKvpBase(99));
     // The cap fits the newest entry's sidecar and no more: e3 (unpinned, not newest) goes at once; pinned e1/e2 stay.
     tier.max_bytes = (tier.budgetBytes() - tier.kvp_live_bytes) + tier.kvp_live_bytes / 4;
     tier.enforceBudget();
@@ -3716,9 +3717,9 @@ test "DiskTier kvp: adopt promotes a live page file by rename (same inode, no co
     const kvi_to = try std.fmt.bufPrintSentinel(&t2, "{s}/kvp/e7.kvi", .{tier.root}, 0);
     try testing.expectEqual(@as(c_int, 0), std.c.rename(kvi_from.ptr, kvi_to.ptr));
     const inode = kvpInode(&tier, "live_r2_g3.kvp").?;
-    try testing.expectError(error.KvpEntryNotFound, tier.adoptSealedKvp(12345, "live_r2_g3.kvp", 0, 0));
+    try expectError(error.KvpEntryNotFound, tier.adoptSealedKvp(12345, "live_r2_g3.kvp", 0, 0));
     try testing.expect(kvpFileExists(&tier, "live_r2_g3.kvp")); // the refused adopt moved nothing
-    try testing.expectError(error.KvpSizeMismatch, tier.adoptSealedKvp(id, "live_r2_g3.kvp", 0, 12345));
+    try expectError(error.KvpSizeMismatch, tier.adoptSealedKvp(id, "live_r2_g3.kvp", 0, 12345));
     try testing.expectEqual(@as(u64, 0), tier.kvp_live_bytes);
     try tier.adoptSealedKvp(id, "live_r2_g3.kvp", 0, 0);
     try testing.expect(!kvpFileExists(&tier, "live_r2_g3.kvp"));
@@ -3891,4 +3892,83 @@ test "kv_disk: worker unpin leaves required sidecar eviction to the owner" {
     tier.enforceBudget();
     try testing.expectEqual(0, tier.entryCount());
     try testing.expectEqual(0, tier.kvp_live_bytes);
+}
+
+test "issue 1198: extending an entry with an adopted kvp sidecar releases old kvp_live_bytes on growth and preserves kvp_bytes when kv_len is unchanged" {
+    try mlx.requireGpu();
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var buf: [512]u8 = undefined;
+    const root = try tmpRoot(&tmp, testing.io, &buf);
+    var tier = try DiskTier.init(testing.allocator, testing.io, root, "fp-kvp-extend", 0, 512);
+    defer tier.deinit();
+    tier.points_hold_state = true;
+    tier.kvp_required = true;
+
+    const s = mlx.gpuStream();
+    var toks: [1024]u32 = undefined;
+    for (&toks, 0..) |*tk, i| tk.* = @intCast(100 + i);
+    var dummy_layer = try testing.allocator.alloc(trunk.SSMCacheEntrySnapshot, 1);
+    defer testing.allocator.free(dummy_layer);
+    var one = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(one);
+    try mlx.check(mlx.mlx_zeros(&one, &[_]c_int{1}, 1, .uint8, s));
+    dummy_layer[0] = .{ .conv_state = one, .ssm_state = one, .initialized = true };
+
+    // 1. Initial commit at 512 tokens + adopt 4-page `.kvp` sidecar.
+    var cp512 = [_]trunk.SSMCheckpoint{.{ .pos = 512, .layers = dummy_layer }};
+    try testing.expectEqual(PersistOutcome.persisted, try tier.appendCommitWith(.{
+        .kv_entries = &.{},
+        .step = 512,
+        .config = .dense,
+        .tokens = toks[0..512],
+        .has_tools = false,
+        .ssm_checkpoints = &cp512,
+    }, s, .{ .whole = true }));
+    const id = tier.last_store_id.?;
+    try kvpSeal(&tier, id, null, 0, 4);
+    try tier.adoptSealedKvp(id, null, 0, 0);
+    const kvp_512 = tier.entries.items[0].kvp_bytes;
+    try testing.expect(kvp_512 > 0);
+    try testing.expectEqual(kvp_512, tier.kvp_live_bytes);
+
+    // 2. Extend entry in place to 1024 tokens: old `kvp_512` MUST be released from `kvp_live_bytes`
+    //    and `e.kvp_bytes` cleared until the new extended `.kvp` is adopted.
+    var cp1024 = [_]trunk.SSMCheckpoint{.{ .pos = 1024, .layers = dummy_layer }};
+    try testing.expectEqual(PersistOutcome.persisted, try tier.appendCommitWith(.{
+        .kv_entries = &.{},
+        .step = 1024,
+        .config = .dense,
+        .tokens = toks[0..1024],
+        .has_tools = false,
+        .ssm_checkpoints = &cp1024,
+    }, s, .{ .whole = true }));
+    try testing.expectEqual(@as(usize, 1), tier.entryCount());
+    try testing.expectEqual(id, tier.entries.items[0].id);
+    try testing.expectEqual(@as(u64, 0), tier.entries.items[0].kvp_bytes);
+    try testing.expectEqual(@as(u64, 0), tier.kvp_live_bytes);
+    try testing.expect(tier.bestHybridMatch(&toks, false, .dense, 1024, .{}) == null);
+
+    // 3. Adopt the new 8-page `.kvp` sidecar: `kvp_live_bytes` equals ONLY the new sidecar (zero leak!).
+    try kvpSeal(&tier, id, null, 0, 8);
+    try tier.adoptSealedKvp(id, null, 0, 0);
+    const kvp_1024 = tier.entries.items[0].kvp_bytes;
+    try testing.expect(kvp_1024 > kvp_512);
+    try testing.expectEqual(kvp_1024, tier.kvp_live_bytes);
+    try testing.expect(tier.bestHybridMatch(&toks, false, .dense, 1024, .{}) != null);
+
+    // 4. In-place extend at the same `kv_len = 1024` (e.g. adding an interior checkpoint at 768)
+    //    must preserve `kvp_bytes` and `kvp_live_bytes` intact.
+    var cp768 = [_]trunk.SSMCheckpoint{.{ .pos = 768, .layers = dummy_layer }};
+    try testing.expectEqual(PersistOutcome.persisted, try tier.appendCommitWith(.{
+        .kv_entries = &.{},
+        .step = 1024,
+        .config = .dense,
+        .tokens = toks[0..1024],
+        .has_tools = false,
+        .ssm_checkpoints = &cp768,
+    }, s, .{ .whole = true }));
+    try testing.expectEqual(kvp_1024, tier.entries.items[0].kvp_bytes);
+    try testing.expectEqual(kvp_1024, tier.kvp_live_bytes);
+    try testing.expect(tier.bestHybridMatch(&toks, false, .dense, 1024, .{}) != null);
 }

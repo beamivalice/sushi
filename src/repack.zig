@@ -15,6 +15,7 @@ const cli_error = @import("cli_error.zig");
 const flag_value = @import("flag_value.zig");
 const arch_config = @import("arch/config.zig");
 const stamp = @import("repack_stamp.zig");
+const expectError = @import("test_expect.zig").expectError;
 
 pub const page = gl.page;
 const pad_prefix = gl.pad_prefix;
@@ -807,7 +808,7 @@ test "repack: tilesOf refuses a tile grid whose byte count overflows" {
     // Each factor is a header value: their product overflows u64 before the expert count is applied.
     const huge = [_]u64{ 1, 1 << 32, 1 << 32, 1 << 32 };
     const e = Entry{ .key = "x", .dtype = "U16", .shape = &huge, .start = 0, .end = 0 };
-    try t.expectError(error.Exl3GroupGeometry, tilesOf(e, .pack));
+    try expectError(error.Exl3GroupGeometry, tilesOf(e, .pack));
     // A grid whose product fits still reads its span.
     const ok_shape = [_]u64{ 2, 4, 8, 16 };
     const ok = Entry{ .key = "x", .dtype = "U16", .shape = &ok_shape, .start = 0, .end = 2 * 4 * 8 * 16 * 2 };

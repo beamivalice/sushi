@@ -4,6 +4,7 @@ const api = @import("../tensor/api.zig");
 const cfg = @import("mistral5_config.zig");
 const linear = @import("mistral5_gdp.zig");
 const model_mod = @import("mistral5_model.zig");
+const expectError = @import("../test_expect.zig").expectError;
 const Arr = api.Arr;
 
 pub const max_gdp: usize = 64;
@@ -47,8 +48,17 @@ pub const Spec = struct {
         return trunk +| head;
     }
 
+    pub fn indexOnlyPerTokenBytes(self: Spec, mtp: bool) u64 {
+        const layers: u64 = @as(u64, self.dsa_count) + @as(u64, @intFromBool(mtp));
+        return layers *| @as(u64, @intCast(index_width));
+    }
+
     pub fn bytesFor(self: Spec, capacity: u64, mtp: bool) u64 {
         return self.fixedBytes() +| self.perTokenBytes(mtp) *| capacity;
+    }
+
+    pub fn offloadedBytesFor(self: Spec, capacity: u64, mtp: bool) u64 {
+        return self.fixedBytes() +| self.indexOnlyPerTokenBytes(mtp) *| capacity;
     }
 };
 
@@ -101,6 +111,7 @@ pub const Dsa = struct {
         const scalar = try api.zeros(&.{1}, .uint8);
         defer api.free(scalar);
         for ([_]Arr{ self.kv, self.index }) |a| {
+            if (a.ctx == null) continue;
             const dst = try model_mod.rows(a, start, end);
             defer api.free(dst);
             const zero = api.core_mod.handle(try api.ops_mod.broadcastTo(api.core_mod.of(scalar), api.getShape(dst)));
@@ -148,22 +159,27 @@ pub const Cache = struct {
     capacity: usize = 0,
     pos: usize = 0,
     mtp: bool = false,
+    offload_kv: bool = false,
 
-    fn allocateRows(spec: Spec, capacity: usize, mtp: bool) !Cache {
+    fn allocateRows(spec: Spec, capacity: usize, mtp: bool, offload_kv: bool) !Cache {
         if (capacity == 0 or capacity > std.math.maxInt(c_int) or spec.gdp_count > max_gdp or spec.dsa_count > max_dsa or spec.gdp_heads == 0)
             return error.TensorShape;
         const n: c_int = @intCast(capacity);
-        var out: Cache = .{ .spec = spec, .capacity = capacity, .mtp = mtp };
+        var out: Cache = .{ .spec = spec, .capacity = capacity, .mtp = mtp, .offload_kv = offload_kv };
         errdefer out.deinit();
         for (out.dsa[0..out.layerCount()], 0..) |*slot, i| {
-            slot.kv = try reserve(&.{ n, spec.kvWidth(i) }, .uint8);
+            slot.kv = if (offload_kv) api.none else try reserve(&.{ n, spec.kvWidth(i) }, .uint8);
             slot.index = try reserve(&.{ n, index_width }, .uint8);
         }
         return out;
     }
 
     pub fn init(spec: Spec, capacity: usize, mtp: bool) !Cache {
-        var out = try allocateRows(spec, capacity, mtp);
+        return initWithOffload(spec, capacity, mtp, false);
+    }
+
+    pub fn initWithOffload(spec: Spec, capacity: usize, mtp: bool, offload_kv: bool) !Cache {
+        var out = try allocateRows(spec, capacity, mtp, offload_kv);
         errdefer out.deinit();
         const g = linear.Geometry.init(spec.gdp_heads);
         const heads: c_int = @intCast(spec.gdp_heads);
@@ -215,7 +231,8 @@ pub const Cache = struct {
     }
 
     pub fn residentBytes(self: *const Cache) u64 {
-        return if (self.capacity == 0) 0 else self.spec.bytesFor(self.capacity, self.mtp);
+        if (self.capacity == 0) return 0;
+        return if (self.offload_kv) self.spec.offloadedBytesFor(self.capacity, self.mtp) else self.spec.bytesFor(self.capacity, self.mtp);
     }
 
     pub fn reset(self: *Cache) void {
@@ -249,7 +266,7 @@ pub const Cache = struct {
 
     pub fn clone(self: *const Cache) !Cache {
         if (self.capacity == 0) return .{ .spec = self.spec };
-        var out = try allocateRows(self.spec, self.capacity, self.mtp);
+        var out = try allocateRows(self.spec, self.capacity, self.mtp, self.offload_kv);
         errdefer out.deinit();
         try copyLayers(out.gdpSlice(), self.gdpConst());
         out.pos = self.pos;
@@ -258,7 +275,7 @@ pub const Cache = struct {
             for (out.dsaSlice(), self.dsaConst(), 0..) |*dst, *src, i| {
                 const committed = if (i == self.spec.dsa_count) n - 1 else n;
                 if (committed == 0) continue;
-                try model_mod.copyRows(dst.kv, src.kv, committed);
+                if (dst.kv.ctx != null and src.kv.ctx != null) try model_mod.copyRows(dst.kv, src.kv, committed);
                 try model_mod.copyRows(dst.index, src.index, committed);
             }
         }
@@ -299,7 +316,7 @@ test "Mistral slot rejects overrun and invalidates active GDP state on reset" {
     try std.testing.expectEqual(@as(usize, 40), slot.gdpSlice().len);
     try std.testing.expectEqual(@as(usize, 13), slot.dsaSlice().len);
     try slot.advance(4);
-    try std.testing.expectError(error.TensorShape, slot.advance(1));
+    try expectError(error.TensorShape, slot.advance(1));
     try std.testing.expectEqual(@as(usize, 4), slot.position());
     slot.reset();
     try std.testing.expectEqual(@as(usize, 0), slot.position());

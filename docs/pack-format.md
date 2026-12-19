@@ -596,24 +596,36 @@ In lossless-v1 packs, token embeddings default to FAST8 when
 K is a multiple of 128. Other widths for embeddings and trunk matrices
 retain the original dtype. Pixtral vision and adapters, routers, indexer
 `wk` and `weights_proj`, norms, convolutions, biases and vectors retain
-their source precision. Re-encoded BF16 matrices omit their paired F32
-`.qscale_weight`. Dry-run payload totals exclude headers and JSON.
+their source precision. A re-encoded BF16 matrix with a paired block-32
+`.qscale_weight` is first rounded to that FP8 E4M3 grid (nearest-even,
+saturating at ±448), the weights the raw checkpoint serves, and the pack
+omits the `.qscale_weight`. Dry-run payload totals exclude headers and JSON.
 
 ### Mistral 5 STQ
 
-With `format = "mistral5_stq_v1"` and `expert_format = "pair1"`, trunk and
-MTP experts are resident W16 PAIR1 groups in router order. They bypass
-MXFP4 streaming discovery even when a streaming budget is set. The
-squared-ReLU tanh clamp is 16 and the router selects at most 16 experts.
+With `format = "mistral5_stq_v1"` and `expert_format = "pair1"`, Nano-95B
+and Flash-422B store W16 PAIR1 groups in router order. Cooler can stream
+trunk experts from SSD or keep all 512 per layer resident when they fit.
+The MTP head stays resident when enabled. Hybrid probes are resident-only.
+The squared-ReLU tanh clamp is 16 and the router selects at most 16 experts.
+Resident and streamed loaders require exactly one metadata tensor and six tensors per declared group, numbered 0 through G−1.
 Each row of `experts.pair1_meta` (U32, G × 4) gives the expert count, padded hidden
 width, W1 rate and W2 rate. A legacy G × 3 row uses its last value for
-both projections. Each rate is one of 24, 28, 32, 36, 40, 44, 48, 56 or 64
-in sixteenths of a bit per weight.
+both projections. Each rate is an even integer from 24 through 64 in
+sixteenths of a bit per weight (1.5 to 4.0 bpw in 0.125 steps).
+Flash banks can exceed 2 GiB per projection. Resident prefixes store
+offsets in 32-bit words, with the low five bits encoding words per tile
+minus one. The tag stores the first expert (9 bits), height in units of
+128 (6 bits) and hidden sign offset in units of 128 (17 bits).
 
 For a group of C experts, hidden width H and latent width L,
 `experts.g{i}.w1.trellis_pm` is U16 [C,H/32,L/16,2,rate_n1] and
 `w2.trellis_pm` is U16 [C,L/32,H/16,2,rate_n2]. Billing sums the actual
 bytes of both trellises, their F16 signs and scales, and the metadata.
+A partial cache reserves each column’s largest per-expert slice in that
+layer. Its page-rounded slab also holds a U32 [slots, 3] prefix table and
+a U32 router-to-slot map. Each prefix describes one slot as a group of
+one, so the resident kernels can address the six columns directly.
 
 Embeddings and the output head can use FAST6-G1. Single and batched MTP
 drafts use the same coarse2 bucket search for eligible FAST8 and FAST6-G1
@@ -621,6 +633,22 @@ heads. FAST6-G1 builds the sign table from decoded blocks and rescores
 candidates with F32 logits. With MTP enabled, the resident bill includes
 one sign bit per weight and one F16 mean per vocabulary row, rounded
 separately to the pool size classes. Verification uses the full head.
+
+For a 262144-row FAST6-G1 or FAST8 head, lazy greedy decode can reduce
+FP32 scores directly to a token ID when MTP is disabled. Suppressed scores
+and NaNs count as negative infinity. Ties go to the lowest token ID.
+MTP keeps full logits even during temporary plain decoding.
+
+Resident NAX scheduling has a 128-row ceiling. Plain decode joins up to
+64 slots in one forward. Grouped MTP shares a 32-row verification budget
+across seeds and drafts, so at most 16 slots can draft together.
+
+Only temporary STQ packs with `hybrid_probe = true` may mix PAIR1 and
+MXFP4 banks. Each missing PAIR1 layer needs a complete ragged bank with
+`expert_h` and its original router rows. The probe links whole expert shards
+and copies the matching gate and bias tensors into `routers.safetensors`.
+Every linked shard must own every tensor in its header. The resident bill
+includes the expanded MXFP4 data and lookup tables for these layers.
 
 ### Mistral 5 resident layout
 

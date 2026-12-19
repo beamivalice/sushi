@@ -13,6 +13,7 @@ const qwen4_ssm_group = @import("qwen4_ssm_group.zig");
 const admission = @import("../arch/config.zig");
 const registry = @import("../arch/registry.zig");
 const traits = @import("../arch/traits.zig");
+const expectError = @import("../test_expect.zig").expectError;
 const Trunk = trunk.Trunk;
 
 pub const model_types = chat.model_types;
@@ -518,10 +519,11 @@ pub const cache_bias_scale: @import("../model_settings.zig").CacheBiasScale = .{
     .max = 2.00,
 };
 
-/// A quantized pack drops experts by its usage list; every streamed layout's router can favour the cached experts.
+/// A quantized pack drops experts by its usage list; every streamed layout's router can favour the cached experts
+/// with per-layer router-gap auto calibration at every named preset (`low|medium|high|max`).
 pub fn expertStream(config: *const Config) admission.ExpertStreamTraits {
     const bf16 = config.expert_layout == .bf16_fused or config.expert_layout == .bf16_individual;
-    return .{ .drop_expert = !bf16, .stq_experts = !bf16, .cache_bias = true };
+    return .{ .drop_expert = !bf16, .stq_experts = !bf16, .cache_bias = true, .cache_bias_auto = true };
 }
 
 pub const memory_bill = struct {
@@ -1184,7 +1186,7 @@ test "issue #1071: qwen4 settleExpertStream joins async warm/resident loads befo
         try streamed.startAsyncWarmCache();
         try t.expect(streamed.async_task != null);
         // Calling setVisitSchedule before joining async_task reproduces #1071.
-        try t.expectError(error.AsyncLoadActive, qwen4_loop_rt.syncVisitSchedule(a, &xfm));
+        try expectError(error.AsyncLoadActive, qwen4_loop_rt.syncVisitSchedule(a, &xfm));
         // settleExpertStream joins async warm-cache first, then installs [0, 1, 1, 2].
         try settleExpertStream(a, &xfm);
         try t.expect(streamed.async_task == null);
@@ -1233,7 +1235,7 @@ test "issue #1071: qwen4 settleExpertStream joins async warm/resident loads befo
 
         try resident.startAsyncResidentLoad();
         try t.expect(resident.async_task != null);
-        try t.expectError(error.AsyncLoadActive, qwen4_loop_rt.syncVisitSchedule(a, &xfm));
+        try expectError(error.AsyncLoadActive, qwen4_loop_rt.syncVisitSchedule(a, &xfm));
         try settleExpertStream(a, &xfm);
         try t.expect(resident.async_task == null);
         try t.expect(resident.allResident());

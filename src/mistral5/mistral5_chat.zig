@@ -4,6 +4,7 @@ const std = @import("std");
 const eff = @import("../effort.zig");
 const chat = @import("../chat.zig");
 const tpl = @import("../template/template.zig");
+const expectError = @import("../test_expect.zig").expectError;
 const testing = std.testing;
 
 pub const model_types = [_][]const u8{ "mistral5", "mistral_large5" };
@@ -31,34 +32,107 @@ pub fn samplingDefaults(config: anytype) void {
     if (@hasField(@TypeOf(config.*), "gen_min_p") and config.gen_min_p == null) config.gen_min_p = sampling_defaults.min_p;
 }
 
-pub const pin: @import("../arch/chat.zig").Pin = .{ .template = release_template, .image_placeholder = "[IMG]" };
+/// Images reach the template as typed parts, so it places `[IMG]` the way mistral_common does.
+pub const pin: @import("../arch/chat.zig").Pin = .{ .template = release_template };
 
+/// mistral_common's v15 encoding (`tests/dump_mistral5_template.py`): consecutive user or assistant turns render as
+/// one, their texts joined by a blank line; a user turn of one text and then one image puts the image first; tools
+/// render as mistral_common's `Tool` dump and call arguments as `json.dumps`.
 pub const release_template =
     \\<s>
-    \\{%- set state = namespace(first=true) -%}
     \\{%- set level = reasoning_effort | default('high', true) -%}
     \\{%- if level not in ['low','high','max'] -%}{{ raise_exception('Unsupported Mistral reasoning effort') }}{%- endif -%}
+    \\{%- set ns = namespace(first=true, start=0, pending=false, sep=false, images=0, before=false, after=false) -%}
     \\{%- for m in messages -%}
+    \\  {%- if loop.first or loop.previtem.role != m.role -%}{%- set ns.start = loop.index0 -%}{%- endif -%}
+    \\  {%- set closes = loop.last or loop.nextitem.role != m.role -%}
     \\  {%- if m.role == 'system' -%}
-    \\    [SYSTEM_PROMPT]{{ m.content or '' }}[/SYSTEM_PROMPT]
-    \\  {%- elif m.role == 'user' -%}
-    \\    {%- if state.first -%}
-    \\      {%- if tools is defined and tools -%}[AVAILABLE_TOOLS]{{ tools | tojson(ensure_ascii=false) }}[/AVAILABLE_TOOLS]{%- endif -%}
-    \\      [MODEL_SETTINGS]{"reasoning_effort":"{{ level }}"}[/MODEL_SETTINGS]
-    \\      {%- set state.first = false -%}
-    \\    {%- endif -%}
-    \\    [INST]{{ m.content or '' }}[/INST]
-    \\  {%- elif m.role == 'assistant' -%}
-    \\    {%- if m.reasoning_content is defined and m.reasoning_content -%}[THINK]{{ m.reasoning_content }}[/THINK]{%- endif -%}
-    \\    {{- m.content or '' -}}
-    \\    {%- for c in m.tool_calls or [] -%}
-    \\      [TOOL_CALLS]{{ c.function.name }}
-    \\      {%- set args = c.function.arguments -%}
-    \\      [ARGS]{{ (args | fromjson if args is string else args) | tojson(ensure_ascii=false) }}
+    \\    [SYSTEM_PROMPT]
+    \\    {%- for p in ([m.content] if m.content is string else (m.content or [])) -%}
+    \\      {%- if p is string -%}{{ p }}{%- elif p.type == 'text' -%}{{ p.text }}{%- else -%}{{ raise_exception('A Mistral system message holds only text') }}{%- endif -%}
     \\    {%- endfor -%}
-    \\    </s>
+    \\    [/SYSTEM_PROMPT]
     \\  {%- elif m.role == 'tool' -%}
-    \\    [TOOL_RESULTS]{{ m.content or '' }}[/TOOL_RESULTS]
+    \\    [TOOL_RESULTS]
+    \\    {%- for p in ([m.content] if m.content is string else (m.content or [])) -%}
+    \\      {%- if p is string -%}{{ p }}{%- elif p.type == 'text' -%}{{ p.text }}{%- elif p.type in ['image', 'image_url'] -%}[IMG]{%- else -%}{{ raise_exception('A Mistral tool message holds only text and images') }}{%- endif -%}
+    \\    {%- endfor -%}
+    \\    [/TOOL_RESULTS]
+    \\  {%- elif m.role == 'user' -%}
+    \\    {%- if closes -%}
+    \\      {%- if ns.first -%}
+    \\        {%- if tools is defined and tools -%}
+    \\          [AVAILABLE_TOOLS][
+    \\          {%- for t in tools -%}
+    \\            {%- set f = t.function -%}
+    \\            {{- ', ' if not loop.first -}}
+    \\            {"type": "function", "function": {"name": {{ f.name | tojson(ensure_ascii=false) }}, "description": {{ (f.description or '') | tojson(ensure_ascii=false) }}, "parameters": {{ f.parameters | tojson(ensure_ascii=false) }}}}
+    \\          {%- endfor -%}
+    \\          ][/AVAILABLE_TOOLS]
+    \\        {%- endif -%}
+    \\        [MODEL_SETTINGS]{"reasoning_effort": "{{ level }}"}[/MODEL_SETTINGS]
+    \\        {%- set ns.first = false -%}
+    \\      {%- endif -%}
+    \\      {%- set ns.images = 0 -%}{%- set ns.before = false -%}{%- set ns.after = false -%}
+    \\      {%- for g in messages[ns.start:loop.index0 + 1] -%}
+    \\        {%- for p in ([g.content] if g.content is string else (g.content or [])) -%}
+    \\          {%- set piece = p if p is string else (p.text if p.type == 'text' else none) -%}
+    \\          {%- if piece is none -%}
+    \\            {%- if p.type not in ['image', 'image_url'] -%}{{ raise_exception('A Mistral user message holds only text and images') }}{%- endif -%}
+    \\            {%- set ns.images = ns.images + 1 -%}
+    \\          {%- elif piece -%}
+    \\            {%- if ns.images -%}{%- set ns.after = true -%}{%- else -%}{%- set ns.before = true -%}{%- endif -%}
+    \\          {%- endif -%}
+    \\        {%- endfor -%}
+    \\      {%- endfor -%}
+    \\      {%- set image_first = ns.images == 1 and ns.before and not ns.after -%}
+    \\      [INST]
+    \\      {%- if image_first -%}[IMG]{%- endif -%}
+    \\      {%- set ns.pending = false -%}
+    \\      {%- for g in messages[ns.start:loop.index0 + 1] -%}
+    \\        {%- set ns.sep = ns.pending -%}
+    \\        {%- for p in ([g.content] if g.content is string else (g.content or [])) -%}
+    \\          {%- set piece = p if p is string else (p.text if p.type == 'text' else none) -%}
+    \\          {%- if piece is none -%}
+    \\            {%- if not image_first -%}[IMG]{%- endif -%}
+    \\            {%- set ns.pending = false -%}
+    \\          {%- elif piece -%}
+    \\            {%- if ns.pending and ns.sep -%}{{ '\n\n' }}{%- endif -%}
+    \\            {{- piece -}}
+    \\            {%- set ns.pending = true -%}{%- set ns.sep = false -%}
+    \\          {%- endif -%}
+    \\        {%- endfor -%}
+    \\      {%- endfor -%}
+    \\      [/INST]
+    \\    {%- endif -%}
+    \\  {%- elif m.role == 'assistant' -%}
+    \\    {%- if closes -%}
+    \\      {%- set ns.pending = false -%}
+    \\      {%- for g in messages[ns.start:loop.index0 + 1] -%}
+    \\        {%- set ns.sep = ns.pending -%}
+    \\        {%- if g.reasoning_content is defined and g.reasoning_content -%}
+    \\          [THINK]{{ g.reasoning_content }}[/THINK]
+    \\          {%- set ns.pending = false -%}
+    \\        {%- endif -%}
+    \\        {%- for p in ([g.content] if g.content is string else (g.content or [])) -%}
+    \\          {%- set piece = p if p is string else (p.text if p.type == 'text' else none) -%}
+    \\          {%- if piece is none -%}{{ raise_exception('A Mistral assistant message holds only text') }}
+    \\          {%- elif piece -%}
+    \\            {%- if ns.pending and ns.sep -%}{{ '\n\n' }}{%- endif -%}
+    \\            {{- piece -}}
+    \\            {%- set ns.pending = true -%}{%- set ns.sep = false -%}
+    \\          {%- endif -%}
+    \\        {%- endfor -%}
+    \\      {%- endfor -%}
+    \\      {%- for g in messages[ns.start:loop.index0 + 1] -%}
+    \\        {%- for c in g.tool_calls or [] -%}
+    \\          [TOOL_CALLS]{{ c.function.name }}
+    \\          {%- set args = c.function.arguments -%}
+    \\          [ARGS]{{ (args | fromjson if args is string else args) | tojson(ensure_ascii=false) }}
+    \\        {%- endfor -%}
+    \\      {%- endfor -%}
+    \\      </s>
+    \\    {%- endif -%}
     \\  {%- else -%}{{ raise_exception('Unsupported Mistral role') }}
     \\  {%- endif -%}
     \\{%- endfor -%}
@@ -84,6 +158,64 @@ pub fn splitThinking(text: []const u8) @import("../think_tags.zig").ThinkSplit {
     return .{ .reasoning_content = rest[0..end], .content = rest[end + think_close.len ..], .closed = true };
 }
 
+/// Puts each run of tool results in the order of the calls they answer, in place, as mistral_common's v15 normalizer
+/// does before it encodes (`_inplace_sort_tool_messages`): the prompt carries no call id, so the model reads a result
+/// as the answer of the call at its place. The calls are those made since the previous run; a result answering none
+/// goes last, and results of one call keep their order.
+pub fn orderMessages(messages: anytype) void {
+    var calls_from: usize = 0;
+    var i: usize = 0;
+    while (i < messages.len) {
+        if (!std.mem.eql(u8, messages[i].role, "tool")) {
+            i += 1;
+            continue;
+        }
+        var end = i;
+        while (end < messages.len and std.mem.eql(u8, messages[end].role, "tool")) end += 1;
+        const run = messages[i..end];
+        var stack_keys: [64][2]usize = undefined;
+        const keys = if (run.len <= stack_keys.len) stack_keys[0..run.len] else std.heap.page_allocator.alloc([2]usize, run.len) catch return;
+        defer if (run.len > stack_keys.len) std.heap.page_allocator.free(keys);
+        for (run, keys) |msg, *key| key.* = .{ callPlace(messages[calls_from..i], msg.tool_call_id), lastResult(run, msg.tool_call_id) };
+        var k: usize = 1;
+        while (k < run.len) : (k += 1) {
+            const msg = run[k];
+            const key = keys[k];
+            var j = k;
+            while (j > 0 and (key[0] < keys[j - 1][0] or (key[0] == keys[j - 1][0] and key[1] < keys[j - 1][1]))) : (j -= 1) {
+                run[j] = run[j - 1];
+                keys[j] = keys[j - 1];
+            }
+            run[j] = msg;
+            keys[j] = key;
+        }
+        calls_from = end;
+        i = end;
+    }
+}
+
+/// The place of the last call `id` names among those `made` carries, past every call when none does.
+fn callPlace(made: anytype, id: ?[]const u8) usize {
+    var place: usize = std.math.maxInt(usize);
+    const want = id orelse return place;
+    var at: usize = 0;
+    for (made) |msg| for (msg.tool_calls orelse continue) |call| {
+        if (std.mem.eql(u8, call.id, want)) place = at;
+        at += 1;
+    };
+    return place;
+}
+
+/// Where the last result in `run` answering `id` sits.
+fn lastResult(run: anytype, id: ?[]const u8) usize {
+    var last: usize = 0;
+    for (run, 0..) |msg, at| {
+        const same = if (id) |want| (if (msg.tool_call_id) |got| std.mem.eql(u8, got, want) else false) else msg.tool_call_id == null;
+        if (same) last = at;
+    }
+    return last;
+}
+
 fn validAtom(s: []const u8) bool {
     return s.len != 0 and std.mem.indexOfAny(u8, s, "[] \t\r\n") == null;
 }
@@ -104,6 +236,9 @@ pub fn parseToolCalls(a: std.mem.Allocator, text: []const u8) !?[]chat.ToolCall 
         const id = if (split) |i| header[i + call_id.len ..] else "";
         if (!validAtom(name) or (split != null and !validAtom(id))) return null;
         tail = std.mem.trimStart(u8, tail[args + args_opener.len ..], " \t\r\n");
+        while (std.mem.startsWith(u8, tail, args_opener)) {
+            tail = std.mem.trimStart(u8, tail[args_opener.len..], " \t\r\n");
+        }
         if (tail.len == 0 or tail[0] != '{') return null;
         var scanner = std.json.Scanner.initCompleteInput(a, tail);
         defer scanner.deinit();
@@ -130,10 +265,10 @@ test "Mistral v15 effort and prompt bytes" {
         var arena = std.heap.ArenaAllocator.init(testing.allocator);
         defer arena.deinit();
         const a = arena.allocator();
-        const expected = try std.fmt.allocPrint(a, "<s>[SYSTEM_PROMPT]Be brief.[/SYSTEM_PROMPT][MODEL_SETTINGS]{{\"reasoning_effort\":\"{s}\"}}[/MODEL_SETTINGS][INST]Hi[/INST]", .{@tagName(word orelse .high)});
+        const expected = try std.fmt.allocPrint(a, "<s>[SYSTEM_PROMPT]Be brief.[/SYSTEM_PROMPT][MODEL_SETTINGS]{{\"reasoning_effort\": \"{s}\"}}[/MODEL_SETTINGS][INST]Hi[/INST]", .{@tagName(word orelse .high)});
         try testing.expectEqualStrings(expected, try renderPrompt(a, messages, null, word));
     }
-    try testing.expectError(error.UnsupportedEffort, renderPrompt(testing.allocator, messages, null, .medium));
+    try expectError(error.UnsupportedEffort, renderPrompt(testing.allocator, messages, null, .medium));
 }
 
 test "Mistral v15 thoughts and parallel tool calls preserve JSON strings and IDs" {
@@ -164,13 +299,22 @@ test "Mistral v15 settings only on first user, tool history and native ID-less c
         \\[{"role":"user","content":"Hi"},{"role":"assistant","reasoning_content":"why","tool_calls":[{"id":"a","function":{"name":"f","arguments":"{\"x\":1}"}}]},{"role":"tool","content":"yes","tool_call_id":"a"},{"role":"assistant","content":"ok"},{"role":"user","content":"Bye"}]
     ;
     const expected =
-        \\<s>[AVAILABLE_TOOLS][{"name": "f"}][/AVAILABLE_TOOLS][MODEL_SETTINGS]{"reasoning_effort":"high"}[/MODEL_SETTINGS][INST]Hi[/INST][THINK]why[/THINK][TOOL_CALLS]f[ARGS]{"x": 1}</s>[TOOL_RESULTS]yes[/TOOL_RESULTS]ok</s>[INST]Bye[/INST]
+        \\<s>[AVAILABLE_TOOLS][{"type": "function", "function": {"name": "f", "description": "", "parameters": {}}}][/AVAILABLE_TOOLS][MODEL_SETTINGS]{"reasoning_effort": "high"}[/MODEL_SETTINGS][INST]Hi[/INST][THINK]why[/THINK][TOOL_CALLS]f[ARGS]{"x": 1}</s>[TOOL_RESULTS]yes[/TOOL_RESULTS]ok</s>[INST]Bye[/INST]
     ;
-    try testing.expectEqualStrings(expected, try renderPrompt(arena.allocator(), messages, "[{\"name\":\"f\"}]", null));
+    try testing.expectEqualStrings(expected, try renderPrompt(arena.allocator(), messages, "[{\"type\":\"function\",\"function\":{\"name\":\"f\",\"parameters\":{}}}]", null));
     const calls = (try parseToolCalls(testing.allocator, "[TOOL_CALLS]f[ARGS]{}")).?;
     defer testing.allocator.free(calls);
     try testing.expectEqualStrings("", calls[0].id);
     try testing.expectEqualStrings("{}", calls[0].arguments);
+
+    const dup_calls = (try parseToolCalls(testing.allocator, "[TOOL_CALLS]todo_write[ARGS][ARGS]{\"todos\":[]}[TOOL_CALLS]next[CALL_ID]c2[ARGS] [ARGS]{\"n\":2}")).?;
+    defer testing.allocator.free(dup_calls);
+    try testing.expectEqual(@as(usize, 2), dup_calls.len);
+    try testing.expectEqualStrings("todo_write", dup_calls[0].name);
+    try testing.expectEqualStrings("{\"todos\":[]}", dup_calls[0].arguments);
+    try testing.expectEqualStrings("next", dup_calls[1].name);
+    try testing.expectEqualStrings("c2", dup_calls[1].id);
+    try testing.expectEqualStrings("{\"n\":2}", dup_calls[1].arguments);
 }
 
 test "Mistral v15 sampling defaults preserve explicit settings" {
@@ -354,6 +498,63 @@ test "Mistral v15 serving reply.settle and ReplyStream parse Tekken [THINK] and 
     // 3. Leaked [TOOL_CALLS] cut when no tools are declared (and plain BPE prose is NOT cut).
     const no_tools_split = think_tags.splitThinkBlock(reading, decoded, true, false);
     try testing.expectEqualStrings("Sure, checking.", no_tools_split.content);
+
+    // 4. Repeated consecutive [ARGS] control token (e.g. [TOOL_CALLS]find[ARGS][ARGS]{...}) settles and streams cleanly.
+    var dup_ids: std.ArrayList(u32) = .empty;
+    defer dup_ids.deinit(a);
+    for ("Building now.") |ch| try dup_ids.append(a, ch);
+    try dup_ids.append(a, call_open_id);
+    for ("find") |ch| try dup_ids.append(a, ch);
+    try dup_ids.append(a, args_tok);
+    try dup_ids.append(a, args_tok);
+    for ("{\"s\":\"ok\"}") |ch| try dup_ids.append(a, ch);
+
+    const dup_decoded = try reply_tags.decodeReply(a, &tok, reading, dup_ids.items);
+    defer a.free(dup_decoded);
+    const dup_settled = try reply.settle(a, .{
+        .text = dup_decoded,
+        .source = .whole,
+        .finish_reason = "stop",
+        .finish_details = null,
+    }, .{
+        .reading = reading,
+        .stops = &.{},
+        .normalize = true,
+        .has_tools = true,
+        .tools_json = tools_json,
+        .allow_parallel = true,
+        .dialect = .mistral,
+        .opens_think = false,
+    });
+    defer dup_settled.deinit(a);
+    try testing.expect(dup_settled.reply != null);
+    try testing.expectEqualStrings("Building now.", dup_settled.reply.?.preamble);
+    try testing.expectEqual(@as(usize, 1), dup_settled.reply.?.calls.len);
+    try testing.expectEqualStrings("find", dup_settled.reply.?.calls[0].name);
+    try testing.expectEqualStrings("{\"s\":\"ok\"}", dup_settled.reply.?.calls[0].arguments);
+
+    var dup_rs = reply_stream.ReplyStream.init(.{
+        .reading = reading,
+        .prompt_opened_think = false,
+        .enable_thinking = true,
+        .has_tools = true,
+        .live_tool_gate = true,
+        .tools_json = tools_json,
+        .allow_parallel_tools = true,
+        .dialect = .mistral,
+    });
+    defer dup_rs.deinit(a);
+    var dup_dec: reply_tags.ReplyDecoder = .{ .reading = reading };
+    for (dup_ids.items) |id| {
+        const piece = try dup_dec.decodeInto(a, &tok, id, &tok_buf);
+        _ = try dup_rs.pushChunk(a, &tok, piece, false);
+    }
+    var dup_g = try dup_rs.settleGated(a, &tok, null, "stop", null);
+    defer dup_g.deinit(a);
+    try testing.expect(dup_g.settled != null);
+    try testing.expectEqual(@as(usize, 1), dup_g.settled.?.reply.?.calls.len);
+    try testing.expectEqualStrings("find", dup_g.settled.?.reply.?.calls[0].name);
+    try testing.expectEqualStrings("{\"s\":\"ok\"}", dup_g.settled.?.reply.?.calls[0].arguments);
 }
 
 fn testChatConfig() !chat.ChatConfig {
@@ -380,7 +581,7 @@ test "mistral5 empty system and tool content render empty" {
     const rendered = try chat.renderChatTemplate(a, &msgs, &cfg, null, null, true, "high", false);
     defer a.free(rendered);
 
-    const want = "<s>[SYSTEM_PROMPT][/SYSTEM_PROMPT][MODEL_SETTINGS]{\"reasoning_effort\":\"high\"}[/MODEL_SETTINGS][INST]create dir[/INST][TOOL_CALLS]mkdir[ARGS]{\"dir\": \"x\"}</s>[TOOL_RESULTS][/TOOL_RESULTS]";
+    const want = "<s>[SYSTEM_PROMPT][/SYSTEM_PROMPT][MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]create dir[/INST][TOOL_CALLS]mkdir[ARGS]{\"dir\": \"x\"}</s>[TOOL_RESULTS][/TOOL_RESULTS]";
     try testing.expectEqualStrings(want, rendered);
 }
 
@@ -440,7 +641,7 @@ test "mistral5 model settings preserve effort and default offline requests to hi
     for ([_]?[]const u8{ "low", "high", "max", null }) |level| {
         const rendered = try chat.renderChatTemplate(a, &msgs, &cfg, null, null, level != null, level, false);
         defer a.free(rendered);
-        const want = try std.mem.concat(a, u8, &.{ "<s>[MODEL_SETTINGS]{\"reasoning_effort\":\"", level orelse "high", "\"}[/MODEL_SETTINGS][INST][/INST]" });
+        const want = try std.mem.concat(a, u8, &.{ "<s>[MODEL_SETTINGS]{\"reasoning_effort\": \"", level orelse "high", "\"}[/MODEL_SETTINGS][INST][/INST]" });
         defer a.free(want);
         try testing.expectEqualStrings(want, rendered);
     }
@@ -498,4 +699,77 @@ test "mistral5 prompt-opened reasoning uses the bracket closer" {
     try testing.expectEqualStrings("[/THINK]", provider.seen_text orelse "(none)");
     try testing.expect(ok);
     try testing.expectEqualStrings("[/THINK]", proto.closerText());
+}
+
+test "mistral5 renders every mistral_common case byte-exact, and id-exact through the release tekken.json" {
+    const tokenizer_mod = @import("../text/tokenizer.zig");
+    const a = testing.allocator;
+    const Call = struct { id: []const u8, name: []const u8, arguments: []const u8 };
+    const Part = struct { at: usize, kind: []const u8 };
+    const Msg = struct {
+        role: []const u8,
+        content: []const u8,
+        reasoning_content: ?[]const u8 = null,
+        tool_calls: ?[]const Call = null,
+        tool_call_id: ?[]const u8 = null,
+        media_parts: ?[]const Part = null,
+    };
+    const Case = struct { label: []const u8, messages: []const Msg, tools: ?std.json.Value = null, effort: ?[]const u8 = null, want: []const u8, ids: []const u32 };
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const ar = arena.allocator();
+    const doc = try std.json.parseFromSliceLeaky(struct { cases: []const Case }, ar, fixtures.template_cases, .{ .ignore_unknown_fields = true });
+    try testing.expectEqual(@as(usize, 29), doc.cases.len);
+
+    var cfg = try testChatConfig();
+    defer cfg.deinit();
+    // The release vocabulary is read where a checkout is on this box; the text holds everywhere.
+    var tok: ?tokenizer_mod.Tokenizer = null;
+    defer if (tok) |*t| t.deinit();
+    if (std.c.getenv("SUSHI_MODELS_DIR")) |root| {
+        const dir = try std.fs.path.join(ar, &.{ std.mem.span(root), "NemoChonk-Nano-95B-A7B-Preview" });
+        if (std.Io.Dir.cwd().access(testing.io, try std.fs.path.join(ar, &.{ dir, "tekken.json" }), .{})) |_| {
+            tok = try tokenizer_mod.loadTokenizer(testing.io, a, dir);
+        } else |_| {}
+    }
+
+    var failed: usize = 0;
+    for (doc.cases) |c| {
+        const msgs = try ar.alloc(chat.Message, c.messages.len);
+        for (c.messages, msgs) |m, *out| {
+            var calls: ?[]chat.ToolCall = null;
+            if (m.tool_calls) |tc| {
+                calls = try ar.alloc(chat.ToolCall, tc.len);
+                for (tc, calls.?) |t, *o| o.* = .{ .id = t.id, .name = t.name, .arguments = t.arguments };
+            }
+            var parts: ?[]chat.MediaPart = null;
+            if (m.media_parts) |mp| {
+                parts = try ar.alloc(chat.MediaPart, mp.len);
+                for (mp, parts.?) |p, *o| o.* = .{ .at = p.at, .kind = std.meta.stringToEnum(chat.MediaPart.Kind, p.kind).? };
+            }
+            out.* = .{ .role = m.role, .content = m.content, .reasoning_content = m.reasoning_content, .tool_calls = calls, .tool_call_id = m.tool_call_id, .media_parts = parts };
+        }
+        chat.orderMessages("mistral5", msgs);
+        const tools: ?[]const u8 = if (c.tools) |t| (if (t == .null) null else try std.json.Stringify.valueAlloc(ar, t, .{})) else null;
+        const got = chat.renderChatTemplate(a, msgs, &cfg, tools, null, true, c.effort, false) catch |e| {
+            std.debug.print("[{s}] refused: {t}\n", .{ c.label, e });
+            failed += 1;
+            continue;
+        };
+        defer a.free(got);
+        if (!std.mem.eql(u8, got, c.want)) {
+            const at = std.mem.indexOfDiff(u8, got, c.want) orelse 0;
+            std.debug.print("[{s}] differs at byte {d}:\n  want: {s}\n  got:  {s}\n", .{ c.label, at, c.want[at..@min(c.want.len, at + 120)], got[at..@min(got.len, at + 120)] });
+            failed += 1;
+            continue;
+        }
+        const t = if (tok) |*t| t else continue;
+        const ids = try chat.formatChat(a, t, msgs, &cfg, tools, null, true, c.effort, false);
+        defer a.free(ids);
+        if (!std.mem.eql(u32, ids, c.ids)) {
+            std.debug.print("[{s}] ids differ at {d}: {d} ids, want {d}\n", .{ c.label, std.mem.indexOfDiff(u32, ids, c.ids) orelse 0, ids.len, c.ids.len });
+            failed += 1;
+        }
+    }
+    try testing.expectEqual(@as(usize, 0), failed);
 }

@@ -171,6 +171,8 @@ corpus entry or invariant in `src/format_corpus_test.zig` plus a rule in the mat
 
 `zig build test-host` runs the MLX-free tier beside a live server. Hermetic: `-Dtest-filter="format corpus"`,
 `-Dtest-filter="tool traffic"`. Live scripts and their matrix: `tests/AGENTS.md`.
+`zig build test` / `test-host` memoize passing steps in `.zig-cache/test-results/` (`-Dtest-cache=false` / `SUSHI_TEST_CACHE=0` to bypass); use `test_expect.expectError` (lint-enforced), never raw `std.testing.expectError`.
+`zig build test-litegpu` runs zero-MLX pure-Metal shader tests beside a live server (`-Dlite-arch=all|shared|dsv41|qwen4`, `-Dlite-filter=...`).
 
 - **A test never writes to stdout**: under `zig build test` fd 1 is the build runner's protocol pipe; one stray line
   hangs the runner.
@@ -303,10 +305,7 @@ commit + settings beside every new number; raw-file paths go to `docs/private/me
 - Confirm load lines (`[kv-cache]`, `[mtp]`, engagement lines) match the arm. Report 8-cat 16x512 KLD to first EOS
   (prose-only is gate only); teachers carry no lossy step.
 
-**PR & review** ([process-pr-review](docs/process-pr-review.md), [AGENTS.md](AGENTS.md)). Flow: `branch (worktree) -> PR -> DeepReview or FastTrack -> fix -> squash-merge -> cleanup`; authors never self-merge.
-- **Pre-PR test-speed pass** (≤ 10 min, mandatory): before submitting any PR, run one quick pass over added/touched tests to trim avoidable slowness (redundant warms/prefills, serial PSO compiles, excess loops) without weakening coverage.
-- **DeepReview** (default — all prod/build/lint/bugfix/kernel/structural PRs): independent reviewer (not read-only: may write repro tests, fix bugs directly, & run micro-probes) audits diff/invariants, runs builds/tests (`0B`), approves at 0 open P0/P1/P2.
-- **FastTrack** (≤ 10 min — pure test-speed PRs, 0 prod edits): independent reviewer checks coverage integrity & correctness and runs targeted modified filters + `zig build lint` + `tests/suite_guards.py` (`0B`); 0 open P0/P1/P2.
+**PR & review** ([process-pr-review](docs/process-pr-review.md)). Follow the Delivery Workflow section above for worktree -> PR -> DeepReview/FastTrack -> merge gates.
 
 **Coordinator & workers.** Coordinator reports partial work every :00/:30, relays owner rules to ALL live workers, verifies doc/index updates, and merges approved PRs. Workers report progress/blockers, commit per step, never push/merge unless told, and update matching docs. Remote CI is `release.yml` only; tests run locally (`tests/gate.sh` on release cut).
 

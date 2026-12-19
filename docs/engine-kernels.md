@@ -337,12 +337,14 @@ NAX. Non-NAX devices keep BF16 activations for GEMV at every row count.
 
 ### DeepSeek-V4.1 fused gather-attention (`dsv41_attn_fused`)
 
-- One threadgroup per (query row, 16 heads); the row's window keys and picked compressed rows stream through
-  threadgroup memory 16 at a time, shared by the 16 heads (MQA), and eight simdgroups each own 64 of the 512 channels
-  of both products. The softmax is online in f32 and seeded with the sink as a zero-valued key.
-- P reaches the bf16 matrix unit as a high and a low bf16 part (two MMAs), which keeps ~16 bits of it; a single bf16 P
-  would be 2^-9. The error against the CPU f32 `attnCore` is 4e-6 to 1.3e-5 of peak, the GPU `attnCore` 3.5e-4 to 7e-4
-  (its f32 matmul keeps ~11 bits).
+- One threadgroup per (query row, 16 heads); the row's window keys and picked compressed rows load 16 at a time
+  straight into each simdgroup's `simdgroup_matrix` fragments (no threadgroup staging, 11,392 B of static threadgroup
+  memory), shared by the 16 heads (MQA), and eight simdgroups each own 64 of the 512 channels of both products: a
+  tile's key fragments score `K * Q^T` into `sp[NSG * KT * (HB + 4)]`, then serve `P * V`. The softmax is online in f32
+  (`exp2`) and seeded with the sink as a zero-valued key.
+- P reaches the matrix unit as one f32 operand (`O += P * V` in a single pass); the heads stay within 3e-5 of peak of
+  the CPU f32 `attnCore` (`attn_nax_bar`), the GPU `attnCore` 3.5e-4 to 7e-4 (its f32 matmul keeps ~11 bits). The NAX
+  arm (`dsv41_attn_nax`) feeds P as a high and a low bf16 part (two MMAs, ~16 bits; a single bf16 P would be 2^-9).
 - An f32 operand that is not a bf16 value reaches the unit the same way, scaled first so the low part is a normal
   half (`sushi_hc_mix_nax`: the weights times 1024 as two halves, 6e-7 of peak against the f64 truth where the strict
   ALU sum reads 2.5e-7). A sum of squares of the same rows stays on the ALUs and crosses lanes by `simd_shuffle_xor`.
@@ -354,8 +356,10 @@ NAX. Non-NAX devices keep BF16 activations for GEMV at every row count.
   the inputs a span: core 897 MB, wide 284 MB, fused 16 MB (the output). Four simdgroups were 15% slower than eight.
   The box was shared with other Metal compiles, so the fused arm spread up to 2x between runs; core and wide hold.
 - `dsv41_attn_fused_fp4` reads the picked rows straight from the packed FP4 store (codes and scales, by original row id)
-  and decodes each into the threadgroup tile as `unpackFp4` does, so its heads equal the unpack-and-gather path's byte
-  for byte; it replaces the gather on wide bf16 spans. `sushi-ubench run dsv41.picks_span` (c5fec957 + this kernel, quiet box, AC, 7
+  and decodes each lane's pair into its register fragment as `unpackFp4` does, so its heads equal the unpack-and-gather
+  path's byte for byte; it replaces the gather on wide bf16 spans. When `L > 16` rows reuse the picked rows at least
+  4x, `attnFusedPacked` dequantizes the live rows once (`dsv41_dequant_comp_fp4`, `D` in `{256, 512}`) and runs the
+  bf16 kernel instead, on NAX and SIMD GPUs alike. `sushi-ubench run dsv41.picks_span` (c5fec957 + this kernel, quiet box, AC, 7
   rounds): span 256 3.4 ms against 6.1 for gather + fused, span 128 1.8 against 3.1; peak beyond the inputs 16 MB
   against 182 MB. Resident 32K prefill (`--drop-expert 128`, one boot an arm, profiled): 1016.5 to 1078.4 tok/s.
 - `dsv41_attn_nax` (`_fp4`, `Model.attn_nax`, on where `attnNaxFits` holds and the load's trial `attnNaxTrial` against the SIMD kernel passes (`arm_trial.run`)) runs both products on NAX `matmul2d`

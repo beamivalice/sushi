@@ -33,6 +33,7 @@ const model_settings = @import("model_settings.zig");
 const io_util = @import("io_util.zig");
 const generate_mod = @import("generate.zig");
 const log = @import("log.zig");
+const pack_state = @import("pack_state.zig");
 const pack_update = @import("pack_update.zig");
 const residency_policy = @import("billing/residency.zig");
 const fast_model_mod = @import("fast_model.zig");
@@ -270,6 +271,14 @@ pub const LoadedModel = struct {
     streaming_index_complete: bool = false,
     /// True when discovered from the opt-in Hugging Face Hub cache (so disabling `hf_cache` retires unloaded stubs).
     from_hf_cache: bool = false,
+    /// Snapshot of whether the folder, `config.json`/`params.json`, or any `*.safetensors` existed when this entry
+    /// was registered on disk, so `pruneVanishedOnDisk` drops entries whose folder or model files were moved to Trash
+    /// without dropping synthetic non-existent unit-test stubs.
+    had_dir: bool = false,
+    had_config: bool = false,
+    had_safetensors: bool = false,
+    /// True while `deleteModelWithSettings` holds this entry for on-disk deletion. Guarded by `ModelRegistry.mutex`.
+    deleting: bool = false,
 
     // ── Mlx-allocating state. Non-null iff state == .ready (or transitioning
     //    out of .ready via eviction). Owned by this entry; freed in deinit.
@@ -816,7 +825,7 @@ pub const LoadAttempt = struct {
     /// `error.EntryRetired` when a rescan retired the entry since the caller resolved it: the registry lists another
     /// (or none) under its id, and a load of this one would be resident beyond every walk of the list.
     pub fn claimLocked(self: *LoadAttempt) error{EntryRetired}!void {
-        if (!self.registry.listsLocked(self.entry)) return error.EntryRetired;
+        if (!self.registry.listsLocked(self.entry) or self.entry.deleting) return error.EntryRetired;
         if (self.entry.state == .error_state) {
             self.kept_name = self.entry.error_name;
             self.entry.error_name = null;
@@ -911,6 +920,10 @@ pub const ModelRegistry = struct {
     /// Set by the server: why the pack folder `folder` (the one the entry's path opens at the check) cannot load now (a
     /// download or update is replacing its files), written into `buf`, or null. May run under `mutex`: it must never take it.
     load_gate: ?*const fn (io: std.Io, buf: []u8, folder: *const FolderId) ?[]const u8 = null,
+    /// Set by the server: true iff an active pack or loop-adapter download job is currently writing `folder`.
+    /// Distinct from `load_gate` (which also rejects vanished/incomplete folders via `pack_state.of`).
+    /// May run under `mutex`: it must never take `mutex`.
+    active_download_gate: ?*const fn (io: std.Io, folder: *const FolderId) bool = null,
 
     /// Map of id → entry. Keys are borrowed from `LoadedModel.id`; entries
     /// are heap-allocated and owned by the registry. Iteration order isn't
@@ -962,6 +975,8 @@ pub const ModelRegistry = struct {
     reads_begun: u64 = 0,
     /// The newest rescan walk that reconciled: a walk older than it is dropped whole.
     walk_applied: u64 = 0,
+    /// Monotonic ms timestamp of the last `pruneVanishedOnDisk` sweep (rate-limits `/v1/models` polls).
+    last_prune_ms: i64 = 0,
 
     /// Running sum of `bytes_resident` across `.ready` entries. Updated
     /// under `mutex` on every state transition.
@@ -1025,7 +1040,11 @@ pub const ModelRegistry = struct {
         if (discovery) |d| {
             errdefer self.deinitInternal();
             for (d.models) |m| {
-                const stub = try self.registerStubAt(m.id, m.path, m.folder, m.bytes_on_disk, m.model_type, m.streaming_index_complete);
+                const disk: DiskPresence = if (m.has_dir)
+                    .{ .exists = true, .has_config = m.has_config, .has_safetensors = m.has_safetensors }
+                else
+                    probeDiskPresence(self.io, m.path);
+                const stub = try self.registerStubAt(m.id, m.path, m.folder, m.bytes_on_disk, m.model_type, m.streaming_index_complete, disk);
                 stub.bytes_linked = m.bytes_linked;
                 stub.bytes_total = m.bytes_total;
                 stub.from_hf_cache = m.from_hf_cache;
@@ -1090,13 +1109,15 @@ pub const ModelRegistry = struct {
 
     pub fn registerStubWithMeta(self: *ModelRegistry, id: []const u8, path: []const u8, bytes_on_disk: ?u64, arch_hint: []const u8, streaming_index_complete: bool) !*LoadedModel {
         const folder = FolderId.of(self.io, path) catch return error.InvalidModelPath;
-        return self.registerStubAt(id, path, folder, bytes_on_disk, arch_hint, streaming_index_complete);
+        const disk = probeDiskPresence(self.io, path);
+        return self.registerStubAt(id, path, folder, bytes_on_disk, arch_hint, streaming_index_complete, disk);
     }
 
-    /// `registerStubWithMeta` for a caller that has the folder's identity. A folder has one entry: a second id or
-    /// spelling of it is `error.FolderRegistered`, never a second model over the same weights. The identity is only
-    /// compared here; an entry keeps none, and `peekByPathLocked` derives each entry's from its path.
-    fn registerStubAt(self: *ModelRegistry, id: []const u8, path: []const u8, folder: FolderId, bytes_on_disk: ?u64, arch_hint: []const u8, streaming_index_complete: bool) !*LoadedModel {
+    /// `registerStubWithMeta` for a caller that has the folder's identity and disk presence snapshot (computed
+    /// outside `mutex`). A folder has one entry: a second id or spelling of it is `error.FolderRegistered`, never
+    /// a second model over the same weights. The identity is only compared here; an entry keeps none, and
+    /// `peekByPathLocked` derives each entry's from its path.
+    fn registerStubAt(self: *ModelRegistry, id: []const u8, path: []const u8, folder: FolderId, bytes_on_disk: ?u64, arch_hint: []const u8, streaming_index_complete: bool, disk: DiskPresence) !*LoadedModel {
         if (self.entries.get(id) != null) return error.DuplicateId;
         if (self.peekByPathLocked(&folder) != null) return error.FolderRegistered;
 
@@ -1114,6 +1135,9 @@ pub const ModelRegistry = struct {
             .bytes_on_disk = bytes_on_disk,
             .arch_hint = .{ .ref = .init(try self.internArch(arch_hint)) },
             .streaming_index_complete = streaming_index_complete,
+            .had_dir = disk.exists,
+            .had_config = disk.has_config,
+            .had_safetensors = disk.has_safetensors,
             .config = null,
             .weights = null,
             .handle = null,
@@ -1163,6 +1187,7 @@ pub const ModelRegistry = struct {
         const probe = try model_discovery.probeModelDir(io, self.allocator, trimmed);
         const streaming_index_complete = expert_quant.isExpertStreamingArch(probe.model_type) and
             model_discovery.streamingIndexComplete(io, self.allocator, trimmed) != null;
+        const disk = probeDiskPresence(io, trimmed);
 
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
@@ -1170,7 +1195,7 @@ pub const ModelRegistry = struct {
         if (self.peekByPathLocked(&folder)) |existing| return existing.id;
         const id = try self.newFolderIdLocked(trimmed);
         defer self.allocator.free(id);
-        const stub = try self.registerStubAt(id, trimmed, folder, probe.bytes_on_disk, probe.model_type, streaming_index_complete);
+        const stub = try self.registerStubAt(id, trimmed, folder, probe.bytes_on_disk, probe.model_type, streaming_index_complete, disk);
         stub.bytes_linked = probe.bytes_linked;
         stub.bytes_total = probe.bytes_total;
         stub.facts_read = read;
@@ -1189,6 +1214,7 @@ pub const ModelRegistry = struct {
     pub fn registerLaunchFolderWithAlias(self: *ModelRegistry, model_dir: []const u8, alias: ?[]const u8) !*LoadedModel {
         if (alias) |target| if (target.len == 0) return error.InvalidAlias;
         const folder = FolderId.of(self.io, model_dir) catch return error.InvalidModelPath;
+        const disk = probeDiskPresence(self.io, model_dir);
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
         if (self.peekByPathLocked(&folder)) |existing| {
@@ -1210,11 +1236,11 @@ pub const ModelRegistry = struct {
         }
         if (alias) |target| {
             if (self.entries.get(target) != null) return error.AliasConflict;
-            return self.registerStubAt(target, model_dir, folder, null, "", false);
+            return self.registerStubAt(target, model_dir, folder, null, "", false, disk);
         }
         const id = try self.newFolderIdLocked(model_dir);
         defer self.allocator.free(id);
-        return self.registerStubAt(id, model_dir, folder, null, "", false);
+        return self.registerStubAt(id, model_dir, folder, null, "", false, disk);
     }
 
     /// The id for a folder no entry has: its name, else `<parent>/<name>` as discovery spells an org folder, else
@@ -1307,13 +1333,14 @@ pub const ModelRegistry = struct {
         self.mutex.lockUncancelable(self.io);
         const read = self.beginReadLocked();
         const at = e.path;
+        const had_st = e.had_safetensors;
         const copy = self.allocator.dupe(u8, at) catch {
             self.mutex.unlock(self.io);
             return;
         };
         self.mutex.unlock(self.io);
         defer self.allocator.free(copy);
-        const verdict = self.probeVerdict(copy);
+        const verdict = self.probeVerdict(copy, had_st);
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
         switch (verdict) {
@@ -1349,27 +1376,41 @@ pub const ModelRegistry = struct {
         at: []const u8,
         copy: []u8,
         from_hf_cache: bool = false,
+        had_safetensors: bool = false,
         superseded: bool = false,
         verdict: Verdict = .unknown,
     };
 
     /// Reads the folder at `path`, which the caller owns (never the mutex held: a streaming pack's index opens stores).
-    fn probeVerdict(self: *ModelRegistry, path: []const u8) Verdict {
+    fn probeVerdict(self: *ModelRegistry, path: []const u8, had_safetensors: bool) Verdict {
         const probe = model_discovery.probeModelDir(self.io, self.allocator, path) catch |err| switch (err) {
             error.ModelDirNotFound, error.UnsupportedArch, error.UnsupportedQuantMode => return if (self.pullWritesAt(path)) .unknown else .not_listable,
             else => return .unknown,
         };
+        if (had_safetensors and probe.bytes_on_disk == null and !probeDiskPresence(self.io, path).has_safetensors) {
+            return if (self.pullWritesAt(path)) .unknown else .not_listable;
+        }
         const streaming = expert_quant.isExpertStreamingArch(probe.model_type) and
             model_discovery.streamingIndexComplete(self.io, self.allocator, path) != null;
         return .{ .facts = .{ .model_type = probe.model_type, .bytes_on_disk = probe.bytes_on_disk, .bytes_linked = probe.bytes_linked, .bytes_total = probe.bytes_total, .streaming_index_complete = streaming } };
     }
 
-    /// Whether a pull writes the folder `path` opens (the load gate): its config.json may be half written.
-    fn pullWritesAt(self: *ModelRegistry, path: []const u8) bool {
-        const gate = self.load_gate orelse return false;
+    fn hasActiveDownloadFolder(self: *const ModelRegistry, folder: *const FolderId) bool {
+        const gate = self.active_download_gate orelse return false;
+        return gate(self.io, folder);
+    }
+
+    fn hasActiveDownloadAt(self: *const ModelRegistry, path: []const u8) bool {
+        if (self.active_download_gate == null) return false;
         const folder = FolderId.of(self.io, path) catch return false;
-        var buf: [512]u8 = undefined;
-        return gate(self.io, &buf, &folder) != null;
+        return self.hasActiveDownloadFolder(&folder);
+    }
+
+    /// Whether an active download job or an on-disk `.pull-incomplete` marker in an existing folder is
+    /// currently writing `path` (so a half-written `config.json` must not drop the entry). Never calls
+    /// `load_gate` / `pack_state.of`, which rejects trashed/missing/incomplete folders.
+    fn pullWritesAt(self: *ModelRegistry, path: []const u8) bool {
+        return self.hasActiveDownloadAt(path) or pack_state.isPulling(self.io, path);
     }
 
     /// Whether a `not_listable` verdict read from the path string `at`, as of read `read`, still stands for `e`: it is
@@ -1390,6 +1431,7 @@ pub const ModelRegistry = struct {
     /// partial would otherwise bill its partial bytes for good, and a folder replaced by another arch's pack would keep
     /// the old arch. A failed load becomes retryable. Caller holds `mutex`.
     pub fn refreshFactsLocked(self: *ModelRegistry, e: *LoadedModel, read: u64, arch_hint: []const u8, bytes_on_disk: ?u64, bytes_linked: u64, bytes_total: ?u64, streaming_index_complete: bool) !void {
+        if (e.deleting) return;
         const arch_header = try self.internArch(arch_hint);
         switch (e.state) {
             .unloaded => {},
@@ -1405,6 +1447,7 @@ pub const ModelRegistry = struct {
         e.bytes_linked = bytes_linked;
         e.bytes_total = bytes_total;
         e.streaming_index_complete = streaming_index_complete;
+        if (e.had_dir and bytes_on_disk != null) e.had_safetensors = true;
     }
 
     /// `rescan` reading the settings file at `settings_path`.
@@ -1454,7 +1497,7 @@ pub const ModelRegistry = struct {
         for (candidates.items) |*c| {
             // Unheld stubs that came from the opt-in HF cache leave the list when `hf_cache` is turned off or when
             // the walk already found a superseding copy of the same id (a `models_dir` pack or a newer HF snapshot).
-            c.verdict = if (c.from_hf_cache and (!hf_on or c.superseded)) .not_listable else self.probeVerdict(c.copy);
+            c.verdict = if (c.from_hf_cache and (!hf_on or c.superseded)) .not_listable else self.probeVerdict(c.copy, c.had_safetensors);
         }
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
@@ -1490,7 +1533,14 @@ pub const ModelRegistry = struct {
                     break;
                 }
             }
-            try out.append(self.allocator, .{ .entry = e, .at = e.path, .copy = copy, .from_hf_cache = e.from_hf_cache, .superseded = superseded });
+            try out.append(self.allocator, .{
+                .entry = e,
+                .at = e.path,
+                .copy = copy,
+                .from_hf_cache = e.from_hf_cache,
+                .had_safetensors = e.had_safetensors,
+                .superseded = superseded,
+            });
         }
     }
 
@@ -1510,7 +1560,8 @@ pub const ModelRegistry = struct {
                 continue;
             }
             if (self.entries.get(m.id) != null) continue;
-            const stub = try self.registerStubAt(m.id, m.path, m.folder, m.bytes_on_disk, m.model_type, m.streaming_index_complete);
+            const disk: DiskPresence = .{ .exists = m.has_dir, .has_config = m.has_config, .has_safetensors = m.has_safetensors };
+            const stub = try self.registerStubAt(m.id, m.path, m.folder, m.bytes_on_disk, m.model_type, m.streaming_index_complete, disk);
             stub.bytes_linked = m.bytes_linked;
             stub.bytes_total = m.bytes_total;
             stub.from_hf_cache = m.from_hf_cache;
@@ -1525,9 +1576,9 @@ pub const ModelRegistry = struct {
         return .{ .added = added, .removed = removed };
     }
 
-    /// An entry no load holds: unloaded or failed, no reference. Only such an entry is ever dropped.
+    /// An entry no load or deletion holds: unloaded or failed, no reference, not mid-delete. Only such an entry is ever dropped.
     fn unheldLocked(e: *const LoadedModel) bool {
-        return (e.state == .unloaded or e.state == .error_state) and e.refcount.load(.seq_cst) == 0;
+        return !e.deleting and (e.state == .unloaded or e.state == .error_state) and e.refcount.load(.seq_cst) == 0;
     }
 
     /// Takes out of `entries` every unheld entry whose read says its folder is no model discovery lists (gone, without
@@ -1571,7 +1622,12 @@ pub const ModelRegistry = struct {
     /// Takes `e` out of `entries`; its memory is kept until the registry goes, since `peek` pointers
     /// borrow its id and path, but its CPU state of past loads is not. Caller holds `mutex`; `e` is unheld.
     fn retireLocked(self: *ModelRegistry, e: *LoadedModel) !void {
-        try self.retired.append(self.allocator, e);
+        try self.retired.ensureUnusedCapacity(self.allocator, 1);
+        self.retireLockedAssumeCapacity(e);
+    }
+
+    fn retireLockedAssumeCapacity(self: *ModelRegistry, e: *LoadedModel) void {
+        self.retired.appendAssumeCapacity(e);
         _ = self.entries.remove(e.id);
         if (std.mem.eql(u8, self.default_id, e.id)) {
             self.default_id = "";
@@ -1598,7 +1654,449 @@ pub const ModelRegistry = struct {
             }
         }
         e.releaseRetiredCpuState();
+        self.state_cond.broadcast(self.io);
         log.info("[registry] {s}: its folder is gone, is no model discovery lists, or another entry holds it; dropped from the model list\n", .{e.id});
+    }
+
+    pub const DeleteResult = struct {
+        id: []u8,
+        freed_bytes: u64,
+        folder: FolderId = .unset,
+    };
+
+    pub const DeleteError = error{
+        UnknownModelId,
+        HfCacheReadOnly,
+        OutsideModelsDir,
+        DownloadInProgress,
+        ModelBusy,
+        DeleteFailed,
+        OutOfMemory,
+    };
+
+    /// Walk upward from `start_dir` (which must be an existing canonical directory) looking for a `FolderId` match
+    /// against `root_fids`. Returns the matched root index and whether `start_dir` itself is a strict descendant of
+    /// that root (`depth > 0`), using canonical filesystem path identity (`FolderId`).
+    fn matchAncestorRoot(io: std.Io, start_dir: []const u8, root_fids: []const FolderId) ?struct { root_idx: usize, depth: usize } {
+        var cur: []const u8 = start_dir;
+        var depth: usize = 0;
+        while (depth < 64) : (depth += 1) {
+            const fid = FolderId.of(io, cur) catch return null;
+            for (root_fids, 0..) |rf, i| {
+                if (fid.eql(&rf)) return .{ .root_idx = i, .depth = depth };
+            }
+            const next = std.fs.path.dirname(cur) orelse return null;
+            if (next.len == cur.len) return null;
+            cur = next;
+        }
+        return null;
+    }
+
+    fn hasHfSnapshotSegment(path: []const u8) bool {
+        if (std.mem.indexOf(u8, path, "/models--")) |m_idx| {
+            if (std.mem.indexOf(u8, path[m_idx + "/models--".len ..], "/snapshots/") != null) return true;
+        }
+        return false;
+    }
+
+    const WritableRoots = struct {
+        fids: [10]FolderId = undefined,
+        len: usize = 0,
+        home_fid: ?FolderId = null,
+        hf_fid: ?FolderId = null,
+
+        fn slice(self: *const WritableRoots) []const FolderId {
+            return self.fids[0..self.len];
+        }
+    };
+
+    fn resolveWritableRoots(self: *ModelRegistry, allocator: std.mem.Allocator, settings_path: []const u8) WritableRoots {
+        var out: WritableRoots = .{};
+        const boot_roots = if (self.discovery) |d| d.roots else &.{};
+        var file = model_settings.load(self.allocator, self.io, settings_path);
+        defer file.deinit();
+        const srv = model_settings.server(&file);
+        var with_file: [10][]const u8 = undefined;
+        var roots = rootsWithFileDir(with_file[0..9], boot_roots, model_settings.launch_locks.models_dir.set, srv.models_dir);
+        var default_root_buf: [std.fs.max_path_bytes]u8 = undefined;
+        if (std.c.getenv("HOME")) |h| {
+            const home = std.mem.span(h);
+            if (home.len > 0) {
+                out.home_fid = FolderId.of(self.io, home) catch null;
+                if (roots.len == 0 and !model_settings.launch_locks.models_dir.set) {
+                    if (std.fmt.bufPrint(&default_root_buf, "{s}/.sushi/models", .{home})) |def_root| {
+                        with_file[0] = def_root;
+                        roots = with_file[0..1];
+                    } else |_| {}
+                }
+            }
+        }
+        const hf_root_owned = model_discovery.hfHubCacheRoot(allocator) catch null;
+        defer if (hf_root_owned) |p| allocator.free(p);
+        if (hf_root_owned) |hf_root| {
+            if (std.Io.Dir.cwd().openDir(self.io, hf_root, .{})) |hd| {
+                var hdir = hd;
+                hdir.close(self.io);
+                out.hf_fid = FolderId.of(self.io, hf_root) catch null;
+            } else |_| {}
+        }
+
+        // Only existing directories can serve as writable roots, and never `/`, `$HOME`, or the HF Hub cache.
+        for (roots) |r| {
+            if (r.len == 0 or !std.fs.path.isAbsolute(r)) continue;
+            var rd = std.Io.Dir.cwd().openDir(self.io, r, .{}) catch continue;
+            rd.close(self.io);
+            const rf = FolderId.of(self.io, r) catch continue;
+            if (std.mem.eql(u8, rf.bytes(), "/")) continue;
+            if (out.home_fid) |hf| if (rf.eql(&hf)) continue;
+            if (out.hf_fid) |hcf| if (rf.eql(&hcf)) continue;
+            out.fids[out.len] = rf;
+            out.len += 1;
+        }
+        return out;
+    }
+
+    const ValidatedTarget = struct {
+        parent_dir: std.Io.Dir,
+        canon_parent: [:0]u8,
+        canon_target: ?[:0]u8,
+        base_name: []u8,
+        target_st: ?std.Io.File.Stat,
+        parent_depth: usize,
+
+        fn deinit(self: *ValidatedTarget, io: std.Io, allocator: std.mem.Allocator) void {
+            self.parent_dir.close(io);
+            allocator.free(self.canon_parent);
+            if (self.canon_target) |ct| allocator.free(ct);
+            allocator.free(self.base_name);
+        }
+    };
+
+    fn validateDeletePath(self: *ModelRegistry, allocator: std.mem.Allocator, wr: *const WritableRoots, target_path: []const u8) DeleteError!ValidatedTarget {
+        const clean_target = std.mem.trimEnd(u8, target_path, "/");
+        if (clean_target.len == 0 or !std.fs.path.isAbsolute(clean_target)) return error.OutsideModelsDir;
+        if (hasHfSnapshotSegment(clean_target)) return error.HfCacheReadOnly;
+
+        const parent_path = std.fs.path.dirname(clean_target) orelse return error.OutsideModelsDir;
+        const base_slice = std.fs.path.basename(clean_target);
+        if (base_slice.len == 0 or std.mem.eql(u8, base_slice, ".") or std.mem.eql(u8, base_slice, "..")) {
+            return error.OutsideModelsDir;
+        }
+        const base_name = try allocator.dupe(u8, base_slice);
+        errdefer allocator.free(base_name);
+
+        const canon_parent = std.Io.Dir.cwd().realPathFileAlloc(self.io, parent_path, allocator) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return error.OutsideModelsDir,
+        };
+        errdefer allocator.free(canon_parent);
+
+        if (hasHfSnapshotSegment(canon_parent)) return error.HfCacheReadOnly;
+        if (wr.hf_fid) |hcf| {
+            const hf_slice = [_]FolderId{hcf};
+            if (matchAncestorRoot(self.io, canon_parent, &hf_slice) != null) return error.HfCacheReadOnly;
+        }
+
+        var parent_dir = std.Io.Dir.openDirAbsolute(self.io, canon_parent, .{}) catch return error.OutsideModelsDir;
+        errdefer parent_dir.close(self.io);
+
+        // Stat without following symlinks so a symlinked pack folder unlinks only the link itself.
+        const target_st: ?std.Io.File.Stat = parent_dir.statFile(self.io, base_name, .{ .follow_symlinks = false }) catch |err| switch (err) {
+            error.FileNotFound => null,
+            else => return error.DeleteFailed,
+        };
+        const is_symlink = if (target_st) |st| st.kind == .sym_link else false;
+
+        // Verify `canon_parent` lives inside (or equals) an active writable models root.
+        const parent_match = matchAncestorRoot(self.io, canon_parent, wr.slice()) orelse return error.OutsideModelsDir;
+        var canon_target: ?[:0]u8 = null;
+        errdefer if (canon_target) |ct| allocator.free(ct);
+        if (target_st != null and !is_symlink) {
+            // Resolve through the already-opened `parent_dir` fd so intermediate symlinks cannot diverge.
+            const ct = parent_dir.realPathFileAlloc(self.io, base_name, allocator) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return error.OutsideModelsDir,
+            };
+            canon_target = ct;
+            if (hasHfSnapshotSegment(ct)) return error.HfCacheReadOnly;
+            if (wr.hf_fid) |hcf| {
+                const hf_slice = [_]FolderId{hcf};
+                if (matchAncestorRoot(self.io, ct, &hf_slice) != null) return error.HfCacheReadOnly;
+            }
+            if (std.mem.eql(u8, ct, "/")) return error.OutsideModelsDir;
+            const target_fid = FolderId.of(self.io, ct) catch return error.OutsideModelsDir;
+            if (wr.home_fid) |hf| if (target_fid.eql(&hf)) return error.OutsideModelsDir;
+            for (wr.slice()) |rf| if (target_fid.eql(&rf)) return error.OutsideModelsDir;
+            const target_parent = std.fs.path.dirname(ct) orelse return error.OutsideModelsDir;
+            _ = matchAncestorRoot(self.io, target_parent, wr.slice()) orelse return error.OutsideModelsDir;
+        }
+        return .{
+            .parent_dir = parent_dir,
+            .canon_parent = canon_parent,
+            .canon_target = canon_target,
+            .base_name = base_name,
+            .target_st = target_st,
+            .parent_depth = parent_match.depth,
+        };
+    }
+
+    /// Pre-unload validation for `POST /v1/models/delete`: checks whether `id` is eligible to be deleted
+    /// (known, not HF cache, not actively downloading, and inside an active writable models directory)
+    /// BEFORE unloading a `.ready` model from GPU memory.
+    pub fn validateDeleteTarget(self: *ModelRegistry, allocator: std.mem.Allocator, id: []const u8) DeleteError!void {
+        var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+        return self.validateDeleteTargetWithSettings(allocator, self.settings_path orelse model_settings.defaultPath(&path_buf), id);
+    }
+
+    pub fn validateDeleteTargetWithSettings(self: *ModelRegistry, allocator: std.mem.Allocator, settings_path: []const u8, id: []const u8) DeleteError!void {
+        const wr = self.resolveWritableRoots(allocator, settings_path);
+        const path_copy: []u8 = blk: {
+            self.mutex.lockUncancelable(self.io);
+            defer self.mutex.unlock(self.io);
+            const e = self.peekLocked(id) orelse return error.UnknownModelId;
+            if (e.from_hf_cache) return error.HfCacheReadOnly;
+            if (e.deleting or e.state == .loading or e.state == .evicting or e.refcount.load(.acquire) > 0) {
+                return error.ModelBusy;
+            }
+            break :blk try allocator.dupe(u8, e.path);
+        };
+        defer allocator.free(path_copy);
+        if (self.hasActiveDownloadAt(path_copy)) return error.DownloadInProgress;
+        var validated = try self.validateDeletePath(allocator, &wr, path_copy);
+        validated.deinit(self.io, allocator);
+    }
+
+    /// Delete an unloaded model's folder from disk and retire its registry entry (`POST /v1/models/delete`).
+    /// Callers must unload a `.ready` entry before calling this. Refuses Hugging Face Hub cache entries,
+    /// active downloads, held/loaded entries, and any path outside the active writable models directories.
+    pub fn deleteModel(self: *ModelRegistry, allocator: std.mem.Allocator, id: []const u8) DeleteError!DeleteResult {
+        var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+        return self.deleteModelWithSettings(allocator, self.settings_path orelse model_settings.defaultPath(&path_buf), id);
+    }
+
+    pub fn deleteModelWithSettings(self: *ModelRegistry, allocator: std.mem.Allocator, settings_path: []const u8, id: []const u8) DeleteError!DeleteResult {
+        const wr = self.resolveWritableRoots(allocator, settings_path);
+
+        // Snapshot target identity and verify it is unheld under the registry mutex.
+        const Snapshot = struct {
+            entry: *LoadedModel,
+            path_ptr: [*]const u8,
+            path_len: usize,
+            id_copy: []u8,
+            path_copy: []u8,
+            freed_bytes: u64,
+        };
+        const snap: Snapshot = blk: {
+            self.mutex.lockUncancelable(self.io);
+            defer self.mutex.unlock(self.io);
+            const e = self.peekLocked(id) orelse return error.UnknownModelId;
+            if (e.from_hf_cache) return error.HfCacheReadOnly;
+            if (!unheldLocked(e)) return error.ModelBusy;
+            const id_copy = try allocator.dupe(u8, e.id);
+            errdefer allocator.free(id_copy);
+            const path_copy = try allocator.dupe(u8, e.path);
+            break :blk .{
+                .entry = e,
+                .path_ptr = e.path.ptr,
+                .path_len = e.path.len,
+                .id_copy = id_copy,
+                .path_copy = path_copy,
+                .freed_bytes = e.bytes_total orelse e.bytes_on_disk orelse 0,
+            };
+        };
+        errdefer allocator.free(snap.id_copy);
+        defer allocator.free(snap.path_copy);
+
+        if (self.hasActiveDownloadAt(snap.path_copy)) return error.DownloadInProgress;
+
+        var validated = try self.validateDeletePath(allocator, &wr, snap.path_copy);
+        defer validated.deinit(self.io, allocator);
+
+        // Atomically re-verify, reserve retirement capacity, and claim `deleting` under mutex BEFORE touching disk
+        // so no load, rescan, download, or duplicate delete can race while `deleteTree` runs, and a disk error
+        // rolls back `deleting` without silently dropping an intact entry.
+        const target_folder = FolderId.of(self.io, snap.path_copy) catch FolderId.unset;
+        {
+            self.mutex.lockUncancelable(self.io);
+            defer self.mutex.unlock(self.io);
+            if (!self.listsLocked(snap.entry) or snap.entry.path.ptr != snap.path_ptr or snap.entry.path.len != snap.path_len) {
+                return error.UnknownModelId;
+            }
+            if (snap.entry.from_hf_cache) return error.HfCacheReadOnly;
+            if (!unheldLocked(snap.entry)) return error.ModelBusy;
+            if (target_folder.len > 0 and self.hasActiveDownloadFolder(&target_folder)) {
+                return error.DownloadInProgress;
+            }
+            try self.retired.ensureUnusedCapacity(self.allocator, 1);
+            snap.entry.deleting = true;
+        }
+        var retired_ok = false;
+        defer if (!retired_ok) {
+            self.mutex.lockUncancelable(self.io);
+            defer self.mutex.unlock(self.io);
+            snap.entry.deleting = false;
+            self.state_cond.broadcast(self.io);
+        };
+
+        var actual_freed: u64 = 0;
+        if (validated.target_st != null) {
+            const cur_st = validated.parent_dir.statFile(self.io, validated.base_name, .{ .follow_symlinks = false }) catch |err| switch (err) {
+                error.FileNotFound => null,
+                else => return error.DeleteFailed,
+            };
+            if (cur_st) |st| {
+                if (st.kind == .sym_link) {
+                    validated.parent_dir.deleteFile(self.io, validated.base_name) catch return error.DeleteFailed;
+                } else {
+                    validated.parent_dir.deleteTree(self.io, validated.base_name) catch return error.DeleteFailed;
+                }
+                actual_freed = snap.freed_bytes;
+            }
+        }
+
+        {
+            self.mutex.lockUncancelable(self.io);
+            defer self.mutex.unlock(self.io);
+            snap.entry.deleting = false;
+            self.retireLockedAssumeCapacity(snap.entry);
+            retired_ok = true;
+        }
+
+        // Clean up an empty `<org>` directory strictly inside the models root (best-effort).
+        if (validated.parent_depth > 0) {
+            if (std.fs.path.dirname(validated.canon_parent)) |grandparent| {
+                const org_name = std.fs.path.basename(validated.canon_parent);
+                if (org_name.len > 0) {
+                    if (std.Io.Dir.openDirAbsolute(self.io, grandparent, .{})) |gd| {
+                        var gp_dir = gd;
+                        defer gp_dir.close(self.io);
+                        gp_dir.deleteDir(self.io, org_name) catch {};
+                    } else |_| {}
+                }
+            }
+        }
+
+        // Clean up any saved per-model override section in model-settings.json (best-effort).
+        _ = model_settings.removeModelSectionIfPresent(self.allocator, self.io, settings_path, snap.path_copy) catch {};
+        if (validated.canon_target) |ct| {
+            if (!std.mem.eql(u8, ct, snap.path_copy)) {
+                _ = model_settings.removeModelSectionIfPresent(self.allocator, self.io, settings_path, ct) catch {};
+            }
+        }
+
+        model_discovery.clearStubMetaCache(self.io);
+        log.info("[registry] deleted model {s} from disk ({s}, {d} bytes)\n", .{ snap.id_copy, snap.path_copy, actual_freed });
+        return .{ .id = snap.id_copy, .freed_bytes = actual_freed, .folder = target_folder };
+    }
+
+    const DiskPresence = struct {
+        exists: bool = false,
+        has_config: bool = false,
+        has_safetensors: bool = false,
+    };
+
+    /// Lightweight presence check for a model folder on disk: tests directory existence, `config.json` or
+    /// `params.json`, and whether at least one readable `*.safetensors` regular file (or non-dangling symlink
+    /// to one) is present, so moving either the pack folder or its model files to Trash is detected immediately.
+    fn probeDiskPresence(io: std.Io, path: []const u8) DiskPresence {
+        if (path.len == 0) return .{};
+        var dir = std.Io.Dir.cwd().openDir(io, path, .{ .iterate = true }) catch return .{};
+        defer dir.close(io);
+        const has_cfg = blk: {
+            if (dir.statFile(io, "config.json", .{})) |st| {
+                if (st.kind == .file) break :blk true;
+            } else |_| {}
+            if (dir.statFile(io, "params.json", .{})) |st| {
+                if (st.kind == .file) break :blk true;
+            } else |_| {}
+            break :blk false;
+        };
+        var has_st = false;
+        var it = dir.iterate();
+        while (it.next(io) catch null) |ent| {
+            if (!std.mem.endsWith(u8, ent.name, ".safetensors")) continue;
+            const st = dir.statFile(io, ent.name, .{}) catch continue;
+            if (st.kind == .file) {
+                has_st = true;
+                break;
+            }
+        }
+        return .{ .exists = true, .has_config = has_cfg, .has_safetensors = has_st };
+    }
+
+    /// Retire unheld entries whose folder or model files vanished from disk (e.g. moved to Trash in Finder).
+    /// Rate-limited to at most once per second unless `force` is true, and performs all filesystem I/O outside
+    /// `self.mutex`. Never retires loaded/in-flight models, synthetic non-existent stubs, or folders with an active pull.
+    pub fn pruneVanishedOnDisk(self: *ModelRegistry, force: bool) u32 {
+        const now_ms = io_util.nowMsMonotonic(self.io);
+        const Cand = struct {
+            entry: *LoadedModel,
+            path_ptr: [*]const u8,
+            path_len: usize,
+            path_copy: []u8,
+            had_dir: bool,
+            had_config: bool,
+            had_safetensors: bool,
+            vanished: bool = false,
+        };
+        var cands: std.ArrayList(Cand) = .empty;
+        defer {
+            for (cands.items) |c| self.allocator.free(c.path_copy);
+            cands.deinit(self.allocator);
+        }
+        {
+            self.mutex.lockUncancelable(self.io);
+            defer self.mutex.unlock(self.io);
+            if (!force and self.last_prune_ms != 0 and now_ms - self.last_prune_ms < 1000) return 0;
+            self.last_prune_ms = now_ms;
+            var it = self.entries.valueIterator();
+            while (it.next()) |entry_ptr| {
+                const e = entry_ptr.*;
+                if (!unheldLocked(e)) continue;
+                if (!e.had_dir and !e.had_config and !e.had_safetensors) continue;
+                const copy = self.allocator.dupe(u8, e.path) catch continue;
+                cands.append(self.allocator, .{
+                    .entry = e,
+                    .path_ptr = e.path.ptr,
+                    .path_len = e.path.len,
+                    .path_copy = copy,
+                    .had_dir = e.had_dir,
+                    .had_config = e.had_config,
+                    .had_safetensors = e.had_safetensors,
+                }) catch {
+                    self.allocator.free(copy);
+                    continue;
+                };
+            }
+        }
+        if (cands.items.len == 0) return 0;
+
+        var any_vanished = false;
+        for (cands.items) |*c| {
+            if (self.pullWritesAt(c.path_copy)) continue;
+            const disk = probeDiskPresence(self.io, c.path_copy);
+            if ((c.had_dir and !disk.exists) or (c.had_config and !disk.has_config) or (c.had_safetensors and !disk.has_safetensors)) {
+                c.vanished = true;
+                any_vanished = true;
+            }
+        }
+        if (!any_vanished) return 0;
+
+        var removed: u32 = 0;
+        {
+            self.mutex.lockUncancelable(self.io);
+            defer self.mutex.unlock(self.io);
+            for (cands.items) |c| {
+                if (!c.vanished) continue;
+                if (!self.listsLocked(c.entry)) continue;
+                if (c.entry.path.ptr != c.path_ptr or c.entry.path.len != c.path_len) continue;
+                if (!unheldLocked(c.entry)) continue;
+                self.retireLocked(c.entry) catch continue;
+                removed += 1;
+            }
+        }
+        if (removed > 0) model_discovery.clearStubMetaCache(self.io);
+        return removed;
     }
 
     /// Look up an entry by id without taking a refcount. Returns null if
@@ -1692,6 +2190,11 @@ pub const ModelRegistry = struct {
         const entry = self.entries.get(id) orelse return error.UnknownModelId;
 
         while (true) {
+            if (!self.listsLocked(entry)) return error.UnknownModelId;
+            if (entry.deleting) {
+                try self.waitStateChangeLocked();
+                continue;
+            }
             switch (entry.state) {
                 .ready => {
                     _ = entry.refcount.fetchAdd(1, .acq_rel);
@@ -1720,7 +2223,7 @@ pub const ModelRegistry = struct {
     /// On true the claimant holds a reference from here on: a model that turns `.ready` with
     /// none is another load's eviction victim before the claimant wakes.
     pub fn tryBeginLoadLocked(self: *ModelRegistry, entry: *LoadedModel) bool {
-        if (entry.state != .unloaded) return false;
+        if (entry.state != .unloaded or entry.deleting) return false;
         entry.state = .loading;
         entry.claim_gen +%= 1;
         _ = entry.refcount.fetchAdd(1, .acq_rel);
@@ -2391,6 +2894,7 @@ pub const ModelRegistry = struct {
         estimate_bytes: u64,
         on_ledger: bool,
     ) bool {
+        if (entry.deleting) return false;
         switch (entry.state) {
             .ready, .loading => return true,
             .evicting, .error_state => return false,

@@ -5,6 +5,11 @@ const api = @import("../tensor/api.zig");
 const Ops = @import("../mlx_ops.zig").Ops;
 const mw = @import("../model_weights.zig");
 const st = @import("../safetensors.zig");
+const io_util = @import("../io_util.zig");
+const log = @import("../log.zig");
+const cooler_pipelines = @import("../arch/cooler_pipelines.zig");
+const encode_media = @import("../tensor/plan/encode_media.zig");
+const expectError = @import("../test_expect.zig").expectError;
 const Arr = api.Arr;
 const Allocator = std.mem.Allocator;
 const d = 2048;
@@ -432,6 +437,7 @@ pub const Tower = struct {
             } else if (api.dtype(x) != .bfloat16) return error.InvalidVisionWeight;
             dst.* = try api.retain(x);
         }
+        try self.warmEngine();
         return self;
     }
     pub fn deinit(self: *Tower) void {
@@ -443,8 +449,154 @@ pub const Tower = struct {
         }
     }
 
+    /// Warms that ran in this process: tests read it to verify a load from a manifest skips redundant warms.
+    pub var warms: u32 = 0;
+
+    /// Patch grids whose 1-block runs cover every FAST8/BF16 GEMV/GEMM row regime (both block `n = h*w`
+    /// and adapter `rows = n/4`), non-collapsed 5D patch-merge transpose (`h >= 4, w >= 4`), and multi-stripe
+    /// attention concat (`n > stripe`), so any admissible image compiles zero late pipelines after `core.seal()`.
+    pub const warm_grids = [_][2]u32{
+        .{ 2, 2 }, // n=4 (block BM_V=4), rows=1 (adapter BM_V=1 NR=2/4)
+        .{ 2, 4 }, // n=8 (block NAX verify), rows=2 (adapter BM_V=2)
+        .{ 2, 6 }, // n=12 (unaligned attention), rows=3 (adapter BM_V=3)
+        .{ 4, 4 }, // n=16, rows=4 (adapter BM_V=4), non-collapsed 5D transpose (h/2>=2, w/2>=2)
+        .{ 4, 6 }, // n=24 (block BM=32 unaligned), rows=6 (adapter NAX verify)
+        .{ 4, 8 }, // n=32 (block BM=32 aligned), rows=8
+        .{ 4, 10 }, // n=40 (block BM=64 SK>1 unaligned), rows=10
+        .{ 8, 8 }, // n=64 (block BM=64 SK>1 aligned), rows=16
+        .{ 8, 10 }, // n=80 (block BM=64 SK=1 unaligned), rows=20 (adapter BM=32 unaligned)
+        .{ 8, 16 }, // n=128 (block BM=64 SK=1 aligned, full stripe), rows=32 (adapter BM=32 aligned)
+        .{ 12, 12 }, // n=144 (2 stripes 128+16 -> multi-part concat), rows=36 (adapter BM=64 SK>1 unaligned)
+        .{ 16, 16 }, // n=256 (2 full stripes), rows=64 (adapter BM=64 SK>1 aligned)
+        .{ 16, 18 }, // n=288, rows=72 (adapter BM=64 SK=1 unaligned)
+        .{ 16, 24 }, // n=384, rows=96 (adapter BM=64 SK=1 aligned)
+    };
+
+    /// Key count past `softmax_looped_limit` (4096) so `looped_softmax_float32` compiles before seal.
+    const context_keys: u32 = 8192;
+
+    fn codecTag(self: *const Tower) []const u8 {
+        var fast8_n: usize = 0;
+        var linear_n: usize = 0;
+        for (self.scales, 0..) |sc, idx| {
+            // Adapter linears sit at 3..5; each block's 7 linears sit at offsets 1..4 and 6..8.
+            const is_lin = (idx >= 3 and idx <= 5) or (idx >= 6 and switch ((idx - 6) % 9) {
+                1, 2, 3, 4, 6, 7, 8 => true,
+                else => false,
+            });
+            if (!is_lin) continue;
+            linear_n += 1;
+            if (sc.ctx != null) fast8_n += 1;
+        }
+        if (fast8_n == 0) return "bf16";
+        if (fast8_n == linear_n) return "fast8";
+        return "mixed";
+    }
+
+    /// Formats the Cooler pipeline manifest warm marker key for this tower's geometry and weight codec.
+    pub fn warmMarkerKey(v: VisionConfig, codec: []const u8, buf: []u8) ![]const u8 {
+        _ = try v.validated();
+        return std.fmt.bufPrint(buf, "mistral5/{s}/{d}/w1", .{ codec, v.dim }) catch return error.InvalidVisionConfig;
+    }
+
+    /// Precompiles all Cooler vision pipelines (1-block encodes over `warm_grids`, media write/scatter
+    /// ops, and >4096-key looped softmax) before `core.seal()` so the first image request compiles none.
+    /// A settled manifest holding this tower's marker skips the warm.
+    pub fn warmEngine(self: *const Tower) !void {
+        if (!api.engine.enabled) return;
+        var key_buf: [64]u8 = undefined;
+        const key = try warmMarkerKey(self.v, self.codecTag(), &key_buf);
+        if (cooler_pipelines.takeVisionWarmMarker(key)) return;
+        warms += 1;
+        const making = @import("../arch/handle.zig").making(true).?;
+        defer making.end();
+        var clock = io_util.Stopwatch.init(std.Io.Threaded.global_single_threaded.io());
+        const made_before = api.engine.pipelinesMade().count;
+        const es = api.stream();
+        for (warm_grids, 0..) |hw, gi| {
+            const h = hw[0];
+            const w = hw[1];
+            const n: usize = @as(usize, h) * w;
+            const zeros = try self.a.alloc(f32, n * features);
+            defer self.a.free(zeros);
+            @memset(zeros, 0);
+            api.engine.room(&.{ zeros.len * @sizeOf(f32), @intCast(scratchBytes(n, self.v.dim)) });
+            const patches = blk: {
+                const scope = api.enter(es);
+                defer scope.end();
+                break :blk try api.newData(zeros.ptr, &.{ @intCast(n), features }, .float32);
+            };
+            defer api.free(patches);
+            const out = try self.encodeBlocks(patches, h, w, 1);
+            defer api.free(out);
+            if (gi == 0) try self.warmMediaPaths(es, out);
+        }
+        try self.warmContext(context_keys);
+        api.engine.trim();
+        log.info("[vision] mistral5 engine tower warmed: {d} pipelines, {d} ms\n", .{
+            api.engine.pipelinesMade().count - made_before,
+            clock.read() / std.time.ns_per_ms,
+        });
+        cooler_pipelines.recordVisionWarmMarker(key);
+    }
+
+    /// Warms `encode_media.writeRows` (3D BF16 sliceUpdate/copyInto), `mistral5_media.scatter`'s
+    /// `take(bf16, uint32, 0)` (needed on STQ packs whose FAST8/FAST6 embeddings never call `take`),
+    /// and the `>16`-part BF16 concat fallback used by `attention` when `n > 2048`.
+    fn warmMediaPaths(self: *const Tower, es: api.Stream, row_2d: Arr) !void {
+        const scope = api.enter(es);
+        defer scope.end();
+        var media = try encode_media.makeMedia(self.v.dim, 2, .bfloat16);
+        defer api.free(media);
+        const rows_3d = try api.reshape(row_2d, &.{ 1, 1, @intCast(self.v.dim) });
+        defer api.free(rows_3d);
+        try encode_media.writeRows(&media, 0, rows_3d, self.v.dim, es);
+        try encode_media.writeRows(&media, 1, rows_3d, self.v.dim, es);
+
+        var o: Ops = .{ .s = es };
+        defer o.deinit();
+        const idx = [_]u32{ 0, 0 };
+        const take_idx = try o.own(try api.newData(&idx, &.{idx.len}, .uint32));
+        const gathered = try o.take(row_2d, take_idx, 0);
+        try api.eval(gathered);
+
+        var tiny: [17]Arr = undefined;
+        const unit = try o.own(try api.zeros(&.{ 1, 4 }, .bfloat16));
+        @memset(&tiny, unit);
+        const joined = try o.concat(&tiny, 0);
+        try api.eval(joined);
+    }
+
+    /// Warms `looped_softmax_float32` (>4096 keys) and exact-f32 context matmul for large Pixtral grids (up to 110x110).
+    fn warmContext(self: *const Tower, keys: u32) !void {
+        _ = self;
+        const rows: c_int = 4;
+        const k: c_int = @intCast(keys);
+        const es = api.stream();
+        api.engine.room(&.{
+            @as(usize, heads) * @as(usize, @intCast(rows)) * keys * @sizeOf(f32) * 2,
+            @as(usize, heads) * keys * hd * @sizeOf(f32),
+            @as(usize, heads) * @as(usize, @intCast(rows)) * hd * @sizeOf(f32),
+        });
+        const scope = api.enter(es);
+        defer scope.end();
+        const exact = api.engine.exactF32();
+        defer exact.end();
+        var o: Ops = .{ .s = es };
+        defer o.deinit();
+        const scores = try o.own(try api.zeros(&.{ heads, rows, k }, .float32));
+        const vt = try o.own(try api.zeros(&.{ heads, k, hd }, .float32));
+        const p = try o.softmax(scores, 2);
+        const ctx = try o.binary(.mm, p, vt);
+        try api.eval(ctx);
+    }
+
     /// Raster patches [N,3*14*14] in CHW order -> owned BF16 [N/4,dim].
     pub fn encode(self: *const Tower, patches: Arr, h: u32, w: u32) !Arr {
+        return self.encodeBlocks(patches, h, w, layers);
+    }
+
+    fn encodeBlocks(self: *const Tower, patches: Arr, h: u32, w: u32, num_blocks: usize) !Arr {
         const rows = try rowsOf(h, w);
         const n: c_int = @intCast(h * w);
         const scope = api.enter(api.stream());
@@ -457,7 +609,7 @@ pub const Tower = struct {
         const projected = try linear(&o, try o.cast(patches, .bfloat16), conv, api.none);
         var x = try o.result(try o.rms(projected, self.weights[1], eps));
         defer api.free(x);
-        for (0..layers) |i| {
+        for (0..num_blocks) |i| {
             const next = try block(x, self.weights[6 + 9 * i ..][0..9], self.scales[6 + 9 * i ..][0..9], r, n);
             api.free(x);
             x = next;
@@ -513,14 +665,14 @@ test "mistral5 Pixtral config and consolidated manifest at both adapter widths" 
         try std.testing.expectEqual(@as(u64, 3339231232) + 2 * (dim - 3072) * (dim + 3072 + 2048), bytes);
         var bad = v;
         bad.vision_encoder.spatial_merge_size = 1;
-        try std.testing.expectError(error.InvalidVisionConfig, bad.validated());
+        try expectError(error.InvalidVisionConfig, bad.validated());
     }
 }
 
 test "mistral5 maximum Pixtral grid has bounded score scratch" {
     const n = 110 * 110;
     try std.testing.expectEqual(3025, try rowsOf(110, 110));
-    try std.testing.expectError(error.InvalidImageGrid, rowsOf(112, 2));
+    try expectError(error.InvalidImageGrid, rowsOf(112, 2));
     const peak = scratchBytes(n, 5632);
     try std.testing.expect(peak >= 3 * heads * stripe * n * 4);
     try std.testing.expect(peak < heads * n * n * 4);
@@ -612,4 +764,128 @@ test "mistral5 Pixtral standalone shard loads FAST8 scales alongside BF16" {
     try std.testing.expectEqual(api.Dtype.int8, api.dtype(weights.get("a.weight").?));
     try std.testing.expectEqual(api.Dtype.float16, api.dtype(weights.get("a.scales").?));
     try std.testing.expectEqual(api.Dtype.bfloat16, api.dtype(weights.get("b.weight").?));
+}
+
+test "mistral5 Pixtral warmMarkerKey and warm_grids cover every row regime and 5D transpose (#1203)" {
+    const t = std.testing;
+    const nano = try VisionConfig.init(3072, eps);
+    const flash = try VisionConfig.init(5632, eps);
+    var b0: [64]u8 = undefined;
+    var b1: [64]u8 = undefined;
+    var b2: [64]u8 = undefined;
+    const k_bf16 = try Tower.warmMarkerKey(nano, "bf16", &b0);
+    const k_f8 = try Tower.warmMarkerKey(nano, "fast8", &b1);
+    const k_flash = try Tower.warmMarkerKey(flash, "bf16", &b2);
+    try t.expect(!std.mem.eql(u8, k_bf16, k_f8));
+    try t.expect(!std.mem.eql(u8, k_bf16, k_flash));
+
+    var seen_rows: [4]bool = @splat(false);
+    var has_5d_transpose = false;
+    var has_multi_stripe = false;
+    var block_verify = false;
+    var block_bm32_u = false;
+    var block_bm32_a = false;
+    var block_bm64_sk_u = false;
+    var block_bm64_sk_a = false;
+    var block_bm64_nosk_u = false;
+    var block_bm64_nosk_a = false;
+    var adapter_verify = false;
+    var adapter_bm32_u = false;
+    var adapter_bm32_a = false;
+    var adapter_bm64_sk_u = false;
+    var adapter_bm64_sk_a = false;
+    var adapter_bm64_nosk_u = false;
+    var adapter_bm64_nosk_a = false;
+
+    for (Tower.warm_grids) |hw| {
+        const h = hw[0];
+        const w = hw[1];
+        const rows = try rowsOf(h, w);
+        const n: usize = @as(usize, h) * w;
+        if (rows >= 1 and rows <= 4) seen_rows[rows - 1] = true;
+        if (h >= 4 and w >= 4) has_5d_transpose = true;
+        if (n > stripe) has_multi_stripe = true;
+
+        if (n >= 5 and n <= 16) block_verify = true;
+        if (n >= 17 and n <= 32 and n % 32 != 0) block_bm32_u = true;
+        if (n >= 17 and n <= 32 and n % 32 == 0) block_bm32_a = true;
+        if (n >= 33 and n <= 64 and n % 32 != 0) block_bm64_sk_u = true;
+        if (n >= 33 and n <= 64 and n % 32 == 0) block_bm64_sk_a = true;
+        if (n > 64 and n % 32 != 0) block_bm64_nosk_u = true;
+        if (n > 64 and n % 32 == 0) block_bm64_nosk_a = true;
+
+        if (rows >= 5 and rows <= 16) adapter_verify = true;
+        if (rows >= 17 and rows <= 32 and rows % 32 != 0) adapter_bm32_u = true;
+        if (rows >= 17 and rows <= 32 and rows % 32 == 0) adapter_bm32_a = true;
+        if (rows >= 33 and rows <= 64 and rows % 32 != 0) adapter_bm64_sk_u = true;
+        if (rows >= 33 and rows <= 64 and rows % 32 == 0) adapter_bm64_sk_a = true;
+        if (rows > 64 and rows % 32 != 0) adapter_bm64_nosk_u = true;
+        if (rows > 64 and rows % 32 == 0) adapter_bm64_nosk_a = true;
+    }
+
+    for (seen_rows) |s| try t.expect(s);
+    try t.expect(has_5d_transpose);
+    try t.expect(has_multi_stripe);
+    try t.expect(block_verify and block_bm32_u and block_bm32_a and block_bm64_sk_u and block_bm64_sk_a and block_bm64_nosk_u and block_bm64_nosk_a);
+    try t.expect(adapter_verify and adapter_bm32_u and adapter_bm32_a and adapter_bm64_sk_u and adapter_bm64_sk_a and adapter_bm64_nosk_u and adapter_bm64_nosk_a);
+}
+
+test "mistral5 Pixtral warmEngine precompiles all pipelines so post-seal encode compiles zero late PSOs (#1203)" {
+    try api.requireGpu();
+    const was = api.engine.enabled;
+    api.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was);
+    const a = std.testing.allocator;
+    const v = try VisionConfig.init(3072, eps);
+    var tmp = std.heap.ArenaAllocator.init(a);
+    defer tmp.deinit();
+    const specs = try manifest(tmp.allocator(), v);
+
+    for ([_]bool{ false, true }) |use_fast8| {
+        var weights = mw.Weights.init(a);
+        defer weights.deinit();
+        {
+            const scope = api.enter(api.stream());
+            defer scope.end();
+            // Share layer 0's zero buffers across layers 1..29 so the test stays compact (~120 MB).
+            var layer0_w: [9]Arr = @splat(api.none);
+            var layer0_s: [9]Arr = @splat(api.none);
+            for (specs, 0..) |*spec, idx| {
+                const quant = use_fast8 and spec.isLinear();
+                const arr = if (idx >= 15) try api.retain(layer0_w[(idx - 6) % 9]) else try api.zeros(spec.dims(), if (quant) .int8 else .bfloat16);
+                errdefer api.free(arr);
+                if (idx >= 6 and idx < 15) layer0_w[idx - 6] = arr;
+                const key = try a.dupe(u8, spec.name);
+                errdefer a.free(key);
+                try weights.map.putNoClobber(key, arr);
+                if (quant) {
+                    const ss = try spec.scaleSpec(tmp.allocator());
+                    const sc = if (idx >= 15) try api.retain(layer0_s[(idx - 6) % 9]) else try api.zeros(ss.dims(), .float16);
+                    errdefer api.free(sc);
+                    if (idx >= 6 and idx < 15) layer0_s[idx - 6] = sc;
+                    const skey = try a.dupe(u8, ss.name);
+                    errdefer a.free(skey);
+                    try weights.map.putNoClobber(skey, sc);
+                }
+            }
+        }
+        var tower = try Tower.init(a, v, &weights);
+        defer tower.deinit();
+        api.engine.seal(true);
+        defer api.engine.seal(false);
+        const late_before = api.engine.latePipelines();
+        // Cover 224x224 (16x16), non-square unaligned (10x14), minimal (2x2), and >4096-key / >16-stripe (64x66).
+        for ([_][2]u32{ .{ 16, 16 }, .{ 10, 14 }, .{ 2, 2 }, .{ 64, 66 } }) |hw| {
+            const n: c_int = @intCast(@as(u32, hw[0]) * hw[1]);
+            const patches = blk: {
+                const scope = api.enter(api.stream());
+                defer scope.end();
+                break :blk try api.zeros(&.{ n, features }, .float32);
+            };
+            defer api.free(patches);
+            const out = try tower.encodeBlocks(patches, hw[0], hw[1], 1);
+            api.free(out);
+        }
+        try std.testing.expectEqual(late_before, api.engine.latePipelines());
+    }
 }

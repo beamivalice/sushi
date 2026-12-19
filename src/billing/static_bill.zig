@@ -179,6 +179,8 @@ pub fn open(config: *ModelConfig, b: Before) error{OutOfMemory}!u64 {
     l.setBudget(budgetWithin(room, config));
     config.static_ledger = l;
     const held = b.heldSince();
+    l.open_mount_room = room -| held;
+    l.open_sole_arena = b.held.arena == 0;
     if (l.budget() < room)
         log.info("[ledger] budget {d} MB (--memory-budget-gb, inside the {d} MB the planning ceiling leaves beside MLX and the other models); the load holds {d} MB so far\n", .{ l.budget() / mb, room / mb, held / mb })
     else

@@ -50,6 +50,7 @@ const model_settings = @import("../model_settings.zig");
 const streaming_budget = @import("../billing/budget.zig");
 const bills_machine = @import("../billing/machine.zig");
 const log = @import("../log.zig");
+const expectError = @import("../test_expect.zig").expectError;
 
 const A = sc_mod.A;
 const Scope = sc_mod.Scope;
@@ -1495,10 +1496,10 @@ test "deepseek_v41 layer-major capture interrupted inside a batch resumes to the
     const name = "t1747-other";
     interrupt_layers_for_test = batch_one + 20;
     defer interrupt_layers_for_test = null;
-    try testing.expectError(error.TestInterrupted, runTiny(a, io, root, tiny, name, 3, 4));
+    try expectError(error.TestInterrupted, runTiny(a, io, root, tiny, name, 3, 4));
     interrupt_layers_for_test = null;
     // A different run's command refuses to adopt the staging.
-    try testing.expectError(error.Dsv41LayerMajorResumeMismatch, runTiny(a, io, root, tiny, name, 3, 5));
+    try expectError(error.Dsv41LayerMajorResumeMismatch, runTiny(a, io, root, tiny, name, 3, 5));
     try runTiny(a, io, root, tiny, name, 2, 4);
     try expectSameCapture(a, io, root, "t1747-whole", name, layers, windows.len);
 }
@@ -1511,22 +1512,22 @@ test "deepseek_v41 layer-major capture: flags it takes and refuses, and the batc
     try testing.expect(!try accepts(&model.ModelConfig{ .model_type = "glm5_next" }, ok));
     var bad = ok;
     bad.tokens = 4;
-    try testing.expectError(error.Dsv41LayerMajorNeedsOneRow, accepts(&cfg, bad));
+    try expectError(error.Dsv41LayerMajorNeedsOneRow, accepts(&cfg, bad));
     bad = ok;
     bad.hidden_out = "/x";
-    try testing.expectError(error.Dsv41HiddenCaptureUnsupported, accepts(&cfg, bad));
+    try expectError(error.Dsv41HiddenCaptureUnsupported, accepts(&cfg, bad));
     bad = ok;
     bad.ssd_budget_bytes = 0;
     try testing.expect(try accepts(&cfg, bad));
     bad = ok;
     bad.pick_tolerance = 0.1;
-    try testing.expectError(error.Dsv41CaptureNeedsLosslessStreaming, accepts(&cfg, bad));
+    try expectError(error.Dsv41CaptureNeedsLosslessStreaming, accepts(&cfg, bad));
     // A wired margin is refused where one is given and is not zero; an omitted flag gives none.
     bad = ok;
     bad.wired_margin_bytes = 0;
     try testing.expect(try accepts(&cfg, bad));
     bad.wired_margin_bytes = 1 << 30;
-    try testing.expectError(error.Dsv41CaptureNeedsLosslessStreaming, accepts(&cfg, bad));
+    try expectError(error.Dsv41CaptureNeedsLosslessStreaming, accepts(&cfg, bad));
     bad = ok;
     bad.imatrix_out = "/x.safetensors";
     try testing.expect(try accepts(&cfg, bad));
@@ -1539,7 +1540,7 @@ test "deepseek_v41 layer-major capture: flags it takes and refuses, and the batc
     try testing.expectEqual(@as(u64, 18_800_640), per_expert);
     const floor = try floorBudget(&dc, 12 << 30, per_expert);
     try testing.expectEqual(@as(u32, batch_cap), try batchWindows(&dc, 100 << 30, floor, chunk_rows));
-    try testing.expectError(error.Dsv41CaptureBudgetTooSmall, batchWindows(&dc, floor, floor, chunk_rows));
+    try expectError(error.Dsv41CaptureBudgetTooSmall, batchWindows(&dc, floor, floor, chunk_rows));
     // A budget that carries exactly half a batch beside the floor and the reserve buys half a batch.
     const reserve = dc.chunkCap(chunk_rows, chunk_rows) + sumsBytes(&dc) + (2 << 30);
     const half = floor + reserve + carriedPerWindow(&dc, chunk_rows) * (batch_cap / 2);
@@ -1582,8 +1583,8 @@ test "deepseek_v41 layer-major capture: with no budget the batch is sized from t
     for ([_]streaming_budget.RamTier{ .gb96, .gb192 }) |tier| {
         var granted_wait: bills_machine.SettleBudget = .{};
         const granted = model_load_streaming.ramDefaultFor(io, a, &cfg, dir, tier, false, 0, &granted_wait).bytes;
-        try testing.expectError(error.Dsv41CaptureRamDefaultTooSmall, sizeBatch(io, a, &cfg, no_flag, granted, tier));
-        try testing.expectError(error.Dsv41CaptureRamDefaultTooSmall, sizeBatch(io, a, &cfg, no_flag, granted - minBudget(&dc, 0, chunk_rows) + 1, tier));
+        try expectError(error.Dsv41CaptureRamDefaultTooSmall, sizeBatch(io, a, &cfg, no_flag, granted, tier));
+        try expectError(error.Dsv41CaptureRamDefaultTooSmall, sizeBatch(io, a, &cfg, no_flag, granted - minBudget(&dc, 0, chunk_rows) + 1, tier));
         try testing.expectEqual(@as(u32, 1), (try sizeBatch(io, a, &cfg, no_flag, granted - minBudget(&dc, 0, chunk_rows), tier)).batch);
     }
     var buf: [320]u8 = undefined;
@@ -1591,7 +1592,7 @@ test "deepseek_v41 layer-major capture: with no budget the batch is sized from t
     try testing.expectEqualStrings("[kld] the RAM default ssd budget (3.0 GiB, resident) does not fit this layer-major capture, which needs at least 5.0 GiB for one window: pass --memory-budget-gb <GB>", line);
 
     // A box outside the tiers has no default to take.
-    try testing.expectError(error.ExpertStreamingRequired, sizeBatch(io, a, &cfg, no_flag, floor, null));
+    try expectError(error.ExpertStreamingRequired, sizeBatch(io, a, &cfg, no_flag, floor, null));
 }
 
 test "deepseek_v41 layer-major capture: an explicit budget sizes the batch as before, whatever the tier (DSV41_TINY)" {
@@ -1610,7 +1611,7 @@ test "deepseek_v41 layer-major capture: an explicit budget sizes the batch as be
         try testing.expectEqual(try batchWindows(&dc, 100 << 30, floor, chunk_rows), got.batch);
     }
     opts.ssd_budget_bytes = floor;
-    try testing.expectError(error.Dsv41CaptureBudgetTooSmall, sizeBatch(io, a, &cfg, opts, floor, .gb96));
+    try expectError(error.Dsv41CaptureBudgetTooSmall, sizeBatch(io, a, &cfg, opts, floor, .gb96));
     opts.batch_windows = 3;
     try testing.expectEqual(@as(u32, 3), (try sizeBatch(io, a, &cfg, opts, floor, .gb96)).batch);
 }
@@ -1646,7 +1647,7 @@ fn expectHeadRowLogits(a: std.mem.Allocator, io: std.Io, root: []const u8, name:
 fn expectMissing(a: std.mem.Allocator, io: std.Io, root: []const u8, comptime fmt: []const u8, args: anytype) !void {
     const path = try std.fmt.allocPrint(a, "{s}/" ++ fmt, .{root} ++ args);
     defer a.free(path);
-    try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io, path, .{}));
+    try expectError(error.FileNotFound, std.Io.Dir.cwd().access(io, path, .{}));
 }
 
 fn runTinyMode(a: std.mem.Allocator, io: std.Io, root: []const u8, tiny: *TinyLoaded, name: []const u8, batch: u32, chunk: usize, mode: Mode) !void {
@@ -1749,11 +1750,11 @@ test "deepseek_v41 layer-major capture: head rows are the head's input for every
     for ([_]struct { name: []const u8, mode: Mode }{.{ .name = "cut-lean", .mode = .{ .head_rows = true, .lean = true } }}) |c| {
         interrupt_layers_for_test = batch_one + 20;
         defer interrupt_layers_for_test = null;
-        try testing.expectError(error.TestInterrupted, runTinyMode(a, io, root, tiny, c.name, 3, 4, c.mode));
+        try expectError(error.TestInterrupted, runTinyMode(a, io, root, tiny, c.name, 3, 4, c.mode));
         interrupt_layers_for_test = null;
         const other: Mode = if (c.mode.lean) .{ .head_rows = true } else .{ .head_rows = false };
-        try testing.expectError(error.Dsv41LayerMajorResumeMismatch, runTinyMode(a, io, root, tiny, c.name, 3, 4, other));
-        try testing.expectError(error.Dsv41LayerMajorResumeMismatch, runTinyMode(a, io, root, tiny, c.name, 3, 4, .{ .head_rows = false }));
+        try expectError(error.Dsv41LayerMajorResumeMismatch, runTinyMode(a, io, root, tiny, c.name, 3, 4, other));
+        try expectError(error.Dsv41LayerMajorResumeMismatch, runTinyMode(a, io, root, tiny, c.name, 3, 4, .{ .head_rows = false }));
         try runTinyMode(a, io, root, tiny, c.name, 3, 4, c.mode);
         const got = try readFile(a, io, root, "{s}/calib/head-in.bf16", .{c.name});
         defer a.free(got);
@@ -1762,7 +1763,7 @@ test "deepseek_v41 layer-major capture: head rows are the head's input for every
 }
 
 test "deepseek_v41 capture: head_rows default on, opt-out, layout, diskBytes, and lean refusal" {
-    try testing.expectError(error.Dsv41CaptureLeanNeedsHeadRows, checkedMode(false, true));
+    try expectError(error.Dsv41CaptureLeanNeedsHeadRows, checkedMode(false, true));
     try testing.expectEqual(Mode{ .head_rows = true, .lean = false }, try (Mode{}).check());
     try testing.expectEqualStrings("head-rows", (Mode{}).tag().?);
     try testing.expectEqual(Mode{ .head_rows = true, .lean = true }, try (Mode{ .lean = true }).check());
@@ -1840,16 +1841,16 @@ test "deepseek_v41 capture: the floor budget is the least the streamed load's pl
     const floor = try captureFloor(io, a, &cfg, dir);
     const plan = try model_load_streaming.planExpertStreaming(io, a, &cfg, dir, floor, false);
     try testing.expectEqual(@as(u16, 2), plan.cache.slots_per_layer);
-    try testing.expectError(error.SsdBudgetBelowResident, model_load_streaming.planExpertStreaming(io, a, &cfg, dir, floor - 1, false));
+    try expectError(error.SsdBudgetBelowResident, model_load_streaming.planExpertStreaming(io, a, &cfg, dir, floor - 1, false));
 }
 
 test "kld: deepseek_v41 refuses by name what its module-owned state cannot honor" {
     const config = model.ModelConfig{ .model_type = "deepseek_v41" };
     try refuse(&config, .{});
-    try testing.expectError(error.Dsv41KvQuantUnsupported, refuse(&config, .{ .kv_quant_config = trunk_mod.KVQuantConfig.affine(8) }));
-    try testing.expectError(error.Dsv41HasNoQwenGdnState, refuse(&config, .{ .qwen_gdn_f32 = false }));
-    try testing.expectError(error.Dsv41HiddenCaptureUnsupported, refuse(&config, .{ .hidden_out = "/x" }));
-    try testing.expectError(error.Dsv41ImatrixCaptureUnsupported, refuse(&config, .{ .imatrix_out = "/x.safetensors" }));
+    try expectError(error.Dsv41KvQuantUnsupported, refuse(&config, .{ .kv_quant_config = trunk_mod.KVQuantConfig.affine(8) }));
+    try expectError(error.Dsv41HasNoQwenGdnState, refuse(&config, .{ .qwen_gdn_f32 = false }));
+    try expectError(error.Dsv41HiddenCaptureUnsupported, refuse(&config, .{ .hidden_out = "/x" }));
+    try expectError(error.Dsv41ImatrixCaptureUnsupported, refuse(&config, .{ .imatrix_out = "/x.safetensors" }));
     const qwen = model.ModelConfig{ .model_type = "qwen4_exp" };
     try refuse(&qwen, .{ .qwen_gdn_f32 = false, .kv_quant_config = trunk_mod.KVQuantConfig.affine(8) });
 }
@@ -1874,8 +1875,8 @@ test "kld: deepseek_v41 capture refuses TF32=1, sets TF32=0 cleanly, refuses alr
 
     var config = model.ModelConfig{ .model_type = "deepseek_v41" };
     _ = setenv("MLX_ENABLE_TF32", "1", 1);
-    try testing.expectError(error.Dsv41KldNeedsTf32Off, offline.beforeLoad(&config, .{}));
-    try testing.expectError(error.Dsv41KldNeedsTf32Off, offline.beforeLoad(&config, .{ .command = .capture, .layer_major = true }));
+    try expectError(error.Dsv41KldNeedsTf32Off, offline.beforeLoad(&config, .{}));
+    try expectError(error.Dsv41KldNeedsTf32Off, offline.beforeLoad(&config, .{ .command = .capture, .layer_major = true }));
     try offline.beforeLoad(&config, .{ .command = .compare });
 
     _ = unsetenv("MLX_ENABLE_TF32");
@@ -1919,7 +1920,7 @@ test "kld: deepseek_v41 capture refuses TF32=1, sets TF32=0 cleanly, refuses alr
         _ = unsetenv("MLX_ENABLE_TF32");
         matmul.cacheTf32ForTest(true);
         matmul.mlx_tf32_for_test = true;
-        try testing.expectError(error.Dsv41KldTf32AlreadyRead, offline.beforeLoad(&config, .{ .command = .capture }));
+        try expectError(error.Dsv41KldTf32AlreadyRead, offline.beforeLoad(&config, .{ .command = .capture }));
     }
 }
 
@@ -1929,9 +1930,9 @@ test "kld: a deepseek_v41 load with no budget takes the RAM default, and a box o
     var cfg = try model_parse.parseConfig(io, testing.allocator, dir);
     defer cfg.deinit(testing.allocator);
     if (streaming_budget.ramDefaultTierFor(&cfg) == null) {
-        try testing.expectError(error.ExpertStreamingRequired, kld.loadModel(io, testing.allocator, .{ .model_dir = dir }));
+        try expectError(error.ExpertStreamingRequired, kld.loadModel(io, testing.allocator, .{ .model_dir = dir }));
     } else if (kld.loadModel(io, testing.allocator, .{ .model_dir = dir })) |l| l.deinit() else |e| try testing.expect(e != error.ExpertStreamingRequired);
-    try testing.expectError(error.Dsv41KvQuantUnsupported, kld.loadModel(io, testing.allocator, .{ .model_dir = dir, .kv_quant_config = trunk_mod.KVQuantConfig.affine(8), .ssd_budget_bytes = 1 << 30 }));
+    try expectError(error.Dsv41KvQuantUnsupported, kld.loadModel(io, testing.allocator, .{ .model_dir = dir, .kv_quant_config = trunk_mod.KVQuantConfig.affine(8), .ssd_budget_bytes = 1 << 30 }));
 }
 
 test "kld: a deepseek_v41 teacher captures and compare reads it back (DSV41_TINY)" {
@@ -2046,7 +2047,7 @@ test "deepseek_v41 layer-major capture runs end to end and resumes on a Sushi Co
     };
     interrupt_layers_for_test = 10;
     defer interrupt_layers_for_test = null;
-    try testing.expectError(error.TestInterrupted, runLoaded(a, io, &loaded, opts, 1, chunk_rows, &quiet));
+    try expectError(error.TestInterrupted, runLoaded(a, io, &loaded, opts, 1, chunk_rows, &quiet));
     interrupt_layers_for_test = null;
     try runLoaded(a, io, &loaded, opts, 1, chunk_rows, &quiet);
     var base = try fixture_mod.readBaseline(a, io, out_dir);
@@ -2150,13 +2151,13 @@ test "SumsFile and foldJob: a corrupt sums file is refused, never a panic" {
 
     // Truncated header-length framing.
     try tmp.dir.writeFile(io, .{ .sub_path = "short.safetensors", .data = "tiny" });
-    try testing.expectError(error.Dsv41SumsCorrupt, SumsFile.open(a, io, root, "short.safetensors", .{}));
+    try expectError(error.Dsv41SumsCorrupt, SumsFile.open(a, io, root, "short.safetensors", .{}));
 
     // A header length past EOF.
     var len_buf: [8]u8 = undefined;
     std.mem.writeInt(u64, &len_buf, 4096, .little);
     try tmp.dir.writeFile(io, .{ .sub_path = "hlen.safetensors", .data = &len_buf });
-    try testing.expectError(error.Dsv41SumsCorrupt, SumsFile.open(a, io, root, "hlen.safetensors", .{}));
+    try expectError(error.Dsv41SumsCorrupt, SumsFile.open(a, io, root, "hlen.safetensors", .{}));
 
     // A tensor whose data_offsets are not a 2-element integer array.
     const bad_hdr = "{\"w\":{\"dtype\":\"F32\",\"shape\":[2],\"data_offsets\":[0]}}";
@@ -2166,7 +2167,7 @@ test "SumsFile and foldJob: a corrupt sums file is refused, never a panic" {
     try tmp.dir.writeFile(io, .{ .sub_path = "bad.safetensors", .data = &bad });
     var file = try SumsFile.open(a, io, root, "bad.safetensors", .{});
     defer file.deinit(a);
-    try testing.expectError(error.Dsv41SumsCorrupt, file.tensor("w"));
+    try expectError(error.Dsv41SumsCorrupt, file.tensor("w"));
     try testing.expect((try file.tensor("absent")) == null);
 
     // A data_offsets span past the body.
@@ -2177,7 +2178,7 @@ test "SumsFile and foldJob: a corrupt sums file is refused, never a panic" {
     try tmp.dir.writeFile(io, .{ .sub_path = "past.safetensors", .data = &past });
     var past_file = try SumsFile.open(a, io, root, "past.safetensors", .{});
     defer past_file.deinit(a);
-    try testing.expectError(error.Dsv41SumsCorrupt, past_file.tensor("w"));
+    try expectError(error.Dsv41SumsCorrupt, past_file.tensor("w"));
 
     // foldJob refuses the same corruption in the previous file instead of unwrapping its header.
     try tmp.dir.writeFile(io, .{ .sub_path = "trunk-00.000001.safetensors", .data = &bad });
@@ -2189,7 +2190,7 @@ test "SumsFile and foldJob: a corrupt sums file is refused, never a panic" {
         for (entries) |*e| e.deinit(a);
         a.free(entries);
     }
-    try testing.expectError(error.Dsv41SumsCorrupt, foldJob(a, root, .{ .layer = 0, .from = 1, .to = 2, .entries = entries }));
+    try expectError(error.Dsv41SumsCorrupt, foldJob(a, root, .{ .layer = 0, .from = 1, .to = 2, .entries = entries }));
 }
 
 test "kld_capture Folder: executes chained same-layer jobs in strict FIFO order without slot-0 starvation" {
@@ -2333,23 +2334,23 @@ test "kld_capture: resume restores exact entropy_mean from entropy_bits and lega
     const parsed_neg = try std.json.parseFromSlice(WindowRecord, a, json_neg, .{});
     defer parsed_neg.deinit();
     try testing.expectEqual(@as(?u64, @bitCast(@as(f64, -1.0))), parsed_neg.value.entropy_bits);
-    try testing.expectError(error.GlmLayerMajorLogCorrupt, Run.restoredEntropy(a, io, root, parsed_neg.value, &scratch));
+    try expectError(error.GlmLayerMajorLogCorrupt, Run.restoredEntropy(a, io, root, parsed_neg.value, &scratch));
     bad_bits.entropy_bits = @bitCast(std.math.nan(f64));
-    try testing.expectError(error.GlmLayerMajorLogCorrupt, Run.restoredEntropy(a, io, root, bad_bits, &scratch));
+    try expectError(error.GlmLayerMajorLogCorrupt, Run.restoredEntropy(a, io, root, bad_bits, &scratch));
 
     // Legacy fallback rejects empty row, out-of-range chosen, and corrupt/truncated/missing logits.f32.
     var bad_legacy = parsed_legacy.value;
-    try testing.expectError(error.GlmLayerMajorWindowChanged, Run.restoredEntropy(a, io, root, bad_legacy, &.{}));
+    try expectError(error.GlmLayerMajorWindowChanged, Run.restoredEntropy(a, io, root, bad_legacy, &.{}));
     bad_legacy.chosen = logits.len;
-    try testing.expectError(error.GlmLayerMajorWindowChanged, Run.restoredEntropy(a, io, root, bad_legacy, &scratch));
+    try expectError(error.GlmLayerMajorWindowChanged, Run.restoredEntropy(a, io, root, bad_legacy, &scratch));
     const logits_path = try std.fmt.allocPrint(a, "{s}/{s}/logits.f32", .{ root, written.dir });
     defer a.free(logits_path);
     var nan_logits = logits;
     nan_logits[0] = std.math.nan(f32);
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = logits_path, .data = std.mem.sliceAsBytes(&nan_logits) });
-    try testing.expectError(error.GlmLayerMajorWindowChanged, Run.restoredEntropy(a, io, root, parsed_legacy.value, &scratch));
+    try expectError(error.GlmLayerMajorWindowChanged, Run.restoredEntropy(a, io, root, parsed_legacy.value, &scratch));
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = logits_path, .data = std.mem.sliceAsBytes(logits[0 .. logits.len - 1]) });
-    try testing.expectError(error.GlmLayerMajorWindowChanged, Run.restoredEntropy(a, io, root, parsed_legacy.value, &scratch));
+    try expectError(error.GlmLayerMajorWindowChanged, Run.restoredEntropy(a, io, root, parsed_legacy.value, &scratch));
     try std.Io.Dir.cwd().deleteFile(io, logits_path);
-    try testing.expectError(error.GlmLayerMajorWindowChanged, Run.restoredEntropy(a, io, root, parsed_legacy.value, &scratch));
+    try expectError(error.GlmLayerMajorWindowChanged, Run.restoredEntropy(a, io, root, parsed_legacy.value, &scratch));
 }

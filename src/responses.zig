@@ -11,6 +11,7 @@ const request_parse = @import("request_parse.zig");
 const json_text = @import("text/json_text.zig");
 const chat_mod = @import("chat.zig");
 const request_arm = @import("request_arm.zig");
+const expectError = @import("test_expect.zig").expectError;
 
 // ─── ID generation ────────────────────────────────────────────────────────
 
@@ -283,7 +284,7 @@ pub const MediaFault = struct {
 
 /// Decode a single image_url string into preprocessed pixels. Provided as a
 /// callback because the actual decoder lives in `server.zig` (uses stb_image
-/// + libwebp). Returns null when it appended the image, else the reason it
+/// + pure-Zig WebP). Returns null when it appended the image, else the reason it
 /// could not, recorded as `image_fault` so the surface refuses by name.
 /// Appends one entry per tower call an `image_url` expands into — usually one,
 /// so a decoder may produce more than one per URL.
@@ -1645,7 +1646,7 @@ test "H-03: parseInput builds consecutive function_call tool_calls in linear hea
     var over = std.json.Array.init(a);
     defer over.deinit();
     try over.appendNTimes(.null, MAX_INPUT_ITEMS + 1);
-    try testing.expectError(error.TooManyInputItems, parseInput(a, .{ .array = over }, null, null, null, .{}));
+    try expectError(error.TooManyInputItems, parseInput(a, .{ .array = over }, null, null, null, .{}));
 }
 
 test "H-06: makeId generates 128-bit CSPRNG hex IDs without predictable timestamp or counter" {
