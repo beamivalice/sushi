@@ -242,6 +242,7 @@ const MemoryPlan = struct {
     }
 
     fn recomputeGdpState(self: MemoryPlan, win_count: usize, win_len: usize) bool {
+        if (self.gdp_state_bytes_per_token == 0) return false;
         const total = std.math.mul(usize, win_count, win_len) catch return true;
         return self.recomputeGdpStateTokens(total);
     }
@@ -2072,12 +2073,14 @@ const Route = struct {
         raw_out: m5.GpuBuf,
     ) !void {
         const ctx = &m.ctx.?;
+        const k: usize = spec.k;
+        const n: usize = spec.n;
         for (projs, 0..) |proj, i| {
-            const r0 = seg_starts[i];
-            const cnt = seg_starts[i + 1] - r0;
+            const r0: usize = seg_starts[i];
+            const cnt: usize = seg_starts[i + 1] - seg_starts[i];
             const du_e: ?nax.Bound = if (proj.du.len > 0) (try m.bindSlice(proj.du, false)).bound() else null;
             const dv_e: ?nax.Bound = if (proj.dv.len > 0) (try m.bindSlice(proj.dv, false)).bound() else null;
-            try nax.pair1BwdScales(ctx, pass.*, spec, cnt, x_in.slice(f32, r0 * spec.k, cnt * spec.k).bound(), raw_in.slice(f32, r0 * spec.k, cnt * spec.k).bound(), du_e, dy_in.slice(f32, r0 * spec.n, cnt * spec.n).bound(), raw_out.slice(f32, r0 * spec.n, cnt * spec.n).bound(), dv_e, false);
+            try nax.pair1BwdScales(ctx, pass.*, spec, cnt, x_in.slice(f32, r0 * k, cnt * k).bound(), raw_in.slice(f32, r0 * k, cnt * k).bound(), du_e, dy_in.slice(f32, r0 * n, cnt * n).bound(), raw_out.slice(f32, r0 * n, cnt * n).bound(), dv_e, false);
         }
     }
 
