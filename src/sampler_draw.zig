@@ -19,6 +19,7 @@ const mlx = @import("mlx.zig");
 const metal_keys = @import("metal_keys.zig");
 const log = @import("log.zig");
 const device = @import("sushi_device");
+const expectError = @import("test_expect.zig").expectError;
 
 const Arr = mlx.mlx_array;
 
@@ -2119,7 +2120,7 @@ test "sampler draw: a GPU that refuses every rung gets the refusal by name, and 
     const logits = mlx.mlx_array_new_data(&flat, &[_]c_int{ 1, 4 }, 2, .float32);
     defer _ = mlx.mlx_array_free(logits);
     const keys = [_][2]u32{.{ 1, 2 }};
-    try testing.expectError(error.SamplerDrawGroupRefused, routed(logits, 1.0, 1.0, 0, 0, &keys, mlx.gpuStream()));
+    try expectError(error.SamplerDrawGroupRefused, routed(logits, 1.0, 1.0, 0, 0, &keys, mlx.gpuStream()));
     try testing.expectEqual(@as(u32, 256), ladder.threads());
 }
 
@@ -2164,7 +2165,7 @@ test "sampler draw rejectionVerdict: Q == P accepts 100%, p==0/q==0/point-mass/b
 
         // Non-finite temperature (+inf) is rejected defensively before launch.
         const inf_keys = [_][6]u32{ .{ 1, 2, 3, 4, 5, 6 }, .{ 1, 2, 3, 4, 5, 6 }, .{ 1, 2, 3, 4, 5, 6 }, .{ 1, 2, 3, 4, 5, 6 } };
-        try testing.expectError(error.SamplerDrawUnsupported, rejectionVerdict(v_arr, d_arr, &.{ 0, 0, 0, 0 }, 3, std.math.inf(f32), 1.0, 0, 0, &inf_keys, s));
+        try expectError(error.SamplerDrawUnsupported, rejectionVerdict(v_arr, d_arr, &.{ 0, 0, 0, 0 }, 3, std.math.inf(f32), 1.0, 0, 0, &inf_keys, s));
 
         for (0..32) |t| {
             const root: u64 = 0x7777_0000 + t;
@@ -2480,7 +2481,7 @@ test "proof-anchored SamplerFilters: out-of-range min_p, zero-temp probs, invali
         // GPU `routed` rejects +inf temperature cleanly.
         const l2 = try mlx.newData(&row01, &[_]c_int{ 1, 2 }, .float32);
         defer _ = mlx.mlx_array_free(l2);
-        try testing.expectError(error.SamplerDrawUnsupported, routed(l2, inf, 1.0, 0, 0, &.{.{ 1, 2 }}, es));
+        try expectError(error.SamplerDrawUnsupported, routed(l2, inf, 1.0, 0, 0, &.{.{ 1, 2 }}, es));
 
         // `k_one_draw` on GPU `routed`: top_k = 1 with top_p = 0.5 and min_p = 2.0 picks id 1 on [0, 1] and id 0 on [5, 5].
         const got_k1 = try drawHost(a, es, &row01, 1, 2, .float32, 1.0, 0.5, 1, 2.0, &.{.{ 7, 9 }});
@@ -2664,8 +2665,8 @@ test "splithunt2: sampler_draw launch/launchReject/hostDraw reject subnormal tem
     const arr = try mlx.newData(&row, &[_]c_int{ 1, 3 }, .float32);
     defer _ = mlx.mlx_array_free(arr);
     // launch and launchReject must reject temperature whose reciprocal 1/T is non-finite (+inf).
-    try testing.expectError(error.SamplerDrawUnsupported, rows(arr, 1e-40, 1.0, 1, 0.0, &.{.{ 1, 2 }}, s));
-    try testing.expectError(
+    try expectError(error.SamplerDrawUnsupported, rows(arr, 1e-40, 1.0, 1, 0.0, &.{.{ 1, 2 }}, s));
+    try expectError(
         error.SamplerDrawUnsupported,
         rejectionVerdict(arr, arr, &.{0}, 0, 1e-40, 1.0, 1, 0.0, &.{.{ 1, 2, 3, 4, 5, 6 }}, s),
     );

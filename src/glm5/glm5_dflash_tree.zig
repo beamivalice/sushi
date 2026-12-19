@@ -2,6 +2,7 @@
 //! Lattice and best-first policy adapted from mlx-serve/TensorFold (MIT; see NOTICE).
 const std = @import("std");
 const mlx = @import("../mlx.zig");
+const expectError = @import("../test_expect.zig").expectError;
 const Selector = @import("../dflash.zig").Selector;
 
 test "GLM DFlash tree rejects siblings and caps before state commit" {
@@ -15,14 +16,14 @@ test "GLM DFlash tree rejects siblings and caps before state commit" {
     try std.testing.expectEqualSlices(u32, &.{ 0, 2, 3 }, stopped.rows[0..stopped.count]);
     try std.testing.expect(stopped.stopped);
     try std.testing.expect(stopped.pending == null);
-    try std.testing.expectError(error.InvalidGlmDraftTree, accept(&tokens, &.{ -1, 3, 0, 2, 3 }, &targets, 5, &.{}));
+    try expectError(error.InvalidGlmDraftTree, accept(&tokens, &.{ -1, 3, 0, 2, 3 }, &targets, 5, &.{}));
 }
 
 test "GLM DFlash tree preserves target pending token after zero draft acceptance" {
     const result = try accept(&.{ 10, 11 }, &.{ -1, 0 }, &.{ 20, 21 }, 2, &.{});
     try std.testing.expectEqual(@as(usize, 1), result.count);
     try std.testing.expectEqual(@as(?u32, 20), result.pending);
-    try std.testing.expectError(error.InvalidGlmDraftBudget, accept(&.{10}, &.{-1}, &.{20}, 0, &.{}));
+    try expectError(error.InvalidGlmDraftBudget, accept(&.{10}, &.{-1}, &.{20}, 0, &.{}));
 }
 
 pub const Lattice = struct {
@@ -506,7 +507,7 @@ test "GLM DFlash best-first tree visits likely ancestry before siblings" {
     try std.testing.expectEqualSlices(u32, &.{ 11, 13, 12 }, tree.tokens);
     try std.testing.expectEqualSlices(i32, &.{ -1, 0, -1 }, tree.parents);
     lat.unary[0] = std.math.nan(f32);
-    try std.testing.expectError(error.InvalidGlmDraftLattice, bestFirstTree(a, &lat, .{ .max_nodes = 3 }));
+    try expectError(error.InvalidGlmDraftLattice, bestFirstTree(a, &lat, .{ .max_nodes = 3 }));
 }
 
 

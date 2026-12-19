@@ -16,6 +16,7 @@ const sampler = @import("../sampler.zig");
 const spec_kind = @import("../spec_kind.zig");
 const spec_types = @import("../spec_types.zig");
 const trunk = @import("../trunk.zig");
+const expectError = @import("../test_expect.zig").expectError;
 const Trunk = trunk.Trunk;
 const KVCache = trunk.KVCache;
 
@@ -569,12 +570,12 @@ test "Drafter.forwardBatchedStep admits MAX_BATCH_ROWS caches and rejects wider 
             var rows: [N]spec_types.MtpBatchRowView = undefined;
             var outs: [N]mtp_mod.StepOut = undefined;
             // With `rows.len == 0`, an admitted `N = MAX_BATCH_ROWS` batch reaches the arch step's length check.
-            try std.testing.expectError(
+            try expectError(
                 error.MtpBatchLengthMismatch,
                 d.forwardBatchedStep(&xfm, &caches, rows[0..0], 0, 1, .none, outs[0..0]),
             );
             var too_wide: [N + 1]*const Drafter.Cache = @splat(&dummy_cache);
-            try std.testing.expectError(
+            try expectError(
                 error.MtpBatchTooWide,
                 d.forwardBatchedStep(&xfm, &too_wide, rows[0..0], 0, 1, .none, outs[0..0]),
             );

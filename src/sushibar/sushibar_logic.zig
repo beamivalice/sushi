@@ -6,6 +6,7 @@ const builtin = @import("builtin");
 const default_port_mod = @import("../default_port.zig");
 const download_progress = @import("../download_progress.zig");
 const json_text = @import("../text/json_text.zig");
+const expectError = @import("../test_expect.zig").expectError;
 pub const default_port = default_port_mod.port;
 
 /// Fixed-capacity UTF-8 string that truncates cleanly on a character boundary so `objc.nsText` never receives
@@ -3971,7 +3972,7 @@ test "the reading icon: green fills the ready fish up to the step read, and each
         try std.testing.expect(at > prev and at >= 0 and at <= 1);
         prev = at;
     }
-    try std.testing.expectError(error.ReadingIconChanged, readingSvg(&buf, @embedFile("icon-loading.svg"), 3));
+    try expectError(error.ReadingIconChanged, readingSvg(&buf, @embedFile("icon-loading.svg"), 3));
 }
 
 test "the generating icon: the ready sushi with its slot lit, then dim, at a steady beat" {
@@ -3982,7 +3983,7 @@ test "the generating icon: the ready sushi with its slot lit, then dim, at a ste
     try std.testing.expect(std.mem.indexOf(u8, dim, "#39ff6a") == null);
     try std.testing.expect(std.mem.indexOf(u8, dim, "#1c6b30") != null);
     try std.testing.expect(generating_blink_s >= 0.3 and generating_blink_s <= 1.0);
-    try std.testing.expectError(error.ReadyIconChanged, generatingSvg(&buf, "<svg/>", false));
+    try expectError(error.ReadyIconChanged, generatingSvg(&buf, "<svg/>", false));
 }
 
 test "reading: a prefill object whose numbers are not whole and non-negative is no read, and the rest of the answer reads" {

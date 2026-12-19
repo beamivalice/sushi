@@ -4,6 +4,7 @@ const builtin = @import("builtin");
 const io_mod = @import("expert_io.zig");
 const engram_store = @import("engram_store.zig");
 const catalog_mod = @import("checkpoint_catalog.zig");
+const expectError = @import("test_expect.zig").expectError;
 const CheckpointCatalog = catalog_mod.CheckpointCatalog;
 const readExact = io_mod.readExact;
 
@@ -380,6 +381,6 @@ test "ngram: vectorized bf16 decodeRowBytes matches scalar bit-for-bit across le
         .rows = 1,
         .dim = 8,
     };
-    try t.expectError(error.InvalidNgramOutput, store8.decodeRowBytes(raw_backing[0..14], out_backing[0..8]));
-    try t.expectError(error.InvalidNgramOutput, store8.decodeRowBytes(raw_backing[0..16], out_backing[0..7]));
+    try expectError(error.InvalidNgramOutput, store8.decodeRowBytes(raw_backing[0..14], out_backing[0..8]));
+    try expectError(error.InvalidNgramOutput, store8.decodeRowBytes(raw_backing[0..16], out_backing[0..7]));
 }

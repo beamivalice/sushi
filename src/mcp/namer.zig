@@ -10,6 +10,7 @@
 //!   previously spawned worker names and never reuses a killed worker's sequence number.
 const std = @import("std");
 const mcp_board = @import("board.zig");
+const expectError = @import("../test_expect.zig").expectError;
 
 pub const MAX_AGENT_NAME_BYTES: usize = mcp_board.MAX_AGENT_NAME_BYTES;
 
@@ -605,7 +606,7 @@ test "namer: reserve guarantees collision-free monotonic names and never reuses 
 
     // "Kill" w1 (remove from active set): reserving w1 again must still fail, and auto-seq keeps climbing.
     _ = active.active.remove(w1.slice());
-    try testing.expectError(error.NameTaken, namer.reserve(w1.slice(), &active, ActiveSet.isTaken));
+    try expectError(error.NameTaken, namer.reserve(w1.slice(), &active, ActiveSet.isTaken));
 
     const w2 = try namer.reserve(null, &active, ActiveSet.isTaken);
     try testing.expectEqual(@as(?u64, 2), parseTrailingSeq(w2.slice()));
@@ -631,10 +632,10 @@ test "namer: reserve guarantees collision-free monotonic names and never reuses 
 
     // Reserved and malformed explicit names are rejected cleanly.
     for ([_][]const u8{ "all", "ALL", "coordinator", "user", "only", "actives", "idlers", "only-actives", "only-idlers" }) |res| {
-        try testing.expectError(error.ReservedName, namer.reserveNext(res));
+        try expectError(error.ReservedName, namer.reserveNext(res));
     }
     for ([_][]const u8{ "UpperCase", "-leading", "bad name", "a/b", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }) |bad| {
-        try testing.expectError(error.InvalidName, namer.reserveNext(bad));
+        try expectError(error.InvalidName, namer.reserveNext(bad));
     }
 }
 
@@ -689,7 +690,7 @@ test "namer: huge explicit suffixes never poison next_seq, MAX_AUTO_SEQ exhausti
     const ts_name = try namer.reserveNext("job-20261210123456");
     try testing.expectEqualStrings("job-20261210123456", ts_name.slice());
     try testing.expectEqual(@as(u64, 1), namer.nextSeq());
-    try testing.expectError(error.NameTaken, namer.reserveNext("job-20261210123456"));
+    try expectError(error.NameTaken, namer.reserveNext("job-20261210123456"));
 
     // u64 max suffix (20 digits) also does not poison or saturate next_seq.
     const u64_max_name = try namer.reserveNext("a-18446744073709551615");
@@ -724,7 +725,7 @@ test "namer: huge explicit suffixes never poison next_seq, MAX_AUTO_SEQ exhausti
     const last_auto = try namer.reserveNext(null);
     try testing.expectEqual(@as(?u64, MAX_AUTO_SEQ), parseTrailingSeq(last_auto.slice()));
     try testing.expect(isValidAgentName(last_auto.slice()));
-    try testing.expectError(error.NameExhausted, namer.reserveNext(null));
+    try expectError(error.NameExhausted, namer.reserveNext(null));
     // Even after exhaustion, suggest() still returns a valid non-empty fallback Name (never len == 0).
     const after_exhaust = namer.suggest();
     try testing.expect(after_exhaust.slice().len > 0);

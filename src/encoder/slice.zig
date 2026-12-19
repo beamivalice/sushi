@@ -3,6 +3,7 @@ const io_util = @import("mlx_host").io_util;
 const source = @import("source.zig");
 const pack = @import("pack.zig");
 const shard = @import("shard.zig");
+const expectError = @import("test_expect.zig").expectError;
 
 /// The engine's `NgramHash.vocab`/`offsets` are `[MAX_HEADS]i64`; a plan never exceeds them.
 pub const max_ngram_heads: usize = 32;
@@ -687,7 +688,7 @@ test "slice: ple_layer_ids are filtered to the kept layers and layer_types are v
     defer src2.deinit();
     var out2_dir = t.tmpDir(.{ .iterate = true });
     defer out2_dir.cleanup();
-    try t.expectError(error.SliceConfigInvalid, sliceQwen(t.allocator, io, src2_dir.dir, &src2, out2_dir.dir, .{ .layers = 3, .experts = 2 }));
+    try expectError(error.SliceConfigInvalid, sliceQwen(t.allocator, io, src2_dir.dir, &src2, out2_dir.dir, .{ .layers = 3, .experts = 2 }));
     var out2_it = out2_dir.dir.iterate();
     try t.expect((try out2_it.next(io)) == null);
 
@@ -701,7 +702,7 @@ test "slice: ple_layer_ids are filtered to the kept layers and layer_types are v
     defer src4.deinit();
     var out4_dir = t.tmpDir(.{ .iterate = true });
     defer out4_dir.cleanup();
-    try t.expectError(error.SliceConfigInvalid, sliceQwen(t.allocator, io, src4_dir.dir, &src4, out4_dir.dir, .{ .layers = 2, .experts = 2 }));
+    try expectError(error.SliceConfigInvalid, sliceQwen(t.allocator, io, src4_dir.dir, &src4, out4_dir.dir, .{ .layers = 2, .experts = 2 }));
     var out4_it = out4_dir.dir.iterate();
     try t.expect((try out4_it.next(io)) == null);
 }
@@ -718,15 +719,14 @@ test "slice: a source n-gram table shorter than the plan is refused cleanly" {
     defer src.deinit();
     var out_dir = t.tmpDir(.{});
     defer out_dir.cleanup();
-    try t.expectError(error.SliceNgramShapeMismatch, sliceQwen(t.allocator, io, src_dir.dir, &src, out_dir.dir, .{ .layers = 2, .experts = 2 }));
+    try expectError(error.SliceNgramShapeMismatch, sliceQwen(t.allocator, io, src_dir.dir, &src, out_dir.dir, .{ .layers = 2, .experts = 2 }));
 }
 
 test "slice: ngramPlan refuses geometry the engine cannot hold" {
-    const t = std.testing;
-    try t.expectError(error.SliceConfigInvalid, ngramPlan(.{ .layers = 1, .experts = 1, .ngram_heads = 0 }));
-    try t.expectError(error.SliceConfigInvalid, ngramPlan(.{ .layers = 1, .experts = 1, .ngram_heads = max_ngram_heads + 1 }));
-    try t.expectError(error.SliceConfigInvalid, ngramPlan(.{ .layers = 1, .experts = 1, .ngram_vocab_base = 1 }));
-    try t.expectError(error.SliceConfigInvalid, ngramPlan(.{ .layers = 1, .experts = 1, .ngram_divisor = 0 }));
+    try expectError(error.SliceConfigInvalid, ngramPlan(.{ .layers = 1, .experts = 1, .ngram_heads = 0 }));
+    try expectError(error.SliceConfigInvalid, ngramPlan(.{ .layers = 1, .experts = 1, .ngram_heads = max_ngram_heads + 1 }));
+    try expectError(error.SliceConfigInvalid, ngramPlan(.{ .layers = 1, .experts = 1, .ngram_vocab_base = 1 }));
+    try expectError(error.SliceConfigInvalid, ngramPlan(.{ .layers = 1, .experts = 1, .ngram_divisor = 0 }));
 }
 
 test "slice: a zero-width n-gram shard is refused cleanly" {
@@ -740,7 +740,7 @@ test "slice: a zero-width n-gram shard is refused cleanly" {
     defer src.deinit();
     var out_dir = t.tmpDir(.{});
     defer out_dir.cleanup();
-    try t.expectError(error.SliceNgramShapeMismatch, sliceQwen(t.allocator, io, src_dir.dir, &src, out_dir.dir, .{ .layers = 2, .experts = 2 }));
+    try expectError(error.SliceNgramShapeMismatch, sliceQwen(t.allocator, io, src_dir.dir, &src, out_dir.dir, .{ .layers = 2, .experts = 2 }));
 }
 
 test "slice: an n-gram table on a dropped PLE layer is not written" {
@@ -825,7 +825,7 @@ test "slice: a larger source ngram_vocab_size_base is clamped to spec.ngram_voca
     defer bad_src.deinit();
     var bad_out_dir = t.tmpDir(.{ .iterate = true });
     defer bad_out_dir.cleanup();
-    try t.expectError(error.SliceConfigInvalid, sliceQwen(t.allocator, io, bad_src_dir.dir, &bad_src, bad_out_dir.dir, .{ .layers = 2, .experts = 2 }));
+    try expectError(error.SliceConfigInvalid, sliceQwen(t.allocator, io, bad_src_dir.dir, &bad_src, bad_out_dir.dir, .{ .layers = 2, .experts = 2 }));
     var bad_it = bad_out_dir.dir.iterate();
     try t.expect((try bad_it.next(io)) == null);
 }

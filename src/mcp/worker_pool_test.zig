@@ -4,6 +4,7 @@ const mcp_http = @import("http_client.zig");
 const native_worker = @import("native_worker.zig");
 const worker_log = @import("worker_log.zig");
 const sut = @import("worker_pool.zig");
+const expectError = @import("../test_expect.zig").expectError;
 const WorkerPool = sut.WorkerPool;
 const isValidWorkerName = sut.isValidWorkerName;
 const parseDefaultModel = sut.parseDefaultModel;
@@ -236,10 +237,10 @@ test "worker_pool: spawn, streaming_text separation, queued counters, interrupt 
     defer pool.deinit();
 
     // Security & input validation guards.
-    try testing.expectError(error.EmptyPrompt, pool.spawn(.{ .prompt = "" }, null));
-    try testing.expectError(error.InvalidWorkerName, pool.spawn(.{ .prompt = "hi", .name = "all" }, null));
-    try testing.expectError(error.InvalidWorkerName, pool.spawn(.{ .prompt = "hi", .name = "BadName" }, null));
-    try testing.expectError(error.CwdOutsideWorkspace, pool.spawn(.{ .prompt = "hi", .cwd = "../../etc" }, null));
+    try expectError(error.EmptyPrompt, pool.spawn(.{ .prompt = "" }, null));
+    try expectError(error.InvalidWorkerName, pool.spawn(.{ .prompt = "hi", .name = "all" }, null));
+    try expectError(error.InvalidWorkerName, pool.spawn(.{ .prompt = "hi", .name = "BadName" }, null));
+    try expectError(error.CwdOutsideWorkspace, pool.spawn(.{ .prompt = "hi", .cwd = "../../etc" }, null));
 
     // 1. Spawn without `model` -> discovers loaded model; JSON omits `pid` noise.
     const sp = try pool.spawn(.{ .prompt = "hello", .name = "bee" }, null);
@@ -308,8 +309,8 @@ test "worker_pool: spawn, streaming_text separation, queued counters, interrupt 
     try testing.expect(std.mem.indexOfScalar(u8, st2_p.value.object.get("log_path").?.string, '/') == null);
 
     // Verify `workerLog` returns live streaming snapshot (`live.assistant_text`, `counts`, `entries`, `log_path`).
-    try testing.expectError(error.InvalidCategory, pool.workerLog(a, "bee", "bogus", 0, 50));
-    try testing.expectError(error.WorkerNotFound, pool.workerLog(a, "missing", null, 0, 50));
+    try expectError(error.InvalidCategory, pool.workerLog(a, "bee", "bogus", 0, 50));
+    try expectError(error.WorkerNotFound, pool.workerLog(a, "missing", null, 0, 50));
     const log_j = try pool.workerLog(a, "bee", null, 0, 50);
     defer a.free(log_j);
     var log_p = try std.json.parseFromSlice(std.json.Value, a, log_j, .{});
@@ -382,8 +383,8 @@ test "worker_pool: auto-pruning oldest exited worker at capacity and safe refcou
     defer a.free(s2);
 
     // Duplicate live name rejected; full live pool returns TooManyWorkers.
-    try testing.expectError(error.DuplicateWorkerName, pool.spawn(.{ .prompt = "dup", .model = "m", .name = "first" }, null));
-    try testing.expectError(error.TooManyWorkers, pool.spawn(.{ .prompt = "three", .model = "m", .name = "third" }, null));
+    try expectError(error.DuplicateWorkerName, pool.spawn(.{ .prompt = "dup", .model = "m", .name = "first" }, null));
+    try expectError(error.TooManyWorkers, pool.spawn(.{ .prompt = "three", .model = "m", .name = "third" }, null));
 
     // Terminate `first`, hold a retained handle across auto-prune to prove zero UAF.
     const ab1 = try pool.abort("first", true);
@@ -392,7 +393,7 @@ test "worker_pool: auto-pruning oldest exited worker at capacity and safe refcou
     defer held_first.release();
 
     // A duplicate-name spawn while at capacity with an exited worker MUST NOT evict `first`!
-    try testing.expectError(error.DuplicateWorkerName, pool.spawn(.{ .prompt = "dup", .model = "m", .name = "second" }, null));
+    try expectError(error.DuplicateWorkerName, pool.spawn(.{ .prompt = "dup", .model = "m", .name = "second" }, null));
     const still_first = try pool.status("first", 0, 10, null);
     defer a.free(still_first);
 
@@ -401,7 +402,7 @@ test "worker_pool: auto-pruning oldest exited worker at capacity and safe refcou
     defer a.free(s3);
 
     // `first` was pruned from pool lookups, while `held_first` remains valid until `release()`.
-    try testing.expectError(error.WorkerNotFound, pool.status("first", 0, 10, null));
+    try expectError(error.WorkerNotFound, pool.status("first", 0, 10, null));
     try testing.expectEqualStrings("first", held_first.name);
 
     const list_j = try pool.status(null, 0, 10, null);
@@ -801,11 +802,11 @@ test "worker_pool: burst_turns/turn_budget/max_turns telemetry and live non-inte
     try testing.expect(srv.paused.load(.acquire));
 
     // Bounds & unknown-worker validation.
-    try testing.expectError(error.InvalidTurnBudget, pool.updateTurnBudget("runner", .{}));
-    try testing.expectError(error.InvalidTurnBudget, pool.updateTurnBudget("runner", .{ .delta = 0 }));
-    try testing.expectError(error.InvalidTurnBudget, pool.updateTurnBudget("runner", .{ .delta = 513 }));
-    try testing.expectError(error.InvalidTurnBudget, pool.updateTurnBudget("runner", .{ .max_turns = 513 }));
-    try testing.expectError(error.WorkerNotFound, pool.updateTurnBudget("ghost", .{ .delta = 32 }));
+    try expectError(error.InvalidTurnBudget, pool.updateTurnBudget("runner", .{}));
+    try expectError(error.InvalidTurnBudget, pool.updateTurnBudget("runner", .{ .delta = 0 }));
+    try expectError(error.InvalidTurnBudget, pool.updateTurnBudget("runner", .{ .delta = 513 }));
+    try expectError(error.InvalidTurnBudget, pool.updateTurnBudget("runner", .{ .max_turns = 513 }));
+    try expectError(error.WorkerNotFound, pool.updateTurnBudget("ghost", .{ .delta = 32 }));
 
     // Live non-interrupting top-up while running: zero follow-up injected, budget raised 8 -> 40.
     const up1 = try pool.updateTurnBudget("runner", .{ .delta = 32, .resume_if_idle = true });
@@ -869,7 +870,7 @@ test "worker_pool: burst_turns/turn_budget/max_turns telemetry and live non-inte
     // Terminated worker returns `error.WorkerNotRunning`.
     const ab = try pool.abort("runner", true);
     defer a.free(ab);
-    try testing.expectError(error.WorkerNotRunning, pool.updateTurnBudget("runner", .{ .max_turns = 200 }));
+    try expectError(error.WorkerNotRunning, pool.updateTurnBudget("runner", .{ .max_turns = 200 }));
 }
 
 fn countJsonlFiles(io: std.Io, dir_path: []const u8) !usize {
@@ -1105,7 +1106,7 @@ test "worker_pool: ST-2 concurrent duplicate-name, at-capacity, and shutdown spa
         defer nw.deinit();
 
         nw.terminateAndJoin();
-        try testing.expectError(error.ShuttingDown, nw.launch("hi"));
+        try expectError(error.ShuttingDown, nw.launch("hi"));
         try testing.expect(nw.thread == null);
         try testing.expect(tel.logPath() == null);
         try testing.expectEqual(@as(usize, 0), try countJsonlFiles(io, log_dir));
@@ -1151,24 +1152,24 @@ test "worker_pool: 1.10 namer suggest/reserve, RO enforcement, presets, cwd syml
     try testing.expect(!std.mem.eql(u8, s1.slice(), s2.slice()));
 
     // Reserved names, invalid compact threshold, traversal & symlink escape are rejected WITHOUT burning seq=1!
-    try testing.expectError(error.InvalidWorkerName, pool.spawn(.{ .prompt = "hi", .name = "coordinator" }, null));
-    try testing.expectError(error.InvalidWorkerName, pool.spawn(.{ .prompt = "hi", .name = "user" }, null));
-    try testing.expectError(error.InvalidCompactThreshold, pool.spawn(.{ .prompt = "hi", .compact_threshold_pct = 49 }, null));
-    try testing.expectError(error.InvalidCompactThreshold, pool.spawn(.{ .prompt = "hi", .compact_threshold_pct = 99 }, null));
-    try testing.expectError(error.CwdOutsideWorkspace, pool.spawn(.{ .prompt = "hi", .cwd = "../outside" }, null));
-    try testing.expectError(error.CwdOutsideWorkspace, pool.spawn(.{ .prompt = "hi", .cwd = "escape_link" }, null));
-    try testing.expectError(error.CwdOutsideWorkspace, pool.spawn(.{ .prompt = "hi", .cwd = outside_real }, null));
+    try expectError(error.InvalidWorkerName, pool.spawn(.{ .prompt = "hi", .name = "coordinator" }, null));
+    try expectError(error.InvalidWorkerName, pool.spawn(.{ .prompt = "hi", .name = "user" }, null));
+    try expectError(error.InvalidCompactThreshold, pool.spawn(.{ .prompt = "hi", .compact_threshold_pct = 49 }, null));
+    try expectError(error.InvalidCompactThreshold, pool.spawn(.{ .prompt = "hi", .compact_threshold_pct = 99 }, null));
+    try expectError(error.CwdOutsideWorkspace, pool.spawn(.{ .prompt = "hi", .cwd = "../outside" }, null));
+    try expectError(error.CwdOutsideWorkspace, pool.spawn(.{ .prompt = "hi", .cwd = "escape_link" }, null));
+    try expectError(error.CwdOutsideWorkspace, pool.spawn(.{ .prompt = "hi", .cwd = outside_real }, null));
     // Sequence number is still 1!
     try testing.expect(std.mem.endsWith(u8, pool.suggestName().slice(), "-1"));
 
     // 2. RO worker cannot spawn with worktree=true, and RO preset defaults to read_only + strips edit_file/bash!
-    try testing.expectError(error.WorktreeRequiresFullAccess, pool.spawn(.{
+    try expectError(error.WorktreeRequiresFullAccess, pool.spawn(.{
         .prompt = "audit",
         .model = "m",
         .access_mode = .read_only,
         .worktree = true,
     }, null));
-    try testing.expectError(error.WorktreeRequiresFullAccess, pool.spawn(.{
+    try expectError(error.WorktreeRequiresFullAccess, pool.spawn(.{
         .prompt = "audit",
         .model = "m",
         .preset = .reviewer,
@@ -1275,7 +1276,7 @@ test "worker_pool: 1.10 git worktree lifecycle (non-git rejection, create + clea
         var pool = WorkerPool.init(a, io, url, non_git_real_z, null);
         defer pool.deinit();
         try testing.expect(std.mem.endsWith(u8, pool.suggestName().slice(), "-1"));
-        try testing.expectError(error.NotAGitRepository, pool.spawn(.{
+        try expectError(error.NotAGitRepository, pool.spawn(.{
             .prompt = "edit",
             .model = "m",
             .access_mode = .full_access,
@@ -1321,7 +1322,7 @@ test "worker_pool: 1.10 git worktree lifecycle (non-git rejection, create + clea
         defer pool.deinit();
 
         // Spawn failure when `cwd` is untracked in HEAD must clean up the created worktree via errdefer!
-        try testing.expectError(error.CwdNotDirectory, pool.spawn(.{
+        try expectError(error.CwdNotDirectory, pool.spawn(.{
             .prompt = "edit untracked",
             .name = "wt-fail",
             .model = "m",
@@ -1331,7 +1332,7 @@ test "worker_pool: 1.10 git worktree lifecycle (non-git rejection, create + clea
         }, null));
         const failed_wt = try std.fs.path.join(a, &.{ repo_real, ".sushi-worktrees", "wt-fail" });
         defer a.free(failed_wt);
-        try testing.expectError(error.FileNotFound, std.Io.Dir.accessAbsolute(io, failed_wt, .{}));
+        try expectError(error.FileNotFound, std.Io.Dir.accessAbsolute(io, failed_wt, .{}));
 
         // Successful full_access worktree spawn.
         const sp = try pool.spawn(.{
@@ -1351,7 +1352,7 @@ test "worker_pool: 1.10 git worktree lifecycle (non-git rejection, create + clea
         try std.Io.Dir.accessAbsolute(io, ok_wt, .{});
 
         // Cannot delete active worker; must abort/terminate first.
-        try testing.expectError(error.WorkerStillActive, pool.deleteWorker("wt-ok"));
+        try expectError(error.WorkerStillActive, pool.deleteWorker("wt-ok"));
         const ab = try pool.abort("wt-ok", true);
         defer a.free(ab);
 
@@ -1359,7 +1360,7 @@ test "worker_pool: 1.10 git worktree lifecycle (non-git rejection, create + clea
         const del = try pool.deleteWorker("wt-ok");
         defer a.free(del);
         try testing.expect(std.mem.indexOf(u8, del, "\"deleted\":1") != null);
-        try testing.expectError(error.FileNotFound, std.Io.Dir.accessAbsolute(io, ok_wt, .{}));
+        try expectError(error.FileNotFound, std.Io.Dir.accessAbsolute(io, ok_wt, .{}));
 
         // Auto-prune at `max_workers = 1` cleanly removes the evicted exited worker's git worktree!
         pool.max_workers = 1;
@@ -1385,7 +1386,7 @@ test "worker_pool: 1.10 git worktree lifecycle (non-git rejection, create + clea
             .access_mode = .full_access,
         }, null);
         defer a.free(sp_next);
-        try testing.expectError(error.FileNotFound, std.Io.Dir.accessAbsolute(io, evict_wt, .{}));
+        try expectError(error.FileNotFound, std.Io.Dir.accessAbsolute(io, evict_wt, .{}));
     }
 
     // 3. `removeGitWorktree` security hardening: refuses "..", ".", leading "-", symlinked `.sushi-worktrees`,
@@ -1500,14 +1501,14 @@ test "worker_pool: 1.10 pause/resume, compact + FastModelResolver wiring, abortA
     }
 
     // Resume on non-paused worker -> WorkerNotPaused.
-    try testing.expectError(error.WorkerNotPaused, pool.resumeWorker("p1"));
+    try expectError(error.WorkerNotPaused, pool.resumeWorker("p1"));
 
     // Pause p1 -> state == "paused"; deleteWorker refuses paused worker!
     const pj = try pool.pauseWorker("p1");
     defer a.free(pj);
     try testing.expect(std.mem.indexOf(u8, pj, "\"paused\":true") != null);
     try testing.expect(std.mem.indexOf(u8, pj, "\"state\":\"paused\"") != null);
-    try testing.expectError(error.WorkerStillActive, pool.deleteWorker("p1"));
+    try expectError(error.WorkerStillActive, pool.deleteWorker("p1"));
 
     // Manual compact queues cleanly on paused/idle worker.
     const cj = try pool.compactWorker("p1");

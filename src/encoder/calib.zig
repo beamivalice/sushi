@@ -1,4 +1,5 @@
 const std = @import("std");
+const expectError = @import("test_expect.zig").expectError;
 const io_util = @import("mlx_host").io_util;
 const tok = @import("mlx_host").tokenizer;
 
@@ -316,13 +317,13 @@ test "calib: windows split the tokens half and half, spill to prose when code ru
     try t.expectEqualSlices(u8, &even.sha256, &again.sha256);
     try t.expect(!std.mem.eql(u8, &even.sha256, &spill.sha256));
 
-    try t.expectError(error.CalibTooShort, assemble(t.allocator, wiki, code, window_len - 1));
-    try t.expectError(error.CalibTooShort, assemble(t.allocator, wiki[0 .. window_len * 2], code, window_len * 12));
+    try expectError(error.CalibTooShort, assemble(t.allocator, wiki, code, window_len - 1));
+    try expectError(error.CalibTooShort, assemble(t.allocator, wiki[0 .. window_len * 2], code, window_len * 12));
 
     var capped = try fromTokens(t.allocator, wiki, window_len * 100);
     defer capped.deinit();
     try t.expectEqual(@as(usize, 10), capped.count);
-    try t.expectError(error.CalibTooShort, fromTokens(t.allocator, wiki[0 .. window_len - 1], window_len));
+    try expectError(error.CalibTooShort, fromTokens(t.allocator, wiki[0 .. window_len - 1], window_len));
 }
 
 test "calib: windows of mixed lengths slice in order, and the same tokens cut differently hash differently" {
@@ -342,8 +343,8 @@ test "calib: windows of mixed lengths slice in order, and the same tokens cut di
     var uniform = try fromTokens(t.allocator, ids, window_len * 2);
     defer uniform.deinit();
     try t.expectEqual(@as(usize, window_len), uniform.window(1).len);
-    try t.expectError(error.CalibTooShort, fromLengths(t.allocator, ids, &.{ 4096, 1 }));
-    try t.expectError(error.CalibTooShort, fromLengths(t.allocator, ids, &.{ 8, 0 }));
+    try expectError(error.CalibTooShort, fromLengths(t.allocator, ids, &.{ 4096, 1 }));
+    try expectError(error.CalibTooShort, fromLengths(t.allocator, ids, &.{ 8, 0 }));
 }
 
 const FakeFetch = struct {
@@ -378,9 +379,9 @@ test "calib: windows from a lengths file lay end to end, refuse gaps or a short 
     var bare = try windowsFromJson(t.allocator, &ids, "{\"lengths\":[4,2,2]}");
     defer bare.deinit();
     try t.expectEqualSlices(u8, &w.sha256, &bare.sha256);
-    try t.expectError(error.CalibWindowsInvalid, windowsFromJson(t.allocator, &ids, "{\"lengths\":[4,2,2],\"starts\":[0,5,6]}"));
-    try t.expectError(error.CalibWindowsInvalid, windowsFromJson(t.allocator, &ids, "{\"lengths\":[4,2]}"));
-    try t.expectError(error.CalibWindowsInvalid, windowsFromJson(t.allocator, &ids, "{\"lengths\":[4,2,4]}"));
+    try expectError(error.CalibWindowsInvalid, windowsFromJson(t.allocator, &ids, "{\"lengths\":[4,2,2],\"starts\":[0,5,6]}"));
+    try expectError(error.CalibWindowsInvalid, windowsFromJson(t.allocator, &ids, "{\"lengths\":[4,2]}"));
+    try expectError(error.CalibWindowsInvalid, windowsFromJson(t.allocator, &ids, "{\"lengths\":[4,2,4]}"));
 }
 
 test "calib: the WikiText archive is fetched once, checked against its sha256, and a bad copy is refused or replaced" {
@@ -412,9 +413,9 @@ test "calib: the WikiText archive is fetched once, checked against its sha256, a
 
     var bad = FakeFetch{ .body = "tampered" };
     try cache_dir.deleteFile(io, wikitext_cache_name);
-    try t.expectError(error.WikitextChecksumMismatch, ensureWikitext(t.allocator, io, cache, &sha, bad.fetcher()));
-    try t.expectError(error.FileNotFound, cache_dir.access(io, wikitext_cache_name, .{}));
-    try t.expectError(error.FileNotFound, cache_dir.access(io, wikitext_cache_name ++ ".partial", .{}));
+    try expectError(error.WikitextChecksumMismatch, ensureWikitext(t.allocator, io, cache, &sha, bad.fetcher()));
+    try expectError(error.FileNotFound, cache_dir.access(io, wikitext_cache_name, .{}));
+    try expectError(error.FileNotFound, cache_dir.access(io, wikitext_cache_name ++ ".partial", .{}));
 }
 
 fn zipWith(allocator: std.mem.Allocator, name: []const u8, payload: []const u8, uncompressed: usize, method: u16) ![]u8 {
@@ -499,7 +500,7 @@ test "calib: the first bytes of a stored and of a deflated zip entry are read wi
     const dhead = try zipEntryPrefix(t.allocator, io, deflated_path, wikitext_entry, 14);
     defer t.allocator.free(dhead);
     try t.expectEqualStrings("alpha beta\ngam", dhead);
-    try t.expectError(error.WikitextEntryMissing, zipEntryPrefix(t.allocator, io, deflated_path, "other.raw", 4));
+    try expectError(error.WikitextEntryMissing, zipEntryPrefix(t.allocator, io, deflated_path, "other.raw", 4));
 }
 
 fn failingFetch(_: ?*anyopaque, _: std.Io, _: []const u8, _: []const u8) anyerror!void {

@@ -14,6 +14,7 @@ const exl3 = @import("sushi_exl3");
 const stq_bank = exl3.stq_bank;
 const trunk_stq = @import("../trunk_stq.zig");
 const step5_config = @import("step5_config.zig");
+const expectError = @import("../test_expect.zig").expectError;
 const Arr = api.Arr;
 
 pub const Quant = stq_bank.Quant;
@@ -212,13 +213,13 @@ test "step5 stq: parseQuant accepts STQ pair_major and refuses pack-order or non
     try testing.expect(ok.expert != null);
     try testing.expect(!ok.synthetic);
 
-    try testing.expectError(error.Step5PackOrderRefused, parseQuantText(testing.allocator,
+    try expectError(error.Step5PackOrderRefused, parseQuantText(testing.allocator,
         \\{"expert_quant":{"format":"stq","k":2,"codebook":"pair1","window":16,"codebook_table":"pair1-w16-v1","codebook_digest":"c089b4eb","tile_order":"pack_order"}}
     ));
-    try testing.expectError(error.Step5PackOrderRefused, parseQuantText(testing.allocator,
+    try expectError(error.Step5PackOrderRefused, parseQuantText(testing.allocator,
         \\{"expert_tile_order":"pack_order"}
     ));
-    try testing.expectError(error.UnsupportedStep5Config, parseQuantText(testing.allocator,
+    try expectError(error.UnsupportedStep5Config, parseQuantText(testing.allocator,
         \\{"trunk_quant":{"format":"exl3","k":4,"codebook":"mcg","window":16}}
     ));
 }
@@ -235,7 +236,7 @@ test "step5 stq: loadExperts refuses pack-order .trellis tensor by name" {
     const key = try testing.allocator.dupe(u8, "model.layers.3.mlp.switch_mlp.gate_proj.g0.trellis");
     errdefer testing.allocator.free(key);
     try w.map.put(key, dummy);
-    try testing.expectError(error.Step5PackOrderRefused, loadExperts(&w, 3, s, testing.allocator));
+    try expectError(error.Step5PackOrderRefused, loadExperts(&w, 3, s, testing.allocator));
 }
 
 test "step5 stq: EmbedGather enforces vocab % 128 == 0 and rejects any OOB token ID" {
@@ -256,7 +257,7 @@ test "step5 stq: EmbedGather enforces vocab % 128 == 0 and rejects any OOB token
     defer api.free(bad_suh);
     const bad_svh = try api.zeros(&.{ 1, 64 }, .float16);
     defer api.free(bad_svh);
-    try testing.expectError(error.BadExl3Shape, EmbedGather.ofWith(testing.allocator, .{
+    try expectError(error.BadExl3Shape, EmbedGather.ofWith(testing.allocator, .{
         .w = bad_w,
         .suh = bad_suh,
         .svh = bad_svh,
@@ -270,7 +271,7 @@ test "step5 stq: EmbedGather enforces vocab % 128 == 0 and rejects any OOB token
     defer api.free(bad_dim_suh);
     const ok_svh = try api.zeros(&.{ 1, 128 }, .float16);
     defer api.free(ok_svh);
-    try testing.expectError(error.BadExl3Shape, EmbedGather.ofWith(testing.allocator, .{
+    try expectError(error.BadExl3Shape, EmbedGather.ofWith(testing.allocator, .{
         .w = bad_dim_w,
         .suh = bad_dim_suh,
         .svh = ok_svh,
@@ -280,7 +281,7 @@ test "step5 stq: EmbedGather enforces vocab % 128 == 0 and rejects any OOB token
     // Invalid packed rate (n = 7) and short scales must be refused.
     const bad_n_w = try api.zeros(&.{ 1, 8, 8, 7 }, .uint16);
     defer api.free(bad_n_w);
-    try testing.expectError(error.BadExl3Shape, EmbedGather.ofWith(testing.allocator, .{
+    try expectError(error.BadExl3Shape, EmbedGather.ofWith(testing.allocator, .{
         .w = bad_n_w,
         .suh = bad_suh,
         .svh = ok_svh,
@@ -290,7 +291,7 @@ test "step5 stq: EmbedGather enforces vocab % 128 == 0 and rejects any OOB token
     // Valid multiple-of-128 dim & vocab (8 * 16 = 128), k=4 -> n=64: OOB ID in non-first position must be rejected.
     const ok_w = try api.zeros(&.{ 1, 8, 8, 64 }, .uint16);
     defer api.free(ok_w);
-    try testing.expectError(error.BadExl3Shape, EmbedGather.ofWith(testing.allocator, .{
+    try expectError(error.BadExl3Shape, EmbedGather.ofWith(testing.allocator, .{
         .w = ok_w,
         .suh = bad_dim_suh,
         .svh = ok_svh,
@@ -298,7 +299,7 @@ test "step5 stq: EmbedGather enforces vocab % 128 == 0 and rejects any OOB token
     }, 0));
     const bad_dt_suh = try api.zeros(&.{ 1, 128 }, .float32);
     defer api.free(bad_dt_suh);
-    try testing.expectError(error.BadExl3Shape, EmbedGather.ofWith(testing.allocator, .{
+    try expectError(error.BadExl3Shape, EmbedGather.ofWith(testing.allocator, .{
         .w = ok_w,
         .suh = bad_dt_suh,
         .svh = ok_svh,
@@ -313,7 +314,7 @@ test "step5 stq: EmbedGather enforces vocab % 128 == 0 and rejects any OOB token
     defer gather.deinit(testing.allocator);
     try gather.rows(testing.allocator, &.{}, &.{});
     var out: [2 * 128]f32 = @splat(0);
-    try testing.expectError(error.TokenOutOfRange, gather.rows(testing.allocator, &.{ 0, 128 }, &out));
+    try expectError(error.TokenOutOfRange, gather.rows(testing.allocator, &.{ 0, 128 }, &out));
     try gather.rows(testing.allocator, &.{ 0, 127 }, &out);
 
     // Live Drift #4: cacheBytes includes `@sizeOf(Blocks)` and matches actual `bytes()` delta.
@@ -413,8 +414,8 @@ test "step5 stq: step5_embed.Gather uses shared butterfly Hadamard rowFromId wit
     // Wrong scale dtype and OOB token ID must be rejected upfront on GPU Gather too.
     const bad_suh_f32 = try o.zeros(&.{ 1, @intCast(dim) }, .float32);
     const bad_gpu: step5_embed.Gather = .{ .bank = .{ .w = w, .suh = bad_suh_f32, .svh = svh, .dec = dec } };
-    try testing.expectError(error.BadExl3Shape, bad_gpu.rows(a, es, &.{0}));
-    try testing.expectError(error.TokenOutOfRange, gpu.rows(a, es, &.{ 0, vocab }));
+    try expectError(error.BadExl3Shape, bad_gpu.rows(a, es, &.{0}));
+    try expectError(error.TokenOutOfRange, gpu.rows(a, es, &.{ 0, vocab }));
 }
 
 test "step5 stq: routedAs rejects non-whole swiglu limit" {
@@ -426,17 +427,17 @@ test "step5 stq: routedAs rejects non-whole swiglu limit" {
     const picks = api.empty();
     const weights = api.empty();
     var empty_rb: exl3.Ragged = .{};
-    try testing.expectError(error.SwigluLimitNotWhole, routedAs(s, dec, 7.5, &empty_rb, x, picks, weights, .float32));
-    try testing.expectError(error.SwigluLimitNotWhole, routedAs(s, dec, 0.0, &empty_rb, x, picks, weights, .float32));
-    try testing.expectError(error.SwigluLimitNotWhole, routedAs(s, dec, 129.0, &empty_rb, x, picks, weights, .float32));
-    try testing.expectError(error.SwigluLimitNotWhole, routedAs(s, dec, std.math.nan(f32), &empty_rb, x, picks, weights, .float32));
+    try expectError(error.SwigluLimitNotWhole, routedAs(s, dec, 7.5, &empty_rb, x, picks, weights, .float32));
+    try expectError(error.SwigluLimitNotWhole, routedAs(s, dec, 0.0, &empty_rb, x, picks, weights, .float32));
+    try expectError(error.SwigluLimitNotWhole, routedAs(s, dec, 129.0, &empty_rb, x, picks, weights, .float32));
+    try expectError(error.SwigluLimitNotWhole, routedAs(s, dec, std.math.nan(f32), &empty_rb, x, picks, weights, .float32));
 
     var cfg = try step5_config.parseText(step5_config.tiny_oracle_config);
     try validateExpertLimits(&cfg);
     cfg.swiglu_limits[4] = 7.5;
-    try testing.expectError(error.SwigluLimitNotWhole, validateExpertLimits(&cfg));
+    try expectError(error.SwigluLimitNotWhole, validateExpertLimits(&cfg));
     cfg.swiglu_limits[4] = 129.0;
-    try testing.expectError(error.SwigluLimitNotWhole, validateExpertLimits(&cfg));
+    try expectError(error.SwigluLimitNotWhole, validateExpertLimits(&cfg));
 }
 
 test "step5 router: rows=1 and rows=4 match exact f32 picks and weights even when TF32 is enabled on NAX" {

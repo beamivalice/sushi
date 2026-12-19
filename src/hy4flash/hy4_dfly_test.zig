@@ -13,6 +13,7 @@ const hy4_model = @import("hy4_model.zig");
 const hy4_dfly = @import("hy4_dfly.zig");
 const hy4_held = @import("hy4_held.zig");
 const spec_dispatch = @import("../arch/spec_dispatch.zig");
+const expectError = @import("../test_expect.zig").expectError;
 const Arr = mlx.mlx_array;
 
 const Fixture = struct {
@@ -92,7 +93,7 @@ test "hy4 dfly: a draft whose confidence rows cannot be read to the host leaves 
     const ids = try a.alloc(u32, 3);
     defer a.free(ids);
     const best = [_]u32{ 7, 8 };
-    try testing.expectError(error.HostRead, hy4_dfly.hostDraft(a, ids, &best, null));
+    try expectError(error.HostRead, hy4_dfly.hostDraft(a, ids, &best, null));
 }
 
 fn openStq(a: std.mem.Allocator, dir: []const u8, s: mlx.mlx_stream) !struct {

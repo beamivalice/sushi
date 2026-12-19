@@ -3,6 +3,7 @@ const std = @import("std");
 const api = @import("../tensor/api.zig");
 const Arr = api.Arr;
 const cfg = @import("mistral5_config.zig");
+const expectError = @import("../test_expect.zig").expectError;
 const Config = cfg.Config;
 const DsaConfig = cfg.DsaConfig;
 const Weights = @import("../model_weights.zig").Weights;
@@ -736,7 +737,7 @@ pub fn testPair1GroupPlan() !void {
     for ([_]u32{ 42, 38, 46, 52 }) |n|
         _ = try pair1Bank(a, &r, "mtp_layers.0.", m, .{ .words = &.{ 16, 128, n }, .stride = 3 });
     for ([_][3]u32{ .{ 16, 128, 22 }, .{ 16, 128, 66 }, .{ 16, 128, 43 }, .{ 16, 129, 32 }, .{ 15, 128, 32 }, .{ 17, 128, 32 }, .{ 16, 0, 32 } }) |bad|
-        try std.testing.expectError(error.InvalidWeightShape, pair1Bank(a, &r, "mtp_layers.0.", m, .{ .words = &bad, .stride = 3 }));
+        try expectError(error.InvalidWeightShape, pair1Bank(a, &r, "mtp_layers.0.", m, .{ .words = &bad, .stride = 3 }));
 }
 
 test "M5 hybrid probe selects PAIR1 per bank in plan and reader" {
@@ -748,7 +749,7 @@ test "M5 hybrid probe selects PAIR1 per bank in plan and reader" {
     const full = cfg.PackConfig{ .expert_format = .pair1 };
     const hybrid = cfg.PackConfig{ .expert_format = .pair1, .hybrid_probe = true };
     try std.testing.expect(try usesPair1(&r, "layers.2.", hybrid));
-    try std.testing.expectError(error.MissingWeight, r.field("layers.3.", "expert_h"));
+    try expectError(error.MissingWeight, r.field("layers.3.", "expert_h"));
     const store = @import("mistral5_store.zig");
     var src = store.Source{ .io = std.testing.io, .arena = .init(std.testing.allocator) };
     defer src.deinit();
@@ -759,7 +760,7 @@ test "M5 hybrid probe selects PAIR1 per bank in plan and reader" {
     try src.entries.put(src.arena.allocator(), "layers.3.experts.expert_h", undefined);
     inline for (.{ &plan, &r }) |reader| {
         try std.testing.expect(!try usesPair1(reader, "layers.3.", hybrid));
-        try std.testing.expectError(error.MissingWeight, usesPair1(reader, "layers.3.", full));
-        try std.testing.expectError(error.MissingWeight, usesPair1(reader, "layers.4.", hybrid));
+        try expectError(error.MissingWeight, usesPair1(reader, "layers.3.", full));
+        try expectError(error.MissingWeight, usesPair1(reader, "layers.4.", hybrid));
     }
 }

@@ -12,6 +12,7 @@ const source = @import("source.zig");
 const pack = @import("pack.zig");
 const shard = @import("shard.zig");
 const trunk_from = @import("trunk_from.zig");
+const expectError = @import("test_expect.zig").expectError;
 
 const hy4_config = host.hy4_config;
 const census = host.hy4_census;
@@ -605,8 +606,8 @@ test "hy4 vision affine8: the tower moves into model-vision as affine-8 triples 
     // A pack whose tower is affine already is refused, as is an --out that holds files.
     const again = try std.fmt.allocPrint(a, "{s}/again", .{root});
     defer a.free(again);
-    try testing.expectError(error.VisionAlreadyAffine, run(a, io, .{ .model_dir = out_dir, .out_dir = again, .version = "test" }));
-    try testing.expectError(error.OutputNotEmpty, run(a, io, .{ .model_dir = std.mem.span(src_env), .out_dir = out_dir, .version = "test" }));
+    try expectError(error.VisionAlreadyAffine, run(a, io, .{ .model_dir = out_dir, .out_dir = again, .version = "test" }));
+    try expectError(error.OutputNotEmpty, run(a, io, .{ .model_dir = std.mem.span(src_env), .out_dir = out_dir, .version = "test" }));
 }
 
 test "step5 vision affine8: tower moves into model-vision as affine-8 triples validated by step5_config and step5_census (STEP5_BF16_TINY)" {
@@ -650,7 +651,7 @@ test "step5 vision affine8: tower moves into model-vision as affine-8 triples va
     // Repeat run is refused as `VisionAlreadyAffine`.
     const again = try std.fmt.allocPrint(a, "{s}/again", .{root});
     defer a.free(again);
-    try testing.expectError(error.VisionAlreadyAffine, run(a, io, .{ .model_dir = out_dir, .out_dir = again, .version = "test" }));
+    try expectError(error.VisionAlreadyAffine, run(a, io, .{ .model_dir = out_dir, .out_dir = again, .version = "test" }));
 }
 
 test "step5 vision affine8: vision-only shard produces no orphan empty shard and preserves clean index" {
@@ -757,7 +758,7 @@ test "step5 vision affine8: vision-only shard produces no orphan empty shard and
     var out = try std.Io.Dir.cwd().openDir(io, out_dir, .{ .iterate = true });
     defer out.close(io);
     // Vision-only shard must NOT exist as an orphan 0-tensor shard on disk.
-    try testing.expectError(error.FileNotFound, out.statFile(io, "model-vit-00001.safetensors", .{}));
+    try expectError(error.FileNotFound, out.statFile(io, "model-vit-00001.safetensors", .{}));
     _ = try out.statFile(io, "model-text-00001.safetensors", .{});
     _ = try out.statFile(io, vision_file, .{});
 

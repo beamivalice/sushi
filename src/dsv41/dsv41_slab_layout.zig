@@ -10,6 +10,7 @@
 //!   rows_per_slab = min(page_bytes/row_bytes, 64) = 56 @16 KiB (16,128 B used, 98.4%)
 //! Physical row id is bit-packed: phys_row = (slab_id<<6)|sub_row (zero division on GPU).
 const std = @import("std");
+const expectError = @import("../test_expect.zig").expectError;
 
 pub const SlabLayout = struct {
     head_dim: u32,
@@ -147,10 +148,9 @@ test "dsv41 SlabLayout: small fixtures 64/128/256 stay 16B aligned and capped at
 }
 
 test "dsv41 SlabLayout: rejects zero/unaligned geometry" {
-    const t = std.testing;
-    try t.expectError(error.Dsv41SlabLayoutUnsupported, SlabLayout.init(0, 16));
-    try t.expectError(error.Dsv41SlabLayoutUnsupported, SlabLayout.init(512, 0));
-    try t.expectError(error.Dsv41SlabLayoutUnsupported, SlabLayout.init(500, 16)); // 500%8!=0
-    try t.expectError(error.Dsv41SlabLayoutUnsupported, SlabLayout.init(512, 24)); // 512%24!=0
-    try t.expectError(error.Dsv41SlabLayoutUnsupported, SlabLayout.init(7, 16));
+    try expectError(error.Dsv41SlabLayoutUnsupported, SlabLayout.init(0, 16));
+    try expectError(error.Dsv41SlabLayoutUnsupported, SlabLayout.init(512, 0));
+    try expectError(error.Dsv41SlabLayoutUnsupported, SlabLayout.init(500, 16)); // 500%8!=0
+    try expectError(error.Dsv41SlabLayoutUnsupported, SlabLayout.init(512, 24)); // 512%24!=0
+    try expectError(error.Dsv41SlabLayoutUnsupported, SlabLayout.init(7, 16));
 }

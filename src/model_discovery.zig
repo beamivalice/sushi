@@ -31,6 +31,7 @@ const expert_quant = @import("expert_quant.zig");
 const expert_io = @import("expert_io.zig");
 const sushi_exl3 = @import("sushi_exl3");
 const arch_config = @import("arch/config.zig");
+const expectError = @import("test_expect.zig").expectError;
 
 /// Discovery silently skips any subdirectory whose `config.json` declares a `model_type` no served arch lists, so
 /// `--model-dir` never picks up a partially-downloaded or unsupported checkpoint that would crash the tokenizer load.
@@ -2639,7 +2640,7 @@ test "StubMetaCache keeps every entry when an insert runs out of memory" {
     }
     // A full cache whose next key copy fails: nothing may be evicted.
     var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
-    try std.testing.expectError(error.OutOfMemory, cache.put(failing.allocator(), io, "/models/new", fp, .{ .found = true }));
+    try expectError(error.OutOfMemory, cache.put(failing.allocator(), io, "/models/new", fp, .{ .found = true }));
     try std.testing.expectEqual(StubMetaCache.capacity, cache.entries.items.len);
     try std.testing.expectEqual(@as(u32, 0), cache.get(io, "/models/m0", &fp).?.hidden_size);
 }

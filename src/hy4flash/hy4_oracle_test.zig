@@ -10,6 +10,7 @@ const model_weights = @import("../model_weights.zig");
 const Ops = @import("../mlx_ops.zig").Ops;
 const fwd = @import("hy4_forward.zig");
 const hy4_config = @import("hy4_config.zig");
+const expectError = @import("../test_expect.zig").expectError;
 const Arr = mlx.mlx_array;
 
 const trace_bar = 1e-4;
@@ -677,7 +678,7 @@ test "hy4 model: refused on MLX's GPU stream, where its f32 products could take 
     const gs = mlx.gpuStream();
     mlx.engine.enabled = was_en;
     defer _ = mlx.mlx_stream_free(gs);
-    try testing.expectError(error.Hy4StreamNotCooler, hy4_model.Model.init(testing.allocator, t.config, &t.pack, gs));
+    try expectError(error.Hy4StreamNotCooler, hy4_model.Model.init(testing.allocator, t.config, &t.pack, gs));
 }
 
 test "hy4 layer-major: two windows run a layer at a time (embedStreams, engramRowsAfter, passLayer, releaseLayer, readoutStreams) give each window's own forwardReadout bytes (HY4_BF16_TINY)" {

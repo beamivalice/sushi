@@ -10,6 +10,7 @@ const hy4_contract = @import("hy4_contract.zig");
 const hy4_held = @import("hy4_held.zig");
 const spec_dispatch = @import("../arch/spec_dispatch.zig");
 const fwd = @import("hy4_forward.zig");
+const expectError = @import("../test_expect.zig").expectError;
 
 fn bothProfiles() [2]hy4_held.Profile {
     return if (hy4_held.currentProfile() == .stq_openLight) .{ .stq_openLight, .bf16_openLight } else .{ .bf16_openLight, .stq_openLight };
@@ -607,8 +608,8 @@ test "hy4 plan: a process-wide cache that misses while a forward records dry ref
         defer driver.deinit();
         try core.beginRecording(.{ .dry = .{ .driver = &driver } }, &rec);
         defer core.endRecording() catch {};
-        try testing.expectError(error.CacheFillDry, exl3.side_cache.int(1, v));
-        try testing.expectError(error.CacheFillDry, exl3.linear.gemmInputs(3, 917, 5));
+        try expectError(error.CacheFillDry, exl3.side_cache.int(1, v));
+        try expectError(error.CacheFillDry, exl3.linear.gemmInputs(3, 917, 5));
     }
     // A real forward after it fills the cache for real: the dry miss left no entry behind.
     const got = try exl3.side_cache.int(1, v);
@@ -878,7 +879,7 @@ test "hy4 plan: a prefill chunk of every width from past a verify block to the l
         try core.arenaFor(small);
         m.reset();
         try m.reserveFor(chunk);
-        try testing.expectError(error.WideFull, hy4_plan.run(m, ids[0..chunk], null, .last));
+        try expectError(error.WideFull, hy4_plan.run(m, ids[0..chunk], null, .last));
         var said: [512]u8 = undefined;
         try testing.expect(std.mem.indexOf(u8, mlx.takeError(&said) orelse "", "WideFull: a wide execution's scratch reached") != null);
         try testing.expectEqual(@as(usize, 0), m.req().pos);
@@ -1301,7 +1302,7 @@ test "hy4 plan: a round that reads out more rows than the logits blocks hold is 
     defer out.deinit(a);
     _ = try oneBlock(a, m, ids, 0, block, true, &out);
     out.clearRetainingCapacity();
-    try testing.expectError(error.Hy4ReadoutPastBlock, oneBlock(a, m, ids, 0, block + 1, true, &out));
+    try expectError(error.Hy4ReadoutPastBlock, oneBlock(a, m, ids, 0, block + 1, true, &out));
     // Off its plans the pool serves the wider round.
     _ = try oneBlock(a, m, ids, 0, block + 1, false, &out);
 }
@@ -1798,7 +1799,7 @@ test "hy4 plan: a joined tick whose request's kv is not the plans' is refused by
     r1.kv = p.kv;
     r1.kv.scheme = if (p.kv.scheme == .off) .affine else .off;
     const segs = [_]@import("hy4_joined.zig").Seg{ .{ .request = &r0, .id = 0 }, .{ .request = &r1, .id = 0 } };
-    try testing.expectError(error.Hy4JoinedKvUnplanned, hy4_plan.beginJoined(m, &segs));
+    try expectError(error.Hy4JoinedKvUnplanned, hy4_plan.beginJoined(m, &segs));
 }
 
 test "hy4 plan: a joined tick of 16 requests runs on a book recorded to a reach of 10, one execution of its root and each row its solo bytes (HY4_STQ_TINY)" {
@@ -1949,7 +1950,7 @@ test "hy4 plan: a joined tick wider than the book's joined width is refused by n
         r.kv = short.kv;
         sg.* = .{ .request = r, .id = 0 };
     }
-    try testing.expectError(error.Hy4RowsWidth, hy4_plan.beginJoined(m, &segs));
+    try expectError(error.Hy4RowsWidth, hy4_plan.beginJoined(m, &segs));
 }
 
 test "hy4 plan: grouped DFly2 verify schedules 24 and 32 joined rows (8x3, 8x4, 16x2, asymmetric 27) on the closed narrow arena with zero escapes, zero wide asks, and zero late pipelines (HY4_STQ_TINY)" {
@@ -2343,7 +2344,7 @@ test "hy4 plan: a Cooler load of an STQ pack proves its experts' and its trunk's
     {
         try core.beginRecording(.{ .dry = .{ .driver = &driver } }, &rec);
         defer core.endRecording() catch {};
-        try testing.expectError(error.Exl3KernelProofDry, kernels.prepareGemmNax(q.expert.?, .tile_major, mlx.engine.stream()));
+        try expectError(error.Exl3KernelProofDry, kernels.prepareGemmNax(q.expert.?, .tile_major, mlx.engine.stream()));
     }
     try testing.expect(!kernels.gemmNaxProven(q.expert.?, .tile_major));
 }

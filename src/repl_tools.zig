@@ -4,6 +4,7 @@
 const std = @import("std");
 const regex = @import("text/regex.zig");
 const workspace_fs = @import("workspace_fs.zig");
+const expectError = @import("test_expect.zig").expectError;
 
 // ── Safety ──────────────────────────────────────────────────────────────
 
@@ -2066,7 +2067,7 @@ test "repl tools: each reason a folder will not open is named; macOS privacy nam
     // EACCES: the folder's own owner and mode.
     try testing.expect(std.mem.startsWith(u8, try folderOpenRefusal(error.AccessDenied), "no permission to read this folder: its permissions"));
     try testing.expectEqualStrings("cannot open this folder: SymLinkLoop", try folderOpenRefusal(error.SymLinkLoop));
-    try testing.expectError(error.Canceled, folderOpenRefusal(error.Canceled));
+    try expectError(error.Canceled, folderOpenRefusal(error.Canceled));
 }
 
 /// A folder with one subfolder, text files, a binary file, a hidden file, a secret-named
@@ -2273,7 +2274,7 @@ test "repl tools: confineWriteTarget and write_file refuse dangling and looping 
         try expectStartsWith("refused:", text);
     }
     // External target was never created and the dangling symlink entry itself was not replaced.
-    try testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "elsewhere/created.txt", .{}));
+    try expectError(error.FileNotFound, tmp.dir.statFile(io, "elsewhere/created.txt", .{}));
     const link_st = try tmp.dir.statFile(io, "proj/dangling_out.txt", .{ .follow_symlinks = false });
     try testing.expectEqual(std.Io.File.Kind.sym_link, link_st.kind);
 }

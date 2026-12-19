@@ -29,6 +29,7 @@ const fixture_mod = @import("kld_fixture.zig");
 const cli_error = @import("cli_error.zig");
 const loop_spec = @import("loop_spec.zig");
 const wired_pin = @import("wired_pin.zig");
+const expectError = @import("test_expect.zig").expectError;
 const testing = std.testing;
 
 pub const Command = enum { capture, compare };
@@ -1654,7 +1655,7 @@ test "kld: --loop-sweep and --no-logits parsing, refusals, and single-load optio
     try testing.expectEqual(@as(f32, 0), load_opts.loop.cd_omega);
 
     // --no-logits is refused on compare.
-    try testing.expectError(error.ConflictingFlags, parseArgs(&.{ "compare", "--model", "/m", "--fixture", "/f", "--no-logits" }));
+    try expectError(error.ConflictingFlags, parseArgs(&.{ "compare", "--model", "/m", "--fixture", "/f", "--no-logits" }));
 
     // Incompatible single-arm loop knobs with --loop-sweep are refused before loading.
     const bad_depth = try parseArgs(&.{ "capture", "--model", "/m", "--prompts", "standard4", "--out", "/o", "--loop-sweep", "stock,d=2", "--loop-depth", "2" });
@@ -1679,7 +1680,7 @@ test "kld: --help states the wired margin range its parser takes" {
     try testing.expect(std.mem.indexOf(u8, USAGE, std.fmt.comptimePrint("integers {d}..{d})", .{ lo, hi })) != null);
     _ = try bills_machine.parseWiredMarginGib(std.fmt.comptimePrint("{d}", .{lo}));
     _ = try bills_machine.parseWiredMarginGib(std.fmt.comptimePrint("{d}", .{hi}));
-    try testing.expectError(error.InvalidWiredMargin, bills_machine.parseWiredMarginGib(std.fmt.comptimePrint("{d}", .{hi + 1})));
+    try expectError(error.InvalidWiredMargin, bills_machine.parseWiredMarginGib(std.fmt.comptimePrint("{d}", .{hi + 1})));
 }
 
 const sample_buckets: fixture_mod.MassBuckets = .{
@@ -1781,8 +1782,8 @@ test "kld: the argument parser reads every flag and refuses an unknown one" {
     try testing.expectEqual(@as(u32, 64), compare.tokens);
     const with_mtp = try parseArgs(&.{ "compare", "--model", "/models/pack", "--fixture", "/fixtures/teacher", "--mtp" });
     try testing.expect(with_mtp.mtp == true);
-    try testing.expectError(error.ConflictingFlags, parseArgs(&.{ "compare", "--model", "/m", "--fixture", "/f", "--mtp", "--no-mtp" }));
-    try testing.expectError(error.ConflictingFlags, parseArgs(&.{ "compare", "--model", "/m", "--fixture", "/f", "--no-mtp", "--mtp" }));
+    try expectError(error.ConflictingFlags, parseArgs(&.{ "compare", "--model", "/m", "--fixture", "/f", "--mtp", "--no-mtp" }));
+    try expectError(error.ConflictingFlags, parseArgs(&.{ "compare", "--model", "/m", "--fixture", "/f", "--no-mtp", "--mtp" }));
 
     const routed = try parseArgs(&.{ "compare", "--model", "/m", "--fixture", "/f", "--expert-pick-tolerance", "0.3", "--wired-margin-gib", "5" });
     try testing.expectEqual(@as(f32, 0.3), routed.pick_tolerance);
@@ -1805,39 +1806,39 @@ test "kld: the argument parser reads every flag and refuses an unknown one" {
         const cfg = model_mod.ModelConfig{ .model_type = "deepseek_v41", .expert_layout = .exl3_k4, .overrides = .{ .expert_cache_bias = .{ .preset = .medium } } };
         try testing.expectEqual(@as(f32, 0), cfg.effectiveExpertCacheBias());
     }
-    try testing.expectError(error.BadFlagValue, parseArgs(&.{ "compare", "--model", "/m", "--fixture", "/f", "--expert-cache-bias", "med" }));
-    try testing.expectError(error.BadFlagValue, parseArgs(&.{ "compare", "--model", "/m", "--fixture", "/f", "--expert-cache-bias", "2.5" }));
-    try testing.expectError(error.TeacherMustBeLossless, parseArgs(&.{ "capture", "--model", "/m", "--prompts", "/p", "--out", "/o", "--expert-cache-bias", "0.2" }));
-    try testing.expectError(error.TeacherMustBeLossless, parseArgs(&.{ "capture", "--model", "/m", "--prompts", "/p", "--out", "/o", "--expert-cache-bias", "low" }));
+    try expectError(error.BadFlagValue, parseArgs(&.{ "compare", "--model", "/m", "--fixture", "/f", "--expert-cache-bias", "med" }));
+    try expectError(error.BadFlagValue, parseArgs(&.{ "compare", "--model", "/m", "--fixture", "/f", "--expert-cache-bias", "2.5" }));
+    try expectError(error.TeacherMustBeLossless, parseArgs(&.{ "capture", "--model", "/m", "--prompts", "/p", "--out", "/o", "--expert-cache-bias", "0.2" }));
+    try expectError(error.TeacherMustBeLossless, parseArgs(&.{ "capture", "--model", "/m", "--prompts", "/p", "--out", "/o", "--expert-cache-bias", "low" }));
     const off_capture = try parseArgs(&.{ "capture", "--model", "/m", "--prompts", "/p", "--out", "/o", "--expert-cache-bias", "off" });
     try testing.expectEqual(@as(?model_settings_mod.ExpertCacheBias, .off), off_capture.cache_bias);
     try testing.expectEqual(@as(?u64, 5 << 30), routed.wired_margin_bytes);
-    try testing.expectError(error.BadFlagValue, parseArgs(&.{ "compare", "--model", "/m", "--fixture", "/f", "--expert-pick-tolerance", "0.7" }));
+    try expectError(error.BadFlagValue, parseArgs(&.{ "compare", "--model", "/m", "--fixture", "/f", "--expert-pick-tolerance", "0.7" }));
     try testing.expectEqual(@as(?u64, 0), (try parseArgs(&.{ "compare", "--model", "/m", "--fixture", "/f", "--wired-margin-gib", "0" })).wired_margin_bytes);
-    try testing.expectError(error.BadFlagValue, parseArgs(&.{ "compare", "--model", "/m", "--fixture", "/f", "--wired-margin-gib", "33" }));
+    try expectError(error.BadFlagValue, parseArgs(&.{ "compare", "--model", "/m", "--fixture", "/f", "--wired-margin-gib", "33" }));
     try testing.expectEqual(@as(?wired_pin.Mode, null), (try parseArgs(&.{ "compare", "--model", "/m", "--fixture", "/f" })).wired_mode);
     try testing.expectEqual(@as(?wired_pin.Mode, .auto), (try parseArgs(&.{ "compare", "--model", "/m", "--fixture", "/f", "--wired", "auto" })).wired_mode);
     try testing.expectEqual(@as(?wired_pin.Mode, .on), (try parseArgs(&.{ "compare", "--model", "/m", "--fixture", "/f", "--wired", "on" })).wired_mode);
     try testing.expectEqual(@as(?wired_pin.Mode, .off), (try parseArgs(&.{ "capture", "--model", "/m", "--prompts", "/p", "--out", "/o", "--wired", "off" })).wired_mode);
-    try testing.expectError(error.BadFlagValue, parseArgs(&.{ "compare", "--model", "/m", "--fixture", "/f", "--wired", "max" }));
-    try testing.expectError(error.MissingFlagValue, parseArgs(&.{ "compare", "--model", "/m", "--fixture", "/f", "--wired" }));
+    try expectError(error.BadFlagValue, parseArgs(&.{ "compare", "--model", "/m", "--fixture", "/f", "--wired", "max" }));
+    try expectError(error.MissingFlagValue, parseArgs(&.{ "compare", "--model", "/m", "--fixture", "/f", "--wired" }));
 
-    try testing.expectError(error.TeacherMustBeLossless, parseArgs(&.{ "capture", "--model", "/m", "--prompts", "/p", "--out", "/o", "--expert-pick-tolerance", "0.3" }));
+    try expectError(error.TeacherMustBeLossless, parseArgs(&.{ "capture", "--model", "/m", "--prompts", "/p", "--out", "/o", "--expert-pick-tolerance", "0.3" }));
     const exact_capture = try parseArgs(&.{ "capture", "--model", "/m", "--prompts", "/p", "--out", "/o", "--expert-pick-tolerance", "0" });
     try testing.expectEqual(@as(f32, 0), exact_capture.pick_tolerance);
 
-    try testing.expectError(error.UnknownFlag, parseArgs(&.{ "compare", "--model", "/m", "--fixture", "/f", "--nope" }));
-    try testing.expectError(error.UnknownFlag, parseArgs(&.{ "capture", "--model=/m" }));
-    try testing.expectError(error.UnknownSubcommand, parseArgs(&.{"replay"}));
-    try testing.expectError(error.MissingSubcommand, parseArgs(&.{}));
-    try testing.expectError(error.MissingFlagValue, parseArgs(&.{ "compare", "--model" }));
-    try testing.expectError(error.BadFlagValue, parseArgs(&.{ "capture", "--model", "/m", "--prompts", "/p", "--out", "/o", "--tokens", "zero" }));
-    try testing.expectError(error.BadFlagValue, parseArgs(&.{ "capture", "--model", "/m", "--prompts", "/p", "--out", "/o", "--kv-quant", "3" }));
-    try testing.expectError(error.BadFlagValue, parseArgs(&.{ "capture", "--model", "/m", "--prompts", "/p", "--out", "/o", "--qwen-gdn", "fp32" }));
-    try testing.expectError(error.MissingModel, parseArgs(&.{ "capture", "--prompts", "/p", "--out", "/o" }));
-    try testing.expectError(error.MissingPrompts, parseArgs(&.{ "capture", "--model", "/m", "--out", "/o" }));
-    try testing.expectError(error.MissingOut, parseArgs(&.{ "capture", "--model", "/m", "--prompts", "/p" }));
-    try testing.expectError(error.MissingFixture, parseArgs(&.{ "compare", "--model", "/m" }));
+    try expectError(error.UnknownFlag, parseArgs(&.{ "compare", "--model", "/m", "--fixture", "/f", "--nope" }));
+    try expectError(error.UnknownFlag, parseArgs(&.{ "capture", "--model=/m" }));
+    try expectError(error.UnknownSubcommand, parseArgs(&.{"replay"}));
+    try expectError(error.MissingSubcommand, parseArgs(&.{}));
+    try expectError(error.MissingFlagValue, parseArgs(&.{ "compare", "--model" }));
+    try expectError(error.BadFlagValue, parseArgs(&.{ "capture", "--model", "/m", "--prompts", "/p", "--out", "/o", "--tokens", "zero" }));
+    try expectError(error.BadFlagValue, parseArgs(&.{ "capture", "--model", "/m", "--prompts", "/p", "--out", "/o", "--kv-quant", "3" }));
+    try expectError(error.BadFlagValue, parseArgs(&.{ "capture", "--model", "/m", "--prompts", "/p", "--out", "/o", "--qwen-gdn", "fp32" }));
+    try expectError(error.MissingModel, parseArgs(&.{ "capture", "--prompts", "/p", "--out", "/o" }));
+    try expectError(error.MissingPrompts, parseArgs(&.{ "capture", "--model", "/m", "--out", "/o" }));
+    try expectError(error.MissingOut, parseArgs(&.{ "capture", "--model", "/m", "--prompts", "/p" }));
+    try expectError(error.MissingFixture, parseArgs(&.{ "compare", "--model", "/m" }));
     try testing.expect((try parseArgs(&.{ "capture", "--help" })).help);
 }
 
@@ -1863,16 +1864,16 @@ test "kld: --ssd-prefetch is an integer 0..100" {
         try testing.expectEqual(@as(?u8, try std.fmt.parseInt(u8, ok, 10)), o.ssd_prefetch);
     }
     for ([_][]const u8{ "101", "-1", "abc", "" }) |bad|
-        try testing.expectError(error.BadFlagValue, parseArgs(&.{ "compare", "--model", "/m", "--fixture", "/f", "--ssd-prefetch", bad }));
+        try expectError(error.BadFlagValue, parseArgs(&.{ "compare", "--model", "/m", "--fixture", "/f", "--ssd-prefetch", bad }));
 }
 
 test "kld: --drop-expert is a student-side multiple of 8, and a capture refuses it because the teacher is exact" {
     const cmp = try parseArgs(&.{ "compare", "--model", "/m", "--fixture", "/f", "--drop-expert", "16" });
     try testing.expectEqual(@as(u16, 16), cmp.drop_expert);
     try testing.expectEqual(@as(u16, 0), (try parseArgs(&.{ "compare", "--model", "/m", "--fixture", "/f" })).drop_expert);
-    try testing.expectError(error.BadFlagValue, parseArgs(&.{ "compare", "--model", "/m", "--fixture", "/f", "--drop-expert", "12" }));
-    try testing.expectError(error.BadFlagValue, parseArgs(&.{ "compare", "--model", "/m", "--fixture", "/f", "--drop-expert", "many" }));
-    try testing.expectError(error.TeacherMustBeLossless, parseArgs(&.{ "capture", "--model", "/m", "--prompts", "/p", "--out", "/o", "--drop-expert", "8" }));
+    try expectError(error.BadFlagValue, parseArgs(&.{ "compare", "--model", "/m", "--fixture", "/f", "--drop-expert", "12" }));
+    try expectError(error.BadFlagValue, parseArgs(&.{ "compare", "--model", "/m", "--fixture", "/f", "--drop-expert", "many" }));
+    try expectError(error.TeacherMustBeLossless, parseArgs(&.{ "capture", "--model", "/m", "--prompts", "/p", "--out", "/o", "--drop-expert", "8" }));
 }
 
 test "kld: kvCacheFormat names the effective KV width" {
@@ -1915,7 +1916,7 @@ test "kld: a streamed load with no flag and no setting takes serve's RAM default
         if (tier != .gb96 and tier != .gb128) try testing.expect(serve.resident or serve.bound_by.len > 0);
     }
     var none_wait: bills_machine.SettleBudget = .{};
-    try testing.expectError(error.ExpertStreamingRequired, load_streaming.withRamDefault(io, testing.allocator, &cfg, fixture, none, null, false, 0, &none_wait));
+    try expectError(error.ExpertStreamingRequired, load_streaming.withRamDefault(io, testing.allocator, &cfg, fixture, none, null, false, 0, &none_wait));
 }
 
 test {
@@ -2023,7 +2024,7 @@ test "kld load: an --ctx-size above the model's window is refused by name before
     var path_buf: [std.fs.max_path_bytes]u8 = undefined;
     const root = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
     const opts = Options{ .model_dir = root, .prompts = "standard4", .out_dir = "/nonexistent/out", .ctx_size = 100_000_000 };
-    try t.expectError(error.ContextSizeAboveWindow, loadModel(io, t.allocator, opts));
+    try expectError(error.ContextSizeAboveWindow, loadModel(io, t.allocator, opts));
 }
 
 // refused by name, ArchitectureUnsupported). A config-only folder shows which question the load asks first.
@@ -2039,7 +2040,7 @@ test "kld load: an unserved architecture is refused by name before anything load
     var path_buf: [std.fs.max_path_bytes]u8 = undefined;
     const root = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
     const opts = Options{ .model_dir = root, .prompts = "standard4", .out_dir = "/nonexistent/out" };
-    try t.expectError(error.ArchitectureUnsupported, loadModel(io, t.allocator, opts));
+    try expectError(error.ArchitectureUnsupported, loadModel(io, t.allocator, opts));
 }
 
 extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
@@ -2082,7 +2083,7 @@ test "kld load: an --ctx-size above a saved max_kv_tokens is refused by name bef
     };
 
     const opts = Options{ .model_dir = root, .prompts = "standard4", .out_dir = "/nonexistent/out", .ctx_size = 4096 };
-    try t.expectError(error.ContextSizeAboveKvTokens, loadModel(io, t.allocator, opts));
+    try expectError(error.ContextSizeAboveKvTokens, loadModel(io, t.allocator, opts));
 }
 
 test "kld: --memory-budget-gb parses 1-decimal-digit GiB and refuses combination with --ssd-budget-gb" {
@@ -2099,10 +2100,10 @@ test "kld: --memory-budget-gb parses 1-decimal-digit GiB and refuses combination
     try testing.expectEqual(@as(u32, 5120), o4.memory_budget_tenths);
 
     for ([_][]const u8{ "0", "0.0", "45.25", "45.", ".5", "-1", "512.1", "abc" }) |bad| {
-        try testing.expectError(error.BadFlagValue, parseArgs(&.{ "compare", "--model", "/m", "--fixture", "/f", "--memory-budget-gb", bad }));
+        try expectError(error.BadFlagValue, parseArgs(&.{ "compare", "--model", "/m", "--fixture", "/f", "--memory-budget-gb", bad }));
     }
-    try testing.expectError(error.ConflictingBudgetFlags, parseArgs(&.{ "compare", "--model", "/m", "--fixture", "/f", "--memory-budget-gb", "46", "--ssd-budget-gb", "41" }));
-    try testing.expectError(error.ConflictingBudgetFlags, parseArgs(&.{ "capture", "--model", "/m", "--prompts", "/p", "--out", "/o", "--ssd-budget-gb", "41", "--memory-budget-gb", "46" }));
+    try expectError(error.ConflictingBudgetFlags, parseArgs(&.{ "compare", "--model", "/m", "--fixture", "/f", "--memory-budget-gb", "46", "--ssd-budget-gb", "41" }));
+    try expectError(error.ConflictingBudgetFlags, parseArgs(&.{ "capture", "--model", "/m", "--prompts", "/p", "--out", "/o", "--ssd-budget-gb", "41", "--memory-budget-gb", "46" }));
 }
 
 test "kld: stampBaselineTf32 records tf32 state in baseline.json and preserves readBaseline" {
@@ -2211,7 +2212,7 @@ test "kld parseArgs: an out-of-range or malformed loop value refuses as BadLoopV
         &.{ "capture", "--model", "/m", "--prompts", "/p", "--out", "/o", "--loopcd-ref", "last" },
         &.{ "capture", "--model", "/m", "--prompts", "/p", "--out", "/o", "--loop-exit-cos", "0.94" },
         &.{ "capture", "--model", "/m", "--prompts", "/p", "--out", "/o", "--loop-exit-cos", "0.9999" },
-    }) |argv| try testing.expectError(error.BadLoopValue, parseArgs(argv));
+    }) |argv| try expectError(error.BadLoopValue, parseArgs(argv));
 }
 
 test "kld loopComboRefusal: the same incompatible combinations serve's load refuses, named the same way" {
@@ -2249,7 +2250,7 @@ test "kld loadModel: --loop on an arch without looped decoding is refused before
     const saved = server_state.loop_flag;
     defer server_state.loop_flag = saved;
     server_state.loop_flag = .{};
-    try t.expectError(error.LaunchFlagUnsupported, loadModel(io, t.allocator, opts));
+    try expectError(error.LaunchFlagUnsupported, loadModel(io, t.allocator, opts));
     // The refusal left the process-global launch spec exactly as it found it.
     try t.expect(!server_state.loop_flag.enabled);
     try t.expect(!server_state.loop_flag.loop_flag_given);

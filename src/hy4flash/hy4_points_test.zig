@@ -12,6 +12,7 @@ const hy4_model = @import("hy4_model.zig");
 const prefix = @import("hy4_prefix.zig");
 const pc = @import("../prefix_cache.zig");
 const kv_disk_cache = @import("../kv_disk_cache.zig");
+const expectError = @import("../test_expect.zig").expectError;
 const KVCache = @import("../kv_cache.zig").KVCache;
 const Arr = mlx.mlx_array;
 
@@ -265,7 +266,7 @@ test "hy4 bill: the Points slots a request's state reserves hold exactly pointsB
         errdefer std.debug.print("[hy4-points] kv{d} drafts={}: the slots hold {d} B, billed {d} B\n", .{ kv, drafts, held, B.pointsBytes(&t.config, kv, drafts) });
         try testing.expectEqual(B.pointsBytes(&t.config, kv, drafts), held);
         for (0..@import("hy4_kv.zig").point_slots) |_| _ = try m.point();
-        try testing.expectError(error.Hy4PointsFull, m.point());
+        try expectError(error.Hy4PointsFull, m.point());
     };
 }
 

@@ -5,6 +5,7 @@ const safetensors = @import("../safetensors.zig");
 const draft = @import("../dflash.zig");
 const model_weights = @import("../model_weights.zig");
 const log = @import("../log.zig");
+const expectError = @import("../test_expect.zig").expectError;
 const schema = "sushi-glm-dflash-runtime-a4g64-v1";
 /// The folder of a GLM pack's own DFlash2 assistant, beside the model files.
 pub const shipped_subdir = "GLM-5.3-Flash-DFlash2";
@@ -396,7 +397,7 @@ test "GLM runtime cache uses unchanged BF16 when disk space cannot fit the cache
     defer a.free(result.path);
     try std.testing.expect(result.fallback and !result.generated);
     try std.testing.expectEqualStrings(source, result.path);
-    try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "dflash2", .{}));
+    try expectError(error.FileNotFound, tmp.dir.statFile(io, "dflash2", .{}));
 }
 
 test "GLM runtime cache stays valid after the source folder is deleted" {

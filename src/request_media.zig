@@ -23,6 +23,7 @@ const json_text = @import("text/json_text.zig");
 const bills_refusal = @import("billing/refusal.zig");
 const stb = @import("stb");
 const webp = @import("webp");
+const expectError = @import("test_expect.zig").expectError;
 const Tokenizer = tokenizer_mod.Tokenizer;
 const LoadedModel = model_registry_mod.LoadedModel;
 const testing = std.testing;
@@ -654,7 +655,7 @@ test "a request whose image will not decode is refused naming it when it is keye
     const images = [_]chat_mod.ImageData{ good, bad_file };
     const placed = [_]PlacedMedia{ .{ .kind = .image, .start = 3, .rows = 1, .token_len = 1 }, .{ .kind = .image, .start = 9, .rows = 1, .token_len = 1 } };
     var bad: usize = 0;
-    try std.testing.expectError(error.ImageUndecodable, keyMedia(a, &cfg, &placed, &images, &.{}, &bad));
+    try expectError(error.ImageUndecodable, keyMedia(a, &cfg, &placed, &images, &.{}, &bad));
     try std.testing.expectEqual(@as(usize, 1), bad);
 }
 

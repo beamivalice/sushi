@@ -12,6 +12,7 @@ const project_rows = @import("project_rows.zig");
 const project_rows_dispatch = @import("project_rows_dispatch.zig");
 const trunk_gemm = @import("trunk_gemm.zig");
 const root = @import("root.zig");
+const expectError = @import("test_expect.zig").expectError;
 
 /// Tests and the trunk bench: `rows` is the served arm up to `PROJECT_ROWS_MAX`, `gemm` the sorted GEMM at any width,
 /// `gemv` the indexed GEMV (one row per bank).
@@ -2224,7 +2225,7 @@ test "exl3 linear: inside a GEMM scope a forward's inputs are its own: made and 
         try t.expect(made.slots.ctx != outer.slots.ctx);
         try t.expectEqual(made.slots.ctx, (try gemmInputs(2, 33, 32)).slots.ctx);
         _ = try gemmInputs(2, 917, 32);
-        try t.expectError(error.GemmScopeOpen, GemmScope.begin());
+        try expectError(error.GemmScopeOpen, GemmScope.begin());
     }
     try t.expectEqual(outer.slots.ctx, (try gemmInputs(2, 33, 32)).slots.ctx);
     for (gemm_cache[host_side.making()].entries) |e| if (e) |hit| try t.expect(hit.key.rows != 917);

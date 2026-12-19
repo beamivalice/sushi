@@ -15,6 +15,7 @@ const OneShotBits = qwen4_qsa_state.OneShotBits;
 const qsaWidthBucket = qwen4_qsa_state.qsaWidthBucket;
 const qsaProbeBitEqual = qwen4_qsa_state.qsaProbeBitEqual;
 const test_support = @import("../test_support.zig");
+const expectError = @import("../test_expect.zig").expectError;
 const testTrunk = test_support.testTrunk;
 const attn256MaxDiff = test_support.attn256MaxDiff;
 const attn256RandBf16 = test_support.attn256RandBf16;
@@ -4183,7 +4184,7 @@ test "qsa score kernel: NAX kernel is never built without NAX" {
     try testing.expect(!qsaScoreFusedEligible(1, 4, 128, .bfloat16, .bfloat16));
     try testing.expect(!qsaScoreKernelBuilt());
     const builds = qsaScoreKernelBuilds();
-    try testing.expectError(error.NaxUnavailable, getQsaScoreKernel());
+    try expectError(error.NaxUnavailable, getQsaScoreKernel());
     try testing.expectEqual(builds, qsaScoreKernelBuilds());
     try testing.expect(!qsaScoreKernelBuilt());
 }

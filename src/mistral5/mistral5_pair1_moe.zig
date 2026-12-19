@@ -1,6 +1,7 @@
 //! Resident W16 PAIR1. Six flat buffers retain packed expert order.
 //! One prefix per disk group expands to per-route offsets during input WHT.
 const std = @import("std");
+const expectError = @import("../test_expect.zig").expectError;
 const format = @import("sushi_exl3").format;
 pub const rates = [_]u32{ 24, 26, 28, 30, 32, 34, 36, 38, 40, 42, 44, 46, 48, 50, 52, 54, 56, 58, 60, 62, 64 };
 
@@ -935,7 +936,7 @@ test "M5 PAIR1 ragged offsets span independent rates and maximum bank" {
     var large = Layout{ .width = 2048 };
     try large.append(512, 7168, 64, 64);
     try std.testing.expectEqual(939524096, large.up_words);
-    try std.testing.expectError(error.InvalidWeightShape, large.append(1, 128, 24, 24));
+    try expectError(error.InvalidWeightShape, large.append(1, 128, 24, 24));
 }
 
 test "M5 PAIR1 ragged bucket bounds and decode cutover" {

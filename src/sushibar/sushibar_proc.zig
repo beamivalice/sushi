@@ -4,6 +4,7 @@ const std = @import("std");
 const io_util = @import("../io_util.zig");
 const builtin = @import("builtin");
 const logic = @import("sushibar_logic.zig");
+const expectError = @import("../test_expect.zig").expectError;
 
 extern fn proc_pidpath(pid: c_int, buffer: *anyopaque, size: u32) c_int;
 extern fn getsid(pid: c_int) c_int;
@@ -476,7 +477,7 @@ test "pid file: written, verified against the process table, and swept when stal
 
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = "garbage" });
     try std.testing.expect(verifiedPid(io, path, base, false) == null);
-    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().openFile(io, path, .{}));
+    try expectError(error.FileNotFound, std.Io.Dir.cwd().openFile(io, path, .{}));
 }
 
 test "spawnDetached: the program leads a session of its own, with the arguments it was given" {

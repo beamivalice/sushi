@@ -11,6 +11,7 @@ const hy4_config = @import("hy4_config.zig");
 const fwd = @import("hy4_forward.zig");
 const log = @import("../log.zig");
 const io_util = @import("../io_util.zig");
+const expectError = @import("../test_expect.zig").expectError;
 const Arr = api.Arr;
 
 const eps: f32 = 1e-5;
@@ -828,7 +829,7 @@ test "hy4 vision: a position table of one row has no grid and is refused, and ax
     try t.expectEqual(@as(?u32, null), positionEdge((@as(u64, 1) << 32) + 2));
     try t.expectEqual(@as(?u32, null), positionEdge(std.math.maxInt(u64)));
     // `edge == 0` would underflow `edge - 1`; the axis refuses it instead.
-    try t.expectError(error.Hy4VisionPositionTable, axis(t.allocator, 4, 0));
+    try expectError(error.Hy4VisionPositionTable, axis(t.allocator, 4, 0));
     const taps = try axis(t.allocator, 4, 1);
     defer t.allocator.free(taps);
     for (taps) |tap| try t.expect(tap.lo == 0 and tap.hi == 0);

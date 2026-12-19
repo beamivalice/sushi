@@ -17,6 +17,7 @@
 //!   Metal computes `blk_base = ulong(uint(phys_blk) >> 4) * page_bytes + ulong(uint(phys_blk) & 0xFu) * blk_bytes`
 //!   (shift + mask, zero division, zero padding collision!).
 const std = @import("std");
+const expectError = @import("../test_expect.zig").expectError;
 
 pub const SlabLayout = struct {
     hkv: u32,
@@ -278,9 +279,9 @@ test "Qwen4 SlabLayout: planes never overlap, stay 16B-aligned, and reject unsup
             }
         }
     }
-    try t.expectError(error.Qwen4SlabLayoutUnsupported, SlabLayout.init(2, 256, 5, 4));
-    try t.expectError(error.Qwen4SlabLayoutUnsupported, SlabLayout.init(0, 256, 8, 4));
-    try t.expectError(error.Qwen4SlabLayoutUnsupported, SlabLayout.init(2, 100, 8, 4));
+    try expectError(error.Qwen4SlabLayoutUnsupported, SlabLayout.init(2, 256, 5, 4));
+    try expectError(error.Qwen4SlabLayoutUnsupported, SlabLayout.init(0, 256, 8, 4));
+    try expectError(error.Qwen4SlabLayoutUnsupported, SlabLayout.init(2, 100, 8, 4));
 }
 
 // Regression witnesses for proof/bill-qwen4/KvOffloadSlab.lean:
@@ -289,9 +290,9 @@ test "Qwen4 SlabLayout: rejects oversized BF16 and quantized geometries without 
     const t = std.testing;
 
     // BF16 counterexample: `plane = 0x7FFF_FFFE` previously passed `<= maxInt(u32)/2` and overflowed `alignUp`.
-    try t.expectError(error.Qwen4SlabLayoutUnsupported, SlabLayout.init(1, 0x3FFF_FFFF, 16, 1));
+    try expectError(error.Qwen4SlabLayoutUnsupported, SlabLayout.init(1, 0x3FFF_FFFF, 16, 1));
     // BF16 `blk_bytes == 1 << 31` exceeds `max_page_bytes` (`1 << 30`, max positive i32 power of two).
-    try t.expectError(error.Qwen4SlabLayoutUnsupported, SlabLayout.init(1, 0x2000_0000, 16, 1));
+    try expectError(error.Qwen4SlabLayoutUnsupported, SlabLayout.init(1, 0x2000_0000, 16, 1));
     // BF16 exact `max_page_bytes` boundary (`plane = 512 MiB`, `blk_bytes = 1 GiB`) succeeds with valid i32 `metaHeader`.
     const max_ok = try SlabLayout.init(1, 0x1000_0000, 16, 1);
     try t.expectEqual(SlabLayout.max_page_bytes, max_ok.page_bytes);
@@ -300,14 +301,14 @@ test "Qwen4 SlabLayout: rejects oversized BF16 and quantized geometries without 
     const mh = max_ok.metaHeader(4, 1);
     try t.expectEqual(@as(i32, @intCast(SlabLayout.max_page_bytes)), mh[2]);
     // BF16 `u64` product overflow in `rows_per_blk * head_dim * 2` is rejected cleanly.
-    try t.expectError(error.Qwen4SlabLayoutUnsupported, SlabLayout.init(std.math.maxInt(u32), std.math.maxInt(u32), 16, 4));
+    try expectError(error.Qwen4SlabLayoutUnsupported, SlabLayout.init(std.math.maxInt(u32), std.math.maxInt(u32), 16, 4));
     // `hkv > maxInt(i32)` is rejected cleanly so `metaHeader` never traps on `@intCast(self.hkv)`.
-    try t.expectError(error.Qwen4SlabLayoutUnsupported, SlabLayout.init(@as(u32, 1) << 31, 1, 16, 1));
+    try expectError(error.Qwen4SlabLayoutUnsupported, SlabLayout.init(@as(u32, 1) << 31, 1, 16, 1));
     // Quantized oversized `head_dim * bits`, `qbytes`, and total `at > max_page_bytes` are rejected cleanly.
-    try t.expectError(error.Qwen4SlabLayoutUnsupported, SlabLayout.init(2, 0x4000_0000, 8, 4));
-    try t.expectError(error.Qwen4SlabLayoutUnsupported, SlabLayout.init(1 << 20, 256, 8, 4));
-    try t.expectError(error.Qwen4SlabLayoutUnsupported, SlabLayout.init(1 << 20, 256, 4, 4));
-    try t.expectError(error.Qwen4SlabLayoutUnsupported, SlabLayout.init(1 << 20, 256, 6, 4));
+    try expectError(error.Qwen4SlabLayoutUnsupported, SlabLayout.init(2, 0x4000_0000, 8, 4));
+    try expectError(error.Qwen4SlabLayoutUnsupported, SlabLayout.init(1 << 20, 256, 8, 4));
+    try expectError(error.Qwen4SlabLayoutUnsupported, SlabLayout.init(1 << 20, 256, 4, 4));
+    try expectError(error.Qwen4SlabLayoutUnsupported, SlabLayout.init(1 << 20, 256, 6, 4));
     // `page_tokens = blocks_per_slab * ratio` overflow is rejected cleanly.
-    try t.expectError(error.Qwen4SlabLayoutUnsupported, SlabLayout.init(1, 1, 16, 0x7FFF_FFFF));
+    try expectError(error.Qwen4SlabLayoutUnsupported, SlabLayout.init(1, 1, 16, 0x7FFF_FFFF));
 }

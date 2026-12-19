@@ -31,6 +31,7 @@ const Generator = generate_mod.Generator;
 const verifyArgmax = spec_types.verifyArgmax;
 const arch_cooler = @import("arch/handle.zig");
 const seen_penalty = @import("seen_penalty.zig");
+const expectError = @import("test_expect.zig").expectError;
 pub const RoundMeter = @import("round_meter.zig").RoundMeter;
 
 /// What a copy round may verify: the widest verify whose rows are the serial step's, and the stage block.
@@ -2289,14 +2290,14 @@ test "drafter_round: pre_picked verdictBegin/sampleVerdict/LazyVerdict.read vali
         try testing.expectEqual(@as(u32, 0), v_zero.accepted);
         try testing.expectEqual(@as(u32, 6), v_zero.pending);
         // LazyVerdict.read bounds checks: short drafts slice rejected without panic.
-        try testing.expectError(error.SpecDecodeUnsupported, lv.read(&.{6}));
+        try expectError(error.SpecDecodeUnsupported, lv.read(&.{6}));
     }
     // 1b. LazyVerdict.read direct rows == 0 and short best checks.
     {
         const zero_lv: R.LazyVerdict = .{ .rows = 0, .greedy = true, .pre_picked = picks_arr };
-        try testing.expectError(error.SpecDecodeUnsupported, zero_lv.read(&.{}));
+        try expectError(error.SpecDecodeUnsupported, zero_lv.read(&.{}));
         const over_lv: R.LazyVerdict = .{ .rows = 4, .greedy = true, .pre_picked = picks_arr };
-        try testing.expectError(error.SpecDecodeUnsupported, over_lv.read(&.{ 6, 7, 8 }));
+        try expectError(error.SpecDecodeUnsupported, over_lv.read(&.{ 6, 7, 8 }));
     }
     // 1c. verdictBegin rejections for pre_picked: committed, masks, non-greedy, penalty, call_force, constraint, rows==0, short logits.
     {
@@ -2304,15 +2305,15 @@ test "drafter_round: pre_picked verdictBegin/sampleVerdict/LazyVerdict.read vali
         const masks: [48]bool = @splat(true);
         var cf: decode_constraints.CallForce = undefined;
         var con: Constraint = undefined;
-        try testing.expectError(error.SpecDecodeUnsupported, R.verdictBegin(.{ .logits = picks_arr, .ids = &.{ 5, 6, 7 }, .sampling = .{ .temperature = 0.0 }, .committed = &committed, .streams = streams }));
-        try testing.expectError(error.SpecDecodeUnsupported, R.verdictBegin(.{ .logits = picks_arr, .ids = &.{ 5, 6, 7 }, .sampling = .{ .temperature = 0.0, .repeat_penalty = 1.1 }, .streams = streams }));
-        try testing.expectError(error.SpecDecodeUnsupported, R.verdictBegin(.{ .logits = picks_arr, .ids = &.{ 5, 6, 7 }, .sampling = .{ .temperature = 0.0 }, .masks = &masks, .streams = streams }));
-        try testing.expectError(error.SpecDecodeUnsupported, R.verdictBegin(.{ .logits = picks_arr, .ids = &.{ 5, 6, 7 }, .sampling = .{ .temperature = 0.7 }, .streams = streams }));
-        try testing.expectError(error.SpecDecodeUnsupported, R.verdictBegin(.{ .logits = picks_arr, .ids = &.{ 5, 6, 7 }, .sampling = .{ .temperature = 0.8, .top_k = 1 }, .streams = streams }));
-        try testing.expectError(error.SpecDecodeUnsupported, R.verdictBegin(.{ .logits = picks_arr, .ids = &.{ 5, 6, 7 }, .sampling = .{ .temperature = 0.0, .call_force = &cf }, .streams = streams }));
-        try testing.expectError(error.SpecDecodeUnsupported, R.verdictBegin(.{ .logits = picks_arr, .ids = &.{ 5, 6, 7 }, .sampling = .{ .temperature = 0.0, .constraint = &con }, .streams = streams }));
-        try testing.expectError(error.SpecDecodeUnsupported, R.verdictBegin(.{ .logits = picks_arr, .ids = &.{}, .sampling = .{ .temperature = 0.0 }, .streams = streams }));
-        try testing.expectError(error.SpecDecodeUnsupported, R.verdictBegin(.{ .logits = picks_arr, .ids = &.{ 5, 6, 7, 8 }, .sampling = .{ .temperature = 0.0 }, .streams = streams }));
+        try expectError(error.SpecDecodeUnsupported, R.verdictBegin(.{ .logits = picks_arr, .ids = &.{ 5, 6, 7 }, .sampling = .{ .temperature = 0.0 }, .committed = &committed, .streams = streams }));
+        try expectError(error.SpecDecodeUnsupported, R.verdictBegin(.{ .logits = picks_arr, .ids = &.{ 5, 6, 7 }, .sampling = .{ .temperature = 0.0, .repeat_penalty = 1.1 }, .streams = streams }));
+        try expectError(error.SpecDecodeUnsupported, R.verdictBegin(.{ .logits = picks_arr, .ids = &.{ 5, 6, 7 }, .sampling = .{ .temperature = 0.0 }, .masks = &masks, .streams = streams }));
+        try expectError(error.SpecDecodeUnsupported, R.verdictBegin(.{ .logits = picks_arr, .ids = &.{ 5, 6, 7 }, .sampling = .{ .temperature = 0.7 }, .streams = streams }));
+        try expectError(error.SpecDecodeUnsupported, R.verdictBegin(.{ .logits = picks_arr, .ids = &.{ 5, 6, 7 }, .sampling = .{ .temperature = 0.8, .top_k = 1 }, .streams = streams }));
+        try expectError(error.SpecDecodeUnsupported, R.verdictBegin(.{ .logits = picks_arr, .ids = &.{ 5, 6, 7 }, .sampling = .{ .temperature = 0.0, .call_force = &cf }, .streams = streams }));
+        try expectError(error.SpecDecodeUnsupported, R.verdictBegin(.{ .logits = picks_arr, .ids = &.{ 5, 6, 7 }, .sampling = .{ .temperature = 0.0, .constraint = &con }, .streams = streams }));
+        try expectError(error.SpecDecodeUnsupported, R.verdictBegin(.{ .logits = picks_arr, .ids = &.{}, .sampling = .{ .temperature = 0.0 }, .streams = streams }));
+        try expectError(error.SpecDecodeUnsupported, R.verdictBegin(.{ .logits = picks_arr, .ids = &.{ 5, 6, 7, 8 }, .sampling = .{ .temperature = 0.0 }, .streams = streams }));
     }
 
     // 2. measuredRound argmax_only gates + sampleVerdict pre_picked integration.
@@ -2383,7 +2384,7 @@ test "drafter_round: pre_picked verdictBegin/sampleVerdict/LazyVerdict.read vali
         try testing.expectEqual(@as(u32, 2), v.accepted);
         try testing.expectEqual(@as(u32, 11), v.pending);
         gen.sampling.temperature = 0.5;
-        try testing.expectError(error.SpecDecodeUnsupported, R.sampleVerdict(&gen, picks_arr, &.{ 5, 6, 7 }, null));
+        try expectError(error.SpecDecodeUnsupported, R.sampleVerdict(&gen, picks_arr, &.{ 5, 6, 7 }, null));
         gen.sampling.temperature = 0.0;
     }
 

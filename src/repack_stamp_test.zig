@@ -3,6 +3,7 @@ const std = @import("std");
 const testing = std.testing;
 const repack = @import("repack.zig");
 const stamp = @import("repack_stamp.zig");
+const expectError = @import("test_expect.zig").expectError;
 
 extern "c" fn symlink(target: [*:0]const u8, linkpath: [*:0]const u8) c_int;
 
@@ -199,7 +200,7 @@ test "repack stamp: a selection stamps only its shards, the rest follows, and a 
     try testing.expect(std.mem.eql(u8, third, try readFile(a, tmp.path, s3)));
     try testing.expectEqualStrings("2.0", (try stampOf(a, try readFile(a, tmp.path, s1))).?);
     try testing.expect(null == try stampOf(a, try readFile(a, tmp.path, s2)));
-    try testing.expectError(error.RepackStampMissing, stamp.checkPack(testing.allocator, io(), tmp.path, "2.0", &.{}, &r));
+    try expectError(error.RepackStampMissing, stamp.checkPack(testing.allocator, io(), tmp.path, "2.0", &.{}, &r));
 
     r = try run(tmp.path, .{ .id = "2.0", .shards = &.{ "*00002*", s3 } });
     try testing.expectEqual(@as(usize, 2), r.stamped);
@@ -221,7 +222,7 @@ test "repack stamp: a pattern that matches nothing is refused by name before a b
     try makePack(a, tmp.path);
     const before = try readFile(a, tmp.path, s1);
     var report: stamp.Report = .{};
-    try testing.expectError(error.RepackNoShardMatch, stamp.stampPack(testing.allocator, io(), tmp.path, .{ .id = "2.0", .shards = &.{ s1, "nope-*" } }, &report));
+    try expectError(error.RepackNoShardMatch, stamp.stampPack(testing.allocator, io(), tmp.path, .{ .id = "2.0", .shards = &.{ s1, "nope-*" } }, &report));
     try testing.expect(std.mem.indexOf(u8, report.text(), "nope-*") != null);
     try testing.expect(std.mem.eql(u8, before, try readFile(a, tmp.path, s1)));
     try testing.expectEqualStrings(config_text, try readFile(a, tmp.path, "config.json"));
@@ -243,11 +244,11 @@ test "repack stamp: a symlinked shard is refused by name unless listed, and list
     const linked = try readFile(a, tmp.path, "shared.bin");
 
     var report: stamp.Report = .{};
-    try testing.expectError(error.RepackShardIsLink, stamp.stampPack(testing.allocator, io(), tmp.path, .{ .id = "2.0" }, &report));
+    try expectError(error.RepackShardIsLink, stamp.stampPack(testing.allocator, io(), tmp.path, .{ .id = "2.0" }, &report));
     try testing.expect(std.mem.indexOf(u8, report.text(), linked_name) != null);
     try testing.expect(null == try stampOf(a, try readFile(a, tmp.path, s1)));
 
-    try testing.expectError(error.RepackUnknownShard, stamp.stampPack(testing.allocator, io(), tmp.path, .{ .id = "2.0", .unstamped = &.{"model-00009.safetensors"} }, &report));
+    try expectError(error.RepackUnknownShard, stamp.stampPack(testing.allocator, io(), tmp.path, .{ .id = "2.0", .unstamped = &.{"model-00009.safetensors"} }, &report));
     try testing.expect(std.mem.indexOf(u8, report.text(), "model-00009.safetensors") != null);
 
     report = try run(tmp.path, .{ .id = "2.0", .unstamped = &.{linked_name}, .shards = &.{"*"} });
@@ -272,11 +273,11 @@ test "repack stamp: a different existing id is refused, in a shard or in the con
     _ = try run(tmp.path, .{ .id = "2.0", .shards = &.{s1} });
     const snap = [_][]u8{ try readFile(a, tmp.path, s1), try readFile(a, tmp.path, s2), try readFile(a, tmp.path, "config.json") };
     var report: stamp.Report = .{};
-    try testing.expectError(error.RepackStampConflict, stamp.stampPack(testing.allocator, io(), tmp.path, .{ .id = "3.0" }, &report));
+    try expectError(error.RepackStampConflict, stamp.stampPack(testing.allocator, io(), tmp.path, .{ .id = "3.0" }, &report));
     try testing.expect(std.mem.indexOf(u8, report.text(), "2.0") != null);
     for ([_][]const u8{ s1, s2, "config.json" }, snap) |name, was| try testing.expect(std.mem.eql(u8, was, try readFile(a, tmp.path, name)));
     for ([_][]const u8{ "", "a b", "1\"2", long_id }) |bad| {
-        try testing.expectError(error.RepackStampBadId, stamp.stampPack(testing.allocator, io(), tmp.path, .{ .id = bad }, &report));
+        try expectError(error.RepackStampBadId, stamp.stampPack(testing.allocator, io(), tmp.path, .{ .id = bad }, &report));
     }
 }
 
@@ -291,7 +292,7 @@ test "repack stamp: the verify step catches a corrupted rewrite and the original
     try makePack(a, tmp.path);
     const before = [_][]u8{ try readFile(a, tmp.path, s1), try readFile(a, tmp.path, "config.json") };
     var report: stamp.Report = .{};
-    try testing.expectError(error.RepackVerifyFailed, stamp.stampPack(testing.allocator, io(), tmp.path, .{ .id = "2.0", .corrupt_tmp = true }, &report));
+    try expectError(error.RepackVerifyFailed, stamp.stampPack(testing.allocator, io(), tmp.path, .{ .id = "2.0", .corrupt_tmp = true }, &report));
     for ([_][]const u8{ s1, "config.json" }, before) |name, was| try testing.expect(std.mem.eql(u8, was, try readFile(a, tmp.path, name)));
     var d = try std.Io.Dir.openDirAbsolute(io(), tmp.path, .{ .iterate = true });
     defer d.close(io());
@@ -309,7 +310,7 @@ test "repack stamp: an interrupted run resumes: stamped shards are skipped and t
     defer tmp.deinit();
     try makePack(a, tmp.path);
     var report: stamp.Report = .{};
-    try testing.expectError(error.RepackInterrupted, stamp.stampPack(testing.allocator, io(), tmp.path, .{ .id = "2.0", .fail_after_shards = 1 }, &report));
+    try expectError(error.RepackInterrupted, stamp.stampPack(testing.allocator, io(), tmp.path, .{ .id = "2.0", .fail_after_shards = 1 }, &report));
     try testing.expectEqualStrings(config_text, try readFile(a, tmp.path, "config.json"));
     report = try run(tmp.path, .{ .id = "2.0" });
     try testing.expectEqual(@as(usize, 2), report.stamped);
@@ -327,13 +328,13 @@ test "repack stamp: a full disk is refused before a write, and check names the s
     defer tmp.deinit();
     try makePack(a, tmp.path);
     var report: stamp.Report = .{};
-    try testing.expectError(error.RepackNoSpace, stamp.stampPack(testing.allocator, io(), tmp.path, .{ .id = "2.0", .free_bytes = 1000 }, &report));
+    try expectError(error.RepackNoSpace, stamp.stampPack(testing.allocator, io(), tmp.path, .{ .id = "2.0", .free_bytes = 1000 }, &report));
     try testing.expectEqualStrings(config_text, try readFile(a, tmp.path, "config.json"));
-    try testing.expectError(error.RepackStampMissing, stamp.checkPack(testing.allocator, io(), tmp.path, null, &.{}, &report));
+    try expectError(error.RepackStampMissing, stamp.checkPack(testing.allocator, io(), tmp.path, null, &.{}, &report));
     _ = try run(tmp.path, .{ .id = "2.0" });
-    try testing.expectError(error.RepackStampConflict, stamp.checkPack(testing.allocator, io(), tmp.path, "9.9", &.{}, &report));
+    try expectError(error.RepackStampConflict, stamp.checkPack(testing.allocator, io(), tmp.path, "9.9", &.{}, &report));
     try writeFile(tmp.path, s2, try shardBytes(a, "{\"k\":\"4\"}", 2, 8));
-    try testing.expectError(error.RepackStampMissing, stamp.checkPack(testing.allocator, io(), tmp.path, null, &.{}, &report));
+    try expectError(error.RepackStampMissing, stamp.checkPack(testing.allocator, io(), tmp.path, null, &.{}, &report));
     try testing.expect(std.mem.indexOf(u8, report.text(), s2) != null);
 }
 
@@ -346,7 +347,7 @@ test "repack stamp: the config editor replaces an existing member in place and k
         "{\"a\": 1, \"pack_revision\": {\"id\": \"2.0\", \"unstamped\": [\"x.safetensors\"]}, \"z\": {\"pack_revision\": 5}}",
         try stamp.stampedConfig(a, raw, "2.0", &.{"x.safetensors"}),
     );
-    try testing.expectError(error.InvalidConfig, stamp.stampedConfig(a, "[1]", "2.0", &.{}));
+    try expectError(error.InvalidConfig, stamp.stampedConfig(a, "[1]", "2.0", &.{}));
     try testing.expectEqualStrings("{\"a\":1,\"pack_revision\": {\"id\": \"2.0\", \"unstamped\": []}}", try stamp.stampedConfig(a, "{\"a\":1}", "2.0", &.{}));
 }
 
@@ -372,7 +373,7 @@ test "repack stamp: the command line takes the documented options and refuses th
         &.{ "pack", "other" },
         &.{ "pack", "--check", "--unstamped", "a" },
         &.{ "pack", "--pack-revision", "bad id" },
-    }) |args| try testing.expectError(error.RepackBadArgs, stamp.parseArgs(a, args));
+    }) |args| try expectError(error.RepackBadArgs, stamp.parseArgs(a, args));
 }
 
 test "M-09: repack resolvePack refuses short name when HOME is unset instead of /tmp, while accepting absolute paths" {
@@ -380,5 +381,5 @@ test "M-09: repack resolvePack refuses short name when HOME is unset instead of 
     const abs = try repack.resolvePack(a, io(), "/nonexistent/pack", null);
     defer a.free(abs);
     try testing.expectEqualStrings("/nonexistent/pack", abs);
-    try testing.expectError(error.HomeNotSet, repack.resolvePack(a, io(), @import("cli.zig").aliases[0].name, null));
+    try expectError(error.HomeNotSet, repack.resolvePack(a, io(), @import("cli.zig").aliases[0].name, null));
 }

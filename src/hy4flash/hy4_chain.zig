@@ -4,6 +4,7 @@ const std = @import("std");
 const api = @import("../tensor/api.zig");
 const Arr = api.Arr;
 const kcfg = @import("hy4_kcfg.zig");
+const expectError = @import("../test_expect.zig").expectError;
 const exl3_i8 = @import("sushi_exl3").kernels_source_i8;
 
 /// MLX's `Sigmoid` functor (`unary_ops.h`, the engine's `sushi_sigmoid`) on a float, plus the KV8 affine unpacker
@@ -3033,8 +3034,8 @@ test "hy4 chain blockMask: matches host truth byte for byte across null/bool kee
     const scope = api.enter(es);
     defer scope.end();
 
-    try testing.expectError(error.InvalidShape, blockMask(es, 0, 4, null));
-    try testing.expectError(error.InvalidShape, blockMask(es, 4, -1, null));
+    try expectError(error.InvalidShape, blockMask(es, 0, 4, null));
+    try expectError(error.InvalidShape, blockMask(es, 4, -1, null));
 
     const Case = struct { t: c_int, p0: c_int, has_keep: bool };
     for ([_]Case{

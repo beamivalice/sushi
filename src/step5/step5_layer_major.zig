@@ -36,6 +36,7 @@ const step5_bill = @import("step5_bill.zig");
 const step5_model = @import("step5_model.zig");
 const step5_store = @import("step5_store.zig");
 const fwd = @import("step5_forward.zig");
+const expectError = @import("../test_expect.zig").expectError;
 const Arr = api.Arr;
 
 /// Windows a batch holds at most (single FP32 residual stream: 128 x 1024 x 16 KiB = 2 GiB).
@@ -830,7 +831,7 @@ test "step5 layer-major bill: single FP32 stream (16 KiB/tok), 88-layer MoE floo
         stq_shape,
     );
     try testing.expectEqual(@as(u16, 5), stq_ledger.slots_per_layer);
-    try testing.expectError(error.SsdBudgetBelowResident, expert_plan.budgetLedger(
+    try expectError(error.SsdBudgetBelowResident, expert_plan.budgetLedger(
         stq_floor - 1,
         15 << 30,
         0,
@@ -845,12 +846,12 @@ test "step5 layer-major bill: single FP32 stream (16 KiB/tok), 88-layer MoE floo
 
     const window: u64 = 4 << 30;
     try testing.expectEqual(batch_cap, try batchWindows(&c, 200 << 30, floor, 1024, window));
-    try testing.expectError(error.Step5CaptureBudgetTooSmall, batchWindows(&c, floor, floor, 1024, window));
+    try expectError(error.Step5CaptureBudgetTooSmall, batchWindows(&c, floor, floor, 1024, window));
     const half = floor + reserveBytes(&c, 1024, window) + carriedPerWindow(&c, 1024) * (batch_cap / 2);
     try testing.expectEqual(batch_cap / 2, try batchWindows(&c, half, floor, 1024, window));
     try testing.expectEqual(batch_cap / 2 - 1, try batchWindows(&c, half - 1, floor, 1024, window));
     try checkBatch(&c, half, floor, 1024, window, batch_cap / 2);
-    try testing.expectError(error.Step5CaptureBudgetExceeded, checkBatch(&c, half, floor, 1024, window, batch_cap / 2 + 1));
+    try expectError(error.Step5CaptureBudgetExceeded, checkBatch(&c, half, floor, 1024, window, batch_cap / 2 + 1));
 
     // Disk sizing: 1M BF16 mlp-in is ~704 GiB (~half of f32), head-rows adds 4096*4/tok, lean drops sums/mlp-in/routes.
     const bf16_disk = diskBytes(&c, 1 << 20, 1024, 2, 0, false);
@@ -860,7 +861,7 @@ test "step5 layer-major bill: single FP32 stream (16 KiB/tok), 88-layer MoE floo
     try testing.expectEqual(@as(u64, 1000 * (4096 * 4 + 4) + 3 * @as(u64, c.vocab_size) * 4), diskBytes(&c, 1000, 3, 2, 4096 * 4, true));
 
     // Modes, manifest tags, and layout.json fields.
-    try testing.expectError(error.Step5CaptureLeanNeedsHeadRows, (Mode{ .head_rows = false, .lean = true }).check());
+    try expectError(error.Step5CaptureLeanNeedsHeadRows, (Mode{ .head_rows = false, .lean = true }).check());
     try testing.expectEqual(Mode{ .head_rows = true, .lean = true }, try (Mode{ .lean = true }).check());
     try testing.expectEqualStrings("head-rows-lean", (Mode{ .lean = true }).tag().?);
     try testing.expectEqualStrings("head-rows", (Mode{}).tag().?);
@@ -1048,13 +1049,13 @@ test "step5 layer-major calib writer: BF16/F32 mlp-in, trailing dense skip, head
         var off: [16]f32 = @splat(1.0 + 1.0 / 1024.0);
         const bad = try api.newData(&off, &.{ 1, 16 }, .float32);
         defer api.free(bad);
-        try testing.expectError(error.Step5CaptureInputNotBf16, cap.input(1, .ffn_in, bad));
+        try expectError(error.Step5CaptureInputNotBf16, cap.input(1, .ffn_in, bad));
         // Non-float head_in dtype is refused.
         cap.begin(c.num_hidden_layers);
         var bad_i: [16]i32 = @splat(1);
         const bad_h = try api.newData(&bad_i, &.{ 1, 16 }, .int32);
         defer api.free(bad_h);
-        try testing.expectError(error.Step5CaptureHeadRowsDtype, cap.input(c.num_hidden_layers, .head_in, bad_h));
+        try expectError(error.Step5CaptureHeadRowsDtype, cap.input(c.num_hidden_layers, .head_in, bad_h));
     }
 
     // Resume from committed 5 tokens, replay batch 1, finalize.
@@ -1073,7 +1074,7 @@ test "step5 layer-major calib writer: BF16/F32 mlp-in, trailing dense skip, head
 
     // Dense prefix 0 and trailing dense 3 have NO mlp-in or route files.
     for ([_][]const u8{ "mlp-in-00.bf16", "route-00.u16", "mlp-in-03.bf16", "route-03.u16" }) |absent| {
-        try testing.expectError(error.FileNotFound, tmp.dir.access(io, absent, .{}));
+        try expectError(error.FileNotFound, tmp.dir.access(io, absent, .{}));
     }
     // MoE layers 1 and 2 hold exact BF16 rows, u16 routes, f32 route weights.
     const mlp_in = try tmp.dir.readFileAlloc(io, "mlp-in-01.bf16", arena, .limited(1 << 20));
@@ -1318,8 +1319,8 @@ test "step5 layer-major capture parity: exact logits, bf16_split union pin, resu
                     const mlp_raw = try cwd.readFileAlloc(io, mp, arena, .limited(1 << 24));
                     try testing.expectEqual(tokens * c.hidden_size * 2, mlp_raw.len);
                 } else {
-                    try testing.expectError(error.FileNotFound, cwd.access(io, rp, .{}));
-                    try testing.expectError(error.FileNotFound, cwd.access(io, mp, .{}));
+                    try expectError(error.FileNotFound, cwd.access(io, rp, .{}));
+                    try expectError(error.FileNotFound, cwd.access(io, mp, .{}));
                 }
                 const tp = try std.fmt.allocPrint(arena, "{s}/calib/trunk-{d:0>2}.safetensors", .{ out_dir, li });
                 var r_cnt: u64 = 0;
@@ -1370,7 +1371,7 @@ test "step5 layer-major capture parity: exact logits, bf16_split union pin, resu
         for (lengths[0..3]) |n| first_pieces += (n + 3) / 4;
         interrupt_layers_for_test = first_pieces * c.num_hidden_layers + 10;
         defer interrupt_layers_for_test = null;
-        try testing.expectError(error.TestInterrupted, runModel(a, io, m, run, 3, 4, &quiet, .{}, null));
+        try expectError(error.TestInterrupted, runModel(a, io, m, run, 3, 4, &quiet, .{}, null));
         interrupt_layers_for_test = null;
         try runModel(a, io, m, run, 2, 4, &quiet, .{}, null);
         for (0..windows.len) |i| {
@@ -1423,7 +1424,7 @@ test "step5 layer-major capture parity: exact logits, bf16_split union pin, resu
         const got_lean = try cwd.readFileAlloc(io, try std.fmt.allocPrint(arena, "{s}/calib/{s}", .{ lean_dir, head_rows_file }), arena, .limited(1 << 26));
         try testing.expectEqualSlices(u8, sink.bytes.items, got_rows);
         try testing.expectEqualSlices(u8, sink.bytes.items, got_lean);
-        try testing.expectError(error.FileNotFound, cwd.access(io, try std.fmt.allocPrint(arena, "{s}/calib/{s}", .{ no_head_dir, head_rows_file }), .{}));
+        try expectError(error.FileNotFound, cwd.access(io, try std.fmt.allocPrint(arena, "{s}/calib/{s}", .{ no_head_dir, head_rows_file }), .{}));
         try expectNames(arena, io, try std.fmt.allocPrint(arena, "{s}/calib", .{lean_dir}), &.{ head_rows_file, "layout.json", "tokens.bin" });
 
         // layout.json carries `head_rows` by default, sets it null on opt-out, and omits sums/mlp-in/routes when lean.
@@ -1442,9 +1443,9 @@ test "step5 layer-major capture parity: exact logits, bf16_split union pin, resu
         run.out_dir = cross;
         interrupt_layers_for_test = 5;
         defer interrupt_layers_for_test = null;
-        try testing.expectError(error.TestInterrupted, runModel(a, io, m, run, 3, 4, &quiet, .{ .head_rows = true, .lean = true }, null));
-        try testing.expectError(error.CalibResumeMismatch, runModel(a, io, m, run, 3, 4, &quiet, .{ .head_rows = true }, null));
-        try testing.expectError(error.CalibResumeMismatch, runModel(a, io, m, run, 3, 4, &quiet, .{ .head_rows = false }, null));
+        try expectError(error.TestInterrupted, runModel(a, io, m, run, 3, 4, &quiet, .{ .head_rows = true, .lean = true }, null));
+        try expectError(error.CalibResumeMismatch, runModel(a, io, m, run, 3, 4, &quiet, .{ .head_rows = true }, null));
+        try expectError(error.CalibResumeMismatch, runModel(a, io, m, run, 3, 4, &quiet, .{ .head_rows = false }, null));
         interrupt_layers_for_test = null;
         try runModel(a, io, m, run, 2, 4, &quiet, .{ .head_rows = true, .lean = true }, null);
         const resumed_head = try cwd.readFileAlloc(io, try std.fmt.allocPrint(arena, "{s}/calib/{s}", .{ cross, head_rows_file }), arena, .limited(1 << 26));
@@ -1762,7 +1763,7 @@ test "step5 layer-major: packExactBf16FromF32Le SIMD matches scalar across lengt
             defer raw[bad_i * 4 ..][0..4].* = saved;
             const bad_bits = std.mem.readInt(u32, &saved, .little) | (@as(u32, 1) << @intCast(bad_i & 15));
             std.mem.writeInt(u32, raw[bad_i * 4 ..][0..4], bad_bits, .little);
-            try testing.expectError(error.Step5CaptureInputNotBf16, Capture.packExactBf16FromF32Le(raw, got));
+            try expectError(error.Step5CaptureInputNotBf16, Capture.packExactBf16FromF32Le(raw, got));
         }
     }
 }
@@ -1817,18 +1818,18 @@ test "step5 layer-major: restoredPromptRecord recovers exact entropy_mean from c
         .ids_sha256 = "",
         .logits_sha256 = "",
     };
-    try testing.expectError(error.CalibWindowChanged, Run.restoredPromptRecord(a, io, root, rec, &.{}));
+    try expectError(error.CalibWindowChanged, Run.restoredPromptRecord(a, io, root, rec, &.{}));
     rec.chosen = logits.len;
-    try testing.expectError(error.CalibWindowChanged, Run.restoredPromptRecord(a, io, root, rec, &scratch));
+    try expectError(error.CalibWindowChanged, Run.restoredPromptRecord(a, io, root, rec, &scratch));
     rec.chosen = chosen;
     const logits_path = try std.fmt.allocPrint(a, "{s}/{s}/logits.f32", .{ root, written.dir });
     defer a.free(logits_path);
     var nan_logits = logits;
     nan_logits[0] = std.math.nan(f32);
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = logits_path, .data = std.mem.sliceAsBytes(&nan_logits) });
-    try testing.expectError(error.CalibWindowChanged, Run.restoredPromptRecord(a, io, root, rec, &scratch));
+    try expectError(error.CalibWindowChanged, Run.restoredPromptRecord(a, io, root, rec, &scratch));
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = logits_path, .data = std.mem.sliceAsBytes(logits[0 .. logits.len - 1]) });
-    try testing.expectError(error.CalibWindowChanged, Run.restoredPromptRecord(a, io, root, rec, &scratch));
+    try expectError(error.CalibWindowChanged, Run.restoredPromptRecord(a, io, root, rec, &scratch));
     try std.Io.Dir.cwd().deleteFile(io, logits_path);
-    try testing.expectError(error.CalibWindowChanged, Run.restoredPromptRecord(a, io, root, rec, &scratch));
+    try expectError(error.CalibWindowChanged, Run.restoredPromptRecord(a, io, root, rec, &scratch));
 }

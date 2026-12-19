@@ -19,6 +19,7 @@ const mcp_board = @import("board.zig");
 const mcp_namer = @import("namer.zig");
 const worker_log = @import("worker_log.zig");
 const worker_types = @import("worker_types.zig");
+const expectError = @import("../test_expect.zig").expectError;
 
 pub const AccessMode = worker_types.AccessMode;
 pub const WorkerState = worker_types.WorkerState;
@@ -1183,12 +1184,12 @@ test "external_workers: register rejects dup names, ids, bad names, too many" {
     try expectContains(j1, "\"name\":\"ext-alpha\"");
     try expectContains(j1, "\"worker_id\":\"ext-1\"");
 
-    try std.testing.expectError(error.DuplicateWorkerName, reg.register(.{ .name = "ext-alpha" }));
-    try std.testing.expectError(error.DuplicateWorkerId, reg.register(.{ .name = "ext-beta", .worker_id = "ext-1" }));
-    try std.testing.expectError(error.InvalidWorkerId, reg.register(.{ .name = "ext-beta", .worker_id = "nope-1" }));
-    try std.testing.expectError(error.InvalidWorkerName, reg.register(.{ .name = "Bad Name" }));
-    try std.testing.expectError(error.InvalidWorkerName, reg.register(.{ .name = "all" }));
-    try std.testing.expectError(error.InvalidAccessMode, reg.register(.{ .name = "ext-beta", .access_mode = "root" }));
+    try expectError(error.DuplicateWorkerName, reg.register(.{ .name = "ext-alpha" }));
+    try expectError(error.DuplicateWorkerId, reg.register(.{ .name = "ext-beta", .worker_id = "ext-1" }));
+    try expectError(error.InvalidWorkerId, reg.register(.{ .name = "ext-beta", .worker_id = "nope-1" }));
+    try expectError(error.InvalidWorkerName, reg.register(.{ .name = "Bad Name" }));
+    try expectError(error.InvalidWorkerName, reg.register(.{ .name = "all" }));
+    try expectError(error.InvalidAccessMode, reg.register(.{ .name = "ext-beta", .access_mode = "root" }));
 
     const j2 = try reg.register(.{ .name = "ext-beta", .worker_id = "ext-custom1", .state = "idle" });
     defer a.free(j2);
@@ -1288,7 +1289,7 @@ test "external_workers: heartbeat log ring + logJson filtering" {
     try std.testing.expect(std.mem.indexOf(u8, since, "\"seq\":1") == null);
     try expectContains(since, "\"seq\":2");
 
-    try std.testing.expectError(error.WorkerNotFound, reg.logJson(a, "ext-nope", null, 0, 10));
+    try expectError(error.WorkerNotFound, reg.logJson(a, "ext-nope", null, 0, 10));
 }
 
 test "external_workers: pause/resume/abort/steer command drain on heartbeat" {
@@ -1308,8 +1309,8 @@ test "external_workers: pause/resume/abort/steer command drain on heartbeat" {
     defer a.free(s);
     try expectContains(s, "\"command\":\"steer\"");
 
-    try std.testing.expectError(error.EmptyMessage, reg.queueCommand("ext-1", .steer, ""));
-    try std.testing.expectError(error.WorkerNotFound, reg.queueCommand("ext-nope", .pause, null));
+    try expectError(error.EmptyMessage, reg.queueCommand("ext-1", .steer, ""));
+    try expectError(error.WorkerNotFound, reg.queueCommand("ext-nope", .pause, null));
 
     const hb1 = try reg.heartbeat("ext-1", .{ .state = "paused" });
     defer a.free(hb1);
@@ -1325,12 +1326,12 @@ test "external_workers: pause/resume/abort/steer command drain on heartbeat" {
     try expectContains(dup_resume, "\"command\":\"resume\"");
     try expectContains(dup_resume, "\"state\":\"running\"");
     // Resume on a now-running worker is rejected.
-    try std.testing.expectError(error.WorkerNotPaused, reg.queueCommand("ext-1", .resume_cmd, null));
+    try expectError(error.WorkerNotPaused, reg.queueCommand("ext-1", .resume_cmd, null));
 
     const ab = try reg.queueCommand("ext-1", .abort, null);
     defer a.free(ab);
     try expectContains(ab, "\"state\":\"exited\"");
-    try std.testing.expectError(error.WorkerNotRunning, reg.queueCommand("ext-1", .pause, null));
+    try expectError(error.WorkerNotRunning, reg.queueCommand("ext-1", .pause, null));
 
     const rows = try reg.workersJson();
     defer a.free(rows);
@@ -1346,7 +1347,7 @@ test "external_workers: DELETE refuses live rows, frees exited rows, deleteEnded
     const r2 = try reg.register(.{ .name = "ext-eta" });
     defer a.free(r2);
 
-    try std.testing.expectError(error.WorkerStillActive, reg.deleteWorker("ext-1"));
+    try expectError(error.WorkerStillActive, reg.deleteWorker("ext-1"));
 
     const u = try reg.unregister("ext-1");
     defer a.free(u);
@@ -1356,7 +1357,7 @@ test "external_workers: DELETE refuses live rows, frees exited rows, deleteEnded
     defer a.free(d);
     try expectContains(d, "\"deleted\":1");
     try expectContains(d, "\"remaining\":1");
-    try std.testing.expectError(error.WorkerNotFound, reg.deleteWorker("ext-1"));
+    try expectError(error.WorkerNotFound, reg.deleteWorker("ext-1"));
 
     const d2 = try reg.unregister("ext-eta");
     defer a.free(d2);
@@ -1431,7 +1432,7 @@ test "hunt repro: external_workers TTL revival must not duplicate a live worker 
     try expectContains(r2, "\"worker_id\":\"ext-2\"");
 
     // Late revival heartbeat from expired ext-1 must be rejected without mutating ext-1.
-    try std.testing.expectError(error.DuplicateWorkerName, reg.heartbeat("ext-1", .{ .turns = 2 }));
+    try expectError(error.DuplicateWorkerName, reg.heartbeat("ext-1", .{ .turns = 2 }));
     {
         reg.mu.lockUncancelable(reg.io);
         defer reg.mu.unlock(reg.io);
@@ -1518,7 +1519,7 @@ test "hunt repro: external_workers error-state worker must TTL-expire or be dele
     try expectContains(before, "\"state\":\"error\"");
     try expectContains(before, "\"last_error\":\"fatal crash\"");
     try expectContains(before, "\"stall_sec\":0");
-    try std.testing.expectError(error.DuplicateWorkerName, reg.register(.{ .name = "err-worker" }));
+    try expectError(error.DuplicateWorkerName, reg.register(.{ .name = "err-worker" }));
 
     // After TTL expiry: transitions to exited, preserves last_error, emits exit_code, and frees the name.
     {
@@ -1593,5 +1594,5 @@ test "external_workers: capacity eviction prefers exited over error and still ev
     try std.testing.expectEqual(@as(usize, MAX_EXTERNAL_WORKERS), reg.count());
 
     // With all slots running, capacity rejects with TooManyWorkers.
-    try std.testing.expectError(error.TooManyWorkers, reg.register(.{ .name = "over-3", .ttl_ms = 0 }));
+    try expectError(error.TooManyWorkers, reg.register(.{ .name = "over-3", .ttl_ms = 0 }));
 }

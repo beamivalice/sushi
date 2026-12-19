@@ -8,6 +8,7 @@
 const std = @import("std");
 const calib = @import("calib.zig");
 const source = @import("source.zig");
+const expectError = @import("test_expect.zig").expectError;
 
 /// The share of the mean Fisher added to every channel, so a channel the calibration never moved keeps a scale.
 pub const damp: f64 = 0.01;
@@ -419,9 +420,9 @@ test "fisher: a float32 .npy of the expected shape reads, any other shape or typ
     const got = try npyF32(t.allocator, &bytes, &.{ 2, 3 });
     defer t.allocator.free(got);
     try t.expectEqualSlices(f32, &.{ 0, 1, 2, 3, 4, 5 }, got);
-    try t.expectError(error.FisherShapeMismatch, npyF32(t.allocator, &bytes, &.{ 3, 2 }));
-    try t.expectError(error.FisherShapeMismatch, npyF32(t.allocator, &bytes, &.{6}));
-    try t.expectError(error.FisherFileInvalid, npyF32(t.allocator, bytes[0..140], &.{ 2, 3 }));
+    try expectError(error.FisherShapeMismatch, npyF32(t.allocator, &bytes, &.{ 3, 2 }));
+    try expectError(error.FisherShapeMismatch, npyF32(t.allocator, &bytes, &.{6}));
+    try expectError(error.FisherFileInvalid, npyF32(t.allocator, bytes[0..140], &.{ 2, 3 }));
 }
 
 test "fisher: a layer's file that is not there is missing, and one that is not a zip is invalid" {
@@ -431,9 +432,9 @@ test "fisher: a layer's file that is not there is missing, and one that is not a
     defer work.cleanup();
     var buf: [std.fs.max_path_bytes]u8 = undefined;
     const dir = buf[0..try work.dir.realPath(io, &buf)];
-    try t.expectError(error.FisherFileMissing, loadLayer(t.allocator, io, dir, 3, 2, 4, 4));
+    try expectError(error.FisherFileMissing, loadLayer(t.allocator, io, dir, 3, 2, 4, 4));
     try work.dir.writeFile(io, .{ .sub_path = "fisher-03.npz", .data = "not a zip" });
-    try t.expectError(error.FisherFileInvalid, loadLayer(t.allocator, io, dir, 3, 2, 4, 4));
+    try expectError(error.FisherFileInvalid, loadLayer(t.allocator, io, dir, 3, 2, 4, 4));
 }
 
 test "fisher: the eight-lane scale accumulation equals the per-column loop bit for bit" {
@@ -646,7 +647,7 @@ test "fisher: npyF32 refuses negative, NaN and Inf values without leaking" {
         bytes[127] = '\n';
         const vals = [_]f32{ 1.0, 2.0, bad, 3.0 };
         for (vals, 0..) |v, i| std.mem.writeInt(u32, bytes[128 + i * 4 ..][0..4], @bitCast(v), .little);
-        try t.expectError(error.FisherFileInvalid, npyF32(t.allocator, &bytes, &.{ 2, 2 }));
+        try expectError(error.FisherFileInvalid, npyF32(t.allocator, &bytes, &.{ 2, 2 }));
     }
 }
 

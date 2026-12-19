@@ -5,6 +5,7 @@ const io_util = @import("io_util.zig");
 const log = @import("log.zig");
 const prefix_vfs = @import("prefix_vfs.zig");
 const setting_source = @import("setting_source.zig");
+const expectError = @import("test_expect.zig").expectError;
 
 /// One piece of a writer-armed commit: the bytes it stages before its manifest commits. The
 /// commit runs pieces until the entry is whole, so a crash keeps every finished piece.
@@ -983,8 +984,8 @@ test "prefix cache root: explicit absolute directory and default home path" {
     const fallback = try cacheBaseDir(a, "/tmp/sushi-test-user", "");
     defer a.free(fallback);
     try std.testing.expectEqualStrings("/tmp/sushi-test-user/.sushi/kv-cache", fallback);
-    try std.testing.expectError(error.InvalidCacheDirectory, cacheBaseDir(a, null, "relative"));
-    try std.testing.expectError(error.NoHome, cacheBaseDir(a, null, null));
+    try expectError(error.InvalidCacheDirectory, cacheBaseDir(a, null, "relative"));
+    try expectError(error.NoHome, cacheBaseDir(a, null, null));
 }
 
 test "namespaceIsLive: a lock on a private root inside the namespace makes the namespace live" {
@@ -1059,8 +1060,8 @@ test "modelFingerprint: stable per path, rolls with config.json changes" {
     defer testing.allocator.free(fp3);
     try testing.expect(!std.mem.eql(u8, fp1, fp3));
 
-    try testing.expectError(error.BadModelDir, modelFingerprint(testing.allocator, io, ""));
-    try testing.expectError(error.BadModelDir, modelFingerprint(testing.allocator, io, "rel/path"));
+    try expectError(error.BadModelDir, modelFingerprint(testing.allocator, io, ""));
+    try expectError(error.BadModelDir, modelFingerprint(testing.allocator, io, "rel/path"));
 }
 
 test "modelFingerprint: rolls with --config-overrides" {
@@ -1307,10 +1308,10 @@ test "H-05: sweepBase never locks or deletes foreign e1/p1 directories without s
         try testing.expect(tmp.dir.statFile(io, fpath, .{}) catch null != null);
         const lpath = try std.fmt.allocPrint(testing.allocator, "{s}/.lock", .{d});
         defer testing.allocator.free(lpath);
-        try testing.expectError(error.FileNotFound, tmp.dir.statFile(io, lpath, .{}));
+        try expectError(error.FileNotFound, tmp.dir.statFile(io, lpath, .{}));
     }
-    try testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "foreign_app/.lock", .{}));
-    try testing.expectError(error.FileNotFound, tmp.dir.statFile(io, ".sushi-kv-cache-root", .{}));
+    try expectError(error.FileNotFound, tmp.dir.statFile(io, "foreign_app/.lock", .{}));
+    try expectError(error.FileNotFound, tmp.dir.statFile(io, ".sushi-kv-cache-root", .{}));
 }
 
 test "H-05: legacy genuine sushi cache root upgrades with sentinel while mixed foreign root is refused" {
@@ -1329,7 +1330,7 @@ test "H-05: legacy genuine sushi cache root upgrades with sentinel while mixed f
 
         sweepBase(testing.allocator, io, base, other, 0);
         try testing.expect(tmp.dir.statFile(io, CACHE_ROOT_SENTINEL, .{}) catch null != null);
-        try testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "0123456789abcdef/e1/meta.json", .{}));
+        try expectError(error.FileNotFound, tmp.dir.statFile(io, "0123456789abcdef/e1/meta.json", .{}));
     }
     // Arm 2: directory containing a sushi namespace PLUS a foreign directory refuses to stamp or sweep.
     {
@@ -1345,7 +1346,7 @@ test "H-05: legacy genuine sushi cache root upgrades with sentinel while mixed f
         defer testing.allocator.free(other);
 
         sweepBase(testing.allocator, io, base, other, 0);
-        try testing.expectError(error.FileNotFound, tmp.dir.statFile(io, CACHE_ROOT_SENTINEL, .{}));
+        try expectError(error.FileNotFound, tmp.dir.statFile(io, CACHE_ROOT_SENTINEL, .{}));
         try testing.expect(tmp.dir.statFile(io, "0123456789abcdef/e1/meta.json", .{}) catch null != null);
         try testing.expect(tmp.dir.statFile(io, "documents/e1/keep.txt", .{}) catch null != null);
     }

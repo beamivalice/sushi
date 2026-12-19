@@ -1,5 +1,6 @@
 //! On-the-fly load-time TP slicing (byte-exact with `stq-tp-split.py` and `r21e-clean`).
 const std = @import("std");
+const expectError = @import("../test_expect.zig").expectError;
 
 pub const Family = enum { attn, moe, head };
 
@@ -403,7 +404,7 @@ test "slice_plan: grain ranges, rules, and vocab shards match stq-tp-split.py fo
     try t.expectEqual(@as(?Rule, null), try ruleFor("model.layers.5.mlp.switch_mlp.gate_proj.g2.suh"));
     try t.expectEqual(@as(?Rule, null), try ruleFor("model.layers.5.mlp.switch_mlp.down_proj.g2.svh"));
     try t.expectEqual(@as(?Rule, null), try ruleFor("layers.0.attn.wq_a.trellis"));
-    try t.expectError(error.SushiTpUnknownExpertTensor, ruleFor("model.layers.0.mlp.switch_mlp.mystery.g0.weight"));
+    try expectError(error.SushiTpUnknownExpertTensor, ruleFor("model.layers.0.mlp.switch_mlp.mystery.g0.weight"));
 
     try t.expectEqual(GrainRange{ .lo = 0, .hi = 505 }, try (try SlicePlan.initWithVocab(0, 2, 8, 1152, 129280)).headRange());
     try t.expectEqual(GrainRange{ .lo = 505, .hi = 1010 }, try (try SlicePlan.initWithVocab(1, 2, 8, 1152, 129280)).headRange());
@@ -422,18 +423,18 @@ test "slice_plan: grain ranges, rules, and vocab shards match stq-tp-split.py fo
 
 test "slice_plan: countDevicesJson and resolveRankSize fail loudly on malformed or mismatched ibv-devices" {
     const t = std.testing;
-    try t.expectError(error.SushiTpInvalidDevices, countDevicesJson(t.allocator, ""));
-    try t.expectError(error.SushiTpInvalidDevices, countDevicesJson(t.allocator, "   "));
-    try t.expectError(error.SushiTpInvalidDevices, countDevicesJson(t.allocator, "[not valid json"));
-    try t.expectError(error.SushiTpDevicesFileError, countDevicesJson(t.allocator, "/nonexistent/sushi-missing-ibv-devices.json"));
-    try t.expectError(error.SushiTpGeometry, countDevicesJson(t.allocator, "[]"));
-    try t.expectError(error.SushiTpGeometry, countDevicesJson(t.allocator, "[[null]]"));
-    try t.expectError(error.SushiTpGeometry, countDevicesJson(t.allocator, "[1, 2]"));
-    try t.expectError(error.SushiTpGeometry, countDevicesJson(t.allocator, "[[null, \"rdma_en4\"]]"));
-    try t.expectError(error.SushiTpGeometry, countDevicesJson(t.allocator, "[[\"rdma_en4\", \"rdma_en4\"], [\"rdma_en4\", null]]"));
-    try t.expectError(error.SushiTpGeometry, countDevicesJson(t.allocator, "[[null, null], [null, null]]"));
-    try t.expectError(error.SushiTpGeometry, countDevicesJson(t.allocator, "[[null, \"\"], [\"\", null]]"));
-    try t.expectError(error.SushiTpGeometry, countDevicesJson(t.allocator, "[[null, [\"a\",\"b\",\"c\",\"d\",\"e\"]], [[\"a\",\"b\",\"c\",\"d\",\"e\"], null]]"));
+    try expectError(error.SushiTpInvalidDevices, countDevicesJson(t.allocator, ""));
+    try expectError(error.SushiTpInvalidDevices, countDevicesJson(t.allocator, "   "));
+    try expectError(error.SushiTpInvalidDevices, countDevicesJson(t.allocator, "[not valid json"));
+    try expectError(error.SushiTpDevicesFileError, countDevicesJson(t.allocator, "/nonexistent/sushi-missing-ibv-devices.json"));
+    try expectError(error.SushiTpGeometry, countDevicesJson(t.allocator, "[]"));
+    try expectError(error.SushiTpGeometry, countDevicesJson(t.allocator, "[[null]]"));
+    try expectError(error.SushiTpGeometry, countDevicesJson(t.allocator, "[1, 2]"));
+    try expectError(error.SushiTpGeometry, countDevicesJson(t.allocator, "[[null, \"rdma_en4\"]]"));
+    try expectError(error.SushiTpGeometry, countDevicesJson(t.allocator, "[[\"rdma_en4\", \"rdma_en4\"], [\"rdma_en4\", null]]"));
+    try expectError(error.SushiTpGeometry, countDevicesJson(t.allocator, "[[null, null], [null, null]]"));
+    try expectError(error.SushiTpGeometry, countDevicesJson(t.allocator, "[[null, \"\"], [\"\", null]]"));
+    try expectError(error.SushiTpGeometry, countDevicesJson(t.allocator, "[[null, [\"a\",\"b\",\"c\",\"d\",\"e\"]], [[\"a\",\"b\",\"c\",\"d\",\"e\"], null]]"));
 
     const valid_mesh2 = "[[null, \"rdma_en4\"], [\"rdma_en4\", null]]";
     const valid_ring4 =
@@ -451,7 +452,7 @@ test "slice_plan: countDevicesJson and resolveRankSize fail loudly on malformed 
     try t.expectEqual(@as(u32, 2), try countDevicesJson(t.allocator, valid_mesh2));
     try t.expectEqual(@as(u32, 4), try countDevicesJson(t.allocator, valid_ring4));
     try t.expectEqual(@as(u32, 4), try countDevicesJsonWithTopology(t.allocator, asym_mesh4, false));
-    try t.expectError(error.SushiTpGeometry, countDevicesJsonWithTopology(t.allocator, asym_mesh4, true));
+    try expectError(error.SushiTpGeometry, countDevicesJsonWithTopology(t.allocator, asym_mesh4, true));
 
     // Malformed file on disk must also fail loudly through resolveRankSize.
     const io = std.testing.io;
@@ -466,12 +467,12 @@ test "slice_plan: countDevicesJson and resolveRankSize fail loudly on malformed 
     const good_path = try std.fmt.allocPrint(t.allocator, "{s}/good.json", .{dir_buf[0..dir_len]});
     defer t.allocator.free(good_path);
 
-    try t.expectError(error.SushiTpGeometry, resolveRankSize(0, null, bad_path));
-    try t.expectError(error.SushiTpDevicesFileError, resolveRankSize(0, null, "/nonexistent/sushi-missing-ibv-devices.json"));
-    try t.expectError(error.SushiTpGeometry, resolveRankSize(0, 4, good_path));
-    try t.expectError(error.SushiTpGeometry, resolveRankSize(2, 2, good_path));
-    try t.expectError(error.SushiTpGeometry, resolveRankSize(0, 0, null));
-    try t.expectError(error.SushiTpGeometry, resolveRankSize(0, 1, good_path));
+    try expectError(error.SushiTpGeometry, resolveRankSize(0, null, bad_path));
+    try expectError(error.SushiTpDevicesFileError, resolveRankSize(0, null, "/nonexistent/sushi-missing-ibv-devices.json"));
+    try expectError(error.SushiTpGeometry, resolveRankSize(0, 4, good_path));
+    try expectError(error.SushiTpGeometry, resolveRankSize(2, 2, good_path));
+    try expectError(error.SushiTpGeometry, resolveRankSize(0, 0, null));
+    try expectError(error.SushiTpGeometry, resolveRankSize(0, 1, good_path));
 
     try t.expectEqual(RankSize{ .rank = 1, .size = 2 }, try resolveRankSize(1, null, good_path));
     try t.expectEqual(RankSize{ .rank = 1, .size = 2 }, try resolveRankSize(1, 2, good_path));
@@ -479,11 +480,10 @@ test "slice_plan: countDevicesJson and resolveRankSize fail loudly on malformed 
 }
 
 test "slice_plan: R3W-13 validateGrain rejects zero/overflow and resolveRankSize enforces rank < size for size==1" {
-    const t = std.testing;
-    try t.expectError(error.SushiTpGeometry, validateGrain("head.svh", &.{0}, 0, 2));
+    try expectError(error.SushiTpGeometry, validateGrain("head.svh", &.{0}, 0, 2));
     const huge: u64 = @as(u64, 1) << 60;
-    try t.expectError(error.SushiTpGeometry, validateGrain("model.layers.0.mlp.switch_mlp.gate_proj.g0.trellis_pm", &.{ 1, huge, 8, 2, 32 }, 1, 1));
-    try t.expectError(error.SushiTpGeometry, validateGrain("head.trellis", &.{ 1, huge, 32 }, 1, 1));
-    try t.expectError(error.SushiTpGeometry, resolveRankSize(1, 1, null));
-    try t.expectError(error.SushiTpGeometry, resolveRankSize(2, null, null));
+    try expectError(error.SushiTpGeometry, validateGrain("model.layers.0.mlp.switch_mlp.gate_proj.g0.trellis_pm", &.{ 1, huge, 8, 2, 32 }, 1, 1));
+    try expectError(error.SushiTpGeometry, validateGrain("head.trellis", &.{ 1, huge, 32 }, 1, 1));
+    try expectError(error.SushiTpGeometry, resolveRankSize(1, 1, null));
+    try expectError(error.SushiTpGeometry, resolveRankSize(2, null, null));
 }

@@ -4,6 +4,7 @@ const mlx = @import("../mlx.zig");
 const ModelConfig = @import("../model.zig").ModelConfig;
 
 const sushi_exl3 = @import("sushi_exl3");
+const expectError = @import("../test_expect.zig").expectError;
 
 fn isExl3Codebook(cb: sushi_exl3.format.Codebook) bool {
     return cb == .mcg or cb == .mul1;
@@ -197,7 +198,7 @@ test "qwen4 sample plan: kept refuses when all token slots are held instead of e
     try t.expect(try qwen4_sample.begin(&xfm, .{ .entry = .step, .rows = 1 }));
     var extra: u32 = 999;
     const lazy_extra = try mlx.newData(&extra, &[_]c_int{1}, .uint32);
-    try t.expectError(error.Qwen4SampleTokensHeld, qwen4_sample.token(&xfm, lazy_extra));
+    try expectError(error.Qwen4SampleTokensHeld, qwen4_sample.token(&xfm, lazy_extra));
 }
 
 test "qwen4 plan: keepInFixedSlice refuses null slots under sealed pool and makePassFixed scales with max_concurrent" {
@@ -252,7 +253,7 @@ test "qwen4 plan: keepInFixedSlice refuses null slots under sealed pool and make
     defer core.gatePool(prev_gate);
 
     var turn: usize = 0;
-    try t.expectError(error.Qwen4FixedBlocksHeld, qwen4_plan.keepInFixedSlice(&bank, &turn, &src, 1, s));
+    try expectError(error.Qwen4FixedBlocksHeld, qwen4_plan.keepInFixedSlice(&bank, &turn, &src, 1, s));
     try t.expect(bank[1] == null);
 
     // 2. makePassFixed must size hidden_fixed, hidden_all_fixed, glue_bf16, and mtp_*_fixed for max_concurrent > 8.
@@ -366,7 +367,7 @@ test "qwen4 plan: keepInFixedSlice refuses null slots under sealed pool and make
         var extra = mlx.mlx_array_new();
         try mlx.check(mlx.mlx_array_set(&extra, big_bf16));
         defer _ = mlx.mlx_array_free(extra);
-        try t.expectError(error.Qwen4FixedBlocksHeld, qwen4_plan.keepGlue(&xfm, &extra));
+        try expectError(error.Qwen4FixedBlocksHeld, qwen4_plan.keepGlue(&xfm, &extra));
         try t.expect(p_stream.verify_logits_fixed[10] == null);
     }
     // Non-MTP small-vocab `keepGlue` must fall through null `glue_bf16_small` to `decode_logits_fixed`.
@@ -976,7 +977,7 @@ test "issue #483: qwen4_cooler ownBuiltWeights moves loop adapter weights into m
     // Incompatible spec (--loopcd-omega != 0 with --loop-depth 1) must fail with LoopRefused BEFORE opening/hashing weights.
     var cfg_bad_spec = xfm.config;
     cfg_bad_spec.loop = .{ .spec = .{ .enabled = true, .dir = "/nonexistent/never/hashed", .depth = 1, .cd_omega = 0.25 } };
-    try t.expectError(error.LoopRefused, qwen4_loop_rt.loadForConfig(io, a, &cfg_bad_spec, model_dir, s));
+    try expectError(error.LoopRefused, qwen4_loop_rt.loadForConfig(io, a, &cfg_bad_spec, model_dir, s));
 
     // Adapter whose core/coda exceeds model layers must fail with LoopRefused BEFORE hashing weights (even without weights file).
     var bad_dir_tmp = t.tmpDir(.{});
@@ -989,7 +990,7 @@ test "issue #483: qwen4_cooler ownBuiltWeights moves loop adapter weights into m
     const oob_dir = oob_buf[0..try bad_dir_tmp.dir.realPath(io, &oob_buf)];
     var cfg_oob = xfm.config;
     cfg_oob.loop = .{ .spec = .{ .enabled = true, .dir = oob_dir, .depth = 2 } };
-    try t.expectError(error.LoopRefused, qwen4_loop_rt.loadForConfig(io, a, &cfg_oob, model_dir, s));
+    try expectError(error.LoopRefused, qwen4_loop_rt.loadForConfig(io, a, &cfg_oob, model_dir, s));
 }
 
 test "qwen4 plan_exec (issue #661): concurrent solo MTP rows spill across all pre-allocated mtp_*_fixed rows on a sealed pool and still refuse when every row is held" {
@@ -1155,7 +1156,7 @@ test "qwen4 plan_exec (issue #661): concurrent solo MTP rows spill across all pr
         var extra = mlx.mlx_array_new();
         try mlx.check(mlx.mlx_array_set(&extra, stream_src));
         defer _ = mlx.mlx_array_free(extra);
-        try t.expectError(error.Qwen4FixedBlocksHeld, qwen4_plan.keepMtpStream(p, 0, &extra, s));
+        try expectError(error.Qwen4FixedBlocksHeld, qwen4_plan.keepMtpStream(p, 0, &extra, s));
         try t.expect(p.mtp_stream_fixed[8][0] == null);
     }
     try t.expectEqual(asks0, core.stats().closed_asks);
@@ -1212,7 +1213,7 @@ test "qwen4 plan_exec: held final_span_logits_fixed refuses inside active wide a
                 var lgs = mlx.mlx_array_new();
                 defer _ = mlx.mlx_array_free(lgs);
                 try mlx.check(mlx.mlx_zeros(&lgs, &[_]c_int{ 1, 24, 64 }, 3, .bfloat16, s));
-                try t.expectError(error.Qwen4FixedBlocksHeld, qwen4_plan.keepInFixedOne(&p.final_span_logits_fixed, &lgs, 1, s));
+                try expectError(error.Qwen4FixedBlocksHeld, qwen4_plan.keepInFixedOne(&p.final_span_logits_fixed, &lgs, 1, s));
                 _ = core.takeRefusal();
             }
             try core.endWide();

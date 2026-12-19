@@ -9,6 +9,7 @@ const imatrix_capture = @import("../imatrix.zig");
 const exl3 = @import("sushi_exl3");
 const fp8_block = @import("../fp8_block.zig");
 const glm5_model = @import("glm5_model.zig");
+const expectError = @import("../test_expect.zig").expectError;
 const Ops = glm5_model.Ops;
 const Arr = mlx.mlx_array;
 
@@ -48,8 +49,8 @@ test "GLM stream CPU budget refuses underfunding and includes every resident sla
     try t.expectEqual(@as(u64, 4 * 3072), b.cache);
     try t.expect(b.fixed >= 100 + 200 + expert_plan.BOUNCE_BYTES + 4 * 3072);
     try t.expect(b.fixed + b.cache <= b.total);
-    try t.expectError(error.SsdBudgetBelowResident, plan(100, 100, 200, g, 3072));
-    try t.expectError(error.InvalidGlmStreamBudget, plan(std.math.maxInt(u64), std.math.maxInt(u64), 1, g, 3072));
+    try expectError(error.SsdBudgetBelowResident, plan(100, 100, 200, g, 3072));
+    try expectError(error.InvalidGlmStreamBudget, plan(std.math.maxInt(u64), std.math.maxInt(u64), 1, g, 3072));
 }
 
 test "GLM stream CPU trunk bound admits one slot before trunk materialization" {
@@ -61,7 +62,7 @@ test "GLM stream CPU trunk bound admits one slot before trunk materialization" {
     const b = try plan(total, max_trunk, reserve, g, 3072);
     try std.testing.expectEqual(@as(u64, 3072), b.cache);
     try std.testing.expectEqual(total, b.fixed + b.cache);
-    try std.testing.expectError(error.SsdBudgetBelowResident, plan(total, max_trunk + 1, reserve, g, 3072));
+    try expectError(error.SsdBudgetBelowResident, plan(total, max_trunk + 1, reserve, g, 3072));
 }
 
 /// Conservative one-request live tensor bound. Streamed forwards synchronize each
@@ -181,13 +182,13 @@ test "GLM layer-major CPU budget bills every batch window's HC residual and refu
     try t.expectEqual(@as(u64, 42) * expert, many.cache);
     try t.expect(many.fixed >= trunk + reserve + many.carried + 288 * expert + expert_plan.BOUNCE_BYTES);
     try t.expect(many.fixed + many.cache <= many.total);
-    try t.expectError(error.GlmLayerMajorBudgetExceeded, layerMajorBudget(&cfg, 40 * GiB, trunk, reserve, 501, 501, 1));
-    try t.expectError(error.GlmLayerMajorBudgetExceeded, layerMajorBudget(&cfg, 100 * GiB, trunk, reserve, 501, 501, 10_000));
+    try expectError(error.GlmLayerMajorBudgetExceeded, layerMajorBudget(&cfg, 40 * GiB, trunk, reserve, 501, 501, 1));
+    try expectError(error.GlmLayerMajorBudgetExceeded, layerMajorBudget(&cfg, 100 * GiB, trunk, reserve, 501, 501, 10_000));
     try t.expectEqual(@as(u32, 32), try layerMajorWindows(&cfg, 100 * GiB, trunk, reserve, 501, 501, 32));
     const fit = try layerMajorWindows(&cfg, 100 * GiB, trunk, reserve, 501, 501, 1 << 30);
     _ = try layerMajorBudget(&cfg, 100 * GiB, trunk, reserve, 501, 501, fit);
-    try t.expectError(error.GlmLayerMajorBudgetExceeded, layerMajorBudget(&cfg, 100 * GiB, trunk, reserve, 501, 501, fit + 1));
-    try t.expectError(error.GlmLayerMajorBudgetExceeded, layerMajorWindows(&cfg, 40 * GiB, trunk, reserve, 501, 501, 32));
+    try expectError(error.GlmLayerMajorBudgetExceeded, layerMajorBudget(&cfg, 100 * GiB, trunk, reserve, 501, 501, fit + 1));
+    try expectError(error.GlmLayerMajorBudgetExceeded, layerMajorWindows(&cfg, 40 * GiB, trunk, reserve, 501, 501, 32));
 }
 
 /// A lossless teacher capture's BF16 expert budget: one request of `max_tokens`, chunks of at most 512.
@@ -518,15 +519,15 @@ test "GLM stream GPU BF16 routed output matches resident through eviction union 
             old = try ops.result(actual);
             @memcpy(&first, bits[0..96]);
         } else try t.expectEqualSlices(u16, &first, mlx.mlx_array_data_bfloat16(old).?[0..96]);
-        try t.expectError(error.ExpertLayerAbsent, store.apply(0, &ops, x, ids, scores, &cfg));
+        try expectError(error.ExpertLayerAbsent, store.apply(0, &ops, x, ids, scores, &cfg));
         const bad = try ops.own(mlx.mlx_array_new_data(&[_]u32{ 4, 0, 0, 0, 0, 0 }, &.{ 1, 3, 2 }, 3, .uint32));
         const filled = store.engine.fill_bytes_total;
-        try t.expectError(error.ExpertOutOfRange, store.apply(3, &ops, x, bad, scores, &cfg));
+        try expectError(error.ExpertOutOfRange, store.apply(3, &ops, x, bad, scores, &cfg));
         try t.expectEqual(filled, store.engine.fill_bytes_total);
     }
     try t.expect(store.engine.fill_bytes_total > 4 * 3072);
-    try t.expectError(error.GlmStreamRequestBudgetExceeded, store.admit(15, 2));
-    try t.expectError(error.GlmStreamRequestBudgetExceeded, store.admit(0, 4));
+    try expectError(error.GlmStreamRequestBudgetExceeded, store.admit(15, 2));
+    try expectError(error.GlmStreamRequestBudgetExceeded, store.admit(0, 4));
     try store.admit(13, 3);
 }
 
@@ -817,9 +818,9 @@ test "GLM stream CPU only one request holds the admitted cache reserve" {
     var b: u8 = 0;
     try store.claim(&a);
     try store.claim(&a);
-    try std.testing.expectError(error.GlmStreamRequestBusy, store.claim(&b));
+    try expectError(error.GlmStreamRequestBusy, store.claim(&b));
     store.release(&b);
-    try std.testing.expectError(error.GlmStreamRequestBusy, store.claim(&b));
+    try expectError(error.GlmStreamRequestBusy, store.claim(&b));
     store.release(&a);
     try store.claim(&b);
     store.release(&b);
@@ -833,7 +834,7 @@ test "GLM stream CPU refuses unsupported BF16 gather before reading arrays" {
     var ops = Ops{ .s = cpu };
     defer ops.deinit();
     const nil = Arr{ .ctx = null };
-    try std.testing.expectError(error.GlmStreamRequiresGpu, store.apply(0, &ops, nil, nil, nil, &.{ .swiglu_limit = 10 }));
-    try std.testing.expectError(error.GlmStreamRequiresGpu, bf16Routed(&ops, nil, nil, nil, nil, nil, nil, 10));
+    try expectError(error.GlmStreamRequiresGpu, store.apply(0, &ops, nil, nil, nil, &.{ .swiglu_limit = 10 }));
+    try expectError(error.GlmStreamRequiresGpu, bf16Routed(&ops, nil, nil, nil, nil, nil, nil, 10));
     try std.testing.expectEqual(@as(usize, 0), ops.count);
 }

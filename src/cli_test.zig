@@ -11,6 +11,7 @@ const hf_pull = @import("hf_pull.zig");
 const pack_state = @import("pack_state.zig");
 const model_settings = @import("model_settings.zig");
 const cli = @import("cli.zig");
+const expectError = @import("test_expect.zig").expectError;
 const hooks = cli.test_hooks;
 
 // Public API symbols from cli.zig
@@ -201,12 +202,12 @@ test "pull: only the beamster org, an alias or beamster/<repo>, before anything 
     try testing.expectEqualStrings("beamster/Qwen3.8-Flash-Next-Sushi-4bpw", (try checkPullable("beamster/Qwen3.8-Flash-Next-Sushi-4bpw")).repo);
     try testing.expectEqualStrings("beamster/Some-Pack", (try checkPullable("hf.co/beamster/Some-Pack:latest")).repo);
     try testing.expectEqualStrings("Beamster/Some-Pack", (try checkPullable("Beamster/Some-Pack")).repo);
-    try testing.expectError(error.UnknownModel, checkPullable("mimo-v2.6-flash"));
-    try testing.expectError(error.NotBeamster, checkPullable("someone/else"));
-    try testing.expectError(error.NotBeamster, checkPullable("https://huggingface.co/Qwen/Qwen3.8-Flash-Next"));
-    try testing.expectError(error.NotBeamster, checkPullable("beamster-fake/pack"));
-    try testing.expectError(error.NotBeamster, checkPullable("beamster/a/b"));
-    try testing.expectError(error.UnknownModel, checkPullable("unlisted-pack"));
+    try expectError(error.UnknownModel, checkPullable("mimo-v2.6-flash"));
+    try expectError(error.NotBeamster, checkPullable("someone/else"));
+    try expectError(error.NotBeamster, checkPullable("https://huggingface.co/Qwen/Qwen3.8-Flash-Next"));
+    try expectError(error.NotBeamster, checkPullable("beamster-fake/pack"));
+    try expectError(error.NotBeamster, checkPullable("beamster/a/b"));
+    try expectError(error.UnknownModel, checkPullable("unlisted-pack"));
     for ([_][]const u8{
         "beamster/",
         "beamster",
@@ -225,7 +226,7 @@ test "pull: only the beamster org, an alias or beamster/<repo>, before anything 
     }) |bad| {
         try testing.expect(!isBeamsterRepo(bad));
         if (std.mem.indexOfScalar(u8, bad, '/') != null) {
-            try testing.expectError(error.NotBeamster, checkPullable(bad));
+            try expectError(error.NotBeamster, checkPullable(bad));
         }
     }
 }
@@ -246,26 +247,26 @@ test "pull and list reject stray arguments and validate --connections" {
     const single = try parsePullArgs(&.{ "m", "--connections", "1" });
     try testing.expectEqual(@as(?u8, 1), single.connections);
 
-    try testing.expectError(error.MissingModel, parsePullArgs(&.{}));
-    try testing.expectError(error.MissingModel, parsePullArgs(&.{ "--connections", "2" }));
-    try testing.expectError(error.MissingConnectionsValue, parsePullArgs(&.{ "m", "--connections" }));
-    try testing.expectError(error.MissingConnectionsValue, parsePullArgs(&.{ "--connections", "--other", "m" }));
-    try testing.expectError(error.InvalidConnections, parsePullArgs(&.{ "m", "--connections", "0" }));
-    try testing.expectError(error.InvalidConnections, parsePullArgs(&.{ "m", "--connections", "17" }));
-    try testing.expectError(error.InvalidConnections, parsePullArgs(&.{ "m", "--connections", "-1" }));
-    try testing.expectError(error.InvalidConnections, parsePullArgs(&.{ "m", "--connections", "abc" }));
-    try testing.expectError(error.UnexpectedArgument, parsePullArgs(&.{ "m", "--connections=4" }));
-    try testing.expectError(error.UnexpectedArgument, parsePullArgs(&.{ "m", "--anything" }));
-    try testing.expectError(error.UnexpectedArgument, parsePullArgs(&.{ "m", "extra" }));
+    try expectError(error.MissingModel, parsePullArgs(&.{}));
+    try expectError(error.MissingModel, parsePullArgs(&.{ "--connections", "2" }));
+    try expectError(error.MissingConnectionsValue, parsePullArgs(&.{ "m", "--connections" }));
+    try expectError(error.MissingConnectionsValue, parsePullArgs(&.{ "--connections", "--other", "m" }));
+    try expectError(error.InvalidConnections, parsePullArgs(&.{ "m", "--connections", "0" }));
+    try expectError(error.InvalidConnections, parsePullArgs(&.{ "m", "--connections", "17" }));
+    try expectError(error.InvalidConnections, parsePullArgs(&.{ "m", "--connections", "-1" }));
+    try expectError(error.InvalidConnections, parsePullArgs(&.{ "m", "--connections", "abc" }));
+    try expectError(error.UnexpectedArgument, parsePullArgs(&.{ "m", "--connections=4" }));
+    try expectError(error.UnexpectedArgument, parsePullArgs(&.{ "m", "--anything" }));
+    try expectError(error.UnexpectedArgument, parsePullArgs(&.{ "m", "extra" }));
     // A flag where the model goes is refused as an argument, never looked up as a model name.
-    try testing.expectError(error.UnexpectedArgument, parsePullArgs(&.{"--hf-cache"}));
+    try expectError(error.UnexpectedArgument, parsePullArgs(&.{"--hf-cache"}));
     try testing.expectEqualStrings("extra", cli.pullOffendingArg(&.{ "m", "--connections", "4", "extra" }));
     try testing.expectEqualStrings("0", cli.pullBadConnectionsValue(&.{ "m", "--connections", "0" }));
     try testing.expectEqual(ListOptions{ .hf_cache = false, .include_fixtures = false }, try parseListArgs(&.{}));
     try testing.expectEqual(ListOptions{ .hf_cache = true, .include_fixtures = false }, try parseListArgs(&.{"--hf-cache"}));
     try testing.expectEqual(ListOptions{ .hf_cache = false, .include_fixtures = true }, try parseListArgs(&.{"--include-fixtures"}));
     try testing.expectEqual(ListOptions{ .hf_cache = true, .include_fixtures = true }, try parseListArgs(&.{ "--hf-cache", "--include-fixtures" }));
-    try testing.expectError(error.UnexpectedArgument, parseListArgs(&.{"--anything"}));
+    try expectError(error.UnexpectedArgument, parseListArgs(&.{"--anything"}));
 }
 
 test "cli: NemoChonk catalog defaults, recommendations and pull tiers" {
@@ -552,8 +553,8 @@ test "list: a pack size is the sum of its Hugging Face blob sizes" {
     try testing.expectEqual(@as(u64, 600), try parseRepoSize(testing.allocator,
         \\{"siblings":[{"rfilename":"config.json","size":100},{"rfilename":"model.safetensors","size":500},{"rfilename":"x"}]}
     ));
-    try testing.expectError(error.InvalidModelInfo, parseRepoSize(testing.allocator, "[]"));
-    try testing.expectError(error.InvalidModelInfo, parseRepoSize(testing.allocator, "not json"));
+    try expectError(error.InvalidModelInfo, parseRepoSize(testing.allocator, "[]"));
+    try expectError(error.InvalidModelInfo, parseRepoSize(testing.allocator, "not json"));
     // The same document's files, as the Downloads space pre-check bills them.
     const files = try parseRepoFiles(testing.allocator,
         \\{"siblings":[{"rfilename":"config.json","size":100},{"rfilename":"model.safetensors","size":500},{"rfilename":"x"}]}
@@ -564,7 +565,7 @@ test "list: a pack size is the sum of its Hugging Face blob sizes" {
     try testing.expectEqual(@as(u64, 100), files[0].size);
     try testing.expectEqualStrings("model.safetensors", files[1].path);
     try testing.expectEqual(@as(u64, 500), files[1].size);
-    try testing.expectError(error.InvalidModelInfo, parseRepoFiles(testing.allocator, "[]"));
+    try expectError(error.InvalidModelInfo, parseRepoFiles(testing.allocator, "[]"));
 }
 
 test "cli: every short name is a published Sushi pack" {
@@ -713,7 +714,7 @@ test "cli: buildReplChatBody and parseReplLine speak /v1/chat/completions SSE" {
 
 test "cli: --think requires an effort word" {
     for ([_]?[]const u8{ null, "", "--port", "hello", "invalid" }) |word|
-        try testing.expectError(error.Usage, parseThinkFlag(word));
+        try expectError(error.Usage, parseThinkFlag(word));
     try testing.expectEqual(ThinkFlag{ .think = .{ .effort = .xhigh }, .consumed = true }, try parseThinkFlag("xhigh"));
     try testing.expectEqual(ThinkFlag{ .think = .{ .effort = .off }, .consumed = true }, try parseThinkFlag("off"));
     try testing.expectEqual(ThinkFlag{ .think = .{ .effort = .off }, .consumed = true }, try parseThinkFlag("none"));
@@ -1395,14 +1396,14 @@ test "cli: one-shot incomplete stream is a failure" {
     var r: std.Io.Reader = .fixed("data: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}\n\n");
     var w: std.Io.Writer.Allocating = .init(testing.allocator);
     defer w.deinit();
-    try testing.expectError(error.PromptStreamIncomplete, readPromptStream(testing.allocator, &r, &w.writer));
+    try expectError(error.PromptStreamIncomplete, readPromptStream(testing.allocator, &r, &w.writer));
 }
 
 test "cli: one-shot generation error is a failure even with a done marker" {
     var r: std.Io.Reader = .fixed("data: {\"error\":{\"message\":\"decode failed\"}}\n\ndata: [DONE]\n\n");
     var w: std.Io.Writer.Allocating = .init(testing.allocator);
     defer w.deinit();
-    try testing.expectError(error.PromptGenerationFailed, readPromptStream(testing.allocator, &r, &w.writer));
+    try expectError(error.PromptGenerationFailed, readPromptStream(testing.allocator, &r, &w.writer));
 }
 
 test "cli: one-shot and REPL omission keep the model default" {
@@ -1533,7 +1534,7 @@ test "hf auth: a token becomes a private header file for curl, never an argument
     const st = try std.Io.Dir.cwd().statFile(io, header_path, .{});
     try testing.expectEqual(@as(u32, 0o600), @as(u32, @intCast(st.permissions.toMode() & 0o777)));
     hooks.hfAuthDeinit(&auth, a, io);
-    try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(io, header_path, .{}));
+    try expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(io, header_path, .{}));
 
     var anon = try hooks.hfAuthInit(a, io, .{ .home = root }, root);
     defer hooks.hfAuthDeinit(&anon, a, io);
@@ -1859,7 +1860,7 @@ test "cli: a pull seals each weights file at its check and no small text file" {
     try testing.expect(config.seal == null);
     try testing.expectEqual(hf_pull.SealCheck.holds, hf_pull.sealCheck(io, tmp.dir, weights));
     var missing: hf_pull.RepoFile = .{ .path = @constCast("gone.safetensors"), .size = 1 };
-    try testing.expectError(error.FileNotFound, sealVerified(io, tmp.dir, silentReporter(), &missing));
+    try expectError(error.FileNotFound, sealVerified(io, tmp.dir, silentReporter(), &missing));
 }
 
 test "cli: a weights file that no longer stats as its record sealed it is hashed, not skipped" {
@@ -2173,7 +2174,7 @@ test "cli: REPL preserves >128 KiB SSE tool-call lines instead of silently dropp
     var over_reader: std.Io.Reader = .fixed("data: 0123456789abcdef0123456789abcdef\n\n");
     var over_out: std.Io.Writer.Allocating = .init(a);
     defer over_out.deinit();
-    try testing.expectError(error.SseLineTooLong, readReplStreamWithLimit(a, &over_reader, &over_out.writer, 16));
+    try expectError(error.SseLineTooLong, readReplStreamWithLimit(a, &over_reader, &over_out.writer, 16));
 }
 
 test "M-62: pullRepo follows Link: rel=\"next\" tree pagination until exhausted and keeps page-2 files across updates" {

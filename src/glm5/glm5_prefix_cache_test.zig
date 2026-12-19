@@ -12,6 +12,7 @@ const std = @import("std");
 const prefix_arch = @import("../arch/prefix.zig");
 const testing = std.testing;
 const pc = @import("../prefix_cache.zig");
+const expectError = @import("../test_expect.zig").expectError;
 
 /// A GLM fixture turn: `tokens` prefilled in `chunks`, a KDA checkpoint after each chunk listed in
 /// `checkpoints` (chunk indices), MLA rows to the request's last pool boundary.
@@ -1080,7 +1081,7 @@ test "a GLM commit whose retention snapshot fails still destroys every transferr
     var hc = pc.HotPrefixCache.init(testing.allocator, 2);
     defer hc.deinit();
     const tokens: [24]u32 = @splat(1);
-    try testing.expectError(error.OutOfMemory, glm5_prefix.commitGlm(&hc, &source, &tokens, false, 0, 0, null, cps, rows, null, tokens.len));
+    try expectError(error.OutOfMemory, glm5_prefix.commitGlm(&hc, &source, &tokens, false, 0, 0, null, cps, rows, null, tokens.len));
     try testing.expectEqual(@as(usize, 0), hc.entryCount());
 }
 

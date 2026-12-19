@@ -41,6 +41,7 @@ const server_state = @import("server_state.zig");
 const arch_packs = @import("arch/config.zig");
 const request_arm = @import("request_arm.zig");
 const request_admission = @import("request_admission.zig");
+const expectError = @import("test_expect.zig").expectError;
 const StreamMode = request_admission.StreamMode;
 
 /// The message `error.GenerationOutOfMemory` sends on every surface and both paths.
@@ -1859,7 +1860,7 @@ test "a refused message role is a 400 that names the role, on both dialects" {
     const t = std.testing;
     var config = chat_mod.ChatConfig{ .chat_template = "", .bos_token = null, .eos_token = "<|im_end|>", .add_bos_token = false, .allocator = t.allocator };
     const msgs = [_]chat_mod.Message{.{ .role = "narrator", .content = "x" }};
-    try t.expectError(error.ChatRoleUnknown, chat_mod.renderChatTemplate(t.allocator, &msgs, &config, null, null, true, null, false));
+    try expectError(error.ChatRoleUnknown, chat_mod.renderChatTemplate(t.allocator, &msgs, &config, null, null, true, null, false));
     const w = try mapGenerationError(t.allocator, error.ChatRoleUnknown);
     defer w.deinit(t.allocator);
     try t.expectEqual(@as(u32, 400), w.code);
@@ -1872,7 +1873,7 @@ test "a refused message task is a 400 that names the task, on both dialects" {
     const t = std.testing;
     var config = chat_mod.ChatConfig{ .chat_template = "", .bos_token = null, .eos_token = "<|im_end|>", .add_bos_token = false, .allocator = t.allocator };
     const msgs = [_]chat_mod.Message{.{ .role = "user", .content = "x", .task = "query" }};
-    try t.expectError(error.ChatTaskUnsupported, chat_mod.renderChatTemplate(t.allocator, &msgs, &config, null, null, true, null, false));
+    try expectError(error.ChatTaskUnsupported, chat_mod.renderChatTemplate(t.allocator, &msgs, &config, null, null, true, null, false));
     const w = try mapGenerationError(t.allocator, error.ChatTaskUnsupported);
     defer w.deinit(t.allocator);
     try t.expectEqual(@as(u32, 400), w.code);

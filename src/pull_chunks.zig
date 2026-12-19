@@ -3,6 +3,7 @@
 //! MLX-free host-tier leaf (`src/tests_host_core.zig`).
 const std = @import("std");
 const json_text = @import("text/json_text.zig");
+const expectError = @import("test_expect.zig").expectError;
 
 /// Default minimum file size before parallel multi-connection downloads engage (16 MiB).
 pub const default_parallel_min_bytes: u64 = 16 * 1024 * 1024;
@@ -503,10 +504,10 @@ test "pull_chunks: ChunkState bitmap round-trips through JSON and atomic disk sa
     try testing.expectEqual(@as(u64, 6), seeded.contiguousPrefixBytes());
 
     // Corrupt / wrong version / wrong bitmap length / stray unused padding bits rejected
-    try testing.expectError(error.InvalidState, ChunkState.parseJson(testing.allocator, "{\"version\":2,\"oid\":\"a\",\"size\":10,\"chunk_size\":3,\"done\":\"01\"}"));
-    try testing.expectError(error.InvalidState, ChunkState.parseJson(testing.allocator, "{\"version\":1,\"oid\":\"a\",\"size\":10,\"chunk_size\":3,\"done\":\"0102\"}"));
-    try testing.expectError(error.InvalidState, ChunkState.parseJson(testing.allocator, "{\"version\":1,\"oid\":\"a\",\"size\":10,\"chunk_size\":3,\"done\":\"f0\"}"));
-    try testing.expectError(error.InvalidState, ChunkState.parseJson(testing.allocator, "{\"version\":1,\"oid\":\"\",\"size\":10,\"chunk_size\":3,\"done\":\"01\"}"));
+    try expectError(error.InvalidState, ChunkState.parseJson(testing.allocator, "{\"version\":2,\"oid\":\"a\",\"size\":10,\"chunk_size\":3,\"done\":\"01\"}"));
+    try expectError(error.InvalidState, ChunkState.parseJson(testing.allocator, "{\"version\":1,\"oid\":\"a\",\"size\":10,\"chunk_size\":3,\"done\":\"0102\"}"));
+    try expectError(error.InvalidState, ChunkState.parseJson(testing.allocator, "{\"version\":1,\"oid\":\"a\",\"size\":10,\"chunk_size\":3,\"done\":\"f0\"}"));
+    try expectError(error.InvalidState, ChunkState.parseJson(testing.allocator, "{\"version\":1,\"oid\":\"\",\"size\":10,\"chunk_size\":3,\"done\":\"01\"}"));
 
     // loadResult distinguishes .present, .corrupt, and .absent; completedBytesInDir returns 0 (not null) on corrupt/mismatched .state.
     try testing.expectEqual(@as(?u64, 4), completedBytesInDir(testing.io, tmp.dir, "shard.safetensors.partial", "sha256abc", 10, 10));

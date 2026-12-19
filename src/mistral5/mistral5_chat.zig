@@ -4,6 +4,7 @@ const std = @import("std");
 const eff = @import("../effort.zig");
 const chat = @import("../chat.zig");
 const tpl = @import("../template/template.zig");
+const expectError = @import("../test_expect.zig").expectError;
 const testing = std.testing;
 
 pub const model_types = [_][]const u8{ "mistral5", "mistral_large5" };
@@ -264,7 +265,7 @@ test "Mistral v15 effort and prompt bytes" {
         const expected = try std.fmt.allocPrint(a, "<s>[SYSTEM_PROMPT]Be brief.[/SYSTEM_PROMPT][MODEL_SETTINGS]{{\"reasoning_effort\": \"{s}\"}}[/MODEL_SETTINGS][INST]Hi[/INST]", .{@tagName(word orelse .high)});
         try testing.expectEqualStrings(expected, try renderPrompt(a, messages, null, word));
     }
-    try testing.expectError(error.UnsupportedEffort, renderPrompt(testing.allocator, messages, null, .medium));
+    try expectError(error.UnsupportedEffort, renderPrompt(testing.allocator, messages, null, .medium));
 }
 
 test "Mistral v15 thoughts and parallel tool calls preserve JSON strings and IDs" {

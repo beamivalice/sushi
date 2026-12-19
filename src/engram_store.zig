@@ -17,6 +17,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const io_util = @import("io_util.zig");
 const status = @import("status.zig");
+const expectError = @import("test_expect.zig").expectError;
 
 pub const EngramStore = @This();
 
@@ -3660,7 +3661,7 @@ test "engram_store openUncachedFd, preadExact, and tiered RowCache sizing helper
     var missing_buf: [std.fs.max_path_bytes]u8 = undefined;
     const missing = try std.fmt.bufPrintSentinel(&missing_buf, "{s}/nope.bin", .{root[0..rlen]}, 0);
 
-    try testing.expectError(error.FileNotFound, openUncachedFd(missing));
+    try expectError(error.FileNotFound, openUncachedFd(missing));
 
     const Hook = struct {
         var enabled: usize = 0;

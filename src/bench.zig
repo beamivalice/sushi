@@ -16,6 +16,7 @@ const server_mod = @import("server.zig");
 const server_state = @import("server_state.zig");
 const LoadedModel = @import("model_registry.zig").LoadedModel;
 const version_mod = @import("version.zig");
+const expectError = @import("test_expect.zig").expectError;
 const testing = std.testing;
 
 pub const window: usize = 8192;
@@ -1706,14 +1707,14 @@ test "bench args: url mode needs --out and --log, takes every report flag, and r
     try testing.expect(!bare.inProcess());
     // A model id beside --url is the id to send, not a pack to load.
     try testing.expect(!(try parseTest(&.{ "--url", "h:1", "--model", "id", "--out", "o", "--log", "l" })).inProcess());
-    try testing.expectError(error.UnknownArgument, parseTest(&.{ "--out", "o", "--log", "l", "--fast" }));
-    try testing.expectError(error.UnknownArgument, parseTest(&.{ "--out", "o", "--log", "l", "--decode-tokens", "8" }));
-    try testing.expectError(error.MissingValue, parseTest(&.{ "--out", "o", "--log" }));
-    try testing.expectError(error.BadValue, parseTest(&.{ "--out", "o", "--log", "l", "--tokens", "1" }));
-    try testing.expectError(error.BadValue, parseTest(&.{ "--out", "o", "--log", "l", "--tokens", "x" }));
-    try testing.expectError(error.BadValue, parseTest(&.{ "--out", "o", "--log", "l", "--url", "http://h:1" }));
-    try testing.expectError(error.MissingRequired, parseTest(&.{ "--url", "h:1" }));
-    try testing.expectError(error.MissingRequired, parseTest(&.{ "--url", "h:1", "--out", "o" }));
+    try expectError(error.UnknownArgument, parseTest(&.{ "--out", "o", "--log", "l", "--fast" }));
+    try expectError(error.UnknownArgument, parseTest(&.{ "--out", "o", "--log", "l", "--decode-tokens", "8" }));
+    try expectError(error.MissingValue, parseTest(&.{ "--out", "o", "--log" }));
+    try expectError(error.BadValue, parseTest(&.{ "--out", "o", "--log", "l", "--tokens", "1" }));
+    try expectError(error.BadValue, parseTest(&.{ "--out", "o", "--log", "l", "--tokens", "x" }));
+    try expectError(error.BadValue, parseTest(&.{ "--out", "o", "--log", "l", "--url", "http://h:1" }));
+    try expectError(error.MissingRequired, parseTest(&.{ "--url", "h:1" }));
+    try expectError(error.MissingRequired, parseTest(&.{ "--url", "h:1", "--out", "o" }));
     try testing.expect((try parseTest(&.{"--help"})).help);
 }
 
@@ -1734,7 +1735,7 @@ test "bench args: --model alone loads in this process, leaves --out optional and
     try testing.expectEqual(want_mem.len, mem_budget.serve_args.len);
     for (want_mem, mem_budget.serve_args) |w, got| try testing.expectEqualStrings(w, got);
     // The server's log is a client-mode input.
-    try testing.expectError(error.ConflictingFlags, parseTest(&.{ "--model", "/m/pack", "--log", "l" }));
+    try expectError(error.ConflictingFlags, parseTest(&.{ "--model", "/m/pack", "--log", "l" }));
     try testing.expect((try parseTest(&.{ "--model", "/m/pack", "--help" })).help);
 }
 
@@ -1745,10 +1746,10 @@ test "bench args: --rungs takes a k suffix, sorts, and refuses a rung the ladder
     try testing.expectEqualSlices(usize, &.{ 4096, 131072 }, try parseRungs(a, "128K,4k"));
     try testing.expectEqualSlices(usize, &.{ 8192, 24576 }, try parseRungs(a, "24k,8k,24576"));
     for ([_][]const u8{ "", "4k,", "x", "0", "2k", "5k", "12k", "136k", "131073", "4096k", "k", "-4k" }) |bad| {
-        try testing.expectError(error.BadValue, parseRungs(a, bad));
+        try expectError(error.BadValue, parseRungs(a, bad));
     }
-    try testing.expectError(error.BadValue, parseTest(&.{ "--model", "m", "--rungs", "6k" }));
-    try testing.expectError(error.MissingValue, parseTest(&.{ "--model", "m", "--rungs" }));
+    try expectError(error.BadValue, parseTest(&.{ "--model", "m", "--rungs", "6k" }));
+    try expectError(error.MissingValue, parseTest(&.{ "--model", "m", "--rungs" }));
 }
 
 test "bench args: the report's version is this binary's unless --version names another, and --version needs no value" {
@@ -1772,8 +1773,8 @@ test "bench args: the two arm flags exclude each other, and an arm flag picks it
     try testing.expect(!prose.runsArm(.code) and prose.runsArm(.prose));
     const both = try parseTest(&.{ "--model", "m" });
     try testing.expect(both.runsArm(.code) and both.runsArm(.prose));
-    try testing.expectError(error.ConflictingFlags, parseTest(&.{ "--model", "m", "--code-only", "--prose-only" }));
-    try testing.expectError(error.ConflictingFlags, parseTest(&.{ "--out", "o", "--log", "l", "--prose-only", "--code-only" }));
+    try expectError(error.ConflictingFlags, parseTest(&.{ "--model", "m", "--code-only", "--prose-only" }));
+    try expectError(error.ConflictingFlags, parseTest(&.{ "--out", "o", "--log", "l", "--prose-only", "--code-only" }));
     try testing.expect((try parseTest(&.{ "--out", "o", "--log", "l", "--prose-only" })).runsArm(.prose));
 }
 
@@ -2012,7 +2013,7 @@ test "bench wire: a completion's timings, and a reply without them is refused" {
     try testing.expectEqual(@as(u32, 31), c.cached_n);
     try testing.expectEqual(@as(u32, 512), c.completion_n);
     try testing.expectApproxEqAbs(@as(f64, 4000.5), c.prompt_ms, 0.001);
-    try testing.expectError(error.NoTimings, parseCompletion(a, "{\"usage\":{}}"));
+    try expectError(error.NoTimings, parseCompletion(a, "{\"usage\":{}}"));
     try testing.expect(!c.loop_stop);
 }
 

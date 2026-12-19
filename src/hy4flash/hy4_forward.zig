@@ -21,6 +21,7 @@ const hy4_row = @import("hy4_row.zig");
 const hy4_hc = @import("hy4_hc.zig");
 const hy4_index = @import("hy4_index.zig");
 const hy4_front = @import("hy4_front.zig");
+const expectError = @import("../test_expect.zig").expectError;
 /// A trunk linear: the stored weight, or an STQ pack's trellis bank (`hy4_stq`).
 pub const Lin = hy4_stq.Lin;
 
@@ -3715,13 +3716,13 @@ test "hy4 forward: stackRows handles 2D slices without OOB, recalledRows rejects
     try testing.expectEqualSlices(c_int, &.{ 2, 4, 8 }, api.getShape(stacked));
 
     const rec = try o.own(try api.newData(&[_]f32{0.0}, &.{ 1, 1 }, .float32));
-    try testing.expectError(error.Hy4RowsWidth, recalledRows(&o, 1, 0, 0, rec, 4));
-    try testing.expectError(error.Hy4RowsWidth, recalledRows(&o, 1, 4, 0, rec, 0));
+    try expectError(error.Hy4RowsWidth, recalledRows(&o, 1, 0, 0, rec, 4));
+    try expectError(error.Hy4RowsWidth, recalledRows(&o, 1, 4, 0, rec, 0));
 
     const empty_bank = try o.cast(try ihcValues(&o, &.{ 1, 4, 4 }, 13, 1.0), .bfloat16);
     var sums: [0]Arr = .{};
     const g: MoeGeometry = .{ .top_k = 1, .inter = 2, .scale = 1.0, .swiglu_limit = 7.0, .eps = 1e-6 };
-    try testing.expectError(error.Hy4PicksNotRows, routedBatched(testing.allocator, s, &.{}, &.{}, &.{}, &.{}, g, empty_bank, empty_bank, null, &sums));
+    try expectError(error.Hy4PicksNotRows, routedBatched(testing.allocator, s, &.{}, &.{}, &.{}, &.{}, g, empty_bank, empty_bank, null, &sums));
 }
 
 test "hy4 forward: routedBatched with at == null and non-empty picks succeeds without safety trap and matches routedExperts" {

@@ -26,6 +26,7 @@ const governor_mod = @import("../ssd_io_governor.zig");
 const io_util = @import("../io_util.zig");
 const test_wait = @import("../test_wait.zig");
 const timeline = @import("../timeline_trace.zig");
+const expectError = @import("../test_expect.zig").expectError;
 
 pub const PageGeometry = types.PageGeometry;
 pub const PageKey = types.PageKey;
@@ -1287,8 +1288,8 @@ test "manager: rollback drops pool pages and file entries, boundary hydrates, re
     _ = try m.truncate(0, 10);
     // Pages >= 10 are gone from pool and disk; < 10 are intact.
     var phys: [1]SlabId = undefined;
-    try testing.expectError(error.PageNotOnDisk, m.fetch(0, 0, &.{15}, &phys, null));
-    try testing.expectError(error.PageNotOnDisk, m.fetch(0, 0, &.{10}, &phys, null));
+    try expectError(error.PageNotOnDisk, m.fetch(0, 0, &.{15}, &phys, null));
+    try expectError(error.PageNotOnDisk, m.fetch(0, 0, &.{10}, &phys, null));
     _ = try m.fetch(0, 0, &.{3}, &phys, null);
     try expectSlab(m, phys[0], 1, 0, 3);
     m.unpin(&phys);
@@ -1304,7 +1305,7 @@ test "manager: rollback drops pool pages and file entries, boundary hydrates, re
     // A new request in the same slot (new generation) sees none of the old pages, even those still in the pool.
     _ = try m.endRequest(0, null);
     try m.beginRequest(0, 2, null);
-    try testing.expectError(error.PageNotOnDisk, m.fetch(0, 0, &.{3}, &phys, null));
+    try expectError(error.PageNotOnDisk, m.fetch(0, 0, &.{3}, &phys, null));
     try m.pool.verify();
     try testing.expect(m.stats().invalidated > 0);
 }
@@ -1369,7 +1370,7 @@ test "manager: a symlinked kvp directory is refused and a failed create leaks no
     const link = try std.fmt.bufPrintSentinel(&link_b, "{s}/kvp", .{root}, 0);
     try testing.expectEqual(@as(c_int, 0), std.c.symlink(decoy.ptr, link.ptr));
     var gov: governor_mod.Governor = .{};
-    try testing.expectError(error.SymlinkRejected, Manager.create(testing.allocator, testOptions(root, &gov, 48)));
+    try expectError(error.SymlinkRejected, Manager.create(testing.allocator, testOptions(root, &gov, 48)));
     try testing.expect(!gov.isKvOffloadActive());
 }
 
@@ -1380,10 +1381,10 @@ test "manager: static admission refuses a pool the evictor could deadlock in, an
     const root = try tmpRoot(&tmp, &rb);
     var gov: governor_mod.Governor = .{};
     // required = 2 slots * 2 layers * 1 tail + 2 * 8 * 2 windows + 4 headroom = 40
-    try testing.expectError(error.PoolTooSmall, Manager.create(testing.allocator, testOptions(root, &gov, 39)));
+    try expectError(error.PoolTooSmall, Manager.create(testing.allocator, testOptions(root, &gov, 39)));
     var o = testOptions(root, &gov, 48);
     o.dir = null;
-    try testing.expectError(error.NoStore, Manager.create(testing.allocator, o));
+    try expectError(error.NoStore, Manager.create(testing.allocator, o));
     const m = try Manager.create(testing.allocator, testOptions(root, &gov, 40));
     m.destroy();
 }
@@ -1424,7 +1425,7 @@ test "manager: window pins hold slabs off the evictor until the GPU passes, wake
     _ = try m.fetch(0, 0, &.{ 5, 6 }, phys[0..2], s2);
     try m.ring.commit(s2, 3, 4);
     m.poison();
-    try testing.expectError(error.Poisoned, m.ring.acquire(null));
+    try expectError(error.Poisoned, m.ring.acquire(null));
     try testing.expectEqual(@as(u32, 2), m.ring.heldPins());
     m.abort();
     try testing.expectEqual(@as(u32, 0), m.ring.heldPins());
@@ -1600,12 +1601,12 @@ test "manager: duplicate page ids roll back every pin on a failed read and pin o
     try testing.expect(m.pool.lookupPin(.{ .req_slot = 0, .layer = 0, .req_gen = 1, .page_id = 0 }) == null);
     var phys: [3]SlabId = undefined;
     m.engine.test_hook = .{ .pread = failAllHook };
-    try testing.expectError(error.ReadFailed, m.fetch(0, 0, &.{ 0, 0, 1 }, &phys, null));
+    try expectError(error.ReadFailed, m.fetch(0, 0, &.{ 0, 0, 1 }, &phys, null));
     try testing.expectEqual(@as(u32, 0), m.stats().pinned_pages);
     try testing.expectEqual(@as(u32, 0), m.pool.census().stale);
     try m.pool.verify();
     // A page that is not on disk fails the same clean way, duplicates and all.
-    try testing.expectError(error.PageNotOnDisk, m.fetch(0, 0, &.{ 0, 0, 900 }, &phys, null));
+    try expectError(error.PageNotOnDisk, m.fetch(0, 0, &.{ 0, 0, 900 }, &phys, null));
     try testing.expectEqual(@as(u32, 0), m.stats().pinned_pages);
     try m.pool.verify();
     m.engine.test_hook = null;
@@ -1633,7 +1634,7 @@ test "manager: a window that cannot take every pin takes none, and retiring it n
     _ = try m.fetch(0, 0, &.{ 20, 21, 22, 23, 24, 25 }, &a, slot);
     try testing.expectEqual(@as(u32, 6), slot.n_pins);
     var b: [4]SlabId = undefined;
-    try testing.expectError(error.TooManyPins, m.fetch(0, 0, &.{ 26, 27, 28, 29 }, &b, slot));
+    try expectError(error.TooManyPins, m.fetch(0, 0, &.{ 26, 27, 28, 29 }, &b, slot));
     try testing.expectEqual(@as(u32, 6), slot.n_pins);
     try testing.expectEqual(@as(u32, 6), slot.n_phys);
     try testing.expectEqual(@as(u32, 6), m.stats().pinned_pages); // the refused fetch holds nothing
@@ -1657,7 +1658,7 @@ test "manager: a fetch that times out waiting for another fill releases its pins
     // Someone else claimed page 500 and is still reading it (never finishes).
     const raw = try m.pool.acquire(.{ .req_slot = 0, .layer = 0, .req_gen = 1, .page_id = 500 });
     var phys: [2]SlabId = undefined;
-    try testing.expectError(error.FillTimeout, m.fetch(0, 0, &.{ 3, 500 }, &phys, null));
+    try expectError(error.FillTimeout, m.fetch(0, 0, &.{ 3, 500 }, &phys, null));
     try testing.expectEqual(@as(u16, 1), m.pool.pinCount(raw.slab)); // only the claimant's pin remains
     try testing.expectEqual(@as(u32, 1), m.stats().pinned_pages);
     m.pool.fillFailed(raw.slab);
@@ -1714,7 +1715,7 @@ test "manager: endRequest waits for a fetch that is mid-read instead of closing 
     try testing.expect(!run.ended.load(.acquire));
     // New work on the closing slot is refused at once.
     var other: [1]SlabId = undefined;
-    try testing.expectError(error.SlotInactive, m.fetch(0, 0, &.{1}, &other, null));
+    try expectError(error.SlotInactive, m.fetch(0, 0, &.{1}, &other, null));
     gate.release.store(true, .release);
     fetcher.join();
     ender.join();
@@ -1842,8 +1843,8 @@ test "manager: hydrateFrozenLayerFrom bulk-writes template pages after a real se
     }
     const bytes = try m.hydrateFrozenLayerFrom(0, 0, 10, 130, &tmpl);
     try testing.expectEqual(@as(u64, 120) * page_bytes, bytes);
-    try testing.expectError(error.InvalidArgument, m.hydrateFrozenLayer(0, 0, 130, &.{}));
-    try testing.expectError(error.InvalidArgument, m.hydrateFrozenLayer(0, 0, 100_000, &tmpl)); // > max_pages
+    try expectError(error.InvalidArgument, m.hydrateFrozenLayer(0, 0, 130, &.{}));
+    try expectError(error.InvalidArgument, m.hydrateFrozenLayer(0, 0, 100_000, &tmpl)); // > max_pages
     var phys: [4]SlabId = undefined;
     var p: u32 = 0;
     while (p < 130) : (p += 4) {
@@ -1886,7 +1887,7 @@ test "manager: truncateLayer drops only the targeted layer while preserving othe
     try expectSlab(m, phys[0], 1, 0, 0);
     try expectSlab(m, phys[1], 1, 0, 4);
     m.unpin(phys[0..2]);
-    try testing.expectError(error.PageNotOnDisk, m.fetch(0, 0, &.{5}, phys[0..1], null));
+    try expectError(error.PageNotOnDisk, m.fetch(0, 0, &.{5}, phys[0..1], null));
     // Layer 1: ALL pages 0..19 (including 5..19 > 5!) survive completely untouched!
     _ = try m.fetch(0, 1, &.{ 0, 5, 12, 19 }, &phys, null);
     for ([_]u32{ 0, 5, 12, 19 }, phys) |pg, s| try expectSlab(m, s, 1, 1, pg);

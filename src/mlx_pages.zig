@@ -256,7 +256,7 @@ test "a buffer made on MLX's page grid takes every append in place while MLX's p
     const s = mlx.gpuStream();
     // 1,000 rows of 1 KiB are 61.04 pages: the grid gives 1,008 rows, 63 pages, and a free 64-page buffer is donatable.
     const rows: c_int = @intCast(pagedCount(1000, 1024));
-    try std.testing.expectError(error.InPlaceBufferOffPageGrid, inPlaceBuffer(&.{ 1000, 512 }, .bfloat16, s));
+    try expectError(error.InPlaceBufferOffPageGrid, inPlaceBuffer(&.{ 1000, 512 }, .bfloat16, s));
     try @import("test_support.zig").seedMlxPool(s, 64 * page, 16);
     var buf = try inPlaceBuffer(&.{ rows, 512 }, .bfloat16, s);
     defer buf.deinit();
@@ -283,3 +283,4 @@ const std = @import("std");
 const mlx = @import("mlx.zig");
 const core = @import("tensor/core.zig");
 const mlx_util = @import("mlx_util.zig");
+const expectError = @import("test_expect.zig").expectError;

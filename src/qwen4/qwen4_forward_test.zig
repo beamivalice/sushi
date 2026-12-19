@@ -30,6 +30,7 @@ const qwen4_hc = @import("qwen4_hc.zig");
 const qwen4_mod = @import("qwen4_exp.zig");
 const qwen4_qsa_state = @import("qwen4_qsa_state.zig");
 const qwen4_test_support = @import("qwen4_test_support.zig");
+const expectError = @import("../test_expect.zig").expectError;
 
 const Trunk = trunk_mod.Trunk;
 const ForwardCtx = trunk_mod.ForwardCtx;
@@ -605,7 +606,6 @@ test "qwen4 MTP head: two requests keep their own state through activate/release
 }
 
 test "exl3 MTP rows wider than the decode arm refuse by Exl3MtpRowsExceedDecode" {
-    const t = std.testing;
     const s = mlx.gpuStream();
     var xfm: Trunk = undefined;
     xfm.s = s;
@@ -662,7 +662,7 @@ test "exl3 MTP rows wider than the decode arm refuse by Exl3MtpRowsExceedDecode"
     var x = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(x);
     try mlx.check(mlx.mlx_zeros(&x, &shape, 3, .float16, s));
-    try t.expectError(error.Exl3MtpRowsExceedDecode, mtpMoeRows(&xfm, x, &mw));
+    try expectError(error.Exl3MtpRowsExceedDecode, mtpMoeRows(&xfm, x, &mw));
 }
 
 test "exl3 MTP fused rows match N solo calls on the same kernel" {
@@ -2306,7 +2306,7 @@ test "qwen4 MTP adopt rejects a negative origin before mutating nonempty state" 
         live.qsa_marks.deinit();
     }
 
-    try testing.expectError(error.MtpHeadInvalidOrigin, qwen4MtpAdopt(&xfm, &snapshot, &aux, &.{}, -1, 1));
+    try expectError(error.MtpHeadInvalidOrigin, qwen4MtpAdopt(&xfm, &snapshot, &aux, &.{}, -1, 1));
     try testing.expectEqual(@as(usize, 0), xfm.arch_state.qwen4.mtp.?.cache.step);
     try testing.expectEqual(@as(usize, 0), xfm.arch_state.qwen4.mtp.?.seq_offset);
     try testing.expectEqual(@as(c_int, 7), xfm.arch_state.qwen4.mtp.?.pos_base);
@@ -2649,7 +2649,7 @@ test "streamed rollback owns HC handle after injected MLX failure" {
     const result = Rollback.run(&h, &saved);
     const fired = mlx.fault.didFire();
     mlx.fault.disarm();
-    try testing.expectError(error.MlxError, result);
+    try expectError(error.MlxError, result);
     try testing.expect(fired);
     try testing.expectEqual(saved_ctx, h.ctx);
     try testing.expect(saved.ctx == null);
@@ -2791,7 +2791,7 @@ test "batched rows refuse a trunk that holds no Flash-Next state" {
     xfm.fwd_gen = 0;
     var ctx: ForwardCtx = undefined;
     const ctxs = [_]*ForwardCtx{&ctx};
-    try testing.expectError(error.BatchedRowsNeedQwen4State, forwardMoeBatchedRows(&xfm, .{ .ctx = null }, &ctxs, &.{0}, false, null, null));
+    try expectError(error.BatchedRowsNeedQwen4State, forwardMoeBatchedRows(&xfm, .{ .ctx = null }, &ctxs, &.{0}, false, null, null));
 }
 
 test "batched GDN decode and rows refuse an active loop" {
@@ -2805,8 +2805,8 @@ test "batched GDN decode and rows refuse an active loop" {
     xfm.moe_layers = &.{};
     var ctx: ForwardCtx = undefined;
     const ctxs = [_]*ForwardCtx{&ctx};
-    try testing.expectError(error.BatchedGdnUnsupportedWithLoop, qwen4_forward.forwardMoeBatchedDecode(&xfm, &.{1}, &ctxs, &.{0}, null));
-    try testing.expectError(error.BatchedGdnUnsupportedWithLoop, forwardMoeBatchedRows(&xfm, .{ .ctx = null }, &ctxs, &.{0}, false, null, null));
+    try expectError(error.BatchedGdnUnsupportedWithLoop, qwen4_forward.forwardMoeBatchedDecode(&xfm, &.{1}, &ctxs, &.{0}, null));
+    try expectError(error.BatchedGdnUnsupportedWithLoop, forwardMoeBatchedRows(&xfm, .{ .ctx = null }, &ctxs, &.{0}, false, null, null));
 }
 
 test "qwen4AttnProjected: shares INT8 activation across Q/K/V/idx_qk and gates on batch * seq_len >= MIN_M" {
@@ -3892,7 +3892,7 @@ test "packed prefill: PrefilledRow.take hands spans in order, fills captures, re
     }
     row.n_spans = 2;
     ctx.prefilled = &row;
-    try testing.expectError(error.PrefilledSpanMismatch, row.take(&ctx, 2));
+    try expectError(error.PrefilledSpanMismatch, row.take(&ctx, 2));
     try testing.expect(ctx.prefilled != null);
     var all = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(all);
@@ -3905,7 +3905,7 @@ test "packed prefill: PrefilledRow.take hands spans in order, fills captures, re
     const l1 = try row.take(&ctx, 2);
     _ = mlx.mlx_array_free(l1);
     try testing.expect(ctx.prefilled == null);
-    try testing.expectError(error.PrefilledSpanMismatch, row.take(&ctx, 2));
+    try expectError(error.PrefilledSpanMismatch, row.take(&ctx, 2));
 
     // Chunk spans run with `ctx.skip_lm_head = true` and null `span.logits`; non-skip refuses null logits.
     var skip_row: PrefilledRow = .{};
@@ -3914,7 +3914,7 @@ test "packed prefill: PrefilledRow.take hands spans in order, fills captures, re
     skip_row.n_spans = 1;
     ctx.prefilled = &skip_row;
     ctx.skip_lm_head = false;
-    try testing.expectError(error.PrefilledSpanMismatch, skip_row.take(&ctx, 4));
+    try expectError(error.PrefilledSpanMismatch, skip_row.take(&ctx, 4));
     skip_row.next = 0;
     ctx.prefilled = &skip_row;
     ctx.skip_lm_head = true;
@@ -4450,7 +4450,7 @@ fn checkProjectedSlots(indexed: bool) !void {
         };
         xfm.spec_capture_ssm = false;
         xfm.fwd_gen = 0x1234;
-        try testing.expectError(error.MlxError, qwen4_attn.qwen4AttnProjectedSubBatched(
+        try expectError(error.MlxError, qwen4_attn.qwen4AttnProjectedSubBatched(
             xfm,
             &ctxs_b,
             &inputs,
@@ -4507,7 +4507,7 @@ test "packed prefill: three MTP prompts match solo chunk and tail captures and f
             var row: @import("../model_handle.zig").PrefilledRow = .{};
             defer row.deinit();
             const off_before = sl.ctx.moe_seq_offset.*;
-            try testing.expectError(error.PackedPrefillUnsupported, forwardQwen4PrefillRows(x, &.{tok}, &.{&sl.ctx}, &.{&row}));
+            try expectError(error.PackedPrefillUnsupported, forwardQwen4PrefillRows(x, &.{tok}, &.{&sl.ctx}, &.{&row}));
             try testing.expectEqual(off_before, sl.ctx.moe_seq_offset.*);
             try testing.expectEqual(@as(usize, 0), row.n_spans);
         }

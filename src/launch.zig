@@ -21,6 +21,7 @@ const flag_value = @import("flag_value.zig");
 const json_text = @import("text/json_text.zig");
 const cli = @import("cli.zig");
 const server_state = @import("server_state.zig");
+const expectError = @import("test_expect.zig").expectError;
 
 pub const Budget = struct { context: u64, output: u64 };
 
@@ -1529,9 +1530,9 @@ test "pi settings.json merge scales compaction to the window and keeps the rest"
     try t.expectEqual(@as(i64, 20000), bc.get("keepRecentTokens").?.integer);
 
     // L-31: malformed or non-object settings.json must propagate an error instead of wiping user settings.
-    try t.expectError(error.SyntaxError, mergePiSettingsJson(t.allocator, "{bad json", 24576));
-    try t.expectError(error.InvalidPiSettings, mergePiSettingsJson(t.allocator, "[1, 2, 3]", 24576));
-    try t.expectError(error.InvalidPiSettings, mergePiSettingsJson(t.allocator, "42", 24576));
+    try expectError(error.SyntaxError, mergePiSettingsJson(t.allocator, "{bad json", 24576));
+    try expectError(error.InvalidPiSettings, mergePiSettingsJson(t.allocator, "[1, 2, 3]", 24576));
+    try expectError(error.InvalidPiSettings, mergePiSettingsJson(t.allocator, "42", 24576));
 }
 
 test "H-04: opencode config escapes special characters in reasoning_efforts" {
@@ -1575,13 +1576,13 @@ test "launch args: passthrough after --, unknown agent named, url trailing slash
     try t.expect(parsed.print_only);
     try t.expectEqual(@as(usize, 2), parsed.extras.len);
     try t.expectEqualStrings("resume", parsed.extras[0]);
-    try t.expectError(error.UnknownAgent, parseLaunchArgs(&.{"cursor"}));
+    try expectError(error.UnknownAgent, parseLaunchArgs(&.{"cursor"}));
     // The rebrand alias from issue #188's own wording.
     try t.expectEqual(AgentKind.codex, (try parseLaunchArgs(&.{"chatgpt"})).kind);
 }
 
 test "launch args: the removed --no-start is a usage error" {
-    try t.expectError(error.Usage, parseLaunchArgs(&.{ "codex", "--no-start" }));
+    try expectError(error.Usage, parseLaunchArgs(&.{ "codex", "--no-start" }));
 }
 
 test "launch args: no --port leaves the port to the settings file's server.port, which falls back to sushi's own 12345" {
@@ -1808,7 +1809,7 @@ test "grok names" {
 test "aider is not a supported agent: launch refuses it by name and never lists it" {
     try t.expect(AgentKind.fromName("aider") == null);
     try t.expect(std.mem.indexOf(u8, AgentKind.names, "aider") == null);
-    try t.expectError(error.UnknownAgent, parseLaunchArgs(&.{"aider"}));
+    try expectError(error.UnknownAgent, parseLaunchArgs(&.{"aider"}));
 }
 
 test "grok compaction threshold leaves the compaction reserve free" {
@@ -1953,23 +1954,23 @@ test "opencode --think applies only to selected model and uses SDK spelling" {
         try t.expect(options.get("reasoning_effort") == null);
         try t.expect(models.get("glm").?.object.get("options") == null);
     }
-    try t.expectError(error.UnsupportedReasoningEffort, opencodeJsonWithEffort(t.allocator, "http://localhost:12345", placeholder_key, "qwen", &entries, "high"));
+    try expectError(error.UnsupportedReasoningEffort, opencodeJsonWithEffort(t.allocator, "http://localhost:12345", placeholder_key, "qwen", &entries, "high"));
 }
 
 test "opencode --think rejects unadvertised or absent reasoning support" {
     const plain = [_]Entry{.{ .id = "plain", .budget = FALLBACK_BUDGET, .vision = false, .loaded = true }};
-    try t.expectError(error.UnsupportedReasoningEffort, opencodeJsonWithEffort(t.allocator, "http://localhost:12345", placeholder_key, "plain", &plain, "xhigh"));
+    try expectError(error.UnsupportedReasoningEffort, opencodeJsonWithEffort(t.allocator, "http://localhost:12345", placeholder_key, "plain", &plain, "xhigh"));
     const parsed = try parseLaunchArgs(&.{ "opencode", "--think", "xhigh", "--", "run", "hello" });
     try t.expectEqualStrings("xhigh", parsed.think.?);
     try t.expectEqualStrings("run", parsed.extras[0]);
-    try t.expectError(error.Usage, parseLaunchArgs(&.{ "opencode", "--think" }));
-    try t.expectError(error.Usage, parseLaunchArgs(&.{ "pi", "--think", "xhigh" }));
+    try expectError(error.Usage, parseLaunchArgs(&.{ "opencode", "--think" }));
+    try expectError(error.Usage, parseLaunchArgs(&.{ "pi", "--think", "xhigh" }));
 }
 
 test "opencode persist flag is explicit and agent scoped" {
     try t.expect((try parseLaunchArgs(&.{ "opencode", "--persist", "--think", "xhigh" })).persist);
     try t.expect(!(try parseLaunchArgs(&.{"opencode"})).persist);
-    try t.expectError(error.Usage, parseLaunchArgs(&.{ "pi", "--persist" }));
+    try expectError(error.Usage, parseLaunchArgs(&.{ "pi", "--persist" }));
 }
 
 const dsh_rows = [_]Entry{
@@ -2058,16 +2059,16 @@ test "dsh script: the user's dsh when installed, else npx, with the generated la
 test "launch args: dsh is a named agent and takes no opencode-only flag" {
     try t.expectEqual(AgentKind.dsh, AgentKind.fromName("dsh").?);
     try t.expect(std.mem.indexOf(u8, AgentKind.names, "dsh") != null);
-    try t.expectError(error.Usage, parseLaunchArgs(&.{ "dsh", "--think", "high" }));
+    try expectError(error.Usage, parseLaunchArgs(&.{ "dsh", "--think", "high" }));
 }
 
 test "launch args: -h anywhere before -- asks for usage, and a port is 1..65535" {
-    try t.expectError(error.Help, parseLaunchArgs(&.{"-h"}));
-    try t.expectError(error.Help, parseLaunchArgs(&.{"--help"}));
-    try t.expectError(error.Help, parseLaunchArgs(&.{ "codex", "-h" }));
+    try expectError(error.Help, parseLaunchArgs(&.{"-h"}));
+    try expectError(error.Help, parseLaunchArgs(&.{"--help"}));
+    try expectError(error.Help, parseLaunchArgs(&.{ "codex", "-h" }));
     try t.expectEqual(@as(usize, 2), (try parseLaunchArgs(&.{ "codex", "--", "-h", "--help" })).extras.len);
-    try t.expectError(error.Usage, parseLaunchArgs(&.{ "codex", "--port", "0" }));
-    try t.expectError(error.Usage, parseLaunchArgs(&.{ "codex", "--port", "70000" }));
+    try expectError(error.Usage, parseLaunchArgs(&.{ "codex", "--port", "0" }));
+    try expectError(error.Usage, parseLaunchArgs(&.{ "codex", "--port", "70000" }));
 }
 
 test "launch args: agy is a named agent, accepts --think, and refuses --persist" {
@@ -2079,8 +2080,8 @@ test "launch args: agy is a named agent, accepts --think, and refuses --persist"
     try t.expectEqualStrings("low", parsed.think.?);
     try t.expect(parsed.print_only);
     try t.expectEqual(@as(usize, 2), parsed.extras.len);
-    try t.expectError(error.Usage, parseLaunchArgs(&.{ "agy", "--persist" }));
-    try t.expectError(error.Usage, parseLaunchArgs(&.{ "agy", "--think" }));
+    try expectError(error.Usage, parseLaunchArgs(&.{ "agy", "--persist" }));
+    try expectError(error.Usage, parseLaunchArgs(&.{ "agy", "--think" }));
 }
 
 test "agy settings: writes gemini provider customModels for every entry, ensures selected model, and escapes special chars" {
@@ -2153,8 +2154,8 @@ test "agy --think validates requested effort against model advertised efforts" {
     try validateRequestedEffort(with_efforts, "off");
     try validateRequestedEffort(with_efforts, "low");
     try validateRequestedEffort(with_efforts, "xhigh");
-    try t.expectError(error.UnsupportedReasoningEffort, validateRequestedEffort(with_efforts, "high"));
-    try t.expectError(error.UnsupportedReasoningEffort, validateRequestedEffort(with_efforts, "bogus"));
+    try expectError(error.UnsupportedReasoningEffort, validateRequestedEffort(with_efforts, "high"));
+    try expectError(error.UnsupportedReasoningEffort, validateRequestedEffort(with_efforts, "bogus"));
 
     const without_efforts = Entry{
         .id = "plain",
@@ -2163,7 +2164,7 @@ test "agy --think validates requested effort against model advertised efforts" {
         .loaded = true,
     };
     try validateRequestedEffort(without_efforts, null);
-    try t.expectError(error.UnsupportedReasoningEffort, validateRequestedEffort(without_efforts, "low"));
+    try expectError(error.UnsupportedReasoningEffort, validateRequestedEffort(without_efforts, "low"));
 }
 
 test "R3A-03: grokCompactPercent clamps small ctx below compactionReserve and avoids u64 overflow" {
@@ -2305,7 +2306,7 @@ test "launch: fetchChatEntries sends Authorization Bearer key and surfaces 401 a
     try t.expectEqualStrings("m1", models.entries[0].id);
 
     // Wrong key returns error.Unauthorized so cmdLaunch tells the user to export SUSHI_API_KEY.
-    try t.expectError(error.Unauthorized, fetchChatEntries(a, io, base_url, placeholder_key));
+    try expectError(error.Unauthorized, fetchChatEntries(a, io, base_url, placeholder_key));
 }
 
 test "launch: agent configs and private launch scripts are written with 0600 permissions" {

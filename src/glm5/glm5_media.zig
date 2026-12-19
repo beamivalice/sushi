@@ -7,6 +7,7 @@ const model_weights = @import("../model_weights.zig");
 const tokenizer_mod = @import("../text/tokenizer.zig");
 const vision_common = @import("../vision_common.zig");
 const glm5_vision = @import("glm5_vision.zig");
+const expectError = @import("../test_expect.zig").expectError;
 
 pub const mode = .glm5;
 pub const Tower = glm5_vision.GlmVision;
@@ -95,7 +96,7 @@ test "glm5 media: expandVideo rejects zero grid_t, indivisible rows, and non-pos
     for (bad_cases) |tc| {
         var out: std.ArrayList(u32) = .empty;
         defer out.deinit(a);
-        try testing.expectError(error.MediaLayoutUnsupported, expandVideo(a, &out, &cfg, &tok, tc.video, tc.rows));
+        try expectError(error.MediaLayoutUnsupported, expandVideo(a, &out, &cfg, &tok, tc.video, tc.rows));
     }
 
     // Valid video expands cleanly into grid_t groups.

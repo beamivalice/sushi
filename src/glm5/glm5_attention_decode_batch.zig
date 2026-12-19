@@ -4,6 +4,7 @@ const mlx = @import("../mlx.zig");
 const Ops = @import("glm5_model.zig").Ops;
 const latent_store = @import("glm5_latent.zig");
 const packed_attention = @import("glm5_attention_nax_packed.zig");
+const expectError = @import("../test_expect.zig").expectError;
 const Latent = latent_store.Latent;
 const Arr = mlx.mlx_array;
 var b1_calls: usize = 0;
@@ -336,10 +337,10 @@ test "GLM decode batch geometry ancestry and conservative scratch" {
         try std.testing.expect(try temporaryBytes(rows) <= scratchLimitFor(rows));
         try std.testing.expectEqual(rows > 5, try temporaryBytes(rows) > scratchLimit());
     }
-    try std.testing.expectError(error.UnsupportedGlmDecodeBatch, temporaryBytes(max_tail + 1));
+    try expectError(error.UnsupportedGlmDecodeBatch, temporaryBytes(max_tail + 1));
     try std.testing.expectEqual(scratchLimit() * 4, try transientBudget(4));
     try std.testing.expect(scratchLimitFor(8) > scratchLimit());
-    try std.testing.expectError(error.Overflow, transientBudget(std.math.maxInt(usize)));
+    try expectError(error.Overflow, transientBudget(std.math.maxInt(usize)));
     const model = @import("glm5_model.zig");
     model.reference_numerics = true;
     defer model.reference_numerics = false;

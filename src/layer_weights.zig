@@ -27,6 +27,7 @@ pub const expert_exl3_kernels = sushi_exl3.kernels;
 pub const Linear = linear_mod.Linear;
 
 const expert_quant_mod = @import("expert_quant.zig");
+const expectError = @import("test_expect.zig").expectError;
 
 /// `std.meta.fields` was replaced by parallel `fieldNames`/`fieldTypes`
 /// arrays — zip them into the `.name`/`.type` shape every call site below
@@ -1375,8 +1376,8 @@ test "a missing weight is a load ERROR, not a process exit (issue #217)" {
     var w = model_weights.Weights.init(std.testing.allocator);
     defer w.deinit();
     var buf: [256]u8 = undefined;
-    try std.testing.expectError(error.MissingWeight, getLayerWeight(&w, &buf, "model", 0, "mlp.w1.weight"));
-    try std.testing.expectError(error.MissingWeight, getWeightFmt(&w, &buf, "{s}.norm.weight", "model"));
+    try expectError(error.MissingWeight, getLayerWeight(&w, &buf, "model", 0, "mlp.w1.weight"));
+    try expectError(error.MissingWeight, getWeightFmt(&w, &buf, "{s}.norm.weight", "model"));
 }
 
 test "layer_weights: oversized weight names return NameTooLong or null instead of panicking" {
@@ -1395,18 +1396,18 @@ test "layer_weights: oversized weight names return NameTooLong or null instead o
     const long_prefix: []const u8 = &long_prefix_arr;
     var buf: [256]u8 = undefined;
 
-    try testing.expectError(error.NameTooLong, getLayerWeight(&w, &buf, long_prefix, 0, "mlp.w1.weight"));
-    try testing.expectError(error.NameTooLong, getWeightFmt(&w, &buf, "{s}.norm.weight", long_prefix));
+    try expectError(error.NameTooLong, getLayerWeight(&w, &buf, long_prefix, 0, "mlp.w1.weight"));
+    try expectError(error.NameTooLong, getWeightFmt(&w, &buf, "{s}.norm.weight", long_prefix));
     try testing.expect(getLayerWeightOpt(&w, &buf, long_prefix, 0, "mlp.w1.weight") == null);
     try testing.expect(getWeightFmtOpt(&w, &buf, "{s}.norm.weight", long_prefix) == null);
     try testing.expect(getNamedWeight(&w, &buf, long_prefix, "embed_tokens", "weight") == null);
-    try testing.expectError(error.NameTooLong, weightTriple(&w, long_prefix, &owned, alloc, s));
+    try expectError(error.NameTooLong, weightTriple(&w, long_prefix, &owned, alloc, s));
 
     const cfg: ModelConfig = .{ .weight_prefix = long_prefix };
-    try testing.expectError(error.NameTooLong, loadHcWeights(&w, &cfg, long_prefix, true, 4, 16, &owned, alloc, s));
-    try testing.expectError(error.NameTooLong, loadPleWeights(&w, &buf, long_prefix, 0, 4, 16, &owned, alloc, s));
-    try testing.expectError(error.NameTooLong, layerProj(&w, &buf, &cfg, 0, "self_attn.q_proj", .optional, &owned, alloc, s));
-    try testing.expectError(error.NameTooLong, stackProjs(&w, &cfg, 0, &.{"self_attn.q_proj"}, &.{}, &owned, alloc, s));
+    try expectError(error.NameTooLong, loadHcWeights(&w, &cfg, long_prefix, true, 4, 16, &owned, alloc, s));
+    try expectError(error.NameTooLong, loadPleWeights(&w, &buf, long_prefix, 0, 4, 16, &owned, alloc, s));
+    try expectError(error.NameTooLong, layerProj(&w, &buf, &cfg, 0, "self_attn.q_proj", .optional, &owned, alloc, s));
+    try expectError(error.NameTooLong, stackProjs(&w, &cfg, 0, &.{"self_attn.q_proj"}, &.{}, &owned, alloc, s));
 }
 
 test "exl3 MTP switch_mlp binds restacked trellis/suh/svh under the head prefix" {
@@ -1468,31 +1469,29 @@ test "exl3 MTP switch_mlp refuses a missing restacked tensor by MissingWeight" {
     }
     var buf: [256]u8 = undefined;
     const config = exl3SwitchBankConfig(.{ .n = 64 });
-    try t.expectError(error.MissingWeight, loadSwitchMlpBank(&w, &buf, "language_model.mtp", 0, true, &config, mlx.gpuStream()));
+    try expectError(error.MissingWeight, loadSwitchMlpBank(&w, &buf, "language_model.mtp", 0, true, &config, mlx.gpuStream()));
 }
 
 test "exl3 a trellis the kernels cannot decode refuses at load" {
-    const t = std.testing;
     const s = mlx.gpuStream();
     _ = try bindExl3SwitchBank(s, &[_]c_int{ 4, 8, 8, 48 }, .{ .n = 48 });
     _ = try bindExl3SwitchBank(s, &[_]c_int{ 4, 8, 8, 40 }, .{ .n = 40 });
     _ = try bindExl3SwitchBank(s, &[_]c_int{ 4, 8, 8, 44 }, .{ .n = 44 });
-    try t.expectError(error.Exl3TrellisGeometry, bindExl3SwitchBank(s, &[_]c_int{ 4, 8, 8, 130 }, .{ .n = 130 }));
-    try t.expectError(error.Exl3TrellisGeometry, bindExl3SwitchBank(s, &[_]c_int{ 4, 8, 8, 14 }, .{ .n = 14 }));
-    try t.expectError(error.Exl3TrellisGeometry, bindExl3SwitchBank(s, &[_]c_int{ 4, 8, 8, 41 }, .{ .n = 41 }));
-    try t.expectError(error.Exl3TrellisGeometry, bindExl3SwitchBank(s, &[_]c_int{ 4, 8, 64 }, .{ .n = 64 }));
+    try expectError(error.Exl3TrellisGeometry, bindExl3SwitchBank(s, &[_]c_int{ 4, 8, 8, 130 }, .{ .n = 130 }));
+    try expectError(error.Exl3TrellisGeometry, bindExl3SwitchBank(s, &[_]c_int{ 4, 8, 8, 14 }, .{ .n = 14 }));
+    try expectError(error.Exl3TrellisGeometry, bindExl3SwitchBank(s, &[_]c_int{ 4, 8, 8, 41 }, .{ .n = 41 }));
+    try expectError(error.Exl3TrellisGeometry, bindExl3SwitchBank(s, &[_]c_int{ 4, 8, 64 }, .{ .n = 64 }));
 }
 
 test "exl3 a trellis the config's rate or expert geometry does not name refuses at load" {
-    const t = std.testing;
     const s = mlx.gpuStream();
     // The streaming bill prices n from the config, so a shard WIDER than the
     // config names must never load; a narrower one is over-billed, not wrong.
-    try t.expectError(error.Exl3TrellisGeometry, bindExl3SwitchBank(s, &[_]c_int{ 4, 8, 8, 48 }, .{ .n = 40 }));
+    try expectError(error.Exl3TrellisGeometry, bindExl3SwitchBank(s, &[_]c_int{ 4, 8, 8, 48 }, .{ .n = 40 }));
     _ = try bindExl3SwitchBank(s, &[_]c_int{ 4, 8, 8, 40 }, .{ .n = 48 });
-    try t.expectError(error.Exl3TrellisGeometry, bindExl3SwitchBank(s, &[_]c_int{ 8, 8, 8, 64 }, .{ .n = 64 }));
-    try t.expectError(error.Exl3TrellisGeometry, bindExl3SwitchBank(s, &[_]c_int{ 4, 4, 8, 64 }, .{ .n = 64 }));
-    try t.expectError(error.Exl3TrellisGeometry, bindExl3SwitchBank(s, &[_]c_int{ 4, 8, 16, 64 }, .{ .n = 64 }));
+    try expectError(error.Exl3TrellisGeometry, bindExl3SwitchBank(s, &[_]c_int{ 8, 8, 8, 64 }, .{ .n = 64 }));
+    try expectError(error.Exl3TrellisGeometry, bindExl3SwitchBank(s, &[_]c_int{ 4, 4, 8, 64 }, .{ .n = 64 }));
+    try expectError(error.Exl3TrellisGeometry, bindExl3SwitchBank(s, &[_]c_int{ 4, 8, 16, 64 }, .{ .n = 64 }));
     _ = try bindExl3SwitchBank(s, &[_]c_int{ 4, 8, 8, 64 }, .{ .n = 64 });
 }
 
@@ -1610,7 +1609,7 @@ test "computeQuantParams resolves an fp override INSIDE the fp family (mxfp8 emb
     // A geometry that maps to no fp format we serve is refused loudly instead of silently falling back.
     const s_odd = try mk.arr(&.{ 2048, 21 }, .uint8, s);
     defer _ = mlx.mlx_array_free(s_odd);
-    try testing.expectError(error.InvalidQuantParams, computeQuantParams(&cfg, wl, s_odd, H));
+    try expectError(error.InvalidQuantParams, computeQuantParams(&cfg, wl, s_odd, H));
 
     // No inner-dim hint ⇒ ratio uniquely identifies mxfp8 (256) vs mxfp4 (128) even under an mxfp4/mxfp8 config.
     const qp_nohint_e = try computeQuantParams(&cfg, we, se, null);
@@ -2185,7 +2184,7 @@ test "sushi coder GPU grouped binders cover qwen mimo and MTP" {
         const key = try std.fmt.bufPrint(&buf, "{s}.layers.0.mlp.switch_mlp.down_proj.g1.trellis", .{prefix});
         try t.expectEqualSlices(c_int, &.{ 2, 8, 8, 32 }, mlx.getShape(w.get(key).?));
         cfg.num_experts_per_tok = 4;
-        try t.expectError(error.Exl3TopKExceedsExperts, loadSwitchMlpBank(&w, &buf, prefix, 0, true, &cfg, mlx.gpuStream()));
+        try expectError(error.Exl3TopKExceedsExperts, loadSwitchMlpBank(&w, &buf, prefix, 0, true, &cfg, mlx.gpuStream()));
     }
 }
 
@@ -2490,7 +2489,7 @@ test "maybeTransposeForBf16 leaves weight untouched and frees transposed array o
         owned.deinit(std.testing.allocator);
     }
     var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
-    try std.testing.expectError(error.OutOfMemory, maybeTransposeForBf16(&w, sc, &owned, failing.allocator(), s));
+    try expectError(error.OutOfMemory, maybeTransposeForBf16(&w, sc, &owned, failing.allocator(), s));
     try std.testing.expectEqual(orig_ctx, w.ctx);
     try std.testing.expectEqual(@as(usize, 0), owned.items.len);
 }
@@ -2520,7 +2519,7 @@ test "scaleTriple leaves arrays untouched on OOM and transfers cleanly on succes
             owned.deinit(std.testing.allocator);
         }
         var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
-        try std.testing.expectError(error.OutOfMemory, scaleTriple(&w, &sc, &bi, k, &owned, failing.allocator(), s));
+        try expectError(error.OutOfMemory, scaleTriple(&w, &sc, &bi, k, &owned, failing.allocator(), s));
         try std.testing.expectEqual(sc_ctx, sc.ctx);
         try std.testing.expectEqual(bi_ctx, bi.ctx);
         try std.testing.expectEqual(@as(usize, 0), owned.items.len);
@@ -2548,7 +2547,7 @@ test "scaleTriple leaves arrays untouched on OOM and transfers cleanly on succes
             owned.deinit(std.testing.allocator);
         }
         var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
-        try std.testing.expectError(error.OutOfMemory, scaleTriple(&w, &sc, &bi, k, &owned, failing.allocator(), s));
+        try expectError(error.OutOfMemory, scaleTriple(&w, &sc, &bi, k, &owned, failing.allocator(), s));
         try std.testing.expectEqual(w_ctx, w.ctx);
         try std.testing.expectEqual(@as(usize, 0), owned.items.len);
 
@@ -2575,7 +2574,7 @@ test "splitFusedQkvAsymRows frees current split cleanly on OOM without double-fr
                 owned.deinit(std.testing.allocator);
             }
             var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
-            try std.testing.expectError(error.OutOfMemory, splitFusedQkvAsymRows(fused, 2, 2, 2, transpose, &owned, failing.allocator(), s));
+            try expectError(error.OutOfMemory, splitFusedQkvAsymRows(fused, 2, 2, 2, transpose, &owned, failing.allocator(), s));
             try std.testing.expectEqual(@as(usize, 0), owned.items.len);
         }
         // Success path appends all 3 parts cleanly.
@@ -2616,49 +2615,49 @@ test "computeQuantParams and detectQuantBits reject corrupt geometry instead of 
     defer _ = mlx.mlx_array_free(w2d);
     const s1d = try mk.arr(&.{8}, .bfloat16, s);
     defer _ = mlx.mlx_array_free(s1d);
-    try testing.expectError(error.InvalidQuantParams, computeQuantParams(&cfg_affine, w1d, s2d, 512));
-    try testing.expectError(error.InvalidQuantParams, computeQuantParams(&cfg_affine, w2d, s1d, 512));
-    try testing.expectError(error.InvalidQuantParams, detectQuantBits(w1d, s2d, 64));
+    try expectError(error.InvalidQuantParams, computeQuantParams(&cfg_affine, w1d, s2d, 512));
+    try expectError(error.InvalidQuantParams, computeQuantParams(&cfg_affine, w2d, s1d, 512));
+    try expectError(error.InvalidQuantParams, detectQuantBits(w1d, s2d, 64));
 
     // Zero w_cols or zero s_cols: refused.
     const w0 = try mk.arr(&.{ 4, 0 }, .uint32, s);
     defer _ = mlx.mlx_array_free(w0);
     const s0 = try mk.arr(&.{ 4, 0 }, .bfloat16, s);
     defer _ = mlx.mlx_array_free(s0);
-    try testing.expectError(error.InvalidQuantParams, computeQuantParams(&cfg_affine, w0, s2d, 512));
-    try testing.expectError(error.InvalidQuantParams, computeQuantParams(&cfg_affine, w2d, s0, 512));
-    try testing.expectError(error.InvalidQuantParams, detectQuantBits(w0, s2d, 64));
-    try testing.expectError(error.InvalidQuantParams, detectQuantBits(w2d, s0, 64));
+    try expectError(error.InvalidQuantParams, computeQuantParams(&cfg_affine, w0, s2d, 512));
+    try expectError(error.InvalidQuantParams, computeQuantParams(&cfg_affine, w2d, s0, 512));
+    try expectError(error.InvalidQuantParams, detectQuantBits(w0, s2d, 64));
+    try expectError(error.InvalidQuantParams, detectQuantBits(w2d, s0, 64));
 
     // Zero in_dim hint: refused.
-    try testing.expectError(error.InvalidQuantParams, computeQuantParams(&cfg_affine, w2d, s2d, 0));
+    try expectError(error.InvalidQuantParams, computeQuantParams(&cfg_affine, w2d, s2d, 0));
 
     // Non-divisible w_cols * 32 % in_dim != 0: refused.
-    try testing.expectError(error.InvalidQuantParams, computeQuantParams(&cfg_affine, w2d, s2d, 500));
+    try expectError(error.InvalidQuantParams, computeQuantParams(&cfg_affine, w2d, s2d, 500));
 
     // Unsupported bits (7-bit: w_cols=112, s_cols=8, in_dim=512 -> 112*32/512 = 7): refused.
     const w7 = try mk.arr(&.{ 4, 112 }, .uint32, s);
     defer _ = mlx.mlx_array_free(w7);
-    try testing.expectError(error.InvalidQuantParams, computeQuantParams(&cfg_affine, w7, s2d, 512));
-    try testing.expectError(error.InvalidQuantParams, computeQuantParams(&cfg_affine, w7, s2d, null));
-    try testing.expectError(error.InvalidQuantParams, detectQuantBits(w7, s2d, 64));
+    try expectError(error.InvalidQuantParams, computeQuantParams(&cfg_affine, w7, s2d, 512));
+    try expectError(error.InvalidQuantParams, computeQuantParams(&cfg_affine, w7, s2d, null));
+    try expectError(error.InvalidQuantParams, detectQuantBits(w7, s2d, 64));
 
     // Unsupported group size (gs=48: in_dim=384, s_cols=8, w_cols=48 -> bits=4, gs=48): refused.
     const w_gs48 = try mk.arr(&.{ 4, 48 }, .uint32, s);
     defer _ = mlx.mlx_array_free(w_gs48);
-    try testing.expectError(error.InvalidQuantParams, computeQuantParams(&cfg_affine, w_gs48, s2d, 384));
-    try testing.expectError(error.InvalidQuantParams, detectQuantBits(w_gs48, s2d, 48));
+    try expectError(error.InvalidQuantParams, computeQuantParams(&cfg_affine, w_gs48, s2d, 384));
+    try expectError(error.InvalidQuantParams, detectQuantBits(w_gs48, s2d, 48));
 
     // Mismatched in_dim vs s_cols (in_dim=512, s_cols=12 -> 512 % 12 != 0): refused.
     const s_bad = try mk.arr(&.{ 4, 12 }, .bfloat16, s);
     defer _ = mlx.mlx_array_free(s_bad);
-    try testing.expectError(error.InvalidQuantParams, computeQuantParams(&cfg_affine, w2d, s_bad, 512));
+    try expectError(error.InvalidQuantParams, computeQuantParams(&cfg_affine, w2d, s_bad, 512));
 
     // Corrupt FP scales geometry (uint8 scales with non-divisible or invalid ratio): refused.
     const sf_bad = try mk.arr(&.{ 4, 7 }, .uint8, s);
     defer _ = mlx.mlx_array_free(sf_bad);
-    try testing.expectError(error.InvalidQuantParams, computeQuantParams(&cfg_fp, w2d, sf_bad, 512));
-    try testing.expectError(error.InvalidQuantParams, computeQuantParams(&cfg_fp, w2d, sf_bad, null));
+    try expectError(error.InvalidQuantParams, computeQuantParams(&cfg_fp, w2d, sf_bad, 512));
+    try expectError(error.InvalidQuantParams, computeQuantParams(&cfg_fp, w2d, sf_bad, null));
 
     // Unique unhinted affine geometry (8-bit/gs-128: w_cols*32/s_cols = 1024) under a gs-64 config
     // still resolves uniquely to {8, 128} instead of failing or truncating to bits=16.
@@ -2674,19 +2673,19 @@ test "computeQuantParams and detectQuantBits reject corrupt geometry instead of 
     // Non-float scales dtype (e.g. int32 / uint16): refused.
     const s_i32 = try mk.arr(&.{ 4, 8 }, .int32, s);
     defer _ = mlx.mlx_array_free(s_i32);
-    try testing.expectError(error.InvalidQuantParams, computeQuantParams(&cfg_affine, w2d, s_i32, 512));
-    try testing.expectError(error.InvalidQuantParams, computeQuantParams(&cfg_affine, w2d, s_i32, null));
-    try testing.expectError(error.InvalidQuantParams, detectQuantBits(w2d, s_i32, 64));
+    try expectError(error.InvalidQuantParams, computeQuantParams(&cfg_affine, w2d, s_i32, 512));
+    try expectError(error.InvalidQuantParams, computeQuantParams(&cfg_affine, w2d, s_i32, null));
+    try expectError(error.InvalidQuantParams, detectQuantBits(w2d, s_i32, 64));
 
     // Mismatched leading dimensions or rank between weight and scales: refused.
     const s_bad_rows = try mk.arr(&.{ 8, 8 }, .bfloat16, s);
     defer _ = mlx.mlx_array_free(s_bad_rows);
     const s_3d = try mk.arr(&.{ 1, 4, 8 }, .bfloat16, s);
     defer _ = mlx.mlx_array_free(s_3d);
-    try testing.expectError(error.InvalidQuantParams, computeQuantParams(&cfg_affine, w2d, s_bad_rows, 512));
-    try testing.expectError(error.InvalidQuantParams, computeQuantParams(&cfg_affine, w2d, s_3d, 512));
-    try testing.expectError(error.InvalidQuantParams, detectQuantBits(w2d, s_bad_rows, 64));
-    try testing.expectError(error.InvalidQuantParams, detectQuantBits(w2d, s_3d, 64));
+    try expectError(error.InvalidQuantParams, computeQuantParams(&cfg_affine, w2d, s_bad_rows, 512));
+    try expectError(error.InvalidQuantParams, computeQuantParams(&cfg_affine, w2d, s_3d, 512));
+    try expectError(error.InvalidQuantParams, detectQuantBits(w2d, s_bad_rows, 64));
+    try expectError(error.InvalidQuantParams, detectQuantBits(w2d, s_3d, 64));
 
     // Unhinted mxfp4 (ratio = 4 * 32 = 128) and mxfp8 (ratio = 8 * 32 = 256) inside an affine config
     // match the hinted branch instead of falsely rejecting mxfp4.
@@ -3008,7 +3007,7 @@ test "Cooler indexed switch bank drops each copied group and pins the fourth lay
             mlx.fault.arm(10);
             const result = loadSwitchMlpBankIndexed(&weights, &buf, "model", 3, true, &cfg, stream, &index);
             mlx.fault.disarm();
-            try testing.expectError(error.MlxError, result);
+            try expectError(error.MlxError, result);
             try testing.expect(mlx.fault.didFire());
             try testing.expectEqual(baseline + 9, model_weights.ownedRegionCount());
             for (index.layerEntries(3)) |ref| {

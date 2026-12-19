@@ -5,6 +5,7 @@
 
 const std = @import("std");
 const spec_kind = @import("spec_kind.zig");
+const expectError = @import("test_expect.zig").expectError;
 const testing = std.testing;
 
 /// Slots one batched forward can carry; the tail decodes serial this tick.
@@ -1641,7 +1642,7 @@ test "decode share: parse takes 0 to 0.9 and rejects anything else" {
     try testing.expectEqual(@as(f32, 0.5), try parseDecodeShare("0.5"));
     try testing.expectEqual(PREFILL_DECODE_SHARE_MAX, try parseDecodeShare("0.9"));
     for ([_][]const u8{ "", "abc", "nan", "inf", "0.95", "1", "-0.3", "0.5x" }) |bad| {
-        try testing.expectError(error.InvalidDecodeShare, parseDecodeShare(bad));
+        try expectError(error.InvalidDecodeShare, parseDecodeShare(bad));
     }
 }
 

@@ -17,6 +17,7 @@ const step5_offload = @import("step5_offload.zig");
 const step5_plan = @import("step5_plan.zig");
 const step5_state = @import("step5_state.zig");
 const step5_stq = @import("step5_stq.zig");
+const expectError = @import("../test_expect.zig").expectError;
 const Trunk = trunk.Trunk;
 
 pub const model_types = chat.model_types;
@@ -719,7 +720,7 @@ test "step5 arch: planRecord refuses keeps_tower without vision weights and avoi
     xfm.arch_state.step5.model = &m;
     xfm.arch_state.step5.loader_weights = &w;
 
-    try std.testing.expectError(error.Step5TowerUnbilled, planRecord(&xfm, null));
+    try expectError(error.Step5TowerUnbilled, planRecord(&xfm, null));
 
     const kv = @import("../kv_quant.zig").KVQuantConfig.engine_default;
     const before_mark = archWarmMarker(@splat('0'), &xfm.config, 1, kv, &.{});
@@ -837,6 +838,6 @@ test "step5 arch: kvWidth refuses quantized KV when head_dim is not divisible by
     _ = try kvWidth(kv_mod.KVQuantConfig.affine(8), 192);
     _ = try kvWidth(kv_mod.KVQuantConfig.affine(6), 192);
     _ = try kvWidth(kv_mod.KVQuantConfig.affine(4), 192);
-    try std.testing.expectError(error.Step5KvWidthUnsupported, kvWidth(kv_mod.KVQuantConfig.affine(8), 96));
-    try std.testing.expectError(error.Step5KvWidthUnsupported, kvWidth(kv_mod.KVQuantConfig.affine(4), 32));
+    try expectError(error.Step5KvWidthUnsupported, kvWidth(kv_mod.KVQuantConfig.affine(8), 96));
+    try expectError(error.Step5KvWidthUnsupported, kvWidth(kv_mod.KVQuantConfig.affine(4), 32));
 }

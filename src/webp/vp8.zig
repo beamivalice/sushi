@@ -10,6 +10,7 @@ const tables = @import("vp8_tables.zig");
 const pred = @import("vp8_pred.zig");
 const filter = @import("vp8_filter.zig");
 const yuv = @import("vp8_yuv.zig");
+const expectError = @import("test_expect.zig").expectError;
 
 const BoolDecoder = vp8_bool.BoolDecoder;
 const YMode = tables.YMode;
@@ -631,15 +632,15 @@ test {
 }
 
 test "parseHeader rejects truncated, interframe, bad sync, and zero dimensions" {
-    try std.testing.expectError(error.Truncated, parseHeader(&.{ 0, 0, 0 }));
+    try expectError(error.Truncated, parseHeader(&.{ 0, 0, 0 }));
     // Interframe bit set (bit 0 = 1)
-    try std.testing.expectError(error.UnsupportedFormat, parseHeader(&.{ 0x01, 0, 0, 0x9d, 0x01, 0x2a, 16, 0, 16, 0 }));
+    try expectError(error.UnsupportedFormat, parseHeader(&.{ 0x01, 0, 0, 0x9d, 0x01, 0x2a, 16, 0, 16, 0 }));
     // show_frame == 0 (non-displayable frame)
-    try std.testing.expectError(error.UnsupportedFormat, parseHeader(&.{ 0x00, 0, 0, 0x9d, 0x01, 0x2a, 16, 0, 16, 0 }));
+    try expectError(error.UnsupportedFormat, parseHeader(&.{ 0x00, 0, 0, 0x9d, 0x01, 0x2a, 16, 0, 16, 0 }));
     // Bad sync code
-    try std.testing.expectError(error.InvalidHeader, parseHeader(&.{ 0x10, 0, 0, 0x9d, 0x01, 0x2b, 16, 0, 16, 0 }));
+    try expectError(error.InvalidHeader, parseHeader(&.{ 0x10, 0, 0, 0x9d, 0x01, 0x2b, 16, 0, 16, 0 }));
     // Zero width
-    try std.testing.expectError(error.InvalidHeader, parseHeader(&.{ 0x10, 0, 0, 0x9d, 0x01, 0x2a, 0, 0, 16, 0 }));
+    try expectError(error.InvalidHeader, parseHeader(&.{ 0x10, 0, 0, 0x9d, 0x01, 0x2a, 0, 0, 16, 0 }));
     // Valid 640x480 keyframe header
     const hdr = [_]u8{ 0x30, 0x01, 0x00, 0x9d, 0x01, 0x2a, 0x80, 0x02, 0xe0, 0x01 };
     const dims = try parseHeader(&hdr);
@@ -688,10 +689,10 @@ test "decode 4x4 VP8 fixture matches dwebp bit-exact, merges alpha, and survives
     try std.testing.expectEqualSlices(u8, &expected_rgb, &out_rgb);
 
     // BufferTooSmall checks
-    try std.testing.expectError(error.BufferTooSmall, decode(std.testing.allocator, &chunk, null, out_rgb[0..47], .rgb));
+    try expectError(error.BufferTooSmall, decode(std.testing.allocator, &chunk, null, out_rgb[0..47], .rgb));
     var out_rgba: [64]u8 = undefined;
     var short_alpha: [15]u8 = @splat(128);
-    try std.testing.expectError(error.BufferTooSmall, decode(std.testing.allocator, &chunk, &short_alpha, &out_rgba, .rgba));
+    try expectError(error.BufferTooSmall, decode(std.testing.allocator, &chunk, &short_alpha, &out_rgba, .rgba));
 
     // RGBA with explicit alpha and with null alpha (opaque 255)
     const alpha = [_]u8{ 0, 17, 34, 51, 68, 85, 102, 119, 136, 153, 170, 187, 204, 221, 238, 255 };
@@ -791,7 +792,7 @@ test "VP8 rejects 0-byte token partition, truncated part0, and show_frame == 0" 
     };
 
     var out: [32 * 32 * 3]u8 = undefined;
-    try std.testing.expectError(error.Truncated, decode(std.testing.allocator, &vp8_32x32_empty_tok_part, null, &out, .rgb));
-    try std.testing.expectError(error.Truncated, decode(std.testing.allocator, &vp8_real_cwebp_part0_trunc, null, &out, .rgb));
-    try std.testing.expectError(error.UnsupportedFormat, parseHeader(&vp8_show_frame_0));
+    try expectError(error.Truncated, decode(std.testing.allocator, &vp8_32x32_empty_tok_part, null, &out, .rgb));
+    try expectError(error.Truncated, decode(std.testing.allocator, &vp8_real_cwebp_part0_trunc, null, &out, .rgb));
+    try expectError(error.UnsupportedFormat, parseHeader(&vp8_show_frame_0));
 }

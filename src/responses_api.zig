@@ -36,6 +36,7 @@ const trunk = @import("trunk.zig");
 const reply_mod = @import("reply.zig");
 const tool_progress = @import("tool_progress.zig");
 const server_state = @import("server_state.zig");
+const expectError = @import("test_expect.zig").expectError;
 
 const LoadedModel = model_registry_mod.LoadedModel;
 const Conn = http_conn.Conn;
@@ -2905,7 +2906,7 @@ test "storeResponse OOM in store.put and every earlier allocation frees once wit
         var store_fail = std.testing.FailingAllocator.init(testing.allocator, .{ .fail_index = 0 });
         var store = responses_mod.ResponseStore.init(testing.io, store_fail.allocator(), 4);
         defer store.deinit();
-        try testing.expectError(error.OutOfMemory, storeResponse(
+        try expectError(error.OutOfMemory, storeResponse(
             testing.io,
             testing.allocator,
             .{ .store = &store },
@@ -4653,7 +4654,7 @@ test "responses live_tool_gate: responsesCallDropped handles same-name, differen
             for (emitted_tcs.items) |tc| a.free(tc.id);
             emitted_tcs.deinit(a);
         }
-        try testing.expectError(
+        try expectError(
             error.OpenedCallMoved,
             emitResponsesOutputItems(a, &wire.conn, &seq_num, true, parsed_tools.value, &sink, &rs.tool_stream, &out_buf, &emitted_tcs, split.reasoning_content, null, reply_calls),
         );
@@ -5158,7 +5159,7 @@ test "M-38: ResponsesSink.emitEvents does not double-free call_item_id on mid-st
     };
     // 1st write (output_item.added) succeeds and transfers `id` to `sink.call_item_id`;
     // 2nd write (function_call_arguments.delta) fails — errdefer must NOT free `id` again.
-    try testing.expectError(error.BrokenPipe, sink.emitEvents(&evs));
+    try expectError(error.BrokenPipe, sink.emitEvents(&evs));
     try testing.expect(sink.call_item_id != null);
 }
 

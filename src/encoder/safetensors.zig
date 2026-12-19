@@ -1,4 +1,5 @@
 const std = @import("std");
+const expectError = @import("test_expect.zig").expectError;
 
 pub const pinpass = aligned(@embedFile("fixtures/exl3_encode_pinpass.safetensors"));
 pub const tensor = aligned(@embedFile("fixtures/exl3_encode_tensor.safetensors"));
@@ -180,7 +181,7 @@ test "safetensors: parse frees already-parsed tensors and metadata on mid-parse 
         try buf.appendSlice(t.allocator, &len_buf);
         try buf.appendSlice(t.allocator, hdr);
         try buf.appendSlice(t.allocator, &.{ 0, 0, 0, 0 });
-        try t.expectError(error.TruncatedSafetensors, parse(t.allocator, buf.items));
+        try expectError(error.TruncatedSafetensors, parse(t.allocator, buf.items));
     }
 }
 
@@ -235,7 +236,7 @@ test "safetensors: parse refuses data_offsets that are not a whole number of ele
     for (cases) |hdr| {
         const buf = try image(t.allocator, hdr, &.{ 0, 0, 0, 0, 0, 0, 0, 0 });
         defer t.allocator.free(buf);
-        try t.expectError(error.BadSafetensorsHeader, parse(t.allocator, buf));
+        try expectError(error.BadSafetensorsHeader, parse(t.allocator, buf));
     }
 }
 
@@ -248,9 +249,9 @@ test "safetensors: trySlice rejects misaligned views and bad element byte length
         defer t.allocator.free(buf);
         var f = try parse(t.allocator, buf);
         defer f.deinit(t.allocator);
-        try t.expectError(error.MisalignedTensor, trySlice(f32, f.tensors.get("a").?));
+        try expectError(error.MisalignedTensor, trySlice(f32, f.tensors.get("a").?));
         // Length not divisible by @sizeOf(f32) (2 bytes vs 4).
-        try t.expectError(error.BadTensorLength, trySlice(f32, f.tensors.get("b").?));
+        try expectError(error.BadTensorLength, trySlice(f32, f.tensors.get("b").?));
         // 1-byte element slice still succeeds.
         try t.expectEqualSlices(u8, &.{ 1, 2 }, try trySlice(u8, f.tensors.get("b").?));
     }
@@ -265,8 +266,8 @@ test "safetensors: trySlice rejects misaligned views and bad element byte length
         @memcpy(shifted[1..], img);
         var f = try parse(t.allocator, shifted[1..]);
         defer f.deinit(t.allocator);
-        try t.expectError(error.MisalignedTensor, trySlice(f32, f.tensors.get("a").?));
-        try t.expectError(error.BadTensorLength, trySlice(u64, f.tensors.get("a").?));
+        try expectError(error.MisalignedTensor, trySlice(f32, f.tensors.get("a").?));
+        try expectError(error.BadTensorLength, trySlice(u64, f.tensors.get("a").?));
     }
 }
 

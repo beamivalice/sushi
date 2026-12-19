@@ -14,6 +14,7 @@ const disk_format = @import("disk_format.zig");
 const kv_disk_fs = @import("kv_disk_fs.zig");
 const types = @import("kv_disk_types.zig");
 const kv_store = @import("kv_offload/store.zig");
+const expectError = @import("test_expect.zig").expectError;
 
 const IndexEntry = types.IndexEntry;
 const HeldPoint = types.HeldPoint;
@@ -2928,7 +2929,7 @@ test "proof(DiskRestoreLedger.reader_limit): KvpPins.pin rejects u32 reader over
     var pins: KvpPins = .{};
     try pins.pin(7);
     pins.counts[0] = std.math.maxInt(u32);
-    try t.expectError(error.TooManyKvpReaders, pins.pin(7));
+    try expectError(error.TooManyKvpReaders, pins.pin(7));
     try t.expectEqual(std.math.maxInt(u32), pins.count(7));
     try t.expectEqual(@as(usize, 1), pins.used);
 }

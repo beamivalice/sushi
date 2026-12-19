@@ -6,6 +6,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const utf8_seq = @import("utf8_seq.zig");
 const reply_tags = @import("../reply_tags.zig");
+const expectError = @import("../test_expect.zig").expectError;
 
 /// `{f}` writes `s` quoted and escaped; invalid UTF-8 sequences become U+FFFD and
 /// every control byte < 0x20 is escaped.
@@ -1025,13 +1026,13 @@ test "JsonWriter: non-finite floats emit RFC 8259 null, depth overflow/underflow
         var buf: [256]u8 = undefined;
         var w: std.Io.Writer = .fixed(&buf);
         var jw = JsonWriter.init(&w);
-        try testing.expectError(error.WriteFailed, jw.endObject());
-        try testing.expectError(error.WriteFailed, jw.endArray());
+        try expectError(error.WriteFailed, jw.endObject());
+        try expectError(error.WriteFailed, jw.endArray());
         for (0..JsonWriter.max_depth) |_| try jw.beginArray();
-        try testing.expectError(error.WriteFailed, jw.beginArray());
-        try testing.expectError(error.WriteFailed, jw.beginObject());
+        try expectError(error.WriteFailed, jw.beginArray());
+        try expectError(error.WriteFailed, jw.beginObject());
         for (0..JsonWriter.max_depth) |_| try jw.endArray();
-        try testing.expectError(error.WriteFailed, jw.endArray());
+        try expectError(error.WriteFailed, jw.endArray());
     }
 
     // 3) writeAllocating maps Allocating drain OOM (`error.WriteFailed`) strictly to `error.OutOfMemory` with zero leaks.
@@ -1046,6 +1047,6 @@ test "JsonWriter: non-finite floats emit RFC 8259 null, depth overflow/underflow
                 try jw.endObject();
             }
         }.build);
-        try testing.expectError(error.OutOfMemory, res);
+        try expectError(error.OutOfMemory, res);
     }
 }

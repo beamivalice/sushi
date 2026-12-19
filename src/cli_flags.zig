@@ -33,6 +33,7 @@ const script_ban = @import("text/script_ban.zig");
 const kv_offload_types = @import("kv_offload/types.zig");
 const log = @import("log.zig");
 const sleep_inhibit_mod = @import("sleep_inhibit.zig");
+const expectError = @import("test_expect.zig").expectError;
 
 pub const DEFAULT_MODEL_DIR = ""; // pass --model <path> to specify
 
@@ -1016,8 +1017,8 @@ pub fn parseSizeArg(s: []const u8) !u64 {
 test "parseSizeArg refuses a size that overflows 64 bits instead of wrapping it" {
     try std.testing.expectEqual(@as(u64, 3 * 1024 * 1024 * 1024), try parseSizeArg("3GB"));
     try std.testing.expectEqual(@as(u64, 0), try parseSizeArg("off"));
-    try std.testing.expectError(error.InvalidSize, parseSizeArg("99999999999999999GB"));
-    try std.testing.expectError(error.InvalidSize, parseSizeArg("x"));
+    try expectError(error.InvalidSize, parseSizeArg("99999999999999999GB"));
+    try expectError(error.InvalidSize, parseSizeArg("x"));
 }
 
 test "both boot modes build their server defaults from the same launch flags" {
@@ -1304,13 +1305,13 @@ test "L-47: parseMaxConcurrent enforces 1..MAX_CONCURRENT_CAP so cap + 32 cannot
     try std.testing.expectEqual(@as(u32, 1), try parseMaxConcurrent("1"));
     try std.testing.expectEqual(@as(u32, 16), try parseMaxConcurrent("16"));
     try std.testing.expectEqual(MAX_CONCURRENT_CAP, try parseMaxConcurrent("4096"));
-    try std.testing.expectError(error.BelowMin, parseMaxConcurrent("0"));
-    try std.testing.expectError(error.AboveMax, parseMaxConcurrent("4097"));
-    try std.testing.expectError(error.AboveMax, parseMaxConcurrent("4294967295"));
-    try std.testing.expectError(error.Invalid, parseMaxConcurrent("-1"));
-    try std.testing.expectError(error.Invalid, parseMaxConcurrent("abc"));
-    try std.testing.expectError(error.Invalid, parseMaxConcurrent("+4"));
-    try std.testing.expectError(error.Invalid, parseMaxConcurrent("1_6"));
+    try expectError(error.BelowMin, parseMaxConcurrent("0"));
+    try expectError(error.AboveMax, parseMaxConcurrent("4097"));
+    try expectError(error.AboveMax, parseMaxConcurrent("4294967295"));
+    try expectError(error.Invalid, parseMaxConcurrent("-1"));
+    try expectError(error.Invalid, parseMaxConcurrent("abc"));
+    try expectError(error.Invalid, parseMaxConcurrent("+4"));
+    try expectError(error.Invalid, parseMaxConcurrent("1_6"));
 }
 
 test "launch flags: in-process parser refuses missing values (including key-file and MCP flags), bad values, unknown flags, and removed flags" {
@@ -1551,7 +1552,7 @@ test "launch flags: in-process validation refuses cross-flag conflicts" {
             else => return error.TestUnexpectedResult,
         }
         // A host that runs the serve in its own process lives on past a refusal: it returns, never exits.
-        try std.testing.expectError(error.RefusalLogged, validateAndFinalize(a, io, &parsed, base_ctx));
+        try expectError(error.RefusalLogged, validateAndFinalize(a, io, &parsed, base_ctx));
     }
 
     // --prefill-chunk-min above --prefill-chunk-max.

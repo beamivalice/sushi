@@ -18,6 +18,7 @@ const pair = @import("pair_search.zig");
 const hess = @import("hessians.zig");
 const ctx = @import("metal_ctx.zig");
 const ops = @import("metal_ops.zig");
+const expectError = @import("test_expect.zig").expectError;
 const decoder = format.Decode{ .codebook = .pair1, .table = api.codebook_tables.indexOf("pair1-w16-v1") };
 const Config = struct { num_experts: usize, num_experts_per_tok: usize, expert_latent_dim: usize, expert_hidden_dim: usize };
 const Capture = struct {
@@ -978,7 +979,7 @@ test "M5 PAIR1 tiny layer round trip, router order, FAST6 heads and resume" {
     try t.expectEqual(before.inode, after.inode);
     try t.expectEqual(before.mtime, after.mtime);
     try out.writeFile(io, .{ .sub_path = "consolidated-00002.safetensors", .data = "truncated" });
-    try t.expectError(error.ResumeMismatch, pack(t.allocator, io, dir, dir, out, 1, true, .{}));
+    try expectError(error.ResumeMismatch, pack(t.allocator, io, dir, dir, out, 1, true, .{}));
 }
 
 test "M5 PAIR1 Fisher normalization excludes dead padding" {
@@ -1025,9 +1026,9 @@ test "M5 PAIR1 CPU dead banks preserve asymmetric metadata and resume identity" 
     try t.expectEqualSlices(u32, &.{ 2, 128, 36, 28 }, try readTyped(u32, &src, a, "mtp_layers.0.experts.pair1_meta"));
     try t.expectEqualSlices(usize, &.{ 2, 4, 8, 2, 40 }, src.entries.get("layers.2.experts.g0.w1.trellis_pm").?.desc.shape);
     try t.expectEqualSlices(usize, &.{ 2, 4, 8, 2, 24 }, src.entries.get("layers.2.experts.g0.w2.trellis_pm").?.desc.shape);
-    try t.expectError(error.ResumeMismatch, pack(t.allocator, io, dir, dir, out, 1, true, .{ .scrub_floor = .on, .w1_bonus_n = 16 }));
-    try t.expectError(error.ResumeMismatch, pack(t.allocator, io, dir, dir, out, 1, true, .{ .target_tenths = 24, .w1_bonus_n = 16 }));
-    try t.expectError(error.ResumeMismatch, pack(t.allocator, io, dir, dir, out, 1, true, .{}));
+    try expectError(error.ResumeMismatch, pack(t.allocator, io, dir, dir, out, 1, true, .{ .scrub_floor = .on, .w1_bonus_n = 16 }));
+    try expectError(error.ResumeMismatch, pack(t.allocator, io, dir, dir, out, 1, true, .{ .target_tenths = 24, .w1_bonus_n = 16 }));
+    try expectError(error.ResumeMismatch, pack(t.allocator, io, dir, dir, out, 1, true, .{}));
 }
 
 test "M5 PAIR1 CPU batch limits account for routed rows and partial banks" {

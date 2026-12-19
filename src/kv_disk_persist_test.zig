@@ -10,6 +10,7 @@ const kv_disk_fs = @import("kv_disk_fs.zig");
 const safetensors = @import("safetensors.zig");
 const disk = @import("kv_disk_cache.zig");
 const util = @import("kv_disk_helpers_test.zig");
+const expectError = @import("test_expect.zig").expectError;
 
 const KVCache = trunk.KVCache;
 const SSMCacheEntry = trunk.SSMCacheEntry;
@@ -1360,7 +1361,7 @@ test "DiskTier: a swallowed commit failure drops the latch it raised and keeps a
     // Arm a LATCHING fault at the N-th checked op after this line; the commit
     // must reach it (fired) and its errdefer must clear the latched message.
     mlx.armLatchingFaultForTest(3);
-    try testing.expectError(error.MlxError, tier.appendCommit(cache.entries, cache.step, cache.config, &tokens, false, &cps, s));
+    try expectError(error.MlxError, tier.appendCommit(cache.entries, cache.step, cache.config, &tokens, false, &cps, s));
     const fired_own = mlx.latchingFaultFiredForTest();
     const pending_own = mlx.errorPending();
     mlx.armLatchingFaultForTest(0);
@@ -1493,7 +1494,7 @@ test "DiskTier: the staged encoder carries __metadata__, and refuses a value it 
 
     // A value with a quote would produce a header a reader cannot parse.
     const bad = [_]DiskTier.MetaPair{.{ .key = "init", .value = "0\",\"x" }};
-    try testing.expectError(error.DiskCacheBadMetadata, tier.encodeNamed(list.items, &bad));
+    try expectError(error.DiskCacheBadMetadata, tier.encodeNamed(list.items, &bad));
 }
 
 test "DiskTier: a writer-armed commit lands the whole entry in bounded pieces, in one call" {
@@ -2649,7 +2650,7 @@ test "kv_disk_persist: linkPointInto rejects duplicate pos and pending source fi
     tier.total_bytes = 28;
 
     // Duplicate pos 512 must NOT insert a second copy or double-bill bytes.
-    try testing.expectError(error.PointAlreadyListed, tier.linkPointInto(1, 1, 512, 14));
+    try expectError(error.PointAlreadyListed, tier.linkPointInto(1, 1, 512, 14));
     try testing.expectEqual(@as(usize, 1), tier.entries.items[1].ssm_positions.len);
     try testing.expectEqual(@as(u64, 28), tier.total_bytes);
 
@@ -2659,7 +2660,7 @@ test "kv_disk_persist: linkPointInto rejects duplicate pos and pending source fi
     const pending_path = try std.fmt.allocPrint(testing.allocator, "{s}/s0000516.safetensors", .{dir1});
     const pending_bytes = try testing.allocator.dupe(u8, "pendingpointdata");
     try tier.fs.stageBytes(tier.writer.?, pending_path, pending_bytes, .ssm);
-    try testing.expectError(error.PointNotLanded, tier.linkPointInto(1, 1, 516, 16));
+    try expectError(error.PointNotLanded, tier.linkPointInto(1, 1, 516, 16));
     tier.writer.?.setPaused(false);
     tier.drainWriter();
 
@@ -2700,7 +2701,7 @@ test "kv_disk_persist: appendSsmOnly frees qsa_segs on writeMeta failure" {
         .last_used = 1,
     });
     // appendSsmOnly dupes qsa_segs inside persistQsaHistory, then fails in writeMeta; testing.allocator catches any leak!
-    try testing.expectError(error.NoSpaceLeft, tier.appendSsmOnly(0, null, null, null, &.{}, s));
+    try expectError(error.NoSpaceLeft, tier.appendSsmOnly(0, null, null, null, &.{}, s));
 }
 
 test "kv_disk_persist: appendCommitWith uses max(restored.rows, rows_base) as landed so superseded off-grid points are pruned" {
@@ -3250,7 +3251,7 @@ test "L-82: failed index commit keeps prior ring restore-point files intact on d
 
         // Extending to 1536 wants a 9th ring file, which causes retention to drop one prior ring file.
         const rc_next: disk.RingCommit = .{ .window = 64 };
-        try testing.expectError(error.NoSpaceLeft, tier.appendCommitWithRing(cache.entries, 1536, cache.config, tokens[0..1536], false, null, null, null, rc_next, s));
+        try expectError(error.NoSpaceLeft, tier.appendCommitWithRing(cache.entries, 1536, cache.config, tokens[0..1536], false, null, null, null, rc_next, s));
 
         // ALL 8 prior ring files must STILL exist intact on disk because the index commit failed!
         for (initial_positions) |pos| {
@@ -3309,7 +3310,7 @@ test "L-82: failed index commit keeps prior SSM restore-point files intact on di
         tier.fs.vfs.fail_write_substr = "meta.json";
         defer tier.fs.vfs.fail_write_substr = null;
 
-        try testing.expectError(error.NoSpaceLeft, tier.appendCommit(cache.entries, 640, cache.config, tokens[0..640], false, &cps2, s));
+        try expectError(error.NoSpaceLeft, tier.appendCommit(cache.entries, 640, cache.config, tokens[0..640], false, &cps2, s));
 
         // Prior restore-point files s0000128 and s0000256 MUST still exist intact on disk!
         for ([_]u32{ 128, 256 }) |pos| {
@@ -3407,7 +3408,7 @@ test "R3S-06: failed appendSsmOnly does not leak unlisted ghost held points in D
     var cp2 = try trunk.captureSsmCheckpoint(testing.allocator, &ssm2, 560, s);
     defer cp2.deinit(testing.allocator);
 
-    try testing.expectError(error.DiskCacheBadShape, tier.appendSsmOnly(0, &.{cp2}, null, null, &.{bad_ring}, s));
+    try expectError(error.DiskCacheBadShape, tier.appendSsmOnly(0, &.{cp2}, null, null, &.{bad_ring}, s));
     try testing.expect(tier.heldIndex(id, 560) == null);
     try testing.expectEqual(held_before, tier.held.items.len);
     try testing.expectEqual(held_bytes_before, tier.held_bytes);
@@ -3450,7 +3451,7 @@ test "R3S-06: failed extend commit rolls back newly held points in DiskTier.held
     var cp2 = try trunk.captureSsmCheckpoint(testing.allocator, &ssm2, 600, s);
     defer cp2.deinit(testing.allocator);
 
-    try testing.expectError(error.NoSpaceLeft, tier.appendCommit(cache.entries, 640, cache.config, tokens[0..640], false, &.{ cp1, cp2 }, s));
+    try expectError(error.NoSpaceLeft, tier.appendCommit(cache.entries, 640, cache.config, tokens[0..640], false, &.{ cp1, cp2 }, s));
     try testing.expect(tier.heldIndex(id, 600) == null);
     try testing.expectEqual(held_before, tier.held.items.len);
     try testing.expectEqual(held_bytes_before, tier.held_bytes);

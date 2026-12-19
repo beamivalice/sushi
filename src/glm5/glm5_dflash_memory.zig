@@ -1,5 +1,6 @@
 //! Conservative live scratch bounds for branch-local MLA views.
 const std = @import("std");
+const expectError = @import("../test_expect.zig").expectError;
 pub const limit_bytes: usize = 256 * 1024 * 1024;
 /// Trees up to this many rows read the committed latent plus an ancestry overlay.
 pub const overlay_rows: usize = @import("glm5_attention_overlay.zig").max_rows;
@@ -50,7 +51,7 @@ test "GLM DFlash overlay trees keep every overlay branch at a full-context reser
     // The B3 batch keeps its three branches beside either arm's native scratch.
     const three = try plan(7585, 946432, 236608, 512, 128, 64, 3, 2);
     try std.testing.expect(three.live_bytes + @import("glm5_attention_decode_batch.zig").scratchLimit() <= limit_bytes);
-    try std.testing.expectError(error.GlmTreeScratchLimit, plan(7585, 946432, 236608, 512, 128, 64, overlay_rows + 1, 2));
+    try expectError(error.GlmTreeScratchLimit, plan(7585, 946432, 236608, 512, 128, 64, overlay_rows + 1, 2));
     // An eight-row chain keeps all its branches beside the wider native scratch.
     const decode = @import("glm5_attention_decode_batch.zig");
     for (5..overlay_rows + 1) |rows| {
@@ -77,7 +78,7 @@ test "GLM DFlash MLA scratch covers cache copies and batches only what fits" {
     try std.testing.expect(boundary.live_bytes <= limit_bytes);
     const room = try plan(65400, 65536, 16384, 512, 128, 64, 16, 2);
     try std.testing.expect(room.branches > boundary.branches);
-    try std.testing.expectError(error.GlmTreeScratchLimit, plan(131072, 131072, 32768, 512, 128, 64, 16, 2));
-    try std.testing.expectError(error.InvalidGlmDraftShape, plan(32, 16, 256, 512, 128, 64, 4, 2));
-    try std.testing.expectError(error.InvalidGlmDraftShape, plan(32, 256, 256, 512, 128, 64, 17, 2));
+    try expectError(error.GlmTreeScratchLimit, plan(131072, 131072, 32768, 512, 128, 64, 16, 2));
+    try expectError(error.InvalidGlmDraftShape, plan(32, 16, 256, 512, 128, 64, 4, 2));
+    try expectError(error.InvalidGlmDraftShape, plan(32, 256, 256, 512, 128, 64, 17, 2));
 }

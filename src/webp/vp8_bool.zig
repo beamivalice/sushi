@@ -2,6 +2,7 @@
 //! Pure-Zig, bounds-checked, zero mutable globals, zero-UB EOF handling.
 const std = @import("std");
 const limits = @import("limits.zig");
+const expectError = @import("test_expect.zig").expectError;
 
 pub const BoolDecoder = struct {
     buf: []const u8,
@@ -183,7 +184,7 @@ test "BoolDecoder empty and 1-byte inputs do not panic and report truncation on 
         _ = empty.readBit();
     }
     try std.testing.expect(empty.isTruncated());
-    try std.testing.expectError(error.Truncated, empty.checkOk());
+    try expectError(error.Truncated, empty.checkOk());
 
     var one = BoolDecoder.init(&.{0xff});
     try std.testing.expect(one.readBit());

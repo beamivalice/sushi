@@ -1,5 +1,6 @@
 const std = @import("std");
 const mode = @import("dsv41_mode.zig");
+const expectError = @import("../test_expect.zig").expectError;
 
 test "adaptive trunk columns match physically split STQ projections on Cooler" {
     const mlx = @import("../mlx.zig");
@@ -77,8 +78,8 @@ test "adaptive TP geometry partitions all weights at static shard boundaries" {
     const full = try mode.geometry(.{ .rank = 0, .size = 1 }, 64, 8, 2304, 129280);
     try t.expectEqual(@as(u32, 2304), full.inter.hi);
     try t.expectEqual(@as(u32, 129280), full.vocab.hi);
-    try t.expectError(error.SushiTpGeometry, mode.geometry(.{ .size = 3, .rank = 0 }, 64, 8, 2304, 129280));
-    try t.expectError(error.SushiTpGeometry, mode.geometry(.{ .size = 2, .rank = 2 }, 64, 8, 2304, 129280));
+    try expectError(error.SushiTpGeometry, mode.geometry(.{ .size = 3, .rank = 0 }, 64, 8, 2304, 129280));
+    try expectError(error.SushiTpGeometry, mode.geometry(.{ .size = 2, .rank = 2 }, 64, 8, 2304, 129280));
 }
 
 const mlx_api = @import("../mlx.zig");
@@ -218,7 +219,7 @@ fn checkAdaptiveArena(m: *M) !void {
     const need = try plans.measureModes(m, .{ &visits, false }, Probe.run);
     try std.testing.expectEqual(@as(u8, 7), visits);
     try std.testing.expectEqual(Need{ .scratch = 123, .host = 87 }, need);
-    try std.testing.expectError(error.InjectedProbeFailure, plans.measureModes(m, .{ &visits, true }, Probe.run));
+    try expectError(error.InjectedProbeFailure, plans.measureModes(m, .{ &visits, true }, Probe.run));
     try std.testing.expectEqual(@as(u32, 3), tp.planned_size);
     try std.testing.expectEqual(@as(u32, 512), m.cfg.moe_inter);
     var mounted: plans.Plans = .{ .gpa = std.testing.allocator, .reach = 32 };
@@ -318,7 +319,7 @@ test "adaptive four-layer rebind matches physical pack and pair-major expert sha
     try checkAdaptiveArena(&m);
     const baseline = m.owned.items.len;
     m.drain_fault = error.AdaptiveTestDrain;
-    try t.expectError(error.AdaptiveTestDrain, mode.rebindTpMode(&m, 1, 2));
+    try expectError(error.AdaptiveTestDrain, mode.rebindTpMode(&m, 1, 2));
     try t.expect(m.layers.ptr == &layers and fixture.active == null);
     try mode.rebindTpMode(&m, 0, 1);
     m.drain_fault = null;
@@ -562,12 +563,12 @@ test "mixed joined ablation projects only the selected row and preserves comb tr
     for (try scopes.hostF32(want_out), try scopes.hostF32(out)) |want, got| try std.testing.expectApproxEqAbs(want, got, 1e-5);
     // Defensive bounds checks on projection shape & span invariants.
     const bad_dir: abl.Active = .{ .direction = &.{ 1, 0, 0 }, .strength = 0.5, .hash = 8, .profile_idx = 0 };
-    try std.testing.expectError(error.Dsv41ProjectionShape, proj.project(&sc, emb, bad_dir));
+    try expectError(error.Dsv41ProjectionShape, proj.project(&sc, emb, bad_dir));
     proj.spans = &.{.{ .active = a, .rows = 1 }};
-    try std.testing.expectError(error.Dsv41ProjectionShape, proj.write(&sc, emb, null));
+    try expectError(error.Dsv41ProjectionShape, proj.write(&sc, emb, null));
     var too_many: [@import("dsv41_store.zig").max_joined_slots + 1]proj.Span = @splat(.{ .active = null, .rows = 0 });
     proj.spans = &too_many;
-    try std.testing.expectError(error.Dsv41ProjectionShape, proj.write(&sc, emb, null));
+    try expectError(error.Dsv41ProjectionShape, proj.write(&sc, emb, null));
 }
 
 test "adaptive TP shards DSpark stages, STQ experts, and markov_head matching full-width bit-for-bit" {

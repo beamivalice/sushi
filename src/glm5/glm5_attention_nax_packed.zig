@@ -3,6 +3,7 @@ const std = @import("std");
 const mlx = @import("../mlx.zig");
 const Ops = @import("glm5_model.zig").Ops;
 const latent_store = @import("glm5_latent.zig");
+const expectError = @import("../test_expect.zig").expectError;
 const Latent = latent_store.Latent;
 const Arr = mlx.mlx_array;
 pub const max_rows: usize = 16;
@@ -208,7 +209,7 @@ test "GLM packed NAX bills every pending layer" {
     try std.testing.expectEqual(scratch_limit, try transientBudget(16, 1));
     try std.testing.expectEqual(scratch_limit * 2, try transientBudget(2048, 2));
     try std.testing.expectEqual(@as(usize, 0), try transientBudget(8, 2));
-    try std.testing.expectError(error.Overflow, transientBudget(2048, std.math.maxInt(usize)));
+    try expectError(error.Overflow, transientBudget(2048, std.math.maxInt(usize)));
     const model = @import("glm5_model.zig");
     model.reference_numerics = true;
     defer model.reference_numerics = false;
@@ -276,5 +277,5 @@ test "GLM packed32 geometry and conservative graph bill" {
     for ([_]c_int{ 17, 24, 31 }) |rows| try std.testing.expect(!geometry(&.{ rows, 64, 512 }, &.{ 16384, 512 }, &.{ rows, 2051 }, 16352, 16384));
     try std.testing.expect(!geometry(&.{ 32, 64, 512 }, &.{ 16384, 512 }, &.{ 32, 2051 }, 16353, 16384));
     try std.testing.expect(try temporaryBytes(32) <= scratch_limit);
-    for ([_]usize{ 17, 24, 31 }) |rows| try std.testing.expectError(error.UnsupportedGlmPackedAttention, temporaryBytes(rows));
+    for ([_]usize{ 17, 24, 31 }) |rows| try expectError(error.UnsupportedGlmPackedAttention, temporaryBytes(rows));
 }

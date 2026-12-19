@@ -4,6 +4,7 @@
 const std = @import("std");
 const log = @import("../log.zig");
 const census = @import("step5_census.zig");
+const expectError = @import("../test_expect.zig").expectError;
 
 pub const max_layers = 128;
 pub const max_mtp_layers: u32 = 3;
@@ -1131,7 +1132,7 @@ test "step5 config: the default vision mlp_inter refuses a width whose ratio lea
     const bad = "\"width\":4000000000,\"layers\":2,\"heads\":2";
     const edited = try std.mem.concat(testing.allocator, u8, &.{ tiny_oracle_config[0..at], bad, tiny_oracle_config[at + old.len ..] });
     defer testing.allocator.free(edited);
-    try testing.expectError(error.UnsupportedStep5Config, parseText(edited));
+    try expectError(error.UnsupportedStep5Config, parseText(edited));
     // The default path itself still resolves the tower's own 8960/1536 ratio.
     const ok = "\"width\":192,\"layers\":2,\"heads\":2";
     const ok_edited = try std.mem.concat(testing.allocator, u8, &.{ tiny_oracle_config[0..at], ok, tiny_oracle_config[at + old.len ..] });
@@ -1176,7 +1177,7 @@ test "step5 config: invalid or unsupported shapes are refused by name" {
         const at = std.mem.indexOf(u8, tiny_oracle_config, e[0]) orelse return error.TestEditNotFound;
         const edited = try std.mem.concat(testing.allocator, u8, &.{ tiny_oracle_config[0..at], e[1], tiny_oracle_config[at + e[0].len ..] });
         defer testing.allocator.free(edited);
-        try testing.expectError(error.UnsupportedStep5Config, parseText(edited));
+        try expectError(error.UnsupportedStep5Config, parseText(edited));
     }
 }
 
@@ -1236,5 +1237,5 @@ test "step5 config: MTP per-layer schedules preserve indices past num_hidden_lay
         \\ "layer_types":["sliding_attention"],
         \\ "rope_theta":10000.0,"use_moe":false}
     ;
-    try testing.expectError(error.UnsupportedStep5Config, parseText(overflow));
+    try expectError(error.UnsupportedStep5Config, parseText(overflow));
 }

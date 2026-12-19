@@ -23,6 +23,7 @@ const greedy = contract.greedy;
 const Generator = @import("generate.zig").Generator;
 const mtp_round = @import("mtp_round.zig");
 const prefill_job = @import("prefill_job.zig");
+const expectError = @import("test_expect.zig").expectError;
 const Tokenizer = @import("text/tokenizer.zig").Tokenizer;
 const SamplingParams = @import("sampler.zig").SamplingParams;
 const ContractOf = contract.ContractOf;
@@ -281,7 +282,7 @@ test "cooler contract: a prompt token id outside the model's vocabulary is refus
         fn run(comptime C: type, dir: []const u8, ids: []const u32) !void {
             const cooler = try heldLoad(C, dir);
             const past: u32 = @intCast(cooler.config.vocab_size);
-            try testing.expectError(error.PromptTokenOutOfVocab, greedy(cooler, &.{ ids[0], past }, 1));
+            try expectError(error.PromptTokenOutOfVocab, greedy(cooler, &.{ ids[0], past }, 1));
         }
     }.run);
 }
@@ -1770,7 +1771,7 @@ test "cooler contract: a prefill unit that fails leaves the request before its f
             // The client leaves between two chunks: the next unit fails, and nothing of the job is left for a retry
             // to resume over a cache it no longer matches.
             slot.cancelled.store(true, .release);
-            try testing.expectError(error.Cancelled, scheduler.prefillUnit(sch, slot));
+            try expectError(error.Cancelled, scheduler.prefillUnit(sch, slot));
             try testing.expect(slot.prefillDriver().?.job == null and slot.prefillDriver().?.phase == .restore);
             try testing.expectEqual(@as(u32, 0), slot.prefillDriver().?.hot_matched);
         }
@@ -2049,7 +2050,7 @@ test "cooler contract: PrefillJob cancel_flag salvages checkpoints into cancelle
                 const cp_count = job.ssm_checkpoints.items.len;
                 const cp_pos = job.ssm_checkpoints.items[0].pos;
                 cancelled.store(true, .release);
-                try testing.expectError(error.Cancelled, job.step(0));
+                try expectError(error.Cancelled, job.step(0));
                 try testing.expectEqual(.failed, job.phase);
                 try testing.expectEqual(forwarded, sink.forwarded);
                 try testing.expectEqual(cp_count, sink.checkpoints.len);

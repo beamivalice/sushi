@@ -84,6 +84,7 @@ const ssdFirstSessionTokensNow = bills_mlx.ssdFirstSessionTokensNow;
 const statePerTokenBilled = bills_policy.statePerTokenBilled;
 const std = @import("std");
 const trunk = @import("../trunk.zig");
+const expectError = @import("../test_expect.zig").expectError;
 
 /// The deployed long-context shape at the live per-token widths: 12 caching layers, hd 256,
 /// 2 KV heads (13,056 B/tok at 8-bit); a 128-wide QSA indexer at ratio 4.
@@ -3671,8 +3672,8 @@ test "qwen4 cooler: host-tier EXL3/STQ/BF16 routing, config, flags, contract, an
     try t.expectEqual(@as(?qwen4_cooler.Format, .exl3), qwen4_cooler.formatOf(&parsed_mcg));
     try t.expect(cooler_side.sideOf(&parsed_mcg) == .engine);
 
-    try t.expectError(error.InvalidQwen4ConfigField, model_parse.parseConfigFromJson(t.allocator, qwen4_fixtures.goodJson(",\"trunk_quant\":{\"format\":\"exl3\",\"k\":4,\"codebook\":\"mcg\"}")));
-    try t.expectError(error.InvalidQwen4ConfigField, model_parse.parseConfigFromJson(t.allocator, qwen4_fixtures.goodJson(",\"mtp_quant\":{\"format\":\"exl3\",\"k\":4,\"codebook\":\"alpha\",\"window\":15}")));
+    try expectError(error.InvalidQwen4ConfigField, model_parse.parseConfigFromJson(t.allocator, qwen4_fixtures.goodJson(",\"trunk_quant\":{\"format\":\"exl3\",\"k\":4,\"codebook\":\"mcg\"}")));
+    try expectError(error.InvalidQwen4ConfigField, model_parse.parseConfigFromJson(t.allocator, qwen4_fixtures.goodJson(",\"mtp_quant\":{\"format\":\"exl3\",\"k\":4,\"codebook\":\"alpha\",\"window\":15}")));
 
     // 3. Pipeline manifest scope keys never collide across EXL3 (.mcg/.mul1), STQ, windows,
     //    affine vs STQ trunk, per-tensor quantization overrides (uniform gs=64 vs mixed gs=64/128), and expert_rate_groups.

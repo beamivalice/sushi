@@ -12,6 +12,7 @@ pub const Latent = latent_store.Latent;
 const partials = @import("glm5_attention_prefill.zig");
 pub const packed_nax = @import("glm5_attention_nax_packed.zig");
 const latent_overlay = @import("glm5_attention_overlay.zig");
+const expectError = @import("../test_expect.zig").expectError;
 const Arr = mlx.mlx_array;
 const Ops = @import("glm5_model.zig").Ops;
 const nil = Arr{ .ctx = null };
@@ -1505,11 +1506,11 @@ test "GLM attention rejects invalid append without advancing request state" {
     _ = try state.append(lat, key, key, ape, s);
     const old = state.arrays();
     const bad = try scope.zeros(&.{ 3, 5 }, .bfloat16);
-    try std.testing.expectError(error.InvalidGlmAttentionShape, state.append(bad, key, key, ape, s));
+    try expectError(error.InvalidGlmAttentionShape, state.append(bad, key, key, ape, s));
     try std.testing.expectEqual(@as(usize, 3), state.processed);
     for (old, state.arrays()) |before, after| try std.testing.expect(before.ctx == after.ctx);
     const q = try scope.zeros(&.{ 1, 1, 4 }, .bfloat16);
-    try std.testing.expectError(error.InvalidGlmAttentionShape, attend(&state, q, null, null, 3, 1.0 / 16.0, s));
+    try expectError(error.InvalidGlmAttentionShape, attend(&state, q, null, null, 3, 1.0 / 16.0, s));
     var other = State.init();
     defer other.deinit();
     try std.testing.expectEqual(@as(usize, 0), other.processed);
@@ -1713,7 +1714,7 @@ test "GLM packed cadence bills a second tile only beyond one wide tile" {
     try std.testing.expectEqual(@as(usize, 0), try packedCadenceTransientBudget(32, 2));
     try std.testing.expectEqual(packed_attention.scratch_limit, try packedCadenceTransientBudget(33, 1));
     try std.testing.expectEqual(packed_attention.scratch_limit * 2, try packedCadenceTransientBudget(2048, 2));
-    try std.testing.expectError(error.Overflow, packedCadenceTransientBudget(2048, std.math.maxInt(usize)));
+    try expectError(error.Overflow, packedCadenceTransientBudget(2048, std.math.maxInt(usize)));
     const model = @import("glm5_model.zig");
     model.reference_numerics = true;
     defer model.reference_numerics = false;
@@ -2127,7 +2128,7 @@ test "a GLM latent write below the buffer's rows is refused when the buffer sits
     var row = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(row);
     try mlx.check(mlx.mlx_ones(&row, &[_]c_int{ 1, 512 }, 2, .bfloat16, s));
-    try std.testing.expectError(error.InPlaceBufferOffPageGrid, scope.appendRows(latent, 1000, row, &.{1024}, true));
+    try expectError(error.InPlaceBufferOffPageGrid, scope.appendRows(latent, 1000, row, &.{1024}, true));
 }
 
 /// A state at `rows` rows built by one append; `exact` binds only each buffer's `rows` (what a restore binds), off the page grid.

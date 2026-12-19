@@ -30,6 +30,7 @@ const PreQuantPlan = linear_mod.PreQuantPlan;
 const PreQuantActivation = linear_mod.PreQuantActivation;
 const testing = std.testing;
 const test_support = @import("../test_support.zig");
+const expectError = @import("../test_expect.zig").expectError;
 const testTrunk = test_support.testTrunk;
 const attn256MaxDiff = test_support.attn256MaxDiff;
 const qkvExpectBitsEqual = test_support.qkvExpectBitsEqual;
@@ -7185,7 +7186,7 @@ test "addVerifyPleBatch: gather failure and verify_fault_after_ple_row never hal
 
     // Subcase A: gather failure (truncated inline_bytes) must leave ALL 4 entries untouched.
     qstate.table.inline_bytes = raw_bytes[0..0];
-    try testing.expectError(error.NgramReadFailed, addVerifyPleBatch(&xfm, &rows, &pw, 0));
+    try expectError(error.NgramReadFailed, addVerifyPleBatch(&xfm, &rows, &pw, 0));
     for (0..4) |i| {
         try testing.expect(!entries[i][0].ple_prev_valid);
         try testing.expectEqual(@as(u8, 0), entries[i][0].spec_ple_len);

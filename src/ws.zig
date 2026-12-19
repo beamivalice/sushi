@@ -8,6 +8,7 @@
 
 const std = @import("std");
 const http_head = @import("http_head.zig");
+const expectError = @import("test_expect.zig").expectError;
 const ByteBudget = @import("byte_budget.zig").ByteBudget;
 
 /// Magic GUID per RFC 6455 §1.3.
@@ -427,7 +428,7 @@ test "handshake answers 101 for version 13, and 426 naming 13 for any other" {
         defer mock.deinit();
         var wire_buf: [256]u8 = undefined;
         const wire = if (v.len == 0) head ++ "\r\n" else try std.fmt.bufPrint(&wire_buf, "{s}Sec-WebSocket-Version: {s}\r\n\r\n", .{ head, v });
-        try testing.expectError(error.WsVersion, handshake(Transport.from(MockConn, &mock), wire));
+        try expectError(error.WsVersion, handshake(Transport.from(MockConn, &mock), wire));
         try testing.expect(std.mem.startsWith(u8, mock.write_buf.items, "HTTP/1.1 426 Upgrade Required\r\n"));
         try testing.expect(std.mem.indexOf(u8, mock.write_buf.items, "\r\nSec-WebSocket-Version: 13\r\n") != null);
     }
@@ -448,7 +449,7 @@ test "handshake refuses duplicate Sec-WebSocket-Version fields with 426" {
         defer mock.deinit();
         var wire_buf: [512]u8 = undefined;
         const wire = try std.fmt.bufPrint(&wire_buf, "{s}{s}\r\n", .{ head, dup });
-        try testing.expectError(error.WsVersion, handshake(Transport.from(MockConn, &mock), wire));
+        try expectError(error.WsVersion, handshake(Transport.from(MockConn, &mock), wire));
         try testing.expect(std.mem.startsWith(u8, mock.write_buf.items, "HTTP/1.1 426 Upgrade Required\r\n"));
         try testing.expect(std.mem.indexOf(u8, mock.write_buf.items, "\r\nSec-WebSocket-Version: 13\r\n") != null);
         try testing.expect(std.mem.indexOf(u8, mock.write_buf.items, "101 Switching Protocols") == null);
@@ -598,7 +599,7 @@ test "a Close frame of one payload byte is a protocol error, of none or a code a
         defer mock.deinit();
         var ws = WsConn(MockConn).init(&mock, &test_limit);
         defer ws.deinit(a);
-        try testing.expectError(error.WsProtocol, ws.readMessage(a));
+        try expectError(error.WsProtocol, ws.readMessage(a));
     }
     for ([_][]const u8{ "", "\x03\xe8" }) |payload| {
         const bytes = try buildClientFrame(a, .close, true, payload);
@@ -624,7 +625,7 @@ test "a text frame that is not UTF-8 fails the connection with one Close frame o
         defer mock.deinit();
         var ws = WsConn(MockConn).init(&mock, &test_limit);
         defer ws.deinit(a);
-        try testing.expectError(error.WsClosed, ws.readMessage(a));
+        try expectError(error.WsClosed, ws.readMessage(a));
         // The one close frame the failure sends: FIN, opcode 8, a payload holding 1007 and a reason. `error.WsClosed`
         // is what the caller ends its loop on without a Close frame of its own, so the peer sees exactly this one.
         try testing.expectEqual(@as(u8, 0x88), mock.write_buf.items[0]);
@@ -659,7 +660,7 @@ test "a fragmented text message that is not UTF-8 whole fails the connection wit
     defer mock.deinit();
     var ws = WsConn(MockConn).init(&mock, &test_limit);
     defer ws.deinit(a);
-    try testing.expectError(error.WsClosed, ws.readMessage(a));
+    try expectError(error.WsClosed, ws.readMessage(a));
     try testing.expectEqual(@as(u8, 0x88), mock.write_buf.items[0]);
     const len: usize = mock.write_buf.items[1];
     try testing.expectEqual(@as(usize, 2 + len), mock.write_buf.items.len);
@@ -706,7 +707,7 @@ test "unmasked client frame is rejected" {
     var ws = WsConn(MockConn).init(&mock, &test_limit);
     defer ws.deinit(a);
 
-    try testing.expectError(error.WsProtocol, ws.readMessage(a));
+    try expectError(error.WsProtocol, ws.readMessage(a));
 }
 
 test "fragmented control frame is rejected" {
@@ -719,7 +720,7 @@ test "fragmented control frame is rejected" {
     var ws = WsConn(MockConn).init(&mock, &test_limit);
     defer ws.deinit(a);
 
-    try testing.expectError(error.WsProtocol, ws.readMessage(a));
+    try expectError(error.WsProtocol, ws.readMessage(a));
 }
 
 test "a fragmented message over the cap frees each payload once" {
@@ -736,7 +737,7 @@ test "a fragmented message over the cap frees each payload once" {
     defer mock.deinit();
     var ws = WsConn(MockConn).init(&mock, &limit);
     defer ws.deinit(a);
-    try testing.expectError(error.WsTooLarge, ws.readMessage(a));
+    try expectError(error.WsTooLarge, ws.readMessage(a));
     try testing.expectEqual(@as(usize, 8), ws.message_limit);
 }
 
@@ -758,7 +759,7 @@ test "a message reads the live limit when it starts: one under it is read, one o
     defer a.free(msg.payload);
     try testing.expectEqualStrings("12345", msg.payload);
     limit.store(3, .monotonic);
-    try testing.expectError(error.WsTooLarge, ws.readMessage(a));
+    try expectError(error.WsTooLarge, ws.readMessage(a));
     try testing.expectEqual(@as(usize, 3), ws.message_limit);
 }
 
@@ -796,7 +797,7 @@ test "oversized control frame is rejected as WsProtocol before reading extended 
     defer mock.deinit();
     var ws = WsConn(MockConn).init(&mock, &test_limit);
     defer ws.deinit(a);
-    try testing.expectError(error.WsProtocol, ws.readMessage(a));
+    try expectError(error.WsProtocol, ws.readMessage(a));
 }
 
 test "readFrame enforces a single per-frame deadline across dripped reads" {
@@ -835,7 +836,7 @@ test "readFrame enforces a single per-frame deadline across dripped reads" {
     var ws = WsConn(SlowConn).init(&slow, &test_limit);
     ws.frame_limit_ms = 40;
     defer ws.deinit(a);
-    try testing.expectError(error.ReadStalled, ws.readMessage(a));
+    try expectError(error.ReadStalled, ws.readMessage(a));
 }
 
 test "applyMask: bit-exact scalar parity across lengths, unaligned offsets, asymmetric keys, and round-trip" {

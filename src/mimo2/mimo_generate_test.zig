@@ -20,6 +20,7 @@ const mtp_policy = @import("../mtp_policy.zig");
 const mtp_round = @import("../mtp_round.zig");
 const prefill_job = @import("../prefill_job.zig");
 const spec_types = @import("../spec_types.zig");
+const expectError = @import("../test_expect.zig").expectError;
 const Generator = generate.Generator;
 const MtpHeadRef = generate.MtpHeadRef;
 const MtpCacheRef = generate.MtpCacheRef;
@@ -300,7 +301,7 @@ test "mimoStepOut: a failed lm_head projection frees the step's arrays once each
     StepOutFrees.n = 0;
     defer StepOutFrees.releaseAll();
     const last = mlx.mlx_array_new_int(7);
-    try testing.expectError(error.InjectedFault, mimo_drafter.stepOut(Failing{}, StepOutFrees.record, last, 1, .logits));
+    try expectError(error.InjectedFault, mimo_drafter.stepOut(Failing{}, StepOutFrees.record, last, 1, .logits));
     try testing.expectEqual(@as(usize, 1), StepOutFrees.count(last.ctx));
     try testing.expectEqual(@as(usize, 2), StepOutFrees.n);
 }
