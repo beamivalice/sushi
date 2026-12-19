@@ -32,10 +32,13 @@ const gate_header =
     \\inline half4 m5g_clamp_bf4(bfloat4 v){
     \\    return half4(clamp(float4(v),float4(-65504.0f),float4(65504.0f)));
     \\}
-    \\inline void m5g_stage8(threadgroup half* dst,const device bfloat16_t* src,bool live){
-    \\    uint4 v=live?*reinterpret_cast<const device uint4*>(src):uint4(0);
-    \\    *reinterpret_cast<threadgroup half4*>(dst)=live?m5g_clamp_bf4(as_type<bfloat4>(v.xy)):half4(0);
-    \\    *reinterpret_cast<threadgroup half4*>(dst+4)=live?m5g_clamp_bf4(as_type<bfloat4>(v.zw)):half4(0);
+    \\inline void m5g_store8(threadgroup half* dst,uint4 v){
+    \\    *reinterpret_cast<threadgroup half4*>(dst)=m5g_clamp_bf4(as_type<bfloat4>(v.xy));
+    \\    *reinterpret_cast<threadgroup half4*>(dst+4)=m5g_clamp_bf4(as_type<bfloat4>(v.zw));
+    \\}
+    \\inline void m5g_zero8(threadgroup half* dst){
+    \\    *reinterpret_cast<threadgroup half4*>(dst)=half4(0);
+    \\    *reinterpret_cast<threadgroup half4*>(dst+4)=half4(0);
     \\}
 ;
 
@@ -55,8 +58,10 @@ pub const gate_source =
     \\        float acc0=0.f, acc1=0.f;
     \\        uint k=lane*8u;
     \\        for(;k+256u<K;k+=512u) {
-    \\            acc0+=m5g_dot8(*reinterpret_cast<const device uint4*>(x_base+k),*reinterpret_cast<const device uint4*>(g_row+k));
-    \\            acc1+=m5g_dot8(*reinterpret_cast<const device uint4*>(x_base+k+256u),*reinterpret_cast<const device uint4*>(g_row+k+256u));
+    \\            uint4 w0=*reinterpret_cast<const device uint4*>(g_row+k), x0=*reinterpret_cast<const device uint4*>(x_base+k);
+    \\            uint4 w1=*reinterpret_cast<const device uint4*>(g_row+k+256u), x1=*reinterpret_cast<const device uint4*>(x_base+k+256u);
+    \\            acc0+=m5g_dot8(x0,w0);
+    \\            acc1+=m5g_dot8(x1,w1);
     \\        }
     \\        for(;k<K;k+=256u)
     \\            acc0+=m5g_dot8(*reinterpret_cast<const device uint4*>(x_base+k),*reinterpret_cast<const device uint4*>(g_row+k));
@@ -91,7 +96,7 @@ pub const gate_mma_source =
     \\uint t=threadgroup_position_in_grid.y*64, e=threadgroup_position_in_grid.x*64;
     \\uint tid=sg*32+lane, row=tid/4, col=(tid%4)*8;
     \\uint arow=min(t+row,T-1), brow=min(e+row,E-1);
-    \\threadgroup half A_s[64][40], B_s[64][40];
+    \\alignas(16) threadgroup half A_s[64][40], B_s[64][40];
     \\uint r0=(sg/2)*16, c0=(sg%2)*32;
     \\simdgroup_float8x8 acc[2][4];
     \\#pragma unroll
@@ -102,9 +107,15 @@ pub const gate_mma_source =
     \\for(uint k=0;k<K;k+=32) {
     \\    if(k) threadgroup_barrier(mem_flags::mem_threadgroup);
     \\    if(vec8) {
-    \\        bool live=k+col<K;
-    \\        m5g_stage8(&A_s[row][col],shortcut+size_t(arow)*K+k+col,live);
-    \\        m5g_stage8(&B_s[row][col],gate+size_t(brow)*K+k+col,live);
+    \\        if(k+col<K) {
+    \\            uint4 a=*reinterpret_cast<const device uint4*>(shortcut+size_t(arow)*K+k+col);
+    \\            uint4 b=*reinterpret_cast<const device uint4*>(gate+size_t(brow)*K+k+col);
+    \\            m5g_store8(&A_s[row][col],a);
+    \\            m5g_store8(&B_s[row][col],b);
+    \\        } else {
+    \\            m5g_zero8(&A_s[row][col]);
+    \\            m5g_zero8(&B_s[row][col]);
+    \\        }
     \\    } else {
     \\        #pragma unroll
     \\        for(uint s=0;s<8;s+=4) {
