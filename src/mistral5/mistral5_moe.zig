@@ -22,6 +22,26 @@ pub const RouteOpts = struct {
 
 const lossless = @import("mistral5_lossless_kernels.zig");
 
+const gate_header =
+    \\inline float m5g_dot8_w(uint4 x,float4 lo,float4 hi){
+    \\    return dot(float4(as_type<bfloat4>(x.xy)),lo)+dot(float4(as_type<bfloat4>(x.zw)),hi);
+    \\}
+    \\inline float m5g_dot8(uint4 x,uint4 w){
+    \\    return m5g_dot8_w(x,float4(as_type<bfloat4>(w.xy)),float4(as_type<bfloat4>(w.zw)));
+    \\}
+    \\inline half4 m5g_clamp_bf4(bfloat4 v){
+    \\    return half4(clamp(float4(v),float4(-65504.0f),float4(65504.0f)));
+    \\}
+    \\inline void m5g_store8(threadgroup half* dst,uint4 v){
+    \\    *reinterpret_cast<threadgroup half4*>(dst)=m5g_clamp_bf4(as_type<bfloat4>(v.xy));
+    \\    *reinterpret_cast<threadgroup half4*>(dst+4)=m5g_clamp_bf4(as_type<bfloat4>(v.zw));
+    \\}
+    \\inline void m5g_zero8(threadgroup half* dst){
+    \\    *reinterpret_cast<threadgroup half4*>(dst)=half4(0);
+    \\    *reinterpret_cast<threadgroup half4*>(dst+4)=half4(0);
+    \\}
+;
+
 // One expert per TG. Split rows across SIMD groups so each lane keeps its
 // K accumulation order and needs at most two scalar accumulators.
 pub const gate_source =
@@ -38,21 +58,13 @@ pub const gate_source =
     \\        float acc0=0.f, acc1=0.f;
     \\        uint k=lane*8u;
     \\        for(;k+256u<K;k+=512u) {
-    \\            uint4 w0=*reinterpret_cast<const device uint4*>(g_row+k);
-    \\            uint4 x0=*reinterpret_cast<const device uint4*>(x_base+k);
-    \\            uint4 w1=*reinterpret_cast<const device uint4*>(g_row+k+256u);
-    \\            uint4 x1=*reinterpret_cast<const device uint4*>(x_base+k+256u);
-    \\            acc0+=dot(float4(as_type<bfloat4>(x0.xy)),float4(as_type<bfloat4>(w0.xy)))
-    \\                +dot(float4(as_type<bfloat4>(x0.zw)),float4(as_type<bfloat4>(w0.zw)));
-    \\            acc1+=dot(float4(as_type<bfloat4>(x1.xy)),float4(as_type<bfloat4>(w1.xy)))
-    \\                +dot(float4(as_type<bfloat4>(x1.zw)),float4(as_type<bfloat4>(w1.zw)));
+    \\            uint4 w0=*reinterpret_cast<const device uint4*>(g_row+k), x0=*reinterpret_cast<const device uint4*>(x_base+k);
+    \\            uint4 w1=*reinterpret_cast<const device uint4*>(g_row+k+256u), x1=*reinterpret_cast<const device uint4*>(x_base+k+256u);
+    \\            acc0+=m5g_dot8(x0,w0);
+    \\            acc1+=m5g_dot8(x1,w1);
     \\        }
-    \\        for(;k<K;k+=256u) {
-    \\            uint4 w0=*reinterpret_cast<const device uint4*>(g_row+k);
-    \\            uint4 x0=*reinterpret_cast<const device uint4*>(x_base+k);
-    \\            acc0+=dot(float4(as_type<bfloat4>(x0.xy)),float4(as_type<bfloat4>(w0.xy)))
-    \\                +dot(float4(as_type<bfloat4>(x0.zw)),float4(as_type<bfloat4>(w0.zw)));
-    \\        }
+    \\        for(;k<K;k+=256u)
+    \\            acc0+=m5g_dot8(*reinterpret_cast<const device uint4*>(x_base+k),*reinterpret_cast<const device uint4*>(g_row+k));
     \\        float y=simd_sum(acc0+acc1);
     \\        if(!lane) logits[size_t(t)*E+e]=y;
     \\        return;
@@ -60,12 +72,8 @@ pub const gate_source =
     \\    for(uint k=lane*8u;k<K;k+=256u) {
     \\        uint4 w=*reinterpret_cast<const device uint4*>(g_row+k);
     \\        float4 lo=float4(as_type<bfloat4>(w.xy)), hi=float4(as_type<bfloat4>(w.zw));
-    \\        uint4 x0=*reinterpret_cast<const device uint4*>(x_base+k);
-    \\        a0+=dot(float4(as_type<bfloat4>(x0.xy)),lo)+dot(float4(as_type<bfloat4>(x0.zw)),hi);
-    \\        if(second) {
-    \\            uint4 x1=*reinterpret_cast<const device uint4*>(x_base+size_t(4u)*K+k);
-    \\            a1+=dot(float4(as_type<bfloat4>(x1.xy)),lo)+dot(float4(as_type<bfloat4>(x1.zw)),hi);
-    \\        }
+    \\        a0+=m5g_dot8_w(*reinterpret_cast<const device uint4*>(x_base+k),lo,hi);
+    \\        if(second) a1+=m5g_dot8_w(*reinterpret_cast<const device uint4*>(x_base+size_t(4u)*K+k),lo,hi);
     \\    }
     \\} else {
     \\    for(uint k=lane*4u;k<K;k+=128u) {
@@ -88,7 +96,7 @@ pub const gate_mma_source =
     \\uint t=threadgroup_position_in_grid.y*64, e=threadgroup_position_in_grid.x*64;
     \\uint tid=sg*32+lane, row=tid/4, col=(tid%4)*8;
     \\uint arow=min(t+row,T-1), brow=min(e+row,E-1);
-    \\threadgroup half A_s[64][40], B_s[64][40];
+    \\alignas(16) threadgroup half A_s[64][40], B_s[64][40];
     \\uint r0=(sg/2)*16, c0=(sg%2)*32;
     \\simdgroup_float8x8 acc[2][4];
     \\#pragma unroll
@@ -102,24 +110,20 @@ pub const gate_mma_source =
     \\        if(k+col<K) {
     \\            uint4 a=*reinterpret_cast<const device uint4*>(shortcut+size_t(arow)*K+k+col);
     \\            uint4 b=*reinterpret_cast<const device uint4*>(gate+size_t(brow)*K+k+col);
-    \\            *reinterpret_cast<threadgroup half4*>(&A_s[row][col])=half4(clamp(float4(as_type<bfloat4>(a.xy)),float4(-65504.0f),float4(65504.0f)));
-    \\            *reinterpret_cast<threadgroup half4*>(&A_s[row][col+4])=half4(clamp(float4(as_type<bfloat4>(a.zw)),float4(-65504.0f),float4(65504.0f)));
-    \\            *reinterpret_cast<threadgroup half4*>(&B_s[row][col])=half4(clamp(float4(as_type<bfloat4>(b.xy)),float4(-65504.0f),float4(65504.0f)));
-    \\            *reinterpret_cast<threadgroup half4*>(&B_s[row][col+4])=half4(clamp(float4(as_type<bfloat4>(b.zw)),float4(-65504.0f),float4(65504.0f)));
+    \\            m5g_store8(&A_s[row][col],a);
+    \\            m5g_store8(&B_s[row][col],b);
     \\        } else {
-    \\            *reinterpret_cast<threadgroup half4*>(&A_s[row][col])=half4(0);
-    \\            *reinterpret_cast<threadgroup half4*>(&A_s[row][col+4])=half4(0);
-    \\            *reinterpret_cast<threadgroup half4*>(&B_s[row][col])=half4(0);
-    \\            *reinterpret_cast<threadgroup half4*>(&B_s[row][col+4])=half4(0);
+    \\            m5g_zero8(&A_s[row][col]);
+    \\            m5g_zero8(&B_s[row][col]);
     \\        }
     \\    } else {
     \\        #pragma unroll
     \\        for(uint s=0;s<8;s+=4) {
     \\            uint kc=k+col+s;
     \\            *reinterpret_cast<threadgroup half4*>(&A_s[row][col+s])=kc<K ?
-    \\                half4(clamp(float4(*reinterpret_cast<const device bfloat4*>(shortcut+size_t(arow)*K+kc)),float4(-65504.0f),float4(65504.0f))):half4(0);
+    \\                m5g_clamp_bf4(*reinterpret_cast<const device bfloat4*>(shortcut+size_t(arow)*K+kc)):half4(0);
     \\            *reinterpret_cast<threadgroup half4*>(&B_s[row][col+s])=kc<K ?
-    \\                half4(clamp(float4(*reinterpret_cast<const device bfloat4*>(gate+size_t(brow)*K+kc)),float4(-65504.0f),float4(65504.0f))):half4(0);
+    \\                m5g_clamp_bf4(*reinterpret_cast<const device bfloat4*>(gate+size_t(brow)*K+kc)):half4(0);
     \\        }
     \\    }
     \\    threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -286,6 +290,14 @@ const qmv_prologue = std.fmt.comptimePrint(
     \\
 , .{ up_rows, up_groups, qmv_rows, qmv_groups });
 
+const qmv_win_prologue = qmv_prologue ++
+    \\uint win=3*threadgroup_position_in_grid.y,live=windows[win+2];
+    \\if(!live) return;
+    \\const device uint* run=slots+windows[win+1];
+    \\const size_t e=windows[win];
+    \\
+;
+
 pub const expert_mv_source = qmv_prologue ++
     \\uint slot[1]={threadgroup_position_in_grid.y};
     \\uint x0=threadgroup_position_in_grid.x,sg=simdgroup_index_in_threadgroup;
@@ -293,10 +305,7 @@ pub const expert_mv_source = qmv_prologue ++
     \\else m5q_rows<1,ROWS>(x,w,scales,out,slot,ids[slot[0]],(x0*GROUPS+sg)*ROWS,K,N,lane,uint(TOPK),false,limit);
 ;
 
-pub const expert_mm_source = qmv_prologue ++
-    \\uint win=3*threadgroup_position_in_grid.y,live=windows[win+2];
-    \\const device uint* run=slots+windows[win+1];
-    \\size_t e=windows[win];
+pub const expert_mm_source = qmv_win_prologue ++
     \\uint row=(threadgroup_position_in_grid.x*GROUPS+simdgroup_index_in_threadgroup)*ROWS;
     \\uint slot[8];
     \\for(uint base=0;base<live;){
@@ -314,14 +323,9 @@ pub const expert_mm_source = qmv_prologue ++
 /// Sorted windows of at least `mma_min_rows` tokens (or `mma_min_rows * 10` pairs when `topk == 1`): 64 pairs by 64 outputs a threadgroup, FP32 SIMD matrices over the
 /// exactly decoded codes. The sums run in another order than the SIMD kernels, so no verify width reaches it.
 pub const mma_min_rows: c_int = 512;
-pub const expert_mma_source =
-    \\uint win=3*threadgroup_position_in_grid.y,live=windows[win+2];
-    \\if(!live) return;
-    \\const device uint* run=slots+windows[win+1];
-    \\const size_t e=windows[win];
-    \\const uint K=x_shape[1],N=w_shape[1],n0=threadgroup_position_in_grid.x*64;
-    \\const uint tid=thread_index_in_threadgroup,sg=simdgroup_index_in_threadgroup,lane=thread_index_in_simdgroup;
-    \\const float limit=as_type<float>(CLAMP);
+pub const expert_mma_source = qmv_win_prologue ++
+    \\const uint n0=threadgroup_position_in_grid.x*64;
+    \\const uint tid=thread_index_in_threadgroup,sg=simdgroup_index_in_threadgroup;
     \\threadgroup float As[64*36],Bs[64*36];
     \\// Thread t stages row t/4 at columns 8*(t%4) of each 32-column step: a pair's activations and a weight row's codes.
     \\const uint r=tid/4,c=8*(tid%4);
@@ -416,6 +420,15 @@ pub const mix_source =
     \\    }
     \\}
 ;
+const gate_inputs = [_]mlp.custom.InputSlot{ input("shortcut", .bfloat16), input("gate", .bfloat16) };
+const expert_inputs = [_]mlp.custom.InputSlot{ input("x", .float32), input("w", .uint8), input("scales", .uint8), input("ids", .uint32) };
+const sorted_expert_inputs = [_]mlp.custom.InputSlot{ input("x", .float32), input("w", .uint8), input("scales", .uint8), input("slots", .uint32), input("windows", .uint32) };
+const qmv_params = [_]mlp.custom.ParamSpec{
+    .{ .name = "TOPK", .kind = .fc_int },
+    .{ .name = "CLAMP", .kind = .fc_int, .default_int = @bitCast(@as(f32, 16.0)) },
+    .{ .name = "UP", .kind = .fc_bool },
+};
+
 pub const specs: []const mlp.custom.KernelSpec = &.{
     .{ .name = "sushi_m5_router", .source = router_source, .inputs = &.{ input("logits", .float32), input("bias", .float32) }, .outputs = &.{ output("ids", .uint32), output("weights", .float32) }, .params = &.{
         .{ .name = "NUM_EXPERTS", .kind = .fc_int },
@@ -423,27 +436,17 @@ pub const specs: []const mlp.custom.KernelSpec = &.{
         .{ .name = "ROUTED_SCALE", .kind = .fc_int },
         .{ .name = "BIAS_ON_LOGITS", .kind = .fc_bool },
     } },
-    .{ .name = "sushi_m5_expert", .source = expert_source, .header = lossless.fp4_header, .inputs = &.{ input("x", .float32), input("w", .uint8), input("scales", .uint8), input("ids", .uint32) }, .outputs = &.{output("out", .float32)}, .params = &.{
-        .{ .name = "TOPK", .kind = .fc_int },
-        .{ .name = "CLAMP", .kind = .fc_int, .default_int = @bitCast(@as(f32, 16.0)) },
-        .{ .name = "UP", .kind = .fc_bool },
-    } },
+    .{ .name = "sushi_m5_expert", .source = expert_source, .header = lossless.fp4_header, .inputs = &expert_inputs, .outputs = &.{output("out", .float32)}, .params = &qmv_params },
     .{ .header = mlp.rotation_header, .name = "sushi_m5_mix_norm", .source = mix_source, .inputs = &.{ input("values", .float32), input("weights", .float32), input("norm", .bfloat16), input("eps", .float32) }, .outputs = &.{output("out", .bfloat16)}, .params = &.{
         .{ .name = "ROTATE", .kind = .fc_bool },
         .{ .name = "D", .kind = .fc_int },
         .{ .name = "TOPK", .kind = .fc_int },
     } },
-    .{ .name = "sushi_m5_gate_logits", .source = gate_source, .inputs = &.{ input("shortcut", .bfloat16), input("gate", .bfloat16) }, .outputs = &.{output("logits", .float32)}, .params = &.{} },
-    .{ .name = "sushi_m5_gate_logits_mma", .source = gate_mma_source, .inputs = &.{ input("shortcut", .bfloat16), input("gate", .bfloat16) }, .outputs = &.{output("logits", .float32)}, .params = &.{} },
-    .{ .name = "sushi_m5_expert_mv", .source = expert_mv_source, .header = qmv_header, .inputs = &.{ input("x", .float32), input("w", .uint8), input("scales", .uint8), input("ids", .uint32) }, .outputs = &.{output("out", .float32)}, .params = &qmv_params },
-    .{ .name = "sushi_m5_expert_mm", .source = expert_mm_source, .header = qmv_header, .inputs = &.{ input("x", .float32), input("w", .uint8), input("scales", .uint8), input("slots", .uint32), input("windows", .uint32) }, .outputs = &.{output("out", .float32)}, .params = &qmv_params },
-    .{ .name = "sushi_m5_expert_mma", .source = expert_mma_source, .header = qmv_header, .inputs = &.{ input("x", .float32), input("w", .uint8), input("scales", .uint8), input("slots", .uint32), input("windows", .uint32) }, .outputs = &.{output("out", .float32)}, .params = &qmv_params },
-};
-
-const qmv_params = [_]mlp.custom.ParamSpec{
-    .{ .name = "TOPK", .kind = .fc_int },
-    .{ .name = "CLAMP", .kind = .fc_int, .default_int = @bitCast(@as(f32, 16.0)) },
-    .{ .name = "UP", .kind = .fc_bool },
+    .{ .name = "sushi_m5_gate_logits", .header = gate_header, .source = gate_source, .inputs = &gate_inputs, .outputs = &.{output("logits", .float32)}, .params = &.{} },
+    .{ .name = "sushi_m5_gate_logits_mma", .header = gate_header, .source = gate_mma_source, .inputs = &gate_inputs, .outputs = &.{output("logits", .float32)}, .params = &.{} },
+    .{ .name = "sushi_m5_expert_mv", .source = expert_mv_source, .header = qmv_header, .inputs = &expert_inputs, .outputs = &.{output("out", .float32)}, .params = &qmv_params },
+    .{ .name = "sushi_m5_expert_mm", .source = expert_mm_source, .header = qmv_header, .inputs = &sorted_expert_inputs, .outputs = &.{output("out", .float32)}, .params = &qmv_params },
+    .{ .name = "sushi_m5_expert_mma", .source = expert_mma_source, .header = qmv_header, .inputs = &sorted_expert_inputs, .outputs = &.{output("out", .float32)}, .params = &qmv_params },
 };
 
 pub const Bank = @import("mistral5_weights.zig").Bank;
@@ -476,6 +479,15 @@ pub fn router(logits: A, bias: A, opts: RouteOpts) ![2]A {
     return api.launch2(try mlp.kernel(specs[0]), &.{ logits, bias }, &cfg);
 }
 
+fn expertConfig(grid_x: c_int, tiles: c_int, group_x: c_int, pairs: c_int, n: c_int, topk: c_int, clamp_scale: f32, up: bool) !api.KernelConfig {
+    var cfg: api.KernelConfig = .{ .grid = .{ grid_x, tiles, 1 }, .group = .{ group_x, 1, 1 } };
+    try cfg.addTemplate("TOPK", .{ .int = topk });
+    try cfg.addTemplate("CLAMP", .{ .int = @bitCast(clamp_scale) });
+    try cfg.addTemplate("UP", .{ .boolean = up });
+    try cfg.addOutput(&.{ pairs, n }, .float32);
+    return cfg;
+}
+
 pub fn project(x: A, w: A, scales: A, ids: A, n_exp: c_int, topk: c_int, clamp_scale: f32, up: bool) !A {
     const t = api.getShape(ids)[0];
     const x_dims = api.getShape(x);
@@ -487,11 +499,7 @@ pub fn project(x: A, w: A, scales: A, ids: A, n_exp: c_int, topk: c_int, clamp_s
     try mlp.check(w, .uint8, &.{ n_exp, n, @divExact(k, 2) });
     try mlp.check(scales, .uint8, &.{ n_exp, n, @divExact(k, 32) });
     const tiles = t * topk;
-    var cfg: api.KernelConfig = .{ .grid = .{ @divTrunc(n + 1, 2) * 32, tiles, 1 }, .group = .{ 32, 1, 1 } };
-    try cfg.addTemplate("TOPK", .{ .int = topk });
-    try cfg.addTemplate("CLAMP", .{ .int = @bitCast(clamp_scale) });
-    try cfg.addTemplate("UP", .{ .boolean = up });
-    try cfg.addOutput(&.{ t * topk, n }, .float32);
+    var cfg = try expertConfig(@divTrunc(n + 1, 2) * 32, tiles, 32, tiles, n, topk, clamp_scale, up);
     return api.launch1(try mlp.kernel(specs[1]), &.{ x, w, scales, ids }, &cfg);
 }
 
@@ -535,34 +543,24 @@ pub fn expertPairsEx(x: A, w1: A, s1: A, w2: A, s2: A, ids: A, n_exp: c_int, top
         return qmv(.mv, hidden, w2, s2, &.{ids}, pairs, topk, clamp_scale, false);
     }
     // One sort serves both projections; each window holds up to 64 pairs of one expert.
-    var sort_cfg: api.KernelConfig = .{ .grid = .{ 512, 1, 1 }, .group = .{ 512, 1, 1 } };
-    try sort_cfg.addTemplate("EXPERTS", .{ .int = n_exp });
-    try sort_cfg.addOutput(api.getShape(ids), .uint32);
-    try sort_cfg.addOutput(&.{ @min(pairs, @divTrunc(pairs + 63, 64) + n_exp - 1), 3 }, .uint32);
-    const routes = try api.launch2(try mlp.kernel(mxfp4_nax.specs[1]), &.{ids}, &sort_cfg);
+    const routes = try mxfp4_nax.sortRoutes(mxfp4_nax.specs[1], ids, n_exp);
     defer for (routes) |a| api.free(a);
     // Below the tiles the up projection's short rows run fastest one pair a threadgroup, unsorted.
     const tiled = usesMma(allow_mma, t, latent_dim, hidden_dim);
-    const hidden = if (tiled)
-        try qmv(.mma, x, w1, s1, &routes, pairs, topk, clamp_scale, true)
-    else
-        try qmv(.mv, x, w1, s1, &.{ids}, pairs, topk, clamp_scale, true);
+    const hidden = try qmv(if (tiled) .mma else .mv, x, w1, s1, if (tiled) &routes else &.{ids}, pairs, topk, clamp_scale, true);
     defer api.free(hidden);
-    if (tiled) return qmv(.mma, hidden, w2, s2, &routes, pairs, topk, clamp_scale, false);
-    return qmv(.mm, hidden, w2, s2, &routes, pairs, topk, clamp_scale, false);
+    return qmv(if (tiled) .mma else .mm, hidden, w2, s2, &routes, pairs, topk, clamp_scale, false);
 }
 
+const ExpertKind = enum { mv, mm, mma };
+
 /// `route` is the `[T, top_k]` ids for `mv`, else the sorted `slots` and `windows`.
-fn qmv(comptime kind: enum { mv, mm, mma }, x: A, w: A, scales: A, route: []const A, pairs: c_int, topk: c_int, clamp_scale: f32, up: bool) !A {
+fn qmv(kind: ExpertKind, x: A, w: A, scales: A, route: []const A, pairs: c_int, topk: c_int, clamp_scale: f32, up: bool) !A {
     const n = api.getShape(w)[1];
     const tiles = if (kind == .mv) pairs else api.getShape(route[1])[0];
     // A tile's 64 outputs share its eight SIMD groups.
     const rows: c_int, const groups: c_int = if (kind == .mma) .{ 8, 8 } else if (kind == .mv and up) .{ up_rows, up_groups } else .{ qmv_rows, qmv_groups };
-    var cfg: api.KernelConfig = .{ .grid = .{ @divExact(n, rows * groups) * 32 * groups, tiles, 1 }, .group = .{ 32 * groups, 1, 1 } };
-    try cfg.addTemplate("TOPK", .{ .int = topk });
-    try cfg.addTemplate("CLAMP", .{ .int = @bitCast(clamp_scale) });
-    try cfg.addTemplate("UP", .{ .boolean = up });
-    try cfg.addOutput(&.{ pairs, n }, .float32);
+    var cfg = try expertConfig(@divExact(n, rows * groups) * 32 * groups, tiles, 32 * groups, pairs, n, topk, clamp_scale, up);
     return switch (kind) {
         .mv => api.launch1(try mlp.kernel(specs[5]), &.{ x, w, scales, route[0] }, &cfg),
         .mm => api.launch1(try mlp.kernel(specs[6]), &.{ x, w, scales, route[0], route[1] }, &cfg),
@@ -890,22 +888,12 @@ test "mistral5 SIMD MXFP4 verify preserves nibble order block scales and tail" {
     }
 }
 
-test "mistral5 expert pairs give each pair the same bits alone and in a sorted batch" {
-    try api.requireGpu();
-    const was = api.engine.enabled;
-    api.engine.enabled = true;
-    defer @import("../test_support.zig").restoreEngine(was);
-    const scope = api.enter(api.stream());
-    defer scope.end();
+fn expectExpertPairsMatchRef(seed: u64, x: []const f32, ids: []const u32, t_n: usize, k: usize, check_singleton: bool) !void {
     const l = 256;
     const h = 512;
     const e_n = 6;
-    const k = 3;
-    const t_n = 5;
-    var rng = std.Random.DefaultPrng.init(91);
+    var rng = std.Random.DefaultPrng.init(seed);
     const r = rng.random();
-    var x: [t_n * l]f32 = undefined;
-    for (&x) |*v| v.* = @as(f32, @floatFromInt(r.int(i8))) / 64;
     var w1: [e_n * h * l / 2]u8 = undefined;
     var w2: [e_n * l * h / 2]u8 = undefined;
     var s1: [e_n * h * l / 32]u8 = undefined;
@@ -914,80 +902,6 @@ test "mistral5 expert pairs give each pair the same bits alone and in a sorted b
     r.bytes(&w2);
     for (&s1) |*v| v.* = 120 + r.uintLessThan(u8, 4);
     for (&s2) |*v| v.* = 120 + r.uintLessThan(u8, 4);
-    // Expert 2 in every token runs a sorted window of five pairs (one run of 4, one of 1).
-    const ids = [t_n * k]u32{ 0, 2, 5, 2, 1, 0, 2, 3, 4, 5, 2, 1, 2, 0, 3 };
-    const b1 = try api.newData(&w1, &.{ e_n, h, l / 2 }, .uint8);
-    defer api.free(b1);
-    const c1 = try api.newData(&s1, &.{ e_n, h, l / 32 }, .uint8);
-    defer api.free(c1);
-    const b2 = try api.newData(&w2, &.{ e_n, l, h / 2 }, .uint8);
-    defer api.free(b2);
-    const c2 = try api.newData(&s2, &.{ e_n, l, h / 32 }, .uint8);
-    defer api.free(c2);
-    const xa = try api.newData(&x, &.{ t_n, l }, .float32);
-    defer api.free(xa);
-    const route = try api.newData(&ids, &.{ t_n, k }, .uint32);
-    defer api.free(route);
-    const all = try expertPairs(xa, b1, c1, b2, c2, route, e_n, k, 16);
-    defer api.free(all);
-    const got = try api.data(f32, all);
-    var hidden: [h]f32 = undefined;
-    var peak: f32 = 0;
-    var refs: [t_n * k * l]f32 = undefined;
-    for (0..t_n * k) |p| {
-        const row = x[p / k * l ..][0..l];
-        for (&hidden, 0..) |*v, j| v.* = mlp.activationRef(rowRef(row, &w1, &s1, ids[p] * h + j), true);
-        for (refs[p * l ..][0..l], 0..) |*v, j| {
-            v.* = rowRef(&hidden, &w2, &s2, ids[p] * l + j);
-            peak = @max(peak, @abs(v.*));
-        }
-    }
-    for (refs, got) |want, actual| try std.testing.expect(@abs(want - actual) <= 2e-3 * peak);
-    for (0..t_n) |t| {
-        const xt = try api.newData(x[t * l ..][0..l], &.{ 1, l }, .float32);
-        defer api.free(xt);
-        const it = try api.newData(ids[t * k ..][0..k], &.{ 1, k }, .uint32);
-        defer api.free(it);
-        const one = try expertPairs(xt, b1, c1, b2, c2, it, e_n, k, 16);
-        defer api.free(one);
-        try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(got[t * k * l ..][0 .. k * l]), std.mem.sliceAsBytes(try api.data(f32, one)));
-    }
-}
-
-test "mistral5 prefill expert tiles match the reference pairs across split windows" {
-    try api.requireGpu();
-    if (!qmvFits(256, 512, 6)) return;
-    const was = api.engine.enabled;
-    api.engine.enabled = true;
-    defer @import("../test_support.zig").restoreEngine(was);
-    const scope = api.enter(api.stream());
-    defer scope.end();
-    const l = 256;
-    const h = 512;
-    const e_n = 6;
-    const k = 2;
-    const t_n: usize = @intCast(mma_min_rows);
-    const a = std.testing.allocator;
-    var rng = std.Random.DefaultPrng.init(17);
-    const r = rng.random();
-    const x = try a.alloc(f32, t_n * l);
-    defer a.free(x);
-    for (x) |*v| v.* = @as(f32, @floatFromInt(r.int(i8))) / 64;
-    var w1: [e_n * h * l / 2]u8 = undefined;
-    var w2: [e_n * l * h / 2]u8 = undefined;
-    var s1: [e_n * h * l / 32]u8 = undefined;
-    var s2: [e_n * l * h / 32]u8 = undefined;
-    r.bytes(&w1);
-    r.bytes(&w2);
-    for (&s1) |*v| v.* = 120 + r.uintLessThan(u8, 4);
-    for (&s2) |*v| v.* = 120 + r.uintLessThan(u8, 4);
-    // About 170 pairs an expert: every expert spans several 64-pair windows, the last one partial.
-    const ids = try a.alloc(u32, t_n * k);
-    defer a.free(ids);
-    for (0..t_n) |t| {
-        ids[t * k] = r.uintLessThan(u32, e_n);
-        ids[t * k + 1] = (ids[t * k] + 1 + r.uintLessThan(u32, e_n - 1)) % e_n;
-    }
     const b1 = try api.newData(&w1, &.{ e_n, h, l / 2 }, .uint8);
     defer api.free(b1);
     const c1 = try api.newData(&s1, &.{ e_n, h, l / 32 }, .uint8);
@@ -998,13 +912,13 @@ test "mistral5 prefill expert tiles match the reference pairs across split windo
     defer api.free(c2);
     const xa = try api.newData(x.ptr, &.{ @intCast(t_n), l }, .float32);
     defer api.free(xa);
-    const route = try api.newData(ids.ptr, &.{ @intCast(t_n), k }, .uint32);
+    const route = try api.newData(ids.ptr, &.{ @intCast(t_n), @intCast(k) }, .uint32);
     defer api.free(route);
-    const all = try expertPairs(xa, b1, c1, b2, c2, route, e_n, k, 16);
+    const all = try expertPairs(xa, b1, c1, b2, c2, route, e_n, @intCast(k), 16);
     defer api.free(all);
     const got = try api.data(f32, all);
-    const refs = try a.alloc(f32, t_n * k * l);
-    defer a.free(refs);
+    const refs = try std.testing.allocator.alloc(f32, t_n * k * l);
+    defer std.testing.allocator.free(refs);
     var hidden: [h]f32 = undefined;
     var peak: f32 = 0;
     for (0..t_n * k) |p| {
@@ -1016,6 +930,56 @@ test "mistral5 prefill expert tiles match the reference pairs across split windo
         }
     }
     for (refs, got) |want, actual| try std.testing.expect(@abs(want - actual) <= 2e-3 * peak);
+    if (!check_singleton) return;
+    for (0..t_n) |t| {
+        const xt = try api.newData(x[t * l ..].ptr, &.{ 1, l }, .float32);
+        defer api.free(xt);
+        const it = try api.newData(ids[t * k ..].ptr, &.{ 1, @intCast(k) }, .uint32);
+        defer api.free(it);
+        const one = try expertPairs(xt, b1, c1, b2, c2, it, e_n, @intCast(k), 16);
+        defer api.free(one);
+        try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(got[t * k * l ..][0 .. k * l]), std.mem.sliceAsBytes(try api.data(f32, one)));
+    }
+}
+
+test "mistral5 expert pairs give each pair the same bits alone and in a sorted batch" {
+    try api.requireGpu();
+    const was = api.engine.enabled;
+    api.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was);
+    const scope = api.enter(api.stream());
+    defer scope.end();
+    var rng = std.Random.DefaultPrng.init(91);
+    var x: [5 * 256]f32 = undefined;
+    for (&x) |*v| v.* = @as(f32, @floatFromInt(rng.random().int(i8))) / 64;
+    // Expert 2 in every token runs a sorted window of five pairs (one run of 4, one of 1).
+    const ids = [5 * 3]u32{ 0, 2, 5, 2, 1, 0, 2, 3, 4, 5, 2, 1, 2, 0, 3 };
+    try expectExpertPairsMatchRef(92, &x, &ids, 5, 3, true);
+}
+
+test "mistral5 prefill expert tiles match the reference pairs across split windows" {
+    try api.requireGpu();
+    const was = api.engine.enabled;
+    api.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was);
+    const scope = api.enter(api.stream());
+    defer scope.end();
+    if (!qmvFits(256, 512, 6)) return;
+    const t_n: usize = @intCast(mma_min_rows);
+    const a = std.testing.allocator;
+    var rng = std.Random.DefaultPrng.init(17);
+    const r = rng.random();
+    const x = try a.alloc(f32, t_n * 256);
+    defer a.free(x);
+    for (x) |*v| v.* = @as(f32, @floatFromInt(r.int(i8))) / 64;
+    // About 170 pairs an expert: every expert spans several 64-pair windows, the last one partial.
+    const ids = try a.alloc(u32, t_n * 2);
+    defer a.free(ids);
+    for (0..t_n) |t| {
+        ids[t * 2] = r.uintLessThan(u32, 6);
+        ids[t * 2 + 1] = (ids[t * 2] + 1 + r.uintLessThan(u32, 5)) % 6;
+    }
+    try expectExpertPairsMatchRef(18, x, ids, t_n, 2, false);
 }
 
 test "mistral5 gate tiles cover partial expert and token groups" {

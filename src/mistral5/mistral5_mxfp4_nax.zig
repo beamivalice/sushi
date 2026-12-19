@@ -73,6 +73,80 @@ pub const gemm_header =
     \\}
 ;
 
+// Shared 64x64 NAX tile coordinates (eight 16x32 MPP tiles per threadgroup).
+pub const nax_tile_coords =
+    \\uint lane=thread_index_in_simdgroup, sg=simdgroup_index_in_threadgroup;
+    \\uint ox=((lane&1)+((lane>>2)&2))*4, oy=((lane>>1)&3)+((lane>>2)&4);
+    \\uint tile=threadgroup_position_in_grid.x*64, col=(sg&1)*32+ox;
+    \\uint m=(sg>>1)*16, row=m+oy;
+;
+
+pub const nax_op_init =
+    \\constexpr auto desc=matmul2d_descriptor(16,32,32,false,true,false,matmul2d_descriptor::mode::multiply);
+    \\matmul2d<desc,execution_simdgroup> op;
+    \\float4 acc[4]={};
+;
+
+/// Single K=32 MPP int8 matmul step plus per-block activation & UE8M0 weight scaling.
+pub fn naxMppStep(
+    comptime stride: []const u8,
+    comptime xs_stride: []const u8,
+    comptime blk: []const u8,
+    comptime b_elem: []const u8,
+    comptime exp_base: []const u8,
+) []const u8 {
+    return "auto left=op.get_left_input_cooperative_tensor<int8_t,int8_t,int32_t>();\n" ++
+        "auto right=op.get_right_input_cooperative_tensor<int8_t,int8_t,int32_t>();\n" ++
+        "auto c=op.get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(left)>,metal::remove_addrspace_t<decltype(right)>,int32_t>();\n" ++
+        "thread uint *ap=(thread uint*)&left, *bp=(thread uint*)&right;\n" ++
+        "const device int8_t *x0=x+size_t(a0)*" ++ stride ++ "+" ++ blk ++ "*32+ox;\n" ++
+        "const device int8_t *x1=x+size_t(a1)*" ++ stride ++ "+" ++ blk ++ "*32+ox;\n" ++
+        "ap[0]=*(const device uint*)x0; ap[1]=*(const device uint*)x1;\n" ++
+        "ap[2]=*(const device uint*)(x0+16); ap[3]=*(const device uint*)(x1+16);\n" ++
+        "float s0=0.5f*xs[size_t(a0)*" ++ xs_stride ++ "+" ++ blk ++ "], s1=0.5f*xs[size_t(a1)*" ++ xs_stride ++ "+" ++ blk ++ "];\n" ++
+        "#pragma clang loop unroll(full)\n" ++
+        "for(uint h=0;h<8;h++) bp[h]=" ++ b_elem ++ ";\n" ++
+        "op.run(left,right,c);\n" ++
+        "#pragma clang loop unroll(full)\n" ++
+        "for(uint j=0;j<2;j++){\n" ++
+        "    float4 sw=weight_scale(*(threadgroup uchar4*)(" ++ exp_base ++ "+col+16*j));\n" ++
+        "    #pragma clang loop unroll(full)\n" ++
+        "    for(uint i=0;i<4;i++){\n" ++
+        "        acc[2*j][i]=fma(float(c[8*j+i]),s0*sw[i],acc[2*j][i]);\n" ++
+        "        acc[2*j+1][i]=fma(float(c[8*j+4+i]),s1*sw[i],acc[2*j+1][i]);\n" ++
+        "    }\n" ++
+        "}";
+}
+
+/// Shared epilogue: fuse relu2 + dynamic per-32 INT8 quant (up) or scatter FP32 pairs (down).
+pub fn naxEpilogue(comptime skip_cond: []const u8, comptime q_pitch: []const u8) []const u8 {
+    return "if(" ++ skip_cond ++ ") return;\n" ++
+        "#pragma clang loop unroll(full)\n" ++
+        "for(uint j=0;j<2;j++){\n" ++
+        "    uint r=row+j*8;\n" ++
+        "    float4 lo=acc[j], hi=acc[j+2];\n" ++
+        "    if(FUSE_ACT){\n" ++
+        "        lo=relu2(lo,as_type<float>(CLAMP));\n" ++
+        "        hi=relu2(hi,as_type<float>(CLAMP));\n" ++
+        "        float4 v=max(lo,hi);\n" ++
+        "        float peak=max(max(v.x,v.y),max(v.z,v.w));\n" ++
+        "        peak=max(peak,simd_shuffle_xor(peak,1));\n" ++
+        "        peak=max(peak,simd_shuffle_xor(peak,8));\n" ++
+        "        float sx=precise::divide(peak,127.0f);\n" ++
+        "        if(r<live){\n" ++
+        "            size_t off=size_t(start+r)*" ++ q_pitch ++ "+tile+col;\n" ++
+        "            if(ox==0) qs[off/32]=sx;\n" ++
+        "            *(device char4*)(q+off)=sx==0?char4(0):char4(rint(min(precise::divide(lo,float4(sx)),127.0f)));\n" ++
+        "            *(device char4*)(q+off+16)=sx==0?char4(0):char4(rint(min(precise::divide(hi,float4(sx)),127.0f)));\n" ++
+        "        }\n" ++
+        "    }else if(r<live){\n" ++
+        "        size_t off=size_t(slots[start+r])*N+tile+col;\n" ++
+        "        *(device float4*)(pairs+off)=lo;\n" ++
+        "        *(device float4*)(pairs+off+16)=hi;\n" ++
+        "    }\n" ++
+        "}";
+}
+
 // A 64x64 group has eight 16x32 MPP tiles. Each K=32 dot is bounded by
 // 32*127*12 = 48768, exact in i32 and f32. Adjacent blocks have independent
 // activation scales, so combining their integer sums would lose precision.
@@ -80,18 +154,13 @@ pub const gemm_source =
     \\uint win=threadgroup_position_in_grid.y*3, live=windows[win+2];
     \\if(!live) return;
     \\uint start=windows[win+1], N=w_shape[1], K=x_shape[1], blocks=K/32;
-    \\uint lane=thread_index_in_simdgroup, sg=simdgroup_index_in_threadgroup;
-    \\uint ox=((lane&1)+((lane>>2)&2))*4, oy=((lane>>1)&3)+((lane>>2)&4);
-    \\uint tile=threadgroup_position_in_grid.x*64, col=(sg&1)*32+ox;
-    \\uint m=(sg>>1)*16, row=m+oy;
+++ "\n" ++ nax_tile_coords ++ "\n" ++
     \\uint r0=start+min(row,live-1), r1=start+min(row+8,live-1);
     \\uint a0=FUSE_ACT?slots[r0]/uint(TOPK):r0, a1=FUSE_ACT?slots[r1]/uint(TOPK):r1;
     \\size_t bank=size_t(windows[win])*N+tile;
     \\threadgroup uint bT_tg[2][8][2][32];
     \\alignas(4) threadgroup uchar exps[2][64];
-    \\constexpr auto desc=matmul2d_descriptor(16,32,32,false,true,false,matmul2d_descriptor::mode::multiply);
-    \\matmul2d<desc,execution_simdgroup> op;
-    \\float4 acc[4]={};
+++ "\n" ++ nax_op_init ++ "\n" ++
     \\for(uint k=0;k<blocks;k++){
     \\    uint buf=k&1;
     \\    size_t wr=bank+(sg&3)*16+oy;
@@ -101,55 +170,10 @@ pub const gemm_source =
     \\    if(sg<2) exps[buf][sg*32+lane]=ws[(bank+sg*32+lane)*blocks+k];
     \\    threadgroup_barrier(mem_flags::mem_threadgroup);
     \\    if(m<live){
-    \\        auto left=op.get_left_input_cooperative_tensor<int8_t,int8_t,int32_t>();
-    \\        auto right=op.get_right_input_cooperative_tensor<int8_t,int8_t,int32_t>();
-    \\        auto c=op.get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(left)>,metal::remove_addrspace_t<decltype(right)>,int32_t>();
-    \\        thread uint *ap=(thread uint*)&left, *bp=(thread uint*)&right;
-    \\        const device int8_t *x0=x+size_t(a0)*K+k*32+ox;
-    \\        const device int8_t *x1=x+size_t(a1)*K+k*32+ox;
-    \\        ap[0]=*(const device uint*)x0; ap[1]=*(const device uint*)x1;
-    \\        ap[2]=*(const device uint*)(x0+16); ap[3]=*(const device uint*)(x1+16);
-    \\        #pragma clang loop unroll(full)
-    \\        for(uint j=0;j<8;j++) bp[j]=bT_tg[buf][(j&4)+(sg&1)*2+((j>>1)&1)][j&1][lane];
-    \\        op.run(left,right,c);
-    \\        float s0=0.5f*xs[size_t(a0)*blocks+k], s1=0.5f*xs[size_t(a1)*blocks+k];
-    \\        #pragma clang loop unroll(full)
-    \\        for(uint j=0;j<2;j++){
-    \\            float4 sw=weight_scale(*(threadgroup uchar4*)(exps[buf]+col+16*j));
-    \\            #pragma clang loop unroll(full)
-    \\            for(uint i=0;i<4;i++){
-    \\                acc[2*j][i]=fma(float(c[8*j+i]),s0*sw[i],acc[2*j][i]);
-    \\                acc[2*j+1][i]=fma(float(c[8*j+4+i]),s1*sw[i],acc[2*j+1][i]);
-    \\            }
-    \\        }
+++ "\n" ++ naxMppStep("K", "blocks", "k", "bT_tg[buf][(h&4)+(sg&1)*2+((h>>1)&1)][h&1][lane]", "exps[buf]") ++ "\n" ++
     \\    }
     \\}
-    \\if(m>=live) return;
-    \\#pragma clang loop unroll(full)
-    \\for(uint j=0;j<2;j++){
-    \\    uint r=row+j*8;
-    \\    float4 lo=acc[j], hi=acc[j+2];
-    \\    if(FUSE_ACT){
-    \\        lo=relu2(lo,as_type<float>(CLAMP));
-    \\        hi=relu2(hi,as_type<float>(CLAMP));
-    \\        float4 v=max(lo,hi);
-    \\        float peak=max(max(v.x,v.y),max(v.z,v.w));
-    \\        peak=max(peak,simd_shuffle_xor(peak,1));
-    \\        peak=max(peak,simd_shuffle_xor(peak,8));
-    \\        float sx=precise::divide(peak,127.0f);
-    \\        if(r<live){
-    \\            size_t off=size_t(start+r)*N+tile+col;
-    \\            if(ox==0) qs[off/32]=sx;
-    \\            *(device char4*)(q+off)=sx==0?char4(0):char4(rint(min(precise::divide(lo,float4(sx)),127.0f)));
-    \\            *(device char4*)(q+off+16)=sx==0?char4(0):char4(rint(min(precise::divide(hi,float4(sx)),127.0f)));
-    \\        }
-    \\    }else if(r<live){
-    \\        size_t off=size_t(slots[start+r])*N+tile+col;
-    \\        *(device float4*)(pairs+off)=lo;
-    \\        *(device float4*)(pairs+off+16)=hi;
-    \\    }
-    \\}
-;
+++ "\n" ++ naxEpilogue("m>=live", "N");
 
 pub const mix_source =
     \\uint i=thread_position_in_grid.x, n=pairs_shape[1], t=i/n;
@@ -158,21 +182,39 @@ pub const mix_source =
     \\out[i]=sum;
 ;
 
-pub const specs: []const mlp.custom.KernelSpec = &.{
-    .{
-        .name = "m5_mxfp4_quant_act_i8",
+pub fn quantSpec(comptime name: []const u8) mlp.custom.KernelSpec {
+    return .{
+        .name = name,
         .source = quant_source,
         .inputs = &.{.{ .name = "x", .ty = .{ .param = "X" } }},
         .outputs = &.{ output("q", .int8), output("scales", .float32) },
         .params = &.{.{ .name = "X", .kind = .io_dtype, .dtypes = &.{ .bfloat16, .float32 } }},
-    },
-    .{
-        .name = "m5_mxfp4_sort_routes",
+    };
+}
+
+pub fn sortSpec(comptime name: []const u8) mlp.custom.KernelSpec {
+    return .{
+        .name = name,
         .source = sort_source,
         .inputs = &.{input("ids", .uint32)},
         .outputs = &.{ output("slots", .uint32), output("windows", .uint32) },
         .params = &.{.{ .name = "EXPERTS", .kind = .fc_int }},
-    },
+    };
+}
+
+pub fn mixSpec(comptime name: []const u8) mlp.custom.KernelSpec {
+    return .{
+        .name = name,
+        .source = mix_source,
+        .inputs = &.{ input("pairs", .float32), input("weights", .float32) },
+        .outputs = &.{output("out", .float32)},
+        .params = &.{.{ .name = "TOPK", .kind = .fc_int }},
+    };
+}
+
+pub const specs: []const mlp.custom.KernelSpec = &.{
+    quantSpec("m5_mxfp4_quant_act_i8"),
+    sortSpec("m5_mxfp4_sort_routes"),
     .{
         .name = "m5_mxfp4_nax_i8_gemm",
         .nax = true,
@@ -182,14 +224,48 @@ pub const specs: []const mlp.custom.KernelSpec = &.{
         .outputs = &.{ output("q", .int8), output("qs", .float32), output("pairs", .float32) },
         .params = &.{ .{ .name = "TOPK", .kind = .fc_int }, .{ .name = "FUSE_ACT", .kind = .fc_bool }, .{ .name = "CLAMP", .kind = .fc_int } },
     },
-    .{
-        .name = "m5_mxfp4_mix",
-        .source = mix_source,
-        .inputs = &.{ input("pairs", .float32), input("weights", .float32) },
-        .outputs = &.{output("out", .float32)},
-        .params = &.{.{ .name = "TOPK", .kind = .fc_int }},
-    },
+    mixSpec("m5_mxfp4_mix"),
 };
+
+pub fn linearConfig(count: c_int) api.KernelConfig {
+    return .{ .grid = .{ count, 1, 1 }, .group = .{ @min(count, 256), 1, 1 } };
+}
+
+pub fn addNaxOutputs(cfg: *api.KernelConfig, up: bool, rows: c_int, n: c_int) !void {
+    // Fixed signature for both directions. Unused outputs occupy one element each.
+    try cfg.addOutput(if (up) &.{ rows, n } else &.{1}, .int8);
+    try cfg.addOutput(if (up) &.{ rows, @divExact(n, 32) } else &.{1}, .float32);
+    try cfg.addOutput(if (up) &.{1} else &.{ rows, n }, .float32);
+}
+
+pub fn sortRoutes(comptime spec: mlp.custom.KernelSpec, ids: Arr, experts: c_int) ![2]Arr {
+    const id_shape = api.getShape(ids);
+    const count = id_shape[0] * id_shape[1];
+    // Each expert can waste at most 63 lanes in its final window.
+    const capacity = @min(count, @divTrunc(count + 63, 64) + experts - 1);
+    var cfg: api.KernelConfig = .{ .grid = .{ 512, 1, 1 }, .group = .{ 512, 1, 1 } };
+    try cfg.addTemplate("EXPERTS", .{ .int = experts });
+    try cfg.addOutput(id_shape, .uint32);
+    try cfg.addOutput(&.{ capacity, 3 }, .uint32);
+    return api.launch2(try mlp.kernel(spec), &.{ids}, &cfg);
+}
+
+pub fn quantActI8(comptime spec: mlp.custom.KernelSpec, x: Arr) ![2]Arr {
+    const dims = api.getShape(x);
+    var cfg = linearConfig(dims[0] * dims[1]);
+    try cfg.addOutput(dims, .int8);
+    try cfg.addOutput(&.{ dims[0], @divExact(dims[1], 32) }, .float32);
+    return api.launch2(try mlp.kernel(spec), &.{x}, &cfg);
+}
+
+pub fn mixPairs(comptime spec: mlp.custom.KernelSpec, pairs: Arr, weights: Arr) !Arr {
+    const shape = api.getShape(weights);
+    const dims = [_]c_int{ shape[0], api.getShape(pairs)[1] };
+    var cfg = linearConfig(dims[0] * dims[1]);
+    try cfg.addTemplate("TOPK", .{ .int = shape[1] });
+    try cfg.addOutput(&dims, .float32);
+    return api.launch1(try mlp.kernel(spec), &.{ pairs, weights }, &cfg);
+}
 
 fn project(x: Arr, xs: Arr, w: Arr, ws: Arr, routes: [2]Arr, up: bool, limit: f32) ![3]Arr {
     const n = api.getShape(w)[1];
@@ -199,10 +275,7 @@ fn project(x: Arr, xs: Arr, w: Arr, ws: Arr, routes: [2]Arr, up: bool, limit: f3
     try cfg.addTemplate("TOPK", .{ .int = api.getShape(routes[0])[1] });
     try cfg.addTemplate("FUSE_ACT", .{ .boolean = up });
     try cfg.addTemplate("CLAMP", .{ .int = @bitCast(limit) });
-    // Fixed signature for both directions. Unused outputs occupy one element each.
-    try cfg.addOutput(if (up) &.{ rows, n } else &.{1}, .int8);
-    try cfg.addOutput(if (up) &.{ rows, @divExact(n, 32) } else &.{1}, .float32);
-    try cfg.addOutput(if (up) &.{1} else &.{ rows, n }, .float32);
+    try addNaxOutputs(&cfg, up, rows, n);
     return api.launch3(try mlp.kernel(specs[2]), &.{ x, xs, w, ws, routes[0], routes[1] }, &cfg);
 }
 
@@ -233,21 +306,11 @@ pub fn forwardRoutedNax(latent_in: Arr, ids: Arr, weights: Arr, w1: Arr, w1_scal
     try mlp.check(w2_scale, .uint8, &.{ experts, l, @divExact(h, 32) });
     if (!@import("sushi_device").current().has(.matrix_g17)) return error.TensorUnsupported;
 
-    var sort_cfg: api.KernelConfig = .{ .grid = .{ 512, 1, 1 }, .group = .{ 512, 1, 1 } };
-    const count = t * topk;
-    // Each expert can waste at most 63 lanes in its final window.
-    const capacity = @min(count, @divTrunc(count + 63, 64) + experts - 1);
-    try sort_cfg.addTemplate("EXPERTS", .{ .int = experts });
-    try sort_cfg.addOutput(id_shape, .uint32);
-    try sort_cfg.addOutput(&.{ capacity, 3 }, .uint32);
-    const routes = try api.launch2(try mlp.kernel(specs[1]), &.{ids}, &sort_cfg);
+    const routes = try sortRoutes(specs[1], ids, experts);
     defer for (routes) |a| api.free(a);
 
-    var cfg: api.KernelConfig = .{ .grid = .{ t * l, 1, 1 }, .group = .{ @min(t * l, 256), 1, 1 } };
-    try cfg.addOutput(dims, .int8);
-    try cfg.addOutput(&.{ t, @divExact(l, 32) }, .float32);
     const hidden = blk: {
-        const x = try api.launch2(try mlp.kernel(specs[0]), &.{latent_in}, &cfg);
+        const x = try quantActI8(specs[0], latent_in);
         defer for (x) |a| api.free(a);
         break :blk try project(x[0], x[1], w1, w1_scale, routes, true, clamp_scale);
     };
@@ -259,27 +322,23 @@ pub fn forwardRoutedNax(latent_in: Arr, ids: Arr, weights: Arr, w1: Arr, w1_scal
         break :blk result[2];
     };
     defer api.free(pairs);
-
-    var mix: api.KernelConfig = .{ .grid = cfg.grid, .group = cfg.group };
-    try mix.addTemplate("TOPK", .{ .int = topk });
-    try mix.addOutput(dims, .float32);
-    return api.launch1(try mlp.kernel(specs[3]), &.{ pairs, weights }, &mix);
+    return mixPairs(specs[3], pairs, weights);
 }
 
 const lut = [_]i8{ 0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12 };
 
-fn scale(e: u8) f32 {
+pub fn scale(e: u8) f32 {
     return if (e == 0) 0x1p-127 else @bitCast(@as(u32, e) << 23);
 }
 
-fn decode(code: usize) f32 {
+pub fn decode(code: usize) f32 {
     const values = [_]f32{ 0, 0.5, 1, 1.5, 2, 3, 4, 6 };
     return if (code & 8 != 0) -values[code & 7] else values[code & 7];
 }
 
-const Block = struct { x: [32]i8, sx: f32 };
+pub const Block = struct { x: [32]i8, sx: f32 };
 
-fn quant(x: *const [32]f32) Block {
+pub fn quant(x: *const [32]f32) Block {
     var peak: f32 = 0;
     for (x) |v| peak = @max(peak, @abs(v));
     var b = Block{ .x = @splat(0), .sx = peak / 127 };
@@ -292,7 +351,7 @@ fn quant(x: *const [32]f32) Block {
     return b;
 }
 
-fn dot(x: []const Block, w: []const u8, s: []const u8) f32 {
+pub fn dot(x: []const Block, w: []const u8, s: []const u8) f32 {
     var acc: f32 = 0;
     for (x, s, 0..) |*b, e, k| {
         var sum: i32 = 0;
@@ -304,14 +363,8 @@ fn dot(x: []const Block, w: []const u8, s: []const u8) f32 {
     return acc;
 }
 
-fn bf(v: f32) f32 {
-    const bits: u32 = @bitCast(v);
-    return @bitCast((bits +% 0x7fff +% ((bits >> 16) & 1)) & 0xffff0000);
-}
-
 fn activate(v: f32) f32 {
-    const r = @max(0, bf(16 * std.math.tanh(bf(v) / 16)));
-    return bf(r * r);
+    return mlp.activationRef(v, true);
 }
 
 // Generate one packed row at a time so both paths see the same bank without storing it.
@@ -347,7 +400,7 @@ fn compare(comptime l: usize, comptime h: usize) !void {
     var prng = std.Random.DefaultPrng.init(1254);
     const random = prng.random();
     var x: [l]f32 = undefined;
-    for (&x) |*v| v.* = bf(random.float(f32) * 2 - 1);
+    for (&x) |*v| v.* = mlp.bf(random.float(f32) * 2 - 1);
     var a: [h]f32 = undefined;
     var b: [h]f32 = undefined;
     var y: [l]f32 = @splat(0);
