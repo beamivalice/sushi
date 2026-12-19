@@ -298,9 +298,9 @@ const window_header = codebooks() ++
     \\    }
     \\};
     \\
-    \\struct M5PairWindow {
+    \\template<uint N> struct M5PairWindow {
     \\    uint last,prev,prev2,shift,g0,g1,g2;
-    \\    M5PairWindow(uint n,uint j1) thread {
+    \\    inline __attribute__((always_inline)) M5PairWindow(uint n,uint j1) thread {
     \\        uint e3=((j1+1)*n)>>3;
     \\        uint e2=(j1*n)>>3;
     \\        uint e1=((j1-1)*n)>>3;
@@ -313,10 +313,14 @@ const window_header = codebooks() ++
     \\        g1=e3-e1;
     \\        g0=e3-e0;
     \\    }
-    \\    void read2(const device uint* tile,constant uint* book,thread half4& w0,thread half4& w1) const thread {
+    \\    inline __attribute__((always_inline)) void read2(const device uint* tile,constant uint* book,thread half4& w0,thread half4& w1) const thread {
     \\        uint bits=(tile[last]>>shift)|((tile[prev]<<(31-shift))<<1);
-    \\        uint2 p0=(uint2(bits>>g0,bits>>g1)&65535u)*book[0];
-    \\        uint2 p1=(uint2(bits>>g2,bits)&65535u)*book[0];
+    \\        uint s0,s1,s2;
+    \\        if constexpr(N!=0 && (N%8)==0) { s0=3*N/8; s1=N/4; s2=N/8; }
+    \\        else if constexpr(N!=0 && (N%4)==0) { s2=g2; s1=N/4; s0=g2+N/4; }
+    \\        else { s0=g0; s1=g1; s2=g2; }
+    \\        uint2 p0=(uint2(bits>>s0,bits>>s1)&65535u)*book[0];
+    \\        uint2 p1=(uint2(bits>>s2,bits)&65535u)*book[0];
     \\        half4 a0=as_type<half4>(p0&book[2]);
     \\        half4 b0=as_type<half4>(rotate(p0,uint2(book[1]))&book[3]);
     \\        half4 a1=as_type<half4>(p1&book[2]);
@@ -330,8 +334,12 @@ const window_header = codebooks() ++
     \\        if constexpr(!TWO_LOADS) {
     \\            if(g0+shift>48u) bits|=ulong(tile[prev2])<<(64u-shift);
     \\        }
-    \\        uint2 p0=(uint2(uint(bits>>g0),uint(bits>>g1))&65535u)*book[0];
-    \\        uint2 p1=(uint2(uint(bits>>g2),uint(bits))&65535u)*book[0];
+    \\        uint s0,s1,s2;
+    \\        if constexpr(N!=0 && (N%8)==0) { s0=3*N/8; s1=N/4; s2=N/8; }
+    \\        else if constexpr(N!=0 && (N%4)==0) { s2=g2; s1=N/4; s0=g2+N/4; }
+    \\        else { s0=g0; s1=g1; s2=g2; }
+    \\        uint2 p0=(uint2(uint(bits>>s0),uint(bits>>s1))&65535u)*book[0];
+    \\        uint2 p1=(uint2(uint(bits>>s2),uint(bits))&65535u)*book[0];
     \\        half4 a0=as_type<half4>(p0&book[2]);
     \\        half4 b0=as_type<half4>(rotate(p0,uint2(book[1]))&book[3]);
     \\        half4 a1=as_type<half4>(p1&book[2]);
@@ -343,14 +351,15 @@ const window_header = codebooks() ++
     \\
 ;
 
-// Dispatch once per expert window. N=0 covers every other supported rate.
+// Dispatch once per expert window across every supported rate so no fallback
+// path forces dynamic constant-pointer reloads into the register footprint.
 fn byRate(comptime call: []const u8) []const u8 {
     @setEvalBranchQuota(10000);
     var body: []const u8 = "switch(2*W) {\n";
-    for ([_]u32{ 24, 28, 30, 32, 34, 36, 38, 40, 42, 44, 46, 48, 52 }) |n| {
+    for (rates) |n| {
         body = body ++ std.fmt.comptimePrint("case {d}: project<{d}>", .{ n, n }) ++ call ++ "; break;\n";
     }
-    return body ++ "default: project<0>" ++ call ++ "; break;\n}\n";
+    return body ++ "default: break;\n}\n";
 }
 
 // One SIMD group owns a 16-column tile (higher w2 occupancy, 0 TG / 0 barriers).
@@ -363,7 +372,7 @@ const simd_header = window_header ++
     \\    constant uint* book=m5_books[W-12];
     \\    uint fm=lane/4,fn=2*(lane%4);
     \\    uint j1=4*lane+3;
-    \\    M5PairWindow pwin(N?N:(2*W),j1);
+    \\    M5PairWindow<N> pwin(N?N:(2*W),j1);
     \\    uint rem=stop-first;
     \\    if(rem==1) {
     \\        const device float2* a=(const device float2*)(x+size_t(first)*pitch+fn);
@@ -375,9 +384,9 @@ const simd_header = window_header ++
     \\            if(N!=0 && N<=42) {
     \\                pwin.read2(tile,book,h0,h1);
     \\            } else if(N==44 || N==48) {
-    \\                pwin.read2_wide<true>(tile,book,h0,h1);
+    \\                pwin.template read2_wide<true>(tile,book,h0,h1);
     \\            } else {
-    \\                pwin.read2_wide<false>(tile,book,h0,h1);
+    \\                pwin.template read2_wide<false>(tile,book,h0,h1);
     \\            }
     \\            float4 xv=float4(a[0],a[4]);
     \\            sum0+=dot(xv,float4(h0));
@@ -408,9 +417,9 @@ const simd_header = window_header ++
     \\            if(N!=0 && N<=42) {
     \\                pwin.read2(tile,book,h0,h1);
     \\            } else if(N==44 || N==48) {
-    \\                pwin.read2_wide<true>(tile,book,h0,h1);
+    \\                pwin.template read2_wide<true>(tile,book,h0,h1);
     \\            } else {
-    \\                pwin.read2_wide<false>(tile,book,h0,h1);
+    \\                pwin.template read2_wide<false>(tile,book,h0,h1);
     \\            }
     \\            float4 w0=float4(h0),w1=float4(h1);
     \\            float4 x0=float4(a0[0],a0[4]);
@@ -444,9 +453,9 @@ const simd_header = window_header ++
     \\            if(N!=0 && N<=42) {
     \\                pwin.read2(tile,book,h0,h1);
     \\            } else if(N==44 || N==48) {
-    \\                pwin.read2_wide<true>(tile,book,h0,h1);
+    \\                pwin.template read2_wide<true>(tile,book,h0,h1);
     \\            } else {
-    \\                pwin.read2_wide<false>(tile,book,h0,h1);
+    \\                pwin.template read2_wide<false>(tile,book,h0,h1);
     \\            }
     \\            float4 w0=float4(h0),w1=float4(h1);
     \\            float4 x0=float4(base[0],base[4]);
@@ -486,9 +495,9 @@ const simd_header = window_header ++
     \\            if(N!=0 && N<=42) {
     \\                pwin.read2(tile,book,h0,h1);
     \\            } else if(N==44 || N==48) {
-    \\                pwin.read2_wide<true>(tile,book,h0,h1);
+    \\                pwin.template read2_wide<true>(tile,book,h0,h1);
     \\            } else {
-    \\                pwin.read2_wide<false>(tile,book,h0,h1);
+    \\                pwin.template read2_wide<false>(tile,book,h0,h1);
     \\            }
     \\            float4 w0=float4(h0),w1=float4(h1);
     \\            #pragma clang loop unroll(full)
@@ -575,7 +584,7 @@ const matrix_header = window_header ++
     \\    threadgroup half* x_tg=(threadgroup half*)x_tg4;
     \\    uint fm=((lane>>2)&4)+((lane>>1)&3),fn=((lane>>2)&2)*2+(lane&1)*2;
     \\    uint j1=4*(fm*4+fn/2)+3;
-    \\    M5PairWindow pwin(N?N:(2*W),j1);
+    \\    M5PairWindow<N> pwin(N?N:(2*W),j1);
     \\    uint tid=sg*32+lane,sr=tid>>3,sc=(tid&7u)<<3;
     \\    bool has_m1=first+8<stop;
     \\    bool has_m2=first+16<stop;
@@ -610,11 +619,11 @@ const matrix_header = window_header ++
     \\                pwin.read2(tiles,book,w0,w1);
     \\                pwin.read2(tiles+W,book,w2,w3);
     \\            } else if(N==44 || N==48) {
-    \\                pwin.read2_wide<true>(tiles,book,w0,w1);
-    \\                pwin.read2_wide<true>(tiles+W,book,w2,w3);
+    \\                pwin.template read2_wide<true>(tiles,book,w0,w1);
+    \\                pwin.template read2_wide<true>(tiles+W,book,w2,w3);
     \\            } else {
-    \\                pwin.read2_wide<false>(tiles,book,w0,w1);
-    \\                pwin.read2_wide<false>(tiles+W,book,w2,w3);
+    \\                pwin.template read2_wide<false>(tiles,book,w0,w1);
+    \\                pwin.template read2_wide<false>(tiles+W,book,w2,w3);
     \\            }
     \\            tiles+=2*W;
     \\            #pragma clang loop unroll(full)
@@ -716,22 +725,18 @@ const smat = sorted_gemm ++
 
 const nax_header = window_header ++
     \\template<uint N> struct M5NaxWindow {
-    \\    uint last,prev,prev2,shift,g0,g1,g2;
-    \\    M5NaxWindow(uint n,uint j) thread {
+    \\    uint last,prev,prev2,shift,g2;
+    \\    inline __attribute__((always_inline)) M5NaxWindow(uint n,uint j) thread {
     \\        uint e3=((j+7)*n)>>3;
     \\        uint e2=((j+5)*n)>>3;
-    \\        uint e1=((j+3)*n)>>3;
-    \\        uint e0=((j+1)*n)>>3;
     \\        uint w=n/2;
     \\        last=(e3-1)>>5;
     \\        prev=last?last-1:w-1;
     \\        prev2=prev?prev-1:w-1;
     \\        shift=(-e3)&31u;
     \\        g2=e3-e2;
-    \\        g1=e3-e1;
-    \\        g0=e3-e0;
     \\    }
-    \\    void read4(const device uint* tile,constant uint* book,thread half4& w0,thread half4& w1) const thread {
+    \\    inline __attribute__((always_inline)) void read4(const device uint* tile,constant uint* book,thread half4& w0,thread half4& w1) const thread {
     \\        uint hi=tile[last];
     \\        uint mid=tile[prev];
     \\        uint b1=(hi>>shift)|((mid<<(31-shift))<<1);
@@ -744,10 +749,10 @@ const nax_header = window_header ++
     \\        }
     \\        ulong bits=(ulong(b0)<<32)|ulong(b1);
     \\        uint s0,s1,s2;
-    \\        if constexpr(N==24 || N==32 || N==40 || N==48) {
+    \\        if constexpr(N!=0 && (N%4)==0) {
     \\            s0=3*N/4; s1=N/2; s2=N/4;
     \\        } else {
-    \\            s0=g0; s1=g1; s2=g2;
+    \\            s2=g2; s1=N/2; s0=g2+N/2;
     \\        }
     \\        uint2 p0=(uint2(uint(bits>>s0),uint(bits>>s1))&65535u)*book[0];
     \\        uint2 p1=(uint2(uint(bits>>s2),b1)&65535u)*book[0];
@@ -1358,6 +1363,47 @@ test "M5 PAIR1 NAX int8 fragments cover the canonical K by output tile" {
             }
         }
     }
+    // Verify M5NaxWindow<N>::read4 shift specialization across all 21 rates (including N%4==2 such as 62) and all 32 lanes.
+    var words: [64]u16 = undefined;
+    for (&words, 0..) |*v, i| v.* = @truncate((i + 13) * 0x9e37 + 0x1357);
+    const bytes = std.mem.sliceAsBytes(&words);
+    for (rates) |n| {
+        const w = n / 2;
+        for (0..32) |lane| {
+            const fm = ((lane >> 2) & 4) + ((lane >> 1) & 3);
+            const fn_off = (((lane >> 2) & 2) + (lane & 1)) * 4;
+            const j = fm * 16 + (fn_off % 8) * 2 + fn_off / 8;
+            const e3 = ((j + 7) * n) >> 3;
+            const e2 = ((j + 5) * n) >> 3;
+            const e1 = ((j + 3) * n) >> 3;
+            const e0 = ((j + 1) * n) >> 3;
+            const last = (e3 - 1) >> 5;
+            const prev = if (last != 0) last - 1 else w - 1;
+            const prev2 = if (prev != 0) prev - 1 else w - 1;
+            const shift: u5 = @intCast((0 -% e3) & 31);
+            const g2 = e3 - e2;
+            const s0: u6 = @intCast(if (n % 4 == 0) 3 * n / 4 else g2 + n / 2);
+            const s1: u6 = @intCast(n / 2);
+            const s2: u6 = @intCast(if (n % 4 == 0) n / 4 else g2);
+            try std.testing.expectEqual(e3 - e0, @as(usize, s0));
+            try std.testing.expectEqual(e3 - e1, @as(usize, s1));
+            try std.testing.expectEqual(e3 - e2, @as(usize, s2));
+            const hi_word = std.mem.readInt(u32, bytes[last * 4 ..][0..4], .little);
+            const mid_word = std.mem.readInt(u32, bytes[prev * 4 ..][0..4], .little);
+            const b1 = (hi_word >> shift) | ((mid_word << ~shift) << 1);
+            const b0 = if (n == 24 or n == 32)
+                mid_word >> shift
+            else blk: {
+                const lo_word = std.mem.readInt(u32, bytes[prev2 * 4 ..][0..4], .little);
+                break :blk (mid_word >> shift) | ((lo_word << ~shift) << 1);
+            };
+            const bits = (@as(u64, b0) << 32) | @as(u64, b1);
+            try std.testing.expectEqual(@as(u16, @truncate(pairWindow(words[0..n], j + 0))), @as(u16, @truncate(bits >> s0)));
+            try std.testing.expectEqual(@as(u16, @truncate(pairWindow(words[0..n], j + 2))), @as(u16, @truncate(bits >> s1)));
+            try std.testing.expectEqual(@as(u16, @truncate(pairWindow(words[0..n], j + 4))), @as(u16, @truncate(bits >> s2)));
+            try std.testing.expectEqual(@as(u16, @truncate(pairWindow(words[0..n], j + 6))), @as(u16, @truncate(b1)));
+        }
+    }
 }
 
 test "M5 PAIR1 last route selects the correct token in decode and sorted prefill" {
@@ -1539,7 +1585,7 @@ pub fn testFlashNonNaxPair1() !void {
         try std.testing.expectEqual(n, ((tag[1] & 31) + 1) * 2);
         try std.testing.expectEqual(@as(u32, 44), ((tag[2] & 31) + 1) * 2);
     }
-    // Decode, matrix, and int8 all dispatch through 12-rate byRate with project<0> fallback.
+    // Decode, matrix, and int8 all dispatch through all 21 rates in byRate without a project<0> fallback.
     try std.testing.expectEqual(Path.decode, selectPath(1, false, 7168));
     try std.testing.expectEqual(Path.decode, selectPath(24, false, 7168));
     try std.testing.expectEqual(Path.matrix, selectPath(25, false, 7168));
@@ -1628,7 +1674,7 @@ test "M5 PAIR1 matrix stageSpec clamps activations to f16 finite range before ha
     }
 }
 
-test "M5 PAIR1 BM=32 4SG matrix kernel GPU parity across window counts 1..40 and rates 24..48" {
+test "M5 PAIR1 BM=32 4SG matrix kernel GPU parity across window counts 1..40 and rates 24..64" {
     try api.requireGpu();
     const was = api.engine.enabled;
     api.engine.enabled = true;
@@ -1641,7 +1687,7 @@ test "M5 PAIR1 BM=32 4SG matrix kernel GPU parity across window counts 1..40 and
     const n_dim: usize = 128;
     const max_rows: usize = 40;
     const counts = [_]usize{ 1, 8, 9, 16, 17, 24, 25, 32, 33, 40 };
-    const test_rates = [_]u32{ 24, 26, 28, 30, 32, 34, 36, 38, 40, 42, 44, 46, 48, 52 };
+    const test_rates = rates;
 
     // Build deterministic FP16 activations for both DOWN=false (pitch=128) and DOWN=true (stride 256 halves per 128-half block).
     const x_up_h = try alloc.alloc(f16, max_rows * k_dim);
@@ -1755,7 +1801,7 @@ test "M5 PAIR1 BM=32 4SG matrix kernel GPU parity across window counts 1..40 and
     }
 }
 
-test "M5 PAIR1 decode 1SG read2 GPU parity across counts 1..12 and rates 24..52" {
+test "M5 PAIR1 decode 1SG read2 GPU parity across counts 1..12 and rates 24..64" {
     try api.requireGpu();
     const was = api.engine.enabled;
     api.engine.enabled = true;
@@ -1768,7 +1814,7 @@ test "M5 PAIR1 decode 1SG read2 GPU parity across counts 1..12 and rates 24..52"
     const n_dim: usize = 128;
     const max_rows: usize = 12;
     const counts = [_]usize{ 1, 2, 3, 4, 5, 6, 7, 8, 12 };
-    const test_rates = [_]u32{ 24, 26, 28, 30, 32, 34, 36, 38, 40, 42, 44, 46, 48, 52 };
+    const test_rates = rates;
 
     const x_f = try alloc.alloc(f32, max_rows * k_dim);
     defer alloc.free(x_f);
