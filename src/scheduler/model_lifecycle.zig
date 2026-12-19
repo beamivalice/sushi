@@ -373,6 +373,11 @@ pub fn ensureLoadedOnce(self: *Scheduler, id_or_empty: []const u8, retry_failed:
 
         // Wait out any concurrent .loading / .evicting state.
         wait_loop: while (true) {
+            if (!self.registry.listsLocked(entry)) return error.EntryRetired;
+            if (entry.deleting) {
+                try self.registry.waitStateChangeLocked();
+                continue :wait_loop;
+            }
             switch (entry.state) {
                 .ready => {
                     _ = entry.refcount.fetchAdd(1, .acq_rel);

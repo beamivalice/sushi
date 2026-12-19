@@ -1340,6 +1340,49 @@ pub fn writeSectionsLocked(alloc: std.mem.Allocator, io: std.Io, link_path: []co
     try std.Io.Dir.renameAbsolute(tmp, path, io);
 }
 
+/// Removes a deleted model's saved override section (matching `trimSlash(section)`) from `link_path` if present.
+/// Never creates the settings file when absent, never rewrites it when no matching section exists, and refuses
+/// non-absolute section keys (so `"server"` or other non-model sections are never touched).
+pub fn removeModelSectionIfPresent(alloc: std.mem.Allocator, io: std.Io, link_path: []const u8, section: []const u8) !bool {
+    if (link_path.len == 0 or !std.fs.path.isAbsolute(link_path)) return false;
+    const want = trimSlash(section);
+    if (want.len == 0 or !std.fs.path.isAbsolute(want)) return false;
+    lockWrites(io);
+    defer unlockWrites(io);
+
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const path: []const u8 = std.Io.Dir.cwd().realPathFileAlloc(io, link_path, arena) catch link_path;
+    if (!std.fs.path.isAbsolute(path)) return false;
+
+    const existing = std.Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(1 << 20)) catch |err| switch (err) {
+        error.FileNotFound => return false,
+        else => return err,
+    };
+    const tree = std.json.parseFromSliceLeaky(std.json.Value, arena, existing, .{}) catch return error.MalformedSettingsFile;
+    if (tree != .object) return error.MalformedSettingsFile;
+    var root = tree.object;
+
+    var removed = false;
+    var to_remove: std.ArrayList([]const u8) = .empty;
+    for (root.keys()) |k| {
+        if (std.mem.eql(u8, trimSlash(k), want)) try to_remove.append(arena, k);
+    }
+    for (to_remove.items) |k| {
+        if (root.orderedRemove(k)) removed = true;
+    }
+    if (!removed) return false;
+
+    const out = try std.json.Stringify.valueAlloc(arena, std.json.Value{ .object = root }, .{ .whitespace = .indent_2 });
+    if (std.fs.path.dirname(path)) |dir| try io_util.makeDirPath(io, dir);
+    const tmp = try std.fmt.allocPrint(arena, "{s}.tmp{d}", .{ path, std.c.getpid() });
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = tmp, .data = out });
+    errdefer std.Io.Dir.cwd().deleteFile(io, tmp) catch {};
+    try std.Io.Dir.renameAbsolute(tmp, path, io);
+    return true;
+}
+
 /// Persisted MCP Board settings under `"server"."board"` in `model-settings.json`.
 pub const Board = struct {
     enabled: ?bool = null,
@@ -3066,4 +3109,42 @@ test "model_settings: Engram choices require a matching table" {
     for ([_][]const u8{ "engram_cache_rows", "engram_resident_scales" }) |key| {
         try t.expect(!applies(key, .{ .arch = "plain", .streams_experts = false, .has_vision = false }));
     }
+}
+
+test "model_settings: removeModelSectionIfPresent prunes only matching model path sections and never touches server or creates missing files" {
+    const t = std.testing;
+    const io = t.io;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root_dir = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
+    const path = try std.fmt.allocPrint(t.allocator, "{s}/model-settings.json", .{root_dir});
+    defer t.allocator.free(path);
+
+    // Missing file: returns false and does not create the file.
+    try t.expect(!(try removeModelSectionIfPresent(t.allocator, io, path, "/models/org/PackA")));
+    try expectError(error.FileNotFound, tmp.dir.statFile(io, "model-settings.json", .{}));
+
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "model-settings.json",
+        .data =
+        \\{
+        \\  "server": { "port": 12345 },
+        \\  "/models/org/PackA/": { "ctx_size": 32768 },
+        \\  "/models/org/PackB": { "ctx_size": 16384 }
+        \\}
+        ,
+    });
+
+    // Non-absolute keys like "server" are refused; unmatched path returns false.
+    try t.expect(!(try removeModelSectionIfPresent(t.allocator, io, path, "server")));
+    try t.expect(!(try removeModelSectionIfPresent(t.allocator, io, path, "/models/org/Other")));
+
+    // Matching path (ignoring trailing slash) is removed while server and PackB remain intact.
+    try t.expect(try removeModelSectionIfPresent(t.allocator, io, path, "/models/org/PackA"));
+    var after = load(t.allocator, io, path);
+    defer after.deinit();
+    try t.expectEqual(@as(?u16, 12345), server(&after).port);
+    try t.expect(after.lookup("/models/org/PackA").isEmpty());
+    try t.expectEqual(@as(?u32, 16384), after.lookup("/models/org/PackB").ctx_size);
 }

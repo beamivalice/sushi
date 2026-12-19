@@ -644,7 +644,14 @@ dialog.confirm .acts { display: flex; justify-content: flex-end; gap: var(--s2);
 .d-head .grow { min-width: 0; flex: 1 1 320px; }
 .facts { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s1) var(--s3); color: var(--text-2); font-size: var(--fs-sm); margin-top: var(--s1); font-variant-numeric: tabular-nums; }
 .facts .dot { display: inline-block; margin-right: 4px; }
-.d-actions { margin-left: auto; display: flex; gap: var(--s2); }
+.d-actions { margin-left: auto; display: flex; flex-wrap: wrap; align-items: center; gap: var(--s2); max-width: 100%; }
+.btn.icon-btn { padding: 0; width: var(--h-ctl-sm); min-width: var(--h-ctl-sm); justify-content: center; background: var(--surface); }
+.btn.icon-btn svg { width: 14px; height: 14px; }
+.btn.danger.icon-btn:hover:not(:disabled) { background: var(--err-soft); color: var(--err); }
+.btn.danger.icon-btn:disabled:hover { background: var(--surface); color: var(--err); }
+.btn.danger.icon-btn:disabled:active { transform: none; }
+.inline-confirm { display: inline-flex; flex-wrap: wrap; align-items: center; gap: var(--s2); max-width: 100%; padding: 2px 4px 2px var(--s2); border-radius: var(--r-md); border: 1px solid color-mix(in srgb, var(--err) 35%, var(--border)); background: var(--err-soft); }
+.inline-confirm-label { font-size: var(--fs-xs); font-weight: 600; color: var(--err); white-space: nowrap; }
 .sect { padding: var(--s4); border-bottom: 1px solid var(--border); display: grid; gap: var(--s2); }
 .sect h3 { margin: 0; font-size: var(--fs-md); }
 .sect .lead { color: var(--text-2); font-size: var(--fs-sm); }

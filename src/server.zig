@@ -28,6 +28,7 @@ const sched_policy = @import("sched_policy.zig");
 const services_mod = @import("scheduler/services.zig");
 const model_load = @import("model_load.zig");
 const model_registry_mod = @import("model_registry.zig");
+const FolderId = @import("folder_identity.zig").FolderId;
 const model_settings = @import("model_settings.zig");
 const settings_resolve = @import("settings_resolve.zig");
 const metrics = @import("status.zig");
@@ -125,10 +126,15 @@ const chat_page_html = webui.index_html;
 /// Clickjacking defenses emitted on every served Web UI HTML response.
 const webui_security_headers = "X-Frame-Options: DENY\r\nContent-Security-Policy: frame-ancestors 'none'\r\n";
 
-/// Installs the load gate and says why the launch folder cannot load, or null: a `--model` folder the gate refuses ends
-/// the boot, as a failed startup load does.
+fn activeDownloadGate(io: std.Io, folder: *const FolderId) bool {
+    return downloads.hasActiveJobFor(io, folder) or loop_download.hasActiveJobFor(io, folder);
+}
+
+/// Installs the load and active-download gates and says why the launch folder cannot load, or null: a `--model`
+/// folder the gate refuses ends the boot, as a failed startup load does.
 fn launchRefusal(params: model_load.LoadParams, buf: []u8) ?[]const u8 {
     params.registry.load_gate = downloads.loadGate;
+    params.registry.active_download_gate = activeDownloadGate;
     if (params.no_initial_load) return null;
     return params.registry.loadBlocked(buf, params.entry);
 }
@@ -1074,7 +1080,7 @@ pub fn handleConnection(
         return;
     };
 
-    const model_admin = if (route) |r| is_post and (r.id == .load_model or r.id == .unload_model) else false;
+    const model_admin = if (route) |r| is_post and (r.id == .load_model or r.id == .unload_model or r.id == .models_delete) else false;
     const needs_model = model_admin or (route != null and route.?.admitsGenerationOnRequest(wire_method)) or
         (route != null and (route.?.id == .tokenize or route.?.id == .detokenize));
     const ctl = if (adaptive.current) |rt| if (rt.controller.key != null and needs_model) &rt.controller else null else null;
@@ -1358,6 +1364,10 @@ pub fn handleConnection(
         },
         .models_rescan => {
             try models_api.handleModelsRescan(allocator, stream);
+            return;
+        },
+        .models_delete => {
+            try handleDeleteModelStrict(allocator, stream, request_body);
             return;
         },
         .models_loop_download => {
@@ -1922,6 +1932,148 @@ fn handleUnloadModelStrict(allocator: std.mem.Allocator, stream: *http_conn.Conn
     const body = try std.fmt.allocPrint(allocator,
         \\{{"model":{{"id":{f},"object":"model","loaded":false,"state":"unloaded"}}}}
     , .{json_text.Str{ .s = id_for_body }});
+    defer allocator.free(body);
+    try http_conn.sendResponse(stream, "200 OK", "application/json", body);
+}
+
+fn sendDeleteModelError(allocator: std.mem.Allocator, stream: *http_conn.Conn, err: model_registry_mod.ModelRegistry.DeleteError) !void {
+    switch (err) {
+        error.UnknownModelId => try http_conn.sendErrorResponse(allocator, stream, "404 Not Found", "model_not_found", "Unknown model id", 404),
+        error.HfCacheReadOnly => try http_conn.sendErrorResponse(allocator, stream, "403 Forbidden", "model_read_only", "Models discovered from the Hugging Face Hub cache are read-only and cannot be deleted here", 403),
+        error.OutsideModelsDir => try http_conn.sendErrorResponse(allocator, stream, "403 Forbidden", "model_outside_dir", "Model folder is outside the configured models directory and cannot be deleted here", 403),
+        error.DownloadInProgress => try http_conn.sendErrorResponse(allocator, stream, "409 Conflict", "download_in_progress", "A download is in progress for this model: cancel it before deleting", 409),
+        error.ModelBusy => try http_conn.sendErrorResponse(allocator, stream, "409 Conflict", "model_busy", "The model is currently busy or loaded: delete refused", 409),
+        else => try http_conn.sendErrorResponse(allocator, stream, "500 Internal Server Error", "model_delete_failed", "Failed to delete model folder from disk", 500),
+    }
+}
+
+/// `POST /v1/models/delete` `{"model": id}`. Unloads the model if currently ready,
+/// deletes its pack folder inside the active writable models directory, and retires its
+/// registry entry. Refuses remote calls without an API/admin key, HF Hub cache entries,
+/// active downloads, active requests, and paths outside the configured models directories.
+fn handleDeleteModelStrict(allocator: std.mem.Allocator, stream: *http_conn.Conn, request_body: []const u8) !void {
+    if (@import("download_progress.zig").startRefused(http_conn.peerIsLoopback(stream), server_state.g_api_key != null or server_state.g_admin_key != null)) {
+        try http_conn.sendErrorResponse(allocator, stream, "403 Forbidden", "invalid_request_error", "Deleting a model from another machine needs the server started with --api-key or --admin-key", 403);
+        return;
+    }
+    const registry = server_state.global_registry orelse {
+        try http_conn.sendErrorResponse(allocator, stream, "503 Service Unavailable", "internal_error", http.not_ready_message, 503);
+        return;
+    };
+    if (server_state.shutdown_requested.load(.acquire) or registry.shutting_down.load(.acquire)) {
+        try http_conn.sendErrorResponse(allocator, stream, "503 Service Unavailable", http.shutting_down_type, http.shutting_down_message, 503);
+        return;
+    }
+    var parsed_body: ?request_model.ParsedObject = null;
+    defer if (parsed_body) |p| p.deinit();
+    const requested_raw: []const u8 = blk: {
+        if (std.mem.trim(u8, request_body, " \t\r\n").len == 0) {
+            try http_conn.sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "Delete requires the model id as a non-empty string under the \"model\" key", 400);
+            return;
+        }
+        switch (try request_model.parseBodyObject(allocator, request_body)) {
+            .ok => |doc| {
+                parsed_body = doc;
+                const mv = doc.object.get("model") orelse {
+                    try http_conn.sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "Delete requires the model id as a non-empty string under the \"model\" key", 400);
+                    return;
+                };
+                if (mv != .string or mv.string.len == 0) {
+                    try http_conn.sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "Delete requires the model id as a non-empty string under the \"model\" key", 400);
+                    return;
+                }
+                break :blk mv.string;
+            },
+            .duplicate_model => {
+                try http_conn.sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", request_model.duplicate_model_message, 400);
+                return;
+            },
+            .not_object => {
+                try http_conn.sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "Request body must be a JSON object", 400);
+                return;
+            },
+            .invalid_json => {
+                try http_conn.sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "Invalid JSON in request body", 400);
+                return;
+            },
+        }
+    };
+
+    const resolved_id: []const u8 = if (std.mem.startsWith(u8, requested_raw, "/"))
+        (registry.peekByPath(requested_raw) orelse {
+            try http_conn.sendErrorResponse(allocator, stream, "404 Not Found", "model_not_found", "Unknown model id", 404);
+            return;
+        }).id
+    else
+        requested_raw;
+
+    // Validate eligibility (writable root containment, HF cache, active download, busy) BEFORE unloading
+    // a resident model from GPU memory, so a 403/409 refusal never evicts the user's loaded model.
+    registry.validateDeleteTarget(allocator, resolved_id) catch |err| {
+        try sendDeleteModelError(allocator, stream, err);
+        return;
+    };
+
+    const PreState = enum { missing, busy, ready, unloaded };
+    const pre: PreState = blk: {
+        registry.mutex.lockUncancelable(registry.io);
+        defer registry.mutex.unlock(registry.io);
+        const e = registry.peekLocked(resolved_id) orelse break :blk .missing;
+        if (e.deleting or e.state == .loading or e.state == .evicting or e.refcount.load(.acquire) > 0) {
+            break :blk .busy;
+        }
+        break :blk if (e.state == .ready) .ready else .unloaded;
+    };
+    switch (pre) {
+        .missing => {
+            try http_conn.sendErrorResponse(allocator, stream, "404 Not Found", "model_not_found", "Unknown model id", 404);
+            return;
+        },
+        .busy => {
+            try http_conn.sendErrorResponse(allocator, stream, "409 Conflict", "model_busy", "The model is currently busy or loading: delete refused", 409);
+            return;
+        },
+        .ready => {
+            const scheduler = server_state.global_scheduler orelse {
+                try http_conn.sendErrorResponse(allocator, stream, "409 Conflict", "model_busy", "Unload the model before deleting it", 409);
+                return;
+            };
+            scheduler.unloadModel(resolved_id) catch |err| switch (err) {
+                error.UnknownModelId => {
+                    try http_conn.sendErrorResponse(allocator, stream, "404 Not Found", "model_not_found", "Unknown model id", 404);
+                    return;
+                },
+                error.Shutdown => {
+                    try http_conn.sendErrorResponse(allocator, stream, "503 Service Unavailable", http.shutting_down_type, http.shutting_down_message, 503);
+                    return;
+                },
+                error.ModelBusy => {
+                    try http_conn.sendErrorResponse(allocator, stream, "409 Conflict", "model_busy", "The model is still serving requests: delete refused", 409);
+                    return;
+                },
+                else => {
+                    try http_conn.sendErrorResponse(allocator, stream, "500 Internal Server Error", "model_unload_failed", "Model unload failed before delete", 500);
+                    return;
+                },
+            };
+        },
+        .unloaded => {},
+    }
+
+    const res = registry.deleteModel(allocator, resolved_id) catch |err| {
+        try sendDeleteModelError(allocator, stream, err);
+        return;
+    };
+    defer allocator.free(res.id);
+
+    if (res.folder.len > 0) {
+        downloads.forgetFinishedJobFor(stream.io, &res.folder);
+        loop_download.forgetFinishedJobFor(stream.io, &res.folder);
+    }
+
+    const body = try std.fmt.allocPrint(allocator,
+        \\{{"deleted":true,"id":{f},"freed_bytes":{d}}}
+    , .{ json_text.Str{ .s = res.id }, res.freed_bytes });
     defer allocator.free(body);
     try http_conn.sendResponse(stream, "200 OK", "application/json", body);
 }
@@ -3172,4 +3324,187 @@ test "leader onTpLost wakes acceptLoop cleanly, latches tp_lost_shutdown, and gu
     try t.expect(server_state.shutdown_requested.load(.acquire));
     try t.expect(tp_lost_shutdown.load(.acquire));
     try t.expectEqual(@as(?anyerror, error.JacclQpErrorState), tp.firstLostError());
+}
+
+test "POST /v1/models/delete: validates request, enforces origin/HF/root guards before unload, and deletes by id, alias, and path" {
+    const t = std.testing;
+    const a = t.allocator;
+    const io = t.io;
+
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "root/org/PackA");
+    try tmp.dir.writeFile(io, .{ .sub_path = "root/org/PackA/config.json", .data = "{\"model_type\":\"mistral5\"}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "root/org/PackA/model.safetensors", .data = "0123456789" });
+    try tmp.dir.createDirPath(io, "root/AliasedPack");
+    try tmp.dir.writeFile(io, .{ .sub_path = "root/AliasedPack/config.json", .data = "{\"model_type\":\"mistral5\"}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "root/AliasedPack/model.safetensors", .data = "abcd" });
+    try tmp.dir.createDirPath(io, "root/ByPathPack");
+    try tmp.dir.writeFile(io, .{ .sub_path = "root/ByPathPack/config.json", .data = "{\"model_type\":\"mistral5\"}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "root/ByPathPack/model.safetensors", .data = "wxyz" });
+    try tmp.dir.createDirPath(io, "outside/ReadyOutside");
+    try tmp.dir.writeFile(io, .{ .sub_path = "outside/ReadyOutside/config.json", .data = "{\"model_type\":\"mistral5\"}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "outside/ReadyOutside/model.safetensors", .data = "1234" });
+
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const base = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
+    const root_path = try std.fmt.allocPrint(a, "{s}/root", .{base});
+    defer a.free(root_path);
+    const pack_a_path = try std.fmt.allocPrint(a, "{s}/root/org/PackA", .{base});
+    defer a.free(pack_a_path);
+    const alias_path = try std.fmt.allocPrint(a, "{s}/root/AliasedPack", .{base});
+    defer a.free(alias_path);
+    const by_path = try std.fmt.allocPrint(a, "{s}/root/ByPathPack", .{base});
+    defer a.free(by_path);
+    const outside_path = try std.fmt.allocPrint(a, "{s}/outside/ReadyOutside", .{base});
+    defer a.free(outside_path);
+
+    const settings_json = try std.fmt.allocPrint(a, "{{\"server\":{{\"models_dir\":\"{s}\"}}}}", .{root_path});
+    defer a.free(settings_json);
+    try tmp.dir.writeFile(io, .{ .sub_path = "settings.json", .data = settings_json });
+    const settings_path = try std.fmt.allocPrint(a, "{s}/settings.json", .{base});
+    defer a.free(settings_path);
+
+    const reg = try ModelRegistry.init(a, io, null, 2, 0, null);
+    defer reg.deinit();
+    reg.settings_path = settings_path;
+    const e_a = try reg.registerStubWithArch("org/PackA", pack_a_path, 10, "mistral5");
+    e_a.bytes_total = 42;
+    _ = try reg.registerLaunchFolderWithAlias(alias_path, "custom/alias");
+    _ = try reg.registerStubWithArch("ByPathPack", by_path, 4, "mistral5");
+    const e_out = try reg.registerStubWithArch("ReadyOutside", outside_path, 4, "mistral5");
+    e_out.state = .ready;
+    defer e_out.state = .unloaded;
+
+    const prev_reg = server_state.global_registry;
+    const prev_sch = server_state.global_scheduler;
+    const prev_key = server_state.g_api_key;
+    const prev_admin = server_state.g_admin_key;
+    const prev_host = server_state.listen_host;
+    const prev_port = server_state.listen_port;
+    server_state.global_registry = reg;
+    server_state.global_scheduler = null;
+    server_state.g_api_key = null;
+    server_state.g_admin_key = null;
+    server_state.listen_host = "127.0.0.1";
+    server_state.listen_port = 12345;
+    defer {
+        server_state.global_registry = prev_reg;
+        server_state.global_scheduler = prev_sch;
+        server_state.g_api_key = prev_key;
+        server_state.g_admin_key = prev_admin;
+        server_state.listen_host = prev_host;
+        server_state.listen_port = prev_port;
+    }
+
+    const runHttp = struct {
+        fn call(alloc: std.mem.Allocator, test_io: std.Io, raw_req: []const u8) ![]u8 {
+            var sv: [2]std.posix.fd_t = undefined;
+            try t.expect(std.c.socketpair(1, 1, 0, &sv) == 0);
+            defer _ = std.c.close(sv[1]);
+            var sent: usize = 0;
+            while (sent < raw_req.len) {
+                const n = std.c.write(sv[1], raw_req[sent..].ptr, raw_req.len - sent);
+                try t.expect(n > 0);
+                sent += @intCast(n);
+            }
+            _ = std.posix.system.shutdown(sv[1], std.posix.SHUT.WR);
+            var conn: http_conn.Conn = undefined;
+            http_conn.Conn.init(&conn, .{ .socket = .{ .handle = sv[0], .address = undefined } }, test_io);
+            {
+                defer _ = std.c.close(sv[0]);
+                try handleConnection(alloc, &conn);
+            }
+            var out: std.ArrayList(u8) = .empty;
+            errdefer out.deinit(alloc);
+            var buf: [4096]u8 = undefined;
+            while (true) {
+                const n = std.c.read(sv[1], &buf, buf.len);
+                if (n <= 0) break;
+                try out.appendSlice(alloc, buf[0..@intCast(n)]);
+            }
+            return out.toOwnedSlice(alloc);
+        }
+    }.call;
+
+    // 1. GET /v1/models/delete -> 405 Method Not Allowed (exact route beats /v1/models/{id}).
+    {
+        const raw = try runHttp(a, io, "GET /v1/models/delete HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+        defer a.free(raw);
+        try t.expect(std.mem.startsWith(u8, raw, "HTTP/1.1 405"));
+    }
+    // 2. Foreign Origin refused with 403.
+    {
+        const body = "{\"model\":\"org/PackA\"}";
+        const req = try std.fmt.allocPrint(a, "POST /v1/models/delete HTTP/1.1\r\nHost: 127.0.0.1:12345\r\nOrigin: https://evil.example\r\nContent-Length: {d}\r\n\r\n{s}", .{ body.len, body });
+        defer a.free(req);
+        const raw = try runHttp(a, io, req);
+        defer a.free(raw);
+        try t.expect(std.mem.startsWith(u8, raw, "HTTP/1.1 403"));
+    }
+    // 2b. Non-loopback peer (socketpair) without --api-key/--admin-key -> 403 Forbidden.
+    {
+        const body = "{\"model\":\"org/PackA\"}";
+        const req = try std.fmt.allocPrint(a, "POST /v1/models/delete HTTP/1.1\r\nHost: 127.0.0.1:12345\r\nContent-Length: {d}\r\n\r\n{s}", .{ body.len, body });
+        defer a.free(req);
+        const raw = try runHttp(a, io, req);
+        defer a.free(raw);
+        try t.expect(std.mem.startsWith(u8, raw, "HTTP/1.1 403"));
+    }
+
+    server_state.g_admin_key = "test-admin";
+    const auth = "Authorization: Bearer test-admin\r\n";
+
+    // 3. Invalid/empty bodies -> 400.
+    for ([_][]const u8{ "", "{}", "{\"model\":\"\"}", "{\"model\":123}", "{\"model\":\"a\",\"model\":\"b\"}" }) |body| {
+        const req = try std.fmt.allocPrint(a, "POST /v1/models/delete HTTP/1.1\r\nHost: 127.0.0.1:12345\r\n{s}Content-Length: {d}\r\n\r\n{s}", .{ auth, body.len, body });
+        defer a.free(req);
+        const raw = try runHttp(a, io, req);
+        defer a.free(raw);
+        try t.expect(std.mem.startsWith(u8, raw, "HTTP/1.1 400"));
+    }
+    // 4. Ready model outside models_dir returns 403 BEFORE attempting unload (stays .ready, even with null scheduler!).
+    {
+        const body = "{\"model\":\"ReadyOutside\"}";
+        const req = try std.fmt.allocPrint(a, "POST /v1/models/delete HTTP/1.1\r\nHost: 127.0.0.1:12345\r\n{s}Content-Length: {d}\r\n\r\n{s}", .{ auth, body.len, body });
+        defer a.free(req);
+        const raw = try runHttp(a, io, req);
+        defer a.free(raw);
+        try t.expect(std.mem.startsWith(u8, raw, "HTTP/1.1 403"));
+        try t.expect(std.mem.indexOf(u8, raw, "model_outside_dir") != null);
+        try t.expectEqual(model_registry_mod.LoadState.ready, e_out.state);
+    }
+    // 5. Delete by org/Pack id -> 200 OK with freed_bytes and removes pack + empty org dir.
+    {
+        const body = "{\"model\":\"org/PackA\"}";
+        const req = try std.fmt.allocPrint(a, "POST /v1/models/delete HTTP/1.1\r\nHost: 127.0.0.1:12345\r\n{s}Content-Length: {d}\r\n\r\n{s}", .{ auth, body.len, body });
+        defer a.free(req);
+        const raw = try runHttp(a, io, req);
+        defer a.free(raw);
+        try t.expect(std.mem.startsWith(u8, raw, "HTTP/1.1 200 OK"));
+        try t.expect(std.mem.indexOf(u8, raw, "\"deleted\":true") != null);
+        try t.expect(std.mem.indexOf(u8, raw, "\"freed_bytes\":42") != null);
+        try t.expect(reg.peek("org/PackA") == null);
+    }
+    // 6. Delete by --alias id -> 200 OK.
+    {
+        const body = "{\"model\":\"custom/alias\"}";
+        const req = try std.fmt.allocPrint(a, "POST /v1/models/delete HTTP/1.1\r\nHost: 127.0.0.1:12345\r\n{s}Content-Length: {d}\r\n\r\n{s}", .{ auth, body.len, body });
+        defer a.free(req);
+        const raw = try runHttp(a, io, req);
+        defer a.free(raw);
+        try t.expect(std.mem.startsWith(u8, raw, "HTTP/1.1 200 OK"));
+        try t.expect(reg.peek("custom/alias") == null);
+    }
+    // 7. Delete by absolute path -> 200 OK.
+    {
+        const body = try std.fmt.allocPrint(a, "{{\"model\":\"{s}\"}}", .{by_path});
+        defer a.free(body);
+        const req = try std.fmt.allocPrint(a, "POST /v1/models/delete HTTP/1.1\r\nHost: 127.0.0.1:12345\r\n{s}Content-Length: {d}\r\n\r\n{s}", .{ auth, body.len, body });
+        defer a.free(req);
+        const raw = try runHttp(a, io, req);
+        defer a.free(raw);
+        try t.expect(std.mem.startsWith(u8, raw, "HTTP/1.1 200 OK"));
+        try t.expect(reg.peek("ByPathPack") == null);
+    }
 }
