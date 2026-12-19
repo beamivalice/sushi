@@ -2864,6 +2864,28 @@ test "Sushi transfer capture and attach preserve media identity and chain across
         try testing.expectEqual(chain[1].key, live.vision_key);
         try testing.expectEqual(@as(?u32, 1), live.media_start);
         try testing.expectEqualSlices(pc.MediaSpan, &chain, live.media_chain);
+        // Verify exact prefix-cache keying on the attached record: same media and appended media hit,
+        // while text-only and mismatched image 2 cannot cross media_start.
+        const follow_ids = [_]u32{ 1, 2, 1, 3, 2 };
+        const same_rule: pc.MediaRule = .{ .vision_key = chain[1].key, .media_start = 1, .chain = &chain };
+        const same_cap = same_rule.limits().ceilingFor(live.vision_key, live.media_start);
+        try testing.expectEqual(@as(?usize, 0), try live.pick(m, &follow_ids, true, same_cap));
+        const chain3 = [_]pc.MediaSpan{
+            chain[0],
+            chain[1],
+            .{ .start = 4, .len = 1, .key = 0x5555_6666_7777_8888 },
+        };
+        const ext_rule: pc.MediaRule = .{ .vision_key = chain3[2].key, .media_start = 1, .chain = &chain3 };
+        const ext_cap = ext_rule.limits().ceilingFor(live.vision_key, live.media_start);
+        try testing.expectEqual(@as(?usize, 0), try live.pick(m, &follow_ids, true, ext_cap));
+        const text_rule: pc.MediaRule = .{};
+        try testing.expectEqual(@as(?usize, null), try live.pick(m, &follow_ids, true, text_rule.limits().ceilingFor(live.vision_key, live.media_start)));
+        const alt_chain = [_]pc.MediaSpan{
+            chain[0],
+            .{ .start = 2, .len = 1, .key = 0xdead_beef_cafe_0001 },
+        };
+        const alt_rule: pc.MediaRule = .{ .vision_key = alt_chain[1].key, .media_start = 1, .chain = &alt_chain };
+        try testing.expectEqual(@as(?usize, null), try live.pick(m, &follow_ids, true, alt_rule.limits().ceilingFor(live.vision_key, live.media_start)));
         const again = try migration.capture(&lm, testing.allocator, "destination-media", budget);
         defer again.lease.release();
         defer testing.allocator.free(again.payload);
