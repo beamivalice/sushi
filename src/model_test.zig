@@ -2691,6 +2691,9 @@ test "ModelConfig.expertCacheBias: the launch flag, else the model setting, else
         model_settings_mod.expert_cache_bias_flag = .{ .raw = 0.15 };
         const raw_k = (try prefix_arch.diskLayoutKey(t.allocator, &m5_cfg, "/tmp/m5", &m5_xfm)) orelse return error.TestUnexpectedResult;
         defer t.allocator.free(raw_k);
+        // v2 namespace isolates upgraded Mistral 5 loads from legacy v1 entries that mixed exact and biased runs.
+        try t.expect(std.mem.startsWith(u8, raw_k, "mistral5-gdp-dsa-v2-"));
+        try t.expect(std.mem.indexOf(u8, raw_k, "v1") == null);
         var auto_keys: [4][]u8 = undefined;
         var built: usize = 0;
         defer for (auto_keys[0..built]) |ak| t.allocator.free(ak);

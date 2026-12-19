@@ -857,15 +857,14 @@ pub const StreamEngine = struct {
             log.info("[mistral5-stream] cache bias auto ({s}): loaded cached per-layer ratio profile ({d} layers, target mean {d:.2})\n", .{ label orelse "preset", ratios.len, bias });
             return true;
         }
+        const cal = bias_auto_mod.Calibrator.init(self.allocator, self.layers.len, self.num_experts) catch return false;
+        self.bias_auto = cal;
+        self.bias_auto_tick = 0;
         self.cache_bias = bias;
         self.cache_bias_label = label;
         self.cache_bias_auto = auto;
         self.bias_logged = false;
-        if (bias_auto_mod.Calibrator.init(self.allocator, self.layers.len, self.num_experts) catch null) |cal| {
-            self.bias_auto = cal;
-            self.bias_auto_tick = 0;
-            log.info("[mistral5-stream] cache bias auto ({s}): calibrating per-layer router gaps ({d} layers x {d} samples)\n", .{ label orelse "preset", self.layers.len, bias_auto_mod.samples_per_layer });
-        }
+        log.info("[mistral5-stream] cache bias auto ({s}): calibrating per-layer router gaps ({d} layers x {d} samples)\n", .{ label orelse "preset", self.layers.len, bias_auto_mod.samples_per_layer });
         return true;
     }
 
@@ -2698,4 +2697,19 @@ test "mistral5_stream: decode-only cache bias guard and zero-recalibration prese
     try t.expect(eng.configureCacheBias(0.05, "low", true));
     try t.expectApproxEqAbs(@as(f32, 0.025), eng.layerBias(0), 1e-6);
     try t.expectApproxEqAbs(@as(f32, 0.10), eng.layerBias(3), 1e-6);
+
+    // Cold calibration OOM (no cached ratios yet) must fail transactionally without mutating live bias/label.
+    a.free(eng.bias_auto_ratios.?);
+    eng.bias_auto_ratios = null;
+    try t.expect(eng.configureCacheBias(0.30, null, false));
+    {
+        var cold_failing = std.testing.FailingAllocator.init(a, .{ .fail_index = 0 });
+        eng.allocator = cold_failing.allocator();
+        try t.expect(!eng.configureCacheBias(0.15, "medium", true));
+        eng.allocator = a;
+        try t.expect(eng.bias_auto == null);
+        try t.expect(eng.cache_bias_per_layer == null);
+        try t.expectApproxEqAbs(@as(f32, 0.30), eng.cache_bias, 1e-6);
+        try t.expect(eng.cache_bias_label == null);
+    }
 }

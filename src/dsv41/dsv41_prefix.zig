@@ -814,7 +814,9 @@ pub fn layoutKeyWithLoopOffload(allocator: std.mem.Allocator, dspark: bool, attn
     if (dspark and !dspark_exact) try key.appendSlice(allocator, "-dsparkinexact");
     if (drop) |d| try key.print(allocator, "-drop{d}-{x:0>16}", .{ d.n, d.digest() });
     if (pick_tolerance > 0) try key.print(allocator, "-pick{x:0>8}", .{@as(u32, @bitCast(pick_tolerance))});
-    if (cache_bias != 0) try key.print(allocator, "-cbias{x:0>8}", .{@as(u32, @bitCast(cache_bias))});
+    // v2 tag (`-cbias2-`) isolates new biased namespaces (negative-tagged auto keys + raw scalars) from legacy
+    // `-cbias3f19999b` entries where auto could collide with raw float 0x3F19999B.
+    if (cache_bias != 0) try key.print(allocator, "-cbias2-{x:0>8}", .{@as(u32, @bitCast(cache_bias))});
     if (tp_world_size > 1) try key.print(allocator, "-tp{d}", .{tp_world_size});
     if (kv_offload_on) try key.appendSlice(allocator, "-kvoff2");
     if (loop_key.active()) {
@@ -1762,10 +1764,18 @@ test "layoutKey: a boot that drops other experts or picks leniently has its own 
     const distinct = [_][]const u8{ full, k8, k8_other, k16, k_lossy, k_lossier, k8_lossy, k_simd, k8_simd, k_composed, k_composed_simd, k_dspark_inexact, k_dspark_composed, k_tp2, k_tp4 };
     for (distinct, 0..) |x, i| for (distinct[i + 1 ..]) |y| try testing.expect(!std.mem.eql(u8, x, y));
 
-    // A cache-biased boot stores states no exact boot may read.
+    // A cache-biased boot stores states no exact boot may read, and `-cbias2-` isolates from legacy `-cbias<hex>` entries
+    // where the old auto sentinel `0x3F19999B` could collide with a raw float override.
     const k_bias = try layoutKey(a, false, true, true, true, null, 0, true, 0.2, 1);
     defer a.free(k_bias);
     try testing.expect(std.mem.startsWith(u8, k_bias, full) and k_bias.len > full.len);
+    const k_legacy_raw = try layoutKey(a, false, true, true, true, null, 0, true, @bitCast(@as(u32, 0x3F19_999B)), 1);
+    defer a.free(k_legacy_raw);
+    try testing.expect(std.mem.indexOf(u8, k_legacy_raw, "-cbias2-3f19999b") != null);
+    try testing.expect(std.mem.indexOf(u8, k_legacy_raw, "-cbias3f19999b") == null);
+    const k_auto_med = try layoutKey(a, false, true, true, true, null, 0, true, -0.70, 1);
+    defer a.free(k_auto_med);
+    try testing.expect(!std.mem.eql(u8, k_auto_med, k_legacy_raw));
 }
 
 test "diskLayoutKey: L-70 separates single-node and TP boots sharing one SSD prefix-cache dir" {

@@ -116,14 +116,15 @@ pub fn drafterOn(config: *const Config) bool {
 }
 
 pub fn cacheLayoutNamespace(config: *const Config) ?[]const u8 {
+    // v2 isolates post-bias-upgrade caches from legacy v1 entries that mixed exact and biased runs.
     if (config.kv_offload_active) {
-        if (!drafterOn(config)) return "mistral5-gdp-dsa-v1-kvoff1";
-        if (config.mistral5) |c| if (c.mtp) |h| if (h.dsa.fp8_kv_cache) return "mistral5-gdp-dsa-mtp-fp8-v1-kvoff1";
-        return "mistral5-gdp-dsa-mtp-v1-kvoff1";
+        if (!drafterOn(config)) return "mistral5-gdp-dsa-v2-kvoff1";
+        if (config.mistral5) |c| if (c.mtp) |h| if (h.dsa.fp8_kv_cache) return "mistral5-gdp-dsa-mtp-fp8-v2-kvoff1";
+        return "mistral5-gdp-dsa-mtp-v2-kvoff1";
     }
-    if (!drafterOn(config)) return "mistral5-gdp-dsa-v1";
-    if (config.mistral5) |c| if (c.mtp) |h| if (h.dsa.fp8_kv_cache) return "mistral5-gdp-dsa-mtp-fp8-v1";
-    return "mistral5-gdp-dsa-mtp-v1";
+    if (!drafterOn(config)) return "mistral5-gdp-dsa-v2";
+    if (config.mistral5) |c| if (c.mtp) |h| if (h.dsa.fp8_kv_cache) return "mistral5-gdp-dsa-mtp-fp8-v2";
+    return "mistral5-gdp-dsa-mtp-v2";
 }
 
 pub fn parseConfig(config: *Config, _: std.json.ObjectMap, obj: std.json.ObjectMap) !void {
@@ -195,11 +196,11 @@ pub fn init(_: std.Io, a: std.mem.Allocator, config: Config, weights: *trunk.Wei
     const m = try runtime.Model.init(a, &config, weights, s);
     if (m.stream) |engine| {
         const st = expertStream(&config);
-        _ = engine.configureCacheBias(
+        if (!engine.configureCacheBias(
             config.effectiveExpertCacheBias(),
             if (st.cache_bias) config.expertCacheBiasSetting().presetName() else null,
             st.cache_bias_auto and config.expertCacheBiasAuto(),
-        );
+        )) return error.OutOfMemory;
     }
     shell.arch_state.mistral5 = .{ .model = m, .weights = &m.storage };
     host.finishCoolerBoot(&config);
@@ -425,7 +426,7 @@ test "mistral5 fixture retains the Nano layout and separates MTP cache keys" {
     config.stream_mtp_head = false;
     const plain = cacheLayoutNamespace(&config).?;
     config.stream_mtp_head = true;
-    try std.testing.expectEqualStrings("mistral5-gdp-dsa-mtp-fp8-v1", cacheLayoutNamespace(&config).?);
+    try std.testing.expectEqualStrings("mistral5-gdp-dsa-mtp-fp8-v2", cacheLayoutNamespace(&config).?);
     try std.testing.expect(!std.mem.eql(u8, plain, cacheLayoutNamespace(&config).?));
 }
 

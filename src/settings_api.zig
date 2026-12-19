@@ -1962,6 +1962,7 @@ pub fn applyModelEditsOnEntry(
                     const old_per_layer = eng.cache_bias_per_layer;
                     var new_per_layer: ?[]f32 = null;
                     var adopted_ratios: ?[]f32 = null;
+                    var new_cal: ?*bias_auto_mod.Calibrator = null;
                     var replace_per_layer = false;
                     var reused_in_place = false;
                     var detached_per_layer: ?[]f32 = null;
@@ -1992,6 +1993,11 @@ pub fn applyModelEditsOnEntry(
                             new_per_layer = scaled;
                             eng.cache_bias_per_layer = scaled;
                             replace_per_layer = true;
+                        } else {
+                            const cal = bias_auto_mod.Calibrator.init(eng.allocator, eng.geometry.layers, eng.geometry.experts) catch continue;
+                            new_cal = cal;
+                            eng.bias_auto = cal;
+                            eng.bias_auto_tick = 0;
                         }
                     }
                     eng.prefetchQuiesce();
@@ -2021,6 +2027,10 @@ pub fn applyModelEditsOnEntry(
                             eng.bias_auto_ratios = null;
                             eng.allocator.free(r);
                         }
+                        if (new_cal) |cal| {
+                            eng.bias_auto = null;
+                            cal.deinit();
+                        }
                         eng.cache_bias = old_bias;
                         eng.cache_bias_label = old_label;
                         eng.bias_logged = old_bias_logged;
@@ -2045,12 +2055,8 @@ pub fn applyModelEditsOnEntry(
                     if (detached_cal) |cal| cal.deinit();
                     if (adopted_ratios) |ratios| {
                         log.info("expert-stream: cache bias auto ({s}): loaded cached per-layer ratio profile ({d} layers, target mean {d:.2})\n", .{ new_label orelse "preset", ratios.len, new_bias });
-                    } else if (new_auto and eng.cache_bias_per_layer == null and eng.bias_auto == null and expert_plan.pick_tolerance == 0) {
-                        if (bias_auto_mod.Calibrator.init(eng.allocator, eng.geometry.layers, eng.geometry.experts) catch null) |cal| {
-                            eng.bias_auto = cal;
-                            eng.bias_auto_tick = 0;
-                            log.info("expert-stream: cache bias auto ({s}): calibrating per-layer router gaps ({d} layers x {d} samples)\n", .{ new_label orelse "preset", eng.geometry.layers, bias_auto_mod.samples_per_layer });
-                        }
+                    } else if (new_cal != null) {
+                        log.info("expert-stream: cache bias auto ({s}): calibrating per-layer router gaps ({d} layers x {d} samples)\n", .{ new_label orelse "preset", eng.geometry.layers, bias_auto_mod.samples_per_layer });
                     }
                 }
             }
@@ -5986,6 +5992,22 @@ test "settings api: expert_cache_bias hot-swap rescales cached ratios across pre
         const r_oom = applyModelEditsOnEntry(a, entry, &.{.{ .key = "expert_cache_bias", .value = .{ .string = "high" } }}, &empty_locks);
         eng.allocator = a;
         try testing.expectEqual(@as(usize, 0), r_oom.applied);
+        try testing.expect(eng.cache_bias_per_layer == null);
+        try testing.expectApproxEqAbs(@as(f32, 0.40), eng.cache_bias, 1e-6);
+        try testing.expect(eng.cache_bias_label == null);
+    }
+
+    // 6b. Cold calibration OOM (no cached ratios yet) leaves live scalar bias/label untouched and allocates no partial calibrator.
+    {
+        const saved_ratios = eng.bias_auto_ratios;
+        eng.bias_auto_ratios = null;
+        defer eng.bias_auto_ratios = saved_ratios;
+        var failing = testing.FailingAllocator.init(a, .{ .fail_index = 0 });
+        eng.allocator = failing.allocator();
+        const r_cold_oom = applyModelEditsOnEntry(a, entry, &.{.{ .key = "expert_cache_bias", .value = .{ .string = "high" } }}, &empty_locks);
+        eng.allocator = a;
+        try testing.expectEqual(@as(usize, 0), r_cold_oom.applied);
+        try testing.expect(eng.bias_auto == null);
         try testing.expect(eng.cache_bias_per_layer == null);
         try testing.expectApproxEqAbs(@as(f32, 0.40), eng.cache_bias, 1e-6);
         try testing.expect(eng.cache_bias_label == null);
