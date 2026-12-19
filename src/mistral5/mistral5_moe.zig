@@ -22,125 +22,64 @@ pub const RouteOpts = struct {
 
 const lossless = @import("mistral5_lossless_kernels.zig");
 
-// One expert per TG (4 SIMD groups/TG, 128 B TG SRAM, 1 barrier).
-// Share each gate row across up to 8 verify tokens; specialize n==1..4 with scalar accumulators
-// and fully unroll r=0..7 so a[8] never spills to thread-local stack memory.
+// One expert per TG. Split rows across SIMD groups so each lane keeps its
+// K accumulation order and needs at most two scalar accumulators.
 pub const gate_source =
     \\uint lane=thread_index_in_simdgroup, sg=simdgroup_index_in_threadgroup;
     \\uint e=threadgroup_position_in_grid.x, t=threadgroup_position_in_grid.y*8u;
     \\uint n=min(8u,uint(shortcut_shape[0])-t), E=gate_shape[0], K=gate_shape[1];
-    \\uint tid=sg*32u+lane;
+    \\if(sg>=n) return;
     \\const device bfloat16_t* g_row=gate+size_t(e)*K;
-    \\const device bfloat16_t* x_base=shortcut+size_t(t)*K;
-    \\threadgroup float red[8][4];
-    \\if(!(K&7u) && n==1u) {
-    \\    float acc0=0.f, acc1=0.f;
-    \\    uint k=tid*8u;
-    \\    for(;k+1024u<K;k+=2048u) {
-    \\        uint4 w0=*reinterpret_cast<const device uint4*>(g_row+k);
-    \\        uint4 x0=*reinterpret_cast<const device uint4*>(x_base+k);
-    \\        acc0+=dot(float4(as_type<bfloat4>(x0.xy)),float4(as_type<bfloat4>(w0.xy)))
-    \\            +dot(float4(as_type<bfloat4>(x0.zw)),float4(as_type<bfloat4>(w0.zw)));
-    \\        uint4 w1=*reinterpret_cast<const device uint4*>(g_row+k+1024u);
-    \\        uint4 x1=*reinterpret_cast<const device uint4*>(x_base+k+1024u);
-    \\        acc1+=dot(float4(as_type<bfloat4>(x1.xy)),float4(as_type<bfloat4>(w1.xy)))
-    \\            +dot(float4(as_type<bfloat4>(x1.zw)),float4(as_type<bfloat4>(w1.zw)));
-    \\    }
-    \\    for(;k<K;k+=1024u) {
-    \\        uint4 w0=*reinterpret_cast<const device uint4*>(g_row+k);
-    \\        uint4 x0=*reinterpret_cast<const device uint4*>(x_base+k);
-    \\        acc0+=dot(float4(as_type<bfloat4>(x0.xy)),float4(as_type<bfloat4>(w0.xy)))
-    \\            +dot(float4(as_type<bfloat4>(x0.zw)),float4(as_type<bfloat4>(w0.zw)));
-    \\    }
-    \\    float v=simd_sum(acc0+acc1);
-    \\    if(!lane) red[0][sg]=v;
-    \\    threadgroup_barrier(mem_flags::mem_threadgroup);
-    \\    if(!tid) logits[size_t(t)*E+e]=(red[0][0]+red[0][1])+(red[0][2]+red[0][3]);
-    \\    return;
-    \\}
-    \\if(!(K&7u) && n==2u) {
-    \\    float a0=0.f, a1=0.f;
-    \\    for(uint k=tid*8u;k<K;k+=1024u) {
-    \\        uint4 w=*reinterpret_cast<const device uint4*>(g_row+k);
-    \\        float4 lo=float4(as_type<bfloat4>(w.xy)), hi=float4(as_type<bfloat4>(w.zw));
-    \\        uint4 x0=*reinterpret_cast<const device uint4*>(x_base+k);
-    \\        a0+=dot(float4(as_type<bfloat4>(x0.xy)),lo)+dot(float4(as_type<bfloat4>(x0.zw)),hi);
-    \\        uint4 x1=*reinterpret_cast<const device uint4*>(x_base+size_t(K)+k);
-    \\        a1+=dot(float4(as_type<bfloat4>(x1.xy)),lo)+dot(float4(as_type<bfloat4>(x1.zw)),hi);
-    \\    }
-    \\    float v=simd_sum(a0); if(!lane) red[0][sg]=v;
-    \\    v=simd_sum(a1); if(!lane) red[1][sg]=v;
-    \\    threadgroup_barrier(mem_flags::mem_threadgroup);
-    \\    if(tid<2u) logits[size_t(t+tid)*E+e]=(red[tid][0]+red[tid][1])+(red[tid][2]+red[tid][3]);
-    \\    return;
-    \\}
-    \\if(!(K&7u) && n==3u) {
-    \\    float a0=0.f, a1=0.f, a2=0.f;
-    \\    for(uint k=tid*8u;k<K;k+=1024u) {
-    \\        uint4 w=*reinterpret_cast<const device uint4*>(g_row+k);
-    \\        float4 lo=float4(as_type<bfloat4>(w.xy)), hi=float4(as_type<bfloat4>(w.zw));
-    \\        uint4 x0=*reinterpret_cast<const device uint4*>(x_base+k);
-    \\        a0+=dot(float4(as_type<bfloat4>(x0.xy)),lo)+dot(float4(as_type<bfloat4>(x0.zw)),hi);
-    \\        uint4 x1=*reinterpret_cast<const device uint4*>(x_base+size_t(K)+k);
-    \\        a1+=dot(float4(as_type<bfloat4>(x1.xy)),lo)+dot(float4(as_type<bfloat4>(x1.zw)),hi);
-    \\        uint4 x2=*reinterpret_cast<const device uint4*>(x_base+size_t(2u)*K+k);
-    \\        a2+=dot(float4(as_type<bfloat4>(x2.xy)),lo)+dot(float4(as_type<bfloat4>(x2.zw)),hi);
-    \\    }
-    \\    float v=simd_sum(a0); if(!lane) red[0][sg]=v;
-    \\    v=simd_sum(a1); if(!lane) red[1][sg]=v;
-    \\    v=simd_sum(a2); if(!lane) red[2][sg]=v;
-    \\    threadgroup_barrier(mem_flags::mem_threadgroup);
-    \\    if(tid<3u) logits[size_t(t+tid)*E+e]=(red[tid][0]+red[tid][1])+(red[tid][2]+red[tid][3]);
-    \\    return;
-    \\}
-    \\if(!(K&7u) && n==4u) {
-    \\    float a0=0.f, a1=0.f, a2=0.f, a3=0.f;
-    \\    for(uint k=tid*8u;k<K;k+=1024u) {
-    \\        uint4 w=*reinterpret_cast<const device uint4*>(g_row+k);
-    \\        float4 lo=float4(as_type<bfloat4>(w.xy)), hi=float4(as_type<bfloat4>(w.zw));
-    \\        uint4 x0=*reinterpret_cast<const device uint4*>(x_base+k);
-    \\        a0+=dot(float4(as_type<bfloat4>(x0.xy)),lo)+dot(float4(as_type<bfloat4>(x0.zw)),hi);
-    \\        uint4 x1=*reinterpret_cast<const device uint4*>(x_base+size_t(K)+k);
-    \\        a1+=dot(float4(as_type<bfloat4>(x1.xy)),lo)+dot(float4(as_type<bfloat4>(x1.zw)),hi);
-    \\        uint4 x2=*reinterpret_cast<const device uint4*>(x_base+size_t(2u)*K+k);
-    \\        a2+=dot(float4(as_type<bfloat4>(x2.xy)),lo)+dot(float4(as_type<bfloat4>(x2.zw)),hi);
-    \\        uint4 x3=*reinterpret_cast<const device uint4*>(x_base+size_t(3u)*K+k);
-    \\        a3+=dot(float4(as_type<bfloat4>(x3.xy)),lo)+dot(float4(as_type<bfloat4>(x3.zw)),hi);
-    \\    }
-    \\    float v=simd_sum(a0); if(!lane) red[0][sg]=v;
-    \\    v=simd_sum(a1); if(!lane) red[1][sg]=v;
-    \\    v=simd_sum(a2); if(!lane) red[2][sg]=v;
-    \\    v=simd_sum(a3); if(!lane) red[3][sg]=v;
-    \\    threadgroup_barrier(mem_flags::mem_threadgroup);
-    \\    if(tid<4u) logits[size_t(t+tid)*E+e]=(red[tid][0]+red[tid][1])+(red[tid][2]+red[tid][3]);
-    \\    return;
-    \\}
-    \\float a[8]={};
+    \\const device bfloat16_t* x_base=shortcut+size_t(t+sg)*K;
+    \\float a0=0.f, a1=0.f;
+    \\bool second=sg+4u<n;
     \\if(!(K&7u)) {
-    \\    for(uint k=tid*8u;k<K;k+=1024u) {
+    \\    if(n==1u) {
+    \\        float acc0=0.f, acc1=0.f;
+    \\        uint k=lane*8u;
+    \\        for(;k+256u<K;k+=512u) {
+    \\            uint4 w0=*reinterpret_cast<const device uint4*>(g_row+k);
+    \\            uint4 x0=*reinterpret_cast<const device uint4*>(x_base+k);
+    \\            uint4 w1=*reinterpret_cast<const device uint4*>(g_row+k+256u);
+    \\            uint4 x1=*reinterpret_cast<const device uint4*>(x_base+k+256u);
+    \\            acc0+=dot(float4(as_type<bfloat4>(x0.xy)),float4(as_type<bfloat4>(w0.xy)))
+    \\                +dot(float4(as_type<bfloat4>(x0.zw)),float4(as_type<bfloat4>(w0.zw)));
+    \\            acc1+=dot(float4(as_type<bfloat4>(x1.xy)),float4(as_type<bfloat4>(w1.xy)))
+    \\                +dot(float4(as_type<bfloat4>(x1.zw)),float4(as_type<bfloat4>(w1.zw)));
+    \\        }
+    \\        for(;k<K;k+=256u) {
+    \\            uint4 w0=*reinterpret_cast<const device uint4*>(g_row+k);
+    \\            uint4 x0=*reinterpret_cast<const device uint4*>(x_base+k);
+    \\            acc0+=dot(float4(as_type<bfloat4>(x0.xy)),float4(as_type<bfloat4>(w0.xy)))
+    \\                +dot(float4(as_type<bfloat4>(x0.zw)),float4(as_type<bfloat4>(w0.zw)));
+    \\        }
+    \\        float y=simd_sum(acc0+acc1);
+    \\        if(!lane) logits[size_t(t)*E+e]=y;
+    \\        return;
+    \\    }
+    \\    for(uint k=lane*8u;k<K;k+=256u) {
     \\        uint4 w=*reinterpret_cast<const device uint4*>(g_row+k);
     \\        float4 lo=float4(as_type<bfloat4>(w.xy)), hi=float4(as_type<bfloat4>(w.zw));
-    \\        #pragma clang loop unroll(full)
-    \\        for(uint r=0;r<8u;r++) if(r<n) {
-    \\            uint4 x=*reinterpret_cast<const device uint4*>(x_base+size_t(r)*K+k);
-    \\            a[r]+=dot(float4(as_type<bfloat4>(x.xy)),lo)+dot(float4(as_type<bfloat4>(x.zw)),hi);
+    \\        uint4 x0=*reinterpret_cast<const device uint4*>(x_base+k);
+    \\        a0+=dot(float4(as_type<bfloat4>(x0.xy)),lo)+dot(float4(as_type<bfloat4>(x0.zw)),hi);
+    \\        if(second) {
+    \\            uint4 x1=*reinterpret_cast<const device uint4*>(x_base+size_t(4u)*K+k);
+    \\            a1+=dot(float4(as_type<bfloat4>(x1.xy)),lo)+dot(float4(as_type<bfloat4>(x1.zw)),hi);
     \\        }
     \\    }
     \\} else {
-    \\    for(uint k=tid*4u;k<K;k+=512u) {
+    \\    for(uint k=lane*4u;k<K;k+=128u) {
     \\        float4 w=float4(*reinterpret_cast<const device bfloat4*>(g_row+k));
-    \\        #pragma clang loop unroll(full)
-    \\        for(uint r=0;r<8u;r++) if(r<n)
-    \\            a[r]+=dot(float4(*reinterpret_cast<const device bfloat4*>(x_base+size_t(r)*K+k)),w);
+    \\        a0+=dot(float4(*reinterpret_cast<const device bfloat4*>(x_base+k)),w);
+    \\        if(second) a1+=dot(float4(*reinterpret_cast<const device bfloat4*>(x_base+size_t(4u)*K+k)),w);
     \\    }
     \\}
-    \\#pragma clang loop unroll(full)
-    \\for(uint r=0;r<8u;r++) if(r<n) {
-    \\    float v=simd_sum(a[r]);
-    \\    if(!lane) red[r][sg]=v;
+    \\float y=simd_sum(a0);
+    \\if(!lane) logits[size_t(t+sg)*E+e]=y;
+    \\if(second) {
+    \\    y=simd_sum(a1);
+    \\    if(!lane) logits[size_t(t+sg+4u)*E+e]=y;
     \\}
-    \\threadgroup_barrier(mem_flags::mem_threadgroup);
-    \\if(tid<n) logits[size_t(t+tid)*E+e]=(red[tid][0]+red[tid][1])+(red[tid][2]+red[tid][3]);
 ;
 
 pub const gate_mma_source =
@@ -1090,6 +1029,34 @@ test "mistral5 gate tiles cover partial expert and token groups" {
     try std.testing.expectEqual(256, prefill.group[0]);
     try std.testing.expectEqual(256, prefill.grid[0]);
     try std.testing.expectEqual(2, prefill.grid[1]);
+}
+
+test "mistral5 gate logits preserve lane accumulation across full and singleton tiles" {
+    try api.requireGpu();
+    const was = api.engine.enabled;
+    api.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was);
+    const scope = api.enter(api.stream());
+    defer scope.end();
+
+    // Lane zero sees 2^26, 1, -2^26, 1. Sequential accumulation gives 1,
+    // alternating accumulators give 2, and four pairwise-reduced groups give 0.
+    for ([_]usize{ 256, 128 }) |stride| {
+        const k = 3 * stride + stride / 32;
+        var weights: [776]u16 = @splat(0);
+        for ([_]u16{ 0x4c80, 0x3f80, 0xcc80, 0x3f80 }, 0..) |v, i|
+            weights[i * stride] = v;
+        const rows: [9 * 776]u16 = @splat(0x3f80);
+        const w = try api.newData(&weights, &.{ 1, @intCast(k) }, .bfloat16);
+        defer api.free(w);
+        const x = try api.newData(&rows, &.{ 9, @intCast(k) }, .bfloat16);
+        defer api.free(x);
+        const y = try gateLogits(x, w);
+        defer api.free(y);
+        var want: [9]f32 = @splat(1);
+        if (stride == 256) want[8] = 2;
+        try std.testing.expectEqualSlices(f32, &want, (try api.data(f32, y))[0..9]);
+    }
 }
 
 test "mistral5 gate logits match FP32 and ordered Flash top ten" {
