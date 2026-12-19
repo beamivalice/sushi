@@ -2818,12 +2818,24 @@ printf '%s\n' 'const std = @import("std");' 'const ee = std.testing.expectError;
 expect_red "aliased std.testing.expectError reference" "src/p.zig:2:24 \[testing-expect-error\] -: std.testing.expectError formats payloads"
 
 tree
+printf '%s\n' 'const std = @import("std");' 'const s = std;' 'const t = s.testing;' 'test "chained std" {' '    try t.expectError(error.Boom, error.Boom);' '}' > "$TMP/t/src/p.zig"
+expect_red "chained std alias testing.expectError" "src/p.zig:5:11 \[testing-expect-error\] chained_std: t.expectError formats payloads"
+
+tree
+printf '%s\n' 'const std = @import("std");' 'const s = std;' 'const ee = s.testing.expectError;' 'pub fn f() void { _ = ee; }' > "$TMP/t/src/p.zig"
+expect_red "chained std alias expectError ref" "src/p.zig:3:22 \[testing-expect-error\] -: std.testing.expectError formats payloads"
+
+tree
 printf '%s\n' 'const std = @import("std");' 'const expectError = @import("test_expect.zig").expectError;' 'const te = @import("test_expect.zig");' \
+  'const Fake = struct { fn expectError(_: Fake) void {} };' \
+  'const A = struct { const t = std.testing; };' \
+  'const B = struct { fn use(t: Fake) void { t.expectError(); } };' \
   'test "helper" {' '    try expectError(error.Boom, error.Boom);' '    try te.expectError(error.Boom, error.Boom);' '}' \
-  'test "local t" {' '    const t = std.testing;' '    _ = t;' '}' \
-  'const Fake = struct { fn expectError(_: Fake) void {} };' 'fn other(t: Fake) void {' '    t.expectError();' '}' > "$TMP/t/src/p.zig"
+  'test "sibling blocks" {' '    {' '        const t = std.testing;' '        _ = t;' '    }' '    {' '        const t: Fake = .{};' '        t.expectError();' '    }' '}' \
+  'fn shadow(t: Fake) void {' '    t.expectError();' '}' \
+  'comptime { _ = A; _ = B; _ = shadow; }' > "$TMP/t/src/p.zig"
 printf '%s\n' 'const std = @import("std");' 'pub fn expectError(e: anyerror, a: anytype) !void { try std.testing.expectError(e, a); }' > "$TMP/t/src/test_expect.zig"
-expect_green "test_expect.expectError, test_expect.zig itself, and unrelated local t.expectError"
+expect_green "test_expect.expectError, test_expect.zig itself, sibling blocks/containers, and shadowed param"
 
 # the allowlist
 tree
