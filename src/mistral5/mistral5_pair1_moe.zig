@@ -136,15 +136,12 @@ const prepare =
 const mid =
     \\uint lane=thread_index_in_simdgroup,row=threadgroup_position_in_grid.y;
     \\uint col=thread_position_in_grid.x*4;
-    \\if(col>=desc[4*row]) return;
-    \\size_t i=size_t(row)*threads_per_grid.x*4+col,s=desc[4*row+1]+col;
+    \\uint2 d=*(const device uint2*)(desc+4*row);
+    \\if(col>=d.x) return;
+    \\size_t i=size_t(row)*threads_per_grid.x*4+col,s=d.y+col;
     \\float4 v=m5_h128(*(const device float4*)(up+i),lane)*float4(*(const device half4*)(svh+s));
     \\float4 vb=float4(bfloat4(v));
-    \\float4 c=0.f;
-    \\if(vb.x>0.f) c.x=float(bfloat(16.f*precise::tanh(vb.x*0.0625f)));
-    \\if(vb.y>0.f) c.y=float(bfloat(16.f*precise::tanh(vb.y*0.0625f)));
-    \\if(vb.z>0.f) c.z=float(bfloat(16.f*precise::tanh(vb.z*0.0625f)));
-    \\if(vb.w>0.f) c.w=float(bfloat(16.f*precise::tanh(vb.w*0.0625f)));
+    \\float4 c=float4(bfloat4(16.f*precise::tanh(max(vb,0.f)*0.0625f)));
     \\v=float4(bfloat4(c*c));
     \\
 ;
@@ -170,21 +167,42 @@ const quant =
 const finish =
     \\uint lane=thread_index_in_simdgroup,t=threadgroup_position_in_grid.y;
     \\uint col=threadgroup_position_in_grid.x*128+4*lane,L=x_shape[1];
+    \\uint max_e=uint(svh_shape[0])/L;
     \\uint count=MIX?uint(ids_shape[1]):1u;
+    \\uint base_slot=t*count;
+    \\uint total_rows=SPLIT?uint(ids_shape[0])*uint(ids_shape[1]):0u;
+    \\uint split_k=SPLIT?uint(x_shape[0])/total_rows:1u;
+    \\size_t split_stride=SPLIT?size_t(total_rows)*L:0u;
+    \\if(!MIX) {
+    \\    uint e=ids[base_slot];
+    \\    float4 sum=0;
+    \\    if(e<max_e) {
+    \\        const device float* xp=x+size_t(base_slot)*L+col;
+    \\        float4 v=*(const device float4*)xp;
+    \\        if(SPLIT) {
+    \\            for(uint s=1;s<split_k;s++) { xp+=split_stride; v+=*(const device float4*)xp; }
+    \\        }
+    \\        v=m5_h128(v,lane);
+    \\        sum=v*float4(*(const device half4*)(svh+size_t(e)*L+col));
+    \\    }
+    \\    *(device float4*)(y+size_t(t)*L+col)=sum;
+    \\    return;
+    \\}
+    \\uint e_lane=lane<count?ids[base_slot+lane]:max_e;
+    \\float w_lane=lane<count?weights[base_slot+lane]:0.f;
     \\float4 sum=0;
     \\for(uint j=0;j<count;j++) {
-    \\    uint slot=t*count+j;
-    \\    if(ids[slot]>=uint(svh_shape[0])/L) { if(MIX) sum=fma(float4(0),float4(weights[slot]),sum); continue; }
-    \\    size_t off=size_t(slot)*L+col;
-    \\    float4 v=*(const device float4*)(x+off);
+    \\    uint e=simd_shuffle(e_lane,j);
+    \\    float w=simd_shuffle(w_lane,j);
+    \\    if(e>=max_e) { sum=fma(float4(0),float4(w),sum); continue; }
+    \\    const device float* xp=x+size_t(base_slot+j)*L+col;
+    \\    float4 v=*(const device float4*)xp;
     \\    if(SPLIT) {
-    \\        uint total_rows=uint(ids_shape[0])*uint(ids_shape[1]);
-    \\        uint split_k=uint(x_shape[0])/total_rows;
-    \\        for(uint s=1;s<split_k;s++) v+=*(const device float4*)(x+size_t(s)*size_t(total_rows)*L+off);
+    \\        for(uint s=1;s<split_k;s++) { xp+=split_stride; v+=*(const device float4*)xp; }
     \\    }
     \\    v=m5_h128(v,lane);
-    \\    v*=float4(*(const device half4*)(svh+size_t(ids[slot])*L+col));
-    \\    sum=MIX?fma(v,float4(weights[slot]),sum):v;
+    \\    v*=float4(*(const device half4*)(svh+size_t(e)*L+col));
+    \\    sum=fma(v,float4(w),sum);
     \\}
     \\*(device float4*)(y+size_t(t)*L+col)=sum;
 ;
@@ -680,12 +698,20 @@ const nax_header = window_header ++
     \\        uint hi=tile[last];
     \\        uint mid=tile[prev];
     \\        uint b1=(hi>>shift)|((mid<<(31-shift))<<1);
-    \\        uint lo=(N==24 || N==32)?0u:tile[prev2];
-    \\        uint b0=(N==24 || N==32)?(mid>>shift):((mid>>shift)|((lo<<(31-shift))<<1));
+    \\        uint b0;
+    \\        if constexpr(N==24 || N==32) {
+    \\            b0=mid>>shift;
+    \\        } else {
+    \\            uint lo=tile[prev2];
+    \\            b0=(mid>>shift)|((lo<<(31-shift))<<1);
+    \\        }
     \\        ulong bits=(ulong(b0)<<32)|ulong(b1);
-    \\        uint s0=(N==24 || N==32 || N==40 || N==48)?(3*N/4):g0;
-    \\        uint s1=(N==24 || N==32 || N==40 || N==48)?(N/2):g1;
-    \\        uint s2=(N==24 || N==32 || N==40 || N==48)?(N/4):g2;
+    \\        uint s0,s1,s2;
+    \\        if constexpr(N==24 || N==32 || N==40 || N==48) {
+    \\            s0=3*N/4; s1=N/2; s2=N/4;
+    \\        } else {
+    \\            s0=g0; s1=g1; s2=g2;
+    \\        }
     \\        uint2 p0=(uint2(uint(bits>>s0),uint(bits>>s1))&65535u)*book[0];
     \\        uint2 p1=(uint2(uint(bits>>s2),b1)&65535u)*book[0];
     \\        half4 a0=as_type<half4>(p0&book[2]);
@@ -715,25 +741,50 @@ const nax_header = window_header ++
     \\    auto c=op.get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(a)>,metal::remove_addrspace_t<decltype(b)>,int32_t>();
     \\    thread uint *ap=(thread uint*)&a,*bp=(thread uint*)&b;
     \\    uint r0=min(first+fm,stop-1),r1=min(first+fm+8,stop-1);
+    \\    bool same_row=(r0==r1);
     \\    size_t x_off0=size_t(r0)*pitch,x_off1=size_t(r1)*pitch;
+    \\    const device float* xs0=xs+size_t(r0)*(pitch>>7)+(k0>>7);
+    \\    const device float* xs1=xs+size_t(r1)*(pitch>>7)+(k0>>7);
     \\    float4 acc[4]={};
-    \\    for(uint k=k0;k<K;k+=128) {
-    \\        if constexpr(!SINGLE_SG) {
-    \\            threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\    uint buf=0;
+    \\    if constexpr(!SINGLE_SG) {
+    \\        if(k0<K) {
+    \\            const device int8_t* xp0=x+x_off0+k0+32*sg+fn;
+    \\            const device int8_t* xp1=x+x_off1+k0+32*sg+fn;
+    \\            #pragma clang loop unroll(full)
     \\            for(uint d=0;d<2;d++) {
-    \\                shared[sg*128+(2*d)*32+lane]=*(const device uint*)(x+x_off0+k+32*sg+16*d+fn);
-    \\                shared[sg*128+(2*d+1)*32+lane]=*(const device uint*)(x+x_off1+k+32*sg+16*d+fn);
+    \\                shared[sg*128+(2*d)*32+lane]=*(const device uint*)(xp0+16*d);
+    \\                shared[sg*128+(2*d+1)*32+lane]=*(const device uint*)(xp1+16*d);
     \\            }
     \\            threadgroup_barrier(mem_flags::mem_threadgroup);
     \\        }
+    \\    }
+    \\    for(uint k=k0;k<K;k+=128) {
+    \\        threadgroup uint* cur=shared+buf*512;
+    \\        if constexpr(!SINGLE_SG) {
+    \\            uint kn=k+128;
+    \\            if(kn<K) {
+    \\                threadgroup uint* nxt=shared+(buf^1u)*512;
+    \\                const device int8_t* xp0=x+x_off0+kn+32*sg+fn;
+    \\                const device int8_t* xp1=x+x_off1+kn+32*sg+fn;
+    \\                #pragma clang loop unroll(full)
+    \\                for(uint d=0;d<2;d++) {
+    \\                    nxt[sg*128+(2*d)*32+lane]=*(const device uint*)(xp0+16*d);
+    \\                    nxt[sg*128+(2*d+1)*32+lane]=*(const device uint*)(xp1+16*d);
+    \\                }
+    \\            }
+    \\        }
+    \\        const device int8_t* xp0_s=SINGLE_SG?(x+x_off0+k+fn):nullptr;
+    \\        const device int8_t* xp1_s=SINGLE_SG?(x+x_off1+k+fn):nullptr;
     \\        for(uint sub=0;sub<4;sub++) {
     \\            for(uint d=0;d<2;d++) {
     \\                if constexpr(SINGLE_SG) {
-    \\                    ap[2*d]=*(const device uint*)(x+x_off0+k+32*sub+16*d+fn);
-    \\                    ap[2*d+1]=*(const device uint*)(x+x_off1+k+32*sub+16*d+fn);
+    \\                    uint v0=*(const device uint*)(xp0_s+32*sub+16*d);
+    \\                    ap[2*d]=v0;
+    \\                    ap[2*d+1]=same_row?v0:*(const device uint*)(xp1_s+32*sub+16*d);
     \\                } else {
-    \\                    ap[2*d]=shared[sub*128+(2*d)*32+lane];
-    \\                    ap[2*d+1]=shared[sub*128+(2*d+1)*32+lane];
+    \\                    ap[2*d]=cur[sub*128+(2*d)*32+lane];
+    \\                    ap[2*d+1]=cur[sub*128+(2*d+1)*32+lane];
     \\                }
     \\                for(uint t=0;t<2;t++) {
     \\                    half4 p0,p1;
@@ -749,15 +800,24 @@ const nax_header = window_header ++
     \\            }
     \\            if(sub==0) op.run(a,b,c); else add.run(a,b,c);
     \\        }
-    \\        float s0=xs[size_t(r0)*(pitch/128)+k/128];
-    \\        float s1=xs[size_t(r1)*(pitch/128)+k/128];
+    \\        float s0=*xs0++;
+    \\        float s1=same_row?s0:*xs1;
+    \\        xs1++;
     \\        #pragma clang loop unroll(full)
     \\        for(uint h=0;h<4;h++) {
     \\            float scale=(h&1u)?s1:s0;
-    \\            for(uint i=0;i<4;i++) {
-    \\                float v=float(c[4*h+i]);
-    \\                acc[h][i]=scale<0.f?acc[h][i]+ldexp(v*(-scale),-64):fma(v,scale,acc[h][i]);
+    \\            if(scale<0.f) {
+    \\                float ns=-scale;
+    \\                #pragma clang loop unroll(full)
+    \\                for(uint i=0;i<4;i++) acc[h][i]+=ldexp(float(c[4*h+i])*ns,-64);
+    \\            } else {
+    \\                #pragma clang loop unroll(full)
+    \\                for(uint i=0;i<4;i++) acc[h][i]=fma(float(c[4*h+i]),scale,acc[h][i]);
     \\            }
+    \\        }
+    \\        if constexpr(!SINGLE_SG) {
+    \\            threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\            buf^=1u;
     \\        }
     \\    }
     \\    #pragma clang loop unroll(full)
@@ -773,7 +833,7 @@ const nax_header = window_header ++
 // their packed bytes after quantization to restore the NAX stride of four.
 // Only the four-group variant shares K=32 fragments across output tiles.
 fn nax(comptime single: bool, comptime down: bool) []const u8 {
-    const staging = if (single) "threadgroup uint* shared=nullptr;\n" else "threadgroup uint shared[512];\n";
+    const staging = if (single) "threadgroup uint* shared=nullptr;\n" else "threadgroup uint shared[1024];\n";
     const slices = if (single and down)
         \\uint ks=threadgroup_position_in_grid.z;
         \\uint cut=(K/256u)*128u;
