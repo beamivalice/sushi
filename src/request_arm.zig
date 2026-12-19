@@ -319,7 +319,11 @@ pub fn resolveReasoningProtocol(
             // A turn the template opens and then fills leaves the opener behind text (e.g.
             // DeepSeek-V4.1's `latest_reminder`), so scan the whole prompt for a plain `<think>`.
             if (promptOpensThink(allocator, tok, prompt_ids)) {
-                if (!proto.setCloser(think_tags.BARE_THINK_CLOSER)) return false;
+                const closer_text = if (reply_tags.thinkTokens(tok)) |t|
+                    (if (t.bracket) reply_tags.bracket_close else think_tags.BARE_THINK_CLOSER)
+                else
+                    think_tags.BARE_THINK_CLOSER;
+                if (!proto.setCloser(closer_text)) return false;
             } else {
                 const opener = chat_mod.templateThinkOpener(chat_config) orelse return false;
                 var closer_buf: [rp_mod.MAX_MARKER_BYTES]u8 = undefined;

@@ -2767,6 +2767,12 @@ test "bracket call token: thought tags inside tool arguments stay in the call" {
     const gate = think_tags.streamThinkGateScan(decoded, true, false, false, &scan);
     try testing.expect(scan.saw_tool_marker);
     try testing.expectEqual(think_tags.StreamThinkGate.flush_text, gate);
+    const bare = (try reply_tags.withoutLead(a, decoded)) orelse decoded;
+    defer if (bare.ptr != decoded.ptr) a.free(bare);
+    try testing.expectEqualStrings("[TOOL_CALLS]write_file[ARGS]{\"text\":\"[THINK]inner[/THINK]\"}", bare);
+    const stop_mod = @import("stop_sequences.zig");
+    const hit = stop_mod.earliest(decoded, &.{"[/THINK]"}).?;
+    try testing.expectEqualStrings("[/THINK]", hit.stop);
 }
 
 test "bracket call token: stream holds every split of the call token and releases plain mentions" {

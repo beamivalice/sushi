@@ -148,7 +148,7 @@ pub const TekkenTokenizer = struct {
             const single = spans.runs.len == 0;
             const origin = if (single) spans.origin else spans.runs[run].origin;
             const end = if (single) text.len else spans.runs[run].end;
-            if (origin == .input) {
+            if (origin != .template) {
                 i = end;
                 continue;
             }
@@ -156,7 +156,6 @@ pub const TekkenTokenizer = struct {
                 var len = @min(self.special_max[text[i]], end - i);
                 while (len != 0) : (len -= 1) {
                     const id = self.specialTokenId(text[i..][0..len]) orelse continue;
-                    if (origin == .assistant and self.isControl(id)) continue;
                     try bpe.ordinary(text[start..i]);
                     try bpe.ids.append(a, id);
                     i += len;
@@ -473,17 +472,27 @@ test "Tekken v15 splits camel case, right-aligned triples, punctuation and white
     for (want, pieces.items) |w, p| try testing.expectEqualStrings(w, p);
 }
 
-test "Tekken spans never turn input or mixed-origin bytes into controls" {
+test "Tekken spans never turn input, assistant, or mixed-origin bytes into specials" {
     const a = testing.allocator;
     var t = try parse(a, fixture);
     defer t.deinit();
     const Origin = enum { template, assistant, input };
     const Run = struct { end: usize, origin: Origin };
-    const ids = try t.encodeSpans(a, .{ .bytes = "[X][X]aab[THINK]", .origin = Origin.input, .runs = &[_]Run{
-        .{ .end = 3, .origin = .input }, .{ .end = 6, .origin = .template }, .{ .end = 8, .origin = .input }, .{ .end = 16, .origin = .assistant },
+    // Template `[X]` (bytes 3..6) emits special id 1; input/assistant `[X]` stay literal bytes 12,13,14.
+    const ids = try t.encodeSpans(a, .{ .bytes = "[X][X]aab[X]", .origin = Origin.input, .runs = &[_]Run{
+        .{ .end = 3, .origin = .input }, .{ .end = 6, .origin = .template }, .{ .end = 8, .origin = .input }, .{ .end = 12, .origin = .assistant },
     } });
     defer a.free(ids);
-    try testing.expectEqualSlices(u32, &.{ 12, 13, 14, 1, 3, 9, 2 }, ids);
+    try testing.expectEqualSlices(u32, &.{ 12, 13, 14, 1, 3, 9, 12, 13, 14 }, ids);
+    // Non-control special `[THINK]` in assistant history must NOT become special token id 2.
+    const assistant_think = t.encodeSpans(a, .{ .bytes = "[THINK]", .origin = Origin.assistant, .runs = @as([]const Run, &.{}) });
+    defer if (assistant_think) |x| a.free(x) else |_| {};
+    try testing.expect(std.meta.isError(assistant_think));
+    try testing.expectEqual(@as(anyerror, error.MissingByte), if (assistant_think) |_| error.Unexpected else |e| e);
+    // Same `[THINK]` emitted by the template still encodes to special token id 2.
+    const tpl_ids = try t.encodeSpans(a, .{ .bytes = "[THINK]", .origin = Origin.template, .runs = @as([]const Run, &.{}) });
+    defer a.free(tpl_ids);
+    try testing.expectEqualSlices(u32, &.{2}, tpl_ids);
 }
 
 test "Tekken revisits newly adjacent pairs and rejects corrupt ranks" {

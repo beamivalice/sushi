@@ -284,20 +284,23 @@ fn addedToken(tok: *const Tokenizer, spelling: []const u8) ?u32 {
     return if (std.mem.eql(u8, tok.id_to_token.get(id) orelse return null, spelling)) id else null;
 }
 
-pub const ThinkTokens = struct { open: u32, close: u32 };
+pub const ThinkTokens = struct { open: u32, close: u32, bracket: bool = false };
+
+pub const bracket_open = "[THINK]";
+pub const bracket_close = "[/THINK]";
 
 pub fn thinkTokens(tok: *const Tokenizer) ?ThinkTokens {
     if (addedToken(tok, "<think>")) |open| if (addedToken(tok, "</think>")) |close|
-        return .{ .open = open, .close = close };
-    if (addedToken(tok, "[THINK]")) |open| if (addedToken(tok, "[/THINK]")) |close|
-        return .{ .open = open, .close = close };
+        return .{ .open = open, .close = close, .bracket = false };
+    if (addedToken(tok, bracket_open)) |open| if (addedToken(tok, bracket_close)) |close|
+        return .{ .open = open, .close = close, .bracket = true };
     return null;
 }
 
 /// The spelling a reply's text carries behind `tag_lead` for the token `id`, or null for a plain piece.
 fn markedSpelling(tok: *const Tokenizer, reading: Reading, think: ThinkTokens, id: u32) ?[]const u8 {
-    if (id == think.open) return "<think>";
-    if (id == think.close) return "</think>";
+    if (id == think.open) return if (think.bracket) bracket_open else "<think>";
+    if (id == think.close) return if (think.bracket) bracket_close else "</think>";
     if (reading == .call_token) for (call_opener_tokens) |t| if (addedToken(tok, t) == id) return t;
     return null;
 }
@@ -559,7 +562,20 @@ pub fn hasLead(text: []const u8) bool {
 pub fn thinkOpenLenAt(reading: Reading, text: []const u8) ?usize {
     const lead = reading.lead();
     if (!std.mem.startsWith(u8, text, lead)) return null;
-    return lead.len + (thinkOpenTagLenAt(text[lead.len..]) orelse return null);
+    const rest = text[lead.len..];
+    if (thinkOpenTagLenAt(rest)) |l| return lead.len + l;
+    if (reading != .text and std.mem.startsWith(u8, rest, bracket_open)) return lead.len + bracket_open.len;
+    return null;
+}
+
+/// Length of the think closer that STARTS `text` in this reading (its lead included).
+pub fn thinkCloseLenAt(reading: Reading, text: []const u8) ?usize {
+    const lead = reading.lead();
+    if (!std.mem.startsWith(u8, text, lead)) return null;
+    const rest = text[lead.len..];
+    if (thinkCloseTagLenAt(rest)) |l| return lead.len + l;
+    if (reading != .text and std.mem.startsWith(u8, rest, bracket_close)) return lead.len + bracket_close.len;
+    return null;
 }
 
 /// The think and channel tags a reading looks for.
@@ -576,6 +592,8 @@ pub const Tags = struct {
         .{ .needle = "<|channel>thought" },
         .{ .needle = "<channel|>" },
     },
+    bracket_open_next: Next = .{ .needle = tag_lead ++ bracket_open },
+    bracket_close_next: Next = .{ .needle = tag_lead ++ bracket_close },
     spans: Spans = .{},
     /// The text is the whole reply. A stream's text may still grow, and a think tag after a backtick that no closing run
     /// pairs yet waits for the bytes that decide it: `find` stops there, and `unresolved` says where.
@@ -589,19 +607,26 @@ pub const Tags = struct {
         const n = &self.next[@backingInt(tag)];
         self.unresolved = null;
         if ((tag == .channel_thought or tag == .channel_close) and !self.reading.readsChannel()) return null;
+        const think = tag == .think_open or tag == .think_close;
+        const lead = if (think) self.reading.lead() else "";
+        const bracket_match: ?TagAt = if (think and self.reading != .text) blk: {
+            const bn = if (tag == .think_open) &self.bracket_open_next else &self.bracket_close_next;
+            const pos = bn.find(text, from) orelse break :blk null;
+            break :blk .{ .pos = pos, .len = bn.needle.len };
+        } else null;
         var i = from;
         while (n.find(text, i)) |p| : (i = p + n.needle.len) {
+            if (bracket_match) |bm| if (p >= bm.pos + lead.len) break;
             const len = switch (tag) {
                 .think_open => thinkOpenTagLenAt(text[p..]),
                 .think_close => thinkCloseTagLenAt(text[p..]),
                 .channel_thought, .channel_close => n.needle.len,
             } orelse continue;
-            const think = tag == .think_open or tag == .think_close;
-            const lead = if (think) self.reading.lead() else "";
             // A special token is structure wherever it stands: only plain text needs its quoting read from backticks.
             const quotable = think and self.reading == .text;
             if (p < lead.len or !std.mem.eql(u8, text[p - lead.len .. p], lead)) continue;
             const at = p - lead.len;
+            if (bracket_match) |bm| if (at >= bm.pos) break;
             if (quotable) switch (self.spans.read(text, at, self.complete)) {
                 .outside => {},
                 .inside => continue,
@@ -612,7 +637,7 @@ pub const Tags = struct {
             };
             return .{ .pos = at, .len = lead.len + len };
         }
-        return null;
+        return bracket_match;
     }
 };
 
@@ -947,4 +972,35 @@ test "ReplyDecoder.decodeInto: zero steady-state allocations over 1,000 tokens" 
         try testing.expect(total_bytes > 0);
         try testing.expectEqual(allocs_after_warmup, counter.alloc_count + counter.remap_count);
     }
+}
+
+test "decodeReply preserves native [THINK] and [/THINK] spellings behind tag_lead" {
+    const a = testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(a);
+    defer arena_state.deinit();
+    var tok = try tokenizer_mod.byteTokenizerForTests(a, arena_state.allocator(), &.{
+        "[THINK]", "[/THINK]", "[TOOL_CALLS]",
+    });
+    defer tokenizer_mod.deinitTestTokenizer(&tok);
+    try testing.expectEqual(Reading.call_token, readingOf(&tok));
+    const open = tok.special_tokens.get("[THINK]").?;
+    const close = tok.special_tokens.get("[/THINK]").?;
+    const ids = [_]u32{ open, 'a', close, 'b', '[', 'T', 'H', 'I', 'N', 'K', ']' };
+    const decoded = try decodeReply(a, &tok, .call_token, &ids);
+    defer a.free(decoded);
+    try testing.expectEqualStrings(tag_lead ++ "[THINK]a" ++ tag_lead ++ "[/THINK]b[THINK]", decoded);
+    const bare = (try withoutLead(a, decoded)).?;
+    defer a.free(bare);
+    try testing.expectEqualStrings("[THINK]a[/THINK]b[THINK]", bare);
+
+    // Token readings match bracket tags behind tag_lead, never plain prose spellings.
+    try testing.expectEqual(@as(?usize, tag_lead.len + "[THINK]".len), thinkOpenLenAt(.call_token, decoded));
+    try testing.expectEqual(@as(?usize, null), thinkOpenLenAt(.text, "[THINK]a"));
+    try testing.expectEqual(@as(?usize, tag_lead.len + "[/THINK]".len), thinkCloseLenAt(.call_token, tag_lead ++ "[/THINK]"));
+    try testing.expectEqual(@as(?usize, null), thinkCloseLenAt(.text, "[/THINK]"));
+
+    var tags: Tags = .{ .reading = .call_token };
+    try testing.expectEqual(@as(?TagAt, .{ .pos = 0, .len = tag_lead.len + "[THINK]".len }), tags.find(.think_open, decoded, 0));
+    try testing.expectEqual(@as(?TagAt, null), tags.find(.think_open, decoded, tag_lead.len + "[THINK]".len));
+    try testing.expectEqual(@as(?TagAt, .{ .pos = tag_lead.len + "[THINK]a".len, .len = tag_lead.len + "[/THINK]".len }), tags.find(.think_close, decoded, 0));
 }
