@@ -165,7 +165,7 @@ const router_header =
     \\    for(uint k=0;k<topk;k++) sum+=simd_shuffle(score,ushort(k));
     \\    if(lane<topk) {
     \\        ids_out[lane]=selected;
-    \\        weights_out[lane]=score/sum*routed_scale;
+    \\        weights_out[lane]=sum>0.f ? (score/sum*routed_scale) : 0.f;
     \\    }
     \\}
     \\template<bool COHERENT=false>
@@ -982,7 +982,7 @@ pub fn routeRefOpts(logits: *const [512]f32, bias: *const [512]f32, opts: RouteO
         w.* = scores[best];
         sum += w.*;
     }
-    for (&r.weights) |*v| v.* = v.* / sum * opts.routed_scale;
+    for (&r.weights) |*v| v.* = if (sum > 0) v.* / sum * opts.routed_scale else 0;
     return r;
 }
 
@@ -1128,6 +1128,44 @@ test "mistral5 shortcut and shared paths consume distinct inputs" {
     }, 1e-5, &routed, &shared);
     try std.testing.expectEqual(@as(f32, 5.65625), routed[0]);
     try std.testing.expectEqual(@as(f32, 1.9921875), shared[0]);
+}
+
+test "mistral5 router emits finite zero weights when all 512 logits underflow sigmoid" {
+    const logits: [512]f32 = @splat(-100.0);
+    const bias: [512]f32 = @splat(0);
+    const want = routeRefOpts(&logits, &bias, .{});
+    for (want.ids, want.weights, 0..) |id, weight, rank| {
+        try std.testing.expectEqual(@as(u32, @intCast(rank)), id);
+        try std.testing.expectEqual(@as(f32, 0), weight);
+    }
+
+    try api.requireGpu();
+    const was = api.engine.enabled;
+    api.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was);
+    const scope = api.enter(api.stream());
+    defer scope.end();
+    const x = try api.newData(&logits, &.{ 1, 512 }, .float32);
+    defer api.free(x);
+    const b = try api.newData(&bias, &.{512}, .float32);
+    defer api.free(b);
+    const direct = try router(x, b, .{});
+    defer for (direct) |a| api.free(a);
+
+    // Eight BF16 products of 1 and -12.5 give exactly -100 per expert.
+    const shortcut: [8]u16 = @splat(0x3f80);
+    const gate: [512 * 8]u16 = @splat(0xc148);
+    const s = try api.newData(&shortcut, &.{ 1, 8 }, .bfloat16);
+    defer api.free(s);
+    const g = try api.newData(&gate, &.{ 512, 8 }, .bfloat16);
+    defer api.free(g);
+    try std.testing.expect(gateRouterFits(1, 512));
+    const fused = try gateLogitsRouter(s, g, b, .{});
+    defer for (fused) |a| api.free(a);
+    for ([_][2]A{ direct, fused }) |got| {
+        try std.testing.expectEqualSlices(u32, &want.ids, try api.data(u32, got[0]));
+        try std.testing.expectEqualSlices(f32, &want.weights, try api.data(f32, got[1]));
+    }
 }
 
 test "mistral5 SIMD router ties across lanes and repeated winners in one lane" {

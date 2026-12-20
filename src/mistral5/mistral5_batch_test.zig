@@ -257,3 +257,61 @@ test "mistral5 group copy-drafting respects copyArm and drafterFixedRows" {
     try std.testing.expect(!native.slotCopyEligible(&gen, false, true));
     try std.testing.expect(native.slotCopyEligible(&gen, true, true));
 }
+
+test "mistral5 ragged G17 exact rows exclude the first sorted width" {
+    const exact = @import("mistral5_mtp.zig").exactLosslessRowsG17;
+    try std.testing.expectEqual(8, exact(25, 8));
+    try std.testing.expectEqual(7, exact(8, 8));
+    try std.testing.expectEqual(1, exact(2, 8));
+    try std.testing.expectEqual(0, exact(1, 8));
+}
+
+test "mistral5 ragged G17 verification and copy stay below the NAX cutover" {
+    const device = @import("sushi_device");
+    const Hooks = @import("mistral5_drafter.zig").Hooks;
+    const lossless = @import("mistral5_lossless_kernels.zig");
+    var xfm: Trunk = undefined;
+    xfm.config = .{};
+    xfm.config.mistral5 = std.mem.zeroes(@import("mistral5_config.zig").Config);
+    const c = &xfm.config.mistral5.?;
+    c.pack = .{ .expert_format = .mxfp4 };
+    c.moe.top_k = 8;
+    {
+        const scope = device.withProfile(device.Profile.from("applegpu_g17s", .{ .major = 26, .minor = 4 }, false));
+        defer scope.end();
+        const rows: usize = if (lossless.naxMinRows() == 8) 7 else 8;
+        try std.testing.expectEqual(rows, Hooks.exactVerifyRows(&xfm));
+        try std.testing.expect(Hooks.widthExact(&xfm));
+        try std.testing.expectEqual(rows - 1, Hooks.stageBlock(&xfm));
+        const arm = Hooks.copyArm(&xfm) orelse return error.MissingCopyArm;
+        try std.testing.expectEqual(rows, arm.exact_rows);
+        try std.testing.expectEqual(rows - 1, arm.block);
+
+        // Synthetic fanouts exercise the 512-pair boundary independently of row count.
+        c.moe.top_k = 128;
+        try std.testing.expectEqual(4, Hooks.exactVerifyRows(&xfm));
+        c.moe.top_k = 257;
+        try std.testing.expect(!Hooks.widthExact(&xfm));
+        try std.testing.expectEqual(null, Hooks.copyArm(&xfm));
+        try std.testing.expectEqual(0, Hooks.stageBlock(&xfm));
+        // Hybrid probes take the stricter of PAIR1 and ragged G17 limits.
+        c.pack = .{ .expert_format = .pair1, .hybrid_probe = true };
+        c.moe.top_k = 8;
+        c.moe.expert_hidden_dim = 4096;
+        try std.testing.expectEqual(rows, Hooks.exactVerifyRows(&xfm));
+        c.moe.expert_hidden_dim = 7168;
+        try std.testing.expectEqual(@as(usize, 4), Hooks.exactVerifyRows(&xfm));
+        c.moe.top_k = 257;
+        try std.testing.expectEqual(@as(usize, 1), Hooks.exactVerifyRows(&xfm));
+        try std.testing.expect(!Hooks.widthExact(&xfm));
+
+        // Raw MXFP4 (pack == null) stays uncapped through max_rows.
+        c.pack = null;
+        c.moe.top_k = 8;
+        try std.testing.expectEqual(@as(usize, 8), Hooks.exactVerifyRows(&xfm));
+        c.pack = .{ .expert_format = .mxfp4 };
+    }
+    const scope = device.withProfile(device.simdOnly());
+    defer scope.end();
+    try std.testing.expectEqual(8, Hooks.exactVerifyRows(&xfm));
+}
