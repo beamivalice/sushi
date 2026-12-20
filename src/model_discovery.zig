@@ -1344,7 +1344,18 @@ pub fn parseStubMeta(allocator: std.mem.Allocator, config_json: []const u8, has_
     if (split_parts > 0 and split_parts <= std.math.maxInt(u16)) meta.split_ngram_parts = @intCast(split_parts);
     meta.rope = ropeFacts(text_cfg orelse root);
     if (root.get("quantization")) |q| {
-        if (q == .object) meta.quant_bits = jsonU32(q.object, "bits");
+        if (q == .object) {
+            meta.quant_bits = jsonU32(q.object, "bits");
+            if (meta.quant_bits == 0) {
+                if (q.object.get("mode")) |mode_val| if (mode_val == .string) {
+                    if (std.mem.eql(u8, mode_val.string, "mxfp4")) {
+                        meta.quant_bits = 4;
+                    } else if (std.mem.eql(u8, mode_val.string, "mxfp8")) {
+                        meta.quant_bits = 8;
+                    }
+                };
+            }
+        }
     }
     if (root.get("expert_quant")) |q| if (q != .null) {
         meta.expert_quant_present = true;

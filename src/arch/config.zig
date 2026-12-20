@@ -672,7 +672,35 @@ pub const Alias = struct {
     streams_experts: bool = false,
     /// The flags of the pack's recommended `sushi serve --model <pack>` in docs/usage.md.
     serve_flags: []const u8 = "",
+    /// Derived from `registry.deprecatedInV2(t)`: true for packs whose architecture is removed in Sushi 2.0.
+    deprecated_in_v2: bool = false,
 };
+
+pub const v2_sushi1_install = "brew install beamivalice/tap/sushi@1 (run as sushi1)";
+pub const v2_arch_deprecation_notice = "Leaving in Sushi 2.0. To keep running this model after upgrading, install Sushi 1 side-by-side: " ++ v2_sushi1_install ++ ".";
+
+/// Whether the enabled arch `tag` is retiring in Sushi 2.0.
+pub fn deprecatedInV2(comptime tag: Tag) bool {
+    return registry.deprecatedInV2(tag);
+}
+
+/// Whether `model_type` (served or text-only config type) belongs to an architecture retiring in Sushi 2.0.
+pub fn isDeprecatedArchType(model_type: []const u8) bool {
+    if (tagOfType(model_type)) |tag| {
+        return switch (tag) {
+            inline else => |t| comptime registry.deprecatedInV2(t),
+        };
+    }
+    return registry.isDeprecatedModelType(model_type);
+}
+
+/// Whether `model_type` belongs to an enabled architecture that exposes a Sushi Cooler opt-out setting.
+pub fn hasCoolerOptOutType(model_type: []const u8) bool {
+    const tag = tagOfType(model_type) orelse return false;
+    return switch (tag) {
+        inline else => |t| comptime coolerOptOut(t) != null,
+    };
+}
 
 /// The enabled archs in the order the arch gate lists them (`gate_rank`), which is the order `sushi list` shows packs in.
 pub const gate_order = blk: {
@@ -693,7 +721,14 @@ pub const gate_order = blk: {
 /// Every enabled arch's packs, in gate order.
 pub const aliases = blk: {
     var out: []const Alias = &.{};
-    for (gate_order) |t| out = out ++ @as([]const Alias, &registry.Mod(t).packs.aliases);
+    for (gate_order) |t| {
+        const dep = registry.deprecatedInV2(t);
+        for (registry.Mod(t).packs.aliases) |a| {
+            var copy = a;
+            copy.deprecated_in_v2 = dep;
+            out = out ++ &[_]Alias{copy};
+        }
+    }
     const final = out[0..out.len].*;
     break :blk final;
 };
@@ -842,6 +877,22 @@ test "every arch declares a product name and published archs declare at least on
             try std.testing.expect(p.aliases.len > 0);
         } else {
             try std.testing.expectEqual(@as(usize, 0), p.aliases.len);
+        }
+    }
+}
+
+test "catalog: deprecated_in_v2 on every alias mirrors its arch's registry declaration" {
+    inline for (comptime std.meta.tags(registry.Tag)) |t| {
+        const want = registry.deprecatedInV2(t);
+        for (registry.Mod(t).packs.aliases) |own| {
+            var matched = false;
+            for (aliases) |a| {
+                if (std.mem.eql(u8, a.repo, own.repo)) {
+                    try std.testing.expectEqual(want, a.deprecated_in_v2);
+                    matched = true;
+                }
+            }
+            try std.testing.expect(matched);
         }
     }
 }

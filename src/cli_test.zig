@@ -453,6 +453,41 @@ test "list: a pack the API does not return is listed as not yet published, witho
     try testing.expect(std.mem.indexOf(u8, w.buffered(), "(not yet published)") == std.mem.lastIndexOf(u8, w.buffered(), "(not yet published)"));
 }
 
+test "list and pull: deprecated packs carry [leaving in 2.0] and sushi@1 guidance while kept packs stay clean" {
+    var rows: [aliases.len]CatalogRow = undefined;
+    var any_dep = false;
+    var warn_buf: [384]u8 = undefined;
+    for (aliases, 0..) |a, i| {
+        rows[i] = .{ .alias = a, .size = (@as(u64, i) + 1) << 30, .downloaded = false };
+        if (a.deprecated_in_v2) {
+            any_dep = true;
+            const wmsg = cli.deprecationWarning(&warn_buf, a.repo).?;
+            try testing.expect(std.mem.indexOf(u8, wmsg, "Sushi 2.0") != null);
+            try testing.expect(std.mem.indexOf(u8, wmsg, "sushi@1") != null);
+            try testing.expect(std.mem.indexOf(u8, wmsg, "sushi1") != null);
+        } else {
+            try testing.expect(cli.deprecationWarning(&warn_buf, a.repo) == null);
+        }
+    }
+    var buf: [4096]u8 = undefined;
+    var w = std.Io.Writer.fixed(&buf);
+    try writeCatalog(&w, 96, &rows);
+    const out = w.buffered();
+    for (aliases) |a| {
+        var name_buf: [64]u8 = undefined;
+        const prefix = try std.fmt.bufPrint(&name_buf, "{s}:{s}", .{ a.name, a.tag });
+        var lines = std.mem.splitScalar(u8, out, '\n');
+        var matched = false;
+        while (lines.next()) |line| {
+            if (!std.mem.startsWith(u8, line, prefix)) continue;
+            matched = true;
+            try testing.expectEqual(a.deprecated_in_v2, std.mem.indexOf(u8, line, "[leaving in 2.0]") != null);
+        }
+        try testing.expect(matched);
+    }
+    try testing.expectEqual(any_dep, std.mem.indexOf(u8, out, "brew install beamivalice/tap/sushi@1") != null);
+}
+
 test "pull: Hugging Face's 401/403/404 mean a missing repo, other failures mean try later" {
     try testing.expect(statusKind(200) == .ok);
     try testing.expect(statusKind(401) == .not_found);

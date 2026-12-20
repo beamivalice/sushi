@@ -359,6 +359,44 @@ async function main() {
     }
 
     {
+      // Sushi 2.0 deprecation: retiring packs and installed models show the amber "Leaving in 2.0" label and sushi@1 guidance.
+      const server = makeServer();
+      const depNotice = 'Leaving in Sushi 2.0. To keep running this model after upgrading, install Sushi 1 side-by-side: brew install beamivalice/tap/sushi@1 (run as sushi1).';
+      server.state.packs[1].deprecated_in_v2 = true;
+      server.state.packs[1].deprecation_notice = depNotice;
+      server.state.models = [
+        { id: 'GLM-5.3-Flash', state: 'unloaded', loaded: false, path: '/m/glm', bytes_on_disk: 40 * GiB, deprecated_in_v2: true, deprecation_notice: depNotice, meta: { architecture: 'glm5_next' } },
+        { id: 'Qwen-STQ', state: 'unloaded', loaded: false, path: '/m/qwen', bytes_on_disk: 30 * GiB, meta: { architecture: 'qwen4_exp' } },
+      ];
+      server.state.settingsModels = [
+        { id: 'GLM-5.3-Flash', path: '/m/glm', settings: {}, keys: [], limits: {} },
+        { id: 'Qwen-STQ', path: '/m/qwen', settings: {}, keys: [], limits: {} },
+      ];
+      const { page, context, errors } = await open(browser, server, '/downloads');
+      await page.waitForSelector('.dl-row');
+      assert.match(await page.textContent(row(PACKS[1].repo)), /Leaving in 2\.0/);
+      assert.match(await page.textContent(row(PACKS[1].repo) + ' .why'), /brew install beamivalice\/tap\/sushi@1/);
+      assert.doesNotMatch(await page.textContent(row(PACKS[0].repo)), /Leaving in 2\.0/);
+
+      await page.click('#modelsTabInstalled');
+      await page.waitForSelector('#modelsList .row[data-id="GLM-5.3-Flash"]');
+      assert.match(await page.textContent('#modelsList .row[data-id="GLM-5.3-Flash"]'), /Leaving in 2\.0/);
+      assert.doesNotMatch(await page.textContent('#modelsList .row[data-id="Qwen-STQ"]'), /Leaving in 2\.0/);
+
+      await page.click('#modelsList .row[data-id="GLM-5.3-Flash"] .main');
+      await page.waitForSelector('[data-banner="deprecated-v2"][data-visible="true"]');
+      assert.match(await page.textContent('.model-hero-caps'), /Leaving in 2\.0/);
+      assert.match(await page.textContent('[data-banner="deprecated-v2"]'), /sushi@1/);
+
+      await page.click('#modelsList .row[data-id="Qwen-STQ"] .main');
+      await page.waitForSelector('[data-banner="deprecated-v2"][data-visible="false"]', { state: 'attached' });
+      assert.equal(await page.isVisible('[data-banner="deprecated-v2"]'), false);
+      assert.doesNotMatch(await page.textContent('.model-hero-caps'), /Leaving in 2\.0/);
+      assert.deepEqual(errors, []);
+      await context.close();
+    }
+
+    {
       // Offline: the known packs without sizes and a note, never an error wall.
       const server = makeServer();
       server.state.catalog = 'offline';
