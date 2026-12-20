@@ -4924,7 +4924,7 @@ test "fast8_dense: non-NAX R=1..8 multi-row GEMV (NR=1/2/4) and fused greedyArgm
             const got_bf = try test_support.evalToF32(al, y_bf, m * c.n, s);
             defer al.free(got_bf);
 
-            var col_buf: [48]usize = undefined;
+            var col_buf: [72]usize = undefined;
             const cols = buildSampledCols(c.n, &col_buf);
             const got_sub = try gatherSampledCols(al, got, m, c.n, cols);
             defer al.free(got_sub);
