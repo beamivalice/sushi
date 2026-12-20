@@ -165,7 +165,9 @@ test "mistral5 RAM-only prefix cache under kv_offload_active retains offloaded K
     cfg.prefix_cache.plan.disk.mode = .off;
     cfg.prefix_cache.plan.ram.enabled = true;
     cfg.stream_mtp_head = false;
-    const full = 2 * @import("mistral5_state.zig").bytesForConfig(&c, 128, false);
+    const state = @import("mistral5_state.zig");
+    // Two whole points and the fixed state of the lean ones a RAM-only prefill holds below them.
+    const full = 2 * state.bytesForConfig(&c, 128, false) + (prefix.entry_checkpoint_cap - 1) * state.Spec.fromConfig(&c).fixedBytes();
     try std.testing.expectEqual(full, prefix.checkpointReserve(&cfg, 128, 0));
 
     const api = @import("../tensor/api.zig");

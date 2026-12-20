@@ -110,7 +110,9 @@ pub fn checkpointReserve(config: *const @import("../model.zig").ModelConfig, seq
         native.Spec.fromConfig(&c).offloadedBytesFor(seq, head)
     else
         native.bytesForConfig(&c, seq, head);
-    return 2 *| (per_cp +| last);
+    // A RAM-only cache's prefill also holds the lean points below its newest (`prefill_plan.thinHeld`).
+    const lean: u64 = if (ram_only) (entry_checkpoint_cap - 1) *| (native.Spec.fromConfig(&c).fixedBytes() +| last) else 0;
+    return 2 *| (per_cp +| last) +| lean;
 }
 
 pub fn restorePointModel(_: *trunk.Trunk) bool {
@@ -1151,6 +1153,76 @@ test "mistral5 prefix: a turn's point outlives a request that extends its entry"
         try t.expectEqual(disk.PersistOutcome.persisted, ok);
         try t.expectEqualSlices(u32, &.{680}, d_cap.entries.items[0].ssm_positions);
     }
+}
+
+test "mistral5 prefix: a long prefill leaves points a prompt that parts ways before its end restores from" {
+    try api.requireGpu();
+    const t = std.testing;
+    const a = t.allocator;
+    const prefix_arch = @import("../arch/prefix.zig");
+    const prefill_plan = @import("../prefill_plan.zig");
+    const was = api.engine.enabled;
+    api.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was);
+    const s = api.stream();
+    const scope = api.enter(s);
+    defer scope.end();
+
+    var cfg: @import("../model.zig").ModelConfig = .{};
+    cfg.model_type = "mistral5";
+    var tokens: [700]u32 = undefined;
+    for (&tokens, 0..) |*tok, i| tok.* = @intCast(1000 + i);
+    var src = model.Request{ .spec = test_spec, .dim = 4, .mtp_enabled = true, .limit = 1024 };
+    defer src.deinit();
+    try testRequest(a, &src, tokens.len);
+    var empty_kv = try trunk.KVCache.init(a, 0);
+    defer empty_kv.deinit();
+    var hc = pc.HotPrefixCache.initWithMem(a, 4, 64 << 20);
+    hc.arrays_on = s;
+    defer hc.deinit();
+    hc.ssm_checkpoint_max = prefix_arch.entryCheckpointMax(&cfg, 16);
+    hc.lean_points = prefix_arch.leanPoints(&cfg);
+
+    // A cold prefill of 660 tokens: a point every 16 tokens, then its prompt-end point at 650.
+    const grid = 16;
+    const last_grid: usize = 640;
+    var held: std.ArrayList(Checkpoint) = .empty;
+    errdefer {
+        for (held.items) |*cp| cp.deinit(a);
+        held.deinit(a);
+    }
+    var grid_digest: [Hash.digest_length]u8 = undefined;
+    var pos: usize = grid;
+    while (pos <= 650) : (pos = if (pos == last_grid) 650 else pos + grid) {
+        const one = try testTurn(a, &src, pos, @intCast(pos), s);
+        defer a.free(one);
+        try held.append(a, one[0]);
+        if (pos == last_grid) {
+            var h = Hash.init(.{});
+            try stateDigest(&src, &h, s);
+            grid_digest = h.finalResult();
+        }
+        prefill_plan.thinHeld(a, &held, checkpointMax(16), .min_span_recency, hc.lean_points, hc.ssm_checkpoint_max);
+        // One point's rows, however many points the prefill holds.
+        var holders: usize = 0;
+        for (held.items) |*cp| holders += @intFromBool(holdsRows(cp));
+        try t.expectEqual(@as(usize, 1), holders);
+    }
+    try t.expectEqual(@as(usize, hc.ssm_checkpoint_max), held.items.len);
+    empty_kv.step = 650;
+    try t.expectEqual(pc.CommitStatus{ .ok = 660 }, try hc.commitWithMediaState(&empty_kv, tokens[0..660], false, 0, 0, null, try held.toOwnedSlice(a), null, null, 651));
+    // Its reply ends at 690.
+    empty_kv.step = 690;
+    try t.expectEqual(pc.CommitStatus{ .ok = 700 }, try hc.commitWithMediaState(&empty_kv, tokens[0..700], false, 0, 0, null, try testTurn(a, &src, 690, 2, s), null, null, 691));
+    try t.expectEqual(@as(usize, 1), hc.entryCount());
+
+    // The same request sent again one turn later parts ways just below the first one's prompt end.
+    var prompt: [680]u32 = undefined;
+    @memcpy(prompt[0..645], tokens[0..645]);
+    for (prompt[645..], 0..) |*tok, i| tok.* = @intCast(9000 + i);
+    const again = try testLookup(&hc, &prompt, s);
+    try t.expectEqual(last_grid, again.matched);
+    try t.expectEqualSlices(u8, &grid_digest, &again.digest);
 }
 
 /// The SSD namespace of a Mistral 5 load: includes `-cbias<hex>` whenever cache bias is active

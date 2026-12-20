@@ -175,6 +175,14 @@ pub fn thinHeldCheckpoints(allocator: std.mem.Allocator, list: *std.ArrayList(SS
     }
 }
 
+/// `thinHeldCheckpoints` for a prefill. Where the arch holds its growing rows once (`lean`, `PrefixTraits.lean_points`)
+/// every point below the newest gives them up first, so `lean_max` points cost one whole point.
+pub fn thinHeld(allocator: std.mem.Allocator, list: *std.ArrayList(SSMCheckpoint), max: u32, policy: trunk.ThinPolicy, lean: ?*const fn ([]SSMCheckpoint) void, lean_max: u32) void {
+    const f = lean orelse return thinHeldCheckpoints(allocator, list, max, policy);
+    f(list.items);
+    thinHeldCheckpoints(allocator, list, lean_max, policy);
+}
+
 test "a capped list thins span-preserving whether or not the prompt carries media" {
     // The SSD record no longer ends at the first media row, so there is no boundary to protect:
     // a checkpoint above the media is a restore point like any other.

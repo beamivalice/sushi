@@ -1100,7 +1100,7 @@ pub const PrefillJob = struct {
             // Thin the interior, never the oldest (#330): drop-oldest survivors covered only
             // the last `max * stride` tokens and left no affordable trim point.
             const before_thin = self.ssm_checkpoints.items.len;
-            prefill_plan.thinHeldCheckpoints(allocator, &self.ssm_checkpoints, options.ssm_checkpoint_max, self.cp_thin);
+            prefill_plan.thinHeld(allocator, &self.ssm_checkpoints, options.ssm_checkpoint_max, self.cp_thin, options.lean_points, options.lean_checkpoint_max);
             if (self.ssm_checkpoints.items.len < before_thin and mlx.engine.isStream(xfm.outStream())) mlx.engine.trim();
         }
 
@@ -1190,7 +1190,7 @@ pub const PrefillJob = struct {
                     arch_state.markHeadCheckpointLogged(xfm, final_abs -| self.mtp_position_base);
                 }
                 const before_thin = self.ssm_checkpoints.items.len;
-                prefill_plan.thinHeldCheckpoints(allocator, &self.ssm_checkpoints, options.ssm_checkpoint_max, self.cp_thin);
+                prefill_plan.thinHeld(allocator, &self.ssm_checkpoints, options.ssm_checkpoint_max, self.cp_thin, options.lean_points, options.lean_checkpoint_max);
                 if (self.ssm_checkpoints.items.len < before_thin and mlx.engine.isStream(xfm.outStream())) mlx.engine.trim();
             }
         }
