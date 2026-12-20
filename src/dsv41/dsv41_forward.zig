@@ -188,9 +188,7 @@ pub fn layerTakesOwnInput(m: *const Model, li: usize) bool {
 /// avoiding per-layer `rows.split` + `concat` on target layers.
 fn captureJoinedTargets(sc: *Scope, m: *const Model, ps: []Pass, segs: []const AttnSeg, li: usize, x: A, ev: *std.ArrayList(A)) !void {
     const c = &m.cfg;
-    const ti: usize = for (c.dspark.targets[0..c.dspark.n_targets], 0..) |tl, t| {
-        if (tl == li) break t;
-    } else return;
+    if (!c.isDsparkTarget(li)) return;
     var any = false;
     for (ps) |*p| if (p.st.ds.len > 0) {
         any = true;
@@ -198,26 +196,29 @@ fn captureJoinedTargets(sc: *Scope, m: *const Model, ps: []Pass, segs: []const A
     };
     if (!any) return;
     const mean_all = try sc.astype(try sc.mean(try sc.astype(x, .float32), 1, false), m.act);
-    if (m.activePassFixed()) |pf| if (dim(mean_all, 0) <= JOINED_NARROW_ROWS and pf.targets[ti] != null) {
-        // Free prior per-pass views first so `pf.targets[ti]` keeps refcount 1 during `storeFixed` (including arm1 rollback),
-        // keeping all returned slices external instead of exporting `mean_all` out of `arm0`/`retry_f`.
-        for (ps) |*p| if (p.targets[ti].ctx != null) {
-            _ = mlx.mlx_array_free(p.targets[ti]);
-            p.targets[ti] = none;
+    for (c.dspark.targets[0..c.dspark.n_targets], 0..) |tl, ti| {
+        if (tl != li) continue;
+        if (m.activePassFixed()) |pf| if (dim(mean_all, 0) <= JOINED_NARROW_ROWS and pf.targets[ti] != null) {
+            // Free prior per-pass views first so `pf.targets[ti]` keeps refcount 1 during `storeFixed` (including arm1 rollback),
+            // keeping all returned slices external instead of exporting `mean_all` out of `arm0`/`retry_f`.
+            for (ps) |*p| if (p.targets[ti].ctx != null) {
+                _ = mlx.mlx_array_free(p.targets[ti]);
+                p.targets[ti] = none;
+            };
+            const fixed_all = try store_mod.storeFixed(&pf.targets[ti], mean_all, pf.target_cap, sc.s);
+            defer _ = mlx.mlx_array_free(fixed_all);
+            for (ps, segs) |*p, sg| if (p.st.ds.len > 0) {
+                p.targets[ti] = sc.out(try sc.slice(fixed_all, 0, sg.row, sg.row + sg.rows));
+                if (!mlx.engine.isStream(m.s)) try ev.append(m.gpa, p.targets[ti]);
+            };
+            continue;
         };
-        const fixed_all = try store_mod.storeFixed(&pf.targets[ti], mean_all, pf.target_cap, sc.s);
-        defer _ = mlx.mlx_array_free(fixed_all);
         for (ps, segs) |*p, sg| if (p.st.ds.len > 0) {
-            p.targets[ti] = sc.out(try sc.slice(fixed_all, 0, sg.row, sg.row + sg.rows));
+            if (p.targets[ti].ctx != null) _ = mlx.mlx_array_free(p.targets[ti]);
+            p.targets[ti] = sc.out(try sc.slice(mean_all, 0, sg.row, sg.row + sg.rows));
             if (!mlx.engine.isStream(m.s)) try ev.append(m.gpa, p.targets[ti]);
         };
-        return;
-    };
-    for (ps, segs) |*p, sg| if (p.st.ds.len > 0) {
-        if (p.targets[ti].ctx != null) _ = mlx.mlx_array_free(p.targets[ti]);
-        p.targets[ti] = sc.out(try sc.slice(mean_all, 0, sg.row, sg.row + sg.rows));
-        if (!mlx.engine.isStream(m.s)) try ev.append(m.gpa, p.targets[ti]);
-    };
+    }
 }
 
 /// Maximum segments eligible for speculative joined routing (`specEligibleRows` disables past `DECODE_ROWS_MAX`
@@ -2322,13 +2323,9 @@ pub fn extendState(m: *Model, ids: []const u32, span: usize, vision: ?VisionRows
     }
 }
 
-/// Exercise the packed split without loading weights. Stop at the first block
-/// so the capture sees the inputs after the per-pass handles have been freed.
-pub fn testPackedInputs(comptime Capture: type, ids1: []const u32, first: usize) !void {
-    const gpa = std.testing.allocator;
-    const ids0 = [_]u32{ 1, 2, 3, 4 };
-    var m: Model = .{
-        .gpa = gpa,
+fn testJoinedModel() Model {
+    return .{
+        .gpa = std.testing.allocator,
         .s = mlx.engine.stream(),
         .cfg = .{ .layers = 2, .dim = 8, .hc_mult = 4, .window = 2 },
         .ced_split = 1,
@@ -2342,6 +2339,37 @@ pub fn testPackedInputs(comptime Capture: type, ids1: []const u32, first: usize)
         .rope_plain = .{ .freqs = none },
         .rope_yarn = .{ .freqs = none },
     };
+}
+
+pub fn testJoinedTargets(targets: []const u32) !void {
+    var m = testJoinedModel();
+    m.cfg.dspark.n_targets = @intCast(targets.len);
+    @memcpy(m.cfg.dspark.targets[0..targets.len], targets);
+    const host = mlx.engine.enter(m.s);
+    defer host.end();
+    var sc = m.scope();
+    defer sc.deinit();
+    var rings: [1]store_mod.Ring = undefined;
+    var st: State = .{ .gpa = m.gpa, .layers = &.{}, .ds = &rings };
+    var p: Pass = .{ .st = &st, .ids = &.{1}, .p0 = 0, .span = SPAN, .rows = &.{}, .x = none, .cpre = none, .sh = try Shared.init(m.gpa, 1) };
+    defer p.deinit(m.gpa);
+    const seg: AttnSeg = .{ .st = &st, .p0 = 0, .sh = &p.sh, .span = SPAN, .row = 0, .rows = 1 };
+    var ev: std.ArrayList(A) = .empty;
+    defer ev.deinit(m.gpa);
+    const x = try sc.zeros(&.{ 1, 4, 8 }, .float32);
+    try captureJoinedTargets(&sc, &m, (&p)[0..1], &.{seg}, 1, x, &ev);
+    for (p.targets[0..targets.len]) |target| {
+        try std.testing.expect(target.ctx != null);
+        try std.testing.expectEqualSlices(c_int, &.{ 1, 8 }, mlx.getShape(target));
+    }
+}
+
+/// Exercise the packed split without loading weights. Stop at the first block
+/// so the capture sees the inputs after the per-pass handles have been freed.
+pub fn testPackedInputs(comptime Capture: type, ids1: []const u32, first: usize) !void {
+    const gpa = std.testing.allocator;
+    const ids0 = [_]u32{ 1, 2, 3, 4 };
+    var m = testJoinedModel();
     const host = mlx.engine.enter(m.s);
     defer host.end();
     var sc = m.scope();

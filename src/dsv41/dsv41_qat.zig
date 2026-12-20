@@ -487,6 +487,7 @@ pub fn invFreqs(out: []f32, dim_: usize, orig: u32, theta: f64, factor: f64, bet
     const high = @min(@ceil(corrected(d, orig_f, beta_slow, theta)), d - 1);
     const span: f32 = @floatCast(@max(high - low, 1e-3));
     const fac: f32 = @floatCast(factor);
+    if (!std.math.isFinite(fac) or !(fac > 0) or !std.math.isFinite(1.0 / fac)) return;
     for (out, 0..) |*f, i| {
         const ramp = std.math.clamp((@as(f32, @floatFromInt(i)) - @as(f32, @floatCast(low))) / span, 0, 1);
         const smooth = 1 - ramp;
@@ -501,6 +502,7 @@ pub fn rotate(sc: *Scope, x: A, freqs: A, pos: A, rd: usize, inverse: bool) !A {
     const rank = sh.len;
     const L = dim(x, 0);
     const D = dim(x, -1);
+    if (rd > D or rd % 2 != 0) return error.UnsupportedDsv41Config;
     const half = rd / 2;
     const dt = mlx.mlx_array_dtype(x);
     const angle = try sc.mul(try sc.reshape(try sc.astype(pos, .float32), &.{ ci(L), 1 }), try sc.reshape(freqs, &.{ 1, ci(half) }));
@@ -701,4 +703,15 @@ test "dsv41 rotary: a forward rotation then the inverse gives the input, and pos
     const ang = p * freqs[0];
     try testing.expectApproxEqAbs(a0 * @cos(ang) - a1 * @sin(ang), got[(2 * 3 + 1) * 32 + 16], 2e-5);
     try testing.expectApproxEqAbs(a0 * @sin(ang) + a1 * @cos(ang), got[(2 * 3 + 1) * 32 + 17], 2e-5);
+}
+
+test "dsv41 invalid f32 YaRN divisors preserve plain frequencies" {
+    var plain: [8]f32 = undefined;
+    invFreqs(&plain, 16, 0, 10000, 1, 32, 1);
+    for ([_]f64{ 1e-60, 1e-45 }) |factor| {
+        var freqs: [8]f32 = undefined;
+        invFreqs(&freqs, 16, 64, 10000, factor, 32, 1);
+        for (freqs) |f| try testing.expect(std.math.isFinite(f));
+        try testing.expectEqualSlices(f32, &plain, &freqs);
+    }
 }

@@ -512,7 +512,7 @@ pub fn pageGeometryFor(config: *const model_mod.ModelConfig, kv_bits: u8) kv_off
     const layout = slabLayoutOf(config, kv_bits) orelse return .{};
     const base_attn: u64 = config.attnCacheLayerCount();
     const offloaded = base_attn;
-    if (offloaded == 0) return .{};
+    if (offloaded == 0 or offloaded > std.math.maxInt(u16) or layout.page_tokens > std.math.maxInt(u16)) return .{};
     const topk_blocks: u32 = @intCast(config.indexer_budget / @max(config.indexer_compress_ratio, 1));
     const qsa_per_tok: u64 = qsaStateBytesForLayers(config, offloaded);
     return .{

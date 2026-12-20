@@ -338,10 +338,12 @@ fn load(self: *State, args: arch_state.InitArgs) !?Trunk.ExpertStreamParts {
         owned_bf16.* = merged;
         extra_taken = true;
     }
+    if (config.indexer_n_heads > 0 or config.indexer_budget > 0) {
+        try qwen4_qsa_state.checkQsaCompressRatio(config.indexer_compress_ratio);
+    }
     const eos: u32 = config.ngram_eos;
     // The `0` is the PLE's ordinal among the config's injection points, not
     // `config.ple_layer_idx` (pinned by the oracle fixture with `ple_layer_ids=[2]`).
-    try qwen4_qsa_state.checkQsaCompressRatio(config.indexer_compress_ratio);
     const st = try allocator.create(qwen4_mod.Qwen4State);
     {
         errdefer allocator.destroy(st);
@@ -502,4 +504,38 @@ test "Flash-Next state: M-RoPE context propagates mrope_base into PositionContex
     c.setMrope(&pos, 3, -10);
     try std.testing.expectEqual(@as(usize, 0), c.mrope().?.base);
     try std.testing.expectEqual(@as(c_int, -10), c.mropeScalarShift());
+}
+
+test "qwen4_state: dense Qwen4 load accepts a disabled indexer with zero compression ratio" {
+    const a = std.testing.allocator;
+    const cpu = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(cpu);
+    var weights = @import("../model_weights.zig").Weights.init(a);
+    defer weights.deinit();
+    inline for (.{ "input_mix_weight_down", "input_mix_weight_up", "hc_norm" }) |part| {
+        var w = mlx.mlx_array_new();
+        errdefer _ = mlx.mlx_array_free(w);
+        try mlx.check(mlx.mlx_zeros(&w, &[_]c_int{ 1, 1 }, 2, .bfloat16, cpu));
+        const name = try a.dupe(u8, "model.hyper_connection_mixer." ++ part ++ ".weight");
+        errdefer a.free(name);
+        try weights.map.put(name, w);
+    }
+    var owned: ?[]mlx.mlx_array = null;
+    defer if (owned) |arrays| {
+        for (arrays) |arr| _ = mlx.mlx_array_free(arr);
+        a.free(arrays);
+    };
+    var state: State = .{};
+    defer state.deinit(a);
+    var buf: [256]u8 = undefined;
+    _ = try state.init(.{
+        .allocator = a,
+        .config = &.{ .hidden_size = 1, .hc_count = 1, .ple_layer_idx = -1, .indexer_n_heads = 0, .indexer_budget = 0, .indexer_compress_ratio = 0 },
+        .weights = &weights,
+        .prefix = "model",
+        .name_buf = &buf,
+        .s = cpu,
+        .owned_bf16 = &owned,
+    });
+    try std.testing.expect(state.model != null);
 }
