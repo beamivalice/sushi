@@ -62,14 +62,14 @@ fn snaxFour(comptime base: []const u8) []const u8 {
     return s;
 }
 
-fn buildMixedRateBody(a: std.mem.Allocator, kind: common.RgKind, group: u32, comptime snax: bool) ![]u8 {
+fn buildMixedRateBody(a: std.mem.Allocator, kind: common.RgKind, group: u32, comptime snax: bool, comptime lowreg: bool) ![]u8 {
     const down = (kind == .down or kind == .down_prepared);
     const split_proj = (kind == .pair_prepared or kind == .pair_split);
     const rates: []const i32 = &common.served_scalar_rates;
 
     const raw_base: []const u8 = if (group > 0) switch (kind) {
         .pair_prepared => switch (group) {
-            2 => comptime if (snax) src_fused.pairPreparedGroupedSnaxSource(2) else src_fused.pairPreparedGroupedSource(2),
+            2 => comptime if (snax) src_fused.pairPreparedGroupedSnaxSource(2) else if (lowreg) src_fused.pairPreparedGroupedLowRegSource(2) else src_fused.pairPreparedGroupedSource(2),
             4 => comptime if (snax) snaxFour(src_fused.pairPreparedGroupedSnaxSource(4)) else src_fused.pairPreparedGroupedSource(4),
             else => unreachable,
         },
@@ -280,11 +280,11 @@ fn buildRidersBodyFc(a: std.mem.Allocator, raw: []const u8) ![]u8 {
     return s;
 }
 
-fn srcRg(comptime kind: common.RgKind, comptime group: u32) ?custom.SourceFn {
+fn srcRg(comptime kind: common.RgKind, comptime group: u32, comptime lowreg: bool) ?custom.SourceFn {
     if (!custom.is_codegen) return null;
     return struct {
         fn f(a: std.mem.Allocator, _: usize) ![]const u8 {
-            const full = try buildMixedRateBody(a, kind, group, false);
+            const full = try buildMixedRateBody(a, kind, group, false, lowreg);
             defer a.free(full);
             var folded: []const u8 = try rg_kernels.foldResidentBody(a, full, .mixed(@field(rg_kernels.Kind, @tagName(kind)), group, true, true));
             if (kind == .pair and group == 0) {
@@ -409,7 +409,7 @@ fn srcFzSnaxStage(comptime is_down: bool, comptime group: u32) ?custom.SourceFn 
     if (!custom.is_codegen) return null;
     return struct {
         fn f(a: std.mem.Allocator, _: usize) ![]const u8 {
-            const routed = try buildMixedRateBody(a, if (is_down) .down_prepared else .pair_prepared, group, true);
+            const routed = try buildMixedRateBody(a, if (is_down) .down_prepared else .pair_prepared, group, true, false);
             const a_raw = if (group > 0) try vectorizeSnaxGrouped(a, routed, is_down, group) else routed;
             const a_body = if (group > 0) try common.replaceOnceAlloc(a, a_raw, "threadgroups_per_grid.y", "FZ_AY") else a_raw;
             const split_rep = if (!is_down)
@@ -484,7 +484,7 @@ fn srcFzSmatStage(comptime is_down: bool, comptime group: u32) ?custom.SourceFn 
     if (!custom.is_codegen) return null;
     return struct {
         fn f(a: std.mem.Allocator, _: usize) ![]const u8 {
-            const a_raw = try buildMixedRateBody(a, if (is_down) .down_prepared else .pair_prepared, group, false);
+            const a_raw = try buildMixedRateBody(a, if (is_down) .down_prepared else .pair_prepared, group, false, false);
             const a_body = if (group > 0) try common.replaceOnceAlloc(a, a_raw, "threadgroups_per_grid.y", "FZ_AY") else a_raw;
             const split_rep = if (!is_down)
                 \\const bool upper = (threadgroup_position_in_grid.z & 1u) != 0u;
@@ -567,11 +567,11 @@ const pair_grid = narrowShardGrid("TOPK == 6 && IDIM == 5120 && S_IDIM == IDIM &
     \\
 ;
 
-fn srcFzStage(comptime is_down: bool, comptime group: u32) ?custom.SourceFn {
+fn srcFzStage(comptime is_down: bool, comptime group: u32, comptime lowreg: bool) ?custom.SourceFn {
     if (!custom.is_codegen) return null;
     return struct {
         fn f(a: std.mem.Allocator, _: usize) ![]const u8 {
-            const a_raw = try buildMixedRateBody(a, if (is_down) .down_prepared else .pair_prepared, group, false);
+            const a_raw = try buildMixedRateBody(a, if (is_down) .down_prepared else .pair_prepared, group, false, lowreg);
             const a_body = if (group > 0) try common.replaceOnceAlloc(a, a_raw, "threadgroups_per_grid.y", "FZ_AY") else a_raw;
             const lane_b = try buildFzPartBArm(a, if (is_down) src_fused.DOWN_LANE_COOP_SOURCE else src_fused.LANE_PAIR_SOURCE, null);
             const one_b = try buildFzPartBArm(a, if (is_down) src_fused.ONE_ROW_COOP_SOURCE else src_fused.ONE_ROW_PAIR_SOURCE, null);
@@ -710,7 +710,7 @@ fn srcFoldAffine(comptime mixed: bool, comptime kind: common.RgKind, comptime wi
     return struct {
         fn f(a: std.mem.Allocator, _: usize) ![]const u8 {
             const a_body: []const u8 = if (mixed)
-                try buildMixedRateBody(a, kind, 0, false)
+                try buildMixedRateBody(a, kind, 0, false, false)
             else blk: {
                 const pre: []const u8 = if (kind == .pair)
                     try pairLaneOrderHalf4(a, comptime singleRateFoldPartASource(kind))
@@ -788,7 +788,7 @@ fn srcFoldTrellis(comptime mixed: bool, comptime kind: common.RgKind, comptime w
     return struct {
         fn f(a: std.mem.Allocator, _: usize) ![]const u8 {
             const a_raw: []const u8 = if (mixed)
-                try buildMixedRateBody(a, kind, 0, false)
+                try buildMixedRateBody(a, kind, 0, false, false)
             else blk: {
                 const pre: []const u8 = if (kind == .pair)
                     try pairLaneOrderHalf4(a, comptime singleRateFoldPartASource(kind))
@@ -866,7 +866,7 @@ fn srcFoldTrellisSimd(comptime mixed: bool, comptime kind: common.RgKind, compti
     return struct {
         fn f(a: std.mem.Allocator, _: usize) ![]const u8 {
             const a_raw: []const u8 = if (mixed)
-                try buildMixedRateBody(a, kind, 0, false)
+                try buildMixedRateBody(a, kind, 0, false, false)
             else blk: {
                 const pre: []const u8 = if (kind == .pair)
                     try pairLaneOrderHalf4(a, comptime singleRateFoldPartASource(kind))
@@ -919,7 +919,7 @@ fn rgPairSpec() KernelSpec {
         .name = "sushi_exl3_rg_pair",
         .header_fn = custom.codegenFn(common.exl3HeaderFn),
         .source_arg = common.hdr_rg_codec,
-        .source_fn = srcRg(.pair, 0),
+        .source_fn = srcRg(.pair, 0, false),
         .inputs = &.{ common.inSlot("x", common.par("X")), common.inSlot("suhg", common.fix(.float16)), common.inSlot("suhu", common.fix(.float16)), common.inSlot("tg", common.fix(.uint16)), common.inSlot("tu", common.fix(.uint16)), common.inSlot("slots", common.fix(.uint32)), common.inSlot("meta", common.fix(.uint32)) },
         .outputs = &.{ common.outSlot("yg", common.fix(.float32)), common.outSlot("yu", common.fix(.float32)) },
         .params = &.{ .{ .name = "X", .kind = .fc_io_dtype, .dtypes = &common.floats }, common.fcIntIn("OTPT", &.{ 1, 2 }), common.fcInt("NSPLIT"), common.fcInt("TOPK"), common.fcInt("IDIM"), common.fcInt("ODIM"), common.fcInt("FUNNEL"), common.fcIntDefault("OT_STRIDE", 0), common.fcIntDefault("OT_LO", 0) },
@@ -932,7 +932,7 @@ fn rgDownSpec() KernelSpec {
         .name = "sushi_exl3_rg_down",
         .header_fn = custom.codegenFn(common.exl3HeaderFn),
         .source_arg = common.hdr_rg_codec,
-        .source_fn = srcRg(.down, 0),
+        .source_fn = srcRg(.down, 0, false),
         .inputs = &.{ common.inSlot("ig", common.fix(.float32)), common.inSlot("iu", common.fix(.float32)), common.inSlot("trellis", common.fix(.uint16)), common.inSlot("svhg", common.fix(.float16)), common.inSlot("svhu", common.fix(.float16)), common.inSlot("suhd", common.fix(.float16)), common.inSlot("slots", common.fix(.uint32)), common.inSlot("meta", common.fix(.uint32)) },
         .outputs = &.{common.outSlot("y", common.fix(.float16))},
         .params = &.{ common.fcIntIn("OTPT", &.{ 1, 2 }), common.fcInt("NSPLIT"), common.fcInt("IDIM"), common.fcInt("ODIM"), common.fcInt("FUNNEL"), common.fcIntDefault("OT_STRIDE", 0), common.fcIntDefault("OT_LO", 0) },
@@ -940,14 +940,14 @@ fn rgDownSpec() KernelSpec {
     };
 }
 
-fn rgPrepPairSpec(comptime group: u32) KernelSpec {
-    const suffix = if (group == 0) "" else std.fmt.comptimePrint("_g{d}", .{group});
+fn rgPrepPairSpec(comptime group: u32, comptime lowreg: bool) KernelSpec {
+    const suffix = (if (group == 0) "" else std.fmt.comptimePrint("_g{d}", .{group})) ++ (if (lowreg) "_lr" else "");
     const otpts: []const i32 = if (group > 2) &.{1} else &.{ 1, 2 };
     return .{
         .name = "sushi_exl3_rg_pair_prepared" ++ suffix,
         .header_fn = custom.codegenFn(common.exl3HeaderFn),
         .source_arg = common.hdr_rg_codec,
-        .source_fn = srcRg(.pair_prepared, group),
+        .source_fn = srcRg(.pair_prepared, group, lowreg),
         .inputs = &.{ common.inSlot("prep", common.fix(.float16)), common.inSlot("tg", common.fix(.uint16)), common.inSlot("tu", common.fix(.uint16)), common.inSlot("slots", common.fix(.uint32)), common.inSlot("meta", common.fix(.uint32)) },
         .outputs = &.{ common.outSlot("yg", common.fix(.float32)), common.outSlot("yu", common.fix(.float32)) },
         .params = if (group == 0)
@@ -965,7 +965,7 @@ fn rgPrepDownSpec(comptime group: u32) KernelSpec {
         .name = "sushi_exl3_rg_down_prepared" ++ suffix,
         .header_fn = custom.codegenFn(common.exl3HeaderFn),
         .source_arg = common.hdr_rg_codec,
-        .source_fn = srcRg(.down_prepared, group),
+        .source_fn = srcRg(.down_prepared, group, false),
         .inputs = &.{ common.inSlot("middle", common.fix(.float16)), common.inSlot("trellis", common.fix(.uint16)), common.inSlot("slots", common.fix(.uint32)), common.inSlot("meta", common.fix(.uint32)) },
         .outputs = &.{common.outSlot("y", common.fix(.float16))},
         .params = if (group == 0)
@@ -981,9 +981,10 @@ fn rgPrepDownSpec(comptime group: u32) KernelSpec {
 pub const rg_simd_specs = [_]KernelSpec{
     rgPairSpec(),
     rgDownSpec(),
-    rgPrepPairSpec(0),
-    rgPrepPairSpec(2),
-    rgPrepPairSpec(4),
+    rgPrepPairSpec(0, false),
+    rgPrepPairSpec(2, false),
+    rgPrepPairSpec(2, true),
+    rgPrepPairSpec(4, false),
     rgPrepDownSpec(0),
     rgPrepDownSpec(2),
     rgPrepDownSpec(4),
@@ -993,8 +994,8 @@ const fz_grid_params = [_]ParamSpec{
     common.fcInt("FZ_AX"), common.fcInt("FZ_AY"), common.fcInt("FZ_BX"), common.fcInt("FZ_BY"), common.fcInt("FZ_NA"), common.fcInt("FZ_NB"), common.fcInt("FZ_B_FIRST"),
 };
 
-fn fzPairSpec(comptime group: u32) KernelSpec {
-    const g_s = if (group == 0) "" else std.fmt.comptimePrint("_g{d}", .{group});
+fn fzPairSpec(comptime group: u32, comptime lowreg: bool) KernelSpec {
+    const g_s = (if (group == 0) "" else std.fmt.comptimePrint("_g{d}", .{group})) ++ (if (lowreg) "_lr" else "");
     const a_p = if (group == 0)
         &[_]ParamSpec{ common.fcIntIn("OTPT", &.{ 1, 2 }), common.fcInt("NSPLIT"), common.fcInt("TOPK"), common.fcInt("IDIM"), common.fcInt("ODIM"), common.fcInt("FUNNEL") }
     else
@@ -1003,7 +1004,7 @@ fn fzPairSpec(comptime group: u32) KernelSpec {
     return .{
         .name = "sushi_exl3_fz_pair" ++ g_s,
         .header_fn = hdrFzStage(),
-        .source_fn = srcFzStage(false, group),
+        .source_fn = srcFzStage(false, group, lowreg),
         .inputs = &.{
             common.inSlot("prep", common.fix(.float16)), common.inSlot("tg", common.fix(.uint16)),    common.inSlot("tu", common.fix(.uint16)),   common.inSlot("slots", common.fix(.uint32)), common.inSlot("meta", common.fix(.uint32)),
             common.inSlot("s_xg", common.fix(.float16)), common.inSlot("s_xu", common.fix(.float16)), common.inSlot("s_tg", common.fix(.uint16)), common.inSlot("s_tu", common.fix(.uint16)),  common.inSlot("s_slots", common.fix(.uint32)),
@@ -1024,7 +1025,7 @@ fn fzDownSpec(comptime group: u32) KernelSpec {
     return .{
         .name = "sushi_exl3_fz_down" ++ g_s,
         .header_fn = hdrFzStage(),
-        .source_fn = srcFzStage(true, group),
+        .source_fn = srcFzStage(true, group, false),
         .inputs = &.{
             common.inSlot("middle", common.fix(.float16)), common.inSlot("trellis", common.fix(.uint16)),   common.inSlot("slots", common.fix(.uint32)),   common.inSlot("meta", common.fix(.uint32)),
             common.inSlot("s_x", common.fix(.float16)),    common.inSlot("s_trellis", common.fix(.uint16)), common.inSlot("s_slots", common.fix(.uint32)),
@@ -1163,8 +1164,9 @@ const fz_simd_specs_base = blk: {
             .params = &[_]ParamSpec{ .{ .name = "WT", .kind = .fc_io_dtype, .dtypes = &common.bf_f32 }, common.fcInt("IDIM"), common.fcInt("NSPLIT"), common.fcInt("S_IDIM"), common.fcInt("S_NSPLIT"), common.fcInt("S_CLAMP_LIMIT") } ++ &fz_grid_params,
         },
         // 2. DSv41 fused pair & down (group 0 & 2; Part A via FC_B11, Part B mode & scalar/pair1 via FCs)
-        fzPairSpec(0),
-        fzPairSpec(2),
+        fzPairSpec(0, false),
+        fzPairSpec(2, false),
+        fzPairSpec(2, true),
         fzDownSpec(0),
         fzDownSpec(2),
         fzPairSmatSpec(0),

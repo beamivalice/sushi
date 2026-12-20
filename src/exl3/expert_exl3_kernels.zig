@@ -156,9 +156,24 @@ pub fn groupedLayout(layout: GemvLayout, group: c_int) GemvLayout {
     return policy.groupedLayout(layout, group);
 }
 
-fn groupedKernel(slots: *GroupedSlots, dec: exl3.Decode, comptime base: [:0]const u8, ins: []const [*:0]const u8, outs: []const [*:0]const u8, comptime source: fn (comptime u32) [:0]const u8, group: c_int) !mlx.mlx_fast_metal_kernel {
+fn groupedKernel(
+    slots: *GroupedSlots,
+    low_g2_slots: ?*kernel_src.KernelSlots,
+    dec: exl3.Decode,
+    comptime base: [:0]const u8,
+    ins: []const [*:0]const u8,
+    outs: []const [*:0]const u8,
+    comptime source: fn (comptime u32) [:0]const u8,
+    comptime low_source: ?fn (comptime u32) [:0]const u8,
+    group: c_int,
+) !mlx.mlx_fast_metal_kernel {
     inline for (GROUP_BUCKETS, 0..) |bucket, i| {
-        if (group == bucket) return kernel_src.codebookKernel(&slots[i], dec, base ++ std.fmt.comptimePrint("_g{d}", .{bucket}), ins, outs, comptime source(@intCast(bucket)));
+        if (group == bucket) {
+            if (low_source != null and low_g2_slots != null and bucket == 2 and policy.lowRegPairG2(device.current())) {
+                return kernel_src.codebookKernel(low_g2_slots.?, dec, base ++ "_g2_lr", ins, outs, comptime low_source.?(2));
+            }
+            return kernel_src.codebookKernel(&slots[i], dec, base ++ std.fmt.comptimePrint("_g{d}", .{bucket}), ins, outs, comptime source(@intCast(bucket)));
+        }
     }
     return error.BadExl3Group;
 }
@@ -2374,7 +2389,7 @@ pub fn pairGemv(s: mlx.mlx_stream, x: mlx.mlx_array, suhg: mlx.mlx_array, suhu: 
     const outs = [_][*:0]const u8{ "yg", "yu" };
     const dec = activeDecode().effectiveForRate(rate);
     const kernel = if (group > 0)
-        try groupedKernel(&pair_gemv_grouped_kernel, dec, "sushi_exl3_pair_gemv_grouped", &ins, &outs, src_fused.pairGroupedSource, group)
+        try groupedKernel(&pair_gemv_grouped_kernel, null, dec, "sushi_exl3_pair_gemv_grouped", &ins, &outs, src_fused.pairGroupedSource, null, group)
     else
         try kernel_src.codebookKernel(&pair_gemv_kernel, dec, "sushi_exl3_pair_gemv", &ins, &outs, src_fused.PAIR_GEMV_SOURCE);
     logGroupedEngaged(group);
@@ -3484,6 +3499,7 @@ var pair_prep_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var pair_gemv_prepared_kernel: kernel_src.KernelSlots = kernel_src.no_kernels;
 
 var pair_gemv_prepared_grouped_kernel: GroupedSlots = @splat(kernel_src.no_kernels);
+var pair_gemv_prepared_grouped_g2_lr_kernel: kernel_src.KernelSlots = kernel_src.no_kernels;
 
 /// Each slot's gate and up inputs, Hadamard-prepared once: `[nslots * 2, in_dim]` f16.
 pub fn pairPrepare(s: mlx.mlx_stream, x: mlx.mlx_array, suhg: mlx.mlx_array, suhu: mlx.mlx_array, slots: mlx.mlx_array, in_dim: c_int, nslots: c_int, topk: c_int) !mlx.mlx_array {
@@ -3521,7 +3537,7 @@ pub fn pairGemvPrepared(s: mlx.mlx_stream, prep: mlx.mlx_array, tg: mlx.mlx_arra
     const outs = [_][*:0]const u8{ "yg", "yu" };
     const dec = activeDecode().effectiveForRate(rate);
     const kernel = if (group > 0)
-        try groupedKernel(&pair_gemv_prepared_grouped_kernel, dec, "sushi_exl3_pair_gemv_prepared_grouped", &ins, &outs, src_fused.pairPreparedGroupedSource, group)
+        try groupedKernel(&pair_gemv_prepared_grouped_kernel, &pair_gemv_prepared_grouped_g2_lr_kernel, dec, "sushi_exl3_pair_gemv_prepared_grouped", &ins, &outs, src_fused.pairPreparedGroupedSource, src_fused.pairPreparedGroupedLowRegSource, group)
     else
         try kernel_src.codebookKernel(&pair_gemv_prepared_kernel, dec, "sushi_exl3_pair_gemv_prepared", &ins, &outs, src_fused.PAIR_GEMV_PREPARED_SOURCE);
     logGroupedEngaged(group);
@@ -3602,7 +3618,7 @@ fn downGemvPreparedMid(s: mlx.mlx_stream, ig: mlx.mlx_array, iu: mlx.mlx_array, 
     };
     const dec = activeDecode().effectiveForRate(rate);
     const kernel = if (group > 0)
-        try groupedKernel(&down_prepared_grouped_kernel, dec, "sushi_exl3_down_prepared_grouped", &.{ "middle", "trellis", "slots" }, &.{"y"}, src_fused.downGroupedSource, group)
+        try groupedKernel(&down_prepared_grouped_kernel, null, dec, "sushi_exl3_down_prepared_grouped", &.{ "middle", "trellis", "slots" }, &.{"y"}, src_fused.downGroupedSource, null, group)
     else
         try kernel_src.codebookKernel(&down_prepared_kernel, dec, "sushi_exl3_down_prepared", &.{ "middle", "trellis", "slots" }, &.{"y"}, src_fused.DOWN_PREPARED_SOURCE);
     logGroupedEngaged(group);

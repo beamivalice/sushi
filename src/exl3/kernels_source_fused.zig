@@ -976,6 +976,15 @@ pub fn pairPreparedGroupedText(group: c_int) ![:0]const u8 {
     return error.BadExl3Group;
 }
 
+/// `pairPreparedGroupedText` with the low-register body chosen on the 64-GPR cliff GPUs.
+pub fn pairPreparedGroupedTextFor(group: c_int, lowreg: bool) ![:0]const u8 {
+    if (!lowreg) return pairPreparedGroupedText(group);
+    inline for (GROUP_BUCKETS) |bucket| {
+        if (group == bucket) return comptime pairPreparedGroupedLowRegSource(@intCast(bucket));
+    }
+    return error.BadExl3Group;
+}
+
 /// The prepared down kernel's source grouped to bucket `group`.
 pub fn downPreparedGroupedText(group: c_int) ![:0]const u8 {
     inline for (GROUP_BUCKETS) |bucket| {
@@ -1151,6 +1160,11 @@ fn pairPreparedGroupedWith(comptime g: u32, comptime body: fn (comptime u32, com
 
 /// `pairGroupedSource` on the prepared input: members read their own prepared rows.
 pub fn pairPreparedGroupedSource(comptime g: u32) [:0]const u8 {
+    return pairPreparedGroupedWith(g, pairPreparedGroupedBody);
+}
+
+/// Low-register variant for GPUs with the 64-GPR occupancy cliff (generation 17 / Apple10 and later).
+pub fn pairPreparedGroupedLowRegSource(comptime g: u32) [:0]const u8 {
     return pairPreparedGroupedWith(g, if (g == 2) pairTwoTileBody else pairPreparedGroupedBody);
 }
 
@@ -1384,3 +1398,12 @@ const COOP_PAIR_INPUTS =
 pub const ONE_ROW_PAIR_SOURCE: [:0]const u8 = COOP_PAIR_INPUTS ++ ONE_ROW_COOP_SOURCE;
 
 pub const SHARED_ROWS_PAIR_SOURCE: [:0]const u8 = COOP_PAIR_INPUTS ++ SHARED_ROWS_COOP_SOURCE;
+
+test "pairPreparedGroupedSource keeps the unrolled two-output-tile body for g == 2" {
+    const t = std.testing;
+    const src = comptime pairPreparedGroupedSource(2);
+    try t.expect(std.mem.indexOf(u8, src, "OTPT_CAP") != null);
+    try t.expect(std.mem.indexOf(u8, src, "for (uint tile") == null);
+    const low = comptime pairPreparedGroupedLowRegSource(2);
+    try t.expect(std.mem.indexOf(u8, low, "for (uint tile") != null);
+}

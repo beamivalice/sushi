@@ -1008,10 +1008,13 @@ test "adaptive mixed GEMV sources validate pack and pair-major anchors" {
             for ([_]c_int{ 0, 2 }) |group| {
                 if (group != 0 and (kind == .pair or kind == .down)) continue;
                 const classes = [_]rg.RateClass{.{ .gate = 64, .up = if (kind.isDown()) 0 else 64 }};
-                const body = try rg.mixedText(std.testing.allocator, kind, &classes, 0, group, pm);
-                defer std.testing.allocator.free(body);
-                const shifted = try rg.residentBody(std.testing.allocator, body, .mixed(kind, group, !pm, pm));
-                defer std.testing.allocator.free(shifted);
+                for ([_]bool{ false, true }) |lowreg| {
+                    if (lowreg and (group != 2 or kind != .pair_prepared)) continue;
+                    const body = try rg.mixedText(std.testing.allocator, kind, &classes, 0, group, pm, lowreg);
+                    defer std.testing.allocator.free(body);
+                    const shifted = try rg.residentBody(std.testing.allocator, body, .mixed(kind, group, !pm, pm));
+                    defer std.testing.allocator.free(shifted);
+                }
             }
         }
     }

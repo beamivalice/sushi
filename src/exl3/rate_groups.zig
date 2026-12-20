@@ -490,6 +490,7 @@ const KernelEntry = struct {
     hash: u64,
     kind: rg_kernels.Kind,
     resident: bool = false,
+    lowreg: bool = false,
     group: c_int,
     limit: c_int,
     tile_major: bool,
@@ -501,10 +502,10 @@ const KernelEntry = struct {
 
 var kernel_cache: std.ArrayList(KernelEntry) = .empty;
 
-fn hashMixedKernel(kind: rg_kernels.Kind, classes: []const rg_kernels.RateClass, limit: c_int, group: c_int, tile_major: bool, resident: bool, dec: exl3.Decode) u64 {
+fn hashMixedKernel(kind: rg_kernels.Kind, classes: []const rg_kernels.RateClass, limit: c_int, group: c_int, tile_major: bool, resident: bool, lowreg: bool, dec: exl3.Decode) u64 {
     var h = std.hash.Wyhash.init(0x9e3779b97f4a7c15);
     const kind_u8: u8 = @backingInt(kind);
-    const flags: u8 = (@as(u8, @intFromBool(tile_major)) << 1) | @intFromBool(resident);
+    const flags: u8 = (@as(u8, @intFromBool(lowreg)) << 2) | (@as(u8, @intFromBool(tile_major)) << 1) | @intFromBool(resident);
     const cb_u8: u8 = @backingInt(dec.codebook);
     const win_u8: u8 = @backingInt(dec.window);
     h.update(&.{ kind_u8, flags, cb_u8, win_u8 });
@@ -525,12 +526,13 @@ fn header(alloc: std.mem.Allocator, dec: exl3.Decode) ![:0]const u8 {
 fn mixedKernel(kind: rg_kernels.Kind, classes: []const rg_kernels.RateClass, limit: c_int, group: c_int, tile_major: bool, resident: bool) !mlx.mlx_fast_metal_kernel {
     const dec = kernels.activeDecode();
     const down = kind.isDown();
-    const h = hashMixedKernel(kind, classes, limit, group, tile_major, resident, dec);
+    const lowreg = !down and group == 2 and policy.lowRegPairG2(device.current());
+    const h = hashMixedKernel(kind, classes, limit, group, tile_major, resident, lowreg, dec);
     const slot = for (kernel_cache.items) |*k| {
-        if (k.hash == h and k.resident == resident and k.kind == kind and k.group == group and k.limit == limit and k.tile_major == tile_major and k.count == classes.len and std.mem.eql(u8, std.mem.sliceAsBytes(k.classes[0..k.count]), std.mem.sliceAsBytes(classes)) and
+        if (k.hash == h and k.resident == resident and k.lowreg == lowreg and k.kind == kind and k.group == group and k.limit == limit and k.tile_major == tile_major and k.count == classes.len and std.mem.eql(u8, std.mem.sliceAsBytes(k.classes[0..k.count]), std.mem.sliceAsBytes(classes)) and
             k.decode.codebook == dec.codebook and k.decode.window == dec.window and k.decode.table == dec.table) break &k.kernel;
     } else blk: {
-        var e: KernelEntry = .{ .hash = h, .resident = resident, .kind = kind, .group = group, .limit = limit, .tile_major = tile_major, .classes = undefined, .count = classes.len, .decode = dec, .kernel = null };
+        var e: KernelEntry = .{ .hash = h, .resident = resident, .lowreg = lowreg, .kind = kind, .group = group, .limit = limit, .tile_major = tile_major, .classes = undefined, .count = classes.len, .decode = dec, .kernel = null };
         @memcpy(e.classes[0..classes.len], classes);
         try kernel_cache.append(std.heap.page_allocator, e);
         break :blk &kernel_cache.items[kernel_cache.items.len - 1].kernel;
@@ -539,7 +541,7 @@ fn mixedKernel(kind: rg_kernels.Kind, classes: []const rg_kernels.RateClass, lim
     var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer arena.deinit();
     const alloc = arena.allocator();
-    const src = try rg_kernels.mixedText(alloc, kind, classes, limit, group, tile_major);
+    const src = try rg_kernels.mixedText(alloc, kind, classes, limit, group, tile_major, lowreg);
     defer alloc.free(src);
     var name: std.ArrayList(u8) = .empty;
     defer name.deinit(alloc);
@@ -548,6 +550,7 @@ fn mixedKernel(kind: rg_kernels.Kind, classes: []const rg_kernels.RateClass, lim
     if (dec.codebook.tabledHashMask()) try name.print(alloc, "_t{s}", .{codebook_tables.tables[dec.table.?].digest});
     for (classes) |c| try name.print(alloc, "_{d}x{d}", .{ c.gate, c.up });
     if (limit > 0) try name.print(alloc, "_clamp{d}", .{limit}) else if (limit < 0) try name.print(alloc, "_pclamp{d}", .{@abs(limit)});
+    if (lowreg) try name.appendSlice(alloc, "_lr");
     if (tile_major) try name.appendSlice(alloc, "_tm");
     if (resident) try name.appendSlice(alloc, "_resident");
     try name.append(alloc, 0);
@@ -787,6 +790,7 @@ pub const FuseKey = struct {
     b_first: bool,
     shared_nax: bool = false,
     shared_smat: bool = false,
+    lowreg: bool = false,
     shared_nsplit: c_int = 1,
     nsplit: c_int = 0,
 };
@@ -1005,15 +1009,18 @@ fn routedPart(alloc: std.mem.Allocator, k: FuseKey, header_text: []const u8) !fu
             .ins = &.{ "x", "suhg", "suhu", "slots" },
             .outs = &.{"prep"},
         },
-        .pair => return .{
-            .launch = try decodeLaunch(alloc, .{ .in_dim = k.hidden, .out_dim = k.inter, .nslots = k.nslots, .topk = k.topk, .down = false, .layout = .{ .funnel = k.funnel, .tiles = k.tiles }, .group = k.group, .shared_nax = k.shared_nax, .split_proj = true, .nsplit = k.nsplit }),
-            .body = if (k.group > 0)
-                try rg_kernels.mixedGroupedSource(alloc, .pair_prepared, classes, k.group, k.tile_major, k.shared_nax)
-            else
-                try rg_kernels.mixedText(alloc, .pair_prepared, classes, 0, k.group, k.tile_major),
-            .ins = &.{ "prep", "tg", "tu", "slots", "meta" },
-            .outs = &.{ "yg", "yu" },
-            .header = header_text,
+        .pair => {
+            const lowreg = !k.shared_nax and !k.shared_smat and k.group == 2 and k.lowreg;
+            return .{
+                .launch = try decodeLaunch(alloc, .{ .in_dim = k.hidden, .out_dim = k.inter, .nslots = k.nslots, .topk = k.topk, .down = false, .layout = .{ .funnel = k.funnel, .tiles = k.tiles }, .group = k.group, .shared_nax = k.shared_nax, .split_proj = true, .nsplit = k.nsplit }),
+                .body = if (k.group > 0)
+                    try rg_kernels.mixedGroupedSource(alloc, .pair_prepared, classes, k.group, k.tile_major, k.shared_nax, lowreg)
+                else
+                    try rg_kernels.mixedText(alloc, .pair_prepared, classes, 0, k.group, k.tile_major, false),
+                .ins = &.{ "prep", "tg", "tu", "slots", "meta" },
+                .outs = &.{ "yg", "yu" },
+                .header = header_text,
+            };
         },
         .mid => {
             const nsplit: c_int = if (k.nsplit > 0) k.nsplit else @intCast(kernels.pairSplitCountFor(k.hidden));
@@ -1028,9 +1035,9 @@ fn routedPart(alloc: std.mem.Allocator, k: FuseKey, header_text: []const u8) !fu
         .down => return .{
             .launch = try decodeLaunch(alloc, .{ .in_dim = k.inter, .out_dim = k.hidden, .nslots = k.nslots, .topk = 0, .down = true, .layout = .{ .funnel = k.funnel, .tiles = k.tiles }, .group = k.group, .shared_nax = k.shared_nax, .nsplit = k.nsplit }),
             .body = if (k.group > 0)
-                try rg_kernels.mixedGroupedSource(alloc, .down_prepared, classes, k.group, k.tile_major, k.shared_nax)
+                try rg_kernels.mixedGroupedSource(alloc, .down_prepared, classes, k.group, k.tile_major, k.shared_nax, false)
             else
-                try rg_kernels.mixedText(alloc, .down_prepared, classes, 0, k.group, k.tile_major),
+                try rg_kernels.mixedText(alloc, .down_prepared, classes, 0, k.group, k.tile_major, false),
             .ins = &.{ "middle", "trellis", "slots", "meta" },
             .outs = &.{"y"},
             .header = header_text,
@@ -1155,6 +1162,7 @@ pub fn buildStage(gpa: std.mem.Allocator, k: FuseKey) !FusedStage {
     if (k.coop) try name.appendSlice(alloc, if (k.rows == 1) "_one" else "_shared_rows");
     if (k.shared_nax) try name.appendSlice(alloc, "_snax");
     if (k.shared_smat) try name.appendSlice(alloc, "_smat");
+    if (k.stage == .pair and !k.shared_nax and !k.shared_smat and k.group == 2 and k.lowreg) try name.appendSlice(alloc, "_lr");
     if (k.tile_major) try name.appendSlice(alloc, "_tm");
     if (resident) try name.appendSlice(alloc, "_resident");
     try name.append(alloc, 0);
@@ -1176,6 +1184,7 @@ var stage_mru_len: [4]usize = @splat(0);
 fn stageFor(k_in: FuseKey) !*const FusedStage {
     var k = k_in;
     if (k.nsplit <= 0) k.nsplit = @intCast(kernels.pairSplitCountFor(k.hidden));
+    k.lowreg = k.stage == .pair and !k.shared_nax and !k.shared_smat and k.group == 2 and policy.lowRegPairG2(device.current());
     const si: usize = @backingInt(k.stage);
     const mru = &stage_mru[si];
     const mlen = stage_mru_len[si];
@@ -1901,35 +1910,35 @@ fn gatedStage(k_in: GatedFoldKey) !*const FusedStage {
     const a: fuse.Part = switch (k.kind) {
         .down => .{
             .launch = try decodeLaunch(alloc, .{ .in_dim = k.inter, .out_dim = k.hidden, .nslots = nslots, .topk = 0, .down = true, .layout = layout, .nsplit = k.nsplit }),
-            .body = try rg_kernels.mixedText(alloc, .down, classes, 0, 0, k.tile_major),
+            .body = try rg_kernels.mixedText(alloc, .down, classes, 0, 0, k.tile_major, false),
             .ins = &.{ "ig", "iu", "trellis", "svhg", "svhu", "suhd", "slots", "meta" },
             .outs = &.{"y"},
             .header = head,
         },
         .down_prepared => .{
             .launch = try decodeLaunch(alloc, .{ .in_dim = k.inter, .out_dim = k.hidden, .nslots = nslots, .topk = 0, .down = true, .layout = layout, .nsplit = k.nsplit }),
-            .body = try rg_kernels.mixedText(alloc, .down_prepared, classes, 0, 0, k.tile_major),
+            .body = try rg_kernels.mixedText(alloc, .down_prepared, classes, 0, 0, k.tile_major, false),
             .ins = &.{ "middle", "trellis", "slots", "meta" },
             .outs = &.{"y"},
             .header = head,
         },
         .pair => .{
             .launch = try decodeLaunch(alloc, .{ .in_dim = k.hidden, .out_dim = k.inter, .nslots = nslots, .topk = k.topk, .down = false, .layout = layout, .nsplit = k.nsplit }),
-            .body = try rg_kernels.mixedText(alloc, .pair, classes, 0, 0, k.tile_major),
+            .body = try rg_kernels.mixedText(alloc, .pair, classes, 0, 0, k.tile_major, false),
             .ins = &.{ "x", "suhg", "suhu", "tg", "tu", "slots", "meta" },
             .outs = &.{ "yg", "yu" },
             .header = head,
         },
         .pair_prepared => .{
             .launch = try decodeLaunch(alloc, .{ .in_dim = k.hidden, .out_dim = k.inter, .nslots = nslots, .topk = k.topk, .down = false, .layout = layout, .split_proj = true, .nsplit = k.nsplit }),
-            .body = try rg_kernels.mixedText(alloc, .pair_prepared, classes, 0, 0, k.tile_major),
+            .body = try rg_kernels.mixedText(alloc, .pair_prepared, classes, 0, 0, k.tile_major, false),
             .ins = &.{ "prep", "tg", "tu", "slots", "meta" },
             .outs = &.{ "yg", "yu" },
             .header = head,
         },
         .pair_split => .{
             .launch = try decodeLaunch(alloc, .{ .in_dim = k.hidden, .out_dim = k.inter, .nslots = nslots, .topk = k.topk, .down = false, .layout = layout, .split_proj = true, .nsplit = k.nsplit }),
-            .body = try rg_kernels.mixedText(alloc, .pair_split, classes, 0, 0, k.tile_major),
+            .body = try rg_kernels.mixedText(alloc, .pair_split, classes, 0, 0, k.tile_major, false),
             .ins = &.{ "x", "suhg", "suhu", "tg", "tu", "slots", "meta" },
             .outs = &.{ "yg", "yu" },
             .header = head,
