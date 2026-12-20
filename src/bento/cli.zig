@@ -534,7 +534,8 @@ pub fn usageFor(sub: Subcommand) []const u8 {
         \\bento pack-mistral5-stq --model <source> --out <dir> --capture <calib-dir>
         \\  [--workers N] [--resume] [--embed-codec fast6_g1] [--output-codec fast6_g1]
         \\  [--trunk-codec fast6_g1] [--vision-codec fast8]
-        \\  [--target-bpw <float>] [--w1-bonus <float>] [--scrub-floor auto|on|off]
+        \\  [--target-bpw <float>] [--rates <bpw,...>] [--floor-max-frac <float>]
+        \\  [--w1-bonus <float>] [--scrub-floor auto|on|off]
         \\  [--layer-range <start>..<end>]
         \\Target averages W1 and W2 over live weights (2.00–4.00, default 2.00).
         \\W1 bonus requests the gap above W2 (0–2.5 in 0.25 steps, default 0.5).
@@ -819,6 +820,24 @@ fn parseMistral5(args: []const []const u8, diag: ?*Diag, sub: Subcommand) ArgErr
             const target = std.fmt.parseFloat(f64, try nextValue(args, &i, flag, diag)) catch return error.BadFlagValue;
             if (!(target >= 2 and target <= 4) or @round(target * 100) / 100 != target) return error.BadFlagValue;
             o.m5_rates.target_tenths = @round(target * 100) / 10;
+        } else if (stq and std.mem.eql(u8, flag, "--rates")) {
+            const raw = try nextValue(args, &i, flag, diag);
+            const plan_mod = @import("arch/mistral5_stq_plan.zig");
+            var buf: [plan_mod.grid.len]u8 = undefined;
+            var n_rates: usize = 0;
+            var it = std.mem.splitScalar(u8, raw, ',');
+            while (it.next()) |tok| {
+                if (tok.len == 0 or n_rates >= buf.len) return error.BadFlagValue;
+                const bpw = std.fmt.parseFloat(f64, tok) catch return error.BadFlagValue;
+                if (!(bpw >= 1.5 and bpw <= 4.0) or @round(bpw * 8) != bpw * 8) return error.BadFlagValue;
+                buf[n_rates] = @intFromFloat(@round(bpw * 16));
+                n_rates += 1;
+            }
+            o.m5_rates.setRates(buf[0..n_rates]) catch return error.BadFlagValue;
+        } else if (stq and std.mem.eql(u8, flag, "--floor-max-frac")) {
+            const frac = std.fmt.parseFloat(f64, try nextValue(args, &i, flag, diag)) catch return error.BadFlagValue;
+            if (!(frac >= 0 and frac <= 1) or !std.math.isFinite(frac)) return error.BadFlagValue;
+            o.m5_rates.floor_max_frac = frac;
         } else if (stq and std.mem.eql(u8, flag, "--scrub-floor")) {
             o.m5_rates.scrub_floor = std.meta.stringToEnum(@import("arch/mistral5_stq_plan.zig").ScrubFloor, try nextValue(args, &i, flag, diag)) orelse return error.BadFlagValue;
         } else if (stq and std.mem.eql(u8, flag, "--w1-bonus")) {
@@ -3201,9 +3220,15 @@ test "M5 PAIR1 CLI accepts fractional targets and validates the W1 gap" {
     try std.testing.expect(!(try expectParse(&(flash ++ [_][]const u8{"off"}))).m5_rates.config(true).scrub_floor);
     try std.testing.expect((try expectParse(&(flash ++ [_][]const u8{"on"}))).m5_rates.config(true).scrub_floor);
     try expectError(error.BadFlagValue, parseArgs(&(flash ++ [_][]const u8{"yes"}), null));
-    const set = (try expectParse(&(args ++ [_][]const u8{ "--target-bpw", "2.25", "--w1-bonus", "0.25" }))).m5_rates;
+    const set = (try expectParse(&(args ++ [_][]const u8{ "--target-bpw", "2.25", "--w1-bonus", "0.25", "--rates", "2.25,2.5,3,3.5", "--floor-max-frac", "0.25" }))).m5_rates;
     try std.testing.expectEqual(22.5, set.target_tenths);
     try std.testing.expectEqual(4, set.w1_bonus_n);
+    try std.testing.expectEqualSlices(u8, &.{ 36, 40, 48, 56 }, set.config(false).rateList());
+    try std.testing.expectEqual(0.25, set.config(false).floor_max_frac);
+    for ([_][]const u8{ "2.5", "3,2.5", "2.5,2.5", "1.0,2.0", "2.1,3.0", "2.5,4.5", "" }) |bad|
+        try expectError(error.BadFlagValue, parseArgs(&(args ++ [_][]const u8{ "--rates", bad }), null));
+    for ([_][]const u8{ "-0.1", "1.1", "nan" }) |bad|
+        try expectError(error.BadFlagValue, parseArgs(&(args ++ [_][]const u8{ "--floor-max-frac", bad }), null));
     for ([_][]const u8{ "nan", "inf", "1.5", "4.1" }) |bad|
         try expectError(error.BadFlagValue, parseArgs(&(args ++ [_][]const u8{ "--target-bpw", bad }), null));
     try expectError(error.BadFlagValue, parseArgs(&(args ++ [_][]const u8{ "--w1-bonus", "-0.5" }), null));

@@ -751,17 +751,17 @@ const PhaseProfile = struct {
                 "qb1={d:.2}s | up={d:.2}s (cpu-sum: bank={d:.2}s dec={d:.2}s qual={d:.2}s | gram2={d:.2}s) | qb2={d:.2}s | " ++
                 "down={d:.2}s (cpu-sum: bank={d:.2}s proj={d:.2}s dec={d:.2}s qual={d:.2}s) | fin={d:.2}s\n",
             .{
-                prefix,                                     self.batches,
-                s(self.rows_ns),                            s(self.prepare_ns.load(.monotonic)),
-                s(self.prep_load_ns.load(.monotonic)),      s(self.prep_gather_ns.load(.monotonic)),
-                s(self.prep_mat_ns.load(.monotonic)),       s(self.prep_scales_ns.load(.monotonic)),
-                s(self.prep_gram1_ns.load(.monotonic)),     s(self.qbatch_w1_ns),
-                s(self.up_ns.load(.monotonic)),             s(self.up_bank_ns.load(.monotonic)),
-                s(self.up_decode_ns.load(.monotonic)),      s(self.up_qual_ns.load(.monotonic)),
-                s(self.up_gram2_ns.load(.monotonic)),       s(self.qbatch_w2_ns),
-                s(self.down_ns.load(.monotonic)),           s(self.down_bank_ns.load(.monotonic)),
-                s(self.down_proj_ns.load(.monotonic)),      s(self.down_decode_ns.load(.monotonic)),
-                s(self.down_qual_ns.load(.monotonic)),      s(self.finish_ns),
+                prefix,                                 self.batches,
+                s(self.rows_ns),                        s(self.prepare_ns.load(.monotonic)),
+                s(self.prep_load_ns.load(.monotonic)),  s(self.prep_gather_ns.load(.monotonic)),
+                s(self.prep_mat_ns.load(.monotonic)),   s(self.prep_scales_ns.load(.monotonic)),
+                s(self.prep_gram1_ns.load(.monotonic)), s(self.qbatch_w1_ns),
+                s(self.up_ns.load(.monotonic)),         s(self.up_bank_ns.load(.monotonic)),
+                s(self.up_decode_ns.load(.monotonic)),  s(self.up_qual_ns.load(.monotonic)),
+                s(self.up_gram2_ns.load(.monotonic)),   s(self.qbatch_w2_ns),
+                s(self.down_ns.load(.monotonic)),       s(self.down_bank_ns.load(.monotonic)),
+                s(self.down_proj_ns.load(.monotonic)),  s(self.down_decode_ns.load(.monotonic)),
+                s(self.down_qual_ns.load(.monotonic)),  s(self.finish_ns),
             },
         );
         var buf1: [512]u8 = undefined;
@@ -1914,15 +1914,15 @@ fn portableProvenance(
     pool.run(tasks.len, &hw, HashWork.run);
     for (results) |r| if (r.err) |err| return err;
 
+    _ = flash;
     var sha = std.crypto.hash.sha2.Sha256.init(.{});
     sha.update("m5-pair1-v3");
     sha.update(hess.gramTag());
     sha.update(std.mem.asBytes(&rates.target_tenths));
     sha.update(&.{rates.w1_bonus_n});
-    if (flash or cfg.scrub_floor) {
-        sha.update(cfg.rates);
-        sha.update(&.{@intFromBool(cfg.scrub_floor)});
-    }
+    sha.update(cfg.rateList());
+    sha.update(&.{@intFromBool(cfg.scrub_floor)});
+    sha.update(std.mem.asBytes(&cfg.floor_max_frac));
     recipe.updateHash(&sha);
     sha.update(std.mem.asBytes(&base_shards));
     sha.update(std.mem.asBytes(&dense_bytes));
@@ -2002,10 +2002,9 @@ pub fn packRange(gpa: Alloc, io: Io, source: Io.Dir, cap: Io.Dir, out: Io.Dir, w
     hash.update(std.mem.asBytes(&rates.target_tenths));
     hash.update(&.{rates.w1_bonus_n});
     const cfg = rates.config(flash);
-    if (flash or cfg.scrub_floor) {
-        hash.update(cfg.rates);
-        hash.update(&.{@intFromBool(cfg.scrub_floor)});
-    }
+    hash.update(cfg.rateList());
+    hash.update(&.{@intFromBool(cfg.scrub_floor)});
+    hash.update(std.mem.asBytes(&cfg.floor_max_frac));
     // Bind effective quantization recipe (factor precision, pin_pass, WAVA, scale mode)
     // into resume identity while keeping --layer-range outside it.
     recipe.updateHash(&hash);
@@ -2105,9 +2104,10 @@ pub fn packRange(gpa: Alloc, io: Io, source: Io.Dir, cap: Io.Dir, out: Io.Dir, w
             const seconds = @import("../pipeline/stq_driver.zig").secondsBetween(started, Io.Timestamp.now(io, .awake));
             std.debug.print("[mistral5-stq] layer {d}/{d} {s} {s} in {d:.1}s | bpw={d:.2} (n1={d:.2} n2={d:.2}) | " ++
                 "w1_hmse={d:.4} w2_hmse={d:.4} sqrelu={d:.4} (max_w1={d:.4}@e{d} max_w2={d:.4}@e{d}) | cum_sqrelu={d:.4} cum_bpw={d:.2}\n", .{
-                i + 1, layers.len, layer.prefix, if (fresh != null) "complete" else "reused", seconds,
-                m.mean_bpw, m.n1, m.n2, m.w1_hmse, m.w2_hmse, m.sqrelu,
-                m.max_w1, m.max_w1_id, m.max_w2, m.max_w2_id, m.cum_sqrelu, m.cum_bpw,
+                i + 1,        layers.len, layer.prefix, if (fresh != null) "complete" else "reused", seconds,
+                m.mean_bpw,   m.n1,       m.n2,         m.w1_hmse,                                   m.w2_hmse,
+                m.sqrelu,     m.max_w1,   m.max_w1_id,  m.max_w2,                                    m.max_w2_id,
+                m.cum_sqrelu, m.cum_bpw,
             });
         }
     }
