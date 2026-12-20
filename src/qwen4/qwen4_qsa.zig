@@ -86,11 +86,17 @@ var qsa_engaged_logged: bool = false;
 /// where `qsaPackedGatherServes` does. A cold chunk never reads packed keys; a prompt restored from the prefix cache does.
 pub fn packedGatherTail(budget: u64, ratio: u64) ?[2]usize {
     if (budget == 0 or ratio == 0) return null;
-    const rows: u64 = @max(@as(u64, @intCast(qwen4_qsa_attn.QSA_ATTN_PACKED_MAX_S)) + 1, FUSED256_MIN_Q_LEN);
+    const max_kv: u64 = @intCast(std.math.maxInt(c_int));
+    if (ratio > max_kv) return null;
     const topk: u64 = budget / ratio;
-    var kv: u64 = budget + rows;
-    while (!qsaPackedGatherServes(@intCast(rows), @intCast(kv), @intCast(@min(kv / ratio, topk)), @intCast(ratio))) kv += ratio;
-    return .{ kv - rows, rows };
+    if (topk == 0) return null;
+    const rows: u64 = @max(@as(u64, @intCast(qwen4_qsa_attn.QSA_ATTN_PACKED_MAX_S)) + 1, FUSED256_MIN_Q_LEN);
+    var kv: u64 = std.math.add(u64, budget, rows) catch return null;
+    while (kv <= max_kv and !qsaPackedGatherServes(@intCast(rows), @intCast(kv), @intCast(@min(kv / ratio, topk)), @intCast(ratio))) {
+        kv = std.math.add(u64, kv, ratio) catch return null;
+    }
+    if (kv > max_kv) return null;
+    return .{ @intCast(kv - rows), @intCast(rows) };
 }
 
 /// The served warm's make of the prefill block-gather kernels (packed and dense) a follow-up prefill or restored tail
@@ -100,6 +106,7 @@ pub fn packedGatherTail(budget: u64, ratio: u64) ?[2]usize {
 pub fn warmPackedGather(xfm: *Trunk) !void {
     if (xfm.arch_state.qwen4.kv_offload != null) return;
     const cfg = &xfm.config;
+    if (cfg.indexer_n_heads == 0 or cfg.indexer_head_dim == 0) return;
     const tail = packedGatherTail(cfg.indexer_budget, cfg.indexer_compress_ratio) orelse return;
     var layer: u32 = 0;
     while (layer < cfg.num_hidden_layers and cfg.isLinearLayer(layer)) layer += 1;
@@ -1124,4 +1131,13 @@ test "qsa scatter batched decode matches solo history across a pool boundary" {
         }
         offset += @intCast(width);
     }
+}
+
+test "qwen4 packedGatherTail rejects unrepresentable geometry and empty selections" {
+    const huge = @as(u64, std.math.maxInt(c_int)) + 1;
+    try std.testing.expect(packedGatherTail(huge, huge) == null);
+    try std.testing.expect(packedGatherTail(std.math.maxInt(u64), 4) == null);
+    try std.testing.expect(packedGatherTail(1, 4) == null);
+    try std.testing.expect(packedGatherTail(3, 4) == null);
+    try std.testing.expect(packedGatherTail(2048, 4) != null);
 }

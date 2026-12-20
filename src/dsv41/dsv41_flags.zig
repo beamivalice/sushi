@@ -148,9 +148,11 @@ pub fn probeLoop(io: std.Io, config: *model.ModelConfig, model_dir: []const u8, 
     const dir = dir_opt orelse return;
     defer gpa.free(dir);
     const mt = dsv41_loop.readMetaFromDir(gpa, io, dir) catch return;
+    const n_layers: usize = if (config.dsv41) |c| c.layers else config.num_hidden_layers;
+    if (dsv41_loop.refusal(config.loop.spec, mt, n_layers) != null) return;
     const eff_depth: u32 = mt.effectiveDepth(config.loop.spec);
     const planned = eff_depth >= 2 or mt.control;
-    const extra_layers: u32 = @intCast(dsv41_loop.extraLayers(mt, eff_depth));
+    const extra_layers: u32 = std.math.cast(u32, dsv41_loop.extraLayers(mt, eff_depth)) orelse return;
     var folded_rate_n: u32 = 0;
     var folded_dspark_rate_n: u32 = 0;
     var folded_dspark_has_extras = false;

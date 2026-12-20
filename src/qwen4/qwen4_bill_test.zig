@@ -4090,6 +4090,26 @@ test "qwen4_bill: --kv-offload on lets D97 size the slab pool, accept or refuse 
     try t.expect(bill_off.max_context < ctx_800k);
 }
 
+test "qwen4_bill: pageGeometryFor rejects counts outside the u16 boundary" {
+    if (!archBuilt("qwen4")) return error.SkipZigTest;
+    const qb = @import("qwen4_bill.zig");
+    const empty: @import("../kv_offload/types.zig").PageGeometry = .{};
+    var cfg = fixtures.qwen4DeployedTestConfig();
+    cfg.indexer_budget = 65536;
+    cfg.indexer_compress_ratio = 65536;
+    try std.testing.expectEqual(65536, qb.slabLayoutOf(&cfg, 8).?.page_tokens);
+    try std.testing.expectEqualDeep(empty, qb.pageGeometryFor(&cfg, 8));
+
+    cfg.indexer_compress_ratio = 65535;
+    cfg.full_attention_interval = 1;
+    cfg.num_hidden_layers = 65535;
+    const valid = qb.pageGeometryFor(&cfg, 8);
+    try std.testing.expectEqual(65535, valid.page_tokens);
+    try std.testing.expectEqual(65535, valid.offloaded_layers);
+    cfg.num_hidden_layers = 65536;
+    try std.testing.expectEqualDeep(empty, qb.pageGeometryFor(&cfg, 8));
+}
+
 test "qwen4_bill: --kv-offload retains live and checkpoint KV for loop passes" {
     if (!archBuilt("qwen4")) return error.SkipZigTest;
     const qb = @import("qwen4_bill.zig");

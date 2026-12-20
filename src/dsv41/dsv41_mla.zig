@@ -693,9 +693,12 @@ fn indexer(sc: *Scope, ctx: AttnCtx, st: *State, li: usize, x: A, qr: A, p0: usi
             // A decode block's later layers score only the picked blocks' keys, so they get the ids; the picks are the
             // masked whole scan's while the blocks hold more reachable keys than a query keeps. Wide prefill also emits
             // ids when `nb` exceeds 1.5x the candidate window so later layers score only candidate blocks via wide gather.
-            const emit_ids = (packed_scan or (wide_nax and nb > (3 * c.cand_blocks * bs) / 2)) and ctx.trace == null and (c.cand_blocks -| 1) * bs >= c.index_topk;
+            const cand_span: u64 = @as(u64, c.cand_blocks) * @as(u64, bs);
+            const emit_ids = (packed_scan or (wide_nax and @as(u64, nb) > (3 * cand_span) / 2)) and
+                ctx.trace == null and
+                @as(u64, c.cand_blocks -| 1) * @as(u64, bs) >= @as(u64, c.index_topk);
             const picks = if (emit_ids)
-                (if (ctx.fused and mlx.streamIsGpu(sc.s) and (p0 + 1) / r >= c.cand_blocks * bs)
+                (if (ctx.fused and mlx.streamIsGpu(sc.s) and @as(u64, (p0 + 1) / r) >= cand_span)
                     try candidateBlockIdsKnownReach(sc, ctx.fused, scores, lens, bs, c.cand_blocks)
                 else
                     try candidateBlockIds(sc, ctx.fused, ctx.trace, li, scores, lens, bs, c.cand_blocks))

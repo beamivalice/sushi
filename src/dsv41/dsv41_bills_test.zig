@@ -3496,3 +3496,26 @@ test "dual-budget Fix 1B: DSv4.1 STQ 2.7bpw sweep from min_tenths to 64.0 GiB is
         try t.expect(prev_pref_chunk >= 2048);
     }
 }
+
+test "dsv41 pageGeometryFor declines oversized index summaries" {
+    const c = dsv41_config.Config{
+        .layers = 4,
+        .kv_sources = 0b1111,
+        .index_sources = 0b1111,
+        .head_dim = 512,
+        .index_topk = 64,
+        .index_head_dim = 1 << 31,
+    };
+    try std.testing.expectEqual(@import("../kv_offload/types.zig").PageGeometry{}, dsv41_bill.pageGeometryFor(&c));
+}
+
+test "dsv41 ledgerTerms saturates aggregate and individual window rings" {
+    var cfg = model_mod.ModelConfig{ .model_type = "deepseek_v41", .dsv41 = .{ .layers = 8 } };
+    for ([_]u32{ 1 << 30, std.math.maxInt(u32) }) |dim| {
+        cfg.dsv41.?.head_dim = dim;
+        cfg.dsv41.?.window = dim;
+        const terms = dsv41_bill.ledgerTerms(&cfg, 16, 4096).?;
+        try std.testing.expectEqual(std.math.maxInt(u64), terms.fixed);
+        try std.testing.expectEqual(std.math.maxInt(u64), terms.points);
+    }
+}

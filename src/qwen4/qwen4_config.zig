@@ -115,6 +115,10 @@ pub fn parseFamily(config: *ModelConfig, root: std.json.ObjectMap, cfg_obj: std.
     // trunk: attention, the QSA indexer and the MTP head all read it, so
     // a scaled rotation cannot desync the block selector from attention.
     try parseYarnRopeParameters(config, cfg_obj);
+    // Minimal configs omit both head counts. Only an explicit zero is invalid here.
+    inline for (.{ "linear_num_key_heads", "linear_num_value_heads", "linear_key_head_dim", "linear_value_head_dim" }) |key| {
+        if (@field(config, key) == 0 and cfgField(cfg_obj, key) != null) return error.InvalidQwen4Geometry;
+    }
     // Read strictly; range-checked in `validateQwen4Config` once every field is in.
     if (try qwen4ConfigU32(cfg_obj, "hc_count")) |v| config.hc_count = v;
     if (try qwen4ConfigU32(cfg_obj, "hc_lowrank")) |v| config.hc_lowrank = v;
@@ -125,7 +129,7 @@ pub fn parseFamily(config: *ModelConfig, root: std.json.ObjectMap, cfg_obj: std.
             config.ple_layer_idx = -1;
         } else if (v.array.items.len == 1 and v.array.items[0] == .integer) {
             const id = v.array.items[0].integer;
-            if (id < 1 or id > @as(i64, config.num_hidden_layers)) return error.InvalidQwen4PleLayer;
+            if (id < 1 or id > @as(i64, config.num_hidden_layers) or id - 1 > std.math.maxInt(i32)) return error.InvalidQwen4PleLayer;
             config.ple_layer_idx = @intCast(id - 1);
         } else {
             return error.InvalidQwen4PleLayer;
@@ -147,14 +151,19 @@ pub fn parseFamily(config: *ModelConfig, root: std.json.ObjectMap, cfg_obj: std.
     if (try qwen4ConfigU32(cfg_obj, "indexer_budget")) |v| config.indexer_budget = v;
     if (try qwen4ConfigU32(cfg_obj, "indexer_compress_ratio")) |v| config.indexer_compress_ratio = v;
     if (cfg_obj.get("eos_token_id")) |v| {
-        switch (v) {
-            .integer => config.ngram_eos = try cfgInt(u32, v),
-            .array => |arr| if (arr.items.len > 0 and arr.items[0] == .integer) {
-                config.ngram_eos = try cfgInt(u32, arr.items[0]);
-            },
-            else => {},
+        const had_root_eos = config.num_eos_tokens > 0;
+        const tokens: []const std.json.Value = switch (v) {
+            .array => |arr| arr.items,
+            else => &.{v},
+        };
+        var parsed_first = false;
+        for (tokens) |item| {
+            if (item != .integer) continue;
+            const tok = try cfgInt(u32, item);
+            if (!parsed_first) config.ngram_eos = tok;
+            parsed_first = true;
+            if (!had_root_eos) config.addEosToken(tok);
         }
-        if (config.num_eos_tokens == 0) config.addEosToken(config.ngram_eos);
     }
     if (cfgField(root, "trunk_quant")) |block| {
         const spec = sushi_exl3.parseQuantBlock(block) catch return error.InvalidQwen4ConfigField;
@@ -197,19 +206,25 @@ pub fn samplingDefaults(config: *ModelConfig) void {
 /// Range-check every qwen4_exp bound the forward indexes a fixed array with or divides by.
 /// Names travel to the client as "Model load failed: <name>".
 pub fn validateQwen4Config(config: *const ModelConfig) !void {
-    if (config.hidden_size == 0 or config.head_dim == 0 or config.full_attention_interval == 0 or
+    if (config.num_hidden_layers == 0 or config.num_hidden_layers > std.math.maxInt(u16) or
+        config.hidden_size == 0 or config.head_dim == 0 or config.full_attention_interval == 0 or
         config.num_attention_heads == 0 or config.num_key_value_heads == 0 or
         config.num_attention_heads % config.num_key_value_heads != 0 or
         config.num_experts_per_tok == 0 or config.num_experts_per_tok > config.num_experts)
     {
         return error.InvalidQwen4Geometry;
     }
+    const hk = config.linear_num_key_heads;
+    const hv = config.linear_num_value_heads;
+    if ((hk == 0) != (hv == 0)) return error.InvalidQwen4Geometry;
+    if (hk > 0 and (hv % hk != 0 or config.linear_key_head_dim == 0 or config.linear_value_head_dim == 0))
+        return error.InvalidQwen4Geometry;
     const has_ple = config.ple_layer_idx >= 0;
     if (!has_ple and !std.mem.eql(u8, config.model_type, "qwen4_moe")) {
         return error.InvalidQwen4PleLayer;
     }
     if (has_ple) {
-        if (config.ple_layer_idx >= @as(i32, @intCast(config.num_hidden_layers))) {
+        if (@as(i64, config.ple_layer_idx) >= @as(i64, config.num_hidden_layers)) {
             return error.InvalidQwen4PleLayer;
         }
         // `NgramHash.multipliers` is [MAX_NGRAM_SIZE]i64; `ple_prev` is written ngram_size-1 deep.
@@ -221,12 +236,16 @@ pub fn validateQwen4Config(config: *const ModelConfig) !void {
         if (config.heads_per_ngram > qwen4_exp.MAX_HEADS / (config.ngram_size - 1)) {
             return error.InvalidQwen4NgramHeads;
         }
-        if (config.ngram_vocab_divisor == 0 or config.ngram_vocab_base < 2) {
+        if (config.ngram_vocab_divisor == 0 or config.ngram_vocab_base < 2 or config.ngram_vocab_base > qwen4_exp.MAX_NGRAM_VOCAB_BASE) {
             return error.InvalidQwen4NgramVocab;
         }
     }
     // The forward divides kv by the ratio and selects `budget / ratio` blocks.
     if (config.indexer_n_heads > 0) {
+        const limit = std.math.maxInt(c_int);
+        if (config.indexer_n_heads > limit or config.indexer_head_dim > limit or
+            config.indexer_compress_ratio > limit or config.indexer_budget > limit)
+            return error.InvalidQwen4Indexer;
         if (config.indexer_head_dim == 0) return error.InvalidQwen4Indexer;
         if (config.indexer_compress_ratio == 0) return error.InvalidQwen4Indexer;
         if (config.indexer_budget < config.indexer_compress_ratio) return error.InvalidQwen4Indexer;
@@ -382,29 +401,36 @@ pub fn parseYarnRopeParameters(config: *ModelConfig, cfg_obj: std.json.ObjectMap
     // reproduce: the ramp bounds (and so every mid-band frequency) come from
     // it. Refuse the load rather than serve a silently-wrong rotation.
     if (config.yarn_orig_max_pos == 0) return error.YarnRopeNeedsOriginalMaxPos;
-    if (cfgField(rp, "factor")) |v| config.yarn_factor = try cfgF32(v);
-    if (cfgField(rp, "beta_fast")) |v| config.yarn_beta_fast = try cfgF32(v);
-    if (cfgField(rp, "beta_slow")) |v| config.yarn_beta_slow = try cfgF32(v);
+    if (cfgField(rp, "factor")) |v| config.yarn_factor = try yarnFloat(v);
+    if (cfgField(rp, "beta_fast")) |v| config.yarn_beta_fast = try yarnFloat(v);
+    if (cfgField(rp, "beta_slow")) |v| config.yarn_beta_slow = try yarnFloat(v);
     if (rp.get("truncate")) |v| {
         if (v == .bool) config.yarn_truncate = v.bool;
     }
-    if (!std.math.isFinite(config.yarn_factor) or config.yarn_factor <= 0.0) return error.InvalidRopeScalingFactor;
     // HF: `factor = max_position_embeddings / original_max_position_embeddings`
     // when the block leaves it out (the config then only states the window).
     if (cfgField(rp, "factor") == null and config.max_position_embeddings > config.yarn_orig_max_pos) {
         config.yarn_factor = @as(f32, @floatFromInt(config.max_position_embeddings)) /
             @as(f32, @floatFromInt(config.yarn_orig_max_pos));
     }
-    // HF `attention_factor` replaces; vLLM `attn_factor` multiplies the
-    // computed 0.1·ln(factor)+1. Both present → HF wins.
-    if (cfgField(rp, "attention_factor")) |v| {
-        config.yarn_attention_factor = try cfgF32(v);
-    } else if (cfgField(rp, "attn_factor")) |v| {
-        config.yarn_attention_factor = yarnMscale(config.yarn_factor) * try cfgF32(v);
-    } else {
-        config.yarn_attention_factor = yarnMscale(config.yarn_factor);
+    for ([_]f32{ config.yarn_factor, config.yarn_beta_fast, config.yarn_beta_slow }) |value| {
+        if (!std.math.isFinite(value) or value <= 0) return error.InvalidRopeScalingFactor;
     }
+    if (!std.math.isFinite(1.0 / config.yarn_factor)) return error.InvalidRopeScalingFactor;
+    // HF replaces the computed scale; vLLM multiplies it. HF wins when both are present.
+    const multiplier = if (cfgField(rp, "attn_factor")) |v| try yarnFloat(v) else 1.0;
+    if (multiplier <= 0) return error.InvalidRopeScalingFactor;
+    config.yarn_attention_factor = if (cfgField(rp, "attention_factor")) |v|
+        try yarnFloat(v)
+    else
+        yarnMscale(config.yarn_factor) * multiplier;
+    if (!std.math.isFinite(config.yarn_attention_factor) or config.yarn_attention_factor <= 0)
+        return error.InvalidRopeScalingFactor;
     config.rope_yarn = true;
+}
+
+fn yarnFloat(v: std.json.Value) !f32 {
+    return cfgF32(v) catch error.InvalidRopeScalingFactor;
 }
 
 /// HF's default YaRN mscale (`attention_factor`) for a scaling `factor`.
@@ -1308,5 +1334,87 @@ test "qwen4 text-only config types resolve to qwen4 for stub facts, Cooler and l
         try testing.expect(flags.archDeclaresLoop(t));
         const cfg: ModelConfig = .{ .model_type = t };
         try testing.expect(arch_config.isOf(&cfg, "qwen4"));
+    }
+}
+
+test "qwen4 bounds: text EOS lists preserve every stop and the first integer seeds the hash" {
+    defer setConfigOverrides(null);
+    inline for (.{ "null", "[]", "[null]" }) |value| {
+        setConfigOverrides("{\"text_config\":{\"eos_token_id\":" ++ value ++ "}}");
+        const cfg = try parseConfigFromJson(testing.allocator, QWEN4_SHIPPED);
+        try testing.expectEqual(0, cfg.num_eos_tokens);
+    }
+    setConfigOverrides(
+        \\{"text_config":{"eos_token_id":[248044,248045]}}
+    );
+    const cfg = try parseConfigFromJson(testing.allocator, QWEN4_SHIPPED);
+    try testing.expectEqualSlices(u32, &.{ 248044, 248045 }, cfg.eosTokenSlice());
+    try testing.expectEqual(248044, cfg.ngram_eos);
+    setConfigOverrides(
+        \\{"eos_token_id":7,"text_config":{"eos_token_id":[null,248044,248045]}}
+    );
+    const root = try parseConfigFromJson(testing.allocator, QWEN4_SHIPPED);
+    try testing.expectEqualSlices(u32, &.{7}, root.eosTokenSlice());
+    try testing.expectEqual(248044, root.ngram_eos);
+}
+
+test "qwen4 bounds: PLE layer and layer count fit their storage" {
+    defer setConfigOverrides(null);
+    var cfg = try parseConfigFromJson(testing.allocator, QWEN4_SHIPPED);
+    cfg.num_hidden_layers = 0;
+    try expectError(error.InvalidQwen4Geometry, validateQwen4Config(&cfg));
+    setConfigOverrides(
+        \\{"text_config":{"num_hidden_layers":2147483648}}
+    );
+    try expectError(error.InvalidQwen4Geometry, parseConfigFromJson(testing.allocator, QWEN4_SHIPPED));
+    setConfigOverrides(
+        \\{"text_config":{"num_hidden_layers":2147483649,"ple_layer_ids":[2147483649]}}
+    );
+    try expectError(error.InvalidQwen4PleLayer, parseConfigFromJson(testing.allocator, QWEN4_SHIPPED));
+}
+
+test "qwen4 bounds: indexer shapes and ngram prime search are bounded" {
+    try expectError(error.InvalidQwen4NgramVocab, parseConfigFromJson(testing.allocator, qwen4CaseJson(
+        \\"ple_layer_ids":[2],"ngram_vocab_size_base":9223372036854775807
+    )));
+    const cfg = try parseConfigFromJson(testing.allocator, qwen4CaseJson(QWEN4_GOOD_FIELDS));
+    inline for (.{ "indexer_n_heads", "indexer_head_dim", "indexer_budget", "indexer_compress_ratio" }) |key| {
+        var bad = cfg;
+        @field(bad, key) = 2147483648;
+        try expectError(error.InvalidQwen4Indexer, validateQwen4Config(&bad));
+    }
+}
+
+test "qwen4 bounds: omitted linear heads are allowed but explicit geometry must be usable" {
+    defer setConfigOverrides(null);
+    inline for (.{ "linear_num_key_heads", "linear_num_value_heads", "linear_key_head_dim", "linear_value_head_dim" }) |key| {
+        setConfigOverrides("{\"text_config\":{\"" ++ key ++ "\":0}}");
+        try expectError(error.InvalidQwen4Geometry, parseConfigFromJson(testing.allocator, fixtures.config));
+    }
+    setConfigOverrides(
+        \\{"text_config":{"linear_num_key_heads":0,"linear_num_value_heads":0}}
+    );
+    try expectError(error.InvalidQwen4Geometry, parseConfigFromJson(testing.allocator, QWEN4_SHIPPED));
+    setConfigOverrides(null);
+    var cfg = try parseConfigFromJson(testing.allocator, QWEN4_SHIPPED);
+    cfg.linear_num_key_heads = 16;
+    try expectError(error.InvalidQwen4Geometry, validateQwen4Config(&cfg));
+    cfg.linear_num_value_heads = 17;
+    try expectError(error.InvalidQwen4Geometry, validateQwen4Config(&cfg));
+}
+
+test "qwen4 bounds: YaRN requires positive finite scales, reciprocal and ramp parameters" {
+    defer setConfigOverrides(null);
+    inline for (.{
+        "\"beta_fast\":0",
+        "\"beta_slow\":-1",
+        "\"attention_factor\":-1",
+        "\"attn_factor\":1e39",
+        "\"factor\":1e-40",
+        "\"attn_factor\":3.3e38",
+        "\"attention_factor\":1,\"attn_factor\":0",
+    }) |field| {
+        setConfigOverrides("{\"text_config\":{\"rope_parameters\":{" ++ field ++ "}}}");
+        try expectError(error.InvalidRopeScalingFactor, parseConfigFromJson(testing.allocator, QWEN4_YARN));
     }
 }

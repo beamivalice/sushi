@@ -404,7 +404,7 @@ pub fn planRecord(xfm: Model, loaded_tower: ?*@import("../arch/media.zig").Tower
 
     const cooler_pipelines = @import("../arch/cooler_pipelines.zig");
     const env_offload: cooler_pipelines.EnvelopeKvOffload = if (xfm.arch_state.qwen4.kv_offload) |rt|
-        cooler_pipelines.EnvelopeKvOffload.on(rt.geometry.page_bytes, @intFromEnum(kv_offload.policy), rt.n_slabs)
+        cooler_pipelines.EnvelopeKvOffload.on(rt.geometry.page_bytes, @backingInt(kv_offload.policy), rt.n_slabs)
     else
         .off;
     const env_key: ?[32]u8 = if (cooler_pipelines.activeManifestKey()) |mk|
@@ -611,7 +611,7 @@ pub fn reconfigLoopParams(
 ) bool {
     const loop_spec = @import("../loop_spec.zig");
     const qwen4_loop = @import("qwen4_loop.zig");
-    if (exit_cos_opt) |ec| if (ec < loop_spec.default_exit_cos) return false;
+    if (exit_cos_opt) |ec| if (!std.math.isFinite(ec) or ec < loop_spec.default_exit_cos) return false;
     const qs = &xfm.arch_state.qwen4;
     const lp = qs.loop orelse return false;
     const spec: loop_spec.LoopSpec = .{
@@ -648,10 +648,13 @@ pub fn reconfigLoopParams(
             return false;
         };
     }
+    const folded_opt: ?u64 = if (lp.folded_active) lp.folded_digest else null;
+    lp.digest = lp.meta.runtimeDigestWithFolded(spec, folded_opt);
     xfm.config.loop.active = lp.depth > 1;
     xfm.config.loop.depth = lp.depth;
     xfm.config.loop.cd_omega = lp.cd_omega;
     xfm.config.loop.cd_ref = lp.cd_ref;
+    xfm.config.loop.digest = lp.digest;
     config.loop = xfm.config.loop;
     return true;
 }
@@ -1141,30 +1144,7 @@ test "issue #1071: qwen4 settleExpertStream joins async warm/resident loads befo
     };
     defer xfm.deinitTrunk();
 
-    var lp: qwen4_loop_rt.LoopRuntime = .{
-        .gpa = a,
-        .meta = .{
-            .sha256 = @splat(0),
-            .num_passes = 3,
-            .core_start = 1,
-            .core_end = 2,
-            .hc_count = 4,
-            .hidden_size = 128,
-            .mixer_source = .core_exit,
-            .s_hat_mode = .rms_match,
-            .coda_lora_layers = 0,
-            .dtype = .bfloat16,
-            .tensor_count = 0,
-        },
-        .depth = 2,
-        .cd_omega = 0.0,
-        .cd_ref = .prev,
-        .cd_rms_mode = .global,
-        .s_hat_mode = .rms_match,
-        .w_dtype = .bfloat16,
-        .digest = 1,
-        .resident_bytes = 0,
-    };
+    var lp = testLoopRuntime();
     xfm.arch_state.qwen4.loop = &lp;
     defer xfm.arch_state.qwen4.loop = null;
 
@@ -1242,4 +1222,71 @@ test "issue #1071: qwen4 settleExpertStream joins async warm/resident loads befo
         try t.expectEqual(@as(usize, 4), resident.visitCount());
         for ([_]u16{ 0, 1, 1, 2 }, 0..) |want, v| try t.expectEqual(@as(?u16, want), resident.visitLayer(v));
     }
+}
+
+fn testLoopRuntime() @import("qwen4_loop_rt.zig").LoopRuntime {
+    return .{
+        .gpa = std.testing.allocator,
+        .meta = .{
+            .sha256 = @splat(0),
+            .num_passes = 3,
+            .core_start = 1,
+            .core_end = 2,
+            .hc_count = 4,
+            .hidden_size = 128,
+            .mixer_source = .core_exit,
+            .s_hat_mode = .rms_match,
+            .coda_lora_layers = 0,
+            .dtype = .bfloat16,
+            .tensor_count = 0,
+        },
+        .depth = 2,
+        .cd_omega = 0.0,
+        .cd_ref = .prev,
+        .cd_rms_mode = .global,
+        .s_hat_mode = .rms_match,
+        .w_dtype = .bfloat16,
+        .digest = 1,
+        .resident_bytes = 0,
+    };
+}
+
+test "qwen4 reconfigLoopParams refreshes live and folded digests and refuses non-finite exit cosine" {
+    const t = std.testing;
+    const a = t.allocator;
+    var cfg: Config = .{ .model_type = "qwen4_moe", .num_hidden_layers = 3, .hidden_size = 128 };
+    const stream = if (mlx.enable_mlx) mlx.mlx_default_cpu_stream_new() else mlx.mlx_stream_new();
+    var xfm = Trunk.initHost(a, cfg, stream) catch |err| {
+        _ = mlx.mlx_stream_free(stream);
+        return err;
+    };
+    defer xfm.deinitTrunk();
+    var lp = testLoopRuntime();
+    var plans: @import("qwen4_plan.zig").Plans = .{ .gpa = a, .reach = 1 };
+    const qs = &xfm.arch_state.qwen4;
+    qs.loop = &lp;
+    defer qs.loop = null;
+    defer qs.plans = null;
+
+    for ([_]?u64{ null, 42 }) |folded| {
+        qs.plans = if (folded != null) &plans else null;
+        lp.folded_active = folded != null;
+        lp.folded_digest = folded orelse 0;
+        lp.cd_omega = 0.25;
+        var spec: @import("../loop_spec.zig").LoopSpec = .{ .enabled = true, .depth = 2, .cd_omega = lp.cd_omega, .cd_omega_given = true };
+        const prior = lp.meta.runtimeDigestWithFolded(spec, folded);
+        lp.digest = prior;
+        xfm.config.loop.digest = prior;
+        cfg.loop.digest = prior;
+
+        spec.cd_omega = 0.5;
+        try t.expect(reconfigLoopParams(a, &xfm, &cfg, 2, spec.cd_omega, null, null));
+        const expected = lp.meta.runtimeDigestWithFolded(spec, folded);
+        try t.expect(lp.digest != prior);
+        try t.expectEqual(expected, lp.digest);
+        try t.expectEqual(expected, xfm.config.loop.digest);
+        try t.expectEqual(expected, cfg.loop.digest);
+        try t.expectEqual(spec.cd_omega, lp.cd_omega);
+    }
+    try t.expect(!reconfigLoopParams(a, &xfm, &cfg, 2, 0.25, null, std.math.nan(f64)));
 }

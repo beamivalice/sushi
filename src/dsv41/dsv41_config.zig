@@ -10,6 +10,10 @@ const expectError = @import("../test_expect.zig").expectError;
 
 pub const max_layers = 64;
 pub const max_head_dim: u32 = 65_536;
+pub const max_window: u32 = 1 << 24;
+pub const max_index_head_dim: u32 = 65_536;
+pub const max_index_topk: u32 = 1 << 20;
+pub const max_cand_span: u32 = 1 << 24;
 pub const max_rope_dim: u32 = 512; // One frequency per pair in the model's 256-entry buffer.
 pub const max_non_bos_per_layer = 16;
 
@@ -444,11 +448,11 @@ pub const Config = struct {
         var pending: u64 = 0;
         for (0..self.layers) |l| {
             // An open pooling group: up to ratio - 1 rows of kv and of gate, f32.
-            if (self.isKvSource(l) and self.ratios[l] > 1) pending += (@as(u64, self.ratios[l]) - 1) * self.head_dim * 4 * 2;
+            if (self.isKvSource(l) and self.ratios[l] > 1) pending +|= (@as(u64, self.ratios[l]) - 1) *| self.head_dim *| 4 *| 2;
         }
-        const base = @as(u64, self.layers) * self.window * self.head_dim * act_bytes + pending;
+        const base = @as(u64, self.layers) *| self.window *| self.head_dim *| act_bytes +| pending;
         if (!dspark) return base;
-        return base + (@as(u64, self.n_mtp) * self.window + @as(u64, self.layers) * ring_slack) * self.head_dim * act_bytes;
+        return base +| (@as(u64, self.n_mtp) *| self.window +| @as(u64, self.layers) *| ring_slack) *| self.head_dim *| act_bytes;
     }
 
     /// The most one forward of `rows` ending at position `seq` may allocate beyond what is live when it starts: its
@@ -750,7 +754,11 @@ fn parseDspark(text: std.json.ObjectMap, c: Config) !Dspark {
     if (targets.len == 0 or targets.len > max_targets) return refuse("{d} DSpark target layers", .{targets.len});
     for (targets, 0..) |v, i| {
         if (v != .integer or v.integer < 0 or v.integer >= c.layers) return refuse("dspark_target_layer_ids[{d}] is not a backbone layer", .{i});
-        d.targets[i] = @intCast(v.integer);
+        const lid: u32 = @intCast(v.integer);
+        for (d.targets[0..i]) |prev| {
+            if (prev == lid) return refuse("duplicate dspark_target_layer_ids entry {d}", .{lid});
+        }
+        d.targets[i] = lid;
     }
     d.n_targets = @intCast(targets.len);
     if (c.n_mtp == 0 or c.n_mtp > max_targets or d.block > max_block or d.rank == 0 or d.experts == 0 or d.experts > 1024 or d.top_k == 0 or d.top_k > d.experts or d.noise_id >= c.vocab)
@@ -871,14 +879,17 @@ pub fn parse(text: std.json.ObjectMap, root: std.json.ObjectMap) !Config {
     if ((try uint(u32, text, "num_key_value_heads")) != 1) return refuse("num_key_value_heads is not 1", .{});
     if (field(text, "attention_bias")) |v| if (v == .bool and v.bool) return refuse("attention_bias is on", .{});
 
+    const yarn_f32: f32 = @floatCast(c.yarn_factor);
+    const rope_theta_f32: f32 = @floatCast(c.rope_theta);
+    const comp_theta_f32: f32 = @floatCast(c.compress_rope_theta);
     if (c.vocab == 0 or c.layers == 0 or c.layers > max_layers or c.dim == 0 or c.heads == 0 or c.head_dim == 0 or
         c.head_dim > max_head_dim or c.q_lora == 0 or c.o_lora == 0 or c.moe_inter == 0 or c.max_pos == 0 or
-        c.rope_dim == 0 or c.rope_dim > max_rope_dim or c.rope_dim > c.head_dim or c.rope_dim % 2 != 0 or c.window == 0 or
+        c.rope_dim == 0 or c.rope_dim > max_rope_dim or c.rope_dim > c.head_dim or c.rope_dim % 2 != 0 or c.window == 0 or c.window > max_window or
         c.experts == 0 or c.top_k == 0 or c.top_k > c.experts or c.o_groups == 0 or c.heads % c.o_groups != 0 or
         !std.math.isFinite(c.eps) or !(c.eps > 0) or !std.math.isFinite(c.swiglu_limit) or !(c.swiglu_limit < max_swiglu_limit) or !(c.swiglu_limit >= min_swiglu_limit) or !std.math.isFinite(c.route_scale) or
-        !std.math.isFinite(c.rope_theta) or !(c.rope_theta > 0) or
-        !std.math.isFinite(c.compress_rope_theta) or !(c.compress_rope_theta > 0) or
-        !std.math.isFinite(c.yarn_factor) or !(c.yarn_factor > 0) or
+        !std.math.isFinite(rope_theta_f32) or !(rope_theta_f32 > 0) or
+        !std.math.isFinite(comp_theta_f32) or !(comp_theta_f32 > 0) or
+        !std.math.isFinite(yarn_f32) or !(yarn_f32 > 0) or !std.math.isFinite(1.0 / yarn_f32) or
         !std.math.isFinite(c.beta_fast) or !std.math.isFinite(c.beta_slow) or
         c.dim % 32 != 0 or c.head_dim % 32 != 0 or c.q_lora % 32 != 0)
         return refuse("geometry (layers {d}, dim {d}, heads {d}, head_dim {d}, rope {d}, experts {d}, top-k {d})", .{ c.layers, c.dim, c.heads, c.head_dim, c.rope_dim, c.experts, c.top_k });
@@ -894,6 +905,8 @@ pub fn parse(text: std.json.ObjectMap, root: std.json.ObjectMap) !Config {
     c.index_heads = try uint(u32, text, "index_n_heads");
     c.index_head_dim = try uint(u32, text, "index_head_dim");
     c.index_topk = try uint(u32, text, "index_topk");
+    if (c.index_head_dim > max_index_head_dim or c.index_topk > max_index_topk)
+        return refuse("index geometry (head_dim {d}, top-k {d})", .{ c.index_head_dim, c.index_topk });
     if (field(text, "candidate_source_layer_id")) |v| {
         if (v != .integer) return refuse("candidate_source_layer_id is not an integer", .{});
         c.cand_source = std.math.cast(i32, v.integer) orelse return refuse("candidate_source_layer_id is out of range", .{});
@@ -910,21 +923,29 @@ pub fn parse(text: std.json.ObjectMap, root: std.json.ObjectMap) !Config {
         if ((kv or ix) and !compressed) return refuse("layer {d} is a source but has no compression ratio", .{l});
         if (c.isOwner(l) and c.index_head_dim % 32 != 0) return refuse("index_head_dim {d} is not a multiple of 32", .{c.index_head_dim});
         if (!compressed) continue;
-        if (c.kv_sources & ((@as(u64, 2) << @intCast(l)) -% 1) == 0) return refuse("layer {d} compresses with no KV source below it", .{l});
-        if (c.index_sources & ((@as(u64, 2) << @intCast(l)) -% 1) == 0) return refuse("layer {d} compresses with no index source below it", .{l});
+        const through_layer = (@as(u64, 2) << @intCast(l)) -% 1;
+        if (c.kv_sources & through_layer == 0) return refuse("layer {d} compresses with no KV source below it", .{l});
+        if (c.index_sources & through_layer == 0) return refuse("layer {d} compresses with no index source below it", .{l});
+        const kv_src = c.latest(l, Config.isKvSource);
+        if (c.ratios[l] != c.ratios[kv_src]) return refuse("layer {d} ratio {d} disagrees with KV source {d} ratio {d}", .{ l, c.ratios[l], kv_src, c.ratios[kv_src] });
+        const ix_src = c.latest(l, Config.isIndexSource);
+        if (c.ratios[l] != c.ratios[ix_src]) return refuse("layer {d} ratio {d} disagrees with index source {d} ratio {d}", .{ l, c.ratios[l], ix_src, c.ratios[ix_src] });
         if (ix) {
-            var owner = false;
-            for (0..l + 1) |j| owner = owner or c.isOwner(j);
-            if (!owner) return refuse("index source {d} has no index-key owner below it", .{l});
+            if (c.kv_sources & c.index_sources & through_layer == 0) return refuse("index source {d} has no index-key owner below it", .{l});
+            const owner = c.latest(l, Config.isOwner);
+            if (c.ratios[l] != c.ratios[owner]) return refuse("index source {d} ratio {d} disagrees with index-key owner {d} ratio {d}", .{ l, c.ratios[l], owner, c.ratios[owner] });
         }
     }
     if (c.cand_source >= 0) {
         const cs: usize = @intCast(c.cand_source);
         if (cs >= c.layers or !c.isIndexSource(cs)) return refuse("candidate source {d} is not an index source", .{c.cand_source});
         if (c.cand_blocks == 0 or c.cand_block_size == 0) return refuse("candidate source without blocks", .{});
+        const cand_span = std.math.mul(u32, c.cand_blocks, c.cand_block_size) catch return refuse("candidate span overflows u32", .{});
+        if (cand_span > max_cand_span) return refuse("candidate span {d} exceeds {d}", .{ cand_span, max_cand_span });
     }
-    if (c.index_heads == 0 or c.index_head_dim == 0 or c.index_topk == 0) {
-        if (c.index_sources != 0) return refuse("an index source without index geometry", .{});
+    if (c.index_sources != 0) {
+        if (c.index_heads == 0 or c.index_head_dim == 0 or c.index_topk == 0) return refuse("an index source without index geometry", .{});
+        if (c.rope_dim > c.index_head_dim) return refuse("qk_rope_head_dim ({d}) exceeds index_head_dim ({d})", .{ c.rope_dim, c.index_head_dim });
     }
 
     c.hc_mult = try uint(u32, text, "hc_mult");
@@ -1399,6 +1420,7 @@ test "dsv41 config: shapes the forward does not implement are refused by name" {
 
 test "dsv41 config: DSpark geometry the forward cannot run is refused by name" {
     const cases = [_]struct { from: []const u8, to: []const u8 }{
+        .{ .from = "[37, 38, 39]", .to = "[37, 37, 39]" },
         .{ .from = "\"dspark_target_layer_ids\": [37, 38, 39]", .to = "\"dspark_target_layer_ids\": [37, 38, 40]" },
         .{ .from = "\"dspark_target_layer_ids\": [37, 38, 39]", .to = "\"dspark_target_layer_ids\": []" },
         .{ .from = "\"dspark_num_experts_per_tok\": 3", .to = "\"dspark_num_experts_per_tok\": 129" },
@@ -1422,6 +1444,17 @@ test "dsv41 bills: DSpark's stage windows and the backbone's verify slack are bi
 
 test "dsv41 config: rejects zero/overflow/non-finite dimensions, excessive n_mtp, and unaligned ratio-1 index owners" {
     const cases = [_]struct { from: []const u8, to: []const u8 }{
+        .{ .from = "\"index_topk\": 512", .to = "\"index_topk\": 2147483648" },
+        .{ .from = "\"index_head_dim\": 128", .to = "\"index_head_dim\": 2147483648" },
+        .{ .from = "\"sliding_window\": 128", .to = "\"sliding_window\": 1073741824" },
+        .{ .from = "\"candidate_topk_blocks\": 2048, \"candidate_block_size\": 8", .to = "\"candidate_topk_blocks\": 2147483648, \"candidate_block_size\": 2" },
+        .{ .from = "\"candidate_topk_blocks\": 2048", .to = "\"candidate_topk_blocks\": 2097153" },
+        .{ .from = "\"kv_source_layer_ids\": [2, 8, 14, 20]", .to = "\"kv_source_layer_ids\": [2, 8, 14]" },
+        .{ .from = "\"factor\": 16", .to = "\"factor\": 1e-60" },
+        .{ .from = "\"factor\": 16", .to = "\"factor\": 1e-45" },
+        .{ .from = "\"rope_theta\": 10000,", .to = "\"rope_theta\": 1e60," },
+        .{ .from = "\"compress_rope_theta\": 160000", .to = "\"compress_rope_theta\": 1e-60" },
+        .{ .from = "\"qk_rope_head_dim\": 64", .to = "\"qk_rope_head_dim\": 160" },
         .{ .from = "\"vocab_size\": 129280", .to = "\"vocab_size\": 0" },
         .{ .from = "\"q_lora_rank\": 1280", .to = "\"q_lora_rank\": 0" },
         .{ .from = "\"o_lora_rank\": 1024", .to = "\"o_lora_rank\": 0" },
@@ -1645,5 +1678,22 @@ test "dsv41 config: backbone and MTP stages share the layer limit" {
     text.getPtr("num_hidden_layers").?.integer = 61;
     _ = try parse(text, root);
     text.getPtr("num_hidden_layers").?.integer = 64;
+    try expectError(error.UnsupportedDsv41Config, parse(text, root));
+}
+
+test "dsv41 bills: oversized programmatic windows saturate fixed state" {
+    var c: Config = .{ .layers = 40, .window = std.math.maxInt(u32), .head_dim = std.math.maxInt(u32), .n_mtp = 3 };
+    try testing.expectEqual(std.math.maxInt(u64), c.stateFixedBytes(false));
+    try testing.expectEqual(std.math.maxInt(u64), c.stateFixedBytes(true));
+}
+
+test "dsv41 config: layer 20 cannot borrow ratio-2 picks for ratio-1 rows" {
+    const parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, release_config, .{});
+    defer parsed.deinit();
+    const root = parsed.value.object;
+    const text = root.get("text_config").?.object;
+    text.getPtr("candidate_source_layer_id").?.integer = 24;
+    _ = try parse(text, root);
+    text.get("index_source_layer_ids").?.array.items[3].integer = 21;
     try expectError(error.UnsupportedDsv41Config, parse(text, root));
 }

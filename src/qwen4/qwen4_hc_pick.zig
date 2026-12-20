@@ -83,7 +83,7 @@ fn jsonUsize(v: std.json.Value) ?usize {
 
 fn jsonTimestamp(v: std.json.Value) ?u64 {
     return switch (v) {
-        .float => |f| if (std.math.isFinite(f) and f >= 0 and f <= @as(f64, @floatFromInt(std.math.maxInt(u64))))
+        .float => |f| if (std.math.isFinite(f) and f >= 0.0 and f < @as(f64, 0x1p64))
             @intFromFloat(f)
         else
             null,
@@ -432,6 +432,23 @@ test "qwen4_hc_pick: formatPickId distinguishes canonical Qwen4, inj0, f16, and 
     try std.testing.expectEqualStrings("sushi_hc_read_d8.h2048_r256_gs64_inj1_f16.rows8", try formatPickId(&buf, 2048, 256, 64, 1, true, 8));
     try std.testing.expectEqualStrings("sushi_hc_read_d8.h2560_r320_gs64_inj1_bf16.rows8", try formatPickId(&buf, 2560, 320, 64, 1, false, 8));
     try std.testing.expectEqualStrings("sushi_hc_read_d8.h2560_r320_gs64_inj0_bf16.rows4", try formatPickId(&buf, 2560, 320, 64, 0, false, 4));
+}
+
+test "qwen4_hc_pick: recorded_at float at the u64 boundary" {
+    const record =
+        \\{"id":"hc","identity":{"registry_id":42},"variants":[{"label":"unroll-full","max_threads_per_tg":384},{"label":"unroll-disable","max_threads_per_tg":640}],
+    ;
+    const prefix = "{\"picks\":{\"base\":" ++ record ++ "\"winner\":\"unroll-full\",\"recorded_at\":1},\"candidate\":" ++
+        record ++ "\"winner\":\"unroll-disable\",\"recorded_at\":";
+    inline for (.{
+        .{ "18446744073709551616.0", HcD8Variant.unroll_full },
+        .{ "18446744073709551615.0", HcD8Variant.unroll_full },
+        .{ "18446744073709549568.0", HcD8Variant.unroll_disable },
+    }) |case| {
+        const json = prefix ++ case[0] ++ "}}}";
+        try std.testing.expectEqual(@as(?HcD8Variant, case[1]), readPickFromJson(std.testing.allocator, json, "hc", 42, 0, "", 384, 640, true));
+    }
+    try std.testing.expectEqual(@as(?u64, 18446744073709549568), jsonTimestamp(.{ .float = 0x1.fffffffffffffp63 }));
 }
 
 test "qwen4_hc_pick: readPickFromJson rejects bad schema/caps/digests and parses full-range u64 registry IDs" {

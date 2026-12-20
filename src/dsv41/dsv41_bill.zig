@@ -87,6 +87,10 @@ pub fn pageGeometryFor(c: *const dsv41_config.Config) kv_offload_types.PageGeome
     if (n_src == 0 or c.index_topk == 0) return .{};
     const layout = dsv41_slab_layout.SlabLayout.init(c.head_dim, 16) catch return .{};
     const offloaded: u32 = n_src;
+    const idx_per_tok = indexBytesPerToken(c);
+    const page_idx = std.math.divCeil(u64, @as(u64, offloaded) * @sizeOf(u32), layout.rows_per_slab) catch unreachable;
+    if (layout.rows_per_slab > std.math.maxInt(u16) or offloaded > std.math.maxInt(u16) or
+        idx_per_tok > std.math.maxInt(u32) or page_idx > std.math.maxInt(u32)) return .{};
     return .{
         .page_bytes = layout.page_bytes,
         .page_tokens = @intCast(layout.rows_per_slab),
@@ -94,8 +98,8 @@ pub fn pageGeometryFor(c: *const dsv41_config.Config) kv_offload_types.PageGeome
         .pinned_tail_slabs_per_layer = offload_pinned_tail_slabs,
         .max_unique_pages_per_window = c.index_topk,
         .max_pinned_windows = offload_max_pinned_windows,
-        .page_index_bytes_per_token = @intCast(std.math.divCeil(u32, offloaded * @sizeOf(u32), layout.rows_per_slab) catch unreachable),
-        .summary_bytes_per_token = @intCast(indexBytesPerToken(c)),
+        .page_index_bytes_per_token = @intCast(page_idx),
+        .summary_bytes_per_token = @intCast(idx_per_tok),
     };
 }
 
@@ -187,7 +191,7 @@ pub fn loopExtraRingBytesWithWindow(c: *const dsv41_config.Config, extra_layers:
     if (extra_layers == 0) return 0;
     const slack: u64 = if (dspark) dsv41_config.ring_slack else 0;
     const win: u64 = @import("dsv41_loop.zig").extraRingWindow(c.window, ring_window);
-    const one_ring = pool_class.poolBytes(@intCast((win + slack) * @as(u64, c.head_dim) * dsv41_config.act_bytes));
+    const one_ring = pooledBufferBytes(win +| slack, c.head_dim, dsv41_config.act_bytes);
     return @as(u64, extra_layers) *| one_ring;
 }
 
@@ -549,6 +553,11 @@ pub fn hotEntryCheckpointsKept(config: *const model_mod.ModelConfig, chunk: u64)
     return cap;
 }
 
+fn pooledBufferBytes(rows: u64, width: u64, element_bytes: u64) u64 {
+    const bytes = rows *| width *| element_bytes;
+    return pool_class.poolBytes(@intCast(@min(bytes, std.math.maxInt(usize))));
+}
+
 /// Request terms on the static ledger for DeepSeek-V4.1 (`bills.ledgerArch`).
 pub fn ledgerTerms(config: *const model_mod.ModelConfig, kv_bits: u64, chunk: u64) ?Terms {
     _ = kv_bits;
@@ -565,8 +574,8 @@ pub fn ledgerTerms(config: *const model_mod.ModelConfig, kv_bits: u64, chunk: u6
     const floors = store_bufs * pool_class.page_bytes +| rate *| dsv41_config.verify_rows;
     const drafts = config.drafterOn();
     const slack: u64 = if (drafts) dsv41_config.ring_slack else 0;
-    const win_ring_bytes = pool_class.poolBytes(@intCast((@as(u64, c.window) + slack) * @as(u64, c.head_dim) * dsv41_config.act_bytes));
-    const ds_ring_bytes = pool_class.poolBytes(@intCast(@as(u64, c.window) * @as(u64, c.head_dim) * dsv41_config.act_bytes));
+    const win_ring_bytes = pooledBufferBytes(@as(u64, c.window) +| slack, c.head_dim, dsv41_config.act_bytes);
+    const ds_ring_bytes = pooledBufferBytes(c.window, c.head_dim, dsv41_config.act_bytes);
     const live_rings = @as(u64, c.layers) *| win_ring_bytes +| (if (drafts) @as(u64, c.n_mtp) *| ds_ring_bytes else 0) +|
         loopExtraRingBytesWith(&c, activeExtraLayers(config, &c), drafts);
     var pend_slot_bytes: u64 = 0;
@@ -577,14 +586,14 @@ pub fn ledgerTerms(config: *const model_mod.ModelConfig, kv_bits: u64, chunk: u6
         const r: u64 = @max(c.ratios[l], 1);
         max_r = @max(max_r, r);
         if (r > 1) {
-            const pend_pair = 2 *| pool_class.poolBytes(@intCast((r - 1) * @as(u64, c.head_dim) * 4));
+            const pend_pair = 2 *| pooledBufferBytes(r - 1, c.head_dim, 4);
             pend_slot_bytes +|= pend_pair;
             owners_fixed +|= pend_pair;
-            if (drafts) owners_fixed +|= 2 *| pool_class.poolBytes(@intCast((r - 1 + dsv41_config.ring_slack) * @as(u64, c.head_dim) * 4));
+            if (drafts) owners_fixed +|= 2 *| pooledBufferBytes(r - 1 +| dsv41_config.ring_slack, c.head_dim, 4);
         }
     }
     if (drafts) {
-        owners_fixed +|= pool_class.poolBytes(@intCast(@as(u64, dsv41_config.ring_slack) * @as(u64, c.dspark.n_targets) * @as(u64, c.dim) * dsv41_config.act_bytes));
+        owners_fixed +|= pooledBufferBytes(@as(u64, dsv41_config.ring_slack) *| c.dspark.n_targets, c.dim, dsv41_config.act_bytes);
         owners_fixed +|= loopExtraRingBytesWith(&c, activeExtraLayers(config, &c), true);
     }
     owners_fixed +|= win_ring_bytes;
@@ -594,14 +603,14 @@ pub fn ledgerTerms(config: *const model_mod.ModelConfig, kv_bits: u64, chunk: u6
         owners_fixed +|= loopExtraRingBytesWithWindow(&c, 1, drafts, ring_win);
     }
     if (max_r > 1) {
-        owners_fixed +|= 2 *| pool_class.poolBytes(@intCast((max_r - 1) * @as(u64, c.head_dim) * 4));
-        if (drafts) owners_fixed +|= 2 *| pool_class.poolBytes(@intCast((max_r - 1 + dsv41_config.ring_slack) * @as(u64, c.head_dim) * 4));
+        owners_fixed +|= 2 *| pooledBufferBytes(max_r - 1, c.head_dim, 4);
+        if (drafts) owners_fixed +|= 2 *| pooledBufferBytes(max_r - 1 +| dsv41_config.ring_slack, c.head_dim, 4);
     }
     const joined = coolerJoinedMax(config);
     // Per-request `logits_fixed` stays capped at `ring_slack` (`m.logits_rows = 16`): `runJoined` copies only each
     // request's own slice (`<= ring_slack`), even when joined ticks span up to 32 total rows across slots.
     const logits_rows: u64 = @max(@as(u64, dsv41_config.verify_rows), @min(joined, dsv41_config.ring_slack));
-    const logits_fixed: u64 = 2 *| pool_class.poolBytes(@intCast(logits_rows * @as(u64, c.vocab) * 4));
+    const logits_fixed: u64 = 2 *| pooledBufferBytes(logits_rows, c.vocab, 4);
     // `dsv41_store.ensureFixedOwners` pre-allocates `point_slots` fixed point slots, plus per-layer `pend_*_buf`,
     // `verify_pend_*`, `verify_mh`, and `spec_undo` scratch owners.
     const point_slots: u64 = @import("dsv41_store.zig").point_slots;

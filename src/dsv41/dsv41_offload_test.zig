@@ -1209,3 +1209,18 @@ test "DeepSeek unload detaches offload from a request that outlives its seat" {
     }
     if (req.state) |st| try testing.expect(st.offload_rt == null and st.offload_slot == null);
 }
+
+test "dsv41 Runtime.create returns InvalidGeometry for oversized physical buffers" {
+    const expectError = @import("../test_expect.zig").expectError;
+    var gov: governor_mod.Governor = .{};
+    var opts = rtOptions("", &gov, 32, 1, false, 2);
+    opts.cfg.index_topk = 1 << 31;
+    try expectError(error.InvalidGeometry, offload.Runtime.create(testing.allocator, opts));
+    opts.max_window_rows = 1;
+    try expectError(error.InvalidGeometry, offload.Runtime.create(testing.allocator, opts));
+    opts.cfg.index_topk = 1 << 27;
+    try expectError(error.InvalidGeometry, offload.Runtime.create(testing.allocator, opts));
+    opts.cfg.index_topk = 1 << 26;
+    opts.max_window_rows = 32;
+    try expectError(error.InvalidGeometry, offload.Runtime.create(testing.allocator, opts));
+}

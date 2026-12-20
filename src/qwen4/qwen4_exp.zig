@@ -42,7 +42,7 @@ fn isPrime(v: u64) bool {
     if (v < 2) return false;
     if (v % 2 == 0) return v == 2;
     var d: u64 = 3;
-    while (d * d <= v) : (d += 2) {
+    while (d <= v / d) : (d += 2) {
         if (v % d == 0) return false;
     }
     return true;
@@ -60,6 +60,7 @@ fn nthPrimeAfter(start: u64, count: u32) u64 {
 /// Config-driven bounds; `qwen4_config.validateQwen4Config` refuses a checkpoint past them at load.
 pub const MAX_HEADS = 32;
 pub const MAX_NGRAM_SIZE = 8;
+pub const MAX_NGRAM_VOCAB_BASE: u64 = 1 << 30;
 
 /// Everything `Qwen4ExpTextNGramEmbedding.__init__` derives from the config.
 pub const NgramHash = struct {
@@ -79,7 +80,7 @@ pub const NgramHash = struct {
         if (heads_per_ngram == 0 or heads_per_ngram > MAX_HEADS / (ngram_size - 1)) {
             return error.InvalidQwen4NgramHeads;
         }
-        if (divisor == 0 or vocab_base < 2) return error.InvalidQwen4NgramVocab;
+        if (divisor == 0 or vocab_base < 2 or vocab_base > MAX_NGRAM_VOCAB_BASE) return error.InvalidQwen4NgramVocab;
         var h: NgramHash = .{
             .ngram_size = ngram_size,
             .heads_per_ngram = heads_per_ngram,
@@ -101,11 +102,13 @@ pub const NgramHash = struct {
         for (0..h.n_heads) |i| {
             const global = ple_layer_index * h.n_heads + @as(u32, @intCast(i));
             const size = nthPrimeAfter(vocab_base - 1, global + 1);
-            h.vocab[i] = @intCast(size);
-            h.offsets[i] = @intCast(total);
-            total += size;
+            h.vocab[i] = std.math.cast(i64, size) orelse return error.InvalidQwen4NgramVocab;
+            h.offsets[i] = std.math.cast(i64, total) orelse return error.InvalidQwen4NgramVocab;
+            total = std.math.add(u64, total, size) catch return error.InvalidQwen4NgramVocab;
         }
-        h.total_rows = (total + divisor - 1) / divisor * divisor;
+        const rem = total % divisor;
+        h.total_rows = if (rem == 0) total else std.math.add(u64, total, divisor - rem) catch return error.InvalidQwen4NgramVocab;
+        if (h.total_rows > std.math.maxInt(i64)) return error.InvalidQwen4NgramVocab;
         return h;
     }
 
@@ -4472,4 +4475,11 @@ test "ngram warmRowsAsync harvests warmed rows bit-identically across partial, f
         try f.table.gatherBf16Checked(a, narrow_q, got_full);
         try testing.expectEqualSlices(u16, ref_u16[0 .. narrow_q.len * Bf16GatherFixture.DIM], got_full);
     }
+}
+
+test "qwen4 bounds: NgramHash rejects excessive prime searches and signed row overflow" {
+    for ([_]u64{ MAX_NGRAM_VOCAB_BASE + 1, std.math.maxInt(i64) }) |base| {
+        try expectError(error.InvalidQwen4NgramVocab, NgramHash.init(248320, 2, 1, base, 128, 1234, 0, 248044));
+    }
+    try expectError(error.InvalidQwen4NgramVocab, NgramHash.init(248320, 2, 1, 3, std.math.maxInt(u64), 1234, 0, 248044));
 }
