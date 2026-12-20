@@ -45,7 +45,7 @@ pub const Config = struct {
             prev = n;
         }
         if (!std.math.isFinite(self.floor_max_frac) or self.floor_max_frac < 0 or self.floor_max_frac > 1) return error.InvalidFloorFrac;
-        if (!std.math.isFinite(self.target_tenths) or self.target_tenths <= 0) return error.InvalidRateTarget;
+        if (!std.math.isFinite(self.target_tenths) or self.target_tenths <= 0 or self.target_tenths > 40) return error.InvalidRateTarget;
         const target_units = self.hundredths() * 16;
         const max_units = @as(u64, r[r.len - 1]) * 100;
         const eff_min = if (self.floor_max_frac == 0) r[1] else r[0];

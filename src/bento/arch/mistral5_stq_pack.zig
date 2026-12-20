@@ -2315,13 +2315,34 @@ test "M5 PAIR1 CPU dead banks preserve asymmetric metadata and resume identity" 
     try explicit_default.setRates(&.{ 28, 32, 40, 44 });
     _ = try pack(t.allocator, io, dir, dir, out, 1, true, explicit_default);
 
-    // Failed allocation/validation before writing shards must leave --out empty so a corrected retry succeeds.
+    // Failed allocation (after validation succeeds) must leave --out empty so a corrected retry succeeds.
+    const live_src = try dir.createDirPathOpen(io, "live_src", .{ .open_options = .{ .iterate = true } });
+    defer live_src.close(io);
+    try tinySource(a, live_src, true);
     const out_retry = try dir.createDirPathOpen(io, "out_retry", .{ .open_options = .{ .iterate = true } });
     defer out_retry.close(io);
-    var bad_opts = plan.Options{ .target_tenths = 27.5, .w1_bonus_n = 8 };
-    try bad_opts.setRates(&.{ 48, 56 });
-    try expectError(error.InvalidRateTarget, pack(t.allocator, io, dir, dir, out_retry, 1, false, bad_opts));
+    var over_opts = plan.Options{ .target_tenths = 20, .w1_bonus_n = 8, .floor_max_frac = 0.30 };
+    try over_opts.setRates(&.{ 32, 48 });
+    try expectError(error.OverBudget, pack(t.allocator, io, live_src, live_src, out_retry, 1, false, over_opts));
     _ = try pack(t.allocator, io, dir, dir, out_retry, 1, false, rates);
+
+    // Portable provenance must reflect changed --rates and --floor-max-frac while treating explicit defaults as equivalent.
+    const out_alt_r = try dir.createDirPathOpen(io, "out_alt_r", .{ .open_options = .{ .iterate = true } });
+    defer out_alt_r.close(io);
+    _ = try pack(t.allocator, io, dir, dir, out_alt_r, 1, false, alt_rates);
+    const out_alt_f = try dir.createDirPathOpen(io, "out_alt_f", .{ .open_options = .{ .iterate = true } });
+    defer out_alt_f.close(io);
+    _ = try pack(t.allocator, io, dir, dir, out_alt_f, 1, false, .{ .w1_bonus_n = 16, .floor_max_frac = 0.25 });
+    const out_def = try dir.createDirPathOpen(io, "out_def", .{ .open_options = .{ .iterate = true } });
+    defer out_def.close(io);
+    _ = try pack(t.allocator, io, dir, dir, out_def, 1, false, explicit_default);
+    const p_base = (try readMetrics(a, io, out, null)).get("layers.2.experts").?.provenance.?;
+    const p_alt_r = (try readMetrics(a, io, out_alt_r, null)).get("layers.2.experts").?.provenance.?;
+    const p_alt_f = (try readMetrics(a, io, out_alt_f, null)).get("layers.2.experts").?.provenance.?;
+    const p_def = (try readMetrics(a, io, out_def, null)).get("layers.2.experts").?.provenance.?;
+    try t.expect(!std.mem.eql(u8, p_base, p_alt_r));
+    try t.expect(!std.mem.eql(u8, p_base, p_alt_f));
+    try t.expectEqualStrings(p_base, p_def);
 }
 
 test "M5 PAIR1 CPU batch limits account for routed rows and partial banks" {
