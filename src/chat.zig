@@ -595,6 +595,12 @@ pub const Compiled = struct {
         if (self.late_system) |*l| if (l.tree == .bad) return &l.tree.bad;
         return null;
     }
+
+    /// Drops memoized probe renders (used by oracle capture so load-time probes do not hide corpus probes).
+    pub fn clearProbeMemo(self: *Compiled) void {
+        self.main.memo.clear();
+        if (self.late_system) |*l| l.memo.clear();
+    }
 };
 
 pub const Facts = template_engine.Facts;

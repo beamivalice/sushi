@@ -31,15 +31,17 @@ fn installPeak(lm: Loaded, m: *model.Model, n: usize) !u64 {
 
 fn captureSeat(lm: Loaded, m: *model.Model, base_id: transfer.Identity, live: anytype, st: *const store.State, a: Allocator, budget: transfer.Budget) !transfer.Snapshot {
     if (st.id != live.state_id or st.n == 0 or live.tokens.len != st.n) return error.NotFound;
-    if (live.media_start != null or live.vision_key != 0 or st.extra_rings.len != 0) return error.UnsupportedModel;
+    if (st.extra_rings.len != 0) return error.UnsupportedModel;
+    const media = meta.coveredMedia(live.vision_key, live.media_start, live.media_chain, st.n);
+    if (media.chain_len > meta.max_media_spans) return error.UnsupportedModel;
     const peak = m.cfg.stateFixedBytes(m.dspark != null) +| m.cfg.stateReservedBytes(true, st.n) +| live.tokens.len * 4;
-    const lease = try budget.reserve(peak *| 3 +| meta.size);
+    const lease = try budget.reserve(peak *| 3 +| meta.encodedHeaderBytes(media.chain_len));
     errdefer lease.release();
     const was = model.ownBegin(m);
     defer model.ownEnd(m, was);
     const raw = try snapshot.packState(a, m, st, true);
     defer a.free(raw);
-    const payload = try meta.encode(a, raw, live.has_tools, live.ablation);
+    const payload = try meta.encodeCoveredMedia(a, raw, live.has_tools, live.ablation, live.vision_key, live.media_start, live.media_chain, st.n);
     errdefer a.free(payload);
     var id = base_id;
     id.ablation_key = ablation.ablationCacheKey(live.ablation);
@@ -93,9 +95,12 @@ pub fn attach(lm: Loaded, session: []const u8, view: transfer.Decoded, budget: t
     const active = try descriptor.active(reg, m.cfg.dim, lm.config.?.config_sha256.?);
     id.ablation_key = ablation.ablationCacheKey(active);
     if (!std.meta.eql(view.identity, id)) return error.IdentityMismatch;
+    if (view.token_bytes.len % 4 != 0) return error.InvalidEnvelope;
     const n = view.token_bytes.len / 4;
     if (n == 0 or n > lm.config.?.contextCap()) return error.InvalidEnvelope;
-    const lease = try budget.reserve(try installPeak(lm, m, n));
+    const media_chain = try descriptor.decodeMediaChain(hc.allocator, n);
+    defer if (media_chain.len > 0) hc.allocator.free(media_chain);
+    const lease = try budget.reserve((try installPeak(lm, m, n)) +| media_chain.len *| meta.span_size);
     defer lease.release();
     const session_tag = tag(session);
     var idx: ?usize = null;
@@ -139,7 +144,7 @@ pub fn attach(lm: Loaded, session: []const u8, view: transfer.Decoded, budget: t
         };
         req.state.?.tp_sync_needed = true;
         try record.keepRestoredFromState(hc.allocator, m, n, null);
-        try record.publish(hc.allocator, m, ids, descriptor.has_tools, 0, null);
+        try record.publishWithChain(hc.allocator, m, ids, descriptor.has_tools, descriptor.vision_key, descriptor.media_start, media_chain);
         if (!record.ready) return error.OutOfMemory;
     }
     const target = if (m.serves_rows) &m.seats[dest].req.state else &m.dec_state;

@@ -166,24 +166,20 @@ pub const Fit = struct {
     /// to the exact region (`cold` + primary shadow if diverted, or primary-only otherwise — never matching an
     /// unrelated live cold-band shadow at the same offset) and restores scalar state keeping list capacities intact.
     pub fn untake(f: *Fit, gpa: std.mem.Allocator, at: u64, len: u64, mark: u64, prev: Fit) void {
-        if (f.cold.shadows.items.len > prev.cold.shadows.items.len) {
-            const sh = f.cold.shadows.pop().?;
-            _ = f.cold.shadow_at.remove(sh.band_at);
-            const d_lo = f.cold.cap - (sh.band_at + sh.len);
-            const d_hi = f.cold.cap - sh.band_at;
-            if (f.cold.gaps.ensureUnusedCapacity(gpa, 1)) |_| {
-                const cold_len = giveCore(&f.cold.gaps, &f.cold.top, &f.cold.top_mark, &f.cold.top_mark_lo, &f.cold.top_mark_hi, d_lo, d_hi, mark);
-                if (cold_len > f.cold.max_gap_len) f.cold.max_gap_len = cold_len;
-            } else |_| {}
-            if (f.gaps.ensureUnusedCapacity(gpa, 1)) |_| {
-                const pri_len = giveCore(&f.gaps, &f.top, &f.top_mark, &f.top_mark_lo, &f.top_mark_hi, sh.pri_at, sh.pri_at + sh.len, sh.pri_mark);
-                if (pri_len > f.max_gap_len) f.max_gap_len = pri_len;
-            } else |_| {}
-        } else {
-            if (f.gaps.ensureUnusedCapacity(gpa, 1)) |_| {
-                const given = giveCore(&f.gaps, &f.top, &f.top_mark, &f.top_mark_lo, &f.top_mark_hi, at, at + len, mark);
-                if (given > f.max_gap_len) f.max_gap_len = given;
-            } else |_| {}
+        _ = gpa;
+        // Reversing the last take needs no growth: an exact fit freed a slot, a split merges
+        // right, and a top bump retracts the top (popping any skipped hot range).
+        if (len > 0) {
+            if (f.cold.shadows.items.len > prev.cold.shadows.items.len) {
+                const sh = f.cold.shadows.pop().?;
+                _ = f.cold.shadow_at.remove(sh.band_at);
+                const d_lo = f.cold.cap - (sh.band_at + sh.len);
+                const d_hi = f.cold.cap - sh.band_at;
+                _ = giveCore(&f.cold.gaps, &f.cold.top, &f.cold.top_mark, &f.cold.top_mark_lo, &f.cold.top_mark_hi, d_lo, d_hi, mark);
+                _ = giveCore(&f.gaps, &f.top, &f.top_mark, &f.top_mark_lo, &f.top_mark_hi, sh.pri_at, sh.pri_at + sh.len, sh.pri_mark);
+            } else {
+                _ = giveCore(&f.gaps, &f.top, &f.top_mark, &f.top_mark_lo, &f.top_mark_hi, at, at + len, mark);
+            }
         }
         const gaps = f.gaps;
         const cold_gaps = f.cold.gaps;
@@ -548,25 +544,32 @@ pub fn needSplit(gpa: std.mem.Allocator, t: *const Trace, alignment: u64, guard:
 }
 
 const HostEntry = struct { end: u64, death: u32 };
+const Place = struct { lo: u64 = 0, hi: u64 = 0 };
 
 const Walk = struct {
     gpa: std.mem.Allocator,
     t: *const Trace,
     alignment: u64,
     guard: u64,
-    places: std.AutoHashMapUnmanaged(trace_mod.Ref, [2]u64) = .empty,
+    places: []Place = &.{},
     split: Split,
     host_live: std.AutoHashMapUnmanaged(trace_mod.Ref, HostEntry) = .empty,
     host_top: u64 = 0,
     host_high: u64 = 0,
 
     fn deinit(w: *Walk) void {
-        w.places.deinit(w.gpa);
+        if (w.places.len > 0) w.gpa.free(w.places);
         w.split.deinit(w.gpa);
         w.host_live.deinit(w.gpa);
     }
 
+    const check_places = builtin.mode == .debug or builtin.mode == .safe;
+
     fn run(w: *Walk) Error!void {
+        if (w.t.asks.len > 0) {
+            w.places = try w.gpa.alloc(Place, w.t.asks.len);
+            if (comptime check_places) @memset(w.places, .{ .lo = 0, .hi = 0 });
+        }
         for (w.t.events) |ev| switch (ev) {
             .ask => |ref| try w.ask(ref),
             .free => |ref| try w.free(ref),
@@ -596,13 +599,22 @@ const Walk = struct {
         }
         const len = aligned + w.guard;
         const got = w.split.take(len);
-        try w.places.put(w.gpa, ref, .{ got.at, got.at + len });
+        w.places[ref] = .{ .lo = got.at, .hi = got.at + len };
     }
 
     fn free(w: *Walk, ref: trace_mod.Ref) Error!void {
-        if (w.host_live.remove(ref)) return;
-        const p = w.places.fetchRemove(ref) orelse return;
-        try w.split.give(w.gpa, p.value[0], p.value[1], 0);
+        const a = w.t.asks[ref];
+        if (a.external) return;
+        if (a.host) {
+            _ = w.host_live.remove(ref);
+            return;
+        }
+        const p = w.places[ref];
+        if (comptime check_places) {
+            std.debug.assert(p.hi > p.lo);
+            w.places[ref] = .{ .lo = 0, .hi = 0 };
+        }
+        try w.split.give(w.gpa, p.lo, p.hi, 0);
     }
 };
 
@@ -1822,4 +1834,81 @@ test "region: Fit.untake on overflowing primary never destroys a live cold-band 
     try f.give(gpa, a_blk.at, a_blk.at + 3072, hot + 2);
     try testing.expectEqual(@as(u64, 0), f.top);
     try testing.expectEqual(@as(usize, 0), f.gaps.items.len);
+}
+
+test "region: Walk flat places tracks mixed scratch, host, and external asks across reuse and waits" {
+    const gpa = testing.allocator;
+    const page: u64 = 4096;
+    var r = trace_mod.Recorder.begin(gpa);
+    defer r.deinit();
+
+    // External ask never touches scratch or host, and its free is ignored cleanly.
+    const ext = try r.ask(8 * page, false, true);
+    // Two scratch asks (a = 2p, b = 3p) plus a host ask (h = 1p).
+    const a = try r.ask(2 * page, false, false);
+    const h0 = try r.ask(page, true, false);
+    const b = try r.ask(3 * page, false, false);
+    // Free a, allocate c = 2p (reuses a's gap without growing high water), then free external + b + h0.
+    r.free(a);
+    const c = try r.ask(2 * page, false, false);
+    r.free(ext);
+    r.free(h0);
+    try r.wait();
+    // After wait with h0 dead, h1 reuses host offset 0.
+    const h1 = try r.ask(page, true, false);
+    r.free(b);
+    r.free(c);
+    r.free(h1);
+
+    var tr = try r.end();
+    defer tr.deinit();
+
+    const got = try need(gpa, &tr, page);
+    try testing.expectEqual(5 * page, got.scratch);
+    try testing.expectEqual(page, got.host);
+
+    // Split band places small scratch asks (<= 2p) in band and large asks (> 2p) in low.
+    const split = try needSplit(gpa, &tr, page, 0, 2 * page);
+    try testing.expectEqual(3 * page, split.low);
+    try testing.expectEqual(2 * page, split.band);
+    try testing.expectEqual(5 * page, split.scratch);
+    try testing.expectEqual(page, split.host);
+}
+
+test "plan_region: Fit.untake under allocator OOM unwinds cold.gaps branch 2b without aliasing" {
+    const gpa = testing.allocator;
+    const cap = 8192;
+    const len = 256;
+    var f: Fit = .{
+        .top_mark = 3,
+        .top_mark_hi = 2 * len,
+        .high = 2 * len,
+        .cold = .{
+            .cap = cap,
+            .top = 2 * len,
+            .top_mark = 1,
+            .top_mark_lo = 2 * len,
+            .top_mark_hi = 3 * len,
+            .high = 3 * len,
+            .max_gap_len = len,
+        },
+    };
+    defer f.deinit(gpa);
+    f.cold.gaps = try .initCapacity(gpa, 2);
+    f.cold.gaps.appendAssumeCapacity(.{ .lo = 0, .hi = len, .mark = 3 });
+
+    const prev = f;
+    const taken = try f.takePreferColdBand(gpa, len, 1, cap, len, cap / 8);
+    try testing.expectEqual(cap - 4 * len, taken.at);
+    try testing.expectEqual(f.cold.gaps.capacity, f.cold.gaps.items.len);
+
+    var oom = testing.FailingAllocator.init(gpa, .{ .fail_index = 0, .resize_fail_index = 0 });
+    f.untake(oom.allocator(), taken.at, len, taken.mark, prev);
+    try testing.expectEqual(prev.cold.top, f.cold.top);
+    for (f.cold.gaps.items) |gap| try testing.expect(gap.hi < f.cold.top);
+
+    // At mark 2 the skipped range is cold. A stale gap would hand out the same bytes as the next top bump.
+    const a = try f.takePreferColdBand(gpa, len, 2, cap, len, cap / 8);
+    const b = try f.takePreferColdBand(gpa, len, 2, cap, len, cap / 8);
+    try testing.expect(a.at + len <= b.at or b.at + len <= a.at);
 }

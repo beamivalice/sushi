@@ -1,4 +1,6 @@
-//! A sampled draw as one kernel: temperature, top-k by rank, the nucleus, min-p and the draw, a threadgroup a row.
+//! A sampled draw on the GPU: temperature, top-k by rank, the nucleus, min-p and the draw — one kernel per batch (a
+//! threadgroup a row), or a fixed 5-kernel 64-threadgroup parallel pipeline (`SD1`) for single-row draws with
+//! `vocab >= 4096`.
 //!
 //! The rule (`hostDraw` is its reference):
 //! - a value is `logit * (1 / temperature)`, NaN read as -inf and +inf as the largest float, so the row's top value and
@@ -15,13 +17,13 @@
 //! unsuppressed id exists).
 
 const std = @import("std");
-const shared_cell = @import("shared_cell.zig");
-const shared_msl = @import("kernels/shared_msl.zig");
 const mlx = @import("mlx.zig");
 const metal_keys = @import("metal_keys.zig");
 const log = @import("log.zig");
 const device = @import("sushi_device");
 const expectError = @import("test_expect.zig").expectError;
+const shared_cell = @import("shared_cell.zig");
+const shared_msl = @import("kernels/shared_msl.zig");
 
 const Arr = mlx.mlx_array;
 
@@ -59,6 +61,17 @@ pub fn settle(vocab: usize, dtype: mlx.mlx_dtype, s: mlx.mlx_stream) !void {
     defer _ = mlx.mlx_array_free(r.tok);
     defer _ = mlx.mlx_array_free(r.route);
     try mlx.check(mlx.mlx_array_eval(r.tok));
+    // Also warm the multi-row kernel when rows == 1 dispatches to SD1, so `ladder` records any GPU refusal before planning.
+    if (vocab >= @as(usize, @intCast(sd1_min_vocab)) and vocab <= @as(usize, @intCast(sd1_max_vocab)) and fits(2, dtype)) {
+        var zeros2 = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(zeros2);
+        try mlx.check(mlx.mlx_zeros(&zeros2, &[_]c_int{ 2, @intCast(vocab) }, 2, dtype, s));
+        const keys2 = [_][2]u32{ .{ 0, 1 }, .{ 0, 1 } };
+        const r2 = try routed(zeros2, 1.0, 1.0, 0, 0, &keys2, s);
+        defer _ = mlx.mlx_array_free(r2.tok);
+        defer _ = mlx.mlx_array_free(r2.route);
+        try mlx.check(mlx.mlx_array_eval(r2.tok));
+    }
     const rkeys = [_][6]u32{.{ 0, 1, 2, 3, 4, 5 }};
     const rej = try rejectionVerdict(zeros, zeros, &.{0}, 0, 1.0, 1.0, 0, 0, &rkeys, s);
     defer _ = mlx.mlx_array_free(rej);
@@ -67,15 +80,6 @@ pub fn settle(vocab: usize, dtype: mlx.mlx_dtype, s: mlx.mlx_stream) !void {
 
 // `sushi_draw_mix` is lowbias32, ported from hash-prospector (public domain): NOTICE.
 pub const HEADER = shared_msl.sampler.HEADER;
-
-/// A threadgroup of `TG` threads, `TG / 32` simdgroups. One thread owns `STRIPE` consecutive ids, in simdgroup then lane
-/// order, so "lower id first" is "earlier thread first". A filtered row takes one of two routes to the same rule:
-/// - the shortlist: one walk counts the ids by whole nats below the row's top value, the bins from the top that hold
-///   the top-k's count (or, by the bins' bounds, surely the nucleus's mass) are collected in id order, at most
-///   `SD_CAP` (one a thread) ids, and every thread ranks one of them against the rest;
-/// - the descents, when the shortlist would not fit: a level (the top-k's last key, the nucleus's last key) is found
-///   five key bits a round, every thread binning its ids of the live bucket.
-/// A barrier follows every shared write and every shared read.
 pub const SOURCE = shared_msl.sampler.SOURCE;
 
 var kernel: ?mlx.mlx_fast_metal_kernel = null;
@@ -121,8 +125,8 @@ pub const Routed = struct { tok: Arr, route: Arr };
 pub fn routed(logits: Arr, temperature: f32, top_p: f32, top_k: u32, min_p: f32, keys: []const [2]u32, s: mlx.mlx_stream) !Routed {
     defer mlx.setExpectedRefusal(null);
     while (true) {
-        // Only a rung left to take expects the refusal: the last one's is the caller's error.
         const l = &ladder_cell.get().ladder;
+        // Only a rung left to take expects the refusal: the last one's is the caller's error.
         mlx.setExpectedRefusal(if (l.hasNext()) "Thread group size" else null);
         const tg = l.threads();
         return launch(logits, temperature, top_p, top_k, min_p, keys, s, tg) catch |e| {
@@ -149,6 +153,23 @@ fn launch(logits: Arr, temperature: f32, top_p: f32, top_k: u32, min_p: f32, key
     if (tg > ladder_cell.get().grant_for_test) return error.SamplerDrawGroupRefused;
     const scope = mlx.engine.enter(s);
     defer scope.end();
+    // `proof/sampler-stop/SamplerFilters.lean:k_one_draw`: a top-1 shortlist is already singleton,
+    // so nucleus and valid min-p (`effectiveMinP`) are support-equivalent no-ops.
+    const q = effectiveMinP(min_p);
+    const k1 = top_k == 1;
+    const fp = [3]f32{ 1.0 / temperature, if (k1) 1.0 else top_p, if (!k1 and q > 0) @log(q) else 0 };
+    const up = [2]u32{ top_k, @intFromBool(!k1 and q > 0) };
+    const fparams = try mlx.newData(&fp, &[_]c_int{3}, .float32);
+    defer _ = mlx.mlx_array_free(fparams);
+    const uparams = try mlx.newData(&up, &[_]c_int{2}, .uint32);
+    defer _ = mlx.mlx_array_free(uparams);
+    const key_arr = try mlx.newData(keys.ptr, &[_]c_int{ shape[0], 2 }, .uint32);
+    defer _ = mlx.mlx_array_free(key_arr);
+    // Keep the fixed 5-kernel graph for all rows == 1 draws at sd1_min_vocab <= V <= sd1_max_vocab: dry-plan
+    // envelopes (sample_arena.envelopeMixes and dsv41_plan) only probe top_k=40, top_p=0.9/0.95.
+    if (shape[0] == 1 and shape[1] >= sd1_min_vocab and shape[1] <= sd1_max_vocab) {
+        return launchRows1(logits, shape[1], dtype, fparams, uparams, key_arr, s, tg, scope.own);
+    }
     if (kernel == null) {
         const ins = mlx.mlx_vector_string_new_data(&.{ "logits", "fparams", "uparams", "keys" }, 4);
         defer _ = mlx.mlx_vector_string_free(ins);
@@ -182,18 +203,6 @@ fn launch(logits: Arr, temperature: f32, top_p: f32, top_k: u32, min_p: f32, key
             break;
         };
     }
-    // `proof/sampler-stop/SamplerFilters.lean:k_one_draw`: a top-1 shortlist is already singleton,
-    // so nucleus and valid min-p (`effectiveMinP`) are support-equivalent no-ops.
-    const q = effectiveMinP(min_p);
-    const k1 = top_k == 1;
-    const fp = [3]f32{ 1.0 / temperature, if (k1) 1.0 else top_p, if (!k1 and q > 0) @log(q) else 0 };
-    const up = [2]u32{ top_k, @intFromBool(!k1 and q > 0) };
-    const fparams = try mlx.newData(&fp, &[_]c_int{3}, .float32);
-    defer _ = mlx.mlx_array_free(fparams);
-    const uparams = try mlx.newData(&up, &[_]c_int{2}, .uint32);
-    defer _ = mlx.mlx_array_free(uparams);
-    const key_arr = try mlx.newData(keys.ptr, &[_]c_int{ key.rows, 2 }, .uint32);
-    defer _ = mlx.mlx_array_free(key_arr);
     const ins = mlx.mlx_vector_array_new_data(&.{ logits, fparams, uparams, key_arr }, 4);
     defer _ = mlx.mlx_vector_array_free(ins);
     var outs = mlx.mlx_vector_array_new();
@@ -206,6 +215,128 @@ fn launch(logits: Arr, temperature: f32, top_p: f32, top_k: u32, min_p: f32, key
     errdefer _ = mlx.mlx_array_free(route);
     try mlx.check(mlx.mlx_vector_array_get(&route, outs, 1));
     return .{ .tok = tok, .route = route };
+}
+
+const sd1_g: c_int = 64;
+const sd1_tg: c_int = 256;
+const sd1_nb: c_int = 64;
+const sd1_sub: c_int = 256;
+const sd1_min_vocab: c_int = 4096;
+/// Upper vocab guard keeping each threadgroup's `tm` atomic mass sum (`<= (V / 64) * 16384`) below `2^31`.
+const sd1_max_vocab: c_int = 8_388_608;
+
+pub const SD1_HEADER = shared_msl.sampler.SD1_HEADER;
+pub const SD1_P1_SOURCE = shared_msl.sampler.SD1_P1_SOURCE;
+pub const SD1_P2_SOURCE = shared_msl.sampler.SD1_P2_SOURCE;
+pub const SD1_P3_SOURCE = shared_msl.sampler.SD1_P3_SOURCE;
+pub const SD1_P4_SOURCE = shared_msl.sampler.SD1_P4_SOURCE;
+pub const SD1_P5_SOURCE = shared_msl.sampler.SD1_P5_SOURCE;
+
+var sd1_kernels: [5]?mlx.mlx_fast_metal_kernel = @splat(null);
+var sd1_cfgs: [5][12]?Entry = @splat(@splat(null));
+
+fn getSd1Kernel(idx: usize, name: [:0]const u8, in_names: []const [*:0]const u8, out_names: []const [*:0]const u8, src: [:0]const u8) !mlx.mlx_fast_metal_kernel {
+    if (sd1_kernels[idx]) |k| return k;
+    const ins = mlx.mlx_vector_string_new_data(in_names.ptr, in_names.len);
+    defer _ = mlx.mlx_vector_string_free(ins);
+    const outs = mlx.mlx_vector_string_new_data(out_names.ptr, out_names.len);
+    defer _ = mlx.mlx_vector_string_free(outs);
+    const k = mlx.mlx_fast_metal_kernel_new(name, ins, outs, src, SD1_HEADER, true, false);
+    if (k.ctx == null) return error.MetalKernelCompileFailed;
+    sd1_kernels[idx] = k;
+    return k;
+}
+
+const OutSpec = struct { shape: []const c_int, dt: mlx.mlx_dtype };
+const CfgHandle = struct {
+    cfg: mlx.mlx_fast_metal_kernel_config,
+    owned: bool,
+
+    fn deinit(self: CfgHandle) void {
+        if (self.owned) _ = mlx.mlx_fast_metal_kernel_config_free(self.cfg);
+    }
+};
+
+fn getSd1Cfg(idx: usize, key: Key, grid_x: c_int, tg_x: c_int, outs: []const OutSpec) !CfgHandle {
+    for (sd1_cfgs[idx]) |item| if (item) |entry| if (std.meta.eql(key, entry.key)) return .{ .cfg = entry.value, .owned = false };
+    const cfg = mlx.mlx_fast_metal_kernel_config_new();
+    var owned = true;
+    errdefer if (owned) {
+        _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
+    };
+    for (outs) |o| try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, o.shape.ptr, o.shape.len, o.dt));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, grid_x, 1, 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, tg_x, 1, 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "V", key.vocab));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "TG", tg_x));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "T", key.dtype));
+    for (&sd1_cfgs[idx]) |*item| if (item.* == null) {
+        item.* = .{ .key = key, .value = cfg };
+        owned = false;
+        break;
+    };
+    return .{ .cfg = cfg, .owned = owned };
+}
+
+fn sd1Apply(k: mlx.mlx_fast_metal_kernel, cfg: mlx.mlx_fast_metal_kernel_config, inputs: []const Arr, comptime n_out: usize, s: mlx.mlx_stream) ![n_out]Arr {
+    const ins = mlx.mlx_vector_array_new_data(inputs.ptr, inputs.len);
+    defer _ = mlx.mlx_vector_array_free(ins);
+    var outs = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(outs);
+    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&outs, k, ins, cfg, s));
+    var res: [n_out]Arr = undefined;
+    var filled: usize = 0;
+    errdefer for (res[0..filled]) |a| {
+        _ = mlx.mlx_array_free(a);
+    };
+    inline for (0..n_out) |i| {
+        res[i] = mlx.mlx_array_new();
+        filled += 1;
+        try mlx.check(mlx.mlx_vector_array_get(&res[i], outs, i));
+    }
+    return res;
+}
+
+fn launchRows1(logits: Arr, vocab: c_int, dtype: mlx.mlx_dtype, fparams: Arr, uparams: Arr, key_arr: Arr, s: mlx.mlx_stream, tg: u32, own: bool) !Routed {
+    const key = Key{ .rows = 1, .vocab = vocab, .dtype = dtype, .own = own, .tg = tg };
+    const tg_i: c_int = @intCast(tg);
+    const k1 = try getSd1Kernel(0, "sushi_sd1_p1", &.{ "logits", "fparams", "uparams", "keys" }, &.{ "pm", "pi" }, SD1_P1_SOURCE);
+    const k2 = try getSd1Kernel(1, "sushi_sd1_p2", &.{ "logits", "fparams", "uparams", "pm" }, &.{ "gh", "gm", "gz" }, SD1_P2_SOURCE);
+    const k3 = try getSd1Kernel(2, "sushi_sd1_p3", &.{ "logits", "fparams", "uparams", "keys", "pm", "pi", "gh", "gm", "gz" }, &.{ "tok", "route_of", "meta" }, SD1_P3_SOURCE);
+    const k4 = try getSd1Kernel(3, "sushi_sd1_p4", &.{ "logits", "fparams", "uparams", "keys", "meta" }, &.{ "sub_c", "sub_f", "s_above", "pm_a", "pi_a" }, SD1_P4_SOURCE);
+    const k5 = try getSd1Kernel(4, "sushi_sd1_p5", &.{ "logits", "fparams", "uparams", "keys", "meta", "tok_in", "sub_c", "sub_f", "s_above", "pm_a", "pi_a" }, &.{"tok_out"}, SD1_P5_SOURCE);
+
+    const c1 = try getSd1Cfg(0, key, sd1_g * sd1_tg, sd1_tg, &.{ .{ .shape = &.{sd1_g}, .dt = .float32 }, .{ .shape = &.{sd1_g}, .dt = .uint32 } });
+    defer c1.deinit();
+    const c2 = try getSd1Cfg(1, key, sd1_g * sd1_tg, sd1_tg, &.{ .{ .shape = &.{sd1_g * sd1_nb}, .dt = .uint32 }, .{ .shape = &.{sd1_g * sd1_nb}, .dt = .uint32 }, .{ .shape = &.{sd1_g * 16}, .dt = .float32 } });
+    defer c2.deinit();
+    const c3 = try getSd1Cfg(2, key, tg_i, tg_i, &.{ .{ .shape = &.{1}, .dt = .uint32 }, .{ .shape = &.{1}, .dt = .uint32 }, .{ .shape = &.{4}, .dt = .uint32 } });
+    defer c3.deinit();
+    const c4 = try getSd1Cfg(3, key, sd1_g * sd1_tg, sd1_tg, &.{ .{ .shape = &.{sd1_g * sd1_sub}, .dt = .uint32 }, .{ .shape = &.{sd1_g * sd1_sub}, .dt = .uint32 }, .{ .shape = &.{sd1_g * 2}, .dt = .float32 }, .{ .shape = &.{sd1_g}, .dt = .float32 }, .{ .shape = &.{sd1_g}, .dt = .uint32 } });
+    defer c4.deinit();
+    const c5 = try getSd1Cfg(4, key, tg_i, tg_i, &.{.{ .shape = &.{1}, .dt = .uint32 }});
+    defer c5.deinit();
+
+    const o1 = try sd1Apply(k1, c1.cfg, &.{ logits, fparams, uparams, key_arr }, 2, s);
+    defer for (o1) |a| {
+        _ = mlx.mlx_array_free(a);
+    };
+    const o2 = try sd1Apply(k2, c2.cfg, &.{ logits, fparams, uparams, o1[0] }, 3, s);
+    defer for (o2) |a| {
+        _ = mlx.mlx_array_free(a);
+    };
+    const o3 = try sd1Apply(k3, c3.cfg, &.{ logits, fparams, uparams, key_arr, o1[0], o1[1], o2[0], o2[1], o2[2] }, 3, s);
+    defer {
+        _ = mlx.mlx_array_free(o3[0]);
+        _ = mlx.mlx_array_free(o3[2]);
+    }
+    errdefer _ = mlx.mlx_array_free(o3[1]);
+    const o4 = try sd1Apply(k4, c4.cfg, &.{ logits, fparams, uparams, key_arr, o3[2] }, 5, s);
+    defer for (o4) |a| {
+        _ = mlx.mlx_array_free(a);
+    };
+    const o5 = try sd1Apply(k5, c5.cfg, &.{ logits, fparams, uparams, key_arr, o3[2], o3[0], o4[0], o4[1], o4[2], o4[3], o4[4] }, 1, s);
+    return .{ .tok = o5[0], .route = o3[1] };
 }
 
 /// One-kernel GPU Leviathan speculative rejection sampling across `rows` verify rows.
@@ -1246,8 +1377,8 @@ test "sampler draw: at every thread rung the kernel draws what the rule draws, a
     const had_error = mlx.errorPending();
     errdefer mlx.dropLatchedErrorUnless(had_error);
     const a = testing.allocator;
-    const was = mlx.engine.enabled;
-    mlx.engine.enabled = true;
+    const was = mlx.engine.isEnabled();
+    _ = mlx.engine.setEnabled(true);
     defer @import("test_support.zig").restoreEngine(was);
     const s = mlx.engine.stream();
     const st = ladder_cell.get();
@@ -1862,4 +1993,569 @@ test "splithunt2: sampler_draw launch/launchReject/hostDraw reject subnormal tem
         error.SamplerDrawUnsupported,
         rejectionVerdict(arr, arr, &.{0}, 0, 1e-40, 1.0, 1, 0.0, &.{.{ 1, 2, 3, 4, 5, 6 }}, s),
     );
+}
+
+test "sampler draw: getSd1Cfg keeps uncached configs alive past 12 slots" {
+    const saved = sd1_cfgs;
+    sd1_cfgs = @splat(@splat(null));
+    defer {
+        for (sd1_cfgs) |row| for (row) |item| if (item) |e| {
+            _ = mlx.mlx_fast_metal_kernel_config_free(e.value);
+        };
+        sd1_cfgs = saved;
+    }
+    var seen: [12]?*anyopaque = @splat(null);
+    for (0..15) |i| {
+        const key = Key{ .rows = 1, .vocab = @intCast(4096 + i), .dtype = .float32, .own = false, .tg = 256 };
+        const h1 = try getSd1Cfg(0, key, sd1_g * sd1_tg, sd1_tg, &.{ .{ .shape = &.{sd1_g}, .dt = .float32 }, .{ .shape = &.{sd1_g}, .dt = .uint32 } });
+        defer h1.deinit();
+        const h5 = try getSd1Cfg(4, key, 256, 256, &.{.{ .shape = &.{1}, .dt = .uint32 }});
+        defer h5.deinit();
+        try testing.expect(h1.cfg.ctx != h5.cfg.ctx);
+        if (i < 12) {
+            try testing.expect(!h1.owned);
+            try testing.expect(!h5.owned);
+            for (seen[0..i]) |prev| try testing.expect(prev != h1.cfg.ctx);
+            seen[i] = h1.cfg.ctx;
+        } else {
+            try testing.expect(h1.owned);
+            try testing.expect(h5.owned);
+        }
+    }
+}
+
+test "sampler draw: sub-ULP tail mass agrees across single-row, batched, and rejectionVerdict" {
+    try mlx.requireGpu();
+    const s = mlx.gpuStream();
+    const a = testing.allocator;
+    const V: usize = 4096;
+    const two = try a.alloc(f32, 2 * V);
+    defer a.free(two);
+    for (0..2) |layout| {
+        @memset(two, -std.math.inf(f32));
+        for (0..2) |r| {
+            const base = r * V;
+            if (layout == 0) {
+                two[base + 0] = 0.0;
+                two[base + 1] = -17.5;
+                two[base + 2] = -17.5;
+                two[base + 3] = -17.5;
+                two[base + 4] = 0.0;
+                two[base + 5] = -17.5;
+                two[base + 6] = -17.5;
+                two[base + 7] = -17.5;
+            } else {
+                two[base + 0] = 0.0;
+                two[base + 4] = 0.0;
+                for ([_]usize{ 128, 256, 384, 512, 640, 768 }) |idx| two[base + idx] = -17.5;
+            }
+        }
+        const one_arr = try mlx.newData(two.ptr, &[_]c_int{ 1, V }, .float32);
+        defer _ = mlx.mlx_array_free(one_arr);
+        const two_arr = try mlx.newData(two.ptr, &[_]c_int{ 2, V }, .float32);
+        defer _ = mlx.mlx_array_free(two_arr);
+        const key = [2]u32{ 0, 0 };
+
+        const r1 = try routed(one_arr, 1.0, 0.5, 0, 0.0, &.{key}, s);
+        defer {
+            _ = mlx.mlx_array_free(r1.tok);
+            _ = mlx.mlx_array_free(r1.route);
+        }
+        const r2 = try routed(two_arr, 1.0, 0.5, 0, 0.0, &.{ key, key }, s);
+        defer {
+            _ = mlx.mlx_array_free(r2.tok);
+            _ = mlx.mlx_array_free(r2.route);
+        }
+        try mlx.check(mlx.mlx_array_eval(r1.tok));
+        try mlx.check(mlx.mlx_array_eval(r2.tok));
+        const t1 = (try mlx.hostResult(u32, r1.tok, null))[0];
+        const t2 = try mlx.hostResult(u32, r2.tok, null);
+        try testing.expectEqual(t2[0], t1);
+        try testing.expectEqual(t2[0], t2[1]);
+        try testing.expectEqual(@as(u32, 4), t1);
+
+        // Identical draft/target rows must accept the single-row draw on rejectionVerdict too.
+        const rj = try rejectionVerdict(two_arr, one_arr, &.{ t1, 0 }, 1, 1.0, 0.5, 0, 0.0, &.{ .{ 0, 0, 1, 2, 3, 4 }, .{ 0, 0, 1, 2, 3, 4 } }, s);
+        defer _ = mlx.mlx_array_free(rj);
+        try mlx.check(mlx.mlx_array_eval(rj));
+        const rv = try mlx.hostResult(u32, rj, null);
+        try testing.expectEqual(@as(u32, 1), rv[0]);
+        try testing.expectEqual(t1, rv[1]);
+    }
+
+    // Multi-SIMD-group shortlist with do_k && do_p: separate correction scratch prevents ce2[0] aliasing.
+    {
+        @memset(two, -std.math.inf(f32));
+        for (0..64) |i| {
+            two[i] = 0.0;
+            two[V + i] = 0.0;
+        }
+        const one_arr = try mlx.newData(two.ptr, &[_]c_int{ 1, V }, .float32);
+        defer _ = mlx.mlx_array_free(one_arr);
+        const two_arr = try mlx.newData(two.ptr, &[_]c_int{ 2, V }, .float32);
+        defer _ = mlx.mlx_array_free(two_arr);
+        const key = [2]u32{ 9, 0 };
+        const r1 = try routed(one_arr, 1.0, 0.9625, 40, 0.0, &.{key}, s);
+        defer {
+            _ = mlx.mlx_array_free(r1.tok);
+            _ = mlx.mlx_array_free(r1.route);
+        }
+        const r2 = try routed(two_arr, 1.0, 0.9625, 40, 0.0, &.{ key, key }, s);
+        defer {
+            _ = mlx.mlx_array_free(r2.tok);
+            _ = mlx.mlx_array_free(r2.route);
+        }
+        try mlx.check(mlx.mlx_array_eval(r1.tok));
+        try mlx.check(mlx.mlx_array_eval(r2.tok));
+        const t1 = (try mlx.hostResult(u32, r1.tok, null))[0];
+        const t2 = try mlx.hostResult(u32, r2.tok, null);
+        try testing.expectEqual(@as(u32, 3), t1);
+        try testing.expectEqual(t1, t2[0]);
+        try testing.expectEqual(t1, t2[1]);
+    }
+
+    // Route-2 Neumaier parity: V=8192, top_p=0.2, 4b=20.0, 4b+1..3=2.5, rest -inf.
+    {
+        const V2: usize = 8192;
+        const buf = try a.alloc(f32, 2 * V2);
+        defer a.free(buf);
+        const order = try a.alloc(u32, V2);
+        defer a.free(order);
+        @memset(buf, -std.math.inf(f32));
+        for (0..1025) |b| {
+            buf[4 * b] = 20.0;
+            buf[V2 + 4 * b] = 20.0;
+            if (b < 1024) for (1..4) |o| {
+                buf[4 * b + o] = 2.5;
+                buf[V2 + 4 * b + o] = 2.5;
+            };
+        }
+        const one_arr = try mlx.newData(buf.ptr, &[_]c_int{ 1, V2 }, .float32);
+        defer _ = mlx.mlx_array_free(one_arr);
+        const two_arr = try mlx.newData(buf.ptr, &[_]c_int{ 2, V2 }, .float32);
+        defer _ = mlx.mlx_array_free(two_arr);
+        const key = [2]u32{ 0x288, 0x5eed };
+        const r1 = try routed(one_arr, 1.0, 0.2, 0, 0.0, &.{key}, s);
+        defer {
+            _ = mlx.mlx_array_free(r1.tok);
+            _ = mlx.mlx_array_free(r1.route);
+        }
+        const r2 = try routed(two_arr, 1.0, 0.2, 0, 0.0, &.{ key, key }, s);
+        defer {
+            _ = mlx.mlx_array_free(r2.tok);
+            _ = mlx.mlx_array_free(r2.route);
+        }
+        try mlx.check(mlx.mlx_array_eval(r1.tok));
+        try mlx.check(mlx.mlx_array_eval(r2.tok));
+        const t1 = (try mlx.hostResult(u32, r1.tok, null))[0];
+        const t2 = try mlx.hostResult(u32, r2.tok, null);
+        const want = hostDraw(buf[0..V2], order, 1.0, 0.2, 0, 0.0, key).id;
+        try testing.expectEqual(want, t1);
+        try testing.expectEqual(want, t2[0]);
+        try testing.expectEqual(want, t2[1]);
+        const rj = try rejectionVerdict(two_arr, one_arr, &.{ t1, 0 }, 1, 1.0, 0.2, 0, 0.0, &.{ .{ 0, 0, 1, 2, 3, 4 }, .{ 0, 0, 1, 2, 3, 4 } }, s);
+        defer _ = mlx.mlx_array_free(rj);
+        try mlx.check(mlx.mlx_array_eval(rj));
+        const rv = try mlx.hostResult(u32, rj, null);
+        try testing.expectEqual(@as(u32, 1), rv[0]);
+        try testing.expectEqual(t1, rv[1]);
+    }
+
+    // Loop many keys over V=4096 top_k=40 top_p=0.5 (ids 0..31=0, 32=5, 33..39=0).
+    {
+        @memset(two, -std.math.inf(f32));
+        for (0..40) |i| two[i] = if (i == 32) 5.0 else 0.0;
+        const one_arr = try mlx.newData(two.ptr, &[_]c_int{ 1, V }, .float32);
+        defer _ = mlx.mlx_array_free(one_arr);
+        for (0..1024) |ki| {
+            const k = [2]u32{ @intCast(ki), 0x9e37_79b9 };
+            const r1 = try rows(one_arr, 1.0, 0.5, 40, 0.0, &.{k}, s);
+            defer _ = mlx.mlx_array_free(r1);
+            try mlx.check(mlx.mlx_array_eval(r1));
+            try testing.expectEqual(@as(u32, 32), (try mlx.hostResult(u32, r1, null))[0]);
+        }
+    }
+
+    // SD1 branches: top_k+top_p descent (total > TG), fewer than top_k finite logits, and min_p alone.
+    // Each key is chosen so removing the filter or shifting the tie boundary changes the winner.
+    {
+        const order = try a.alloc(u32, V);
+        defer a.free(order);
+        // (a) 2000 ties at 0.0 with top_k=1500, top_p=0.5 -> forces top_k+top_p descent (winner 749).
+        @memset(two, -std.math.inf(f32));
+        for (0..2000) |i| two[i] = 0.0;
+        const tie_arr = try mlx.newData(two.ptr, &[_]c_int{ 1, V }, .float32);
+        defer _ = mlx.mlx_array_free(tie_arr);
+        const ka = [2]u32{ 0x34be8, 0x1234_5678 };
+        const ra = try rows(tie_arr, 1.0, 0.5, 1500, 0.0, &.{ka}, s);
+        defer _ = mlx.mlx_array_free(ra);
+        try mlx.check(mlx.mlx_array_eval(ra));
+        try testing.expectEqual(hostDraw(two[0..V], order, 1.0, 0.5, 1500, 0.0, ka).id, (try mlx.hostResult(u32, ra, null))[0]);
+        // (b) 10 finite logits with top_k=40 (grammar-masked draw: total=0 in histogram, winner 49).
+        @memset(two, -std.math.inf(f32));
+        for (0..10) |i| two[i * 7] = @as(f32, @floatFromInt(i)) * 0.3;
+        const gm_arr = try mlx.newData(two.ptr, &[_]c_int{ 1, V }, .float32);
+        defer _ = mlx.mlx_array_free(gm_arr);
+        const kb = [2]u32{ 0xe, 0x1234_5678 };
+        const rb = try rows(gm_arr, 1.0, 0.95, 40, 0.0, &.{kb}, s);
+        defer _ = mlx.mlx_array_free(rb);
+        try mlx.check(mlx.mlx_array_eval(rb));
+        try testing.expectEqual(hostDraw(two[0..V], order, 1.0, 0.95, 40, 0.0, kb).id, (try mlx.hostResult(u32, rb, null))[0]);
+        // (c) min_p alone (top_p=1.0, top_k=0, min_p=0.1, winner 36).
+        for (0..V) |i| two[i] = -@as(f32, @floatFromInt(i)) * 0.01;
+        const mp_arr = try mlx.newData(two.ptr, &[_]c_int{ 1, V }, .float32);
+        defer _ = mlx.mlx_array_free(mp_arr);
+        const kc = [2]u32{ 0x15, 0x1234_5678 };
+        const rc = try rows(mp_arr, 1.0, 1.0, 0, 0.1, &.{kc}, s);
+        defer _ = mlx.mlx_array_free(rc);
+        try mlx.check(mlx.mlx_array_eval(rc));
+        try testing.expectEqual(hostDraw(two[0..V], order, 1.0, 1.0, 0, 0.1, kc).id, (try mlx.hostResult(u32, rc, null))[0]);
+    }
+}
+
+test "sampler draw: single-row SD1 covers min_p, bf16/f16, TG=512/256, and V>=65536" {
+    try mlx.requireGpu();
+    const s = mlx.gpuStream();
+    const a = testing.allocator;
+    const key = [2]u32{ 0x1357_9bdf, 0x2468_ace0 };
+    defer ladderForTest(std.math.maxInt(usize));
+
+    // (a) min_p > 0 on route=1 (peaked) and route=2 (flat plateau) at V=4096.
+    {
+        const V: usize = 4096;
+        const buf = try a.alloc(f32, 2 * V);
+        defer a.free(buf);
+        const order = try a.alloc(u32, V);
+        defer a.free(order);
+        for (0..V) |i| buf[i] = if (i < 4) 6.0 - @as(f32, @floatFromInt(i)) * 0.2 else -@as(f32, @floatFromInt(i)) * 0.01;
+        @memcpy(buf[V .. 2 * V], buf[0..V]);
+        const one_arr = try mlx.newData(buf.ptr, &[_]c_int{ 1, V }, .float32);
+        defer _ = mlx.mlx_array_free(one_arr);
+        const two_arr = try mlx.newData(buf.ptr, &[_]c_int{ 2, V }, .float32);
+        defer _ = mlx.mlx_array_free(two_arr);
+        const r1 = try rows(one_arr, 1.0, 0.95, 0, 0.15, &.{key}, s);
+        defer _ = mlx.mlx_array_free(r1);
+        const r2 = try rows(two_arr, 1.0, 0.95, 0, 0.15, &.{ key, key }, s);
+        defer _ = mlx.mlx_array_free(r2);
+        try mlx.check(mlx.mlx_array_eval(r1));
+        try mlx.check(mlx.mlx_array_eval(r2));
+        const want = hostDraw(buf[0..V], order, 1.0, 0.95, 0, 0.15, key).id;
+        try testing.expectEqual(want, (try mlx.hostResult(u32, r1, null))[0]);
+        try testing.expectEqual(want, (try mlx.hostResult(u32, r2, null))[0]);
+
+        // Flat plateau -> route=2 -> p4/p5 with min_p > 0.
+        for (0..V) |i| buf[i] = -@as(f32, @floatFromInt(i % 2000)) * 0.0001;
+        const f1_arr = try mlx.newData(buf.ptr, &[_]c_int{ 1, V }, .float32);
+        defer _ = mlx.mlx_array_free(f1_arr);
+        const rf = try routed(f1_arr, 1.0, 0.95, 0, 0.1, &.{key}, s);
+        defer {
+            _ = mlx.mlx_array_free(rf.tok);
+            _ = mlx.mlx_array_free(rf.route);
+        }
+        try mlx.check(mlx.mlx_array_eval(rf.tok));
+        try mlx.check(mlx.mlx_array_eval(rf.route));
+        const want_f = hostDraw(buf[0..V], order, 1.0, 0.95, 0, 0.1, key).id;
+        try testing.expectEqual(want_f, (try mlx.hostResult(u32, rf.tok, null))[0]);
+        try testing.expectEqual(@as(u32, 2), (try mlx.hostResult(u32, rf.route, null))[0]);
+
+        // (b) bf16 and f16 filtered draws on SD1.
+        for ([_]mlx.mlx_dtype{ .bfloat16, .float16 }) |dt| {
+            var cast = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(cast);
+            try mlx.check(mlx.mlx_astype(&cast, f1_arr, dt, s));
+            var rt = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(rt);
+            try mlx.check(mlx.mlx_astype(&rt, cast, .float32, s));
+            try mlx.check(mlx.mlx_array_eval(rt));
+            const host_rt = try mlx.hostResult(f32, rt, null);
+            const rdt = try rows(cast, 1.0, 0.9, 0, 0.05, &.{key}, s);
+            defer _ = mlx.mlx_array_free(rdt);
+            try mlx.check(mlx.mlx_array_eval(rdt));
+            const want_dt = hostDraw(host_rt, order, 1.0, 0.9, 0, 0.05, key).id;
+            try testing.expectEqual(want_dt, (try mlx.hostResult(u32, rdt, null))[0]);
+        }
+
+        // (c) TG=512 and TG=256 rungs on SD1 p3/p5.
+        for ([_]usize{ 512, 256 }) |tg| {
+            ladderForTest(tg);
+            const rtg = try routed(f1_arr, 1.0, 0.95, 0, 0.1, &.{key}, s);
+            defer {
+                _ = mlx.mlx_array_free(rtg.tok);
+                _ = mlx.mlx_array_free(rtg.route);
+            }
+            try mlx.check(mlx.mlx_array_eval(rtg.tok));
+            try testing.expectEqual(want_f, (try mlx.hostResult(u32, rtg.tok, null))[0]);
+        }
+    }
+
+    // (d) V=70000 (>= 65536) exercises multi-iteration strided loops in SD1 p1..p5.
+    {
+        ladderForTest(std.math.maxInt(usize));
+        const V: usize = 70000;
+        const buf = try a.alloc(f32, 2 * V);
+        defer a.free(buf);
+        const order = try a.alloc(u32, V);
+        defer a.free(order);
+        for (0..V) |i| buf[i] = -@as(f32, @floatFromInt(i % 4096)) * 0.002;
+        buf[69999] = 4.0;
+        buf[65540] = 3.9;
+        @memcpy(buf[V .. 2 * V], buf[0..V]);
+        const one_arr = try mlx.newData(buf.ptr, &[_]c_int{ 1, V }, .float32);
+        defer _ = mlx.mlx_array_free(one_arr);
+        const two_arr = try mlx.newData(buf.ptr, &[_]c_int{ 2, V }, .float32);
+        defer _ = mlx.mlx_array_free(two_arr);
+        for ([_]struct { p: f32, mp: f32 }{ .{ .p = 1.0, .mp = 0.0 }, .{ .p = 0.95, .mp = 0.01 } }) |tc| {
+            const r1 = try rows(one_arr, 1.0, tc.p, 0, tc.mp, &.{key}, s);
+            defer _ = mlx.mlx_array_free(r1);
+            const r2 = try rows(two_arr, 1.0, tc.p, 0, tc.mp, &.{ key, key }, s);
+            defer _ = mlx.mlx_array_free(r2);
+            try mlx.check(mlx.mlx_array_eval(r1));
+            try mlx.check(mlx.mlx_array_eval(r2));
+            const want = hostDraw(buf[0..V], order, 1.0, tc.p, 0, tc.mp, key).id;
+            try testing.expectEqual(want, (try mlx.hostResult(u32, r1, null))[0]);
+            try testing.expectEqual(want, (try mlx.hostResult(u32, r2, null))[0]);
+        }
+    }
+}
+
+test "sampler draw: SD1 P3/P5 tie-prefix nucleus parity matches batched and rejection across all TG rungs" {
+    try mlx.requireGpu();
+    const had_error = mlx.errorPending();
+    errdefer mlx.dropLatchedErrorUnless(had_error);
+    const s = mlx.gpuStream();
+    const a = testing.allocator;
+    defer ladderForTest(std.math.maxInt(usize));
+
+    const V: usize = 4096;
+    const buf = try a.alloc(f32, 2 * V);
+    defer a.free(buf);
+    const order = try a.alloc(u32, V);
+    defer a.free(order);
+
+    // (a) SD1_P3 shortlist vs batched/rejection radix descent on a 255-way tied nucleus boundary.
+    // Plain sequential f32 addition drifts below `lim` at id 240, whereas `s_gt + float(tie_before) * e_tau`
+    // matches batched/rejection and hostDraw (id 45).
+    {
+        buf[0] = 0.0;
+        for (1..256) |i| buf[i] = -0.25;
+        for (256..V) |i| buf[i] = -0.75;
+        @memcpy(buf[V .. 2 * V], buf[0..V]);
+        const one_arr = try mlx.newData(buf.ptr, &[_]c_int{ 1, V }, .float32);
+        defer _ = mlx.mlx_array_free(one_arr);
+        const two_arr = try mlx.newData(buf.ptr, &[_]c_int{ 2, V }, .float32);
+        defer _ = mlx.mlx_array_free(two_arr);
+
+        const top_p: f32 = 0.9375678896903992;
+        const key = [2]u32{ 127, 0 };
+        const want = hostDraw(buf[0..V], order, 1.0, top_p, 256, 0.0, key).id;
+        try testing.expectEqual(@as(u32, 45), want);
+
+        for ([_]usize{ 1024, 512, 256 }) |tg| {
+            ladderForTest(tg);
+            const r1 = try routed(one_arr, 1.0, top_p, 256, 0.0, &.{key}, s);
+            defer {
+                _ = mlx.mlx_array_free(r1.tok);
+                _ = mlx.mlx_array_free(r1.route);
+            }
+            const r2 = try routed(two_arr, 1.0, top_p, 256, 0.0, &.{ key, key }, s);
+            defer {
+                _ = mlx.mlx_array_free(r2.tok);
+                _ = mlx.mlx_array_free(r2.route);
+            }
+            try mlx.check(mlx.mlx_array_eval(r1.tok));
+            try mlx.check(mlx.mlx_array_eval(r1.route));
+            try mlx.check(mlx.mlx_array_eval(r2.tok));
+            const t1 = (try mlx.hostResult(u32, r1.tok, null))[0];
+            const rt1 = (try mlx.hostResult(u32, r1.route, null))[0];
+            const t2 = try mlx.hostResult(u32, r2.tok, null);
+            try testing.expectEqual(@as(u32, 1), rt1);
+            try testing.expectEqual(want, t1);
+            try testing.expectEqual(want, t2[0]);
+            try testing.expectEqual(want, t2[1]);
+
+            const rj = try rejectionVerdict(two_arr, one_arr, &.{ t1, 0 }, 1, 1.0, top_p, 256, 0.0, &.{ .{ 0, 0, 1, 2, key[0], key[1] }, .{ 0, 0, 1, 2, key[0], key[1] } }, s);
+            defer _ = mlx.mlx_array_free(rj);
+            try mlx.check(mlx.mlx_array_eval(rj));
+            const rv = try mlx.hostResult(u32, rj, null);
+            try testing.expectEqual(@as(u32, 1), rv[0]);
+            try testing.expectEqual(t1, rv[1]);
+            try testing.expectEqual(want, rv[3]);
+
+            // Excluded boundary token 240 must be rejected (0 support).
+            const rj_ex = try rejectionVerdict(two_arr, one_arr, &.{ 240, 0 }, 1, 1.0, top_p, 256, 0.0, &.{ .{ 0, 0, 1, 2, key[0], key[1] }, .{ 0, 0, 1, 2, key[0], key[1] } }, s);
+            defer _ = mlx.mlx_array_free(rj_ex);
+            try mlx.check(mlx.mlx_array_eval(rj_ex));
+            const rv_ex = try mlx.hostResult(u32, rj_ex, null);
+            try testing.expectEqual(@as(u32, 0), rv_ex[0]);
+            try testing.expectEqual(want, rv_ex[3]);
+        }
+    }
+
+    // (b) SD1_P5 shortlist (route 2) with 1100 items in bin 0 and a 255-way tied nucleus boundary in bin 1
+    // (`span_cnt = 255 <= TG` across all 3 TG rungs), using boundary-sensitive keys:
+    // - `{3597, 0}` draws 1260 (detects excluding last retained tie)
+    // - `{15035, 0}` draws 837 (detects erroneously including 1261, which would win)
+    {
+        @memset(buf, -std.math.inf(f32));
+        buf[0] = 0.0;
+        for (1..1100) |i| buf[i] = -0.1;
+        for (1100..1355) |i| buf[i] = -0.75;
+        @memcpy(buf[V .. 2 * V], buf[0..V]);
+        const one_arr = try mlx.newData(buf.ptr, &[_]c_int{ 1, V }, .float32);
+        defer _ = mlx.mlx_array_free(one_arr);
+        const two_arr = try mlx.newData(buf.ptr, &[_]c_int{ 2, V }, .float32);
+        defer _ = mlx.mlx_array_free(two_arr);
+
+        const top_p: f32 = 0.96;
+        for ([_]struct { key: [2]u32, want: u32 }{
+            .{ .key = .{ 3597, 0 }, .want = 1260 },
+            .{ .key = .{ 15035, 0 }, .want = 837 },
+        }) |tc| {
+            try testing.expectEqual(tc.want, hostDraw(buf[0..V], order, 1.0, top_p, 0, 0.0, tc.key).id);
+            for ([_]usize{ 1024, 512, 256 }) |tg| {
+                ladderForTest(tg);
+                const r1 = try routed(one_arr, 1.0, top_p, 0, 0.0, &.{tc.key}, s);
+                defer {
+                    _ = mlx.mlx_array_free(r1.tok);
+                    _ = mlx.mlx_array_free(r1.route);
+                }
+                const r2 = try routed(two_arr, 1.0, top_p, 0, 0.0, &.{ tc.key, tc.key }, s);
+                defer {
+                    _ = mlx.mlx_array_free(r2.tok);
+                    _ = mlx.mlx_array_free(r2.route);
+                }
+                try mlx.check(mlx.mlx_array_eval(r1.tok));
+                try mlx.check(mlx.mlx_array_eval(r1.route));
+                try mlx.check(mlx.mlx_array_eval(r2.tok));
+                const t1 = (try mlx.hostResult(u32, r1.tok, null))[0];
+                const rt1 = (try mlx.hostResult(u32, r1.route, null))[0];
+                const t2 = try mlx.hostResult(u32, r2.tok, null);
+                try testing.expectEqual(@as(u32, 2), rt1);
+                try testing.expectEqual(tc.want, t1);
+                try testing.expectEqual(tc.want, t2[0]);
+                try testing.expectEqual(tc.want, t2[1]);
+
+                const rj = try rejectionVerdict(two_arr, one_arr, &.{ t1, 0 }, 1, 1.0, top_p, 0, 0.0, &.{ .{ 0, 0, 1, 2, tc.key[0], tc.key[1] }, .{ 0, 0, 1, 2, tc.key[0], tc.key[1] } }, s);
+                defer _ = mlx.mlx_array_free(rj);
+                try mlx.check(mlx.mlx_array_eval(rj));
+                const rv = try mlx.hostResult(u32, rj, null);
+                try testing.expectEqual(@as(u32, 1), rv[0]);
+                try testing.expectEqual(t1, rv[1]);
+                try testing.expectEqual(tc.want, rv[3]);
+            }
+        }
+    }
+
+    // (c) Large-vocab radix-vs-shortlist compensated prefix parity (V=262144):
+    // IDs 0..255 sit in one thread's stripe at TG=1024; uncompensated radix bucket sums drift below `lim` at
+    // ID 254 (drawing 254), whereas Neumaier-compensated radix matches SD1 shortlist and hostDraw (233).
+    {
+        const V3: usize = 262144;
+        const buf3 = try a.alloc(f32, 2 * V3);
+        defer a.free(buf3);
+        const order3 = try a.alloc(u32, V3);
+        defer a.free(order3);
+        buf3[0] = 0.0;
+        for (1..254) |i| buf3[i] = -0.25;
+        buf3[254] = -0.45;
+        buf3[255] = -0.45;
+        for (256..V3) |i| buf3[i] = -0.75;
+        @memcpy(buf3[V3 .. 2 * V3], buf3[0..V3]);
+        const one_arr = try mlx.newData(buf3.ptr, &[_]c_int{ 1, V3 }, .float32);
+        defer _ = mlx.mlx_array_free(one_arr);
+        const two_arr = try mlx.newData(buf3.ptr, &[_]c_int{ 2, V3 }, .float32);
+        defer _ = mlx.mlx_array_free(two_arr);
+
+        const top_p: f32 = 0.9936;
+        const key = [2]u32{ 448, 0 };
+        const want = hostDraw(buf3[0..V3], order3, 1.0, top_p, 256, 0.0, key).id;
+        try testing.expectEqual(@as(u32, 233), want);
+
+        for ([_]usize{ 1024, 512, 256 }) |tg| {
+            ladderForTest(tg);
+            const r1 = try routed(one_arr, 1.0, top_p, 256, 0.0, &.{key}, s);
+            defer {
+                _ = mlx.mlx_array_free(r1.tok);
+                _ = mlx.mlx_array_free(r1.route);
+            }
+            const r2 = try routed(two_arr, 1.0, top_p, 256, 0.0, &.{ key, key }, s);
+            defer {
+                _ = mlx.mlx_array_free(r2.tok);
+                _ = mlx.mlx_array_free(r2.route);
+            }
+            try mlx.check(mlx.mlx_array_eval(r1.tok));
+            try mlx.check(mlx.mlx_array_eval(r1.route));
+            try mlx.check(mlx.mlx_array_eval(r2.tok));
+            try mlx.check(mlx.mlx_array_eval(r2.route));
+            const t1 = (try mlx.hostResult(u32, r1.tok, null))[0];
+            const rt1 = (try mlx.hostResult(u32, r1.route, null))[0];
+            const t2 = try mlx.hostResult(u32, r2.tok, null);
+            const rt2 = try mlx.hostResult(u32, r2.route, null);
+            try testing.expectEqual(@as(u32, 1), rt1);
+            try testing.expectEqual(@as(u32, 2), rt2[0]);
+            try testing.expectEqual(want, t1);
+            try testing.expectEqual(want, t2[0]);
+            try testing.expectEqual(want, t2[1]);
+
+            const rj = try rejectionVerdict(two_arr, one_arr, &.{ 254, 0 }, 1, 1.0, top_p, 256, 0.0, &.{ .{ 0, 0, 1, 2, key[0], key[1] }, .{ 0, 0, 1, 2, key[0], key[1] } }, s);
+            defer _ = mlx.mlx_array_free(rj);
+            try mlx.check(mlx.mlx_array_eval(rj));
+            const rv = try mlx.hostResult(u32, rj, null);
+            try testing.expectEqual(@as(u32, 0), rv[0]);
+            try testing.expectEqual(want, rv[3]);
+        }
+    }
+
+    // (d) SD1_P4 -> SD1_P5 compensated `(tot_s, tot_c)` handoff parity (V=4096):
+    // Rounding `s_above[gid]` to a single float before P5 drops compensation and lets excluded ID 3 slip
+    // below `pz` (drawing 3), whereas passing `2 * sd1_g` `(tot_s, tot_c)` pairs matches host/batched/rejection (0).
+    {
+        @memset(buf, -std.math.inf(f32));
+        buf[0] = 0.0;
+        buf[1] = -8.02;
+        buf[2] = -8.69;
+        buf[3] = -8.8;
+        for (4..1104) |i| buf[i] = -8.95;
+        @memcpy(buf[V .. 2 * V], buf[0..V]);
+        const one_arr = try mlx.newData(buf.ptr, &[_]c_int{ 1, V }, .float32);
+        defer _ = mlx.mlx_array_free(one_arr);
+        const two_arr = try mlx.newData(buf.ptr, &[_]c_int{ 2, V }, .float32);
+        defer _ = mlx.mlx_array_free(two_arr);
+
+        const top_p: f32 = 0.8750509023666382;
+        const key = [2]u32{ 3081, 0 };
+        const want = hostDraw(buf[0..V], order, 1.0, top_p, 0, 0.0, key).id;
+        try testing.expectEqual(@as(u32, 0), want);
+
+        for ([_]usize{ 1024, 512, 256 }) |tg| {
+            ladderForTest(tg);
+            const r1 = try routed(one_arr, 1.0, top_p, 0, 0.0, &.{key}, s);
+            defer {
+                _ = mlx.mlx_array_free(r1.tok);
+                _ = mlx.mlx_array_free(r1.route);
+            }
+            const r2 = try routed(two_arr, 1.0, top_p, 0, 0.0, &.{ key, key }, s);
+            defer {
+                _ = mlx.mlx_array_free(r2.tok);
+                _ = mlx.mlx_array_free(r2.route);
+            }
+            try mlx.check(mlx.mlx_array_eval(r1.tok));
+            try mlx.check(mlx.mlx_array_eval(r1.route));
+            try mlx.check(mlx.mlx_array_eval(r2.tok));
+            const t1 = (try mlx.hostResult(u32, r1.tok, null))[0];
+            const rt1 = (try mlx.hostResult(u32, r1.route, null))[0];
+            const t2 = try mlx.hostResult(u32, r2.tok, null);
+            try testing.expectEqual(@as(u32, 2), rt1);
+            try testing.expectEqual(want, t1);
+            try testing.expectEqual(want, t2[0]);
+            try testing.expectEqual(want, t2[1]);
+
+            const rj = try rejectionVerdict(two_arr, one_arr, &.{ 3, 0 }, 1, 1.0, top_p, 0, 0.0, &.{ .{ 0, 0, 1, 2, key[0], key[1] }, .{ 0, 0, 1, 2, key[0], key[1] } }, s);
+            defer _ = mlx.mlx_array_free(rj);
+            try mlx.check(mlx.mlx_array_eval(rj));
+            const rv = try mlx.hostResult(u32, rj, null);
+            try testing.expectEqual(@as(u32, 0), rv[0]);
+            try testing.expectEqual(want, rv[3]);
+        }
+    }
 }

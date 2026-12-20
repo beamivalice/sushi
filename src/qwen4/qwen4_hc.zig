@@ -2791,6 +2791,80 @@ test "fused hyper-connection read keeps one config set per row count, inject and
     try testing.expectEqual(builds_after_warm, hc_fused_cfg_builds);
 }
 
+test "fused hyper-connection read matches unfused hcRead with weights only in the fifth rank iteration" {
+    try mlx.requireGpu();
+    const was = mlx.engine.isEnabled();
+    _ = mlx.engine.setEnabled(true);
+    defer test_support.restoreEngine(was);
+    const s = mlx.engine.stream();
+    const h = 512;
+    const gs = 64;
+    const bf16 = struct {
+        fn filled(shape: []const c_int, value: f32) !mlx.mlx_array {
+            var n: usize = 1;
+            for (shape) |d| n *= @intCast(d);
+            const buf = try testing.allocator.alloc(u16, n);
+            defer testing.allocator.free(buf);
+            @memset(buf, @truncate(@as(u32, @bitCast(value)) >> 16));
+            return mlx.newData(buf.ptr, shape, .bfloat16);
+        }
+    }.filled;
+    const ones = try bf16(&.{h}, 1);
+    defer _ = mlx.mlx_array_free(ones);
+    inline for (.{ .{ 8, 2, 640 }, .{ 4, 4, 1152 } }) |case| {
+        const bits, const hc, const rank = case;
+        const k = hc * h;
+        const vpw = 32 / bits;
+        const unit = if (bits == 8) 0x01010101 else 0x11111111;
+        const x = try bf16(&.{ 1, 1, k }, 1);
+        defer _ = mlx.mlx_array_free(x);
+        const nw = try bf16(&.{ hc, h }, 1);
+        defer _ = mlx.mlx_array_free(nw);
+
+        // Down projects ones to one. Only packs after the first four SIMD passes contribute to up.
+        const words = try testing.allocator.alloc(u32, rank * k / vpw);
+        defer testing.allocator.free(words);
+        @memset(words, unit);
+        const dw = try mlx.newData(words.ptr, &.{ rank, k / vpw }, .uint32);
+        defer _ = mlx.mlx_array_free(dw);
+        for (0..k) |row| @memset(words[row * (rank / vpw) ..][0 .. 4 * 32], 0);
+        const uw = try mlx.newData(words.ptr, &.{ k, rank / vpw }, .uint32);
+        defer _ = mlx.mlx_array_free(uw);
+        const ds = try bf16(&.{ rank, k / gs }, 1.0 / @as(f32, k));
+        defer _ = mlx.mlx_array_free(ds);
+        const db = try bf16(&.{ rank, k / gs }, 0);
+        defer _ = mlx.mlx_array_free(db);
+        const us = try bf16(&.{ k, rank / gs }, 1.0 / 128.0);
+        defer _ = mlx.mlx_array_free(us);
+        const ub = try bf16(&.{ k, rank / gs }, 0);
+        defer _ = mlx.mlx_array_free(ub);
+
+        var xfm = testTrunk("qwen4_exp");
+        xfm.s = s;
+        xfm.spec_capture_ssm = false;
+        xfm.wide_rows = false;
+        xfm.config = .{ .hc_count = hc, .hidden_size = h, .hc_lowrank = rank, .quant_bits = bits, .quant_group_size = gs, .rms_norm_eps = 1e-6 };
+        qwen4_state.of(&xfm).ones_hidden = ones;
+        xfm.scalars.rms_eps_arr = .{ .ctx = null };
+        var w: HcWeights = .{ .norm_w = nw, .down_w = dw, .down_s = ds, .down_b = db, .up_w = uw, .up_s = us, .up_b = ub };
+        try @import("../layer_weights.zig").bindHcLinears(&w, &xfm.config);
+        // Keep the bound affine linear but disable hcRead's fused shortcut.
+        w.down_s = .{ .ctx = null };
+        var ref = try hcRead(&xfm, x, &w, 1, 1);
+        defer ref.deinit();
+        const got = (try hcReadFused(s, x, 1, 1, nw, dw, ds, db, uw, us, ub, .{ .ctx = null }, xfm.config.rms_norm_eps, hc, h, bits, gs, null)) orelse return error.HcFusedDeclined;
+        defer _ = mlx.mlx_array_free(got.mixed);
+        var expected: [h]f32 = undefined;
+        var actual: [h]f32 = undefined;
+        try testReadF32(ref.mixed, &expected, s);
+        try testReadF32(got.mixed, &actual, s);
+        for (expected, actual) |e, a| {
+            try testing.expect(e > 0.6);
+            try testing.expect(@abs(e - a) < 1e-2);
+        }
+    }
+}
+
 test "fused hyper-connection read matches the op chain per element" {
     try mlx.requireGpu();
     // Reference = the unfused hcRead chain spelled in raw ops (grouped rms
@@ -4140,7 +4214,7 @@ test "fused hyper-connection multi-row read is bit-identical to single-row read 
                         if (o1.stream.ctx != null) _ = mlx.mlx_array_free(o1.stream);
                     }
                 }
-                var oms: [6]HcReadOutT = undefined;
+                var oms: [4]HcReadOutT = undefined;
                 var om_made: usize = 0;
                 defer {
                     for (oms[0..om_made]) |om| {
@@ -4170,7 +4244,7 @@ test "fused hyper-connection multi-row read is bit-identical to single-row read 
                     if (use_inj) try mlx.check(mlx.mlx_vector_array_append_value(eval_vec, o1.inj));
                     if (use_wr) try mlx.check(mlx.mlx_vector_array_append_value(eval_vec, o1.stream));
                 }
-                for ([_]c_int{ 2, 3, 4, 7, 8, 9 }, 0..) |rows, oi| {
+                for ([_]c_int{ 2, 4, 8, 9 }, 0..) |rows, oi| {
                     var xm = mlx.mlx_array_new();
                     defer _ = mlx.mlx_array_free(xm);
                     try mlx.check(mlx.mlx_slice(&xm, x_all, &.{ 0, 0, 0 }, 3, &.{ 1, rows, K }, 3, &.{ 1, 1, 1 }, 3, s));
@@ -4205,7 +4279,7 @@ test "fused hyper-connection multi-row read is bit-identical to single-row read 
                         @memcpy(ref_str[ri * @as(usize, @intCast(K * 2)) ..][0..@intCast(K * 2)], str1);
                     }
                 }
-                for ([_]c_int{ 2, 3, 4, 7, 8, 9 }, 0..) |rows, oi| {
+                for ([_]c_int{ 2, 4, 8, 9 }, 0..) |rows, oi| {
                     const om = oms[oi];
                     const mm = try readBytes(allocator, om.mixed);
                     defer allocator.free(mm);

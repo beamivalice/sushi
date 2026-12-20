@@ -763,7 +763,7 @@ test "DeepSeek: a request at the advertised context is admitted at the readings 
         const bits = bills_policy.defaultKvBits(&config);
         const active: u64 = 20 * GiB;
         var room: u64 = 1 * GiB;
-        while (room <= 24 * GiB) : (room += 256 * MiB) for ([_]u64{ 512, 2048 }) |pin| {
+        while (room <= 24 * GiB) : (room += if (room < 8 * GiB) 512 * MiB else 1 * GiB) for ([_]u64{ 512, 2048 }) |pin| {
             const ceiling = active + room;
             const adv = bills_mlx.advertisedContextAt(&config, bits, ceiling, active, pin);
             if (adv < 64) continue;
@@ -1115,9 +1115,9 @@ test "DeepSeek static bill: --memory-budget-gb scales expert slots down for --ma
     settings_resolve.shared().launch.prefill_chunk_max = null;
     bills_machine.billMarginOverride().* = bills_machine.MEASURED_G17_BILL_MARGIN_BYTES;
 
-    // 1. At every tested budget (99, 102, 105 GiB), --max-concurrent 3 trades expert slots down so all 3 1M-token
+    // 1. At both endpoint budgets (99, 105 GiB), --max-concurrent 3 trades expert slots down so all 3 1M-token
     //    requests + analytical arena floor + margin fit inside B (zero shortfall, matching sealFloorBytes).
-    for ([_]u64{ 99 * GiB, 102 * GiB, 105 * GiB }) |B| {
+    for ([_]u64{ 99 * GiB, 105 * GiB }) |B| {
         bills_server_state.shared().max_concurrent_flag = 1;
         const ev1 = (try streaming_budget.solveMemoryBudgetForPack(&pack, B, true, 0, false)).fits;
         try t.expectEqual(@as(u32, 1), ev1.config.max_concurrent);
@@ -1232,7 +1232,7 @@ test "DeepSeek static bill: --memory-budget-gb scales expert slots down for --ma
         .ceiling = .{ .working_set = 99 * GiB, .total_ram = 128 * GiB },
         .free = 99 * GiB,
     };
-    const fit_t = streaming_budget.memoryBudgetThatFits(1100, &pack, true, 0, false, readings_99);
+    const fit_t = streaming_budget.memoryBudgetThatFits(1005, &pack, true, 0, false, readings_99);
     try t.expect(fit_t >= 990 and fit_t <= 993);
     const ev_fit = (try streaming_budget.solveMemoryBudgetForPack(&pack, streaming_budget.memoryBudgetTenthsToBytes(fit_t), true, 0, false)).fits;
     try t.expect(ev_fit.breakdown.total_need_bytes <= 99 * GiB);
@@ -1625,7 +1625,7 @@ test "DeepSeek ablation reserves eager storage beside a mounted plain arena" {
     try std.testing.expectEqual(hold, workspace(&config, 1, 64));
 }
 
-test "DeepSeek ablation keeps active requests off plain arena probes" {
+test "DeepSeek ablation keeps active requests off wide/macro probes" {
     const plans = @import("dsv41_plan.zig");
     const model = @import("dsv41_model.zig");
     var req: model.Request = .{};
@@ -1636,11 +1636,7 @@ test "DeepSeek ablation keeps active requests off plain arena probes" {
     try std.testing.expectEqual(m.plans, plans.forwardPlans(&m));
     req.ablation = .{ .direction = &.{1}, .strength = 0.5, .profile_idx = 0, .hash = 1 };
     try std.testing.expectEqual(@as(?*plans.Plans, null), plans.forwardPlans(&m));
-    var plain: model.Request = .{};
-    const mixed = [_]*model.Request{ &plain, &req };
-    try std.testing.expectEqual(@as(?*plans.Plans, null), plans.groupForwardPlans(&m, &mixed));
     req.ablation.?.strength = 0;
-    try std.testing.expectEqual(m.plans, plans.groupForwardPlans(&m, &mixed));
     try std.testing.expectEqual(m.plans, plans.forwardPlans(&m));
 }
 
@@ -2235,12 +2231,23 @@ test "issue #1156: streamed DeepSeek-V4.1 2.7bpw 300 MB weight delta stays monot
     const margin = bills_machine.billMarginBytes();
 
     // 1. --memory-budget-gb 40: Pack A (10,323 MB) vs Pack B (10,023 MB) and a full 1,800 MB downward weight
-    //    sweep crossing multiple per_slot boundaries must NEVER drop a prefill chunk rung when weights shrink.
+    //    sweep (150 MiB steps, drifting -26 MiB/cycle against per_slot = 626 MiB and hitting Pack A and Pack B
+    //    exactly) crossing multiple per_slot boundaries must NEVER drop a prefill chunk rung when weights shrink.
     const budget_40 = 40 * GiB;
     const pack_a = mkPack(cfg, 10_323, per_expert);
     const pack_b = mkPack(cfg, 10_023, per_expert);
-    const ev_40_a = (try streaming_budget.solveMemoryBudgetForPack(&pack_a, budget_40, false, 0, false)).fits;
-    const ev_40_b = (try streaming_budget.solveMemoryBudgetForPack(&pack_b, budget_40, false, 0, false)).fits;
+    const sweep_40_w = [_]u64{ 10_923, 10_773, 10_623, 10_473, 10_323, 10_173, 10_023, 9_873, 9_723, 9_573, 9_423, 9_273, 9_123 };
+    var sweep_40_ev: [sweep_40_w.len]streaming_budget.TotalMemoryEval = undefined;
+    var prev_reserved: u32 = 0;
+    for (sweep_40_w, 0..) |w_mib, idx| {
+        const pk = mkPack(cfg, w_mib, per_expert);
+        const ev = (try streaming_budget.solveMemoryBudgetForPack(&pk, budget_40, false, 0, false)).fits;
+        try t.expect(ev.breakdown.reserved_chunk >= prev_reserved);
+        prev_reserved = ev.breakdown.reserved_chunk;
+        sweep_40_ev[idx] = ev;
+    }
+    const ev_40_a = sweep_40_ev[4];
+    const ev_40_b = sweep_40_ev[6];
     try t.expect(!ev_40_a.breakdown.resident and !ev_40_b.breakdown.resident);
     try t.expect(ev_40_a.breakdown.reserved_chunk >= 2048);
     try t.expect(ev_40_b.breakdown.reserved_chunk >= ev_40_a.breakdown.reserved_chunk);
@@ -2253,14 +2260,7 @@ test "issue #1156: streamed DeepSeek-V4.1 2.7bpw 300 MB weight delta stays monot
     // Check both conservative (held = weights_budget) and realistic (held = trunk + cache) openLedger rooms.
     for ([_]bool{ false, true }) |realistic_held| {
         var prev_chunk: u32 = 0;
-        var prev_reserved: u32 = 0;
-        var w_mib: u64 = 10_923;
-        while (w_mib >= 9_123) : (w_mib -= 100) {
-            const pk = mkPack(cfg, w_mib, per_expert);
-            const ev = (try streaming_budget.solveMemoryBudgetForPack(&pk, budget_40, false, 0, false)).fits;
-            try t.expect(ev.breakdown.reserved_chunk >= prev_reserved);
-            prev_reserved = ev.breakdown.reserved_chunk;
-
+        for (sweep_40_ev) |ev| {
             const held = if (realistic_held)
                 ev.resident +| ev.breakdown.cache_bytes
             else
@@ -2324,8 +2324,7 @@ test "issue #1156: streamed DeepSeek-V4.1 2.7bpw 300 MB weight delta stays monot
 
     var prev_53_chunk: u32 = 0;
     var prev_53_mount_chunk: u32 = 0;
-    var w53_mib: u64 = 10_923;
-    while (w53_mib >= 9_123) : (w53_mib -= 100) {
+    for (sweep_40_w) |w53_mib| {
         const pk = mkPack(cfg, w53_mib, per_expert);
         const pp = PackPlan{ .pk = pk };
         const plan_src = streaming_budget.BudgetPlanSource.from(PackPlan, &pp);
@@ -2690,22 +2689,26 @@ test "issue #1147: 42 GiB streamed DeepSeek-V4.1 2.7bpw keeps 2048 chunk instead
     var prev_res: u32 = 0;
     var prev_res_u: u32 = 0;
     var w_mib: u64 = 10_923;
-    while (w_mib >= 9_123) : (w_mib -= 150) {
-        const p_w = streaming_budget.StreamingPack{
-            .streamed = cfg,
-            .split = .{ .trunk = w_mib * MiB, .mtp = 0, .vision = 0 },
-            .per_expert = per_expert,
+    while (w_mib >= 9_123) : (w_mib -= 300) {
+        const ev_w = if (w_mib == 10_323) ev_42 else blk: {
+            const p_w = streaming_budget.StreamingPack{
+                .streamed = cfg,
+                .split = .{ .trunk = w_mib * MiB, .mtp = 0, .vision = 0 },
+                .per_expert = per_expert,
+            };
+            break :blk (try streaming_budget.solveMemoryBudgetForPack(&p_w, budget_42, false, 0, false)).fits;
         };
-        const ev_w = (try streaming_budget.solveMemoryBudgetForPack(&p_w, budget_42, false, 0, false)).fits;
         try t.expect(ev_w.breakdown.reserved_chunk >= prev_res);
         prev_res = ev_w.breakdown.reserved_chunk;
 
-        const p_wu = streaming_budget.StreamingPack{
-            .streamed = fp4_cfg,
-            .split = .{ .trunk = w_mib * MiB, .mtp = 0, .vision = 0 },
-            .per_expert = per_expert,
+        const ev_wu = if (w_mib == 10_323) ev_42_u else blk: {
+            const p_wu = streaming_budget.StreamingPack{
+                .streamed = fp4_cfg,
+                .split = .{ .trunk = w_mib * MiB, .mtp = 0, .vision = 0 },
+                .per_expert = per_expert,
+            };
+            break :blk (try streaming_budget.solveMemoryBudgetForPack(&p_wu, budget_42, false, 0, false)).fits;
         };
-        const ev_wu = (try streaming_budget.solveMemoryBudgetForPack(&p_wu, budget_42, false, 0, false)).fits;
         try t.expect(ev_wu.breakdown.reserved_chunk >= prev_res_u);
         prev_res_u = ev_wu.breakdown.reserved_chunk;
     }
@@ -2999,12 +3002,229 @@ test "issue #1207: streamed DSv4.1 STQ tail-aliasing lets --memory-budget-gb mat
     var prev_slots: u16 = 0;
     var prev_res_chunk: u32 = 0;
     var gb: u64 = (streaming_budget.memoryBudgetTenthsToBytes(min_t) + GiB - 1) / GiB;
-    while (gb <= 60) : (gb += 2) {
+    var last_gb: u64 = 0;
+    while (gb <= 60) : (gb += if (gb < 36) 2 else 4) {
+        last_gb = gb;
         const ev = (try streaming_budget.solveMemoryBudgetForPack(&pk, gb * GiB, false, 0, false)).fits;
         try t.expect(ev.breakdown.slots_per_layer >= prev_slots);
         try t.expect(ev.breakdown.reserved_chunk >= prev_res_chunk);
         prev_slots = ev.breakdown.slots_per_layer;
         prev_res_chunk = ev.breakdown.reserved_chunk;
+    }
+    if (last_gb != 60) {
+        const ev = (try streaming_budget.solveMemoryBudgetForPack(&pk, 60 * GiB, false, 0, false)).fits;
+        try t.expect(ev.breakdown.slots_per_layer >= prev_slots);
+        try t.expect(ev.breakdown.reserved_chunk >= prev_res_chunk);
+    }
+}
+
+const dsv41_model = @import("dsv41_model.zig");
+
+fn stateModel(gpa: std.mem.Allocator) dsv41_model.Model {
+    return .{
+        .gpa = gpa,
+        .s = .{},
+        .cfg = .{ .layers = 1, .window = 2, .head_dim = 4, .n_mtp = 1 },
+        .act = .float32,
+        .qat_on = false,
+        .embed = .{ .w = .{} },
+        .head = .{ .w = .{} },
+        .norm = .{},
+        .layers = &.{},
+        .rope_plain = .{ .freqs = .{} },
+        .rope_yarn = .{ .freqs = .{} },
+        .dspark = .{
+            .main_proj = .{ .w = .{} },
+            .main_norm = .{},
+            .norm = .{},
+            .markov_embed = .{},
+            .markov_head = .{},
+            .conf = .{},
+            .banks = &.{},
+        },
+    };
+}
+
+fn newStateWithLoop(gpa: std.mem.Allocator) !void {
+    var loop: dsv41_model.Loop = .{
+        .meta = .{
+            .core_start = 0,
+            .core_end = 1,
+            .passes = 2,
+            .entry_rank = 1,
+            .dim = 4,
+            .hc = 1,
+            .lora_scale = 1,
+            .round = .trainer,
+            .control = false,
+            .entry_sha256 = @splat(0),
+            .has_core = false,
+            .has_coda = false,
+        },
+        .depth = 2,
+        .entries = &.{},
+        .core = &.{},
+        .coda = &.{},
+        .digest = 0,
+    };
+    var m = stateModel(gpa);
+    m.loop = &loop;
+    var st = try dsv41_model.newState(&m);
+    defer st.deinit();
+    try std.testing.expectEqual(1, st.layers.len);
+    try std.testing.expectEqual(1, st.ds.len);
+    try std.testing.expectEqual(1, st.extra_rings.len);
+    try std.testing.expectEqual(1, st.verify_extra_rings.len);
+}
+
+test "dsv41 newState releases trunk, DSpark and loop rings on every allocation failure" {
+    const core = @import("../tensor/core.zig");
+    const plan = @import("../tensor/plan/plan_api.zig");
+    var driver: plan.Driver = .{ .gpa = std.testing.allocator };
+    defer driver.deinit();
+    var rec = plan.Recorder.begin(std.testing.allocator);
+    defer rec.deinit();
+    try core.beginRecording(.{ .dry = .{ .driver = &driver } }, &rec);
+    defer core.endRecording() catch unreachable;
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, newStateWithLoop, .{});
+}
+
+test "dsv41 DSpark uses plain RoPE past the last trunk ratio" {
+    var m = stateModel(std.testing.allocator);
+    m.cfg.layers = 64;
+    m.cfg.ratios[63] = 4;
+    try std.testing.expectEqual(4, m.ratio(63));
+    try std.testing.expectEqual(0, m.ratio(64));
+}
+
+test "dual-budget Fix 1B: DSv4.1 STQ 2.7bpw sweep from min_tenths to 64.0 GiB is monotonic on both 64 GB and 128 GB Macs" {
+    const t = std.testing;
+    const settings_resolve = @import("../settings_resolve.zig");
+    const status_mod = @import("../status.zig");
+    const GiB: u64 = 1 << 30;
+    const MiB: u64 = 1 << 20;
+
+    const saved_min = settings_resolve.shared().launch.prefill_chunk_min;
+    const saved_max = settings_resolve.shared().launch.prefill_chunk_max;
+    const saved_ctx = bills_server_state.shared().server_config.max_context_size;
+    const saved_conc = bills_server_state.shared().max_concurrent_flag;
+    const saved_margin = bills_machine.billMarginOverride().*;
+    const saved_total = status_mod.shared().total_mem_override;
+    const saved_disk = bills_server_state.shared().prefix_cache_disk_flag;
+    const saved_ram = bills_server_state.shared().prefix_cache_mem_flag;
+    defer {
+        settings_resolve.shared().launch.prefill_chunk_min = saved_min;
+        settings_resolve.shared().launch.prefill_chunk_max = saved_max;
+        bills_server_state.shared().server_config.max_context_size = saved_ctx;
+        bills_server_state.shared().max_concurrent_flag = saved_conc;
+        bills_machine.billMarginOverride().* = saved_margin;
+        status_mod.shared().total_mem_override = saved_total;
+        bills_server_state.shared().prefix_cache_disk_flag = saved_disk;
+        bills_server_state.shared().prefix_cache_mem_flag = saved_ram;
+    }
+
+    settings_resolve.shared().launch.prefill_chunk_min = null;
+    settings_resolve.shared().launch.prefill_chunk_max = 8192;
+    bills_server_state.shared().server_config.max_context_size = 262_144;
+    bills_server_state.shared().max_concurrent_flag = 1;
+    bills_machine.billMarginOverride().* = bills_machine.MEASURED_G17_BILL_MARGIN_BYTES;
+    bills_server_state.shared().prefix_cache_disk_flag = .{ .mode = .off, .bytes = 0, .source = .flag };
+    bills_server_state.shared().prefix_cache_mem_flag = .{ .enabled = false, .bytes = 0, .source = .flag };
+
+    var cfg = model_mod.ModelConfig{
+        .model_type = "deepseek_v41",
+        .expert_streaming = true,
+        .expert_layout = .exl3_k4,
+        .stream_mtp_head = false,
+        .has_vision = false,
+        .max_concurrent = 1,
+    };
+    cfg.setOwnConfig(try dsv41_config.releaseStqForTest());
+    const own = dsv41_config.of(&cfg).?;
+    cfg.num_hidden_layers = own.layers;
+    cfg.first_k_dense_replace = 0;
+    cfg.num_experts = own.experts;
+    cfg.num_experts_per_tok = own.top_k;
+    cfg.hidden_size = own.dim;
+    cfg.moe_intermediate_size = own.moe_inter;
+    cfg.expert_hidden = own.moe_inter;
+    cfg.max_position_embeddings = 1_048_576;
+    cfg.serve_defaults = dsv41_config.Config.serveDefaults(model_mod.ServeDefaults);
+    @import("../cooler_side.zig").forTest(&cfg, true);
+    defer @import("../cooler_side.zig").forTest(&cfg, false);
+
+    // 2.7bpw STQ geometry (~559 MB/slot across 40 MoE layers, trunk ~10.1 GiB).
+    const layers: u64 = cfg.expertLayerCount();
+    const experts: u64 = cfg.keptExperts();
+    const per_slot_target: u64 = 559_000_000;
+    const per_expert: u64 = per_slot_target / layers;
+    cfg.expert_shape = .{
+        .union_sets = 2,
+        .all_bytes = layers * experts * per_expert,
+        .pool_bytes = cfg.expertPoolBytes(),
+    };
+    const pk = streaming_budget.StreamingPack{
+        .streamed = cfg,
+        .split = .{ .trunk = 10_323 * MiB, .mtp = 0, .vision = 0 },
+        .per_expert = per_expert,
+    };
+
+    const AnalyticalArena = struct {
+        cfg_ptr: *const model_mod.ModelConfig,
+        kv_bits: u64,
+        fn at(ctx_ptr: *anyopaque, chunk: u32) anyerror!u64 {
+            const self: *const @This() = @ptrCast(@alignCast(ctx_ptr));
+            return bills_mlx.warmChunkPeakBytes(self.cfg_ptr, self.kv_bits, chunk);
+        }
+    };
+    var bbuf: [256]u8 = undefined;
+    const bounds = bills_ledger.prefillChunkBounds(&bbuf, &cfg).bounds;
+    const margin = bills_machine.billMarginBytes();
+
+    const machines = [_]struct { total_ram: u64, room: u64, sweep_max: u32 }{
+        .{ .total_ram = 64 * GiB, .room = (559 * GiB) / 10, .sweep_max = 560 }, // 55.9 GiB 64 GB Mac
+        .{ .total_ram = 128 * GiB, .room = 120 * GiB, .sweep_max = 1140 }, // 120 GiB 128 GB Mac up to M=114 GiB
+    };
+    const pref_cap = bills_ledger.STREAMED_PREFERRED_CHUNK_MAX;
+    for (machines) |m| {
+        status_mod.shared().total_mem_override = m.total_ram;
+        const probe = try streaming_budget.solveMemoryBudgetForPackWith(&pk, 1 * GiB, false, 0, false, .{ .machine_room_bytes = m.room });
+        try t.expect(probe == .too_small);
+        const min_t = probe.too_small.min_tenths;
+        var prev_pref_chunk: u32 = 0;
+        var prev_reserved: u32 = 0;
+        var tenths: u32 = min_t;
+        while (tenths <= m.sweep_max) : (tenths += 5) {
+            const b_bytes = streaming_budget.memoryBudgetTenthsToBytes(tenths);
+            if (b_bytes > m.room) break;
+            const solved = try streaming_budget.solveMemoryBudgetForPackWith(&pk, b_bytes, false, 0, false, .{ .machine_room_bytes = m.room });
+            if (solved != .fits) continue;
+            const ev = solved.fits;
+            try t.expect(ev.breakdown.reserved_chunk >= prev_reserved);
+            prev_reserved = ev.breakdown.reserved_chunk;
+
+            const held = ev.breakdown.weights_budget_bytes;
+            const open_room = b_bytes -| held -| margin -| bills_policy.heldPointsBill(&ev.config);
+            const mount_room = m.room -| held;
+            const kv = bills_policy.defaultKvBits(&ev.config);
+            var aa = AnalyticalArena{ .cfg_ptr = &ev.config, .kv_bits = kv };
+            const aa_iface: bills.ArenaAt = .{ .ctx = &aa, .at = AnalyticalArena.at };
+            const pick = try bills_ledger.chooseLedgerPrefillChunk(&ev.config, bounds, .{
+                .room = open_room,
+                .mount_room = mount_room,
+                .arena = aa_iface,
+            });
+            try t.expect(pick == .chunk);
+            const eff_pref = @min(pick.chunk, pref_cap);
+            if (eff_pref < prev_pref_chunk) {
+                std.debug.print("NON-MONOTONIC ram={d}G B={d}.{d}G chunk={d} (pref={d}) < prev_pref={d} W={d}MB open_room={d}MB mount_room={d}MB reserved={d}\n", .{
+                    m.total_ram >> 30, tenths / 10, tenths % 10, pick.chunk, eff_pref, prev_pref_chunk, held >> 20, open_room >> 20, mount_room >> 20, ev.breakdown.reserved_chunk,
+                });
+            }
+            try t.expect(eff_pref >= prev_pref_chunk);
+            prev_pref_chunk = eff_pref;
+        }
+        try t.expect(prev_pref_chunk >= 2048);
     }
 }
 

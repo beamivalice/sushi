@@ -512,7 +512,7 @@ test "decode rejects corrupt cache_bits, duplicate transforms, and bad LZ77 refs
     try expectError(error.CorruptBitstream, decode(a, &[_]u8{ 0x2f, 0, 0, 0, 0, 0x2d, 0x00 }, &out, .rgba));
 }
 
-test "decode compacts Meta-Huffman groups and bounds peak heap on 1x1 8192-group stream" {
+test "decode compacts Meta-Huffman groups and bounds peak heap on 1x1 2560-group stream" {
     const a = std.testing.allocator;
     const BitWriter = struct {
         out: std.ArrayListUnmanaged(u8) = .empty,
@@ -602,7 +602,8 @@ test "decode compacts Meta-Huffman groups and bounds peak heap on 1x1 8192-group
         }
     };
 
-    const num_groups: u32 = 8192;
+    const num_groups: u32 = 2560;
+    comptime std.debug.assert((num_groups - 1) * 5 * 384 > kMaxTotalHuffmanTableEntries);
     const max_idx: u32 = num_groups - 1;
     var bw = BitWriter{};
     defer bw.out.deinit(a);

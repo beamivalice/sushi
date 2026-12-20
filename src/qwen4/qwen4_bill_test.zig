@@ -2437,18 +2437,76 @@ test "Flash-Next: a resident load the free-RAM preflight admits at its edge leav
     // A declared limit whose floor sits above what other apps leave free (the owner's free-RAM rule), and none.
     for ([_]?u64{ null, 60 * GiB }) |floor| for ([_]bool{ false, true }) |mtp| {
         const need = bills_mlx.loadRequirementBytes(&config, weights, mtp, 0);
-        var free = need;
-        while (free < need + 2 * GiB) : (free += 10 * MiB) {
-            const a = bills_machine.sushiAvailable(free, 0, working_set, 0, floor);
-            if (bills_machine.memInsufficientForLoad(weights, a.bytes, need)) continue;
-            // After the load the weights are active and the rest of the free RAM is what macOS can still give.
-            const reclaimable = free - weights;
-            const ceiling = bills_machine.gpuCeilingWithWiredFloor(working_set, weights, reclaimable, floor);
-            const headroom = bills_policy.liveHeadroomFrom(&config, ceiling, weights, 0, 0);
-            const chunk = bills_mlx.warmChunkAdmitted(&config, bits, top, headroom);
-            errdefer std.debug.print("floor {d} MB, MTP {}: admitted with {d} MB free for a {d} MB need; the warm's headroom is {d} MB and its dearest forward at the narrowest chunk needs {d} MB\n", .{ (floor orelse 0) / MiB, mtp, free / MiB, need / MiB, headroom / MiB, bills_mlx.warmFloorChunkBytes(&config) / MiB });
-            try t.expect(chunk > 0);
-            try warmFits(&config, bits, chunk, headroom);
+        // Binary search the exact minimum `free` edge where the preflight admits the load
+        // (free >= need, and monotonically non-decreasing in `free`).
+        var lo: u64 = need;
+        var hi: u64 = need + 2 * GiB;
+        var found = false;
+        if (!bills_machine.memInsufficientForLoad(weights, bills_machine.sushiAvailable(hi, 0, working_set, 0, floor).bytes, need)) {
+            found = true;
+            while (lo < hi) {
+                const mid = lo + (hi - lo) / 2;
+                const a_mid = bills_machine.sushiAvailable(mid, 0, working_set, 0, floor);
+                if (!bills_machine.memInsufficientForLoad(weights, a_mid.bytes, need)) {
+                    hi = mid;
+                } else {
+                    lo = mid + 1;
+                }
+            }
+        }
+        if (!found) continue;
+        // Just below the edge must still be refused when the edge is strictly above `need`.
+        if (lo > need) {
+            const below = bills_machine.sushiAvailable(lo - 1, 0, working_set, 0, floor);
+            try t.expect(bills_machine.memInsufficientForLoad(weights, below.bytes, need));
+        }
+        const hi_end = need + 2 * GiB;
+        const Helper = struct {
+            fn chunkAt(cfg_ptr: *const model_mod.ModelConfig, kv_bits: u64, top_rung: u64, ws: u64, w_bytes: u64, fl: ?u64, free_bytes: u64) u32 {
+                const reclaimable = free_bytes - w_bytes;
+                const ceiling = bills_machine.gpuCeilingWithWiredFloor(ws, w_bytes, reclaimable, fl);
+                const headroom = bills_policy.liveHeadroomFrom(cfg_ptr, ceiling, w_bytes, 0, 0);
+                return bills_mlx.warmChunkAdmitted(cfg_ptr, kv_bits, top_rung, headroom);
+            }
+            fn checkFree(cfg_ptr: *const model_mod.ModelConfig, kv_bits: u64, top_rung: u64, ws: u64, w_bytes: u64, need_bytes: u64, fl: ?u64, mtp_on: bool, free_bytes: u64) !void {
+                const a = bills_machine.sushiAvailable(free_bytes, 0, ws, 0, fl);
+                try t.expect(!bills_machine.memInsufficientForLoad(w_bytes, a.bytes, need_bytes));
+                // After the load the weights are active and the rest of the free RAM is what macOS can still give.
+                const reclaimable = free_bytes - w_bytes;
+                const ceiling = bills_machine.gpuCeilingWithWiredFloor(ws, w_bytes, reclaimable, fl);
+                const headroom = bills_policy.liveHeadroomFrom(cfg_ptr, ceiling, w_bytes, 0, 0);
+                const chunk = bills_mlx.warmChunkAdmitted(cfg_ptr, kv_bits, top_rung, headroom);
+                errdefer std.debug.print("floor {d} MB, MTP {}: admitted with {d} MB free for a {d} MB need; the warm's headroom is {d} MB and its dearest forward at the narrowest chunk needs {d} MB\n", .{ (fl orelse 0) / MiB, mtp_on, free_bytes / MiB, need_bytes / MiB, headroom / MiB, bills_mlx.warmFloorChunkBytes(cfg_ptr) / MiB });
+                try t.expect(chunk > 0);
+                try warmFits(cfg_ptr, kv_bits, chunk, headroom);
+            }
+        };
+        try Helper.checkFree(&config, bits, top, working_set, weights, need, floor, mtp, lo);
+        if (hi_end > lo) {
+            try Helper.checkFree(&config, bits, top, working_set, weights, need, floor, mtp, hi_end);
+        }
+        // When `floor == null`, `headroom` varies continuously with `free`: locate and verify both sides of
+        // every `PREFILL_CHUNK_LADDER` rung transition falling in `[lo, hi_end]` to the exact byte.
+        if (floor == null and hi_end > lo) {
+            const c_lo = Helper.chunkAt(&config, bits, top, working_set, weights, null, lo);
+            const c_hi = Helper.chunkAt(&config, bits, top, working_set, weights, null, hi_end);
+            for (PREFILL_CHUNK_LADDER) |rung| {
+                if (rung > top or rung <= c_lo or rung > c_hi) continue;
+                var t_lo = lo;
+                var t_hi = hi_end;
+                while (t_lo < t_hi) {
+                    const mid = t_lo + (t_hi - t_lo) / 2;
+                    if (Helper.chunkAt(&config, bits, top, working_set, weights, null, mid) >= rung) {
+                        t_hi = mid;
+                    } else {
+                        t_lo = mid + 1;
+                    }
+                }
+                if (t_lo > lo) {
+                    try Helper.checkFree(&config, bits, top, working_set, weights, need, null, mtp, t_lo - 1);
+                }
+                try Helper.checkFree(&config, bits, top, working_set, weights, need, null, mtp, t_lo);
+            }
         }
     };
 }
@@ -2479,48 +2537,101 @@ test "Flash-Next on Cooler: a refusal's max_tokens and maximum context are admit
     try t.expect(@import("../cooler_side.zig").onEngine(&cfg));
     const kv = trunk.KVQuantConfig.affine(8);
     const ctx = getEffectiveContextLength(&cfg);
-    const big = std.math.maxInt(u64) / 4;
-    var failures: usize = 0;
-    var cases: usize = 0;
-    for ([_]bool{ false, true }) |mtp| for ([_]u64{ 100, 3_000, 20_000, 32_767, 32_768, 60_000, 200_000 }) |seq| for ([_]u32{ 4_096, 32_768, 200_000 }) |asked| {
-        if (seq + asked > ctx) continue;
-        const warm: WarmPrefix = .{ .mtp_on = mtp };
-        // A headroom a little under the asked bill, then much under it, then under the prompt alone.
-        const asked_bill = connBillAt(&cfg, seq, asked, 8, big, warm).needed;
-        const prompt_only = connBillAt(&cfg, seq, 1, 8, big, warm).needed;
-        for ([_]u64{ asked_bill - 1, prompt_only + (asked_bill - prompt_only) / 2, prompt_only + 1, prompt_only - 1, prompt_only / 2 }) |available| {
-            const bill = connBillAt(&cfg, seq, asked, 8, available, warm);
-            if (bill.fits()) continue;
-            cases += 1;
-            const r = bills.requestContextRefusal(&cfg, @intCast(seq), asked, kv, bill, warm) orelse return error.TestUnexpectedResult;
-            if (r.fitting_max_tokens > 0) {
-                const b = connBillAt(&cfg, seq, r.fitting_max_tokens, 8, available, warm);
-                if (!b.fits()) {
-                    failures += 1;
-                    std.debug.print("mtp {} seq {d} asked {d} avail {d} MB: max_tokens {d} named as fitting is refused (needs {d} MB at width {d})\n", .{ mtp, seq, asked, available >> 20, r.fitting_max_tokens, b.needed >> 20, b.chunk });
-                }
-            }
-            if (r.maximum > seq) {
-                // The maximum context with this prompt: the reply up to it.
-                const m: u32 = @intCast(@min(r.maximum - seq, asked));
-                const b = connBillAt(&cfg, seq, m, 8, available, warm);
-                if (!b.fits()) {
-                    failures += 1;
-                    std.debug.print("mtp {} seq {d} asked {d} avail {d} MB: the named maximum context {d} (max_tokens {d}) is refused (needs {d} MB at width {d})\n", .{ mtp, seq, asked, available >> 20, r.maximum, m, b.needed >> 20, b.chunk });
-                }
-            } else if (r.fitting_max_tokens == 0 and r.maximum > 0) {
-                // "Shorten the prompt so that it and its reply fit in N tokens": any prompt of N or less, the rest its reply.
-                const n = r.maximum;
-                var prompt: u64 = 1;
-                while (prompt <= n) : (prompt = nextSplitPrompt(prompt, n)) {
-                    const b = connBillAt(&cfg, prompt, @intCast(n - prompt), 8, available, warm);
-                    if (b.fits()) continue;
-                    failures += 1;
-                    if (failures < 12) std.debug.print("mtp {} seq {d} asked {d} avail {d} MB: the prompt alone is refused, maximum {d}; prompt {d} + reply {d} needs {d} MB at width {d}\n", .{ mtp, seq, asked, available >> 20, n, prompt, n - prompt, b.needed >> 20, b.chunk });
+    const Case = struct { mtp: bool, seq: u64 };
+    const seqs = [_]u64{ 100, 3_000, 20_000, 32_767, 32_768, 60_000, 200_000 };
+    var work: [2 * seqs.len]Case = undefined;
+    var n_work: usize = 0;
+    for ([_]bool{ false, true }) |mtp| for (seqs) |seq| {
+        work[n_work] = .{ .mtp = mtp, .seq = seq };
+        n_work += 1;
+    };
+
+    const Worker = struct {
+        cfg: *const model_mod.ModelConfig,
+        kv: trunk.KVQuantConfig,
+        ctx: u32,
+        items: []const Case,
+        cases: usize = 0,
+        failures: usize = 0,
+        unexpected: bool = false,
+
+        fn run(self: *@This()) void {
+            const big = std.math.maxInt(u64) / 4;
+            for (self.items) |item| {
+                const mtp = item.mtp;
+                const seq = item.seq;
+                for ([_]u32{ 4_096, 32_768, 200_000 }) |asked| {
+                    if (seq + asked > self.ctx) continue;
+                    const warm: WarmPrefix = .{ .mtp_on = mtp };
+                    // A headroom a little under the asked bill, then much under it, then under the prompt alone.
+                    const asked_bill = connBillAt(self.cfg, seq, asked, 8, big, warm).needed;
+                    const prompt_only = connBillAt(self.cfg, seq, 1, 8, big, warm).needed;
+                    for ([_]u64{ asked_bill - 1, prompt_only + (asked_bill - prompt_only) / 2, prompt_only + 1, prompt_only - 1, prompt_only / 2 }) |available| {
+                        const bill = connBillAt(self.cfg, seq, asked, 8, available, warm);
+                        if (bill.fits()) continue;
+                        self.cases += 1;
+                        const r = bills.requestContextRefusal(self.cfg, @intCast(seq), asked, self.kv, bill, warm) orelse {
+                            self.unexpected = true;
+                            return;
+                        };
+                        if (r.fitting_max_tokens > 0) {
+                            const b = connBillAt(self.cfg, seq, r.fitting_max_tokens, 8, available, warm);
+                            if (!b.fits()) {
+                                self.failures += 1;
+                                std.debug.print("mtp {} seq {d} asked {d} avail {d} MB: max_tokens {d} named as fitting is refused (needs {d} MB at width {d})\n", .{ mtp, seq, asked, available >> 20, r.fitting_max_tokens, b.needed >> 20, b.chunk });
+                            }
+                        }
+                        if (r.maximum > seq) {
+                            // The maximum context with this prompt: the reply up to it.
+                            const m: u32 = @intCast(@min(r.maximum - seq, asked));
+                            const b = connBillAt(self.cfg, seq, m, 8, available, warm);
+                            if (!b.fits()) {
+                                self.failures += 1;
+                                std.debug.print("mtp {} seq {d} asked {d} avail {d} MB: the named maximum context {d} (max_tokens {d}) is refused (needs {d} MB at width {d})\n", .{ mtp, seq, asked, available >> 20, r.maximum, m, b.needed >> 20, b.chunk });
+                            }
+                        } else if (r.fitting_max_tokens == 0 and r.maximum > 0) {
+                            // "Shorten the prompt so that it and its reply fit in N tokens": any prompt of N or less, the rest its reply.
+                            const n = r.maximum;
+                            var prompt: u64 = 1;
+                            while (prompt <= n) : (prompt = nextSplitPrompt(prompt, n)) {
+                                const b = connBillAt(self.cfg, prompt, @intCast(n - prompt), 8, available, warm);
+                                if (b.fits()) continue;
+                                self.failures += 1;
+                                if (self.failures < 12) std.debug.print("mtp {} seq {d} asked {d} avail {d} MB: the prompt alone is refused, maximum {d}; prompt {d} + reply {d} needs {d} MB at width {d}\n", .{ mtp, seq, asked, available >> 20, n, prompt, n - prompt, b.needed >> 20, b.chunk });
+                            }
+                        }
+                    }
                 }
             }
         }
     };
+
+    const n_threads: usize = @min(8, n_work);
+    var workers: [8]Worker = undefined;
+    var threads: [8]std.Thread = undefined;
+    var spawned: usize = 0;
+    for (0..n_threads) |i| {
+        const start = (n_work * i) / n_threads;
+        const end = (n_work * (i + 1)) / n_threads;
+        workers[i] = .{ .cfg = &cfg, .kv = kv, .ctx = ctx, .items = work[start..end] };
+        if (i + 1 == n_threads) {
+            workers[i].run();
+        } else {
+            threads[spawned] = std.Thread.spawn(.{}, Worker.run, .{&workers[i]}) catch {
+                workers[i].run();
+                continue;
+            };
+            spawned += 1;
+        }
+    }
+    for (threads[0..spawned]) |th| th.join();
+    var failures: usize = 0;
+    var cases: usize = 0;
+    for (workers[0..n_threads]) |w| {
+        if (w.unexpected) return error.TestUnexpectedResult;
+        cases += w.cases;
+        failures += w.failures;
+    }
     try t.expect(cases > 0);
     try t.expectEqual(@as(usize, 0), failures);
 }

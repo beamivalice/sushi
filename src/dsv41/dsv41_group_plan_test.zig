@@ -254,3 +254,41 @@ test "dsv41 covering stride hits 65 then 32-row steps through 192" {
     }
     try testing.expectEqualSlices(usize, &.{ 65, 96, 128, 160, 192, 193 }, &got);
 }
+
+test "dsv41 packed prefill CED split coalesces adjacent pre rows and layer zero materializes the seed" {
+    const core = @import("../tensor/core.zig");
+    const plan = @import("../tensor/plan/plan_api.zig");
+    const forward = @import("dsv41_forward.zig");
+    const scope = @import("dsv41_scope.zig");
+    const hc = 4;
+    const Capture = struct {
+        var orig_pre_store: *core.Store = undefined;
+        var pre_store: *core.Store = undefined;
+        var pre_offset: usize = undefined;
+
+        pub fn input(sc: *scope.Scope, total: usize) !scope.A {
+            const pre = try sc.keep(core.handle(try core.fresh(.float32, &.{ scope.ci(total), hc })));
+            orig_pre_store = core.of(pre).store;
+            return pre;
+        }
+
+        pub fn check(li: usize, pre: scope.A) !void {
+            const t = core.of(pre);
+            try testing.expectEqualSlices(c_int, &.{ if (li == 0) 6 else 4, hc }, t.dims());
+            try testing.expectEqualSlices(usize, &.{ hc, 1 }, t.strides[0..2]);
+            pre_store = t.store;
+            pre_offset = t.offset;
+        }
+    };
+    var driver: plan.Driver = .{ .gpa = testing.allocator };
+    defer driver.deinit();
+    var rec = plan.Recorder.begin(testing.allocator);
+    defer rec.deinit();
+    try core.beginRecording(.{ .dry = .{ .driver = &driver } }, &rec);
+    defer core.endRecording() catch {};
+    const ids1 = [_]u32{ 5, 6 };
+    try forward.testPackedInputs(Capture, &ids1, 0);
+    try forward.testPackedInputs(Capture, &ids1, 1);
+    try testing.expectEqual(Capture.orig_pre_store, Capture.pre_store);
+    try testing.expectEqual(2 * hc * @sizeOf(f32), Capture.pre_offset);
+}

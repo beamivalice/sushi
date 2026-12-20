@@ -3,9 +3,11 @@ const std = @import("std");
 const api = @import("../tensor/api.zig");
 const A = api.Arr;
 const mlp = @import("mistral5_mlp.zig");
+
 const sparse = @import("../sparse_select.zig");
-const msl = @import("msl.zig").idx;
 pub const topk = 2048;
+
+const msl = @import("msl.zig").idx;
 pub const fp8_header = msl.fp8_header;
 pub const norm_source = msl.norm_source;
 pub const quant_source = msl.quant_source;
@@ -416,5 +418,75 @@ test "mistral5_index joined projections match serial dense, crossing and decode 
             try std.testing.expectEqualSlices(i32, try api.data(i32, expected.?), try api.data(i32, actual.?));
         }
         off += t;
+    }
+}
+
+test "mistral5_index score_nax matches scoreRef across heads and partial key tiles" {
+    try api.requireGpu();
+    if (!@import("sushi_device").current().has(.matrix_g17)) return error.SkipZigTest;
+    const was = api.engine.enabled;
+    api.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was);
+    const scope = api.enter(api.stream());
+    defer scope.end();
+    var rng = std.Random.DefaultPrng.init(42);
+    const rand = rng.random();
+    const max_keys: usize = 2049;
+    const max_rows: usize = 17;
+    const max_heads: usize = 8;
+    var key_blocks: [max_keys]Block = undefined;
+    var tmp: [128]f32 = undefined;
+    for (&key_blocks) |*b| {
+        for (&tmp) |*v| v.* = (rand.float(f32) - 0.5) * 2.0;
+        b.* = quantRef(&tmp, 1e-6);
+    }
+    var q_blocks: [max_rows * max_heads]Block = undefined;
+    for (&q_blocks) |*b| {
+        for (&tmp) |*v| v.* = (rand.float(f32) - 0.5) * 2.0;
+        b.* = quantRef(&tmp, 1e-6);
+    }
+    var w_bits: [max_rows * max_heads]u16 = undefined;
+    for (&w_bits) |*w| {
+        const val: f32 = (rand.float(f32) - 0.3) * 4.0;
+        w.* = @truncate(@as(u32, @bitCast(mlp.bf(val))) >> 16);
+    }
+    const keys = try api.newData(&key_blocks, &.{ max_keys, 132 }, .uint8);
+    defer api.free(keys);
+    const nax_kernel = try mlp.kernel(specs[4]);
+    inline for (.{ 4, 8 }) |n_heads| {
+        inline for (.{ 8, 17 }) |t| {
+            const p0: c_int = max_keys - t;
+            const n = scoreWidth(p0, t);
+            const q_count = t * n_heads;
+            const q = try api.newData(q_blocks[0..q_count], &.{ q_count, 132 }, .uint8);
+            defer api.free(q);
+            const weights = try api.newData(w_bits[0..q_count], &.{ t, n_heads }, .bfloat16);
+            defer api.free(weights);
+            const start = try api.newData(&p0, &.{1}, .int32);
+            defer api.free(start);
+            const wscale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(n_heads * 128)));
+            var cfg: api.KernelConfig = .{ .grid = scoreGridFor(t, n, true), .group = .{ 128, 1, 1 } };
+            try cfg.addOutput(&.{ t, n }, .float32);
+            try cfg.addTemplate("N_HEADS", .{ .int = n_heads });
+            try cfg.addTemplate("WSCALE", .{ .int = @bitCast(wscale) });
+            const out = try api.launch1(nax_kernel, &.{ q, keys, weights, start }, &cfg);
+            defer api.free(out);
+            const got = try api.data(f32, out);
+            var w_f32: [n_heads]f32 = undefined;
+            for (0..t) |row| {
+                for (0..n_heads) |h| w_f32[h] = @bitCast(@as(u32, w_bits[row * n_heads + h]) << 16);
+                const causal_end: usize = @intCast(p0 + @as(c_int, @intCast(row)));
+                for (0..@intCast(n)) |col| {
+                    const actual = got[row * @as(usize, @intCast(n)) + col];
+                    if (col > causal_end) {
+                        try std.testing.expect(actual == -std.math.inf(f32));
+                    } else {
+                        const expected = scoreRef(q_blocks[row * n_heads ..][0..n_heads], &key_blocks[col], &w_f32);
+                        const tol = @max(@as(f32, 1e-4), @abs(expected) * 1e-3);
+                        try std.testing.expectApproxEqAbs(expected, actual, tol);
+                    }
+                }
+            }
+        }
     }
 }

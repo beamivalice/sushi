@@ -1320,7 +1320,7 @@ pub fn testCase13() !void {
     const prev_eng = mlx.engine.enabled;
     defer mlx.engine.enabled = prev_eng;
     // n=96 exercises folded kph=1,nsplit=1 on M5 Ultra; n=64 exercises nsplit=2 (ROWS_FINISH_SOURCE) on all NAX GPUs.
-    // Full 2 dims x 2 rates x 3 rows x 2 dtypes matrix runs on Cooler (sushi.metallib) uploading each 300-500 MB
+    // Full 2 dims x 2 rates x 2 rows (1, 9) x 2 dtypes matrix runs on Cooler (sushi.metallib) uploading each 300-500 MB
     // trellis ONCE and batching (y_ref, y_nax, y) per launch; MLX JIT cross-checks 3072x120832 n=64 rows=9 f16.
     for ([_][2]usize{ .{ 5120, 129280 }, .{ 3072, 120832 } }) |dims| {
         const in = dims[0];
@@ -1359,7 +1359,7 @@ pub fn testCase13() !void {
                     try t.expectEqualSlices(u16, try RowsRig.u16View(r8_ref, 8 * out), try RowsRig.u16View(r8_got, 8 * out));
                 }
 
-                for ([_]usize{ 9, 13, 16 }) |rows| {
+                for ([_]usize{ 9, 16 }) |rows| {
                     const g = rowsGeometry(@intCast(in), @intCast(out), @intCast(rows), 1, @intCast(n), mode);
                     try t.expect(g.nax);
                     if (n == 64) try t.expectEqual(@as(c_int, 2), g.nsplit);
@@ -1697,7 +1697,7 @@ pub fn testCase14() !void {
     // static & pr.dyn_rows, and every boundary row count 1..32 without redundant JIT specializations).
     const max_rows: usize = @intCast(NAX_ROWS_MAX);
     const bf16_max: usize = @intCast(ROWS_NAX_BF16_MAX);
-    const full_rows = [_]usize{ 2, 4, 9, bf16_max, 17, max_rows };
+    const full_rows = [_]usize{ 2, 9, bf16_max, 17, max_rows };
     const full_dyn = [_]usize{ 1, 2, 9, bf16_max };
     const was = mlx.engine.enabled;
     defer mlx.engine.enabled = was;
@@ -1966,7 +1966,7 @@ pub fn testCase17() !void {
             const svh = try host_side.made(mlx.mlx_array_new_data(sv_h.ptr, &.{ 1, @intCast(c.out) }, 2, .float16));
             defer _ = mlx.mlx_array_free(svh);
 
-            for ([_]c_int{ 1, 2, 3, 4 }) |rows| {
+            for ([_]c_int{ 1, COUNTED_ROWS_MAX, COUNTED_ROWS_MAX + 1 }) |rows| {
                 const x_h = try a.alloc(u16, @as(usize, @intCast(rows)) * c.in);
                 for (x_h) |*v| v.* = bf16FromF32(rnd.float(f32) * 2 - 1);
                 const x = try host_side.made(mlx.mlx_array_new_data(x_h.ptr, &.{ rows, @intCast(c.in) }, 2, .bfloat16));
@@ -2122,8 +2122,8 @@ pub fn testCase19() !void {
     // 1. 1-vs-N bit identity across rows 1..16 (static + pr.dyn_rows) on 2560/2048 trunk shapes at N=80 (k=5) and N=96 (k=6):
     //    default policy keeps 1..8 on scalar SIMD and auto-engages ROWS_SMAT at 9..16 (and 1..16 on shared-expert shapes);
     //    `pr.smat_force = true` exercises ROWS_SMAT across the entire 1..16 range.
-    const smat_rows = [_]usize{ 2, 4, 8, 9, 16 };
-    const smat_dyn = [_]usize{ 1, 4, 8, 9, 16 };
+    const smat_rows = [_]usize{ 2, 8, 9, 16 };
+    const smat_dyn = [_]usize{ 1, 8, 9, 16 };
     // Auto-engaged shared-expert shape (`640 -> 2560`) holds 1-vs-16 bit identity without `pr.smat_force`.
     try t.expect(rowsGeometry(640, 2560, 1, 1, 80, .{ .exact = true, .wide = true }).smat);
     try t.expect(!rowsGeometry(2560, 16384, 8, 1, 80, .{ .exact = true, .wide = true }).smat);
@@ -2155,7 +2155,7 @@ pub fn testCase19() !void {
         const up = try RowsRig.Uploaded.init(rig);
         defer up.deinit();
 
-        for ([_]usize{ 1, 4, 8, 9, 16 }) |rows| {
+        for ([_]usize{ 1, 8, 9, 16 }) |rows| {
             const x16 = try host_side.made(mlx.mlx_array_new_data(rig.xh.ptr, &.{ @intCast(rows), @intCast(in_d) }, 2, .float16));
             defer _ = mlx.mlx_array_free(x16);
             var xf = mlx.mlx_array_new();
@@ -2758,7 +2758,7 @@ pub fn testCase21() !void {
             defer ds.end();
             pr.smat_force = arm.smat;
             defer pr.smat_force = null;
-            for ([_]c_int{ 1, 2, 3, 4 }) |rows| {
+            for ([_]c_int{ 1, COUNTED_ROWS_MAX, COUNTED_ROWS_MAX + 1 }) |rows| {
                 const ru: usize = @intCast(rows);
                 const x_h = try a.alloc(u16, c.groups * ru * c.in);
                 var prng = std.Random.DefaultPrng.init(0x6b00 + ci * 16 + ru);

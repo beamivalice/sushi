@@ -11,8 +11,9 @@ pub fn describe(err: anyerror) []const u8 {
         error.LoadFailed => "the model did not load",
         error.LaunchFlagUnsupported => "a launch flag has no effect on this model: drop it",
         error.ExpertStreamingRequired => "this checkpoint streams its experts from SSD: pass --memory-budget-gb <n[.d]> or set \"memory_budget_gb\" in model-settings.json",
-        error.ConflictingBudgetFlags => "--memory-budget-gb and --ssd-budget-gb cannot be used together; pass --memory-budget-gb instead (--ssd-budget-gb is deprecated and will be removed in Sushi 2.0)",
-        error.ConflictingBudgetSettings => "model-settings.json sets both memory_budget_gb and ssd_budget_gb for this model; keep memory_budget_gb and remove ssd_budget_gb",
+        error.ConflictingBudgetFlags => "pass only one of --weight-budget-gb or --ssd-budget-gb",
+        error.ConflictingBudgetSettings => "model-settings.json sets both weight_budget_gb and ssd_budget_gb for this model; keep weight_budget_gb and remove ssd_budget_gb",
+        error.WeightBudgetExceedsMemoryBudget => "weight budget (--weight-budget-gb / weight_budget_gb) cannot exceed memory budget (--memory-budget-gb / memory_budget_gb)",
         error.PromptModeConflict => "--prompt runs alone: drop serve, --serve, --host, --port and --tool",
         error.PromptModelRequired => "--prompt needs --model <path> or run <model>",
         error.BenchServerDown => "no server answers at --url: start one or pass its <host:port>",
@@ -62,8 +63,11 @@ test "cli error: a raw error name becomes a sentence" {
 test "cli error: every error a command returns prints a line naming the fix, none exits silent" {
     const t = std.testing;
     try t.expect(std.mem.indexOf(u8, describe(error.ExpertStreamingRequired), "--memory-budget-gb") != null);
-    try t.expect(std.mem.indexOf(u8, describe(error.ConflictingBudgetFlags), "--memory-budget-gb") != null);
+    try t.expect(std.mem.indexOf(u8, describe(error.ConflictingBudgetFlags), "--weight-budget-gb") != null);
     try t.expect(std.mem.indexOf(u8, describe(error.ConflictingBudgetFlags), "--ssd-budget-gb") != null);
-    try t.expect(std.mem.indexOf(u8, describe(error.ConflictingBudgetSettings), "memory_budget_gb") != null);
+    try t.expect(std.mem.indexOf(u8, describe(error.ConflictingBudgetSettings), "weight_budget_gb") != null);
+    try t.expect(std.mem.indexOf(u8, describe(error.ConflictingBudgetSettings), "ssd_budget_gb") != null);
+    try t.expect(std.mem.indexOf(u8, describe(error.WeightBudgetExceedsMemoryBudget), "--weight-budget-gb") != null);
+    try t.expect(std.mem.indexOf(u8, describe(error.WeightBudgetExceedsMemoryBudget), "--memory-budget-gb") != null);
     try t.expect(std.mem.indexOf(u8, describe(error.LaunchFlagUnsupported), "drop") != null);
 }

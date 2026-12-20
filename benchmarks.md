@@ -6,7 +6,7 @@
   128 GB tables end at v1.7.4; from v1.7.4 the release baseline is the M5 Ultra 256 GB table, STQ packs only.
 - A cell is `./tests/bench.sh` decode tok/s (llmprobe `--bench-only`: warmup discarded, median of measured runs (3 unless specified), its own code-completion prompt), sushi ReleaseFast at its FASTEST config, with the speculative mode that engaged named beside the number. `·` = not measured that release.
 - From v1.4.0 a cell is `sushi bench` (`./tests/bench.sh`): the code arm's 4k decode median of 3 samples of 512 tokens, shipping defaults, prose median beside it; its numbers are not comparable with the llmprobe table above it. From v1.4.1 the prose median decodes 128 tokens on every model.
-- The perf gate is one pack, Qwen3.8-Flash-Next-Sushi-4bpw. `speedup` = first measured column vs the latest.
+- From v1.7.4 the perf gate is the M5 Ultra STQ packs (`Qwen3.8-Flash-Next-Sushi-STQ-4bpw`, `DeepSeek-V4.1-Flash-1214-Sushi-STQ-2.7bpw`, `Hy4-Flash-Sushi-STQ-4bpw`). `speedup` = first measured column vs the latest.
 
 ## Decode tok/s by release
 

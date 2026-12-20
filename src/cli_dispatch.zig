@@ -6,6 +6,7 @@ const std = @import("std");
 const trunk = @import("trunk.zig");
 const model_discovery = @import("model_discovery.zig");
 const streaming_budget = @import("billing/budget.zig");
+const bills_refusal = @import("billing/refusal.zig");
 const cli_mod = @import("cli.zig");
 const split = @import("unit_split.zig");
 const engine_call = @import("engine_call.zig");
@@ -127,6 +128,11 @@ pub fn runArgsRefusal(buf: []u8, rest: []const []const u8) ?[]const u8 {
     if (std.mem.startsWith(u8, rest[0], "-")) {
         return std.fmt.bufPrint(buf, "sushi run: expected a model before any flag, got '{s}' (usage: sushi run <model> [options])", .{rest[0]}) catch "sushi run: expected a model before any flag (usage: sushi run <model> [options])";
     }
+    var has_weight_budget = false;
+    var has_ssd_budget = false;
+    var mem_tenths: u32 = 0;
+    var weight_tenths: u32 = 0;
+    var ssd_bytes: u64 = 0;
     var i: usize = 1;
     while (i < rest.len) : (i += 1) {
         if ((std.mem.eql(u8, rest[i], "--prompt") or std.mem.eql(u8, rest[i], "-p")) and flag_value.follows(rest, i)) {
@@ -136,6 +142,49 @@ pub fn runArgsRefusal(buf: []u8, rest: []const []const u8) ?[]const u8 {
         if (std.mem.eql(u8, rest[i], "--model") or std.mem.startsWith(u8, rest[i], "--model=")) {
             return std.fmt.bufPrint(buf, "sushi run {s}: --model names a second model; pass one (sushi run <model>, or sushi serve --model <path>)", .{rest[0]}) catch "sushi run: --model names a second model; pass one";
         }
+        if (std.mem.eql(u8, rest[i], "--memory-budget-gb") and flag_value.follows(rest, i)) {
+            i += 1;
+            mem_tenths = streaming_budget.parseMemoryBudgetGbTenths(rest[i]) catch 0;
+        } else if (std.mem.startsWith(u8, rest[i], "--memory-budget-gb=")) {
+            mem_tenths = streaming_budget.parseMemoryBudgetGbTenths(rest[i]["--memory-budget-gb=".len..]) catch 0;
+        } else if (std.mem.eql(u8, rest[i], "--weight-budget-gb")) {
+            has_weight_budget = true;
+            if (flag_value.follows(rest, i)) {
+                i += 1;
+                weight_tenths = streaming_budget.parseWeightBudgetGbTenths(rest[i]) catch 0;
+            }
+        } else if (std.mem.startsWith(u8, rest[i], "--weight-budget-gb=")) {
+            has_weight_budget = true;
+            weight_tenths = streaming_budget.parseWeightBudgetGbTenths(rest[i]["--weight-budget-gb=".len..]) catch 0;
+        } else if (std.mem.eql(u8, rest[i], "--ssd-budget-gb")) {
+            has_ssd_budget = true;
+            if (flag_value.follows(rest, i)) {
+                i += 1;
+                ssd_bytes = streaming_budget.parseSsdBudgetGb(rest[i]) catch 0;
+            }
+        } else if (std.mem.startsWith(u8, rest[i], "--ssd-budget-gb=")) {
+            has_ssd_budget = true;
+            ssd_bytes = streaming_budget.parseSsdBudgetGb(rest[i]["--ssd-budget-gb=".len..]) catch 0;
+        }
+    }
+    if (has_weight_budget and has_ssd_budget) {
+        return streaming_budget.budget_flags_conflict_msg;
+    }
+    const eff_w_tenths: u32 = if (weight_tenths > 0)
+        weight_tenths
+    else if (ssd_bytes > 0)
+        streaming_budget.bytesToMemoryBudgetTenthsCeil(ssd_bytes)
+    else
+        0;
+    if (mem_tenths > 0 and eff_w_tenths > mem_tenths) {
+        var wbuf: [16]u8 = undefined;
+        var mbuf: [16]u8 = undefined;
+        const wflag: []const u8 = if (weight_tenths == 0 and ssd_bytes > 0) "--ssd-budget-gb" else "--weight-budget-gb";
+        return std.fmt.bufPrint(buf, "{s} ({s}) cannot exceed --memory-budget-gb ({s})", .{
+            wflag,
+            bills_refusal.formatTenthsGb(&wbuf, eff_w_tenths),
+            bills_refusal.formatTenthsGb(&mbuf, mem_tenths),
+        }) catch streaming_budget.weight_exceeds_memory_msg;
     }
     return null;
 }
@@ -158,6 +207,20 @@ test "cli dispatch: run refuses a flag in the model slot and a second model via 
     try t.expect(runArgsRefusal(&buf, &.{"--hf-cache"}) != null);
     try t.expectEqualStrings("--hf-cache", pullOffender(&.{"--hf-cache"}));
     try t.expectEqualStrings("extra", pullOffender(&.{ "m", "extra" }));
+    // Early pre-pull rejection of conflicting budget flags and W > M.
+    try t.expectEqualStrings(
+        streaming_budget.budget_flags_conflict_msg,
+        runArgsRefusal(&buf, &.{ "m", "--weight-budget-gb", "40", "--ssd-budget-gb", "40" }).?,
+    );
+    try t.expectEqualStrings(
+        "--weight-budget-gb (60) cannot exceed --memory-budget-gb (53)",
+        runArgsRefusal(&buf, &.{ "m", "--memory-budget-gb", "53", "--weight-budget-gb", "60" }).?,
+    );
+    try t.expectEqualStrings(
+        "--ssd-budget-gb (60) cannot exceed --memory-budget-gb (53)",
+        runArgsRefusal(&buf, &.{ "m", "--memory-budget-gb", "53", "--ssd-budget-gb", "60" }).?,
+    );
+    try t.expect(runArgsRefusal(&buf, &.{ "m", "--memory-budget-gb", "53", "--weight-budget-gb", "42" }) == null);
 }
 
 test "cli dispatch: removed convert subcommand skips GPU init and points to bento" {
@@ -229,23 +292,13 @@ pub fn dispatchSubcommand(
             std.process.exit(1);
         }
         var run_hf_cache = false;
-        var has_mem_budget = false;
-        var has_ssd_budget = false;
         var ri: usize = 3;
         while (ri < initial_args.len) : (ri += 1) {
             if (std.mem.eql(u8, initial_args[ri], "--prompt") or std.mem.eql(u8, initial_args[ri], "-p")) {
                 ri += 1;
             } else if (std.mem.eql(u8, initial_args[ri], "--hf-cache")) {
                 run_hf_cache = true;
-            } else if (std.mem.eql(u8, initial_args[ri], "--memory-budget-gb")) {
-                has_mem_budget = true;
-            } else if (std.mem.eql(u8, initial_args[ri], "--ssd-budget-gb")) {
-                has_ssd_budget = true;
             }
-        }
-        if (has_mem_budget and has_ssd_budget) {
-            log.err("{s}\n", .{streaming_budget.budget_flags_conflict_msg});
-            std.process.exit(1);
         }
         state.run_model_dir = try cli_mod.ensureModelAvailableWithOptions(allocator, io, initial_args[2], .{
             .use_hf_cache = if (run_hf_cache) true else null,

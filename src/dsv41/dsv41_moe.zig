@@ -21,6 +21,7 @@ const prefetch_cand_max = prefetch_mod.Prefetcher.cand_max;
 const loop_mod = @import("dsv41_loop.zig");
 const loop_ops = @import("../tensor/loop_ops.zig");
 const w_mod = @import("dsv41_weights.zig");
+const projection = @import("dsv41_projection.zig");
 const catalog = @import("../metallib_resolve_abi.zig");
 const metal_def = @import("../metal_def.zig");
 const io_util = @import("../io_util.zig");
@@ -35,22 +36,42 @@ fn catalogDtype(dt: mlx.mlx_dtype) ?catalog.Dtype {
     };
 }
 
+fn catalogDtypeIdx(dt: catalog.Dtype) usize {
+    return switch (dt) {
+        .bfloat16 => 0,
+        .float32 => 1,
+        .float16 => 2,
+        else => unreachable,
+    };
+}
+
+var gate_nax_ready_cache: std.atomic.Value(u8) = .init(0);
+var engram_abl_ready_cache: [3][3]std.atomic.Value(u8) = @splat(@splat(.init(0)));
+var engram_pack_ready_cache: [3][3][2]std.atomic.Value(u8) = @splat(@splat(@splat(.init(0))));
+
 fn gateNaxMetallibReady() bool {
+    const cached = gate_nax_ready_cache.load(.acquire);
+    if (cached != 0) return cached == 2;
     var r: catalog.Resolved = undefined;
-    return catalog.resolve(
+    const ok = catalog.resolve(
         "dsv41_gate_logits_nax",
         &.{ .{ .name = "x", .dtype = .bfloat16 }, .{ .name = "w", .dtype = .bfloat16 } },
         &.{.float32},
         &.{},
         &r,
     );
+    gate_nax_ready_cache.store(if (ok) 2 else 1, .release);
+    return ok;
 }
 
 fn engramAblMetallibReady(x_dt: mlx.mlx_dtype, kv_dt: mlx.mlx_dtype) bool {
     const odt = catalogDtype(x_dt) orelse return false;
     const kdt = catalogDtype(kv_dt) orelse return false;
+    const slot = &engram_abl_ready_cache[catalogDtypeIdx(odt)][catalogDtypeIdx(kdt)];
+    const cached = slot.load(.acquire);
+    if (cached != 0) return cached == 2;
     var r: catalog.Resolved = undefined;
-    return catalog.resolve(
+    const ok = catalog.resolve(
         "dsv41_engram_abl",
         &.{
             .{ .name = "x", .dtype = odt },
@@ -63,11 +84,22 @@ fn engramAblMetallibReady(x_dt: mlx.mlx_dtype, kv_dt: mlx.mlx_dtype) bool {
         &.{.{ .name = "OT", .value = .{ .dtype = odt } }},
         &r,
     );
+    slot.store(if (ok) 2 else 1, .release);
+    return ok;
 }
 
 fn engramPackMetallibReady(x_dt: mlx.mlx_dtype, kv_dt: mlx.mlx_dtype, ablated: bool) bool {
     const odt = catalogDtype(x_dt) orelse return false;
     const kdt = catalogDtype(kv_dt) orelse return false;
+    const slot = &engram_pack_ready_cache[catalogDtypeIdx(odt)][catalogDtypeIdx(kdt)][@intFromBool(ablated)];
+    const cached = slot.load(.acquire);
+    if (cached != 0) return cached == 2;
+    const ok = engramPackMetallibReadyUncached(odt, kdt, ablated);
+    slot.store(if (ok) 2 else 1, .release);
+    return ok;
+}
+
+fn engramPackMetallibReadyUncached(odt: catalog.Dtype, kdt: catalog.Dtype, ablated: bool) bool {
     var r1: catalog.Resolved = undefined;
     var r2: catalog.Resolved = undefined;
     const targs = [_]catalog.RuntimeTarg{
@@ -1561,7 +1593,7 @@ fn engramPackKv(sc: *Scope, ctx: MoeCtx, e: *const EngramLayer, x: A, kv: A) !A 
         const dts = [_]metal_def.TDtype{ .{ .name = "OT", .dt = x_dt }, .{ .name = "KT", .dt = kv_dt } };
         if (ctx.ablation) |a| {
             const cst = try sc.floats(&.{ @floatCast(1.0 / @as(f64, @floatFromInt(d))), ctx.cfg.eps, 1.0 / @sqrt(@as(f32, @floatFromInt(d))), a.strength }, &.{4});
-            const dir = try sc.floats(a.direction, &.{@intCast(a.direction.len)});
+            const dir = try projection.directionArray(sc, a);
             try launchEngramKernel(sc, &engram_pack_abl_def, &.{ x, kv, e.qk, cst, dir }, &.{.{ .shape = &.{ ci(L), ci(p_cols) }, .dt = kv_dt }}, .{ tg, hc, L }, .{ tg, 1, 1 }, &dts, &o);
         } else {
             const cst = try sc.floats(&.{ @floatCast(1.0 / @as(f64, @floatFromInt(d))), ctx.cfg.eps, 1.0 / @sqrt(@as(f32, @floatFromInt(d))) }, &.{3});
@@ -1581,7 +1613,7 @@ fn engramPackKv(sc: *Scope, ctx: MoeCtx, e: *const EngramLayer, x: A, kv: A) !A 
     const mag = try sub.op1(mlx.mlx_sqrt, try sub.maximum(try sub.op1(mlx.mlx_abs, dot), try sub.f(1e-6)));
     const gate_value = try sub.sigmoid(try sub.where(try sub.lt(dot, try sub.f(0)), try sub.op1(mlx.mlx_negative, mag), mag));
     const scalars_f32 = if (ctx.ablation) |a| blk: {
-        const dir = try sub.floats(a.direction, &.{@intCast(a.direction.len)});
+        const dir = try projection.directionArray(&sub, a);
         const ds = try sub.mul(try sub.matmul(try sub.astype(raw_value, .float32), try sub.expand(dir, 1)), try sub.f(a.strength));
         break :blk try sub.concat(&.{ gate_value, ds }, -1);
     } else gate_value;
@@ -1608,7 +1640,7 @@ pub fn engramApplyPacked(sc: *Scope, ctx: MoeCtx, x: A, packed_rows: A) !A {
         var o: [1]A = undefined;
         const dts = [_]metal_def.TDtype{ .{ .name = "OT", .dt = x_dt }, .{ .name = "KT", .dt = kv_dt } };
         if (ctx.ablation) |a| {
-            const dir = try sc.floats(a.direction, &.{@intCast(a.direction.len)});
+            const dir = try projection.directionArray(sc, a);
             try launchEngramKernel(sc, &engram_apply_packed_abl_def, &.{ x, packed_rows, dir }, &.{.{ .shape = mlx.getShape(x), .dt = x_dt }}, .{ grid_x, L, 1 }, .{ tg, 1, 1 }, &dts, &o);
         } else {
             try launchEngramKernel(sc, &engram_apply_packed_def, &.{ x, packed_rows }, &.{.{ .shape = mlx.getShape(x), .dt = x_dt }}, .{ grid_x, L, 1 }, .{ tg, 1, 1 }, &dts, &o);
@@ -1625,7 +1657,7 @@ pub fn engramApplyPacked(sc: *Scope, ctx: MoeCtx, x: A, packed_rows: A) !A {
     const gate_value = if (ctx.ablation != null) try sub.slice(scalars_f32, -1, 0, hc) else scalars_f32;
     const value = if (ctx.ablation) |a| blk: {
         const ds = try sub.slice(scalars_f32, -1, hc, hc + 1);
-        const dir = try sub.floats(a.direction, &.{@intCast(a.direction.len)});
+        const dir = try projection.directionArray(&sub, a);
         break :blk try sub.sub(raw_value_f32, try sub.mul(ds, dir));
     } else raw_value_f32;
     const hf = try sub.astype(x, .float32);
@@ -1671,7 +1703,7 @@ fn engramGateApply(sc: *Scope, ctx: MoeCtx, e: *const EngramLayer, x: A, kv: A) 
         const kv_dt = mlx.mlx_array_dtype(kv);
         const abl_kernel_ok = ctx.fusedOn(sc) and a.direction.len == ctx.cfg.dim and (x_dt == .bfloat16 or x_dt == .float32) and (kv_dt == .bfloat16 or kv_dt == .float32) and engramAblMetallibReady(x_dt, kv_dt);
         if (abl_kernel_ok) {
-            const dir = try sc.floats(a.direction, &.{@intCast(a.direction.len)});
+            const dir = try projection.directionArray(sc, a);
             return kernels.engramGateAbl(sc, x, kv, e.qk, ctx.cfg.eps, dir, a.strength);
         }
         var sub = sc.child();
@@ -1771,7 +1803,7 @@ fn gate(sc: *Scope, c: *const Config, qk: A, x: A, kv: A, active: ?@import("../a
     const d = c.dim;
     const key_ = try sc.reshape(try sc.astype(try sc.slice(kv, -1, 0, hc * d), .float32), &.{ ci(L), ci(hc), ci(d) });
     const raw_value = try sc.astype(try sc.slice(kv, -1, hc * d, (hc + 1) * d), .float32);
-    const value = if (active) |a| try @import("dsv41_projection.zig").project(sc, raw_value, a) else raw_value;
+    const value = if (active) |a| try projection.project(sc, raw_value, a) else raw_value;
     const hf = try sc.astype(x, .float32);
     const eps = try sc.f(c.eps);
     const rs_h = try sc.op1(mlx.mlx_rsqrt, try sc.add(try sc.mean(try sc.op1(mlx.mlx_square, hf), -1, false), eps));

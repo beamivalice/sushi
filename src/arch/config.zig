@@ -342,7 +342,7 @@ pub fn smallerPack(dir: []const u8) ?bool {
 }
 
 fn bitsPerWeight(a: Alias) f64 {
-    if (std.mem.eql(u8, a.tag, "fast6")) return 4.5;
+    if (std.mem.eql(u8, a.tag, "lossless")) return 4.5;
     return std.fmt.parseFloat(f64, a.tag[0 .. std.mem.indexOf(u8, a.tag, "bpw") orelse a.tag.len]) catch std.math.inf(f64);
 }
 

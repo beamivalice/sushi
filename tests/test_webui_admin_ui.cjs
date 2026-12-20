@@ -25,6 +25,7 @@ const KEYS = [
   { name: 'engram_resident_scales', type: 'bool' },
   { name: 'mtp', type: 'bool' },
   { name: 'memory_budget_gb', type: 'number', min: 0.1, max: 512, max_decimals: 1 },
+  { name: 'weight_budget_gb', type: 'number', min: 0.1, max: 512, max_decimals: 1 },
   { name: 'ssd_budget_gb', type: 'int', min: 1, max: 512 }, { name: 'ssd_prefetch', type: 'int', min: 0, max: 100 },
   { name: 'preserve_thinking', type: 'bool' }, { name: 'vision', type: 'bool' },
   { name: 'max_tokens', type: 'int', min: 1, max: 4294967295 },
@@ -87,9 +88,9 @@ function makeServer(opts = {}) {
       ],
     },
   };
-  const modelsBody = () => ({ data: state.models.map((m) => ({ id: m.id, object: 'model', loaded: m.state === 'ready', state: m.state === 'error_state' ? 'error' : m.state, bytes_resident: m.bytes_resident ?? 0, bytes_on_disk: m.bytes_on_disk, bytes_total: m.bytes_total, bytes_linked: m.bytes_linked ?? 0, streaming: !!m.streaming, streaming_required: !!m.streaming_required, ...(m.error ? { error: m.error } : {}), ssd_budget_gb: m.ssd_budget_gb, context_length: m.context_length, input_modalities: m.input_modalities, capabilities: ['chat'], meta: { architecture: 'qwen4_exp', quantization: '2.75-bit', ...(m.pack_update ? { pack_update: m.pack_update } : {}), ...(m.loop ? { loop: m.loop } : {}) } })) });
+  const modelsBody = () => ({ data: state.models.map((m) => ({ id: m.id, object: 'model', loaded: m.state === 'ready', state: m.state === 'error_state' ? 'error' : m.state, bytes_resident: m.bytes_resident ?? 0, bytes_on_disk: m.bytes_on_disk, bytes_total: m.bytes_total, bytes_linked: m.bytes_linked ?? 0, streaming: !!m.streaming, streaming_required: !!m.streaming_required, ...(m.error ? { error: m.error } : {}), ...(m.weight_budget_gb != null ? { weight_budget_gb: m.weight_budget_gb } : {}), ssd_budget_gb: m.ssd_budget_gb, context_length: m.context_length, input_modalities: m.input_modalities, capabilities: ['chat'], meta: { architecture: 'qwen4_exp', quantization: '2.75-bit', ...(m.pack_update ? { pack_update: m.pack_update } : {}), ...(m.loop ? { loop: m.loop } : {}) } })) });
   const settingsBody = () => ({ file: '/h/.sushi/model-settings.json', applies: 'next load of the model', model_keys: KEYS, server: state.server, gpu_limit: state.gpuLimit,
-    models: state.models.map((m) => ({ id: m.id, path: `/models/${m.id}`, state: m.state, from_hf_cache: Boolean(m.from_hf_cache), bytes_on_disk: m.bytes_on_disk, settings: m.settings, keys: m.keys, loaded_with: m.loaded_with ?? null, kv_offload: m.kv_offload, rope: m.rope ?? null, defaults: m.defaults ?? null, ...(m.loop ? { loop: m.loop } : {}), ...(opts.limits && m.limits ? { limits: m.limits } : {}) })) });
+    models: state.models.map((m) => ({ id: m.id, path: `/models/${m.id}`, state: m.state, from_hf_cache: Boolean(m.from_hf_cache), bytes_on_disk: m.bytes_on_disk, settings: m.settings, keys: m.keys, loaded_with: m.loaded_with ?? null, ...(m.streaming_plan ? { streaming_plan: m.streaming_plan } : {}), kv_offload: m.kv_offload, rope: m.rope ?? null, defaults: m.defaults ?? null, ...(m.loop ? { loop: m.loop } : {}), ...(opts.limits && m.limits ? { limits: m.limits } : {}) })) });
   if (opts.limits) {
     state.models[0].limits = { ctx_size: { max: 131072, why: "This model's context window is 131072 tokens." }, kv_quant: { choices: ['off', '8'], why: '4-bit and 6-bit need a different cache layout.' } };
     state.models[2].keys = ['ctx_size', 'mtp', 'memory_budget_gb', 'ssd_budget_gb', 'ssd_prefetch', 'vision'];
@@ -1401,11 +1402,11 @@ async function main() {
         assert.equal(await page.evaluate(() => document.getElementById('tip').firstChild.textContent), rows[0].label.tip, 'keyboard focus opens the tooltip');
       });
     // A plain-worded setting or badge keeps its engineering name in the tooltip: the model-settings.json key and the launch flag.
-    const FLAGS = { ctx_size: '--ctx-size', kv_quant: '--kv-quant', mtp: '--mtp', memory_budget_gb: '--memory-budget-gb', ssd_budget_gb: '--ssd-budget-gb', ssd_prefetch: '--ssd-prefetch', engram_cache_rows: '--engram-cache-rows', engram_resident_scales: '--engram-resident-scales',
+    const FLAGS = { ctx_size: '--ctx-size', kv_quant: '--kv-quant', mtp: '--mtp', memory_budget_gb: '--memory-budget-gb', weight_budget_gb: '--weight-budget-gb', ssd_budget_gb: '--ssd-budget-gb', ssd_prefetch: '--ssd-prefetch', engram_cache_rows: '--engram-cache-rows', engram_resident_scales: '--engram-resident-scales',
       preserve_thinking: '--preserve-thinking', vision: '--vision', expert_cache_bias: '--expert-cache-bias', max_tokens: '--max-tokens', prefix_cache_disk_gb: '--prefix-cache-disk', prefix_cache_mem_gb: '--prefix-cache-mem', models_dir: null, port: '--port',
       prefill_chunk_max: '--prefill-chunk-max', prefill_chunk_min: '--prefill-chunk-min',
       update_check: '--no-update-check', pack_update_check: '--no-update-check', skip_mem_preflight: '--skip-mem-preflight', hf_cache: '--hf-cache' };
-    const WORDS = { memory_budget_gb: /total memory budget/, ssd_budget_gb: /expert/, ssd_prefetch: /prefetch/, expert_cache_bias: /expert cache bias/ };
+    const WORDS = { memory_budget_gb: /total memory budget/, weight_budget_gb: /weight & expert cache budget/, ssd_budget_gb: /expert/, ssd_prefetch: /prefetch/, expert_cache_bias: /expert cache bias/ };
     // A label that is already the common term keeps only the key and flag in its technical name.
     const KEY_ONLY = { kv_quant: 'kv_quant (--kv-quant)', mtp: 'mtp (--mtp)', vision: 'vision (--vision)' };
     const BADGE_TERMS = { Saved: /model-settings\.json/, 'Set at launch': /launch flag/, Now: /live/, 'Next load': /model load/, 'Next start': /server start/ };
@@ -3168,10 +3169,186 @@ async function main() {
       assert.equal(await page.isVisible('.ui-domain-pane[data-domain="generation"]'), false);
       await page.click('.domain-toolbar button[data-value="all"]');
 
-      // Deep-C shows Memory & SSD Streaming with deprecated ssd_budget_gb migration cue
+      // Deep-C shows Memory & SSD Streaming with legacy ssd_budget_gb migration cue
       await page.click('.list [data-id="Deep-C"]');
       await page.waitForSelector('.ui-domain-pane[data-domain="memory"] .deprecated-note');
       assert.equal(await page.getAttribute('.ui-domain-pane[data-domain="memory"]', 'data-customized-count'), '1');
+    });
+    await scenario('Dual memory/weight budget: live streaming_plan split card, W > M inline validation, CLI lock, duplicate alias, and 1-click migrate', {
+      path: '/models#Deep-C',
+      open: { mode: 'advanced' },
+      setup: (s) => {
+        const m = s.state.models[2];
+        m.state = 'ready';
+        m.bytes_resident = 53 * GiB;
+        m.keys = [...BASE_KEYS, 'memory_budget_gb', 'weight_budget_gb', 'ssd_budget_gb', 'expert_cache_bias', 'ssd_prefetch'];
+        m.loaded_with = { memory_budget_gb: 53, weight_budget_gb: 42 };
+        m.settings.memory_budget_gb = keyState({ file: 53, source: 'file' });
+        m.settings.weight_budget_gb = keyState({ file: 42, source: 'file' });
+        m.streaming_plan = {
+          resident: false,
+          slots_per_layer: 47,
+          total_experts: 128,
+          weights_cache_bytes: 42 * GiB,
+          expert_cache_bytes: 23 * GiB,
+          serving_bytes: 11 * GiB,
+          total_budget_bytes: 53 * GiB,
+          prefill_chunk: 2048,
+          context_tokens: 131072,
+        };
+      },
+    }, async ({ page, server }) => {
+      const splitCard = '.ui-domain-pane[data-domain="memory"] [data-budget-split="true"]';
+      const memIn = `${row('memory_budget_gb')} input`;
+      const wtIn = `${row('weight_budget_gb')} input`;
+      const saveBtn = '.savebar button:text-is("Save")';
+
+      // 1. Live streaming_plan split card renders 3-segment stacked bar + legend on load
+      await page.waitForSelector(splitCard);
+      assert.equal(await page.getAttribute(splitCard, 'data-tone'), 'live');
+      assert.match(await page.textContent(`${splitCard} .budget-bar-title`), /Live memory split · 53\.0 GiB/);
+      assert.match(await page.textContent(`${splitCard} .budget-bar-meta`), /Live · 47\/128 slots · chunk 2048 · 131\.1k ctx/);
+      assert.equal(await page.getAttribute(`${splitCard} .budget-bar-track`, 'role'), 'img');
+      assert.ok((await page.getAttribute(`${splitCard} .budget-bar-track`, 'aria-label')).includes('Live memory split'));
+      const liveSegs = await page.$$eval(`${splitCard} .budget-bar-seg`, (els) => els.map((e) => ({ seg: e.dataset.seg, width: e.style.width })));
+      assert.deepEqual(liveSegs.map((s) => s.seg), ['resident', 'cache', 'serving']);
+      assert.ok(liveSegs.every((s) => parseFloat(s.width) > 0), `all 3 live segments must have positive width: ${JSON.stringify(liveSegs)}`);
+      assert.match(await page.textContent(`${splitCard} .budget-bar-legend`), /Resident weights & scratch.*19\.0 GiB/);
+      assert.match(await page.textContent(`${splitCard} .budget-bar-legend`), /Expert cache \(47\/128 slots\).*23\.0 GiB/);
+      assert.match(await page.textContent(`${splitCard} .budget-bar-legend`), /KV & prefill \(chunk 2048\).*11\.0 GiB/);
+      assert.match(await page.textContent('.ui-domain-pane[data-domain="memory"] .ui-domain-sum'), /Streaming · 53 GiB RAM \/ 42 GiB weights · 47\/128 slots · chunk 2048/);
+
+      // 2. Live stacked bar updates smoothly on keystroke (M=64, W=50 -> plan; W=70 -> error overflow; W=42 -> plan)
+      await page.fill(memIn, '64');
+      await page.fill(wtIn, '50');
+      assert.equal(await page.getAttribute(splitCard, 'data-tone'), 'plan');
+      assert.match(await page.textContent(`${splitCard} .budget-bar-title`), /Planned memory split · 64 GiB/);
+      assert.match(await page.textContent(`${splitCard} .budget-bar-meta`), /Planned · Applies on reload/);
+      const planSegs = await page.$$eval(`${splitCard} .budget-bar-seg`, (els) => els.map((e) => ({ seg: e.dataset.seg, width: e.style.width })));
+      assert.deepEqual(planSegs.map((s) => s.seg), ['weights', 'serving']);
+      assert.match(await page.textContent(`${splitCard} .budget-bar-legend`), /Weights \+ expert cache.*≤ 50 GiB/);
+      assert.match(await page.textContent(`${splitCard} .budget-bar-legend`), /Reserved for KV & prefill chunks.*≥ 14 GiB/);
+      // Verify DOM segment nodes are reused in place when weight changes from 50 -> 48 (zero flicker)
+      await page.evaluate(() => { window.__wtSegNode = document.querySelector('[data-budget-split="true"] .budget-bar-seg[data-seg="weights"]'); });
+      await page.fill(wtIn, '48');
+      assert.equal(await page.evaluate(() => window.__wtSegNode === document.querySelector('[data-budget-split="true"] .budget-bar-seg[data-seg="weights"]')), true, 'segment node reused on keystroke without flicker');
+
+      // Typing W=70 > M=64 -> error overflow bar + inline error + Save disabled
+      await page.fill(wtIn, '70');
+      assert.equal(await page.getAttribute(splitCard, 'data-tone'), 'error');
+      assert.equal(await page.getAttribute(splitCard, 'data-overflow'), 'true');
+      assert.equal(await page.getAttribute(splitCard, 'role'), 'alert');
+      const errSegs = await page.$$eval(`${splitCard} .budget-bar-seg`, (els) => els.map((e) => ({ seg: e.dataset.seg, width: e.style.width })));
+      assert.deepEqual(errSegs.map((s) => s.seg), ['weights', 'overflow']);
+      assert.match(await page.textContent(`${splitCard} .budget-bar-legend`), /Over Memory budget.*\+6 GiB/);
+      assert.match(await page.textContent(`${row('weight_budget_gb')} .bad`), /cannot exceed Memory budget/i);
+      assert.equal(await page.isDisabled(saveBtn), true, 'Save must be disabled when W > M');
+
+      // Lowering M=48, W=42 clears error + updates planned split + enables Save
+      await page.fill(memIn, '48');
+      await page.fill(wtIn, '42');
+      assert.equal(await page.getAttribute(splitCard, 'data-tone'), 'plan');
+      assert.match(await page.textContent(`${splitCard} .budget-bar-title`), /Planned memory split · 48 GiB/);
+      assert.match(await page.textContent(`${splitCard} .budget-bar-legend`), /Weights \+ expert cache.*≤ 42 GiB/);
+      assert.match(await page.textContent(`${splitCard} .budget-bar-legend`), /Reserved for KV & prefill chunks.*≥ 6 GiB/);
+      assert.equal(await page.textContent(`${row('weight_budget_gb')} .bad`), '');
+      assert.equal(await page.isDisabled(saveBtn), false, 'Save re-enables once W <= M');
+
+      // 3. CLI-locked --memory-budget-gb 48 keeps weight_budget_gb editable; typing 50 fails inline, 42 succeeds
+      server.state.models[2].settings.memory_budget_gb = keyState({ flag: '48', locked: true, source: 'flag' });
+      server.state.models[2].settings.weight_budget_gb = keyState();
+      await page.click('.savebar button:text-is("Discard")');
+      await page.evaluate(() => window.sushiAdmin.refresh());
+      await page.waitForFunction((sel) => document.querySelector(sel)?.disabled === true, memIn);
+      assert.equal(await page.isDisabled(wtIn), false, 'weight_budget_gb remains editable when memory_budget_gb is CLI-locked');
+      await page.fill(wtIn, '50');
+      assert.match(await page.textContent(`${row('weight_budget_gb')} .bad`), /locked at 48 GiB/i);
+      assert.equal(await page.isDisabled(saveBtn), true);
+      await page.fill(wtIn, '42');
+      assert.equal(await page.textContent(`${row('weight_budget_gb')} .bad`), '');
+      assert.equal(await page.isDisabled(saveBtn), false);
+
+      // 4. Atomic 1-click Migrate to Weight budget posts { weight_budget_gb: V, ssd_budget_gb: null }
+      server.state.models[2].settings.weight_budget_gb = keyState();
+      server.state.models[2].settings.ssd_budget_gb = keyState({ file: 40, source: 'file' });
+      await page.click('.savebar button:text-is("Discard")');
+      await page.evaluate(() => window.sushiAdmin.refresh());
+      await page.waitForSelector('.deprecated-note button:text-is("Migrate to Weight budget")');
+      await page.click('.deprecated-note button:text-is("Migrate to Weight budget")');
+      await page.waitForFunction(() => !document.querySelector('.set[data-key="ssd_budget_gb"]'));
+      const migPost = server.calls.filter((p) => p.method === 'POST' && p.path === '/v1/settings').at(-1);
+      assert.deepEqual(migPost.body.set, { weight_budget_gb: 40, ssd_budget_gb: null });
+      assert.equal(await page.inputValue(wtIn), '40');
+
+      // 5. Fallback to "Remove legacy ssd_budget_gb" when V > eff_M (50 > locked 48)
+      server.state.models[2].settings.weight_budget_gb = keyState();
+      server.state.models[2].settings.ssd_budget_gb = keyState({ file: 50, source: 'file' });
+      await page.evaluate(() => window.sushiAdmin.refresh());
+      await page.waitForSelector('.deprecated-note button:text-is("Remove legacy ssd_budget_gb")');
+      await page.click('.deprecated-note button:text-is("Remove legacy ssd_budget_gb")');
+      await page.waitForFunction(() => !document.querySelector('.set[data-key="ssd_budget_gb"]'));
+      const remPost = server.calls.filter((p) => p.method === 'POST' && p.path === '/v1/settings').at(-1);
+      assert.deepEqual(remPost.body.set, { ssd_budget_gb: null });
+
+      // 6. Typing weight_budget_gb while ssd_budget_gb is saved (and limits.ssd_budget_gb.unset includes weight_budget_gb)
+      //    triggers Rule 1 inline error on weight_budget_gb and disables Save; unsaved memory_budget_gb draft does not enable 1-click Migrate.
+      server.state.models[2].settings.memory_budget_gb = keyState({ file: 45, source: 'file' });
+      server.state.models[2].settings.weight_budget_gb = keyState();
+      server.state.models[2].settings.ssd_budget_gb = keyState({ file: 48, source: 'file' });
+      server.state.models[2].limits = {
+        ...(server.state.models[2].limits || {}),
+        ssd_budget_gb: { unset: ['weight_budget_gb'], why: 'Ignored when weight_budget_gb is set.' },
+      };
+      await page.evaluate(() => window.sushiAdmin.refresh());
+      await page.waitForSelector('.deprecated-note button:text-is("Remove legacy ssd_budget_gb")');
+      // Nit 9: when ssd_budget_gb > memory_budget_gb and weight_budget_gb is unset, banner explains ssd_budget_gb exceeds memory_budget_gb
+      assert.match(await page.textContent('.deprecated-note'), /ssd_budget_gb \(48 GiB\) exceeds memory_budget_gb \(45 GiB\)/);
+      // Typing higher draft memory_budget_gb (60) must NOT switch Remove -> Migrate because Migrate posts without memory_budget_gb
+      await page.fill(memIn, '60');
+      assert.equal(await page.locator('.deprecated-note button:text-is("Remove legacy ssd_budget_gb")').count(), 1, 'unsaved memory_budget_gb draft must not enable 1-click Migrate');
+      // Typing weight_budget_gb while ssd_budget_gb is saved triggers Rule 1 inline error and disables Save
+      await page.fill(wtIn, '42');
+      assert.match(await page.textContent(`${row('weight_budget_gb')} .bad`), /cannot both be set/i);
+      assert.equal(await page.isDisabled(saveBtn), true, 'Save must be disabled when weight_budget_gb conflicts with saved ssd_budget_gb');
+      await page.click('.savebar button:text-is("Discard")');
+
+      // 7. P2-4: Manually clearing saved ssd_budget_gb and typing weight_budget_gb sends { weight_budget_gb: 42.5, ssd_budget_gb: null }
+      const ssdIn = `${row('ssd_budget_gb')} input`;
+      await page.fill(ssdIn, '');
+      await page.fill(wtIn, '42.5');
+      assert.equal(await page.isDisabled(saveBtn), false, 'Save must be enabled after manually clearing ssd_budget_gb and setting weight_budget_gb');
+      await page.click(saveBtn);
+      await page.waitForFunction(() => !document.querySelector('.set[data-key="ssd_budget_gb"]'));
+      const manualPost = server.calls.filter((p) => p.method === 'POST' && p.path === '/v1/settings').at(-1);
+      assert.deepEqual(manualPost.body.set, { weight_budget_gb: 42.5, ssd_budget_gb: null });
+
+      // 8. Unloaded streamable model with neither budget set renders hint card + bar, and M-only / W-only update live
+      server.state.models[2].state = 'unloaded';
+      server.state.models[2].streaming_plan = null;
+      server.state.models[2].loaded_with = null;
+      server.state.models[2].settings.memory_budget_gb = keyState();
+      server.state.models[2].settings.weight_budget_gb = keyState();
+      server.state.models[2].settings.ssd_budget_gb = keyState();
+      await page.evaluate(() => window.sushiAdmin.refresh());
+      await page.waitForFunction((sel) => document.querySelector(sel)?.dataset.tone === 'hint', splitCard);
+      assert.equal(await page.isVisible(splitCard), true);
+      assert.match(await page.textContent(`${splitCard} .budget-bar-note`), /Memory budget caps total RAM; Weight budget caps weights \+ expert cache/);
+      const hintSegs = await page.$$eval(`${splitCard} .budget-bar-seg`, (els) => els.map((e) => e.dataset.seg));
+      assert.deepEqual(hintSegs, ['weights', 'free']);
+
+      // M-only (30 GiB < 40 GiB GPU limit): auto + free
+      await page.fill(memIn, '30');
+      assert.equal(await page.getAttribute(splitCard, 'data-tone'), 'plan');
+      assert.deepEqual(await page.$$eval(`${splitCard} .budget-bar-seg`, (els) => els.map((e) => e.dataset.seg)), ['auto', 'free']);
+      assert.match(await page.textContent(`${splitCard} .budget-bar-note`), /Set Weight budget below Memory budget/);
+
+      // W-only (24 GiB < 40 GiB GPU limit): weights + serving up to GPU limit
+      await page.fill(memIn, '');
+      await page.fill(wtIn, '24');
+      assert.equal(await page.getAttribute(splitCard, 'data-tone'), 'plan');
+      assert.deepEqual(await page.$$eval(`${splitCard} .budget-bar-seg`, (els) => els.map((e) => e.dataset.seg)), ['weights', 'serving']);
+      assert.match(await page.textContent(`${splitCard} .budget-bar-legend`), /GPU limit/);
+      await page.click('.savebar button:text-is("Discard")');
     });
     await scenario('Models detail trash icon button with inline Yes/No confirmation deletes model and disables read-only HF cache models', {
       path: '/models#GLM-B',

@@ -262,7 +262,7 @@ fn isMultiWave(config: *const ModelConfig, c: *const Config) bool {
     return !c.hybridProbe() and config.expert_streaming and !config.expert_resident;
 }
 
-fn pair1Scratch(chunk: u64, ranks: u64, h: u64, l: u64) u64 {
+fn pair1ScratchFor(chunk: u64, ranks: u64, h: u64, l: u64) u64 {
     const rows = chunk *| ranks;
     const per_route = 8 * @sizeOf(u32); // order, window and descriptor
     const metadata = rows *| per_route;
@@ -270,8 +270,10 @@ fn pair1Scratch(chunk: u64, ranks: u64, h: u64, l: u64) u64 {
     const plane = 4 * l;
     const pair = @import("mistral5_pair1_moe.zig");
     const nax = @import("sushi_device").current().has(.matrix_g17);
-    // Decode runs on every device for one token. Short tails can peak at either split boundary.
-    const decode = @min(chunk, if (nax) @as(u64, 1) else pair.decode_tokens);
+    // Decode runs up to decodeTokensG17(h) on NAX (16 for <=4096 hidden e.g. Nano, 4 for Flash)
+    // and decode_tokens otherwise. Short tails can peak at either split boundary.
+    const decode_limit: u64 = if (nax) @intCast(pair.decodeTokensG17(h)) else pair.decode_tokens;
+    const decode = @min(chunk, decode_limit);
     const live = @max(up * ranks, plane); // staged hidden rows during W2 or mixed output during finish
     var peak = metadata +| chunk *| (live + plane * ranks);
     inline for (pair.decode_splits) |split| {
@@ -291,6 +293,14 @@ fn pair1Scratch(chunk: u64, ranks: u64, h: u64, l: u64) u64 {
     const split_tokens = if (h >= 256) @min(chunk, pair.single_int8_rows / ranks) else 0;
     const split = split_tokens *| (2 * plane * ranks + overlap);
     return @max(peak, metadata +| @max(stage, down, split));
+}
+
+fn pair1Scratch(chunk: u64, ranks: u64, h: u64, l: u64) u64 {
+    const full = pair1ScratchFor(chunk, ranks, h, l);
+    if (h <= 4096) return full;
+    // Ragged PAIR1 banks can have bank.max_h <= 4096 even when configured h > 4096,
+    // which stays on FP32 decode through decodeTokensG17(4096) = 16 tokens.
+    return @max(full, pair1ScratchFor(chunk, ranks, 4096, l));
 }
 
 fn prefillScratchBytesFor(c: *const Config, chunk: u64, multi_wave: bool) u64 {
@@ -794,4 +804,46 @@ test "mistral5 PAIR1 decode scratch covers single-token NAX and short non-NAX ta
         const peak = tokens * 8 * (32 + 4 * 4096 + 4 * 4 * 2048);
         try std.testing.expectEqual(peak, pair1Scratch(if (has_nax) 1 else 11, 8, 4096, 2048));
     }
+}
+
+test "mistral5 PAIR1 NAX decode scratch covers Nano and Flash shapes at c=4" {
+    const device = @import("sushi_device").forceMatrix(true);
+    defer device.end();
+    inline for (.{
+        .{ .ranks = 10, .h = 4096, .l = 768 }, // Nano
+        .{ .ranks = 10, .h = 7168, .l = 1536 }, // Flash
+    }) |shape| {
+        const peak: u64 = 4 * shape.ranks * (32 + 4 * shape.h + 4 * 4 * shape.l);
+        try std.testing.expectEqual(peak, pair1Scratch(4, shape.ranks, shape.h, shape.l));
+    }
+}
+
+test "mistral5 PAIR1 NAX decode scratch covers Nano and Flash shapes at c=8 and c=16" {
+    const device = @import("sushi_device").forceMatrix(true);
+    defer device.end();
+    // Nano (h=4096, l=768): stays on FP32 decode through c=16 (4-way split-K at c=8, 2-way at c=16).
+    const nano_8: u64 = 8 * 10 * (32 + 4 * 4096 + 4 * 4 * 768);
+    try std.testing.expectEqual(nano_8, pair1Scratch(8, 10, 4096, 768));
+    const nano_16: u64 = 16 * 10 * (32 + 4 * 4096 + 2 * 4 * 768);
+    try std.testing.expectEqual(nano_16, pair1Scratch(16, 10, 4096, 768));
+    // Flash (h=7168, l=1536): full bank switches to INT8 NAX after c=4, but a ragged bank with
+    // max_h<=4096 stays on 4-way split-K FP32 decode at c=8 (exceeding Flash's INT8 stage peak).
+    const flash_ragged_8: u64 = 8 * 10 * (32 + 4 * 4096 + 4 * 4 * 1536);
+    try std.testing.expectEqual(flash_ragged_8, pair1Scratch(8, 10, 7168, 1536));
+    const mid: u64 = 7168 + 7168 / 128 * 4;
+    const flash_16: u64 = 16 * 10 * (32 + 4 * 7168 + mid);
+    try std.testing.expectEqual(flash_16, pair1Scratch(16, 10, 7168, 1536));
+}
+
+test "mistral5 PAIR1 NAX decode scratch covers ragged max_h=4096 when configured h>4096" {
+    const device = @import("sushi_device").forceMatrix(true);
+    defer device.end();
+    const h: u64 = 4224;
+    const l: u64 = 1536;
+    const top_k: u64 = 10;
+    const chunk: u64 = 8;
+    const ragged_4way_peak: u64 = chunk * top_k * (32 + 4 * 4096 + 4 * 4 * l);
+    try std.testing.expect(pair1Scratch(chunk, top_k, h, l) >= ragged_4way_peak);
+    try std.testing.expectEqual(ragged_4way_peak, pair1Scratch(chunk, top_k, h, l));
+    try std.testing.expectEqual(ragged_4way_peak, pair1Scratch(chunk, top_k, 4096, l));
 }

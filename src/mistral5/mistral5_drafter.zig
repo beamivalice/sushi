@@ -19,21 +19,25 @@ pub const Hooks = struct {
     pub const diag_env = mtp.diag_env;
     pub const stageBlock = mtp.stageBlock;
 
-    pub fn widthExactFor(is_pair1: bool, has_g17: bool) bool {
-        return !(is_pair1 and has_g17);
+    pub const exactVerifyRowsFor = mtp.exactVerifyRowsFor;
+    pub const exactVerifyRows = mtp.exactVerifyRows;
+
+    pub fn widthExactFor(is_pair1: bool, has_g17: bool, max_h: usize) bool {
+        return exactVerifyRowsFor(is_pair1, has_g17, max_h) >= 2;
     }
 
     // FAST6-G1, FAST8 and ragged MXFP4 keep the same per-row dot order through eight rows.
-    // On G17, PAIR1 uses FP32 decode for m == 1 and INT8 NAX for m >= 2, so multi-row
-    // verification does not share identical arithmetic with single-row decode.
+    // On G17, PAIR1 uses exact FP32 SIMD decode through `decodeTokensG17(max_h)` (16 on Nano
+    // <=4096, 4+ on Flash 7168) and switches to INT8 NAX above that threshold, so adaptive
+    // width-exact verification, `stageBlock`, and copy rounds stay capped at `min(max_verify_rows, limit)`.
     pub fn widthExact(xfm: *Trunk) bool {
-        const is_pair1 = if (model.of(xfm)) |m| @import("mistral5_bill.zig").isPair1(&m.config) else |_| false;
-        return widthExactFor(is_pair1, @import("sushi_device").current().has(.matrix_g17));
+        return exactVerifyRows(xfm) >= 2;
     }
 
     pub fn copyArm(xfm: *Trunk) ?dr.CopyArm {
-        if (!widthExact(xfm)) return null;
-        return .{ .exact_rows = max_verify_rows, .block = mtp.depth };
+        const exact_rows = exactVerifyRows(xfm);
+        if (exact_rows < 2) return null;
+        return .{ .exact_rows = exact_rows, .block = @min(@as(usize, mtp.depth), exact_rows -| 1) };
     }
     pub fn drafterWindow(xfm: *Trunk) usize {
         return if (model.of(xfm)) |m| m.config.max_pos else |_| dr.default_drafter_window;
@@ -64,7 +68,8 @@ pub const Hooks = struct {
         defer scope.end();
         const prev_pp = @import("../mlx.zig").engine.setPassPhase(.{ .kind = .mtp_draft, .active_slots = 1, .total_rows = 1 });
         defer _ = @import("../mlx.zig").engine.setPassPhase(prev_pp);
-        const block = try mtp.draft(m, r, t1, limit orelse mtp.depth);
+        const cap: u32 = @intCast(stageBlock(xfm));
+        const block = try mtp.draft(m, r, t1, @min(cap, limit orelse cap));
         if (meter) |timer| timer.mark(.stage);
         return block;
     }
@@ -86,7 +91,8 @@ pub const Hooks = struct {
         defer scope.end();
         const prev_pp = @import("../mlx.zig").engine.setPassPhase(.{ .kind = .mtp_draft, .active_slots = 1, .total_rows = 1 });
         defer _ = @import("../mlx.zig").engine.setPassPhase(prev_pp);
-        const block = try mtp.draftSampled(m, r, t1, limit orelse mtp.depth, sampling, round_root, draw_base);
+        const cap: u32 = @intCast(stageBlock(xfm));
+        const block = try mtp.draftSampled(m, r, t1, @min(cap, limit orelse cap), sampling, round_root, draw_base);
         if (meter) |timer| timer.mark(.stage);
         return block;
     }
@@ -106,7 +112,10 @@ pub const Hooks = struct {
         defer scope.end();
         const prev_pp = @import("../mlx.zig").engine.setPassPhase(.{ .kind = .decode, .active_slots = 1, .total_rows = 1 });
         defer _ = @import("../mlx.zig").engine.setPassPhase(prev_pp);
-        const logits = try m.verifyPlain(r, id);
+        const logits = if (m.greedyVerifyEligible(ctx, xfm.suppress_mask != null, 1))
+            try m.verifyPlainGreedy(r, id, xfm.suppress_mask)
+        else
+            try m.verifyPlain(r, id);
         ctx.cache.step = r.cache.pos;
         return logits;
     }
@@ -122,7 +131,10 @@ pub const Hooks = struct {
         defer _ = @import("../mlx.zig").engine.setPassPhase(prev_pp);
         try r.beginVerify(ids);
         errdefer r.abortVerify();
-        const logits = try m.forward(r, ids, null, .all);
+        const logits = if (m.greedyVerifyEligible(ctx, xfm.suppress_mask != null, ids.len))
+            try m.forwardVerifyGreedy(r, ids, xfm.suppress_mask)
+        else
+            try m.forward(r, ids, null, .all);
         ctx.cache.step = r.cache.pos;
         return logits;
     }
@@ -176,6 +188,7 @@ pub const drafterResumeAfterForced = rounds.drafterResumeAfterForced;
 
 test "mistral5 greedy verification keeps adaptive widths through eight rows" {
     var xfm: Trunk = undefined;
+    xfm.config = .{};
     xfm.arch_state = .{};
     const exact = Hooks.widthExact(&xfm);
     try std.testing.expectEqual(8, Hooks.max_verify_rows);
@@ -183,27 +196,61 @@ test "mistral5 greedy verification keeps adaptive widths through eight rows" {
         .min_rows = 1,
         .max_rows = Hooks.max_verify_rows,
     }, false, exact));
-    try std.testing.expect(!Hooks.widthExactFor(true, true));
-    try std.testing.expect(Hooks.widthExactFor(true, false));
-    try std.testing.expect(Hooks.widthExactFor(false, true));
+    try std.testing.expectEqual(@as(usize, 8), Hooks.exactVerifyRowsFor(true, true, 4096));
+    try std.testing.expect(Hooks.widthExactFor(true, true, 4096));
+    const flash_cap: usize = @min(
+        @as(usize, Hooks.max_verify_rows),
+        @as(usize, @intCast(@import("mistral5_pair1_moe.zig").decodeTokensG17(7168))),
+    );
+    try std.testing.expectEqual(flash_cap, Hooks.exactVerifyRowsFor(true, true, 7168));
+    try std.testing.expectEqual(flash_cap >= 2, Hooks.widthExactFor(true, true, 7168));
+    try std.testing.expect(Hooks.widthExactFor(true, false, 7168));
+    try std.testing.expect(Hooks.widthExactFor(false, true, 7168));
 }
 
 test "mistral5 copy arm and stage meter follow the verify contract" {
+    const device = @import("sushi_device");
     var xfm: Trunk = undefined;
+    xfm.config = .{};
     xfm.arch_state = .{};
     const arm = Hooks.copyArm(&xfm) orelse return error.MissingCopyArm;
     try std.testing.expectEqual(mtp.max_rows, arm.exact_rows);
     try std.testing.expectEqual(mtp.depth, arm.block);
     try std.testing.expectEqual(mtp.depth, Hooks.copy_narrow);
-    var m: model.Model = undefined;
-    m.config = std.mem.zeroes(@TypeOf(m.config));
-    m.config.pack = .{ .expert_format = .pair1 };
-    @import("mistral5_state.zig").of(&xfm).model = &m;
-    if (@import("sushi_device").current().has(.matrix_g17)) {
-        try std.testing.expect(!Hooks.widthExact(&xfm));
-        try std.testing.expectEqual(@as(?dr.CopyArm, null), Hooks.copyArm(&xfm));
-    } else {
+    const M5Config = @import("mistral5_config.zig").Config;
+    var m5_cfg = std.mem.zeroes(M5Config);
+    m5_cfg.pack = .{ .expert_format = .pair1 };
+    M5Config.set(&xfm.config, m5_cfg);
+    {
+        const nax_scope = device.withProfile(device.Profile.from("applegpu_g17s", .{ .major = 26, .minor = 4 }, false));
+        defer nax_scope.end();
+        // Nano (max_h = 4096) stays on exact FP32 decode through 16 rows >= max_verify_rows (8).
+        M5Config.ofMut(&xfm.config).?.moe.expert_hidden_dim = 4096;
         try std.testing.expect(Hooks.widthExact(&xfm));
+        const nano_arm = Hooks.copyArm(&xfm) orelse return error.MissingCopyArm;
+        try std.testing.expectEqual(@as(usize, mtp.max_rows), nano_arm.exact_rows);
+        try std.testing.expectEqual(@as(usize, mtp.depth), Hooks.stageBlock(&xfm));
+
+        // Flash (max_h = 7168) caps width-exact verify and copy rounds at decodeTokensG17(7168).
+        M5Config.ofMut(&xfm.config).?.moe.expert_hidden_dim = 7168;
+        const flash_cap: usize = @min(
+            @as(usize, mtp.max_rows),
+            @as(usize, @intCast(@import("mistral5_pair1_moe.zig").decodeTokensG17(7168))),
+        );
+        try std.testing.expectEqual(flash_cap >= 2, Hooks.widthExact(&xfm));
+        const flash_arm = Hooks.copyArm(&xfm) orelse return error.MissingCopyArm;
+        try std.testing.expectEqual(flash_cap, flash_arm.exact_rows);
+        const expected_draft_cap = if (flash_cap < mtp.max_rows) flash_cap -| 1 else mtp.depth;
+        try std.testing.expectEqual(expected_draft_cap, Hooks.stageBlock(&xfm));
+        try std.testing.expectEqual(expected_draft_cap, flash_arm.block);
+    }
+    {
+        const non_nax_scope = device.withProfile(device.simdOnly());
+        defer non_nax_scope.end();
+        M5Config.ofMut(&xfm.config).?.moe.expert_hidden_dim = 7168;
+        try std.testing.expect(Hooks.widthExact(&xfm));
+        const simd_arm = Hooks.copyArm(&xfm) orelse return error.MissingCopyArm;
+        try std.testing.expectEqual(@as(usize, mtp.max_rows), simd_arm.exact_rows);
     }
     const cfg = rounds.meterConfig();
     try std.testing.expectEqualStrings("SUSHI_MISTRAL5_MTP_STAGE_TIMES", cfg.stage_env.?);

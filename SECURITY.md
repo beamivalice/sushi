@@ -29,8 +29,10 @@ deployment or untrusted network exposure.
 ### Authentication & Origin Protection
 - **Off by default.** With no key set, every request is served.
 - **`--api-key <token>`** (or `--api-key-env <VAR>`, which keeps the key out of the process table) requires the key on
-  every request from another machine: `Authorization: Bearer`, `x-api-key`, HTTP Basic (key = password) or
-  `?api_key=`. `GET /health` and empty `OPTIONS` preflight responses stay open (`OPTIONS` returns `204` before route
+  every request from another machine: `Authorization: Bearer`, `x-api-key` (Anthropic), `x-goog-api-key` (Gemini), HTTP
+  Basic (key = password), or `?api_key=` / `?key=`. **`--admin-key <token>`** (`--admin-key-env <VAR>`) protects admin,
+  settings, model-control, and download routes from non-loopback peers while keeping inference keyless unless `--api-key`
+  is also set. `GET /health` and empty `OPTIONS` preflight responses stay open (`OPTIONS` returns `204` before route
   dispatch and never executes any handler, including `/v1/tools`).
 - Loopback requests are trusted unless **`--api-key-strict`** is also given.
 - **Cross-origin & clickjacking guards:** state-mutating routes, `/v1/tools`, stored Responses endpoints (`/v1/responses/{id}`,

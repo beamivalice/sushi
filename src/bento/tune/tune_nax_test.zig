@@ -69,10 +69,9 @@ fn requireNax(ctx: *metal_ctx.Ctx) !void {
 
 test "tune_nax_gpu: stq_linear parity (pair1/spec1, pack/pair_major, nt=false/true, G=1/3)" {
     try metal_ctx.requireGpu();
-    var ctx = try metal_ctx.Ctx.init(testing.allocator);
-    defer ctx.deinit();
-    try requireNax(&ctx);
-    try tune_nax.ensureCompiled(&ctx);
+    const ctx = try metal_ctx.default();
+    try requireNax(ctx);
+    try tune_nax.ensureCompiled(ctx);
 
     var cpu = try tune_ops.Ops.init(testing.allocator, null);
     defer cpu.deinit();
@@ -148,7 +147,7 @@ test "tune_nax_gpu: stq_linear parity (pair1/spec1, pack/pair_major, nt=false/tr
             @memcpy(e_c.buf.bytes()[0 .. words.len * @sizeOf(u16)], std.mem.sliceAsBytes(words));
 
             const pass = ctx.begin();
-            try tune_nax.encodeStqLinear(&ctx, pass, .{ .buffer = e_x.buf, .offset = 0 }, .{ .buffer = e_c.buf, .offset = 0 }, .{ .buffer = e_y.buf, .offset = 0 }, spec, tc.m, tc.g, nt);
+            try tune_nax.encodeStqLinear(ctx, pass, .{ .buffer = e_x.buf, .offset = 0 }, .{ .buffer = e_c.buf, .offset = 0 }, .{ .buffer = e_y.buf, .offset = 0 }, spec, tc.m, tc.g, nt);
             try pass.commit().wait();
 
             const got = try alloc.alloc(f32, ref.len);
@@ -161,10 +160,9 @@ test "tune_nax_gpu: stq_linear parity (pair1/spec1, pack/pair_major, nt=false/tr
 
 test "tune_nax_gpu: stq_ragged parity (empty experts, variable rows, expert_ids remap, bm=32/64)" {
     try metal_ctx.requireGpu();
-    var ctx = try metal_ctx.Ctx.init(testing.allocator);
-    defer ctx.deinit();
-    try requireNax(&ctx);
-    try tune_nax.ensureCompiled(&ctx);
+    const ctx = try metal_ctx.default();
+    try requireNax(ctx);
+    try tune_nax.ensureCompiled(ctx);
 
     var cpu = try tune_ops.Ops.init(testing.allocator, null);
     defer cpu.deinit();
@@ -253,7 +251,7 @@ test "tune_nax_gpu: stq_ragged parity (empty experts, variable rows, expert_ids 
 
                         const pass = ctx.begin();
                         try tune_nax.encodeStqRagged(
-                            &ctx,
+                            ctx,
                             pass,
                             .{ .buffer = e_x.buf, .offset = 0 },
                             .{ .buffer = e_c.buf, .offset = 0 },
@@ -281,10 +279,9 @@ test "tune_nax_gpu: stq_ragged parity (empty experts, variable rows, expert_ids 
 
 test "tune_nax_gpu: dense_bf16_nt and linear_f16 parity (edge & interior shapes)" {
     try metal_ctx.requireGpu();
-    var ctx = try metal_ctx.Ctx.init(testing.allocator);
-    defer ctx.deinit();
-    try requireNax(&ctx);
-    try tune_nax.ensureCompiled(&ctx);
+    const ctx = try metal_ctx.default();
+    try requireNax(ctx);
+    try tune_nax.ensureCompiled(ctx);
 
     var cpu = try tune_ops.Ops.init(testing.allocator, null);
     defer cpu.deinit();
@@ -340,7 +337,7 @@ test "tune_nax_gpu: dense_bf16_nt and linear_f16 parity (edge & interior shapes)
             @memcpy(e_y.buf.bytes()[0 .. got.len * @sizeOf(f32)], std.mem.sliceAsBytes(got));
 
             const pass = ctx.begin();
-            try tune_nax.encodeDenseBf16Nt(&ctx, pass, .{ .buffer = e_x.buf, .offset = 0 }, .{ .buffer = e_w.buf, .offset = 0 }, .{ .buffer = e_y.buf, .offset = 0 }, m, n, k, add);
+            try tune_nax.encodeDenseBf16Nt(ctx, pass, .{ .buffer = e_x.buf, .offset = 0 }, .{ .buffer = e_w.buf, .offset = 0 }, .{ .buffer = e_y.buf, .offset = 0 }, m, n, k, add);
             try pass.commit().wait();
 
             @memcpy(std.mem.sliceAsBytes(got), e_y.buf.bytes()[0 .. got.len * @sizeOf(f32)]);
@@ -394,7 +391,7 @@ test "tune_nax_gpu: dense_bf16_nt and linear_f16 parity (edge & interior shapes)
             @memcpy(e_a.buf.bytes()[0 .. a.len * @sizeOf(f16)], std.mem.sliceAsBytes(a));
 
             const pass = ctx.begin();
-            try tune_nax.encodeLinearF16(&ctx, pass, .{ .buffer = e_x.buf, .offset = 0 }, .{ .buffer = e_a.buf, .offset = 0 }, .{ .buffer = e_y.buf, .offset = 0 }, m, g, k, n, nt);
+            try tune_nax.encodeLinearF16(ctx, pass, .{ .buffer = e_x.buf, .offset = 0 }, .{ .buffer = e_a.buf, .offset = 0 }, .{ .buffer = e_y.buf, .offset = 0 }, m, g, k, n, nt);
             try pass.commit().wait();
 
             const got = try alloc.alloc(f32, ref.len);
@@ -407,16 +404,15 @@ test "tune_nax_gpu: dense_bf16_nt and linear_f16 parity (edge & interior shapes)
 
 test "tune_nax_gpu: mqa_attn fwd+bwd parity (multi-batch, row_offset, duplicates, small dy, D=512)" {
     try metal_ctx.requireGpu();
-    var ctx = try metal_ctx.Ctx.init(testing.allocator);
-    defer ctx.deinit();
-    try requireNax(&ctx);
-    try tune_nax.ensureCompiled(&ctx);
+    const ctx = try metal_ctx.default();
+    try requireNax(ctx);
+    try tune_nax.ensureCompiled(ctx);
 
-    var cpu = try tune_ops.Ops.init(testing.allocator, null);
-    defer cpu.deinit();
-    const alloc = testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
 
-    const mqa_cases = [_]struct {
+    const MqaCase = struct {
         batches: usize,
         seq_len: usize,
         rows: usize,
@@ -428,33 +424,66 @@ test "tune_nax_gpu: mqa_attn fwd+bwd parity (multi-batch, row_offset, duplicates
         topk: usize,
         dy_scale: f32,
         inject_dups: bool,
-    }{
+    };
+    const mqa_cases = [_]MqaCase{
         .{ .batches = 2, .seq_len = 6, .rows = 5, .row_offset = 3, .heads = 5, .dim = 17, .window = 4, .n_ckv = 4, .topk = 4, .dy_scale = 0.5, .inject_dups = true },
         .{ .batches = 1, .seq_len = 48, .rows = 48, .row_offset = 0, .heads = 32, .dim = 512, .window = 16, .n_ckv = 40, .topk = 20, .dy_scale = 1e-4, .inject_dups = false },
         .{ .batches = 2, .seq_len = 24, .rows = 30, .row_offset = 10, .heads = 36, .dim = 256, .window = 12, .n_ckv = 36, .topk = 16, .dy_scale = 0.3, .inject_dups = false },
     };
 
+    const CaseData = struct {
+        tc: MqaCase,
+        mqa: tune_ops.Mqa,
+        dy: []f32,
+        y_ref: []f32,
+        lse_ref: []f32,
+        dq_ref: []f32,
+        dkv_ref: []f32,
+        dckv_ref: []f32,
+        dsink_ref: []f32,
+        err: ?anyerror = null,
+
+        fn runCpu(self: *@This()) void {
+            var loc_arena = std.heap.ArenaAllocator.init(testing.allocator);
+            defer loc_arena.deinit();
+            var cpu = tune_ops.Ops.init(loc_arena.allocator(), null) catch |e| {
+                self.err = e;
+                return;
+            };
+            defer cpu.deinit();
+            cpu.sparseMqaAttnFwd(self.mqa, self.y_ref, self.lse_ref) catch |e| {
+                self.err = e;
+                return;
+            };
+            cpu.sparseMqaAttnBwd(self.mqa, self.y_ref, self.dy, self.lse_ref, .{
+                .dq = self.dq_ref,
+                .dkv = self.dkv_ref,
+                .dckv = self.dckv_ref,
+                .dsink = self.dsink_ref,
+            }) catch |e| {
+                self.err = e;
+                return;
+            };
+        }
+    };
+
+    var data: [mqa_cases.len]CaseData = undefined;
+    var threads: [mqa_cases.len]std.Thread = undefined;
+    var spawned: usize = 0;
+    defer for (threads[0..spawned]) |th| th.join();
     for (mqa_cases, 0..) |tc, ci| {
         const total = tc.batches * tc.seq_len;
         const q = try alloc.alloc(f32, tc.rows * tc.heads * tc.dim);
-        defer alloc.free(q);
         const kv = try alloc.alloc(f32, total * tc.dim);
-        defer alloc.free(kv);
         const ckv = try alloc.alloc(f32, tc.batches * tc.n_ckv * tc.dim);
-        defer alloc.free(ckv);
         const sel = try alloc.alloc(i32, tc.rows * tc.topk);
-        defer alloc.free(sel);
         const sink = try alloc.alloc(f32, tc.heads);
-        defer alloc.free(sink);
         const dy = try alloc.alloc(f32, q.len);
-        defer alloc.free(dy);
-
         fillRandF32(q, ci * 41 + 1, 0.8);
         fillRandF32(kv, ci * 41 + 2, 0.8);
         fillRandF32(ckv, ci * 41 + 3, 0.8);
         fillRandF32(sink, ci * 41 + 4, 0.5);
         fillRandF32(dy, ci * 41 + 5, tc.dy_scale);
-
         for (0..tc.rows) |r| {
             for (0..tc.topk) |j| {
                 if (tc.inject_dups and j < 2) {
@@ -466,68 +495,77 @@ test "tune_nax_gpu: mqa_attn fwd+bwd parity (multi-batch, row_offset, duplicates
                 }
             }
         }
-
-        const mqa = tune_ops.Mqa{
-            .q = q,
-            .kv = kv,
-            .ckv = ckv,
-            .sel = sel,
-            .sink = sink,
-            .dim = tc.dim,
-            .seq_len = tc.seq_len,
-            .window = tc.window,
-            .row_offset = tc.row_offset,
-        };
-
-        const y_ref = try alloc.alloc(f32, q.len);
-        defer alloc.free(y_ref);
-        const lse_ref = try alloc.alloc(f32, tc.rows * tc.heads);
-        defer alloc.free(lse_ref);
-        const y_got = try alloc.alloc(f32, q.len);
-        defer alloc.free(y_got);
-        const lse_got = try alloc.alloc(f32, tc.rows * tc.heads);
-        defer alloc.free(lse_got);
-
-        try cpu.sparseMqaAttnFwd(mqa, y_ref, lse_ref);
-        try tune_nax.runMqaAttnFwd(&ctx, mqa, y_got, lse_got);
-        try expectClose(y_ref, y_got, 2e-3, 2e-3);
-        try expectClose(lse_ref, lse_got, 2e-3, 2e-3);
-
         const dq_ref = try alloc.alloc(f32, q.len);
-        defer alloc.free(dq_ref);
         const dkv_ref = try alloc.alloc(f32, kv.len);
-        defer alloc.free(dkv_ref);
         const dckv_ref = try alloc.alloc(f32, ckv.len);
-        defer alloc.free(dckv_ref);
         const dsink_ref = try alloc.alloc(f32, sink.len);
-        defer alloc.free(dsink_ref);
-
-        const dq_got = try alloc.alloc(f32, q.len);
-        defer alloc.free(dq_got);
-        const dkv_got = try alloc.alloc(f32, kv.len);
-        defer alloc.free(dkv_got);
-        const dckv_got = try alloc.alloc(f32, ckv.len);
-        defer alloc.free(dckv_got);
-        const dsink_got = try alloc.alloc(f32, sink.len);
-        defer alloc.free(dsink_got);
-
         @memset(dq_ref, 0.05 * tc.dy_scale);
         @memset(dkv_ref, -0.02 * tc.dy_scale);
         @memset(dckv_ref, 0.03 * tc.dy_scale);
         @memset(dsink_ref, 0.01 * tc.dy_scale);
-        @memcpy(dq_got, dq_ref);
-        @memcpy(dkv_got, dkv_ref);
-        @memcpy(dckv_got, dckv_ref);
-        @memcpy(dsink_got, dsink_ref);
+        data[ci] = .{
+            .tc = tc,
+            .mqa = .{
+                .q = q,
+                .kv = kv,
+                .ckv = ckv,
+                .sel = sel,
+                .sink = sink,
+                .dim = tc.dim,
+                .seq_len = tc.seq_len,
+                .window = tc.window,
+                .row_offset = tc.row_offset,
+            },
+            .dy = dy,
+            .y_ref = try alloc.alloc(f32, q.len),
+            .lse_ref = try alloc.alloc(f32, tc.rows * tc.heads),
+            .dq_ref = dq_ref,
+            .dkv_ref = dkv_ref,
+            .dckv_ref = dckv_ref,
+            .dsink_ref = dsink_ref,
+        };
+        threads[spawned] = std.Thread.spawn(.{}, CaseData.runCpu, .{&data[ci]}) catch {
+            data[ci].runCpu();
+            continue;
+        };
+        spawned += 1;
+    }
 
-        try cpu.sparseMqaAttnBwd(mqa, y_ref, dy, lse_ref, .{ .dq = dq_ref, .dkv = dkv_ref, .dckv = dckv_ref, .dsink = dsink_ref });
-        try tune_nax.runMqaAttnBwd(&ctx, mqa, y_ref, dy, lse_ref, .{ .dq = dq_got, .dkv = dkv_got, .dckv = dckv_got, .dsink = dsink_got });
+    var y_gots: [mqa_cases.len][]f32 = undefined;
+    var lse_gots: [mqa_cases.len][]f32 = undefined;
+    for (data, 0..) |d_case, ci| {
+        y_gots[ci] = try alloc.alloc(f32, d_case.mqa.q.len);
+        lse_gots[ci] = try alloc.alloc(f32, d_case.tc.rows * d_case.tc.heads);
+        try tune_nax.runMqaAttnFwd(ctx, d_case.mqa, y_gots[ci], lse_gots[ci]);
+    }
+    for (threads[0..spawned]) |th| th.join();
+    spawned = 0;
 
-        const atol = 2e-3 * @max(tc.dy_scale, 1e-4) * 2.0;
-        try expectClose(dq_ref, dq_got, atol, 2e-3);
-        try expectClose(dkv_ref, dkv_got, atol, 2e-3);
-        try expectClose(dckv_ref, dckv_got, atol, 2e-3);
-        try expectClose(dsink_ref, dsink_got, atol, 2e-3);
+    for (data, 0..) |d_case, ci| {
+        if (d_case.err) |e| return e;
+        try expectClose(d_case.y_ref, y_gots[ci], 2e-3, 2e-3);
+        try expectClose(d_case.lse_ref, lse_gots[ci], 2e-3, 2e-3);
+
+        const dq_got = try alloc.alloc(f32, d_case.mqa.q.len);
+        const dkv_got = try alloc.alloc(f32, d_case.mqa.kv.len);
+        const dckv_got = try alloc.alloc(f32, d_case.mqa.ckv.len);
+        const dsink_got = try alloc.alloc(f32, d_case.mqa.sink.len);
+        @memset(dq_got, 0.05 * d_case.tc.dy_scale);
+        @memset(dkv_got, -0.02 * d_case.tc.dy_scale);
+        @memset(dckv_got, 0.03 * d_case.tc.dy_scale);
+        @memset(dsink_got, 0.01 * d_case.tc.dy_scale);
+
+        try tune_nax.runMqaAttnBwd(ctx, d_case.mqa, d_case.y_ref, d_case.dy, d_case.lse_ref, .{
+            .dq = dq_got,
+            .dkv = dkv_got,
+            .dckv = dckv_got,
+            .dsink = dsink_got,
+        });
+
+        const atol = 2e-3 * @max(d_case.tc.dy_scale, 1e-4) * 2.0;
+        try expectClose(d_case.dq_ref, dq_got, atol, 2e-3);
+        try expectClose(d_case.dkv_ref, dkv_got, atol, 2e-3);
+        try expectClose(d_case.dckv_ref, dckv_got, atol, 2e-3);
+        try expectClose(d_case.dsink_ref, dsink_got, atol, 2e-3);
     }
 }
-

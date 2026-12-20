@@ -38,9 +38,13 @@ pub const Options = struct {
     drop_expert: u16 = 0,
     memory_budget_tenths: u32 = 0,
     memory_budget_bytes: u64 = 0,
+    weight_budget_tenths: u32 = 0,
+    weight_budget_bytes: u64 = 0,
     ssd_budget_bytes: u64 = 0,
     /// Host Engram memory-budget tier (tenths of GiB) for layer-major capture: the expert cache is pinned to `ssd_budget_bytes = floor`, so this carries the tier the host caches were sized against.
     engram_memory_budget_tenths: u32 = 0,
+    /// Layer-major capture pins `ssd_budget_bytes = floor` and must ignore any saved `model-settings.json` budget keys.
+    ignore_model_settings_budget: bool = false,
     /// A Flash-Next model reads its n-gram table from the BF16 shards of this checkpoint instead of its own table.
     ngram_bf16_dir: []const u8 = "",
     ssd_prefetch: ?u8 = null,

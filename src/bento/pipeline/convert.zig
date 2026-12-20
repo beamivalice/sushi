@@ -1330,8 +1330,39 @@ pub const tiny = struct {
         defer allocator.free(gu);
         const dn = try allocator.alloc(u16, n_experts * n_hidden * n_inter);
         defer allocator.free(dn);
-        for (gu) |*v| v.* = @truncate(@as(u32, @bitCast(r.floatNorm(f32) * 0.05)) >> 16);
-        for (dn) |*v| v.* = @truncate(@as(u32, @bitCast(r.floatNorm(f32) * 0.05)) >> 16);
+        if (gu.len >= 262_144) {
+            const fillBf16 = struct {
+                fn run(slice: []u16, seed: u64) void {
+                    var p = std.Random.DefaultPrng.init(seed);
+                    const rr = p.random();
+                    for (slice) |*v| v.* = @truncate(@as(u32, @bitCast(rr.floatNorm(f32) * 0.05)) >> 16);
+                }
+                fn parallel(buf: []u16, base_seed: u64) void {
+                    const n_chunks: usize = 8;
+                    const chunk = (buf.len + n_chunks - 1) / n_chunks;
+                    var threads: [n_chunks - 1]std.Thread = undefined;
+                    var spawned: usize = 0;
+                    for (0..n_chunks - 1) |tid| {
+                        const lo = tid * chunk;
+                        const hi = @min(lo + chunk, buf.len);
+                        if (lo >= hi) continue;
+                        threads[spawned] = std.Thread.spawn(.{}, run, .{ buf[lo..hi], base_seed +% tid }) catch {
+                            run(buf[lo..hi], base_seed +% tid);
+                            continue;
+                        };
+                        spawned += 1;
+                    }
+                    const last_lo = (n_chunks - 1) * chunk;
+                    if (last_lo < buf.len) run(buf[last_lo..], base_seed +% (n_chunks - 1));
+                    for (threads[0..spawned]) |th| th.join();
+                }
+            };
+            fillBf16.parallel(gu, r.int(u64));
+            fillBf16.parallel(dn, r.int(u64));
+        } else {
+            for (gu) |*v| v.* = @truncate(@as(u32, @bitCast(r.floatNorm(f32) * 0.05)) >> 16);
+            for (dn) |*v| v.* = @truncate(@as(u32, @bitCast(r.floatNorm(f32) * 0.05)) >> 16);
+        }
         const gu_bytes = std.mem.sliceAsBytes(gu);
         const dn_bytes = std.mem.sliceAsBytes(dn);
         const header = try std.fmt.allocPrint(

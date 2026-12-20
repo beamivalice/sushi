@@ -2098,11 +2098,32 @@ test "spec1_kernel: 1D Sorted Pull table sorting, 128-bin LUT bounds, and TG SRA
         .{ .codebook = .spec1, .window = .w15, .table = codebook_tables.indexOf("spec1-w15") },
         .{ .codebook = .spec1, .window = .w16, .table = codebook_tables.indexOf("spec1-w16") },
     };
+    const rates = [_]u32{ 80, 88, 96, 104, 112, 120, 128 };
     for (decs) |dec| {
-        const w: u5 = @intCast(dec.window.bits());
         try t.expect(!pullEligible(.{ .n = 64 }, dec));
         try t.expect(!pullEligible(.{ .n = 78 }, dec));
-        for ([_]u32{ 80, 88, 96, 104, 112, 120, 128 }) |n| {
+    }
+    const Job = struct {
+        decs: []const format.Decode,
+        next: std.atomic.Value(usize) = .init(0),
+        err: ?anyerror = null,
+        err_mu: std.c.pthread_mutex_t = .{},
+
+        fn work(self: *@This()) void {
+            while (true) {
+                const idx = self.next.fetchAdd(1, .monotonic);
+                if (idx >= self.decs.len * rates.len) return;
+                self.checkOne(self.decs[idx / rates.len], rates[idx % rates.len]) catch |e| {
+                    _ = std.c.pthread_mutex_lock(&self.err_mu);
+                    if (self.err == null) self.err = e;
+                    _ = std.c.pthread_mutex_unlock(&self.err_mu);
+                    return;
+                };
+            }
+        }
+
+        fn checkOne(_: *@This(), dec: format.Decode, n: u32) !void {
+            const w: u5 = @intCast(dec.window.bits());
             const rate = format.Rate{ .n = n };
             try t.expect(pullEligible(rate, dec));
             const sm = pullSm(rate, dec.window);
@@ -2150,7 +2171,18 @@ test "spec1_kernel: 1D Sorted Pull table sorting, 128-bin LUT bounds, and TG SRA
             defer t.allocator.free(src);
             try t.expect(std.mem.indexOf(u8, src, "mem_flags::mem_device") != null);
         }
+    };
+    var job = Job{ .decs = &decs };
+    const n_workers = @min(std.Thread.getCpuCount() catch 4, 8);
+    var threads: [8]std.Thread = undefined;
+    var spawned: usize = 0;
+    for (0..n_workers - 1) |_| {
+        threads[spawned] = std.Thread.spawn(.{}, Job.work, .{&job}) catch break;
+        spawned += 1;
     }
+    job.work();
+    for (threads[0..spawned]) |th| th.join();
+    if (job.err) |e| return e;
 }
 
 // Anchors `Spec1WavaForgetting.lean` (`all_runnable_rates_horizon_and_warmup`) and
@@ -2258,19 +2290,93 @@ test "spec1_kernel: K=7,8 2-stage pull is bit-exact with 1-stage pull on GPU for
         }
     };
 
-    for (decs) |dec| {
-        for ([_]u32{ 104, 112, 120, 128 }) |n| {
+    // Build all 8 table sets and compile all 32 Metal pipelines in parallel across worker threads.
+    const pull_rates = [_]u32{ 104, 112, 120, 128 };
+    const Pipeline = @import("mlx_host").metal.Pipeline;
+    const Prepared = struct {
+        tabs: ?PullTables = null,
+        pipe1: Pipeline = undefined,
+        pipe2: Pipeline = undefined,
+        spipe1: Pipeline = undefined,
+        spipe2: Pipeline = undefined,
+    };
+    var prepped: [decs.len * pull_rates.len]Prepared = @splat(.{});
+    defer for (&prepped) |*p| if (p.tabs) |*tb| tb.deinit(t.allocator);
+
+    const PrepWork = struct {
+        ctx: *metal_ctx.Ctx,
+        decs: []const format.Decode,
+        prepped: []Prepared,
+        next: std.atomic.Value(usize) = .init(0),
+        err: ?anyerror = null,
+        mu: std.c.pthread_mutex_t = .{},
+
+        fn work(self: *@This()) void {
+            while (true) {
+                const idx = self.next.fetchAdd(1, .monotonic);
+                if (idx >= self.prepped.len) return;
+                self.prepOne(idx) catch |e| {
+                    _ = std.c.pthread_mutex_lock(&self.mu);
+                    if (self.err == null) self.err = e;
+                    _ = std.c.pthread_mutex_unlock(&self.mu);
+                    return;
+                };
+            }
+        }
+
+        fn prepOne(self: *@This(), idx: usize) !void {
+            const dec = self.decs[idx / pull_rates.len];
+            const n = pull_rates[idx % pull_rates.len];
             const rate = format.Rate{ .n = n };
             const hm = dec.hashMask(rate).?;
             const warm = defaultWarmup(rate);
             const ks = ksteps(rate);
             const k_min: u5 = @intCast(std.mem.min(u8, &ks));
             const has_k_max = std.mem.max(u8, &ks) > k_min;
-            const sm = pullSm(rate, dec.window);
-            const threads = pullThreads(rate, dec.window);
+            self.prepped[idx].tabs = try buildPullTables(t.allocator, hm, dec.window, k_min, has_k_max);
 
-            var tabs = try buildPullTables(t.allocator, hm, dec.window, k_min, has_k_max);
-            defer tabs.deinit(t.allocator);
+            const hdr = try pullHeader(t.allocator, rate);
+            defer t.allocator.free(hdr);
+            const src_1s = try pullWavaSourceMode(t.allocator, rate, dec.window, hm, warm, false);
+            defer t.allocator.free(src_1s);
+            const src_2s = try pullWavaSourceMode(t.allocator, rate, dec.window, hm, warm, true);
+            defer t.allocator.free(src_2s);
+            const sc_1s = try pullScaleSourceMode(t.allocator, rate, dec.window, false);
+            defer t.allocator.free(sc_1s);
+            const sc_2s = try pullScaleSourceMode(t.allocator, rate, dec.window, true);
+            defer t.allocator.free(sc_2s);
+
+            var kbuf: [96]u8 = undefined;
+            const key1 = std.fmt.bufPrint(&kbuf, "test_pull1s_wava_n{d}_w{d}_W{d}", .{ n, dec.window.bits(), warm }) catch unreachable;
+            self.prepped[idx].pipe1 = try wrapKernel.compile(t.allocator, self.ctx, key1, hdr, src_1s);
+            const key2 = std.fmt.bufPrint(&kbuf, "test_pull2s_wava_n{d}_w{d}_W{d}", .{ n, dec.window.bits(), warm }) catch unreachable;
+            self.prepped[idx].pipe2 = try wrapKernel.compile(t.allocator, self.ctx, key2, hdr, src_2s);
+            const skey1 = std.fmt.bufPrint(&kbuf, "test_pull1s_scale_n{d}_w{d}", .{ n, dec.window.bits() }) catch unreachable;
+            self.prepped[idx].spipe1 = try wrapKernel.compile(t.allocator, self.ctx, skey1, hdr, sc_1s);
+            const skey2 = std.fmt.bufPrint(&kbuf, "test_pull2s_scale_n{d}_w{d}", .{ n, dec.window.bits() }) catch unreachable;
+            self.prepped[idx].spipe2 = try wrapKernel.compile(t.allocator, self.ctx, skey2, hdr, sc_2s);
+        }
+    };
+    var pw = PrepWork{ .ctx = ctx, .decs = &decs, .prepped = &prepped };
+    const n_workers = @min(prepped.len, std.Thread.getCpuCount() catch 4);
+    var threads: [8]std.Thread = undefined;
+    var spawned: usize = 0;
+    for (0..n_workers - 1) |_| {
+        threads[spawned] = std.Thread.spawn(.{}, PrepWork.work, .{&pw}) catch break;
+        spawned += 1;
+    }
+    pw.work();
+    for (threads[0..spawned]) |th| th.join();
+    if (pw.err) |e| return e;
+
+    for (decs, 0..) |dec, di| {
+        for (pull_rates, 0..) |n, ri| {
+            const p_idx = di * pull_rates.len + ri;
+            const rate = format.Rate{ .n = n };
+            const sm = pullSm(rate, dec.window);
+            const threads_per_tg = pullThreads(rate, dec.window);
+            const tabs = prepped[p_idx].tabs.?;
+
             const sorted_bytes = tabs.sorted.len * @sizeOf(u32);
             const sorted_entry = try ctx.acquirePooled(sorted_bytes);
             defer ctx.releasePooled(sorted_entry);
@@ -2279,21 +2385,8 @@ test "spec1_kernel: K=7,8 2-stage pull is bit-exact with 1-stage pull on GPU for
             defer ctx.releasePooled(meta_entry);
             @memcpy(meta_entry.buf.bytes()[0..tabs.bin_meta.len], tabs.bin_meta);
 
-            const hdr = try pullHeader(t.allocator, rate);
-            defer t.allocator.free(hdr);
-
-            // 1. WAVA pull: 1-stage vs 2-stage bit-exact parity.
-            const src_1s = try pullWavaSourceMode(t.allocator, rate, dec.window, hm, warm, false);
-            defer t.allocator.free(src_1s);
-            const src_2s = try pullWavaSourceMode(t.allocator, rate, dec.window, hm, warm, true);
-            defer t.allocator.free(src_2s);
-
-            var kbuf1: [96]u8 = undefined;
-            var kbuf2: [96]u8 = undefined;
-            const key1 = std.fmt.bufPrint(&kbuf1, "test_pull1s_wava_n{d}_w{d}_W{d}", .{ n, dec.window.bits(), warm }) catch unreachable;
-            const key2 = std.fmt.bufPrint(&kbuf2, "test_pull2s_wava_n{d}_w{d}_W{d}", .{ n, dec.window.bits(), warm }) catch unreachable;
-            const pipe1 = try wrapKernel.compile(t.allocator, ctx, key1, hdr, src_1s);
-            const pipe2 = try wrapKernel.compile(t.allocator, ctx, key2, hdr, src_2s);
+            const pipe1 = prepped[p_idx].pipe1;
+            const pipe2 = prepped[p_idx].pipe2;
 
             const q_bytes = n_tiles * tile_len * @sizeOf(f32);
             const idx_bytes = n_tiles * tile_len * @sizeOf(u16);
@@ -2327,7 +2420,7 @@ test "spec1_kernel: K=7,8 2-stage pull is bit-exact with 1-stage pull on GPU for
             p1.buffer(back.buf, 0, 4);
             p1.buffer(meta_entry.buf, 0, 5);
             p1.buffer(fail1.buf, 0, 6);
-            p1.dispatchGroups(.{ .x = n_tiles }, .{ .x = threads });
+            p1.dispatchGroups(.{ .x = n_tiles }, .{ .x = threads_per_tg });
             try p1.commit().wait();
 
             @memset(q2.buf.bytes()[0..q_bytes], 0);
@@ -2342,7 +2435,7 @@ test "spec1_kernel: K=7,8 2-stage pull is bit-exact with 1-stage pull on GPU for
             p2.buffer(back.buf, 0, 4);
             p2.buffer(meta_entry.buf, 0, 5);
             p2.buffer(fail2.buf, 0, 6);
-            p2.dispatchGroups(.{ .x = n_tiles }, .{ .x = threads });
+            p2.dispatchGroups(.{ .x = n_tiles }, .{ .x = threads_per_tg });
             try p2.commit().wait();
 
             const f1: []const u32 = @alignCast(std.mem.bytesAsSlice(u32, fail1.buf.bytes()[0..fail_bytes]));
@@ -2352,14 +2445,8 @@ test "spec1_kernel: K=7,8 2-stage pull is bit-exact with 1-stage pull on GPU for
             try t.expectEqualSlices(u8, q1.buf.bytes()[0..q_bytes], q2.buf.bytes()[0..q_bytes]);
 
             // 2. Scale pull: 1-stage vs 2-stage bit-exact parity.
-            const sc_1s = try pullScaleSourceMode(t.allocator, rate, dec.window, false);
-            defer t.allocator.free(sc_1s);
-            const sc_2s = try pullScaleSourceMode(t.allocator, rate, dec.window, true);
-            defer t.allocator.free(sc_2s);
-            const skey1 = std.fmt.bufPrint(&kbuf1, "test_pull1s_scale_n{d}_w{d}", .{ n, dec.window.bits() }) catch unreachable;
-            const skey2 = std.fmt.bufPrint(&kbuf2, "test_pull2s_scale_n{d}_w{d}", .{ n, dec.window.bits() }) catch unreachable;
-            const spipe1 = try wrapKernel.compile(t.allocator, ctx, skey1, hdr, sc_1s);
-            const spipe2 = try wrapKernel.compile(t.allocator, ctx, skey2, hdr, sc_2s);
+            const spipe1 = prepped[p_idx].spipe1;
+            const spipe2 = prepped[p_idx].spipe2;
 
             const sc_bytes = n_tiles * @sizeOf(f32);
             @memset(q1.buf.bytes()[0..sc_bytes], 0);
@@ -2373,7 +2460,7 @@ test "spec1_kernel: K=7,8 2-stage pull is bit-exact with 1-stage pull on GPU for
             sp1.buffer(back.buf, 0, 4);
             sp1.buffer(meta_entry.buf, 0, 5);
             sp1.buffer(fail1.buf, 0, 6);
-            sp1.dispatchGroups(.{ .x = n_tiles }, .{ .x = threads });
+            sp1.dispatchGroups(.{ .x = n_tiles }, .{ .x = threads_per_tg });
             try sp1.commit().wait();
 
             const sp2 = ctx.begin();
@@ -2385,7 +2472,7 @@ test "spec1_kernel: K=7,8 2-stage pull is bit-exact with 1-stage pull on GPU for
             sp2.buffer(back.buf, 0, 4);
             sp2.buffer(meta_entry.buf, 0, 5);
             sp2.buffer(fail2.buf, 0, 6);
-            sp2.dispatchGroups(.{ .x = n_tiles }, .{ .x = threads });
+            sp2.dispatchGroups(.{ .x = n_tiles }, .{ .x = threads_per_tg });
             try sp2.commit().wait();
 
             try t.expectEqualSlices(u8, q1.buf.bytes()[0..sc_bytes], q2.buf.bytes()[0..sc_bytes]);

@@ -239,11 +239,12 @@ test "step5 offload: bit-exact parity across BF16/kv8/kv6/kv4 for prefill + deco
     defer wo.deinit();
     const layer = try buildSparseLayer(&wo, &cfg, 0, 0x57E5_0001);
 
-    // Pre-generate deterministic prefill (T=128 = 16 pages) + 16 decode tokens (total 144 tokens = 18 pages > 12 slabs!).
+    // Pre-generate deterministic prefill (T=100 = 13 pages with partial tail) + 6 decode tokens
+    // (steps 0..3 finish page 12, step 4 crosses 12->13 triggering decode-time deferSeal + eviction, step 5 appends into page 13).
     var prng = std.Random.DefaultPrng.init(0x57E5_0002);
     const rnd = prng.random();
-    const prefill_t: usize = 128;
-    const decode_steps: usize = 16;
+    const prefill_t: usize = 100;
+    const decode_steps: usize = 6;
     const prefill_x = try randBf16(&wo, rnd, &.{ @intCast(prefill_t), @intCast(cfg.hidden_size) }, 0.35);
     var dec_x: [decode_steps]Arr = undefined;
     for (&dec_x) |*x| x.* = try randBf16(&wo, rnd, &.{ 1, @intCast(cfg.hidden_size) }, 0.35);
@@ -263,9 +264,9 @@ test "step5 offload: bit-exact parity across BF16/kv8/kv6/kv4 for prefill + deco
 
         var gov: governor_mod.Governor = .{};
         var geom = step5_bill.pageGeometryFor(&cfg, tc.bits);
-        // Tight 12-slab pool with 18 total pages (128 prefill + 16 decode):
+        // Tight 12-slab pool with 14 total pages (100 prefill + 6 decode):
         // At most 1 active tail + 9 unique pages/window = 10 pinned simultaneously (zero PoolExhausted),
-        // while 18 > 12 forces real SSD flushes, LRU evictions, and F_NOCACHE=1 pread reloads!
+        // while 14 > 12 forces real SSD flushes, LRU evictions, and F_NOCACHE=1 pread reloads!
         geom.max_pinned_windows = 1;
         geom.max_unique_pages_per_window = 9;
         geom.pinned_tail_slabs_per_layer = 1;
@@ -296,7 +297,7 @@ test "step5 offload: bit-exact parity across BF16/kv8/kv6/kv4 for prefill + deco
         defer off_st.deinit();
         off_st.dsa.attachOffload(rt, 0, 0);
 
-        // 1. Multi-token prefill (T=48 -> spanned offload path + chunked appendKvSlab).
+        // 1. Multi-token prefill (T=100 -> spanned offload path + chunked appendKvSlab with partial tail).
         {
             var o: Ops = .{ .s = s };
             defer o.deinit();
@@ -323,7 +324,7 @@ test "step5 offload: bit-exact parity across BF16/kv8/kv6/kv4 for prefill + deco
             try testing.expect(recovered_seq > failed_seq + 65536);
         }
 
-        // 2. 20 single-token decode steps (overlapped Indexer -> ev_gpu_step -> QKV+appendKv -> ev_cpu_ready -> sparseRegionsSlab*).
+        // 2. 6 single-token decode steps (overlapped Indexer -> ev_gpu_step -> QKV+appendKv -> ev_cpu_ready -> sparseRegionsSlab*).
         for (0..decode_steps) |step| {
             const pos = prefill_t + step;
             var o: Ops = .{ .s = s };

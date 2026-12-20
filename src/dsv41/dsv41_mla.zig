@@ -109,7 +109,7 @@ pub const AttnCtx = struct {
     }
 
     pub fn ratio(self: AttnCtx, l: usize) usize {
-        return self.cfg.ratios[l];
+        return if (l < self.cfg.layers) self.cfg.ratios[l] else 0;
     }
 
     pub fn ropeFor(self: AttnCtx, li: usize) *const Rope {
@@ -1080,8 +1080,8 @@ pub fn windowRow(sc: *Scope, ctx: AttnCtx, ly: *const Layer, proj: A, rope: A, p
 
 /// What a block lends its attention to fold the hyper-connection work around it: the stage's mixes `z`, which a launch
 /// splits beside its own work (`out` is set where one did), and the stream `x`, which the output projection's finish
-/// then expands (`expanded` is set, and the attention returns the new stream `[L, hc, dim]` in place of its output).
-pub const RideSplit = struct { z: A, out: *?qat_mod.Split, x: A, expanded: *bool };
+/// then expands when `allow_expand` is true (`expanded` is set, and the attention returns `[L, hc, dim]` in place of `[L, dim]`).
+pub const RideSplit = struct { z: A, out: *?qat_mod.Split, x: A, expanded: *bool, allow_expand: bool = true };
 
 /// The expand an output projection's finish is asked for; `done` where one served it.
 const ExpandReq = struct { e: exl3.project_rows.Expand, done: bool = false };
@@ -1648,7 +1648,7 @@ fn decodeOut(sc: *Scope, ctx: AttnCtx, li: usize, dh: DecodeHeads, ride: ?RideSp
     if (ride) |rs| if (dh.split) |sp| {
         rs.out.* = .{ .pre = sp.pre, .post = sp.post, .comb = sp.comb };
     };
-    if (ride) |rs| if (rs.out.*) |sp| if (!tp.on() and ly.wo_b.stq != null and ctx.trace == null and w_mod.shared().width_probe == null) {
+    if (ride) |rs| if (rs.out.*) |sp| if (rs.allow_expand and !tp.on() and ly.wo_b.stq != null and ctx.trace == null and w_mod.shared().width_probe == null) {
         var req: ExpandReq = .{ .e = .{ .x = rs.x, .post = sp.post, .comb = sp.comb } };
         const y = if (dh.grouped) try attnOutGrouped(sc, ctx, li, ly, dh.o, &req) else try attnOut(sc, ctx, li, ly, dh.o, ctx.qat_on, &req);
         rs.expanded.* = req.done;
@@ -1876,7 +1876,7 @@ pub fn attentionRows(sc: *Scope, ctx: AttnCtx, li: usize, h: A, segs: []const At
         const r1 = sg.row + sg.rows;
         var split: ?qat_mod.Split = null;
         var exp = false;
-        const own: ?RideSplit = if (ride) |rs| .{ .z = try sc.slice(rs.z, 0, r0, r1), .out = &split, .x = try sc.slice(rs.x, 0, r0, r1), .expanded = &exp } else null;
+        const own: ?RideSplit = if (ride) |rs| .{ .z = try sc.slice(rs.z, 0, r0, r1), .out = &split, .x = try sc.slice(rs.x, 0, r0, r1), .expanded = &exp, .allow_expand = rs.allow_expand } else null;
         outs[i] = try attention(sc, ctx, sg.st, li, try sc.slice(h, 0, r0, r1), sg.p0, sg.sh, sg.span, own);
         // Every request takes the same road: one stream of the joined layer cannot be part expanded.
         if (expanded) |e| if (e != exp) return error.Dsv41RowsRoadsDiffer;
@@ -2238,7 +2238,7 @@ pub fn dsparkAttention(sc: *Scope, ctx: AttnCtx, li: usize, h: A, ds: DsKeys, p0
         const heads_g = try kernels.attnDsparkNax(sc, q, ds.keys, kv_blk, ly.sink, p0, scale, rope, c.rope_dim, ctx.qat_on, c.o_groups, mixes, &sp);
         if (ride) |rs| if (sp) |s| {
             rs.out.* = .{ .pre = s.pre, .post = s.post, .comb = s.comb };
-            if (!tp.on()) {
+            if (rs.allow_expand and !tp.on()) {
                 var exp: ExpandReq = .{ .e = .{ .x = rs.x, .post = s.post, .comb = s.comb } };
                 const y = try attnOutGrouped(sc, ctx, li, ly, heads_g, &exp);
                 rs.expanded.* = exp.done;

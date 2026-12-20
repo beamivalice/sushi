@@ -37,17 +37,6 @@ pub const Geometry = struct {
     }
 };
 
-// Default Nano geometry kept for unit tests and reference helpers.
-pub const nano = Geometry.init(24);
-pub const flash = Geometry.init(40);
-pub const heads = nano.heads;
-pub const q_dim = nano.q_dim;
-pub const k_dim = nano.k_dim;
-pub const output_dim = nano.output_dim;
-pub const channels = nano.channels;
-pub const projected = nano.projected;
-pub const gate_dim = nano.gate_dim;
-
 pub const Options = struct {
     eps: f32 = 1e-5,
     lower_bound: ?f32 = null,
@@ -153,11 +142,6 @@ pub fn rowCpuFor(
     }
 }
 
-/// FP32 oracle for one Nano-geometry packed projected row.
-pub fn rowCpu(state: *[heads][dv][dk]f32, history: *[3][channels]f32, x: *const [projected]f32, gates: *const [gate_dim]f32, conv: *const [channels][4]f32, a: [heads]f32, bias: [heads]f32, weight: *const [output_dim]f32, opts: Options, out: *[output_dim]f32) void {
-    rowCpuFor(heads, state, history, x, gates, conv, a, bias, weight, opts, out);
-}
-
 fn convTiles(rows: c_int) c_int {
     return if (rows < 64) 1 else 1 + @divTrunc(rows - 1, 32);
 }
@@ -166,6 +150,7 @@ const msl = @import("msl.zig").gdp;
 pub const conv_source = msl.conv_source;
 pub const step_source = msl.step_source;
 pub const gate_source = msl.gate_source;
+pub const wave = msl.wave;
 pub const specs = msl.specs;
 
 pub const Cache = struct {
@@ -187,10 +172,30 @@ pub const Cache = struct {
 };
 
 pub const Params = struct { conv: Arr, a_log: Arr, dt_bias: Arr, o_norm: Arr };
-pub const Weights = struct { wq: Arr, wk: Arr, wv: Arr, wo_gate: Arr, w_decay: Arr, w_beta: Arr, params: Params, wo: Arr };
 
-fn fresh(shape: []const c_int) !Arr {
+pub fn fresh(shape: []const c_int) !Arr {
     return api.core_mod.handle(try api.core_mod.fresh(.float32, shape));
+}
+
+pub fn addConvTemplates(cfg: *api.KernelConfig, n_heads: c_int, cold: ?bool, is_packed: bool) !void {
+    try cfg.addTemplate("HEADS", .{ .int = n_heads });
+    if (cold) |c| try cfg.addTemplate("COLD", .{ .boolean = c });
+    try cfg.addTemplate("PACKED", .{ .boolean = is_packed });
+}
+
+pub fn addStepTemplates(cfg: *api.KernelConfig, n_heads: c_int, cold: ?bool, lower_bound: ?f32, is_packed: ?bool) !void {
+    try cfg.addTemplate("HEADS", .{ .int = n_heads });
+    if (cold) |c| try cfg.addTemplate("COLD", .{ .boolean = c });
+    try cfg.addTemplate("BOUNDED", .{ .boolean = lower_bound != null });
+    try cfg.addTemplate("LOWER", .{ .int = @bitCast(lower_bound orelse @as(f32, 0)) });
+    if (is_packed) |p| try cfg.addTemplate("PACKED", .{ .boolean = p });
+}
+
+pub fn checkCaches(caches: []const *Cache, dims: Dimensions) !void {
+    for (caches) |cache| {
+        try mlp.check(cache.state, .float32, &.{ dims.n_heads, dv, dk });
+        try mlp.check(cache.hist, .float32, &.{ 3, dims.ch });
+    }
 }
 
 /// Each BF16 projection must have contiguous rows.
@@ -214,8 +219,6 @@ pub fn applySeparateBatch(caches: []const *Cache, q: Arr, k: Arr, v: Arr, wo_gat
     return applyBatch(caches, false, q, k, v, wo_gate, decay, beta, p, opts);
 }
 
-const wave = 8;
-
 fn applyBatch(caches: []const *Cache, is_packed: bool, q: Arr, k: Arr, v: Arr, wo_gate: Arr, decay: Arr, beta: Arr, p: Params, opts: Options) !Arr {
     if (caches.len == 0) return error.TensorShape;
     const dims = try validate(caches[0], is_packed, q, k, v, wo_gate, decay, beta, p, opts);
@@ -224,10 +227,7 @@ fn applyBatch(caches: []const *Cache, is_packed: bool, q: Arr, k: Arr, v: Arr, w
     const ch = dims.ch;
     const out_dim = dims.out_dim;
     if (rows != caches.len) return error.TensorShape;
-    for (caches[1..]) |cache| {
-        try mlp.check(cache.state, .float32, &.{ nh, dv, dk });
-        try mlp.check(cache.hist, .float32, &.{ 3, ch });
-    }
+    try checkCaches(caches[1..], dims);
 
     const y = try fresh(&.{ rows, out_dim });
     defer api.free(y);
@@ -254,13 +254,9 @@ fn applyBatch(caches: []const *Cache, is_packed: bool, q: Arr, k: Arr, v: Arr, w
         histories[wave] = z;
         states[wave] = y;
         try conv.addOutput(&.{ rows, ch }, .float32);
-        try conv.addTemplate("HEADS", .{ .int = nh });
-        try conv.addTemplate("PACKED", .{ .boolean = is_packed });
+        try addConvTemplates(&conv, nh, null, is_packed);
         try step.addOutput(&.{ rows, out_dim }, .float32);
-        try step.addTemplate("HEADS", .{ .int = nh });
-        try step.addTemplate("BOUNDED", .{ .boolean = opts.lower_bound != null });
-        try step.addTemplate("LOWER", .{ .int = @bitCast(opts.lower_bound orelse @as(f32, 0)) });
-        try step.addTemplate("PACKED", .{ .boolean = is_packed });
+        try addStepTemplates(&step, nh, null, opts.lower_bound, is_packed);
 
         // Runtime metadata avoids a pipeline specialization for every cold mask.
         const meta = try api.newData(&[2]u32{ @intCast(base), mask }, &.{2}, .uint32);
@@ -272,9 +268,9 @@ fn applyBatch(caches: []const *Cache, is_packed: bool, q: Arr, k: Arr, v: Arr, w
     return applyGate(y, wo_gate, p.o_norm, rows, nh, is_packed, opts);
 }
 
-const Dimensions = struct { rows: c_int, n_heads: c_int, ch: c_int, out_dim: c_int };
+pub const Dimensions = struct { rows: c_int, n_heads: c_int, ch: c_int, out_dim: c_int };
 
-fn validate(cache: *Cache, is_packed: bool, q: Arr, k: Arr, v: Arr, wo_gate: Arr, decay: Arr, beta: Arr, p: Params, opts: Options) !Dimensions {
+pub fn validate(cache: *Cache, is_packed: bool, q: Arr, k: Arr, v: Arr, wo_gate: Arr, decay: Arr, beta: Arr, p: Params, opts: Options) !Dimensions {
     const state_shape = api.getShape(cache.state);
     if (api.dtype(cache.state) != .float32 or state_shape.len != 3 or state_shape[0] <= 0 or state_shape[0] > 128 or state_shape[1] != dv or state_shape[2] != dk) return error.TensorShape;
     const n_heads: c_int = state_shape[0];
@@ -309,10 +305,7 @@ fn apply(cache: *Cache, is_packed: bool, q: Arr, k: Arr, v: Arr, wo_gate: Arr, d
     var step: api.KernelConfig = if (rows >= 16) prefill.launch(n_heads) else .{ .grid = .{ out_dim * 32, 1, 1 }, .group = .{ 128, 1, 1 } };
     try step.addOutput(&.{ n_heads, dv, dk }, .float32);
     try step.addOutput(&.{ rows, out_dim }, if (fused) .bfloat16 else .float32);
-    try step.addTemplate("HEADS", .{ .int = n_heads });
-    try step.addTemplate("COLD", .{ .boolean = cache.cold });
-    try step.addTemplate("BOUNDED", .{ .boolean = opts.lower_bound != null });
-    try step.addTemplate("LOWER", .{ .int = @bitCast(opts.lower_bound orelse @as(f32, 0)) });
+    try addStepTemplates(&step, n_heads, cache.cold, opts.lower_bound, null);
 
     if (fused) {
         const out = api.core_mod.handle(try api.core_mod.fresh(.bfloat16, &.{ rows, out_dim }));
@@ -346,9 +339,7 @@ fn apply(cache: *Cache, is_packed: bool, q: Arr, k: Arr, v: Arr, wo_gate: Arr, d
         var conv: api.KernelConfig = .{ .grid = .{ conv_threads, convTiles(rows), 1 }, .group = .{ conv_tg, 1, 1 } };
         try conv.addOutput(&.{ 3, ch }, .float32);
         try conv.addOutput(&.{ rows, ch }, .float32);
-        try conv.addTemplate("HEADS", .{ .int = n_heads });
-        try conv.addTemplate("COLD", .{ .boolean = cache.cold });
-        try conv.addTemplate("PACKED", .{ .boolean = is_packed });
+        try addConvTemplates(&conv, n_heads, cache.cold, is_packed);
         try api.launchInPlace(try kernel(specs[0]), &.{ q, k, v, p.conv }, &conv, &.{ cache.hist, z });
 
         try step.addTemplate("PACKED", .{ .boolean = is_packed });
@@ -368,25 +359,6 @@ pub fn applyGate(y: Arr, wo_gate: Arr, weight: Arr, rows: c_int, n_heads: c_int,
     try gate.addTemplate("EPS", .{ .int = @bitCast(opts.eps) });
     try gate.addTemplate("PACKED", .{ .boolean = is_packed });
     return api.launch1(try kernel(specs[2]), &.{ y, wo_gate, weight }, &gate);
-}
-
-/// Dense BF16 projections, checkpoint weights [out,in].
-pub fn forward(cache: *Cache, x: Arr, w: Weights, opts: Options) !Arr {
-    const q = try mlp.linear(x, w.wq);
-    defer api.free(q);
-    const k = try mlp.linear(x, w.wk);
-    defer api.free(k);
-    const v = try mlp.linear(x, w.wv);
-    defer api.free(v);
-    const wo_gate = try mlp.linear(x, w.wo_gate);
-    defer api.free(wo_gate);
-    const decay = try mlp.linear(x, w.w_decay);
-    defer api.free(decay);
-    const beta = try mlp.linear(x, w.w_beta);
-    defer api.free(beta);
-    const y = try applySeparate(cache, q, k, v, wo_gate, decay, beta, w.params, opts);
-    defer api.free(y);
-    return mlp.linear(y, w.wo);
 }
 
 test "GDP fused head matches three expanded GDN steps across token boundaries" {

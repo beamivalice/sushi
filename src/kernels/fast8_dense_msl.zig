@@ -55,26 +55,82 @@ pub const HAD128_HEADER: [:0]const u8 = "constant uint fast8_signs[] = {" ++ sig
 
 pub const ROTATE_A16_SOURCE: [:0]const u8 =
     \\const int K = x_shape[1];
-    \\const int col4 = int(thread_position_in_grid.x);
     \\const int row = int(thread_position_in_grid.y);
-    \\const int col = col4 * 4;
-    \\if (col >= K || row >= x_shape[0]) return;
+    \\if (row >= x_shape[0]) return;
     \\const ushort l = ushort(thread_index_in_simdgroup);
-    \\const int64_t off = int64_t(row) * K + col;
-    \\const vec<T, 4> raw = *(const device vec<T, 4>*)(x + off);
-    \\float4 v = float4(raw);
-    \\if (col < 8192) {
-    \\  const uint bits = fast8_signs[col >> 5] >> (col & 31);
-    \\  v = as_type<float4>(as_type<uint4>(v) ^ ((uint4(bits) << uint4(31, 30, 29, 28)) & 0x80000000u));
+    \\if constexpr (sizeof(T) == 2) {
+    \\  const int col = int(thread_position_in_grid.x) * 8;
+    \\  if (col >= K) return;
+    \\  const int64_t off = int64_t(row) * K + col;
+    \\  vec<T, 4> r0, r1;
+    \\  if ((reinterpret_cast<size_t>(x) & 15u) == 0u) {
+    \\    const uint4 raw = *(const device uint4*)(x + off);
+    \\    r0 = as_type<vec<T, 4>>(raw.xy);
+    \\    r1 = as_type<vec<T, 4>>(raw.zw);
+    \\  } else {
+    \\    r0 = *(const device vec<T, 4>*)(x + off);
+    \\    r1 = *(const device vec<T, 4>*)(x + off + 4);
+    \\  }
+    \\  float4 v0 = float4(r0);
+    \\  float4 v1 = float4(r1);
+    \\  if (col < 8192) {
+    \\    const uint bits = fast8_signs[col >> 5] >> (col & 31);
+    \\    v0 = as_type<float4>(as_type<uint4>(v0) ^ ((uint4(bits) << uint4(31, 30, 29, 28)) & 0x80000000u));
+    \\    v1 = as_type<float4>(as_type<uint4>(v1) ^ ((uint4(bits) << uint4(27, 26, 25, 24)) & 0x80000000u));
+    \\  } else {
+    \\    for (int i = 0; i < 4; ++i) {
+    \\      v0[i] *= sm64_sign_f32(uint(col + i));
+    \\      v1[i] *= sm64_sign_f32(uint(col + 4 + i));
+    \\    }
+    \\  }
+    \\  // 16 lanes per 128-element FWHT block (8 elements/lane), matching fwht128_f32 butterfly order bit-for-bit.
+    \\  const float a0 = v0.x + v0.y, b0 = v0.x - v0.y, c0 = v0.z + v0.w, d0 = v0.z - v0.w;
+    \\  const float a1 = v1.x + v1.y, b1 = v1.x - v1.y, c1 = v1.z + v1.w, d1 = v1.z - v1.w;
+    \\  const float4 h0 = float4(a0 + c0, b0 + d0, a0 - c0, b0 - d0);
+    \\  const float4 h1 = float4(a1 + c1, b1 + d1, a1 - c1, b1 - d1);
+    \\  float4 s0 = h0 + h1;
+    \\  float4 s1 = h0 - h1;
+    \\  #pragma clang loop unroll(full)
+    \\  for (ushort stride = 1u; stride <= 8u; stride *= 2u) {
+    \\    const float4 p0 = simd_shuffle_xor(s0, stride);
+    \\    const float4 p1 = simd_shuffle_xor(s1, stride);
+    \\    if (l & stride) {
+    \\      s0 = p0 - s0;
+    \\      s1 = p1 - s1;
+    \\    } else {
+    \\      s0 = s0 + p0;
+    \\      s1 = s1 + p1;
+    \\    }
+    \\  }
+    \\  s0 *= 0.08838834764831845f;
+    \\  s1 *= 0.08838834764831845f;
+    \\  const vec<T, 4> o0 = vec<T, 4>(static_cast<T>(s0.x), static_cast<T>(s0.y), static_cast<T>(s0.z), static_cast<T>(s0.w));
+    \\  const vec<T, 4> o1 = vec<T, 4>(static_cast<T>(s1.x), static_cast<T>(s1.y), static_cast<T>(s1.z), static_cast<T>(s1.w));
+    \\  if ((reinterpret_cast<size_t>(y) & 15u) == 0u) {
+    \\    *(device uint4*)(y + off) = uint4(as_type<uint2>(o0), as_type<uint2>(o1));
+    \\  } else {
+    \\    *(device vec<T, 4>*)(y + off) = o0;
+    \\    *(device vec<T, 4>*)(y + off + 4) = o1;
+    \\  }
     \\} else {
-    \\  for (int i = 0; i < 4; ++i) v[i] *= sm64_sign_f32(uint(col + i));
+    \\  const int col = int(thread_position_in_grid.x) * 4;
+    \\  if (col >= K) return;
+    \\  const int64_t off = int64_t(row) * K + col;
+    \\  const vec<T, 4> raw = *(const device vec<T, 4>*)(x + off);
+    \\  float4 v = float4(raw);
+    \\  if (col < 8192) {
+    \\    const uint bits = fast8_signs[col >> 5] >> (col & 31);
+    \\    v = as_type<float4>(as_type<uint4>(v) ^ ((uint4(bits) << uint4(31, 30, 29, 28)) & 0x80000000u));
+    \\  } else {
+    \\    for (int i = 0; i < 4; ++i) v[i] *= sm64_sign_f32(uint(col + i));
+    \\  }
+    \\  v = fwht128_f32(v, l);
+    \\  *(device vec<T, 4>*)(y + off) = vec<T, 4>(
+    \\      static_cast<T>(v.x),
+    \\      static_cast<T>(v.y),
+    \\      static_cast<T>(v.z),
+    \\      static_cast<T>(v.w));
     \\}
-    \\v = fwht128_f32(v, l);
-    \\*(device vec<T, 4>*)(y + off) = vec<T, 4>(
-    \\    static_cast<T>(v.x),
-    \\    static_cast<T>(v.y),
-    \\    static_cast<T>(v.z),
-    \\    static_cast<T>(v.w));
 ;
 
 pub const QUANT_A8_SOURCE: [:0]const u8 =
@@ -428,7 +484,174 @@ pub const greedy_source =
     \\const uint first = n_base;
 ++ "\n" ++ greedy_tile;
 
-/// Wide W8A16 GEMV (`M = 1..4`, 4 SGs/TG, `NR in {1, 2, 4}` rows/SG, 0 B TG, 0 barriers).
+pub const greedy_rows_nr2 =
+    \\  float acc0[BM_V] = {}, acc1[BM_V] = {};
+    \\  if ((K & 511) == 0) {
+    \\    #pragma clang loop unroll_count(BM_V <= 2 ? 2 : 1)
+    \\    for (int j = int(l) * 16; j < K; j += 512) {
+    \\      const uint4 z0 = *(const device uint4*)(w0 + j);
+    \\      const uint4 z1 = *(const device uint4*)(w1 + j);
+    \\      const float2 sv = float2(*(const device half2*)(sc + int64_t(j >> g_shift) * N + n_base));
+    \\      #pragma clang loop unroll(full)
+    \\      for (short r = 0; r < BM_V; r++) {
+    \\        const device T* xr = x + int64_t(r) * K + j;
+    \\        const uint4 xa = *(const device uint4*)(xr);
+    \\        const uint4 xb = *(const device uint4*)(xr + 8);
+    \\        const vec<T, 4> a0 = as_type<vec<T, 4>>(xa.xy);
+    \\        const vec<T, 4> a1 = as_type<vec<T, 4>>(xa.zw);
+    \\        const vec<T, 4> a2 = as_type<vec<T, 4>>(xb.xy);
+    \\        const vec<T, 4> a3 = as_type<vec<T, 4>>(xb.zw);
+    \\        const float4 x0 = float4(float(a0[0]), float(a0[1]), float(a0[2]), float(a0[3]));
+    \\        const float4 x1 = float4(float(a1[0]), float(a1[1]), float(a1[2]), float(a1[3]));
+    \\        const float4 x2 = float4(float(a2[0]), float(a2[1]), float(a2[2]), float(a2[3]));
+    \\        const float4 x3 = float4(float(a3[0]), float(a3[1]), float(a3[2]), float(a3[3]));
+    \\        acc0[r] = fma(dot(x0, float4(as_type<char4>(z0.x))) + dot(x1, float4(as_type<char4>(z0.y))) +
+    \\                      dot(x2, float4(as_type<char4>(z0.z))) + dot(x3, float4(as_type<char4>(z0.w))), sv.x, acc0[r]);
+    \\        acc1[r] = fma(dot(x0, float4(as_type<char4>(z1.x))) + dot(x1, float4(as_type<char4>(z1.y))) +
+    \\                      dot(x2, float4(as_type<char4>(z1.z))) + dot(x3, float4(as_type<char4>(z1.w))), sv.y, acc1[r]);
+    \\      }
+    \\    }
+    \\  } else {
+    \\    #pragma clang loop unroll_count(BM_V <= 2 ? 2 : 1)
+    \\    for (int j = int(l) * 8; j < K; j += 256) {
+    \\      const uint2 z0 = *(const device uint2*)(w0 + j);
+    \\      const uint2 z1 = *(const device uint2*)(w1 + j);
+    \\      const float2 sv = float2(*(const device half2*)(sc + int64_t(j >> g_shift) * N + n_base));
+    \\      #pragma clang loop unroll(full)
+    \\      for (short r = 0; r < BM_V; r++) {
+    \\        const device T* xr = x + int64_t(r) * K + j;
+    \\        const uint4 xa = *(const device uint4*)(xr);
+    \\        const vec<T, 4> a0 = as_type<vec<T, 4>>(xa.xy);
+    \\        const vec<T, 4> a1 = as_type<vec<T, 4>>(xa.zw);
+    \\        const float4 x0 = float4(float(a0[0]), float(a0[1]), float(a0[2]), float(a0[3]));
+    \\        const float4 x1 = float4(float(a1[0]), float(a1[1]), float(a1[2]), float(a1[3]));
+    \\        acc0[r] = fma(dot(x0, float4(as_type<char4>(z0.x))) + dot(x1, float4(as_type<char4>(z0.y))), sv.x, acc0[r]);
+    \\        acc1[r] = fma(dot(x0, float4(as_type<char4>(z1.x))) + dot(x1, float4(as_type<char4>(z1.y))), sv.y, acc1[r]);
+    \\      }
+    \\    }
+    \\  }
+    \\  #pragma clang loop unroll(full)
+    \\  for (short r = 0; r < BM_V; r++) {
+    \\    const float2 scores = float2(simd_sum(acc0[r]), simd_sum(acc1[r]));
+    \\    if (l == 0u) {
+    \\      uint2 best = uint2(0u, UINT_MAX);
+    \\      for (uint i = 0; i < 2u; ++i) {
+    \\        uint b = as_type<uint>(scores[i]);
+    \\        uint mag = b & 0x7fffffffu;
+    \\        if (mag > 0x7f800000u || (suppress_shape[0] > 1 && suppress[uint(n_base) + i])) b = 0xff800000u;
+    \\        else if (!mag) b = 0;
+    \\        uint key = b ^ ((b >> 31) ? UINT_MAX : 0x80000000u);
+    \\        if (key > best.x) best = uint2(key, uint(n_base) + i);
+    \\      }
+    \\      local[r][sg] = best;
+    \\    }
+    \\  }
+;
+
+/// Single-pass multi-row W8A16 fused greedy tile (`BM_V in 2..8`, `NR in {2, 4}`).
+/// Reads the entire vocabulary weight matrix ONCE across all `BM_V` rows with the exact same
+/// per-row K traversal and IEEE tie-breaking as `sushi_fast8_greedy`.
+pub const greedy_rows_source =
+    \\using T = bfloat;
+    \\const int K = x_shape[1], N = w_shape[0];
+    \\const int g_shift = sc_shape[0] * 64 == K ? 6 : 7;
+    \\const uint sg = simdgroup_index_in_threadgroup, l = thread_index_in_simdgroup;
+    \\const int n_base = (int(threadgroup_position_in_grid.x) * 4 + int(sg)) * NR;
+    \\const device int8_t* w0 = w + int64_t(n_base) * K;
+    \\const device int8_t* w1 = w0 + int64_t(K);
+    \\threadgroup uint2 local[BM_V][4];
+    \\if constexpr (BM_V <= 2) {
+    \\  if (NR == 4) {
+    \\    const device int8_t* w2 = w0 + int64_t(K) * 2;
+    \\    const device int8_t* w3 = w0 + int64_t(K) * 3;
+    \\    float acc0[BM_V] = {}, acc1[BM_V] = {}, acc2[BM_V] = {}, acc3[BM_V] = {};
+    \\    if ((K & 511) == 0) {
+    \\      #pragma clang loop unroll_count(2)
+    \\      for (int j = int(l) * 16; j < K; j += 512) {
+    \\        const uint4 z0 = *(const device uint4*)(w0 + j);
+    \\        const uint4 z1 = *(const device uint4*)(w1 + j);
+    \\        const uint4 z2 = *(const device uint4*)(w2 + j);
+    \\        const uint4 z3 = *(const device uint4*)(w3 + j);
+    \\        const float4 sv = float4(*(const device half4*)(sc + int64_t(j >> g_shift) * N + n_base));
+    \\        #pragma clang loop unroll(full)
+    \\        for (short r = 0; r < BM_V; r++) {
+    \\          const device T* xr = x + int64_t(r) * K + j;
+    \\          const uint4 xa = *(const device uint4*)(xr);
+    \\          const uint4 xb = *(const device uint4*)(xr + 8);
+    \\          const vec<T, 4> a0 = as_type<vec<T, 4>>(xa.xy);
+    \\          const vec<T, 4> a1 = as_type<vec<T, 4>>(xa.zw);
+    \\          const vec<T, 4> a2 = as_type<vec<T, 4>>(xb.xy);
+    \\          const vec<T, 4> a3 = as_type<vec<T, 4>>(xb.zw);
+    \\          const float4 x0 = float4(float(a0[0]), float(a0[1]), float(a0[2]), float(a0[3]));
+    \\          const float4 x1 = float4(float(a1[0]), float(a1[1]), float(a1[2]), float(a1[3]));
+    \\          const float4 x2 = float4(float(a2[0]), float(a2[1]), float(a2[2]), float(a2[3]));
+    \\          const float4 x3 = float4(float(a3[0]), float(a3[1]), float(a3[2]), float(a3[3]));
+    \\          acc0[r] = fma(dot(x0, float4(as_type<char4>(z0.x))) + dot(x1, float4(as_type<char4>(z0.y))) +
+    \\                        dot(x2, float4(as_type<char4>(z0.z))) + dot(x3, float4(as_type<char4>(z0.w))), sv.x, acc0[r]);
+    \\          acc1[r] = fma(dot(x0, float4(as_type<char4>(z1.x))) + dot(x1, float4(as_type<char4>(z1.y))) +
+    \\                        dot(x2, float4(as_type<char4>(z1.z))) + dot(x3, float4(as_type<char4>(z1.w))), sv.y, acc1[r]);
+    \\          acc2[r] = fma(dot(x0, float4(as_type<char4>(z2.x))) + dot(x1, float4(as_type<char4>(z2.y))) +
+    \\                        dot(x2, float4(as_type<char4>(z2.z))) + dot(x3, float4(as_type<char4>(z2.w))), sv.z, acc2[r]);
+    \\          acc3[r] = fma(dot(x0, float4(as_type<char4>(z3.x))) + dot(x1, float4(as_type<char4>(z3.y))) +
+    \\                        dot(x2, float4(as_type<char4>(z3.z))) + dot(x3, float4(as_type<char4>(z3.w))), sv.w, acc3[r]);
+    \\        }
+    \\      }
+    \\    } else {
+    \\      #pragma clang loop unroll_count(2)
+    \\      for (int j = int(l) * 8; j < K; j += 256) {
+    \\        const uint2 z0 = *(const device uint2*)(w0 + j);
+    \\        const uint2 z1 = *(const device uint2*)(w1 + j);
+    \\        const uint2 z2 = *(const device uint2*)(w2 + j);
+    \\        const uint2 z3 = *(const device uint2*)(w3 + j);
+    \\        const float4 sv = float4(*(const device half4*)(sc + int64_t(j >> g_shift) * N + n_base));
+    \\        #pragma clang loop unroll(full)
+    \\        for (short r = 0; r < BM_V; r++) {
+    \\          const device T* xr = x + int64_t(r) * K + j;
+    \\          const uint4 xa = *(const device uint4*)(xr);
+    \\          const vec<T, 4> a0 = as_type<vec<T, 4>>(xa.xy);
+    \\          const vec<T, 4> a1 = as_type<vec<T, 4>>(xa.zw);
+    \\          const float4 x0 = float4(float(a0[0]), float(a0[1]), float(a0[2]), float(a0[3]));
+    \\          const float4 x1 = float4(float(a1[0]), float(a1[1]), float(a1[2]), float(a1[3]));
+    \\          acc0[r] = fma(dot(x0, float4(as_type<char4>(z0.x))) + dot(x1, float4(as_type<char4>(z0.y))), sv.x, acc0[r]);
+    \\          acc1[r] = fma(dot(x0, float4(as_type<char4>(z1.x))) + dot(x1, float4(as_type<char4>(z1.y))), sv.y, acc1[r]);
+    \\          acc2[r] = fma(dot(x0, float4(as_type<char4>(z2.x))) + dot(x1, float4(as_type<char4>(z2.y))), sv.z, acc2[r]);
+    \\          acc3[r] = fma(dot(x0, float4(as_type<char4>(z3.x))) + dot(x1, float4(as_type<char4>(z3.y))), sv.w, acc3[r]);
+    \\        }
+    \\      }
+    \\    }
+    \\    #pragma clang loop unroll(full)
+    \\    for (short r = 0; r < BM_V; r++) {
+    \\      const float4 scores = float4(simd_sum(acc0[r]), simd_sum(acc1[r]), simd_sum(acc2[r]), simd_sum(acc3[r]));
+    \\      if (l == 0u) {
+    \\        uint2 best = uint2(0u, UINT_MAX);
+    \\        for (uint i = 0; i < 4u; ++i) {
+    \\          uint b = as_type<uint>(scores[i]);
+    \\          uint mag = b & 0x7fffffffu;
+    \\          if (mag > 0x7f800000u || (suppress_shape[0] > 1 && suppress[uint(n_base) + i])) b = 0xff800000u;
+    \\          else if (!mag) b = 0;
+    \\          uint key = b ^ ((b >> 31) ? UINT_MAX : 0x80000000u);
+    \\          if (key > best.x) best = uint2(key, uint(n_base) + i);
+    \\        }
+    \\        local[r][sg] = best;
+    \\      }
+    \\    }
+    \\  } else {
+++ "\n" ++ greedy_rows_nr2 ++ "\n" ++
+    \\  }
+    \\} else {
+++ "\n" ++ greedy_rows_nr2 ++ "\n" ++
+    \\}
+    \\threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\const uint tid = thread_index_in_threadgroup;
+    \\if (tid < uint(BM_V)) {
+    \\  uint2 winner = local[tid][0];
+    \\  for (uint i = 1; i < 4; ++i)
+    \\    if (local[tid][i].x > winner.x) winner = local[tid][i];
+    \\  ((device uint2*)pairs)[tid * uint(N / (4 * NR)) + threadgroup_position_in_grid.x] = winner;
+    \\}
+;
+
+/// Wide W8A16 GEMV (`M = 1..8`, 4 SGs/TG, `NR in {1, 2, 4}` rows/SG, 0 B TG, 0 barriers).
 /// Supports native `OT` (`T` or `float`) for zero-`astype` `applyF32Out`, `G in {64, 128}` FC,
 /// `GROUPED` FC for single-dispatch 3D grouped projections (`[groups, M, K] x [groups, N_g, K]`),
 /// and `NR` FC for multi-row coalesced `half4`/`half2` scales + `x` reuse (requires `N % NR == 0`).
@@ -455,42 +678,71 @@ const GEMV_FOUR: [:0]const u8 =
     \\    device OT* yd = y_g + int64_t(row_base) * N + n_base;
 ;
 
+const GEMV_LOAD_X16 =
+    \\float4 x0, x1, x2, x3;
+    \\if constexpr (sizeof(T) == 2) {
+    \\  const uint4 xa = *(const device uint4*)(xr);
+    \\  const uint4 xb = *(const device uint4*)(xr + 8);
+    \\  const vec<T, 4> a0 = as_type<vec<T, 4>>(xa.xy);
+    \\  const vec<T, 4> a1 = as_type<vec<T, 4>>(xa.zw);
+    \\  const vec<T, 4> a2 = as_type<vec<T, 4>>(xb.xy);
+    \\  const vec<T, 4> a3 = as_type<vec<T, 4>>(xb.zw);
+    \\  x0 = float4(float(a0[0]), float(a0[1]), float(a0[2]), float(a0[3]));
+    \\  x1 = float4(float(a1[0]), float(a1[1]), float(a1[2]), float(a1[3]));
+    \\  x2 = float4(float(a2[0]), float(a2[1]), float(a2[2]), float(a2[3]));
+    \\  x3 = float4(float(a3[0]), float(a3[1]), float(a3[2]), float(a3[3]));
+    \\} else {
+    \\  const device float4* xp = (const device float4*)(xr);
+    \\  x0 = xp[0]; x1 = xp[1]; x2 = xp[2]; x3 = xp[3];
+    \\}
+;
+
+const GEMV_LOAD_X8 =
+    \\float4 x0, x1;
+    \\if constexpr (sizeof(T) == 2) {
+    \\  const uint4 xa = *(const device uint4*)(xr);
+    \\  const vec<T, 4> a0 = as_type<vec<T, 4>>(xa.xy);
+    \\  const vec<T, 4> a1 = as_type<vec<T, 4>>(xa.zw);
+    \\  x0 = float4(float(a0[0]), float(a0[1]), float(a0[2]), float(a0[3]));
+    \\  x1 = float4(float(a1[0]), float(a1[1]), float(a1[2]), float(a1[3]));
+    \\} else {
+    \\  const device float4* xp = (const device float4*)(xr);
+    \\  x0 = xp[0]; x1 = xp[1];
+    \\}
+;
+
 const GEMV_FULL_ROWS =
-    \\  #pragma clang loop unroll_count(BM_V <= 2 ? 4 : 1)
-    \\  for (int j = int(l) * 16; j < K; j += 512) {
-    \\    const uint4 z = *(const device uint4*)(w_row + j);
-    \\    const float4 w0 = float4(as_type<char4>(z.x));
-    \\    const float4 w1 = float4(as_type<char4>(z.y));
-    \\    const float4 w2 = float4(as_type<char4>(z.z));
-    \\    const float4 w3 = float4(as_type<char4>(z.w));
-    \\    const float s = float(sc_pair[int64_t(j >> g_shift) * N + n_base]);
-    \\    #pragma clang loop unroll(full)
-    \\    for (short r = 0; r < BM_V; r++) {
-    \\      const device T* xr = x_g + int64_t(row_base + int(r)) * K + j;
-    \\      float d;
-    \\      if constexpr (sizeof(T) == 2) {
-    \\        const uint4 xa = *(const device uint4*)(xr);
-    \\        const uint4 xb = *(const device uint4*)(xr + 8);
-    \\        const vec<T, 4> a0 = as_type<vec<T, 4>>(xa.xy);
-    \\        const vec<T, 4> a1 = as_type<vec<T, 4>>(xa.zw);
-    \\        const vec<T, 4> a2 = as_type<vec<T, 4>>(xb.xy);
-    \\        const vec<T, 4> a3 = as_type<vec<T, 4>>(xb.zw);
-    \\        d = dot(float4(float(a0[0]), float(a0[1]), float(a0[2]), float(a0[3])), w0) +
-    \\            dot(float4(float(a1[0]), float(a1[1]), float(a1[2]), float(a1[3])), w1) +
-    \\            dot(float4(float(a2[0]), float(a2[1]), float(a2[2]), float(a2[3])), w2) +
-    \\            dot(float4(float(a3[0]), float(a3[1]), float(a3[2]), float(a3[3])), w3);
-    \\      } else {
-    \\        const device vec<T, 4>* xp = (const device vec<T, 4>*)(xr);
-    \\        const vec<T, 4> a0 = xp[0];
-    \\        const vec<T, 4> a1 = xp[1];
-    \\        const vec<T, 4> a2 = xp[2];
-    \\        const vec<T, 4> a3 = xp[3];
-    \\        d = dot(float4(float(a0[0]), float(a0[1]), float(a0[2]), float(a0[3])), w0) +
-    \\            dot(float4(float(a1[0]), float(a1[1]), float(a1[2]), float(a1[3])), w1) +
-    \\            dot(float4(float(a2[0]), float(a2[1]), float(a2[2]), float(a2[3])), w2) +
-    \\            dot(float4(float(a3[0]), float(a3[1]), float(a3[2]), float(a3[3])), w3);
+    \\  if ((K & 511) == 0) {
+    \\    #pragma clang loop unroll_count(BM_V <= 2 ? 4 : 1)
+    \\    for (int j = int(l) * 16; j < K; j += 512) {
+    \\      const uint4 z = *(const device uint4*)(w_row + j);
+    \\      const float4 w0 = float4(as_type<char4>(z.x));
+    \\      const float4 w1 = float4(as_type<char4>(z.y));
+    \\      const float4 w2 = float4(as_type<char4>(z.z));
+    \\      const float4 w3 = float4(as_type<char4>(z.w));
+    \\      const float s = float(sc_pair[int64_t(j >> g_shift) * N + n_base]);
+    \\      #pragma clang loop unroll(full)
+    \\      for (short r = 0; r < BM_V; r++) {
+    \\        const device T* xr = x_g + int64_t(row_base + int(r)) * K + j;
+++ "\n" ++ GEMV_LOAD_X16 ++ "\n" ++
+    \\        const float d = dot(x0, w0) + dot(x1, w1) + dot(x2, w2) + dot(x3, w3);
+    \\        acc[r] = fma(d, s, acc[r]);
     \\      }
-    \\      acc[r] = fma(d, s, acc[r]);
+    \\    }
+    \\  } else {
+    \\    #pragma clang loop unroll_count(BM_V <= 2 ? 4 : 1)
+    \\    for (int j = int(l) * 8; j < K; j += 256) {
+    \\      const uint2 z = *(const device uint2*)(w_row + j);
+    \\      const float4 w0 = float4(as_type<char4>(z.x));
+    \\      const float4 w1 = float4(as_type<char4>(z.y));
+    \\      const float s = float(sc_pair[int64_t(j >> g_shift) * N + n_base]);
+    \\      #pragma clang loop unroll(full)
+    \\      for (short r = 0; r < BM_V; r++) {
+    \\        const device T* xr = x_g + int64_t(row_base + int(r)) * K + j;
+++ "\n" ++ GEMV_LOAD_X8 ++ "\n" ++
+    \\        const float d = dot(x0, w0) + dot(x1, w1);
+    \\        acc[r] = fma(d, s, acc[r]);
+    \\      }
     \\    }
     \\  }
 ;
@@ -579,6 +831,212 @@ pub const GEMV_W8A16_SOURCE: [:0]const u8 = GEMV_FOUR ++
     \\  return;
     \\}
     \\
+    \\if constexpr (BM_V <= 2) {
+    \\  if (NR == 4) {
+    \\    const device int8_t* w0 = w_base;
+    \\    const device int8_t* w1 = w_base + int64_t(K);
+    \\    const device int8_t* w2 = w_base + int64_t(K) * 2;
+    \\    const device int8_t* w3 = w_base + int64_t(K) * 3;
+    \\    float acc0[BM_V] = {}, acc1[BM_V] = {}, acc2[BM_V] = {}, acc3[BM_V] = {};
+    \\    if (row_base + BM_V <= M) {
+    \\      if ((K & 511) == 0) {
+    \\        #pragma clang loop unroll_count(2)
+    \\        for (int j = int(l) * 16; j < K; j += 512) {
+    \\          const uint4 z0 = *(const device uint4*)(w0 + j);
+    \\          const uint4 z1 = *(const device uint4*)(w1 + j);
+    \\          const uint4 z2 = *(const device uint4*)(w2 + j);
+    \\          const uint4 z3 = *(const device uint4*)(w3 + j);
+    \\          const float4 sv = float4(*(const device half4*)(sc_g + int64_t(j >> g_shift) * N + n_base));
+    \\          #pragma clang loop unroll(full)
+    \\          for (short r = 0; r < BM_V; r++) {
+    \\            const device T* xr = x_g + int64_t(row_base + int(r)) * K + j;
+++ "\n" ++ GEMV_LOAD_X16 ++ "\n" ++
+    \\            acc0[r] = fma(dot(x0, float4(as_type<char4>(z0.x))) + dot(x1, float4(as_type<char4>(z0.y))) +
+    \\                          dot(x2, float4(as_type<char4>(z0.z))) + dot(x3, float4(as_type<char4>(z0.w))), sv.x, acc0[r]);
+    \\            acc1[r] = fma(dot(x0, float4(as_type<char4>(z1.x))) + dot(x1, float4(as_type<char4>(z1.y))) +
+    \\                          dot(x2, float4(as_type<char4>(z1.z))) + dot(x3, float4(as_type<char4>(z1.w))), sv.y, acc1[r]);
+    \\            acc2[r] = fma(dot(x0, float4(as_type<char4>(z2.x))) + dot(x1, float4(as_type<char4>(z2.y))) +
+    \\                          dot(x2, float4(as_type<char4>(z2.z))) + dot(x3, float4(as_type<char4>(z2.w))), sv.z, acc2[r]);
+    \\            acc3[r] = fma(dot(x0, float4(as_type<char4>(z3.x))) + dot(x1, float4(as_type<char4>(z3.y))) +
+    \\                          dot(x2, float4(as_type<char4>(z3.z))) + dot(x3, float4(as_type<char4>(z3.w))), sv.w, acc3[r]);
+    \\          }
+    \\        }
+    \\      } else {
+    \\        #pragma clang loop unroll_count(2)
+    \\        for (int j = int(l) * 8; j < K; j += 256) {
+    \\          const uint2 z0 = *(const device uint2*)(w0 + j);
+    \\          const uint2 z1 = *(const device uint2*)(w1 + j);
+    \\          const uint2 z2 = *(const device uint2*)(w2 + j);
+    \\          const uint2 z3 = *(const device uint2*)(w3 + j);
+    \\          const float4 sv = float4(*(const device half4*)(sc_g + int64_t(j >> g_shift) * N + n_base));
+    \\          #pragma clang loop unroll(full)
+    \\          for (short r = 0; r < BM_V; r++) {
+    \\            const device T* xr = x_g + int64_t(row_base + int(r)) * K + j;
+++ "\n" ++ GEMV_LOAD_X8 ++ "\n" ++
+    \\            acc0[r] = fma(dot(x0, float4(as_type<char4>(z0.x))) + dot(x1, float4(as_type<char4>(z0.y))), sv.x, acc0[r]);
+    \\            acc1[r] = fma(dot(x0, float4(as_type<char4>(z1.x))) + dot(x1, float4(as_type<char4>(z1.y))), sv.y, acc1[r]);
+    \\            acc2[r] = fma(dot(x0, float4(as_type<char4>(z2.x))) + dot(x1, float4(as_type<char4>(z2.y))), sv.z, acc2[r]);
+    \\            acc3[r] = fma(dot(x0, float4(as_type<char4>(z3.x))) + dot(x1, float4(as_type<char4>(z3.y))), sv.w, acc3[r]);
+    \\          }
+    \\        }
+    \\      }
+    \\    } else {
+    \\      if ((K & 511) == 0) {
+    \\        #pragma clang loop unroll(disable)
+    \\        for (int j = int(l) * 16; j < K; j += 512) {
+    \\          const uint4 z0 = *(const device uint4*)(w0 + j);
+    \\          const uint4 z1 = *(const device uint4*)(w1 + j);
+    \\          const uint4 z2 = *(const device uint4*)(w2 + j);
+    \\          const uint4 z3 = *(const device uint4*)(w3 + j);
+    \\          const float4 sv = float4(*(const device half4*)(sc_g + int64_t(j >> g_shift) * N + n_base));
+    \\          #pragma clang loop unroll(full)
+    \\          for (short r = 0; r < BM_V; r++) {
+    \\            const int row = row_base + int(r);
+    \\            if (row < M) {
+    \\              const device T* xr = x_g + int64_t(row) * K + j;
+++ "\n" ++ GEMV_LOAD_X16 ++ "\n" ++
+    \\              acc0[r] = fma(dot(x0, float4(as_type<char4>(z0.x))) + dot(x1, float4(as_type<char4>(z0.y))) +
+    \\                            dot(x2, float4(as_type<char4>(z0.z))) + dot(x3, float4(as_type<char4>(z0.w))), sv.x, acc0[r]);
+    \\              acc1[r] = fma(dot(x0, float4(as_type<char4>(z1.x))) + dot(x1, float4(as_type<char4>(z1.y))) +
+    \\                            dot(x2, float4(as_type<char4>(z1.z))) + dot(x3, float4(as_type<char4>(z1.w))), sv.y, acc1[r]);
+    \\              acc2[r] = fma(dot(x0, float4(as_type<char4>(z2.x))) + dot(x1, float4(as_type<char4>(z2.y))) +
+    \\                            dot(x2, float4(as_type<char4>(z2.z))) + dot(x3, float4(as_type<char4>(z2.w))), sv.z, acc2[r]);
+    \\              acc3[r] = fma(dot(x0, float4(as_type<char4>(z3.x))) + dot(x1, float4(as_type<char4>(z3.y))) +
+    \\                            dot(x2, float4(as_type<char4>(z3.z))) + dot(x3, float4(as_type<char4>(z3.w))), sv.w, acc3[r]);
+    \\            }
+    \\          }
+    \\        }
+    \\      } else {
+    \\        #pragma clang loop unroll(disable)
+    \\        for (int j = int(l) * 8; j < K; j += 256) {
+    \\          const uint2 z0 = *(const device uint2*)(w0 + j);
+    \\          const uint2 z1 = *(const device uint2*)(w1 + j);
+    \\          const uint2 z2 = *(const device uint2*)(w2 + j);
+    \\          const uint2 z3 = *(const device uint2*)(w3 + j);
+    \\          const float4 sv = float4(*(const device half4*)(sc_g + int64_t(j >> g_shift) * N + n_base));
+    \\          #pragma clang loop unroll(full)
+    \\          for (short r = 0; r < BM_V; r++) {
+    \\            const int row = row_base + int(r);
+    \\            if (row < M) {
+    \\              const device T* xr = x_g + int64_t(row) * K + j;
+++ "\n" ++ GEMV_LOAD_X8 ++ "\n" ++
+    \\              acc0[r] = fma(dot(x0, float4(as_type<char4>(z0.x))) + dot(x1, float4(as_type<char4>(z0.y))), sv.x, acc0[r]);
+    \\              acc1[r] = fma(dot(x0, float4(as_type<char4>(z1.x))) + dot(x1, float4(as_type<char4>(z1.y))), sv.y, acc1[r]);
+    \\              acc2[r] = fma(dot(x0, float4(as_type<char4>(z2.x))) + dot(x1, float4(as_type<char4>(z2.y))), sv.z, acc2[r]);
+    \\              acc3[r] = fma(dot(x0, float4(as_type<char4>(z3.x))) + dot(x1, float4(as_type<char4>(z3.y))), sv.w, acc3[r]);
+    \\            }
+    \\          }
+    \\        }
+    \\      }
+    \\    }
+    \\    #pragma clang loop unroll(full)
+    \\    for (short r = 0; r < BM_V; r++) {
+    \\      const float y0 = simd_sum(acc0[r]);
+    \\      const float y1 = simd_sum(acc1[r]);
+    \\      const float y2 = simd_sum(acc2[r]);
+    \\      const float y3 = simd_sum(acc3[r]);
+    \\      const int row = row_base + int(r);
+    \\      if (l == 0u && row < M) {
+    \\        device OT* yd = y_g + int64_t(row) * N + n_base;
+    \\        yd[0] = static_cast<OT>(y0);
+    \\        yd[1] = static_cast<OT>(y1);
+    \\        yd[2] = static_cast<OT>(y2);
+    \\        yd[3] = static_cast<OT>(y3);
+    \\      }
+    \\    }
+    \\    return;
+    \\  }
+    \\}
+    \\
+    \\if (NR == 2) {
+    \\  const device int8_t* w0 = w_base;
+    \\  const device int8_t* w1 = w_base + int64_t(K);
+    \\  float acc0[BM_V] = {}, acc1[BM_V] = {};
+    \\  if (row_base + BM_V <= M) {
+    \\    if ((K & 511) == 0) {
+    \\      #pragma clang loop unroll_count(BM_V <= 2 ? 2 : 1)
+    \\      for (int j = int(l) * 16; j < K; j += 512) {
+    \\        const uint4 z0 = *(const device uint4*)(w0 + j);
+    \\        const uint4 z1 = *(const device uint4*)(w1 + j);
+    \\        const float2 sv = float2(*(const device half2*)(sc_g + int64_t(j >> g_shift) * N + n_base));
+    \\        #pragma clang loop unroll(full)
+    \\        for (short r = 0; r < BM_V; r++) {
+    \\          const device T* xr = x_g + int64_t(row_base + int(r)) * K + j;
+++ "\n" ++ GEMV_LOAD_X16 ++ "\n" ++
+    \\          acc0[r] = fma(dot(x0, float4(as_type<char4>(z0.x))) + dot(x1, float4(as_type<char4>(z0.y))) +
+    \\                        dot(x2, float4(as_type<char4>(z0.z))) + dot(x3, float4(as_type<char4>(z0.w))), sv.x, acc0[r]);
+    \\          acc1[r] = fma(dot(x0, float4(as_type<char4>(z1.x))) + dot(x1, float4(as_type<char4>(z1.y))) +
+    \\                        dot(x2, float4(as_type<char4>(z1.z))) + dot(x3, float4(as_type<char4>(z1.w))), sv.y, acc1[r]);
+    \\        }
+    \\      }
+    \\    } else {
+    \\      #pragma clang loop unroll_count(BM_V <= 2 ? 2 : 1)
+    \\      for (int j = int(l) * 8; j < K; j += 256) {
+    \\        const uint2 z0 = *(const device uint2*)(w0 + j);
+    \\        const uint2 z1 = *(const device uint2*)(w1 + j);
+    \\        const float2 sv = float2(*(const device half2*)(sc_g + int64_t(j >> g_shift) * N + n_base));
+    \\        #pragma clang loop unroll(full)
+    \\        for (short r = 0; r < BM_V; r++) {
+    \\          const device T* xr = x_g + int64_t(row_base + int(r)) * K + j;
+++ "\n" ++ GEMV_LOAD_X8 ++ "\n" ++
+    \\          acc0[r] = fma(dot(x0, float4(as_type<char4>(z0.x))) + dot(x1, float4(as_type<char4>(z0.y))), sv.x, acc0[r]);
+    \\          acc1[r] = fma(dot(x0, float4(as_type<char4>(z1.x))) + dot(x1, float4(as_type<char4>(z1.y))), sv.y, acc1[r]);
+    \\        }
+    \\      }
+    \\    }
+    \\  } else {
+    \\    if ((K & 511) == 0) {
+    \\      #pragma clang loop unroll(disable)
+    \\      for (int j = int(l) * 16; j < K; j += 512) {
+    \\        const uint4 z0 = *(const device uint4*)(w0 + j);
+    \\        const uint4 z1 = *(const device uint4*)(w1 + j);
+    \\        const float2 sv = float2(*(const device half2*)(sc_g + int64_t(j >> g_shift) * N + n_base));
+    \\        #pragma clang loop unroll(full)
+    \\        for (short r = 0; r < BM_V; r++) {
+    \\          const int row = row_base + int(r);
+    \\          if (row < M) {
+    \\            const device T* xr = x_g + int64_t(row) * K + j;
+++ "\n" ++ GEMV_LOAD_X16 ++ "\n" ++
+    \\            acc0[r] = fma(dot(x0, float4(as_type<char4>(z0.x))) + dot(x1, float4(as_type<char4>(z0.y))) +
+    \\                          dot(x2, float4(as_type<char4>(z0.z))) + dot(x3, float4(as_type<char4>(z0.w))), sv.x, acc0[r]);
+    \\            acc1[r] = fma(dot(x0, float4(as_type<char4>(z1.x))) + dot(x1, float4(as_type<char4>(z1.y))) +
+    \\                          dot(x2, float4(as_type<char4>(z1.z))) + dot(x3, float4(as_type<char4>(z1.w))), sv.y, acc1[r]);
+    \\          }
+    \\        }
+    \\      }
+    \\    } else {
+    \\      #pragma clang loop unroll(disable)
+    \\      for (int j = int(l) * 8; j < K; j += 256) {
+    \\        const uint2 z0 = *(const device uint2*)(w0 + j);
+    \\        const uint2 z1 = *(const device uint2*)(w1 + j);
+    \\        const float2 sv = float2(*(const device half2*)(sc_g + int64_t(j >> g_shift) * N + n_base));
+    \\        #pragma clang loop unroll(full)
+    \\        for (short r = 0; r < BM_V; r++) {
+    \\          const int row = row_base + int(r);
+    \\          if (row < M) {
+    \\            const device T* xr = x_g + int64_t(row) * K + j;
+++ "\n" ++ GEMV_LOAD_X8 ++ "\n" ++
+    \\            acc0[r] = fma(dot(x0, float4(as_type<char4>(z0.x))) + dot(x1, float4(as_type<char4>(z0.y))), sv.x, acc0[r]);
+    \\            acc1[r] = fma(dot(x0, float4(as_type<char4>(z1.x))) + dot(x1, float4(as_type<char4>(z1.y))), sv.y, acc1[r]);
+    \\          }
+    \\        }
+    \\      }
+    \\    }
+    \\  }
+    \\  #pragma clang loop unroll(full)
+    \\  for (short r = 0; r < BM_V; r++) {
+    \\    const float y0 = simd_sum(acc0[r]);
+    \\    const float y1 = simd_sum(acc1[r]);
+    \\    const int row = row_base + int(r);
+    \\    if (l == 0u && row < M) {
+    \\      device OT* yd = y_g + int64_t(row) * N + n_base;
+    \\      yd[0] = static_cast<OT>(y0);
+    \\      yd[1] = static_cast<OT>(y1);
+    \\    }
+    \\  }
+    \\  return;
+    \\}
+    \\
     \\const device int8_t* w_row = w_base;
     \\float acc[BM_V];
     \\#pragma clang loop unroll(full)
@@ -589,43 +1047,42 @@ pub const GEMV_W8A16_SOURCE: [:0]const u8 = GEMV_FOUR ++
     \\  const device half* sc_pair = sc_g;
 ++ "\n" ++ GEMV_FULL_ROWS ++ "\n" ++
     \\} else {
-    \\  #pragma clang loop unroll(disable)
-    \\  for (int j = int(l) * 16; j < K; j += 512) {
-    \\    const uint4 z = *(const device uint4*)(w_row + j);
-    \\    const float4 w0 = float4(as_type<char4>(z.x));
-    \\    const float4 w1 = float4(as_type<char4>(z.y));
-    \\    const float4 w2 = float4(as_type<char4>(z.z));
-    \\    const float4 w3 = float4(as_type<char4>(z.w));
-    \\    const float s = float(sc_g[int64_t(j >> g_shift) * N + n_base]);
-    \\    #pragma clang loop unroll(full)
-    \\    for (short r = 0; r < BM_V; r++) {
-    \\      const int row = row_base + int(r);
-    \\      if (row < M) {
-    \\        const device T* xr = x_g + int64_t(row) * K + j;
-    \\        float d;
-    \\        if constexpr (sizeof(T) == 2) {
-    \\          const uint4 xa = *(const device uint4*)(xr);
-    \\          const uint4 xb = *(const device uint4*)(xr + 8);
-    \\          const vec<T, 4> a0 = as_type<vec<T, 4>>(xa.xy);
-    \\          const vec<T, 4> a1 = as_type<vec<T, 4>>(xa.zw);
-    \\          const vec<T, 4> a2 = as_type<vec<T, 4>>(xb.xy);
-    \\          const vec<T, 4> a3 = as_type<vec<T, 4>>(xb.zw);
-    \\          d = dot(float4(float(a0[0]), float(a0[1]), float(a0[2]), float(a0[3])), w0) +
-    \\              dot(float4(float(a1[0]), float(a1[1]), float(a1[2]), float(a1[3])), w1) +
-    \\              dot(float4(float(a2[0]), float(a2[1]), float(a2[2]), float(a2[3])), w2) +
-    \\              dot(float4(float(a3[0]), float(a3[1]), float(a3[2]), float(a3[3])), w3);
-    \\        } else {
-    \\          const device vec<T, 4>* xp = (const device vec<T, 4>*)(xr);
-    \\          const vec<T, 4> a0 = xp[0];
-    \\          const vec<T, 4> a1 = xp[1];
-    \\          const vec<T, 4> a2 = xp[2];
-    \\          const vec<T, 4> a3 = xp[3];
-    \\          d = dot(float4(float(a0[0]), float(a0[1]), float(a0[2]), float(a0[3])), w0) +
-    \\              dot(float4(float(a1[0]), float(a1[1]), float(a1[2]), float(a1[3])), w1) +
-    \\              dot(float4(float(a2[0]), float(a2[1]), float(a2[2]), float(a2[3])), w2) +
-    \\              dot(float4(float(a3[0]), float(a3[1]), float(a3[2]), float(a3[3])), w3);
+    \\  if ((K & 511) == 0) {
+    \\    #pragma clang loop unroll(disable)
+    \\    for (int j = int(l) * 16; j < K; j += 512) {
+    \\      const uint4 z = *(const device uint4*)(w_row + j);
+    \\      const float4 w0 = float4(as_type<char4>(z.x));
+    \\      const float4 w1 = float4(as_type<char4>(z.y));
+    \\      const float4 w2 = float4(as_type<char4>(z.z));
+    \\      const float4 w3 = float4(as_type<char4>(z.w));
+    \\      const float s = float(sc_g[int64_t(j >> g_shift) * N + n_base]);
+    \\      #pragma clang loop unroll(full)
+    \\      for (short r = 0; r < BM_V; r++) {
+    \\        const int row = row_base + int(r);
+    \\        if (row < M) {
+    \\          const device T* xr = x_g + int64_t(row) * K + j;
+++ "\n" ++ GEMV_LOAD_X16 ++ "\n" ++
+    \\          const float d = dot(x0, w0) + dot(x1, w1) + dot(x2, w2) + dot(x3, w3);
+    \\          acc[r] = fma(d, s, acc[r]);
     \\        }
-    \\        acc[r] = fma(d, s, acc[r]);
+    \\      }
+    \\    }
+    \\  } else {
+    \\    #pragma clang loop unroll(disable)
+    \\    for (int j = int(l) * 8; j < K; j += 256) {
+    \\      const uint2 z = *(const device uint2*)(w_row + j);
+    \\      const float4 w0 = float4(as_type<char4>(z.x));
+    \\      const float4 w1 = float4(as_type<char4>(z.y));
+    \\      const float s = float(sc_g[int64_t(j >> g_shift) * N + n_base]);
+    \\      #pragma clang loop unroll(full)
+    \\      for (short r = 0; r < BM_V; r++) {
+    \\        const int row = row_base + int(r);
+    \\        if (row < M) {
+    \\          const device T* xr = x_g + int64_t(row) * K + j;
+++ "\n" ++ GEMV_LOAD_X8 ++ "\n" ++
+    \\          const float d = dot(x0, w0) + dot(x1, w1);
+    \\          acc[r] = fma(d, s, acc[r]);
+    \\        }
     \\      }
     \\    }
     \\  }
@@ -1436,6 +1893,21 @@ pub const metallib_specs_array = [_]custom.KernelSpec{
         .outputs = &.{.{ .name = "pairs", .ty = .{ .fixed = .uint32 } }},
     },
     .{
+        .name = "sushi_fast8_greedy_rows",
+        .source = if (custom.is_codegen) greedy_rows_source else "",
+        .inputs = &.{
+            .{ .name = "x", .ty = .{ .fixed = .bfloat16 } },
+            .{ .name = "w", .ty = .{ .fixed = .int8 } },
+            .{ .name = "sc", .ty = .{ .fixed = .float16 } },
+            .{ .name = "suppress", .ty = .{ .fixed = .bool_ } },
+        },
+        .outputs = &.{.{ .name = "pairs", .ty = .{ .fixed = .uint32 } }},
+        .params = &.{
+            .{ .name = "BM_V", .kind = .ct_int, .ints = &.{ 2, 3, 4, 5, 6, 7, 8 } },
+            .{ .name = "NR", .kind = .fc_int, .ints = &.{ 2, 4 } },
+        },
+    },
+    .{
         .name = "sushi_dense_pick",
         .source = if (custom.is_codegen) greedy_pick else "",
         .inputs = &.{.{ .name = "pairs", .ty = .{ .fixed = .uint32 } }},
@@ -1512,7 +1984,7 @@ pub const metallib_specs_array = [_]custom.KernelSpec{
             .{ .name = "OT", .kind = .ct_dtype, .dtypes = &fast8_floats },
             .{ .name = "G", .kind = .fc_int, .ints = &.{ 64, 128 } },
             .{ .name = "NR", .kind = .fc_int, .ints = &.{ 1, 2, 4 } },
-            .{ .name = "BM_V", .kind = .ct_int, .ints = &.{ 1, 2, 3, 4 } },
+            .{ .name = "BM_V", .kind = .ct_int, .ints = &.{ 1, 2, 3, 4, 5, 6, 7, 8 } },
             .{ .name = "GROUPED", .kind = .fc_bool },
         },
         .filter = gemvOutFilter,

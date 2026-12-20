@@ -81,8 +81,8 @@ pub const SharedState = struct {
     transfer_bytes: std.atomic.Value(u64) = .init(0),
     mlx_mb_per_buffer: u64 = BILL_FIT_MB_PER_BUFFER,
     wired_limit_mb_override: ?u64 = null,
-    wired_limit_bytes_cached: u64 = 0,
-    wired_limit_read: bool = false,
+    wired_limit_bytes_cached: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+    wired_limit_read: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     bill_margin_override: ?u64 = null,
     static_ceiling_override: ?u64 = null,
 };
@@ -191,15 +191,16 @@ pub fn gpuCeilingWithWiredFloor(
 pub fn wiredLimitBytes() u64 {
     const st = shared();
     if (st.wired_limit_mb_override) |mb| return mb *| (1024 * 1024);
-    if (st.wired_limit_read) return st.wired_limit_bytes_cached;
+    if (st.wired_limit_read.load(.acquire)) return st.wired_limit_bytes_cached.load(.monotonic);
     var v: u32 = 0;
     var len: usize = @sizeOf(u32);
-    st.wired_limit_bytes_cached = if (sysctlbyname("iogpu.wired_limit_mb", @ptrCast(&v), &len, null, 0) == 0)
+    const bytes: u64 = if (sysctlbyname("iogpu.wired_limit_mb", @ptrCast(&v), &len, null, 0) == 0)
         @as(u64, v) * 1024 * 1024
     else
         0;
-    st.wired_limit_read = true;
-    return st.wired_limit_bytes_cached;
+    st.wired_limit_bytes_cached.store(bytes, .monotonic);
+    st.wired_limit_read.store(true, .release);
+    return bytes;
 }
 
 /// `iogpu.wired_limit_mb` as declared, in bytes; null when it is unset (the sysctl reads 0). Read through `ceilingNow`.

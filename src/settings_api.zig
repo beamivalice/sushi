@@ -23,6 +23,7 @@ const runtime_state = @import("runtime_state.zig");
 const arch_flags = @import("arch/flags.zig");
 const arch_handle = @import("arch/handle.zig");
 const bills_ledger = @import("billing/ledger_plan.zig");
+const bills_mlx = @import("billing/legacy_mlx.zig");
 const static_bill = @import("billing/static_bill.zig");
 const prefix_attach = @import("model_load/prefix_attach.zig");
 const prefix_arch = @import("arch/prefix.zig");
@@ -71,6 +72,19 @@ pub const KvOffloadRates = struct {
     slab_bytes: u64 = 0,
 };
 
+/// Live streaming budget breakdown for a ready streamed model (`GET /v1/settings` `models[].streaming_plan`).
+pub const StreamingPlanView = struct {
+    resident: bool,
+    slots_per_layer: u16,
+    total_experts: u32,
+    weights_cache_bytes: u64,
+    expert_cache_bytes: u64,
+    serving_bytes: u64,
+    total_budget_bytes: u64,
+    prefill_chunk: u32,
+    context_tokens: u32,
+};
+
 pub const ModelRow = struct {
     id: []const u8,
     path: []const u8,
@@ -96,6 +110,8 @@ pub const ModelRow = struct {
     loop: models_api.LoopProps = .{},
     /// SSD KV-offload bytes-per-token rates for this model (zeroed when unsupported).
     kv_offload: KvOffloadRates = .{},
+    /// Live streaming budget breakdown for a ready streamed model (null for resident or unloaded models).
+    streaming_plan: ?StreamingPlanView = null,
 };
 
 pub const ServerView = struct {
@@ -132,7 +148,7 @@ fn overrideValue(o: model_settings.Override, name: []const u8) ?std.json.Value {
             if (std.mem.eql(u8, name, spec.name)) {
                 const val = @field(o, fname) orelse return null;
                 const V = @TypeOf(val);
-                if (comptime std.mem.eql(u8, spec.name, "memory_budget_gb") or std.mem.eql(u8, spec.name, "prefix_cache_mem_gb")) {
+                if (comptime std.mem.eql(u8, spec.name, "memory_budget_gb") or std.mem.eql(u8, spec.name, "weight_budget_gb") or std.mem.eql(u8, spec.name, "prefix_cache_mem_gb")) {
                     return model_settings.tenthsJsonValue(val);
                 } else if (comptime std.mem.eql(u8, spec.name, "yarn_factor")) {
                     return .{ .string = switch (val) {
@@ -170,6 +186,7 @@ fn loadedWith(config: *const model_mod.ModelConfig) model_settings.Override {
         .kv_quant = config.overrides.kv_quant,
         .mtp = config.overrides.mtp,
         .memory_budget_gb = if (config.overrides.memory_budget_tenths > 0) config.overrides.memory_budget_tenths else null,
+        .weight_budget_gb = if (config.overrides.weight_budget_tenths > 0) config.overrides.weight_budget_tenths else null,
         .ssd_budget_gb = if (config.overrides.ssd_budget_gb > 0) config.overrides.ssd_budget_gb else null,
         .ssd_prefetch = config.overrides.ssd_prefetch,
         .engram_cache_rows = config.overrides.engram_cache_rows,
@@ -778,6 +795,19 @@ pub fn render(
                     try jw.fieldInt("slab_bytes", row.kv_offload.slab_bytes);
                     try jw.endObject();
                 } else try jw.fieldNull("kv_offload");
+                if (row.streaming_plan) |sp| {
+                    try jw.beginObjectField("streaming_plan");
+                    try jw.fieldBool("resident", sp.resident);
+                    try jw.fieldInt("slots_per_layer", sp.slots_per_layer);
+                    try jw.fieldInt("total_experts", sp.total_experts);
+                    try jw.fieldInt("weights_cache_bytes", sp.weights_cache_bytes);
+                    try jw.fieldInt("expert_cache_bytes", sp.expert_cache_bytes);
+                    try jw.fieldInt("serving_bytes", sp.serving_bytes);
+                    try jw.fieldInt("total_budget_bytes", sp.total_budget_bytes);
+                    try jw.fieldInt("prefill_chunk", sp.prefill_chunk);
+                    try jw.fieldInt("context_tokens", sp.context_tokens);
+                    try jw.endObject();
+                } else try jw.fieldNull("streaming_plan");
                 if (row.loaded) |o| {
                     try jw.beginObjectField("loaded_with");
                     for (model_settings.model_keys) |k| try jw.fieldValue(k.name, overrideValue(o, k.name));
@@ -1140,6 +1170,43 @@ fn readPackFacts(io: std.Io, allocator: std.mem.Allocator, row: *ModelRow, overr
     row.fit.template_preserves_thinking = chat.templateTakesPreserveThinking(&chat_config);
 }
 
+/// Computes the live `streaming_plan` view for a ready streamed model under `registry.mutex` (zero disk I/O).
+fn streamingPlanFor(c: *const model_mod.ModelConfig, bytes_resident: u64) ?StreamingPlanView {
+    if (!c.expert_streaming) return null;
+    if (c.static_ledger) |l| {
+        const snap = l.snapshot();
+        const aliased_credit = if (bills_ledger.tailAliasesWideArena(c) and l.open_sole_arena) c.expert_cache_bytes -| snap.of(.slots) else 0;
+        const total_budget_bytes = snap.budget;
+        const weights_cache_bytes = @min(total_budget_bytes, snap.of(.weights) +| snap.of(.slots) +| aliased_credit);
+        return .{
+            .resident = c.expert_resident,
+            .slots_per_layer = c.expert_cache_slots,
+            .total_experts = c.keptExperts(),
+            .weights_cache_bytes = weights_cache_bytes,
+            .expert_cache_bytes = c.expert_cache_bytes,
+            .serving_bytes = total_budget_bytes -| weights_cache_bytes,
+            .total_budget_bytes = total_budget_bytes,
+            .prefill_chunk = c.static_prefill_chunk,
+            .context_tokens = bills_mlx.getEffectiveContextLength(c),
+        };
+    }
+    const weights_cache_bytes = if (c.expert_ssd_budget_bytes > 0) c.expert_ssd_budget_bytes else bytes_resident;
+    const limits = bills_machine.defaultBudgetLimitsFor(false);
+    const machine_ceiling = @min(limits.ceiling -| limits.margin, limits.wireCap());
+    const total_budget_bytes = bills_mlx.effectiveCeilingForConfigWithOthers(c, machine_ceiling, 0);
+    return .{
+        .resident = c.expert_resident,
+        .slots_per_layer = c.expert_cache_slots,
+        .total_experts = c.keptExperts(),
+        .weights_cache_bytes = weights_cache_bytes,
+        .expert_cache_bytes = c.expert_cache_bytes,
+        .serving_bytes = total_budget_bytes -| weights_cache_bytes,
+        .total_budget_bytes = total_budget_bytes,
+        .prefill_chunk = c.pinned_prefill_chunk,
+        .context_tokens = bills_mlx.getEffectiveContextLength(c),
+    };
+}
+
 /// An entry's row from what the registry holds; the caller holds its lock. `fit.arch` is copied into `allocator`: the
 /// row outlives the lock, and the config the slice points into is freed when the entry is retired or reloaded.
 fn heldRow(allocator: std.mem.Allocator, e: *model_registry_mod.LoadedModel) !ModelRow {
@@ -1154,6 +1221,7 @@ fn heldRow(allocator: std.mem.Allocator, e: *model_registry_mod.LoadedModel) !Mo
         row.hidden_size = std.math.cast(u32, c.hidden_size) orelse 0;
         row.loop = models_api.loopPropsFor(c);
         row.kv_offload = kvOffloadRatesFromConfig(c);
+        row.streaming_plan = streamingPlanFor(c, e.bytes_resident);
         if (e.chat_config) |cc| {
             row.fit.template_preserves_thinking = chat.templateTakesPreserveThinking(cc);
         }
@@ -1514,6 +1582,18 @@ fn applyServerEdit(host: anytype, io: std.Io, arena: std.mem.Allocator, locks: *
     return host.modelsDir(arena);
 }
 
+fn parseWeightBudgetLockTenths(text: []const u8) u32 {
+    const ssd_prefix = "--ssd-budget-gb ";
+    const w_prefix = "--weight-budget-gb ";
+    const raw = if (std.mem.startsWith(u8, text, ssd_prefix))
+        text[ssd_prefix.len..]
+    else if (std.mem.startsWith(u8, text, w_prefix))
+        text[w_prefix.len..]
+    else
+        text;
+    return settings_schema.parseWeightBudgetCli(raw) orelse 0;
+}
+
 /// The one save path: every section in one rewrite of the file, then each server key applied to the running server,
 /// then the stored load failures its moved keys end. A write that fails returns before anything is applied.
 /// `fit`: the model's, when the plan edits a model: its edits are judged against the file this save rewrites.
@@ -1530,6 +1610,15 @@ fn save(host: anytype, arena: std.mem.Allocator, io: std.Io, path: []const u8, p
         var judged = f;
         if (locks.model("ctx_size")) |lock| if (lock.set) {
             judged.ctx_flag = std.fmt.parseInt(u32, lock.text(), 10) catch 0;
+        };
+        if (locks.model("memory_budget_gb")) |lock| if (lock.set) {
+            judged.memory_budget_flag_tenths = settings_schema.parseMemoryBudgetCli(lock.text()) orelse 0;
+        };
+        if (locks.model("weight_budget_gb")) |lock| if (lock.set) {
+            judged.weight_budget_flag_tenths = parseWeightBudgetLockTenths(lock.text());
+        };
+        if (judged.weight_budget_flag_tenths == 0) if (locks.model("ssd_budget_gb")) |lock| if (lock.set) {
+            judged.weight_budget_flag_tenths = parseWeightBudgetLockTenths(lock.text());
         };
         if (refusalMessage(arena, judged, model_settings.modelObject(&file, model_path), plan.model_edits)) |message| return .{ .refused = message };
     };
@@ -1610,7 +1699,7 @@ fn savesSsdTier(plan: Plan) bool {
 pub const reachesLoad = settings_schema.reachesLoad;
 
 test "settings api: every saved key is classified, and the ones a load reads clear a stored load failure" {
-    for ([_][]const u8{ "ctx_size", "kv_quant", "mtp", "vision", "memory_budget_gb", "ssd_budget_gb", "ssd_prefetch", "engram_cache_rows", "engram_resident_scales", "yarn_factor", "expert_cache_bias", "prefill_chunk_max", "prefill_chunk_min", "max_concurrent", "max_kv_tokens", "models_dir", "prefix_cache_disk_gb", "prefix_cache_mem_gb", "skip_mem_preflight", "wired_margin_gib", "ban_script", "kv_offload", "kv_offload_dir", "loop", "loop_depth", "loop_cd_omega", "loop_cd_ref", "loop_exit_cos" }) |key| {
+    for ([_][]const u8{ "ctx_size", "kv_quant", "mtp", "vision", "memory_budget_gb", "weight_budget_gb", "ssd_budget_gb", "ssd_prefetch", "engram_cache_rows", "engram_resident_scales", "yarn_factor", "expert_cache_bias", "prefill_chunk_max", "prefill_chunk_min", "max_concurrent", "max_kv_tokens", "models_dir", "prefix_cache_disk_gb", "prefix_cache_mem_gb", "skip_mem_preflight", "wired_margin_gib", "ban_script", "kv_offload", "kv_offload_dir", "loop", "loop_depth", "loop_cd_omega", "loop_cd_ref", "loop_exit_cos" }) |key| {
         try std.testing.expect(reachesLoad(key));
     }
     for ([_][]const u8{ "preserve_thinking", "max_tokens", "temperature", "top_p", "top_k", "update_check", "pack_update_check", "port", "mcp_port", "max_request_mb", "continue_after_thought", "hf_cache", "download_connections" }) |key| {
@@ -1622,7 +1711,7 @@ test "settings api: every saved key is classified, and the ones a load reads cle
 }
 
 test "settings api: only the SSD size keys re-arm a declined SSD tier, and all reach a load" {
-    for ([_][]const u8{ "prefix_cache_disk_gb", "memory_budget_gb", "ssd_budget_gb" }) |key| {
+    for ([_][]const u8{ "prefix_cache_disk_gb", "memory_budget_gb", "weight_budget_gb", "ssd_budget_gb" }) |key| {
         try std.testing.expect(reachesSsdTier(key));
         try std.testing.expect(reachesLoad(key));
     }
@@ -1630,7 +1719,7 @@ test "settings api: only the SSD size keys re-arm a declined SSD tier, and all r
 }
 
 fn classified(key: []const u8) bool {
-    const known = [_][]const u8{ "ctx_size", "kv_quant", "mtp", "vision", "memory_budget_gb", "ssd_budget_gb", "ssd_prefetch", "engram_cache_rows", "engram_resident_scales", "yarn_factor", "expert_cache_bias", "prefill_chunk_max", "prefill_chunk_min", "max_concurrent", "max_kv_tokens", "models_dir", "prefix_cache_disk_gb", "prefix_cache_mem_gb", "skip_mem_preflight", "preserve_thinking", "max_tokens", "temperature", "top_p", "top_k", "update_check", "pack_update_check", "port", "mcp_port", "max_request_mb", "wired_margin_gib", "continue_after_thought", "hf_cache", "ban_script", "kv_offload", "kv_offload_dir", "download_connections", "loop", "loop_depth", "loop_cd_omega", "loop_cd_ref", "loop_exit_cos" };
+    const known = [_][]const u8{ "ctx_size", "kv_quant", "mtp", "vision", "memory_budget_gb", "weight_budget_gb", "ssd_budget_gb", "ssd_prefetch", "engram_cache_rows", "engram_resident_scales", "yarn_factor", "expert_cache_bias", "prefill_chunk_max", "prefill_chunk_min", "max_concurrent", "max_kv_tokens", "models_dir", "prefix_cache_disk_gb", "prefix_cache_mem_gb", "skip_mem_preflight", "preserve_thinking", "max_tokens", "temperature", "top_p", "top_k", "update_check", "pack_update_check", "port", "mcp_port", "max_request_mb", "wired_margin_gib", "continue_after_thought", "hf_cache", "ban_script", "kv_offload", "kv_offload_dir", "download_connections", "loop", "loop_depth", "loop_cd_omega", "loop_cd_ref", "loop_exit_cos" };
     for (known) |n| if (std.mem.eql(u8, n, key)) return true;
     return false;
 }
@@ -3278,12 +3367,13 @@ test "settings api: each model lists the limits its arch and pack put on its key
 
     const dropped = models[1].object.get("limits").?.object;
     try testing.expectEqualStrings("memory_budget_gb", dropped.get("mtp").?.object.get("unset").?.array.items[0].string);
-    try testing.expectEqualStrings("ssd_budget_gb", dropped.get("mtp").?.object.get("unset").?.array.items[1].string);
+    try testing.expectEqualStrings("weight_budget_gb", dropped.get("mtp").?.object.get("unset").?.array.items[1].string);
+    try testing.expectEqualStrings("ssd_budget_gb", dropped.get("mtp").?.object.get("unset").?.array.items[2].string);
     try testing.expect(dropped.get("kv_quant") == null);
 
     const plain = models[2].object.get("limits").?.object;
-    for ([_][]const u8{ "kv_quant", "mtp", "ctx_size", "memory_budget_gb", "vision", "preserve_thinking" }) |k| try testing.expect(plain.get(k) == null);
-    try testing.expectEqualStrings("memory_budget_gb", plain.get("ssd_budget_gb").?.object.get("unset").?.array.items[0].string);
+    for ([_][]const u8{ "kv_quant", "mtp", "ctx_size", "memory_budget_gb", "weight_budget_gb", "vision", "preserve_thinking" }) |k| try testing.expect(plain.get(k) == null);
+    try testing.expectEqualStrings("weight_budget_gb", plain.get("ssd_budget_gb").?.object.get("unset").?.array.items[0].string);
     try testing.expect(plain.get("ssd_prefetch").?.object.get("disabled").?.bool);
 
     const bare = models[3].object.get("limits").?.object;
@@ -4333,55 +4423,201 @@ test "settings api: hf_cache renders default off, path, flag lock, and triggers 
     try expectRejected("{\"server\":{\"hf_cache\":\"yes\"}}", 400, "invalid_setting");
 }
 
-test "settings api: memory_budget_gb renders with max_decimals=1, parses 45.5, and refuses mutual exclusion with ssd_budget_gb" {
+test "settings api: memory_budget_gb and weight_budget_gb compose, decouple locks, reject duplicate ssd, and enforce W <= M" {
     const a = testing.allocator;
-    var file = try model_settings.parse(a, "{\"/m/s\":{\"memory_budget_gb\":45.5}}");
+    var file = try model_settings.parse(a, "{\"/m/s\":{\"memory_budget_gb\":45.5,\"weight_budget_gb\":40.5}}");
     defer file.deinit();
     var locks: model_settings.LaunchLocks = .{};
     locks.modelMut("memory_budget_gb").pin("45.5", .{});
-    locks.modelMut("ssd_budget_gb").pin("--memory-budget-gb 45.5", .{});
     const rows = [_]ModelRow{
-        .{ .id = "s", .path = "/m/s", .state = "unloaded", .bytes = 5, .fit = .{ .arch = "qwen4_exp", .streams_experts = true, .has_vision = false } },
+        .{
+            .id = "s",
+            .path = "/m/s",
+            .state = "ready",
+            .bytes = 5,
+            .fit = .{ .arch = "qwen4_exp", .streams_experts = true, .has_vision = false },
+            .streaming_plan = .{
+                .resident = false,
+                .slots_per_layer = 47,
+                .total_experts = 128,
+                .weights_cache_bytes = 45097156608,
+                .expert_cache_bytes = 24696061952,
+                .serving_bytes = 11811160064,
+                .total_budget_bytes = 56908316672,
+                .prefill_chunk = 2048,
+                .context_tokens = 131072,
+            },
+        },
+        .{ .id = "u", .path = "/m/u", .state = "unloaded", .bytes = 5, .fit = .{ .arch = "qwen4_exp", .streams_experts = false, .has_vision = false } },
     };
     const body = try render(a, "/h/s.json", &file, &rows, &locks, .{ .default_models_dir = "/h", .boot_roots = &.{}, .ask_bytes = 20 << 30 });
     defer a.free(body);
     const parsed = try std.json.parseFromSlice(std.json.Value, a, body, .{});
     defer parsed.deinit();
-    var found_spec = false;
+    var found_mem_spec = false;
+    var found_w_spec = false;
     for (parsed.value.object.get("model_keys").?.array.items) |k| {
-        if (std.mem.eql(u8, k.object.get("name").?.string, "memory_budget_gb")) {
-            found_spec = true;
+        const name = k.object.get("name").?.string;
+        if (std.mem.eql(u8, name, "memory_budget_gb")) {
+            found_mem_spec = true;
+            try testing.expectEqualStrings("number", k.object.get("type").?.string);
+            try testing.expectEqual(@as(i64, 1), k.object.get("max_decimals").?.integer);
+        }
+        if (std.mem.eql(u8, name, "weight_budget_gb")) {
+            found_w_spec = true;
             try testing.expectEqualStrings("number", k.object.get("type").?.string);
             try testing.expectEqual(@as(i64, 1), k.object.get("max_decimals").?.integer);
         }
     }
-    try testing.expect(found_spec);
+    try testing.expect(found_mem_spec and found_w_spec);
+
     const m = parsed.value.object.get("models").?.array.items[0].object;
     const settings = m.get("settings").?.object;
     const mb = settings.get("memory_budget_gb").?.object;
     try testing.expectApproxEqAbs(@as(f64, 45.5), mb.get("file").?.float, 1e-6);
     try testing.expect(mb.get("locked").?.bool);
-    try testing.expect(settings.get("ssd_budget_gb").?.object.get("locked").?.bool);
+    const wb = settings.get("weight_budget_gb").?.object;
+    try testing.expectApproxEqAbs(@as(f64, 40.5), wb.get("file").?.float, 1e-6);
+    try testing.expect(!wb.get("locked").?.bool);
+    try testing.expect(!settings.get("ssd_budget_gb").?.object.get("locked").?.bool);
 
-    // Save request validation: 45.5 passes, 45.25 fails, setting both fails via refusalMessage.
+    // streaming_plan JSON shape matches Track 4 WebUI contract.
+    const sp = m.get("streaming_plan").?.object;
+    try testing.expect(!sp.get("resident").?.bool);
+    try testing.expectEqual(@as(i64, 47), sp.get("slots_per_layer").?.integer);
+    try testing.expectEqual(@as(i64, 128), sp.get("total_experts").?.integer);
+    try testing.expectEqual(@as(i64, 45097156608), sp.get("weights_cache_bytes").?.integer);
+    try testing.expectEqual(@as(i64, 24696061952), sp.get("expert_cache_bytes").?.integer);
+    try testing.expectEqual(@as(i64, 11811160064), sp.get("serving_bytes").?.integer);
+    try testing.expectEqual(@as(i64, 56908316672), sp.get("total_budget_bytes").?.integer);
+    try testing.expectEqual(@as(i64, 2048), sp.get("prefill_chunk").?.integer);
+    try testing.expectEqual(@as(i64, 131072), sp.get("context_tokens").?.integer);
+    try testing.expect(parsed.value.object.get("models").?.array.items[1].object.get("streaming_plan").? == .null);
+
+    // Save request validation: 45.5 passes, 45.25 fails, M+W composes, weight+ssd fails, W > M fails.
     var arena_state = std.heap.ArenaAllocator.init(a);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    switch (parseRequest(arena, "{\"model\":\"s\",\"set\":{\"memory_budget_gb\":45.5}}")) {
+    switch (parseRequest(arena, "{\"model\":\"s\",\"set\":{\"memory_budget_gb\":45.5,\"weight_budget_gb\":40.5}}")) {
         .ok => {},
         .rejected => return error.TestExpectedOk,
     }
-    switch (parseRequest(arena, "{\"model\":\"s\",\"set\":{\"memory_budget_gb\":45.25}}")) {
+    switch (parseRequest(arena, "{\"model\":\"s\",\"set\":{\"weight_budget_gb\":45.25}}")) {
         .ok => return error.TestExpectedRejection,
         .rejected => |r| try testing.expectEqual(@as(u16, 400), r.status),
     }
     const fit: model_settings.Fit = .{ .arch = "qwen4_exp", .streams_experts = true, .has_vision = false };
-    const refused = refusalMessage(arena, fit, null, &.{
+    try testing.expect(refusalMessage(arena, fit, null, &.{
         .{ .key = "memory_budget_gb", .value = .{ .float = 45.5 } },
         .{ .key = "ssd_budget_gb", .value = .{ .integer = 40 } },
+    }) == null);
+    const refused = refusalMessage(arena, fit, null, &.{
+        .{ .key = "weight_budget_gb", .value = .{ .float = 40.5 } },
+        .{ .key = "ssd_budget_gb", .value = .{ .integer = 40 } },
     }) orelse return error.TestExpectedRefusal;
-    try testing.expect(std.mem.indexOf(u8, refused, "memory_budget_gb") != null);
+    try testing.expect(std.mem.indexOf(u8, refused, "weight_budget_gb") != null);
     try testing.expect(std.mem.indexOf(u8, refused, "ssd_budget_gb") != null);
+    const w_gt_m = refusalMessage(arena, fit, null, &.{
+        .{ .key = "memory_budget_gb", .value = .{ .integer = 40 } },
+        .{ .key = "weight_budget_gb", .value = .{ .float = 42.5 } },
+    }) orelse return error.TestExpectedRefusal;
+    try testing.expect(std.mem.indexOf(u8, w_gt_m, "42.5") != null);
+    try testing.expect(std.mem.indexOf(u8, w_gt_m, "40") != null);
+
+    // P1-1: streamingPlanFor includes aliased_credit when open_sole_arena == true even while registry.mutex is held.
+    {
+        const GiB: u64 = 1 << 30;
+        const ledger_mod = @import("billing/ledger.zig");
+        const reg = try model_registry_mod.ModelRegistry.init(a, testing.io, null, 2, 0, null);
+        defer reg.deinit();
+        const saved_reg = server_state.global_registry;
+        server_state.global_registry = reg;
+        defer server_state.global_registry = saved_reg;
+
+        var led: ledger_mod.Ledger = .{};
+        led.setBudget(60 * GiB);
+        try led.reserveMany(&.{ .{ .weights, 20 * GiB }, .{ .slots, 10 * GiB } }, null);
+        led.open_sole_arena = true;
+
+        var cfg = model_mod.ModelConfig{ .model_type = "deepseek_v41" };
+        cfg.num_hidden_layers = 4;
+        cfg.first_k_dense_replace = 0;
+        cfg.num_experts = 64;
+        cfg.expert_streaming = true;
+        cfg.expert_resident = false;
+        cfg.expert_cache_slots = 8;
+        cfg.expert_cache_bytes = 18 * GiB;
+        cfg.expert_borrow_bytes = 8 * GiB;
+        cfg.cooler.engine = .on;
+        cfg.static_ledger = &led;
+
+        // Lock registry.mutex just as collectRows does on live `sushi serve`.
+        reg.mutex.lockUncancelable(testing.io);
+        defer reg.mutex.unlock(testing.io);
+
+        try testing.expect(bills_ledger.tailAliasesWideArena(&cfg));
+        const sp_sole = streamingPlanFor(&cfg, 30 * GiB).?;
+        // weights (20 GiB) + slots (10 GiB) + aliased_credit (18 - 10 = 8 GiB) = 38 GiB
+        try testing.expectEqual(38 * GiB, sp_sole.weights_cache_bytes);
+        try testing.expectEqual(22 * GiB, sp_sole.serving_bytes);
+
+        led.open_sole_arena = false;
+        const sp_shared = streamingPlanFor(&cfg, 30 * GiB).?;
+        // No aliased_credit when open_sole_arena == false: weights (20 GiB) + slots (10 GiB) = 30 GiB
+        try testing.expectEqual(30 * GiB, sp_shared.weights_cache_bytes);
+        try testing.expectEqual(30 * GiB, sp_shared.serving_bytes);
+    }
+
+    // Cross-source save refusal via CLI launch_locks (before disk write).
+    try testing.expectEqual(@as(u32, 405), parseWeightBudgetLockTenths("40.5"));
+    try testing.expectEqual(@as(u32, 405), parseWeightBudgetLockTenths("--weight-budget-gb 40.5"));
+    try testing.expectEqual(@as(u32, 410), parseWeightBudgetLockTenths("--ssd-budget-gb 41"));
+    const saved_locks = model_settings.launch_locks;
+    defer model_settings.launch_locks = saved_locks;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pbuf: [std.fs.max_path_bytes]u8 = undefined;
+    const settings_path = try savedFile(&tmp, &pbuf, "{}");
+    const NoWriteHost = struct {
+        writes: usize = 0,
+        fn write(self: *@This(), _: std.mem.Allocator, _: []const model_settings.SectionEdits) !void {
+            self.writes += 1;
+        }
+        fn cacheBudget(_: *@This(), _: ?std.json.Value) []const u8 {
+            return "";
+        }
+        fn modelCacheBudget(_: *@This(), _: ?std.json.Value) void {}
+        fn modelsDir(_: *@This(), _: std.mem.Allocator) []const u8 {
+            return "";
+        }
+        fn hfCache(_: *@This(), _: std.mem.Allocator) []const u8 {
+            return "";
+        }
+        fn forgetAll(_: *@This()) void {}
+        fn forgetModel(_: *@This()) void {}
+        fn rearmDisk(_: *@This()) void {}
+        fn applyModelEdits(_: *@This(), _: []const Edit) void {}
+    };
+    var host = NoWriteHost{};
+    model_settings.launch_locks = .{};
+    model_settings.launch_locks.modelMut("memory_budget_gb").pin("40", .{});
+    const out1 = try save(&host, arena, testing.io, settings_path, .{
+        .model_id = "s",
+        .model_edits = &.{.{ .key = "weight_budget_gb", .value = .{ .float = 42.5 } }},
+    }, "/m/s", fit);
+    try testing.expect(out1 == .refused);
+    try testing.expectEqual(@as(usize, 0), host.writes);
+    try testing.expect(std.mem.indexOf(u8, out1.refused, "42.5") != null);
+
+    model_settings.launch_locks = .{};
+    model_settings.launch_locks.modelMut("weight_budget_gb").pin("--ssd-budget-gb 45", .{});
+    const out2 = try save(&host, arena, testing.io, settings_path, .{
+        .model_id = "s",
+        .model_edits = &.{.{ .key = "memory_budget_gb", .value = .{ .integer = 40 } }},
+    }, "/m/s", fit);
+    try testing.expect(out2 == .refused);
+    try testing.expectEqual(@as(usize, 0), host.writes);
+    try testing.expect(std.mem.indexOf(u8, out2.refused, "45") != null);
 }
 
 test "settings api: unloaded stubFit uses static hardware concurrency cap instead of zero-slot exclusive_decode" {

@@ -1802,7 +1802,7 @@ pub const k = struct {
         \\  float fv = sv[0]; int fi = si[0];
         \\  for (int g = 1; g < 8; ++g) if (sv[g] > fv || (sv[g] == fv && si[g] < fi)) { fv = sv[g]; fi = si[g]; }
         \\  out[0] = as_type<uint>(fv);
-        \\  out[1] = uint(fi) + v_off[0];
+        \\  out[1] = fi == 0x7fffffff ? 0xffffffffu : uint(fi) + v_off[0];
         \\}
     ;
     pub const MARKOV_GLOBAL_PICK_SOURCE =
@@ -3004,6 +3004,64 @@ pub const k = struct {
         \\    const float v_proj = float(kv[vo + c]) - ds * dir[c];
         \\    out[xo + c] = OT(float(x[xo + c]) + g * v_proj);
         \\  }
+        \\}
+    ;
+    pub const ABL_PROJ_SOURCE =
+        \\#pragma clang fp contract(off)
+        \\const uint t = thread_position_in_threadgroup.x, lane = thread_index_in_simdgroup, sg = simdgroup_index_in_threadgroup;
+        \\const int TG = threads_per_threadgroup.x, row = threadgroup_position_in_grid.y;
+        \\const int D = dir_shape[0];
+        \\const size_t base = size_t(row) * size_t(D);
+        \\const int blocks = D / (TG * 4);
+        \\const int extra = D - blocks * TG * 4;
+        \\const int n_iters = blocks + (extra > 0 ? 1 : 0);
+        \\const bool cached = n_iters <= 8 && (D & 3) == 0;
+        \\float x_buf[8][4];
+        \\float d_buf[8][4];
+        \\float acc = 0.0f;
+        \\if (cached) {
+        \\  for (int b = 0; b < n_iters; ++b) {
+        \\    const int c0 = b * TG * 4 + int(t) * 4;
+        \\    const bool ok = b < blocks || (int(t) * 4 < extra);
+        \\    if (ok) {
+        \\      const metal::vec<OT, 4> xv = dsv41_ld4(x + base + c0);
+        \\      const float4 dv = dsv41_ld4(dir + c0);
+        \\      #pragma clang loop unroll(full)
+        \\      for (int i = 0; i < 4; ++i) {
+        \\        x_buf[b][i] = float(xv[i]);
+        \\        d_buf[b][i] = dv[i];
+        \\        acc += x_buf[b][i] * d_buf[b][i];
+        \\      }
+        \\    }
+        \\  }
+        \\} else {
+        \\  for (int c = int(t); c < D; c += TG) acc += float(x[base + c]) * dir[c];
+        \\}
+        \\acc = metal::simd_sum(acc);
+        \\threadgroup float part[32];
+        \\threadgroup float coeff_s;
+        \\if (TG > 32) {
+        \\  if (lane == 0) part[sg] = acc;
+        \\  threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+        \\  const bool own = int(t) < TG / 32;
+        \\  acc = metal::simd_sum(own ? part[t] : 0.0f);
+        \\}
+        \\if (t == 0) coeff_s = acc * cst[0];
+        \\threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+        \\const float coeff = coeff_s;
+        \\if (cached) {
+        \\  for (int b = 0; b < n_iters; ++b) {
+        \\    const int c0 = b * TG * 4 + int(t) * 4;
+        \\    const bool ok = b < blocks || (int(t) * 4 < extra);
+        \\    if (ok) {
+        \\      metal::vec<OT, 4> ov;
+        \\      #pragma clang loop unroll(full)
+        \\      for (int i = 0; i < 4; ++i) ov[i] = OT(x_buf[b][i] - coeff * d_buf[b][i]);
+        \\      *(device metal::vec<OT, 4>*)(out + base + c0) = ov;
+        \\    }
+        \\  }
+        \\} else {
+        \\  for (int c = int(t); c < D; c += TG) out[base + c] = OT(float(x[base + c]) - coeff * dir[c]);
         \\}
     ;
 };

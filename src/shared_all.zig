@@ -112,6 +112,7 @@ pub const cells = .{
     arch_handle.state_cell,
     arch_cooler_pipelines.state_cell,
     billing_ledger.unseen_total_cell,
+    billing_ledger.held_budget_total_cell,
     billing_policy.pricing_ablation_tls,
     billing_machine.state_cell,
     billing_ledger_plan.state_cell,

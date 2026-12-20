@@ -4894,6 +4894,48 @@ test "engram Hash.fastRem and peeled Hash.rows: bit-exact equality with u64 modu
 }
 
 test "engram Hash.fastRem exhaustive near-pow2 primes and worst-case maxInt(u64) remainders" {
+    const PrimeCheck = struct {
+        fn mulMod(a: u64, b: u64, m: u64) u64 {
+            return @intCast((@as(u128, a) * @as(u128, b)) % @as(u128, m));
+        }
+        fn powMod(base: u64, exp: u64, m: u64) u64 {
+            var res: u64 = 1;
+            var b = base % m;
+            var e = exp;
+            while (e > 0) : (e >>= 1) {
+                if ((e & 1) != 0) res = mulMod(res, b, m);
+                b = mulMod(b, b, m);
+            }
+            return res;
+        }
+        /// Deterministic Miller-Rabin for all u64 (Jaeschke / Sorenson-Webster bases).
+        fn isPrimeU64(n: u64) bool {
+            if (n < 2) return false;
+            const bases = [_]u64{ 2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37 };
+            for (bases) |p| {
+                if (n == p) return true;
+                if (n % p == 0) return false;
+            }
+            var d = n - 1;
+            var s: u6 = 0;
+            while ((d & 1) == 0) : (d >>= 1) s += 1;
+            for (bases) |a| {
+                var x = powMod(a, d, n);
+                if (x == 1 or x == n - 1) continue;
+                var composite = true;
+                var r: u6 = 1;
+                while (r < s) : (r += 1) {
+                    x = mulMod(x, x, n);
+                    if (x == n - 1) {
+                        composite = false;
+                        break;
+                    }
+                }
+                if (composite) return false;
+            }
+            return true;
+        }
+    };
     // Test primes near every power of two from 2^2 up to 2^64-1!
     var primes_buf: [140]u64 = undefined;
     var n_primes: usize = 0;
@@ -4906,11 +4948,11 @@ test "engram Hash.fastRem exhaustive near-pow2 primes and worst-case maxInt(u64)
         const k: u6 = @intCast(k_usize);
         const p2: u64 = @as(u64, 1) << k;
         var up: u64 = p2 + 1;
-        while (!isPrime(up)) up += 2;
+        while (!PrimeCheck.isPrimeU64(up)) up += 2;
         primes_buf[n_primes] = up;
         n_primes += 1;
         var dn: u64 = p2 - 1;
-        while (!isPrime(dn)) dn -= 2;
+        while (!PrimeCheck.isPrimeU64(dn)) dn -= 2;
         primes_buf[n_primes] = dn;
         n_primes += 1;
     }

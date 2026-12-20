@@ -37,9 +37,19 @@ engram_store.cached_par_threads
 ~(_def$|_kernel$|_cfgs$)
 sampler_draw.kernel
 sampler_draw.reject_kernel
+sampler_draw.sd1_kernels
 sampler_draw.configs
 sampler_draw.reject_configs
 dsv41.dsv41_qat.hc_split_eps
+
+# Read-once immutable metallib catalog readiness caches (identical across units)
+dsv41.dsv41_kernels.hc_pre_all_nax_cache
+dsv41.dsv41_kernels.hc_pre_nax_cache
+dsv41.dsv41_kernels.rope_tail_v4_cache
+dsv41.dsv41_moe.engram_abl_ready_cache
+dsv41.dsv41_moe.engram_pack_ready_cache
+dsv41.dsv41_moe.gate_nax_ready_cache
+dsv41.dsv41_projection.abl_proj_ready_cache
 
 # One-time log / warning latches and per-unit diagnostic counters
 ~(_logged$|logged_|\.logged$|_warned$|\.warned$|_once$|once_|\.Once$)

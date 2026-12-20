@@ -1839,6 +1839,17 @@ test "estimateStepWeightBytes never multiplies dense weights under MTP or batchi
     streamed.bytes_on_disk = 20_000_000_000;
     try testing.expectEqual(moe_r1, estimateStepWeightBytes(streamed, 1));
     try testing.expectEqual(moe_r4, estimateStepWeightBytes(streamed, 4));
+
+    // Mixed-rate EXL3/STQ streamed MoE (e.g. 6 bpw trunk + 2.25 bpw STQ routed experts, calibrated to bytes_on_disk).
+    var stq_moe = streamed;
+    stq_moe.quant_bits = 0;
+    stq_moe.trunk_bits_x16 = 6 * 16;
+    stq_moe.expert_bits_x16 = 36; // 2.25 bpw
+    stq_moe.bytes_on_disk = 11_000_000_000;
+    const stq_r1 = estimateStepWeightBytes(stq_moe, 1);
+    const stq_r4 = estimateStepWeightBytes(stq_moe, 4);
+    try testing.expect(stq_r1 > 1_000_000_000 and stq_r1 < 3_500_000_000);
+    try testing.expect(stq_r4 > stq_r1 and stq_r4 < 4 * stq_r1);
 }
 
 test "effectiveBwMbps and recordDecodeStep export cleanly to Prometheus and JSON" {

@@ -279,7 +279,7 @@ fn strLessThan(_: void, a: []const u8, b: []const u8) bool {
     return std.mem.order(u8, a, b) == .lt;
 }
 
-/// Live runtime SHA-256 over `tests/fixtures/**`, `src/encoder/calib/**`, and `src/**/fixtures/**`.
+/// Live runtime SHA-256 over `tests/fixtures/**`, `src/bento/calib/**`, and `src/**/fixtures/**`.
 /// Mirrors `tests/lib/test_keys.py`'s `is_runtime_fixture`. Fails closed (returns `null`) on any
 /// symlink (including root or intermediate parent dirs, valid or dangling), unexpected entry kind,
 /// or I/O error inside those trees.
@@ -293,8 +293,8 @@ pub fn hashFixtures(io: Io, gpa: Allocator, root: Io.Dir) ?[digest_len]u8 {
     if (ensureDirNotSymlinkOrAbsent(io, root, "tests/fixtures") catch return null) {
         collectFixtureFiles(io, gpa, root, "tests/fixtures", &rel_paths) catch return null;
     }
-    if (ensureDirNotSymlinkOrAbsent(io, root, "src/encoder/calib") catch return null) {
-        collectFixtureFiles(io, gpa, root, "src/encoder/calib", &rel_paths) catch return null;
+    if (ensureDirNotSymlinkOrAbsent(io, root, "src/bento/calib") catch return null) {
+        collectFixtureFiles(io, gpa, root, "src/bento/calib", &rel_paths) catch return null;
     }
     if (ensureDirNotSymlinkOrAbsent(io, root, "src") catch return null) {
         collectSrcFixtureDirs(io, gpa, root, "src", &rel_paths) catch return null;
@@ -1028,10 +1028,10 @@ test "hashFixtures tracks live edits and fails closed on symlinks" {
 
     try tmp.dir.createDirPath(io, "tests/fixtures");
     try tmp.dir.createDirPath(io, "src/arch/fixtures");
-    try tmp.dir.createDirPath(io, "src/encoder/calib");
+    try tmp.dir.createDirPath(io, "src/bento/calib");
     try tmp.dir.writeFile(io, .{ .sub_path = "tests/fixtures/a.bin", .data = "v1" });
     try tmp.dir.writeFile(io, .{ .sub_path = "src/arch/fixtures/b.json", .data = "{}" });
-    try tmp.dir.writeFile(io, .{ .sub_path = "src/encoder/calib/c.txt", .data = "calib" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/bento/calib/c.txt", .data = "calib" });
 
     const d1 = hashFixtures(io, gpa, tmp.dir) orelse return error.MissingDigest;
     const d1_repeat = hashFixtures(io, gpa, tmp.dir) orelse return error.MissingDigest;

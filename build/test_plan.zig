@@ -691,7 +691,7 @@ pub fn bentoMatchesUserFilter(b: *std.Build, user: []const []const u8) bool {
 }
 
 pub fn encoderMatchesUserFilter(b: *std.Build, user: []const []const u8) bool {
-    return dirMatchesUserFilter(b, "src/encoder", user);
+    return dirMatchesUserFilter(b, "src/bento", user);
 }
 
 /// Plans all run steps for one MLX domain from its manifest file list (zero full-repo scanning).

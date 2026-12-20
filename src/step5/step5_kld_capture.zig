@@ -70,6 +70,17 @@ pub fn accepts(config: *const model.ModelConfig, opts: kld.Options) !bool {
     return true;
 }
 
+fn loadOptions(opts: kld.Options, floor: u64) kld.Options {
+    var load = opts;
+    load.ignore_model_settings_budget = true;
+    load.memory_budget_tenths = 0;
+    load.memory_budget_bytes = 0;
+    load.weight_budget_tenths = 0;
+    load.weight_budget_bytes = 0;
+    load.ssd_budget_bytes = floor;
+    return load;
+}
+
 /// Layer-major calibration capture (`sushi kld capture --layer-major --tokens 1`): keeps the expert cache at the
 /// two-slot-per-MoE-layer floor + full union workspace and spends the remaining budget on window batches.
 pub fn tryRun(a: std.mem.Allocator, io: std.Io, opts: kld.Options, out: *kld.Out) !bool {
@@ -83,14 +94,10 @@ pub fn tryRun(a: std.mem.Allocator, io: std.Io, opts: kld.Options, out: *kld.Out
     const floor = try captureFloor(io, a, &cfg, opts.model_dir);
     const chunk = kld.promptChunk(&cfg);
     const rows: u64 = try longestWindow(a, io, opts, null);
-    const asked = streaming_budget.resolveBudget(opts.memory_budget_tenths, opts.ssd_budget_bytes, cfg.overrides.memory_budget_tenths, cfg.overrides.ssd_budget_gb, cfg.supportsExpertStreaming());
+    const asked = try streaming_budget.resolveBudgetDual(opts.memory_budget_tenths, opts.weight_budget_tenths, opts.ssd_budget_bytes, cfg.overrides.memory_budget_tenths, cfg.overrides.weight_budget_tenths, cfg.overrides.ssd_budget_gb, cfg.supportsExpertStreaming());
     var settle: bills_machine.SettleBudget = .{};
     const budget = (try model_load_streaming.withRamDefault(io, a, &cfg, opts.model_dir, asked, streaming_budget.ramDefaultTierFor(&cfg), false, 0, &settle)).bytes;
-    var load = opts;
-    load.memory_budget_tenths = 0;
-    load.memory_budget_bytes = 0;
-    load.ssd_budget_bytes = floor;
-    const loaded = try kld.loadModel(io, a, load);
+    const loaded = try kld.loadModel(io, a, loadOptions(opts, floor));
     defer loaded.deinit();
     const m = step5_state.ofConst(&loaded.xfm).model orelse return error.Step5ModelMissing;
     const window = try layer_major.windowBytes(m, a, rows, chunk);

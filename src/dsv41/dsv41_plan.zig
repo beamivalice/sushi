@@ -19,6 +19,8 @@ const dsv41_weights = @import("dsv41_weights.zig");
 const dsv41_moe = @import("dsv41_moe.zig");
 const dsv41_forward = @import("dsv41_forward.zig");
 const dsv41_kernels = @import("dsv41_kernels.zig");
+const dsv41_projection = @import("dsv41_projection.zig");
+const ablation = @import("../ablation.zig");
 const mla = @import("dsv41_mla.zig");
 const store_mod = @import("dsv41_store.zig");
 const dsv41_sched = @import("dsv41_sched.zig");
@@ -63,6 +65,7 @@ pub const Probe = struct {
     groups: []const u32 = &.{},
     ns: []const usize = &.{},
     accepteds: []const usize = &.{},
+    ablated: bool = false,
 };
 
 /// Both edges `{ lo, hi }` of the non-Ultra `.bm32_bn64` routed MoE INT8 schedule
@@ -292,51 +295,357 @@ fn freeJoinedViewsAndFree(joined: mlx.mlx_array, reqs: []dsv41_model.Request, se
 pub var last_prep_deaths_for_test: u32 = 0;
 
 pub fn recordPasses(m: *Model, gpa: std.mem.Allocator, probe: Probe, reach: usize, fill: core.Fill, ids_kind: Ids) !Passes {
-    const Ctx = struct { m: *Model, probe: Probe, reach: usize, fill: core.Fill, ids_kind: Ids };
-    const runOne = struct {
-        fn f(c: Ctx, alloc: std.mem.Allocator, driver: *plan.Driver) !plan_trace.Trace {
-            return recordOnePass(c.m, alloc, c.probe, c.reach, c.fill, c.ids_kind, driver, null);
-        }
-    }.f;
-    return plan.probe.recordPasses(gpa, Ctx{ .m = m, .probe = probe, .reach = reach, .fill = fill, .ids_kind = ids_kind }, runOne);
+    return recordPassesCached(m, gpa, probe, reach, fill, ids_kind, null);
 }
 
-/// Fixed dry owners belong to prep, outside the measured recorder. Reuse them
-/// within one TP mode for batch drafts (read-only rings) and joined finishes
-/// (writes only stage rings, never reads their contents). Keep joined forwards
-/// and single-request drafts isolated: they can bind or mutate request state.
-const DryRequests = struct {
-    slots: []dsv41_model.Request = &.{},
-    phase: ?Phase = null,
-    made: usize = 0,
-
-    fn deinit(self: *DryRequests, gpa: std.mem.Allocator) void {
-        for (self.slots[0..self.made]) |*r| {
-            r.model = null;
-            r.deinit();
+pub fn recordPassesCached(m: *Model, gpa: std.mem.Allocator, probe: Probe, reach: usize, fill: core.Fill, ids_kind: Ids, cache: ?*DryStateCache) !Passes {
+    const Ctx = struct { m: *Model, probe: Probe, reach: usize, fill: core.Fill, ids_kind: Ids, cache: ?*DryStateCache };
+    const runOne = struct {
+        fn f(c: Ctx, alloc: std.mem.Allocator, driver: *plan.Driver) !plan_trace.Trace {
+            return recordOnePassWith(c.m, alloc, c.probe, c.reach, c.fill, c.ids_kind, driver, .{ .cache = c.cache });
         }
-        if (self.slots.len != 0) gpa.free(self.slots);
-    }
-};
+    }.f;
+    return plan.probe.recordPasses(gpa, Ctx{ .m = m, .probe = probe, .reach = reach, .fill = fill, .ids_kind = ids_kind, .cache = cache }, runOne);
+}
 
 const RecordOpts = struct {
     prepare_spec: bool = true,
     bos_override: ?dsv41_weights.BosKind = null,
+    cache: ?*DryStateCache = null,
 };
 
-fn recordOnePass(m: *Model, gpa: std.mem.Allocator, probe: Probe, reach: usize, fill: core.Fill, ids_kind: Ids, driver: *plan.Driver, shared: ?*DryRequests) !plan_trace.Trace {
-    return recordOnePassWith(m, gpa, probe, reach, fill, ids_kind, driver, shared, .{});
+/// Reusable dry state holder for one TP mode inside `narrowNeed` / `wideNeed`:
+/// allocates `logits_fixed`, `ids_fixed`, `own` dry state (all 40 layers + `Points` + `spec_undo`),
+/// `reqs[0..max_joined_slots]`, `ids_buf`, and `probe_suppress` ONCE, reseeding via `reseedDryState`
+/// between passes while preserving exact `plan.Recorder` + `PlanEscape` trace recording.
+pub const DryStateCache = struct {
+    m: *Model,
+    gpa: std.mem.Allocator,
+    reach: usize,
+    own: mlx.mlx_stream,
+    lent: dsv41_model.Lent,
+    spec_was: bool,
+    serves_was: bool,
+    held_logits: [2]?mlx.mlx_array,
+    held_turn: u1,
+    held_pick: [2]?mlx.mlx_array,
+    held_pick_turn: u1,
+    held_ids: ?mlx.mlx_array,
+    held_pf: ?*store_mod.PassFixed,
+    reqs: []dsv41_model.Request = &.{},
+    req_made: usize = 0,
+    own_seeded: bool = false,
+    ids_buf: []u32 = &.{},
+    probe_suppress: ?mlx.mlx_array = null,
+    settled_sampled: bool = false,
+    prep_stage: plan.DryStage,
+
+    pub fn init(m: *Model, gpa: std.mem.Allocator, reach: usize) !DryStateCache {
+        try ensureSpecFixed(m);
+        const own = dsv41_model.ownBegin(m);
+        const lent = dsv41_model.lendOwn(m);
+        var self: DryStateCache = .{
+            .m = m,
+            .gpa = gpa,
+            .reach = reach,
+            .own = own,
+            .lent = lent,
+            .spec_was = m.route_spec,
+            .serves_was = m.serves_rows,
+            .held_logits = m.logits_fixed,
+            .held_turn = m.logits_turn,
+            .held_pick = m.pick_fixed,
+            .held_pick_turn = m.pick_turn,
+            .held_ids = m.ids_fixed,
+            .held_pf = m.pass_fixed,
+            .prep_stage = plan.DryStage.init(gpa),
+        };
+        m.logits_fixed = .{ null, null };
+        m.pick_fixed = .{ null, null };
+        m.ids_fixed = null;
+        m.pass_fixed = null;
+        dsv41_model.resetState(m);
+        core.holdDryStorePool();
+        errdefer self.deinit();
+        self.reqs = try gpa.alloc(dsv41_model.Request, store_mod.max_joined_slots);
+        var prep_driver: plan.Driver = .{ .gpa = gpa };
+        defer prep_driver.deinit();
+        try self.prep_stage.recordOne(&prep_driver, .zeros, m, struct {
+            fn f(mdl: *Model) !void {
+                try mdl.makeLogitsBlocks();
+                try mdl.makeIdsBlock();
+            }
+        }.f);
+        return self;
+    }
+
+    pub fn deinit(self: *DryStateCache) void {
+        const m = self.m;
+        for (self.reqs[0..self.req_made]) |*r| {
+            r.model = null;
+            r.deinit();
+        }
+        self.req_made = 0;
+        if (self.reqs.len > 0) {
+            self.gpa.free(self.reqs);
+            self.reqs = &.{};
+        }
+        dsv41_model.resetState(m);
+        if (self.probe_suppress) |a| {
+            _ = mlx.mlx_array_free(a);
+            self.probe_suppress = null;
+        }
+        if (self.ids_buf.len > 0) {
+            self.gpa.free(self.ids_buf);
+            self.ids_buf = &.{};
+        }
+        m.freeLogitsBlocks();
+        if (m.ids_fixed) |a| _ = mlx.mlx_array_free(a);
+        m.freePassFixed();
+        m.logits_fixed = self.held_logits;
+        m.logits_turn = self.held_turn;
+        m.pick_fixed = self.held_pick;
+        m.pick_turn = self.held_pick_turn;
+        m.ids_fixed = self.held_ids;
+        m.pass_fixed = self.held_pf;
+        m.serves_rows = self.serves_was;
+        m.route_spec = self.spec_was;
+        self.lent.end();
+        dsv41_model.ownEnd(m, self.own);
+        self.prep_stage.deinit();
+        core.releaseDryStorePool();
+    }
+};
+
+const UncachedGuard = struct {
+    m: *Model,
+    own: mlx.mlx_stream,
+    lent: dsv41_model.Lent,
+    held_logits: [2]?mlx.mlx_array,
+    held_turn: u1,
+    held_pick: [2]?mlx.mlx_array,
+    held_pick_turn: u1,
+    held_ids: ?mlx.mlx_array,
+    held_pf: ?*store_mod.PassFixed,
+
+    fn begin(m: *Model) UncachedGuard {
+        const own = dsv41_model.ownBegin(m);
+        const lent = dsv41_model.lendOwn(m);
+        const g: UncachedGuard = .{
+            .m = m,
+            .own = own,
+            .lent = lent,
+            .held_logits = m.logits_fixed,
+            .held_turn = m.logits_turn,
+            .held_pick = m.pick_fixed,
+            .held_pick_turn = m.pick_turn,
+            .held_ids = m.ids_fixed,
+            .held_pf = m.pass_fixed,
+        };
+        m.logits_fixed = .{ null, null };
+        m.pick_fixed = .{ null, null };
+        m.ids_fixed = null;
+        m.pass_fixed = null;
+        dsv41_model.resetState(m);
+        return g;
+    }
+
+    fn end(self: *UncachedGuard) void {
+        const m = self.m;
+        dsv41_model.resetState(m);
+        m.freeLogitsBlocks();
+        if (m.ids_fixed) |a| _ = mlx.mlx_array_free(a);
+        m.freePassFixed();
+        m.logits_fixed = self.held_logits;
+        m.logits_turn = self.held_turn;
+        m.pick_fixed = self.held_pick;
+        m.pick_turn = self.held_pick_turn;
+        m.ids_fixed = self.held_ids;
+        m.pass_fixed = self.held_pf;
+        self.lent.end();
+        dsv41_model.ownEnd(m, self.own);
+    }
+};
+
+const PrepState = struct {
+    m: *Model,
+    req_gpa: std.mem.Allocator,
+    reach: usize,
+    probe: Probe,
+    ids_kind: Ids,
+    reqs: []dsv41_model.Request,
+    req_made: *usize,
+    own_seeded: *bool,
+    probe_suppress: *?mlx.mlx_array,
+    make_fixed_blocks: bool,
+    seg_ids: *[store_mod.max_joined_slots][cfg_mod.ring_slack]u32,
+    segs: *[store_mod.max_joined_slots]dsv41_forward.Seg,
+    rptrs: *[store_mod.max_joined_slots]*dsv41_model.Request,
+    t1s: *[store_mod.max_joined_slots]u32,
+    accepteds_buf: *[store_mod.max_joined_slots]usize,
+};
+
+fn prepProbePass(ps: *PrepState) !void {
+    const mdl = ps.m;
+    const pr = ps.probe;
+    if (ps.make_fixed_blocks) {
+        try mdl.makeLogitsBlocks();
+        try mdl.makeIdsBlock();
+        // Under the unified D97 arena (`beginNarrow .. endNarrow`), every per-pass scratch buffer is freed before
+        // `endNarrow()`, so `PassFixed` copies (~111 `sushi_ops_copy_into` dispatches/forward) are redundant.
+    }
+    switch (pr.phase) {
+        .forward, .wide => {
+            if (!ps.own_seeded.*) {
+                try dryState(mdl, pr.n, ps.reach);
+                ps.own_seeded.* = true;
+            } else {
+                try reseedDryState(mdl, try dsv41_model.ensureState(mdl), pr.n);
+            }
+        },
+        .draft => {
+            if (!ps.own_seeded.*) {
+                try dryState(mdl, pr.n, ps.reach);
+                ps.own_seeded.* = true;
+            } else {
+                try reseedDryState(mdl, try dsv41_model.ensureState(mdl), pr.n);
+            }
+            if (pr.draft_sampled and ps.probe_suppress.* == null) {
+                const owned_mask = mlx.engine.widePhase();
+                defer owned_mask.end();
+                ps.probe_suppress.* = (try mlx_pages.ringBuffer(&.{@intCast(mdl.cfg.vocab)}, .bool_, dsv41_model.stateStream(mdl))).array;
+            }
+        },
+        .finish_verify => {
+            if (!ps.own_seeded.*) {
+                try dryState(mdl, pr.n, ps.reach);
+                ps.own_seeded.* = true;
+            } else {
+                try reseedDryState(mdl, try dsv41_model.ensureState(mdl), pr.n);
+            }
+            const st = try dsv41_model.ensureState(mdl);
+            if (pr.rows > 1) try dsv41_forward.beginVerifyState(mdl, st, pr.rows);
+            try seedDryVerify(mdl, st, pr.rows);
+        },
+        .joined, .draft_batch, .finish_verify_joined => {
+            for (0..pr.groups.len) |i| {
+                const ni = if (i < pr.ns.len) pr.ns[i] else pr.n;
+                if (i >= ps.req_made.*) {
+                    var req = try dsv41_model.Request.init(ps.req_gpa, 0);
+                    errdefer {
+                        req.model = null;
+                        req.deinit();
+                    }
+                    {
+                        const gl = dsv41_model.lend(mdl, &req);
+                        defer gl.end();
+                        try dryState(mdl, ni, ps.reach);
+                        try mdl.makeRequestLogits(&req);
+                    }
+                    ps.reqs[i] = req;
+                    ps.req_made.* = i + 1;
+                } else if (ps.reqs[i].state) |*st| {
+                    try reseedDryState(mdl, st, ni);
+                } else {
+                    const gl = dsv41_model.lend(mdl, &ps.reqs[i]);
+                    defer gl.end();
+                    try dryState(mdl, ni, ps.reach);
+                    try mdl.makeRequestLogits(&ps.reqs[i]);
+                }
+                ps.rptrs[i] = &ps.reqs[i];
+                const w: usize = pr.groups[i];
+                joinedIds(&mdl.cfg, ps.seg_ids[i][0..w], ps.ids_kind, i);
+                ps.segs[i] = .{ .request = &ps.reqs[i], .ids = ps.seg_ids[i][0..w] };
+                ps.t1s[i] = ps.seg_ids[i][0];
+                if ((pr.phase == .joined and w > 1) or pr.phase == .finish_verify_joined) {
+                    if (w > 1) try dsv41_forward.beginVerifyReq(mdl, &ps.reqs[i], w);
+                    ps.accepteds_buf[i] = if (i < pr.accepteds.len) pr.accepteds[i] else 0;
+                }
+                if (pr.phase == .finish_verify_joined) {
+                    try seedDryVerify(mdl, &ps.reqs[i].state.?, w);
+                }
+            }
+        },
+    }
 }
 
-fn recordOnePassWith(m: *Model, gpa: std.mem.Allocator, probe: Probe, reach: usize, fill: core.Fill, ids_kind: Ids, driver: *plan.Driver, shared: ?*DryRequests, opts: RecordOpts) !plan_trace.Trace {
-    if (opts.prepare_spec) try ensureSpecFixed(m);
-    if (probe.phase == .draft and probe.draft_sampled) {
-        try sampler_draw.settle(m.cfg.vocab, .float32, dsv41_model.stateStream(m));
+/// Manages temporary `hash=0` ablation direction buffers and request/state bindings during dry probes,
+/// clearing `st.ablation` and `reqs[i].ablation` BEFORE freeing the direction slices so `DryStateCache`
+/// and `DrySession` never retain dangling pointers across reused states.
+const DryProbeAblation = struct {
+    gpa: std.mem.Allocator,
+    dir_a: ?[]f32 = null,
+    dir_b: ?[]f32 = null,
+    single_st: ?*store_mod.State = null,
+    reqs: []dsv41_model.Request = &.{},
+
+    fn begin(m: *Model, gpa: std.mem.Allocator, probe: Probe, reqs: []dsv41_model.Request) !DryProbeAblation {
+        var self: DryProbeAblation = .{ .gpa = gpa };
+        if (!probe.ablated or m.cfg.dim == 0) return self;
+        errdefer self.end();
+
+        const da = try gpa.alloc(f32, m.cfg.dim);
+        @memset(da, 0);
+        da[0] = 1.0;
+        self.dir_a = da;
+        const db = try gpa.alloc(f32, m.cfg.dim);
+        @memset(db, 0);
+        db[0] = -1.0;
+        self.dir_b = db;
+
+        const abl_a: ablation.Active = .{ .direction = da, .strength = 0.75, .profile_idx = 0, .hash = 0 };
+        const abl_b: ablation.Active = .{ .direction = db, .strength = 0.5, .profile_idx = 1, .hash = 0 };
+        const has_single_st = probe.phase == .forward or probe.phase == .wide or probe.phase == .draft or probe.phase == .finish_verify;
+        if (has_single_st) {
+            const st = try dsv41_model.ensureState(m);
+            st.ablation = abl_a;
+            self.single_st = st;
+        } else {
+            self.reqs = reqs[0..probe.groups.len];
+            for (self.reqs, 0..) |*r, i| {
+                const ai = if (i % 2 == 0) abl_a else abl_b;
+                r.ablation = ai;
+                if (r.state) |*st| st.ablation = ai;
+            }
+        }
+        return self;
     }
-    const own = dsv41_model.ownBegin(m);
-    defer dsv41_model.ownEnd(m, own);
-    const lent = dsv41_model.lendOwn(m);
-    defer lent.end();
+
+    fn end(self: *DryProbeAblation) void {
+        if (self.single_st) |st| {
+            st.ablation = null;
+            self.single_st = null;
+        }
+        for (self.reqs) |*r| {
+            r.ablation = null;
+            if (r.state) |*st| st.ablation = null;
+        }
+        self.reqs = &.{};
+        if (self.dir_a) |d| {
+            self.gpa.free(d);
+            self.dir_a = null;
+        }
+        if (self.dir_b) |d| {
+            self.gpa.free(d);
+            self.dir_b = null;
+        }
+    }
+};
+
+fn recordOnePassWith(m: *Model, gpa: std.mem.Allocator, probe: Probe, reach: usize, fill: core.Fill, ids_kind: Ids, driver: *plan.Driver, opts: RecordOpts) !plan_trace.Trace {
+    if (opts.cache) |cache| {
+        std.debug.assert(cache.m == m and cache.reach == reach);
+    } else if (opts.prepare_spec) {
+        try ensureSpecFixed(m);
+    }
+
+    if (probe.phase == .draft and probe.draft_sampled and (if (opts.cache) |c| !c.settled_sampled else true)) {
+        try sampler_draw.settle(m.cfg.vocab, .float32, dsv41_model.stateStream(m));
+        if (opts.cache) |c| c.settled_sampled = true;
+    }
+
+    var uncached: ?UncachedGuard = if (opts.cache == null) UncachedGuard.begin(m) else null;
+    defer if (uncached) |*u| u.end();
 
     const spec_was = m.route_spec;
     defer m.route_spec = spec_was;
@@ -348,43 +657,20 @@ fn recordOnePassWith(m: *Model, gpa: std.mem.Allocator, probe: Probe, reach: usi
         m.serves_rows = true;
     }
 
-    const held_logits = m.logits_fixed;
-    const held_turn = m.logits_turn;
-    const held_pick = m.pick_fixed;
-    const held_pick_turn = m.pick_turn;
-    const held_ids = m.ids_fixed;
-    const held_pf = m.pass_fixed;
-    m.logits_fixed = .{ null, null };
-    m.pick_fixed = .{ null, null };
-    m.ids_fixed = null;
-    m.pass_fixed = null;
-    defer {
-        m.freeLogitsBlocks();
-        if (m.ids_fixed) |a| _ = mlx.mlx_array_free(a);
-        m.freePassFixed();
-        m.logits_fixed = held_logits;
-        m.logits_turn = held_turn;
-        m.pick_fixed = held_pick;
-        m.pick_turn = held_pick_turn;
-        m.ids_fixed = held_ids;
-        m.pass_fixed = held_pf;
-    }
-
-    var local: DryRequests = .{};
-    defer local.deinit(gpa);
-    const requests = shared orelse &local;
-    if (requests.slots.len == 0 and probe.groups.len > 0)
-        requests.slots = try gpa.alloc(dsv41_model.Request, if (shared != null) store_mod.max_joined_slots else probe.groups.len);
-    const reqs = requests.slots[0..probe.groups.len];
-
-    var seg_ids: [store_mod.max_joined_slots][cfg_mod.ring_slack]u32 = undefined;
-    var segs: [store_mod.max_joined_slots]dsv41_forward.Seg = undefined;
-    var rptrs: [store_mod.max_joined_slots]*dsv41_model.Request = undefined;
-    var t1s: [store_mod.max_joined_slots]u32 = undefined;
-    var accepteds_buf: [store_mod.max_joined_slots]usize = undefined;
-
-    const ids_buf = try gpa.alloc(u32, @max(probe.rows, 1));
-    defer gpa.free(ids_buf);
+    const need_ids = @max(probe.rows, 1);
+    var local_ids: []u32 = &.{};
+    defer if (local_ids.len > 0) gpa.free(local_ids);
+    const ids_buf: []u32 = if (opts.cache) |cache| blk: {
+        if (cache.ids_buf.len < need_ids) {
+            const next_buf = try cache.gpa.alloc(u32, need_ids);
+            if (cache.ids_buf.len > 0) cache.gpa.free(cache.ids_buf);
+            cache.ids_buf = next_buf;
+        }
+        break :blk cache.ids_buf;
+    } else blk: {
+        local_ids = try gpa.alloc(u32, need_ids);
+        break :blk local_ids;
+    };
     spreadIds(&m.cfg, ids_buf[0..probe.rows], ids_kind, probe.has_img);
     if (opts.bos_override) |bk| {
         if (m.cfg.non_bos_mask.has_any) {
@@ -400,73 +686,77 @@ fn recordOnePassWith(m: *Model, gpa: std.mem.Allocator, probe: Probe, reach: usi
         @memset(ids_buf[0..probe.rows], m.cfg.bos_token_id.?);
     }
 
-    var probe_suppress: ?mlx.mlx_array = null;
-    defer if (probe_suppress) |a| {
+    var local_reqs: []dsv41_model.Request = &.{};
+    var local_req_made: usize = 0;
+    defer {
+        for (local_reqs[0..local_req_made]) |*r| {
+            r.model = null;
+            r.deinit();
+        }
+        if (local_reqs.len > 0) gpa.free(local_reqs);
+    }
+    if (opts.cache == null and probe.groups.len > 0) {
+        local_reqs = try gpa.alloc(dsv41_model.Request, probe.groups.len);
+    }
+    var local_own_seeded: bool = false;
+    var local_probe_suppress: ?mlx.mlx_array = null;
+    defer if (local_probe_suppress) |a| {
         _ = mlx.mlx_array_free(a);
     };
 
-    dsv41_model.resetState(m);
-    defer dsv41_model.resetState(m);
+    const reqs: []dsv41_model.Request = if (opts.cache) |c| c.reqs else local_reqs;
+    const req_made: *usize = if (opts.cache) |c| &c.req_made else &local_req_made;
+    const own_seeded: *bool = if (opts.cache) |c| &c.own_seeded else &local_own_seeded;
+    const probe_suppress: *?mlx.mlx_array = if (opts.cache) |c| &c.probe_suppress else &local_probe_suppress;
+
+    var seg_ids: [store_mod.max_joined_slots][cfg_mod.ring_slack]u32 = undefined;
+    var segs: [store_mod.max_joined_slots]dsv41_forward.Seg = undefined;
+    var rptrs: [store_mod.max_joined_slots]*dsv41_model.Request = undefined;
+    var t1s: [store_mod.max_joined_slots]u32 = undefined;
+    var accepteds_buf: [store_mod.max_joined_slots]usize = undefined;
 
     {
-        var prep_rec = plan.Recorder.begin(gpa);
-        defer prep_rec.deinit();
         var prep_driver: plan.Driver = .{ .gpa = gpa };
         defer prep_driver.deinit();
-        try core.beginRecording(.{ .dry = .{ .driver = &prep_driver } }, &prep_rec);
-        defer core.endRecording() catch {};
-
-        try m.makeLogitsBlocks();
-        try m.makeIdsBlock();
-        // Under the unified D97 arena (`beginNarrow .. endNarrow`), every per-pass scratch buffer is freed before
-        // `endNarrow()`, so `PassFixed` copies (~111 `sushi_ops_copy_into` dispatches/forward) are redundant.
-
-        switch (probe.phase) {
-            .forward, .wide => try dryState(m, probe.n, reach),
-            .draft => {
-                try dryState(m, probe.n, reach);
-                if (probe.draft_sampled) {
-                    const owned_mask = mlx.engine.widePhase();
-                    defer owned_mask.end();
-                    probe_suppress = (try mlx_pages.ringBuffer(&.{@intCast(m.cfg.vocab)}, .bool_, dsv41_model.stateStream(m))).array;
-                }
-            },
-            .finish_verify => {
-                try dryState(m, probe.n, reach);
-                const st = try dsv41_model.ensureState(m);
-                if (probe.rows > 1) try dsv41_forward.beginVerifyState(m, st, probe.rows);
-                try seedDryVerify(m, st, probe.rows);
-            },
-            .joined, .draft_batch, .finish_verify_joined => {
-                for (0..probe.groups.len) |i| {
-                    const ni = if (i < probe.ns.len) probe.ns[i] else probe.n;
-                    if (i < requests.made) {
-                        try reseedDryState(m, &reqs[i].state.?, ni);
-                    } else {
-                        reqs[i] = try dsv41_model.Request.init(gpa, 0);
-                        requests.made = i + 1;
-                        const gl = dsv41_model.lend(m, &reqs[i]);
-                        defer gl.end();
-                        try dryState(m, ni, reach);
-                        try m.makeRequestLogits(&reqs[i]);
-                    }
-                    rptrs[i] = &reqs[i];
-                    const w: usize = probe.groups[i];
-                    joinedIds(&m.cfg, seg_ids[i][0..w], ids_kind, i);
-                    segs[i] = .{ .request = &reqs[i], .ids = seg_ids[i][0..w] };
-                    t1s[i] = seg_ids[i][0];
-                    if ((probe.phase == .joined and w > 1) or probe.phase == .finish_verify_joined) {
-                        if (w > 1) try dsv41_forward.beginVerifyReq(m, &reqs[i], w);
-                        accepteds_buf[i] = if (i < probe.accepteds.len) probe.accepteds[i] else 0;
-                    }
-                    if (probe.phase == .finish_verify_joined) {
-                        try seedDryVerify(m, &reqs[i].state.?, w);
-                    }
-                }
-            },
+        var ps: PrepState = .{
+            .m = m,
+            .req_gpa = if (opts.cache) |c| c.gpa else gpa,
+            .reach = reach,
+            .probe = probe,
+            .ids_kind = ids_kind,
+            .reqs = reqs,
+            .req_made = req_made,
+            .own_seeded = own_seeded,
+            .probe_suppress = probe_suppress,
+            .make_fixed_blocks = opts.cache == null,
+            .seg_ids = &seg_ids,
+            .segs = &segs,
+            .rptrs = &rptrs,
+            .t1s = &t1s,
+            .accepteds_buf = &accepteds_buf,
+        };
+        if (opts.cache) |cache| {
+            try cache.prep_stage.recordOne(&prep_driver, .zeros, &ps, prepProbePass);
+            if (comptime @import("builtin").is_test) last_prep_deaths_for_test = cache.prep_stage.rec.deaths;
+        } else {
+            var prep_rec = plan.Recorder.begin(gpa);
+            defer prep_rec.deinit();
+            try core.beginRecording(.{ .dry = .{ .driver = &prep_driver } }, &prep_rec);
+            defer core.endRecording() catch {};
+            try prepProbePass(&ps);
+            if (comptime @import("builtin").is_test) last_prep_deaths_for_test = prep_rec.deaths;
         }
-        if (comptime @import("builtin").is_test) last_prep_deaths_for_test = prep_rec.deaths;
     }
+
+    defer if (opts.cache != null) switch (probe.phase) {
+        .forward, .wide, .draft, .finish_verify => if (own_seeded.*) {
+            if (dsv41_model.ensureState(m) catch null) |st| st.dropVerify();
+        },
+        .joined, .draft_batch, .finish_verify_joined => for (0..probe.groups.len) |i| dsv41_forward.dropVerifyReq(&reqs[i]),
+    };
+
+    var dry_abl = try DryProbeAblation.begin(m, gpa, probe, reqs);
+    defer dry_abl.end();
 
     var rec = plan.Recorder.begin(gpa);
     defer rec.deinit();
@@ -513,7 +803,7 @@ fn recordOnePassWith(m: *Model, gpa: std.mem.Allocator, probe: Probe, reach: usi
                             .top_p = 0.95,
                             .top_k = 40,
                             .min_p = 0.05,
-                            .suppress_mask = probe_suppress,
+                            .suppress_mask = probe_suppress.*,
                         },
                         .draw_root = 1,
                         .draw_base = 0,
@@ -565,15 +855,15 @@ fn recordOnePassWith(m: *Model, gpa: std.mem.Allocator, probe: Probe, reach: usi
 /// Records `probe` under `.zeros` and `.ramp` fills and verifies identical trace shape, ask sizes, dispatch levels,
 /// and wait points across both fills (`D2`).
 pub fn recordChecked(m: *Model, gpa: std.mem.Allocator, probe: Probe, reach: usize) !Passes {
-    return recordCheckedWith(m, gpa, probe, reach, null);
+    return recordCheckedCached(m, gpa, probe, reach, null);
 }
 
-fn recordCheckedWith(m: *Model, gpa: std.mem.Allocator, probe: Probe, reach: usize, shared: ?*DryRequests) !Passes {
+fn recordCheckedCached(m: *Model, gpa: std.mem.Allocator, probe: Probe, reach: usize, cache: ?*DryStateCache) !Passes {
     const Seed = struct { fill: core.Fill, ids: Ids };
-    const Ctx = struct { m: *Model, probe: Probe, reach: usize, shared: ?*DryRequests };
+    const Ctx = struct { m: *Model, probe: Probe, reach: usize, cache: ?*DryStateCache };
     const runOne = struct {
         fn f(c: Ctx, alloc: std.mem.Allocator, seed: Seed, driver: *plan.Driver) !plan_trace.Trace {
-            return recordOnePass(c.m, alloc, c.probe, c.reach, seed.fill, seed.ids, driver, c.shared);
+            return recordOnePassWith(c.m, alloc, c.probe, c.reach, seed.fill, seed.ids, driver, .{ .cache = c.cache });
         }
     }.f;
     var mm: plan.probe.Mismatch = undefined;
@@ -582,7 +872,7 @@ fn recordCheckedWith(m: *Model, gpa: std.mem.Allocator, probe: Probe, reach: usi
         Seed{ .fill = .zeros, .ids = .zeros },
         Seed{ .fill = .ramp, .ids = .spread },
         &mm,
-        Ctx{ .m = m, .probe = probe, .reach = reach, .shared = shared },
+        Ctx{ .m = m, .probe = probe, .reach = reach, .cache = cache },
         runOne,
     ) catch |e| switch (e) {
         error.ProbeDataSteers => {
@@ -617,21 +907,25 @@ fn pendPos(max_p0: usize, max_ratio: usize) usize {
 
 pub var sharded_probes_for_test = std.EnumArray(Phase, usize).initFill(0);
 
+threadlocal var narrow_cache_tls: ?*DryStateCache = null;
+
 fn measureProbe(m: *Model, p: *Plans, probe: Probe) !void {
-    try measureWith(m, p, probe, null);
+    try measureCached(m, p, probe, narrow_cache_tls);
 }
 
-fn measureWith(m: *Model, p: *Plans, probe: Probe, shared: ?*DryRequests) !void {
+fn measureCached(m: *Model, p: *Plans, probe: Probe, cache: ?*DryStateCache) !void {
     // Unsharded adaptive drafts execute locally at full width; sharded STQ drafts probe across TP modes too.
     if (m.adaptive_tp and tp.shared().planned_size > 1 and !@import("dsv41_mode.zig").dsparkSharded(m) and (probe.phase == .draft or probe.phase == .draft_batch)) return;
     if (@import("builtin").is_test and m.adaptive_tp and tp.shared().planned_size > 1) sharded_probes_for_test.getPtr(probe.phase).* += 1;
-    var passes = try recordCheckedWith(m, p.gpa, probe, p.reach, shared);
+    var passes = try recordCheckedCached(m, p.gpa, probe, p.reach, cache);
     defer passes.deinit();
     try plan.probe.foldNeed(p.gpa, &p.narrow, &passes, p.alignment, p.guard);
 }
 
 /// Sizes DeepSeek-V4.1's D97 narrow arena envelopes from worst-case dry probes (no exact-trace book or cartesian sweeps).
 pub fn record(m: *Model, gpa: std.mem.Allocator, reach: usize, chunk_max: usize, joined: usize) !*Plans {
+    core.holdDryStorePool();
+    defer core.releaseDryStorePool();
     try ensureSpecFixed(m);
     const p = try gpa.create(Plans);
     errdefer gpa.destroy(p);
@@ -678,6 +972,11 @@ fn narrowNeed(m: *Model, p: *Plans) !plan.region.Need {
     const t0 = @import("../load_clock.zig").now();
     const gpa = p.gpa;
     const reach = p.reach;
+    var cache = try DryStateCache.init(m, gpa, reach);
+    defer cache.deinit();
+    const prev_cache = narrow_cache_tls;
+    narrow_cache_tls = &cache;
+    defer narrow_cache_tls = prev_cache;
     p.narrow = .{};
     const max_r = maxRatio(&m.cfg);
     const has_vision = hasVisionRows(m);
@@ -909,10 +1208,188 @@ fn narrowNeed(m: *Model, p: *Plans) !plan.region.Need {
         defer m.serves_rows = was_serves;
         m.serves_rows = true;
         var ticks: GroupTicks = .{ .m = m, .gpa = gpa, .reach = reach, .joined = p.joined };
-        var requests: DryRequests = .{};
-        defer requests.deinit(gpa);
-        try ticks.widest(Measure{ .p = p, .requests = &requests });
+        try ticks.widest(Measure{ .p = p });
         probes += ticks.ran;
+    }
+
+    // 5. Ablated narrow worst-case probes so ablated decode/draft/verify/joined stay on the D97 arena.
+    if (m.loop == null) {
+        if (max_narrow > 0) {
+            var abl_narrow_buf: [5]usize = undefined;
+            for (plan_host.cliffs.narrowCliffWidths(max_narrow, &abl_narrow_buf)) |rows| {
+                const max_p0 = reach -| rows;
+                const pend_p0 = pendPos(max_p0, max_r);
+                const lazy = rows == 1 and m.lazy_head;
+                try measureProbe(m, p, .{ .phase = .forward, .rows = rows, .n = max_p0, .want = .last, .lazy_head = lazy, .route_spec = false, .ablated = true });
+                probes += 1;
+                if (pend_p0 != max_p0) {
+                    try measureProbe(m, p, .{ .phase = .forward, .rows = rows, .n = pend_p0, .want = .last, .lazy_head = lazy, .route_spec = false, .ablated = true });
+                    probes += 1;
+                }
+                if (lazy) {
+                    try measureProbe(m, p, .{ .phase = .forward, .rows = 1, .n = max_p0, .want = .last, .lazy_head = false, .route_spec = false, .ablated = true });
+                    probes += 1;
+                }
+            }
+            if (has_vision) {
+                try measureProbe(m, p, .{ .phase = .forward, .rows = 1, .n = reach -| 1, .want = .last, .has_img = true, .route_spec = false, .ablated = true });
+                probes += 1;
+                if (max_narrow > 1) {
+                    try measureProbe(m, p, .{ .phase = .forward, .rows = max_narrow, .n = reach -| max_narrow, .want = .last, .has_img = true, .route_spec = false, .ablated = true });
+                    probes += 1;
+                }
+            }
+        }
+        if (m.dspark != null) {
+            const block_max: usize = @min(@as(usize, m.cfg.dspark.block), cfg_mod.ring_slack);
+            const v_max = @min(verifyMax(m), reach);
+            if (v_max >= 2) {
+                const max_v = reach -| v_max;
+                const pend_v = pendPos(max_v, max_r);
+                try measureProbe(m, p, .{ .phase = .forward, .rows = v_max, .n = max_v, .want = .all, .verify = true, .lazy_head = m.lazy_head, .route_spec = false, .ablated = true });
+                probes += 1;
+                if (pend_v != max_v) {
+                    try measureProbe(m, p, .{ .phase = .forward, .rows = v_max, .n = pend_v, .want = .all, .verify = true, .lazy_head = m.lazy_head, .route_spec = false, .ablated = true });
+                    probes += 1;
+                }
+                if (v_max > plan_host.cliffs.project_rows_max) {
+                    const seg_v = plan_host.cliffs.project_rows_max;
+                    try measureProbe(m, p, .{ .phase = .forward, .rows = seg_v, .n = reach -| seg_v, .want = .all, .verify = true, .lazy_head = m.lazy_head, .route_spec = false, .ablated = true });
+                    probes += 1;
+                }
+            }
+            if (block_max >= 1 and reach >= block_max) {
+                const n_deep = reach -| block_max;
+                const n_short = @min(@as(usize, 1), reach -| 1);
+                const short_deep = n_deep < m.cfg.window;
+                try measureProbe(m, p, .{ .phase = .draft, .rows = block_max, .n = n_short, .draft_heads = .full, .draft_short = true, .route_spec = false, .ablated = true });
+                probes += 1;
+                if (n_deep != n_short or !short_deep) {
+                    try measureProbe(m, p, .{ .phase = .draft, .rows = block_max, .n = n_deep, .draft_heads = .full, .draft_short = short_deep, .route_spec = false, .ablated = true });
+                    probes += 1;
+                }
+                if (dsv41_serving.stochasticDraftEnabled()) {
+                    try measureProbe(m, p, .{ .phase = .draft, .rows = block_max, .n = n_deep, .draft_heads = .full, .draft_sampled = true, .draft_short = short_deep, .route_spec = false, .ablated = true });
+                    probes += 1;
+                }
+            }
+        }
+        if (p.joined > 1) {
+            const was_serves = m.serves_rows;
+            defer m.serves_rows = was_serves;
+            m.serves_rows = true;
+            const slot_cap = @min(store_mod.max_joined_slots, store_mod.joinedSlotsCap());
+            const slots = @min(p.joined, slot_cap);
+            const nax_eligible = m.dspark_exact and exl3.kernels.gemmNaxOn();
+            if (slots >= 2) {
+                var agroups: [store_mod.max_joined_slots]u32 = @splat(1);
+                var ans: [store_mod.max_joined_slots]usize = @splat(reach -| 1);
+                try measureProbe(m, p, .{
+                    .phase = .joined,
+                    .rows = slots,
+                    .groups = agroups[0..slots],
+                    .ns = ans[0..slots],
+                    .lazy_head = false,
+                    .route_spec = false,
+                    .ablated = true,
+                });
+                probes += 1;
+                if (slots > plan_host.cliffs.project_rows_max) {
+                    const seg_slots = plan_host.cliffs.project_rows_max;
+                    try measureProbe(m, p, .{
+                        .phase = .joined,
+                        .rows = seg_slots,
+                        .groups = agroups[0..seg_slots],
+                        .ns = ans[0..seg_slots],
+                        .lazy_head = false,
+                        .route_spec = false,
+                        .ablated = true,
+                    });
+                    probes += 1;
+                }
+                if (nax_eligible and slots > @as(usize, @intCast(exl3.project_rows.PROJECT_ROWS_MAX))) {
+                    try measureProbe(m, p, .{
+                        .phase = .joined,
+                        .rows = slots,
+                        .groups = agroups[0..slots],
+                        .ns = ans[0..slots],
+                        .lazy_head = false,
+                        .route_spec = false,
+                        .lm_head_nax = true,
+                        .ablated = true,
+                    });
+                    probes += 1;
+                }
+            }
+            if (m.dspark != null and slot_cap >= 2) {
+                const v_w: usize = @min(@as(usize, probeVerifyRows(m, p.joined)), p.joined - 1);
+                if (v_w >= 2 and p.joined >= 3) {
+                    const target_slots = @min(slot_cap, p.joined - v_w + 1);
+                    var vgroups: [store_mod.max_joined_slots]u32 = undefined;
+                    var rem = p.joined;
+                    var vslots: usize = 0;
+                    while (rem > 0 and vslots < target_slots) : (vslots += 1) {
+                        const left_slots = target_slots - vslots;
+                        const w = @min(rem -| (left_slots - 1), v_w);
+                        const cw = @max(@as(usize, 1), w);
+                        vgroups[vslots] = @intCast(cw);
+                        rem -|= cw;
+                    }
+                    const vrows = p.joined - rem;
+                    var vns: [store_mod.max_joined_slots]usize = @splat(reach -| v_w);
+                    try measureProbe(m, p, .{
+                        .phase = .joined,
+                        .rows = vrows,
+                        .groups = vgroups[0..vslots],
+                        .ns = vns[0..vslots],
+                        .lazy_head = false,
+                        .route_spec = false,
+                        .ablated = true,
+                    });
+                    probes += 1;
+                    if (nax_eligible and vrows > @as(usize, @intCast(exl3.project_rows.PROJECT_ROWS_MAX))) {
+                        try measureProbe(m, p, .{
+                            .phase = .joined,
+                            .rows = vrows,
+                            .groups = vgroups[0..vslots],
+                            .ns = vns[0..vslots],
+                            .lazy_head = false,
+                            .route_spec = false,
+                            .lm_head_nax = true,
+                            .ablated = true,
+                        });
+                        probes += 1;
+                    }
+                }
+                const block_max: usize = @min(@as(usize, m.cfg.dspark.block), cfg_mod.ring_slack);
+                if (block_max >= 1) {
+                    var dgroups: [store_mod.max_joined_slots]u32 = undefined;
+                    var dns: [store_mod.max_joined_slots]usize = @splat(reach -| block_max);
+                    const dk_max = @min(p.joined, slot_cap);
+                    const dk_wide: usize = if (block_max >= 2 and p.joined >= 3)
+                        @max(@as(usize, 2), @min(slot_cap, (p.joined + block_max - 1) / block_max))
+                    else
+                        0;
+                    for ([_]usize{ dk_wide, dk_max }, 0..) |dk, di| {
+                        if (dk < 2) continue;
+                        if (di == 1 and dk == dk_wide) continue;
+                        GroupTicks.frontDraftSplit(block_max, p.joined, dgroups[0..dk]);
+                        var dsum: usize = 0;
+                        for (dgroups[0..dk]) |w| dsum += w;
+                        try measureProbe(m, p, .{
+                            .phase = .draft_batch,
+                            .rows = dsum,
+                            .groups = dgroups[0..dk],
+                            .ns = dns[0..dk],
+                            .draft_heads = .conf,
+                            .route_spec = false,
+                            .ablated = true,
+                        });
+                        probes += 1;
+                    }
+                }
+            }
+        }
     }
 
     const narrow_layout = plan.region.withNarrowHeadroom(p.narrow, p.alignment);
@@ -958,6 +1435,8 @@ pub fn regionAt(m: *Model, p: *Plans, rows: usize) !plan.region.Need {
         return .{};
     }
 
+    core.holdDryStorePool();
+    defer core.releaseDryStorePool();
     const most = try measureModes(m, .{ p, rows }, wideNeed);
     try p.wide_cache.put(p.gpa, rows, most);
     p.envelope_dirty = true;
@@ -968,6 +1447,11 @@ pub fn regionAt(m: *Model, p: *Plans, rows: usize) !plan.region.Need {
 
 fn wideNeed(m: *Model, p: *Plans, rows: usize) !plan.region.Need {
     const gpa = p.gpa;
+    var cache = try DryStateCache.init(m, gpa, p.reach);
+    defer cache.deinit();
+    const prev_cache = narrow_cache_tls;
+    narrow_cache_tls = &cache;
+    defer narrow_cache_tls = prev_cache;
     var most: plan.region.Need = .{};
     const max_r = maxRatio(&m.cfg);
     const p0_hi = p.reach -| rows;
@@ -975,7 +1459,7 @@ fn wideNeed(m: *Model, p: *Plans, rows: usize) !plan.region.Need {
 
     // Deepest chunk under both fills & token seeds.
     inline for (.{ .{ .zeros, .zeros }, .{ .ramp, .spread } }) |seed| {
-        var passes = try recordPasses(m, gpa, .{ .phase = .wide, .rows = rows, .n = p0_hi, .want = .last, .route_spec = false }, p.reach, seed[0], seed[1]);
+        var passes = try recordPassesCached(m, gpa, .{ .phase = .wide, .rows = rows, .n = p0_hi, .want = .last, .route_spec = false }, p.reach, seed[0], seed[1], &cache);
         defer passes.deinit();
         try foldWide(p, &most, &passes);
     }
@@ -984,14 +1468,14 @@ fn wideNeed(m: *Model, p: *Plans, rows: usize) !plan.region.Need {
     for (extra_pos, 0..) |p0, pi| {
         if (p0 == p0_hi) continue;
         if (pi > 0 and p0 == extra_pos[0]) continue;
-        var passes = try recordPasses(m, gpa, .{ .phase = .wide, .rows = rows, .n = p0, .want = .last, .route_spec = false }, p.reach, .zeros, .zeros);
+        var passes = try recordPassesCached(m, gpa, .{ .phase = .wide, .rows = rows, .n = p0, .want = .last, .route_spec = false }, p.reach, .zeros, .zeros, &cache);
         defer passes.deinit();
         try foldWide(p, &most, &passes);
     }
     // The band's span temporaries grow with the start until the indexer streams, so the last dense start bounds them.
     var dense_buf: [8]usize = undefined;
     for (lastDenseStarts(m, rows, p0_hi, &dense_buf)) |p0| {
-        var passes = try recordPasses(m, gpa, .{ .phase = .wide, .rows = rows, .n = p0, .want = .last, .route_spec = false }, p.reach, .zeros, .zeros);
+        var passes = try recordPassesCached(m, gpa, .{ .phase = .wide, .rows = rows, .n = p0, .want = .last, .route_spec = false }, p.reach, .zeros, .zeros, &cache);
         defer passes.deinit();
         try foldWide(p, &most, &passes);
     }
@@ -1015,13 +1499,13 @@ fn wideNeed(m: *Model, p: *Plans, rows: usize) !plan.region.Need {
         }
         if (dup) continue;
         const p0 = p.reach -| extra_rows;
-        var passes = try recordPasses(m, gpa, .{ .phase = .wide, .rows = extra_rows, .n = p0, .want = .last, .route_spec = false }, p.reach, .zeros, .zeros);
+        var passes = try recordPassesCached(m, gpa, .{ .phase = .wide, .rows = extra_rows, .n = p0, .want = .last, .route_spec = false }, p.reach, .zeros, .zeros, &cache);
         defer passes.deinit();
         try foldWide(p, &most, &passes);
     }
     // Vision-spliced wide chunk.
     if (hasVisionRows(m) and p.reach >= rows) {
-        var passes = try recordPasses(m, gpa, .{ .phase = .wide, .rows = rows, .n = p0_hi, .want = .last, .has_img = true, .route_spec = false }, p.reach, .zeros, .zeros);
+        var passes = try recordPassesCached(m, gpa, .{ .phase = .wide, .rows = rows, .n = p0_hi, .want = .last, .has_img = true, .route_spec = false }, p.reach, .zeros, .zeros, &cache);
         defer passes.deinit();
         try foldWide(p, &most, &passes);
     }
@@ -1031,7 +1515,7 @@ fn wideNeed(m: *Model, p: *Plans, rows: usize) !plan.region.Need {
         for (p0s, 0..) |p0, pi| {
             if (pi > 0 and p0 == 0) continue;
             inline for (.{ .{ .zeros, .zeros }, .{ .ramp, .spread } }) |seed| {
-                var passes = try recordPasses(m, gpa, .{ .phase = .wide, .rows = rows, .n = p0, .want = .last, .ced_skip = true, .route_spec = false }, p.reach, seed[0], seed[1]);
+                var passes = try recordPassesCached(m, gpa, .{ .phase = .wide, .rows = rows, .n = p0, .want = .last, .ced_skip = true, .route_spec = false }, p.reach, seed[0], seed[1], &cache);
                 defer passes.deinit();
                 try foldWide(p, &most, &passes);
             }
@@ -1074,7 +1558,10 @@ const AffineAsk = struct {
 
 fn recordSweepAt(m: *Model, p: *const Plans, rows: usize, start: usize, ced_skip: bool, stats: *SweepStats) !Passes {
     stats.dry_probes += 1;
-    return recordPasses(m, p.gpa, .{ .phase = .wide, .rows = rows, .n = start, .want = .last, .ced_skip = ced_skip, .route_spec = false }, p.reach, .zeros, .zeros);
+    const prev_skip = dsv41_model.dry_skip_greedy_choose_tls.get().*;
+    if (m.cfg.vocab > 1024) dsv41_model.dry_skip_greedy_choose_tls.get().* = true;
+    defer dsv41_model.dry_skip_greedy_choose_tls.get().* = prev_skip;
+    return recordPassesCached(m, p.gpa, .{ .phase = .wide, .rows = rows, .n = start, .want = .last, .ced_skip = ced_skip, .route_spec = false }, p.reach, .zeros, .zeros, narrow_cache_tls);
 }
 
 fn foldSweepTrace(
@@ -1272,6 +1759,23 @@ fn addThresholdCuts(
     }
 }
 
+/// Largest compressed-KV row count `nc` at which `tryHoistFp4Comp` / `attnFusedPacked` still hoist FP4 dequant
+/// for a `query_rows`-row wide attention pass; `0` when hoisting is ineligible on `m`.
+pub fn effectiveHoistMaxNc(m: *const Model, query_rows: usize) usize {
+    const cap = dsv41_kernels.hoistFp4MaxNc();
+    const c = &m.cfg;
+    if (cap == 0 or query_rows <= dsv41_weights.NARROW_ROWS) return 0;
+    if (m.kv_offload != null or !m.qat_on or !m.pack_kv or !m.fused or m.act != .bfloat16) return 0;
+    if (c.index_topk == 0 or !dsv41_kernels.dequantCompFp4GroupFits(c.head_dim, 16)) return 0;
+    const nax = m.attn_nax and dsv41_kernels.attnNaxFits(c.heads, c.head_dim);
+    const hoist_ok = if (nax)
+        dsv41_kernels.attnQtileOn()
+    else
+        dsv41_kernels.attnFusedFits(c.heads, c.head_dim) and (c.head_dim == 256 or c.head_dim == 512);
+    if (!hoist_ok) return 0;
+    return @min(cap, (query_rows *| @as(usize, c.index_topk)) / 4);
+}
+
 /// The chunk start auto row-sharded index picks begin at, when a TP plan within `reach` reaches it.
 fn spIndexAutoStart(m: *const Model, reach: usize) ?usize {
     if (!(tp.effSize() > 1 or m.adaptive_tp) or !mla.spIndexAutoMode()) return null;
@@ -1319,6 +1823,14 @@ fn sweepRange(
     const lo_tok = lo_k *| rows;
     const hi_tok = hi_k *| rows +| rows;
     for (specs) |sp| {
+        const hoist_nc = effectiveHoistMaxNc(m, sp.L_eff);
+        if (hoist_nc > 0) try addThresholdCuts(gpa, &cuts, rows, lo_k, hi_k, sp, hoist_nc);
+        if (sp.L_eff > dsv41_weights.SPAN) {
+            const span_hoist_nc = effectiveHoistMaxNc(m, dsv41_weights.SPAN);
+            if (span_hoist_nc > 0 and span_hoist_nc != hoist_nc) {
+                try addThresholdCuts(gpa, &cuts, rows, lo_k, hi_k, sp, span_hoist_nc);
+            }
+        }
         try addThresholdCuts(gpa, &cuts, rows, lo_k, hi_k, sp, 1);
         if (m.cfg.index_topk > 0) try addThresholdCuts(gpa, &cuts, rows, lo_k, hi_k, sp, m.cfg.index_topk);
         if (sp.cand and bs > 0 and kb > 0) {
@@ -1473,6 +1985,15 @@ fn sweepMode(m: *Model, p: *const Plans, rows: usize, ced_skip: bool, stats: *Sw
     // Steady-state streaming threshold and 2-tile periodic window (`2 * T * all_r_lcm` advances every ratio's full
     // tile count by an even integer while preserving `nb % T` and `p0 % r`).
     var steady_floor: usize = m.cfg.window;
+    const eff_hoist = effectiveHoistMaxNc(m, rows);
+    if (eff_hoist > 0) {
+        for (0..end_layer) |li| {
+            const r: usize = m.cfg.ratios[li];
+            if (r > 0 and m.cfg.isKvSource(li)) {
+                steady_floor = @max(steady_floor, eff_hoist *| r +| @max(rows, r));
+            }
+        }
+    }
     if (n_specs > 0) {
         steady_floor = @max(steady_floor, @as(usize, m.cfg.index_topk) *| idx_r_max);
         if (r_cs > 0 and bs > 0 and kb > 0) steady_floor = @max(steady_floor, 2 *| kb *| bs *| r_cs);
@@ -1551,6 +2072,8 @@ fn sweepMode(m: *Model, p: *const Plans, rows: usize, ced_skip: bool, stats: *Sw
 /// Sweeps every aligned multiple of `rows` below reach (plain and CED split) using exact structural boundaries,
 /// verified affine trace interpolation, and live-verified steady-state periodicity so cold-load stays O(1) in reach.
 pub fn sweepRegionWithStats(m: *Model, p: *const Plans, rows: usize) !SweepStats {
+    core.holdDryStorePool();
+    defer core.releaseDryStorePool();
     var total: SweepStats = .{};
     const ced = m.ced_split != null and rows > m.cfg.window;
     try sweepMode(m, p, rows, false, &total);
@@ -1645,17 +2168,49 @@ fn requestAblated(req: *const dsv41_model.Request) bool {
     return if (req.ablation) |a| a.strength != 0 else false;
 }
 
-/// The arena envelopes are probed with plain forwards.
+fn activeSingleAblation(m: *const Model) ?ablation.Active {
+    if (m.bound) |req| {
+        if (req.ablation) |a| return a;
+        if (req.state) |st| return st.ablation;
+        return null;
+    }
+    if (m.dec_state) |*st| return st.ablation;
+    return null;
+}
+
+fn warmSingleAblation(m: *const Model) !void {
+    if (mlx.engine.planActive()) return;
+    const a = activeSingleAblation(m) orelse return;
+    if (a.strength == 0) return;
+    try dsv41_projection.warmDirection(dsv41_model.stateStream(m), a);
+}
+
+fn warmRequestsAblation(m: *const Model, reqs: []const *dsv41_model.Request) !void {
+    if (mlx.engine.planActive()) return;
+    const s = dsv41_model.stateStream(m);
+    for (reqs) |req| {
+        const a = req.ablation orelse (if (req.state) |st| st.ablation else null) orelse continue;
+        if (a.strength == 0) continue;
+        try dsv41_projection.warmDirection(s, a);
+    }
+}
+
+fn warmSegsAblation(m: *const Model, segs: []const dsv41_forward.Seg) !void {
+    if (mlx.engine.planActive()) return;
+    const s = dsv41_model.stateStream(m);
+    for (segs) |sg| {
+        const a = sg.request.ablation orelse (if (sg.request.state) |st| st.ablation else null) orelse continue;
+        if (a.strength == 0) continue;
+        try dsv41_projection.warmDirection(s, a);
+    }
+}
+
+/// The wide arena envelopes and macro prefill are probed with plain forwards.
 pub fn forwardPlans(m: *const Model) ?*Plans {
     const p = m.plans orelse return null;
     if (m.bound) |req| return if (requestAblated(req)) null else p;
     if (m.dec_state) |*st| if (st.ablation) |a| if (a.strength != 0) return null;
     return p;
-}
-
-pub fn groupForwardPlans(m: *const Model, reqs: []const *dsv41_model.Request) ?*Plans {
-    for (reqs) |req| if (requestAblated(req)) return null;
-    return m.plans;
 }
 
 const ForwardRegion = struct {
@@ -1687,8 +2242,9 @@ pub fn run(m: *Model, ids: []const u32, want: Want, vision: ?dsv41_model.VisionR
     const armed = m.arm(.step);
     defer armed.end();
     m.defer_head = dh;
-    const region = try ForwardRegion.begin(m, forwardPlans(m));
+    const region = try ForwardRegion.begin(m, m.plans);
     defer region.end();
+    if (region.plans != null) try warmSingleAblation(m);
     var narrow: ArenaHost.NarrowGuard = if (region.plans) |plain| try plain.host.beginNarrow() else .{};
     defer narrow.deinit();
     const logits = blk: {
@@ -1713,6 +2269,8 @@ pub fn wide(m: *Model, ids: []const u32, want: Want, vision: ?dsv41_model.Vision
 /// for one `(rows, p0, ced_skip, bos_kind)` execution without mutating live request state, compiling pipelines,
 /// or touching the pool/tail alias.
 fn probeWideNeedAt(m: *Model, p: *const Plans, key: UnaliasedKey, alignment: u64, guard: u64) !plan.region.Need {
+    core.holdDryStorePool();
+    defer core.releaseDryStorePool();
     const saved_dry_makes = core.setDryMakes(false);
     defer _ = core.setDryMakes(saved_dry_makes);
 
@@ -1745,7 +2303,7 @@ fn probeWideNeedAt(m: *Model, p: *const Plans, key: UnaliasedKey, alignment: u64
     const Ctx = struct { m: *Model, probe: Probe, reach: usize, bos: dsv41_weights.BosKind };
     const runOne = struct {
         fn f(c: Ctx, alloc: std.mem.Allocator, driver: *plan.Driver) !plan_trace.Trace {
-            return recordOnePassWith(c.m, alloc, c.probe, c.reach, .ramp, .spread, driver, null, .{
+            return recordOnePassWith(c.m, alloc, c.probe, c.reach, .ramp, .spread, driver, .{
                 .prepare_spec = false,
                 .bos_override = c.bos,
             });
@@ -1915,11 +2473,12 @@ pub fn wideState(m: *Model, ids: []const u32, vision: ?dsv41_model.VisionRows, a
 
 pub fn runVerify(m: *Model, ids: []const u32) !mlx.mlx_array {
     if (ids.len == 1) return run(m, ids, .last, null);
-    const region = try ForwardRegion.begin(m, forwardPlans(m));
-    defer region.end();
-    const p = region.plans orelse return dsv41_forward.verify(m, ids);
     const v_max = verifyMax(m);
     const kind = plan_host.dispatch.execKindFor(.{ .rows = ids.len, .max_narrow = v_max });
+    const region = try ForwardRegion.begin(m, if (kind == .narrow) m.plans else forwardPlans(m));
+    defer region.end();
+    const p = region.plans orelse return dsv41_forward.verify(m, ids);
+    if (kind == .narrow) try warmSingleAblation(m);
     var guard = try plan_host.dispatch.enterArena(&p.host, kind, plan.region.wide_band_limit);
     defer guard.deinit();
     const logits = blk: {
@@ -1936,13 +2495,14 @@ pub fn runVerify(m: *Model, ids: []const u32) !mlx.mlx_array {
 }
 
 pub fn runFinishVerify(m: *Model, accepted: usize) !void {
-    const region = try ForwardRegion.begin(m, forwardPlans(m));
-    defer region.end();
-    const p = region.plans orelse return dsv41_forward.finishVerify(m, accepted);
     const st = (try dsv41_model.currentState(m)) orelse return dsv41_forward.finishVerify(m, accepted);
     const v = st.verify orelse return dsv41_forward.finishVerify(m, accepted);
     const v_max = verifyMax(m);
     const kind = plan_host.dispatch.execKindFor(.{ .rows = v.rows, .max_narrow = v_max });
+    const region = try ForwardRegion.begin(m, if (kind == .narrow) m.plans else forwardPlans(m));
+    defer region.end();
+    const p = region.plans orelse return dsv41_forward.finishVerify(m, accepted);
+    if (kind == .narrow) try warmSingleAblation(m);
     var guard = try plan_host.dispatch.enterArena(&p.host, kind, plan.region.wide_band_limit);
     defer guard.deinit();
     dsv41_forward.finishVerify(m, accepted) catch |e| {
@@ -1953,9 +2513,10 @@ pub fn runFinishVerify(m: *Model, accepted: usize) !void {
 }
 
 pub fn runDraft(m: *Model, t1: u32, heads_wanted: Heads, limit: ?u32, meter: ?*@import("../round_meter.zig").RoundMeter) !dsv41_forward.Draft {
-    const region = try ForwardRegion.begin(m, forwardPlans(m));
+    const region = try ForwardRegion.begin(m, m.plans);
     defer region.end();
     const p = region.plans orelse return dsv41_forward.draftMeasured(m, t1, heads_wanted, limit, meter);
+    try warmSingleAblation(m);
     var narrow = try p.host.beginNarrow();
     defer narrow.deinit();
     var drafted = blk: {
@@ -1975,9 +2536,10 @@ pub fn runDraftSampled(
     draft_sample: dsv41_forward.DraftSample,
     meter: ?*@import("../round_meter.zig").RoundMeter,
 ) !dsv41_forward.Draft {
-    const region = try ForwardRegion.begin(m, forwardPlans(m));
+    const region = try ForwardRegion.begin(m, m.plans);
     defer region.end();
     const p = region.plans orelse return dsv41_forward.draftMeasuredSampled(m, t1, limit, draft_sample, meter);
+    try warmSingleAblation(m);
     var narrow = try p.host.beginNarrow();
     defer narrow.deinit();
     var drafted = blk: {
@@ -2025,12 +2587,13 @@ fn groupHeld(m: *const Model, p: *const Plans) bool {
 
 /// A grouped tick's batch draft (`dsv41_forward.draftBatch`) as one narrow execution.
 pub fn runDraftBatch(m: *Model, reqs: []const *dsv41_model.Request, t1s: []const u32, widths: []const u32, out: []dsv41_forward.Draft) !void {
-    const region = try ForwardRegion.begin(m, groupForwardPlans(m, reqs));
+    const region = try ForwardRegion.begin(m, m.plans);
     defer region.end();
     const p = region.plans orelse return dsv41_forward.draftBatch(m, reqs, t1s, widths, .conf, out);
     var total_b: usize = 0;
     for (widths) |w| total_b += w;
     if (p.joined <= 1 or widths.len == 0 or widths.len > store_mod.max_joined_slots or widths.len > store_mod.joinedSlotsCap() or total_b == 0 or total_b > p.joined) return error.Dsv41RowsWidth;
+    try warmRequestsAblation(m, reqs);
     var narrow = try p.host.beginNarrow();
     defer narrow.deinit();
     {
@@ -2044,7 +2607,7 @@ pub fn runDraftBatch(m: *Model, reqs: []const *dsv41_model.Request, t1s: []const
 
 /// A grouped tick's joined finish (`dsv41_forward.finishVerifyJoined`) as one narrow execution.
 pub fn runFinishVerifyJoined(m: *Model, reqs: []const *dsv41_model.Request, accepteds: []const usize) !void {
-    const region = try ForwardRegion.begin(m, groupForwardPlans(m, reqs));
+    const region = try ForwardRegion.begin(m, m.plans);
     defer region.end();
     const p = region.plans orelse return dsv41_forward.finishVerifyJoined(m, reqs, accepteds);
     if (p.joined <= 1 or reqs.len == 0 or reqs.len > store_mod.max_joined_slots or reqs.len > store_mod.joinedSlotsCap() or reqs.len > p.joined) return error.Dsv41RowsWidth;
@@ -2061,17 +2624,9 @@ pub fn runFinishVerifyJoined(m: *Model, reqs: []const *dsv41_model.Request, acce
 /// Sizes the narrow region by a probe (`record`).
 const Measure = struct {
     p: *Plans,
-    requests: *DryRequests,
 
     fn run(self: Measure, m: *Model, _: std.mem.Allocator, _: usize, probe: Probe) !void {
-        const reuse = (probe.phase == .finish_verify_joined or
-            (probe.phase == .draft_batch and probe.groups.len > 1));
-        // Never feed a draft rings written by a previous finish.
-        if (reuse and self.requests.phase != probe.phase) {
-            self.requests.deinit(self.p.gpa);
-            self.requests.* = .{ .phase = probe.phase };
-        }
-        try measureWith(m, self.p, probe, if (reuse) self.requests else null);
+        try measureProbe(m, self.p, probe);
     }
 };
 
@@ -2128,6 +2683,7 @@ pub const DrySession = struct {
         m.ids_fixed = null;
         m.pass_fixed = null;
         dsv41_model.resetState(m);
+        core.holdDryStorePool();
         errdefer self.deinit();
         self.reqs = try gpa.alloc(dsv41_model.Request, store_mod.max_joined_slots);
 
@@ -2177,6 +2733,7 @@ pub const DrySession = struct {
         dsv41_model.ownEnd(m, self.own);
         self.run_stage.deinit();
         self.prep_stage.deinit();
+        core.releaseDryStorePool();
     }
 
     pub fn run(self: *DrySession, _: *Model, _: std.mem.Allocator, _: usize, probe: Probe) !void {
@@ -2315,6 +2872,9 @@ pub const DrySession = struct {
             },
             .joined, .draft_batch, .finish_verify_joined => for (0..probe.groups.len) |i| dsv41_forward.dropVerifyReq(&self.reqs[i]),
         };
+
+        var dry_abl = try DryProbeAblation.begin(m, gpa, probe, self.reqs);
+        defer dry_abl.end();
 
         try stage.recordOne(driver, .zeros, &ps, struct {
             fn exec(st_in: *PassState) !void {
@@ -2921,6 +3481,12 @@ pub fn makeWarmPipelines(m: *Model, gpa: std.mem.Allocator, chunk: usize, beside
         }
     }
 
+    // 4. Ablated projection (`dsv41_abl_proj` / `dsv41_engram_abl`) so the first ablated request compiles 0 late pipelines.
+    if (m.loop == null and m.cfg.dim > 0 and p.reach > 0) {
+        try session.runProbe(.{ .phase = .forward, .rows = 1, .n = 0, .want = .last, .lazy_head = m.lazy_head, .route_spec = false, .ablated = true }, .spread);
+        probes += 1;
+    }
+
     log.info("[dsv41-plan] dry warm: {d} pipelines from {d} probes in {d} ms\n", .{ core.pipelineCount() - made0, probes, (core.nowNs() - t0) / std.time.ns_per_ms });
     return true;
 }
@@ -2936,11 +3502,8 @@ pub fn runJoined(m: *Model, segs: []const dsv41_forward.Seg, lazy_head: bool, ou
     const armed = m.arm(.rows);
     defer armed.end();
     armed.lazyHead(lazy_head);
-    var active = false;
-    for (segs) |sg| active = active or requestAblated(sg.request);
-    const region = try ForwardRegion.begin(m, if (active) null else p);
-    defer region.end();
-    var narrow: ArenaHost.NarrowGuard = if (region.plans) |plain| try plain.host.beginNarrow() else .{};
+    try warmSegsAblation(m, segs);
+    var narrow = try p.host.beginNarrow();
     defer narrow.deinit();
     var wrote: usize = 0;
     errdefer {
@@ -2963,7 +3526,7 @@ pub fn runJoined(m: *Model, segs: []const dsv41_forward.Seg, lazy_head: bool, ou
     try narrow.finish();
 }
 
-pub const envelope_arch = "dsv41-halves-v3";
+pub const envelope_arch = "dsv41-halves-v4";
 
 pub const VisionEncodeKey = struct {
     quantized: bool = false,

@@ -775,18 +775,36 @@ fn catalogDtype(dt: mlx.mlx_dtype) ?@import("../metallib_resolve_abi.zig").Dtype
     };
 }
 
+const catalog = @import("../metallib_resolve_abi.zig");
+var rope_tail_v4_cache: [5][5]std.atomic.Value(u8) = @splat(@splat(.init(0)));
+
+fn catalogDtypeIdx(dt: catalog.Dtype) usize {
+    return switch (dt) {
+        .bfloat16 => 0,
+        .float16 => 1,
+        .float32 => 2,
+        .int32 => 3,
+        .uint32 => 4,
+        else => unreachable,
+    };
+}
+
 fn ropeTailV4Ready(dt: mlx.mlx_dtype, odt: mlx.mlx_dtype) bool {
-    const catalog = @import("../metallib_resolve_abi.zig");
     const c_dt = catalogDtype(dt) orelse return false;
     const c_odt = catalogDtype(odt) orelse return false;
+    const slot = &rope_tail_v4_cache[catalogDtypeIdx(c_dt)][catalogDtypeIdx(c_odt)];
+    const cached = slot.load(.acquire);
+    if (cached != 0) return cached == 2;
     var r: catalog.Resolved = undefined;
-    return catalog.resolve(
+    const ok = catalog.resolve(
         "dsv41_rope_tail_v4",
         &.{ .{ .name = "x", .dtype = c_dt }, .{ .name = "freqs", .dtype = .float32 }, .{ .name = "pos", .dtype = .int32 } },
         &.{c_odt},
         &.{ .{ .name = "T", .value = .{ .dtype = c_dt } }, .{ .name = "OT", .value = .{ .dtype = c_odt } } },
         &r,
     );
+    slot.store(if (ok) 2 else 1, .release);
+    return ok;
 }
 
 /// Which activation round trip follows a rotation (`Qat` of `dsv41_qat.zig`, or none).
@@ -3119,6 +3137,19 @@ pub fn markovStep(sc: *Scope, logits: A, head: A, embed: A, prev: A, hout: A, cw
 
 /// `markovStep`, skipping the `[1, vocab]` score buffer write when `write_row` is false.
 pub fn markovStepWith(sc: *Scope, logits: A, head: A, embed: A, prev: A, hout: A, cw: A, k: usize, write_row: bool) !MarkovStep {
+    const r = try markovRowWith(sc, logits, head, embed, prev, hout, cw, k, write_row);
+    var pick: [1]A = undefined;
+    try launch(sc, &markov_pick_def, &.{ r.part_val, r.part_idx }, &.{.{ .shape = &.{1}, .dt = .int32 }}, .{ 256, 1, 1 }, .{ 256, 1, 1 }, &.{}, &.{}, &pick);
+    return .{ .row = r.row, .pick = pick[0], .conf = r.conf };
+}
+
+/// Token `k` of a draft block's Markov chain without launching `markov_pick` (for callers that sample from `row`).
+pub fn markovRow(sc: *Scope, logits: A, head: A, embed: A, prev: A, hout: A, cw: A, k: usize) !struct { row: A, conf: A } {
+    const r = try markovRowWith(sc, logits, head, embed, prev, hout, cw, k, true);
+    return .{ .row = r.row, .conf = r.conf };
+}
+
+fn markovRowWith(sc: *Scope, logits: A, head: A, embed: A, prev: A, hout: A, cw: A, k: usize, write_row: bool) !struct { row: A, part_val: A, part_idx: A, conf: A } {
     const tg: usize = 256;
     const v = dim(logits, 1);
     const groups = (v + tg - 1) / tg;
@@ -3126,9 +3157,7 @@ pub fn markovStepWith(sc: *Scope, logits: A, head: A, embed: A, prev: A, hout: A
     try launch(sc, &markov_row_def, &.{ logits, head, embed, prev, hout, cw, try sc.ints(&.{ci(k)}, &.{1}) }, &.{
         .{ .shape = &.{ 1, if (write_row) ci(v) else 1 }, .dt = .float32 }, .{ .shape = &.{ci(groups)}, .dt = .float32 }, .{ .shape = &.{ci(groups)}, .dt = .int32 }, .{ .shape = &.{1}, .dt = .float32 },
     }, .{ groups * tg, 1, 1 }, .{ tg, 1, 1 }, &.{ .{ .name = "R", .v = ci(dim(head, 1)) }, .{ .name = "TG", .v = ci(tg) }, .{ .name = "WRITE_ROW", .v = @intFromBool(write_row) } }, &.{ .{ .name = "T", .dt = mlx.mlx_array_dtype(head) }, .{ .name = "HT", .dt = mlx.mlx_array_dtype(hout) } }, &o);
-    var pick: [1]A = undefined;
-    try launch(sc, &markov_pick_def, &.{ o[1], o[2] }, &.{.{ .shape = &.{1}, .dt = .int32 }}, .{ 256, 1, 1 }, .{ 256, 1, 1 }, &.{}, &.{}, &pick);
-    return .{ .row = o[0], .pick = pick[0], .conf = o[3] };
+    return .{ .row = o[0], .part_val = o[1], .part_idx = o[2], .conf = o[3] };
 }
 
 /// Batched Markov step for `M` (2..8) active requests in `draftBatch`: streams `head` `[V, R]` once across all `M`
@@ -4253,9 +4282,23 @@ var hc_rms_split_def = Def{
     .header = VEC_LOAD_HEADER,
 };
 
+var hc_pre_nax_cache: [2][65]std.atomic.Value(u8) = @splat(@splat(.init(0)));
+var hc_pre_all_nax_cache: [65]std.atomic.Value(u8) = @splat(.init(0));
+
 /// Whether the active metallib provides the fused wide NAX hyper-connection kernels.
 pub fn hcPreNaxReady(expand: bool, iters: usize) bool {
-    const catalog = @import("../metallib_resolve_abi.zig");
+    if (iters < 65) {
+        const slot = &hc_pre_nax_cache[@intFromBool(expand)][iters];
+        const cached = slot.load(.acquire);
+        if (cached != 0) return cached == 2;
+        const ok = hcPreNaxReadyUncached(expand, iters);
+        slot.store(if (ok) 2 else 1, .release);
+        return ok;
+    }
+    return hcPreNaxReadyUncached(expand, iters);
+}
+
+fn hcPreNaxReadyUncached(expand: bool, iters: usize) bool {
     var r: catalog.Resolved = undefined;
     if (!catalog.resolve("dsv41_hc_fn_split", &.{.{ .name = "fn", .dtype = .float32 }}, &.{.float16}, &.{}, &r)) return false;
     const rms_ok = catalog.resolve(
@@ -4331,7 +4374,18 @@ fn hcRmsSplit(sc: *Scope, mix: A, col: A, rss: A, norm_w: A, eps: A, L: usize, D
 /// `#854` up+mix epilogue port) serves: the NAX OS gate, the runtime catalog (metallib or JIT), and `hcFastOn`.
 pub fn hcPreAllNaxReady(iters: usize) bool {
     if (!hcFastOn() or !nax_gate.verifyQmmNaxAvailable() or !nax_gate.qsaNaxOsOk()) return false;
-    const catalog = @import("../metallib_resolve_abi.zig");
+    if (iters < 65) {
+        const slot = &hc_pre_all_nax_cache[iters];
+        const cached = slot.load(.acquire);
+        if (cached != 0) return cached == 2;
+        const ok = hcPreAllNaxReadyUncached(iters);
+        slot.store(if (ok) 2 else 1, .release);
+        return ok;
+    }
+    return hcPreAllNaxReadyUncached(iters);
+}
+
+fn hcPreAllNaxReadyUncached(iters: usize) bool {
     var r: catalog.Resolved = undefined;
     if (!catalog.resolve("dsv41_hc_fn_split", &.{.{ .name = "fn", .dtype = .float32 }}, &.{.float16}, &.{}, &r)) return false;
     return catalog.resolve(
@@ -4880,6 +4934,32 @@ pub const ENGRAM_ABL_SOURCE = arch_msl.k.ENGRAM_ABL_SOURCE;
 
 var engram_def = Def{ .name = "dsv41_engram", .ins = &.{ "x", "kv", "qk", "cst" }, .outs = &.{"out"}, .source = ENGRAM_SOURCE, .header = VEC_LOAD_HEADER };
 var engram_abl_def = Def{ .name = "dsv41_engram_abl", .ins = &.{ "x", "kv", "qk", "cst", "dir" }, .outs = &.{"out"}, .source = ENGRAM_ABL_SOURCE, .header = VEC_LOAD_HEADER };
+
+/// Fused directional ablation projection: `out = OT(float(x) - (dot(float(x), dir) * strength) * dir)`,
+/// one threadgroup per row with register-cached vec4 loads for `D <= TG * 32` (`D = 5120`, `TG = 256` -> 5 vec4s/thread).
+/// `cst = {strength}`. Eliminates the 6-op f32 MLX chain and intermediate allocations at every residual write.
+pub const ABL_PROJ_SOURCE = arch_msl.k.ABL_PROJ_SOURCE;
+
+var abl_proj_def = Def{ .name = "dsv41_abl_proj", .ins = &.{ "x", "dir", "cst" }, .outs = &.{"out"}, .source = ABL_PROJ_SOURCE, .header = VEC_LOAD_HEADER };
+
+/// Fused directional ablation projection on `x` `[..., D]` with unit `dir` `[D]` (f32) and scalar `strength`.
+pub fn ablProject(sc: *Scope, x: A, dir: A, strength: f32) !A {
+    const sh = mlx.getShape(x);
+    const D = dim(dir, 0);
+    if (D == 0 or sh.len == 0 or dim(x, -1) != D) return error.Dsv41ProjectionShape;
+    var rows: usize = 1;
+    for (sh[0 .. sh.len - 1]) |v| {
+        if (v < 0) return error.Dsv41ProjectionShape;
+        rows = try std.math.mul(usize, rows, @intCast(v));
+    }
+    if (rows == 0) return sc.share(x);
+    const dt = mlx.mlx_array_dtype(x);
+    const tg: usize = if (D <= 64) 32 else if (D <= 512) 64 else if (D <= 2048) 128 else 256;
+    const cst = try f32Const(sc, &.{strength});
+    var o: [1]A = undefined;
+    try launch(sc, &abl_proj_def, &.{ x, dir, cst }, &.{.{ .shape = sh, .dt = dt }}, .{ tg, rows, 1 }, .{ tg, 1, 1 }, &.{}, &.{.{ .name = "OT", .dt = dt }}, &o);
+    return o[0];
+}
 
 /// The Engram gate on the stream `x` `[L, hc, D]` from the `wkv` rows `kv` and `qk` `[hc, D]` (f32): the stream plus
 /// the gated shared value, in `x`'s dtype.

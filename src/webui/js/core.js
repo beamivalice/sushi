@@ -266,8 +266,10 @@ function loadFailureText(message) {
   const tag = /^Failed to load model: (\w+)$/.exec(message)?.[1];
   if (!tag) return message;
   return {
-    ExpertCacheTooSmall: "This model needs more memory for SSD streaming. Set Memory budget (GiB) in its settings, or start sushi with --memory-budget-gb.",
-    ConflictingBudgetSettings: "This model has both memory_budget_gb and ssd_budget_gb set in model-settings.json. Remove ssd_budget_gb and keep memory_budget_gb.",
+    ExpertCacheTooSmall: "This model needs more memory for SSD streaming. Raise Memory budget (GiB) or Weight budget (GiB) in its settings, or start sushi with --memory-budget-gb / --weight-budget-gb.",
+    SsdBudgetBelowResident: "Weight budget (GiB) is too small for this model's resident weights. Raise Weight budget (GiB) or Memory budget (GiB) in its settings.",
+    ConflictingBudgetSettings: "This model sets both weight_budget_gb and ssd_budget_gb in model-settings.json. Keep weight_budget_gb and remove ssd_budget_gb.",
+    WeightBudgetExceedsMemoryBudget: "Weight budget (GiB) cannot exceed Memory budget (GiB). Lower Weight budget or raise Memory budget in model settings.",
     OutOfMemory: "Not enough memory to load this model. Unload another model or close other apps, then try again.",
   }[tag] ?? `The model could not be loaded (${tag}). The server log has the details.`;
 }

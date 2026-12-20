@@ -632,13 +632,28 @@ pub fn spdHessian(allocator: std.mem.Allocator, r: std.Random, n: usize, rank: u
     defer allocator.free(scale);
     for (scale) |*v| v.* = @exp(0.5 * r.floatNorm(f32));
     const h = try allocator.alloc(f32, n * n);
-    for (0..n) |i| for (0..i + 1) |j| {
-        var acc: f32 = 0;
-        for (g[i * rank ..][0..rank], g[j * rank ..][0..rank]) |x, y| acc += x * y;
-        const v = acc * scale[i] * scale[j];
-        h[i * n + j] = v;
-        h[j * n + i] = v;
-    };
+    if (comptime @import("builtin").os.tag == .macos) {
+        const blas = struct {
+            extern "c" fn cblas_ssyrk(order: c_int, uplo: c_int, transpose: c_int, n: c_int, k: c_int, alpha: f32, a: [*]const f32, lda: c_int, beta: f32, c: [*]f32, ldc: c_int) void;
+        };
+        blas.cblas_ssyrk(101, 122, 111, @intCast(n), @intCast(rank), 1.0, g.ptr, @intCast(rank), 0.0, h.ptr, @intCast(n));
+        for (0..n) |i| {
+            const si = scale[i];
+            for (0..i + 1) |j| {
+                const v = h[i * n + j] * si * scale[j];
+                h[i * n + j] = v;
+                h[j * n + i] = v;
+            }
+        }
+    } else {
+        for (0..n) |i| for (0..i + 1) |j| {
+            var acc: f32 = 0;
+            for (g[i * rank ..][0..rank], g[j * rank ..][0..rank]) |x, y| acc += x * y;
+            const v = acc * scale[i] * scale[j];
+            h[i * n + j] = v;
+            h[j * n + i] = v;
+        };
+    }
     if (spike > 0) {
         const dir = try allocator.alloc(f32, n);
         defer allocator.free(dir);
@@ -743,6 +758,11 @@ test "gpu_factor: float32 matches the float64 factor on a bank of SPD Hessians" 
 /// max |H - (I+L) D (I+L)^T| / max |H|, D the block diagonal that makes the factorization exact on the diagonal
 /// blocks: D = T^-1 H T^-T read at the 16x16 diagonal blocks, in float64.
 fn reconstructionResidual(allocator: std.mem.Allocator, h: []const f32, l: []const f32, n: usize) !f64 {
+    // Strictly block-lower: every 16x16 diagonal block and upper-triangle entry of `l` must be 0.
+    // Verified explicitly before cblas_dtrsm so BLAS Uplo=Lower, Diag=Unit cannot ignore upper entries.
+    for (0..n) |r| for ((r / block) * block..n) |c| {
+        if (l[r * n + c] != 0) return std.math.inf(f64);
+    };
     const t_mat = try allocator.alloc(f64, n * n);
     defer allocator.free(t_mat);
     for (0..n) |r| for (0..n) |c| {
@@ -752,6 +772,35 @@ fn reconstructionResidual(allocator: std.mem.Allocator, h: []const f32, l: []con
     defer allocator.free(x);
     const z = try allocator.alloc(f64, n * n);
     defer allocator.free(z);
+    if (comptime @import("builtin").os.tag == .macos) {
+        const blas = struct {
+            extern "c" fn cblas_dtrsm(order: c_int, side: c_int, uplo: c_int, transa: c_int, diag: c_int, m: c_int, n: c_int, alpha: f64, a: [*]const f64, lda: c_int, b: [*]f64, ldb: c_int) void;
+            extern "c" fn cblas_dgemm(order: c_int, trans_a: c_int, trans_b: c_int, m: c_int, n: c_int, k: c_int, alpha: f64, a: [*]const f64, lda: c_int, b: [*]const f64, ldb: c_int, beta: f64, c: [*]f64, ldc: c_int) void;
+        };
+        for (x, h) |*dst, v| dst.* = v;
+        blas.cblas_dtrsm(101, 141, 122, 111, 132, @intCast(n), @intCast(n), 1.0, t_mat.ptr, @intCast(n), x.ptr, @intCast(n));
+        for (0..n) |r| for (0..n) |c| {
+            z[r * n + c] = x[c * n + r];
+        };
+        blas.cblas_dtrsm(101, 141, 122, 111, 132, @intCast(n), @intCast(n), 1.0, t_mat.ptr, @intCast(n), z.ptr, @intCast(n));
+        const td = try allocator.alloc(f64, n * n);
+        defer allocator.free(td);
+        @memset(td, 0);
+        for (0..n) |r| for (0..n / block) |blk| for (0..block) |m| {
+            const tv = t_mat[r * n + blk * block + m];
+            if (tv == 0) continue;
+            for (0..block) |c| td[r * n + blk * block + c] += tv * z[(blk * block + m) * n + blk * block + c];
+        };
+        const recon = x;
+        blas.cblas_dgemm(101, 111, 112, @intCast(n), @intCast(n), @intCast(n), 1.0, td.ptr, @intCast(n), t_mat.ptr, @intCast(n), 0.0, recon.ptr, @intCast(n));
+        var worst: f64 = 0;
+        var scale: f64 = 0;
+        for (recon, h) |acc, hv| {
+            worst = @max(worst, @abs(acc - hv));
+            scale = @max(scale, @abs(@as(f64, hv)));
+        }
+        return worst / scale;
+    }
     for (0..n) |r| {
         for (0..n) |c| x[r * n + c] = h[r * n + c];
         for (0..(r / block) * block) |k| {

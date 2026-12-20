@@ -1230,42 +1230,42 @@ pub fn unpackPendingLoopExtra(entry: *SSMCacheEntry, s: mlx.mlx_stream) !void {
                         try xacc.truncateOffload(pos);
                     }
                 } else {
-                if (magic != LOOP_QKV_MAGIC) return error.MlxError;
-                const e_cnt = std.mem.readInt(u32, ka[4..8], .little);
-                const kv_h = std.mem.readInt(u32, ka[8..12], .little);
-                const pos = std.mem.readInt(u32, ka[12..16], .little);
-                const hd_q = std.mem.readInt(u32, ka[16..20], .little);
-                const ng = std.mem.readInt(u32, ka[20..24], .little);
-                if (e_cnt == 0 or kv_h == 0 or pos == 0 or hd_q == 0 or ng == 0) return error.MlxError;
-                if (e_cnt != kv.entries.len) return error.MlxError;
-                const q_elems = std.math.mul(usize, std.math.mul(usize, kv_h, pos) catch return error.MlxError, hd_q) catch return error.MlxError;
-                const sb_elems = std.math.mul(usize, std.math.mul(usize, kv_h, pos) catch return error.MlxError, ng) catch return error.MlxError;
-                const q_bytes = std.math.mul(usize, q_elems, 4) catch return error.MlxError;
-                const sb_bytes = std.math.mul(usize, sb_elems, 2) catch return error.MlxError;
-                const per_pass = std.math.add(usize, q_bytes, std.math.mul(usize, sb_bytes, 2) catch return error.MlxError) catch return error.MlxError;
-                const total = std.math.add(usize, 24, std.math.mul(usize, e_cnt, per_pass) catch return error.MlxError) catch return error.MlxError;
-                if (total != klen) return error.MlxError;
-                var cur: usize = 24;
-                const host = mlx.engine.enter(s);
-                defer host.end();
-                for (kv.entries) |*ent| {
-                    kv_cache.resetKVEntry(ent);
-                    const q_sh = [_]c_int{ 1, @intCast(kv_h), @intCast(pos), @intCast(hd_q) };
-                    const sb_sh = [_]c_int{ 1, @intCast(kv_h), @intCast(pos), @intCast(ng) };
-                    ent.keys = .{ .array = try mlx.newData(ka + cur, &q_sh, .uint32) };
-                    ent.values = .{ .array = try mlx.newData(va + cur, &q_sh, .uint32) };
-                    cur += q_bytes;
-                    ent.keys_scales = .{ .array = try mlx.newData(ka + cur, &sb_sh, .bfloat16) };
-                    ent.values_scales = .{ .array = try mlx.newData(va + cur, &sb_sh, .bfloat16) };
-                    cur += sb_bytes;
-                    ent.keys_biases = .{ .array = try mlx.newData(ka + cur, &sb_sh, .bfloat16) };
-                    ent.values_biases = .{ .array = try mlx.newData(va + cur, &sb_sh, .bfloat16) };
-                    cur += sb_bytes;
-                    ent.offset = pos;
-                    ent.initialized = true;
-                    ent.shared_view = false;
-                }
-                kv.step = pos;
+                    if (magic != LOOP_QKV_MAGIC) return error.MlxError;
+                    const e_cnt = std.mem.readInt(u32, ka[4..8], .little);
+                    const kv_h = std.mem.readInt(u32, ka[8..12], .little);
+                    const pos = std.mem.readInt(u32, ka[12..16], .little);
+                    const hd_q = std.mem.readInt(u32, ka[16..20], .little);
+                    const ng = std.mem.readInt(u32, ka[20..24], .little);
+                    if (e_cnt == 0 or kv_h == 0 or pos == 0 or hd_q == 0 or ng == 0) return error.MlxError;
+                    if (e_cnt != kv.entries.len) return error.MlxError;
+                    const q_elems = std.math.mul(usize, std.math.mul(usize, kv_h, pos) catch return error.MlxError, hd_q) catch return error.MlxError;
+                    const sb_elems = std.math.mul(usize, std.math.mul(usize, kv_h, pos) catch return error.MlxError, ng) catch return error.MlxError;
+                    const q_bytes = std.math.mul(usize, q_elems, 4) catch return error.MlxError;
+                    const sb_bytes = std.math.mul(usize, sb_elems, 2) catch return error.MlxError;
+                    const per_pass = std.math.add(usize, q_bytes, std.math.mul(usize, sb_bytes, 2) catch return error.MlxError) catch return error.MlxError;
+                    const total = std.math.add(usize, 24, std.math.mul(usize, e_cnt, per_pass) catch return error.MlxError) catch return error.MlxError;
+                    if (total != klen) return error.MlxError;
+                    var cur: usize = 24;
+                    const host = mlx.engine.enter(s);
+                    defer host.end();
+                    for (kv.entries) |*ent| {
+                        kv_cache.resetKVEntry(ent);
+                        const q_sh = [_]c_int{ 1, @intCast(kv_h), @intCast(pos), @intCast(hd_q) };
+                        const sb_sh = [_]c_int{ 1, @intCast(kv_h), @intCast(pos), @intCast(ng) };
+                        ent.keys = .{ .array = try mlx.newData(ka + cur, &q_sh, .uint32) };
+                        ent.values = .{ .array = try mlx.newData(va + cur, &q_sh, .uint32) };
+                        cur += q_bytes;
+                        ent.keys_scales = .{ .array = try mlx.newData(ka + cur, &sb_sh, .bfloat16) };
+                        ent.values_scales = .{ .array = try mlx.newData(va + cur, &sb_sh, .bfloat16) };
+                        cur += sb_bytes;
+                        ent.keys_biases = .{ .array = try mlx.newData(ka + cur, &sb_sh, .bfloat16) };
+                        ent.values_biases = .{ .array = try mlx.newData(va + cur, &sb_sh, .bfloat16) };
+                        cur += sb_bytes;
+                        ent.offset = pos;
+                        ent.initialized = true;
+                        ent.shared_view = false;
+                    }
+                    kv.step = pos;
                 }
             } else {
                 // Dense BF16 [E, kv_h, pos, hd].
@@ -2956,7 +2956,7 @@ pub const PreparedQsaReslice = struct {
 pub fn qsaPrepareResliceToKeep(entry: *const SSMCacheEntry, keep: c_int, s: mlx.mlx_stream) !?PreparedQsaReslice {
     const acc = qsaAccelConst(entry);
     const hist = qsaHistoryRows(entry);
-    if (keep > hist) return null;
+    if (keep < 0 or keep > hist) return null;
     const drop_tail = hist - keep;
     const held = acc.key_rows;
     const aux_rows: c_int = if (entry.aux_state.ctx != null) mlx.getShape(entry.aux_state)[1] else 0;
@@ -2973,6 +2973,27 @@ pub fn qsaPrepareResliceToKeep(entry: *const SSMCacheEntry, keep: c_int, s: mlx.
         if (!buf_ok) return null;
     }
 
+    // A null decline skips errdefer. Validate both banks before creating either view.
+    const keep_blocks: c_int = @divTrunc(keep, ratio);
+    var use_pooled_buf = false;
+    var keep_existing_pooled = false;
+    var new_pooled_blocks: c_int = 0;
+    if (keep_blocks > 0) {
+        if (entry.qsa_pooled.ctx == null) {
+            // Cooler can reserve pooled capacity while the ring still holds the entire prefix.
+            if (new_held < keep) return null;
+        } else if (acc.pooled_buf.array.ctx != null) {
+            if (acc.pooled_blocks < keep_blocks or mlx.getShape(acc.pooled_buf.array)[1] < keep_blocks) return null;
+            use_pooled_buf = true;
+            new_pooled_blocks = keep_blocks;
+        } else {
+            const ps = mlx.getShape(entry.qsa_pooled);
+            keep_existing_pooled = keep_blocks >= ps[1];
+            if (keep_existing_pooled and @as(i64, ps[1]) * ratio + new_held < keep) return null;
+            new_pooled_blocks = @min(keep_blocks, ps[1]);
+        }
+    }
+
     const new_aux: mlx.mlx_array = if (new_held > 0)
         try sliceCapBuf(s, acc.key_buf.array, 1, new_held)
     else
@@ -2981,24 +3002,10 @@ pub fn qsaPrepareResliceToKeep(entry: *const SSMCacheEntry, keep: c_int, s: mlx.
         _ = mlx.mlx_array_free(new_aux);
     };
 
-    const keep_blocks: c_int = @divTrunc(keep, ratio);
     var new_pooled: mlx.mlx_array = .{ .ctx = null };
-    var keep_existing_pooled = false;
-    var new_pooled_blocks: c_int = 0;
-    if (acc.pooled_buf.array.ctx != null) {
-        if (keep_blocks > 0 and mlx.getShape(acc.pooled_buf.array)[1] >= keep_blocks) {
-            new_pooled = try sliceCapBuf(s, acc.pooled_buf.array, 1, keep_blocks);
-            new_pooled_blocks = keep_blocks;
-        }
-    } else if (entry.qsa_pooled.ctx != null) {
-        const ps = mlx.getShape(entry.qsa_pooled);
-        if (keep_blocks >= ps[1]) {
-            keep_existing_pooled = true;
-            new_pooled_blocks = ps[1];
-        } else if (keep_blocks > 0) {
-            new_pooled = try sliceCapBuf(s, entry.qsa_pooled, 1, keep_blocks);
-            new_pooled_blocks = keep_blocks;
-        }
+    if (new_pooled_blocks > 0 and !keep_existing_pooled) {
+        const bank = if (use_pooled_buf) acc.pooled_buf.array else entry.qsa_pooled;
+        new_pooled = try sliceCapBuf(s, bank, 1, keep_blocks);
     }
     return .{
         .keep = keep,
@@ -7126,4 +7133,66 @@ test "qsa scatter writes both dense KV heads for eight slots with different offs
             for (0..2) |h| try testing.expectEqualSlices(u16, expected[(i * 2 + h) * 512 ..][0..512], got[(h * cap + i + 1) * 256 ..][0..512]);
         }
     }
+}
+
+test "qsaPrepareResliceToKeep declines an undersized pooled buffer before rollback" {
+    try checkQsaPooledFallback(.undersized);
+}
+
+test "qsaPrepareResliceToKeep declines stale capacity after owned verify restore" {
+    try checkQsaPooledFallback(.restored);
+}
+
+fn checkQsaPooledFallback(mode: enum { undersized, restored }) !void {
+    try mlx.requireGpu();
+    const t = std.testing;
+    const s = mlx.gpuStream();
+    const hd = 8;
+    var entry: SSMCacheEntry = .{
+        .conv_state = .{ .ctx = null },
+        .ssm_state = .{ .ctx = null },
+        .initialized = true,
+        .qsa_ratio = 4,
+        .qsa_hist_rows = 16,
+    };
+    defer ssmFreeQsaState(&entry);
+    const acc = qsaAccel(&entry);
+    const keys: [8 * hd]f32 = @splat(0);
+    acc.key_buf = mlx_pages.InPlace.adopt(mlx.mlx_array_new_data(&keys, &.{ 1, 8, hd }, 3, .float32), .paged);
+    acc.key_rows = 8;
+    entry.aux_state = try sliceCapBuf(s, acc.key_buf.array, 1, 8);
+
+    const capacity: c_int = if (mode == .undersized) 2 else 4;
+    const stale: [4 * hd]f32 = @splat(99);
+    const live: [4 * hd]f32 = @splat(1);
+    acc.pooled_buf = mlx_pages.InPlace.adopt(mlx.mlx_array_new_data(&stale, &.{ 1, capacity, hd }, 3, .float32), .paged);
+    acc.pooled_blocks = 4;
+    const pooled = mlx.mlx_array_new_data(&live, &.{ 1, 4, hd }, 3, .float32);
+    if (mode == .restored) {
+        var saved: VerifyQsaSaved = .{ .key_buf_ctx = acc.key_buf.array.ctx, .pooled = .{ .owned = pooled } };
+        verifyQsaRestoreBase(&entry, &saved, s);
+        try t.expectEqual(0, acc.pooled_blocks);
+    } else {
+        entry.qsa_pooled = pooled;
+    }
+
+    // A decline must precede even the raw-key slice, since null bypasses errdefer.
+    {
+        mlx.fault.arm(1);
+        defer mlx.fault.disarm();
+        const prep = try qsaPrepareResliceToKeep(&entry, 12, s);
+        defer if (prep) |p| p.deinit();
+        try t.expect(prep == null);
+        try t.expect(!mlx.fault.didFire());
+    }
+    try t.expectEqual(pooled.ctx, entry.qsa_pooled.ctx);
+    try rollbackQsaAux(&entry, 0, 5, s);
+    try t.expect(qsaAccelConst(&entry).pooled_buf.array.ctx == null);
+    try t.expectEqual(3, qsaAccelConst(&entry).pooled_blocks);
+    try t.expect(entry.qsa_pooled.ctx != null);
+    try t.expectEqualSlices(c_int, &.{ 1, 3, hd }, mlx.getShape(entry.qsa_pooled));
+    try mlx.check(mlx.mlx_array_eval(entry.qsa_pooled));
+    const data = mlx.mlx_array_data_float32(entry.qsa_pooled) orelse return error.TestUnexpectedResult;
+    try t.expectEqualSlices(f32, live[0 .. 3 * hd], data[0 .. 3 * hd]);
+    try t.expect(qsaEntrySatisfiesForward(&entry, 12));
 }

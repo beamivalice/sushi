@@ -4811,6 +4811,15 @@ test "dsv41 weights: loadLin, loadHc, loadBank, loadLayer, and initDspark reject
         try expectError(error.Dsv41WeightLayout, w_mod.loadLayer(&lc, &w, "layers", 0, 0));
     }
 
+    {
+        cfg.layers = 64;
+        defer cfg.layers = 0;
+        var w = model_weights.Weights.init(testing.allocator);
+        defer w.deinit();
+        try putZeros(&w, "mtp.0.attn.wo_a.weight", &.{32}, .bfloat16, s);
+        try expectError(error.Dsv41WeightLayout, w_mod.loadLayer(&lc, &w, "mtp", 0, 64));
+    }
+
     // 4b. loadEmbed and dsv41_model.init: rank-1 dense embed.weight and rank-1 dense head.weight return Dsv41WeightLayout.
     {
         var w = model_weights.Weights.init(testing.allocator);

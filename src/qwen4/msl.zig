@@ -1488,8 +1488,7 @@ pub const qhc = struct {
         \\      }
         \\    }
         \\  } else {
-        \\    for (int i = 0; i < 4; ++i) {
-        \\      if (i >= RIT) break;
+        \\    for (int i = 0; i < RIT; ++i) {
         \\      const int pack = int(lane) + 32 * i;
         \\      if (pack < R_by_p) {
         \\        const uint32_t pw = uw_q[wbase + (size_t)pack];

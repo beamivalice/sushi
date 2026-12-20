@@ -46,6 +46,7 @@ pub const LoadParams = struct {
     prefix_cache_mem_resolver: ?*const fn (*model_mod.ModelConfig, u64, BudgetRevise, *u64) u64 = null,
     prefix_cache_disk_resolver: ?DiskResolver = null,
     memory_budget_tenths: u32 = 0,
+    weight_budget_tenths: u32 = 0,
     ssd_budget_bytes: u64 = 0,
     expert_cache_fit_resolver: ?streaming_budget_mod.FitResolver = null,
     ssm_checkpoint_stride: u32 = 0,

@@ -23,6 +23,7 @@ const gpu_mem = @import("../gpu_mem.zig");
 const pool_class = @import("../tensor/pool_class.zig");
 const launch_state = @import("../runtime_state.zig");
 const bills_machine = @import("machine.zig");
+const ledger_mod = @import("ledger.zig");
 
 /// Typed compile-time billing hook table for `config`'s architecture (`arch/traits.zig`).
 pub fn billingOf(config: *const model_mod.ModelConfig) arch_traits.BillingTraits {
@@ -1349,16 +1350,46 @@ pub fn headroomFrom(config: *const model_mod.ModelConfig, ceiling: u64, active: 
     };
 }
 
+/// Effective GPU memory ceiling for `config`, capping off-ledger models (`static_ledger == null`)
+/// loaded under `--memory-budget-gb` / `memory_budget_gb` at `other_models_promised +| M` so a
+/// single model's per-model budget never collapses to zero headroom beside co-resident siblings.
+/// Static-ledger models enforce their budget per-model via `static_bill.open` / `Ledger.budget`,
+/// so their process-wide `machine_ceiling` is returned untouched.
+pub fn effectiveCeilingForConfigWithOthers(config: *const model_mod.ModelConfig, machine_ceiling: u64, other_models_promised: u64) u64 {
+    if (config.static_ledger != null or config.expert_memory_budget_tenths == 0) return machine_ceiling;
+    const budget_bytes = (@as(u64, config.expert_memory_budget_tenths) * (1 << 30)) / 10;
+    return @min(machine_ceiling, other_models_promised +| budget_bytes);
+}
+
+/// Lock-free promised GPU bytes held by models other than `config`: all live static-ledger
+/// budgets (`ledger.heldBudgetBeside`) plus ready off-ledger resident bytes in `global_registry`
+/// minus `config`'s own tracked off-ledger residency.
+pub fn otherModelsPromised(config: *const model_mod.ModelConfig) u64 {
+    const ledger_others = ledger_mod.heldBudgetBeside(config.static_ledger);
+    const total = launch_state.offLedgerResidentBytes();
+    const own = @atomicLoad(u64, &config.off_ledger_resident_bytes, .acquire);
+    const off_ledger_others: u64 = total -| own;
+    return ledger_others +| off_ledger_others;
+}
+
+/// Effective GPU memory ceiling capped by `--memory-budget-gb` / `memory_budget_gb` for off-ledger
+/// models while preserving co-resident sibling headroom (`otherModelsPromised`).
+pub fn effectiveCeilingForConfig(config: *const model_mod.ModelConfig, machine_ceiling: u64) u64 {
+    if (config.static_ledger != null or config.expert_memory_budget_tenths == 0) return machine_ceiling;
+    return effectiveCeilingForConfigWithOthers(config, machine_ceiling, otherModelsPromised(config));
+}
+
 /// `headroomFrom` over the live readings, the lent decoder pools held off (`promisedActive`).
 pub const transferBytes = bills_machine.transferBytes;
 
 pub fn headroomNow(config: *const model_mod.ModelConfig, staged_host: u64) Headroom {
     const active_mem: usize = gpu_mem.activeBytes();
-    return headroomFrom(config, bills_machine.currentGpuMemoryCeiling(active_mem), bills_machine.promisedActive(active_mem, config), staged_host +| transferBytes().load(.acquire), gpu_mem.engineFree());
+    return headroomFrom(config, effectiveCeilingForConfig(config, bills_machine.currentGpuMemoryCeiling(active_mem)), bills_machine.promisedActive(active_mem, config), staged_host +| transferBytes().load(.acquire), gpu_mem.engineFree());
 }
 
 /// Live headroom respecting every resident static ledger's unseen reservation (including `config`'s own, via
 /// `reader = null`), for global reservations outside `config`'s ledger such as cache-transfer staging.
+/// Uses the global machine ceiling (never capped by a single model's `expert_memory_budget_tenths`).
 pub fn transferHeadroomNow(config: *const model_mod.ModelConfig, staged_host: u64) Headroom {
     const active_mem: usize = gpu_mem.activeBytes();
     return headroomFrom(config, bills_machine.currentGpuMemoryCeiling(active_mem), bills_machine.promisedActive(active_mem, null), staged_host +| transferBytes().load(.acquire), gpu_mem.engineFree());
@@ -1370,7 +1401,7 @@ pub fn transferHeadroomNow(config: *const model_mod.ModelConfig, staged_host: u6
 pub fn leaseHolderHeadroomNow(config: *const model_mod.ModelConfig) Headroom {
     const active_mem: usize = gpu_mem.activeBytes();
     const own = @atomicLoad(u64, &config.expert_lent_bytes, .monotonic);
-    return headroomFrom(config, bills_machine.currentGpuMemoryCeiling(active_mem), bills_machine.promisedActive(active_mem, config) -| own, transferBytes().load(.acquire), gpu_mem.engineFree());
+    return headroomFrom(config, effectiveCeilingForConfig(config, bills_machine.currentGpuMemoryCeiling(active_mem)), bills_machine.promisedActive(active_mem, config) -| own, transferBytes().load(.acquire), gpu_mem.engineFree());
 }
 
 /// What admission compares a request's bill against: the live headroom, plus the parked bytes the bill holds itself

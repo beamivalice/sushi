@@ -122,7 +122,10 @@ pub const LaunchArgs = struct {
     tp_coord_flag: ?[]const u8 = null,
     ibv_devices_flag: ?[]const u8 = null,
     memory_budget_tenths: u32 = 0,
+    weight_budget_tenths: u32 = 0,
+    weight_budget_given: bool = false,
     ssd_budget_bytes: u64 = 0,
+    ssd_budget_given: bool = false,
     loop: loop_spec.LoopSpec = .{},
     ban_script_flag: ?script_ban.Script = null,
     kv_offload_flag: ?kv_offload_types.Mode = null,
@@ -587,11 +590,19 @@ pub fn tryParseLaunchArgs(
                         return .{ .refused = ParseDiagnostic.fmt(.bad_value, "--memory-budget-gb: expected a number in 0.1..512.0 with at most 1 decimal digit; got '{s}'", .{args[i]}) };
                     };
                 },
+                .weight_budget_gb => {
+                    i += 1;
+                    out.weight_budget_tenths = settings_schema.parseWeightBudgetCli(args[i]) orelse {
+                        return .{ .refused = ParseDiagnostic.fmt(.bad_value, "--weight-budget-gb: expected a number in 0.1..512.0 with at most 1 decimal digit; got '{s}'", .{args[i]}) };
+                    };
+                    out.weight_budget_given = true;
+                },
                 .ssd_budget_gb => {
                     i += 1;
                     out.ssd_budget_bytes = settings_schema.parseSsdBudgetCli(args[i]) orelse {
                         return .{ .refused = ParseDiagnostic.fmt(.bad_value, "--ssd-budget-gb: expected an integer in 1..512; got '{s}'", .{args[i]}) };
                     };
+                    out.ssd_budget_given = true;
                 },
                 .engram_cache_rows => {
                     i += 1;
@@ -710,9 +721,26 @@ pub fn tryValidateAndFinalize(
     parsed: *LaunchArgs,
     ctx: ValidationContext,
 ) ValidationOutcome {
-    streaming_budget.checkBudgetFlagConflict(streaming_budget.memoryBudgetTenthsToBytes(parsed.memory_budget_tenths), parsed.ssd_budget_bytes) catch {
+    const cli_weight_bytes: u64 = if (parsed.weight_budget_tenths > 0) streaming_budget.memoryBudgetTenthsToBytes(parsed.weight_budget_tenths) else 0;
+    streaming_budget.checkBudgetFlagConflict(cli_weight_bytes, parsed.ssd_budget_bytes) catch {
         return .{ .refused = ParseDiagnostic.fmt(.conflict, "{s}", .{streaming_budget.budget_flags_conflict_msg}) };
     };
+    const eff_w_tenths: u32 = if (parsed.weight_budget_tenths > 0)
+        parsed.weight_budget_tenths
+    else if (parsed.ssd_budget_bytes > 0)
+        streaming_budget.bytesToMemoryBudgetTenthsCeil(parsed.ssd_budget_bytes)
+    else
+        0;
+    if (parsed.memory_budget_tenths > 0 and eff_w_tenths > parsed.memory_budget_tenths) {
+        var wbuf: [16]u8 = undefined;
+        var mbuf: [16]u8 = undefined;
+        const wflag: []const u8 = if (parsed.weight_budget_tenths == 0 and parsed.ssd_budget_bytes > 0) "--ssd-budget-gb" else "--weight-budget-gb";
+        return .{ .refused = ParseDiagnostic.fmt(.conflict, "{s} ({s}) cannot exceed --memory-budget-gb ({s})", .{
+            wflag,
+            bills_refusal.formatTenthsGb(&wbuf, eff_w_tenths),
+            bills_refusal.formatTenthsGb(&mbuf, parsed.memory_budget_tenths),
+        }) };
+    }
     if (apiKeyStrictRefusal(server_state.g_api_key_strict, server_state.g_api_key orelse server_state.g_admin_key)) |why| {
         return .{ .refused = ParseDiagnostic.fmt(.conflict, "{s}", .{why}) };
     }
@@ -803,6 +831,7 @@ pub fn tryValidateAndFinalize(
         .mcp_root = parsed.mcp_root,
         .fast_model = parsed.fast_model_flag,
         .memory_budget_tenths = parsed.memory_budget_tenths,
+        .weight_budget_tenths = parsed.weight_budget_tenths,
         .ssd_budget_bytes = parsed.ssd_budget_bytes,
         .serve_default_max_tokens = parsed.serve_default_max_tokens,
         .temp_flag = parsed.temp_flag,
@@ -871,6 +900,7 @@ pub fn pinLaunchFlags(given: struct {
     mcp_root: ?[]const u8 = null,
     fast_model: ?[]const u8 = null,
     memory_budget_tenths: u32 = 0,
+    weight_budget_tenths: u32 = 0,
     ssd_budget_bytes: u64 = 0,
     serve_default_max_tokens: u32 = 0,
     temp_flag: ?f32 = null,
@@ -889,11 +919,16 @@ pub fn pinLaunchFlags(given: struct {
         var mbuf: [16]u8 = undefined;
         const text = bills_refusal.formatTenthsGb(&mbuf, given.memory_budget_tenths);
         locks.modelMut("memory_budget_gb").pin("{s}", .{text});
-        locks.modelMut("ssd_budget_gb").pin("--memory-budget-gb {s}", .{text});
+    }
+    if (given.weight_budget_tenths != 0) {
+        var wbuf: [16]u8 = undefined;
+        const text = bills_refusal.formatTenthsGb(&wbuf, given.weight_budget_tenths);
+        locks.modelMut("weight_budget_gb").pin("{s}", .{text});
+        locks.modelMut("ssd_budget_gb").pin("--weight-budget-gb {s}", .{text});
     }
     if (given.ssd_budget_bytes != 0) {
         locks.modelMut("ssd_budget_gb").pin("{d}", .{given.ssd_budget_bytes >> 30});
-        locks.modelMut("memory_budget_gb").pin("--ssd-budget-gb {d}", .{given.ssd_budget_bytes >> 30});
+        locks.modelMut("weight_budget_gb").pin("--ssd-budget-gb {d}", .{given.ssd_budget_bytes >> 30});
     }
     if (model_mod.shared().engram_flags.rows) |r| locks.modelMut("engram_cache_rows").pin("{s}", .{@tagName(r)});
     if (model_mod.shared().engram_flags.scales) |s| locks.modelMut("engram_resident_scales").pin("{s}", .{@tagName(s)});

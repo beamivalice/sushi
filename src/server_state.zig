@@ -76,6 +76,11 @@ pub fn otherReadyArenaHoldsShared(cfg_ptr: *const anyopaque) callconv(.c) bool {
     return false;
 }
 
+pub fn offLedgerResidentBytes() callconv(.c) u64 {
+    const reg = global_registry orelse return 0;
+    return reg.off_ledger_resident_bytes.load(.acquire);
+}
+
 /// Contended cross-connection completion ID counter isolated from read-mostly server globals.
 pub var completion_id_counter: std.atomic.Value(i64) align(std.atomic.cache_line) = .init(0);
 

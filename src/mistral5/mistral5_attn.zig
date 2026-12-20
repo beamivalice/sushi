@@ -5,9 +5,11 @@ const std = @import("std");
 const api = @import("../tensor/api.zig");
 const A = api.Arr;
 const mlp = @import("mistral5_mlp.zig");
+
 const idx = @import("mistral5_index.zig");
 pub const fp8_row_bytes: c_int = 528;
 pub const bf16_row_bytes: c_int = 1024;
+
 const msl = @import("msl.zig").attn;
 pub const store_source = msl.store_source;
 pub const attention_source = msl.attention_source;
@@ -17,7 +19,6 @@ pub const attention_slab_source = msl.attention_slab_source;
 pub const mma_slab_source = msl.mma_slab_source;
 pub const specs = msl.specs;
 
-/// Auto-detects head count (16 Nano / 32 Flash) from `q` and FP8 (528 B) vs BF16 (1024 B) from `cache`.
 pub fn attention(q: A, k: A, v: A, cache: A, p0: c_int, picks: ?A) !A {
     return attentionImpl(q, k, v, cache, p0, picks, api.none);
 }
@@ -55,29 +56,36 @@ fn writeKvStart(k: A, v: A, cache: A, p0: c_int, t: c_int) !A {
     return start;
 }
 
-fn attentionImpl(q: A, k: A, v: A, cache: A, p0: c_int, picks: ?A, dst: A) !A {
+fn validateQuery(q: A) !struct { t: c_int, n_heads: c_int } {
     const q_dims = api.getShape(q);
     if (q_dims.len != 2 or q_dims[0] <= 0 or q_dims[1] <= 0 or @rem(q_dims[1], 256) != 0 or api.dtype(q) != .bfloat16) return error.TensorShape;
-    const t = q_dims[0];
-    const q_width = q_dims[1];
-    const n_heads = @divExact(q_width, 256);
+    const n_heads = @divExact(q_dims[1], 256);
     if (n_heads > 128) return error.TensorShape;
-    if (picks) |ids| try mlp.check(ids, .int32, &.{ t, idx.topk }) else if (p0 > idx.topk - t) return error.MissingIndices;
-    const start = try writeKvStart(k, v, cache, p0, t);
-    defer api.free(start);
-    const fp8 = api.getShape(cache)[1] == fp8_row_bytes;
+    return .{ .t = q_dims[0], .n_heads = n_heads };
+}
+
+fn dispatchAttention(comptime spec_base: usize, inputs: []const A, t: c_int, n_heads: c_int, fp8: bool, p0: c_int, dst: A) !A {
     var cfg: api.KernelConfig = .{};
-    const inputs = [_]A{ q, cache, picks orelse start, start };
     switch (try attentionConfig(&cfg, t, n_heads, fp8, p0, @import("sushi_device").current().has(.matrix_g17))) {
-        inline 1, 2 => |i| return api.launchInto(try mlp.kernel(specs[i]), &inputs, &cfg, dst),
+        inline 1, 2 => |i| return api.launchInto(try mlp.kernel(specs[spec_base + i - 1]), inputs, &cfg, dst),
         3 => {
-            const parts = try api.launch2(try mlp.kernel(specs[3]), &inputs, &cfg);
+            const parts = try api.launch2(try mlp.kernel(specs[spec_base + 2]), inputs, &cfg);
             defer for (parts) |part| api.free(part);
             try reduceConfig(&cfg, t, n_heads);
             return api.launchInto(try mlp.kernel(specs[4]), &parts, &cfg, dst);
         },
         else => unreachable,
     }
+}
+
+fn attentionImpl(q: A, k: A, v: A, cache: A, p0: c_int, picks: ?A, dst: A) !A {
+    const qv = try validateQuery(q);
+    if (picks) |ids| try mlp.check(ids, .int32, &.{ qv.t, idx.topk }) else if (p0 > idx.topk - qv.t) return error.MissingIndices;
+    const start = try writeKvStart(k, v, cache, p0, qv.t);
+    defer api.free(start);
+    const fp8 = api.getShape(cache)[1] == fp8_row_bytes;
+    const inputs = [_]A{ q, cache, picks orelse start, start };
+    return dispatchAttention(1, &inputs, qv.t, qv.n_heads, fp8, p0, dst);
 }
 
 fn reduceConfig(cfg: *api.KernelConfig, t: c_int, n_heads: c_int) !void {
@@ -133,28 +141,13 @@ pub fn writeKvSlab(k: A, v: A, slab_pool: A, phys_pages: []const i32, start_row:
 /// Paged sparse MQA attention over a 16 KiB `slab_pool` (Direct-LUT `mode == 0` or Split-CB packed-phys `mode == 1`).
 /// `k`/`v` must already have been written via `writeKvSlab`.
 pub fn attentionSlab(q: A, slab_pool: A, page_lut: A, ids: ?A, p0: c_int, mode: i32, lut_off: i32, max_pages: i32, n_slabs: i32, fp8: bool, dst: A) !A {
-    const q_dims = api.getShape(q);
-    if (q_dims.len != 2 or q_dims[0] <= 0 or q_dims[1] <= 0 or @rem(q_dims[1], 256) != 0 or api.dtype(q) != .bfloat16) return error.TensorShape;
-    const t = q_dims[0];
-    const n_heads = @divExact(q_dims[1], 256);
-    if (n_heads > 128) return error.TensorShape;
-    if (ids) |id_arr| try mlp.check(id_arr, .int32, &.{ t, idx.topk }) else if (mode != 0 or p0 > idx.topk - t) return error.MissingIndices;
+    const qv = try validateQuery(q);
+    if (ids) |id_arr| try mlp.check(id_arr, .int32, &.{ qv.t, idx.topk }) else if (mode != 0 or p0 > idx.topk - qv.t) return error.MissingIndices;
     const meta_v = [_]i32{ p0, mode, lut_off, max_pages, n_slabs };
     const meta_arr = try api.newData(&meta_v, &.{meta_v.len}, .int32);
     defer api.free(meta_arr);
-    var cfg: api.KernelConfig = .{};
     const inputs = [_]A{ q, slab_pool, page_lut, ids orelse meta_arr, meta_arr };
-    switch (try attentionConfig(&cfg, t, n_heads, fp8, p0, @import("sushi_device").current().has(.matrix_g17))) {
-        1 => return api.launchInto(try mlp.kernel(specs[6]), &inputs, &cfg, dst),
-        2 => return api.launchInto(try mlp.kernel(specs[7]), &inputs, &cfg, dst),
-        3 => {
-            const parts = try api.launch2(try mlp.kernel(specs[8]), &inputs, &cfg);
-            defer for (parts) |part| api.free(part);
-            try reduceConfig(&cfg, t, n_heads);
-            return api.launchInto(try mlp.kernel(specs[4]), &parts, &cfg, dst);
-        },
-        else => unreachable,
-    }
+    return dispatchAttention(6, &inputs, qv.t, qv.n_heads, fp8, p0, dst);
 }
 
 /// Pre-compiles and warms every paged KV-offload Metal pipeline for `n_heads` and active KV precisions
@@ -262,7 +255,7 @@ fn mergeRef(parts: []const Partial) Partial {
     return result;
 }
 
-fn partialRef(q: *const [256]f32, cache: []const Row, visible: usize, picks: ?[]const i32, first: usize, stride: usize) Partial {
+fn partialRefImpl(comptime RowT: type, q: *const [256]f32, cache: []const RowT, visible: usize, picks: ?[]const i32, first: usize, stride: usize) Partial {
     var y: [256]f32 = @splat(0);
     var m = -std.math.inf(f32);
     var z: f32 = 0;
@@ -273,41 +266,31 @@ fn partialRef(q: *const [256]f32, cache: []const Row, visible: usize, picks: ?[]
         if (j >= visible) continue;
         const row = &cache[j];
         var s: f32 = 0;
-        for (q, 0..) |a, i| s += mlp.bf(a) * idx.decode(row.data[i]) * row.scales[i / 128];
+        for (q, 0..) |a, i| {
+            const kv = if (RowT == Row) idx.decode(row.data[i]) * row.scales[i / 128] else row.k[i];
+            s += mlp.bf(a) * kv;
+        }
         s /= 16;
         const next = @max(m, s);
         const a = if (z > 0) @exp(m - next) else 0;
         const b = @exp(s - next);
-        for (&y, 0..) |*r, i| r.* = r.* * a + b * idx.decode(row.data[256 + i]) * row.scales[2 + i / 128];
+        for (&y, 0..) |*r, i| {
+            const vv = if (RowT == Row) idx.decode(row.data[256 + i]) * row.scales[2 + i / 128] else row.v[i];
+            r.* = r.* * a + b * vv;
+        }
         z = z * a + b;
         m = next;
     }
     return .{ .y = y, .m = m, .z = z };
 }
 
+fn partialRef(q: *const [256]f32, cache: []const Row, visible: usize, picks: ?[]const i32, first: usize, stride: usize) Partial {
+    return partialRefImpl(Row, q, cache, visible, picks, first, stride);
+}
+
 /// Single head BF16 KV (MTP when fp8_kv_cache=false), explicit subset when picks are supplied.
 pub fn attendBf16Ref(q: *const [256]f32, cache: []const Bf16Row, visible: usize, picks: ?[]const i32) [256]f32 {
-    var y: [256]f32 = @splat(0);
-    var m = -std.math.inf(f32);
-    var z: f32 = 0;
-    for (0..if (picks) |ids| ids.len else visible) |p| {
-        const j = if (picks) |ids| std.math.cast(usize, ids[p]) orelse continue else p;
-        if (j >= visible) continue;
-        const row = &cache[j];
-        var s: f32 = 0;
-        for (q, 0..) |a, i| s += mlp.bf(a) * row.k[i];
-        s /= 16;
-        const next = @max(m, s);
-        const a = if (z > 0) @exp(m - next) else 0;
-        const b = @exp(s - next);
-        for (&y, 0..) |*r, i| r.* = r.* * a + b * row.v[i];
-        z = z * a + b;
-        m = next;
-    }
-    if (z > 0) for (&y) |*r| {
-        r.* = mlp.bf(r.* / z);
-    };
-    return y;
+    return partialRefImpl(Bf16Row, q, cache, visible, picks, 0, 1).finish();
 }
 
 test "mistral5 NoPE FP8 and BF16 row scales, causal mask and sparse gather" {
@@ -571,6 +554,8 @@ test "mistral5_attn split and split_slab match attendRef for R=1,2,4,6,8 dense a
         const n_slabs: usize = (visible + rps - 1) / rps;
         const cache_rows = try alloc.alloc(Row, visible);
         defer alloc.free(cache_rows);
+        const decoded_rows = try alloc.alloc(Bf16Row, visible);
+        defer alloc.free(decoded_rows);
         const slab_bytes = try alloc.alloc(u8, n_slabs * 16384);
         defer alloc.free(slab_bytes);
         @memset(slab_bytes, 0);
@@ -587,6 +572,11 @@ test "mistral5_attn split and split_slab match attendRef for R=1,2,4,6,8 dense a
                 ve.* = (rng.float(f32) - 0.5) * 1.5;
             }
             r.* = packRef(&k, &v);
+            var dr = &decoded_rows[row_i];
+            for (0..256) |i| {
+                dr.k[i] = idx.decode(r.data[i]) * r.scales[i / 128];
+                dr.v[i] = idx.decode(r.data[256 + i]) * r.scales[2 + i / 128];
+            }
             const pg = row_i / rps;
             const sub = row_i % rps;
             const slab_id = n_slabs - 1 - pg; // reverse-order slabs to verify page LUT resolution
@@ -670,7 +660,7 @@ test "mistral5_attn split and split_slab match attendRef for R=1,2,4,6,8 dense a
                 const picks: ?[]const i32 = if (case.sparse) ids_buf[ti * idx.topk ..][0..idx.topk] else null;
                 for (0..@intCast(n_heads)) |hi| {
                     const q_slice = q_f32[(ti * @as(usize, @intCast(n_heads)) + hi) * 256 ..][0..256];
-                    const exp = attendRef(q_slice, cache_rows, vis_ti, picks);
+                    const exp = attendBf16Ref(q_slice, decoded_rows, vis_ti, picks);
                     const got_slice = got_reg[(ti * @as(usize, @intCast(n_heads)) + hi) * 256 ..][0..256];
                     for (exp, got_slice) |e, gb| {
                         const g: f32 = @bitCast(@as(u32, gb) << 16);

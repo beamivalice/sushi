@@ -96,30 +96,75 @@ pub fn streamedLedgerArenaChunk(config: *const model_mod.ModelConfig) u32 {
     else
         raw_floor;
     const cap = if (can_alias) bills_ledger.streamedPreferredChunkCapFor(config, b) else bills_ledger.streamedPreferredChunkCap(b);
+    return ascendStreamedArenaChunk(config, b, cap, can_alias, floor_arena, base_floor, kv, per_slot);
+}
+
+fn ascendStreamedArenaChunk(
+    config: *const model_mod.ModelConfig,
+    b: bills_ledger.ChunkBounds,
+    cap: u32,
+    can_alias: bool,
+    floor_arena: u64,
+    base_floor: u64,
+    kv: u64,
+    per_slot: u64,
+) u32 {
     var cands_buf: [settings_resolve.static_chunk_rungs.len]u32 = undefined;
-    for (bills_ledger.staticChunkCandidates(b, &cands_buf)) |c| {
-        if (c <= b.min) break;
-        if (c > cap) continue;
+    const cands = bills_ledger.staticChunkCandidates(b, &cands_buf);
+    var reserved: u32 = b.min;
+    var prev_net: u64 = floor_arena;
+    var i: usize = cands.len;
+    while (i > 0) {
+        i -= 1;
+        const c = cands[i];
+        if (c <= b.min) continue;
+        if (c > cap) break;
         const raw_c = warmChunkPeakBytes(config, kv, c);
         const net = if (can_alias)
             bills_ledger.tailAliasedArenaBytes(config, raw_c, base_floor, base_floor)
         else
             raw_c;
-        const delta = net -| floor_arena;
-        if (config.expert_cache_bytes >= bills_ledger.streamedArenaCacheRatio(c) *| delta or delta <= per_slot) return c;
+        const step_delta = net -| prev_net;
+        const total_delta = net -| floor_arena;
+        if (config.expert_cache_bytes >= bills_ledger.streamedArenaCacheRatio(c) *| total_delta or step_delta <= per_slot) {
+            reserved = c;
+            prev_net = net;
+        } else {
+            break;
+        }
     }
-    return b.min;
+    return reserved;
 }
 
-/// Arena bytes reserved beside a static-bill ledger load before load-time plan recording:
-/// `warmFloorChunkBytes` (`b.min`) on resident/pinned/floor loads, or `streamedLedgerArenaChunk(config)`
-/// on streamed static-bill loads so marginal expert slots do not displace a wider prefill chunk rung (#1156).
-/// On tail-aliasing streamed Cooler loads (`canTailAliasNow`, e.g. sole-owner DSv4.1 STQ with CED), returns the
-/// conservative post-aliasing net arena bytes (`tailAliasedArenaBytes`) matching `ArenaHost.mount(..., .within_wide)`
-/// so `--memory-budget-gb` does not double-bill decoder expert slabs that alias into the wide arena tail (#1207).
-pub fn ledgerArenaFloorBytes(config: *const model_mod.ModelConfig) u64 {
+/// Preferred prefill chunk rung reserved by an off-ledger streamed load (e.g. Mistral 5, GLM-5, or MLX engine)
+/// using the same ascending incremental walk as `streamedLedgerArenaChunk` over `warmChunkPeakBytes`.
+pub fn streamedOffLedgerArenaChunk(config: *const model_mod.ModelConfig) u32 {
+    var bbuf: [256]u8 = undefined;
+    const b: bills_ledger.ChunkBounds = switch (bills_ledger.prefillChunkBounds(&bbuf, config)) {
+        .bounds => |bounds| bounds,
+        .refused => return bills_policy.PREFILL_CHUNK_LADDER[bills_policy.PREFILL_CHUNK_LADDER.len - 1],
+    };
+    if (bills_ledger.ledgerArch(config) or !bills_ledger.isStreamedExperts(config)) return b.min;
+    if (b.min_given or b.min >= b.max or config.expert_cache_bytes == 0 or config.expert_cache_slots <= 2) return b.min;
+    const per_slot = config.expert_cache_bytes / config.expert_cache_slots;
+    if (config.expert_shape.layer_floor_bytes > 0) {
+        const layers: u64 = @intCast(config.expertLayerCount());
+        if (config.expert_cache_bytes -| per_slot < layers *| config.expert_shape.layer_floor_bytes) return b.min;
+    }
     const kv = bills_policy.defaultKvBits(config);
-    const chunk = streamedLedgerArenaChunk(config);
+    const floor_arena = warmChunkPeakBytes(config, kv, b.min);
+    const cap = bills_ledger.streamedPreferredChunkCap(b);
+    return ascendStreamedArenaChunk(config, b, cap, false, floor_arena, floor_arena, kv, per_slot);
+}
+
+/// Effective GPU memory ceiling capped by `--memory-budget-gb` / `memory_budget_gb` when set on `config`.
+pub const effectiveCeilingForConfig = bills_policy.effectiveCeilingForConfig;
+pub const effectiveCeilingForConfigWithOthers = bills_policy.effectiveCeilingForConfigWithOthers;
+pub const otherModelsPromised = bills_policy.otherModelsPromised;
+
+/// Arena bytes reserved beside a static-bill ledger load for a precomputed `chunk` rung.
+pub fn ledgerArenaFloorBytesForChunk(config: *const model_mod.ModelConfig, chunk: u32) u64 {
+    const kv = bills_policy.defaultKvBits(config);
     const unaliased = warmChunkPeakBytes(config, kv, chunk);
     if (!bills_ledger.canTailAliasNow(config)) return unaliased;
     var bbuf: [256]u8 = undefined;
@@ -129,6 +174,16 @@ pub fn ledgerArenaFloorBytes(config: *const model_mod.ModelConfig) u64 {
     };
     const base_floor = if (chunk == base_chunk) unaliased else warmChunkPeakBytes(config, kv, base_chunk);
     return bills_ledger.tailAliasedArenaBytes(config, unaliased, base_floor, base_floor);
+}
+
+/// Arena bytes reserved beside a static-bill ledger load before load-time plan recording:
+/// `warmFloorChunkBytes` (`b.min`) on resident/pinned/floor loads, or `streamedLedgerArenaChunk(config)`
+/// on streamed static-bill loads so marginal expert slots do not displace a wider prefill chunk rung (#1156).
+/// On tail-aliasing streamed Cooler loads (`canTailAliasNow`, e.g. sole-owner DSv4.1 STQ with CED), returns the
+/// conservative post-aliasing net arena bytes (`tailAliasedArenaBytes`) matching `ArenaHost.mount(..., .within_wide)`
+/// so `--memory-budget-gb` does not double-bill decoder expert slabs that alias into the wide arena tail (#1207).
+pub fn ledgerArenaFloorBytes(config: *const model_mod.ModelConfig) u64 {
+    return ledgerArenaFloorBytesForChunk(config, streamedLedgerArenaChunk(config));
 }
 
 /// What a load on the ledger commits beside its weights and slots that is known before it loads: the bill's margin,
@@ -527,7 +582,7 @@ fn contextFits(config: *const model_mod.ModelConfig, ctx: u32, kv_bits: u64, bud
 /// The sizer's width for this model right now, without pinning it: the same inputs `pinPrefillChunk` reads.
 pub fn sizerPrefillChunkNow(config: *const model_mod.ModelConfig) u32 {
     const active_now: usize = gpu_mem.activeBytes();
-    const ceiling = bills_machine.currentGpuMemoryCeiling(active_now);
+    const ceiling = effectiveCeilingForConfig(config, bills_machine.currentGpuMemoryCeiling(active_now));
     const active_mem: usize = bills_machine.promisedActive(active_now, config);
     const kv_bits: u64 = bills_policy.defaultKvBits(config);
     const hot_cache_ask = if (config.longCtxGated()) bills_policy.resolvedPrefixCacheMemFor(config) else bills_policy.legacyPrefixCacheAsk(config);
@@ -549,7 +604,7 @@ pub fn ledgerDesiredBudget(config: *const model_mod.ModelConfig, held_bytes: u64
 pub fn pinPrefillChunk(config: *model_mod.ModelConfig) u32 {
     if (config.pinned_prefill_chunk == 0) {
         const active_now: usize = gpu_mem.activeBytes();
-        const ceiling = bills_machine.currentGpuMemoryCeiling(active_now);
+        const ceiling = effectiveCeilingForConfig(config, bills_machine.currentGpuMemoryCeiling(active_now));
         // A pin outlives any lease: the lent decoder pools are in use (`promisedActive`).
         const active_mem: usize = bills_machine.promisedActive(active_now, config);
         const kv_bits: u64 = bills_policy.defaultKvBits(config);
@@ -664,7 +719,7 @@ pub fn ssdFirstSessionKvBytes(config: *const model_mod.ModelConfig, kv_bits: u64
 /// The context the RAM-first clamp bills, through the one shared pure resolver.
 pub fn ramFirstContextForLoad(config: *const model_mod.ModelConfig, kv_bits: u64, active_mem: u64, chunk: u32) u32 {
     // The reading the advertised context is priced on (`computeMemoryContext`).
-    const ceiling = bills_machine.currentGpuMemoryCeiling(active_mem);
+    const ceiling = effectiveCeilingForConfig(config, bills_machine.currentGpuMemoryCeiling(active_mem));
     if (bills_policy.billedAutoContext(config)) return bills_policy.billedAdvertisedContext(config, memoryContextAtChunk(config, kv_bits, ceiling, active_mem, chunk));
     return bills_policy.resolvedContextForLoad(
         bills_policy.manualContext(config),
@@ -706,7 +761,7 @@ pub fn oneSessionFor(config: *const model_mod.ModelConfig, kv_bits: u64, ceiling
 /// A context pinned at load outlives any lease: the lent decoder pools are in use (`promisedActive`).
 pub fn computeMemoryContext(config: *const model_mod.ModelConfig) u32 {
     const active_mem: usize = gpu_mem.activeBytes();
-    return memoryContextAt(config, bills_machine.currentGpuMemoryCeiling(active_mem), bills_machine.promisedActive(active_mem, config));
+    return memoryContextAt(config, effectiveCeilingForConfig(config, bills_machine.currentGpuMemoryCeiling(active_mem)), bills_machine.promisedActive(active_mem, config));
 }
 
 /// `computeMemoryContext` at one reading of the ceiling and MLX's active memory.

@@ -489,7 +489,7 @@ test "tune_host: interrupted duplex closes the group and joins its sender" {
     var group = DpGroup{ .allocator = t.allocator, .rank = 0, .world = 2, .peers = try t.allocator.dupe(Fd, pair[0..1]) };
     defer group.deinit();
     try option(pair[0], c.SOL.SOCKET, c.SO.NOSIGPIPE, @as(c_int, 1));
-    try timeout(pair[0], 2);
+    try timeout(pair[0], 0.1);
     try send(pair[1], &header(1, 1, 'S', 1 << 20, "[[\"grad\", \"<f4\", [262144]]]"));
     try t.expectEqual(0, c.shutdown(pair[1], c.SHUT.WR));
     const data = try t.allocator.alloc(f32, 262144);

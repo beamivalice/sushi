@@ -1314,8 +1314,9 @@ fn execCollective(
     if (core.dryOn()) {
         try route.submit();
         var dst_bytes: []u8 = undefined;
+        // `storage.dryScratch` already hands out zeroed memory (lazy anonymous mmap >= 64 KiB);
+        // calling `@memset` here faults and zeros hundreds of MB per dry TP probe for no reason.
         const y = route.hostFilled(dt, out_dims[0..ndim], &dst_bytes) orelse return error.OutOfMemory;
-        @memset(dst_bytes, 0);
         return .{ .result = y, .owns_result = true, .active = true };
     }
 

@@ -2,11 +2,26 @@
 //! (matching `wide_residual.py` and `_all_reduce_wide_residual_cutedsl.py`).
 const std = @import("std");
 const api = @import("../tensor/api.zig");
+const custom = @import("../tensor/metallib_custom.zig");
 const Arr = api.Arr;
 const mlp = @import("mistral5_mlp.zig");
 const kernel = mlp.kernel;
 
 pub const max_dim: c_int = 8192;
+
+pub const fused_write_read_enabled = true;
+
+pub const PendingWrite = struct {
+    update: Arr,
+    extra: ?Arr = null,
+    wr: Arr,
+    ret: Arr,
+
+    pub fn deinit(self: *PendingWrite) void {
+        api.free(self.update);
+        if (self.extra) |e| api.free(e);
+    }
+};
 
 fn sigmoid(x: f32) f32 {
     return 1 / (1 + @exp(-x));
@@ -49,6 +64,8 @@ pub fn readCpu(x: []const f32, logits: [3]f32, weight: []const f32, eps: f32, ou
 const msl = @import("msl.zig").wide_res;
 pub const write_source = msl.write_source;
 pub const read_source = msl.read_source;
+pub const write_read_source = msl.write_read_source;
+pub const write_read_spec = msl.write_read_spec;
 pub const specs = msl.specs;
 
 fn shape(x: Arr) ![2]c_int {
@@ -104,16 +121,25 @@ pub fn read(streams: Arr, first: Read, shortcut: ?Read) !Arr {
 }
 
 pub fn readRotated(streams: Arr, first: Read, shortcut: ?Read, rotate_first: bool, rotate_second: bool) !Arr {
-    return readImpl(streams, first, shortcut, rotate_first, rotate_second, false);
+    return readImpl(streams, first, shortcut, rotate_first, rotate_second, 0, false);
+}
+
+/// Bit 0 of `rot_extra` appends H128-rotated `first` after the plain output(s);
+/// bit 1 (requires `shortcut != null`) appends H128-rotated `shortcut`.
+pub fn readWithExtra(streams: Arr, first: Read, shortcut: ?Read, rotate_first: bool, rotate_second: bool, rot_extra: i32) !Arr {
+    return readImpl(streams, first, shortcut, rotate_first, rotate_second, rot_extra, false);
 }
 
 pub fn readQuantized(streams: Arr, first: Read) !mlp.fast6.QuantizedActivation {
-    return readImpl(streams, first, null, true, false, true);
+    return readImpl(streams, first, null, true, false, 0, true);
 }
 
-fn readImpl(streams: Arr, first: Read, shortcut: ?Read, rotate_first: bool, rotate_second: bool, comptime quant: bool) !(if (quant) mlp.fast6.QuantizedActivation else Arr) {
+fn validateReadArgs(streams: Arr, first: Read, shortcut: ?Read, rotate_first: bool, rotate_second: bool, rot_extra: i32) !struct { rows: c_int, d: c_int, n_out: c_int, second: Read } {
     const rows, const d = try shape(streams);
-    if ((rotate_first or rotate_second) and @rem(d, 128) != 0) return error.TensorShape;
+    if (rot_extra < 0 or rot_extra > 3) return error.TensorShape;
+    if ((rot_extra & 1) != 0 and rotate_first) return error.TensorShape;
+    if ((rot_extra & 2) != 0 and (shortcut == null or rotate_second)) return error.TensorShape;
+    if ((rotate_first or rotate_second or rot_extra != 0) and @rem(d, 128) != 0) return error.TensorShape;
     if (rotate_second and shortcut == null) return error.TensorShape;
     const second = shortcut orelse first;
     for ([_]Read{ first, second }) |r| {
@@ -121,18 +147,61 @@ fn readImpl(streams: Arr, first: Read, shortcut: ?Read, rotate_first: bool, rota
         try mlp.check(r.weight, .bfloat16, &.{d});
         if (!(r.eps > 0)) return error.TensorShape;
     }
-    var cfg = readConfig(rows, d);
-    if (!quant) try cfg.addOutput(if (shortcut != null) &.{ 2, rows, d } else &.{ rows, d }, .bfloat16);
+    const n_out: c_int = (if (shortcut != null) @as(c_int, 2) else 1) +
+        @as(c_int, @intFromBool((rot_extra & 1) != 0)) +
+        @as(c_int, @intFromBool((rot_extra & 2) != 0));
+    return .{ .rows = rows, .d = d, .n_out = n_out, .second = second };
+}
+
+fn readImpl(streams: Arr, first: Read, shortcut: ?Read, rotate_first: bool, rotate_second: bool, rot_extra: i32, comptime quant: bool) !(if (quant) mlp.fast6.QuantizedActivation else Arr) {
+    if (quant and rot_extra != 0) return error.TensorShape;
+    const v = try validateReadArgs(streams, first, shortcut, rotate_first, rotate_second, rot_extra);
+    var cfg = readConfig(v.rows, v.d);
+    if (!quant) try cfg.addOutput(if (v.n_out > 1) &.{ v.n_out, v.rows, v.d } else &.{ v.rows, v.d }, .bfloat16);
     try cfg.addTemplate("ROTATE0", .{ .boolean = rotate_first });
     try cfg.addTemplate("ROTATE1", .{ .boolean = rotate_second });
-    try cfg.addTemplate("D", .{ .int = d });
+    try cfg.addTemplate("D", .{ .int = v.d });
     try cfg.addTemplate("EPS", .{ .int = @bitCast(first.eps) });
-    try cfg.addTemplate("EPS2", .{ .int = @bitCast(second.eps) });
+    try cfg.addTemplate("EPS2", .{ .int = @bitCast(v.second.eps) });
     try cfg.addTemplate("DUAL", .{ .boolean = shortcut != null });
-    const inputs = [_]Arr{ streams, first.logits, first.weight, second.logits, second.weight };
+    try cfg.addTemplate("ROT_EXTRA", .{ .int = rot_extra });
+    const inputs = [_]Arr{ streams, first.logits, first.weight, v.second.logits, v.second.weight };
     const k = try kernel(specs[1]);
-    if (quant) return mlp.launchQuantized(k, &inputs, &cfg, rows, d);
+    if (quant) return mlp.launchQuantized(k, &inputs, &cfg, v.rows, v.d);
     return api.launch1(k, &inputs, &cfg);
+}
+
+/// Fused in-place stream update followed immediately by `readWithExtra` in one launch.
+pub fn writeReadRotated(streams: Arr, p: PendingWrite, max_forget: f32, first: Read, shortcut: ?Read, rotate_first: bool, rotate_second: bool, rot_extra: i32) !Arr {
+    if (!(max_forget >= 0 and max_forget <= 1) or !std.math.isFinite(max_forget)) return error.TensorShape;
+    const v = try validateReadArgs(streams, first, shortcut, rotate_first, rotate_second, rot_extra);
+    try mlp.check(p.update, .bfloat16, &.{ v.rows, v.d });
+    if (p.extra) |e| try mlp.check(e, .bfloat16, &.{ v.rows, v.d });
+    try mlp.check(p.wr, .float32, &.{3});
+    try mlp.check(p.ret, .float32, &.{3});
+    var cfg = readConfig(v.rows, v.d);
+    try cfg.addOutput(&.{ v.rows, 3 * v.d }, .float32);
+    const out_shape = [_]c_int{ v.n_out, v.rows, v.d };
+    const out_slice = if (v.n_out > 1) out_shape[0..3] else out_shape[1..3];
+    try cfg.addOutput(out_slice, .bfloat16);
+    try cfg.addTemplate("ROTATE0", .{ .boolean = rotate_first });
+    try cfg.addTemplate("ROTATE1", .{ .boolean = rotate_second });
+    try cfg.addTemplate("D", .{ .int = v.d });
+    try cfg.addTemplate("MAX_FORGET", .{ .int = @bitCast(max_forget) });
+    try cfg.addTemplate("EXTRA", .{ .boolean = p.extra != null });
+    try cfg.addTemplate("EPS", .{ .int = @bitCast(first.eps) });
+    try cfg.addTemplate("EPS2", .{ .int = @bitCast(v.second.eps) });
+    try cfg.addTemplate("DUAL", .{ .boolean = shortcut != null });
+    try cfg.addTemplate("ROT_EXTRA", .{ .int = rot_extra });
+    const out = api.core_mod.handle(try api.core_mod.fresh(.bfloat16, out_slice));
+    errdefer api.free(out);
+    const inputs = [_]Arr{ p.update, p.extra orelse p.update, p.wr, p.ret, first.logits, first.weight, v.second.logits, v.second.weight };
+    try api.launchInPlace(try kernel(write_read_spec), &inputs, &cfg, &.{ streams, out });
+    return out;
+}
+
+pub fn writeReadout(streams: Arr, p: PendingWrite, final: Read, max_forget: f32) !Arr {
+    return writeReadRotated(streams, p, max_forget, final, null, false, false, 0);
 }
 
 pub fn wideResidualReadout(streams: Arr, final: Read) !Arr {
@@ -301,6 +370,47 @@ test "mistral5 Fast6 producers match H128 A8 including padding and zero rows" {
     try expectQuantized(act, try mlp.activateScaledQuantized(up, 7.5));
 }
 
+test "mistral5 wide read D=8192 covers 3rd vector iteration dual and quantized" {
+    try api.requireGpu();
+    const was = api.engine.enabled;
+    api.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was);
+    const scope = api.enter(api.stream());
+    defer scope.end();
+
+    const n = 9;
+    const d = 8192;
+    var x: [n][3 * d]f32 = @splat(@splat(0));
+    for (&x, 0..) |*row, r| @memset(row[0..d], if (r % 2 == 0) 2 else -2);
+    const streams = try api.newData(&x, &.{ n, 3 * d }, .float32);
+    defer api.free(streams);
+    const logits = try api.zeros(&.{3}, .float32);
+    defer api.free(logits);
+    var weights: [2]Arr = @splat(api.none);
+    defer for (weights) |weight| api.free(weight);
+    var w: [d]f32 = undefined;
+    inline for (0..2) |s| {
+        for (&w, 0..) |*v, i| v.* = @floatFromInt(1 + 16 * s + i % 13);
+        const f = try api.newData(&w, &.{d}, .float32);
+        defer api.free(f);
+        weights[s] = try api.astype(f, .bfloat16);
+    }
+    const first: Read = .{ .logits = logits, .weight = weights[0], .eps = 1e-5 };
+    const second: Read = .{ .logits = logits, .weight = weights[1], .eps = 1e-5 };
+    const y = try read(streams, first, second);
+    defer api.free(y);
+    const yf = try api.astype(y, .float32);
+    defer api.free(yf);
+    try api.synchronize(api.stream());
+    for (try api.data(f32, yf), 0..) |v, i| {
+        const weight: f32 = @floatFromInt(1 + 16 * (i / (n * d)) + i % d % 13);
+        try std.testing.expectEqual(if (i / d % n % 2 == 0) weight else -weight, v);
+    }
+    const plain = try read(streams, first, null);
+    defer api.free(plain);
+    try expectQuantized(plain, try readQuantized(streams, first));
+}
+
 fn expectQuantized(plain: Arr, actual: mlp.fast6.QuantizedActivation) !void {
     defer actual.deinit();
     const expected = try mlp.fast6.quantizeRowsG1(api.stream(), plain);
@@ -310,4 +420,57 @@ fn expectQuantized(plain: Arr, actual: mlp.fast6.QuantizedActivation) !void {
         try std.testing.expectEqualSlices(c_int, api.getShape(a), api.getShape(b));
         try std.testing.expectEqualSlices(u8, try api.data(u8, a), try api.data(u8, b));
     }
+}
+
+test "mistral5 wide_read ROT_EXTRA and write_read_spec resolve cleanly" {
+    var resolved: custom.Resolved = undefined;
+    try std.testing.expect(custom.resolveSpecs(
+        &specs,
+        "sushi_mistral5_wide_read",
+        &.{
+            .{ .name = "streams", .dtype = .float32 },
+            .{ .name = "logits", .dtype = .float32 },
+            .{ .name = "weight", .dtype = .bfloat16 },
+            .{ .name = "logits2", .dtype = .float32 },
+            .{ .name = "weight2", .dtype = .bfloat16 },
+        },
+        &.{.bfloat16},
+        &.{
+            .{ .name = "ROTATE0", .value = .{ .boolean = false } },
+            .{ .name = "ROTATE1", .value = .{ .boolean = false } },
+            .{ .name = "D", .value = .{ .int = 5632 } },
+            .{ .name = "EPS", .value = .{ .int = @bitCast(@as(f32, 1e-5)) } },
+            .{ .name = "EPS2", .value = .{ .int = @bitCast(@as(f32, 1e-5)) } },
+            .{ .name = "DUAL", .value = .{ .boolean = true } },
+            .{ .name = "ROT_EXTRA", .value = .{ .int = 3 } },
+        },
+        &resolved,
+    ));
+    const wr_specs = [_]custom.KernelSpec{write_read_spec};
+    try std.testing.expect(custom.resolveSpecs(
+        &wr_specs,
+        "sushi_mistral5_wide_write_read",
+        &.{
+            .{ .name = "update", .dtype = .bfloat16 },
+            .{ .name = "extra", .dtype = .bfloat16 },
+            .{ .name = "wr", .dtype = .float32 },
+            .{ .name = "ret", .dtype = .float32 },
+            .{ .name = "logits", .dtype = .float32 },
+            .{ .name = "weight", .dtype = .bfloat16 },
+            .{ .name = "logits2", .dtype = .float32 },
+            .{ .name = "weight2", .dtype = .bfloat16 },
+        },
+        &.{ .float32, .bfloat16 },
+        &.{
+            .{ .name = "ROTATE0", .value = .{ .boolean = true } },
+            .{ .name = "ROTATE1", .value = .{ .boolean = false } },
+            .{ .name = "D", .value = .{ .int = 5632 } },
+            .{ .name = "EXTRA", .value = .{ .boolean = true } },
+            .{ .name = "EPS", .value = .{ .int = @bitCast(@as(f32, 1e-5)) } },
+            .{ .name = "EPS2", .value = .{ .int = @bitCast(@as(f32, 1e-5)) } },
+            .{ .name = "DUAL", .value = .{ .boolean = true } },
+            .{ .name = "ROT_EXTRA", .value = .{ .int = 2 } },
+        },
+        &resolved,
+    ));
 }

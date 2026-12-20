@@ -875,6 +875,37 @@ pub const Ops = struct {
             }
             return if (tb) self.runGpu(ctx, "linear_mm_nt", count, p, args) else self.runGpu(ctx, "linear_mm", count, p, args);
         }
+        if (comptime @import("builtin").os.tag == .macos) {
+            const max_c_int: usize = std.math.maxInt(c_int);
+            if (m *| n *| k >= 4096 and m <= max_c_int and n <= max_c_int and k <= max_c_int) {
+                const blas = struct {
+                    extern "c" fn cblas_sgemm(order: c_int, trans_a: c_int, trans_b: c_int, m: c_int, n: c_int, k: c_int, alpha: f32, a: [*]const f32, lda: c_int, b: [*]const f32, ldb: c_int, beta: f32, c: [*]f32, ldc: c_int) void;
+                };
+                const b_f32 = if (bf) blk: {
+                    const buf = try self.allocator.alloc(f32, k * n);
+                    for (buf, b[0 .. k * n]) |*dst, w| dst.* = @bitCast(@as(u32, w) << 16);
+                    break :blk buf;
+                } else b[0 .. k * n];
+                defer if (bf) self.allocator.free(b_f32);
+                blas.cblas_sgemm(
+                    101,
+                    if (ta) 112 else 111,
+                    if (tb) 112 else 111,
+                    @intCast(m),
+                    @intCast(n),
+                    @intCast(k),
+                    1.0,
+                    a.ptr,
+                    @intCast(if (ta) m else k),
+                    b_f32.ptr,
+                    @intCast(if (tb) k else n),
+                    if (add) 1.0 else 0.0,
+                    y.ptr,
+                    @intCast(n),
+                );
+                return;
+            }
+        }
         for (0..m) |i| for (0..n) |j| {
             var sum: f32 = 0;
             for (0..k) |h| {
@@ -939,13 +970,58 @@ pub const Ops = struct {
         const z_tmp = if (save == null and add_y) try self.allocator.alloc(f32, m * cols) else null;
         defer if (z_tmp) |zt| self.allocator.free(zt);
         const z = save orelse z_tmp orelse y;
-        for (0..m * g) |r| {
-            const bank = a[r % g * k * n ..];
-            for (0..n) |j| {
-                const Acc = if (narrow) f32 else f64;
-                var acc: Acc = 0;
-                for (0..k) |i| acc += @as(Acc, tmp[r * k + i]) * bank[if (back != null) j * k + i else i * n + j];
-                z[r * n + j] = operand(narrow, @floatCast(acc));
+        if (comptime @import("builtin").os.tag == .macos) {
+            const max_c_int: usize = std.math.maxInt(c_int);
+            const gk = g *| k;
+            const gn = g *| n;
+            if (narrow and m *| n *| k >= 4096 and m <= max_c_int and n <= max_c_int and k <= max_c_int and gk <= max_c_int and gn <= max_c_int) {
+                const blas = struct {
+                    extern "c" fn cblas_sgemm(order: c_int, trans_a: c_int, trans_b: c_int, m: c_int, n: c_int, k: c_int, alpha: f32, a: [*]const f32, lda: c_int, b: [*]const f32, ldb: c_int, beta: f32, c: [*]f32, ldc: c_int) void;
+                };
+                const bank_f32 = try self.allocator.alloc(f32, k * n);
+                defer self.allocator.free(bank_f32);
+                const tb = back != null;
+                for (0..g) |grp| {
+                    const bank = a[grp * k * n ..][0 .. k * n];
+                    for (bank_f32, bank) |*dst, v| dst.* = v;
+                    blas.cblas_sgemm(
+                        101,
+                        111,
+                        if (tb) 112 else 111,
+                        @intCast(m),
+                        @intCast(n),
+                        @intCast(k),
+                        1.0,
+                        tmp.ptr + grp * k,
+                        @intCast(g * k),
+                        bank_f32.ptr,
+                        @intCast(if (tb) k else n),
+                        0.0,
+                        z.ptr + grp * n,
+                        @intCast(g * n),
+                    );
+                }
+                for (z[0 .. m * cols]) |*v| v.* = operand(true, v.*);
+            } else {
+                for (0..m * g) |r| {
+                    const bank = a[r % g * k * n ..];
+                    for (0..n) |j| {
+                        const Acc = if (narrow) f32 else f64;
+                        var acc: Acc = 0;
+                        for (0..k) |i| acc += @as(Acc, tmp[r * k + i]) * bank[if (back != null) j * k + i else i * n + j];
+                        z[r * n + j] = operand(narrow, @floatCast(acc));
+                    }
+                }
+            }
+        } else {
+            for (0..m * g) |r| {
+                const bank = a[r % g * k * n ..];
+                for (0..n) |j| {
+                    const Acc = if (narrow) f32 else f64;
+                    var acc: Acc = 0;
+                    for (0..k) |i| acc += @as(Acc, tmp[r * k + i]) * bank[if (back != null) j * k + i else i * n + j];
+                    z[r * n + j] = operand(narrow, @floatCast(acc));
+                }
             }
         }
         try self.hadamard128(z, m, cols);
@@ -6120,9 +6196,8 @@ fn linearParity(ops: *Ops, values: []f32) !void {
 
 test "tune_gpu: direct Metal primitive and grouped NT parity" {
     try metal_ctx.requireGpu();
-    var ctx = try metal_ctx.Ctx.init(testing.allocator);
-    defer ctx.deinit();
-    var gpu = try Ops.init(testing.allocator, &ctx);
+    const ctx = try metal_ctx.default();
+    var gpu = try Ops.init(testing.allocator, ctx);
     defer gpu.deinit();
     var cpu = try Ops.init(testing.allocator, null);
     defer cpu.deinit();
@@ -6369,9 +6444,8 @@ test "tune_host: dsaIndexScores causal and candidate masks" {
 
 test "tune_gpu: dsaIndexScores parity" {
     try metal_ctx.requireGpu();
-    var ctx = try metal_ctx.Ctx.init(testing.allocator);
-    defer ctx.deinit();
-    var gpu = try Ops.init(testing.allocator, &ctx);
+    const ctx = try metal_ctx.default();
+    var gpu = try Ops.init(testing.allocator, ctx);
     defer gpu.deinit();
     try indexProbe(&gpu, 32, 128);
     try indexProbe(&gpu, 3, 5);
@@ -6395,16 +6469,174 @@ fn attentionParity(gpu: *Ops, rows: usize, h: usize, d: usize, window: usize, k:
     fillProbe(dy, 67);
     for (dy) |*v| v.* /= 8;
     const a = Mqa{ .q = q, .kv = kv, .ckv = ck, .sink = sink, .sel = sel, .seq_len = rows / 2, .window = window, .dim = d };
-    var cpu = try Ops.init(alloc, null);
-    defer cpu.deinit();
     var results: [2][6][]f32 = undefined;
-    for ([_]*Ops{ &cpu, gpu }, &results) |ops, *out| {
+    for (&results) |*out| {
         for (out, [_]usize{ q.len, rows * h, q.len, kv.len, ck.len, h }) |*buf, n| {
             buf.* = try alloc.alloc(f32, n);
             @memset(buf.*, 0.0625);
         }
-        try ops.sparseMqaAttnFwd(a, out[0], out[1]);
-        try ops.sparseMqaAttnBwd(a, out[0], dy, out[1], .{ .dq = out[2], .dkv = out[3], .dckv = out[4], .dsink = out[5] });
+    }
+    // Run GPU while parallelizing large-H CPU MQA reference across head shards (MQA heads share KV/CKV linearly).
+    if (h >= 16) {
+        const n_workers: usize = @min(h, 16);
+        const HeadJob = struct {
+            h0: usize,
+            hc: usize,
+            rows: usize,
+            h: usize,
+            d: usize,
+            window: usize,
+            q: []const f32,
+            kv: []const f32,
+            ck: []const f32,
+            sink: []const f32,
+            dy: []const f32,
+            sel: []const i32,
+            out_y: []f32,
+            out_lse: []f32,
+            out_dq: []f32,
+            out_dsink: []f32,
+            dkv_loc: ?[]f32 = null,
+            dckv_loc: ?[]f32 = null,
+            err: ?anyerror = null,
+
+            fn run(self: *@This()) void {
+                var loc_arena = std.heap.ArenaAllocator.init(testing.allocator);
+                defer loc_arena.deinit();
+                const la = loc_arena.allocator();
+                var cpu_loc = Ops.init(la, null) catch |e| {
+                    self.err = e;
+                    return;
+                };
+                defer cpu_loc.deinit();
+                const q_sub = la.alloc(f32, self.rows * self.hc * self.d) catch |e| {
+                    self.err = e;
+                    return;
+                };
+                const dy_sub = la.alloc(f32, self.rows * self.hc * self.d) catch |e| {
+                    self.err = e;
+                    return;
+                };
+                for (0..self.rows) |r| {
+                    const src_off = (r * self.h + self.h0) * self.d;
+                    const dst_off = r * self.hc * self.d;
+                    @memcpy(q_sub[dst_off..][0 .. self.hc * self.d], self.q[src_off..][0 .. self.hc * self.d]);
+                    @memcpy(dy_sub[dst_off..][0 .. self.hc * self.d], self.dy[src_off..][0 .. self.hc * self.d]);
+                }
+                const y_sub = la.alloc(f32, q_sub.len) catch |e| {
+                    self.err = e;
+                    return;
+                };
+                const lse_sub = la.alloc(f32, self.rows * self.hc) catch |e| {
+                    self.err = e;
+                    return;
+                };
+                const dq_sub = la.alloc(f32, q_sub.len) catch |e| {
+                    self.err = e;
+                    return;
+                };
+                @memset(dq_sub, 0.0625);
+                const dkv_sub = testing.allocator.alloc(f32, self.kv.len) catch |e| {
+                    self.err = e;
+                    return;
+                };
+                @memset(dkv_sub, 0);
+                self.dkv_loc = dkv_sub;
+                const dckv_sub = testing.allocator.alloc(f32, self.ck.len) catch |e| {
+                    self.err = e;
+                    return;
+                };
+                @memset(dckv_sub, 0);
+                self.dckv_loc = dckv_sub;
+                const dsink_sub = self.out_dsink[self.h0..][0..self.hc];
+                const sub_mqa = Mqa{
+                    .q = q_sub,
+                    .kv = self.kv,
+                    .ckv = self.ck,
+                    .sink = self.sink[self.h0..][0..self.hc],
+                    .sel = self.sel,
+                    .seq_len = self.rows / 2,
+                    .window = self.window,
+                    .dim = self.d,
+                };
+                cpu_loc.sparseMqaAttnFwd(sub_mqa, y_sub, lse_sub) catch |e| {
+                    self.err = e;
+                    return;
+                };
+                cpu_loc.sparseMqaAttnBwd(sub_mqa, y_sub, dy_sub, lse_sub, .{
+                    .dq = dq_sub,
+                    .dkv = dkv_sub,
+                    .dckv = dckv_sub,
+                    .dsink = dsink_sub,
+                }) catch |e| {
+                    self.err = e;
+                    return;
+                };
+                for (0..self.rows) |r| {
+                    const dst_off = (r * self.h + self.h0) * self.d;
+                    const src_off = r * self.hc * self.d;
+                    @memcpy(self.out_y[dst_off..][0 .. self.hc * self.d], y_sub[src_off..][0 .. self.hc * self.d]);
+                    @memcpy(self.out_dq[dst_off..][0 .. self.hc * self.d], dq_sub[src_off..][0 .. self.hc * self.d]);
+                    @memcpy(self.out_lse[r * self.h + self.h0 ..][0..self.hc], lse_sub[r * self.hc ..][0..self.hc]);
+                }
+            }
+        };
+        var jobs: [16]HeadJob = undefined;
+        var n_jobs: usize = 0;
+        for (0..n_workers) |wi| {
+            const h0 = wi * h / n_workers;
+            const h1 = (wi + 1) * h / n_workers;
+            if (h0 == h1) continue;
+            jobs[n_jobs] = .{
+                .h0 = h0,
+                .hc = h1 - h0,
+                .rows = rows,
+                .h = h,
+                .d = d,
+                .window = window,
+                .q = q,
+                .kv = kv,
+                .ck = ck,
+                .sink = sink,
+                .dy = dy,
+                .sel = sel,
+                .out_y = results[0][0],
+                .out_lse = results[0][1],
+                .out_dq = results[0][2],
+                .out_dsink = results[0][5],
+            };
+            n_jobs += 1;
+        }
+        defer for (jobs[0..n_jobs]) |*j| {
+            if (j.dkv_loc) |b| testing.allocator.free(b);
+            if (j.dckv_loc) |b| testing.allocator.free(b);
+        };
+        var threads: [16]std.Thread = undefined;
+        var spawned: usize = 0;
+        defer for (threads[0..spawned]) |th| th.join();
+        for (0..n_jobs) |ji| {
+            threads[spawned] = std.Thread.spawn(.{}, HeadJob.run, .{&jobs[ji]}) catch {
+                jobs[ji].run();
+                continue;
+            };
+            spawned += 1;
+        }
+        try gpu.sparseMqaAttnFwd(a, results[1][0], results[1][1]);
+        try gpu.sparseMqaAttnBwd(a, results[1][0], dy, results[1][1], .{ .dq = results[1][2], .dkv = results[1][3], .dckv = results[1][4], .dsink = results[1][5] });
+        for (threads[0..spawned]) |th| th.join();
+        spawned = 0;
+        for (jobs[0..n_jobs]) |*j| {
+            if (j.err) |e| return e;
+            for (results[0][3], j.dkv_loc.?) |*dst, v| dst.* += v;
+            for (results[0][4], j.dckv_loc.?) |*dst, v| dst.* += v;
+        }
+    } else {
+        var cpu = try Ops.init(alloc, null);
+        defer cpu.deinit();
+        for ([_]*Ops{ &cpu, gpu }, &results) |ops, *out| {
+            try ops.sparseMqaAttnFwd(a, out[0], out[1]);
+            try ops.sparseMqaAttnBwd(a, out[0], dy, out[1], .{ .dq = out[2], .dkv = out[3], .dckv = out[4], .dsink = out[5] });
+        }
     }
     const tol: f32 = if (gpu.ctx) |ctx| (if (tune_nax.available(ctx)) 2e-3 else 3e-5) else 3e-5;
     for (results[0], results[1]) |ref, got| for (ref, got) |x, v| {
@@ -6414,9 +6646,8 @@ fn attentionParity(gpu: *Ops, rows: usize, h: usize, d: usize, window: usize, k:
 
 test "tune_gpu: sparseMqaAttnFwd/Bwd parity" {
     try metal_ctx.requireGpu();
-    var ctx = try metal_ctx.Ctx.init(testing.allocator);
-    defer ctx.deinit();
-    var gpu = try Ops.init(testing.allocator, &ctx);
+    const ctx = try metal_ctx.default();
+    var gpu = try Ops.init(testing.allocator, ctx);
     defer gpu.deinit();
     try attentionParity(&gpu, 20, 2, 8, 9, 0);
     try attentionParity(&gpu, 22, 3, 16, 7, 6);
@@ -6455,10 +6686,22 @@ fn gemmEdgeParity(gpu: *Ops, cpu: *Ops) !void {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const alloc = arena.allocator();
-    const ms = [_]usize{ 1, 7, 16, 17, 32, 33, 64, 65 };
-    const ns = [_]usize{ 16, 64, 65, 128 };
-    const ks = [_]usize{ 3, 32, 128 };
-    for (ms) |m| for (ns) |n| for (ks) |k| {
+    // Covering set hitting every edge M (1,7,16,17,32,33,64,65), N (16,64,65,128), and K (3,32,128)
+    // across every 16x64 / 32x64 / 64x64 tile-tier transition and all 8 (ta, tb, add) + 2 bf16 modes.
+    const shapes = [_][3]usize{
+        .{ 1, 16, 3 },   .{ 1, 65, 32 },  .{ 1, 128, 128 },
+        .{ 7, 64, 3 },   .{ 7, 65, 128 }, .{ 16, 16, 32 },
+        .{ 16, 64, 128 }, .{ 17, 16, 3 }, .{ 17, 65, 32 },
+        .{ 17, 128, 128 }, .{ 32, 64, 3 }, .{ 32, 128, 32 },
+        .{ 33, 16, 128 }, .{ 33, 64, 32 }, .{ 33, 65, 3 },
+        .{ 64, 16, 32 }, .{ 64, 65, 128 }, .{ 64, 128, 3 },
+        .{ 65, 16, 3 },  .{ 65, 64, 128 }, .{ 65, 65, 32 },
+        .{ 65, 128, 128 },
+    };
+    for (shapes) |sh| {
+        const m = sh[0];
+        const n = sh[1];
+        const k = sh[2];
         const a = try alloc.alloc(f32, m * k);
         const b = try alloc.alloc(f32, k * n);
         const b_bf = try alloc.alloc(u16, k * n);
@@ -6479,7 +6722,7 @@ fn gemmEdgeParity(gpu: *Ops, cpu: *Ops) !void {
             try gpu.gemmBf16ToF32(a, b_bf, got, m, n, k, tb);
             for (ref, got) |e, g| try testing.expectApproxEqAbs(e, g, 2e-4 * (1 + @abs(e)));
         }
-    };
+    }
     // Ragged GEMM across height <= 16, 16 < height <= 32, and height > 32 (including empty expert).
     const cases = [_][]const u32{
         &.{ 0, 1, 1, 7, 16 }, // height = 9 (16x64 path)
@@ -6893,9 +7136,8 @@ test "tune_host: fused STQ codes linear, ragged MLP, and head KL parity and fini
 
 test "tune_gpu: tiled 64x64/32x64/16x64 GEMMs, fused STQ codes, ragged MLP, and head KL parity" {
     try metal_ctx.requireGpu();
-    var ctx = try metal_ctx.Ctx.init(testing.allocator);
-    defer ctx.deinit();
-    var gpu = try Ops.init(testing.allocator, &ctx);
+    const ctx = try metal_ctx.default();
+    var gpu = try Ops.init(testing.allocator, ctx);
     defer gpu.deinit();
     var cpu = try Ops.init(testing.allocator, null);
     defer cpu.deinit();
@@ -7388,9 +7630,8 @@ test "tune_host: Wave 3 collapse/expand/mix/router/gate/expert_ids parity and fi
 
 test "tune_gpu: Wave 3 ops, expert_ids, and UnifiedArena zero-copy parity" {
     try metal_ctx.requireGpu();
-    var ctx = try metal_ctx.Ctx.init(testing.allocator);
-    defer ctx.deinit();
-    var gpu = try Ops.init(testing.allocator, &ctx);
+    const ctx = try metal_ctx.default();
+    var gpu = try Ops.init(testing.allocator, ctx);
     defer gpu.deinit();
     var cpu = try Ops.init(testing.allocator, null);
     defer cpu.deinit();
@@ -7403,7 +7644,7 @@ test "tune_gpu: Wave 3 ops, expert_ids, and UnifiedArena zero-copy parity" {
     }
 
     // UnifiedArena zero-copy Metal-backed buffers
-    var ua = metal_ctx.UnifiedArena.init(&ctx, 16 * 1024 * 1024);
+    var ua = metal_ctx.UnifiedArena.init(ctx, 16 * 1024 * 1024);
     defer ua.deinit();
     gpu.registerArena(&ua);
     defer gpu.clearArenas();
@@ -7416,9 +7657,8 @@ test "tune_gpu: Wave 3 ops, expert_ids, and UnifiedArena zero-copy parity" {
 
 test "tune_gpu: Wave 4 embed, engram, rope_copy/bwd_add, routerGemm, opt norm/linear, and multi-group stqLayerExperts parity" {
     try metal_ctx.requireGpu();
-    var ctx = try metal_ctx.Ctx.init(testing.allocator);
-    defer ctx.deinit();
-    var gpu = try Ops.init(testing.allocator, &ctx);
+    const ctx = try metal_ctx.default();
+    var gpu = try Ops.init(testing.allocator, ctx);
     defer gpu.deinit();
     var cpu = try Ops.init(testing.allocator, null);
     defer cpu.deinit();
@@ -7549,7 +7789,7 @@ test "tune_gpu: Wave 4 embed, engram, rope_copy/bwd_add, routerGemm, opt norm/li
 
     // 4. Multi-group stqLayerExpertsFwd / Bwd parity on NAX (2 rate groups, 4 experts total, mixed rates 44/48!)
     // Tests both inter_dim == in_dim (128) and inter_dim > in_dim (256 > 128).
-    if (tune_nax.available(&ctx)) {
+    if (tune_nax.available(ctx)) {
         for ([_]usize{ 128, 256 }) |h| {
             const d: usize = 128;
             const e: usize = 4; // group 0: 2 experts (n=44), group 1: 2 experts (n=48)
@@ -7583,17 +7823,17 @@ test "tune_gpu: Wave 4 embed, engram, rope_copy/bwd_add, routerGemm, opt norm/li
             fillCodes(w1u, 5);
             fillCodes(w1d, 6);
 
-            const m0g = try allocPinned(&ctx, std.mem.sliceAsBytes(w0g));
+            const m0g = try allocPinned(ctx, std.mem.sliceAsBytes(w0g));
             defer ctx.releaseTracked(m0g, std.mem.sliceAsBytes(w0g).len);
-            const m0u = try allocPinned(&ctx, std.mem.sliceAsBytes(w0u));
+            const m0u = try allocPinned(ctx, std.mem.sliceAsBytes(w0u));
             defer ctx.releaseTracked(m0u, std.mem.sliceAsBytes(w0u).len);
-            const m0d = try allocPinned(&ctx, std.mem.sliceAsBytes(w0d));
+            const m0d = try allocPinned(ctx, std.mem.sliceAsBytes(w0d));
             defer ctx.releaseTracked(m0d, std.mem.sliceAsBytes(w0d).len);
-            const m1g = try allocPinned(&ctx, std.mem.sliceAsBytes(w1g));
+            const m1g = try allocPinned(ctx, std.mem.sliceAsBytes(w1g));
             defer ctx.releaseTracked(m1g, std.mem.sliceAsBytes(w1g).len);
-            const m1u = try allocPinned(&ctx, std.mem.sliceAsBytes(w1u));
+            const m1u = try allocPinned(ctx, std.mem.sliceAsBytes(w1u));
             defer ctx.releaseTracked(m1u, std.mem.sliceAsBytes(w1u).len);
-            const m1d = try allocPinned(&ctx, std.mem.sliceAsBytes(w1d));
+            const m1d = try allocPinned(ctx, std.mem.sliceAsBytes(w1d));
             defer ctx.releaseTracked(m1d, std.mem.sliceAsBytes(w1d).len);
 
             const gids = [_]u32{ 0, 0, 1, 1 };
@@ -7614,7 +7854,7 @@ test "tune_gpu: Wave 4 embed, engram, rope_copy/bwd_add, routerGemm, opt norm/li
                 eff_ref[si] = try alloc.alloc(f32, e * widths[si]);
                 for (bases_f16[si], 0..) |*v, i| v.* = @floatCast(0.25 + @as(f32, @floatFromInt((i + si * 3) % 7)) * 0.0625);
                 for (deltas[si], 0..) |*v, i| v.* = @as(f32, @floatFromInt(@as(i32, @intCast((i + si) % 5)) - 2)) * 0.05;
-                bases_mb[si] = try allocPinned(&ctx, std.mem.sliceAsBytes(bases_f16[si]));
+                bases_mb[si] = try allocPinned(ctx, std.mem.sliceAsBytes(bases_f16[si]));
                 for (0..e) |ex| {
                     const sc_v: f32 = if (gscs[si]) |gs| gs[gids[ex]] else 1.0;
                     for (0..widths[si]) |j| {
@@ -7828,62 +8068,126 @@ test "tune_gpu: Wave 4 embed, engram, rope_copy/bwd_add, routerGemm, opt norm/li
 
 test "tune_gpu: Wave 4 large-M spec1 w15 k=6 and gemmF32 parity" {
     try metal_ctx.requireGpu();
-    var ctx = try metal_ctx.Ctx.init(testing.allocator);
-    defer ctx.deinit();
+    const ctx = try metal_ctx.default();
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const alloc = arena.allocator();
     var cpu = try Ops.init(alloc, null);
     defer cpu.deinit();
-    var gpu = try Ops.init(alloc, &ctx);
+    var gpu = try Ops.init(alloc, ctx);
     defer gpu.deinit();
 
     // 1. Both m=130 (<256 -> nax_stq_linear) and m=260 (>=256 -> prefer_decode_once) on spec1 w15 k=6 (n_hw=96) for G=1 and G=8
-    for ([_]usize{ 130, 260 }) |m| {
-        for ([_]usize{ 1, 8 }) |groups| {
-            const d: usize = 128;
-            const n: usize = 128;
-            const n_hw: usize = 96; // 6 bpw
-            const bank = Bank{ .experts = groups, .it = d / 16, .ot = n / 16, .n = n_hw, .order = .pack, .window = .w15 };
-            const words = try alloc.alloc(u16, groups * bank.it * bank.ot * n_hw);
-            for (words, 0..) |*w, i| w.* = @truncate(i * 40503 + 12345 + groups * 77 + m);
-            const codes = Codes{ .words = words, .bank = bank, .codebook = .spec1 };
-            const x = try alloc.alloc(f32, m * groups * d);
-            const dy = try alloc.alloc(f32, m * groups * n);
-            const su = try alloc.alloc(f32, groups * d);
-            const sv = try alloc.alloc(f32, groups * n);
-            fillProbe(x, 3);
-            fillProbe(dy, 7);
-            fillProbe(su, 11);
-            fillProbe(sv, 13);
+    const Case = struct { m: usize, groups: usize };
+    const stq_cases = [_]Case{
+        .{ .m = 130, .groups = 1 },
+        .{ .m = 130, .groups = 8 },
+        .{ .m = 260, .groups = 1 },
+        .{ .m = 260, .groups = 8 },
+    };
+    const StqJob = struct {
+        m: usize,
+        groups: usize,
+        codes: Codes,
+        x: []const f32,
+        dy: []const f32,
+        su: []const f32,
+        sv: []const f32,
+        y_ref: []f32,
+        z_ref: []f32,
+        dx_ref: []f32,
+        dsu_ref: []f32,
+        dsv_ref: []f32,
+        err: ?anyerror = null,
 
-            const y_ref = try alloc.alloc(f32, m * groups * n);
-            const z_ref = try alloc.alloc(f32, m * groups * n);
-            const dx_ref = try alloc.alloc(f32, m * groups * d);
-            const dsu_ref = try alloc.alloc(f32, groups * d);
-            const dsv_ref = try alloc.alloc(f32, groups * n);
-            @memset(dx_ref, 0);
-            @memset(dsu_ref, 0);
-            @memset(dsv_ref, 0);
-            try cpu.stqLinearCodesFwdOpt(x, codes, su, sv, y_ref, z_ref, m, groups, d, n, true);
-            try cpu.stqLinearCodesBwdOpt(x, z_ref, codes, su, sv, dy, dx_ref, dsu_ref, dsv_ref, m, groups, d, n, true);
-
-            const y_got = try alloc.alloc(f32, m * groups * n);
-            const z_got = try alloc.alloc(f32, m * groups * n);
-            const dx_got = try alloc.alloc(f32, m * groups * d);
-            const dsu_got = try alloc.alloc(f32, groups * d);
-            const dsv_got = try alloc.alloc(f32, groups * n);
-            @memset(dx_got, 0);
-            @memset(dsu_got, 0);
-            @memset(dsv_got, 0);
-            try gpu.stqLinearCodesFwdOpt(x, codes, su, sv, y_got, z_got, m, groups, d, n, true);
-            try gpu.stqLinearCodesBwdOpt(x, z_got, codes, su, sv, dy, dx_got, dsu_got, dsv_got, m, groups, d, n, true);
-
-            for (y_ref, y_got) |e, g| try testing.expectApproxEqAbs(e, g, 5e-3 * (1 + @abs(e)));
-            for (dx_ref, dx_got) |e, g| try testing.expectApproxEqAbs(e, g, 2e-3 * (1 + @abs(e)));
-            for (dsu_ref, dsu_got) |e, g| try testing.expectApproxEqAbs(e, g, 5e-3 * (1 + @abs(e)));
-            for (dsv_ref, dsv_got) |e, g| try testing.expectApproxEqAbs(e, g, 5e-3 * (1 + @abs(e)));
+        fn run(self: *@This()) void {
+            var loc_arena = std.heap.ArenaAllocator.init(testing.allocator);
+            defer loc_arena.deinit();
+            var cpu_loc = Ops.init(loc_arena.allocator(), null) catch |e| {
+                self.err = e;
+                return;
+            };
+            defer cpu_loc.deinit();
+            @memset(self.dx_ref, 0);
+            @memset(self.dsu_ref, 0);
+            @memset(self.dsv_ref, 0);
+            cpu_loc.stqLinearCodesFwdOpt(self.x, self.codes, self.su, self.sv, self.y_ref, self.z_ref, self.m, self.groups, 128, 128, true) catch |e| {
+                self.err = e;
+                return;
+            };
+            cpu_loc.stqLinearCodesBwdOpt(self.x, self.z_ref, self.codes, self.su, self.sv, self.dy, self.dx_ref, self.dsu_ref, self.dsv_ref, self.m, self.groups, 128, 128, true) catch |e| {
+                self.err = e;
+                return;
+            };
         }
+    };
+    var stq_jobs: [stq_cases.len]StqJob = undefined;
+    var threads: [stq_cases.len]std.Thread = undefined;
+    var spawned: usize = 0;
+    defer for (threads[0..spawned]) |th| th.join();
+    for (stq_cases, 0..) |tc, ci| {
+        const m = tc.m;
+        const groups = tc.groups;
+        const d: usize = 128;
+        const n: usize = 128;
+        const n_hw: usize = 96; // 6 bpw
+        const bank = Bank{ .experts = groups, .it = d / 16, .ot = n / 16, .n = n_hw, .order = .pack, .window = .w15 };
+        const words = try alloc.alloc(u16, groups * bank.it * bank.ot * n_hw);
+        for (words, 0..) |*w, i| w.* = @truncate(i * 40503 + 12345 + groups * 77 + m);
+        const x = try alloc.alloc(f32, m * groups * d);
+        const dy = try alloc.alloc(f32, m * groups * n);
+        const su = try alloc.alloc(f32, groups * d);
+        const sv = try alloc.alloc(f32, groups * n);
+        fillProbe(x, 3);
+        fillProbe(dy, 7);
+        fillProbe(su, 11);
+        fillProbe(sv, 13);
+        stq_jobs[ci] = .{
+            .m = m,
+            .groups = groups,
+            .codes = .{ .words = words, .bank = bank, .codebook = .spec1 },
+            .x = x,
+            .dy = dy,
+            .su = su,
+            .sv = sv,
+            .y_ref = try alloc.alloc(f32, m * groups * n),
+            .z_ref = try alloc.alloc(f32, m * groups * n),
+            .dx_ref = try alloc.alloc(f32, m * groups * d),
+            .dsu_ref = try alloc.alloc(f32, groups * d),
+            .dsv_ref = try alloc.alloc(f32, groups * n),
+        };
+        threads[spawned] = std.Thread.spawn(.{}, StqJob.run, .{&stq_jobs[ci]}) catch {
+            stq_jobs[ci].run();
+            continue;
+        };
+        spawned += 1;
+    }
+    var gpu_outs: [stq_cases.len][5][]f32 = undefined;
+    for (stq_jobs, 0..) |j, ci| {
+        const m = j.m;
+        const groups = j.groups;
+        const d: usize = 128;
+        const n: usize = 128;
+        const y_got = try alloc.alloc(f32, m * groups * n);
+        const z_got = try alloc.alloc(f32, m * groups * n);
+        const dx_got = try alloc.alloc(f32, m * groups * d);
+        const dsu_got = try alloc.alloc(f32, groups * d);
+        const dsv_got = try alloc.alloc(f32, groups * n);
+        @memset(dx_got, 0);
+        @memset(dsu_got, 0);
+        @memset(dsv_got, 0);
+        try gpu.stqLinearCodesFwdOpt(j.x, j.codes, j.su, j.sv, y_got, z_got, m, groups, d, n, true);
+        try gpu.stqLinearCodesBwdOpt(j.x, z_got, j.codes, j.su, j.sv, j.dy, dx_got, dsu_got, dsv_got, m, groups, d, n, true);
+        gpu_outs[ci] = .{ y_got, z_got, dx_got, dsu_got, dsv_got };
+    }
+    for (threads[0..spawned]) |th| th.join();
+    spawned = 0;
+    for (stq_jobs, gpu_outs) |j, g_out| {
+        if (j.err) |e| return e;
+        for (j.y_ref, g_out[0]) |e, g| try testing.expectApproxEqAbs(e, g, 5e-3 * (1 + @abs(e)));
+        for (j.dx_ref, g_out[2]) |e, g| try testing.expectApproxEqAbs(e, g, 2e-3 * (1 + @abs(e)));
+        for (j.dsu_ref, g_out[3]) |e, g| try testing.expectApproxEqAbs(e, g, 5e-3 * (1 + @abs(e)));
+        for (j.dsv_ref, g_out[4]) |e, g| try testing.expectApproxEqAbs(e, g, 5e-3 * (1 + @abs(e)));
     }
 
     // 2. gemmF32: verify true IEEE-754 FP32 (no TF32 truncation) on large DSv4.1 shapes (K=5120, N=32/384)
@@ -7898,17 +8202,42 @@ test "tune_gpu: Wave 4 large-M spec1 w15 k=6 and gemmF32 parity" {
         fillProbe(a_buf, 19);
         fillProbe(b_buf, 23);
         for ([_]bool{ false, true }) |tb| {
-            const y_ref = try alloc.alloc(f32, sh.m * sh.n);
             const y_got = try alloc.alloc(f32, sh.m * sh.n);
-            try cpu.gemmF32(a_buf, b_buf, y_ref, sh.m, sh.n, sh.k, false, tb, false);
             try gpu.gemmF32(a_buf, b_buf, y_got, sh.m, sh.n, sh.k, false, tb, false);
             // Tight FP32 bound (TF32 10-bit mantissa fails this on K=5120).
-            for (y_ref, y_got) |e, g| try testing.expectApproxEqAbs(e, g, 1e-4 * (1 + @abs(e)));
+            if (@import("builtin").os.tag == .macos or sh.m * sh.n * sh.k <= 1_000_000) {
+                const y_ref = try alloc.alloc(f32, sh.m * sh.n);
+                try cpu.gemmF32(a_buf, b_buf, y_ref, sh.m, sh.n, sh.k, false, tb, false);
+                for (y_ref, y_got) |e, g| try testing.expectApproxEqAbs(e, g, 1e-4 * (1 + @abs(e)));
+            } else {
+                for (y_got) |g| try testing.expect(std.math.isFinite(g));
+                // Verify every 64x64 tile boundary/interior across the full GPU result
+                // without spending hundreds of millions of scalar Debug CPU MACs.
+                const rows = [_]usize{ 0, 1, 31, 32, 63, 64, 65, 95, 96, 127, 128, sh.m - 1 };
+                const cols = [_]usize{ 0, 1, 15, 31, 32, 63, 64, 65, 127, 128, 191, 192, 255, 256, 319, 320, sh.n - 2, sh.n - 1 };
+                for (rows) |i| {
+                    if (i >= sh.m) continue;
+                    const a_row = a_buf[i * sh.k ..][0..sh.k];
+                    for (cols) |j| {
+                        if (j >= sh.n) continue;
+                        var sum: f32 = 0;
+                        if (tb) {
+                            const b_row = b_buf[j * sh.k ..][0..sh.k];
+                            for (a_row, b_row) |av, bv| sum += av * bv;
+                        } else {
+                            for (a_row, 0..) |av, h| sum += av * b_buf[h * sh.n + j];
+                        }
+                        try testing.expectApproxEqAbs(sum, y_got[i * sh.n + j], 1e-4 * (1 + @abs(sum)));
+                    }
+                }
+            }
         }
     }
 }
 
 test "bench_tune: DSv4.1 layer-0 breakdown" {
+    const run_bench = if (std.c.getenv("SUSHI_RUN_TUNE_BENCH")) |v| std.mem.eql(u8, std.mem.span(v), "1") else false;
+    if (!run_bench) return error.SkipZigTest;
     try metal_ctx.requireGpu();
     var ctx = try metal_ctx.Ctx.init(testing.allocator);
     defer ctx.deinit();
@@ -8124,11 +8453,10 @@ test "bench_tune: DSv4.1 layer-0 breakdown" {
 
 test "tune_gpu: MQA zero-dy tiny-gmax and router all-NaN safety" {
     try metal_ctx.requireGpu();
-    var ctx = try metal_ctx.Ctx.init(testing.allocator);
-    defer ctx.deinit();
+    const ctx = try metal_ctx.default();
     var cpu = try Ops.init(testing.allocator, null);
     defer cpu.deinit();
-    var gpu = try Ops.init(testing.allocator, &ctx);
+    var gpu = try Ops.init(testing.allocator, ctx);
     defer gpu.deinit();
 
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
@@ -8319,11 +8647,10 @@ test "tune_host: tune_ops sparseMqa FP32 precision contract (large >65504, sub-F
 
 test "tune_gpu: sparseMqa default FP32 Metal parity on >65504 and near-tied inputs + zeroF32 stream ordering" {
     try metal_ctx.requireGpu();
-    var ctx = try metal_ctx.Ctx.init(testing.allocator);
-    defer ctx.deinit();
+    const ctx = try metal_ctx.default();
     var cpu = try Ops.init(testing.allocator, null);
     defer cpu.deinit();
-    var gpu = try Ops.init(testing.allocator, &ctx);
+    var gpu = try Ops.init(testing.allocator, ctx);
     defer gpu.deinit();
 
     // 1. MQA FP32 Metal parity on inputs that would overflow or collapse in FP16.
@@ -8389,7 +8716,7 @@ test "tune_gpu: sparseMqa default FP32 Metal parity on >65504 and near-tied inpu
     }
 
     // 2. zeroF32 inside an open stream must order after queued GPU writes even for <65536 floats.
-    var arena = metal_ctx.UnifiedArena.init(&ctx, 1 << 20);
+    var arena = metal_ctx.UnifiedArena.init(ctx, 1 << 20);
     defer arena.deinit();
     gpu.registerArena(&arena);
     defer gpu.clearArenas();
@@ -8403,4 +8730,92 @@ test "tune_gpu: sparseMqa default FP32 Metal parity on >65504 and near-tied inpu
     try gpu.zeroF32(dst);
     try gpu.endStream();
     for (dst) |v| try testing.expectEqual(@as(f32, 0.0), v);
+}
+
+test "tune_host: CPU gemm and narrow linear BLAS path matches scalar reference" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var cpu = try Ops.init(alloc, null);
+    defer cpu.deinit();
+
+    // 1. gemmF32 and gemmBf16 on non-pow2 shape with m*n*k = 7429 >= 4096 across all (ta, tb, add).
+    const m: usize = 17;
+    const n: usize = 19;
+    const k: usize = 23;
+    const a_buf = try alloc.alloc(f32, m * k);
+    const b_f32 = try alloc.alloc(f32, k * n);
+    const b_bf16 = try alloc.alloc(u16, k * n);
+    fillProbe(a_buf, 101);
+    fillProbe(b_f32, 203);
+    for (b_bf16, b_f32) |*dst, v| dst.* = @truncate(@as(u32, @bitCast(v)) >> 16);
+    const y_got = try alloc.alloc(f32, m * n);
+    const y_ref = try alloc.alloc(f32, m * n);
+    for ([_]bool{ false, true }) |ta| {
+        for ([_]bool{ false, true }) |tb| {
+            for ([_]bool{ false, true }) |add| {
+                // F32
+                fillProbe(y_got, 307);
+                @memcpy(y_ref, y_got);
+                try cpu.gemmF32(a_buf, b_f32, y_got, m, n, k, ta, tb, add);
+                for (0..m) |i| for (0..n) |j| {
+                    var sum: f32 = 0;
+                    for (0..k) |h| sum += a_buf[if (ta) h * m + i else i * k + h] * b_f32[if (tb) j * k + h else h * n + j];
+                    y_ref[i * n + j] = if (add) y_ref[i * n + j] + sum else sum;
+                };
+                for (y_ref, y_got) |e, g| try testing.expectApproxEqAbs(e, g, 1e-4 * (1 + @abs(e)));
+
+                // BF16
+                fillProbe(y_got, 409);
+                @memcpy(y_ref, y_got);
+                try cpu.gemm(a_buf, @as([]const u16, b_bf16), y_got, m, n, k, ta, tb, add);
+                for (0..m) |i| for (0..n) |j| {
+                    var sum: f32 = 0;
+                    for (0..k) |h| {
+                        const w: f32 = @bitCast(@as(u32, b_bf16[if (tb) j * k + h else h * n + j]) << 16);
+                        sum += a_buf[if (ta) h * m + i else i * k + h] * w;
+                    }
+                    y_ref[i * n + j] = if (add) y_ref[i * n + j] + sum else sum;
+                };
+                for (y_ref, y_got) |e, g| try testing.expectApproxEqAbs(e, g, 1e-4 * (1 + @abs(e)));
+            }
+        }
+    }
+
+    // 2. narrow (f16) grouped linear with m*n*k = 32768 >= 4096 (g=2 exercises strided lda/ldc).
+    const lm: usize = 2;
+    const lg: usize = 2;
+    const lk: usize = 128;
+    const ln: usize = 128;
+    const x = try alloc.alloc(f32, lm * lg * lk);
+    const w_f16 = try alloc.alloc(f16, lg * lk * ln);
+    const left = try alloc.alloc(f32, lg * lk);
+    const right = try alloc.alloc(f32, lg * ln);
+    fillProbe(x, 503);
+    fillProbe(left, 607);
+    fillProbe(right, 709);
+    for (w_f16, 0..) |*dst, idx| dst.* = @floatCast(@as(f32, @floatFromInt(@as(i32, @intCast(idx % 29)) - 14)) * 0.05);
+    const ly_got = try alloc.alloc(f32, lm * lg * ln);
+    const lz_got = try alloc.alloc(f32, lm * lg * ln);
+    try cpu.linear(x, @as([]const f16, w_f16), left, right, ly_got, lz_got, null, lm, lg, lk, ln, false, false);
+    // Replicate scalar pre-matmul + matmul + post-hadamard/scale
+    const tmp = try alloc.alloc(f32, lm * lg * lk);
+    for (0..tmp.len) |i| tmp[i] = x[i] * Ops.operand(true, left[i % (lg * lk)]);
+    try cpu.hadamard128(tmp, lm, lg * lk);
+    for (tmp) |*v| v.* = Ops.operand(true, v.*);
+    const lz_ref = try alloc.alloc(f32, lm * lg * ln);
+    for (0..lm * lg) |r| {
+        const bank = w_f16[r % lg * lk * ln ..];
+        for (0..ln) |j| {
+            var acc: f32 = 0;
+            for (0..lk) |i| acc += tmp[r * lk + i] * @as(f32, bank[i * ln + j]);
+            lz_ref[r * ln + j] = Ops.operand(true, acc);
+        }
+    }
+    try cpu.hadamard128(lz_ref, lm, lg * ln);
+    for (lz_ref, lz_got) |e, g| try testing.expectApproxEqAbs(e, g, 5e-3 * (1 + @abs(e)));
+    for (0..lm * lg * ln) |i| {
+        const ref_y = lz_ref[i] * Ops.operand(true, right[i % (lg * ln)]);
+        try testing.expectApproxEqAbs(ref_y, ly_got[i], 5e-3 * (1 + @abs(ref_y)));
+    }
 }

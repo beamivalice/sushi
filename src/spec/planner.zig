@@ -278,10 +278,10 @@ pub const SoloPolicy = struct {
         return self.gate.next();
     }
 
-    /// True when verify row scaling is streamed/expensive (default `prior_step = 9 ms`) rather than a
-    /// fast resident/TP load (`soloCostPriors` sets `prior <= 2.5 ms`).
+    /// True when verify row scaling is SSD-streamed rather than a resident/TP load
+    /// (decoupled from `cost.prior` so slower non-NAX resident loads stay on resident gating).
     inline fn isStreamedCost(self: *const SoloPolicy) bool {
-        return self.cost.prior >= 5.0;
+        return self.cost.streamed;
     }
 
     pub fn draftLimit(self: *const SoloPolicy) ?u32 {

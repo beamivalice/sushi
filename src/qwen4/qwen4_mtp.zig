@@ -545,12 +545,9 @@ pub fn qwen4MtpTruncateLive(self: *Trunk, live: *Qwen4MtpLive, len: usize) !void
 
 fn prepareQsaTruncateFallback(live: *const Qwen4MtpLive, keep: c_int, s: mlx.mlx_stream) !PreparedQsaTruncate {
     if (live.entry.aux_state.ctx == null) {
-        const next_pooled = try prepareTruncatedPooled(live.entry.qsa_pooled, keep, live.entry.qsa_ratio, s);
-        return .{
-            .hist_rows = keep,
-            .pooled = next_pooled,
-            .pooled_blocks = if (next_pooled.ctx != null) mlx.getShape(next_pooled)[1] else 0,
-        };
+        const ratio = @max(live.entry.qsa_ratio, 1);
+        if (@mod(keep, ratio) != 0) return prepareTruncateToMarkLive(live, keep, s);
+        return prepareCompletePooledPrefix(live, keep, s);
     }
     const hist = qsaHistoryRows(live.entry);
     const drop_tail = hist - keep;
@@ -589,14 +586,21 @@ fn prepareTruncateToMarkLive(live: *const Qwen4MtpLive, keep: c_int, s: mlx.mlx_
         rows = mlx.mlx_array_new();
         try mlx.check(mlx.mlx_array_set(&rows, marked));
     }
+    var prep = try prepareCompletePooledPrefix(live, keep, s);
+    prep.aux = rows;
+    prep.key_rows = want_lv;
+    return prep;
+}
+
+fn prepareCompletePooledPrefix(live: *const Qwen4MtpLive, keep: c_int, s: mlx.mlx_stream) !PreparedQsaTruncate {
     const next_pooled = try prepareTruncatedPooled(live.entry.qsa_pooled, keep, live.entry.qsa_ratio, s);
-    return .{
-        .aux = rows,
-        .key_rows = want_lv,
-        .hist_rows = keep,
-        .pooled = next_pooled,
-        .pooled_blocks = if (next_pooled.ctx != null) mlx.getShape(next_pooled)[1] else 0,
+    errdefer if (next_pooled.ctx != null) {
+        _ = mlx.mlx_array_free(next_pooled);
     };
+    const want_blocks = qwen4_qsa_state.keptPooledBlocks(keep, live.entry.qsa_ratio);
+    const got_blocks: c_int = if (next_pooled.ctx != null) mlx.getShape(next_pooled)[1] else 0;
+    if (got_blocks < want_blocks) return error.MtpHeadQsaRingGap;
+    return .{ .hist_rows = keep, .pooled = next_pooled, .pooled_blocks = got_blocks };
 }
 
 /// The pooled bank clamped to the blocks `keep` completes. The shared snapshot's bank is
@@ -1498,4 +1502,58 @@ pub fn qwen4DraftSelectBatched(self: *Trunk, x: mlx.mlx_array, suppress_mask: ?m
     if (ex.plans) |p| try qwen4_plan.keepInFixedSlice(&p.draft_tok_fixed, &p.draft_tok_turn, &tok, @intCast(MAX_BATCH_ROWS), self.s);
     try qwen4_plan.endExec(&ex);
     return tok;
+}
+
+test "qwen4 MTP head: pooled-only truncate needs complete blocks and exact leftover rows" {
+    try mlx.requireGpu();
+    const t = std.testing;
+    const expectError = @import("../test_expect.zig").expectError;
+    var xfm = @import("../test_support.zig").testTrunk("qwen4_exp");
+    xfm.s = mlx.gpuStream();
+    xfm.allocator = t.allocator;
+
+    for ([_]c_int{ 4, 1 }) |blocks| for ([_]usize{ 10, 8 }) |keep| {
+        var st: Qwen4MtpState = .{
+            .cache = try KVCache.init(t.allocator, 1),
+            .seq_offset = 16,
+            .entry = .{
+                .conv_state = .{ .ctx = null },
+                .ssm_state = .{ .ctx = null },
+                .initialized = true,
+                .qsa_ratio = 4,
+                .qsa_hist_rows = 16,
+            },
+        };
+        defer st.deinit();
+        st.cache.step = 16;
+        const e = &st.entry;
+        const bank = [_]f32{ 1, 2, 3, 4 };
+        e.qsa_pooled = try mlx.newData(&bank, &.{ 1, blocks, 1 }, .float32);
+        qwen4_qsa_state.qsaAccel(e).pooled_blocks = blocks;
+        if (keep == 10 and blocks == 4) {
+            const original = e.qsa_pooled.ctx;
+            try expectError(error.MtpHeadQsaRingGap, qwen4MtpTruncateOn(&xfm, &st, keep));
+            try t.expectEqual(16, st.seq_offset);
+            try t.expectEqual(16, st.cache.step);
+            try t.expectEqual(16, e.qsa_hist_rows);
+            try t.expect(e.aux_state.ctx == null and e.qsa_pooled.ctx == original);
+            try t.expectEqual(4, mlx.getShape(e.qsa_pooled)[1]);
+        }
+        if (keep == 10) st.qsa_marks.put(10, try mlx.newData(&[_]f32{ 9, 10 }, &.{ 1, 2, 1 }, .float32));
+        if (blocks == 1) {
+            try expectError(error.MtpHeadQsaRingGap, qwen4MtpTruncateOn(&xfm, &st, keep));
+            continue;
+        }
+        try qwen4MtpTruncateOn(&xfm, &st, keep);
+        try t.expectEqual(keep, st.seq_offset);
+        try t.expectEqual(keep, st.cache.step);
+        try t.expectEqual(2, mlx.getShape(e.qsa_pooled)[1]);
+        if (keep == 10) {
+            try t.expect(e.aux_state.ctx != null);
+            try t.expectEqual(2, mlx.getShape(e.aux_state)[1]);
+        } else {
+            try t.expect(e.aux_state.ctx == null);
+        }
+        try t.expect(qwen4_qsa_state.qsaEntrySatisfiesForward(e, @intCast(keep)));
+    };
 }

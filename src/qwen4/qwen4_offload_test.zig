@@ -292,8 +292,8 @@ test "qwen4 offload: bit-exact BF16/kv8/kv4 parity across split-K decode/verify,
         defer rt.destroy();
 
         try rt.beginRequest(0, 1, null);
-        // Append in small 4-token chunks so old pages seal, flush to SSD, and evict from the 6-slab pool!
-        try appendTokensToOffload(rt, 0, 0, k_all, v_all, @intCast(k_len), 4);
+        // Append in small chunks (20 % 8 = 4, 20 % 12 = 8, 20 % 28 = 20) so old pages seal, flush to SSD, and evict from the tight slab pool while exercising partial-page tails across all 3 KV formats!
+        try appendTokensToOffload(rt, 0, 0, k_all, v_all, @intCast(k_len), 20);
         const st_mid = rt.stats();
         try testing.expect(st_mid.pwrites > 0);
         try testing.expect(st_mid.evictions > 0);
@@ -806,7 +806,7 @@ test "qwen4 offload: billing, arch/kv_offload dispatch, pipeline scope, envelope
         .reach = 4096,
         .joined = 1,
         .kv = .dense,
-        .kv_offload = cooler_pipelines.EnvelopeKvOffload.on(16384, @intFromEnum(@import("../kv_offload/types.zig").Policy.host_predictive_exact), 2048),
+        .kv_offload = cooler_pipelines.EnvelopeKvOffload.on(16384, @backingInt(@import("../kv_offload/types.zig").Policy.host_predictive_exact), 2048),
     });
     try testing.expect(!std.mem.eql(u8, &ek_ram, &ek_off));
 
@@ -1837,7 +1837,7 @@ test "qwen4 offload: Early-Residual Lookahead populates slab_pool ahead of Exact
     rt.resetAfterAbort();
     try testing.expectEqual(rt.next_seq, rt.ev_cpu_ready.signaledValue());
     try testing.expectEqual(rt.next_seq, rt.ev_gpu_step.signaledValue());
-    try testing.expectEqual(@as(usize, 0), rt.deferred_seals_count.load(.acquire));
+    try testing.expectEqual(@as(usize, 0), rt.seals.count.load(.acquire));
     try testing.expectEqual(@as(u32, 0), rt.la_win_pins_active.load(.acquire));
     _ = try rt.endRequest(0, null);
 
@@ -2905,4 +2905,61 @@ test "splithunt3: qwen4_offload.snapshotSlotToKvp must not collide with live slo
     // Must succeed instead of colliding on `live_r0_g2.kvp` with `error.FileExists`!
     const wrote = try rt.snapshotSlotToKvp(0x1002, kvp_dir, 1, prefix_len, null, s);
     try testing.expect(wrote);
+}
+
+test "qwen4 offload: failed commit releases the only request slot for reuse" {
+    try mlx.requireGpu();
+    const s = mlx.engine.stream();
+    const prev_eng = mlx.engine.enabled;
+    mlx.engine.enable();
+    defer mlx.engine.enabled = prev_eng;
+    const eng_scope = mlx.engine.enter(s);
+    defer eng_scope.end();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = dir_buf[0..try tmp.dir.realPath(testing.io, &dir_buf)];
+    const layout = try SlabLayout.init(2, 256, 16, SlabLayout.default_ratio);
+    const rt = try qwen4_offload.Runtime.create(testing.allocator, .{
+        .offloaded_layers = 1,
+        .geometry = .{
+            .page_bytes = layout.page_bytes,
+            .page_tokens = @intCast(layout.page_tokens),
+            .offloaded_layers = 1,
+            .pinned_tail_slabs_per_layer = 2,
+            .max_unique_pages_per_window = 1,
+            .max_pinned_windows = 1,
+        },
+        .n_slabs = 16,
+        .max_slots = 1,
+        .max_pages = 16,
+        .dir = dir,
+    });
+    defer rt.destroy();
+
+    try testing.expectEqual(0, try rt.bindSlotForKey(0x1001));
+    rt.markLayerBound(0, 0);
+    rt.pairMtpKey(0x1001, 0x2001);
+    try testing.expectEqual(0x2001, rt.mtp_keys[0]);
+    rt.slot_teardown_census[0] = .{};
+    rt.last_decode_layer[0] = 0;
+    try testing.expectEqual(1, rt.bound_mask[0]);
+    // A directory at the sealed file path forces the commit rename to fail.
+    try tmp.dir.createDirPath(testing.io, "kvp/e1.kvp/child");
+    try expectError(error.IoFailed, rt.endRequest(0, 1));
+    try testing.expect(!rt.slot_active[0]);
+    try testing.expectEqual(0, rt.slot_keys[0]);
+    try testing.expectEqual(0, rt.mtp_keys[0]);
+    for (rt.pending_mtp_pairs) |p| {
+        try testing.expect(p.trunk_key != 0x1001 and p.mtp_key != 0x2001);
+    }
+    try testing.expectEqual(0, rt.bound_mask[0]);
+    try testing.expect(rt.slot_teardown_census[0] == null);
+    try testing.expectEqual(std.math.maxInt(u8), rt.last_decode_layer[0]);
+    try testing.expect(rt.last_trunk_slot == null);
+
+    try testing.expectEqual(0, try rt.bindSlotForKey(0x1002));
+    try testing.expectEqual(0x1002, rt.slot_keys[0]);
+    _ = try rt.endRequest(0, null);
 }

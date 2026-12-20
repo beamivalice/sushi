@@ -35,6 +35,79 @@ const fixtures = @import("mistral5_fixtures.zig");
 const Arr = api.Arr;
 const Hash = std.crypto.hash.sha2.Sha256;
 
+const GpuTestEnv = struct {
+    was: bool,
+    s: api.Stream,
+    scope: api.engine.Scope,
+
+    fn enter() !GpuTestEnv {
+        try api.requireGpu();
+        const was = api.engine.enabled;
+        api.engine.enabled = true;
+        const s = api.stream();
+        return .{ .was = was, .s = s, .scope = api.enter(s) };
+    }
+
+    fn deinit(self: *GpuTestEnv) void {
+        self.scope.end();
+        @import("../test_support.zig").restoreEngine(self.was);
+    }
+};
+
+const FixtureOpts = struct {
+    fp8_trunk: bool = true,
+    fp8_mtp: bool = true,
+    mtp_enabled: bool = true,
+    max_slots: u8 = 1,
+    max_pages: u32 = 256,
+    extra_slabs: u32 = 32,
+    n_slabs_override: ?u32 = null,
+    allow_direct_lut: bool = false,
+};
+
+const OffloadTestFixture = struct {
+    a: std.mem.Allocator,
+    cfg: m5_cfg.Config,
+    geom: @import("../kv_offload/types.zig").PageGeometry,
+    tmp: testing.TmpDir,
+    path_buf: [512]u8 = undefined,
+    dir_len: usize = 0,
+    rt: *m5_offload.Runtime,
+
+    fn init(a: std.mem.Allocator, opts: FixtureOpts) !OffloadTestFixture {
+        var c = try makeTinyConfig(a, opts.fp8_trunk, opts.fp8_mtp);
+        errdefer c.deinit(a);
+        const geom = m5_bill.pageGeometryFor(&c, opts.mtp_enabled);
+        var tmp = testing.tmpDir(.{ .iterate = true });
+        errdefer tmp.cleanup();
+        var path_buf: [512]u8 = undefined;
+        const dir_len = try tmp.dir.realPath(testing.io, &path_buf);
+        const n_slabs: u32 = opts.n_slabs_override orelse @intCast(geom.requiredSlabs(opts.max_slots, 4) + opts.extra_slabs);
+        const rt = try m5_offload.Runtime.create(a, .{
+            .cfg = c,
+            .mtp_enabled = opts.mtp_enabled,
+            .geometry = geom,
+            .n_slabs = n_slabs,
+            .max_slots = opts.max_slots,
+            .max_pages = opts.max_pages,
+            .dir = path_buf[0..dir_len],
+            .register_cooler_hooks = false,
+            .allow_direct_lut = opts.allow_direct_lut,
+        });
+        return .{ .a = a, .cfg = c, .geom = geom, .tmp = tmp, .path_buf = path_buf, .dir_len = dir_len, .rt = rt };
+    }
+
+    fn dir(self: *const OffloadTestFixture) []const u8 {
+        return self.path_buf[0..self.dir_len];
+    }
+
+    fn deinit(self: *OffloadTestFixture) void {
+        self.rt.destroy();
+        self.tmp.cleanup();
+        self.cfg.deinit(self.a);
+    }
+};
+
 fn makeTinyConfig(a: std.mem.Allocator, fp8_trunk: bool, fp8_mtp: bool) !m5_cfg.Config {
     var c = try m5_cfg.Config.parseParamsJson(a, fixtures.config);
     c.dsa.fp8_kv_cache = fp8_trunk;
@@ -189,47 +262,30 @@ test "mistral5 offload: D97 billing on M1 Max 32 GB (STQ-2bpw at 32K..256K), arc
 // ── Test 2: Resident-vs-Offload Numerical Parity (FP8 + BF16, Direct-LUT + Split-CB SSD) ─────
 
 fn runAttentionParityCase(allow_direct_lut: bool, fp8_layer0: bool, fp8_layer1: bool) !void {
-    try api.requireGpu();
-    const was = api.engine.enabled;
-    api.engine.enabled = true;
-    defer @import("../test_support.zig").restoreEngine(was);
-    const s = api.stream();
-    const scope = api.enter(s);
-    defer scope.end();
+    var env = try GpuTestEnv.enter();
+    defer env.deinit();
 
     const a = testing.allocator;
-    var c = try makeTinyConfig(a, fp8_layer0, fp8_layer1);
-    defer c.deinit(a);
-    // Use 2 trunk layers (layer 0 = fp8_layer0) + 1 MTP layer (layer 2 = fp8_layer1).
-    const geom = m5_bill.pageGeometryFor(&c, true);
-    try testing.expectEqual(@as(u16, 3), geom.offloaded_layers);
-
-    var tmp = testing.tmpDir(.{ .iterate = true });
-    defer tmp.cleanup();
-    var path_buf: [512]u8 = undefined;
-    const dir = path_buf[0..try tmp.dir.realPath(testing.io, &path_buf)];
-
-    // Pool sized right above `requiredSlabs(1, 4)` when testing Split-CB so evictions/SSD preads exercise cleanly!
-    const n_slabs: u32 = if (allow_direct_lut) 4600 else @intCast(geom.requiredSlabs(1, 4) + 64);
-    const rt = try m5_offload.Runtime.create(a, .{
-        .cfg = c,
+    var fx = try OffloadTestFixture.init(a, .{
+        .fp8_trunk = fp8_layer0,
+        .fp8_mtp = fp8_layer1,
         .mtp_enabled = true,
-        .geometry = geom,
-        .n_slabs = n_slabs,
         .max_slots = 1,
         .max_pages = 512,
-        .dir = dir,
-        .register_cooler_hooks = false,
+        .extra_slabs = 64,
+        .n_slabs_override = if (allow_direct_lut) 4600 else null,
         .allow_direct_lut = allow_direct_lut,
     });
-    defer rt.destroy();
-    try rt.warmKernels(s);
+    defer fx.deinit();
+    try testing.expectEqual(@as(u16, 3), fx.geom.offloaded_layers);
+    const rt = fx.rt;
+    try rt.warmKernels(env.s);
 
     const req_slot = try rt.allocSlot();
     defer rt.freeSlot(req_slot);
 
     const total_len: usize = 2120; // crosses 2048 threshold!
-    const n_heads: usize = c.n_heads; // 16
+    const n_heads: usize = fx.cfg.n_heads; // 16
 
     // Allocate resident contiguous KV caches for layer 0 (trunk) and layer 2 (MTP).
     const res_kv0 = try api.zeros(&.{ @intCast(total_len + 16), if (fp8_layer0) m5_attn.fp8_row_bytes else m5_attn.bf16_row_bytes }, .uint8);
@@ -322,36 +378,13 @@ test "mistral5 offload: resident-vs-offload parity in Split-CB SSD mode (all FP8
 // ── Test 3: MTP Verify Rollback (Zero-SSD Fast Path + Boundary Hydration) + clearRows ────────
 
 test "mistral5 offload: MTP verify rollback (unsealed tail & sealed boundary) and clearRows" {
-    try api.requireGpu();
-    const was = api.engine.enabled;
-    api.engine.enabled = true;
-    defer @import("../test_support.zig").restoreEngine(was);
-    const s = api.stream();
-    const scope = api.enter(s);
-    defer scope.end();
+    var env = try GpuTestEnv.enter();
+    defer env.deinit();
 
     const a = testing.allocator;
-    var c = try makeTinyConfig(a, true, false);
-    defer c.deinit(a);
-    const geom = m5_bill.pageGeometryFor(&c, true);
-
-    var tmp = testing.tmpDir(.{ .iterate = true });
-    defer tmp.cleanup();
-    var path_buf: [512]u8 = undefined;
-    const dir = path_buf[0..try tmp.dir.realPath(testing.io, &path_buf)];
-
-    const rt = try m5_offload.Runtime.create(a, .{
-        .cfg = c,
-        .mtp_enabled = true,
-        .geometry = geom,
-        .n_slabs = @intCast(geom.requiredSlabs(1, 4) + 32),
-        .max_slots = 1,
-        .max_pages = 256,
-        .dir = dir,
-        .register_cooler_hooks = false,
-        .allow_direct_lut = false,
-    });
-    defer rt.destroy();
+    var fx = try OffloadTestFixture.init(a, .{ .fp8_trunk = true, .fp8_mtp = false, .mtp_enabled = true });
+    defer fx.deinit();
+    const rt = fx.rt;
 
     const slot = try rt.allocSlot();
     defer rt.freeSlot(slot);
@@ -418,37 +451,13 @@ test "mistral5 offload: MTP verify rollback (unsealed tail & sealed boundary) an
 // ── Test 4: Concurrent Multi-Slot Isolation (`c = 2`) & `reconfigSeats` ──────────────────────
 
 test "mistral5 offload: concurrent multi-slot (c=2) isolation and reconfigSeats admission cap" {
-    try api.requireGpu();
-    const was = api.engine.enabled;
-    api.engine.enabled = true;
-    defer @import("../test_support.zig").restoreEngine(was);
-    const s = api.stream();
-    const scope = api.enter(s);
-    defer scope.end();
+    var env = try GpuTestEnv.enter();
+    defer env.deinit();
 
     const a = testing.allocator;
-    var c = try makeTinyConfig(a, true, true);
-    defer c.deinit(a);
-    const geom = m5_bill.pageGeometryFor(&c, false); // 2 trunk layers
-
-    var tmp = testing.tmpDir(.{ .iterate = true });
-    defer tmp.cleanup();
-    var path_buf: [512]u8 = undefined;
-    const dir = path_buf[0..try tmp.dir.realPath(testing.io, &path_buf)];
-
-    const n_slabs: u32 = @intCast(geom.requiredSlabs(2, 4) + 32);
-    const rt = try m5_offload.Runtime.create(a, .{
-        .cfg = c,
-        .mtp_enabled = false,
-        .geometry = geom,
-        .n_slabs = n_slabs,
-        .max_slots = 2,
-        .max_pages = 256,
-        .dir = dir,
-        .register_cooler_hooks = false,
-        .allow_direct_lut = false,
-    });
-    defer rt.destroy();
+    var fx = try OffloadTestFixture.init(a, .{ .mtp_enabled = false, .max_slots = 2 });
+    defer fx.deinit();
+    const rt = fx.rt;
 
     try testing.expect(rt.canAccommodateConcurrency(1));
     try testing.expect(rt.canAccommodateConcurrency(2));
@@ -486,36 +495,23 @@ test "mistral5 offload: concurrent multi-slot (c=2) isolation and reconfigSeats 
 // ── Test 5: Prefix Cache `.kvp` Sidecar Save/Restore (Direct-LUT & Two-FD) + Tail Warm-Up ────
 
 test "mistral5 offload: prefix cache .kvp sidecar save/restore (Direct-LUT & Two-FD), stateDigest parity, and tail warm-up" {
-    try api.requireGpu();
-    const was = api.engine.enabled;
-    api.engine.enabled = true;
-    defer @import("../test_support.zig").restoreEngine(was);
-    const s = api.stream();
-    const scope = api.enter(s);
-    defer scope.end();
+    var env = try GpuTestEnv.enter();
+    defer env.deinit();
+    const s = env.s;
 
     const a = testing.allocator;
-    var c = try makeTinyConfig(a, true, false);
-    defer c.deinit(a);
-    const geom = m5_bill.pageGeometryFor(&c, true); // 2 trunk FP8 + 1 MTP BF16
-
-    var tmp = testing.tmpDir(.{ .iterate = true });
-    defer tmp.cleanup();
-    var path_buf: [512]u8 = undefined;
-    const base = path_buf[0..try tmp.dir.realPath(testing.io, &path_buf)];
-
-    const rt = try m5_offload.Runtime.create(a, .{
-        .cfg = c,
+    var fx = try OffloadTestFixture.init(a, .{
+        .fp8_trunk = true,
+        .fp8_mtp = false,
         .mtp_enabled = true,
-        .geometry = geom,
-        .n_slabs = @intCast(geom.requiredSlabs(2, 4) + 256),
         .max_slots = 2,
-        .max_pages = 256,
-        .dir = base,
-        .register_cooler_hooks = false,
+        .extra_slabs = 256,
         .allow_direct_lut = true,
     });
-    defer rt.destroy();
+    defer fx.deinit();
+    const c = fx.cfg;
+    const base = fx.dir();
+    const rt = fx.rt;
 
     const spec: m5_state.Spec = .{
         .gdp_count = 1,
@@ -667,36 +663,13 @@ test "mistral5 offload: prefix cache .kvp sidecar save/restore (Direct-LUT & Two
 // ── Test 6: `plan.Mode.dry` Strict No-Op & Error Abort Recovery ──────────────────────────────
 
 test "mistral5 offload: plan.Mode.dry strict no-op and ExternalEventAbort resetAfterAbort recovery" {
-    try api.requireGpu();
-    const was = api.engine.enabled;
-    api.engine.enabled = true;
-    defer @import("../test_support.zig").restoreEngine(was);
-    const s = api.stream();
-    const scope = api.enter(s);
-    defer scope.end();
+    var env = try GpuTestEnv.enter();
+    defer env.deinit();
 
     const a = testing.allocator;
-    var c = try makeTinyConfig(a, true, true);
-    defer c.deinit(a);
-    const geom = m5_bill.pageGeometryFor(&c, false);
-
-    var tmp = testing.tmpDir(.{ .iterate = true });
-    defer tmp.cleanup();
-    var path_buf: [512]u8 = undefined;
-    const dir = path_buf[0..try tmp.dir.realPath(testing.io, &path_buf)];
-
-    const rt = try m5_offload.Runtime.create(a, .{
-        .cfg = c,
-        .mtp_enabled = false,
-        .geometry = geom,
-        .n_slabs = @intCast(geom.requiredSlabs(1, 4) + 16),
-        .max_slots = 1,
-        .max_pages = 128,
-        .dir = dir,
-        .register_cooler_hooks = false,
-        .allow_direct_lut = false,
-    });
-    defer rt.destroy();
+    var fx = try OffloadTestFixture.init(a, .{ .mtp_enabled = false, .max_pages = 128, .extra_slabs = 16 });
+    defer fx.deinit();
+    const rt = fx.rt;
 
     const slot = try rt.allocSlot();
     defer rt.freeSlot(slot);
@@ -745,37 +718,14 @@ test "mistral5 offload: plan.Mode.dry strict no-op and ExternalEventAbort resetA
 // ── Test 7: Zero Late Pipeline Compiles After `rt.warmKernels` (NAX & Apple7 Fallback) ───────
 
 test "mistral5 offload: warmKernels eliminates late pipeline compiles across decode, verify, and prefill" {
-    try api.requireGpu();
-    const was = api.engine.enabled;
-    api.engine.enabled = true;
-    defer @import("../test_support.zig").restoreEngine(was);
-    const s = api.stream();
-    const scope = api.enter(s);
-    defer scope.end();
+    var env = try GpuTestEnv.enter();
+    defer env.deinit();
 
     const a = testing.allocator;
-    var c = try makeTinyConfig(a, true, false); // trunk FP8 + MTP BF16
-    defer c.deinit(a);
-    const geom = m5_bill.pageGeometryFor(&c, true);
-
-    var tmp = testing.tmpDir(.{ .iterate = true });
-    defer tmp.cleanup();
-    var path_buf: [512]u8 = undefined;
-    const dir = path_buf[0..try tmp.dir.realPath(testing.io, &path_buf)];
-
-    const rt = try m5_offload.Runtime.create(a, .{
-        .cfg = c,
-        .mtp_enabled = true,
-        .geometry = geom,
-        .n_slabs = @intCast(geom.requiredSlabs(1, 4) + 32),
-        .max_slots = 1,
-        .max_pages = 256,
-        .dir = dir,
-        .register_cooler_hooks = false,
-        .allow_direct_lut = true,
-    });
-    defer rt.destroy();
-    try rt.warmKernels(s);
+    var fx = try OffloadTestFixture.init(a, .{ .fp8_trunk = true, .fp8_mtp = false, .mtp_enabled = true, .allow_direct_lut = true });
+    defer fx.deinit();
+    const rt = fx.rt;
+    try rt.warmKernels(env.s);
 
     const late_before = api.engine.latePipelines();
     const slot = try rt.allocSlot();
@@ -830,13 +780,9 @@ test "mistral5 offload: warmKernels eliminates late pipeline compiles across dec
 // ── Test 8: End-to-End MTP Drafter Parity (Resident vs Offload, FP8 & BF16, <=2048 & >2048, Rollbacks) ──
 
 test "mistral5 offload: MTP drafter logits, draft IDs, and confidence match resident across <=2048, >2048, and rollbacks" {
-    try api.requireGpu();
-    const was = api.engine.enabled;
-    api.engine.enabled = true;
-    defer @import("../test_support.zig").restoreEngine(was);
-    const s = api.stream();
-    const scope = api.enter(s);
-    defer scope.end();
+    var env = try GpuTestEnv.enter();
+    defer env.deinit();
+    const s = env.s;
 
     const a = testing.allocator;
     const schema = @import("mistral5_weights.zig");
@@ -1041,41 +987,18 @@ test "mistral5 offload: MTP drafter logits, draft IDs, and confidence match resi
 // ── Test 9: P0-1 Regression — Immediate Slot Release on `Request.reset()` & `c=4` Concurrent + `reconfigSeats` ──
 
 test "mistral5 offload: Request.reset releases offload slot before deinit (no NoSlots) and admits c=4 concurrent" {
-    try api.requireGpu();
-    const was = api.engine.enabled;
-    api.engine.enabled = true;
-    defer @import("../test_support.zig").restoreEngine(was);
-    const s = api.stream();
-    const scope = api.enter(s);
-    defer scope.end();
+    var env = try GpuTestEnv.enter();
+    defer env.deinit();
 
     const a = testing.allocator;
-    var c = try makeTinyConfig(a, true, true);
-    defer c.deinit(a);
-    const geom = m5_bill.pageGeometryFor(&c, true);
-
-    var tmp = testing.tmpDir(.{ .iterate = true });
-    defer tmp.cleanup();
-    var path_buf: [512]u8 = undefined;
-    const dir = path_buf[0..try tmp.dir.realPath(testing.io, &path_buf)];
-
     // 1. Sequential reuse with `max_slots = 1`: `req_a.reset()` (matching `slot_exit -> releaseState`)
     //    MUST immediately release slot 0 even while `req_a` has not yet called `deinit()` (HTTP still draining).
     {
-        const rt1 = try m5_offload.Runtime.create(a, .{
-            .cfg = c,
-            .mtp_enabled = true,
-            .geometry = geom,
-            .n_slabs = @intCast(geom.requiredSlabs(1, 4) + 32),
-            .max_slots = 1,
-            .max_pages = 128,
-            .dir = dir,
-            .register_cooler_hooks = false,
-            .allow_direct_lut = true,
-        });
-        defer rt1.destroy();
+        var fx1 = try OffloadTestFixture.init(a, .{ .max_slots = 1, .max_pages = 128, .allow_direct_lut = true });
+        defer fx1.deinit();
+        const rt1 = fx1.rt;
 
-        const spec = m5_state.Spec.fromConfig(&c);
+        const spec = m5_state.Spec.fromConfig(&fx1.cfg);
         var req_a: m5_model.Request = .{ .spec = spec, .dim = 4, .mtp_enabled = true, .limit = 128, .offload_rt = rt1 };
         defer req_a.deinit();
         var req_b: m5_model.Request = .{ .spec = spec, .dim = 4, .mtp_enabled = true, .limit = 128, .offload_rt = rt1 };
@@ -1099,26 +1022,17 @@ test "mistral5 offload: Request.reset releases offload slot before deinit (no No
 
     // 2. Concurrent `c = 4` active slots + `reconfigSeats(1 -> 4)` capacity on 1 GiB pool.
     {
+        var fx4 = try OffloadTestFixture.init(a, .{ .max_slots = 4, .max_pages = 128, .extra_slabs = 64, .allow_direct_lut = true });
+        defer fx4.deinit();
         const pool_bytes: u64 = 1 << 30;
-        const pool_max_c = m5_bill.offloadAdmittedConcurrency(&c, true, pool_bytes, m5_offload.max_slots_cap, 4);
+        const pool_max_c = m5_bill.offloadAdmittedConcurrency(&fx4.cfg, true, pool_bytes, m5_offload.max_slots_cap, 4);
         try testing.expect(pool_max_c >= 8);
 
-        const rt4 = try m5_offload.Runtime.create(a, .{
-            .cfg = c,
-            .mtp_enabled = true,
-            .geometry = geom,
-            .n_slabs = @intCast(geom.requiredSlabs(4, 4) + 64),
-            .max_slots = 4,
-            .max_pages = 128,
-            .dir = dir,
-            .register_cooler_hooks = false,
-            .allow_direct_lut = true,
-        });
-        defer rt4.destroy();
+        const rt4 = fx4.rt;
         try testing.expect(rt4.canAccommodateConcurrency(4));
         try testing.expect(!rt4.canAccommodateConcurrency(5));
 
-        const spec = m5_state.Spec.fromConfig(&c);
+        const spec = m5_state.Spec.fromConfig(&fx4.cfg);
         var reqs: [4]m5_model.Request = @splat(.{ .spec = spec, .dim = 4, .mtp_enabled = true, .limit = 128, .offload_rt = rt4 });
         defer for (&reqs) |*r| r.deinit();
 

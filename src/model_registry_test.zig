@@ -608,6 +608,13 @@ test "ModelRegistry: a settings change that reaches loading forgets the stored f
     try expectError(error.SsdBudgetBelowResident, reg.ensureLoaded("a"));
     reg.forgetLoadFailure(a);
     try expectError(error.NotLoaded, reg.ensureLoaded("a"));
+    reg.mutex.lockUncancelable(reg.io);
+    reg.markErrorLocked(a, "WeightBudgetExceedsMemoryBudget");
+    reg.mutex.unlock(reg.io);
+    try expectError(error.WeightBudgetExceedsMemoryBudget, reg.ensureLoaded("a"));
+    try testing.expect(ModelRegistry.isRefusal("WeightBudgetExceedsMemoryBudget"));
+    reg.forgetLoadFailure(a);
+    try expectError(error.NotLoaded, reg.ensureLoaded("a"));
     try expectError(error.LoadFailed, reg.ensureLoaded("b"));
     reg.forgetLoadFailures();
     try expectError(error.NotLoaded, reg.ensureLoaded("b"));
@@ -3616,4 +3623,40 @@ test "model_registry.pruneVanishedOnDisk & rescan: drops trashed folder/config/p
     try testing.expect(reg.peek("TrashedWeights") == null);
     try testing.expect(reg.peek("DanglingLink") == null);
     try testing.expect(reg.peek("IntactPack") != null);
+}
+
+test "ModelRegistry: markReadyLocked syncs off_ledger_resident_bytes to both entry.config and trunk.config" {
+    const arch_handle = @import("arch/handle.zig");
+    const Trunk = @import("trunk.zig").Trunk;
+    const GiB: u64 = 1 << 30;
+
+    const reg = try ModelRegistry.init(testing.allocator, testing.io, null, 4, 0, null);
+    defer reg.deinit();
+
+    const entry = try reg.registerStub("off-ledger-trunk", "/tmp/off-ledger-trunk", 38 * GiB);
+    var entry_cfg: ModelConfig = .{ .model_type = "deepseek_v4" };
+    var xfm: Trunk = std.mem.zeroes(Trunk);
+    xfm.config = entry_cfg;
+    entry.config = &entry_cfg;
+    entry.handle = arch_handle.fixtureHandle(&xfm);
+    defer {
+        entry.handle = null;
+        entry.config = null;
+    }
+
+    reg.mutex.lockUncancelable(testing.io);
+    reg.markReadyLocked(entry, 38 * GiB);
+    reg.mutex.unlock(testing.io);
+
+    try testing.expectEqual(38 * GiB, reg.off_ledger_resident_bytes.load(.acquire));
+    try testing.expectEqual(38 * GiB, @atomicLoad(u64, &entry_cfg.off_ledger_resident_bytes, .acquire));
+    try testing.expectEqual(38 * GiB, @atomicLoad(u64, &xfm.config.off_ledger_resident_bytes, .acquire));
+
+    reg.mutex.lockUncancelable(testing.io);
+    reg.finalizeEvictionLocked(entry);
+    reg.mutex.unlock(testing.io);
+
+    try testing.expectEqual(@as(u64, 0), reg.off_ledger_resident_bytes.load(.acquire));
+    try testing.expectEqual(@as(u64, 0), @atomicLoad(u64, &entry_cfg.off_ledger_resident_bytes, .acquire));
+    try testing.expectEqual(@as(u64, 0), @atomicLoad(u64, &xfm.config.off_ledger_resident_bytes, .acquire));
 }

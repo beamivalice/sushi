@@ -4,6 +4,7 @@
 //! token/rank order before the same FP32 reduction as decode.
 const std = @import("std");
 const api = @import("../tensor/api.zig");
+const mxfp4_nax = @import("mistral5_mxfp4_nax.zig");
 const Arr = api.Arr;
 
 /// ws1_offs and ws2_offs are byte offsets into raw or codes. Escape ranges are a CSR prefix [E+1],
@@ -37,10 +38,11 @@ pub const RaggedBank = struct {
     ws2: Scales,
 };
 
-const msl = @import("msl.zig").lossless;
-const bank_inputs = msl.bank_inputs;
 const mlp = @import("mistral5_mlp.zig");
 const kernel = mlp.kernel;
+const msl = @import("msl.zig").lossless;
+const decoder_header = msl.decoder_header;
+const bank_inputs = msl.bank_inputs;
 pub const scale_header = msl.scale_header;
 pub const fp4_header = msl.fp4_header;
 pub const decodeBody = msl.decodeBody;
@@ -98,21 +100,23 @@ const Plan = struct {
         return .{ b.expert_h, if (up) b.w1_data else b.w2_data, if (up) b.w1_offs16 else b.w2_offs16, if (up) b.ws1_offs else b.ws2_offs, s.raw, s.codes, s.scale_mode, s.lut, s.row_base, s.row_off, s.esc_off, s.esc_idx, s.esc_val };
     }
 
+    fn decodeLanes(p: Plan, up: bool) c_int {
+        if (!up) return 16;
+        const blocks = @divExact(p.l, 32);
+        return if (@rem(blocks, 16) != 0 and @rem(blocks, 8) == 0) 8 else 16;
+    }
+
     fn gridConfig(p: Plan, up: bool, nax: bool, y: c_int) !api.KernelConfig {
         const n = if (up) p.bank.max_h else p.l;
         const threads: c_int = if (p.routes != null) 256 else 64;
-        const tile: c_int = if (p.routes != null) 64 else 8;
+        const tile: c_int = if (p.routes != null) 64 else @divExact(128, p.decodeLanes(up));
         var cfg: api.KernelConfig = .{ .grid = .{ @divTrunc(n + tile - 1, tile) * threads, y, 1 }, .group = .{ threads, 1, 1 } };
         try cfg.addTemplate("TOPK", .{ .int = p.topk });
         try cfg.addTemplate("FUSE_ACT", .{ .boolean = up });
         try cfg.addTemplate("CLAMP", .{ .int = @bitCast(p.limit) });
         try cfg.addTemplate("L", .{ .int = p.l });
         try cfg.addTemplate("PITCH", .{ .int = p.bank.max_h });
-        if (nax) {
-            try cfg.addOutput(if (up) &.{ p.rows, n } else &.{1}, .int8);
-            try cfg.addOutput(if (up) &.{ p.rows, @divExact(n, 32) } else &.{1}, .float32);
-            try cfg.addOutput(if (up) &.{1} else &.{ p.rows, n }, .float32);
-        } else try cfg.addOutput(&.{ p.rows, n }, .float32);
+        if (nax) try mxfp4_nax.addNaxOutputs(&cfg, up, p.rows, n) else try cfg.addOutput(&.{ p.rows, n }, .float32);
         return cfg;
     }
 
@@ -125,6 +129,10 @@ const Plan = struct {
         var cfg = try p.config(up, false);
         const args = p.buffers(up) ++ .{x};
         if (p.routes) |r| return api.launch1(try kernel(specs[2]), &(args ++ r), &cfg);
+        // K and PITCH are multiples of 32 elements (>=64B for BF16), so every row shares element 0's mod-16 alignment.
+        const act_aligned16 = if (api.engine.byteOffset(x)) |off| off % 16 == 0 else false;
+        try cfg.addTemplate("ACT_ALIGNED16", .{ .boolean = act_aligned16 });
+        try cfg.addTemplate("LANES", .{ .int = p.decodeLanes(up) });
         if (p.groups) |g| return api.launch1(try kernel(specs[7]), &(args ++ .{g}), &cfg);
         return api.launch1(try kernel(specs[0]), &(args ++ .{p.ids}), &cfg);
     }
@@ -134,13 +142,9 @@ const Plan = struct {
         return api.launch3(try kernel(specs[1]), &(p.buffers(up) ++ .{ x, xs } ++ p.routes.?), &cfg);
     }
 
-    fn int8Pairs(p: Plan, x: Arr, linear: api.KernelConfig) !Arr {
-        var cfg = linear;
-        const dims = api.getShape(x);
-        try cfg.addOutput(dims, .int8);
-        try cfg.addOutput(&.{ dims[0], @divExact(p.l, 32) }, .float32);
+    fn int8Pairs(p: Plan, x: Arr) !Arr {
         const hidden = blk: {
-            const q = try api.launch2(try kernel(specs[3]), &.{x}, &cfg);
+            const q = try mxfp4_nax.quantActI8(specs[3], x);
             defer for (q) |v| api.free(v);
             break :blk try p.int8Project(q[0], q[1], true);
         };
@@ -186,21 +190,7 @@ pub fn naxMinRows() c_int {
 pub fn forwardRagged(latent: Arr, ids: Arr, weights: Arr, bank: RaggedBank, clamp_scale: f32) !Arr {
     const pairs = try forwardRaggedPairs(latent, ids, weights, bank, clamp_scale);
     defer api.free(pairs);
-    return mixPairs(pairs, weights);
-}
-
-fn linearConfig(count: c_int) api.KernelConfig {
-    return .{ .grid = .{ count, 1, 1 }, .group = .{ @min(count, 256), 1, 1 } };
-}
-
-fn mixPairs(pairs: Arr, weights: Arr) !Arr {
-    const shape = api.getShape(weights);
-    const topk = shape[1];
-    const dims = [_]c_int{ shape[0], api.getShape(pairs)[1] };
-    var mix = linearConfig(dims[0] * dims[1]);
-    try mix.addTemplate("TOPK", .{ .int = topk });
-    try mix.addOutput(&dims, .float32);
-    return api.launch1(try kernel(specs[5]), &.{ pairs, weights }, &mix);
+    return mxfp4_nax.mixPairs(specs[5], pairs, weights);
 }
 
 /// All projection paths scatter FP32 rows in router order [T * top_k, L].
@@ -224,19 +214,11 @@ pub fn forwardRaggedPairs(latent: Arr, ids: Arr, weights: Arr, bank: RaggedBank,
     if (t >= 2 and !sorted) p.groups = try groupSmall(ids, count);
     defer if (p.groups) |g| api.free(g);
     const nax = sorted and @import("sushi_device").current().has(.matrix_g17);
-    if (sorted) {
-        const experts: c_int = @intCast(e);
-        var cfg: api.KernelConfig = .{ .grid = .{ 512, 1, 1 }, .group = .{ 512, 1, 1 } };
-        const capacity = @min(count, @divTrunc(count + 63, 64) + experts - 1);
-        try cfg.addTemplate("EXPERTS", .{ .int = experts });
-        try cfg.addOutput(shape, .uint32);
-        try cfg.addOutput(&.{ capacity, 3 }, .uint32);
-        p.routes = try api.launch2(try kernel(specs[4]), &.{ids}, &cfg);
-    }
+    if (sorted) p.routes = try mxfp4_nax.sortRoutes(specs[4], ids, @intCast(e));
     defer if (p.routes) |r| {
         for (r) |v| api.free(v);
     };
-    if (nax) return p.int8Pairs(latent, linearConfig(t * l));
+    if (nax) return p.int8Pairs(latent);
     const h = if (p.routes != null) blk: {
         const x = try api.astype(latent, .float32);
         defer api.free(x);
@@ -294,52 +276,14 @@ test "ragged UE8M0 raw, LUT and row FoR preserve bytes and expert-local escapes"
     for ([_]u8{ 254, 1, 2, 0, 254, 252, 253, 131 }, 0..) |v, i| try std.testing.expectEqual(v, s.read(i / 4, i));
 }
 
-const lut = [_]i8{ 0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12 };
-
-fn scale(e: u8) f32 {
-    return if (e == 0) 0x1p-127 else @bitCast(@as(u32, e) << 23);
-}
-
-fn decode(code: usize) f32 {
-    const values = [_]f32{ 0, 0.5, 1, 1.5, 2, 3, 4, 6 };
-    return if (code & 8 != 0) -values[code & 7] else values[code & 7];
-}
-
-const Block = struct { x: [32]i8, sx: f32 };
-
-fn quant(x: *const [32]f32) Block {
-    var peak: f32 = 0;
-    for (x) |v| peak = @max(peak, @abs(v));
-    var b = Block{ .x = @splat(0), .sx = peak / 127 };
-    if (b.sx != 0) for (x, &b.x) |v, *q| {
-        const y = v / b.sx;
-        const f = @floor(y);
-        const n: i32 = @intFromFloat(f);
-        q.* = @intCast(n + @as(i32, @intFromBool(y - f > 0.5 or (y - f == 0.5 and n & 1 != 0))));
-    };
-    return b;
-}
-
-fn dot(x: []const Block, w: []const u8, s: []const u8) f32 {
-    var acc: f32 = 0;
-    for (x, s, 0..) |*b, e, k| {
-        var sum: i32 = 0;
-        for (w[k * 16 ..][0..16], 0..) |p, i| {
-            sum += @as(i32, b.x[i * 2]) * lut[p & 15] + @as(i32, b.x[i * 2 + 1]) * lut[p >> 4];
-        }
-        acc = @mulAdd(f32, @floatFromInt(sum), 0.5 * b.sx * scale(e), acc);
-    }
-    return acc;
-}
-
-fn bf(v: f32) f32 {
-    const bits: u32 = @bitCast(v);
-    return @bitCast((bits +% 0x7fff +% ((bits >> 16) & 1)) & 0xffff0000);
-}
-
+const Block = mxfp4_nax.Block;
+const scale = mxfp4_nax.scale;
+const decode = mxfp4_nax.decode;
+const quant = mxfp4_nax.quant;
+const dot = mxfp4_nax.dot;
+const bf = mlp.bf;
 fn activate(v: f32) f32 {
-    const r = @max(0, bf(16 * std.math.tanh(bf(v) / 16)));
-    return bf(r * r);
+    return mlp.activationRef(v, true);
 }
 fn simdDot(x: []const f32, w: []const u8, s: []const u8) f32 {
     var lanes: [32]f32 = @splat(0);
@@ -510,13 +454,15 @@ test "mistral5 SIMD ragged decode uses live width with padded hidden pitch" {
     try std.testing.expectEqualSlices(f32, &.{ activate(1), 0, 0, activate(2) }, (try api.data(f32, h))[0..4]);
 }
 
-test "mistral5 ragged decode tiles eight rows for both projections" {
+test "mistral5 ragged decode tiles sixteen rows on K=768 W1 (LANES=8) and eight rows on W2" {
     var p = Plan{ .bank = undefined, .ids = undefined, .l = 768, .topk = 10, .rows = 10, .limit = 16 };
     p.bank.max_h = 4096;
+    try std.testing.expectEqual(@as(c_int, 8), p.decodeLanes(true));
+    try std.testing.expectEqual(@as(c_int, 16), p.decodeLanes(false));
     for ([_]bool{ true, false }) |up| {
         const cfg = try p.config(up, false);
         try std.testing.expectEqual([3]c_int{ 64, 1, 1 }, cfg.group);
-        try std.testing.expectEqual([3]c_int{ if (up) 512 * 64 else 96 * 64, 10, 1 }, cfg.grid);
+        try std.testing.expectEqual([3]c_int{ if (up) 256 * 64 else 96 * 64, 10, 1 }, cfg.grid);
     }
 }
 
@@ -728,7 +674,7 @@ test "mistral5 grouped SIMD projections and short NAX batches preserve parity wi
         const pairs = try forwardRaggedPairs(x, ids, weights, bank, 16);
         defer api.free(pairs);
         try std.testing.expectEqual(t * 3, api.getShape(pairs)[0]);
-        const y = try mixPairs(pairs, weights);
+        const y = try mxfp4_nax.mixPairs(specs[5], pairs, weights);
         defer api.free(y);
         const fused = try moe.mixNorm(pairs, weights, norm, 1e-5, n, 3);
         defer api.free(fused);
@@ -835,5 +781,249 @@ test "mistral5 forwardRagged matches CPU across grouped and sorted cutovers" {
 }
 
 test "mistral5 lossless m5_scale guards E8M0 NaN sentinel 0xFF" {
-    try std.testing.expect(std.mem.indexOf(u8, @import("msl.zig").lossless.scale_header, "(v==255u)?NAN:") != null);
+    try std.testing.expect(std.mem.indexOf(u8, decoder_header, "(v==255u)?NAN:") != null);
+}
+
+test "mistral5 grouped decode preserves bit-exact parity for count 1, 2, 3, 4, 5, 8" {
+    try api.requireGpu();
+    const was = api.engine.enabled;
+    api.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was);
+    const scope = api.enter(api.stream());
+    defer scope.end();
+
+    const n = 128;
+    var rng = std.Random.DefaultPrng.init(2026);
+    var values: [8 * n]f32 = undefined;
+    for (&values) |*v| v.* = rng.random().float(f32) * 2 - 1;
+    var bytes: [n * n / 2]u8 = undefined;
+    rng.random().bytes(&bytes);
+    const w = try api.newData(&bytes, &.{bytes.len}, .uint8);
+    defer api.free(w);
+    const widths = try api.newData(&[_]u32{ n, n }, &.{2}, .uint32);
+    defer api.free(widths);
+    const zero = try api.newData(&[_]u32{ 0, 0 }, &.{2}, .uint32);
+    defer api.free(zero);
+    const modes = try api.newData(&[_]u8{ 0, 1 }, &.{2}, .uint8);
+    defer api.free(modes);
+    const raw = try api.newData(&@as([n * 4]u8, @splat(121)), &.{n * 4}, .uint8);
+    defer api.free(raw);
+    var packed_codes: [n]u8 = @splat(0x24);
+    packed_codes[0] = 3;
+    const codes = try api.newData(&packed_codes, &.{n}, .uint8);
+    defer api.free(codes);
+    const offsets = try api.newData(&[_]u32{ 0, 0, 1 }, &.{3}, .uint32);
+    defer api.free(offsets);
+    const table = try api.newData(&[_]u8{ 118, 120, 0, 0, 119, 122, 124, 0 }, &.{8}, .uint8);
+    defer api.free(table);
+    const keys = try api.newData(&@as([4]u32, @splat(0)), &.{4}, .uint32);
+    defer api.free(keys);
+    const scales = Scales{ .raw = raw, .codes = codes, .scale_mode = modes, .lut = table, .row_base = raw, .row_off = zero, .esc_off = offsets, .esc_idx = keys, .esc_val = table };
+    const bank = RaggedBank{ .max_h = n, .expert_h = widths, .w1_data = w, .w2_data = w, .w1_offs16 = zero, .w2_offs16 = zero, .ws1_offs = zero, .ws2_offs = zero, .ws1 = scales, .ws2 = scales };
+
+    for ([_]c_int{ 1, 2, 3, 4, 5, 8 }) |count| {
+        var routes: [8]u32 = @splat(0);
+        // Exercise both ns==1 (expert 1) and multi-row groups (expert 0: 1..4 per group, split at 4).
+        if (count >= 2) routes[0] = 1;
+        const ids = try api.newData(&routes, &.{ count, 1 }, .uint32);
+        defer api.free(ids);
+        const x_f32 = try api.newData(&values, &.{ count, n }, .float32);
+        defer api.free(x_f32);
+        const x_bf16 = try api.astype(x_f32, .bfloat16);
+        defer api.free(x_bf16);
+        // Independent FP32 reference widened from the same BF16 values (bypasses BF16 uint4/bfloat4 load path).
+        const x_ref_f32 = try api.astype(x_bf16, .float32);
+        defer api.free(x_ref_f32);
+        const p = Plan{ .bank = bank, .ids = ids, .l = n, .topk = 1, .rows = count, .limit = 16 };
+        var grouped = p;
+        grouped.groups = try groupSmall(ids, count);
+        defer api.free(grouped.groups.?);
+
+        // W1 (bfloat16 input, FUSE_ACT=1) and W2 (float32 input, FUSE_ACT=0).
+        const h_ind = try p.project(x_ref_f32, true);
+        defer api.free(h_ind);
+        const h_ref = try p.project(x_bf16, true);
+        defer api.free(h_ref);
+        const h_grp = try grouped.project(x_bf16, true);
+        defer api.free(h_grp);
+        try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(try api.data(f32, h_ind)), std.mem.sliceAsBytes(try api.data(f32, h_ref)));
+        try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(try api.data(f32, h_ind)), std.mem.sliceAsBytes(try api.data(f32, h_grp)));
+
+        const y_ref = try p.project(h_ind, false);
+        defer api.free(y_ref);
+        const y_grp = try grouped.project(h_grp, false);
+        defer api.free(y_grp);
+        try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(try api.data(f32, y_ref)), std.mem.sliceAsBytes(try api.data(f32, y_grp)));
+
+        // Unaligned contiguous BF16 offset view (4 elements = 8 bytes into backing buffer) exercises ACT_ALIGNED16=false.
+        if (count == 2 or count == 5) {
+            const total: c_int = count * n;
+            var padded: [8 * n + 4]f32 = @splat(0);
+            @memcpy(padded[4 .. 4 + @as(usize, @intCast(total))], values[0..@intCast(total)]);
+            const pad_f32 = try api.newData(&padded, &.{total + 4}, .float32);
+            defer api.free(pad_f32);
+            const pad_bf16 = try api.astype(pad_f32, .bfloat16);
+            defer api.free(pad_bf16);
+            const flat_unaligned = try api.slice(pad_bf16, &.{4}, &.{total + 4}, &.{1});
+            defer api.free(flat_unaligned);
+            const x_unaligned = try api.reshape(flat_unaligned, &.{ count, n });
+            defer api.free(x_unaligned);
+            try std.testing.expectEqual(@as(usize, 8), api.engine.byteOffset(x_unaligned).? % 16);
+
+            const h_u_ref = try p.project(x_unaligned, true);
+            defer api.free(h_u_ref);
+            const h_u_grp = try grouped.project(x_unaligned, true);
+            defer api.free(h_u_grp);
+            try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(try api.data(f32, h_ind)), std.mem.sliceAsBytes(try api.data(f32, h_u_ref)));
+            try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(try api.data(f32, h_ind)), std.mem.sliceAsBytes(try api.data(f32, h_u_grp)));
+        }
+    }
+}
+
+test "mistral5 lossless branchless half4 FP4 ALU decode matches all 16 codes bit-for-bit including -0.0" {
+    const expected = [_]f32{ 0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0 };
+    for (0..16) |code| {
+        const c: u16 = @intCast(code);
+        const h_bits: u16 = ((c & 7) << 9) | ((c & 8) << 12);
+        const h: f16 = @bitCast(h_bits);
+        const got: f32 = @as(f32, @floatCast(h)) * 16384.0;
+        try std.testing.expectEqual(@as(u32, @bitCast(expected[code])), @as(u32, @bitCast(got)));
+    }
+    try std.testing.expect(std.mem.indexOf(u8, fp4_header, "m5_fp4[") == null);
+    try std.testing.expect(std.mem.indexOf(u8, fp4_header, "m5_fp4_vec") != null);
+}
+
+test "mistral5 lossless K=768 LANES=8 W1 and singleton/multi-hit grouped decode parity on non-NAX and NAX" {
+    try api.requireGpu();
+    const was = api.engine.enabled;
+    api.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was);
+    const scope = api.enter(api.stream());
+    defer scope.end();
+
+    const device = @import("sushi_device");
+    const l: usize = 768; // blocks = 24 -> LANES = 8 on W1
+    const h_dim: usize = 160; // 10 full 16-row LANES=8 tiles (and 20 full 8-row LANES=16 tiles)
+    const blocks_w1 = l / 32;
+    const blocks_w2 = h_dim / 32;
+    var rng = std.Random.DefaultPrng.init(7680);
+
+    var w1_bytes: [h_dim * (l / 2)]u8 = undefined;
+    var w2_bytes: [l * (h_dim / 2)]u8 = undefined;
+    rng.random().bytes(&w1_bytes);
+    rng.random().bytes(&w2_bytes);
+    const w1 = try api.newData(&w1_bytes, &.{w1_bytes.len}, .uint8);
+    defer api.free(w1);
+    const w2 = try api.newData(&w2_bytes, &.{w2_bytes.len}, .uint8);
+    defer api.free(w2);
+
+    // 3 experts: mode 0 (raw), mode 1 (LUT with 1 escape at idx 0 -> fast path lo+1==hi), mode 2 (FoR with 2 escapes at idx 0,7 -> bsearch).
+    const widths = try api.newData(&[_]u32{ h_dim, h_dim, h_dim }, &.{3}, .uint32);
+    defer api.free(widths);
+    const zero3 = try api.newData(&[_]u32{ 0, 0, 0 }, &.{3}, .uint32);
+    defer api.free(zero3);
+    const modes = try api.newData(&[_]u8{ 0, 1, 2 }, &.{3}, .uint8);
+    defer api.free(modes);
+    const raw_len = @max(h_dim * blocks_w1, l * blocks_w2);
+    var raw_buf: [raw_len]u8 = @splat(121);
+    const raw = try api.newData(&raw_buf, &.{raw_len}, .uint8);
+    defer api.free(raw);
+    const w1_code_stride = h_dim * ((blocks_w1 + 3) / 4);
+    var codes_w1: [2 * w1_code_stride]u8 = @splat(0x24);
+    // Expert 1 slice [0 .. w1_code_stride): only idx 0 is escaped (matches esc_idx1[0..1] = {0}).
+    codes_w1[0] = 0b00_10_01_11; // idx 0 = escape
+    // Expert 2 slice [w1_code_stride .. 2*w1_code_stride): idx 0 and idx 7 are escaped (matches esc_idx1[1..3] = {0, 7}).
+    codes_w1[w1_code_stride + 0] = 0b00_10_01_11; // idx 0 = escape
+    codes_w1[w1_code_stride + 1] = 0b11_01_00_10; // idx 7 = escape
+    const c_w1 = try api.newData(&codes_w1, &.{codes_w1.len}, .uint8);
+    defer api.free(c_w1);
+    const ws1_offs = try api.newData(&[_]u32{ 0, 0, @intCast(w1_code_stride) }, &.{3}, .uint32);
+    defer api.free(ws1_offs);
+    var codes_w2: [l * ((blocks_w2 + 3) / 4)]u8 = @splat(0x24);
+    codes_w2[0] = 0b00_10_01_11; // idx 0 = escape
+    const c_w2 = try api.newData(&codes_w2, &.{codes_w2.len}, .uint8);
+    defer api.free(c_w2);
+    const esc_off1 = try api.newData(&[_]u32{ 0, 0, 1, 3 }, &.{4}, .uint32);
+    defer api.free(esc_off1);
+    const esc_idx1 = try api.newData(&[_]u32{ 0, 0, 7 }, &.{3}, .uint32);
+    defer api.free(esc_idx1);
+    const esc_val1 = try api.newData(&[_]u8{ 123, 124, 120 }, &.{3}, .uint8);
+    defer api.free(esc_val1);
+    const esc_off2 = try api.newData(&[_]u32{ 0, 0, 1, 2 }, &.{4}, .uint32);
+    defer api.free(esc_off2);
+    const esc_idx2 = try api.newData(&[_]u32{ 0, 0 }, &.{2}, .uint32);
+    defer api.free(esc_idx2);
+    const esc_val2 = try api.newData(&[_]u8{ 123, 122 }, &.{2}, .uint8);
+    defer api.free(esc_val2);
+    const lut = try api.newData(&[_]u8{ 120, 121, 122, 0, 118, 120, 122, 0, 0, 0, 0, 0 }, &.{12}, .uint8);
+    defer api.free(lut);
+    var rb_buf: [l]u8 = @splat(119);
+    const row_base = try api.newData(&rb_buf, &.{l}, .uint8);
+    defer api.free(row_base);
+
+    const ws1 = Scales{ .raw = raw, .codes = c_w1, .scale_mode = modes, .lut = lut, .row_base = row_base, .row_off = zero3, .esc_off = esc_off1, .esc_idx = esc_idx1, .esc_val = esc_val1 };
+    const ws2 = Scales{ .raw = raw, .codes = c_w2, .scale_mode = modes, .lut = lut, .row_base = row_base, .row_off = zero3, .esc_off = esc_off2, .esc_idx = esc_idx2, .esc_val = esc_val2 };
+    const bank = RaggedBank{ .max_h = h_dim, .expert_h = widths, .w1_data = w1, .w2_data = w2, .w1_offs16 = zero3, .w2_offs16 = zero3, .ws1_offs = ws1_offs, .ws2_offs = zero3, .ws1 = ws1, .ws2 = ws2 };
+
+    var x_vals: [8 * l]f32 = undefined;
+    for (&x_vals) |*v| v.* = bf(rng.random().float(f32) * 2 - 1);
+    const x8_f32 = try api.newData(&x_vals, &.{ 8, l }, .float32);
+    defer api.free(x8_f32);
+    const x8_bf16 = try api.astype(x8_f32, .bfloat16);
+    defer api.free(x8_bf16);
+
+    // CPU oracle for row 0 on expert 0 (raw scale = 121) to validate LANES=8 W1 + LANES=16 W2 values!
+    var raw_w1_s: [blocks_w1]u8 = @splat(121);
+    var raw_w2_s: [blocks_w2]u8 = @splat(121);
+    var cpu_h0: [h_dim]f32 = undefined;
+    for (0..h_dim) |r| {
+        cpu_h0[r] = activate(simdDot(x_vals[0..l], w1_bytes[r * (l / 2) ..][0 .. l / 2], &raw_w1_s));
+    }
+    var cpu_y0: [l]f32 = undefined;
+    for (0..l) |r| {
+        cpu_y0[r] = simdDot(&cpu_h0, w2_bytes[r * (h_dim / 2) ..][0 .. h_dim / 2], &raw_w2_s);
+    }
+
+    const dev = device.current();
+    const profiles = [_]device.Profile{ device.simdOnly(), dev };
+    for (profiles, 0..) |prof, pi| {
+        if (pi == 1 and !dev.has(.matrix_g17)) break;
+        const p_scope = device.withProfile(prof);
+        defer p_scope.end();
+
+        // Mix of singleton (expert 2 appears once) and multi-hit (experts 0, 1 appear 1..4+ times).
+        const routes = [_]u32{ 0, 1, 2, 0, 1, 0, 1, 0, 0, 1, 0, 1, 0, 1, 0, 1 };
+        for ([_]c_int{ 1, 2, 4, 8 }) |t| {
+            const ids = try api.newData(&routes, &.{ t, 2 }, .uint32);
+            defer api.free(ids);
+            const x_t = try api.slice(x8_bf16, &.{ 0, 0 }, &.{ t, l }, &.{ 1, 1 });
+            defer api.free(x_t);
+            const p = Plan{ .bank = bank, .ids = ids, .l = l, .topk = 2, .rows = t * 2, .limit = 16 };
+            try std.testing.expectEqual(@as(c_int, 8), p.decodeLanes(true));
+            try std.testing.expectEqual(@as(c_int, 16), p.decodeLanes(false));
+            var grouped = p;
+            grouped.groups = try groupSmall(ids, p.rows);
+            defer api.free(grouped.groups.?);
+
+            const h_ref = try p.project(x_t, true);
+            defer api.free(h_ref);
+            const h_grp = try grouped.project(x_t, true);
+            defer api.free(h_grp);
+            const h_ref_d = try api.data(f32, h_ref);
+            const h_grp_d = try api.data(f32, h_grp);
+            try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(h_ref_d), std.mem.sliceAsBytes(h_grp_d));
+
+            const y_ref = try p.project(h_ref, false);
+            defer api.free(y_ref);
+            const y_grp = try grouped.project(h_grp, false);
+            defer api.free(y_grp);
+            const y_ref_d = try api.data(f32, y_ref);
+            const y_grp_d = try api.data(f32, y_grp);
+            try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(y_ref_d), std.mem.sliceAsBytes(y_grp_d));
+
+            // Slot 0 is token 0, expert 0 -> verify against independent CPU reference!
+            for (0..h_dim) |i| try std.testing.expectApproxEqAbs(cpu_h0[i], h_ref_d[i], 1e-4);
+            for (0..l) |i| try std.testing.expectApproxEqAbs(cpu_y0[i], y_ref_d[i], 1e-4);
+        }
+    }
 }

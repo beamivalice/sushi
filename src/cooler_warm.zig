@@ -234,7 +234,7 @@ pub fn warmServed(io: std.Io, a: std.mem.Allocator, xfm: *Trunk, drafter: ?gener
         const ceil = bills_machine.ceilingNow();
         var under_buf: [160]u8 = undefined;
         const under = if (ceil.declared != null) underDeclaredLimit(&under_buf, ceil) else "the GPU working set";
-        log.warn("[warm] no prefill chunk fits beside the load: the narrowest ({d} rows) needs {d} MB, the headroom is {d} MB (under {s}); a lower --ssd-budget-gb leaves room\n", .{
+        log.warn("[warm] no prefill chunk fits beside the load: the narrowest ({d} rows) needs {d} MB, the headroom is {d} MB (under {s}); a lower --memory-budget-gb or --weight-budget-gb leaves room\n", .{
             floor, warm_pick.floor_peak >> 20, headroom >> 20, under,
         });
         return error.WarmChunkDoesNotFit;

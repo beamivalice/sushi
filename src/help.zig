@@ -336,13 +336,19 @@ const shared =
     \\                        (Sushi pack or source checkpoint): resident weights,
     \\                        expert cache, streaming scratch, and planned
     \\                        serving/KV/vision overhead all stay within <n[.d]>
-    \\                        GiB. Cannot be combined with --ssd-budget-gb.
-    \\  --ssd-budget-gb <n> [deprecated; removed in Sushi 2.0 — use
-    \\                        --memory-budget-gb] Stream routed experts from SSD
-    \\                        within a weights-only budget of <n> GiB: the trunk,
-    \\                        the MTP head and the routed experts with their
-    \\                        stream buffers; the expert cache is what is left.
-    \\                        The KV cache and the prefill's memory are beside it.
+    \\                        GiB. Can be combined with --weight-budget-gb.
+    \\  --weight-budget-gb <n[.d]>
+    \\                      Weight + expert cache budget cap (GiB, up to 1 decimal
+    \\                        digit, e.g. 40 or 40.5) for streaming routed experts
+    \\                        from SSD: resident weights, MTP head, stream buffers,
+    \\                        and expert cache stay within <n[.d]> GiB. Can be
+    \\                        combined with --memory-budget-gb (must be <= it).
+    \\  --ssd-budget-gb <n> Alias for --weight-budget-gb (whole GiB). Stream
+    \\                        routed experts from SSD within a weights-only budget
+    \\                        of <n> GiB: the trunk, the MTP head and the routed
+    \\                        experts with their stream buffers; the expert cache
+    \\                        is what is left. Cannot be combined with
+    \\                        --weight-budget-gb.
     \\  --engram-cache-rows <auto|off|0|256K|512K|1M|2M|4M|8M|16M>  Rows per Engram table.
     \\  --engram-resident-scales <auto|on|off>  Keep e8m0 scales in RAM.
     \\                        DeepSeek auto uses 1M rows and disk scales (~0.57 GB).

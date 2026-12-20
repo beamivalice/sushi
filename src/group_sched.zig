@@ -1103,6 +1103,7 @@ pub fn verifyTickObsImmediate(kept: usize) bool {
 ///   `fillSlotBounds`, `beginGroupVerify`, `forwardVerify`, `finishGroupVerify`.
 ///
 /// Optional `Traits` declarations:
+/// - `forwardPlainSlots(allocator, xfm, m, batch, next_tokens, reqs, nax_ok, timer, forwarded) PlainForwardRaw`
 /// - `onPlainForwardEnter(gs, n)`
 /// - `finalizeWidths(m, gs, n, cap, any_forced, min_rows, max_rows, probs, desired_rows, perm, final_rows) FinalizeWidthsDecision`
 /// - `onVerifyForwardEnter(gs, n, n_verifying, total_rows, perm, final_rows)`
@@ -1361,16 +1362,29 @@ pub fn Runtime(comptime Traits: type) type {
                 if (xfm.expert_stream) |engine| engine.breakdown().forward else 0
             else
                 0;
-            const raw = try Traits.forwardPlain(
-                allocator,
-                xfm,
-                m,
-                next_tokens,
-                reqs[0..n],
-                nax_ok,
-                if (!Traits.deferred_tick_obs and observe) &timer else null,
-                &forwarded,
-            );
+            const raw = if (comptime @hasDecl(Traits, "forwardPlainSlots"))
+                try Traits.forwardPlainSlots(
+                    allocator,
+                    xfm,
+                    m,
+                    batch,
+                    next_tokens,
+                    reqs[0..n],
+                    nax_ok,
+                    if (!Traits.deferred_tick_obs and observe) &timer else null,
+                    &forwarded,
+                )
+            else
+                try Traits.forwardPlain(
+                    allocator,
+                    xfm,
+                    m,
+                    next_tokens,
+                    reqs[0..n],
+                    nax_ok,
+                    if (!Traits.deferred_tick_obs and observe) &timer else null,
+                    &forwarded,
+                );
             const plain_fill_ms: ?f64 = if (!builtin.is_test and !xfm.config.expert_resident)
                 if (xfm.expert_stream) |engine| blk: {
                     const bd = engine.breakdown();

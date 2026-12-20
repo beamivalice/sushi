@@ -164,6 +164,8 @@ fn hcReadDFilter(targs: []const custom.RuntimeTarg) bool {
 }
 
 fn hcReadUFilter(targs: []const custom.RuntimeTarg) bool {
+    const hc = findIntTarg(targs, "HC") orelse return false;
+    if (hc < 1 or hc > 8) return false;
     const gs = findIntTarg(targs, "GS") orelse return false;
     const bits = findIntTarg(targs, "BITS") orelse return false;
     const h = findIntTarg(targs, "H") orelse return false;

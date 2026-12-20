@@ -5,6 +5,7 @@ const std = @import("std");
 const api = @import("../tensor/api.zig");
 const mlp = @import("mistral5_mlp.zig");
 const Arr = api.Arr;
+
 pub const min_nax_rows = 16;
 pub fn isAvailable(rows: usize) bool {
     return rows >= min_nax_rows and @import("sushi_device").current().has(.matrix_g17);
@@ -18,6 +19,46 @@ pub const gemm_source = msl.gemm_source;
 pub const mix_source = msl.mix_source;
 pub const specs = msl.specs;
 
+pub fn linearConfig(count: c_int) api.KernelConfig {
+    return .{ .grid = .{ count, 1, 1 }, .group = .{ @min(count, 256), 1, 1 } };
+}
+
+pub fn addNaxOutputs(cfg: *api.KernelConfig, up: bool, rows: c_int, n: c_int) !void {
+    // Fixed signature for both directions. Unused outputs occupy one element each.
+    try cfg.addOutput(if (up) &.{ rows, n } else &.{1}, .int8);
+    try cfg.addOutput(if (up) &.{ rows, @divExact(n, 32) } else &.{1}, .float32);
+    try cfg.addOutput(if (up) &.{1} else &.{ rows, n }, .float32);
+}
+
+pub fn sortRoutes(comptime spec: mlp.custom.KernelSpec, ids: Arr, experts: c_int) ![2]Arr {
+    const id_shape = api.getShape(ids);
+    const count = id_shape[0] * id_shape[1];
+    // Each expert can waste at most 63 lanes in its final window.
+    const capacity = @min(count, @divTrunc(count + 63, 64) + experts - 1);
+    var cfg: api.KernelConfig = .{ .grid = .{ 512, 1, 1 }, .group = .{ 512, 1, 1 } };
+    try cfg.addTemplate("EXPERTS", .{ .int = experts });
+    try cfg.addOutput(id_shape, .uint32);
+    try cfg.addOutput(&.{ capacity, 3 }, .uint32);
+    return api.launch2(try mlp.kernel(spec), &.{ids}, &cfg);
+}
+
+pub fn quantActI8(comptime spec: mlp.custom.KernelSpec, x: Arr) ![2]Arr {
+    const dims = api.getShape(x);
+    var cfg = linearConfig(dims[0] * dims[1]);
+    try cfg.addOutput(dims, .int8);
+    try cfg.addOutput(&.{ dims[0], @divExact(dims[1], 32) }, .float32);
+    return api.launch2(try mlp.kernel(spec), &.{x}, &cfg);
+}
+
+pub fn mixPairs(comptime spec: mlp.custom.KernelSpec, pairs: Arr, weights: Arr) !Arr {
+    const shape = api.getShape(weights);
+    const dims = [_]c_int{ shape[0], api.getShape(pairs)[1] };
+    var cfg = linearConfig(dims[0] * dims[1]);
+    try cfg.addTemplate("TOPK", .{ .int = shape[1] });
+    try cfg.addOutput(&dims, .float32);
+    return api.launch1(try mlp.kernel(spec), &.{ pairs, weights }, &cfg);
+}
+
 fn project(x: Arr, xs: Arr, w: Arr, ws: Arr, routes: [2]Arr, up: bool, limit: f32) ![3]Arr {
     const n = api.getShape(w)[1];
     const rows: c_int = @intCast(api.size(routes[0]));
@@ -26,10 +67,7 @@ fn project(x: Arr, xs: Arr, w: Arr, ws: Arr, routes: [2]Arr, up: bool, limit: f3
     try cfg.addTemplate("TOPK", .{ .int = api.getShape(routes[0])[1] });
     try cfg.addTemplate("FUSE_ACT", .{ .boolean = up });
     try cfg.addTemplate("CLAMP", .{ .int = @bitCast(limit) });
-    // Fixed signature for both directions. Unused outputs occupy one element each.
-    try cfg.addOutput(if (up) &.{ rows, n } else &.{1}, .int8);
-    try cfg.addOutput(if (up) &.{ rows, @divExact(n, 32) } else &.{1}, .float32);
-    try cfg.addOutput(if (up) &.{1} else &.{ rows, n }, .float32);
+    try addNaxOutputs(&cfg, up, rows, n);
     return api.launch3(try mlp.kernel(specs[2]), &.{ x, xs, w, ws, routes[0], routes[1] }, &cfg);
 }
 
@@ -60,21 +98,11 @@ pub fn forwardRoutedNax(latent_in: Arr, ids: Arr, weights: Arr, w1: Arr, w1_scal
     try mlp.check(w2_scale, .uint8, &.{ experts, l, @divExact(h, 32) });
     if (!@import("sushi_device").current().has(.matrix_g17)) return error.TensorUnsupported;
 
-    var sort_cfg: api.KernelConfig = .{ .grid = .{ 512, 1, 1 }, .group = .{ 512, 1, 1 } };
-    const count = t * topk;
-    // Each expert can waste at most 63 lanes in its final window.
-    const capacity = @min(count, @divTrunc(count + 63, 64) + experts - 1);
-    try sort_cfg.addTemplate("EXPERTS", .{ .int = experts });
-    try sort_cfg.addOutput(id_shape, .uint32);
-    try sort_cfg.addOutput(&.{ capacity, 3 }, .uint32);
-    const routes = try api.launch2(try mlp.kernel(specs[1]), &.{ids}, &sort_cfg);
+    const routes = try sortRoutes(specs[1], ids, experts);
     defer for (routes) |a| api.free(a);
 
-    var cfg: api.KernelConfig = .{ .grid = .{ t * l, 1, 1 }, .group = .{ @min(t * l, 256), 1, 1 } };
-    try cfg.addOutput(dims, .int8);
-    try cfg.addOutput(&.{ t, @divExact(l, 32) }, .float32);
     const hidden = blk: {
-        const x = try api.launch2(try mlp.kernel(specs[0]), &.{latent_in}, &cfg);
+        const x = try quantActI8(specs[0], latent_in);
         defer for (x) |a| api.free(a);
         break :blk try project(x[0], x[1], w1, w1_scale, routes, true, clamp_scale);
     };
@@ -86,27 +114,23 @@ pub fn forwardRoutedNax(latent_in: Arr, ids: Arr, weights: Arr, w1: Arr, w1_scal
         break :blk result[2];
     };
     defer api.free(pairs);
-
-    var mix: api.KernelConfig = .{ .grid = cfg.grid, .group = cfg.group };
-    try mix.addTemplate("TOPK", .{ .int = topk });
-    try mix.addOutput(dims, .float32);
-    return api.launch1(try mlp.kernel(specs[3]), &.{ pairs, weights }, &mix);
+    return mixPairs(specs[3], pairs, weights);
 }
 
 const lut = [_]i8{ 0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12 };
 
-fn scale(e: u8) f32 {
+pub fn scale(e: u8) f32 {
     return if (e == 0) 0x1p-127 else @bitCast(@as(u32, e) << 23);
 }
 
-fn decode(code: usize) f32 {
+pub fn decode(code: usize) f32 {
     const values = [_]f32{ 0, 0.5, 1, 1.5, 2, 3, 4, 6 };
     return if (code & 8 != 0) -values[code & 7] else values[code & 7];
 }
 
-const Block = struct { x: [32]i8, sx: f32 };
+pub const Block = struct { x: [32]i8, sx: f32 };
 
-fn quant(x: *const [32]f32) Block {
+pub fn quant(x: *const [32]f32) Block {
     var peak: f32 = 0;
     for (x) |v| peak = @max(peak, @abs(v));
     var b = Block{ .x = @splat(0), .sx = peak / 127 };
@@ -119,7 +143,7 @@ fn quant(x: *const [32]f32) Block {
     return b;
 }
 
-fn dot(x: []const Block, w: []const u8, s: []const u8) f32 {
+pub fn dot(x: []const Block, w: []const u8, s: []const u8) f32 {
     var acc: f32 = 0;
     for (x, s, 0..) |*b, e, k| {
         var sum: i32 = 0;
@@ -131,18 +155,13 @@ fn dot(x: []const Block, w: []const u8, s: []const u8) f32 {
     return acc;
 }
 
-fn bf(v: f32) f32 {
-    const bits: u32 = @bitCast(v);
-    return @bitCast((bits +% 0x7fff +% ((bits >> 16) & 1)) & 0xffff0000);
-}
-
 fn activate(v: f32) f32 {
-    const r = @max(0, bf(16 * std.math.tanh(bf(v) / 16)));
-    return bf(r * r);
+    return mlp.activationRef(v, true);
 }
 
 // Generate one packed row at a time so both paths see the same bank without storing it.
 fn projection(random: std.Random, x: []const f32, approx: []const f32, y: []f32, est: []f32, weight: ?f32) void {
+    const f32_lut = [_]f32{ 0, 0.5, 1, 1.5, 2, 3, 4, 6, -0.0, -0.5, -1, -1.5, -2, -3, -4, -6 };
     var blocks: [7168 / 32]Block = undefined;
     const q = blocks[0 .. x.len / 32];
     for (q, 0..) |*b, i| b.* = quant(approx[i * 32 ..][0..32]);
@@ -150,22 +169,35 @@ fn projection(random: std.Random, x: []const f32, approx: []const f32, y: []f32,
     var scales: [7168 / 32]u8 = undefined;
     const w = packed_row[0 .. x.len / 2];
     const s = scales[0..q.len];
-    for (y, est) |*ref, *got| {
+    for (y, est, 0..) |*ref, *got, row_idx| {
         random.bytes(w);
         random.bytes(s);
-        for (s) |*e| e.* = 118 + (e.* & 3);
         var value: f32 = 0;
-        for (x, 0..) |v, k| {
-            const code = (w[k / 2] >> @as(u3, @intCast(4 * (k % 2)))) & 15;
-            value += v * (decode(code) * scale(s[k / 32]));
+        var acc: f32 = 0;
+        for (q, s, 0..) |*b, *e_slot, blk| {
+            const e: u8 = 118 + (e_slot.* & 3);
+            e_slot.* = e;
+            const sw = scale(e);
+            const x_blk = x[blk * 32 ..][0..32];
+            const w_blk = w[blk * 16 ..][0..16];
+            var bval: f32 = 0;
+            var sum: i32 = 0;
+            for (w_blk, 0..) |p, i| {
+                const lo = p & 15;
+                const hi = p >> 4;
+                bval += x_blk[i * 2] * f32_lut[lo] + x_blk[i * 2 + 1] * f32_lut[hi];
+                sum += @as(i32, b.x[i * 2]) * lut[lo] + @as(i32, b.x[i * 2 + 1]) * lut[hi];
+            }
+            value += bval * sw;
+            acc = @mulAdd(f32, @floatFromInt(sum), 0.5 * b.sx * sw, acc);
         }
-        const result = dot(q, w, s);
+        if (row_idx == 0) std.debug.assert(acc == dot(q, w, s));
         if (weight) |p| {
             ref.* += p * value;
-            got.* += p * result;
+            got.* += p * acc;
         } else {
             ref.* = activate(value);
-            got.* = activate(result);
+            got.* = activate(acc);
         }
     }
 }
@@ -174,7 +206,7 @@ fn compare(comptime l: usize, comptime h: usize) !void {
     var prng = std.Random.DefaultPrng.init(1254);
     const random = prng.random();
     var x: [l]f32 = undefined;
-    for (&x) |*v| v.* = bf(random.float(f32) * 2 - 1);
+    for (&x) |*v| v.* = mlp.bf(random.float(f32) * 2 - 1);
     var a: [h]f32 = undefined;
     var b: [h]f32 = undefined;
     var y: [l]f32 = @splat(0);

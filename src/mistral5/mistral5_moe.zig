@@ -5,7 +5,7 @@ const api = @import("../tensor/api.zig");
 const A = api.Arr;
 const mlp = @import("mistral5_mlp.zig");
 const mxfp4_nax = @import("mistral5_mxfp4_nax.zig");
-const lossless = @import("mistral5_lossless_kernels.zig");
+
 pub const max_experts: c_int = 512;
 pub const max_top_k: u32 = 16;
 pub const max_latent_dim: c_int = 2048;
@@ -18,6 +18,8 @@ pub const RouteOpts = struct {
     clamp_scale: f32 = 16.0,
 };
 
+const lossless = @import("mistral5_lossless_kernels.zig");
+
 const msl = @import("msl.zig").moe;
 pub const gate_source = msl.gate_source;
 pub const gate_mma_source = msl.gate_mma_source;
@@ -27,6 +29,7 @@ const up_rows: c_int = msl.up_rows;
 const up_groups: c_int = msl.up_groups;
 const qmv_rows: c_int = msl.qmv_rows;
 const qmv_groups: c_int = msl.qmv_groups;
+const qmv_header = msl.qmv_header;
 pub const expert_mv_source = msl.expert_mv_source;
 pub const expert_mm_source = msl.expert_mm_source;
 pub const mma_min_rows: c_int = msl.mma_min_rows;
@@ -64,6 +67,15 @@ pub fn router(logits: A, bias: A, opts: RouteOpts) ![2]A {
     return api.launch2(try mlp.kernel(specs[0]), &.{ logits, bias }, &cfg);
 }
 
+fn expertConfig(grid_x: c_int, tiles: c_int, group_x: c_int, pairs: c_int, n: c_int, topk: c_int, clamp_scale: f32, up: bool) !api.KernelConfig {
+    var cfg: api.KernelConfig = .{ .grid = .{ grid_x, tiles, 1 }, .group = .{ group_x, 1, 1 } };
+    try cfg.addTemplate("TOPK", .{ .int = topk });
+    try cfg.addTemplate("CLAMP", .{ .int = @bitCast(clamp_scale) });
+    try cfg.addTemplate("UP", .{ .boolean = up });
+    try cfg.addOutput(&.{ pairs, n }, .float32);
+    return cfg;
+}
+
 pub fn project(x: A, w: A, scales: A, ids: A, n_exp: c_int, topk: c_int, clamp_scale: f32, up: bool) !A {
     const t = api.getShape(ids)[0];
     const x_dims = api.getShape(x);
@@ -75,11 +87,7 @@ pub fn project(x: A, w: A, scales: A, ids: A, n_exp: c_int, topk: c_int, clamp_s
     try mlp.check(w, .uint8, &.{ n_exp, n, @divExact(k, 2) });
     try mlp.check(scales, .uint8, &.{ n_exp, n, @divExact(k, 32) });
     const tiles = t * topk;
-    var cfg: api.KernelConfig = .{ .grid = .{ @divTrunc(n + 1, 2) * 32, tiles, 1 }, .group = .{ 32, 1, 1 } };
-    try cfg.addTemplate("TOPK", .{ .int = topk });
-    try cfg.addTemplate("CLAMP", .{ .int = @bitCast(clamp_scale) });
-    try cfg.addTemplate("UP", .{ .boolean = up });
-    try cfg.addOutput(&.{ t * topk, n }, .float32);
+    var cfg = try expertConfig(@divTrunc(n + 1, 2) * 32, tiles, 32, tiles, n, topk, clamp_scale, up);
     return api.launch1(try mlp.kernel(specs[1]), &.{ x, w, scales, ids }, &cfg);
 }
 
@@ -123,34 +131,24 @@ pub fn expertPairsEx(x: A, w1: A, s1: A, w2: A, s2: A, ids: A, n_exp: c_int, top
         return qmv(.mv, hidden, w2, s2, &.{ids}, pairs, topk, clamp_scale, false);
     }
     // One sort serves both projections; each window holds up to 64 pairs of one expert.
-    var sort_cfg: api.KernelConfig = .{ .grid = .{ 512, 1, 1 }, .group = .{ 512, 1, 1 } };
-    try sort_cfg.addTemplate("EXPERTS", .{ .int = n_exp });
-    try sort_cfg.addOutput(api.getShape(ids), .uint32);
-    try sort_cfg.addOutput(&.{ @min(pairs, @divTrunc(pairs + 63, 64) + n_exp - 1), 3 }, .uint32);
-    const routes = try api.launch2(try mlp.kernel(mxfp4_nax.specs[1]), &.{ids}, &sort_cfg);
+    const routes = try mxfp4_nax.sortRoutes(mxfp4_nax.specs[1], ids, n_exp);
     defer for (routes) |a| api.free(a);
     // Below the tiles the up projection's short rows run fastest one pair a threadgroup, unsorted.
     const tiled = usesMma(allow_mma, t, latent_dim, hidden_dim);
-    const hidden = if (tiled)
-        try qmv(.mma, x, w1, s1, &routes, pairs, topk, clamp_scale, true)
-    else
-        try qmv(.mv, x, w1, s1, &.{ids}, pairs, topk, clamp_scale, true);
+    const hidden = try qmv(if (tiled) .mma else .mv, x, w1, s1, if (tiled) &routes else &.{ids}, pairs, topk, clamp_scale, true);
     defer api.free(hidden);
-    if (tiled) return qmv(.mma, hidden, w2, s2, &routes, pairs, topk, clamp_scale, false);
-    return qmv(.mm, hidden, w2, s2, &routes, pairs, topk, clamp_scale, false);
+    return qmv(if (tiled) .mma else .mm, hidden, w2, s2, &routes, pairs, topk, clamp_scale, false);
 }
 
+const ExpertKind = enum { mv, mm, mma };
+
 /// `route` is the `[T, top_k]` ids for `mv`, else the sorted `slots` and `windows`.
-fn qmv(comptime kind: enum { mv, mm, mma }, x: A, w: A, scales: A, route: []const A, pairs: c_int, topk: c_int, clamp_scale: f32, up: bool) !A {
+fn qmv(kind: ExpertKind, x: A, w: A, scales: A, route: []const A, pairs: c_int, topk: c_int, clamp_scale: f32, up: bool) !A {
     const n = api.getShape(w)[1];
     const tiles = if (kind == .mv) pairs else api.getShape(route[1])[0];
     // A tile's 64 outputs share its eight SIMD groups.
     const rows: c_int, const groups: c_int = if (kind == .mma) .{ 8, 8 } else if (kind == .mv and up) .{ up_rows, up_groups } else .{ qmv_rows, qmv_groups };
-    var cfg: api.KernelConfig = .{ .grid = .{ @divExact(n, rows * groups) * 32 * groups, tiles, 1 }, .group = .{ 32 * groups, 1, 1 } };
-    try cfg.addTemplate("TOPK", .{ .int = topk });
-    try cfg.addTemplate("CLAMP", .{ .int = @bitCast(clamp_scale) });
-    try cfg.addTemplate("UP", .{ .boolean = up });
-    try cfg.addOutput(&.{ pairs, n }, .float32);
+    var cfg = try expertConfig(@divExact(n, rows * groups) * 32 * groups, tiles, 32 * groups, pairs, n, topk, clamp_scale, up);
     return switch (kind) {
         .mv => api.launch1(try mlp.kernel(specs[5]), &.{ x, w, scales, route[0] }, &cfg),
         .mm => api.launch1(try mlp.kernel(specs[6]), &.{ x, w, scales, route[0], route[1] }, &cfg),
@@ -223,7 +221,7 @@ const gate_mma_min_rows: c_int = 64;
 fn gateConfig(e: c_int, t: c_int) api.KernelConfig {
     const cols: c_int = if (t >= gate_mma_min_rows) 64 else 1;
     const rows: c_int = if (t >= gate_mma_min_rows) 64 else 8;
-    const group: c_int = if (t >= gate_mma_min_rows) 256 else 128;
+    const group: c_int = if (t >= gate_mma_min_rows) 256 else @as(c_int, @min(t, 4)) * 32;
     return .{ .grid = .{ (@divTrunc(e - 1, cols) + 1) * group, @divTrunc(t - 1, rows) + 1, 1 }, .group = .{ group, 1, 1 } };
 }
 
@@ -478,22 +476,12 @@ test "mistral5 SIMD MXFP4 verify preserves nibble order block scales and tail" {
     }
 }
 
-test "mistral5 expert pairs give each pair the same bits alone and in a sorted batch" {
-    try api.requireGpu();
-    const was = api.engine.enabled;
-    api.engine.enabled = true;
-    defer @import("../test_support.zig").restoreEngine(was);
-    const scope = api.enter(api.stream());
-    defer scope.end();
+fn expectExpertPairsMatchRef(seed: u64, x: []const f32, ids: []const u32, t_n: usize, k: usize, check_singleton: bool) !void {
     const l = 256;
     const h = 512;
     const e_n = 6;
-    const k = 3;
-    const t_n = 5;
-    var rng = std.Random.DefaultPrng.init(91);
+    var rng = std.Random.DefaultPrng.init(seed);
     const r = rng.random();
-    var x: [t_n * l]f32 = undefined;
-    for (&x) |*v| v.* = @as(f32, @floatFromInt(r.int(i8))) / 64;
     var w1: [e_n * h * l / 2]u8 = undefined;
     var w2: [e_n * l * h / 2]u8 = undefined;
     var s1: [e_n * h * l / 32]u8 = undefined;
@@ -502,80 +490,6 @@ test "mistral5 expert pairs give each pair the same bits alone and in a sorted b
     r.bytes(&w2);
     for (&s1) |*v| v.* = 120 + r.uintLessThan(u8, 4);
     for (&s2) |*v| v.* = 120 + r.uintLessThan(u8, 4);
-    // Expert 2 in every token runs a sorted window of five pairs (one run of 4, one of 1).
-    const ids = [t_n * k]u32{ 0, 2, 5, 2, 1, 0, 2, 3, 4, 5, 2, 1, 2, 0, 3 };
-    const b1 = try api.newData(&w1, &.{ e_n, h, l / 2 }, .uint8);
-    defer api.free(b1);
-    const c1 = try api.newData(&s1, &.{ e_n, h, l / 32 }, .uint8);
-    defer api.free(c1);
-    const b2 = try api.newData(&w2, &.{ e_n, l, h / 2 }, .uint8);
-    defer api.free(b2);
-    const c2 = try api.newData(&s2, &.{ e_n, l, h / 32 }, .uint8);
-    defer api.free(c2);
-    const xa = try api.newData(&x, &.{ t_n, l }, .float32);
-    defer api.free(xa);
-    const route = try api.newData(&ids, &.{ t_n, k }, .uint32);
-    defer api.free(route);
-    const all = try expertPairs(xa, b1, c1, b2, c2, route, e_n, k, 16);
-    defer api.free(all);
-    const got = try api.data(f32, all);
-    var hidden: [h]f32 = undefined;
-    var peak: f32 = 0;
-    var refs: [t_n * k * l]f32 = undefined;
-    for (0..t_n * k) |p| {
-        const row = x[p / k * l ..][0..l];
-        for (&hidden, 0..) |*v, j| v.* = mlp.activationRef(rowRef(row, &w1, &s1, ids[p] * h + j), true);
-        for (refs[p * l ..][0..l], 0..) |*v, j| {
-            v.* = rowRef(&hidden, &w2, &s2, ids[p] * l + j);
-            peak = @max(peak, @abs(v.*));
-        }
-    }
-    for (refs, got) |want, actual| try std.testing.expect(@abs(want - actual) <= 2e-3 * peak);
-    for (0..t_n) |t| {
-        const xt = try api.newData(x[t * l ..][0..l], &.{ 1, l }, .float32);
-        defer api.free(xt);
-        const it = try api.newData(ids[t * k ..][0..k], &.{ 1, k }, .uint32);
-        defer api.free(it);
-        const one = try expertPairs(xt, b1, c1, b2, c2, it, e_n, k, 16);
-        defer api.free(one);
-        try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(got[t * k * l ..][0 .. k * l]), std.mem.sliceAsBytes(try api.data(f32, one)));
-    }
-}
-
-test "mistral5 prefill expert tiles match the reference pairs across split windows" {
-    try api.requireGpu();
-    if (!qmvFits(256, 512, 6)) return;
-    const was = api.engine.enabled;
-    api.engine.enabled = true;
-    defer @import("../test_support.zig").restoreEngine(was);
-    const scope = api.enter(api.stream());
-    defer scope.end();
-    const l = 256;
-    const h = 512;
-    const e_n = 6;
-    const k = 2;
-    const t_n: usize = @intCast(mma_min_rows);
-    const a = std.testing.allocator;
-    var rng = std.Random.DefaultPrng.init(17);
-    const r = rng.random();
-    const x = try a.alloc(f32, t_n * l);
-    defer a.free(x);
-    for (x) |*v| v.* = @as(f32, @floatFromInt(r.int(i8))) / 64;
-    var w1: [e_n * h * l / 2]u8 = undefined;
-    var w2: [e_n * l * h / 2]u8 = undefined;
-    var s1: [e_n * h * l / 32]u8 = undefined;
-    var s2: [e_n * l * h / 32]u8 = undefined;
-    r.bytes(&w1);
-    r.bytes(&w2);
-    for (&s1) |*v| v.* = 120 + r.uintLessThan(u8, 4);
-    for (&s2) |*v| v.* = 120 + r.uintLessThan(u8, 4);
-    // About 170 pairs an expert: every expert spans several 64-pair windows, the last one partial.
-    const ids = try a.alloc(u32, t_n * k);
-    defer a.free(ids);
-    for (0..t_n) |t| {
-        ids[t * k] = r.uintLessThan(u32, e_n);
-        ids[t * k + 1] = (ids[t * k] + 1 + r.uintLessThan(u32, e_n - 1)) % e_n;
-    }
     const b1 = try api.newData(&w1, &.{ e_n, h, l / 2 }, .uint8);
     defer api.free(b1);
     const c1 = try api.newData(&s1, &.{ e_n, h, l / 32 }, .uint8);
@@ -586,13 +500,13 @@ test "mistral5 prefill expert tiles match the reference pairs across split windo
     defer api.free(c2);
     const xa = try api.newData(x.ptr, &.{ @intCast(t_n), l }, .float32);
     defer api.free(xa);
-    const route = try api.newData(ids.ptr, &.{ @intCast(t_n), k }, .uint32);
+    const route = try api.newData(ids.ptr, &.{ @intCast(t_n), @intCast(k) }, .uint32);
     defer api.free(route);
-    const all = try expertPairs(xa, b1, c1, b2, c2, route, e_n, k, 16);
+    const all = try expertPairs(xa, b1, c1, b2, c2, route, e_n, @intCast(k), 16);
     defer api.free(all);
     const got = try api.data(f32, all);
-    const refs = try a.alloc(f32, t_n * k * l);
-    defer a.free(refs);
+    const refs = try std.testing.allocator.alloc(f32, t_n * k * l);
+    defer std.testing.allocator.free(refs);
     var hidden: [h]f32 = undefined;
     var peak: f32 = 0;
     for (0..t_n * k) |p| {
@@ -604,6 +518,56 @@ test "mistral5 prefill expert tiles match the reference pairs across split windo
         }
     }
     for (refs, got) |want, actual| try std.testing.expect(@abs(want - actual) <= 2e-3 * peak);
+    if (!check_singleton) return;
+    for (0..t_n) |t| {
+        const xt = try api.newData(x[t * l ..].ptr, &.{ 1, l }, .float32);
+        defer api.free(xt);
+        const it = try api.newData(ids[t * k ..].ptr, &.{ 1, @intCast(k) }, .uint32);
+        defer api.free(it);
+        const one = try expertPairs(xt, b1, c1, b2, c2, it, e_n, @intCast(k), 16);
+        defer api.free(one);
+        try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(got[t * k * l ..][0 .. k * l]), std.mem.sliceAsBytes(try api.data(f32, one)));
+    }
+}
+
+test "mistral5 expert pairs give each pair the same bits alone and in a sorted batch" {
+    try api.requireGpu();
+    const was = api.engine.enabled;
+    api.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was);
+    const scope = api.enter(api.stream());
+    defer scope.end();
+    var rng = std.Random.DefaultPrng.init(91);
+    var x: [5 * 256]f32 = undefined;
+    for (&x) |*v| v.* = @as(f32, @floatFromInt(rng.random().int(i8))) / 64;
+    // Expert 2 in every token runs a sorted window of five pairs (one run of 4, one of 1).
+    const ids = [5 * 3]u32{ 0, 2, 5, 2, 1, 0, 2, 3, 4, 5, 2, 1, 2, 0, 3 };
+    try expectExpertPairsMatchRef(92, &x, &ids, 5, 3, true);
+}
+
+test "mistral5 prefill expert tiles match the reference pairs across split windows" {
+    try api.requireGpu();
+    const was = api.engine.enabled;
+    api.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was);
+    const scope = api.enter(api.stream());
+    defer scope.end();
+    if (!qmvFits(256, 512, 6)) return;
+    const t_n: usize = @intCast(mma_min_rows);
+    const a = std.testing.allocator;
+    var rng = std.Random.DefaultPrng.init(17);
+    const r = rng.random();
+    const x = try a.alloc(f32, t_n * 256);
+    defer a.free(x);
+    for (x) |*v| v.* = @as(f32, @floatFromInt(r.int(i8))) / 64;
+    // About 170 pairs an expert: every expert spans several 64-pair windows, the last one partial.
+    const ids = try a.alloc(u32, t_n * 2);
+    defer a.free(ids);
+    for (0..t_n) |t| {
+        ids[t * 2] = r.uintLessThan(u32, 6);
+        ids[t * 2 + 1] = (ids[t * 2] + 1 + r.uintLessThan(u32, 5)) % 6;
+    }
+    try expectExpertPairsMatchRef(18, x, ids, t_n, 2, false);
 }
 
 test "mistral5 gate tiles cover partial expert and token groups" {
@@ -637,13 +601,68 @@ test "mistral5 gate logits preserve lane accumulation across full and singleton 
         const rows: [9 * 776]u16 = @splat(0x3f80);
         const w = try api.newData(&weights, &.{ 1, @intCast(k) }, .bfloat16);
         defer api.free(w);
-        const x = try api.newData(&rows, &.{ 9, @intCast(k) }, .bfloat16);
-        defer api.free(x);
-        const y = try gateLogits(x, w);
-        defer api.free(y);
-        var want: [9]f32 = @splat(1);
-        if (stride == 256) want[8] = 2;
-        try std.testing.expectEqualSlices(f32, &want, (try api.data(f32, y))[0..9]);
+        for ([_]usize{ 5, 9 }) |t_n| {
+            const x = try api.newData(rows[0 .. t_n * k].ptr, &.{ @intCast(t_n), @intCast(k) }, .bfloat16);
+            defer api.free(x);
+            const y = try gateLogits(x, w);
+            defer api.free(y);
+            var want: [9]f32 = @splat(1);
+            if (stride == 256 and t_n == 9) want[8] = 2;
+            try std.testing.expectEqualSlices(f32, want[0..t_n], (try api.data(f32, y))[0..t_n]);
+        }
+    }
+}
+
+test "mistral5 gate logits handle unaligned views and partial second rows" {
+    try api.requireGpu();
+    const was = api.engine.enabled;
+    api.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was);
+    const scope = api.enter(api.stream());
+    defer scope.end();
+
+    for ([_]usize{ 256, 128 }) |stride| {
+        const k = 3 * stride + stride / 32;
+        var w_buf: [776 + 4]u16 = @splat(0);
+        var x_buf: [9 * 776 + 4]u16 = @splat(0);
+        for (0..k) |j| {
+            const v: f32 = if (j % stride == 0) 1.0 else 0.0;
+            w_buf[j + 1] = @truncate(@as(u32, @bitCast(v)) >> 16);
+        }
+        for (0..9) |r| {
+            const rv: f32 = @floatFromInt(r + 1);
+            const bits: u16 = @truncate(@as(u32, @bitCast(rv)) >> 16);
+            for (0..k) |j| x_buf[1 + r * k + j] = bits;
+        }
+        const w_flat = try api.newData(&w_buf, &.{@intCast(w_buf.len)}, .bfloat16);
+        defer api.free(w_flat);
+        const x_flat = try api.newData(&x_buf, &.{@intCast(x_buf.len)}, .bfloat16);
+        defer api.free(x_flat);
+        for ([_]c_int{ 0, 1 }) |off| {
+            const w_view = try api.slice(w_flat, &.{off}, &.{off + @as(c_int, @intCast(k))}, &.{1});
+            defer api.free(w_view);
+            const w = try api.reshape(w_view, &.{ 1, @intCast(k) });
+            defer api.free(w);
+            for ([_]usize{ 1, 5, 9 }) |t_n| {
+                const len: c_int = @intCast(t_n * k);
+                const x_view = try api.slice(x_flat, &.{off}, &.{off + len}, &.{1});
+                defer api.free(x_view);
+                const x = try api.reshape(x_view, &.{ @intCast(t_n), @intCast(k) });
+                defer api.free(x);
+                const y = try gateLogits(x, w);
+                defer api.free(y);
+                const got = (try api.data(f32, y))[0..t_n];
+                for (0..t_n) |r| {
+                    var ref: f32 = 0;
+                    for (0..k) |j| {
+                        const xv = @as(f32, @bitCast(@as(u32, x_buf[@intCast(off + @as(c_int, @intCast(r * k + j)))]) << 16));
+                        const wv = @as(f32, @bitCast(@as(u32, w_buf[@intCast(off + @as(c_int, @intCast(j)))]) << 16));
+                        ref += xv * wv;
+                    }
+                    try std.testing.expectEqual(ref, got[r]);
+                }
+            }
+        }
     }
 }
 
@@ -756,7 +775,7 @@ pub fn testFlashNonNaxMoeShapes() !void {
         defer nax.end();
         try std.testing.expect(!qmvFits(1536, 7168, 512));
     }
-    try std.testing.expectEqual(@as(c_int, 512 * 128), gateConfig(512, 1).grid[0]);
+    try std.testing.expectEqual(@as(c_int, 512 * 32), gateConfig(512, 1).grid[0]);
     try std.testing.expectEqual(@as(c_int, 1), gateConfig(512, 8).grid[1]);
     try std.testing.expectEqual(@as(c_int, 8 * 256), gateConfig(512, 64).grid[0]);
     try std.testing.expectEqual(@as(c_int, 1), gateConfig(512, 64).grid[1]);
@@ -773,10 +792,5 @@ test "mistral5 MoE usesMma honors allow_mma for small streamed waves and m5q_sca
     try std.testing.expect(!usesMma(true, 0, 1536, 7168));
     try std.testing.expect(!usesMma(true, 2, 1500, 7168));
     try std.testing.expect(!usesMma(true, 2, 1536, 7100));
-    var qmv_header: ?[]const u8 = null;
-    for (msl.specs) |s| if (std.mem.eql(u8, s.name, "sushi_m5_expert_mv")) {
-        qmv_header = s.header;
-        break;
-    };
-    try std.testing.expect(std.mem.indexOf(u8, qmv_header.?, "(e==255u)?NAN:") != null);
+    try std.testing.expect(std.mem.indexOf(u8, qmv_header, "(e==255u)?NAN:") != null);
 }

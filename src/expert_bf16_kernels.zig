@@ -1024,13 +1024,15 @@ const Bf16Array = struct {
     }
 };
 
-fn randBf16(alloc: std.mem.Allocator, s: mlx.mlx_stream, rnd: std.Random, shape: []const c_int) !Bf16Array {
+fn randBf16(alloc: std.mem.Allocator, _: mlx.mlx_stream, rnd: std.Random, shape: []const c_int) !Bf16Array {
     var count: usize = 1;
     for (shape) |d| count *= @intCast(d);
-    const vals = try alloc.alloc(f32, count);
-    defer alloc.free(vals);
-    for (vals) |*v| v.* = rnd.float(f32) - 0.5;
-    return fromF32(alloc, s, vals, shape);
+    const bits = try alloc.alloc(u16, count);
+    errdefer alloc.free(bits);
+    fillDeterministicBf16(bits, 1.0, rnd.int(u64) | 1);
+    const ab = try mlx.newData(bits.ptr, shape, .bfloat16);
+    errdefer _ = mlx.mlx_array_free(ab);
+    return .{ .arr = ab, .bits = bits };
 }
 
 fn fromF32(alloc: std.mem.Allocator, s: mlx.mlx_stream, vals: []const f32, shape: []const c_int) !Bf16Array {

@@ -661,6 +661,7 @@ pub fn initImpl(
         .prefix_cache_mem_resolver = params.prefix_cache_mem_resolver,
         .prefix_cache_disk_resolver = params.prefix_cache_disk_resolver,
         .memory_budget_tenths = params.memory_budget_tenths,
+        .weight_budget_tenths = params.weight_budget_tenths,
         .ssd_budget_bytes = params.ssd_budget_bytes,
         .expert_cache_fit_resolver = params.expert_cache_fit_resolver,
         .ssm_checkpoint_stride = params.ssm_checkpoint_stride,

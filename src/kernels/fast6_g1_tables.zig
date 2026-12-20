@@ -364,7 +364,7 @@ const msl_mask =
 ;
 
 const msl_decode =
-    \\constant char FAST6_G1_BOOK_I8[2048] = {
+    \\alignas(16) constant char FAST6_G1_BOOK_I8[2048] = {
 ++ "\n" ++ msl_book_values ++ "\n" ++
     \\};
     \\
@@ -505,7 +505,7 @@ pub const MSL_GEMV_HEADER: [:0]const u8 = msl_gemv_mask ++ "\n" ++ msl_decode ++
 ;
 
 pub const MSL_SG8X8_HEADER: [:0]const u8 = msl_gemv_mask ++ "\n" ++ msl_decode ++ "\n" ++
-    \\constant bfloat FAST6_G1_BOOK_BF16[2048] = {
+    \\alignas(16) constant bfloat FAST6_G1_BOOK_BF16[2048] = {
 ++ "\n" ++ msl_book_values ++ "\n" ++
     \\};
 ;

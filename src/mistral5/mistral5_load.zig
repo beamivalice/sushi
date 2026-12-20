@@ -10,43 +10,12 @@ const expectError = @import("../test_expect.zig").expectError;
 const Weights = model_weights.Weights;
 const ResidentSplit = model_weights.ResidentSplit;
 const CheckpointCatalog = @import("../checkpoint_catalog.zig").CheckpointCatalog;
-const ModelWeights = schema.ModelWeights;
 const Allocator = std.mem.Allocator;
-
-pub const Resident = struct {
-    storage: Weights,
-    model: ModelWeights,
-
-    pub fn deinit(self: *Resident) void {
-        self.model.deinit(self.storage.allocator);
-        self.storage.deinit();
-        self.* = undefined;
-    }
-};
 
 fn open(io: std.Io, allocator: Allocator, model_dir: []const u8) !store.Source {
     var dir = try std.Io.Dir.cwd().openDir(io, model_dir, .{});
     defer dir.close(io);
     return store.Source.open(io, allocator, dir);
-}
-
-pub fn loadOpt(io: std.Io, allocator: Allocator, model_dir: []const u8, config: *const Config, load_vision: bool) !Resident {
-    var src = try open(io, allocator, model_dir);
-    defer src.deinit();
-    var plan = try store.Plan.init(&src, config, load_vision);
-    var storage = try plan.load(allocator);
-    errdefer storage.deinit();
-    return .{ .storage = storage, .model = try ModelWeights.init(allocator, config, &storage, src.has_vision and load_vision) };
-}
-
-pub fn load(io: std.Io, allocator: Allocator, model_dir: []const u8, config: *const Config) !Resident {
-    var src = try open(io, allocator, model_dir);
-    defer src.deinit();
-    const with_vision = config.vision != null and src.has_vision;
-    var plan = try store.Plan.init(&src, config, with_vision);
-    var storage = try plan.load(allocator);
-    errdefer storage.deinit();
-    return .{ .storage = storage, .model = try ModelWeights.init(allocator, config, &storage, with_vision) };
 }
 
 /// True when this load streams trunk routed experts from SSD rather than keeping all 512 resident.

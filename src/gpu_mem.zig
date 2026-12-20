@@ -19,6 +19,7 @@ fn liveRead() noreturn {
 pub const SharedState = struct {
     active_bytes_override: ?usize = null,
     cache_bytes_override: ?usize = null,
+    engine_free_override: ?usize = null,
     working_set_at_start: std.atomic.Value(u64) = .init(0),
 };
 pub const state_cell = shared_cell.Shared(SharedState, "gpu_mem_state", .{});
@@ -37,6 +38,7 @@ pub fn activeBytes() usize {
 
 /// The engine's free pool buffers: held by the process, reusable only by the engine.
 pub fn engineFree() usize {
+    if (shared().engine_free_override) |bytes| return bytes;
     if (host_tier) return liveRead();
     return mlx.engine.poolFree();
 }

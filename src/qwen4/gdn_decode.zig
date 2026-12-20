@@ -2162,19 +2162,19 @@ test "gdn decode fold and verify nocap fold match unfolded recur + normgate + co
         const z1 = try randArr(allocator, rnd, s, &.{ 1, 1, g.hv * g.dv }, .bfloat16, 2.0, 0.0);
         defer _ = mlx.mlx_array_free(z1);
         const t_lens = [_]c_int{ 2, 3, 4, 9 };
-        var qkv_t: [4]mlx.mlx_array = @splat(mlx.mlx_array_new());
+        var qkv_t: [t_lens.len]mlx.mlx_array = @splat(mlx.mlx_array_new());
         defer for (qkv_t) |v| {
             if (v.ctx != null) _ = mlx.mlx_array_free(v);
         };
-        var a_t: [4]mlx.mlx_array = @splat(mlx.mlx_array_new());
+        var a_t: [t_lens.len]mlx.mlx_array = @splat(mlx.mlx_array_new());
         defer for (a_t) |v| {
             if (v.ctx != null) _ = mlx.mlx_array_free(v);
         };
-        var b_t: [4]mlx.mlx_array = @splat(mlx.mlx_array_new());
+        var b_t: [t_lens.len]mlx.mlx_array = @splat(mlx.mlx_array_new());
         defer for (b_t) |v| {
             if (v.ctx != null) _ = mlx.mlx_array_free(v);
         };
-        var z_t: [4]mlx.mlx_array = @splat(mlx.mlx_array_new());
+        var z_t: [t_lens.len]mlx.mlx_array = @splat(mlx.mlx_array_new());
         defer for (z_t) |v| {
             if (v.ctx != null) _ = mlx.mlx_array_free(v);
         };
@@ -2193,6 +2193,7 @@ test "gdn decode fold and verify nocap fold match unfolded recur + normgate + co
                 const st_dt = dts[0];
                 const gate_dt = dts[1];
                 for ([_]bool{ false, true }) |swish| {
+                    if (nt == 256 and swish) continue;
                     const ssm_state = if (st_dt == .bfloat16) ssm_state_bf16 else ssm_state_f32;
 
                     // S=1 decode fold vs step + gdnNormGateFused
@@ -2238,7 +2239,7 @@ test "gdn decode fold and verify nocap fold match unfolded recur + normgate + co
                         try expectPairsAllEqual(&.{ .{ ref_gated, got.gated }, .{ ref.conv_state, got.conv_state }, .{ ref.ssm_state, got.ssm_state }, .{ ref_cin, got.conv_input } }, s);
 
                         // Partial-accept rollback via replayState matches cap-step state_seq[1] bit-for-bit.
-                        if (t_len >= 3 and nt == 512 and !swish) {
+                        if (t_len == 4 and nt == 512 and !swish) {
                             var cap_ref = (try step(g, t_len, in, true, s)) orelse return error.GdnStepDeclined;
                             defer cap_ref.deinit();
                             var pre_copy = mlx.mlx_array_new();

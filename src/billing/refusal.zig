@@ -156,7 +156,17 @@ pub const LoadMemoryRefusal = struct {
         /// The requested context and the largest that fits (0: none does).
         ctx_size: struct { requested: u64, fits: u32, from_flag: bool = false },
         /// The total memory budget in tenths of GiB and the largest the planner fits (0: none does).
-        memory_budget: struct { tenths: u32, fits_tenths: u32, from_flag: bool = false },
+        memory_budget: struct {
+            tenths: u32,
+            fits_tenths: u32,
+            from_flag: bool = false,
+            /// Active weight cap in tenths of GiB when paired under dual budget (0 = none).
+            weight_cap_tenths: u32 = 0,
+            weight_from_flag: bool = false,
+            weight_from_legacy_ssd: bool = false,
+        },
+        /// The standalone weight budget in tenths of GiB and the largest the planner fits (0: none does).
+        weight_budget: struct { tenths: u32, fits_tenths: u32, from_flag: bool = false },
         /// The legacy weights-only ssd budget in GiB and the largest the planner fits (0: none does).
         ssd_budget: struct { gb: u64, fits_gb: u64, from_flag: bool = false },
     };
@@ -230,6 +240,7 @@ fn writeLoadMemoryRefusal(w: *std.Io.Writer, r: LoadMemoryRefusal) std.Io.Writer
         .none => false,
         .ctx_size => |c| c.fits > 0,
         .memory_budget => |b| b.fits_tenths > 0,
+        .weight_budget => |b| b.fits_tenths > 0,
         .ssd_budget => |b| b.fits_gb > 0,
     };
     const later = knob_fits or r.smaller_pack == .exists or r.check == .preflight;
@@ -253,10 +264,28 @@ fn writeLoadMemoryRefusal(w: *std.Io.Writer, r: LoadMemoryRefusal) std.Io.Writer
             var asked_buf: [16]u8 = undefined;
             const fits_s = formatTenthsGb(&fits_buf, b.fits_tenths);
             const asked_s = formatTenthsGb(&asked_buf, b.tenths);
-            if (b.from_flag)
+            if (b.weight_cap_tenths > b.fits_tenths) {
+                var wt_buf: [16]u8 = undefined;
+                const wt_s = formatTenthsGb(&wt_buf, b.weight_cap_tenths);
+                const wflag: []const u8 = if (b.weight_from_legacy_ssd) "--ssd-budget-gb" else "--weight-budget-gb";
+                if (b.from_flag or b.weight_from_flag)
+                    try w.print("- Restart sushi with --memory-budget-gb {s} (it is {s}) and lower {s} to {s} or less (it is {s}): a smaller expert cache, slower decode.\n", .{ fits_s, asked_s, wflag, fits_s, wt_s })
+                else
+                    try w.print("- Lower Memory budget (GiB) in this model's settings (--memory-budget-gb) to {s} (it is {s}) and lower Weight budget (GiB) ({s}) to {s} or less (it is {s}): a smaller expert cache, slower decode.\n", .{ fits_s, asked_s, wflag, fits_s, wt_s });
+            } else if (b.from_flag)
                 try w.print("- Restart sushi with --memory-budget-gb {s} (it is {s}; the flag outranks Memory budget (GiB) in Settings): a smaller expert cache, slower decode.\n", .{ fits_s, asked_s })
             else
                 try w.print("- Lower Memory budget (GiB) in this model's settings (--memory-budget-gb) to {s} (it is {s}): a smaller expert cache, slower decode.\n", .{ fits_s, asked_s });
+        },
+        .weight_budget => |b| if (b.fits_tenths > 0) {
+            var fits_buf: [16]u8 = undefined;
+            var asked_buf: [16]u8 = undefined;
+            const fits_s = formatTenthsGb(&fits_buf, b.fits_tenths);
+            const asked_s = formatTenthsGb(&asked_buf, b.tenths);
+            if (b.from_flag)
+                try w.print("- Restart sushi with --weight-budget-gb {s} (it is {s}; the flag outranks Weight budget (GiB) in Settings): a smaller expert cache, slower decode.\n", .{ fits_s, asked_s })
+            else
+                try w.print("- Lower Weight budget (GiB) in this model's settings (--weight-budget-gb) to {s} (it is {s}): a smaller expert cache, slower decode.\n", .{ fits_s, asked_s });
         },
         .ssd_budget => |b| if (b.fits_gb > 0) {
             if (b.from_flag)
@@ -489,4 +518,18 @@ fn writeMemoryBudgetBelow(w: *std.Io.Writer, asked_tenths: u32, floor: ?MemoryBu
         .setting => try w.print("Set Memory budget (GiB) (--memory-budget-gb) to {s} or more.", .{min_s}),
         .ram_default => try w.print("Free GPU memory (quit other apps or unload another model) and set --memory-budget-gb {s} or more{s}.", .{ min_s, if (smaller) ", or use a smaller pack" else "" }),
     }
+}
+
+/// Refusal text for a `--weight-budget-gb` / `weight_budget_gb` (or legacy `--ssd-budget-gb`) cap below
+/// the model's minimum streamed weights floor (resident weights + scratch + minimum expert cache slots).
+pub fn weightBudgetBelowText(buf: []u8, asked_tenths: u32, min_weight_tenths: u32, source: BudgetSource) []const u8 {
+    var asked_buf: [16]u8 = undefined;
+    var min_buf: [16]u8 = undefined;
+    const asked_s = formatTenthsGb(&asked_buf, asked_tenths);
+    const min_s = formatTenthsGbDecimal(&min_buf, min_weight_tenths);
+    return (switch (source) {
+        .flag => std.fmt.bufPrint(buf, "--weight-budget-gb {s} is below this model's minimum streamed weights floor ({s} GiB for resident weights, scratch, and minimum expert cache slots). Restart sushi with --weight-budget-gb {s} or more.", .{ asked_s, min_s, min_s }),
+        .setting => std.fmt.bufPrint(buf, "weight_budget_gb ({s} GiB) in this model's settings (--weight-budget-gb) is below this model's minimum streamed weights floor ({s} GiB for resident weights, scratch, and minimum expert cache slots). Set weight_budget_gb to {s} or more.", .{ asked_s, min_s, min_s }),
+        .ram_default => std.fmt.bufPrint(buf, "weight budget {s} GiB is below this model's minimum streamed weights floor ({s} GiB for resident weights, scratch, and minimum expert cache slots). Set --weight-budget-gb {s} or more.", .{ asked_s, min_s, min_s }),
+    }) catch "This model's weight budget is below its minimum streamed weights floor.";
 }

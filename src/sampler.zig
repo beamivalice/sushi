@@ -1247,8 +1247,9 @@ pub fn categorical(res: *mlx.mlx_array, row: mlx.mlx_array, sampling: SamplingPa
 }
 
 /// The engine's sampled draws of `rows2d` (`[rows, vocab]`, masked and penalized, before temperature): row j under the
-/// key of the position `sampling.draw + j`, in one kernel (`sampler_draw`). A serial step and a DSpark row both draw
-/// here, so one position gives one token whichever of them draws it. A request with no root for its keys is refused.
+/// key of the position `sampling.draw + j`, via `sampler_draw` (one kernel per batch, or the equivalent 5-kernel 64-TG
+/// `SD1` pipeline for single-row draws with `vocab >= 4096`). A serial step and a DSpark row both draw here, so one
+/// position gives one token whichever of them draws it. A request with no root for its keys is refused.
 pub fn engineDraws(rows2d: mlx.mlx_array, sampling: SamplingParams, s: mlx.mlx_stream) !mlx.mlx_array {
     const root = sampling.draw_root orelse {
         _ = mlx.engine.refuse("sampler draw", "a draw on the engine needs the request's draw root for its key");

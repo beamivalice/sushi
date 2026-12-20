@@ -34,9 +34,9 @@ pub const packs = struct {
     pub const product = "Mistral 5";
     pub const aliases = [_]ac.Alias{
         .{ .name = "nemochonk-nano", .tag = "2bpw", .repo = "beamster/NemoChonk-Nano-95B-A7B-Preview-Sushi-STQ-2bpw", .is_default = false, .tier_gb = 32, .recommend_gb = 32, .streams_experts = true },
-        .{ .name = "nemochonk-nano", .tag = "fast6", .repo = "beamster/NemoChonk-Nano-95B-A7B-Preview-Sushi", .is_default = true, .tier_gb = 64, .recommend_gb = 64, .streams_experts = true },
+        .{ .name = "nemochonk-nano", .tag = "lossless", .repo = "beamster/NemoChonk-Nano-95B-A7B-Preview-Sushi", .is_default = true, .tier_gb = 64, .recommend_gb = 64, .streams_experts = true },
         .{ .name = "nemochonk-flash", .tag = "2.4bpw", .repo = "beamster/NemoChonk-Flash-422B-A24B-Preview-Sushi-STQ-2.4bpw", .is_default = false, .tier_gb = 128, .recommend_gb = 128, .streams_experts = true },
-        .{ .name = "nemochonk-flash", .tag = "fast6", .repo = "beamster/NemoChonk-Flash-422B-A24B-Preview-Sushi", .is_default = true, .tier_gb = 128, .recommend_gb = 256, .streams_experts = true },
+        .{ .name = "nemochonk-flash", .tag = "lossless", .repo = "beamster/NemoChonk-Flash-422B-A24B-Preview-Sushi", .is_default = true, .tier_gb = 128, .recommend_gb = 256, .streams_experts = true },
     };
 };
 pub const pack_layout: ac.PackLayout = .{ .prefix = "", .router_suffix = "gate.weight", .head = .{ .layer = "mtp_layers.0" } };
@@ -451,11 +451,24 @@ test "mistral5 fixture retains the Nano layout and separates MTP cache keys" {
     xfm.config = config;
     try std.testing.expectEqual(@as(?@import("../drafter_rows.zig").CostPriors, null), spec_traits.solo_cost_priors.?(&xfm));
     xfm.config.expert_resident = true;
-    const priors = spec_traits.solo_cost_priors.?(&xfm).?;
-    try std.testing.expectEqual(@as(f32, 0.7), priors.step_ms);
-    const policy = @import("../drafter_rows.zig").Policy.initWithPriors(.{}, drafter.stageBlock(&xfm), priors);
-    try std.testing.expectEqual(drafter.max_rows, Ctx.verifyRowsMax(&config));
-    try std.testing.expectEqual(8, policy.rows(&@as([drafter.depth]f32, @splat(12))));
+    const device = @import("sushi_device");
+    {
+        const nax_scope = device.withProfile(device.Profile.from("applegpu_g17s", .{ .major = 26, .minor = 4 }, false));
+        defer nax_scope.end();
+        const priors = spec_traits.solo_cost_priors.?(&xfm).?;
+        try std.testing.expectEqual(@as(f32, 0.7), priors.step_ms);
+        try std.testing.expect(!priors.streamed);
+        const policy = @import("../drafter_rows.zig").Policy.initWithPriors(.{}, drafter.stageBlock(&xfm), priors);
+        try std.testing.expectEqual(drafter.max_rows, Ctx.verifyRowsMax(&config));
+        try std.testing.expectEqual(8, policy.rows(&@as([drafter.depth]f32, @splat(12))));
+    }
+    {
+        const non_nax_scope = device.withProfile(device.simdOnly());
+        defer non_nax_scope.end();
+        const priors = spec_traits.solo_cost_priors.?(&xfm).?;
+        try std.testing.expectEqual(@as(f32, 3.0), priors.step_ms);
+        try std.testing.expect(!priors.streamed);
+    }
     try std.testing.expect(OwnConfig.ofPtr(&config).?.mtp.?.dsa.fp8_kv_cache);
     config.stream_mtp_head = false;
     const plain = cacheLayoutNamespace(&config).?;
@@ -507,7 +520,21 @@ test "mistral5 parseConfig accepts Flash-422B and wires Pixtral 30L vision" {
     xfm.config = config;
     try std.testing.expectEqual(@as(?@import("../drafter_rows.zig").CostPriors, null), spec_traits.solo_cost_priors.?(&xfm));
     xfm.config.expert_resident = true;
-    try std.testing.expectEqual(@as(f32, 2.2), spec_traits.solo_cost_priors.?(&xfm).?.step_ms);
+    const device = @import("sushi_device");
+    {
+        const nax_scope = device.withProfile(device.Profile.from("applegpu_g17s", .{ .major = 26, .minor = 4 }, false));
+        defer nax_scope.end();
+        const priors = spec_traits.solo_cost_priors.?(&xfm).?;
+        try std.testing.expectEqual(@as(f32, 2.2), priors.step_ms);
+        try std.testing.expect(!priors.streamed);
+    }
+    {
+        const non_nax_scope = device.withProfile(device.simdOnly());
+        defer non_nax_scope.end();
+        const priors = spec_traits.solo_cost_priors.?(&xfm).?;
+        try std.testing.expectEqual(@as(f32, 7.5), priors.step_ms);
+        try std.testing.expect(!priors.streamed);
+    }
 }
 
 test "mistral5 params.json stub meta and consolidated index MTP advertisement" {

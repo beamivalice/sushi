@@ -713,7 +713,7 @@ const static_specs = [_]KernelSpec{
         .fc_filter = indexScoresFcFilter,
     },
 
-    // ── src/sampler_draw.zig (2 kernels) ──
+    // ── src/sampler_draw.zig (7 kernels) ──
     .{
         .name = "sushi_sampler_draw",
         .header = sampler.HEADER,
@@ -727,6 +727,128 @@ const static_specs = [_]KernelSpec{
         .outputs = &.{
             .{ .name = "tok", .ty = fix(.uint32) },
             .{ .name = "route_of", .ty = fix(.uint32) },
+        },
+        .params = &.{
+            .{ .name = "V", .kind = .fc_int },
+            .{ .name = "TG", .kind = .fc_int, .ints = &.{ 256, 512, 1024 } },
+            .{ .name = "T", .kind = .ct_dtype, .dtypes = &floats },
+        },
+        .fc_filter = samplerDrawFcFilter,
+    },
+    .{
+        .name = "sushi_sd1_p1",
+        .header = sampler.SD1_HEADER,
+        .source = sampler.SD1_P1_SOURCE,
+        .inputs = &.{
+            .{ .name = "logits", .ty = par("T") },
+            .{ .name = "fparams", .ty = fix(.float32) },
+            .{ .name = "uparams", .ty = fix(.uint32) },
+            .{ .name = "keys", .ty = fix(.uint32) },
+        },
+        .outputs = &.{
+            .{ .name = "pm", .ty = fix(.float32) },
+            .{ .name = "pi", .ty = fix(.uint32) },
+        },
+        .params = &.{
+            .{ .name = "V", .kind = .fc_int },
+            .{ .name = "TG", .kind = .fc_int, .ints = &.{256} },
+            .{ .name = "T", .kind = .ct_dtype, .dtypes = &floats },
+        },
+        .fc_filter = samplerDrawFcFilter,
+    },
+    .{
+        .name = "sushi_sd1_p2",
+        .header = sampler.SD1_HEADER,
+        .source = sampler.SD1_P2_SOURCE,
+        .inputs = &.{
+            .{ .name = "logits", .ty = par("T") },
+            .{ .name = "fparams", .ty = fix(.float32) },
+            .{ .name = "uparams", .ty = fix(.uint32) },
+            .{ .name = "pm", .ty = fix(.float32) },
+        },
+        .outputs = &.{
+            .{ .name = "gh", .ty = fix(.uint32) },
+            .{ .name = "gm", .ty = fix(.uint32) },
+            .{ .name = "gz", .ty = fix(.float32) },
+        },
+        .params = &.{
+            .{ .name = "V", .kind = .fc_int },
+            .{ .name = "TG", .kind = .fc_int, .ints = &.{256} },
+            .{ .name = "T", .kind = .ct_dtype, .dtypes = &floats },
+        },
+        .fc_filter = samplerDrawFcFilter,
+    },
+    .{
+        .name = "sushi_sd1_p3",
+        .header = sampler.SD1_HEADER,
+        .source = sampler.SD1_P3_SOURCE,
+        .inputs = &.{
+            .{ .name = "logits", .ty = par("T") },
+            .{ .name = "fparams", .ty = fix(.float32) },
+            .{ .name = "uparams", .ty = fix(.uint32) },
+            .{ .name = "keys", .ty = fix(.uint32) },
+            .{ .name = "pm", .ty = fix(.float32) },
+            .{ .name = "pi", .ty = fix(.uint32) },
+            .{ .name = "gh", .ty = fix(.uint32) },
+            .{ .name = "gm", .ty = fix(.uint32) },
+            .{ .name = "gz", .ty = fix(.float32) },
+        },
+        .outputs = &.{
+            .{ .name = "tok", .ty = fix(.uint32) },
+            .{ .name = "route_of", .ty = fix(.uint32) },
+            .{ .name = "meta", .ty = fix(.uint32) },
+        },
+        .params = &.{
+            .{ .name = "V", .kind = .fc_int },
+            .{ .name = "TG", .kind = .fc_int, .ints = &.{ 256, 512, 1024 } },
+            .{ .name = "T", .kind = .ct_dtype, .dtypes = &floats },
+        },
+        .fc_filter = samplerDrawFcFilter,
+    },
+    .{
+        .name = "sushi_sd1_p4",
+        .header = sampler.SD1_HEADER,
+        .source = sampler.SD1_P4_SOURCE,
+        .inputs = &.{
+            .{ .name = "logits", .ty = par("T") },
+            .{ .name = "fparams", .ty = fix(.float32) },
+            .{ .name = "uparams", .ty = fix(.uint32) },
+            .{ .name = "keys", .ty = fix(.uint32) },
+            .{ .name = "meta", .ty = fix(.uint32) },
+        },
+        .outputs = &.{
+            .{ .name = "sub_c", .ty = fix(.uint32) },
+            .{ .name = "sub_f", .ty = fix(.uint32) },
+            .{ .name = "s_above", .ty = fix(.float32) },
+            .{ .name = "pm_a", .ty = fix(.float32) },
+            .{ .name = "pi_a", .ty = fix(.uint32) },
+        },
+        .params = &.{
+            .{ .name = "V", .kind = .fc_int },
+            .{ .name = "TG", .kind = .fc_int, .ints = &.{256} },
+            .{ .name = "T", .kind = .ct_dtype, .dtypes = &floats },
+        },
+        .fc_filter = samplerDrawFcFilter,
+    },
+    .{
+        .name = "sushi_sd1_p5",
+        .header = sampler.SD1_HEADER,
+        .source = sampler.SD1_P5_SOURCE,
+        .inputs = &.{
+            .{ .name = "logits", .ty = par("T") },
+            .{ .name = "fparams", .ty = fix(.float32) },
+            .{ .name = "uparams", .ty = fix(.uint32) },
+            .{ .name = "keys", .ty = fix(.uint32) },
+            .{ .name = "meta", .ty = fix(.uint32) },
+            .{ .name = "tok_in", .ty = fix(.uint32) },
+            .{ .name = "sub_c", .ty = fix(.uint32) },
+            .{ .name = "sub_f", .ty = fix(.uint32) },
+            .{ .name = "s_above", .ty = fix(.float32) },
+            .{ .name = "pm_a", .ty = fix(.float32) },
+            .{ .name = "pi_a", .ty = fix(.uint32) },
+        },
+        .outputs = &.{
+            .{ .name = "tok_out", .ty = fix(.uint32) },
         },
         .params = &.{
             .{ .name = "V", .kind = .fc_int },

@@ -8,9 +8,11 @@ A local AI server for low-bit, very high quality Sushi quants, using custom Sush
 
 Usage see [recommended launch commands and coding agent usage](docs/usage.md).
 Which pack suits your Mac, and running a bigger one from the SSD: [Choosing a pack and streaming](docs/usage-streaming.md).
-Multi-pass looped reasoning and `LoopCD-Hidden` on DeepSeek-V4.1 & Qwen3.8 STQ packs (Cooler-only): [Looped reasoning guide](docs/usage-loop.md).
+Multi-pass looped reasoning and `LoopCD-Hidden` on DeepSeek-V4.1 & Qwen4/Qwen3.8 STQ packs (Cooler-only): [Looped reasoning guide](docs/usage-loop.md).
 
+* [NemoChonk-Nano-95B-A7B-Preview-Sushi-STQ-2bpw](https://huggingface.co/beamster/NemoChonk-Nano-95B-A7B-Preview-Sushi-STQ-2bpw) (Mistral 5 Nano, 26.99 GiB on disk, 32 GB+ Macs — resident on 48 GB / 36 GB `--no-vision`, streamed on 32 GB, text and image input, `sushi pull nemochonk-nano:2bpw`)
 * [NemoChonk-Nano-95B-A7B-Preview-Sushi](https://huggingface.co/beamster/NemoChonk-Nano-95B-A7B-Preview-Sushi) (Mistral 5 Nano, 49.05 GiB on disk, recommended for 64 GB+ Macs, text and image input, `sushi pull nemochonk-nano`)
+* [NemoChonk-Flash-422B-A24B-Preview-Sushi-STQ-2.4bpw](https://huggingface.co/beamster/NemoChonk-Flash-422B-A24B-Preview-Sushi-STQ-2.4bpw) (Mistral 5 Flash, 111.77 GiB on disk, 128 GB+ Macs with SSD expert streaming, resident on 192/256 GB, E2E KL-tuned KLD 0.0635 / 94.1% top-1, text and image input, `sushi pull nemochonk-flash:2.4bpw`)
 * [NemoChonk-Flash-422B-A24B-Preview-Sushi](https://huggingface.co/beamster/NemoChonk-Flash-422B-A24B-Preview-Sushi) (Mistral 5 Flash, 179.77 GiB on disk, 128 GB with SSD expert streaming, recommended for 256 GB+ Macs, text and image input, `sushi pull nemochonk-flash`)
 * [DeepSeek-V4.1-Flash-1214-Sushi-STQ-1.75bpw](https://huggingface.co/beamster/DeepSeek-V4.1-Flash-1214-Sushi-STQ-1.75bpw) (Robust Fisher + E2E + weight-space calibrated, recommended for 64 GB+ Macs with experts [streamed](docs/dsv41-64gb-mac.md) or resident on 192 GB+, 8-category to-EOS KLD 0.1849 / 87.64% top-1, text and image input; generates on Sushi Cooler across all Apple Silicon GPUs, `sushi pull deepseek-v4.1-flash`)
 * [DeepSeek-V4.1-Flash-1214-Sushi-STQ-2.7bpw](https://huggingface.co/beamster/DeepSeek-V4.1-Flash-1214-Sushi-STQ-2.7bpw) (requires 64 GB+ [streamed](docs/dsv41-64gb-mac.md) with `--expert-cache-bias`, recommended for 256 GB+ Macs with every expert resident, 8-category to-EOS KLD 0.0478 / 94.22% top-1, text and image input; generates on Sushi Cooler, `sushi pull deepseek-v4.1-flash:2.7bpw`)
@@ -36,6 +38,7 @@ but from 1.5.1 releases do not test, benchmark or tune it. 1.5.0 is the last rel
 
 <p align="center"><img src="docs/assets/kld-chart.png" alt="KLD vs size" width="100%"></p>
 
+* NemoChonk-Flash-422B-A24B-Preview-Sushi-STQ-2.4bpw (E2E KL-tuned) scores KLD 0.0635 (top-1 agreement 94.1%)
 * DeepSeek-V4.1-Flash-1214-Sushi-STQ-1.75bpw (Robust Fisher + E2E + weight-space calibrated) scores to-first-EOS KLD 0.1849 (top-1 agreement 87.64%) on the eight-category Cooler reading; DeepSeek-V4.1-Flash-1214-Sushi-STQ-2.7bpw scores 0.0478 (94.22%) on Cooler
 * Qwen3.8-Flash-Next-Sushi-STQ-4bpw scores KLD 0.0111 (top-1 agreement 96.35%), Qwen3.8-Flash-Next-Sushi-STQ-2.75bpw rev 2.0 scores 0.0250 (94.73%), and Qwen3.8-Flash-Next-Sushi-STQ-2bpw scores 0.0637
 * Qwen4-35B-A3B-Sushi-STQ-4bpw scores KLD 0.0499 (top-1 agreement 93.68%), Qwen4-35B-A3B-Sushi-STQ-3bpw scores 0.0998 (90.78%), and Qwen4-35B-A3B-Sushi-STQ-2.25bpw scores 0.1759 (88.06%)
@@ -55,9 +58,9 @@ Update with `brew upgrade sushi`.
 `sushibar` puts the server in the menu bar: the generation speed in tok/s as its title, and a menu with a live status card, Start/Stop and Load/Unload buttons (Start brings the server up empty; Load brings back the last model), a port switcher, its pages, and Log, Update and Quit buttons (Log follows the server log live; hold ⌥ for Quit & Stop).
 
 * The server listens on `127.0.0.1:12345` (Settings has a Default port).
-* Support speculative decoding: MTP for Qwen, MiMo and Mistral 5, DFlash2 for GLM, DSpark for DeepSeek, DFly2 for Hy4-Flash, and MTP-3 for Step-5 (experimental).
+* Supports speculative decoding: MTP for Qwen, MiMo and Mistral 5, DFlash2 for GLM, DSpark for DeepSeek, DFly2 for Hy4-Flash, and MTP-3 for Step-5 (experimental).
 * `return_progress: true` streams llama.cpp's `prompt_progress` (total, cache, processed, time_ms) on chat completions and completions while the prefill runs.
-* 8-bit KV cache are on by default.
+* 8-bit KV cache is on by default.
 
 ## Memory
 
@@ -185,15 +188,21 @@ Full guide (sharded directories, `--hessians` calibrated LDLQ, glob filters, `pa
 | **DeepSeek 4.1 Flash-STQ-1.75bpw** (`--ssd-budget-gb 108`) | Prefill | 707 | 1,024 | 998 | 993 | 950 | 829 |
 | | Decode | 76.6 | 84.2 | 76.2 | 85.3 | 78.1 | 63.7 |
 
-| Sushi 🍣 1.8.0 | M5 Ultra 256 GB | 4k | 8k | 16k | 32k | 64k | 128k |
+| Sushi 🍣 1.11.0 | M5 Ultra (80c) 256 GB | 4k | 8k | 16k | 32k | 64k | 128k |
 |---|---|---:|---:|---:|---:|---:|---:|
-| **Hy4 Flash-STQ-4bpw** | Prefill | 1,929 | 1,939 | 1,904 | 1,837 | 1,713 | 1,510 |
-| | Decode | 143.2 | 115.0 | 116.3 | 102.3 | 74.5 | 96.2 |
-| **Hy4 Flash-STQ-2.25bpw** | Prefill | 1,954 | 1,941 | 1,919 | 1,846 | 1,724 | 1,515 |
-| | Decode | 147.6 | 126.7 | 86.3 | 103.6 | 68.5 | 106.2 |
+| **Qwen3.8-Flash-Next-Sushi-STQ-4bpw** (MTP) | Prefill | 5,532 | 4,995 | 5,065 | 5,078 | 4,959 | 4,183 |
+| | Decode | 334.9 | 296.3 | 240.5 | 284.0 | 288.3 | 251.4 |
+| **DeepSeek-V4.1-Flash-1214-Sushi-STQ-2.7bpw** (DSpark) | Prefill | 4,523 | 4,781 | 5,739 | 5,559 | 5,760 | 5,477 |
+| | Decode | 235.3 | 223.8 | 153.1 | 228.3 | 158.3 | 121.8 |
+| **NemoChonk-Nano-95B-A7B-Preview-Sushi** (MTP) | Prefill | 4,507 | 4,167 | 4,253 | 4,151 | 3,848 | 3,364 |
+| | Decode | 300.7 | 394.9 | 358.1 | 243.9 | 342.1 | 325.5 |
+| **NemoChonk-Flash-422B-A24B-Preview-Sushi** (MTP) | Prefill | 1,535 | 1,434 | 1,472 | 1,435 | 1,351 | 1,206 |
+| | Decode | 143.1 | 140.7 | 153.4 | 120.9 | 140.1 | 139.8 |
+| **Hy4-Flash-Sushi-STQ-4bpw** (v1.10.0, DFly2) | Prefill | 2,208 | 2,165 | 2,200 | 2,186 | 2,091 | 1,939 |
+| | Decode | 162.2 | 158.8 | 134.9 | 116.5 | 129.3 | 82.5 |
 
-Code arm, shipping defaults (8-bit KV, DFly2). Hy4-Flash's decode moves with DFly2's draft acceptance at each rung.
-The release ladders: [v1.8.0](docs/bench/v1.8.0/summary.md).
+Code arm, shipping defaults (8-bit KV, speculative decoding on).
+Release ladders: [v1.11.0](docs/bench/v1.11.0/summary.md), [v1.10.0](docs/bench/v1.10.0/summary.md), [v1.8.0](docs/bench/v1.8.0/summary.md), and [benchmarks.md](benchmarks.md).
 
 ### Tool-eval-bench 3.0 (Agentic)
 

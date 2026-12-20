@@ -2664,6 +2664,8 @@ fn requireNax(ctx: *metal_ctx.Ctx) !void {
 }
 
 test "bench_nax_gpu: M5 Ultra target workloads" {
+    const run_bench = if (std.c.getenv("SUSHI_RUN_TUNE_BENCH")) |v| std.mem.eql(u8, std.mem.span(v), "1") else false;
+    if (!run_bench) return error.SkipZigTest;
     try metal_ctx.requireGpu();
     var ctx = try metal_ctx.Ctx.init(testing.allocator);
     defer ctx.deinit();

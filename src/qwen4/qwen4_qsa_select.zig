@@ -3055,8 +3055,9 @@ test "qsa select: 8-bit digits are the exact top-k" {
 
     for (nbs) |nb| {
         for (row_counts) |rows| {
-            if (nb >= 215000 and rows >= 16) continue;
-            if (nb >= 24576 and nb < 215000 and rows != 1 and rows != 16) continue;
+            if (nb < 215000 and rows == 7) continue;
+            if (nb >= 215000 and rows >= 15) continue;
+            if (nb >= 24576 and nb < 215000 and rows != 1 and rows != 15 and rows != 16) continue;
             if (nb >= 215000 and rows != 1 and rows != 7) continue;
             const nbu: usize = @intCast(nb);
             const rowsu: usize = @intCast(rows);

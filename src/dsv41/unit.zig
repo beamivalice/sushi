@@ -13,6 +13,7 @@ const loop_catalog = &@import("dsv41_loop.zig").catalog_entries;
 
 const dsv41_cells = .{
     @import("dsv41_model.zig").state_ids_cell,
+    @import("dsv41_model.zig").dry_skip_greedy_choose_tls,
     @import("dsv41_projection.zig").spans_tls,
     @import("dsv41_store.zig").state_cell,
     @import("dsv41_mla.zig").state_cell,

@@ -17,7 +17,6 @@ const bills_refusal = @import("../billing/refusal.zig");
 const control_plane = @import("control_plane.zig");
 const cooler_side = @import("../cooler_side.zig");
 const err_name = @import("../err_name.zig");
-const expert_plan = @import("../expert_plan.zig");
 const io_util = @import("../io_util.zig");
 const log = @import("../log.zig");
 const model_registry_mod = @import("../model_registry.zig");
@@ -138,29 +137,27 @@ pub fn ensureLoadedOnce(self: *Scheduler, id_or_empty: []const u8, retry_failed:
     var victims_buf: [16]*LoadedModel = undefined;
     var n_victims: usize = 0;
 
-    if (self.memory_budget_tenths == 0 and self.ssd_budget_bytes == 0 and owned_cfg.overrides.budget_settings_conflict) {
-        log.err("{s}\n", .{streaming_budget.budget_settings_conflict_msg});
-        rep.record(streaming_budget.budget_settings_conflict_msg);
-        return error.ConflictingBudgetSettings;
-    }
+    var budget_refusal_buf: [640]u8 = undefined;
+    var budget_refusal_len: usize = 0;
+    const checked_budget = streaming_budget.resolveBudgetCheckedDual(
+        owned_cfg,
+        self.memory_budget_tenths,
+        self.weight_budget_tenths,
+        self.ssd_budget_bytes,
+        &budget_refusal_buf,
+        &budget_refusal_len,
+    ) catch |err| {
+        if (budget_refusal_len > 0) rep.record(budget_refusal_buf[0..budget_refusal_len]);
+        return err;
+    };
     // Single-pass CheckpointCatalog opened ONCE across both the cold-load gate and the
     // inference-thread load (`req.catalog` borrows `&gate_catalog` until `req.done`).
     var gate_catalog = load_settings.openLoadCatalog(self.io, self.allocator, entry.path, owned_cfg);
     defer if (gate_catalog) |*c| c.deinit();
 
-    const settings_choice = streaming_budget.resolveBudget(
-        self.memory_budget_tenths,
-        self.ssd_budget_bytes,
-        owned_cfg.overrides.memory_budget_tenths,
-        owned_cfg.overrides.ssd_budget_gb,
-        owned_cfg.supportsExpertStreaming(),
-    );
+    const settings_choice = checked_budget.budget;
     const settings_budget = settings_choice.bytes;
-    const is_streamed_gate = expert_plan.expertStreamingEngaged(
-        owned_cfg.supportsExpertStreaming(),
-        owned_cfg.expertStreamingRequired(),
-        settings_budget,
-    );
+    const is_streamed_gate = checked_budget.streamed;
     // Preserve pre-gate KV-offload plan so transient pre-eviction RAM pressure during the gate estimate
     // never permanently collapses `owned_cfg.kv_offload_slab_bytes` passed to the inference thread after Stage-1 eviction.
     const pre_gate_kv_active = owned_cfg.kv_offload_active;
@@ -202,10 +199,11 @@ pub fn ensureLoadedOnce(self: *Scheduler, id_or_empty: []const u8, retry_failed:
             else
                 try load_streaming.computeStreamingGeometryForDir(self.io, self.allocator, entry.path, owned_cfg);
             const load_vision = load_settings.coldLoadVision(owned_cfg, true);
-            // Stamp `--memory-budget-gb` / `memory_budget_gb` onto a planning copy BEFORE `packFromGeometry`
+            // Stamp `--memory-budget-gb` / `--weight-budget-gb` onto a planning copy BEFORE `packFromGeometry`
             // so `admission.residentExtra` prices the exact host RowCache/scale tier runtime allocates.
             var plan_cfg = owned_cfg.*;
             if (settings_choice.mode == .total_memory) plan_cfg.expert_memory_budget_tenths = settings_choice.tenths;
+            plan_cfg.expert_weight_budget_tenths = settings_choice.weight_cap_tenths;
             const gate_ram_def = if (settings_choice.mode == .total_memory or settings_budget > 0)
                 null
             else
@@ -218,7 +216,13 @@ pub fn ensureLoadedOnce(self: *Scheduler, id_or_empty: []const u8, retry_failed:
                 .{ .bytes = d.bytes, .origin = .ram_default, .setting_ignored = false }
             else
                 settings_choice;
-            const gate_solved = streaming_budget.resolveStreamedColdLoadGate(&pack, gate_budget.mode, gate_budget.bytes, load_vision, mtp.on, true) catch |e| {
+            const gate_machine_room: ?u64 = blk_room: {
+                var pf_reader = load_streaming.PreflightReader{ .io = self.io, .config = owned_cfg, .cedable_bytes = self.registry.cedableLedgerBytes(entry.id) };
+                _ = pf_reader.read();
+                const p = pf_reader.readings.ceiling.planning();
+                break :blk_room if (p > 0) p else null;
+            };
+            const gate_solved = streaming_budget.resolveStreamedColdLoadGateWith(&pack, gate_budget, load_vision, mtp.on, true, gate_machine_room) catch |e| {
                 if (e == error.SsdBudgetBelowResident) {
                     var text_buf: [512]u8 = undefined;
                     const text = load_streaming.ssdBudgetBelowRefusalFromGeometry(&text_buf, &plan_cfg, &geom, entry.path, gate_budget, load_vision, assistant_bytes);
@@ -229,8 +233,15 @@ pub fn ensureLoadedOnce(self: *Scheduler, id_or_empty: []const u8, retry_failed:
             };
             switch (gate_solved) {
                 .too_small => |ts| {
-                    const src: bills_refusal.BudgetSource = if (settings_choice.origin == .flag) .flag else .setting;
                     var text_buf: [640]u8 = undefined;
+                    if (ts.below_weight_budget) {
+                        const w_src: bills_refusal.BudgetSource = if (settings_choice.weight_origin == .flag) .flag else .setting;
+                        const text = bills_refusal.weightBudgetBelowText(&text_buf, settings_choice.weight_cap_tenths, ts.min_weight_tenths, w_src);
+                        log.err("{s}\n", .{text});
+                        rep.record(text);
+                        return if (ts.below_vision) error.SsdBudgetBelowVision else error.SsdBudgetBelowResident;
+                    }
+                    const src: bills_refusal.BudgetSource = if (settings_choice.origin == .flag) .flag else .setting;
                     if (ts.below_vision) {
                         const text = streaming_budget.memoryBudgetVisionRefusal(&text_buf, settings_choice.tenths, pack.split.vision, ts.min_tenths, src);
                         log.err("{s}\n", .{text});
@@ -388,6 +399,7 @@ pub fn ensureLoadedOnce(self: *Scheduler, id_or_empty: []const u8, retry_failed:
         .prefix_cache_mem_resolver = self.prefix_cache_mem_resolver,
         .prefix_cache_disk_resolver = self.prefix_cache_disk_resolver,
         .memory_budget_tenths = self.memory_budget_tenths,
+        .weight_budget_tenths = self.weight_budget_tenths,
         .ssd_budget_bytes = self.ssd_budget_bytes,
         .expert_cache_fit_resolver = self.expert_cache_fit_resolver,
         .ssm_checkpoint_stride = cold_disk.stride,

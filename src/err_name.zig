@@ -63,6 +63,7 @@ pub const Known = error{
     // Preserved load & EXL3/STQ pack validation refusals (`model_registry.PreservedLoadError`)
     GlmKvQuantUnsupported,
     SsdBudgetExceedsWiredLimit,
+    WeightBudgetExceedsMemoryBudget,
     KvOffloadSlabTooSmall,
     KvOffloadDirInvalid,
     PackRevisionMixed,

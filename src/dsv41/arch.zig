@@ -731,18 +731,32 @@ pub fn reconfigLoopParams(
         lp.early_exit_cos = eff_exit;
         lp.resetEarlyExitStats();
     } else {
+        var visit_sched: ?[]u16 = null;
+        defer if (visit_sched) |vs| allocator.free(vs);
+        if (xfm.expert_stream != null and eff_depth > 1) {
+            const n_visits = dsv41_loop.visits(lp.meta, m.cfg.layers, eff_depth);
+            const vs = allocator.alloc(u16, n_visits) catch return false;
+            visit_sched = vs;
+            for (vs, 0..) |*dst, v| dst.* = @intCast(dsv41_loop.visitLayer(lp.meta, eff_depth, v));
+        }
+
+        const prev_depth = lp.depth;
+        const prev_omega = lp.cd_omega;
+        const prev_ref = lp.cd_ref;
+        const prev_exit = lp.early_exit_cos;
+        const prev_extra = m.cfg.loopExtraLayers();
+        const prev_res = m.cfg.loopResidentBytes();
         xfm.resetCache() catch return false;
         dsv41_model.setLoopParams(m, eff_depth, eff_omega, eff_ref, raw_exit) catch return false;
         if (xfm.expert_stream) |engine| {
-            if (lp.depth > 1) {
-                const n_visits = dsv41_loop.visits(lp.meta, m.cfg.layers, lp.depth);
-                const visit_sched = allocator.alloc(u16, n_visits) catch return false;
-                defer allocator.free(visit_sched);
-                for (visit_sched, 0..) |*dst, v| dst.* = @intCast(dsv41_loop.visitLayer(lp.meta, lp.depth, v));
-                engine.setVisitSchedule(visit_sched) catch return false;
-            } else {
-                engine.setVisitSchedule(null) catch return false;
-            }
+            engine.setVisitSchedule(visit_sched) catch {
+                lp.depth = prev_depth;
+                lp.cd_omega = prev_omega;
+                lp.cd_ref = prev_ref;
+                lp.early_exit_cos = prev_exit;
+                m.cfg.setLoopStats(prev_extra, prev_res);
+                return false;
+            };
         }
     }
     const active = lp.depth > 1 or lp.meta.control;
@@ -797,6 +811,7 @@ pub const runtime_traits: traits.RuntimeTraits = traits.make(traits.RuntimeTrait
     .forward = forward,
     .lm_head_for_draft = lmHeadForDraft,
     .owns_module_decode_state = ownsModuleDecodeState,
+    .drop_host_arrays = @import("dsv41_projection.zig").dropSide,
     .follow_loop = followLoop,
     .warm_dry_pipelines = warmDryPipelines,
     .warm_logits_dtypes = warm_logits_dtypes,
@@ -933,4 +948,86 @@ test "dsv41 arch: reconfigSeats enforces joined plan and PassFixed slot_cap boun
     defer m.gpa = t.allocator;
     try expectError(error.OutOfMemory, m.makePassFixed(64));
     try t.expect(m.pass_fixed == null);
+}
+
+test "dsv41 arch: reconfigLoopParams preserves state on visit schedule OOM" {
+    try checkLoopScheduleFailure(3, true);
+}
+
+test "dsv41 arch: reconfigLoopParams rolls back schedule install and clear during async load" {
+    try checkLoopScheduleFailure(3, false);
+    try checkLoopScheduleFailure(1, false);
+}
+
+fn checkLoopScheduleFailure(depth: u32, oom: bool) !void {
+    const t = std.testing;
+    const dsv41_model = @import("dsv41_model.zig");
+    const expert_stream = @import("../expert_stream.zig");
+    var xfm = @import("../test_support.zig").testTrunk("deepseek_v41");
+    xfm.cache = try @import("../kv_cache.zig").KVCache.init(t.allocator, 0);
+    defer xfm.cache.deinit();
+    xfm.moe_seq_offset = 7;
+    var layers: [3]@import("dsv41_weights.zig").Layer = undefined;
+    var lp: dsv41_model.Loop = .{
+        .meta = .{
+            .core_start = 1,
+            .core_end = 2,
+            .passes = 3,
+            .entry_rank = 1,
+            .dim = 128,
+            .hc = 4,
+            .lora_scale = 1,
+            .round = .trainer,
+            .control = false,
+            .entry_sha256 = @splat(0),
+            .has_core = false,
+            .has_coda = false,
+        },
+        .depth = 2,
+        .cd_omega = 0.25,
+        .entries = &.{},
+        .core = &.{},
+        .coda = &.{},
+        .digest = 1,
+        .resident_bytes = 128,
+    };
+    var m: dsv41_model.Model = .{
+        .gpa = t.allocator,
+        .s = .{},
+        .cfg = try config_file.parseText(config_file.release_config),
+        .on_engine = false,
+        .act = .bfloat16,
+        .qat_on = false,
+        .embed = undefined,
+        .head = undefined,
+        .norm = undefined,
+        .layers = &layers,
+        .rope_plain = undefined,
+        .rope_yarn = undefined,
+        .loop = &lp,
+    };
+    m.cfg.layers = layers.len;
+    m.cfg.setLoopStats(1, 64);
+    xfm.arch_state.dsv41.model = &m;
+    xfm.config.loop = .{ .active = true, .depth = 2, .cd_omega = lp.cd_omega };
+    const before = xfm.config.loop;
+    var config = xfm.config;
+
+    // AsyncLoadActive is checked before the engine touches any prefetch resources.
+    var engine: expert_stream.Engine = undefined;
+    var task: expert_stream.AsyncTask = undefined;
+    task.kind = .warm_cache;
+    engine.async_task = if (oom) null else &task;
+    xfm.expert_stream = &engine;
+    const allocator = if (oom) t.failing_allocator else t.allocator;
+    try t.expect(!reconfigLoopParams(allocator, &xfm, &config, depth, if (depth > 1) 0.5 else null, .first, if (depth > 1) 0.9 else null));
+    try t.expectEqual(2, lp.depth);
+    try t.expectEqual(0.25, lp.cd_omega);
+    try t.expectEqual(.prev, lp.cd_ref);
+    try t.expectEqual(0, lp.early_exit_cos);
+    try t.expectEqual(1, m.cfg.loopExtraLayers());
+    try t.expectEqual(64, m.cfg.loopResidentBytes());
+    try t.expectEqualDeep(before, xfm.config.loop);
+    try t.expectEqualDeep(before, config.loop);
+    try t.expectEqual(if (oom) @as(usize, 7) else 0, xfm.moe_seq_offset);
 }

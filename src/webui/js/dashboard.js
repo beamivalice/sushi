@@ -29,7 +29,7 @@ $('window').addEventListener('change', () => {
  const wider = windowMs() > shownWindow; shownWindow = windowMs();
  if (wider) { refetch = true; restart(true); } else { trim(srvNow || Date.now()); drawAll(); }
 });
-const series = { t: [], gen: [], pre: [], run: [], rep: [], wait: [], pref: [], batch: [], gpu: [], mem: [], act: [], cache: [], other: [], mhz: [], clk: [] };
+const series = { t: [], gen: [], pre: [], run: [], rep: [], wait: [], pref: [], batch: [], gpu: [], mem: [], act: [], cache: [], other: [], mhz: [], clk: [], bw: [], ssdBw: [] };
 let seriesVersion = 0, clkVer = -1, clkMaxVer = -1;
 const chartCache = new Map();
 function lowerBound(arr, target) {
@@ -50,9 +50,9 @@ const lastReq = { pre: null, dec: null };
 const seenReq = new Map();
 let startedMs = 0, srvNow = 0, modelsKnown = false;
 let lastHistT = 0, histPrev = null, preRun = null, lastRates = { gen: 0, pre: 0 };
-const HIST = { t: 0, gen: 1, pre: 2, run: 3, wait: 4, pref: 5, batch: 6, gpu: 7, mem: 8, act: 9, cache: 10, mhz: 11 };
-const HIST_FIELD = { t: 't_ms', gen: 'gen_tokens', pre: 'prefill_tokens', run: 'running', wait: 'waiting', pref: 'prefilling', batch: 'batched', gpu: 'gpu_pct', mem: 'memory_mb', act: 'mlx_active', cache: 'mlx_cache', mhz: 'gpu_mhz' };
-let clockMax = 0;
+const HIST = { t: 0, gen: 1, pre: 2, run: 3, wait: 4, pref: 5, batch: 6, gpu: 7, mem: 8, act: 9, cache: 10, mhz: 11, bw: 12, ssdBw: 13 };
+const HIST_FIELD = { t: 't_ms', gen: 'gen_tokens', pre: 'prefill_tokens', run: 'running', wait: 'waiting', pref: 'prefilling', batch: 'batched', gpu: 'gpu_pct', mem: 'memory_mb', act: 'mlx_active', cache: 'mlx_cache', mhz: 'gpu_mhz', bw: 'eff_bw_mbps', ssdBw: 'ssd_read_mbps' };
+let clockMax = 0, socPeakBw = 0;
 const GAP_MS = 3.5 * 2000;
 
 $('pause').onclick = () => {
@@ -297,6 +297,7 @@ function ingestHistory(samples, fields) {
   push('t', t); push('gen', g); push('pre', p);
   push('run', run); push('rep', Math.max(0, run - pref)); push('wait', wait); push('pref', pref); push('batch', at(r, 'batch'));
   push('gpu', at(r, 'gpu')); push('mem', mem); push('act', act); push('cache', cache); push('other', Math.max(0, mem - act - cache)); push('mhz', at(r, 'mhz'));
+  push('bw', at(r, 'bw') / 1000); push('ssdBw', at(r, 'ssdBw') / 1000);
   if (run + wait > 0) lively = true;
   lastHistT = t; histPrev = r; rates = { gen: g, pre: p }; added = true;
  }
@@ -372,9 +373,11 @@ function update(d, full) {
  if (started) startedMs = started;
  const { gen, pre } = lastRates = ingestHistory(d.history?.samples ?? [], d.history?.fields);
  clockMax = d.gauges?.gpu_clock_max_mhz || 0;
+ socPeakBw = d.gauges?.soc_peak_mem_bw_gbps > 0 ? d.gauges.soc_peak_mem_bw_gbps : 0;
  const mc = d.gauges?.max_concurrent;
  if (Number.isFinite(mc) && mc >= 1) maxConcurrent = Math.round(mc);
  syncGpuLegend();
+ syncBwLegend();
  ingestRequests(d.requests ?? []);
  const lastFinT = finished.length ? finished[finished.length - 1].t : 0;
  srvNow = Math.max(lastHistT, lastFinT, 0) || now;
@@ -391,7 +394,7 @@ function update(d, full) {
  if (dashActive) render(lastData);
 }
 
-function renderPrimaryCardPills(d, gen, pre) {
+function renderPrimaryCardPills(d, gen, pre, bw) {
  const c = d.counters || {}, g = d.gauges || {}, h = d.histograms || {};
  const sesPre = liveSessionPrefillRate(d.sessions);
  const livePreRate = sesPre > 0 ? sesPre : pre;
@@ -415,12 +418,17 @@ function renderPrimaryCardPills(d, gen, pre) {
  const runN = g.requests_running || 0, waitN = g.requests_waiting || 0;
  const reqTxt = runN || waitN ? [runN && `${fmtInt(runN)} active`, waitN && `${fmtInt(waitN)} queued`].filter(Boolean).join(' · ') : 'Idle';
  syncPill($('card-pill-requests'), reqTxt, runN || waitN ? 'info' : 'neutral');
+
+ const bwInfo = bw || computeBandwidth(d, null, null, Date.now());
+ const bwLive = Boolean(bwInfo.live && bwInfo.effGbps > 0);
+ const bwTxt = bwLive ? fmtGbps(bwInfo.effGbps) + ' GB/s' + (bwInfo.pctPeak != null ? ` · ${fmt(bwInfo.pctPeak, 0)}%` : '') : 'Idle';
+ syncPill($('card-pill-bandwidth'), bwTxt, bwLive ? 'ok' : 'neutral');
 }
 
 function render({ d, now, gen, pre, writes, experts, bw }) {
  renderCompact();
  if (!feedOffline) {
-  renderPrimaryCardPills(d, gen, pre);
+  renderPrimaryCardPills(d, gen, pre, bw);
   renderCards(d, writes, experts);
  }
  if (document.body.dataset.mode === 'compact') { drawAll(); return; }
@@ -1482,7 +1490,7 @@ const css = n => {
 const drawIds = new Set();
 function drawSoon(id) { const idle = !drawIds.size; drawIds.add(id); if (idle) requestAnimationFrame(() => { const ids = new Set(drawIds); drawIds.clear(); drawAll(ids); }); }
 
-const CHART_NAME = { 'c-cpre': 'Prompt speed', 'c-cdec': 'Generation speed', 'c-mem': 'Memory', 'c-req': 'Requests', 'c-spec': 'Draft acceptance', 'c-gpuc': 'GPU speed and load' };
+const CHART_NAME = { 'c-cpre': 'Prompt speed', 'c-cdec': 'Generation speed', 'c-mem': 'Memory', 'c-bw': 'Effective memory bandwidth', 'c-req': 'Requests', 'c-spec': 'Draft acceptance', 'c-gpuc': 'GPU speed and load' };
 
 const EASE_MS = 400, easing = new Map(), calm = matchMedia('(prefers-reduced-motion: reduce)');
 let lively = false, easeFrame = 0;
@@ -1932,9 +1940,10 @@ const LABELS = {
  act: { name: 'In use', fmt: gb, help: 'Memory in active use: the model, the conversations it is working on and working space.', term: 'MLX active (mlx_active_bytes)' },
  other: { name: 'Other', fmt: gb, help: 'The rest of what sushi holds: neither in use nor reusable cache.', term: 'footprint minus MLX active and MLX cache' },
  cache: { name: 'Reusable cache', fmt: gb, help: 'Freed memory kept ready for the next request. Held by sushi but not in use; a steady climb here explains growing memory use.', term: 'MLX cache (mlx_cache_bytes)' },
+ bw: { name: 'Effective memory bandwidth', fmt: v => fmtGbps(v) + ' GB/s', help: 'Estimated active weights and KV read per generation step (not hardware DRAM counters).', term: 'eff_bw_mbps (decode_step_bytes_total / decode_step_ns_total)' },
 };
 
-const CHART_IDS = ['c-req', 'c-spec', 'c-mem', 'c-cpre', 'c-cdec', 'c-gpuc', 'batch-mix'];
+const CHART_IDS = ['c-req', 'c-spec', 'c-mem', 'c-cpre', 'c-cdec', 'c-gpuc', 'c-bw', 'batch-mix'];
 const leave = id => { if (!hover[id]) return; delete hover[id]; if (tipOwner === $(id).id) hideTip(); drawSoon(id); };
 for (const id of CHART_IDS) {
  const cv = $(id);
@@ -1970,6 +1979,11 @@ const gpuLines = () => clockMax ? [['gpu', '--c3', true], ['clk', '--c1']] : [['
 function syncGpuLegend() {
  put($('c-gpuc-l'), clockMax ? '' : 'Clock speed not reported on this Mac');
  if ($('c-gpuc-k').hidden !== !clockMax) $('c-gpuc-k').hidden = !clockMax;
+}
+function syncBwLegend() {
+ const k = $('c-bw-peak-k');
+ if (k) setHidden(k, !(socPeakBw > 0));
+ if (socPeakBw > 0) put($('c-bw-peak-l'), `${fmtInt(socPeakBw)} GB/s peak`);
 }
 function countStep(max) {
  if (!Number.isFinite(max) || max <= 0) return 1;
@@ -2029,6 +2043,16 @@ function drawAll(only) {
  if (sizes['c-spec']) acceptChart('c-spec', specReqs, tEnd, sizes['c-spec']);
  if (sizes['c-mem']) chart('c-mem', [['act', '--c2'], ['cache', '--c4'], ['other', '--c1']], { ...memOpts, tEnd, stack: true, size: sizes['c-mem'],
   extra: i => [['Used by sushi', gb(series.mem[i])], ...(serverInfo.peak ? [['Highest since start', bytes(serverInfo.peak)]] : [])] });
+ if (sizes['c-bw']) {
+  const bwOpts = socPeakBw > 0
+   ? { max: socPeakBw, exact: true, dec: 0, ceiling: socPeakBw, ceilingLabel: `${fmtInt(socPeakBw)} GB/s SoC peak` }
+   : { dec: 0 };
+  chart('c-bw', [['bw', '--c3', true]], { ...bwOpts, tEnd, gapZero: true, empty: 'No generation activity in this window', size: sizes['c-bw'],
+   extra: i => [
+    ...(socPeakBw > 0 ? [['Share of SoC peak', `${fmt(100 * series.bw[i] / socPeakBw, 0)}% of ${fmtInt(socPeakBw)} GB/s`]] : []),
+    ...(series.ssdBw[i] > 0 ? [['SSD expert read', fmtGbps(series.ssdBw[i]) + ' GB/s']] : []),
+   ] });
+ }
 }
 window.addEventListener('resize', () => { topbarBottom = -1; tip._w = 0; tip._h = 0; canvasSizes.clear(); drawAll(); });
 let dprQuery = null;
@@ -2049,6 +2073,7 @@ const CHARTS = [
  ['decode', 'Generation speed', 'throughput'],
  ['gpu', 'GPU speed and load', 'hardware'],
  ['memory', 'Memory', 'hardware'],
+ ['bandwidth', 'Effective memory bandwidth', 'hardware'],
  ['requests', 'Requests', 'throughput'],
  ['latency', 'Request latency & health', 'throughput'],
  ['cachereuse', 'Prompt cache health', 'cache'],

@@ -104,9 +104,11 @@ pub const LoadOverrides = struct {
     mtp: ?bool = null,
     /// Per-model `memory_budget_gb` (tenths of GiB, the `--memory-budget-gb` unit) from model-settings.json; 0 = none.
     memory_budget_tenths: u32 = 0,
-    /// Per-model `ssd_budget_gb` (GiB, the deprecated `--ssd-budget-gb` unit) from model-settings.json; 0 = none.
+    /// Per-model `weight_budget_gb` (tenths of GiB, the `--weight-budget-gb` unit) from model-settings.json; 0 = none.
+    weight_budget_tenths: u32 = 0,
+    /// Per-model `ssd_budget_gb` (GiB, alias for `weight_budget_gb` / `--ssd-budget-gb`) from model-settings.json; 0 = none.
     ssd_budget_gb: u32 = 0,
-    /// True when model-settings.json sets BOTH `memory_budget_gb` and `ssd_budget_gb` on this model entry.
+    /// True when model-settings.json sets BOTH `weight_budget_gb` and `ssd_budget_gb` on this model entry.
     budget_settings_conflict: bool = false,
     preserve_thinking: ?bool = null,
     /// model-settings.json `expert_cache_bias`; `expertCacheBias` resolves it under the flag.
@@ -393,6 +395,10 @@ pub const ModelConfig = struct {
     expert_ssd_budget_bytes: u64 = 0,
     /// Total RAM budget (tenths of GiB) when loaded via `--memory-budget-gb` or `memory_budget_gb`; 0 otherwise.
     expert_memory_budget_tenths: u32 = 0,
+    /// Weight budget cap (tenths of GiB) when loaded via `--weight-budget-gb`, `weight_budget_gb`, or legacy `--ssd-budget-gb`; 0 otherwise.
+    expert_weight_budget_tenths: u32 = 0,
+    /// Resident GPU bytes currently counted for this model in `ModelRegistry.off_ledger_resident_bytes` (0 for static-ledger or unloaded models); accessed atomically.
+    off_ledger_resident_bytes: u64 = 0,
     expert_workspace_bytes: u64 = 0,
     /// What the streamed store bills beyond its mean expert, set by the streaming plan.
     expert_shape: expert_quant.StoreShape = .{},

@@ -1,107 +1,76 @@
 # Choosing a pack, and running one bigger than your Mac's memory
 
-This page answers two questions: which pack suits your Mac, and when to stream a pack from the SSD
-(`--memory-budget-gb`). For launch commands see [usage](usage.md#recommended-launch); for the exact memory each pack needs
-at each context see [README, Memory](../README.md#memory).
+This page answers two questions: which pack suits your Mac, and when to stream a pack from the SSD (`--memory-budget-gb`). For launch commands see [usage](usage.md#recommended-launch); for exact memory per pack and context see [README, Memory](../README.md#memory).
 
 ## The short answer
 
 | Your Mac | Pick | Also possible |
 |---|---|---|
-| 16 GB | Qwen4-35B-A3B Sushi-STQ-2.25bpw, streamed | |
-| 24 GB | Qwen4-35B-A3B Sushi-STQ-3bpw | Qwen4-35B-A3B Sushi-STQ-2.25bpw (resident, 425k context in 20 GiB without vision) |
-| 32 GB | **Qwen4-35B-A3B Sushi-STQ-4bpw** | Qwen3.8 Sushi-STQ-2bpw, streamed |
-| 48 GB | Qwen Sushi-STQ-2bpw | Qwen4-35B-A3B Sushi-STQ-4bpw (1M context); Hy4 Sushi-STQ-2.25bpw, streamed |
-| 64 GB | **Qwen Sushi-STQ-2.75bpw**, Hy4 Sushi-STQ-2.25bpw | Qwen Sushi-STQ-4bpw, streamed: closer to the original model, about half the speed; DeepSeek Sushi-STQ-2.7bpw, streamed ([guide](dsv41-64gb-mac.md)) |
-| 96 GB | Qwen Sushi-STQ-4bpw, GLM Sushi-2bpw, Hy4 Sushi-STQ-4bpw, DeepSeek (streamed) | DeepSeek Sushi-STQ-2.7bpw with `--expert-cache-bias` ([guide](dsv41-64gb-mac.md)) |
-| 128 GB | any pack; Hy4 Sushi-STQ-4bpw, GLM Sushi-2.4bpw, and DeepSeek are the largest | |
-| 256 GB | **DeepSeek Sushi-STQ-2.7bpw**, every expert resident | DeepSeek Sushi-STQ-1.75bpw: smaller, lower quality |
+| 16 GB | Qwen4-35B-A3B STQ-2.25bpw (streamed) | |
+| 24 GB | Qwen4-35B-A3B STQ-3bpw | Qwen4-35B-A3B STQ-2.25bpw (resident, 425k context in 20 GiB `--no-vision`) |
+| 32 GB | **Qwen4-35B-A3B STQ-4bpw**, NemoChonk-Nano STQ-2bpw (streamed) | Qwen3.8 STQ-2bpw (streamed) |
+| 48 GB | Qwen3.8 STQ-2bpw, NemoChonk-Nano STQ-2bpw (resident) | Qwen4-35B-A3B STQ-4bpw (1M context); Hy4 STQ-2.25bpw (streamed) |
+| 64 GB | **Qwen3.8 STQ-2.75bpw**, Hy4 STQ-2.25bpw, NemoChonk-Nano (`:lossless`) | Qwen3.8 STQ-4bpw (streamed, ~half speed); DeepSeek STQ-1.75bpw / 2.7bpw (streamed, [guide](dsv41-64gb-mac.md)) |
+| 96 GB | Qwen3.8 STQ-4bpw, GLM 2bpw, Hy4 STQ-4bpw, DeepSeek STQ-1.75bpw (streamed) | DeepSeek STQ-2.7bpw with `--expert-cache-bias` ([guide](dsv41-64gb-mac.md)) |
+| 128 GB | Any pack: GLM 2.4bpw, Hy4 STQ-4bpw, DeepSeek STQ-1.75bpw (streamed), **NemoChonk-Flash STQ-2.4bpw** (streamed, ~39 tok/s) | NemoChonk-Flash (`:lossless`, streamed) |
+| 256 GB | **DeepSeek STQ-2.7bpw** (resident), **NemoChonk-Flash** (`:lossless` or STQ-2.4bpw, resident) | DeepSeek STQ-1.75bpw (smaller, lower quality) |
 
-A pack that fits in memory is always the faster choice. Stream only when you want a pack that does not fit and you
-accept that it runs slower.
+A pack that fits in memory is always faster. Stream only when you want a larger pack and accept lower throughput.
 
-## How the Qwen packs compare
+## How the Qwen3.8 packs compare
 
-All three are the same model, Qwen3.8-Flash-Next, stored at different STQ precision. Lower precision means smaller and
-faster, and further from the original.
+All three store Qwen3.8-Flash-Next in STQ ("Sushi Trellis Quant") at different bit-rates. Lower precision is smaller and faster, and further from BF16.
 
-| | Sushi-STQ-2bpw | Sushi-STQ-2.75bpw | Sushi-STQ-4bpw |
+| | STQ-2bpw | STQ-2.75bpw | STQ-4bpw |
 |---|---:|---:|---:|
-| GPU memory for the weights (GiB) | 34.9 | 44.9 | 64.8 |
-| Distance from the original model (KLD, lower is better) | 0.0637 | 0.0250 | 0.0111 |
-| Next token agrees with the original | · | 94.73% | 96.35% |
-| Tool calling (tool-eval-bench 3.0.0, hard mode) | 94 / 100 | 94 / 100 | · |
-
-- KLD is measured the same way for all three (eight prompt categories, against the original BF16 weights), so this row
-  compares them directly. Older model cards used different readings; this table supersedes them.
-- STQ ("Sushi Trellis Quant") stores weights with a codebook rather than plain rounding. All three published Qwen3.8
-  packs now use STQ (replacing the older EXL3-affine `2bpw` / `4bpw` packs).
+| GPU memory for weights (GiB) | 34.9 | 44.9 | 64.8 |
+| KLD vs BF16 (8 categories, lower is better) | 0.0637 | 0.0250 | 0.0111 |
+| Next-token top-1 agreement | · | 94.73% | 96.35% |
+| Tool calling (tool-eval-bench 3.0.0, hard) | 94 / 100 | 94 / 100 | · |
 
 ## The two memory numbers
 
-A Mac with Apple silicon shares one pool of memory between the CPU and the GPU. Two numbers matter:
+Apple Silicon shares one unified memory pool between CPU and GPU. Two numbers govern what loads:
 
-1. **Installed memory**: what the Mac has (16, 24, 32, 48, 64 GB and so on).
-2. **GPU limit**: how much of that macOS lets the GPU hold at once. A model runs on the GPU, so this is the number that
-   decides what fits. macOS keeps it well below the installed memory by default.
+1. **Installed memory** (`16`, `24`, `32`, `48`, `64`, `96`, `128`, `256` GB, etc.).
+2. **GPU wired limit (`iogpu.wired_limit_mb`)**: how much macOS allows the GPU to hold at once. macOS caps this well below installed RAM by default.
 
-   Raise it **together with the two user-wire limits, always**. macOS also caps how much memory one program may lock in
-   place (`vm.global_user_wire_limit`, `vm.user_wire_limit`), and that cap stays at its lower default when you raise
-   only the GPU limit: sushi then loads, but prompt reading slows down and a large load can make the Mac unresponsive.
-   Set all three to the same amount: the GPU limit in MB and the other two in bytes (the MB times 1,048,576):
+Always raise `iogpu.wired_limit_mb` **together with both user-wire limits** (`vm.global_user_wire_limit`, `vm.user_wire_limit`) to the same size in bytes (`MB × 1,048,576`). Raising only the GPU limit lets `sushi` load, but prefill slows and large loads can stall macOS. All three reset at reboot:
 
-   ```bash
-   sudo sysctl iogpu.wired_limit_mb=59000 vm.global_user_wire_limit=61865984000 vm.user_wire_limit=61865984000
-   sysctl iogpu.wired_limit_mb vm.global_user_wire_limit vm.user_wire_limit   # shows them; 0 means the default
-   ```
+```bash
+sudo sysctl iogpu.wired_limit_mb=59000 vm.global_user_wire_limit=61865984000 vm.user_wire_limit=61865984000
+sysctl iogpu.wired_limit_mb vm.global_user_wire_limit vm.user_wire_limit   # 0 means macOS default
+```
 
-   All three reset at reboot. Leave room for macOS and your other apps. The values sushi's docs assume:
+| Installed | GPU limit (MB) | User-wire limits (bytes) |
+|---|---:|---:|
+| 16 GB | 12,288 | 12884901888 |
+| 24 GB | 20,000 | 20971520000 |
+| 32 GB | 27,000 | 28311552000 |
+| 48 GB | 43,000 | 45088768000 |
+| 64 GB | 59,000 (higher risks OOM kernel panic) | 61865984000 |
+| 96 GB | 90,000 (93,000 for DeepSeek) | 94371840000 (97517568000) |
+| 128 GB | 120,000 (125,000 for DeepSeek) | 125829120000 (131072000000) |
 
-   | Installed | GPU limit (MB) | user-wire limits (bytes) |
-   |---|---:|---:|
-   | 16 GB | 12,288 | 12884901888 |
-   | 24 GB | 20,000 | 20971520000 |
-   | 32 GB | 27,000 | 28311552000 |
-   | 48 GB | 43,000 | 45088768000 |
-   | 64 GB | 59,000 (higher risks a kernel panic when macOS runs out of memory) | 61865984000 |
-   | 96 GB | 90,000 (93,000 for DeepSeek) | 94371840000 (97517568000) |
-   | 128 GB | 120,000 (125,000 for DeepSeek) | 125829120000 (131072000000) |
-
-Everything sushi loads (the weights, plus the memory the conversation's context takes) must fit under the GPU limit.
-When it does not, sushi refuses to load and prints the `sudo sysctl` command, all three limits, that would fit.
+Everything `sushi` loads (weights + context/scratch) must fit under the GPU limit. When it does not, `sushi` refuses the load and prints the exact three-sysctl command that would fit.
 
 ## What streaming does
 
-The Qwen, GLM, DeepSeek and Hy4-Flash models are mixture-of-experts models: each layer holds hundreds of "experts", and each
-token uses only a few of them. Most of a pack's size is experts.
+Qwen, GLM, DeepSeek, Hy4-Flash, Mistral 5, and Step-5 are Mixture-of-Experts models where most of the pack's size is routed experts and each token uses only a few per layer.
 
-With `--memory-budget-gb N[.d]` (e.g. `46` or `45.5`), sushi keeps the entire model load within N GiB of total RAM:
-resident weights, the speculative-decoding head, as many experts as fit in cache, streaming buffers, and the planned
-context/serving overhead all fit inside that total budget. When a token needs an expert that is not cached, sushi reads
-it from the SSD. The answers are byte-for-byte the same as with the whole pack in memory; only the speed changes.
+With `--memory-budget-gb <n[.d]>` (e.g. `46` or `45.5`, or **Memory budget (GiB)** in WebUI **Models** settings), `sushi` fits the entire load inside `n` GiB of total RAM: resident weights, speculative head, cached experts, streaming buffers, and planned serving/KV/vision overhead for all `--max-concurrent` slots. Uncached experts are read on demand from the SSD. Output is **byte-for-byte identical** to a resident load unless you enable lossy `--expert-cache-bias` or `--expert-pick-tolerance`.
 
-- **A bigger budget is faster**: more experts stay cached, so fewer SSD reads.
-- **Total RAM budget**: if you have 46 GiB free RAM, `--memory-budget-gb 46` (or `45.5`) works directly — sushi deducts
-  the planned serving/KV/vision overhead for all `--max-concurrent` request slots automatically and sizes the expert
-  cache from what remains. By default it maximizes cached experts above the minimum 512-row prefill arena; pass
-  `--prefill-chunk-min 2048` to trade a few cached expert slots for wider prefill chunks. (The older weights-only
-  `--ssd-budget-gb` flag is deprecated and will be removed in Sushi 2.0.)
-- **A fast internal SSD matters.** Every cache miss is an SSD read; an external drive is slower.
-- **On Qwen and GLM, image input is off while streaming** (it would take room from the expert cache). Add `--vision` to
-  keep it: on Qwen Sushi-STQ-4bpw it costs 0.6 GB of the budget. DeepSeek and Hy4-Flash keep it on.
-- Streaming only reads from the SSD; it does not write to it.
-
-When a budget does not fit, sushi refuses the load and names the largest `--memory-budget-gb` that loads with the GPU
-limit and the free RAM it read; quitting other apps can raise it.
-
-Set the budget with `--memory-budget-gb N[.d]` on the command line, or per model on the web page: Models tab, pick the
-model, and set "Memory budget (GiB)" in its Settings. It applies at the next load.
+- **Bigger budget = faster:** more cached experts per layer means fewer SSD misses.
+- **Total RAM budgeting:** `sushi` deducts planned serving/KV/vision overhead automatically and sizes the expert cache from the remainder. By default it maximizes cached experts above the 512-row prefill arena; pass `--prefill-chunk-min 2048` to trade a few expert slots for wider prefill chunks, or combine `--memory-budget-gb 53 --weight-budget-gb 42` to reserve `11 GiB` for KV and prefill chunks. (`--ssd-budget-gb` is kept as a backwards-compatible alias for `--weight-budget-gb`.)
+- **Fast internal SSD required:** streaming is read-only and stalls on slow/external drives.
+- **Vision while streaming:** off by default on Qwen and GLM (pass `--vision` to enable; ~0.6 GB on Qwen3.8 STQ-4bpw); **on by default** on DeepSeek-V4.1, Hy4-Flash, Mistral 5, and Step-5 (`--no-vision` reclaims it for expert cache).
+- If a budget cannot fit, `sushi` refuses the load and reports the largest `--memory-budget-gb` that fits under current limits and free RAM.
 
 ## Example setups
 
-### Streaming on a 16 GB Mac
+### 16 GB Mac — Qwen4-35B-A3B STQ-2.25bpw
 
-`Qwen4-35B-A3B-Sushi-STQ-2.25bpw` (11.85 GiB resident weights, 38.15 GiB SSD-only BF16 n-gram PLE shards at 0 GiB GPU RAM, KLD 0.1759) runs streamed on a 16 GB Mac:
+11.85 GiB resident weights + 38.15 GiB SSD-only BF16 n-gram PLE shards (0 GiB GPU RAM), KLD `0.1759`:
 
 ```bash
 sudo sysctl iogpu.wired_limit_mb=12288 vm.global_user_wire_limit=12884901888 vm.user_wire_limit=12884901888
@@ -111,48 +80,44 @@ sushi serve --model ~/.sushi/models/beamster/Qwen4-35B-A3B-Sushi-STQ-2.25bpw \
   --ctx-size 32768 --max-tokens 16000 --prefix-cache-disk 20GB --temp 1
 ```
 
-Image input is off by default while streaming (already saving ~576 MiB for extra expert cache/context; pass `--vision` to enable it at ~576 MiB cost). Use `--memory-budget-gb 9` if running other apps, or add `--loop --loop-depth 2` for looped reasoning ([guide](usage-loop.md)). On a 24 GB Mac this pack runs fully resident (pass `--no-vision` there to free ~576 MiB, fitting up to 425k context in 20 GiB).
+Use `--memory-budget-gb 9` alongside other apps, `--vision` to enable image input (~576 MiB), or `--loop --loop-depth 2` for looped reasoning ([usage-loop](usage-loop.md)).
 
-### Historical 1.5.1 measurements
+### 128 GB Mac — NemoChonk-Flash STQ-2.4bpw
 
-| Mac | Pack | Legacy `--ssd-budget-gb` (v1.5.1, weights-only) | GPU limit (MB) | Context | Generation speed at 4k tokens |
+111.77 GiB on disk (`0.0635` KLD / `94.1%` top-1); auto-streams on 128 GB Macs (`39.0 tok/s` decode measured on M5 Ultra under `--memory-budget-gb 96`, v1.11.1):
+
+```bash
+sushi pull nemochonk-flash:2.4bpw
+sushi serve --model ~/.sushi/models/beamster/NemoChonk-Flash-422B-A24B-Preview-Sushi-STQ-2.4bpw
+```
+
+### Historical v1.5.1 streaming measurements
+
+| Mac | Pack | Legacy `--ssd-budget-gb` (weights-only) | GPU limit (MB) | Context | Decode at 4k tokens |
 |---|---|---:|---:|---|---|
-| 32 GB | Qwen Sushi-2bpw | 18 | 27,000 | 66k | about 20 tok/s ¹ |
-| 64 GB | Qwen Sushi-4bpw | 48 | 59,000 | what fits (auto) | 72 code / 74 prose ² |
-| 96 GB | DeepSeek Sushi-STQ-1.75bpw | 80 | 93,000 | 1M | 45 code / 45 prose ² |
-| 128 GB | DeepSeek Sushi-STQ-1.75bpw | 108 (or 96) | 125,000 | 1M | 77 code / 49 prose ² |
+| 32 GB | Qwen3.8 2bpw | 18 | 27,000 | 66k | ~20 tok/s ¹ |
+| 64 GB | Qwen3.8 4bpw | 48 | 59,000 | auto | 72 code / 74 prose ² |
+| 96 GB | DeepSeek STQ-1.75bpw | 80 | 93,000 | 1M | 45 code / 45 prose ² |
+| 128 GB | DeepSeek STQ-1.75bpw | 108 (or 96) | 125,000 | 1M | 77 code / 49 prose ² |
 
-- **Legacy `--ssd-budget-gb`**: GiB of GPU memory for the model's weights only in these historical `1.5.1` setups (deprecated; use `--memory-budget-gb` for total RAM budgeting).
-- **GPU limit**: the value for `iogpu.wired_limit_mb`, in megabytes; set the two user-wire limits with it ([above](#the-two-memory-numbers)).
-- **Context**: the longest conversation, in tokens, that fits beside that budget.
-- ¹ measured on an M1 Max. ² measured on an M5 Max with sushi 1.5.1; an M4 or M5 Pro reads its SSD and computes more
-  slowly, so expect less. DeepSeek streams on 96 and 128 GB Macs ([usage](usage.md#deepseek-launch) has its launch
-  lines and why a budget above 96 needs one more `sysctl`).
+*¹ M1 Max. ² M5 Max, sushi 1.5.1 (M4/M5 Pro read SSD and compute slower). DeepSeek launch commands and sysctls: [usage](usage.md#deepseek-launch).*
 
-### Streaming against a smaller pack: Qwen on a 64 GB Mac
+### Resident smaller pack vs streamed larger pack (Qwen3.8 on 64 GB Mac)
 
-Measured on an M5 Max, sushi 1.5.1, tokens per second:
+Measured on M5 Max, sushi 1.5.1 (tok/s):
 
-| | STQ-2.75bpw, in memory | 4bpw, streamed at 48 GiB |
+| | STQ-2.75bpw (resident) | 4bpw (streamed, 48 GiB) |
 |---|---:|---:|
-| Generation, code, 4k / 32k tokens of context | 169 / 147 | 72 / 61 |
-| Generation, prose, 4k / 32k | 77 / 102 | 74 / 74 |
-| Reading the prompt, 4k / 32k | 1,453 / 2,090 | 831 / 866 |
+| Decode, code (4k / 32k) | 169 / 147 | 72 / 61 |
+| Decode, prose (4k / 32k) | 77 / 102 | 74 / 74 |
+| Prefill (4k / 32k) | 1,453 / 2,090 | 831 / 866 |
 
-Streamed Sushi-4bpw generates code at about half the speed and reads long prompts at under half, for answers closer to
-the original model. Coding agents send long prompts and write a lot of code, so STQ suits them better; streamed 4bpw
-suits chat where you want the extra precision and do not mind the wait.
+Streamed 4bpw cuts code decode and long-prompt prefill roughly in half for closer-to-BF16 answers — STQ-2.75bpw resident suits coding agents, while streamed 4bpw suits precision-first chat.
 
 ## When to stream, and when not to
 
-Stream when:
-- the pack you want is bigger than your GPU limit, and
-- you prefer its precision to the speed of a smaller pack that fits, and
-- the Mac has a fast internal SSD.
+**Stream when:** the pack exceeds your GPU limit, you prefer its precision over a smaller resident pack, and you have a fast internal SSD.
 
-Do not stream when:
-- a pack you are happy with fits in memory: it is always faster;
-- you need image input at no extra cost (on Qwen and GLM, streaming turns it off unless you pass `--vision`; DeepSeek and Hy4-Flash keep it on);
-- the SSD is external or slow.
+**Do not stream when:** a pack you are happy with fits in memory, you need zero-cost vision on Qwen/GLM (DeepSeek, Hy4-Flash, Mistral 5, and Step-5 keep vision on while streaming), or the pack lives on an external/slow drive.
 
-How it works inside: [engine-expert-streaming](engine-expert-streaming.md).
+Internals: [engine-expert-streaming](engine-expert-streaming.md).

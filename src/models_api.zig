@@ -94,10 +94,10 @@ fn bytesTotalPart(allocator: std.mem.Allocator, total: ?u64) ![]u8 {
 }
 
 pub fn streamingRowPart(buf: []u8, candidate: bool, required: bool, ssd_budget_gb: u32) []const u8 {
-    return streamingRowPartWith(buf, candidate, required, 0, ssd_budget_gb);
+    return streamingRowPartWith(buf, candidate, required, 0, 0, ssd_budget_gb);
 }
 
-pub fn streamingRowPartWith(buf: []u8, candidate: bool, required: bool, memory_budget_tenths: u32, ssd_budget_gb: u32) []const u8 {
+pub fn streamingRowPartWith(buf: []u8, candidate: bool, required: bool, memory_budget_tenths: u32, weight_budget_tenths: u32, ssd_budget_gb: u32) []const u8 {
     if (!candidate) return "";
     const head = if (required) ",\"streaming\":true,\"streaming_required\":true" else ",\"streaming\":true";
     var w = std.Io.Writer.fixed(buf);
@@ -105,6 +105,10 @@ pub fn streamingRowPartWith(buf: []u8, candidate: bool, required: bool, memory_b
     if (memory_budget_tenths > 0) {
         var mbuf: [16]u8 = undefined;
         w.print(",\"memory_budget_gb\":{s}", .{bills_refusal.formatTenthsGb(&mbuf, memory_budget_tenths)}) catch return head;
+    }
+    if (weight_budget_tenths > 0) {
+        var wbuf: [16]u8 = undefined;
+        w.print(",\"weight_budget_gb\":{s}", .{bills_refusal.formatTenthsGb(&wbuf, weight_budget_tenths)}) catch return head;
     }
     if (ssd_budget_gb > 0) {
         w.print(",\"ssd_budget_gb\":{d}", .{ssd_budget_gb}) catch return head;
@@ -497,14 +501,16 @@ const ModelRowSnapshot = union(enum) {
             });
             const pack_revision_str = try packRevisionJson(arena, config);
 
-            var streaming_buf: [128]u8 = undefined;
+            var streaming_buf: [160]u8 = undefined;
             const row_memory_tenths: u32 = if (config.expert_memory_budget_tenths > 0) config.expert_memory_budget_tenths else config.overrides.memory_budget_tenths;
+            const row_weight_tenths: u32 = if (config.expert_weight_budget_tenths > 0) config.expert_weight_budget_tenths else config.overrides.weight_budget_tenths;
             const streaming_part = try arena.dupe(u8, streamingRowPartWith(
                 &streaming_buf,
                 config.expert_streaming or config.expertStreamingRequired(),
                 config.expertStreamingRequired(),
                 row_memory_tenths,
-                if (row_memory_tenths > 0) 0 else streaming_budget.rowSsdBudgetGb(config.expert_ssd_budget_bytes, config.overrides.ssd_budget_gb),
+                row_weight_tenths,
+                if (row_memory_tenths > 0 or row_weight_tenths > 0) 0 else streaming_budget.rowSsdBudgetGb(config.expert_ssd_budget_bytes, config.overrides.ssd_budget_gb),
             ));
             const kv_info = bills_policy.kvCacheFor(config);
             return .{ .ready = .{
@@ -669,7 +675,7 @@ fn renderModelSnapshot(
                 streaming_geometry,
                 streaming_precheck and s.streaming_index_complete,
             );
-            var streaming_buf: [128]u8 = undefined;
+            var streaming_buf: [160]u8 = undefined;
             const effective_arch = if (s.arch_hint.len > 0) s.arch_hint else sm.modelType();
             const stub_override: model_settings.Override = if (shared_settings) |settings|
                 settings.lookup(s.path)
@@ -680,11 +686,15 @@ fn renderModelSnapshot(
                 defer settings.deinit();
                 break :blk settings.lookup(s.path);
             } else .{};
-            const stub_budgets: struct { mem_tenths: u32 = 0, ssd_gb: u32 = 0 } = if (streaming_candidate)
-                .{ .mem_tenths = stub_override.memory_budget_gb orelse 0, .ssd_gb = stub_override.ssd_budget_gb orelse 0 }
+            const stub_budgets: struct { mem_tenths: u32 = 0, weight_tenths: u32 = 0, ssd_gb: u32 = 0 } = if (streaming_candidate)
+                .{
+                    .mem_tenths = stub_override.memory_budget_gb orelse 0,
+                    .weight_tenths = stub_override.weight_budget_gb orelse 0,
+                    .ssd_gb = stub_override.ssd_budget_gb orelse 0,
+                }
             else
                 .{};
-            const streaming_part = streamingRowPartWith(&streaming_buf, streaming_candidate, streaming_required, stub_budgets.mem_tenths, stub_budgets.ssd_gb);
+            const streaming_part = streamingRowPartWith(&streaming_buf, streaming_candidate, streaming_required, stub_budgets.mem_tenths, stub_budgets.weight_tenths, stub_budgets.ssd_gb);
 
             const strip_vision = streaming_required and !(arch_config.factsOfType(s.arch_hint) orelse arch_config.Facts{}).vision_on_streamed;
             const caps_part: []const u8 = blk: {
@@ -966,15 +976,18 @@ fn estimateForPreview(
     const on_ledger = bills_ledger.ledgerArch(&probe_cfg);
 
     const sch_mem_tenths: u32 = if (server_state.global_scheduler) |sch| sch.memory_budget_tenths else 0;
+    const sch_weight_tenths: u32 = if (server_state.global_scheduler) |sch| sch.weight_budget_tenths else 0;
     const sch_ssd_bytes: u64 = if (server_state.global_scheduler) |sch| sch.ssd_budget_bytes else 0;
     const supports_streaming = expert_quant.isExpertStreamingArch(effective_arch) and streaming_index_complete;
-    const budget = streaming_budget.resolveBudget(
+    const budget = streaming_budget.resolveBudgetDual(
         sch_mem_tenths,
+        sch_weight_tenths,
         sch_ssd_bytes,
         o.memory_budget_gb orelse 0,
+        o.weight_budget_gb orelse 0,
         o.ssd_budget_gb orelse 0,
         supports_streaming,
-    );
+    ) catch streaming_budget.SsdBudgetChoice{ .bytes = 0, .origin = .none, .setting_ignored = false };
     var parsed_cfg_opt: ?model_mod.ModelConfig = null;
     defer if (parsed_cfg_opt) |*c| c.deinit(allocator);
     const kv_offload_check = server_state.activeKvOffloadMode().value == .on and arch_kv_offload.archDeclared(effective_arch);
@@ -1653,6 +1666,8 @@ const PropsSettings = struct {
     prefix_cache_ram_enabled: bool = true,
     /// The byte figures are a streamed load's (0 resident or off).
     vision: struct { loaded: bool = false, source: []const u8 = "default", tower_bytes: u64 = 0, encode_bytes: u64 = 0 } = .{},
+    memory_budget_tenths: u32 = 0,
+    weight_budget_tenths: u32 = 0,
     loop: LoopProps = .{},
 };
 
@@ -1696,6 +1711,8 @@ fn mlxPropsSettings(lm: *LoadedModel) PropsSettings {
             .tower_bytes = config.expert_vision_tower_bytes,
             .encode_bytes = config.expert_vision_encode_bytes,
         },
+        .memory_budget_tenths = if (config.expert_memory_budget_tenths > 0) config.expert_memory_budget_tenths else config.overrides.memory_budget_tenths,
+        .weight_budget_tenths = if (config.expert_weight_budget_tenths > 0) config.expert_weight_budget_tenths else config.overrides.weight_budget_tenths,
         .loop = loopPropsFor(config),
     };
 }
@@ -1723,7 +1740,17 @@ pub fn settingsPropsJson(allocator: std.mem.Allocator, st: PropsSettings) ![]u8 
     defer allocator.free(vision);
     const loop_json = try loopPropsJson(allocator, st.loop);
     defer allocator.free(loop_json);
-    return std.fmt.allocPrint(allocator, ",\"settings\":{{\"version\":{f},\"engine\":{f},\"kv_quant\":{f},\"kv_cache\":{{\"scheme\":{f},\"source\":{f}}},\"prefill_chunk\":{d},\"mtp\":{{\"loaded\":{},\"default_on\":{},\"source\":{f},\"depth\":{d},\"depth_source\":{f},\"adaptive\":{},\"max_ctx\":{d}}},\"drafter\":{f},\"max_concurrent\":{d},\"max_kv_tokens\":{d},\"reserved_tokens\":{d},\"prefill_decode_share\":{d},\"prefix_cache\":{{\"ram_enabled\":{},\"mem_bytes\":{d},\"disk_bytes\":{d},\"disk_used_bytes\":{d},\"disk_written_bytes\":{d},\"disk_entries\":{d}{s}}},\"vision\":{s},\"loop\":{s}}}", .{
+    var budget_buf: [80]u8 = undefined;
+    var bw = std.Io.Writer.fixed(&budget_buf);
+    if (st.memory_budget_tenths > 0) {
+        var mbuf: [16]u8 = undefined;
+        bw.print(",\"memory_budget_gb\":{s}", .{bills_refusal.formatTenthsGb(&mbuf, st.memory_budget_tenths)}) catch {};
+    }
+    if (st.weight_budget_tenths > 0) {
+        var wbuf: [16]u8 = undefined;
+        bw.print(",\"weight_budget_gb\":{s}", .{bills_refusal.formatTenthsGb(&wbuf, st.weight_budget_tenths)}) catch {};
+    }
+    return std.fmt.allocPrint(allocator, ",\"settings\":{{\"version\":{f},\"engine\":{f},\"kv_quant\":{f},\"kv_cache\":{{\"scheme\":{f},\"source\":{f}}},\"prefill_chunk\":{d},\"mtp\":{{\"loaded\":{},\"default_on\":{},\"source\":{f},\"depth\":{d},\"depth_source\":{f},\"adaptive\":{},\"max_ctx\":{d}}},\"drafter\":{f},\"max_concurrent\":{d},\"max_kv_tokens\":{d},\"reserved_tokens\":{d},\"prefill_decode_share\":{d},\"prefix_cache\":{{\"ram_enabled\":{},\"mem_bytes\":{d},\"disk_bytes\":{d},\"disk_used_bytes\":{d},\"disk_written_bytes\":{d},\"disk_entries\":{d}{s}}},\"vision\":{s},\"loop\":{s}{s}}}", .{
         js(version_mod.current),            js(st.engine),
         js(st.kv_quant),                    js(st.kv_cache.label()),
         js(st.kv_cache.sourceName()),       st.prefill_chunk,
@@ -1737,7 +1764,7 @@ pub fn settingsPropsJson(allocator: std.mem.Allocator, st: PropsSettings) ![]u8 
         st.prefix_cache_disk_bytes,         st.prefix_cache_disk_used_bytes,
         st.prefix_cache_disk_written_bytes, st.prefix_cache_disk_entries,
         st.prefix_cache_volume_json,        vision,
-        loop_json,
+        loop_json,                          bw.buffered(),
     });
 }
 
@@ -2590,21 +2617,72 @@ test "models row: meta.pack_update appears only for a pack with a newer publishe
     try t.expect(std.mem.indexOf(u8, after, "pack_update") == null);
 }
 
-test "models_api: streamingRowPartWith emits memory_budget_gb with 1 decimal digit when set" {
+test "models_api: streamingRowPartWith emits memory_budget_gb and weight_budget_gb cleanly" {
     const t = std.testing;
     var buf: [160]u8 = undefined;
     try t.expectEqualStrings(
-        ",\"streaming\":true,\"memory_budget_gb\":45.5,\"ssd_budget_gb\":40",
-        streamingRowPartWith(&buf, true, false, 455, 40),
+        ",\"streaming\":true,\"memory_budget_gb\":45.5,\"weight_budget_gb\":40.5,\"ssd_budget_gb\":40",
+        streamingRowPartWith(&buf, true, false, 455, 405, 40),
     );
     try t.expectEqualStrings(
-        ",\"streaming\":true,\"streaming_required\":true,\"memory_budget_gb\":46",
-        streamingRowPartWith(&buf, true, true, 460, 0),
+        ",\"streaming\":true,\"streaming_required\":true,\"memory_budget_gb\":46,\"weight_budget_gb\":40",
+        streamingRowPartWith(&buf, true, true, 460, 400, 0),
     );
     try t.expectEqualStrings(
         ",\"streaming\":true,\"ssd_budget_gb\":41",
-        streamingRowPartWith(&buf, true, false, 0, 41),
+        streamingRowPartWith(&buf, true, false, 0, 0, 41),
     );
+    const props = try settingsPropsJson(t.allocator, .{
+        .engine = "sushi-cooler",
+        .kv_quant = "8",
+        .prefill_chunk = 2048,
+        .mtp_loaded = false,
+        .mtp_default_on = false,
+        .mtp_depth = 0,
+        .mtp_adaptive = false,
+        .max_mtp_ctx = 0,
+        .drafter = "none",
+        .max_concurrent = 1,
+        .prefix_cache_mem_bytes = 0,
+        .prefix_cache_disk_bytes = 0,
+        .memory_budget_tenths = 530,
+        .weight_budget_tenths = 405,
+    });
+    defer t.allocator.free(props);
+    try t.expect(std.mem.indexOf(u8, props, ",\"memory_budget_gb\":53,\"weight_budget_gb\":40.5}") != null);
+
+    // P2-1: ready model loaded with --memory-budget-gb 53 only (solved expert_ssd_budget_bytes > 0) must NOT emit "ssd_budget_gb".
+    var cfg = model_mod.ModelConfig{ .model_type = "qwen4_exp" };
+    cfg.expert_streaming = true;
+    cfg.expert_memory_budget_tenths = 530;
+    cfg.expert_weight_budget_tenths = 0;
+    cfg.expert_ssd_budget_bytes = 42 << 30;
+    var entry = model_registry_mod.LoadedModel{
+        .allocator = t.allocator,
+        .id = "qwen-mem-only",
+        .path = "/tmp/qwen-mem-only",
+        .bytes_on_disk = 96 << 30,
+        .arch_hint = .static("qwen4_exp"),
+        .config = &cfg,
+        .weights = null,
+        .handle = null,
+        .tokenizer = null,
+        .chat_config = null,
+        .vision_encoder = null,
+        .drafter_path = "",
+        .drafter_block_size = 0,
+        .prefix_cache = null,
+        .refcount = std.atomic.Value(u32).init(0),
+        .last_used_ns = 0,
+        .bytes_resident = 42 << 30,
+        .state = .ready,
+        .error_name = null,
+    };
+    const row_json = try renderModelEntry(t.allocator, t.io, &entry);
+    defer t.allocator.free(row_json);
+    try t.expect(std.mem.indexOf(u8, row_json, "\"memory_budget_gb\":53") != null);
+    try t.expect(std.mem.indexOf(u8, row_json, "\"ssd_budget_gb\"") == null);
+    try t.expect(std.mem.indexOf(u8, row_json, "\"weight_budget_gb\"") == null);
 }
 
 test "models_api: renderLoadPreviewEntry emits valid JSON for donor cede, unload, and pinned refusal" {

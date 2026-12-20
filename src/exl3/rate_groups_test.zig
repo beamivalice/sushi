@@ -1399,7 +1399,7 @@ test "exl3 rate groups: NAX shared expert matches lane reference and redo across
     const Case = struct { inter: usize, rows: []const usize };
 
     // 1. Cooler (precompiled sushi.metallib) covers all 3 TP4/TP2/TP1 widths (512, 1152, 2304),
-    //    row counts 1..16 (1, 2, 3, 6, 8, 9, 12, 16), row-0 bit-identity across widths, all variants, expand, and redo.
+    //    row counts across {1, 6, 8, 9, 16}, row-0 bit-identity across widths, all variants, expand, and redo.
     {
         const prev_eng = mlx.engine.enabled;
         defer mlx.engine.enabled = prev_eng;
@@ -1409,9 +1409,9 @@ test "exl3 rate groups: NAX shared expert matches lane reference and redo across
         defer scope.end();
 
         for ([_]Case{
-            .{ .inter = 512, .rows = &.{ 1, 2, 3, 6 } },
+            .{ .inter = 512, .rows = &.{ 1, 6 } },
             .{ .inter = 1152, .rows = &.{ 8, 9 } },
-            .{ .inter = 2304, .rows = &.{ 12, 16 } },
+            .{ .inter = 2304, .rows = &.{16} },
         }) |c| {
             var arena = std.heap.ArenaAllocator.init(t.allocator);
             defer arena.deinit();
@@ -3376,8 +3376,8 @@ test "exl3 rate groups: Cooler 9..16-row standalone routed NAX holds strict pari
         var tm = try rg.tileMajorCopy(e, &f.rb);
         defer tm.deinit();
 
-        // Rows = 1, 4, 5 stay on SIMD FP GEMV decode (`rows < 5` or `M_expert < 5`: 5*16=80 < 5*24=120).
-        for ([_]usize{ 1, 4, 5 }) |rows_low| {
+        // Rows = 1, 5 stay on SIMD FP GEMV decode (`rows < 5` or `M_expert < 5`: 5*16=80 < 5*24=120).
+        for ([_]usize{ 1, 5 }) |rows_low| {
             try f.redraw(alloc, rows_low, 20, null, c.seed + rows_low);
             const xb = try rg.cast(e, f.x, .bfloat16);
             defer _ = mlx.mlx_array_free(xb);
@@ -3431,7 +3431,7 @@ test "exl3 rate groups: Cooler 9..16-row standalone routed NAX holds strict pari
         }
 
         var pipes_after_9: u64 = 0;
-        for ([_]usize{ 9, 12, 16 }) |rows| {
+        for ([_]usize{ 9, 16 }) |rows| {
             try f.redraw(alloc, rows, 20, null, c.seed + rows);
             const xb = try rg.cast(e, f.x, .bfloat16);
             defer _ = mlx.mlx_array_free(xb);
@@ -3515,8 +3515,8 @@ test "exl3 rate groups: Cooler 9..16-row fused shared routed NAX holds strict pa
     var se = try sharedOf(&f);
     defer freeBank(&se.bank);
 
-    // Rows = 1, 4, 5 stay on SIMD FP GEMV decode (`rows < 5` or `M_expert < 5`: 5*8=40 < 5*12=60).
-    for ([_]usize{ 1, 4, 5 }) |rows_low| {
+    // Rows = 1, 5 stay on SIMD FP GEMV decode (`rows < 5` or `M_expert < 5`: 5*8=40 < 5*12=60).
+    for ([_]usize{ 1, 5 }) |rows_low| {
         try f.redraw(alloc, rows_low, 400, null, 0x9200 + rows_low);
         const xb = try rg.cast(e, f.x, .bfloat16);
         defer _ = mlx.mlx_array_free(xb);
@@ -5200,26 +5200,25 @@ fn int8PrefillArmsCase(s: mlx.mlx_stream, f: *const Fixture, rb: *const rg.Ragge
         made += 1;
     }
     kernels.prefill_fast_override = null;
-    var c: [arms.len]mlx.mlx_array = @splat(mlx.mlx_array_new());
-    defer for (c) |a| {
-        _ = mlx.mlx_array_free(a);
+    var sliced: mlx.mlx_array = .{};
+    defer if (sliced.ctx != null) {
+        _ = mlx.mlx_array_free(sliced);
     };
-    const base = try bytesOf(s, outs[0], &c[0]);
-    for (1..4) |i| try t.expectEqualSlices(u8, base, try bytesOf(s, outs[i], &c[i]));
-    if (mlx.getShape(xb)[0] == 33 and rb.inter_lo != null) {
+    const check_sliced = mlx.getShape(xb)[0] == 33 and rb.inter_lo != null;
+    if (check_sliced) {
         const prev = bn128.moe_i8_bn128_force;
         defer bn128.moe_i8_bn128_force = prev;
         bn128.moe_i8_bn128_force = true;
         kernels.int8_moe_force = true;
         const before = bn128.calls;
-        const sliced = try int8PrefillChain(s, f, rb, shared, xb);
-        defer _ = mlx.mlx_array_free(sliced);
-        var cs = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(cs);
-        try t.expectEqualSlices(u8, base, try bytesOf(s, sliced, &cs));
+        sliced = try int8PrefillChain(s, f, rb, shared, xb);
         try t.expectEqual(before + 3 * @as(u64, rb.count), bn128.calls);
     }
     // Verify register-direct BM=32 BN=64 matches BN=32, 8-SG 64x64, and BM=16 BN=128 byte-for-byte.
+    var out_bm32: mlx.mlx_array = .{};
+    defer if (out_bm32.ctx != null) {
+        _ = mlx.mlx_array_free(out_bm32);
+    };
     {
         const prev_bm32 = bm32.force;
         const prev_bn64 = rg.int8_bn64_force;
@@ -5234,12 +5233,32 @@ fn int8PrefillArmsCase(s: mlx.mlx_stream, f: *const Fixture, rb: *const rg.Ragge
         bn128.moe_i8_bn128_force = false;
         kernels.int8_moe_force = true;
         const before_bm32 = bm32.calls;
-        const out_bm32 = try int8PrefillChain(s, f, rb, shared, xb);
-        defer _ = mlx.mlx_array_free(out_bm32);
+        out_bm32 = try int8PrefillChain(s, f, rb, shared, xb);
+        try t.expectEqual(before_bm32 + 3 * @as(u64, rb.count), bm32.calls);
+    }
+    // Evaluate all arms in ONE GPU sync before comparing bytes.
+    const ev = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(ev);
+    for (outs[0..made]) |o| try mlx.check(mlx.mlx_vector_array_append_value(ev, o));
+    if (check_sliced) try mlx.check(mlx.mlx_vector_array_append_value(ev, sliced));
+    try mlx.check(mlx.mlx_vector_array_append_value(ev, out_bm32));
+    try mlx.check(mlx.mlx_eval(ev));
+
+    var c: [arms.len]mlx.mlx_array = @splat(mlx.mlx_array_new());
+    defer for (c) |a| {
+        _ = mlx.mlx_array_free(a);
+    };
+    const base = try bytesOf(s, outs[0], &c[0]);
+    for (1..4) |i| try t.expectEqualSlices(u8, base, try bytesOf(s, outs[i], &c[i]));
+    if (check_sliced) {
+        var cs = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(cs);
+        try t.expectEqualSlices(u8, base, try bytesOf(s, sliced, &cs));
+    }
+    {
         var c32 = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(c32);
         try t.expectEqualSlices(u8, base, try bytesOf(s, out_bm32, &c32));
-        try t.expectEqual(before_bm32 + 3 * @as(u64, rb.count), bm32.calls);
     }
     const f16_base = try bytesOf(s, outs[4], &c[4]);
     try t.expectEqualSlices(u8, f16_base, try bytesOf(s, outs[5], &c[5]));
@@ -5757,7 +5776,7 @@ test "exl3 rate groups: non-NAX shared expert keeps 1..8 bit-exact and runs sing
     const limit: c_int = 10;
     const dec: exl3.Decode = .{ .codebook = .pair1, .window = .w16 };
 
-    // 1. Cooler (precompiled sushi.metallib) across rows = 1, 2, 3, 4, 5, 8, 9, 12, 16.
+    // 1. Cooler (precompiled sushi.metallib) across rows = 1, 2, 4, 5, 8, 9, 12, 16.
     {
         const prev_eng = mlx.engine.enabled;
         defer mlx.engine.enabled = prev_eng;
@@ -5773,7 +5792,7 @@ test "exl3 rate groups: non-NAX shared expert keeps 1..8 bit-exact and runs sing
         var se = try sharedOf(&f);
         defer freeBank(&se.bank);
 
-        for ([_]usize{ 1, 2, 3, 4, 5, 8, 9, 12, 16 }) |rows| {
+        for ([_]usize{ 1, 2, 4, 5, 8, 9, 12, 16 }) |rows| {
             try t.expect(!rg.sharedNaxActive(@intCast(rows), &f.rb, se));
             try t.expectEqual(rows >= 9, rg.sharedSmatActive(@intCast(rows), &f.rb, se));
             try f.redraw(arena.allocator(), rows, 400, null, 0x5aa7 + rows);

@@ -86,6 +86,8 @@ pub const Ledger = struct {
         unseen: std.atomic.Value(u64) = .init(0),
         /// True once `holdWhole` has published this ledger into `unseen_total`; cleared on `letGo`.
         held_whole: std.atomic.Value(bool) = .init(false),
+        /// The full ledger budget published into `held_budget_total` while `held_whole` is true; 0 otherwise.
+        held_budget: std.atomic.Value(u64) = .init(0),
         /// Count of `release` calls that asked for more bytes than their line held. Each is clamped to what the line
         /// held, so a mis-sized release can never wrap `total` or `by_line` and brick admission.
         release_underflows: std.atomic.Value(u64) = .init(0),
@@ -137,6 +139,10 @@ pub const Ledger = struct {
         const odd = l.writeLock();
         defer l.writeUnlock(odd);
         l.mut.limit.store(bytes, .seq_cst);
+        if (l.mut.held_whole.load(.monotonic)) {
+            l.setHeldBudgetLocked(bytes);
+            l.setUnseenLocked(l.computeUnseenLocked());
+        }
     }
 
     pub fn budget(l: *const Ledger) u64 {
@@ -422,6 +428,7 @@ pub const Ledger = struct {
         l.mut.limit.store(next_limit, .seq_cst);
         l.updateContextLocked(next_limit);
         if (l.mut.held_whole.load(.monotonic)) {
+            l.setHeldBudgetLocked(next_limit);
             l.setUnseenLocked(l.computeUnseenLocked());
         }
         return given;
@@ -437,6 +444,7 @@ pub const Ledger = struct {
         l.mut.limit.store(next_limit, .seq_cst);
         l.updateContextLocked(next_limit);
         if (l.mut.held_whole.load(.monotonic)) {
+            l.setHeldBudgetLocked(next_limit);
             l.setUnseenLocked(l.computeUnseenLocked());
         }
     }
@@ -449,6 +457,7 @@ pub const Ledger = struct {
         l.mut.held_whole.store(true, .seq_cst);
         l.mut.seen.store(seen, .seq_cst);
         l.mut.live_seen.store(0, .seq_cst);
+        l.setHeldBudgetLocked(l.mut.limit.load(.monotonic));
         l.setUnseenLocked(l.computeUnseenLocked());
     }
 
@@ -490,6 +499,7 @@ pub const Ledger = struct {
         l.mut.held_whole.store(false, .seq_cst);
         l.mut.live_seen.store(0, .seq_cst);
         l.floor.store(std.math.maxInt(u64), .seq_cst);
+        l.setHeldBudgetLocked(0);
         l.setUnseenLocked(0);
     }
 
@@ -527,6 +537,17 @@ pub const Ledger = struct {
         }
     }
 
+    fn setHeldBudgetLocked(l: *Ledger, bytes: u64) void {
+        const was = l.mut.held_budget.load(.monotonic);
+        if (bytes > was) {
+            _ = held_budget_total_cell.get().fetchAdd(bytes - was, .acq_rel);
+            l.mut.held_budget.store(bytes, .release);
+        } else if (bytes < was) {
+            l.mut.held_budget.store(bytes, .release);
+            _ = held_budget_total_cell.get().fetchSub(was - bytes, .acq_rel);
+        }
+    }
+
     pub fn snapshot(l: *const Ledger) Snapshot {
         while (true) {
             const before = l.mut.seq.load(.seq_cst);
@@ -549,11 +570,20 @@ pub const Ledger = struct {
 /// What every load on the ledger holds of its budget past the engine's active count (`Ledger.publish`).
 pub const unseen_total_cell = shared_cell.Shared(std.atomic.Value(u64), "billing_ledger_unseen_total", .init(0));
 
+/// Sum of full ledger budgets across every live `held_whole` static ledger.
+pub const held_budget_total_cell = shared_cell.Shared(std.atomic.Value(u64), "billing_ledger_held_budget_total", .init(0));
+
 /// What a memory reading adds to the active bytes for the loads on the ledger, each at its whole budget (D90): all of
 /// them but `reader`'s own, whose bills read its lines.
 pub fn unseenBeside(reader: ?*const Ledger) u64 {
     const own = if (reader) |r| r.mut.unseen.load(.acquire) else 0;
     return unseen_total_cell.get().load(.acquire) -| own;
+}
+
+/// Sum of full budgets across every live static ledger other than `reader`.
+pub fn heldBudgetBeside(reader: ?*const Ledger) u64 {
+    const own = if (reader) |r| r.mut.held_budget.load(.acquire) else 0;
+    return held_budget_total_cell.get().load(.acquire) -| own;
 }
 
 /// What a load holds from its end, by owner (docs/bill_redesign.md part 4): fixed at the seal, committed on the load's

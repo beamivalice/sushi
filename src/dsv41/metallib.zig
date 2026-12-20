@@ -2282,6 +2282,20 @@ pub const specs: []const KernelSpec = &.{
         },
     },
     .{
+        .name = "dsv41_abl_proj",
+        .header = if (custom.is_codegen) k.VEC_LOAD_HEADER else "",
+        .source = if (custom.is_codegen) k.ABL_PROJ_SOURCE else "",
+        .inputs = &.{
+            .{ .name = "x", .ty = par("OT") },
+            .{ .name = "dir", .ty = fix(.float32) },
+            .{ .name = "cst", .ty = fix(.float32) },
+        },
+        .outputs = &.{.{ .name = "out", .ty = par("OT") }},
+        .params = &.{
+            .{ .name = "OT", .kind = .ct_dtype, .dtypes = &bf_f16_f32 },
+        },
+    },
+    .{
         .name = "dsv41_engram_pack",
         .header = if (custom.is_codegen) k.VEC_LOAD_HEADER else "",
         .source = if (custom.is_codegen) moe.ENGRAM_PACK_SOURCE else "",

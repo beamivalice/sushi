@@ -398,6 +398,7 @@ const Model = struct {
     batch_arena: ?*metal.UnifiedArena = null,
     scratch_arena: ?*metal.UnifiedArena = null,
     metal_bufs: std.ArrayList(PinnedMetal) = .empty,
+    owns_ctx: bool = true,
     index: Index = .empty,
     shards: std.ArrayList(*Shard) = .empty,
     specs: std.ArrayList(types.ParamSpec) = .empty,
@@ -782,7 +783,7 @@ const Model = struct {
             if (m.layer_arena) |a_| a_.deinit();
             if (m.batch_arena) |a_| a_.deinit();
             for (m.metal_bufs.items) |entry| ctx.releaseTracked(entry.buf, entry.cap);
-            ctx.deinit();
+            if (m.owns_ctx) ctx.deinit();
         }
         m.arena.deinit();
         m.a.destroy(m);
@@ -790,6 +791,10 @@ const Model = struct {
 };
 
 pub fn open(a: A, io: std.Io, cfg: *const types.TuneConfig) !types.ArchAdapter {
+    return openWithCtx(a, io, cfg, null);
+}
+
+fn openWithCtx(a: A, io: std.Io, cfg: *const types.TuneConfig, shared_ctx: ?*metal.Ctx) !types.ArchAdapter {
     var dir = try std.Io.Dir.cwd().openDir(io, cfg.pack_dir, .{});
     defer dir.close(io);
     const raw = try dir.readFileAlloc(io, "config.json", a, .limited(4 << 20));
@@ -820,11 +825,17 @@ pub fn open(a: A, io: std.Io, cfg: *const types.TuneConfig) !types.ArchAdapter {
             a.destroy(m);
         }
         if (!cfg.force_cpu and m.executing() and !metal.noGpuBackend()) {
-            const ctx = try ma.create(metal.Ctx);
-            ctx.* = try metal.Ctx.init(a);
-            m.ctx = ctx;
+            if (shared_ctx) |ctx| {
+                m.ctx = ctx;
+                m.owns_ctx = false;
+            } else {
+                const ctx = try ma.create(metal.Ctx);
+                ctx.* = try metal.Ctx.init(a);
+                m.ctx = ctx;
+                m.owns_ctx = true;
+            }
         }
-        errdefer if (m.ctx) |ctx| ctx.deinit();
+        errdefer if (m.ctx) |ctx| if (m.owns_ctx) ctx.deinit();
         m.ops = try Ops.init(a, m.ctx);
     }
     errdefer m.destroy();
@@ -3063,33 +3074,105 @@ test "tune_host: DSv4.1 checkpointed KL, routing, finite differences and stored 
     const continuous = try adapter.initParams(a);
     defer types.freeParamBufs(a, continuous);
     _ = try adapter.forwardLossAndGrads(params, batch.view, 3, 64, continuous);
-    var failed = false;
-    for ([_][]const u8{ "e.down.svh", "b.shared_w2.svh", "n.final", "h.ffn.base", "g.down", "r.weight", "s.sink", "n.c_norm", "h.attn.scale", "b.wq_a.suh" }) |key| {
-        for (adapter.paramSpecs(), params, continuous) |spec, param, grad| {
-            if (spec.unit_idx == 0 or !std.mem.eql(u8, spec.key, key)) continue;
+    const fd_keys = [_][]const u8{ "e.down.svh", "b.shared_w2.svh", "n.final", "h.ffn.base", "g.down", "r.weight", "s.sink", "n.c_norm", "h.attn.scale", "b.wq_a.suh" };
+    const FdWork = struct {
+        dir: []const u8,
+        td: *testing.TmpDir,
+        specs: []const types.ParamSpec,
+        continuous: []const Buf,
+        next: std.atomic.Value(usize) = .init(0),
+        failed: std.atomic.Value(bool) = .init(false),
+        err: ?anyerror = null,
+        mu: std.c.pthread_mutex_t = .{},
 
-            // Check a unit direction spanning all active entries of the tensor.
-            const g = @sqrt(dot(grad.data, grad.data));
-            try testing.expect(g > 1e-7);
-            const old: f32 = if (spec.group == .group_scales) 1 else 0;
-            const step: f32 = switch (spec.group) {
-                .router => 0.01,
-                else => 0.04,
+        fn run(self: *@This()) void {
+            var gpa: std.heap.DebugAllocator(.{ .safety = true, .thread_safe = false, .stack_trace_frames = 0 }) = .init;
+            defer if (gpa.deinit() != .ok) {
+                _ = std.c.pthread_mutex_lock(&self.mu);
+                if (self.err == null) self.err = error.MemoryLeakDetected;
+                _ = std.c.pthread_mutex_unlock(&self.mu);
             };
-            axpy(param.data, grad.data, step / g);
-            const plus = try adapter.evalLoss(params, plan, &.{&.{0}}, 3);
-            @memset(param.data, old);
-            axpy(param.data, grad.data, -step / g);
-            const minus = try adapter.evalLoss(params, plan, &.{&.{0}}, 3);
-            @memset(param.data, old);
-            testing.expectApproxEqRel(@as(f64, g), (plus.mean() - minus.mean()) / (2 * step), 0.015) catch {
-                std.debug.print("gradient mismatch in {s}\n", .{key});
-                failed = true;
+            const wa = gpa.allocator();
+            const groups = types.GroupMask.parse("ebnhgr") catch unreachable;
+            const local_ad = open(wa, testing.io, &.{ .pack_dir = self.dir, .source_dir = self.dir, .force_cpu = true, .resident_codes_gb = 0.0001, .groups = groups }) catch |e| {
+                _ = std.c.pthread_mutex_lock(&self.mu);
+                if (self.err == null) self.err = e;
+                _ = std.c.pthread_mutex_unlock(&self.mu);
+                return;
             };
-            break;
-        } else return error.MissingParameter;
+            defer local_ad.deinit();
+            model(local_ad.ptr).smooth = true;
+            const local_params = local_ad.initParams(wa) catch |e| {
+                _ = std.c.pthread_mutex_lock(&self.mu);
+                if (self.err == null) self.err = e;
+                _ = std.c.pthread_mutex_unlock(&self.mu);
+                return;
+            };
+            defer types.freeParamBufs(wa, local_params);
+            const local_plan = types.PlanRef{ .ptr = self.td, .loadBatch = Tiny.load, .windowCount = Tiny.count, .windowTokens = Tiny.length };
+            while (true) {
+                const ki = self.next.fetchAdd(1, .monotonic);
+                if (ki >= fd_keys.len) return;
+                const key = fd_keys[ki];
+                var found = false;
+                for (self.specs, local_params, self.continuous) |spec, param, grad| {
+                    if (spec.unit_idx == 0 or !std.mem.eql(u8, spec.key, key)) continue;
+                    found = true;
+                    const g = @sqrt(dot(grad.data, grad.data));
+                    if (!(g > 1e-7)) {
+                        _ = std.c.pthread_mutex_lock(&self.mu);
+                        if (self.err == null) self.err = error.TestUnexpectedResult;
+                        _ = std.c.pthread_mutex_unlock(&self.mu);
+                        return;
+                    }
+                    const old: f32 = if (spec.group == .group_scales) 1 else 0;
+                    const step: f32 = switch (spec.group) {
+                        .router => 0.01,
+                        else => 0.04,
+                    };
+                    axpy(param.data, grad.data, step / g);
+                    const plus = local_ad.evalLoss(local_params, local_plan, &.{&.{0}}, 3) catch |e| {
+                        _ = std.c.pthread_mutex_lock(&self.mu);
+                        if (self.err == null) self.err = e;
+                        _ = std.c.pthread_mutex_unlock(&self.mu);
+                        return;
+                    };
+                    @memset(param.data, old);
+                    axpy(param.data, grad.data, -step / g);
+                    const minus = local_ad.evalLoss(local_params, local_plan, &.{&.{0}}, 3) catch |e| {
+                        _ = std.c.pthread_mutex_lock(&self.mu);
+                        if (self.err == null) self.err = e;
+                        _ = std.c.pthread_mutex_unlock(&self.mu);
+                        return;
+                    };
+                    @memset(param.data, old);
+                    testing.expectApproxEqRel(@as(f64, g), (plus.mean() - minus.mean()) / (2 * step), 0.015) catch {
+                        std.debug.print("gradient mismatch in {s}\n", .{key});
+                        self.failed.store(true, .release);
+                    };
+                    break;
+                }
+                if (!found) {
+                    _ = std.c.pthread_mutex_lock(&self.mu);
+                    if (self.err == null) self.err = error.MissingParameter;
+                    _ = std.c.pthread_mutex_unlock(&self.mu);
+                    return;
+                }
+            }
+        }
+    };
+    var fd_work = FdWork{ .dir = dir, .td = &td, .specs = adapter.paramSpecs(), .continuous = continuous };
+    const n_fd_workers: usize = @min(fd_keys.len, 5);
+    var fd_threads: [5]std.Thread = undefined;
+    var fd_spawned: usize = 0;
+    for (0..n_fd_workers - 1) |_| {
+        fd_threads[fd_spawned] = std.Thread.spawn(.{}, FdWork.run, .{&fd_work}) catch break;
+        fd_spawned += 1;
     }
-    try testing.expect(!failed);
+    fd_work.run();
+    for (fd_threads[0..fd_spawned]) |th| th.join();
+    if (fd_work.err) |e| return e;
+    try testing.expect(!fd_work.failed.load(.acquire));
     m.smooth = false;
     const info = try adapter.preflight(a, plan, 1);
     try testing.expect(info.shards_rewritten_bytes > 0);
@@ -3344,26 +3427,59 @@ test "tune_host: DSv4.1 routed-code tile_order and shard stamp validation" {
         .{ .expert_tile_order = "rowmajor", .want = error.Exl3TileOrderUnsupported },
         .{ .expert_tile_order = null, .expert_pack_order = true, .shard_tile_order = "pair_major", .want = error.Exl3ShardStampMismatch },
     };
-    for (cases) |tc| {
-        var td = testing.tmpDir(.{});
-        defer td.cleanup();
-        {
-            var arena = Arena.init(a);
-            defer arena.deinit();
-            var t = Tiny{
-                .a = arena.allocator(),
-                .sb = pack.ShardBuilder.init(arena.allocator()),
-                .expert_tile_order = tc.expert_tile_order,
-                .shard_tile_order = tc.shard_tile_order,
-                .expert_pack_order = tc.expert_pack_order,
-                .mix_expert_order = tc.mix_expert_order,
+    const FaultJob = struct {
+        tc: Fault,
+        err: ?anyerror = null,
+
+        fn run(self: *@This()) void {
+            var gpa: std.heap.DebugAllocator(.{ .safety = true, .thread_safe = false, .stack_trace_frames = 0 }) = .init;
+            defer if (gpa.deinit() != .ok and self.err == null) {
+                self.err = error.MemoryLeakDetected;
             };
-            try t.write(td.dir);
+            const wa = gpa.allocator();
+            var td = testing.tmpDir(.{});
+            defer td.cleanup();
+            {
+                var arena = Arena.init(wa);
+                defer arena.deinit();
+                var t = Tiny{
+                    .a = arena.allocator(),
+                    .sb = pack.ShardBuilder.init(arena.allocator()),
+                    .expert_tile_order = self.tc.expert_tile_order,
+                    .shard_tile_order = self.tc.shard_tile_order,
+                    .expert_pack_order = self.tc.expert_pack_order,
+                    .mix_expert_order = self.tc.mix_expert_order,
+                };
+                t.write(td.dir) catch |e| {
+                    self.err = e;
+                    return;
+                };
+            }
+            var buf: [1024]u8 = undefined;
+            const len = td.dir.realPath(testing.io, &buf) catch |e| {
+                self.err = e;
+                return;
+            };
+            const dir = buf[0..len];
+            expectError(self.tc.want, open(wa, testing.io, &.{ .pack_dir = dir, .source_dir = dir, .force_cpu = true, .mode = .preflight })) catch |e| {
+                self.err = e;
+            };
         }
-        var buf: [1024]u8 = undefined;
-        const dir = buf[0..try td.dir.realPath(testing.io, &buf)];
-        try expectError(tc.want, open(a, testing.io, &.{ .pack_dir = dir, .source_dir = dir, .force_cpu = true, .mode = .preflight }));
+    };
+    var jobs: [cases.len]FaultJob = undefined;
+    for (&jobs, cases) |*j, tc| j.* = .{ .tc = tc };
+    var threads: [cases.len - 1]std.Thread = undefined;
+    var spawned: usize = 0;
+    for (1..cases.len) |i| {
+        threads[spawned] = std.Thread.spawn(.{}, FaultJob.run, .{&jobs[i]}) catch {
+            jobs[i].run();
+            continue;
+        };
+        spawned += 1;
     }
+    jobs[0].run();
+    for (threads[0..spawned]) |th| th.join();
+    for (&jobs) |*j| if (j.err) |e| return e;
 }
 
 test "tune_host: DSv4.1 force_cpu never queries Metal device" {
@@ -3422,11 +3538,21 @@ test "tune_gpu: DSv4.1 CPU vs GPU forward and backward parity" {
     var batch = try Tiny.load(&td, a, &.{0});
     defer batch.deinit(a);
 
+    // Exercise production `open()` owned-Ctx init/deinit path before reusing shared `metal.default()` below.
+    if (!metal.noGpuBackend()) {
+        const owned_ad = try open(a, testing.io, &.{ .pack_dir = dir, .source_dir = dir, .force_cpu = false, .resident_codes_gb = 1.0, .groups = try types.GroupMask.parse("n") });
+        defer owned_ad.deinit();
+        const owned_m = model(owned_ad.ptr);
+        try testing.expect(owned_m.ctx != null);
+        try testing.expect(owned_m.owns_ctx);
+    }
+    const shared_ctx = if (!metal.noGpuBackend()) try metal.default() else null;
+
     for ([_][]const u8{ "ebn", "ebnhgr" }) |grp_str| {
         const groups = try types.GroupMask.parse(grp_str);
         const cpu_ad = try open(a, testing.io, &.{ .pack_dir = dir, .source_dir = dir, .force_cpu = true, .resident_codes_gb = 1.0, .groups = groups });
         defer cpu_ad.deinit();
-        const gpu_ad = try open(a, testing.io, &.{ .pack_dir = dir, .source_dir = dir, .force_cpu = false, .resident_codes_gb = 1.0, .groups = groups });
+        const gpu_ad = try openWithCtx(a, testing.io, &.{ .pack_dir = dir, .source_dir = dir, .force_cpu = false, .resident_codes_gb = 1.0, .groups = groups }, shared_ctx);
         defer gpu_ad.deinit();
 
         const cpu_p = try cpu_ad.initParams(a);
@@ -3438,12 +3564,43 @@ test "tune_gpu: DSv4.1 CPU vs GPU forward and backward parity" {
         const gpu_g = try gpu_ad.initParams(a);
         defer types.freeParamBufs(a, gpu_g);
 
-        const r_cpu = try cpu_ad.forwardLossAndGrads(cpu_p, batch.view, 3, 64, cpu_g);
-        const r_gpu = try gpu_ad.forwardLossAndGrads(gpu_p, batch.view, 3, 64, gpu_g);
-        try testing.expectApproxEqRel(r_cpu.mean_kl, r_gpu.mean_kl, 1e-3);
+        const CpuRun = struct {
+            ad: types.ArchAdapter,
+            p: []const Buf,
+            g: []Buf,
+            batch_view: types.BatchView,
+            plan: types.PlanRef,
+            step: types.GradStepResult = undefined,
+            ev: types.EvalResult = undefined,
+            err: ?anyerror = null,
 
-        const ev_cpu = try cpu_ad.evalLoss(cpu_p, plan, &.{&.{0}}, 5);
+            fn run(self: *@This()) void {
+                self.step = self.ad.forwardLossAndGrads(self.p, self.batch_view, 3, 64, self.g) catch |e| {
+                    self.err = e;
+                    return;
+                };
+                self.ev = self.ad.evalLoss(self.p, self.plan, &.{&.{0}}, 5) catch |e| {
+                    self.err = e;
+                    return;
+                };
+            }
+        };
+        var cpu_run = CpuRun{ .ad = cpu_ad, .p = cpu_p, .g = cpu_g, .batch_view = batch.view, .plan = plan };
+        var cpu_th = std.Thread.spawn(.{}, CpuRun.run, .{&cpu_run}) catch null;
+        defer if (cpu_th) |th| th.join();
+
+        const r_gpu = try gpu_ad.forwardLossAndGrads(gpu_p, batch.view, 3, 64, gpu_g);
         const ev_gpu = try gpu_ad.evalLoss(gpu_p, plan, &.{&.{0}}, 5);
+        if (cpu_th) |th| {
+            th.join();
+            cpu_th = null;
+        } else {
+            cpu_run.run();
+        }
+        if (cpu_run.err) |e| return e;
+        const r_cpu = cpu_run.step;
+        const ev_cpu = cpu_run.ev;
+        try testing.expectApproxEqRel(r_cpu.mean_kl, r_gpu.mean_kl, 1e-3);
         try testing.expectApproxEqRel(ev_cpu.mean(), ev_gpu.mean(), 1e-3);
 
         for (cpu_ad.paramSpecs(), cpu_g, gpu_g) |spec, cg, gg| {

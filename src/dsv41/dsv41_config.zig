@@ -9,6 +9,8 @@ const bills_policy = @import("../billing/policy.zig");
 const expectError = @import("../test_expect.zig").expectError;
 
 pub const max_layers = 64;
+pub const max_head_dim: u32 = 65_536;
+pub const max_rope_dim: u32 = 512; // One frequency per pair in the model's 256-entry buffer.
 pub const max_non_bos_per_layer = 16;
 
 pub const NonBosMask = struct {
@@ -852,8 +854,8 @@ pub fn parse(text: std.json.ObjectMap, root: std.json.ObjectMap) !Config {
     if (field(text, "attention_bias")) |v| if (v == .bool and v.bool) return refuse("attention_bias is on", .{});
 
     if (c.vocab == 0 or c.layers == 0 or c.layers > max_layers or c.dim == 0 or c.heads == 0 or c.head_dim == 0 or
-        c.q_lora == 0 or c.o_lora == 0 or c.moe_inter == 0 or c.max_pos == 0 or
-        c.rope_dim == 0 or c.rope_dim > c.head_dim or c.rope_dim % 2 != 0 or c.window == 0 or
+        c.head_dim > max_head_dim or c.q_lora == 0 or c.o_lora == 0 or c.moe_inter == 0 or c.max_pos == 0 or
+        c.rope_dim == 0 or c.rope_dim > max_rope_dim or c.rope_dim > c.head_dim or c.rope_dim % 2 != 0 or c.window == 0 or
         c.experts == 0 or c.top_k == 0 or c.top_k > c.experts or c.o_groups == 0 or c.heads % c.o_groups != 0 or
         !std.math.isFinite(c.eps) or !(c.eps > 0) or !std.math.isFinite(c.swiglu_limit) or !(c.swiglu_limit < max_swiglu_limit) or !(c.swiglu_limit >= min_swiglu_limit) or !std.math.isFinite(c.route_scale) or
         !std.math.isFinite(c.rope_theta) or !(c.rope_theta > 0) or
@@ -943,6 +945,8 @@ pub fn parse(text: std.json.ObjectMap, root: std.json.ObjectMap) !Config {
         const n_mtp = std.math.cast(u32, v.integer) orelse return refuse("num_nextn_predict_layers {d} is out of range", .{v.integer});
         if (n_mtp > max_targets) return refuse("num_nextn_predict_layers {d} exceeds max {d}", .{ n_mtp, max_targets });
         c.n_mtp = n_mtp;
+        if (c.layers + c.n_mtp > max_layers)
+            return refuse("layers ({d}) + num_nextn_predict_layers ({d}) exceeds max {d}", .{ c.layers, c.n_mtp, max_layers });
     };
     if (field(text, "dspark_block_size")) |v| {
         if (v == .integer and v.integer > 0) c.dspark = try parseDspark(text, c);
@@ -1559,4 +1563,39 @@ test "dsv41_config: NonBosMask resolve1214Layer permutation invariance, bounds, 
     var dup_resolved: NonBosMask = .{};
     try testing.expectEqual(@as(usize, 4), dup_resolved.resolveLayerHashes(29, &want_hashes, &dup_rows, experts_n, row_bytes));
     try testing.expectEqualSlices(u16, &.{ 0, 2, 5, 7 }, dup_resolved.layerSlice(29));
+}
+
+test "dsv41 config: reject oversized attention heads" {
+    const parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, stq_tiny_config, .{});
+    defer parsed.deinit();
+    const root = parsed.value.object;
+    const text = root.get("text_config").?.object;
+    text.getPtr("head_dim").?.integer = 0xF000_0000;
+    try expectError(error.UnsupportedDsv41Config, parse(text, root));
+}
+
+test "dsv41 config: reject RoPE beyond the frequency buffer" {
+    const parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, stq_tiny_config, .{});
+    defer parsed.deinit();
+    const root = parsed.value.object;
+    const text = root.get("text_config").?.object;
+    text.getPtr("head_dim").?.integer = 576;
+    text.getPtr("index_head_dim").?.integer = 576;
+    text.getPtr("qk_rope_head_dim").?.integer = 512;
+    _ = try parse(text, root);
+    text.getPtr("qk_rope_head_dim").?.integer = 576;
+    try expectError(error.UnsupportedDsv41Config, parse(text, root));
+}
+
+test "dsv41 config: backbone and MTP stages share the layer limit" {
+    const parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, stq_tiny_config, .{});
+    defer parsed.deinit();
+    const root = parsed.value.object;
+    const text = root.get("text_config").?.object;
+    const ratios = &text.getPtr("compress_ratios").?.array;
+    while (ratios.items.len < 64) try ratios.append(.{ .integer = 0 });
+    text.getPtr("num_hidden_layers").?.integer = 61;
+    _ = try parse(text, root);
+    text.getPtr("num_hidden_layers").?.integer = 64;
+    try expectError(error.UnsupportedDsv41Config, parse(text, root));
 }
