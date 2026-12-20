@@ -22,7 +22,6 @@ pub const dsv41_config = @import("dsv41/dsv41_config.zig");
 pub const dsv41_engram = @import("dsv41/dsv41_engram.zig");
 pub const dsv41_source = @import("dsv41/dsv41_source.zig");
 pub const dsv41_scope = @import("dsv41/dsv41_scope.zig");
-pub const cooler_side = @import("cooler_side.zig");
 pub const dsv41_kld_capture = @import("dsv41/kld_capture.zig");
 
 const step5_decls = struct {
@@ -45,7 +44,3 @@ const mistral5_decls = struct {
 pub const has_mistral5: bool = @hasDecl(mistral5_decls, "calib_capture");
 pub const mistral5_fixtures = if (has_mistral5) mistral5_decls.fixtures else struct {};
 pub const mistral5_calib_capture = if (has_mistral5) mistral5_decls.calib_capture else struct {};
-
-comptime {
-    if (mlx.enable_mlx) @compileError("bento.o must compile with enable_mlx = false (zero MLX)");
-}

@@ -64,8 +64,7 @@ pub fn sampleJoinedRows(
 /// Joined decode row ceiling: 64 on Sushi Cooler (M5 NAX), 16 on SIMD.
 pub fn rowCap(config: *const ModelConfig) ?usize {
     if (!qwen4_config.supportsBatchedRows(config)) return null;
-    const hw = sched.hwJoinedRowsMax();
-    return if (@import("../cooler_side.zig").onEngine(config)) hw else @min(hw, @as(usize, 16));
+    return sched.hwJoinedRowsMax();
 }
 
 pub fn modelBatches(xfm: *const Trunk) bool {

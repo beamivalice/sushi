@@ -25,7 +25,6 @@ const gpa = std.heap.c_allocator;
 
 // ── Core types (derived from `src/tensor/`, zero `mlx.zig` import) ───────────────────────────────
 
-pub const enable_mlx = core.enable_mlx;
 pub const Arr = @typeInfo(@TypeOf(core.handle)).@"fn".return_type.?;
 pub const Stream = @typeInfo(@TypeOf(core.stream)).@"fn".return_type.?;
 pub const Dtype = core.Dtype;

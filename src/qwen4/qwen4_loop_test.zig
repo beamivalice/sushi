@@ -900,7 +900,7 @@ test "qwen4 loop: T=1 stock parity, T=2 default_t2 math/router/joined/MTP-rollba
                 _ = ld.close();
             };
 
-            try testing.expect(ld.onEngine());
+            try testing.expect(ld.isCoolerStream());
             try testing.expect(ld.config.loop.active);
             try testing.expectEqual(@as(u32, 2), ld.config.loop.depth);
             try testing.expectEqual(@as(u32, 2), ld.config.loop.trained_passes);
@@ -1389,7 +1389,7 @@ test "qwen4 loop: T=3 sft_v21_t3 (rms_match + layer_tap + per_stream + F16 adapt
                     _ = ld.close();
                 };
 
-                try testing.expect(ld.onEngine());
+                try testing.expect(ld.isCoolerStream());
                 try testing.expect(ld.config.loop.active);
                 try testing.expectEqual(@as(u32, 3), ld.config.loop.depth);
                 try testing.expectEqual(@as(u32, 3), ld.config.loop.trained_passes);
@@ -1614,7 +1614,7 @@ test "qwen4 loop: v4 delta_rms_match entry/mixer parity (L=1, L=4, L=36), acc==0
                     _ = ld.close();
                 };
 
-                try testing.expect(ld.onEngine());
+                try testing.expect(ld.isCoolerStream());
                 try testing.expect(ld.config.loop.active);
                 try testing.expectEqual(@as(u32, 3), ld.config.loop.depth);
                 const late_before = tensor_core.pipelines_late;

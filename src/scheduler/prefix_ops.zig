@@ -10,7 +10,6 @@ const std = @import("std");
 const testing = std.testing;
 const arch_handle = @import("../arch/handle.zig");
 const cache_stats = @import("../cache_stats.zig");
-const cooler_side = @import("../cooler_side.zig");
 const generate_mod = @import("../generate.zig");
 const kv_disk_cache = @import("../kv_disk_cache.zig");
 const log = @import("../log.zig");
@@ -242,10 +241,9 @@ pub fn commitDeclinesPadOnly(n_gen: usize, all_pad: bool) bool {
     return n_gen > 0 and all_pad;
 }
 
-/// Whether the slot's model runs on Sushi Cooler, where a request reserved its last row.
+/// Whether the slot carries a loaded Cooler model, where a request reserved its last row.
 pub fn coolerSlot(slot: *const PrefixSlot) bool {
-    const config = slot.model.config orelse return false;
-    return cooler_side.onEngine(config);
+    return slot.model.config != null;
 }
 
 /// A Sushi Cooler request reserved its last row, and a hot-cache entry bills the capacity of its buffers: the cache is cut

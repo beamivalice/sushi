@@ -843,10 +843,9 @@ test "a context above an applied max_kv_tokens is refused as the cap, one above 
     var c = ModelConfig{ .model_type = "qwen4_exp", .max_position_embeddings = 262_144 };
     applyModelSettings(&c, .{ .max_kv_tokens = 4096 });
     try testing.expectEqual(@as(u64, 4096), c.max_kv_tokens);
-    // Both MLX and Sushi Cooler (ledger archs) must refuse a context past max_kv_tokens as ContextSizeAboveKvTokens,
+    // Sushi Cooler (ledger archs) must refuse a context past max_kv_tokens as ContextSizeAboveKvTokens,
     // never hijacked by ledgerWindowRefusal.
-    for ([_]bool{ false, true }) |on_cooler| {
-        c.cooler.for_test = on_cooler;
+    {
         const kv = launchRefusal(&buf, &c, null, 16384, false) orelse return error.TestExpectedRefusal;
         try testing.expectEqual(error.ContextSizeAboveKvTokens, kv.err);
         try testing.expectEqualStrings("--ctx-size 16384 is above this model's max_kv_tokens 4096, the tokens its requests may hold together; lower --ctx-size or raise max_kv_tokens", kv.line);
@@ -860,7 +859,6 @@ test "a context above an applied max_kv_tokens is refused as the cap, one above 
     // refuse with ContextSizeAboveKvTokens, and values above contextWindow refuse with ContextSizeAboveWindow.
     if (@import("../arch/vtable.zig").ofModelType("qwen4_exp") != null) {
         var cl = ModelConfig{ .model_type = "qwen4_exp", .max_position_embeddings = 262_144 };
-        cl.cooler.for_test = true;
         cl.serve_defaults.context = 200_000;
         applyModelSettings(&cl, .{ .max_kv_tokens = 220_000 });
         const above_kv = launchRefusal(&buf, &cl, null, 250_000, false) orelse return error.TestExpectedRefusal;
@@ -877,7 +875,6 @@ test "a fixed context between serve_defaults.context and the model window is adm
         .max_position_embeddings = 1_048_576,
         .serve_defaults = arch_config.releaseServeDefaults("dsv41"),
     };
-    c.cooler.for_test = true;
     try testing.expect(bills_ledger.ledgerArch(&c));
     try testing.expectEqual(@as(u32, 1_000_000), c.defaultContext());
     try testing.expectEqual(@as(u32, 1_048_576), c.contextWindow());
@@ -1092,7 +1089,6 @@ test "model_load/settings: loop launch flags refuse non-loop arches end-to-end, 
                 .quant_bits = 8,
                 .expert_layout = .exl3_k4,
                 .expert_quant_codebook = cb,
-                .cooler = .{ .for_test = true },
             };
             try testing.expect(arch_flags.supportsLoop(&exl3_cfg));
             stampLoopAvailability(io, &exl3_cfg, qroot);
@@ -1108,7 +1104,6 @@ test "model_load/settings: loop launch flags refuse non-loop arches end-to-end, 
             .model_type = "qwen4_exp",
             .expert_layout = .exl3_k4,
             .expert_quant_codebook = .spec1,
-            .cooler = .{ .for_test = true },
         };
         try testing.expect(arch_flags.supportsLoop(&stq));
         stampLoopAvailability(io, &stq, qroot);
@@ -1138,7 +1133,6 @@ test "replanKvOffloadForHeadroom caps auto slab_pool using post-weights headroom
         .indexer_budget = 2048,
         .indexer_compress_ratio = 4,
         .max_concurrent = 4,
-        .cooler = .{ .for_test = true },
         .kv_offload_active = true,
     };
 
@@ -1191,7 +1185,6 @@ test "replanKvOffloadForHeadroom accounts for streamed expert_cache + workspace 
         .expert_cache_bytes = expert_cache,
         .expert_workspace_bytes = workspace,
         .expert_bounce_bytes = bounce,
-        .cooler = .{ .for_test = true },
         .kv_offload_active = true,
     };
 

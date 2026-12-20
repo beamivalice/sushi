@@ -24,7 +24,6 @@ const split = @import("../unit_split.zig");
 const cooler_call = @import("../cooler_call.zig");
 const pool_mod = @import("pool.zig");
 
-pub const enable_mlx = core.enable_mlx;
 const A = mlx.mlx_array;
 const S = mlx.mlx_stream;
 const V = mlx.mlx_vector_array;
@@ -35,10 +34,8 @@ const gpa = std.heap.c_allocator;
 // `enabled`, `active`, the holds, MLX's allocator at rest and the seal are written in this file alone (lint rule
 // `scope-state`): a span that moves one gives back what it found (`Scope`, `Makers`, `Turn`, `Seal`), on every path.
 
-/// Read once: the engine exists in this process. Off, no call is ever routed here and no kernel is recorded. On from
-/// the first load that is the engine's (`enable`, `hold`), for the life of the process. Always on when MLX is
-/// compiled out (`!enable_mlx`).
-pub var enabled: bool = !enable_mlx;
+/// Always on: Sushi runs exclusively on Sushi Cooler.
+pub var enabled: bool = true;
 
 pub fn enable() void {
     if (comptime split.call_cooler_extern) return cooler_call.call("route_enable", .{});

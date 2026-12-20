@@ -35,7 +35,6 @@ const arch_flags = @import("arch/flags.zig");
 const arch_kv_offload = @import("arch/kv_offload.zig");
 const kv_offload_types = @import("kv_offload/types.zig");
 const arch_serve = @import("arch/handle.zig");
-const cooler_side = @import("cooler_side.zig");
 const residency_policy = @import("billing/residency.zig");
 const update_mod = @import("update.zig");
 const pack_update = @import("pack_update.zig");
@@ -516,7 +515,7 @@ const ModelRowSnapshot = union(enum) {
                 .path = try arena.dupe(u8, entry.path),
                 .model_id = model_id,
                 .model_type = try arena.dupe(u8, config.model_type),
-                .engine = if (@import("arch/handle.zig").onEngine(entry.handle, config)) "cooler" else "mlx",
+                .engine = "cooler",
                 .quantization = quantization,
                 .ctx_str = ctx_str,
                 .caps = try caps.toOwnedSlice(arena),
@@ -968,10 +967,6 @@ fn estimateForPreview(
         } else null;
         probe_cfg.expert_layout = probed orelse .quantized_split;
     }
-    if (comptime @import("builtin").is_test) {
-        const test_on_cooler: ?bool = if (server_state.global_scheduler) |sch| sch.test_on_cooler else runtime_state.shared().server_config.test_on_cooler;
-        if (test_on_cooler) |on| cooler_side.forTest(&probe_cfg, on);
-    }
     const on_ledger = bills_ledger.ledgerArch(&probe_cfg);
 
     const sch_mem_tenths: u32 = if (server_state.global_scheduler) |sch| sch.memory_budget_tenths else 0;
@@ -1025,7 +1020,6 @@ fn estimateForPreview(
             cfg.overrides.max_kv_tokens = o.max_kv_tokens;
             cfg.overrides.yarn_factor = o.yarn_factor;
             cfg.overrides.mtp = o.mtp;
-            cfg.cooler = probe_cfg.cooler;
             @import("settings_resolve.zig").resolveConcurrencyWith(cfg, .{
                 .max_concurrent_flag = runtime_state.shared().max_concurrent_flag,
                 .server_max_concurrent = model_settings.server(settings).max_concurrent,
@@ -1681,7 +1675,7 @@ fn mlxPropsSettings(lm: *LoadedModel) PropsSettings {
     // This model's own tier, the four numbers from one publish.
     const disk = lm.disk_stats.snapshot();
     return .{
-        .engine = if (@import("arch/handle.zig").onEngine(lm.handle, config)) "sushi-cooler" else "mlx",
+        .engine = "sushi-cooler",
         .kv_quant = kv.wireName(),
         .kv_cache = kv_cache,
         // A static-bill load runs the chunk it fixed (D4).
@@ -2783,14 +2777,9 @@ test "models_api: estimateForPreview classifies ledger eligibility across quanti
     const io = t.io;
     const arch_reg = @import("arch/meta.zig");
 
-    const saved_test_cooler = runtime_state.shared().server_config.test_on_cooler;
     const saved_global_sch = server_state.global_scheduler;
-    defer {
-        runtime_state.shared().server_config.test_on_cooler = saved_test_cooler;
-        server_state.global_scheduler = saved_global_sch;
-    }
+    defer server_state.global_scheduler = saved_global_sch;
     server_state.global_scheduler = null;
-    runtime_state.shared().server_config.test_on_cooler = true;
 
     var empty_settings = try model_settings.parse(t.allocator, "{}");
     defer empty_settings.deinit();
@@ -3446,26 +3435,11 @@ test "L-51: /v1/models meta.engine reports cooler for Cooler-served models and m
         .error_name = null,
     };
 
-    cooler_side.forTest(&cfg, true);
     const cooler_row = try renderModelEntry(a, io, &entry);
     defer a.free(cooler_row);
     var p_cooler = try std.json.parseFromSlice(std.json.Value, a, cooler_row, .{});
     defer p_cooler.deinit();
     try testing.expectEqualStrings("cooler", p_cooler.value.object.get("meta").?.object.get("engine").?.string);
-
-    cooler_side.forTest(&cfg, false);
-    const cooler_still = try renderModelEntry(a, io, &entry);
-    defer a.free(cooler_still);
-    var p_cooler_still = try std.json.parseFromSlice(std.json.Value, a, cooler_still, .{});
-    defer p_cooler_still.deinit();
-    try testing.expectEqualStrings("cooler", p_cooler_still.value.object.get("meta").?.object.get("engine").?.string);
-
-    cfg.model_type = "unknown_non_cooler";
-    const mlx_row = try renderModelEntry(a, io, &entry);
-    defer a.free(mlx_row);
-    var p_mlx = try std.json.parseFromSlice(std.json.Value, a, mlx_row, .{});
-    defer p_mlx.deinit();
-    try testing.expectEqualStrings("mlx", p_mlx.value.object.get("meta").?.object.get("engine").?.string);
 }
 
 test "/props fast_model object reflects configured/active/mode and launch-flag precedence" {

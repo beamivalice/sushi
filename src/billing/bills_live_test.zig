@@ -257,7 +257,6 @@ test "the width the scheduler runs a request at is the one its admission bill wa
     const core = @import("../tensor/core.zig");
     _ = @import("../metal.zig").device() catch return error.SkipZigTest;
     var cfg = fixtures.qwen4DeployedTestConfig();
-    @import("../cooler_side.zig").forTest(&cfg, true);
     // One free-RAM reading for the bill and the width: the machine's moves between them.
     const status = @import("../status.zig");
     status.shared().available_mem_override = status.getAvailableMemBytes();
@@ -317,7 +316,6 @@ fn everyArchConfig(fx: *const fixtures.PinFx, out: *[5]ArchCfg) []ArchCfg {
     }
     if (fixtures.archBuilt("dsv41")) {
         out[n] = .{ .name = "dsv-cooler", .cfg = fx.dsv };
-        out[n].cfg.cooler.for_test = true;
         n += 1;
     }
     return out[0..n];
@@ -622,7 +620,6 @@ test "a 64 GB Mac at a declared 59,000 MB serves the 2.75 pack at kv8 to 262,144
         // The first chunk's width, asked with the headroom that admitted the request, on the pack's Cooler load: the
         // reservation's rows are its commit's, so the cache's first growth never steps the width below the admitted one.
         var cooler = cfg;
-        cooler.cooler.for_test = true;
         cooler.expert_quant_codebook = .spec1;
         cooler.trunk_quant = null;
         cooler.quant_bits = 0;
@@ -664,7 +661,6 @@ test "DeepSeek streamed under a declared wired limit reads the limit's floor as 
     if (comptime fixtures.archBuilt("dsv41")) cfg.setOwnConfig(try dsv41_config.parseText(dsv41_config.release_config));
     cfg.serve_defaults = dsv41_config.Config.serveDefaults(model_mod.ServeDefaults);
     cfg.max_position_embeddings = 1_048_576;
-    cfg.cooler.for_test = true;
     cfg.expert_borrow_bytes = 0;
     const MiB: u64 = 1 << 20;
     // r-65's box, the owner's decision: a 128 GB M5 at iogpu.wired_limit_mb=125000 with the default 1 GiB margin and
@@ -1450,8 +1446,6 @@ test "static bill: DSV4.1 admit + requestEnded keeps committed <= budget across 
         cfg.setOwnConfig(try dsv41_config.parseText(dsv41_config.release_config));
         cfg.serve_defaults = dsv41_config.Config.serveDefaults(model_mod.ServeDefaults);
         cfg.max_position_embeddings = 1_048_576;
-        @import("../cooler_side.zig").forTest(&cfg, true);
-        defer @import("../cooler_side.zig").forTest(&cfg, false);
         cfg.prefix_cache.plan.ram = .{ .enabled = true, .bytes = 16 << 30, .source = .flag };
         cfg.prefix_cache.plan.disk = if (sc.disk_on)
             .{ .mode = .cap, .bytes = 20 << 30, .source = .flag }
@@ -1561,8 +1555,6 @@ test "static bill: DSV4.1 admit + requestEnded keeps committed <= budget across 
     drift_cfg.setOwnConfig(try dsv41_config.parseText(dsv41_config.release_config));
     drift_cfg.serve_defaults = dsv41_config.Config.serveDefaults(model_mod.ServeDefaults);
     drift_cfg.max_position_embeddings = 1_048_576;
-    @import("../cooler_side.zig").forTest(&drift_cfg, true);
-    defer @import("../cooler_side.zig").forTest(&drift_cfg, false);
     drift_cfg.prefix_cache.plan.ram = .{ .enabled = true, .bytes = 16 << 30, .source = .flag };
     drift_cfg.prefix_cache.stamped = true;
 
@@ -2199,8 +2191,7 @@ test "issue #469: static_bill.open trims Cooler free pool before measuring heldS
     const cooler_side = @import("../cooler_side.zig");
     cfg.expert_layout = .exl3_k4;
     cfg.expert_quant_codebook = .spec1;
-    cooler_side.forTest(&cfg, true);
-    try t.expect(cooler_side.onEngine(&cfg));
+    try t.expect(cooler_side.formatGap(&cfg) == null);
     cfg.expert_streaming = true;
     cfg.expert_memory_budget_tenths = 20; // 2.0 GiB budget
 
@@ -2252,10 +2243,8 @@ test "issue #483: static_bill.budgetFor/budgetShortfall/open ignore trimmed pre-
 
     var cfg = try model_parse.parseConfigFromJson(t.allocator, @embedFile("../fixtures/model-configs/qwen4_exp.json"));
     defer cfg.deinit(t.allocator);
-    const cooler_side = @import("../cooler_side.zig");
     cfg.expert_layout = .exl3_k4;
     cfg.expert_quant_codebook = .spec1;
-    cooler_side.forTest(&cfg, true);
     cfg.expert_streaming = true;
     cfg.expert_memory_budget_tenths = 0; // RAM-ceiling budget so `budgetFor(before)` sets ledger budget directly
 

@@ -1482,7 +1482,6 @@ test "outcome: normal finish or errored complete detaches without setting cancel
 test "finishSlot trims Cooler pool free list on engine stream" {
     try mlx.requireGpu();
     const trunk = @import("trunk.zig");
-    const cooler_side = @import("cooler_side.zig");
     const mlx_pages = @import("mlx_pages.zig");
 
     const s = mlx.engine.stream();
@@ -1497,7 +1496,6 @@ test "finishSlot trims Cooler pool free list on engine stream" {
     var xfm: trunk.Trunk = undefined;
     xfm.s = s;
     xfm.config = .{};
-    cooler_side.forTest(&xfm.config, true);
 
     var sch = Scheduler.initForTest(testing.io, testing.allocator);
     var model: LoadedModel = undefined;

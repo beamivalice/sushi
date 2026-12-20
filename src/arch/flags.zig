@@ -166,10 +166,7 @@ pub fn archDeclaresLoopExit(model_type: []const u8) bool {
 pub fn supportsLoop(config: *const model.ModelConfig) bool {
     const tag = arch_config.tagOf(config) orelse return false;
     if (!vtable.get(tag).flags.supports_loop) return false;
-    return switch (@import("../cooler_side.zig").sideOf(config)) {
-        .engine => true,
-        .mlx_no_engine, .mlx_gap => false,
-    };
+    return @import("../cooler_side.zig").formatGap(config) == null;
 }
 
 /// True iff this model's architecture supports looped decoding on Sushi Cooler AND adaptive early exit.
@@ -270,8 +267,7 @@ fn rowCapForFit(config: *const model.ModelConfig) ?usize {
     const sv = vtable.get(tag).sched;
     const arch_cap = if (sv.row_cap) |f| f(config) else null;
     const rows: sched_types.CoolerRows = if (sv.cooler_rows) |f| f(config) else .{ .rows = 1 };
-    const on_engine = @import("../cooler_side.zig").onEngine(config);
-    const cap: ?usize = if (!on_engine) arch_cap else if (rows.rows <= 1) 1 else if (arch_cap) |c| @min(c, rows.rows) else rows.rows;
+    const cap: ?usize = if (rows.rows <= 1) 1 else if (arch_cap) |c| @min(c, rows.rows) else rows.rows;
     if (sv.max_concurrent_slots) |mc| return if (cap) |c| @min(c, mc) else mc;
     return cap;
 }

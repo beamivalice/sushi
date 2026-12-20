@@ -2,7 +2,6 @@
 const std = @import("std");
 const arch_config = @import("../arch/config.zig");
 const settings_resolve = @import("../settings_resolve.zig");
-const cooler_side = @import("../cooler_side.zig");
 const model_mod = @import("../model.zig");
 const launch_state = @import("../runtime_state.zig");
 const test_note = @import("../test_note.zig");
@@ -186,7 +185,6 @@ test "issue #469: expertStreamingPlannedSeq honors session-pinned context on str
             .max_position_embeddings = 1_000_000,
             .expert_streaming = true,
         }).withOwnConfig(DsvOwn{});
-        cooler_side.forTest(&ds_cfg, true);
         const status_mod = @import("../status.zig");
         const saved_mem = status_mod.shared().total_mem_override;
         defer status_mod.shared().total_mem_override = saved_mem;
@@ -228,8 +226,6 @@ test "bills_ledger: chooseLedgerPrefillChunk probes b.max first and skips b.min 
         .window = 4096,
         .kv_sources = (@as(u64, 1) << 32) - 1,
     });
-    cooler_side.forTest(&cfg, true);
-    defer cooler_side.forTest(&cfg, false);
 
     const bills_policy = @import("policy.zig");
     const kv = bills_policy.defaultKvBits(&cfg);
@@ -423,8 +419,6 @@ test "bills_ledger: chooseLedgerPrefillChunk deducts the kv_offload slab once an
         .window = 4096,
         .kv_sources = (@as(u64, 1) << 32) - 1,
     });
-    cooler_side.forTest(&cfg, true);
-    defer cooler_side.forTest(&cfg, false);
 
     const bills_policy = @import("policy.zig");
     const kv = bills_policy.defaultKvBits(&cfg);
@@ -509,8 +503,6 @@ test "issue #1156: chooseLedgerPrefillChunk streamed auto-ctx prefers preferred 
         .window = 4096,
         .kv_sources = (@as(u64, 1) << 32) - 1,
     });
-    cooler_side.forTest(&base_cfg, true);
-    defer cooler_side.forTest(&base_cfg, false);
 
     const kv = bills_policy.defaultKvBits(&base_cfg);
     const bounds: ChunkBounds = .{ .min = 512, .max = 8192 };

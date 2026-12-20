@@ -26,7 +26,6 @@ pub const ExpertSource = config_types.ExpertSource;
 pub const Facts = config_types.Facts;
 pub const Repack = config_types.Repack;
 pub const TokenLookup = config_types.TokenLookup;
-pub const Cooler = config_types.Cooler;
 pub const PackLayout = config_types.PackLayout;
 pub const Alias = config_types.Alias;
 pub const ExpertStreamTraits = config_types.ExpertStreamTraits;
@@ -268,11 +267,6 @@ pub fn kvBytesPerToken(config: *const model.ModelConfig) ?u64 {
     const tag = tagOf(config) orelse return null;
     if (vtable.get(tag).config.kv_bytes_per_token) |f| return f(config);
     return null;
-}
-
-pub fn hasCooler(tag: Tag) bool {
-    const vt = vtable.getOpt(tag) orelse return false;
-    return vt.config.has_cooler;
 }
 
 pub fn perLayerRopeTheta(tag: Tag) bool {

@@ -2,11 +2,9 @@
 //! via `arch/vtable.zig` so `src/memory_bill.zig` carries zero architecture names and never
 //! imports `src/arch/registry.zig` or `src/<arch>/*`.
 const std = @import("std");
-const builtin = @import("builtin");
 const model = @import("../model.zig");
 const model_weights = @import("../model_weights.zig");
 const catalog_mod = @import("../checkpoint_catalog.zig");
-const cooler_side = @import("../cooler_side.zig");
 const loop_spec = @import("../loop_spec.zig");
 const meta = @import("meta.zig");
 const handles = @import("handles.zig");
@@ -64,7 +62,6 @@ pub const BillEnv = struct {
     }
 
     pub fn applyToConfig(self: BillEnv, config: *model.ModelConfig) void {
-        applyCoolerSide(config);
         arch_flags.applyLaunchFlagsToConfig(config, self.flag_use);
         for (vtable.all()) |vt| {
             if (vt.memory_bill.apply_config) |f| {
@@ -74,7 +71,6 @@ pub const BillEnv = struct {
     }
 
     pub fn reapplyAfterSolve(self: BillEnv, config: *model.ModelConfig) void {
-        reapplyTestCoolerSide(config);
         arch_flags.applyLaunchFlagsToConfig(config, self.flag_use);
         for (vtable.all()) |vt| {
             if (vt.memory_bill.apply_config) |f| {
@@ -102,18 +98,6 @@ pub fn fillFlagUse(opts: Options, use: *arch_flags.LaunchFlagUse) void {
         if (vt.memory_bill.fill_flag_use) |f| {
             f(&opts.per_arch[@intFromEnum(vt.tag)], use);
         }
-    }
-}
-
-pub fn applyCoolerSide(config: *model.ModelConfig) void {
-    if (comptime builtin.is_test) {
-        cooler_side.forTest(config, true);
-    }
-}
-
-pub fn reapplyTestCoolerSide(config: *model.ModelConfig) void {
-    if (comptime builtin.is_test) {
-        cooler_side.forTest(config, true);
     }
 }
 

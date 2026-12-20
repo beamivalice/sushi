@@ -9,7 +9,6 @@ const model_registry_mod = @import("model_registry.zig");
 const vision_queue = @import("vision_queue.zig");
 const mcp_http_server = @import("mcp/http_server.zig");
 const model_mod = @import("model.zig");
-const cooler_side = @import("cooler_side.zig");
 const expectError = @import("test_expect.zig").expectError;
 
 const ModelRegistry = model_registry_mod.ModelRegistry;
@@ -67,7 +66,7 @@ pub fn otherReadyArenaHoldsShared(cfg_ptr: *const anyopaque) callconv(.c) bool {
                 const ec = e.config orelse continue;
                 if (ec == config) continue;
                 if (config.static_ledger != null and ec.static_ledger == config.static_ledger) continue;
-                if (ec.static_ledger != null or cooler_side.onEngine(ec)) return true;
+                return true;
             }
         } else {
             return true;

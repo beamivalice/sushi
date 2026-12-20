@@ -69,7 +69,7 @@ pub fn snapStaticChunkRung(width: u32) u32 {
 /// on static-bill Cooler loads, the arch's static default (widened up to `min(staticChunkMax, prefillStartWidth)` on
 /// `>= 384 GiB` hosts); otherwise the widest ladder rung at or below `prefillStartWidth`.
 pub fn defaultChunkMaxForMem(config: *const model_mod.ModelConfig, total_mem_bytes: u64) u32 {
-    if (arch_config.hasLedgerTerms(config) and cooler_side.onEngine(config)) {
+    if (arch_config.hasLedgerTerms(config) and cooler_side.formatGap(config) == null) {
         const widest = arch_config.staticChunkMax(config);
         if (widest != 0) {
             const base = arch_config.staticChunkDefault(config);
@@ -194,7 +194,6 @@ pub fn maxConcurrentCapFor(config: *const model_mod.ModelConfig) u32 {
     const cap: ?usize = blk: {
         const vt = arch_vtable.ofModelType(config.model_type) orelse break :blk null;
         const arch_cap = if (vt.sched.row_cap) |f| f(config) else null;
-        if (!cooler_side.onEngine(config)) break :blk arch_cap;
         const rows = if (vt.sched.cooler_rows) |f| f(config).rows else 1;
         break :blk @min(arch_cap orelse rows, rows);
     };

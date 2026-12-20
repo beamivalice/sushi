@@ -24,7 +24,6 @@ test "issue 105: a raised --wired-margin-gib lowers the declared ceiling only, s
     config.setOwnConfig(try dsv41_config.parseText(dsv41_config.release_config));
     config.serve_defaults = dsv41_config.Config.serveDefaults(model_mod.ServeDefaults);
     config.max_position_embeddings = 1_048_576;
-    config.cooler.for_test = true;
     config.expert_borrow_bytes = 0;
     const MiB: u64 = 1 << 20;
     const GiB: u64 = 1 << 30;
@@ -288,7 +287,6 @@ test "DeepSeek's unlent bill is what a Cooler request's forwards take from the p
     config.setOwnConfig(try dsv41_config.parseText(dsv41_config.release_config));
     config.serve_defaults = dsv41_config.Config.serveDefaults(model_mod.ServeDefaults);
     config.max_position_embeddings = 1_048_576;
-    config.cooler.for_test = true;
     const c = dsv41_config.ofPtr(&config).?;
     // The served warm's widest request on the M5 at --ssd-budget-gb 95 (r-62): 8,193 tokens at 8192-row chunks.
     const seq: u64 = 8193;
@@ -599,7 +597,6 @@ test "DeepSeek's Cooler request bill carries its one margin once, not once in th
     config.setOwnConfig(try dsv41_config.parseText(dsv41_config.release_config));
     config.serve_defaults = dsv41_config.Config.serveDefaults(model_mod.ServeDefaults);
     config.max_position_embeddings = 1_048_576;
-    config.cooler.for_test = true;
     const c = dsv41_config.ofPtr(&config).?;
     for ([_]u64{ 100, 9_000, 225_000, 1_000_000 }) |seq| for ([_]u64{ 512, 2048 }) |chunk| {
         const stored = c.stateReservedBytes(true, seq + 2048) + c.stateFixedBytes(config.drafterOn()) + dsv41_bill.checkpointReserve(&config, seq, chunk);
@@ -619,7 +616,6 @@ test "DeepSeek's request bill prices its decode forward at the reply's end, not 
     config.setOwnConfig(try dsv41_config.parseText(dsv41_config.release_config));
     config.serve_defaults = dsv41_config.Config.serveDefaults(model_mod.ServeDefaults);
     config.max_position_embeddings = 1_048_576;
-    config.cooler.for_test = true;
     const c = dsv41_config.ofPtr(&config).?;
     const seq: u64 = 64;
     const reply: u32 = 1_000_000;
@@ -664,7 +660,6 @@ test "DeepSeek: an image encode on a Cooler load reads the headroom a forward of
     var config = model_mod.ModelConfig{ .model_type = "deepseek_v41", .expert_streaming = true, .stream_mtp_head = true };
     config.setOwnConfig(try dsv41_config.parseText(dsv41_config.release_config));
     config.serve_defaults = dsv41_config.Config.serveDefaults(model_mod.ServeDefaults);
-    config.cooler.for_test = true;
     const ceiling: u64 = 40 * gb;
     const active: u64 = 30 * gb;
     // The engine keeps a prefill's scratch as free buffers past the decode pool.
@@ -794,7 +789,6 @@ fn residentPack(lend: bool) !model_mod.ModelConfig {
     config.setOwnConfig(try dsv41_config.parseText(dsv41_config.release_config));
     config.serve_defaults = dsv41_config.Config.serveDefaults(model_mod.ServeDefaults);
     config.max_position_embeddings = 1_048_576;
-    config.cooler.for_test = true;
     config.expert_cache_bytes = 111_400_000_000;
     config.expert_borrow_bytes = if (lend) dsv41_borrow.plannedBytes(dsv41_config.ofPtr(&config).?, true, config.expert_cache_bytes) - 3_540_000_000 else 0;
     return config;
@@ -874,7 +868,6 @@ test "DeepSeek: a request bound to its last row bills its stores whole at the fi
     var config = model_mod.ModelConfig{ .model_type = "deepseek_v41", .expert_streaming = true, .stream_mtp_head = true };
     config.setOwnConfig(try dsv41_config.parseText(dsv41_config.release_config));
     config.serve_defaults = dsv41_config.Config.serveDefaults(model_mod.ServeDefaults);
-    config.cooler.for_test = true;
     const c = dsv41_config.ofPtr(&config).?;
     const end: u32 = 9000;
     var room: @import("../kv_cache.zig").Room = .{};
@@ -891,7 +884,6 @@ test "DeepSeek: warmNeedBytes covers warmRequestBill with DSpark on Cooler" {
     var config = model_mod.ModelConfig{ .model_type = "deepseek_v41", .expert_streaming = true, .stream_mtp_head = true };
     config.setOwnConfig(try dsv41_config.parseText(dsv41_config.release_config));
     config.serve_defaults = dsv41_config.Config.serveDefaults(model_mod.ServeDefaults);
-    config.cooler.for_test = true;
     const floor: u64 = bills_policy.PREFILL_CHUNK_LADDER[bills_policy.PREFILL_CHUNK_LADDER.len - 1];
     const req = bills.warmRequestBill(&config, bills_policy.defaultKvBits(&config), floor, true);
     const need = bills_ledger.warmNeedBytes(&config);
@@ -1604,7 +1596,6 @@ test "DeepSeek ablation bills the unfused Engram and expanded stream" {
 test "DeepSeek ablation reserves eager storage beside a mounted plain arena" {
     var config: model_mod.ModelConfig = .{ .model_type = "deepseek_v41", .expert_resident = true, .stream_mtp_head = true, .static_prefill_chunk = 2048 };
     config.setOwnConfig(try dsv41_config.releaseStqForTest());
-    config.cooler.for_test = true;
     const c = dsv41_config.ofPtr(&config).?;
     const bill = dsv41_bill.requestBill;
     try std.testing.expect(bill(&config, 2048, 64, 16, 2048, .{ .ablated = true }).? > bill(&config, 2048, 64, 16, 2048, .{}).?);
@@ -1992,7 +1983,6 @@ test "DeepSeek CE-2 hoist monotonicity: ablationWorkspace and requestBillWith co
         .max_concurrent = 1,
     };
     config.setOwnConfig(try dsv41_config.releaseStqForTest());
-    config.cooler.for_test = true;
     const c = dsv41_config.ofPtr(&config).?;
 
     // Witness B (prefill): chunk=512 at prompt=132096 must cover chunk #256 at seq=131072 (both ablated & plain),
@@ -2030,7 +2020,6 @@ test "DeepSeek CE-5 & Opts 4-5: ablationWorkspace clamps eff_block <= max_block,
         .max_concurrent = 4,
     };
     config.setOwnConfig(try dsv41_config.releaseStqForTest());
-    config.cooler.for_test = true;
     const c = dsv41_config.ofPtr(&config).?;
     var l: @import("../billing/ledger.zig").Ledger = .{};
     l.served_context.store(4620, .release);
@@ -2081,7 +2070,6 @@ test "splithunt #1095: ablationWorkspace covers grouped copy-draft verify batche
         .max_concurrent = 2,
     };
     config.setOwnConfig(try dsv41_config.releaseStqForTest());
-    config.cooler.for_test = true;
     const c = dsv41_config.ofPtr(&config).?;
     try t.expectEqual(@as(u32, 5), c.dspark.block);
 
@@ -2116,7 +2104,6 @@ test "dsv41 bill: resident NAX ablationWorkspace covers 192-row joined verify" {
         .max_concurrent = 32,
     };
     config.setOwnConfig(try dsv41_config.releaseStqForTest());
-    config.cooler.for_test = true;
     const c = dsv41_config.ofPtr(&config).?;
     var l: @import("../billing/ledger.zig").Ledger = .{};
     l.served_context.store(4620, .release);
@@ -2636,8 +2623,6 @@ test "issue #1147: 42 GiB streamed DeepSeek-V4.1 2.7bpw keeps 2048 chunk instead
     cfg.expert_hidden = own.moe_inter;
     cfg.max_position_embeddings = 1_048_576;
     cfg.serve_defaults = dsv41_config.Config.serveDefaults(model_mod.ServeDefaults);
-    @import("../cooler_side.zig").forTest(&cfg, true);
-    defer @import("../cooler_side.zig").forTest(&cfg, false);
 
     // 48 GB Mac / 42 GiB budget with 2.7bpw pack geometry (~559 MB/slot across 40 MoE layers).
     const layers: u64 = cfg.expertLayerCount();
@@ -2847,8 +2832,6 @@ test "issue #1207: streamed DSv4.1 STQ tail-aliasing lets --memory-budget-gb mat
     cfg.expert_hidden = own.moe_inter;
     cfg.max_position_embeddings = 1_048_576;
     cfg.serve_defaults = dsv41_config.Config.serveDefaults(model_mod.ServeDefaults);
-    @import("../cooler_side.zig").forTest(&cfg, true);
-    defer @import("../cooler_side.zig").forTest(&cfg, false);
 
     // Exact #1207 pack geometry: DeepSeek-V4.1-Flash-1214-Sushi-STQ-1.75bpw on M5 Max 64 GB (55.9 GiB ceiling),
     // ~285 MiB/slot across 40 MoE layers, trunk ~11.0 GiB (including DSpark + Engram), 384 routed experts.
@@ -3149,8 +3132,6 @@ test "dual-budget Fix 1B: DSv4.1 STQ 2.7bpw sweep from min_tenths to 64.0 GiB is
     cfg.expert_hidden = own.moe_inter;
     cfg.max_position_embeddings = 1_048_576;
     cfg.serve_defaults = dsv41_config.Config.serveDefaults(model_mod.ServeDefaults);
-    @import("../cooler_side.zig").forTest(&cfg, true);
-    defer @import("../cooler_side.zig").forTest(&cfg, false);
 
     // 2.7bpw STQ geometry (~559 MB/slot across 40 MoE layers, trunk ~10.1 GiB).
     const layers: u64 = cfg.expertLayerCount();

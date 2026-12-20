@@ -596,7 +596,6 @@ pub fn run(a: std.mem.Allocator, io: std.Io, raw_opts: Options, sink: ?Sink) !Su
         run_cfg.expert_source_dir = try a.dupe(u8, opts.pack_dir);
         run_cfg.test_skip_warm = true;
         run_cfg.loop.spec = .{};
-        host.cooler_side.forTest(&run_cfg, true);
 
         var weights = try host.model_weights.loadWeightsForConfig(io, a, opts.pack_dir, &run_cfg, false);
         defer weights.deinit();
@@ -612,7 +611,7 @@ pub fn run(a: std.mem.Allocator, io: std.Io, raw_opts: Options, sink: ?Sink) !Su
 
         // Attach live LoRA explicitly (never folded_trunk) so calibration observes true live-LoRA activations.
         // Trunk.init's LoadScope already reset `own_weights = false`; re-enable it for `bindLoopAdapter`'s
-        // `owned_weights` wraps when running inside pure-Cooler `bento` (`enable_mlx = false`).
+        // `owned_weights` wraps when running inside pure-Cooler `bento`.
         {
             const prev_own_weights = cooler_ops.eng.ownWeights();
             cooler_ops.eng.setOwnWeights(true);

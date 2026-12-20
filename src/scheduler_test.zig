@@ -2587,7 +2587,6 @@ test "ensureLoaded: a load whose files fail to read stores the failure only on a
     const target = try reg.registerStub("b", dir, 10);
     var sch = submitTestScheduler(testing.allocator, 1);
     sch.registry = reg;
-    sch.test_on_cooler = null;
 
     // Another request loads the model while this one reads its files, which no longer read.
     const Meanwhile = struct {
@@ -2733,7 +2732,6 @@ fn coldLoadTestScheduler(reg: *ModelRegistry) Scheduler {
     sch.mtp = null;
     sch.kv_quant = null;
     sch.ctx_size_flag = 0;
-    sch.test_on_cooler = null;
     sch.primary_model_dir = "";
     sch.ssm_checkpoint_stride = 0;
     sch.ssm_checkpoint_max = 0;
@@ -4330,12 +4328,10 @@ test "loopGuardTick defers thinkBoundTick and closeThoughtOnLoop during hosted t
 
 test "allowsHostedNarrow rejects Cooler loads without plans and rejects drafter diag or oversized copy rows" {
     const allocator = testing.allocator;
-    const cooler_side = @import("cooler_side.zig");
     const registry = @import("arch/registry.zig");
 
     if (comptime @hasField(registry.Tag, "qwen4")) {
         var cfg: ModelConfig = .{ .model_type = "qwen4_exp" };
-        cooler_side.forTest(&cfg, true);
         var trunk_q = testTrunk("qwen4_exp");
         trunk_q.config = cfg;
         trunk_q.s = mlx.engine.stream();
@@ -4354,7 +4350,6 @@ test "allowsHostedNarrow rejects Cooler loads without plans and rejects drafter 
         const dsv41_plan = @import("dsv41/dsv41_plan.zig");
         const core = @import("tensor/core.zig");
         var cfg: ModelConfig = .{ .model_type = "deepseek_v41" };
-        cooler_side.forTest(&cfg, true);
         var trunk_d = testTrunk("deepseek_v41");
         trunk_d.config = cfg;
         trunk_d.s = mlx.engine.stream();
@@ -5851,7 +5846,6 @@ test "R3S-11: live_unflushed idle park does not starve tiers_declined rearm chec
 test "releaseRequestState frees Cooler slot KV, SSM/QSA, and Generator GPU state and trims pool before drainSlots" {
     try mlx.requireGpu();
     const ta = testing.allocator;
-    const cooler_side = @import("cooler_side.zig");
     const ledger_mod = @import("billing/ledger.zig");
     const qsa_state = @import("qwen4/qwen4_qsa_state.zig");
 
@@ -5879,7 +5873,6 @@ test "releaseRequestState frees Cooler slot KV, SSM/QSA, and Generator GPU state
         .expert_layout = .exl3_k4,
         .expert_quant_codebook = .spec1,
     };
-    cooler_side.forTest(&cfg, true);
     cfg.static_ledger = &led;
 
     var reg = try ModelRegistry.init(ta, testing.io, null, 2, 0, null);

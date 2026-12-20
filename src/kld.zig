@@ -457,9 +457,6 @@ pub fn loadModel(io: std.Io, allocator: std.mem.Allocator, opts: Options) !*Load
         return error.LaunchFlagUnsupported;
     }
     applyKldModelSettings(io, allocator, &self.config, opts);
-    if (opts.force_cooler) {
-        cooler_side.forTest(&self.config, true);
-    }
     if (opts.test_skip_warm) self.config.test_skip_warm = true;
     // `kld` runs on the Sushi Cooler engine (`qwen4_cooler`/`dsv41` `coolerGap` is null there), exactly like `serve`,
     // so `arch_flags.supportsLoop` is true on a loop-capable arch and `applyModelSettings`'s
@@ -505,7 +502,7 @@ pub fn loadModel(io: std.Io, allocator: std.mem.Allocator, opts: Options) !*Load
         });
     }
 
-    if (!cooler_side.onEngine(&self.config)) return error.CoolerRequired;
+    if (cooler_side.formatGap(&self.config) != null) return error.CoolerRequired;
 
     self.tok = try tokenizer_mod.loadTokenizer(io, allocator, opts.model_dir);
     errdefer self.tok.deinit();

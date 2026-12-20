@@ -1097,8 +1097,8 @@ test "bill pin: prefillMemoryNeeded" {
 
 test "bill pin: prefillTransientReserve and prefillTransientReserveAtKv" {
     try fixtures.pinConfigs("prefillTransientReserve", &.{
-        913670144, 1919737856, 3841163264, 5510291456, 912621568, 1751965696, 3832774656, 5342519296,
-        588627968, 589283328, 2782396416, 2783182848, 588627968, 589283328, 2782396416, 2783182848,
+        912883712, 1505280000, 3790831616, 4369645568, 911835136, 1371062272, 3782443008, 4235427840,
+        588627968, 589283328,  2782396416, 2783182848, 588627968, 589283328,  2782396416, 2783182848,
     }, struct {
         fn run(c: *const fixtures.PinCfg, g: *fixtures.PinGot) void {
             for (fixtures.pin_bits) |b| for ([_]u64{ 512, 4096 }) |chunk| {
@@ -1111,10 +1111,10 @@ test "bill pin: prefillTransientReserve and prefillTransientReserveAtKv" {
 
 test "bill pin: the per-forward scratch terms" {
     try fixtures.pinConfigs("scratchTerms", &.{
-        0, 0, 0, 4231168, 350000, 0, 0, 0,
-        134217728, 431128576, 0, 0, 0, 134217728, 813694976, 0,
-        0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0,
+        0,         0,         0, 4231168, 280000,    0, 0, 0,
+        134217728, 323608576, 0, 0,       0,         134217728, 612368384, 0,
+        0,         0,         0, 0,       0,         0, 0, 0,
+        0,         0,         0, 0,       0,         0,
     }, struct {
         fn run(c: *const fixtures.PinCfg, g: *fixtures.PinGot) void {
             for ([_]u64{ 1, 512, 4096 }) |fwd| {
@@ -1180,8 +1180,8 @@ test "bill pin: sushiContextBytesAt and the max-context search" {
     defer launch_state.shared().server_config.max_context_size = saved;
     launch_state.shared().server_config.max_context_size = 100_000;
     try fixtures.pinConfigs("maxSushiContext", &.{
-        4714696320, 512, 1048576, 1048576, 200000, 885282880, 512, 1048576,
-        1048576, 200000,
+        4095757408, 512, 1048576, 1048576, 200000, 885282880, 512, 1048576,
+        1048576,    200000,
     }, struct {
         fn run(c: *const fixtures.PinCfg, g: *fixtures.PinGot) void {
             const at = bills_ledger.sushiContextBytesAt(c, 100_000, 8);
@@ -1221,7 +1221,7 @@ test "bill pin: loadServingBill" {
 }
 
 test "bill pin: memoryContextAt and memoryContextAtChunk" {
-    try fixtures.pinConfigs("memoryContextAt", &.{ 1048576, 1048576, 466432, 466432, 1075751, 1075751, 1075751, 1075751 }, struct {
+    try fixtures.pinConfigs("memoryContextAt", &.{ 1048576, 1048576, 565240, 565240, 1075751, 1075751, 1075751, 1075751 }, struct {
         fn run(c: *const fixtures.PinCfg, g: *fixtures.PinGot) void {
             for ([_][2]u64{ .{ 100 * fixtures.pin_gib, 60 * fixtures.pin_gib }, .{ 32 * fixtures.pin_gib, 20 * fixtures.pin_gib } }) |m| {
                 g.add(bills_ledger.memoryContextAt(c, m[0], m[1]));
@@ -1282,11 +1282,11 @@ test "bill pin: clampedPrefixCacheMem and ssdFirstPrefixCacheMem" {
 
 test "bill pin: planHotCache" {
     try fixtures.pinConfigs("planHotCache", &.{
-        8192, 512, 913670144, 1760098304, 40275904512, 1024, 512, 913670144,
-        1760098304, 40275904512, 8192, 512, 913670144, 1760098304, 2147483648, 1024,
-        512, 913670144, 1760098304, 2147483648, 8192, 512, 588627968, 95303744,
-        42265741248, 1024, 512, 588627968, 95303744, 42265741248, 8192, 512,
-        588627968, 95303744, 2147483648, 1024, 512, 588627968, 95303744, 2147483648,
+        8192,        512,        912883712,  1760098304, 40276690944, 1024,      512,        912883712,
+        1760098304,  40276690944, 8192,      512,        912883712,   1760098304, 2147483648, 1024,
+        512,         912883712,  1760098304, 2147483648, 8192,        512,       588627968,  95303744,
+        42265741248, 1024,       512,        588627968,  95303744,    42265741248, 8192,     512,
+        588627968,   95303744,   2147483648, 1024,       512,         588627968, 95303744,   2147483648,
     }, struct {
         fn run(c: *const fixtures.PinCfg, g: *fixtures.PinGot) void {
             for ([_]u64{ 0, 2 * fixtures.pin_gib }) |req| for ([_]u32{ 0, 1024 }) |over| {
@@ -1339,8 +1339,8 @@ test "bill pin: the unnamed hot-cache ask" {
 
 test "bill pin: oneSessionEntryBytes and oneSessionFor" {
     try fixtures.pinConfigs("oneSession", &.{
-        2251204608, 2251204608, 36519969280, 5355961856, 1073741824, 2251204608, 96290880, 96290880,
-        40631723968, 1244207168, 1073741824, 96290880,
+        2251204608,  2251204608, 37273739264, 4602191872, 1073741824, 2251204608, 96290880, 96290880,
+        40631723968, 1244207168, 1073741824,  96290880,
     }, struct {
         fn run(c: *const fixtures.PinCfg, g: *fixtures.PinGot) void {
             g.add(bills_ledger.oneSessionEntryBytes(c, 8, 100_000, 1024));
@@ -1370,24 +1370,24 @@ test "bill pin: reservedCacheTokens" {
 
 test "bill pin: prefillRequestTerms" {
     try fixtures.pinConfigs("prefillRequestTerms", &.{
-        53790720, 11796480, 115642368, 0, 0, 98304, 0, 16,
-        2048000, 53790720, 12779520, 115642368, 0, 0, 106496, 10485760,
-        16, 2048000, 53790720, 11796480, 0, 66846720, 0, 98304,
-        0, 16, 2048000, 53790720, 12779520, 231284736, 0, 0,
-        106496, 10485760, 16, 2048000, 101253120, 11796480, 115642368, 0,
-        0, 98304, 0, 16, 2048000, 101253120, 12779520, 115642368,
-        0, 0, 106496, 10485760, 16, 2048000, 101253120, 11796480,
-        0, 125829120, 0, 98304, 0, 16, 2048000, 101253120,
-        12779520, 231284736, 0, 0, 106496, 10485760, 16, 2048000,
-        84811776, 245366784, 346927104, 0, 0, 98304, 0, 20,
-        134217728, 84811776, 265814016, 346927104, 0, 0, 106496, 217579520,
-        20, 134217728, 84811776, 245366784, 346927104, 783360000, 65280000, 98304,
-        0, 20, 134217728, 84811776, 265814016, 462569472, 0, 0,
-        106496, 217579520, 20, 134217728, 153354240, 245366784, 346927104, 0,
-        0, 98304, 0, 20, 134217728, 153354240, 265814016, 346927104,
-        0, 0, 106496, 217579520, 20, 134217728, 153354240, 245366784,
-        346927104, 1474560000, 122880000, 98304, 0, 20, 134217728, 153354240,
-        265814016, 462569472, 0, 0, 106496, 217579520, 20, 134217728,
+        57968640,  12533760,  115642368, 0,          0,        98304,     0,         16,
+        2048000,   57968640,  13578240,  115642368,  0,        0,         106496,    11141120,
+        16,        2048000,   57968640,  12533760,   0,        66846720,  0,         98304,
+        0,         16,        2048000,   57968640,   13578240, 231284736, 0,         0,
+        106496,    11141120,  16,        2048000,    109117440, 12533760, 115642368, 0,
+        0,         98304,     0,         16,         2048000,  109117440, 13578240,  115642368,
+        0,         0,         106496,    11141120,   16,       2048000,   109117440, 12533760,
+        0,         125829120, 0,         98304,      0,        16,        2048000,   109117440,
+        13578240,  231284736, 0,         0,          106496,   11141120,  16,        2048000,
+        139751424, 255688704, 346927104, 0,          0,        98304,     0,         16,
+        134217728, 139751424, 276996096, 346927104,  0,        0,         106496,    226721792,
+        16,        134217728, 139751424, 255688704,  346927104, 783360000, 65280000, 98304,
+        0,         16,        134217728, 139751424,  276996096, 462569472, 0,        0,
+        106496,    226721792, 16,        134217728,  263061504, 255688704, 346927104, 0,
+        0,         98304,     0,         16,         134217728, 263061504, 276996096, 346927104,
+        0,         0,         106496,    226721792,  16,       134217728, 263061504, 255688704,
+        346927104, 1474560000, 122880000, 98304,     0,        16,        134217728, 263061504,
+        276996096, 462569472, 0,         0,          106496,   226721792, 16,        134217728,
         0, 0, 0, 0, 0, 0, 0, 20,
         0, 0, 0, 0, 0, 0, 0, 0,
         20, 0, 0, 0, 0, 0, 0, 0,
@@ -1426,8 +1426,8 @@ test "bill pin: prefillRequestTerms" {
 
 test "bill pin: growCoexistBytes and the eval-window terms" {
     try fixtures.pinConfigs("growCoexist", &.{
-        0, 0, 491520000, 0, 409600000, 4915200000, 1, 16,
-        20, 0, 0, 491520000, 0, 409600000, 4915200000, 4,
+        0,  0, 491520000, 0, 409600000, 4915200000, 1, 16,
+        16, 0, 0,         491520000, 0, 409600000, 4915200000, 4,
         16, 16,
     }, struct {
         fn run(c: *const fixtures.PinCfg, g: *fixtures.PinGot) void {
@@ -1443,14 +1443,14 @@ test "bill pin: growCoexistBytes and the eval-window terms" {
 
 test "bill pin: prefillNeededAtChunk" {
     try fixtures.pinConfigs("prefillNeededAtChunk", &.{
-        1158825784, 1170302776, 929714176, 1285945144, 1473342784, 1484819776, 1290853696, 1600462144,
-        1215760184, 1227237176, 927666176, 1342879544, 1530277184, 1541754176, 1288805696, 1657396544,
-        4511442560, 4804808320, 3613842560, 4949361280, 6355523072, 6653066752, 5457923072, 6797619712,
-        5838874240, 6132240000, 4149274240, 6276792960, 7713428992, 8010972672, 6023828992, 8155525632,
-        710403216, 710403216, 663970960, 710403216, 975791248, 975791248, 975791248, 975791248,
-        710403216, 710403216, 663970960, 710403216, 975791248, 975791248, 975791248, 975791248,
-        888903744, 888903744, 888903744, 888903744, 1969166400, 1969166400, 1969166400, 1969166400,
-        888903744, 888903744, 888903744, 888903744, 1969166400, 1969166400, 1969166400, 1969166400,
+        1430451440, 1442645232, 1201528832, 1558287600, 1743693440, 1755887232, 1561204352, 1871529600,
+        1491072240, 1503266032, 1203167232, 1618908400, 1804314240, 1816508032, 1562842752, 1932150400,
+        3924315232, 4172352608, 3206235232, 4287994976, 5378793472, 5626830848, 4660713472, 5742473216,
+        5065407584, 5313444960, 3713727584, 5429087328, 6519885824, 6767923200, 5168205824, 6883565568,
+        710403216,  710403216,  663970960,  710403216,  975791248,  975791248,  975791248,  975791248,
+        710403216,  710403216,  663970960,  710403216,  975791248,  975791248,  975791248,  975791248,
+        888903744,  888903744,  888903744,  888903744,  1969166400, 1969166400, 1969166400, 1969166400,
+        888903744,  888903744,  888903744,  888903744,  1969166400, 1969166400, 1969166400, 1969166400,
     }, struct {
         fn run(c: *const fixtures.PinCfg, g: *fixtures.PinGot) void {
             for ([_]u64{ 1000, 100_000 }) |seq| for (fixtures.pin_bits) |b| for ([_]u64{ 512, 2048 }) |chunk| for (fixtures.pinWarms()) |w|
@@ -1460,7 +1460,7 @@ test "bill pin: prefillNeededAtChunk" {
 }
 
 test "bill pin: defaultRequestBill" {
-    try fixtures.pinConfigs("defaultRequestBill", &.{ 546347013, 2019794596 }, struct {
+    try fixtures.pinConfigs("defaultRequestBill", &.{ 815323140, 2019794596 }, struct {
         fn run(c: *const fixtures.PinCfg, g: *fixtures.PinGot) void {
             g.add(bills.defaultRequestBill(c));
         }
@@ -1493,12 +1493,11 @@ test "bill: a checkpoint's pooled-bank copy is priced at any row count the max-c
 test "bill: commitTrimBytesForHold prices MTP head QSA serially with trunk QSA handoff" {
     if (!fixtures.archBuilt("qwen4")) return error.SkipZigTest;
     var cfg = fixtures.qwen4ExpLive364kConfig();
-    cooler_side.forTest(&cfg, true);
     cfg.expert_layout = .exl3_k4;
     cfg.expert_quant_codebook = .spec1;
     cfg.trunk_quant = null;
     cfg.quant_bits = 0;
-    try testing.expect(cooler_side.onEngine(&cfg));
+    try testing.expect(cooler_side.formatGap(&cfg) == null);
     const ratio: u64 = @max(cfg.indexer_compress_ratio, 1);
     const hold: trunk.Hold = .{ .reserve = 4096, .end = 4096 };
     const blocks: u64 = hold.end / ratio;
@@ -1539,7 +1538,7 @@ test "bill: commitTrimBytesForHold prices MTP head QSA serially with trunk QSA h
 test "bill pin: chooseRequestPrefillChunk and requestPrefillPick" {
     try fixtures.pinConfigs("chooseRequestPrefillChunk", &.{
         4096, 4096, 4096, 2048, 4096, 4096, 4096, 2048,
-        2048, 1024, 2048, 2048, 4096, 4096, 4096, 2048,
+        2048, 2048, 2048, 2048, 4096, 4096, 4096, 2048,
         2048, 2048, 2048, 2048, 2048, 2048, 2048, 2048,
         2048, 2048, 2048, 2048, 2048, 2048, 2048, 2048,
     }, struct {
@@ -1578,13 +1577,13 @@ test "bill pin: rungWidth" {
 
 test "bill pin: prefillChunkCost and the adaptive width" {
     try fixtures.pinConfigs("adaptivePrefillWidth", &.{
-        1927602176, 5573206016, 512, 512, 0, 1, 512, 512,
-        0, 1, 512, 1024, 0, 0, 2048, 2048,
-        0, 0, 512, 1024, 0, 0, 2048, 4096,
-        0, 0, 1, 1, 680443904, 2877964288, 512, 512,
-        0, 0, 1024, 1024, 0, 1, 512, 1024,
-        0, 0, 2048, 4096, 0, 0, 512, 1024,
-        0, 0, 2048, 4096, 0, 0, 1, 1,
+        3315781632, 6180147200, 512, 512, 0, 1, 512, 512,
+        0,          1,          512, 1024, 0, 0, 2048, 2048,
+        0,          0,          512, 1024, 0, 0, 2048, 4096,
+        0,          0,          1,   1,    680443904, 2877964288, 512, 512,
+        0,          0,          1024, 1024, 0, 1, 512, 1024,
+        0,          0,          2048, 4096, 0, 0, 512, 1024,
+        0,          0,          2048, 4096, 0, 0, 1,   1,
     }, struct {
         fn run(c: *const fixtures.PinCfg, g: *fixtures.PinGot) void {
             for ([_]u64{ 512, 4096 }) |width| g.add(bills_policy.prefillChunkCost(c, 8, width, 100_000, .{}));
@@ -1613,12 +1612,12 @@ test "bill pin: admissionAvailable and prefillHeadroomFrom" {
 test "bill pin: creditedAdmissionBill and its verdict" {
     try fixtures.pinConfigs("creditedAdmissionBill", &.{
         10737418240, 12884901888, 5368709120, 3221225472, 1024, 1, 1, 0,
-        2147483648, 12884901888, 10737418240, 5368709120, 3221225472, 1024, 0, 1,
-        1, 2147483648, 12884901888, 11811160064, 5368709120, 3221225472, 1024, 0,
-        1, 1, 2147483648, 146276352, 10737418240, 12884901888, 0, 0,
-        1024, 1, 1, 0, 0, 12884901888, 10737418240, 0,
-        0, 1024, 0, 0, 2, 0, 12884901888, 11811160064,
-        0, 0, 1024, 0, 0, 2, 0, 0,
+        2147483648,  12884901888, 10737418240, 5368709120, 3221225472, 1024, 0, 1,
+        1,           2147483648,  12884901888, 11811160064, 5368709120, 3221225472, 1024, 0,
+        1,           1,           2147483648,  157827456,   10737418240, 12884901888, 0, 0,
+        1024,        1,           1,           0,           0,           12884901888, 10737418240, 0,
+        0,           1024,        0,           0,           2,           0,           12884901888, 11811160064,
+        0,           0,           1024,        0,           0,           2,           0,           0,
     }, struct {
         fn run(c: *const fixtures.PinCfg, g: *fixtures.PinGot) void {
             for ([_][2]u64{ .{ 10 * fixtures.pin_gib, 12 * fixtures.pin_gib }, .{ 12 * fixtures.pin_gib, 10 * fixtures.pin_gib }, .{ 12 * fixtures.pin_gib, 11 * fixtures.pin_gib } }) |m| {
@@ -1803,11 +1802,11 @@ test "the Sushi resident bill prices affine, dense BF16, and trellis coarse rera
     const pool_class = @import("../tensor/pool_class.zig");
     const coarse3_pool = pool_class.poolBytes(128 * 64 * 3 / 8) + 2 * pool_class.poolBytes(128 * (64 / 64) * 2);
     const coarse2_pool = pool_class.poolBytes(128 * 64 * 2 / 8) + 2 * pool_class.poolBytes(128 * (64 / 64) * 2);
-    // Affine (off-Cooler gap), dense BF16 (Cooler pool-class), and 4D STQ trellis heads all bill at the configured coarse width.
-    try testing.expectEqual(coarse3, bills_policy.rerankCoarseBill(non_stq, &affine_cfg, true, 3));
-    try testing.expectEqual(coarse3, bills_policy.rerankCoarseBill(trellis, &affine_cfg, true, 3));
+    // Affine, dense BF16, and 4D STQ trellis heads all bill their Cooler pool size classes at the configured coarse width.
+    try testing.expectEqual(coarse3_pool, bills_policy.rerankCoarseBill(non_stq, &affine_cfg, true, 3));
+    try testing.expectEqual(coarse3_pool, bills_policy.rerankCoarseBill(trellis, &affine_cfg, true, 3));
     try testing.expectEqual(coarse3_pool, bills_policy.rerankCoarseBill(non_stq, &bf16_cfg, true, 3));
-    try testing.expectEqual(coarse2, bills_policy.rerankCoarseBill(trellis, &affine_cfg, true, 2));
+    try testing.expectEqual(coarse2_pool, bills_policy.rerankCoarseBill(trellis, &affine_cfg, true, 2));
     try testing.expectEqual(coarse2_pool, bills_policy.rerankCoarseBill(non_stq, &bf16_cfg, true, 2));
     try testing.expectEqual(@as(u64, 0), bills_policy.rerankCoarseBill(non_stq, &affine_cfg, false, 3));
     try testing.expectEqual(@as(u64, 0), bills_policy.rerankCoarseBill(trellis, &affine_cfg, false, 3));
@@ -1826,7 +1825,6 @@ test "on a Cooler load the coarse rerank head is billed as the pool holds it, ea
     const packed3 = rows * 2560 * 3 / 8;
     const packed2 = rows * 2560 * 2 / 8;
     const side = rows * (2560 / 64) * 2;
-    @import("../cooler_side.zig").forTest(&config, true);
     const pool_class = @import("../tensor/pool_class.zig");
     const held3 = pool_class.poolBytes(packed3) + 2 * pool_class.poolBytes(side);
     const held2 = pool_class.poolBytes(packed2) + 2 * pool_class.poolBytes(side);
@@ -1839,7 +1837,6 @@ test "on a Cooler load the coarse rerank head is billed as the pool holds it, ea
     var bf16_cfg = model_mod.ModelConfig{ .model_type = "qwen4_exp" };
     bf16_cfg.vocab_size = 248320;
     bf16_cfg.hidden_size = 2560;
-    @import("../cooler_side.zig").forTest(&bf16_cfg, true);
     try testing.expectEqual(held3, bills_policy.rerankCoarseBill(affine, &bf16_cfg, true, 3));
     try testing.expectEqual(held2, bills_policy.rerankCoarseBill(affine, &bf16_cfg, true, 2));
 }
@@ -1874,7 +1871,7 @@ test "bill pin: loadWarmupBytes" {
 
 test "bill pin: loadRequirementBytes" {
     try fixtures.pinLoadConfigs("loadRequirementBytes", &.{
-        64558727168, 85899345920, 65766686720, 85899345920, 77394064896, 77394064896, 77394064896, 77394064896,
+        65830979700, 85899345920, 65830979700, 85899345920, 77635934324, 77635934324, 77635934324, 77635934324,
         64965397320, 64965397320, 64965397320, 64965397320, 77850299208, 77850299208, 77850299208, 77850299208,
     }, struct {
         fn run(c: *const model_mod.ModelConfig, g: *fixtures.PinGot) void {
@@ -1899,8 +1896,8 @@ test "bill pin: streamedLoadRequirementBytes and expertStreamingGateBytes" {
 
 test "bill pin: rerankCoarseBill and the coarse head bytes" {
     try fixtures.pinLoadConfigs("rerankCoarseBill", &.{
-        0, 0, 0, 0, 0, 0, 278118400, 278118400,
-        0, 0, 0, 0, 0, 0, 0, 450887680,
+        0, 0, 0, 0, 0, 0, 283115520, 283115520,
+        0, 0, 0, 0, 0, 0, 0,         450887680,
         450887680, 0,
     }, struct {
         fn run(c: *const model_mod.ModelConfig, g: *fixtures.PinGot) void {
@@ -2205,14 +2202,8 @@ test "bill hot-path dedup, regrow early-out, and shared hold/terms match the nai
             const hold = bills_policy.requestHold(config, seq, max_tokens, chunk, ctx, past_end);
             const ratio: u64 = @max(config.indexer_compress_ratio, 1);
             const kv_bits = paged_bits orelse return KV.heldRows(0, (hold.end +| ratio - 1) / ratio, hold.per(ratio), &.{}) *| ratio;
-            if (cooler_side.onEngine(config)) return KV.heldRows(0, hold.end, hold, &.{});
-            var most: u64 = KV.heldRows(0, hold.end, hold, &.{});
-            var li: u32 = 0;
-            while (li < config.num_hidden_layers) : (li += 1) {
-                if (!config.isGlobalLayer(li)) continue;
-                most = @max(most, KV.heldRows(0, hold.end, hold, &bills_policy.layerBufferRowBytes(config, li, kv_bits)));
-            }
-            return most;
+            _ = kv_bits;
+            return KV.heldRows(0, hold.end, hold, &.{});
         }
 
         fn regrow(config: *const model_mod.ModelConfig, seq: u64, max_tokens: u64, kv_bits: u64, chunk: u64, warm: bills_policy.WarmPrefix) u64 {
@@ -2220,25 +2211,22 @@ test "bill hot-path dedup, regrow early-out, and shared hold/terms match the nai
             const hold = bills_policy.requestHold(config, seq, max_tokens, chunk, bills_ledger.getEffectiveContextLength(config), bills_policy.speculativeRowsPastEnd(config, warm));
             const start = if (warm.matched_tokens > 0) warm.capacity_tokens else 0;
             var head_row: u64 = if (bills_policy.headBilled(config, warm)) bills_policy.mtpHeadKvBytesPerToken(config) else 0;
-            const head_bits = bills_policy.headKvBitsOrDefault(config);
-            const on_engine = cooler_side.onEngine(config);
             var most: u64 = bills_policy.ringCompactionBytes(config, kv_bits);
             var li: u32 = 0;
             while (li < config.num_hidden_layers) : (li += 1) {
                 if (!config.isKvPerTokenLayer(li)) continue;
                 const parts = bills_policy.layerBufferRowBytes(config, li, kv_bits);
                 if (head_row > 0) {
-                    const head_parts = bills_policy.layerBufferRowBytes(config, li, head_bits);
-                    most = @max(most, bills_policy.lastRegrowBytes(config, start, seq, hold, if (on_engine) &.{} else &head_parts, head_row));
+                    most = @max(most, bills_policy.lastRegrowBytes(config, start, seq, hold, &.{}, head_row));
                     head_row = 0;
                 }
-                most = @max(most, bills_policy.lastRegrowBytes(config, start, seq, hold, if (on_engine) &.{} else &parts, std.mem.max(u64, &parts)));
+                most = @max(most, bills_policy.lastRegrowBytes(config, start, seq, hold, &.{}, std.mem.max(u64, &parts)));
             }
             return most;
         }
 
         fn trim(config: *const model_mod.ModelConfig, seq: u64, max_tokens: u64, kv_bits: u64, chunk: u64, warm: bills_policy.WarmPrefix) u64 {
-            if (!config.reservesKvCapacity() or !cooler_side.onEngine(config)) return 0;
+            if (!config.reservesKvCapacity()) return 0;
             const hold = bills_policy.requestHold(config, seq, max_tokens, chunk, bills_ledger.getEffectiveContextLength(config), bills_policy.speculativeRowsPastEnd(config, warm));
             const rows = trunk.KVCache.heldRows(0, hold.end, hold, &.{}) -| 1;
             const head_bits = bills_policy.headKvBitsOrDefault(config);
@@ -2294,11 +2282,9 @@ test "bill hot-path dedup, regrow early-out, and shared hold/terms match the nai
 
         fn run(c: *@This()) void {
             for (c.start..c.end) |idx| {
-                const base = c.bases[idx / 2];
-                const on_engine = (idx % 2) == 1;
+                const base = c.bases[idx];
                 var cfg = base.*;
                 cfg.pinned_context = ctx;
-                cooler_side.forTest(&cfg, on_engine);
                 for ([_]u64{ 0, 4, 8, 16 }) |kv_bits| {
                     for ([_]u64{ 0, 512, 2048 }) |chunk| {
                         for (seqs) |seq| {
@@ -2346,7 +2332,7 @@ test "bill hot-path dedup, regrow early-out, and shared hold/terms match the nai
     };
 
     const bases = fx.all();
-    const total = bases.len * 2;
+    const total = bases.len;
     var ctxs: [n_threads]Ctx = undefined;
     var threads: [n_threads]std.Thread = undefined;
     var spawned: usize = 0;
@@ -2374,10 +2360,9 @@ test "bill hot-path dedup, regrow early-out, and shared hold/terms match the nai
     if (first_err) |e| return e;
 
     for (fx.all()) |base| {
-        for ([_]bool{ false, true }) |on_engine| {
+        {
             var cfg = base.*;
             cfg.pinned_context = ctx;
-            cooler_side.forTest(&cfg, on_engine);
             // Randomized fuzz sweep across arbitrary prompt, reply, chunk, kv_bits, and restored capacities.
             for (0..40) |_| {
                 const seq: u64 = 1 + rnd.uintLessThan(u64, ctx);
@@ -2411,19 +2396,20 @@ test "bill hot-path dedup, regrow early-out, and shared hold/terms match the nai
     }
 }
 
-test "a load bills weights, then the larger of the measured warmup and the context bill" {
+test "a load bills weights, then the larger of the measured warmup, warm need, and the context bill" {
     try test_note.needArchs(&.{"qwen4"});
     const gib: u64 = 1 << 30;
     var f = try fixtures.LoadBillFixtures.init();
     defer f.deinit();
-    // Flash-Next's MTP head load peaks above its resident bytes, so only an MTP-on load pays for it.
-    try testing.expectEqual(44 * gib + gib / 8, bills_ledger.loadRequirementBytes(&f.qwen, 44 * gib, false, 0));
-    try testing.expectEqual(44 * gib + gib * 5 / 4, bills_ledger.loadRequirementBytes(&f.qwen, 44 * gib, true, 0));
-    // A requested context's admission bill replaces the warmup once it is the larger: no request has allocated
-    // during the warmup, and request admission bills that context again.
+    const warm = bills_ledger.warmNeedBytes(&f.qwen);
+    try testing.expect(warm > 0);
+    // On Cooler, a resident load bills weights + max(warmup, context_bill, warmNeedBytes).
+    try testing.expectEqual(44 * gib + @max(gib / 8, warm), bills_ledger.loadRequirementBytes(&f.qwen, 44 * gib, false, 0));
+    try testing.expectEqual(44 * gib + @max(gib * 5 / 4, warm), bills_ledger.loadRequirementBytes(&f.qwen, 44 * gib, true, 0));
+    // A requested context's admission bill replaces warmup and warm once it is the larger.
     try testing.expectEqual(44 * gib + 6 * gib, bills_ledger.loadRequirementBytes(&f.qwen, 44 * gib, true, 6 * gib));
-    try testing.expectEqual(44 * gib + gib * 5 / 4, bills_ledger.loadRequirementBytes(&f.qwen, 44 * gib, true, gib));
-    try testing.expectEqual(44 * gib + gib * 9 / 4, bills_ledger.loadRequirementBytes(&f.qwen, 44 * gib, true, gib * 9 / 4));
+    try testing.expectEqual(44 * gib + @max(gib * 5 / 4, warm), bills_ledger.loadRequirementBytes(&f.qwen, 44 * gib, true, gib));
+    try testing.expectEqual(44 * gib + @max(gib * 9 / 4, warm), bills_ledger.loadRequirementBytes(&f.qwen, 44 * gib, true, gib * 9 / 4));
 }
 
 test "R4M-05: fittingMaxTokensBy handles maxInt(u32) without u32 midpoint overflow" {

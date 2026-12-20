@@ -23,7 +23,6 @@ const drafter_round = @import("../drafter_round.zig");
 const round_meter = @import("../round_meter.zig");
 const generate = @import("../generate.zig");
 const pc = @import("../prefix_cache.zig");
-const cooler_side = @import("../cooler_side.zig");
 const prefill_plan = @import("../prefill_plan.zig");
 const group_policy = @import("../group_spec_policy.zig");
 const group_sched = @import("../group_sched.zig");
@@ -34,7 +33,6 @@ const plan_host = @import("../tensor/plan/plan_host.zig");
 const plan_trace = @import("../tensor/plan/plan_trace.zig");
 const core = @import("../tensor/core.zig");
 const arch_host = @import("host.zig");
-const arch_handle = @import("handle.zig");
 const arch_prefix = @import("prefix.zig");
 const arch_sched = @import("sched_types.zig");
 const exl3 = @import("sushi_exl3");
@@ -1145,7 +1143,7 @@ pub fn CoolerSched(comptime Spec: type) type {
                 .experts = counts.experts,
                 .top_k = counts.top_k,
                 .cache_slots = config.expert_cache_slots,
-                .on_engine = cooler_side.onEngine(config),
+                .on_engine = true,
                 .resident_note = Spec.resident_note,
                 .streamed_note = "streamed expert cache holds working-set headroom for >= 2 rows; joined rows amortize dense trunk and coalesce SSD fills",
                 .streamed_why = exclusive_why,
@@ -1159,7 +1157,6 @@ pub fn CoolerSched(comptime Spec: type) type {
 
         pub fn allowsHostedNarrow(slot: *const arch_sched.SlotConstView) bool {
             const xfm = slot.model.trunk orelse return false;
-            if (!arch_handle.onEngine(arch_handle.handleOf(xfm), slot.model.config)) return true;
             const st = xfm.arch_state.get(StateT) orelse return false;
             const m = st.model orelse return false;
             const p = m.plans orelse return false;

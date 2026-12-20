@@ -183,9 +183,8 @@ pub fn refusal(config: *const model.ModelConfig, use: flags.LaunchFlagUse) ?[]co
     if (qwen4_loop.refusal(use.loop, null, config.num_hidden_layers)) |why| return why;
     if (use.loop.isRequested()) {
         if ((config.tp.size orelse 1) > 1) return "--loop is not supported with tensor parallelism (--tp) on qwen4_exp yet; drop --loop or --tp";
-        switch (cooler_side.sideOf(config)) {
-            .mlx_gap => return "--loop requires Sushi Cooler on qwen4_exp (STQ/EXL3 packs and the BF16 checkpoint only); drop --loop",
-            .engine, .mlx_no_engine => {},
+        if (cooler_side.formatGap(config) != null) {
+            return "--loop requires Sushi Cooler on qwen4_exp (STQ/EXL3 packs and the BF16 checkpoint only); drop --loop";
         }
     }
     return null;

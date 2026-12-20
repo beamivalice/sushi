@@ -56,7 +56,7 @@ pub fn formatOf(config: *const ModelConfig) ?Format {
     return null;
 }
 
-/// The loads a Flash-Next pack cannot run on Sushi Cooler (`cooler_side.sideOf` asks): any but its formats.
+/// The loads a Flash-Next pack cannot run on Sushi Cooler (`cooler_side.formatGap` asks): any but its formats.
 pub fn coolerGap(config: *const ModelConfig) ?[]const u8 {
     if (formatOf(config) == null) return "Sushi Cooler runs Flash-Next's STQ/EXL3 packs and its BF16 checkpoint only";
     return null;
@@ -66,58 +66,58 @@ test "qwen4 cooler: STQ/EXL3 packs and the BF16 checkpoint take the engine, no o
     const cooler_side = @import("../cooler_side.zig");
     var c: ModelConfig = .{ .model_type = "qwen4_exp", .expert_layout = .exl3_k4, .expert_quant_codebook = .spec1 };
     try std.testing.expectEqual(@as(?Format, .stq), formatOf(&c));
-    try std.testing.expect(cooler_side.sideOf(&c) == .engine);
+    try std.testing.expect(cooler_side.formatGap(&c) == null);
     c.trunk_quant = .{ .codebook = .spec1 };
-    try std.testing.expect(cooler_side.sideOf(&c) == .engine);
+    try std.testing.expect(cooler_side.formatGap(&c) == null);
     c.expert_quant_codebook = .std1;
-    try std.testing.expect(cooler_side.sideOf(&c) == .engine);
+    try std.testing.expect(cooler_side.formatGap(&c) == null);
     c.expert_quant_codebook = .pair1;
-    try std.testing.expect(cooler_side.sideOf(&c) == .engine);
+    try std.testing.expect(cooler_side.formatGap(&c) == null);
     c.mtp_expert_quant = .{ .rate = .{ .n = 64 }, .codebook = .spec1, .window = .w15 };
-    try std.testing.expect(cooler_side.sideOf(&c) == .engine);
+    try std.testing.expect(cooler_side.formatGap(&c) == null);
     c.mtp_expert_quant = .{ .rate = .{ .n = 64 }, .codebook = .mcg, .window = .w15 };
-    try std.testing.expect(cooler_side.sideOf(&c) == .engine);
+    try std.testing.expect(cooler_side.formatGap(&c) == null);
     c.mtp_expert_quant = .{ .rate = .{ .n = 64 }, .codebook = .mul1, .window = .w16 };
-    try std.testing.expect(cooler_side.sideOf(&c) == .engine);
+    try std.testing.expect(cooler_side.formatGap(&c) == null);
     c.mtp_expert_quant = .{ .rate = .{ .n = 64 }, .codebook = .alpha, .window = .w15 };
-    try std.testing.expect(cooler_side.sideOf(&c) == .mlx_gap);
+    try std.testing.expect(cooler_side.formatGap(&c) != null);
     c.mtp_expert_quant = null;
     c.expert_quant_codebook = .spec1;
     // Non-STQ trunk_quant remains off Cooler even on trellis experts (`trunk_stq` is STQ-only).
     c.trunk_quant = .{ .codebook = .mcg };
-    try std.testing.expect(cooler_side.sideOf(&c) == .mlx_gap);
+    try std.testing.expect(cooler_side.formatGap(&c) != null);
     // EXL3 (.mcg / .mul1) packs with affine trunk (`trunk_quant == null`) run on Sushi Cooler.
     c.trunk_quant = null;
     c.quant_bits = 8;
     c.expert_quant_codebook = .mcg;
     c.expert_quant_window = .w15;
     try std.testing.expectEqual(@as(?Format, .exl3), formatOf(&c));
-    try std.testing.expect(cooler_side.sideOf(&c) == .engine);
+    try std.testing.expect(cooler_side.formatGap(&c) == null);
     c.expert_quant_codebook = .mul1;
     c.expert_quant_window = .w16;
     try std.testing.expectEqual(@as(?Format, .exl3), formatOf(&c));
-    try std.testing.expect(cooler_side.sideOf(&c) == .engine);
+    try std.testing.expect(cooler_side.formatGap(&c) == null);
     // Non-STQ trunk_quant on EXL3 experts still routes off Cooler.
     c.trunk_quant = .{ .codebook = .mul1 };
-    try std.testing.expect(cooler_side.sideOf(&c) == .mlx_gap);
+    try std.testing.expect(cooler_side.formatGap(&c) != null);
     c.trunk_quant = null;
     // Unsupported `.alpha` routed experts stay off Cooler.
     c.expert_quant_codebook = .alpha;
-    try std.testing.expect(cooler_side.sideOf(&c) == .mlx_gap);
+    try std.testing.expect(cooler_side.formatGap(&c) != null);
     c.expert_quant_codebook = .spec1;
     c.quant_bits = 0;
     c.expert_layout = .bf16_individual;
     try std.testing.expectEqual(@as(?Format, .bf16), formatOf(&c));
-    try std.testing.expect(cooler_side.sideOf(&c) == .engine);
+    try std.testing.expect(cooler_side.formatGap(&c) == null);
     c.quant_bits = 4;
-    try std.testing.expectEqualStrings("Sushi Cooler runs Flash-Next's STQ/EXL3 packs and its BF16 checkpoint only", cooler_side.sideOf(&c).mlx_gap);
+    try std.testing.expectEqualStrings("Sushi Cooler runs Flash-Next's STQ/EXL3 packs and its BF16 checkpoint only", cooler_side.formatGap(&c).?);
     c.expert_layout = .quantized_split;
-    try std.testing.expect(cooler_side.sideOf(&c) == .mlx_gap);
+    try std.testing.expect(cooler_side.formatGap(&c) != null);
     c.quant_bits = 0;
     c.expert_layout = .mxfp4_split;
-    try std.testing.expect(cooler_side.sideOf(&c) == .mlx_gap);
+    try std.testing.expect(cooler_side.formatGap(&c) != null);
     c.expert_layout = .exl3_k4;
-    try std.testing.expect(cooler_side.sideOf(&c) == .engine);
+    try std.testing.expect(cooler_side.formatGap(&c) == null);
 }
 
 test "qwen4 sample plan: kept refuses when all token slots are held instead of escaping onto arena, and preserves lazy shape" {

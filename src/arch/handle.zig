@@ -6,7 +6,6 @@ const std = @import("std");
 const shared_cell = @import("../shared_cell.zig");
 const ablation_mod = @import("../ablation.zig");
 const cache_transfer = @import("../cache_transfer.zig");
-const cooler_side = @import("../cooler_side.zig");
 const core = @import("../tensor/core.zig");
 const decode_constraints = @import("../text/decode_constraints.zig");
 const err_name = @import("../err_name.zig");
@@ -49,8 +48,6 @@ pub const Handle = struct {
 pub const ablation = ablation_mod;
 pub const LoadLog = traits.LoadLog;
 pub const RefusalKind = traits.RefusalKind;
-pub const ownStream = cooler_side.stream;
-const onEngineConfig = cooler_side.onEngine;
 
 // ============================================================================
 // Handle & Engine Side Ownership
@@ -121,48 +118,25 @@ pub fn engineHoldEnd() void {
     _ = mlx.engine.uncapped();
 }
 
-/// Models on MLX's side the registry holds (inference thread). The EXL3 module caches arrays per side for the process;
-/// the last such model's unload gives MLX's back, as the last Cooler unload gives back the engine's.
-const MlxModels = struct {
-    n: usize = 0,
-
-    fn held(self: *MlxModels) void {
-        self.n += 1;
-    }
-
-    fn gone(self: *MlxModels) void {
-        self.n -= 1;
-        if (self.n == 0) dropHostArrays(0);
-    }
-};
 pub fn adopt(t: *Trunk) Handle {
-    if (!mlx.engine.isStream(t.s)) shared().on_mlx.held();
     return handleOf(t);
 }
 
 /// Frees the model of a handle `adopt` made, the arch's own state first, and the handle's allocation.
 pub fn destroy(h: Handle, allocator: std.mem.Allocator) void {
-    const on_engine = mlx.engine.isStream(stream(h));
     deinit(h);
     allocator.destroy(h.ptr);
-    if (!on_engine) shared().on_mlx.gone();
 }
 
 pub fn stream(h: Handle) mlx.mlx_stream {
     return h.ptr.s;
 }
 
-/// The inference thread's turn for one unit of work on a model: the model of `h`, or before it has one the model
-/// `cfg` will load. Beside a model whose load holds the engine's scope, the work of any other steps out of that
-/// scope for its span (`engine.turnTo`); in a process no load holds, a turn is nothing.
-pub fn turnFor(h: ?Handle, cfg: ?*const ModelConfig) mlx.engine.Turn {
+/// The inference thread's turn for one unit of work on a model: beside a load that holds the engine's scope,
+/// enters the model's Cooler budget scope; in a process no load holds, a turn is nothing.
+pub fn turnFor(h: ?Handle, _: ?*const ModelConfig) mlx.engine.Turn {
     if (!mlx.engine.holding()) return .{};
-    return mlx.engine.turnToModel(onEngine(h, cfg), if (h) |m| &m.ptr.cooler_budget else null);
-}
-
-/// Whether the model of `h`, or before it has one the model `cfg` will load, runs on the engine's own stream.
-pub fn onEngine(h: ?Handle, cfg: ?*const ModelConfig) bool {
-    return if (h) |handle| mlx.engine.isStream(stream(handle)) else if (cfg) |c| ownStream(c) != null else false;
+    return mlx.engine.turnToModel(true, if (h) |m| &m.ptr.cooler_budget else null);
 }
 
 pub fn config(h: Handle) *const ModelConfig {
@@ -186,27 +160,6 @@ pub fn moduleStateSpecRollback(h: Handle) bool {
 
 pub fn flushImatrix(h: Handle) void {
     h.ptr.flushImatrix();
-}
-
-/// Runs `run` on `items` in the turn of the side that owns them. Beside a load that holds the engine's scope the
-/// items of each side are a run of their own, a side's items in the order they came: those on MLX (`own` false), then
-/// those `onEngineOf` names. No model's work then runs in a turn of the other side. In a process no load holds, one
-/// run of them all, `own` false.
-pub fn perSide(comptime T: type, items: []T, comptime onEngineOf: fn (T) bool, ctx: anytype, comptime run: fn (@TypeOf(ctx), []T, bool) anyerror!void) !void {
-    if (!mlx.engine.holding()) return run(ctx, items, false);
-    std.sort.insertion(T, items, {}, struct {
-        fn mlxFirst(_: void, a: T, b: T) bool {
-            return !onEngineOf(a) and onEngineOf(b);
-        }
-    }.mlxFirst);
-    var split: usize = 0;
-    while (split < items.len and !onEngineOf(items[split])) split += 1;
-    for ([_][]T{ items[0..split], items[split..] }, [_]bool{ false, true }) |side, own| {
-        if (side.len == 0) continue;
-        const turn = mlx.engine.turnTo(own);
-        defer turn.end();
-        try run(ctx, side, own);
-    }
 }
 
 // ============================================================================
@@ -269,7 +222,6 @@ pub fn warmup(a: Handle) !void {
 pub const SharedState = struct {
     where_buf: [48]u8 = undefined,
     recordings: ?*Recordings = null,
-    on_mlx: MlxModels = .{},
 };
 pub const state_cell = shared_cell.Shared(SharedState, "arch_handle_state", .{});
 pub inline fn shared() *SharedState {
@@ -369,22 +321,19 @@ pub fn endRequest(cfg: *const ModelConfig) void {
 }
 
 /// The request's pass closes; a slot that frees buffers frees them after this and before `rest`.
-pub fn closeRequest(cfg: *const ModelConfig) void {
-    if (!onEngineConfig(cfg)) return;
+pub fn closeRequest(_: *const ModelConfig) void {
     @import("cooler_pipelines.zig").requestEnded();
     mlx.engine.close();
 }
 
 /// The free buffers past the resting cap go back, after everything the request held is freed.
 pub fn rest(cfg: *const ModelConfig) void {
-    if (!onEngineConfig(cfg)) return;
     trimTo(restCap(cfg));
 }
 
 /// A Cooler load failed before publishing a model: close its pass and release free pool buffers, and clear the
 /// process-wide pipeline manifest state only when this load had already entered manifest settlement.
-pub fn abortFailedLoad(cfg: *const ModelConfig, manifest_settled: bool) void {
-    if (!onEngineConfig(cfg)) return;
+pub fn abortFailedLoad(_: *const ModelConfig, manifest_settled: bool) void {
     if (manifest_settled) @import("cooler_pipelines.zig").modelUnloaded();
     mlx.engine.close();
     trimTo(0);
@@ -521,19 +470,14 @@ pub const LoadScope = struct {
     held: bool = false,
     seal: ?mlx.engine.Seal = null,
 
-    pub fn weights(cfg: *const ModelConfig) error{EngineBudget}!LoadScope {
-        const on = cooler_side.onEngine(cfg);
-        if (on) {
-            mlx.engine.enable();
-            mlx.engine.budget(std.math.maxInt(u64)) catch return error.EngineBudget;
-        }
-        mlx.engine.setOwnWeights(on);
-        return .{ .on = on };
+    pub fn weights(_: *const ModelConfig) error{EngineBudget}!LoadScope {
+        mlx.engine.enable();
+        mlx.engine.budget(std.math.maxInt(u64)) catch return error.EngineBudget;
+        mlx.engine.setOwnWeights(true);
+        return .{ .on = true };
     }
 
-    pub fn build(cfg: *const ModelConfig) error{EngineBudget}!LoadScope {
-        const on = cooler_side.onEngine(cfg);
-        if (!on) return .{ .on = false };
+    pub fn build(_: *const ModelConfig) error{EngineBudget}!LoadScope {
         mlx.engine.hold();
         errdefer engineHoldEnd();
         mlx.engine.budget(std.math.maxInt(u64)) catch return error.EngineBudget;
@@ -1228,79 +1172,6 @@ pub fn ctxForSlot(request: ?*SlotRequest) Ctx {
 // ============================================================================
 // Unit Tests
 // ============================================================================
-
-test "beside a held scope each side's items run in that side's turn, in their order; with no hold they run as one" {
-    try mlx.requireGpu();
-    const Item = struct { id: u8, own: bool };
-    const Seen = struct {
-        runs: usize = 0,
-        ids: [2][4]u8 = @splat(@splat(0)),
-        lens: [2]usize = .{ 0, 0 },
-        own: [2]bool = .{ false, false },
-        active: [2]bool = .{ false, false },
-        rest: [2]bool = .{ false, false },
-
-        fn run(self: *@This(), items: []Item, own: bool) anyerror!void {
-            const at = self.runs;
-            self.runs += 1;
-            for (items, 0..) |it, i| self.ids[at][i] = it.id;
-            self.lens[at] = items.len;
-            self.own[at] = own;
-            self.active[at] = mlx.engine.isActive();
-            self.rest[at] = mlx.engine.mlx_at_rest.on.load(.acquire);
-        }
-    };
-    const onEngineOf = struct {
-        fn f(it: Item) bool {
-            return it.own;
-        }
-    }.f;
-    var items = [_]Item{ .{ .id = 1, .own = true }, .{ .id = 2, .own = false }, .{ .id = 3, .own = true }, .{ .id = 4, .own = false } };
-    var alone: Seen = .{};
-    try perSide(Item, &items, onEngineOf, &alone, Seen.run);
-    try std.testing.expectEqual(@as(usize, 1), alone.runs);
-    try std.testing.expectEqualSlices(u8, &.{ 1, 2, 3, 4 }, alone.ids[0][0..alone.lens[0]]);
-    try std.testing.expect(!alone.own[0]);
-
-    const was_enabled = mlx.engine.isEnabled();
-    defer @import("../test_support.zig").restoreEngine(was_enabled);
-    mlx.engine.hold();
-    defer engineHoldEnd();
-    const swallows = mlx.rest_swallows.load(.monotonic);
-    var held: Seen = .{};
-    try perSide(Item, &items, onEngineOf, &held, Seen.run);
-    try std.testing.expectEqual(@as(usize, 2), held.runs);
-    try std.testing.expectEqualSlices(u8, &.{ 2, 4 }, held.ids[0][0..held.lens[0]]);
-    try std.testing.expectEqualSlices(u8, &.{ 1, 3 }, held.ids[1][0..held.lens[1]]);
-    try std.testing.expectEqual([2]bool{ false, true }, held.own);
-    try std.testing.expectEqual([2]bool{ false, true }, held.active);
-    try std.testing.expectEqual([2]bool{ false, true }, held.rest);
-    try std.testing.expect(mlx.engine.isActive() and mlx.engine.mlx_at_rest.on.load(.acquire));
-    try std.testing.expectEqual(swallows, mlx.rest_swallows.load(.monotonic));
-}
-
-test "the last model on MLX's side gives back the arrays the EXL3 module cached for that side; one still held keeps them" {
-    try mlx.requireGpu();
-    dropHostArrays(0);
-    const active = struct {
-        fn read() usize {
-            var n: usize = 0;
-            _ = mlx.mlx_get_active_memory(&n);
-            return n;
-        }
-    }.read;
-    var models: MlxModels = .{};
-    const before = active();
-    models.held();
-    models.held();
-    _ = try sushi_exl3.linear.gemmInputs(3, 70, 32);
-    const cached = active();
-    try std.testing.expect(cached > before);
-    models.gone();
-    try std.testing.expectEqual(cached, active());
-    models.gone();
-    try std.testing.expectEqual(before, active());
-}
 
 test "a handle reads back the trunk it was made from, its stream and config" {
     for (std.enums.values(Tag)) |tag| {

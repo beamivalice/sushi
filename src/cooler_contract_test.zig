@@ -54,15 +54,14 @@ pub const Load = struct {
         return self.prepareOn(testing.allocator, C, dir, cooler);
     }
 
-    /// A Cooler load sets `for_test = true`; an MLX reference load sets `for_test = false` (Wave 1C test side).
-    pub fn prepareOn(self: *Load, a: std.mem.Allocator, comptime C: type, dir: []const u8, cooler: bool) !void {
+    /// Prepares a Cooler config for contract testing.
+    pub fn prepareOn(self: *Load, a: std.mem.Allocator, comptime C: type, dir: []const u8, _: bool) !void {
         self.a = a;
         self.vision = false;
         self.config = try model_parse.parseConfig(io, a, dir);
         errdefer self.config.deinit(a);
         load_settings.applyModelSettings(&self.config, if (settings_from_file) @import("model_settings.zig").overrideFor(a, io, dir) else .{});
         try C.prepare(a, &self.config, dir);
-        @import("cooler_side.zig").forTest(&self.config, cooler);
     }
 
     /// The load after `prepare`; on an error nothing of the load stays.
@@ -175,8 +174,8 @@ pub const Load = struct {
             !@import("arch/config.zig").fact(&self.config, "no_mtp_head");
     }
 
-    pub fn onEngine(self: *Load) bool {
-        return arch_handle.onEngine(self.h, null);
+    pub fn isCoolerStream(self: *Load) bool {
+        return mlx.engine.isStream(arch_handle.stream(self.h));
     }
 
     /// The unload serve runs (`model_load.retire`, in the model's job): the model, its weights, its arch's hook. Returns

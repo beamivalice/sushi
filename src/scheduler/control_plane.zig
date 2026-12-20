@@ -644,16 +644,9 @@ pub fn effectiveGpuWarmParkNs(idle_ns: ?u64, window_ns: u64) ?u64 {
     return @min(park, shared().gpu_warm_tick_ns);
 }
 
-/// Inference thread only. Beside a load that holds the engine's scope, a model on MLX has its queue touched in a turn
-/// of MLX's; with none loaded MLX is asked nothing.
-pub fn gpuWarmTick(io: std.Io, registry: *ModelRegistry) void {
-    var on_mlx = false;
-    if (mlx.engine.holding()) {
-        registry.mutex.lockUncancelable(io);
-        defer registry.mutex.unlock(io);
-        on_mlx = registry.anyOnMlxLocked();
-    }
-    const turn = mlx.engine.turnTo(!on_mlx);
+/// Inference thread only. Touches the GPU queue inside the Cooler engine's turn.
+pub fn gpuWarmTick(_: std.Io, _: *ModelRegistry) void {
+    const turn = mlx.engine.turnTo(true);
     defer turn.end();
     mlx.gpuTouch();
 }

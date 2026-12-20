@@ -20,7 +20,6 @@ const expert_store = @import("expert_store.zig");
 const expert_plan = @import("expert_plan.zig");
 const expert_quant = @import("expert_quant.zig");
 const expert_usage = @import("expert_usage.zig");
-const cooler_side = @import("cooler_side.zig");
 const arch_config = @import("arch/config.zig");
 const arch_admission = @import("arch/config.zig");
 const arch_flags = @import("arch/flags.zig");
@@ -471,7 +470,7 @@ fn catalogResidentSplit(
     want_vision: bool,
     mtp_on: bool,
 ) !model_weights.ResidentSplit {
-    const engine = cooler_side.onEngine(config);
+    const engine = true;
     if (try arch_memory_bill.catalogResidentSplit(allocator, catalog, config, streaming_layout != null, want_vision, mtp_on, engine)) |split| {
         return split;
     }

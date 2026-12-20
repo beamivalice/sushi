@@ -219,12 +219,6 @@ pub const LoopConfig = struct {
     }
 };
 
-/// Sushi Cooler side policy: test-only side selector (temporary Wave 1B compatibility for Wave 1C MLX tests).
-pub const CoolerPolicy = struct {
-    /// A test names the side its load runs on, before the load; a served load never sets it.
-    for_test: ?bool = null,
-};
-
 /// Tensor-parallel CLI/env overrides (Cooler JACCL).
 pub const TpOverrides = struct {
     rank: ?u32 = null,
@@ -388,8 +382,6 @@ pub const ModelConfig = struct {
 
     /// `--ssd-prefetch` as given; `overrides.ssd_prefetch` holds the model-settings.json override (`ssdPrefetchPct`).
     ssd_prefetch: ?u8 = null,
-    /// Sushi Cooler side policy and lifecycle state; `overrides.cooler` holds the model-settings.json override.
-    cooler: CoolerPolicy = .{},
     /// A test load that asserts nothing of the warm skips it (read only in test builds); a served load never sets it.
     test_skip_warm: bool = false,
     expert_ssd_budget_bytes: u64 = 0,

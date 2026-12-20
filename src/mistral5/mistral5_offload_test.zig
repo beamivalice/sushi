@@ -179,7 +179,6 @@ test "mistral5 offload: D97 billing on M1 Max 32 GB (STQ-2bpw at 32K..256K), arc
         .max_position_embeddings = nano.max_pos,
     };
     m5_cfg.Config.set(&cfg, nano);
-    @import("../cooler_side.zig").forTest(&cfg, true);
 
     // 1. arch/kv_offload discovery & PageGeometry.
     try testing.expect(arch_kv_offload.archDeclared("mistral5"));
@@ -1109,7 +1108,6 @@ test "mistral5 offload: M1 Max 32 GB keeps 512/512 experts resident by shrinking
     };
     m5_cfg.Config.set(&cfg, nano);
     cfg.serve_defaults = m5_arch.serveDefaults(@TypeOf(cfg.serve_defaults));
-    @import("../cooler_side.zig").forTest(&cfg, true);
 
     // M1 Max 32 GB (`iogpu.wired_limit_mb=29000` -> 27.5 GiB ceiling) with NemoChonk-Nano-95B STQ-2bpw + MTP
     // (~25.5 GiB total weights = ~6.5 GiB trunk+MTP + ~19.0 GiB across 32 MoE layers × 512 experts).

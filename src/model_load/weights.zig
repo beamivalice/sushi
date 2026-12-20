@@ -55,20 +55,8 @@ pub fn publishEngine(xfm: *Trunk, config: *ModelConfig) void {
     engine.publishBorrowable();
 }
 
-/// JIT-compiles the activation kernels, bound to this thread's MLX stream. Skipped when there's no GPU backend
-/// (iOS Simulator's CPU-only MLX): mlx_compile is Metal kernel fusion and asks for a GPU stream that doesn't exist;
-/// the runtime falls back to the uncompiled paths when compiled_* stays null. A Cooler load compiles none: an MLX
-/// closure would run its forwards' chains off the engine of our own, which runs each chain op by op instead.
-pub fn compileClosures(xfm: *Trunk, set: arch_state.CompileSet) void {
-    if (comptime !mlx.enable_mlx) return;
-    if (mlx.noGpuBackend() or mlx.engine.isStream(xfm.s)) return;
-    if (xfm.config.hidden_act == .gelu_approx) {
-        xfm.compileGelu();
-        xfm.compileGeglu();
-    }
-    if (xfm.moe_layers != null) xfm.compileMoeRouting();
-    arch_state.compile(xfm, set);
-}
+/// No-op on Sushi Cooler: Cooler runs fused Metal kernels directly rather than compiling MLX closures.
+pub fn compileClosures(_: *Trunk, _: arch_state.CompileSet) void {}
 
 /// `Trunk.init` for a caller that bills from its own copy of the config: the copy takes what the load decided.
 pub fn initTrunk(io: std.Io, allocator: std.mem.Allocator, config: *ModelConfig, weights: *Weights) !Trunk {
@@ -453,20 +441,6 @@ test "issue #790: settleWiredPin retries failed regions/slabs and enforces --wir
     try testing.expectEqual(wired_pin.PinState.pinned, slab.pin_state);
     try testing.expectEqual(unp0, wired_pin.unpinnedBytes());
     try testing.expectEqual(pin0 + slab.bytes.len + reg_len, wired_pin.pinnedBytes());
-
-    // `--wired off` sets MLX's wired limit to 0 when GPU is available and not at rest.
-    if (comptime mlx.enable_mlx) {
-        if (!mlx.noGpuBackend() and mlx.maxRecommendedWorkingSet() > 0) {
-            var orig: usize = 0;
-            _ = mlx.mlx_set_wired_limit(&orig, 0);
-            defer {
-                var unused: usize = 0;
-                _ = mlx.mlx_set_wired_limit(&unused, orig);
-            }
-            wired_pin.setMode(.off);
-            if (mlx.applyWiredPolicy()) |lim| try testing.expectEqual(@as(usize, 0), lim);
-        }
-    }
 
     // Freed failed MappedRegions (both unwrapped destroyRegion and wrapped unmapRegion) clear unpinned_bytes
     // and are cleanly skipped by a subsequent retryUnpinned().

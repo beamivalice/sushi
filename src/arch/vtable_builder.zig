@@ -185,7 +185,6 @@ fn buildConfig(comptime Mod: type, comptime host_only: bool) vtable.ConfigVTable
         .aliases = if (@hasDecl(Mod, "packs") and @hasDecl(Mod.packs, "aliases")) &Mod.packs.aliases else &.{},
         .pack_layout = if (@hasDecl(Mod, "pack_layout")) Mod.pack_layout else .{},
         .repack = if (@hasDecl(Mod, "repack")) Mod.repack else null,
-        .has_cooler = @hasDecl(Mod, "cooler"),
         .per_layer_rope_theta = @hasDecl(Mod, "per_layer_rope_theta") and Mod.per_layer_rope_theta,
         .has_draft_rerank = @hasDecl(Mod, "State") and @hasDecl(Mod.State, "buildDraftRerank"),
         .has_cooler_gap = @hasDecl(Mod, "coolerGap"),

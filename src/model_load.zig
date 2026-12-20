@@ -1035,14 +1035,12 @@ fn applySyncedPrefillChunk(load_cfg: *ModelConfig, xfm_cfg: *ModelConfig, synced
 /// Takes a resident model out of memory, inside its job turn: its restore points not on SSD are written while the
 /// state they lean on is still there, then its arrays and its arch's process-wide state go.
 fn retire(entry: *LoadedModel, why: []const u8) void {
-    const on_mlx = !arch_handle.onEngine(entry.handle, entry.config);
     scheduler_mod.flushLiveState(entry, why);
     if (std.mem.eql(u8, why, "unload") or std.mem.eql(u8, why, "evict")) {
         if (@import("adaptive_serving.zig").currentPtr().*) |rt| rt.parkExportsForUnload(entry);
     }
     entry.unloadResident();
     if (entry.config) |c| arch_serve.unloadModel(c);
-    if (on_mlx) _ = mlx.mlx_clear_cache();
 }
 
 /// Drops the scheduler's view of a model `retire` freed.
@@ -1418,7 +1416,6 @@ test "Cooler eviction drains retired mappings and the free pool during a JobTurn
     try mlx.requireGpu();
     const core = @import("tensor/core.zig");
     const cfg: ModelConfig = .{ .model_type = "step5_vl" };
-    if (!arch_handle.onEngine(null, &cfg)) return error.SkipZigTest;
     const enabled = mlx.engine.enabled;
     defer @import("test_support.zig").restoreEngine(enabled);
     const job = cooler_lifecycle.JobTurn.begin(null, &cfg);

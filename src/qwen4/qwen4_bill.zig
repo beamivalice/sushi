@@ -41,7 +41,7 @@ pub fn roundCaptureStates(config: *const model_mod.ModelConfig) ?u64 {
     while (rows <= 1 + @as(c_int, @intCast(@import("../mtp.zig").MAX_DEPTH))) : (rows += 1) {
         if (qwen4_gdn.gdnVerifyFoldFor(rows)) solo = @max(solo, @as(u64, @intCast(rows)));
     }
-    const joins = @import("../cooler_side.zig").onEngine(config) and @import("qwen4_config.zig").supportsBatchedRows(config);
+    const joins = @import("qwen4_config.zig").supportsBatchedRows(config);
     return solo + (if (joins) joined_round_states else 0);
 }
 
@@ -264,9 +264,7 @@ pub fn denseRebuildRows(config: *const model_mod.ModelConfig, fwd: u64) ?u64 {
 /// A prefill width that gathers by block index holds a row-chunked score sheet, never the `[S, kv]` mask.
 pub fn gatheredMaskBytes(config: *const model_mod.ModelConfig, fwd: u64, kv: u64) ?u64 {
     if (fwd < trunk_mod.FUSED256_MIN_Q_LEN or !qwen4_qsa_gather.qsaGatherEnabled()) return null;
-    if (@import("../cooler_side.zig").onEngine(config))
-        return qwen4_qsa_select.qsaPrefillTransientBytesEngineFor(config.indexer_n_heads, fwd, kv, config.indexer_compress_ratio, config.indexer_head_dim, config.indexer_budget);
-    return qwen4_qsa_select.qsaPrefillTransientBytesFor(config.indexer_n_heads, fwd, kv, config.indexer_compress_ratio, config.indexer_head_dim, config.indexer_budget);
+    return qwen4_qsa_select.qsaPrefillTransientBytesEngineFor(config.indexer_n_heads, fwd, kv, config.indexer_compress_ratio, config.indexer_head_dim, config.indexer_budget);
 }
 
 /// Per-token bytes of the MTP head's own KV at the scheme it was LOADED with, billed once per request when MTP is on.

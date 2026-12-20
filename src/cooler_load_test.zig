@@ -6,14 +6,10 @@ const testing = std.testing;
 const mlx = @import("mlx.zig");
 const model_mod = @import("model.zig");
 const model_parse = @import("model_parse.zig");
-const model_weights = @import("model_weights.zig");
-const Trunk = @import("trunk.zig").Trunk;
 const registry = @import("arch/registry.zig");
 const arch_handle = @import("arch/handle.zig");
 const test_support = @import("test_support.zig");
 const model_load = @import("model_load.zig");
-const load_settings = @import("model_load/settings.zig");
-const services_mod = @import("scheduler/services.zig");
 const io = std.Io.Threaded.global_single_threaded.io();
 const contract = @import("cooler_contract_test.zig");
 const Load = contract.Load;
@@ -49,7 +45,7 @@ test "cooler contract: a Cooler load that drops experts by usage serves, routing
             ld.config.drop_expert = n;
             try ld.load(root);
             defer _ = ld.close();
-            try testing.expect(ld.onEngine());
+            try testing.expect(ld.isCoolerStream());
             // Every expert the router can pick is resident: a one-row request reads no route on the host.
             const engine = ld.xfm.expert_stream orelse return error.TestExpectedExpertStream;
             if (engine.plan.resident) {
@@ -76,7 +72,7 @@ test "cooler contract: a Cooler load runs on the engine and holds every weight i
             var cooler: Load = undefined;
             try cooler.openLight(C, dir, true);
             defer _ = cooler.close();
-            try testing.expect(cooler.onEngine());
+            try testing.expect(cooler.isCoolerStream());
             try testing.expectEqual(@as(usize, 0), try C.weightsOutsideRegions(cooler.xfm));
             if (!cooler.config.expert_streaming or cooler.config.stream_mtp_head) try testing.expect(C.headLoaded(cooler.xfm));
         }
@@ -245,7 +241,7 @@ test "cooler contract: a Cooler load under each KV precision and context extensi
                         if (comptime std.mem.eql(u8, r[1], "kv_quant")) {
                             try testing.expect(ld.config.overrides.kv_quant != null);
                         } else try testing.expect(ld.config.overrides.yarn_factor != null);
-                        try testing.expect(ld.onEngine());
+                        try testing.expect(ld.isCoolerStream());
                     }
                 };
                 Cell.d = dir;
@@ -373,7 +369,6 @@ test "cooler contract: a resident load beside buffers already past a declared wi
 
     var config = try model_parse.parseConfig(io, a, dir);
     defer config.deinit(a);
-    @import("cooler_side.zig").forTest(&config, true);
     const floor = bills_machine.ceilingNow().floor().?;
     try testing.expect(floor > 0 and floor <= 1 << 30);
 
@@ -410,87 +405,6 @@ test "cooler contract: a resident load beside buffers already past a declared wi
     try testing.expect(!admitted);
     try testing.expectEqualStrings("InsufficientMemory", req.outcome.errorName().?);
     try testing.expect(std.mem.indexOf(u8, req.refusal_text[0..req.refusal_text_len], "iogpu.wired_limit_mb = ") != null);
-}
-
-/// What a load's preflight saw of MLX's pool when it read the memory (the serving-bill hook runs inside it).
-const PreflightSawMlx = struct {
-    var mlx_cache: ?usize = null;
-    fn bill(_: *const model_mod.ModelConfig, _: u64) ?services_mod.LoadServingBill {
-        var c: usize = 0;
-        _ = mlx.mlx_get_cache_memory(&c);
-        mlx_cache = c;
-        // Past the eviction: the first checked MLX call from here is the new load's weights'.
-        mlx.fault.arm(1);
-        return null;
-    }
-};
-
-/// A load of the tiny Qwen (on the engine or on MLX) that evicts the same pack loaded on MLX, failed at its first
-/// weights call; returns what MLX's pool held when its preflight read the memory.
-fn evictMlxModel(new_on_engine: bool) !usize {
-    try mlx.requireGpu();
-    const dir = std.mem.span(std.c.getenv("QWEN4_STQ_TINY") orelse return error.SkipZigTest);
-    const a = testing.allocator;
-    const registry_mod = @import("model_registry.zig");
-    const scheduler_mod = @import("scheduler.zig");
-    const was_enabled = mlx.engine.enabled;
-    mlx.engine.enabled = true;
-    defer test_support.restoreEngine(was_enabled);
-    defer mlx.fault.disarm();
-    _ = mlx.mlx_clear_cache();
-
-    const reg = try registry_mod.ModelRegistry.init(a, io, null, 3, 0, null);
-    defer reg.deinit();
-    // The victim: the same pack loaded on MLX (Wave 1C test side), as a served load leaves it on the heap.
-    const victim = try reg.registerStub("victim", dir, 0);
-    const config = try a.create(model_mod.ModelConfig);
-    victim.config = config;
-    config.* = try model_parse.parseConfig(io, a, dir);
-    load_settings.applyModelSettings(config, .{});
-    @import("cooler_side.zig").forTest(config, false);
-    try testing.expect(!arch_handle.onEngine(null, config));
-    const weights = try a.create(model_weights.Weights);
-    weights.* = try model_weights.loadWeightsForConfig(io, a, dir, config, false);
-    victim.weights = weights;
-    const t = try a.create(Trunk);
-    t.* = try Trunk.init(io, a, config.*, weights);
-    victim.handle = arch_handle.adopt(t);
-    var active_victim: usize = 0;
-    _ = mlx.mlx_get_active_memory(&active_victim);
-    reg.mutex.lockUncancelable(io);
-    reg.markReadyLocked(victim, active_victim);
-    reg.markEvictingLocked(victim);
-    reg.mutex.unlock(io);
-
-    // A second id has a folder of its own (`FolderId`); the load reads the pack from `req.model_dir`.
-    var other_tmp = testing.tmpDir(.{});
-    defer other_tmp.cleanup();
-    var ob: [std.fs.max_path_bytes]u8 = undefined;
-    const other = try reg.registerStub("other", ob[0..try other_tmp.dir.realPath(io, &ob)], 0);
-    reg.mutex.lockUncancelable(io);
-    try testing.expect(reg.tryBeginLoadLocked(other));
-    reg.mutex.unlock(io);
-    var other_config = try model_parse.parseConfig(io, a, dir);
-    defer other_config.deinit(a);
-    load_settings.applyModelSettings(&other_config, .{});
-    @import("cooler_side.zig").forTest(&other_config, new_on_engine);
-    try testing.expectEqual(new_on_engine, arch_handle.onEngine(null, &other_config));
-    var victims = [_]*registry_mod.LoadedModel{victim};
-    var sch = scheduler_mod.Scheduler.initForTest(std.testing.io, std.testing.allocator);
-    sch.registry = reg;
-    sch.io = io;
-    sch.allocator = a;
-    sch.ctx_size_flag = 0;
-    sch.services.storage.load_serving_bill = &PreflightSawMlx.bill;
-    PreflightSawMlx.mlx_cache = null;
-    var req: scheduler_mod.LoadRequest = .{ .entry = other, .config = &other_config, .tok = undefined, .chat_config = undefined, .model_dir = dir, .evict_entries = &victims };
-    try testing.expect(!model_load.runLoadRequest(&sch, &req));
-    mlx.fault.disarm();
-    var msg: [300]u8 = undefined;
-    _ = mlx.takeError(&msg);
-    try testing.expectEqual(registry_mod.LoadState.unloaded, victim.state);
-    _ = mlx.mlx_clear_cache();
-    return PreflightSawMlx.mlx_cache orelse error.TestUnexpectedResult;
 }
 
 test "cooler contract: a Cooler load beside a sealed one that the load cannot fit beside plans the first one's eviction under a cap that holds both bills, then loads" {
@@ -606,14 +520,6 @@ test "cooler contract: a model on the ledger that another load evicts gives its 
     try testing.expectEqual(registry_mod.LoadState.unloaded, victim.state);
     try testing.expectEqual(base, ledger_mod.unseenBeside(null));
     try testing.expect(config.static_ledger == null);
-}
-
-test "cooler contract: a load that evicts a model on MLX reads its preflight with the victim's freed buffers given back, on the engine as on MLX" {
-    for ([_]bool{ true, false }) |new_on_engine| {
-        const parked = try evictMlxModel(new_on_engine);
-        errdefer std.debug.print("a load {s} that evicted a model on MLX read its preflight beside {d} KB in MLX's pool\n", .{ if (new_on_engine) "on the engine" else "on MLX", parked >> 10 });
-        try testing.expect(parked < 1 << 20);
-    }
 }
 
 test "cooler contract: two co-resident planned Cooler loads keep disjoint narrow arenas, bill exact arena bytes, and unload independently" {

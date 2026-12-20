@@ -115,8 +115,7 @@ test {
 }
 
 pub fn init(io: std.Io, allocator: std.mem.Allocator, config: Config, weights: *trunk.Weights, s: mlx.mlx_stream) !Trunk {
-    var line_buf: [256]u8 = undefined;
-    @import("../log.zig").info("{s}\n", .{@import("../cooler_side.zig").line(&line_buf, "[qwen4] forwards", &config)});
+    @import("../log.zig").info("[qwen4] forwards: on Sushi Cooler, the engine of our own\n", .{});
     {
         const exl3_kernels = @import("sushi_exl3").kernels;
         if (config.expert_layout == .exl3_k4) {
@@ -293,7 +292,6 @@ pub fn deinit(xfm: Model) void {
 const qwen4_cooler = @import("qwen4_cooler.zig");
 
 /// What the shared Sushi Cooler contract suite asks of this arch (`src/cooler_contract_test.zig`).
-pub const cooler: @import("../arch/config.zig").Cooler = .{};
 
 pub const cooler_contract = @import("qwen4_contract.zig");
 
@@ -1239,7 +1237,7 @@ test "qwen4 reconfigLoopParams refreshes live and folded digests and refuses non
     const t = std.testing;
     const a = t.allocator;
     var cfg: Config = .{ .model_type = "qwen4_moe", .num_hidden_layers = 3, .hidden_size = 128 };
-    const stream = if (mlx.enable_mlx) mlx.mlx_default_cpu_stream_new() else mlx.mlx_stream_new();
+    const stream = mlx.mlx_stream_new();
     var xfm = Trunk.initHost(a, cfg, stream) catch |err| {
         _ = mlx.mlx_stream_free(stream);
         return err;

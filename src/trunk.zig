@@ -542,8 +542,7 @@ pub const Trunk = struct {
     pub const warmup = model_handle.warmup;
 
     pub fn init(io: std.Io, allocator: std.mem.Allocator, config: ModelConfig, weights: *Weights) !Trunk {
-        // The thread's default GPU stream, not a dedicated one: mlx streams are thread-local.
-        const s = arch_life.ownStream(&config) orelse mlx.gpuStream();
+        const s = mlx.engine.stream();
         fp8_block.shared().tile_nax = verifyQmmNaxAvailable();
         return arch_life.init(io, allocator, config, weights, s);
     }

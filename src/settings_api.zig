@@ -4556,7 +4556,6 @@ test "settings api: memory_budget_gb and weight_budget_gb compose, decouple lock
         cfg.expert_cache_slots = 8;
         cfg.expert_cache_bytes = 18 * GiB;
         cfg.expert_borrow_bytes = 8 * GiB;
-        cfg.cooler.engine = .on;
         cfg.static_ledger = &led;
 
         // Lock registry.mutex just as collectRows does on live `sushi serve`.

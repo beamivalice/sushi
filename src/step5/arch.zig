@@ -64,7 +64,6 @@ pub fn streamedResidentSplit(io: std.Io, allocator: std.mem.Allocator, model_dir
 }
 
 /// Every Step-5 load runs on Sushi Cooler: no MLX opt-out arm exists.
-pub const cooler: arch_config.Cooler = .{};
 pub const cooler_contract = @import("step5_contract.zig");
 
 pub const config_types = chat.config_types;
@@ -126,9 +125,9 @@ pub fn releaseOwn() !OwnConfig {
     return config_file.parseText(step5_fixtures.config);
 }
 
-pub fn init(io: std.Io, allocator: std.mem.Allocator, config: Config, weights: *trunk.Weights, s: api.Stream) !Trunk {
+pub fn init(io: std.Io, allocator: std.mem.Allocator, config: Config, weights: *trunk.Weights, _: api.Stream) !Trunk {
     const own = config_file.of(&config) orelse return error.Step5ConfigMissing;
-    const model_stream = @import("../cooler_side.zig").stream(&config) orelse s;
+    const model_stream = api.stream();
     var shell = try arch_host.initHost(allocator, config, model_stream);
     errdefer arch_host.deinitHost(&shell);
     const st = step5_state.of(&shell);

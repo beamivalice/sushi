@@ -225,8 +225,7 @@ pub fn initDsv41(allocator: std.mem.Allocator, config: ModelConfig, weights: *We
     ds.model = mdl;
     ds.loader_weights = weights;
     dsv41_model.logMemory(mdl);
-    var line_buf: [256]u8 = undefined;
-    log.info("{s}\n", .{@import("../cooler_side.zig").line(&line_buf, "[dsv41] decode forwards (one row, DSpark draft and verify rows)", &config)});
+    log.info("[dsv41] decode forwards (one row, DSpark draft and verify rows): on Sushi Cooler, the engine of our own\n", .{});
     log.info("{s}\n", .{dsv41_borrow.prefill_line});
     dsv41_model.setFused(mdl, diagEnvOn("SUSHI_DSV41_COMPOSED"));
     if (config.loop.spec.isRequested()) {

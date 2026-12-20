@@ -142,7 +142,7 @@ pub fn planOnConfig(config: *model.ModelConfig, cfg: types.Config, kv_bits: u8, 
     config.kv_offload_active = false;
     config.kv_offload_slab_bytes = 0;
     config.kv_offload_slab_pinned = false;
-    if (cfg.mode != .on or !@import("../cooler_side.zig").onEngine(config)) return;
+    if (cfg.mode != .on or @import("../cooler_side.zig").formatGap(config) != null) return;
     const g = pageGeometry(config, kv_bits);
     if (g.offloaded_layers == 0) return;
     const bytes = types.autoSlabPoolBytes(g, @max(config.max_concurrent, 1), avail_room, override_bytes);

@@ -1364,9 +1364,6 @@ const RestoreHooks = struct {
     pub fn servesMulti(dsv: *dsv41_model.Model) bool {
         return dsv.serves_rows;
     }
-    pub fn onEngine(_: *dsv41_model.Model) bool {
-        return true;
-    }
     pub fn assertBound(dsv: *dsv41_model.Model, slot: *Slot) void {
         std.debug.assert(dsv.bound == slotRequest(slot));
     }
@@ -1681,13 +1678,13 @@ test "streamed DeepSeek coolerRows joins rows with working-set headroom" {
     try std.testing.expectEqual(@as(usize, 1), sched.streamedRowsCap(8, 3, 5, 16));
     try std.testing.expectEqual(@as(usize, 2), sched.streamedRowsCap(8, 3, 6, 16));
     try std.testing.expectEqual(@as(usize, 3), sched.streamedRowsCap(8, 2, 6, 16));
-    var cfg = ModelConfig{ .model_type = "deepseek_v41", .expert_streaming = true, .cooler = .{ .for_test = true } };
+    var cfg = ModelConfig{ .model_type = "deepseek_v41", .expert_streaming = true };
     cfg.setOwnConfig(try dsv41_config.releaseStqForTest());
     // Unset or tight streamed cache stays exclusive (1 row).
     try std.testing.expectEqual(@as(usize, 1), coolerRows(&cfg).rows);
     cfg.expert_cache_slots = 34;
     try std.testing.expectEqual(@as(usize, 1), coolerRows(&cfg).rows);
-    // Roomy streamed cache unlocks joined rows capped by working-set headroom on Cooler, still refused on MLX.
+    // Roomy streamed cache unlocks joined rows capped by working-set headroom on Cooler.
     cfg.expert_cache_slots = 48;
     try std.testing.expectEqual(@min(sched.hwJoinedRowsMax(), @as(usize, 2)), coolerRows(&cfg).rows);
     cfg.expert_cache_slots = 113;
@@ -1697,9 +1694,6 @@ test "streamed DeepSeek coolerRows joins rows with working-set headroom" {
     cfg.expert_cache_slots = 384;
     try std.testing.expectEqual(sched.hwJoinedRowsMax(), coolerRows(&cfg).rows);
     try std.testing.expect(batches(&cfg));
-    cfg.expert_resident = false;
-    cfg.cooler.for_test = false;
-    try std.testing.expectEqual(@as(usize, 1), coolerRows(&cfg).rows);
 }
 
 test "dsv41 groupForward error unwind resets plain slots even when st.n still equals ctx.cache.step" {
@@ -2352,7 +2346,7 @@ test "dsv41 rows: c = 8 grouped DSpark allocates up to the hardware joined ceili
     {
         const scope = @import("sushi_exl3").device.forceMatrix(true);
         defer scope.end();
-        var cfg = ModelConfig{ .model_type = "deepseek_v41", .expert_resident = true, .cooler = .{ .for_test = true } };
+        var cfg = ModelConfig{ .model_type = "deepseek_v41", .expert_resident = true };
         cfg.setOwnConfig(try dsv41_config.releaseStqForTest());
         const hw = sched.hwJoinedRowsMax();
         const w_mod = @import("dsv41_weights.zig");
@@ -2367,7 +2361,7 @@ test "dsv41 rows: c = 8 grouped DSpark allocates up to the hardware joined ceili
         // SIMD fallback: no matrix units, so admission stays at the 16-slot ceiling.
         const scope = @import("sushi_exl3").device.forceMatrix(false);
         defer scope.end();
-        var cfg = ModelConfig{ .model_type = "deepseek_v41", .expert_resident = true, .cooler = .{ .for_test = true } };
+        var cfg = ModelConfig{ .model_type = "deepseek_v41", .expert_resident = true };
         cfg.setOwnConfig(try dsv41_config.releaseStqForTest());
         try testing.expectEqual(@as(usize, 16), coolerRows(&cfg).rows);
         try testing.expectEqual(@as(?usize, 16), rowCap(&cfg));

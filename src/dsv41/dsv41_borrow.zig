@@ -803,15 +803,7 @@ test "dsv41 borrow: decode runs on the engine for every pack, the release's own 
     var config = try dsv41Config();
     // A config with no trellis decode is the release's own layout.
     try testing.expect(cfg_mod.ofPtr(&config).?.expert_dec == null and cfg_mod.ofPtr(&config).?.trunk_dec == null);
-    try testing.expect(cooler_side.sideOf(&config) == .engine);
-}
-
-test "dsv41 borrow: the load line names the side and why, with Sushi Cooler as the engine's name" {
-    const cooler_side = @import("../cooler_side.zig");
-    const what = "[dsv41] decode forwards (one row, DSpark draft and verify rows)";
-    var buf: [256]u8 = undefined;
-    var config = try dsv41Config();
-    try testing.expectEqualStrings(what ++ ": on Sushi Cooler, the engine of our own", cooler_side.line(&buf, what, &config));
+    try testing.expect(cooler_side.formatGap(&config) == null);
 }
 
 test "dsv41 borrow: the ledger bills a Cooler load's engine buffers under its idle cap" {
@@ -834,8 +826,7 @@ test "dsv41 borrow: a DeepSeek load runs on Sushi Cooler in tests" {
     var cfg = try model_parse.parseConfig(io, a, dir);
     defer cfg.deinit(a);
     model_load_settings.applyModelSettings(&cfg, .{});
-    try testing.expect(cooler_side.sideOf(&cfg) == .engine);
-    try testing.expect(cooler_side.onEngine(&cfg));
+    try testing.expect(cooler_side.formatGap(&cfg) == null);
 }
 
 test "dsv41 borrow: a load's served warm runs its forwards under the warm budget, which its end lifts" {

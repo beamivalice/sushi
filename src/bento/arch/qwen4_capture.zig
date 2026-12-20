@@ -2293,17 +2293,15 @@ test "capture: a calibration window's forward runs on the cut Qwen pack, bound a
     try t.expect(hidden != null);
 }
 
-test "capture: enable_mlx=false maxRecommendedWorkingSet reports Metal working set" {
+test "capture: zero-MLX maxRecommendedWorkingSet reports Metal working set" {
     const t = std.testing;
     try metal_ctx.requireGpu();
-    if (comptime host.mlx.enable_mlx) return error.SkipZigTest;
     const ws = host.mlx.maxRecommendedWorkingSet();
     try t.expect(ws > 0);
 }
 
-test "capture: enable_mlx=false mlx_metal_command_buffer_count does not poison MLX error latch" {
+test "capture: zero-MLX mlx_metal_command_buffer_count does not poison MLX error latch" {
     const t = std.testing;
-    if (comptime host.mlx.enable_mlx) return error.SkipZigTest;
     var scratch: [512]u8 = undefined;
     _ = host.mlx.takeError(&scratch);
     var count: usize = 99;
@@ -2314,10 +2312,9 @@ test "capture: enable_mlx=false mlx_metal_command_buffer_count does not poison M
     try t.expect(!poisoned);
 }
 
-test "capture: enable_mlx=false kld.loadModel refuses coolerGap config with CoolerRequired and zero latch poison" {
+test "capture: zero-MLX kld.loadModel refuses coolerGap config with CoolerRequired and zero latch poison" {
     const t = std.testing;
     const io = t.io;
-    if (comptime host.mlx.enable_mlx) return error.SkipZigTest;
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
     // Minimal valid qwen4_exp config with affine trunk (quant_bits=4) and BF16 experts -> trips qwen4_cooler.coolerGap.
@@ -2340,10 +2337,9 @@ test "capture: enable_mlx=false kld.loadModel refuses coolerGap config with Cool
     try t.expect(!poisoned);
 }
 
-test "capture: enable_mlx=false model_weights.loadWeightsSingleFile does not poison MLX error latch" {
+test "capture: zero-MLX model_weights.loadWeightsSingleFile does not poison MLX error latch" {
     const t = std.testing;
     const io = t.io;
-    if (comptime host.mlx.enable_mlx) return error.SkipZigTest;
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
     try tmp.dir.writeFile(io, .{ .sub_path = "empty.safetensors", .data = "{}" });

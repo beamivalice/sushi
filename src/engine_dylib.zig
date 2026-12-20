@@ -156,11 +156,7 @@ fn refusalOf(cfg: *const model.ModelConfig) ?[]const u8 {
     for (registry.guest_model_types) |m| if (std.mem.eql(u8, m, cfg.model_type)) {
         const tag = registry.ofModelType(m) orelse continue;
         if (arch_vtable.getOpt(tag) == null) return "this model type is not linked into this engine build";
-        return switch (cooler_side.sideOf(cfg)) {
-            .engine => null,
-            .mlx_gap => |why| why,
-            else => "this pack loads on MLX only, which the engine dylib does not link",
-        };
+        return cooler_side.formatGap(cfg);
     };
     return "sushi's engine serves only the model types its registry routes to a host (registry.guest_model_types)";
 }
@@ -525,17 +521,17 @@ test "engine dylib: the table is the one mlx-serve reads, under its entry symbol
 }
 
 test "engine dylib: a host is routed only a guest model type that loads on Sushi Cooler" {
-    const stq: model.ModelConfig = .{ .model_type = "qwen4_exp", .expert_layout = .exl3_k4, .expert_quant_codebook = .spec1, .cooler = .{ .for_test = true } };
-    const ds: model.ModelConfig = .{ .model_type = "deepseek_v41", .cooler = .{ .for_test = true } };
+    const stq: model.ModelConfig = .{ .model_type = "qwen4_exp", .expert_layout = .exl3_k4, .expert_quant_codebook = .spec1 };
+    const ds: model.ModelConfig = .{ .model_type = "deepseek_v41" };
     for ([_]*const model.ModelConfig{ &stq, &ds }) |c| {
         const guest = for (registry.guest_model_types) |m| {
             if (std.mem.eql(u8, m, c.model_type)) break true;
         } else false;
         try testing.expectEqual(guest, refusalOf(c) == null);
     }
-    const m5: model.ModelConfig = .{ .model_type = "mistral5", .cooler = .{ .for_test = true } };
+    const m5: model.ModelConfig = .{ .model_type = "mistral5" };
     try testing.expectEqual(registry.ofModelType("mistral5") != null, refusalOf(&m5) == null);
-    const affine: model.ModelConfig = .{ .model_type = "qwen4_moe", .quant_bits = 8, .cooler = .{ .for_test = true } };
+    const affine: model.ModelConfig = .{ .model_type = "qwen4_moe", .quant_bits = 8 };
     try testing.expect(refusalOf(&affine) != null);
     for ([_][]const u8{ "glm5_next", "mimo_v2", "step5_vl", "llama" }) |t| {
         const c: model.ModelConfig = .{ .model_type = t };

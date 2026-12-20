@@ -15,7 +15,6 @@ const builtin = @import("builtin");
 const bills_policy = @import("../billing/policy.zig");
 const bills_refusal = @import("../billing/refusal.zig");
 const control_plane = @import("control_plane.zig");
-const cooler_side = @import("../cooler_side.zig");
 const err_name = @import("../err_name.zig");
 const io_util = @import("../io_util.zig");
 const log = @import("../log.zig");
@@ -123,7 +122,6 @@ pub fn ensureLoadedOnce(self: *Scheduler, id_or_empty: []const u8, retry_failed:
     const owned_cfg = cpu_preload.config;
     load_settings.applyModelSettings(owned_cfg, settings);
     load_settings.stampLoopAvailability(self.io, owned_cfg, entry.path);
-    if (comptime builtin.is_test) if (self.test_on_cooler) |on| cooler_side.forTest(owned_cfg, on);
     var launch_buf: [384]u8 = undefined;
     if (load_settings.launchRefusal(&launch_buf, owned_cfg, self.kv_quant, self.ctx_size_flag, trunk.Trunk.mtpHeadKvQuantFlag().*)) |r| {
         log.err("{s}\n", .{r.line});

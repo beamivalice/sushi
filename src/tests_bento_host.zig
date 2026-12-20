@@ -16,7 +16,6 @@ pub const dsv41_config = @import("dsv41/dsv41_config.zig");
 pub const dsv41_engram = @import("dsv41/dsv41_engram.zig");
 pub const dsv41_source = @import("dsv41/dsv41_source.zig");
 pub const dsv41_scope = @import("dsv41/dsv41_scope.zig");
-pub const cooler_side = @import("cooler_side.zig");
 pub const dsv41_kld_capture = @import("dsv41/kld_capture.zig");
 pub const has_step5 = @hasField(@import("arch/registry.zig").Tag, "step5");
 pub const step5_config = if (has_step5) @import("arch/registry.zig").Mod(.step5).step5_config else struct {};

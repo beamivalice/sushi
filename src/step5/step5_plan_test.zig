@@ -675,7 +675,6 @@ test "step5 bill: prefillChunkCost honors chunkTransientFloor on release config 
     const io = std.Io.Threaded.global_single_threaded.io();
     var config = try @import("../model_parse.zig").parseConfigText(io, testing.allocator, "", step5_fixtures.config);
     defer config.deinit(testing.allocator);
-    config.cooler.for_test = true;
 
     config.keeps_tower = false;
     try testing.expectEqual(

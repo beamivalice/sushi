@@ -344,7 +344,6 @@ test "resolveStreamedColdLoadGate: total_memory keeps ev.breakdown.total_need_by
     var cfg = try model_parse.parseConfig(io, a, root);
     defer cfg.deinit(a);
     cfg.expert_quant_codebook = .spec1;
-    @import("../cooler_side.zig").forTest(&cfg, true);
 
     const layers: u64 = cfg.expertLayerCount();
     const experts: u64 = cfg.keptExperts();
@@ -885,7 +884,7 @@ test "resolveBudget: explicit CLI flag overrides settings and switches modes cle
     try testing.expect(!resolveBudget(0, 0, 0, 0, false).setting_ignored);
 }
 
-fn syntheticQwenPack(io: std.Io, allocator: std.mem.Allocator, on_cooler: bool, with_all_bytes: bool, vision_bytes: u64) !StreamingPack {
+fn syntheticQwenPack(io: std.Io, allocator: std.mem.Allocator, _: bool, with_all_bytes: bool, vision_bytes: u64) !StreamingPack {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = @embedFile("../fixtures/model-configs/qwen4_exp.json") });
@@ -894,7 +893,6 @@ fn syntheticQwenPack(io: std.Io, allocator: std.mem.Allocator, on_cooler: bool, 
     var cfg = try model_parse.parseConfig(io, allocator, root);
     cfg.expert_layout = .exl3_k4;
     cfg.expert_quant_codebook = .spec1;
-    @import("../cooler_side.zig").forTest(&cfg, on_cooler);
     cfg.has_vision = vision_bytes > 0;
     const layers: u64 = cfg.expertLayerCount();
     const experts: u64 = cfg.keptExperts();
@@ -1035,7 +1033,7 @@ test "bill pin: the machine-limit arithmetic" {
 
 test "bill pin: the streamed-load fit" {
     try fixtures.pinConfigs("expertStreaming", &.{
-        262144, 4026630144, 9383286272, 6174113792, 1, 0,
+        262144, 4026630144, 7962001408, 6174113792, 1, 0,
         262144, 623771044,  623771044,  2771254692, 1, 0,
     }, struct {
         fn run(c: *const fixtures.PinCfg, g: *fixtures.PinGot) void {
@@ -1346,7 +1344,6 @@ test "plannedRamDefaultBeside: min-only prefill_chunk_min = 16384 matches explic
         .linear_conv_kernel_dim = 4,
         .serve_defaults = .{ .context = 262_144 },
         .expert_streaming = true,
-        .cooler = .{ .for_test = true },
     };
     cfg.prefix_cache.stamped = true;
     cfg.prefix_cache.plan = .{
@@ -1395,7 +1392,6 @@ test "streamed expert budget and preflight account for kv_offload_slab_bytes exa
         .expert_quant_codebook = .spec1,
         .stream_mtp_head = true,
         .expert_streaming = true,
-        .cooler = .{ .for_test = true },
         .kv_offload_active = true,
         .kv_offload_slab_bytes = 0,
     };
@@ -1468,7 +1464,6 @@ test "plannedRamDefaultBeside: auto-ctx conc floor preserves single-request, exp
         .serve_defaults = .{ .context = 262_144 },
         .expert_streaming = true,
         .expert_resident = true,
-        .cooler = .{ .for_test = true },
     };
     qcfg.prefix_cache.stamped = true;
     qcfg.prefix_cache.plan = .{
@@ -1532,7 +1527,6 @@ test "issue #1207: tail-aliasing safety guards (non-aliasing archs, low-borrow s
         .expert_streaming = true,
         .expert_cache_bytes = 24 * GiB,
         .expert_borrow_bytes = 0,
-        .cooler = .{ .for_test = true },
     };
     try testing.expect(!bills_ledger.tailAliasesWideArena(&qcfg));
     try testing.expectEqual(@as(u64, 7200 * MiB), bills_ledger.tailAliasedArenaBytes(&qcfg, 7200 * MiB, 1000 * MiB, 1000 * MiB));
@@ -1658,7 +1652,6 @@ test "resident-expert priority shrinks auto kv_offload_slab_bytes before spillin
         .expert_quant_codebook = .spec1,
         .stream_mtp_head = true,
         .max_concurrent = 1,
-        .cooler = .{ .for_test = true },
     };
     const kv_bits: u8 = @intCast(bills_policy.defaultKvBits(&cfg));
     const floor = arch_kv_offload.minSlabPool(&cfg, kv_bits).?;
@@ -1781,7 +1774,6 @@ test "chunkHoldingContext applies tail-aliasing only when canTailAliasNow holds"
         .expert_streaming = true,
         .expert_cache_bytes = 24 * GiB,
         .expert_borrow_bytes = 12 * GiB,
-        .cooler = .{ .for_test = true },
     };
     var bbuf: [256]u8 = undefined;
     const bounds = bills_ledger.prefillChunkBounds(&bbuf, &cfg).bounds;
@@ -1842,7 +1834,6 @@ test "plannedRamDefaultBeside: preserves kv_offload_slab_bytes on auto-ctx RAM d
         .expert_streaming = true,
         .expert_resident = true,
         .max_concurrent = 1,
-        .cooler = .{ .for_test = true },
     };
     cfg.prefix_cache.stamped = true;
     cfg.prefix_cache.plan = .{
@@ -1855,9 +1846,9 @@ test "plannedRamDefaultBeside: preserves kv_offload_slab_bytes on auto-ctx RAM d
     const with_slab = plannedRamDefaultBeside(&cfg);
     try testing.expectEqual(without_slab + 1 * GiB, with_slab);
 
-    // Off-ledger MLX branch respects defaultKvBits instead of hardcoded 16-bit.
+    // Off-ledger branch respects defaultKvBits instead of hardcoded 16-bit.
     var mcfg = cfg;
-    mcfg.cooler = .{ .for_test = false };
+    mcfg.quant_bits = 4;
     mcfg.pinned_context = 65_536;
     mcfg.kv_offload_active = false;
     mcfg.kv_offload_slab_bytes = 0;
@@ -1905,7 +1896,6 @@ test "canTailAliasNow rejects sibling static ledger with unseen==0 and sibling n
         .expert_streaming = true,
         .expert_cache_bytes = 24 * GiB,
         .expert_borrow_bytes = 12 * GiB,
-        .cooler = .{ .for_test = true },
     };
     var l1: ledger_mod.Ledger = .{};
     l1.setBudget(40 * GiB);
@@ -1924,7 +1914,7 @@ test "canTailAliasNow rejects sibling static ledger with unseen==0 and sibling n
     defer l2.letGo();
     try testing.expectEqual(@as(u64, 0), ledger_mod.unseenBeside(&l1));
     const led_entry = try reg.registerStub("led-sib", "/tmp/led-sib", 1 * GiB);
-    var led_cfg: ModelConfig = .{ .model_type = "qwen4_exp", .cooler = .{ .for_test = true }, .static_ledger = &l2 };
+    var led_cfg: ModelConfig = .{ .model_type = "qwen4_exp", .static_ledger = &l2 };
     led_entry.config = &led_cfg;
     led_entry.state = .ready;
     defer {
@@ -1936,7 +1926,7 @@ test "canTailAliasNow rejects sibling static ledger with unseen==0 and sibling n
 
     // Sibling ready non-ledger Cooler model blocks tail-aliasing.
     const cooler_entry = try reg.registerStub("cooler-sib", "/tmp/cooler-sib", 1 * GiB);
-    var cooler_cfg: ModelConfig = .{ .model_type = "qwen4_exp", .cooler = .{ .for_test = true } };
+    var cooler_cfg: ModelConfig = .{ .model_type = "qwen4_exp" };
     cooler_entry.config = &cooler_cfg;
     cooler_entry.state = .ready;
     defer {

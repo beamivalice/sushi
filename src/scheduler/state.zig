@@ -305,7 +305,6 @@ pub const Scheduler = struct {
     submit_cond: std.Io.Condition,
 
     inference_thread: ?std.Thread,
-    test_on_cooler: ?bool = null,
     test_skip_warm: bool = false,
     budget_revise_gen: std.atomic.Value(u64) = .init(0),
     shutdown: std.atomic.Value(bool),

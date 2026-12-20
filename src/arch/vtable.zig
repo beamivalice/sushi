@@ -81,7 +81,6 @@ pub const ConfigVTable = struct {
     aliases: []const config_types.Alias = &.{},
     pack_layout: config_types.PackLayout = .{},
     repack: ?config_types.Repack = null,
-    has_cooler: bool = false,
     per_layer_rope_theta: bool = false,
     has_draft_rerank: bool = false,
     has_cooler_gap: bool = false,

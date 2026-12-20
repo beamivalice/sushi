@@ -27,7 +27,7 @@ const expectError = @import("../test_expect.zig").expectError;
 /// keeps many chunks' score sheets until a block is evaluated, so its bill stays fitted to the whole f32 sheet
 /// (heads x N^2) and its row activations, >= 25% over the measured peak (`qwen vision ubench`).
 pub fn encodeScratchBytes(config: *const ModelConfig, n_patches: u64) u64 {
-    return scratchOf(Widths.of(config), @import("../cooler_side.zig").onEngine(config), ATTN_QUERY_ROWS, n_patches);
+    return scratchOf(Widths.of(config), true, ATTN_QUERY_ROWS, n_patches);
 }
 
 /// Query rows one attention step scores at a time: a block holds [heads, rows, N] score sheets, never [heads, N, N].
@@ -188,7 +188,7 @@ pub var encode_billed = false;
 
 pub const QwenVision = struct {
     s: mlx.mlx_stream,
-    /// The tower runs on Sushi Cooler, the engine of our own: the load's side (`cooler_side`), decided at its init.
+    /// The tower runs on Sushi Cooler, the engine of our own.
     own: bool = false,
     allocator: std.mem.Allocator,
     /// Evaluate the stream after every block and the output at the end, so one
@@ -227,9 +227,9 @@ pub const QwenVision = struct {
 
     /// `quantize` false keeps every matrix bf16 (parity tests against the reference).
     pub fn initWith(allocator: std.mem.Allocator, config: ModelConfig, weights: *Weights, quantize: bool) !QwenVision {
-        // A Cooler load runs its tower on the engine too, never split: every op below takes the engine's stream.
-        const own = @import("../cooler_side.zig").onEngine(&config);
-        if (own and !mlx.engine.isEnabled()) return error.EngineNotEnabled;
+        // The tower runs on Sushi Cooler: every op below takes the engine's stream.
+        const own = true;
+        if (!mlx.engine.isEnabled()) return error.EngineNotEnabled;
         // The requantization's kernels are this load's to make, as the warm's are.
         const making = @import("../arch/handle.zig").making(own);
         defer if (making) |seal| seal.end();

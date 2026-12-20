@@ -1,8 +1,8 @@
 //! `mlx_host` root for the standalone zero-MLX `bento` converter binary.
 //!
 //! Exposes only the host modules `sushi_bento`, `sushi_exl3`, and `bento_main.zig` need
-//! (zero HTTP/WebUI/MCP/scheduler/vision-codec/GLM/MiMo/MLX). Compiled with `enable_mlx = false`
-//! and `archs = &.{ "qwen4", "dsv41" }`, while directly exposing pure-host `step5_*`
+//! (zero HTTP/WebUI/MCP/scheduler/vision-codec/GLM/MiMo/MLX). Compiled with
+//! `archs = &.{ "qwen4", "dsv41" }`, while directly exposing pure-host `step5_*`
 //! config/census leaves so `bento` converts all supported model families without pulling their
 //! runtime forward graphs.
 const std = @import("std");
@@ -27,7 +27,6 @@ pub const dsv41_config = @import("dsv41/dsv41_config.zig");
 pub const dsv41_engram = @import("dsv41/dsv41_engram.zig");
 pub const dsv41_source = @import("dsv41/dsv41_source.zig");
 pub const dsv41_scope = @import("dsv41/dsv41_scope.zig");
-pub const cooler_side = @import("cooler_side.zig");
 pub const dsv41_kld_capture = @import("dsv41/kld_capture.zig");
 /// `bento` compiles only `qwen4` and `dsv41` into `registry.Tag`, yet still converts `step5` packs
 /// via pure-host `step5_config` + `step5_census` whenever `step5` is registered in the tree.
@@ -54,7 +53,3 @@ pub const cli_error = @import("cli_error.zig");
 pub const engine_digest_abi = @import("engine_digest_abi.zig");
 pub const metallib_resolve_root = @import("metallib_resolve_root.zig");
 pub const arch_registry_root = @import("arch/registry.zig");
-
-comptime {
-    if (mlx.enable_mlx) @compileError("bento must compile with enable_mlx = false (zero MLX)");
-}

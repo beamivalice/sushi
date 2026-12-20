@@ -2098,7 +2098,6 @@ test "step5 stq widthExact: every verify width 2..4 matches single-row serial de
 test "step5 mtp: resident joinedRows is 64 on NAX and 16 on SIMD while rowCap stays at max_joined_slots" {
     var cfg = @import("../model.zig").ModelConfig{ .model_type = "step5_vl" };
     cfg.expert_resident = true;
-    cfg.cooler.for_test = true;
     {
         const scope = @import("sushi_exl3").device.forceMatrix(false);
         defer scope.end();

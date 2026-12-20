@@ -13,7 +13,6 @@ const kv_cache = @import("../kv_cache.zig");
 const model_mod = @import("../model.zig");
 const trunk_mod = @import("../trunk.zig");
 const forward_diag = @import("../forward_diag.zig");
-const cooler_side = @import("../cooler_side.zig");
 const expert_stream_mod = @import("../expert_stream.zig");
 const expert_usage = @import("../expert_usage.zig");
 const expert_store = @import("../expert_store.zig");
@@ -318,20 +317,19 @@ pub fn startExpertPrefetch(
 
 /// Prepares NAX GEMM pipelines on Cooler before any dry recording runs.
 pub fn prepareStqNax(
-    config: *const ModelConfig,
+    _: *const ModelConfig,
     expert_dec: ?exl3.format.Decode,
     expert_order: exl3.kernels.TileOrder,
     trunk_dec: ?exl3.format.Decode,
     s: mlx.mlx_stream,
 ) !void {
-    if (!cooler_side.onEngine(config)) return;
     if (expert_dec) |dec| try exl3.kernels.prepareGemmNax(dec, expert_order, s);
     if (trunk_dec) |dec| try exl3.kernels.prepareGemmNax(dec, .pack, s);
 }
 
 /// Commits and synchronously wires Metal residency sets once a Cooler arch finishes booting.
-pub fn finishCoolerBoot(config: *const ModelConfig) void {
-    if (cooler_side.onEngine(config)) mlx.engine.touchSync();
+pub fn finishCoolerBoot(_: *const ModelConfig) void {
+    mlx.engine.touchSync();
 }
 
 test "ModelHost: init and intoTrunk leave all legacy trunk fields empty and resetHost keeps 0-layer cache" {

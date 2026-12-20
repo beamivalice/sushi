@@ -24,7 +24,6 @@ pub const bill = @import("mistral5_bill.zig");
 pub const kv_offload = bill.kv_offload;
 pub const load = @import("mistral5_load.zig");
 pub const kld = @import("mistral5_calib_capture.zig");
-pub const cooler: ac.Cooler = .{ .opt_out = null };
 pub const cooler_contract = @import("mistral5_contract.zig");
 pub const model_types = chat.model_types;
 pub const config_types = model_types;
@@ -193,7 +192,7 @@ pub fn parseConfig(config: *Config, _: std.json.ObjectMap, obj: std.json.ObjectM
 }
 
 pub fn init(_: std.Io, a: std.mem.Allocator, config: Config, weights: *trunk.Weights, _: api.Stream) !trunk.Trunk {
-    const s = @import("../cooler_side.zig").stream(&config) orelse return error.Mistral5RequiresCooler;
+    const s = api.stream();
     var shell = try host.initHost(a, config, s);
     errdefer host.deinitHost(&shell);
     const m = try runtime.Model.init(a, &config, weights, s);

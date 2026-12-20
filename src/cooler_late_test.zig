@@ -549,7 +549,7 @@ fn lendingPrefill(ld: *Load, dir: []const u8, ids: []const u32) !?struct { relea
     }
     const m = @import("dsv41/dsv41_state.zig").modelOf(xfm).?;
     ld.config.pinned_prefill_chunk = 2048;
-    const need = borrow.prefillNeed(&m.cfg, @import("cooler_side.zig").onEngine(&ld.config), 2048, 4096);
+    const need = borrow.prefillNeed(&m.cfg, true, 2048, 4096);
     LendProbe.engine = engine;
     defer LendProbe.engine = null;
     LendProbe.most = 0;

@@ -7,7 +7,6 @@ const arch_config = @import("../arch/config.zig");
 const arch_traits = @import("../arch/traits.zig");
 const arch_vtable = @import("../arch/vtable.zig");
 const settings_resolve = @import("../settings_resolve.zig");
-const cooler_side = @import("../cooler_side.zig");
 const sushi_exl3 = @import("sushi_exl3");
 const trunk = @import("../trunk.zig");
 const model_mod = @import("../model.zig");
@@ -579,34 +578,7 @@ pub fn kvBytesPerTokenAtBits(dense: u64, kv_bits: u64) u64 {
 pub fn slotRingBytes(config: *const model_mod.ModelConfig, kv_bits: u64) u64 {
     if (billingOf(config).slot_ring) |f| if (f(config, kv_bits)) |bytes| return bytes;
     const swa = config.swaRingBytes() +| prefix_cache_mod.SLOT_RING_CHECKPOINTS *| config.swaRingCheckpointBytes();
-    return config.qsaRingBytes() +| kvBytesPerTokenAtBits(swa, kv_bits) +| batchedDecodeRowsBytes(config) +|
-        ringAppendCopyBytes(config, kv_bits);
-}
-
-/// What a decode copies of a kv-quantized ring on MLX: a sliding layer's ring keeps its rows, so its scale and bias
-/// buffers can sit off MLX's page grid in a buffer MLX never donates, and each append copies them; a forward's old
-/// buffers live until its command buffer completes, so every sliding layer's at once (`mlx_pages.offGridCopyBytes`).
-pub fn ringAppendCopyBytes(config: *const model_mod.ModelConfig, kv_bits: u64) u64 {
-    const rows = config.swaRingTokens();
-    if (rows == 0 or kv_bits >= 16 or cooler_side.onEngine(config)) return 0;
-    var total: u64 = 0;
-    var li: u32 = 0;
-    while (li < config.num_hidden_layers) : (li += 1) {
-        if (config.isGlobalLayer(li)) continue;
-        const k: u64 = @as(u64, config.layerKVHeads(li)) * config.layerHeadDim(li) * 2;
-        const v: u64 = @as(u64, config.layerKVHeads(li)) * config.layerVHeadDim(li) * 2;
-        total +|= ringLayerCopyBytes(rows, k, v, kv_bits);
-    }
-    return total;
-}
-
-/// PURE: one sliding layer's `ringAppendCopyBytes`, its `rows` of keys `k` and values `v` dense bytes a row: the codes,
-/// then the BF16 scales and biases of each group of 64 (`kvBytesPerTokenAtBits`).
-pub fn ringLayerCopyBytes(rows: u64, k: u64, v: u64, kv_bits: u64) u64 {
-    const pages = @import("../mlx_pages.zig");
-    var total: u64 = 0;
-    for ([_]u64{ k * kv_bits / 16, v * kv_bits / 16, k / 64, k / 64, v / 64, v / 64 }) |part| total +|= pages.offGridCopyBytes(rows *| part);
-    return total;
+    return config.qsaRingBytes() +| kvBytesPerTokenAtBits(swa, kv_bits) +| batchedDecodeRowsBytes(config);
 }
 
 /// What the other rows of a batched decode hold beside this slot's tick; zero where decode does not batch.
@@ -730,8 +702,6 @@ pub fn rerankCoarseBill(split: model_weights.ResidentSplit, config: *const model
     const rows: u64 = config.vocab_size;
     const hidden: u64 = config.hidden_size;
     if (rows == 0 or hidden < 64) return 0;
-    if (!cooler_side.onEngine(config))
-        return mtp_mod.rerankCoarseBytes(@intCast(config.vocab_size), @intCast(config.hidden_size), coarse_bits);
     return pool_class.poolBytes(rows * hidden * coarse_bits / 8) + 2 * pool_class.poolBytes(rows * (hidden / 64) * 2);
 }
 
@@ -769,21 +739,15 @@ pub fn streamedLoadRequirementBytes(resident_bytes: u64, cache_bytes: u64, fill_
 /// small tensors no term names. Fixed, since none of that scales with the context.
 pub const BILL_MARGIN_BYTES: u64 = bills_machine.DEFAULT_BILL_MARGIN_BYTES;
 
-/// The margin a request's or a chunk's bill adds: Cooler's one named margin; an MLX bill's net is inside its terms.
-pub fn billMargin(config: *const model_mod.ModelConfig) u64 {
-    return if (cooler_side.onEngine(config)) BILL_MARGIN_BYTES else 0;
+/// The margin a request's or a chunk's bill adds: Cooler's one named margin.
+pub fn billMargin(_: *const model_mod.ModelConfig) u64 {
+    return BILL_MARGIN_BYTES;
 }
 
-/// The net the bill adds over its summed terms, in sixteenths (16 = none, 20 = the quarter). Sushi Cooler owns its
+/// The net the bill adds over its summed terms, in sixteenths (16 = none). Sushi Cooler owns its
 /// memory, so its bill is the exact bytes plus `BILL_MARGIN_BYTES`, never a net.
-pub fn billUplift16ths(config: *const model_mod.ModelConfig, seq: u64) u64 {
-    if (cooler_side.onEngine(config)) return 16;
-    return fittedNet16ths(config, seq);
-}
-
-/// The net the fitted transient terms were measured under; a chunk's cost keeps it until those terms are exact.
-pub fn fittedNet16ths(config: *const model_mod.ModelConfig, seq: u64) u64 {
-    return if (config.longCtxGated() and seq <= MEASURED_NET_MAX_TOKENS) 16 else 20;
+pub fn billUplift16ths(_: *const model_mod.ModelConfig, _: u64) u64 {
+    return 16;
 }
 
 /// The bf16 copy a source FP8 linear dequantizes into when a forward is wider than its GEMV.
@@ -806,8 +770,7 @@ pub fn qsaMaskBytes(config: *const model_mod.ModelConfig, fwd: u64, kv: u64) u64
     // Prefill widths gather by block index (row-chunked score sheet, no
     // [S, kv] mask); decode/verify widths still build the dense mask.
     if (billingOf(config).gathered_mask_bytes) |f| if (f(config, fwd, kv)) |bytes| return bytes;
-    const mask = QSA_MASK_BYTES_PER_KEY * fwd * kv;
-    return if (cooler_side.onEngine(config)) mask else mask * 5 / 4;
+    return QSA_MASK_BYTES_PER_KEY * fwd * kv;
 }
 
 /// Bytes per prefill row an EXL3 MoE layer holds at its down projection (`rate_groups.moePrefill`), f16 over every
@@ -819,7 +782,7 @@ pub fn rateGroupedPrefillBytesPerRow(config: *const model_mod.ModelConfig) u64 {
     const groups: u64 = config.expert_rate_groups;
     const pools: u64 = if (config.expert_streaming) @min(2 * groups, sushi_exl3.group_layout.max_groups) else groups;
     // On the engine a resident bank's groups write one plane (`rate_groups.groupedGemm`); a streamed bank's are planes.
-    const one_plane = cooler_side.onEngine(config) and !config.expert_streaming;
+    const one_plane = !config.expert_streaming;
     const down: u64 = if (one_plane or pools == 1) 1 else pools + 1;
     const top_k: u64 = @max(@as(u64, config.num_experts_per_tok), 1);
     const h: u64 = config.hidden_size;
@@ -1011,10 +974,9 @@ pub fn ssmResidentCap(config: *const model_mod.ModelConfig) ?u64 {
     return if (billingOf(config).resident_checkpoint_cap) |f| f(config) else null;
 }
 
-/// On a Cooler load each cache buffer is held at its pool size class: at least a 16 KiB page for small buffers
+/// Each cache buffer is held at its pool size class: at least a 16 KiB page for small buffers
 /// (`pool_class.poolBytes`) and at most a sixteenth over its bytes for multi-buffer sums or large buffers.
-pub fn pooledCacheBytes(config: *const model_mod.ModelConfig, bytes: u64) u64 {
-    if (!cooler_side.onEngine(config)) return bytes;
+pub fn pooledCacheBytes(_: *const model_mod.ModelConfig, bytes: u64) u64 {
     const class_bytes: u64 = if (std.math.cast(usize, bytes)) |n|
         pool_class.poolBytes(n)
     else
@@ -1030,16 +992,13 @@ pub fn reservedCacheTokens(seq: u64, max_tokens: u64, chunk: u64, ctx: u64) u64 
 }
 
 /// What the request asks of its cache's growth: its reservation and its last row. On Sushi Cooler the reservation is the
-/// last row (`prefill_plan.reservedPrefillTokens`), whatever the prompt; on MLX a long prompt's prompt, reply and a chunk,
-/// a shorter one of several chunks its own length. The one hold `cacheCapacityTokens` and `decodeRegrowBytesAt` price.
-pub fn requestHold(config: *const model_mod.ModelConfig, seq: u64, max_tokens: u64, chunk: u64, ctx: u64, past_end: u64) trunk.Hold {
+/// last row (`prefill_plan.reservedPrefillTokens`), whatever the prompt.
+pub fn requestHold(config: *const model_mod.ModelConfig, seq: u64, max_tokens: u64, _: u64, ctx: u64, past_end: u64) trunk.Hold {
     const reserves = config.reservesKvCapacity();
     // An empty request still runs a one-row forward, and every hold names an end (`trunk.Hold`).
     const end = @max(trunk.KVCache.requestEnd(seq, max_tokens, ctx, past_end), seq, 1);
-    if (reserves and cooler_side.onEngine(config)) return .{ .reserve = end, .end = end };
-    const long = if (reserves) reservedCacheTokens(seq, max_tokens, chunk, ctx) else 0;
     return .{
-        .reserve = if (long > 0) long else if (reserves and seq > chunk) seq else 0,
+        .reserve = if (reserves) end else 0,
         .end = end,
     };
 }
@@ -1065,28 +1024,8 @@ pub fn cacheCapacityTokensForHold(config: *const model_mod.ModelConfig, hold: tr
     const KV = trunk.KVCache;
     // The QSA history grows in pooled rows of `indexer_compress_ratio` tokens (`qsaKeyAppendPlan`).
     const ratio: u64 = @max(config.indexer_compress_ratio, 1);
-    const kv_bits = paged_bits orelse return KV.heldRows(0, (hold.end +| ratio - 1) / ratio, hold.per(ratio), &.{}) *| ratio;
-    if (cooler_side.onEngine(config)) return KV.heldRows(0, hold.end, hold, &.{});
-    var most: u64 = KV.heldRows(0, hold.end, hold, &.{});
-    var seen: [4][4]u64 = undefined;
-    var n_seen: usize = 0;
-    var li: u32 = 0;
-    while (li < config.num_hidden_layers) : (li += 1) {
-        if (!config.isGlobalLayer(li)) continue;
-        const parts = layerBufferRowBytes(config, li, kv_bits);
-        var dup = false;
-        for (seen[0..n_seen]) |p| if (std.mem.eql(u64, &p, &parts)) {
-            dup = true;
-            break;
-        };
-        if (dup) continue;
-        if (n_seen < seen.len) {
-            seen[n_seen] = parts;
-            n_seen += 1;
-        }
-        most = @max(most, KV.heldRows(0, hold.end, hold, &parts));
-    }
-    return most;
+    _ = paged_bits orelse return KV.heldRows(0, (hold.end +| ratio - 1) / ratio, hold.per(ratio), &.{}) *| ratio;
+    return KV.heldRows(0, hold.end, hold, &.{});
 }
 
 /// A buffer of `row` bytes a row that must still grow after the prompt's prefill rebuilds, at its last regrow, a buffer of its
@@ -1122,29 +1061,24 @@ pub fn decodeRegrowBytesAt(config: *const model_mod.ModelConfig, seq: u64, max_t
     return decodeRegrowBytesForHold(config, seq, kv_bits, warm, hold, head, head_bits);
 }
 
-pub fn decodeRegrowBytesForHold(config: *const model_mod.ModelConfig, seq: u64, kv_bits: u64, warm: WarmPrefix, hold: trunk.Hold, head: bool, head_bits: u64) u64 {
+pub fn decodeRegrowBytesForHold(config: *const model_mod.ModelConfig, seq: u64, kv_bits: u64, warm: WarmPrefix, hold: trunk.Hold, head: bool, _: u64) u64 {
     if (!config.reservesKvCapacity()) return 0;
     const start = if (warm.matched_tokens > 0) warm.capacity_tokens else 0;
     var most: u64 = ringCompactionBytes(config, kv_bits);
-    // `pagedRows(rows, grid) >= rows`, so once the unpaged policy already holds `hold.end`, every buffer's regrow is 0.
     if (hold.end > 0 and trunk.KVCache.heldRows(start, seq, hold, &.{}) >= hold.end) return most;
-    // The head's cache grows inside its forward's graph, which keeps every buffer's old copy and tail beside the new; it holds
-    // the shape of the trunk's first attention layer. The two never coexist: the trunk's grows ahead of its forward.
     var head_row: u64 = if (head) mtpHeadKvBytesPerToken(config) else 0;
-    const on_engine = cooler_side.onEngine(config);
     var last: ?[4]u64 = null;
     var li: u32 = 0;
     while (li < config.num_hidden_layers) : (li += 1) {
         if (!config.isKvPerTokenLayer(li)) continue;
         const parts = layerBufferRowBytes(config, li, kv_bits);
         if (head_row > 0) {
-            const head_parts = layerBufferRowBytes(config, li, head_bits);
-            most = @max(most, lastRegrowBytes(config, start, seq, hold, if (on_engine) &.{} else &head_parts, head_row));
+            most = @max(most, lastRegrowBytes(config, start, seq, hold, &.{}, head_row));
             head_row = 0;
         }
         if (last) |p| if (std.mem.eql(u64, &p, &parts)) continue;
         last = parts;
-        most = @max(most, lastRegrowBytes(config, start, seq, hold, if (on_engine) &.{} else &parts, std.mem.max(u64, &parts)));
+        most = @max(most, lastRegrowBytes(config, start, seq, hold, &.{}, std.mem.max(u64, &parts)));
     }
     return most;
 }
@@ -1166,9 +1100,8 @@ pub fn commitQsaCopyBytesFor(config: *const model_mod.ModelConfig, keep_rows: u6
 }
 
 /// What a Sushi Cooler request's commit holds past the state it has, at its dearest copy, given effective context `ctx`.
-/// Nothing on MLX, which commits the capacity it holds.
 pub fn commitTrimBytesAt(config: *const model_mod.ModelConfig, seq: u64, max_tokens: u64, kv_bits: u64, chunk: u64, ctx: u64, warm: WarmPrefix) u64 {
-    if (!config.reservesKvCapacity() or !cooler_side.onEngine(config)) return 0;
+    if (!config.reservesKvCapacity()) return 0;
     const hold = requestHold(config, seq, max_tokens, chunk, ctx, speculativeRowsPastEnd(config, warm));
     const head = headBilled(config, warm);
     const head_bits = if (head) headKvBitsOrDefault(config) else 0;
@@ -1176,7 +1109,7 @@ pub fn commitTrimBytesAt(config: *const model_mod.ModelConfig, seq: u64, max_tok
 }
 
 pub fn commitTrimBytesForHold(config: *const model_mod.ModelConfig, kv_bits: u64, hold: trunk.Hold, head_init: bool, head_bits: u64) u64 {
-    if (!config.reservesKvCapacity() or !cooler_side.onEngine(config)) return 0;
+    if (!config.reservesKvCapacity()) return 0;
     const rows = trunk.KVCache.heldRows(0, hold.end, hold, &.{}) -| 1;
     var head = head_init;
     var widest: u64 = 0;
@@ -1275,7 +1208,6 @@ pub fn chunkGrowthBytes(config: *const model_mod.ModelConfig, kv_bits: u64, widt
     if (billingOf(config).chunk_growth_bytes) |f| if (f(config, kv_bits, width, kv_len, room)) |bytes| return bytes;
     const kv_tok = kvBytesPerTokenAtBits(config.kvBytesPerToken(), kv_bits);
     const state_tok = statePerTokenBilled(config);
-    if (!cooler_side.onEngine(config)) return width *| (kv_tok +| state_tok);
     const grown = chunkGrowth(config, width, kv_len, room);
     return pooledCacheBytes(config, grown.kv_rows *| kv_tok) +| pooledCacheBytes(config, grown.state_rows *| state_tok);
 }

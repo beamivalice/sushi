@@ -4385,7 +4385,7 @@ test "packed prefill: three MTP prompts match solo chunk and tail captures and f
             const turn = @import("../arch/handle.zig").turnFor(ld.h, &ld.config);
             defer turn.end();
             defer @import("../arch/sched.zig").endRequest(&ld.config);
-            try testing.expect(ld.onEngine());
+            try testing.expect(ld.isCoolerStream());
             try testing.expect(qwen4_state.ofConst(ld.xfm).plans.?.has_mtp);
             try parity(ld.xfm, ids, false);
             try parity(ld.xfm, ids, true);

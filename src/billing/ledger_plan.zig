@@ -6,7 +6,6 @@ const shared_cell = @import("../shared_cell.zig");
 const arch_config = @import("../arch/config.zig");
 const settings_resolve = @import("../settings_resolve.zig");
 const cooler_side = @import("../cooler_side.zig");
-const trunk = @import("../trunk.zig");
 const model_mod = @import("../model.zig");
 const model_settings = @import("../model_settings.zig");
 const log = @import("../log.zig");
@@ -171,12 +170,12 @@ pub const StaticChunkChoice = union(enum) {
     pub const Refusal = struct { min: u32, needed: u64, free: u64, context: ContextSource };
 };
 
-/// Whether `config`'s arch bills only on its ledger (its bill answers `ledgerTerms`, and on dual-engine archs it is
-/// running on Sushi Cooler). A load of it that warms is on the ledger (`static_bill.onLedger`), whose arena its forwards
-/// run in under no pool cap; before its load a request is priced by the closed-form terms (D105); a load of it that
-/// serves no request (`sushi kld`) runs uncapped.
+/// Whether `config`'s arch bills only on its ledger (its bill answers `ledgerTerms` and this checkpoint format has no
+/// Cooler gap). A load of it that warms is on the ledger (`static_bill.onLedger`), whose arena its forwards run in
+/// under no pool cap; before its load a request is priced by the closed-form terms (D105); a load of it that serves
+/// no request (`sushi kld`) runs uncapped.
 pub fn ledgerArch(config: *const model_mod.ModelConfig) bool {
-    return arch_config.hasLedgerTerms(config) and cooler_side.onEngine(config);
+    return arch_config.hasLedgerTerms(config) and cooler_side.formatGap(config) == null;
 }
 
 /// A load on the ledger: what its requests hold at `chunk` (the arch's `ledgerTerms`); null for any other.
@@ -361,7 +360,7 @@ pub fn streamedPreferredChunkCapFor(config: *const model_mod.ModelConfig, b: Chu
 /// - on GPU builds before `static_bill.open` attaches `config.static_ledger`, checks `gpu_mem.engineHeld().arena != 0`
 ///   (matching `static_bill.open`'s `b.held.arena == 0` and `ArenaHost.mount`'s `wide_baseline == null` gate);
 /// - scans `launch_state.global_registry` (when present) for any sibling `.ready` entry on a static ledger
-///   (catching `unseen == 0` siblings) or on Cooler (`cooler_side.onEngine`), using `tryLock` so a contended
+///   (catching `unseen == 0` siblings) or another ready Cooler model, using `tryLock` so a contended
 ///   caller never deadlocks.
 fn otherModelHoldsSharedArena(config: *const model_mod.ModelConfig) bool {
     if (ledger_mod.unseenBeside(config.static_ledger) != 0) return true;
@@ -687,7 +686,7 @@ pub fn refusedBeforePlans(config: *const model_mod.ModelConfig, b: ChunkBounds, 
 /// Fixes, with the load's chunk, the widest chunk a prefill runs beside a decoding request
 /// (`sched_policy.interleaveChunkAt`): within `chunk`, so the chunk's bill and its warm cover it.
 pub fn fixInterleaveChunk(config: *model_mod.ModelConfig, chunk: u32) u32 {
-    config.interleave_prefill_chunk = @import("../sched_policy.zig").interleaveChunkAt(arch_config.interleaveChunk(config), cooler_side.onEngine(config), chunk);
+    config.interleave_prefill_chunk = @import("../sched_policy.zig").interleaveChunkAt(arch_config.interleaveChunk(config), true, chunk);
     return config.interleave_prefill_chunk;
 }
 
@@ -1328,7 +1327,7 @@ pub fn offLedgerWarmRequestBill(config: *const model_mod.ModelConfig, kv_bits: u
 pub fn warmNeedBytes(config: *const model_mod.ModelConfig) u64 {
     if (ledgerRequestBeforeLoad(config, bills_policy.warmReach(config, chunkBeforeLoad(config)))) |bill| return bill;
     const floor: u64 = bills_policy.PREFILL_CHUNK_LADDER[bills_policy.PREFILL_CHUNK_LADDER.len - 1];
-    const request = if (cooler_side.onEngine(config)) offLedgerWarmRequestBill(config, bills_policy.defaultKvBits(config), floor, bills_policy.mtpHeadDefaultOn(config) or config.drafterOn()) else 0;
+    const request = offLedgerWarmRequestBill(config, bills_policy.defaultKvBits(config), floor, bills_policy.mtpHeadDefaultOn(config) or config.drafterOn());
     return @max(bills_policy.warmFloorChunkBytes(config), request);
 }
 
@@ -1343,7 +1342,7 @@ pub fn loadRequirementBytes(config: *const model_mod.ModelConfig, weights_bytes:
         config.expert_bounce_bytes,
         warmNeedBytes(config) +| config.kv_offload_slab_bytes,
     );
-    const warm = if (cooler_side.onEngine(config)) warmNeedBytes(config) +| config.kv_offload_slab_bytes else 0;
+    const warm = warmNeedBytes(config) +| config.kv_offload_slab_bytes;
     return held +| @max(@max(bills_policy.loadWarmupBytes(config, mtp_on), context_bill), warm);
 }
 
@@ -1357,7 +1356,7 @@ pub fn decodeRegrowBytes(config: *const model_mod.ModelConfig, seq: u64, max_tok
 
 /// Convenience wrapper resolving `getEffectiveContextLength(config)` for `bills_policy.commitTrimBytesAt`.
 pub fn commitTrimBytes(config: *const model_mod.ModelConfig, seq: u64, max_tokens: u64, kv_bits: u64, chunk: u64, warm: bills_policy.WarmPrefix) u64 {
-    if (!config.reservesKvCapacity() or !cooler_side.onEngine(config)) return 0;
+    if (!config.reservesKvCapacity()) return 0;
     return bills_policy.commitTrimBytesAt(config, seq, max_tokens, kv_bits, chunk, getEffectiveContextLength(config), warm);
 }
 
@@ -1524,39 +1523,10 @@ pub fn sushiContextBytesAt(config: *const model_mod.ModelConfig, context: u32, k
     };
 }
 
-/// The dearest request a context of `ctx` tokens can be asked for, over every split between prompt and reply.
+/// The dearest request a context of `ctx` tokens can be asked for: on Sushi Cooler every request reserves its
+/// last row, so the full-prompt split bounds every prompt/reply split.
 pub fn contextNeed(config: *const model_mod.ModelConfig, ctx: u64, kv_bits: u64, chunk: u64, warm: bills_policy.WarmPrefix) u64 {
-    const alone = splitNeed(config, ctx, ctx, kv_bits, chunk, warm);
-    if (!config.reservesKvCapacity() or cooler_side.onEngine(config)) return alone;
-    const edge = trunk.KVCache.RESERVE_MIN_TOKENS;
-    var most = alone;
-    if (ctx >= edge) most = @max(most, splitNeed(config, ctx, edge - 1, kv_bits, chunk, warm));
-    if (longestRegrowingPrompt(config, ctx, kv_bits, chunk, warm)) |p| {
-        if (p != edge - 1 or ctx < edge) most = @max(most, splitNeed(config, ctx, p, kv_bits, chunk, warm));
-    }
-    return most;
-}
-
-fn longestRegrowingPrompt(config: *const model_mod.ModelConfig, ctx: u64, kv_bits: u64, chunk: u64, warm: bills_policy.WarmPrefix) ?u64 {
-    const Regrows = struct {
-        config: *const model_mod.ModelConfig,
-        ctx: u64,
-        kv_bits: u64,
-        chunk: u64,
-        warm: bills_policy.WarmPrefix,
-        fn at(self: @This(), prompt: u64) bool {
-            return decodeRegrowBytes(self.config, prompt, self.ctx - prompt, self.kv_bits, self.chunk, self.warm) > 0;
-        }
-    };
-    const r = Regrows{ .config = config, .ctx = ctx, .kv_bits = kv_bits, .chunk = chunk, .warm = warm };
-    var low: u64 = 1;
-    var high: u64 = @min(ctx -| 1, trunk.KVCache.RESERVE_MIN_TOKENS - 1);
-    if (high < low or !r.at(low)) return null;
-    while (low < high) {
-        const mid = low + (high - low + 1) / 2;
-        if (r.at(mid)) low = mid else high = mid - 1;
-    }
-    return low;
+    return splitNeed(config, ctx, ctx, kv_bits, chunk, warm);
 }
 
 fn splitNeed(config: *const model_mod.ModelConfig, ctx: u64, prompt: u64, kv_bits: u64, chunk: u64, warm: bills_policy.WarmPrefix) u64 {

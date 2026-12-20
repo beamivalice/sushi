@@ -16,7 +16,6 @@ pub const dsv41_state = @import("dsv41/dsv41_state.zig");
 pub const dsv41_config = @import("dsv41/dsv41_config.zig");
 pub const dsv41_source = @import("dsv41/dsv41_source.zig");
 pub const dsv41_scope = @import("dsv41/dsv41_scope.zig");
-pub const cooler_side = @import("cooler_side.zig");
 pub const expert_io = @import("expert_io.zig");
 pub const model = @import("model.zig");
 pub const model_parse = @import("model_parse.zig");

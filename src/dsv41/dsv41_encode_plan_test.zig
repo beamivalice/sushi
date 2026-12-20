@@ -100,7 +100,7 @@ test "dsv41 encode plan: wide-region encode matches pool bit-for-bit, asks close
         .min_pixels = 256,
         .max_wh_ratio = 0,
     };
-    var cfg: model.ModelConfig = .{ .model_type = "deepseek_v41", .cooler = .{ .for_test = true } };
+    var cfg: model.ModelConfig = .{ .model_type = "deepseek_v41" };
     cfg.setOwnConfig(cfg_mod.Config{ .dim = test_dim, .vision = vis });
 
     var w = try makeWeights(vis, test_dim);
@@ -202,7 +202,7 @@ test "dsv41 encode plan: ask past measured wide region is refused with WideFull"
         .min_pixels = 256,
         .max_wh_ratio = 0,
     };
-    var cfg: model.ModelConfig = .{ .model_type = "deepseek_v41", .cooler = .{ .for_test = true } };
+    var cfg: model.ModelConfig = .{ .model_type = "deepseek_v41" };
     cfg.setOwnConfig(cfg_mod.Config{ .dim = test_dim, .vision = vis });
 
     var w = try makeWeights(vis, test_dim);
@@ -255,7 +255,7 @@ test "dsv41 encode plan: mid-encode failure releases wide-arena tail lease clean
         .min_pixels = 256,
         .max_wh_ratio = 0,
     };
-    var cfg: model.ModelConfig = .{ .model_type = "deepseek_v41", .cooler = .{ .for_test = true } };
+    var cfg: model.ModelConfig = .{ .model_type = "deepseek_v41" };
     cfg.setOwnConfig(cfg_mod.Config{ .dim = test_dim, .vision = vis });
 
     var w = try makeWeights(vis, test_dim);
@@ -298,11 +298,6 @@ test "dsv41 media bill: Cooler-only dsv41 returns Media + host input bytes and e
     const input_bytes: u64 = 128 << 10;
 
     const expected = dsv41_encode_plan.mediaBytes(cfg_mod.ofPtr(&cfg).?.dim, rows) + input_bytes;
-    cfg.cooler.for_test = false;
-    try testing.expectEqual(@as(?u64, expected), dsv41_media.mediaBill(&cfg, 1000, input_bytes, rows));
-    try testing.expectEqual(@as(?u64, expected), arch_media.mediaBill(&cfg, 1000, input_bytes, rows));
-
-    cfg.cooler.for_test = true;
     try testing.expectEqual(@as(?u64, expected), dsv41_media.mediaBill(&cfg, 1000, input_bytes, rows));
     try testing.expectEqual(@as(?u64, expected), arch_media.mediaBill(&cfg, 1000, input_bytes, rows));
 

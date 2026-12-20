@@ -41,8 +41,6 @@ pub const ServerConfig = struct {
     embedded_client: ?*const fn () anyerror!std.Thread = null,
     /// Serving inside a host process (the engine dylib): its SIGINT and SIGTERM stay the host's.
     hosted: bool = false,
-    /// A test build's server names the side its loads run on (`cooler_side.forTest`); null keeps a test's MLX.
-    test_on_cooler: ?bool = null,
     /// A test build's cold loads skip the served warm sweep (`cooler_warm.warmServed`); a release build ignores it.
     test_skip_warm: bool = false,
     /// Maximum context size (0 = unlimited). `--ctx-size N`.

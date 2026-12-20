@@ -866,7 +866,7 @@ pub fn runHostedNarrowTick(
             s.beginTickJoined();
             defer s.publishTickJoined();
             defer for (slots) |slot| slot.clearEpochMoved();
-            runHostedSideTick(s, slots, scheduler_mod.slotOnEngine(slots[0])) catch |err| scheduler_mod.failTick(slots, err, "[hosted]");
+            runHostedSideTick(s, slots) catch |err| scheduler_mod.failTick(slots, err, "[hosted]");
             // Flush any open Cooler pass before `turn.end()` leaves the hosted model's turn.
             if (mlx.engine.hasOpenPass()) mlx.engine.submit() catch |err| {
                 mlx.engine.close();
@@ -879,14 +879,14 @@ pub fn runHostedNarrowTick(
     }.run);
 }
 
-pub fn runHostedSideTick(sch: *Scheduler, active: []*Slot, own: bool) !void {
+pub fn runHostedSideTick(sch: *Scheduler, active: []*Slot) !void {
     if (active.len == 0) return;
     defer scheduler_mod.publishLiveTokens(sch.metrics, active);
     for (active) |s| {
         s.enterEpoch(sch.work_epoch);
         s.setSpecCostSolo(false);
     }
-    try scheduler_mod.runSideTick(sch, active, own);
+    try scheduler_mod.runSideTick(sch, active);
 }
 
 pub fn runHostedNarrowTickWith(

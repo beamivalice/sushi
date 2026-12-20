@@ -158,7 +158,6 @@ test "step5 rows: resident Cooler joins up to joinedRowsMax, streamed joins with
     const want: usize = @intCast(step5_forward.joinedRowsMax());
     var config = model.ModelConfig{ .model_type = "step5_vl" };
     config.expert_resident = true;
-    config.cooler.for_test = true;
     const resident = coolerRows(&config);
     try std.testing.expectEqual(want, resident.rows);
     try std.testing.expect(resident.note != null);
@@ -185,7 +184,7 @@ test "step5 rows: resident Cooler joins up to joinedRowsMax, streamed joins with
     {
         const scope = @import("sushi_exl3").device.forceMatrix(true);
         defer scope.end();
-        var na_cfg = model.ModelConfig{ .model_type = "step5_vl", .expert_resident = true, .cooler = .{ .for_test = true } };
+        var na_cfg = model.ModelConfig{ .model_type = "step5_vl", .expert_resident = true };
         try std.testing.expectEqual(@as(usize, 64), arch_sched.hwJoinedRowsMax());
         try std.testing.expectEqual(@as(usize, 64), coolerRows(&na_cfg).rows);
         try std.testing.expectEqual(@as(?usize, max_concurrent_slots), rowCap(&na_cfg));
@@ -210,7 +209,7 @@ test "step5 rows: resident Cooler joins up to joinedRowsMax, streamed joins with
     {
         const scope = @import("sushi_exl3").device.forceMatrix(false);
         defer scope.end();
-        var simd_cfg = model.ModelConfig{ .model_type = "step5_vl", .expert_resident = true, .cooler = .{ .for_test = true } };
+        var simd_cfg = model.ModelConfig{ .model_type = "step5_vl", .expert_resident = true };
         try std.testing.expectEqual(@as(usize, 16), arch_sched.hwJoinedRowsMax());
         try std.testing.expectEqual(@as(usize, 16), coolerRows(&simd_cfg).rows);
         try std.testing.expectEqual(@as(?usize, 16), rowCap(&simd_cfg));

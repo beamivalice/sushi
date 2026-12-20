@@ -197,7 +197,6 @@ test "a cache that goes leaves the enrolled list, so dropAll never reaches a cac
 }
 
 test "exl3 host_side.making() returns 1 outside engine.enter() under zero-MLX so dropAll(1) releases Cooler buffers" {
-    if (comptime @hasDecl(mlx, "enable_mlx") and mlx.enable_mlx) return error.SkipZigTest;
     try testing.expectEqual(@as(u1, 1), host_side.making());
     try testing.expectEqual(@as(u1, 1), host_side.of(mlx.gpuStream()));
     var c: SideCache(u8, 2) = .{};

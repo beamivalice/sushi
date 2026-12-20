@@ -116,10 +116,6 @@ pub fn failTick(active: []const *Slot, err: anyerror, tag: []const u8) void {
     if (mlx.engine.recoverTickState()) |recovered| log.warn("[engine] recovered {s} after failed decode tick\n", .{recovered});
 }
 
-pub fn slotOnEngine(s: *Slot) bool {
-    return arch_handle.onEngine(s.model.handle, s.model.config);
-}
-
 fn modelBwSpec(lm: anytype) metrics_mod.ModelBwSpec {
     const c = lm.config orelse return .{ .bytes_resident = lm.bytes_resident };
     const expert_bits_x16: u32 = switch (c.expert_layout) {
@@ -245,18 +241,18 @@ pub fn decodeTickRows(sch: *Scheduler, active: []*Slot) !void {
         s.setSpecCostSolo(active.len == 1);
     }
 
-    // A planner's round, a head detached and a group's forward are their model's work: each side's slots are a tick
-    // of their own, in that side's turn. No latch outlives the tick, whatever its exit.
-    try arch_handle.perSide(*Slot, active, slotOnEngine, sch, runSideTick);
+    if (mlx.engine.holding()) {
+        const turn = mlx.engine.turnTo(true);
+        defer turn.end();
+        try runSideTick(sch, active);
+    } else {
+        try runSideTick(sch, active);
+    }
     try mlx.checkLatch();
 }
 
-/// One tick of the slots of one side: models on MLX (`own` false), or on the engine's own stream.
-pub fn runSideTick(sch: *Scheduler, all: []*Slot, own: bool) anyerror!void {
-    // MLX's command buffers are a model on MLX's; the engine commits its own.
-    const buffers: ?mlx.DecodeBuffers = if (own) null else .begin();
-    defer if (buffers) |b| b.end();
-
+/// One tick of the active Cooler decode slots.
+pub fn runSideTick(sch: *Scheduler, all: []*Slot) anyerror!void {
     // The slots the planner's tick did not take: the regular path's.
     var active = all;
     if (Planner.enabled()) {

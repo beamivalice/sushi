@@ -50,7 +50,7 @@ const penalized = [_]sampler.SamplingParams{
 /// The interleave width of a load whose chunk is `chunk` (`bills.fixInterleaveChunk`), from the arch's fact: the
 /// trunk's copy of the config is not the one the load's chunk was fixed on.
 fn besideChunk(c: *const @import("model.zig").ModelConfig, chunk: u32) u32 {
-    return @import("sched_policy.zig").interleaveChunkAt(@import("arch/config.zig").interleaveChunk(c), @import("cooler_side.zig").onEngine(c), chunk);
+    return @import("sched_policy.zig").interleaveChunkAt(@import("arch/config.zig").interleaveChunk(c), true, chunk);
 }
 
 /// The interleave-width chunk the last served warm ran, in a test process.

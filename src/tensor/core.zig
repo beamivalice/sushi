@@ -30,7 +30,6 @@ const cooler_call = @import("../cooler_call.zig");
 
 const gpa = storage.gpa;
 
-pub const enable_mlx = storage.enable_mlx;
 pub const max_dims = storage.max_dims;
 pub const Dtype = storage.Dtype;
 pub const Error = storage.Error;

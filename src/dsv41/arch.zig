@@ -124,7 +124,6 @@ pub fn cacheLayoutNamespace(config: *const Config) ?[]const u8 {
     return dsv41_prefix.namespaceTag(drafterOn(config));
 }
 
-pub const cooler: @import("../arch/config.zig").Cooler = .{};
 
 /// What the shared Sushi Cooler contract suite asks of this arch (`src/cooler_contract_test.zig`).
 pub const cooler_contract = @import("dsv41_contract.zig");

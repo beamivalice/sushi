@@ -104,9 +104,6 @@ pub const TokenLookup = struct {
     }
 };
 
-/// Marker declared by every arch module that runs on Sushi Cooler.
-pub const Cooler = struct {};
-
 /// Where a pack's routed experts sit and what its preflight checks.
 pub const PackLayout = struct {
     prefix: []const u8 = "language_model.model",

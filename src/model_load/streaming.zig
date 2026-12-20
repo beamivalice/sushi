@@ -14,7 +14,6 @@ const expert_plan = @import("../expert_plan.zig");
 const expert_store_mod = @import("../expert_store.zig");
 const expert_usage = @import("../expert_usage.zig");
 const catalog_mod = @import("../checkpoint_catalog.zig");
-const cooler_side = @import("../cooler_side.zig");
 const bills_policy = @import("../billing/policy.zig");
 const bills_ledger = @import("../billing/ledger_plan.zig");
 const bills_machine = @import("../billing/machine.zig");
@@ -399,7 +398,7 @@ pub fn modelDiskBytes(io: std.Io, model_dir: []const u8) u64 {
 }
 
 pub fn sushiResidentLoadBytesFromCatalog(catalog: *const CheckpointCatalog, config: *const ModelConfig, load_vision: bool, mtp_on: bool) !u64 {
-    const split = try model_weights.residentWeightBytesFromCatalog(catalog, load_vision, mtp_on, cooler_side.onEngine(config));
+    const split = try model_weights.residentWeightBytesFromCatalog(catalog, load_vision, mtp_on, true);
     return split.trunk +| split.mtp +| bills_policy.rerankCoarseBill(split, config, mtp_on, mtp_mod.rerankCoarseBits()) +| admission.residentExtra(config);
 }
 
@@ -409,7 +408,7 @@ pub fn sushiResidentLoadBytes(io: std.Io, allocator: std.mem.Allocator, model_di
     }
     const catalog = load_clock.beginCatalog();
     defer catalog.end();
-    const split = try model_weights.residentWeightBytes(io, allocator, model_dir, load_vision, mtp_on, cooler_side.onEngine(config));
+    const split = try model_weights.residentWeightBytes(io, allocator, model_dir, load_vision, mtp_on, true);
     return split.trunk +| split.mtp +| bills_policy.rerankCoarseBill(split, config, mtp_on, mtp_mod.rerankCoarseBits()) +| admission.residentExtra(config);
 }
 
@@ -1043,7 +1042,7 @@ test "resolveBudgetChecked and resolveStreamingBudgetPlan: shared conflict, KLD 
     try testing.expectEqual(parses0, catalog_mod.shared().shard_parse_count.load(.monotonic));
 }
 
-fn syntheticQwenPackForSolverTest(io: std.Io, allocator: std.mem.Allocator, on_cooler: bool, with_all_bytes: bool, vision_bytes: u64) !streaming_budget_mod.StreamingPack {
+fn syntheticQwenPackForSolverTest(io: std.Io, allocator: std.mem.Allocator, _: bool, with_all_bytes: bool, vision_bytes: u64) !streaming_budget_mod.StreamingPack {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = @embedFile("../fixtures/model-configs/qwen4_exp.json") });
@@ -1052,7 +1051,6 @@ fn syntheticQwenPackForSolverTest(io: std.Io, allocator: std.mem.Allocator, on_c
     var cfg = try model_parse.parseConfig(io, allocator, root);
     cfg.expert_layout = .exl3_k4;
     cfg.expert_quant_codebook = .spec1;
-    cooler_side.forTest(&cfg, on_cooler);
     cfg.has_vision = vision_bytes > 0;
     const layers: u64 = cfg.expertLayerCount();
     const experts: u64 = cfg.keptExperts();

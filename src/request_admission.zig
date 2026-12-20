@@ -497,7 +497,6 @@ test "a request whose max_tokens alone does not fit is refused on the connection
     runtime_state.shared().configured_mtp = null;
     var cfg = fixtures.qwen4RequestTestConfig();
     cfg.expert_layout = .exl3_k4;
-    cfg.cooler.for_test = true;
     cfg.num_key_value_heads = 256;
     var prompt: [64]u32 = undefined;
     for (&prompt, 0..) |*p, i| p.* = @intCast(i + 10);
@@ -527,7 +526,6 @@ test "admission: a prompt that fits once the running requests finish waits in th
     runtime_state.shared().server_config.max_context_size = 1_048_576;
     var cfg = fixtures.qwen4RequestTestConfig();
     cfg.expert_layout = .exl3_k4;
-    cfg.cooler.for_test = true;
     cfg.num_key_value_heads = 256;
     var prompt: [64]u32 = undefined;
     for (&prompt, 0..) |*p, i| p.* = @intCast(i + 10);

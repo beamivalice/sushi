@@ -226,7 +226,6 @@ pub fn serve(
     defer runtime_state.shared().configured_kv_quant = null;
     runtime_state.shared().configured_mtp = load_params.mtp;
     defer runtime_state.shared().configured_mtp = null;
-    if (comptime @import("builtin").is_test) if (cfg.test_on_cooler) |on| @import("cooler_side.zig").forTest(load_params.config, on);
 
     server_state.listen_host = host;
     server_state.listen_port = port;
@@ -314,7 +313,6 @@ pub fn serve(
     adaptive_rt.initServices(scheduler);
     adaptive.currentPtr().* = adaptive_rt;
     adaptive_started = true;
-    scheduler.test_on_cooler = cfg.test_on_cooler;
     scheduler.test_skip_warm = cfg.test_skip_warm;
     responses_api.initGlobalResponseStore(io, allocator);
     defer if (drained) responses_api.deinitGlobalResponseStore();

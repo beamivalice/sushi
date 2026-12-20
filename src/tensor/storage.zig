@@ -10,9 +10,6 @@ const mlx = @import("../mlx.zig");
 const plan_trace = @import("plan/plan_trace.zig");
 const pool_class = @import("pool_class.zig");
 
-/// MLX C FFI is permanently compiled out (zero `libmlxc` linkage).
-pub const enable_mlx: bool = false;
-
 pub const max_dims = 8;
 pub const Dtype = mlx.mlx_dtype;
 pub const phases = 6;

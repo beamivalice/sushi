@@ -1,7 +1,6 @@
 //! The live GPU readings behind the bill: MLX's own counters and Metal's working-set limit.
 const std = @import("std");
 const shared_cell = @import("shared_cell.zig");
-const arch_serve = @import("arch/handle.zig");
 const log = @import("log.zig");
 const metrics = @import("status.zig");
 const mlx = @import("mlx.zig");
@@ -204,45 +203,15 @@ pub fn resolveMlxCadence() void {
 pub fn applyMlxCacheLimit() void {
     const cap = bills_machine.mlxCacheLimitBytes(metrics.getTotalMemBytes());
     if (cap == 0) return;
-    if (comptime !mlx.enable_mlx) {
-        mlx.engine.setFreeCap(cap);
-        return;
-    }
-    var prev: usize = 0;
-    _ = mlx.mlx_set_cache_limit(&prev, @intCast(cap));
-    if (prev < cap) {
-        var tmp: usize = 0;
-        _ = mlx.mlx_set_cache_limit(&tmp, prev);
-        mlx.engine.setFreeCap(prev);
-        return;
-    }
     mlx.engine.setFreeCap(cap);
-    log.info("[mem] MLX buffer-pool cap {d} MB (was {d} MB)\n", .{ cap >> 20, prev >> 20 });
 }
 
-/// Lowers MLX's buffer-pool cap and the engine's free cap to a per-model ledger term; never raises the RAM-wide cap.
-/// True when it lowered them: the model's arch holds them from then (`arch_serve.poolCapped`), and its unload hook gives
-/// them back (`restoreMlxPool`), on a failed load as on an unload.
-pub fn capMlxPool(bytes: u64) bool {
-    if (comptime !mlx.enable_mlx) return false;
-    var prev: usize = 0;
-    _ = mlx.mlx_set_cache_limit(&prev, @intCast(bytes));
-    if (prev < bytes) {
-        var tmp: usize = 0;
-        _ = mlx.mlx_set_cache_limit(&tmp, prev);
-        return false;
-    }
-    mlx.engine.setFreeCap(bytes);
-    arch_serve.poolCapped(prev);
-    log.info("[mem] MLX buffer-pool cap {d} MB from the ssd-budget ledger (was {d} MB)\n", .{ bytes >> 20, prev >> 20 });
-    return true;
+/// Legacy MLX pool cap hook (no-op on Sushi Cooler, which bills through the static ledger).
+pub fn capMlxPool(_: u64) bool {
+    return false;
 }
 
-/// Gives MLX's buffer pool and the engine's free buffers the process-wide cap `bytes` back.
+/// Gives the engine's free buffers the process-wide cap `bytes` back.
 pub fn restoreMlxPool(bytes: u64) void {
-    if (comptime mlx.enable_mlx) {
-        var prev: usize = 0;
-        _ = mlx.mlx_set_cache_limit(&prev, @intCast(bytes));
-    }
     mlx.engine.setFreeCap(bytes);
 }

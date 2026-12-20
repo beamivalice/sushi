@@ -691,7 +691,7 @@ pub fn restoreResume(comptime H: type, slot: *Slot, xfm: *Trunk) void {
 }
 
 /// Shared seated/single-row `restoreEnd` lifecycle: preserves latched MLX errors, clears and resets on cold
-/// miss (`slot.cache.step == 0`), shrinks or drops oversized parked reserves on hit when `onEngine`, trims
+/// miss (`slot.cache.step == 0`), shrinks or drops oversized parked reserves on hit, trims
 /// the engine pool, unbinds multi-row seat lend, and syncs static-ledger `.parked`.
 pub fn restoreEnd(comptime H: type, slot: *Slot, xfm: *Trunk) void {
     const m = H.modelOf(xfm) orelse return;
@@ -699,11 +699,10 @@ pub fn restoreEnd(comptime H: type, slot: *Slot, xfm: *Trunk) void {
     const had = mlx.errorPending();
     defer mlx.dropLatchedErrorUnless(had);
     var dropped = false;
-    const on_engine = H.onEngine(m);
     if (slot.cache.step == 0) {
         H.clearLiveAndReset(slot, m);
         dropped = true;
-    } else if (on_engine) {
+    } else {
         H.reserveSlot(m, slot, xfm) catch |e| {
             log.warn("{s} the request's state keeps the reserve its seat parked ({t}): its first forward cuts it req={d}\n", .{ H.log_tag, e, slot.request_id });
             const bill = slot.ledger_state_bytes;
@@ -716,7 +715,7 @@ pub fn restoreEnd(comptime H: type, slot: *Slot, xfm: *Trunk) void {
             }
         };
     }
-    if (on_engine and (dropped or mlx.engine.poolFree() > 0)) syncAndTrim();
+    if (dropped or mlx.engine.poolFree() > 0) syncAndTrim();
     if (H.servesMulti(m)) H.unbind(m);
     slot.model.syncParked();
 }
@@ -732,9 +731,6 @@ pub fn SeatedPrefix(comptime H: type) type {
             }
             pub fn servesMulti(m: H.Model) bool {
                 return m.serves_requests;
-            }
-            pub fn onEngine(_: H.Model) bool {
-                return true;
             }
             pub fn assertBound(m: H.Model, slot: *Slot) void {
                 std.debug.assert(m.bound == H.slotRequest(slot));

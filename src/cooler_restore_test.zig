@@ -353,7 +353,7 @@ test "cooler contract: a streamed Qwen Cooler load decodes one row per forward, 
             }
             try ld.loadLight(dir);
             defer _ = ld.close();
-            try testing.expect(ld.onEngine());
+            try testing.expect(ld.isCoolerStream());
             // The gate: one row per forward, so no tick joins two requests and no group goes live.
             try testing.expectEqual(@as(?usize, 1), arch_sched.rowCap(&ld.config));
             try testing.expect(!arch_sched.modelBatches(ld.xfm));

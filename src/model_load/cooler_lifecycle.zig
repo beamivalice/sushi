@@ -47,7 +47,6 @@ const testing = std.testing;
 /// Starts preloading a Cooler load's pipeline manifest asynchronously on worker threads so weight I/O can overlap.
 /// Caller must call `plan.await()` before the first Metal dispatch (or `plan.deinit()` on error).
 pub fn beginPipelinesAsync(io: std.Io, a: std.mem.Allocator, config: *const ModelConfig) ?cooler_pipelines.Plan {
-    if (!arch_handle.onEngine(null, config)) return null;
     var plan = cooler_pipelines.beginFor(a, io, config) orelse return null;
     plan.startAsync();
     return plan;
@@ -114,11 +113,10 @@ pub const JobTurn = struct {
     turn: mlx.engine.Turn,
     own: bool,
 
-    pub fn begin(handle: ?arch_handle.Handle, config: ?*const ModelConfig) JobTurn {
-        const own = arch_handle.onEngine(handle, config);
-        const turn = mlx.engine.turnTo(own);
-        if (own) mlx.engine.hold();
-        return .{ .turn = turn, .own = own };
+    pub fn begin(_: ?arch_handle.Handle, _: ?*const ModelConfig) JobTurn {
+        const turn = mlx.engine.turnTo(true);
+        mlx.engine.hold();
+        return .{ .turn = turn, .own = true };
     }
 
     pub fn end(self: JobTurn) void {

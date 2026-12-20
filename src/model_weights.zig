@@ -402,7 +402,7 @@ pub fn streamingResidentSplitFromCatalog(io: std.Io, allocator: std.mem.Allocato
     const scope = catalog.enter();
     defer scope.end();
     if (try arch_config.streamedResidentSplit(io, allocator, catalog.dir_path, config)) |split| return split;
-    return indexedResidentSplitFromCatalog(catalog, config.expert_layout, true, @import("cooler_side.zig").onEngine(config));
+    return indexedResidentSplitFromCatalog(catalog, config.expert_layout, true, true);
 }
 
 /// What a streamed load keeps resident under `config.expert_layout`: everything but the routed banks,
@@ -414,7 +414,7 @@ pub fn streamingResidentSplit(io: std.Io, allocator: std.mem.Allocator, model_di
     if (try arch_config.streamedResidentSplit(io, allocator, model_dir, config)) |split| return split;
     var cat = try CheckpointCatalog.open(allocator, io, model_dir);
     defer cat.deinit();
-    return indexedResidentSplitFromCatalog(&cat, config.expert_layout, true, @import("cooler_side.zig").onEngine(config));
+    return indexedResidentSplitFromCatalog(&cat, config.expert_layout, true, true);
 }
 
 /// `engine`: the load runs on the engine of our own, where a tower's requantized codes are pool tensors of their size
@@ -1522,10 +1522,7 @@ pub fn wrapFilledRegion(region: *MappedRegion, len: usize, shape: []const c_int,
 
 /// Wraps an already-filled host slice (`len < importFloor`) as a `TensorArray`.
 pub fn wrapSmallHostBytes(host: []const u8, len: usize, shape: []const c_int, dtype: mlx.mlx_dtype) !TensorArray {
-    const array = if (mlx.engine.ownWeights() or comptime !mlx.enable_mlx)
-        mlx.made(mlx.engine.mlx_array_new_data(host.ptr, shape.ptr, @intCast(shape.len), dtype)) catch return error.EngineWeightWrap
-    else
-        mlx.newData(host.ptr, shape, dtype) catch return error.OutOfMemory;
+    const array = mlx.made(mlx.engine.mlx_array_new_data(host.ptr, shape.ptr, @intCast(shape.len), dtype)) catch return error.EngineWeightWrap;
     errdefer _ = mlx.mlx_array_free(array);
     try mlx.check(mlx.mlx_array_eval(array));
     return .{ .array = array, .bytes = if (len == 0) &.{} else mlx.mlx_array_data_uint8(array).?[0..len] };

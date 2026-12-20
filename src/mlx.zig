@@ -14,9 +14,6 @@ const split = @import("unit_split.zig");
 const cooler_call = @import("cooler_call.zig");
 pub const kernel_keys = @import("mlx_kernel_keys.zig");
 
-/// Permanently false: Sushi runs 100% on Sushi Cooler with zero `libmlxc` linkage and zero `@extern("mlx_*")`.
-pub const enable_mlx: bool = false;
-
 // ── Opaque handle types ──
 pub const mlx_array = extern struct { ctx: ?*anyopaque = null };
 pub const mlx_stream = extern struct { ctx: ?*anyopaque = null };

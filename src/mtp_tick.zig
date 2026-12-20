@@ -1133,7 +1133,7 @@ fn plannerTickRows(sch: *Scheduler, active: []*Slot) anyerror!bool {
                 if (slot.exec_phase == .decoding) slot.exec_phase.decoding.planner_last_group_sig = 0;
             }
             if (sch.in_hosted_tick)
-                try scheduler_mod.runHostedSideTick(sch, live[0..count], scheduler_mod.slotOnEngine(live[0]))
+                try scheduler_mod.runHostedSideTick(sch, live[0..count])
             else
                 try decodeTickRows(sch, live[0..count]);
         }
@@ -2763,7 +2763,6 @@ test "planner math guards NaN/Inf/zero/negative inputs and respects unfused mixe
 test "groupLookupDraftMax honors rowCap, probe suppression, lookup_disabled, and think bounds" {
     if (comptime !@import("arch/drafter.zig").Drafter.has("qwen4")) return error.SkipZigTest;
     const exl3 = @import("sushi_exl3");
-    const cooler_side = @import("cooler_side.zig");
     var xfm: Trunk = undefined;
     xfm.config = .{
         .model_type = "qwen4_exp",
@@ -2771,7 +2770,6 @@ test "groupLookupDraftMax honors rowCap, probe suppression, lookup_disabled, and
         .expert_layout = .exl3_k4,
         .expert_quant_codebook = .spec1,
     };
-    cooler_side.forTest(&xfm.config, true);
 
     var gen: Generator = undefined;
     gen.opts = .{};

@@ -1159,7 +1159,6 @@ pub fn ranOther(sch: *Scheduler) void {
 pub const publishLiveTokens = queue_ops.publishLiveTokens;
 const recordDrained = queue_ops.recordDrained;
 
-pub const slotOnEngine = decode_tick_ops.slotOnEngine;
 pub const runDecodeTick = decode_tick_ops.runDecodeTick;
 pub const decodeTickRows = decode_tick_ops.decodeTickRows;
 pub const runSideTick = decode_tick_ops.runSideTick;

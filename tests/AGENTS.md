@@ -34,7 +34,7 @@
 | `zig build test-host` | The MLX-free tier (`src/tests_host_text.zig`, `src/tests_host_bills.zig`, `src/tests_host_core.zig`, `test-host-encoder`, plus each arch's `host_tests`). No GPU lock; safe beside a live server. |
 | `zig build test-build` / `test-plan` | Compile the test binaries without running them / write `zig-out/test-plan.json`. |
 | `zig build test-litegpu` | Zero-MLX pure-Metal shader tests. `-Dlite-arch=all\|shared\|dsv41\|qwen4`, `-Dlite-filter=<substr>`. |
-| `zig build test-encoder-nomlx` / `build-encoder-nomlx` | Encoder tests with `enable_mlx=false` and no libmlxc link (run / compile only). |
+| `zig build test-encoder-nomlx` / `build-encoder-nomlx` | Zero-MLX encoder tests with no libmlxc link (run / compile only). |
 | `zig build lint` | The `scripts/lint/` rules over `src/` (allowlist: `tests/guards/lint.allow`, one reason per entry). |
 | `zig build arch-slice -Dslice-arch=<arch>` | Compile one arch folder alone against the host stub; nothing links or runs. |
 | `zig build ubench` | Build `zig-out/bin/sushi-ubench` (microbenches; no test step builds them). |

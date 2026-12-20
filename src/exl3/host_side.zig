@@ -13,10 +13,9 @@ pub fn enter(s: mlx.mlx_stream) Scope {
     return if (two) mlx.engine.enter(s) else .{};
 }
 
-/// The side of stream `s`: 1 the engine's, 0 MLX's.
-pub fn of(s: mlx.mlx_stream) u1 {
-    if (comptime two and @hasDecl(mlx, "enable_mlx") and !mlx.enable_mlx) return 1;
-    return if (two) @intFromBool(mlx.engine.isStream(s)) else 0;
+/// The side of stream `s`: 1 the engine's, 0 for a host without an engine.
+pub fn of(_: mlx.mlx_stream) u1 {
+    return if (two) 1 else 0;
 }
 
 /// Whether the host engine records a forward dry (`mlx.engine.dryOn`): its arrays then have shapes and no bytes, so a
@@ -33,8 +32,7 @@ pub fn arenaActive() bool {
 
 /// The side an array made now, with no stream to say, belongs to.
 pub fn making() u1 {
-    if (comptime two and @hasDecl(mlx, "enable_mlx") and !mlx.enable_mlx) return 1;
-    return if (two) @intFromBool(mlx.engine.isActive()) else 0;
+    return if (two) 1 else 0;
 }
 
 /// A host array just made, or the error of a host that could not make it: MLX's maker never fails, an engine's may

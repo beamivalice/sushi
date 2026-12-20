@@ -175,7 +175,9 @@ pub fn diskCheckpointCap(config: *const model.ModelConfig) ?u32 {
     return vt.prefix.disk_checkpoint_cap;
 }
 
-pub const arraysOn = @import("../cooler_side.zig").stream;
+pub fn arraysOn(_: *const model.ModelConfig) ?mlx.mlx_stream {
+    return mlx.engine.stream();
+}
 
 pub fn holdsOffGridPoints(config: *const model.ModelConfig) bool {
     const tag = meta.ofModelType(config.model_type) orelse return false;

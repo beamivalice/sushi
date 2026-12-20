@@ -171,8 +171,7 @@ test "defaultChunkMaxForMem widens static-bill Cooler defaults on >= 384 GiB hos
     const GiB: u64 = 1 << 30;
     if (arch_config.ofConfigType("deepseek_v41") != null) {
         var dsv41 = model_mod.ModelConfig{ .model_type = "deepseek_v41" };
-        cooler_side.forTest(&dsv41, true);
-        try testing.expect(cooler_side.onEngine(&dsv41));
+        try testing.expect(cooler_side.formatGap(&dsv41) == null);
         try testing.expectEqual(@as(u32, 2048), defaultChunkMaxForMem(&dsv41, 0));
         try testing.expectEqual(@as(u32, 2048), defaultChunkMaxForMem(&dsv41, 128 * GiB));
         try testing.expectEqual(@as(u32, 2048), defaultChunkMaxForMem(&dsv41, 256 * GiB));
@@ -192,8 +191,7 @@ test "defaultChunkMaxForMem widens static-bill Cooler defaults on >= 384 GiB hos
             .expert_layout = .exl3_k4,
             .expert_quant_codebook = .spec1,
         };
-        cooler_side.forTest(&qwen4, true);
-        try testing.expect(cooler_side.onEngine(&qwen4));
+        try testing.expect(cooler_side.formatGap(&qwen4) == null);
         try testing.expectEqual(@as(u32, 4096), defaultChunkMaxForMem(&qwen4, 128 * GiB));
         try testing.expectEqual(@as(u32, 4096), defaultChunkMaxForMem(&qwen4, 256 * GiB));
         try testing.expectEqual(@as(u32, 4096), defaultChunkMaxForMem(&qwen4, 384 * GiB));

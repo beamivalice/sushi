@@ -15,7 +15,7 @@ pub const scratchBytes = qwen_vision.encodeScratchBytes;
 pub const quantGroupAtLoad = qwen_vision.quantGroupAtLoad;
 
 pub fn mediaBill(config: *const model.ModelConfig, _: u64, input_bytes: u64, rows: usize) ?u64 {
-    if (!config.qwen_vision or !@import("../cooler_side.zig").onEngine(config)) return null;
+    if (!config.qwen_vision) return null;
     return @import("qwen4_encode_plan.zig").mediaBytes(config.qv_out_hidden, rows) +| input_bytes;
 }
 

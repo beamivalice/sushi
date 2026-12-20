@@ -1,7 +1,6 @@
 // Unit tests for src/billing/policy.zig.
 const std = @import("std");
 const arch_config = @import("../arch/config.zig");
-const cooler_side = @import("../cooler_side.zig");
 const model_mod = @import("../model.zig");
 const prefix_cache_mod = @import("../prefix_cache.zig");
 const disk_placement = @import("../disk_placement.zig");
@@ -570,16 +569,12 @@ test "BILL_MARGIN_BYTES stays unified with bills_machine.DEFAULT_BILL_MARGIN_BYT
     try test_note.needArchs(&.{"step5"});
     try testing.expectEqual(bills_machine.DEFAULT_BILL_MARGIN_BYTES, BILL_MARGIN_BYTES);
 
-    var cooler_cfg = model_mod.ModelConfig{ .model_type = "step5_vl" };
-    cooler_side.forTest(&cooler_cfg, true);
-    var mlx_cfg = model_mod.ModelConfig{ .model_type = "qwen3_moe" };
-    cooler_side.forTest(&mlx_cfg, false);
+    const cooler_cfg = model_mod.ModelConfig{ .model_type = "step5_vl" };
 
     try testing.expectEqual(@as(u64, 0), pooledCacheBytes(&cooler_cfg, 0));
-    try testing.expectEqual(@as(u64, 0), pooledCacheBytes(&mlx_cfg, 0));
 
     // Sub-256 KiB Cooler buffers must never under-bill their actual 16 KiB-paged pool size class, while
-    // large/multi-buffer totals retain their +1/16 headroom and MLX bills remain exact.
+    // large/multi-buffer totals retain their +1/16 headroom.
     const samples = [_]u64{
         1,
         1024,
@@ -605,7 +600,6 @@ test "BILL_MARGIN_BYTES stays unified with bills_machine.DEFAULT_BILL_MARGIN_BYT
         try testing.expect(billed >= bytes +| bytes / 16);
         try testing.expect(billed >= prev);
         prev = billed;
-        try testing.expectEqual(bytes, pooledCacheBytes(&mlx_cfg, bytes));
     }
     try testing.expectEqual(@as(u64, 16_384), pooledCacheBytes(&cooler_cfg, 1));
     try testing.expectEqual(@as(u64, 81_920), pooledCacheBytes(&cooler_cfg, 66_560));

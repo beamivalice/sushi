@@ -15,7 +15,6 @@ const vision_queue = @import("../vision_queue.zig");
 const builtin = @import("builtin");
 const arch_handle = @import("../arch/handle.zig");
 const bills_ledger = @import("../billing/ledger_plan.zig");
-const cooler_side = @import("../cooler_side.zig");
 const ledger_mod = @import("../billing/ledger.zig");
 const log = @import("../log.zig");
 const metrics_mod = @import("../metrics.zig");
@@ -809,7 +808,7 @@ pub fn drainSlots(sch: *Scheduler, slots: []const *Slot) void {
                 n += 1;
             } else {
                 extra.append(sch.allocator, c) catch {
-                    if (overflow_rest_cfg == null and cooler_side.onEngine(c)) {
+                    if (overflow_rest_cfg == null) {
                         overflow_rest_cfg = c;
                     }
                 };

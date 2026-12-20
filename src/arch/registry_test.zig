@@ -209,7 +209,7 @@ test "arch flags: uniform MTP depth cap validation across deepseek_v41, qwen4_ex
     const model = @import("../model.zig");
     const arch_flags = @import("flags.zig");
     if (comptime @hasField(Tag, "dsv41")) {
-        var ds = model.ModelConfig{ .model_type = "deepseek_v41", .cooler = .{ .for_test = true } };
+        var ds = model.ModelConfig{ .model_type = "deepseek_v41" };
         ds.setOwnConfig(Mod(.dsv41).OwnConfig{ .dspark = .{ .block = 5 } });
         try testing.expectEqualStrings("--mtp-max-depth 6 is above deepseek_v41's DSpark block of 5 drafts; use 5 or lower", arch_flags.archFlagRefusal(&ds, .{ .mtp_max_depth = 6 }).?);
         try testing.expectEqualStrings("--mtp-min-depth 7 is above deepseek_v41's DSpark block of 5 drafts; use 5 or lower", arch_flags.archFlagRefusal(&ds, .{ .mtp_min_depth = 7 }).?);
@@ -221,7 +221,7 @@ test "arch flags: uniform MTP depth cap validation across deepseek_v41, qwen4_ex
         try testing.expect(arch_flags.archFlagRefusal(&ds, .{ .mtp_max_depth = 6 }) == null);
     }
     if (comptime @hasField(Tag, "qwen4")) {
-        var qw = model.ModelConfig{ .model_type = "qwen4_exp", .cooler = .{ .for_test = true } };
+        var qw = model.ModelConfig{ .model_type = "qwen4_exp" };
         try testing.expect(arch_flags.archFlagRefusal(&qw, .{ .mtp_min_depth = 8, .mtp_max_depth = 8 }) == null);
         try testing.expectEqualStrings("--mtp-max-depth 9 is above qwen4_exp's MTP head of 8 drafts; use 8 or lower", arch_flags.archFlagRefusal(&qw, .{ .mtp_max_depth = 9 }).?);
         try testing.expectEqualStrings("--mtp-min-depth 9 is above qwen4_exp's MTP head of 8 drafts; use 8 or lower", arch_flags.archFlagRefusal(&qw, .{ .mtp_min_depth = 9 }).?);

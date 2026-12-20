@@ -126,7 +126,6 @@ pub fn initForTest(io: std.Io, allocator: std.mem.Allocator) Scheduler {
         .queue_cap = 1,
         .submit_cond = .init,
         .inference_thread = null,
-        .test_on_cooler = null,
         .test_skip_warm = false,
         .budget_revise_gen = std.atomic.Value(u64).init(0),
         .shutdown = std.atomic.Value(bool).init(false),

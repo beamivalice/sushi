@@ -1390,7 +1390,7 @@ test "a DeepSeek slot with no DSpark round ticks alone or joins as plain, and tw
 test "streamed DeepSeek coolerRowsLine reports single-request streamed line" {
     const model_mod = @import("../model.zig");
     const dsv41_config = @import("dsv41_config.zig");
-    var cfg = model_mod.ModelConfig{ .model_type = "deepseek_v41", .expert_streaming = true, .cooler = .{ .for_test = true } };
+    var cfg = model_mod.ModelConfig{ .model_type = "deepseek_v41", .expert_streaming = true };
     cfg.setOwnConfig(try dsv41_config.releaseStqForTest());
     var line_buf: [256]u8 = undefined;
     cfg.expert_cache_slots = 113;

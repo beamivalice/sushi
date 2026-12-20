@@ -12,7 +12,6 @@ const arch_prefix = @import("prefix.zig");
 const meta = @import("meta.zig");
 const sched_types = @import("sched_types.zig");
 const vtable = @import("vtable.zig");
-const cooler_side = @import("../cooler_side.zig");
 const generate = @import("../generate.zig");
 const kv_quant = @import("../kv_quant.zig");
 const mlx = @import("../mlx.zig");
@@ -302,12 +301,12 @@ pub fn coolerRowsLine(buf: []u8, config: *const ModelConfig) ?[]const u8 {
     // A scheduling ceiling can exceed the shared forward's row buffers.
     rows.rows = @min(rows.rows, trunk.MAX_BATCH_ROWS);
     if (singleRequestStreamedOneRow(config) and rows.rows > 1) {
-        return coolerRowsLineOf(buf, cooler_side.onEngine(config), .{
+        return coolerRowsLineOf(buf, true, .{
             .rows = 1,
             .why = "single-request streamed load (--max-concurrent 1)",
         });
     }
-    return coolerRowsLineOf(buf, cooler_side.onEngine(config), rows);
+    return coolerRowsLineOf(buf, true, rows);
 }
 
 pub fn coolerRowsLineOf(buf: []u8, on_engine: bool, rows: CoolerRows) ?[]const u8 {
@@ -321,24 +320,22 @@ pub fn batches(config: *const ModelConfig) bool {
     const tag = tagOfConfig(config) orelse return false;
     const f = vtable.get(tag).sched.batches orelse return false;
     if (!f(config)) return false;
-    return coolerBatches(cooler_side.onEngine(config), coolerRows(config), true);
+    return coolerBatches(true, coolerRows(config), true);
 }
 
-/// The rows one batched forward carries for this config, when the arch bounds it below `MAX_BATCH_GROUP`; a Cooler
-/// load is bounded by its Cooler rows as well.
+/// The rows one batched forward carries for this config, bounded by its Cooler rows.
 pub fn rowCap(config: *const ModelConfig) ?usize {
     const tag = tagOfConfig(config) orelse return null;
     const cap = if (vtable.get(tag).sched.row_cap) |f| f(config) else null;
-    if (!cooler_side.onEngine(config)) return cap;
     return coolerRowCap(true, coolerRows(config), cap);
 }
 
-/// The loaded model batches (the config's answer, and the layers it built); a Cooler load through its Cooler rows.
+/// The loaded model batches (the config's answer, and the layers it built) through its Cooler rows.
 pub fn modelBatches(xfm: *const Trunk) bool {
     const tag = tagOfModel(xfm) orelse return false;
     const f = vtable.get(tag).sched.model_batches orelse return false;
     if (!f(xfm)) return false;
-    return coolerBatches(cooler_side.onEngine(&xfm.config), coolerRows(&xfm.config), true);
+    return coolerBatches(true, coolerRows(&xfm.config), true);
 }
 
 /// Whether the slot whose context this is can merge into this tick's batch; one that cannot yet decodes serially.
@@ -585,13 +582,9 @@ pub fn releaseState(slot: *Slot) void {
     }
     if (slot.request) |*request| request.reset();
     releaseSlotGpuState(slot);
-    if (configOfSlot(slot)) |cfg| {
-        if (cooler_side.onEngine(cfg)) {
-            mlx.engine.close();
-            mlx.engine.trim();
-        } else if (cfg.reservesKvCapacity() and !mlx.engine.isActive()) {
-            _ = mlx.mlx_clear_cache();
-        }
+    if (configOfSlot(slot) != null) {
+        mlx.engine.close();
+        mlx.engine.trim();
     }
 }
 
@@ -827,7 +820,6 @@ test "batching per model type: what batches, and the rows one forward carries" {
             .expert_layout = .exl3_k4,
             .expert_quant_codebook = .spec1,
         };
-        cooler_side.forTest(&cooler_q4, true);
         try std.testing.expect(batches(&cooler_q4));
         try std.testing.expectEqual(@as(?usize, hwJoinedRowsMax()), rowCap(&cooler_q4));
     }
@@ -873,7 +865,6 @@ test "Cooler rows: singleRequestStreamedOneRow scopes strictly to opted-in strea
             .expert_layout = .exl3_k4,
             .expert_quant_codebook = .spec1,
             .max_concurrent = 1,
-            .cooler = .{ .for_test = true },
         };
         try std.testing.expect(!singleRequestStreamedOneRow(&qwen_cfg));
         const qline = coolerRowsLine(&buf, &qwen_cfg).?;
@@ -887,7 +878,6 @@ test "Cooler rows: singleRequestStreamedOneRow scopes strictly to opted-in strea
             .expert_resident = false,
             .expert_cache_slots = 128,
             .max_concurrent = 1,
-            .cooler = .{ .for_test = true },
         };
         try arch_config.populateReleaseOwn(&s5_cfg, "step5");
         try std.testing.expect(!singleRequestStreamedOneRow(&s5_cfg));
@@ -900,7 +890,6 @@ test "Cooler rows: singleRequestStreamedOneRow scopes strictly to opted-in strea
             .expert_resident = false,
             .expert_cache_slots = 113,
             .max_concurrent = 1,
-            .cooler = .{ .for_test = true },
         };
         try arch_config.populateReleaseStqForTest(&ds_cfg, "dsv41");
         try std.testing.expect(singleRequestStreamedOneRow(&ds_cfg));
@@ -926,8 +915,6 @@ test "Cooler rows: a streamed DeepSeek load serves one row and names why; a full
     try std.testing.expectEqual(@as(usize, 1), streamed.rows);
     try std.testing.expect(std.mem.indexOf(u8, streamed.why.?, "stream") != null);
     config.expert_resident = true;
-    try std.testing.expectEqual(@as(usize, 1), coolerRows(&config).rows);
-    config.cooler.for_test = true;
     const resident = coolerRows(&config);
     try std.testing.expect(resident.rows >= 8);
     try std.testing.expect(resident.why == null);

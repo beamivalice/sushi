@@ -1952,7 +1952,6 @@ fn loadTiny(a: std.mem.Allocator, io: std.Io, root: []const u8) !*host.kld.Loade
     config.expert_cache_bytes = 64 << 20;
     config.expert_source_dir = try a.dupe(u8, root);
     config.test_skip_warm = true;
-    host.cooler_side.forTest(&config, true);
     l.* = .{ .allocator = a, .io = io, .config = config, .tok = try host.tokenizer.loadTokenizer(io, a, root), .chat_config = undefined, .weights = undefined, .xfm = undefined };
     errdefer l.tok.deinit();
     l.weights = try host.model_weights.loadWeightsForConfig(io, a, root, &l.config, false);

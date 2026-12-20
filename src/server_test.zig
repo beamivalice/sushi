@@ -256,7 +256,6 @@ const SharedServer = struct {
         server.serve(shared_io, shared_alloc, serve_params, stub.config, "127.0.0.1", 0, .{
             .embedded_client = startClientWait,
             .request_timeout_sec = 300,
-            .test_on_cooler = true,
             .test_skip_warm = true,
         }) catch |err| {
             serve_err = err;
@@ -697,7 +696,6 @@ fn withServer(tmp: *testing.TmpDir, ssd_budget_gb: ?u32, max_concurrent: u32, ne
             .embedded_client = if (needs.listener) null else startClient,
             .on_ready = if (needs.listener) startClientOnReady else null,
             .request_timeout_sec = 300,
-            .test_on_cooler = true,
             .test_skip_warm = true,
         }) catch |err| {
             // The scenario's own error is the cause when it failed first: a shutdown it asked on the way out is what
