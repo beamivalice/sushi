@@ -3596,7 +3596,7 @@ test "sampler draw: sub-ULP tail mass agrees across single-row, batched, and rej
         try testing.expectEqual(t1, t2[1]);
     }
 
-    // Route-2 Neumaier parity (v-chaos C1): V=8192, top_p=0.2, 4b=20.0, 4b+1..3=2.5, rest -inf.
+    // Route-2 Neumaier parity: V=8192, top_p=0.2, 4b=20.0, 4b+1..3=2.5, rest -inf.
     {
         const V2: usize = 8192;
         const buf = try a.alloc(f32, 2 * V2);
@@ -3643,7 +3643,7 @@ test "sampler draw: sub-ULP tail mass agrees across single-row, batched, and rej
         try testing.expectEqual(t1, rv[1]);
     }
 
-    // C2 regression: loop many keys over V=4096 top_k=40 top_p=0.5 (ids 0..31=0, 32=5, 33..39=0).
+    // Loop many keys over V=4096 top_k=40 top_p=0.5 (ids 0..31=0, 32=5, 33..39=0).
     {
         @memset(two, -std.math.inf(f32));
         for (0..40) |i| two[i] = if (i == 32) 5.0 else 0.0;
@@ -3658,37 +3658,40 @@ test "sampler draw: sub-ULP tail mass agrees across single-row, batched, and rej
         }
     }
 
-    // C3 coverage: top_k+top_p descent (total > TG), fewer than top_k finite logits, and min_p alone.
+    // SD1 branches: top_k+top_p descent (total > TG), fewer than top_k finite logits, and min_p alone.
+    // Each key is chosen so removing the filter or shifting the tie boundary changes the winner.
     {
         const order = try a.alloc(u32, V);
         defer a.free(order);
-        // (a) 2000 ties at 0.0 with top_k=1500, top_p=0.5 -> forces top_k+top_p descent.
+        // (a) 2000 ties at 0.0 with top_k=1500, top_p=0.5 -> forces top_k+top_p descent (winner 749).
         @memset(two, -std.math.inf(f32));
         for (0..2000) |i| two[i] = 0.0;
         const tie_arr = try mlx.newData(two.ptr, &[_]c_int{ 1, V }, .float32);
         defer _ = mlx.mlx_array_free(tie_arr);
-        const k = [2]u32{ 0x51a7_c0de, 0x1234_5678 };
-        const ra = try rows(tie_arr, 1.0, 0.5, 1500, 0.0, &.{k}, s);
+        const ka = [2]u32{ 0x34be8, 0x1234_5678 };
+        const ra = try rows(tie_arr, 1.0, 0.5, 1500, 0.0, &.{ka}, s);
         defer _ = mlx.mlx_array_free(ra);
         try mlx.check(mlx.mlx_array_eval(ra));
-        try testing.expectEqual(hostDraw(two[0..V], order, 1.0, 0.5, 1500, 0.0, k).id, (try mlx.hostResult(u32, ra, null))[0]);
-        // (b) 10 finite logits with top_k=40 (grammar-masked draw: total=0 in histogram).
+        try testing.expectEqual(hostDraw(two[0..V], order, 1.0, 0.5, 1500, 0.0, ka).id, (try mlx.hostResult(u32, ra, null))[0]);
+        // (b) 10 finite logits with top_k=40 (grammar-masked draw: total=0 in histogram, winner 49).
         @memset(two, -std.math.inf(f32));
         for (0..10) |i| two[i * 7] = @as(f32, @floatFromInt(i)) * 0.3;
         const gm_arr = try mlx.newData(two.ptr, &[_]c_int{ 1, V }, .float32);
         defer _ = mlx.mlx_array_free(gm_arr);
-        const rb = try rows(gm_arr, 1.0, 0.95, 40, 0.0, &.{k}, s);
+        const kb = [2]u32{ 0xe, 0x1234_5678 };
+        const rb = try rows(gm_arr, 1.0, 0.95, 40, 0.0, &.{kb}, s);
         defer _ = mlx.mlx_array_free(rb);
         try mlx.check(mlx.mlx_array_eval(rb));
-        try testing.expectEqual(hostDraw(two[0..V], order, 1.0, 0.95, 40, 0.0, k).id, (try mlx.hostResult(u32, rb, null))[0]);
-        // (c) min_p alone (top_p=1.0, top_k=0, min_p=0.1).
+        try testing.expectEqual(hostDraw(two[0..V], order, 1.0, 0.95, 40, 0.0, kb).id, (try mlx.hostResult(u32, rb, null))[0]);
+        // (c) min_p alone (top_p=1.0, top_k=0, min_p=0.1, winner 36).
         for (0..V) |i| two[i] = -@as(f32, @floatFromInt(i)) * 0.01;
         const mp_arr = try mlx.newData(two.ptr, &[_]c_int{ 1, V }, .float32);
         defer _ = mlx.mlx_array_free(mp_arr);
-        const rc = try rows(mp_arr, 1.0, 1.0, 0, 0.1, &.{k}, s);
+        const kc = [2]u32{ 0x15, 0x1234_5678 };
+        const rc = try rows(mp_arr, 1.0, 1.0, 0, 0.1, &.{kc}, s);
         defer _ = mlx.mlx_array_free(rc);
         try mlx.check(mlx.mlx_array_eval(rc));
-        try testing.expectEqual(hostDraw(two[0..V], order, 1.0, 1.0, 0, 0.1, k).id, (try mlx.hostResult(u32, rc, null))[0]);
+        try testing.expectEqual(hostDraw(two[0..V], order, 1.0, 1.0, 0, 0.1, kc).id, (try mlx.hostResult(u32, rc, null))[0]);
     }
 }
 
