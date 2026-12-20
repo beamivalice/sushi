@@ -291,11 +291,13 @@ bento tune --mode write --pack pack --work work --which auto --out tuned
 
 - **Modes:** `preflight` (checks geometry and shard rewrites), `probe` (sweeps cotangent targets `2^16..1` in 4-bit
   steps), `run` (default; holds out last `--val-windows`; skips nonfinite units and halves `--cotangent-target`;
-  exports if `--out` given), and `write` (exports and verifies a new pack; `--which auto|best|final|best-scored`).
+  exports if `--out` given), and `write` (exports and verifies a new pack; `--which auto|best|final|best-scored|eigen-swa`).
   Add `--json-out FILE` for machine-readable output.
 - **Parameter groups (`--groups`, default `ebn`):** `e` experts (`--lr`), `b` trunk banks (`--trunk-lr`), `n` norms and
   sinks / `h` mixes (`--norm-lr`), `g` group scales (`--group-scale-lr`), `r` routers (`--router-lr`), with
-  `--weight-decay`, `--lr-schedule cosine|constant`, `--coverage-stride`, `--min-expert-tokens`, `--soft-coverage-tau`,
+  `--weight-decay`, `--lr-schedule cosine|constant`, `--eigen-swa` (opt-in AdamW curvature-conditioned trailing-EMA
+  candidate saved as `work/eigen-swa.safetensors`, scored on `--val-windows`, and promoted for `--which auto` when it
+  beats `best`), `--coverage-stride`, `--min-expert-tokens`, `--soft-coverage-tau`,
   `--batch-tokens`, `--eval-batch-tokens`, `--head-chunk`, `--seed`, `--epochs`, `--max-steps`, `--evals-per-epoch`.
 - **Resume & safety:** rerun the same command (`work/run.json` binds inputs and policy; checkpoints at evals, epoch
   boundaries, and `--checkpoint-every N`). Creating `work/PAUSE` or dropping free+inactive RAM below `--min-free-gb`

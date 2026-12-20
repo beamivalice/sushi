@@ -237,11 +237,11 @@ pub const USAGE =
 pub const USAGE_TUNE =
     \\usage: bento tune --pack DIR --source DIR --plan DIR [--work DIR] [--out DIR]
     \\  --mode run|preflight|probe|write   Default run requires --work. Write needs only --pack, --work and --out.
-    \\  --which auto|best|final|best-scored   Auto chooses an improvement, otherwise final.
+    \\  --which auto|best|final|best-scored|eigen-swa   Auto chooses lowest-KL improvement, otherwise final.
     \\  --groups ebnhgr   e experts, b banks, n norms/sinks, h mixes, g group scales, r router (default ebn)
     \\  --epochs N --max-steps N (per epoch, 0 unlimited) --evals-per-epoch N --seed N
     \\  --lr F --trunk-lr F --norm-lr F --group-scale-lr F --router-lr F
-    \\  --weight-decay F --lr-schedule cosine|constant --cotangent-target F
+    \\  --weight-decay F --lr-schedule cosine|constant --cotangent-target F --eigen-swa
     \\  --min-expert-tokens N --soft-coverage-tau F --coverage-stride N
     \\  --batch-tokens N --eval-batch-tokens N --val-windows N --head-chunk N
     \\  --checkpoint-every N --min-free-gb F (0 disables) --resident-codes-gb F (0 streams)
@@ -661,6 +661,8 @@ fn tuneValue(comptime T: type, value: []const u8) ArgError!T {
     if (T == tune_types.ExportWhich) {
         if (std.mem.eql(u8, value, "best-scored")) return .best_scored;
         if (std.mem.eql(u8, value, "best_scored")) return error.BadFlagValue;
+        if (std.mem.eql(u8, value, "eigen-swa")) return .eigen_swa;
+        if (std.mem.eql(u8, value, "eigen_swa")) return error.BadFlagValue;
     }
     if (T == ?f64) return try tuneValue(f64, value);
     return switch (@typeInfo(T)) {
@@ -685,6 +687,10 @@ fn parseTuneArgs(args: []const []const u8, diag: ?*Diag) ArgError!Options {
         if (std.mem.eql(u8, flag, "--help") or std.mem.eql(u8, flag, "-h")) {
             opts.help = true;
             return opts;
+        }
+        if (std.mem.eql(u8, flag, "--eigen-swa")) {
+            cfg.eigen_swa = true;
+            continue :flags;
         }
         if (diag) |d| d.flag = flag;
         // Each entry names the flag, destination field and whether zero is forbidden.
@@ -3385,4 +3391,16 @@ test "tune_cli: 3-studio TB5 DP flags for Mistral 5" {
     if (parseArgs(&(tune_base ++ .{
         "--dp-world", "3", "--dp-rank", "0",
     }), null)) |_| return error.TestExpectedError else |err| try t.expectEqual(error.BadFlagValue, err);
+}
+
+test "tune_cli: --eigen-swa and --which eigen-swa" {
+    const t = std.testing;
+    try t.expect(!(try expectParse(&tune_base)).tune.eigen_swa);
+    const enabled = try expectParse(&(tune_base ++ .{ "--eigen-swa", "--which", "eigen-swa" }));
+    try t.expect(enabled.tune.eigen_swa);
+    try t.expectEqual(tune_types.ExportWhich.eigen_swa, enabled.tune.export_which);
+    const write = [_][]const u8{ "tune", "--mode", "write", "--pack", "p", "--work", "w", "--out", "o", "--which", "eigen-swa" };
+    try t.expect(skipsMetalBoot(&write));
+    try t.expectEqual(tune_types.ExportWhich.eigen_swa, (try expectParse(&write)).tune.export_which);
+    try expectError(error.BadFlagValue, parseArgs(&(tune_base ++ .{ "--which", "eigen_swa" }), null));
 }
