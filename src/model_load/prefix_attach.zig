@@ -302,7 +302,8 @@ pub fn attachPrefixCache(allocator: std.mem.Allocator, io: std.Io, entry: *Loade
         entry.ssm_checkpoint_max = cp_max;
         // The cache re-applies the cap after a replace-path merge; without this
         // it defaults to 0 (unlimited) and multi-turn entries grow unbounded.
-        entry.prefix_cache.?.ssm_checkpoint_max = cp_max;
+        entry.prefix_cache.?.ssm_checkpoint_max = prefix_arch.entryCheckpointMax(config, p.ssm_checkpoint_max);
+        entry.prefix_cache.?.lean_points = prefix_arch.leanPoints(config);
     } else if (entry.prefix_cache == null) {
         entry.ssm_checkpoint_stride = 0;
         config.prefix_cache.setRamActive(false);

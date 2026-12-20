@@ -235,14 +235,27 @@ pub fn reserveFor(
     const qs = qwen4_state.ofConst(xfm);
     const offload_rt = qs.kv_offload;
     const offload_on = offload_rt != null;
-    const qsa_res = @max(cache.reserve_tokens, target_reach);
-    const qsa_end = @max(cache.end_tokens, target_reach);
-    const dense_cap: usize = if (offload_on and cfg.indexer_budget > 0)
-        @min(qsa_end, @as(usize, cfg.indexer_budget) + @as(usize, @max(cfg.indexer_compress_ratio, 1)))
+    var prev_qsa_res: usize = cache.reserve_tokens;
+    var prev_qsa_end: usize = cache.end_tokens;
+    if (offload_on) {
+        if (entries) |es| {
+            for (es) |*e| {
+                if (qwen4_qsa_state.qsaHold(e)) |h| {
+                    prev_qsa_res = @max(prev_qsa_res, @as(usize, @intCast(h.reserve)));
+                    prev_qsa_end = @max(prev_qsa_end, @as(usize, @intCast(h.end)));
+                }
+            }
+        }
+    }
+    const qsa_res = @max(prev_qsa_res, target_reach);
+    const qsa_end = @max(prev_qsa_end, target_reach);
+    const dense_limit: usize = if (offload_on and cfg.indexer_budget > 0)
+        @as(usize, cfg.indexer_budget) + @as(usize, @max(cfg.indexer_compress_ratio, 1))
     else
-        qsa_end;
-    const dry_on = @import("../tensor/api.zig").core_mod.dryOn();
-    const need_dense_kv = !offload_on or dry_on or cache.step <= dense_cap;
+        0;
+    const dense_cap: usize = if (dense_limit > 0) @min(qsa_end, dense_limit) else qsa_end;
+    const cur_pos: usize = @max(cache.step, cache.kvLenForBatching());
+    const need_dense_kv = dense_limit == 0 or cur_pos < dense_limit;
     if (offload_on) {
         cache.reserve_tokens = dense_cap;
         cache.bound(dense_cap);
@@ -550,16 +563,28 @@ pub fn reserveMtpLive(xfm: *Trunk, live: *qwen4_common.Qwen4MtpLive, reach: usiz
         @max(if (cfg.indexer_budget > 0) @as(usize, cfg.indexer_budget) else @as(usize, 2048), live.cache.step)
     else
         @import("std").math.maxInt(usize);
-    const qsa_res = @min(@max(live.cache.reserve_tokens, target), local_cap);
-    const qsa_end = @min(@max(live.cache.end_tokens, target), local_cap);
+    var prev_qsa_res: usize = live.cache.reserve_tokens;
+    var prev_qsa_end: usize = live.cache.end_tokens;
+    if (offload_on and !local_only) {
+        if (qwen4_qsa_state.qsaHold(live.entry)) |h| {
+            prev_qsa_res = @max(prev_qsa_res, @as(usize, @intCast(h.reserve)));
+            prev_qsa_end = @max(prev_qsa_end, @as(usize, @intCast(h.end)));
+        }
+    }
+    const qsa_res = @min(@max(prev_qsa_res, target), local_cap);
+    const qsa_end = @min(@max(prev_qsa_end, target), local_cap);
+    const dense_limit: usize = if (!local_only and offload_on and cfg.indexer_budget > 0)
+        @as(usize, cfg.indexer_budget) + @as(usize, @max(cfg.indexer_compress_ratio, 1))
+    else
+        0;
     const dense_cap: usize = if (local_only)
         qsa_end
-    else if (offload_on and cfg.indexer_budget > 0)
-        @min(qsa_end, @as(usize, cfg.indexer_budget) + @as(usize, @max(cfg.indexer_compress_ratio, 1)))
+    else if (dense_limit > 0)
+        @min(qsa_end, dense_limit)
     else
         qsa_end;
-    const dry_on = @import("../tensor/api.zig").core_mod.dryOn();
-    const need_dense_kv = !offload_on or local_only or dry_on or live.cache.step <= dense_cap;
+    const cur_pos: usize = @max(live.cache.step, live.cache.kvLenForBatching());
+    const need_dense_kv = dense_limit == 0 or cur_pos < dense_limit;
     if (offload_on and !local_only) {
         live.cache.reserve_tokens = dense_cap;
         live.cache.bound(dense_cap);
@@ -587,6 +612,34 @@ pub fn reserveMtpLive(xfm: *Trunk, live: *qwen4_common.Qwen4MtpLive, reach: usiz
         },
         .linear => {},
     }
+}
+
+/// Returns true when persistent KV/QSA state is already reserved up to `end` tokens,
+/// suitable for checking inside an active D97 arena execution. Under `--kv-offload`, dense KV
+/// is capped at `indexer_budget + ratio` while QSA history holds the request's full reach.
+pub fn hasReservationFor(xfm: *const Trunk, cache: *const KVCache, entries: ?[]const SSMCacheEntry, end: usize) bool {
+    const dense_held = @min(cache.end_tokens, cache.reserve_tokens);
+    if (qwen4_state.ofConst(xfm).kv_offload == null or xfm.config.indexer_budget == 0) {
+        return end <= dense_held;
+    }
+    const dense_limit: usize = @as(usize, xfm.config.indexer_budget) + @as(usize, @max(xfm.config.indexer_compress_ratio, 1));
+    const cur_pos: usize = @max(cache.step, cache.kvLenForBatching());
+    if (cur_pos < dense_limit and dense_held < @min(end, dense_limit)) return false;
+    const ml = xfm.moe_layers orelse return end <= dense_held;
+    const es = entries orelse return end <= dense_held;
+    const n_layers: usize = @min(@as(usize, xfm.config.num_hidden_layers), @min(ml.len, es.len));
+    var found = false;
+    for (ml[0..n_layers], 0..) |*lw, li| {
+        switch (lw.attn) {
+            .full => |*fa| if (fa.idx_qk_w.ctx != null and xfm.config.indexer_head_dim > 0) {
+                const h = qwen4_qsa_state.qsaHold(&es[li]) orelse return false;
+                if (end > h.end or end > h.reserve) return false;
+                found = true;
+            },
+            .linear => {},
+        }
+    }
+    return if (found) true else end <= dense_held;
 }
 
 test "qwen4_store: bindLoopExtraRows propagates cache horizon onto extra-pass KV and QSA entries" {

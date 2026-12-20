@@ -557,7 +557,7 @@ fn runOneDryProbe(xfm: *Trunk, p: *Plans, gpa: std.mem.Allocator, probe: Probe, 
     return rec.end() catch |e| {
         if (e == error.PlanEscape) {
             const at = rec.escape.?;
-            log.err("[qwen4-plan] PlanEscape in {t} rows={d} n={d} at ordinal {d} ({d} B)\n", .{ probe.kind, probe.rows, probe.n, at, rec.asks.items[at].bytes });
+            log.err("[qwen4-plan] PlanEscape in {t} rows={d} n={d} at ordinal {d} ({d} B, host={}, external={})\n", .{ probe.kind, probe.rows, probe.n, at, rec.asks.items[at].bytes, rec.asks.items[at].host, rec.asks.items[at].external });
         }
         return e;
     };
@@ -4158,9 +4158,8 @@ test "qwen4 plan: envelopeKeyForOffload tracks lookahead and MTP only with offlo
         }
     }.get;
     var rt: @import("qwen4_offload.zig").Runtime = undefined;
-    var xfm: Trunk = undefined;
-    xfm.config = .{};
-    xfm.arch_state = .{ .qwen4 = .{ .kv_offload = &rt } };
+    var xfm: Trunk = std.mem.zeroInit(Trunk, .{});
+    qwen4_state.of(&xfm).kv_offload = &rt;
     xfm.moe_layers = null;
     xfm.expert_stream = null;
     const on = cooler_pipelines.EnvelopeKvOffload.on(4096, 1, 32);
@@ -4180,4 +4179,247 @@ test "qwen4 plan: envelopeKeyForOffload tracks lookahead and MTP only with offlo
     rt.mtp_layer_ord = 12;
     try std.testing.expect(!std.mem.eql(u8, &wide, &key(&xfm, on)));
     try std.testing.expectEqual(off, key(&xfm, .off));
+}
+
+test "1349 qwen4 plan: deep-context wide dry probe under kv_offload with plans installed does not grow dense KV or PlanEscape" {
+    try mlx.requireGpu();
+    const t = std.testing;
+    const arch_meta = @import("../arch/meta.zig");
+    const lw_mod = @import("../layer_weights.zig");
+    const qwen4_offload = @import("qwen4_offload.zig");
+    const test_support = @import("../test_support.zig");
+
+    const eng_was = mlx.engine.enabled;
+    mlx.engine.enabled = true;
+    defer test_support.restoreEngine(eng_was);
+    const s = mlx.engine.stream();
+    const scope = mlx.engine.enter(s);
+    defer scope.end();
+
+    const hidden: c_int = 64;
+    const hc: c_int = 4;
+    const hc_hidden: c_int = hc * hidden;
+    const hc_rank: c_int = 8;
+    const vocab: c_int = 64;
+    const n_heads: c_int = 16;
+    const kv_heads: c_int = 2;
+    const hd: c_int = 256;
+    const inter: c_int = 64;
+    const n_idx: c_int = 4;
+    const idx_hd: c_int = 128;
+
+    var xfm_bytes: [@sizeOf(Trunk)]u8 align(@alignOf(Trunk)) = @splat(0);
+    const xfm: *Trunk = @ptrCast(&xfm_bytes);
+    var dummy_qwen4_st: @import("qwen4_exp.zig").Qwen4State = std.mem.zeroInit(@import("qwen4_exp.zig").Qwen4State, .{});
+    xfm.allocator = t.allocator;
+    xfm.s = s;
+    qwen4_state.of(xfm).model = &dummy_qwen4_st;
+    xfm.arch = arch_meta.ofModelType("qwen4_exp") orelse return error.SkipZigTest;
+    xfm.config = .{
+        .model_type = "qwen4_exp",
+        .hidden_size = @intCast(hidden),
+        .hc_count = @intCast(hc),
+        .hc_lowrank = @intCast(hc_rank),
+        .num_hidden_layers = 1,
+        .vocab_size = @intCast(vocab),
+        .num_attention_heads = @intCast(n_heads),
+        .num_key_value_heads = @intCast(kv_heads),
+        .head_dim = @intCast(hd),
+        .intermediate_size = @intCast(inter),
+        .hidden_act = .silu,
+        .rms_norm_eps = 1e-6,
+        .rope_theta = 1000000.0,
+        .partial_rotary_factor = 0.25,
+        .query_pre_attn_scalar = @intCast(hd),
+        .attn_output_gate = true,
+        .full_attention_interval = 1,
+        .indexer_n_heads = @intCast(n_idx),
+        .indexer_head_dim = @intCast(idx_hd),
+        .indexer_budget = 2048,
+        .indexer_compress_ratio = 4,
+        .kv_offload_active = true,
+    };
+
+    var owned: [40]Arr = undefined;
+    var n_owned: usize = 0;
+    defer {
+        for (owned[0..n_owned]) |a| _ = mlx.mlx_array_free(a);
+        if (xfm.scalars.one.ctx != null) _ = mlx.mlx_array_free(xfm.scalars.one);
+        if (xfm.scalars.rms_eps_arr.ctx != null) _ = mlx.mlx_array_free(xfm.scalars.rms_eps_arr);
+        if (qwen4_state.of(xfm).ones_hidden) |a| _ = mlx.mlx_array_free(a);
+        xfm.clearQkAngleCache();
+        qwen4_state.of(xfm).qsa_pooled_rope.deinit();
+        qwen4_state.of(xfm).qsa_consts.deinit();
+    }
+    const mkZero = struct {
+        fn f(arrs: *[40]Arr, cnt: *usize, st: mlx.mlx_stream, sh: []const c_int) !Arr {
+            var a = mlx.mlx_array_new();
+            errdefer _ = mlx.mlx_array_free(a);
+            try mlx.check(mlx.mlx_zeros(&a, sh.ptr, sh.len, .bfloat16, st));
+            try mlx.check(mlx.mlx_array_eval(a));
+            arrs[cnt.*] = a;
+            cnt.* += 1;
+            return a;
+        }
+    }.f;
+
+    const none: Arr = .{ .ctx = null };
+    xfm.scalars = .{
+        .one = try mlx.newFloat(1.0),
+        .rms_eps_arr = try mlx.newFloat(xfm.config.rms_norm_eps),
+    };
+    {
+        var ones_h = mlx.mlx_array_new();
+        errdefer _ = mlx.mlx_array_free(ones_h);
+        try mlx.check(mlx.mlx_ones(&ones_h, &[_]c_int{hidden}, 1, .bfloat16, s));
+        try mlx.check(mlx.mlx_array_eval(ones_h));
+        qwen4_state.of(xfm).ones_hidden = ones_h;
+    }
+
+    xfm.emb.w = try mkZero(&owned, &n_owned, s, &.{ vocab, hidden });
+    xfm.head.w = try mkZero(&owned, &n_owned, s, &.{ vocab, hidden });
+    xfm.head.linear = .{ .dense = try mkZero(&owned, &n_owned, s, &.{ hidden, vocab }) };
+
+    var hc_w: lw_mod.HcWeights = .{
+        .norm_w = try mkZero(&owned, &n_owned, s, &.{ hc, hidden }),
+        .down_w = try mkZero(&owned, &n_owned, s, &.{ hc_hidden, hc_rank }),
+        .down_s = none,
+        .down_b = none,
+        .up_w = try mkZero(&owned, &n_owned, s, &.{ hc_rank, hc_hidden }),
+        .up_s = none,
+        .up_b = none,
+        .inject_flat = try mkZero(&owned, &n_owned, s, &.{ hc_hidden, hc }),
+        .inject = .{ .dense = try mkZero(&owned, &n_owned, s, &.{ hc_hidden, hc }) },
+    };
+    try lw_mod.bindLinears(&hc_w, &xfm.config);
+    var mixer_w = hc_w;
+    mixer_w.inject = .absent;
+    mixer_w.inject_flat = none;
+    qwen4_state.of(xfm).mixer = mixer_w;
+
+    var fa: lw_mod.FullAttnWeights = .{
+        .q_w = try mkZero(&owned, &n_owned, s, &.{ hidden, n_heads * hd * 2 }),
+        .q_s = none,
+        .q_b = none,
+        .k_w = try mkZero(&owned, &n_owned, s, &.{ hidden, kv_heads * hd }),
+        .k_s = none,
+        .k_b = none,
+        .v_w = try mkZero(&owned, &n_owned, s, &.{ hidden, kv_heads * hd }),
+        .v_s = none,
+        .v_b = none,
+        .o_w = try mkZero(&owned, &n_owned, s, &.{ n_heads * hd, hidden }),
+        .o_s = none,
+        .o_b = none,
+        .q_norm = try mkZero(&owned, &n_owned, s, &.{hd}),
+        .k_norm = try mkZero(&owned, &n_owned, s, &.{hd}),
+        .idx_qk_w = try mkZero(&owned, &n_owned, s, &.{ hidden, (n_idx + 1) * idx_hd }),
+        .idx_q_norm = try mkZero(&owned, &n_owned, s, &.{idx_hd}),
+        .idx_k_norm = try mkZero(&owned, &n_owned, s, &.{idx_hd}),
+    };
+    try lw_mod.bindLinears(&fa, &xfm.config);
+    const mlp: lw_mod.DenseMlpWeights = .{
+        .gate = .{ .dense = try mkZero(&owned, &n_owned, s, &.{ hidden, inter }) },
+        .up = .{ .dense = try mkZero(&owned, &n_owned, s, &.{ hidden, inter }) },
+        .down = .{ .dense = try mkZero(&owned, &n_owned, s, &.{ inter, hidden }) },
+    };
+    var layers = [_]lw_mod.MoeLayerWeights{.{
+        .input_norm = none,
+        .post_attn_norm = none,
+        .is_linear = false,
+        .attn = .{ .full = fa },
+        .mlp = .{ .dense = mlp },
+        .hc_attn = hc_w,
+        .hc_mlp = hc_w,
+    }};
+    xfm.moe_layers = &layers;
+
+    const kv = KVQuantConfig.affine(4);
+    const layout = try qwen4_offload.SlabLayout.init(@intCast(kv_heads), @intCast(hd), 4, 4);
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir_len = try tmp.dir.realPath(t.io, &dir_buf);
+    const dir = dir_buf[0..dir_len];
+    const rt = try qwen4_offload.Runtime.create(t.allocator, .{
+        .hkv = @intCast(kv_heads),
+        .head_dim = @intCast(hd),
+        .ratio = 4,
+        .trunk_kv = kv,
+        .offloaded_layers = 1,
+        .geometry = .{
+            .page_bytes = layout.page_bytes,
+            .page_tokens = @intCast(layout.page_tokens),
+            .offloaded_layers = 1,
+            .pinned_tail_slabs_per_layer = 2,
+            .max_unique_pages_per_window = 10,
+            .max_pinned_windows = 1,
+        },
+        .n_slabs = 16,
+        .max_slots = 1,
+        .dir = dir,
+        .lru_headroom_slabs = 2,
+        .keep_unsealed_tails = 1,
+        .entries_per_window = 8192,
+        .max_tail_rows_per_window = 128,
+        .prefill_entries = 2_113_536,
+        .prefill_max_tiles = 4096,
+    });
+    defer {
+        qwen4_state.of(xfm).kv_offload = null;
+        rt.destroy();
+    }
+    qwen4_state.of(xfm).kv_offload = rt;
+
+    const reach: usize = 128_000;
+    const p = try record(xfm, t.allocator, reach, kv, 0);
+    defer {
+        qwen4_state.of(xfm).plans = null;
+        p.deinit();
+        t.allocator.destroy(p);
+    }
+    // Simulate post-planBuild state (`sealLedger` -> `chunkHoldingContext` -> `planArena` -> `regionAt`
+    // probing a narrower chunk such as 4096 rows at 128k context while `qwen4_state.of(xfm).plans != null`).
+    qwen4_state.of(xfm).plans = p;
+
+    var need: plan.region.Need = .{};
+    try measureProbe(xfm, p, &need, .{
+        .kind = .wide,
+        .rows = 4096,
+        .n = reach - 4096,
+        .skip_lm_head = true,
+    });
+    try t.expect(need.scratch > 0);
+    var dec_need: plan.region.Need = .{};
+    try measureProbe(xfm, p, &dec_need, .{
+        .kind = .decode,
+        .rows = 1,
+        .n = reach - 1,
+    });
+    try t.expect(dec_need.scratch > 0);
+
+    // Also verify `qwen4_store.reserveFor` on a deep-context slot under `--kv-offload` (both live and dry):
+    // dense KV stays capped at dense_cap (never regrown to 124160), QSA hold stays monotone, and
+    // `hasReservationFor` accepts full-reach deep steps while rejecting under-reserved ends.
+    const sl = try DrySlot.init(xfm, t.allocator, kv, false);
+    defer sl.deinit();
+    try sl.seedAt(xfm, reach, reach - 4096, 4096);
+    const cap_before = KVCache.bufferCapacity(sl.cache.entries[0].keys.array);
+    try t.expect(cap_before <= 4096);
+    try qwen4_store.reserveFor(xfm, &sl.cache, sl.entries, 4096, null);
+    try t.expectEqual(cap_before, KVCache.bufferCapacity(sl.cache.entries[0].keys.array));
+    {
+        var dry_rec = plan.Recorder.begin(t.allocator);
+        defer dry_rec.deinit();
+        var dry_drv: plan.Driver = .{ .gpa = t.allocator };
+        defer dry_drv.deinit();
+        try core.beginRecording(.{ .dry = .{ .driver = &dry_drv } }, &dry_rec);
+        defer core.endRecording() catch {};
+        try qwen4_store.reserveFor(xfm, &sl.cache, sl.entries, 4096, null);
+        try t.expectEqual(cap_before, KVCache.bufferCapacity(sl.cache.entries[0].keys.array));
+    }
+    const qsa_h = @import("qwen4_qsa_state.zig").qsaHold(&sl.entries[0]).?;
+    try t.expectEqual(@as(u64, reach), qsa_h.end);
+    try t.expectEqual(@as(u64, reach), qsa_h.reserve);
+    try t.expect(qwen4_store.hasReservationFor(xfm, &sl.cache, sl.entries, reach));
+    try t.expect(!qwen4_store.hasReservationFor(xfm, &sl.cache, sl.entries, reach + 1));
 }

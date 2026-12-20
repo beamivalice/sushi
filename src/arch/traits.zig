@@ -244,6 +244,11 @@ pub fn PrefixTraits(comptime StateT: type, comptime CacheStateT: type) type {
         row_caps: ?*const fn (*Trunk, *const ForwardCtx, *@FieldType(trunk.Room, "rows")) err_name.Result(void) = null,
         bind_rows: ?*const fn (*Trunk, *const ForwardCtx, usize) err_name.Result(void) = null,
         checkpoint_max: ?*const fn (u32) u32 = null,
+        /// Checkpoints one RAM entry keeps when it differs from `checkpoint_max` (which then caps a prefill alone).
+        entry_checkpoint_max: ?*const fn (u32) u32 = null,
+        /// Strips the growing rows off every checkpoint of an ascending list below its newest row holder,
+        /// marking each `lean`: the list then holds those rows once.
+        lean_points: ?*const fn ([]trunk.SSMCheckpoint) void = null,
         disk_checkpoint_cap: ?u32 = null,
         set_disk_grown_spec: ?*const fn (std.mem.Allocator, *const ModelConfig, *kv_disk_cache.DiskTier) err_name.Result(void) = null,
         disk_layout_key: ?*const fn (std.mem.Allocator, *const ModelConfig, []const u8, *Trunk) err_name.Result(?[]u8) = null,

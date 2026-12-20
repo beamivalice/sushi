@@ -144,6 +144,12 @@ pub fn highestCoveringCheckpoint(cps: []const SSMCheckpoint, limit: usize) ?*con
         i -= 1;
         const cp = &cps[i];
         if (cp.layers.len == 0 or cp.isReleased()) continue;
+        if (cp.lean) {
+            const has_holder = for (cps[i + 1 ..]) |*later| {
+                if (later.pos > cp.pos and !later.lean and !later.isReleased() and later.layers.len > 0) break true;
+            } else false;
+            if (!has_holder) continue;
+        }
         if (!pooled_resolved) {
             var j = cps.len;
             while (j > 0) {

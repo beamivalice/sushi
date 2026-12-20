@@ -22,6 +22,7 @@ const arch_handle = @import("arch/handle.zig");
 const split = @import("unit_split.zig");
 const ms = @import("media_state.zig");
 const media_call = @import("media_call.zig");
+const vision_emb_cache = @import("vision_emb_cache.zig");
 
 pub const decode_workers = ms.decode_workers;
 pub const decode_window_max_bytes = ms.decode_window_max_bytes;
@@ -422,6 +423,7 @@ pub const VisionEncoder = struct {
     allocator: std.mem.Allocator,
     s: mlx.mlx_stream,
     tower: ?arch_media.Tower = null,
+    emb_cache: vision_emb_cache.VisionEmbCache = .{},
 
     pub fn init(allocator: std.mem.Allocator, config: model_mod.ModelConfig, weights: *model_weights.Weights) anyerror!VisionEncoder {
         if (comptime split.call_media_extern) return media_call.visionEncoderInit(allocator, config, weights);

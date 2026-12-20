@@ -608,6 +608,7 @@ pub const LoadedModel = struct {
             c.pinned_prefill_chunk = 0;
             c.static_prefill_chunk = 0;
             c.interleave_prefill_chunk = 0;
+            c.tail_alias_wide_arena = true;
             @atomicStore(u64, &c.off_ledger_resident_bytes, 0, .release);
             @import("billing/static_bill.zig").close(c);
         }

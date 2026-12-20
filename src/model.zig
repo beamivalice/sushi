@@ -599,6 +599,10 @@ pub const ModelConfig = struct {
     /// of exactly these rows and one shorter tail, and the arena is planned for it. 0 = not fixed: the chunk is chosen
     /// as before.
     static_prefill_chunk: u32 = 0,
+    /// Whether `bills.fixStaticPrefillChunk` relied on wide-arena tail-aliasing credit to fit `static_prefill_chunk`.
+    /// Defaults to `true` so direct non-ledger/test `planBuild` calls keep existing tail-alias behavior;
+    /// `fixStaticPrefillChunk` stamps `false` whenever the unaliased wide arena fits cleanly in budget (#1345).
+    tail_alias_wide_arena: bool = true,
     /// The widest chunk a prefill runs beside a decoding request, fixed with the load's chunk
     /// (`bills.fixInterleaveChunk`): how long the streams decoding wait for one chunk. 0 = a chunk keeps its width.
     interleave_prefill_chunk: u32 = 0,

@@ -121,7 +121,7 @@ Implemented in `src/mistral5/mistral5_mtp.zig`, `src/mistral5/mistral5_drafter.z
   - **Flash:** `7,920 B/tok` trunk (`12 × 660 B`) + `660 B/tok` FP8 MTP (`1,156 B/tok` BF16); fixed GDP state `65,945,600 B` (`62.89 MiB`).
   - Prefill chunk cap (`prefillChunkCap`): allows up to `free / 2` for chunk scratch while reserving `ctx_kv_bytes + 512 MiB` safety floor; `prefillScratchBytesFor` keeps the non-NAX tail peak for shorter tails, and `requestBill` bounds `fwd` by `seq -| warm.matched_tokens`.
 - **Prefix Cache (`mistral5_prefix.zig`, `arch.zig`):**
-  - Detached restore points on `checkpoint_stride = 4096`; RAM keeps `checkpointMax = 1` (+ replacement), SSD keeps `disk_checkpoint_cap` (`default_disk_checkpoint_cap`).
+  - Detached restore points on `checkpoint_stride = 4096`; a prefill holds `checkpointMax = 1` (+ replacement), a RAM entry up to `entry_checkpoint_cap = 8` (the newest with the rows, the older ones [lean](engine-prefix-cache.md#lean-points): fixed GDP state and handover alone), SSD keeps `disk_checkpoint_cap` (`default_disk_checkpoint_cap`).
   - Cache layout namespaces (`cacheLayoutNamespace`):
     - RAM/SSD KV: `"mistral5-gdp-dsa-v2"`, `"mistral5-gdp-dsa-mtp-v2"`, `"mistral5-gdp-dsa-mtp-fp8-v2"`.
     - With `--kv-offload on`: appends `"-kvoff1"` (e.g. `"mistral5-gdp-dsa-mtp-fp8-v2-kvoff1"`).

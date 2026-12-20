@@ -1142,6 +1142,30 @@ fn filterCpsUpTo(allocator: std.mem.Allocator, cps_opt: ?[]const trunk.SSMCheckp
     return .{ .slice = owned, .owned = owned };
 }
 
+fn hasUsableFullCheckpoint(cps_opt: ?[]const trunk.SSMCheckpoint, limit: u32) bool {
+    const cps = cps_opt orelse return false;
+    for (cps) |*cp| {
+        if (!cp.lean and !cp.isReleased() and cp.pos > 0 and cp.pos <= limit) return true;
+    }
+    return false;
+}
+
+/// `cps` without its lean points: their rows live on a newer RAM checkpoint, so they have no file to write.
+fn filterLean(allocator: std.mem.Allocator, cps_opt: ?[]const trunk.SSMCheckpoint) !FilteredCps {
+    const cps = cps_opt orelse return .{ .slice = null };
+    var lean: usize = 0;
+    for (cps) |cp| lean += @intFromBool(cp.lean);
+    if (lean == 0) return .{ .slice = cps };
+    if (lean == cps.len) return .{ .slice = null };
+    const owned = try allocator.alloc(trunk.SSMCheckpoint, cps.len - lean);
+    var n: usize = 0;
+    for (cps) |cp| if (!cp.lean) {
+        owned[n] = cp;
+        n += 1;
+    };
+    return .{ .slice = owned, .owned = owned };
+}
+
 pub fn ringFileBytes(src: RingSource) u64 {
     var n: u64 = FILE_OVERHEAD_BYTES;
     for (src.entries) |*e| {
@@ -1848,7 +1872,9 @@ pub fn Ops(comptime DiskTier: type, comptime prefix_arch: type, comptime chunkSh
             const config = p.config;
             const all_tokens = p.tokens;
             const has_tools = p.has_tools;
-            var ssm_checkpoints = p.ssm_checkpoints;
+            const full_cps = try filterLean(self.allocator, p.ssm_checkpoints);
+            defer full_cps.deinit(self.allocator);
+            var ssm_checkpoints = full_cps.slice;
             const ring = p.ring;
             var media: CommitMedia = .{ .key = p.vision_key, .start = p.media_start };
             var tokens = all_tokens;
@@ -1941,6 +1967,15 @@ pub fn Ops(comptime DiskTier: type, comptime prefix_arch: type, comptime chunkSh
             const extend_idx = target.extend_idx;
             const ssm_only_idx = target.ssm_only_idx;
             if (self.store_declined) return .skipped;
+            if (state_only and !hasUsableFullCheckpoint(ssm_checkpoints, kv_target)) {
+                const target_has_pos = if (ssm_only_idx) |i|
+                    self.entries.items[i].ssm_positions.len > 0
+                else if (extend_idx) |i|
+                    self.entries.items[i].ssm_positions.len > 0
+                else
+                    false;
+                if (!target_has_pos) return .skipped;
+            }
             if (ssm_only_idx) |i| return appendSsmOnlyImpl(self, i, ssm_checkpoints, qsa_pooled_stripped, mtp_snap, ring_srcs, s);
 
             const sw = io_util.Stopwatch.init(io_util.local(self.io));
@@ -2280,7 +2315,9 @@ pub fn Ops(comptime DiskTier: type, comptime prefix_arch: type, comptime chunkSh
             ring_srcs: []const mod.RingSource,
             s: mlx.mlx_stream,
         ) !PersistOutcome {
-            return appendSsmOnlyImpl(self, idx, ssm_checkpoints, false, mtp_snap, ring_srcs, s);
+            const full_cps = try filterLean(self.allocator, ssm_checkpoints);
+            defer full_cps.deinit(self.allocator);
+            return appendSsmOnlyImpl(self, idx, full_cps.slice, false, mtp_snap, ring_srcs, s);
         }
 
         fn appendSsmOnlyImpl(

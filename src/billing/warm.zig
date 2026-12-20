@@ -104,11 +104,12 @@ pub fn fixStaticPrefillChunk(config: *model_mod.ModelConfig, ledger: ?LedgerChoi
         log.err("[prefill] this model fixes its prefill chunk on the ledger a load joins at its warm, and this load does not warm\n", .{});
         return error.StaticBillLoadDoesNotWarm;
     };
-    const choice = try bills_ledger.chooseLedgerPrefillChunk(config, b, l);
-    switch (choice) {
+    const decision = try bills_ledger.chooseLedgerPrefillChunkDetailed(config, b, l);
+    switch (decision.choice) {
         .chunk => |c| {
             config.static_prefill_chunk = c;
             config.pinned_prefill_chunk = c;
+            config.tail_alias_wide_arena = decision.tail_alias;
             const beside = bills_ledger.fixInterleaveChunk(config, c);
             const hint = bills_ledger.streamedWiderChunkHint(config, b, c, l) catch null;
             var line_buf: [320]u8 = undefined;

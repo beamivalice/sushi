@@ -168,6 +168,24 @@ pub fn checkpointMax(config: *const model.ModelConfig, global: u32) u32 {
     return global;
 }
 
+/// Checkpoints one RAM entry keeps across commits: the arch's entry cap, else `checkpointMax`.
+pub fn entryCheckpointMax(config: *const model.ModelConfig, global: u32) u32 {
+    const tag = meta.ofModelType(config.model_type) orelse return global;
+    const vt = vtable.getOpt(tag) orelse return global;
+    if (vt.prefix.entry_checkpoint_max) |f| return f(global);
+    return checkpointMax(config, global);
+}
+
+pub const LeanPoints = *const fn ([]trunk.SSMCheckpoint) void;
+
+/// How the arch shares an entry's growing rows between its checkpoints, null when each holds its own.
+pub fn leanPoints(config: *const model.ModelConfig) ?LeanPoints {
+    const tag = meta.ofModelType(config.model_type) orelse return null;
+    const vt = vtable.getOpt(tag) orelse return null;
+    return vt.prefix.lean_points;
+}
+
+/// The most restore points one SSD entry keeps, when the arch states a cap.
 pub fn diskCheckpointCap(config: *const model.ModelConfig) ?u32 {
     const tag = meta.ofModelType(config.model_type) orelse return null;
     const vt = vtable.getOpt(tag) orelse return null;

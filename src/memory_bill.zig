@@ -1156,8 +1156,9 @@ fn sizeLedgerAdmission(
 
     const auto_window = bills_ledger.ledgerAutoWindow(config);
     const auto_conc_floor: u64 = @min(@as(u64, auto_window), bills_ledger.AUTO_CONC_FLOOR_TOKENS);
-    const streamed_auto_pref = opts.ctx_size == 0 and bills_ledger.isStreamedExperts(config) and !chunk_bounds.min_given and auto_conc_floor > 0;
+    const streamed = bills_ledger.isStreamedExperts(config);
     const pref_cap = bills_ledger.streamedPreferredChunkCapFor(config, chunk_bounds);
+    const fallback_auto: u32 = @min(max_fits_single, auto_window);
     var target_ctx: u32 = if (opts.ctx_size > 0) opts.ctx_size else @min(max_fits_conc, auto_window);
 
     var cands_buf: [settings_resolve.static_chunk_rungs.len]u32 = undefined;
@@ -1169,16 +1170,18 @@ fn sizeLedgerAdmission(
     var chosen_cached: bool = min_arena.cached;
     var chosen_terms: ledger.RequestTerms = narrow_terms;
 
-    if (!budget_too_small_refusal and early_refusal.* == null and target_ctx > 0) {
+    if (!budget_too_small_refusal and early_refusal.* == null and (if (opts.ctx_size > 0) target_ctx > 0 else fallback_auto > 0)) {
         for (cands) |rows| {
             const a = arenaBytesForChunk(env_ptr, config, kv_bits, vision_on, rows);
             const a_raw = a.narrow +| a.wide;
             const t = bills_ledger.ledgerTermsAt(config, kv_bits, rows).?;
-            const use_streamed_floor = streamed_auto_pref and rows > chunk_bounds.min and rows <= pref_cap;
-            const req_need: u64 = if (use_streamed_floor) conc *| t.at(auto_conc_floor) else conc *| t.at(target_ctx);
+            const req_need: u64 = if (opts.ctx_size > 0)
+                conc *| t.at(target_ctx)
+            else
+                bills_ledger.autoChunkReqNeed(streamed, chunk_bounds, pref_cap, rows, t, conc, auto_window, auto_conc_floor, fallback_auto);
             const eff_arena = if (a_raw +| req_need <= room_before_arena)
                 a_raw
-            else if (tail_alias and (mount_room == null or a_raw <= mount_room.?))
+            else if (tail_alias and rows <= pref_cap and (mount_room == null or a_raw <= mount_room.?))
                 (if (a.cached)
                     bills_ledger.tailAliasedMeasuredArenaBytes(config, a_raw, base_arena_total)
                 else
@@ -1192,7 +1195,7 @@ fn sizeLedgerAdmission(
                 chosen_wide = eff_arena -| a.narrow;
                 chosen_cached = a.cached;
                 chosen_terms = t;
-                if (use_streamed_floor) {
+                if (opts.ctx_size == 0) {
                     const room_at_chosen = room_before_arena -| eff_arena;
                     const max_fits_chosen = ledger.contextFor(room_at_chosen / conc, t, report.window_tokens);
                     report.max_fitting_context_tokens = max_fits_chosen;
@@ -1200,6 +1203,25 @@ fn sizeLedgerAdmission(
                 }
                 break;
             }
+        }
+        // Mirror `chooseLedgerPrefillChunkDetailed`'s `conc > 1` fallback to `b.min` when no rung holds
+        // `autoChunkReqNeed` (`max(t(auto_window), conc * t(auto_conc_floor))`) but 1 request fits at `b.min`.
+        if (chosen_chunk == 0 and opts.ctx_size == 0 and conc > 1 and cands.len > 0 and
+            fixed_before_arena <= effective_budget and min_arena_total +| narrow_terms.at(fallback_auto) <= room_before_arena)
+        {
+            const eff_min = if (min_arena_raw +| narrow_terms.at(fallback_auto) <= room_before_arena)
+                min_arena_raw
+            else
+                min_arena_total;
+            chosen_chunk = chunk_bounds.min;
+            chosen_narrow = min_arena.narrow;
+            chosen_wide = eff_min -| min_arena.narrow;
+            chosen_cached = min_arena.cached;
+            chosen_terms = narrow_terms;
+            const room_at_chosen = room_before_arena -| eff_min;
+            const max_fits_chosen = ledger.contextFor(room_at_chosen / conc, narrow_terms, report.window_tokens);
+            report.max_fitting_context_tokens = max_fits_chosen;
+            target_ctx = @min(max_fits_chosen, auto_window);
         }
     }
 
@@ -1225,7 +1247,7 @@ fn sizeLedgerAdmission(
         report.fits = false;
         report.refusal_reason = msg;
         early_refusal.* = null;
-    } else if (chosen_chunk == 0 or report.total_need_bytes > effective_budget) {
+    } else if (chosen_chunk == 0 or target_ctx == 0 or report.total_need_bytes > effective_budget) {
         report.fits = false;
         if (report.model_bill_bytes > effective_budget) {
             report.refusal_reason = try std.fmt.allocPrint(

@@ -302,7 +302,10 @@ fn apply(cache: *Cache, is_packed: bool, q: Arr, k: Arr, v: Arr, wo_gate: Arr, d
     const out_dim = dims.out_dim;
     const fused = fuse and is_packed and rows == 1;
     const prefill = @import("mistral5_gdp_prefill.zig");
-    var step: api.KernelConfig = if (rows >= 16) prefill.launch(n_heads) else .{ .grid = .{ out_dim * 32, 1, 1 }, .group = .{ 128, 1, 1 } };
+    // Non-NAX: non-speculative short prefills and 2..15-row prefill tail chunks also use the
+    // shared prefill step kernel (MTP verify dispatches via mistral5_gdp_trace.zig).
+    const shared_step = rows >= 16 or (rows > 1 and !@import("sushi_device").current().has(.matrix_g17));
+    var step: api.KernelConfig = if (shared_step) prefill.launch(n_heads) else .{ .grid = .{ out_dim * 32, 1, 1 }, .group = .{ 128, 1, 1 } };
     try step.addOutput(&.{ n_heads, dv, dk }, .float32);
     try step.addOutput(&.{ rows, out_dim }, if (fused) .bfloat16 else .float32);
     try addStepTemplates(&step, n_heads, cache.cold, opts.lower_bound, null);
@@ -343,7 +346,7 @@ fn apply(cache: *Cache, is_packed: bool, q: Arr, k: Arr, v: Arr, wo_gate: Arr, d
         try api.launchInPlace(try kernel(specs[0]), &.{ q, k, v, p.conv }, &conv, &.{ cache.hist, z });
 
         try step.addTemplate("PACKED", .{ .boolean = is_packed });
-        const step_k = if (rows >= 16) try kernel(prefill.specs[0]) else try kernel(specs[1]);
+        const step_k = if (shared_step) try kernel(prefill.specs[0]) else try kernel(specs[1]);
         try api.launchInPlace(step_k, &.{ z, decay, beta, p.a_log, p.dt_bias }, &step, &.{ cache.state, y });
     }
     cache.cold = false;
@@ -639,5 +642,71 @@ test "GDP step1 binds the same history across warm ticks" {
         try std.testing.expect(dst[0].ctx == cache.state.ctx);
         try std.testing.expect(dst[1].ctx == out.ctx);
         try std.testing.expect(dst[2].ctx == cache.hist.ctx);
+    }
+}
+
+test "mistral5_gdp non-NAX shared_step rows 2..15 matches specs[1] bit-for-bit (cold and warm)" {
+    try api.requireGpu();
+    const device = @import("sushi_device");
+    const was = api.engine.enabled;
+    api.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was);
+    const scope = api.enter(api.stream());
+    defer scope.end();
+
+    const g = comptime Geometry.init(2);
+    const width = g.projected + g.gate_dim;
+    var conv_data: [g.channels * 4]u16 = undefined;
+    for (&conv_data, 0..) |*v, j| v.* = @intCast(0x3d00 + j * 37 % 480 + (j % 7 % 2) * 32768);
+    const conv = try api.newData(&conv_data, &.{ g.channels, 4 }, .bfloat16);
+    defer api.free(conv);
+    const norm = try api.newData(&conv_data, &.{g.output_dim}, .bfloat16);
+    defer api.free(norm);
+    const a_log_vals = [_]f32{ -0.25, 0.125 };
+    const dt_bias_vals = [_]f32{ 0.5, -0.75 };
+    const a_log = try api.newData(&a_log_vals, &.{g.heads}, .float32);
+    defer api.free(a_log);
+    const dt_bias = try api.newData(&dt_bias_vals, &.{g.heads}, .float32);
+    defer api.free(dt_bias);
+    const p = Params{ .conv = conv, .a_log = a_log, .dt_bias = dt_bias, .o_norm = norm };
+    const opts = Options{ .lower_bound = -20.0 };
+
+    var in_data: [2 * 15 * width]u16 = undefined;
+    for (&in_data, 0..) |*v, j| v.* = @intCast(0x3c80 + (j * 53 + 19) % 512 + (j % 5 % 2) * 32768);
+
+    for ([_]c_int{ 2, 3, 5, 15 }) |rows| {
+        var ref_cache = Cache{ .cold = true };
+        var got_cache = Cache{ .cold = true };
+        defer ref_cache.deinit();
+        defer got_cache.deinit();
+        ref_cache.state = try fresh(&.{ g.heads, dv, dk });
+        ref_cache.hist = try fresh(&.{ 3, g.channels });
+        got_cache.state = try fresh(&.{ g.heads, dv, dk });
+        got_cache.hist = try fresh(&.{ 3, g.channels });
+
+        // Pass 0: cold cache; Pass 1: warm cache with distinct input rows.
+        for (0..2) |pass| {
+            const off = pass * 15 * width;
+            const x = try api.newData(in_data[off..].ptr, &.{ rows, width }, .bfloat16);
+            defer api.free(x);
+
+            const ref_out = blk: {
+                const nax_scope = device.forceMatrix(true);
+                defer nax_scope.end();
+                break :blk try applyPacked(&ref_cache, x, p, opts);
+            };
+            defer api.free(ref_out);
+
+            const got_out = blk: {
+                const simd_scope = device.withProfile(device.simdOnly());
+                defer simd_scope.end();
+                break :blk try applyPacked(&got_cache, x, p, opts);
+            };
+            defer api.free(got_out);
+
+            try std.testing.expectEqualSlices(u16, try api.data(u16, ref_out), try api.data(u16, got_out));
+            try std.testing.expectEqualSlices(f32, try api.data(f32, ref_cache.hist), try api.data(f32, got_cache.hist));
+            try std.testing.expectEqualSlices(f32, try api.data(f32, ref_cache.state), try api.data(f32, got_cache.state));
+        }
     }
 }

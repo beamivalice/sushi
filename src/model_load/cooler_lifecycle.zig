@@ -92,6 +92,7 @@ pub fn openLedger(config: *ModelConfig, xfm: *Trunk, before: static_bill.Before,
     xfm.config.static_prefill_chunk = chunk;
     xfm.config.pinned_prefill_chunk = chunk;
     xfm.config.interleave_prefill_chunk = config.interleave_prefill_chunk;
+    xfm.config.tail_alias_wide_arena = config.tail_alias_wide_arena;
     config.static_ledger.?.terms = bills_ledger.ledgerTermsAt(config, bills_policy.defaultKvBits(config), chunk).?;
     try arch_cooler.planLoad(xfm);
 }
