@@ -100,7 +100,7 @@ Index: [AGENTS.md](../AGENTS.md#docs-index). Related: [server-tool-calling](serv
   | `functions`, `function_call`, `grammar`, `guided_*` | none | Refused with 400 on every surface |
   | `store`, `service_tier`, `safety_identifier`, `metadata`, `prompt_cache_key` | carried / Responses | Type-checked; `service_tier` echoed on Responses |
 
-- <a id="sampled-draw"></a>**Cooler single-kernel draw (`src/sampler_draw.zig`)**: serial, DSpark, and MTP verify rows sample in one kernel (`logit / temperature` → descending rank with lowest-ID tie-break → top-k → nucleus → min-p → argmax `value + Gumbel(key, id)` using per-request root + position; masked specials/padding and `--ban-script cjk` IDs sit at `-inf`). Joined multi-request draws pass per-row keys (`sampler.sampleRowsLazy`).
+- <a id="sampled-draw"></a>**Cooler GPU draw (`src/sampler_draw.zig`)**: serial, DSpark, and MTP verify rows sample on GPU (`logit / temperature` → descending rank with lowest-ID tie-break → top-k → nucleus → min-p → argmax `value + Gumbel(key, id)` using per-request root + position; masked specials/padding and `--ban-script cjk` IDs sit at `-inf`) — in one kernel for batched or small-vocab draws, and an equivalent fixed 5-kernel 64-TG parallel `SD1` pipeline when `rows == 1 && vocab >= 4096`. Joined multi-request draws pass per-row keys (`sampler.sampleRowsLazy`).
 - **Penalties & timing**: active penalties run on the synchronous serial path (`samplesSync`: disables DFlash/drafter/batched ticks; MTP verify rows carry penalties). `timings.prompt_ms` measures prefill compute only (excluding interleaved decode ticks and prefix-cache restore `Slot.restore_ns`); `PrefillJob.finish` syncs tail logits before decode when needed.
 
 ## Reasoning effort and budgets

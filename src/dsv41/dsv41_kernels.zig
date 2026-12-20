@@ -4784,6 +4784,19 @@ pub fn markovStep(sc: *Scope, logits: A, head: A, embed: A, prev: A, hout: A, cw
 
 /// `markovStep`, skipping the `[1, vocab]` score buffer write when `write_row` is false.
 pub fn markovStepWith(sc: *Scope, logits: A, head: A, embed: A, prev: A, hout: A, cw: A, k: usize, write_row: bool) !MarkovStep {
+    const r = try markovRowWith(sc, logits, head, embed, prev, hout, cw, k, write_row);
+    var pick: [1]A = undefined;
+    try launch(sc, &markov_pick_def, &.{ r.part_val, r.part_idx }, &.{.{ .shape = &.{1}, .dt = .int32 }}, .{ 256, 1, 1 }, .{ 256, 1, 1 }, &.{}, &.{}, &pick);
+    return .{ .row = r.row, .pick = pick[0], .conf = r.conf };
+}
+
+/// Token `k` of a draft block's Markov chain without launching `markov_pick` (for callers that sample from `row`).
+pub fn markovRow(sc: *Scope, logits: A, head: A, embed: A, prev: A, hout: A, cw: A, k: usize) !struct { row: A, conf: A } {
+    const r = try markovRowWith(sc, logits, head, embed, prev, hout, cw, k, true);
+    return .{ .row = r.row, .conf = r.conf };
+}
+
+fn markovRowWith(sc: *Scope, logits: A, head: A, embed: A, prev: A, hout: A, cw: A, k: usize, write_row: bool) !struct { row: A, part_val: A, part_idx: A, conf: A } {
     const tg: usize = 256;
     const v = dim(logits, 1);
     const groups = (v + tg - 1) / tg;
@@ -4791,9 +4804,7 @@ pub fn markovStepWith(sc: *Scope, logits: A, head: A, embed: A, prev: A, hout: A
     try launch(sc, &markov_row_def, &.{ logits, head, embed, prev, hout, cw, try sc.ints(&.{ci(k)}, &.{1}) }, &.{
         .{ .shape = &.{ 1, if (write_row) ci(v) else 1 }, .dt = .float32 }, .{ .shape = &.{ci(groups)}, .dt = .float32 }, .{ .shape = &.{ci(groups)}, .dt = .int32 }, .{ .shape = &.{1}, .dt = .float32 },
     }, .{ groups * tg, 1, 1 }, .{ tg, 1, 1 }, &.{ .{ .name = "R", .v = ci(dim(head, 1)) }, .{ .name = "TG", .v = ci(tg) }, .{ .name = "WRITE_ROW", .v = @intFromBool(write_row) } }, &.{ .{ .name = "T", .dt = mlx.mlx_array_dtype(head) }, .{ .name = "HT", .dt = mlx.mlx_array_dtype(hout) } }, &o);
-    var pick: [1]A = undefined;
-    try launch(sc, &markov_pick_def, &.{ o[1], o[2] }, &.{.{ .shape = &.{1}, .dt = .int32 }}, .{ 256, 1, 1 }, .{ 256, 1, 1 }, &.{}, &.{}, &pick);
-    return .{ .row = o[0], .pick = pick[0], .conf = o[3] };
+    return .{ .row = o[0], .part_val = o[1], .part_idx = o[2], .conf = o[3] };
 }
 
 /// Batched Markov step for `M` (2..8) active requests in `draftBatch`: streams `head` `[V, R]` once across all `M`

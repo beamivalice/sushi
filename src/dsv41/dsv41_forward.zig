@@ -1536,7 +1536,7 @@ fn draftPass(
     for (0..B) |k| {
         if (draft_sample) |dsamp| {
             const row = if (fused) blk: {
-                const step = try kernels.markovStepWith(&sc, logits, mhead, ds.markov_embed, cur, hout, ds.conf, k, true);
+                const step = try kernels.markovRow(&sc, logits, mhead, ds.markov_embed, cur, hout, ds.conf, k);
                 if (with_conf) confs[k] = step.conf;
                 break :blk step.row;
             } else blk: {
