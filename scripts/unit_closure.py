@@ -185,6 +185,15 @@ def _allow_exl3(path):
     return False
 
 
+ENGRAM_IMPL_FILES = (
+    "src/engram.zig",
+    "src/engram_store.zig",
+    "src/engram_exports.zig",
+    "src/engram_backend.zig",
+    "src/engram_unit.zig",
+)
+
+
 def _make_arch_allow(arch):
     other_arches = tuple(f"src/{a}/" for a in ALL_ARCH_FOLDERS if a != arch)
     other_kernels = tuple(f"src/kernels/{a}/" for a in ALL_ARCH_FOLDERS if a != arch)
@@ -193,6 +202,8 @@ def _make_arch_allow(arch):
         if path in COMMON_LEAVES:
             return True
         if path == "src/arch/registry.zig":
+            return False
+        if path in ENGRAM_IMPL_FILES:
             return False
         if path.startswith(other_arches) or path.startswith(other_kernels):
             return False
@@ -311,9 +322,25 @@ def _make_bento_arch_allow(arch):
     return _allow
 
 
+def _allow_engram(path):
+    if path in COMMON_LEAVES:
+        return True
+    if path == "src/arch/registry.zig":
+        return False
+    if path.startswith(ARCH_PREFIXES) or path.startswith(ARCH_KERNEL_PREFIXES):
+        return False
+    if _matches_any(path, HOST_ONLY_PREFIXES):
+        return False
+    if path == "src/scheduler.zig" or path.startswith("src/scheduler/"):
+        return False
+    return True
+
+
 def _allow_engine(path):
     if path in COMMON_LEAVES:
         return True
+    if path in ENGRAM_IMPL_FILES:
+        return False
     if path.startswith(ARCH_PREFIXES) or path.startswith(ARCH_KERNEL_PREFIXES):
         return False
     if _matches_any(path, HOST_ONLY_PREFIXES):
@@ -322,6 +349,8 @@ def _allow_engine(path):
 
 
 def _allow_host(path):
+    if path in ENGRAM_IMPL_FILES:
+        return False
     if path.startswith(ARCH_PREFIXES) or path.startswith(ARCH_KERNEL_PREFIXES):
         return False
     if path.startswith(("src/tensor/", "src/exl3/", "src/bento/")):
@@ -408,6 +437,11 @@ UNITS = {
         "allow": _make_bento_arch_allow("mistral5"),
         "target_note": "isolated bento Mistral-5 converter unit",
     },
+    "engram": {
+        "root": "src/engram_unit.zig",
+        "allow": _allow_engram,
+        "target_note": "isolated engram + engram_store unit (Wave 3A)",
+    },
     "engine": {
         "root": "src/engine_unit.zig",
         "allow": _allow_engine,
@@ -436,6 +470,7 @@ UNIT_ORDER = (
     "bento_dsv41",
     "bento_step5",
     "bento_mistral5",
+    "engram",
     "engine",
     "host",
 )

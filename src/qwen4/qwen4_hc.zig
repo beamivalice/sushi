@@ -5256,7 +5256,7 @@ test "addVerifyPleBatch: 4-slot mixed-seq narrow and wide parity vs serial addVe
     const a = testing.allocator;
     const s = mlx.gpuStream();
     const qwen4_exp = @import("qwen4_exp.zig");
-    const engram_store = @import("../engram_store.zig");
+    const engram_store = @import("../engram_store_types.zig");
 
     const hc: c_int = 2;
     const hidden: c_int = 8;
@@ -5898,7 +5898,7 @@ test "addVerifyPleBatch on engine stream: submits open Layer-0 only for unmapped
     try mlx.requireGpu();
     const a = testing.allocator;
     const qwen4_exp = @import("qwen4_exp.zig");
-    const engram_store = @import("../engram_store.zig");
+    const engram_store = @import("../engram_store_types.zig");
 
     const es = mlx.engine.stream();
     const scope = mlx.engine.enter(es);
@@ -6100,7 +6100,7 @@ test "addVerifyPleBatch on engine stream: submits open Layer-0 only for unmapped
 test "warmDraftPle and arch_handle.warmDraftTokens: guards, skip_ple, ple_prev_valid, and MAX_WARM_ROWS clamping" {
     const a = testing.allocator;
     const qwen4_exp = @import("qwen4_exp.zig");
-    const engram_store = @import("../engram_store.zig");
+    const engram_store = @import("../engram_store_types.zig");
     const arch_handle = @import("../arch/handle.zig");
 
     const head_dim: u32 = 4;

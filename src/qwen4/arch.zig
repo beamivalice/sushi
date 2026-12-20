@@ -956,7 +956,7 @@ test "an unbound persistent group releases nothing, so a forward on another arch
 }
 
 test "qwen4 residentExtra bills NgramRowCache host RAM and honors memory-budget-gb tiers" {
-    const engram_store = @import("../engram_store.zig");
+    const engram_store = @import("../engram_store_types.zig");
     const status_mod = @import("../status.zig");
     const t = std.testing;
     const io = t.io;

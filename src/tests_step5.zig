@@ -7,6 +7,7 @@ pub const timeline = @import("timeline_trace.zig");
 pub const log = @import("log.zig");
 pub const io_util = @import("io_util.zig");
 pub const engine_backend = @import("engine_backend.zig");
+pub const engram_backend = @import("engram_backend.zig");
 pub const arch_registry_test = @import("arch/registry.zig");
 pub const has_step5 = true;
 pub const step5_config = @import("step5/step5_config.zig");

@@ -9,7 +9,7 @@ const effort = @import("../effort.zig");
 const loop_spec = @import("../loop_spec.zig");
 const model = @import("../model.zig");
 const round_cost = @import("../round_cost.zig");
-const engram_store = @import("../engram_store.zig");
+const engram_store = @import("../engram_store_types.zig");
 const err_name = @import("../err_name.zig");
 
 pub const Tag = meta.Tag;

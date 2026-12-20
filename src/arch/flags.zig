@@ -681,7 +681,7 @@ test "model_settings cli engram zero aliases survive parsing, mask environment a
         defer file.deinit();
         const saved = file.lookup("/pack");
         try std.testing.expectEqual(@as(?u64, 0), saved.engram_cache_rows.?.value());
-        const opts = @import("../engram_store.zig").Options.resolve(.{ .rows = @import("../flag_value.zig").EngramRows.parse(v) }, .{ .cache_rows = 1 << 20, .resident_scales = saved.engram_resident_scales }, .{ .cache_rows = 2 << 20 });
+        const opts = @import("../engram_store_types.zig").Options.resolve(.{ .rows = @import("../flag_value.zig").EngramRows.parse(v) }, .{ .cache_rows = 1 << 20, .resident_scales = saved.engram_resident_scales }, .{ .cache_rows = 2 << 20 });
         try std.testing.expectEqual(@as(?u64, 0), opts.pins.cache_rows);
         try std.testing.expect(opts.pins.resident_scales.?);
     }

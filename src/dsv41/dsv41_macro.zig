@@ -436,7 +436,7 @@ pub fn runWithAhead(m: *Model, ids: []const u32, vision: ?dsv41_model.VisionRows
         if (m.engrams.len > 0) {
             if (carried) |pf| {
                 carried_handled = true;
-                if (pf.shard_exchange == null and pf.matchesSpan(p0, all_engram_rows, sub_max)) {
+                if (!pf.isSharded() and pf.matchesSpan(p0, all_engram_rows, sub_max)) {
                     engram_pf = pf;
                     m.engram_ahead_used += 1;
                 } else {

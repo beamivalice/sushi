@@ -4316,7 +4316,7 @@ test "qwen4 engram settings require PLE on both model types" {
         try std.testing.expect(fit.has_engram and !fit.has_engram_scales);
         cfg.overrides.engram_cache_rows = .@"256K";
         const exp = @import("qwen4_exp.zig");
-        try std.testing.expectEqual(@import("../engram_store.zig").RowCache.bytesFor(256 << 10, 320, 0), exp.ngramRowCacheBytes(&cfg));
+        try std.testing.expectEqual(@import("../engram_store_types.zig").RowCache.bytesFor(256 << 10, 320, 0), exp.ngramRowCacheBytes(&cfg));
         cfg.engram_flags.rows = .off;
         try std.testing.expectEqual(@as(u64, 0), exp.ngramRowCacheBytes(&cfg));
         cfg.ple_layer_idx = -1;

@@ -796,7 +796,7 @@ pub const Fit = struct {
     stq_experts: bool = true,
     /// The arch has an expert prefetcher (`arch/admission.zig` `ExpertStreamTraits.prefetch`). It keeps no KV cache either.
     prefetch: bool = false,
-    engram_geometry: @import("engram_store.zig").CacheGeometry = .{},
+    engram_geometry: @import("engram_store_types.zig").CacheGeometry = .{},
     has_engram: bool = false,
     has_engram_scales: bool = false,
     /// The arch's router favours the experts its cache holds (`ExpertStreamTraits.cache_bias`).

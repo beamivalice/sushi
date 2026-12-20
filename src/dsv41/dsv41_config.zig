@@ -4,7 +4,7 @@ const std = @import("std");
 const log = @import("../log.zig");
 const sushi_exl3 = @import("sushi_exl3");
 const pool_class = @import("../tensor/pool_class.zig");
-const engram = @import("../engram.zig");
+const engram = @import("../engram_store_types.zig");
 const bills_policy = @import("../billing/policy.zig");
 const expectError = @import("../test_expect.zig").expectError;
 

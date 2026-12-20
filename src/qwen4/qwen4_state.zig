@@ -443,7 +443,7 @@ fn load(self: *State, args: arch_state.InitArgs) !?Trunk.ExpertStreamParts {
                 qwen4_mod.ngramCacheRamBytes(&config),
             );
         }
-        const store = @import("../engram_store.zig");
+        const store = @import("../engram_store_types.zig");
         const rc = st.table.row_cache;
         const bytes = if (rc) |r| store.RowCache.bytesFor(r.keys.len, r.wl, r.sl) else 0;
         var label: [96]u8 = undefined;

@@ -1,0 +1,857 @@
+//! Lightweight MLX-free types, layouts, and cross-unit dispatch facade for `engram_store.zig`.
+//!
+//! Kept strictly free of `@import("engram_store.zig")`, `@import("engram.zig")`, `mlx.zig`, and
+//! heavy I/O / worker-pool / RowCache implementations so every caller unit (`host.o`, `engine.o`,
+//! `qwen4.o`, `dsv41.o`, `step5.o`, `mistral5.o`, `bento*`) compiles without cache-watching or
+//! codegenning `src/engram_store.zig`.
+//!
+//! Under `-Dunits=true` (`unit_split.call_engram_extern`), runtime methods route via C-ABI
+//! `sushi_engram_store_*` symbols into `engram.o`. Under `-Dunits=false`, tests, and inside
+//! `engram.o`, they call `@import("module_root").engram_backend.store` directly with zero overhead.
+const std = @import("std");
+const builtin = @import("builtin");
+const flag_value = @import("flag_value.zig");
+const split = @import("unit_split.zig");
+const store_call = @import("engram_store_call.zig");
+
+pub const EngramStore = @This();
+
+/// The most Engram modules a model carries, the longest n-gram and the most hash heads an n-gram size takes.
+pub const max_modules = 4;
+pub const max_ngram = 8;
+pub const max_heads = 16;
+pub const MAX_COLS = (max_ngram - 1) * max_heads;
+
+/// Auto keeps 1M rows per table with inline scales. Larger caches are opt-in.
+pub const cache_rows: u64 = 1 << 20;
+pub const expanded_cache_rows: u64 = 4 << 20;
+pub const large_cache_rows: u64 = 8 << 20;
+pub const max_cache_rows: u64 = 16 << 20;
+/// Reserve the model footprint when checking headroom for whole-table mapping.
+pub const assumed_model_bill_bytes: u64 = 200 << 30;
+/// Minimum headroom above the table itself before leaving the OS page cache enabled.
+pub const WARM_HEADROOM_BYTES: u64 = 32 << 30;
+
+pub const WIDE_READ_ROWS = 4096;
+pub const PAR_OPS_PER_THREAD = 6;
+pub const PAR_THREADS_MAX = 64;
+pub const DEFAULT_PAR_THREADS = 64;
+pub const HOST_PARTS_MAX = 8;
+pub const HOST_PART_ROWS = 16384;
+pub const MAP_PAR_MIN: usize = 512;
+pub const MAP_PAR_THREADS: usize = 16;
+pub const PF_WORKERS_MAX: usize = 4;
+pub const default_heartbeat_ns: u64 = 5 * std.time.ns_per_s;
+pub const default_timeout_ns: u64 = 30 * std.time.ns_per_s;
+
+pub const MappedSlice = []align(std.heap.page_size_min) const u8;
+pub const mmap_supported = builtin.os.tag == .macos or builtin.os.tag == .linux;
+
+inline fn localStore() type {
+    return @import("module_root").engram_backend.store;
+}
+
+/// Comptime-verified value reinterpretation between layout-identical facade and impl structs.
+pub inline fn bitReinterpret(comptime Dst: type, src: anytype) Dst {
+    comptime assertIdenticalLayout(@TypeOf(src), Dst);
+    var out: Dst = undefined;
+    @memcpy(std.mem.asBytes(&out), std.mem.asBytes(&src));
+    return out;
+}
+
+/// Verifies at comptime that two struct types have identical size, alignment, field names,
+/// field offsets, and layout-compatible field types (exact match or same-width/alignment pointer).
+pub fn assertIdenticalLayout(comptime A: type, comptime B: type) void {
+    if (@sizeOf(A) != @sizeOf(B) or @alignOf(A) != @alignOf(B)) {
+        @compileError("engram ABI layout mismatch: " ++ @typeName(A) ++ " vs " ++ @typeName(B));
+    }
+    const ai = @typeInfo(A).@"struct";
+    const bi = @typeInfo(B).@"struct";
+    if (ai.field_names.len != bi.field_names.len) {
+        @compileError("engram ABI field count mismatch: " ++ @typeName(A) ++ " vs " ++ @typeName(B));
+    }
+    inline for (ai.field_names, ai.field_types, bi.field_names, bi.field_types) |a_name, a_type, b_name, b_type| {
+        if (!std.mem.eql(u8, a_name, b_name)) {
+            @compileError("engram ABI field name mismatch: " ++ a_name ++ " vs " ++ b_name);
+        }
+        if (@offsetOf(A, a_name) != @offsetOf(B, b_name)) {
+            @compileError("engram ABI field offset mismatch for " ++ a_name);
+        }
+        if (a_type != b_type) {
+            if (!isCompatiblePtrType(a_type, b_type)) {
+                @compileError("engram ABI field type mismatch for " ++ a_name ++ ": " ++ @typeName(a_type) ++ " vs " ++ @typeName(b_type));
+            }
+        }
+    }
+}
+
+fn isCompatiblePtrType(comptime A: type, comptime B: type) bool {
+    if (@sizeOf(A) != @sizeOf(B) or @alignOf(A) != @alignOf(B)) return false;
+    return switch (@typeInfo(A)) {
+        .pointer => |pa| switch (@typeInfo(B)) {
+            .pointer => |pb| pa.size == pb.size and pa.size == .one,
+            else => false,
+        },
+        .optional => |oa| switch (@typeInfo(B)) {
+            .optional => |ob| isCompatiblePtrType(oa.child, ob.child),
+            else => false,
+        },
+        else => false,
+    };
+}
+
+/// A model's Engram modules: the layer each sits at, the id its hash multipliers are drawn with, its table's rows, and
+/// the hash's shape.
+pub const Geometry = struct {
+    n: u32 = 0,
+    layers: [max_modules]u32 = @splat(0),
+    /// The multipliers of module i are numpy `default_rng(seed + 10007 * hash_ids[i])` draws.
+    hash_ids: [max_modules]u32 = @splat(0),
+    seed: u32 = 0,
+    rows: [max_modules]u64 = @splat(0),
+    max_ngram: u32 = 0,
+    vocab_size: u64 = 0,
+    heads: u32 = 0,
+    head_dim: u32 = 0,
+    pad_id: u32 = 0,
+    compressed_vocab: u32 = 0,
+
+    pub fn cols(self: Geometry) u32 {
+        return (self.max_ngram -| 1) * self.heads;
+    }
+
+    pub fn layerAt(self: Geometry, layer: usize) ?usize {
+        for (self.layers[0..self.n], 0..) |l, i| if (l == layer) return i;
+        return null;
+    }
+};
+
+pub const ScaleBufBits = enum { raw, two, four };
+
+/// Immutable after load. Detached prefetch workers retain the same packed sidecar.
+pub const ScaleBuf = struct {
+    gpa: std.mem.Allocator,
+    refs: std.atomic.Value(u32) = .init(1),
+    data: []const u8,
+    rows: usize,
+    stride: usize = 0,
+    lut: [16]u8 = @splat(0),
+    bits: ScaleBufBits = .raw,
+    flags: []const u8 = &.{},
+    exceptions: []const u8 = &.{},
+
+    const rare_divisor = 4096;
+    fn flagBytes(rows: u64) u64 {
+        return (rows +| 511) / 512;
+    }
+
+    pub fn maxBilledBytes(rows: u64, dim: u64) u64 {
+        if (rows == 0 or dim == 0) return 0;
+        return @sizeOf(ScaleBuf) +| storageBytes(rows, dim);
+    }
+
+    fn storageBytes(rows: u64, dim: u64) u64 {
+        const raw = rows *| dim;
+        if (raw <= 4096) return raw;
+        return @min(raw, rows *| ((dim +| 3) / 4) +| flagBytes(rows) +| (rows / rare_divisor) *| (dim +| 4));
+    }
+
+    pub fn load(gpa: std.mem.Allocator, fd: std.c.fd_t, off: u64, rows: usize, dim: usize) anyerror!?*ScaleBuf {
+        if (comptime split.call_engram_extern) return store_call.scaleBufLoad(gpa, fd, off, rows, dim);
+        const res = try localStore().ScaleBuf.load(gpa, fd, off, rows, dim);
+        return if (res) |p| @ptrCast(@alignCast(p)) else null;
+    }
+
+    pub fn readRow(self: *const ScaleBuf, row: usize, dst: []u8) void {
+        if (comptime split.call_engram_extern) return store_call.scaleBufReadRow(self, row, dst);
+        const impl: *const localStore().ScaleBuf = @ptrCast(@alignCast(self));
+        impl.readRow(row, dst);
+    }
+
+    pub fn retain(self: *ScaleBuf) void {
+        if (comptime split.call_engram_extern) return store_call.scaleBufRetain(self);
+        const impl: *localStore().ScaleBuf = @ptrCast(@alignCast(self));
+        impl.retain();
+    }
+
+    pub fn release(self: *ScaleBuf) void {
+        if (comptime split.call_engram_extern) return store_call.scaleBufRelease(self);
+        const impl: *localStore().ScaleBuf = @ptrCast(@alignCast(self));
+        impl.release();
+    }
+};
+
+/// Per-field pins shared by admission and loading. Null selects Auto.
+pub const EnvOverrides = struct {
+    resident_scales: ?bool = null,
+    cache_rows: ?u64 = null,
+};
+
+pub fn cacheLabel(buf: []u8, rows: u64, bytes: u64) []const u8 {
+    if (bytes == 0) return "off (0 MB)";
+    const unit: u64 = if (rows % (1 << 20) == 0) 1 << 20 else if (rows % 1024 == 0) 1024 else 1;
+    return std.fmt.bufPrint(buf, "{d}{s} rows/table ({d:.0} MB)", .{ rows / unit, if (unit == 1) "" else if (unit == 1024) "K" else "M", @as(f64, @floatFromInt(bytes)) / 1e6 }) catch unreachable;
+}
+
+/// Copyable sizing facts for a loaded model or a discovery stub.
+pub const CacheGeometry = struct {
+    rows: [max_modules]u64 = @splat(0),
+    width: u32 = 0,
+    sdim: u32 = 0,
+    scale_bytes: u64 = 0,
+    can_keep_scales: bool = false,
+    auto_rows: u64 = 0,
+    min_rows: u64 = cache_rows,
+    max_rows: u64 = max_cache_rows,
+
+    pub fn autoScales(self: CacheGeometry, cap: u64) bool {
+        return self.can_keep_scales and std.mem.max(u64, &self.rows) > cap;
+    }
+
+    pub fn bytes(self: CacheGeometry, cap: u64, resident: bool) u64 {
+        var total: u64 = 0;
+        for (self.rows) |n| total +|= RowCache.bytesFor(@min(n, cap), self.width, if (resident) 0 else self.sdim);
+        return total;
+    }
+};
+
+pub const Source = enum { default, env, settings, cli };
+
+pub const Options = struct {
+    pins: EnvOverrides = .{},
+    rows_source: Source = .default,
+    scales_source: Source = .default,
+
+    pub fn resolve(cli: flag_value.TableCacheFlags, saved: EnvOverrides, env: EnvOverrides) Options {
+        return .{
+            .pins = .{
+                .cache_rows = if (cli.rows) |v| v.value() else saved.cache_rows orelse env.cache_rows,
+                .resident_scales = if (cli.scales) |v| v.value() else saved.resident_scales orelse env.resident_scales,
+            },
+            .rows_source = if (cli.rows != null) .cli else if (saved.cache_rows != null) .settings else if (env.cache_rows != null) .env else .default,
+            .scales_source = if (cli.scales != null) .cli else if (saved.resident_scales != null) .settings else if (env.resident_scales != null) .env else .default,
+        };
+    }
+};
+
+pub const HostPolicy = struct {
+    headroom: u64,
+    options: Options,
+
+    pub fn forLoad(self: HostPolicy, e: Geometry, available: u64) HostPlan {
+        return hostPlanForLoadWith(e, self.headroom, available, self.options.pins);
+    }
+};
+
+/// Planned host memory for a model's Engram tables (RowCaches + optional RAM-resident e8m0 scale tables).
+pub const HostPlan = struct {
+    cache_rows_per_table: u64 = cache_rows,
+    resident_scales: bool = false,
+    row_cache_bytes: u64 = 0,
+    scale_bytes: u64 = 0,
+
+    pub fn totalBytes(self: HostPlan) u64 {
+        return self.row_cache_bytes +| self.scale_bytes;
+    }
+
+    /// Scale bytes stored inside each `RowCache` entry (`0` when scales are RAM-resident so `RowCache.s` is omitted).
+    pub fn cacheSdim(self: HostPlan, head_dim: u32) u32 {
+        return if (self.resident_scales) 0 else head_dim / 32;
+    }
+};
+
+/// Total host bytes of all e8m0 scale tables across `e`'s modules (0 for tables without scales).
+pub fn scaleBytes(e: Geometry) u64 {
+    const sdim: u64 = e.head_dim / 32;
+    if (sdim == 0) return 0;
+    var total: u64 = 0;
+    for (e.rows[0..e.n]) |rows| total +|= ScaleBuf.maxBilledBytes(rows, sdim);
+    return total;
+}
+
+pub fn parseEnvBool(raw: []const u8) ?bool {
+    if (std.ascii.eqlIgnoreCase(raw, "1") or std.ascii.eqlIgnoreCase(raw, "true") or
+        std.ascii.eqlIgnoreCase(raw, "on") or std.ascii.eqlIgnoreCase(raw, "yes")) return true;
+    if (std.ascii.eqlIgnoreCase(raw, "0") or std.ascii.eqlIgnoreCase(raw, "false") or
+        std.ascii.eqlIgnoreCase(raw, "off") or std.ascii.eqlIgnoreCase(raw, "no")) return false;
+    return null;
+}
+
+pub fn parseEnvRows(raw: []const u8) ?u64 {
+    if (std.mem.eql(u8, raw, "0") or std.mem.eql(u8, raw, "off")) return 0;
+    if (raw.len == 0) return null;
+    var mult: u64 = 1;
+    var digits = raw;
+    const last = raw[raw.len - 1];
+    if (last == 'k' or last == 'K') {
+        mult = 1 << 10;
+        digits = raw[0 .. raw.len - 1];
+    } else if (last == 'm' or last == 'M') {
+        mult = 1 << 20;
+        digits = raw[0 .. raw.len - 1];
+    }
+    if (digits.len == 0) return null;
+    const base = std.fmt.parseInt(u64, digits, 10) catch return null;
+    const rows = std.math.mul(u64, base, mult) catch return null;
+    if (rows < RowCache.WAYS) return null;
+    return rows;
+}
+
+pub fn envOverrides() EnvOverrides {
+    if (comptime split.call_engram_extern) return store_call.envOverrides();
+    return localStore().envOverrides();
+}
+
+pub fn defaultHeadroomBytes() u64 {
+    if (comptime split.call_engram_extern) return store_call.defaultHeadroomBytes();
+    return localStore().defaultHeadroomBytes();
+}
+
+pub fn headroomBytesForBudget(total_mem: u64, budget_bytes: u64) u64 {
+    const effective = if (budget_bytes == 0) total_mem else if (total_mem > 0) @min(total_mem, budget_bytes) else budget_bytes;
+    return effective -| assumed_model_bill_bytes;
+}
+
+fn computeRowCacheBytes(e: Geometry, cap_rows: u64, resident_scales: bool) u64 {
+    const sdim: u32 = if (resident_scales) 0 else e.head_dim / 32;
+    var row_cache_bytes: u64 = 0;
+    for (e.rows[0..e.n]) |rows| {
+        row_cache_bytes +|= RowCache.bytesFor(@min(cap_rows, rows), e.head_dim, sdim);
+    }
+    return row_cache_bytes;
+}
+
+pub fn hostPlanWith(e: Geometry, _: u64, env: EnvOverrides) HostPlan {
+    if (e.n == 0) return .{};
+    const chosen_cache_rows = env.cache_rows orelse cache_rows;
+    const s_bytes = if (env.resident_scales orelse false) scaleBytes(e) else 0;
+    const resident_scales = s_bytes != 0;
+    return .{
+        .cache_rows_per_table = chosen_cache_rows,
+        .resident_scales = resident_scales,
+        .row_cache_bytes = computeRowCacheBytes(e, chosen_cache_rows, resident_scales),
+        .scale_bytes = s_bytes,
+    };
+}
+
+pub fn hostPlanForHeadroom(e: Geometry, free_above_bill: u64) HostPlan {
+    return hostPlanWith(e, free_above_bill, envOverrides());
+}
+
+pub fn hostPlan(e: Geometry) HostPlan {
+    return hostPlanWith(e, defaultHeadroomBytes(), envOverrides());
+}
+
+pub fn hostPlanForLoadWith(e: Geometry, free_above_bill: u64, _: u64, env: EnvOverrides) HostPlan {
+    return hostPlanWith(e, free_above_bill, env);
+}
+
+pub fn hostPlanForLoad(e: Geometry, live_avail: u64) HostPlan {
+    return hostPlanForLoadWith(e, defaultHeadroomBytes(), live_avail, envOverrides());
+}
+
+pub fn cacheBytes(e: Geometry) u64 {
+    return hostPlan(e).totalBytes();
+}
+
+pub const CacheTier = struct {
+    min_ram_bytes: u64,
+    cap_rows: u64,
+};
+
+pub const default_single_table_tiers = [_]CacheTier{
+    .{ .min_ram_bytes = 32 << 30, .cap_rows = 256 << 10 },
+    .{ .min_ram_bytes = 64 << 30, .cap_rows = 512 << 10 },
+    .{ .min_ram_bytes = 128 << 30, .cap_rows = 1 << 20 },
+};
+
+pub fn effectiveRamBytes(total_mem: u64, budget_tenths_gib: u32) u64 {
+    const budget: u64 = if (budget_tenths_gib > 0) (@as(u64, budget_tenths_gib) * (1 << 30)) / 10 else 0;
+    if (budget == 0) return total_mem;
+    return if (total_mem > 0) @min(total_mem, budget) else budget;
+}
+
+pub fn tieredCacheCapRows(ram_bytes: u64, tiers: []const CacheTier) u64 {
+    var cap: u64 = 0;
+    for (tiers) |tier| {
+        if (ram_bytes >= tier.min_ram_bytes) cap = tier.cap_rows else break;
+    }
+    return cap;
+}
+
+pub fn tieredCacheCapRowsWithEnv(ram_bytes: u64, tiers: []const CacheTier, env: EnvOverrides) u64 {
+    return env.cache_rows orelse tieredCacheCapRows(ram_bytes, tiers);
+}
+
+pub fn singleTableRowCacheBytes(
+    table_rows: u64,
+    row_bytes: u64,
+    max_row_bytes: u64,
+    ram_bytes: u64,
+    tiers: []const CacheTier,
+    env: EnvOverrides,
+) u64 {
+    if (table_rows == 0 or row_bytes == 0 or row_bytes > max_row_bytes) return 0;
+    const wl = std.math.cast(u32, row_bytes) orelse return 0;
+    const cap_rows = tieredCacheCapRowsWithEnv(ram_bytes, tiers, env);
+    if (cap_rows == 0) return 0;
+    return RowCache.bytesFor(@min(cap_rows, table_rows), wl, 0);
+}
+
+pub const RowCache = struct {
+    pub const WAYS = 8;
+    pub const EMPTY = std.math.maxInt(u32);
+    pub const AGE_TICK_MASK: u32 = 0x00FF_FFFF;
+    pub const AGE_FREQ_SHIFT: u5 = 24;
+    pub const PREFETCH_MIN_KEYS: usize = 32768;
+    pub const PREFETCH_DIST: usize = 8;
+    pub const DOORKEEPER_MIN_BITS: u64 = 1024;
+    pub const DOORKEEPER_MAX_BITS: u64 = 64 << 20;
+
+    pub const CachedRaw = struct {
+        w: []align(4) u8,
+        s: []align(4) u8,
+    };
+
+    gpa: std.mem.Allocator,
+    mu: std.Io.Mutex = .init,
+    keys: []u32,
+    ages: []u32,
+    w: []u8,
+    s: []u8,
+    filter: []u64,
+    filter_mask: u64,
+    active_gen: u1 = 0,
+    filter_bits_set: u64 = 0,
+    filter_resets: u64 = 0,
+    admit_rejects: u64 = 0,
+    empty_slots: usize = 0,
+    nsets: u32,
+    nsets_mask: u32,
+    nsets_rcp: u64,
+    nsets_shift: u6,
+    nsets_pow2: bool,
+    wl: u32,
+    sl: u32,
+    tick: u32 = 0,
+    hits: u64 = 0,
+    misses: u64 = 0,
+
+    pub inline fn packAge(tick: u32, freq: u8) u32 {
+        return (@as(u32, freq) << AGE_FREQ_SHIFT) | (tick & AGE_TICK_MASK);
+    }
+
+    pub inline fn ageTick(packed_age: u32) u32 {
+        return packed_age & AGE_TICK_MASK;
+    }
+
+    pub inline fn ageFreq(packed_age: u32) u8 {
+        return @intCast(packed_age >> AGE_FREQ_SHIFT);
+    }
+
+    pub inline fn bumpPackedAge(prev_age: u32, tick: u32) u32 {
+        return packAge(tick, ageFreq(prev_age) +| 1);
+    }
+
+    pub fn doorkeeperBitsFor(rows: u64) u64 {
+        const n = rows / WAYS * WAYS;
+        if (n == 0) return 0;
+        const clamped = std.math.clamp(n *| 4, DOORKEEPER_MIN_BITS, DOORKEEPER_MAX_BITS);
+        return std.math.ceilPowerOfTwo(u64, clamped) catch DOORKEEPER_MAX_BITS;
+    }
+
+    pub fn doorkeeperBytesFor(rows: u64) u64 {
+        return doorkeeperBitsFor(rows) / 8;
+    }
+
+    pub fn bytesFor(rows: u64, wl: u32, sl: u32) u64 {
+        const n = rows / WAYS * WAYS;
+        if (n == 0) return 0;
+        return @sizeOf(RowCache) +| n *| (@as(u64, wl) + @as(u64, sl) + 8) +| doorkeeperBytesFor(n);
+    }
+
+    pub fn init(gpa: std.mem.Allocator, rows: u64, wl: u32, sl: u32) anyerror!RowCache {
+        if (comptime split.call_engram_extern) return store_call.rowCacheInit(gpa, rows, wl, sl);
+        return bitReinterpret(RowCache, try localStore().RowCache.init(gpa, rows, wl, sl));
+    }
+
+    pub fn create(gpa: std.mem.Allocator, rows: u64, wl: u32, sl: u32) anyerror!*RowCache {
+        if (comptime split.call_engram_extern) return store_call.rowCacheCreate(gpa, rows, wl, sl);
+        return @ptrCast(@alignCast(try localStore().RowCache.create(gpa, rows, wl, sl)));
+    }
+
+    pub fn destroy(self: *RowCache) void {
+        if (comptime split.call_engram_extern) return store_call.rowCacheDestroy(self);
+        const impl: *localStore().RowCache = @ptrCast(@alignCast(self));
+        impl.destroy();
+    }
+
+    pub fn deinit(self: *RowCache) void {
+        if (comptime split.call_engram_extern) return store_call.rowCacheDeinit(self);
+        const impl: *localStore().RowCache = @ptrCast(@alignCast(self));
+        impl.deinit();
+    }
+
+    pub fn lock(self: *RowCache) void {
+        if (comptime split.call_engram_extern) return store_call.rowCacheLock(self);
+        const impl: *localStore().RowCache = @ptrCast(@alignCast(self));
+        impl.lock();
+    }
+
+    pub fn unlock(self: *RowCache) void {
+        if (comptime split.call_engram_extern) return store_call.rowCacheUnlock(self);
+        const impl: *localStore().RowCache = @ptrCast(@alignCast(self));
+        impl.unlock();
+    }
+
+    pub fn hasAll(self: *RowCache, ids: []const u32) bool {
+        if (comptime split.call_engram_extern) return store_call.rowCacheHasAll(self, ids);
+        const impl: *localStore().RowCache = @ptrCast(@alignCast(self));
+        return impl.hasAll(ids);
+    }
+
+    pub fn tryLookupAll(self: *RowCache, ids: []const u32, w: []u8, s: []u8) bool {
+        if (comptime split.call_engram_extern) return store_call.rowCacheTryLookupAll(self, ids, w, s);
+        const impl: *localStore().RowCache = @ptrCast(@alignCast(self));
+        return impl.tryLookupAll(ids, w, s);
+    }
+
+    pub fn tryLookupAllWithScales(self: *RowCache, ids: []const u32, w: []u8, s: []u8, scales_ram: ?*const ScaleBuf, sdim: u32) bool {
+        if (comptime split.call_engram_extern) return store_call.rowCacheTryLookupAllWithScales(self, ids, w, s, scales_ram, sdim);
+        const impl: *localStore().RowCache = @ptrCast(@alignCast(self));
+        const sc: ?*const localStore().ScaleBuf = if (scales_ram) |p| @ptrCast(@alignCast(p)) else null;
+        return impl.tryLookupAllWithScales(ids, w, s, sc, sdim);
+    }
+
+    pub fn tryLookupAllAllocWithScales(self: *RowCache, gpa: std.mem.Allocator, ids: []const u32, w_row: u32, scales_ram: ?*const ScaleBuf, sdim: u32) anyerror!?CachedRaw {
+        if (comptime split.call_engram_extern) return store_call.rowCacheTryLookupAllAllocWithScales(self, gpa, ids, w_row, scales_ram, sdim);
+        const impl: *localStore().RowCache = @ptrCast(@alignCast(self));
+        const sc: ?*const localStore().ScaleBuf = if (scales_ram) |p| @ptrCast(@alignCast(p)) else null;
+        return impl.tryLookupAllAllocWithScales(gpa, ids, w_row, sc, sdim);
+    }
+
+    pub fn lookup(self: *RowCache, ids: []const u32, w: []u8, s: []u8, missed: []u32) usize {
+        if (comptime split.call_engram_extern) return store_call.rowCacheLookup(self, ids, w, s, missed);
+        const impl: *localStore().RowCache = @ptrCast(@alignCast(self));
+        return impl.lookup(ids, w, s, missed);
+    }
+
+    pub fn lookupWithScales(self: *RowCache, ids: []const u32, w: []u8, s: []u8, missed: []u32, scales_ram: ?*const ScaleBuf, sdim: u32) usize {
+        if (comptime split.call_engram_extern) return store_call.rowCacheLookupWithScales(self, ids, w, s, missed, scales_ram, sdim);
+        const impl: *localStore().RowCache = @ptrCast(@alignCast(self));
+        const sc: ?*const localStore().ScaleBuf = if (scales_ram) |p| @ptrCast(@alignCast(p)) else null;
+        return impl.lookupWithScales(ids, w, s, missed, sc, sdim);
+    }
+
+    pub fn insert(self: *RowCache, ids: []const u32, missed: []const u32, w: []const u8, s: []const u8) void {
+        if (comptime split.call_engram_extern) return store_call.rowCacheInsert(self, ids, missed, w, s);
+        const impl: *localStore().RowCache = @ptrCast(@alignCast(self));
+        impl.insert(ids, missed, w, s);
+    }
+
+    pub fn lookupRawLocked(self: *RowCache, id: u32) ?[]const u8 {
+        if (comptime split.call_engram_extern) return store_call.rowCacheLookupRawLocked(self, id);
+        const impl: *localStore().RowCache = @ptrCast(@alignCast(self));
+        return impl.lookupRawLocked(id);
+    }
+
+    pub fn lookupI64Locked(self: *RowCache, row: i64) ?[]const u8 {
+        if (comptime split.call_engram_extern) return store_call.rowCacheLookupI64Locked(self, row);
+        const impl: *localStore().RowCache = @ptrCast(@alignCast(self));
+        return impl.lookupI64Locked(row);
+    }
+
+    pub fn insertRawLocked(self: *RowCache, id: u32, raw: []const u8) void {
+        if (comptime split.call_engram_extern) return store_call.rowCacheInsertRawLocked(self, id, raw);
+        const impl: *localStore().RowCache = @ptrCast(@alignCast(self));
+        impl.insertRawLocked(id, raw);
+    }
+
+    pub fn insertI64Locked(self: *RowCache, row: i64, raw: []const u8) void {
+        if (comptime split.call_engram_extern) return store_call.rowCacheInsertI64Locked(self, row, raw);
+        const impl: *localStore().RowCache = @ptrCast(@alignCast(self));
+        impl.insertI64Locked(row, raw);
+    }
+
+    pub fn insertBatchI64(self: *RowCache, rows: []const i64, raw: []const u8, stride: usize) void {
+        if (comptime split.call_engram_extern) return store_call.rowCacheInsertBatchI64(self, rows, raw, stride);
+        const impl: *localStore().RowCache = @ptrCast(@alignCast(self));
+        impl.insertBatchI64(rows, raw, stride);
+    }
+};
+
+pub const TaskFn = *const fn (ctx: *anyopaque, part_idx: usize, parts: usize, slot_idx: usize) bool;
+pub const StopFn = *const fn (ctx: *anyopaque) bool;
+
+pub const PrefetchVTable = struct {
+    run_body: *const fn (node: *PrefetchNode, core: *PoolCore) void,
+    retain: *const fn (node: *PrefetchNode) void,
+    release: *const fn (node: *PrefetchNode) void,
+    mark_ended: *const fn (node: *PrefetchNode) void,
+    request_stop: *const fn (node: *PrefetchNode) void,
+    is_ended: *const fn (node: *const PrefetchNode) bool,
+};
+
+pub const PrefetchNode = struct {
+    vtable: *const PrefetchVTable,
+    next: ?*PrefetchNode = null,
+    pool: ?*ReadPool = null,
+    core: ?*PoolCore = null,
+    priority: bool = false,
+};
+
+pub const PoolCore = opaque {
+    pub fn create(gpa: std.mem.Allocator) anyerror!*PoolCore {
+        if (comptime split.call_engram_extern) return store_call.poolCoreCreate(gpa);
+        return @ptrCast(try localStore().PoolCore.create(gpa));
+    }
+
+    pub fn retain(self: *PoolCore) void {
+        if (comptime split.call_engram_extern) return store_call.poolCoreRetain(self);
+        const impl: *localStore().PoolCore = @ptrCast(@alignCast(self));
+        impl.retain();
+    }
+
+    pub fn release(self: *PoolCore) void {
+        if (comptime split.call_engram_extern) return store_call.poolCoreRelease(self);
+        const impl: *localStore().PoolCore = @ptrCast(@alignCast(self));
+        impl.release();
+    }
+
+    pub fn shutdownAndJoin(self: *PoolCore) void {
+        if (comptime split.call_engram_extern) return store_call.poolCoreShutdownAndJoin(self);
+        const impl: *localStore().PoolCore = @ptrCast(@alignCast(self));
+        impl.shutdownAndJoin();
+    }
+
+    pub fn detachAndShutdown(self: *PoolCore) void {
+        if (comptime split.call_engram_extern) return store_call.poolCoreDetachAndShutdown(self);
+        const impl: *localStore().PoolCore = @ptrCast(@alignCast(self));
+        impl.detachAndShutdown();
+    }
+
+    pub fn cancelOrWaitPrefetch(self: *PoolCore, node: *PrefetchNode, timeout_ns: u64) bool {
+        if (comptime split.call_engram_extern) return store_call.poolCoreCancelOrWaitPrefetch(self, node, timeout_ns);
+        const impl: *localStore().PoolCore = @ptrCast(@alignCast(self));
+        return impl.cancelOrWaitPrefetch(node, timeout_ns);
+    }
+
+    pub fn runTasks(
+        self: *PoolCore,
+        ctx: *anyopaque,
+        run_part: TaskFn,
+        is_stopped: ?StopFn,
+        parts: usize,
+        caller_participates: bool,
+        condvar_waits: ?*std.atomic.Value(u64),
+    ) bool {
+        if (comptime split.call_engram_extern) return store_call.poolCoreRunTasks(self, ctx, run_part, is_stopped, parts, caller_participates, condvar_waits);
+        const impl: *localStore().PoolCore = @ptrCast(@alignCast(self));
+        return impl.runTasks(ctx, run_part, is_stopped, parts, caller_participates, condvar_waits);
+    }
+};
+
+pub const ReadPool = opaque {
+    pub fn create(gpa: std.mem.Allocator) anyerror!*ReadPool {
+        if (comptime split.call_engram_extern) return store_call.readPoolCreate(gpa);
+        return @ptrCast(try localStore().ReadPool.create(gpa));
+    }
+
+    pub fn destroy(self: *ReadPool) void {
+        if (comptime split.call_engram_extern) return store_call.readPoolDestroy(self);
+        const impl: *localStore().ReadPool = @ptrCast(@alignCast(self));
+        impl.destroy();
+    }
+
+    pub fn quarantine(self: *ReadPool, expected: *PoolCore) void {
+        if (comptime split.call_engram_extern) return store_call.readPoolQuarantine(self, expected);
+        const impl: *localStore().ReadPool = @ptrCast(@alignCast(self));
+        const c_impl: *localStore().PoolCore = @ptrCast(@alignCast(expected));
+        impl.quarantine(c_impl);
+    }
+
+    pub fn markPriority(node: *PrefetchNode) void {
+        node.priority = true;
+    }
+
+    pub fn submitPrefetch(self: *ReadPool, node: *PrefetchNode) bool {
+        if (comptime split.call_engram_extern) return store_call.readPoolSubmitPrefetch(self, node);
+        const impl: *localStore().ReadPool = @ptrCast(@alignCast(self));
+        return impl.submitPrefetch(node);
+    }
+
+    pub fn runTasksIfActive(
+        self: *ReadPool,
+        ctx: *anyopaque,
+        run_part: TaskFn,
+        is_stopped: ?StopFn,
+        parts: usize,
+        caller_participates: bool,
+        condvar_waits: ?*std.atomic.Value(u64),
+    ) ?bool {
+        if (comptime split.call_engram_extern) return store_call.readPoolRunTasksIfActive(self, ctx, run_part, is_stopped, parts, caller_participates, condvar_waits);
+        const impl: *localStore().ReadPool = @ptrCast(@alignCast(self));
+        return impl.runTasksIfActive(ctx, run_part, is_stopped, parts, caller_participates, condvar_waits);
+    }
+
+    pub fn runTasks(
+        self: *ReadPool,
+        ctx: *anyopaque,
+        run_part: TaskFn,
+        is_stopped: ?StopFn,
+        parts: usize,
+        caller_participates: bool,
+        condvar_waits: ?*std.atomic.Value(u64),
+    ) bool {
+        if (comptime split.call_engram_extern) return store_call.readPoolRunTasks(self, ctx, run_part, is_stopped, parts, caller_participates, condvar_waits);
+        const impl: *localStore().ReadPool = @ptrCast(@alignCast(self));
+        return impl.runTasks(ctx, run_part, is_stopped, parts, caller_participates, condvar_waits);
+    }
+};
+
+pub const BatchPool = struct {
+    pub const MAX_ROWS = 64;
+    pub const ROW_BUF = 512;
+    pub const WIDE_INSERT_BATCH: usize = 32;
+
+    pub const RowRead = struct {
+        row: i64,
+        dst: usize,
+
+        pub fn less(_: void, a: RowRead, b: RowRead) bool {
+            return a.row < b.row;
+        }
+    };
+
+    pub const ReadSiteFn = *const fn (ctx: *const anyopaque, row_id: i64, region: usize, buf: []u8) bool;
+    pub const EmitRowFn = *const fn (ctx: *anyopaque, raw: []const u8, refs: []const RowRead) void;
+
+    wide_preads: std.atomic.Value(u64) align(2 * std.atomic.cache_line) = .init(0),
+    narrow_preads: std.atomic.Value(u64) align(2 * std.atomic.cache_line) = .init(0),
+    read_pool: *ReadPool align(std.atomic.cache_line),
+    gpa: std.mem.Allocator,
+    caller_participates: bool = true,
+    condvar_waits: std.atomic.Value(u64) = .init(0),
+    failed: std.atomic.Value(u32) = .init(0),
+    runs: std.atomic.Value(u64) = .init(0),
+    unique_rows: [MAX_ROWS]i64 = undefined,
+    miss_rows: [MAX_ROWS]i64 = undefined,
+    miss_slots: [MAX_ROWS]u8 = undefined,
+    row_slot: [MAX_ROWS]u8 = undefined,
+    bufs: [MAX_ROWS][ROW_BUF]u8 = undefined,
+
+    pub fn slotOf(self: *const BatchPool, idx: usize) usize {
+        return self.row_slot[idx];
+    }
+
+    pub fn create(gpa: std.mem.Allocator) anyerror!*BatchPool {
+        if (comptime split.call_engram_extern) return store_call.batchPoolCreate(gpa);
+        return @ptrCast(@alignCast(try localStore().BatchPool.create(gpa)));
+    }
+
+    pub fn destroy(self: *BatchPool) void {
+        if (comptime split.call_engram_extern) return store_call.batchPoolDestroy(self);
+        const impl: *localStore().BatchPool = @ptrCast(@alignCast(self));
+        impl.destroy();
+    }
+
+    pub fn runNarrow(
+        self: *BatchPool,
+        ctx: *const anyopaque,
+        read_site: ReadSiteFn,
+        regions: usize,
+        cache: ?*RowCache,
+        rows: []const i64,
+    ) bool {
+        if (comptime split.call_engram_extern) return store_call.batchPoolRunNarrow(self, ctx, read_site, regions, cache, rows);
+        const impl: *localStore().BatchPool = @ptrCast(@alignCast(self));
+        const rc: ?*localStore().RowCache = if (cache) |c| @ptrCast(@alignCast(c)) else null;
+        return impl.runNarrow(ctx, read_site, regions, rc, rows);
+    }
+
+    pub fn runWide(
+        self: *BatchPool,
+        allocator: std.mem.Allocator,
+        ctx: *const anyopaque,
+        read_site: ReadSiteFn,
+        cache: ?*RowCache,
+        row_bytes: usize,
+        rows: []const i64,
+        emit_ctx: *anyopaque,
+        emit_row: EmitRowFn,
+    ) anyerror!bool {
+        if (comptime split.call_engram_extern) return store_call.batchPoolRunWide(self, allocator, ctx, read_site, cache, row_bytes, rows, emit_ctx, emit_row);
+        const impl: *localStore().BatchPool = @ptrCast(@alignCast(self));
+        const rc: ?*localStore().RowCache = if (cache) |c| @ptrCast(@alignCast(c)) else null;
+        return impl.runWide(allocator, ctx, read_site, rc, row_bytes, rows, emit_ctx, emit_row);
+    }
+};
+
+pub fn maxParThreads() usize {
+    if (comptime split.call_engram_extern) return store_call.maxParThreads();
+    return localStore().maxParThreads();
+}
+
+pub fn envEngramWarmOverride() ?bool {
+    if (comptime split.call_engram_extern) return store_call.envEngramWarmOverride();
+    return localStore().envEngramWarmOverride();
+}
+
+pub fn pageCacheEligibleWithEnv(free_bytes: u64, table_bytes: u64, override: ?bool) bool {
+    if (comptime split.call_engram_extern) return store_call.pageCacheEligibleWithEnv(free_bytes, table_bytes, override);
+    return localStore().pageCacheEligibleWithEnv(free_bytes, table_bytes, override);
+}
+
+pub fn pageCacheEligible(free_bytes: u64, table_bytes: u64) bool {
+    if (comptime split.call_engram_extern) return store_call.pageCacheEligible(free_bytes, table_bytes);
+    return localStore().pageCacheEligible(free_bytes, table_bytes);
+}
+
+pub fn tryMmap(fd: std.c.fd_t, file_len: u64) ?MappedSlice {
+    if (comptime split.call_engram_extern) return store_call.tryMmap(fd, file_len);
+    return localStore().tryMmap(fd, file_len);
+}
+
+pub fn fileLenOf(fd: std.c.fd_t) ?u64 {
+    if (comptime split.call_engram_extern) return store_call.fileLenOf(fd);
+    return localStore().fileLenOf(fd);
+}
+
+pub fn mappedSlice(map: ?MappedSlice, base: u64, r: u64, stride: usize) ?[]const u8 {
+    const m = map orelse return null;
+    const off128 = @as(u128, base) + @as(u128, r) * @as(u128, stride);
+    const start = std.math.cast(usize, off128) orelse return null;
+    if (stride > m.len or start > m.len - stride) return null;
+    return m[start..][0..stride];
+}
+
+pub fn adviseRandomMapped(map: ?MappedSlice) void {
+    if (comptime split.call_engram_extern) return store_call.adviseRandomMapped(map);
+    return localStore().adviseRandomMapped(map);
+}
+
+pub fn setFdNoCache(fd: c_int, enable: bool) void {
+    if (comptime split.call_engram_extern) return store_call.setFdNoCache(fd, enable);
+    return localStore().setFdNoCache(fd, enable);
+}
+
+pub fn setFdReadahead(fd: c_int, enable: bool) void {
+    if (comptime split.call_engram_extern) return store_call.setFdReadahead(fd, enable);
+    return localStore().setFdReadahead(fd, enable);
+}
+
+pub fn openUncachedFd(path: [:0]const u8) error{FileNotFound}!std.c.fd_t {
+    if (comptime split.call_engram_extern) return store_call.openUncachedFd(path);
+    return localStore().openUncachedFd(path);
+}
+
+pub fn preadExact(fd: std.c.fd_t, dst: []u8, offset: u64) bool {
+    if (comptime split.call_engram_extern) return store_call.preadExact(fd, dst, offset);
+    return localStore().preadExact(fd, dst, offset);
+}
+
+/// Test-only accessor for `engram_store.test_hooks` without statically importing `engram_store.zig`.
+pub fn testHooks() *localStore().TestHooks {
+    comptime std.debug.assert(builtin.is_test);
+    return &localStore().test_hooks;
+}

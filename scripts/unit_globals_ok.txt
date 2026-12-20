@@ -30,8 +30,6 @@ dsv41.dsv41_moe.EngramDiag.env
 # Read-once immutable OS/hardware probe caches (identical value in every unit)
 status.cached_total_mem
 status.cached_page_size
-engram_store.cached_cpu_count
-engram_store.cached_par_threads
 
 # Lazy immutable Cooler Metal kernel handles & config LRU caches (backed by cooler.o's single PSO/metallib cache)
 ~(_def$|_kernel$|_cfgs$)

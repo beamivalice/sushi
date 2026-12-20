@@ -54,7 +54,7 @@ pub fn parseConfig(io: std.Io, allocator: std.mem.Allocator, model_dir: []const 
     config.drop_expert = model.shared().drop_expert;
     config.ssd_prefetch = model.shared().ssd_prefetch;
     config.engram_flags = model.shared().engram_flags;
-    config.engram_env = @import("engram_store.zig").envOverrides();
+    config.engram_env = @import("engram_store_types.zig").envOverrides();
     try arch_config.parseDir(&config, allocator, model_dir);
     if (config.supportsExpertStreaming()) {
         const layers: u16 = std.math.cast(u16, config.num_hidden_layers) orelse return error.InvalidQwen4ConfigField;

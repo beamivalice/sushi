@@ -897,7 +897,7 @@ test "a resident DeepSeek load's cold bill holds its Engram row caches, as a str
     const a = std.testing.allocator;
     var cfg = try model_parse.parseConfig(io, a, path);
     defer cfg.deinit(a);
-    const caches = @import("../engram.zig").cacheBytes(dsv41_config.ofPtr(&cfg).?.engram);
+    const caches = @import("../engram_types.zig").cacheBytes(dsv41_config.ofPtr(&cfg).?.engram);
     try std.testing.expect(caches > 0);
     var none = cfg;
     dsv41_config.ofMut(&none).?.engram.n = 0;
@@ -1692,7 +1692,7 @@ test "DeepSeek PassFixed.urows bill: exact pool-classed sizing and cache_unpacke
 
 test "dsv41 Engram: billing and load share per-field CLI, settings and env precedence" {
     const t = std.testing;
-    const store = @import("../engram_store.zig");
+    const store = @import("../engram_store_types.zig");
     const own = try dsv41_config.parseText(dsv41_config.release_config);
     var cfg: model_mod.ModelConfig = (model_mod.ModelConfig{ .model_type = "deepseek_v41" }).withOwnConfig(own);
     cfg.engram_env = .{ .cache_rows = store.large_cache_rows, .resident_scales = false };
@@ -1729,7 +1729,7 @@ test "dsv41 Engram: billing and load share per-field CLI, settings and env prece
 test "DeepSeek Engram host plan: Auto bills 1M rows and disk scales across RAM and budget sizes" {
     const t = std.testing;
     const status = @import("../status.zig");
-    const engram_store = @import("../engram_store.zig");
+    const engram_store = @import("../engram_store_types.zig");
     const gib: u64 = 1 << 30;
     const own = try dsv41_config.parseText(dsv41_config.release_config);
     var cfg: model_mod.ModelConfig = (model_mod.ModelConfig{ .model_type = "deepseek_v41" }).withOwnConfig(own);

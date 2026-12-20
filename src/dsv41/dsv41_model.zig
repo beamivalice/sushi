@@ -3568,7 +3568,7 @@ pub fn takeEngram(m: *Model, p: *Pass, pf: *engram.Prefetch, ei: usize, n: usize
         defer rows.deinit(m.gpa);
         return rows.dequant(&m.engrams[ei].table, n, m.act, m.s);
     }
-    if (pf.shard_exchange != null) {
+    if (pf.isSharded()) {
         const rows = try pf.exchangeInput(p.p0, ei, 0);
         defer rows.deinit(m.gpa);
         return rows.dequant(&m.engrams[ei].table, n, m.act, m.s);
@@ -4822,7 +4822,7 @@ pub fn prefetchEngram(m: *Model, p: *Pass) !void {
     const want_rows = if (slices) |sl| try engram.Prefetch.sliceIds(m.gpa, p.rows, hs.n_layers * hs.cols(), sl) else p.rows;
     defer if (slices != null) m.gpa.free(want_rows);
     const read_tokens = if (slices != null) p.engram_local_tokens else p.ids.len;
-    if (carried) |pf| if (pf.matches(p.p0, want_rows) and pf.span >= read_tokens and ((pf.shard_exchange != null) == (sharded_ex != null))) {
+    if (carried) |pf| if (pf.matches(p.p0, want_rows) and pf.spanLen() >= read_tokens and (pf.isSharded() == (sharded_ex != null))) {
         adopted = true;
         p.engram_pf = pf;
         m.engram_ahead_used += 1;
@@ -4858,7 +4858,7 @@ pub fn prefetchEngram(m: *Model, p: *Pass) !void {
             try engram.Prefetch.startWithPool(m.engram_pool, m.gpa, tables[0..m.engrams.len], &.{.{ .at = p.p0, .len = read_tokens, .ids = want_rows }}, hs.cols(), read_tokens);
     }
     if (p.engram_pf) |pf| {
-        if (pf.shard_exchange != null) {
+        if (pf.isSharded()) {
             for (m.engrams, 0..) |_, ei| p.engram_inputs[ei] = try pf.exchangeInput(p.p0, ei, 0);
         }
         if (pf.finished()) aheadEngram(m, p) catch {};

@@ -9,6 +9,11 @@ const control_plane = @import("scheduler/control_plane.zig");
 const arch_meta = @import("arch/meta.zig");
 const arch_vtable = @import("arch/vtable.zig");
 const model_parse = @import("model_parse.zig");
+const unit_call = @import("unit_call.zig");
+const engram_store_types = @import("engram_store_types.zig");
+const engram_store_call = @import("engram_store_call.zig");
+const engram_call = @import("engram_call.zig");
+const engram_exports = @import("engram_exports.zig");
 
 test "tp: firstLostError never falls through to foreign @errorFromInt and preserves unmapped names" {
     err_name.clearLast();
@@ -190,4 +195,36 @@ test "tp.ErrorNameLatch: err_name.toError survives reset+relatch and get/reset s
     latch.reset();
     writer2.join();
     try std.testing.expectEqual(@as(?[]const u8, null), latch.get());
+}
+
+test "engram cross-unit ABI: verifySigs, layout parity, and Engram error name marshaling" {
+    comptime {
+        unit_call.verifySigs(engram_store_call.Sigs, engram_exports.store_fns);
+        unit_call.verifySigs(engram_call.Sigs, engram_exports.engram_fns);
+    }
+
+    // Every Engram error returned across `engram.o` must survive `err_name.toError` intact.
+    for ([_]struct { name: []const u8, err: anyerror }{
+        .{ .name = "EngramGeometry", .err = error.EngramGeometry },
+        .{ .name = "EngramRead", .err = error.EngramRead },
+        .{ .name = "EngramReadTimeout", .err = error.EngramReadTimeout },
+        .{ .name = "EngramShard", .err = error.EngramShard },
+        .{ .name = "EngramTableGeometry", .err = error.EngramTableGeometry },
+        .{ .name = "EngramTableHeader", .err = error.EngramTableHeader },
+        .{ .name = "EngramTableMissing", .err = error.EngramTableMissing },
+        .{ .name = "EngramTableRows", .err = error.EngramTableRows },
+        .{ .name = "EngramTableSize", .err = error.EngramTableSize },
+        .{ .name = "EngramTableSplit", .err = error.EngramTableSplit },
+        .{ .name = "EngramRowCacheEmpty", .err = error.EngramRowCacheEmpty },
+        .{ .name = "MissingScales", .err = error.MissingScales },
+    }) |tc| {
+        try std.testing.expectEqual(tc.err, err_name.toError(tc.name));
+    }
+
+    // Smoke-check value-type roundtrip through `engram_store_types.RowCache` facade.
+    var rc = try engram_store_types.RowCache.init(std.testing.allocator, 16, 8, 0);
+    defer rc.deinit();
+    try std.testing.expectEqual(@as(usize, 16), rc.keys.len);
+    try std.testing.expectEqual(@as(u32, 8), rc.wl);
+    try std.testing.expectEqual(@as(u32, 0), rc.sl);
 }

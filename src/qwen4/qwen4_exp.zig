@@ -15,7 +15,7 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
-const engram_store = @import("../engram_store.zig");
+const engram_store = @import("../engram_store_types.zig");
 const ngram_header = @import("../ngram_header.zig");
 const ngram_store = @import("../ngram_store.zig");
 const log = @import("../log.zig");

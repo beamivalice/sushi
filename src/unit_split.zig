@@ -16,6 +16,7 @@ pub const Unit = enum {
     monolithic,
     host,
     engine,
+    engram,
     cooler,
     exl3,
     qwen4,
@@ -83,3 +84,11 @@ pub const call_engine_extern: bool = units_enabled and current == .host;
 
 /// True when this compile unit (`engine.o`) exports engine C-ABI symbols (`sushi_engine_*`).
 pub const export_engine: bool = units_enabled and current == .engine;
+
+/// True when this compile unit calls Engram / EngramStore via C-ABI `extern` symbols
+/// (`sushi_engram_*`, `sushi_engram_store_*`) instead of compiling `src/engram.zig` /
+/// `src/engram_store.zig` locally.
+pub const call_engram_extern: bool = units_enabled and current != .engram;
+
+/// True when this compile unit (`engram.o`) exports Engram C-ABI symbols.
+pub const export_engram: bool = units_enabled and current == .engram;

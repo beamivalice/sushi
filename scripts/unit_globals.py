@@ -24,6 +24,7 @@ DATA_SECTION_RE = re.compile(r"\(__DATA,__(data|bss|common|thread_vars)\)")
 DEFAULT_OWNERS = (
     "host",
     "engine",
+    "engram",
     "cooler",
     "exl3",
     "qwen4",

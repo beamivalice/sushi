@@ -1,7 +1,7 @@
 //! DeepSeek-V4.1's Engram: its tables' names in the release checkpoint and its compressed-vocabulary token map. The
 //! hash, the table reader and the read-ahead are the shared `engram.zig`, which this file re-exports for the model.
 const std = @import("std");
-const engram = @import("../engram.zig");
+const engram = @import("../engram_types.zig");
 const cfg_mod = @import("dsv41_config.zig");
 const expectError = @import("../test_expect.zig").expectError;
 

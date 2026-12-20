@@ -640,7 +640,7 @@ test "dsv41 arch: archWarmMarker distinguishes prefill width, joined rows, visio
 
 test "dsv41 arch: residentExtra keeps the Auto Engram bill stable across --memory-budget-gb on 256/512 GiB Macs" {
     const status = @import("../status.zig");
-    const engram_store = @import("../engram_store.zig");
+    const engram_store = @import("../engram_store_types.zig");
     const gib: u64 = 1 << 30;
     const own = try config_file.parseText(config_file.release_config);
     var cfg: Config = (Config{ .model_type = "deepseek_v41" }).withOwnConfig(own);
