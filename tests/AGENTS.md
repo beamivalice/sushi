@@ -42,7 +42,7 @@
 | Option | Effect |
 |---|---|
 | `-Dtest-filter=<substr>` | Run only tests whose name contains the substring (repeatable). Hermetic families: `"format corpus"`, `"tool traffic"`. |
-| `-Dmodel=<arch>` | Make one arch folder's step (`test-qwen`, `test-mimo`, `test-glm`, `test-deepseek`, `test-hy4`, `test-step5`, `test-mistral5`) plus the shared steps. |
+| `-Dmodel=<arch>` | Make one arch folder's step (`test-qwen`, `test-deepseek`, `test-step5`, `test-mistral5`) plus the shared steps. |
 | `-Dtest-step=<step>` / `-Dtest-skip-step=<step>` | Run only / leave out a run step named in `test-plan.json` (repeatable). |
 | `-Dfixture-cut=true` | Required when `QWEN4_TEST_MODEL` names a Qwen cut or pack: steps that load it declare 16 GiB. |
 | `-Dtest-profile=auto\|32g\|80g\|200g\|off` | Resource-lane concurrency; `-Dgpu-jobs=N` / `-Dpso-jobs=N` override the GPU / PSO-compile caps. |
@@ -52,19 +52,18 @@
 
 ## Shared boots (`tests/lib/profiles.sh`)
 
-`tests/run.sh` boots each profile once per model pass (`--model qwen4|mimo2|glm5|dsv41|hy4|shared`). Every profile adds
+`tests/run.sh` boots each profile once per model pass (`--model qwen4|dsv41|shared`). Every profile adds
 `--metrics --log-level debug`. DeepSeek serves one slot under an SSD budget (`SUSHI_TEST_DSV41_BUDGET`, default 96).
 
 | Profile | Flags beyond the common ones |
 |---|---|
 | `api` | `--max-concurrent 4`, default prefix cache (SSD tier). |
-| `exact` | `api` + `--prefix-cache-mem off --prefix-cache-disk off`; Qwen/MiMo fix MTP depth at 3. |
+| `exact` | `api` + `--prefix-cache-mem off --prefix-cache-disk off`; Qwen fixes MTP depth at 3. |
 | `ram` | `api` + `--prefix-cache-mem 2GB --prefix-cache-disk off`. |
 | `knobs` | `--think medium`, both prefix caches off. |
 
 Step-5 (`step5_vl`, experimental) and Mistral 5 (`mistral5`/`mistral_large5`, NemoChonk) have no shared-boot pass; they
-are covered by pack-tier recipe tests, `tests/test_mistral5_prompt_tokens.sh` and their unit steps. `tests/glm5/`
-(`glm5_next`, shipped on legacy MLX, cut in 2.0) and `tests/mimo2/` (`mimo_v2`, unsupported from 1.5.1) are still kept.
+are covered by pack-tier recipe tests, `tests/test_mistral5_prompt_tokens.sh` and their unit steps.
 
 ## Matrix
 
@@ -108,8 +107,7 @@ CPU/GPU, no server), `live:<profile>` (attaches to a shared boot), `own <pack> �
 | `tests/test_build_cache_env.sh` | herm | A change to a fixture or engine env reruns the tests, never replays a cached pass. |
 | `tests/test_build_test_filter.sh` | herm | `-Dtest-filter=` with an apostrophe configures; the pure filter helper picks the right binaries. |
 | `tests/test_build_test_step.sh` | herm | `-Dtest-step=` runs one step and compiles only its binary; `-Dmodel=` makes the folder step + shared; an unknown name fails. |
-| `tests/test_build_mlx_pins.sh` | herm | `scripts/build-mlx.sh` refuses a submodule checkout that is not the pinned revision. |
-| `tests/test_mlx_staged_nax.sh` | herm | The self-built MLX is NAX-enabled (deployment target 26.2). Static guard. |
+| `tests/test_mlx_staged_nax.sh` | herm | Static guard: zero MLX/libc++ linkage, `minos >= 26.2`, `sushi.metallib` contains `*_nax` kernels, no MLX submodules tracked. |
 | `tests/test_brewfile_covers_build_tools.sh` | herm | The Brewfile lists every Homebrew formula the build needs. |
 | `tests/test_arch_drop.sh` | herm | Delete `src/<arch>/` + its registry line: the rest builds and passes the host tier. Run only when an arch joins or leaves (`--since <ref>`). |
 | `tests/test_arch_drop_self.sh` | herm | `test_arch_drop.sh` itself, on toy archs with a stand-in zig. |
@@ -182,7 +180,7 @@ CPU/GPU, no server), `live:<profile>` (attaches to a shared boot), `own <pack> �
 | `tests/test_sleep_inhibit.sh` | live:api | The Mac stays awake only while work is in flight. Runs last on the boot. |
 | `tests/test_pad_run_replay.py` | live:api | Optional `SUSHI_PAD_REPLAY_REQUEST`: warm concurrent waves with no pad-run stop; tools never run. |
 | `tests/test_request_defaults.py` | live:knobs | `--think` default budget on chat, messages and responses; explicit budgets; repetition-penalty aliases. |
-| `tests/test_effort_table.sh` | own each ×1 | Thinking-effort table edits through `POST /v1/settings` apply with no reload; reset restores built-ins (MiMo skips). |
+| `tests/test_effort_table.sh` | own each ×1 | Thinking-effort table edits through `POST /v1/settings` apply with no reload; reset restores built-ins. |
 | `tests/test_run_repl.py` | own default ×1 | `sushi run` on a real TTY: prompt, one streamed reply, clean `/bye`. |
 
 ### Tools, streaming and cancellation (live)
@@ -199,7 +197,6 @@ CPU/GPU, no server), `live:<profile>` (attaches to a shared boot), `own <pack> �
 | `tests/test_stop_latency.sh` | live:api | A cancelled stream stops decoding within about 100 ms. |
 | `tests/test_cancel_commit.sh` | live:ram | Cancelled requests commit their KV (decode-phase and prefill-phase cancel). |
 | `tests/test_shutdown_midstream.sh` | own default ×2 | SIGTERM with streams in flight shuts down without a crash. |
-| `tests/test_mlx_error_recovery.sh` | own default ×1 | An injected MLX error (`SUSHI_MLX_FAULT_CHUNK` / `_STEP`) fails one request, never the server. |
 
 ### Scheduler, batching and speculative decode (live)
 
@@ -213,7 +210,7 @@ CPU/GPU, no server), `live:<profile>` (attaches to a shared boot), `own <pack> �
 | `tests/test_kv_quant_per_request.sh` | live:exact | Per-request `kv_quant` overrides are applied and logged; a static-bill load refuses other widths by name. |
 | `tests/test_mtp_batched.sh` | live:exact | Concurrent MTP streams at fixed depth are byte-identical to their solo runs. |
 | `tests/test_mtp_batch_stops.py` | live:exact | EOS and cancel parity between grouped and solo MTP at fixed depth. |
-| `tests/test_mtp_equivalence.sh` | own each ×3 | Native MTP head: engagement and byte equality with serial decode (Qwen, MiMo). |
+| `tests/test_mtp_equivalence.sh` | own each ×3 | Native MTP head: engagement and byte equality with serial decode. |
 | `tests/test_mtp_adaptive.sh` | live:api | The adaptive serial switch stops speculating when a planned round loses. |
 | `tests/test_model_concurrency.sh` | own qwen4 ×1 | `max_concurrent` and `max_kv_tokens` hold, wait and refuse on a real pack. |
 
@@ -239,7 +236,7 @@ CPU/GPU, no server), `live:<profile>` (attaches to a shared boot), `own <pack> �
 | `tests/test_cold_load.sh` | own default ×3 | `/v1/load-model`, launch-flag carry-over, `model-settings.json`, default re-point and idle eviction. |
 | `tests/test_first_request_streamed.sh` | own default ×1 | First chat after a streamed load answers 200 and the load logs no `[mlx]` error. |
 | `tests/test_exl3_streaming.sh` | own default ×2 | EXL3/STQ pack resident vs streamed (`SUSHI_TEST_STREAM_BUDGET_GB`): same greedy bytes, warm cache, MTP head resident. |
-| `tests/test_sushi_memory_billing.py` | own qwen4 ×4 | Memory billing, KV override and context refusal on the default Qwen pack (and MiMo when present). |
+| `tests/test_sushi_memory_billing.py` | own qwen4 ×4 | Memory billing, KV override and context refusal on the default Qwen pack. |
 | `tests/test_streamed_vision.sh` | own glm5 ×2 | Vision under SSD streaming: refusal without `--vision`, billed tower, image and video answers, cold reload. |
 | `tests/test_tokenizer_reference.sh` | pack each | Pack tokenizer JSONs against HF `tokenizers` (CPU, no server). |
 
@@ -259,25 +256,13 @@ CPU/GPU, no server), `live:<profile>` (attaches to a shared boot), `own <pack> �
 | `tests/qwen4/test_qwen4_decode_end_point.sh` | own default ×2 | An MTP-ended turn leaves a decode-end restore point; the next turn restores there. |
 | `tests/qwen4/test_prefix_inherit_qsa.sh` | own default ×1 | Inherited checkpoints never cause a later `QsaHistoryGap`. |
 | `tests/qwen4/test_qsa_nax_prefill.py` | live:exact | Prefill past 8192 tokens through the NAX QSA gather recalls the passphrase. |
-| `tests/qwen4/test_dflash2_qwen.sh` | own qwen4 ×2 | DFlash2 drafter engages and is byte-equal to serial decode. |
 | `tests/qwen4/test_bf16_streaming.sh` | own qwen4-bf16 ×1 | BF16 source streamed from SSD: KLD vs teacher, repeatable greedy, 4k prompt. |
 | `tests/qwen4/test_qwen_preprocessing_parity.sh` | pack | CPU image preprocessing parity with the pinned mlx-vlm processor. |
 | `tests/qwen4/test_qwen_vision_parity.sh` | pack | Qwen3-VL vision encoder parity with the mlx-vlm reference. |
-| `tests/glm5/test_dflash.sh` | live:ram | GLM DFlash2 drafter: probe classifies it, rounds engage, bytes match. |
-| `tests/glm5/test_glm_prefix_reuse.sh` | own glm5 ×1 | KDA checkpoints on the chunk grid and prompt end restore byte-identically. |
-| `tests/dsv41/test_ds41_mlx_engine.sh` | own dsv41 ×2 | `--ds41-mlx-engine` moves decode to MLX and changes no byte. |
 | `tests/dsv41/test_g13_rehearsal.sh` | pack | DeepSeek engine tests as an M1–M4 GPU runs them (`MLX_METAL_GPU_ARCH`). |
 | `tests/dsv41/test_pair_major_refusal.py` | host | An older build refuses a pair-major pack by name. |
-| `tests/test_hy4_pack_recipe.sh` | pack | Hy4-Flash STQ pack recipe end to end on the tiny BF16 source (`HY4_BF16_TINY_STQ`). |
-| `tests/test_hy4_capture_convert.sh` | pack | Hy4-Flash `kld capture --layer-major` → `bento pack --capture` calibration contract. |
 | `tests/test_step5_pack_recipe.sh` | pack | Step-5-Preview STQ pack recipe end to end on the tiny BF16 source (`STEP5_BF16_TINY_STQ`). |
 | `tests/test_mistral5_prompt_tokens.sh` | own mistral5 ×1 | `usage.prompt_tokens` over HTTP equals mistral_common's ids for the template cases (release pack or `MISTRAL5_TINY`). |
-| `tests/mimo2/test_mimo_batched_equivalence.sh` | live:exact | MiMo batched decode rows equal each slot's solo decode (strict bytes). |
-| `tests/mimo2/test_mimo_ring_reuse.sh` | live:ram | Restore past the sliding ring at the prompt-end ring checkpoint. |
-| `tests/mimo2/test_mimo_ring_fork_ssd.sh` | own mimo2 ×2 | Ring restore points survive side-request forks and a restart from SSD. |
-| `tests/mimo2/test_mimo_streaming.sh` | own mimo2-src ×2 | MXFP4 source-checkpoint streaming: expert-pick tolerance, budget, cache preload. |
-| `tests/mimo2/test_mimo_source_refusals.py` | host | Raw-source refusals without loading weights. |
-| `tests/mimo2/test_dump_mimo_v2_fixtures.py` | herm | Contract of the mimo_v2 oracle dumper. |
 
 ### Web UI (node; `needs=playwright` scripts skip without Chromium)
 
@@ -333,15 +318,11 @@ CPU/GPU, no server), `live:<profile>` (attaches to a shared boot), `own <pack> �
 | `tests/qwen4/build_qwen_preprocess_fixture.py`, `tests/qwen4/build_qwen_vision_fixture.py` | Qwen preprocessing / vision parity fixtures. |
 | `tests/verify_qwen_stq_trunk.py` | Checks a `bento pack --trunk stq` pack against its source. |
 | `tests/qsa_nax_precision.py` | Float64 oracle for the stock and NAX QSA gather kernels. |
-| `tests/glm5/dump_glm5_layer_fixture.py`, `tests/glm5/dump_glm5_mla_fixture.py`, `tests/glm5/dump_glm5_vision_fixture.py` | GLM layer, MLA and vision oracles. |
 | `tests/dsv41/dump_dsv41_fixtures.py`, `tests/dsv41/dump_dsv41_template_cases.py`, `tests/dsv41/dump_dsv41_token_map.py`, `tests/dsv41/dump_dsv41_vision_fixtures.py` | DeepSeek-V4.1 model, chat-template, Engram token-map and vision oracles. |
 | `tests/dump_dsv41_expert_fixture.py` | Oracle for the encoder's DeepSeek routed-expert reader. |
 | `tests/build_dsv41_stq_tiny.py`, `tests/build_dsv41_kld_prompts.py` | Tiny DeepSeek STQ pack (`DSV41_STQ_TINY`) / DeepSeek KLD prompt files. |
-| `tests/dump_hy4_fixtures.py`, `tests/dump_hy4_template.py` | Hy4-Flash model oracle / chat-template reference. |
 | `tests/dump_step5_fixtures.py`, `tests/dump_step5_template.py` | Step-5-Preview model oracle / chat-template reference. |
 | `tests/dump_mistral5_tiny.py`, `tests/dump_mistral5_template.py` | Tiny Mistral 5 checkpoint (`MISTRAL5_TINY`) / mistral_common template reference. |
-| `tests/mimo2/dump_mimo_v2_fixtures.py`, `tests/mimo2/dump_mimo_v2_mtp_fixtures.py`, `tests/mimo2/dump_mimo_vision_fixtures.py`, `tests/mimo2/prepare_mimo_stream_fixture.py` | MiMo model, MTP and vision oracles / tiny mixed-precision streaming pack. |
-| `tests/dump_dflash_fixtures.py`, `tests/dump_dflash2_fixtures.py` | DFlash / DFlash2 drafter oracles. |
 | `tests/dump_pair1_fixtures.py`, `tests/dump_pair1_search_fixtures.py`, `tests/dump_encoder_pinpass_fixture.py`, `tests/check_pair1_window_air.py` | EXL3/PAIR1 tile and encoder search fixtures; PAIR1 window specialization check of emitted Metal. |
 
 ### Libraries (tier lib: sourced or imported)

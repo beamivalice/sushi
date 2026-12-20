@@ -3,7 +3,7 @@
 Recorded speed numbers the team inherits: measurement method, roofline, shared EXL3/Cooler kernel timings, energy-per-token baseline, and release ladders. Before any A/B, look up the matching baseline here and inherit it (Team process in [AGENTS.md](../AGENTS.md)); every new baseline lands here with its commit, binary stamp, QoS, and lock in the same landing.
 
 Index: [AGENTS.md](../AGENTS.md#docs-index). Related: [process-measurement](process-measurement.md), [process-ubench](process-ubench.md), [quality-kld](quality-kld.md), [engine-kernels](engine-kernels.md), [engine-exl3-experts](engine-exl3-experts.md), [benchmarks.md](../benchmarks.md).
-Per architecture: [qwen4-perf](qwen4-perf.md), [mimo2-perf](mimo2-perf.md), [glm5-perf](glm5-perf.md), [dsv41-arch](dsv41-arch.md), [hy4-flash-arch](hy4-flash-arch.md), [mistral5-arch](mistral5-arch.md).
+Per architecture: [qwen4-perf](qwen4-perf.md), [dsv41-arch](dsv41-arch.md), [mistral5-arch](mistral5-arch.md), [step5-arch](step5-arch.md).
 
 ## How to read these tables
 

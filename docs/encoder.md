@@ -14,14 +14,14 @@ Index: [AGENTS.md](../AGENTS.md#docs-index). Related: [quality-kld](quality-kld.
 
 | Command | Purpose |
 |---|---|
-| `pack` | Convert a source checkpoint (`qwen4_exp`/`qwen4_moe`, `mimo_v2`, `glm5_next`, `deepseek_v41`, `hy_v4_flash`, `step5_vl`/`step5`) into a Sushi STQ pack |
+| `pack` | Convert a source checkpoint (`qwen4_exp`/`qwen4_moe`, `deepseek_v41`, `step5_vl`/`step5`) into a Sushi STQ pack |
 | `quant` | Architecture-agnostic STQ quantizer for any 2D/3D `.safetensors` file or directory (`SPEC1` or `PAIR1`) |
 | `dequant` | Reconstruct STQ `.safetensors` back to `bf16`, `f16`, or `f32` |
 | `verify` | Measure per-tensor and element-weighted NMSE + compression ratio of STQ `.safetensors` vs source |
 | `fold loop` | Fold a LoRA loop adapter into a DeepSeek-V4.1 or Qwen4 pack's core/coda trunk (`folded_trunk.safetensors`) |
 | `fold dspark` | Fold a DSpark LoRA adapter into a DeepSeek-V4.1 pack's MTP drafter (`folded_dspark.safetensors`) |
 | `tune` | E2E KL tuning of selected pack tensors against a captured teacher plan (DeepSeek-V4.1, Mistral 5) |
-| `vision` | Quantize a Hy4-Flash or Step-5 pack's vision tower to affine 8 (`model-vision.safetensors`) |
+| `vision` | Quantize a Step-5 pack's vision tower to affine 8 (`model-vision.safetensors`) |
 | `pack-mistral5` | Convert a Mistral 5 checkpoint to `mistral5_lossless_v1` (FAST6-G1/FAST8 dense + lossless MXFP4 UE8M0 experts) |
 | `pack-mistral5-stq` | Pack Mistral 5 PAIR1 experts (`mistral5_stq_v1`, default 2.00 bpw) with FAST6-G1 trunk/embed/head and FAST8 vision |
 | `probe-mistral5-stq` | Estimate full-pack KLD from committed PAIR1 shards via GPU `sushi kld compare` |
@@ -38,7 +38,7 @@ bento pack --model <source dir> --out <pack dir> [options]
 
 | Flag | Default | Meaning |
 |---|---|---|
-| `--model <dir>` | required | Source checkpoint (BF16, FP8 block, or MXFP4); `qwen4_exp`/`qwen4_moe`, `mimo_v2`, `glm5_next`, `deepseek_v41`, `hy_v4_flash`, `step5_vl`/`step5` only (Mistral 5 uses `pack-mistral5*`) |
+| `--model <dir>` | required | Source checkpoint (BF16, FP8 block, or MXFP4); `qwen4_exp`/`qwen4_moe`, `deepseek_v41`, `step5_vl`/`step5` only (Mistral 5 uses `pack-mistral5*`) |
 | `--out <dir>` | required | New pack directory; refused if non-empty unless `--resume` |
 | `--experts-k <K>` | `2.5` | Routed-expert rate in bpw: `1.5..4` for `pair1`, `1.5..8` for `spec1`, in `0.125` steps; fallback rate for layers omitted by `--rate-plan` |
 | `--rate-plan <file>` | none | JSON (`exls-rate-plan-1`) per-expert `gate_up` and `down` rates per layer; writes [rate groups](#rate-groups) |
@@ -46,17 +46,17 @@ bento pack --model <source dir> --out <pack dir> [options]
 | `--expert-codebook-table <name>` | auto | `pair1-w16-v1` (default for `pair1`), `spec1-w16`, or `spec1-w15` |
 | `--trunk-codebook spec1` | `spec1` | With `--trunk stq`, trunk and `lm_head` codec (only `spec1` accepted) |
 | `--trunk-codebook-table <name>` | `spec1-w15` | With `--trunk stq`, trunk table (only `spec1-w15` accepted) |
-| `--trunk-k 4\|5\|6` | `4` (Hy4/Step-5: `6`) | With `--trunk stq`, trunk bank rate (`n = 64, 80, 96`); `lm_head` (and Hy4/Step-5 `embed_tokens`, Step-5 untied MTP head) stays K6. Always requires `--trunk stq` |
-| `--drafter-k 4\|5\|6` | trunk's | Hy4-Flash (DFly2) and DeepSeek-V4.1 (DSpark trunk) only (`DrafterKUnsupported` elsewhere) |
+| `--trunk-k 4\|5\|6` | `4` (Step-5: `6`) | With `--trunk stq`, trunk bank rate (`n = 64, 80, 96`); `lm_head` (and Step-5 `embed_tokens`, untied MTP head) stays K6. Always requires `--trunk stq` |
+| `--drafter-k 4\|5\|6` | trunk's | DeepSeek-V4.1 (DSpark trunk) only (`DrafterKUnsupported` elsewhere) |
 | `--drafter-experts-k <K>` | `2` | DeepSeek-V4.1 only (`DrafterExpertsKDsv41Only`): DSpark routed experts on PAIR1 grid `1.5..4` in `0.125` steps |
 | `--window <12..16>` | `16` | SPEC1 trellis search window |
 | `--pair1-window <16\|18\|16+18\|auto>` | `16` | PAIR1 window (`18` requires `K2.75..4`; `16+18`/`auto` uses W16 through `K2.875` and W18 from `K3` per bank) |
 | `--calib <file>` | built-in mix | Calibration text (default: 64k tokens, half WikiText-103 raw, half `src/bento/calib/code.txt`) |
 | `--calib-tokens <n>` | `65536` | Calibration token count (`>= 2048`) |
 | `--calib-ids <file>`, `--calib-windows <file>` | none | Pre-tokenized u32 LE ids + JSON `lengths` array; replaces `--calib` |
-| `--capture <dir>` | none | DeepSeek-V4.1 (required), Hy4-Flash, and Step-5: `calib/` directory of a layer-major capture |
-| `--synthetic-codes` | off | Hy4-Flash and Step-5 only: dev pack with random codes and RMS-matched scales (no search; stamps `"synthetic": true`) |
-| `--identity-hessian` | off | Hy4-Flash and Step-5 only: LDLQ + Metal trellis search against `H = I` (no capture) |
+| `--capture <dir>` | none | DeepSeek-V4.1 (required) and Step-5: `calib/` directory of a layer-major capture |
+| `--synthetic-codes` | off | Step-5 only: dev pack with random codes and RMS-matched scales (no search; stamps `"synthetic": true`) |
+| `--identity-hessian` | off | Step-5 only: LDLQ + Metal trellis search against `H = I` (no capture) |
 | `--embed-bits 4\|8` | `4` | DeepSeek-V4.1 only: affine embedding bits (group 64) |
 | `--fisher-dir <dir>` | none | Per-layer `fisher-LL.npz` output Fishers for [Fisher-weighted scales](#fisher-and-target) |
 | `--fisher-swiglu` | off | DeepSeek-V4.1 backbone only: local gate/up sensitivity from capture (with `--fisher-dir`, requires `--fisher-down-only`) |
@@ -72,7 +72,7 @@ bento pack --model <source dir> --out <pack dir> [options]
 | `--factor-precision 64\|32` | `64` | Hessian block-LDL: `64` on CPU in f64 (default/oracle), `32` on Metal GPU in f32 (changes pack bytes) |
 | `--pair1-i8-aware blend\|pure\|off` | `blend` | PAIR1 objective: FP16/INT8 midpoint (`blend`), INT8 only (`pure`), or legacy FP16 (`off`); changes pack bytes and resume key |
 | `--pin-pass <16..128>` | `64` | Pass-0 positions each side of wrap (multiple of 16; `128` = full pass; PAIR1 counts `A/2` pairs; changes pack bytes) |
-| `--layer-cooldown <s>` | `0` | Generic driver only (Qwen/GLM/MiMo): idle seconds after each written layer (does not affect bytes or resume key) |
+| `--layer-cooldown <s>` | `0` | Generic driver only (Qwen): idle seconds after each written layer (does not affect bytes or resume key) |
 | `--cpu-threads <n>` | all cores | Cap on encoder CPU worker pools (`>= 1`; does not affect bytes) |
 | `--single-buffer` | off | DeepSeek-V4.1 only: disable inter-layer double-buffered trunk prep and async shard writes (lower RAM; same bytes) |
 | `--resume` | off | Continue an interrupted conversion in `--out` |
@@ -91,7 +91,7 @@ written as STQ (`pair1` or `spec1`); the trunk (`model-trunk-{N}.safetensors`) i
 Every expert shard carries engine stamps (`format`, `k`, `codebook`, `window`, plus `tile_order` for pair-major) and
 provenance (`encoder`, `quantizer`, `global_scale_search`, `calib_sha256`, `calib_tokens`, `hessian_min_rows`, and
 `pin_pass` when `!= 128`). `config.json`'s `expert_quant` records the same plus pack-wide keys (`rate_plan_sha256`,
-`out_scales_mode`, `target`, `trunk`). Own-writer STQ drivers (DeepSeek-V4.1, Hy4-Flash, Step-5) write pair-major
+`out_scales_mode`, `target`, `trunk`). Own-writer STQ drivers (DeepSeek-V4.1, Step-5) write pair-major
 routed shards, SPEC1 trunk shards, and `pack_revision` stamps.
 
 <a id="rate-groups"></a>
@@ -182,23 +182,6 @@ embedding (`--embed-bits 4|8`, group 64), and DSpark stages from `dspark-in-37..
 `--drafter-experts-k` default `2`). Engram shards are copy-on-write cloned as `engram-model-*`. `convert-progress.json`
 and `.dspark/` are deleted after `config.json` publishes. `SUSHI_ENCODER_DSV41_LAYERS=0,5` converts a subset for timing.
 
-<a id="hy4-flash"></a>
-### Hy4-Flash (`src/bento/arch/hy4.zig`)
-
-Writes the [Hy4-Flash STQ layout](pack-format.md#hy4-stq): pair-major PAIR1 (or SPEC1) routed rate groups
-(`model-layer-LL`, splitting source `gate_up_proj` into gate `0..I` / up `I..2I` and permuting router + correction
-bias), SPEC1 `spec1-w15` K6 trunk (`model-trunk-LL`), DFly2 drafter (`model-dfly`, `--drafter-k`), K6 embedding and
-head (`model-globals`), and copy-on-write `engram-model-*` (`EngramCloneFailed` across volumes). Requires exactly one
-code source (`Hy4NeedsCodes` otherwise):
-- `--capture <calib dir>`: validates every MoE layer's routes/rows (`mlp-in-LL.{bf16,f32}`, `route-LL.u16`) and
-  `trunk-LL`/`trunk-head` sums up front; computes clamped SwiGLU down Hessians; embedding and DFly2 use `H = I`. End-to-end
-  test: `tests/test_hy4_capture_convert.sh`.
-- `--synthetic-codes` or `--identity-hessian`: dev/fixture packs without a capture.
-
-Same-shape trunk banks batch across layers (up to 24 GiB working memory) for GPU utilization without changing bytes.
-`--resume` validates `pack_revision` and `tile_order` on existing shards; `SUSHI_ENCODER_HY4_LAYERS=<L,...>` converts a
-subset.
-
 <a id="step5"></a>
 ### Step-5 (`src/bento/arch/step5.zig`)
 
@@ -218,11 +201,11 @@ uses post-SiLU clamped SwiGLU `limit = 7` for down Hessians), `--identity-hessia
 bento vision --pack <pack> --out <dir>
 ```
 
-Creates a copy of a Hy4-Flash or Step-5 pack whose vision tower is quantized to affine 8 in `model-vision.safetensors`
-using pure-Zig SIMD (`src/bento/codecs/affine.zig`, bit-for-bit identical to MLX affine-8), cloning all untouched files
+Creates a copy of a Step-5 pack whose vision tower is quantized to affine 8 in `model-vision.safetensors`
+using pure-Zig SIMD (`src/bento/codecs/affine.zig`), cloning all untouched files
 copy-on-write on the same volume (`CloneFailed` across volumes) and stamping `vision_quant` in `config.json`
-([Hy4](pack-format.md#hy4-vision-affine8), [Step-5](pack-format.md#step5-stq)). Refusals:
-`ArchitectureNotConvertible`, `Hy4NoVisionTower` / `Step5NoVisionTower`, `VisionAlreadyAffine`, `VisionShardExists`,
+([Step-5](pack-format.md#step5-stq)). Refusals:
+`ArchitectureNotConvertible`, `Step5NoVisionTower`, `VisionAlreadyAffine`, `VisionShardExists`,
 `IndexMissing`, `VisionMatrixShape`, `OutputNotEmpty`.
 
 ## Generic STQ (`bento quant`, `dequant`, `verify`) and `bento fold`

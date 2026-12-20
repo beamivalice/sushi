@@ -5,11 +5,11 @@ The encoder core is [engine-exl3-encoder](engine-exl3-encoder.md). Any change he
 
 Index: [AGENTS.md](../AGENTS.md#docs-index). Related: [encoder](encoder.md),
 [engine-exl3-experts](engine-exl3-experts.md), [quality-kld](quality-kld.md),
-[qwen4-arch](qwen4-arch.md), [mimo2-arch](mimo2-arch.md).
+[qwen4-arch](qwen4-arch.md), [dsv41-arch](dsv41-arch.md), [mistral5-arch](mistral5-arch.md), [step5-arch](step5-arch.md).
 
 Key readers: `src/expert_store.zig`, `src/pack_index.zig`, `src/pack_stamp.zig`, `src/trunk_stq.zig`,
 `src/exl3/{pack,root,codebook_tables,expert_exl3,layout}.zig`, `src/repack.zig`, `src/repack_stamp.zig`,
-`src/model_weights.zig`, and per-architecture loaders (`dsv41`, `qwen4`, `hy4flash`, `step5`, `mimo2`, `mistral5`).
+`src/model_weights.zig`, and per-architecture loaders (`dsv41`, `qwen4`, `step5`, `mistral5`).
 
 ## Routed-expert tensors
 
@@ -23,7 +23,7 @@ axis 0:
 | `<prefix>.layers.{L}.mlp.switch_mlp.{P}.svh` | `F16` | `[E, out]` |
 
 - **Prefixes (`src/exl3/pack.zig` `EXL3_PREFIXES`):** `language_model.model` (`qwen4_exp`/`qwen4_moe`), `model`
-  (`mimo_v2`, `deepseek_v41`, `hy_v4_flash`, `step5_vl`), `model.language_model` (`glm5_next`).
+  (`deepseek_v41`, `step5_vl`).
 - **Rate `K = n / 16`:** `n` is the packed halfwords per 256-weight tile; even `n ∈ [16, 128]` (`K1..K8`) admits.
   Weight `t`'s codeword is the configured window ending at `((t + 1) * n) >> 4`. Per-tensor rates are read from the
   trellis shape; a shard narrower than `expert_quant.k` is over-billed rather than refused, while a wider shard refuses.
@@ -175,26 +175,6 @@ Contiguous expert runs per layer, each with its own `(gate, up, down)` rates rea
 - Off-grid/small tensors (`in_proj_{a,b}`, HC mixes, routers, PLE `key`/`value`, `mtp.fc_*`, `embed_tokens`, norms)
   stay as stored. Refusals: `TrunkQuantMissing`, `TrunkStqLayout`, `Exl3CodebookTableRateMissing`.
 
-<a id="hy4-stq"></a>
-### Hy4-Flash STQ (`hy_v4_flash`)
-
-- **Routed experts (`model-layer-LL.safetensors`):** `pair_major`-only `.gN.{trellis_pm,suh,svh}` (pack-order `.trellis`
-  refused), `expert_quant` PAIR1 (`pair1-w16-v1`, w16). Source fused `gate_up_proj` is split (`gate` rows `0..I`, `up`
-  `I..2I`, latent `L = 1536`); router `mlp.gate.weight` and `e_score_correction_bias` follow group order;
-  `swiglu_limit = 10`.
-- **Trunk, drafter, head, embedding (`trunk_quant` SPEC1 `spec1-w15` K6; optional `drafter_quant`):** 128-grid trunk
-  linears (`model-trunk-LL`), DFly2 drafter (`model-dfly`), `lm_head` and `model.embed_tokens` (`model-globals`,
-  embedding oriented `[dim/16, vocab/16, 96]` so gather decodes the 128-id output block). `kv_a_proj_with_mqa` (576),
-  `confidence_head`, norms, sinks, iHC f32 tensors, indexer, and Engram (`engram-<shard>` clones, `"engram_tables": "bf16"`)
-  stay as stored. Shards carry `pack_revision`, `synthetic`, and `hessian` (`none`|`identity`|`capture`).
-- <a id="hy4-vision-affine8"></a>**Vision tower at affine 8 (`bento vision`):** moves `vit.*` into
-  `model-vision.safetensors` (rewriting `model-globals` without them). Affine matrices (`hy4_census.visionAffine`,
-  including merger `perceive.proj.{0,2}` flattened `[out, C·kh·kw]`) are stored as U32/BF16/BF16 triples at the widest
-  group in `{128, 64, 32}` dividing width (`128` on release `1152`; `32` on tiny). Matrices indivisible by the group
-  (27 `vit.layers.N.mlp.dense_4h_to_h.weight`, input `4304`) stay BF16 and must be listed verbatim in
-  `config.json` `vision_quant.bf16_kept` (release tower: 933.3 MB BF16 -> 630.4 MB affine 8). Refusals:
-  `UnsupportedHy4Config`, `Hy4VisionTensorFormat`.
-
 <a id="step5-stq"></a>
 ### Step-5 STQ (`step5_vl` / `step5`)
 
@@ -208,14 +188,6 @@ Contiguous expert runs per layer, each with its own `(gate, up, down)` rates rea
 - **Vision tower (`bento vision`):** moves `vision_model.*` and `vit_large_projector.weight` into
   `model-vision.safetensors`, quantizing all 191 eligible matrices at `visionGroup(width)` (`128` on release, `0` kept
   BF16) and stamping `vision_quant`.
-
-### Stored-affine trunk linears (`mimo_v2`)
-
-MiMo packs may store any subset of `self_attn.o_proj`, `lm_head`, and `model.embed_tokens` as MLX affine triples
-(`weight` U32 `[out, in * bits / 32]`, `scales`/`biases` BF16 `[out, in / group_size]`; `bits ∈ {2,3,4,5,6,8}`,
-`group_size ∈ {32,64,128}` solved from shapes). Served directly with zero load-time quantization; `trunk_quant` refuses
-(`UnsupportedMimoV2Config`), incomplete triples refuse (`AffineTrunkIncomplete`), bad shapes refuse
-(`MimoTensorShapeMismatch`).
 
 ### Mistral 5 (`mistral5_lossless_v1` & `mistral5_stq_v1`)
 
@@ -285,8 +257,7 @@ Safetensors `__metadata__` string keys read by the engine (`pack_index.validateS
 | `window` | Codeword width (`12`, `15`, `16`, `18`, `16+18`) |
 | `tile_order` | `pair_major` on `trellis_pm` shards; absent on pack-order shards |
 
-Disagreement refuses before upload (`Exl3ShardStampMismatch`); unstamped legacy shards are admitted. Checked via
-`pack_index.validateExl3Catalog` for `PackLayout.stamped` archs (`mimo_v2`, `glm5_next`); `validateTileOrderCatalog`
+Disagreement refuses before upload (`Exl3ShardStampMismatch`); unstamped legacy shards are admitted. `validateTileOrderCatalog`
 runs across all `.exl3_k4` packs. Stored-affine shards stamp `format: affine`, `bits`, `group_size`.
 
 <a id="expert-cache-profile"></a>
@@ -316,7 +287,7 @@ Neither sidecar touches a shard, so adding one requires no re-stamp.
   [quality-kld](quality-kld.md)), never byte-identity against an affine pack.
 - **Universal loader rules:**
   - Expert layout solves from packed shapes (`src/expert_store.zig`); affine bits outside `{2,3,4,5,6,8}` refuse at
-    parse; MiMo EXL3 gate and up rates must match per layer (`Exl3GateUpRateMismatch`).
+    parse.
   - Quant modes resolve per weight from scales dtype (`fp8` vs `affine`); dense checkpoints load without `.scales`.
   - A table may be quantized only where the reader has a quantized-gather path.
   - When two shards hold the same tensor name, `CheckpointCatalog` loads from the shard named in the index.

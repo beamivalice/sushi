@@ -1,8 +1,8 @@
-# Engine: speculative decoding (MTP, block drafters, and DFlash2)
+# Engine: speculative decoding (MTP and block drafters)
 
-How Sushi runs speculative decoding across three strictly separated paradigms (`SpecParadigm`): autoregressive MTP heads (`qwen4`, `mimo2`), shared `drafter_round.Rounds` + `group_sched.Runtime` drafters (`dsv41` DSpark, `hy4flash` DFly2, `step5` MTP-3, `mistral5` MTP), and legacy 1.x DFlash2 (`glm5`, `qwen4`, `mimo2`).
+How Sushi runs speculative decoding across two strictly separated Cooler paradigms (`SpecParadigm`): autoregressive MTP heads (`qwen4`) and shared `drafter_round.Rounds` + `group_sched.Runtime` drafters (`dsv41` DSpark, `step5` MTP-3, `mistral5` MTP).
 
-Index: [AGENTS.md](../AGENTS.md#docs-index). Related: [qwen4-arch](qwen4-arch.md), [mimo2-mtp](mimo2-mtp.md), [dsv41-arch](dsv41-arch.md), [hy4-flash-arch](hy4-flash-arch.md), [step5-arch](step5-arch.md), [mistral5-arch](mistral5-arch.md), [engine-prefix-cache](engine-prefix-cache.md#spec-state).
+Index: [AGENTS.md](../AGENTS.md#docs-index). Related: [qwen4-arch](qwen4-arch.md), [dsv41-arch](dsv41-arch.md), [step5-arch](step5-arch.md), [mistral5-arch](mistral5-arch.md), [engine-prefix-cache](engine-prefix-cache.md#spec-state).
 
 ## Code map
 
@@ -14,22 +14,18 @@ Index: [AGENTS.md](../AGENTS.md#docs-index). Related: [qwen4-arch](qwen4-arch.md
 | `src/spec/commit.zig`, `src/spec/decode_state.zig`, `src/spec/logprobs.zig` | Shared commit/stop-prefix/pad-cut/acceptance helpers, unified `SpecState` decode telemetry, exact f64 logprobs |
 | `src/spec_kind.zig`, `src/spec_cost_gate.zig`, `src/spec_commit.zig`, `src/spec_types.zig`, `src/spec_stats.zig` | Compatibility re-exports of `src/spec/*`, generator-shared runtime structs (`CommittedArgmax`, `MtpHistStash`, `MtpPreDraft`), and metrics counters |
 | `src/arch/drafter.zig` | Rank-1 zero-`anytype` `Drafter` (`MtpHeadRef`) and `DraftCache` (`MtpCacheRef`) unions over enabled archs (`usesDrafterRounds`, `kind`, `costSurface`, `dflashCostLadder`, `draftShortlist`) |
-| `src/arch/spec_dispatch.zig` | Rank-6 speculation lifecycle dispatch keeping autoregressive MTP, `drafter_round` drafters, and legacy DFlash2 strictly split (`nextMtp`, `nextDrafterRound`, `nextDflash`, think-bound resume/caps, stats) |
-| `src/mtp.zig`, `src/mtp_policy.zig`, `src/mtp_round.zig`, `src/mtp_tick.zig`, `src/mtp_plan.zig`, `src/mtp_depth_bounds.zig` | Autoregressive MTP machinery (`qwen4`/`mimo2`): EV planning, adaptive serial, depth bounds, round build/verify, solo/grouped ticks |
+| `src/arch/spec_dispatch.zig` | Rank-6 speculation lifecycle dispatch keeping autoregressive MTP and `drafter_round` drafters strictly split (`nextMtp`, `nextDrafterRound`, think-bound resume/caps, stats) |
+| `src/mtp.zig`, `src/mtp_policy.zig`, `src/mtp_round.zig`, `src/mtp_tick.zig`, `src/mtp_plan.zig`, `src/mtp_depth_bounds.zig` | Autoregressive MTP machinery (`qwen4`): EV planning, adaptive serial, depth bounds, round build/verify, solo/grouped ticks |
 | `src/mtp_acceptance.zig`, `src/mtp_lookup.zig`, `src/mtp_qmv.zig`, `src/mtp_dense_rows.zig`, `src/mtp_group_planner.zig`, `src/mtp_group_cost.zig`, `src/round_cost.zig` | Host exact acceptance (`exactPrefix`), prompt-lookup index, M=1-exact qmv/dense rows, Qwen group verify planner, measured per-width/KV round-cost table |
-| `src/drafter_round.zig`, `src/drafter_rows.zig`, `src/group_sched.zig` | Shared `Rounds(A)` draft/verify/finish/rollback loop, solo width/cost policy, and grouped `Runtime(Traits)` for `dsv41`, `hy4flash`, `step5`, `mistral5` |
-| `src/dflash.zig`, `src/dflash_round.zig`, `src/dflash_policy.zig` | Legacy 1.x `.dflash2` runner (`qwen4`, `mimo2`), confidence/cost gate (`DFLASH_GATE_WARMUP = 8`, `MAX_ROWS = 16`) |
-| `src/<arch>/*_{drafter,mtp,dspark}*.zig` | Per-arch drafters: `qwen4` (in-checkpoint MTP + DFlash2), `mimo2` (3-head MTP + DFlash2), `glm5` (native DFlash2), `dsv41` (DSpark), `hy4flash` (DFly2), `step5` (MTP-3), `mistral5` (MTP) |
+| `src/drafter_round.zig`, `src/drafter_rows.zig`, `src/group_sched.zig` | Shared `Rounds(A)` draft/verify/finish/rollback loop, solo width/cost policy, and grouped `Runtime(Traits)` for `dsv41`, `step5`, `mistral5` |
+| `src/<arch>/*_{drafter,mtp,dspark}*.zig` | Per-arch drafters: `qwen4` (in-checkpoint MTP), `dsv41` (DSpark), `step5` (MTP-3), `mistral5` (MTP) |
 
 ## Architecture matrix
 
 | Arch | Drafter (`Kind`) | Runner | Max verify rows | Default / streamed MTP |
 |---|---|---|---|---|
-| `qwen4` | In-checkpoint QSA+MoE MTP (`.mtp`) + `.dflash2` | `mtp_round` / `mtp_tick` (`dflash_round`) | `MAX_DEPTH + 1` (9; 8 on non-NAX STQ) | On; streamed resident on `.exl3_k4` |
-| `mimo2` | 3 trained heads (`.mtp`) + `.dflash2` | `mtp_round` (`dflash_round`) | `MIMO_VERIFY_ROWS_MAX` (8) | On; resident only ([mimo2-mtp](mimo2-mtp.md)) |
-| `glm5` | Native `.dflash2` | `glm5_generate.nextGlmDflash` | Arch-configured | DFlash2 when `--drafter`; streamed off |
+| `qwen4` | In-checkpoint QSA+MoE MTP (`.mtp`) | `mtp_round` / `mtp_tick` | `MAX_DEPTH + 1` (9; 8 on non-NAX STQ) | On; streamed resident on `.exl3_k4` |
 | `dsv41` | DSpark block drafter (`.dspark`) | `drafter_round.Rounds` + `group_sched.Runtime` | `dsv41_config.ring_slack` | On; streamed resident on `.exl3_k4`, `.mxfp4_w123`; supports grammar |
-| `hy4flash` | DFly2 block drafter (`.dfly2`) | `drafter_round.Rounds` + `group_sched.Runtime` | 16 | On; streamed resident on `.exl3_k4`, `.bf16_fused` |
 | `step5` | Native MTP-3 (`.mtp`, `uses_drafter_rounds`) | `drafter_round.Rounds` + `group_sched.Runtime` | 4 (up to 3 drafts) | On; streamed resident on `.exl3_k4`, `.bf16_split` |
 | `mistral5` | Native 1-MoE MTP (`.mtp`, `uses_drafter_rounds`) | `drafter_round.Rounds` + `group_sched.Runtime` | 8 (`exactVerifyRows`: 4 Flash PAIR1 G17; G17 ragged/hybrid capped by `exactLosslessRowsG17(naxMinRows(), top_k)`; 8 Nano/raw/SIMD; `checkpoint_depth = 3`, `depth = 7`; early-stop `cum_p < 0.20` / `step_p < 0.28` NAX, `0.30` / `0.38` off-NAX) | On; streamed resident on `.mxfp4_w12`, `.mxfp4_w12_ragged`, `.pair1_w12` |
 
@@ -39,7 +35,7 @@ Index: [AGENTS.md](../AGENTS.md#docs-index). Related: [qwen4-arch](qwen4-arch.md
 - `Drafter` (`src/arch/drafter.zig`) is a comptime union built from `registry.Tag` for every arch declaring a non-void `SpecTypes.Head`; `DraftCache` wraps per-request history. Shared code inspects `kind()`, `usesDrafterRounds()`, `batchesHeadRows()`, and cache drift hooks, never architecture names.
 - `spec_dispatch.zig` routes `nextMtp`, `nextDrafterRound` (compile-time checked for `blockDrafter() or uses_drafter_rounds`), and `nextDflash` (`DrafterUnsupported` if `.dflash2` is absent from `kinds`).
 - Launch options (`--no-mtp-lookup`, `--max-mtp-ctx`) copy into `Generator.opts` (`spec/types.SpecRoundOpts`) at request start; rounds never read globals.
-- **Opt-out & weight skipping**: `--no-mtp` / `"mtp": false` / `enable_mtp: false` disable speculation. On archs with `skips_mtp_weights_when_off` (`qwen4`, `step5`, `mistral5`) plus `mimo2`/`dsv41`/`hy4flash`, MTP/drafter tensors are never loaded when disabled (`drop_mtp`), and per-request `enable_mtp: true` cannot re-enable an unloaded head.
+- **Opt-out & weight skipping**: `--no-mtp` / `"mtp": false` / `enable_mtp: false` disable speculation. On archs with `skips_mtp_weights_when_off` (`qwen4`, `step5`, `mistral5`) plus `dsv41`, MTP/drafter tensors are never loaded when disabled (`drop_mtp`), and per-request `enable_mtp: true` cannot re-enable an unloaded head.
 - **Qwen4 head state**: `Qwen4Mtp` runs QSA+MoE over the pre-mixer stream `[B, L, hc*hidden]`; per-request `Qwen4MtpState` swaps onto the module via `qwen4MtpActivate` before every touch (allowing concurrent non-exclusive MTP slots; `qwen4MtpResetOwned` spares sibling owners on `QsaHistoryGap` retry).
 
 <a id="spec-verify-invariant"></a>
@@ -69,7 +65,7 @@ Index: [AGENTS.md](../AGENTS.md#docs-index). Related: [qwen4-arch](qwen4-arch.md
 - **Pricing & ceiling**: rounds are priced strictly by their own tick wall time (excluding scheduler gaps; `[mtp-planner-stats] max_gap_ms` is diagnostic `Slot.decode_ns` delta only). Any chosen shape whose `mean + 2σ` exceeds `sched_policy.STALL_CEILING_MS` (250 ms) is refused.
 - **Standing probes**: probes are refused only by standing prices (`MIN_SAMPLES` fresh rounds within `RESEED_GAP`), never by priors or single outliers; refused probes end calibration (`CALIBRATION_DONE`) to prevent prime-refuse loops. Fallback past `mtpCrowdThresholdFor` decodes plain (`mtp_plain_tick`).
 
-### Shared `drafter_round` & `group_sched` (`dsv41`, `hy4flash`, `step5`, `mistral5`)
+### Shared `drafter_round` & `group_sched` (`dsv41`, `step5`, `mistral5`)
 
 - **Solo policy (`src/spec/planner.zig`, `src/spec/cost_model.zig`)**: `Calibration` maintains 12 online bins over `-log10(1 - conf)` (decay `KEEP = 0.97`; `identityCalibration` at offset 0, `tailCalibration` for `k >= 1`); `chooseRows` / `chooseTreeRows` pick the verify width maximizing expected tokens/cost (2% tie preference to cheaper width). `SoloCost` (`default_plain_ms = 28`, `prior_step = 9`, `default_draft_ms = 6`) adjusts smoothed plain cost by `[1/8, 8]` on probes and resets marginal slope bias on `> 10%` shifts; `SoloCostPriors.streamed` explicitly distinguishes streamed backoff from high-`step_ms` non-NAX resident priors (`>= 5 ms`) so resident loads stay on `EpisodeGate` (`min_loss_streak = 3` losing rounds: 1 → 2 → 4 → 8 → 16, clearing on a paying block).
 - **Grouped runtime (`src/group_sched.zig`)**: `CostPriors` supports linear or piecewise kernel-cliff modeling (`cliff_rows`, e.g. `16` on Nano PAIR1 G17 / `4` on Flash PAIR1 G17 via `mistral5_sched.costPolicyFor`), 5-sample rolling-median upward outlier winsorization (`outlier_cap_mult`), and coupon-collector MoE bandwidth decay (`moe_row_decay`, `moe_floor_frac`). Mistral 5 adds `cliffAwareDraftWidth` (avoiding wasted drafts across a measured kernel cliff), `shouldSkipPredraft` (with periodic exploration probes and `DraftScope.predraftGated`), `verifyGreedyBatchEligible` (`.fast6_g1` all-verifying batches `2 <= total <= 8`, `scope_greedy_ok`, `greedyHeadSupported()` via `Model.forwardGroupsGreedy`), and aligns grouped copy-drafting with `copyArm` and `drafterFixedRows`. `batchAllowsLmHeadNax` opts joined forwards (`total_rows > PROJECT_ROWS_MAX`) into NAX LM-head projection only when all slots are unseeded and genuinely stochastic (`allSlotsUnseededNonGreedy`).
@@ -80,7 +76,6 @@ Index: [AGENTS.md](../AGENTS.md#docs-index). Related: [qwen4-arch](qwen4-arch.md
 ## Draft shortlist & re-scoring
 
 - **Draft re-scoring (`buildRerankCoarse` / `rerankShortlist`)**: drafts shortlist top-32 on a coarse `lm_head` copy and re-score exactly from the mixer output (`StepWant.mixed`). Supports affine/MXFP, dense BF16, and 4D STQ trellis heads (`requantizeStqRows` + `rescoreStqTop32` over 32 fixed 128-column Hadamard blocks, `< 1.7%` of vocab, 3-bit default on 5-bpw+ / 2-bit on 3-bpw, billed via `billing/policy.rerankCoarseBill`).
-- **MiMo greedy trunk shortlist (`mimo2_shortlist.readout`)**: argmax-only forwards (greedy/top-1, no penalty/grammar/forced call, up to 16 rows; off for `kld`) score coarse top-32 through the full head identically on serial and verify (`SUSHI_LMHEAD_FULL=1` disables; `SUSHI_LMHEAD_SHORTLIST_AUDIT=1` counts misses).
 
 <a id="depth-range"></a>
 ## Depth range (`src/mtp_depth_bounds.zig`)
@@ -92,7 +87,7 @@ Index: [AGENTS.md](../AGENTS.md#docs-index). Related: [qwen4-arch](qwen4-arch.md
 <a id="lookup"></a>
 ## Prompt lookup inside the round (`src/mtp_lookup.zig`)
 
-- Enabled by default for `qwen4`, `mimo2`, and GLM DFlash2 (`--no-mtp-lookup` disables): matches last 3 committed tokens + `t1` agreeing `>= 8` tokens back in prompt/output without running a head forward. Matches under 32 tokens require agreement past a line break so unified diffs do not false-trigger.
+- Enabled by default for `qwen4` (`--no-mtp-lookup` disables): matches last 3 committed tokens + `t1` agreeing `>= 8` tokens back in prompt/output without running a head forward. Matches under 32 tokens require agreement past a line break so unified diffs do not false-trigger.
 - Drafts at most `min(8, mtpVerifyDraftsMax, --mtp-max-depth)` tokens (declined below `--mtp-min-depth`, in planner/batched-head rounds, or during adaptive serial).
 - Priced from `MtpCostSource` against the request's drafted-per-round EMA; lookup rounds never pollute EV/regime/cost-table state, apply pending `MtpHistStash`, and leave the next MTP round untimed. Greedy output is byte-identical to serial; sampled keeps target distribution (point-mass proposal accepted with probability `p`).
 - Logs `[mtp] prompt-lookup drafts engaged` and `[spec-stats] ... lookup=rounds/drafted/landed`. Driver: `tests/bench_mtp_lookup.sh`.
@@ -100,18 +95,18 @@ Index: [AGENTS.md](../AGENTS.md#docs-index). Related: [qwen4-arch](qwen4-arch.md
 <a id="round-cost-table"></a>
 ## Round cost table & <a id="adaptive-serial"></a>adaptive serial
 
-- **Live measurement (`src/round_cost.zig`)**: measures single-chunk round wall time per `(model, width, KV bucket)` (`SUSHI_MTP_COST_TABLE=0` uses prior only; `SUSHI_ROUND_COST_PERSIST=1` opts into persistence — always set `=0` on both arms for A/B). KV grids are per arch (`qwen4` to 256k, `mimo2` to 512k/768k). `[spec-stats] ... stalls=N/max_ms` counts rounds `> 2×` bucket median.
-- **Epoch isolation (`Generator.epoch_moved`)**: any prefill unit or cleanup moving the scheduler epoch suppresses timing/gate observations on the next decode tick across MTP, `drafter_round`, `group_sched`, and DFlash2 so async prefill tails never poison cost models.
+- **Live measurement (`src/round_cost.zig`)**: measures single-chunk round wall time per `(model, width, KV bucket)` (`SUSHI_MTP_COST_TABLE=0` uses prior only; `SUSHI_ROUND_COST_PERSIST=1` opts into persistence — always set `=0` on both arms for A/B). KV grids are per arch (`qwen4` to 256k). `[spec-stats] ... stalls=N/max_ms` counts rounds `> 2×` bucket median.
+- **Epoch isolation (`Generator.epoch_moved`)**: any prefill unit or cleanup moving the scheduler epoch suppresses timing/gate observations on the next decode tick across MTP, `drafter_round`, and `group_sched` so async prefill tails never poison cost models.
 - **Regime gate & EV surfaces**: compares two-chunk vs single-chunk at one base depth over `>= MTP_REGIME_MIN_SAMPLES` rounds. `MtpCostSurface` comes from `drafter.costSurface` (`QWEN4_STQ_NAX_SURFACE` calibrated to `flat_max = 6` on NAX; `QWEN4_STQ_SIMD_SURFACE` off NAX; `.generic` otherwise). `ev_seed` lives per loaded `Qwen4Mtp` (disabled when depth is pinned).
-- **Adaptive serial**: engages at `kv >= 32k` on `qwen4` and `kv >= 64k` on `mimo2` (`Facts.mtp_adaptive_min_kv`). Votes base width against measured serial when both table and 16-round window lose by `>= 5%` for 3 consecutive rounds; re-enters MTP when crossing into a new KV bucket.
+- **Adaptive serial**: engages at `kv >= 32k` on `qwen4` (`Facts.mtp_adaptive_min_kv`). Votes base width against measured serial when both table and 16-round window lose by `>= 5%` for 3 consecutive rounds; re-enters MTP when crossing into a new KV bucket.
 - **Telemetry**: `slot_outcome.finishSpec` records `Generator.specTotals` once on finish or cancel and logs one `[spec-stats]` line per request.
 
 ## Reproducibility, head KV/norms, and <a id="ple-defer"></a>deferred PLE
 
 - **Row-exactness**: STQ trunk projections match serial bit-for-bit per hardware arm (NAX vs SIMD; non-NAX STQ caps verify at 8 rows via `verifyRowsMax` to avoid sorted-GEMM divergence). Router and shared-expert gate run `mtp_dense_rows` at every width including serial. `tests/test_mtp_equivalence.sh` (`tests/test_mtp_equivalence_strict.py`) verifies strict byte equality against `--no-mtp`.
-- **Head KV & norms**: Qwen4 head KV is dense by default; `--mtp-head-kv-quant` adopts `--kv-quant` (sidecars of another scheme decline on restore; MiMo heads stay dense). Mistral 5's MTP head KV defaults to FP8 (`--mtp-head-kv-quant` is a no-op alias). Published packs carry folded head norms.
+- **Head KV & norms**: Qwen4 head KV is dense by default; `--mtp-head-kv-quant` adopts `--kv-quant` (sidecars of another scheme decline on restore). Mistral 5's MTP head KV defaults to FP8 (`--mtp-head-kv-quant` is a no-op alias). Published packs carry folded head norms.
 - **Deferred PLE leaf (`ForwardCtx.ple_defer`)**: `flushDeferredPle` fills the deferred PLE leaf before any eval in both `lazyForward` and MTP verify builds, and `pleClaimSpecCapture` claims the spec slot at build time so host token reads never serialize graph construction and captures never observe a zero PLE.
 
 ## Guards
 
-`tests/test_mtp_equivalence.sh`, `tests/test_mtp_adaptive.sh`, `tests/test_mtp_batched.sh`, `tests/test_mtp_batch_stops.py`, `tests/test_headless_spec_flags.sh`, `tests/qwen4/test_qwen4_mtp_head_persist.sh`, `tests/bench_mtp_lookup.sh`, `zig build test-host` (`spec/*`, `drafter_rows.zig`, `dflash_policy.zig`, `mtp_depth_bounds.zig`).
+`tests/test_mtp_equivalence.sh`, `tests/test_mtp_adaptive.sh`, `tests/test_mtp_batched.sh`, `tests/test_mtp_batch_stops.py`, `tests/test_headless_spec_flags.sh`, `tests/qwen4/test_qwen4_mtp_head_persist.sh`, `tests/bench_mtp_lookup.sh`, `zig build test-host` (`spec/*`, `drafter_rows.zig`, `mtp_depth_bounds.zig`).
