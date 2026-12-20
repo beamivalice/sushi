@@ -983,13 +983,13 @@ test "the 64 GB Sushi-STQ-2.75bpw recipe's bills at both GDN widths: 250000 cont
     const warm = bills_policy.WarmPrefix{ .mtp_on = true };
     // The load bill's context term is the narrowest rung; at this pack's weights the 59,000 MB ceiling admits
     // the 2048 rung. With the SSD tier up (the default) the prefill holds 3 checkpoints, not the 16 it captures.
-    try t.expectEqual(@as(u64, 7_907), bills_mlx.prefillNeededAtChunk(&cfg, 250_000, 32_000, 8, 512, warm) / mb);
-    try t.expectEqual(@as(u64, 9_577), bills_mlx.prefillNeededAtChunk(&cfg, 250_000, 32_000, 8, 2048, warm) / mb);
-    try t.expectEqual(@as(u64, 11_619), bills_mlx.prefillNeededAtChunk(&cfg, 250_000, 32_000, 8, 4096, warm) / mb);
+    try t.expectEqual(@as(u64, 7_457), bills_mlx.prefillNeededAtChunk(&cfg, 250_000, 32_000, 8, 512, warm) / mb);
+    try t.expectEqual(@as(u64, 9_127), bills_mlx.prefillNeededAtChunk(&cfg, 250_000, 32_000, 8, 2048, warm) / mb);
+    try t.expectEqual(@as(u64, 11_169), bills_mlx.prefillNeededAtChunk(&cfg, 250_000, 32_000, 8, 4096, warm) / mb);
     cfg.gdn_state_f32 = false;
-    try t.expectEqual(@as(u64, 7_704), bills_mlx.prefillNeededAtChunk(&cfg, 250_000, 32_000, 8, 512, warm) / mb);
-    try t.expectEqual(@as(u64, 9_375), bills_mlx.prefillNeededAtChunk(&cfg, 250_000, 32_000, 8, 2048, warm) / mb);
-    try t.expectEqual(@as(u64, 11_417), bills_mlx.prefillNeededAtChunk(&cfg, 250_000, 32_000, 8, 4096, warm) / mb);
+    try t.expectEqual(@as(u64, 7_254), bills_mlx.prefillNeededAtChunk(&cfg, 250_000, 32_000, 8, 512, warm) / mb);
+    try t.expectEqual(@as(u64, 8_925), bills_mlx.prefillNeededAtChunk(&cfg, 250_000, 32_000, 8, 2048, warm) / mb);
+    try t.expectEqual(@as(u64, 10_967), bills_mlx.prefillNeededAtChunk(&cfg, 250_000, 32_000, 8, 4096, warm) / mb);
 }
 
 test "an SSD tier bounds the checkpoints a Qwen prefill holds, at both GDN widths" {
@@ -1793,7 +1793,7 @@ test "bill pin: prefillMemoryNeeded" {
 
 test "bill pin: prefillTransientReserve and prefillTransientReserveAtKv" {
     try fixtures.pinConfigs("prefillTransientReserve", &.{
-        913670144,  2007965696, 3841163264,  5598519296,  912621568,  1751965696, 3832774656,  5342519296,
+        913670144,  1919737856, 3841163264,  5510291456,  912621568,  1751965696, 3832774656,  5342519296,
         1641361120, 1847799520, 6463500000,  6660108000,  1814295680, 1814295680, 6626604160,  6626604160,
         1637207552, 1701999104, 5399432704,  5462045184,  1635074560, 1747620352, 5397070336,  5505716736,
         1657405440, 1657405440, 10465443840, 10465443840, 1657405440, 1657405440, 10465443840, 10465443840,
@@ -1810,7 +1810,7 @@ test "bill pin: prefillTransientReserve and prefillTransientReserveAtKv" {
 test "bill pin: the per-forward scratch terms" {
     try fixtures.pinConfigs("scratchTerms", &.{
         0,         0,         0,         4231168, 350000,     0,         0,         0,
-        143360000, 431128576, 0,         0,       0,          143360000, 813694976, 65536,
+        134217728, 431128576, 0,         0,       0,          134217728, 813694976, 65536,
         0,         0,         167772160, 0,       1090560,    0,         0,         167772160,
         0,         1090560,   0,         0,       167772160,  0,         0,         0,
         0,         0,         350000,    0,       0,          0,         0,         179200000,
@@ -1891,7 +1891,7 @@ test "bill pin: sushiContextBytesAt and the max-context search" {
     defer launch_state.server_config.max_context_size = saved;
     launch_state.server_config.max_context_size = 100_000;
     try fixtures.pinConfigs("maxSushiContext", &.{
-        4802232960, 512,     1048576,    1048576, 200000,  3669110880, 512,    1048576,
+        4714005120, 512,     1048576,    1048576, 200000,  3669110880, 512,    1048576,
         1048576,    200000,  3049059800, 512,     1048576, 1048576,    200000, 3195170789,
         512,        1048576, 1048576,    200000,
     }, struct {
@@ -1911,7 +1911,7 @@ test "bill pin: loadServingBill" {
     defer launch_state.server_config.max_context_size = saved;
     launch_state.server_config.max_context_size = 100_000;
     try fixtures.pinConfigsRagged("loadServingBill", &.{
-        0, 1,      100000,     4802232960, 1048576, 8,   512, 0,
+        0, 1,      100000,     4714005120, 1048576, 8,   512, 0,
         1, 100000, 3937546336, 1048576,    8,       512, 0,   0,
         0, 0,
     }, .{ 7, 7, 2, 2 }, struct {
@@ -1935,7 +1935,7 @@ test "bill pin: loadServingBill" {
 
 test "bill pin: memoryContextAt and memoryContextAtChunk" {
     try fixtures.pinConfigs("memoryContextAt", &.{
-        1048576, 1048576, 439808, 439808,  2051901, 2159911, 479887,  587897,
+        1048576, 1048576, 466432, 466432,  2051901, 2159911, 479887,  587897,
         3799051, 3953345, 922039, 1076334, 1075751, 1075751, 1075751, 1075751,
     }, struct {
         fn run(c: *const fixtures.PinCfg, g: *fixtures.PinGot) void {
@@ -2071,7 +2071,7 @@ test "bill pin: the unnamed hot-cache ask" {
 
 test "bill pin: oneSessionEntryBytes and oneSessionFor" {
     try fixtures.pinConfigs("oneSession", &.{
-        2250651648,  2250651648, 36432432640, 5443498496, 1073741824,  2250651648, 1526246400,  1526246400,
+        2250651648,  2250651648, 36520660480, 5355270656, 1073741824,  2250651648, 1526246400,  1526246400,
         37433413536, 4442517600, 1073741824,  1526246400, 2052183552,  2052183552, 38071504936, 3804426200,
         1073741824,  2052183552, 96290880,    96290880,   37265182747, 4610748389, 1073741824,  96290880,
     }, struct {
@@ -2114,15 +2114,15 @@ test "bill pin: prefillRequestTerms" {
         0,         98304,     0,         0,         16,        2048000,   101253120, 12779520,
         230916096, 0,         0,         106496,    10485760,  0,         16,        2048000,
         84811776,  245366784, 346374144, 0,         0,         98304,     0,         0,
-        20,        204800000, 84811776,  265814016, 346374144, 0,         0,         106496,
-        217579520, 0,         20,        204800000, 84811776,  245366784, 346374144, 783360000,
-        65280000,  98304,     0,         0,         20,        204800000, 84811776,  265814016,
-        461832192, 0,         0,         106496,    217579520, 0,         20,        204800000,
+        20,        134217728, 84811776,  265814016, 346374144, 0,         0,         106496,
+        217579520, 0,         20,        134217728, 84811776,  245366784, 346374144, 783360000,
+        65280000,  98304,     0,         0,         20,        134217728, 84811776,  265814016,
+        461832192, 0,         0,         106496,    217579520, 0,         20,        134217728,
         153354240, 245366784, 346374144, 0,         0,         98304,     0,         0,
-        20,        204800000, 153354240, 265814016, 346374144, 0,         0,         106496,
-        217579520, 0,         20,        204800000, 153354240, 245366784, 346374144, 1474560000,
-        122880000, 98304,     0,         0,         20,        204800000, 153354240, 265814016,
-        461832192, 0,         0,         106496,    217579520, 0,         20,        204800000,
+        20,        134217728, 153354240, 265814016, 346374144, 0,         0,         106496,
+        217579520, 0,         20,        134217728, 153354240, 245366784, 346374144, 1474560000,
+        122880000, 98304,     0,         0,         20,        134217728, 153354240, 265814016,
+        461832192, 0,         0,         106496,    217579520, 0,         20,        134217728,
         62962560,  0,         0,         0,         1360000,   207572352, 0,         0,
         20,        3276800,   62962560,  15173632,  0,         0,         1360000,   207572352,
         0,         0,         20,        3276800,   62962560,  0,         0,         75202560,
@@ -2225,7 +2225,7 @@ test "bill pin: prefillNeededAtChunk" {
     try fixtures.pinConfigs("prefillNeededAtChunk", &.{
         1158641464, 1170118456, 929714176,  1285576504, 1473158464, 1484635456, 1290853696, 1600093504,
         1215575864, 1227052856, 927666176,  1342510904, 1530092864, 1541569856, 1288805696, 1657027904,
-        4598979200, 4892344960, 3701379200, 5036667520, 6443059712, 6740603392, 5545459712, 6884925952,
+        4510751360, 4804117120, 3613151360, 4948439680, 6354831872, 6652375552, 5457231872, 6796698112,
         5838183040, 6131548800, 4148583040, 6275871360, 7712737792, 8010281472, 6023137792, 8154604032,
         1803507840, 1822474880, 1624913280, 1822474880, 2374163840, 2393130880, 2280160640, 2393130880,
         2030576000, 2049543040, 1798528640, 2049543040, 2601232000, 2620199040, 2453776000, 2620199040,
@@ -2343,7 +2343,7 @@ test "bill pin: chooseRequestPrefillChunk and requestPrefillPick" {
     try fixtures.pinConfigs("chooseRequestPrefillChunk", &.{
         4096, 4096, 4096, 2048,
         4096, 4096, 4096, 2048,
-        1024, 1024, 1024, 2048,
+        2048, 1024, 2048, 2048,
         4096, 4096, 4096, 2048,
         2048, 2048, 2048, 2048,
         2048, 2048, 2048, 2048,
@@ -2432,7 +2432,7 @@ test "bill pin: rungWidth" {
 
 test "bill pin: prefillChunkCost and the adaptive width" {
     try fixtures.pinConfigs("adaptivePrefillWidth", &.{
-        2015830016, 5661433856, 512,  512,  0,          1,           512,  512,
+        1927602176, 5573206016, 512,  512,  0,          1,           512,  512,
         0,          1,          512,  1024, 0,          0,           2048, 2048,
         0,          0,          512,  1024, 0,          0,           2048, 4096,
         0,          0,          1,    1,    1854066400, 6710243040,  512,  512,

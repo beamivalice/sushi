@@ -3519,3 +3519,34 @@ test "dsv41 ledgerTerms saturates aggregate and individual window rings" {
         try std.testing.expectEqual(std.math.maxInt(u64), terms.points);
     }
 }
+
+test "dsv41 billing: round compressed rows up once per owner" {
+    const t = std.testing;
+    var c = try dsv41_config.parseText(dsv41_config.release_config);
+    try t.expectEqual(890, c.stateBytesPerToken());
+    for (&c.ratios) |*ratio| {
+        if (ratio.* != 0) ratio.* = 128;
+    }
+    const end = 1_048_576;
+    try t.expect(end * c.stateBytesPerToken() >= c.stateReservedBytes(true, end));
+    try t.expectEqual(4 * 3, c.stateBytesPerToken());
+    try t.expectEqual(4, dsv41_bill.indexBytesPerToken(&c));
+}
+
+test "dsv41 billing: joined Cooler groups cover wide scratch across the verify boundary" {
+    const t = std.testing;
+    const c = try dsv41_config.parseText(dsv41_config.release_config);
+    const seq = 4096;
+    for (1..18) |r| {
+        const wide = if (r > dsv41_config.narrow_rows) dsv41_wide_bytes.bytes(&c, r, seq) + bills_policy.BILL_MARGIN_BYTES else 0;
+        try t.expectEqual(@max(c.forwardCap(r, seq), wide), c.joinedGroupsCapOn(true, &.{r}, &.{seq}));
+    }
+    const rows = [_]u64{ 18, 18 };
+    const seqs = [_]u64{ seq, seq };
+    for (1..3) |n| {
+        const wide_cap = dsv41_wide_bytes.bytes(&c, n * 18, seq) + bills_policy.BILL_MARGIN_BYTES;
+        const cap = c.joinedGroupsCapOn(true, rows[0..n], seqs[0..n]);
+        try t.expect(cap >= wide_cap);
+        try t.expectEqual(@max(dsv41_config.cap_fixed_bytes, wide_cap), cap);
+    }
+}

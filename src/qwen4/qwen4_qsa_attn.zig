@@ -339,7 +339,8 @@ pub fn qsaDenseRebuildRows(budget: u32, ratio: u32, fwd: u64) ?u64 {
     if (budget == 0 or ratio == 0 or !qsaAttnKernelEnabled() or !qsaGatherEnabled()) return null;
     const span: u64 = @as(u64, budget) + ratio - 1 + FUSED256_MIN_Q_LEN - 1;
     if (fwd <= @as(u64, @intCast(QSA_ATTN_PACKED_MAX_S))) return span;
-    return @max(span, fwd * budget / QSA_PACKED_GATHER_MAX_REUSE);
+    const cap: u64 = @intCast(QSA_DENSE_REBUILD_MAX_KV);
+    return @max(span, @min(fwd *| @as(u64, budget) / QSA_PACKED_GATHER_MAX_REUSE, cap));
 }
 
 pub fn qsaSparseAttnServes(has_quant_triple: bool, seq_len: c_int) bool {
