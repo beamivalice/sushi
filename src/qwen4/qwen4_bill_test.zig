@@ -1199,9 +1199,9 @@ test "a QSA arch's kv-quant dequant scratch follows the widest forward that stil
     // Split-K widths read the packed cache at every kv: only the dense span rebuilds.
     try t.expectEqual(span * layer_bytes, kvDequantScratchBytes(&cfg, seq, split_k));
     try t.expectEqual(span * layer_bytes, kvDequantScratchBytes(&cfg, 2 * seq, 16));
-    // A wider forward rebuilds only while its rows would stage each packed row over 4 times.
-    try t.expectEqual(512 * 2048 / 4 * layer_bytes, kvDequantScratchBytes(&cfg, seq, 512));
-    try t.expectEqual(seq * layer_bytes, kvDequantScratchBytes(&cfg, seq, 8192));
+    // Wider forwards reach the reuse crossover or the dense rebuild cap, whichever comes first.
+    try t.expectEqual(64 * 2048 / 4 * layer_bytes, kvDequantScratchBytes(&cfg, seq, 64));
+    try t.expectEqual(65_536 * layer_bytes, kvDequantScratchBytes(&cfg, seq, 8192));
     // A short prompt never rebuilds more than it stores.
     try t.expectEqual(@as(u64, 1000) * layer_bytes, kvDequantScratchBytes(&cfg, 1000, 16));
     // Either kill switch brings the whole-cache rebuild (the generic term) back.
@@ -1355,8 +1355,8 @@ test "an auto boot advertises the session the SSD-first budget floor was billed 
     const billed = ssdFirstSessionTokensNow(&cfg, kv_bits, ceiling, active, chunk);
     try t.expectEqual(advertised, billed);
 
-    // And on a tighter box where the checkpoint cap does not bind.
-    const tight: u64 = active + 24_000 * MiB;
+    // Keep the tighter box below the context cap even with bounded rebuild scratch.
+    const tight: u64 = active + 18_000 * MiB;
     const billed_t = ssdFirstSessionTokensNow(&cfg, kv_bits, tight, active, chunk);
     try t.expectEqual(autoContextFrom(memoryContextAt(&cfg, tight, active), cfg.contextCap(), cfg.defaultContext()), billed_t);
     try t.expect(billed > 500_000);
@@ -4446,4 +4446,60 @@ test "qwen4 engram discovery refreshes row costs when the table arrives" {
     defer table.close();
     table.disablePageCache();
     try t.expect(table.row_cache == null and table.row_cache_cap_rows == 0);
+}
+
+test "qwen4 billing regression: MTP head follows explicit KV bits in both ledgers" {
+    const qb = @import("qwen4_bill.zig");
+    const pool = @import("../tensor/pool_class.zig");
+    const step = @import("../kv_cache.zig").KVCache.chunk_step;
+    const saved_boot = launch_state.configured_kv_quant;
+    defer launch_state.configured_kv_quant = saved_boot;
+    launch_state.configured_kv_quant = trunk.KVQuantConfig.affine(8);
+    const saved_head = trunk.Trunk.mtp_head_kv_quant_override;
+    defer trunk.Trunk.mtp_head_kv_quant_override = saved_head;
+
+    var cfg = fixtures.qwen4DeployedTestConfig();
+    cfg.overrides.mtp = true;
+    cfg.kv_offload_active = false;
+    try std.testing.expectEqual(8, bills_policy.configuredKvQuantFor(&cfg).bits);
+    const dense = cfg.kvBytesPerToken() / cfg.attnCacheLayerCount();
+    const verify: u64 = @intCast(@import("qwen4_gdn.zig").maxSpecVerifyRowsFor(&cfg));
+    const staging = std.mem.alignForward(u64, cfg.indexer_budget + cfg.indexer_compress_ratio, step);
+
+    inline for (.{ qb.ledgerTermsWithCore, qb.ledgerTermsOffloaded }, .{ step + verify, staging }) |terms, rows| {
+        for ([_]u64{ 4, 16 }) |bits| {
+            trunk.Trunk.mtp_head_kv_quant_override = false;
+            const baseline = terms(&cfg, bits, 4096, null, null).?.fixed;
+            trunk.Trunk.mtp_head_kv_quant_override = true;
+            const actual = terms(&cfg, bits, 4096, null, null).?.fixed;
+            const saved = rows * (dense - bills_policy.kvBytesPerTokenAtBits(dense, bits));
+            const extra_pages: u64 = if (bits < 16) 4 else 0;
+            try std.testing.expectEqual(baseline - saved - saved / pool.steps + extra_pages * pool.page_bytes, actual);
+        }
+    }
+}
+
+test "qwen4 billing regression: gathered selection scales with the indexer budget" {
+    const qb = @import("qwen4_bill.zig");
+    const qsa_select = @import("qwen4_qsa_select.zig");
+    var cfg = fixtures.qwen4DeployedTestConfig();
+    const fwd = 4096;
+    for ([_]bool{ false, true }) |engine| {
+        cfg.cooler.for_test = engine;
+        cfg.indexer_budget = 2048;
+        const small = qb.gatheredMaskBytes(&cfg, fwd, 262_144).?;
+        cfg.indexer_budget = 4096;
+        try std.testing.expectEqual(small + fwd * 512 * 4, qb.gatheredMaskBytes(&cfg, fwd, 262_144).?);
+    }
+    try std.testing.expectEqual(std.math.maxInt(u64), qsa_select.qsaPrefillTransientBytesFor(4, 16, @as(u64, 1) << 60, 1, 128, 2048));
+    try std.testing.expectEqual(std.math.maxInt(u64), qsa_select.qsaPrefillTransientBytesEngineFor(4, 16, @as(u64, 1) << 60, 1, 128, 2048));
+}
+
+test "qwen4 billing regression: dense rebuild caps the packed gather crossover" {
+    const qb = @import("qwen4_bill.zig");
+    var cfg = fixtures.qwen4DeployedTestConfig();
+    try std.testing.expectEqual(32_768, qb.denseRebuildRows(&cfg, 64).?);
+    try std.testing.expectEqual(65_536, qb.denseRebuildRows(&cfg, 4096).?);
+    cfg.indexer_budget = 131_072;
+    try std.testing.expectEqual(qb.denseRebuildRows(&cfg, 1), qb.denseRebuildRows(&cfg, std.math.maxInt(u64)));
 }

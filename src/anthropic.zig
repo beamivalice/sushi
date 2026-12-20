@@ -747,11 +747,17 @@ fn renderAnthropicPrompt(allocator: std.mem.Allocator, stream: *Conn, lm: *Loade
         }
         if (messages.items.len > 0 and std.mem.eql(u8, messages.items[0].role, "system")) {
             const combined = try std.fmt.allocPrint(allocator, "{s}\n\n{s}", .{ messages.items[0].content, schema_instruction.items });
-            try p.wire.texts.append(allocator, combined);
+            p.wire.texts.append(allocator, combined) catch |e| {
+                allocator.free(combined);
+                return e;
+            };
             messages.items[0].content = combined;
         } else {
             const instruction = try allocator.dupe(u8, schema_instruction.items);
-            try p.wire.texts.append(allocator, instruction);
+            p.wire.texts.append(allocator, instruction) catch |e| {
+                allocator.free(instruction);
+                return e;
+            };
             try messages.insert(allocator, 0, .{ .role = "system", .content = instruction, .tool_calls = null, .tool_call_id = null });
         }
     }
@@ -1981,6 +1987,38 @@ test "count_tokens: a rerouted effort word counts as served and says so, as /v1/
     defer parsed.deinit();
     try t.expectEqual(want, parsed.value.object.get("input_tokens").?.integer);
     try t.expect(parsed.value.object.get("effort_notice").? == .string);
+}
+
+test "anthropic: renderAnthropicPrompt frees schema prompt string on wire.texts OOM" {
+    const t = std.testing;
+    var f: CountTokensFixture = undefined;
+    try f.init();
+    defer f.deinit();
+    var wire: http_conn.TestWire = undefined;
+    try wire.init();
+    defer wire.deinit();
+
+    const Run = struct {
+        fn render(a: std.mem.Allocator, conn: *Conn, lm: *LoadedModel, req: request_fields.Checked(.messages)) !void {
+            var prompt: AnthropicPrompt = .{ .wire = WireMessages.init(a) };
+            defer prompt.deinit();
+            try t.expect(try renderAnthropicPrompt(a, conn, lm, req, req.root, .count_tokens, &prompt));
+            try t.expectEqual(1, prompt.wire.texts.items.len);
+        }
+    };
+    const tail =
+        \\"messages":[{"role":"user","content":"hi"}],"output_config":{"format":{"type":"json_schema","schema":{"type":"object"}}}}
+    ;
+    for ([_][]const u8{ "{" ++ tail, "{\"system\":\"Be brief.\"," ++ tail }) |body| {
+        const parsed = try request_parse.parseSpelled(t.allocator, body);
+        defer parsed.deinit();
+        var fault_buf: [256]u8 = undefined;
+        const req = switch (request_fields.check(.messages, &fault_buf, parsed.value.object)) {
+            .ok => |c| c,
+            .fault => return error.RequestRefused,
+        };
+        try t.checkAllAllocationFailures(t.allocator, Run.render, .{ &wire.conn, &f.lm, req });
+    }
 }
 
 test "count_tokens: both routes render a body to the same prompt, schema, tools, system blocks and effort included" {

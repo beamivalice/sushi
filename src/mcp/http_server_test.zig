@@ -2039,6 +2039,34 @@ test "mcp/http_server: external register/heartbeat/merged workers/log/pause/abor
     }
 }
 
+test "mcp http_server: GET and POST /board/workers/external/log return 405 (use DELETE)" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root);
+    const srv = try HttpMcpServer.start(a, io, .{
+        .listen_port = 0,
+        .sushi_url = "http://127.0.0.1:1",
+        .mcp_root = root,
+    });
+    defer srv.stopAndDeinit();
+
+    const registered = srv.handleBoardWorkerExternalRegister(a, "{\"name\":\"external\"}");
+    defer registered.deinit(a);
+    try std.testing.expectEqual(@as(u16, 200), registered.status_code);
+
+    for ([_][]const u8{ "GET", "POST" }) |method| {
+        const req = try std.fmt.allocPrint(a, "{s} /board/workers/external/log HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nContent-Length: 0\r\n\r\n", .{ method, srv.port() });
+        defer a.free(req);
+        const resp = try sendRawHttp(a, srv.port(), req);
+        defer a.free(resp);
+        try std.testing.expect(std.mem.startsWith(u8, resp, "HTTP/1.1 405 Method Not Allowed\r\n"));
+        try std.testing.expect(std.mem.indexOf(u8, resp, "use DELETE") != null);
+    }
+}
+
 test "mcp/http_server: external path extractors" {
     try std.testing.expectEqualStrings("ext-7", sut.extractExternalWorkerId("/board/workers/external/ext-7").?);
     try std.testing.expectEqualStrings("ext-7", sut.extractExternalHeartbeatId("/board/workers/external/ext-7/heartbeat").?);

@@ -1176,7 +1176,7 @@ test "bill pin: the machine-limit arithmetic" {
 
 test "bill pin: the streamed-load fit" {
     try fixtures.pinConfigs("expertStreaming", &.{
-        262144,     4026630144, 9885911552, 6174113792, 1,          0,          262144,     3384765312,
+        262144,     4026630144, 9382595072, 6174113792, 1,          0,          262144,     3384765312,
         8682114400, 5532248960, 1,          0,          262144,     1900855808, 6803941080, 4048339456,
         1,          0,          262144,     239611904,  6731210565, 2387095552, 1,          0,
     }, struct {
@@ -2804,4 +2804,35 @@ test "P2-3: loadMemoryRefusalText mentions lowering weight budget when dual-budg
     });
     try t.expect(std.mem.indexOf(u8, text, "--memory-budget-gb 45") != null);
     try t.expect(std.mem.indexOf(u8, text, "--weight-budget-gb to 45 or less (it is 50)") != null);
+}
+
+test "ModelConfig: billing helpers saturate cleanly without trapping on extreme config dimensions" {
+    var cfg = ModelConfig{
+        .num_hidden_layers = 8,
+        .full_attention_interval = 2,
+        .indexer_budget = 1,
+        .indexer_n_heads = 2_147_483_648,
+        .indexer_head_dim = 128,
+        .indexer_compress_ratio = 4,
+        .linear_num_value_heads = 32,
+        .linear_value_head_dim = 1 << 29,
+        .linear_key_head_dim = 1 << 29,
+        .num_key_value_heads = 1 << 30,
+        .head_dim = 1 << 30,
+    };
+    try testing.expectEqual(@as(u64, 512), cfg.qsaScoreBankBytesPerToken());
+    try testing.expectEqual(std.math.maxInt(u64), cfg.ssmCheckpointBytes());
+    try testing.expectEqual(std.math.maxInt(u64), cfg.kvBytesPerToken());
+
+    cfg.mla_kv_lora_rank = 1;
+    cfg.num_attention_heads = 1;
+    cfg.mla_qk_nope_head_dim = std.math.maxInt(u32);
+    cfg.mla_qk_rope_head_dim = 1;
+    cfg.mla_v_head_dim = 0;
+    try testing.expectEqual(@as(u64, 1) << 35, cfg.kvBytesPerToken());
+
+    cfg.indexer_n_heads = 1;
+    cfg.indexer_head_dim = std.math.maxInt(u32);
+    cfg.num_hidden_layers = std.math.maxInt(u32);
+    try testing.expectEqual(@as(u64, 9_223_372_030_412_324_865), cfg.qsaScoreBankBytesPerToken());
 }

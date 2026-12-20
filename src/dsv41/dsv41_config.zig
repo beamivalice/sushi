@@ -436,8 +436,10 @@ pub const Config = struct {
         var raw: u64 = 0;
         for (0..self.layers) |l| {
             const r: u64 = @max(self.ratios[l], 1);
-            if (self.isKvSource(l)) raw += compRowBytes(self.head_dim) / r;
-            if (self.isOwner(l)) raw += indexRowBytes(self.index_head_dim) / r;
+            var layer_row: u64 = 0;
+            if (self.isKvSource(l)) layer_row +|= compRowBytes(self.head_dim);
+            if (self.isOwner(l)) layer_row +|= indexRowBytes(self.index_head_dim);
+            raw +|= std.math.divCeil(u64, layer_row, r) catch unreachable;
         }
         return raw;
     }
@@ -550,7 +552,7 @@ pub const Config = struct {
     /// `joinedCap` on the side a load runs on (`forwardCapOn`): on MLX each request's row stores take the grid's step.
     pub fn joinedCapOn(self: *const Config, engine: bool, seqs: []const u64) u64 {
         var sum: u64 = 0;
-        for (seqs) |seq| sum +|= self.forwardCapOn(engine, 1, seq) - cap_fixed_bytes;
+        for (seqs) |seq| sum +|= self.forwardCapOn(engine, 1, seq) -| cap_fixed_bytes;
         return sum +| cap_fixed_bytes;
     }
 
@@ -564,7 +566,7 @@ pub const Config = struct {
         var total_rows: u64 = 0;
         var max_seq: u64 = 0;
         for (rows, seqs) |r, seq| {
-            sum +|= self.forwardCapOn(engine, r, seq) - cap_fixed_bytes;
+            sum +|= self.forwardCapOn(engine, r, seq) -| cap_fixed_bytes;
             total_rows +|= r;
             max_seq = @max(max_seq, seq);
         }

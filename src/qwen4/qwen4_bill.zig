@@ -265,8 +265,8 @@ pub fn denseRebuildRows(config: *const model_mod.ModelConfig, fwd: u64) ?u64 {
 pub fn gatheredMaskBytes(config: *const model_mod.ModelConfig, fwd: u64, kv: u64) ?u64 {
     if (fwd < trunk_mod.FUSED256_MIN_Q_LEN or !qwen4_qsa_gather.qsaGatherEnabled()) return null;
     if (@import("../cooler_side.zig").onEngine(config))
-        return qwen4_qsa_select.qsaPrefillTransientBytesEngine(config.indexer_n_heads, fwd, kv, config.indexer_compress_ratio, config.indexer_head_dim);
-    return qwen4_qsa_select.qsaPrefillTransientBytes(config.indexer_n_heads, fwd, kv, config.indexer_compress_ratio, config.indexer_head_dim);
+        return qwen4_qsa_select.qsaPrefillTransientBytesEngineFor(config.indexer_n_heads, fwd, kv, config.indexer_compress_ratio, config.indexer_head_dim, config.indexer_budget);
+    return qwen4_qsa_select.qsaPrefillTransientBytesFor(config.indexer_n_heads, fwd, kv, config.indexer_compress_ratio, config.indexer_head_dim, config.indexer_budget);
 }
 
 /// Per-token bytes of the MTP head's own KV at the scheme it was LOADED with, billed once per request when MTP is on.
@@ -672,7 +672,8 @@ pub fn ledgerTermsOffloaded(
     // in `qwen4_store.reserveFor` before dense->sparse retirement) plus the bounded local-window MTP head KV
     // and pooled QSA bank (always RAM-resident) MUST remain in `fixed`.
     const base_trunk_kv = bills_policy.kvBytesPerTokenAtBits(config.kvBytesPerToken(), kv_bits);
-    const head_kv: u64 = if (has_mtp) headKvPerToken(config) orelse 0 else 0;
+    const head_bits: u64 = if (has_mtp and qwen4_common.mtpHeadKvQuantEnabled()) kv_bits else 16;
+    const head_kv: u64 = if (has_mtp and base_attn_layers > 0) bills_policy.kvBytesPerTokenAtBits(config.kvBytesPerToken() / base_attn_layers, head_bits) else 0;
     const dense_cap: u64 = if (config.indexer_budget > 0)
         std.mem.alignForward(u64, @as(u64, config.indexer_budget) +| @max(config.indexer_compress_ratio, 1), kv_cache.KVCache.chunk_step)
     else
@@ -686,7 +687,7 @@ pub fn ledgerTermsOffloaded(
     const dense_staging = dense_cap *| (base_trunk_kv +| head_kv) +| kv_cache.KVCache.chunk_step *| extra_trunk_kv;
     const kv_bufs: u64 = if (dense_staging > 0)
         @as(u64, if (kv_bits >= 16) 2 else 6) *| attn_layers +|
-            (if (has_mtp) @as(u64, if ((headKvBits(config) orelse 16) >= 16) 2 else 6) else 0)
+            (if (has_mtp) @as(u64, if (head_bits >= 16) 2 else 6) else 0)
     else
         0;
 

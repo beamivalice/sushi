@@ -107,7 +107,9 @@ pub fn clipOutputOwned(
 pub const HeadTailCapture = struct {
     allocator: std.mem.Allocator,
     head: std.ArrayList(u8) = .empty,
+    head_oom: bool = false,
     tail: [BASH_TAIL_BYTES]u8 = undefined,
+    tail_bytes: usize = 0,
     total_bytes: usize = 0,
 
     pub fn deinit(self: *HeadTailCapture) void {
@@ -116,30 +118,29 @@ pub const HeadTailCapture = struct {
 
     pub fn append(self: *HeadTailCapture, chunk: []const u8) void {
         for (chunk) |b| {
-            if (self.total_bytes < BASH_HEAD_BYTES) {
-                self.head.append(self.allocator, b) catch {};
-            } else {
-                const off = self.total_bytes - BASH_HEAD_BYTES;
-                self.tail[off % BASH_TAIL_BYTES] = b;
+            if (!self.head_oom and self.head.items.len < BASH_HEAD_BYTES) {
+                if (self.head.append(self.allocator, b)) {
+                    self.total_bytes += 1;
+                    continue;
+                } else |_| {
+                    self.head_oom = true;
+                }
             }
+            self.tail[self.tail_bytes % BASH_TAIL_BYTES] = b;
+            self.tail_bytes += 1;
             self.total_bytes += 1;
         }
     }
 
     pub fn formatInto(self: *const HeadTailCapture, allocator: std.mem.Allocator, out: *std.ArrayList(u8)) !void {
-        if (self.total_bytes <= BASH_HEAD_BYTES) {
+        if (self.tail_bytes <= BASH_TAIL_BYTES) {
             try out.appendSlice(allocator, self.head.items);
-            return;
-        }
-        const tail_total = self.total_bytes - BASH_HEAD_BYTES;
-        if (tail_total <= BASH_TAIL_BYTES) {
-            try out.appendSlice(allocator, self.head.items);
-            try out.appendSlice(allocator, self.tail[0..tail_total]);
+            if (self.tail_bytes != 0) try out.appendSlice(allocator, self.tail[0..self.tail_bytes]);
             return;
         }
         const head_clean = trimTrailingIncompleteUtf8(truncateUtf8(self.head.items, BASH_HEAD_BYTES));
         var tail_linear: [BASH_TAIL_BYTES]u8 = undefined;
-        const start_idx = tail_total % BASH_TAIL_BYTES;
+        const start_idx = self.tail_bytes % BASH_TAIL_BYTES;
         const first_len = BASH_TAIL_BYTES - start_idx;
         @memcpy(tail_linear[0..first_len], self.tail[start_idx..]);
         @memcpy(tail_linear[first_len..], self.tail[0..start_idx]);
@@ -1266,6 +1267,36 @@ test "worker_tools: RO/RW AccessMode gate strictly strips edit_file and bash fro
     try std.testing.expect(std.mem.indexOf(u8, schema_buf.items, "\"name\":\"grep\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, schema_buf.items, "\"name\":\"edit_file\"") == null);
     try std.testing.expect(std.mem.indexOf(u8, schema_buf.items, "\"name\":\"bash\"") == null);
+}
+
+test "worker_tools: HeadTailCapture preserves bytes in tail ring and accurate omitted count under head OOM" {
+    const a = std.testing.allocator;
+    var tail: [BASH_TAIL_BYTES]u8 = undefined;
+    for (&tail, 0..) |*b, i| b.* = 'A' + @as(u8, @intCast(i % 26));
+
+    for (0..2) |fail_index| {
+        var fa = std.testing.FailingAllocator.init(a, .{ .fail_index = fail_index, .resize_fail_index = 0 });
+        var capture: HeadTailCapture = .{ .allocator = fa.allocator() };
+        defer capture.deinit();
+        // Force the second allocation at the third byte, independent of ArrayList growth.
+        if (fail_index == 1) try capture.head.ensureTotalCapacityPrecise(capture.allocator, 2);
+        var out: std.ArrayList(u8) = .empty;
+        defer out.deinit(a);
+
+        capture.append("abcd");
+        try std.testing.expect(fa.has_induced_failure);
+        try capture.formatInto(a, &out);
+        try std.testing.expectEqualStrings("abcd", out.items);
+
+        out.clearRetainingCapacity();
+        fa.fail_index = std.math.maxInt(usize);
+        capture.append(&tail);
+        try capture.formatInto(a, &out);
+        const prefix: []const u8 = if (fail_index == 0) "\n...[truncated 4 bytes]...\n" else "ab\n...[truncated 2 bytes]...\n";
+        try std.testing.expectEqual(prefix.len + tail.len, out.items.len);
+        try std.testing.expectEqualStrings(prefix, out.items[0..prefix.len]);
+        try std.testing.expectEqualSlices(u8, &tail, out.items[prefix.len..]);
+    }
 }
 
 test "worker_tools: uniform clipHeadTail preserves UTF-8 across head and tail cuts and bounds read_file/grep output" {

@@ -41,7 +41,7 @@ pub fn indexBytesPerToken(c: *const dsv41_config.Config) u64 {
     for (0..c.layers) |l| {
         if (!c.isOwner(l)) continue;
         const r: u64 = @max(c.ratios[l], 1);
-        raw += (c.index_head_dim / 2 + c.index_head_dim / 32) / r;
+        raw +|= std.math.divCeil(u64, @as(u64, c.index_head_dim) / 2 + @as(u64, c.index_head_dim) / 32, r) catch unreachable;
     }
     return raw;
 }

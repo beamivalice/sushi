@@ -51,11 +51,22 @@ const weight_bill = @import("mistral5_bill.zig");
 const api = @import("../tensor/api.zig");
 const es_store = @import("../expert_store.zig");
 
-// Walk the loader schema in reservation order. The catalog contains enough
-// information to size the six coalesced columns without reading metadata rows.
+// The schema selects dense banks only when the reader omits pair1Sizes.
+const RawArenaBill = struct {
+    bill: *ArenaBill,
+
+    pub fn get(self: *RawArenaBill, p: []const u8, suffix: []const u8, shape: []const c_int, kind: schema.Kind) !api.Arr {
+        return self.bill.get(p, suffix, shape, kind);
+    }
+
+    pub const conv = ArenaBill.conv;
+    pub const fusedFast6G1 = ArenaBill.fusedFast6G1;
+};
+
 const ArenaBill = struct {
     a: Allocator,
     catalog: *const CheckpointCatalog,
+    config: *const Config,
     full: std.ArrayList(u64) = .empty,
     partial: std.ArrayList(u64) = .empty,
     trunk_end: ?[2]usize = null,
@@ -67,49 +78,117 @@ const ArenaBill = struct {
 
     pub fn get(self: *ArenaBill, p: []const u8, suffix: []const u8, shape: []const c_int, kind: schema.Kind) !api.Arr {
         if (self.trunk_end == null and (std.mem.startsWith(u8, p, "mtp_") or std.mem.startsWith(u8, suffix, "mtp_")))
-            self.trunk_end = .{ self.partial.items.len, self.full.items.len };
-        try self.append(try store.outputBytes(shape, kind), false);
+            self.trunk_end = self.lengths();
+        try self.append(try store.outputBytes(shape, kind), kind == .experts and std.mem.startsWith(u8, p, "layers."));
         return api.none;
     }
 
-    pub fn conv(self: *ArenaBill, p: []const u8, rows: [3]c_int, k: c_int) !api.Arr {
+    pub fn conv(self: anytype, p: []const u8, rows: [3]c_int, k: c_int) !api.Arr {
         return self.get(p, "attention.conv", &.{ try schema.convRows(rows), k }, .bf16);
     }
 
-    pub fn fusedFast6G1(self: *ArenaBill, p: []const u8, name: []const u8, _: []const []const u8, rows: []const c_int, k: c_int) !schema.DenseLin {
+    pub fn fusedFast6G1(self: anytype, p: []const u8, name: []const u8, _: []const []const u8, rows: []const c_int, k: c_int) !schema.DenseLin {
         const total = try schema.projectionRows(rows);
         _ = try self.get(p, name, &.{ total, schema.fast6Words(k) }, .i32);
         _ = try self.get(p, name, &.{ 1, total }, .f32);
         return .{ .mode = .fast6_g1, .weight = api.none };
     }
 
+    // The schema calls this hook for every packed bank, including hybrid layers.
     pub fn pair1Sizes(self: *ArenaBill, p: []const u8, experts: u32) !void {
+        const routed = std.mem.startsWith(u8, p, "layers.");
         var buf: [192]u8 = undefined;
-        const key = try std.fmt.bufPrint(&buf, "{s}experts.pair1_meta", .{p});
-        const meta = self.catalog.get(key) orelse return error.MissingWeight;
-        const layer = try es_store.pair1Layer(self.catalog, meta, experts);
-        for (layer.sizes) |size| try self.append(size, std.mem.startsWith(u8, p, "layers."));
+        if (weight_bill.isPair1(self.config)) {
+            const key = try std.fmt.bufPrint(&buf, "{s}experts.pair1_meta", .{p});
+            if (self.catalog.get(key)) |meta| {
+                const layer = try es_store.pair1Layer(self.catalog, meta, experts);
+                for (layer.sizes) |size| try self.append(size, routed);
+                return;
+            }
+            if (!self.config.hybridProbe()) return error.MissingWeight;
+        }
+        const key = try std.fmt.bufPrint(&buf, "{s}experts.expert_h", .{p});
+        const heights = self.catalog.get(key) orelse return error.MissingWeight;
+        const e: u64 = experts;
+        if (heights.nbytes != 4 * e) return error.InvalidWeightShape;
+        const prefix = key[0 .. key.len - "expert_h".len];
+        const Projection = struct {
+            weights: u64 = 0,
+            raw: u64 = 0,
+            bases: u64 = 0,
+            codes: u64 = 0,
+            escapes: u64 = 0,
+        };
+        var projections = [2]Projection{ .{}, .{} };
+        for (self.catalog.shardTensors(heights.shard_idx)) |*part| {
+            const name = part.name;
+            if (!std.mem.startsWith(u8, name, prefix) or self.catalog.get(name) != part) continue;
+            const proj = &projections[@intFromBool(std.mem.indexOf(u8, name, ".w2.") != null)];
+            if (std.mem.endsWith(u8, name, ".weight")) {
+                const neutral: u64 = if (part.nbytes == 0) self.config.moe.latent_dim else 0;
+                proj.weights +|= part.nbytes +| neutral * 16;
+                proj.raw +|= neutral;
+            } else if (std.mem.endsWith(u8, name, ".weight_scale")) {
+                proj.raw +|= part.nbytes;
+            } else if (std.mem.endsWith(u8, name, ".row_base")) {
+                proj.bases +|= part.nbytes;
+            } else if (std.mem.endsWith(u8, name, ".codes")) {
+                proj.codes +|= part.nbytes;
+            } else if (std.mem.endsWith(u8, name, ".esc_val")) {
+                proj.escapes +|= part.nbytes;
+            }
+        }
+
+        // Match planBank and Projection.finish order. Empty streams bind one element.
+        try self.append(heights.nbytes, routed);
+        for (projections) |proj| {
+            const vector = 4 * e;
+            const escapes = @max(1, proj.escapes);
+            const sizes = [_]u64{
+                proj.weights,
+                vector, // weight offsets
+                vector, // scale offsets
+                e, // scale modes
+                vector, // LUTs
+                vector, // row offsets
+                vector + 4, // escape offsets with sentinel
+                @max(1, proj.raw),
+                @max(1, proj.bases),
+                @max(1, proj.codes),
+                4 *| escapes,
+                escapes,
+            };
+            for (sizes) |size| try self.append(size, routed);
+        }
     }
 
-    fn split(self: *ArenaBill, config: Config, streamed: bool, vision: bool, mtp: bool) !ResidentSplit {
-        var c = config;
-        if (!mtp or !self.catalog.hasWeight("mtp_linear.weight")) c.mtp = null;
-        _ = try schema.describe(self.a, &c, self, false);
-        const end = [2]usize{ self.partial.items.len, self.full.items.len };
-        if (vision and self.catalog.hasWeight("vision_encoder.patch_conv.weight")) try schema.describeVision(&c, self);
+    fn lengths(self: *const ArenaBill) [2]usize {
+        return .{ self.partial.items.len, self.full.items.len };
+    }
+
+    fn describe(self: *ArenaBill, reader: anytype, streamed: bool, vision: bool) !ResidentSplit {
+        _ = try schema.describe(self.a, self.config, reader, false);
+        const end = self.lengths();
+        if (vision and self.catalog.hasWeight("vision_encoder.patch_conv.weight")) try schema.describeVision(self.config, reader);
+        return self.split(streamed, end);
+    }
+
+    fn split(self: *const ArenaBill, streamed: bool, end: [2]usize) ResidentSplit {
         const mapped = model_weights.WeightArena.plannedMappedBytes;
         const i = @intFromBool(!streamed);
         const sizes = if (streamed) self.partial.items else self.full.items;
         const trunk = mapped(sizes[0..(self.trunk_end orelse end)[i]]);
         const text = mapped(sizes[0..end[i]]);
         const total = mapped(sizes);
+        const exp_text = mapped(self.full.items[0..end[1]]) -| text;
+        const exp_vision = mapped(self.full.items) -| total;
         return .{
             .trunk = trunk,
-            .mtp = text - trunk + weight_bill.draftTableBytes(&c),
+            .mtp = text - trunk +| weight_bill.draftTableBytes(self.config),
             .vision = total - text,
-            .resident_experts = if (streamed) .{
-                .text = mapped(self.full.items[0..end[1]]) - text,
-                .vision = mapped(self.full.items) - total,
+            .resident_experts = if (streamed and exp_text > 0 and (total == text or exp_vision > 0)) .{
+                .text = exp_text,
+                .vision = exp_vision,
             } else null,
         };
     }
@@ -125,39 +204,21 @@ pub fn catalogResidentSplit(
     mtp_on: bool,
     _: bool,
 ) !?ResidentSplit {
-    const c = config.mistral5 orelse return null;
-    if (weight_bill.isPair1(&c) and !c.hybridProbe()) {
-        var arena = std.heap.ArenaAllocator.init(allocator);
-        defer arena.deinit();
-        var bill = ArenaBill{ .a = arena.allocator(), .catalog = catalog };
-        return try bill.split(c, streamed, want_vision, mtp_on);
+    var c = config.mistral5 orelse return null;
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    if (!mtp_on or !catalog.hasWeight("mtp_linear.weight")) c.mtp = null;
+    var bill = ArenaBill{ .a = a, .catalog = catalog, .config = &c };
+    if (c.pack == null) {
+        var raw = RawArenaBill{ .bill = &bill };
+        return try bill.describe(&raw, streamed, want_vision);
     }
-    var trunk: u64 = 0;
-    var mtp: u64 = 0;
-    var vision: u64 = 0;
-    for (catalog.tensors) |*entry| {
-        if (catalog.get(entry.name) != entry) continue;
-        const k = entry.name;
-        if (store.isVisionKey(k)) {
-            if (want_vision) vision +|= entry.nbytes;
-            continue;
-        }
-        if (std.mem.startsWith(u8, k, "mtp_")) {
-            if (mtp_on) mtp +|= weight_bill.heldTensorBytes(catalog, entry, &c);
-            continue;
-        }
-        if (streamed and !c.hybridProbe() and store.isTrunkExpertKey(k)) continue;
-        trunk +|= weight_bill.heldTensorBytes(catalog, entry, &c);
-    }
-    return .{
-        .trunk = trunk,
-        .mtp = mtp +| if (mtp != 0) weight_bill.draftTableBytes(&c) else 0,
-        .vision = vision,
-    };
+    return try bill.describe(&bill, streamed and !c.hybridProbe(), want_vision);
 }
 
 pub fn streamedSplit(io: std.Io, allocator: Allocator, model_dir: []const u8, config: *const ModelConfig) !?ResidentSplit {
-    const mtp = if (config.mistral5) |*c| !weight_bill.isPair1(c) or config.stream_mtp_head else true;
+    const mtp = config.stream_mtp_head;
     if (CheckpointCatalog.currentFor(model_dir)) |cat| {
         return catalogResidentSplit(allocator, cat, config, true, true, mtp, true);
     }
@@ -711,4 +772,74 @@ test "mistral5 PAIR1 Nano and Flash stock RAM tiers choose partial or resident e
             }
         }
     }
+}
+
+test "mistral5 catalogResidentSplit matches WeightArena plannedMappedBytes on raw and lossless MXFP4" {
+    const a = testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    var c = try tinyPair1(a, arena.allocator());
+    c.pack = null;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var writer = TestWriter{ .aa = arena.allocator() };
+    const shard = try writer.makeShard(tmp.dir, &c, false);
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "s.safetensors", .data = shard });
+    var src = try store.Source.open(testing.io, a, tmp.dir);
+    defer src.deinit();
+    var path: [std.fs.max_path_bytes]u8 = undefined;
+    var cat = try CheckpointCatalog.open(a, testing.io, path[0..try tmp.dir.realPath(testing.io, &path)]);
+    defer cat.deinit();
+    const config = ModelConfig{ .model_type = "mistral5", .mistral5 = c };
+    const plan = try store.Plan.init(&src, &c, false);
+    const full = try plan.residentBytes() + weight_bill.draftTableBytes(&c);
+    const split = (try catalogResidentSplit(a, &cat, &config, false, false, true, false)).?;
+    try testing.expectEqual(full, split.trunk + split.mtp);
+    const partial = (try catalogResidentSplit(a, &cat, &config, true, false, true, false)).?;
+    const streamed = try store.Plan.initWithOptions(&src, &c, false, true);
+    try testing.expectEqual(try streamed.residentBytes() + weight_bill.draftTableBytes(&c), partial.trunk + partial.mtp);
+    try testing.expectEqual(full, partial.trunk + partial.mtp + partial.resident_experts.?.text);
+
+    // A zero-height expert expands to 32 neutral rows in each projection.
+    c.pack = .{ .expert_format = .mxfp4 };
+    c.mtp = null;
+    c.moe.num_experts = 1;
+    c.moe.latent_dim = 32;
+    const prefix = "layers.0.experts.";
+    var lossless = CheckpointCatalog{
+        .arena = .init(a),
+        .dir_path = "",
+        .shards = &.{.{ .name = "bank", .file_size = 4, .data_start = 0, .meta = &.{}, .tensor_count = 3 }},
+        .tensors = &.{
+            .{ .name = prefix ++ "0.w1.weight", .ndim = 2, .shape = .{ 0, 16, 0, 0, 0, 0, 0, 0 }, .shard_idx = 0, .nbytes = 0, .wire_dtype = .u8, .dtype = .uint8, .file_offset = 0, .rel_offset = 0 },
+            .{ .name = prefix ++ "0.w2.weight", .ndim = 2, .shape = .{ 32, 0, 0, 0, 0, 0, 0, 0 }, .shard_idx = 0, .nbytes = 0, .wire_dtype = .u8, .dtype = .uint8, .file_offset = 0, .rel_offset = 0 },
+            .{ .name = prefix ++ "expert_h", .shard_idx = 0, .nbytes = 4, .wire_dtype = .u32, .dtype = .uint32, .file_offset = 0, .rel_offset = 0 },
+        },
+    };
+    defer lossless.arena.deinit();
+    for (lossless.tensors, 0..) |entry, i| try lossless.by_name.put(lossless.arena.allocator(), entry.name, @intCast(i));
+    const shape = es_store.StoreShape{ .all_bytes = es_store.mxfp4RaggedResidentBytes(&lossless, lossless.get(prefix ++ "expert_h").?) };
+    var bill = ArenaBill{ .a = arena.allocator(), .catalog = &lossless, .config = &c };
+    try bill.append(8192, false);
+    try bill.pair1Sizes("layers.0.", 1);
+    const projection = [_]u64{ 512, 4, 4, 1, 4, 4, 8, 32, 1, 1, 4, 1 };
+    try testing.expectEqualSlices(u64, &([_]u64{ 8192, 4 } ++ projection ++ projection), bill.full.items);
+    const slack = bill.split(true, bill.lengths());
+    try testing.expectEqual(16384, slack.trunk);
+    try testing.expect(slack.resident_experts == null);
+    try testing.expectEqual(shape.all_bytes, slack.expertCharge(false, shape.all_bytes));
+
+    // The payload fits in 4 KiB, but its 25 independently aligned outputs do not.
+    try testing.expect(shape.all_bytes > 0 and shape.all_bytes < 4096);
+    try bill.append(4096, false);
+    bill.trunk_end = bill.lengths();
+    try bill.append(16384, false);
+    const end = bill.lengths();
+    try bill.append(2, false);
+    const ragged = bill.split(true, end);
+    try testing.expectEqual(16384, ragged.trunk);
+    try testing.expectEqual(16384, ragged.mtp);
+    try testing.expectEqual(0, ragged.vision);
+    try testing.expectEqual(16384, ragged.resident_experts.?.text);
+    try testing.expectEqual(16384, ragged.resident_experts.?.vision);
 }
