@@ -24,6 +24,7 @@ pub const SlabLayout = struct {
     used_bytes: u32,
 
     pub const default_page_bytes: u32 = 16384;
+    pub const max_page_bytes: u32 = 1 << 30;
     pub const default_group: u32 = 16;
     pub const sub_row_shift: u5 = 6;
     pub const sub_row_mask: u32 = 0x3F;
@@ -35,15 +36,15 @@ pub const SlabLayout = struct {
     pub fn init(head_dim: u32, group: u32) Error!SlabLayout {
         if (head_dim == 0 or group == 0) return error.Dsv41SlabLayoutUnsupported;
         if (head_dim % 8 != 0 or head_dim % group != 0) return error.Dsv41SlabLayoutUnsupported;
-        const codes_bytes: u32 = head_dim / 2;
-        const scales_off = alignUp(codes_bytes, plane_align);
-        const scales_bytes: u32 = head_dim / group;
-        const row_bytes = alignUp(scales_off + scales_bytes, plane_align);
+        const codes_bytes = @as(u64, head_dim) / 2;
+        const scales_off = alignUpU64(codes_bytes, plane_align);
+        const scales_bytes = @as(u64, head_dim) / group;
+        const row_bytes_u64 = alignUpU64(scales_off + scales_bytes, plane_align);
+        if (row_bytes_u64 == 0 or row_bytes_u64 > max_page_bytes) return error.Dsv41SlabLayoutUnsupported;
+        const row_bytes: u32 = @intCast(row_bytes_u64);
         var page_bytes: u32 = @max(default_page_bytes, row_bytes);
         if (!std.math.isPowerOfTwo(page_bytes)) {
-            var p: u32 = 1;
-            while (p < page_bytes) p <<= 1;
-            page_bytes = p;
+            page_bytes = std.math.ceilPowerOfTwo(u32, page_bytes) catch return error.Dsv41SlabLayoutUnsupported;
         }
         const rows_per_slab = @min(page_bytes / row_bytes, max_sub_rows);
         if (rows_per_slab == 0) return error.Dsv41SlabLayoutUnsupported;
@@ -51,16 +52,16 @@ pub const SlabLayout = struct {
             .head_dim = head_dim,
             .group = group,
             .page_bytes = page_bytes,
-            .codes_bytes = codes_bytes,
-            .scales_off = scales_off,
-            .scales_bytes = scales_bytes,
+            .codes_bytes = @intCast(codes_bytes),
+            .scales_off = @intCast(scales_off),
+            .scales_bytes = @intCast(scales_bytes),
             .row_bytes = row_bytes,
             .rows_per_slab = rows_per_slab,
             .used_bytes = rows_per_slab * row_bytes,
         };
     }
 
-    fn alignUp(x: u32, a: u32) u32 {
+    fn alignUpU64(x: u64, a: u64) u64 {
         return (x + a - 1) / a * a;
     }
 
@@ -153,4 +154,10 @@ test "dsv41 SlabLayout: rejects zero/unaligned geometry" {
     try expectError(error.Dsv41SlabLayoutUnsupported, SlabLayout.init(500, 16)); // 500%8!=0
     try expectError(error.Dsv41SlabLayoutUnsupported, SlabLayout.init(512, 24)); // 512%24!=0
     try expectError(error.Dsv41SlabLayoutUnsupported, SlabLayout.init(7, 16));
+}
+
+test "dsv41 SlabLayout: reject oversized rows before rounding the page size" {
+    try expectError(error.Dsv41SlabLayoutUnsupported, SlabLayout.init(0x8000_0000, 16));
+    try expectError(error.Dsv41SlabLayoutUnsupported, SlabLayout.init(0xF000_0000, 16));
+    try expectError(error.Dsv41SlabLayoutUnsupported, SlabLayout.init(0xFFFF_FFE0, 16));
 }

@@ -1098,10 +1098,17 @@ fn buildLayerRows(m: *Model, ps: []Pass, joined: *Shared, li: usize, rows: *Join
         }
         x = try sc.concat(xs, 0);
         if (pre.ctx == null) {
-            // startStreams seeds every row with the same one-hot vector.
-            // Materialize it once even for ragged, stride-zero segments.
-            const seed = try sc.slice(ps[0].cpre, 0, 0, 1);
-            pre = try sc.contiguous(try sc.broadcast(seed, &.{ ci(row), ci(m.cfg.hc_mult) }));
+            if (li == 0) {
+                // startStreams seeds every row with the same stride-zero one-hot vector.
+                const seed = try sc.slice(ps[0].cpre, 0, 0, 1);
+                pre = try sc.contiguous(try sc.broadcast(seed, &.{ ci(row), ci(m.cfg.hc_mult) }));
+            } else {
+                // After a CED split each retained token has its own learned HC weights.
+                const pres = try gpa.alloc(A, ps.len);
+                defer gpa.free(pres);
+                for (ps, pres) |p, *pr| pr.* = p.cpre;
+                pre = try sc.concat(pres, 0);
+            }
         }
         for (ps) |*p| {
             _ = mlx.mlx_array_free(p.x);
@@ -2313,4 +2320,68 @@ pub fn extendState(m: *Model, ids: []const u32, span: usize, vision: ?VisionRows
         pf.restart();
         pf.report(ids.len, pass.p0);
     }
+}
+
+/// Exercise the packed split without loading weights. Stop at the first block
+/// so the capture sees the inputs after the per-pass handles have been freed.
+pub fn testPackedInputs(comptime Capture: type, ids1: []const u32, first: usize) !void {
+    const gpa = std.testing.allocator;
+    const ids0 = [_]u32{ 1, 2, 3, 4 };
+    var m: Model = .{
+        .gpa = gpa,
+        .s = mlx.engine.stream(),
+        .cfg = .{ .layers = 2, .dim = 8, .hc_mult = 4, .window = 2 },
+        .ced_split = 1,
+        .on_engine = true,
+        .act = .float32,
+        .qat_on = false,
+        .embed = .{ .w = none },
+        .head = .{ .w = none },
+        .norm = none,
+        .layers = &.{},
+        .rope_plain = .{ .freqs = none },
+        .rope_yarn = .{ .freqs = none },
+    };
+    const host = mlx.engine.enter(m.s);
+    defer host.end();
+    var sc = m.scope();
+    defer sc.deinit();
+    var requests: [2]Request = @splat(.{ .state = .{ .gpa = gpa, .layers = &.{} } });
+    var segs = [_]Seg{ .{ .request = &requests[0], .ids = &ids0 }, .{ .request = &requests[1], .ids = ids1 } };
+    var ps: [2]Pass = undefined;
+    var made: usize = 0;
+    defer for (ps[0..made]) |*p| p.deinit(gpa);
+    for (&ps, segs) |*p, sg| {
+        p.* = .{ .st = &sg.request.state.?, .ids = sg.ids, .p0 = 0, .span = SPAN, .rows = &.{}, .x = none, .cpre = none, .sh = try Shared.init(gpa, 1) };
+        made += 1;
+        if (first == 0) {
+            const emb = try sc.zeros(&.{ ci(p.ids.len), 8 }, .float32);
+            p.x, p.cpre = try dsv41_model.startStreams(&sc, &m, emb, p.ids.len, null);
+            try std.testing.expectEqual(0, @import("../tensor/core.zig").of(p.cpre).strides[0]);
+        }
+    }
+    var joined = try Shared.init(gpa, 1);
+    defer joined.deinit(gpa);
+    const Probe = struct {
+        fn block(_: *Scope, _: *const Model, li: usize, _: A, pre: A, _: *Shared, _: []const AttnSeg) !dsv41_model.Pair {
+            try Capture.check(li, pre);
+            return error.Captured;
+        }
+    };
+    var stream: JoinedRows = .{ .wide_block = Probe.block };
+    defer stream.deinit();
+    const total = ids0.len + ids1.len;
+    if (first != 0) {
+        stream.x = sc.out(try sc.zeros(&.{ ci(total), 4, 8 }, .float32));
+        stream.pre = sc.out(try Capture.input(&sc, total));
+        try stream.split(&m, &ps);
+        for (&ps, &segs) |*p, *sg| {
+            const tail = (try cedFork(&m, p, .last)) orelse continue;
+            p.deinit(gpa);
+            p.* = tail;
+            sg.ids = p.ids;
+        }
+    }
+    const kept = ps[0].ids.len + ps[1].ids.len;
+    try @import("../test_expect.zig").expectError(error.Captured, runLayersRows(&m, &ps, &segs, &joined, &stream, kept, first));
 }

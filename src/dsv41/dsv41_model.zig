@@ -1043,7 +1043,7 @@ pub const Model = struct {
         return self.cfg.isIndexSource(l);
     }
     pub fn ratio(self: *const Model, l: usize) usize {
-        return self.cfg.ratios[l];
+        return if (l < self.cfg.layers) self.cfg.ratios[l] else 0;
     }
     pub fn ropeFor(self: *const Model, li: usize) *const Rope {
         return if (self.ratio(li) > 0) &self.rope_yarn else &self.rope_plain;
@@ -1128,6 +1128,7 @@ pub fn init(gpa: std.mem.Allocator, cfg: Config, weights: *model_weights.Weights
     }
     var freqs: [256]f32 = undefined;
     const half = c.rope_dim / 2;
+    if (c.rope_dim % 2 != 0 or half == 0 or half > freqs.len) return error.UnsupportedDsv41Config;
     qat_mod.invFreqs(freqs[0..half], c.rope_dim, 0, c.rope_theta, 1, c.beta_fast, c.beta_slow);
     m.rope_plain.freqs = try lc.own(try mlx.newData(&freqs, &[_]c_int{ci(half)}, .float32));
     qat_mod.invFreqs(freqs[0..half], c.rope_dim, c.yarn_orig, c.compress_rope_theta, c.yarn_factor, c.beta_fast, c.beta_slow);
@@ -1223,12 +1224,8 @@ var state_ids: u64 = 0;
 
 pub fn newState(m: *const Model) !State {
     const c = &m.cfg;
-    const layers = try m.gpa.alloc(LState, c.layers);
-    var made: usize = 0;
-    errdefer {
-        for (layers[0..made]) |*l| l.deinit();
-        m.gpa.free(layers);
-    }
+    var st: State = .{ .gpa = m.gpa, .id = 0, .layers = &.{}, .ds = &.{}, .offload_rt = m.kv_offload };
+    errdefer st.deinit();
     // With DSpark on, the rings hold the rows of a verify chunk beyond the window, so a rejected row never
     // overwrites a row a later query still reads.
     const slack: usize = if (m.dspark != null) cfg_mod.ring_slack else 0;
@@ -1237,30 +1234,39 @@ pub fn newState(m: *const Model) !State {
     const s = stateStream(m);
     const owned = mlx.engine.widePhase();
     defer owned.end();
-    for (layers, 0..) |*l, li| {
-        l.* = .{ .win = try Ring.init(c.window + slack, c.head_dim, m.act, s) };
-        made += 1;
-        // With the round trips on, the rows are FP4 values and are kept in that format.
-        const packed_kv = m.qat_on and m.pack_kv;
-        if (m.isKvSource(li)) l.comp = .{ .width = c.head_dim, .dtype = m.act, .pack = if (packed_kv) .{ .mode = .fp4_e4m3, .group = 16 } else null };
-        if (c.isOwner(li)) l.idx_k = .{ .width = c.index_head_dim, .dtype = m.act, .pack = if (packed_kv) .{ .mode = .fp4_ue8m0, .group = 32 } else null };
-    }
-    var ds: []Ring = &.{};
-    var rings: usize = 0;
-    errdefer {
-        for (ds[0..rings]) |*r| r.deinit();
-        m.gpa.free(ds);
-    }
-    if (m.dspark != null) {
-        ds = try m.gpa.alloc(Ring, c.n_mtp);
+    st.layers = blk: {
+        const layers = try m.gpa.alloc(LState, c.layers);
+        var made: usize = 0;
+        errdefer {
+            for (layers[0..made]) |*l| l.deinit();
+            m.gpa.free(layers);
+        }
+        for (layers, 0..) |*l, li| {
+            l.* = .{ .win = try Ring.init(c.window + slack, c.head_dim, m.act, s) };
+            made += 1;
+            // With the round trips on, the rows are FP4 values and are kept in that format.
+            const packed_kv = m.qat_on and m.pack_kv;
+            if (m.isKvSource(li)) l.comp = .{ .width = c.head_dim, .dtype = m.act, .pack = if (packed_kv) .{ .mode = .fp4_e4m3, .group = 16 } else null };
+            if (c.isOwner(li)) l.idx_k = .{ .width = c.index_head_dim, .dtype = m.act, .pack = if (packed_kv) .{ .mode = .fp4_ue8m0, .group = 32 } else null };
+        }
+        break :blk layers;
+    };
+    st.ds = blk: {
+        if (m.dspark == null) break :blk &.{};
+        const ds = try m.gpa.alloc(Ring, c.n_mtp);
+        var rings: usize = 0;
+        errdefer {
+            for (ds[0..rings]) |*r| r.deinit();
+            m.gpa.free(ds);
+        }
         for (ds) |*r| {
             r.* = try Ring.init(c.window, c.head_dim, m.act, s);
             rings += 1;
         }
-    }
+        break :blk ds;
+    };
     state_ids += 1;
-    var st: State = .{ .gpa = m.gpa, .id = state_ids, .layers = layers, .ds = ds, .offload_rt = m.kv_offload };
-    errdefer st.deinit();
+    st.id = state_ids;
     if (m.loop) |lp| {
         const extra = lp.extraLayers();
         if (extra > 0) try st.initExtraRings(extra, m.extraRingWindow() + slack, c.head_dim, m.act, s);
