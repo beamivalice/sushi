@@ -1,20 +1,35 @@
 # EXL3 / STQ encoder core
 
-The numerical core, Metal search kernels, and shard writers in `src/encoder/` powering the standalone zero-MLX `bento`
+The numerical core, Metal search kernels, and shard writers in `src/bento/` powering the standalone zero-MLX `bento`
 binary. CLI commands, calibration, tuning, and resume are in [encoder](encoder.md); the on-disk contract is
 [pack-format](pack-format.md).
 
-`sushi_encoder` imports `sushi_exl3` for codebooks and decoders and the zero-MLX host root (`src/bento_host.zig` /
-`src/tests_encoder_host.zig`) for direct Metal (`src/encoder/metal_ctx.zig` over `src/metal.zig`), pure-Zig SIMD
-affine quantization (`src/encoder/affine.zig`), Cooler Metal ops, tokenizer, KLD loader, and MoE tap — linking zero
-`libmlxc`, zero `libmlx`, and zero `libc++`.
+`sushi_encoder` (`src/bento/root.zig`) imports `sushi_exl3` for codebooks and decoders, leaf `sushi_mxfp8`
+(`src/bento/codecs/mxfp8.zig`, tested by `test-host-mxfp8`), `sushi_device`, and the zero-MLX host root
+(`src/bento_host.zig` / `src/tests_encoder_host.zig`) for direct Metal (`src/bento/core/metal_ctx.zig` over
+`src/metal.zig`), pure-Zig SIMD affine quantization (`src/bento/codecs/affine.zig`), Cooler Metal ops, tokenizer, KLD
+loader, and MoE tap — linking zero `libmlxc`, zero `libmlx`, and zero `libc++`.
 
 Index: [AGENTS.md](../AGENTS.md#docs-index). Related: [engine-exl3-experts](engine-exl3-experts.md),
 [encoder](encoder.md), [pack-format](pack-format.md).
 
-## Trellis search (`encode.zig`, `metal_search.zig`, `spec1_kernel.zig`)
+## 5-layer DAG (`scripts/bento_dag.py --bento-dag`)
 
-One 16×16 tile at a time. `encode.zig` is the CPU oracle: two-pass tail-biting Viterbi (a free pass over `pin_pass`
+`src/bento/` is a strict acyclic 5-layer domain hierarchy (68 `.zig` files, 0 cycles, 0 upward or cross-arch edges):
+
+| Layer | Path | Allowed internal imports | Contents |
+|---|---|---|---|
+| Layer 0 | `src/bento/core/` | `core` | `metal_ctx`, `safetensors`, `safetensors_dir`, `shard`, `pack`, `source`, `calib`, `fisher`, `pool`, `stages`, `convert_threads`, `trunk_from`, `test_expect` |
+| Layer 1 | `src/bento/codecs/` | `core`, `codecs` | `encode_common`, `encode`, `pair_search`, `pair_kernel`, `spec1_kernel`, `metal_search`, `metal_ops`, `quantize`, `gpu_factor`, `target`, `affine`, `gptq`, `vision_affine`, `stq_tensor`, `fast_dense`, leaf `mxfp8` (`sushi_mxfp8`) |
+| Layer 2 | `src/bento/pipeline/` | `core`, `codecs`, `pipeline` | `convert`, `hessians`, `rate_plan`, `cooler_ops`, `stq_driver` |
+| Layer 3 | `src/bento/arch/` | `core`, `codecs`, `pipeline`, same arch family | `qwen4*`, `dsv41*`, `hy4`, `step5`, `mistral5_*` (zero cross-arch edges) |
+| Parallel | `src/bento/tune/` | `core`, `tune` | `tune_*.zig` (`tune_nax_test.zig` split out to keep `tune_nax -> tune_ops` acyclic); compiled as standalone `bento_tune.o` via `src/bento/tune_unit.zig` (`sushi_bento_tune_run` C-ABI seam) |
+| Top-level | `src/bento/` | all | `root.zig`, `cli.zig`, `ubench.zig`, `tune_unit.zig` (`tune_unit.zig` transitive closure stays within `core/` + `tune/`) |
+
+## Trellis search (`codecs/encode.zig`, `codecs/encode_common.zig`, `codecs/metal_search.zig`, `codecs/spec1_kernel.zig`)
+
+One 16×16 tile at a time. `codecs/encode.zig` is the CPU oracle (sharing tile packing and vectorized argmin with
+`codecs/pair_search.zig` via leaf `codecs/encode_common.zig`): two-pass tail-biting Viterbi (a free pass over `pin_pass`
 positions on each side of the wrap selects the closing register; a second pass pinned to it emits the path). It mirrors
 the Metal kernel's arithmetic (f32 squared error, f16 path costs, 1-byte backpointers) and matches the Metal search
 code-for-code at every admitted rate and window; every packed tile decodes to the exact values the search scored.
@@ -30,7 +45,7 @@ code-for-code at every admitted rate and window; every packed tile decodes to th
   TG cost row using a hash-filled decode table (`half4` loads); other plans use two cost rows.
 
 <a id="pair1-search"></a>
-### PAIR1 pair search (`pair_search.zig`, `pair_kernel.zig`)
+### PAIR1 pair search (`codecs/pair_search.zig`, `codecs/pair_kernel.zig`)
 
 PAIR1 decodes weights `2j` and `2j+1` from the window ending at weight `2j+1`, so the search steps once per pair (128
 steps per tile) with a 16-bit (or 18-bit) window state:
@@ -65,9 +80,9 @@ device memory (`pair_kernel.planFor`, verified by `isValidPlan`, timed/overridde
   predecessor, `8` = dead hop routed to pinned recovery). W18 keeps wide traceback and FP32 scoring. Re-centering fences
   device writes before replacing the preceding row, and traceback waits on the last stored row.
 
-## Quantizer and GPU factor (`quantize.zig`, `gpu_factor.zig`)
+## Quantizer and GPU factor (`codecs/quantize.zig`, `codecs/gpu_factor.zig`)
 
-`quantize.zig` maps a public weight `[in, out]` (both 128-multiples) and its input Hessian to packed tiles, `suh`, and
+`codecs/quantize.zig` maps a public weight `[in, out]` (both 128-multiples) and its input Hessian to packed tiles, `suh`, and
 `svh`:
 - Block-RMS input scales, optional output scales (e.g. Fisher), SplitMix64 sign vectors (`signs(seed, name, len)`,
   deterministic by tensor name including expert index), and the 128-point Hadamard transform produce the inner matrix.
@@ -81,22 +96,28 @@ device memory (`pair_kernel.planFor`, verified by `isValidPlan`, timed/overridde
 - One global scale per tensor is found by batched golden-section search (initial pair + 7 refinements, folded into
   `suh`: `inner *= g`, `suh /= g`).
 
-## Sources, affine quantization, and writers
+## Sources, affine/dense quantization, and writers
 
-- **Sources (`source.zig`):** identifies supported architectures (`Arch`: `qwen4_exp`, `mimo_v2`, `glm5_next`,
-  `deepseek_v41`, `hy_v4_flash`, `step5_vl`, `mistral5`) and streams BF16, FP8 e4m3 (128×128 block scales), and MXFP4
-  into f32 one tensor/expert at a time.
-- **Affine quantization (`affine.zig`, `gptq.zig`, `vision_affine.zig`):** pure-Zig SIMD affine quantization/dequant
-  (`bits ∈ {2,3,4,5,6,8}`, `group_size ∈ {32,64,128}`), bit-for-bit identical to MLX's CPU `mlx_quantize(..., "affine")`
-  with zero MLX dependency. Used by trunk RTN, `bento vision` (Hy4-Flash / Step-5 affine-8 vision), and GPTQ helpers.
-- **Shard writer (`shard.zig`, `pack.zig`, `stq_tensor.zig`, `mistral5_*`, `tune_*.zig`):** `shard.writeLayer` writes a
-  layer's 9 tensors (`trellis`/`suh`/`svh` for gate/up/down) to `layer-{L}.safetensors` or `mtp-{L}.safetensors` via
-  temp file + `link` (refusing overwrite with `ShardExists`, leaving no truncated shards on crash). Architecture
-  drivers (`driver.zig`, `dsv41.zig`, `hy4.zig`, `step5.zig`, `trunk_stq.zig`, `mistral5_lossless_pack.zig`,
-  `mistral5_stq_pack.zig`), generic tensor STQ (`stq_tensor.zig`), adapter folding (`dsv41_loop_fold.zig`,
-  `qwen4_loop_fold.zig`, `dsv41_dspark_fold.zig`), and E2E KL tuning (`tune_*.zig`) build on the same core.
+- **Sources (`core/source.zig`, `core/safetensors_dir.zig`):** identifies supported architectures (`Arch`: `qwen4_exp`,
+  `mimo_v2`, `glm5_next`, `deepseek_v41`, `hy_v4_flash`, `step5_vl`, `mistral5`) and streams BF16, FP8 e4m3 (128×128
+  block scales), and MXFP4 into f32 one tensor/expert at a time; `core/safetensors_dir.zig` provides indexed safetensors
+  directory reads shared by Mistral 5 packing and tuning.
+- **Affine, FAST6/8 & MXFP8 quantization (`codecs/affine.zig`, `codecs/gptq.zig`, `codecs/vision_affine.zig`,
+  `codecs/fast_dense.zig`, `codecs/mxfp8.zig`):** pure-Zig SIMD affine quantization/dequant (`bits ∈ {2,3,4,5,6,8}`,
+  `group_size ∈ {32,64,128}`), bit-for-bit identical to MLX's CPU `mlx_quantize(..., "affine")` with zero MLX
+  dependency, used by trunk RTN, `bento vision` (Hy4-Flash / Step-5 affine-8 vision), and GPTQ helpers.
+  `codecs/fast_dense.zig` holds reusable FAST8 / FAST6-G1 quantization primitives; leaf `codecs/mxfp8.zig`
+  (`sushi_mxfp8`, standalone `test-host-mxfp8`) shares BF16→FP8 E4M3/UE8M0 rounding between the Mistral 5 loader and
+  packer.
+- **Shard writers (`core/shard.zig`, `core/pack.zig`, `codecs/stq_tensor.zig`, `arch/*.zig`, `tune/tune_*.zig`):**
+  `shard.writeLayer` writes a layer's 9 tensors (`trellis`/`suh`/`svh` for gate/up/down) to `layer-{L}.safetensors` or
+  `mtp-{L}.safetensors` via temp file + `link` (refusing overwrite with `ShardExists`, leaving no truncated shards on
+  crash). Architecture drivers (`arch/qwen4.zig`, `arch/qwen4_trunk_stq.zig`, `arch/dsv41.zig`, `arch/hy4.zig`,
+  `arch/step5.zig`, `arch/mistral5_lossless_pack.zig`, `arch/mistral5_stq_pack.zig`), generic tensor STQ
+  (`codecs/stq_tensor.zig`), adapter folding (`arch/dsv41_loop_fold.zig`, `arch/qwen4_loop_fold.zig`,
+  `arch/dsv41_dspark_fold.zig`), and E2E KL tuning (`tune/tune_*.zig`, linked as `bento_tune.o`) build on the same core.
 
-## Fixtures (`src/encoder/fixtures/`)
+## Fixtures (`src/bento/fixtures/`)
 
 Seven committed fixtures pin the encoder core:
 - `exl3_encode_pinpass.safetensors`: 12 tiles and SPEC1 shortened pin-pass codes (`tests/dump_encoder_pinpass_fixture.py`).

@@ -292,3 +292,15 @@ test "dsv41 packed prefill CED split coalesces adjacent pre rows and layer zero 
     try testing.expectEqual(Capture.orig_pre_store, Capture.pre_store);
     try testing.expectEqual(2 * hc * @sizeOf(f32), Capture.pre_offset);
 }
+
+test "dsv41 joined capture fills both slots for duplicate programmatic DSpark targets" {
+    const core = @import("../tensor/core.zig");
+    const plan = @import("../tensor/plan/plan_api.zig");
+    var driver: plan.Driver = .{ .gpa = testing.allocator };
+    defer driver.deinit();
+    var rec = plan.Recorder.begin(testing.allocator);
+    defer rec.deinit();
+    try core.beginRecording(.{ .dry = .{ .driver = &driver } }, &rec);
+    defer core.endRecording() catch {};
+    try @import("dsv41_forward.zig").testJoinedTargets(&.{ 1, 1 });
+}

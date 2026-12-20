@@ -235,16 +235,20 @@ pub const SD1_P5_SOURCE = shared_msl.sampler.SD1_P5_SOURCE;
 var sd1_kernels: [5]?mlx.mlx_fast_metal_kernel = @splat(null);
 var sd1_cfgs: [5][12]?Entry = @splat(@splat(null));
 
-fn getSd1Kernel(idx: usize, name: [:0]const u8, in_names: []const [*:0]const u8, out_names: []const [*:0]const u8, src: [:0]const u8) !mlx.mlx_fast_metal_kernel {
-    if (sd1_kernels[idx]) |k| return k;
+fn getKernelCached(slot: *?mlx.mlx_fast_metal_kernel, name: [:0]const u8, header: [:0]const u8, in_names: []const [*:0]const u8, out_names: []const [*:0]const u8, src: [:0]const u8) !mlx.mlx_fast_metal_kernel {
+    if (slot.*) |k| return k;
     const ins = mlx.mlx_vector_string_new_data(in_names.ptr, in_names.len);
     defer _ = mlx.mlx_vector_string_free(ins);
     const outs = mlx.mlx_vector_string_new_data(out_names.ptr, out_names.len);
     defer _ = mlx.mlx_vector_string_free(outs);
-    const k = mlx.mlx_fast_metal_kernel_new(name, ins, outs, src, SD1_HEADER, true, false);
+    const k = mlx.mlx_fast_metal_kernel_new(name, ins, outs, src, header, true, false);
     if (k.ctx == null) return error.MetalKernelCompileFailed;
-    sd1_kernels[idx] = k;
+    slot.* = k;
     return k;
+}
+
+fn getSd1Kernel(idx: usize, name: [:0]const u8, in_names: []const [*:0]const u8, out_names: []const [*:0]const u8, src: [:0]const u8) !mlx.mlx_fast_metal_kernel {
+    return getKernelCached(&sd1_kernels[idx], name, SD1_HEADER, in_names, out_names, src);
 }
 
 const OutSpec = struct { shape: []const c_int, dt: mlx.mlx_dtype };
@@ -257,25 +261,29 @@ const CfgHandle = struct {
     }
 };
 
-fn getSd1Cfg(idx: usize, key: Key, grid_x: c_int, tg_x: c_int, outs: []const OutSpec) !CfgHandle {
-    for (sd1_cfgs[idx]) |item| if (item) |entry| if (std.meta.eql(key, entry.key)) return .{ .cfg = entry.value, .owned = false };
+fn getCfgCached(cache: []?Entry, key: Key, grid_x: c_int, grid_y: c_int, tg_x: c_int, outs: []const OutSpec) !CfgHandle {
+    for (cache) |item| if (item) |entry| if (std.meta.eql(key, entry.key)) return .{ .cfg = entry.value, .owned = false };
     const cfg = mlx.mlx_fast_metal_kernel_config_new();
     var owned = true;
     errdefer if (owned) {
         _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
     };
     for (outs) |o| try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, o.shape.ptr, o.shape.len, o.dt));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, grid_x, 1, 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, grid_x, grid_y, 1));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, tg_x, 1, 1));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "V", key.vocab));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "TG", tg_x));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "T", key.dtype));
-    for (&sd1_cfgs[idx]) |*item| if (item.* == null) {
+    for (cache) |*item| if (item.* == null) {
         item.* = .{ .key = key, .value = cfg };
         owned = false;
         break;
     };
     return .{ .cfg = cfg, .owned = owned };
+}
+
+fn getSd1Cfg(idx: usize, key: Key, grid_x: c_int, tg_x: c_int, outs: []const OutSpec) !CfgHandle {
+    return getCfgCached(&sd1_cfgs[idx], key, grid_x, 1, tg_x, outs);
 }
 
 fn sd1Apply(k: mlx.mlx_fast_metal_kernel, cfg: mlx.mlx_fast_metal_kernel_config, inputs: []const Arr, comptime n_out: usize, s: mlx.mlx_stream) ![n_out]Arr {
@@ -339,7 +347,9 @@ fn launchRows1(logits: Arr, vocab: c_int, dtype: mlx.mlx_dtype, fparams: Arr, up
     return .{ .tok = o5[0], .route = o3[1] };
 }
 
-/// One-kernel GPU Leviathan speculative rejection sampling across `rows` verify rows.
+/// GPU Leviathan speculative rejection sampling across `rows` verify rows:
+/// dispatches the 5-kernel parallel `REJ_P1..P5` pipeline for `4096 <= vocab <= 2_097_152`,
+/// falling back to the single-kernel `sushi_sampler_reject` otherwise.
 /// Returns `[rows, 2]` uint32 (`accept_flag, tok_id`), not yet evaluated.
 pub fn rejectionVerdict(
     v_logits: Arr,
@@ -369,6 +379,90 @@ pub fn rejectionVerdict(
     }
 }
 
+const rej_par_g: c_int = 16;
+const rej_par_tg: c_int = 256;
+const rej_par_nb: c_int = 64;
+const rej_par_sub: c_int = 256;
+const rej_par_min_vocab: c_int = 4096;
+/// Keep per-TG `tm` atomic mass sums (`<= (V / 16) * 16384`) below `2^31`.
+const rej_par_max_vocab: c_int = 2_097_152;
+
+pub const REJ_PAR_HEADER = shared_msl.sampler.REJ_PAR_HEADER;
+pub const REJ_P1_SOURCE = shared_msl.sampler.REJ_P1_SOURCE;
+pub const REJ_P2_SOURCE = shared_msl.sampler.REJ_P2_SOURCE;
+pub const REJ_P3_SOURCE = shared_msl.sampler.REJ_P3_SOURCE;
+pub const REJ_P4_SOURCE = shared_msl.sampler.REJ_P4_SOURCE;
+pub const REJ_P5_SOURCE = shared_msl.sampler.REJ_P5_SOURCE;
+
+var rej_par_kernels: [5]?mlx.mlx_fast_metal_kernel = @splat(null);
+var rej_par_cfgs: [5][12 * max_rows]?Entry = @splat(@splat(null));
+
+fn launchRejectPar(
+    v_logits: Arr,
+    d_logits: Arr,
+    ids_arr: Arr,
+    fparams: Arr,
+    uparams: Arr,
+    key_arr: Arr,
+    total_rows: c_int,
+    draft_q_rows: u32,
+    vocab: c_int,
+    dtype: mlx.mlx_dtype,
+    own: bool,
+    s: mlx.mlx_stream,
+    tg: u32,
+) !Arr {
+    const n_sides: c_int = total_rows + @as(c_int, @intCast(draft_q_rows));
+    const tg_i: c_int = @intCast(tg);
+    const key_p = Key{ .rows = n_sides, .vocab = vocab, .dtype = dtype, .own = own, .tg = @intCast(rej_par_tg) };
+    const key_s = Key{ .rows = n_sides, .vocab = vocab, .dtype = dtype, .own = own, .tg = tg };
+    const key_r = Key{ .rows = total_rows, .vocab = vocab, .dtype = dtype, .own = own, .tg = tg };
+    const k1 = try getKernelCached(&rej_par_kernels[0], "sushi_rej_p1", REJ_PAR_HEADER, &.{ "v_logits", "d_logits", "fparams", "uparams" }, &.{"pm"}, REJ_P1_SOURCE);
+    const k2 = try getKernelCached(&rej_par_kernels[1], "sushi_rej_p2", REJ_PAR_HEADER, &.{ "v_logits", "d_logits", "fparams", "uparams", "pm" }, &.{ "gh", "gm", "gz" }, REJ_P2_SOURCE);
+    const k3 = try getKernelCached(&rej_par_kernels[2], "sushi_rej_p3", REJ_PAR_HEADER, &.{ "v_logits", "d_logits", "fparams", "uparams", "pm", "gh", "gm", "gz" }, &.{ "stats", "sub_meta" }, REJ_P3_SOURCE);
+    const k4 = try getKernelCached(&rej_par_kernels[3], "sushi_rej_p4", REJ_PAR_HEADER, &.{ "v_logits", "d_logits", "fparams", "uparams", "sub_meta" }, &.{ "sub_c", "sub_f", "s_above" }, REJ_P4_SOURCE);
+    const k5 = try getKernelCached(&rej_par_kernels[4], "sushi_rej_p5", REJ_PAR_HEADER, &.{ "v_logits", "d_logits", "draft_ids", "fparams", "uparams", "keys", "stats", "sub_meta", "sub_c", "sub_f", "s_above" }, &.{"out"}, REJ_P5_SOURCE);
+
+    const c1 = try getCfgCached(&rej_par_cfgs[0], key_p, rej_par_g * rej_par_tg, n_sides, rej_par_tg, &.{.{ .shape = &.{n_sides * rej_par_g}, .dt = .float32 }});
+    defer c1.deinit();
+    const c2 = try getCfgCached(&rej_par_cfgs[1], key_p, rej_par_g * rej_par_tg, n_sides, rej_par_tg, &.{
+        .{ .shape = &.{n_sides * rej_par_g * rej_par_nb}, .dt = .uint32 },
+        .{ .shape = &.{n_sides * rej_par_g * rej_par_nb}, .dt = .uint32 },
+        .{ .shape = &.{n_sides * rej_par_g * 16}, .dt = .float32 },
+    });
+    defer c2.deinit();
+    const c3 = try getCfgCached(&rej_par_cfgs[2], key_s, tg_i, n_sides, tg_i, &.{
+        .{ .shape = &.{n_sides * 4}, .dt = .uint32 },
+        .{ .shape = &.{n_sides * 4}, .dt = .uint32 },
+    });
+    defer c3.deinit();
+    const c4 = try getCfgCached(&rej_par_cfgs[3], key_p, rej_par_g * rej_par_tg, n_sides, rej_par_tg, &.{
+        .{ .shape = &.{n_sides * rej_par_g * rej_par_sub}, .dt = .uint32 },
+        .{ .shape = &.{n_sides * rej_par_g * rej_par_sub}, .dt = .uint32 },
+        .{ .shape = &.{n_sides * rej_par_g * 2}, .dt = .float32 },
+    });
+    defer c4.deinit();
+    const c5 = try getCfgCached(&rej_par_cfgs[4], key_r, total_rows * tg_i, 1, tg_i, &.{.{ .shape = &.{ total_rows, 2 }, .dt = .uint32 }});
+    defer c5.deinit();
+
+    const o1 = try sd1Apply(k1, c1.cfg, &.{ v_logits, d_logits, fparams, uparams }, 1, s);
+    defer _ = mlx.mlx_array_free(o1[0]);
+    const o2 = try sd1Apply(k2, c2.cfg, &.{ v_logits, d_logits, fparams, uparams, o1[0] }, 3, s);
+    defer for (o2) |a| {
+        _ = mlx.mlx_array_free(a);
+    };
+    const o3 = try sd1Apply(k3, c3.cfg, &.{ v_logits, d_logits, fparams, uparams, o1[0], o2[0], o2[1], o2[2] }, 2, s);
+    defer for (o3) |a| {
+        _ = mlx.mlx_array_free(a);
+    };
+    const o4 = try sd1Apply(k4, c4.cfg, &.{ v_logits, d_logits, fparams, uparams, o3[1] }, 3, s);
+    defer for (o4) |a| {
+        _ = mlx.mlx_array_free(a);
+    };
+    const o5 = try sd1Apply(k5, c5.cfg, &.{ v_logits, d_logits, ids_arr, fparams, uparams, key_arr, o3[0], o3[1], o4[0], o4[1], o4[2] }, 1, s);
+    return o5[0];
+}
+
 fn launchReject(
     v_logits: Arr,
     d_logits: Arr,
@@ -393,60 +487,27 @@ fn launchReject(
     if (tg > ladder_cell.get().grant_for_test) return error.SamplerDrawGroupRefused;
     const scope = mlx.engine.enter(s);
     defer scope.end();
-    if (reject_kernel == null) {
-        const ins = mlx.mlx_vector_string_new_data(&.{ "v_logits", "d_logits", "draft_ids", "fparams", "uparams", "keys" }, 6);
-        defer _ = mlx.mlx_vector_string_free(ins);
-        const outs = mlx.mlx_vector_string_new_data(&.{"out"}, 1);
-        defer _ = mlx.mlx_vector_string_free(outs);
-        const k = mlx.mlx_fast_metal_kernel_new("sushi_sampler_reject", ins, outs, REJECT_SOURCE, HEADER, true, false);
-        if (k.ctx == null) return error.MetalKernelCompileFailed;
-        reject_kernel = k;
-    }
-    const key = Key{ .rows = v_sh[0], .vocab = v_sh[1], .dtype = dtype, .own = scope.own, .tg = tg };
-    var cached: ?mlx.mlx_fast_metal_kernel_config = null;
-    for (reject_configs) |item| if (item) |entry| if (std.meta.eql(key, entry.key)) {
-        cached = entry.value;
-        break;
-    };
-    const cfg = cached orelse mlx.mlx_fast_metal_kernel_config_new();
-    var retained = cached != null;
-    defer if (!retained) {
-        _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
-    };
-    if (cached == null) {
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ key.rows, 2 }, 2, .uint32));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, key.rows * @as(c_int, @intCast(tg)), 1, 1));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, @intCast(tg), 1, 1));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "V", key.vocab));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "TG", @intCast(tg)));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "T", dtype));
-        for (&reject_configs) |*item| if (item.* == null) {
-            item.* = .{ .key = key, .value = cfg };
-            retained = true;
-            break;
-        };
-    }
     const q = effectiveMinP(min_p);
     const k1 = top_k == 1;
     const fp = [3]f32{ 1.0 / temperature, if (k1) 1.0 else top_p, if (!k1 and q > 0) @log(q) else 0 };
     const up = [4]u32{ top_k, @intFromBool(!k1 and q > 0), draft_q_rows, @intCast(keys.len) };
-    const ids_arr = try mlx.newData(draft_ids.ptr, &[_]c_int{key.rows}, .uint32);
+    const ids_arr = try mlx.newData(draft_ids.ptr, &[_]c_int{v_sh[0]}, .uint32);
     defer _ = mlx.mlx_array_free(ids_arr);
     const fparams = try mlx.newData(&fp, &[_]c_int{3}, .float32);
     defer _ = mlx.mlx_array_free(fparams);
     const uparams = try mlx.newData(&up, &[_]c_int{4}, .uint32);
     defer _ = mlx.mlx_array_free(uparams);
-    const key_arr = try mlx.newData(keys.ptr, &[_]c_int{ key.rows, 6 }, .uint32);
+    const key_arr = try mlx.newData(keys.ptr, &[_]c_int{ v_sh[0], 6 }, .uint32);
     defer _ = mlx.mlx_array_free(key_arr);
-    const ins = mlx.mlx_vector_array_new_data(&.{ v_logits, d_logits, ids_arr, fparams, uparams, key_arr }, 6);
-    defer _ = mlx.mlx_vector_array_free(ins);
-    var outs = mlx.mlx_vector_array_new();
-    defer _ = mlx.mlx_vector_array_free(outs);
-    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&outs, reject_kernel.?, ins, cfg, s));
-    var out = mlx.mlx_array_new();
-    errdefer _ = mlx.mlx_array_free(out);
-    try mlx.check(mlx.mlx_vector_array_get(&out, outs, 0));
-    return out;
+    if (v_sh[1] >= rej_par_min_vocab and v_sh[1] <= rej_par_max_vocab) {
+        return launchRejectPar(v_logits, d_logits, ids_arr, fparams, uparams, key_arr, v_sh[0], draft_q_rows, v_sh[1], dtype, scope.own, s, tg);
+    }
+    const rk = try getKernelCached(&reject_kernel, "sushi_sampler_reject", HEADER, &.{ "v_logits", "d_logits", "draft_ids", "fparams", "uparams", "keys" }, &.{"out"}, REJECT_SOURCE);
+    const key = Key{ .rows = v_sh[0], .vocab = v_sh[1], .dtype = dtype, .own = scope.own, .tg = tg };
+    const cfg = try getCfgCached(&reject_configs, key, key.rows * @as(c_int, @intCast(tg)), 1, @intCast(tg), &.{.{ .shape = &.{ key.rows, 2 }, .dt = .uint32 }});
+    defer cfg.deinit();
+    const out = try sd1Apply(rk, cfg.cfg, &.{ v_logits, d_logits, ids_arr, fparams, uparams, key_arr }, 1, s);
+    return out[0];
 }
 
 fn keyOf(x: f32) u32 {
@@ -1716,6 +1777,154 @@ test "sampler draw rejectionVerdict: V=4096 forced reject recovers residual id 1
         try testing.expectEqual(@as(u32, 0), res[4]);
         try testing.expectEqual(@as(u32, 0), res[5]);
     }
+    // Deferred P_r fallback: Q == P (empty residual) with suppressed d_id must fall back to Gumbel-max over P_r.
+    {
+        const inf_val = std.math.inf(f32);
+        const f_v = try a.alloc(f32, 2 * V);
+        defer a.free(f_v);
+        @memset(f_v, -inf_val);
+        for (0..2) |r| {
+            f_v[r * V + 0] = 2.0;
+            f_v[r * V + 1] = 2.0;
+            f_v[r * V + 2] = 2.0;
+            f_v[r * V + 3] = 2.0;
+        }
+        const v_fb = try mlx.newData(f_v.ptr, &[_]c_int{ 2, @intCast(V) }, .float32);
+        defer _ = mlx.mlx_array_free(v_fb);
+        const d_fb = try mlx.newData(f_v.ptr, &[_]c_int{ 1, @intCast(V) }, .float32);
+        defer _ = mlx.mlx_array_free(d_fb);
+        const order = try a.alloc(u32, V);
+        defer a.free(order);
+        const bk = [2]u32{ 0x12345678, 0x9abcdef0 };
+        const want = hostDraw(f_v[0..V], order, 1.0, 1.0, 0, 0, bk).id;
+        const keys_fb = [_][6]u32{
+            .{ 1, 2, 3, 4, bk[0], bk[1] },
+            .{ 1, 2, 3, 4, bk[0], bk[1] },
+        };
+        const out_fb = try rejectionVerdict(v_fb, d_fb, &.{ 4, 0 }, 1, 1.0, 1.0, 0, 0, &keys_fb, s);
+        defer _ = mlx.mlx_array_free(out_fb);
+        try mlx.check(mlx.mlx_array_eval(out_fb));
+        const res_fb = try mlx.hostResult(u32, out_fb, null);
+        try testing.expectEqual(@as(u32, 0), res_fb[0]);
+        try testing.expectEqual(want, res_fb[1]);
+    }
+    // Regression for REJ_P3 cut_lo != cut_hi nucleus truncation:
+    // cut_lo=0 (2 ids), cut_hi=3 (3 ids); host keeps id 2000 (prob 0.100), so drafting 2000 with P==Q must accept.
+    {
+        const Vcut: usize = 4096;
+        const inf_c = std.math.inf(f32);
+        const vp_c = try a.alloc(f32, 2 * Vcut);
+        defer a.free(vp_c);
+        @memset(vp_c, -inf_c);
+        for (0..2) |r| {
+            vp_c[r * Vcut + 7] = 0.0;
+            vp_c[r * Vcut + 100] = @log(@as(f32, 0.79995));
+            vp_c[r * Vcut + 2000] = @log(@as(f32, 0.20005));
+        }
+        const v_c = try mlx.newData(vp_c.ptr, &[_]c_int{ 2, @intCast(Vcut) }, .float32);
+        defer _ = mlx.mlx_array_free(v_c);
+        const d_c = try mlx.newData(vp_c.ptr, &[_]c_int{ 1, @intCast(Vcut) }, .float32);
+        defer _ = mlx.mlx_array_free(d_c);
+        const keys_c = [_][6]u32{
+            .{ 1, 2, 3, 4, 5, 6 },
+            .{ 1, 2, 3, 4, 5, 6 },
+        };
+        const r_c = try rejectionVerdict(v_c, d_c, &.{ 2000, 0 }, 1, 1.0, 0.9, 0, 0.0, &keys_c, s);
+        defer _ = mlx.mlx_array_free(r_c);
+        try mlx.check(mlx.mlx_array_eval(r_c));
+        const res_c = try mlx.hostResult(u32, r_c, null);
+        try testing.expectEqual(@as(u32, 1), res_c[0]);
+        try testing.expectEqual(@as(u32, 2000), res_c[1]);
+    }
+    // Regression for REJ_P5 sub_lo != sub_hi nucleus truncation:
+    // ids 0..1099=0.0, id 2000=-0.1, id 3000=-0.3, rest -inf at top_p=0.999373 (sub_lo=51, sub_hi=153).
+    // Descent keeps id 3000 (cum 1100.9048 < pz 1100.9549), so drafting 3000 with P==Q must accept.
+    {
+        const Vsb: usize = 4096;
+        const inf_sb = std.math.inf(f32);
+        const vp_sb = try a.alloc(f32, 2 * Vsb);
+        defer a.free(vp_sb);
+        @memset(vp_sb, -inf_sb);
+        for (0..2) |r| {
+            for (0..1100) |i| vp_sb[r * Vsb + i] = 0.0;
+            vp_sb[r * Vsb + 2000] = -0.1;
+            vp_sb[r * Vsb + 3000] = -0.3;
+        }
+        const v_sb = try mlx.newData(vp_sb.ptr, &[_]c_int{ 2, @intCast(Vsb) }, .float32);
+        defer _ = mlx.mlx_array_free(v_sb);
+        const d_sb = try mlx.newData(vp_sb.ptr, &[_]c_int{ 1, @intCast(Vsb) }, .float32);
+        defer _ = mlx.mlx_array_free(d_sb);
+        const keys_sb = [_][6]u32{
+            .{ 1, 2, 3, 4, 5, 6 },
+            .{ 1, 2, 3, 4, 5, 6 },
+        };
+        const saved_ladder_sb = ladder_cell.get().*;
+        defer ladder_cell.get().* = saved_ladder_sb;
+        for ([_]u32{ 1024, 256 }) |g| {
+            ladderForTest(g);
+            const r_sb = try rejectionVerdict(v_sb, d_sb, &.{ 3000, 0 }, 1, 1.0, 0.999373, 0, 0.0, &keys_sb, s);
+            defer _ = mlx.mlx_array_free(r_sb);
+            try mlx.check(mlx.mlx_array_eval(r_sb));
+            const res_sb = try mlx.hostResult(u32, r_sb, null);
+            try testing.expectEqual(@as(u32, 1), res_sb[0]);
+            try testing.expectEqual(@as(u32, 3000), res_sb[1]);
+        }
+    }
+    // Regression for REJ_P3/P5 threadgroup ce2[REJ_CE2] capacity & cut_lo==cut_hi soundness:
+    // >1024 logits in the top 0.5-nat bin forces go_sub (ce2[REJ_SUB+tid]) and descent fallback
+    // (pfc_[sg][d]) at both grant 1024 and grant 256.
+    {
+        const Vsub: usize = 4096;
+        const rows_s: usize = 2;
+        const vp_s = try a.alloc(f32, rows_s * Vsub);
+        defer a.free(vp_s);
+        const dp_s = try a.alloc(f32, Vsub);
+        defer a.free(dp_s);
+        const ord_s = try a.alloc(u32, Vsub);
+        defer a.free(ord_s);
+        var prng_s = std.Random.DefaultPrng.init(0xcafe_babe);
+        const rng_s = prng_s.random();
+        for (0..Vsub) |i| {
+            // 1500 logits tightly packed in [10.0, 10.4] (single 0.5-nat bin, > SD_CAP=1024).
+            vp_s[i] = if (i < 1500) (10.0 + rng_s.float(f32) * 0.4) else (-8.0 + rng_s.float(f32) * 0.5);
+            vp_s[Vsub + i] = vp_s[i];
+            dp_s[i] = vp_s[i];
+        }
+        const v_s = try mlx.newData(vp_s.ptr, &[_]c_int{ @intCast(rows_s), @intCast(Vsub) }, .float32);
+        defer _ = mlx.mlx_array_free(v_s);
+        const d_s = try mlx.newData(dp_s.ptr, &[_]c_int{ 1, @intCast(Vsub) }, .float32);
+        defer _ = mlx.mlx_array_free(d_s);
+        const bk_s = [2]u32{ 0x517cc1b7, 0x27220a95 };
+        const top_p_s: f32 = 0.55;
+        const want_s = hostDraw(vp_s[Vsub .. 2 * Vsub], ord_s, 1.0, top_p_s, 0, 0.0, bk_s).id;
+        // Row 0 uses Q == P (accepts), row 1 is bonus (draws directly from P_1 with bk_s).
+        const keys_s = [_][6]u32{
+            .{ 10, 20, 30, 40, bk_s[0], bk_s[1] },
+            .{ 10, 20, 30, 40, bk_s[0], bk_s[1] },
+        };
+        const saved_ladder = ladder_cell.get().*;
+        defer ladder_cell.get().* = saved_ladder;
+        for ([_]u32{ 1024, 256 }) |g| {
+            ladderForTest(g);
+            const r_go = try rejectionVerdict(v_s, d_s, &.{ want_s, 0 }, 1, 1.0, top_p_s, 0, 0.0, &keys_s, s);
+            defer _ = mlx.mlx_array_free(r_go);
+            try mlx.check(mlx.mlx_array_eval(r_go));
+            const res_go = try mlx.hostResult(u32, r_go, null);
+            try testing.expectEqual(@as(u32, 1), res_go[0]);
+            try testing.expectEqual(want_s, res_go[1]);
+            try testing.expectEqual(want_s, res_go[3]);
+
+            // Force descent path directly via min_p > 0 (disables go_sub).
+            const want_m = hostDraw(vp_s[Vsub .. 2 * Vsub], ord_s, 1.0, top_p_s, 0, 0.01, bk_s).id;
+            const r_dm = try rejectionVerdict(v_s, d_s, &.{ want_m, 0 }, 1, 1.0, top_p_s, 0, 0.01, &keys_s, s);
+            defer _ = mlx.mlx_array_free(r_dm);
+            try mlx.check(mlx.mlx_array_eval(r_dm));
+            const res_dm = try mlx.hostResult(u32, r_dm, null);
+            try testing.expectEqual(@as(u32, 1), res_dm[0]);
+            try testing.expectEqual(want_m, res_dm[1]);
+            try testing.expectEqual(want_m, res_dm[3]);
+        }
+    }
 }
 
 test "proof-anchored SamplerFilters: out-of-range min_p, zero-temp probs, invalid-row fallback, and k_one_draw" {
@@ -2556,6 +2765,225 @@ test "sampler draw: SD1 P3/P5 tie-prefix nucleus parity matches batched and reje
             const rv = try mlx.hostResult(u32, rj, null);
             try testing.expectEqual(@as(u32, 0), rv[0]);
             try testing.expectEqual(want, rv[3]);
+        }
+    }
+}
+
+test "sampler draw rejectionVerdict: REJ_P1..P5 edge cases (V=4099 bf16/f16, all-suppressed/NaN, min_p-only, do_k&&do_p descent, top_k=1, top_p=0, +inf, draft_q_rows=0)" {
+    try mlx.requireGpu();
+    const had_error = mlx.errorPending();
+    errdefer mlx.dropLatchedErrorUnless(had_error);
+    const a = testing.allocator;
+    const was = mlx.engine.enabled;
+    mlx.engine.enabled = true;
+    defer @import("test_support.zig").restoreEngine(was);
+    const s = mlx.engine.stream();
+    const scope = mlx.engine.enter(s);
+    defer scope.end();
+
+    const saved_ladder = ladder_cell.get().*;
+    defer ladder_cell.get().* = saved_ladder;
+
+    const inf = std.math.inf(f32);
+    const nan = std.math.nan(f32);
+    const bk = [2]u32{ 0x243f6a88, 0x85a308d3 };
+    const keys2 = [_][6]u32{
+        .{ 11, 22, 33, 44, bk[0], bk[1] },
+        .{ 55, 66, 77, 88, bk[0], bk[1] },
+    };
+
+    // 1. Non-div-4 vocab (V = 4099) across .float32, .bfloat16, and .float16 with tail winners at 4097/4098.
+    {
+        const V: usize = 4099;
+        const vp = try a.alloc(f32, 2 * V);
+        defer a.free(vp);
+        const order = try a.alloc(u32, V);
+        defer a.free(order);
+        var prng = std.Random.DefaultPrng.init(0x4099_1328);
+        const rnd = prng.random();
+        for (0..V) |i| {
+            vp[i] = -6.0 + rnd.float(f32) * 3.0;
+            vp[V + i] = vp[i];
+        }
+        for (0..2) |r| {
+            vp[r * V + 4097] = 5.5;
+            vp[r * V + 4098] = 5.25;
+            vp[r * V + 13] = 4.75;
+        }
+        const v_f32 = try mlx.newData(vp.ptr, &[_]c_int{ 2, @intCast(V) }, .float32);
+        defer _ = mlx.mlx_array_free(v_f32);
+        const d_f32 = try mlx.newData(vp.ptr, &[_]c_int{ 1, @intCast(V) }, .float32);
+        defer _ = mlx.mlx_array_free(d_f32);
+
+        for ([_]mlx.mlx_dtype{ .float32, .bfloat16, .float16 }) |dt| {
+            var v_dt = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(v_dt);
+            var d_dt = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(d_dt);
+            var rt = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(rt);
+            try mlx.check(mlx.mlx_astype(&v_dt, v_f32, dt, s));
+            try mlx.check(mlx.mlx_astype(&d_dt, d_f32, dt, s));
+            try mlx.check(mlx.mlx_astype(&rt, d_dt, .float32, s));
+            try mlx.check(mlx.mlx_array_eval(rt));
+            const host_rt = try mlx.hostResult(f32, rt, null);
+            const want = hostDraw(host_rt, order, 1.0, 0.9, 16, 0.05, bk).id;
+
+            const out = try rejectionVerdict(v_dt, d_dt, &.{ 4098, 0 }, 1, 1.0, 0.9, 16, 0.05, &keys2, s);
+            defer _ = mlx.mlx_array_free(out);
+            try mlx.check(mlx.mlx_array_eval(out));
+            const res = try mlx.hostResult(u32, out, null);
+            try testing.expectEqual(@as(u32, 1), res[0]);
+            try testing.expectEqual(@as(u32, 4098), res[1]);
+            try testing.expectEqual(@as(u32, 0), res[2]);
+            try testing.expectEqual(want, res[3]);
+        }
+    }
+
+    // 2. All-suppressed (-inf) and all-NaN m == -INFINITY fallback at V = 4096.
+    {
+        const V: usize = 4096;
+        const vp = try a.alloc(f32, 2 * V);
+        defer a.free(vp);
+        @memset(vp[0..V], -inf);
+        @memset(vp[V .. 2 * V], nan);
+        const v_arr = try mlx.newData(vp.ptr, &[_]c_int{ 2, @intCast(V) }, .float32);
+        defer _ = mlx.mlx_array_free(v_arr);
+        const d_arr = try mlx.newData(vp.ptr, &[_]c_int{ 1, @intCast(V) }, .float32);
+        defer _ = mlx.mlx_array_free(d_arr);
+
+        const out = try rejectionVerdict(v_arr, d_arr, &.{ 0, 0 }, 1, 1.0, 0.95, 40, 0.05, &keys2, s);
+        defer _ = mlx.mlx_array_free(out);
+        try mlx.check(mlx.mlx_array_eval(out));
+        const res = try mlx.hostResult(u32, out, null);
+        // Both sides fall back to token 0 with prob 1.0 at id 0, so drafting 0 accepts and bonus draws 0.
+        try testing.expectEqual(@as(u32, 1), res[0]);
+        try testing.expectEqual(@as(u32, 0), res[1]);
+        try testing.expectEqual(@as(u32, 0), res[2]);
+        try testing.expectEqual(@as(u32, 0), res[3]);
+
+        // Drafting non-fallback token 7 when P_0 only has fallback support at 0 must reject and recover 0.
+        const out_rej = try rejectionVerdict(v_arr, d_arr, &.{ 7, 0 }, 1, 1.0, 0.95, 40, 0.05, &keys2, s);
+        defer _ = mlx.mlx_array_free(out_rej);
+        try mlx.check(mlx.mlx_array_eval(out_rej));
+        const res_rej = try mlx.hostResult(u32, out_rej, null);
+        try testing.expectEqual(@as(u32, 0), res_rej[0]);
+        try testing.expectEqual(@as(u32, 0), res_rej[1]);
+        try testing.expectEqual(@as(u32, 0), res_rej[3]);
+    }
+
+    // 3. min_p-only early return (`!do_k && !do_p && do_m`), `top_k = 1`, `top_p = 0.0`, `+inf`, and `draft_q_rows = 0` at V = 4096.
+    {
+        const V: usize = 4096;
+        const vp = try a.alloc(f32, 2 * V);
+        defer a.free(vp);
+        const order = try a.alloc(u32, V);
+        defer a.free(order);
+        for (0..V) |i| {
+            const x = -8.0 - @as(f32, @floatFromInt(i % 64)) * 0.05;
+            vp[i] = x;
+            vp[V + i] = x;
+        }
+        for (0..2) |r| {
+            vp[r * V + 10] = 4.0;
+            vp[r * V + 20] = 3.5; // exp(-0.5) ~= 0.606 > min_p=0.5
+            vp[r * V + 30] = 2.5; // exp(-1.5) ~= 0.223 < min_p=0.5 (excluded by min_p)
+        }
+        const v_arr = try mlx.newData(vp.ptr, &[_]c_int{ 2, @intCast(V) }, .float32);
+        defer _ = mlx.mlx_array_free(v_arr);
+        const d_arr = try mlx.newData(vp.ptr, &[_]c_int{ 1, @intCast(V) }, .float32);
+        defer _ = mlx.mlx_array_free(d_arr);
+
+        // (3a) min_p-only: id 20 survives and accepts; id 30 is filtered out so drafting 30 rejects; bonus matches hostDraw.
+        const want_mp = hostDraw(vp[0..V], order, 1.0, 1.0, 0, 0.5, bk).id;
+        const r_mp_acc = try rejectionVerdict(v_arr, d_arr, &.{ 20, 0 }, 1, 1.0, 1.0, 0, 0.5, &keys2, s);
+        defer _ = mlx.mlx_array_free(r_mp_acc);
+        try mlx.check(mlx.mlx_array_eval(r_mp_acc));
+        const res_mp_acc = try mlx.hostResult(u32, r_mp_acc, null);
+        try testing.expectEqual(@as(u32, 1), res_mp_acc[0]);
+        try testing.expectEqual(@as(u32, 20), res_mp_acc[1]);
+        try testing.expectEqual(want_mp, res_mp_acc[3]);
+
+        const r_mp_rej = try rejectionVerdict(v_arr, d_arr, &.{ 30, 0 }, 1, 1.0, 1.0, 0, 0.5, &keys2, s);
+        defer _ = mlx.mlx_array_free(r_mp_rej);
+        try mlx.check(mlx.mlx_array_eval(r_mp_rej));
+        const res_mp_rej = try mlx.hostResult(u32, r_mp_rej, null);
+        try testing.expectEqual(@as(u32, 0), res_mp_rej[0]);
+        try testing.expectEqual(want_mp, res_mp_rej[1]);
+
+        // (3b) top_k = 1: only argmax (10) survives.
+        const r_k1 = try rejectionVerdict(v_arr, d_arr, &.{ 20, 0 }, 1, 1.0, 0.95, 1, 0.0, &keys2, s);
+        defer _ = mlx.mlx_array_free(r_k1);
+        try mlx.check(mlx.mlx_array_eval(r_k1));
+        const res_k1 = try mlx.hostResult(u32, r_k1, null);
+        try testing.expectEqual(@as(u32, 0), res_k1[0]);
+        try testing.expectEqual(@as(u32, 10), res_k1[1]);
+        try testing.expectEqual(@as(u32, 10), res_k1[3]);
+
+        // (3c) top_p = 0.0: nucleus collapses to argmax (10).
+        const r_p0 = try rejectionVerdict(v_arr, d_arr, &.{ 10, 0 }, 1, 1.0, 0.0, 0, 0.0, &keys2, s);
+        defer _ = mlx.mlx_array_free(r_p0);
+        try mlx.check(mlx.mlx_array_eval(r_p0));
+        const res_p0 = try mlx.hostResult(u32, r_p0, null);
+        try testing.expectEqual(@as(u32, 1), res_p0[0]);
+        try testing.expectEqual(@as(u32, 10), res_p0[1]);
+        try testing.expectEqual(@as(u32, 10), res_p0[3]);
+
+        // (3d) draft_q_rows == 0: every row takes the non-stochastic P_r draw branch.
+        const want_q0 = hostDraw(vp[0..V], order, 1.0, 0.9, 16, 0.05, bk).id;
+        const r_q0 = try rejectionVerdict(v_arr, d_arr, &.{ want_q0, 0 }, 0, 1.0, 0.9, 16, 0.05, &keys2, s);
+        defer _ = mlx.mlx_array_free(r_q0);
+        try mlx.check(mlx.mlx_array_eval(r_q0));
+        const res_q0 = try mlx.hostResult(u32, r_q0, null);
+        try testing.expectEqual(@as(u32, 1), res_q0[0]);
+        try testing.expectEqual(want_q0, res_q0[1]);
+        try testing.expectEqual(@as(u32, 0), res_q0[2]);
+        try testing.expectEqual(want_q0, res_q0[3]);
+
+        // (3e) +inf logits clamp to FLT_MAX and dominate all finite logits.
+        vp[200] = inf;
+        vp[V + 200] = inf;
+        const v_inf = try mlx.newData(vp.ptr, &[_]c_int{ 2, @intCast(V) }, .float32);
+        defer _ = mlx.mlx_array_free(v_inf);
+        const d_inf = try mlx.newData(vp.ptr, &[_]c_int{ 1, @intCast(V) }, .float32);
+        defer _ = mlx.mlx_array_free(d_inf);
+        const r_inf = try rejectionVerdict(v_inf, d_inf, &.{ 200, 0 }, 1, 1.0, 0.9, 32, 0.05, &keys2, s);
+        defer _ = mlx.mlx_array_free(r_inf);
+        try mlx.check(mlx.mlx_array_eval(r_inf));
+        const res_inf = try mlx.hostResult(u32, r_inf, null);
+        try testing.expectEqual(@as(u32, 1), res_inf[0]);
+        try testing.expectEqual(@as(u32, 200), res_inf[1]);
+        try testing.expectEqual(@as(u32, 200), res_inf[3]);
+    }
+
+    // 4. `do_k && do_p` radix descent at V = 4096 (> TG items in cut bin forces REJ_P3 descent across TG=1024 and TG=256).
+    {
+        const V: usize = 4096;
+        const vp = try a.alloc(f32, 2 * V);
+        defer a.free(vp);
+        const order = try a.alloc(u32, V);
+        defer a.free(order);
+        var prng = std.Random.DefaultPrng.init(0x709c_d07b);
+        const rnd = prng.random();
+        for (0..V) |i| {
+            // 1500 items packed in [10.0, 10.4] (single bin > TG=1024) with top_k=1200 and top_p=0.6.
+            vp[i] = if (i < 1500) (10.0 + rnd.float(f32) * 0.4) else (-8.0 + rnd.float(f32) * 0.5);
+            vp[V + i] = vp[i];
+        }
+        const v_arr = try mlx.newData(vp.ptr, &[_]c_int{ 2, @intCast(V) }, .float32);
+        defer _ = mlx.mlx_array_free(v_arr);
+        const d_arr = try mlx.newData(vp.ptr, &[_]c_int{ 1, @intCast(V) }, .float32);
+        defer _ = mlx.mlx_array_free(d_arr);
+        const want = hostDraw(vp[0..V], order, 1.0, 0.6, 1200, 0.0, bk).id;
+        for ([_]u32{ 1024, 256 }) |g| {
+            ladderForTest(g);
+            const out = try rejectionVerdict(v_arr, d_arr, &.{ want, 0 }, 1, 1.0, 0.6, 1200, 0.0, &keys2, s);
+            defer _ = mlx.mlx_array_free(out);
+            try mlx.check(mlx.mlx_array_eval(out));
+            const res = try mlx.hostResult(u32, out, null);
+            try testing.expectEqual(@as(u32, 1), res[0]);
+            try testing.expectEqual(want, res[1]);
+            try testing.expectEqual(want, res[3]);
         }
     }
 }

@@ -16,6 +16,7 @@ pub const posix = std.posix;
 const http = @import("../http.zig");
 const workspace_fs = @import("../workspace_fs.zig");
 const json_text = @import("../text/json_text.zig");
+const tool_syntax = @import("../tool_syntax.zig");
 const mcp_board = @import("board.zig");
 const mcp_http = @import("http_client.zig");
 const native_worker = @import("native_worker.zig");
@@ -607,10 +608,19 @@ pub fn formatToolsListJson(allocator: std.mem.Allocator, tools: []const ToolDef)
 
 // ── JSON-RPC Framing Helpers ────────────────────────────────────────────
 
-fn formatJsonRpcId(allocator: std.mem.Allocator, val: ?std.json.Value) ![]u8 {
+// The response and cancellation key both use the exact wire spelling of numeric IDs.
+const rpc_parse_options: std.json.ParseOptions = .{ .parse_numbers = false };
+
+pub fn formatJsonRpcId(allocator: std.mem.Allocator, val: ?std.json.Value) ![]u8 {
     const v = val orelse return try allocator.dupe(u8, "null");
     return switch (v) {
         .integer => |i| try std.fmt.allocPrint(allocator, "{d}", .{i}),
+        .float => |f| {
+            if (!std.math.isFinite(f)) return allocator.dupe(u8, "null");
+            if (f == 0) return allocator.dupe(u8, "0");
+            return std.fmt.allocPrint(allocator, "{d}", .{f});
+        },
+        .number_string => |s| try allocator.dupe(u8, if (tool_syntax.isJsonNumber(s)) s else "null"),
         .string => |s| try std.fmt.allocPrint(allocator, "{f}", .{json_text.Str{ .s = s }}),
         else => try allocator.dupe(u8, "null"),
     };
@@ -2500,6 +2510,28 @@ fn handleFleetTool(ctx: *ServerCtx, resp_out: Responder, args_opt: ?std.json.Obj
 
 // ── Shared Tool Call Execution & Sync Dispatch (used by both stdio & HTTP MCP) ──
 
+// Sync dispatch reuses the envelope tree. Restore normal JSON types only inside tool
+// arguments, using an explicit stack so nested client input cannot exhaust the call stack.
+fn parseToolNumbers(a: std.mem.Allocator, root: std.json.ObjectMap) !void {
+    const params = root.get("params") orelse return;
+    if (params != .object) return;
+    const args = params.object.get("arguments") orelse return;
+    if (args != .object) return;
+
+    var pending: std.ArrayList([]std.json.Value) = .empty;
+    defer pending.deinit(a);
+    var values = args.object.values();
+    while (true) {
+        for (values) |*value| switch (value.*) {
+            .number_string => |s| value.* = std.json.Value.parseFromNumberSlice(s),
+            .array => |array| try pending.append(a, array.items),
+            .object => |obj| try pending.append(a, obj.values()),
+            else => {},
+        };
+        values = pending.pop() orelse break;
+    }
+}
+
 fn executeToolsCall(
     ctx: *ServerCtx,
     resp_out: Responder,
@@ -2560,7 +2592,7 @@ pub fn dispatchJsonRpcLineSync(
         return try out_buf.toOwnedSlice(a);
     }
 
-    var parsed = std.json.parseFromSlice(std.json.Value, a, trimmed, .{}) catch |err| {
+    var parsed = std.json.parseFromSlice(std.json.Value, a, trimmed, rpc_parse_options) catch |err| {
         if (err == error.OutOfMemory) return error.OutOfMemory;
         const resp: Responder = .{ .ctx = ctx, .id_json = "null", .out_buf = &out_buf };
         resp.sendError(-32700, "Parse error");
@@ -2632,6 +2664,7 @@ pub fn dispatchJsonRpcLineSync(
     } else if (std.mem.eql(u8, method, "tools/call")) {
         try ctx.registerCall(id_json, cancel_slot);
         defer ctx.unregisterCall(cancel_slot);
+        try parseToolNumbers(a, root);
         executeToolsCall(ctx, resp, root, cancel_slot);
     } else {
         resp.sendError(-32601, "Method not found");
@@ -2814,7 +2847,7 @@ pub fn runWithFiles(
         const line = std.mem.trim(u8, line_buf.items, " \t\r\n");
         if (line.len == 0) continue;
 
-        var parsed = std.json.parseFromSlice(std.json.Value, allocator, line, .{}) catch {
+        var parsed = std.json.parseFromSlice(std.json.Value, allocator, line, rpc_parse_options) catch {
             const resp: Responder = .{ .ctx = &ctx, .id_json = "null" };
             resp.sendError(-32700, "Parse error");
             continue;

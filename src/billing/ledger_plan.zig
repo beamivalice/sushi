@@ -892,7 +892,7 @@ pub fn walkStride(config: *const model_mod.ModelConfig, stride: usize, chunk: u6
 /// restored prefix: a warm prefill captures only over `seq - matched` (the entry's own
 /// checkpoints are already resident and merged, never re-allocated).
 pub fn retainedSsmCheckpointBytes(config: *const model_mod.ModelConfig, seq: u64, matched: u64, chunk: u64) u64 {
-    const per_cp = config.ssmCheckpointBytes();
+    const per_cp = config.ssmCheckpointBytes() +| config.pleCheckpointBytes();
     const launch_stride = bills_policy.launchCheckpointStride(config);
     if (per_cp == 0 or launch_stride == 0) return 0;
     if (bills_policy.billingOf(config).retained_checkpoints) |f| if (f(config, seq, matched)) |bytes| return bytes;
@@ -905,5 +905,5 @@ pub fn retainedSsmCheckpointBytes(config: *const model_mod.ModelConfig, seq: u64
     if (prefill_plan.endSnapshotTaken(@intCast(span), matched > 0, prefill_plan.SSM_SNAPSHOT_BACKOFF)) n += 1;
     if (launch_state.shared().ssm_checkpoint_max > 0) n = @min(n, launch_state.shared().ssm_checkpoint_max);
     if (bills_policy.ssmResidentCap(config)) |cap| n = @min(n, cap);
-    return n * per_cp;
+    return n *| per_cp;
 }

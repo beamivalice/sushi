@@ -15,7 +15,7 @@ Verified against `src/arch/registry.zig`, `src/arch/config.zig`, and `src/billin
 | `dsv41` (`deepseek_v41`) | Cooler default; `--ds41-mlx-engine` opt-out | Yes (on Cooler) | `dsv41_plan.zig` (`dsv41-halves-v3`) | `512..16384` (2048; widens to 8192 via `ledgerWideChunkMax`) | `dsv41_bill.zig`; tail-aliases wide arena on streamed STQ/CED; supports `--kv-offload` |
 | `qwen4` (`qwen4_exp`, `qwen4_moe`) | Cooler default; `--qwen-mlx-engine` opt-out | Yes (STQ/EXL3 & BF16 Cooler, no DFlash2) | `qwen4_plan.zig` (`qwen4-v6`) | `512..16384` (4096) | `qwen4_bill.zig`; `qwen4_cooler.coolerGap` sends affine/MXFP4 and DFlash2 loads to MLX; supports `--kv-offload` |
 | `step5` (`step5_vl`) | Cooler only | Yes | `step5_plan.zig` (`step5-v2`) | `512..16384` (4096) | `step5_bill.zig`; supports `--kv-offload` |
-| `mistral5` (`mistral5`, `mistral_large5`) | Cooler only | **No** (off-ledger) | None yet | Dynamic (`prefillChunkCap`) | `mistral5_bill.zig` defines `ledgerTerms` internally, but `mistral5/arch.zig` routes via `request_bill` / `transient_reserve` on Cooler's pool; supports `--kv-offload` |
+| `mistral5` (`mistral5`, `mistral_large5`) | Cooler only (`guest = true`) | **No** (off-ledger) | None yet | Dynamic (`prefillChunkCap`) | `mistral5_bill.zig` defines `ledgerTerms` internally, but `mistral5/arch.zig` routes via `request_bill` / `transient_reserve` on Cooler's pool (per-model `M` ceiling via `policy.effectiveCeilingForConfig` + `ModelRegistry.off_ledger_resident_bytes`); supports `--kv-offload` |
 | `glm5` (`glm5_next`) | MLX only (`guest = false`) | No | None | Dynamic | `glm5_bill.zig` + `src/billing/legacy_mlx.zig` |
 | `mimo2` (`mimo_v2`) | MLX only (`guest = false`) | No | None | Dynamic | `mimo_bill.zig` + `src/billing/legacy_mlx.zig` |
 
@@ -72,7 +72,7 @@ request bill = RequestTerms.at(reach) + encode + media + projection
 
 <a id="caches"></a>
 - **Pool closure & pre-filled caches.** At `warmEnded`, Cooler sets the model's turn gate to `.refuse` (`PoolClosed`). Dynamic miss-filling caches (`exl3/side_cache.zig`, `exl3/linear.zig` input ring) refuse dry fills (`CacheFillDry`); served wide forwards scope GEMM inputs inside `exl3.linear.GemmScope`, and persistent static arrays are built before the seal.
-- **Unseen budget accounting (`unseenBeside`).** Once sealed (`Ledger.holdWhole`), a ledger publishes `unseen = limit -| seen -| parked -| min(live_seen, state)` into a process-wide atomic total so other models' preflights and off-ledger headroom count the load's full budget `B` without double-counting already-resident allocations (`live_seen`).
+- **Unseen & held-budget accounting (`unseenBeside`, `heldBudgetBeside`).** Once sealed (`Ledger.holdWhole`), a ledger publishes `unseen = limit -| seen -| parked -| min(live_seen, state)` into `unseen_total` and its full `held_budget` into `held_budget_total` (kept in sync on `setBudget`/`cede`/`restore`/`letGo`) so other models' preflights and off-ledger `policy.otherModelsPromised` count every sibling ledger's full budget `B` lock-free without double-counting already-resident allocations (`live_seen`).
 
 <a id="recorder"></a>
 ## 4. Unified D97 recording, probing, and envelope cache
@@ -121,6 +121,7 @@ request bill = RequestTerms.at(reach) + encode + media + projection
 - **Resident-gated tail aliasing (`aliasEngineForServing`)**: only streamed loads (`!eng.plan.resident`) with borrowable decoder layers (`borrow_from < layers.len`) and sole ownership of the shared wide arena (`wide_baseline == null`) alias decoder slabs into the wide arena's page-aligned tail `[H × 2 | keep | L]` (`BorrowMode.within_wide` aliases only whole layers fitting inside `wide_g - keep`). Currently used by streamed `dsv41` STQ/CED loads.
 - **Lease lifecycle**: `beginWide()` acquires the tail lease (`acquireAliasLease`, draining passes that bind lent slabs and marking those layers empty) and keeps it across consecutive wide chunks/encodes; `beginNarrow()` (when not suspended), any wide abort/`endWide` error, or `deinit()` returns the lease and refills aliased layers from SSD. `beginWideBandWith(..., .unaliased)` enforces `Layout.keep` and raises `PlanNeedsLease` if an ask exceeds the unaliased prefix.
 - **Co-resident safety**: if a second model mounts a shared wide arena and must grow it past a tail-aliased baseline, `unaliasSharedTail()` migrates the first owner back to owned pool slabs (`unaliasToOwnedPools()`) before resizing. Unaliased co-resident models sharing a tail-aliased wide arena automatically lease/release `shared_tail_owner` during their wide executions.
+- **Pre-load solver & live reporting**: during `--memory-budget-gb` / `--weight-budget-gb` solving (`src/billing/budget.zig`), `legacy_mlx.streamedLedgerArenaChunk` walks rungs ascending (`ascendStreamedArenaChunk`) and `SolveConstraints.machine_room_bytes` guards tail-aliasing mount room (`unaliased_arena > room -| W`) capped at `STREAMED_PREFERRED_CHUNK_MAX` (`4096`) so tight 64 GB budgets stay monotonic without giving up expert slots for an unaliased 8192-row arena on 128 GB (`M = 114`). On `GET /v1/settings`, `streamingPlanFor` credits `aliased_credit = expert_cache_bytes -| snap.of(.slots)` when `tailAliasesWideArena && open_sole_arena` so aliased slabs display in weights/cache rather than serving headroom.
 
 <a id="state"></a>
 ## 7. Persistent state
@@ -146,7 +147,7 @@ request bill = RequestTerms.at(reach) + encode + media + projection
 
 ### Offline dry-load bill (`src/memory_bill.zig`, `src/arch/memory_bill.zig`)
 
-`sushi memory-bill <pack> [--json] [--ctx-size ...] [--memory-budget-gb ...] [--kv-quant ...] [--kv-offload on|off] [--plan-envelope <file>] ...` computes the full weight split, streaming plan, arena need, margin, context, and fit/refusal breakdown **without starting a server, waking MLX, or loading GPU weights**:
+`sushi memory-bill <pack> [--json] [--ctx-size ...] [--memory-budget-gb ...] [--weight-budget-gb ...] [--ssd-budget-gb ...] [--kv-quant ...] [--kv-offload on|off] [--plan-envelope <file>] ...` computes the full weight split, streaming plan, arena need, margin, context, and fit/refusal breakdown **without starting a server, waking MLX, or loading GPU weights**:
 - Reads `config.json` and safetensors headers (`CheckpointCatalog`), dispatching arch-specific weight splits and CLI options through `src/arch/memory_bill.zig` (`BillEnv`, zero global mutation).
 - Reuses a matching cached `.plan.bin` envelope (`cached_plan_envelope`) when found under the pipeline manifest root (or `--plan-envelope`), falling back to `analytical_preload_bound` (or `mlx_transient_reserve` on MLX packs).
 - Supports all `--kv-offload`, `--loop`, `--drop-expert`, and per-arch flags, and runs in `zig build test-host` (`tests/test_memory_bill.sh`).

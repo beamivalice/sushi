@@ -129,7 +129,8 @@ fn coarseBatch(x: A, pair: [2]A, groups: c_int, n: c_int) !A {
     var cfg: api.KernelConfig = .{ .grid = .{ 128 * groups, 1, 1 }, .group = .{ 128, 1, 1 } };
     try cfg.addOutput(&.{ n, groups }, .uint32);
     try cfg.addTemplate("CAP", .{ .int = if (n <= 4) 4 else 8 });
-    try cfg.addTemplate("WIDTH", .{ .int = if (api.getShape(x)[1] <= 5632) 44 else 64 });
+    const d = api.getShape(x)[1];
+    try cfg.addTemplate("WIDTH", .{ .int = if (d <= 3072) 24 else if (d <= 5632) 44 else 64 });
     return api.launch1(try mlp.kernel(specs[4]), &.{ x, pair[0], pair[1] }, &cfg);
 }
 

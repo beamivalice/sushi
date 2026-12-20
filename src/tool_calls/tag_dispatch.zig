@@ -9,6 +9,7 @@ const xml_hermes = @import("xml_hermes.zig");
 const Dialect = tool_syntax.Dialect;
 const ParsedToolCall = tool_syntax.ParsedToolCall;
 const jsonIsValidObject = tool_syntax.jsonIsValidObject;
+const balancedJsonArray = json_repair.balancedJsonArray;
 const balancedJsonObject = tool_syntax.balancedJsonObject;
 const BARE_INVOKE = tool_syntax.BARE_INVOKE;
 const hermesParamSpanEnclosing = tool_syntax.hermesParamSpanEnclosing;
@@ -82,6 +83,27 @@ fn appendOwnedCall(allocator: std.mem.Allocator, list: *std.ArrayList(ParsedTool
     };
 }
 
+fn bareJsonEncloses(text: []const u8, target_pos: usize) bool {
+    var prefix = std.mem.trimStart(u8, text[0..target_pos], " \t\n\r");
+    if (std.mem.startsWith(u8, prefix, "```")) {
+        if (std.mem.indexOfScalar(u8, prefix, '\n')) |nl| prefix = prefix[nl + 1 ..];
+    }
+    const start = target_pos - prefix.len;
+    var pos: usize = 0;
+    while (pos < prefix.len) {
+        const rel = std.mem.indexOfAnyPos(u8, prefix, pos, "[{") orelse break;
+        const at = start + rel;
+        const body = if (prefix[rel] == '[') balancedJsonArray(text[at..]) else balancedJsonObject(text[at..]);
+        if (body) |b| {
+            if (at + b.len > target_pos) return true;
+            pos = rel + b.len;
+        } else {
+            pos = rel + 1;
+        }
+    }
+    return false;
+}
+
 fn parseToolCallsLead(reply_reading: reply_tags.Reading, allocator: std.mem.Allocator, reply_text: []const u8, dialect: ?Dialect, open_bare: *?[]u8, sink: NoteSink) !?[]ParsedToolCall {
     // The parsers know no lead: a token opener is read bare, and one plain pieces spell is hidden from them.
     const bare = if (reply_reading == .call_token) try reply_tags.tokenOpenersAsText(allocator, reply_text) else null;
@@ -144,8 +166,7 @@ fn parseToolCallsLead(reply_reading: reply_tags.Reading, allocator: std.mem.Allo
     // GLM's bare `<tool_call>NAME<arg_key>…` format is tried before the generic `<tool` scan, which would misread
     // its non-JSON arg_key/arg_value body; when a family above it matched, the generic scan is skipped but the
     // shared safety net at the bottom still runs. The function-tag dialect reads the generic scan first.
-    if (dialect != .function_tag) try parseTaggedFamilies(reading, allocator, effective_text, &calls, dialect);
-    const generic_start = calls.items.len;
+    if (dialect != .function_tag) try parseTaggedFamilies(reading, allocator, effective_text, &calls, dialect, sink);
     var saw_non_hermes_tool_body = false;
     var search_pos: usize = if (calls.items.len > 0) effective_text.len else 0;
     while (search_pos < effective_text.len) {
@@ -162,6 +183,12 @@ fn parseToolCallsLead(reply_reading: reply_tags.Reading, allocator: std.mem.Allo
             search_pos = after_tool;
             continue;
         }
+        // Only a function or JSON body in a native wrapper is explicit for function_tag.
+        const before = calls.items.len;
+        var fallback = true;
+        defer if (dialect != null and fallback) {
+            for (calls.items[before..]) |*tc| tc.inferred = true;
+        };
         // If suffix is `_`, the only accepted continuations are
         // `_call`, `_calls`, `_request`, `_requests`. Any OTHER suffix gets
         // one more chance as the XML-element-TAG form before being rejected:
@@ -186,6 +213,7 @@ fn parseToolCallsLead(reply_reading: reply_tags.Reading, allocator: std.mem.Allo
                 const c = effective_text[post];
                 if (c == '>' or c == ' ' or c == '\t' or c == '\n' or c == '/' or c == '|') {
                     matched = true;
+                    fallback = dialect != .function_tag or !(std.mem.eql(u8, suf, "_call") or std.mem.eql(u8, suf, "_calls"));
                     break;
                 }
             }
@@ -206,6 +234,7 @@ fn parseToolCallsLead(reply_reading: reply_tags.Reading, allocator: std.mem.Allo
         // without this branch the call gets dropped silently.
         const tag_origin = after_tool - "<tool".len;
         if (parseSelfClosingToolTag(effective_text[tag_origin..])) |sc| {
+            fallback = true;
             const name_owned = try allocator.dupe(u8, sc.name);
             errdefer allocator.free(name_owned);
             const args_owned = try allocator.dupe(u8, sc.arguments);
@@ -359,6 +388,7 @@ fn parseToolCallsLead(reply_reading: reply_tags.Reading, allocator: std.mem.Allo
                 // Attribute shape takes precedence so legitimate `"name"` parameters are not stolen by flat-shape recovery.
                 if (attr_name) |an| {
                     if (parseAttributeToolCall(allocator, an, json_body, sink)) |tc| {
+                        fallback = true;
                         try appendOwnedCall(allocator, &calls, tc);
                         search_pos = advance_to;
                         continue;
@@ -393,6 +423,7 @@ fn parseToolCallsLead(reply_reading: reply_tags.Reading, allocator: std.mem.Allo
                 }
             }
             if (parseXmlElementToolCall(allocator, effective_text[content_start..])) |tc| {
+                fallback = true;
                 try appendOwnedCall(allocator, &calls, tc);
                 search_pos = effective_text.len;
                 continue;
@@ -453,6 +484,7 @@ fn parseToolCallsLead(reply_reading: reply_tags.Reading, allocator: std.mem.Allo
         if (!parsed_ok) {
             if (attr_name) |an| {
                 if (parseAttributeToolCall(allocator, an, balanced, sink)) |tc| {
+                    fallback = true;
                     try appendOwnedCall(allocator, &calls, tc);
                     parsed_ok = true;
                 }
@@ -463,6 +495,7 @@ fn parseToolCallsLead(reply_reading: reply_tags.Reading, allocator: std.mem.Allo
         }
         if (!parsed_ok) {
             if (parseXmlElementToolCall(allocator, content)) |tc| {
+                fallback = true;
                 try appendOwnedCall(allocator, &calls, tc);
                 parsed_ok = true;
             }
@@ -480,11 +513,17 @@ fn parseToolCallsLead(reply_reading: reply_tags.Reading, allocator: std.mem.Allo
             search_pos = content_start;
         }
     }
-    if (dialect != null and dialect != .function_tag) {
-        for (calls.items[generic_start..]) |*tc| tc.inferred = true;
-    }
 
-    if (dialect == .function_tag and calls.items.len == 0) try parseTaggedFamilies(reading, allocator, effective_text, &calls, dialect);
+    if (dialect == .function_tag and calls.items.len == 0) try parseTaggedFamilies(reading, allocator, effective_text, &calls, dialect, sink);
+
+    // A bare JSON call can quote a complete Hermes example in its arguments.
+    const first_fn = if (calls.items.len == 0 and !saw_non_hermes_tool_body)
+        std.mem.indexOf(u8, effective_text, "<function=")
+    else
+        null;
+    const json_first = if (first_fn) |at| bareJsonEncloses(effective_text, at) else false;
+    const early_open = if (json_first) try appendBareJsonCalls(allocator, effective_text, &calls, sink) else null;
+    const parsed_json = json_first and calls.items.len != 0;
 
     // Bare Hermes function tag with NO <tool_call> wrapper. The outer scan
     // triggers on the substring `<tool`, which a lone `<function=…></function>`
@@ -493,27 +532,23 @@ fn parseToolCallsLead(reply_reading: reply_tags.Reading, allocator: std.mem.Allo
     // the whole call as visible text. Only fire when a `<function=` opener AND a
     // `<parameter=` are both present, so prose that merely mentions the tag can't
     // false-fire (parseHermesToolCall needs a real parameter to recover args).
-    if (calls.items.len == 0 and !saw_non_hermes_tool_body) {
-        if (std.mem.indexOf(u8, effective_text, "<function=") != null and
-            std.mem.indexOf(u8, effective_text, "<parameter=") != null)
-        {
-            var bare_pos: usize = 0;
-            while (std.mem.indexOfPos(u8, effective_text, bare_pos, "<function=")) |fn_at| {
-                const tail = effective_text[fn_at..];
-                if (calls.items.len > 0 and
-                    std.mem.indexOf(u8, tail, "<parameter=") == null and
-                    std.mem.indexOf(u8, tail, "</function>") == null)
-                {
-                    break;
-                }
-                if (parseHermesToolCallSpan(allocator, tail)) |res| {
-                    var call = res.call;
-                    if (dialect != null and dialect != .function_tag) call.inferred = true;
-                    try appendOwnedCall(allocator, &calls, call);
-                    bare_pos = fn_at + res.consumed;
-                } else {
-                    bare_pos = fn_at + "<function=".len;
-                }
+    if (calls.items.len == 0 and first_fn != null and std.mem.indexOf(u8, effective_text, "<parameter=") != null) {
+        var bare_pos = first_fn.?;
+        while (std.mem.indexOfPos(u8, effective_text, bare_pos, "<function=")) |fn_at| {
+            const tail = effective_text[fn_at..];
+            if (calls.items.len > 0 and
+                std.mem.indexOf(u8, tail, "<parameter=") == null and
+                std.mem.indexOf(u8, tail, "</function>") == null)
+            {
+                break;
+            }
+            if (parseHermesToolCallSpan(allocator, tail)) |res| {
+                var call = res.call;
+                if (dialect != null and dialect != .function_tag) call.inferred = true;
+                try appendOwnedCall(allocator, &calls, call);
+                bare_pos = fn_at + res.consumed;
+            } else {
+                bare_pos = fn_at + "<function=".len;
             }
         }
     }
@@ -523,8 +558,8 @@ fn parseToolCallsLead(reply_reading: reply_tags.Reading, allocator: std.mem.Allo
     if (calls.items.len == 0) try parseInvokeToolCalls(allocator, effective_text, &calls, BARE_INVOKE);
 
     // If no <tool_call> tags, try to find raw JSON tool call(s).
-    if (calls.items.len == 0) {
-        const open = try appendBareJsonCalls(allocator, effective_text, &calls, sink);
+    if (parsed_json or calls.items.len == 0) {
+        const open = if (json_first) early_open else try appendBareJsonCalls(allocator, effective_text, &calls, sink);
         if (open) |tail| {
             open_bare.* = if (truncatedJsonCallName(tail)) |name| try allocator.dupe(u8, name) else null;
             owned_open_bare = open_bare.* != null;
@@ -605,17 +640,11 @@ fn parseToolCallsLead(reply_reading: reply_tags.Reading, allocator: std.mem.Allo
     return try calls.toOwnedSlice(allocator);
 }
 
-/// A tool name is one identifier: a client cannot execute or repair a nameless placeholder, and a name that spans a
-/// line or holds a tag is another family's markup read as a name.
-fn isToolName(name: []const u8) bool {
-    return std.mem.trim(u8, name, " \t\r\n").len > 0 and std.mem.indexOfAny(u8, name, "\r\n<>") == null;
-}
-
 /// Drops the calls whose name is not `isToolName`, in place.
 fn dropUnnamedCalls(allocator: std.mem.Allocator, calls: *std.ArrayList(ParsedToolCall)) void {
     var named: usize = 0;
     for (calls.items) |tc| {
-        if (!isToolName(tc.name)) {
+        if (!json_repair.isToolName(tc.name)) {
             allocator.free(tc.name);
             allocator.free(tc.arguments);
             continue;
@@ -629,13 +658,26 @@ fn dropUnnamedCalls(allocator: std.mem.Allocator, calls: *std.ArrayList(ParsedTo
 const TaggedFamily = enum { dsml, arg_key, mistral };
 
 /// Parse Mistral 5 Tekken v15 tool calls:
-///   `[TOOL_CALLS]NAME([CALL_ID]ID)?[ARGS]{...}`
+///   `[TOOL_CALLS]NAME([CALL_ID]ID)?[ARGS]{...}` or `[TOOL_CALLS][{...}, ...]`
 /// Parallel calls appear back-to-back with no closing delimiter after the balanced JSON object.
-fn parseMistralToolCalls(allocator: std.mem.Allocator, text: []const u8, calls: *std.ArrayList(ParsedToolCall)) !void {
+fn parseMistralToolCalls(allocator: std.mem.Allocator, masked: []const u8, text: []const u8, calls: *std.ArrayList(ParsedToolCall), sink: NoteSink) !void {
+    // Mask foreign calls during marker discovery, but their tags can be literal array string content.
+    std.debug.assert(masked.len == text.len);
     var pos: usize = 0;
-    while (std.mem.indexOfPos(u8, text, pos, tool_syntax.MISTRAL_CALL_OPEN)) |at| {
-        const span = tool_syntax.mistralCallSpan(text, at) orelse {
+    while (std.mem.indexOfPos(u8, masked, pos, tool_syntax.MISTRAL_CALL_OPEN)) |at| {
+        const span = tool_syntax.mistralCallSpan(masked, at) orelse {
             pos = at + tool_syntax.MISTRAL_CALL_OPEN.len;
+            const after = std.mem.trimStart(u8, text[pos..], " \t\r\n");
+            if (after.len > 0 and after[0] == '[') {
+                if (balancedJsonArray(after)) |arr_body| {
+                    if (try json_repair.appendJsonToolCallArray(allocator, arr_body, calls, sink) != .not_json_array) {
+                        pos = (@intFromPtr(arr_body.ptr) - @intFromPtr(text.ptr)) + arr_body.len;
+                    }
+                } else if (json_repair.jsonValueOpenAtEnd(after)) {
+                    _ = try json_repair.appendCompleteArrayElements(allocator, after, calls, sink);
+                    return;
+                }
+            }
             continue;
         };
         const end = span.end orelse {
@@ -654,7 +696,7 @@ fn parseMistralToolCalls(allocator: std.mem.Allocator, text: []const u8, calls: 
 /// DeepSeek's DSML, GLM's arg_key, and Mistral 5's `[TOOL_CALLS]` calls, each family's calls kept only under a valid
 /// name. A served dialect's family is read first and the others only when it found no call (marked `inferred` so schema
 /// name filtering protects prose); with no dialect all three are read, DSML first.
-fn parseTaggedFamilies(reading: reply_tags.Reading, allocator: std.mem.Allocator, text: []const u8, calls: *std.ArrayList(ParsedToolCall), dialect: ?Dialect) !void {
+fn parseTaggedFamilies(reading: reply_tags.Reading, allocator: std.mem.Allocator, text: []const u8, calls: *std.ArrayList(ParsedToolCall), dialect: ?Dialect, sink: NoteSink) !void {
     const order: [3]TaggedFamily = switch (dialect orelse .dsml) {
         .mistral => .{ .mistral, .dsml, .arg_key },
         .arg_key => .{ .arg_key, .dsml, .mistral },
@@ -675,7 +717,7 @@ fn parseTaggedFamilies(reading: reply_tags.Reading, allocator: std.mem.Allocator
         switch (fam) {
             .dsml => try parseDsmlToolCalls(allocator, own orelse text, calls),
             .arg_key => try parseArgKeyToolCalls(allocator, own orelse text, calls),
-            .mistral => try parseMistralToolCalls(allocator, own orelse text, calls),
+            .mistral => try parseMistralToolCalls(allocator, own orelse text, text, calls, sink),
         }
         if (dialect) |d| {
             const is_served = switch (fam) {

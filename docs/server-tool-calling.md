@@ -51,7 +51,7 @@ Index: [AGENTS.md](../AGENTS.md#docs-index). Related: [server-http-apis](server-
   - `function_tag`: Qwen (`<tool_call>\n<function=NAME><parameter=K>V</parameter></function>\n</tool_call>`), MiMo (unframed `<tool_call><function=NAME>...`).
   - `arg_key`: GLM (`<tool_call>NAME<arg_key>K</arg_key><arg_value>V</arg_value></tool_call>`) and Hy4-Flash (`<tool_calls:opensource>` / `<tool_call:opensource>` / `<tag:opensource>`).
   - `dsml`: DeepSeek (`<｜DSML｜function_calls><｜DSML｜invoke name=…><｜DSML｜parameter name=…>`).
-  - `mistral`: Mistral 5 (`[TOOL_CALLS]NAME[CALL_ID]ID[ARGS]{...}` or `[TOOL_CALLS][{...}]`, JSON-string-aware `callEnd`).
+  - `mistral`: Mistral 5 (`[TOOL_CALLS]NAME[CALL_ID]ID[ARGS]{...}` or `[TOOL_CALLS][{...}]`, JSON-string-aware `callEnd`; open arrays salvage complete leading elements via `appendCompleteArrayElements`).
   - Fallbacks (tried only if the served dialect finds no calls, marked `inferred` so schema name filtering drops undeclared prose matches): `<tool name=...>`, `<tool_request>`, Claude-style `<function_calls><invoke name=...><parameter name=...>` (`BARE_INVOKE`, last tag family tried, requires `<parameter ` or `</invoke>`), and bare JSON objects/arrays.
 - **Single-pass linear reading (`src/tool_reading.zig`, `src/tool_syntax.zig`)**:
   - `tool_reading.Reader` scans closed thoughts and calls in one forward pass (metered by `reply_tags.work` to enforce linear complexity — no O(N²) rescans).

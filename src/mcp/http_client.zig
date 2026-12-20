@@ -193,6 +193,20 @@ fn writeAllFd(fd: posix.socket_t, data: []const u8) !void {
     }
 }
 
+fn parseStrictHexUsize(s: []const u8) !usize {
+    if (s.len == 0) return error.BadHttpResponse;
+    for (s) |c| if (!std.ascii.isHex(c)) return error.BadHttpResponse;
+    return std.fmt.parseInt(usize, s, 16) catch return error.BadHttpResponse;
+}
+
+fn parseStrictDecUsize(s: []const u8) !usize {
+    if (s.len == 0) return error.BadHttpResponse;
+    for (s) |c| if (!std.ascii.isDigit(c)) return error.BadHttpResponse;
+    return std.fmt.parseInt(usize, s, 10) catch return error.BadHttpResponse;
+}
+
+const max_trailer_bytes = 64 * 1024;
+
 pub fn decodeChunked(allocator: std.mem.Allocator, raw: []const u8) ![]u8 {
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
@@ -203,11 +217,21 @@ pub fn decodeChunked(allocator: std.mem.Allocator, raw: []const u8) ![]u8 {
         const size_line = std.mem.trim(u8, raw[pos..crlf], " \t");
         const semi = std.mem.indexOfScalar(u8, size_line, ';') orelse size_line.len;
         const sz_str = std.mem.trim(u8, size_line[0..semi], " \t");
-        if (sz_str.len == 0) return error.BadHttpResponse;
-        const sz = std.fmt.parseInt(usize, sz_str, 16) catch return error.BadHttpResponse;
+        const sz = try parseStrictHexUsize(sz_str);
         pos = crlf + 2;
         if (sz == 0) {
-            saw_terminator = true;
+            var trailers = raw[pos..][0..@min(raw.len - pos, max_trailer_bytes)];
+            while (trailers.len != 0) {
+                const end = std.mem.indexOf(u8, trailers, "\r\n") orelse return error.BadHttpResponse;
+                const line = trailers[0..end];
+                if (line.len == 0) {
+                    saw_terminator = true;
+                    break;
+                }
+                if (std.mem.indexOfScalar(u8, line, ':') == null or
+                    std.mem.indexOfAny(u8, line, "\r\n") != null) return error.BadHttpResponse;
+                trailers = trailers[end + 2 ..];
+            }
             break;
         }
         // Overflow-safe bounds check plus mandatory trailing CRLF.
@@ -224,15 +248,20 @@ pub fn decodeChunked(allocator: std.mem.Allocator, raw: []const u8) ![]u8 {
 fn parseContentLength(head: []const u8) !?usize {
     var lines = std.mem.splitSequence(u8, head, "\r\n");
     _ = lines.next(); // status line
+    var found: ?usize = null;
     while (lines.next()) |line| {
         const colon = std.mem.indexOfScalar(u8, line, ':') orelse continue;
         const name = std.mem.trim(u8, line[0..colon], " \t");
         if (std.ascii.eqlIgnoreCase(name, "content-length")) {
-            const val = std.mem.trim(u8, line[colon + 1 ..], " \t");
-            return std.fmt.parseInt(usize, val, 10) catch return error.BadHttpResponse;
+            var tokens = std.mem.splitScalar(u8, line[colon + 1 ..], ',');
+            while (tokens.next()) |token| {
+                const value = try parseStrictDecUsize(std.mem.trim(u8, token, " \t"));
+                if (found != null and found.? != value) return error.BadHttpResponse;
+                found = value;
+            }
         }
     }
-    return null;
+    return found;
 }
 
 /// Line-by-line `Transfer-Encoding` header inspection (handles arbitrary whitespace and comma-separated codings).
@@ -261,10 +290,14 @@ fn parseHttpStatus(head: []const u8) !u16 {
 }
 
 const ChunkStreamDecoder = struct {
-    state: enum { size_line, data, data_cr, data_lf, done } = .size_line,
+    state: enum { size_line, data, data_cr, data_lf, trailer_line, done } = .size_line,
     size_buf: [64]u8 = undefined,
     size_len: usize = 0,
     remaining: usize = 0,
+    trailer_line_len: usize = 0,
+    trailer_had_colon: bool = false,
+    trailer_prev_cr: bool = false,
+    trailer_total_bytes: usize = 0,
 
     fn feed(self: *ChunkStreamDecoder, bytes: []const u8, sink: anytype) !bool {
         var pos: usize = 0;
@@ -282,11 +315,10 @@ const ChunkStreamDecoder = struct {
                         const semi = std.mem.indexOfScalar(u8, size_line, ';') orelse size_line.len;
                         const sz_str = std.mem.trim(u8, size_line[0..semi], " \t");
                         self.size_len = 0;
-                        if (sz_str.len == 0) return error.BadHttpResponse;
-                        const sz = std.fmt.parseInt(usize, sz_str, 16) catch return error.BadHttpResponse;
+                        const sz = try parseStrictHexUsize(sz_str);
                         if (sz == 0) {
-                            self.state = .done;
-                            return false;
+                            self.state = .trailer_line;
+                            continue;
                         }
                         self.remaining = sz;
                         self.state = .data;
@@ -294,6 +326,29 @@ const ChunkStreamDecoder = struct {
                         if (self.size_len >= self.size_buf.len) return error.BadHttpResponse;
                         self.size_buf[self.size_len] = b;
                         self.size_len += 1;
+                    }
+                },
+                .trailer_line => {
+                    if (self.trailer_total_bytes >= max_trailer_bytes) return error.BadHttpResponse;
+                    self.trailer_total_bytes += 1;
+                    const b = bytes[pos];
+                    pos += 1;
+                    if (self.trailer_prev_cr) {
+                        if (b != '\n') return error.BadHttpResponse;
+                        if (self.trailer_line_len == 0) {
+                            self.state = .done;
+                            return false;
+                        }
+                        if (!self.trailer_had_colon) return error.BadHttpResponse;
+                        self.trailer_line_len = 0;
+                        self.trailer_had_colon = false;
+                        self.trailer_prev_cr = false;
+                    } else if (b == '\r') {
+                        self.trailer_prev_cr = true;
+                    } else {
+                        if (b == '\n') return error.BadHttpResponse;
+                        if (b == ':') self.trailer_had_colon = true;
+                        self.trailer_line_len += 1;
                     }
                 },
                 .data => {
@@ -400,7 +455,7 @@ fn pumpStreamBody(
             }
             if (n == 0) {
                 if (cancel_slot) |cs| if (cs.isCancelled(io)) return error.Cancelled;
-                return false;
+                return error.BadHttpResponse;
             }
             const nu: usize = @intCast(n);
             if (!try dec.feed(rbuf[0..nu], sink)) return dec.state == .done;
@@ -581,7 +636,7 @@ pub fn postSseStream(
     if (!line_sink.stopped_early) {
         try line_sink.flushTrailing();
         if (cancel_slot) |cs| if (cs.isCancelled(io)) return error.Cancelled;
-        if ((is_chunked or content_length != null) and !finished) return error.BadHttpResponse;
+        if (content_length != null and !finished) return error.BadHttpResponse;
     }
     return .{ .status = status, .error_body = null };
 }
@@ -1172,5 +1227,70 @@ test "mcp_http: postSseStream handles chunked SSE incrementally, non-200 error b
         var tctx: TrailingCancel = .{ .slot = &cancel_slot, .io = io };
         const res = postSseStream(a, io, url, "/sse-trailing-cancel", null, "{}", &cancel_slot, &tctx, TrailingCancel.onLine, .{});
         try expectError(error.Cancelled, res);
+    }
+}
+
+test "http_client: decodeChunked and ChunkStreamDecoder require RFC 9112 final CRLF and allow trailers" {
+    const t = std.testing;
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(t.allocator);
+    var sink: ErrBodySink = .{ .allocator = t.allocator, .buf = &buf, .cap = 16 };
+    const raw = "1\r\nx\r\n0\r\nX: a\r\nY:\r\n\r\n";
+    const body = try decodeChunked(t.allocator, raw);
+    defer t.allocator.free(body);
+    try t.expectEqualStrings("x", body);
+    var dec: ChunkStreamDecoder = .{};
+    for (0..raw.len) |i| {
+        try t.expectEqual(i + 1 < raw.len, try dec.feed(raw[i..][0..1], &sink));
+    }
+    try t.expect(dec.state == .done);
+    try t.expectEqualStrings("x", buf.items);
+
+    var fds: [2]c_int = undefined;
+    try t.expect(std.c.pipe(&fds) == 0);
+    defer _ = std.c.close(fds[0]);
+    _ = std.c.close(fds[1]);
+    for ([_][]const u8{ "0\r\n", "0\r\nX: a\r\n", "0\r\n\r", "0\r\nbad\r\n\r\n", "0\r\nX:\n\r\n\r\n" }) |bad| {
+        try expectError(error.BadHttpResponse, decodeChunked(t.allocator, bad));
+        try expectError(error.BadHttpResponse, pumpStreamBody(fds[0], t.io, null, true, null, bad, &sink));
+    }
+
+    const fields = "X: a\r\nY: ";
+    const end = "\r\n\r\n";
+    const padding: [64 * 1024 - fields.len - end.len]u8 = @splat('a');
+    const prefix = "0\r\n" ++ fields ++ padding;
+    const at_limit = try decodeChunked(t.allocator, prefix ++ end);
+    defer t.allocator.free(at_limit);
+    try t.expectEqualStrings("", at_limit);
+    try expectError(error.BadHttpResponse, decodeChunked(t.allocator, prefix ++ "a" ++ end));
+
+    var capped: ChunkStreamDecoder = .{};
+    try t.expect(try capped.feed(prefix, &sink));
+    var over = capped;
+    try t.expect(!try capped.feed(end, &sink));
+    try expectError(error.BadHttpResponse, over.feed("a" ++ end, &sink));
+}
+
+test "http_client: parseContentLength rejects conflicting duplicate headers and non-digits" {
+    const prefix = "HTTP/1.1 200 OK\r\nContent-Length: ";
+    try std.testing.expectEqual(@as(?usize, null), try parseContentLength("HTTP/1.1 200 OK"));
+    try std.testing.expectEqual(@as(?usize, 7), try parseContentLength(prefix ++ "7\r\nOther: a\r\ncontent-length: 07,\t7 "));
+    for ([_][]const u8{ "7\r\nContent-Length: 8", "7,8", "7\r\nContent-Length: +7", "", ",7", "7,", "7, ,7", "+1", "-0", "1_0", "1a", "18446744073709551616" }) |value| {
+        var buf: [128]u8 = undefined;
+        const head = try std.fmt.bufPrint(&buf, prefix ++ "{s}", .{value});
+        try expectError(error.BadHttpResponse, parseContentLength(head));
+    }
+}
+
+test "http_client: chunked decoders reject + and _ in hex chunk sizes" {
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(std.testing.allocator);
+    var sink: ErrBodySink = .{ .allocator = std.testing.allocator, .buf = &buf, .cap = 16 };
+    for ([_][]const u8{ "+0", "0_0", "-0", "", "g", "10000000000000000" }) |size| {
+        var raw: [64]u8 = undefined;
+        const bad = try std.fmt.bufPrint(&raw, "{s}\r\n\r\n", .{size});
+        try expectError(error.BadHttpResponse, decodeChunked(std.testing.allocator, bad));
+        var dec: ChunkStreamDecoder = .{};
+        try expectError(error.BadHttpResponse, dec.feed(bad, &sink));
     }
 }

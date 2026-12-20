@@ -65,33 +65,34 @@ pub const families = [_]Family{
     // decodes no plain one. Hermes' `<tool_call` opener gives these up (`not_openers`).
     .{ .openers = &.{ "<tool_calls:opensource>", "<tool_call:opensource>" }, .closers = &.{ "</tool_call:opensource>", "</tool_call>" }, .body_reads = wrapperReadsAsCall, .values = .wrapper, .token_opener = true },
     // Mistral 5 / Tekken v15: `[TOOL_CALLS]NAME([CALL_ID]ID)?[ARGS]{...}` (no closing tag; ends at the balanced JSON object).
-    .{ .openers = &.{tool_syntax.MISTRAL_CALL_OPEN}, .closers = &.{}, .body_reads = mistralReadsAsCall, .cut_reads = mistralCutReads, .values = .mistral, .token_opener = true },
+    .{ .openers = &.{tool_syntax.MISTRAL_CALL_OPEN}, .closers = &.{}, .body_reads = mistralReadsAsCall, .cut_reads = mistralReadsAsCall, .values = .mistral, .token_opener = true },
 };
 
 const mistral_family: *const Family = &families[families.len - 1];
 
-fn mistralCutReads(text: []const u8, at: usize, scan: *Scan) bool {
-    return scan.reading == .call_token or mistralReadsAsCall(text, at, scan);
+const MistralShape = enum { none, wait, call };
+
+fn mistralReadsAsCall(text: []const u8, at: usize, scan: *Scan) bool {
+    return mistralShape(text, at, scan) == .call;
 }
 
-/// `[TOOL_CALLS]` opens a call when followed by a tool name and `[CALL_ID]` or `[ARGS]` (or an unfinished tail
-/// that could still grow into one while streaming / at reply end). Prose like `The token is [TOOL_CALLS] in Mistral.`
-/// has non-delimiter text after the first word and is not read as a call.
-fn mistralReadsAsCall(text: []const u8, at: usize, scan: *Scan) bool {
+/// A name alone may still turn out to be prose. Only a delimiter or a trusted
+/// opener token settles the cut before the reply ends.
+fn mistralShape(text: []const u8, at: usize, scan: *Scan) MistralShape {
+    if (!scan.strict and scan.reading == .call_token) return .call;
     const tail = text[at..];
-    if (tail.len <= tool_syntax.MISTRAL_CALL_OPEN.len) return true;
+    if (tail.len <= tool_syntax.MISTRAL_CALL_OPEN.len) return if (scan.complete) .call else .wait;
     const body = std.mem.trimStart(u8, tail[tool_syntax.MISTRAL_CALL_OPEN.len..], " \t\r\n");
-    if (body.len == 0) return true;
+    if (body.len == 0) return if (scan.complete) .call else .wait;
     var name: usize = 0;
     while (name < body.len and tool_syntax.isMistralNameByte(body[name])) name += 1;
-    if (name == 0) return false;
+    if (name == 0) return .none;
     const after = std.mem.trimStart(u8, body[name..], " \t\r\n");
-    if (after.len == 0) return true;
-    if (std.mem.startsWith(u8, after, tool_syntax.MISTRAL_ARGS_OPEN) or std.mem.startsWith(u8, after, tool_syntax.MISTRAL_CALL_ID)) return true;
-    if (!scan.complete and after[0] == '[') {
-        return std.mem.startsWith(u8, tool_syntax.MISTRAL_ARGS_OPEN, after) or std.mem.startsWith(u8, tool_syntax.MISTRAL_CALL_ID, after);
-    }
-    return false;
+    if (after.len == 0) return if (scan.complete) .call else .wait;
+    if (std.mem.startsWith(u8, after, tool_syntax.MISTRAL_ARGS_OPEN) or std.mem.startsWith(u8, after, tool_syntax.MISTRAL_CALL_ID)) return .call;
+    if (!scan.complete and after[0] == '[' and
+        (std.mem.startsWith(u8, tool_syntax.MISTRAL_ARGS_OPEN, after) or std.mem.startsWith(u8, tool_syntax.MISTRAL_CALL_ID, after))) return .wait;
+    return .none;
 }
 
 /// How many bytes of a tag's lead stand before the opener of `f` at `at`, or null when the reading takes that opener
@@ -934,8 +935,7 @@ pub const MarkupScan = union(enum) {
     none,
     /// Definite leaked call markup begins at this byte offset (including any `tag_lead`).
     cut: usize,
-    /// Streaming only (`complete == false`): an unfinished candidate at this byte offset stands inside an inline
-    /// code span whose closing backtick, newline, or reply end has not arrived yet.
+    /// More bytes must resolve a possible [TOOL_CALLS] header or an open inline code span.
     wait: usize,
 };
 
@@ -963,8 +963,7 @@ pub fn markupStart(reading: reply_tags.Reading, text: []const u8) ?usize {
     };
 }
 
-/// Full streaming verdict for `MarkupCut`: distinguishes a definite `.cut` from a `.wait` inside an unclosed inline
-/// code span so the stream holds from the opening backtick instead of latching an irreversible cut early.
+/// Hold ambiguous candidates so the stream never latches a cut on a prose mention.
 pub fn markupScanStreaming(reading: reply_tags.Reading, text: []const u8) MarkupScan {
     return markupScanIn(reading, text, false);
 }
@@ -974,21 +973,28 @@ fn markupScanIn(reading: reply_tags.Reading, text: []const u8, complete: bool) M
     scan.strict = false;
     scan.complete = complete;
 
-    // Unified single left-to-right pass over `'<'` covering family openers, `lone_markup` (DSML),
-    // and XML-element `<tool_NAME>` tags sharing one `scan.spans`. Because `at' - lead' >= at + 1 > at - lead`
-    // (since `text[at] == '<'` cannot be part of `tag_lead`), the first `.cut` or `.unresolved` hit is
-    // guaranteed to be earliest and returns immediately in O(best_cut).
+    // Neither '<' nor '[' can belong to a tag lead, so subtracting the lead
+    // preserves candidate order. The first cut or wait wins across all families.
     var p: usize = 0;
     while (nextCandidate(text, p, &scan)) |at| : (p = at + 1) {
         if (at + 1 >= text.len) break;
         if (text[at] == '[') {
-            const o = openerAt(text, at, &scan) orelse continue;
-            const start = o.at - o.lead;
-            switch (scan.spans.read(text, o.at, complete)) {
+            if (!std.mem.startsWith(u8, text[at..], tool_syntax.MISTRAL_CALL_OPEN)) continue;
+            const lead = leadBefore(reading, mistral_family, text, at) orelse continue;
+            const start = at - lead;
+            switch (mistralShape(text, at, &scan)) {
+                .none => continue,
+                .wait => switch (scan.spans.read(text, at, complete)) {
+                    .inside => continue,
+                    .outside, .unresolved => return .{ .wait = start },
+                },
+                .call => {},
+            }
+            switch (scan.spans.read(text, at, complete)) {
                 .outside => return .{ .cut = start },
                 .inside => {
                     const span_close = scan.spans.currentClose() orelse text.len;
-                    if (!spanHoldsOnlyOpener(text, o.at, span_close, &scan) and callClosedBefore(o.family, text, o.at, span_close, true, &scan) != null) {
+                    if (!spanHoldsOnlyOpener(text, at, span_close, &scan) and callClosedBefore(mistral_family, text, at, span_close, true, &scan) != null) {
                         return .{ .cut = start };
                     }
                 },
@@ -1576,8 +1582,8 @@ pub fn bareJsonCallStart(text: []const u8) ?usize {
 }
 
 fn nextOpenerLinearRef(text: []const u8, from: usize, scan: *Scan) ?Opener {
-    var p = from;
-    while (scan.lt.find(text, p)) |at| : (p = at + 1) {
+    for (text[from..], from..) |byte, at| {
+        if (byte != '<' and byte != '[') continue;
         for (opener_table) |o| {
             if (!std.mem.startsWith(u8, text[at..], o.spelling)) continue;
             const lead = leadBefore(scan.reading, o.family, text, at) orelse continue;
@@ -1619,6 +1625,23 @@ fn markupScanInThreePassRef(reading: reply_tags.Reading, text: []const u8, compl
     scan.complete = complete;
     var best_cut: ?usize = null;
     var best_wait: ?usize = null;
+
+    // The opener iterator skips ambiguous names, so track their earliest wait separately.
+    if (!complete) {
+        var from: usize = 0;
+        while (std.mem.indexOfPos(u8, text, from, tool_syntax.MISTRAL_CALL_OPEN)) |at| : (from = at + 1) {
+            const lead = leadBefore(reading, mistral_family, text, at) orelse continue;
+            if (mistralShape(text, at, &scan) == .wait) {
+                switch (scan.spans.read(text, at, complete)) {
+                    .inside => continue,
+                    .outside, .unresolved => {
+                        best_wait = at - lead;
+                        break;
+                    },
+                }
+            }
+        }
+    }
 
     var pos: usize = 0;
     while (nextOpenerLinearRef(text, pos, &scan)) |o| {
@@ -1738,6 +1761,12 @@ test "TC1 parity: unified markupScanIn, nextOpener, isXmlElementToolTagAt, and o
     // 2. markupScanIn / markupStart / nextOpener parity across all 4 Reading modes and complete=false/true.
     const texts = [_][]const u8{
         "",
+        "[TOOL_CALLS]",
+        "[TOOL_CALLS]foo",
+        "[TOOL_CALLS]foo[AR",
+        "[TOOL_CALLS] in prose",
+        "[TOOL_CALLS]foo[ARGS]{}",
+        lead ++ "[TOOL_CALLS]",
         "plain prose with a < b and <div><span>hi</span></div>",
         "<function=x><parameter=k>v",
         "say `<tool_call>` then `</tool_call>` ok",
@@ -2154,4 +2183,12 @@ test "mistral callEnd ignores [TOOL_CALLS] embedded inside truncated JSON string
     const c4 = r3.next() orelse return error.ExpectedCall;
     try testing.expectEqual(h_at, c4.start);
     try testing.expectEqual(@as(?usize, after_str.len), c4.end);
+}
+
+test "streaming [TOOL_CALLS] waits for a delimiter or prose" {
+    for ([_][]const u8{ "[TOOL_CALLS]", "[TOOL_CALLS]foo", "[TOOL_CALLS]foo[AR", "[TOOL_CALLS]foo[CALL_" }) |text| {
+        try std.testing.expectEqual(MarkupScan{ .wait = 0 }, markupScanStreaming(.text, text));
+    }
+    try std.testing.expectEqual(MarkupScan.none, markupScanStreaming(.text, "[TOOL_CALLS] in prose"));
+    try std.testing.expectEqual(MarkupScan{ .cut = 0 }, markupScanStreaming(.text, "[TOOL_CALLS]foo[ARGS]{}"));
 }

@@ -1830,8 +1830,8 @@ pub fn handleConnection(self: *HttpMcpServer, fd: posix.socket_t) void {
     const is_board_workers_delete = std.mem.eql(u8, path, "/board/workers/delete");
     const is_board_workers_max_turns = std.mem.eql(u8, path, "/board/workers/max-turns");
     var board_worker_log_id = extractWorkerLogId(path, "/board/workers/");
-    // `/board/workers/external/<id>/log` belongs to the external item routes, not a native log lookup.
-    if (board_worker_log_id != null and std.mem.startsWith(u8, board_worker_log_id.?, "external/")) board_worker_log_id = null;
+    // In `/board/workers/external/log`, `log` is the external worker id.
+    if (board_worker_log_id != null and std.mem.eql(u8, board_worker_log_id.?, "external")) board_worker_log_id = null;
     const is_board_ext_register = std.mem.eql(u8, path, "/board/workers/external/register");
     const ext_heartbeat_id = extractExternalHeartbeatId(path);
     const ext_worker_id = extractExternalWorkerId(path);

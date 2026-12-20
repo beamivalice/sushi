@@ -350,6 +350,8 @@ pub fn parseInput(
         },
         .array => |arr| {
             if (arr.items.len > MAX_INPUT_ITEMS) return error.TooManyInputItems;
+            // Count expanded input before assistant turns merge, excluding stored history and instructions.
+            var expanded_input_items: usize = 0;
             // The assistant message the items before this one opened, still open to join.
             var open_turn: ?usize = null;
             // Accumulate consecutive function_calls in place (linear O(N)) instead of
@@ -361,17 +363,19 @@ pub fn parseInput(
                 const obj = item.object;
                 const sink: ImageSink = .{ .decoder = image_decoder, .vp = vp, .item = item_index };
                 const before = pi.messages.items.len;
-                const t_val = obj.get("type") orelse {
-                    // Bare {role, content} (some clients omit "type":"message")
-                    try appendMessageItem(allocator, &pi, obj, sink);
-                    try joinAssistantTurn(allocator, &pi, &open_turn, &open_calls, before);
-                    continue;
-                };
+                // Some clients send bare {role, content} messages.
+                const t_val = obj.get("type") orelse std.json.Value{ .string = "message" };
                 if (t_val != .string) return error.InputItemWrongShape;
                 const t = t_val.string;
                 if (!std.mem.eql(u8, t, "message") and !std.mem.eql(u8, t, "function_call")) {
                     try flushOpenCalls(allocator, &pi, &open_turn, &open_calls);
                 }
+                if (std.mem.eql(u8, t, "compaction")) {
+                    try appendCompactionInputItem(allocator, &pi, obj, &expanded_input_items);
+                    continue;
+                }
+                expanded_input_items += 1;
+                if (expanded_input_items > MAX_INPUT_ITEMS) return error.TooManyInputItems;
                 if (std.mem.eql(u8, t, "message")) {
                     try appendMessageItem(allocator, &pi, obj, sink);
                     try joinAssistantTurn(allocator, &pi, &open_turn, &open_calls, before);
@@ -381,11 +385,6 @@ pub fn parseInput(
                     try appendFunctionCallOutputItem(allocator, &pi, obj, sink);
                 } else if (std.mem.eql(u8, t, "reasoning")) {
                     if (try appendReasoningInputItem(allocator, &pi, obj)) open_turn = pi.messages.items.len - 1;
-                } else if (std.mem.eql(u8, t, "compaction")) {
-                    try appendCompactionInputItem(allocator, &pi, obj);
-                } else {
-                    // Unknown item type — skip silently.
-                    continue;
                 }
             }
             try flushOpenCalls(allocator, &pi, &open_turn, &open_calls);
@@ -565,17 +564,19 @@ fn readInputParts(allocator: std.mem.Allocator, pi: *ParsedInput, parts: []const
         return e;
     };
     out.text = joined.text;
+    if (placed.items.len > 0) {
+        try pi.owned_parts.ensureUnusedCapacity(allocator, 1);
+        const owned = try placed.toOwnedSlice(allocator);
+        pi.owned_parts.appendAssumeCapacity(owned);
+        out.media_parts = owned;
+    }
     if (image_list.items.len > 0) {
+        try pi.owned_images.ensureUnusedCapacity(allocator, 1);
         const owned = try image_list.toOwnedSlice(allocator);
-        try pi.owned_images.append(allocator, owned);
+        pi.owned_images.appendAssumeCapacity(owned);
         out.images = owned;
     } else {
         image_list.deinit(allocator);
-    }
-    if (placed.items.len > 0) {
-        const owned = try placed.toOwnedSlice(allocator);
-        try pi.owned_parts.append(allocator, owned);
-        out.media_parts = owned;
     }
     return out;
 }
@@ -699,6 +700,7 @@ fn appendCompactionInputItem(
     allocator: std.mem.Allocator,
     pi: *ParsedInput,
     obj: std.json.ObjectMap,
+    expanded_input_items: *usize,
 ) !void {
     const enc_val = obj.get("encrypted_content") orelse return;
     if (enc_val != .string) return;
@@ -719,9 +721,8 @@ fn appendCompactionInputItem(
     if (v_val != .integer or v_val.integer != 1) return;
     const msgs_val = root.get("msgs") orelse return;
     if (msgs_val != .array) return;
-    if (msgs_val.array.items.len > MAX_INPUT_ITEMS or pi.messages.items.len + msgs_val.array.items.len > MAX_INPUT_ITEMS) {
-        return error.TooManyInputItems;
-    }
+    if (msgs_val.array.items.len > MAX_INPUT_ITEMS - expanded_input_items.*) return error.TooManyInputItems;
+    expanded_input_items.* += msgs_val.array.items.len;
 
     for (msgs_val.array.items) |m_val| {
         if (m_val != .object) continue;

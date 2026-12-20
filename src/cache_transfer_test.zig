@@ -574,7 +574,7 @@ test "router negotiates a cold QP, forwards an actual offer in pull, releases it
     }
 }
 
-test "router heals a persistent sender after the receiver loses its QP" {
+test "cache_rdma: router heals a persistent sender after the receiver loses its QP" {
     var fabric = rdma.LoopbackFabric.init(a);
     defer fabric.deinit();
     var sender = rdma.Manager.init(a, fabric.transport());
@@ -1160,4 +1160,108 @@ test "ParkedExportStore serves HTTP export and RDMA offer while unloaded, fails 
     store.clearIfModel(t.io, "model-a");
     try t.expect(!store.published);
     try t.expectEqual(@as(?transfer.Identity, null), store.exportIdentity(t.io));
+}
+
+test "ParkedExportStore: ioAll chunks reads and writes >= 2 GiB on Darwin" {
+    const len = (2 << 30) + 4096;
+    const buf = try std.posix.mmap(null, len, .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0);
+    defer std.posix.munmap(buf);
+
+    // Model positional I/O without faulting in the intervening pages.
+    const Probe = struct {
+        start: [*]u8,
+        done: usize = 0,
+
+        fn advance(self: *@This(), ptr: [*]const u8, n: usize, pos: std.c.off_t) isize {
+            if (ptr != self.start + self.done or pos != 17 + self.done or n > 256 << 20) return 0;
+            self.done += n;
+            return @intCast(n);
+        }
+
+        fn write(self: *@This(), ptr: [*]const u8, n: usize, pos: std.c.off_t) isize {
+            if (self.done == 0 and ptr[0] != 1) return 0;
+            if (self.done + n == len and ptr[n - 1] != 2) return 0;
+            return self.advance(ptr, n, pos);
+        }
+
+        fn read(self: *@This(), ptr: [*]u8, n: usize, pos: std.c.off_t) isize {
+            if (self.done == 0) ptr[0] = 3;
+            if (self.done + n == len) ptr[n - 1] = 4;
+            return self.advance(ptr, n, pos);
+        }
+    };
+    var probe = Probe{ .start = buf.ptr };
+    buf[0] = 1;
+    buf[len - 1] = 2;
+    try t.expect(transfer.ParkedExportStore.ioAll(Probe.write, &probe, buf, 17));
+    try t.expectEqual(len, probe.done);
+    probe.done = 0;
+    try t.expect(transfer.ParkedExportStore.ioAll(Probe.read, &probe, buf, 17));
+    try t.expectEqual(len, probe.done);
+    try t.expectEqual(3, buf[0]);
+    try t.expectEqual(4, buf[len - 1]);
+    probe.done = 0;
+    buf[0] = 0;
+    try t.expect(!transfer.ParkedExportStore.ioAll(Probe.read, &probe, buf[0..1], std.math.maxInt(u64)));
+    try t.expectEqual(0, buf[0]);
+}
+
+test "cache_rdma: expired unaccepted offers release sender links and ring leases past 32 peers" {
+    var fabric = rdma.LoopbackFabric.init(a);
+    defer fabric.deinit();
+    var transport = fabric.transport();
+    transport.qp_ring_bytes = 4096;
+    var cache: Cache = .{ .capacity = 1 << 20 };
+    const svc = cache.service();
+    var sender = rdma.Manager.init(a, transport);
+    defer sender.deinit(t.io);
+    clock_ms = 0;
+    sender.clock_fn = clock;
+    for (0..33) |i| {
+        var name: [16]u8 = undefined;
+        const reply = try api(&sender, &svc, "POST", "/v1/cache/rdma/offer", .{
+            .peer_id = try std.fmt.bufPrint(&name, "peer-{d}", .{i}),
+            .rdma_dev = offer_request.rdma_dev,
+            .session_key = session,
+            .expires_ms = offer_request.expires_ms,
+        });
+        defer reply.deinit(a);
+        try t.expectEqual(@as(u16, 200), reply.status);
+        try t.expect(cache.reserved >= transport.qp_ring_bytes);
+        clock_ms += @intCast(offer_request.expires_ms + 1);
+        try t.expectEqual(1, sender.sweepExpired(t.io));
+    }
+    try t.expectEqual(0, sender.activeQpCount(t.io));
+    try t.expectEqual(0, cache.reserved);
+}
+
+test "cache_rdma: offer allocation failure closes a newly opened sender" {
+    var fabric = rdma.LoopbackFabric.init(a);
+    defer fabric.deinit();
+    var transport = fabric.transport();
+    transport.qp_ring_bytes = 4096;
+    var cache: Cache = .{};
+    const svc = cache.service();
+
+    // Measure the last manager allocation (Offer) without pinning an allocation count.
+    var counting = t.FailingAllocator.init(a, .{});
+    {
+        var sender = rdma.Manager.init(counting.allocator(), transport);
+        defer sender.deinit(t.io);
+        const reply = try api(&sender, &svc, "POST", "/v1/cache/rdma/offer", offer_request);
+        defer reply.deinit(a);
+        const offer = try readReply(Offer, reply);
+        defer offer.deinit();
+        try releaseOffer(&sender, &svc, offer.value);
+        try t.expectEqual(0, sender.activeQpCount(t.io));
+        try t.expectEqual(0, cache.reserved);
+    }
+    var failing = t.FailingAllocator.init(a, .{ .fail_index = counting.alloc_index - 1 });
+    var sender = rdma.Manager.init(failing.allocator(), transport);
+    defer sender.deinit(t.io);
+    const reply = try api(&sender, &svc, "POST", "/v1/cache/rdma/offer", offer_request);
+    defer reply.deinit(a);
+    try t.expectEqual(@as(u16, 507), reply.status);
+    try t.expectEqual(0, sender.activeQpCount(t.io));
+    try t.expectEqual(0, cache.reserved);
 }

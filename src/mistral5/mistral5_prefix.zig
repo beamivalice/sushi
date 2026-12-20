@@ -48,17 +48,10 @@ pub const disk_checkpoint_cap: u32 = @import("../arch/prefix_controller.zig").de
 pub fn setDiskGrownSpec(allocator: Allocator, config: *const @import("../model.zig").ModelConfig, d: *disk.DiskTier) !void {
     d.points_hold_state = true;
     const c = @import("mistral5_config.zig").Config.ofPtr(config) orelse return;
-    d.kvp_required = config.kv_offload_active and c.num_dsa_blocks > 0;
-    if (d.kvp_required) {
-        const gdp_n: usize = c.num_gdp_blocks;
-        const dsa_n: usize = c.num_dsa_blocks;
-        const divs = try allocator.alloc(u32, gdp_n + dsa_n);
-        defer allocator.free(divs);
-        @memset(divs[0..gdp_n], 0);
-        @memset(divs[gdp_n..], 1);
-        try d.setGrownSpec(@intCast(checkpoint_stride), divs, @import("mistral5_bill.zig").indexBytesPerToken(c, false));
-        return;
-    }
+    const bill = @import("mistral5_bill.zig");
+    const mtp_on = config.stream_mtp_head and c.mtp != null;
+    const offloaded_layers = bill.pageGeometryFor(c, mtp_on).offloaded_layers;
+    d.kvp_required = config.kv_offload_active and offloaded_layers > 0;
     try setRowSpan(allocator, c, d, @intCast(checkpoint_stride));
 }
 
@@ -69,7 +62,10 @@ pub fn setRowSpan(allocator: Allocator, c: *const @import("mistral5_config.zig")
     defer allocator.free(divs);
     @memset(divs[0..gdp_n], 0);
     @memset(divs[gdp_n..], 1);
-    try d.setGrownSpec(span, divs, @import("mistral5_bill.zig").kvBytesPerToken(c));
+    // Only trunk rows fill every span. MTP trails by one row, so its index stays in each point.
+    const bill = @import("mistral5_bill.zig");
+    const row_bytes = if (d.kvp_required) bill.indexBytesPerToken(c, false) else bill.kvBytesPerToken(c);
+    try d.setGrownSpec(span, divs, row_bytes);
 }
 
 pub fn checkpointReserve(config: *const @import("../model.zig").ModelConfig, seq: u64, _: u64) u64 {
@@ -77,7 +73,9 @@ pub fn checkpointReserve(config: *const @import("../model.zig").ModelConfig, seq
     const c = @import("mistral5_config.zig").Config.ofPtr(config) orelse return 0;
     const head = config.stream_mtp_head and c.mtp != null;
     const last: u64 = if (head) @as(u64, c.dim) * 2 else 0;
-    const per_cp = if (config.kv_offload_active)
+    const ram_only = config.prefix_cache.isRamActive() or
+        (config.prefix_cache.stamped and !config.prefix_cache.plan.disk.enabled() and config.prefix_cache.plan.ram.enabled);
+    const per_cp = if (config.kv_offload_active and !ram_only)
         native.Spec.fromConfig(c).offloadedBytesFor(seq, head)
     else
         native.bytesForConfig(c, seq, head);
@@ -153,15 +151,17 @@ fn captureRequestWithKv(a: Allocator, r: State, pos: usize, _: api.Stream, inclu
     return cp;
 }
 
+pub fn omitOffloadedKv(config: *const @import("../model.zig").ModelConfig, to_ssd: bool) bool {
+    return to_ssd or (config.kv_offload_active and !config.prefix_cache.isRamActive());
+}
+
 pub fn captureCheckpoint(a: Allocator, xfm: *trunk.Trunk, ctx: *const trunk.ForwardCtx, pos: usize, to_ssd: bool) !?Checkpoint {
     const m = try model.of(xfm);
     const r = m.request(ctx);
-    m.last_captured_slot = r.offload_slot;
-    m.last_captured_pos = pos;
-    // Omit offloaded KV whenever write-through or KV-offload SSD persistence (`kvp_required`) is active,
-    // so non-write-through captures (short turns, thought points, `to_ssd == false`) never pull KV back into RAM.
-    const omit_offloaded_kv = r.offload_rt != null and (to_ssd or xfm.config.kv_offload_active);
-    return try captureRequestWithKv(a, r, pos, m.s, !omit_offloaded_kv);
+    const omit_offloaded_kv = r.offload_rt != null and omitOffloadedKv(&xfm.config, to_ssd);
+    const cp = try captureRequestWithKv(a, r, pos, m.s, !omit_offloaded_kv);
+    m.bindSidecarSlot(@intFromPtr(ctx.cache), r.offload_slot, pos);
+    return cp;
 }
 
 fn check(x: api.Arr, dt: api.Dtype, shape: []const c_int) !void {
@@ -336,7 +336,7 @@ fn restoreOffloadKvp(r: State, tier: *disk.DiskTier, entry_id: u64, pos: usize) 
 /// DSA KV pages into `<tier.root>/kvp/e<entry_id>.kvp` and registers it with `DiskTier`.
 pub fn commitKvOffloadSidecar(
     xfm: *trunk.Trunk,
-    _: *trunk.KVCache,
+    kv: *trunk.KVCache,
     _: ?*const trunk.KVCache,
     _: usize,
     tier: *disk.DiskTier,
@@ -346,8 +346,12 @@ pub fn commitKvOffloadSidecar(
 ) void {
     const m = model.of(xfm) catch return;
     const rt = m.kv_offload orelse return;
-    const slot = m.last_captured_slot orelse m.own.offload_slot orelse return;
-    const raw_pos = if (limit_pos > 0) limit_pos else m.last_captured_pos;
+    const bound = m.lookupSidecarSlot(@intFromPtr(kv));
+    const slot = bound orelse blk: {
+        if (kv != &xfm.cache) return;
+        break :blk m.own.offload_slot orelse return;
+    };
+    const raw_pos = if (limit_pos > 0) limit_pos else if (bound != null) m.sidecar_slots[slot].captured_pos else m.own.cache.pos;
     const pos = for (tier.entries.items) |*e| {
         if (e.id == entry_id) break @min(raw_pos, @as(usize, e.kv_len));
     } else raw_pos;
@@ -371,7 +375,7 @@ pub fn commitKvOffloadSidecar(
 /// restore performed by `planDiskRestore`/`restoreDisk`, or restores directly when invoked standalone.
 pub fn restoreKvOffloadSidecar(
     xfm: *trunk.Trunk,
-    _: *trunk.KVCache,
+    kv: *trunk.KVCache,
     _: ?[]trunk.SSMCacheEntry,
     _: ?*trunk.KVCache,
     tier: *disk.DiskTier,
@@ -382,13 +386,12 @@ pub fn restoreKvOffloadSidecar(
 ) !bool {
     const m = model.of(xfm) catch return false;
     if (m.kv_offload == null) return false;
-    const restored_id = m.last_kvp_restored_entry;
-    m.last_kvp_restored_entry = 0;
-    if (entry_id != 0 and restored_id == entry_id) {
-        if (m.last_restoring_req) |r| r.last_kvp_restored_entry = 0;
-        return true;
-    }
-    const r = m.last_restoring_req orelse return false;
+    const binding = m.restoreBinding(@intFromPtr(kv)) orelse return false;
+    const r = binding.request orelse {
+        const matched = entry_id != 0 and binding.entry_id == entry_id;
+        binding.* = .{};
+        return matched;
+    };
     if (r.last_kvp_restored_entry == entry_id and entry_id != 0) {
         r.last_kvp_restored_entry = 0;
         return true;

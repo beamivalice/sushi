@@ -24,6 +24,7 @@ const msl = @import("msl.zig").moe;
 pub const gate_source = msl.gate_source;
 pub const gate_mma_source = msl.gate_mma_source;
 pub const router_source = msl.router_source;
+pub const gate_router_source = msl.gate_router_source;
 pub const expert_source = msl.expert_source;
 const up_rows: c_int = msl.up_rows;
 const up_groups: c_int = msl.up_groups;
@@ -178,20 +179,14 @@ pub fn routedLatent(latent: A, logits: A, bias: A, bank: Bank, norm: A, eps: f32
     return routedLatentRotated(latent, logits, bias, bank, norm, eps, opts, false);
 }
 
-pub fn routedLatentRotated(latent: A, logits: A, bias: A, bank: Bank, norm: A, eps: f32, opts: RouteOpts, rotate: bool) !A {
+pub fn routedLatentFromRoutes(latent: A, routes: [2]A, n_exp: c_int, bank: Bank, norm: A, eps: f32, opts: RouteOpts, rotate: bool) !A {
     const l_dims = api.getShape(latent);
     if (l_dims.len != 2 or l_dims[0] <= 0 or l_dims[1] <= 0 or l_dims[1] > max_latent_dim or @rem(l_dims[1], 32) != 0 or api.dtype(latent) != .bfloat16)
         return error.TensorShape;
     if (!(eps > 0) or !(opts.clamp_scale > 0) or !std.math.isFinite(opts.clamp_scale)) return error.TensorShape;
     const t = l_dims[0];
     const latent_dim = l_dims[1];
-    const log_dims = api.getShape(logits);
-    if (log_dims.len != 2 or log_dims[0] != t or log_dims[1] <= 0 or log_dims[1] > max_experts or api.dtype(logits) != .float32) return error.TensorShape;
-    const n_exp = log_dims[1];
     try mlp.check(norm, .bfloat16, &.{latent_dim});
-    const routes = try router(logits, bias, opts);
-    defer api.free(routes[0]);
-    defer api.free(routes[1]);
     const ids = routes[0];
     const topk: c_int = @intCast(opts.top_k);
     if (bank == .ragged and api.size(bank.ragged.expert_h) != n_exp) return error.TensorShape;
@@ -216,7 +211,69 @@ pub fn routedLatentRotated(latent: A, logits: A, bias: A, bank: Bank, norm: A, e
     return mixNormRotated(values, routes[1], norm, eps, latent_dim, if (use_nax or bank == .pair1) 0 else topk, rotate);
 }
 
+pub fn routedLatentRotated(latent: A, logits: A, bias: A, bank: Bank, norm: A, eps: f32, opts: RouteOpts, rotate: bool) !A {
+    const l_dims = api.getShape(latent);
+    if (l_dims.len != 2 or l_dims[0] <= 0 or l_dims[1] <= 0 or l_dims[1] > max_latent_dim or @rem(l_dims[1], 32) != 0 or api.dtype(latent) != .bfloat16)
+        return error.TensorShape;
+    if (!(eps > 0) or !(opts.clamp_scale > 0) or !std.math.isFinite(opts.clamp_scale)) return error.TensorShape;
+    const t = l_dims[0];
+    const log_dims = api.getShape(logits);
+    if (log_dims.len != 2 or log_dims[0] != t or log_dims[1] <= 0 or log_dims[1] > max_experts or api.dtype(logits) != .float32) return error.TensorShape;
+    const n_exp = log_dims[1];
+    try mlp.check(norm, .bfloat16, &.{l_dims[1]});
+    const routes = try router(logits, bias, opts);
+    defer api.free(routes[0]);
+    defer api.free(routes[1]);
+    return routedLatentFromRoutes(latent, routes, n_exp, bank, norm, eps, opts, rotate);
+}
+
 const gate_mma_min_rows: c_int = 64;
+const gate_router_scratch_words: usize = @intCast(api.engine.counter_page_words - api.engine.counter_words);
+
+pub fn gateRouterFits(t: c_int, n_exp: c_int) bool {
+    if (t <= 0 or n_exp <= 0 or n_exp > max_experts) return false;
+    const ty_count = @divTrunc(t - 1, 8) + 1;
+    if (ty_count > api.engine.counter_words) return false;
+    return @as(usize, @intCast(t)) * @as(usize, @intCast(n_exp)) <= gate_router_scratch_words;
+}
+
+/// Fused bit-exact `gateLogits` + `router` for `t * n_exp <= counter_page_words - counter_words`
+/// (Flash E=512: T<=15; Nano E=128: T<=62), eliminating the intermediate `[T, E]` DRAM roundtrip
+/// and the separate `sushi_m5_router` dispatch. Cleanly falls back for larger `T`.
+pub fn gateLogitsRouter(shortcut: A, gate: A, bias: A, opts: RouteOpts) ![2]A {
+    const dims = api.getShape(gate);
+    if (dims.len != 2 or dims[0] <= 0 or dims[0] > max_experts or dims[1] <= 0 or @rem(dims[1], 4) != 0 or api.dtype(gate) != .bfloat16)
+        return error.TensorShape;
+    const n_exp = dims[0];
+    if (opts.top_k == 0 or opts.top_k > max_top_k or opts.top_k > @as(u32, @intCast(n_exp)) or !(opts.routed_scale > 0) or !std.math.isFinite(opts.routed_scale))
+        return error.TensorShape;
+    try mlp.check(bias, .float32, &.{n_exp});
+    const t = try mlp.rows(shortcut, dims[1]);
+    if (!gateRouterFits(t, n_exp)) {
+        const logits = try gateLogits(shortcut, gate);
+        defer api.free(logits);
+        return router(logits, bias, opts);
+    }
+    const topk: c_int = @intCast(opts.top_k);
+    const e_per_tg: c_int = if (n_exp >= 256) 2 else 1;
+    const group: c_int = @as(c_int, @min(t, 4)) * 32;
+    const grid_x = (@divTrunc(n_exp - 1, e_per_tg) + 1) * group;
+    const grid_y = @divTrunc(t - 1, 8) + 1;
+    var cfg: api.KernelConfig = .{ .grid = .{ grid_x, grid_y, 1 }, .group = .{ group, 1, 1 } };
+    try cfg.addOutput(&.{ t, topk }, .uint32);
+    try cfg.addOutput(&.{ t, topk }, .float32);
+    try cfg.addOutput(&.{api.engine.counter_page_words}, .uint32);
+    try cfg.addTemplate("NUM_EXPERTS", .{ .int = n_exp });
+    try cfg.addTemplate("TOPK", .{ .int = topk });
+    try cfg.addTemplate("ROUTED_SCALE", .{ .int = @bitCast(opts.routed_scale) });
+    try cfg.addTemplate("BIAS_ON_LOGITS", .{ .boolean = !opts.bias_on_score });
+    try cfg.addTemplate("CTR", .{ .int = api.engine.counter_words });
+    try cfg.addTemplate("EXPERTS_PER_TG", .{ .int = e_per_tg });
+    var outs: [3]A = undefined;
+    try api.launchCounted(try mlp.kernel(specs[8]), &.{ shortcut, gate, bias }, &cfg, &outs);
+    api.free(outs[2]);
+    return .{ outs[0], outs[1] };
+}
 
 fn gateConfig(e: c_int, t: c_int) api.KernelConfig {
     const cols: c_int = if (t >= gate_mma_min_rows) 64 else 1;
@@ -239,11 +296,12 @@ pub fn forward(shortcut: A, ffn: A, w: Weights, eps: f32, opts: RouteOpts) !Resu
     const s_dims = api.getShape(shortcut);
     if (s_dims.len != 2 or s_dims[0] <= 0 or s_dims[1] <= 0 or api.dtype(shortcut) != .bfloat16) return error.TensorShape;
     try mlp.check(ffn, .bfloat16, s_dims);
-    const logits = try gateLogits(shortcut, w.gate);
-    defer api.free(logits);
+    const routes = try gateLogitsRouter(shortcut, w.gate, w.router_biases, opts);
+    defer api.free(routes[0]);
+    defer api.free(routes[1]);
     const latent = try mlp.linear(shortcut, w.down);
     defer api.free(latent);
-    const y = try routedLatent(latent, logits, w.router_biases, w.bank, w.norm, eps, opts);
+    const y = try routedLatentFromRoutes(latent, routes, api.getShape(w.gate)[0], w.bank, w.norm, eps, opts, false);
     defer api.free(y);
     const routed = try mlp.linear(y, w.up);
     errdefer api.free(routed);
@@ -276,7 +334,7 @@ pub fn routeRefOpts(logits: *const [512]f32, bias: *const [512]f32, opts: RouteO
         w.* = scores[best];
         sum += w.*;
     }
-    for (&r.weights) |*v| v.* = v.* / sum * opts.routed_scale;
+    for (&r.weights) |*v| v.* = if (sum > 0) v.* / sum * opts.routed_scale else 0;
     return r;
 }
 
@@ -422,6 +480,44 @@ test "mistral5 shortcut and shared paths consume distinct inputs" {
     }, 1e-5, &routed, &shared);
     try std.testing.expectEqual(@as(f32, 5.65625), routed[0]);
     try std.testing.expectEqual(@as(f32, 1.9921875), shared[0]);
+}
+
+test "mistral5 router emits finite zero weights when all 512 logits underflow sigmoid" {
+    const logits: [512]f32 = @splat(-100.0);
+    const bias: [512]f32 = @splat(0);
+    const want = routeRefOpts(&logits, &bias, .{});
+    for (want.ids, want.weights, 0..) |id, weight, rank| {
+        try std.testing.expectEqual(@as(u32, @intCast(rank)), id);
+        try std.testing.expectEqual(@as(f32, 0), weight);
+    }
+
+    try api.requireGpu();
+    const was = api.engine.enabled;
+    api.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was);
+    const scope = api.enter(api.stream());
+    defer scope.end();
+    const x = try api.newData(&logits, &.{ 1, 512 }, .float32);
+    defer api.free(x);
+    const b = try api.newData(&bias, &.{512}, .float32);
+    defer api.free(b);
+    const direct = try router(x, b, .{});
+    defer for (direct) |a| api.free(a);
+
+    // Eight BF16 products of 1 and -12.5 give exactly -100 per expert.
+    const shortcut: [8]u16 = @splat(0x3f80);
+    const gate: [512 * 8]u16 = @splat(0xc148);
+    const s = try api.newData(&shortcut, &.{ 1, 8 }, .bfloat16);
+    defer api.free(s);
+    const g = try api.newData(&gate, &.{ 512, 8 }, .bfloat16);
+    defer api.free(g);
+    try std.testing.expect(gateRouterFits(1, 512));
+    const fused = try gateLogitsRouter(s, g, b, .{});
+    defer for (fused) |a| api.free(a);
+    for ([_][2]A{ direct, fused }) |got| {
+        try std.testing.expectEqualSlices(u32, &want.ids, try api.data(u32, got[0]));
+        try std.testing.expectEqualSlices(f32, &want.weights, try api.data(f32, got[1]));
+    }
 }
 
 test "mistral5 SIMD router ties across lanes and repeated winners in one lane" {
@@ -793,4 +889,82 @@ test "mistral5 MoE usesMma honors allow_mma for small streamed waves and m5q_sca
     try std.testing.expect(!usesMma(true, 2, 1500, 7168));
     try std.testing.expect(!usesMma(true, 2, 1536, 7100));
     try std.testing.expect(std.mem.indexOf(u8, qmv_header, "(e==255u)?NAN:") != null);
+}
+
+test "mistral5 gateRouterFits matches counter scratch capacity for Nano and Flash" {
+    try std.testing.expect(gateRouterFits(1, 512));
+    try std.testing.expect(gateRouterFits(8, 512));
+    try std.testing.expect(gateRouterFits(15, 512));
+    try std.testing.expect(!gateRouterFits(16, 512));
+    try std.testing.expect(gateRouterFits(1, 128));
+    try std.testing.expect(gateRouterFits(8, 128));
+    try std.testing.expect(gateRouterFits(62, 128));
+    try std.testing.expect(!gateRouterFits(63, 128));
+    try std.testing.expect(!gateRouterFits(0, 128));
+    try std.testing.expect(!gateRouterFits(1, 513));
+}
+
+test "mistral5 fused gate_logits_router matches unfused bit-for-bit across M=1,4,8,9 and E=128,512" {
+    try api.requireGpu();
+    const was = api.engine.enabled;
+    api.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was);
+    const scope = api.enter(api.stream());
+    defer scope.end();
+
+    const a = std.testing.allocator;
+    const cases = [_]struct { e: c_int, k: c_int, top_k: u32, bias_on_score: bool, scale: f32 }{
+        .{ .e = 128, .k = 512, .top_k = 6, .bias_on_score = true, .scale = 2.5 },
+        .{ .e = 512, .k = 512, .top_k = 10, .bias_on_score = false, .scale = 3.16 },
+        .{ .e = 512, .k = 516, .top_k = 10, .bias_on_score = false, .scale = 3.16 },
+    };
+    var rng = std.Random.DefaultPrng.init(0x5eed_2026);
+    const r = rng.random();
+
+    for (cases) |c| {
+        const eu: usize = @intCast(c.e);
+        const ku: usize = @intCast(c.k);
+        const max_m: usize = 9;
+        const w_buf = try a.alloc(u16, eu * ku);
+        defer a.free(w_buf);
+        const x_buf = try a.alloc(u16, max_m * ku);
+        defer a.free(x_buf);
+        const b_buf = try a.alloc(f32, eu);
+        defer a.free(b_buf);
+        for (w_buf) |*v| {
+            const f: f32 = @as(f32, @floatFromInt(r.int(i8))) / 128.0;
+            v.* = @truncate(@as(u32, @bitCast(f)) >> 16);
+        }
+        for (x_buf) |*v| {
+            const f: f32 = @as(f32, @floatFromInt(r.int(i8))) / 128.0;
+            v.* = @truncate(@as(u32, @bitCast(f)) >> 16);
+        }
+        for (b_buf) |*v| v.* = @as(f32, @floatFromInt(r.int(i8))) / 256.0;
+        const w = try api.newData(w_buf.ptr, &.{ c.e, c.k }, .bfloat16);
+        defer api.free(w);
+        const b = try api.newData(b_buf.ptr, &.{c.e}, .float32);
+        defer api.free(b);
+        const opts: RouteOpts = .{
+            .bias_on_score = c.bias_on_score,
+            .routed_scale = c.scale,
+            .top_k = c.top_k,
+        };
+        for ([_]c_int{ 1, 4, 8, 9 }) |m| {
+            const mu: usize = @intCast(m);
+            const x = try api.newData(x_buf[0 .. mu * ku].ptr, &.{ m, c.k }, .bfloat16);
+            defer api.free(x);
+            const logits = try gateLogits(x, w);
+            defer api.free(logits);
+            const ref = try router(logits, b, opts);
+            defer for (ref) |t| api.free(t);
+            const got = try gateLogitsRouter(x, w, b, opts);
+            defer for (got) |t| api.free(t);
+            try std.testing.expectEqualSlices(u32, try api.data(u32, ref[0]), try api.data(u32, got[0]));
+            try std.testing.expectEqualSlices(
+                u8,
+                std.mem.sliceAsBytes(try api.data(f32, ref[1])),
+                std.mem.sliceAsBytes(try api.data(f32, got[1])),
+            );
+        }
+    }
 }

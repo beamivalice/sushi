@@ -38,8 +38,10 @@ engram_store.cached_par_threads
 sampler_draw.kernel
 sampler_draw.reject_kernel
 sampler_draw.sd1_kernels
+sampler_draw.rej_par_kernels
 sampler_draw.configs
 sampler_draw.reject_configs
+sampler_draw.rej_par_cfgs
 dsv41.dsv41_qat.hc_split_eps
 
 # Read-once immutable metallib catalog readiness caches (identical across units)

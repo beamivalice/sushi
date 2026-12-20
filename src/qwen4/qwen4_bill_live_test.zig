@@ -966,7 +966,7 @@ test "a thought point is one more checkpoint state in the bill: every Qwen reque
     var qwen = try model_parse.parseConfigFromJson(t.allocator, @embedFile("../fixtures/model-configs/qwen4_exp.json"));
     defer qwen.deinit(t.allocator);
     qwen.expert_layout = .exl3_k4;
-    const q_per = qwen.ssmCheckpointBytes();
+    const q_per = qwen.ssmCheckpointBytes() +| qwen.pleCheckpointBytes();
     try t.expect(q_per > 0);
     try t.expectEqual(q_per, bills_policy.thoughtPointBytes(&qwen, .{ .thought = true }));
     try t.expectEqual(@as(u64, 0), bills_policy.thoughtPointBytes(&qwen, .{}));

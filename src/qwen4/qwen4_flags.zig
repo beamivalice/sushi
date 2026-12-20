@@ -110,6 +110,7 @@ pub fn probeLoop(io: std.Io, config: *model.ModelConfig, model_dir: []const u8, 
     const dir = dir_opt orelse return;
     defer gpa.free(dir);
     const mt = qwen4_loop.readMetaFromDir(gpa, io, dir) catch return;
+    if (qwen4_loop.refusal(config.loop.spec, mt, config.num_hidden_layers) != null) return;
     const eff_depth: u32 = mt.effectiveDepth(config.loop.spec);
     const planned = eff_depth >= 2;
     var folded_rate_n: u32 = 0;
@@ -261,4 +262,30 @@ test "qwen4 flags: qwen4_moe Cooler pack supportsLoop and loopBootLine tags delt
     const bare_line = loopBootLine(&c, .{ .loop = .{ .enabled = true } }, mt, &buf).?;
     try std.testing.expect(std.mem.indexOf(u8, bare_line, "run 2 pass(es) (3 trained") != null);
     try std.testing.expect(std.mem.indexOf(u8, bare_line, "cd=0.250/") != null);
+}
+
+test "qwen4 probeLoop refuses a core beyond the model before planning" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(t.io, "loop");
+    try tmp.dir.writeFile(t.io, .{
+        .sub_path = "loop/" ++ qwen4_loop.manifest_filename,
+        .data =
+        \\{"format":"mlx_serve_looped_qwen4_exp_v1","sha256":"0000000000000000000000000000000000000000000000000000000000000000",
+        \\"num_passes":2,"core_start":47,"core_end":49,"hc_count":4,"hidden_size":128,"mixer_layers":[],
+        \\"mixer_source":"core_exit","s_hat_mode":"mul_ref_rms","coda_lora_layers":0,"dtype":"bfloat16","tensor_count":8}
+        ,
+    });
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = buf[0..try tmp.dir.realPath(t.io, &buf)];
+    var cfg: model.ModelConfig = .{ .model_type = "qwen4_exp", .num_hidden_layers = 48 };
+    cfg.loop.spec.enabled = true;
+    probeLoop(t.io, &cfg, dir, true);
+    try t.expect(!cfg.loop.planned_active);
+    try t.expect(!cfg.loop.probed);
+
+    cfg.num_hidden_layers = 49;
+    probeLoop(t.io, &cfg, dir, true);
+    try t.expect(cfg.loop.probed and cfg.loop.planned_active);
 }

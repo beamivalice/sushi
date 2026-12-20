@@ -72,6 +72,16 @@ Neutrals are warm in light mode and cool in dark mode (`src/webui/styles.css`):
 ## Model settings controls
 
 - **Cooler inference switches (`ds41_cooler`, `qwen_cooler`)**: shown outside More settings on eligible DeepSeek-V4.1 / Qwen3.8 models (`model_settings.Fit.cooler_setting`). Checked by default (Cooler-first); unticking saves `false` for next load; `--ds41-mlx-engine` / `--qwen-mlx-engine` locks unticked. Temporary `1.x` controls (removed when MLX is dropped in Sushi 2.0).
+- **Streaming budgets & live stacked memory-bill bar (`src/webui/js/models.js`, `src/webui/js/admin.js`, `src/webui/styles.css`)**:
+  - **Memory & SSD Streaming** Quick settings expose **Memory budget (GiB)** (`memory_budget_gb`), **Weight budget (GiB)** (`weight_budget_gb`, `0.1..512.0` in `0.1` GiB steps), and `expert_cache_bias`; legacy whole-GiB `ssd_budget_gb` lives in tuning.
+  - **Real-time validation (`syncBudgetErrors`)**: enforces `W <= M` across editable inputs and launch-locked flags, refuses setting `weight_budget_gb` alongside `ssd_budget_gb` (`aria-invalid`, Save blocked), and decouples launch locks (`--memory-budget-gb` locks only `memory_budget_gb`, while `--weight-budget-gb` and `--ssd-budget-gb` cross-lock each other).
+  - **Migrate to Weight budget (`migrateSsdBudget`)**: when a valid unlocked legacy `ssd_budget_gb` is saved without `weight_budget_gb` and satisfies `W <= M`, offers an atomic 1-click **Migrate to Weight budget** button (`POST /v1/settings` `{ weight_budget_gb: N, ssd_budget_gb: null }`); falls back to **Remove legacy ssd_budget_gb** when `W > M` or `weight_budget_gb` is already set.
+  - **Live stacked graphic memory-bill bar (`.budget-split-card`, `computeBudgetSplitSummary`)**: updates live on input/settings changes across four tones (`data-tone`):
+    - `live` (green wash, ready model whose `/v1/settings` `streaming_plan` matches effective budgets): 3-segment stacked bar — **Resident weights & scratch** (`--c2`), **Expert cache (`slots/total`)** (`--c4`, non-resident loads), and **KV & prefill (`chunk N`)** (`--c3`), plus optional unallocated budget (`--text-3`) and `Live · slots · chunk · ctx` meta.
+    - `plan` (blue wash; amber `data-overflow="true"` above GPU limit): dual `M + W` split (`≤ W` weights + cache / `≥ M - W` KV & prefill chunks), `M`-only auto-sized bar against GPU limit, or `W`-only bar showing remaining GPU headroom (with a red overflow segment if `W` exceeds the GPU limit).
+    - `hint` (dashed neutral card): shown when neither budget is set on an unloaded streamable model, comparing `bytes_on_disk` against the GPU limit.
+    - `error` (red wash): `W > M` conflict bar showing Memory budget (`--c2`) plus a red `+over` overflow segment (`--err`).
+  - Guards: `tests/test_webui_models.cjs`, `tests/test_webui_admin_ui.cjs`.
 - **Prompt cache (`GROUP_OF` `"Prompt cache"`)**: `prefix_cache_disk_gb` (whole GiB, `0` = off, empty inherits server default; live-resizes active SSD tiers) and `prefix_cache_mem_gb` (0.1 GiB steps, `0` = off, empty inherits server default), locked when `--prefix-cache-disk` / `--prefix-cache-mem` is set.
 - **Engram controls (Advanced → Memory & SSD Streaming)**: shown for eligible tables ([Engram settings](usage.md#engram-settings)), displaying planned decimal GB per segment. DeepSeek Auto shows 0.57 GB for 1M rows (0 GB separate scales; **On (1.5 GB)** enables resident scales); Hy4 Auto shows 0.84 GB for 1M rows (0 GB below 48 GiB).
 - **Context vs `max_kv_tokens`**: a model save that would leave `ctx_size > max_kv_tokens` clamps `ctx_size` and notifies via toast (`adminContextWithinBudget`); when `--ctx-size` locks context, a lower `max_kv_tokens` is refused inline before POST.
@@ -96,17 +106,18 @@ Settings (`#viewSettings`) groups cards under five `.sec-h` headings:
 
 ## Dashboard charts
 
-Ten half-width cards (`#dashCharts`, `src/webui/js/dashboard.js`) organized into four domains:
+Eleven half-width cards (`#dashCharts`, `src/webui/js/dashboard.js`) organized into four domains:
 
 | Domain | Cards (`data-chart` id → title) |
 |---|---|
 | Speed & Latency | `prefill` (Prompt speed), `decode` (Generation speed), `requests` (Requests), `latency` (Request latency & health) |
-| Hardware & Memory | `gpu` (GPU speed and load), `memory` (Memory) |
+| Hardware & Memory | `gpu` (GPU speed and load), `memory` (Memory), `bandwidth` (Effective memory bandwidth) |
 | Prompt Cache & Volume | `cachereuse` (Prompt cache health), `length` (Prompt & output length) |
 | Engine Accelerators | `specaccept` (Speculative drafting), `experts` (Expert streaming) |
 
-- **Defaults**: Compact shows 4 cards (`prefill`, `decode`, `gpu`, `memory`); Advanced shows all 10 (`ADVANCED_OFF = []`). Stored preferences live in `localStorage` `sushi-dash:charts` (`{order, hidden}`); legacy ids from earlier 15-card layouts (`memsplit`, `specmodes`, `cachetok`, `ttft`, `e2e`, `ptok`, `otok`, `cachetiers`, `cachewrites`, `outcomes`, `serial`, `specrows`) migrate automatically via `migrateLayout`.
+- **Defaults**: Compact shows 4 cards (`prefill`, `decode`, `gpu`, `memory`); Advanced shows all 11 (`ADVANCED_OFF = []`). Stored preferences live in `localStorage` `sushi-dash:charts` (`{order, hidden}`); legacy ids from earlier 15-card layouts (`memsplit`, `specmodes`, `cachetok`, `ttft`, `e2e`, `ptok`, `otok`, `cachetiers`, `cachewrites`, `outcomes`, `serial`, `specrows`) migrate automatically via `migrateLayout`.
 - **Chart rules**: one axis per chart; parts of a whole stack (`Requests`, `Memory`), with subsets drawn as a line over the stack; prompt series use `--c2`, generation `--c1`, waiting `--text-3`; empty cards show a single-line status (`"No request in this window yet"`).
+- **Effective memory bandwidth (`bandwidth`, `#dashCBw`)**: plots `metrics_history.process` `eff_bw_mbps` (SI MB/s ÷ 1000 → GB/s) as a `--c3` green line with `gapZero: true` (idle gaps; empty status `"No generation activity in this window"`), anchored to a dashed `--chart-ref` ceiling at `gauges.soc_peak_mem_bw_gbps` when known. Tooltips show share of SoC peak and live `ssd_read_mbps` when expert streaming reads SSD. Represents estimated active weights + KV read per decode step (`decode_step_bytes_total / decode_step_ns_total`, not hardware DRAM counters), matching the Hardware & Memory **Eff. Mem BW** KPI tile (`#dashTBw`).
 - **Live prompt speed**: prefers active session progress (`liveSessionPrefillRate`: `(processed - cache) / time_ms`), falling back to `nextPrefillRun` so chunk-stepped updates never spike on 2 s boundaries or drop to 0 between chunks (`tests/test_webui_admin.cjs`).
 - **Expert streaming** reads `/metrics.json` `expert_stream` ([server-http-apis](server-http-apis.md#expert-stream-counters)): in-memory vs SSD-fetched routed experts, hit share, SSD read rate between polls, wait-time share, and cache bytes.
 

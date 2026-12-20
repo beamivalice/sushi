@@ -3298,3 +3298,56 @@ test "static bill: DSV4.1 RAM checkpoint counts clamp 0 and 16 to 4 across lazy-
     try testing.expectEqual(@as(u64, 0), dsv41_bill.ramCheckpointCount(&config, 2048));
     try testing.expectEqual(@as(u64, 0), dsv41_bill.hotEntryCheckpointsKept(&config, 2048));
 }
+
+test "dsv41 pageGeometryFor declines oversized index summaries" {
+    const c = dsv41_config.Config{
+        .layers = 4,
+        .kv_sources = 0b1111,
+        .index_sources = 0b1111,
+        .head_dim = 512,
+        .index_topk = 64,
+        .index_head_dim = 1 << 31,
+    };
+    try std.testing.expectEqual(@import("../kv_offload/types.zig").PageGeometry{}, dsv41_bill.pageGeometryFor(&c));
+}
+
+test "dsv41 ledgerTerms saturates aggregate and individual window rings" {
+    var cfg = model_mod.ModelConfig{ .model_type = "deepseek_v41" };
+    for ([_]u32{ 1 << 30, std.math.maxInt(u32) }) |dim| {
+        cfg.setOwnConfig(dsv41_config.Config{ .layers = 8, .head_dim = dim, .window = dim });
+        const terms = dsv41_bill.ledgerTerms(&cfg, 16, 4096).?;
+        try std.testing.expectEqual(std.math.maxInt(u64), terms.fixed);
+        try std.testing.expectEqual(std.math.maxInt(u64), terms.points);
+    }
+}
+
+test "dsv41 billing: round compressed rows up once per owner" {
+    const t = std.testing;
+    var c = try dsv41_config.parseText(dsv41_config.release_config);
+    try t.expectEqual(890, c.stateBytesPerToken());
+    for (&c.ratios) |*ratio| {
+        if (ratio.* != 0) ratio.* = 128;
+    }
+    const end = 1_048_576;
+    try t.expect(end * c.stateBytesPerToken() >= c.stateReservedBytes(true, end));
+    try t.expectEqual(4 * 3, c.stateBytesPerToken());
+    try t.expectEqual(4, dsv41_bill.indexBytesPerToken(&c));
+}
+
+test "dsv41 billing: joined Cooler groups cover wide scratch across the verify boundary" {
+    const t = std.testing;
+    const c = try dsv41_config.parseText(dsv41_config.release_config);
+    const seq = 4096;
+    for (1..18) |r| {
+        const wide = if (r > dsv41_config.narrow_rows) dsv41_wide_bytes.bytes(&c, r, seq) + bills_policy.BILL_MARGIN_BYTES else 0;
+        try t.expectEqual(@max(c.forwardCap(r, seq), wide), c.joinedGroupsCap(&.{r}, &.{seq}));
+    }
+    const rows = [_]u64{ 18, 18 };
+    const seqs = [_]u64{ seq, seq };
+    for (1..3) |n| {
+        const wide_cap = dsv41_wide_bytes.bytes(&c, n * 18, seq) + bills_policy.BILL_MARGIN_BYTES;
+        const cap = c.joinedGroupsCap(rows[0..n], seqs[0..n]);
+        try t.expect(cap >= wide_cap);
+        try t.expectEqual(@max(dsv41_config.cap_fixed_bytes, wide_cap), cap);
+    }
+}

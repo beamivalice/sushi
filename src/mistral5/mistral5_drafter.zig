@@ -26,10 +26,8 @@ pub const Hooks = struct {
         return exactVerifyRowsFor(is_pair1, has_g17, max_h) >= 2;
     }
 
-    // FAST6-G1, FAST8 and ragged MXFP4 keep the same per-row dot order through eight rows.
-    // On G17, PAIR1 uses exact FP32 SIMD decode through `decodeTokensG17(max_h)` (16 on Nano
-    // <=4096, 4+ on Flash 7168) and switches to INT8 NAX above that threshold, so adaptive
-    // width-exact verification, `stageBlock`, and copy rounds stay capped at `min(max_verify_rows, limit)`.
+    // Adaptive verification and copy need room for the current token and at least
+    // one draft before PAIR1 or ragged MXFP4 switches to INT8 on G17.
     pub fn widthExact(xfm: *Trunk) bool {
         return exactVerifyRows(xfm) >= 2;
     }

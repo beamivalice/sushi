@@ -188,9 +188,7 @@ pub fn layerTakesOwnInput(m: *const Model, li: usize) bool {
 /// avoiding per-layer `rows.split` + `concat` on target layers.
 fn captureJoinedTargets(sc: *Scope, m: *const Model, ps: []Pass, segs: []const AttnSeg, li: usize, x: A) !void {
     const c = &m.cfg;
-    const ti: usize = for (c.dspark.targets[0..c.dspark.n_targets], 0..) |tl, t| {
-        if (tl == li) break t;
-    } else return;
+    if (!c.isDsparkTarget(li)) return;
     var any = false;
     for (ps) |*p| if (p.st.ds.len > 0) {
         any = true;
@@ -198,24 +196,27 @@ fn captureJoinedTargets(sc: *Scope, m: *const Model, ps: []Pass, segs: []const A
     };
     if (!any) return;
     const mean_all = try sc.astype(try sc.mean(try sc.astype(x, .float32), 1, false), m.act);
-    if (m.activePassFixed()) |pf| if (dim(mean_all, 0) <= JOINED_NARROW_ROWS and pf.targets[ti] != null) {
-        // Free prior per-pass views first so `pf.targets[ti]` keeps refcount 1 during `storeFixed` (including arm1 rollback),
-        // keeping all returned slices external instead of exporting `mean_all` out of `arm0`/`retry_f`.
-        for (ps) |*p| if (p.targets[ti].ctx != null) {
-            _ = mlx.mlx_array_free(p.targets[ti]);
-            p.targets[ti] = none;
+    for (c.dspark.targets[0..c.dspark.n_targets], 0..) |tl, ti| {
+        if (tl != li) continue;
+        if (m.activePassFixed()) |pf| if (dim(mean_all, 0) <= JOINED_NARROW_ROWS and pf.targets[ti] != null) {
+            // Free prior per-pass views first so `pf.targets[ti]` keeps refcount 1 during `storeFixed` (including arm1 rollback),
+            // keeping all returned slices external instead of exporting `mean_all` out of `arm0`/`retry_f`.
+            for (ps) |*p| if (p.targets[ti].ctx != null) {
+                _ = mlx.mlx_array_free(p.targets[ti]);
+                p.targets[ti] = none;
+            };
+            const fixed_all = try store_mod.storeFixed(&pf.targets[ti], mean_all, pf.target_cap, sc.s);
+            defer _ = mlx.mlx_array_free(fixed_all);
+            for (ps, segs) |*p, sg| if (p.st.ds.len > 0) {
+                p.targets[ti] = sc.out(try sc.slice(fixed_all, 0, sg.row, sg.row + sg.rows));
+            };
+            continue;
         };
-        const fixed_all = try store_mod.storeFixed(&pf.targets[ti], mean_all, pf.target_cap, sc.s);
-        defer _ = mlx.mlx_array_free(fixed_all);
         for (ps, segs) |*p, sg| if (p.st.ds.len > 0) {
-            p.targets[ti] = sc.out(try sc.slice(fixed_all, 0, sg.row, sg.row + sg.rows));
+            if (p.targets[ti].ctx != null) _ = mlx.mlx_array_free(p.targets[ti]);
+            p.targets[ti] = sc.out(try sc.slice(mean_all, 0, sg.row, sg.row + sg.rows));
         };
-        return;
-    };
-    for (ps, segs) |*p, sg| if (p.st.ds.len > 0) {
-        if (p.targets[ti].ctx != null) _ = mlx.mlx_array_free(p.targets[ti]);
-        p.targets[ti] = sc.out(try sc.slice(mean_all, 0, sg.row, sg.row + sg.rows));
-    };
+    }
 }
 
 /// Maximum segments eligible for speculative joined routing (`specEligibleRows` disables past `DECODE_ROWS_MAX`
@@ -1458,21 +1459,32 @@ fn draftPass(
     var picks: [cfg_mod.max_block]A = undefined;
     var rows: [cfg_mod.max_block]A = undefined;
     var confs: [cfg_mod.max_block]A = undefined;
-    const neg_inf = if (draft_sample) |dsamp|
-        (if (dsamp.sampling.suppress_mask != null) try sc.f(-std.math.inf(f32)) else none)
-    else
-        none;
+    const gpu_sample = mlx.streamIsGpu(sc.s) and sampler_draw.fits(1, .float32);
     const fixed_blocks: *[2]?A = if (m.bound) |r| &r.logits_fixed else &m.logits_fixed;
     const can_use_fixed = fixed_blocks[0] != null and m.logits_rows > 0 and B <= @as(usize, @intCast(m.logits_rows));
-    const keep_gpu_heads = draft_sample != null and
-        mlx.streamIsGpu(sc.s) and
-        sampler_draw.fits(1, .float32) and
-        (!plan_api.planned() or can_use_fixed);
+    const keep_gpu_heads = draft_sample != null and gpu_sample and (!plan_api.planned() or can_use_fixed);
+    const fused_mask: ?A = if (draft_sample) |dsamp|
+        if (fused and gpu_sample and keep_gpu_heads)
+            if (dsamp.sampling.suppress_mask) |mask|
+                if (mask.ctx != null and mlx.mlx_array_dtype(mask) == .bool_ and mlx.mlx_array_size(mask) == c.vocab) mask else null
+            else
+                null
+        else
+            null
+    else
+        null;
+    const neg_inf = if (draft_sample) |dsamp|
+        (if (dsamp.sampling.suppress_mask != null and fused_mask == null) try sc.f(-std.math.inf(f32)) else none)
+    else
+        none;
     const want_host_heads = (heads_wanted == .full and draft_sample == null) or (draft_sample != null and !keep_gpu_heads);
     for (0..B) |k| {
         if (draft_sample) |dsamp| {
             const row = if (fused) blk: {
-                const step = try kernels.markovRow(&sc, logits, mhead, ds.markov_embed, cur, hout, ds.conf, k);
+                const step = if (fused_mask) |mask|
+                    try kernels.markovRowMasked(&sc, logits, mhead, ds.markov_embed, cur, hout, ds.conf, k, mask)
+                else
+                    try kernels.markovRow(&sc, logits, mhead, ds.markov_embed, cur, hout, ds.conf, k);
                 if (with_conf) confs[k] = step.conf;
                 break :blk step.row;
             } else blk: {
@@ -1481,8 +1493,8 @@ fn draftPass(
                 if (with_conf) confs[k] = try sc.matmul(try sc.concat(&.{ try sc.slice(try sc.astype(hout, .float32), 0, k, k + 1), me }, -1), try sc.t2(ds.conf));
                 break :blk r;
             };
-            if (mlx.streamIsGpu(sc.s) and sampler_draw.fits(1, .float32)) {
-                const row_for_draw = if (dsamp.sampling.suppress_mask) |mask| blk: {
+            if (gpu_sample) {
+                const row_for_draw = if (fused_mask != null) row else if (dsamp.sampling.suppress_mask) |mask| blk: {
                     const row3d = try sc.reshape(row, &.{ 1, 1, ci(c.vocab) });
                     const masked3d = try sc.where(mask, neg_inf, row3d);
                     break :blk try sc.reshape(masked3d, &.{ 1, ci(c.vocab) });
@@ -1545,23 +1557,22 @@ fn draftPass(
     const conf = if (with_conf) try sc.reshape(try sc.concat(confs[0..B], 0), &.{ci(B)}) else all;
     const timed_pick = if (meter) |timing| timing.fence_draft else false;
     if (meter) |timing| if (!timed_pick) timing.mark(.markov);
-    try evalAll(&.{ all, heads, conf });
     var out: Draft = .{ .gpa = gpa, .ids = &.{}, .logits = &.{}, .logits_gpu = none, .conf = &.{} };
     errdefer out.deinit();
-    if (keep_gpu_heads) {
-        if (can_use_fixed) {
-            const turn_ptr: *u1 = if (m.bound) |r| &r.logits_turn else &m.logits_turn;
-            const turn = try store_mod.pickSolePair(fixed_blocks, turn_ptr, sc.s);
-            const out_blk = &fixed_blocks[turn];
-            try store_mod.writeFixed(out_blk, heads, &.{ m.logits_rows, @intCast(c.vocab) }, sc.s);
-            var view = mlx.mlx_array_new();
-            errdefer _ = mlx.mlx_array_free(view);
-            try mlx.check(mlx.mlx_slice(&view, out_blk.*.?, &[_]c_int{ 0, 0 }, 2, &[_]c_int{ ci(B), @intCast(c.vocab) }, 2, &[_]c_int{ 1, 1 }, 2, sc.s));
-            try mlx.check(mlx.mlx_array_eval(view));
-            out.logits_gpu = view;
-        } else {
-            out.logits_gpu = sc.out(heads);
-        }
+    if (keep_gpu_heads and can_use_fixed) {
+        const turn_ptr: *u1 = if (m.bound) |r| &r.logits_turn else &m.logits_turn;
+        const turn = try store_mod.pickSolePair(fixed_blocks, turn_ptr, sc.s);
+        const out_blk = &fixed_blocks[turn];
+        try store_mod.writeFixed(out_blk, heads, &.{ m.logits_rows, @intCast(c.vocab) }, sc.s);
+        var view = mlx.mlx_array_new();
+        errdefer _ = mlx.mlx_array_free(view);
+        try mlx.check(mlx.mlx_slice(&view, out_blk.*.?, &[_]c_int{ 0, 0 }, 2, &[_]c_int{ ci(B), @intCast(c.vocab) }, 2, &[_]c_int{ 1, 1 }, 2, sc.s));
+        // Settle `all`, `view`, and `conf` in one call after queuing `writeFixed` (on Cooler `landed` settles `heads` eagerly).
+        try evalAll(&.{ all, view, conf });
+        out.logits_gpu = view;
+    } else {
+        try evalAll(&.{ all, heads, conf });
+        if (keep_gpu_heads) out.logits_gpu = sc.out(heads);
     }
     if (meter) |timing| if (timed_pick) timing.mark(.markov);
     out.ids = try gpa.alloc(u32, B + 1);
@@ -2234,13 +2245,9 @@ pub fn extendState(m: *Model, ids: []const u32, span: usize, vision: ?VisionRows
     }
 }
 
-/// Exercise the packed split without loading weights. Stop at the first block
-/// so the capture sees the inputs after the per-pass handles have been freed.
-pub fn testPackedInputs(comptime Capture: type, ids1: []const u32, first: usize) !void {
-    const gpa = std.testing.allocator;
-    const ids0 = [_]u32{ 1, 2, 3, 4 };
-    var m: Model = .{
-        .gpa = gpa,
+fn testJoinedModel() Model {
+    return .{
+        .gpa = std.testing.allocator,
         .s = mlx.engine.stream(),
         .cfg = .{ .layers = 2, .dim = 8, .hc_mult = 4, .window = 2 },
         .ced_split = 1,
@@ -2253,6 +2260,35 @@ pub fn testPackedInputs(comptime Capture: type, ids1: []const u32, first: usize)
         .rope_plain = .{ .freqs = none },
         .rope_yarn = .{ .freqs = none },
     };
+}
+
+pub fn testJoinedTargets(targets: []const u32) !void {
+    var m = testJoinedModel();
+    m.cfg.dspark.n_targets = @intCast(targets.len);
+    @memcpy(m.cfg.dspark.targets[0..targets.len], targets);
+    const host = mlx.engine.enter(m.s);
+    defer host.end();
+    var sc = m.scope();
+    defer sc.deinit();
+    var rings: [1]store_mod.Ring = undefined;
+    var st: State = .{ .gpa = m.gpa, .layers = &.{}, .ds = &rings };
+    var p: Pass = .{ .st = &st, .ids = &.{1}, .p0 = 0, .span = SPAN, .rows = &.{}, .x = none, .cpre = none, .sh = try Shared.init(m.gpa, 1) };
+    defer p.deinit(m.gpa);
+    const seg: AttnSeg = .{ .st = &st, .p0 = 0, .sh = &p.sh, .span = SPAN, .row = 0, .rows = 1 };
+    const x = try sc.zeros(&.{ 1, 4, 8 }, .float32);
+    try captureJoinedTargets(&sc, &m, (&p)[0..1], &.{seg}, 1, x);
+    for (p.targets[0..targets.len]) |target| {
+        try std.testing.expect(target.ctx != null);
+        try std.testing.expectEqualSlices(c_int, &.{ 1, 8 }, mlx.getShape(target));
+    }
+}
+
+/// Exercise the packed split without loading weights. Stop at the first block
+/// so the capture sees the inputs after the per-pass handles have been freed.
+pub fn testPackedInputs(comptime Capture: type, ids1: []const u32, first: usize) !void {
+    const gpa = std.testing.allocator;
+    const ids0 = [_]u32{ 1, 2, 3, 4 };
+    var m = testJoinedModel();
     const host = mlx.engine.enter(m.s);
     defer host.end();
     var sc = m.scope();

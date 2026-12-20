@@ -101,7 +101,7 @@ pub fn gdnBlockedEligible(seq_len: c_int, dk: c_int, dv: c_int, num_k_heads: c_i
     if (seq_len < GDN_BLOCKED_MIN_T) return false;
     if (dk != 128) return false;
     if (dv < 32 or @rem(dv, 32) != 0) return false;
-    if (num_k_heads <= 0 or @rem(num_v_heads, num_k_heads) != 0) return false;
+    if (num_k_heads <= 0 or num_v_heads <= 0 or @rem(num_v_heads, num_k_heads) != 0) return false;
     return true;
 }
 
@@ -4993,6 +4993,8 @@ test "gdnBlockedEligible: width floor + exact-128 Dk + Dv/head-group alignment" 
     try testing.expect(!gdnBlockedEligible(2048, 128, 48, 16, 32));
     try testing.expect(!gdnBlockedEligible(2048, 128, 16, 16, 32));
     try testing.expect(!gdnBlockedEligible(2048, 128, 128, 3, 32));
+    try testing.expect(!gdnBlockedEligible(64, 128, 128, 16, 0));
+    try testing.expect(!gdnBlockedEligible(64, 128, 128, 16, -16));
 }
 
 test "gdn packed prework: bit-identical to the composed chain at decode and prefill widths incl. gate/beta + folded layout" {

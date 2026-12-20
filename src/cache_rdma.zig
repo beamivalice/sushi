@@ -364,7 +364,7 @@ pub const Manager = struct {
         o.join();
         if (o.link) |l| {
             o.link = null;
-            if (quarantine or (o.result != null and o.result.? != .ok)) m.close(l);
+            if (quarantine or l.remote == null or (o.result != null and o.result.? != .ok)) m.close(l);
         }
         if (quarantine) return;
         _ = m.offers.swapRemove(std.mem.findScalar(*Offer, m.offers.items, o).?);
@@ -500,7 +500,10 @@ fn handleOffer(m: *Manager, svc: *const Service, io: std.Io, a: Allocator, req: 
     m.mu.lockUncancelable(io);
     defer m.mu.unlock(io);
     if (m.draining != 0) return error.Unavailable;
-    const l = m.linkFor(p.peer_id, p.rdma_dev, .sender) orelse try m.open(svc, io, p.peer_id, p.rdma_dev, .sender);
+    const existing = m.linkFor(p.peer_id, p.rdma_dev, .sender);
+    const opened_new = existing == null;
+    const l = existing orelse try m.open(svc, io, p.peer_id, p.rdma_dev, .sender);
+    errdefer if (opened_new) m.close(l);
     if (m.pinned(l) != null) return error.Busy;
     try m.offers.ensureUnusedCapacity(m.allocator, 1);
     const o = try m.allocator.create(Offer);

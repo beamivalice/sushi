@@ -88,7 +88,8 @@ test "mistral5 Plan prices raw and converted lossless trunks with vision and MTP
         try plan.fill(a, &storage);
         var mapped: usize = 0;
         for (storage.slabs.items) |slab| mapped += slab.region.?.len;
-        try testing.expectEqual(mapped, try plan.residentBytes());
+        const resident = try plan.residentBytes();
+        try testing.expectEqual(mapped, resident);
         var data: std.StringHashMapUnmanaged([]align(4) const u8) = .empty;
         for (plan.outputs.items) |out| {
             try testing.expect(out.size > 0);
@@ -150,7 +151,13 @@ test "mistral5 Plan prices raw and converted lossless trunks with vision and MTP
             if (store.isTrunkExpertKey(out.name)) expert_payload += out.size;
         }
         try testing.expectEqual(expert_payload, ragged_bill.shape.all_bytes);
-        try testing.expectEqual(expert_payload, split_res.trunk - split_str_mtp.trunk);
+        const draft = @import("mistral5_bill.zig").draftTableBytes(&config);
+        try testing.expectEqual(resident + draft, split_res.trunk + split_res.mtp + split_res.vision);
+        var hybrid = mcfg;
+        Config.ofMut(&hybrid).?.pack.?.expert_format = .pair1;
+        Config.ofMut(&hybrid).?.pack.?.hybrid_probe = true;
+        const probe = (try catalogResidentSplit(a, &dest_cat, &hybrid, true, true, true, true)).?;
+        try testing.expectEqualDeep(split_res, probe);
         try testing.expect(split_str_mtp.mtp > 0);
         try testing.expect(split_str_mtp.vision > 0);
         try testing.expectEqual(@as(u64, 0), split_str_nomtp.mtp);
@@ -160,7 +167,7 @@ test "mistral5 Plan prices raw and converted lossless trunks with vision and MTP
         const plan_str = try store.Plan.initWithOptions(&converted, &config, false, true);
         try testing.expectEqual(converted.entries.count(), plan_str.consumed);
         try testing.expect(plan_str.outputs.items.len < plan.outputs.items.len);
-        try testing.expect(try plan_str.residentBytes() <= try plan.residentBytes());
+        try testing.expectEqual(try plan_str.residentBytes() + draft, split_str_mtp.trunk + split_str_mtp.mtp);
         var has_trunk_exp = false;
         var has_mtp_exp = false;
         for (plan_str.outputs.items) |out| {
@@ -273,7 +280,6 @@ test "mistral5 Plan prices raw and converted lossless trunks with vision and MTP
     try testing.expectEqualSlices(u16, &.{ 3, 1, 2, 0 }, uniq[0..un]);
 }
 
-
 test "mistral5 expert_store bills four dead experts in a packed trunk" {
     try checkPackedPayload("F32", .fast6_g1);
 }
@@ -340,4 +346,3 @@ fn checkPackedPayload(scale: []const u8, codec: @import("../bento/arch/mistral5_
 
     try testing.expect(split.trunk >= plan_payload);
 }
-

@@ -14,7 +14,7 @@ Seven architectures are registered in `src/arch/registry.zig` (`guest` = mlx-ser
 | `qwen4` | `qwen4_exp`, `qwen4_moe` | Cooler (`--qwen-mlx-engine` MLX opt-out, 1.x) | MTP | shipped, guest |
 | `dsv41` | `deepseek_v41` | Cooler (`--ds41-mlx-engine` MLX opt-out, 1.x) | DSpark | shipped, guest |
 | `hy4flash` | `hy_v4_flash` | Cooler only | DFly2 | shipped (1.8.0+), guest |
-| `mistral5` | `mistral5`, `mistral_large5` | Cooler only | MTP | shipped (NemoChonk, 1.11.0+) |
+| `mistral5` | `mistral5`, `mistral_large5` | Cooler only | MTP | shipped (NemoChonk, 1.11.0+), guest |
 | `glm5` | `glm5_next` | legacy MLX | DFlash2 | shipped, legacy (cut in 2.0) |
 | `step5` | `step5_vl` | Cooler only | MTP-3 | experimental, no published pack |
 | `mimo2` | `mimo_v2` | legacy MLX | MTP | unsupported from 1.5.1 (packs still load) |
@@ -82,7 +82,7 @@ doc for the area before changing it, and update it in the same landing. A doc ab
 | [docs/source-map.md](docs/source-map.md) | which `src/` file holds what, and the doc for each |
 | [proof/index.md](proof/index.md) | Lean 4 proof index for bug hunters: what is proved, open hazards |
 | [docs/usage.md](docs/usage.md) | install, `sushibar`, `pull`/`list`, per-Mac launches, flags, coding agents |
-| [docs/usage-streaming.md](docs/usage-streaming.md) | pack choice, GPU/user-wire `sysctl` limits, `--memory-budget-gb`, streaming numbers |
+| [docs/usage-streaming.md](docs/usage-streaming.md) | pack choice, GPU/user-wire `sysctl` limits, `--memory-budget-gb` + `--weight-budget-gb`, streaming numbers |
 | [docs/usage-loop.md](docs/usage-loop.md) | looped reasoning (`--loop`, `LoopCD-Hidden`) on DeepSeek-V4.1 and Qwen STQ packs |
 | [docs/usage-stq.md](docs/usage-stq.md) | `bento quant\|dequant\|verify`: codebooks, `pair_major` layout, `--hessians`, flags |
 | [docs/flags.md](docs/flags.md) | launch flags: defaults, audience, 2.0 cuts, owner calls |
@@ -161,9 +161,10 @@ Zig 0.17.1 (`scripts/fetch-zig.sh` → `.zig-toolchain/`), Sushi Cooler (`src/te
 - **ALWAYS `zig build -Doptimize=ReleaseFast`, never bare `zig build`** (Debug is 2–4× slower: fake regressions).
   `-Dstrip` defaults true on ReleaseFast/ReleaseSmall (`-Dstrip=false` for DWARF). `zig build test` does NOT refresh
   `zig-out/bin/sushi`: rebuild before live A/Bs.
-- `zig build` installs `sushi`, `sushibar`, `bento` and `zig-out/lib/sushi.metallib`. Narrower steps: `bento`,
-  `sushi-metallib`, `engine-dylib` (needs `-Denable-mlx=false`), `ubench` (`sushi-ubench`), `arch-slice
-  -Dslice-arch=<arch>`; `-Darchs=<a,b>` builds a subset.
+- `zig build` installs `sushi`, `sushibar`, `bento` (`src/bento/{core,codecs,pipeline,arch,tune}/`, strict 5-layer DAG
+  checked by `scripts/bento_dag.py`, trainer split into `bento_tune.o` via `sushi_bento_tune_run`) and
+  `zig-out/lib/sushi.metallib`. Narrower steps: `bento`, `sushi-metallib`, `engine-dylib` (needs `-Denable-mlx=false`),
+  `ubench` (`sushi-ubench`), `arch-slice -Dslice-arch=<arch>`; `-Darchs=<a,b>` builds a subset.
 - `sushi.metallib` precompiles every Cooler kernel (stock, ops/chains, EXL3/shared/arch); Cooler never compiles Metal
   source at runtime. Dry pipeline discovery (`src/pipeline_manifest.zig`, `src/arch/cooler_pipelines.zig`) loads
   pipelines beside weight I/O and reloads plan envelopes ([engine-own-forward](docs/engine-own-forward.md)).

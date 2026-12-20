@@ -873,8 +873,8 @@ pub const ModelConfig = struct {
     /// everywhere else so no arch's number moves without its bytes moving.
     pub fn layerKvBytes(self: *const ModelConfig, li: u32) u64 {
         if (self.fact("latent_kv")) return if (self.isKvPerTokenLayer(li)) @as(u64, self.mla_kv_lora_rank) * 2 else 0;
-        return @as(u64, self.layerKVHeads(li)) *
-            (@as(u64, self.layerHeadDim(li)) + @as(u64, self.layerVHeadDim(li))) * 2;
+        return @as(u64, self.layerKVHeads(li)) *|
+            (@as(u64, self.layerHeadDim(li)) +| @as(u64, self.layerVHeadDim(li))) *| 2;
     }
 
     /// Rows a ringed sliding layer holds past its window before it compacts.
@@ -950,7 +950,7 @@ pub const ModelConfig = struct {
 
     pub fn kvBytesPerToken(self: *const ModelConfig) u64 {
         if (arch_config.kvBytesPerToken(self)) |bytes| return bytes;
-        if (self.fact("latent_kv")) return @as(u64, self.attnCacheLayerCount()) * self.mla_kv_lora_rank * 2;
+        if (self.fact("latent_kv")) return @as(u64, self.attnCacheLayerCount()) *| self.mla_kv_lora_rank *| 2;
         // A ringed arch pays per token only on its global layers; the sliding
         // half is `swaRingBytes`, a constant. Both halves land in the same
         // commit — billing the ring before the storage rings is an under-bill,
@@ -959,14 +959,14 @@ pub const ModelConfig = struct {
             var total: u64 = 0;
             var li: u32 = 0;
             while (li < self.num_hidden_layers) : (li += 1) {
-                if (self.isGlobalLayer(li)) total += self.layerKvBytes(li);
+                if (self.isGlobalLayer(li)) total +|= self.layerKvBytes(li);
             }
             return total;
         }
         const widths: u64 = if (self.isMla())
-            @as(u64, self.mlaQkHeadDim()) + @as(u64, self.mla_v_head_dim)
+            @as(u64, self.mla_qk_nope_head_dim) +| self.mla_qk_rope_head_dim +| self.mla_v_head_dim
         else
-            2 * @as(u64, self.head_dim);
+            2 *| @as(u64, self.head_dim);
         // MLA decompresses its latent to EVERY attention head before the write
         // (`mlaAttnWith` broadcasts the MQA rope key to `num_attention_heads`
         // and caches `[B, num_attention_heads, S, qk_dim]`), so its cache has
@@ -979,7 +979,7 @@ pub const ModelConfig = struct {
             @as(u64, self.num_attention_heads)
         else
             @as(u64, self.num_key_value_heads);
-        return @as(u64, self.attnCacheLayerCount()) * heads * widths * 2;
+        return @as(u64, self.attnCacheLayerCount()) *| heads *| widths *| 2;
     }
 
     /// Dense bf16 bytes of QSA indexer history ONE token occupies: the pooled
@@ -1016,11 +1016,13 @@ pub const ModelConfig = struct {
     pub fn qsaScoreBankBytesPerToken(self: *const ModelConfig) u64 {
         if (self.fact("latent_kv")) return 0;
         if (self.indexer_budget == 0 or self.indexer_head_dim == 0) return 0;
-        if (@import("arch/config.zig").scoreFusedFor(self, 1, @intCast(self.indexer_n_heads), @intCast(self.indexer_head_dim))) return 0;
-        const n = @as(u64, self.attnCacheLayerCount());
-        const hd = @as(u64, self.indexer_head_dim);
-        const ratio = @max(@as(u64, self.indexer_compress_ratio), 1);
-        return n * hd * 4 / ratio;
+        const heads = std.math.cast(c_int, self.indexer_n_heads);
+        const dim = std.math.cast(c_int, self.indexer_head_dim);
+        if (heads != null and dim != null and arch_config.scoreFusedFor(self, 1, heads.?, dim.?)) return 0;
+        const n = @as(u128, self.attnCacheLayerCount());
+        const hd = @as(u128, self.indexer_head_dim);
+        const ratio = @max(@as(u128, self.indexer_compress_ratio), 1);
+        return @intCast(@min((n * hd * 4) / ratio, std.math.maxInt(u64)));
     }
 
     /// Bytes one SSM checkpoint holds: recurrent state + conv window of every linear layer.
@@ -1029,12 +1031,20 @@ pub const ModelConfig = struct {
         if (self.linear_num_value_heads == 0) return 0;
         const linear_layers: u64 = @as(u64, self.num_hidden_layers) -| self.attnCacheLayerCount();
         if (linear_layers == 0) return 0;
-        const state: u64 = @as(u64, self.linear_num_value_heads) *
-            @as(u64, self.linear_value_head_dim) * @as(u64, self.linear_key_head_dim) * self.recurrentStateBytes();
-        const conv_dim: u64 = 2 * @as(u64, self.linear_num_key_heads) * self.linear_key_head_dim +
-            @as(u64, self.linear_num_value_heads) * self.linear_value_head_dim;
-        const conv: u64 = @as(u64, self.linear_conv_kernel_dim) -| 1;
-        return linear_layers * (state + conv * conv_dim * 2);
+        const state = @as(u64, self.linear_num_value_heads) *|
+            @as(u64, self.linear_value_head_dim) *| @as(u64, self.linear_key_head_dim) *| self.recurrentStateBytes();
+        const conv_dim = (2 *| @as(u64, self.linear_num_key_heads) *| self.linear_key_head_dim) +|
+            (@as(u64, self.linear_num_value_heads) *| self.linear_value_head_dim);
+        const conv = @as(u64, self.linear_conv_kernel_dim) -| 1;
+        return linear_layers *| (state +| (conv *| conv_dim *| 2));
+    }
+
+    /// Bytes of the per-position PLE conv window held in every SSM checkpoint when the model has a
+    /// PLE layer. Kept separate from `ssmCheckpointBytes()` so callers that already account for it
+    /// (e.g. `heldPointBytes`) do not double-count.
+    pub fn pleCheckpointBytes(self: *const ModelConfig) u64 {
+        if (self.ple_layer_idx < 0) return 0;
+        return (@as(u64, self.ple_conv_kernel) -| 1) *| self.ngram_size *| self.hc_count *| self.hidden_size *| 2;
     }
 
     /// The one place that names the GatedDeltaNet state's storage dtype; the recurrence computes in f32 either way.

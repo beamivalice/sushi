@@ -726,32 +726,44 @@ pub fn qsaScorePeakBlocks(n_idx: u64, rows: u64, nb_max: u64, fused: bool, buf: 
 /// Composed: matmul out + relu per head + scores + argpartition temps + selection.
 /// Fused: the [rows,nb] f32 sheet (×4 when the select kernel is off) + selection.
 pub fn qsaPrefillTransientBytes(n_idx: u64, fwd: u64, kv: u64, ratio: u64, idx_hd: u64) u64 {
+    return qsaPrefillTransientBytesFor(n_idx, fwd, kv, ratio, idx_hd, ratio *| 512);
+}
+
+pub fn qsaPrefillTransientBytesFor(n_idx: u64, fwd: u64, kv: u64, ratio: u64, idx_hd: u64, budget: u64) u64 {
     if (ratio == 0) return 0;
     const nb = kv / ratio;
+    const block_topk = if (budget > 0) budget / ratio else 0;
+    const selection = fwd *| @min(nb, block_topk) *| 4;
     const fused = qsaScoreFusedActiveFor(1, @intCast(n_idx), @intCast(idx_hd));
     const cells = qsaBilledSheetCells(n_idx, nb, fwd, fused);
     if (fused) {
         const select_mult: u64 = if (qsaSelectKernelEnabled()) 1 else 4;
-        return cells * 4 * select_mult + fwd * @min(nb, 512) * 4;
+        return cells *| 4 *| select_mult +| selection;
     }
-    return cells * 4 * (n_idx * 2 + 4) + fwd * @min(nb, 512) * 4;
+    return cells *| 4 *| (n_idx *| 2 +| 4) +| selection;
 }
 
 /// The score sheet's cells (rows x blocks) as billed.
 pub fn qsaBilledSheetCells(n_idx: u64, nb: u64, fwd: u64, fused: bool) u64 {
-    const per_cell: u64 = if (fused) 4 else n_idx * 4;
-    if (per_cell == 0 or nb == 0) return fwd * nb;
-    return @max(16 * nb, @min(fwd * nb, qsaScoreSheetBudget() / per_cell));
+    const per_cell: u64 = if (fused) 4 else n_idx *| 4;
+    if (per_cell == 0 or nb == 0) return fwd *| nb;
+    return @max(16 *| nb, @min(fwd *| nb, qsaScoreSheetBudget() / per_cell));
 }
 
 /// The same select on the engine of our own, which chains the head weighting into the score.
 pub fn qsaPrefillTransientBytesEngine(n_idx: u64, fwd: u64, kv: u64, ratio: u64, idx_hd: u64) u64 {
+    return qsaPrefillTransientBytesEngineFor(n_idx, fwd, kv, ratio, idx_hd, ratio *| 512);
+}
+
+pub fn qsaPrefillTransientBytesEngineFor(n_idx: u64, fwd: u64, kv: u64, ratio: u64, idx_hd: u64, budget: u64) u64 {
     if (ratio == 0) return 0;
     const nb = kv / ratio;
+    const block_topk = if (budget > 0) budget / ratio else 0;
+    const selection = fwd *| @min(nb, block_topk) *| 4;
     const fused = qsaScoreFusedActiveFor(1, @intCast(n_idx), @intCast(idx_hd));
     const cells = qsaBilledSheetCells(n_idx, nb, fwd, fused);
-    const sheet: u64 = if (fused) cells * 4 else cells * 4 * (2 * n_idx + 1);
-    return sheet + fwd * @min(nb, 512) * 4;
+    const sheet: u64 = if (fused) cells *| 4 else cells *| 4 *| (2 *| n_idx +| 1);
+    return sheet +| selection;
 }
 
 // ── Pooled-key norm and composed RoPE helpers ──
@@ -3198,10 +3210,14 @@ test "qsa score kernel: fused score sheet is bit-identical to the composed chain
             const q = try attn256RandBf16(rnd, &[_]c_int{ 1, 4, c.rows, 128 }, s);
             defer _ = mlx.mlx_array_free(q);
             const pooled = if (c.nb == big_nb) big_pooled else try attn256RandBf16(rnd, &[_]c_int{ 1, c.nb, 128 }, s);
-            defer if (c.nb != big_nb) { _ = mlx.mlx_array_free(pooled); };
+            defer if (c.nb != big_nb) {
+                _ = mlx.mlx_array_free(pooled);
+            };
             if (c.nb != big_nb) try mlx.check(mlx.mlx_array_eval(pooled));
             const k32t = if (c.nb == big_nb) big_k32t else try qsaScoreK32tFromPooled(s, pooled);
-            defer if (c.nb != big_nb) { _ = mlx.mlx_array_free(k32t); };
+            defer if (c.nb != big_nb) {
+                _ = mlx.mlx_array_free(k32t);
+            };
             const want = try qsaScoreSheetComposed(s, q, k32t);
             defer _ = mlx.mlx_array_free(want);
             for (layouts) |layout| {

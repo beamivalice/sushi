@@ -47,6 +47,7 @@ test "exl3 PAIR1 single-rate and mixed-rate metallib headers keep vector half2 s
         exl3.kernels_source_fused.PAIR_GEMV_PREPARED_SOURCE,
         exl3.kernels_source_fused.DOWN_PREPARED_SOURCE,
         try exl3.kernels_source_fused.pairPreparedGroupedText(2),
+        try exl3.kernels_source_fused.pairPreparedGroupedTextFor(2, true),
         try exl3.kernels_source_fused.downPreparedGroupedText(2),
     }) |source| {
         try t.expect(std.mem.indexOf(u8, source, "const float2 sum = fma(x, w, float2(") != null);

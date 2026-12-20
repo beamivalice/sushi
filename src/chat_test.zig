@@ -1937,81 +1937,81 @@ test "renderChatTemplate: the largest served conversation renders on every serve
         _ = fast_gpa.deinit();
     };
     {
-    const a = fast_gpa.allocator();
-    var arena_state = std.heap.ArenaAllocator.init(a);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    const turns = 4000;
-    var msgs = std.ArrayList(Message).empty;
-    const rep = struct {
-        fn f(al: std.mem.Allocator, unit: []const u8, n: usize) ![]const u8 {
-            const out = try al.alloc(u8, unit.len * n);
-            for (0..n) |k| @memcpy(out[k * unit.len ..][0..unit.len], unit);
-            return out;
+        const a = fast_gpa.allocator();
+        var arena_state = std.heap.ArenaAllocator.init(a);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        const turns = 4000;
+        var msgs = std.ArrayList(Message).empty;
+        const rep = struct {
+            fn f(al: std.mem.Allocator, unit: []const u8, n: usize) ![]const u8 {
+                const out = try al.alloc(u8, unit.len * n);
+                for (0..n) |k| @memcpy(out[k * unit.len ..][0..unit.len], unit);
+                return out;
+            }
+        }.f;
+        const ask = try rep(arena, "The numbers moved again, and I want the reason. ", 15);
+        const plan = try rep(arena, "I should read the file first, then compare. ", 12);
+        const says = try rep(arena, "The figures differ in the second table. ", 8);
+        const rows = try rep(arena, "| a | b | c |\n", 6);
+        try msgs.append(arena, .{ .role = "system", .content = try rep(arena, "You are a careful assistant. ", 40) });
+        var text_bytes: usize = 0;
+        for (0..turns) |i| {
+            const user = try std.fmt.allocPrint(arena, "Turn {d}: please look at the report and tell me what changed. {s}", .{ i, ask });
+            const thought = try std.fmt.allocPrint(arena, "Turn {d}: the user wants the change explained. {s}", .{ i, plan });
+            const answer = try std.fmt.allocPrint(arena, "Reading the report for turn {d}. {s}", .{ i, says });
+            const call_id = try std.fmt.allocPrint(arena, "call_{d}", .{i});
+            const calls = try arena.alloc(ToolCall, 1);
+            calls[0] = .{ .id = call_id, .name = "read_file", .arguments = try std.fmt.allocPrint(arena, "{{\"path\": \"reports/turn_{d}.md\", \"range\": {{\"start\": {d}, \"end\": {d}}}, \"follow\": [\"tables\", \"notes\"]}}", .{ i, i, i + 40 }) };
+            const result = try std.fmt.allocPrint(arena, "reports/turn_{d}.md: {s}", .{ i, rows });
+            try msgs.append(arena, .{ .role = "user", .content = user });
+            try msgs.append(arena, .{ .role = "assistant", .content = answer, .reasoning_content = thought, .tool_calls = calls });
+            try msgs.append(arena, .{ .role = "tool", .content = result, .tool_call_id = call_id });
+            text_bytes += user.len + thought.len + answer.len + calls[0].arguments.len + result.len;
         }
-    }.f;
-    const ask = try rep(arena, "The numbers moved again, and I want the reason. ", 15);
-    const plan = try rep(arena, "I should read the file first, then compare. ", 12);
-    const says = try rep(arena, "The figures differ in the second table. ", 8);
-    const rows = try rep(arena, "| a | b | c |\n", 6);
-    try msgs.append(arena, .{ .role = "system", .content = try rep(arena, "You are a careful assistant. ", 40) });
-    var text_bytes: usize = 0;
-    for (0..turns) |i| {
-        const user = try std.fmt.allocPrint(arena, "Turn {d}: please look at the report and tell me what changed. {s}", .{ i, ask });
-        const thought = try std.fmt.allocPrint(arena, "Turn {d}: the user wants the change explained. {s}", .{ i, plan });
-        const answer = try std.fmt.allocPrint(arena, "Reading the report for turn {d}. {s}", .{ i, says });
-        const call_id = try std.fmt.allocPrint(arena, "call_{d}", .{i});
-        const calls = try arena.alloc(ToolCall, 1);
-        calls[0] = .{ .id = call_id, .name = "read_file", .arguments = try std.fmt.allocPrint(arena, "{{\"path\": \"reports/turn_{d}.md\", \"range\": {{\"start\": {d}, \"end\": {d}}}, \"follow\": [\"tables\", \"notes\"]}}", .{ i, i, i + 40 }) };
-        const result = try std.fmt.allocPrint(arena, "reports/turn_{d}.md: {s}", .{ i, rows });
-        try msgs.append(arena, .{ .role = "user", .content = user });
-        try msgs.append(arena, .{ .role = "assistant", .content = answer, .reasoning_content = thought, .tool_calls = calls });
-        try msgs.append(arena, .{ .role = "tool", .content = result, .tool_call_id = call_id });
-        text_bytes += user.len + thought.len + answer.len + calls[0].arguments.len + result.len;
-    }
-    try testing.expect(text_bytes > 7_000_000);
-    const tools =
-        \\[{"type": "function", "function": {"name": "read_file", "description": "Read a file of the workspace.",
-        \\  "parameters": {"type": "object", "properties": {"path": {"type": "string"}, "range": {"type": "object",
-        \\  "properties": {"start": {"type": "integer"}, "end": {"type": "integer"}}}, "follow": {"type": "array",
-        \\  "items": {"type": "string", "enum": ["tables", "notes", "links"]}}}, "required": ["path"]}}},
-        \\ {"type": "function", "function": {"name": "search", "description": "Search the workspace.",
-        \\  "parameters": {"type": "object", "properties": {"query": {"type": "string"}}, "required": ["query"]}}}]
-    ;
-    const Seen = struct {
-        worst: template_engine.Usage = .{},
-        calls: usize = 0,
-        failed: usize = 0,
-        fn see(ctx: *anyopaque, call: EngineCall) void {
-            const self: *@This() = @ptrCast(@alignCast(ctx));
-            self.calls += 1;
-            if (call.rendered == null) self.failed += 1;
-            self.worst.steps = @max(self.worst.steps, call.usage.steps);
-            self.worst.memory = @max(self.worst.memory, call.usage.memory);
-            self.worst.largest_string = @max(self.worst.largest_string, call.usage.largest_string);
+        try testing.expect(text_bytes > 7_000_000);
+        const tools =
+            \\[{"type": "function", "function": {"name": "read_file", "description": "Read a file of the workspace.",
+            \\  "parameters": {"type": "object", "properties": {"path": {"type": "string"}, "range": {"type": "object",
+            \\  "properties": {"start": {"type": "integer"}, "end": {"type": "integer"}}}, "follow": {"type": "array",
+            \\  "items": {"type": "string", "enum": ["tables", "notes", "links"]}}}, "required": ["path"]}}},
+            \\ {"type": "function", "function": {"name": "search", "description": "Search the workspace.",
+            \\  "parameters": {"type": "object", "properties": {"query": {"type": "string"}}, "required": ["query"]}}}]
+        ;
+        const Seen = struct {
+            worst: template_engine.Usage = .{},
+            calls: usize = 0,
+            failed: usize = 0,
+            fn see(ctx: *anyopaque, call: EngineCall) void {
+                const self: *@This() = @ptrCast(@alignCast(ctx));
+                self.calls += 1;
+                if (call.rendered == null) self.failed += 1;
+                self.worst.steps = @max(self.worst.steps, call.usage.steps);
+                self.worst.memory = @max(self.worst.memory, call.usage.memory);
+                self.worst.largest_string = @max(self.worst.largest_string, call.usage.largest_string);
+            }
+        };
+        const qwen = @embedFile("fixtures/qwen38_flash_next_chat_template.jinja");
+        // The late-system form exists while the Qwen arch is built.
+        const qwen_late = if (arch_fx.qwen_model_type) |m| try arch_chat.lateSystemTemplate(m, a, qwen) else null;
+        defer if (qwen_late) |t| a.free(t);
+        const templates = [_]?[]const u8{ qwen, qwen_late, @embedFile("fixtures/glm53_chat_template.jinja"), @embedFile("fixtures/dsv41_chat_template.jinja"), @embedFile("fixtures/mimo_v26_chat_template.jinja") };
+        const limits = template_engine.Limits{};
+        for (templates) |maybe| {
+            const tpl = maybe orelse continue;
+            var seen = Seen{};
+            chat.engine_spy = .{ .ctx = &seen, .see = Seen.see };
+            defer chat.engine_spy = null;
+            var config = ChatConfig{ .chat_template = tpl, .bos_token = null, .eos_token = "<|im_end|>", .add_bos_token = false, .allocator = a };
+            const out = try renderChatTemplate(a, msgs.items, &config, tools, null, true, null, false);
+            defer a.free(out);
+            try testing.expect(out.len > text_bytes / 2);
+            try testing.expect(seen.calls > 0);
+            try testing.expectEqual(@as(usize, 0), seen.failed);
+            try testing.expect(seen.worst.steps < limits.max_steps / 4);
+            try testing.expect(seen.worst.memory < limits.max_memory / 4);
+            try testing.expect(seen.worst.largest_string < limits.max_string / 4);
         }
-    };
-    const qwen = @embedFile("fixtures/qwen38_flash_next_chat_template.jinja");
-    // The late-system form exists while the Qwen arch is built.
-    const qwen_late = if (arch_fx.qwen_model_type) |m| try arch_chat.lateSystemTemplate(m, a, qwen) else null;
-    defer if (qwen_late) |t| a.free(t);
-    const templates = [_]?[]const u8{ qwen, qwen_late, @embedFile("fixtures/glm53_chat_template.jinja"), @embedFile("fixtures/dsv41_chat_template.jinja"), @embedFile("fixtures/mimo_v26_chat_template.jinja") };
-    const limits = template_engine.Limits{};
-    for (templates) |maybe| {
-        const tpl = maybe orelse continue;
-        var seen = Seen{};
-        chat.engine_spy = .{ .ctx = &seen, .see = Seen.see };
-        defer chat.engine_spy = null;
-        var config = ChatConfig{ .chat_template = tpl, .bos_token = null, .eos_token = "<|im_end|>", .add_bos_token = false, .allocator = a };
-        const out = try renderChatTemplate(a, msgs.items, &config, tools, null, true, null, false);
-        defer a.free(out);
-        try testing.expect(out.len > text_bytes / 2);
-        try testing.expect(seen.calls > 0);
-        try testing.expectEqual(@as(usize, 0), seen.failed);
-        try testing.expect(seen.worst.steps < limits.max_steps / 4);
-        try testing.expect(seen.worst.memory < limits.max_memory / 4);
-        try testing.expect(seen.worst.largest_string < limits.max_string / 4);
-    }
     }
     deinited = true;
     if (fast_gpa.deinit() != .ok) return error.MemoryLeakDetected;
@@ -4211,4 +4211,103 @@ test "C12 parity: Compiled TemplateProfile matches asks.* across dialects, empty
             }
         }
     }
+}
+
+const responses = @import("responses.zig");
+
+test "responses: readInputParts frees decoded image pixels and media parts on every OOM point" {
+    const ImageProbe = struct {
+        fn decode(a: std.mem.Allocator, images: *std.ArrayList(ImageData), _: []const u8, _: chat.VisionPreproc) ?[]const u8 {
+            images.ensureUnusedCapacity(a, 1) catch return "oom";
+            const pixels = a.alloc(u8, 4) catch return "oom";
+            images.appendAssumeCapacity(.{ .pixels = pixels, .width = 1, .height = 1 });
+            return null;
+        }
+
+        fn run(a: std.mem.Allocator, input: std.json.Value) !void {
+            var pi = try responses.parseInput(a, input, null, null, decode, .{});
+            defer pi.deinit();
+            if (pi.media_fault != null) return error.OutOfMemory;
+            const msg = pi.messages.items[0];
+            try testing.expectEqual(2, msg.images.?.len);
+            try testing.expectEqual(2, msg.media_parts.?.len);
+        }
+    };
+    const parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator,
+        \\[{"role":"user","content":[
+        \\  {"type":"input_image","image_url":"a"},{"type":"input_text","text":"one"},
+        \\  {"type":"input_image","image_url":"b"},{"type":"input_text","text":"two"}
+        \\]}]
+    , .{});
+    defer parsed.deinit();
+    try testing.checkAllAllocationFailures(testing.allocator, ImageProbe.run, .{parsed.value});
+}
+
+test "responses: MAX_INPUT_ITEMS cap is enforced regardless of item order after compaction" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const limit = responses.MAX_INPUT_ITEMS;
+    const msgs = try a.alloc(Message, limit);
+    defer a.free(msgs);
+    @memset(msgs, .{ .role = "user", .content = "x" });
+    for ([_]usize{ limit - 1, limit }) |count| {
+        const blob = try responses.encodeCompactionBlob(a, msgs[0..count]);
+        defer a.free(blob);
+        const json = try std.fmt.allocPrint(a,
+            \\[{{"type":"compaction","encrypted_content":"{s}"}},{{"type":"message","role":"user","content":"y"}}]
+        , .{blob});
+        defer a.free(json);
+        const parsed = try std.json.parseFromSlice(std.json.Value, a, json, .{});
+        defer parsed.deinit();
+        const input = parsed.value;
+        if (count < limit) {
+            var pi = try responses.parseInput(a, input, null, null, null, .{});
+            defer pi.deinit();
+            try testing.expectEqual(limit, pi.messages.items.len);
+            var with_history = try responses.parseInput(a, input, "instructions", msgs[0..1], null, .{});
+            defer with_history.deinit();
+            try testing.expectEqual(limit + 2, with_history.messages.items.len);
+        } else {
+            try expectError(error.TooManyInputItems, responses.parseInput(a, input, null, null, null, .{}));
+            std.mem.reverse(std.json.Value, input.array.items);
+            try expectError(error.TooManyInputItems, responses.parseInput(a, input, null, null, null, .{}));
+        }
+    }
+}
+
+test "responses: consecutive function calls count separately after compaction" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const msgs = try a.alloc(Message, responses.MAX_INPUT_ITEMS - 1);
+    @memset(msgs, .{ .role = "user", .content = "x" });
+    const blob = try responses.encodeCompactionBlob(a, msgs);
+    const json = try std.fmt.allocPrint(a,
+        \\[{{"type":"compaction","encrypted_content":"{s}"}},
+        \\ {{"type":"function_call","call_id":"a","name":"lookup","arguments":"{{}}"}},
+        \\ {{"type":"function_call","call_id":"b","name":"lookup","arguments":"{{}}"}}]
+    , .{blob});
+    const parsed = try std.json.parseFromSlice(std.json.Value, a, json, .{});
+    defer parsed.deinit();
+    try expectError(error.TooManyInputItems, responses.parseInput(a, parsed.value, null, null, null, .{}));
+}
+
+test "responses: instructions and previous messages leave the full input limit available" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const item = try std.json.parseFromSlice(std.json.Value, a,
+        \\{"role":"user","content":"x"}
+    , .{});
+    defer item.deinit();
+    var input = std.json.Array.init(a);
+    defer input.deinit();
+    try input.appendNTimes(item.value, responses.MAX_INPUT_ITEMS);
+    const prev = [_]Message{.{ .role = "user", .content = "previous" }};
+    var pi = try responses.parseInput(a, .{ .array = input }, "instructions", &prev, null, .{});
+    defer pi.deinit();
+    try testing.expectEqual(responses.MAX_INPUT_ITEMS + 2, pi.messages.items.len);
+    try testing.expectEqualStrings("instructions", pi.messages.items[0].content);
+    try testing.expectEqualStrings("previous", pi.messages.items[1].content);
 }

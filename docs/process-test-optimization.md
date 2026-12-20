@@ -4,7 +4,7 @@ Architecture, profiling snapshot, and pre-PR checklist for keeping Sushi's build
 
 ## Historical M5 Ultra Snapshot (`2026-12-03`, commit `99af57e93`)
 
-Dated baseline on a quiet **Apple M5 Ultra (256 GB)** at commit `99af57e93` (`73` run steps at that commit; current `zig-out/test-plan.json` has `86` run steps), `ReleaseFast -Dfixture-cut=true`, `taskpolicy -a`, `0B/0B` stdout/stderr:
+Dated baseline on a quiet **Apple M5 Ultra (256 GB)** at commit `99af57e93` (`73` run steps at that commit; current `zig-out/test-plan.json` has `87` run steps), `ReleaseFast -Dfixture-cut=true`, `taskpolicy -a`, `0B/0B` stdout/stderr:
 
 | Run | Profile | Compile state | Wall time | Result |
 |---|---|---|---:|---|
@@ -20,7 +20,7 @@ Representative top poles in that snapshot (wall times include slot-pool wait; `M
 
 ### 1. Test Profiles (`-Dtest-profile`) & Resource-Lane `flock` Throttle
 
-Unbounded parallel Metal tests thrash `MTLCompilerService` (PSO specialization) and GPU queues before host RAM hits `--maxrss`. `build/test_plan.zig` (wired by `build.zig`) classifies all **86** run steps in `test-plan.json` (plus the two `test-host`-only steps `test-host-encoder` and `test-exl3-policy-host`) into three lanes and passes limits on argv to `scripts/test_runner.zig`:
+Unbounded parallel Metal tests thrash `MTLCompilerService` (PSO specialization) and GPU queues before host RAM hits `--maxrss`. `build/test_plan.zig` (wired by `build.zig`) classifies all **87** run steps in `test-plan.json` (plus the two `test-host`-only steps `test-host-encoder` and `test-exl3-policy-host`) into three lanes and passes limits on argv to `scripts/test_runner.zig`:
 
 - **`.cpu`** — pure host/UI steps (`test-host-*`, `test-exl3-policy-host`, `test-sushibar`): unthrottled, zero Metal locks.
 - **`.gpu`** — steady GPU compute domains (`qwen`, `deepseek`, `glm`, `mimo`, `hy4`, `step5`, `mistral5`, `generate`, `load`, `server`, `prefix-cache`, `encoder`, `exl3-trunk`, `cooler-prefill-bill`, `test-kv-offload-gpu`): acquire one GPU slot.
@@ -52,7 +52,9 @@ Zig's build runner shuffles direct step dependencies and drains `memory_blocked_
 
 - **ReleaseFast DWARF stripping (`-Dstrip`):** Defaults to `true` on `ReleaseFast`/`ReleaseSmall` and `false` on `Debug`/`ReleaseSafe` across Zig and translated-C modules, keeping frame-pointer stack traces intact (`allow_stack_tracing = true`). Pass `-Dstrip=false` for DWARF symbols.
 - **Auto-scoped arch test domains:** All 7 arch-owned domains (`deepseek`, `qwen`, `hy4`, `step5`, `glm`, `mimo`, `mistral5`) set `.scoped_arch` in `build/test_plan.zig` and compile only their own architecture when `-Darchs` is unset.
-- **Parallel MLX-free `test-host`:** Splits host tests across 3 `host_buckets` (`test-host-text`, `test-host-bills`, `test-host-core`) plus `test-host-device`, `test-host-webp`, `test-host-encoder`, and `test-exl3-policy-host`, all selectable via `-Dtest-step=test-host`.
+- **Parallel MLX-free `test-host`:** Splits host tests across 3 `host_buckets` (`test-host-text`, `test-host-bills`, `test-host-core`) plus `test-host-device`, `test-host-webp`, `test-host-mxfp8` (`src/bento/codecs/mxfp8.zig`), `test-host-encoder`, and `test-exl3-policy-host`, all selectable via `-Dtest-step=test-host`.
+- **Parallel `bento_tune.o` & acyclic `src/bento/` DAG:** `src/bento/tune/*.zig` compiles into standalone `bento_tune.o` (`src/bento/tune_unit.zig`, 1-fn C-ABI seam `sushi_bento_tune_run`) in parallel with `bento` and `sushi`; `scripts/bento_dag.py --bento-dag` enforces the 5-layer DAG (68 files, 0 cycles, 0 upward/cross-arch edges).
+- **Wave-1 metallib scheduling & Debug `webui-gen`:** `build/metallib.zig` defers the 17 short stock `.metal` compiles (`16` `sushi_units` + `fence.metal`) behind `gen_run` so they do not flood Wave 1 and starve heavy `.o`/executable compiles (`sushi`, `bento`, `bento_tune`); `build/webui_gen.zig` compiles the `webui-gen` host tool in `Debug` instead of `ReleaseFast`.
 - **Manifest-driven configure & shared cache:** Unfiltered configures read only `src/tests*.zig` and `src/<arch>/arch_tests.zig` without scraping implementation files (`build/test_plan.zig`); `build/deps_check.zig` checks `SDKROOT` before falling back to `xcrun`; worktrees share pure-Zig artifacts via `--cache-dir <dir>/zig-cache` (with sibling `<dir>/lib/mlx` symlink).
 - **Shared C/ObjC shim libs & single `ibv_shim` `translate-c`:** `build.zig` compiles shared `.pic` static C/ObjC shim archives once and reuses one `ibv_shim` `translate-c` module across targets.
 - **Payload-discarding `test_expect.expectError`:** Replaces raw `std.testing.expectError` (whose `{any}` formatter bloats `ReleaseFast` compile RSS) with `src/test_expect.zig`, enforced by the `testing-expect-error` lint rule.
@@ -70,6 +72,7 @@ Zig's build runner shuffles direct step dependencies and drains `memory_blocked_
 - **Parallel PSO specialization:** Specialize independent Metal pipelines concurrently before dispatching instead of compiling serially in a loop.
 - **Fixture & warm sharing:** Reuse process-local held loads (`heldLoad` in `cooler_held_*_test.zig`), `ManifestCache` (keeping only `"served warm"` markers across repeated fault sweeps), or `loadLight`/`openLight` when testing load/bill/refusal paths rather than served decode.
 - **Step splits:** Split heavy binaries on `SUSHI_TEST_SELECT` boundaries (e.g. `test-exl3-experts-{groups,groups-rows,kernels,kernels-nax}`, `test-deepseek-{generate,generate-kld,core,core-model,stream}`, `test-qwen-{shared,core,qsa}`, `test-glm-{capture,attn,core}`, `test-hy4-{stq,plan,request,core}`, `test-kernels-{stock,nax,core,affine-f16,affine-bf16,route}`) while preserving umbrella `-Dtest-step=` aliases and `test-count-guard`.
+- **Bench gating & hot-loop hygiene:** Gate print-only microbenchmark tests behind explicit opt-in envs (`SUSHI_RUN_TUNE_BENCH=1` in `src/bento/tune/tune_{m5_nax,nax,ops}.zig` keeps the >438 s `tune_m5_nax` bench out of `test-encoder`, cutting `test-encoder` from 59.1 s to 27.9 s), hoist reusable buffers out of test loops (`tokenizer_test.zig`), cache immutable machine limits (`wired_limit_bytes_cached` in `src/billing/machine.zig`), and use exact fast host helpers (e.g. deterministic 64-bit Miller-Rabin in `src/engram.zig`) while keeping every dispatch boundary, dtype, sub-tile residue, page seal, tolerance, and `0B/0B` quiet output intact.
 
 ---
 

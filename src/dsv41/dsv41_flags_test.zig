@@ -101,3 +101,29 @@ test "dsv41 flags: loop flags are accepted on deepseek_v41, invalid combinations
         try std.testing.expect(std.mem.indexOf(u8, why, other) != null);
     }
 }
+
+test "dsv41 probeLoop skips out-of-range cores and unrepresentable extra layers" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realPathFileAlloc(io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(dir);
+    try tmp.dir.writeFile(io, .{ .sub_path = "loop.json", .data =
+        \\{"format":"sushi-dsv41-loop-v1","core":[0,2147483648],"passes":3,"lora_round":"trainer","lora_scale":1,
+        \\"entry_sha256":"0000000000000000000000000000000000000000000000000000000000000000",
+        \\"adapters":{},"entry_rank":4,"hidden":8,"hc_mult":4}
+    });
+    const mt = try @import("dsv41_loop.zig").readMetaFromDir(std.testing.allocator, io, dir);
+    try std.testing.expectEqual(1 << 31, mt.core_end);
+    var cfg = model.ModelConfig{ .model_type = "deepseek_v41" };
+    cfg.setOwnConfig(@import("dsv41_config.zig").Config{ .layers = 40 });
+    cfg.loop.spec = .{ .enabled = true, .dir = dir, .depth = 2 };
+    const probeLoop = @import("dsv41_flags.zig").probeLoop;
+    probeLoop(io, &cfg, dir, true);
+    try std.testing.expect(!cfg.loop.planned_active);
+    cfg.clearOwnConfig();
+    cfg.num_hidden_layers = 0;
+    cfg.loop.spec.depth = 3;
+    probeLoop(io, &cfg, dir, true);
+    try std.testing.expect(!cfg.loop.planned_active);
+}

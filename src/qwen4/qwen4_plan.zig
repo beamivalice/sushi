@@ -2906,6 +2906,9 @@ pub const EnvelopeKeyInput = struct {
     image_token_id: u32 = 0,
     streaming: cooler_pipelines.EnvelopeStreaming = .{},
     kv_offload: cooler_pipelines.EnvelopeKvOffload = .{},
+    kv_offload_lookahead_k: u8 = 0,
+    kv_offload_lookahead_rows: u8 = 0,
+    kv_offload_mtp_offloaded: bool = false,
     stream_f32: bool = false,
     decode_async_ladder: u32 = 0,
     qsa_gather_flags: u8 = 0,
@@ -2980,8 +2983,10 @@ pub fn envelopeKeyForOffload(
     offload: cooler_pipelines.EnvelopeKvOffload,
 ) [32]u8 {
     const cfg = &xfm.config;
-    const has_mtp = qwen4_state.ofConst(xfm).mtp != null;
-    const loop_active = if (qwen4_state.ofConst(xfm).loop) |lp| lp.isActive() else false;
+    const qs = qwen4_state.ofConst(xfm);
+    const has_mtp = qs.mtp != null;
+    const runtime = if (offload.enabled) qs.kv_offload else null;
+    const loop_active = if (qs.loop) |lp| lp.isActive() else false;
     const final_span: usize = @max(
         @as(usize, prefill_plan.final_span_rows),
         @as(usize, @import("../sampler_draw.zig").max_rows) * 2 + 1,
@@ -3038,8 +3043,11 @@ pub fn envelopeKeyForOffload(
         .image_token_id = cfg.image_token_id,
         .streaming = cooler_pipelines.EnvelopeStreaming.fromEngine(cfg.expert_streaming, xfm.expert_stream),
         .kv_offload = offload,
-        .stream_f32 = qwen4_state.ofConst(xfm).stream_f32 or trunk_mod.diagEnvOn("QWEN4_STREAM_F32"),
-        .decode_async_ladder = qwen4_state.ofConst(xfm).decode_async_ladder,
+        .kv_offload_lookahead_k = if (runtime) |rt| rt.lookahead_k else 0,
+        .kv_offload_lookahead_rows = if (runtime) |rt| rt.lookahead_rows else 0,
+        .kv_offload_mtp_offloaded = if (runtime) |rt| rt.mtp_layer_ord != null else false,
+        .stream_f32 = qs.stream_f32 or trunk_mod.diagEnvOn("QWEN4_STREAM_F32"),
+        .decode_async_ladder = qs.decode_async_ladder,
         .qsa_gather_flags = @as(u8, @intFromBool(@import("qwen4_qsa_attn.zig").qsaBatchedGatherOn(1))) |
             (@as(u8, @intFromBool(@import("qwen4_qsa_attn.zig").qsaBatchedGatherOn(2))) << 1),
         .qsa_nax_enabled = qwen4_qsa_gather.qsaNaxEnabled(),
@@ -4141,4 +4149,36 @@ test "1165 qwen4 plan: regionAt covers sushi_qsa_score_simd and NAX sawtooth pea
             try t.expectEqual(ref0, core.pool_refusals);
         }
     }
+}
+
+test "qwen4 plan: envelopeKeyForOffload tracks lookahead and MTP only with offload enabled" {
+    const key = struct {
+        fn get(xfm: *const Trunk, offload: cooler_pipelines.EnvelopeKvOffload) [32]u8 {
+            const mk: manifest.Key = .{ .scope = @splat('q'), .build = @splat('4') };
+            return envelopeKeyForOffload(mk, xfm, 4096, .engine_default, 1, null, 0, false, offload);
+        }
+    }.get;
+    var rt: @import("qwen4_offload.zig").Runtime = undefined;
+    var xfm: Trunk = undefined;
+    xfm.config = .{};
+    xfm.arch_state = .{ .qwen4 = .{ .kv_offload = &rt } };
+    xfm.moe_layers = null;
+    xfm.expert_stream = null;
+    const on = cooler_pipelines.EnvelopeKvOffload.on(4096, 1, 32);
+    rt.lookahead_k = 0;
+    rt.lookahead_rows = 1;
+    rt.mtp_layer_ord = null;
+    const off = key(&xfm, .off);
+    const base = key(&xfm, on);
+    rt.lookahead_k = 1;
+    const lookahead = key(&xfm, on);
+    try std.testing.expect(!std.mem.eql(u8, &base, &lookahead));
+    try std.testing.expectEqual(off, key(&xfm, .off));
+    rt.lookahead_rows = 4;
+    const wide = key(&xfm, on);
+    try std.testing.expect(!std.mem.eql(u8, &lookahead, &wide));
+    try std.testing.expectEqual(off, key(&xfm, .off));
+    rt.mtp_layer_ord = 12;
+    try std.testing.expect(!std.mem.eql(u8, &wide, &key(&xfm, on)));
+    try std.testing.expectEqual(off, key(&xfm, .off));
 }

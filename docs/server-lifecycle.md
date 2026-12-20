@@ -50,7 +50,7 @@ A `--model` boot (`server.serve`) opens its listener before weight loading finis
   | `dsv41` | `deepseek_v41` | 3 | `true` | Sushi Cooler (MLX opt-out in 1.x) |
   | `hy4flash` | `hy_v4_flash` | 4 | `true` | Sushi Cooler |
   | `step5` | `step5_vl` | 5 | `false` | Sushi Cooler |
-  | `mistral5` | `mistral5`, `mistral_large5` | 6 | `false` | Sushi Cooler |
+  | `mistral5` | `mistral5`, `mistral_large5` | 6 | `true` | Sushi Cooler |
 
 - **Single weight loader & revision check**: `model.loadWeightsForConfig` first verifies `pack_revision` across all shards (including MTP) before loading (`PackRevisionMixed` → 503), then dispatches one loader decision (streaming index > MiMo source trunk > vision > plain). Missing tensors return `error.MissingWeight` → named 503; load errors cross from the inference thread by static `@errorName` (`LoadAttempt.Outcome`).
 - **Discovery & `FolderId` (`src/model_discovery.zig`, `src/folder_identity.zig`)**: supports flat folders, two-level `org/name`, and opt-in read-only Hugging Face Hub cache (`models--<org>--<repo>/snapshots/<rev>`, enabled via `--hf-cache` or `server.hf_cache: true`). Repeatable `--model-dir` merges first-wins. `FolderId` compares filesystem identity (handling trailing slashes, symlinks, and APFS case; lint `folder-bytes-compare`). Discovery skips dot-folders and sub-folders named `tiny-models` or `test-fixtures` below a root (unless named directly as a root).

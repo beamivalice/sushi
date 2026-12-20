@@ -991,6 +991,15 @@ test "parseToolCallsAs marks non-served fallback families as inferred" {
         .{ .dialect = .arg_key, .text = arg_key_call, .inferred = false },
         .{ .dialect = .function_tag, .text = hermes_call, .inferred = false },
         .{ .dialect = .function_tag, .text = bare_fn_call, .inferred = false },
+        .{ .dialect = .function_tag, .text = "<tool_call>{\"name\":\"phantom\",\"arguments\":{}}</tool_call>", .inferred = false },
+        .{ .dialect = .function_tag, .text = "<tool_calls>{\"name\":\"phantom\",\"arguments\":{}}</tool_calls>", .inferred = false },
+        .{ .dialect = .function_tag, .text = "<tool>{\"name\":\"phantom\",\"arguments\":{}}</tool>", .inferred = true },
+        .{ .dialect = .function_tag, .text = "<tool_request>{\"name\":\"phantom\",\"arguments\":{}}</tool_request>", .inferred = true },
+        .{ .dialect = .function_tag, .text = "<tool_requests><function=phantom></function></tool_requests>", .inferred = true },
+        .{ .dialect = .function_tag, .text = "<tool name=\"phantom\">{}", .inferred = true },
+        .{ .dialect = .function_tag, .text = "<tool name=\"phantom\" arguments='{}'/>", .inferred = true },
+        .{ .dialect = .function_tag, .text = "<tool_phantom><x>1</x></tool_phantom>", .inferred = true },
+        .{ .dialect = .function_tag, .text = "<tool_call><tool_name>phantom</tool_name><x>1</x></tool_call>", .inferred = true },
         // Non-served fallback families are marked inferred so schema filtering blocks undeclared prose matches.
         .{ .dialect = .function_tag, .text = dsml_call, .inferred = true },
         .{ .dialect = .function_tag, .text = arg_key_call, .inferred = true },
@@ -1469,6 +1478,45 @@ test "parseToolCalls arg_key: mangled name-close + key-close still recovers name
     const parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, calls[0].arguments, .{});
     defer parsed.deinit();
     try testing.expectEqualStrings("ls -la", parsed.value.object.get("command").?.string);
+}
+
+test "parseToolCalls: bare JSON call carrying Hermes <function=><parameter=> example is not hijacked" {
+    const example = "<function=lookup><parameter=q>abc</parameter></function>";
+    const call = "{\"name\":\"write\",\"arguments\":{\"content\":\"" ++ example ++ "\"}}";
+    const arr = "[{\"name\":\"read\",\"arguments\":{}}," ++ call ++ "]";
+    for ([_][]const u8{
+        call,
+        "Here is the call: " ++ call,
+        "  ```json\n" ++ call ++ "\n```",
+        arr,
+        "See [1] for calls: " ++ arr,
+    }) |raw| {
+        const calls = (try parseToolCalls(testing.allocator, raw)) orelse return error.MissingCall;
+        defer tool_syntax.freeParsedCalls(calls);
+        const want_len: usize = if (std.mem.indexOf(u8, raw, arr) != null) 2 else 1;
+        try testing.expectEqual(want_len, calls.len);
+        const write = calls[calls.len - 1];
+        try testing.expectEqualStrings("write", write.name);
+        try testing.expect(write.inferred and write.bare_json);
+        const args = try std.json.parseFromSlice(std.json.Value, testing.allocator, write.arguments, .{});
+        defer args.deinit();
+        try testing.expectEqualStrings(example, args.value.object.get("content").?.string);
+    }
+}
+
+test "parseToolCalls: bare Hermes call carrying JSON object in parameter value still parses as Hermes" {
+    const data =
+        \\{"name":"lookup","arguments":{"q":"abc"}}
+    ;
+    const raw = "<function=write><parameter=data>" ++ data ++ "</parameter></function>";
+    const calls = (try parseToolCalls(testing.allocator, raw)) orelse return error.MissingCall;
+    defer tool_syntax.freeParsedCalls(calls);
+    try testing.expectEqual(@as(usize, 1), calls.len);
+    try testing.expectEqualStrings("write", calls[0].name);
+    try testing.expect(!calls[0].bare_json);
+    const args = try std.json.parseFromSlice(std.json.Value, testing.allocator, calls[0].arguments, .{});
+    defer args.deinit();
+    try testing.expectEqualStrings(data, args.value.object.get("data").?.string);
 }
 
 test "parseToolCalls: bare Hermes <function=...> form is unaffected" {
@@ -2178,4 +2226,105 @@ test "TC4 parity: parseArgKeyToolCalls cached call_end and clamped earliestIndex
             try testing.expect(parsed.value.object.get("content") == null);
         }
     }
+}
+
+test "parseToolCalls: [TOOL_CALLS] JSON array emits all parallel calls" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const pair =
+        \\[{"name":"first","arguments":{}},{"name":"second","arguments":{"x":2}}
+    ;
+    for ([_][]const u8{
+        "[TOOL_CALLS] \n" ++ pair ++ "]",
+        "[TOOL_CALLS]" ++ pair ++ ",{",
+        "[ref] " ++ pair ++ "]",
+        "[1] " ++ pair ++ "]",
+    }) |raw| {
+        const calls = (try parseToolCallsAs(.text, arena.allocator(), raw, .mistral)) orelse return error.ExpectedCall;
+        try testing.expectEqual(2, calls.len);
+        try testing.expectEqualStrings("first", calls[0].name);
+        try testing.expectEqualStrings("second", calls[1].name);
+        try testing.expectEqualStrings("{\"x\":2}", calls[1].arguments);
+        for (calls) |tc| try testing.expectEqual(!std.mem.startsWith(u8, raw, "[TOOL_CALLS]"), tc.inferred);
+    }
+}
+
+test "parseToolCalls: mixed JSON arrays never emit a subset of calls" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const start =
+        \\[{"name":"lookup","arguments":{}},
+    ;
+    for ([_][]const u8{
+        start ++ "1]",
+        start ++ "{\"name\":\"bad<tag>\",\"arguments\":{}}]",
+        "Results: [1,{\"name\":\"lookup\",\"arguments\":{}}]",
+        "Results: [ref] [\"a]b\",[1],{\"name\":\"lookup\",\"arguments\":{}}]",
+        start ++ "{}",
+        start ++ "false",
+        "[TOOL_CALLS]" ++ start ++ "{}]",
+        "[TOOL_CALLS][1,{\"name\":\"lookup\",\"arguments\":{}}]",
+    }) |raw| {
+        try testing.expect(try parseToolCalls(arena.allocator(), raw) == null);
+    }
+}
+
+test "parseToolCalls: attribute-style <tool name=...> fallback sets inferred under function_tag" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const raw =
+        \\<tool name="other">{"q":"abc"}</tool>
+        \\<tool name="lookup">{"q":"abc"}</tool>
+    ;
+    const calls = (try parseToolCallsAs(.text, a, raw, .function_tag)) orelse return error.ExpectedCall;
+    try testing.expectEqual(2, calls.len);
+    const kept = (try @import("tool_schema.zig").filterInferredBySchema(a, calls, "[{\"name\":\"lookup\"}]")) orelse return error.ExpectedCall;
+    try testing.expectEqual(1, kept.len);
+    try testing.expect(kept[0].inferred);
+    try testing.expectEqualStrings("lookup", kept[0].name);
+    try testing.expectEqualStrings("{\"q\":\"abc\"}", kept[0].arguments);
+}
+
+test "parseToolCalls: rejected Mistral array keeps embedded markers inside strings" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const raw =
+        \\[TOOL_CALLS]["[TOOL_CALLS]phantom[ARGS]{}",1]
+    ;
+    try testing.expect(try parseToolCallsAs(.text, arena.allocator(), raw, .mistral) == null);
+    const calls = (try parseToolCallsAs(.text, arena.allocator(), raw ++ "[TOOL_CALLS]real[ARGS]{}", .mistral)) orelse return error.ExpectedCall;
+    try testing.expectEqual(1, calls.len);
+    try testing.expectEqualStrings("real", calls[0].name);
+}
+
+fn expectMistralCode(comptime code: []const u8) !void {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const args = "{\"code\":\"" ++ code ++ "\"}";
+    const raw = "[TOOL_CALLS][{\"name\":\"write\",\"arguments\":" ++ args ++ "}]";
+    const calls = (try parseToolCallsAs(.text, arena.allocator(), raw, .mistral)) orelse return error.ExpectedCall;
+    try testing.expectEqual(1, calls.len);
+    try testing.expectEqualStrings("write", calls[0].name);
+    try testing.expectEqualStrings(args, calls[0].arguments);
+    try testing.expect(!calls[0].inferred);
+}
+
+test "parseToolCalls: Mistral array preserves closed tool markup in a string" {
+    try expectMistralCode("<tool_call><function=foo><parameter=x>1</parameter></function></tool_call>");
+}
+
+test "parseToolCalls: Mistral array preserves unclosed tool markup in a string" {
+    try expectMistralCode("<tool_call><function=foo>");
+}
+
+test "parseToolCalls: leading numeric citation before a bare object" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const raw =
+        \\[1] {"name":"lookup","arguments":{}}
+    ;
+    const calls = (try parseToolCalls(arena.allocator(), raw)) orelse return error.ExpectedCall;
+    try testing.expectEqual(1, calls.len);
+    try testing.expectEqualStrings("lookup", calls[0].name);
 }

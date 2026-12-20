@@ -236,9 +236,12 @@ pub const Runtime = struct {
         if (layout.page_bytes != opts.geometry.page_bytes) return error.InvalidGeometry;
 
         const max_window_rows: u32 = @max(opts.max_window_rows, 1);
-        const phys_per_window: u32 = max_window_rows * @max(opts.cfg.index_topk, 1);
+        const topk_eff: u32 = @max(opts.cfg.index_topk, 1);
+        const phys_per_window: u32 = std.math.mul(u32, max_window_rows, topk_eff) catch return error.InvalidGeometry;
         const prefill_slab_cap: u32 = @max(opts.prefill_entries, 1);
-        const prefill_phys_cap: u32 = @max(prefill_slab_cap, @as(u32, 16) * @max(opts.cfg.index_topk, 1));
+        const prefill_topk_cap: u32 = std.math.mul(u32, 16, topk_eff) catch return error.InvalidGeometry;
+        const prefill_phys_cap: u32 = @max(prefill_slab_cap, prefill_topk_cap);
+        if (phys_per_window > std.math.maxInt(c_int) or prefill_phys_cap > std.math.maxInt(c_int)) return error.InvalidGeometry;
         const max_elems: u32 = @max(phys_per_window, prefill_phys_cap);
         const manager_max_fetch: u32 = @max(opts.geometry.max_unique_pages_per_window, @max(prefill_slab_cap, 1));
         const max_fetch: u32 = @max(opts.geometry.max_unique_pages_per_window, max_elems);

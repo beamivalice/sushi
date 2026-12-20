@@ -358,10 +358,10 @@ test "mcp_stdio: end-to-end loopback HTTP tools, stateful session_id, confined f
     // 1. Notifications (omitted "id") produce ZERO response; initialize + tools/list respond with their IDs.
     try writeLineToFd(in_fds[1], "{\"jsonrpc\":\"2.0\",\"method\":\"ping\"}");
     try writeLineToFd(in_fds[1], "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{}}");
-    try writeLineToFd(in_fds[1], "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}");
+    try writeLineToFd(in_fds[1], "{\"jsonrpc\":\"2.0\",\"id\":9007199254740993.0,\"method\":\"initialize\",\"params\":{}}");
     const r1 = (try readLineFromFd(a, out_fds[0])).?;
     defer a.free(r1);
-    try expectContains(r1, "\"id\":1", "notification_suppressed");
+    try expectContains(r1, "\"id\":9007199254740993.0,", "notification_suppressed");
     try expectContains(r1, "\"sushi-mcp\"", "initialize");
 
     try writeLineToFd(in_fds[1], "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}");
@@ -2055,5 +2055,60 @@ test "mcp_stdio: 1.10 minimal 2-tool interface (board + fleet) schemas, worker i
         const leg_ab = (try dispatchJsonRpcLineSync(&ctx, "{\"jsonrpc\":\"2.0\",\"id\":33,\"method\":\"tools/call\",\"params\":{\"name\":\"agent_abort\",\"arguments\":{\"worker_id\":\"legw\",\"terminate\":true}}}", &cs)).?;
         defer a.free(leg_ab);
         try expectContains(leg_ab, "\"isError\":false", "legacy:agent_abort");
+    }
+}
+
+test "stdio: JSON-RPC echoes exact numeric ID tokens" {
+    const a = std.testing.allocator;
+    var ctx = try ServerCtx.init(a, std.testing.io, "http://127.0.0.1:1", "/tmp", null, &builtin_tools, false, null);
+    defer ctx.deinit();
+
+    var slot: mcp_http.CancelSlot = .{};
+    inline for (.{ "1e-400", "0", "9007199254740993.0", "9007199254740992.0", "1.5", "1e2", "-0.0", "99999999999999999999999" }) |id| {
+        const request = "{\"jsonrpc\":\"2.0\",\"id\":" ++ id ++ ",\"method\":\"ping\"}";
+        const response = (try dispatchJsonRpcLineSync(&ctx, request, &slot)).?;
+        defer a.free(response);
+        try expectContains(response, "\"id\":" ++ id ++ ",", "ping");
+    }
+}
+
+test "stdio: formatJsonRpcId rejects nonfinite floats and malformed number tokens" {
+    const a = std.testing.allocator;
+    for ([_]std.json.Value{
+        .{ .float = std.math.inf(f64) },
+        .{ .float = std.math.nan(f64) },
+        .{ .number_string = "01" },
+        .{ .number_string = "1e+" },
+    }) |value| {
+        const id = try sut.formatJsonRpcId(a, value);
+        defer a.free(id);
+        try std.testing.expectEqualStrings("null", id);
+    }
+}
+
+test "stdio: notifications/cancelled isolates distinct numeric request IDs" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var ctx = try ServerCtx.init(a, io, "http://127.0.0.1:1", "/tmp", null, &builtin_tools, false, null);
+    defer ctx.deinit();
+
+    inline for (.{ .{ "1e-400", "0" }, .{ "1.5", "2.5" } }) |pair| {
+        const target = try sut.formatJsonRpcId(a, .{ .number_string = pair[0] });
+        defer a.free(target);
+        const other = try sut.formatJsonRpcId(a, .{ .number_string = pair[1] });
+        defer a.free(other);
+        var first: mcp_http.CancelSlot = .{};
+        var second: mcp_http.CancelSlot = .{};
+        try ctx.registerCall(target, &first);
+        defer ctx.unregisterCall(&first);
+        try ctx.registerCall(other, &second);
+        defer ctx.unregisterCall(&second);
+
+        var slot: mcp_http.CancelSlot = .{};
+        const notification = "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":" ++ pair[0] ++ "}}";
+        const response = try dispatchJsonRpcLineSync(&ctx, notification, &slot);
+        try std.testing.expect(response == null);
+        try std.testing.expect(first.isCancelled(io));
+        try std.testing.expect(!second.isCancelled(io));
     }
 }
