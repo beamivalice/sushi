@@ -128,9 +128,6 @@ pub const HEADER = metal_keys.HEADER ++
     \\    sushi_neumaier_add(sum, comp, oc);
     \\  }
     \\}
-    \\#define SD_BASE_P(out, expr) { uint c_ = 0u; for (uint j_ = 0u; j_ < n; ++j_) { const uint k = sushi_draw_key(SD_VAL(j_)); c_ += (expr) ? 1u : 0u; } \
-    \\  const uint pre_ = metal::simd_prefix_exclusive_sum(c_); const uint tot_ = metal::simd_sum(c_); if (lane == 0u) pu[sg][32] = tot_; SD_BARRIER; \
-    \\  uint b_ = pre_; for (uint g_ = 0u; g_ < sg; ++g_) b_ += pu[g_][32]; out = b_; SD_BARRIER; }
     \\#define SD_FOREACH_V4(ptr_, V_, start_, step_, v4_, var_v, var_id, body_) do { \
     \\  if (v4_) { \
     \\    for (uint j_ = (start_) * 4u; j_ + 3u < uint(V_); j_ += (step_) * 4u) { \
@@ -819,29 +816,15 @@ pub const REJECT_SOURCE =
     \\  float best_p = -INFINITY;
     \\  uint bi_p = 0xFFFFFFFFu;
     \\  if (m_p > -INFINITY) {
-    \\    if (v4v) {
-    \\      SD_FOREACH_V4(v_row, V, tid, uint(TG), true, v, id, {
-    \\        if (v > -INFINITY) {
-    \\          const uint k = sushi_draw_key(v);
-    \\          if (k > last_k_p || (k == last_k_p && id <= last_i_p)) {
-    \\            const float sp = v + sushi_draw_gumbel(id, bk0, bk1);
-    \\            if (sp > best_p || (sp == best_p && id < bi_p)) { best_p = sp; bi_p = id; }
-    \\          }
-    \\        }
-    \\      });
-    \\    } else {
-    \\      for (uint j = 0u; j < n; ++j) {
-    \\        const uint id = i0 + j;
-    \\        const float v = sushi_draw_val(float(vx[j]) * inv_t);
-    \\        if (v > -INFINITY) {
-    \\          const uint k = sushi_draw_key(v);
-    \\          if (k > last_k_p || (k == last_k_p && id <= last_i_p)) {
-    \\            const float sp = v + sushi_draw_gumbel(id, bk0, bk1);
-    \\            if (sp > best_p || (sp == best_p && id < bi_p)) { best_p = sp; bi_p = id; }
-    \\          }
+    \\    SD_FOREACH_V4(v_row, V, tid, uint(TG), v4v, v, id, {
+    \\      if (v > -INFINITY) {
+    \\        const uint k = sushi_draw_key(v);
+    \\        if (k > last_k_p || (k == last_k_p && id <= last_i_p)) {
+    \\          const float sp = v + sushi_draw_gumbel(id, bk0, bk1);
+    \\          if (sp > best_p || (sp == best_p && id < bi_p)) { best_p = sp; bi_p = id; }
     \\        }
     \\      }
-    \\    }
+    \\    });
     \\  }
     \\  const float sb = metal::simd_max(best_p);
     \\  const uint cand = metal::simd_min(best_p == sb ? bi_p : 0xFFFFFFFFu);
@@ -884,56 +867,30 @@ pub const REJECT_SOURCE =
     \\uint bi_r = 0xFFFFFFFFu;
     \\float best_p = -INFINITY;
     \\uint bi_p = 0xFFFFFFFFu;
+    \\#define SD_REJ_STEP(id_, vr_, dr_) do { \
+    \\  const float p_i = sushi_filter_prob((vr_), (id_), inv_t, m_p, inv_z_p, last_k_p, last_i_p); \
+    \\  if (p_i > 0.0f) { \
+    \\    const float q_i = sushi_filter_prob((dr_), (id_), inv_t, m_q, inv_z_q, last_k_q, last_i_q); \
+    \\    const float w = p_i - q_i; \
+    \\    if (w > 0.0f) { \
+    \\      const float sr = metal::precise::log(w) + sushi_draw_gumbel((id_), rk0, rk1); \
+    \\      if (sr > best_r || (sr == best_r && (id_) < bi_r)) { best_r = sr; bi_r = (id_); } \
+    \\    } \
+    \\    const float sp = metal::precise::log(p_i) + sushi_draw_gumbel((id_), bk0, bk1); \
+    \\    if (sp > best_p || (sp == best_p && (id_) < bi_p)) { best_p = sp; bi_p = (id_); } \
+    \\  } \
+    \\} while (false)
     \\if (v4v && v4d) {
     \\  for (uint j = tid * 4u; j + 3u < uint(V); j += uint(TG) * 4u) {
     \\    const vec<T, 4> qv = *(const device vec<T, 4>*)(v_row + j);
     \\    const vec<T, 4> qd = *(const device vec<T, 4>*)(d_row + j);
-    \\    for (uint c = 0u; c < 4u; ++c) {
-    \\      const uint id = j + c;
-    \\      const float p_i = sushi_filter_prob(float(qv[c]), id, inv_t, m_p, inv_z_p, last_k_p, last_i_p);
-    \\      if (p_i > 0.0f) {
-    \\        const float q_i = sushi_filter_prob(float(qd[c]), id, inv_t, m_q, inv_z_q, last_k_q, last_i_q);
-    \\        const float w = p_i - q_i;
-    \\        if (w > 0.0f) {
-    \\          const float sr = metal::precise::log(w) + sushi_draw_gumbel(id, rk0, rk1);
-    \\          if (sr > best_r || (sr == best_r && id < bi_r)) { best_r = sr; bi_r = id; }
-    \\        }
-    \\        const float sp = metal::precise::log(p_i) + sushi_draw_gumbel(id, bk0, bk1);
-    \\        if (sp > best_p || (sp == best_p && id < bi_p)) { best_p = sp; bi_p = id; }
-    \\      }
-    \\    }
+    \\    for (uint c = 0u; c < 4u; ++c) SD_REJ_STEP(j + c, float(qv[c]), float(qd[c]));
     \\  }
-    \\  for (uint j = (uint(V) & ~3u) + tid; j < uint(V); j += uint(TG)) {
-    \\    const uint id = j;
-    \\    const float p_i = sushi_filter_prob(float(v_row[j]), id, inv_t, m_p, inv_z_p, last_k_p, last_i_p);
-    \\    if (p_i > 0.0f) {
-    \\      const float q_i = sushi_filter_prob(float(d_row[j]), id, inv_t, m_q, inv_z_q, last_k_q, last_i_q);
-    \\      const float w = p_i - q_i;
-    \\      if (w > 0.0f) {
-    \\        const float sr = metal::precise::log(w) + sushi_draw_gumbel(id, rk0, rk1);
-    \\        if (sr > best_r || (sr == best_r && id < bi_r)) { best_r = sr; bi_r = id; }
-    \\      }
-    \\      const float sp = metal::precise::log(p_i) + sushi_draw_gumbel(id, bk0, bk1);
-    \\      if (sp > best_p || (sp == best_p && id < bi_p)) { best_p = sp; bi_p = id; }
-    \\    }
-    \\  }
+    \\  for (uint j = (uint(V) & ~3u) + tid; j < uint(V); j += uint(TG)) SD_REJ_STEP(j, float(v_row[j]), float(d_row[j]));
     \\} else {
-    \\  for (uint j = 0u; j < n; ++j) {
-    \\    const uint id = i0 + j;
-    \\    const float vp_raw = float(vx[j]);
-    \\    const float p_i = sushi_filter_prob(vp_raw, id, inv_t, m_p, inv_z_p, last_k_p, last_i_p);
-    \\    if (p_i > 0.0f) {
-    \\      const float q_i = sushi_filter_prob(float(dx[j]), id, inv_t, m_q, inv_z_q, last_k_q, last_i_q);
-    \\      const float w = p_i - q_i;
-    \\      if (w > 0.0f) {
-    \\        const float sr = metal::precise::log(w) + sushi_draw_gumbel(id, rk0, rk1);
-    \\        if (sr > best_r || (sr == best_r && id < bi_r)) { best_r = sr; bi_r = id; }
-    \\      }
-    \\      const float sp = metal::precise::log(p_i) + sushi_draw_gumbel(id, bk0, bk1);
-    \\      if (sp > best_p || (sp == best_p && id < bi_p)) { best_p = sp; bi_p = id; }
-    \\    }
-    \\  }
+    \\  for (uint j = 0u; j < n; ++j) SD_REJ_STEP(i0 + j, float(vx[j]), float(dx[j]));
     \\}
+    \\#undef SD_REJ_STEP
     \\{
     \\  const float sbr = metal::simd_max(best_r);
     \\  const uint cand_r = metal::simd_min(best_r == sbr ? bi_r : 0xFFFFFFFFu);
@@ -1102,6 +1059,9 @@ pub const SD1_HEADER = HEADER ++ "\n" ++
     \\static inline uint sd1_sub(float m, float v, uint cut) {
     \\  return uint(metal::clamp(((m - v) - float(cut) * 0.5f) * 512.0f, 0.0f, 255.0f));
     \\}
+    \\#define SD_BASE_P(out, expr) { uint c_ = 0u; for (uint j_ = 0u; j_ < n; ++j_) { const uint k = sushi_draw_key(SD_VAL(j_)); c_ += (expr) ? 1u : 0u; } \
+    \\  const uint pre_ = metal::simd_prefix_exclusive_sum(c_); const uint tot_ = metal::simd_sum(c_); if (lane == 0u) pu[sg][32] = tot_; SD_BARRIER; \
+    \\  uint b_ = pre_; for (uint g_ = 0u; g_ < sg; ++g_) b_ += pu[g_][32]; out = b_; SD_BARRIER; }
     \\#define SD1_ARGMAX_REDUCE(best_, bi_, sm_, si_, nsg_, fb_, fi_) do { \
     \\  const float sb_ = metal::simd_max(best_); \
     \\  const uint cand_ = metal::simd_min((best_) == sb_ ? (bi_) : 0xFFFFFFFFu); \
@@ -1299,6 +1259,7 @@ pub const SD1_P3_SOURCE =
     \\threadgroup uint ck[1024];
     \\threadgroup float ce2[1024];
     \\threadgroup float ps_z2[32];
+    \\threadgroup float ps_c[32];
     \\threadgroup uint p_id[32];
     \\if (do_k || do_p) {
     \\  if (tid < SD1_NB) {
@@ -1380,12 +1341,12 @@ pub const SD1_P3_SOURCE =
     \\    if (do_k && do_p) {
     \\      float ss = ink ? ce2[tid] : 0.0f, sc = 0.0f;
     \\      sushi_neumaier_simd(ss, sc);
-    \\      if (lane == 0u) { ps_z2[sg] = ss; ce2[tid] = sc; }
+    \\      if (lane == 0u) { ps_z2[sg] = ss; ps_c[sg] = sc; }
     \\      SD_BARRIER;
     \\      float z_sum = 0.0f, z_comp = 0.0f;
     \\      for (uint g = 0u; g < NSG; ++g) {
     \\        sushi_neumaier_add(z_sum, z_comp, ps_z2[g]);
-    \\        sushi_neumaier_add(z_sum, z_comp, ce2[g * 32u]);
+    \\        sushi_neumaier_add(z_sum, z_comp, ps_c[g]);
     \\      }
     \\      lim = metal::max(top_p, 1.17549435e-38f) * (z_sum + z_comp);
     \\      SD_BARRIER;
@@ -3526,6 +3487,37 @@ test "sampler draw: sub-ULP tail mass agrees across single-row, batched, and rej
         const rv = try mlx.hostResult(u32, rj, null);
         try testing.expectEqual(@as(u32, 1), rv[0]);
         try testing.expectEqual(t1, rv[1]);
+    }
+
+    // Multi-SIMD-group shortlist with do_k && do_p: separate correction scratch prevents ce2[0] aliasing.
+    {
+        @memset(two, -std.math.inf(f32));
+        for (0..64) |i| {
+            two[i] = 0.0;
+            two[V + i] = 0.0;
+        }
+        const one_arr = try mlx.newData(two.ptr, &[_]c_int{ 1, V }, .float32);
+        defer _ = mlx.mlx_array_free(one_arr);
+        const two_arr = try mlx.newData(two.ptr, &[_]c_int{ 2, V }, .float32);
+        defer _ = mlx.mlx_array_free(two_arr);
+        const key = [2]u32{ 9, 0 };
+        const r1 = try routed(one_arr, 1.0, 0.9625, 40, 0.0, &.{key}, s);
+        defer {
+            _ = mlx.mlx_array_free(r1.tok);
+            _ = mlx.mlx_array_free(r1.route);
+        }
+        const r2 = try routed(two_arr, 1.0, 0.9625, 40, 0.0, &.{ key, key }, s);
+        defer {
+            _ = mlx.mlx_array_free(r2.tok);
+            _ = mlx.mlx_array_free(r2.route);
+        }
+        try mlx.check(mlx.mlx_array_eval(r1.tok));
+        try mlx.check(mlx.mlx_array_eval(r2.tok));
+        const t1 = (try mlx.hostResult(u32, r1.tok, null))[0];
+        const t2 = try mlx.hostResult(u32, r2.tok, null);
+        try testing.expectEqual(@as(u32, 3), t1);
+        try testing.expectEqual(t1, t2[0]);
+        try testing.expectEqual(t1, t2[1]);
     }
 }
 
