@@ -2277,8 +2277,8 @@ pub fn loadLayer(lc: *LoadCtx, w: *model_weights.Weights, pfx: []const u8, id: u
     var base: NameBuf = undefined;
     const og: c_int = ci(c.o_groups);
     const ol: c_int = ci(c.o_lora);
-    const r = c.ratios[li];
     const stage = li >= c.layers;
+    const r: u8 = if (stage) 0 else c.ratios[li];
     const experts: usize = if (stage) c.dspark.experts else c.experts;
 
     var wo_a = try loadLin(lc, w, try lkey(&base, pfx, id, "attn.wo_a"), act);

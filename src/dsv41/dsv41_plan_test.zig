@@ -2742,3 +2742,34 @@ test "dsv41 plan: ablation narrow run, draft, verify, finish, joined (uniform + 
 
     try testing.expectEqual(hits0, core.arena_check.hits);
 }
+
+test "dsv41 plan: packed prefill CED split preserves non-adjacent pre rows from both prompts" {
+    try mlx.requireGpu();
+    const was_enabled = mlx.engine.enabled;
+    mlx.engine.enable();
+    defer @import("../test_support.zig").restoreEngine(was_enabled);
+    const scope = @import("dsv41_scope.zig");
+    const Capture = struct {
+        const values = blk: {
+            var rows: [8][4]f32 = undefined;
+            for (&rows, 0..) |*row, i| {
+                for (row, 0..) |*v, j| v.* = @floatFromInt(i * 4 + j);
+            }
+            break :blk rows;
+        };
+
+        pub fn input(sc: *scope.Scope, total: usize) !scope.A {
+            try testing.expectEqual(8, total);
+            return sc.floats(@ptrCast(&values), &.{ 8, 4 });
+        }
+
+        pub fn check(_: usize, pre: scope.A) !void {
+            try testing.expectEqualSlices(c_int, &.{ 4, 4 }, core.of(pre).dims());
+            const actual = try evalSlice(pre);
+            for ([_]usize{ 2, 3, 6, 7 }, 0..) |src, i| {
+                try testing.expectEqualSlices(f32, &values[src], actual[i * 4 ..][0..4]);
+            }
+        }
+    };
+    try dsv41_forward.testPackedInputs(Capture, &.{ 5, 6, 7, 8 }, 1);
+}

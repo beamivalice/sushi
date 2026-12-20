@@ -5038,7 +5038,7 @@ pub const MARKOV_PACK_SOURCE =
     \\  float fv = sv[0]; int fi = si[0];
     \\  for (int g = 1; g < 8; ++g) if (sv[g] > fv || (sv[g] == fv && si[g] < fi)) { fv = sv[g]; fi = si[g]; }
     \\  out[0] = as_type<uint>(fv);
-    \\  out[1] = uint(fi) + v_off[0];
+    \\  out[1] = fi == 0x7fffffff ? 0xffffffffu : uint(fi) + v_off[0];
     \\}
 ;
 

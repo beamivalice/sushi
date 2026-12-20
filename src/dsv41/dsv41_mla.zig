@@ -104,7 +104,7 @@ pub const AttnCtx = struct {
     }
 
     pub fn ratio(self: AttnCtx, l: usize) usize {
-        return self.cfg.ratios[l];
+        return if (l < self.cfg.layers) self.cfg.ratios[l] else 0;
     }
 
     pub fn ropeFor(self: AttnCtx, li: usize) *const Rope {

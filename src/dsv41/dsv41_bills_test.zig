@@ -3285,3 +3285,83 @@ test "issue #1207: streamed DSv4.1 STQ tail-aliasing lets --memory-budget-gb mat
         try t.expect(ev.breakdown.reserved_chunk >= prev_res_chunk);
     }
 }
+
+const dsv41_model = @import("dsv41_model.zig");
+
+fn stateModel(gpa: std.mem.Allocator) dsv41_model.Model {
+    return .{
+        .gpa = gpa,
+        .s = .{},
+        .cfg = .{ .layers = 1, .window = 2, .head_dim = 4, .n_mtp = 1 },
+        .on_engine = true,
+        .act = .float32,
+        .qat_on = false,
+        .embed = .{ .w = .{} },
+        .head = .{ .w = .{} },
+        .norm = .{},
+        .layers = &.{},
+        .rope_plain = .{ .freqs = .{} },
+        .rope_yarn = .{ .freqs = .{} },
+        .dspark = .{
+            .main_proj = .{ .w = .{} },
+            .main_norm = .{},
+            .norm = .{},
+            .markov_embed = .{},
+            .markov_head = .{},
+            .conf = .{},
+            .banks = &.{},
+        },
+    };
+}
+
+fn newStateWithLoop(gpa: std.mem.Allocator) !void {
+    var loop: dsv41_model.Loop = .{
+        .meta = .{
+            .core_start = 0,
+            .core_end = 1,
+            .passes = 2,
+            .entry_rank = 1,
+            .dim = 4,
+            .hc = 1,
+            .lora_scale = 1,
+            .round = .trainer,
+            .control = false,
+            .entry_sha256 = @splat(0),
+            .has_core = false,
+            .has_coda = false,
+        },
+        .depth = 2,
+        .entries = &.{},
+        .core = &.{},
+        .coda = &.{},
+        .digest = 0,
+    };
+    var m = stateModel(gpa);
+    m.loop = &loop;
+    var st = try dsv41_model.newState(&m);
+    defer st.deinit();
+    try std.testing.expectEqual(1, st.layers.len);
+    try std.testing.expectEqual(1, st.ds.len);
+    try std.testing.expectEqual(1, st.extra_rings.len);
+    try std.testing.expectEqual(1, st.verify_extra_rings.len);
+}
+
+test "dsv41 newState releases trunk, DSpark and loop rings on every allocation failure" {
+    const core = @import("../tensor/core.zig");
+    const plan = @import("../tensor/plan/plan_api.zig");
+    var driver: plan.Driver = .{ .gpa = std.testing.allocator };
+    defer driver.deinit();
+    var rec = plan.Recorder.begin(std.testing.allocator);
+    defer rec.deinit();
+    try core.beginRecording(.{ .dry = .{ .driver = &driver } }, &rec);
+    defer core.endRecording() catch unreachable;
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, newStateWithLoop, .{});
+}
+
+test "dsv41 DSpark uses plain RoPE past the last trunk ratio" {
+    var m = stateModel(std.testing.allocator);
+    m.cfg.layers = 64;
+    m.cfg.ratios[63] = 4;
+    try std.testing.expectEqual(4, m.ratio(63));
+    try std.testing.expectEqual(0, m.ratio(64));
+}

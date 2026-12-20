@@ -1041,23 +1041,23 @@ pub fn computeBaseTrunkSha256Qwen4(
         if (parsed.value == .object) {
             if (parsed.value.object.get("weight_map")) |wm_v| {
                 if (wm_v == .object) {
-                wm: for (sorted_layers) |li| {
-                    var kb: [192]u8 = undefined;
-                    // Probe the bank/weight keys of every adapted target for this layer.
-                    inline for (std.enums.values(Target)) |tgt| {
-                        const k = std.fmt.bufPrint(&kb, "language_model.model.layers.{d}.{s}", .{ li, tgt.baseSuffix() }) catch "";
-                        for ([_][]const u8{ ".trellis", ".suh", ".weight" }) |leaf| {
-                            var kk: [224]u8 = undefined;
-                            const full = std.fmt.bufPrint(&kk, "{s}{s}", .{ k, leaf }) catch continue;
-                            if (wm_v.object.get(full)) |fv| if (fv == .string) {
-                                bundle.addUniqueShard(gpa, &shards, &seen, fv.string) catch {
-                                    resolved_all = false;
-                                    break :wm;
+                    wm: for (sorted_layers) |li| {
+                        var kb: [192]u8 = undefined;
+                        // Probe the bank/weight keys of every adapted target for this layer.
+                        inline for (std.enums.values(Target)) |tgt| {
+                            const k = std.fmt.bufPrint(&kb, "language_model.model.layers.{d}.{s}", .{ li, tgt.baseSuffix() }) catch "";
+                            for ([_][]const u8{ ".trellis", ".suh", ".weight" }) |leaf| {
+                                var kk: [224]u8 = undefined;
+                                const full = std.fmt.bufPrint(&kk, "{s}{s}", .{ k, leaf }) catch continue;
+                                if (wm_v.object.get(full)) |fv| if (fv == .string) {
+                                    bundle.addUniqueShard(gpa, &shards, &seen, fv.string) catch {
+                                        resolved_all = false;
+                                        break :wm;
+                                    };
                                 };
-                            };
+                            }
                         }
                     }
-                }
                 } else resolved_all = false;
             } else resolved_all = false;
         } else resolved_all = false;
@@ -1564,6 +1564,7 @@ pub fn parseLoaded(gpa: std.mem.Allocator, mt: Meta, payload: []const u8, geom: 
         mix_gamma_tanh = try gpa.alloc([]f32, mix_slots);
         @memset(mix_gamma_tanh, &.{});
         out.mixers = try gpa.alloc(CrossMixer, mt.mixer_layers_len);
+        @memset(out.mixers, .{});
         for (out.mixers, mt.mixerLayers()) |*m, lid| {
             m.* = .{ .layer_id = lid };
             m.one_plus_dkappa = try gpa.alloc([]f32, pass_slots);
@@ -2775,11 +2776,11 @@ test "qwen4_loop fold: addLoraDelta matches live (x @ a_t) @ b_eff_t exactly (tr
         1.7, -1.8, 1.9, -2.0,
     };
     const a_t = [_]f32{
-        0.11, 0.22, 0.33,
-        -0.44, 0.55, -0.66,
-        0.77, -0.88, 0.99,
-        -1.1, 1.2, -1.3,
-        1.4, -1.5, 1.6,
+        0.11,  0.22,  0.33,
+        -0.44, 0.55,  -0.66,
+        0.77,  -0.88, 0.99,
+        -1.1,  1.2,   -1.3,
+        1.4,   -1.5,  1.6,
     };
     const b_eff_t = [_]f32{
         0.05, -0.15, 0.25, -0.35,
@@ -2966,4 +2967,20 @@ test "qwen4 loop MoE keeps complete verify slots within the decode row limit" {
     try std.testing.expectEqual(@as(usize, 3), moeGroupLen(&mixed, 16));
     try std.testing.expectEqual(@as(usize, 3), moeGroupLen(mixed[1..], 16));
     try std.testing.expectEqual(@as(usize, 1), moeGroupLen(mixed[1..], 6));
+}
+
+test "qwen4_loop: parseLoaded frees partially initialized mixers on allocation failure" {
+    const g = testGeom();
+    const b = try makeV4ZeroLoraBundle(testing.allocator, g, 2, 2, 4, &.{ 2, 3 }, true, true, true, false, false, null);
+    defer testing.allocator.free(b.json);
+    defer testing.allocator.free(b.st);
+    const mt = try parseMeta(testing.allocator, b.json);
+    try testing.expectEqual(2, mt.mixer_layers_len);
+
+    try testing.checkAllAllocationFailures(testing.allocator, struct {
+        fn run(gpa: std.mem.Allocator, meta: Meta, payload: []const u8, geom: Geometry) !void {
+            var loaded = try parseLoaded(gpa, meta, payload, geom);
+            loaded.deinit();
+        }
+    }.run, .{ mt, b.st, g });
 }

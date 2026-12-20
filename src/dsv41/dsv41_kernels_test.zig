@@ -4028,6 +4028,44 @@ test "dsv41 globalPickU32Rows: multi-row sharded argmax matches full-vocab argma
     try expectError(error.TensorShape, kernels.globalPickU32Rows(&sc, bad_div, 3));
 }
 
+test "dsv41 markovStepPack: all-NaN shards fall back to zero and a finite rank 1 winner keeps its offset" {
+    try mlx.requireGpu();
+    const was_enabled = mlx.engine.enabled;
+    mlx.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was_enabled);
+    const s = mlx.engine.stream();
+    const host = mlx.engine.enter(s);
+    defer host.end();
+    var sc = Scope.plain(testing.allocator, s);
+    defer sc.deinit();
+
+    const v = 257;
+    const offset = 64640;
+    const local_idx = 256;
+    const head = try sc.zeros(&.{ v, 4 }, .bfloat16);
+    const embed = try sc.zeros(&.{ 1, 4 }, .bfloat16);
+    const prev = try sc.ints(&.{0}, &.{1});
+    const hout = try sc.zeros(&.{ 1, 8 }, .bfloat16);
+    const cw = try sc.zeros(&.{ 1, 12 }, .float32);
+
+    // All-NaN logits make markov_row emit 0x7fffffff for both partial indices.
+    var values: [v]f32 = @splat(std.math.nan(f32));
+    const logits = try sc.floats(&values, &.{ 1, v });
+    const rank0 = try kernels.markovStepPack(&sc, logits, head, embed, prev, hout, cw, 0, 0);
+    const rank1 = try kernels.markovStepPack(&sc, logits, head, embed, prev, hout, cw, 0, offset);
+    const gathered = try sc.concat(&.{ rank0.packed_pair, rank1.packed_pair }, 0);
+    const pick = try kernels.markovPickGlobal(&sc, gathered);
+    try testing.expectEqual(@as(i32, 0), (try sc_mod.hostI32(pick))[0]);
+    const pairs = try sc_mod.hostI32(try sc.view(gathered, .int32));
+    try testing.expectEqual(@as(i32, -1), pairs[1]);
+    try testing.expectEqual(@as(i32, -1), pairs[3]);
+
+    values[local_idx] = 1;
+    const finite = try kernels.markovStepPack(&sc, try sc.floats(&values, &.{ 1, v }), head, embed, prev, hout, cw, 0, offset);
+    const control = try kernels.markovPickGlobal(&sc, try sc.concat(&.{ rank0.packed_pair, finite.packed_pair }, 0));
+    try testing.expectEqual(@as(i32, offset + local_idx), (try sc_mod.hostI32(control))[0]);
+}
+
 test "dsv41 markovStepBatch: matches markovStepWith bit-for-bit on Cooler and MLX across aligned/odd R, write_row, ties, and bounds" {
     try mlx.requireGpu();
     const Case = struct { v: usize, r: usize, d: usize, dt: mlx.mlx_dtype, hdt: mlx.mlx_dtype, ms: []const usize };
