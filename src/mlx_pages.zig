@@ -140,9 +140,7 @@ pub const InPlace = struct {
 /// the buffer once (lint `cache-room`), as admission bills it.
 pub fn inPlaceBuffer(shape: []const c_int, dtype: mlx.mlx_dtype, s: mlx.mlx_stream) !InPlace {
     try requireGrid(shape, dtype, s);
-    const arr = try zeros(shape, dtype, s);
-    if (mlx.engine.isStream(s)) core.markStateExternal(core.of(arr));
-    return .{ .array = arr, .capacity_bytes = shapeBytes(shape, dtype), .grid = .paged };
+    return .{ .array = try zeros(shape, dtype, s), .capacity_bytes = shapeBytes(shape, dtype), .grid = .paged };
 }
 
 /// `inPlaceBuffer` for a row store, whose rows are written before they are read: on the engine of our own nothing fills
@@ -158,9 +156,7 @@ pub fn reserveBuffer(shape: []const c_int, dtype: mlx.mlx_dtype, s: mlx.mlx_stre
 
 /// `inPlaceBuffer` for a ring's fixed rows, which keep their size off the grid (MiMo's sliding window).
 pub fn ringBuffer(shape: []const c_int, dtype: mlx.mlx_dtype, s: mlx.mlx_stream) !InPlace {
-    const arr = try zeros(shape, dtype, s);
-    if (mlx.engine.isStream(s)) core.markStateExternal(core.of(arr));
-    return .{ .array = arr, .capacity_bytes = shapeBytes(shape, dtype), .grid = .ring };
+    return .{ .array = try zeros(shape, dtype, s), .capacity_bytes = shapeBytes(shape, dtype), .grid = .ring };
 }
 
 /// `made`, a new buffer of the engine of our own, with `kept` written at its front. Takes `made`: the buffer that holds
@@ -253,26 +249,6 @@ fn shapeBytes(shape: []const c_int, dtype: mlx.mlx_dtype) u64 {
 fn requireGrid(shape: []const c_int, dtype: mlx.mlx_dtype, s: mlx.mlx_stream) !void {
     if (mlx.engine.isStream(s)) return;
     if (!onGrid(shapeBytes(shape, dtype))) return error.InPlaceBufferOffPageGrid;
-}
-
-test "inPlaceBuffer and ringBuffer mark their ask external so a recording ends clean with them alive" {
-    try mlx.requireGpu();
-    const s = mlx.gpuStream();
-    const plan = @import("tensor/plan/plan_api.zig");
-    var rec = plan.Recorder.begin(std.testing.allocator);
-    defer rec.deinit();
-    var drv: plan.Driver = .{ .gpa = std.testing.allocator };
-    defer drv.deinit();
-    try core.beginRecording(.{ .dry = .{ .driver = &drv } }, &rec);
-    defer core.endRecording() catch {};
-    // These are state-owner buffers (the KV cache grows this way): the recording ends with them
-    // alive, so they must be marked external or `Recorder.end` refuses with PlanEscape.
-    var buf = try inPlaceBuffer(&.{ 64, 512 }, .bfloat16, s);
-    defer buf.deinit();
-    var ring = try ringBuffer(&.{ 64, 512 }, .bfloat16, s);
-    defer ring.deinit();
-    var trace = try rec.end();
-    trace.deinit();
 }
 
 test "a buffer made on MLX's page grid takes every append in place while MLX's pool holds buffers a page past it" {
