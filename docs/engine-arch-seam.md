@@ -14,7 +14,7 @@ All **7** registered architectures (`glm5`, `dsv41`, `qwen4`, `hy4flash`, `mimo2
 | `dsv41` | `deepseek_v41` | `true` | 3 | Cooler default (`--ds41-mlx-engine` / `ds41_cooler` opt-out; `coolerGap = null`) | yes (`loop_catalog`) | yes |
 | `hy4flash` | `hy_v4_flash` | `true` | 4 | Cooler-only (`opt_out = null`) | yes | yes |
 | `step5` | `step5_vl` | `false` | 5 | Cooler-only (`opt_out = null`) | yes (`config`, `census`) | yes |
-| `mistral5` | `mistral5`, `mistral_large5` | `false` | 6 | Cooler-only (`opt_out = null`) | yes (`config`) | no (per-hook `billing_traits`) |
+| `mistral5` | `mistral5`, `mistral_large5` | `true` | 6 | Cooler-only (`opt_out = null`) | yes (`config`) | no (per-hook `billing_traits`) |
 
 - `guest` controls whether the engine dylib's `probe` accepts the arch's model types (`registry.guest_model_types` in `gate_rank` order; [mlx-serve-integration](mlx-serve-integration.md)).
 - `registry.zig` holds no tests (`src/arch/registry_test.zig` holds them) and exposes `mod` and `chat` as separate decls so the MLX-free host tier imports `Chat` without pulling `arch.zig` or MLX.
