@@ -14,6 +14,7 @@ const warmup_mod = @import("model_load/warmup.zig");
 const settings_resolve = @import("settings_resolve.zig");
 const server_state = @import("server_state.zig");
 const arch_config = @import("arch/config.zig");
+const cooler_side = @import("cooler_side.zig");
 const arch_kv_offload = @import("arch/kv_offload.zig");
 const arch_handle = @import("arch/handle.zig");
 const arch_load = @import("arch/handle.zig");
@@ -736,6 +737,7 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
         streaming_resident_bytes = (streaming_resident_bytes orelse streaming.modelDiskBytes(sch.io, params.model_dir)) +| assistant_bytes;
     }
     try arch_load.drafterChosen(sch.io, sch.allocator, params.config, drafter_dir, params.no_drafter, settings.mtpChoiceFor(params.mtp, params.config).on);
+    cooler_side.logV2DeprecationWarning(params.config);
     if (blk: {
         const catalog = load_clock.beginCatalog();
         defer catalog.end();

@@ -32,6 +32,7 @@ const cli_mod = @import("cli.zig");
 const cli_error = @import("cli_error.zig");
 const cli_flags = @import("cli_flags.zig");
 const arch_packs = @import("arch/config.zig");
+const cooler_side = @import("cooler_side.zig");
 const bench_mod = @import("bench.zig");
 const log = @import("log.zig");
 const metrics_mod = @import("metrics.zig");
@@ -420,6 +421,16 @@ pub fn prepareServeEnv(
 
     try openServeLogFile(launch, bench_run, repl_after_serve.*);
     if (launch.ssd_budget_bytes > 0) log.warnYellow(streaming_budget.ssd_budget_flag_deprecated_msg);
+    if (launch.drafter_dir != null) log.warnYellow("warning: --drafter (DFlash2) is MLX-only and leaving in Sushi 2.0. To keep using it after upgrading, install Sushi 1 side-by-side: " ++ arch_packs.v2_sushi1_install);
+    if (launch.model_dir.len == 0) {
+        inline for (comptime std.meta.tags(arch_packs.Tag)) |t| {
+            if (comptime arch_packs.coolerOptOut(t)) |o| {
+                if (model_mod.cooler_off.contains(t)) {
+                    log.warnYellow("warning: " ++ o.flag ++ " (MLX fallback) is leaving in Sushi 2.0. Drop " ++ o.flag ++ " to run on Sushi Cooler, or install Sushi 1 side-by-side: " ++ arch_packs.v2_sushi1_install);
+                }
+            }
+        }
+    }
     if (launch.loop.isRequested()) log.warnYellow(loop_spec.experimental_warning);
     const hf_cache_on = if (hosted) false else applyServerSettings(allocator, io, launch, in_process);
     if (server_state.activeKvOffloadMode().value == .on) log.warnYellow("warning: SSD KV offload is an experimental feature");
@@ -590,6 +601,7 @@ pub fn loadPrimaryCpuState(
     const model_override: model_settings_mod.Override = if (hosted) .{} else model_settings_mod.overrideFor(allocator, io, model_dir);
     load_settings.applyModelSettings(config, model_override);
     load_settings.stampLoopAvailability(io, config, model_dir);
+    if (!launch.serve_mode) cooler_side.logV2DeprecationWarning(config);
     if (!launch.loop.isRequested() and config.loop.spec.isRequested()) log.warnYellow(loop_spec.experimental_warning);
     if (effort_mod.think_effort_flag) |e| if (effort_mod.servedArms(config.model_type)) |served| {
         var choices: [std.enums.values(effort_mod.Effort).len]effort_mod.Effort = undefined;
