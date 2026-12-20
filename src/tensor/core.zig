@@ -1106,6 +1106,17 @@ fn noteDeath(store: *const Store) void {
     }
 }
 
+/// Marks `t`'s store as a state owner (`Ask.external`) so a recording's `end` does not refuse it as a
+/// leak: a persistent buffer (KV cache, QSA state) grows across a recording and outlives it. A no-op
+/// outside a recording or when the store's ask predates it.
+pub fn markStateExternal(t: *const Tensor) void {
+    if (t.store.plan_gen != 0 and t.store.plan_gen == recording.gen) {
+        if (plan.session.recorder) |rec| {
+            if (t.store.plan_ref < rec.asks.items.len) rec.asks.items[t.store.plan_ref].external = true;
+        }
+    }
+}
+
 /// The made-up bytes a dry recording's classified readbacks read (`hostResult`): zeros, or a ramp of distinct words.
 pub const Fill = enum { zeros, ramp };
 

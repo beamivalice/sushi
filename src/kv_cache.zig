@@ -1864,6 +1864,10 @@ pub const KVCache = struct {
         } else if (ring) try mlx_pages.ringBuffer(&buf_shape, dtype, s) else try mlx_pages.inPlaceBuffer(&buf_shape, dtype, s);
         buf.deinit();
         buf.* = new_buf;
+        // A grown KV buffer is a state owner: it outlives the recording, so mark it external (the Cooler
+        // `grownBuffer` join and `inPlaceBuffer` mark their own; this covers the concatenated join too).
+        const c = @import("tensor/core.zig");
+        if (c.isOurs(buf.array)) c.markStateExternal(c.of(buf.array));
     }
 
     /// Replace `buf` with a fresh `cap`-row buffer holding rows `[drop, offset)`

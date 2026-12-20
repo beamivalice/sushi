@@ -553,7 +553,7 @@ fn runOneDryProbe(xfm: *Trunk, p: *Plans, gpa: std.mem.Allocator, probe: Probe, 
     return rec.end() catch |e| {
         if (e == error.PlanEscape) {
             const at = rec.escape.?;
-            log.err("[qwen4-plan] PlanEscape in {t} rows={d} n={d} at ordinal {d} ({d} B)\n", .{ probe.kind, probe.rows, probe.n, at, rec.asks.items[at].bytes });
+            log.err("[qwen4-plan] PlanEscape in {t} rows={d} n={d} at ordinal {d} ({d} B, host={}, external={})\n", .{ probe.kind, probe.rows, probe.n, at, rec.asks.items[at].bytes, rec.asks.items[at].host, rec.asks.items[at].external });
         }
         return e;
     };
