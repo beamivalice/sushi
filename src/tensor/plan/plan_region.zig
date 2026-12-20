@@ -166,24 +166,20 @@ pub const Fit = struct {
     /// to the exact region (`cold` + primary shadow if diverted, or primary-only otherwise — never matching an
     /// unrelated live cold-band shadow at the same offset) and restores scalar state keeping list capacities intact.
     pub fn untake(f: *Fit, gpa: std.mem.Allocator, at: u64, len: u64, mark: u64, prev: Fit) void {
-        if (f.cold.shadows.items.len > prev.cold.shadows.items.len) {
-            const sh = f.cold.shadows.pop().?;
-            _ = f.cold.shadow_at.remove(sh.band_at);
-            const d_lo = f.cold.cap - (sh.band_at + sh.len);
-            const d_hi = f.cold.cap - sh.band_at;
-            if (f.cold.gaps.ensureUnusedCapacity(gpa, 1)) |_| {
-                const cold_len = giveCore(&f.cold.gaps, &f.cold.top, &f.cold.top_mark, &f.cold.top_mark_lo, &f.cold.top_mark_hi, d_lo, d_hi, mark);
-                if (cold_len > f.cold.max_gap_len) f.cold.max_gap_len = cold_len;
-            } else |_| {}
-            if (f.gaps.ensureUnusedCapacity(gpa, 1)) |_| {
-                const pri_len = giveCore(&f.gaps, &f.top, &f.top_mark, &f.top_mark_lo, &f.top_mark_hi, sh.pri_at, sh.pri_at + sh.len, sh.pri_mark);
-                if (pri_len > f.max_gap_len) f.max_gap_len = pri_len;
-            } else |_| {}
-        } else {
-            if (f.gaps.ensureUnusedCapacity(gpa, 1)) |_| {
-                const given = giveCore(&f.gaps, &f.top, &f.top_mark, &f.top_mark_lo, &f.top_mark_hi, at, at + len, mark);
-                if (given > f.max_gap_len) f.max_gap_len = given;
-            } else |_| {}
+        _ = gpa;
+        // Reversing the last take needs no growth: an exact fit freed a slot, a split merges
+        // right, and a top bump retracts the top (popping any skipped hot range).
+        if (len > 0) {
+            if (f.cold.shadows.items.len > prev.cold.shadows.items.len) {
+                const sh = f.cold.shadows.pop().?;
+                _ = f.cold.shadow_at.remove(sh.band_at);
+                const d_lo = f.cold.cap - (sh.band_at + sh.len);
+                const d_hi = f.cold.cap - sh.band_at;
+                _ = giveCore(&f.cold.gaps, &f.cold.top, &f.cold.top_mark, &f.cold.top_mark_lo, &f.cold.top_mark_hi, d_lo, d_hi, mark);
+                _ = giveCore(&f.gaps, &f.top, &f.top_mark, &f.top_mark_lo, &f.top_mark_hi, sh.pri_at, sh.pri_at + sh.len, sh.pri_mark);
+            } else {
+                _ = giveCore(&f.gaps, &f.top, &f.top_mark, &f.top_mark_lo, &f.top_mark_hi, at, at + len, mark);
+            }
         }
         const gaps = f.gaps;
         const cold_gaps = f.cold.gaps;
@@ -1877,4 +1873,42 @@ test "region: Walk flat places tracks mixed scratch, host, and external asks acr
     try testing.expectEqual(2 * page, split.band);
     try testing.expectEqual(5 * page, split.scratch);
     try testing.expectEqual(page, split.host);
+}
+
+test "plan_region: Fit.untake under allocator OOM unwinds cold.gaps branch 2b without aliasing" {
+    const gpa = testing.allocator;
+    const cap = 8192;
+    const len = 256;
+    var f: Fit = .{
+        .top_mark = 3,
+        .top_mark_hi = 2 * len,
+        .high = 2 * len,
+        .cold = .{
+            .cap = cap,
+            .top = 2 * len,
+            .top_mark = 1,
+            .top_mark_lo = 2 * len,
+            .top_mark_hi = 3 * len,
+            .high = 3 * len,
+            .max_gap_len = len,
+        },
+    };
+    defer f.deinit(gpa);
+    f.cold.gaps = try .initCapacity(gpa, 2);
+    f.cold.gaps.appendAssumeCapacity(.{ .lo = 0, .hi = len, .mark = 3 });
+
+    const prev = f;
+    const taken = try f.takePreferColdBand(gpa, len, 1, cap, len, cap / 8);
+    try testing.expectEqual(cap - 4 * len, taken.at);
+    try testing.expectEqual(f.cold.gaps.capacity, f.cold.gaps.items.len);
+
+    var oom = testing.FailingAllocator.init(gpa, .{ .fail_index = 0, .resize_fail_index = 0 });
+    f.untake(oom.allocator(), taken.at, len, taken.mark, prev);
+    try testing.expectEqual(prev.cold.top, f.cold.top);
+    for (f.cold.gaps.items) |gap| try testing.expect(gap.hi < f.cold.top);
+
+    // At mark 2 the skipped range is cold. A stale gap would hand out the same bytes as the next top bump.
+    const a = try f.takePreferColdBand(gpa, len, 2, cap, len, cap / 8);
+    const b = try f.takePreferColdBand(gpa, len, 2, cap, len, cap / 8);
+    try testing.expect(a.at + len <= b.at or b.at + len <= a.at);
 }
