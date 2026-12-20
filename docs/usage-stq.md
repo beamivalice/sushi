@@ -1,5 +1,7 @@
 # Quantizing Any Tensor to STQ (`bento quant` / `verify` / `dequant`)
 
+Index: [AGENTS.md](../AGENTS.md#docs-index). Related: [encoder](encoder.md), [pack-format](pack-format.md), [engine-exl3-encoder](engine-exl3-encoder.md).
+
 `bento` is the standalone zero-MLX Zig+Metal converter shipped beside `sushi`. Its `quant`, `verify`, and `dequant` subcommands convert arbitrary `.safetensors` files or sharded directories to and from **Sushi Trellis Quant (STQ)** with no model-architecture assumptions. Run `bento <command> --help` for per-command flags.
 
 ## Quickstart

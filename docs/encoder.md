@@ -1,9 +1,11 @@
 # Encoder: `bento`
 
-Standalone zero-MLX Zig+Metal converter and tuner (`src/bento_main.zig`, `src/encoder/cli.zig`) turning source
+Standalone zero-MLX Zig+Metal converter and tuner (`src/bento_main.zig`, `src/bento/cli.zig`) turning source
 checkpoints into Sushi STQ/FAST6/FAST8 packs, folding adapters, quantizing generic `.safetensors`, and running E2E KL
-tuning. The on-disk contract is [pack-format](pack-format.md); the numerical core is
-[engine-exl3-encoder](engine-exl3-encoder.md).
+tuning. Organized as an acyclic 5-layer DAG under `src/bento/{core,codecs,pipeline,arch,tune}/` (verified by
+`python3 scripts/bento_dag.py --bento-dag`), with `src/bento/tune/*.zig` compiled into a standalone parallel object
+(`bento_tune.o`, C-ABI seam `sushi_bento_tune_run` in `src/bento/tune_unit.zig`) linked into `bento`. The on-disk
+contract is [pack-format](pack-format.md); the numerical core is [engine-exl3-encoder](engine-exl3-encoder.md).
 
 Index: [AGENTS.md](../AGENTS.md#docs-index). Related: [quality-kld](quality-kld.md),
 [engine-expert-streaming](engine-expert-streaming.md), [flags](flags.md).
@@ -49,7 +51,7 @@ bento pack --model <source dir> --out <pack dir> [options]
 | `--drafter-experts-k <K>` | `2` | DeepSeek-V4.1 only (`DrafterExpertsKDsv41Only`): DSpark routed experts on PAIR1 grid `1.5..4` in `0.125` steps |
 | `--window <12..16>` | `16` | SPEC1 trellis search window |
 | `--pair1-window <16\|18\|16+18\|auto>` | `16` | PAIR1 window (`18` requires `K2.75..4`; `16+18`/`auto` uses W16 through `K2.875` and W18 from `K3` per bank) |
-| `--calib <file>` | built-in mix | Calibration text (default: 64k tokens, half WikiText-103 raw, half `src/encoder/calib/code.txt`) |
+| `--calib <file>` | built-in mix | Calibration text (default: 64k tokens, half WikiText-103 raw, half `src/bento/calib/code.txt`) |
 | `--calib-tokens <n>` | `65536` | Calibration token count (`>= 2048`) |
 | `--calib-ids <file>`, `--calib-windows <file>` | none | Pre-tokenized u32 LE ids + JSON `lengths` array; replaces `--calib` |
 | `--capture <dir>` | none | DeepSeek-V4.1 (required), Hy4-Flash, and Step-5: `calib/` directory of a layer-major capture |
@@ -83,7 +85,7 @@ Invalid flags, unsearchable rates, missing `--rate-plan` (`RatePlanFileMissing`)
 
 On the generic driver (Qwen4), routed experts (`layer-{L}.safetensors`) and MTP experts (`mtp-0.safetensors`) are
 written as STQ (`pair1` or `spec1`); the trunk (`model-trunk-{N}.safetensors`) is written as MLX-compatible affine
-(default 8-bit group 64, pure-Zig SIMD `src/encoder/affine.zig`), the n-gram table as 4-bit group-32
+(default 8-bit group 64, pure-Zig SIMD `src/bento/codecs/affine.zig`), the n-gram table as 4-bit group-32
 `ngram_table.bin`, and `model.safetensors.index.json` + `config.json` last.
 
 Every expert shard carries engine stamps (`format`, `k`, `codebook`, `window`, plus `tile_order` for pair-major) and
@@ -117,14 +119,14 @@ routed shards, SPEC1 trunk shards, and `pack_revision` stamps.
   zero-Fisher RMS unless paired with `--fisher-dir --fisher-down-only`). Both modes exclude DSpark and trunk.
 - `--target compensated` / `--target-boundaries`: carries or reads the BF16 layer boundaries (`boundary-LL.u16`; at 1M
   tokens, ~21 GiB per boundary, ~42 GiB while advancing; PLE reads source BF16 n-gram shards) and rounds each expert
-  toward `W* = W + a (M W - W)` where `M = (X~^T X~ + 0.01 mean diag)^-1 X~^T X` (`src/encoder/target.zig`, f64
+  toward `W* = W + a (M W - W)` where `M = (X~^T X~ + 0.01 mean diag)^-1 X~^T X` (`src/bento/codecs/target.zig`, f64
   solves; `a` ramps linearly from `0` at `<= 2560` rows to `0.2` at `>= 4 * in_dim`). Gate/up banks round before down
   banks; `EarlyDown` overlaps down Hessian/target work during gate/up waits.
 
 <a id="stq-trunk"></a>
 ### STQ trunk (`--trunk stq`)
 
-`--trunk stq --trunk-from <pack>` (`src/encoder/trunk_stq.zig`) rounds a Qwen4 pack's 128-grid trunk linears
+`--trunk stq --trunk-from <pack>` (`src/bento/arch/qwen4_trunk_stq.zig`) rounds a Qwen4 pack's 128-grid trunk linears
 (attention, GDN, shared expert) onto SPEC1 `spec1-w15` (`--trunk-k 4|5|6`, `lm_head` always K6) while copy-on-write
 cloning routed experts, routers, embedding, `ngram_table.bin`, MTP head, and vision tower. Off-grid tensors (GDN `a`/`b`
 gates, HC mixes, PLE key/value, routers, norms, embedding, MTP, vision) stay as stored. Writes
@@ -135,7 +137,7 @@ Verify with `tests/verify_qwen_stq_trunk.py <base> <new>`.
 <a id="gptq-trunk"></a>
 ### GPTQ trunk (`--trunk gptq`)
 
-Rounds every trunk linear layer-by-layer in its affine format (`src/encoder/gptq.zig`: per-row/group bf16 scale+bias,
+Rounds every trunk linear layer-by-layer in its affine format (`src/bento/codecs/gptq.zig`: per-row/group bf16 scale+bias,
 left-to-right column rounding with error feedback through damped inverse Gram `0.01 * mean(diag)`, blocks of 128) in
 execution order: pass A (attention half), pass B (MLP HC + shared gate/up + routed gate/up rows), pass C (shared down +
 routed down rows), then final mixer and `lm_head`. Grams accumulate every fourth 8192-token forward batch via
@@ -143,10 +145,10 @@ routed down rows), then final mixer and `lm_head`. Grams accumulate every fourth
 
 ## Calibration, Hessians, and operational tuning
 
-- **Calibration (`calib.zig`):** default 64k tokens (2048-token windows, no chat template): half WikiText-103 raw
-  (downloaded once into `~/.sushi/cache` with pinned SHA-256) and half `src/encoder/calib/code.txt`.
+- **Calibration (`core/calib.zig`):** default 64k tokens (2048-token windows, no chat template): half WikiText-103 raw
+  (downloaded once into `~/.sushi/cache` with pinned SHA-256) and half `src/bento/calib/code.txt`.
   `--calib-ids`/`--calib-windows` digest as SHA-256 of LE `i32` ids + LE `i64` window lengths.
-- **Hessian rotation and Gram backends (`hessians.zig`):** Hessians are rotated into the Hadamard basis in f64 (f32
+- **Hessian rotation and Gram backends (`pipeline/hessians.zig`):** Hessians are rotated into the Hadamard basis in f64 (f32
   GPU rotation perturbed eigenvalues by `±2.5%` of mean diagonal, comparable to the `0.025` damping) and factored via a
   blocked Zig Cholesky (never Accelerate `dpotrf_`). Experts with `< hessian_min_rows` (64) rows fall back to `H = I`.
   - Default ordinary routed captures form FP32 Grams on CPU via Accelerate (up to 8 single-threaded workers) overlapping
@@ -157,7 +159,7 @@ routed down rows), then final mixer and `lm_head`. Grams accumulate every fourth
 - <a id="pin-pass"></a>**Pin pass (`--pin-pass`, default `64`):** `64` positions per side of the wrap matches full-pass
   (`128`) KLD within seed noise while speeding up search ~13%; verified against `exl3_encode_pinpass.safetensors`
   (`tests/dump_encoder_pinpass_fixture.py`). Any value `!= 128` is stamped as `pin_pass` and bound into the resume key.
-- <a id="float32-factor"></a>**Float32 factor (`--factor-precision 32`):** runs block-LDL on direct Metal (`gpu_factor.zig`,
+- <a id="float32-factor"></a>**Float32 factor (`--factor-precision 32`):** runs block-LDL on direct Metal (`codecs/gpu_factor.zig`,
   with diagonal retry and f64 fallback, bound into resume key). Because the default f64 host factor now runs two banks
   ahead off the GPU critical path, `64` stays the default.
 - **Thermal / concurrency note:** sustained full-model conversions hit laptop chassis thermal clamp; neither
@@ -171,7 +173,7 @@ routed down rows), then final mixer and `lm_head`. Grams accumulate every fourth
 
 ## Architecture-specific `bento pack` drivers
 
-### DeepSeek-V4.1 (`src/encoder/dsv41.zig`)
+### DeepSeek-V4.1 (`src/bento/arch/dsv41.zig`)
 
 Converts from a layer-major capture (`--capture <calib dir>`, required; no forward propagation). Writes pair-major
 routed rate groups (`model-layer-LL.safetensors`, `trellis_pm` on 16 KiB pages, PAIR1 default), SPEC1 `spec1-w15` trunk
@@ -181,7 +183,7 @@ embedding (`--embed-bits 4|8`, group 64), and DSpark stages from `dspark-in-37..
 and `.dspark/` are deleted after `config.json` publishes. `SUSHI_ENCODER_DSV41_LAYERS=0,5` converts a subset for timing.
 
 <a id="hy4-flash"></a>
-### Hy4-Flash (`src/encoder/hy4.zig`)
+### Hy4-Flash (`src/bento/arch/hy4.zig`)
 
 Writes the [Hy4-Flash STQ layout](pack-format.md#hy4-stq): pair-major PAIR1 (or SPEC1) routed rate groups
 (`model-layer-LL`, splitting source `gate_up_proj` into gate `0..I` / up `I..2I` and permuting router + correction
@@ -198,7 +200,7 @@ Same-shape trunk banks batch across layers (up to 24 GiB working memory) for GPU
 subset.
 
 <a id="step5"></a>
-### Step-5 (`src/encoder/step5.zig`)
+### Step-5 (`src/bento/arch/step5.zig`)
 
 Writes the `pair_major`-only [Step-5 STQ layout](pack-format.md#step5-stq): routed experts (`layers 3..90`, skipping
 dense `0..2`, `91`) as `trellis_pm` PAIR1/SPEC1 rate groups from 3D `bf16_split` source banks with router/bias
@@ -217,7 +219,7 @@ bento vision --pack <pack> --out <dir>
 ```
 
 Creates a copy of a Hy4-Flash or Step-5 pack whose vision tower is quantized to affine 8 in `model-vision.safetensors`
-using pure-Zig SIMD (`src/encoder/affine.zig`, bit-for-bit identical to MLX affine-8), cloning all untouched files
+using pure-Zig SIMD (`src/bento/codecs/affine.zig`, bit-for-bit identical to MLX affine-8), cloning all untouched files
 copy-on-write on the same volume (`CloneFailed` across volumes) and stamping `vision_quant` in `config.json`
 ([Hy4](pack-format.md#hy4-vision-affine8), [Step-5](pack-format.md#step5-stq)). Refusals:
 `ArchitectureNotConvertible`, `Hy4NoVisionTower` / `Step5NoVisionTower`, `VisionAlreadyAffine`, `VisionShardExists`,
@@ -225,7 +227,7 @@ copy-on-write on the same volume (`CloneFailed` across volumes) and stamping `vi
 
 ## Generic STQ (`bento quant`, `dequant`, `verify`) and `bento fold`
 
-- **`bento quant --in <file|dir> --out <file|dir>`** (`src/encoder/stq_tensor.zig`): quantizes any 2D/3D `F32`/`F16`/`BF16`
+- **`bento quant --in <file|dir> --out <file|dir>`** (`src/bento/codecs/stq_tensor.zig`): quantizes any 2D/3D `F32`/`F16`/`BF16`
   tensors (`numel >= --min-numel`, default `16384`, filtered by up to 16 `--include`/`--exclude` globs) to STQ
   (`--codebook spec1|pair1`, default `spec1`; `--k`, default `4`; `--tile-order pair-major|pack`, default `pair-major`
   on 16 KiB pages with `__pad__.<stem>.<i>`; transposes `[out, in]` unless `--no-transpose`; zero-pads to 128 multiples and
@@ -235,16 +237,16 @@ copy-on-write on the same volume (`CloneFailed` across volumes) and stamping `vi
 - **`bento dequant --in <stq> --out <file|dir> [--dtype bf16|f16|f32]`**: reconstructs STQ tensors and passes through
   others.
 - **`bento verify --in <src> --stq <stq>`**: prints per-tensor and element-weighted NMSE and compression ratio.
-- **`bento fold loop --pack <dir>`** (`dsv41_loop_fold.zig` / `qwen4_loop_fold.zig`, auto-detected from `config.json`):
+- **`bento fold loop --pack <dir>`** (`arch/dsv41_loop_fold.zig` / `arch/qwen4_loop_fold.zig`, auto-detected from `config.json`):
   folds a LoRA loop adapter into core/coda trunk banks via calibrated LDLQ (`--loop`, `--base-model`, `--calib`,
   `--out`, `--rate` default `80` = K5, `--max-tokens`, `--pin-pass` default `64`, `--expert-cache-gb` default `16`).
-- **`bento fold dspark --pack <dir> --adapter <dir>`** (`dsv41_dspark_fold.zig`): folds a DSpark LoRA adapter into a
+- **`bento fold dspark --pack <dir> --adapter <dir>`** (`arch/dsv41_dspark_fold.zig`): folds a DSpark LoRA adapter into a
   DeepSeek-V4.1 drafter (`--loop`, `--base-model`, `--grams`, `--out`, `--rate` default `80`, `--block-size`,
   `--pin-pass`).
 
 ## Mistral 5 (`pack-mistral5`, `pack-mistral5-stq`, `probe-mistral5-stq`, `vision-mistral5`, `backfill-mistral5-tokens`)
 
-- **`bento pack-mistral5 --model <source> --out <empty-dir>`**: converts a Mistral 5 checkpoint to
+- **`bento pack-mistral5 --model <source> --out <empty-dir>`** (`arch/mistral5_lossless_pack.zig`, `codecs/fast_dense.zig`, leaf `sushi_mxfp8` in `codecs/mxfp8.zig`): converts a Mistral 5 checkpoint to
   `mistral5_lossless_v1` (`--trunk-codec fast6_g1|fast8`, default `fast6_g1`; `--output-codec fast8|bf16|fast6_g1`,
   default `fast8`; `--embed-codec fast8|fast6_g1`, default `fast8`; `--vision-codec fast8|bf16`, default `fast8`;
   `--workers 1..128`, default `4`).
@@ -271,8 +273,10 @@ copy-on-write on the same volume (`CloneFailed` across volumes) and stamping `vi
 
 ## `bento tune`
 
-E2E KL tuning of selected pack tensors against a captured teacher plan (`tune_trainer.zig`; registered adapters:
-DeepSeek-V4.1 in `tune_dsv41.zig` and Mistral 5 in `tune_mistral5.zig`).
+E2E KL tuning of selected pack tensors against a captured teacher plan (`src/bento/tune/tune_trainer.zig`; registered
+adapters: DeepSeek-V4.1 in `src/bento/tune/tune_dsv41.zig` and Mistral 5 in `src/bento/tune/tune_mistral5.zig`). The
+`src/bento/tune/` domain compiles as standalone `bento_tune.o` (`src/bento/tune_unit.zig`, 1-fn C-ABI seam
+`sushi_bento_tune_run`) in parallel with `bento` and `sushi`.
 
 ```sh
 bento tune --pack pack --source source --plan capture --work work --mode preflight
@@ -298,5 +302,6 @@ bento tune --mode write --pack pack --work work --which auto --out tuned
 - **Mistral 5 notes:** pass the parent of `calib/` to `--plan`; requires PAIR1 + FAST6-G1 pack and original source.
   Checkpoints 3 residual streams per mixer block, detaches the hard indexer shortlist, and tiles frozen-head teacher/student
   KL by `--head-chunk`. Sparse MQA processes up to 512 query rows/dispatch; indexer scores `<= 128 MiB` at a time.
-- **Adding an adapter:** implement `ArchAdapter` (`tune_types.zig`) in one `src/encoder/tune_<arch>.zig` file and
-  register its opener in `tune_trainer.zig`, `src/encoder/root.zig`, and `build.zig`.
+- **Adding an adapter:** implement `ArchAdapter` (`tune/tune_types.zig`) in one `src/bento/tune/tune_<arch>.zig` file
+  (importing only `core/` and `tune/`, verified by `scripts/bento_dag.py --bento-dag`) and register its opener in
+  `tune/tune_trainer.zig`, `src/bento/root.zig`, and `build.zig` (`test-host-encoder` filter list).

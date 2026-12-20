@@ -1,7 +1,7 @@
 # DeepSeek-V4.1 serving memory plan (superseded)
 
 > [!NOTE]
-> **Status: Completed and superseded.** Pieces 1–6 from this original pre-Cooler proposal shipped and have since been superseded on default **Sushi Cooler** by closed-form `static_bill` (`dsv41_bill.ledgerTerms`), D97 `ArenaHost` static arenas with `.within_wide` tail-aliasing (`dsv41_plan.zig`), and unified `--memory-budget-gb` budgeting (`src/billing/budget.zig`).
+> **Status: Completed and superseded.** Pieces 1–6 from this original pre-Cooler proposal shipped and have since been superseded on default **Sushi Cooler** by closed-form `static_bill` (`dsv41_bill.ledgerTerms`), D97 `ArenaHost` static arenas with `.within_wide` tail-aliasing (`dsv41_plan.zig`, `dsv41-halves-v4`), and composable `--memory-budget-gb` + `--weight-budget-gb` budgeting (`src/billing/budget.zig`).
 >
 > **Current reference:** [dsv41-memory](dsv41-memory.md) and [dsv41-arch](dsv41-arch.md).
 

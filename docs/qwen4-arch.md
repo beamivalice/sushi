@@ -29,7 +29,7 @@ affine/MXFP4 packs, and `--drafter` DFlash2 loads fall back to MLX via `qwen4_co
 | `src/qwen4/qwen4_state.zig` | `State` in `Trunk.arch_state.qwen4` (n-gram model, mixer, MTP head, QSA consts/pooled rope, GDN constants, compiled closures, persistent SSM group; `State.init`) and `Ctx` in `ForwardCtx.arch_ctx.qwen4` (M-RoPE table, QSA mask/blocks/arms, head entry, pending PLE rows, stream capture) |
 | `src/qwen4/qwen4_exp.zig` | Host PLE: n-gram hash (splitmix multipliers, per-head primes, EOS-segment shifts) + direct `F_NOCACHE=1` `ngram_table.bin` / sharded BF16 row gather (2/3/4/5/6/8-bit or raw BF16) over shared `engram_store.BatchPool` and `RowCache` |
 | `src/hc_prefill.zig` | Fused hyper-connection norm/mix prefill kernels (chunk width as a scalar input, never a template; also serves `B=17..64, S=1` batched decode on NAX) |
-| `src/qwen4/qwen4_offload.zig` / `qwen4_slab_layout.zig` | Cooler SSD KV-offload runtime bridging `MTLSharedEvent` sync (`src/tensor/api.zig`) with `kv_offload.Manager`: one contiguous 16 KiB-paged `MTLStorageModeShared` slab pool shared across trunk QSA, MTP head, and Looped extra-pass QSA layers with a `W_INFLIGHT = 32` remapped-block indirection ring |
+| `src/qwen4/qwen4_offload.zig` / `qwen4_slab_layout.zig` | Cooler SSD KV-offload runtime bridging `MTLSharedEvent` sync (`src/tensor/api.zig`) with `kv_offload.Manager`: one contiguous 16 KiB-paged `MTLStorageModeShared` slab pool shared across trunk QSA, MTP head, and Looped extra-pass QSA layers with a `W_INFLIGHT = 32` remapped-block indirection ring (`endRequest` always closes the offload session and clears slot/MTP state even on commit error; `qwen4_plan.envelopeKeyForOffload` keys on `lookahead_k`, `lookahead_rows`, and `mtp_layer_ord != null`) |
 | `src/trunk_stq.zig`, `src/exl3/trunk.zig` | Trellis trunk banks: loader (`load`), one-launch stacking (`fuse`, `sharedProject`), and matmul (`exl3/trunk.zig`, re-exported by `trunk_stq`) |
 | `src/mtp.zig`, `src/qwen4/qwen4_cost_profile.zig` | Shared MTP machinery (depth caps, coarse draft rerank, cost profiles); head in `qwen4_mtp.zig`, STQ/G17 cost surfaces and pack fingerprint in `qwen4_cost_profile.zig` ([engine-mtp](engine-mtp.md)) |
 | `src/qwen4/qwen4_load.zig`, `src/qwen4/qwen4_sched.zig`, `src/qwen4/arch.zig` | Load hooks (PLE-excluded resident BF16 billing, PLE placement, verify warm-up, fused BF16 key map/delta norms), scheduler hooks (joined row caps, packed prefill, prefix flush), and kernel arms (`kernels`) |
@@ -131,7 +131,7 @@ affine/MXFP4 packs, and `--drafter` DFlash2 loads fall back to MLX via `qwen4_co
 - When RAM holds the table plus 32 GiB headroom, the loader can `mmap` and warm the OS page cache, suppressing
   `RowCache`; downgrading back to direct `pread` restores the resolved cap. `QWEN4_PLE_PREFETCH_PREFILL=0` forces
   serial `pread`.
-- The n-gram hash uses the text config's EOS (`ngram_eos`). `SUSHI_NGRAM_BF16_DIR=<hf checkpoint>` overrides any pack
+- The n-gram hash uses the text config's EOS (`ngram_eos`) and enforces `MAX_NGRAM_VOCAB_BASE = 1 << 30` (plus signed `i64` row/offset bounds). `SUSHI_NGRAM_BF16_DIR=<hf checkpoint>` overrides any pack
   with the original BF16 n-gram table so `sushi kld compare` isolates PLE quantization cost.
 
 <a id="dflash2"></a>
@@ -238,8 +238,8 @@ selected via `--loop <dir>` / `--loop-depth <T>`. Inactive or `depth == 1` takes
   - `qwen4_prefix.zig` salts the SSD namespace with `LoopKey{ depth, digest }` (`diskLayoutKey`) and packs/unpacks
     extra-pass states on RAM and SSD checkpoints. Streamed packs publish the expanded visit schedule via
     `expert_stream.setVisitSchedule` (`src/loop_bundle.zig`).
-- **Refusals**: `qwen4_flags.refusal` rejects `--loop` with legacy MLX (`--qwen-mlx-engine` / `qwen_cooler: false`),
-  non-Cooler formats, `--drafter`, `--tp`, or invalid `--loopcd-*` / `--loop-depth` combinations.
+- **Refusals & reconfig**: `qwen4_flags.refusal` rejects `--loop` with legacy MLX (`--qwen-mlx-engine` / `qwen_cooler: false`),
+  non-Cooler formats, `--drafter`, `--tp`, or invalid `--loopcd-*` / `--loop-depth` combinations (`probeLoop` validates `qwen4_loop.refusal` before planning; `arch.reconfigLoopParams` refreshes live + folded digests and refuses non-finite `exit_cos`).
 
 ## Oracle and fixtures
 

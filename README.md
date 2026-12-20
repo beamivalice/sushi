@@ -106,7 +106,7 @@ the largest multiple of 8192 tokens that fits, at 8-bit / 4-bit KV, with 256 MiB
 † At `--qwen-gdn 16` (bf16 GatedDeltaNet state), which the 16 and 24 GB Qwen4-35B-A3B and 32, 48 and 64 GB Qwen3.8 launch lines use. The f32 default gives
 less: 192k / 288k at 48 GB, and 480k / 800k (Sushi-STQ-2.75bpw) at 64 GB. On smaller Macs, `Qwen4-35B-A3B-Sushi-STQ-2.25bpw` (11.85 GiB resident weights; 13.08 GiB model bill at a 512-row chunk) streams on 16 GB Macs (`--memory-budget-gb 10`) and fits resident on 24 GB (up to 425k context in 20 GiB without vision), `Qwen4-35B-A3B-Sushi-STQ-3bpw` fits up to 49.5k tokens in an 18 GiB budget on 24 GB (468k in 24 GiB on 32 GB), and `Qwen4-35B-A3B-Sushi-STQ-4bpw` runs 128k+ on 32 GB.
 
-‡ DeepSeek-V4.1-Flash streams its routed experts from the SSD on 64, 96 and 128 GB Macs (`2.7bpw` loads resident on 256 GB Macs at up to 1M context). `1.75bpw` runs 1M by default on a 128 GB Mac (108 GiB weights-only default; pass `--memory-budget-gb <n[.d]>` to set a total RAM cap, or legacy weights-only `--ssd-budget-gb 108`) with `sudo sysctl iogpu.wired_limit_mb=125000 vm.global_user_wire_limit=131072000000 vm.user_wire_limit=131072000000` and on a 96 GB Mac (80 GiB weights-only default) with `sudo sysctl iogpu.wired_limit_mb=93000 vm.global_user_wire_limit=97517568000 vm.user_wire_limit=97517568000` ([usage](docs/usage.md#deepseek-launch)). Always raise the two user-wire limits with the GPU limit: without them the system slows down and can become unresponsive.
+‡ DeepSeek-V4.1-Flash streams its routed experts from the SSD on 64, 96 and 128 GB Macs (`2.7bpw` loads resident on 256 GB Macs at up to 1M context). `1.75bpw` runs 1M by default on a 128 GB Mac (108 GiB weights-only default; pass `--memory-budget-gb <n[.d]>` for total RAM, optionally paired with `--weight-budget-gb <n[.d]>` to cap weights + expert cache, or legacy alias `--ssd-budget-gb 108`) with `sudo sysctl iogpu.wired_limit_mb=125000 vm.global_user_wire_limit=131072000000 vm.user_wire_limit=131072000000` and on a 96 GB Mac (80 GiB weights-only default) with `sudo sysctl iogpu.wired_limit_mb=93000 vm.global_user_wire_limit=97517568000 vm.user_wire_limit=97517568000` ([usage](docs/usage.md#deepseek-launch)). Always raise the two user-wire limits with the GPU limit: without them the system slows down and can become unresponsive.
 
 On 64 GB and 96 GB Macs, DeepSeek-V4.1-Flash STQ 2.7bpw streams with `--expert-cache-bias`: see [Running DeepSeek-V4.1-Flash on 64 GB and 96 GB Macs](docs/dsv41-64gb-mac.md), a guide by [Samuel Reed (@STRML)](https://github.com/STRML), who also contributed the DeepSeek prefetch fixes in [PR #128](https://github.com/beamivalice/sushi/pull/128).
 
@@ -120,9 +120,10 @@ Its Engram tables stay on the SSD.
 
 A pack bigger than your Mac's GPU memory can still run: `--memory-budget-gb N[.d]` keeps total RAM (resident weights,
 expert cache, streaming scratch, and planned serving/KV overhead) within `N` GiB and reads the rest from the SSD as it
-runs, with the same answers and lower speed (the older weights-only `--ssd-budget-gb` flag is deprecated and removed in
-Sushi 2.0). Which pack to pick for your Mac, what the GPU limit is, how to size the budget and when streaming is worth
-it, with measured examples: [Choosing a pack and streaming](docs/usage-streaming.md).
+runs, with the same answers and lower speed. Pair it with `--weight-budget-gb W[.d]` (`W <= N`) to cap weights + expert
+cache separately and reserve `N - W` GiB for KV and prefill chunks (the older `--ssd-budget-gb` flag stays as a
+backwards-compatible alias for `--weight-budget-gb`). Which pack to pick for your Mac, what the GPU limit is, how to
+size the budget and when streaming is worth it, with measured examples: [Choosing a pack and streaming](docs/usage-streaming.md).
 
 ### Running on a 16 GB Mac (streaming Qwen4-35B-A3B 2.25bpw)
 

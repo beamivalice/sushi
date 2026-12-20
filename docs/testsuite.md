@@ -40,13 +40,13 @@ Every test has exactly one purpose; anything else is deleted.
 Builds with `build_options.host_tier = true` (zero MLX linkage: live GPU reads in `src/gpu_mem.zig` panic; `src/nax_gate.zig` NAX probes return false) and runs `zig build lint` first:
 
 - **3 shared host buckets** (`host_buckets` in `build/test_plan.zig`, also run in `zig build test` and listed in `zig-out/test-plan.json`): `test-host-text` (`src/tests_host_text.zig`), `test-host-bills` (`src/tests_host_bills.zig`, carries each arch's `pub const host_tests` from `src/<arch>/arch_tests.zig` plus every `*_bill.zig` via `*_bill.test.`), and `test-host-core` (`src/tests_host_core.zig`). Selected by exact `<dotPrefix>test.` prefixes (`buildHostSelection`). Live-GPU bill tests live in `src/billing/bills_live_test.zig` (or `<arch>_bill_test.zig`) in the MLX tier.
-- **2 standalone host binaries** (also in `zig build test` and `test-plan.json`): `test-host-device` (`src/device.zig`) and `test-host-webp` (`src/webp/root.zig`).
-- **2 host-only binaries** (run in `test-host`, not duplicated in `test` because `test-encoder` and `test-exl3-format` cover them): `test-host-encoder` (explicit CPU-only `cpu_filters` subset of `src/encoder`, keeping `pair_kernel:`, `hessians_cpu:`, `metal_search_cpu:`, Hessian/Fisher/embedding/tune/PAIR1/Mistral 5 dead-bank CLI checks CPU-only) and `test-exl3-policy-host` (`src/exl3/policy.zig`).
+- **3 standalone host binaries** (also in `zig build test` and `test-plan.json`): `test-host-device` (`src/device.zig`), `test-host-webp` (`src/webp/root.zig`), and `test-host-mxfp8` (`src/bento/codecs/mxfp8.zig`, `sushi_mxfp8` leaf module).
+- **2 host-only binaries** (run in `test-host`, not duplicated in `test` because `test-encoder` and `test-exl3-format` cover them): `test-host-encoder` (explicit CPU-only `cpu_filters` subset of `src/bento`, keeping `pair_kernel:`, `hessians_cpu:`, `metal_search_cpu:`, Hessian/Fisher/embedding/tune/PAIR1/Mistral 5 dead-bank CLI checks CPU-only) and `test-exl3-policy-host` (`src/exl3/policy.zig`).
 - `zig build build-encoder-nomlx` compiles `zig-out/tests/test-encoder-nomlx` (`enable_mlx=false`, zero `libmlxc` linkage) without running it; `zig build test-encoder-nomlx` builds and runs it.
 
 ### Full suite (`zig build test`)
 
-Runs `lint`, the 5 shared host binaries, the **14 MLX domain binaries** (`test_domains` in `build/test_plan.zig`), the **3 EXL3 binaries** (`exl3_test_bins`), `test-encoder` (defaults to `-Dencoder-no-mlx=true`), and `test-sushibar` (`src/sushibar_main.zig`, AppKit views, no MLX) — **86 run steps** in `zig-out/test-plan.json`:
+Runs `lint`, the 6 shared host binaries, the **14 MLX domain binaries** (`test_domains` in `build/test_plan.zig`), the **3 EXL3 binaries** (`exl3_test_bins`), `test-encoder` (defaults to `-Dencoder-no-mlx=true`; print-only tune microbenches in `src/bento/tune/tune_{m5_nax,nax,ops}.zig` are gated behind `SUSHI_RUN_TUNE_BENCH=1`), and `test-sushibar` (`src/sushibar_main.zig`, AppKit views, no MLX) — **87 run steps** in `zig-out/test-plan.json`:
 
 | binary | root / scope | run steps (`SUSHI_TEST_SELECT` splits) |
 |---|---|---|
@@ -97,19 +97,20 @@ A test's model is its folder. Snapshot from `python3 tests/suite_guards.py --map
 
 | folder | model | test files | host | gpu | pack | cpu | tests |
 |---|---|---|---|---|---|---|---|
-| `src/` | shared (every model) | 262 | 1860 | 389 | 295 | 2855 | 5399 |
+| `src/` | shared (every model) | 263 | 1870 | 394 | 295 | 2861 | 5420 |
 | `src/exl3/` | shared (the sushi_exl3 module) | 20 | 0 | 54 | 100 | 230 | 384 |
-| `src/encoder/` | shared (the encoder, `-Dmodel=enc`) | 59 | 34 | 91 | 51 | 486 | 662 |
-| `src/dsv41/` | dsv41 | 52 | 161 | 304 | 202 | 252 | 919 |
+| `src/bento/` | shared (the encoder, `-Dmodel=enc`) | 61 | 33 | 88 | 53 | 492 | 666 |
+| `src/dsv41/` | dsv41 | 52 | 173 | 313 | 204 | 262 | 952 |
 | `src/glm5/` | glm5 | 60 | 17 | 149 | 64 | 151 | 381 |
 | `src/hy4flash/` | hy4flash | 50 | 20 | 244 | 83 | 135 | 482 |
 | `src/mimo2/` | mimo2 | 20 | 5 | 19 | 24 | 90 | 138 |
-| `src/mistral5/` | mistral5 | 30 | 70 | 51 | 1 | 110 | 232 |
-| `src/qwen4/` | qwen4 | 50 | 125 | 281 | 133 | 352 | 891 |
+| `src/mistral5/` | mistral5 | 31 | 77 | 56 | 2 | 128 | 263 |
+| `src/qwen4/` | qwen4 | 50 | 128 | 284 | 133 | 365 | 910 |
 | `src/step5/` | step5 | 33 | 31 | 62 | 13 | 62 | 168 |
-| total | | 636 | 2323 | 1644 | 966 | 4723 | 9656 |
+| total | | 640 | 2354 | 1663 | 971 | 4776 | 9764 |
 
-- **Arch-test scope (`arch-test-scope`):** Enforced by `scripts/lint/arch_test_scope.zig` during `zig build lint` (verified by `tests/test_lint.sh`). Any test naming an arch (`qwen`, `mimo`, `glm`, `dsv41`/`deepseek`, `hy4`/`hy_v4`, `step5`/`step-5`/`step_5`, or any discovered `src/<arch>/`) must live in `src/<arch>/` or be allowlisted in `tests/guards/lint.allow` (`src/encoder/` exempt).
+- **Arch-test scope (`arch-test-scope`):** Enforced by `scripts/lint/arch_test_scope.zig` during `zig build lint` (verified by `tests/test_lint.sh`). Any test naming an arch (`qwen`, `mimo`, `glm`, `dsv41`/`deepseek`, `hy4`/`hy_v4`, `step5`/`step-5`/`step_5`, or any discovered `src/<arch>/`) must live in `src/<arch>/` or be allowlisted in `tests/guards/lint.allow` (`src/bento/` exempt).
+- **Bento 5-layer DAG (`scripts/bento_dag.py --bento-dag`):** Statically checks `src/bento/{core,codecs,pipeline,arch,tune}/` for zero cycles (SCCs `> 1`), zero upward layer edges, zero cross-arch imports, and `tune_unit.zig` closure within `core/` + `tune/`.
 - **Shell guard (`tests/shell_guards.py`, tested by `tests/test_shell_guards.py`):** Refuses early-exit pipe readers (`grep -q`/`-m N`, `head`, `sed` `q`, `awk` `exit`) under `set -o pipefail` in `tests/` and `scripts/` (and `tests/lib/`) to avoid SIGPIPE 141 failures, and refuses shebang scripts not committed as `100755` (sourced files carry `# sushi-test: tier=lib`).
 - **Arch seam:** Enforced by the type system via `tests/test_arch_drop.sh` ([engine-arch-seam](engine-arch-seam.md)).
 
@@ -158,7 +159,7 @@ A test's model is its folder. Snapshot from `python3 tests/suite_guards.py --map
 | host files only (chat, parsers, grammar, tokenizer, pure planners) | `zig build test-host` |
 | one arch's product code | `zig build test -Dmodel=<qwen4\|mimo2\|glm5\|dsv41\|hy4flash\|step5\|mistral5>` + touched live scripts (`tests/run.sh --tier live --model <arch> --only <glob>`) |
 | one arch's test files only | `zig build test -Dmodel=<arch> -Dtest-step=test-<step>` (`test-deepseek` for `dsv41`), plus `-Dtest-filter=` for one test |
-| `src/exl3` or `src/encoder` only | `zig build test -Dmodel=exl3` or `-Dmodel=enc` |
+| `src/exl3` or `src/bento` only | `zig build test -Dmodel=exl3` or `-Dmodel=enc` |
 | broad shared area | `-Dmodel=` or `-Dtest-filter=` (stays parallel) |
 | docs or test scripts only | `tests/run.sh --check` and touched scripts (no Zig build) |
 | landing on `main` | matching row above with tiny fixtures (`source tests/lib/fixture_envs.sh`), `zig build -Doptimize=ReleaseFast`, `tests/hermetic_guards.sh`, and touched scripts |
@@ -174,7 +175,7 @@ Compare full-suite test totals against the previous full run: an unexplained dro
 2. `zig build install lint ubench test-build test-plan -Doptimize=ReleaseFast`,
 3. `zig build test -Doptimize=ReleaseFast --summary all` with `tests/lib/fixture_envs.sh`, `-Dtest-log`, `--maxrss` (default budget: 192 GiB on >= 256 GiB, 144 GiB on >= 192 GiB, 72 GiB on >= 96 GiB, 20 GiB + `-j8` on >= 32 GiB), `-Dtest-profile` (`>= 144` -> `200g`, `>= 64` -> `80g`, `< 64` -> `32g`), and `-Dfixture-cut=true` when `QWEN4_TEST_MODEL` is set.
 
-`tests/lib/test_log.py` streams results and prints the per-step table, 10 slowest tests, any `parts skipped` tests, and failure blocks. `--continue <prior-ref>` keys each step via `tests/lib/test_keys.py` (Mach-O code/data without UUID/signature/symtab, step env, `sushi.metallib` + `src/tensor/metallib/*.h`, OS/chip, `lib/mlx`, tracked fixtures under `src/**/fixtures/**`, `src/encoder/calib/**`, `tests/fixtures/**`, and fixture dirs) and skips unchanged completed steps via `-Dtest-skip-step`; `version_options` is wired only into `sushi`, `test-host-core`, and `test-server`, keeping other test binaries reusable across version bumps. Green writes `~/.sushi/runs/gate/<sha>.json` (and `<sha>.logs/tests.tsv`, `step-keys.tsv`), which `./release.sh` requires for `origin/main` before dispatching `.github/workflows/release.yml` (which verifies the gated commit SHA, builds from pins, runs staged-MLX smoke and `tests/test_no_local_paths.sh`, signs, and packages; `--dry-run` needs no gate record).
+`tests/lib/test_log.py` streams results and prints the per-step table, 10 slowest tests, any `parts skipped` tests, and failure blocks. `--continue <prior-ref>` keys each step via `tests/lib/test_keys.py` (Mach-O code/data without UUID/signature/symtab, step env, `sushi.metallib` + `src/tensor/metallib/*.h`, OS/chip, `lib/mlx`, tracked fixtures under `src/**/fixtures/**`, `src/bento/calib/**`, `tests/fixtures/**`, and fixture dirs) and skips unchanged completed steps via `-Dtest-skip-step`; `version_options` is wired only into `sushi`, `test-host-core`, and `test-server`, keeping other test binaries reusable across version bumps. Green writes `~/.sushi/runs/gate/<sha>.json` (and `<sha>.logs/tests.tsv`, `step-keys.tsv`), which `./release.sh` requires for `origin/main` before dispatching `.github/workflows/release.yml` (which verifies the gated commit SHA, builds from pins, runs staged-MLX smoke and `tests/test_no_local_paths.sh`, signs, and packages; `--dry-run` needs no gate record).
 
 ## Integration scripts
 
