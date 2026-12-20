@@ -1471,6 +1471,45 @@ test "parseToolCalls arg_key: mangled name-close + key-close still recovers name
     try testing.expectEqualStrings("ls -la", parsed.value.object.get("command").?.string);
 }
 
+test "parseToolCalls: bare JSON call carrying Hermes <function=><parameter=> example is not hijacked" {
+    const example = "<function=lookup><parameter=q>abc</parameter></function>";
+    const call = "{\"name\":\"write\",\"arguments\":{\"content\":\"" ++ example ++ "\"}}";
+    const arr = "[{\"name\":\"read\",\"arguments\":{}}," ++ call ++ "]";
+    for ([_][]const u8{
+        call,
+        "Here is the call: " ++ call,
+        "  ```json\n" ++ call ++ "\n```",
+        arr,
+        "See [1] for calls: " ++ arr,
+    }) |raw| {
+        const calls = (try parseToolCalls(testing.allocator, raw)) orelse return error.MissingCall;
+        defer tool_syntax.freeParsedCalls(calls);
+        const want_len: usize = if (std.mem.indexOf(u8, raw, arr) != null) 2 else 1;
+        try testing.expectEqual(want_len, calls.len);
+        const write = calls[calls.len - 1];
+        try testing.expectEqualStrings("write", write.name);
+        try testing.expect(write.inferred and write.bare_json);
+        const args = try std.json.parseFromSlice(std.json.Value, testing.allocator, write.arguments, .{});
+        defer args.deinit();
+        try testing.expectEqualStrings(example, args.value.object.get("content").?.string);
+    }
+}
+
+test "parseToolCalls: bare Hermes call carrying JSON object in parameter value still parses as Hermes" {
+    const data =
+        \\{"name":"lookup","arguments":{"q":"abc"}}
+    ;
+    const raw = "<function=write><parameter=data>" ++ data ++ "</parameter></function>";
+    const calls = (try parseToolCalls(testing.allocator, raw)) orelse return error.MissingCall;
+    defer tool_syntax.freeParsedCalls(calls);
+    try testing.expectEqual(@as(usize, 1), calls.len);
+    try testing.expectEqualStrings("write", calls[0].name);
+    try testing.expect(!calls[0].bare_json);
+    const args = try std.json.parseFromSlice(std.json.Value, testing.allocator, calls[0].arguments, .{});
+    defer args.deinit();
+    try testing.expectEqualStrings(data, args.value.object.get("data").?.string);
+}
+
 test "parseToolCalls: bare Hermes <function=...> form is unaffected" {
     const raw = "<function=shell><parameter=command>pwd</parameter></function>";
     const calls = (try parseToolCalls(testing.allocator, raw)).?;

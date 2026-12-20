@@ -255,10 +255,12 @@ pub fn ownsModuleDecodeState(_: Model) bool {
 }
 
 pub fn coolerPipelineScope(config: *const Config) [16]u8 {
+    const load_mod = @import("mistral5_load.zig");
     const manifest = @import("../pipeline_manifest.zig");
     const cooler_pipelines = @import("../arch/cooler_pipelines.zig");
     const c = config.mistral5 orelse return @splat('0');
     const mtp_on = drafterOn(config);
+    const resolved_slots: u64 = if (load_mod.isStreamingActive(config)) (if (config.expert_cache_slots > 0) config.expert_cache_slots else 2) else 0;
     var d: manifest.Digest = .{};
     d.add("model type", config.model_type);
     for ([_]struct { []const u8, u64 }{
@@ -271,11 +273,13 @@ pub fn coolerPipelineScope(config: *const Config) [16]u8 {
         .{ "heads", c.n_heads },
         .{ "kv heads", c.n_kv_heads },
         .{ "clamp scale", @as(u32, @bitCast(c.clamp_scale)) },
+        .{ "norm eps", @as(u32, @bitCast(c.norm_eps)) },
         .{ "unemb fp32", @intFromBool(c.unemb_fp32) },
         .{ "fp8 trunk", @intFromBool(c.fp8_trunk) },
         .{ "quant attn", @intFromBool(c.quantize_attn_projections) },
         .{ "quant idx q", @intFromBool(c.quantize_indexer_q_projection) },
         .{ "wide streams", c.wide_res.num_streams },
+        .{ "wide max forget", @as(u32, @bitCast(c.wide_res.max_forget)) },
         .{ "gdp qk heads", c.gdp.n_qk_heads },
         .{ "gdp v heads", c.gdp.n_v_heads },
         .{ "gdp qk dim", c.gdp.qk_head_dim },
@@ -287,11 +291,13 @@ pub fn coolerPipelineScope(config: *const Config) [16]u8 {
         .{ "dsa topk", c.dsa.topk },
         .{ "dsa heads", c.dsa.n_heads },
         .{ "dsa head dim", c.dsa.head_dim },
+        .{ "dsa norm eps", @as(u32, @bitCast(c.dsa.norm_eps)) },
         .{ "dsa fp8 idx", @intFromBool(c.dsa.fp8_indexer) },
         .{ "dsa fp8 kv", @intFromBool(c.dsa.fp8_kv_cache) },
         .{ "experts", c.moe.num_experts },
         .{ "top k", c.moe.top_k },
         .{ "moe inter", c.moe.expert_hidden_dim },
+        .{ "moe routed scale", @as(u32, @bitCast(c.moe.routed_scale)) },
         .{ "shared experts", c.moe.num_shared_experts },
         .{ "latent dim", c.moe.latent_dim },
         .{ "latent norm", @intFromBool(c.moe.latent_rms_norm) },
@@ -314,6 +320,7 @@ pub fn coolerPipelineScope(config: *const Config) [16]u8 {
         .{ "mtp dsa topk", if (mtp_on) c.mtp.?.dsa.topk else 0 },
         .{ "mtp dsa heads", if (mtp_on) c.mtp.?.dsa.n_heads else 0 },
         .{ "mtp dsa dim", if (mtp_on) c.mtp.?.dsa.head_dim else 0 },
+        .{ "mtp dsa norm eps", if (mtp_on) @as(u32, @bitCast(c.mtp.?.dsa.norm_eps)) else 0 },
         .{ "mtp dsa fp8 idx", if (mtp_on) @intFromBool(c.mtp.?.dsa.fp8_indexer) else 0 },
         .{ "mtp dsa fp8 kv", if (mtp_on) @intFromBool(c.mtp.?.dsa.fp8_kv_cache) else 0 },
         .{ "keeps tower", @intFromBool(config.keeps_tower) },
@@ -331,6 +338,7 @@ pub fn coolerPipelineScope(config: *const Config) [16]u8 {
         .{ "tile order", @backingInt(config.expert_tile_order) },
         .{ "streamed", @intFromBool(config.expert_streaming) },
         .{ "expert resident", @intFromBool(config.expert_resident) },
+        .{ "expert cache slots", resolved_slots },
         .{ "kv offload", @intFromBool(config.kv_offload_active) },
         .{ "start width", config.prefillStartWidth() },
     }) |f| d.addInt(f[0], f[1]);
@@ -342,6 +350,7 @@ pub fn coolerPipelineScope(config: *const Config) [16]u8 {
         d.addInt("block", tag);
     }
     if (std.c.getenv("SUSHI_M5_GREEDY_HEAD")) |v| d.add("SUSHI_M5_GREEDY_HEAD", std.mem.span(v));
+    if (std.c.getenv("SUSHI_M5_NAX_MIN_ROWS")) |v| d.add("SUSHI_M5_NAX_MIN_ROWS", std.mem.span(v));
     cooler_pipelines.addQuantConfigDigest(&d, config);
     cooler_pipelines.addRecipeEnv(&d);
     return d.hex();

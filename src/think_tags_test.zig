@@ -2571,3 +2571,59 @@ test "reasoningWithinBudget strips trailing synthetic U+FFFD from Tekken mid-cod
     try testing.expect(real.truncated);
     try testing.expectEqualStrings("h\u{fffd}", real.text);
 }
+
+test "MarkupCut: streaming prose mentioning [TOOL_CALLS] emits full reply without truncation" {
+    const prose = "The token is [TOOL_CALLS] abcdefghijklmnopqrstuvwxyzabcdefghijklmn in prose.";
+    var cut: think_tags.MarkupCut = .{ .on = true };
+    var sent: usize = 0;
+    for (1..prose.len + 1) |end| {
+        sent += cut.sendable(.text, prose[sent..end]);
+        try testing.expect(!cut.cut);
+    }
+    try testing.expectEqual(prose.len, sent);
+
+    const call = "[TOOL_CALLS]lookup[ARGS]{}";
+    for (1..call.len + 1) |end| {
+        try testing.expectEqual(0, cut.sendable(.text, call[0..end]));
+        try testing.expectEqual(end >= "[TOOL_CALLS]lookup[ARGS]".len, cut.cut);
+    }
+}
+
+test "MarkupCut: streaming open thought mentioning [TOOL_CALLS] does not freeze cached_cut_ret" {
+    var cut: think_tags.MarkupCut = .{ .on = true };
+    const prose = "[TOOL_CALLS] in prose";
+    try testing.expectEqual(0, cut.thoughtSendable(.text, "[TOOL_CALLS]"));
+    try testing.expectEqual(prose.len, cut.thoughtSendable(.text, prose));
+
+    const prefix = "[TOOL_CALLS] `abcdefghijklmnopqrstuvwxyzabcdefghijklmn";
+    const after_bt = prefix ++ " in prose";
+    var inc: think_tags.MarkupCut = .{ .on = true };
+    var fresh: think_tags.MarkupCut = .{ .on = true };
+    try testing.expectEqual(0, inc.thoughtSendable(.text, prefix));
+    try testing.expectEqual(fresh.thoughtSendable(.text, after_bt), inc.thoughtSendable(.text, after_bt));
+}
+
+test "MarkupCut: streaming backtick-quoted or post-newline [TOOL_CALLS] prose never freezes" {
+    const cases = [_][]const u8{
+        "Use `[TOOL_CALLS]` in prose.",
+        "Look at `[TOOL_CALLS] foo` in prose.",
+        "`[TOOL_CALLS]\nfoo bar baz",
+    };
+    for (cases) |sample| {
+        var cut: think_tags.MarkupCut = .{ .on = true };
+        var sent: usize = 0;
+        for (1..sample.len + 1) |end| {
+            sent += cut.sendable(.text, sample[sent..end]);
+            try testing.expect(!cut.cut);
+        }
+        try testing.expectEqual(sample.len, sent);
+
+        var tcut: think_tags.MarkupCut = .{ .on = true };
+        var tsent: usize = 0;
+        for (1..sample.len + 1) |end| {
+            tsent += tcut.thoughtSendable(.text, sample[tsent..end]);
+            try testing.expect(!tcut.cut);
+        }
+        try testing.expectEqual(sample.len, tsent);
+    }
+}

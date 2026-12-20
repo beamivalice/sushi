@@ -97,3 +97,163 @@ test "mistral5 packed prefill honors streamed expert capacity and cache-dependen
     xfm.config.expert_cache_slots = 2;
     try std.testing.expectEqual(0, native.packedMaxTokens(&xfm));
 }
+
+const prefix = @import("mistral5_prefix.zig");
+
+test "mistral5 prefix sidecar binding isolates concurrent slots and ignores failed captures" {
+    var rt: @import("mistral5_offload.zig").Runtime = undefined;
+    rt.max_slots = 2;
+    rt.slot_free = @splat(false);
+    rt.slot_req_gen = @splat(1);
+    var m: model.Model = undefined;
+    m.kv_offload = &rt;
+    m.sidecar_slots = @splat(.{});
+    m.restore_slots = @splat(.{});
+    m.s = .{};
+    var xfm: Trunk = undefined;
+    xfm.arch_state = .{};
+    xfm.arch_state.mistral5.model = &m;
+    xfm.config = .{ .model_type = "mistral5", .kv_offload_active = true };
+    var slots: [2]Slot = undefined;
+    for (&slots, 0..) |*slot, i| {
+        slot.request = sched.NativeRequest.of(.mistral5, .{ .offload_slot = @intCast(i) });
+        _ = native.restoreTarget(slot, &xfm) orelse return error.MissingTarget;
+    }
+    for (&slots, 0..) |*slot, i| {
+        native.restoreResume(slot, &xfm);
+        slot.request.?.as(.mistral5).?.last_kvp_restored_entry = i + 1;
+        native.restoreEnd(slot, &xfm);
+    }
+    var tier: @import("../kv_disk_cache.zig").DiskTier = undefined;
+    for (&slots, 0..) |*slot, i| {
+        try std.testing.expect(try prefix.restoreKvOffloadSidecar(&xfm, &slot.cache, null, null, &tier, i + 1, 0, 0, .{}));
+    }
+    var ctx: @import("../trunk.zig").ForwardCtx = undefined;
+    ctx.arch_ctx = .{};
+    for (&slots, 0..) |*slot, i| {
+        const r = slot.request.?.as(.mistral5).?;
+        r.spec = .{ .gdp_count = 0, .dsa_count = 0 };
+        r.cache = .{ .spec = r.spec, .pos = i + 1 };
+        ctx.cache = &slot.cache;
+        ctx.arch_ctx.mistral5.request = r;
+        var cp = (try prefix.captureCheckpoint(std.testing.allocator, &xfm, &ctx, i + 1, true)).?;
+        cp.deinit(std.testing.allocator);
+    }
+    try expectError(error.Mistral5CachePositionMismatch, prefix.captureCheckpoint(std.testing.allocator, &xfm, &ctx, 3, true));
+    const a = @intFromPtr(&slots[0].cache);
+    const b = @intFromPtr(&slots[1].cache);
+    try std.testing.expectEqual(0, m.lookupSidecarSlot(a).?);
+    try std.testing.expectEqual(1, m.lookupSidecarSlot(b).?);
+    try std.testing.expectEqual(2, m.sidecar_slots[1].captured_pos);
+    rt.slot_free[0] = true;
+    try std.testing.expectEqual(null, m.lookupSidecarSlot(a));
+    rt.slot_free[0] = false;
+    rt.slot_req_gen[0] += 1;
+    try std.testing.expectEqual(null, m.lookupSidecarSlot(a));
+    try std.testing.expectEqual(1, m.lookupSidecarSlot(b).?);
+    m.bindSidecarSlot(b, null, 0);
+    try std.testing.expectEqual(null, m.lookupSidecarSlot(b));
+    rt.next_req_gen = std.math.maxInt(u32);
+    try expectError(error.SlotGenerationExhausted, rt.allocSlot());
+}
+
+test "mistral5 RAM-only prefix cache under kv_offload_active retains offloaded KV and bills full checkpointReserve" {
+    var c = try @import("mistral5_config.zig").Config.parseParamsJson(std.testing.allocator, @import("mistral5_fixtures.zig").config);
+    defer c.deinit(std.testing.allocator);
+    var cfg: @import("../model.zig").ModelConfig = .{ .model_type = "mistral5", .mistral5 = c, .kv_offload_active = true };
+    cfg.prefix_cache.stamped = true;
+    cfg.prefix_cache.plan.disk.mode = .off;
+    cfg.prefix_cache.plan.ram.enabled = true;
+    cfg.stream_mtp_head = false;
+    const full = 2 * @import("mistral5_state.zig").bytesForConfig(&c, 128, false);
+    try std.testing.expectEqual(full, prefix.checkpointReserve(&cfg, 128, 0));
+
+    const api = @import("../tensor/api.zig");
+    const plan = @import("../tensor/plan/plan_api.zig");
+    const a = std.testing.allocator;
+    var rec = plan.Recorder.begin(a);
+    defer rec.deinit();
+    var drv: plan.Driver = .{ .gpa = a };
+    defer drv.deinit();
+    try api.core_mod.beginRecording(.{ .dry = .{ .driver = &drv, .fill = .zeros } }, &rec);
+    defer api.core_mod.endRecording() catch unreachable;
+
+    var rt: @import("mistral5_offload.zig").Runtime = undefined;
+    rt.slot_req_gen = @splat(1);
+    var m: model.Model = undefined;
+    m.s = .{};
+    m.kv_offload = &rt;
+    m.sidecar_slots = @splat(.{});
+    m.own = .{ .spec = .{ .gdp_count = 0, .dsa_count = 1 }, .offload_rt = &rt, .offload_slot = 0 };
+    m.own.cache = .{ .spec = m.own.spec, .pos = 1, .capacity = 1, .offload_kv = true };
+    m.own.cache.dsa[0].index = try api.zeros(&.{ 1, 132 }, .uint8);
+    defer api.free(m.own.cache.dsa[0].index);
+    var xfm: Trunk = undefined;
+    xfm.config = cfg;
+    xfm.arch_state = .{};
+    xfm.arch_state.mistral5.model = &m;
+    var cache = try @import("../trunk.zig").KVCache.init(a, 0);
+    defer cache.deinit();
+    var ctx: @import("../trunk.zig").ForwardCtx = undefined;
+    ctx.cache = &cache;
+    ctx.arch_ctx = .{};
+    const Case = struct { ram: bool, ssd: bool, keep_kv: bool };
+    for ([_]Case{
+        .{ .ram = true, .ssd = false, .keep_kv = true },
+        .{ .ram = true, .ssd = true, .keep_kv = false },
+        .{ .ram = false, .ssd = false, .keep_kv = false },
+    }) |case| {
+        xfm.config.prefix_cache.setRamActive(case.ram);
+        var cp = (try prefix.captureCheckpoint(a, &xfm, &ctx, 1, case.ssd)).?;
+        defer cp.deinit(a);
+        try std.testing.expectEqual(case.keep_kv, cp.layers[0].conv_state.ctx != null);
+        try std.testing.expect(cp.layers[0].ssm_state.ctx != null);
+    }
+}
+
+test "mistral5 group copy-drafting respects copyArm and drafterFixedRows" {
+    var gen: @import("../generate.zig").Generator = undefined;
+    gen.drafter_copy = true;
+    gen.opts = .{};
+    gen.drafter_diag = .off;
+    gen.drafter_policy = .{ .range = .{ .min_rows = 1, .max_rows = 8 } };
+    gen.sampling = .{ .temperature = 0 };
+    var ids: [@import("../mtp_lookup.zig").NGRAM - 1]u32 = @splat(1);
+    gen.prompt_ids_owned = &ids;
+    gen.generated_ids = .empty;
+    const device = @import("sushi_device");
+    const drafter = @import("mistral5_drafter.zig");
+    const range = gen.drafter_policy.range;
+    var xfm: Trunk = undefined;
+    xfm.config = .{};
+    xfm.arch_state = .{};
+    var m5_cfg = std.mem.zeroes(@import("mistral5_config.zig").Config);
+    m5_cfg.pack = .{ .expert_format = .pair1 };
+    m5_cfg.moe.expert_hidden_dim = 7168;
+    xfm.config.mistral5 = m5_cfg;
+    {
+        const scope = device.withProfile(device.Profile.from("applegpu_g17s", .{ .major = 26, .minor = 4 }, false));
+        defer scope.end();
+        const flash_arm = drafter.Hooks.copyArm(&xfm) orelse return error.MissingCopyArm;
+        try std.testing.expectEqual(@as(usize, 4), flash_arm.exact_rows);
+        try std.testing.expectEqual(@as(usize, 3), flash_arm.block);
+        try std.testing.expect(!native.slotCopyEligible(&gen, false, false));
+        try std.testing.expectEqual(@as(?usize, 3), drafter.rounds.drafterFixedRows(gen.sampling, range, false, false));
+
+        xfm.config.mistral5.?.moe.expert_hidden_dim = 4096;
+        const nano_arm = drafter.Hooks.copyArm(&xfm) orelse return error.MissingCopyArm;
+        try std.testing.expectEqual(@as(usize, 8), nano_arm.exact_rows);
+        try std.testing.expectEqual(@as(usize, 7), nano_arm.block);
+        xfm.config.mistral5.?.moe.expert_hidden_dim = 7168;
+    }
+    const scope = device.withProfile(device.simdOnly());
+    defer scope.end();
+    const arm = drafter.Hooks.copyArm(&xfm) orelse return error.MissingCopyArm;
+    try std.testing.expectEqual(8, arm.exact_rows);
+    try std.testing.expectEqual(7, arm.block);
+    try std.testing.expect(native.slotCopyEligible(&gen, false, true));
+    gen.sampling = .{ .temperature = 0.7, .seed = 1 };
+    try std.testing.expectEqual(@as(?usize, 3), drafter.rounds.drafterFixedRows(gen.sampling, range, false, true));
+    try std.testing.expect(!native.slotCopyEligible(&gen, false, true));
+    try std.testing.expect(native.slotCopyEligible(&gen, true, true));
+}

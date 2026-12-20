@@ -841,3 +841,52 @@ test "mistral5 PAIR1 NAX decode scratch covers ragged max_h=4096 when configured
     try std.testing.expectEqual(ragged_4way_peak, pair1Scratch(chunk, top_k, h, l));
     try std.testing.expectEqual(ragged_4way_peak, pair1Scratch(chunk, top_k, 4096, l));
 }
+
+test "mistral5 coolerPipelineScope separates expert_cache_slots, float specialization constants, and SUSHI_M5_NAX_MIN_ROWS" {
+    const t = std.testing;
+    const scope = @import("arch.zig").coolerPipelineScope;
+    var config: ModelConfig = .{
+        .model_type = "mistral5",
+        .mistral5 = try Config.parseParamsJson(t.allocator, fixtures.config),
+        .stream_mtp_head = true,
+        .expert_streaming = true,
+        .expert_resident = false,
+        .expert_cache_slots = 64,
+    };
+    const c = &config.mistral5.?;
+    defer c.deinit(t.allocator);
+
+    const streamed = scope(&config);
+    config.expert_cache_slots = 128;
+    try t.expect(!std.mem.eql(u8, &streamed, &scope(&config)));
+    config.expert_cache_slots = 0;
+    const implicit = scope(&config);
+    config.expert_cache_slots = 2;
+    try t.expectEqual(implicit, scope(&config));
+
+    config.expert_resident = true;
+    config.expert_cache_slots = 64;
+    const resident = scope(&config);
+    config.expert_cache_slots = 128;
+    try t.expectEqual(resident, scope(&config));
+
+    for ([_]*f32{ &c.norm_eps, &c.wide_res.max_forget, &c.moe.routed_scale, &c.dsa.norm_eps, &c.mtp.?.dsa.norm_eps }) |field| {
+        const original = field.*;
+        defer field.* = original;
+        field.* = @bitCast(@as(u32, @bitCast(original)) ^ 1);
+        try t.expect(!std.mem.eql(u8, &resident, &scope(&config)));
+    }
+
+    const env = struct {
+        extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+        extern "c" fn unsetenv(name: [*:0]const u8) c_int;
+    };
+    const key = "SUSHI_M5_NAX_MIN_ROWS";
+    const saved = if (std.c.getenv(key)) |v| try t.allocator.dupeSentinel(u8, std.mem.span(v), 0) else null;
+    defer if (saved) |v| t.allocator.free(v);
+    defer _ = if (saved) |v| env.setenv(key, v, 1) else env.unsetenv(key);
+    try t.expectEqual(0, env.setenv(key, "16", 1));
+    const rows16 = scope(&config);
+    try t.expectEqual(0, env.setenv(key, "32", 1));
+    try t.expect(!std.mem.eql(u8, &rows16, &scope(&config)));
+}

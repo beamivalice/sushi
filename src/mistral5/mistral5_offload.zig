@@ -401,6 +401,8 @@ pub const Runtime = struct {
         return Engine.maxAdmittedConcurrency(self);
     }
     pub fn allocSlot(self: *Runtime) !u8 {
+        // The shared allocator wraps to 1. Never reuse a generation held by a detached checkpoint.
+        if (self.next_req_gen == 0 or self.next_req_gen == std.math.maxInt(u32)) return error.SlotGenerationExhausted;
         return Engine.allocSlot(self);
     }
     pub fn freeSlot(self: *Runtime, req_slot: u8) void {

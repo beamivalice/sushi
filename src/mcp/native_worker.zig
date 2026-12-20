@@ -1771,6 +1771,11 @@ pub const NativeWorker = struct {
                     });
                 }
 
+                if (acc.saw_sse_error or std.mem.eql(u8, acc.finish_reason.items, "error")) {
+                    self.settleErrorMessage(if (acc.sse_error.items.len > 0) acc.sse_error.items else "generation failed (finish_reason=error)");
+                    break :burst;
+                }
+
                 if (acc.content.items.len > 0) {
                     const asst_sum = worker_log.makeCompactSummary(a, acc.content.items, worker_log.MAX_SUMMARY_BYTES) catch null;
                     defer if (asst_sum) |s| a.free(s);
@@ -1792,6 +1797,17 @@ pub const NativeWorker = struct {
                     self.settleErrorMessage("out of memory recording tool calls");
                     break;
                 };
+
+                if (acc.tool_call_cut and owned_calls.len == 0) {
+                    a.free(owned_calls);
+                    const msg = if (acc.cut_tool_name.items.len > 0)
+                        std.fmt.allocPrint(a, "tool call cut before completion: {s}", .{acc.cut_tool_name.items}) catch null
+                    else
+                        null;
+                    defer if (msg) |m| a.free(m);
+                    self.settleErrorMessage(msg orelse "tool call cut before completion");
+                    break :burst;
+                }
 
                 const asst_content: ?[]u8 = if (acc.content.items.len > 0)
                     a.dupe(u8, acc.content.items) catch null

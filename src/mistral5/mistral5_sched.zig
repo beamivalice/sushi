@@ -283,6 +283,13 @@ pub fn plainGreedyBatchEligible(m: *const model.Model, batch: []const *Slot) ?st
     return .{ .suppress = common_suppress };
 }
 
+pub fn slotCopyEligible(gen: *const Generator, stream_exact: bool, layout_exact: bool) bool {
+    if (!layout_exact or !gen.drafter_copy or gen.opts.lookup_disabled) return false;
+    if (gen.drafter_diag != .off and gen.drafter_diag != .log) return false;
+    if (drafter.rounds.drafterFixedRows(gen.sampling, gen.drafter_policy.range, stream_exact, layout_exact) != null) return false;
+    return gen.prompt_ids_owned.len + gen.generated_ids.items.len >= @import("../mtp_lookup.zig").NGRAM - 1;
+}
+
 const GroupTraits = struct {
     pub const Model = *model.Model;
     pub const Request = *model.Request;
@@ -468,7 +475,7 @@ const GroupTraits = struct {
     pub fn draftGroupWithCopy(
         sch: *Scheduler,
         allocator: std.mem.Allocator,
-        _: *Trunk,
+        xfm: *Trunk,
         m: Model,
         _: *group_policy.GroupSchedState,
         batch: []const *Slot,
@@ -480,6 +487,9 @@ const GroupTraits = struct {
         scope: *DraftScope,
     ) !?group_policy.PlainReason {
         const n = batch.len;
+        const copy_arm = drafter.Hooks.copyArm(xfm);
+        const layout_exact = copy_arm != null;
+        const stream_exact = mlx.engine.isStream(m.s) and layout_exact;
         var greedy_reqs: [model.max_batch]*model.Request = undefined;
         var greedy_ids: [model.max_batch]u32 = undefined;
         var greedy_limits: [model.max_batch]usize = undefined;
@@ -493,12 +503,10 @@ const GroupTraits = struct {
             const limit = group_sched.slotMaxDrafts(gen, mtp.depth, @min(room, mtp.max_rows), cap, n);
             if (limit == 0) continue;
             const d = scope.n_drafting;
-            if (gen.drafter_copy and !gen.opts.lookup_disabled and (gen.drafter_diag == .off or gen.drafter_diag == .log) and
-                gen.prompt_ids_owned.len + gen.generated_ids.items.len >= @import("../mtp_lookup.zig").NGRAM - 1)
-            {
+            if (slotCopyEligible(gen, stream_exact, layout_exact)) {
                 const idx = try gen.ensureLookupIndex(allocator);
                 const res = group_policy.probeGroupCopy(idx, gen.next_token_id, &gen.drafter_copy_backoff, .{
-                    .verify_rows_cap = @min(room, mtp.max_rows, gen.drafter_copy_rows orelse mtp.max_rows, gen.drafter_policy.range.max_rows),
+                    .verify_rows_cap = @min(room, mtp.max_rows, copy_arm.?.exact_rows, gen.drafter_copy_rows orelse mtp.max_rows, gen.drafter_policy.range.max_rows),
                     .rem_tokens = gen.max_tokens -| gen.completion_tokens,
                     .cap = cap,
                     .n = n,
@@ -734,33 +742,33 @@ pub fn prepareCommit(slot: *Slot) !void {
     const h = slot.model.handle orelse return;
     const m = model.of(@import("../arch/handle.zig").trunk(h)) catch return;
     const r = if (slot.request) |*req| req.as(.mistral5) orelse &m.own else &m.own;
-    m.last_captured_slot = r.offload_slot;
-    m.last_captured_pos = r.cache.pos;
+    m.bindSidecarSlot(@intFromPtr(&slot.cache), r.offload_slot, r.cache.pos);
 }
 
 pub fn restoreTarget(slot: *Slot, xfm: *Trunk) ?sched.RestoreTarget {
     const m = model.of(xfm) catch return null;
     const r = if (slot.request) |*req| req.as(.mistral5) orelse return null else &m.own;
-    if (m.kv_offload) |rt| r.offload_rt = rt;
     r.last_kvp_restored_entry = 0;
-    m.last_kvp_restored_entry = 0;
-    m.last_restoring_req = r;
+    m.bindRestore(@intFromPtr(&slot.cache), r);
     return .{ .rec = @import("../arch/prefix.zig").recurrent("mistral5", r), .log_tag = "[mistral5-prefix]" };
 }
 
 pub fn restoreResume(slot: *Slot, xfm: *Trunk) void {
     const m = model.of(xfm) catch return;
     const r = if (slot.request) |*req| req.as(.mistral5) orelse return else &m.own;
-    if (m.kv_offload) |rt| r.offload_rt = rt;
-    m.last_restoring_req = r;
+    m.bindRestore(@intFromPtr(&slot.cache), r);
 }
 
 pub fn restoreEnd(slot: *Slot, xfm: *Trunk) void {
     const m = model.of(xfm) catch return;
     const r = if (slot.request) |*req| req.as(.mistral5) orelse &m.own else &m.own;
-    m.last_kvp_restored_entry = r.last_kvp_restored_entry;
+    const key = @intFromPtr(&slot.cache);
+    if (m.restoreBinding(key)) |binding| {
+        // The scheduler verifies the sidecar after ending the request's restore scope.
+        const id = r.last_kvp_restored_entry;
+        binding.* = if (id == 0) .{} else .{ .cache_key = key, .entry_id = id };
+    }
     r.last_kvp_restored_entry = 0;
-    if (m.last_restoring_req == r) m.last_restoring_req = null;
 }
 
 test "mistral5 joined decode resident and streamed row limits" {

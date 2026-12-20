@@ -2174,12 +2174,21 @@ pub fn applyModelEditsOnEntryWithResolver(
             probe.overrides.prefix_cache_mem_tenths = tenths;
             const ram_ask = settings_resolve.ramCacheAsk(&probe);
             if (entry.prefix_cache) |*hc| {
+                const kvp_disk_only = if (hc.disk) |d| d.kvp_required else false;
                 if (hc.seats_ram_enabled) {
                     // `seat_ram_cap == 0` means uncapped, not disabled; turning parked-seat RAM off needs reload.
                     if (!ram_ask.enabled) continue;
                     hc.seat_ram_cap = ram_ask.bytes;
                     c.prefix_cache.setResolvedRamBytes(ram_ask.bytes);
                     c.prefix_cache.setRamActive(true);
+                } else if (kvp_disk_only) {
+                    // Under SSD KV-offload (`kvp_required`), RAM snapshots stay disabled while the disk tier is attached.
+                    hc.ram_enabled = false;
+                    hc.max_kv_bytes = 0;
+                    hc.max_entries = 0;
+                    hc.lazy_disk_persist = false;
+                    c.prefix_cache.setRamActive(false);
+                    c.prefix_cache.clearResolvedRamBytes();
                 } else if (hc.ssd_first) {
                     if (ram_ask.enabled) {
                         const was_off = !hc.ram_enabled;
@@ -2295,7 +2304,7 @@ pub fn applyModelEditsOnEntryWithResolver(
             c.overrides.prefix_cache_mem_tenths = tenths;
             if (xfm) |x| {
                 x.config.overrides.prefix_cache_mem_tenths = tenths;
-                x.config.prefix_cache.plan.ram = c.prefix_cache.plan.ram;
+                prefix_attach.syncTrunkRam(x, c);
             }
             out.applied += 1;
         } else if (eql(u8, e.key, "prefix_cache_disk_gb")) {
@@ -6273,9 +6282,13 @@ test "settings api: live prefix_cache_mem_gb and disk detach respect resolver, s
     xfm.config = cfg;
     xfm.expert_stream = null;
 
-    var entry = try a.create(model_registry_mod.LoadedModel);
-    defer a.destroy(entry);
-    entry.* = .{ .id = "test-pc", .path = "/tmp/test-pc", .state = .ready, .config = &cfg, .handle = arch_handle.handleOf(&xfm) };
+    var reg = try model_registry_mod.ModelRegistry.init(a, testing.io, null, 2, 0, null);
+    defer reg.deinit();
+    const entry = try reg.registerStub("test-pc", "/tmp/test-pc", 1);
+    entry.state = .ready;
+    entry.config = &cfg;
+    xfm.arch_state = .{};
+    entry.handle = arch_handle.fixtureHandle(&xfm);
     defer {
         if (entry.prefix_cache) |*hc| hc.deinit();
         entry.prefix_cache = null;
@@ -6296,7 +6309,9 @@ test "settings api: live prefix_cache_mem_gb and disk detach respect resolver, s
     try testing.expectEqual(@as(u64, 1 << 30), entry.prefix_cache.?.max_kv_bytes);
     try testing.expectEqual(@as(u64, 1 << 30), cfg.prefix_cache.resolvedRamBytes());
     try testing.expect(entry.prefix_cache.?.ram_enabled);
-    try testing.expect(cfg.prefix_cache.ramActive());
+    try testing.expect(cfg.prefix_cache.isRamActive());
+    try testing.expect(xfm.config.prefix_cache.isRamActive());
+    try testing.expectEqual(@as(u64, 1 << 30), xfm.config.prefix_cache.resolvedRamBytes());
 
     // 2. SSD-first model updates ram_enabled, max_kv_bytes, max_entries, ssd_idle_mem on edit and clears on 0.
     entry.prefix_cache.?.ssd_first = true;
@@ -6326,10 +6341,35 @@ test "settings api: live prefix_cache_mem_gb and disk detach respect resolver, s
     try testing.expectEqual(@as(u64, 0), entry.prefix_cache.?.max_kv_bytes);
     try testing.expectEqual(@as(u64, 0), entry.prefix_cache.?.max_entries);
     try testing.expectEqual(@as(u64, 0), entry.prefix_cache.?.ssd_idle_mem);
-    try testing.expect(!cfg.prefix_cache.ramActive());
+    try testing.expect(!cfg.prefix_cache.isRamActive());
+    try testing.expect(!xfm.config.prefix_cache.isRamActive());
+    try testing.expect(!xfm.config.prefix_cache.hasResolvedRamBytes());
     try testing.expect(!cfg.prefix_cache.hasResolvedRamBytes());
 
-    // 3. Non-SSD-first model with disk != null promotes hc.ssd_first & d.ssd_first when RAM is disabled live.
+    // 3. SSD-only KV offload (`kvp_required`) keeps RAM snapshots inactive even on positive live RAM edits.
+    var fake_disk_kvp: kv_disk_cache.DiskTier = undefined;
+    fake_disk_kvp.ssd_first = false;
+    fake_disk_kvp.kvp_required = true;
+    fake_disk_kvp.writer = null;
+    entry.prefix_cache.?.ssd_first = false;
+    entry.prefix_cache.?.ram_enabled = false;
+    entry.prefix_cache.?.disk = fake_disk_kvp;
+    errdefer entry.prefix_cache.?.disk = null;
+    const r_kvp = applyModelEditsOnEntryWithResolver(
+        a,
+        entry,
+        &.{.{ .key = "prefix_cache_mem_gb", .value = .{ .integer = 2 } }},
+        &empty_locks,
+        Resolver.clampHalf,
+    );
+    try testing.expectEqual(@as(usize, 1), r_kvp.applied);
+    try testing.expect(!entry.prefix_cache.?.ram_enabled);
+    try testing.expect(!cfg.prefix_cache.isRamActive());
+    try testing.expect(!xfm.config.prefix_cache.isRamActive());
+    try testing.expect(!xfm.config.prefix_cache.hasResolvedRamBytes());
+    entry.prefix_cache.?.disk = null;
+
+    // 4. Non-SSD-first model with disk != null promotes hc.ssd_first & d.ssd_first when RAM is disabled live.
     var fake_disk: kv_disk_cache.DiskTier = undefined;
     fake_disk.ssd_first = false;
     fake_disk.kvp_required = false;
@@ -6364,10 +6404,10 @@ test "settings api: live prefix_cache_mem_gb and disk detach respect resolver, s
     try testing.expectEqual(@as(usize, 1), r_detach.applied);
     try testing.expect(r_detach.detached_disk != null);
     try testing.expect(entry.prefix_cache.?.disk == null);
-    try testing.expectEqual(prefix_policy.DiskCacheMode.off, bills_policy.diskAskFor(&cfg).mode);
+    try testing.expectEqual(prefix_policy.DiskCacheAsk.Mode.off, bills_policy.diskAskFor(&cfg).mode);
     try testing.expect(!bills_policy.diskTierOn(&cfg));
     try testing.expectEqual(@as(u64, 0), bills_policy.diskBytesFor(&cfg));
     try testing.expectEqual(@as(u32, 0), bills_policy.effectiveSsmCheckpointStride(256, bills_policy.ramTierOn(&cfg), bills_policy.diskBytesFor(&cfg)));
-    try testing.expectEqual(prefix_policy.DiskCacheMode.off, xfm.config.prefix_cache.diskAsk().mode);
+    try testing.expectEqual(prefix_policy.DiskCacheAsk.Mode.off, xfm.config.prefix_cache.diskAsk().mode);
     try testing.expectEqual(@as(u64, 0), xfm.config.prefix_cache.diskAsk().bytes);
 }

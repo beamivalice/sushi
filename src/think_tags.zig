@@ -844,6 +844,7 @@ const MarkupSendScan = struct {
     last_trigger_pos: usize = 0,
     last_scan: tool_reading.MarkupScan = .none,
     scan_valid: bool = false,
+    mistral_wait: bool = false,
     cached_wait_ret: usize = 0,
     cached_cut_ret: ?usize = null,
 
@@ -1005,12 +1006,13 @@ pub const MarkupCut = struct {
         if (is_thought and self.send_scan.cached_cut_ret != null) return;
         const need_rescan = !self.send_scan.scan_valid or switch (self.send_scan.last_scan) {
             .cut => ev.saw_lt or ev.saw_span_char or ev.saw_generic_char or ev.saw_invoke_attr,
-            .wait => ev.saw_lt or ev.saw_span_char,
+            .wait => ev.saw_lt or ev.saw_span_char or (self.send_scan.mistral_wait and unsent.len > new_from),
             .none => ev.saw_lt or ev.saw_generic_char or ev.saw_invoke_attr or (unsent.len <= self.send_scan.last_trigger_pos + 16),
         };
         if (!need_rescan) return;
         self.send_scan.last_scan = tool_reading.markupScanStreaming(reading, unsent);
         self.send_scan.scan_valid = true;
+        self.send_scan.mistral_wait = false;
         switch (self.send_scan.last_scan) {
             .cut => |at| {
                 if (is_thought and std.mem.indexOfScalar(u8, unsent[0..at], '<') == null and std.mem.indexOfScalar(u8, unsent[0..at], '[') == null) {
@@ -1019,7 +1021,10 @@ pub const MarkupCut = struct {
                 }
             },
             .wait => |at| {
-                self.send_scan.cached_wait_ret = openCodeSpanStart(unsent[0..at]) orelse 0;
+                const wait_span = openCodeSpanStart(unsent[0..at]);
+                const span_open_across_at = wait_span != null and std.mem.indexOfAny(u8, unsent[at..], "`\n") == null;
+                self.send_scan.mistral_wait = !span_open_across_at and at < unsent.len and unsent[at] == '[';
+                self.send_scan.cached_wait_ret = if (span_open_across_at) wait_span.? else 0;
             },
             .none => {},
         }
