@@ -418,7 +418,7 @@ pub const Live = struct {
     fn preparePointSlot(self: *Live, allocator: std.mem.Allocator, n_slots: usize, pos: usize) ![]store.Slot {
         if (self.ready and !self.open) self.clear(allocator);
         prefix_controller.dropPointsAtOrPast(LivePoint, &self.points, pos, allocator, freePoint);
-        prefix_controller.trimPointsForAppend(LivePoint, &self.points, live_point_cap, self.open, self.base, allocator, freePoint);
+        prefix_controller.trimPointsForAppendWithAnchor(LivePoint, &self.points, live_point_cap, self.open, self.base, self.media_start, allocator, freePoint);
         const slots = try allocator.alloc(store.Slot, n_slots);
         @memset(slots, store.nil_slot);
         return slots;
@@ -1507,12 +1507,43 @@ const Adapter = struct {
         log.info("[dsv41-prefix] restore points to SSD at {d}: {d:.2} GB staged, {s} held {d} ms\n", .{ prompt_len, @as(f64, @floatFromInt(w.bytes)) / 1e9, if (stage == .decode) "decode" else "prefill", w.elapsed_ns / std.time.ns_per_ms });
     }
 
+    fn logLiveMiss(live: *const Live, m: State, prompt: []const u32, cap: usize, variant_match: bool) void {
+        if (!live.ready) return;
+        const st_opt = model.currentState(m) catch null;
+        const st_id = if (st_opt) |s| s.id else 0;
+        const st_n = if (st_opt) |s| s.n else 0;
+        const shared = prefix_controller.sharedPrefixLen(live.tokens, prompt);
+        const pts = live.points.items;
+        const lo = if (pts.len > 0) pts[0].pos else 0;
+        const hi = if (pts.len > 0) pts[pts.len - 1].pos else 0;
+        log.info("[dsv41-prefix] live miss: variant_match={any} state_match={any} shared={d} media_cap={d} live_vk=0x{x} live_ms={?d} pts={d} ({d}..{d}) prompt={d} st_n={d}\n", .{
+            variant_match,
+            live.state_id == st_id,
+            shared,
+            cap,
+            live.vision_key,
+            live.media_start,
+            pts.len,
+            lo,
+            hi,
+            prompt.len,
+            st_n,
+        });
+    }
+
     pub fn matchLive(live: *Live, m: State, _: *KVCache, prompt: []const u32, has_tools: bool, cap: usize) ?prefix_controller.LiveMatch {
-        if (!variantMatches(live, m)) return null;
+        const vmatch = variantMatches(live, m);
+        if (!vmatch) {
+            logLiveMiss(live, m, prompt, cap, false);
+            return null;
+        }
         const idx = (live.pick(m, prompt, has_tools, cap) catch |e| {
             log.err("[dsv41-prefix] no rollback: {s}\n", .{@errorName(e)});
             return null;
-        }) orelse return null;
+        }) orelse {
+            logLiveMiss(live, m, prompt, cap, true);
+            return null;
+        };
         return .{ .pos = live.points.items[idx].pos, .point_idx = idx };
     }
 

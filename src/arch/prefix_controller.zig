@@ -392,7 +392,20 @@ pub fn pointBelow(points: anytype, base: usize, end: usize) ?usize {
 /// While a rollback is open and index 0 holds the rollback anchor (`base`), evicts index 1 instead
 /// so a cancel/retry or handover never loses the anchor point.
 pub fn evictionIndex(points: anytype, open: bool, base: usize) usize {
-    return if (open and points.len > 1 and points[0].pos == base) 1 else 0;
+    return evictionIndexWithAnchor(points, open, base, null);
+}
+
+/// Like `evictionIndex`, also sparing the deepest point at or below `media_start` when it is the
+/// sole remaining pre-media anchor (so post-image turns saturating `live_point_cap` cannot turn a
+/// `mediaShareLimit` clamp into a cold prefill).
+pub fn evictionIndexWithAnchor(points: anytype, open: bool, base: usize, media_start: ?u32) usize {
+    var idx: usize = if (open and points.len > 1 and points[0].pos == base) 1 else 0;
+    if (media_start) |ms| {
+        if (points.len > idx + 1 and points[idx].pos <= ms and points[idx + 1].pos > ms) {
+            idx += 1;
+        }
+    }
+    return idx;
 }
 
 /// Pops and releases every trailing point in `list` strictly past `pos`.
@@ -433,8 +446,22 @@ pub fn trimPointsForAppend(
     ctx: anytype,
     comptime releaseFn: fn (@TypeOf(ctx), *P) void,
 ) void {
+    trimPointsForAppendWithAnchor(P, list, cap, open, base, null, ctx, releaseFn);
+}
+
+/// Like `trimPointsForAppend`, also preserving the sole pre-media anchor at or below `media_start`.
+pub fn trimPointsForAppendWithAnchor(
+    comptime P: type,
+    list: *std.ArrayList(P),
+    cap: usize,
+    open: bool,
+    base: usize,
+    media_start: ?u32,
+    ctx: anytype,
+    comptime releaseFn: fn (@TypeOf(ctx), *P) void,
+) void {
     while (list.items.len > 0 and list.items.len >= cap) {
-        var p = list.orderedRemove(evictionIndex(list.items, open, base));
+        var p = list.orderedRemove(evictionIndexWithAnchor(list.items, open, base, media_start));
         releaseFn(ctx, &p);
     }
 }
@@ -2905,6 +2932,27 @@ test "prefix controller primitives: evictionIndex, anchor preservation, point dr
     trimPointsForAppend(TestPoint, &list, 0, false, 0, &rc, ReleaseCounter.release);
     try testing.expectEqual(@as(usize, 0), list.items.len);
     try testing.expectEqual(before_zero_cap + 2, rc.released);
+
+    // Pre-media anchor preservation: keep the deepest point <= media_start when post-image turns saturate cap=8.
+    var media_list: std.ArrayList(TestPoint) = .empty;
+    defer media_list.deinit(a);
+    try media_list.append(a, .{ .pos = 200000 });
+    try media_list.append(a, .{ .pos = 211042 });
+    const ms: u32 = 211500;
+    const post_pts = [_]usize{ 212103, 213158, 213859, 213983, 216095, 216199, 218164, 218317, 218649, 220399 };
+    for (post_pts) |pos| {
+        trimPointsForAppendWithAnchor(TestPoint, &media_list, default_live_point_cap, false, 0, ms, &rc, ReleaseCounter.release);
+        try media_list.append(a, .{ .pos = pos });
+    }
+    try testing.expectEqual(@as(usize, default_live_point_cap), media_list.items.len);
+    try testing.expectEqual(@as(usize, 211042), media_list.items[0].pos);
+    try testing.expectEqual(@as(usize, 220399), media_list.items[media_list.items.len - 1].pos);
+
+    // Open rollback base + sole pre-media anchor + short 2-element boundary never indexes out of bounds.
+    const tri = [_]TestPoint{ .{ .pos = 100 }, .{ .pos = 200 }, .{ .pos = 300 } };
+    try testing.expectEqual(@as(usize, 2), evictionIndexWithAnchor(&tri, true, 100, 250));
+    const pair = [_]TestPoint{ .{ .pos = 100 }, .{ .pos = 300 } };
+    try testing.expectEqual(@as(usize, 1), evictionIndexWithAnchor(&pair, true, 100, 250));
 
     // Lives.forSeat must bounds-check seat indices instead of panicking.
     var lives: Lives(TestLive) = .{};
