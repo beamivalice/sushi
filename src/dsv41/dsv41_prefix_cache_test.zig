@@ -2069,7 +2069,7 @@ const SeatTurn = struct {
         @memcpy(tokens[0..prompt.len], prompt);
         @memcpy(tokens[prompt.len..], reply);
         const want = try dsv41_prefix.capture(al, net.m, tokens.len);
-        try testing.expect(try dsv41_prefix.keepEndPointDsv41(hc, net.m, tokens.len));
+        try testing.expect(try dsv41_prefix.keepEndPointDsv41(hc, net.m, tokens.len, null));
         _ = try dsv41_prefix.publishLiveDsv41(hc, net.m, tokens, false, .{}, cache.config);
         return want;
     }
@@ -2587,7 +2587,7 @@ test "DeepSeek seats: a short turn restored from a shared SSD system prompt does
             try testing.expectEqual(@as(usize, 512), hc.arch.dsv41.recs[0].base);
             _ = mlx.mlx_array_free(try dsv41_model.extend(net.m, b_full[512..], .last));
             want_tip = try dsv41_prefix.capture(a, net.m, b_full.len);
-            try testing.expect(try dsv41_prefix.keepEndPointDsv41(&hc, net.m, b_full.len));
+            try testing.expect(try dsv41_prefix.keepEndPointDsv41(&hc, net.m, b_full.len, null));
             _ = try dsv41_prefix.publishLiveDsv41(&hc, net.m, &b_full, false, .{}, target.config);
         }
         rb.reset();

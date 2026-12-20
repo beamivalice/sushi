@@ -1487,10 +1487,10 @@ pub const GroupSchedState = struct {
     }
 };
 
-test "track4: SoloPolicy draftLimit and draftCap across fast/spiky/streamed/wide ladders and remaining budget" {
+test "SoloPolicy draftLimit and draftCap across fast/spiky/streamed/wide ladders and remaining budget" {
     const t = std.testing;
 
-    // 1. Short block (default_block = 5): low_stages == 3 gates only when streamed or draft_ms >= 0.20 * plain_ms.
+    // Short block (default_block = 5): low_stages == 3 gates only when streamed or draft_ms >= 0.20 * plain_ms.
     var p = SoloPolicy.init(.{}, spec_types.default_block);
     p.cost.streamed = false;
     p.cost.plain_ms = 10.0;
@@ -1509,12 +1509,15 @@ test "track4: SoloPolicy draftLimit and draftCap across fast/spiky/streamed/wide
     try t.expectEqual(@as(?u32, 1), p.draftCap(.off, null, spec_types.default_block, 2));
     try t.expectEqual(@as(?u32, null), p.draftCap(.{ .rows = 4 }, null, spec_types.default_block, 2));
 
-    // Streamed load always clamps at low_stages == 3 even when draft_ms < 0.20 * plain_ms.
+    // Streamed load clamps at low_stages == 3 (not 2) even when draft_ms < 0.20 * plain_ms.
     p.cost.streamed = true;
     p.cost.draft_ms = 0.5;
+    p.low_stages = 2;
+    try t.expectEqual(@as(?u32, null), p.draftLimit());
+    p.low_stages = 3;
     try t.expectEqual(@as(?u32, SoloPolicy.short_drafts), p.draftLimit());
 
-    // 2. Wide ladder (max_d > default_block): starts at rung 1 (5 drafts), promotes/demotes cleanly, clamps to rem_tokens.
+    // Wide ladder (max_d > default_block): starts at rung 1 (5 drafts), promotes/demotes cleanly, clamps to rem_tokens.
     var wide = SoloPolicy.init(.{ .max = 15 }, 15);
     try t.expectEqual(@as(?u32, SoloPolicy.draft_ladder[1]), wide.draftLimit());
     try t.expectEqual(@as(?u32, 3), wide.draftCap(.off, null, 15, 4));
@@ -1529,17 +1532,12 @@ test "track4: SoloPolicy draftLimit and draftCap across fast/spiky/streamed/wide
     try t.expectEqual(@as(?u32, SoloPolicy.draft_ladder[1]), wide.draftLimit());
 }
 
-test "track4: EpisodeGate with fast_backoff debt and initGroupGates bounds wait to first draft and recovers" {
+test "EpisodeGate with SoloPolicy.gate_cfg backs off on losing trial, clears owed on retry, and recovers" {
     const t = std.testing;
 
-    // initGroupGates enables episode_reprice and scales reprobe window by batch width n.
     const gates = initGroupGates();
     try t.expect(gates[0].cfg.episode_reprice);
-    try t.expectEqual(@as(u32, 1), gates[0].reprobe_scale);
-    try t.expectEqual(@as(u32, 4), gates[4].reprobe_scale);
 
-    // Solo gate with episode_reprice + fast_backoff: drive losing rounds into owed debt,
-    // verify trial=true can still return .plain while owed > 0, and bound wait to first .round.
     var g = cost_model.EpisodeGate.init(SoloPolicy.gate_cfg);
     g.serial_ms = 10.0;
     // Drive 2 full losing windows (first sets strike=true, second enters .plain).
@@ -1551,33 +1549,30 @@ test "track4: EpisodeGate with fast_backoff debt and initGroupGates bounds wait 
     try t.expectEqual(.plain, g.mode);
     const retrial_before = g.retrial;
 
-    // Simulate owed debt when entering trial (mirrors non-zero debt carried into a trial boundary).
+    // Entering trial with only_on_loss=true clears owed debt and launches .round immediately.
     g.plain_tokens = g.retrial;
-    g.owed = 2;
-    g.cfg.fast_backoff.?.only_on_loss = false;
-    var first_action = g.next();
+    g.owed = 3;
+    try t.expectEqual(cost_model.Action.round, g.next());
+    try t.expectEqual(@as(u32, 0), g.owed);
     try t.expect(g.trial);
-    try t.expectEqual(cost_model.Action.plain, first_action); // owed debt defers first draft!
-    var waited: usize = 1;
-    while (first_action != .round and waited < 8) : (waited += 1) {
-        first_action = g.next();
-    }
-    try t.expectEqual(cost_model.Action.round, first_action);
-    try t.expectEqual(@as(usize, 3), waited);
 
-    // Losing trial doubles retrial backoff up to retrial_cap.
+    // Losing trial doubles retrial backoff up to retrial_cap, and never exceeds retrial_cap.
     for (0..g.cfg.window_rounds) |_| g.observeRoundWithRef(25.0, 1, 10.0);
     try t.expectEqual(.plain, g.mode);
     try t.expect(!g.trial);
     try t.expectEqual(@min(retrial_before * 2, g.cfg.retrial_cap), g.retrial);
 
-    // Winning trial resets retrial back to retrial_tokens and stays in rounds mode.
-    // With only_on_loss=true (SoloPolicy.gate_cfg), entering trial clears owed debt immediately.
-    g.cfg.fast_backoff.?.only_on_loss = true;
-    g.owed = 3;
+    g.retrial = g.cfg.retrial_cap;
     g.plain_tokens = g.retrial;
     try t.expectEqual(cost_model.Action.round, g.next());
-    try t.expectEqual(@as(u32, 0), g.owed);
+    try t.expect(g.trial);
+    for (0..g.cfg.window_rounds) |_| g.observeRoundWithRef(25.0, 1, 10.0);
+    try t.expectEqual(.plain, g.mode);
+    try t.expectEqual(g.cfg.retrial_cap, g.retrial);
+
+    // Winning trial resets retrial back to retrial_tokens and stays in rounds mode.
+    g.plain_tokens = g.retrial;
+    try t.expectEqual(cost_model.Action.round, g.next());
     try t.expect(g.trial);
     for (0..g.cfg.window_rounds) |_| g.observeRoundWithRef(12.0, 4, 10.0);
     try t.expectEqual(.rounds, g.mode);

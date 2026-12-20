@@ -122,80 +122,12 @@ pub fn getAppMemFootprintMb() u32 {
 }
 
 /// macOS VM pressure level (`kern.memorystatus_vm_pressure_level`): 1 = normal, 2 = warning, 4 = critical.
-/// Returns `synthetic = true` with level 2 (conservative) if the sysctl is unavailable or fails.
-pub const VmPressureReading = struct {
-    level: u32,
-    synthetic: bool,
-};
-
-pub fn readVmPressure() VmPressureReading {
+/// Returns 2 (conservative) if the sysctl is unavailable or fails.
+fn readVmPressureLevel() u32 {
     var level: u32 = 0;
     var len: usize = @sizeOf(u32);
-    if (sysctlbyname("kern.memorystatus_vm_pressure_level", @ptrCast(&level), &len, null, 0) != 0 or len != @sizeOf(u32)) {
-        return .{ .level = 2, .synthetic = true };
-    }
-    return .{ .level = level, .synthetic = false };
-}
-
-fn readVmPressureLevel() u32 {
-    return readVmPressure().level;
-}
-
-/// Net compressor-velocity sample over a >= 2 s window:
-/// `max(0, Δtotal_uncompressed_pages_in_compressor) + Δswapouts`.
-pub const CompressorVelocity = struct {
-    net_pages: u64,
-    delta_uncompressed_pages: u64,
-    delta_swapouts: u64,
-    window_ns: u64,
-};
-
-pub const CompressorTracker = struct {
-    pub const min_window_ns: u64 = 2 * std.time.ns_per_s;
-
-    initialized: bool = false,
-    prev_ns: u64 = 0,
-    prev_uncompressed_pages: u64 = 0,
-    prev_swapouts: u64 = 0,
-
-    /// Lazily updates the baseline on read and returns a velocity sample once at least
-    /// `min_window_ns` (2 s) has elapsed since the previous baseline.
-    pub fn sample(self: *CompressorTracker, now_ns: u64, uncompressed_pages: u64, swapouts: u64) ?CompressorVelocity {
-        if (!self.initialized) {
-            self.initialized = true;
-            self.prev_ns = now_ns;
-            self.prev_uncompressed_pages = uncompressed_pages;
-            self.prev_swapouts = swapouts;
-            return null;
-        }
-        const elapsed = now_ns -| self.prev_ns;
-        if (elapsed < min_window_ns) return null;
-        const delta_uncompressed = uncompressed_pages -| self.prev_uncompressed_pages;
-        const delta_swapouts = swapouts -| self.prev_swapouts;
-        self.prev_ns = now_ns;
-        self.prev_uncompressed_pages = uncompressed_pages;
-        self.prev_swapouts = swapouts;
-        return .{
-            .net_pages = delta_uncompressed +| delta_swapouts,
-            .delta_uncompressed_pages = delta_uncompressed,
-            .delta_swapouts = delta_swapouts,
-            .window_ns = elapsed,
-        };
-    }
-};
-
-var compressor_tracker_mu: std.atomic.Mutex = .unlocked;
-var compressor_tracker: CompressorTracker = .{};
-
-/// Reads current `VmStats64` and lazily computes a 2 s net compressor-velocity sample.
-/// Returns `null` on query failure, first call, or within the 2 s window.
-pub fn sampleCompressorVelocity(now_ns: u64) ?CompressorVelocity {
-    var vm = std.mem.zeroes(VmStats64);
-    var count: u32 = @sizeOf(VmStats64) / @sizeOf(i32);
-    if (host_statistics64(mach_host_self(), 4, @ptrCast(&vm), &count) != 0) return null;
-    while (!compressor_tracker_mu.tryLock()) std.atomic.spinLoopHint();
-    defer compressor_tracker_mu.unlock();
-    return compressor_tracker.sample(now_ns, vm.total_uncompressed_pages_in_compressor, vm.swapouts);
+    if (sysctlbyname("kern.memorystatus_vm_pressure_level", @ptrCast(&level), &len, null, 0) != 0 or len != @sizeOf(u32)) return 2;
+    return level;
 }
 
 /// Bytes the OS will grant a new wiring:
@@ -548,32 +480,4 @@ test "cached AGX property reads and total_mem_override remain valid across repea
             try std.testing.expect(getGpuInUseSystemMemBytes() <= real_mem);
         }
     }
-}
-
-test "CompressorTracker computes 2s net compressor velocity with saturating deltas" {
-    const t = std.testing;
-    var tr: CompressorTracker = .{};
-
-    // First sample seeds baseline without emitting a startup spike.
-    try t.expectEqual(@as(?CompressorVelocity, null), tr.sample(10 * std.time.ns_per_s, 1000, 50));
-
-    // Inside the 2s window, baseline holds and returns null.
-    try t.expectEqual(@as(?CompressorVelocity, null), tr.sample(11 * std.time.ns_per_s, 1200, 55));
-
-    // At 2s, delta counts both compressor growth and swapouts.
-    const s1 = tr.sample(12 * std.time.ns_per_s, 1500, 62).?;
-    try t.expectEqual(@as(u64, 500), s1.delta_uncompressed_pages);
-    try t.expectEqual(@as(u64, 12), s1.delta_swapouts);
-    try t.expectEqual(@as(u64, 512), s1.net_pages);
-    try t.expectEqual(@as(u64, 2 * std.time.ns_per_s), s1.window_ns);
-
-    // Compressor shrinkage saturates to 0 while active swapouts still register.
-    const s2 = tr.sample(15 * std.time.ns_per_s, 900, 70).?;
-    try t.expectEqual(@as(u64, 0), s2.delta_uncompressed_pages);
-    try t.expectEqual(@as(u64, 8), s2.delta_swapouts);
-    try t.expectEqual(@as(u64, 8), s2.net_pages);
-
-    // Counter reset/wrap saturates cleanly without underflow.
-    const s3 = tr.sample(17 * std.time.ns_per_s, 10, 1).?;
-    try t.expectEqual(@as(u64, 0), s3.net_pages);
 }

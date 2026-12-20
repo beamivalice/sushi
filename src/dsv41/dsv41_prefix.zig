@@ -415,10 +415,15 @@ pub const Live = struct {
         return n;
     }
 
-    fn preparePointSlot(self: *Live, allocator: std.mem.Allocator, n_slots: usize, pos: usize) ![]store.Slot {
+    fn effectiveMediaStart(published: ?u32, pending: ?u32) ?u32 {
+        if (published) |p| return if (pending) |q| @min(p, q) else p;
+        return pending;
+    }
+
+    fn preparePointSlot(self: *Live, allocator: std.mem.Allocator, n_slots: usize, pos: usize, pending_media_start: ?u32) ![]store.Slot {
         if (self.ready and !self.open) self.clear(allocator);
         prefix_controller.dropPointsAtOrPast(LivePoint, &self.points, pos, allocator, freePoint);
-        prefix_controller.trimPointsForAppendWithAnchor(LivePoint, &self.points, live_point_cap, self.open, self.base, self.media_start, allocator, freePoint);
+        prefix_controller.trimPointsForAppend(LivePoint, &self.points, live_point_cap, self.open, self.base, effectiveMediaStart(self.media_start, pending_media_start), allocator, freePoint);
         const slots = try allocator.alloc(store.Slot, n_slots);
         @memset(slots, store.nil_slot);
         return slots;
@@ -428,10 +433,14 @@ pub const Live = struct {
     /// On Cooler with pre-allocated `Points` slots, copies into a free slot instead of retaining references to live
     /// state arrays or allocating from the pool.
     pub fn keep(self: *Live, allocator: std.mem.Allocator, m: *model.Model, cp: *const transformer.SSMCheckpoint, disk_id: ?u64) !void {
+        return self.keepWithMedia(allocator, m, cp, disk_id, null);
+    }
+
+    pub fn keepWithMedia(self: *Live, allocator: std.mem.Allocator, m: *model.Model, cp: *const transformer.SSMCheckpoint, disk_id: ?u64, pending_media_start: ?u32) !void {
         const extra = if (model.currentState(m) catch null) |st| st.extra_rings.len else 0;
         const n_slots = dsv41_snapshot.slotCount(m) + extra;
         if (cp.layers.len != 2 * n_slots) return error.Dsv41CheckpointMismatch;
-        const slots = try self.preparePointSlot(allocator, n_slots, cp.pos);
+        const slots = try self.preparePointSlot(allocator, n_slots, cp.pos, pending_media_start);
         errdefer {
             for (slots) |*sl| dsv41_snapshot.freeSlot(sl);
             allocator.free(slots);
@@ -469,7 +478,7 @@ pub const Live = struct {
     pub fn keepRestoredFromState(self: *Live, allocator: std.mem.Allocator, m: *model.Model, pos: usize, disk_id: ?u64) !void {
         const st = try model.ensureState(m);
         if (st.n != pos) return error.Dsv41CachePositionMismatch;
-        const slots = try self.preparePointSlot(allocator, dsv41_snapshot.slotCount(m) + st.extra_rings.len, pos);
+        const slots = try self.preparePointSlot(allocator, dsv41_snapshot.slotCount(m) + st.extra_rings.len, pos, null);
         errdefer {
             for (slots) |*sl| dsv41_snapshot.freeSlot(sl);
             allocator.free(slots);
@@ -1228,7 +1237,7 @@ pub fn writeThroughDsv41(self: *pc.HotPrefixCache, m: *dsv41_model.Model, cache:
     const meta = self.takeCommitMeta();
     if (cps.len == 0) return;
     if (m.bound) |r| if (r.ablation != null) {
-        if (liveFor(self, m)) |live| keepLive(self, live, m, cps);
+        if (liveFor(self, m)) |live| keepLive(self, live, m, cps, media.start);
         for (cps) |*cp| cp.release();
         return;
     };
@@ -1242,8 +1251,8 @@ fn restoredAt(m: *dsv41_model.Model, pos: usize) void {
     };
 }
 
-fn keepLive(self: *pc.HotPrefixCache, live: *Live, m: *model.Model, cps: []SSMCheckpoint) void {
-    for (cps) |*cp| if (!cp.isReleased()) live.keep(self.allocator, m, cp, null) catch |err| {
+fn keepLive(self: *pc.HotPrefixCache, live: *Live, m: *model.Model, cps: []SSMCheckpoint, pending_media_start: ?u32) void {
+    for (cps) |*cp| if (!cp.isReleased()) live.keepWithMedia(self.allocator, m, cp, null, pending_media_start) catch |err| {
         log.warn("  [dsv41-prefix] live point at {d} not kept: {s}\n", .{ cp.pos, @errorName(err) });
     };
 }
@@ -1261,7 +1270,7 @@ pub fn writeDecodePointDsv41(self: *pc.HotPrefixCache, cache: *transformer.KVCac
 /// A finished request's state stands right behind `pos`, the reply the next prompt repeats: one more point of the
 /// request's record, where the next turn's rollback changes nothing and prefills only what is new. A request with no
 /// record (a RAM tier, checkpoints off) keeps none, and neither does a state that stands elsewhere.
-pub fn keepEndPointDsv41(self: *pc.HotPrefixCache, m: *dsv41_model.Model, pos: usize) !bool {
+pub fn keepEndPointDsv41(self: *pc.HotPrefixCache, m: *dsv41_model.Model, pos: usize, pending_media_start: ?u32) !bool {
     const live = liveFor(self, m) orelse return false;
     if ((live.ready and !live.open) or live.points.items.len == 0) return false;
     const st = (try model.currentState(m)) orelse return false;
@@ -1273,7 +1282,7 @@ pub fn keepEndPointDsv41(self: *pc.HotPrefixCache, m: *dsv41_model.Model, pos: u
         return false;
     };
     defer cp.deinit(self.allocator);
-    live.keep(self.allocator, m, &cp, null) catch |err| {
+    live.keepWithMedia(self.allocator, m, &cp, null, pending_media_start) catch |err| {
         log.warn("  [dsv41-prefix] restore point behind the reply at {d} not kept: {s}\n", .{ pos, @errorName(err) });
         return false;
     };
@@ -1532,8 +1541,7 @@ const Adapter = struct {
     }
 
     pub fn matchLive(live: *Live, m: State, _: *KVCache, prompt: []const u32, has_tools: bool, cap: usize) ?prefix_controller.LiveMatch {
-        const vmatch = variantMatches(live, m);
-        if (!vmatch) {
+        if (!variantMatches(live, m)) {
             logLiveMiss(live, m, prompt, cap, false);
             return null;
         }
@@ -1890,11 +1898,21 @@ test "dsv41 Live.preparePointSlot preserves rollback anchor when open and writeT
         const slots = try a.alloc(store.Slot, 0);
         try live.points.append(a, .{ .pos = 100 + i * 100, .slots = slots });
     }
-    const next_slots = try live.preparePointSlot(a, 0, 100 + @as(usize, live_point_cap) * 100);
+    const next_slots = try live.preparePointSlot(a, 0, 100 + @as(usize, live_point_cap) * 100, null);
     try live.points.append(a, .{ .pos = 100 + @as(usize, live_point_cap) * 100, .slots = next_slots });
     // Anchor at pos=100 must remain at index 0; pos=200 (the shallowest post-rollback point) was evicted instead.
     try testing.expectEqual(@as(usize, 100), live.points.items[0].pos);
     try testing.expectEqual(@as(usize, 300), live.points.items[1].pos);
+
+    // First-image saturation before publish: pending_media_start spares pre-media anchor without mutating self.media_start.
+    var img_live: Live = .{};
+    defer img_live.deinit(a);
+    for (1..11) |k| {
+        const s = try img_live.preparePointSlot(a, 0, k * 100, 150);
+        try img_live.points.append(a, .{ .pos = k * 100, .slots = s });
+    }
+    try testing.expectEqual(@as(usize, 100), img_live.points.items[0].pos);
+    try testing.expectEqual(@as(?u32, null), img_live.media_start);
 
     var hc = pc.HotPrefixCache.init(a, 2);
     defer hc.deinit();
