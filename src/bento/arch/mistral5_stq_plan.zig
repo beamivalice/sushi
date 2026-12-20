@@ -19,7 +19,7 @@ pub const Config = struct {
     latent: u32,
     hidden: u32,
     rates: []const u8,
-    custom_rates: [grid.len]u8 = undefined,
+    custom_rates: [grid.len]u8 = @splat(0),
     custom_rates_len: u8 = 0,
     target_tenths: f64,
     w1_bonus_n: u8 = 8,
@@ -29,6 +29,28 @@ pub const Config = struct {
 
     pub fn rateList(self: *const Config) []const u8 {
         return if (self.custom_rates_len > 0) self.custom_rates[0..self.custom_rates_len] else self.rates;
+    }
+
+    pub fn canonicalFloorMaxFrac(self: *const Config) f64 {
+        return if (self.floor_max_frac == 0) 0 else self.floor_max_frac;
+    }
+
+    pub fn validate(self: *const Config) !void {
+        if (self.custom_rates_len > grid.len) return error.BadRatePalette;
+        const r = self.rateList();
+        if (r.len < 2 or r.len > grid.len) return error.BadRatePalette;
+        var prev: u8 = 0;
+        for (r) |n| {
+            if (std.mem.indexOfScalar(u8, &grid, n) == null or n <= prev) return error.BadRatePalette;
+            prev = n;
+        }
+        if (!std.math.isFinite(self.floor_max_frac) or self.floor_max_frac < 0 or self.floor_max_frac > 1) return error.InvalidFloorFrac;
+        if (!std.math.isFinite(self.target_tenths) or self.target_tenths <= 0) return error.InvalidRateTarget;
+        const target_units = self.hundredths() * 16;
+        const max_units = @as(u64, r[r.len - 1]) * 100;
+        const eff_min = if (self.floor_max_frac == 0) r[1] else r[0];
+        const min_units = @as(u64, eff_min) * 100;
+        if (target_units > max_units or target_units < min_units) return error.InvalidRateTarget;
     }
 
     fn minimumIndex(self: *const Config, layer: []const Expert) usize {
@@ -58,18 +80,20 @@ pub const Options = struct {
     // Fractional tenths retain e.g. 2.25 bpw. Budget arithmetic uses hundredths.
     target_tenths: f64 = 20,
     w1_bonus_n: u8 = 8,
-    rates_buf: [grid.len]u8 = undefined,
+    rates_buf: [grid.len]u8 = @splat(0),
     rates_len: u8 = 0,
     floor_max_frac: ?f64 = null,
 
     pub fn setRates(self: *Options, slice: []const u8) !void {
         if (slice.len < 2 or slice.len > grid.len) return error.BadRatePalette;
+        var tmp: [grid.len]u8 = @splat(0);
         var prev: u8 = 0;
         for (slice, 0..) |n, i| {
             if (std.mem.indexOfScalar(u8, &grid, n) == null or n <= prev) return error.BadRatePalette;
-            self.rates_buf[i] = n;
+            tmp[i] = n;
             prev = n;
         }
+        self.rates_buf = tmp;
         self.rates_len = @intCast(slice.len);
     }
 
@@ -79,7 +103,7 @@ pub const Options = struct {
         if (self.scrub_floor != .auto) cfg.scrub_floor = self.scrub_floor == .on;
         cfg.w1_bonus_n = self.w1_bonus_n;
         cfg.target_tenths = self.target_tenths;
-        if (self.floor_max_frac) |f| cfg.floor_max_frac = f;
+        if (self.floor_max_frac) |f| cfg.floor_max_frac = if (f == 0) 0 else f;
         if (!flash24 and self.target_tenths > 20) {
             cfg.rates = &.{ 28, 32, 36, 40, 44, 48, 56, 64 };
             // Keep the original fixed allowance and fund the extra bits on
@@ -219,6 +243,7 @@ fn checkLayers(layers: []const u32, count: usize) !void {
 }
 
 fn init(a: Allocator, cfg: Config, inputs: []const Expert, experts: usize, fixed: Fixed) !Plan {
+    try cfg.validate();
     if (experts == 0 or experts > 512 or inputs.len == 0 or inputs.len % experts != 0 or inputs.len / experts > 256) return error.InvalidGeometry;
     var bytes = try fixed.total();
     if (bytes > cfg.cap) return error.OverBudget;
@@ -303,7 +328,7 @@ const Choice = struct {
 };
 
 /// Marginal-gain MCKP heuristic. Model distortion per live weight as
-/// sqrt(F) * 2^(-2*bpw) to damp outliers. Reserve at most 30% floor
+/// sqrt(F) * 2^(-2*bpw) to damp outliers. Reserve at most `floor_max_frac` (default 30%) floor
 /// choices per layer, then buy upgrades globally in gain/byte order.
 pub fn allocate(a: Allocator, recipe: Recipe, inputs: []const Expert, experts: usize, fixed: Fixed) !Plan {
     return allocateConfig(a, recipe.config(), inputs, experts, fixed);
@@ -406,7 +431,7 @@ pub fn parse(a: Allocator, recipe: Recipe, text: []const u8, layers: []const u32
         if (w1 != .array or w2 != .array or w1.array.items.len != experts or w2.array.items.len != experts) return error.RatePlanInvalid;
         const minimum = cfg.minimumIndex(inputs[i * experts ..][0..experts]);
         for (w1.array.items, w2.array.items, plan.entries[i * experts ..][0..experts]) |x, y, *e| {
-            e.n1 = try rate(x, grid[1..]);
+            e.n1 = try rate(x, &grid);
             e.n2 = try rate(y, &grid);
             if (e.n1 < e.n2 or std.mem.indexOfScalar(u8, cfg.rateList()[minimum..], e.mean()) == null) return error.RatePlanInvalid;
         }
@@ -656,6 +681,38 @@ test "M5 PAIR1 Nano uses full grid for clean asymmetric splits and supports cust
         try t.expect(std.mem.indexOfScalar(u8, c275.rateList(), e.mean()) != null);
         try t.expectEqual(@as(u8, 8), e.n1 - e.n2);
     }
+
+    // setRates does not corrupt existing palette on error.
+    try expectError(error.BadRatePalette, opts.setRates(&.{ 40, 36 }));
+    try t.expectEqualSlices(u8, &.{ 36, 40, 48, 56 }, opts.config(false).rateList());
+
+    // floor_max_frac = 0.0, 1.0, 2-rate scrub_floor, 1.5 bpw (24), and target bounds validation.
+    var c_zero = opts.config(false);
+    c_zero.floor_max_frac = 0.0;
+    const p_zero = try allocateConfig(t.allocator, c_zero, &mix, mix.len, .{});
+    defer p_zero.deinit(t.allocator);
+    for (p_zero.entries) |e| try t.expect(e.mean() >= 40);
+
+    var opts_two = Options{ .target_tenths = 20, .scrub_floor = .on, .floor_max_frac = 1.0 };
+    try opts_two.setRates(&.{ 24, 48 });
+    const c_two = opts_two.config(false);
+    const scrub_in = [_]Expert{
+        .{ .alive = 1000, .fisher = 1 }, .{ .alive = 1000, .fisher = 1 }, // <=50% dead -> max rate (48)
+        .{ .alive = 2800, .fisher = 1 }, .{ .alive = 2800, .fisher = 1 }, // <=75% live -> 2nd highest (24)
+    };
+    const p_two = try allocateConfig(t.allocator, c_two, &scrub_in, 2, .{});
+    defer p_two.deinit(t.allocator);
+    try t.expectEqual(@as(u8, 48), p_two.entries[0].mean());
+    try t.expectEqual(@as(u8, 24), p_two.entries[2].mean());
+    try t.expectEqual(@as(u8, 24), p_two.entries[2].n1);
+    try t.expectEqual(@as(u8, 24), p_two.entries[2].n2);
+
+    var c_hi = c275;
+    c_hi.target_tenths = 37.5;
+    try expectError(error.InvalidRateTarget, allocateConfig(t.allocator, c_hi, &mix, mix.len, .{}));
+    var c_lo = c_zero;
+    c_lo.target_tenths = 24;
+    try expectError(error.InvalidRateTarget, allocateConfig(t.allocator, c_lo, &mix, mix.len, .{}));
 }
 
 test "M5 PAIR1 widest fallback breaks equal-padded ties by descending live channels" {

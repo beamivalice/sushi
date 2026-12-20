@@ -1860,7 +1860,6 @@ fn portableProvenance(
     layers: []const Layer,
     rates: plan.Options,
     cfg: plan.Config,
-    flash: bool,
     recipe: QuantRecipe,
     base_shards: usize,
     dense_bytes: usize,
@@ -1914,7 +1913,6 @@ fn portableProvenance(
     pool.run(tasks.len, &hw, HashWork.run);
     for (results) |r| if (r.err) |err| return err;
 
-    _ = flash;
     var sha = std.crypto.hash.sha2.Sha256.init(.{});
     sha.update("m5-pair1-v3");
     sha.update(hess.gramTag());
@@ -1922,7 +1920,8 @@ fn portableProvenance(
     sha.update(&.{rates.w1_bonus_n});
     sha.update(cfg.rateList());
     sha.update(&.{@intFromBool(cfg.scrub_floor)});
-    sha.update(std.mem.asBytes(&cfg.floor_max_frac));
+    const floor_frac = cfg.canonicalFloorMaxFrac();
+    sha.update(std.mem.asBytes(&floor_frac));
     recipe.updateHash(&sha);
     sha.update(std.mem.asBytes(&base_shards));
     sha.update(std.mem.asBytes(&dense_bytes));
@@ -2002,9 +2001,11 @@ pub fn packRange(gpa: Alloc, io: Io, source: Io.Dir, cap: Io.Dir, out: Io.Dir, w
     hash.update(std.mem.asBytes(&rates.target_tenths));
     hash.update(&.{rates.w1_bonus_n});
     const cfg = rates.config(flash);
+    try cfg.validate();
     hash.update(cfg.rateList());
     hash.update(&.{@intFromBool(cfg.scrub_floor)});
-    hash.update(std.mem.asBytes(&cfg.floor_max_frac));
+    const floor_frac = cfg.canonicalFloorMaxFrac();
+    hash.update(std.mem.asBytes(&floor_frac));
     // Bind effective quantization recipe (factor precision, pin_pass, WAVA, scale mode)
     // into resume identity while keeping --layer-range outside it.
     recipe.updateHash(&hash);
@@ -2023,7 +2024,6 @@ pub fn packRange(gpa: Alloc, io: Io, source: Io.Dir, cap: Io.Dir, out: Io.Dir, w
     } else {
         var iter = out.iterate();
         if (try iter.next(io) != null) return error.OutputNotEmpty;
-        try w.publish(marker, rev);
     }
     const previous = pair.i8_aware;
     defer pair.i8_aware = previous;
@@ -2061,7 +2061,8 @@ pub fn packRange(gpa: Alloc, io: Io, source: Io.Dir, cap: Io.Dir, out: Io.Dir, w
         const alloc_s = @import("../pipeline/stq_driver.zig").secondsBetween(t_alloc, Io.Timestamp.now(io, .awake));
         std.debug.print("[mistral5-stq-prof] allocate={d:.2}s base_shards={d} dense_bytes={d}\n", .{ alloc_s, base_shards, dense_bytes });
     }
-    const provenance = try portableProvenance(bg_pool, a, io, source, cap, &src, layers, rates, cfg, flash, recipe, base_shards, dense_bytes);
+    const provenance = try portableProvenance(bg_pool, a, io, source, cap, &src, layers, rates, cfg, recipe, base_shards, dense_bytes);
+    if (!resuming) try w.publish(marker, rev);
     w.provenance = provenance;
     if (layer_range == null) {
         _ = try base.nonExperts(&w, &src, dense_opt, true);
@@ -2305,6 +2306,22 @@ test "M5 PAIR1 CPU dead banks preserve asymmetric metadata and resume identity" 
     try expectError(error.ResumeMismatch, pack(t.allocator, io, dir, dir, out, 1, true, .{ .scrub_floor = .on, .w1_bonus_n = 16 }));
     try expectError(error.ResumeMismatch, pack(t.allocator, io, dir, dir, out, 1, true, .{ .target_tenths = 24, .w1_bonus_n = 16 }));
     try expectError(error.ResumeMismatch, pack(t.allocator, io, dir, dir, out, 1, true, .{}));
+    // Changed --floor-max-frac or --rates alone must reject resume, while explicit defaults match omitted flags.
+    try expectError(error.ResumeMismatch, pack(t.allocator, io, dir, dir, out, 1, true, .{ .w1_bonus_n = 16, .floor_max_frac = 0.25 }));
+    var alt_rates = plan.Options{ .w1_bonus_n = 16 };
+    try alt_rates.setRates(&.{ 28, 32, 36, 44 });
+    try expectError(error.ResumeMismatch, pack(t.allocator, io, dir, dir, out, 1, true, alt_rates));
+    var explicit_default = plan.Options{ .w1_bonus_n = 16, .floor_max_frac = 0.30 };
+    try explicit_default.setRates(&.{ 28, 32, 40, 44 });
+    _ = try pack(t.allocator, io, dir, dir, out, 1, true, explicit_default);
+
+    // Failed allocation/validation before writing shards must leave --out empty so a corrected retry succeeds.
+    const out_retry = try dir.createDirPathOpen(io, "out_retry", .{ .open_options = .{ .iterate = true } });
+    defer out_retry.close(io);
+    var bad_opts = plan.Options{ .target_tenths = 27.5, .w1_bonus_n = 8 };
+    try bad_opts.setRates(&.{ 48, 56 });
+    try expectError(error.InvalidRateTarget, pack(t.allocator, io, dir, dir, out_retry, 1, false, bad_opts));
+    _ = try pack(t.allocator, io, dir, dir, out_retry, 1, false, rates);
 }
 
 test "M5 PAIR1 CPU batch limits account for routed rows and partial banks" {
