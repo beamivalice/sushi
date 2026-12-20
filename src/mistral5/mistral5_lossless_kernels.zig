@@ -378,15 +378,16 @@ pub const smat_source =
     \\uint i=((lane>>2)&4)+((lane>>1)&3),j=((lane>>1)&4)+2*(lane&1);
     \\uint r0=start+min(m0+i,live-1);
     \\uint r1=start+min(m0+8+i,live-1);
-    \\size_t a0=FUSE_ACT?size_t(slots[r0]/uint(TOPK))*K:size_t(r0)*uint(PITCH);
-    \\size_t a1=FUSE_ACT?size_t(slots[r1]/uint(TOPK))*K:size_t(r1)*uint(PITCH);
     \\bool has_m1=(m0+8)<live;
     \\const device uchar *bank=w+size_t(simd_broadcast_first(offs16[e]))*16;
     \\constexpr uint W_STRIDE=40;
     \\alignas(16) threadgroup half w_tg[64][W_STRIDE];
+    \\alignas(16) threadgroup half a_tg[64][W_STRIDE];
     \\alignas(8) threadgroup float sw_tg[64];
     \\M5_HOIST_META(scale_ptr);
     \\uint wr_l=tid>>2,w_chunk=tid&3,wr_w=tile+wr_l;
+    \\uint route=start+min(wr_l,live-1);
+    \\size_t a=FUSE_ACT?size_t(slots[route]/uint(TOPK))*K:size_t(route)*uint(PITCH);
     \\uint wr_s=tile+tid;
     \\uint padding=meta.mode==2?wr_s*((4-blocks%4)%4):0;
     \\uint origin=tid<64 && blocks && meta.mode==2 && wr_s<N?row_base[meta.roff+wr_s]:0;
@@ -394,10 +395,14 @@ pub const smat_source =
     \\uint col_k=w_chunk*8;
     \\uint cur_word=0u;
     \\float cur_sw=0.0f;
+    \\half4 ac0,ac1;
     \\if(blocks>0){
     \\    if(wr_w<N) cur_word=w_ptr[0];
     \\    if(tid<64 && wr_s<N)
     \\        cur_sw=m5_load_scale(meta,wr_s*blocks,padding,origin,scale_ptr,esc_idx,esc_val);
+    \\    float4 lo=clamp(*reinterpret_cast<const device float4*>(x+a+col_k),float4(-65504.0f),float4(65504.0f));
+    \\    float4 hi=clamp(*reinterpret_cast<const device float4*>(x+a+col_k+4),float4(-65504.0f),float4(65504.0f));
+    \\    ac0=half4(lo); ac1=half4(hi);
     \\}
     \\float2 acc0[4]={},acc1[4]={};
     \\for(uint k=0;k<blocks;k++){
@@ -405,12 +410,17 @@ pub const smat_source =
     \\    half4 h1=half4(m5_fp4_vec(cur_word>>16));
     \\    *reinterpret_cast<threadgroup half4*>(&w_tg[wr_l][col_k])=h0;
     \\    *reinterpret_cast<threadgroup half4*>(&w_tg[wr_l][col_k+4])=h1;
+    \\    *reinterpret_cast<threadgroup half4*>(&a_tg[wr_l][col_k])=ac0;
+    \\    *reinterpret_cast<threadgroup half4*>(&a_tg[wr_l][col_k+4])=ac1;
     \\    if(tid<64) sw_tg[tid]=cur_sw;
     \\    threadgroup_barrier(mem_flags::mem_threadgroup);
     \\    if(k+1<blocks){
     \\        if(wr_w<N) cur_word=w_ptr[(k+1)*4];
     \\        if(tid<64 && wr_s<N)
     \\            cur_sw=m5_load_scale(meta,wr_s*blocks+k+1,padding,origin,scale_ptr,esc_idx,esc_val);
+    \\        float4 lo=clamp(*reinterpret_cast<const device float4*>(x+a+(k+1)*32+col_k),float4(-65504.0f),float4(65504.0f));
+    \\        float4 hi=clamp(*reinterpret_cast<const device float4*>(x+a+(k+1)*32+col_k+4),float4(-65504.0f),float4(65504.0f));
+    \\        ac0=half4(lo); ac1=half4(hi);
     \\    }
     \\    if(m0<live && tile+n_off<N){
     \\        simdgroup_float8x8 sum0[4],sum1[4];
@@ -421,15 +431,9 @@ pub const smat_source =
     \\        }
     \\        #pragma clang loop unroll(disable)
     \\        for(uint u=0;u<4;u++){
-    \\            float2 xv0=clamp(*reinterpret_cast<const device float2*>(x+a0+k*32+8*u+j),float2(-65504.0f),float2(65504.0f));
     \\            simdgroup_matrix<half,8,8> left0,left1;
-    \\            left0.thread_elements()[0]=half(xv0.x);
-    \\            left0.thread_elements()[1]=half(xv0.y);
-    \\            if(has_m1){
-    \\                float2 xv1=clamp(*reinterpret_cast<const device float2*>(x+a1+k*32+8*u+j),float2(-65504.0f),float2(65504.0f));
-    \\                left1.thread_elements()[0]=half(xv1.x);
-    \\                left1.thread_elements()[1]=half(xv1.y);
-    \\            }
+    \\            simdgroup_load(left0,&a_tg[m0][u*8],W_STRIDE);
+    \\            if(has_m1) simdgroup_load(left1,&a_tg[m0+8][u*8],W_STRIDE);
     \\            #pragma clang loop unroll(full)
     \\            for(uint v=0;v<4;v++){
     \\                simdgroup_matrix<half,8,8> right;
@@ -1220,10 +1224,10 @@ test "mistral5 forwardRagged matches CPU across grouped and sorted cutovers" {
     defer api.free(esc);
     const scales = Scales{ .raw = raw, .codes = raw, .scale_mode = mode, .lut = table, .row_base = raw, .row_off = offs, .esc_off = esc, .esc_idx = offs, .esc_val = mode };
     const bank = RaggedBank{ .max_h = n, .expert_h = widths, .w1_data = w, .w2_data = w, .w1_offs16 = offs, .w2_offs16 = offs, .ws1_offs = offs, .ws2_offs = offs, .ws1 = scales, .ws2 = scales };
-    var values: [33][n]f32 = @splat(@splat(8));
-    var routes: [33][k]u32 = undefined;
-    var mix: [33][k]f32 = undefined;
-    for (0..33) |r| for (0..k) |j| {
+    var values: [322][n]f32 = @splat(@splat(8));
+    var routes: [322][k]u32 = undefined;
+    var mix: [322][k]f32 = undefined;
+    for (0..322) |r| for (0..k) |j| {
         values[r][j] = @as(f32, @floatFromInt(r + j + 1)) / 16;
         routes[r][j] = @intCast((r + j) % k);
         mix[r][j] = @as(f32, @floatFromInt(j + 1)) / 64;
@@ -1231,8 +1235,8 @@ test "mistral5 forwardRagged matches CPU across grouped and sorted cutovers" {
     const dev = device.current();
     const Case = struct { profile: device.Profile, rows: []const c_int };
     const cases = [_]Case{
-        .{ .profile = dev, .rows = &.{ 1, 2, 8, 16, 17, 24, 25, 32, 33 } },
-        .{ .profile = device.simdOnly(), .rows = &.{ 24, 25, 33 } },
+        .{ .profile = dev, .rows = &.{ 1, 2, 8, 16, 17, 24, 25, 32, 33, 321 } },
+        .{ .profile = device.simdOnly(), .rows = &.{ 24, 25, 33, 321 } },
         .{ .profile = device.Profile.from("g17s", .{ .major = 26, .minor = 2 }, false), .rows = &.{ 24, 25 } },
     };
     for (cases) |case| {
