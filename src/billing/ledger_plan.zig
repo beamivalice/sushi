@@ -1370,7 +1370,8 @@ pub fn cacheCommitBytes(config: *const model_mod.ModelConfig, prompt_len: u64, m
     return bills_policy.cacheCommitBytesAt(config, prompt_len, max_tokens, kv_bits, chunk, getEffectiveContextLength(config), mtp_on);
 }
 
-/// Rows a speculative round's verify forward is billed at (matches `sampler_draw.max_rows`).
+/// Rows a speculative round's verify forward is billed at.
+/// Cross-tier invariant: must mirror `src/sampler_draw.zig:max_rows` (host-tier leaf cannot import `sampler_draw`).
 const ROUND_ROWS: u64 = 16;
 
 fn decodeForwardRows(past: u64) u64 {

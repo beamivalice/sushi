@@ -6,7 +6,7 @@ Sushi Cooler runs decode, prefill, vision, and sampling directly on our own Meta
 
 ## Where it serves
 
-One pure decision at load time governs every architecture: `cooler_side.sideOf` / `cooler_side.onEngine` (`src/cooler_side.zig`, lint `cooler-side-query`), returning `.engine`, `.mlx_no_engine`, `.mlx_by_flag`, `.mlx_by_setting`, `.mlx_gap`, or `.mlx_in_test`. A load's side is fixed for its life with no per-forward fallback: a failed engine forward fails the request.
+Every supported architecture runs exclusively on Sushi Cooler with no per-forward fallback: a failed engine forward fails the request. `cooler_side.formatGap` (`src/cooler_side.zig`) delegates to an arch's optional `coolerGap` hook to reject unsupported checkpoint formats before loading weights.
 
 | Architecture (`registry.zig`) | Engine side & forwards |
 |---|---|
@@ -35,7 +35,7 @@ Every prefill chunk width (including state-only `extendState`) runs on Cooler, w
 - **Zero-MLX steady state (`MlxAtRest`):** `mlx.calls` counts every Zig → mlx-c FFI entry (`mlx-extern` lint enforces single declaration in `src/mlx.zig`; `SUSHI_MLX_CALLS_TRACE=1` prints per-symbol tallies). Under a Cooler hold:
   - MLX's allocator is snapshot once (skipped if `mlx.changes` did not advance since boot's `mlx.noteAllocator`) and never queried again; pool clears/caps/wired-limit updates are queued via `mlx.payOwed` for MLX's next turn.
   - Any mlx-c call at rest increments `mlx.rest_breaks`; swallowed settings increment `mlx.rest_swallows` (both pinned to `0` by phase-by-phase census tests; a Cooler unload warns if non-zero).
-  - If a legacy MLX model runs beside a resident Cooler model, `arch_handle.turnFor` (`engine.turnTo` / `Turn.end`) temporarily exits the rest state, pays owed MLX ops, and re-snapshots on return.
+  - `arch_handle.turnFor` (`engine.turnToModel(true, &m.ptr.cooler_budget)`) installs each loaded Cooler model's pool budget slot and gate for its unit of work while keeping MLX at rest (`rest_breaks == 0`).
   - Per-side caches (`sushi_exl3.side_cache.SideCache`, `dsv41_projection.dir_cache` via `dropSide` / `arch.runtime_traits.drop_host_arrays`, `arm_trial.Verdict`, mirrored `Config.last` / 16-entry kernel instantiation cache) keep Cooler and MLX state strictly disjoint.
 - **Kernel arm trials (`src/arm_trial.zig`):** `arm_trial.run` runs on the load's stream with host-generated inputs (`trialValues`). On Cooler, a failed trial launch fails the load; on legacy MLX, it declines the arm and clears the latch. Verdicts are stored per side.
 <a id="crossing-between-the-two"></a>

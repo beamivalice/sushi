@@ -104,17 +104,12 @@ is enabled for that query width (MTP-head batching retains its separate M-RoPE g
     closed-form ledger (`qwen4_bill.ledgerTerms`); `resolvedContextForLoad` (`src/billing/policy.zig`) reads
     `l.context`, and `prefixCacheMemForLoad` (`src/billing/root.zig`) returns `requested`.
   - **Load-fixed chunking**: prefill width is fixed once at load (`model_load/cooler_lifecycle.zig` sets
-    `static_prefill_chunk`, returned directly by `requestPrefillPick` in `src/billing/legacy_mlx.zig`, bypassing
+    `static_prefill_chunk`, returned directly by `requestPrefillPick` in `src/billing/ledger_plan.zig`, bypassing
     per-request chunkers).
   - **Upfront KV & admission**: `prefill_plan.reservedPrefillTokens` (`src/prefill_plan.zig`) reserves
     `KVCache.requestEnd` up front at all prompt lengths, and `scheduler.zig` admits via `static_bill.admitProtecting`
     (`prefillFitsNow` in `src/billing/root.zig` returns `true` when `static_ledger != null`).
-- **Legacy MLX (`--qwen-mlx-engine` / `qwen_cooler: false`, removed in Sushi 2.0, and affine/MXFP4 packs)**:
-  - Reserves KV up front past 32k (`KVCache.reservedTokens`), evicts hot cache on the inference thread
-    (`evictLruToAdmit`, refusing by `PrefillDoesNotFit` → 400), and picks chunk width per request/chunk
-    (`chooseRequestPrefillChunk`, `adaptivePrefillWidth`).
-  - Select sheet is billed at the score-sheet budget's cells (`qsaBilledSheetCells`), with selection priced from `indexer_budget / compress_ratio` (`qsaPrefillTransientBytesFor` / `qsaPrefillTransientBytesEngineFor`); load-time bills run on the
-    inference thread before `Scheduler.init` returns (`CTX_SIZING_CACHE_RESERVE`, hot-cache ladder floor).
+- **Unsupported pack formats**: `qwen4_cooler.coolerGap` (`cooler_side.formatGap`) refuses non-STQ/EXL3/BF16 packs at load.
 - **Shared KV & stream rates**: KV bills per caching layer (`kvBytesPerToken` via `attnCacheLayerCount`);
   `prefillStreamBytesPerToken` adds GDN chunk-wide q/k/v and MoE `top_k` replication; the chunk-independent portion is
   a runtime floor. General rules: [engine-memory-admission](engine-memory-admission.md).

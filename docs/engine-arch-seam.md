@@ -52,7 +52,7 @@ Dispatch is `inline else` over `registry.Tag` / `Arch` (no vtables, no function 
 ## Core Seam Invariants
 
 - **Shared code names capabilities, never architectures.** Capability predicates live in `src/arch/config.zig` `Facts` (read via `arch_config.fact(config, "<name>")`); arch-private config lives in `OwnConfig` (empty struct when dropped).
-- **One Cooler decision per load.** `src/cooler_side.zig` (`sideOf`, `onEngine`, `stream`, lint `cooler-side-query`) is the sole reader of `cooler.opt_out`, `coolerGap`, and `for_test`. Arches with `opt_out = null` must not declare `coolerGap`; arches with an opt-out must declare `coolerGap` (enforced at comptime).
+- **Cooler-only pack preflight.** Every supported architecture runs exclusively on Sushi Cooler; `src/cooler_side.zig` (`formatGap`) delegates to an arch's optional `coolerGap` hook to reject unsupported checkpoint formats before loading weights.
 - **Per-arch state rides two registry-built fields.** `Trunk.arch_state` (`handle.State`) and `ForwardCtx.arch_ctx` (`handle.Ctx`) hold each enabled arch's `State` and `Ctx` (or `void`); a slot's request beside KV is `handle.SlotRequest`.
 - **Compile-time seam guard (`src/arch/handle.zig`).** Fails the build if any field of `Trunk`, `ForwardCtx`, or `Slot` contains a registered arch stem or whole `_`-separated word from `registry.registered_seam_terms` (currently `qsa`, `gdn`, `ple`, `compiled_hc` on `qwen4`). The allowlist is empty.
 - **Engine handle, not raw trunk.** `LoadedModel.handle` is `arch/handle.zig`'s `Handle` (`registry.Arch`); `life.init` stamps `Trunk.arch` once and `registry.handleOf` reads that tag. Modern Cooler archs use `ModelHost` (`src/arch/host.zig`) so legacy `Trunk` weight/table fields remain empty.

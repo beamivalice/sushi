@@ -13,7 +13,7 @@ Index: [AGENTS.md](../AGENTS.md#docs-index). Related: [engine-prefix-cache](engi
 | `src/kv_quant.zig` | Affine quantize/dequantize (`mlx_quantize`/`mlx_dequantize`, group 64) and fused Metal quantize-and-append kernel (`sushi_kv_quant_append`) |
 | `src/kv_offload/{mod,pool,store,io_engine,window,warmup,types}.zig` | Engine-neutral host-testable SSD KV page-offload manager, slab pool, `.kvp`/`.kvi` delta/base store, async `pread` I/O engine, encode-ahead window ring |
 | `src/arch/kv_offload.zig` | Comptime `KvOffloadTraits` dispatch for page geometry, `.kvp` spill bills, and auto-context clamping |
-| `src/billing/{policy,ledger_plan,legacy_mlx}.zig` | Static-bill `ledgerArch` vs legacy `kvDequantScratchBytes` and cache-capacity billing |
+| `src/billing/{policy,ledger_plan}.zig` | Static-bill `ledgerArch`, `kvDequantScratchBytes`, and cache-capacity billing |
 
 ## Defaults and flags
 

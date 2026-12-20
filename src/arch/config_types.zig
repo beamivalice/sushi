@@ -53,7 +53,6 @@ pub const Facts = struct {
     mtp_adaptive_calibrated: bool = false,
     mtp_head_markers: []const []const u8 = &.{},
     mtp_adaptive_min_kv: u32 = 0,
-    mtp_rollback_by_truncate: bool = false,
     cost_layout: CostLayout = .legacy,
     state_beside_kv: bool = false,
     no_mtp_head: bool = false,

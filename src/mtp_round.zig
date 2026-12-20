@@ -33,7 +33,6 @@ const MtpRoundPlan = spec_types.MtpRoundPlan;
 const SubLap = mtp_policy.SubLap;
 const Trunk = trunk.Trunk;
 const arch_state = @import("arch/handle.zig");
-const arch_config = @import("arch/config.zig");
 const arch_cooler = @import("arch/handle.zig");
 const expectError = @import("test_expect.zig").expectError;
 const isEosId = spec_types.isEosId;
@@ -1390,8 +1389,7 @@ pub fn mtpRoundAfterChain(
     // snapshot is taken at all. A hypothetical pure-attention target
     // (ssm_entries == null) keeps the proven snapshot + re-forward path.
     const kv_step_snap = self.ctx.cache.step;
-    // MiMo is attention-only: a truncate IS its rollback, rings included.
-    var kv_snap: ?trunk.KVCacheSnapshot = if (self.ctx.ssm_entries != null or arch_config.fact(&self.xfm.config, "mtp_rollback_by_truncate")) null else try self.ctx.cache.snapshot();
+    var kv_snap: ?trunk.KVCacheSnapshot = if (self.ctx.ssm_entries != null) null else try self.ctx.cache.snapshot();
     errdefer if (kv_snap) |*snap| snap.deinit();
     const moe_seq_offset_snap = self.ctx.moe_seq_offset.*;
 
@@ -2276,13 +2274,7 @@ pub fn mtpRoundFinish(self: *Generator, allocator: std.mem.Allocator, st: *MtpRo
 
     var re_new_hidden = mlx.mlx_array_new();
     errdefer _ = mlx.mlx_array_free(re_new_hidden);
-    if (self.ctx.ssm_entries == null and arch_config.fact(&xfm.config, "mtp_rollback_by_truncate")) {
-        const accepted_len: usize = 1 + @as(usize, accepted);
-        try self.ctx.cache.truncate(moe_seq_offset_snap + accepted_len, s);
-        self.ctx.moe_seq_offset.* = moe_seq_offset_snap + accepted_len;
-        const vh_shape = mlx.getShape(verify_hidden_all);
-        try mlx.check(mlx.mlx_slice(&re_new_hidden, verify_hidden_all, &.{ 0, @intCast(accepted), 0 }, 3, &.{ 1, @as(c_int, @intCast(accepted)) + 1, vh_shape[2] }, 3, &.{ 1, 1, 1 }, 3, s));
-    } else if (gdn_captured) {
+    if (gdn_captured) {
         const accepted_len: usize = 1 + @as(usize, accepted);
         // `truncate` overwrites cache.step with its length arg; on this
         // family cache.step is a stale counter the model never reads
@@ -2828,6 +2820,7 @@ test "mtpRoundFinish cuts accepted EOS drafts even when mtp_planner_owned and en
     var xfm: Trunk = undefined;
     xfm.config = .{ .model_type = "qwen4_exp" };
     xfm.arch = @import("arch/meta.zig").ofModelType("qwen4_exp").?;
+    xfm.arch_state = .{};
     xfm.s = cpu;
     xfm.spec = .{};
     xfm.cooler_budget = .{};
@@ -2837,13 +2830,25 @@ test "mtpRoundFinish cuts accepted EOS drafts even when mtp_planner_owned and en
     kv.step = 9;
     var off: usize = 9;
 
+    const spec_ssm_data = [_]f32{ 10, 20, 30 };
+    var ssm_entries = [_]trunk.SSMCacheEntry{.{
+        .conv_state = .{ .ctx = null },
+        .ssm_state = .{ .ctx = null },
+        .initialized = true,
+        .spec_state_seq = mlx.mlx_array_new_data(&spec_ssm_data, &[_]c_int{ 3, 1, 1, 1, 1 }, 5, .float32),
+    }};
+    defer {
+        trunk.ssmFreeSpecCapture(&ssm_entries[0]);
+        if (ssm_entries[0].ssm_state.ctx != null) _ = mlx.mlx_array_free(ssm_entries[0].ssm_state);
+    }
+
     const eos = [_]u32{2};
     var gen: Generator = undefined;
     gen.xfm = &xfm;
     gen.ctx = .{
         .cache = &kv,
         .moe_seq_offset = &off,
-        .ssm_entries = null,
+        .ssm_entries = &ssm_entries,
         .vision_embeddings = null,
         .capture_hidden = null,
         .arch_ctx = .{},
@@ -2962,7 +2967,9 @@ test "mtpRoundFinish cuts accepted EOS drafts even when mtp_planner_owned and en
     try testing.expectEqual(@as(u64, 1), gen.mtp_accepted_tokens);
     try testing.expectEqual(@as(u32, 2), gen.completion_tokens);
     try testing.expectEqual(@as(usize, 7), off);
-    try testing.expectEqual(@as(usize, 7), kv.step);
+    try testing.expectEqual(@as(usize, 5), kv.step);
+    try testing.expectEqual(@as(u32, 1), gen.partial_rounds);
+    try testing.expect(ssm_entries[0].ssm_state.ctx != null);
     try testing.expectEqual(@as(u32, 2), gen.next_token_id);
     try testing.expect(gen.mtp_hist_stash != null);
     try testing.expectEqual(@as(usize, 2), gen.mtp_hist_stash.?.n);
@@ -3001,14 +3008,14 @@ test "mtpLookupAllowed: allows solo qwen4 head even after planner ownership, ski
     group_planner.shared().enabled_override = true;
     var g: Generator = undefined;
     g.opts = .{};
-    g.mtp = MtpHeadRef.of("qwen4", undefined);
+    g.mtp = MtpHeadRef.ofName("qwen4", undefined);
     g.mtp_batch_head = false;
     g.mtp_planner_owned = false;
     try testing.expect(mtpLookupAllowed(&g));
 
     g.mtp = null;
     try testing.expect(!mtpLookupAllowed(&g));
-    g.mtp = MtpHeadRef.of("qwen4", undefined);
+    g.mtp = MtpHeadRef.ofName("qwen4", undefined);
 
     depth_bounds.shared().active = .{ .min = 3, .max = 3 };
     try testing.expect(mtpLookupAllowed(&g));
