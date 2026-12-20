@@ -96,10 +96,12 @@ pub fn freePrefetchBiases(gpa: std.mem.Allocator, biases: []?[]f32) void {
 }
 
 /// Logs the standard startup banner once `startPrefetchWithProbe` and model bias init succeed.
-pub fn logPrefetchOn(tag: []const u8, pct: u8, probe: ProbeReading, lead_rows: ?u8) void {
+pub fn logPrefetchOn(tag: []const u8, pct: u8, auto: bool, probe: ProbeReading, lead_rows: ?u8) void {
+    const mode: []const u8 = if (auto) "auto " else "";
     if (lead_rows) |lead| {
-        log.info("{s} expert prefetch on: {d}% of {d:.1} GB/s (probe k2/k4/k8 {d:.1}/{d:.1}/{d:.1} GB/s, lead={d})\n", .{
+        log.info("{s} expert prefetch on: {s}{d}% of {d:.1} GB/s (probe k2/k4/k8 {d:.1}/{d:.1}/{d:.1} GB/s, lead={d})\n", .{
             tag,
+            mode,
             pct,
             probe.max_bps / 1e9,
             probe.bps[0] / 1e9,
@@ -108,8 +110,9 @@ pub fn logPrefetchOn(tag: []const u8, pct: u8, probe: ProbeReading, lead_rows: ?
             lead,
         });
     } else {
-        log.info("{s} expert prefetch on: {d}% of {d:.1} GB/s (probe k2/k4/k8 {d:.1}/{d:.1}/{d:.1} GB/s)\n", .{
+        log.info("{s} expert prefetch on: {s}{d}% of {d:.1} GB/s (probe k2/k4/k8 {d:.1}/{d:.1}/{d:.1} GB/s)\n", .{
             tag,
+            mode,
             pct,
             probe.max_bps / 1e9,
             probe.bps[0] / 1e9,
@@ -139,6 +142,8 @@ pub fn PrefetchCtlFor(comptime Engine: type) type {
                 .cache_snapshots = &self.cache_snapshots,
             };
             self.prefetcher = try Prefetcher.create(host, serving, credit, smallestExpertBytes(self));
+            self.pfq_last_total = 0;
+            self.pfq_last_nowork = 0;
         }
 
         /// Probes SSD read rate and starts the expert prefetcher at `pct`% of measured bandwidth for
@@ -148,6 +153,7 @@ pub fn PrefetchCtlFor(comptime Engine: type) type {
             self: *Engine,
             tag: []const u8,
             pct: u8,
+            auto: bool,
             lead_rows: u8,
             check_targets_zero: bool,
         ) ?ProbeReading {
@@ -172,7 +178,10 @@ pub fn PrefetchCtlFor(comptime Engine: type) type {
                 log.warn("{s} expert prefetch off: the read-rate probe read nothing\n", .{tag});
                 return null;
             }
-            const credit = PrefetchCredit.init(pct, probe.max_bps, targets);
+            const credit = if (auto)
+                PrefetchCredit.initAuto(pct, probe.max_bps, targets)
+            else
+                PrefetchCredit.init(pct, probe.max_bps, targets);
             startPrefetch(self, credit) catch |e| {
                 log.warn("{s} expert prefetch off: {s}\n", .{ tag, @errorName(e) });
                 return null;
@@ -451,6 +460,13 @@ pub fn PrefetchCtlFor(comptime Engine: type) type {
                 self.copy_ns_total = totals[4];
                 self.copy_bytes_total = totals[5];
             }
+            // The probe's own prepareHost claims are measurement, not serving traffic: they must not
+            // reach the adaptive credit's claim/coverage accounting or shadow a real claim through
+            // the per-layer dedup bit and on-time landing count.
+            const claims_snap = if (self.prefetcher) |pf| try pf.snapshotClaims(self.allocator) else null;
+            defer if (self.prefetcher) |pf| {
+                if (claims_snap) |snap| pf.restoreClaims(self.allocator, snap);
+            };
             var prng = std.Random.DefaultPrng.init(0x5eed);
             const rnd = prng.random();
             const pickUncached = struct {

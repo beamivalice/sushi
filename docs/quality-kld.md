@@ -30,7 +30,7 @@ sushi kld compare --model <dir> --fixture <dir> [options]
     `--qwen-gdn <32|16>` (default 32 = f32 state; GLM/DeepSeek/Hy4/Step-5 refuse `16`), `--mtp` / `--no-mtp` (default
     off), `--think` / `--no-think` (default off), `--no-logits` (capture only: skip `logits.f32`, keep NLL/PPL/entropy).
   - Streaming & memory: `--memory-budget-gb <n[.d]>`, `--weight-budget-gb <n[.d]>` (composable when `W <= M`; backwards-compatible alias `--ssd-budget-gb <n>`),
-    `--engram-cache-rows`, `--engram-resident-scales`, `--ssd-prefetch <0..100>`, `--wired <auto|on|off>`,
+    `--engram-cache-rows`, `--engram-resident-scales`, `--ssd-prefetch <0..100|auto>`, `--wired <auto|on|off>`,
     `--wired-margin-gib <n>`.
   - Lossy compare-only (all refused on `capture` with `TeacherMustBeLossless`): `--drop-expert <n>` (multiple of 8,
     uses `expert_usage.json`), `--expert-pick-tolerance <0..0.6>`, `--expert-cache-bias <off|low|medium|high|max|n>`

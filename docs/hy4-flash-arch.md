@@ -126,7 +126,7 @@ Notation: `x` is the 3072-wide sublayer input, `h_c` (`c = 0..3`) are the four f
 - **Streamed experts (`hy4_moe.moeStqStreamed`)**: pair-major STQ rate groups (`fills_slabs_in_place = true`, zero union
   workspace — picks route in cache-sized groups via `placeExperts`). Wide prefill (`rows >= 512`, no `--drop-expert`)
   overlaps layer `l` SSD fills with GPU attention (`startPrefillSplit`/`finishPrefillSplit`); decode submits `route(l)`
-  first to overlap `hostPicksAsync` with `lat_down` + `moeShared`. `--ssd-prefetch <0..100>` predicts layer `l + 1`
+  first to overlap `hostPicksAsync` with `lat_down` + `moeShared`. `--ssd-prefetch <0..100|auto>` predicts layer `l + 1`
   logits with `prefetch_m = 1`. `--expert-cache-bias n` adds `-n` (sigmoid units) to uncached experts at decode widths.
   BF16 checkpoints stream via `hy4_expert_mv` (`gather_mm` semantics, `gate_up` split by view).
 - **LM head**: `logits = W_lm · RMSNorm(x_head)` in f32 (`enable_lm_head_fp32`), BF16 weights widened in 64 MB row

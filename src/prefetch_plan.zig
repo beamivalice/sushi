@@ -4,6 +4,26 @@ const std = @import("std");
 /// The most candidates `rankWanted` takes (rows times ranked candidates of a prefetch job).
 pub const candidates_max = 16 * 12;
 
+/// `--ssd-prefetch auto`: the adaptive credit's starting percent and range.
+pub const auto_start_pct: u8 = 65;
+pub const auto_min_pct: f64 = 10;
+pub const auto_max_pct: f64 = 100;
+
+/// Per-forward prefetch observations feeding the adaptive credit: routed experts a prefetch supplied
+/// (`hit`), prefetched experts no route wanted (`wasted`), prefetch reads that landed after their layer
+/// routed (`late`), and host claims with or without any prefetch work for their layer.
+pub const PfSignals = struct {
+    hit: u64 = 0,
+    wasted: u64 = 0,
+    late: u64 = 0,
+    claims: u64 = 0,
+    nowork: u64 = 0,
+};
+
+/// A percent change the adaptive credit made plus the EMA snapshot behind it, so the caller can
+/// log one line per adjustment without touching the credit's live state.
+pub const Adjustment = struct { from: f64, to: f64, waste: f64, late: f64, cover: f64 };
+
 /// The read budget of the prefetch, in bytes of SSD traffic. A forward's budget is `--ssd-prefetch` percent of the
 /// machine's best read rate over the forward's wall time, less the demand fills the forward already read; one round's
 /// unspent grant carries to the next. Each job (one layer's prediction) may spend its share of the grant plus what the
@@ -16,9 +36,24 @@ pub const PrefetchCredit = struct {
     share: f64 = 0,
     slice: f64 = 0,
     reserved: f64 = 0,
+    /// `--ssd-prefetch auto`: adapt `pct` to observed claim outcomes instead of holding it fixed.
+    auto: bool = false,
+    waste_ema: f64 = 0,
+    late_ema: f64 = 0,
+    cover_ema: f64 = 0,
+    cooldown: u32 = 0,
+    /// Qualifying forwards fed to `adapt` so far; the first one seeds the EMAs instead of decaying them from zero.
+    samples: u32 = 0,
 
     pub fn init(pct: u8, max_bps: f64, target_layers: usize) PrefetchCredit {
         return .{ .pct = @floatFromInt(pct), .max_bps = max_bps, .target_layers = @floatFromInt(@max(target_layers, 1)) };
+    }
+
+    /// `init` with the adaptive controller engaged (`--ssd-prefetch auto`).
+    pub fn initAuto(pct: u8, max_bps: f64, target_layers: usize) PrefetchCredit {
+        var c = init(pct, max_bps, target_layers);
+        c.auto = true;
+        return c;
     }
 
     /// Every read is granted; tests that look at what the prefetch reads, not at its budget.
@@ -26,15 +61,68 @@ pub const PrefetchCredit = struct {
 
     /// Closes a forward of `round_ns` that read `demand_bytes` for its routes.
     pub fn refill(self: *PrefetchCredit, round_ns: u64, demand_bytes: u64) void {
+        _ = self.refillObserved(round_ns, demand_bytes, .{});
+    }
+
+    /// `refill` plus the forward's prefetch observations; with the adaptive controller engaged also
+    /// adapts the percent and reports the change (or null), so the caller can log one line per adjustment.
+    pub fn refillObserved(self: *PrefetchCredit, round_ns: u64, demand_bytes: u64, sig: PfSignals) ?Adjustment {
         if (std.math.isInf(self.max_bps)) {
             self.slice = 0;
-            return;
+            return null;
         }
         const allowed: f64 = if (round_ns == 0) 0 else self.pct / 100 * self.max_bps * @as(f64, @floatFromInt(round_ns)) / 1e9;
         const grant = @max(0, allowed - @as(f64, @floatFromInt(demand_bytes)));
         self.credit = @min(self.credit, grant) + grant;
         self.share = grant / self.target_layers;
         self.slice = 0;
+        if (self.auto) return self.adapt(sig);
+        return null;
+    }
+
+    /// EMA over per-forward claim outcomes, adjusting `pct` at most once per ten qualifying forwards:
+    /// cut on waste (predictions miss) or lateness (the SSD is saturated), grow while coverage stays
+    /// low with clean predictions. Forwards with too few claims to judge leave every EMA untouched.
+    fn adapt(self: *PrefetchCredit, sig: PfSignals) ?Adjustment {
+        // A flat 20-claim bar would lock out models with few streamed layers; scale it to the layer count.
+        const min_claims: u64 = @intFromFloat(@min(20.0, @max(self.target_layers / 2.0, 1.0)));
+        if (sig.claims < min_claims) return null;
+        const hit: f64 = @floatFromInt(sig.hit);
+        const late_f: f64 = @floatFromInt(sig.late);
+        const waste = @as(f64, @floatFromInt(sig.wasted)) / @max(hit + @as(f64, @floatFromInt(sig.wasted)), 1);
+        // Late is a share of everything the prefetch supplied (hits plus lates), so it stays inside 0..1.
+        const late = late_f / @max(hit + late_f, 1);
+        const cover = 1.0 - @as(f64, @floatFromInt(@min(sig.nowork, sig.claims))) / @as(f64, @floatFromInt(sig.claims));
+        const alpha = 0.1;
+        // Seed the EMAs with the first qualifying forward: one cold round must not pin the percent
+        // (a zero-seeded cover_ema forced instant growth on any clean start).
+        if (self.samples == 0) {
+            self.waste_ema = waste;
+            self.late_ema = late;
+            self.cover_ema = cover;
+        } else {
+            self.waste_ema += alpha * (waste - self.waste_ema);
+            self.late_ema += alpha * (late - self.late_ema);
+            self.cover_ema += alpha * (cover - self.cover_ema);
+        }
+        self.samples += 1;
+        if (self.cooldown > 0) {
+            self.cooldown -= 1;
+            return null;
+        }
+        const from = self.pct;
+        if (self.waste_ema > 0.10) {
+            self.pct = @max(auto_min_pct, self.pct * 0.9);
+        } else if (self.late_ema > 0.03) {
+            self.pct = @max(auto_min_pct, self.pct * 0.95);
+        } else if (self.cover_ema < 0.25 and self.waste_ema < 0.05 and self.late_ema < 0.01 and self.pct < auto_max_pct) {
+            // Hysteresis on lateness (cut above 3%, grow only below 1%) so a borderline SSD does not ping-pong.
+            self.pct = @min(auto_max_pct, self.pct * 1.05);
+        }
+        if (self.pct == from) return null;
+        // Nine skipped forwards plus the adjusting one: at most one step per ten qualifying forwards.
+        self.cooldown = 9;
+        return .{ .from = from, .to = self.pct, .waste = self.waste_ema, .late = self.late_ema, .cover = self.cover_ema };
     }
 
     /// Whether the next job could read `bytes` whole: a prediction is worth making only then.
@@ -297,4 +385,86 @@ test "R5B-07b: rankWanted guards rows*n multiplication overflow in ReleaseSafe" 
     var out: [8]u16 = undefined;
     const huge_rows: usize = (std.math.maxInt(usize) / 2) + 1;
     try testing.expectEqual(@as(usize, 0), rankWanted(&.{}, &.{}, &.{}, huge_rows, 2, 1, &out));
+}
+
+test "prefetch credit auto: clean under-covered claims raise the percent, waste lowers it" {
+    var c = PrefetchCredit.initAuto(auto_start_pct, 1e9, 40);
+    const clean = PfSignals{ .hit = 90, .wasted = 2, .late = 0, .claims = 100, .nowork = 90 };
+    var rose = false;
+    for (0..30) |_| {
+        if (c.refillObserved(std.time.ns_per_s, 0, clean)) |adj| {
+            if (adj.to > adj.from) rose = true;
+        }
+    }
+    try std.testing.expect(rose);
+    try std.testing.expect(c.pct > @as(f64, auto_start_pct));
+    try std.testing.expect(c.pct <= auto_max_pct);
+
+    const messy = PfSignals{ .hit = 10, .wasted = 90, .late = 0, .claims = 100, .nowork = 0 };
+    var fell = false;
+    for (0..40) |_| {
+        if (c.refillObserved(std.time.ns_per_s, 0, messy)) |adj| {
+            if (adj.to < adj.from) fell = true;
+        }
+    }
+    try std.testing.expect(fell);
+    try std.testing.expect(c.pct >= auto_min_pct);
+}
+
+test "prefetch credit auto: lateness alone pulls the percent down" {
+    var c = PrefetchCredit.initAuto(80, 1e9, 40);
+    const late = PfSignals{ .hit = 90, .wasted = 0, .late = 9, .claims = 100, .nowork = 0 };
+    var fell = false;
+    for (0..40) |_| {
+        if (c.refillObserved(std.time.ns_per_s, 0, late)) |adj| {
+            if (adj.to < adj.from) fell = true;
+        }
+    }
+    try std.testing.expect(fell);
+    try std.testing.expect(c.pct >= auto_min_pct);
+}
+
+test "prefetch credit auto: the first qualifying forward seeds the EMAs instead of bumping on a cold start" {
+    var c = PrefetchCredit.initAuto(auto_start_pct, 1e9, 40);
+    // A clean, fully covered first forward: a zero-seeded cover would have forced instant growth.
+    const clean = PfSignals{ .hit = 95, .wasted = 5, .late = 0, .claims = 100, .nowork = 0 };
+    try std.testing.expect(c.refillObserved(std.time.ns_per_s, 0, clean) == null);
+    try std.testing.expectEqual(@as(f64, auto_start_pct), c.pct);
+    try std.testing.expectEqual(@as(f64, 1.0), c.cover_ema);
+    try std.testing.expectApproxEqAbs(@as(f64, 0.05), c.waste_ema, 1e-12);
+}
+
+test "prefetch credit auto: models with few streamed layers qualify on a scaled claim bar" {
+    var c = PrefetchCredit.initAuto(auto_start_pct, 1e9, 6);
+    // Six target layers qualify from four claims; a flat 20-claim bar would freeze them out.
+    const low_cover = PfSignals{ .hit = 4, .wasted = 0, .late = 0, .claims = 4, .nowork = 4 };
+    var rose = false;
+    for (0..30) |_| {
+        if (c.refillObserved(std.time.ns_per_s, 0, low_cover)) |adj| {
+            if (adj.to > adj.from) rose = true;
+        }
+    }
+    try std.testing.expect(rose);
+}
+
+test "prefetch credit auto: lateness is a share of supply and the cut has hysteresis" {
+    var c = PrefetchCredit.initAuto(80, 1e9, 40);
+    // Every supplied expert arrived late: the rate is 1.0, never above.
+    const all_late = PfSignals{ .hit = 0, .wasted = 0, .late = 50, .claims = 100, .nowork = 0 };
+    _ = c.refillObserved(std.time.ns_per_s, 0, all_late);
+    try std.testing.expectEqual(@as(f64, 1.0), c.late_ema);
+    // A 2% late share neither cuts (the cut sits at 3%) nor grows while coverage stays full.
+    var c2 = PrefetchCredit.initAuto(80, 1e9, 40);
+    const borderline = PfSignals{ .hit = 98, .wasted = 0, .late = 2, .claims = 100, .nowork = 0 };
+    for (0..20) |_| _ = c2.refillObserved(std.time.ns_per_s, 0, borderline);
+    try std.testing.expectEqual(@as(f64, 80), c2.pct);
+}
+
+test "prefetch credit auto: adjustments land at most once per ten qualifying forwards" {
+    var c = PrefetchCredit.initAuto(50, 1e9, 40);
+    const low = PfSignals{ .hit = 10, .wasted = 0, .late = 0, .claims = 100, .nowork = 100 };
+    // The seeding forward may adjust; the next nine qualifying forwards never do.
+    _ = c.refillObserved(std.time.ns_per_s, 0, low);
+    for (0..9) |_| try std.testing.expect(c.refillObserved(std.time.ns_per_s, 0, low) == null);
+    try std.testing.expect(c.refillObserved(std.time.ns_per_s, 0, low) != null);
 }

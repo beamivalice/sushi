@@ -2242,6 +2242,7 @@ pub fn applyModelEditsOnEntryWithResolver(
                         eng.prefetchQuiesce();
                         const probe_rate = eng.probeReadRate() catch continue;
                         if (probe_rate.max_bps <= 0) continue;
+                        if (c.ssdPrefetchAuto()) log.info("expert-stream: prefetch auto suspended by settings ssd_prefetch {d} until restart\n", .{new_pct});
                         const new_credit = @import("expert_stream.zig").PrefetchCredit.init(new_pct, probe_rate.max_bps, eng.prefetchTargets(lead));
                         const io = std.Io.Threaded.global_single_threaded.io();
                         pf.mu.lockUncancelable(io);
@@ -4605,7 +4606,7 @@ test "settings api: memory_budget_gb and weight_budget_gb compose, decouple lock
         cfg.expert_cache_slots = 8;
         cfg.expert_cache_bytes = 18 * GiB;
         cfg.expert_borrow_bytes = 8 * GiB;
-        cfg.cooler.engine = .on;
+        cfg.cooler.for_test = true;
         cfg.static_ledger = &led;
 
         // Lock registry.mutex just as collectRows does on live `sushi serve`.
@@ -6424,7 +6425,7 @@ test "settings api: expert_cache_bias hot-swap rescales cached ratios across pre
         entry.prefix_cache.?.ram_enabled = false;
         entry.prefix_cache.?.seats_ram_enabled = false;
         try testing.expectEqual(@as(usize, 1), applyModelEditsOnEntry(a, entry, &.{.{ .key = "expert_cache_bias", .value = .{ .string = "max" } }}, &empty_locks).applied);
-        try testing.expectApproxEqAbs(@as(f32, 1.00), eng.cache_bias, 1e-6);
+        try testing.expectApproxEqAbs(@as(f32, 1.50), eng.cache_bias, 1e-6);
     }
 
     // 8. Non-auto arch (hy_v4_flash) switching to preset does NOT arm a calibrator or apply per-layer profile.
@@ -6466,7 +6467,7 @@ test "settings api: expert_cache_bias hot-swap rescales cached ratios across pre
 
     // 10. Sealed Cooler (`static_ledger != null`) allows `off -> >0` iff `spec_pen` is already allocated (`>0 -> off -> >0` symmetry).
     {
-        var dummy_ledger: model_mod.StaticLedger = .{};
+        var dummy_ledger: @import("billing/ledger.zig").Ledger = .{};
         cfg.static_ledger = &dummy_ledger;
         xfm.config = cfg;
         defer {
@@ -6474,7 +6475,8 @@ test "settings api: expert_cache_bias hot-swap rescales cached ratios across pre
             xfm.config = cfg;
             eng.layers = &.{};
         }
-        var layers = [_]@import("expert_stream.zig").LayerState{.{
+        var layers = [_]@import("expert_stream/slabs.zig").LayerState{.{
+            .cache = @import("expert_stream/cache.zig").GroupCache.empty(a),
             .active = true,
             .borrowed = false,
             .spec_fixed = true,

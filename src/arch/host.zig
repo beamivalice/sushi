@@ -307,12 +307,13 @@ pub fn startExpertPrefetch(
     engine: *expert_stream_mod.Engine,
     mdl: anytype,
     pct: u8,
+    auto: bool,
     lead_rows: u8,
 ) !void {
-    if (engine.startPrefetchWithProbe(log_tag, pct, lead_rows, true)) |probe| {
+    if (engine.startPrefetchWithProbe(log_tag, pct, auto, lead_rows, true)) |probe| {
         try mdl.initPrefetchBias();
         mdl.prefetch_lead_rows = lead_rows;
-        expert_stream_mod.Engine.logPrefetchOn(log_tag, pct, probe, lead_rows);
+        expert_stream_mod.Engine.logPrefetchOn(log_tag, pct, auto, probe, lead_rows);
     }
 }
 

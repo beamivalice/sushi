@@ -122,7 +122,7 @@ pub fn init(io: std.Io, allocator: std.mem.Allocator, config: Config, weights: *
     if (drafterOn(&config)) st.drafter = try @import("hy4_dfly.zig").Drafter.init(allocator, st.model.?, st.weights.?);
     if (shell.expert_stream) |eng| {
         try arch_host.awaitStreamedExperts(eng);
-        try arch_host.startExpertPrefetch("[hy4]", eng, st.model.?, config.ssdPrefetchPct(), prefetch_lead_rows);
+        try arch_host.startExpertPrefetch("[hy4]", eng, st.model.?, config.ssdPrefetchPct(), config.ssdPrefetchAuto(), prefetch_lead_rows);
     }
     arch_host.finishCoolerBoot(&config);
     return shell;

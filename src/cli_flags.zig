@@ -634,8 +634,9 @@ pub fn tryParseLaunchArgs(
                 },
                 .ssd_prefetch => {
                     i += 1;
-                    model_mod.ssd_prefetch = model_mod.parseSsdPrefetch(args[i]) orelse {
-                        return .{ .refused = ParseDiagnostic.fmt(.bad_value, "--ssd-prefetch: expected an integer in 0..100; got '{s}'", .{args[i]}) };
+                    // One field, so a repeated flag simply overwrites: last flag wins.
+                    model_mod.ssd_prefetch = model_mod.parseSsdPrefetchMode(args[i]) orelse {
+                        return .{ .refused = ParseDiagnostic.fmt(.bad_value, "--ssd-prefetch: expected an integer in 0..100 or auto; got '{s}'", .{args[i]}) };
                     };
                 },
                 .loop, .no_loop, .loop_depth, .loopcd_omega, .loopcd_ref, .loop_exit_cos => {
@@ -952,7 +953,10 @@ pub fn pinLaunchFlags(given: struct {
     }
     if (model_mod.engram_flags.rows) |r| locks.modelMut("engram_cache_rows").pin("{s}", .{@tagName(r)});
     if (model_mod.engram_flags.scales) |s| locks.modelMut("engram_resident_scales").pin("{s}", .{@tagName(s)});
-    if (model_mod.ssd_prefetch) |p| locks.modelMut("ssd_prefetch").pin("{d}", .{p});
+    if (model_mod.ssd_prefetch) |m| switch (m) {
+        .pct => |p| locks.modelMut("ssd_prefetch").pin("{d}", .{p}),
+        .auto => locks.modelMut("ssd_prefetch").pin("auto", .{}),
+    };
     inline for (comptime std.meta.tags(arch_config.Tag)) |t| {
         if (comptime arch_config.coolerOptOut(t)) |o| if (model_mod.cooler_off.contains(t)) locks.modelMut(o.setting).pin("{s}", .{o.flag});
     }
@@ -1512,8 +1516,20 @@ test "launch flags: in-process parser accepts --ssd-prefetch, --ds41-mlx-engine,
             .ok => {},
             else => return error.TestUnexpectedResult,
         }
-        try std.testing.expectEqual(@as(?u8, c.want), model_mod.ssd_prefetch);
+        try std.testing.expectEqual(@as(?model_mod.SsdPrefetchMode, .{ .pct = c.want }), model_mod.ssd_prefetch);
     }
+
+    // Repeated flags: the last one wins, and `auto` survives as the adaptive mode.
+    switch (tryParseLaunchArgs(a, io, &.{ "sushi", "--ssd-prefetch", "auto", "--ssd-prefetch", "0" }, 1)) {
+        .ok => {},
+        else => return error.TestUnexpectedResult,
+    }
+    try std.testing.expectEqual(@as(?model_mod.SsdPrefetchMode, .{ .pct = 0 }), model_mod.ssd_prefetch);
+    switch (tryParseLaunchArgs(a, io, &.{ "sushi", "--ssd-prefetch", "40", "--ssd-prefetch", "auto" }, 1)) {
+        .ok => {},
+        else => return error.TestUnexpectedResult,
+    }
+    try std.testing.expectEqual(@as(?model_mod.SsdPrefetchMode, .auto), model_mod.ssd_prefetch);
 
     if (@import("arch/registry.zig").ofModelType("deepseek_v41") != null) {
         model_mod.cooler_off = .empty;
