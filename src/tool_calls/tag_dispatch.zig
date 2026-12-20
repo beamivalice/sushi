@@ -82,6 +82,52 @@ fn appendOwnedCall(allocator: std.mem.Allocator, list: *std.ArrayList(ParsedTool
     };
 }
 
+// Match the bare array parser's combined nesting depth, ignoring delimiters in strings.
+fn balancedJsonArray(array: []const u8) ?[]const u8 {
+    var depth: usize = 0;
+    var quoted = false;
+    var i: usize = 0;
+    while (i < array.len) : (i += 1) {
+        const c = array[i];
+        if (quoted) {
+            if (c == '\\') i += 1;
+            if (c == '"') quoted = false;
+            continue;
+        }
+        switch (c) {
+            '"' => quoted = true,
+            '[', '{' => depth += 1,
+            ']', '}' => {
+                depth -= 1;
+                if (depth == 0) return array[0 .. i + 1];
+            },
+            else => {},
+        }
+    }
+    return null;
+}
+
+fn bareJsonEncloses(text: []const u8, target_pos: usize) bool {
+    var prefix = std.mem.trimStart(u8, text[0..target_pos], " \t\n\r");
+    if (std.mem.startsWith(u8, prefix, "```")) {
+        if (std.mem.indexOfScalar(u8, prefix, '\n')) |nl| prefix = prefix[nl + 1 ..];
+    }
+    const start = target_pos - prefix.len;
+    var pos: usize = 0;
+    while (pos < prefix.len) {
+        const rel = std.mem.indexOfAnyPos(u8, prefix, pos, "[{") orelse break;
+        const at = start + rel;
+        const body = if (prefix[rel] == '[') balancedJsonArray(text[at..]) else balancedJsonObject(text[at..]);
+        if (body) |b| {
+            if (at + b.len > target_pos) return true;
+            pos = rel + b.len;
+        } else {
+            pos = rel + 1;
+        }
+    }
+    return false;
+}
+
 fn parseToolCallsLead(reply_reading: reply_tags.Reading, allocator: std.mem.Allocator, reply_text: []const u8, dialect: ?Dialect, open_bare: *?[]u8, sink: NoteSink) !?[]ParsedToolCall {
     // The parsers know no lead: a token opener is read bare, and one plain pieces spell is hidden from them.
     const bare = if (reply_reading == .call_token) try reply_tags.tokenOpenersAsText(allocator, reply_text) else null;
@@ -486,6 +532,15 @@ fn parseToolCallsLead(reply_reading: reply_tags.Reading, allocator: std.mem.Allo
 
     if (dialect == .function_tag and calls.items.len == 0) try parseTaggedFamilies(reading, allocator, effective_text, &calls, dialect);
 
+    // A bare JSON call can quote a complete Hermes example in its arguments.
+    const first_fn = if (calls.items.len == 0 and !saw_non_hermes_tool_body)
+        std.mem.indexOf(u8, effective_text, "<function=")
+    else
+        null;
+    const json_first = if (first_fn) |at| bareJsonEncloses(effective_text, at) else false;
+    const early_open = if (json_first) try appendBareJsonCalls(allocator, effective_text, &calls, sink) else null;
+    const parsed_json = json_first and calls.items.len != 0;
+
     // Bare Hermes function tag with NO <tool_call> wrapper. The outer scan
     // triggers on the substring `<tool`, which a lone `<function=…></function>`
     // (even with a trailing `</tool_call>`, since that is `</too…`, not `<tool`)
@@ -493,27 +548,23 @@ fn parseToolCallsLead(reply_reading: reply_tags.Reading, allocator: std.mem.Allo
     // the whole call as visible text. Only fire when a `<function=` opener AND a
     // `<parameter=` are both present, so prose that merely mentions the tag can't
     // false-fire (parseHermesToolCall needs a real parameter to recover args).
-    if (calls.items.len == 0 and !saw_non_hermes_tool_body) {
-        if (std.mem.indexOf(u8, effective_text, "<function=") != null and
-            std.mem.indexOf(u8, effective_text, "<parameter=") != null)
-        {
-            var bare_pos: usize = 0;
-            while (std.mem.indexOfPos(u8, effective_text, bare_pos, "<function=")) |fn_at| {
-                const tail = effective_text[fn_at..];
-                if (calls.items.len > 0 and
-                    std.mem.indexOf(u8, tail, "<parameter=") == null and
-                    std.mem.indexOf(u8, tail, "</function>") == null)
-                {
-                    break;
-                }
-                if (parseHermesToolCallSpan(allocator, tail)) |res| {
-                    var call = res.call;
-                    if (dialect != null and dialect != .function_tag) call.inferred = true;
-                    try appendOwnedCall(allocator, &calls, call);
-                    bare_pos = fn_at + res.consumed;
-                } else {
-                    bare_pos = fn_at + "<function=".len;
-                }
+    if (calls.items.len == 0 and first_fn != null and std.mem.indexOf(u8, effective_text, "<parameter=") != null) {
+        var bare_pos = first_fn.?;
+        while (std.mem.indexOfPos(u8, effective_text, bare_pos, "<function=")) |fn_at| {
+            const tail = effective_text[fn_at..];
+            if (calls.items.len > 0 and
+                std.mem.indexOf(u8, tail, "<parameter=") == null and
+                std.mem.indexOf(u8, tail, "</function>") == null)
+            {
+                break;
+            }
+            if (parseHermesToolCallSpan(allocator, tail)) |res| {
+                var call = res.call;
+                if (dialect != null and dialect != .function_tag) call.inferred = true;
+                try appendOwnedCall(allocator, &calls, call);
+                bare_pos = fn_at + res.consumed;
+            } else {
+                bare_pos = fn_at + "<function=".len;
             }
         }
     }
@@ -523,8 +574,8 @@ fn parseToolCallsLead(reply_reading: reply_tags.Reading, allocator: std.mem.Allo
     if (calls.items.len == 0) try parseInvokeToolCalls(allocator, effective_text, &calls, BARE_INVOKE);
 
     // If no <tool_call> tags, try to find raw JSON tool call(s).
-    if (calls.items.len == 0) {
-        const open = try appendBareJsonCalls(allocator, effective_text, &calls, sink);
+    if (parsed_json or calls.items.len == 0) {
+        const open = if (json_first) early_open else try appendBareJsonCalls(allocator, effective_text, &calls, sink);
         if (open) |tail| {
             open_bare.* = if (truncatedJsonCallName(tail)) |name| try allocator.dupe(u8, name) else null;
             owned_open_bare = open_bare.* != null;

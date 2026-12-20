@@ -705,10 +705,54 @@ pub const Model = struct {
     plain_keep_hidden: bool = true,
     own: Request,
     greedy_head: bool = true,
-    last_captured_slot: ?u8 = null,
-    last_captured_pos: usize = 0,
-    last_restoring_req: ?*Request = null,
-    last_kvp_restored_entry: u64 = 0,
+    sidecar_slots: [offload.max_slots_cap]SidecarBinding = @splat(.{}),
+    restore_slots: [offload.max_slots_cap]RestoreBinding = @splat(.{}),
+
+    const SidecarBinding = struct { cache_key: usize = 0, captured_pos: usize = 0, slot_gen: u32 = 0 };
+    const RestoreBinding = struct { cache_key: usize = 0, request: ?*Request = null, entry_id: u64 = 0 };
+
+    pub fn unbindSidecarKey(self: *Model, cache_key: usize) void {
+        for (&self.sidecar_slots) |*entry| {
+            if (entry.cache_key == cache_key) entry.* = .{};
+        }
+    }
+
+    pub fn bindSidecarSlot(self: *Model, cache_key: usize, slot: ?u8, pos: usize) void {
+        if (cache_key == 0) return;
+        self.unbindSidecarKey(cache_key);
+        const idx = slot orelse return;
+        if (idx >= self.sidecar_slots.len) return;
+        self.sidecar_slots[idx] = .{
+            .cache_key = cache_key,
+            .captured_pos = pos,
+            .slot_gen = if (self.kv_offload) |rt| rt.slot_req_gen[idx] else 0,
+        };
+    }
+
+    pub fn lookupSidecarSlot(self: *const Model, cache_key: usize) ?u8 {
+        if (cache_key == 0) return null;
+        for (self.sidecar_slots, 0..) |entry, idx| {
+            if (entry.cache_key != cache_key) continue;
+            if (self.kv_offload) |rt| {
+                if (idx >= rt.max_slots or rt.slot_free[idx] or rt.slot_req_gen[idx] != entry.slot_gen) return null;
+            }
+            return @intCast(idx);
+        }
+        return null;
+    }
+
+    pub fn restoreBinding(self: *Model, key: usize) ?*RestoreBinding {
+        for (&self.restore_slots) |*entry| {
+            if (entry.cache_key == key) return entry;
+        }
+        return null;
+    }
+
+    pub fn bindRestore(self: *Model, key: usize, r: *Request) void {
+        r.offload_rt = self.kv_offload orelse return;
+        const entry = self.restoreBinding(key) orelse self.restoreBinding(0) orelse return;
+        entry.* = .{ .cache_key = key, .request = r };
+    }
 
     fn resolveOffloadDir(io: std.Io, buf: *[std.fs.max_path_bytes]u8) []const u8 {
         var override_buf: [std.fs.max_path_bytes]u8 = undefined;

@@ -267,7 +267,7 @@ pub const ParkedExportStore = struct {
         defer self.mu.unlock(io);
         const fd = self.fd orelse return error.IdentityPending;
         if (self.total_bytes +| total > self.max_bytes) return error.NoHeadroom;
-        if (!ioAll(true, fd, id_bytes, self.total_bytes) or !ioAll(true, fd, snap.payload, self.total_bytes + id_bytes.len)) return error.Unavailable;
+        if (!ioAll(std.c.pwrite, fd, id_bytes, self.total_bytes) or !ioAll(std.c.pwrite, fd, snap.payload, self.total_bytes + id_bytes.len)) return error.Unavailable;
         try self.entries.put(self.allocator, session_tag, .{ .offset = self.total_bytes, .ids_len = snap.ids.len, .payload_len = snap.payload.len, .import_peak = snap.import_peak, .ablation_key = snap.identity.ablation_key });
         self.total_bytes += total;
     }
@@ -298,17 +298,21 @@ pub const ParkedExportStore = struct {
         errdefer a.free(ids);
         const payload = try a.alloc(u8, opened.entry.payload_len);
         errdefer a.free(payload);
-        if (!ioAll(false, opened.fd, std.mem.sliceAsBytes(ids), opened.entry.offset) or
-            !ioAll(false, opened.fd, payload, opened.entry.offset + id_bytes)) return error.InvalidEnvelope;
+        if (!ioAll(std.c.pread, opened.fd, std.mem.sliceAsBytes(ids), opened.entry.offset) or
+            !ioAll(std.c.pread, opened.fd, payload, opened.entry.offset + id_bytes)) return error.InvalidEnvelope;
         var id = opened.base_id;
         id.ablation_key = opened.entry.ablation_key;
         return .{ .identity = id, .ids = ids, .payload = payload, .import_peak = opened.entry.import_peak, .lease = lease };
     }
 
-    fn ioAll(comptime write: bool, fd: std.c.fd_t, buf: anytype, base: u64) bool {
+    pub fn ioAll(comptime op: anytype, fd: anytype, buf: anytype, base: u64) bool {
+        // Darwin rejects positional I/O lengths above INT_MAX.
+        const max_io_chunk: usize = 256 << 20;
         var off: usize = 0;
         while (off < buf.len) {
-            const n = if (write) std.c.pwrite(fd, buf[off..].ptr, buf.len - off, @intCast(base + off)) else std.c.pread(fd, buf[off..].ptr, buf.len - off, @intCast(base + off));
+            const pos = std.math.add(u64, base, off) catch return false;
+            const offset = std.math.cast(std.c.off_t, pos) orelse return false;
+            const n = op(fd, buf[off..].ptr, @min(buf.len - off, max_io_chunk), offset);
             if (n < 0) {
                 if (std.posix.errno(n) == .INTR) continue;
                 return false;

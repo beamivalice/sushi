@@ -52,6 +52,29 @@ fn diskLayoutKey(allocator: std.mem.Allocator, config: *const ModelConfig, model
     return if (config.cacheLayoutNamespace()) |tag| try allocator.dupe(u8, tag) else null;
 }
 
+/// The trunk takes a config copy before the cache budgets are resolved.
+pub fn syncTrunkRam(x: *trunk.Trunk, config: *const ModelConfig) void {
+    if (&x.config == config) return;
+    const src = &config.prefix_cache;
+    const dst = &x.config.prefix_cache;
+    dst.plan.ram = src.plan.ram;
+    if (src.hasResolvedRamBytes()) {
+        dst.setResolvedRamBytes(src.resolvedRamBytes());
+    } else {
+        dst.clearResolvedRamBytes();
+    }
+    dst.setRamActive(src.isRamActive());
+}
+
+fn syncTrunkPrefixCache(entry: *LoadedModel, config: *const ModelConfig) void {
+    const xfm: ?*trunk.Trunk = if (entry.handle) |h| arch_handle.trunk(h) else null;
+    const x = xfm orelse return;
+    if (&x.config == config) return;
+    syncTrunkRam(x, config);
+    x.config.prefix_cache.setDiskDeclined(config.prefix_cache.diskDeclined());
+    x.config.prefix_cache.setDiskAsk(config.prefix_cache.diskAsk());
+}
+
 /// Brings up the model's SSD tier and the hot prefix cache hanging off it, and records tier state on
 /// `config.prefix_cache`. `entry` has its config, path and handle. Infallible, as the load calls it
 /// after the entry took its pointers: a tier that fails to come up is declined. A re-arm of a
@@ -59,6 +82,7 @@ fn diskLayoutKey(allocator: std.mem.Allocator, config: *const ModelConfig, model
 /// built (a RAM tier) attaches the tier to it.
 pub fn attachPrefixCache(allocator: std.mem.Allocator, io: std.Io, entry: *LoadedModel, p: CacheAttach, mode: AttachMode) void {
     const config = entry.config.?;
+    defer syncTrunkPrefixCache(entry, config);
     const xfm: ?*trunk.Trunk = if (entry.handle) |h| arch_handle.trunk(h) else null;
     const failed: log.Level = if (mode == .rearm) .debug else .warn;
     const disk_ask = bills_policy.diskAskFor(config);
@@ -200,6 +224,16 @@ pub fn attachPrefixCache(allocator: std.mem.Allocator, io: std.Io, entry: *Loade
             hc.qsa_history_required = traits.qsa_history_required;
             hc.cp_thin = traits.ram_cp_thin;
             static_bill.syncParked(entry);
+        } else if (mode == .rearm and kvp_disk_only) {
+            const hc = &entry.prefix_cache.?;
+            hc.clearRamEntries("offloaded KV now uses SSD sidecars");
+            hc.ram_enabled = false;
+            hc.max_entries = 0;
+            hc.max_kv_bytes = 0;
+            hc.ssd_idle_mem = 0;
+            config.prefix_cache.setRamActive(false);
+            config.prefix_cache.clearResolvedRamBytes();
+            static_bill.syncParked(entry);
         }
         if (snapshots_ram) entry.prefix_cache.?.setMaxEntries(hotCacheMaxEntries(config, entry.prefix_cache.?.max_kv_bytes));
         // On the ledger a session a request stays in RAM for its next turn, as parked bytes admission takes back.
@@ -292,6 +326,7 @@ pub fn attachPrefixCache(allocator: std.mem.Allocator, io: std.Io, entry: *Loade
 /// until it arms; true when it did. A non-explicit ask waits for the volume to leave room above the reserve.
 pub fn rearmDiskTier(allocator: std.mem.Allocator, io: std.Io, entry: *LoadedModel, p: CacheAttach, why: []const u8) bool {
     const config = entry.config orelse return false;
+    defer syncTrunkPrefixCache(entry, config);
     if (!config.prefix_cache.diskDeclined()) return false;
     if (config.prefix_cache.stamped) {
         config.prefix_cache.setDiskAsk(settings_resolve.diskCacheAsk(config));
@@ -1120,4 +1155,32 @@ test "rearmDiskTier: media identity distinguishes foreign vision disk entries fr
     try testing.expect(!hc.entries.items[1].disk_dirty);
     try testing.expect(!hc.entries.items[2].disk_dirty);
     try testing.expectEqual(@as(u64, 1), hc.lazy_deferred_commits);
+}
+
+test "attachPrefixCache mirrors tier state to a separate trunk config" {
+    var f: AttachFixture = undefined;
+    try f.init();
+    defer f.deinit();
+    var xfm: trunk.Trunk = undefined;
+    xfm.config = f.config;
+    xfm.expert_stream = null;
+    xfm.arch_state = .{};
+    f.entry.handle = arch_handle.fixtureHandle(&xfm);
+    defer f.entry.handle = null;
+
+    // Decline disk before layout discovery: a stub trunk has no loaded weights.
+    f.config.full_attention_interval = 1;
+    f.setPlan(false, 0, 1 << 30);
+    attachPrefixCache(testing.allocator, testing.io, f.entry, AttachFixture.settings(), .load);
+    const cache = &xfm.config.prefix_cache;
+    try testing.expect(cache.diskDeclined());
+    try testing.expectEqual(f.config.prefix_cache.diskAsk(), cache.diskAsk());
+
+    f.config.full_attention_interval = 0;
+    f.setPlan(true, 1 << 30, 0);
+    attachPrefixCache(testing.allocator, testing.io, f.entry, AttachFixture.settings(), .load);
+    try testing.expect(cache.isRamActive());
+    try testing.expect(!cache.diskDeclined());
+    try testing.expectEqual(f.config.prefix_cache.plan.ram, cache.plan.ram);
+    try testing.expectEqual(@as(u64, 1 << 30), cache.resolvedRamBytes());
 }

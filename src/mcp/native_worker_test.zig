@@ -4537,3 +4537,83 @@ test "mcp_native_worker: thinking watchdog halfway nudge, budget cap, error/exha
         }
     }
 }
+
+test "native_worker: terminal SSE errors and cut tools settle without execution or history changes" {
+    const t = std.testing;
+    const a = t.allocator;
+    const io = t.io;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root);
+    const lis = try bindLoopbackListener();
+    defer _ = std.c.close(lis.fd);
+
+    const Mock = struct {
+        fd: posix.socket_t,
+        clean: std.atomic.Value(bool) = .init(false),
+
+        fn run(self: *@This()) void {
+            const responses = [_][]const u8{
+                \\data: {"choices":[{"delta":{"content":"discard-this-text","tool_calls":[{"id":"discard-this-id","function":{"name":"read_file","arguments":"{}"}}]}}]}
+                \\
+                \\data: {"error":{"message":"generation interrupted"}}
+                ,
+                \\data: {"choices":[{"finish_reason":"error"}]}
+                ,
+                \\data: {"choices":[{"delta":{"tool_calls":[{"id":"discard-this-cut","function":{"name":"read_file","arguments":""}}]}}]}
+                \\
+                \\data: {"choices":[{"finish_reason":"stop","finish_details":{"type":"tool_call_cut","name":"read_file"}}]}
+                ,
+                \\data: {"choices":[{"delta":{"content":"done"},"finish_reason":"stop"}]}
+                ,
+            };
+            for (responses, 0..) |response, i| {
+                const fd = std.c.accept(self.fd, null, null);
+                if (fd < 0) return;
+                defer _ = std.c.close(fd);
+                var buf: [65536]u8 = undefined;
+                const req = readHttpReqBuf(fd, &buf) orelse return;
+                if (i == responses.len - 1) self.clean.store(std.mem.indexOf(u8, req.body, "discard-this-") == null and
+                    std.mem.indexOf(u8, req.body, "original-request") != null, .release);
+                sendSseHead(fd);
+                sendSseChunk(fd, response);
+                sendSseChunk(fd, "\n\ndata: [DONE]\n\n");
+                sendSseChunk(fd, "");
+            }
+        }
+    };
+    var mock: Mock = .{ .fd = lis.fd };
+    const thread = try std.Thread.spawn(.{}, Mock.run, .{&mock});
+    defer {
+        _ = std.c.shutdown(lis.fd, std.c.SHUT.RDWR);
+        wakeLoopbackListener(lis.addr);
+        thread.join();
+    }
+    const url = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}", .{lis.port});
+    defer a.free(url);
+    var tel: Telemetry = .{ .allocator = a, .io = io };
+    defer tel.deinit();
+    const nw = try NativeWorker.start(a, io, &tel, .{
+        .worker_id = "terminal",
+        .worker_name = "terminal",
+        .cwd = root,
+        .model = "mock-model",
+        .sushi_url = url,
+        .initial_prompt = "original-request",
+    });
+    defer nw.deinit();
+
+    for ([_][]const u8{ "generation interrupted", "finish_reason=error", "read_file" }) |detail| {
+        try t.expectEqual(WorkerState.@"error", waitTelNotRunning(&tel, io, 3000));
+        {
+            tel.mu.lockUncancelable(io);
+            defer tel.mu.unlock(io);
+            try t.expectEqual(@as(u64, 0), tel.tool_calls);
+            try t.expect(std.mem.indexOf(u8, tel.last_error orelse "", detail) != null);
+        }
+        a.free(try nw.followUp("retry"));
+    }
+    try t.expectEqual(WorkerState.idle, waitTelNotRunning(&tel, io, 3000));
+    try t.expect(mock.clean.load(.acquire));
+}

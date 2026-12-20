@@ -80,6 +80,7 @@ pub fn detectCountingLoop(tail: []const u8) bool {
 // ── SSE Turn Accumulator & Tool-Call Materialization ────────────────────
 
 pub const PendingToolCall = struct {
+    cut: bool = false,
     id: std.ArrayList(u8) = .empty,
     name: std.ArrayList(u8) = .empty,
     arguments: std.ArrayList(u8) = .empty,
@@ -106,6 +107,7 @@ pub fn materializeToolCalls(
     }
     for (pending, 0..) |*ptc, idx| {
         if (ptc.name.items.len == 0) continue;
+        if (ptc.cut) continue;
         const tc_id = if (ptc.id.items.len > 0)
             try allocator.dupe(u8, ptc.id.items)
         else
@@ -138,6 +140,10 @@ pub const SseTurnAcc = struct {
     content: std.ArrayList(u8) = .empty,
     tool_calls: std.ArrayList(PendingToolCall) = .empty,
     finish_reason: std.ArrayList(u8) = .empty,
+    saw_sse_error: bool = false,
+    sse_error: std.ArrayList(u8) = .empty,
+    tool_call_cut: bool = false,
+    cut_tool_name: std.ArrayList(u8) = .empty,
     prompt_tokens: u64 = 0,
     completion_tokens: u64 = 0,
     cached_tokens: u64 = 0,
@@ -156,6 +162,8 @@ pub const SseTurnAcc = struct {
         for (self.tool_calls.items) |*tc| tc.deinit(self.allocator);
         self.tool_calls.deinit(self.allocator);
         self.finish_reason.deinit(self.allocator);
+        self.sse_error.deinit(self.allocator);
+        self.cut_tool_name.deinit(self.allocator);
     }
 
     pub fn flushThinking(self: *SseTurnAcc) void {
@@ -232,6 +240,35 @@ pub const SseTurnAcc = struct {
         if (self.cancel_slot) |cs| cs.cancel(self.io);
     }
 
+    fn recordStreamError(self: *SseTurnAcc, err: std.json.Value) !void {
+        self.saw_sse_error = true;
+        var number: [32]u8 = undefined;
+        const message: []const u8 = msg: {
+            if (err == .object) {
+                for ([_][]const u8{ "message", "code", "type" }) |key| {
+                    const field = err.object.get(key) orelse continue;
+                    if (field == .string and field.string.len > 0) break :msg field.string;
+                    if (field == .integer and std.mem.eql(u8, key, "code"))
+                        break :msg std.fmt.bufPrint(&number, "{d}", .{field.integer}) catch unreachable;
+                }
+            }
+            if (err == .string and err.string.len > 0) break :msg err.string;
+            break :msg "stream error";
+        };
+        self.sse_error.clearRetainingCapacity();
+        try self.sse_error.appendSlice(self.allocator, worker_log.truncateUtf8(message, 512));
+    }
+
+    fn markCutCalls(self: *SseTurnAcc) void {
+        const reason = self.finish_reason.items;
+        const all = std.mem.eql(u8, reason, "stop") or std.mem.eql(u8, reason, "length") or self.cut_tool_name.items.len == 0;
+        var it = std.mem.reverseIterator(self.tool_calls.items);
+        while (it.nextPtr()) |ptc| {
+            if (ptc.arguments.items.len != 0) break;
+            if (all or std.mem.eql(u8, ptc.name.items, self.cut_tool_name.items)) ptc.cut = true;
+        }
+    }
+
     pub fn onLine(raw_ctx: *anyopaque, line: []const u8) anyerror!bool {
         const self: *@This() = @ptrCast(@alignCast(raw_ctx));
         if (line.len == 0 or line[0] == ':') return true;
@@ -244,6 +281,9 @@ pub const SseTurnAcc = struct {
         defer parsed.deinit();
         if (parsed.value != .object) return true;
         const root = parsed.value.object;
+        if (root.get("error")) |err| {
+            if (err != .null) try self.recordStreamError(err);
+        }
 
         if (root.get("usage")) |uv| if (uv == .object) {
             const uobj = uv.object;
@@ -273,6 +313,17 @@ pub const SseTurnAcc = struct {
             self.finish_reason.clearRetainingCapacity();
             try self.finish_reason.appendSlice(self.allocator, frv.string);
         };
+        if (ch0.get("finish_details")) |details| if (details == .object) {
+            if (details.object.get("type")) |kind| if (kind == .string and std.mem.eql(u8, kind.string, "tool_call_cut")) {
+                self.tool_call_cut = true;
+                self.cut_tool_name.clearRetainingCapacity();
+                if (details.object.get("name")) |name| if (name == .string) {
+                    try self.cut_tool_name.appendSlice(self.allocator, name.string);
+                };
+            };
+        };
+        // The terminal chunk may itself carry a final tool delta.
+        defer if (self.tool_call_cut) self.markCutCalls();
         const delta_v = ch0.get("delta") orelse return true;
         if (delta_v != .object) return true;
         const delta = delta_v.object;
@@ -577,4 +628,51 @@ test "sse_client: thinking watchdog nudges once halfway and cancels only at the 
     acc.recordThinkingDelta("j");
     try t.expect(acc.watchdog_tripped and cancel.isCancelled(t.io));
     try t.expectEqualDeep(Probe{ .calls = 1, .len = 5, .limit = 10 }, probe);
+}
+
+test "sse_client: tool_call_cut filters only unfinished trailing calls" {
+    const t = std.testing;
+    var tel: Telemetry = .{ .allocator = t.allocator, .io = t.io };
+    defer tel.deinit();
+    const complete =
+        \\data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"name":"list","arguments":"{}"}}]}}]}
+    ;
+    const beat =
+        \\data: {"choices":[{"delta":{"tool_calls":[{"index":1,"function":{"name":"list","arguments":""}}]}}]}
+    ;
+    const cut =
+        \\data: {"choices":[{"finish_reason":"stop","finish_details":{"type":"tool_call_cut","name":"list"}}]}
+    ;
+    for ([_][]const []const u8{ &.{ beat, cut }, &.{complete}, &.{ complete, beat, cut } }, 0..) |lines, i| {
+        var acc: SseTurnAcc = .{ .allocator = t.allocator, .io = t.io, .tel = &tel };
+        defer acc.deinit();
+        for (lines) |line| try t.expect(try SseTurnAcc.onLine(&acc, line));
+        const calls = try materializeToolCalls(t.allocator, acc.tool_calls.items, 1);
+        defer t.allocator.free(calls);
+        defer for (calls) |call| call.deinit(t.allocator);
+        try t.expectEqual(@as(usize, @intFromBool(i != 0)), calls.len);
+        if (calls.len > 0) {
+            try t.expectEqualStrings("call_1_0", calls[0].id);
+            try t.expectEqualStrings("{}", calls[0].arguments);
+        }
+    }
+}
+
+test "sse_client: terminal SSE errors retain bounded detail and finish reason" {
+    const t = std.testing;
+    var tel: Telemetry = .{ .allocator = t.allocator, .io = t.io };
+    defer tel.deinit();
+    var acc: SseTurnAcc = .{ .allocator = t.allocator, .io = t.io, .tel = &tel };
+    defer acc.deinit();
+    try t.expect(try SseTurnAcc.onLine(&acc, "data: {\"error\":null}"));
+    try t.expect(!acc.saw_sse_error);
+    try t.expect(try SseTurnAcc.onLine(&acc,
+        \\data: {"error":{"message":"failed","code":"bad"},"choices":[{"finish_reason":"error"}]}
+    ));
+    try t.expect(acc.saw_sse_error);
+    try t.expectEqualStrings("failed", acc.sse_error.items);
+    try t.expectEqualStrings("error", acc.finish_reason.items);
+    const prefix: [511]u8 = @splat('a');
+    try t.expect(try SseTurnAcc.onLine(&acc, "data: {\"error\":\"" ++ prefix ++ "🙂\"}"));
+    try t.expectEqualStrings(&prefix, acc.sse_error.items);
 }
