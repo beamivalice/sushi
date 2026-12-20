@@ -15,7 +15,7 @@ const offload = @import("mistral5_offload.zig");
 const expectError = @import("../test_expect.zig").expectError;
 const Arr = api.Arr;
 const Allocator = std.mem.Allocator;
-const Mode = enum { last, all, hidden, greedy };
+const Mode = enum { last, all, hidden, greedy, greedy_rows };
 
 fn headMode(ctx: *const trunk.ForwardCtx, enabled: bool, masked: bool) Mode {
     if (ctx.skip_lm_head) return .hidden;
@@ -263,23 +263,63 @@ fn fast8HeadWarmWidth(vocab: usize) c_int {
     return 1032;
 }
 
-fn warmFast8Head(s: api.Stream, vocab: usize) !void {
+fn hasFast8Trunk(bound: *const schema.ModelWeights) bool {
+    for (bound.blocks) |b| {
+        switch (b.attention) {
+            .gdp => |g| if ((g.in_proj != null and g.in_proj.?.mode == .fast8) or g.wq.mode == .fast8 or g.wo.mode == .fast8) return true,
+            .dsa => |d| if ((d.qkv_proj != null and d.qkv_proj.?.mode == .fast8) or d.wq.mode == .fast8 or d.wo.mode == .fast8) return true,
+        }
+        switch (b.ffn) {
+            .dense => |d| if (d.w1.mode == .fast8 or d.w2.mode == .fast8) return true,
+            .moe => |m| if (m.shared_experts.w1.mode == .fast8 or m.routed_expert_up_proj.mode == .fast8) return true,
+            .none => {},
+        }
+    }
+    if (bound.mtp) |mt| {
+        if (mt.linear.mode == .fast8 or mt.attention.wq.mode == .fast8 or mt.moe.shared_experts.w1.mode == .fast8) return true;
+    }
+    return false;
+}
+
+fn warmFast8Pipelines(s: api.Stream, vocab: usize, has_fast8_output: bool, has_fast8_trunk: bool, has_g17: bool) !void {
     const scope = api.enter(s);
     defer scope.end();
     const fast8 = @import("../fast8_dense.zig");
-    // Dummy FAST8 weight (G=128) so gemvW8A16 takes NR=4/NR=2 for t=1 and NR=1 BM_V=2..4 for
-    // t=2..4 (covering t=5..8 via grid_y=2), plus t=9 to warm the smat Y=f32 PSO.
-    const n = fast8HeadWarmWidth(vocab);
-    const dw = try api.zeros(&.{ n, 128 }, .int8);
-    defer api.free(dw);
-    const dsc = try api.zeros(&.{ 1, n }, .float16);
-    defer api.free(dsc);
-    for ([_]c_int{ 1, 2, 3, 4, 9 }) |t| {
-        const x = try api.zeros(&.{ t, 128 }, .bfloat16);
-        defer api.free(x);
-        const y = try fast8.linearF32Out(s, x, dw, dsc);
-        defer api.free(y);
-        try api.evalAll(&.{y});
+    if (has_fast8_output) {
+        // Dummy FAST8 weight (G=128) so gemvW8A16 warms BM_V=1..8 (NR=4 for BM_V<=2, NR=2 for BM_V=3..8),
+        // plus t=9 to warm the smat Y=f32 PSO.
+        const n = fast8HeadWarmWidth(vocab);
+        const dw = try api.zeros(&.{ n, 128 }, .int8);
+        defer api.free(dw);
+        const dsc = try api.zeros(&.{ 1, n }, .float16);
+        defer api.free(dsc);
+        for ([_]c_int{ 1, 2, 3, 4, 5, 6, 7, 8, 9 }) |t| {
+            const x = try api.zeros(&.{ t, 128 }, .bfloat16);
+            defer api.free(x);
+            const y = try fast8.linearF32Out(s, x, dw, dsc);
+            defer api.free(y);
+            try api.evalAll(&.{y});
+        }
+        if (vocab == 262144) try fast8.warmGreedyHead(s);
+    }
+    if (has_fast8_output or has_fast8_trunk) {
+        // Warm BF16-out trunk GEMV PSOs across NR=4 (2560), NR=2 (1280), NR=1 (512):
+        // t=1..4 on NAX (W8A16 decode/verify) and t=1..9 on non-NAX (W8A16 BM_V=1..8 + smat_w8a16 at t=9).
+        const max_t: c_int = if (has_g17) 4 else 9;
+        for ([_]c_int{ 2560, 1280, 512 }) |wn| {
+            const tw = try api.zeros(&.{ wn, 128 }, .int8);
+            defer api.free(tw);
+            const tsc = try api.zeros(&.{ 1, wn }, .float16);
+            defer api.free(tsc);
+            var t: c_int = 1;
+            while (t <= max_t) : (t += 1) {
+                const x = try api.zeros(&.{ t, 128 }, .bfloat16);
+                defer api.free(x);
+                const y = try fast8.linear(s, x, tw, tsc);
+                defer api.free(y);
+                try api.evalAll(&.{y});
+            }
+        }
     }
 }
 
@@ -747,8 +787,13 @@ pub const Model = struct {
             const has_g17 = @import("sushi_device").current().has(.matrix_g17);
             _ = @import("../tensor/matmul.zig").matrixUnits();
             try @import("../sparse_select.zig").probeTopk(s);
-            if (bound.output.mode == .fast8) {
-                try warmFast8Head(s, c.vocab_size);
+            const has_f8_out = bound.output.mode == .fast8;
+            const has_f8_trunk = hasFast8Trunk(&bound);
+            if (has_f8_out or has_f8_trunk) {
+                try warmFast8Pipelines(s, c.vocab_size, has_f8_out, has_f8_trunk, has_g17);
+            }
+            if (bound.output.mode == .fast6_g1 and (c.vocab_size == 131072 or c.vocab_size == 262144)) {
+                try @import("../fast6_dense.zig").warmGreedyHead(s);
             }
             if (has_g17) {
                 if (bound.output.mode == .fast6_g1) try warmFast6NaxPipelines(s, c.dim);
@@ -966,6 +1011,20 @@ pub const Model = struct {
         return logits;
     }
 
+    pub fn verifyPlainGreedy(self: *Model, r: *Request, id: u32, suppress: ?Arr) !Arr {
+        if (r.verify != null) return error.Mistral5VerifyOpen;
+        const keep = r.plain_keep_hidden;
+        r.plain_keep_hidden = false;
+        defer r.plain_keep_hidden = keep;
+        const picked = try self.forwardChunk(r, &.{id}, null, .greedy_rows, 0, suppress);
+        r.verify = .{ .mark_pos = r.cache.pos, .hidden = api.none, .n = 1 };
+        return picked;
+    }
+
+    pub fn forwardVerifyGreedy(self: *Model, r: *Request, ids: []const u32, suppress: ?Arr) !Arr {
+        return self.forwardChunk(r, ids, null, .greedy_rows, 0, suppress);
+    }
+
     /// At target position i, head row i-1 consumes (token[i], target_hidden[i-1]).
     fn primeAt(self: *Model, r: *Request, base: usize, emb: Arr, h: Arr, n: usize, skip: usize, comptime predict: anytype) !void {
         if (r.mtp_enabled) {
@@ -1024,9 +1083,17 @@ pub const Model = struct {
     }
 
     fn greedyEnabled(self: *const Model) bool {
-        // MTP can enter the lazy plain pipeline between verify rounds. Keep
-        // its handover on the full-logit path, including the embedding read.
-        return !self.mtp_enabled and self.greedyHeadSupported();
+        // Plain decode with MTP keeps hidden handover and priming in `updateHistory` before the head.
+        return self.greedyHeadSupported();
+    }
+
+    /// Whether a drafter verify or verifyPlain launch of `n` rows can return `[n]` u32 `pre_picked`
+    /// token IDs directly via the fused greedy argmax head instead of full `[1, n, vocab]` FP32 logits.
+    pub fn greedyVerifyEligible(self: *const Model, ctx: *const trunk.ForwardCtx, masked: bool, n: usize) bool {
+        if (n == 0 or n > 8) return false;
+        if (!ctx.argmax_only or ctx.want_logprobs or (masked and !ctx.allow_suppress)) return false;
+        if (!self.greedyHeadSupported()) return false;
+        return self.weights.output.mode == .fast8 or n == 1;
     }
 
     fn reserveForward(self: *Model, r: *Request, n: usize) !void {
@@ -1056,11 +1123,17 @@ pub const Model = struct {
         if (n > 1 and rest == 0 and r.verify == null) {
             if (r.offload_rt) |rt| if (r.offload_slot) |slot| rt.warmPrefillTail(slot, r.cache.pos, r.cache.pos -| 1);
         }
-        const take = if (mode == .all) n else 1;
+        const take = if (mode == .all or mode == .greedy_rows) n else 1;
         const selected = try rows(h, n - take, n);
         defer api.free(selected);
         if (mode == .hidden) return api.copyOwned(selected);
         const o = self.weights.output;
+        if (mode == .greedy_rows and self.greedyHeadSupported() and take <= 8 and (o.mode == .fast8 or take == 1)) {
+            return if (o.mode == .fast6_g1)
+                try @import("../fast6_dense.zig").greedyArgmax(self.s, selected, o.weight, o.scales, suppress)
+            else
+                try @import("../fast8_dense.zig").greedyArgmax(self.s, selected, o.weight, o.scales, suppress);
+        }
         if (mode == .greedy and r.verify == null and self.greedyEnabled()) {
             const pick = if (o.mode == .fast6_g1)
                 try @import("../fast6_dense.zig").greedyArgmax(self.s, selected, o.weight, o.scales, suppress)
@@ -1781,7 +1854,7 @@ test "mistral5 greedy head CPU gate" {
         try std.testing.expect(m.greedyEnabled());
         m.mtp_enabled = true;
         try std.testing.expect(m.greedyHeadSupported());
-        try std.testing.expect(!m.greedyEnabled());
+        try std.testing.expect(m.greedyEnabled());
     }
     // 131072-vocab: enabled for fast6_g1 (W6A16 exact match), disabled for fast8 (MXFP4 stays on W8A8).
     m.config.vocab_size = 131072;
@@ -1794,7 +1867,7 @@ test "mistral5 greedy head CPU gate" {
         try std.testing.expect(m.greedyEnabled());
         m.mtp_enabled = true;
         try std.testing.expect(m.greedyHeadSupported());
-        try std.testing.expect(!m.greedyEnabled());
+        try std.testing.expect(m.greedyEnabled());
     }
     {
         var weights: schema.ModelWeights = undefined;
@@ -1808,7 +1881,28 @@ test "mistral5 greedy head CPU gate" {
         try std.testing.expect(!m.greedyEnabled());
     }
 
+    // Verify greedyVerifyEligible gates (fast8 supports 1..8, fast6_g1 supports 1 only; respects argmax_only/logprobs/suppress).
     var ctx: trunk.ForwardCtx = .{ .cache = undefined, .moe_seq_offset = undefined, .ssm_entries = null, .capture_hidden = null, .vision_embeddings = null };
+    m.config.vocab_size = 262144;
+    m.weights.output = .{ .weight = api.none, .mode = .fast8 };
+    try std.testing.expect(!m.greedyVerifyEligible(&ctx, false, 4));
+    ctx.argmax_only = true;
+    try std.testing.expect(m.greedyVerifyEligible(&ctx, false, 1));
+    try std.testing.expect(m.greedyVerifyEligible(&ctx, false, 8));
+    try std.testing.expect(!m.greedyVerifyEligible(&ctx, false, 0));
+    try std.testing.expect(!m.greedyVerifyEligible(&ctx, false, 9));
+    try std.testing.expect(m.greedyVerifyEligible(&ctx, true, 4));
+    ctx.allow_suppress = false;
+    try std.testing.expect(!m.greedyVerifyEligible(&ctx, true, 4));
+    ctx.allow_suppress = true;
+    ctx.want_logprobs = true;
+    try std.testing.expect(!m.greedyVerifyEligible(&ctx, false, 4));
+    ctx.want_logprobs = false;
+    m.weights.output = .{ .weight = api.none, .mode = .fast6_g1 };
+    try std.testing.expect(m.greedyVerifyEligible(&ctx, false, 1));
+    try std.testing.expect(!m.greedyVerifyEligible(&ctx, false, 2));
+
+    ctx = .{ .cache = undefined, .moe_seq_offset = undefined, .ssm_entries = null, .capture_hidden = null, .vision_embeddings = null };
     try std.testing.expectEqual(Mode.last, headMode(&ctx, true, false));
     ctx.argmax_only = true;
     try std.testing.expectEqual(Mode.last, headMode(&ctx, true, false));

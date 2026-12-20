@@ -106,7 +106,10 @@ pub const Hooks = struct {
         defer scope.end();
         const prev_pp = @import("../mlx.zig").engine.setPassPhase(.{ .kind = .decode, .active_slots = 1, .total_rows = 1 });
         defer _ = @import("../mlx.zig").engine.setPassPhase(prev_pp);
-        const logits = try m.verifyPlain(r, id);
+        const logits = if (m.greedyVerifyEligible(ctx, xfm.suppress_mask != null, 1))
+            try m.verifyPlainGreedy(r, id, xfm.suppress_mask)
+        else
+            try m.verifyPlain(r, id);
         ctx.cache.step = r.cache.pos;
         return logits;
     }
@@ -122,7 +125,10 @@ pub const Hooks = struct {
         defer _ = @import("../mlx.zig").engine.setPassPhase(prev_pp);
         try r.beginVerify(ids);
         errdefer r.abortVerify();
-        const logits = try m.forward(r, ids, null, .all);
+        const logits = if (m.greedyVerifyEligible(ctx, xfm.suppress_mask != null, ids.len))
+            try m.forwardVerifyGreedy(r, ids, xfm.suppress_mask)
+        else
+            try m.forward(r, ids, null, .all);
         ctx.cache.step = r.cache.pos;
         return logits;
     }

@@ -33,12 +33,23 @@ pub fn drafterDiag() @import("../drafter_rows.zig").Diag {
     return @import("../drafter_rows.zig").parseDiag(std.mem.span(value), max_rows);
 }
 
-pub fn soloCostPriors(xfm: *const Trunk) ?@import("../drafter_rows.zig").CostPriors {
-    if (!xfm.config.expert_resident) return null;
-    return if (xfm.config.hidden_size <= 4096)
-        .{ .plain_ms = 7.8, .step_ms = 0.7, .draft_ms = 0.8 }
+pub fn soloCostPriorsFor(hidden_size: usize, expert_resident: bool, has_g17: bool) ?@import("../drafter_rows.zig").CostPriors {
+    if (!expert_resident) return null;
+    if (has_g17) {
+        return if (hidden_size <= 4096)
+            .{ .plain_ms = 7.8, .step_ms = 0.7, .draft_ms = 0.8 }
+        else
+            .{ .plain_ms = 20.5, .step_ms = 2.2, .draft_ms = 1.0 };
+    }
+    return if (hidden_size <= 4096)
+        .{ .plain_ms = 16.0, .step_ms = 3.0, .draft_ms = 3.5 }
     else
-        .{ .plain_ms = 20.5, .step_ms = 2.2, .draft_ms = 1.0 };
+        .{ .plain_ms = 42.0, .step_ms = 7.5, .draft_ms = 4.5 };
+}
+
+pub fn soloCostPriors(xfm: *const Trunk) ?@import("../drafter_rows.zig").CostPriors {
+    const has_g17 = @import("sushi_device").current().has(.matrix_g17);
+    return soloCostPriorsFor(xfm.config.hidden_size, xfm.config.expert_resident, has_g17);
 }
 
 pub fn stageBlock(_: *const Trunk) u32 {
@@ -50,6 +61,9 @@ const Pick = shortlist.Pick;
 const sampler = @import("../sampler.zig");
 const spec = @import("../spec_commit.zig");
 pub const early_stop_cum_p: f32 = 0.20;
+pub const non_nax_early_stop_cum_p: f32 = 0.30;
+pub const early_stop_step_p: f32 = 0.28;
+pub const non_nax_early_stop_step_p: f32 = 0.38;
 
 const Sample = struct {
     sampling: sampler.SamplingParams,
@@ -80,10 +94,18 @@ pub const Draft = struct {
     }
 };
 
+fn earlyStopThresholds() struct { cum_p: f32, step_p: f32 } {
+    return if (@import("sushi_device").current().has(.matrix_g17))
+        .{ .cum_p = early_stop_cum_p, .step_p = early_stop_step_p }
+    else
+        .{ .cum_p = non_nax_early_stop_cum_p, .step_p = non_nax_early_stop_step_p };
+}
+
 fn shouldStop(cum_p: *f32, conf: f32, i: usize) bool {
     const p = 1 / (1 + @exp(-conf));
+    const thr = earlyStopThresholds();
     cum_p.* *= p;
-    return cum_p.* < early_stop_cum_p or (i >= 1 and p < 0.28);
+    return cum_p.* < thr.cum_p or (i >= 1 and p < thr.step_p);
 }
 
 fn chain(allocator: std.mem.Allocator, session: anytype, pending: u32, limit: usize, vocab: usize, early_stop: bool) !Draft {
@@ -168,8 +190,6 @@ fn predictRows(m: *Model, reqs: []const *Request, pos_or_step: usize, embedding:
     else
         try o.concat(&.{ try o.rms(embedding, w.norm_e, eps), try o.rms(hidden, w.norm_h, eps) }, 1);
     const x = try fwd.linear(&o, joined, w.linear);
-    // Start the projection while the CPU encodes attention, experts and selection.
-    if (!prime_only) try api.asyncEval(&.{x});
     const attn_in = try o.rms(x, w.attention_norm, eps);
     if (prime_only) {
         const mtp_slot = m.config.num_dsa_blocks;
@@ -525,6 +545,7 @@ test "mistral5 draft contiguous range check detects edge-compacted batches" {
 }
 
 test "mistral5 draft chain stops on cumulative confidence and preserves confident depth" {
+    const device = @import("sushi_device");
     const Probe = struct {
         p: f32,
         first: ?f32 = null,
@@ -535,20 +556,42 @@ test "mistral5 draft chain stops on cumulative confidence and preserves confiden
             return .{ .id = id + 1, .conf = @log(p / (1 - p)) };
         }
     };
-    for ([_]f32{ 0.85, 0.55, 0.45, 0.25, 0.19 }, [_]usize{ 7, 3, 3, 2, 1 }) |p, k| {
-        var probe: Probe = .{ .p = p };
-        var d = try chain(std.testing.allocator, &probe, 7, depth, 0, true);
-        defer d.deinit();
-        try std.testing.expectEqual(k, probe.calls);
-        try std.testing.expectEqual(k, d.conf.len);
-        try std.testing.expectEqual(k + 1, d.ids.len);
-        try std.testing.expectEqual(7 + k, d.ids[k]);
+    {
+        const nax_scope = device.withProfile(device.Profile.from("applegpu_g17s", .{ .major = 26, .minor = 4 }, false));
+        defer nax_scope.end();
+        for ([_]f32{ 0.85, 0.55, 0.45, 0.25, 0.19 }, [_]usize{ 7, 3, 3, 2, 1 }) |p, k| {
+            var probe: Probe = .{ .p = p };
+            var d = try chain(std.testing.allocator, &probe, 7, depth, 0, true);
+            defer d.deinit();
+            try std.testing.expectEqual(k, probe.calls);
+            try std.testing.expectEqual(k, d.conf.len);
+            try std.testing.expectEqual(k + 1, d.ids.len);
+            try std.testing.expectEqual(7 + k, d.ids[k]);
+        }
+        for ([_]f32{ 0.27, 0.29 }, [_]usize{ 2, 3 }) |p, k| {
+            var probe: Probe = .{ .first = 0.95, .p = p };
+            var d = try chain(std.testing.allocator, &probe, 7, depth, 0, true);
+            defer d.deinit();
+            try std.testing.expectEqual(k, probe.calls);
+        }
     }
-    for ([_]f32{ 0.27, 0.29 }, [_]usize{ 2, 3 }) |p, k| {
-        var probe: Probe = .{ .first = 0.95, .p = p };
-        var d = try chain(std.testing.allocator, &probe, 7, depth, 0, true);
-        defer d.deinit();
-        try std.testing.expectEqual(k, probe.calls);
+    // Non-NAX tightens early-stop (cum_p < 0.30 or i >= 1 and p < 0.38) while keeping high-confidence depth.
+    {
+        const non_nax_scope = device.withProfile(device.simdOnly());
+        defer non_nax_scope.end();
+        for ([_]f32{ 0.85, 0.55, 0.45, 0.29, 0.19 }, [_]usize{ 7, 3, 2, 1, 1 }) |p, k| {
+            var probe: Probe = .{ .p = p };
+            var d = try chain(std.testing.allocator, &probe, 7, depth, 0, true);
+            defer d.deinit();
+            try std.testing.expectEqual(k, probe.calls);
+            try std.testing.expectEqual(k, d.conf.len);
+        }
+        for ([_]f32{ 0.37, 0.39 }, [_]usize{ 2, 3 }) |p, k| {
+            var probe: Probe = .{ .first = 0.95, .p = p };
+            var d = try chain(std.testing.allocator, &probe, 7, depth, 0, true);
+            defer d.deinit();
+            try std.testing.expectEqual(k, probe.calls);
+        }
     }
 }
 
@@ -581,17 +624,32 @@ test "mistral5 draft chain keeps sampled rows paired through a stop and forced w
     }
 }
 
-test "mistral5 draft solo priors split at Nano width" {
+test "mistral5 draft solo priors split at Nano width and adapt to NAX vs non-NAX" {
     const Priors = @import("../drafter_rows.zig").CostPriors;
+    const device = @import("sushi_device");
     var xfm: Trunk = undefined;
     xfm.config = .{ .hidden_size = 4096, .expert_resident = false };
     try std.testing.expectEqual(null, soloCostPriors(&xfm));
-    xfm.config.expert_resident = true;
-    try std.testing.expectEqual(Priors{ .plain_ms = 7.8, .step_ms = 0.7, .draft_ms = 0.8 }, soloCostPriors(&xfm).?);
-    xfm.config.hidden_size = 4097;
-    try std.testing.expectEqual(Priors{ .plain_ms = 20.5, .step_ms = 2.2, .draft_ms = 1.0 }, soloCostPriors(&xfm).?);
-    xfm.config.expert_resident = false;
-    try std.testing.expectEqual(null, soloCostPriors(&xfm));
+    {
+        const nax_scope = device.withProfile(device.Profile.from("applegpu_g17s", .{ .major = 26, .minor = 4 }, false));
+        defer nax_scope.end();
+        xfm.config.expert_resident = true;
+        xfm.config.hidden_size = 4096;
+        try std.testing.expectEqual(Priors{ .plain_ms = 7.8, .step_ms = 0.7, .draft_ms = 0.8 }, soloCostPriors(&xfm).?);
+        xfm.config.hidden_size = 4097;
+        try std.testing.expectEqual(Priors{ .plain_ms = 20.5, .step_ms = 2.2, .draft_ms = 1.0 }, soloCostPriors(&xfm).?);
+    }
+    {
+        const non_nax_scope = device.withProfile(device.simdOnly());
+        defer non_nax_scope.end();
+        xfm.config.expert_resident = true;
+        xfm.config.hidden_size = 4096;
+        try std.testing.expectEqual(Priors{ .plain_ms = 16.0, .step_ms = 3.0, .draft_ms = 3.5 }, soloCostPriors(&xfm).?);
+        xfm.config.hidden_size = 4097;
+        try std.testing.expectEqual(Priors{ .plain_ms = 42.0, .step_ms = 7.5, .draft_ms = 4.5 }, soloCostPriors(&xfm).?);
+        xfm.config.expert_resident = false;
+        try std.testing.expectEqual(null, soloCostPriors(&xfm));
+    }
 }
 
 test "mistral5 draft paired norms preserve BF16 rounding and row order" {
