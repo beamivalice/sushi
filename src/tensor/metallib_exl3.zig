@@ -10,6 +10,7 @@ const dense = @import("metallib_exl3_dense.zig");
 const moe = @import("metallib_exl3_moe.zig");
 const rg = @import("metallib_exl3_rg.zig");
 const exl3_mod = @import("sushi_exl3");
+const device = @import("sushi_device");
 const format = exl3_mod.format;
 const tables = exl3_mod.codebook_tables;
 const Dtype = custom.Dtype;
@@ -496,6 +497,12 @@ fn resolveMixedRg(
     }, inputs, out_dtypes, targs, out);
 }
 
+/// 64-GPR occupancy cliff (generation 17 / Apple10 and later): the group-2 SIMD pair GEMV
+/// uses its low-register body there; earlier generations keep the unrolled body.
+fn lowRegPairG2() bool {
+    return device.current().generation >= 17;
+}
+
 /// Direct typed resolver for mixed-rate standalone EXL3 kernels (`sushi_exl3_rg_*`).
 pub fn resolveMixedRgTyped(
     q: MixedRgQuery,
@@ -512,7 +519,7 @@ pub fn resolveMixedRgTyped(
     const table_id = lookupMixedTableId(q.codec) orelse return false;
     var spec_name_buf: [128]u8 = undefined;
     const spec_name = if (q.group > 0)
-        std.fmt.bufPrint(&spec_name_buf, "sushi_exl3_rg_{s}_g{d}", .{ q.kind, q.group }) catch return false
+        std.fmt.bufPrint(&spec_name_buf, "sushi_exl3_rg_{s}_g{d}{s}", .{ q.kind, q.group, if (std.mem.eql(u8, q.kind, "pair_prepared") and q.group == 2 and lowRegPairG2()) "_lr" else "" }) catch return false
     else
         std.fmt.bufPrint(&spec_name_buf, "sushi_exl3_rg_{s}", .{q.kind}) catch return false;
 
@@ -678,8 +685,9 @@ pub fn resolveFusedFzTyped(
     var spec_buf: [128]u8 = undefined;
     const stage_s = if (q.is_down) "down" else "pair";
     const mode_s = if (is_snax) "_snax" else if (is_smat) "_smat" else "";
+    const lr_s = if (!is_snax and !is_smat and !q.is_down and q.group == 2 and lowRegPairG2()) "_lr" else "";
     const spec_name = if (q.group > 0)
-        std.fmt.bufPrint(&spec_buf, "sushi_exl3_fz_{s}_g{d}{s}", .{ stage_s, q.group, mode_s }) catch return false
+        std.fmt.bufPrint(&spec_buf, "sushi_exl3_fz_{s}_g{d}{s}{s}", .{ stage_s, q.group, mode_s, lr_s }) catch return false
     else
         std.fmt.bufPrint(&spec_buf, "sushi_exl3_fz_{s}{s}", .{ stage_s, mode_s }) catch return false;
 
@@ -942,7 +950,10 @@ pub fn resolveSingleRateTyped(
         break :blk "sushi_exl3_k4_gemm_nax_i8_tm_bn64_4sg";
     } else parsed.base;
 
-    const spec_name = mapped_base;
+    const spec_name = if (std.mem.eql(u8, mapped_base, "sushi_exl3_pair_gemv_prepared_grouped_g2") and lowRegPairG2())
+        "sushi_exl3_pair_gemv_prepared_grouped_g2_lr"
+    else
+        mapped_base;
 
     // For `project_rows` SIMD/SMAT/NAX, synthesize the `ROW_CAP` CT param from runtime `ROWS` / `TGRP` / `KPH`.
     var aug_targs: [64]RuntimeTarg = undefined;

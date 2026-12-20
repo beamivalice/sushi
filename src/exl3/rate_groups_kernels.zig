@@ -305,12 +305,13 @@ fn replaceEvery(alloc: std.mem.Allocator, base: []const u8, old: []const u8, new
 /// kernels'. An expert's members share its rate, so the switch sits after the member selection, which reads no N.
 pub fn mixedGroupedSource(alloc: std.mem.Allocator, kind: Kind, classes: []const RateClass, group: c_int, tile_major: bool, snax: bool) ![:0]u8 {
     const down = kind == .down_prepared;
+    const lowreg = !snax and !down and group == 2 and @import("sushi_device").current().generation >= 17;
     const base = if (snax and group == 2)
         (if (down) comptime src_fused.downGroupedSnaxSource(2) else comptime src_fused.pairPreparedGroupedSnaxSource(2))
     else if (down)
         try src_fused.downPreparedGroupedText(group)
     else
-        try src_fused.pairPreparedGroupedText(group);
+        try src_fused.pairPreparedGroupedTextFor(group, lowreg);
     const n_decl = "constexpr uint N = uint(NHW);\nconstexpr uint PACKED_W = N / 2u;\n";
     const d = std.mem.indexOf(u8, base, n_decl) orelse return error.RateGroupSourceAnchor;
     const t = std.mem.indexOf(u8, base, "const uint prow = ") orelse return error.RateGroupSourceAnchor;
