@@ -1115,29 +1115,46 @@ test "looseEmitString: the 16-byte ordinary-run copy matches the per-byte walk" 
         }
     }.emit;
 
+    var want: std.ArrayList(u8) = .empty;
+    defer want.deinit(a);
+    var got: std.ArrayList(u8) = .empty;
+    defer got.deinit(a);
     const check = struct {
-        fn run(allocator: std.mem.Allocator, body: []const u8, ctx: LooseStringCtx) !void {
-            var want: std.ArrayList(u8) = .empty;
-            defer want.deinit(allocator);
-            var got: std.ArrayList(u8) = .empty;
-            defer got.deinit(allocator);
-            const want_end = try Scalar(allocator, &want, body, 0, ctx);
-            const got_end = try looseEmitString(allocator, &got, body, 0, ctx);
+        fn run(allocator: std.mem.Allocator, want_buf: *std.ArrayList(u8), got_buf: *std.ArrayList(u8), body: []const u8, ctx: LooseStringCtx) !void {
+            want_buf.clearRetainingCapacity();
+            got_buf.clearRetainingCapacity();
+            const want_end = try Scalar(allocator, want_buf, body, 0, ctx);
+            const got_end = try looseEmitString(allocator, got_buf, body, 0, ctx);
             try testing.expectEqual(want_end, got_end);
-            try testing.expectEqualSlices(u8, want.items, got.items);
+            try testing.expectEqualSlices(u8, want_buf.items, got_buf.items);
         }
     }.run;
 
-    // 1. Every 1-byte body in every context, and every 2-byte payload in every context: the
-    //    opening quote is `body[0]`, so `body[1..]` sweeps both payload bytes.
+    // 1. Every 1-byte payload in every context, plus every 2-byte pair touching any special
+    //    escape/quote/control/delimiter/hex/non-ASCII boundary byte.
+    const special_bytes = [_]u8{
+        0x00, 0x01, 0x08, 0x09, 0x0a, 0x0c, 0x0d, 0x1f,
+        ' ',  '"',  '/',  '0',  '9',  ':',  'A',  'F',
+        '\\', ']',  'a',  'b',  'f',  'n',  'q',  'r',
+        't',  'u',  '{',  ',',  '}',  0x7f, 0x80, 0xc3,
+        0xff,
+    };
     var triple: [3]u8 = undefined;
     for (0..256) |b0| {
         triple[0] = '"';
         triple[1] = @intCast(b0);
-        for ([_]LooseStringCtx{ .key, .object_value, .array_value }) |ctx| try check(a, triple[0..2], ctx);
+        for ([_]LooseStringCtx{ .key, .object_value, .array_value }) |ctx| try check(a, &want, &got, triple[0..2], ctx);
+        for (special_bytes) |b1| {
+            triple[2] = b1;
+            for ([_]LooseStringCtx{ .key, .object_value, .array_value }) |ctx| try check(a, &want, &got, triple[0..3], ctx);
+        }
+    }
+    for (special_bytes) |b0| {
+        triple[0] = '"';
+        triple[1] = b0;
         for (0..256) |b1| {
             triple[2] = @intCast(b1);
-            for ([_]LooseStringCtx{ .key, .object_value, .array_value }) |ctx| try check(a, triple[0..3], ctx);
+            for ([_]LooseStringCtx{ .key, .object_value, .array_value }) |ctx| try check(a, &want, &got, triple[0..3], ctx);
         }
     }
 
@@ -1150,7 +1167,7 @@ test "looseEmitString: the 16-byte ordinary-run copy matches the per-byte walk" 
             const body = try a.alloc(u8, n);
             defer a.free(body);
             for (body) |*c| c.* = alphabet[rnd.uintLessThan(usize, alphabet.len)];
-            for ([_]LooseStringCtx{ .key, .object_value, .array_value }) |ctx| try check(a, body, ctx);
+            for ([_]LooseStringCtx{ .key, .object_value, .array_value }) |ctx| try check(a, &want, &got, body, ctx);
         }
     }
 
@@ -1160,11 +1177,11 @@ test "looseEmitString: the 16-byte ordinary-run copy matches the per-byte walk" 
         const body = try a.alloc(u8, n);
         defer a.free(body);
         @memset(body, 'q');
-        for ([_]LooseStringCtx{ .key, .object_value, .array_value }) |ctx| try check(a, body, ctx);
+        for ([_]LooseStringCtx{ .key, .object_value, .array_value }) |ctx| try check(a, &want, &got, body, ctx);
         for ([_]u8{ '"', '\\', 0x01, 0x7f, 0xc3 }) |tail| {
             @memset(body, 'q');
             body[n - 1] = tail;
-            for ([_]LooseStringCtx{ .key, .object_value, .array_value }) |ctx| try check(a, body, ctx);
+            for ([_]LooseStringCtx{ .key, .object_value, .array_value }) |ctx| try check(a, &want, &got, body, ctx);
         }
     }
 }

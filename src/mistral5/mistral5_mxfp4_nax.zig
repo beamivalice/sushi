@@ -369,6 +369,7 @@ fn activate(v: f32) f32 {
 
 // Generate one packed row at a time so both paths see the same bank without storing it.
 fn projection(random: std.Random, x: []const f32, approx: []const f32, y: []f32, est: []f32, weight: ?f32) void {
+    const f32_lut = [_]f32{ 0, 0.5, 1, 1.5, 2, 3, 4, 6, -0.0, -0.5, -1, -1.5, -2, -3, -4, -6 };
     var blocks: [7168 / 32]Block = undefined;
     const q = blocks[0 .. x.len / 32];
     for (q, 0..) |*b, i| b.* = quant(approx[i * 32 ..][0..32]);
@@ -376,22 +377,35 @@ fn projection(random: std.Random, x: []const f32, approx: []const f32, y: []f32,
     var scales: [7168 / 32]u8 = undefined;
     const w = packed_row[0 .. x.len / 2];
     const s = scales[0..q.len];
-    for (y, est) |*ref, *got| {
+    for (y, est, 0..) |*ref, *got, row_idx| {
         random.bytes(w);
         random.bytes(s);
-        for (s) |*e| e.* = 118 + (e.* & 3);
         var value: f32 = 0;
-        for (x, 0..) |v, k| {
-            const code = (w[k / 2] >> @as(u3, @intCast(4 * (k % 2)))) & 15;
-            value += v * (decode(code) * scale(s[k / 32]));
+        var acc: f32 = 0;
+        for (q, s, 0..) |*b, *e_slot, blk| {
+            const e: u8 = 118 + (e_slot.* & 3);
+            e_slot.* = e;
+            const sw = scale(e);
+            const x_blk = x[blk * 32 ..][0..32];
+            const w_blk = w[blk * 16 ..][0..16];
+            var bval: f32 = 0;
+            var sum: i32 = 0;
+            for (w_blk, 0..) |p, i| {
+                const lo = p & 15;
+                const hi = p >> 4;
+                bval += x_blk[i * 2] * f32_lut[lo] + x_blk[i * 2 + 1] * f32_lut[hi];
+                sum += @as(i32, b.x[i * 2]) * lut[lo] + @as(i32, b.x[i * 2 + 1]) * lut[hi];
+            }
+            value += bval * sw;
+            acc = @mulAdd(f32, @floatFromInt(sum), 0.5 * b.sx * sw, acc);
         }
-        const result = dot(q, w, s);
+        if (row_idx == 0) std.debug.assert(acc == dot(q, w, s));
         if (weight) |p| {
             ref.* += p * value;
-            got.* += p * result;
+            got.* += p * acc;
         } else {
             ref.* = activate(value);
-            got.* = activate(result);
+            got.* = activate(acc);
         }
     }
 }

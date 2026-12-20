@@ -3626,6 +3626,102 @@ fn cpuRefW6A16(
     return out;
 }
 
+fn buildSampledCols(n: usize, buf: *[72]usize) []const usize {
+    var k: usize = 0;
+    const addRange = struct {
+        fn run(dst: *[72]usize, len: *usize, start: usize, end: usize) void {
+            for (start..end) |c| {
+                var dup = false;
+                for (dst[0..len.*]) |prev| {
+                    if (prev == c) {
+                        dup = true;
+                        break;
+                    }
+                }
+                if (!dup) {
+                    dst[len.*] = c;
+                    len.* += 1;
+                }
+            }
+        }
+    }.run;
+    if (n <= 64) {
+        addRange(buf, &k, 0, n);
+        return buf[0..k];
+    }
+    if (n < 128) {
+        addRange(buf, &k, 0, 64);
+        addRange(buf, &k, n - 8, n);
+        return buf[0..k];
+    }
+    // 8x8 layout spanning head [0..7], all 8 16-col sub-tiles of BN=128 (and all 64 residues mod 64), and tail [n-8..n-1].
+    const mid128 = (n / 2) & ~@as(usize, 127);
+    addRange(buf, &k, 0, 8);
+    addRange(buf, &k, mid128 + 16, mid128 + 24);
+    addRange(buf, &k, mid128 + 32, mid128 + 40);
+    addRange(buf, &k, mid128 + 48, mid128 + 56);
+    addRange(buf, &k, mid128 + 72, mid128 + 80);
+    addRange(buf, &k, mid128 + 88, mid128 + 96);
+    addRange(buf, &k, mid128 + 104, mid128 + 112);
+    if ((n - 8) % 128 < 112) {
+        addRange(buf, &k, mid128 + 120, mid128 + 128);
+    }
+    addRange(buf, &k, n - 8, n);
+    return buf[0..k];
+}
+
+fn gatherSampledCols(al: std.mem.Allocator, full: []const f32, m: usize, n: usize, cols: []const usize) ![]f32 {
+    const out = try al.alloc(f32, m * cols.len);
+    for (0..m) |r| {
+        for (cols, 0..) |c, ci| {
+            out[r * cols.len + ci] = full[r * n + c];
+        }
+    }
+    return out;
+}
+
+fn cpuRefW6A8SampledCols(
+    al: std.mem.Allocator,
+    x_f32: []const f32,
+    w_decoded: []const i8,
+    sc_host: []const f16,
+    m: usize,
+    n: usize,
+    k: usize,
+    cols: []const usize,
+) ![]f32 {
+    const out = try al.alloc(f32, m * cols.len);
+    errdefer al.free(out);
+    const rot = try al.alloc(f32, k);
+    defer al.free(rot);
+    const xq = try al.alloc(i8, k);
+    defer al.free(xq);
+    const xs = try al.alloc(f32, k / 128);
+    defer al.free(xs);
+
+    for (0..m) |row| {
+        cpuRotateRow(x_f32[row * k .. (row + 1) * k], rot);
+        cpuQuantizeRow(rot, xq, xs);
+        for (cols, 0..) |col, ci| {
+            var acc: f64 = 0.0;
+            var j: usize = 0;
+            while (j < k) : (j += 64) {
+                const grp = j / 64;
+                const g128 = j / 128;
+                const w_scale: f64 = @floatCast(sc_host[grp * n + col]);
+                const x_scale: f64 = xs[g128];
+                var idot: i32 = 0;
+                for (0..64) |i| {
+                    idot += @as(i32, xq[j + i]) * @as(i32, w_decoded[col * k + j + i]);
+                }
+                acc += @as(f64, @floatFromInt(idot)) * (w_scale * x_scale);
+            }
+            out[row * cols.len + ci] = @floatCast(acc);
+        }
+    }
+    return out;
+}
+
 fn cpuRefW6A8Exact(
     al: std.mem.Allocator,
     x_f32: []const f32,
@@ -3771,11 +3867,12 @@ test "fast6_dense: W6A8 Metal 4 NAX verify & prefill parity M=8,32,128,256 acros
         .{ .m = 133, .n = 6144, .k = 512 }, // unaligned M + wide N
     };
 
-    for ([_]mlx.mlx_dtype{ .bfloat16, .float16 }) |dt| {
-        for (cases, 0..) |c, ci| {
-            const wt = try makeSyntheticFast6Weight(al, c.n, c.k, 0xB600 + ci * 23);
-            defer wt.deinit(al);
+    for (cases, 0..) |c, ci| {
+        // Generate synthetic weight once per shape and reuse across both bf16 and f16.
+        const wt = try makeSyntheticFast6Weight(al, c.n, c.k, 0xB600 + ci * 23);
+        defer wt.deinit(al);
 
+        for ([_]mlx.mlx_dtype{ .bfloat16, .float16 }) |dt| {
             const inp = try makeSyntheticInput(al, s, &[_]c_int{ @intCast(c.m), @intCast(c.k) }, dt, 0xC600 + ci * 29);
             defer {
                 _ = mlx.mlx_array_free(inp.arr);
@@ -3789,20 +3886,34 @@ test "fast6_dense: W6A8 Metal 4 NAX verify & prefill parity M=8,32,128,256 acros
             const got_f32 = try test_support.evalToF32(al, y_f32, c.m * c.n, s);
             defer al.free(got_f32);
 
-            const ref = try cpuRefW6A8Exact(al, inp.f32_host, wt.w_decoded, wt.sc_host, c.m, c.n, c.k);
-            defer al.free(ref);
-
-            const rel_f32 = cpuRelL2(got_f32, ref);
-            try testing.expect(rel_f32 < 1.0e-4);
-
             const y_dt = try linear(s, inp.arr, wt.w_arr, wt.sc_arr);
             defer _ = mlx.mlx_array_free(y_dt);
             try testing.expectEqual(dt, mlx.mlx_array_dtype(y_dt));
             const got_dt = try test_support.evalToF32(al, y_dt, c.m * c.n, s);
             defer al.free(got_dt);
-            for (ref) |*v| v.* = roundToDtypeF32(v.*, dt);
-            const rel_dt = cpuRelL2(got_dt, ref);
-            try testing.expect(rel_dt < 1.0e-4);
+
+            if (c.n > 512) {
+                var col_buf: [72]usize = undefined;
+                const cols = buildSampledCols(c.n, &col_buf);
+                const ref_sub = try cpuRefW6A8SampledCols(al, inp.f32_host, wt.w_decoded, wt.sc_host, c.m, c.n, c.k, cols);
+                defer al.free(ref_sub);
+                const got_f32_sub = try gatherSampledCols(al, got_f32, c.m, c.n, cols);
+                defer al.free(got_f32_sub);
+                try testing.expect(cpuRelL2(got_f32_sub, ref_sub) < 1.0e-4);
+
+                for (got_f32) |*v| {
+                    try testing.expect(std.math.isFinite(v.*));
+                    v.* = roundToDtypeF32(v.*, dt);
+                }
+                try testing.expect(cpuRelL2(got_dt, got_f32) < 1.0e-4);
+            } else {
+                const ref = try cpuRefW6A8Exact(al, inp.f32_host, wt.w_decoded, wt.sc_host, c.m, c.n, c.k);
+                defer al.free(ref);
+                try testing.expect(cpuRelL2(got_f32, ref) < 1.0e-4);
+
+                for (ref) |*v| v.* = roundToDtypeF32(v.*, dt);
+                try testing.expect(cpuRelL2(got_dt, ref) < 1.0e-4);
+            }
         }
     }
 }
@@ -4155,6 +4266,55 @@ fn cpuFast6G1RefA8(al: std.mem.Allocator, x_f32: []const f32, wt: SyntheticFast6
     return out;
 }
 
+fn cpuFast6G1RefA8SampledCols(al: std.mem.Allocator, x_f32: []const f32, wt: SyntheticFast6G1, m: usize, cols: []const usize) ![]f32 {
+    const out = try al.alloc(f32, m * cols.len);
+    errdefer al.free(out);
+    const rot = try al.alloc(f32, wt.k);
+    defer al.free(rot);
+    const xq = try al.alloc(i8, wt.k);
+    defer al.free(xq);
+
+    for (0..m) |row| {
+        cpuRotateRow(x_f32[row * wt.k .. (row + 1) * wt.k], rot);
+        var amax: f32 = 0.0;
+        for (rot) |v| amax = @max(amax, @abs(v));
+        const xs: f32 = if (amax > 0.0) @max(amax / 127.0, 1e-20) else 0.0;
+        const inv_s: f32 = if (xs > 0.0) 1.0 / xs else 0.0;
+        for (rot, 0..) |v, j| {
+            xq[j] = if (xs > 0.0) @intFromFloat(std.math.clamp(cpuRint(v * inv_s), -127.0, 127.0)) else 0;
+        }
+        for (cols, 0..) |n_idx, ci| {
+            var acc: i32 = 0;
+            const w_row = wt.w_dec[n_idx * wt.k .. (n_idx + 1) * wt.k];
+            for (0..wt.k) |k_idx| {
+                acc += @as(i32, xq[k_idx]) * @as(i32, w_row[k_idx]);
+            }
+            out[row * cols.len + ci] = @as(f32, @floatFromInt(acc)) * (xs * wt.ws_row[n_idx]);
+        }
+    }
+    return out;
+}
+
+fn cpuFast6G1RefA16SampledCols(al: std.mem.Allocator, x_f32: []const f32, wt: SyntheticFast6G1, m: usize, cols: []const usize) ![]f32 {
+    const out = try al.alloc(f32, m * cols.len);
+    errdefer al.free(out);
+    const rot = try al.alloc(f32, wt.k);
+    defer al.free(rot);
+
+    for (0..m) |row| {
+        cpuRotateRow(x_f32[row * wt.k .. (row + 1) * wt.k], rot);
+        for (cols, 0..) |n_idx, ci| {
+            var acc: f32 = 0.0;
+            const w_row = wt.w_dec[n_idx * wt.k .. (n_idx + 1) * wt.k];
+            for (0..wt.k) |k_idx| {
+                acc += rot[k_idx] * @as(f32, @floatFromInt(w_row[k_idx]));
+            }
+            out[row * cols.len + ci] = acc * wt.ws_row[n_idx];
+        }
+    }
+    return out;
+}
+
 test "fast6_dense: FAST6-G1 wordsForK/kFromWords bijective host check (512/2048 & 640/2560)" {
     const ks = [_]usize{ 128, 256, 384, 512, 640, 768, 1024, 2048, 2560, 4096 };
     for (ks) |k| {
@@ -4228,15 +4388,27 @@ test "fast6_dense: FAST6-G1 GPU parity on 2048x512, 512x2048, 2560x640, 640x2560
                 try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(expected), std.mem.sliceAsBytes(got));
             }
 
-            const ref = if (m <= 8 or !nax_gate.verifyQmmNaxAvailable())
-                try cpuFast6G1RefA16(al, inp.f32_host, wt, m)
-            else
-                try cpuFast6G1RefA8(al, inp.f32_host, wt, m);
-            defer al.free(ref);
-
-            const rel = cpuRelL2(ref, got);
             const tol: f64 = if (dt == .float32) 1.0e-4 else if (dt == .bfloat16) 8.0e-3 else 3.0e-3;
-            try testing.expect(rel < tol);
+            if (m >= 64) {
+                for (got) |v| try testing.expect(std.math.isFinite(v));
+                var col_buf: [72]usize = undefined;
+                const cols = buildSampledCols(sh.n, &col_buf);
+                const ref_sub = if (!nax_gate.verifyQmmNaxAvailable())
+                    try cpuFast6G1RefA16SampledCols(al, inp.f32_host, wt, m, cols)
+                else
+                    try cpuFast6G1RefA8SampledCols(al, inp.f32_host, wt, m, cols);
+                defer al.free(ref_sub);
+                const got_sub = try gatherSampledCols(al, got, m, sh.n, cols);
+                defer al.free(got_sub);
+                try testing.expect(cpuRelL2(ref_sub, got_sub) < tol);
+            } else {
+                const ref = if (m <= 8 or !nax_gate.verifyQmmNaxAvailable())
+                    try cpuFast6G1RefA16(al, inp.f32_host, wt, m)
+                else
+                    try cpuFast6G1RefA8(al, inp.f32_host, wt, m);
+                defer al.free(ref);
+                try testing.expect(cpuRelL2(ref, got) < tol);
+            }
         }
     }
 

@@ -1722,6 +1722,8 @@ test "M5 PAIR1 BM=32 4SG matrix kernel GPU parity across window counts 1..40 and
 
     const dense = try alloc.alloc(f32, k_dim * n_dim);
     defer alloc.free(dense);
+    const want_all = try alloc.alloc(f32, max_rows * n_dim);
+    defer alloc.free(want_all);
     const desc_data = try alloc.alloc(u32, max_rows * 4);
     defer alloc.free(desc_data);
 
@@ -1746,6 +1748,18 @@ test "M5 PAIR1 BM=32 4SG matrix kernel GPU parity across window counts 1..40 and
                 for (tile, 0..) |w, p| {
                     dense[(ki * 16 + p / 16) * n_dim + (o * 16 + p % 16)] = format.f16BitsToF32(w);
                 }
+            }
+        }
+
+        // Precompute reference matmul want_all[r, c] once per rate instead of repeating for every count & DOWN arm.
+        for (0..max_rows) |r| {
+            const x_row = x_up_h[r * k_dim ..][0..k_dim];
+            const out_row = want_all[r * n_dim ..][0..n_dim];
+            @memset(out_row, 0);
+            for (0..k_dim) |ki| {
+                const xv: f32 = @floatCast(x_row[ki]);
+                const d_row = dense[ki * n_dim ..][0..n_dim];
+                for (out_row, d_row) |*dst, dv| dst.* += xv * dv;
             }
         }
 
@@ -1786,12 +1800,9 @@ test "M5 PAIR1 BM=32 4SG matrix kernel GPU parity across window counts 1..40 and
 
                 for (0..cnt) |r| {
                     const out_r = if (down) order_data[r] else r;
-                    for (0..n_dim) |c| {
-                        var want: f32 = 0;
-                        for (0..k_dim) |ki| {
-                            want += @as(f32, @floatCast(x_up_h[r * k_dim + ki])) * dense[ki * n_dim + c];
-                        }
-                        const actual = got[out_r * n_dim + c];
+                    const want_row = want_all[r * n_dim ..][0..n_dim];
+                    const got_row = got[out_r * n_dim ..][0..n_dim];
+                    for (want_row, got_row) |want, actual| {
                         try std.testing.expect(std.math.isFinite(actual));
                         try std.testing.expectApproxEqAbs(want, actual, 1e-2 * @max(@as(f32, 1.0), @abs(want)));
                     }
@@ -1838,6 +1849,8 @@ test "M5 PAIR1 decode 1SG read2 GPU parity across counts 1..12 and rates 24..64"
     const k_dec = try kernel(projectSpec(.decode, false));
     const dense = try alloc.alloc(f32, k_dim * n_dim);
     defer alloc.free(dense);
+    const want_all = try alloc.alloc(f32, max_rows * n_dim);
+    defer alloc.free(want_all);
     const desc_data = try alloc.alloc(u32, max_rows * 4);
     defer alloc.free(desc_data);
 
@@ -1861,6 +1874,18 @@ test "M5 PAIR1 decode 1SG read2 GPU parity across counts 1..12 and rates 24..64"
                 for (tile, 0..) |w, p| {
                     dense[(ki * 16 + p / 16) * n_dim + (o * 16 + p % 16)] = format.f16BitsToF32(w);
                 }
+            }
+        }
+
+        // Precompute reference matmul want_all[r, c] once per rate instead of repeating for every count & DOWN arm.
+        for (0..max_rows) |r| {
+            const x_row = x_f[r * k_dim ..][0..k_dim];
+            const out_row = want_all[r * n_dim ..][0..n_dim];
+            @memset(out_row, 0);
+            for (0..k_dim) |ki| {
+                const xv = x_row[ki];
+                const d_row = dense[ki * n_dim ..][0..n_dim];
+                for (out_row, d_row) |*dst, dv| dst.* += xv * dv;
             }
         }
 
@@ -1892,12 +1917,9 @@ test "M5 PAIR1 decode 1SG read2 GPU parity across counts 1..12 and rates 24..64"
 
                 for (0..cnt) |r| {
                     const out_r = if (down) order_data[r] else r;
-                    for (0..n_dim) |c| {
-                        var want: f32 = 0;
-                        for (0..k_dim) |ki| {
-                            want += x_f[r * k_dim + ki] * dense[ki * n_dim + c];
-                        }
-                        const actual = got[out_r * n_dim + c];
+                    const want_row = want_all[r * n_dim ..][0..n_dim];
+                    const got_row = got[out_r * n_dim ..][0..n_dim];
+                    for (want_row, got_row) |want, actual| {
                         try std.testing.expect(std.math.isFinite(actual));
                         try std.testing.expectApproxEqAbs(want, actual, 1e-4 * @max(@as(f32, 1.0), @abs(want)));
                     }

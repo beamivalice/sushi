@@ -2278,6 +2278,31 @@ test "mtp: row-axis coarse logits equal each solo readout" {
     const nax_gate = @import("nax_gate.zig");
     const nax_hw = nax_gate.verifyQmmNaxAvailable() and nax_gate.qsaNaxOsOk();
 
+    // Precompute the 32 random inputs and solo reference readouts once so
+    // every (force_off_nax, n) pass shares the same GPU results.
+    const max_n: usize = 32;
+    var all_parts: [max_n]mlx.mlx_array = @splat(.{ .ctx = null });
+    defer for (all_parts) |x| {
+        if (x.ctx != null) _ = mlx.mlx_array_free(x);
+    };
+    var all_wants: [max_n]mlx.mlx_array = @splat(.{ .ctx = null });
+    defer for (all_wants) |w| {
+        if (w.ctx != null) _ = mlx.mlx_array_free(w);
+    };
+    var all_wants_f32: [max_n]mlx.mlx_array = @splat(.{ .ctx = null });
+    defer for (all_wants_f32) |wf| {
+        if (wf.ctx != null) _ = mlx.mlx_array_free(wf);
+    };
+    for (0..max_n) |i| {
+        all_parts[i] = try fx.randomX(s, 17 + i);
+        all_wants[i] = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_quantized_matmul(&all_wants[i], all_parts[i], rc.q.w, rc.q.s, rc.q.b, true, mlx.mlx_optional_int.some(64), mlx.mlx_optional_int.some(3), "affine", s));
+        if (nax_hw) {
+            all_wants_f32[i] = mlx.mlx_array_new();
+            try mlx.check(mlx.mlx_astype(&all_wants_f32[i], all_wants[i], .float32, s));
+        }
+    }
+
     // Pass 1: active hardware path (NAX `mtpCoarseNax` for n in 3..64 on M5+).
     // Pass 2 (on NAX hardware): pin bit-for-bit parity for both SIMD and the per-row fallback.
     for ([_]bool{ false, true }) |force_off_nax| {
@@ -2288,12 +2313,7 @@ test "mtp: row-axis coarse logits equal each solo readout" {
 
         for ([_]usize{ 2, 4, 8, 17, 32 }) |n| {
             if (n == 32 and !use_nax) continue;
-            var parts: [32]mlx.mlx_array = @splat(.{ .ctx = null });
-            defer for (parts[0..n]) |x| {
-                if (x.ctx != null) _ = mlx.mlx_array_free(x);
-            };
-            for (0..n) |i| parts[i] = try fx.randomX(s, 17 + i);
-            const vec = mlx.mlx_vector_array_new_data(parts[0..n].ptr, n);
+            const vec = mlx.mlx_vector_array_new_data(all_parts[0..n].ptr, n);
             defer _ = mlx.mlx_vector_array_free(vec);
             var x = mlx.mlx_array_new();
             defer _ = mlx.mlx_array_free(x);
@@ -2305,24 +2325,19 @@ test "mtp: row-axis coarse logits equal each solo readout" {
             const expect_nax = use_nax and n >= 3 and n <= 64;
             try testing.expectEqual(@as(usize, if (expect_nax) 1 else 0), verify_qmm.mtp_coarse_nax_dispatches - nax_before);
             try testing.expectEqual(@as(usize, if (!expect_nax and n <= 16) 1 else 0), moe_gqmv.mtp_head_row_dispatches - before);
-            for (parts[0..n], 0..) |input, i| {
-                var want = mlx.mlx_array_new();
-                defer _ = mlx.mlx_array_free(want);
-                try mlx.check(mlx.mlx_quantized_matmul(&want, input, rc.q.w, rc.q.s, rc.q.b, true, mlx.mlx_optional_int.some(64), mlx.mlx_optional_int.some(3), "affine", s));
+            for (0..n) |i| {
+                const want = all_wants[i];
                 var row = mlx.mlx_array_new();
                 defer _ = mlx.mlx_array_free(row);
                 try mlx.check(mlx.mlx_slice(&row, got, &[_]c_int{ @intCast(i), 0, 0 }, 3, &[_]c_int{ @intCast(i + 1), 1, rc.rows }, 3, &[_]c_int{ 1, 1, 1 }, 3, s));
                 if (expect_nax) {
                     var rf = mlx.mlx_array_new();
                     defer _ = mlx.mlx_array_free(rf);
-                    var wf = mlx.mlx_array_new();
-                    defer _ = mlx.mlx_array_free(wf);
                     try mlx.check(mlx.mlx_astype(&rf, row, .float32, s));
-                    try mlx.check(mlx.mlx_astype(&wf, want, .float32, s));
                     try mlx.check(mlx.mlx_array_eval(rf));
-                    try mlx.check(mlx.mlx_array_eval(wf));
+                    try mlx.check(mlx.mlx_array_eval(all_wants_f32[i]));
                     const rd = mlx.mlx_array_data_float32(rf).?;
-                    const wd = mlx.mlx_array_data_float32(wf).?;
+                    const wd = mlx.mlx_array_data_float32(all_wants_f32[i]).?;
                     var dot_rw: f64 = 0.0;
                     var norm_r: f64 = 0.0;
                     var norm_w: f64 = 0.0;

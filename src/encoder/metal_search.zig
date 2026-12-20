@@ -3980,6 +3980,7 @@ const Prep = struct {
     factor_owner: []const usize,
     failed: []?Error,
     single_threaded_blas: bool = false,
+    rot_pool: ?*Pool = null,
 
     fn runReg(self: *Prep, b: usize) void {
         if (self.factor_owner[b] != b) return;
@@ -4013,11 +4014,11 @@ const Prep = struct {
         const slab = rotation_slabs.take(self.allocator, job.h.len) catch |e| return self.fail(b, e);
         defer rotation_slabs.put(self.allocator, slab);
         const rotated = slab[0..job.h.len];
-        quantize.rotatedHessianInto(rotated, job.h, self.reg[b].suh) catch |e| return self.fail(b, e);
+        quantize.rotatedHessianIntoOn(self.rot_pool, rotated, job.h, self.reg[b].suh) catch |e| return self.fail(b, e);
         self.l[b] = self.allocator.alloc(f32, rotated.len) catch |e| return self.fail(b, e);
         const blas_scope = BlasSingleThreadScope.enter(self.single_threaded_blas);
         defer blas_scope.exit();
-        quantize.ldlFactorInto(self.l[b], rotated, self.in) catch |e| return self.fail(b, e);
+        quantize.ldlFactorIntoOn(self.rot_pool, self.l[b], rotated, self.in) catch |e| return self.fail(b, e);
     }
 
     fn fail(self: *Prep, b: usize, e: Error) void {
@@ -4091,7 +4092,12 @@ pub fn prepareBatch(allocator: std.mem.Allocator, pool: ?*Pool, jobs: []const Te
         if (failed[b] == null and factor_owner[b] == b) n_owners += 1;
     }
     prep.single_threaded_blas = n_owners > 1;
-    runParallel(pool, count, &prep, Prep.runRot);
+    if (count == 1) {
+        prep.rot_pool = pool;
+        prep.runRot(0);
+    } else {
+        runParallel(pool, count, &prep, Prep.runRot);
+    }
     for (failed) |f| if (f) |e| return e;
     return .{ .allocator = allocator, .in = in, .out = out, .reg = reg, .l = l, .damped = damped, .means = means, .factor_owner = factor_owner, .precision = precision };
 }
@@ -4147,6 +4153,9 @@ const Overlap = struct {
 };
 
 /// On success the caller owns the result buffers. Keep them and prepared alive until batch.deinit.
+/// Note: `startBatch` scales each `prepared.reg[b].inner` in place by the global scale `gs[b]`, so
+/// callers reusing a `Prepared` across multiple `startBatch`/`finishBatch` calls must restore
+/// `prepared.reg[b].inner` before each subsequent call.
 pub fn startBatch(
     allocator: std.mem.Allocator,
     pool: ?*Pool,
@@ -4159,46 +4168,58 @@ pub fn startBatch(
     previous: ?*Batch,
 ) Error!*Batch {
     const count = prepared.reg.len;
-    if (results.len != count) return error.ShapeMismatch;
+    if (results.len != count or prepared.l.len != count or prepared.damped.len != count or prepared.factor_owner.len != count) return error.ShapeMismatch;
     try validateSearch(rate, dec);
     if (count == 0) return error.EmptyTensor;
     const in = prepared.in;
     const out = prepared.out;
     var lap = stages_mod.Lap.start(stages);
     if (prepared.precision == .f32) {
-        var uniq_n: usize = 0;
-        for (prepared.factor_owner, 0..) |ow, b| if (ow == b) {
-            uniq_n += 1;
-        };
-        if (uniq_n == count) {
-            try gpu_factor.factorBatch(prepared.allocator, @ptrCast(prepared.damped), prepared.means, in, .{}, &prepared.factor_stats, prepared.l);
-        } else {
-            const u_idx = try allocator.alloc(usize, uniq_n);
-            defer allocator.free(u_idx);
-            const u_damped = try allocator.alloc([]const f32, uniq_n);
-            defer allocator.free(u_damped);
-            const u_means = try allocator.alloc(f64, uniq_n);
-            defer allocator.free(u_means);
-            const u_l = try allocator.alloc([]f32, uniq_n);
-            defer allocator.free(u_l);
-            var ui: usize = 0;
+        const expected_sq = in * in;
+        if (prepared.damped[0].len > 0) {
             for (prepared.factor_owner, 0..) |ow, b| {
-                if (ow == b) {
-                    u_idx[ui] = b;
-                    u_damped[ui] = prepared.damped[b];
-                    u_means[ui] = prepared.means[b];
-                    u_l[ui] = &.{};
-                    ui += 1;
-                }
+                if (ow >= count) return error.ShapeMismatch;
+                if (ow == b and (prepared.damped[b].len != expected_sq or prepared.l[b].len != 0)) return error.ShapeMismatch;
             }
-            try gpu_factor.factorBatch(prepared.allocator, u_damped, u_means, in, .{}, &prepared.factor_stats, u_l);
-            for (u_idx, u_l) |b, lf| prepared.l[b] = lf;
+            var uniq_n: usize = 0;
+            for (prepared.factor_owner, 0..) |ow, b| if (ow == b) {
+                uniq_n += 1;
+            };
+            if (uniq_n == count) {
+                try gpu_factor.factorBatch(prepared.allocator, @ptrCast(prepared.damped), prepared.means, in, .{}, &prepared.factor_stats, prepared.l);
+            } else {
+                const u_idx = try allocator.alloc(usize, uniq_n);
+                defer allocator.free(u_idx);
+                const u_damped = try allocator.alloc([]const f32, uniq_n);
+                defer allocator.free(u_damped);
+                const u_means = try allocator.alloc(f64, uniq_n);
+                defer allocator.free(u_means);
+                const u_l = try allocator.alloc([]f32, uniq_n);
+                defer allocator.free(u_l);
+                var ui: usize = 0;
+                for (prepared.factor_owner, 0..) |ow, b| {
+                    if (ow == b) {
+                        u_idx[ui] = b;
+                        u_damped[ui] = prepared.damped[b];
+                        u_means[ui] = prepared.means[b];
+                        u_l[ui] = &.{};
+                        ui += 1;
+                    }
+                }
+                try gpu_factor.factorBatch(prepared.allocator, u_damped, u_means, in, .{}, &prepared.factor_stats, u_l);
+                for (u_idx, u_l) |b, lf| prepared.l[b] = lf;
+            }
+            for (prepared.damped) |*d| {
+                prepared.allocator.free(d.*);
+                d.* = &.{};
+            }
+            lap.mark(.factor);
+        } else {
+            for (prepared.factor_owner, 0..) |ow, b| {
+                if (ow >= count) return error.ShapeMismatch;
+                if (ow == b and (prepared.damped[b].len != 0 or prepared.l[b].len != expected_sq)) return error.ShapeMismatch;
+            }
         }
-        for (prepared.damped) |*d| {
-            prepared.allocator.free(d.*);
-            d.* = &.{};
-        }
-        lap.mark(.factor);
     }
     const inners = try allocator.alloc([]const f32, count);
     defer allocator.free(inners);
@@ -5056,16 +5077,78 @@ test "metal_search: full tensor LDLQ and global scale match the CPU quantizer co
         .{ .dec = .{ .codebook = .spec1, .window = .w12, .table = spec1_tid }, .n = 64, .rows = 128, .mode = .always },
     };
     const sign_out = st.slice(f32, file.tensors.get("sign_out").?);
-    for (configs) |c| {
-        const sign_in = st.slice(f32, file.tensors.get(if (c.rows == 256) "sign_in_r256" else "sign_in_r128").?);
-        const h = try t.allocator.alloc(f32, c.rows * c.rows);
-        defer t.allocator.free(h);
-        for (0..c.rows) |i| @memcpy(h[i * c.rows ..][0..c.rows], h_full[i * fx_in ..][0..c.rows]);
-        var q = try quantizeTensor(t.allocator, w[0 .. c.rows * fx_out], h, c.rows, fx_out, sign_in, sign_out, .{ .n = c.n }, c.dec, c.mode, null);
-        defer q.deinit(t.allocator);
-        var want = try quantize.quantizeTensor(t.allocator, w[0 .. c.rows * fx_out], h, c.rows, fx_out, sign_in, sign_out, .{ .n = c.n }, c.dec, c.mode);
-        defer want.deinit(t.allocator);
+    // Pre-build each config's H submatrix and kick off the heavy w15/n40 CPU reference on a background
+    // thread immediately so it overlaps all other configs' GPU + CPU work.
+    var hs: [configs.len][]f32 = undefined;
+    var hs_made: usize = 0;
+    defer for (hs[0..hs_made]) |hb| t.allocator.free(hb);
+    for (configs, 0..) |c, ci| {
+        hs[ci] = try t.allocator.alloc(f32, c.rows * c.rows);
+        hs_made += 1;
+        for (0..c.rows) |i| @memcpy(hs[ci][i * c.rows ..][0..c.rows], h_full[i * fx_in ..][0..c.rows]);
+    }
+    const RefJob = struct {
+        alloc: std.mem.Allocator,
+        w: []const f32,
+        h: []const f32,
+        rows: usize,
+        sign_in: []const f32,
+        sign_out: []const f32,
+        rate: format.Rate,
+        dec: format.Decode,
+        mode: quantize.OutScales,
+        result: ?quantize.Quantized = null,
+        err: ?anyerror = null,
 
+        fn run(self: *@This()) void {
+            self.result = cpuQuantizeTensorParallel(self.alloc, self.w, self.h, self.rows, fx_out, self.sign_in, self.sign_out, self.rate, self.dec, self.mode) catch |e| {
+                self.err = e;
+                return;
+            };
+        }
+    };
+    var ref_jobs: [configs.len]RefJob = undefined;
+    var ref_threads: [configs.len]?std.Thread = @splat(null);
+    defer {
+        for (&ref_threads) |*mt| if (mt.*) |th| th.join();
+        for (&ref_jobs) |*rj| if (rj.result) |*rq| rq.deinit(t.allocator);
+    }
+    for (configs, 0..) |c, ci| {
+        const sign_in = st.slice(f32, file.tensors.get(if (c.rows == 256) "sign_in_r256" else "sign_in_r128").?);
+        ref_jobs[ci] = .{
+            .alloc = t.allocator,
+            .w = w[0 .. c.rows * fx_out],
+            .h = hs[ci],
+            .rows = c.rows,
+            .sign_in = sign_in,
+            .sign_out = sign_out,
+            .rate = .{ .n = c.n },
+            .dec = c.dec,
+            .mode = c.mode,
+        };
+    }
+    // Launch w15/n40 (config 3) first so it starts immediately while GPU runs all 5 configs.
+    const launch_order = [_]usize{ 3, 0, 1, 2, 4 };
+    for (launch_order) |ci| {
+        ref_threads[ci] = std.Thread.spawn(.{}, RefJob.run, .{&ref_jobs[ci]}) catch null;
+    }
+
+    var gpu_qs: [configs.len]?quantize.Quantized = @splat(null);
+    defer for (&gpu_qs) |*mq| if (mq.*) |*q| q.deinit(t.allocator);
+    for (configs, 0..) |c, ci| {
+        const sign_in = st.slice(f32, file.tensors.get(if (c.rows == 256) "sign_in_r256" else "sign_in_r128").?);
+        gpu_qs[ci] = try quantizeTensor(t.allocator, w[0 .. c.rows * fx_out], hs[ci], c.rows, fx_out, sign_in, sign_out, .{ .n = c.n }, c.dec, c.mode, null);
+    }
+    for (0..configs.len) |ci| {
+        if (ref_threads[ci]) |th| {
+            th.join();
+            ref_threads[ci] = null;
+        } else {
+            ref_jobs[ci].run();
+        }
+        if (ref_jobs[ci].err) |e| return e;
+        const want = ref_jobs[ci].result.?;
+        const q = gpu_qs[ci].?;
         try t.expectEqualSlices(u16, want.packed_out, q.packed_out);
         try t.expectEqualSlices(u16, want.suh, q.suh);
         try t.expectEqualSlices(u16, want.svh, q.svh);
@@ -5122,7 +5205,7 @@ test "metal_search: a Flash-Next sized tensor quantizes near its source at K1.5 
         const jobs = [_]TensorJob{.{ .w = w, .h = h, .sign_in = both[0..in], .sign_out = both[in..] }};
         const pool = try Pool.init(alloc, @min(std.Thread.getCpuCount() catch 4, 8));
         defer pool.deinit();
-        var prepared = try prepareBatch(alloc, pool, &jobs, in, out, .auto, .f64);
+        var prepared = try prepareBatch(alloc, pool, &jobs, in, out, .auto, .f32);
         defer prepared.deinit();
         const orig_inner = try alloc.dupe(f32, prepared.reg[0].inner);
         defer alloc.free(orig_inner);
@@ -5134,7 +5217,48 @@ test "metal_search: a Flash-Next sized tensor quantizes near its source at K1.5 
             try finishBatch(alloc, pool, &prepared, .{ .n = n }, dec, encode.full_pin_pass, null, &out_q, null);
             var q = out_q[0];
             defer q.deinit(alloc);
-            try format.reconstructPublic(alloc, q.packed_out, q.suh, q.svh, in, out, .{ .n = n }, dec, decoded);
+            // `reconstructPublic` is block-separable across 128-row Hadamard strips; run strips in parallel on `pool`.
+            const strips = in / 128;
+            const strip_words = (128 / 16) * (out / 16) * n;
+            const ReconCtx = struct {
+                alloc: std.mem.Allocator,
+                packed_out: []const u16,
+                suh: []const u16,
+                svh: []const u16,
+                rate: format.Rate,
+                dec: format.Decode,
+                decoded: []u16,
+                strip_words: usize,
+                failed: std.atomic.Value(bool) = .init(false),
+
+                fn run(self: *@This(), b: usize) void {
+                    format.reconstructPublic(
+                        self.alloc,
+                        self.packed_out[b * self.strip_words ..][0..self.strip_words],
+                        self.suh[b * 128 ..][0..128],
+                        self.svh,
+                        128,
+                        out,
+                        self.rate,
+                        self.dec,
+                        self.decoded[b * 128 * out ..][0 .. 128 * out],
+                    ) catch {
+                        self.failed.store(true, .release);
+                    };
+                }
+            };
+            var rctx = ReconCtx{
+                .alloc = alloc,
+                .packed_out = q.packed_out,
+                .suh = q.suh,
+                .svh = q.svh,
+                .rate = .{ .n = n },
+                .dec = dec,
+                .decoded = decoded,
+                .strip_words = strip_words,
+            };
+            pool.run(strips, &rctx, ReconCtx.run);
+            try t.expect(!rctx.failed.load(.acquire));
             var num: f64 = 0;
             var den: f64 = 0;
             for (w, decoded) |wv, bits| {
@@ -5210,10 +5334,25 @@ fn cpuQuantizeNamedParallel(
 ) !quantize.Quantized {
     const both = try quantize.signs(allocator, seed, name, in + out);
     defer allocator.free(both);
+    return cpuQuantizeTensorParallel(allocator, w, h, in, out, both[0..in], both[in..], rate, dec, mode);
+}
+
+fn cpuQuantizeTensorParallel(
+    allocator: std.mem.Allocator,
+    w: []const f32,
+    h: []const f32,
+    in: usize,
+    out: usize,
+    sign_in: []const f32,
+    sign_out: []const f32,
+    rate: format.Rate,
+    dec: format.Decode,
+    mode: quantize.OutScales,
+) !quantize.Quantized {
     const hdiag = try allocator.alloc(f32, in);
     defer allocator.free(hdiag);
     for (hdiag, 0..) |*d, i| d.* = h[i * in + i];
-    var reg = try quantize.regularize(allocator, w, in, out, both[0..in], both[in..], mode, hdiag);
+    var reg = try quantize.regularize(allocator, w, in, out, sign_in, sign_out, mode, hdiag);
     defer reg.deinit(allocator);
     const rotated = try quantize.rotatedHessian(allocator, h, reg.suh);
     defer allocator.free(rotated);
@@ -5512,11 +5651,23 @@ test "metal_search: a tensor of several 128-row chunks quantizes to the CPU quan
     for (x) |*v| v.* = r.floatNorm(f32);
     const h = try t.allocator.alloc(f32, in * in);
     defer t.allocator.free(h);
-    for (0..in) |i| for (0..in) |j| {
-        var acc: f32 = if (i == j) 0.05 else 0;
-        for (0..24) |m| acc += x[i * 24 + m] * x[j * 24 + m];
-        h[i * in + j] = acc;
-    };
+    if (comptime builtin.os.tag == .macos) {
+        const blas = struct {
+            extern "c" fn cblas_ssyrk(order: c_int, uplo: c_int, transpose: c_int, n: c_int, k: c_int, alpha: f32, a: [*]const f32, lda: c_int, beta: f32, c: [*]f32, ldc: c_int) void;
+        };
+        blas.cblas_ssyrk(cblas_row_major, 122, cblas_no_trans, @intCast(in), 24, 1.0, x.ptr, 24, 0.0, h.ptr, @intCast(in));
+        for (0..in) |i| {
+            h[i * in + i] += 0.05;
+            for (0..i) |j| h[j * in + i] = h[i * in + j];
+        }
+    } else {
+        for (0..in) |i| for (i..in) |j| {
+            var acc: f32 = if (i == j) 0.05 else 0;
+            for (0..24) |m| acc += x[i * 24 + m] * x[j * 24 + m];
+            h[i * in + j] = acc;
+            h[j * in + i] = acc;
+        };
+    }
     const rate_spec1 = format.Rate{ .n = 32 };
     const dec_spec1 = format.Decode{ .codebook = .spec1, .window = .w12, .table = comptime @import("sushi_exl3").codebook_tables.indexOf("spec1-w15") };
     // Run the pure-CPU reference quantization concurrently while the main thread runs GPU SPEC1 and PAIR1 checks.
@@ -5772,21 +5923,75 @@ test "metal_search: parallel argmin and backward decode match CPU oracle on tied
         .{ .dec = .{ .codebook = .spec1, .window = .w12, .table = spec1_w15 }, .n = 128 },
         .{ .dec = .{ .codebook = .spec1, .window = .w16, .table = spec1_w16 }, .n = 24 },
     };
-    for (cases) |c| {
+    const want_p = try t.allocator.alloc([n_tiles][128]u16, cases.len);
+    defer t.allocator.free(want_p);
+    const want_r = try t.allocator.alloc([n_tiles][tile_len]f32, cases.len);
+    defer t.allocator.free(want_r);
+    const CpuWork = struct {
+        cases: []const Case,
+        tiles: *const [n_tiles * tile_len]f32,
+        want_p: [][n_tiles][128]u16,
+        want_r: [][n_tiles][tile_len]f32,
+        next: std.atomic.Value(usize) = .init(0),
+        failed: std.atomic.Value(bool) = .init(false),
+
+        fn run(self: *@This()) void {
+            var gpa: std.heap.DebugAllocator(.{ .safety = true, .thread_safe = false, .stack_trace_frames = 0 }) = .init;
+            defer if (gpa.deinit() != .ok) self.failed.store(true, .release);
+            const wa = gpa.allocator();
+            while (true) {
+                const idx = self.next.fetchAdd(1, .monotonic);
+                if (idx >= self.cases.len * n_tiles) return;
+                const ci = idx / n_tiles;
+                const ti = idx % n_tiles;
+                const c = self.cases[ci];
+                var enc = encode.Encoder.init(wa, .{ .n = c.n }, c.dec) catch {
+                    self.failed.store(true, .release);
+                    return;
+                };
+                defer enc.deinit();
+                _ = enc.encodeTile(self.tiles[ti * tile_len ..][0..tile_len], self.want_p[ci][ti][0..c.n], &self.want_r[ci][ti]) catch {
+                    self.failed.store(true, .release);
+                    return;
+                };
+            }
+        }
+    };
+    var cpu_work = CpuWork{ .cases = &cases, .tiles = &tiles, .want_p = want_p, .want_r = want_r };
+    const n_workers = @min(cases.len * n_tiles, @min(std.Thread.getCpuCount() catch 4, 8));
+    var threads: [8]std.Thread = undefined;
+    var spawned: usize = 0;
+    defer for (threads[0..spawned]) |th| th.join();
+    for (0..n_workers) |_| {
+        threads[spawned] = std.Thread.spawn(.{}, CpuWork.run, .{&cpu_work}) catch break;
+        spawned += 1;
+    }
+
+    const got_p = try t.allocator.alloc([n_tiles][128]u16, cases.len);
+    defer t.allocator.free(got_p);
+    const got_r = try t.allocator.alloc([n_tiles][tile_len]f32, cases.len);
+    defer t.allocator.free(got_r);
+    for (cases, 0..) |c, ci| {
         const rate = format.Rate{ .n = c.n };
-        var enc = try encode.Encoder.init(t.allocator, rate, c.dec);
-        defer enc.deinit();
         const gp = try t.allocator.alloc(u16, n_tiles * c.n);
         defer t.allocator.free(gp);
         const gr = try t.allocator.alloc(f32, n_tiles * tile_len);
         defer t.allocator.free(gr);
         try encodeTiles(t.allocator, rate, c.dec, &tiles, gp, gr, encode.full_pin_pass);
-        var wp: [128]u16 = undefined;
-        var wr: [tile_len]f32 = undefined;
         for (0..n_tiles) |ti| {
-            _ = try enc.encodeTile(tiles[ti * tile_len ..][0..tile_len], wp[0..c.n], &wr);
-            try t.expectEqualSlices(u16, wp[0..c.n], gp[ti * c.n ..][0..c.n]);
-            try t.expectEqualSlices(f32, &wr, gr[ti * tile_len ..][0..tile_len]);
+            @memcpy(got_p[ci][ti][0..c.n], gp[ti * c.n ..][0..c.n]);
+            @memcpy(&got_r[ci][ti], gr[ti * tile_len ..][0..tile_len]);
+        }
+    }
+    cpu_work.run();
+    for (threads[0..spawned]) |th| th.join();
+    spawned = 0;
+    try t.expect(!cpu_work.failed.load(.acquire));
+
+    for (cases, 0..) |c, ci| {
+        for (0..n_tiles) |ti| {
+            try t.expectEqualSlices(u16, want_p[ci][ti][0..c.n], got_p[ci][ti][0..c.n]);
+            try t.expectEqualSlices(f32, &want_r[ci][ti], &got_r[ci][ti]);
         }
     }
 }
@@ -5865,12 +6070,42 @@ test "metal_search: pair_plan_override keeps PAIR1 codes byte-identical and refu
     }
 
     // Valid alternative plans must produce byte-identical packed codes and reconstructions.
-    const cases = [_]struct { n: u32, alt: pair_kernel.Plan }{
+    const Case = struct { n: u32, alt: pair_kernel.Plan };
+    const cases = [_]Case{
         .{ .n = 30, .alt = .{ .tiles = 1, .threads = 512, .table_rows = 0 } },
         .{ .n = 34, .alt = .{ .tiles = 2, .threads = 512, .table_rows = 256 } },
         .{ .n = 36, .alt = .{ .tiles = 2, .threads = 128, .table_rows = 256 } },
         .{ .n = 64, .alt = .{ .tiles = 2, .threads = 128, .table_rows = 256 } },
     };
+    // Prewarm default + alternative PAIR1 WAVA/fallback pipelines in parallel across threads.
+    {
+        const ctx = try metal_ctx.default();
+        const Warm = struct {
+            ctx: *metal_ctx.Ctx,
+            cases: []const Case,
+            next: std.atomic.Value(usize) = .init(0),
+            fn run(self: *@This()) void {
+                while (true) {
+                    const idx = self.next.fetchAdd(1, .monotonic);
+                    if (idx >= self.cases.len * 2) return;
+                    const c = self.cases[idx / 2];
+                    const plan = if (idx % 2 == 0) pairPlan(c.n) else c.alt;
+                    const w = defaultPairWavaWarm(c.n, .w16);
+                    _ = getPairWavaKernel(std.heap.c_allocator, self.ctx, c.n, plan, w) catch {};
+                    _ = getPairFallbackKernel(std.heap.c_allocator, self.ctx, c.n, plan) catch {};
+                }
+            }
+        };
+        var warm = Warm{ .ctx = ctx, .cases = &cases };
+        var wthreads: [7]std.Thread = undefined;
+        var wspawned: usize = 0;
+        for (0..7) |_| {
+            wthreads[wspawned] = std.Thread.spawn(.{}, Warm.run, .{&warm}) catch break;
+            wspawned += 1;
+        }
+        warm.run();
+        for (wthreads[0..wspawned]) |th| th.join();
+    }
     for (cases) |c| {
         const rate: format.Rate = .{ .n = c.n };
         var want_p: [n_tiles * 64]u16 = undefined;
@@ -5897,6 +6132,48 @@ test "metal_search: PAIR1 beam search emits valid tail-biting tiles and tracks e
     const rng = prng.random();
     for (&tiles) |*v| v.* = @floatCast(rng.floatNorm(f64) * 0.85);
     const dec = format.Decode{ .codebook = .pair1, .window = .w16, .table = @import("sushi_exl3").codebook_tables.indexOf("pair1-w16-v1") };
+
+    // Prewarm all 20 (n, beam) + 5 WAVA + 5 exact PAIR1 pipelines in parallel across threads.
+    {
+        const beam_rates = [_]u32{ 40, 44, 48, 56, 64 };
+        const beams = [_]u32{ 16, 32, 64, 128 };
+        const ctx = try metal_ctx.default();
+        const Warm = struct {
+            ctx: *metal_ctx.Ctx,
+            next: std.atomic.Value(usize) = .init(0),
+            fn run(self: *@This()) void {
+                while (true) {
+                    const idx = self.next.fetchAdd(1, .monotonic);
+                    if (idx >= beam_rates.len * (beams.len + 2)) return;
+                    const ri = idx / (beams.len + 2);
+                    const sub = idx % (beams.len + 2);
+                    const n = beam_rates[ri];
+                    if (sub < beams.len) {
+                        _ = getPairBeamKernel(std.heap.c_allocator, self.ctx, n, beams[sub]) catch {};
+                    } else if (sub == beams.len) {
+                        const plan = pairPlan(n);
+                        _ = getPairKernel(std.heap.c_allocator, self.ctx, n, plan, encode.default_pin_pass / 2) catch {};
+                    } else {
+                        const w = defaultPairWavaWarm(n, .w16);
+                        if (pair_kernel.sphereEligible(n)) {
+                            _ = getPairSphereWavaKernel(std.heap.c_allocator, self.ctx, n, w) catch {};
+                        } else {
+                            _ = getPairWavaKernel(std.heap.c_allocator, self.ctx, n, pairPlan(n), w) catch {};
+                        }
+                    }
+                }
+            }
+        };
+        var warm = Warm{ .ctx = ctx };
+        var wthreads: [7]std.Thread = undefined;
+        var wspawned: usize = 0;
+        for (0..7) |_| {
+            wthreads[wspawned] = std.Thread.spawn(.{}, Warm.run, .{&warm}) catch break;
+            wspawned += 1;
+        }
+        warm.run();
+        for (wthreads[0..wspawned]) |th| th.join();
+    }
 
     // 1. Verify bit-exact tail-biting closure + pack/unpack roundtrip across uniform and mixed rates.
     for ([_]u32{ 40, 44, 48, 56, 64 }) |n| {
@@ -6106,6 +6383,37 @@ test "metal_search: PAIR1 beam search handles cold rates n=32,34,38 and extreme 
     try metal_ctx.requireGpu();
     const t = std.testing;
     const dec = format.Decode{ .codebook = .pair1, .window = .w16, .table = @import("sushi_exl3").codebook_tables.indexOf("pair1-w16-v1") };
+
+    // Prewarm all cold & outlier (n, beam) beam kernels in parallel across threads.
+    {
+        const all_rates = [_]u32{ 24, 26, 28, 30, 32, 34, 38, 40, 48, 64 };
+        const all_beams = [_]u32{ 16, 32, 64, 128 };
+        const ctx = try metal_ctx.default();
+        const Warm = struct {
+            ctx: *metal_ctx.Ctx,
+            next: std.atomic.Value(usize) = .init(0),
+            fn run(self: *@This()) void {
+                while (true) {
+                    const idx = self.next.fetchAdd(1, .monotonic);
+                    if (idx >= all_rates.len * all_beams.len) return;
+                    const n = all_rates[idx / all_beams.len];
+                    const b = all_beams[idx % all_beams.len];
+                    if (pair_kernel.anyBeamEligible(n, b)) {
+                        _ = getPairBeamKernel(std.heap.c_allocator, self.ctx, n, b) catch {};
+                    }
+                }
+            }
+        };
+        var warm = Warm{ .ctx = ctx };
+        var wthreads: [7]std.Thread = undefined;
+        var wspawned: usize = 0;
+        for (0..7) |_| {
+            wthreads[wspawned] = std.Thread.spawn(.{}, Warm.run, .{&warm}) catch break;
+            wspawned += 1;
+        }
+        warm.run();
+        for (wthreads[0..wspawned]) |th| th.join();
+    }
 
     // 1. Cold rates n=24..38 dispatch via warpBeamSource (beam 16, 32) and round-trip bit-exact.
     {
@@ -6682,6 +6990,44 @@ test "metal_search: PAIR1 Polar 24x24 Sphere-Pruned + FP-WAVA emits 0 BadTB, han
     const t = std.testing;
     const dec = format.Decode{ .codebook = .pair1, .window = .w16, .table = @import("sushi_exl3").codebook_tables.indexOf("pair1-w16-v1") };
 
+    // Prewarm sphere WAVA, sphere scale, exact TB32, and fallback pipelines in parallel.
+    {
+        const sph_rates = [_]u32{ 56, 58, 60, 62, 64 };
+        const ctx = try metal_ctx.default();
+        const Warm = struct {
+            ctx: *metal_ctx.Ctx,
+            next: std.atomic.Value(usize) = .init(0),
+            fn run(self: *@This()) void {
+                while (true) {
+                    const idx = self.next.fetchAdd(1, .monotonic);
+                    if (idx >= sph_rates.len * 4) return;
+                    const n = sph_rates[idx / 4];
+                    const plan = pairPlan(n);
+                    switch (idx % 4) {
+                        0 => _ = getPairSphereWavaKernel(std.heap.c_allocator, self.ctx, n, defaultPairWavaWarm(n, .w16)) catch {},
+                        1 => _ = getPairKernel(std.heap.c_allocator, self.ctx, n, plan, encode.default_pin_pass / 2) catch {},
+                        2 => _ = getPairFallbackKernel(std.heap.c_allocator, self.ctx, n, plan) catch {},
+                        else => {
+                            if (n == 56 or n == 60 or n == 64) {
+                                _ = getPairSphereScaleKernel(std.heap.c_allocator, self.ctx, n) catch {};
+                                _ = getPairWavaKernel(std.heap.c_allocator, self.ctx, n, plan, defaultPairWavaWarm(n, .w16)) catch {};
+                            }
+                        },
+                    }
+                }
+            }
+        };
+        var warm = Warm{ .ctx = ctx };
+        var wthreads: [7]std.Thread = undefined;
+        var wspawned: usize = 0;
+        for (0..7) |_| {
+            wthreads[wspawned] = std.Thread.spawn(.{}, Warm.run, .{&warm}) catch break;
+            wspawned += 1;
+        }
+        warm.run();
+        for (wthreads[0..wspawned]) |th| th.join();
+    }
+
     // 1. 64 mixed Gaussian + heavy-tail MoE tiles across ALL sphere rates n = 56, 58, 60, 62, 64.
     {
         const n_tiles: usize = 64;
@@ -6809,6 +7155,52 @@ test "metal_search: SPEC1 FP-WAVA + spec1_fb256 + scale256 emit 0 BadTB, match T
         .{ .codebook = .spec1, .window = .w15, .table = codebook_tables.indexOf("spec1-w15") },
         .{ .codebook = .spec1, .window = .w16, .table = codebook_tables.indexOf("spec1-w16") },
     };
+
+    // Prewarm all SPEC1 FP-WAVA, fallback, scale256, and exact TB64 pipelines in parallel.
+    {
+        const wava_rates = [_]u32{ 24, 32, 48, 64, 80, 96, 128 };
+        const ctx = try metal_ctx.default();
+        const Warm = struct {
+            ctx: *metal_ctx.Ctx,
+            decs: []const format.Decode,
+            next: std.atomic.Value(usize) = .init(0),
+            fn run(self: *@This()) void {
+                while (true) {
+                    const idx = self.next.fetchAdd(1, .monotonic);
+                    if (idx >= self.decs.len * wava_rates.len * 4) return;
+                    const pair_i = idx / 4;
+                    const kind = idx % 4;
+                    const dec = self.decs[pair_i / wava_rates.len];
+                    const n = wava_rates[pair_i % wava_rates.len];
+                    const rate = format.Rate{ .n = n };
+                    const hm = dec.hashMask(rate).?;
+                    const plan = spec1_kernel.planFor(rate, dec.window, device_threads);
+                    switch (kind) {
+                        0 => _ = getSpec1WavaKernel(std.heap.c_allocator, self.ctx, rate, dec.window, hm, plan, spec1_kernel.defaultWarmup(rate)) catch {},
+                        1 => _ = getSpec1FallbackKernel(std.heap.c_allocator, self.ctx, rate, dec.window, hm, plan) catch {},
+                        2 => {
+                            if (n == 32 or n == 64 or n == 96 or n == 128) {
+                                _ = getSpec1ScaleKernel(std.heap.c_allocator, self.ctx, rate, dec.window, hm, plan) catch {};
+                            }
+                        },
+                        else => {
+                            const ex_plan = buildPlan(rate, dec, device_threads) catch continue;
+                            _ = getKernel(std.heap.c_allocator, self.ctx, rate, dec, ex_plan, encode.default_pin_pass) catch {};
+                        },
+                    }
+                }
+            }
+        };
+        var warm = Warm{ .ctx = ctx, .decs = &decs };
+        var wthreads: [7]std.Thread = undefined;
+        var wspawned: usize = 0;
+        for (0..7) |_| {
+            wthreads[wspawned] = std.Thread.spawn(.{}, Warm.run, .{&warm}) catch break;
+            wspawned += 1;
+        }
+        warm.run();
+        for (wthreads[0..wspawned]) |th| th.join();
+    }
 
     // 1. 64 mixed Gaussian + heavy-tail tiles across spec1-w15 & spec1-w16, K = 1.5, 2, 3, 4, 5, 6, 8.
     {
@@ -6968,6 +7360,62 @@ test "metal_search: SPEC1 1D Sorted Pull + FP-WAVA + scale256 emit 0 BadTB, matc
         .{ .codebook = .spec1, .window = .w16, .table = codebook_tables.indexOf("spec1-w16") },
     };
 
+    // Prewarm all 14 (dec, rate) 1D Sorted Pull tables AND pull/exact/fallback/scale pipelines in parallel.
+    {
+        const pull_rates = [_]u32{ 80, 88, 96, 104, 112, 120, 128 };
+        const ctx = try metal_ctx.default();
+        const Warm = struct {
+            ctx: *metal_ctx.Ctx,
+            decs: []const format.Decode,
+            next: std.atomic.Value(usize) = .init(0),
+            failed: std.atomic.Value(bool) = .init(false),
+
+            fn run(self: *@This()) void {
+                while (true) {
+                    const idx = self.next.fetchAdd(1, .monotonic);
+                    if (idx >= self.decs.len * pull_rates.len * 4) return;
+                    const pair_i = idx / 4;
+                    const kind = idx % 4;
+                    const dec = self.decs[pair_i / pull_rates.len];
+                    const n = pull_rates[pair_i % pull_rates.len];
+                    const rate = format.Rate{ .n = n };
+                    const hm = dec.hashMask(rate).?;
+                    switch (kind) {
+                        0 => {
+                            _ = getSpec1PullTables(std.heap.c_allocator, self.ctx, rate, dec.window, hm) catch {
+                                self.failed.store(true, .release);
+                                return;
+                            };
+                        },
+                        1 => _ = getSpec1PullWavaKernel(std.heap.c_allocator, self.ctx, rate, dec.window, hm, spec1_kernel.defaultWarmup(rate)) catch {},
+                        2 => {
+                            if (n == 80 or n == 96 or n == 128) {
+                                _ = getSpec1PullScaleKernel(std.heap.c_allocator, self.ctx, rate, dec.window) catch {};
+                            }
+                            const fb_plan = spec1_kernel.planFor(rate, dec.window, device_threads);
+                            _ = getSpec1FallbackKernel(std.heap.c_allocator, self.ctx, rate, dec.window, hm, fb_plan) catch {};
+                        },
+                        else => {
+                            const ex_plan = buildPlan(rate, dec, device_threads) catch continue;
+                            _ = getKernel(std.heap.c_allocator, self.ctx, rate, dec, ex_plan, encode.default_pin_pass) catch {};
+                        },
+                    }
+                }
+            }
+        };
+        var warm = Warm{ .ctx = ctx, .decs = &decs };
+        const nw = @min(decs.len * pull_rates.len * 4, @min(std.Thread.getCpuCount() catch 4, 8));
+        var wthreads: [8]std.Thread = undefined;
+        var wspawned: usize = 0;
+        for (0..nw - 1) |_| {
+            wthreads[wspawned] = std.Thread.spawn(.{}, Warm.run, .{&warm}) catch break;
+            wspawned += 1;
+        }
+        warm.run();
+        for (wthreads[0..wspawned]) |th| th.join();
+        try t.expect(!warm.failed.load(.acquire));
+    }
+
     // 1. 64 mixed Gaussian + heavy-tail MoE tiles across spec1-w15 & spec1-w16, ALL K = 5, 5.5, 6, 6.5, 7, 7.5, 8.
     {
         const n_tiles: usize = 64;
@@ -7029,8 +7477,32 @@ test "metal_search: SPEC1 1D Sorted Pull + FP-WAVA + scale256 emit 0 BadTB, matc
         const n_tiles: usize = launch_tiles_cap + 7; // 4103 tiles: chunk 0 = 4096, chunk 1 = 7 (ragged!)
         const tiles = try t.allocator.alloc(f32, n_tiles * tile_len);
         defer t.allocator.free(tiles);
-        var prng = std.Random.DefaultPrng.init(0x5EC1_4103);
-        for (tiles) |*v| v.* = prng.random().floatNorm(f32) * 0.9;
+        {
+            const n_chunks: usize = 8;
+            const chunk = (tiles.len + n_chunks - 1) / n_chunks;
+            const Fill = struct {
+                fn run(slice: []f32, seed: u64) void {
+                    var p = std.Random.DefaultPrng.init(seed);
+                    const rr = p.random();
+                    for (slice) |*v| v.* = rr.floatNorm(f32) * 0.9;
+                }
+            };
+            var fthreads: [n_chunks - 1]std.Thread = undefined;
+            var fspawned: usize = 0;
+            for (0..n_chunks - 1) |tid| {
+                const lo = tid * chunk;
+                const hi = @min(lo + chunk, tiles.len);
+                if (lo >= hi) continue;
+                fthreads[fspawned] = std.Thread.spawn(.{}, Fill.run, .{ tiles[lo..hi], 0x5EC1_4103 +% tid }) catch {
+                    Fill.run(tiles[lo..hi], 0x5EC1_4103 +% tid);
+                    continue;
+                };
+                fspawned += 1;
+            }
+            const last_lo = (n_chunks - 1) * chunk;
+            if (last_lo < tiles.len) Fill.run(tiles[last_lo..], 0x5EC1_4103 +% (n_chunks - 1));
+            for (fthreads[0..fspawned]) |th| th.join();
+        }
         // Inject fallback-triggering outliers in chunk 0 (tile 3, 4095) AND chunk 1 (tile 4096, 4102).
         @memset(tiles[3 * tile_len .. 4 * tile_len], 195.0);
         tiles[4095 * tile_len] = std.math.nan(f32);
@@ -7252,7 +7724,7 @@ test "convert: staggered LDLQ lanes match serial CPU Viterbi across deferred chu
     const rows = 384;
     const cols = 32;
     const stride = 16 * cols;
-    const rate = format.Rate{ .n = 32 };
+    const rate = format.Rate{ .n = 16 };
     const dec = format.Decode{ .codebook = .spec1, .window = .w12, .table = @import("sushi_exl3").codebook_tables.indexOf("spec1-w15") };
     var enc = try encode.Encoder.initPinned(a, rate, dec, 16);
     defer enc.deinit();
@@ -7334,11 +7806,43 @@ test "convert: staggered LDLQ lanes match serial CPU Viterbi across deferred chu
 
     @import("pool.zig").setCpuCap(1);
     defer @import("pool.zig").setCpuCap(null);
-    for (&raw, packed_out) |*inner, got| {
-        var want: [rows * cols / tile_len * rate.n]u16 = undefined;
-        try quantize.ldlq(a, &enc, inner, &l, rows, cols, &want, null);
-        try t.expectEqualSlices(u16, &want, got);
+    var wants: [2][rows * cols / tile_len * rate.n]u16 = undefined;
+    const LdlqRef = struct {
+        inner: *const [rows * cols]f32,
+        l: *const [rows * rows]f32,
+        want: *[rows * cols / tile_len * rate.n]u16,
+        dec: format.Decode,
+        err: ?anyerror = null,
+
+        fn run(self: *@This()) void {
+            var gpa: std.heap.DebugAllocator(.{ .safety = true, .thread_safe = false, .stack_trace_frames = 0 }) = .init;
+            defer if (gpa.deinit() != .ok and self.err == null) {
+                self.err = error.MemoryLeakDetected;
+            };
+            const wa = gpa.allocator();
+            var e = encode.Encoder.initPinned(wa, rate, self.dec, 16) catch |err| {
+                self.err = err;
+                return;
+            };
+            defer e.deinit();
+            quantize.ldlq(wa, &e, self.inner, self.l, rows, cols, self.want, null) catch |err| {
+                self.err = err;
+                return;
+            };
+        }
+    };
+    var ref1 = LdlqRef{ .inner = &raw[1], .l = &l, .want = &wants[1], .dec = dec };
+    var th1 = std.Thread.spawn(.{}, LdlqRef.run, .{&ref1}) catch null;
+    defer if (th1) |th| th.join();
+    try quantize.ldlq(a, &enc, &raw[0], &l, rows, cols, &wants[0], null);
+    if (th1) |th| {
+        th.join();
+        th1 = null;
+    } else {
+        ref1.run();
     }
+    if (ref1.err) |e| return e;
+    for (wants, packed_out) |want, got| try t.expectEqualSlices(u16, &want, got);
 }
 
 test "convert: Batch.run drains async feedDeferred pool on side error and matches staggered BLAS feedback" {
@@ -7347,7 +7851,7 @@ test "convert: Batch.run drains async feedDeferred pool on side error and matche
     const rows = 384;
     const cols = 32;
     const stride = 16 * cols;
-    const rate = format.Rate{ .n = 32 };
+    const rate = format.Rate{ .n = 16 };
     const dec = format.Decode{ .codebook = .spec1, .window = .w12, .table = @import("sushi_exl3").codebook_tables.indexOf("spec1-w15") };
     var enc = try encode.Encoder.initPinned(a, rate, dec, 16);
     defer enc.deinit();
@@ -8121,4 +8625,45 @@ test "metal_search_cpu: quantize large input diagonal falls back to heap scratch
     defer reg[0].deinit(a);
     try std.testing.expectEqual(reg[0].suh[0], reg[0].suh[rows - 1]);
     try std.testing.expect(std.math.isFinite(reg[0].inner[(rows - 128) * cols]));
+}
+
+test "metal_search_cpu: prepareBatch single-job .f64 parallel rot_pool matches serial bit for bit" {
+    const t = std.testing;
+    const alloc = t.allocator;
+    const in: usize = 512;
+    const out: usize = 128;
+
+    var rng = std.Random.DefaultPrng.init(0xF64B_A7C4);
+    const rand = rng.random();
+    const w = try alloc.alloc(f32, in * out);
+    defer alloc.free(w);
+    for (w) |*v| v.* = rand.floatNorm(f32) * 0.05;
+
+    const h = try alloc.alloc(f32, in * in);
+    defer alloc.free(h);
+    for (0..in) |i| {
+        h[i * in + i] = @as(f32, @floatFromInt(in)) * 0.25 + 1.0 + rand.float(f32);
+        for (i + 1..in) |j| {
+            const v = (rand.float(f32) - 0.5) * 0.05;
+            h[i * in + j] = v;
+            h[j * in + i] = v;
+        }
+    }
+
+    const both = try quantize.signs(alloc, 19, "test.prepareBatch.f64.rot_pool", in + out);
+    defer alloc.free(both);
+    const job = [_]TensorJob{.{ .w = w, .h = h, .sign_in = both[0..in], .sign_out = both[in..] }};
+
+    const pool = try Pool.init(alloc, 4);
+    defer pool.deinit();
+
+    var par = try prepareBatch(alloc, pool, &job, in, out, .auto, .f64);
+    defer par.deinit();
+    var ser = try prepareBatch(alloc, null, &job, in, out, .auto, .f64);
+    defer ser.deinit();
+
+    try t.expectEqualSlices(u8, std.mem.sliceAsBytes(ser.reg[0].inner), std.mem.sliceAsBytes(par.reg[0].inner));
+    try t.expectEqualSlices(u8, std.mem.sliceAsBytes(ser.reg[0].suh), std.mem.sliceAsBytes(par.reg[0].suh));
+    try t.expectEqualSlices(u8, std.mem.sliceAsBytes(ser.reg[0].svh), std.mem.sliceAsBytes(par.reg[0].svh));
+    try t.expectEqualSlices(u8, std.mem.sliceAsBytes(ser.l[0]), std.mem.sliceAsBytes(par.l[0]));
 }

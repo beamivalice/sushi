@@ -1136,9 +1136,32 @@ pub const Ops = struct {
         const k = w.suh.len;
         const n = w.svh.len;
         const rate = fmt.Rate{ .n = w.n };
-        _ = self;
-        @memset(y, 0);
         const t = x.len / (if (transpose) n else k);
+        if (comptime @import("builtin").os.tag == .macos) {
+            const max_c_int: usize = std.math.maxInt(c_int);
+            if (t >= 2 and t *| n *| k >= 4096 and t <= max_c_int and n <= max_c_int and k <= max_c_int) {
+                const blas = struct {
+                    extern "c" fn cblas_sgemm(order: c_int, trans_a: c_int, trans_b: c_int, m: c_int, n: c_int, k: c_int, alpha: f32, a: [*]const f32, lda: c_int, b: [*]const f32, ldb: c_int, beta: f32, c: [*]f32, ldc: c_int) void;
+                };
+                const mat = try self.allocator.alloc(f32, k * n);
+                defer self.allocator.free(mat);
+                for (0..n / 16) |o| for (0..k / 16) |i| {
+                    const start = ((o / 2 * (k / 16) + i) * 2 + o % 2) * w.n;
+                    var tile: [256]u16 = undefined;
+                    fmt.decodeTile(w.trellis_pm[start..][0..w.n], rate, .{ .codebook = .pair1 }, &tile);
+                    for (tile, 0..) |v, j| {
+                        mat[(i * 16 + j / 16) * n + o * 16 + j % 16] = fmt.f16BitsToF32(v);
+                    }
+                };
+                if (transpose) {
+                    blas.cblas_sgemm(101, 111, 112, @intCast(t), @intCast(k), @intCast(n), 1.0, x.ptr, @intCast(n), mat.ptr, @intCast(n), 0.0, y.ptr, @intCast(k));
+                } else {
+                    blas.cblas_sgemm(101, 111, 111, @intCast(t), @intCast(n), @intCast(k), 1.0, x.ptr, @intCast(k), mat.ptr, @intCast(n), 0.0, y.ptr, @intCast(n));
+                }
+                return;
+            }
+        }
+        @memset(y, 0);
         for (0..n / 16) |o| for (0..k / 16) |i| {
             const start = ((o / 2 * (k / 16) + i) * 2 + o % 2) * w.n;
             var tile: [256]u16 = undefined;
@@ -1202,21 +1225,55 @@ pub const Ops = struct {
             return;
         }
         const t = if (mode == .transpose) y.len / d else x.len / d;
-        for (0..t) |row| for (w.scales, 0..) |scale, j| {
-            var dp: f32 = 0;
-            for (0..d / 128) |g| {
-                const block = decodeBlock(w, j, g);
-                const base = row * d + 128 * g;
-                if (mode == .transpose) {
-                    const grad = x[row * n + j] * scale;
-                    for (block, y[base..][0..128]) |v, *o| o.* += v * grad;
-                } else for (block, x[base..][0..128]) |v, a| {
-                    dp += v * a;
+        const groups = d / 128;
+        switch (mode) {
+            .transpose => {
+                for (w.scales, 0..) |scale, j| {
+                    for (0..groups) |g| {
+                        const block = decodeBlock(w, j, g);
+                        for (0..t) |row| {
+                            const grad = x[row * n + j] * scale;
+                            const base = row * d + 128 * g;
+                            for (block, y[base..][0..128]) |v, *o| o.* += v * grad;
+                        }
+                    }
                 }
-            }
-            if (mode == .project) y[row * n + j] = dp * scale;
-            if (mode == .scales) y[j] += dp * dy[row * n + j];
-        };
+            },
+            .project => {
+                for (w.scales, 0..) |scale, j| {
+                    for (0..groups) |g| {
+                        const block = decodeBlock(w, j, g);
+                        const last = (g + 1 == groups);
+                        for (0..t) |row| {
+                            var dp: f32 = if (g == 0) 0 else y[row * n + j];
+                            const base = row * d + 128 * g;
+                            for (block, x[base..][0..128]) |v, a| dp += v * a;
+                            y[row * n + j] = if (last) dp * scale else dp;
+                        }
+                    }
+                }
+            },
+            .scales => {
+                var r0: usize = 0;
+                while (r0 < t) : (r0 += 64) {
+                    const chunk = @min(64, t - r0);
+                    for (w.scales, 0..) |_, j| {
+                        var dps: [64]f32 = @splat(0);
+                        for (0..groups) |g| {
+                            const block = decodeBlock(w, j, g);
+                            for (0..chunk) |k| {
+                                const base = (r0 + k) * d + 128 * g;
+                                var dp = dps[k];
+                                for (block, x[base..][0..128]) |v, a| dp += v * a;
+                                dps[k] = dp;
+                            }
+                        }
+                        for (0..chunk) |k| y[j] += dps[k] * dy[(r0 + k) * n + j];
+                    }
+                }
+            },
+            .embed => unreachable,
+        }
     }
 
     fn decodeBlock(w: Fast6, row: usize, g: usize) [128]f32 {
@@ -2548,13 +2605,52 @@ test "tune_m5_cpu PAIR1 signs and input gradients" {
     var s: [128]f16 = @splat(-0.5);
     u[7] = -1;
     s[3] = 1;
-    var y: [128]f32 = undefined;
     var dx: [128]f32 = undefined;
     var du: [128]f32 = undefined;
     var ds: [128]f32 = undefined;
-    const w = Pair1{ .trellis_pm = &words, .n = 28, .suh = &u, .svh = &s };
-    try cpu.pair1LinearBwd(w, &x, &dy, &dx, &ds, &du);
-    inline for (.{ &x, &u, &s }, .{ &dx, &du, &ds }) |p, g| try check(Ops.pair1LinearFwd, .{ cpu, w, &x, &y }, &y, &dy, p, g, 0.125);
+    const w0 = Pair1{ .trellis_pm = &words, .n = 28, .suh = &u, .svh = &s };
+    try cpu.pair1LinearBwd(w0, &x, &dy, &dx, &ds, &du);
+
+    const FdJob = struct {
+        words: []const u16,
+        x_in: [128]f32,
+        dy_in: []const f32,
+        u_in: [128]f16,
+        s_in: [128]f16,
+        g: []const f32,
+        kind: u8,
+        err: ?anyerror = null,
+
+        fn run(self: *@This()) void {
+            var y_loc: [128]f32 = undefined;
+            const w_loc = Pair1{ .trellis_pm = self.words, .n = 28, .suh = &self.u_in, .svh = &self.s_in };
+            const res = switch (self.kind) {
+                0 => check(Ops.pair1LinearFwd, .{ cpu, w_loc, &self.x_in, &y_loc }, &y_loc, self.dy_in, &self.x_in, self.g, 0.125),
+                1 => check(Ops.pair1LinearFwd, .{ cpu, w_loc, &self.x_in, &y_loc }, &y_loc, self.dy_in, &self.u_in, self.g, 0.125),
+                else => check(Ops.pair1LinearFwd, .{ cpu, w_loc, &self.x_in, &y_loc }, &y_loc, self.dy_in, &self.s_in, self.g, 0.125),
+            };
+            res catch |e| {
+                self.err = e;
+            };
+        }
+    };
+    var jobs = [3]FdJob{
+        .{ .words = &words, .x_in = x, .dy_in = &dy, .u_in = u, .s_in = s, .g = &dx, .kind = 0 },
+        .{ .words = &words, .x_in = x, .dy_in = &dy, .u_in = u, .s_in = s, .g = &du, .kind = 1 },
+        .{ .words = &words, .x_in = x, .dy_in = &dy, .u_in = u, .s_in = s, .g = &ds, .kind = 2 },
+    };
+    var threads: [2]std.Thread = undefined;
+    var spawned: usize = 0;
+    for (1..3) |i| {
+        threads[spawned] = std.Thread.spawn(.{}, FdJob.run, .{&jobs[i]}) catch {
+            jobs[i].run();
+            continue;
+        };
+        spawned += 1;
+    }
+    jobs[0].run();
+    for (threads[0..spawned]) |th| th.join();
+    for (&jobs) |*j| if (j.err) |e| return e;
 }
 
 test "tune_m5_cpu FAST6-G1 projection, embedding and chunked KL gradients" {
@@ -2669,12 +2765,12 @@ test "tune_m5_cpu G1 padded metadata, H128 signs and identical teacher" {
 
 test "tune_gpu: M5 partial head tiles use one submission" {
     try mc.requireGpu();
-    var ctx = try mc.Ctx.init(std.testing.allocator);
-    defer ctx.deinit();
-    var arena = GpuArena.init(&ctx, 4 << 20);
+    const ctx = try mc.default();
+    var arena = GpuArena.init(ctx, 4 << 20);
     defer arena.deinit();
-    var stream = CmdStream.init(&ctx, 4 << 20);
+    var stream = CmdStream.init(ctx, 4 << 20);
     defer stream.deinit();
+    const ev0: u64 = if (ctx.queue.m4) |q| q.ev_val else 0;
     var rng = std.Random.DefaultPrng.init(96);
     var words: [37 * 26]i32 = undefined;
     rng.random().bytes(std.mem.asBytes(&words));
@@ -2698,14 +2794,14 @@ test "tune_gpu: M5 partial head tiles use one submission" {
     try std.testing.expectEqual(@as(u64, 1), stream.submissions);
     try std.testing.expectApproxEqRel(expected.kl_sum, sumLossesF64(g_losses, 33), 1e-4);
     for (ref, g_dx.hostSlice(f32)) |a, b| try std.testing.expectApproxEqAbs(a, b, 1e-5);
-    if (ctx.queue.m4) |q| try std.testing.expectEqual(1, q.ev_val);
+    if (ctx.queue.m4) |q| try std.testing.expectEqual(ev0 + 1, q.ev_val);
 }
 
 test "tune_gpu: M5 ragged PAIR1 spans cross a strip in one submission" {
     try mc.requireGpu();
-    var ctx = try mc.Ctx.init(std.testing.allocator);
-    defer ctx.deinit();
-    const gpu = Ops{ .allocator = std.testing.allocator, .ctx = &ctx };
+    const ctx = try mc.default();
+    const gpu = Ops{ .allocator = std.testing.allocator, .ctx = ctx };
+    const ev0: u64 = if (ctx.queue.m4) |q| q.ev_val else 0;
     const count = Strip.capacity + 1;
     var rng = std.Random.DefaultPrng.init(73);
     var codes: [count][8 * 16 * 32]u16 = undefined;
@@ -2735,7 +2831,7 @@ test "tune_gpu: M5 ragged PAIR1 spans cross a strip in one submission" {
     }
     try routedGpu(gpu, &jobs, &x, &y, &.{}, &.{});
     for (ref, y) |a, b| try std.testing.expectApproxEqAbs(a, b, 1e-5);
-    if (ctx.queue.m4) |q| try std.testing.expectEqual(1, q.ev_val);
+    if (ctx.queue.m4) |q| try std.testing.expectEqual(ev0 + 1, q.ev_val);
 }
 
 fn relErr(expected: []const f32, actual: []const f32) f64 {
@@ -2752,11 +2848,10 @@ fn relErr(expected: []const f32, actual: []const f32) f64 {
 
 test "tune_gpu: tune_m5_ops exact 53-bit IEEE-754 RNE unscaleF32Gpu" {
     try mc.requireGpu();
-    var ctx = try mc.Ctx.init(std.testing.allocator);
-    defer ctx.deinit();
-    var arena = GpuArena.init(&ctx, 1 << 20);
+    const ctx = try mc.default();
+    var arena = GpuArena.init(ctx, 1 << 20);
     defer arena.deinit();
-    var stream = CmdStream.init(&ctx, 1 << 20);
+    var stream = CmdStream.init(ctx, 1 << 20);
     defer stream.deinit();
 
     var rng = std.Random.DefaultPrng.init(2026);
@@ -2826,11 +2921,10 @@ test "tune_gpu: tune_m5_ops exact 53-bit IEEE-754 RNE unscaleF32Gpu" {
 
 test "tune_gpu: tune_m5_ops CB-coalesced rmsnorm, wideRes, cappedSqRelu, hadamard128, axpy parity" {
     try mc.requireGpu();
-    var ctx = try mc.Ctx.init(std.testing.allocator);
-    defer ctx.deinit();
-    var arena = GpuArena.init(&ctx, 4 << 20);
+    const ctx = try mc.default();
+    var arena = GpuArena.init(ctx, 4 << 20);
     defer arena.deinit();
-    var stream = CmdStream.init(&ctx, 4 << 20);
+    var stream = CmdStream.init(ctx, 4 << 20);
     defer stream.deinit();
 
     var rng = std.Random.DefaultPrng.init(31415);
@@ -2996,11 +3090,10 @@ test "tune_gpu: tune_m5_ops CB-coalesced rmsnorm, wideRes, cappedSqRelu, hadamar
 
 test "tune_gpu: tune_m5_ops coalesced GDP, DSA MQA, Fast6 chunked KL in 1 CB" {
     try mc.requireGpu();
-    var ctx = try mc.Ctx.init(std.testing.allocator);
-    defer ctx.deinit();
-    var arena = GpuArena.init(&ctx, 8 << 20);
+    const ctx = try mc.default();
+    var arena = GpuArena.init(ctx, 8 << 20);
     defer arena.deinit();
-    var stream = CmdStream.init(&ctx, 8 << 20);
+    var stream = CmdStream.init(ctx, 8 << 20);
     defer stream.deinit();
 
     var rng = std.Random.DefaultPrng.init(909);
@@ -3154,11 +3247,10 @@ test "tune_gpu: tune_m5_ops coalesced GDP, DSA MQA, Fast6 chunked KL in 1 CB" {
 
 test "tune_gpu: tune_m5_ops chained multi-op layer sequence in 1 CB" {
     try mc.requireGpu();
-    var ctx = try mc.Ctx.init(std.testing.allocator);
-    defer ctx.deinit();
-    var arena = GpuArena.init(&ctx, 16 << 20);
+    const ctx = try mc.default();
+    var arena = GpuArena.init(ctx, 16 << 20);
     defer arena.deinit();
-    var stream = CmdStream.init(&ctx, 16 << 20);
+    var stream = CmdStream.init(ctx, 16 << 20);
     defer stream.deinit();
 
     const t: usize = 64;
@@ -3193,22 +3285,16 @@ test "tune_gpu: tune_m5_ops chained multi-op layer sequence in 1 CB" {
     const iters: usize = 20;
     stream.submissions = 0;
     stream.dispatches = 0;
-    const t0_coal = std.Io.Clock.awake.now(std.testing.io);
     for (0..iters) |_| {
         try wideResReadGpu(&stream, g_x, g_l, g_w, g_h, t, s, d, 1e-5, true);
         try cappedSqReluFwdGpu(&stream, g_h, g_act, t * d, .dense);
         try wideResWriteGpu(&stream, g_x, g_act, g_l, g_r, g_z, t, s, d, 0.1);
     }
     try stream.sync();
-    const coal_ns = t0_coal.durationTo(std.Io.Clock.awake.now(std.testing.io)).nanoseconds;
 
     try std.testing.expect(relErr(&ref_z, g_z.hostSlice(f32)) < 1e-5);
     try std.testing.expectEqual(@as(u64, 1), stream.submissions);
     try std.testing.expectEqual(@as(u64, iters * 3), stream.dispatches);
-    std.debug.print(
-        "[tune_m5_ops] 60-op chain (20x wideRead+act+wideWrite): coalesced(1 CB)={d:.2}ms\n",
-        .{@as(f64, @floatFromInt(coal_ns)) / 1e6},
-    );
 }
 
 test "tune_host: M5 Q-chunked DSA and GDP SIMD source checks" {
@@ -3320,11 +3406,10 @@ test "tune_host: M5 GPU MQA geometry/selection validation and GDP tape capacity 
 
 test "tune_gpu: tune_m5_ops DSA MQA storage modes (.fp32, .bf16, .fp8_kv) and RoPE parity" {
     try mc.requireGpu();
-    var ctx = try mc.Ctx.init(std.testing.allocator);
-    defer ctx.deinit();
-    var arena = GpuArena.init(&ctx, 8 << 20);
+    const ctx = try mc.default();
+    var arena = GpuArena.init(ctx, 8 << 20);
     defer arena.deinit();
-    var stream = CmdStream.init(&ctx, 8 << 20);
+    var stream = CmdStream.init(ctx, 8 << 20);
     defer stream.deinit();
 
     var rng = std.Random.DefaultPrng.init(2026);
@@ -3412,5 +3497,53 @@ test "tune_gpu: tune_m5_ops DSA MQA storage modes (.fp32, .bf16, .fp8_kv) and Ro
             try std.testing.expect(relErr(&dk_ref, g_dk.hostSlice(f32)) < 1e-4);
             try std.testing.expect(relErr(&dv_ref, g_dv.hostSlice(f32)) < 1e-4);
         }
+    }
+}
+
+test "tune_host: M5 pairDot BLAS path matches scalar reference" {
+    const a = std.testing.allocator;
+    const ops = Ops{ .allocator = a, .ctx = null };
+    const t: usize = 4;
+    const k: usize = 32;
+    const n: usize = 32;
+    const rate_n: u32 = 32;
+    const n_tiles = (k / 16) * (n / 16);
+    var rng = std.Random.DefaultPrng.init(0xC0DE_4096);
+    const rand = rng.random();
+    const trellis = try a.alloc(u16, n_tiles * rate_n);
+    defer a.free(trellis);
+    rand.bytes(std.mem.sliceAsBytes(trellis));
+    const suh = try a.alloc(f16, k);
+    defer a.free(suh);
+    const svh = try a.alloc(f16, n);
+    defer a.free(svh);
+    @memset(suh, 1.0);
+    @memset(svh, 1.0);
+    const w = Pair1{ .trellis_pm = trellis, .suh = suh, .svh = svh, .n = rate_n };
+    const x = try a.alloc(f32, t * k);
+    defer a.free(x);
+    for (x) |*v| v.* = (rand.float(f32) - 0.5) * 2.0;
+
+    for ([_]bool{ false, true }) |tr| {
+        const y_got = try a.alloc(f32, t * (if (tr) k else n));
+        defer a.free(y_got);
+        const y_ref = try a.alloc(f32, y_got.len);
+        defer a.free(y_ref);
+        try ops.pairDot(w, x, y_got, tr);
+        @memset(y_ref, 0);
+        for (0..n / 16) |o| for (0..k / 16) |i| {
+            const start = ((o / 2 * (k / 16) + i) * 2 + o % 2) * rate_n;
+            var tile: [256]u16 = undefined;
+            fmt.decodeTile(trellis[start..][0..rate_n], .{ .n = rate_n }, .{ .codebook = .pair1 }, &tile);
+            for (tile, 0..) |v, j| {
+                const ri = i * 16 + j / 16;
+                const ci = o * 16 + j % 16;
+                const weight = fmt.f16BitsToF32(v);
+                for (0..t) |row| {
+                    if (tr) y_ref[row * k + ri] += x[row * n + ci] * weight else y_ref[row * n + ci] += x[row * k + ri] * weight;
+                }
+            }
+        };
+        for (y_ref, y_got) |e, g| try std.testing.expectApproxEqAbs(e, g, 1e-4 * (1 + @abs(e)));
     }
 }

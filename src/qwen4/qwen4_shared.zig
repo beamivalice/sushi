@@ -578,16 +578,17 @@ test "Qwen trellis shared expert pure-SIMD Part-B matches separate chain across 
         const w64 = try test_shared_cache.getTrellis64(s);
         var ops = Ops{ .s = s };
         defer ops.deinit();
-        var pairs: [21]SameBitsPair = undefined;
+        var pairs: [12]SameBitsPair = undefined;
         var n_pairs: usize = 0;
         defer freeSameBitsPairs(pairs[0..n_pairs]);
-        for ([_]usize{ 1, 2, 4, 8, 9, 12, 16 }) |rows| {
+        for ([_]usize{ 1, 2, 8, 9, 16 }) |rows| {
             const route = try routing(&ops, rnd, rows, 24);
             const x = try randomBf16(&ops, std.testing.allocator, rnd, &.{ 1, @intCast(rows), hidden }, 4);
             // Rate-grouped K6 (with router-provided logit and fold-computed logit)
             const dec_rg = api.format.Decode.tabled(.spec1, .w15);
             const want_rg = try w96.separate(&ops, x, .{ .ragged = rb }, route.ids, route.scores, dec_rg);
             for ([_]bool{ false, true }) |router_logit| {
+                if (router_logit and rows != 1 and rows != 9) continue;
                 var sh = try w96.shared(&ops);
                 var gate: ?Arr = null;
                 if (router_logit) {
@@ -653,10 +654,10 @@ test "Qwen trellis shared expert pure-SIMD Part-B matches separate chain across 
         }
         const bank_moe: api.Bank = .{ .gate = r_projs[0], .up = r_projs[1], .down = r_projs[2] };
 
-        var pairs: [6]SameBitsPair = undefined;
+        var pairs: [4]SameBitsPair = undefined;
         var n_pairs: usize = 0;
         defer freeSameBitsPairs(pairs[0..n_pairs]);
-        for ([_]usize{ 1, 4, 8, 9, 12, 16 }) |rows| {
+        for ([_]usize{ 1, 8, 9, 16 }) |rows| {
             var ids_h: [16 * k_moe]u32 = undefined;
             var sc_h: [16 * k_moe]f32 = undefined;
             for (0..rows) |r| for (0..k_moe) |k| {

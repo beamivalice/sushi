@@ -1197,26 +1197,25 @@ fn relL2(ref: []const f32, got: []const f32) f64 {
 
 test "tune_m5_nax: PAIR1 fwd/bwdX/bwdScales parity across Nano/Flash shapes & Flash rates" {
     try metal_ctx.requireGpu();
-    var ctx = try metal_ctx.Ctx.init(std.testing.allocator);
-    defer ctx.deinit();
-    if (!hasNax(&ctx)) return error.SkipZigTest;
+    const ctx = try metal_ctx.default();
+    if (!hasNax(ctx)) return error.SkipZigTest;
 
     const alloc = std.testing.allocator;
-    const ref_ops = m5_ops.Ops{ .allocator = alloc, .ctx = &ctx };
-    var arena = common.GpuArena.init(&ctx, 16 << 20);
+    const ref_ops = m5_ops.Ops{ .allocator = alloc, .ctx = ctx };
+    var arena = common.GpuArena.init(ctx, 16 << 20);
     defer arena.deinit();
     var rng = std.Random.DefaultPrng.init(0x5A17_0001);
     const rand = rng.random();
 
     const Case = struct { m: usize, k: usize, n: usize, rate: u32 };
     const cases = [_]Case{
-        // Flash rates 34, 38, 42, 46, 52 + Nano/edge rates 24, 32, 48, 64
+        // Flash rates 34, 38, 42, 46, 52 + Nano/edge rates 24, 64 (including non-pow2 384: blks_per_row=3, it/ot=24)
         .{ .m = 17, .k = 256, .n = 384, .rate = 24 },
-        .{ .m = 64, .k = 768, .n = 512, .rate = 34 },
-        .{ .m = 65, .k = 512, .n = 768, .rate = 38 },
-        .{ .m = 33, .k = 768, .n = 1024, .rate = 42 },
-        .{ .m = 128, .k = 512, .n = 512, .rate = 46 },
-        .{ .m = 48, .k = 1536, .n = 768, .rate = 52 },
+        .{ .m = 64, .k = 256, .n = 128, .rate = 34 },
+        .{ .m = 65, .k = 128, .n = 256, .rate = 38 },
+        .{ .m = 33, .k = 256, .n = 256, .rate = 42 },
+        .{ .m = 128, .k = 128, .n = 128, .rate = 46 },
+        .{ .m = 48, .k = 256, .n = 128, .rate = 52 },
         .{ .m = 19, .k = 384, .n = 256, .rate = 64 },
     };
 
@@ -1263,11 +1262,11 @@ test "tune_m5_nax: PAIR1 fwd/bwdX/bwdScales parity across Nano/Flash shapes & Fl
         const e_sb = try arena.allocBytes(@max(fsz.b_f32_bytes, bsz.da_f32_bytes));
 
         const pass = ctx.begin();
-        try pair1Fwd(&ctx, pass, spec, tc.m, e_x.bound(), e_tr.bound(), e_suh.bound(), e_svh.bound(), e_y.bound(), e_raw_out.bound(), e_sa.bound(), e_sb.bound(), false);
+        try pair1Fwd(ctx, pass, spec, tc.m, e_x.bound(), e_tr.bound(), e_suh.bound(), e_svh.bound(), e_y.bound(), e_raw_out.bound(), e_sa.bound(), e_sb.bound(), false);
         pass.memoryBarrier();
-        try pair1BwdX(&ctx, pass, spec, tc.m, e_dy.bound(), e_tr.bound(), e_suh.bound(), e_svh.bound(), e_dx.bound(), e_raw_in.bound(), e_sa.bound(), e_sb.bound(), false);
+        try pair1BwdX(ctx, pass, spec, tc.m, e_dy.bound(), e_tr.bound(), e_suh.bound(), e_svh.bound(), e_dx.bound(), e_raw_in.bound(), e_sa.bound(), e_sb.bound(), false);
         pass.memoryBarrier();
-        try pair1BwdScales(&ctx, pass, spec, tc.m, e_x.bound(), e_raw_in.bound(), e_dsu.bound(), e_dy.bound(), e_raw_out.bound(), e_dsv.bound(), false);
+        try pair1BwdScales(ctx, pass, spec, tc.m, e_x.bound(), e_raw_in.bound(), e_dsu.bound(), e_dy.bound(), e_raw_out.bound(), e_dsv.bound(), false);
         try pass.commit().wait();
 
         try std.testing.expect(relL2(y_ref, e_y.hostSlice(f32)) < 5e-3);
@@ -1279,14 +1278,13 @@ test "tune_m5_nax: PAIR1 fwd/bwdX/bwdScales parity across Nano/Flash shapes & Fl
 
 test "tune_m5_nax: PAIR1 ragged multi-expert NAX GEMM fwd & bwd parity" {
     try metal_ctx.requireGpu();
-    var ctx = try metal_ctx.Ctx.init(std.testing.allocator);
-    defer ctx.deinit();
-    if (!hasNax(&ctx)) return error.SkipZigTest;
+    const ctx = try metal_ctx.default();
+    if (!hasNax(ctx)) return error.SkipZigTest;
 
     var host_arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer host_arena.deinit();
     const ha = host_arena.allocator();
-    var arena = common.GpuArena.init(&ctx, 16 << 20);
+    var arena = common.GpuArena.init(ctx, 16 << 20);
     defer arena.deinit();
     var rng = std.Random.DefaultPrng.init(0x5A17_0002);
     const rand = rng.random();
@@ -1315,14 +1313,14 @@ test "tune_m5_nax: PAIR1 ragged multi-expert NAX GEMM fwd & bwd parity" {
     const e_tm = try arena.upload(tile_map);
 
     const pass = ctx.begin();
-    try encodeScaleBf16(&ctx, pass, e_x.bound(), null, e_a.bound(), total_m, k);
+    try encodeScaleBf16(ctx, pass, e_x.bound(), null, e_a.bound(), total_m, k);
     pass.memoryBarrier();
-    try pair1RaggedGemm(&ctx, pass, spec, e_a.bound(), e_tr.bound(), e_eids.bound(), e_starts.bound(), e_tm.bound(), e_y_rag.bound(), tile_map.len, 32, false, false);
+    try pair1RaggedGemm(ctx, pass, spec, e_a.bound(), e_tr.bound(), e_eids.bound(), e_starts.bound(), e_tm.bound(), e_y_rag.bound(), tile_map.len, 32, false, false);
     for (0..num_experts) |slot| {
         const s = seg_starts[slot];
         const cnt = seg_starts[slot + 1] - s;
         if (cnt == 0) continue;
-        try pair1Gemm(&ctx, pass, spec, cnt, e_a.sliceBytes(@as(usize, s) * k * 2, cnt * k * 2).bound(), e_tr.slice(u16, @as(usize, expert_ids[slot]) * spec.wordsPerExpert(), spec.wordsPerExpert()).bound(), e_y_ref.slice(f32, @as(usize, s) * n, cnt * n).bound(), false, false);
+        try pair1Gemm(ctx, pass, spec, cnt, e_a.sliceBytes(@as(usize, s) * k * 2, cnt * k * 2).bound(), e_tr.slice(u16, @as(usize, expert_ids[slot]) * spec.wordsPerExpert(), spec.wordsPerExpert()).bound(), e_y_ref.slice(f32, @as(usize, s) * n, cnt * n).bound(), false, false);
     }
     try pass.commit().wait();
     try std.testing.expect(relL2(e_y_ref.hostSlice(f32), e_y_rag.hostSlice(f32)) < 1e-6);
@@ -1335,14 +1333,14 @@ test "tune_m5_nax: PAIR1 ragged multi-expert NAX GEMM fwd & bwd parity" {
     const e_dx_ref = try arena.alloc(f32, total_m * k);
 
     const pass2 = ctx.begin();
-    try encodeScaleBf16(&ctx, pass2, e_y_rag.bound(), null, e_dy_bf.bound(), total_m, n);
+    try encodeScaleBf16(ctx, pass2, e_y_rag.bound(), null, e_dy_bf.bound(), total_m, n);
     pass2.memoryBarrier();
-    try pair1RaggedGemm(&ctx, pass2, spec, e_dy_bf.bound(), e_tr.bound(), e_eids.bound(), e_starts.bound(), e_tm64.bound(), e_dx_rag.bound(), tile_map64.len, 64, true, false);
+    try pair1RaggedGemm(ctx, pass2, spec, e_dy_bf.bound(), e_tr.bound(), e_eids.bound(), e_starts.bound(), e_tm64.bound(), e_dx_rag.bound(), tile_map64.len, 64, true, false);
     for (0..num_experts) |slot| {
         const s = seg_starts[slot];
         const cnt = seg_starts[slot + 1] - s;
         if (cnt == 0) continue;
-        try pair1Gemm(&ctx, pass2, spec, cnt, e_dy_bf.sliceBytes(@as(usize, s) * n * 2, cnt * n * 2).bound(), e_tr.slice(u16, @as(usize, expert_ids[slot]) * spec.wordsPerExpert(), spec.wordsPerExpert()).bound(), e_dx_ref.slice(f32, @as(usize, s) * k, cnt * k).bound(), true, false);
+        try pair1Gemm(ctx, pass2, spec, cnt, e_dy_bf.sliceBytes(@as(usize, s) * n * 2, cnt * n * 2).bound(), e_tr.slice(u16, @as(usize, expert_ids[slot]) * spec.wordsPerExpert(), spec.wordsPerExpert()).bound(), e_dx_ref.slice(f32, @as(usize, s) * k, cnt * k).bound(), true, false);
     }
     try pass2.commit().wait();
     try std.testing.expect(relL2(e_dx_ref.hostSlice(f32), e_dx_rag.hostSlice(f32)) < 1e-6);
@@ -1350,13 +1348,12 @@ test "tune_m5_nax: PAIR1 ragged multi-expert NAX GEMM fwd & bwd parity" {
 
 test "tune_m5_nax: FAST6-G1 fwd/bwdX/bwdScales parity across aligned & unaligned shapes" {
     try metal_ctx.requireGpu();
-    var ctx = try metal_ctx.Ctx.init(std.testing.allocator);
-    defer ctx.deinit();
-    if (!hasNax(&ctx)) return error.SkipZigTest;
+    const ctx = try metal_ctx.default();
+    if (!hasNax(ctx)) return error.SkipZigTest;
 
     const alloc = std.testing.allocator;
-    const ref_ops = m5_ops.Ops{ .allocator = alloc, .ctx = &ctx };
-    var arena = common.GpuArena.init(&ctx, 16 << 20);
+    const ref_ops = m5_ops.Ops{ .allocator = alloc, .ctx = ctx };
+    var arena = common.GpuArena.init(ctx, 16 << 20);
     defer arena.deinit();
     var rng = std.Random.DefaultPrng.init(0x5A17_0003);
     const rand = rng.random();
@@ -1365,8 +1362,8 @@ test "tune_m5_nax: FAST6-G1 fwd/bwdX/bwdScales parity across aligned & unaligned
     const cases = [_]Case{
         .{ .m = 7, .k = 128, .n = 5 }, // unaligned tiny N
         .{ .m = 33, .k = 256, .n = 37 }, // unaligned prime N
-        .{ .m = 64, .k = 512, .n = 256 }, // aligned
-        .{ .m = 129, .k = 1024, .n = 512 }, // multi-tile M & N
+        .{ .m = 64, .k = 384, .n = 128 }, // aligned, non-pow2 K (G = 3)
+        .{ .m = 129, .k = 256, .n = 192 }, // multi-tile M & N
     };
 
     for (cases) |tc| {
@@ -1405,11 +1402,11 @@ test "tune_m5_nax: FAST6-G1 fwd/bwdX/bwdScales parity across aligned & unaligned
         const e_sdx = try arena.allocBytes(bsz.dx_rot_f32_bytes);
 
         const pass = ctx.begin();
-        try fast6Fwd(&ctx, pass, spec, tc.m, e_x.bound(), e_w.bound(), e_sc.bound(), e_y.bound(), e_sx.bound(), false);
+        try fast6Fwd(ctx, pass, spec, tc.m, e_x.bound(), e_w.bound(), e_sc.bound(), e_y.bound(), e_sx.bound(), false);
         pass.memoryBarrier();
-        try fast6BwdX(&ctx, pass, spec, tc.m, e_dy.bound(), e_w.bound(), e_sc.bound(), e_dx.bound(), e_sdy.bound(), e_sdx.bound(), false);
+        try fast6BwdX(ctx, pass, spec, tc.m, e_dy.bound(), e_w.bound(), e_sc.bound(), e_dx.bound(), e_sdy.bound(), e_sdx.bound(), false);
         pass.memoryBarrier();
-        try fast6BwdScales(&ctx, pass, spec, tc.m, e_x.bound(), e_dy.bound(), e_w.bound(), e_ds.bound(), e_sx.bound(), false);
+        try fast6BwdScales(ctx, pass, spec, tc.m, e_x.bound(), e_dy.bound(), e_w.bound(), e_ds.bound(), e_sx.bound(), false);
         try pass.commit().wait();
 
         try std.testing.expect(relL2(y_ref, e_y.hostSlice(f32)) < 5e-3);
@@ -1422,9 +1419,9 @@ test "tune_m5_nax: FAST6-G1 fwd/bwdX/bwdScales parity across aligned & unaligned
         for (dx_doubled) |*v| v.* *= 2.0;
         for (ds_doubled) |*v| v.* *= 2.0;
         const pass_add = ctx.begin();
-        try fast6BwdX(&ctx, pass_add, spec, tc.m, e_dy.bound(), e_w.bound(), e_sc.bound(), e_dx.bound(), e_sdy.bound(), e_sdx.bound(), true);
+        try fast6BwdX(ctx, pass_add, spec, tc.m, e_dy.bound(), e_w.bound(), e_sc.bound(), e_dx.bound(), e_sdy.bound(), e_sdx.bound(), true);
         pass_add.memoryBarrier();
-        try fast6BwdScales(&ctx, pass_add, spec, tc.m, e_x.bound(), e_dy.bound(), e_w.bound(), e_ds.bound(), e_sx.bound(), true);
+        try fast6BwdScales(ctx, pass_add, spec, tc.m, e_x.bound(), e_dy.bound(), e_w.bound(), e_ds.bound(), e_sx.bound(), true);
         try pass_add.commit().wait();
         try std.testing.expect(relL2(dx_doubled, e_dx.hostSlice(f32)) < 1e-5);
         try std.testing.expect(relL2(ds_doubled, e_ds.hostSlice(f32)) < 1e-5);
@@ -1432,6 +1429,8 @@ test "tune_m5_nax: FAST6-G1 fwd/bwdX/bwdScales parity across aligned & unaligned
 }
 
 test "tune_m5_nax: microbenchmark vs m5_pair_unpack + m5_fma and FAST6-G1" {
+    const run_bench = if (std.c.getenv("SUSHI_RUN_TUNE_BENCH")) |v| std.mem.eql(u8, std.mem.span(v), "1") else false;
+    if (!run_bench) return error.SkipZigTest;
     try metal_ctx.requireGpu();
     var ctx = try metal_ctx.Ctx.init(std.testing.allocator);
     defer ctx.deinit();

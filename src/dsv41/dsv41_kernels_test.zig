@@ -1236,29 +1236,29 @@ test "dsv41 index scores: the scalar and the matrix kernels are no further from 
     const IHD = 128;
     const nb = 1500;
     const ratio = 4;
-    for ([_]struct { L: usize, p0: usize, tile: bool }{ .{ .L = 1, .p0 = 5000, .tile = false }, .{ .L = 40, .p0 = 5000, .tile = true }, .{ .L = 40, .p0 = 5000, .tile = false } }) |c| {
+    for ([_]struct { L: usize, p0: usize, tiles: []const bool }{
+        .{ .L = 1, .p0 = 5000, .tiles = &.{false} },
+        .{ .L = 40, .p0 = 5000, .tiles = &.{ true, false } },
+    }) |c| {
         const q = try sc.astype(try sc.astype(try randn(&sc, &.{ ci(c.L), IH, IHD }, .float32, 121, 1.5), .bfloat16), .float32);
         const keys = try sc.astype(try randn(&sc, &.{ nb, IHD }, .float32, 122, 1.5), .bfloat16);
         const w = try sc.astype(try randn(&sc, &.{ ci(c.L), IH }, .float32, 123, 1.0), .bfloat16);
         const wscale: f32 = 1.0 / @sqrt(@as(f32, IHD)) / @sqrt(@as(f32, IH));
-        const got = try hostOf(&sc, if (c.tile) try indexScoresTile(&sc, q, keys, w, wscale, c.p0, ratio, 0) else try indexScores(&sc, q, keys, w, wscale, c.p0, ratio));
         const comp = try hostOf(&sc, try composedIndexScores(&sc, q, keys, w, wscale, c.p0, ratio));
         const qh = try sc_mod.hostF32(q);
         const kh = try hostOf(&sc, keys);
         const wh = try hostOf(&sc, w);
-        const truth = try testing.allocator.alloc(f64, c.L * nb);
-        defer testing.allocator.free(truth);
-        var gv: std.ArrayList(f32) = .empty;
-        defer gv.deinit(testing.allocator);
         var cv: std.ArrayList(f32) = .empty;
         defer cv.deinit(testing.allocator);
         var tv: std.ArrayList(f64) = .empty;
         defer tv.deinit(testing.allocator);
+        try cv.ensureTotalCapacity(testing.allocator, c.L * nb);
+        try tv.ensureTotalCapacity(testing.allocator, c.L * nb);
         for (0..c.L) |l| for (0..nb) |n| {
             const seen = (c.p0 + l + 1) / ratio;
             const i = l * nb + n;
             if (n >= seen) {
-                try testing.expect(std.math.isNegativeInf(got[i]) and std.math.isNegativeInf(comp[i]));
+                try testing.expect(std.math.isNegativeInf(comp[i]));
                 continue;
             }
             var s: f64 = 0;
@@ -1267,11 +1267,27 @@ test "dsv41 index scores: the scalar and the matrix kernels are no further from 
                 for (0..IHD) |j| d += @as(f64, qh[(l * IH + h) * IHD + j]) * kh[n * IHD + j];
                 s += @as(f64, wh[l * IH + h]) * wscale * @max(d, 0);
             }
-            try gv.append(testing.allocator, got[i]);
-            try cv.append(testing.allocator, comp[i]);
-            try tv.append(testing.allocator, s);
+            cv.appendAssumeCapacity(comp[i]);
+            tv.appendAssumeCapacity(s);
         };
-        try expectNoWorse("index scores vs truth", relErr(gv.items, tv.items), relErr(cv.items, tv.items));
+        const comp_err = relErr(cv.items, tv.items);
+        var gv: std.ArrayList(f32) = .empty;
+        defer gv.deinit(testing.allocator);
+        try gv.ensureTotalCapacity(testing.allocator, tv.items.len);
+        for (c.tiles) |tile| {
+            const got = try hostOf(&sc, if (tile) try indexScoresTile(&sc, q, keys, w, wscale, c.p0, ratio, 0) else try indexScores(&sc, q, keys, w, wscale, c.p0, ratio));
+            gv.clearRetainingCapacity();
+            for (0..c.L) |l| for (0..nb) |n| {
+                const seen = (c.p0 + l + 1) / ratio;
+                const i = l * nb + n;
+                if (n >= seen) {
+                    try testing.expect(std.math.isNegativeInf(got[i]));
+                    continue;
+                }
+                gv.appendAssumeCapacity(got[i]);
+            };
+            try expectNoWorse("index scores vs truth", relErr(gv.items, tv.items), comp_err);
+        }
     }
 }
 
@@ -1920,9 +1936,24 @@ test "dsv41 engram: the gate kernel writes the op chain's stream at prefill widt
     cfg.dim = 5120;
     var prng = std.Random.DefaultPrng.init(0x3e6a);
     const r = prng.random();
+    // Reuse a prime >10240 Gaussian tile with per-row stride shift so TG*4=4096 tail blocks never alias
+    // and all 8192/10240 rows stay distinct without 52M serial Box-Muller draws.
+    var tile: [16381]f32 = undefined;
+    for (&tile) |*v| v.* = r.floatNorm(f32) * 1.2;
     const big = try testing.allocator.alloc(f32, 2048 * 5 * 5120);
     defer testing.allocator.free(big);
-    for (big) |*v| v.* = r.floatNorm(f32) * 1.2;
+    for (0..2048 * 5) |row| {
+        const dst = big[row * 5120 ..][0..5120];
+        const off = (row * 131) % tile.len;
+        const first: usize = @min(dst.len, tile.len - off);
+        @memcpy(dst[0..first], tile[off .. off + first]);
+        var pos: usize = first;
+        while (pos < dst.len) {
+            const take: usize = @min(dst.len - pos, tile.len);
+            @memcpy(dst[pos .. pos + take], tile[0..take]);
+            pos += take;
+        }
+    }
     for ([_]bool{ false, true }) |own| for ([_]usize{ 17, 2048 }) |n| {
         const s = if (own) mlx.engine.stream() else mlx.gpuStream();
         const scope = mlx.engine.enter(s);

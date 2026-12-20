@@ -144,15 +144,23 @@ test "exl3 prefill fast path: bit-exact parity at L=4096 on 5120x512, 5120x640, 
 
     const hidden: usize = 5120;
     const sdec = exl3.Decode.tabled(.spec1, .w15);
-    const Case = struct { rows: usize, inter: usize, topk: usize, limit: c_int, with_sentinel: bool };
-    const cases = [_]Case{
-        .{ .rows = 4096, .inter = 640, .topk = 6, .limit = 0, .with_sentinel = false },
-        .{ .rows = 4096, .inter = 512, .topk = 8, .limit = 10, .with_sentinel = true },
-        .{ .rows = 4096, .inter = 1152, .topk = 6, .limit = -10, .with_sentinel = false },
-        .{ .rows = 35, .inter = 640, .topk = 6, .limit = 0, .with_sentinel = true },
+    const Sub = struct { rows: usize, limit: c_int, with_sentinel: bool };
+    const ShapeCase = struct { inter: usize, topk: usize, subs: []const Sub };
+    const shape_cases = [_]ShapeCase{
+        // Share the 5120x640 banks, tile-major copy, shared expert, and activation draw across L=4096 and rows=35.
+        .{ .inter = 640, .topk = 6, .subs = &.{
+            .{ .rows = 4096, .limit = 0, .with_sentinel = false },
+            .{ .rows = 35, .limit = 0, .with_sentinel = true },
+        } },
+        .{ .inter = 512, .topk = 8, .subs = &.{
+            .{ .rows = 4096, .limit = 10, .with_sentinel = true },
+        } },
+        .{ .inter = 1152, .topk = 6, .subs = &.{
+            .{ .rows = 4096, .limit = -10, .with_sentinel = false },
+        } },
     };
 
-    for (cases, 0..) |c, ci| {
+    for (shape_cases, 0..) |sc, ci| {
         var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
         defer arena.deinit();
         const alloc = arena.allocator();
@@ -167,7 +175,7 @@ test "exl3 prefill fast path: bit-exact parity at L=4096 on 5120x512, 5120x640, 
         const n_experts: u32 = 12;
         var banks: [groups.len]root.Bank = undefined;
         for (groups, 0..) |g, i| {
-            banks[i] = try bench.makeBank(rnd, hidden, c.inter, g.n, g.experts, 0.0126, 1.03);
+            banks[i] = try bench.makeBank(rnd, hidden, sc.inter, g.n, g.experts, 0.0126, 1.03);
         }
         defer for (&banks) |*b| bench.freeBank(b);
 
@@ -176,55 +184,81 @@ test "exl3 prefill fast path: bit-exact parity at L=4096 on 5120x512, 5120x640, 
         var rb = try rate_groups.tileMajorCopy(s, &rb_pack);
         defer rb.deinit();
 
-        var sbank = try bench.makeBank(rnd, hidden, c.inter, .{ 80, 80, 80 }, 1, 0.0126, 1.03);
+        var sbank = try bench.makeBank(rnd, hidden, sc.inter, .{ 80, 80, 80 }, 1, 0.0126, 1.03);
         defer bench.freeBank(&sbank);
         const se: rate_groups.SharedExpert = .{ .bank = sbank, .dec = sdec };
 
-        const xh = try alloc.alloc(u16, c.rows * hidden);
+        const max_rows = sc.subs[0].rows;
+        const xh = try alloc.alloc(u16, max_rows * hidden);
         for (xh) |*v| v.* = @truncate(@as(u32, @bitCast((rnd.float(f32) * 2 - 1) * 0.5)) >> 16);
-        const x = try @import("host_side.zig").made(mlx.mlx_array_new_data(xh.ptr, &[_]c_int{ @intCast(c.rows), @intCast(hidden) }, 2, .bfloat16));
-        defer _ = mlx.mlx_array_free(x);
+        const x_full = try @import("host_side.zig").made(mlx.mlx_array_new_data(xh.ptr, &[_]c_int{ @intCast(max_rows), @intCast(hidden) }, 2, .bfloat16));
+        defer _ = mlx.mlx_array_free(x_full);
 
-        const nslots = c.rows * c.topk;
-        const ids_buf = try alloc.alloc(u32, nslots);
-        const sc_buf = try alloc.alloc(f32, nslots);
-        for (0..c.rows) |r| {
-            const row = ids_buf[r * c.topk ..][0..c.topk];
+        const max_slots = max_rows * sc.topk;
+        const ids_buf = try alloc.alloc(u32, max_slots);
+        const sc_buf = try alloc.alloc(f32, max_slots);
+        for (0..max_rows) |r| {
+            const row = ids_buf[r * sc.topk ..][0..sc.topk];
+            var seen_mask: u16 = 0;
             var k: usize = 0;
-            while (k < c.topk) {
+            while (k < sc.topk) {
                 const pick = rnd.uintLessThan(u32, n_experts);
-                if (std.mem.indexOfScalar(u32, row[0..k], pick) != null) continue;
+                const bit = @as(u16, 1) << @intCast(pick);
+                if ((seen_mask & bit) != 0) continue;
+                seen_mask |= bit;
                 row[k] = pick;
                 k += 1;
             }
-            if (c.with_sentinel and r % 17 == 0) {
-                row[c.topk - 1] = n_experts + 3;
-            }
         }
-        for (sc_buf, 0..) |*v, idx| {
-            if (c.with_sentinel and ids_buf[idx] >= n_experts) {
-                v.* = 0.0;
-            } else {
-                v.* = 0.05 + rnd.float(f32) * 0.2;
+        for (sc_buf) |*v| v.* = 0.05 + rnd.float(f32) * 0.2;
+
+        for (sc.subs) |sub| {
+            const nslots = sub.rows * sc.topk;
+            const ids_sub = if (sub.with_sentinel) blk: {
+                const copy = try alloc.dupe(u32, ids_buf[0..nslots]);
+                for (0..sub.rows) |r| {
+                    if (r % 17 == 0) copy[r * sc.topk + sc.topk - 1] = n_experts + 3;
+                }
+                break :blk copy;
+            } else ids_buf[0..nslots];
+            const sc_sub = if (sub.with_sentinel) blk: {
+                const copy = try alloc.dupe(f32, sc_buf[0..nslots]);
+                for (copy, 0..) |*v, idx| {
+                    if (ids_sub[idx] >= n_experts) v.* = 0.0;
+                }
+                break :blk copy;
+            } else sc_buf[0..nslots];
+
+            var x_slice = mlx.mlx_array_new();
+            const use_slice = sub.rows != max_rows;
+            defer if (use_slice) {
+                _ = mlx.mlx_array_free(x_slice);
+            };
+            if (use_slice) {
+                try mlx.check(mlx.mlx_slice(&x_slice, x_full, &[_]c_int{ 0, 0 }, 2, &[_]c_int{ @intCast(sub.rows), @intCast(hidden) }, 2, &[_]c_int{ 1, 1 }, 2, s));
             }
+            const x = if (use_slice) x_slice else x_full;
+
+            const slots = try @import("host_side.zig").made(mlx.mlx_array_new_data(ids_sub.ptr, &[_]c_int{@intCast(nslots)}, 1, .uint32));
+            defer _ = mlx.mlx_array_free(slots);
+            const scores = try @import("host_side.zig").made(mlx.mlx_array_new_data(sc_sub.ptr, &[_]c_int{@intCast(nslots)}, 1, .float32));
+            defer _ = mlx.mlx_array_free(scores);
+
+            kernels.prefill_fast_override = false;
+            const y_base = (try rate_groups.moePrefillSharedFusedEarly(s, x, &rb, slots, scores, @intCast(sc.topk), sub.limit, se, null)).?;
+            defer _ = mlx.mlx_array_free(y_base);
+
+            kernels.prefill_fast_override = true;
+            const y_fast = (try rate_groups.moePrefillSharedFusedEarly(s, x, &rb, slots, scores, @intCast(sc.topk), sub.limit, se, null)).?;
+            defer _ = mlx.mlx_array_free(y_fast);
+
+            const ev = mlx.mlx_vector_array_new_data(&.{ y_base, y_fast }, 2);
+            defer _ = mlx.mlx_vector_array_free(ev);
+            try mlx.check(mlx.mlx_eval(ev));
+
+            const base_p = mlx.mlx_array_data_float32(y_base) orelse return error.TestUnexpectedResult;
+            const fast_p = mlx.mlx_array_data_float32(y_fast) orelse return error.TestUnexpectedResult;
+            try std.testing.expectEqualSlices(f32, base_p[0 .. sub.rows * hidden], fast_p[0 .. sub.rows * hidden]);
         }
-        const slots = try @import("host_side.zig").made(mlx.mlx_array_new_data(ids_buf.ptr, &[_]c_int{@intCast(nslots)}, 1, .uint32));
-        defer _ = mlx.mlx_array_free(slots);
-        const scores = try @import("host_side.zig").made(mlx.mlx_array_new_data(sc_buf.ptr, &[_]c_int{@intCast(nslots)}, 1, .float32));
-        defer _ = mlx.mlx_array_free(scores);
-
-        kernels.prefill_fast_override = false;
-        const y_base = (try rate_groups.moePrefillSharedFusedEarly(s, x, &rb, slots, scores, @intCast(c.topk), c.limit, se, null)).?;
-        defer _ = mlx.mlx_array_free(y_base);
-        try mlx.check(mlx.mlx_array_eval(y_base));
-
-        kernels.prefill_fast_override = true;
-        const y_fast = (try rate_groups.moePrefillSharedFusedEarly(s, x, &rb, slots, scores, @intCast(c.topk), c.limit, se, null)).?;
-        defer _ = mlx.mlx_array_free(y_fast);
-        try mlx.check(mlx.mlx_array_eval(y_fast));
-
-        const base_p = mlx.mlx_array_data_float32(y_base) orelse return error.TestUnexpectedResult;
-        const fast_p = mlx.mlx_array_data_float32(y_fast) orelse return error.TestUnexpectedResult;
-        try std.testing.expectEqualSlices(f32, base_p[0 .. c.rows * hidden], fast_p[0 .. c.rows * hidden]);
     }
 }

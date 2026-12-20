@@ -550,17 +550,48 @@ test "pair_search: arbitrary non-multiple-of-8 pin_pass produces valid tail-biti
     const t = std.testing;
     var perm: [tile_len]usize = undefined;
     format.tensorCorePerm(&perm);
+    const rates = [_]u32{ 26, 28, 30, 34, 42, 58 };
+    const pins = [_]u32{ 4, 10, 12, 20 };
     var prng = std.Random.DefaultPrng.init(0x28_7B01);
-    for ([_]u32{ 26, 28, 30, 34, 42, 58 }) |n| {
-        const rate = format.Rate{ .n = n };
-        var s = try Search.init(t.allocator, rate);
-        defer s.deinit(t.allocator);
-        var x: [tile_len]f32 = undefined;
-        gaussTile(&prng, &x);
-        // Non-multiple-of-8 pair pin widths where (roll & 7) != ((roll + 2*pin) & 7).
-        for ([_]u32{ 4, 10, 12, 20 }) |pin| {
+    var tiles: [rates.len][tile_len]f32 = undefined;
+    for (&tiles) |*x| gaussTile(&prng, x);
+
+    const Work = struct {
+        perm: *const [tile_len]usize,
+        tiles: *const [rates.len][tile_len]f32,
+        next: std.atomic.Value(usize) = .init(0),
+        err: ?anyerror = null,
+        mu: std.c.pthread_mutex_t = .{},
+
+        fn run(self: *@This()) void {
+            var gpa: std.heap.DebugAllocator(.{ .safety = true, .thread_safe = false, .stack_trace_frames = 0 }) = .init;
+            defer if (gpa.deinit() != .ok) {
+                _ = std.c.pthread_mutex_lock(&self.mu);
+                if (self.err == null) self.err = error.MemoryLeakDetected;
+                _ = std.c.pthread_mutex_unlock(&self.mu);
+            };
+            const wa = gpa.allocator();
+            while (true) {
+                const idx = self.next.fetchAdd(1, .monotonic);
+                if (idx >= rates.len * pins.len) return;
+                const rev = (rates.len * pins.len - 1) - idx;
+                const ri = rev / pins.len;
+                const pi_idx = rev % pins.len;
+                self.checkOne(wa, rates[ri], pins[pi_idx], &self.tiles[ri]) catch |e| {
+                    _ = std.c.pthread_mutex_lock(&self.mu);
+                    if (self.err == null) self.err = e;
+                    _ = std.c.pthread_mutex_unlock(&self.mu);
+                    return;
+                };
+            }
+        }
+
+        fn checkOne(self: *@This(), wa: std.mem.Allocator, n: u32, pin: u32, x: *const [tile_len]f32) !void {
+            const rate = format.Rate{ .n = n };
+            var s = try Search.init(wa, rate);
+            defer s.deinit(wa);
             var cws: [pairs]u16 = undefined;
-            s.run(&x, pin, &cws);
+            s.run(x, pin, &cws);
             // Verify circular tail-biting continuity at every pair boundary.
             for (0..pairs) |pi| {
                 const kc: u4 = @intCast(s.ks[pi & 7]);
@@ -571,15 +602,25 @@ test "pair_search: arbitrary non-multiple-of-8 pin_pass produces valid tail-biti
             var states: [tile_len]u16 = undefined;
             var ks: [tile_len]u8 = undefined;
             expandScalar(rate, &cws, &states, &ks);
-            const words = try t.allocator.alloc(u16, n);
-            defer t.allocator.free(words);
-            encode.Encoder.packStates(rate, &ks, &states, words);
+            var words: [64]u16 = undefined;
+            encode.Encoder.packStates(rate, &ks, &states, words[0..n]);
             var got: [tile_len]u16 = undefined;
-            format.decodeTile(words, rate, .{ .codebook = .pair1, .window = .w16 }, &got);
+            format.decodeTile(words[0..n], rate, .{ .codebook = .pair1, .window = .w16 }, &got);
             for (0..pairs) |j| {
-                try t.expectEqual(format.f32ToF16Bits(s.w0[cws[j]]), got[perm[2 * j]]);
-                try t.expectEqual(format.f32ToF16Bits(s.w1[cws[j]]), got[perm[2 * j + 1]]);
+                try t.expectEqual(format.f32ToF16Bits(s.w0[cws[j]]), got[self.perm[2 * j]]);
+                try t.expectEqual(format.f32ToF16Bits(s.w1[cws[j]]), got[self.perm[2 * j + 1]]);
             }
         }
+    };
+    var w = Work{ .perm = &perm, .tiles = &tiles };
+    const nw = @min(rates.len * pins.len, @min(std.Thread.getCpuCount() catch 4, 12));
+    var threads: [12]std.Thread = undefined;
+    var spawned: usize = 0;
+    for (0..nw - 1) |_| {
+        threads[spawned] = std.Thread.spawn(.{}, Work.run, .{&w}) catch break;
+        spawned += 1;
     }
+    w.run();
+    for (threads[0..spawned]) |th| th.join();
+    if (w.err) |e| return e;
 }

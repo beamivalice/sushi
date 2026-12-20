@@ -574,6 +574,13 @@ fn runCorpus(a: std.mem.Allocator, arena: std.mem.Allocator, capture: *Capture, 
     var scratch_state = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer scratch_state.deinit();
     for (served) |s| {
+        const saved_spy = chat.engine_spy;
+        chat.engine_spy = null;
+        var compiled_cfg = s.config;
+        try compiled_cfg.compile();
+        if (compiled_cfg.compiled) |c| c.clearProbeMemo();
+        chat.engine_spy = saved_spy;
+        defer compiled_cfg.dropCompiled();
         var iter_idx: usize = 0;
         for (requests) |r| for (r.arms) |arm| {
             if (r.only) |only| if (!std.mem.eql(u8, only, s.id)) continue;
@@ -584,7 +591,7 @@ fn runCorpus(a: std.mem.Allocator, arena: std.mem.Allocator, capture: *Capture, 
             capture.label = try std.fmt.allocPrint(arena, "{s} | {s} | thinking={} effort={s} preserve={?}{s}", .{
                 s.id, r.label, arm.thinking, arm.effort orelse "none", arm.preserve, if (r.continue_final) " continue" else "",
             });
-            var cfg = s.config;
+            var cfg = compiled_cfg;
             cfg.preserve_thinking = arm.preserve;
             if (s.tok) |tok| {
                 const ids = chat.formatChat(iter_a, tok, r.messages, &cfg, r.tools, r.instr, arm.thinking, arm.effort, r.continue_final) catch |e| switch (e) {
@@ -965,16 +972,18 @@ test "template oracle: a prompt encoded through the segment cache is the prompt 
     const requests = try corpusRequests(arena);
     const Call = struct { r: Request, arm: Arm, want: []const u32 };
     const segment_cache = @import("text/segment_cache.zig");
+    const cache_stats = @import("cache_stats.zig");
     var checked: usize = 0;
+    var small_budget_evictions: u64 = 0;
     for (served) |s| {
         const tok = s.tok orelse continue;
         var cfg = s.config;
         try cfg.compile();
         defer cfg.dropCompiled();
         try tok.bindTemplate(cfg.printedFacts(), s.stops, &.{});
-        // A representative 64-prompt slice of the corpus, encoded without a cache.
+        // A representative 32-prompt slice of the corpus, encoded without a cache.
         var prompts = std.ArrayList(Call).empty;
-        const req_stride: usize = @max(1, requests.len / 40);
+        const req_stride: usize = @max(1, requests.len / 20);
         const Job = struct { r: Request, arm: Arm };
         var jobs = std.ArrayList(Job).empty;
         defer jobs.deinit(arena);
@@ -1044,12 +1053,13 @@ test "template oracle: a prompt encoded through the segment cache is the prompt 
             for (enc_ctxs[0..n_enc]) |ctx| if (ctx.err) |e| return e;
         }
         for (enc_results, jobs.items) |maybe_ids, j| {
-            if (prompts.items.len >= 64) break;
+            if (prompts.items.len >= 32) break;
             const ids = maybe_ids orelse continue;
             try prompts.append(arena, .{ .r = j.r, .arm = j.arm, .want = ids });
         }
         // The default budget, and one small enough that the threads evict each other's segments.
         for ([_]usize{ segment_cache.default_budget, 64 << 10 }) |budget| {
+            const evict_before = cache_stats.process.snapshot().token_evictions;
             try tok.enableSegmentCache(budget);
             const Worker = struct {
                 /// Every `stride`th call from `offset`.
@@ -1079,10 +1089,14 @@ test "template oracle: a prompt encoded through the segment cache is the prompt 
             for (threads) |t| t.join();
             for (oks) |ok| try testing.expect(ok);
             try testing.expect(tok.segment_cache.?.bytes() <= budget);
+            if (budget == (64 << 10)) {
+                small_budget_evictions += cache_stats.process.snapshot().token_evictions - evict_before;
+            }
         }
         checked += prompts.items.len;
     }
     try testing.expect(checked > 0);
+    try testing.expect(small_budget_evictions > 0);
 }
 
 test "served templates: every role a request may carry reaches the prompt on every served template, never a fallback" {

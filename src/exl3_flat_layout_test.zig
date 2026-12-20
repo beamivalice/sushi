@@ -797,8 +797,9 @@ test "EXL3 streaming GPU slab matches resident decode prefill hits misses and un
                 defer _ = mlx.mlx_array_free(reference);
                 const actual = try exl3.moe(s, x, gpuExl3Bank(slab), local, weights, dec, false);
                 defer _ = mlx.mlx_array_free(actual);
-                try mlx.check(mlx.mlx_array_eval(reference));
-                try mlx.check(mlx.mlx_array_eval(actual));
+                const ev = mlx.mlx_vector_array_new_data(&.{ reference, actual }, 2);
+                defer _ = mlx.mlx_vector_array_free(ev);
+                try mlx.check(mlx.mlx_eval(ev));
                 try std.testing.expectEqual(dtype, mlx.mlx_array_dtype(actual));
                 const ref_words: [*]const u16 = if (dtype == .float16) @ptrCast(mlx.mlx_array_data_float16(reference) orelse return error.UnreadableExl3Output) else mlx.mlx_array_data_bfloat16(reference) orelse return error.UnreadableExl3Output;
                 const actual_words: [*]const u16 = if (dtype == .float16) @ptrCast(mlx.mlx_array_data_float16(actual) orelse return error.UnreadableExl3Output) else mlx.mlx_array_data_bfloat16(actual) orelse return error.UnreadableExl3Output;

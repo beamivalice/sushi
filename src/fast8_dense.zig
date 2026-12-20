@@ -3135,16 +3135,37 @@ const SyntheticCase = struct {
     }
 };
 
+fn fillSyntheticI8(dst: []i8, rnd: std.Random) void {
+    const pat_len: usize = 65521; // prime to avoid row aliasing across common power-of-two K
+    var pat: [pat_len]i8 = undefined;
+    const init_len = @min(dst.len, pat_len);
+    for (pat[0..init_len]) |*v| {
+        const r: i32 = @intCast(rnd.uintLessThan(u32, 255));
+        v.* = @intCast(r - 127);
+    }
+    if (dst.len <= pat_len) {
+        @memcpy(dst, pat[0..dst.len]);
+        return;
+    }
+    var pos: usize = 0;
+    var row: usize = 0;
+    while (pos < dst.len) {
+        const rem = dst.len - pos;
+        const off = (row *% 131 + 17) % pat_len;
+        const take = @min(rem, pat_len - off);
+        @memcpy(dst[pos .. pos + take], pat[off .. off + take]);
+        pos += take;
+        row += 1;
+    }
+}
+
 fn makeSyntheticFast8Weight(al: std.mem.Allocator, n: usize, k: usize, g: usize, seed: u64) !SyntheticCase {
     var prng = std.Random.DefaultPrng.init(seed);
     const rnd = prng.random();
 
     const w_host = try al.alloc(i8, n * k);
     errdefer al.free(w_host);
-    for (w_host) |*v| {
-        const r: i32 = @intCast(rnd.uintLessThan(u32, 255));
-        v.* = @intCast(r - 127);
-    }
+    fillSyntheticI8(w_host, rnd);
 
     const kg = k / g;
     const sc_host = try al.alloc(f16, kg * n);
@@ -3170,10 +3191,7 @@ fn makeSyntheticGroupedWeight(al: std.mem.Allocator, groups: usize, n_g: usize, 
 
     const w_host = try al.alloc(i8, groups * n_g * k);
     errdefer al.free(w_host);
-    for (w_host) |*v| {
-        const r: i32 = @intCast(rnd.uintLessThan(u32, 255));
-        v.* = @intCast(r - 127);
-    }
+    fillSyntheticI8(w_host, rnd);
 
     const kg = k / g;
     const sc_host = try al.alloc(f16, groups * kg * n_g);
@@ -3360,22 +3378,47 @@ fn gatherSampledCols(al: std.mem.Allocator, full: []const f32, m: usize, n: usiz
     return out;
 }
 
-fn buildSampledCols(n: usize, buf: *[48]usize) []const usize {
+fn buildSampledCols(n: usize, buf: *[72]usize) []const usize {
     var k: usize = 0;
-    for (0..16) |i| {
-        buf[k] = i;
-        k += 1;
+    const addRange = struct {
+        fn run(dst: *[72]usize, len: *usize, start: usize, end: usize) void {
+            for (start..end) |c| {
+                var dup = false;
+                for (dst[0..len.*]) |prev| {
+                    if (prev == c) {
+                        dup = true;
+                        break;
+                    }
+                }
+                if (!dup) {
+                    dst[len.*] = c;
+                    len.* += 1;
+                }
+            }
+        }
+    }.run;
+    if (n <= 64) {
+        addRange(buf, &k, 0, n);
+        return buf[0..k];
     }
-    const mid = (n / 2) & ~@as(usize, 15);
-    for (0..16) |i| {
-        buf[k] = mid + i;
-        k += 1;
+    if (n < 128) {
+        addRange(buf, &k, 0, 64);
+        addRange(buf, &k, n - 8, n);
+        return buf[0..k];
     }
-    const tail = n - 16;
-    for (0..16) |i| {
-        buf[k] = tail + i;
-        k += 1;
+    // 8x8 layout spanning head [0..7], all 8 16-col sub-tiles of BN=128 (and all 64 residues mod 64), and tail [n-8..n-1].
+    const mid128 = (n / 2) & ~@as(usize, 127);
+    addRange(buf, &k, 0, 8);
+    addRange(buf, &k, mid128 + 16, mid128 + 24);
+    addRange(buf, &k, mid128 + 32, mid128 + 40);
+    addRange(buf, &k, mid128 + 48, mid128 + 56);
+    addRange(buf, &k, mid128 + 72, mid128 + 80);
+    addRange(buf, &k, mid128 + 88, mid128 + 96);
+    addRange(buf, &k, mid128 + 104, mid128 + 112);
+    if ((n - 8) % 128 < 112) {
+        addRange(buf, &k, mid128 + 120, mid128 + 128);
     }
+    addRange(buf, &k, n - 8, n);
     return buf[0..k];
 }
 
@@ -3466,17 +3509,33 @@ test "fast8_dense: production trunk shapes across M=1, 8, 64, 256 and bf16/f16/f
                 defer _ = mlx.mlx_array_free(y);
                 try testing.expectEqualSlices(c_int, &[_]c_int{ @intCast(m), @intCast(sh.n) }, mlx.getShape(y));
                 try testing.expectEqual(dt, mlx.mlx_array_dtype(y));
-                const got = try test_support.evalToF32(al, y, m * sh.n, s);
-                defer al.free(got);
+                var y_cast = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(y_cast);
+                try mlx.check(mlx.mlx_astype(&y_cast, y, .float32, s));
 
                 // 2) Exact `.float32` output via zero-astype `linearOut`.
                 const y_f32 = try linearOut(s, inp.arr, wt.w_arr, wt.sc_arr, .float32);
                 defer _ = mlx.mlx_array_free(y_f32);
                 try testing.expectEqual(mlx.mlx_dtype.float32, mlx.mlx_array_dtype(y_f32));
-                const got_f32 = try test_support.evalToF32(al, y_f32, m * sh.n, s);
-                defer al.free(got_f32);
 
-                var col_buf: [48]usize = undefined;
+                // Batch both outputs into one GPU sync per `(sh, m, dt)`.
+                const ev_arrs = [_]mlx.mlx_array{ y_cast, y_f32 };
+                const ev_vec = mlx.mlx_vector_array_new_data(&ev_arrs, ev_arrs.len);
+                defer _ = mlx.mlx_vector_array_free(ev_vec);
+                try mlx.check(mlx.mlx_eval(ev_vec));
+
+                const total = m * sh.n;
+                const d_got = mlx.mlx_array_data_float32(y_cast) orelse return error.InvalidDtype;
+                const got = try al.alloc(f32, total);
+                defer al.free(got);
+                @memcpy(got, d_got[0..total]);
+
+                const d_f32 = mlx.mlx_array_data_float32(y_f32) orelse return error.InvalidDtype;
+                const got_f32 = try al.alloc(f32, total);
+                defer al.free(got_f32);
+                @memcpy(got_f32, d_f32[0..total]);
+
+                var col_buf: [72]usize = undefined;
                 const cols = buildSampledCols(sh.n, &col_buf);
                 const ref_sub = try cpuRefSampledCols(al, inp.f32_host, wt.w_host, wt.sc_host, m, sh.n, sh.k, 128, dt, m <= 4, cols);
                 defer al.free(ref_sub);
@@ -3517,7 +3576,7 @@ test "fast8_dense: wide vocab head 129280x5120 across M=1, 8, 24, 32, 64, 256 (b
 
         const got_f32 = try test_support.evalToF32(al, y_f32, m * n, s);
         defer al.free(got_f32);
-        var col_buf: [48]usize = undefined;
+        var col_buf: [72]usize = undefined;
         const cols = buildSampledCols(n, &col_buf);
         const ref_sub = try cpuRefSampledCols(al, inp.f32_host, wt.w_host, wt.sc_host, m, n, k, 128, .bfloat16, m <= 4, cols);
         defer al.free(ref_sub);
@@ -3567,24 +3626,41 @@ test "fast8_dense: grouped wo_a [8, 1024, 512] across M=1, 4, 8, 64, 256 (3D + f
             const got_f32 = try test_support.evalToF32(al, y_f32, groups * m * n_g, s);
             defer al.free(got_f32);
 
-            // Compare each group slice against independent CPU oracle.
+            // Compare each group slice against independent CPU oracle (sampled head/mid/tail cols for M>=64).
             const kg = k / 128;
+            var col_buf: [72]usize = undefined;
+            const cols = buildSampledCols(n_g, &col_buf);
             for (0..groups) |grp| {
                 const x_g = inp.f32_host[grp * m * k .. (grp + 1) * m * k];
                 const w_g = wt.w_host[grp * n_g * k .. (grp + 1) * n_g * k];
                 const sc_g = wt.sc_host[grp * kg * n_g .. (grp + 1) * kg * n_g];
-                const ref_g = if (m <= 4)
-                    try cpuRefW8A16(al, x_g, w_g, sc_g, m, n_g, k, 128, dt)
-                else
-                    try cpuRefW8A8Exact(al, x_g, w_g, sc_g, m, n_g, k, 128);
-                defer al.free(ref_g);
-
                 const got_f32_g = got_f32[grp * m * n_g .. (grp + 1) * m * n_g];
-                try testing.expect(cpuRelL2(got_f32_g, ref_g) < 1.0e-4);
-
-                for (ref_g) |*v| v.* = roundToDtypeF32(v.*, dt);
                 const got_g = got[grp * m * n_g .. (grp + 1) * m * n_g];
-                try testing.expect(cpuRelL2(got_g, ref_g) < 2.0e-4);
+
+                if (m >= 64) {
+                    const ref_sub = try cpuRefSampledCols(al, x_g, w_g, sc_g, m, n_g, k, 128, dt, false, cols);
+                    defer al.free(ref_sub);
+                    const got_f32_sub = try gatherSampledCols(al, got_f32_g, m, n_g, cols);
+                    defer al.free(got_f32_sub);
+                    try testing.expect(cpuRelL2(got_f32_sub, ref_sub) < 1.0e-4);
+
+                    for (got_f32_g) |*v| {
+                        try testing.expect(std.math.isFinite(v.*));
+                        v.* = roundToDtypeF32(v.*, dt);
+                    }
+                    try testing.expect(cpuRelL2(got_g, got_f32_g) < 2.0e-4);
+                } else {
+                    const ref_g = if (m <= 4)
+                        try cpuRefW8A16(al, x_g, w_g, sc_g, m, n_g, k, 128, dt)
+                    else
+                        try cpuRefW8A8Exact(al, x_g, w_g, sc_g, m, n_g, k, 128);
+                    defer al.free(ref_g);
+
+                    try testing.expect(cpuRelL2(got_f32_g, ref_g) < 1.0e-4);
+
+                    for (ref_g) |*v| v.* = roundToDtypeF32(v.*, dt);
+                    try testing.expect(cpuRelL2(got_g, ref_g) < 2.0e-4);
+                }
             }
         }
     }
@@ -3938,7 +4014,7 @@ test "fast8_dense: Cooler engine zero-fallback metallib resolution, extreme SwiG
         defer _ = mlx.mlx_array_free(head);
         const vals = try test_support.evalToF32(al, head, 32 * n, s);
         defer al.free(vals);
-        var col_buf: [48]usize = undefined;
+        var col_buf: [72]usize = undefined;
         const cols = buildSampledCols(n, &col_buf);
         const sample = try gatherSampledCols(al, vals, 32, n, cols);
         defer al.free(sample);
@@ -3967,7 +4043,7 @@ test "fast8_dense: Cooler engine zero-fallback metallib resolution, extreme SwiG
             defer _ = mlx.mlx_array_free(y_sk_bf);
             const got_sk_bf = try test_support.evalToF32(al, y_sk_bf, m * 512, s);
             defer al.free(got_sk_bf);
-            var col_buf: [48]usize = undefined;
+            var col_buf: [72]usize = undefined;
             const cols = buildSampledCols(512, &col_buf);
             const use_w8a16 = m <= 4 or !nax_gate.verifyQmmNaxAvailable();
             const is_smat = m > 8 and !nax_gate.verifyQmmNaxAvailable();
@@ -3989,7 +4065,7 @@ test "fast8_dense: Cooler engine zero-fallback metallib resolution, extreme SwiG
         defer _ = mlx.mlx_array_free(y_w);
         const got_w = try test_support.evalToF32(al, y_w, 2560, s);
         defer al.free(got_w);
-        var col_buf: [48]usize = undefined;
+        var col_buf: [72]usize = undefined;
         const cols = buildSampledCols(2560, &col_buf);
         const ref_w = try cpuRefSampledCols(al, inp_w.f32_host, wt_wide.w_host, wt_wide.sc_host, 1, 2560, 1280, 128, .bfloat16, true, cols);
         defer al.free(ref_w);

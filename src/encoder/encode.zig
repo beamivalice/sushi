@@ -580,7 +580,6 @@ fn testTile(prng: *std.Random.DefaultPrng, tile: *[tile_len]f32) void {
 }
 
 test "encode: every code the search writes decodes to the values it scored" {
-    const t = std.testing;
     const Case = struct { dec: format.Decode, n: u32 };
     const spec1_w15: format.Decode = .{ .codebook = .spec1, .window = .w15, .table = codebook_tables.indexOf("spec1-w15") };
     const spec1_w16: format.Decode = .{ .codebook = .spec1, .window = .w16, .table = codebook_tables.indexOf("spec1-w16") };
@@ -593,23 +592,43 @@ test "encode: every code the search writes decodes to the values it scored" {
         .{ .dec = spec1_w16, .n = 48 },
         .{ .dec = spec1_w16, .n = 64 },
     };
-    var errs: [cases.len]?anyerror = @splat(null);
+    const n_cases = cases.len;
+    var errs: [n_cases * 3]?anyerror = @splat(null);
+    var all_tiles: [n_cases][3][tile_len]f32 = undefined;
+    for (0..n_cases) |ci| {
+        var prng = std.Random.DefaultPrng.init(7 + ci);
+        for (0..3) |ti| testTile(&prng, &all_tiles[ci][ti]);
+    }
     const Ctx = struct {
-        fn run(ci: usize, c: Case, err_out: *?anyerror) void {
-            var prng = std.Random.DefaultPrng.init(7 + ci);
-            const rate = format.Rate{ .n = c.n };
-            var enc = Encoder.init(t.allocator, rate, c.dec) catch |err| {
-                err_out.* = err;
-                return;
+        cases: []const Case,
+        all_tiles: []const [3][tile_len]f32,
+        errs: []?anyerror,
+        next: std.atomic.Value(usize) = .init(0),
+        leak: std.atomic.Value(bool) = .init(false),
+
+        fn work(self: *@This()) void {
+            var gpa: std.heap.DebugAllocator(.{ .safety = true, .thread_safe = false, .stack_trace_frames = 0 }) = .init;
+            defer if (gpa.deinit() != .ok) {
+                self.leak.store(true, .release);
             };
-            defer enc.deinit();
-            var tile: [tile_len]f32 = undefined;
-            var packed_out: [64]u16 = undefined;
-            for (0..3) |_| {
-                testTile(&prng, &tile);
+            const wa = gpa.allocator();
+            while (true) {
+                const idx = self.next.fetchAdd(1, .monotonic);
+                if (idx >= self.cases.len * 3) return;
+                const ci = idx / 3;
+                const ti = idx % 3;
+                const c = self.cases[ci];
+                const rate = format.Rate{ .n = c.n };
+                var enc = Encoder.init(wa, rate, c.dec) catch |err| {
+                    self.errs[idx] = err;
+                    return;
+                };
+                defer enc.deinit();
+                const tile = self.all_tiles[ci][ti];
+                var packed_out: [64]u16 = undefined;
                 var recon: [tile_len]f32 = undefined;
                 const cost = enc.encodeTile(&tile, packed_out[0..c.n], &recon) catch |err| {
-                    err_out.* = err;
+                    self.errs[idx] = err;
                     return;
                 };
                 var decoded: [tile_len]u16 = undefined;
@@ -617,30 +636,30 @@ test "encode: every code the search writes decodes to the values it scored" {
                 var sse: f64 = 0;
                 for (tile, recon, decoded) |x, r, d| {
                     if (format.f32ToF16Bits(r) != d) {
-                        err_out.* = error.TestUnexpectedResult;
+                        self.errs[idx] = error.TestUnexpectedResult;
                         return;
                     }
                     const e = @as(f64, x) - @as(f64, format.f16BitsToF32(d));
                     sse += e * e;
                 }
                 if (!std.math.approxEqRel(f64, sse, cost, 1e-9)) {
-                    err_out.* = error.TestUnexpectedResult;
+                    self.errs[idx] = error.TestUnexpectedResult;
                     return;
                 }
             }
         }
     };
-    var threads: [cases.len]std.Thread = undefined;
+    var ctx = Ctx{ .cases = &cases, .all_tiles = &all_tiles, .errs = &errs };
+    const nw = @min(cases.len * 3, @min(std.Thread.getCpuCount() catch 4, 12));
+    var threads: [12]std.Thread = undefined;
     var spawned: usize = 0;
-    for (cases[0 .. cases.len - 1], 0..) |c, ci| {
-        threads[spawned] = std.Thread.spawn(.{}, Ctx.run, .{ ci, c, &errs[ci] }) catch {
-            Ctx.run(ci, c, &errs[ci]);
-            continue;
-        };
+    for (0..nw - 1) |_| {
+        threads[spawned] = std.Thread.spawn(.{}, Ctx.work, .{&ctx}) catch break;
         spawned += 1;
     }
-    Ctx.run(cases.len - 1, cases[cases.len - 1], &errs[cases.len - 1]);
+    ctx.work();
     for (threads[0..spawned]) |th| th.join();
+    if (ctx.leak.load(.acquire)) return error.MemoryLeakDetected;
     for (errs) |maybe_err| {
         if (maybe_err) |err| return err;
     }
@@ -727,40 +746,44 @@ test "encode: the half-tile warm-up pin reaches the exact tail-biting optimum on
         }
     }
     const ns = [_]u32{ 24, 40, 44, 56 };
-    const Ctx = struct {
-        n: u32,
-        tiles: [4][tile_len]f32,
+    const WorkPool = struct {
+        tiles: *const [4][4][tile_len]f32,
         table: *const [512]f64,
+        next: std.atomic.Value(usize) = .init(0),
         err: ?anyerror = null,
-    };
-    var ctxs: [4]Ctx = undefined;
-    for (0..4) |i| {
-        ctxs[i] = .{ .n = ns[i], .tiles = all_tiles[i], .table = &table };
-    }
-    const run = struct {
-        fn f(self: *Ctx) void {
+        mu: std.c.pthread_mutex_t = .{},
+
+        fn run(self: *@This()) void {
             var w_gpa: std.heap.DebugAllocator(.{ .safety = true, .thread_safe = false, .stack_trace_frames = 0 }) = .init;
-            defer if (w_gpa.deinit() != .ok and self.err == null) {
-                self.err = error.MemoryLeakDetected;
+            defer if (w_gpa.deinit() != .ok) {
+                _ = std.c.pthread_mutex_lock(&self.mu);
+                if (self.err == null) self.err = error.MemoryLeakDetected;
+                _ = std.c.pthread_mutex_unlock(&self.mu);
             };
             const wa = w_gpa.allocator();
-            const rate = format.Rate{ .n = self.n };
-            var ks: [256]u8 = undefined;
-            var kmin: u5 = 31;
-            for (&ks, 0..) |*k, i| {
-                k.* = @intCast(rate.freshBits(i));
-                kmin = @min(kmin, @as(u5, @intCast(k.*)));
-            }
-            var work = Work.init(wa, 9, 256, kmin) catch |e| {
-                self.err = e;
-                return;
-            };
-            defer work.deinit(wa);
             var perm: [tile_len]usize = undefined;
             format.tensorCorePerm(&perm);
-            const k0: u5 = @intCast(ks[0]);
-            for (0..4) |ti| {
-                const tile = self.tiles[ti];
+            while (true) {
+                const idx = self.next.fetchAdd(1, .monotonic);
+                if (idx >= 16) return;
+                const ni = idx / 4;
+                const ti = idx % 4;
+                const rate = format.Rate{ .n = ns[ni] };
+                var ks: [256]u8 = undefined;
+                var kmin: u5 = 31;
+                for (&ks, 0..) |*k, i| {
+                    k.* = @intCast(rate.freshBits(i));
+                    kmin = @min(kmin, @as(u5, @intCast(k.*)));
+                }
+                var work = Work.init(wa, 9, 256, kmin) catch |e| {
+                    _ = std.c.pthread_mutex_lock(&self.mu);
+                    if (self.err == null) self.err = e;
+                    _ = std.c.pthread_mutex_unlock(&self.mu);
+                    return;
+                };
+                defer work.deinit(wa);
+                const k0: u5 = @intCast(ks[0]);
+                const tile = self.tiles[ni][ti];
                 var x: [256]f64 = undefined;
                 var rolled_x: [256]f64 = undefined;
                 var rolled_k: [256]u8 = undefined;
@@ -774,33 +797,31 @@ test "encode: the half-tile warm-up pin reaches the exact tail-biting optimum on
                 const reg: u32 = path[127] & ((@as(u32, 1) << (9 - k0)) - 1);
                 const cost = viterbiPass(&work, &x, &ks, self.table, 9, reg, &path);
                 const exact = exactTailBiting(wa, &work, &x, &ks, self.table, 9, &path) catch |e| {
-                    self.err = e;
+                    _ = std.c.pthread_mutex_lock(&self.mu);
+                    if (self.err == null) self.err = e;
+                    _ = std.c.pthread_mutex_unlock(&self.mu);
                     return;
                 };
                 t.expectEqual(exact, cost) catch |e| {
-                    self.err = e;
+                    _ = std.c.pthread_mutex_lock(&self.mu);
+                    if (self.err == null) self.err = e;
+                    _ = std.c.pthread_mutex_unlock(&self.mu);
                     return;
                 };
             }
         }
-    }.f;
-    var threads: [3]std.Thread = undefined;
+    };
+    var wp = WorkPool{ .tiles = &all_tiles, .table = &table };
+    const nw = @min(@as(usize, 16), @min(std.Thread.getCpuCount() catch 4, 12));
+    var threads: [12]std.Thread = undefined;
     var spawned: usize = 0;
-    for (0..4) |i| {
-        if (i + 1 == 4) {
-            run(&ctxs[i]);
-            break;
-        }
-        threads[spawned] = std.Thread.spawn(.{}, run, .{&ctxs[i]}) catch {
-            run(&ctxs[i]);
-            continue;
-        };
+    for (0..nw - 1) |_| {
+        threads[spawned] = std.Thread.spawn(.{}, WorkPool.run, .{&wp}) catch break;
         spawned += 1;
     }
+    wp.run();
     for (threads[0..spawned]) |th| th.join();
-    for (0..4) |i| {
-        if (ctxs[i].err) |e| return e;
-    }
+    if (wp.err) |e| return e;
 }
 
 fn fixtureSlice(comptime T: type, view: st.TensorView) []const T {
@@ -863,65 +884,90 @@ test "encode: a shortened pin pass picks the reference search's codes, code for 
     const t = std.testing;
     var fx = try PinFixture.load(t.allocator);
     defer fx.deinit();
+    const n_tiles = fx.tiles.len / tile_len;
+    const total = pin_cases.len * n_tiles;
+
+    var differs: [pin_cases.len]std.atomic.Value(u32) = undefined;
+    for (&differs) |*d| d.* = .init(0);
 
     const Worker = struct {
-        fn run(allocator: std.mem.Allocator, pin_fx: *PinFixture, ci: usize, err: *?anyerror) void {
-            const c = pin_cases[ci];
-            const n_tiles = pin_fx.tiles.len / tile_len;
-            var enc = Encoder.initPinned(allocator, .{ .n = c.n }, c.dec, c.pin_pass) catch |e| {
-                err.* = e;
-                return;
+        pin_fx: *PinFixture,
+        n_tiles: usize,
+        differs: *[pin_cases.len]std.atomic.Value(u32),
+        next: std.atomic.Value(usize) = .init(0),
+        err: ?anyerror = null,
+        mu: std.c.pthread_mutex_t = .{},
+
+        fn run(self: *@This()) void {
+            var gpa: std.heap.DebugAllocator(.{ .safety = true, .thread_safe = false, .stack_trace_frames = 0 }) = .init;
+            defer if (gpa.deinit() != .ok) {
+                _ = std.c.pthread_mutex_lock(&self.mu);
+                if (self.err == null) self.err = error.MemoryLeakDetected;
+                _ = std.c.pthread_mutex_unlock(&self.mu);
             };
-            defer enc.deinit();
-            var full = Encoder.init(allocator, .{ .n = c.n }, c.dec) catch |e| {
-                err.* = e;
-                return;
-            };
-            defer full.deinit();
-            var differs: usize = 0;
-            for (0..n_tiles) |ti| {
+            const wa = gpa.allocator();
+            while (true) {
+                const idx = self.next.fetchAdd(1, .monotonic);
+                if (idx >= pin_cases.len * self.n_tiles) return;
+                // Process hardest cases (n=48 at end) first for better load balancing across threads.
+                const rev = (pin_cases.len * self.n_tiles - 1) - idx;
+                const ci = rev / self.n_tiles;
+                const ti = rev % self.n_tiles;
+                const c = pin_cases[ci];
+                var enc = Encoder.initPinned(wa, .{ .n = c.n }, c.dec, c.pin_pass) catch |e| {
+                    _ = std.c.pthread_mutex_lock(&self.mu);
+                    if (self.err == null) self.err = e;
+                    _ = std.c.pthread_mutex_unlock(&self.mu);
+                    return;
+                };
+                defer enc.deinit();
                 var want: [64]u16 = undefined;
                 var got: [64]u16 = undefined;
-                var exact: [64]u16 = undefined;
-                pin_fx.packedTile(c, ti, want[0..c.n]);
-                _ = enc.encodeTile(pin_fx.tiles[ti * tile_len ..][0..tile_len], got[0..c.n], null) catch |e| {
-                    err.* = e;
+                self.pin_fx.packedTile(c, ti, want[0..c.n]);
+                _ = enc.encodeTile(self.pin_fx.tiles[ti * tile_len ..][0..tile_len], got[0..c.n], null) catch |e| {
+                    _ = std.c.pthread_mutex_lock(&self.mu);
+                    if (self.err == null) self.err = e;
+                    _ = std.c.pthread_mutex_unlock(&self.mu);
                     return;
                 };
                 std.testing.expectEqualSlices(u16, want[0..c.n], got[0..c.n]) catch |e| {
-                    err.* = e;
+                    _ = std.c.pthread_mutex_lock(&self.mu);
+                    if (self.err == null) self.err = e;
+                    _ = std.c.pthread_mutex_unlock(&self.mu);
                     return;
                 };
-                if (differs == 0) {
-                    _ = full.encodeTile(pin_fx.tiles[ti * tile_len ..][0..tile_len], exact[0..c.n], null) catch |e| {
-                        err.* = e;
+                if (self.differs[ci].load(.monotonic) == 0) {
+                    var full = Encoder.init(wa, .{ .n = c.n }, c.dec) catch |e| {
+                        _ = std.c.pthread_mutex_lock(&self.mu);
+                        if (self.err == null) self.err = e;
+                        _ = std.c.pthread_mutex_unlock(&self.mu);
                         return;
                     };
-                    if (!std.mem.eql(u16, got[0..c.n], exact[0..c.n])) differs += 1;
+                    defer full.deinit();
+                    var exact: [64]u16 = undefined;
+                    _ = full.encodeTile(self.pin_fx.tiles[ti * tile_len ..][0..tile_len], exact[0..c.n], null) catch |e| {
+                        _ = std.c.pthread_mutex_lock(&self.mu);
+                        if (self.err == null) self.err = e;
+                        _ = std.c.pthread_mutex_unlock(&self.mu);
+                        return;
+                    };
+                    if (!std.mem.eql(u16, got[0..c.n], exact[0..c.n])) _ = self.differs[ci].fetchAdd(1, .monotonic);
                 }
             }
-            // A shortened pass that never moved a code would also pass the parity above.
-            std.testing.expect(differs > 0) catch |e| {
-                err.* = e;
-                return;
-            };
         }
     };
-
-    const cases = [_]usize{ 0, 1, 2, 3, 4, 5 };
-    var errs: [cases.len]?anyerror = @splat(null);
-    var threads: [cases.len - 1]std.Thread = undefined;
+    var w = Worker{ .pin_fx = &fx, .n_tiles = n_tiles, .differs = &differs };
+    const nw = @min(total, @min(std.Thread.getCpuCount() catch 4, 12));
+    var threads: [12]std.Thread = undefined;
     var spawned: usize = 0;
-    for (cases[1..], 1..) |ci, k| {
-        threads[spawned] = std.Thread.spawn(.{}, Worker.run, .{ t.allocator, &fx, ci, &errs[k] }) catch {
-            Worker.run(t.allocator, &fx, ci, &errs[k]);
-            continue;
-        };
+    for (0..nw - 1) |_| {
+        threads[spawned] = std.Thread.spawn(.{}, Worker.run, .{&w}) catch break;
         spawned += 1;
     }
-    Worker.run(t.allocator, &fx, cases[0], &errs[0]);
+    w.run();
     for (threads[0..spawned]) |th| th.join();
-    for (errs) |maybe_err| if (maybe_err) |e| return e;
+    if (w.err) |e| return e;
+    for (&differs) |*d| try std.testing.expect(d.load(.monotonic) > 0);
 }
 
 test "encode: a pin pass that is not a multiple of 16 in 16..128 is refused by name" {
@@ -981,31 +1027,72 @@ test "encode: PAIR1 is searchable at window 16 and every even rate from K1.5 to 
 test "encode: the PAIR1 encoder writes the host pair search's codewords, which decode to the values it returns" {
     const t = std.testing;
     const pair1: format.Decode = .{ .codebook = .pair1, .window = .w16, .table = codebook_tables.indexOf("pair1-w16-v1") };
-    var prng = std.Random.DefaultPrng.init(23);
-    for ([_]u32{ 24, 28, 36, 64 }) |n| for ([_]u32{ full_pin_pass, default_pin_pass }) |pin| {
-        const rate = format.Rate{ .n = n };
-        var enc = try Encoder.initPinned(t.allocator, rate, pair1, pin);
-        defer enc.deinit();
-        var search = try pair_search.Search.init(t.allocator, rate);
-        defer search.deinit(t.allocator);
-        var tile: [tile_len]f32 = undefined;
-        testTile(&prng, &tile);
-        const words = try t.allocator.alloc(u16, n);
-        defer t.allocator.free(words);
-        var recon: [tile_len]f32 = undefined;
-        _ = try enc.encodeTile(&tile, words, &recon);
-        var x: [tile_len]f32 = undefined;
-        for (&x, enc.perm) |*v, p| v.* = tile[p];
-        var cws: [pair_search.pairs]u16 = undefined;
-        search.run(&x, pin / 2, &cws);
-        var states: [tile_len]u16 = undefined;
-        var ks: [tile_len]u8 = undefined;
-        pair_search.expandScalar(rate, &cws, &states, &ks);
-        try t.expectEqualSlices(u16, &states, &enc.path);
-        var got: [tile_len]u16 = undefined;
-        format.decodeTile(words, rate, pair1, &got);
-        for (got, recon) |g, r| try t.expectEqual(g, format.f32ToF16Bits(r));
+    const Case = struct { n: u32, pin: u32 };
+    const cases = [_]Case{
+        .{ .n = 24, .pin = full_pin_pass }, .{ .n = 24, .pin = default_pin_pass },
+        .{ .n = 28, .pin = full_pin_pass }, .{ .n = 28, .pin = default_pin_pass },
+        .{ .n = 36, .pin = full_pin_pass }, .{ .n = 36, .pin = default_pin_pass },
+        .{ .n = 64, .pin = full_pin_pass }, .{ .n = 64, .pin = default_pin_pass },
     };
+    var prng = std.Random.DefaultPrng.init(23);
+    var tiles: [cases.len][tile_len]f32 = undefined;
+    for (&tiles) |*tile| testTile(&prng, tile);
+    var errs: [cases.len]?anyerror = @splat(null);
+    const Job = struct {
+        fn run(c: Case, dec: format.Decode, tile: *const [tile_len]f32, err_out: *?anyerror) void {
+            var gpa: std.heap.DebugAllocator(.{ .safety = true, .thread_safe = false, .stack_trace_frames = 0 }) = .init;
+            defer if (gpa.deinit() != .ok and err_out.* == null) {
+                err_out.* = error.MemoryLeakDetected;
+            };
+            const wa = gpa.allocator();
+            const rate = format.Rate{ .n = c.n };
+            var enc = Encoder.initPinned(wa, rate, dec, c.pin) catch |e| {
+                err_out.* = e;
+                return;
+            };
+            defer enc.deinit();
+            var search = pair_search.Search.init(wa, rate) catch |e| {
+                err_out.* = e;
+                return;
+            };
+            defer search.deinit(wa);
+            var words: [64]u16 = undefined;
+            var recon: [tile_len]f32 = undefined;
+            _ = enc.encodeTile(tile, words[0..c.n], &recon) catch |e| {
+                err_out.* = e;
+                return;
+            };
+            var x: [tile_len]f32 = undefined;
+            for (&x, enc.perm) |*v, p| v.* = tile[p];
+            var cws: [pair_search.pairs]u16 = undefined;
+            search.run(&x, c.pin / 2, &cws);
+            var states: [tile_len]u16 = undefined;
+            var ks: [tile_len]u8 = undefined;
+            pair_search.expandScalar(rate, &cws, &states, &ks);
+            t.expectEqualSlices(u16, &states, &enc.path) catch |e| {
+                err_out.* = e;
+                return;
+            };
+            var got: [tile_len]u16 = undefined;
+            format.decodeTile(words[0..c.n], rate, dec, &got);
+            for (got, recon) |g, r| t.expectEqual(g, format.f32ToF16Bits(r)) catch |e| {
+                err_out.* = e;
+                return;
+            };
+        }
+    };
+    var threads: [cases.len - 1]std.Thread = undefined;
+    var spawned: usize = 0;
+    for (cases[1..], 1..) |c, i| {
+        threads[spawned] = std.Thread.spawn(.{}, Job.run, .{ c, pair1, &tiles[i], &errs[i] }) catch {
+            Job.run(c, pair1, &tiles[i], &errs[i]);
+            continue;
+        };
+        spawned += 1;
+    }
+    Job.run(cases[0], pair1, &tiles[0], &errs[0]);
+    for (threads[0..spawned]) |th| th.join();
+    for (errs) |maybe_err| if (maybe_err) |e| return e;
 }
 
 test "encode: SPEC1 on spec1-w15 is searchable at every rate from K1 to K8, and retired STD1 is refused" {
@@ -1177,20 +1264,49 @@ test "pair1 window 18 pinned search packs exactly the reconstructed tile" {
     const t = std.testing;
     const dec: format.Decode = .{ .codebook = .pair1, .window = .w18, .table = codebook_tables.indexOf("pair1-w16-v1") };
     try t.expect(!searchable(dec, .{ .n = 42 }));
+    const ns = [_]u32{ 44, 48, 56, 64 };
     var rng = std.Random.DefaultPrng.init(18);
-    for ([_]u32{ 44, 48, 56, 64 }) |n| {
-        const rate: format.Rate = .{ .n = n };
-        var enc = try Encoder.initPinned(t.allocator, rate, dec, default_pin_pass);
-        defer enc.deinit();
-        var tile: [tile_len]f32 = undefined;
-        testTile(&rng, &tile);
-        var packed_words: [64]u16 = undefined;
-        var recon: [tile_len]f32 = undefined;
-        _ = try enc.encodeTile(&tile, packed_words[0..n], &recon);
-        var got: [tile_len]u16 = undefined;
-        format.decodeTile(packed_words[0..n], rate, dec, &got);
-        for (got, recon) |g, r| try t.expectEqual(g, format.f32ToF16Bits(r));
+    var tiles: [ns.len][tile_len]f32 = undefined;
+    for (&tiles) |*tile| testTile(&rng, tile);
+    var errs: [ns.len]?anyerror = @splat(null);
+    const Job = struct {
+        fn run(n: u32, d: format.Decode, tile: *const [tile_len]f32, err_out: *?anyerror) void {
+            var gpa: std.heap.DebugAllocator(.{ .safety = true, .thread_safe = false, .stack_trace_frames = 0 }) = .init;
+            defer if (gpa.deinit() != .ok and err_out.* == null) {
+                err_out.* = error.MemoryLeakDetected;
+            };
+            const rate: format.Rate = .{ .n = n };
+            var enc = Encoder.initPinned(gpa.allocator(), rate, d, default_pin_pass) catch |e| {
+                err_out.* = e;
+                return;
+            };
+            defer enc.deinit();
+            var packed_words: [64]u16 = undefined;
+            var recon: [tile_len]f32 = undefined;
+            _ = enc.encodeTile(tile, packed_words[0..n], &recon) catch |e| {
+                err_out.* = e;
+                return;
+            };
+            var got: [tile_len]u16 = undefined;
+            format.decodeTile(packed_words[0..n], rate, d, &got);
+            for (got, recon) |g, r| t.expectEqual(g, format.f32ToF16Bits(r)) catch |e| {
+                err_out.* = e;
+                return;
+            };
+        }
+    };
+    var threads: [ns.len - 1]std.Thread = undefined;
+    var spawned: usize = 0;
+    for (ns[1..], 1..) |n, i| {
+        threads[spawned] = std.Thread.spawn(.{}, Job.run, .{ n, dec, &tiles[i], &errs[i] }) catch {
+            Job.run(n, dec, &tiles[i], &errs[i]);
+            continue;
+        };
+        spawned += 1;
     }
+    Job.run(ns[0], dec, &tiles[0], &errs[0]);
+    for (threads[0..spawned]) |th| th.join();
+    for (errs) |maybe_err| if (maybe_err) |e| return e;
 }
 
 test "pair1 window 18 lane funnels and int8 bounds at every admitted rate" {

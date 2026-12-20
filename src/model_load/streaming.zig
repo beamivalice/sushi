@@ -1206,6 +1206,7 @@ test "solveMemoryBudgetForPack: zero gap between planner and all three checks ac
             at_min: @TypeOf(at_min),
             at_min_tenths: u32,
             on_cooler: bool,
+            solved_ev: ?@TypeOf(at_min.fits) = null,
             err: ?anyerror = null,
         };
         var ctxs: [5]Ctx = undefined;
@@ -1229,6 +1230,7 @@ test "solveMemoryBudgetForPack: zero gap between planner and all three checks ac
                         return;
                     },
                 };
+                ctx.solved_ev = ev;
                 testing.expect(ev.breakdown.total_need_bytes <= B) catch |e| {
                     ctx.err = e;
                     return;
@@ -1289,19 +1291,15 @@ test "solveMemoryBudgetForPack: zero gap between planner and all three checks ac
                 }
             }
         }.run;
-        if (on_cooler) {
-            for (0..4) |i| {
-                threads[spawned] = std.Thread.spawn(.{}, runTenthsCheck, .{&ctxs[i]}) catch {
-                    runTenthsCheck(&ctxs[i]);
-                    continue;
-                };
-                spawned += 1;
-            }
-            runTenthsCheck(&ctxs[4]);
-            for (threads[0..spawned]) |t| t.join();
-        } else {
-            for (&ctxs) |*c| runTenthsCheck(c);
+        for (0..4) |i| {
+            threads[spawned] = std.Thread.spawn(.{}, runTenthsCheck, .{&ctxs[i]}) catch {
+                runTenthsCheck(&ctxs[i]);
+                continue;
+            };
+            spawned += 1;
         }
+        runTenthsCheck(&ctxs[4]);
+        for (threads[0..spawned]) |t| t.join();
         for (ctxs) |ctx| {
             if (ctx.err) |e| return e;
         }
@@ -1316,8 +1314,8 @@ test "solveMemoryBudgetForPack: zero gap between planner and all three checks ac
         try testing.expectEqual(@as(u64, 0), res_ev.plan.resolved.ledger.?.bounce_bytes);
         try testing.expect(res_ev.breakdown.weights_budget_bytes < 120 * GiB);
 
-        const B_mid = streaming_budget_mod.memoryBudgetTenthsToBytes(min_tenths + 80);
-        const auto_ev = (try streaming_budget_mod.solveMemoryBudgetForPack(&pack, B_mid, false, 0, false)).fits;
+        const B_mid = streaming_budget_mod.memoryBudgetTenthsToBytes(min_tenths + 100);
+        const auto_ev = ctxs[2].solved_ev orelse return error.TestExpectedFits;
         var ctx_pack = pack;
         ctx_pack.streamed.overrides.ctx = 262_144;
         const ctx_ev = (try streaming_budget_mod.solveMemoryBudgetForPack(&ctx_pack, B_mid, false, 0, false)).fits;
@@ -1348,7 +1346,7 @@ test "solveMemoryBudgetForPack: zero gap between planner and all three checks ac
         try testing.expectEqual(tight_tenths, fits_t);
 
         var line_buf: [512]u8 = undefined;
-        const line = streaming_budget_mod.memoryBudgetBreakdownLine(&line_buf, min_tenths + 80, auto_ev.plan, auto_ev.breakdown);
+        const line = streaming_budget_mod.memoryBudgetBreakdownLine(&line_buf, min_tenths + 100, auto_ev.plan, auto_ev.breakdown);
         try testing.expect(std.mem.indexOf(u8, line, "[expert-stream] memory budget") != null);
         try testing.expect(std.mem.indexOf(u8, line, "serving/KV/arena") != null);
         try testing.expect(std.mem.indexOf(u8, line, "slots/layer") != null);

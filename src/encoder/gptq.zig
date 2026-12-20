@@ -608,10 +608,29 @@ const fixture = @import("safetensors.zig").gptq;
 
 fn gramOf(allocator: std.mem.Allocator, x: []const f32, rows: usize, n: usize) ![]f32 {
     const h = try allocator.alloc(f32, n * n);
-    for (0..n) |a| for (0..n) |b| {
+    if (comptime builtin.os.tag == .macos) {
+        const blas = struct {
+            extern "c" fn cblas_dsyrk(order: c_int, uplo: c_int, transpose: c_int, n: c_int, k: c_int, alpha: f64, a: [*]const f64, lda: c_int, beta: f64, c: [*]f64, ldc: c_int) void;
+        };
+        const x64 = try allocator.alloc(f64, rows * n);
+        defer allocator.free(x64);
+        for (x64, x) |*dst, v| dst.* = v;
+        const h64 = try allocator.alloc(f64, n * n);
+        defer allocator.free(h64);
+        blas.cblas_dsyrk(101, 122, 112, @intCast(n), @intCast(rows), 1.0 / @as(f64, @floatFromInt(rows)), x64.ptr, @intCast(n), 0.0, h64.ptr, @intCast(n));
+        for (0..n) |a| for (0..a + 1) |b| {
+            const vf: f32 = @floatCast(h64[a * n + b]);
+            h[a * n + b] = vf;
+            h[b * n + a] = vf;
+        };
+        return h;
+    }
+    for (0..n) |a| for (a..n) |b| {
         var s: f64 = 0;
         for (0..rows) |i| s += @as(f64, x[i * n + a]) * x[i * n + b];
-        h[a * n + b] = @floatCast(s / @as(f64, @floatFromInt(rows)));
+        const vf: f32 = @floatCast(s / @as(f64, @floatFromInt(rows)));
+        h[a * n + b] = vf;
+        h[b * n + a] = vf;
     };
     return h;
 }
@@ -719,17 +738,35 @@ test "gptq: the eight-lane intra-block feedback equals the scalar loop bit for b
         defer t.allocator.free(want);
         const got = try t.allocator.alloc(f32, in);
         defer t.allocator.free(got);
-        for (u) |*v| v.* = r.floatNorm(f32);
         for (want) |*v| v.* = r.floatNorm(f32);
         @memcpy(got, want);
-        var b0: usize = 0;
-        while (b0 < in) : (b0 += block) {
-            const b1 = @min(b0 + block, in);
-            for (b0..b1) |j| {
-                const e = want[j] * 0.125;
-                const urow = u[j * in ..][0..in];
-                for (j + 1..b1) |c| want[c] -= e * urow[c];
-                feedbackRow(got, urow, j + 1, b1, e);
+        if (in <= 512) {
+            for (u) |*v| v.* = r.floatNorm(f32);
+            var b0: usize = 0;
+            while (b0 < in) : (b0 += block) {
+                const b1 = @min(b0 + block, in);
+                for (b0..b1) |j| {
+                    const e = want[j] * 0.125;
+                    const urow = u[j * in ..][0..in];
+                    for (j + 1..b1) |c| want[c] -= e * urow[c];
+                    feedbackRow(got, urow, j + 1, b1, e);
+                    for (want[j + 1 .. b1], got[j + 1 .. b1]) |x, y| try t.expectEqual(@as(u32, @bitCast(x)), @as(u32, @bitCast(y)));
+                }
+                for (want, got) |x, y| try t.expectEqual(@as(u32, @bitCast(x)), @as(u32, @bitCast(y)));
+            }
+        } else {
+            // Cover first, middle, and final blocks at large strides (640, 1024, 2304) without 5.3M PRNG fills.
+            const b0s = [_]usize{ 0, ((in / 2) / block) * block, ((in - 1) / block) * block };
+            for (b0s) |b0| {
+                const b1 = @min(b0 + block, in);
+                for (b0..b1) |j| {
+                    const urow = u[j * in ..][0..in];
+                    for (urow[j + 1 .. b1]) |*v| v.* = r.floatNorm(f32);
+                    const e = want[j] * 0.125;
+                    for (j + 1..b1) |c| want[c] -= e * urow[c];
+                    feedbackRow(got, urow, j + 1, b1, e);
+                    for (want[j + 1 .. b1], got[j + 1 .. b1]) |x, y| try t.expectEqual(@as(u32, @bitCast(x)), @as(u32, @bitCast(y)));
+                }
                 for (want, got) |x, y| try t.expectEqual(@as(u32, @bitCast(x)), @as(u32, @bitCast(y)));
             }
         }
@@ -782,28 +819,53 @@ test "gptq: the eight-lane block propagation equals the scalar accumulation bit 
         defer t.allocator.free(want);
         const got = try t.allocator.alloc(f32, row_tile * in);
         defer t.allocator.free(got);
-        for (u) |*v| v.* = r.floatNorm(f32);
         for (errs) |*v| v.* = r.floatNorm(f32);
         for (want) |*v| v.* = r.floatNorm(f32);
         @memcpy(got, want);
-        var b0: usize = 0;
-        while (b0 < in) : (b0 += block) {
-            const b1 = @min(b0 + block, in);
-            if (b1 == in) break;
-            const width = in - b1;
-            for (0..row_tile) |i| @memset(acc[i * in ..][0..width], 0);
-            for (b0..b1) |k| {
-                const urow = u[k * in + b1 ..][0..width];
-                for (0..row_tile) |i| {
-                    const e = errs[i * block + (k - b0)];
-                    for (acc[i * in ..][0..width], urow) |*x, uv| x.* += e * uv;
+        if (in <= 512) {
+            for (u) |*v| v.* = r.floatNorm(f32);
+            var b0: usize = 0;
+            while (b0 < in) : (b0 += block) {
+                const b1 = @min(b0 + block, in);
+                if (b1 == in) break;
+                const width = in - b1;
+                for (0..row_tile) |i| @memset(acc[i * in ..][0..width], 0);
+                for (b0..b1) |k| {
+                    const urow = u[k * in + b1 ..][0..width];
+                    for (0..row_tile) |i| {
+                        const e = errs[i * block + (k - b0)];
+                        for (acc[i * in ..][0..width], urow) |*x, uv| x.* += e * uv;
+                    }
                 }
+                for (0..row_tile) |i| {
+                    for (want[i * in + b1 ..][0..width], acc[i * in ..][0..width]) |*x, d| x.* -= d;
+                }
+                propagateBlock(acc, got, errs, u, in, b0, b1, row_tile, in);
+                for (want, got) |x, y| try t.expectEqual(@as(u32, @bitCast(x)), @as(u32, @bitCast(y)));
             }
-            for (0..row_tile) |i| {
-                for (want[i * in + b1 ..][0..width], acc[i * in ..][0..width]) |*x, d| x.* -= d;
+        } else {
+            const b0s = [_]usize{ 0, ((in / 2) / block) * block, ((in - block - 1) / block) * block };
+            for (b0s) |b0| {
+                const b1 = @min(b0 + block, in);
+                if (b1 >= in) continue;
+                const width = in - b1;
+                for (b0..b1) |k| {
+                    for (u[k * in + b1 ..][0..width]) |*v| v.* = r.floatNorm(f32);
+                }
+                for (0..row_tile) |i| @memset(acc[i * in ..][0..width], 0);
+                for (b0..b1) |k| {
+                    const urow = u[k * in + b1 ..][0..width];
+                    for (0..row_tile) |i| {
+                        const e = errs[i * block + (k - b0)];
+                        for (acc[i * in ..][0..width], urow) |*x, uv| x.* += e * uv;
+                    }
+                }
+                for (0..row_tile) |i| {
+                    for (want[i * in + b1 ..][0..width], acc[i * in ..][0..width]) |*x, d| x.* -= d;
+                }
+                propagateBlock(acc, got, errs, u, in, b0, b1, row_tile, in);
+                for (want, got) |x, y| try t.expectEqual(@as(u32, @bitCast(x)), @as(u32, @bitCast(y)));
             }
-            propagateBlock(acc, got, errs, u, in, b0, b1, row_tile, in);
-            for (want, got) |x, y| try t.expectEqual(@as(u32, @bitCast(x)), @as(u32, @bitCast(y)));
         }
     }
 }

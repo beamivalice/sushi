@@ -300,6 +300,8 @@ test "adaptive four-layer rebind matches physical pack and pair-major expert sha
         .cfg = .{ .dim = 128, .hc_mult = 4, .top_k = 1, .heads = 4, .o_groups = 4, .moe_inter = 512, .vocab = 512, .head_dim = 128, .rope_dim = 64, .o_lora = 128, .layers = 4 },
         .on_engine = true,
         .adaptive_tp = true,
+        // 91 covers 2..16, 17..64 projectRowsI8, 65+ dense GEMM, linearGroupedRows, and fires the 32 MiB warmTrunkRows flush on wo_a.
+        .joined_rows_cap = 91,
         .act = .float16,
         .qat_on = false,
         .embed = .{ .w = none },
@@ -412,11 +414,30 @@ test "adaptive four-layer rebind matches physical pack and pair-major expert sha
             var phys_made: usize = 0;
             defer for (physicals[0..phys_made]) |*p| p.deinit();
             var checks: [12][6]Arr = undefined;
+            var check_wq: [12]bool = undefined;
             var n_checks: usize = 0;
-            var ev_batch: [72]Arr = undefined;
+            var svh_checks: [3][2]Arr = undefined;
+            var n_svh: usize = 0;
+            var ev_batch: [80]Arr = undefined;
             var n_ev: usize = 0;
             for (&src, active, 0..) |b, *rb, li| {
                 for (0..3) |pi| try t.expect(rb.trellis[pi].ctx == fixture.full[li].trellis[pi].ctx);
+                if (li > 0) {
+                    const q = m.layers[li].wq_b.stq.?;
+                    const q0 = m.layers[0].wq_b.stq.?;
+                    try t.expect(q.geo == null);
+                    try t.expect(q.p.trellis.ctx == q0.p.trellis.ctx);
+                    try t.expect(q.p.suh.ctx == q0.p.suh.ctx);
+                    try t.expect(std.meta.eql(q.p.columns, q0.p.columns));
+                    if (n_svh == 0) {
+                        ev_batch[n_ev] = q0.p.svh;
+                        n_ev += 1;
+                    }
+                    ev_batch[n_ev] = q.p.svh;
+                    n_ev += 1;
+                    svh_checks[n_svh] = .{ q0.p.svh, q.p.svh };
+                    n_svh += 1;
+                }
                 physicals[phys_made] = try physicalBank(b, lo, lo + width, li % 2 == 1);
                 const physical = &physicals[phys_made];
                 phys_made += 1;
@@ -446,31 +467,39 @@ test "adaptive four-layer rebind matches physical pack and pair-major expert sha
                     const se = W.sharedBank(&m.layers[li]).?;
                     const fused_ref = try sc.keep(try fusedOutput(physical, .{ .bank = shared_ref.views[0], .dec = se.dec }, bf, pick, wts, rows));
                     const fused = try sc.keep(try fusedOutput(rb, se, bf, pick, wts, rows));
-                    const projected = try m.layers[li].wq_b.stq.?.apply(&sc, x);
-                    const expected = try fixtureLin(shared_ref.views[0].gate).stq.?.apply(&sc, x);
-                    checks[n_checks] = .{ ref, actual, fused_ref, fused, expected, projected };
                     ev_batch[n_ev] = ref;
                     ev_batch[n_ev + 1] = actual;
                     ev_batch[n_ev + 2] = fused_ref;
                     ev_batch[n_ev + 3] = fused;
-                    ev_batch[n_ev + 4] = expected;
-                    ev_batch[n_ev + 5] = projected;
+                    n_ev += 4;
+                    if (li == 0) {
+                        const projected = try m.layers[li].wq_b.stq.?.apply(&sc, x);
+                        const expected = try fixtureLin(shared_ref.views[0].gate).stq.?.apply(&sc, x);
+                        checks[n_checks] = .{ ref, actual, fused_ref, fused, expected, projected };
+                        ev_batch[n_ev] = expected;
+                        ev_batch[n_ev + 1] = projected;
+                        n_ev += 2;
+                        check_wq[n_checks] = true;
+                    } else {
+                        checks[n_checks] = .{ ref, actual, fused_ref, fused, ref, ref };
+                        check_wq[n_checks] = false;
+                    }
                     n_checks += 1;
-                    n_ev += 6;
                 }
             }
             const ev_vec = mlx_api.mlx_vector_array_new_data(&ev_batch, n_ev);
             defer _ = mlx_api.mlx_vector_array_free(ev_vec);
             try mlx_api.check(mlx_api.mlx_eval(ev_vec));
-            for (checks[0..n_checks]) |ch| {
+            for (checks[0..n_checks], check_wq[0..n_checks]) |ch, has_wq| {
                 try sameOutputEvaluated(ch[0], ch[1]);
                 const a = mlx_api.mlx_array_data_float32(ch[2]) orelse return error.Unreadable;
                 const bvals = mlx_api.mlx_array_data_float32(ch[3]) orelse return error.Unreadable;
                 try t.expectEqualSlices(c_int, mlx_api.getShape(ch[2]), mlx_api.getShape(ch[3]));
                 const count = mlx_api.mlx_array_size(ch[2]);
                 try t.expectEqualSlices(f32, a[0..count], bvals[0..count]);
-                try sameOutputEvaluated(ch[4], ch[5]);
+                if (has_wq) try sameOutputEvaluated(ch[4], ch[5]);
             }
+            for (svh_checks[0..n_svh]) |sv| try sameOutputEvaluated(sv[0], sv[1]);
         }
         try mode.rebindTpMode(&m, 0, 1);
     }
@@ -1499,6 +1528,7 @@ test "adaptive TP shards non-divisible DSpark dims, fused shared+routed output, 
         },
         .on_engine = true,
         .adaptive_tp = true,
+        .joined_rows_cap = 17,
         .act = .bfloat16,
         .qat_on = false,
         .embed = .{ .w = none },

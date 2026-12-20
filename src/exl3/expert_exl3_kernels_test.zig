@@ -7372,7 +7372,7 @@ test "exl3 dense i8 fast: decode-once BM=32 BN=128 bit-exact inner and fused epi
         const ot = c.out_dim / 16;
         const tr_h = try alloc.alloc(u16, c.groups * it * ot * c.n);
         defer alloc.free(tr_h);
-        for (tr_h) |*v| v.* = rnd.int(u16);
+        rnd.bytes(std.mem.sliceAsBytes(tr_h));
         const trellis = mlx.mlx_array_new_data(tr_h.ptr, &[_]c_int{ @intCast(c.groups), @intCast(it), @intCast(ot), @intCast(c.n) }, 4, .uint16);
         defer _ = mlx.mlx_array_free(trellis);
 
@@ -7422,31 +7422,44 @@ test "exl3 dense i8 fast: decode-once BM=32 BN=128 bit-exact inner and fused epi
             }
         }
 
-        // 1. Unfused innerDenseNaxI8Fast must be bit-exact with GEMM_NAX_I8_DENSE_SOURCE.
+        // 1. Enqueue unfused inner_ref, inner_fast, ref_fin, fused_contig (and fused_rm if grouped),
+        //    then evaluate in ONE GPU sync instead of 4-5 serial syncs per case.
         kernels.dense_i8_fast_force = false;
         const inner_ref = try kernels.innerDenseNaxI8(s, prep, trellis);
         defer _ = mlx.mlx_array_free(inner_ref);
-        try mlx.check(mlx.mlx_array_eval(inner_ref));
 
         kernels.dense_i8_fast_force = true;
         const inner_fast = try kernels.innerDenseNaxI8Fast(s, prep, trellis, null);
         defer _ = mlx.mlx_array_free(inner_fast);
-        try mlx.check(mlx.mlx_array_eval(inner_fast));
+
+        // 2. Fused f32 epilogue (contiguous + grouped side-by-side) vs baseline inner + finishIndexedAs.
+        const ref_fin = try kernels.finishIndexedAs(s, inner_ref, svh, slots, .float32);
+        defer _ = mlx.mlx_array_free(ref_fin);
+
+        const fused_contig = try kernels.denseNaxI8FastFused(s, prep, trellis, svh, null, .float32, false);
+        defer _ = mlx.mlx_array_free(fused_contig);
+
+        var fused_rm: mlx.mlx_array = .{};
+        if (c.groups > 1) {
+            fused_rm = try kernels.denseNaxI8FastFused(s, prep, trellis, svh, null, .float32, true);
+        }
+        defer if (fused_rm.ctx != null) {
+            _ = mlx.mlx_array_free(fused_rm);
+        };
+
+        const ev = if (c.groups > 1)
+            mlx.mlx_vector_array_new_data(&.{ inner_ref, inner_fast, ref_fin, fused_contig, fused_rm }, 5)
+        else
+            mlx.mlx_vector_array_new_data(&.{ inner_ref, inner_fast, ref_fin, fused_contig }, 4);
+        defer _ = mlx.mlx_vector_array_free(ev);
+        try mlx.check(mlx.mlx_eval(ev));
 
         const n_el = total_rows * c.out_dim;
         const ref_u16 = (mlx.mlx_array_data_uint16(inner_ref) orelse return error.Unreadable)[0..n_el];
         const fast_u16 = (mlx.mlx_array_data_uint16(inner_fast) orelse return error.Unreadable)[0..n_el];
         try t.expectEqualSlices(u16, ref_u16, fast_u16);
 
-        // 2. Fused f32 epilogue (continguous + grouped side-by-side) vs baseline inner + finishIndexedAs.
-        const ref_fin = try kernels.finishIndexedAs(s, inner_ref, svh, slots, .float32);
-        defer _ = mlx.mlx_array_free(ref_fin);
-        try mlx.check(mlx.mlx_array_eval(ref_fin));
         const ref_f32 = (mlx.mlx_array_data_float32(ref_fin) orelse return error.Unreadable)[0..n_el];
-
-        const fused_contig = try kernels.denseNaxI8FastFused(s, prep, trellis, svh, null, .float32, false);
-        defer _ = mlx.mlx_array_free(fused_contig);
-        try mlx.check(mlx.mlx_array_eval(fused_contig));
         const fused_f32 = (mlx.mlx_array_data_float32(fused_contig) orelse return error.Unreadable)[0..n_el];
 
         var max_diff: f32 = 0.0;
@@ -7458,9 +7471,6 @@ test "exl3 dense i8 fast: decode-once BM=32 BN=128 bit-exact inner and fused epi
         try t.expect(max_diff <= 2e-2);
 
         if (c.groups > 1) {
-            const fused_rm = try kernels.denseNaxI8FastFused(s, prep, trellis, svh, null, .float32, true);
-            defer _ = mlx.mlx_array_free(fused_rm);
-            try mlx.check(mlx.mlx_array_eval(fused_rm));
             const rm_sh = mlx.getShape(fused_rm);
             try t.expectEqual(@as(c_int, @intCast(c.rows)), rm_sh[0]);
             try t.expectEqual(@as(c_int, @intCast(c.groups * c.out_dim)), rm_sh[1]);
@@ -7980,6 +7990,19 @@ test "exl3 PAIR1 NAX 3-tier parity: BM=16 BN=128, BM=32 BN=64, 8-SG 64x64, and B
         const t_pm = try host_side.made(mlx.mlx_array_new_data(tr_pm.ptr, &[_]c_int{ 1, @intCast(it), @intCast(ot), @intCast(rate_n) }, 4, .uint16));
         defer _ = mlx.mlx_array_free(t_pm);
 
+        // Decode the trellis and quantize to i8 ONCE per rate (shared across both m_rows in m_pair).
+        const w_inner = try alloc.alloc(u16, in_dim * out_dim);
+        defer alloc.free(w_inner);
+        exl3.reconstructInner(tr_pack, in_dim, out_dim, rate, dec, w_inner);
+        const inv_sw_h: f16 = @bitCast(wscale.inv_sw_h_bits);
+        const w_i8 = try alloc.alloc(i8, in_dim * out_dim);
+        defer alloc.free(w_i8);
+        for (w_inner, 0..) |wb, idx| {
+            const wf: f16 = @as(f16, @bitCast(wb)) * @as(f16, 1.0 / 4096.0);
+            const qh: f16 = @mulAdd(f16, wf, inv_sw_h, @as(f16, 0.375));
+            w_i8[idx] = @bitCast(@as(u8, @truncate(@as(u16, @bitCast(qh)))));
+        }
+
         // Pick two representative M values per rate so all 14 M values and all 8 rates are exercised quickly.
         const m_pair = [_]usize{ test_ms[(ri * 2) % test_ms.len], test_ms[(ri * 2 + 1) % test_ms.len] };
         for (m_pair) |m_rows| {
@@ -8008,18 +8031,6 @@ test "exl3 PAIR1 NAX 3-tier parity: BM=16 BN=128, BM=32 BN=64, 8-SG 64x64, and B
             const nl_arr = try host_side.made(mlx.mlx_array_new_data(&nlives_h, &[_]c_int{@intCast(nwin)}, 1, .uint32));
             defer _ = mlx.mlx_array_free(nl_arr);
 
-            // Compute exact host reference for the first rate of each pair (full int8-quantized FP32 truth).
-            const w_inner = try alloc.alloc(u16, in_dim * out_dim);
-            defer alloc.free(w_inner);
-            exl3.reconstructInner(tr_pack, in_dim, out_dim, rate, dec, w_inner);
-            const inv_sw_h: f16 = @bitCast(wscale.inv_sw_h_bits);
-            const w_i8 = try alloc.alloc(i8, in_dim * out_dim);
-            defer alloc.free(w_i8);
-            for (w_inner, 0..) |wb, idx| {
-                const wf: f16 = @as(f16, @bitCast(wb)) * @as(f16, 1.0 / 4096.0);
-                const qh: f16 = @mulAdd(f16, wf, inv_sw_h, @as(f16, 0.375));
-                w_i8[idx] = @bitCast(@as(u8, @truncate(@as(u16, @bitCast(qh)))));
-            }
             const ref_host = try alloc.alloc(u16, m_rows * out_dim);
             defer alloc.free(ref_host);
             for (0..m_rows) |r| {
@@ -8051,9 +8062,34 @@ test "exl3 PAIR1 NAX 3-tier parity: BM=16 BN=128, BM=32 BN=64, 8-SG 64x64, and B
                 const base_tab: kernels.WindowTable = .{ .starts = st_arr, .nlives = nl_arr, .nwin = @intCast(nwin) };
                 const y_bn32 = try kernels.residentGemmSorted(s, x_arr, xs_arr, lay.tr, eids_arr, 64, base_tab, lay.order, tiles, null);
                 defer _ = mlx.mlx_array_free(y_bn32);
-                const bytes_bn32 = try reduceOutBytes(y_bn32);
 
-                // Verify BN=32 matches exact host FP32 reference within 1 ULP of FP16 (exact same i8 MMA arithmetic).
+                var tab16 = base_tab;
+                tab16.moe_i8_schedule = .bm16_bn128;
+                const c16 = bn128.calls;
+                const y16 = try kernels.residentGemmSorted(s, x_arr, xs_arr, lay.tr, eids_arr, 64, tab16, lay.order, tiles, null);
+                defer _ = mlx.mlx_array_free(y16);
+                try t.expectEqual(c16 + 1, bn128.calls);
+
+                var tab32 = base_tab;
+                tab32.moe_i8_schedule = .bm32_bn64;
+                const c32 = bm32.calls;
+                const y32 = try kernels.residentGemmSorted(s, x_arr, xs_arr, lay.tr, eids_arr, 64, tab32, lay.order, tiles, null);
+                defer _ = mlx.mlx_array_free(y32);
+                try t.expectEqual(c32 + 1, bm32.calls);
+
+                var tab64 = base_tab;
+                tab64.moe_i8_schedule = .bm64_bn64_8sg;
+                const c64 = bn64.calls;
+                const y64 = try kernels.residentGemmSorted(s, x_arr, xs_arr, lay.tr, eids_arr, 64, tab64, lay.order, tiles, null);
+                defer _ = mlx.mlx_array_free(y64);
+                try t.expectEqual(c64 + 1, bn64.calls);
+
+                // Evaluate all 4 schedules in ONE GPU sync.
+                const ev = mlx.mlx_vector_array_new_data(&.{ y_bn32, y16, y32, y64 }, 4);
+                defer _ = mlx.mlx_vector_array_free(ev);
+                try mlx.check(mlx.mlx_eval(ev));
+
+                const bytes_bn32 = try reduceOutBytes(y_bn32);
                 const got_u16 = std.mem.bytesAsSlice(u16, bytes_bn32);
                 for (ref_host, got_u16) |want_b, got_b| {
                     const wf: f32 = @floatCast(@as(f16, @bitCast(want_b)));
@@ -8063,28 +8099,8 @@ test "exl3 PAIR1 NAX 3-tier parity: BM=16 BN=128, BM=32 BN=64, 8-SG 64x64, and B
                 }
 
                 // All 3 upgraded NAX schedules MUST match BN=32 bit-exact (byte-for-byte)!
-                var tab16 = base_tab;
-                tab16.moe_i8_schedule = .bm16_bn128;
-                const c16 = bn128.calls;
-                const y16 = try kernels.residentGemmSorted(s, x_arr, xs_arr, lay.tr, eids_arr, 64, tab16, lay.order, tiles, null);
-                defer _ = mlx.mlx_array_free(y16);
-                try t.expectEqual(c16 + 1, bn128.calls);
                 try t.expectEqualSlices(u8, bytes_bn32, try reduceOutBytes(y16));
-
-                var tab32 = base_tab;
-                tab32.moe_i8_schedule = .bm32_bn64;
-                const c32 = bm32.calls;
-                const y32 = try kernels.residentGemmSorted(s, x_arr, xs_arr, lay.tr, eids_arr, 64, tab32, lay.order, tiles, null);
-                defer _ = mlx.mlx_array_free(y32);
-                try t.expectEqual(c32 + 1, bm32.calls);
                 try t.expectEqualSlices(u8, bytes_bn32, try reduceOutBytes(y32));
-
-                var tab64 = base_tab;
-                tab64.moe_i8_schedule = .bm64_bn64_8sg;
-                const c64 = bn64.calls;
-                const y64 = try kernels.residentGemmSorted(s, x_arr, xs_arr, lay.tr, eids_arr, 64, tab64, lay.order, tiles, null);
-                defer _ = mlx.mlx_array_free(y64);
-                try t.expectEqual(c64 + 1, bn64.calls);
                 try t.expectEqualSlices(u8, bytes_bn32, try reduceOutBytes(y64));
             }
         }
