@@ -113,7 +113,7 @@ pub fn addWebuiModule(
         .root_module = b.createModule(.{
             .root_source_file = b.path("build/webui_gen.zig"),
             .target = b.graph.host,
-            .optimize = .ReleaseFast,
+            .optimize = .Debug,
         }),
     });
     const gen_run = b.addRunArtifact(gen_exe);

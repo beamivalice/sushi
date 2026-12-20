@@ -91,7 +91,7 @@ def folders_of(root):
     rows = [
         ("src", "shared (every model)"),
         ("src/exl3", "shared (the sushi_exl3 module)"),
-        ("src/encoder", "shared (the encoder, `-Dmodel=enc`)"),
+        ("src/bento", "shared (the encoder, `-Dmodel=enc`)"),
     ]
     src_dir = os.path.join(root, "src")
     if os.path.isdir(src_dir):

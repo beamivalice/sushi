@@ -16,7 +16,7 @@ comptime {
 
 test {
     _ = @import("test_wait.zig");
-    _ = @import("encoder/convert_threads.zig");
+    _ = @import("bento/core/convert_threads.zig");
     _ = @import("test_env.zig");
     _ = @import("help.zig");
     _ = @import("flag_value.zig");

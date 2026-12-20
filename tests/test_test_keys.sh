@@ -98,11 +98,11 @@ SUSHI_FIXTURE_ENVS="" python3 -I tests/lib/test_keys.py keys "$REPO/zig-out/test
 [ "$(kval "$TMP/k3.tsv" step-default-mlib)" != "$(kval "$TMP/k4.tsv" step-default-mlib)" ] \
   || fail "editing src/tensor/metallib/*.h must invalidate default-metallib step"
 
-# Runtime fixtures under src/**/fixtures/**, src/encoder/calib/**, and tests/fixtures/** MUST invalidate keys.
+# Runtime fixtures under src/**/fixtures/**, src/bento/calib/**, and tests/fixtures/** MUST invalidate keys.
 for fx in \
   "src/fixtures/sample.json" \
   "src/dsv41/fixtures/engram.bin" \
-  "src/encoder/calib/code.txt" \
+  "src/bento/calib/code.txt" \
   "tests/fixtures/img.jpg"; do
   prev="$TMP/k_prev.tsv"
   cp "$TMP/k4.tsv" "$prev"

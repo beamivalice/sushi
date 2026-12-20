@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # sushi-test: tier=tool
-"""Write src/encoder/fixtures/exl3_encode_pinpass.safetensors: one tile set searched by sashimi's Metal search with a shortened
+"""Write src/bento/fixtures/exl3_encode_pinpass.safetensors: one tile set searched by sashimi's Metal search with a shortened
 pinning pass (`pin_pass` A < 128), the codewords of every tile in kernel order, for MCG and the STD1 and SPEC1 tables at K1.5, K2
 and K3 (window 15) and for the other search plans at one A. Needs the Metal GPU.
 
@@ -33,7 +33,7 @@ def tiles() -> np.ndarray:
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('--sashimi', type=Path, required=True)
-    ap.add_argument('--output', type=Path, default=Path('src/encoder/fixtures/exl3_encode_pinpass.safetensors'))
+    ap.add_argument('--output', type=Path, default=Path('src/bento/fixtures/exl3_encode_pinpass.safetensors'))
     args = ap.parse_args()
     sys.path.insert(0, str(args.sashimi.resolve()))
     from sashimi.convert.metal_search import quantize_tiles_mlx_np

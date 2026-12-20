@@ -31,9 +31,10 @@ test {
     if (comptime @hasField(registry.Tag, "qwen4")) refHostTests(@import("qwen4/arch_tests.zig").host_tests); // arch:qwen4
     if (comptime @hasField(registry.Tag, "step5")) refHostTests(@import("step5/arch_tests.zig").host_tests); // arch:step5
     if (comptime @hasField(registry.Tag, "mistral5")) refHostTests(@import("mistral5/arch_tests.zig").host_tests); // arch:mistral5
-    _ = @import("encoder/mistral5_lossless_pack.zig");
-    _ = @import("encoder/mistral5_stq_plan.zig");
-    _ = @import("encoder/mistral5_mxfp8.zig");
+    _ = @import("bento/arch/mistral5_lossless_pack.zig");
+    _ = @import("bento/arch/mistral5_stq_plan.zig");
+    _ = @import("bento/codecs/fast_dense.zig");
+    _ = @import("bento/core/safetensors_dir.zig");
     _ = @import("metallib_path.zig");
     _ = @import("tensor/metallib_shared.zig");
     _ = @import("round_cost.zig");

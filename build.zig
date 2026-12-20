@@ -116,6 +116,7 @@ pub fn build(b: *std.Build) void {
     const webp_abi_mod = addWebpAbiModule(b, target, optimize, strip);
     const native_shims = addNativeShims(b, target, optimize, strip, macos_sdk, macos_sdk_frameworks);
     const device_mod = addDeviceModule(b, target, optimize, strip);
+    const mxfp8_mod = addMxfp8Module(b, target, optimize, strip);
     const webui_mod = webui_gen.addWebuiModule(b, target, optimize, strip);
 
     const serve_imports: []const std.Build.Module.Import = &.{
@@ -126,6 +127,7 @@ pub fn build(b: *std.Build) void {
         .{ .name = "stb", .module = stb_mod },
         .{ .name = "webp", .module = webp_abi_mod },
         .{ .name = "sushi_device", .module = device_mod },
+        .{ .name = "sushi_mxfp8", .module = mxfp8_mod },
     };
     const mod = b.createModule(.{
         .root_source_file = b.path(if (tool != null) "src/tool_root.zig" else "src/main.zig"),
@@ -184,6 +186,7 @@ pub fn build(b: *std.Build) void {
             ship_engine_digest_mod,
             version_options_mod,
             device_mod,
+            mxfp8_mod,
             native_shims,
             target,
             optimize,
@@ -224,6 +227,7 @@ pub fn build(b: *std.Build) void {
         .webp_obj = webp_obj,
         .native_shims = native_shims,
         .device_mod = device_mod,
+        .mxfp8_mod = mxfp8_mod,
     };
     const exl3_test_mod = makeMlxTestModule(test_env, "src/tests_exl3_host.zig", false, false, false, null, enable_mlx).exl3;
     const encoder_mod = makeMlxTestModule(test_env, "src/tests_encoder_host.zig", false, false, true, null, !encoder_no_mlx).encoder.?;
@@ -269,8 +273,8 @@ pub fn build(b: *std.Build) void {
     runs.registerKnown(encoder_host_name, .{ "test-host", null, null });
     const run_encoder_host = if (test_filter) |u| tp.filesMatchUserFilter(
         b,
-        "src/encoder",
-        &.{ "cli", "convert", "driver", "dsv41", "fisher", "hessians", "metal_search", "pair_kernel", "mistral5_stq_pack", "mistral5_stq_probe", "tune_types", "tune_plan", "tune_dp", "tune_optim", "tune_export", "tune_metal_common", "tune_ops", "tune_nax", "tune_dsv41", "tune_m5_ops", "tune_mistral5", "source", "tune_trainer" },
+        "src/bento",
+        &.{ "root", "cli", "core/fisher", "core/source", "codecs/affine", "codecs/metal_ops", "codecs/metal_search", "codecs/pair_kernel", "pipeline/convert", "pipeline/hessians", "arch/dsv41", "arch/hy4", "arch/mistral5_stq_pack", "arch/mistral5_stq_probe", "arch/qwen4", "tune/tune_dp", "tune/tune_dsv41", "tune/tune_export", "tune/tune_m5_ops", "tune/tune_metal_common", "tune/tune_mistral5", "tune/tune_nax", "tune/tune_ops", "tune/tune_optim", "tune/tune_plan", "tune/tune_trainer", "tune/tune_types" },
         b.fmt("*{s}", .{std.mem.join(b.allocator, "\n*", &cpu_filters) catch @panic("OOM")}),
         u,
     ) else true;
@@ -313,6 +317,7 @@ pub fn build(b: *std.Build) void {
                 .{ .name = "build_options", .module = host_options_mod },
                 .{ .name = "engine_digest", .module = host_engine_digest_mod },
                 .{ .name = "sushi_device", .module = device_mod },
+                .{ .name = "sushi_mxfp8", .module = mxfp8_mod },
             },
         });
         if (bucket.needs_version) host_mod.addImport("version_options", version_options_mod);
@@ -436,6 +441,30 @@ pub fn build(b: *std.Build) void {
                 const webp_count = countGuard(b, count_guard, webp_tests);
                 test_host_step.dependOn(webp_count);
                 count_guards.append(b.allocator, webp_count) catch @panic("OOM");
+            }
+        }
+    }
+
+    // Leaf `src/bento/codecs/mxfp8.zig` (`sushi_mxfp8` module) unit tests: MLX-free, run in both `test-host` and `test`.
+    runs.registerKnown("test-host-mxfp8", .{ "test-host", null, null });
+    const run_mxfp8 = if (test_filter) |u| tp.fileHasMatchingTest(b, "src/bento/codecs/mxfp8.zig", "mxfp8.", "", u) else true;
+    if (run_mxfp8) {
+        const mxfp8_test_mod = addMxfp8Module(b, target, optimize, strip);
+        const mxfp8_tests = b.addTest(.{
+            .name = "test-host-mxfp8",
+            .root_module = mxfp8_test_mod,
+            .filters = &.{"mxfp8.test."},
+            .test_runner = testRunner(b),
+            .max_rss = 1 * tp.gib,
+        });
+        test_build.dependOn(&b.addInstallArtifact(mxfp8_tests, .{ .dest_dir = .{ .override = .{ .custom = "tests" } } }).step);
+        if (runs.add(mxfp8_tests, mxfp8_tests.name, &.{}, false, tp.host_run_gib, false, .cpu, .{ "test-host", null, null })) |run_mxfp8_tests| {
+            test_host_step.dependOn(&run_mxfp8_tests.step);
+            scheduled_runs.append(b.allocator, .{ .run = run_mxfp8_tests, .weight = 1 }) catch @panic("OOM");
+            if (test_filter == null) {
+                const mxfp8_count = countGuard(b, count_guard, mxfp8_tests);
+                test_host_step.dependOn(mxfp8_count);
+                count_guards.append(b.allocator, mxfp8_count) catch @panic("OOM");
             }
         }
     }
@@ -687,6 +716,7 @@ fn addBento(
     engine_digest_mod: *std.Build.Module,
     version_options_mod: *std.Build.Module,
     device_mod: *std.Build.Module,
+    mxfp8_mod: *std.Build.Module,
     native_shims: NativeShims,
     target: std.Build.ResolvedTarget,
     optimize: std.builtin.OptimizeMode,
@@ -707,6 +737,7 @@ fn addBento(
             .{ .name = "build_options", .module = bento_opts_mod },
             .{ .name = "engine_digest", .module = engine_digest_mod },
             .{ .name = "sushi_device", .module = device_mod },
+            .{ .name = "sushi_mxfp8", .module = mxfp8_mod },
         },
     });
     // Zero MLX, zero libc++, zero webp/stb/AVFoundation/ImageIO/webui.
@@ -715,7 +746,45 @@ fn addBento(
     attachTpShim(host_mod, native_shims.tp);
 
     const exl3_mod = addExl3Module(b, host_mod, device_mod, target, optimize, strip);
-    const enc_mod = addEncoderModule(b, host_mod, exl3_mod, device_mod, target, optimize, strip);
+    const enc_mod = addEncoderModule(b, host_mod, exl3_mod, device_mod, mxfp8_mod, target, optimize, strip);
+
+    // Compile `src/bento/tune/*.zig` as a standalone object (`bento_tune.o`) behind the 1-fn
+    // C-ABI seam `sushi_bento_tune_run` so the trainer compiles in parallel with `bento` and `sushi`.
+    // Keep its `mlx_host` module free of static archive `linkLibrary` edges so `bento_tune.o`
+    // stays a single pure `.o` (no `ld -r` pass that internalizes `.visibility = .hidden` symbols).
+    const bento_tune_host_mod = b.createModule(.{
+        .root_source_file = b.path("src/bento_host.zig"),
+        .target = target,
+        .optimize = optimize,
+        .strip = strip,
+        .pic = true,
+        .link_libc = true,
+        .imports = &.{
+            .{ .name = "build_options", .module = bento_opts_mod },
+            .{ .name = "engine_digest", .module = engine_digest_mod },
+            .{ .name = "sushi_device", .module = device_mod },
+            .{ .name = "sushi_mxfp8", .module = mxfp8_mod },
+        },
+    });
+    const bento_tune_exl3_mod = addExl3Module(b, bento_tune_host_mod, device_mod, target, optimize, strip);
+    const bento_tune_mod = b.createModule(.{
+        .root_source_file = b.path("src/bento/tune_unit.zig"),
+        .target = target,
+        .optimize = optimize,
+        .strip = strip,
+        .pic = true,
+        .link_libc = true,
+        .imports = &.{
+            .{ .name = "mlx_host", .module = bento_tune_host_mod },
+            .{ .name = "sushi_exl3", .module = bento_tune_exl3_mod },
+            .{ .name = "sushi_device", .module = device_mod },
+            .{ .name = "sushi_mxfp8", .module = mxfp8_mod },
+        },
+    });
+    const bento_tune_obj = b.addObject(.{
+        .name = "bento_tune",
+        .root_module = bento_tune_mod,
+    });
 
     const bento_mod = b.createModule(.{
         .root_source_file = b.path("src/bento_main.zig"),
@@ -730,6 +799,7 @@ fn addBento(
             .{ .name = "version_options", .module = version_options_mod },
         },
     });
+    bento_mod.addObject(bento_tune_obj);
     const exe = b.addExecutable(.{ .name = "bento", .root_module = bento_mod });
     exe.stack_size = 32 * 1024 * 1024;
     return exe;
@@ -773,6 +843,7 @@ fn addUbench(b: *std.Build, build_options: *std.Build.Step.Options, engine_tree:
         .include_test_kernels = true,
     }, ubench_strip);
     const ubench_device = addDeviceModule(b, target, .ReleaseFast, ubench_strip);
+    const ubench_mxfp8 = addMxfp8Module(b, target, .ReleaseFast, ubench_strip);
     const mod = b.createModule(.{
         .root_source_file = b.path("src/ubench_main.zig"),
         .target = target,
@@ -784,11 +855,12 @@ fn addUbench(b: *std.Build, build_options: *std.Build.Step.Options, engine_tree:
             .{ .name = "engine_digest", .module = ubench_engine_digest_mod },
             .{ .name = "ubench_stamp", .module = stamp },
             .{ .name = "sushi_device", .module = ubench_device },
+            .{ .name = "sushi_mxfp8", .module = ubench_mxfp8 },
         },
     });
     if (enable_mlx) addMlxLib(b, mod);
     const exl3 = addExl3Module(b, mod, ubench_device, target, .ReleaseFast, ubench_strip);
-    mod.addImport("sushi_encoder", addEncoderModule(b, mod, exl3, ubench_device, target, .ReleaseFast, ubench_strip));
+    mod.addImport("sushi_encoder", addEncoderModule(b, mod, exl3, ubench_device, ubench_mxfp8, target, .ReleaseFast, ubench_strip));
     mod.addImport("sushi_exl3_ubench", b.createModule(.{
         .root_source_file = b.path("src/exl3_ubench/root.zig"),
         .target = target,
@@ -869,6 +941,7 @@ const MlxTestEnv = struct {
     webp_obj: *std.Build.Step.Compile,
     native_shims: NativeShims,
     device_mod: *std.Build.Module,
+    mxfp8_mod: *std.Build.Module,
 };
 
 const MlxTestBundle = struct {
@@ -905,6 +978,7 @@ fn makeMlxTestModule(
             .{ .name = "stb", .module = env.stb_mod },
             .{ .name = "webp", .module = env.webp_mod },
             .{ .name = "sushi_device", .module = env.device_mod },
+            .{ .name = "sushi_mxfp8", .module = env.mxfp8_mod },
         },
     });
     if (needs_version) m.addImport("version_options", env.version_options_mod);
@@ -913,7 +987,7 @@ fn makeMlxTestModule(
     attachEngineDeps(b, m, env.webp_obj, env.native_shims, env.target, env.macos_sdk_frameworks, mod_enable_mlx);
     const exl3 = addExl3Module(b, m, env.device_mod, env.target, env.optimize, env.strip);
     const encoder: ?*std.Build.Module = if (needs_encoder) blk: {
-        const enc = addEncoderModule(b, m, exl3, env.device_mod, env.target, env.optimize, env.strip);
+        const enc = addEncoderModule(b, m, exl3, env.device_mod, env.mxfp8_mod, env.target, env.optimize, env.strip);
         m.addImport("sushi_encoder", enc);
         break :blk enc;
     } else null;
@@ -980,6 +1054,15 @@ fn addDeviceModule(b: *std.Build, target: std.Build.ResolvedTarget, optimize: st
         .optimize = optimize,
         .strip = strip,
         .link_libc = true,
+    });
+}
+
+fn addMxfp8Module(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, strip: bool) *std.Build.Module {
+    return b.createModule(.{
+        .root_source_file = b.path("src/bento/codecs/mxfp8.zig"),
+        .target = target,
+        .optimize = optimize,
+        .strip = strip,
     });
 }
 
@@ -1121,6 +1204,7 @@ fn addArchSlice(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.b
     const opts_mod = build_options.createModule();
     opts_mod.strip = strip;
     const slice_device = addDeviceModule(b, target, optimize, strip);
+    const slice_mxfp8 = addMxfp8Module(b, target, optimize, strip);
     const host = b.createModule(.{
         .root_source_file = b.path("src/arch_host_stub.zig"),
         .target = target,
@@ -1130,6 +1214,7 @@ fn addArchSlice(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.b
             .{ .name = "build_options", .module = opts_mod },
             .{ .name = "engine_digest", .module = engine_digest_mod },
             .{ .name = "sushi_device", .module = slice_device },
+            .{ .name = "sushi_mxfp8", .module = slice_mxfp8 },
         },
     });
     addMlxLib(b, host);
@@ -1145,6 +1230,7 @@ fn addArchSlice(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.b
             .{ .name = "arch_host", .module = host },
             .{ .name = "sushi_exl3", .module = exl3 },
             .{ .name = "sushi_device", .module = slice_device },
+            .{ .name = "sushi_mxfp8", .module = slice_mxfp8 },
         },
     });
     const check = b.createModule(.{
@@ -1157,9 +1243,9 @@ fn addArchSlice(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.b
     step.dependOn(&b.addTest(.{ .name = b.fmt("arch-slice-{s}", .{arch}), .root_module = check, .emit_object = true }).step);
 }
 
-fn addEncoderModule(b: *std.Build, host: *std.Build.Module, exl3: *std.Build.Module, device: *std.Build.Module, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, strip: bool) *std.Build.Module {
+fn addEncoderModule(b: *std.Build, host: *std.Build.Module, exl3: *std.Build.Module, device: *std.Build.Module, mxfp8: *std.Build.Module, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, strip: bool) *std.Build.Module {
     const mod = b.createModule(.{
-        .root_source_file = b.path("src/encoder/root.zig"),
+        .root_source_file = b.path("src/bento/root.zig"),
         .target = target,
         .optimize = optimize,
         .strip = strip,
@@ -1168,6 +1254,7 @@ fn addEncoderModule(b: *std.Build, host: *std.Build.Module, exl3: *std.Build.Mod
             .{ .name = "mlx_host", .module = host },
             .{ .name = "sushi_exl3", .module = exl3 },
             .{ .name = "sushi_device", .module = device },
+            .{ .name = "sushi_mxfp8", .module = mxfp8 },
         },
     });
     if (target.result.os.tag == .macos) mod.linkFramework("Accelerate", .{});
