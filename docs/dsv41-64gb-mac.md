@@ -96,7 +96,7 @@ Interrupted pulls resume from `.partial` checksums. Model path:
 
 ## 4. Launch profiles
 
-Current Sushi budgets total unified RAM via **`--memory-budget-gb`** (covering weights, expert cache, workspace, D97 static arena, KV/state, and vision) and composes with **`--weight-budget-gb`** to cap resident weights + streamed expert cache (for example, `--memory-budget-gb 53 --weight-budget-gb 42` reserves `11 GiB` for KV cache and prefill chunks; `--ssd-budget-gb` is kept as a backwards-compatible integer-GiB alias for `--weight-budget-gb`). It **auto-budgets when omitted** on `48`, `64`, `96`, `128`, `192`, `256`, and `512 GB` Macs (`src/billing/budget.zig` `RamTier`: `96 GB -> 80 GiB`, `48`/`64 GB` pick the largest streamed budget that fits limits and free RAM). On default Sushi Cooler, `bills.fixStaticPrefillChunk` fixes one static prefill chunk at load (`default = 2048`, up to `--prefill-chunk-max 8192`).
+Current Sushi budgets total unified RAM via **`--memory-budget-gb <M>`** (`0.1..512.0` GiB, 1 decimal place, covering weights, expert cache, scratch, D97 static arena, KV/state, and vision) and composes with **`--weight-budget-gb <W>`** (`0.1..512.0` GiB, 1 decimal place, `W <= M`) to cap resident weights + streamed expert cache + scratch so `M - W` stays reserved for KV cache, prefill chunks, and concurrency (for example, `--memory-budget-gb 53 --weight-budget-gb 42` reserves `11 GiB`; legacy whole-GiB `--ssd-budget-gb` is an alias for `--weight-budget-gb` and cannot be combined with it). It **auto-budgets when omitted** on `48`, `64`, `96`, `128`, `192`, `256`, and `512 GB` Macs (`src/billing/budget.zig` `RamTier`: `96 GB -> 80 GiB`, `48`/`64 GB` pick the largest streamed budget that fits limits and free RAM). On default Sushi Cooler, `bills.fixStaticPrefillChunk` fixes one static prefill chunk at load (`default = 2048`, up to `--prefill-chunk-max 8192`).
 
 ### 64 GB Mac — Profile A: Balanced quality (recommended, `bias=0.6`)
 
@@ -218,7 +218,7 @@ DFly2 runs 3 MoE/MLA/mHC layers plus 5 sequential hidden-correction MLPs, 5 sequ
 ## Troubleshooting
 
 - **`build-mlx.sh` fails on Metal compiler or SDK < 26.2:** run `xcodebuild -downloadComponent MetalToolchain` and verify `xcrun --sdk macosx --show-sdk-version` >= `26.2`.
-- **Refused load with `sudo sysctl` message:** run the exact three-sysctl command printed (including both `vm.*_user_wire_limit` keys), or lower `--memory-budget-gb` / `--prefix-cache-mem` / `--ctx-size`.
+- **Refused load with `sudo sysctl` message:** run the exact three-sysctl command printed (including both `vm.*_user_wire_limit` keys), or lower `--memory-budget-gb` / `--weight-budget-gb` / `--prefix-cache-mem` / `--ctx-size`.
 - **Unknown flag `--prefill-chunk`:** replaced by `--prefill-chunk-max` and `--prefill-chunk-min` (`--prefix-cache-entries` was also removed).
 - **Low `probeReadRate` (`< 3 GB/s`):** confirm the pack lives on the internal NVMe SSD, not an external drive or network share.
 

@@ -1,6 +1,6 @@
 # Choosing a pack, and running one bigger than your Mac's memory
 
-This page answers two questions: which pack suits your Mac, and when to stream a pack from the SSD (`--memory-budget-gb`). For launch commands see [usage](usage.md#recommended-launch); for exact memory per pack and context see [README, Memory](../README.md#memory).
+This page answers two questions: which pack suits your Mac, and when to stream a pack from the SSD (`--memory-budget-gb` / `--weight-budget-gb`). For launch commands see [usage](usage.md#recommended-launch); for exact memory per pack and context see [README, Memory](../README.md#memory).
 
 ## The short answer
 
@@ -61,10 +61,10 @@ Qwen, GLM, DeepSeek, Hy4-Flash, Mistral 5, and Step-5 are Mixture-of-Experts mod
 With `--memory-budget-gb <n[.d]>` (e.g. `46` or `45.5`, or **Memory budget (GiB)** in WebUI **Models** settings), `sushi` fits the entire load inside `n` GiB of total RAM: resident weights, speculative head, cached experts, streaming buffers, and planned serving/KV/vision overhead for all `--max-concurrent` slots. Uncached experts are read on demand from the SSD. Output is **byte-for-byte identical** to a resident load unless you enable lossy `--expert-cache-bias` or `--expert-pick-tolerance`.
 
 - **Bigger budget = faster:** more cached experts per layer means fewer SSD misses.
-- **Total RAM budgeting:** `sushi` deducts planned serving/KV/vision overhead automatically and sizes the expert cache from the remainder. By default it maximizes cached experts above the 512-row prefill arena; pass `--prefill-chunk-min 2048` to trade a few expert slots for wider prefill chunks, or combine `--memory-budget-gb 53 --weight-budget-gb 42` to reserve `11 GiB` for KV and prefill chunks. (`--ssd-budget-gb` is kept as a backwards-compatible alias for `--weight-budget-gb`.)
+- **Composable RAM & weight budgets:** `sushi` deducts planned serving/KV/vision overhead automatically and sizes the expert cache from the remainder. By default it maximizes cached experts above the 512-row prefill arena; pass `--prefill-chunk-min 2048` to trade a few expert slots for wider prefill chunks, or combine `--memory-budget-gb <M>` with `--weight-budget-gb <W>` (both `0.1..512.0` GiB in `0.1` steps, `W <= M`, e.g. `--memory-budget-gb 53 --weight-budget-gb 42`) to cap resident weights + expert cache + scratch so `M - W` (`11 GiB`) stays reserved for KV cache, prefill chunks, and concurrency. The WebUI **Models** panel exposes **Memory budget (GiB)**, **Weight budget (GiB)**, and a live stacked memory-bill bar previewing the split. Legacy whole-GiB `--ssd-budget-gb` is kept as an alias for `--weight-budget-gb` and cannot be combined with it.
 - **Fast internal SSD required:** streaming is read-only and stalls on slow/external drives.
 - **Vision while streaming:** off by default on Qwen and GLM (pass `--vision` to enable; ~0.6 GB on Qwen3.8 STQ-4bpw); **on by default** on DeepSeek-V4.1, Hy4-Flash, Mistral 5, and Step-5 (`--no-vision` reclaims it for expert cache).
-- If a budget cannot fit, `sushi` refuses the load and reports the largest `--memory-budget-gb` that fits under current limits and free RAM.
+- If a budget cannot fit, `sushi` refuses the load and reports the largest `--memory-budget-gb` (or minimum `--weight-budget-gb` when the weight cap binds) that fits under current limits and free RAM.
 
 ## Example setups
 

@@ -107,7 +107,7 @@ Two arms trading speed, memory, exactness, or distributed transport on the servi
 | `SUSHI_DSV41_TP_SP_INDEXER` | `src/dsv41/dsv41_model.zig`, `src/dsv41/dsv41_mla.zig`, `src/model.zig` | Unset: auto (on for TP chunks starting at 8,192+ tokens); `1`/`on`/`true` always on; anything else off (sharded indexer scoring + single gather) | per chunk |
 | `SUSHI_DS41_TP_LOGITS_DTYPE` | `src/dsv41/dsv41_mla.zig`, `src/model.zig` | TP logits dtype (`float32` default, `bf16`/`bfloat16`, `f16`/`float16`; note `DS41` spelling; hashed in TP config digest) | per chunk |
 | `SUSHI_M5_GREEDY_HEAD` | `src/mistral5/mistral5_model.zig`, `src/mistral5/arch.zig` | Default on (`0` opts out): enables the fast greedy output head on non-MTP Mistral 5 (`fast6_g1`/`fast8`, vocab 262,144; keyed in pipeline digest) | load |
-| `SUSHI_M5_NAX_MIN_ROWS` | `src/mistral5/mistral5_lossless_kernels.zig` (`naxMinRows`) | Row threshold (`8..64`, default `25`) to switch Mistral 5 ragged MoE batches onto the sorted INT8 NAX path | once |
+| `SUSHI_M5_NAX_MIN_ROWS` | `src/mistral5/mistral5_lossless_kernels.zig` (`naxMinRows`), `src/mistral5/arch.zig` | Row threshold (`8..64`, default `25`) to switch Mistral 5 ragged MoE batches onto the sorted INT8 NAX path (keyed in pipeline digest) | once |
 | `SUSHI_QSA_SCORE_SHEET_MB` | `src/qwen4/qwen4_qsa_select.zig` | QSA block-score sheet budget in MiB (default `256`); mirrored by the memory bill and logged when moved | once |
 
 ### Tensor Parallel & JACCL transport
@@ -189,17 +189,17 @@ Off by default (except capture head-row flags and correctness kill switches note
 
 ### Encoder (`bento`) diagnostics & tuning
 
-Public `src/encoder/` switches (see [encoder](encoder.md) and [engine-exl3-encoder](engine-exl3-encoder.md)).
+Public `src/bento/` switches (see [encoder](encoder.md) and [engine-exl3-encoder](engine-exl3-encoder.md)).
 
 | var | where | default → effect | read |
 |---|---|---|---|
-| `SUSHI_NO_GPU` | `src/encoder/metal_ctx.zig` | `1` disables encoder Metal backend (CPU fallback / skip GPU paths) | per call |
-| `SUSHI_ENCODER_CPU_HESSIAN`, `SUSHI_ENCODER_CPU_DOWN_PCT`, `SUSHI_ENCODER_NO_NAX`, `SUSHI_ENCODER_EXACT_FP32_DOWN`, `SUSHI_ENCODER_ALLOW_TF32`, `SUSHI_ENCODER_HESSIAN_MAX_ROWS` | `src/encoder/hessians.zig` | Hessian Gram backend (`1` Accelerate default, `0` Metal, `hybrid` split with `0..100`% CPU down banks), skip MPP (`NO_NAX=1`), FP32 down (`EXACT_FP32_DOWN=1`), opt-in MXFP4→BF16 down fast path (`ALLOW_TF32=1`), and max rows cap (`0` unlimited) | per source |
-| `SUSHI_ENCODER_PAIR1_INDIRECT_FB`, `SUSHI_ENCODER_PAIR1_LANES`, `SUSHI_ENCODER_PAIR1_SPHERE`, `SUSHI_ENCODER_PAIR1_WAVA`, `SUSHI_ENCODER_PAIR1_SCALE_FAST`, `SUSHI_ENCODER_PAIR1_FP16`, `SUSHI_ENCODER_PAIR1_BEAM`, `SUSHI_ENCODER_PAIR1_BEAM_COLD`, `SUSHI_ENCODER_SHARE_GATE_UP_SUH` | `src/encoder/metal_search.zig`, `src/encoder/mistral5_stq_pack.zig` | PAIR1 search overrides: indirect fallback (default on), single lane (`1`), polar sphere-pruned Viterbi at `n=56..64` (default on), FP-WAVA warmup window (`8..64` or `0` off), fast scale (default on), FP16 parents (`1`), beam width (`_BEAM` / `_BEAM_COLD` for `n<=40`), and shared gate/up SUH (`1`) | per search |
-| `SUSHI_ENCODER_SPEC1_PULL`, `SUSHI_ENCODER_SPEC1_WAVA`, `SUSHI_ENCODER_SPEC1_SCALE_FAST` | `src/encoder/metal_search.zig` | SPEC1 search overrides: 1D sorted pull (default on for `n>=96`), FP-WAVA warmup (`8..128` step 8, or `0` off), and fast scale (default on) | per search |
-| `SUSHI_M5_PROFILE`, `SUSHI_M5_FULL_PIN`, `SUSHI_M5_F64_FACTOR` | `src/encoder/mistral5_stq_pack.zig` | Mistral 5 STQ pack diagnostics: per-layer timing (`1`), 2-pass `full_pin_pass` search (`1`), and CPU `f64` Cholesky factoring (`1`; last two change `v3` resume key) | per pack |
-| `SUSHI_TUNE_PROFILE` | `src/encoder/tune_{dsv41,mistral5,trainer}.zig` | Non-null enables stage timing breakdowns in `bento tune` | per batch |
-| `SUSHI_ENCODER_STQ_LAYERS`, `SUSHI_ENCODER_HY4_LAYERS`, `SUSHI_ENCODER_DSV41_LAYERS`, `SUSHI_ENCODER_STEP5_LAYERS` | `src/encoder/cli.zig` | Layer subsets for timing runs (`<N>` first layers for Qwen4 STQ; `<L,L,...>` comma list for Hy4, DSv4.1, Step-5; omits config/index) | once |
+| `SUSHI_NO_GPU` | `src/bento/core/metal_ctx.zig` | `1` disables encoder Metal backend (CPU fallback / skip GPU paths) | per call |
+| `SUSHI_ENCODER_CPU_HESSIAN`, `SUSHI_ENCODER_CPU_DOWN_PCT`, `SUSHI_ENCODER_NO_NAX`, `SUSHI_ENCODER_EXACT_FP32_DOWN`, `SUSHI_ENCODER_ALLOW_TF32`, `SUSHI_ENCODER_HESSIAN_MAX_ROWS` | `src/bento/pipeline/hessians.zig` | Hessian Gram backend (`1` Accelerate default, `0` Metal, `hybrid` split with `0..100`% CPU down banks), skip MPP (`NO_NAX=1`), FP32 down (`EXACT_FP32_DOWN=1`), opt-in MXFP4→BF16 down fast path (`ALLOW_TF32=1`), and max rows cap (`0` unlimited) | per source |
+| `SUSHI_ENCODER_PAIR1_INDIRECT_FB`, `SUSHI_ENCODER_PAIR1_LANES`, `SUSHI_ENCODER_PAIR1_SPHERE`, `SUSHI_ENCODER_PAIR1_WAVA`, `SUSHI_ENCODER_PAIR1_SCALE_FAST`, `SUSHI_ENCODER_PAIR1_FP16`, `SUSHI_ENCODER_PAIR1_BEAM`, `SUSHI_ENCODER_PAIR1_BEAM_COLD`, `SUSHI_ENCODER_SHARE_GATE_UP_SUH` | `src/bento/codecs/metal_search.zig`, `src/bento/arch/mistral5_stq_pack.zig` | PAIR1 search overrides: indirect fallback (default on), single lane (`1`), polar sphere-pruned Viterbi at `n=56..64` (default on), FP-WAVA warmup window (`8..64` or `0` off), fast scale (default on), FP16 parents (`1`), beam width (`_BEAM` / `_BEAM_COLD` for `n<=40`), and shared gate/up SUH (`1`) | per search |
+| `SUSHI_ENCODER_SPEC1_PULL`, `SUSHI_ENCODER_SPEC1_WAVA`, `SUSHI_ENCODER_SPEC1_SCALE_FAST` | `src/bento/codecs/metal_search.zig` | SPEC1 search overrides: 1D sorted pull (default on for `n>=96`), FP-WAVA warmup (`8..128` step 8, or `0` off), and fast scale (default on) | per search |
+| `SUSHI_M5_PROFILE`, `SUSHI_M5_FULL_PIN`, `SUSHI_M5_F64_FACTOR` | `src/bento/arch/mistral5_stq_pack.zig` | Mistral 5 STQ pack diagnostics: per-layer timing (`1`), 2-pass `full_pin_pass` search (`1`), and CPU `f64` Cholesky factoring (`1`; last two change `v3` resume key) | per pack |
+| `SUSHI_TUNE_PROFILE` | `src/bento/tune/tune_{dsv41,mistral5,trainer}.zig` | Non-null enables stage timing breakdowns in `bento tune` | per batch |
+| `SUSHI_ENCODER_STQ_LAYERS`, `SUSHI_ENCODER_HY4_LAYERS`, `SUSHI_ENCODER_DSV41_LAYERS`, `SUSHI_ENCODER_STEP5_LAYERS` | `src/bento/cli.zig` | Layer subsets for timing runs (`<N>` first layers for Qwen4 STQ; `<L,L,...>` comma list for Hy4, DSv4.1, Step-5; omits config/index) | once |
 
 ## Microbenches
 
@@ -217,6 +217,7 @@ Load-time meters run inside `sushi`; test-gated meters skip when unset.
 | `SUSHI_AFFINE_INT8_BENCH` | `src/affine_int8_nax.zig` | Non-null runs the `affine_int8_nax` A/B/B/A microbench test | test |
 | `SUSHI_VISION_Q8_REPORT` | `src/dsv41/dsv41_vision.zig`, `src/dsv41/dsv41_thought_point.zig` | Non-null prints requantized DeepSeek vision tower cosine/timing report | test |
 | `SUSHI_DSV41_ENGRAM_REUSE` | `src/dsv41/dsv41_engram.zig` | `<u32 tokens file>` reports Engram row-cache hit rate by capacity over a token stream | test |
+| `SUSHI_RUN_TUNE_BENCH` | `src/bento/tune/tune_{m5_nax,nax,ops}.zig` | `1` runs the print-only Bento tune GPU/NAX microbenchmark tests (skipped by default) | test |
 
 ## Test & build seams
 
@@ -254,7 +255,7 @@ All read only in `test` blocks (tests skip when unset).
 
 | var | where | purpose |
 |---|---|---|
-| `SUSHI_MODELS_DIR` | `src/test_models.zig`, `src/encoder/{calib,capture,pack,slice}.zig` | Real-pack root (`${SUSHI_MODELS_DIR:-~/.sushi/models}`); engine serving never reads it |
+| `SUSHI_MODELS_DIR` | `src/test_models.zig`, `src/bento/core/{calib,pack}.zig`, `src/bento/arch/qwen4_{capture,slice}.zig` | Real-pack root (`${SUSHI_MODELS_DIR:-~/.sushi/models}`); engine serving never reads it |
 | `SUSHI_CONTRACT_FIXTURE` | `src/cooler_contract_test.zig` | Comma-separated fixture env filter (e.g. `QWEN4_STQ_TINY,DSV41_STQ_TINY`) for Cooler contract cells |
 | `QWEN4_STQ_TINY`, `QWEN4_BF16_TINY`, `QWEN4_TEST_MODEL` | `src/qwen4/qwen4_contract.zig`, `src/cooler_*_test.zig`, `src/qwen4/qwen4_*_test.zig` | Tiny Qwen4 packs and real-pack cut (`QWEN4_TEST_MODEL` requires `-Dfixture-cut=true`) |
 | `QWEN4_FIXTURE`, `QWEN4_FIXTURE_BF16`, `QWEN4_FIXTURE_VISION`, `QWEN4_FIXTURE_ROWS`, `QWEN4_ROWS_OLD`, `QWEN4_TEST_HF_MODEL`, `QWEN4_TEST_PREFIX_TOKENS`, `QWEN4_YARN_FIXTURES` | `src/qwen4/qwen4_fixture_test.zig`, `src/mrope.zig` | Qwen4 oracle fixtures, HF source dir, per-row cos/margin logging, and YaRN fixtures |
@@ -263,12 +264,12 @@ All read only in `test` blocks (tests skip when unset).
 | `DSV41_TINY`, `DSV41_STQ_TINY`, `DSV41_STQ_TINY_PM`, `DSV41_STQ_TINY_ADAPTIVE`, `DSV41_EPI_TINY`, `DSV41_INDEX_SCANS` | `src/dsv41/dsv41_{contract,generate_test,model_test,kernels_test}.zig`, `src/cooler_*_test.zig` | Tiny DeepSeek-V4.1 packs (`BF16`, `STQ`, post-move, adaptive, epilogue) and long-context index scans |
 | `SUSHI_DSV41_REAL_PACK`, `SUSHI_DSV41_PROBE_AT`, `SUSHI_DSV41_PROBE_WIDTH`, `SUSHI_DSV41_PROBE_TEXT`, `SUSHI_DSV41_PROBE_VERBOSE`, `SUSHI_DSV41_REAL_USAGE` | `src/dsv41/dsv41_generate_test.zig`, `src/dsv41/dsv41_stream.zig` | Real-pack width parity probe (`AT` default `17`, `WIDTH` default `4`, `TEXT` file, `VERBOSE` prints diffs) and expert usage dir |
 | `SUSHI_DSV41_STQ_ROUTER_SCALE`, `SUSHI_DSV41_CED_REPORT`, `SUSHI_DSV41_STQ_REPORT`, `SUSHI_DSV41_CENSUS_TRACE` | `src/dsv41/dsv41_{stream,pipelines,model_test,generate_test}.zig` | Router scale perturbation for near-tie parity tests (keyed in Cooler pipeline scope) and diagnostic test prints |
-| `DSV41_STQ_SRC`, `DSV41_RT_PACK`, `DSV41_RT_SRC`, `DSV41_RT_PLAN`, `DSV41_RT_CAPTURE`, `DSV41_RT_LAYER`, `SUSHI_DSV41_CONVERT_OUT`, `SUSHI_DSV41_RT_REPORT` | `src/encoder/dsv41.zig`, `src/dsv41/dsv41_exl3_real_test.zig` | DeepSeek-V4.1 encoder convert/round-trip fixtures, kept output dir, and report toggle |
-| `HY4_BF16_TINY`, `HY4_BF16_TINY_STQ`, `HY4_STQ_TINY`, `SUSHI_HY4_ATTN_TRACE`, `SUSHI_HY4_SSD_TRACE`, `HY4_STQ_DIAG`, `HY4_VISION_DIAG`, `SUSHI_PLAN_AUDIT` | `src/hy4flash/hy4_*.zig`, `src/encoder/hy4.zig` | Tiny Hy4-Flash packs, test diagnostics, and TSV plan-audit output (`SUSHI_PLAN_AUDIT=<abs file>`) |
-| `STEP5_BF16_TINY`, `STEP5_BF16_TINY_STQ`, `STEP5_BF16_TINY_MTP`, `STEP5_STQ_TINY`, `STEP5_REAL_SHARDS` | `src/step5/step5_*.zig`, `src/encoder/{step5,vision_affine}.zig` | Tiny Step-5 fixtures (`BF16`, 128-grid STQ-geometry, `MTP`, `STQ`) and optional real checkpoint shard dir |
+| `DSV41_STQ_SRC`, `DSV41_RT_PACK`, `DSV41_RT_SRC`, `DSV41_RT_PLAN`, `DSV41_RT_CAPTURE`, `DSV41_RT_LAYER`, `SUSHI_DSV41_CONVERT_OUT`, `SUSHI_DSV41_RT_REPORT` | `src/bento/arch/dsv41.zig`, `src/dsv41/dsv41_exl3_real_test.zig` | DeepSeek-V4.1 encoder convert/round-trip fixtures, kept output dir, and report toggle |
+| `HY4_BF16_TINY`, `HY4_BF16_TINY_STQ`, `HY4_STQ_TINY`, `SUSHI_HY4_ATTN_TRACE`, `SUSHI_HY4_SSD_TRACE`, `HY4_STQ_DIAG`, `HY4_VISION_DIAG`, `SUSHI_PLAN_AUDIT` | `src/hy4flash/hy4_*.zig`, `src/bento/arch/hy4.zig` | Tiny Hy4-Flash packs, test diagnostics, and TSV plan-audit output (`SUSHI_PLAN_AUDIT=<abs file>`) |
+| `STEP5_BF16_TINY`, `STEP5_BF16_TINY_STQ`, `STEP5_BF16_TINY_MTP`, `STEP5_STQ_TINY`, `STEP5_REAL_SHARDS` | `src/step5/step5_*.zig`, `src/bento/arch/step5.zig`, `src/bento/codecs/vision_affine.zig` | Tiny Step-5 fixtures (`BF16`, 128-grid STQ-geometry, `MTP`, `STQ`) and optional real checkpoint shard dir |
 | `MISTRAL5_TINY`, `SUSHI_MISTRAL5_NANO_REF_DIR`, `SUSHI_MISTRAL5_FLASH_REF_DIR` | `src/mistral5/mistral5_{contract,load}.zig`, `src/cooler_late_test.zig` | Tiny Mistral 5 consolidated checkpoint and optional reference index dirs |
 | `MIMO_V2_MODEL`, `MIMO_V2_SOURCE`, `MIMO_V2_FIXTURE`, `MIMO_VISION_ORACLE`, `MIMO_STREAM_FIXTURE`, `MIMO_SLICED_REAL_FIXTURE`, `MIMO_SLICED_OUTPUT`, `MIMO_PACK_REFERENCE`, `SUSHI_KVQ_PARITY_TRACE`, `SUSHI_MIMO_VISION_DIAG`, `SUSHI_EXL3_PARITY_TRACE` | `src/mimo2/mimo_*.zig`, `src/exl3/trunk_gemm.zig` | MiMo packs, fixtures, and parity/vision test trace prints |
-| `SUSHI_ENCODER_REAL_MODEL`, `ENCODER_SLICE_OUT`, `ENCODER_SLICE_LAYERS`, `ENCODER_SLICE_EXPERTS`, `SUSHI_ENCODER_STQ_KEEP_DIR`, `SUSHI_TEST_WIKITEXT_DIR`, `SUSHI_ENCODER_BF16_DIFF`, `SUSHI_ENCODER_TEST_LOG` | `src/encoder/{capture,slice,calib}.zig` | Encoder real-model test opt-in, slice generator inputs, offline wikitext cache, and test diagnostics |
+| `SUSHI_ENCODER_REAL_MODEL`, `ENCODER_SLICE_OUT`, `ENCODER_SLICE_LAYERS`, `ENCODER_SLICE_EXPERTS`, `SUSHI_ENCODER_STQ_KEEP_DIR`, `SUSHI_TEST_WIKITEXT_DIR`, `SUSHI_ENCODER_BF16_DIFF`, `SUSHI_ENCODER_TEST_LOG` | `src/bento/arch/qwen4_{capture,slice,trunk_stq}.zig`, `src/bento/core/calib.zig` | Encoder real-model test opt-in, slice generator inputs, offline wikitext cache, and test diagnostics |
 | `SUSHI_MEMORY_AUDIT_MODEL`, `SUSHI_TOKENIZER_PARITY_FIXTURE`, `SUSHI_KV_OFFLOAD_FUZZ_ITERS` | `src/billing/bills_test.zig`, `src/model_load/streaming.zig`, `src/text/tokenizer_test.zig`, `src/kv_offload_gpu_test.zig` | Memory-bill audit pack, tokenizer parity fixture, and KV offload GPU fuzz iteration count (default `256`) |
 | `SUSHI_TEMPLATE_DIFF`, `SUSHI_TEMPLATE_DIFF_START`, `SUSHI_TEMPLATE_ORACLE_DUMP` | `src/template/template.zig`, `src/template_oracle_test.zig` | Differential and oracle template corpus capture (`tests/template_differential.py`, `tests/dump_template_oracle.py`) |
 | `SUSHI_VQMM_PARITY_DEBUG`, `REPLAY_DUMP_SOFT`, `SUSHI_NO_SUCH_DIAG_SWITCH_PROBE` | `src/verify_qmm.zig`, `src/tool_traffic_replay_test.zig`, `src/trunk_test.zig` | Extra unit-test debug prints and `diagEnvOnCached` self-probe |

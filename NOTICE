@@ -790,7 +790,7 @@ and they are listed because they made that work possible.
 
   * turboderp/exllamav3 (MIT), the EXL3 format. `src/exl3/` re-implements the
     16x16 trellis packing, the MCG and MUL1 decodes, the tensor-core permutation
-    and the suh/svh Hadamard from that reference. `src/encoder/` re-implements
+    and the suh/svh Hadamard from that reference. `src/bento/` re-implements
     the quantizer procedure in `modules/quant/exl3_lib/quantize.py`: block-RMS
     regularize, the 0.025 diagonal damping, 16-row block LDL, reverse LDLQ and
     the golden-section global scale folded into suh. The tile search is our own

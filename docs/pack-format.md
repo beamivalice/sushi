@@ -219,11 +219,12 @@ MiMo packs may store any subset of `self_attn.o_proj`, `lm_head`, and `model.emb
 
 ### Mistral 5 (`mistral5_lossless_v1` & `mistral5_stq_v1`)
 
-In `params.json`, `sushi_mistral5_pack` records `pack_version = 1`, `format` (`"mistral5_lossless_v1"` or
-`"mistral5_stq_v1"`), `trunk_codec` (`fast6_g1` default or `fast8`), `output_codec` (`fast8` default in lossless,
-`fast6_g1` in STQ, or `bf16`), `embedding_codec` (`fast8` default in lossless, `fast6_g1` in STQ), `vision_codec`
-(`fast8` or `bf16`; `fast6_g1` refused), `expert_format` (`"mxfp4"` or `"pair1"`), optional `hybrid_probe`,
-`prune_mode` (`per_expert` or `per_layer`), and `block32_only`. Without `sushi_mistral5_pack`, the loader reads the raw
+In `params.json`, `sushi_mistral5_pack` records `pack_version = 1`, `format` (`"mistral5_lossless_v1"` — `:lossless`
+pack alias — or `"mistral5_stq_v1"`), `trunk_codec` (`fast6_g1` default or `fast8`), `output_codec` (`fast8` default in
+lossless, `fast6_g1` in STQ, or `bf16`), `embedding_codec` (`fast8` default in lossless, `fast6_g1` in STQ),
+`vision_codec` (`fast8` or `bf16`; `fast6_g1` refused), `expert_format` (`"mxfp4"` or `"pair1"`), optional
+`hybrid_probe`, `prune_mode` (`per_expert` or `per_layer`), and `block32_only`. Both formats load on Sushi Cooler and
+are accepted by `libsushi_engine.dylib` (`guest = true`). Without `sushi_mistral5_pack`, the loader reads the raw
 consolidated checkpoint.
 
 - **Dense codecs (`sm64_fwht128_v1` along K, `G = K / 128`, no bias):** multiply codes by scale, apply normalized

@@ -130,7 +130,7 @@ Guarded by `tests/test_arch_drop.sh` (`step5` in `DROPPABLE`) and AST lints (`me
 - **Host-tier (MLX-free):** `step5_config.zig`, `step5_census.zig`, `step5_chat.zig`, `step5_flags.zig`, `step5_bill.zig`, `step5_slab_layout.zig`, `step5_fixtures.zig`.
 - **Cooler Kernels (`metallib.zig`):** `step5_norm.zig`, `step5_rope.zig`, `step5_index.zig`, `step5_attn.zig`, `step5_route.zig`, `step5_kv.zig`, `step5_expert_mv.zig`, `step5_vision.zig`.
 - **Runtime & Static Bill:** `arch.zig`, `step5_model.zig`, `step5_forward.zig`, `step5_stq.zig`, `step5_embed.zig`, `step5_store.zig`, `step5_state.zig`, `step5_load.zig`, `step5_media.zig`, `step5_plan.zig`, `step5_sample_plan.zig`, `step5_encode_plan.zig`, `step5_held.zig`, `step5_prefix.zig`, `step5_offload.zig`, `step5_sched.zig`, `step5_mtp.zig`, `step5_drafter.zig`, `step5_drafter_head.zig`, `step5_contract.zig`, `ubench.zig`, `arch_tests.zig`, `step5_*_test.zig`.
-- **Calibration, KLD & Encoder:** `step5_layer_major.zig`, `step5_kld_capture.zig`, `src/encoder/step5.zig`, `src/encoder/vision_affine.zig`, `tests/test_step5_pack_recipe.sh`.
+- **Calibration, KLD & Encoder:** `step5_layer_major.zig`, `step5_kld_capture.zig`, `src/bento/arch/step5.zig`, `src/bento/codecs/vision_affine.zig`, `tests/test_step5_pack_recipe.sh`.
 
 ---
 
