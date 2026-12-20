@@ -192,6 +192,9 @@ pub const HotPrefixCache = struct {
     /// every turn of an agent conversation — gains one checkpoint per turn for
     /// the life of the session. 0 = unlimited.
     ssm_checkpoint_max: u32 = 0,
+    /// The arch's row sharing between an entry's checkpoints (`prefix_arch.leanPoints`), run on every
+    /// list a commit gives an entry; null where each checkpoint holds its own rows.
+    lean_points: ?prefix_arch.LeanPoints = null,
     /// The next commit's `Entry.end_note`, set by the committer right before it; `takeCommitMeta` consumes it.
     commit_end_note: []const u8 = "",
     /// The next commit's SSD restore source (`LookupResult.disk_restore`); `takeCommitMeta` consumes it.
@@ -948,6 +951,24 @@ test "HotPrefixCache: commit insert path tracks ssm_checkpoints_cap on OOM compa
     const e = &hc.entries.items[0];
     try testing.expectEqual(@as(usize, 2), e.ssm_checkpoints.?.len);
     try testing.expectEqual(@as(usize, 4), e.ssm_checkpoints_cap);
+}
+
+test "highestCoveringCheckpoint: skips dangling lean checkpoints with no row holder above" {
+    var dummy_layer = [_]trunk_mod.SSMCacheEntrySnapshot{.{ .conv_state = .{ .ctx = null }, .ssm_state = .{ .ctx = null }, .initialized = false }};
+    const dangling = [_]trunk_mod.SSMCheckpoint{
+        .{ .pos = 560, .layers = &dummy_layer, .lean = true },
+    };
+    try testing.expect(prefix_cache_index.highestCoveringCheckpoint(&dangling, 600) == null);
+    const trailing_released = [_]trunk_mod.SSMCheckpoint{
+        .{ .pos = 560, .layers = &dummy_layer, .lean = true },
+        .{ .pos = 680, .layers = &dummy_layer, .released = true, .lean = false },
+    };
+    try testing.expect(prefix_cache_index.highestCoveringCheckpoint(&trailing_released, 600) == null);
+    const backed = [_]trunk_mod.SSMCheckpoint{
+        .{ .pos = 560, .layers = &dummy_layer, .lean = true },
+        .{ .pos = 680, .layers = &dummy_layer, .lean = false },
+    };
+    try testing.expectEqual(@as(usize, 560), prefix_cache_index.highestCoveringCheckpoint(&backed, 600).?.pos);
 }
 
 test "kvp budget: stepped restore hands eviction protection to the request pin" {

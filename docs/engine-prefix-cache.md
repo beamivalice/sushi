@@ -57,7 +57,7 @@ Pure policy (`src/prefix_policy.zig`) and wire format (`src/disk_format.zig`) ar
 - **Seat selection (`src/arch/prefix_controller.zig`)**: `take(views)` picks the free seat continuing the prompt furthest (`Turn.ownFrom`, ties to most recently used), else an unparked seat, else the LRU parked seat (flushed to SSD before reuse). `release(views, spare)` evicts the LRU parked seat, sparing the waiting prompt's continuation seat until last.
 - **Whole-state split-row tiers (`setDiskGrownSpec`, `points_hold_state = true`)**:
   - `dsv41` (Cooler), `hy4flash`, `step5`: `row_span = 8192` (`g<n>.safetensors` append-only row segments + small per-point `s<pos>.safetensors`).
-  - `mistral5`: `checkpoint_stride = 4096` (`checkpointMax = 1` detached point + incoming), `points_hold_state = true`.
+  - `mistral5`: `checkpoint_stride = 4096`, `points_hold_state = true`; a prefill holds `checkpointMax = 1` detached point + incoming, a RAM entry up to `entry_checkpoint_cap = 8` with [lean points](#lean-points).
   - When `--kv-offload on` is active, `dsv41`, `step5`, `mistral5`, and `qwen4` set `disk.kvp_required = true`, zeroing offloaded KV row divisors in `g*` (keeping only RAM-resident indexer/state rows in `g*` / `s*`) and requiring a valid v13 `.kvp` sidecar for restore.
 
 <a id="basics"></a>
@@ -83,6 +83,9 @@ Pure policy (`src/prefix_policy.zig`) and wire format (`src/disk_format.zig`) ar
 ## Candidate ranking, trimming, and eviction
 
 - **Ranking**: hybrid entries rank by restorable checkpoint position (`findBestRestorableMatch` / `bestHybridMatch`), ringed entries by `ringRestore`. A 0-row lookup is not a use (preserves LRU recency and drops admission protection).
+- <a id="lean-points"></a>**Lean points (`SSMCheckpoint.lean`, `PrefixTraits.lean_points`, `entry_checkpoint_max`)**: where a point holds its whole state, rows included (`mistral5`), an entry holds the rows once, on its newest point. Every commit strips them off the points below (`leanPointsCapAlloc`), which keep the fixed state and restore with the first row holder above them (`mistral5_prefix.restoreEntry`), so a request that extends a conversation (a client's next-message prediction, a title) does not take the only point the next real turn restores from.
+  - A lean point with no row holder above it is freed, and one is never written to SSD (`kv_disk_persist.filterLean`).
+  - Its rows may come from a later run than its fixed state: the hybrid non-bit-identity of [Core invariants](#basics) applies.
 - **Longer tier wins**: SSD beats RAM when its restorable position exceeds RAM by `MIN_DISK_ADVANTAGE_TOKENS` (256).
 - **Cooler commit shrink**: when `hc.ram_enabled` is true, `prefix_ops.shrinkForCommit` trims trunk KV (`KVCache.shrinkToRows`) and MTP head KV/QSA before QSA handoff so entries bill used rows, not reservations; skipped under default SSD-only (`!hc.ram_enabled`). QSA handoff (`attachQsaHistoryToLatestMode`) is all-or-nothing.
 - **Trimming before eviction**:
