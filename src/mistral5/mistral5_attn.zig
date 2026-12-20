@@ -12,13 +12,24 @@ const idx = @import("mistral5_index.zig");
 pub const fp8_row_bytes: c_int = 528;
 pub const bf16_row_bytes: c_int = 1024;
 
-fn metaDecl(comptime slab: bool) []const u8 {
-    return if (slab)
-        \\uint visible=uint(meta[0])+t+1u, n=min(visible,2048u);
-        \\uint mode=uint(meta[1]), lut_off=uint(meta[2]), max_pages=uint(meta[3]), n_slabs=uint(meta[4]);
-    else
-        \\uint visible=uint(start[0])+t+1u, n=min(visible,2048u);
+fn metaDecl(comptime slab: bool, comptime batch: bool) []const u8 {
+    if (slab) return
+    \\uint visible=uint(meta[0])+t+1u, n=min(visible,2048u);
+    \\uint mode=uint(meta[1]), lut_off=uint(meta[2]), max_pages=uint(meta[3]), n_slabs=uint(meta[4]);
     ;
+    if (batch) return
+    \\int4 _bm=reinterpret_cast<const device int4*>(meta)[t];
+    \\uint _slot=uint(_bm.x), visible=uint(_bm.y), n=min(visible,2048u), _ids_t=uint(_bm.z);
+    \\const device uchar* cache=_slot==0u?cache0:_slot==1u?cache1:_slot==2u?cache2:_slot==3u?cache3:_slot==4u?cache4:_slot==5u?cache5:_slot==6u?cache6:cache7;
+    \\const device int* ids=_slot==0u?ids0:_slot==1u?ids1:_slot==2u?ids2:_slot==3u?ids3:_slot==4u?ids4:_slot==5u?ids5:_slot==6u?ids6:ids7;
+    ;
+    return
+    \\uint visible=uint(start[0])+t+1u, n=min(visible,2048u);
+    ;
+}
+
+fn idsRowExpr(comptime batch: bool) []const u8 {
+    return if (batch) "_ids_t" else "t";
 }
 
 fn rowPtrExpr(comptime slab: bool, comptime row_var: []const u8, comptime fp8_expr: []const u8) []const u8 {
@@ -29,6 +40,7 @@ fn rowPtrExpr(comptime slab: bool, comptime row_var: []const u8, comptime fp8_ex
 
 fn batchedRowLoopHead(
     comptime slab: bool,
+    comptime batch: bool,
     comptime lo_expr: ?[]const u8,
     comptime hi_expr: []const u8,
     comptime step_expr: []const u8,
@@ -36,12 +48,13 @@ fn batchedRowLoopHead(
 ) []const u8 {
     const init_p = if (lo_expr) |lo| lo ++ "+sg" else "sg";
     const delta_p = if (lo_expr) |lo| "(p-" ++ lo ++ ")" else "p";
+    const ir = idsRowExpr(batch);
     if (slab) {
         return "uint pick_pr=0xffffffffu;\n" ++
             "for(uint p=" ++ init_p ++ ";p<" ++ hi_expr ++ ";p+=" ++ step_expr ++ ") {\n" ++
             "    uint offset=(" ++ delta_p ++ "/" ++ step_expr ++ ")%32u;\n" ++
             "    if(!offset && p+lane*" ++ step_expr ++ "<" ++ hi_expr ++ ") {\n" ++
-            "        int raw_id=(mode==0u && visible<=2048u) ? int(p+lane*" ++ step_expr ++ ") : ids[size_t(t)*2048u+p+lane*" ++ step_expr ++ "];\n" ++
+            "        int raw_id=(mode==0u && visible<=2048u) ? int(p+lane*" ++ step_expr ++ ") : ids[size_t(" ++ ir ++ ")*2048u+p+lane*" ++ step_expr ++ "];\n" ++
             "        pick_pr=m5_slab_resolve_id(page_lut,raw_id,visible,mode,lut_off,max_pages,n_slabs," ++ fp8_expr ++ ");\n" ++
             "    }\n" ++
             "    uint pr=simd_broadcast(pick_pr,offset);\n" ++
@@ -52,13 +65,13 @@ fn batchedRowLoopHead(
         "uint pick=0;\n" ++
         "for(uint p=" ++ init_p ++ ";p<" ++ hi_expr ++ ";p+=" ++ step_expr ++ ") {\n" ++
         "    uint offset=(" ++ delta_p ++ "/" ++ step_expr ++ ")%32u;\n" ++
-        "    if(!offset && visible>2048u && p+lane*" ++ step_expr ++ "<" ++ hi_expr ++ ") pick=uint(ids[size_t(t)*2048u+p+lane*" ++ step_expr ++ "]);\n" ++
+        "    if(!offset && visible>2048u && p+lane*" ++ step_expr ++ "<" ++ hi_expr ++ ") pick=uint(ids[size_t(" ++ ir ++ ")*2048u+p+lane*" ++ step_expr ++ "]);\n" ++
         "    uint j=visible<=2048u ? p : simd_broadcast(pick,offset);\n" ++
         "    if(j>=visible) continue;\n" ++
         "    const device uchar* row_base=" ++ rowPtrExpr(false, "j", fp8_expr) ++ ";";
 }
 
-fn storeSource(comptime slab: bool) []const u8 {
+fn storeSource(comptime slab: bool, comptime batch: bool) []const u8 {
     const row_setup = if (slab)
         \\uint start_row=uint(meta[0]), n_slabs=uint(meta[2]);
         \\uint abs_row=start_row+t;
@@ -68,6 +81,10 @@ fn storeSource(comptime slab: bool) []const u8 {
         \\int slab_i=phys_pages[page_id-start_page];
         \\if (slab_i<0 || uint(slab_i)>=n_slabs) return;
         \\device uchar* row_base=slab_pool+size_t(uint(slab_i))*16384u+size_t(sub_row)*(FP8 ? 528u : 1024u);
+    else if (batch)
+        \\uint _slot=uint(meta[t*2u]), _dst_row=uint(meta[t*2u+1u]);
+        \\device uchar* cache=_slot==0u?slot0:_slot==1u?slot1:_slot==2u?slot2:_slot==3u?slot3:_slot==4u?slot4:_slot==5u?slot5:_slot==6u?slot6:slot7;
+        \\device uchar* row_base=cache+size_t(_dst_row)*(FP8 ? 528u : 1024u);
     else
         \\device uchar* row_base=cache+size_t(start[0]+t)*(FP8 ? 528u : 1024u);
     ;
@@ -97,18 +114,18 @@ fn storeSource(comptime slab: bool) []const u8 {
     ;
 }
 
-fn onlineSource(comptime slab: bool) []const u8 {
+fn onlineSource(comptime slab: bool, comptime batch: bool) []const u8 {
+    const ir = idsRowExpr(batch);
     const loop_head = if (slab)
-        batchedRowLoopHead(true, "lo", "hi", "stride", "FP8")
+        batchedRowLoopHead(true, batch, "lo", "hi", "stride", "FP8")
     else
-        \\for(uint p=lo+sg;p<hi;p+=stride) {
-        \\    uint j=visible<=2048u ? p : uint(ids[size_t(t)*2048u+p]);
-        \\    if(j>=visible) continue;
-        \\    const device uchar* row_base=cache+size_t(j)*(FP8 ? 528u : 1024u);
-    ;
+        "for(uint p=lo+sg;p<hi;p+=stride) {\n" ++
+            "    uint j=visible<=2048u ? p : uint(ids[size_t(" ++ ir ++ ")*2048u+p]);\n" ++
+            "    if(j>=visible) continue;\n" ++
+            "    const device uchar* row_base=cache+size_t(j)*(FP8 ? 528u : 1024u);";
     return
     \\uint tid=thread_position_in_threadgroup.x, lane=tid%32, sg=tid/32;
-    ++ "\n" ++ metaDecl(slab) ++ "\n" ++
+    ++ "\n" ++ metaDecl(slab, batch) ++ "\n" ++
         \\uint chunk=(stride==8u) ? n : (n+15u)/16u, lo=sp*chunk, hi=stride==8 ? n : min(n,lo+chunk);
         \\size_t base=size_t(t)*size_t(N_HEADS)*256u+size_t(h)*256u;
         \\float query[8], acc[8]={};
@@ -179,19 +196,19 @@ fn attentionMerge(
     ;
 }
 
-fn attentionSingle(comptime slab: bool) []const u8 {
+fn attentionSingle(comptime slab: bool, comptime batch: bool) []const u8 {
     return
     \\uint h=threadgroup_position_in_grid.x, t=threadgroup_position_in_grid.y;
     \\const uint stride=8, sp=0;
-    ++ "\n" ++ onlineSource(slab) ++ "\n" ++ attentionMerge("m", "z", "acc", "base");
+    ++ "\n" ++ onlineSource(slab, batch) ++ "\n" ++ attentionMerge("m", "z", "acc", "base");
 }
 
 // Share each FP8 KV row load and decode across 2 query heads.
-fn attentionGroup2(comptime slab: bool) []const u8 {
+fn attentionGroup2(comptime slab: bool, comptime batch: bool) []const u8 {
     return
     \\uint h0=threadgroup_position_in_grid.x*2u, t=threadgroup_position_in_grid.y;
     \\uint tid=thread_position_in_threadgroup.x, lane=tid%32, sg=tid/32;
-    ++ "\n" ++ metaDecl(slab) ++ "\n" ++
+    ++ "\n" ++ metaDecl(slab, batch) ++ "\n" ++
         \\size_t base=(size_t(t)*size_t(N_HEADS)+h0)*256u;
         \\bfloat16_t query[2][8];
         \\float values[2][8]={}, peaks[2], masses[2]={};
@@ -201,7 +218,7 @@ fn attentionGroup2(comptime slab: bool) []const u8 {
         \\    for(uint i=0;i<8;i++) query[r][i]=q[base+r*256u+lane+32*i];
         \\    peaks[r]=-INFINITY;
         \\}
-    ++ "\n" ++ batchedRowLoopHead(slab, null, "n", "8u", "true") ++ "\n" ++
+    ++ "\n" ++ batchedRowLoopHead(slab, batch, null, "n", "8u", "true") ++ "\n" ++
         \\    const device uchar* row=row_base+lane;
         \\    const device float* scales=reinterpret_cast<const device float*>(row_base+512u);
         \\    float k0=scales[0], k1=scales[1];
@@ -237,11 +254,12 @@ fn attentionGroup2(comptime slab: bool) []const u8 {
     ;
 }
 
-fn smat16Resolve(comptime slab: bool, comptime p_expr: []const u8, comptime slot_expr: []const u8) []const u8 {
+fn smat16Resolve(comptime slab: bool, comptime batch: bool, comptime p_expr: []const u8, comptime slot_expr: []const u8) []const u8 {
+    const ir = idsRowExpr(batch);
     if (slab) {
-        return "    idx_tg[" ++ slot_expr ++ "][tid]=(" ++ p_expr ++ "<n) ? m5_slab_resolve(page_lut,ids,t," ++ p_expr ++ ",visible,mode,lut_off,max_pages,n_slabs,true) : 0xffffffffu;";
+        return "    idx_tg[" ++ slot_expr ++ "][tid]=(" ++ p_expr ++ "<n) ? m5_slab_resolve(page_lut,ids," ++ ir ++ "," ++ p_expr ++ ",visible,mode,lut_off,max_pages,n_slabs,true) : 0xffffffffu;";
     }
-    return "    uint j=(" ++ p_expr ++ "<n) ? (visible<=2048u ? " ++ p_expr ++ " : uint(ids[size_t(t)*2048u+" ++ p_expr ++ "])) : 0xffffffffu;\n" ++
+    return "    uint j=(" ++ p_expr ++ "<n) ? (visible<=2048u ? " ++ p_expr ++ " : uint(ids[size_t(" ++ ir ++ ")*2048u+" ++ p_expr ++ "])) : 0xffffffffu;\n" ++
         "    idx_tg[" ++ slot_expr ++ "][tid]=(j<visible) ? j : 0xffffffffu;";
 }
 
@@ -249,12 +267,12 @@ fn smat16Resolve(comptime slab: bool, comptime p_expr: []const u8, comptime slot
 // Warps 0..3 load K and warps 4..7 load V concurrently as 16B uint4 (1 row/thread, overlapping
 // V DRAM latency with K-MMA + softmax), raw E4M3->half4 decode for K (scale folded in FP32
 // after QK), 128-thread parallel softmax (1 thread per (head, key)), double-buffered idx_tg.
-fn attentionSmat16(comptime slab: bool) []const u8 {
+fn attentionSmat16(comptime slab: bool, comptime batch: bool) []const u8 {
     return
     \\uint h0=threadgroup_position_in_grid.x*16u, t=threadgroup_position_in_grid.y;
     \\uint tid=thread_position_in_threadgroup.x, lane=tid&31u, sg=tid>>5u;
     \\uint sg_h=sg&1u, sg_d=sg>>1u;
-    ++ "\n" ++ metaDecl(slab) ++ "\n" ++
+    ++ "\n" ++ metaDecl(slab, batch) ++ "\n" ++
         \\size_t base=(size_t(t)*size_t(N_HEADS)+h0)*256u;
         \\constexpr uint KV_STRIDE=264u, S_STRIDE=8u, S_D=8u*S_STRIDE, S_H=4u*S_D;
         \\constexpr uint P_STRIDE=8u, P_H=8u*P_STRIDE;
@@ -294,7 +312,7 @@ fn attentionSmat16(comptime slab: bool) []const u8 {
         \\    z_tg[tid]=0.0f;
         \\}
         \\if(tid<8u) {
-    ++ "\n" ++ smat16Resolve(slab, "tid", "0") ++ "\n" ++
+    ++ "\n" ++ smat16Resolve(slab, batch, "tid", "0") ++ "\n" ++
         \\}
         \\threadgroup_barrier(mem_flags::mem_threadgroup);
         \\uint row_i=((lane>>2u)&4u)|((lane>>1u)&3u);
@@ -358,7 +376,7 @@ fn attentionSmat16(comptime slab: bool) []const u8 {
         \\    uint nxt=cur^1u;
         \\    if(tid<8u) {
         \\        uint p=p0+8u+tid;
-    ++ "\n    " ++ smat16Resolve(slab, "p", "nxt") ++ "\n" ++
+    ++ "\n    " ++ smat16Resolve(slab, batch, "p", "nxt") ++ "\n" ++
         \\    }
         \\    if(is_v) {
         \\        float vsc=sc*256.0f;
@@ -394,17 +412,17 @@ fn attentionSmat16(comptime slab: bool) []const u8 {
     ;
 }
 
-fn attentionSource(comptime slab: bool) []const u8 {
+fn attentionSource(comptime slab: bool, comptime batch: bool) []const u8 {
     return
     \\alignas(16) threadgroup uint4 tg_mem[428];
     \\if(FP8 && threadgroups_per_grid.x*16u==uint(N_HEADS)) {
-    ++ "\n" ++ attentionSmat16(slab) ++ "\n" ++
+    ++ "\n" ++ attentionSmat16(slab, batch) ++ "\n" ++
         \\} else if(FP8 && threadgroups_per_grid.x*2u==uint(N_HEADS)) {
         \\threadgroup float (*part)[128]=reinterpret_cast<threadgroup float (*)[128]>(tg_mem);
-    ++ "\n" ++ attentionGroup2(slab) ++ "\n" ++
+    ++ "\n" ++ attentionGroup2(slab, batch) ++ "\n" ++
         \\} else {
         \\threadgroup float (*part)[128]=reinterpret_cast<threadgroup float (*)[128]>(tg_mem);
-    ++ "\n" ++ attentionSingle(slab) ++ "\n" ++
+    ++ "\n" ++ attentionSingle(slab, batch) ++ "\n" ++
         \\}
     ;
 }
@@ -484,23 +502,23 @@ const split_merge_c8 =
     \\}
 ;
 
-fn splitSingle(comptime slab: bool) []const u8 {
+fn splitSingle(comptime slab: bool, comptime batch: bool) []const u8 {
     return
     \\uint tg=threadgroup_position_in_grid.x, t=threadgroup_position_in_grid.y;
     \\uint h=tg/16, sp=tg%16;
     \\const uint stride=4;
-    ++ "\n" ++ onlineSource(slab) ++ "\n" ++ split_merge;
+    ++ "\n" ++ onlineSource(slab, batch) ++ "\n" ++ split_merge;
 }
 
 // Four SIMD groups keep the same strided softmax partitions for each head.
 // Each lane owns 8 contiguous channels (lane*8..lane*8+7) for coalesced uint2 KV loads,
 // branchless m5_decode_raw_h4, and hoisted per-half K/V scales.
-fn splitBody(comptime slab: bool) []const u8 {
+fn splitBody(comptime slab: bool, comptime batch: bool) []const u8 {
     return
     \\uint tg=threadgroup_position_in_grid.x, t=threadgroup_position_in_grid.y;
     \\uint tid=thread_position_in_threadgroup.x, lane=tid%32, sg=tid/32;
     \\uint h0=(tg/16u)*heads, sp=tg%16u;
-    ++ "\n" ++ metaDecl(slab) ++ "\n" ++
+    ++ "\n" ++ metaDecl(slab, batch) ++ "\n" ++
         \\uint chunk=(n+15u)/16u, lo=sp*chunk, hi=min(n,lo+chunk);
         \\uint half_idx=lane>>4u, qoff=lane*8u;
         \\size_t base=(size_t(t)*size_t(N_HEADS)+h0)*256u;
@@ -515,7 +533,7 @@ fn splitBody(comptime slab: bool) []const u8 {
         \\    for(uint j=0;j<4;j++) { val0[r][j]=0.f; val1[r][j]=0.f; }
         \\    peaks[r]=-INFINITY; masses[r]=0.f;
         \\}
-    ++ "\n" ++ batchedRowLoopHead(slab, "lo", "hi", "4u", "true") ++ "\n" ++
+    ++ "\n" ++ batchedRowLoopHead(slab, batch, "lo", "hi", "4u", "true") ++ "\n" ++
         \\    uint2 k_raw=*reinterpret_cast<const device uint2*>(row_base+qoff);
         \\    const device float* scales=reinterpret_cast<const device float*>(row_base+512u);
         \\    float k_sc=scales[half_idx]*16.0f;
@@ -590,18 +608,18 @@ fn splitBody(comptime slab: bool) []const u8 {
     ;
 }
 
-fn splitSource(comptime slab: bool) []const u8 {
+fn splitSource(comptime slab: bool, comptime batch: bool) []const u8 {
     return
     \\threadgroup float tmp[4][264];
     \\threadgroup float tmp_mz[2][8];
     \\if(!FP8) {
-    ++ "\n" ++ splitSingle(slab) ++ "\n" ++
+    ++ "\n" ++ splitSingle(slab, batch) ++ "\n" ++
         \\} else if(threadgroups_per_grid.x==N_HEADS*16u) {
         \\constexpr uint heads=1;
-    ++ "\n" ++ splitBody(slab) ++ "\n" ++
+    ++ "\n" ++ splitBody(slab, batch) ++ "\n" ++
         \\} else {
         \\constexpr uint heads=2;
-    ++ "\n" ++ splitBody(slab) ++ "\n" ++
+    ++ "\n" ++ splitBody(slab, batch) ++ "\n" ++
         \\}
     ;
 }
@@ -658,7 +676,7 @@ fn mmaSource(comptime slab: bool) []const u8 {
     return
     \\uint h0=threadgroup_position_in_grid.x*16, t=threadgroup_position_in_grid.y;
     \\uint tid=thread_position_in_threadgroup.x, sg=tid/32, lane=tid%32;
-    ++ "\n" ++ metaDecl(slab) ++ "\n" ++
+    ++ "\n" ++ metaDecl(slab, false) ++ "\n" ++
         \\size_t base=(size_t(t)*N_HEADS+h0)*256;
         \\uint r=((lane>>2)&4)|((lane>>1)&3), c=(((lane>>2)&2)|(lane&1))*4, d=sg*32;
         \\uint h=tid/16, sub=tid%16;
@@ -690,9 +708,11 @@ fn mmaSource(comptime slab: bool) []const u8 {
         \\    auto s=op.get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(qa)>,metal::remove_addrspace_t<decltype(kb)>,float>();
         \\    #pragma clang loop unroll(full)
         \\    for(uint i=0;i<16;i++) s[i]=0;
+        \\    uint pr4[4];
         \\    #pragma clang loop unroll(full)
         \\    for(uint i=0;i<4;i++) {
         \\        uint k=simd_shuffle(my_pr,r+8*i);
+        \\        pr4[i]=k;
         \\        if(FP8) {
         \\            bfloat4 x0(0), x1(0);
         \\            if(k!=0xffffffffu) {
@@ -756,37 +776,29 @@ fn mmaSource(comptime slab: bool) []const u8 {
         \\        }
         \\    }
         \\
-        \\    // Stage sixteen V rows once, swizzling the channel bands across banks.
-        \\    threadgroup bfloat4* vs=reinterpret_cast<threadgroup bfloat4*>(scratch);
+        \\    // Load V directly from L1 via the 4 shuffled K row IDs (9->5 barriers, 14->12 shuffles, 0 vs TG traffic).
         \\    #pragma clang loop unroll(full)
-        \\    for(uint a=0;a<2;a++) {
-        \\        threadgroup_barrier(mem_flags::mem_threadgroup);
-        \\        uint v=simd_shuffle(my_pr,a*16+h);
-        \\        if(FP8) {
-        \\            uint4 vraw=uint4(0u);
-        \\            float vsc=0.0f;
-        \\            if(v!=0xffffffffu) {
-    ++ "\n                const device uchar* vp=" ++ rowPtrExpr(slab, "v", "true") ++ ";\n" ++
-        \\                vsc=reinterpret_cast<const device float*>(vp+512u)[2u+(sub>>3u)]*256.0f;
-        \\                vraw=*reinterpret_cast<const device uint4*>(vp+256u+sub*16u);
-        \\            }
-        \\            uint col0=sub*4u;
-        \\            uint swz=(h&7u)*8u;
-        \\            vs[h*64u+((col0+0u)^swz)]=(v!=0xffffffffu) ? bfloat4(float4(m5_decode_raw_h4(as_type<uchar4>(vraw.x)))*vsc) : bfloat4(0);
-        \\            vs[h*64u+((col0+1u)^swz)]=(v!=0xffffffffu) ? bfloat4(float4(m5_decode_raw_h4(as_type<uchar4>(vraw.y)))*vsc) : bfloat4(0);
-        \\            vs[h*64u+((col0+2u)^swz)]=(v!=0xffffffffu) ? bfloat4(float4(m5_decode_raw_h4(as_type<uchar4>(vraw.z)))*vsc) : bfloat4(0);
-        \\            vs[h*64u+((col0+3u)^swz)]=(v!=0xffffffffu) ? bfloat4(float4(m5_decode_raw_h4(as_type<uchar4>(vraw.w)))*vsc) : bfloat4(0);
-        \\        } else {
-        \\            for(uint i=0;i<4;i++) {
-        \\                uint col=i*16+sub;
-    ++ "\n                vs[h*64+(col^((h&7)*8))]=(v!=0xffffffffu) ? bfloat4(m5_kv4(" ++ rowPtrExpr(slab, "v", "false") ++ ",256+col*4,false)) : bfloat4(0);\n" ++
+        \\    for(uint rk=0;rk<4u;rk++) {
+        \\        uint kv=pr4[rk];
+        \\        bfloat4 v0(0), v1(0);
+        \\        if(kv!=0xffffffffu) {
+    ++ "\n            const device uchar* vp=" ++ rowPtrExpr(slab, "kv", "FP8") ++ ";\n" ++
+        \\            if(FP8) {
+        \\                float vsc=reinterpret_cast<const device float*>(vp+512u)[2u+(sg>>2u)]*256.0f;
+        \\                uint raw0=*reinterpret_cast<const device uint*>(vp+256u+d+c);
+        \\                uint raw1=*reinterpret_cast<const device uint*>(vp+256u+d+c+16u);
+        \\                v0=bfloat4(float4(m5_decode_raw_h4(as_type<uchar4>(raw0)))*vsc);
+        \\                v1=bfloat4(float4(m5_decode_raw_h4(as_type<uchar4>(raw1)))*vsc);
+        \\            } else {
+        \\                v0=bfloat4(m5_kv4(vp,256u+d+c,false));
+        \\                v1=bfloat4(m5_kv4(vp,256u+d+c+16u,false));
         \\            }
         \\        }
-        \\        threadgroup_barrier(mem_flags::mem_threadgroup);
+        \\        uint base_v=(rk>>1u)*16u+(rk&1u)*4u;
         \\        #pragma clang loop unroll(full)
-        \\        for(uint i=0;i<4;i++) {
-        \\            bfloat4 x=vs[(r+8*(i&1))*64+(((d+c)/4+4*(i/2))^(r*8))];
-        \\            for(uint j=0;j<4;j++) vb[a*16+i*4+j]=x[j];
+        \\        for(uint j=0;j<4u;j++) {
+        \\            vb[base_v+j]=v0[j];
+        \\            vb[base_v+8u+j]=v1[j];
         \\        }
         \\    }
         \\    pv.run(residual,vb,acc);
@@ -856,14 +868,40 @@ const slab_attn_header = attn_header ++ "\n" ++ slab_helpers;
 const slab_split_header = split_header ++ "\n" ++ slab_helpers;
 const slab_mma_header = mma_header ++ "\n" ++ slab_helpers;
 
-pub const store_source = storeSource(false);
-pub const attention_source = attentionSource(false);
+pub const batch_wave = 8;
+
+pub const store_source = storeSource(false, false);
+pub const attention_source = attentionSource(false, false);
 pub const mma_source = mmaSource(false);
-const split_source = splitSource(false);
-pub const store_slab_source = storeSource(true);
-pub const attention_slab_source = attentionSource(true);
+const split_source = splitSource(false, false);
+pub const store_slab_source = storeSource(true, false);
+pub const attention_slab_source = attentionSource(true, false);
 pub const mma_slab_source = mmaSource(true);
-const split_slab_source = splitSource(true);
+const split_slab_source = splitSource(true, false);
+pub const store_batch_source = storeSource(false, true);
+pub const attention_batch_source = attentionSource(false, true);
+const split_batch_source = splitSource(false, true);
+
+const batch_attn_inputs: []const mlp.custom.InputSlot = &.{
+    input("q", .bfloat16),
+    input("cache0", .uint8),
+    input("cache1", .uint8),
+    input("cache2", .uint8),
+    input("cache3", .uint8),
+    input("cache4", .uint8),
+    input("cache5", .uint8),
+    input("cache6", .uint8),
+    input("cache7", .uint8),
+    input("ids0", .int32),
+    input("ids1", .int32),
+    input("ids2", .int32),
+    input("ids3", .int32),
+    input("ids4", .int32),
+    input("ids5", .int32),
+    input("ids6", .int32),
+    input("ids7", .int32),
+    input("meta", .int32),
+};
 
 pub const specs: []const mlp.custom.KernelSpec = &.{
     .{ .name = "sushi_m5_kv_write", .source = store_source, .header = idx.fp8_header, .inputs = &.{ input("k", .bfloat16), input("v", .bfloat16), input("start", .int32) }, .outputs = &.{output("cache", .uint8)}, .params = &.{.{ .name = "FP8", .kind = .fc_bool }} },
@@ -875,6 +913,9 @@ pub const specs: []const mlp.custom.KernelSpec = &.{
     .{ .name = "sushi_m5_sparse_mqa_slab", .source = attention_slab_source, .header = slab_attn_header, .inputs = &.{ input("q", .bfloat16), input("cache", .uint8), input("page_lut", .int32), input("ids", .int32), input("meta", .int32) }, .outputs = &.{output("out", .bfloat16)}, .params = &.{ .{ .name = "N_HEADS", .kind = .fc_int }, .{ .name = "FP8", .kind = .fc_bool } } },
     .{ .name = "sushi_m5_sparse_mqa_mma_slab", .source = mma_slab_source, .nax = true, .header = slab_mma_header, .inputs = &.{ input("q", .bfloat16), input("cache", .uint8), input("page_lut", .int32), input("ids", .int32), input("meta", .int32) }, .outputs = &.{output("out", .bfloat16)}, .params = &.{ .{ .name = "N_HEADS", .kind = .fc_int }, .{ .name = "FP8", .kind = .fc_bool } } },
     .{ .name = "sushi_m5_sparse_mqa_split_slab", .source = split_slab_source, .header = slab_split_header, .inputs = &.{ input("q", .bfloat16), input("cache", .uint8), input("page_lut", .int32), input("ids", .int32), input("meta", .int32) }, .outputs = &.{ output("part_out", .float32), output("part_ml", .float32) }, .params = &.{ .{ .name = "N_HEADS", .kind = .fc_int }, .{ .name = "FP8", .kind = .fc_bool } } },
+    .{ .name = "sushi_m5_kv_write_batch", .source = store_batch_source, .header = idx.fp8_header, .inputs = &.{ input("k", .bfloat16), input("v", .bfloat16), input("meta", .int32) }, .outputs = &.{ output("slot0", .uint8), output("slot1", .uint8), output("slot2", .uint8), output("slot3", .uint8), output("slot4", .uint8), output("slot5", .uint8), output("slot6", .uint8), output("slot7", .uint8) }, .params = &.{.{ .name = "FP8", .kind = .fc_bool }} },
+    .{ .name = "sushi_m5_sparse_mqa_batch", .source = attention_batch_source, .header = attn_header, .inputs = batch_attn_inputs, .outputs = &.{output("out", .bfloat16)}, .params = &.{ .{ .name = "N_HEADS", .kind = .fc_int }, .{ .name = "FP8", .kind = .fc_bool } } },
+    .{ .name = "sushi_m5_sparse_mqa_split_batch", .source = split_batch_source, .header = split_header, .inputs = batch_attn_inputs, .outputs = &.{ output("part_out", .float32), output("part_ml", .float32) }, .params = &.{ .{ .name = "N_HEADS", .kind = .fc_int }, .{ .name = "FP8", .kind = .fc_bool } } },
 };
 
 /// Auto-detects head count (16 Nano / 32 Flash) from `q` and FP8 (528 B) vs BF16 (1024 B) from `cache`.
@@ -891,6 +932,154 @@ pub fn attentionInto(q: A, k: A, v: A, cache: A, p0: c_int, picks: ?A, out: A, r
     const dst = try @import("mistral5_model.zig").rows(out, @intCast(row_off), @intCast(row_off + shape[0]));
     defer api.free(dst);
     api.free(try attentionImpl(q, k, v, cache, p0, picks, dst));
+}
+
+pub fn writeKvBatch(k: A, v: A, caches: []const A, kv_meta: A, fp8: bool) !void {
+    if (caches.len < 2 or caches.len > batch_wave) return error.TensorShape;
+    const k_dims = api.getShape(k);
+    if (k_dims.len != 2 or k_dims[0] <= 0) return error.TensorShape;
+    const t = k_dims[0];
+    try mlp.check(k, .bfloat16, &.{ t, 256 });
+    try mlp.check(v, .bfloat16, &.{ t, 256 });
+    var dsts: [batch_wave]A = undefined;
+    var cfg: api.KernelConfig = .{ .grid = .{ 128, t, 1 }, .group = .{ 32, 1, 1 } };
+    for (0..batch_wave) |i| {
+        const c = caches[@min(i, caches.len - 1)];
+        dsts[i] = c;
+        try cfg.addOutput(api.getShape(c), .uint8);
+    }
+    try cfg.addTemplate("FP8", .{ .boolean = fp8 });
+    try api.launchInPlace(try mlp.kernel(specs[9]), &.{ k, v, kv_meta }, &cfg, &dsts);
+}
+
+/// Write K/V for a wave of 2..8 resident requests in one dispatch, then batch contiguous
+/// attention runs (`split_batch` + shared `reduce`, or `single_batch`) directly into `out`.
+pub fn attentionWave(
+    q: A,
+    k: A,
+    v: A,
+    caches: []const A,
+    positions: []const c_int,
+    row_counts: []const c_int,
+    picks: []const ?A,
+    kv_meta: A,
+    out: A,
+    row_off: c_int,
+) !void {
+    if (caches.len < 2 or caches.len > batch_wave or positions.len != caches.len or row_counts.len != caches.len or picks.len != caches.len) return error.TensorShape;
+    const qv = try validateQuery(q);
+    const out_dims = api.getShape(out);
+    if (out_dims.len != 2 or out_dims[1] != qv.n_heads * 256 or api.dtype(out) != .bfloat16 or row_off < 0 or row_off > out_dims[0] - qv.t) return error.TensorShape;
+    const c0_dims = api.getShape(caches[0]);
+    if (c0_dims.len != 2) return error.TensorShape;
+    const row_bytes = c0_dims[1];
+    if (row_bytes != fp8_row_bytes and row_bytes != bf16_row_bytes) return error.TensorShape;
+    const fp8 = row_bytes == fp8_row_bytes;
+    var req_offs: [batch_wave]c_int = undefined;
+    var total_rows: c_int = 0;
+    for (0..caches.len) |i| {
+        const c_dims = api.getShape(caches[i]);
+        if (c_dims.len != 2 or c_dims[1] != row_bytes) return error.TensorShape;
+        try idx.capacity(caches[i], row_bytes, positions[i], row_counts[i]);
+        if (picks[i]) |ids| try mlp.check(ids, .int32, &.{ row_counts[i], idx.topk }) else if (positions[i] > idx.topk - row_counts[i]) return error.MissingIndices;
+        req_offs[i] = total_rows;
+        total_rows += row_counts[i];
+    }
+    if (total_rows != qv.t) return error.TensorShape;
+    try mlp.check(k, .bfloat16, &.{ qv.t, 256 });
+    try mlp.check(v, .bfloat16, &.{ qv.t, 256 });
+    try mlp.check(kv_meta, .int32, &.{qv.t * 2});
+    try writeKvBatch(k, v, caches, kv_meta, fp8);
+
+    const view = @import("mistral5_model.zig").rows;
+    const nax = @import("sushi_device").current().has(.matrix_g17);
+    const Mode = enum { single, mma, split };
+    var modes: [batch_wave]Mode = undefined;
+    for (0..caches.len) |i| {
+        const t_i = row_counts[i];
+        const p0 = positions[i];
+        modes[i] = if (nax and @rem(qv.n_heads, 16) == 0 and t_i >= 16)
+            .mma
+        else if (@rem(qv.n_heads, 16) == 0 and t_i < 16 and p0 + t_i >= 256)
+            .split
+        else
+            .single;
+    }
+
+    var i: usize = 0;
+    while (i < caches.len) {
+        const mode = modes[i];
+        var j = i + 1;
+        if (mode != .mma) {
+            while (j < caches.len and modes[j] == mode) : (j += 1) {}
+        }
+        const run_len = j - i;
+        const r_start: usize = @intCast(req_offs[i]);
+        const r_end: usize = if (j < caches.len) @intCast(req_offs[j]) else @intCast(qv.t);
+        const run_rows: c_int = @intCast(r_end - r_start);
+        const q_run = try view(q, r_start, r_end);
+        defer api.free(q_run);
+        const dst_run = try view(out, @intCast(@as(usize, @intCast(row_off)) + r_start), @intCast(@as(usize, @intCast(row_off)) + r_end));
+        defer api.free(dst_run);
+
+        if (run_len == 1) {
+            const p0 = positions[i];
+            const start = try api.newData(&p0, &.{1}, .int32);
+            defer api.free(start);
+            const inputs = [_]A{ q_run, caches[i], picks[i] orelse start, start };
+            api.free(try dispatchAttention(1, &inputs, run_rows, qv.n_heads, fp8, p0, dst_run));
+        } else {
+            const meta_len = @as(usize, @intCast(run_rows)) * 4;
+            const meta_buf = try std.heap.c_allocator.alloc(i32, meta_len);
+            defer std.heap.c_allocator.free(meta_buf);
+            var mr: usize = 0;
+            for (0..run_len) |s| {
+                const p0 = positions[i + s];
+                const t_s: usize = @intCast(row_counts[i + s]);
+                for (0..t_s) |lt| {
+                    meta_buf[mr * 4 + 0] = @intCast(s);
+                    meta_buf[mr * 4 + 1] = p0 + @as(c_int, @intCast(lt)) + 1;
+                    meta_buf[mr * 4 + 2] = @intCast(lt);
+                    meta_buf[mr * 4 + 3] = 0;
+                    mr += 1;
+                }
+            }
+            const meta_arr = try api.newData(meta_buf.ptr, &.{@intCast(meta_len)}, .int32);
+            defer api.free(meta_arr);
+            var inputs: [18]A = undefined;
+            inputs[0] = q_run;
+            for (0..batch_wave) |s| {
+                const idx_s = i + @min(s, run_len - 1);
+                inputs[1 + s] = caches[idx_s];
+                inputs[9 + s] = picks[idx_s] orelse meta_arr;
+            }
+            inputs[17] = meta_arr;
+            var cfg: api.KernelConfig = .{};
+            if (mode == .split) {
+                const splits: c_int = 16;
+                const group_heads: c_int = if (!fp8) 1 else 2;
+                cfg = .{ .grid = .{ @divExact(qv.n_heads, group_heads) * splits * 128, run_rows, 1 }, .group = .{ 128, 1, 1 } };
+                try cfg.addOutput(&.{ run_rows, qv.n_heads, splits, 256 }, .float32);
+                try cfg.addOutput(&.{ run_rows, qv.n_heads, splits, 2 }, .float32);
+                try cfg.addTemplate("N_HEADS", .{ .int = qv.n_heads });
+                try cfg.addTemplate("FP8", .{ .boolean = fp8 });
+                const parts = try api.launch2(try mlp.kernel(specs[11]), &inputs, &cfg);
+                defer for (parts) |part| api.free(part);
+                try reduceConfig(&cfg, run_rows, qv.n_heads);
+                api.free(try api.launchInto(try mlp.kernel(specs[4]), &parts, &cfg, dst_run));
+            } else {
+                try reduceConfig(&cfg, run_rows, qv.n_heads);
+                if (fp8 and @rem(qv.n_heads, 16) == 0) {
+                    cfg.grid[0] = @divExact(qv.n_heads, 16) * 256;
+                } else if (fp8 and @rem(qv.n_heads, 2) == 0) {
+                    cfg.grid[0] = @divExact(qv.n_heads, 2) * 256;
+                }
+                try cfg.addTemplate("FP8", .{ .boolean = fp8 });
+                api.free(try api.launchInto(try mlp.kernel(specs[10]), &inputs, &cfg, dst_run));
+            }
+        }
+        i = j;
+    }
 }
 
 pub fn writeKv(k: A, v: A, cache: A, p0: c_int) !void {
@@ -1530,5 +1719,121 @@ test "mistral5_attn split and split_slab match attendRef for R=1,2,4,6,8 dense a
             }
             try std.testing.expect(max_diff <= 0.02);
         }
+    }
+}
+
+test "mistral5_attn attentionWave matches serial attention across mixed single, split, and sparse slots" {
+    try api.requireGpu();
+    const was = api.engine.enabled;
+    api.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was);
+    const scope = api.enter(api.stream());
+    defer scope.end();
+
+    const alloc = std.testing.allocator;
+    const n_heads: c_int = 16;
+    // Partial wave (4 < 8): slot 0 single dense (p0=12), slot 1..2 contiguous split (p0=260, p0=310), slot 3 sparse split (p0=2060).
+    const positions = [_]c_int{ 12, 260, 310, 2060 };
+    const row_counts = [_]c_int{ 2, 1, 3, 2 };
+    const total_rows: usize = 8;
+    const max_cap: usize = 2070;
+
+    var rng_s = std.Random.DefaultPrng.init(0x57a1_2026);
+    const rng = rng_s.random();
+
+    var caches_ser: [4]A = undefined;
+    var caches_wave: [4]A = undefined;
+    var n_init: usize = 0;
+    defer for (0..n_init) |i| {
+        api.free(caches_ser[i]);
+        api.free(caches_wave[i]);
+    };
+    const cache_bytes = try alloc.alloc(u8, max_cap * fp8_row_bytes);
+    defer alloc.free(cache_bytes);
+    for (0..4) |s_idx| {
+        @memset(cache_bytes, 0);
+        const cap_rows: usize = @intCast(positions[s_idx] + row_counts[s_idx] + 2);
+        const k_init = try alloc.alloc(u16, @as(usize, @intCast(positions[s_idx])) * 256);
+        defer alloc.free(k_init);
+        const v_init = try alloc.alloc(u16, @as(usize, @intCast(positions[s_idx])) * 256);
+        defer alloc.free(v_init);
+        for (k_init, v_init) |*kb, *vb| {
+            kb.* = @truncate(@as(u32, @bitCast(mlp.bf((rng.float(f32) - 0.5) * 1.2))) >> 16);
+            vb.* = @truncate(@as(u32, @bitCast(mlp.bf((rng.float(f32) - 0.5) * 1.2))) >> 16);
+        }
+        caches_ser[s_idx] = try api.zeros(&.{ @intCast(cap_rows), fp8_row_bytes }, .uint8);
+        caches_wave[s_idx] = try api.zeros(&.{ @intCast(cap_rows), fp8_row_bytes }, .uint8);
+        n_init += 1;
+        const kt = try api.newData(k_init.ptr, &.{ positions[s_idx], 256 }, .bfloat16);
+        defer api.free(kt);
+        const vt = try api.newData(v_init.ptr, &.{ positions[s_idx], 256 }, .bfloat16);
+        defer api.free(vt);
+        try writeKv(kt, vt, caches_ser[s_idx], 0);
+        try writeKv(kt, vt, caches_wave[s_idx], 0);
+    }
+
+    const q_buf = try alloc.alloc(u16, total_rows * @as(usize, @intCast(n_heads)) * 256);
+    defer alloc.free(q_buf);
+    const k_buf = try alloc.alloc(u16, total_rows * 256);
+    defer alloc.free(k_buf);
+    const v_buf = try alloc.alloc(u16, total_rows * 256);
+    defer alloc.free(v_buf);
+    for (q_buf) |*b| b.* = @truncate(@as(u32, @bitCast(mlp.bf((rng.float(f32) - 0.5) * 1.5))) >> 16);
+    for (k_buf, v_buf) |*kb, *vb| {
+        kb.* = @truncate(@as(u32, @bitCast(mlp.bf((rng.float(f32) - 0.5) * 1.2))) >> 16);
+        vb.* = @truncate(@as(u32, @bitCast(mlp.bf((rng.float(f32) - 0.5) * 1.2))) >> 16);
+    }
+    const q_all = try api.newData(q_buf.ptr, &.{ @intCast(total_rows), n_heads * 256 }, .bfloat16);
+    defer api.free(q_all);
+    const k_all = try api.newData(k_buf.ptr, &.{ @intCast(total_rows), 256 }, .bfloat16);
+    defer api.free(k_all);
+    const v_all = try api.newData(v_buf.ptr, &.{ @intCast(total_rows), 256 }, .bfloat16);
+    defer api.free(v_all);
+
+    var picks: [4]?A = .{ null, null, null, null };
+    defer for (picks) |p| if (p) |a| api.free(a);
+    const ids_buf = try alloc.alloc(i32, @as(usize, @intCast(row_counts[3])) * idx.topk);
+    defer alloc.free(ids_buf);
+    for (0..@intCast(row_counts[3])) |r| {
+        const vis: usize = @intCast(positions[3] + @as(c_int, @intCast(r)) + 1);
+        for (0..idx.topk) |j| ids_buf[r * idx.topk + j] = @intCast((j * 7 + r * 13) % vis);
+    }
+    picks[3] = try api.newData(ids_buf.ptr, &.{ row_counts[3], idx.topk }, .int32);
+
+    var kv_meta_buf: [total_rows * 2]i32 = undefined;
+    var row_off: usize = 0;
+    for (0..4) |s_idx| {
+        for (0..@intCast(row_counts[s_idx])) |r| {
+            kv_meta_buf[row_off * 2 + 0] = @intCast(s_idx);
+            kv_meta_buf[row_off * 2 + 1] = positions[s_idx] + @as(c_int, @intCast(r));
+            row_off += 1;
+        }
+    }
+    const kv_meta = try api.newData(&kv_meta_buf, &.{@intCast(kv_meta_buf.len)}, .int32);
+    defer api.free(kv_meta);
+
+    const out_wave = try api.zeros(&.{ @intCast(total_rows), n_heads * 256 }, .bfloat16);
+    defer api.free(out_wave);
+    try attentionWave(q_all, k_all, v_all, &caches_wave, &positions, &row_counts, &picks, kv_meta, out_wave, 0);
+
+    const out_ser = try api.zeros(&.{ @intCast(total_rows), n_heads * 256 }, .bfloat16);
+    defer api.free(out_ser);
+    const view = @import("mistral5_model.zig").rows;
+    row_off = 0;
+    for (0..4) |s_idx| {
+        const rc: usize = @intCast(row_counts[s_idx]);
+        const qs = try view(q_all, row_off, row_off + rc);
+        defer api.free(qs);
+        const ks = try view(k_all, row_off, row_off + rc);
+        defer api.free(ks);
+        const vs = try view(v_all, row_off, row_off + rc);
+        defer api.free(vs);
+        try attentionInto(qs, ks, vs, caches_ser[s_idx], positions[s_idx], picks[s_idx], out_ser, @intCast(row_off));
+        row_off += rc;
+    }
+
+    try std.testing.expectEqualSlices(u16, try api.data(u16, out_ser), try api.data(u16, out_wave));
+    for (0..4) |s_idx| {
+        try std.testing.expectEqualSlices(u8, try api.data(u8, caches_ser[s_idx]), try api.data(u8, caches_wave[s_idx]));
     }
 }
