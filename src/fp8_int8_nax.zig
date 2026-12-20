@@ -10,7 +10,7 @@
 
 const std = @import("std");
 const shared_cell = @import("shared_cell.zig");
-const shared_msl = @import("kernels/shared_msl.zig");
+const msl = @import("kernels/msl/fp8_int8.zig");
 const mlx = @import("mlx.zig");
 const log = @import("log.zig");
 const nax_gate = @import("nax_gate.zig");
@@ -148,29 +148,29 @@ pub const QuantizedActivation = struct {
 
 /// Symmetric per-`GS` (32 or 128) activation quantizer (`[B, M, K]` fp16/bf16 -> `xq` `[B, rpad, K]` int8 +
 /// `xs` `[B, rpad, ceil(K/GS)]` fp32). Shared by `fp8_block` (`GS=128`) and `mxfp8` (`GS=32`).
-pub const QUANT_SOURCE = shared_msl.fp8_int8.QUANT_SOURCE;
+pub const QUANT_SOURCE = msl.QUANT_SOURCE;
 
-pub const QUANT_HEADER = shared_msl.fp8_int8.QUANT_HEADER;
+pub const QUANT_HEADER = msl.QUANT_HEADER;
 
-pub const SWIGLU_QUANT_SOURCE = shared_msl.fp8_int8.SWIGLU_QUANT_SOURCE;
+pub const SWIGLU_QUANT_SOURCE = msl.SWIGLU_QUANT_SOURCE;
 
-pub const RMSNORM_QUANT_SOURCE = shared_msl.fp8_int8.RMSNORM_QUANT_SOURCE;
+pub const RMSNORM_QUANT_SOURCE = msl.RMSNORM_QUANT_SOURCE;
 
-pub const ADD_RMSNORM_QUANT_SOURCE = shared_msl.fp8_int8.ADD_RMSNORM_QUANT_SOURCE;
+pub const ADD_RMSNORM_QUANT_SOURCE = msl.ADD_RMSNORM_QUANT_SOURCE;
 
-pub const GATHER_OFFSETS_SOURCE = shared_msl.fp8_int8.GATHER_OFFSETS_SOURCE;
+pub const GATHER_OFFSETS_SOURCE = msl.GATHER_OFFSETS_SOURCE;
 
-pub const NAX_HEADER = shared_msl.fp8_int8.NAX_HEADER;
+pub const NAX_HEADER = msl.NAX_HEADER;
 
-pub const BLOCK_QMM_SOURCE = shared_msl.fp8_int8.BLOCK_QMM_SOURCE;
+pub const BLOCK_QMM_SOURCE = msl.BLOCK_QMM_SOURCE;
 
-pub const BLOCK_QMM3_SOURCE = shared_msl.fp8_int8.BLOCK_QMM3_SOURCE;
+pub const BLOCK_QMM3_SOURCE = msl.BLOCK_QMM3_SOURCE;
 
-pub const BLOCK_GATHER_QMM_SOURCE = shared_msl.fp8_int8.BLOCK_GATHER_QMM_SOURCE;
+pub const BLOCK_GATHER_QMM_SOURCE = msl.BLOCK_GATHER_QMM_SOURCE;
 
-pub const MXFP8_QMM_SOURCE = shared_msl.fp8_int8.MXFP8_QMM_SOURCE;
+pub const MXFP8_QMM_SOURCE = msl.MXFP8_QMM_SOURCE;
 
-pub const MXFP8_GATHER_QMM_SOURCE = shared_msl.fp8_int8.MXFP8_GATHER_QMM_SOURCE;
+pub const MXFP8_GATHER_QMM_SOURCE = msl.MXFP8_GATHER_QMM_SOURCE;
 
 var quant_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var swiglu_quant_kernel: ?mlx.mlx_fast_metal_kernel = null;

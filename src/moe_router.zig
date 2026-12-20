@@ -1,5 +1,5 @@
 const mlx_util = @import("mlx_util.zig");
-const shared_msl = @import("kernels/shared_msl.zig");
+const msl = @import("kernels/msl/moe_router.zig");
 const trunk = @import("trunk.zig");
 const std = @import("std");
 const mlx = @import("mlx.zig");
@@ -95,12 +95,12 @@ pub fn moeRoutingChainOn(router_logits: mlx.mlx_array, select: mlx.mlx_array, k:
 // Engagement is LOGGED, never inferred — a declined kernel is output-identical to the chain.
 /// `softmax_gate` is `softmax` plus the shared-expert gate's logit, a dot of each `x` row (1..32 rows)
 /// with a flat weight vector that the simdgroups sitting out the selection compute meanwhile.
-const RouterMode = shared_msl.router.RouterMode;
+const RouterMode = msl.RouterMode;
 
 /// Largest expert count the kernel will stage in threadgroup memory.
 const ROUTER_MAX_EXPERTS: c_int = 2048;
 
-pub const ROUTER_SOURCES = shared_msl.router.ROUTER_SOURCES;
+pub const ROUTER_SOURCES = msl.ROUTER_SOURCES;
 const ROUTER_NAMES = [2][*:0]const u8{ "sushi_moe_router_softmax", "sushi_moe_router_softmax_gate" };
 var router_kernels: [2]?mlx.mlx_fast_metal_kernel = @splat(null);
 

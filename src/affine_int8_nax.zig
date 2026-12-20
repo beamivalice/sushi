@@ -9,7 +9,7 @@
 
 const std = @import("std");
 const shared_cell = @import("shared_cell.zig");
-const shared_msl = @import("kernels/shared_msl.zig");
+const msl = @import("kernels/msl/affine_int8.zig");
 const mlx = @import("mlx.zig");
 const log = @import("log.zig");
 const nax_gate = @import("nax_gate.zig");
@@ -174,23 +174,23 @@ pub const QuantizedActivation = struct {
     }
 };
 
-pub const QUANT_SOURCE = shared_msl.affine_int8.QUANT_SOURCE;
+pub const QUANT_SOURCE = msl.QUANT_SOURCE;
 
-pub const QUANT_HEADER = shared_msl.affine_int8.QUANT_HEADER;
+pub const QUANT_HEADER = msl.QUANT_HEADER;
 
-pub const SWIGLU_QUANT_SOURCE = shared_msl.affine_int8.SWIGLU_QUANT_SOURCE;
+pub const SWIGLU_QUANT_SOURCE = msl.SWIGLU_QUANT_SOURCE;
 
-pub const RMSNORM_QUANT_SOURCE = shared_msl.affine_int8.RMSNORM_QUANT_SOURCE;
+pub const RMSNORM_QUANT_SOURCE = msl.RMSNORM_QUANT_SOURCE;
 
-pub const ADD_RMSNORM_QUANT_SOURCE = shared_msl.affine_int8.ADD_RMSNORM_QUANT_SOURCE;
+pub const ADD_RMSNORM_QUANT_SOURCE = msl.ADD_RMSNORM_QUANT_SOURCE;
 
-pub const GATHER_OFFSETS_SOURCE = shared_msl.affine_int8.GATHER_OFFSETS_SOURCE;
+pub const GATHER_OFFSETS_SOURCE = msl.GATHER_OFFSETS_SOURCE;
 
-pub const NAX_HEADER = shared_msl.affine_int8.NAX_HEADER;
+pub const NAX_HEADER = msl.NAX_HEADER;
 
-pub const QMM_SOURCE = shared_msl.affine_int8.QMM_SOURCE;
+pub const QMM_SOURCE = msl.QMM_SOURCE;
 
-pub const GATHER_QMM_SOURCE = shared_msl.affine_int8.GATHER_QMM_SOURCE;
+pub const GATHER_QMM_SOURCE = msl.GATHER_QMM_SOURCE;
 
 var quant_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var swiglu_quant_kernel: ?mlx.mlx_fast_metal_kernel = null;

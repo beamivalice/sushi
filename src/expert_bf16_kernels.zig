@@ -1,5 +1,5 @@
 const std = @import("std");
-const shared_msl = @import("kernels/shared_msl.zig");
+const msl = @import("kernels/msl/expert_bf16.zig");
 const mlx = @import("mlx.zig");
 const log = @import("log.zig");
 const expectError = @import("test_expect.zig").expectError;
@@ -34,21 +34,21 @@ const DOWN_STAGE_BUDGET_BYTES: c_int = 8192;
 pub var down_slot_groups: c_int = 0;
 pub var down_stage_activation: bool = true;
 
-pub const ROUTE_PACK_SOURCE = shared_msl.expert_bf16.ROUTE_PACK_SOURCE;
+pub const ROUTE_PACK_SOURCE = msl.ROUTE_PACK_SOURCE;
 
-pub const RES_GATEUP_GROUPED_SOURCE = shared_msl.expert_bf16.RES_GATEUP_GROUPED_SOURCE;
+pub const RES_GATEUP_GROUPED_SOURCE = msl.RES_GATEUP_GROUPED_SOURCE;
 
-pub const RES_DOWN_GROUPED_SOURCE = shared_msl.expert_bf16.RES_DOWN_GROUPED_SOURCE;
+pub const RES_DOWN_GROUPED_SOURCE = msl.RES_DOWN_GROUPED_SOURCE;
 
-pub const WEIGHTED_SUM_SOURCE = shared_msl.expert_bf16.WEIGHTED_SUM_SOURCE;
+pub const WEIGHTED_SUM_SOURCE = msl.WEIGHTED_SUM_SOURCE;
 
-pub const RES_GATEUP_SOURCE = shared_msl.expert_bf16.RES_GATEUP_SOURCE;
+pub const RES_GATEUP_SOURCE = msl.RES_GATEUP_SOURCE;
 
-pub const DOWNRED_REG_SOURCE = shared_msl.expert_bf16.DOWNRED_REG_SOURCE;
+pub const DOWNRED_REG_SOURCE = msl.DOWNRED_REG_SOURCE;
 
-pub const GATEUP_SOURCE = shared_msl.expert_bf16.GATEUP_SOURCE;
+pub const GATEUP_SOURCE = msl.GATEUP_SOURCE;
 
-pub const DOWNRED_SOURCE = shared_msl.expert_bf16.DOWNRED_SOURCE;
+pub const DOWNRED_SOURCE = msl.DOWNRED_SOURCE;
 
 var gateup_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var downred_kernel: ?mlx.mlx_fast_metal_kernel = null;

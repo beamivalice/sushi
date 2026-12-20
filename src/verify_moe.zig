@@ -1,5 +1,5 @@
 const mlx_util = @import("mlx_util.zig");
-const shared_msl = @import("kernels/shared_msl.zig");
+const msl = @import("kernels/msl/verify_moe.zig");
 const trunk = @import("trunk.zig");
 const moe_gqmv = @import("moe_gqmv.zig");
 const std = @import("std");
@@ -70,7 +70,7 @@ pub fn prefillDqGemmEnabled() bool {
 pub var prefill_dq_gemm_engaged: u64 = 0;
 
 // Preserve MLX's affine qmv K reduction while sharing each packed word across a pair.
-pub const VERIFY_EXPERT_REUSE_SOURCE = shared_msl.verify_moe.VERIFY_EXPERT_REUSE_SOURCE;
+pub const VERIFY_EXPERT_REUSE_SOURCE = msl.VERIFY_EXPERT_REUSE_SOURCE;
 
 var verify_expert_reuse_kernel: ?mlx.mlx_fast_metal_kernel = null;
 
@@ -133,7 +133,7 @@ pub fn verifyExpertReuse(s: mlx.mlx_stream, x: mlx.mlx_array, w: mlx.mlx_array, 
 }
 
 // Match the eight bf16 partial sums used by MLX col_reduce_small for top-10.
-pub const VERIFY_EXPERT_REDUCE_SOURCE = shared_msl.verify_moe.VERIFY_EXPERT_REDUCE_SOURCE;
+pub const VERIFY_EXPERT_REDUCE_SOURCE = msl.VERIFY_EXPERT_REDUCE_SOURCE;
 var verify_expert_reduce_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var verify_expert_reduce_cfgs = QsaCfgCache(c_int, 1){};
 
@@ -184,7 +184,7 @@ pub fn verifyExpertReduce(s: mlx.mlx_stream, down: mlx.mlx_array, inverse: mlx.m
 }
 
 // MLX affine qmv-fast reduction, with one 3-bit weight read serving RPT in {2, 4} rows.
-pub const MTP_COARSE_PAIRS_SOURCE = shared_msl.verify_moe.MTP_COARSE_PAIRS_SOURCE;
+pub const MTP_COARSE_PAIRS_SOURCE = msl.MTP_COARSE_PAIRS_SOURCE;
 var mtp_coarse_pairs_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var mtp_coarse_pairs_cfgs = QsaCfgCache(c_int, 1){};
 
@@ -244,7 +244,7 @@ pub fn mtpCoarsePairs(s: mlx.mlx_stream, x: mlx.mlx_array, w: mlx.mlx_array, sc:
 }
 
 // Preserve input order on ties so routing and the inverse permutation stay stable.
-pub const VERIFY_ROUTE_PACK_SOURCE = shared_msl.verify_moe.VERIFY_ROUTE_PACK_SOURCE;
+pub const VERIFY_ROUTE_PACK_SOURCE = msl.VERIFY_ROUTE_PACK_SOURCE;
 var verify_route_pack_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var verify_route_pack_configs = QsaCfgCache(c_int, 1){};
 const VerifyRoutePack = struct {

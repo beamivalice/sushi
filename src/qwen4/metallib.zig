@@ -4,10 +4,9 @@
 
 const std = @import("std");
 const custom = @import("../tensor/metallib_custom.zig");
-const shared_msl = @import("../kernels/shared_msl.zig");
 const msl = @import("msl.zig");
-const trunk = shared_msl.trunk;
-const attn = shared_msl.attn;
+const trunk = @import("../kernels/msl/trunk.zig");
+const attn = @import("../kernels/msl/attn.zig");
 const gdn_dec = msl.gdn_dec;
 const qgdn = msl.qgdn;
 const qsel = msl.qsel;

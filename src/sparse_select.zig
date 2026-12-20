@@ -3,7 +3,7 @@
 //! chunks and merged; ties to the lower index). Each launch takes a stream and returns an array the caller frees.
 const std = @import("std");
 const shared_cell = @import("shared_cell.zig");
-const shared_msl = @import("kernels/shared_msl.zig");
+const msl = @import("kernels/msl/sparse.zig");
 const mlx = @import("mlx.zig");
 const metal_def = @import("metal_def.zig");
 const nax_gate = @import("nax_gate.zig");
@@ -30,37 +30,37 @@ fn ints(vals: []const i32) !A {
 /// The K largest of each row of `x` [L, n] f32 (K <= n), ascending with ties to the lower index: 11+11+10-bit
 /// radix select with threadgroup candidate compaction (direct ascending emission when n <= K per
 /// proof/dsv41-route/SparseSelectSoundness.lean: full_scan; no-op when K == 0 or n <= 0). A variant defines `n`, `xr`, `ELEM(i)`, and `EMIT(p, i)`.
-pub const TOPK_BODY = shared_msl.sparse.TOPK_BODY;
+pub const TOPK_BODY = msl.TOPK_BODY;
 
-pub const TOPK_PRE = shared_msl.sparse.TOPK_PRE;
+pub const TOPK_PRE = msl.TOPK_PRE;
 
-pub const TOPK_SOURCE = shared_msl.sparse.TOPK_SOURCE;
+pub const TOPK_SOURCE = msl.TOPK_SOURCE;
 
 /// Chunk g of G of each row: its K picks as row indices, `[L, G * K]`; kk = {K, G}.
-pub const TOPK_CHUNK_SOURCE = shared_msl.sparse.TOPK_CHUNK_SOURCE;
+pub const TOPK_CHUNK_SOURCE = msl.TOPK_CHUNK_SOURCE;
 
 /// `TOPK_SOURCE` that writes -1 for a pick not under its row's length `lens[l]`.
-pub const TOPK_BELOW_SOURCE = shared_msl.sparse.TOPK_BELOW_SOURCE;
+pub const TOPK_BELOW_SOURCE = msl.TOPK_BELOW_SOURCE;
 
 /// The K largest of each row of `x` among its candidate indices `ids` `[L, C]` (ascending).
-pub const TOPK_MERGE_SOURCE = shared_msl.sparse.TOPK_MERGE_SOURCE;
+pub const TOPK_MERGE_SOURCE = msl.TOPK_MERGE_SOURCE;
 
-pub const TOPK_HEADER = shared_msl.sparse.TOPK_HEADER;
+pub const TOPK_HEADER = msl.TOPK_HEADER;
 
 /// The indexer's scores `[L, nb]`: sum over heads of weight * relu(q_h . k_n), a weight being its projection times
 /// `wsc`, keys read in their cached dtype, -inf past the groups row l's query sees ((p0 + l + 1) / ratio).
 /// meta = {p0, ratio}.
-pub const IDX_SCORE_FIRST = shared_msl.sparse.IDX_SCORE_FIRST;
+pub const IDX_SCORE_FIRST = msl.IDX_SCORE_FIRST;
 
-pub const IDX_SCORE_SECOND = shared_msl.sparse.IDX_SCORE_SECOND;
+pub const IDX_SCORE_SECOND = msl.IDX_SCORE_SECOND;
 
-pub const IDX_SCORE_DOT = shared_msl.sparse.IDX_SCORE_DOT;
+pub const IDX_SCORE_DOT = msl.IDX_SCORE_DOT;
 
-pub const IDX_SCORE_TAIL = shared_msl.sparse.IDX_SCORE_TAIL;
+pub const IDX_SCORE_TAIL = msl.IDX_SCORE_TAIL;
 
-pub const IDX_SCORE_LAST = shared_msl.sparse.IDX_SCORE_LAST;
+pub const IDX_SCORE_LAST = msl.IDX_SCORE_LAST;
 
-pub const IDX_SCORE_SOURCE = shared_msl.sparse.IDX_SCORE_SOURCE;
+pub const IDX_SCORE_SOURCE = msl.IDX_SCORE_SOURCE;
 
 /// `IDX_SCORE_SOURCE` for a wide block: one 256-thread threadgroup scores 8 query rows across two padded
 /// `KT / 2` key sub-tiles, reducing heads directly from `thread_elements()` with no reduction barriers.

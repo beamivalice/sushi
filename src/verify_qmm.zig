@@ -1,5 +1,5 @@
 const trunk_helpers_test = @import("trunk_helpers_test.zig");
-const shared_msl = @import("kernels/shared_msl.zig");
+const msl = @import("kernels/msl/verify_qmm.zig");
 const std = @import("std");
 const mlx = @import("mlx.zig");
 const test_support = @import("test_support.zig");
@@ -50,18 +50,18 @@ const verifyQmmParityVerdict = trunk_helpers_test.verifyQmmParityVerdict;
 /// (4 values per 3 bytes at 6 bits, 8 per 5 bytes at 5, one byte per value at
 /// 8) — this is not a fresh reading of MLX's packing.
 
-pub const verifyQmmSource = shared_msl.verify_qmm.verifyQmmSource;
+pub const verifyQmmSource = msl.verifyQmmSource;
 
 /// Wide multi-simdgroup tile for HUGE N (the lm_head class): NSG independent
 /// simdgroups ride one threadgroup purely to give the scheduler fewer,
 /// heavier units — the split-K tiny-tile grid measurably thrashes there
 /// (2.1x stock at M=4), while this tile holds 1.18x off the weight-stream
 /// floor per the source ledger. Full-K per simdgroup, no barrier.
-pub const verifyQmmMsgSource = shared_msl.verify_qmm.verifyQmmMsgSource;
+pub const verifyQmmMsgSource = msl.verifyQmmMsgSource;
 
 /// msg column-tile width per M: 4 columns through M=6, 2 for M=7 (14
 /// accumulators — under the 24 ceiling; covers the depth-6 verify lm_head).
-pub const vqmmMsgBn = shared_msl.verify_qmm.vqmmMsgBn;
+pub const vqmmMsgBn = msl.vqmmMsgBn;
 
 /// Kernel text is built at runtime into a scratch arena: comptime string work for 24 tiles costs seconds of Sema.
 
@@ -465,9 +465,9 @@ fn runVerifyQmmMsg(
     return y;
 }
 
-pub const VQMM_NAX_HEADER = shared_msl.verify_qmm.VQMM_NAX_HEADER;
+pub const VQMM_NAX_HEADER = msl.VQMM_NAX_HEADER;
 
-const VQMM_NAX_NSG = shared_msl.verify_qmm.VQMM_NAX_NSG;
+const VQMM_NAX_NSG = msl.VQMM_NAX_NSG;
 
 /// Adapted from MTPLX's _build_kernel_m16_nax_ktmpl (nax_verify.py,
 /// Apache-2.0; single-brace form of their f-string). The tensor
@@ -482,7 +482,7 @@ const VQMM_NAX_NSG = shared_msl.verify_qmm.VQMM_NAX_NSG;
 /// the threadgroup. T/GS/KCONST arrive as template args (MLX name-mangles
 /// template values into the host_name, so one kernel object serves every
 /// specialization — the GDN Dk/Dv precedent).
-pub const VQMM_NAX_SOURCE = shared_msl.verify_qmm.VQMM_NAX_SOURCE;
+pub const VQMM_NAX_SOURCE = msl.VQMM_NAX_SOURCE;
 
 var vqmm_nax_kernel: ?mlx.mlx_fast_metal_kernel = null;
 

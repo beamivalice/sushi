@@ -1,10 +1,9 @@
 //! Pure leaf containing Step-5 MSL kernel source constants.
-//! Imports ONLY `std`, `../metal_keys.zig`, and `../kernels/shared_msl.zig`.
+//! Imports ONLY `std`, `../metal_keys.zig`, and `../kernels/msl/{metal_def,sparse}.zig`.
 const std = @import("std");
 const metal_keys = @import("../metal_keys.zig");
-const shared_msl = @import("../kernels/shared_msl.zig");
-const metal_def = shared_msl.metal_def;
-const sparse = shared_msl.sparse;
+const metal_def = @import("../kernels/msl/metal_def.zig");
+const sparse = @import("../kernels/msl/sparse.zig");
 
 // ── src/step5/step5_attn.zig ──
 pub const step5_attn = struct {

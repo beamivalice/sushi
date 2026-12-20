@@ -16,7 +16,7 @@
 // quantized-attention kernels key on the affine triple (`trunk.zig`).
 
 const std = @import("std");
-const shared_msl = @import("kernels/shared_msl.zig");
+const msl = @import("kernels/msl/kv_quant.zig");
 const mlx = @import("mlx.zig");
 const kv_quant_config = @import("kv_quant_config.zig");
 const expectError = @import("test_expect.zig").expectError;
@@ -120,7 +120,7 @@ pub fn dequantizeAffine(
 /// Reads strided 4D `[B, H, S, K_dim]` and `[B, H, S, V_dim]` inputs (last stride == 1) and writes
 /// bit-identical affine-quantized codes, scales, and biases directly into `[B, H, dst_cap, ...]`
 /// cache buffers at sequence offset `meta[0]` (`dst_cap = meta[1]`).
-pub const APPEND_AFFINE_SOURCE = shared_msl.kv_quant.APPEND_AFFINE_SOURCE;
+pub const APPEND_AFFINE_SOURCE = msl.APPEND_AFFINE_SOURCE;
 
 var append_affine_kernel: ?mlx.mlx_fast_metal_kernel = null;
 

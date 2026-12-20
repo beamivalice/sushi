@@ -7,7 +7,7 @@
 
 const std = @import("std");
 const shared_cell = @import("shared_cell.zig");
-const shared_msl = @import("kernels/shared_msl.zig");
+const msl = @import("kernels/msl/fp8_block.zig");
 const mlx = @import("mlx.zig");
 const log = @import("log.zig");
 const nax_gate = @import("nax_gate.zig");
@@ -88,43 +88,43 @@ pub const RowSplit = struct {
 /// order: fp8.h's `(b & 127) << 7` half with the sign as the half sign bit;
 /// IEEE multiply is sign-magnitude symmetric, so `* 256h` is exact for every
 /// code including -0 (0x80).
-pub const E4M3_HEADER = shared_msl.fp8.E4M3_HEADER;
+pub const E4M3_HEADER = msl.E4M3_HEADER;
 
 
-pub const GEMV_DIRECT_CAP = shared_msl.fp8.GEMV_DIRECT_CAP;
+pub const GEMV_DIRECT_CAP = msl.GEMV_DIRECT_CAP;
 
-pub const GEMV_STAGED_CAP = shared_msl.fp8.GEMV_STAGED_CAP;
+pub const GEMV_STAGED_CAP = msl.GEMV_STAGED_CAP;
 
 /// One simdgroup owns NR stored rows for all M input rows.
-pub const GEMV_HEAD = shared_msl.fp8.GEMV_HEAD;
+pub const GEMV_HEAD = msl.GEMV_HEAD;
 
 /// Lanes stride each row in 16-byte chunks (a chunk never straddles a tile)
 /// and read x from device memory: the narrow widths.
-pub const GEMV_DIRECT = shared_msl.fp8.GEMV_DIRECT;
+pub const GEMV_DIRECT = msl.GEMV_DIRECT;
 
 /// x staged per S tiles in threadgroup memory, shared by the SGS*NR rows of
 /// the threadgroup: past a few rows, re-reading x per row outweighs the weight.
-pub const GEMV_STAGED = shared_msl.fp8.GEMV_STAGED;
+pub const GEMV_STAGED = msl.GEMV_STAGED;
 
-pub const GEMV_TAIL = shared_msl.fp8.GEMV_TAIL;
+pub const GEMV_TAIL = msl.GEMV_TAIL;
 
-pub const GEMV_STORE_1 = shared_msl.fp8.GEMV_STORE_1;
+pub const GEMV_STORE_1 = msl.GEMV_STORE_1;
 
-pub const GEMV_STORE_3 = shared_msl.fp8.GEMV_STORE_3;
+pub const GEMV_STORE_3 = msl.GEMV_STORE_3;
 
 /// One thread per 16-byte chunk: `bf16(code * scale)`, the value the bf16
 /// route stored, written row-major into the output its row belongs to.
-pub const DEQUANT_BODY = shared_msl.fp8.DEQUANT_BODY;
+pub const DEQUANT_BODY = msl.DEQUANT_BODY;
 
-pub const DEQUANT_DST_1 = shared_msl.fp8.DEQUANT_DST_1;
+pub const DEQUANT_DST_1 = msl.DEQUANT_DST_1;
 
-pub const DEQUANT_DST_3 = shared_msl.fp8.DEQUANT_DST_3;
+pub const DEQUANT_DST_3 = msl.DEQUANT_DST_3;
 
-pub const DEQUANT_TAIL = shared_msl.fp8.DEQUANT_TAIL;
+pub const DEQUANT_TAIL = msl.DEQUANT_TAIL;
 
-pub const TILE_HEADER = shared_msl.fp8.TILE_HEADER;
+pub const TILE_HEADER = msl.TILE_HEADER;
 
-const TILE_ROW_TILES = shared_msl.fp8.TILE_ROW_TILES;
+const TILE_ROW_TILES = msl.TILE_ROW_TILES;
 
 /// 8 simdgroups split K over 32 stored rows; each step one writes the dequant route's own `bf16(code * scale)`
 /// into a 16x32 tile and runs it on the matrix units against its z block's MT 16-row tiles of x (zero-padded),
@@ -137,9 +137,9 @@ const TILE_ROW_TILES = shared_msl.fp8.TILE_ROW_TILES;
 
 
 /// `text` once per row tile, each `$` replaced by the tile's index.
-const tileRepeat = shared_msl.fp8.tileRepeat;
+const tileRepeat = msl.tileRepeat;
 
-pub const tileSource = shared_msl.fp8.tileSource;
+pub const tileSource = msl.tileSource;
 
 const Kind = enum { gemv, staged, dequant, tile };
 

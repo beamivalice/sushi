@@ -1,5 +1,5 @@
 const mlx_util = @import("mlx_util.zig");
-const shared_msl = @import("kernels/shared_msl.zig");
+const msl = @import("kernels/msl/moe_stream_compute.zig");
 const trunk = @import("trunk.zig");
 const trunk_helpers_test = @import("trunk_helpers_test.zig");
 const std = @import("std");
@@ -86,7 +86,7 @@ pub fn routerSwapLogits(out: *mlx.mlx_array, router_logits: mlx.mlx_array, kind:
 /// selected within `gap` (lowest index on ties) unless it is starved. Writes the
 /// picked ids and their slots. The host still runs its own pick and keeps the
 /// GPU result only when both agree.
-pub const EXPERT_PICK_SOURCE = shared_msl.stream_compute.EXPERT_PICK_SOURCE;
+pub const EXPERT_PICK_SOURCE = msl.EXPERT_PICK_SOURCE;
 
 var expert_pick_kernel: ?mlx.mlx_fast_metal_kernel = null;
 
