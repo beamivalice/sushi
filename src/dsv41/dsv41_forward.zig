@@ -1638,7 +1638,7 @@ fn draftPass(
         var view = mlx.mlx_array_new();
         errdefer _ = mlx.mlx_array_free(view);
         try mlx.check(mlx.mlx_slice(&view, out_blk.*.?, &[_]c_int{ 0, 0 }, 2, &[_]c_int{ ci(B), @intCast(c.vocab) }, 2, &[_]c_int{ 1, 1 }, 2, sc.s));
-        // Evaluate `all`, `view`, and `conf` together to avoid a second synchronous eval after `writeFixed`.
+        // Settle `all`, `view`, and `conf` in one call after queuing `writeFixed` (on Cooler `landed` settles `heads` eagerly).
         try evalAll(&.{ all, view, conf });
         out.logits_gpu = view;
     } else {

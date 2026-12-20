@@ -2089,8 +2089,9 @@ pub const REJ_PAR_HEADER = SD1_HEADER ++ "\n" ++
     \\#define REJ_SUB 256u
     \\#define REJ_SCALE 16384.0f
     \\#define REJ_INV_SCALE (1.0f / 16384.0f)
-    \\static_assert(2u * REJ_SUB <= 1024u, "ce2 must hold 2 * REJ_SUB");
-    \\static_assert(32u * 32u <= 1024u, "ce2 must hold 32x32 pfc_");
+    \\#define REJ_CE2 1024u
+    \\static_assert(2u * REJ_SUB <= REJ_CE2, "ce2 must hold 2 * REJ_SUB");
+    \\static_assert(32u * 32u <= REJ_CE2, "ce2 must hold 32x32 pfc_");
     \\static inline uint rej_side_row(uint sid, uint total_rows) { return (sid < total_rows) ? sid : (sid - total_rows); }
     \\static inline bool rej_is_v4(uint r, uint v, ulong addr, ulong sz4) { return ((size_t(r) * v) & 3u) == 0u && ((addr & (sz4 - 1u)) == 0u); }
     \\#define REJ_SIDE_PTR(vp_, dp_, sid_, rows_) (((sid_) < (rows_)) ? ((vp_) + size_t(sid_) * V) : ((dp_) + size_t((sid_) - (rows_)) * V))
@@ -2291,7 +2292,7 @@ pub const REJ_P3_SOURCE =
     \\threadgroup float ps_z2c[32];
     \\threadgroup uint* ci2 = sd_p;
     \\threadgroup uint ck[SD_CACHE];
-    \\threadgroup float ce2[1024];
+    \\threadgroup float ce2[REJ_CE2];
     \\
     \\float m = -INFINITY;
     \\for (uint g = 0u; g < REJ_G; ++g) m = metal::max(m, pm[sid * REJ_G + g]);
@@ -2679,7 +2680,7 @@ pub const REJ_P5_SOURCE =
     \\threadgroup float ps_zc[32];
     \\threadgroup uint* ci2 = sd_p;
     \\threadgroup uint ck[SD_CACHE];
-    \\threadgroup float ce2[1024];
+    \\threadgroup float ce2[REJ_CE2];
     \\
     \\float m_p = -INFINITY, inv_z_p = 0.0f; uint last_k_p = 0u, last_i_p = 0u;
     \\float m_q = -INFINITY, inv_z_q = 0.0f; uint last_k_q = 0u, last_i_q = 0u;
@@ -4257,7 +4258,7 @@ test "sampler draw rejectionVerdict: V=4096 forced reject recovers residual id 1
         try testing.expectEqual(@as(u32, 0), res_fb[0]);
         try testing.expectEqual(want, res_fb[1]);
     }
-    // Regression for REJ_P3 cut_lo != cut_hi nucleus truncation (chaos finding 1):
+    // Regression for REJ_P3 cut_lo != cut_hi nucleus truncation:
     // cut_lo=0 (2 ids), cut_hi=3 (3 ids); host keeps id 2000 (prob 0.100), so drafting 2000 with P==Q must accept.
     {
         const Vcut: usize = 4096;
@@ -4285,7 +4286,45 @@ test "sampler draw rejectionVerdict: V=4096 forced reject recovers residual id 1
         try testing.expectEqual(@as(u32, 1), res_c[0]);
         try testing.expectEqual(@as(u32, 2000), res_c[1]);
     }
-    // Regression for REJ_P3/P5 threadgroup ce2[1024] capacity & cut_lo==cut_hi soundness:
+    // Regression for REJ_P5 sub_lo != sub_hi nucleus truncation:
+    // ids 0..1099=0.0, id 2000=-0.1, id 3000=-0.3, rest -inf at top_p=0.999373 (sub_lo=51, sub_hi=153).
+    // Descent keeps id 3000 (cum 1100.9048 < pz 1100.9549), so drafting 3000 with P==Q must accept.
+    {
+        const Vsb: usize = 4096;
+        const inf_sb = std.math.inf(f32);
+        const vp_sb = try a.alloc(f32, 2 * Vsb);
+        defer a.free(vp_sb);
+        @memset(vp_sb, -inf_sb);
+        for (0..2) |r| {
+            for (0..1100) |i| vp_sb[r * Vsb + i] = 0.0;
+            vp_sb[r * Vsb + 2000] = -0.1;
+            vp_sb[r * Vsb + 3000] = -0.3;
+        }
+        const v_sb = try mlx.newData(vp_sb.ptr, &[_]c_int{ 2, @intCast(Vsb) }, .float32);
+        defer _ = mlx.mlx_array_free(v_sb);
+        const d_sb = try mlx.newData(vp_sb.ptr, &[_]c_int{ 1, @intCast(Vsb) }, .float32);
+        defer _ = mlx.mlx_array_free(d_sb);
+        const keys_sb = [_][6]u32{
+            .{ 1, 2, 3, 4, 5, 6 },
+            .{ 1, 2, 3, 4, 5, 6 },
+        };
+        const saved_grant_sb = grant_for_test;
+        const saved_ladder_sb = reject_ladder;
+        defer {
+            grant_for_test = saved_grant_sb;
+            reject_ladder = saved_ladder_sb;
+        }
+        for ([_]u32{ 1024, 256 }) |g| {
+            ladderForTest(g);
+            const r_sb = try rejectionVerdict(v_sb, d_sb, &.{ 3000, 0 }, 1, 1.0, 0.999373, 0, 0.0, &keys_sb, s);
+            defer _ = mlx.mlx_array_free(r_sb);
+            try mlx.check(mlx.mlx_array_eval(r_sb));
+            const res_sb = try mlx.hostResult(u32, r_sb, null);
+            try testing.expectEqual(@as(u32, 1), res_sb[0]);
+            try testing.expectEqual(@as(u32, 3000), res_sb[1]);
+        }
+    }
+    // Regression for REJ_P3/P5 threadgroup ce2[REJ_CE2] capacity & cut_lo==cut_hi soundness:
     // >1024 logits in the top 0.5-nat bin forces go_sub (ce2[REJ_SUB+tid]) and descent fallback
     // (pfc_[sg][d]) at both grant 1024 and grant 256.
     {
@@ -4318,13 +4357,13 @@ test "sampler draw rejectionVerdict: V=4096 forced reject recovers residual id 1
             .{ 10, 20, 30, 40, bk_s[0], bk_s[1] },
         };
         const saved_grant = grant_for_test;
+        const saved_ladder = reject_ladder;
         defer {
             grant_for_test = saved_grant;
-            reject_ladder = .{ .rungs = &.{ 1024, 512, 256 } };
+            reject_ladder = saved_ladder;
         }
         for ([_]u32{ 1024, 256 }) |g| {
-            grant_for_test = g;
-            reject_ladder = .{ .rungs = &.{g} };
+            ladderForTest(g);
             const r_go = try rejectionVerdict(v_s, d_s, &.{ want_s, 0 }, 1, 1.0, top_p_s, 0, 0.0, &keys_s, s);
             defer _ = mlx.mlx_array_free(r_go);
             try mlx.check(mlx.mlx_array_eval(r_go));
