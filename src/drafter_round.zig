@@ -508,8 +508,9 @@ pub fn Rounds(comptime A: type) type {
             if (forced) |f| if (f > block_len) for (block_len..f) |i| {
                 ids_buf[i] = ids_buf[block_len - 1];
             };
-            // The budget pre-commit invariant: t1 and the kept drafts together fit the tokens still allowed.
-            const stage_rows: usize = if (forced) |f| f else policy.rows(conf_buf[0 .. block_len - 1]);
+            // The budget pre-commit invariant: t1 and the kept drafts together fit the tokens still allowed,
+            // and adaptive selection never exceeds the initialized entries in `ids_buf[0..block_len]`.
+            const stage_rows: usize = if (forced) |f| f else @min(policy.rows(conf_buf[0 .. block_len - 1]), block_len);
             var wanted: usize = stage_rows;
             var stage_conf_len: usize = block_len - 1;
             var blind_replaced: bool = false;

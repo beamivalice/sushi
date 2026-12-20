@@ -4,23 +4,20 @@ const custom = @import("../tensor/metallib_custom.zig");
 const step = @import("mistral5_gdp.zig").specs[1];
 
 const dt_body =
-    \\      const float d_t = simd_broadcast(dec, ushort(dt));
-    \\      s0 *= d_t;
-    \\      s1 *= d_t;
+    \\      const float4 db = db_s[dt];
+    \\      s0 *= db.x;
+    \\      s1 *= db.x;
     \\      #pragma clang loop unroll(full)
     \\      for (uint h = 0u; h < 3u; ++h) {
-    \\        const float4 key = k_s[dt][h][lane];
-    \\        const float b_t = simd_broadcast(betas[h], ushort(dt));
-    \\        const float v0_t = simd_broadcast(v0[h], ushort(dt));
-    \\        const float v1_t = simd_broadcast(v1[h], ushort(dt));
-    \\        const float p0 = simd_sum(dot(s0, key));
-    \\        const float p1 = simd_sum(dot(s1, key));
-    \\        const float delta0 = (v0_t - p0) * b_t;
-    \\        const float delta1 = (v1_t - p1) * b_t;
+    \\        const float4 key = qk_s[dt][h + 1u][lane];
+    \\        const float2 vp = v_s[dt][h][sg];
+    \\        const float b_t = h == 0u ? db.y : (h == 1u ? db.z : db.w);
+    \\        const float delta0 = (vp.x - simd_sum(dot(s0, key))) * b_t;
+    \\        const float delta1 = (vp.y - simd_sum(dot(s1, key))) * b_t;
     \\        s0 = fma(key, float4(delta0), s0);
     \\        s1 = fma(key, float4(delta1), s1);
     \\      }
-    \\      const float4 qv = q_s[dt][lane];
+    \\      const float4 qv = qk_s[dt][0][lane];
     \\      const float y0 = simd_sum(dot(s0, qv));
     \\      const float y1 = simd_sum(dot(s1, qv));
     \\      if (!lane) *reinterpret_cast<device float2*>(result + size_t(t0 + dt) * out_dim + i0) = float2(y0, y1);
@@ -34,68 +31,56 @@ pub const specs = [_]custom.KernelSpec{.{
     .source =
     \\const uint tid = thread_position_in_threadgroup.x;
     \\const uint tg = threadgroup_position_in_grid.x;
-    \\const uint head = tg / 4u;
-    \\const uint sg = tid / 32u;
+    \\const uint head = tg >> 2u;
+    \\const uint sg = tid >> 5u;
     \\const uint lane = tid & 31u;
     \\const uint dv_row0 = (tg & 3u) * 16u + sg * 2u;
     \\const uint i0 = head * 64u + dv_row0;
-    \\const size_t q_dim = size_t(HEADS) * 128u, qk_dim = 4u * q_dim;
-    \\const size_t ch = size_t(HEADS) * 704u, out_dim = size_t(HEADS) * 64u;
-    \\const size_t h_cnt = size_t(HEADS);
-    \\const size_t head_q_off = size_t(head) * 128u;
-    \\const size_t head_k_off = q_dim + size_t(head) * 384u;
-    \\const size_t head_v_off = qk_dim + size_t(head) * 192u + dv_row0;
+    \\const uint h_cnt = uint(HEADS);
+    \\const size_t ch = size_t(h_cnt) * 704u, out_dim = size_t(h_cnt) * 64u;
     \\const uint T = uint(z_shape[0]);
-    \\threadgroup float4 q_s[4][32];
-    \\threadgroup float4 k_s[4][3][32];
+    \\threadgroup float4 qk_s[4][4][32];
+    \\threadgroup float4 db_s[4];
+    \\threadgroup float2 v_s[4][3][8];
     \\device float4* state4 = reinterpret_cast<device float4*>(state);
     \\float4 s0 = COLD ? float4(0.f) : state4[size_t(i0) * 32u + lane];
     \\float4 s1 = COLD ? float4(0.f) : state4[size_t(i0 + 1u) * 32u + lane];
-    \\const float rate = -metal::precise::exp(alog[head]);
-    \\const float dt_bias = bias[head];
     \\for (uint t0 = 0u; t0 < T; t0 += 4u) {
     \\  const uint tb = min(4u, T - t0);
     \\  // Each SIMD group copies one contiguous Q or K vector per pass (2 full passes for tb==4).
     \\  for (uint slot = tid; slot < tb * 128u; slot += 256u) {
     \\    const uint dt = slot >> 7u;
     \\    const uint plane = (slot >> 5u) & 3u;
-    \\    const size_t offset = plane == 0u ? head_q_off : head_k_off + size_t(plane - 1u) * 128u;
-    \\    const float4 vec = *reinterpret_cast<const device float4*>(z + size_t(t0 + dt) * ch + offset + lane * 4u);
-    \\    if (plane == 0u) q_s[dt][lane] = vec;
-    \\    else k_s[dt][plane - 1u][lane] = vec;
+    \\    const uint offset = plane == 0u ? head * 128u : h_cnt * 128u + head * 384u + (plane - 1u) * 128u;
+    \\    qk_s[dt][plane][lane] = *reinterpret_cast<const device float4*>(z + size_t(t0 + dt) * ch + offset + lane * 4u);
     \\  }
-    \\  // Preload decay, betas, and both V rows into registers (zero global reads inside dt loop).
-    \\  float dec = 0.f;
-    \\  float3 betas = float3(0.f);
-    \\  float3 v0 = float3(0.f);
-    \\  float3 v1 = float3(0.f);
-    \\  if (lane < tb) {
-    \\    const size_t row_t = size_t(t0 + lane);
-    \\    const size_t vb = row_t * ch + head_v_off;
-    \\    #pragma clang loop unroll(full)
-    \\    for (uint h = 0u; h < 3u; ++h) {
-    \\      const float2 vp = *reinterpret_cast<const device float2*>(z + vb + size_t(h) * 64u);
-    \\      v0[h] = vp.x;
-    \\      v1[h] = vp.y;
-    \\    }
-    \\    float x = float(decay[(PACKED ? row_t * 772u + 768u : row_t) * h_cnt + head]) + dt_bias;
-    \\    float g = rate * (x > 20.f ? x : metal::precise::log(1.f + metal::precise::exp(x)));
+    \\  // Preload V rows into threadgroup SRAM (1 coalesced pass; uniform broadcast per SG).
+    \\  if (tid < tb * 24u) {
+    \\    const uint dt = tid / 24u;
+    \\    const uint rem = tid - dt * 24u;
+    \\    const uint h = rem >> 3u;
+    \\    const uint sg_v = rem & 7u;
+    \\    const uint row_v = (tg & 3u) * 16u + sg_v * 2u;
+    \\    const size_t vb = size_t(t0 + dt) * ch + size_t(h_cnt * 512u + head * 192u + row_v + h * 64u);
+    \\    v_s[dt][h][sg_v] = *reinterpret_cast<const device float2*>(z + vb);
+    \\  }
+    \\  // Compute decay and betas once per token (uniform broadcast across all 8 SGs).
+    \\  if (tid >= 224u && tid < 224u + tb) {
+    \\    const uint dt = tid - 224u;
+    \\    const size_t row_t = size_t(t0 + dt);
+    \\    const float x = float(decay[(PACKED ? row_t * 772u + 768u : row_t) * size_t(h_cnt) + head]) + bias[head];
+    \\    float g = -metal::precise::exp(alog[head]) * (x > 20.f ? x : metal::precise::log(1.f + metal::precise::exp(x)));
     \\    if (BOUNDED) g = max(g, as_type<float>(LOWER));
-    \\    dec = metal::precise::exp(g);
-    \\    #pragma clang loop unroll(full)
-    \\    for (uint h = 0u; h < 3u; ++h)
-    \\      betas[h] = 1.f / (1.f + metal::precise::exp(-float(beta[(PACKED ? row_t * 772u + 769u : row_t * 3u) * h_cnt + head * 3u + h])));
+    \\    const size_t b_base = (PACKED ? row_t * 772u + 769u : row_t * 3u) * size_t(h_cnt) + head * 3u;
+    \\    db_s[dt] = float4(
+    \\      metal::precise::exp(g),
+    \\      1.f / (1.f + metal::precise::exp(-float(beta[b_base + 0u]))),
+    \\      1.f / (1.f + metal::precise::exp(-float(beta[b_base + 1u]))),
+    \\      1.f / (1.f + metal::precise::exp(-float(beta[b_base + 2u]))));
     \\  }
     \\  threadgroup_barrier(mem_flags::mem_threadgroup);
-    \\  if (tb == 4u) {
-    \\    #pragma clang loop unroll(full)
-    \\    for (uint dt = 0u; dt < 4u; ++dt) {
+    \\  for (uint dt = 0u; dt < tb; ++dt) {
     ++ "\n" ++ dt_body ++ "\n" ++
-        \\    }
-        \\  } else {
-        \\    for (uint dt = 0u; dt < tb; ++dt) {
-    ++ "\n" ++ dt_body ++ "\n" ++
-        \\    }
         \\  }
         \\  if (t0 + 4u < T) threadgroup_barrier(mem_flags::mem_threadgroup);
         \\}

@@ -80,7 +80,7 @@ const scalar = [_]mlp.custom.KernelSpec{
         \\    uint s=uint(static_cast<simd_vote::vote_t>(simd_ballot(z>=0.f)));
         \\    uint h=uint(static_cast<simd_vote::vote_t>(simd_ballot(abs(z)>=thr)));
         \\    if(l==0){
-        \\        ((threadgroup uint*)signs)[j]=s;
+        \\        ((threadgroup uint*)signs)[j]=~s;
         \\        ((threadgroup uint*)high)[j]=h;
         \\    }
         \\}
@@ -95,7 +95,7 @@ const scalar = [_]mlp.custom.KernelSpec{
         \\const uint n=codes_shape[0], k=width/4;
         \\const device uint4* W=(const device uint4*)codes;
         \\const bool active=l<k;
-        \\const uint4 ns0=active?~signs[l]:uint4(0u);
+        \\const uint4 ns0=active?signs[l]:uint4(0u);
         \\const uint4 h0=active?high[l]:uint4(0u);
         \\const uint step=4u*stride;
         \\const size_t row_step=size_t(step)*k;
@@ -141,42 +141,39 @@ const scalar = [_]mlp.custom.KernelSpec{
         \\        }
         \\    }
         \\} else {
+        \\    // Software-pipeline row v+step loads across popcount+simd_sum using TG-loaded planes
+        \\    // to keep peak registers below Apple10's 64-GPR occupancy cliff.
         \\    const bool active1=l+32u<k;
-        \\    const uint4 ns1=active1?~signs[l+32u]:uint4(0u);
-        \\    const uint4 h1=active1?high[l+32u]:uint4(0u);
-        \\    for(uint v=b+sg*stride;v<n;v+=8u*stride){
-        \\        const uint u=v+step;
-        \\        const bool oku=u<n;
-        \\        const float sv=float(scales[v]);
-        \\        const float su=oku?float(scales[u]):0.f;
+        \\    uint v=b+sg*stride;
+        \\    if(v<n){
         \\        const device uint4* wptr=W+size_t(v)*k+l;
-        \\        uint4 a0=0,b0=0,a1=0,b1=0;
-        \\        if(active) a0=wptr[0];
-        \\        if(active1) b0=wptr[32];
-        \\        if(oku){
-        \\            if(active) a1=wptr[row_step];
-        \\            if(active1) b1=wptr[row_step+32];
-        \\        }
-        \\        {
-        \\            const uint4 x0=active?(a0^ns0):uint4(0u);
-        \\            uint4 c=popcount(x0)+popcount(x0&h0);
+        \\        uint4 a0=wptr[0];
+        \\        uint4 b0=active1?wptr[32]:uint4(0u);
+        \\        float sv=float(scales[v]);
+        \\        for(;v+step<n;v+=step){
+        \\            const uint u=v+step;
+        \\            const device uint4* nptr=wptr+row_step;
+        \\            const uint4 a1=nptr[0];
+        \\            const uint4 b1=active1?nptr[32]:uint4(0u);
+        \\            const float su=float(scales[u]);
+        \\            const uint4 x0=a0^signs[l];
+        \\            uint4 c=popcount(x0)+popcount(x0&high[l]);
         \\            if(active1){
-        \\                const uint4 y0=b0^ns1;
-        \\                c+=popcount(y0)+popcount(y0&h1);
+        \\                const uint4 y0=b0^signs[l+32u];
+        \\                c+=popcount(y0)+popcount(y0&high[l+32u]);
         \\            }
         \\            const float score=float(2*int(simd_sum(c.x+c.y+c.z+c.w))-bias)*sv;
         \\            if(score>best){best=score;id=v;}
+        \\            wptr=nptr; a0=a1; b0=b1; sv=su;
         \\        }
-        \\        if(oku){
-        \\            const uint4 x1=active?(a1^ns0):uint4(0u);
-        \\            uint4 c=popcount(x1)+popcount(x1&h0);
-        \\            if(active1){
-        \\                const uint4 y1=b1^ns1;
-        \\                c+=popcount(y1)+popcount(y1&h1);
-        \\            }
-        \\            const float score=float(2*int(simd_sum(c.x+c.y+c.z+c.w))-bias)*su;
-        \\            if(score>best){best=score;id=u;}
+        \\        const uint4 x0=a0^signs[l];
+        \\        uint4 c=popcount(x0)+popcount(x0&high[l]);
+        \\        if(active1){
+        \\            const uint4 y0=b0^signs[l+32u];
+        \\            c+=popcount(y0)+popcount(y0&high[l+32u]);
         \\        }
+        \\        const float score=float(2*int(simd_sum(c.x+c.y+c.z+c.w))-bias)*sv;
+        \\        if(score>best){best=score;id=v;}
         \\    }
         \\}
         \\if(l==0){peaks[sg]=best; winners[sg]=id;}
@@ -439,16 +436,15 @@ pub const specs = scalar ++ [_]mlp.custom.KernelSpec{
         \\        const float sv=float(scales[v]);
         \\        const float su=oku?float(scales[u]):0.f;
         \\        const device uint4* wptr=W+size_t(v)*k+l;
-        \\        uint4 a0=0, b0=0, a1=0, b1=0;
-        \\        if(active) a0=wptr[0];
+        \\        uint4 a0=wptr[0], b0=0, a1=0, b1=0;
         \\        if(active1) b0=wptr[32];
         \\        if(oku){
-        \\            if(active) a1=wptr[row_step];
+        \\            a1=wptr[row_step];
         \\            if(active1) b1=wptr[row_step+32];
         \\        }
         \\        #pragma unroll
         \\        for(uint r=0;r<CAP;r++) if(r<rows){
-        \\            const uint4 x0=active?(a0^signs[r][l]):uint4(0u);
+        \\            const uint4 x0=a0^signs[r][l];
         \\            uint4 c0=popcount(x0)+popcount(x0&high[r][l]);
         \\            if(active1){
         \\                const uint4 y0=b0^signs[r][l+32u];
@@ -460,7 +456,7 @@ pub const specs = scalar ++ [_]mlp.custom.KernelSpec{
         \\        if(oku){
         \\            #pragma unroll
         \\            for(uint r=0;r<CAP;r++) if(r<rows){
-        \\                const uint4 x1=active?(a1^signs[r][l]):uint4(0u);
+        \\                const uint4 x1=a1^signs[r][l];
         \\                uint4 c1=popcount(x1)+popcount(x1&high[r][l]);
         \\                if(active1){
         \\                    const uint4 y1=b1^signs[r][l+32u];

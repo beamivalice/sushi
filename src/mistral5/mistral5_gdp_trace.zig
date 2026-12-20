@@ -44,6 +44,7 @@ pub const specs = [_]custom.KernelSpec{
     },
     convTraceBatch(),
     stepTraceBatch(),
+    stepTraceFused(),
 };
 
 const wave = gdp.wave;
@@ -197,6 +198,164 @@ fn stepTraceSource(comptime batched: bool) []const u8 {
     else
         "\nif (replay) live[i * 32 + lane] = s;\n" ++
             "else reinterpret_cast<device float4*>(post)[i * 32 + lane] = s;\n");
+}
+
+fn stepTraceFused() custom.KernelSpec {
+    return .{
+        .name = "sushi_m5_gdp_step_trace_fused",
+        .inputs = &.{
+            mlp.input("packed_in", .bfloat16),
+            mlp.input("filter", .bfloat16),
+            mlp.input("hist", .float32),
+            mlp.input("state", .float32),
+            mlp.input("alog", .float32),
+            mlp.input("bias", .float32),
+            mlp.input("weight", .bfloat16),
+        },
+        .outputs = &.{
+            mlp.output("out", .bfloat16),
+            mlp.output("post", .float32),
+            mlp.output("hist_seq", .float32),
+            mlp.output("post_hist", .float32),
+            mlp.output("z", .float32),
+            mlp.output("gates", .bfloat16),
+        },
+        .params = gdp.specs[3].params,
+        .source =
+        \\const uint tid = thread_position_in_threadgroup.x;
+        \\const uint lane = tid & 31u, sg = tid >> 5u;
+        \\const uint sg_stride = threads_per_threadgroup.x >> 5u;
+        \\const uint head = threadgroup_position_in_grid.x;
+        \\const uint H = uint(HEADS);
+        \\const uint stride = H * 176u;
+        \\const uint T = uint(packed_in_shape[0]);
+        \\threadgroup float4 vec[4][176];
+        \\threadgroup float2 values[4][32];
+        \\threadgroup float4 dec_beta[4];
+        \\for (uint t0 = 0u; t0 < T; t0 += 4u) {
+        \\  const uint tb = min(4u, T - t0);
+        \\  // Parallel causal conv across all tokens in chunk (6 SIMD groups per token).
+        \\  for (uint g_idx = sg; g_idx < tb * 6u; g_idx += sg_stride) {
+        \\    const uint dt = g_idx / 6u;
+        \\    const uint c_sg = g_idx - dt * 6u;
+        \\    const uint c_tid = c_sg * 32u + lane;
+        \\    if (c_tid < 176u) {
+        \\      const uint t = t0 + dt;
+        \\      const uint c = c_tid < 32u ? head * 32u + c_tid
+        \\                   : c_tid < 128u ? H * 32u + head * 96u + (c_tid - 32u)
+        \\                   : H * 128u + head * 48u + (c_tid - 128u);
+        \\      const device bfloat4* p4 = reinterpret_cast<const device bfloat4*>(packed_in);
+        \\      const device float4* h4 = reinterpret_cast<const device float4*>(hist);
+        \\      const uint p_stride = H * 193u;
+        \\      const float4 p0 = int(t) < 3 ? (COLD ? float4(0.f) : h4[size_t(t) * stride + c]) : float4(p4[size_t(t - 3u) * p_stride + c]);
+        \\      const float4 p1 = int(t) < 2 ? (COLD ? float4(0.f) : h4[size_t(t + 1u) * stride + c]) : float4(p4[size_t(t - 2u) * p_stride + c]);
+        \\      const float4 p2 = int(t) < 1 ? (COLD ? float4(0.f) : h4[size_t(t + 2u) * stride + c]) : float4(p4[size_t(t - 1u) * p_stride + c]);
+        \\      const float4 x = float4(p4[size_t(t) * p_stride + c]);
+        \\      {
+        \\        device float4* hs4 = reinterpret_cast<device float4*>(hist_seq) + size_t(t) * 3u * stride + c;
+        \\        hs4[0] = p0;
+        \\        hs4[stride] = p1;
+        \\        hs4[2u * stride] = p2;
+        \\      }
+        \\      if (t + 1u == T) {
+        \\        device float4* ph4 = reinterpret_cast<device float4*>(post_hist) + c;
+        \\        ph4[0] = p1;
+        \\        ph4[stride] = p2;
+        \\        ph4[2u * stride] = x;
+        \\      }
+        \\      float4 y;
+        \\      if ((reinterpret_cast<size_t>(filter) & 15u) == 0u) {
+        \\        const device uint4* fptr = reinterpret_cast<const device uint4*>(filter) + 2u * c;
+        \\        const uint4 f0 = fptr[0];
+        \\        const uint4 f1 = fptr[1];
+        \\        const float4 t_0 = float4(as_type<bfloat4>(f0.xy));
+        \\        const float4 t_1 = float4(as_type<bfloat4>(f0.zw));
+        \\        const float4 t_2 = float4(as_type<bfloat4>(f1.xy));
+        \\        const float4 t_3 = float4(as_type<bfloat4>(f1.zw));
+        \\        y = float4(
+        \\          fma(x.x, t_0.w, fma(p2.x, t_0.z, fma(p1.x, t_0.y, p0.x * t_0.x))),
+        \\          fma(x.y, t_1.w, fma(p2.y, t_1.z, fma(p1.y, t_1.y, p0.y * t_1.x))),
+        \\          fma(x.z, t_2.w, fma(p2.z, t_2.z, fma(p1.z, t_2.y, p0.z * t_2.x))),
+        \\          fma(x.w, t_3.w, fma(p2.w, t_3.z, fma(p1.w, t_3.y, p0.w * t_3.x))));
+        \\      } else {
+        \\        const device bfloat4* fbf = reinterpret_cast<const device bfloat4*>(filter) + 4u * c;
+        \\        const float4 t_0 = float4(fbf[0]);
+        \\        const float4 t_1 = float4(fbf[1]);
+        \\        const float4 t_2 = float4(fbf[2]);
+        \\        const float4 t_3 = float4(fbf[3]);
+        \\        y = float4(
+        \\          fma(x.x, t_0.w, fma(p2.x, t_0.z, fma(p1.x, t_0.y, p0.x * t_0.x))),
+        \\          fma(x.y, t_1.w, fma(p2.y, t_1.z, fma(p1.y, t_1.y, p0.y * t_1.x))),
+        \\          fma(x.z, t_2.w, fma(p2.z, t_2.z, fma(p1.z, t_2.y, p0.z * t_2.x))),
+        \\          fma(x.w, t_3.w, fma(p2.w, t_3.z, fma(p1.w, t_3.y, p0.w * t_3.x))));
+        \\      }
+        \\      y *= 1.f / (1.f + metal::precise::exp(-y));
+        \\      if (c_sg < 4u)
+        \\        y *= (c_sg == 0u ? 0.08838834764831845f : 1.f) * metal::precise::rsqrt(simd_sum(dot(y, y)) + 1.e-6f);
+        \\      vec[dt][c_tid] = y;
+        \\      reinterpret_cast<device float4*>(z)[size_t(t) * stride + c] = y;
+        \\    }
+        \\  }
+        \\  // Compute decay/betas and mirror packed gates slice for Replay.
+        \\  if (sg == sg_stride - 1u && lane < tb) {
+        \\    const uint t = t0 + lane;
+        \\    const size_t p_row = size_t(t) * size_t(H) * 772u;
+        \\    const float x_d = float(packed_in[p_row + size_t(H) * 768u + head]) + bias[head];
+        \\    float g = -metal::precise::exp(alog[head]) * (x_d > 20.f ? x_d : metal::precise::log(1.f + metal::precise::exp(x_d)));
+        \\    if (BOUNDED) g = max(g, as_type<float>(LOWER));
+        \\    const size_t b_base = p_row + size_t(H) * 769u + head * 3u;
+        \\    dec_beta[lane] = float4(
+        \\      metal::precise::exp(g),
+        \\      1.f / (1.f + metal::precise::exp(-float(packed_in[b_base + 0u]))),
+        \\      1.f / (1.f + metal::precise::exp(-float(packed_in[b_base + 1u]))),
+        \\      1.f / (1.f + metal::precise::exp(-float(packed_in[b_base + 2u]))));
+        \\    *reinterpret_cast<device bfloat4*>(gates + size_t(t) * size_t(H) * 4u + head * 4u) =
+        \\      *reinterpret_cast<const device bfloat4*>(packed_in + p_row + size_t(H) * 768u + head * 4u);
+        \\  }
+        \\  threadgroup_barrier(mem_flags::mem_threadgroup);
+        \\  for (uint idx = sg; idx < 32u; idx += sg_stride) {
+        \\    const uint row0 = 2u * idx, i0 = head * 64u + row0, i1 = i0 + 1u;
+        \\    const device float4* src4 = reinterpret_cast<const device float4*>(t0 == 0u ? state : post);
+        \\    float4 s0 = (t0 == 0u && COLD) ? float4(0.f) : src4[size_t(i0) * 32u + lane];
+        \\    float4 s1 = (t0 == 0u && COLD) ? float4(0.f) : src4[size_t(i1) * 32u + lane];
+        \\    const uint v_slot = row0 >> 2u;
+        \\    const uint c0 = row0 & 3u, c1 = c0 + 1u;
+        \\    for (uint dt = 0u; dt < tb; ++dt) {
+        \\      const float4 db = dec_beta[dt];
+        \\      s0 *= db.x;
+        \\      s1 *= db.x;
+        \\      #pragma clang loop unroll(full)
+        \\      for (uint h = 0u; h < 3u; ++h) {
+        \\        const float4 key = vec[dt][32u + 32u * h + lane];
+        \\        const float4 vv = vec[dt][128u + 16u * h + v_slot];
+        \\        const float bh = h == 0u ? db.y : (h == 1u ? db.z : db.w);
+        \\        const float d0 = (vv[c0] - simd_sum(dot(s0, key))) * bh;
+        \\        const float d1 = (vv[c1] - simd_sum(dot(s1, key))) * bh;
+        \\        s0 = fma(key, float4(d0), s0);
+        \\        s1 = fma(key, float4(d1), s1);
+        \\      }
+        \\      const float4 qv = vec[dt][lane];
+        \\      const float2 pair = float2(simd_sum(dot(s0, qv)), simd_sum(dot(s1, qv)));
+        \\      if (!lane) values[dt][idx] = pair;
+        \\    }
+        \\    device float4* post4 = reinterpret_cast<device float4*>(post);
+        \\    post4[size_t(i0) * 32u + lane] = s0;
+        \\    post4[size_t(i1) * 32u + lane] = s1;
+        \\  }
+        \\  threadgroup_barrier(mem_flags::mem_threadgroup);
+        \\  if (sg < tb) {
+        \\    const uint t = t0 + sg;
+        \\    const uint c = head * 32u + lane;
+        \\    const size_t i = size_t(t) * size_t(H) * 32u + c;
+        \\    const size_t off = (size_t(t) * 386u + 352u) * size_t(H) + c;
+        \\    const device bfloat16_t* wo_gate = packed_in;
+        \\    float2 y = values[sg][lane];
+        ++ "\n" ++ gdp.gate_body ++ "\n" ++
+            \\  }
+            \\  if (t0 + 4u < T) threadgroup_barrier(mem_flags::mem_threadgroup);
+            \\}
+        ,
+    };
 }
 
 fn stepTraceBatch() custom.KernelSpec {
@@ -419,6 +578,38 @@ fn apply(cache: *gdp.Cache, is_packed: bool, q: Arr, k: Arr, v: Arr, wo_gate: Ar
     const hist_seq = try gdp.fresh(&shape.hist);
     errdefer if (out_hist_seq.ctx == null) api.free(hist_seq);
     saved.z = try gdp.fresh(&.{ rows, ch });
+    if (is_packed and rows <= 8) {
+        const out = api.core_mod.handle(try api.core_mod.fresh(.bfloat16, &.{ rows, out_dim }));
+        errdefer api.free(out);
+        saved.decay = api.core_mod.handle(try api.core_mod.fresh(.bfloat16, &.{ rows, 4 * n_heads }));
+        saved.alog = try api.retain(p.a_log);
+        saved.bias = try api.retain(p.dt_bias);
+        var cfg: api.KernelConfig = .{ .grid = .{ n_heads * 1024, 1, 1 }, .group = .{ 1024, 1, 1 } };
+        try cfg.addOutput(&.{ rows, out_dim }, .bfloat16);
+        try cfg.addOutput(&shape.state, .float32);
+        try cfg.addOutput(&shape.hist, .float32);
+        try cfg.addOutput(&.{ 3, ch }, .float32);
+        try cfg.addOutput(&.{ rows, ch }, .float32);
+        try cfg.addOutput(&.{ rows, 4 * n_heads }, .bfloat16);
+        try gdp.addStepTemplates(&cfg, n_heads, cache.cold, opts.lower_bound, null);
+        try cfg.addTemplate("BEFORE", .{ .boolean = opts.norm_before_gate });
+        try cfg.addTemplate("EPS", .{ .int = @bitCast(opts.eps) });
+        const kf = try mlp.kernel(specs[4]);
+        var threads: c_int = 1024;
+        while (true) {
+            cfg.grid = .{ n_heads * threads, 1, 1 };
+            cfg.group = .{ threads, 1, 1 };
+            api.launchInPlace(kf, &.{ q, p.conv, cache.hist, cache.state, p.a_log, p.dt_bias, p.o_norm }, &cfg, &.{ out, saved.post, hist_seq, saved.post_hist, saved.z, saved.decay }) catch |err| {
+                if (err != error.ThreadGroupTooLarge or threads == 256) return err;
+                threads = @divExact(threads, 2);
+                continue;
+            };
+            break;
+        }
+        out_hist_seq.* = hist_seq;
+        hold.* = saved;
+        return out;
+    }
     const y = try gdp.fresh(&.{ rows, out_dim });
     defer api.free(y);
     var conv = convConfig(ch);
@@ -507,7 +698,10 @@ pub fn checkTraceShapes() !void {
     }
     try expectError(error.TensorShape, traceShape(max_rows + 1, 24));
     try expectError(error.TensorShape, traceShape(0, 40));
-    try std.testing.expectEqual(@as(usize, 4), specs.len);
+    try std.testing.expectEqual(@as(usize, 5), specs.len);
+    try std.testing.expectEqualStrings("sushi_m5_gdp_step_trace_fused", specs[4].name);
+    try std.testing.expectEqual(@as(usize, 7), specs[4].inputs.len);
+    try std.testing.expectEqual(@as(usize, 6), specs[4].outputs.len);
     const conv_b = specs[2];
     const step_b = specs[3];
     try std.testing.expectEqualStrings("sushi_mistral5_gdp_conv_trace_batch", conv_b.name);

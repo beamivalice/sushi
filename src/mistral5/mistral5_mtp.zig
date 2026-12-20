@@ -52,8 +52,23 @@ pub fn soloCostPriors(xfm: *const Trunk) ?@import("../drafter_rows.zig").CostPri
     return soloCostPriorsFor(xfm.config.hidden_size, xfm.config.expert_resident, has_g17);
 }
 
-pub fn stageBlock(_: *const Trunk) u32 {
-    return depth;
+pub fn exactVerifyRowsFor(is_pair1: bool, has_g17: bool, max_h: usize) usize {
+    if (is_pair1 and has_g17) {
+        const limit: usize = @intCast(@max(0, @import("mistral5_pair1_moe.zig").decodeTokensG17(max_h)));
+        return @min(@as(usize, max_rows), limit);
+    }
+    return max_rows;
+}
+
+pub fn exactVerifyRows(xfm: *const Trunk) usize {
+    const c = if (xfm.config.mistral5) |*cfg| cfg else return max_rows;
+    const is_pair1 = @import("mistral5_bill.zig").isPair1(c);
+    const has_g17 = @import("sushi_device").current().has(.matrix_g17);
+    return exactVerifyRowsFor(is_pair1, has_g17, c.moe.expert_hidden_dim);
+}
+
+pub fn stageBlock(xfm: *const Trunk) u32 {
+    return @intCast(@min(@as(usize, depth), exactVerifyRows(xfm) -| 1));
 }
 
 const shortlist = @import("mistral5_shortlist.zig");

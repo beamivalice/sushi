@@ -245,9 +245,10 @@ fn smat16Resolve(comptime slab: bool, comptime p_expr: []const u8, comptime slot
         "    idx_tg[" ++ slot_expr ++ "][tid]=(j<visible) ? j : 0xffffffffu;";
 }
 
-// 16-head FP8 MQA via simdgroup_half8x8 -> float (BK=16, 2 H x 4 D SGs, 13,504 B TG).
-// Raw E4M3->half4 decode for K (scale folded in FP32 after QK), 2-row MLP prefetch,
-// full 256-thread parallel softmax (1 thread per (head, key)), double-buffered idx_tg.
+// 16-head FP8 MQA via simdgroup_half8x8 -> float (BK=8, 2 H x 4 D SGs, 6,848 B TG <= 8 KiB).
+// Warps 0..3 load K and warps 4..7 load V concurrently as 16B uint4 (1 row/thread, overlapping
+// V DRAM latency with K-MMA + softmax), raw E4M3->half4 decode for K (scale folded in FP32
+// after QK), 128-thread parallel softmax (1 thread per (head, key)), double-buffered idx_tg.
 fn attentionSmat16(comptime slab: bool) []const u8 {
     return
     \\uint h0=threadgroup_position_in_grid.x*16u, t=threadgroup_position_in_grid.y;
@@ -255,26 +256,29 @@ fn attentionSmat16(comptime slab: bool) []const u8 {
     \\uint sg_h=sg&1u, sg_d=sg>>1u;
     ++ "\n" ++ metaDecl(slab) ++ "\n" ++
         \\size_t base=(size_t(t)*size_t(N_HEADS)+h0)*256u;
-        \\constexpr uint KV_STRIDE=264u, S_STRIDE=16u, S_D=8u*S_STRIDE, S_H=4u*S_D;
-        \\constexpr uint P_STRIDE=16u, P_H=8u*P_STRIDE;
+        \\constexpr uint KV_STRIDE=264u, S_STRIDE=8u, S_D=8u*S_STRIDE, S_H=4u*S_D;
+        \\constexpr uint P_STRIDE=8u, P_H=8u*P_STRIDE;
         \\threadgroup uchar* tg_raw=reinterpret_cast<threadgroup uchar*>(tg_mem);
         \\threadgroup half (*kv_tg)[KV_STRIDE]=reinterpret_cast<threadgroup half (*)[KV_STRIDE]>(tg_raw);
-        \\threadgroup float* s_tg=reinterpret_cast<threadgroup float*>(tg_raw+8448u);
-        \\threadgroup half* p_tg=reinterpret_cast<threadgroup half*>(tg_raw+12544u);
-        \\threadgroup float (*kscale_tg)[16]=reinterpret_cast<threadgroup float (*)[16]>(tg_raw+13056u);
-        \\threadgroup float* alpha_tg=reinterpret_cast<threadgroup float*>(tg_raw+13184u);
-        \\threadgroup float* m_tg=reinterpret_cast<threadgroup float*>(tg_raw+13248u);
-        \\threadgroup float* z_tg=reinterpret_cast<threadgroup float*>(tg_raw+13312u);
-        \\threadgroup uint (*idx_tg)[16]=reinterpret_cast<threadgroup uint (*)[16]>(tg_raw+13376u);
-        \\uint ki=tid>>5u, kl=tid&31u;
+        \\threadgroup float* s_tg=reinterpret_cast<threadgroup float*>(tg_raw+4224u);
+        \\threadgroup half* p_tg=reinterpret_cast<threadgroup half*>(tg_raw+6272u);
+        \\threadgroup float (*kscale_tg)[8]=reinterpret_cast<threadgroup float (*)[8]>(tg_raw+6528u);
+        \\threadgroup float* alpha_tg=reinterpret_cast<threadgroup float*>(tg_raw+6592u);
+        \\threadgroup float* m_tg=reinterpret_cast<threadgroup float*>(tg_raw+6656u);
+        \\threadgroup float* z_tg=reinterpret_cast<threadgroup float*>(tg_raw+6720u);
+        \\threadgroup uint (*idx_tg)[8]=reinterpret_cast<threadgroup uint (*)[8]>(tg_raw+6784u);
+        \\uint is_v=tid>>7u;
+        \\uint ki=(tid&127u)>>4u, kl=tid&15u;
         \\simdgroup_matrix<half,8,8> q_mat[8];
         \\#pragma clang loop unroll(full)
         \\for(uint hh=0;hh<2u;hh++) {
-        \\    const device bfloat16_t* qp=q+base+(hh*8u+ki)*256u+kl*8u;
-        \\    bfloat4 q0=*reinterpret_cast<const device bfloat4*>(qp);
-        \\    bfloat4 q1=*reinterpret_cast<const device bfloat4*>(qp+4u);
-        \\    *reinterpret_cast<threadgroup half4*>(&kv_tg[ki][kl*8u])=half4(clamp(float4(q0),float4(-65504.0f),float4(65504.0f)));
-        \\    *reinterpret_cast<threadgroup half4*>(&kv_tg[ki][kl*8u+4u])=half4(clamp(float4(q1),float4(-65504.0f),float4(65504.0f)));
+        \\    if(!is_v) {
+        \\        const device bfloat4* qp=reinterpret_cast<const device bfloat4*>(q+base+(hh*8u+ki)*256u+kl*16u);
+        \\        #pragma clang loop unroll(full)
+        \\        for(uint i=0;i<4u;i++) {
+        \\            *reinterpret_cast<threadgroup half4*>(&kv_tg[ki][kl*16u+i*4u])=half4(clamp(float4(qp[i]),float4(-65504.0f),float4(65504.0f)));
+        \\        }
+        \\    }
         \\    threadgroup_barrier(mem_flags::mem_threadgroup);
         \\    if(sg_h==hh) {
         \\        #pragma clang loop unroll(full)
@@ -288,68 +292,56 @@ fn attentionSmat16(comptime slab: bool) []const u8 {
         \\if(tid<16u) {
         \\    m_tg[tid]=-INFINITY;
         \\    z_tg[tid]=0.0f;
+        \\}
+        \\if(tid<8u) {
     ++ "\n" ++ smat16Resolve(slab, "tid", "0") ++ "\n" ++
         \\}
         \\threadgroup_barrier(mem_flags::mem_threadgroup);
         \\uint row_i=((lane>>2u)&4u)|((lane>>1u)&3u);
         \\uint col_j=((lane>>1u)&4u)|((lane&1u)<<1u);
-        \\uint sm_h=tid>>4u, sm_hh=sm_h>>3u, sm_hr=sm_h&7u, sm_c=tid&15u;
+        \\uint sm_h=tid>>3u, sm_hh=sm_h>>3u, sm_hr=sm_h&7u, sm_c=tid&7u;
         \\uint cur=0u;
-        \\for(uint p0=0;p0<n;p0+=16u) {
-        \\    uint pr0=idx_tg[cur][ki], pr1=idx_tg[cur][ki+8u];
-        \\    {
-        \\        uint2 raw0=uint2(0u), raw1=uint2(0u);
-        \\        float sc0=0.0f, sc1=0.0f;
-        \\        if(pr0!=0xffffffffu) {
-    ++ "\n            const device uchar* row=" ++ rowPtrExpr(slab, "pr0", "true") ++ ";\n" ++
-        \\            sc0=reinterpret_cast<const device float*>(row+512u)[kl>>4u];
-        \\            raw0=*reinterpret_cast<const device uint2*>(row+kl*8u);
-        \\        }
-        \\        if(pr1!=0xffffffffu) {
-    ++ "\n            const device uchar* row=" ++ rowPtrExpr(slab, "pr1", "true") ++ ";\n" ++
-        \\            sc1=reinterpret_cast<const device float*>(row+512u)[kl>>4u];
-        \\            raw1=*reinterpret_cast<const device uint2*>(row+kl*8u);
-        \\        }
-        \\        *reinterpret_cast<threadgroup half4*>(&kv_tg[ki][kl*8u])=m5_decode_raw_h4(as_type<uchar4>(raw0.x));
-        \\        *reinterpret_cast<threadgroup half4*>(&kv_tg[ki][kl*8u+4u])=m5_decode_raw_h4(as_type<uchar4>(raw0.y));
-        \\        *reinterpret_cast<threadgroup half4*>(&kv_tg[ki+8u][kl*8u])=m5_decode_raw_h4(as_type<uchar4>(raw1.x));
-        \\        *reinterpret_cast<threadgroup half4*>(&kv_tg[ki+8u][kl*8u+4u])=m5_decode_raw_h4(as_type<uchar4>(raw1.y));
-        \\        if((kl&15u)==0u) {
-        \\            kscale_tg[kl>>4u][ki]=sc0*16.0f;
-        \\            kscale_tg[kl>>4u][ki+8u]=sc1*16.0f;
-        \\        }
+        \\for(uint p0=0;p0<n;p0+=8u) {
+        \\    uint pr=idx_tg[cur][ki];
+        \\    uint4 raw=uint4(0u);
+        \\    float sc=0.0f;
+        \\    if(pr!=0xffffffffu) {
+    ++ "\n        const device uchar* row=" ++ rowPtrExpr(slab, "pr", "true") ++ ";\n" ++
+        \\        sc=reinterpret_cast<const device float*>(row+512u)[is_v*2u+(kl>>3u)];
+        \\        raw=*reinterpret_cast<const device uint4*>(row+is_v*256u+kl*16u);
+        \\    }
+        \\    if(!is_v) {
+        \\        *reinterpret_cast<threadgroup half4*>(&kv_tg[ki][kl*16u+0u])=m5_decode_raw_h4(as_type<uchar4>(raw.x));
+        \\        *reinterpret_cast<threadgroup half4*>(&kv_tg[ki][kl*16u+4u])=m5_decode_raw_h4(as_type<uchar4>(raw.y));
+        \\        *reinterpret_cast<threadgroup half4*>(&kv_tg[ki][kl*16u+8u])=m5_decode_raw_h4(as_type<uchar4>(raw.z));
+        \\        *reinterpret_cast<threadgroup half4*>(&kv_tg[ki][kl*16u+12u])=m5_decode_raw_h4(as_type<uchar4>(raw.w));
+        \\        if((kl&7u)==0u) kscale_tg[kl>>3u][ki]=sc*16.0f;
         \\    }
         \\    threadgroup_barrier(mem_flags::mem_threadgroup);
-        \\    simdgroup_float8x8 s_acc0=make_filled_simdgroup_matrix<float,8,8>(0.0f);
-        \\    simdgroup_float8x8 s_acc1=make_filled_simdgroup_matrix<float,8,8>(0.0f);
+        \\    simdgroup_float8x8 s_acc=make_filled_simdgroup_matrix<float,8,8>(0.0f);
         \\    #pragma clang loop unroll(full)
         \\    for(uint k=0;k<8u;k++) {
-        \\        simdgroup_matrix<half,8,8> k0, k1;
+        \\        simdgroup_matrix<half,8,8> k0;
         \\        simdgroup_load(k0,&kv_tg[0][sg_d*64u+k*8u],KV_STRIDE,ulong2(0,0),true);
-        \\        simdgroup_load(k1,&kv_tg[8][sg_d*64u+k*8u],KV_STRIDE,ulong2(0,0),true);
-        \\        simdgroup_multiply_accumulate(s_acc0,q_mat[k],k0,s_acc0);
-        \\        simdgroup_multiply_accumulate(s_acc1,q_mat[k],k1,s_acc1);
+        \\        simdgroup_multiply_accumulate(s_acc,q_mat[k],k0,s_acc);
         \\    }
-        \\    simdgroup_store(s_acc0,&s_tg[sg_h*S_H+sg_d*S_D],S_STRIDE);
-        \\    simdgroup_store(s_acc1,&s_tg[sg_h*S_H+sg_d*S_D+8u],S_STRIDE);
+        \\    simdgroup_store(s_acc,&s_tg[sg_h*S_H+sg_d*S_D],S_STRIDE);
         \\    threadgroup_barrier(mem_flags::mem_threadgroup);
-        \\    {
+        \\    if(tid<128u) {
         \\        uint off=sm_hh*S_H+sm_hr*S_STRIDE+sm_c;
         \\        float s01=s_tg[off]+s_tg[off+S_D];
         \\        float s23=s_tg[off+2u*S_D]+s_tg[off+3u*S_D];
         \\        bool valid=(idx_tg[cur][sm_c]!=0xffffffffu);
-        \\        float sc=valid ? (s01*kscale_tg[0][sm_c]+s23*kscale_tg[1][sm_c]) : -INFINITY;
-        \\        float block_max=sc;
-        \\        block_max=max(block_max,simd_shuffle_xor(block_max,8));
+        \\        float sv=valid ? (s01*kscale_tg[0][sm_c]+s23*kscale_tg[1][sm_c]) : -INFINITY;
+        \\        float block_max=sv;
         \\        block_max=max(block_max,simd_shuffle_xor(block_max,4));
         \\        block_max=max(block_max,simd_shuffle_xor(block_max,2));
         \\        block_max=max(block_max,simd_shuffle_xor(block_max,1));
         \\        float prev_m=m_tg[sm_h], prev_z=z_tg[sm_h];
         \\        float next_m=max(prev_m,block_max);
-        \\        float w=(block_max>-INFINITY && valid) ? precise::exp(sc-next_m) : 0.0f;
+        \\        float w=(block_max>-INFINITY && valid) ? precise::exp(sv-next_m) : 0.0f;
         \\        p_tg[sm_h*P_STRIDE+sm_c]=half(w);
         \\        float block_z=w;
-        \\        block_z+=simd_shuffle_xor(block_z,8);
         \\        block_z+=simd_shuffle_xor(block_z,4);
         \\        block_z+=simd_shuffle_xor(block_z,2);
         \\        block_z+=simd_shuffle_xor(block_z,1);
@@ -364,46 +356,28 @@ fn attentionSmat16(comptime slab: bool) []const u8 {
         \\        }
         \\    }
         \\    uint nxt=cur^1u;
-        \\    if(tid<16u) {
-        \\        uint p=p0+16u+tid;
+        \\    if(tid<8u) {
+        \\        uint p=p0+8u+tid;
     ++ "\n    " ++ smat16Resolve(slab, "p", "nxt") ++ "\n" ++
         \\    }
-        \\    {
-        \\        uint2 vraw0=uint2(0u), vraw1=uint2(0u);
-        \\        float vsc0=0.0f, vsc1=0.0f;
-        \\        if(pr0!=0xffffffffu) {
-    ++ "\n            const device uchar* row=" ++ rowPtrExpr(slab, "pr0", "true") ++ ";\n" ++
-        \\            vsc0=reinterpret_cast<const device float*>(row+512u)[2u+(kl>>4u)]*256.0f;
-        \\            vraw0=*reinterpret_cast<const device uint2*>(row+256u+kl*8u);
-        \\        }
-        \\        if(pr1!=0xffffffffu) {
-    ++ "\n            const device uchar* row=" ++ rowPtrExpr(slab, "pr1", "true") ++ ";\n" ++
-        \\            vsc1=reinterpret_cast<const device float*>(row+512u)[2u+(kl>>4u)]*256.0f;
-        \\            vraw1=*reinterpret_cast<const device uint2*>(row+256u+kl*8u);
-        \\        }
-        \\        half4 vh00=(pr0!=0xffffffffu) ? half4(clamp(float4(m5_decode_raw_h4(as_type<uchar4>(vraw0.x)))*vsc0,float4(-65504.0f),float4(65504.0f))) : half4(0.0h);
-        \\        half4 vh01=(pr0!=0xffffffffu) ? half4(clamp(float4(m5_decode_raw_h4(as_type<uchar4>(vraw0.y)))*vsc0,float4(-65504.0f),float4(65504.0f))) : half4(0.0h);
-        \\        half4 vh10=(pr1!=0xffffffffu) ? half4(clamp(float4(m5_decode_raw_h4(as_type<uchar4>(vraw1.x)))*vsc1,float4(-65504.0f),float4(65504.0f))) : half4(0.0h);
-        \\        half4 vh11=(pr1!=0xffffffffu) ? half4(clamp(float4(m5_decode_raw_h4(as_type<uchar4>(vraw1.y)))*vsc1,float4(-65504.0f),float4(65504.0f))) : half4(0.0h);
-        \\        *reinterpret_cast<threadgroup half4*>(&kv_tg[ki][kl*8u])=vh00;
-        \\        *reinterpret_cast<threadgroup half4*>(&kv_tg[ki][kl*8u+4u])=vh01;
-        \\        *reinterpret_cast<threadgroup half4*>(&kv_tg[ki+8u][kl*8u])=vh10;
-        \\        *reinterpret_cast<threadgroup half4*>(&kv_tg[ki+8u][kl*8u+4u])=vh11;
+        \\    if(is_v) {
+        \\        float vsc=sc*256.0f;
+        \\        *reinterpret_cast<threadgroup half4*>(&kv_tg[ki][kl*16u+0u])=half4(clamp(float4(m5_decode_raw_h4(as_type<uchar4>(raw.x)))*vsc,float4(-65504.0f),float4(65504.0f)));
+        \\        *reinterpret_cast<threadgroup half4*>(&kv_tg[ki][kl*16u+4u])=half4(clamp(float4(m5_decode_raw_h4(as_type<uchar4>(raw.y)))*vsc,float4(-65504.0f),float4(65504.0f)));
+        \\        *reinterpret_cast<threadgroup half4*>(&kv_tg[ki][kl*16u+8u])=half4(clamp(float4(m5_decode_raw_h4(as_type<uchar4>(raw.z)))*vsc,float4(-65504.0f),float4(65504.0f)));
+        \\        *reinterpret_cast<threadgroup half4*>(&kv_tg[ki][kl*16u+12u])=half4(clamp(float4(m5_decode_raw_h4(as_type<uchar4>(raw.w)))*vsc,float4(-65504.0f),float4(65504.0f)));
         \\    }
         \\    threadgroup_barrier(mem_flags::mem_threadgroup);
         \\    float a=alpha_tg[sg_h*8u+row_i];
-        \\    simdgroup_matrix<half,8,8> p_mat0, p_mat1;
-        \\    simdgroup_load(p_mat0,&p_tg[sg_h*P_H],P_STRIDE);
-        \\    simdgroup_load(p_mat1,&p_tg[sg_h*P_H+8u],P_STRIDE);
+        \\    simdgroup_matrix<half,8,8> p_mat;
+        \\    simdgroup_load(p_mat,&p_tg[sg_h*P_H],P_STRIDE);
         \\    #pragma clang loop unroll(full)
         \\    for(uint k=0;k<8u;k++) {
         \\        o_mat[k].thread_elements()[0]*=a;
         \\        o_mat[k].thread_elements()[1]*=a;
-        \\        simdgroup_matrix<half,8,8> v0, v1;
+        \\        simdgroup_matrix<half,8,8> v0;
         \\        simdgroup_load(v0,&kv_tg[0][sg_d*64u+k*8u],KV_STRIDE);
-        \\        simdgroup_load(v1,&kv_tg[8][sg_d*64u+k*8u],KV_STRIDE);
-        \\        simdgroup_multiply_accumulate(o_mat[k],p_mat0,v0,o_mat[k]);
-        \\        simdgroup_multiply_accumulate(o_mat[k],p_mat1,v1,o_mat[k]);
+        \\        simdgroup_multiply_accumulate(o_mat[k],p_mat,v0,o_mat[k]);
         \\    }
         \\    threadgroup_barrier(mem_flags::mem_threadgroup);
         \\    cur=nxt;
@@ -422,7 +396,7 @@ fn attentionSmat16(comptime slab: bool) []const u8 {
 
 fn attentionSource(comptime slab: bool) []const u8 {
     return
-    \\alignas(16) threadgroup uint4 tg_mem[844];
+    \\alignas(16) threadgroup uint4 tg_mem[428];
     \\if(FP8 && threadgroups_per_grid.x*16u==uint(N_HEADS)) {
     ++ "\n" ++ attentionSmat16(slab) ++ "\n" ++
         \\} else if(FP8 && threadgroups_per_grid.x*2u==uint(N_HEADS)) {
@@ -531,13 +505,14 @@ fn splitBody(comptime slab: bool) []const u8 {
         \\uint half_idx=lane>>4u, qoff=lane*8u;
         \\size_t base=(size_t(t)*size_t(N_HEADS)+h0)*256u;
         \\ushort4 q0[heads], q1[heads];
-        \\float4 val0[heads], val1[heads];
+        \\float val0[heads][4], val1[heads][4];
         \\float peaks[heads], masses[heads];
         \\#pragma clang loop unroll(full)
         \\for(uint r=0;r<heads;r++) {
         \\    const device ushort4* qp=reinterpret_cast<const device ushort4*>(q+base+r*256u+qoff);
         \\    q0[r]=qp[0]; q1[r]=qp[1];
-        \\    val0[r]=float4(0.f); val1[r]=float4(0.f);
+        \\    #pragma clang loop unroll(full)
+        \\    for(uint j=0;j<4;j++) { val0[r][j]=0.f; val1[r][j]=0.f; }
         \\    peaks[r]=-INFINITY; masses[r]=0.f;
         \\}
     ++ "\n" ++ batchedRowLoopHead(slab, "lo", "hi", "4u", "true") ++ "\n" ++
@@ -579,16 +554,16 @@ fn splitBody(comptime slab: bool) []const u8 {
         \\        peaks[r]=next;
         \\    }
         \\    uint2 v_raw=*reinterpret_cast<const device uint2*>(row_base+256u+qoff);
-        \\    float v_sc=scales[2u+half_idx];
+        \\    float v_sc=scales[2u+half_idx]*256.0f;
         \\    {
         \\        half4 hv0=m5_decode_raw_h4(as_type<uchar4>(v_raw.x));
         \\        #pragma clang loop unroll(full)
         \\        for(uint r=0;r<heads;r++) {
         \\            float a=a_arr[r], bs=bv_arr[r]*v_sc;
-        \\            val0[r].x=a*val0[r].x+bs*(float(hv0.x)*256.0f);
-        \\            val0[r].y=a*val0[r].y+bs*(float(hv0.y)*256.0f);
-        \\            val0[r].z=a*val0[r].z+bs*(float(hv0.z)*256.0f);
-        \\            val0[r].w=a*val0[r].w+bs*(float(hv0.w)*256.0f);
+        \\            val0[r][0]=a*val0[r][0]+bs*float(hv0.x);
+        \\            val0[r][1]=a*val0[r][1]+bs*float(hv0.y);
+        \\            val0[r][2]=a*val0[r][2]+bs*float(hv0.z);
+        \\            val0[r][3]=a*val0[r][3]+bs*float(hv0.w);
         \\        }
         \\    }
         \\    {
@@ -596,10 +571,10 @@ fn splitBody(comptime slab: bool) []const u8 {
         \\        #pragma clang loop unroll(full)
         \\        for(uint r=0;r<heads;r++) {
         \\            float a=a_arr[r], bs=bv_arr[r]*v_sc;
-        \\            val1[r].x=a*val1[r].x+bs*(float(hv1.x)*256.0f);
-        \\            val1[r].y=a*val1[r].y+bs*(float(hv1.y)*256.0f);
-        \\            val1[r].z=a*val1[r].z+bs*(float(hv1.z)*256.0f);
-        \\            val1[r].w=a*val1[r].w+bs*(float(hv1.w)*256.0f);
+        \\            val1[r][0]=a*val1[r][0]+bs*float(hv1.x);
+        \\            val1[r][1]=a*val1[r][1]+bs*float(hv1.y);
+        \\            val1[r][2]=a*val1[r][2]+bs*float(hv1.z);
+        \\            val1[r][3]=a*val1[r][3]+bs*float(hv1.w);
         \\        }
         \\    }
         \\}
@@ -722,10 +697,10 @@ fn mmaSource(comptime slab: bool) []const u8 {
         \\            bfloat4 x0(0), x1(0);
         \\            if(k!=0xffffffffu) {
     ++ "\n                const device uchar* kp=" ++ rowPtrExpr(slab, "k", "true") ++ ";\n" ++
-        \\                float ksc=reinterpret_cast<const device float*>(kp+512u)[sg>>2u];
+        \\                float ksc=reinterpret_cast<const device float*>(kp+512u)[sg>>2u]*256.0f;
         \\                uint2 raw=*reinterpret_cast<const device uint2*>(kp+d+c*2);
-        \\                x0=bfloat4((float4(m5_decode_raw_h4(as_type<uchar4>(raw.x)))*256.0f)*ksc);
-        \\                x1=bfloat4((float4(m5_decode_raw_h4(as_type<uchar4>(raw.y)))*256.0f)*ksc);
+        \\                x0=bfloat4(float4(m5_decode_raw_h4(as_type<uchar4>(raw.x)))*ksc);
+        \\                x1=bfloat4(float4(m5_decode_raw_h4(as_type<uchar4>(raw.y)))*ksc);
         \\            }
         \\            #pragma clang loop unroll(full)
         \\            for(uint j=0;j<4;j++) { kb[i*4+j]=x0[j]; kb[16+i*4+j]=x1[j]; }
@@ -739,6 +714,7 @@ fn mmaSource(comptime slab: bool) []const u8 {
         \\    op.run(qa,kb,s);
         \\
         \\    // Reduce eight partial dots in two 16-key passes through the same 8 KiB.
+        \\    uint valid_mask=uint(static_cast<uint64_t>(simd_ballot(my_pr!=0xffffffffu)));
         \\    float score[2];
         \\    #pragma clang loop unroll(full)
         \\    for(uint a=0;a<2;a++) {
@@ -749,7 +725,7 @@ fn mmaSource(comptime slab: bool) []const u8 {
         \\        threadgroup_barrier(mem_flags::mem_threadgroup);
         \\        float dot=0;
         \\        for(uint i=0;i<8;i++) dot+=scratch[i*256+tid];
-        \\        score[a]=(simd_shuffle(my_pr,a*16+sub)!=0xffffffffu) ? dot*0.0625f : -INFINITY;
+        \\        score[a]=((valid_mask>>(a*16u+sub))&1u) ? dot*0.0625f : -INFINITY;
         \\        if(a==0) threadgroup_barrier(mem_flags::mem_threadgroup);
         \\    }
         \\    float next=max(peak,max(score[0],score[1]));
@@ -791,15 +767,15 @@ fn mmaSource(comptime slab: bool) []const u8 {
         \\            float vsc=0.0f;
         \\            if(v!=0xffffffffu) {
     ++ "\n                const device uchar* vp=" ++ rowPtrExpr(slab, "v", "true") ++ ";\n" ++
-        \\                vsc=reinterpret_cast<const device float*>(vp+512u)[2u+(sub>>3u)];
+        \\                vsc=reinterpret_cast<const device float*>(vp+512u)[2u+(sub>>3u)]*256.0f;
         \\                vraw=*reinterpret_cast<const device uint4*>(vp+256u+sub*16u);
         \\            }
         \\            uint col0=sub*4u;
         \\            uint swz=(h&7u)*8u;
-        \\            vs[h*64u+((col0+0u)^swz)]=(v!=0xffffffffu) ? bfloat4((float4(m5_decode_raw_h4(as_type<uchar4>(vraw.x)))*256.0f)*vsc) : bfloat4(0);
-        \\            vs[h*64u+((col0+1u)^swz)]=(v!=0xffffffffu) ? bfloat4((float4(m5_decode_raw_h4(as_type<uchar4>(vraw.y)))*256.0f)*vsc) : bfloat4(0);
-        \\            vs[h*64u+((col0+2u)^swz)]=(v!=0xffffffffu) ? bfloat4((float4(m5_decode_raw_h4(as_type<uchar4>(vraw.z)))*256.0f)*vsc) : bfloat4(0);
-        \\            vs[h*64u+((col0+3u)^swz)]=(v!=0xffffffffu) ? bfloat4((float4(m5_decode_raw_h4(as_type<uchar4>(vraw.w)))*256.0f)*vsc) : bfloat4(0);
+        \\            vs[h*64u+((col0+0u)^swz)]=(v!=0xffffffffu) ? bfloat4(float4(m5_decode_raw_h4(as_type<uchar4>(vraw.x)))*vsc) : bfloat4(0);
+        \\            vs[h*64u+((col0+1u)^swz)]=(v!=0xffffffffu) ? bfloat4(float4(m5_decode_raw_h4(as_type<uchar4>(vraw.y)))*vsc) : bfloat4(0);
+        \\            vs[h*64u+((col0+2u)^swz)]=(v!=0xffffffffu) ? bfloat4(float4(m5_decode_raw_h4(as_type<uchar4>(vraw.z)))*vsc) : bfloat4(0);
+        \\            vs[h*64u+((col0+3u)^swz)]=(v!=0xffffffffu) ? bfloat4(float4(m5_decode_raw_h4(as_type<uchar4>(vraw.w)))*vsc) : bfloat4(0);
         \\        } else {
         \\            for(uint i=0;i<4;i++) {
         \\                uint col=i*16+sub;

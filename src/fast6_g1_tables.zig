@@ -364,7 +364,7 @@ const msl_mask =
 ;
 
 const msl_decode =
-    \\constant char FAST6_G1_BOOK_I8[2048] = {
+    \\alignas(16) constant char FAST6_G1_BOOK_I8[2048] = {
 ++ "\n" ++ msl_book_values ++ "\n" ++
     \\};
     \\
