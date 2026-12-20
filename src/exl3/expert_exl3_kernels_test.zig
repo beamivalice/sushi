@@ -8165,6 +8165,7 @@ test "exl3 PAIR1 prepared GEMV keeps adjacent half sums and paired float FMAs" {
         src_fused.PAIR_GEMV_PREPARED_SOURCE,
         src_fused.DOWN_PREPARED_SOURCE,
         try src_fused.pairPreparedGroupedText(2),
+        try src_fused.pairPreparedGroupedTextFor(2, true),
         try src_fused.downPreparedGroupedText(2),
     }) |source| {
         try std.testing.expect(std.mem.indexOf(u8, source, "const float2 sum = fma(x, w, float2(") != null);

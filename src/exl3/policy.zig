@@ -431,6 +431,12 @@ pub fn groupedLayout(layout: GemvLayout, group: c_int) GemvLayout {
     return if (group > DECODE_GROUP_MEMBERS) .{ .funnel = layout.funnel, .tiles = 1 } else layout;
 }
 
+/// 64-GPR occupancy cliff (generation 17 / Apple10 and later): the group-2 SIMD pair GEMV
+/// uses its low-register accumulator-reuse body there; earlier generations keep the unrolled body.
+pub fn lowRegPairG2(profile: device.Profile) bool {
+    return profile.generation >= 17;
+}
+
 /// Tile-major banks are read exclusively by the funnel decode kernels.
 pub fn tileMajorAdmitted(geo: Geometry, funnel_off: bool) bool {
     return !geo.tile_major or !funnel_off;

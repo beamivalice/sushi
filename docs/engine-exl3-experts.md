@@ -59,7 +59,9 @@ Key policy constants and rules:
   `2560×640` and `2048×512` stay ungrouped across `2..8` rows and engage `group = 2` from `rows >= 9`
   (`groupedMinRows`). Outside `preparedGroupedWindowOn`, `17..32`-row SIMD fallbacks widen to `group = 4` (`OTPT = 1`).
   On `Class.d` with `shared_nax`, pair-major `E >= 384`, `topk == 6`, `rows = 9..16`, and `nslots < 128`, the fused
-  SNAX path widens to `group = 4`.
+  SNAX path widens to `group = 4`. `lowRegPairG2` selects the low-register accumulator-reuse group-2 SIMD pair GEMV
+  (`_lr` in `sushi.metallib` and JIT) on `generation >= 17` and keeps the unrolled two-output-tile body on earlier
+  generations (excluding `_snax`/`_smat`).
 - **Shared NAX / SMAT:** `.ungated_fused` requires `isWidePreparedGeometry` (`hidden == 5120`, `inter >= 512`,
   `inter % 128 == 0`, guarding TP4 `576` and sub-512 slices). `sharedNaxActive` runs `1..16` rows on `.matrix_g17`;
   non-NAX uses `sharedSmatActive` at `9..16` rows.

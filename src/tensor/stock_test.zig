@@ -9953,3 +9953,328 @@ test "stock packed take and concat preserve bits across alignment changes after 
         try testing.expectEqual(late, core.pipelines_late);
     }
 }
+
+test "stock metallib: group-2 SIMD pair GEMV g13 vs g17 _lr PSO headroom and GPU bit-exact parity" {
+    try @import("../mlx.zig").requireGpu();
+    const dev = try metal.device();
+    const l = try stock.lib(dev);
+    const names = try l.functionNames(testing.allocator);
+    defer {
+        for (names) |s| testing.allocator.free(s);
+        testing.allocator.free(names);
+    }
+    var have: std.StringHashMapUnmanaged(void) = .empty;
+    defer have.deinit(testing.allocator);
+    for (names) |s| try have.put(testing.allocator, s, {});
+
+    const catalog = @import("../metallib_catalog.zig");
+    const kernel_mod = @import("kernel.zig");
+    const os: device.Os = .{ .major = 26, .minor = 4 };
+    const g13 = device.Profile.from("applegpu_g13s", os, false);
+    const g17 = device.Profile.from("applegpu_g17s", os, false);
+
+    const idim: c_int = 256;
+    const odim: c_int = 32;
+    const nsplit: c_int = 2;
+    const it: usize = @intCast(@divExact(idim, 16));
+    const ot: usize = @intCast(@divExact(odim, 16));
+
+    var prng = std.Random.DefaultPrng.init(0x1338_62_AA);
+    const rnd = prng.random();
+
+    // Prepared inputs for max 3 slots (`[6, 256]` f16) with finite non-zero values.
+    var prep_host: [6 * 256]u16 = undefined;
+    for (&prep_host) |*h| {
+        const v: f32 = (@as(f32, @floatFromInt(rnd.intRangeAtMost(i32, -64, 64))) + 0.5) / 128.0;
+        h.* = @bitCast(@as(f16, @floatCast(v)));
+    }
+    const prep1 = try core.fromHost(std.mem.sliceAsBytes(prep_host[0 .. 2 * 256]), .float16, &.{ 2, idim });
+    defer core.release(prep1);
+    const prep3 = try core.fromHost(std.mem.sliceAsBytes(&prep_host), .float16, &.{ 6, idim });
+    defer core.release(prep3);
+
+    // Slots: nslots=1 (`[0]` -> m=1) and nslots=3 (`[0, 0, 1]` -> expert 0 m=2, expert 1 m=1).
+    const slots1 = try core.fromHost(std.mem.sliceAsBytes(&[_]u32{0}), .uint32, &.{1});
+    defer core.release(slots1);
+    const slots3 = try core.fromHost(std.mem.sliceAsBytes(&[_]u32{ 0, 0, 1 }), .uint32, &.{3});
+    defer core.release(slots3);
+
+    // Single-rate trellises `[2, IT=16, OT=2, 64]` u16 for pair_gemv_prepared_grouped_g2.
+    var sr_tg_host: [2 * it * ot * 64]u16 = undefined;
+    var sr_tu_host: [2 * it * ot * 64]u16 = undefined;
+    for (&sr_tg_host) |*w| w.* = rnd.int(u16);
+    for (&sr_tu_host) |*w| w.* = rnd.int(u16);
+    const sr_tg = try core.fromHost(std.mem.sliceAsBytes(&sr_tg_host), .uint16, &.{ 2, @intCast(it), @intCast(ot), 64 });
+    defer core.release(sr_tg);
+    const sr_tu = try core.fromHost(std.mem.sliceAsBytes(&sr_tu_host), .uint16, &.{ 2, @intCast(it), @intCast(ot), 64 });
+    defer core.release(sr_tu);
+
+    // Mixed-rate ragged trellises: expert 0 `(40, 56)`, expert 1 `(64, 40)` (`40x56_64x40`, pair1 w16).
+    const rg_tg_len = it * ot * (40 + 64);
+    const rg_tu_len = it * ot * (56 + 40);
+    var rg_tg_host: [rg_tg_len]u16 = undefined;
+    var rg_tu_host: [rg_tu_len]u16 = undefined;
+    for (&rg_tg_host) |*w| w.* = rnd.int(u16);
+    for (&rg_tu_host) |*w| w.* = rnd.int(u16);
+    const rg_tg = try core.fromHost(std.mem.sliceAsBytes(&rg_tg_host), .uint16, &.{@intCast(rg_tg_len)});
+    defer core.release(rg_tg);
+    const rg_tu = try core.fromHost(std.mem.sliceAsBytes(&rg_tu_host), .uint16, &.{@intCast(rg_tu_len)});
+    defer core.release(rg_tu);
+
+    const meta_words = [_]u32{
+        40, 56, 40, 0, 0,                                    0,                                    0, 0,
+        64, 40, 64, 1, @intCast(it * ot * 40 / 2), @intCast(it * ot * 56 / 2), 0, 0,
+    };
+    const meta_t = try core.fromHost(std.mem.sliceAsBytes(&meta_words), .uint32, &.{@intCast(meta_words.len)});
+    defer core.release(meta_t);
+
+    // Shared Part B buffers for fz_pair_g2 (`shared_rows`, S_ROWS=2, S_IDIM=256, S_ODIM=32, S_NHW=64).
+    const s_xg = try core.fromHost(std.mem.sliceAsBytes(prep_host[0 .. 2 * 256]), .float16, &.{ 2, idim });
+    defer core.release(s_xg);
+    const s_xu = try core.fromHost(std.mem.sliceAsBytes(prep_host[2 * 256 .. 4 * 256]), .float16, &.{ 2, idim });
+    defer core.release(s_xu);
+    const s_tg = try core.fromHost(std.mem.sliceAsBytes(sr_tg_host[0 .. it * ot * 64]), .uint16, &.{ 1, @intCast(it), @intCast(ot), 64 });
+    defer core.release(s_tg);
+    const s_tu = try core.fromHost(std.mem.sliceAsBytes(sr_tu_host[0 .. it * ot * 64]), .uint16, &.{ 1, @intCast(it), @intCast(ot), 64 });
+    defer core.release(s_tu);
+    const s_slots = try core.fromHost(std.mem.sliceAsBytes(&[_]u32{ 0, 0 }), .uint32, &.{2});
+    defer core.release(s_slots);
+
+    const checkFiniteNonZeroF32 = struct {
+        fn f(bytes: []const u8) !void {
+            const vals = std.mem.bytesAsSlice(f32, @as([]align(4) const u8, @alignCast(bytes)));
+            var any_nz = false;
+            for (vals) |v| {
+                try testing.expect(std.math.isFinite(v));
+                if (v != 0.0) any_nz = true;
+            }
+            try testing.expect(any_nz);
+        }
+    }.f;
+
+    var pso_batch: PsoBatch = .{};
+    defer pso_batch.deinit(testing.allocator);
+
+    const sr_rt_in = [_]catalog.RuntimeInput{
+        .{ .name = "prep", .dtype = .float16 },
+        .{ .name = "tg", .dtype = .uint16 },
+        .{ .name = "tu", .dtype = .uint16 },
+        .{ .name = "slots", .dtype = .uint32 },
+    };
+    const rg_rt_in = [_]catalog.RuntimeInput{
+        .{ .name = "prep", .dtype = .float16 },
+        .{ .name = "tg", .dtype = .uint16 },
+        .{ .name = "tu", .dtype = .uint16 },
+        .{ .name = "slots", .dtype = .uint32 },
+        .{ .name = "meta", .dtype = .uint32 },
+    };
+    const fz_rt_in = [_]catalog.RuntimeInput{
+        .{ .name = "prep", .dtype = .float16 },
+        .{ .name = "tg", .dtype = .uint16 },
+        .{ .name = "tu", .dtype = .uint16 },
+        .{ .name = "slots", .dtype = .uint32 },
+        .{ .name = "meta", .dtype = .uint32 },
+        .{ .name = "s_xg", .dtype = .float16 },
+        .{ .name = "s_xu", .dtype = .float16 },
+        .{ .name = "s_tg", .dtype = .uint16 },
+        .{ .name = "s_tu", .dtype = .uint16 },
+        .{ .name = "s_slots", .dtype = .uint32 },
+    };
+
+    // 1. Single-rate `pair_gemv_prepared_grouped_g2` across OTPT={1,2} and m={1,2}.
+    const sr_def = try kernel_mod.Def.create("sushi_exl3_pair_gemv_prepared_grouped_g2_pair1", &.{ "prep", "tg", "tu", "slots" }, &.{ "yg", "yu" }, "", "", true, false);
+    for ([_]c_int{ 1, 2 }) |otpt| {
+        const tiles_x = @divExact(@as(c_int, @intCast(ot)), otpt);
+        for ([_]struct { nslots: c_int, prep: *Tensor, slots: *Tensor }{
+            .{ .nslots = 1, .prep = prep1, .slots = slots1 },
+            .{ .nslots = 3, .prep = prep3, .slots = slots3 },
+        }) |mc| {
+            const sr_targs = [_]catalog.RuntimeTarg{
+                .{ .name = "NHW", .value = .{ .int = 64 } },
+                .{ .name = "IDIM", .value = .{ .int = idim } },
+                .{ .name = "ODIM", .value = .{ .int = odim } },
+                .{ .name = "TOPK", .value = .{ .int = 1 } },
+                .{ .name = "NSPLIT", .value = .{ .int = nsplit } },
+                .{ .name = "FUNNEL", .value = .{ .int = 1 } },
+                .{ .name = "OTPT", .value = .{ .int = otpt } },
+                .{ .name = "GROUP", .value = .{ .int = 2 } },
+            };
+            var cfg: kernel_mod.Config = .{ .grid = .{ tiles_x * 128, mc.nslots, nsplit }, .group = .{ 128, 1, 1 } };
+            try cfg.addOutput(&.{ mc.nslots * nsplit, odim }, .float32);
+            try cfg.addOutput(&.{ mc.nslots * nsplit, odim }, .float32);
+            for (sr_targs) |ta| try cfg.addTemplate(ta.name, .{ .int = ta.value.int });
+
+            var outs_g13: [2]*Tensor = undefined;
+            var outs_g17: [2]*Tensor = undefined;
+            {
+                const sc = device.withProfile(g13);
+                defer sc.end();
+                var res: catalog.Resolved = undefined;
+                try testing.expect(catalog.resolve("sushi_exl3_pair_gemv_prepared_grouped_g2_pair1", &sr_rt_in, &.{ .float32, .float32 }, &sr_targs, &res));
+                try testing.expect(have.contains(res.fnName()));
+                try testing.expect(std.mem.indexOf(u8, res.fnName(), "_g2_lr") == null);
+                if (mc.nslots == 3) try pso_batch.addResolved(testing.allocator, &res, 640);
+                try kernel_mod.launch(sr_def, &.{ mc.prep, sr_tg, sr_tu, mc.slots }, &cfg, &outs_g13);
+            }
+            defer core.release(outs_g13[0]);
+            defer core.release(outs_g13[1]);
+            {
+                const sc = device.withProfile(g17);
+                defer sc.end();
+                var res: catalog.Resolved = undefined;
+                try testing.expect(catalog.resolve("sushi_exl3_pair_gemv_prepared_grouped_g2_pair1", &sr_rt_in, &.{ .float32, .float32 }, &sr_targs, &res));
+                try testing.expect(have.contains(res.fnName()));
+                try testing.expect(std.mem.indexOf(u8, res.fnName(), "_g2_lr_") != null);
+                if (mc.nslots == 3) try pso_batch.addResolved(testing.allocator, &res, 640);
+                try kernel_mod.launch(sr_def, &.{ mc.prep, sr_tg, sr_tu, mc.slots }, &cfg, &outs_g17);
+            }
+            defer core.release(outs_g17[0]);
+            defer core.release(outs_g17[1]);
+
+            for (0..2) |oi| {
+                const b13 = try core.hostRead(outs_g13[oi]);
+                const b17 = try core.hostRead(outs_g17[oi]);
+                try checkFiniteNonZeroF32(b13);
+                try testing.expectEqualSlices(u8, b13, b17);
+            }
+        }
+    }
+
+    // 2. Mixed-rate standalone `rg_pair_prepared_g2` and fused `fz_pair_g2` across tile_major={false,true}, OTPT={1,2}, m={1,2}.
+    for ([_]bool{ false, true }) |tile_major| {
+        const tm_s = if (tile_major) "_tm" else "";
+        var rg_nbuf: [128]u8 = undefined;
+        const rg_name = try std.fmt.bufPrint(&rg_nbuf, "sushi_exl3_rg_pair_prepared_pair1_w16_g2_40x56_64x40{s}", .{tm_s});
+        const rg_def = try kernel_mod.Def.create(rg_name, &.{ "prep", "tg", "tu", "slots", "meta" }, &.{ "yg", "yu" }, "", "", true, false);
+
+        var fz_nbuf: [160]u8 = undefined;
+        const fz_name = try std.fmt.bufPrint(&fz_nbuf, "sushi_exl3_fz_pair_pair1_w16_spair1_w16_n64_40x56_64x40_g2_shared_rows{s}", .{tm_s});
+        const fz_def = try kernel_mod.Def.create(fz_name, &.{ "prep", "tg", "tu", "slots", "meta", "s_xg", "s_xu", "s_tg", "s_tu", "s_slots" }, &.{ "yg", "yu", "s_yg", "s_yu" }, "", "", true, false);
+
+        for ([_]c_int{ 1, 2 }) |otpt| {
+            const tiles_x = @divExact(@as(c_int, @intCast(ot)), otpt);
+            for ([_]struct { nslots: c_int, prep: *Tensor, slots: *Tensor }{
+                .{ .nslots = 1, .prep = prep1, .slots = slots1 },
+                .{ .nslots = 3, .prep = prep3, .slots = slots3 },
+            }) |mc| {
+                // 2a. rg_pair_prepared_g2
+                {
+                    const rg_targs = [_]catalog.RuntimeTarg{
+                        .{ .name = "OTPT", .value = .{ .int = otpt } },
+                        .{ .name = "NSPLIT", .value = .{ .int = nsplit } },
+                        .{ .name = "TOPK", .value = .{ .int = 1 } },
+                        .{ .name = "IDIM", .value = .{ .int = idim } },
+                        .{ .name = "ODIM", .value = .{ .int = odim } },
+                        .{ .name = "FUNNEL", .value = .{ .int = 1 } },
+                        .{ .name = "GROUP", .value = .{ .int = 2 } },
+                    };
+                    var cfg: kernel_mod.Config = .{ .grid = .{ tiles_x * 128, mc.nslots, nsplit * 2 }, .group = .{ 128, 1, 1 } };
+                    try cfg.addOutput(&.{ mc.nslots * nsplit, odim }, .float32);
+                    try cfg.addOutput(&.{ mc.nslots * nsplit, odim }, .float32);
+                    for (rg_targs) |ta| try cfg.addTemplate(ta.name, .{ .int = ta.value.int });
+
+                    var outs_g13: [2]*Tensor = undefined;
+                    var outs_g17: [2]*Tensor = undefined;
+                    {
+                        const sc = device.withProfile(g13);
+                        defer sc.end();
+                        var res: catalog.Resolved = undefined;
+                        try testing.expect(catalog.resolve(rg_name, &rg_rt_in, &.{ .float32, .float32 }, &rg_targs, &res));
+                        try testing.expect(have.contains(res.fnName()));
+                        try testing.expect(std.mem.indexOf(u8, res.fnName(), "_g2_lr") == null);
+                        if (mc.nslots == 3) try pso_batch.addResolved(testing.allocator, &res, 640);
+                        try kernel_mod.launch(rg_def, &.{ mc.prep, rg_tg, rg_tu, mc.slots, meta_t }, &cfg, &outs_g13);
+                    }
+                    defer core.release(outs_g13[0]);
+                    defer core.release(outs_g13[1]);
+                    {
+                        const sc = device.withProfile(g17);
+                        defer sc.end();
+                        var res: catalog.Resolved = undefined;
+                        try testing.expect(catalog.resolve(rg_name, &rg_rt_in, &.{ .float32, .float32 }, &rg_targs, &res));
+                        try testing.expect(have.contains(res.fnName()));
+                        try testing.expect(std.mem.indexOf(u8, res.fnName(), "_g2_lr_") != null);
+                        if (mc.nslots == 3) try pso_batch.addResolved(testing.allocator, &res, 640);
+                        try kernel_mod.launch(rg_def, &.{ mc.prep, rg_tg, rg_tu, mc.slots, meta_t }, &cfg, &outs_g17);
+                    }
+                    defer core.release(outs_g17[0]);
+                    defer core.release(outs_g17[1]);
+
+                    for (0..2) |oi| {
+                        const b13 = try core.hostRead(outs_g13[oi]);
+                        const b17 = try core.hostRead(outs_g17[oi]);
+                        try checkFiniteNonZeroF32(b13);
+                        try testing.expectEqualSlices(u8, b13, b17);
+                    }
+                }
+
+                // 2b. fz_pair_g2
+                {
+                    const fz_na = tiles_x * mc.nslots * nsplit * 2;
+                    const fz_nb: c_int = 4;
+                    const fz_targs = [_]catalog.RuntimeTarg{
+                        .{ .name = "OTPT", .value = .{ .int = otpt } },
+                        .{ .name = "NSPLIT", .value = .{ .int = nsplit } },
+                        .{ .name = "TOPK", .value = .{ .int = 1 } },
+                        .{ .name = "IDIM", .value = .{ .int = idim } },
+                        .{ .name = "ODIM", .value = .{ .int = odim } },
+                        .{ .name = "FUNNEL", .value = .{ .int = 1 } },
+                        .{ .name = "GROUP", .value = .{ .int = 2 } },
+                        .{ .name = "S_IDIM", .value = .{ .int = idim } },
+                        .{ .name = "S_ODIM", .value = .{ .int = odim } },
+                        .{ .name = "S_NHW", .value = .{ .int = 64 } },
+                        .{ .name = "S_ROWS", .value = .{ .int = 2 } },
+                        .{ .name = "S_SHARED_ROWS", .value = .{ .int = 2 } },
+                        .{ .name = "FZ_AX", .value = .{ .int = tiles_x } },
+                        .{ .name = "FZ_AY", .value = .{ .int = mc.nslots } },
+                        .{ .name = "FZ_BX", .value = .{ .int = @intCast(ot) } },
+                        .{ .name = "FZ_BY", .value = .{ .int = 1 } },
+                        .{ .name = "FZ_NA", .value = .{ .int = fz_na } },
+                        .{ .name = "FZ_NB", .value = .{ .int = fz_nb } },
+                        .{ .name = "FZ_B_FIRST", .value = .{ .int = 0 } },
+                    };
+                    var cfg: kernel_mod.Config = .{ .grid = .{ (fz_na + fz_nb) * 128, 1, 1 }, .group = .{ 128, 1, 1 } };
+                    try cfg.addOutput(&.{ mc.nslots * nsplit, odim }, .float32);
+                    try cfg.addOutput(&.{ mc.nslots * nsplit, odim }, .float32);
+                    try cfg.addOutput(&.{ 2, odim }, .float16);
+                    try cfg.addOutput(&.{ 2, odim }, .float16);
+                    for (fz_targs) |ta| try cfg.addTemplate(ta.name, .{ .int = ta.value.int });
+
+                    var outs_g13: [4]*Tensor = undefined;
+                    var outs_g17: [4]*Tensor = undefined;
+                    {
+                        const sc = device.withProfile(g13);
+                        defer sc.end();
+                        var res: catalog.Resolved = undefined;
+                        try testing.expect(catalog.resolve(fz_name, &fz_rt_in, &.{ .float32, .float32, .float16, .float16 }, &fz_targs, &res));
+                        try testing.expect(have.contains(res.fnName()));
+                        try testing.expect(std.mem.indexOf(u8, res.fnName(), "_g2_lr") == null);
+                        if (mc.nslots == 3) try pso_batch.addResolved(testing.allocator, &res, 640);
+                        try kernel_mod.launch(fz_def, &.{ mc.prep, rg_tg, rg_tu, mc.slots, meta_t, s_xg, s_xu, s_tg, s_tu, s_slots }, &cfg, &outs_g13);
+                    }
+                    defer for (outs_g13) |o| core.release(o);
+                    {
+                        const sc = device.withProfile(g17);
+                        defer sc.end();
+                        var res: catalog.Resolved = undefined;
+                        try testing.expect(catalog.resolve(fz_name, &fz_rt_in, &.{ .float32, .float32, .float16, .float16 }, &fz_targs, &res));
+                        try testing.expect(have.contains(res.fnName()));
+                        try testing.expect(std.mem.indexOf(u8, res.fnName(), "_g2_lr_") != null);
+                        if (mc.nslots == 3) try pso_batch.addResolved(testing.allocator, &res, 640);
+                        try kernel_mod.launch(fz_def, &.{ mc.prep, rg_tg, rg_tu, mc.slots, meta_t, s_xg, s_xu, s_tg, s_tu, s_slots }, &cfg, &outs_g17);
+                    }
+                    defer for (outs_g17) |o| core.release(o);
+
+                    for (0..4) |oi| {
+                        const b13 = try core.hostRead(outs_g13[oi]);
+                        const b17 = try core.hostRead(outs_g17[oi]);
+                        if (oi < 2) try checkFiniteNonZeroF32(b13);
+                        try testing.expectEqualSlices(u8, b13, b17);
+                    }
+                }
+            }
+        }
+    }
+
+    try pso_batch.verify(dev, l);
+}

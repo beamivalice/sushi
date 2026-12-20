@@ -483,6 +483,10 @@ fn resolveMixedRg(
         tile_major = true;
         rest = rest[0 .. rest.len - 3];
     }
+    if (std.mem.endsWith(u8, rest, "_lr")) {
+        if (group != 2 or !std.mem.eql(u8, kind, "pair_prepared") or !lowRegPairG2()) return false;
+        rest = rest[0 .. rest.len - 3];
+    }
     const clamp_limit = stripClampSuffix(&rest, std.mem.eql(u8, kind, "down")) orelse return false;
     const rate_masks = parseClassRateMasks(rest, meta) orelse return false;
 
@@ -500,7 +504,7 @@ fn resolveMixedRg(
 /// 64-GPR occupancy cliff (generation 17 / Apple10 and later): the group-2 SIMD pair GEMV
 /// uses its low-register body there; earlier generations keep the unrolled body.
 fn lowRegPairG2() bool {
-    return device.current().generation >= 17;
+    return exl3_mod.policy.lowRegPairG2(device.current());
 }
 
 /// Direct typed resolver for mixed-rate standalone EXL3 kernels (`sushi_exl3_rg_*`).
@@ -612,6 +616,10 @@ fn resolveFusedFz(
         tile_major = true;
         rest = rest[0 .. rest.len - 3];
     }
+    const has_lr = std.mem.endsWith(u8, rest, "_lr");
+    if (has_lr) {
+        rest = rest[0 .. rest.len - 3];
+    }
     var b_mode: FzPartBMode = .lane;
     if (std.mem.endsWith(u8, rest, "_shared_rows")) {
         b_mode = .shared_rows;
@@ -628,6 +636,7 @@ fn resolveFusedFz(
     }
     const gidx = std.mem.lastIndexOf(u8, rest, "_g") orelse return false;
     const group = std.fmt.parseInt(u32, rest[gidx + 2 ..], 10) catch return false;
+    if (has_lr and (is_down or group != 2 or b_mode == .smat or b_mode == .snax or !lowRegPairG2())) return false;
     const classes_s = rest[0..gidx];
     const rate_masks = parseClassRateMasks(classes_s, a_meta) orelse return false;
 
@@ -2103,13 +2112,21 @@ test "adaptive runtime names resolve to their emitted metallib signatures" {
                 inline for (.{ "", "_prepared" }) |prepared| inline for (.{ "", "_g2", "_g4" }) |group| {
                     if (prepared.len > 0 or group.len == 0) {
                         const base = "sushi_exl3_rg_" ++ stage ++ prepared;
-                        try check(base ++ group, base ++ "_" ++ cb ++ group ++ digest ++ rate ++ order ++ "_resident");
+                        const lr = comptime std.mem.eql(u8, stage, "pair") and std.mem.eql(u8, prepared, "_prepared") and std.mem.eql(u8, group, "_g2");
+                        const lr_s: []const u8 = if (lr and lowRegPairG2()) "_lr" else "";
+                        const spec = if (lr and lowRegPairG2()) base ++ group ++ "_lr" else base ++ group;
+                        try check(spec, base ++ "_" ++ cb ++ group ++ digest ++ rate ++ order ++ "_resident");
+                        if (lr_s.len > 0) try check(spec, base ++ "_" ++ cb ++ group ++ digest ++ rate ++ "_lr" ++ order ++ "_resident");
                     }
                 };
                 inline for (.{ "", "_snax" }) |snax| inline for (.{ "", "_g2", "_g4" }) |group| {
                     if (comptime snax.len == 0 and std.mem.eql(u8, group, "_g4")) continue;
                     const base = "sushi_exl3_fz_" ++ stage;
-                    try check(base ++ group ++ snax, base ++ "_" ++ cb ++ digest ++ "_sspec1_w15_n64_t37f72431" ++ rate ++ (if (group.len == 0) "_g0" else group) ++ snax ++ order ++ "_resident");
+                    const lr = comptime std.mem.eql(u8, stage, "pair") and snax.len == 0 and std.mem.eql(u8, group, "_g2");
+                    const spec = if (lr and lowRegPairG2()) base ++ group ++ "_lr" else base ++ group ++ snax;
+                    const g_s = if (group.len == 0) "_g0" else group;
+                    try check(spec, base ++ "_" ++ cb ++ digest ++ "_sspec1_w15_n64_t37f72431" ++ rate ++ g_s ++ snax ++ order ++ "_resident");
+                    if (lr and lowRegPairG2()) try check(spec, base ++ "_" ++ cb ++ digest ++ "_sspec1_w15_n64_t37f72431" ++ rate ++ g_s ++ "_lr" ++ order ++ "_resident");
                 };
             }
         }
@@ -2545,5 +2562,318 @@ test "pair1 window 16+18 specializes single codecs and keeps mixed selection in 
         try t.expect(!appendSecondaryCodec(&bad, bad_spec1, 64));
         try t.expect(!appendMixedPartA(&bad, bad_spec1, 2, false, .{ .g = rate44_bit, .u = rate44_bit }, false, null));
         try t.expect(!validClassRateMasks(.{ .g = rate44_bit, .u = rate44_bit }, bad_spec1, false));
+    }
+}
+
+test "group-2 SIMD pair GEMV switches between unrolled and _lr specs by GPU generation" {
+    const t = std.testing;
+    const os: device.Os = .{ .major = 26, .minor = 4 };
+    const g13 = device.Profile.from("applegpu_g13s", os, false);
+    const g16 = device.Profile.from("applegpu_g16s", os, false);
+    const g17 = device.Profile.from("applegpu_g17s", os, false);
+    const g18 = device.Profile.from("applegpu_g18s", os, false);
+    try t.expect(!exl3_mod.policy.lowRegPairG2(device.Profile.from("", os, false)));
+    try t.expect(!exl3_mod.policy.lowRegPairG2(g13));
+    try t.expect(!exl3_mod.policy.lowRegPairG2(g16));
+    try t.expect(exl3_mod.policy.lowRegPairG2(g17));
+    try t.expect(exl3_mod.policy.lowRegPairG2(g18));
+
+    const pair1_dec: format.Decode = .{ .codebook = .pair1, .window = .w16 };
+    const pair1_meta = CodecMeta.fromDecode(pair1_dec, true);
+    const spec1_dec: format.Decode = .{ .codebook = .spec1, .window = .w15, .table = tables.index(tables.lookup("spec1-w15").?) };
+    const spec1_meta = CodecMeta.fromDecode(spec1_dec, true);
+
+    // 1. Single-rate pair_gemv_prepared_grouped_g2
+    const sr_in = [_]RuntimeInput{
+        .{ .name = "prep", .dtype = .float16 },
+        .{ .name = "tg", .dtype = .uint16 },
+        .{ .name = "tu", .dtype = .uint16 },
+        .{ .name = "slots", .dtype = .uint32 },
+    };
+    const sr_args = [_]RuntimeTarg{
+        .{ .name = "NHW", .value = .{ .int = 64 } },
+        .{ .name = "IDIM", .value = .{ .int = 256 } },
+        .{ .name = "ODIM", .value = .{ .int = 256 } },
+        .{ .name = "TOPK", .value = .{ .int = 2 } },
+        .{ .name = "NSPLIT", .value = .{ .int = 2 } },
+        .{ .name = "FUNNEL", .value = .{ .int = 1 } },
+        .{ .name = "OTPT", .value = .{ .int = 2 } },
+        .{ .name = "GROUP", .value = .{ .int = 2 } },
+    };
+
+    // 2. Mixed-rate standalone rg_pair_prepared_g2
+    const rg_in = [_]RuntimeInput{
+        .{ .name = "prep", .dtype = .float16 },
+        .{ .name = "tg", .dtype = .uint16 },
+        .{ .name = "tu", .dtype = .uint16 },
+        .{ .name = "slots", .dtype = .uint32 },
+        .{ .name = "meta", .dtype = .uint32 },
+    };
+    const rg_args = [_]RuntimeTarg{
+        .{ .name = "OTPT", .value = .{ .int = 2 } },
+        .{ .name = "NSPLIT", .value = .{ .int = 2 } },
+        .{ .name = "TOPK", .value = .{ .int = 8 } },
+        .{ .name = "IDIM", .value = .{ .int = 5120 } },
+        .{ .name = "ODIM", .value = .{ .int = 2304 } },
+        .{ .name = "FUNNEL", .value = .{ .int = 1 } },
+        .{ .name = "GROUP", .value = .{ .int = 2 } },
+    };
+    const rg_masks = ClassRateMasks{
+        .g = rateBit(&common.served_scalar_rates, 40).?,
+        .u = rateBit(&common.served_scalar_rates, 56).?,
+    };
+
+    // 3. Fused DSv41 fz_pair_g2 (SIMD shared_rows)
+    const fz_in = [_]RuntimeInput{
+        .{ .name = "prep", .dtype = .float16 },
+        .{ .name = "tg", .dtype = .uint16 },
+        .{ .name = "tu", .dtype = .uint16 },
+        .{ .name = "slots", .dtype = .uint32 },
+        .{ .name = "meta", .dtype = .uint32 },
+        .{ .name = "s_xg", .dtype = .float16 },
+        .{ .name = "s_xu", .dtype = .float16 },
+        .{ .name = "s_tg", .dtype = .uint16 },
+        .{ .name = "s_tu", .dtype = .uint16 },
+        .{ .name = "s_slots", .dtype = .uint32 },
+    };
+    const fz_outs = [_]Dtype{ .float32, .float32, .float16, .float16 };
+    const fz_args = [_]RuntimeTarg{
+        .{ .name = "OTPT", .value = .{ .int = 2 } },
+        .{ .name = "NSPLIT", .value = .{ .int = 2 } },
+        .{ .name = "TOPK", .value = .{ .int = 8 } },
+        .{ .name = "IDIM", .value = .{ .int = 5120 } },
+        .{ .name = "ODIM", .value = .{ .int = 2304 } },
+        .{ .name = "FUNNEL", .value = .{ .int = 1 } },
+        .{ .name = "GROUP", .value = .{ .int = 2 } },
+        .{ .name = "S_IDIM", .value = .{ .int = 5120 } },
+        .{ .name = "S_ODIM", .value = .{ .int = 2304 } },
+        .{ .name = "S_NHW", .value = .{ .int = 64 } },
+        .{ .name = "S_ROWS", .value = .{ .int = 4 } },
+        .{ .name = "S_SHARED_ROWS", .value = .{ .int = 4 } },
+        .{ .name = "FZ_AX", .value = .{ .int = 72 } },
+        .{ .name = "FZ_AY", .value = .{ .int = 32 } },
+        .{ .name = "FZ_BX", .value = .{ .int = 144 } },
+        .{ .name = "FZ_BY", .value = .{ .int = 1 } },
+        .{ .name = "FZ_NA", .value = .{ .int = 9216 } },
+        .{ .name = "FZ_NB", .value = .{ .int = 288 } },
+        .{ .name = "FZ_B_FIRST", .value = .{ .int = 1 } },
+    };
+    const fz_masks = ClassRateMasks{
+        .g = rateBit(&common.served_scalar_rates, 64).?,
+        .u = rateBit(&common.served_scalar_rates, 64).?,
+    };
+
+    var sr_g13: Resolved = .{};
+    var rg_g13: Resolved = .{};
+    var fz_g13: Resolved = .{};
+    for ([_]device.Profile{ g13, g16 }) |prof| {
+        const sc = device.withProfile(prof);
+        defer sc.end();
+
+        var sr_s: Resolved = .{};
+        var sr_t: Resolved = .{};
+        try t.expect(resolve("sushi_exl3_pair_gemv_prepared_grouped_g2_pair1", &sr_in, &.{ .float32, .float32 }, &sr_args, &sr_s));
+        try t.expect(resolveSingleRateTyped(.{ .base = "sushi_exl3_pair_gemv_prepared_grouped_g2", .codec = pair1_meta }, &sr_in, &.{ .float32, .float32 }, &sr_args, &sr_t));
+        try t.expectEqualStrings(sr_s.fnName(), sr_t.fnName());
+        try t.expectEqualStrings(sr_s.hashKey(), sr_t.hashKey());
+        try t.expect(std.mem.indexOf(u8, sr_s.fnName(), "_g2_lr") == null);
+        try t.expect(std.mem.indexOf(u8, sr_s.fnName(), "_g2_") != null);
+
+        var rg_s: Resolved = .{};
+        var rg_t: Resolved = .{};
+        try t.expect(resolve("sushi_exl3_rg_pair_prepared_pair1_w16_g2_40x56_tm", &rg_in, &.{ .float32, .float32 }, &rg_args, &rg_s));
+        try t.expect(resolveMixedRgTyped(.{ .kind = "pair_prepared", .codec = pair1_meta, .group = 2, .tile_major = true, .rate_masks = rg_masks }, &rg_in, &.{ .float32, .float32 }, &rg_args, &rg_t));
+        try t.expectEqualStrings(rg_s.fnName(), rg_t.fnName());
+        try t.expectEqualStrings(rg_s.hashKey(), rg_t.hashKey());
+        try t.expect(std.mem.indexOf(u8, rg_s.fnName(), "_g2_lr") == null);
+        try t.expect(!resolve("sushi_exl3_rg_pair_prepared_pair1_w16_g2_40x56_lr_tm", &rg_in, &.{ .float32, .float32 }, &rg_args, &rg_t));
+
+        var fz_s: Resolved = .{};
+        var fz_t: Resolved = .{};
+        try t.expect(resolve("sushi_exl3_fz_pair_spec1_w15_t37f72431_sspec1_w15_n64_t37f72431_64x64_g2_shared_rows_tm", &fz_in, &fz_outs, &fz_args, &fz_s));
+        try t.expect(resolveFusedFzTyped(.{ .is_down = false, .a_codec = spec1_meta, .b_codec = spec1_meta, .b_rate_n = 64, .group = 2, .tile_major = true, .b_mode = .shared_rows, .rate_masks = fz_masks }, &fz_in, &fz_outs, &fz_args, &fz_t));
+        try t.expectEqualStrings(fz_s.fnName(), fz_t.fnName());
+        try t.expectEqualStrings(fz_s.hashKey(), fz_t.hashKey());
+        try t.expect(std.mem.indexOf(u8, fz_s.fnName(), "_g2_lr") == null);
+        try t.expect(!resolve("sushi_exl3_fz_pair_spec1_w15_t37f72431_sspec1_w15_n64_t37f72431_64x64_g2_shared_rows_lr_tm", &fz_in, &fz_outs, &fz_args, &fz_t));
+
+        if (prof.generation == 13) {
+            sr_g13 = sr_s;
+            rg_g13 = rg_s;
+            fz_g13 = fz_s;
+        }
+    }
+
+    {
+        const sc = device.withProfile(g17);
+        defer sc.end();
+
+        // Single-rate: logical _g2 and explicit _g2_lr both resolve to _g2_lr on gen >= 17.
+        var sr_s: Resolved = .{};
+        var sr_lr: Resolved = .{};
+        var sr_t: Resolved = .{};
+        try t.expect(resolve("sushi_exl3_pair_gemv_prepared_grouped_g2_pair1", &sr_in, &.{ .float32, .float32 }, &sr_args, &sr_s));
+        try t.expect(resolve("sushi_exl3_pair_gemv_prepared_grouped_g2_lr_pair1", &sr_in, &.{ .float32, .float32 }, &sr_args, &sr_lr));
+        try t.expect(resolveSingleRateTyped(.{ .base = "sushi_exl3_pair_gemv_prepared_grouped_g2", .codec = pair1_meta }, &sr_in, &.{ .float32, .float32 }, &sr_args, &sr_t));
+        try t.expectEqualStrings(sr_s.fnName(), sr_lr.fnName());
+        try t.expectEqualStrings(sr_s.fnName(), sr_t.fnName());
+        try t.expectEqualStrings(sr_s.hashKey(), sr_t.hashKey());
+        try t.expect(std.mem.indexOf(u8, sr_s.fnName(), "_g2_lr_") != null);
+        try t.expect(!std.mem.eql(u8, sr_g13.fnName(), sr_s.fnName()));
+        try t.expect(!std.mem.eql(u8, sr_g13.hashKey(), sr_s.hashKey()));
+
+        // Mixed-rate standalone: both unsuffixed and _lr runtime names resolve to _g2_lr on gen >= 17.
+        var rg_s: Resolved = .{};
+        var rg_lr: Resolved = .{};
+        var rg_t: Resolved = .{};
+        try t.expect(resolve("sushi_exl3_rg_pair_prepared_pair1_w16_g2_40x56_tm", &rg_in, &.{ .float32, .float32 }, &rg_args, &rg_s));
+        try t.expect(resolve("sushi_exl3_rg_pair_prepared_pair1_w16_g2_40x56_lr_tm", &rg_in, &.{ .float32, .float32 }, &rg_args, &rg_lr));
+        try t.expect(resolveMixedRgTyped(.{ .kind = "pair_prepared", .codec = pair1_meta, .group = 2, .tile_major = true, .rate_masks = rg_masks }, &rg_in, &.{ .float32, .float32 }, &rg_args, &rg_t));
+        try t.expectEqualStrings(rg_s.fnName(), rg_lr.fnName());
+        try t.expectEqualStrings(rg_s.fnName(), rg_t.fnName());
+        try t.expectEqualStrings(rg_s.hashKey(), rg_t.hashKey());
+        try t.expect(std.mem.indexOf(u8, rg_s.fnName(), "_g2_lr_") != null);
+        try t.expect(!std.mem.eql(u8, rg_g13.fnName(), rg_s.fnName()));
+        try t.expect(!std.mem.eql(u8, rg_g13.hashKey(), rg_s.hashKey()));
+
+        // Fused DSv41 SIMD: both unsuffixed and _lr runtime names resolve to _g2_lr on gen >= 17.
+        var fz_s: Resolved = .{};
+        var fz_lr: Resolved = .{};
+        var fz_t: Resolved = .{};
+        try t.expect(resolve("sushi_exl3_fz_pair_spec1_w15_t37f72431_sspec1_w15_n64_t37f72431_64x64_g2_shared_rows_tm", &fz_in, &fz_outs, &fz_args, &fz_s));
+        try t.expect(resolve("sushi_exl3_fz_pair_spec1_w15_t37f72431_sspec1_w15_n64_t37f72431_64x64_g2_shared_rows_lr_tm", &fz_in, &fz_outs, &fz_args, &fz_lr));
+        try t.expect(resolveFusedFzTyped(.{ .is_down = false, .a_codec = spec1_meta, .b_codec = spec1_meta, .b_rate_n = 64, .group = 2, .tile_major = true, .b_mode = .shared_rows, .rate_masks = fz_masks }, &fz_in, &fz_outs, &fz_args, &fz_t));
+        try t.expectEqualStrings(fz_s.fnName(), fz_lr.fnName());
+        try t.expectEqualStrings(fz_s.fnName(), fz_t.fnName());
+        try t.expectEqualStrings(fz_s.hashKey(), fz_t.hashKey());
+        try t.expect(std.mem.indexOf(u8, fz_s.fnName(), "_g2_lr_") != null);
+        try t.expect(!std.mem.eql(u8, fz_g13.fnName(), fz_s.fnName()));
+        try t.expect(!std.mem.eql(u8, fz_g13.hashKey(), fz_s.hashKey()));
+
+        // Negative guards on gen >= 17: g0, g4, down_prepared, _snax, _smat, and non-prepared pair never get _lr.
+        var neg: Resolved = .{};
+        const rg_g0_args = rg_args[0 .. rg_args.len - 1];
+        try t.expect(resolveMixedRgTyped(.{ .kind = "pair_prepared", .codec = pair1_meta, .group = 0, .tile_major = true, .rate_masks = rg_masks }, &rg_in, &.{ .float32, .float32 }, rg_g0_args, &neg));
+        try t.expect(std.mem.indexOf(u8, neg.fnName(), "_lr") == null);
+
+        var rg_g4_args = rg_args;
+        rg_g4_args[0] = .{ .name = "OTPT", .value = .{ .int = 1 } };
+        rg_g4_args[6] = .{ .name = "GROUP", .value = .{ .int = 4 } };
+        try t.expect(resolveMixedRgTyped(.{ .kind = "pair_prepared", .codec = pair1_meta, .group = 4, .tile_major = true, .rate_masks = rg_masks }, &rg_in, &.{ .float32, .float32 }, &rg_g4_args, &neg));
+        try t.expect(std.mem.indexOf(u8, neg.fnName(), "_lr") == null);
+        try t.expect(!resolve("sushi_exl3_rg_pair_prepared_pair1_w16_g4_40x56_lr_tm", &rg_in, &.{ .float32, .float32 }, &rg_g4_args, &neg));
+
+        const rg_down_in = [_]RuntimeInput{
+            .{ .name = "middle", .dtype = .float16 },
+            .{ .name = "trellis", .dtype = .uint16 },
+            .{ .name = "slots", .dtype = .uint32 },
+            .{ .name = "meta", .dtype = .uint32 },
+        };
+        const rg_down_args = [_]RuntimeTarg{
+            .{ .name = "OTPT", .value = .{ .int = 2 } },
+            .{ .name = "NSPLIT", .value = .{ .int = 2 } },
+            .{ .name = "IDIM", .value = .{ .int = 2304 } },
+            .{ .name = "ODIM", .value = .{ .int = 5120 } },
+            .{ .name = "FUNNEL", .value = .{ .int = 1 } },
+            .{ .name = "GROUP", .value = .{ .int = 2 } },
+        };
+        const down_masks = ClassRateMasks{ .g = rateBit(&common.served_scalar_rates, 40).?, .u = 0 };
+        try t.expect(resolveMixedRgTyped(.{ .kind = "down_prepared", .codec = pair1_meta, .group = 2, .tile_major = true, .rate_masks = down_masks }, &rg_down_in, &.{.float16}, &rg_down_args, &neg));
+        try t.expect(std.mem.indexOf(u8, neg.fnName(), "_lr") == null);
+        try t.expect(!resolve("sushi_exl3_rg_down_prepared_pair1_w16_g2_40x0_lr_tm", &rg_down_in, &.{.float16}, &rg_down_args, &neg));
+
+        const fz_smat_in = [_]RuntimeInput{
+            .{ .name = "prep", .dtype = .float16 },
+            .{ .name = "tg", .dtype = .uint16 },
+            .{ .name = "tu", .dtype = .uint16 },
+            .{ .name = "slots", .dtype = .uint32 },
+            .{ .name = "meta", .dtype = .uint32 },
+            .{ .name = "s_xg", .dtype = .float16 },
+            .{ .name = "s_xu", .dtype = .float16 },
+            .{ .name = "s_tg", .dtype = .uint16 },
+            .{ .name = "s_tu", .dtype = .uint16 },
+        };
+        const fz_smat_outs = [_]Dtype{ .float32, .float32, .float32, .float32 };
+        const fz_smat_args = [_]RuntimeTarg{
+            .{ .name = "OTPT", .value = .{ .int = 2 } },
+            .{ .name = "NSPLIT", .value = .{ .int = 2 } },
+            .{ .name = "TOPK", .value = .{ .int = 8 } },
+            .{ .name = "IDIM", .value = .{ .int = 5120 } },
+            .{ .name = "ODIM", .value = .{ .int = 2304 } },
+            .{ .name = "FUNNEL", .value = .{ .int = 1 } },
+            .{ .name = "GROUP", .value = .{ .int = 2 } },
+            .{ .name = "S_IDIM", .value = .{ .int = 5120 } },
+            .{ .name = "S_ODIM", .value = .{ .int = 2304 } },
+            .{ .name = "S_ROWS", .value = .{ .int = 16 } },
+            .{ .name = "S_GROUPS", .value = .{ .int = 1 } },
+            .{ .name = "S_TGRP", .value = .{ .int = 4 } },
+            .{ .name = "S_KPH", .value = .{ .int = 1 } },
+            .{ .name = "S_NSPLIT", .value = .{ .int = 4 } },
+            .{ .name = "S_FOLD", .value = .{ .int = 0 } },
+            .{ .name = "S_NHW", .value = .{ .int = 80 } },
+            .{ .name = "S_UNR", .value = .{ .int = 2 } },
+            .{ .name = "FZ_AX", .value = .{ .int = 144 } },
+            .{ .name = "FZ_AY", .value = .{ .int = 48 } },
+            .{ .name = "FZ_BX", .value = .{ .int = 18 } },
+            .{ .name = "FZ_BY", .value = .{ .int = 8 } },
+            .{ .name = "FZ_NA", .value = .{ .int = 6912 } },
+            .{ .name = "FZ_NB", .value = .{ .int = 144 } },
+            .{ .name = "FZ_B_FIRST", .value = .{ .int = 1 } },
+        };
+        try t.expect(resolveFusedFzTyped(.{ .is_down = false, .a_codec = spec1_meta, .b_codec = spec1_meta, .b_rate_n = 80, .group = 2, .tile_major = true, .b_mode = .smat, .rate_masks = fz_masks }, &fz_smat_in, &fz_smat_outs, &fz_smat_args, &neg));
+        try t.expect(std.mem.indexOf(u8, neg.fnName(), "_lr") == null);
+        try t.expect(!resolve("sushi_exl3_fz_pair_spec1_w15_t37f72431_sspec1_w15_n80_t37f72431_64x64_g2_smat_lr_tm", &fz_smat_in, &fz_smat_outs, &fz_smat_args, &neg));
+
+        const fz_snax_args = [_]RuntimeTarg{
+            .{ .name = "OTPT", .value = .{ .int = 2 } },
+            .{ .name = "NSPLIT", .value = .{ .int = 2 } },
+            .{ .name = "TOPK", .value = .{ .int = 8 } },
+            .{ .name = "IDIM", .value = .{ .int = 5120 } },
+            .{ .name = "ODIM", .value = .{ .int = 2304 } },
+            .{ .name = "FUNNEL", .value = .{ .int = 1 } },
+            .{ .name = "GROUP", .value = .{ .int = 2 } },
+            .{ .name = "S_IDIM", .value = .{ .int = 5120 } },
+            .{ .name = "S_ODIM", .value = .{ .int = 2304 } },
+            .{ .name = "S_ROWS", .value = .{ .int = 4 } },
+            .{ .name = "S_GROUPS", .value = .{ .int = 1 } },
+            .{ .name = "S_TGRP", .value = .{ .int = 4 } },
+            .{ .name = "S_KPH", .value = .{ .int = 1 } },
+            .{ .name = "S_NSPLIT", .value = .{ .int = 4 } },
+            .{ .name = "S_CHUNK", .value = .{ .int = 512 } },
+            .{ .name = "S_FOLD", .value = .{ .int = 0 } },
+            .{ .name = "S_NHW", .value = .{ .int = 80 } },
+            .{ .name = "S_SB1", .value = .{ .int = 2304 } },
+            .{ .name = "S_SB2", .value = .{ .int = 2304 } },
+            .{ .name = "S_SB3", .value = .{ .int = 2304 } },
+            .{ .name = "S_UNR", .value = .{ .int = 2 } },
+            .{ .name = "S_R32", .value = .{ .int = 1 } },
+            .{ .name = "S_SW", .value = .{ .int = 1 } },
+            .{ .name = "FZ_AX", .value = .{ .int = 144 } },
+            .{ .name = "FZ_AY", .value = .{ .int = 48 } },
+            .{ .name = "FZ_BX", .value = .{ .int = 18 } },
+            .{ .name = "FZ_BY", .value = .{ .int = 8 } },
+            .{ .name = "FZ_NA", .value = .{ .int = 6912 } },
+            .{ .name = "FZ_NB", .value = .{ .int = 144 } },
+            .{ .name = "FZ_B_FIRST", .value = .{ .int = 1 } },
+        };
+        try t.expect(resolveFusedFzTyped(.{ .is_down = false, .a_codec = spec1_meta, .b_codec = spec1_meta, .b_rate_n = 80, .group = 2, .tile_major = true, .b_mode = .snax, .rate_masks = fz_masks }, &fz_smat_in, &fz_smat_outs, &fz_snax_args, &neg));
+        try t.expect(std.mem.indexOf(u8, neg.fnName(), "_lr") == null);
+        try t.expect(!resolve("sushi_exl3_fz_pair_spec1_w15_t37f72431_sspec1_w15_n80_t37f72431_64x64_g2_snax_lr_tm", &fz_smat_in, &fz_smat_outs, &fz_snax_args, &neg));
+
+        const sr_down_in = [_]RuntimeInput{
+            .{ .name = "middle", .dtype = .float16 },
+            .{ .name = "trellis", .dtype = .uint16 },
+            .{ .name = "slots", .dtype = .uint32 },
+        };
+        const sr_down_args = [_]RuntimeTarg{
+            .{ .name = "NHW", .value = .{ .int = 64 } },
+            .{ .name = "IDIM", .value = .{ .int = 256 } },
+            .{ .name = "ODIM", .value = .{ .int = 256 } },
+            .{ .name = "FUNNEL", .value = .{ .int = 1 } },
+            .{ .name = "OTPT", .value = .{ .int = 2 } },
+            .{ .name = "GROUP", .value = .{ .int = 2 } },
+        };
+        try t.expect(resolveSingleRateTyped(.{ .base = "sushi_exl3_down_prepared_grouped_g2", .codec = pair1_meta }, &sr_down_in, &.{.float16}, &sr_down_args, &neg));
+        try t.expect(std.mem.indexOf(u8, neg.fnName(), "_lr") == null);
     }
 }
