@@ -83,6 +83,7 @@ pub fn readRowsBytes(allocator: std.mem.Allocator, media: Arr, row0: usize, rows
     const len = std.math.mul(usize, rows, row_stride) catch return null;
     if (len == 0 or len > max_bytes) return null;
     const end = std.math.add(usize, off, len) catch return null;
+    if (!t.rowContiguous()) return null;
     const raw = try core.readBytes(t);
     if (end > raw.len) return null;
     const bytes = allocator.dupe(u8, raw[off..end]) catch |err| switch (err) {
@@ -117,7 +118,7 @@ pub fn writeRowsBytes(media: Arr, row0: usize, rows: usize, out_dim: u32, dtype_
     const len = std.math.mul(usize, rows, row_stride) catch return false;
     if (src.len != len) return false;
     const end = std.math.add(usize, off, len) catch return false;
-    if (!try core.sole(t.store)) return false;
+    if (!t.rowContiguous() or !try core.sole(t.store)) return false;
     const raw = try core.hostBytes(t);
     if (end > raw.len) return false;
     @memcpy(raw[off..end], src);

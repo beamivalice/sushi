@@ -685,9 +685,9 @@ pub const EncodeRun = struct {
         const n_elems = std.math.mul(usize, rows, out_dim) catch return;
         const len = std.math.mul(usize, n_elems, eb) catch return;
         if (len == 0 or len > cache.max_bytes) return;
-        const st = mlx.mlx_array_strides(emb);
-        if (st[2] != 1 or st[1] != out_dim) return;
         if (mlx.mlx_array_eval(emb) != 0) return error.MlxError;
+        const st = mlx.mlx_array_strides(emb);
+        if (st[2] != 1 or (rows > 1 and st[1] != out_dim)) return;
         const ptr: ?[*]const u8 = switch (dt) {
             .float32 => if (mlx.mlx_array_data_float32(emb)) |p| @ptrCast(p) else null,
             .bfloat16 => if (mlx.mlx_array_data_bfloat16(emb)) |p| @ptrCast(p) else null,
@@ -1876,9 +1876,9 @@ test "EncodeRun caches image embeddings across rolling, duplicate, and video-int
 
     const Probe = struct {
         var img_calls: usize = 0;
-        var decode_calls: usize = 0;
+        var decode_calls = std.atomic.Value(usize).init(0);
         fn decode(allocator: std.mem.Allocator, file: []const u8, _: *const ModelConfig) ?chat_mod.ImageData {
-            decode_calls += 1;
+            _ = decode_calls.fetchAdd(1, .monotonic);
             const px = allocator.dupe(u8, file) catch return null;
             return .{ .pixels = px, .width = 16, .height = 16, .grid_h = 2, .grid_w = 2 };
         }
@@ -1899,7 +1899,7 @@ test "EncodeRun caches image embeddings across rolling, duplicate, and video-int
         }
     };
     Probe.img_calls = 0;
-    Probe.decode_calls = 0;
+    Probe.decode_calls.store(0, .monotonic);
 
     var sch = Scheduler.initForTest(std.testing.io, std.testing.allocator);
     sch.io = testing.io;
@@ -1947,7 +1947,7 @@ test "EncodeRun caches image embeddings across rolling, duplicate, and video-int
     try testing.expectEqual(@as(usize, 1), enc1.req.cached_images);
 
     // Turn 2: rolling window drops image A, keeps image B (cached), interleaves a video, adds image C (new).
-    const decode_before_t2 = Probe.decode_calls;
+    const decode_before_t2 = Probe.decode_calls.load(.monotonic);
     const frames = [_]f32{ 50, 51 };
     const imgs2 = [_]chat_mod.ImageData{
         .{ .pixels = "\x22", .width = 16, .height = 16, .grid_h = 2, .grid_w = 2, .undecoded = true },
@@ -1963,7 +1963,7 @@ test "EncodeRun caches image embeddings across rolling, duplicate, and video-int
     const res2 = try enc2.finish(&refusal);
     defer _ = mlx.mlx_array_free(res2.embeddings.?);
     try testing.expectEqual(@as(usize, 3), Probe.img_calls);
-    try testing.expectEqual(decode_before_t2 + 1, Probe.decode_calls);
+    try testing.expectEqual(decode_before_t2 + 1, Probe.decode_calls.load(.monotonic));
     try testing.expectEqual(@as(usize, 1), enc2.req.cached_images);
     try testing.expectEqual(@as(usize, 2), enc2.req.n_vision_tokens);
     try testing.expectEqual(@as(usize, 1), enc2.req.n_video_tokens);
