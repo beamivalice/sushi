@@ -115,4 +115,5 @@ test {
     _ = @import("litegpu/math.zig");
     _ = @import("litegpu/cli.zig");
     _ = @import("litegpu/memo.zig");
+    _ = @import("vision_emb_cache.zig");
 }

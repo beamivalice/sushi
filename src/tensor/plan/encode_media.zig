@@ -51,6 +51,69 @@ pub fn mediaBytes(out_dim: u32, rows: usize, dtype: mlx.mlx_dtype) u64 {
     return std.mem.alignForward(u64, @max(@as(u64, rows) * out_dim * elem_bytes, 1), std.heap.page_size_min);
 }
 
+fn hostElemBytes(dtype: mlx.mlx_dtype) ?usize {
+    return switch (dtype) {
+        .float32 => @sizeOf(f32),
+        .bfloat16, .float16 => 2,
+        else => null,
+    };
+}
+
+pub const RowsBytes = struct {
+    bytes: []u8,
+    out_dim: u32,
+    dtype_raw: u32,
+};
+
+/// Copies `[row0 .. row0 + rows]` out of a Cooler `[1, total_rows, out_dim]` Media buffer into owned host RAM.
+/// Returns null if `media` is not a settled Cooler 3D media tensor or bounds/dtype do not match.
+pub fn readRowsBytes(allocator: std.mem.Allocator, media: Arr, row0: usize, rows: usize) !?RowsBytes {
+    if (core.dryOn() or !core.isOurs(media) or rows == 0) return null;
+    const sh = mlx.getShape(media);
+    if (sh.len != 3 or sh[0] != 1 or sh[1] <= 0 or sh[2] <= 0) return null;
+    const total_rows: usize = @intCast(sh[1]);
+    const out_dim: usize = @intCast(sh[2]);
+    if (row0 > total_rows or rows > total_rows - row0) return null;
+    const dt = mlx.mlx_array_dtype(media);
+    const eb = hostElemBytes(dt) orelse return null;
+    const row_stride = std.math.mul(usize, out_dim, eb) catch return null;
+    const off = std.math.mul(usize, row0, row_stride) catch return null;
+    const len = std.math.mul(usize, rows, row_stride) catch return null;
+    const end = std.math.add(usize, off, len) catch return null;
+    const t = try core.ready(media);
+    const raw = try core.readBytes(t);
+    if (end > raw.len) return null;
+    return .{
+        .bytes = try allocator.dupe(u8, raw[off..end]),
+        .out_dim = @intCast(out_dim),
+        .dtype_raw = @intCast(@backingInt(dt)),
+    };
+}
+
+/// Writes cached host bytes directly into `[row0 .. row0 + rows]` of a Cooler `[1, total_rows, out_dim]` Media buffer.
+/// Returns `true` on match+copy, `false` if shape/dtype/ownership do not match (caller falls back to GPU encode).
+pub fn writeRowsBytes(media: Arr, row0: usize, rows: usize, out_dim: u32, dtype_raw: u32, src: []const u8) !bool {
+    if (core.dryOn() or !core.isOurs(media) or rows == 0) return false;
+    const sh = mlx.getShape(media);
+    if (sh.len != 3 or sh[0] != 1 or sh[1] <= 0 or sh[2] <= 0) return false;
+    const total_rows: usize = @intCast(sh[1]);
+    const media_dim: usize = @intCast(sh[2]);
+    if (media_dim != out_dim or row0 > total_rows or rows > total_rows - row0) return false;
+    const dt = mlx.mlx_array_dtype(media);
+    if (@as(u32, @intCast(@backingInt(dt))) != dtype_raw) return false;
+    const eb = hostElemBytes(dt) orelse return false;
+    const row_stride = std.math.mul(usize, media_dim, eb) catch return false;
+    const off = std.math.mul(usize, row0, row_stride) catch return false;
+    const len = std.math.mul(usize, rows, row_stride) catch return false;
+    if (src.len != len) return false;
+    const end = std.math.add(usize, off, len) catch return false;
+    const t = try core.ready(media);
+    const raw = try core.readBytes(t);
+    if (end > raw.len) return false;
+    @memcpy(raw[off..end], src);
+    return true;
+}
+
 /// Request's own mmapped `[1, rows, out_dim]` `dtype` Media buffer (never from the pool), unmapped cleanly on release.
 pub fn makeMedia(out_dim: u32, rows: usize, dtype: mlx.mlx_dtype) !Arr {
     const len: usize = @intCast(mediaBytes(out_dim, rows, dtype));
