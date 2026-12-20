@@ -462,6 +462,11 @@ pub const StreamEngine = struct {
     bias_auto: ?*bias_auto_mod.Calibrator = null,
     bias_auto_tick: u64 = 0,
     bias_auto_key: u64 = 0,
+    /// Live target-mean controller (`--expert-cache-bias adaptive`); feeds decode-width hit accounting in
+    /// `finishForward` and rescales the per-layer profile in place, like the DSv4.1 engine does.
+    bias_adaptive: ?bias_auto_mod.Adaptive = null,
+    /// Set by `State.servedWarmBegin/End`: the served warm's synthetic forwards never feed `bias_adaptive`.
+    served_warm: bool = false,
     route_spec: bool = true,
     spec_hits: u64 = 0,
     spec_redos: u64 = 0,
@@ -479,6 +484,9 @@ pub const StreamEngine = struct {
     fwd_hits: u64 = 0,
     fwd_fill_bytes: u64 = 0,
     fwd_fill_ns: u64 = 0,
+    /// Row count of the current forward's routed calls (0 after `beginForward` until the first route);
+    /// the adaptive controller feeds only decode-width forwards (`<= decode_bias_max_rows`).
+    fwd_rows: usize = 0,
     // Cumulative counters for diagnostics and tests.
     total_routes: u64 = 0,
     total_hits: u64 = 0,
@@ -802,8 +810,10 @@ pub const StreamEngine = struct {
 
     /// Configures load-time or hot-swapped cache bias on Mistral 5. Switching between auto-calibrated presets
     /// (`low|medium|high|max`) reuses `cache_bias_per_layer` in-place via `scaleProfileInto` when sizes match.
-    /// Returns false without mutating engine state if an initial profile allocation fails.
-    pub fn configureCacheBias(self: *StreamEngine, bias: f32, label: ?[]const u8, auto: bool) bool {
+    /// The `adaptive` preset additionally arms the live target-mean controller (decode-width hit rates walk the
+    /// profile's target mean in `finishForward`). Returns false without mutating engine state if an initial
+    /// profile allocation fails.
+    pub fn configureCacheBias(self: *StreamEngine, bias: f32, label: ?[]const u8, auto: bool, adaptive: bool) bool {
         const can_auto = auto and bias > 0 and self.slots_per_layer < self.num_experts and expert_plan.pick_tolerance == 0;
         if (!can_auto) {
             if (self.cache_bias_per_layer) |bl| {
@@ -843,6 +853,7 @@ pub const StreamEngine = struct {
         self.cache_bias = bias;
         self.cache_bias_label = label;
         self.cache_bias_auto = auto;
+        self.bias_adaptive = if (adaptive and can_auto) bias_auto_mod.Adaptive.init(bias) else null;
         self.bias_logged = false;
         return true;
     }
@@ -988,6 +999,7 @@ pub const StreamEngine = struct {
         self.fwd_hits = 0;
         self.fwd_fill_bytes = 0;
         self.fwd_fill_ns = 0;
+        self.fwd_rows = 0;
     }
 
     pub fn finishForward(self: *StreamEngine) void {
@@ -1000,6 +1012,22 @@ pub const StreamEngine = struct {
             .fill_ns = self.fwd_fill_ns,
             .ssd_read_bytes = self.fwd_fill_bytes,
         });
+        // `--expert-cache-bias adaptive`: feed decode-width hit accounting and walk the target mean;
+        // the per-layer profile rescales in place, the scalar follows (mirrors the DSv4.1 engine).
+        if (self.bias_adaptive) |*ad| {
+            // The served warm's synthetic rounds never feed the live EMA (`State.servedWarmBegin/End`).
+            if (!self.served_warm and self.fwd_rows > 0 and self.fwd_rows <= decode_bias_max_rows and self.fwd_routes > 0) {
+                if (ad.feed(self.fwd_hits, self.fwd_routes)) |new_target| {
+                    if (self.cache_bias_per_layer) |bl| {
+                        if (self.bias_auto_ratios) |ratios| {
+                            if (bl.len == ratios.len) bias_auto_mod.scaleProfileInto(bl, ratios, new_target);
+                        }
+                    }
+                    self.cache_bias = new_target;
+                    log.info("[mistral5-stream] bias adaptive: target mean {d:.2} (hits EMA {d:.1}%)\n", .{ new_target, ad.ema * 100 });
+                }
+            }
+        }
     }
 
     pub fn stats(self: *const StreamEngine) StatsSnapshot {
@@ -1066,6 +1094,7 @@ pub const StreamEngine = struct {
 
         if (!std.mem.eql(c_int, api.getShape(logits), &.{ l_dims[0], self.num_experts })) return error.TensorShape;
         const lc = &self.layers[moe_idx];
+        self.fwd_rows = t;
         if (t <= decode_bias_max_rows) self.sampleRouterGaps(moe_idx, logits, bias, opts);
         self.applyBiasAuto();
         const eff_bias = self.layerBiasForRows(moe_idx, t);
@@ -2614,7 +2643,7 @@ test "mistral5_stream: decode-only cache bias guard and zero-recalibration prese
     eng.bias_auto_ratios = ratios;
 
     // Switching presets rescales from cached ratios without recalibrating.
-    try t.expect(eng.configureCacheBias(0.15, "medium", true));
+    try t.expect(eng.configureCacheBias(0.15, "medium", true, false));
     try t.expect(eng.bias_auto == null);
     const first_prof = eng.cache_bias_per_layer.?;
     try t.expectApproxEqAbs(@as(f32, 0.075), eng.layerBias(0), 1e-6);
@@ -2625,7 +2654,7 @@ test "mistral5_stream: decode-only cache bias guard and zero-recalibration prese
     try t.expectEqual(@as(f32, 0), eng.layerBiasForRows(0, decode_bias_max_rows + 1));
 
     // Rescale to `max` (1.0): zero recalibration, identical ratios AND in-place reused profile slice pointer.
-    try t.expect(eng.configureCacheBias(1.0, "max", true));
+    try t.expect(eng.configureCacheBias(1.0, "max", true, false));
     try t.expectEqual(@as(?[]f32, ratios), eng.bias_auto_ratios);
     try t.expectEqual(@as(?[]f32, first_prof), eng.cache_bias_per_layer);
     try t.expectApproxEqAbs(@as(f32, 0.5), eng.layerBias(0), 1e-6);
@@ -2640,7 +2669,7 @@ test "mistral5_stream: decode-only cache bias guard and zero-recalibration prese
     expert_plan.pick_tolerance = 0;
 
     // Explicit raw override disables per-layer profile while preserving cached ratios in memory.
-    try t.expect(eng.configureCacheBias(0.42, null, false));
+    try t.expect(eng.configureCacheBias(0.42, null, false, false));
     try t.expect(eng.cache_bias_per_layer == null);
     try t.expectEqual(@as(?[]f32, ratios), eng.bias_auto_ratios);
     try t.expectApproxEqAbs(@as(f32, 0.42), eng.layerBias(0), 1e-6);
@@ -2649,31 +2678,65 @@ test "mistral5_stream: decode-only cache bias guard and zero-recalibration prese
     // Initial allocation failure on returning to auto must not mutate bias or label.
     var failing = std.testing.FailingAllocator.init(a, .{ .fail_index = 0 });
     eng.allocator = failing.allocator();
-    try t.expect(!eng.configureCacheBias(0.05, "low", true));
+    try t.expect(!eng.configureCacheBias(0.05, "low", true, false));
     try t.expect(eng.cache_bias_per_layer == null);
     try t.expectApproxEqAbs(@as(f32, 0.42), eng.cache_bias, 1e-6);
     try t.expect(eng.cache_bias_label == null);
     eng.allocator = a;
 
     // Back to `low` (0.05): clamps relative to [0.0125, 0.15] with no hardcoded 0.25 floor.
-    try t.expect(eng.configureCacheBias(0.05, "low", true));
+    try t.expect(eng.configureCacheBias(0.05, "low", true, false));
     try t.expectApproxEqAbs(@as(f32, 0.025), eng.layerBias(0), 1e-6);
     try t.expectApproxEqAbs(@as(f32, 0.10), eng.layerBias(3), 1e-6);
 
     // Cold calibration OOM (no cached ratios yet) must fail transactionally without mutating live bias/label.
     a.free(eng.bias_auto_ratios.?);
     eng.bias_auto_ratios = null;
-    try t.expect(eng.configureCacheBias(0.30, null, false));
+    try t.expect(eng.configureCacheBias(0.30, null, false, false));
     {
         var cold_failing = std.testing.FailingAllocator.init(a, .{ .fail_index = 0 });
         eng.allocator = cold_failing.allocator();
-        try t.expect(!eng.configureCacheBias(0.15, "medium", true));
+        try t.expect(!eng.configureCacheBias(0.15, "medium", true, false));
         eng.allocator = a;
         try t.expect(eng.bias_auto == null);
         try t.expect(eng.cache_bias_per_layer == null);
         try t.expectApproxEqAbs(@as(f32, 0.30), eng.cache_bias, 1e-6);
         try t.expect(eng.cache_bias_label == null);
     }
+
+    // `adaptive` arms the live controller and feeds only decode-width forwards from `finishForward`.
+    try t.expect(eng.configureCacheBias(0.30, "adaptive", true, true));
+    try t.expect(eng.bias_adaptive != null);
+    try t.expectApproxEqAbs(@as(f32, 0.30), eng.bias_adaptive.?.target, 1e-6);
+    eng.beginForward();
+    eng.fwd_rows = 1;
+    eng.fwd_routes = 10;
+    eng.fwd_hits = 5;
+    eng.finishForward();
+    try t.expectApproxEqAbs(@as(f64, 0.5), eng.bias_adaptive.?.ema, 1e-12);
+    try t.expectEqual(@as(u64, 1), eng.bias_adaptive.?.forwards);
+    try t.expectApproxEqAbs(@as(f32, 0.30), eng.cache_bias, 1e-6);
+    // Wide prefill rows never feed the controller.
+    eng.beginForward();
+    eng.fwd_rows = decode_bias_max_rows + 1;
+    eng.fwd_routes = 10;
+    eng.fwd_hits = 5;
+    eng.finishForward();
+    try t.expectEqual(@as(u64, 1), eng.bias_adaptive.?.forwards);
+    // A served-warm forward never feeds the controller; the warm's end resets it.
+    eng.served_warm = true;
+    eng.beginForward();
+    eng.fwd_rows = 1;
+    eng.fwd_routes = 10;
+    eng.fwd_hits = 10;
+    eng.finishForward();
+    try t.expectEqual(@as(u64, 1), eng.bias_adaptive.?.forwards);
+    eng.served_warm = false;
+    if (eng.bias_adaptive) |*ad| ad.reset();
+    try t.expectEqual(@as(u64, 0), eng.bias_adaptive.?.forwards);
+    // Leaving the preset disarms the controller.
+    try t.expect(eng.configureCacheBias(0.15, "medium", true, false));
+    try t.expect(eng.bias_adaptive == null);
 }
 
 test "Slabs bins layers by 256 bytes and matches Layer.slabBytes" {

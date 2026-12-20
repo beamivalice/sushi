@@ -58,6 +58,7 @@ test {
     _ = @import("expert_drop.zig");
     _ = @import("expert_plan.zig");
     _ = @import("expert_stream/cache.zig");
+    _ = @import("expert_stream/bias_auto.zig");
     _ = @import("expert_stream/metrics.zig");
     _ = @import("engram_store.zig");
     _ = @import("pipeline_manifest.zig");

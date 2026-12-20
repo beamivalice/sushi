@@ -321,6 +321,13 @@ pub fn archFlagRefusal(config: *const model.ModelConfig, use: LaunchFlagUse) ?[]
     if (config.engram_flags.rows != null and engramKind(config) == .none) return "--engram-cache-rows requires Engram tables";
     if (config.engram_flags.scales != null and engramKind(config) != .scaled) return "--engram-resident-scales requires Engram e8m0 scales";
     if (use.ssd_prefetch and !traits.prefetch) return "--ssd-prefetch has no effect on this model: it has no expert prefetcher; drop the flag";
+    // `--expert-cache-bias adaptive` walks the auto profile's target mean; on an arch without per-layer auto
+    // calibration it would silently pin the medium scalar under a live label.
+    if (!traits.cache_bias_auto) {
+        if (model_settings.expert_cache_bias_flag) |f| {
+            if (f == .preset and f.preset == .adaptive) return "--expert-cache-bias adaptive has no effect on this model: it has no per-layer auto calibration; pick a fixed preset or drop the flag";
+        }
+    }
     const tag = arch_config.tagOf(config) orelse return null;
     switch (tag) {
         inline else => |t| {
@@ -423,6 +430,7 @@ fn settingsFitWith(config: *const model.ModelConfig, stub: bool) model_settings.
         .stq_experts = admission.expertStream(config).stq_experts,
         .prefetch = admission.expertStream(config).prefetch,
         .cache_bias = admission.expertStream(config).cache_bias,
+        .cache_bias_auto = admission.expertStream(config).cache_bias_auto,
         .kv_choices = kvQuantChoices(config),
         .context_cap = config.contextCap(),
         .prefill_chunk_ceiling = @import("../settings_resolve.zig").chunkCeiling(config),

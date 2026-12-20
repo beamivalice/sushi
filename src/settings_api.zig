@@ -2072,6 +2072,7 @@ pub fn applyModelEditsOnEntryWithResolver(
             const new_bias = probe.effectiveExpertCacheBias();
             const new_label = if (stream_traits.cache_bias) probe.expertCacheBiasSetting().presetName() else null;
             const new_auto = stream_traits.cache_bias_auto and probe.expertCacheBiasAuto();
+            const new_adaptive = stream_traits.cache_bias_auto and probe.expertCacheBiasAdaptive();
             const has_prefix = if (entry.prefix_cache) |*hc|
                 (hc.disk != null or hc.ram_enabled or hc.seats_ram_enabled)
             else
@@ -2082,7 +2083,7 @@ pub fn applyModelEditsOnEntryWithResolver(
             // prefix cache is attached; leave the edit saved for the next load instead of contaminating entries.
             if (has_prefix and @as(u32, @bitCast(old_layout_key)) != @as(u32, @bitCast(new_layout_key))) continue;
             if (xfm) |x| {
-                if (arch_handle.applyCacheBias(x, new_bias, new_label, new_auto, has_prefix)) |applied| {
+                if (arch_handle.applyCacheBias(x, new_bias, new_label, new_auto, new_adaptive, new_layout_key, has_prefix)) |applied| {
                     if (!applied) continue;
                     c.overrides.expert_cache_bias = val;
                     x.config.overrides.expert_cache_bias = val;
@@ -2119,6 +2120,7 @@ pub fn applyModelEditsOnEntryWithResolver(
                     // in-place via `scaleProfileInto` when sizes match; if an initial allocation fails, leave all
                     // live engine state untouched.
                     const old_per_layer = eng.cache_bias_per_layer;
+                    const old_adaptive = eng.bias_adaptive;
                     var new_per_layer: ?[]f32 = null;
                     var adopted_ratios: ?[]f32 = null;
                     var new_cal: ?*bias_auto_mod.Calibrator = null;
@@ -2162,6 +2164,9 @@ pub fn applyModelEditsOnEntryWithResolver(
                     eng.prefetchQuiesce();
                     eng.cache_bias = new_bias;
                     eng.cache_bias_label = new_label;
+                    // The adaptive controller only lives on the `adaptive` preset; any explicit pin stops it. Like at
+                    // load (`initWithOptions`), a pick tolerance pins exact routing, so no controller may run beside it.
+                    eng.bias_adaptive = if (new_adaptive and new_bias > 0 and expert_plan.pick_tolerance == 0) bias_auto_mod.Adaptive.init(new_bias) else null;
                     eng.bias_logged = false;
                     var refresh_ok = true;
                     for (eng.layers, 0..) |*layer, li| {
@@ -2194,6 +2199,7 @@ pub fn applyModelEditsOnEntryWithResolver(
                         eng.cache_bias_label = old_label;
                         eng.bias_logged = old_bias_logged;
                         eng.bias_auto_tick = old_tick;
+                        eng.bias_adaptive = old_adaptive;
                         if (!new_auto) {
                             eng.cache_bias_per_layer = detached_per_layer;
                             eng.bias_auto = detached_cal;
@@ -3389,7 +3395,7 @@ test "settings api: a saved value the loader ignores is reported on its key as i
     const bad = bias.get("invalid").?.object;
     try testing.expectEqualStrings("expert_cache_bias", bad.get("key").?.string);
     try testing.expectEqual(@as(i64, 3), bad.get("value").?.integer);
-    try testing.expectEqualStrings("one of off, low, medium, high, max, or a number from 0 to 2", bad.get("expected").?.string);
+    try testing.expectEqualStrings("one of off, low, medium, high, max, adaptive, or a number from 0 to 2", bad.get("expected").?.string);
     try testing.expect(settings.get("kv_quant").?.object.get("invalid") == null);
     try testing.expect(settings.get("ssd_budget_gb").?.object.get("invalid") == null);
 }
@@ -4605,7 +4611,7 @@ test "settings api: memory_budget_gb and weight_budget_gb compose, decouple lock
         cfg.expert_cache_slots = 8;
         cfg.expert_cache_bytes = 18 * GiB;
         cfg.expert_borrow_bytes = 8 * GiB;
-        cfg.cooler.engine = .on;
+        cfg.cooler.for_test = true;
         cfg.static_ledger = &led;
 
         // Lock registry.mutex just as collectRows does on live `sushi serve`.
@@ -6424,7 +6430,7 @@ test "settings api: expert_cache_bias hot-swap rescales cached ratios across pre
         entry.prefix_cache.?.ram_enabled = false;
         entry.prefix_cache.?.seats_ram_enabled = false;
         try testing.expectEqual(@as(usize, 1), applyModelEditsOnEntry(a, entry, &.{.{ .key = "expert_cache_bias", .value = .{ .string = "max" } }}, &empty_locks).applied);
-        try testing.expectApproxEqAbs(@as(f32, 1.00), eng.cache_bias, 1e-6);
+        try testing.expectApproxEqAbs(@as(f32, 1.50), eng.cache_bias, 1e-6);
     }
 
     // 8. Non-auto arch (hy_v4_flash) switching to preset does NOT arm a calibrator or apply per-layer profile.
@@ -6466,7 +6472,7 @@ test "settings api: expert_cache_bias hot-swap rescales cached ratios across pre
 
     // 10. Sealed Cooler (`static_ledger != null`) allows `off -> >0` iff `spec_pen` is already allocated (`>0 -> off -> >0` symmetry).
     {
-        var dummy_ledger: model_mod.StaticLedger = .{};
+        var dummy_ledger: @import("billing/ledger.zig").Ledger = .{};
         cfg.static_ledger = &dummy_ledger;
         xfm.config = cfg;
         defer {
@@ -6474,7 +6480,8 @@ test "settings api: expert_cache_bias hot-swap rescales cached ratios across pre
             xfm.config = cfg;
             eng.layers = &.{};
         }
-        var layers = [_]@import("expert_stream.zig").LayerState{.{
+        var layers = [_]@import("expert_stream/slabs.zig").LayerState{.{
+            .cache = @import("expert_stream/cache.zig").GroupCache.empty(a),
             .active = true,
             .borrowed = false,
             .spec_fixed = true,

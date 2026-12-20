@@ -53,6 +53,8 @@ pub const CacheBiasPreset = enum {
     medium,
     high,
     max,
+    /// Starts at `medium` and adapts the target mean from observed decode-width cache hit rates.
+    adaptive,
 
     pub const choices = settings_schema.cache_bias_choices;
 
@@ -62,6 +64,7 @@ pub const CacheBiasPreset = enum {
         if (std.mem.eql(u8, raw, "medium")) return .medium;
         if (std.mem.eql(u8, raw, "high")) return .high;
         if (std.mem.eql(u8, raw, "max")) return .max;
+        if (std.mem.eql(u8, raw, "adaptive")) return .adaptive;
         return null;
     }
 
@@ -84,13 +87,15 @@ pub const CacheBiasScale = struct {
             .medium => self.medium,
             .high => self.high,
             .max => self.max,
+            // Adaptive starts at the medium target and walks it from live outcomes.
+            .adaptive => self.medium,
         };
     }
 };
 
 /// A user-configured `--expert-cache-bias` / `expert_cache_bias`: either a named cross-model preset
-/// (`off|low|medium|high|max`; legacy `"auto"` aliases to `.medium`) or an explicit raw router penalty (`0..2`,
-/// stored as f64 to avoid f32->f64 JSON drift).
+/// (`off|low|medium|high|max|adaptive`; legacy `"auto"` aliases to `.medium`) or an explicit raw router penalty
+/// (`0..2`, stored as f64 to avoid f32->f64 JSON drift).
 pub const ExpertCacheBias = union(enum) {
     preset: CacheBiasPreset,
     raw: f64,
@@ -821,6 +826,9 @@ pub const Fit = struct {
     has_engram_scales: bool = false,
     /// The arch's router favours the experts its cache holds (`ExpertStreamTraits.cache_bias`).
     cache_bias: bool = false,
+    /// The arch auto-calibrates the bias profile per layer (`ExpertStreamTraits.cache_bias_auto`);
+    /// gates the `adaptive` preset, which would otherwise pin a fixed scalar under a live label.
+    cache_bias_auto: bool = false,
     /// The `kv_quant` spellings the cache stores, when it stores fewer than all of them; empty = every width.
     kv_choices: []const []const u8 = &.{},
     /// The model's context window; 0 = unknown.
@@ -956,6 +964,9 @@ pub fn choiceAllowed(key: []const u8, choice: []const u8, fit: Fit) bool {
         const rows = v.value() orelse return false;
         return rows == 0 or (rows >= fit.engram_geometry.min_rows and rows <= fit.engram_geometry.max_rows);
     }
+    // `adaptive` walks a per-layer profile built by auto calibration; on an arch without it the preset would
+    // silently pin the medium scalar, so the settings page and API refuse it instead of storing a lie.
+    if (std.mem.eql(u8, key, "expert_cache_bias") and std.mem.eql(u8, choice, "adaptive")) return fit.cache_bias_auto;
     if (fit.kv_choices.len == 0 or !std.mem.eql(u8, key, "kv_quant")) return true;
     for (fit.kv_choices) |c| if (std.mem.eql(u8, c, choice)) return true;
     return false;
@@ -1025,7 +1036,7 @@ pub fn refuseEdits(fit: Fit, existing: ?std.json.ObjectMap, edits: []const Edit,
         const v = e.value orelse continue;
         const lim = limit(e.key, fit);
         if (lim.disabled) return .{ .key = e.key, .why = lim.why };
-        if (v == .string and !choiceAllowed(e.key, v.string, fit)) return .{ .key = e.key, .why = "This model's cache cannot store that width." };
+        if (v == .string and !choiceAllowed(e.key, v.string, fit)) return .{ .key = e.key, .why = if (std.mem.eql(u8, e.key, "expert_cache_bias")) "This model's cache bias has no adaptive controller." else "This model's cache cannot store that width." };
         if (isChunkBound(e.key) and v == .integer and !setting_source.isStaticChunkRung(@intCast(@max(v.integer, 0))))
             return .{ .key = e.key, .why = "This model's prefill chunk is one of " ++ setting_source.static_chunk_rungs_text ++ "." };
         // `max_tokens` is bounded by the window the save leaves (its `yarn_factor` applied), as `ctx_size` is.
@@ -1890,7 +1901,7 @@ test "model_settings: expert_cache_bias takes presets (off|low|medium|high|max) 
     // A value saved under the old 0 to 8 range is named when the model loads, and its row stays exact.
     var buf: [512]u8 = undefined;
     try std.testing.expectEqualStrings(
-        "[model-settings] /m/g: expert_cache_bias 8 is ignored; expected one of off, low, medium, high, max, or a number from 0 to 2",
+        "[model-settings] /m/g: expert_cache_bias 8 is ignored; expected one of off, low, medium, high, max, adaptive, or a number from 0 to 2",
         rejectionLine(&buf, "/m/g", findKey(&model_keys, "expert_cache_bias").?, .{ .integer = 8 }).?,
     );
     // Numeric 0 canonicalizes to "off", legacy "auto" to "medium", positive floats stay numeric.

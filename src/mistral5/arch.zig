@@ -203,6 +203,7 @@ pub fn init(_: std.Io, a: std.mem.Allocator, config: Config, weights: *trunk.Wei
             config.effectiveExpertCacheBias(),
             if (st.cache_bias) config.expertCacheBiasSetting().presetName() else null,
             st.cache_bias_auto and config.expertCacheBiasAuto(),
+            st.cache_bias_auto and config.expertCacheBiasAdaptive(),
         )) return error.OutOfMemory;
     }
     shell.arch_state.mistral5 = .{ .model = m, .weights = &m.storage };
@@ -210,15 +211,14 @@ pub fn init(_: std.Io, a: std.mem.Allocator, config: Config, weights: *trunk.Wei
     return shell;
 }
 
-pub fn applyCacheBias(xfm: Model, bias: f32, label: ?[]const u8, auto: bool, has_disk_prefix: bool) bool {
+pub fn applyCacheBias(xfm: Model, bias: f32, label: ?[]const u8, auto: bool, adaptive: bool, layout_key: f32, has_disk_prefix: bool) bool {
     const m = runtime.of(xfm) catch return false;
     const engine = m.stream orelse return true;
     if (has_disk_prefix) {
         const old_key = xfm.config.expertCacheBiasLayoutKey();
-        const new_key: f32 = if (!(bias > 0)) 0 else if (auto) -bias else bias;
-        if (@as(u32, @bitCast(old_key)) != @as(u32, @bitCast(new_key))) return false;
+        if (@as(u32, @bitCast(old_key)) != @as(u32, @bitCast(layout_key))) return false;
     }
-    return engine.configureCacheBias(bias, label, auto);
+    return engine.configureCacheBias(bias, label, auto, adaptive);
 }
 
 pub fn deinit(xfm: Model) void {

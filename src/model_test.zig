@@ -2665,6 +2665,13 @@ test "ModelConfig.expertCacheBias: the launch flag, else the model setting, else
         model_settings_mod.expert_cache_bias_flag = try model_settings_mod.ExpertCacheBias.parse("auto");
         try t.expectEqual(model_settings_mod.ExpertCacheBias{ .preset = .medium }, model_settings_mod.expert_cache_bias_flag.?);
         try t.expectEqual(keys[1], dsv_stq.expertCacheBiasLayoutKey());
+        // `adaptive` parks strictly below `-4`: disjoint from every fixed bracket, every raw float, and `off`.
+        model_settings_mod.expert_cache_bias_flag = .{ .preset = .adaptive };
+        try t.expect(dsv_stq.expertCacheBiasAdaptive());
+        const ad_key = dsv_stq.expertCacheBiasLayoutKey();
+        try t.expectEqual(@as(f32, -(0.70 + 4.0)), ad_key);
+        try t.expect(ad_key < -4.0);
+        for (keys) |k| try t.expect(ad_key != k);
     }
     model_settings_mod.expert_cache_bias_flag = .{ .preset = .medium };
     if (registry.ofModelType("qwen4_exp") != null) {

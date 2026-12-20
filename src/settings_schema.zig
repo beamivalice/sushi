@@ -37,7 +37,7 @@ pub const wired_margin_gib_max: u32 = 32;
 pub const expert_cache_bias_max: f32 = 2;
 
 /// Cross-model `--expert-cache-bias` preset names (legacy `"auto"` is accepted and aliased to `"medium"`).
-pub const cache_bias_choices = [_][]const u8{ "off", "low", "medium", "high", "max" };
+pub const cache_bias_choices = [_][]const u8{ "off", "low", "medium", "high", "max", "adaptive" };
 
 /// Normalizes string spellings for `expert_cache_bias`, keeping legacy `"auto"` as an alias for `"medium"`.
 pub fn normalizeCacheBiasChoice(v: std.json.Value) ?[]const u8 {
