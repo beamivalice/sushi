@@ -69,6 +69,7 @@ test {
     _ = @import("mtp_lookup.zig");
     _ = @import("spec_kind.zig");
     _ = @import("spec_cost_gate.zig");
+    _ = @import("spec/planner.zig");
     _ = @import("group_spec_policy.zig");
     _ = @import("drafter_rows.zig");
     _ = @import("dflash_policy.zig");
