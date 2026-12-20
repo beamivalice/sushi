@@ -3234,6 +3234,39 @@ test "dsv41 metallib: FC specs resolve valid parameters, reject OOB, and hold PS
     };
     try testing.expect(catalog.resolve("dsv41_markov_pick_batch", &mpb_ins, &.{.int32}, &.{}, &res));
     try checkPso(dev, lib, &res, 256);
+
+    const mro_ins = [_]catalog.RuntimeInput{
+        .{ .name = "logits", .dtype = .float32 },
+        .{ .name = "head", .dtype = .bfloat16 },
+        .{ .name = "embed", .dtype = .bfloat16 },
+        .{ .name = "prev", .dtype = .int32 },
+        .{ .name = "hout", .dtype = .bfloat16 },
+        .{ .name = "cw", .dtype = .float32 },
+        .{ .name = "step", .dtype = .int32 },
+    };
+    const mrm_ins = [_]catalog.RuntimeInput{
+        .{ .name = "logits", .dtype = .float32 },
+        .{ .name = "head", .dtype = .bfloat16 },
+        .{ .name = "embed", .dtype = .bfloat16 },
+        .{ .name = "prev", .dtype = .int32 },
+        .{ .name = "hout", .dtype = .bfloat16 },
+        .{ .name = "cw", .dtype = .float32 },
+        .{ .name = "step", .dtype = .int32 },
+        .{ .name = "mask", .dtype = .bool_ },
+    };
+    const mro_outs = [_]catalog.Dtype{ .float32, .float32 };
+    for ([_]i32{ 1, 65, 256 }) |r_ok| {
+        const targs = [_]catalog.RuntimeTarg{
+            .{ .name = "R", .value = .{ .int = r_ok } },
+            .{ .name = "TG", .value = .{ .int = 256 } },
+            .{ .name = "T", .value = .{ .dtype = .bfloat16 } },
+            .{ .name = "HT", .value = .{ .dtype = .bfloat16 } },
+        };
+        try testing.expect(catalog.resolve("dsv41_markov_row_only", &mro_ins, &mro_outs, &targs, &res));
+        if (r_ok == 256) try checkPso(dev, lib, &res, 256);
+        try testing.expect(catalog.resolve("dsv41_markov_row_masked", &mrm_ins, &mro_outs, &targs, &res));
+        if (r_ok == 256) try checkPso(dev, lib, &res, 256);
+    }
 }
 
 test "dsv41 branchless FP4 decode helpers match reference bit-for-bit across all nibbles, E4M3 scales, and 65536 u16 patterns" {
@@ -4064,6 +4097,275 @@ test "dsv41 markovStepPack: all-NaN shards fall back to zero and a finite rank 1
     const finite = try kernels.markovStepPack(&sc, try sc.floats(&values, &.{ 1, v }), head, embed, prev, hout, cw, 0, offset);
     const control = try kernels.markovPickGlobal(&sc, try sc.concat(&.{ rank0.packed_pair, finite.packed_pair }, 0));
     try testing.expectEqual(@as(i32, offset + local_idx), (try sc_mod.hostI32(control))[0]);
+}
+
+test "dsv41 markovRow and markovRowMasked: match markovStepWith bit-for-bit on Cooler and MLX" {
+    try mlx.requireGpu();
+    const v: usize = 1003;
+    const d: usize = 64;
+    const total_rows: usize = 3;
+    const Case = struct { r: usize, dt: mlx.mlx_dtype, hdt: mlx.mlx_dtype };
+    const cases = [_]Case{
+        .{ .r = 256, .dt = .bfloat16, .hdt = .bfloat16 },
+        .{ .r = 255, .dt = .float32, .hdt = .float32 },
+    };
+    const runOne = struct {
+        fn run(s: mlx.mlx_stream, c: Case) !void {
+            var sc = Scope.plain(testing.allocator, s);
+            defer sc.deinit();
+            var prng = std.Random.DefaultPrng.init(0x91e7a2 ^ c.r);
+            const rnd = prng.random();
+            const logits_h = try testing.allocator.alloc(f32, total_rows * v);
+            defer testing.allocator.free(logits_h);
+            for (logits_h) |*x| x.* = rnd.float(f32) * 4.0 - 2.0;
+            const head_h = try testing.allocator.alloc(f32, v * c.r);
+            defer testing.allocator.free(head_h);
+            for (head_h) |*x| x.* = rnd.float(f32) * 0.2 - 0.1;
+            const embed_h = try testing.allocator.alloc(f32, v * c.r);
+            defer testing.allocator.free(embed_h);
+            for (embed_h) |*x| x.* = rnd.float(f32) * 0.2 - 0.1;
+            const hout_h = try testing.allocator.alloc(f32, total_rows * d);
+            defer testing.allocator.free(hout_h);
+            for (hout_h) |*x| x.* = rnd.float(f32) * 0.5 - 0.25;
+            const cw_h = try testing.allocator.alloc(f32, d + c.r);
+            defer testing.allocator.free(cw_h);
+            for (cw_h) |*x| x.* = rnd.float(f32) * 0.2 - 0.1;
+            const mask_h = try testing.allocator.alloc(bool, v);
+            defer testing.allocator.free(mask_h);
+            for (mask_h, 0..) |*x, i| x.* = (i % 5 == 0) or (i > 900);
+
+            const logits = try sc.floats(logits_h, &.{ ci(total_rows), ci(v) });
+            const head = try sc.astype(try sc.floats(head_h, &.{ ci(v), ci(c.r) }), c.dt);
+            const embed = try sc.astype(try sc.floats(embed_h, &.{ ci(v), ci(c.r) }), c.dt);
+            const hout = try sc.astype(try sc.floats(hout_h, &.{ ci(total_rows), ci(d) }), c.hdt);
+            const cw = try sc.floats(cw_h, &.{ 1, ci(d + c.r) });
+            const prev = try sc.ints(&.{17}, &.{1});
+            const mask = try sc.keep(try mlx.newData(mask_h.ptr, &[_]c_int{ 1, 1, ci(v) }, .bool_));
+
+            const ref = try markovStepWith(&sc, logits, head, embed, prev, hout, cw, 1, true);
+            const only = try kernels.markovRow(&sc, logits, head, embed, prev, hout, cw, 1);
+            const masked = try kernels.markovRowMasked(&sc, logits, head, embed, prev, hout, cw, 1, mask);
+
+            const ref_r = try sc_mod.hostF32(ref.row);
+            const ref_c = try sc_mod.hostF32(ref.conf);
+            const only_r = try sc_mod.hostF32(only.row);
+            const only_c = try sc_mod.hostF32(only.conf);
+            const masked_r = try sc_mod.hostF32(masked.row);
+            const masked_c = try sc_mod.hostF32(masked.conf);
+
+            try testing.expect(bitsEqual(ref_r, only_r));
+            try testing.expectEqual(@as(u32, @bitCast(ref_c[0])), @as(u32, @bitCast(only_c[0])));
+            try testing.expectEqual(@as(u32, @bitCast(ref_c[0])), @as(u32, @bitCast(masked_c[0])));
+            const neg_inf_bits: u32 = @bitCast(-std.math.inf(f32));
+            for (0..v) |i| {
+                const want_bits: u32 = if (mask_h[i]) neg_inf_bits else @bitCast(ref_r[i]);
+                try testing.expectEqual(want_bits, @as(u32, @bitCast(masked_r[i])));
+            }
+        }
+    }.run;
+
+    {
+        const was = mlx.engine.enabled;
+        mlx.engine.enabled = true;
+        defer @import("../test_support.zig").restoreEngine(was);
+        const s = mlx.engine.stream();
+        const host = mlx.engine.enter(s);
+        defer host.end();
+        for (cases) |c| try runOne(s, c);
+    }
+    {
+        const was = mlx.engine.enabled;
+        mlx.engine.enabled = false;
+        defer @import("../test_support.zig").restoreEngine(was);
+        const s = mlx.gpuStream();
+        defer _ = mlx.mlx_stream_free(s);
+        for (cases) |c| try runOne(s, c);
+    }
+}
+
+test "dsv41 markovRow and markovRowMasked: R>512, mixed T!=HT, 1D mask, all-true/all-false/NaN, invalid mask, and warmOwnMarkovRow 0 late pipelines" {
+    try mlx.requireGpu();
+    const v: usize = 517;
+    const d: usize = 64;
+    const total_rows: usize = 2;
+    const Case = struct { r: usize, dt: mlx.mlx_dtype, hdt: mlx.mlx_dtype };
+    const cases = [_]Case{
+        .{ .r = 515, .dt = .bfloat16, .hdt = .float32 },
+        .{ .r = 516, .dt = .float32, .hdt = .bfloat16 },
+        .{ .r = 128, .dt = .bfloat16, .hdt = .float32 },
+        .{ .r = 129, .dt = .float32, .hdt = .bfloat16 },
+    };
+    const runEdge = struct {
+        fn run(s: mlx.mlx_stream, c: Case) !void {
+            var sc = Scope.plain(testing.allocator, s);
+            defer sc.deinit();
+            var prng = std.Random.DefaultPrng.init(0x515a_516b ^ c.r);
+            const rnd = prng.random();
+            const logits_h = try testing.allocator.alloc(f32, total_rows * v);
+            defer testing.allocator.free(logits_h);
+            for (logits_h) |*x| x.* = rnd.float(f32) * 4.0 - 2.0;
+            const head_h = try testing.allocator.alloc(f32, v * c.r);
+            defer testing.allocator.free(head_h);
+            for (head_h) |*x| x.* = rnd.float(f32) * 0.2 - 0.1;
+            const embed_h = try testing.allocator.alloc(f32, v * c.r);
+            defer testing.allocator.free(embed_h);
+            for (embed_h) |*x| x.* = rnd.float(f32) * 0.2 - 0.1;
+            const hout_h = try testing.allocator.alloc(f32, total_rows * d);
+            defer testing.allocator.free(hout_h);
+            for (hout_h) |*x| x.* = rnd.float(f32) * 0.5 - 0.25;
+            const cw_h = try testing.allocator.alloc(f32, d + c.r);
+            defer testing.allocator.free(cw_h);
+            for (cw_h) |*x| x.* = rnd.float(f32) * 0.2 - 0.1;
+
+            const logits = try sc.floats(logits_h, &.{ ci(total_rows), ci(v) });
+            const head = try sc.astype(try sc.floats(head_h, &.{ ci(v), ci(c.r) }), c.dt);
+            const embed = try sc.astype(try sc.floats(embed_h, &.{ ci(v), ci(c.r) }), c.dt);
+            const hout = try sc.astype(try sc.floats(hout_h, &.{ ci(total_rows), ci(d) }), c.hdt);
+            const cw = try sc.floats(cw_h, &.{ 1, ci(d + c.r) });
+            const prev = try sc.ints(&.{23}, &.{1});
+
+            // 1D `[v]` mask with mixed true/false, all-true, and all-false.
+            const mask_mix = try testing.allocator.alloc(bool, v);
+            defer testing.allocator.free(mask_mix);
+            for (mask_mix, 0..) |*x, i| x.* = (i % 3 == 0) or (i == v - 1);
+            const mask_1d = try sc.keep(try mlx.newData(mask_mix.ptr, &[_]c_int{ci(v)}, .bool_));
+
+            const ref = try markovStepWith(&sc, logits, head, embed, prev, hout, cw, 1, true);
+            const only = try kernels.markovRow(&sc, logits, head, embed, prev, hout, cw, 1);
+            const masked = try kernels.markovRowMasked(&sc, logits, head, embed, prev, hout, cw, 1, mask_1d);
+
+            const ref_r = try sc_mod.hostF32(ref.row);
+            const ref_c = try sc_mod.hostF32(ref.conf);
+            const only_r = try sc_mod.hostF32(only.row);
+            const only_c = try sc_mod.hostF32(only.conf);
+            const masked_r = try sc_mod.hostF32(masked.row);
+            const masked_c = try sc_mod.hostF32(masked.conf);
+
+            try testing.expect(bitsEqual(ref_r, only_r));
+            try testing.expectEqual(@as(u32, @bitCast(ref_c[0])), @as(u32, @bitCast(only_c[0])));
+            try testing.expectEqual(@as(u32, @bitCast(ref_c[0])), @as(u32, @bitCast(masked_c[0])));
+            const neg_inf_bits: u32 = @bitCast(-std.math.inf(f32));
+            for (0..v) |i| {
+                const want_bits: u32 = if (mask_mix[i]) neg_inf_bits else @bitCast(ref_r[i]);
+                try testing.expectEqual(want_bits, @as(u32, @bitCast(masked_r[i])));
+            }
+
+            // All-false mask matches `markovRow` bit-for-bit; all-true mask produces all `-inf` while preserving `conf`.
+            const mask_false_h = try testing.allocator.alloc(bool, v);
+            defer testing.allocator.free(mask_false_h);
+            @memset(mask_false_h, false);
+            const mask_true_h = try testing.allocator.alloc(bool, v);
+            defer testing.allocator.free(mask_true_h);
+            @memset(mask_true_h, true);
+            const m_false = try sc.keep(try mlx.newData(mask_false_h.ptr, &[_]c_int{ci(v)}, .bool_));
+            const m_true = try sc.keep(try mlx.newData(mask_true_h.ptr, &[_]c_int{ci(v)}, .bool_));
+            const r_false = try kernels.markovRowMasked(&sc, logits, head, embed, prev, hout, cw, 1, m_false);
+            const r_true = try kernels.markovRowMasked(&sc, logits, head, embed, prev, hout, cw, 1, m_true);
+            try testing.expect(bitsEqual(ref_r, try sc_mod.hostF32(r_false.row)));
+            try testing.expectEqual(@as(u32, @bitCast(ref_c[0])), @as(u32, @bitCast((try sc_mod.hostF32(r_false.conf))[0])));
+            const true_r = try sc_mod.hostF32(r_true.row);
+            for (true_r) |val| try testing.expectEqual(neg_inf_bits, @as(u32, @bitCast(val)));
+            try testing.expectEqual(@as(u32, @bitCast(ref_c[0])), @as(u32, @bitCast((try sc_mod.hostF32(r_true.conf))[0])));
+
+            // NaN in masked position must still become `-inf` (mask short-circuits before reading `logits`); unmasked NaN stays NaN.
+            logits_h[v + 0] = std.math.nan(f32); // mask_mix[0] == true
+            logits_h[v + 1] = std.math.nan(f32); // mask_mix[1] == false
+            const logits_nan = try sc.floats(logits_h, &.{ ci(total_rows), ci(v) });
+            const r_nan = try kernels.markovRowMasked(&sc, logits_nan, head, embed, prev, hout, cw, 1, mask_1d);
+            const nan_r = try sc_mod.hostF32(r_nan.row);
+            try testing.expectEqual(neg_inf_bits, @as(u32, @bitCast(nan_r[0])));
+            try testing.expect(std.math.isNan(nan_r[1]));
+
+            // Invalid masks (null, wrong dtype, short size) must return `error.TensorShape`.
+            try expectError(error.TensorShape, kernels.markovRowMasked(&sc, logits, head, embed, prev, hout, cw, 1, sc_mod.none));
+            const wrong_dt = try sc.zeros(&.{ci(v)}, .uint8);
+            try expectError(error.TensorShape, kernels.markovRowMasked(&sc, logits, head, embed, prev, hout, cw, 1, wrong_dt));
+            const short_mask = try sc.zeros(&.{ci(v - 1)}, .bool_);
+            try expectError(error.TensorShape, kernels.markovRowMasked(&sc, logits, head, embed, prev, hout, cw, 1, short_mask));
+        }
+    }.run;
+
+    {
+        const was = mlx.engine.enabled;
+        mlx.engine.enabled = true;
+        defer @import("../test_support.zig").restoreEngine(was);
+        const s = mlx.engine.stream();
+        const host = mlx.engine.enter(s);
+        defer host.end();
+        for (cases) |c| try runEdge(s, c);
+
+        // `warmOwnMarkovRow` pre-compiles both `dsv41_markov_row_only` and `dsv41_markov_row_masked`
+        // so running them at a different (V, D) after `mlx.engine.seal(true)` compiles 0 late pipelines.
+        const core = @import("../tensor/core.zig");
+        const dsv41_model = @import("dsv41_model.zig");
+        const dsv41_warm = @import("dsv41_warm.zig");
+        const rank: usize = 263;
+        var wsc = Scope.plain(testing.allocator, s);
+        defer wsc.deinit();
+        const mh = try wsc.zeros(&.{ 16, ci(rank) }, .bfloat16);
+        const me = try wsc.zeros(&.{ 16, ci(rank) }, .bfloat16);
+        const cw = try wsc.zeros(&.{ 1, ci(d + rank) }, .float32);
+        var model = dsv41_model.Model{
+            .gpa = testing.allocator,
+            .s = s,
+            .cfg = .{
+                .layers = 0,
+                .window = 8,
+                .n_mtp = 0,
+                .dim = d,
+                .hc_mult = 4,
+                .vocab = v,
+                .max_pos = 64,
+                .eps = 1e-6,
+                .dspark = .{ .rank = rank },
+            },
+            .on_engine = true,
+            .serves_rows = false,
+            .act = .bfloat16,
+            .qat_on = false,
+            .fused = true,
+            .embed = .{ .w = sc_mod.none },
+            .head = .{ .w = sc_mod.none },
+            .norm = sc_mod.none,
+            .layers = &.{},
+            .rope_plain = .{ .freqs = sc_mod.none },
+            .rope_yarn = .{ .freqs = sc_mod.none },
+            .dspark = .{
+                .main_proj = .{ .w = sc_mod.none },
+                .main_norm = sc_mod.none,
+                .norm = sc_mod.none,
+                .markov_embed = me,
+                .markov_head = mh,
+                .conf = cw,
+                .banks = &.{},
+            },
+        };
+        try dsv41_warm.warmOwnMarkovRow(&model);
+
+        const logits = try wsc.zeros(&.{ 1, ci(v) }, .float32);
+        const head_v = try wsc.zeros(&.{ ci(v), ci(rank) }, .bfloat16);
+        const embed_v = try wsc.zeros(&.{ ci(v), ci(rank) }, .bfloat16);
+        const hout_v = try wsc.zeros(&.{ 1, ci(d) }, .bfloat16);
+        const prev_v = try wsc.ints(&.{0}, &.{1});
+        const mask_v = try wsc.zeros(&.{ci(v)}, .bool_);
+        try sc_mod.evalAll(&.{ logits, head_v, embed_v, hout_v, prev_v, mask_v, cw });
+
+        const pso_before = core.pipelines;
+        mlx.engine.seal(true);
+        defer mlx.engine.seal(false);
+        const only = try kernels.markovRow(&wsc, logits, head_v, embed_v, prev_v, hout_v, cw, 0);
+        const masked = try kernels.markovRowMasked(&wsc, logits, head_v, embed_v, prev_v, hout_v, cw, 0, mask_v);
+        try sc_mod.evalAll(&.{ only.row, only.conf, masked.row, masked.conf });
+        try testing.expectEqual(pso_before, core.pipelines);
+    }
+    {
+        const was = mlx.engine.enabled;
+        mlx.engine.enabled = false;
+        defer @import("../test_support.zig").restoreEngine(was);
+        const s = mlx.gpuStream();
+        defer _ = mlx.mlx_stream_free(s);
+        for (cases) |c| try runEdge(s, c);
+    }
 }
 
 test "dsv41 markovStepBatch: matches markovStepWith bit-for-bit on Cooler and MLX across aligned/odd R, write_row, ties, and bounds" {

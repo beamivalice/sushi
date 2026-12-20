@@ -1530,21 +1530,32 @@ fn draftPass(
     var picks: [cfg_mod.max_block]A = undefined;
     var rows: [cfg_mod.max_block]A = undefined;
     var confs: [cfg_mod.max_block]A = undefined;
-    const neg_inf = if (draft_sample) |dsamp|
-        (if (dsamp.sampling.suppress_mask != null) try sc.f(-std.math.inf(f32)) else none)
-    else
-        none;
+    const gpu_sample = mlx.streamIsGpu(sc.s) and sampler_draw.fits(1, .float32);
     const fixed_blocks: *[2]?A = if (m.bound) |r| &r.logits_fixed else &m.logits_fixed;
     const can_use_fixed = fixed_blocks[0] != null and m.logits_rows > 0 and B <= @as(usize, @intCast(m.logits_rows));
-    const keep_gpu_heads = draft_sample != null and
-        mlx.streamIsGpu(sc.s) and
-        sampler_draw.fits(1, .float32) and
-        (!plan_api.planned() or can_use_fixed);
+    const keep_gpu_heads = draft_sample != null and gpu_sample and (!plan_api.planned() or can_use_fixed);
+    const fused_mask: ?A = if (draft_sample) |dsamp|
+        if (fused and gpu_sample and keep_gpu_heads)
+            if (dsamp.sampling.suppress_mask) |mask|
+                if (mask.ctx != null and mlx.mlx_array_dtype(mask) == .bool_ and mlx.mlx_array_size(mask) == c.vocab) mask else null
+            else
+                null
+        else
+            null
+    else
+        null;
+    const neg_inf = if (draft_sample) |dsamp|
+        (if (dsamp.sampling.suppress_mask != null and fused_mask == null) try sc.f(-std.math.inf(f32)) else none)
+    else
+        none;
     const want_host_heads = (heads_wanted == .full and draft_sample == null) or (draft_sample != null and !keep_gpu_heads);
     for (0..B) |k| {
         if (draft_sample) |dsamp| {
             const row = if (fused) blk: {
-                const step = try kernels.markovRow(&sc, logits, mhead, ds.markov_embed, cur, hout, ds.conf, k);
+                const step = if (fused_mask) |mask|
+                    try kernels.markovRowMasked(&sc, logits, mhead, ds.markov_embed, cur, hout, ds.conf, k, mask)
+                else
+                    try kernels.markovRow(&sc, logits, mhead, ds.markov_embed, cur, hout, ds.conf, k);
                 if (with_conf) confs[k] = step.conf;
                 break :blk step.row;
             } else blk: {
@@ -1553,8 +1564,8 @@ fn draftPass(
                 if (with_conf) confs[k] = try sc.matmul(try sc.concat(&.{ try sc.slice(try sc.astype(hout, .float32), 0, k, k + 1), me }, -1), try sc.t2(ds.conf));
                 break :blk r;
             };
-            if (mlx.streamIsGpu(sc.s) and sampler_draw.fits(1, .float32)) {
-                const row_for_draw = if (dsamp.sampling.suppress_mask) |mask| blk: {
+            if (gpu_sample) {
+                const row_for_draw = if (fused_mask != null) row else if (dsamp.sampling.suppress_mask) |mask| blk: {
                     const row3d = try sc.reshape(row, &.{ 1, 1, ci(c.vocab) });
                     const masked3d = try sc.where(mask, neg_inf, row3d);
                     break :blk try sc.reshape(masked3d, &.{ 1, ci(c.vocab) });
@@ -1617,23 +1628,22 @@ fn draftPass(
     const conf = if (with_conf) try sc.reshape(try sc.concat(confs[0..B], 0), &.{ci(B)}) else all;
     const timed_pick = if (meter) |timing| timing.fence_draft else false;
     if (meter) |timing| if (!timed_pick) timing.mark(.markov);
-    try evalAll(&.{ all, heads, conf });
     var out: Draft = .{ .gpa = gpa, .ids = &.{}, .logits = &.{}, .logits_gpu = none, .conf = &.{} };
     errdefer out.deinit();
-    if (keep_gpu_heads) {
-        if (can_use_fixed) {
-            const turn_ptr: *u1 = if (m.bound) |r| &r.logits_turn else &m.logits_turn;
-            const turn = try store_mod.pickSolePair(fixed_blocks, turn_ptr, sc.s);
-            const out_blk = &fixed_blocks[turn];
-            try store_mod.writeFixed(out_blk, heads, &.{ m.logits_rows, @intCast(c.vocab) }, sc.s);
-            var view = mlx.mlx_array_new();
-            errdefer _ = mlx.mlx_array_free(view);
-            try mlx.check(mlx.mlx_slice(&view, out_blk.*.?, &[_]c_int{ 0, 0 }, 2, &[_]c_int{ ci(B), @intCast(c.vocab) }, 2, &[_]c_int{ 1, 1 }, 2, sc.s));
-            try mlx.check(mlx.mlx_array_eval(view));
-            out.logits_gpu = view;
-        } else {
-            out.logits_gpu = sc.out(heads);
-        }
+    if (keep_gpu_heads and can_use_fixed) {
+        const turn_ptr: *u1 = if (m.bound) |r| &r.logits_turn else &m.logits_turn;
+        const turn = try store_mod.pickSolePair(fixed_blocks, turn_ptr, sc.s);
+        const out_blk = &fixed_blocks[turn];
+        try store_mod.writeFixed(out_blk, heads, &.{ m.logits_rows, @intCast(c.vocab) }, sc.s);
+        var view = mlx.mlx_array_new();
+        errdefer _ = mlx.mlx_array_free(view);
+        try mlx.check(mlx.mlx_slice(&view, out_blk.*.?, &[_]c_int{ 0, 0 }, 2, &[_]c_int{ ci(B), @intCast(c.vocab) }, 2, &[_]c_int{ 1, 1 }, 2, sc.s));
+        // Settle `all`, `view`, and `conf` in one call after queuing `writeFixed` (on Cooler `landed` settles `heads` eagerly).
+        try evalAll(&.{ all, view, conf });
+        out.logits_gpu = view;
+    } else {
+        try evalAll(&.{ all, heads, conf });
+        if (keep_gpu_heads) out.logits_gpu = sc.out(heads);
     }
     if (meter) |timing| if (timed_pick) timing.mark(.markov);
     out.ids = try gpa.alloc(u32, B + 1);
