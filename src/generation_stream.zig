@@ -911,7 +911,7 @@ pub const StreamingTokenStream = struct {
     mode: StreamMode,
     eos_token_ids: []const u32,
     /// Pending tokens from a multi-token speculative step (legacy path only).
-    /// Drained one at a time before the next call to nextDflash / nextMtp.
+    /// Drained one at a time before the next call to nextMtp.
     pending_buf: std.ArrayList(u32) = .empty,
     pending_idx: usize = 0,
     finished: bool = false,
@@ -1448,15 +1448,6 @@ test "preserved load refusals round-trip and obey wording contracts" {
     try t.expect(std.mem.indexOf(u8, cap.message, "--max-resident-models") != null);
     try t.expect(std.mem.indexOf(u8, cap.message, "--max-resident-mem") == null);
     try t.expect(cap.retry_after != null);
-}
-
-test "streaming layout refusal explains MiMo repacking without assuming Qwen" {
-    if (comptime @hasField(@import("arch/meta.zig").Tag, "mimo2")) {
-        const layout = preservedLoadRefusal(error.ExpertStreamingUnsupportedLayout);
-        try std.testing.expect(std.mem.indexOf(u8, layout.message, "For MiMo, repack") != null);
-        const budget = preservedLoadRefusal(error.ExpertStreamingRequired);
-        try std.testing.expect(std.mem.indexOf(u8, budget.message, "qwen4_exp") == null);
-    }
 }
 
 test "userWireWarning, which spans every loaded model, offers no smaller pack" {

@@ -205,24 +205,18 @@ check "a sub-GB --prefix-cache-disk reads back with its unit and the effective b
 
 echo "[3c/4] per-model limits: what a model cannot honour is not offered and is refused with its reason"
 LIM="$WORK/limit-models"
-mk_model "$LIM" glm glm5_next
 mk_model "$LIM" ds deepseek_v41
 mk_model "$LIM" qw qwen4_exp
 boot --model-dir "$LIM" || { echo "[fail] boot"; exit 1; }
 S="$(get /v1/settings)"
 lim() { echo "$S" | jq -r --arg id "$1" ".models[] | select(.id == \$id) | .limits$2"; }
-check "GLM offers kv_quant off, 6 and 8 only" "$(is "$(lim glm '.kv_quant.choices | join(",")')" "off,6,8")"
-check "GLM has no MTP: mtp is disabled with a reason" \
-    "$(echo "$S" | jq '.models[] | select(.id == "glm") | .limits.mtp | .disabled and (.why | length > 0)')"
 check "DeepSeek keeps no KV cache: kv_quant is disabled and absent from keys" \
     "$(echo "$S" | jq '.models[] | select(.id == "ds") | .limits.kv_quant.disabled and (.keys | index("kv_quant") == null)')"
 check "a pack without STQ experts has no expert prefetcher" "$(is "$(lim ds '.ssd_prefetch.disabled')" true)"
 check "a pack with no MTP head disables mtp" "$(is "$(lim qw '.mtp.disabled')" true)"
-check "GLM refuses kv_quant 4 with a 400 naming it" "$(post /v1/settings '{"model":"glm","set":{"kv_quant":"4"}}' | jq '(.error.type == "invalid_setting") and (.error.message | contains("kv_quant"))')"
-check "GLM takes kv_quant 6" "$(post /v1/settings '{"model":"glm","set":{"kv_quant":"6"}}' | jq '.ok')"
-check "GLM refuses mtp true" "$(is "$(post /v1/settings '{"model":"glm","set":{"mtp":true}}' | jq -r .error.type)" invalid_setting)"
+check "Qwen with no MTP head refuses mtp true" "$(is "$(post /v1/settings '{"model":"qw","set":{"mtp":true}}' | jq -r .error.type)" invalid_setting)"
 check "DeepSeek refuses any kv_quant" "$(is "$(post /v1/settings '{"model":"ds","set":{"kv_quant":"8"}}' | jq -r .error.type)" invalid_setting)"
-check "a removal is always accepted" "$(post /v1/settings '{"model":"glm","set":{"mtp":null,"kv_quant":null}}' | jq '.ok')"
+check "a removal is always accepted" "$(post /v1/settings '{"model":"qw","set":{"mtp":null,"kv_quant":null}}' | jq '.ok')"
 printf '{"%s":{"kv_quant":"4","mtp":true}}' "$LIM/glm" > "$WORK/home/.sushi/model-settings.json"
 check "a value already in the file is still reported, not refused" \
     "$(get /v1/settings | jq '.models[] | select(.id == "glm") | .settings.kv_quant.file == "4"')"

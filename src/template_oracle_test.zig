@@ -135,12 +135,6 @@ fn servedTemplates(a: std.mem.Allocator, arena: std.mem.Allocator, toks: *std.Ar
         try toks.append(arena, pt.tok);
         try out.append(arena, .{ .id = "qwen38_flash_next", .tok = pt.tok, .stops = pt.stops, .config = .{ .chat_template = qwen, .bos_token = null, .eos_token = "<|im_end|>", .add_bos_token = false, .allocator = a, .model_type = arch_fx.qwen_model_type } });
     }
-    {
-        const pt = try testTokenizer(a, arena, "glm53");
-        try toks.append(arena, pt.tok);
-        try out.append(arena, .{ .id = "glm53", .tok = pt.tok, .stops = pt.stops, .config = .{ .chat_template = @embedFile("fixtures/glm53_chat_template.jinja"), .bos_token = null, .eos_token = "<|endoftext|>", .add_bos_token = false, .allocator = a } });
-    }
-    try out.append(arena, .{ .id = "mimo_v26", .tok = null, .config = .{ .chat_template = @embedFile("fixtures/mimo_v26_chat_template.jinja"), .bos_token = null, .eos_token = "<|im_end|>", .add_bos_token = false, .allocator = a } });
     if (arch_chat.pinOf("deepseek_v41")) |pin| {
         const pt = try testTokenizer(a, arena, "dsv41");
         try toks.append(arena, pt.tok);
@@ -892,12 +886,6 @@ test "template oracle: a special spelled in an assistant turn is its token only 
             .masked = &.{ "<|im_start|>", "<tool_response>", "<|box_start|>" },
         },
         .{
-            .pack = "glm53",
-            .text = &.{ "<|user|>", "<|observation|>", "<|assistant|>", "<|endoftext|>", "<|system|>", "[gMASK]", "<sop>", "<tool_response>" },
-            .token = &.{ "<tool_call>", "<arg_key>", "/nothink", "<think>" },
-            .masked = &.{ "<|system|>", "[gMASK]", "<sop>", "<tool_response>" },
-        },
-        .{
             .pack = "dsv41",
             .text = &.{ "<｜end▁of▁sentence｜>", "<｜place▁holder▁no▁7｜>", "<｜User｜>", "<｜Assistant｜>" },
             .token = &.{ "<｜tool▁calls▁begin｜>", "<think>", "</think>", "｜DSML｜" },
@@ -944,21 +932,6 @@ test "template oracle: a special spelled in an assistant turn is its token only 
         };
     }
     try testing.expect(checked > 0);
-}
-
-test "template oracle: MiMo's turn opener is never sampled and its in-turn markers stay tokens" {
-    const a = testing.allocator;
-    var arena_state = std.heap.ArenaAllocator.init(a);
-    defer arena_state.deinit();
-    var tok = try tokenizer_mod.byteTokenizerForTests(a, arena_state.allocator(), &.{ "<|im_start|>", "<|im_end|>", "<think>", "</think>", "<tool_call>", "</tool_call>" });
-    defer tokenizer_mod.deinitTestTokenizer(&tok);
-    var cfg = chat.ChatConfig{ .chat_template = @embedFile("fixtures/mimo_v26_chat_template.jinja"), .bos_token = null, .eos_token = "<|im_end|>", .add_bos_token = false, .allocator = a };
-    try cfg.compile();
-    defer cfg.dropCompiled();
-    const im_end = tok.specialTokenId("<|im_end|>").?;
-    try tok.bindTemplate(cfg.printedFacts(), &.{im_end}, &.{});
-    try testing.expectEqualSlices(u32, &.{tok.specialTokenId("<|im_start|>").?}, tok.reserved_ids);
-    try testing.expectEqualSlices(u32, &.{ tok.specialTokenId("<|im_start|>").?, im_end }, tok.assistant_blocked);
 }
 
 test "template oracle: a prompt encoded through the segment cache is the prompt encoded without it, from eight threads at once" {

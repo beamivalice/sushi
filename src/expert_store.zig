@@ -58,7 +58,7 @@ pub const Geometry = struct {
     /// most the cache's slots): the store keeps no union workspace and the fill peak is the cache's.
     union_within_cache: bool = false,
     /// The fused BF16 banks' tensor names: `<prefix><layer>.mlp.experts.{gate_up,down}_proj` (Qwen's checkpoint by
-    /// default; Hy4-Flash's is `model.layers.`).
+    /// default; some models use `model.layers.`).
     fused_prefix: []const u8 = "model.language_model.layers.",
     /// EXL3 halfwords per packed tile (K = n/16); ignored by every other layout.
     exl3_n: u32 = 64,
@@ -2201,7 +2201,7 @@ test "layout resolution is qwen4_exp only: the same index declares nothing for a
         \\{"weight_map":{"language_model.model.layers.0.mlp.switch_mlp.gate_proj.weight":"a","language_model.model.layers.0.mlp.switch_mlp.gate_proj.scales":"a","language_model.model.layers.0.mlp.switch_mlp.gate_proj.biases":"a","language_model.model.layers.0.mlp.switch_mlp.up_proj.weight":"a","language_model.model.layers.0.mlp.switch_mlp.up_proj.scales":"a","language_model.model.layers.0.mlp.switch_mlp.up_proj.biases":"a","language_model.model.layers.0.mlp.switch_mlp.down_proj.weight":"a","language_model.model.layers.0.mlp.switch_mlp.down_proj.scales":"a","language_model.model.layers.0.mlp.switch_mlp.down_proj.biases":"a"}}
     ;
     try t.expect(isExpertStreamingArch("qwen4_exp"));
-    for ([_][]const u8{ "qwen4_exp_text", "mimo_v2_text", "not_a_served_arch", "" }) |mt| {
+    for ([_][]const u8{ "qwen4_exp_text", "not_a_served_arch", "" }) |mt| {
         try t.expect(!isExpertStreamingArch(mt));
         try t.expect(layoutFromIndexJson(t.allocator, mt, split, 1) == null);
         try t.expect(layoutFromIndexJson(t.allocator, mt, fused, 1) == null);

@@ -301,7 +301,7 @@ pub const LoadedModel = struct {
     /// across model families.
     chat_config: ?*ChatConfig,
     vision_encoder: ?*VisionEncoder,
-    /// Echoed in `/v1/models`; always empty (DFlash2 retired). Allocator-owned dupe if non-empty.
+    /// Echoed in `/v1/models`; empty when no external drafter path is attached. Allocator-owned dupe if non-empty.
     drafter_path: []const u8,
     drafter_block_size: u32,
     /// The model's MTP head, when it has one: a Qwen sidecar / in-checkpoint

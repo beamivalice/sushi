@@ -1431,7 +1431,7 @@ test "an x-mlx-pixels payload is refused by every served processor" {
     const url = "data:image/x-mlx-pixels;base64,AAAAAM3MzD3NzEw+mpmZPs3MzD4AAAA/mpkZPzMzMz/NzEw/ZmZmPwAAgD/NzIw/";
     try std.testing.expect(parseImageUrlContent(std.testing.allocator, url, .{}) == null);
 
-    for ([_]chat_mod.VisionPreproc{ .{ .mode = arch_media.modeNamed("mimo") orelse .none }, .{ .mode = arch_media.modeNamed("qwen") orelse .none } }) |vp| {
+    for ([_]chat_mod.VisionPreproc{ .{ .mode = arch_media.modeNamed("qwen") orelse .none } }) |vp| {
         if (!arch_media.servesMode(vp.mode)) continue;
         try std.testing.expect(parseImageUrlContent(std.testing.allocator, url, vp) == null);
     }
@@ -2837,7 +2837,7 @@ fn decodeVideoFrameBase64(allocator: std.mem.Allocator, url: []const u8) ?[]u8 {
 
 /// Normalizes `n_frames` contiguous RGB8 frames (`w x h`, `[n_frames * h * w * 3]`) into ONE
 /// `chat_mod.VideoData` matching `vp`: direct contiguous CHW float32 for towers that decode
-/// themselves (Step-5), or `vp.tps`-grouped merge-order patches for Qwen/GLM5.
+/// themselves (Step-5), or `vp.tps`-grouped merge-order patches for Qwen.
 fn normalizeRgbFramesToVideo(
     allocator: std.mem.Allocator,
     rgb_all: []const u8,
@@ -3640,37 +3640,6 @@ test "visionEncodeBill covers each measured video peak by >= 25% and within 1.5x
         try std.testing.expect(bill * 4 >= m.peak * 5);
         try std.testing.expect(bill * 2 <= m.peak * 3);
     }
-}
-
-test "GLM vision serving processor carries image and video token budgets without M-RoPE" {
-    const cfg = arch_media.testConfig("glm5_next") orelse return;
-    const processor = visionPreprocFromConfig(&cfg);
-    try std.testing.expect(arch_media.modeNamed("glm5") == processor.mode);
-    try std.testing.expectEqual(@as(u32, 14), processor.patch);
-    try std.testing.expectEqual(@as(u32, 2), processor.tps);
-    try std.testing.expectEqual(@as(u32, 16), processor.min_tokens);
-    try std.testing.expectEqual(@as(u32, 8000), processor.max_tokens);
-    try std.testing.expectEqual(@as(u32, 240000), processor.max_video_tokens);
-    try std.testing.expect(!cfg.qwen_vision);
-    const images = [_]chat_mod.ImageData{.{ .pixels = &.{}, .width = 56, .height = 56, .grid_h = 4, .grid_w = 4 }};
-    const videos = [_]chat_mod.VideoData{.{ .pixels = &.{}, .grid_t = 2, .grid_h = 4, .grid_w = 4, .fps = 2 }};
-    const ids = [_]u32{ 154830, 154854, 154831, 154832, 154855, 154833 };
-    const counts = countMediaPlaceholders(&ids, &cfg);
-    try std.testing.expectEqual(@as(usize, 1), counts.images);
-    try std.testing.expectEqual(@as(usize, 1), counts.videos);
-    var tok = Tokenizer.initEmpty(std.testing.allocator);
-    defer tok.deinit();
-    try tok.special_tokens.put(try std.testing.allocator.dupe(u8, "0.0 seconds"), 1000);
-    try tok.special_tokens.put(try std.testing.allocator.dupe(u8, "1.0 seconds"), 1001);
-    var placed = try placeMedia(std.testing.allocator, &ids, &cfg, &images, &videos, &.{}, &tok);
-    defer placed.deinit(std.testing.allocator);
-    try std.testing.expectEqual(@as(usize, 12), placed.rows);
-    try std.testing.expectEqualSlices(u32, &.{ 154830, 154854, 154854, 154854, 154854, 154831, 154832, 154830, 154854, 154854, 154854, 154854, 154831, 1000, 154830, 154854, 154854, 154854, 154854, 154831, 1001, 154833 }, placed.ids);
-    const bill = visionEncodeBill(&cfg, &images, &videos, placed.rows);
-    try std.testing.expectEqual(@as(u64, 16), bill.largest_group_patches);
-    const input_bytes: u64 = 3 * 16 * 3 * 2 * 14 * 14 * 4;
-    const output_bytes: u64 = 12 * 4096 * 2;
-    try std.testing.expectEqual(arch_media.scratchBytes(&cfg, 16) + input_bytes + 3 * output_bytes, bill.bytes);
 }
 
 test "DeepSeek vision serving: the processor carries the release's budgets, a placeholder expands to the whole span, and its encode is billed" {
@@ -4565,9 +4534,9 @@ test "H3-01/H3-03/H3-06: video container working-set bound, extraction deadline 
     const container_lens = [_]usize{ 1024, 50 * 1024, 64 * 1024 * 1024, 96 * 1024 * 1024, MAX_VIDEO_CONTAINER_BYTES };
     const frame_areas = [_]u64{
         728 * 728, // Step-5 downscaled
-        1920 * 1080, // 1080p native (qwen4/glm5)
-        3840 * 2160, // 4K native (qwen4/glm5)
-        7680 * 4320, // 8K native (qwen4/glm5)
+        1920 * 1080, // 1080p native (qwen4)
+        3840 * 2160, // 4K native (qwen4)
+        7680 * 4320, // 8K native (qwen4)
         MAX_IMAGE_PIXELS, // 64 MiPx upper bound
     };
     for (container_lens) |clen| {

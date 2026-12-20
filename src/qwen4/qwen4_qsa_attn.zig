@@ -706,7 +706,7 @@ pub fn qsaDecodeGatherAttn(
 
 pub var qsa_verify_gather_override: ?bool = null;
 
-/// Verify-width QSA gather (2 <= S < FUSED256_MIN_Q_LEN — an MTP/DFlash
+/// Verify-width QSA gather (2 <= S < FUSED256_MIN_Q_LEN — an MTP verify pass).
 /// verify block): read the UNION of the S rows' selections + the union tail
 /// instead of the whole cache under a dense [S, kv] mask. With `--kv-quant 8`
 /// the dense mask arm also dequantizes the whole stored range per layer per

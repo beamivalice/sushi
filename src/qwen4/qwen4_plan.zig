@@ -1393,7 +1393,7 @@ fn hasAffine8JoinedWeights(xfm: *const Trunk) bool {
 }
 
 /// Discovers and compiles all served Qwen4 Cooler Metal pipelines dry (`core.dry_makes = true`) across
-/// narrow (`1..narrow_max` cold/deep/QSA boundaries), speculative verify/rollback/MTP/DFlash, wide
+/// narrow (`1..narrow_max` cold/deep/QSA boundaries), speculative verify/rollback/MTP, wide
 /// (`40`, `41`, `64`, `99`, `100`, `127`, `128`, active INT8/EXL3 cliffs, `beside`, `chunk`, QSA gather
 /// ceilings), joined decode/MTP, and vision splice paths without GPU forwards or SSD expert reads.
 /// Returns `false` on MLX loads, non-planned loads, TP, or after `core.sealed`.
@@ -1469,7 +1469,7 @@ pub fn makeWarmPipelines(xfm: *Trunk, chunk: usize, beside: usize) !bool {
         try session.runProbe(.{ .kind = .decode, .rows = 1, .n = p.reach -| 1, .capture_hidden = true, .capture_stream = true });
     }
 
-    // 2. Speculative verify (`capture_ssm_seq`), rollback, MTP head, draft select, glue ops, and DFlash.
+    // 2. Speculative verify (`capture_ssm_seq`), rollback, MTP head, draft select, and glue ops.
     if (p.has_mtp) {
         const deep = p.reach -| 1;
         const v_max: usize = @min(mtp_mod.MAX_DEPTH + 1, p.reach);
@@ -2231,7 +2231,7 @@ pub fn record(xfm: *Trunk, gpa: std.mem.Allocator, reach: usize, kv: KVQuantConf
             probes += 2;
         }
     }
-    // Cover DFlash / tap `capture_layers` (`hcStreamMean` + fixed retention) on narrow decode.
+    // Cover tap `capture_layers` (`hcStreamMean` + fixed retention) on narrow decode.
     try measureProbe(xfm, p, &p.narrow, .{ .kind = .decode, .rows = 1, .n = reach -| 1, .capture_layers = true });
     probes += 1;
 
@@ -2480,7 +2480,7 @@ pub fn wideProbeWidths(
 }
 
 /// Deduplicated wide probe widths run with `skip_lm_head = false` (final prompt spans, `cooler_warm`
-/// narrow prompts, and non-MTP/DFlash wide forwards). On non-NAX GPUs, also covers both sides of the
+/// narrow prompts, and non-MTP wide forwards). On non-NAX GPUs, also covers both sides of the
 /// EXL3 `projectRows` (`<= PROJECT_ROWS_MAX = 8`) -> `ROWS_SMAT` (`9..16`) -> `gemm_simdmat` (`>= 17`) cliffs.
 pub fn lmSpanProbeWidths(
     r_use: usize,

@@ -37,8 +37,8 @@ const TrimDecline = types.TrimDecline;
 const CommitStatus = types.CommitStatus;
 const SlotRingCps = types.SlotRingCps;
 const PendingDiskFlush = types.PendingDiskFlush;
-const DflashSnap = types.DflashSnap;
-const DflashCommit = types.DflashCommit;
+const SpecSnap = types.SpecSnap;
+const SpecCommit = types.SpecCommit;
 const diskTextLen = types.diskTextLen;
 const mediaShareLimit = types.mediaShareLimit;
 const RING_RESTORE_MIN_TOKENS = types.RING_RESTORE_MIN_TOKENS;
@@ -69,19 +69,12 @@ pub fn ringCommitOf(snap: *const KVCacheSnapshot, cps: ?[]const KVCacheSnapshot)
 }
 
 pub const EntrySpecs = struct {
-    dflash: ?kv_disk_cache.SpecCommit = null,
     mtp: ?kv_disk_cache.SpecCommit = null,
 };
 
 /// The disk-tier spec payloads for one RAM entry; the flush and the idle spill must not drift.
 pub fn entrySpecCommits(e: *Entry) EntrySpecs {
     return .{
-        .dflash = if (e.dflash) |*df| .{
-            .entries = df.snapshot.entries,
-            .step = df.snapshot.step,
-            .config = df.snapshot.config,
-            .base_pos = df.base_pos,
-        } else null,
         .mtp = if (e.mtp) |*mm| .{
             .entries = mm.snapshot.entries,
             .step = mm.snapshot.step,
@@ -419,25 +412,15 @@ fn findReplaceTarget(
 }
 
 const SpecSnaps = struct {
-    dflash: ?DflashSnap = null,
-    dflash_bytes: u64 = 0,
-    mtp: ?DflashSnap = null,
+    mtp: ?SpecSnap = null,
     mtp_bytes: u64 = 0,
 };
 
-fn snapshotOptionalSpecs(arrays_on: ?mlx.mlx_stream, dflash: ?DflashCommit, mtp: ?DflashCommit) SpecSnaps {
+fn snapshotOptionalSpecs(arrays_on: ?mlx.mlx_stream, mtp: ?SpecCommit) SpecSnaps {
     var out: SpecSnaps = .{};
-    if (dflash) |d| {
-        if (d.cache.snapshot()) |snap| {
-            out.dflash = .{ .snapshot = snap, .base_pos = d.base_pos };
-            out.dflash_bytes = snapshotBytes(&out.dflash.?.snapshot);
-        } else |err| {
-            log.warn("  [hot-cache] dflash context snapshot failed: {s}\n", .{@errorName(err)});
-        }
-    }
     if (mtp) |m2| {
         if (m2.cache.snapshot()) |snap| {
-            out.mtp = DflashSnap.ofCommit(m2, snap, types.arraysStream(arrays_on));
+            out.mtp = SpecSnap.ofCommit(m2, snap, types.arraysStream(arrays_on));
             out.mtp_bytes = specSnapBytes(&out.mtp.?);
         } else |err| {
             log.warn("  [hot-cache] mtp history snapshot failed: {s}\n", .{@errorName(err)});
@@ -1173,14 +1156,12 @@ fn buildPendingDiskRecord(
     restored: ?kv_disk_cache.RestoredRows,
     prompt_len: usize,
     ssm_cps: ?[]SSMCheckpoint,
-    all_dflash: ?DflashCommit,
-    all_mtp: ?DflashCommit,
+    all_mtp: ?SpecCommit,
     ring_cps: ?[]const KVCacheSnapshot,
 ) ?PendingDiskFlush {
     const tokens = all_tokens[0..text_len];
     // The spec snapshots cover rows past a cut record.
     const cut = text_len < all_tokens.len;
-    const dflash = if (cut) null else all_dflash;
     const mtp = if (cut) null else all_mtp;
     const had_error = mlx.errorPending();
     var snap = source_cache.snapshotRetained(types.arraysStream(arrays_on)) catch |err| {
@@ -1237,14 +1218,9 @@ fn buildPendingDiskRecord(
         const inherited = (shareRingCpsUpTo(allocator, entries[donor.idx].ring_cps.?, donor.limit, null) catch break :inherit) orelse break :inherit;
         rec.ring_cps = mergeRingCps(allocator, inherited, rec.ring_cps) catch null;
     }
-    if (dflash) |d| {
-        if (d.cache.snapshot()) |ds| {
-            rec.dflash = .{ .snapshot = ds, .base_pos = d.base_pos };
-        } else |_| mlx.dropLatchedErrorUnless(had_error);
-    }
     if (mtp) |m2| {
         if (m2.cache.snapshot()) |ms| {
-            rec.mtp = DflashSnap.ofCommit(m2, ms, types.arraysStream(arrays_on));
+            rec.mtp = SpecSnap.ofCommit(m2, ms, types.arraysStream(arrays_on));
         } else |_| mlx.dropLatchedErrorUnless(had_error);
     }
     return rec;
@@ -1328,7 +1304,6 @@ fn spillOneIdleEntry(d: *kv_disk_cache.DiskTier, e: *Entry, errs_before: u64, s:
         .tokens = e.tokens,
         .has_tools = e.has_tools,
         .ssm_checkpoints = e.ssm_checkpoints,
-        .dflash_snap = specs.dflash,
         .mtp_snap = specs.mtp,
         .ring = ringCommitOf(&e.snapshot, e.ring_cps),
         .vision_key = media.key,
@@ -1362,12 +1337,6 @@ fn flushPendingRecordImpl(allocator: std.mem.Allocator, pending_ptr: *PendingDis
     defer if (owned_wide) |w| w.end();
     // LIFO: `pending_ptr.deinit` frees snapshot handles before `trim()` returns their buffers to Metal.
     defer if (mlx.engine.isStream(s)) mlx.engine.trim();
-    const p_dflash: ?kv_disk_cache.SpecCommit = if (pending_ptr.dflash) |*df| .{
-        .entries = df.snapshot.entries,
-        .step = df.snapshot.step,
-        .config = df.snapshot.config,
-        .base_pos = df.base_pos,
-    } else null;
     const p_mtp: ?kv_disk_cache.SpecCommit = if (pending_ptr.mtp) |*mm| .{
         .entries = mm.snapshot.entries,
         .step = mm.snapshot.step,
@@ -1384,7 +1353,6 @@ fn flushPendingRecordImpl(allocator: std.mem.Allocator, pending_ptr: *PendingDis
         .tokens = pending_ptr.tokens,
         .has_tools = pending_ptr.has_tools,
         .ssm_checkpoints = pending_ptr.ssm_cps,
-        .dflash_snap = p_dflash,
         .mtp_snap = p_mtp,
         .ring = ringCommitOf(&pending_ptr.snapshot, pending_ptr.ring_cps),
         .vision_key = pending_ptr.media.key,
@@ -1504,7 +1472,6 @@ fn flushNewestEntryToDisk(
     const text = textCheckpointsAlloc(allocator, arrays_on, newest.ssm_checkpoints, text_len, newest.tokens.len) orelse return false;
     defer text.deinit(allocator);
     const specs: EntrySpecs = if (text.cut) .{} else entrySpecCommits(newest);
-    const dflash_spec = specs.dflash;
     const mtp_spec = specs.mtp;
     const complete = d.appendCommitWith(.{
         .kv_entries = newest.snapshot.entries,
@@ -1513,7 +1480,6 @@ fn flushNewestEntryToDisk(
         .tokens = tokens,
         .has_tools = newest.has_tools,
         .ssm_checkpoints = text.list,
-        .dflash_snap = dflash_spec,
         .mtp_snap = mtp_spec,
         .ring = ringCommitOf(&newest.snapshot, newest.ring_cps),
         .vision_key = media.key,
@@ -1597,23 +1563,23 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
         }
 
         pub fn commit(self: *HotPrefixCache, source_cache: *const KVCache, tokens: []const u32, has_tools: bool) !CommitStatus {
-            return commitWithSsm(self, source_cache, tokens, has_tools, null, null, null);
+            return commitWithSsm(self, source_cache, tokens, has_tools, null, null);
         }
 
-        pub fn commitWithSsm(self: *HotPrefixCache, source_cache: *const KVCache, tokens: []const u32, has_tools: bool, ssm_cps: ?[]SSMCheckpoint, dflash: ?DflashCommit, mtp: ?DflashCommit) !CommitStatus {
-            return commitWithState(self, source_cache, tokens, has_tools, 0, ssm_cps, dflash, mtp);
+        pub fn commitWithSsm(self: *HotPrefixCache, source_cache: *const KVCache, tokens: []const u32, has_tools: bool, ssm_cps: ?[]SSMCheckpoint, mtp: ?SpecCommit) !CommitStatus {
+            return commitWithState(self, source_cache, tokens, has_tools, 0, ssm_cps, mtp);
         }
 
-        pub fn commitWithState(self: *HotPrefixCache, source_cache: *const KVCache, tokens: []const u32, has_tools: bool, vision_key: u64, ssm_cps: ?[]SSMCheckpoint, dflash: ?DflashCommit, mtp: ?DflashCommit) !CommitStatus {
-            return commitWithMediaState(self, source_cache, tokens, has_tools, vision_key, 0, null, ssm_cps, dflash, mtp, tokens.len);
+        pub fn commitWithState(self: *HotPrefixCache, source_cache: *const KVCache, tokens: []const u32, has_tools: bool, vision_key: u64, ssm_cps: ?[]SSMCheckpoint, mtp: ?SpecCommit) !CommitStatus {
+            return commitWithMediaState(self, source_cache, tokens, has_tools, vision_key, 0, null, ssm_cps, mtp, tokens.len);
         }
 
-        pub fn commitWithMediaState(self: *HotPrefixCache, source_cache: *const KVCache, tokens: []const u32, has_tools: bool, vision_key: u64, cache_key: u64, media_start: ?usize, ssm_cps: ?[]SSMCheckpoint, dflash: ?DflashCommit, mtp: ?DflashCommit, prompt_len: usize) !CommitStatus {
-            return commitWithRing(self, source_cache, tokens, has_tools, vision_key, cache_key, media_start, ssm_cps, dflash, mtp, prompt_len, .{});
+        pub fn commitWithMediaState(self: *HotPrefixCache, source_cache: *const KVCache, tokens: []const u32, has_tools: bool, vision_key: u64, cache_key: u64, media_start: ?usize, ssm_cps: ?[]SSMCheckpoint, mtp: ?SpecCommit, prompt_len: usize) !CommitStatus {
+            return commitWithRing(self, source_cache, tokens, has_tools, vision_key, cache_key, media_start, ssm_cps, mtp, prompt_len, .{});
         }
 
-        pub fn commitWithRing(self: *HotPrefixCache, source_cache: *const KVCache, tokens: []const u32, has_tools: bool, vision_key: u64, cache_key: u64, media_start: ?usize, ssm_cps: ?[]SSMCheckpoint, dflash: ?DflashCommit, mtp: ?DflashCommit, prompt_len: usize, ring_cps: SlotRingCps) !CommitStatus {
-            return commitImpl(self, source_cache, tokens, has_tools, vision_key, cache_key, media_start, ssm_cps, dflash, mtp, prompt_len, ring_cps);
+        pub fn commitWithRing(self: *HotPrefixCache, source_cache: *const KVCache, tokens: []const u32, has_tools: bool, vision_key: u64, cache_key: u64, media_start: ?usize, ssm_cps: ?[]SSMCheckpoint, mtp: ?SpecCommit, prompt_len: usize, ring_cps: SlotRingCps) !CommitStatus {
+            return commitImpl(self, source_cache, tokens, has_tools, vision_key, cache_key, media_start, ssm_cps, mtp, prompt_len, ring_cps);
         }
 
         pub fn commitImpl(
@@ -1625,8 +1591,7 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
             cache_key: u64,
             media_start: ?usize,
             all_cps: ?[]SSMCheckpoint,
-            dflash: ?DflashCommit,
-            mtp: ?DflashCommit,
+            mtp: ?SpecCommit,
             prompt_len: usize,
             ring_cps: SlotRingCps,
         ) !CommitStatus {
@@ -1675,7 +1640,7 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
             var record_taken = false;
             var oversized_pending = false;
             if (capturesLiveForDisk(self) and disk_len > 0) {
-                capturePendingDisk(self, source_cache, tokens, disk_len, has_tools, eff_vision_key, eff_media_start, media_chain, restored, prompt_len, ssm_cps, dflash, mtp, new_rings);
+                capturePendingDisk(self, source_cache, tokens, disk_len, has_tools, eff_vision_key, eff_media_start, media_chain, restored, prompt_len, ssm_cps, mtp, new_rings);
                 record_taken = self.pending_disk != null;
                 if (record_taken) self.disk_dirty = true;
             }
@@ -1710,9 +1675,7 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
                 }
                 return err;
             };
-            const spec_snaps = snapshotOptionalSpecs(self.arrays_on, dflash, mtp);
-            var new_dflash = spec_snaps.dflash;
-            var new_dflash_bytes = spec_snaps.dflash_bytes;
+            const spec_snaps = snapshotOptionalSpecs(self.arrays_on, mtp);
             var new_mtp = spec_snaps.mtp;
             var new_mtp_bytes = spec_snaps.mtp_bytes;
 
@@ -1721,7 +1684,7 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
             if (ssm_cps) |cps| {
                 for (cps) |*cp| new_ssm_bytes += ssmCheckpointBytes(cp);
             }
-            var new_bytes = new_kv_bytes + new_ssm_bytes + new_dflash_bytes + new_mtp_bytes + new_ring_bytes;
+            var new_bytes = new_kv_bytes + new_ssm_bytes + new_mtp_bytes + new_ring_bytes;
             var eff_tokens = tokens;
             var eff_cps = ssm_cps;
             var eff_cap = ssm_cps_cap;
@@ -1729,7 +1692,7 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
                 // Capture full untrimmed prefix before trimming/declining; do NOT gate on `pending_disk == null`,
                 // so consecutive oversized commits (e.g. two cancels culled in one pass) flush the prior record first.
                 if (lazy_disk and !oversized_pending and disk_len >= kv_disk_cache.MIN_PERSIST_TOKENS) {
-                    capturePendingDisk(self, source_cache, tokens, disk_len, has_tools, eff_vision_key, eff_media_start, media_chain, restored, prompt_len, eff_cps, dflash, mtp, new_rings);
+                    capturePendingDisk(self, source_cache, tokens, disk_len, has_tools, eff_vision_key, eff_media_start, media_chain, restored, prompt_len, eff_cps, mtp, new_rings);
                     if (self.pending_disk != null) {
                         self.disk_dirty = true;
                         oversized_pending = true;
@@ -1761,7 +1724,6 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
                             if (!oversized_pending) spillDeclinedToDisk(self, &new_snap, tokens, diskTextLen(tokens.len, eff_vision_key, eff_media_start), has_tools, MediaStamp.of(eff_vision_key, eff_media_start), eff_cps, new_rings);
                             var discarded = new_snap;
                             discarded.deinit();
-                            if (new_dflash) |*d| d.deinit();
                             if (new_mtp) |*m3| m3.deinit();
                             if (eff_cps) |cps| {
                                 for (cps) |*cp| cp.deinit(self.allocator);
@@ -1807,11 +1769,6 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
                     new_snap = cand_snap;
                     eff_cps = cand_cps;
                     eff_cap = cand_cap;
-                    if (new_dflash) |*d| {
-                        d.deinit();
-                        new_dflash = null;
-                        new_dflash_bytes = 0;
-                    }
                     if (new_mtp) |*m3| {
                         m3.deinit();
                         new_mtp = null;
@@ -1834,7 +1791,7 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
                         new_rings = ringCpsUpTo(self.allocator, r, if (ring_cp != null) tl - 1 else tl);
                         new_ring_bytes = ringCpsBytes(new_rings);
                     }
-                    new_bytes = new_kv_bytes + new_ssm_bytes + new_ring_bytes + new_dflash_bytes;
+                    new_bytes = new_kv_bytes + new_ssm_bytes + new_ring_bytes;
                     log.info("  [hot-cache] trimmed oversized entry to {d}/{d} tokens ({d:.2} MB before checkpoint shedding; {d:.2} MB budget)\n", .{
                         tl,
                         tokens.len,
@@ -1850,7 +1807,6 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
                     if (!oversized_pending) spillDeclinedToDisk(self, &new_snap, tokens, diskTextLen(tokens.len, eff_vision_key, eff_media_start), has_tools, MediaStamp.of(eff_vision_key, eff_media_start), eff_cps, new_rings);
                     var discarded_snap = new_snap;
                     discarded_snap.deinit();
-                    if (new_dflash) |*d| d.deinit();
                     if (new_mtp) |*m3| m3.deinit();
                     if (eff_cps) |cps| {
                         for (cps) |*cp| cp.deinit(self.allocator);
@@ -1873,7 +1829,6 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
             const tokens_owned = self.allocator.dupe(u32, eff_tokens) catch |err| {
                 var snap = new_snap;
                 snap.deinit();
-                if (new_dflash) |*d| d.deinit();
                 if (new_mtp) |*m3| m3.deinit();
                 if (eff_cps) |cps| {
                     for (cps) |*cp| cp.deinit(self.allocator);
@@ -2008,7 +1963,6 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
                             self.allocator.free(tokens_owned);
                             var snap = new_snap;
                             snap.deinit();
-                            if (new_dflash) |*d| d.deinit();
                             if (new_mtp) |*m3| m3.deinit();
                             evict.evictAtNoSpill(self, idx, "checkpoint trim failed");
                             return err;
@@ -2023,7 +1977,6 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
                         self.allocator.free(tokens_owned);
                         var snap = new_snap;
                         snap.deinit();
-                        if (new_dflash) |*d| d.deinit();
                         if (new_mtp) |*m3| m3.deinit();
                         evict.evictAtNoSpill(self, idx, "checkpoint merge failed");
                         return err;
@@ -2032,8 +1985,6 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
 
                 self.allocator.free(e.tokens);
                 e.snapshot.deinit();
-                if (e.dflash) |*d| d.deinit();
-                e.dflash = null;
                 if (e.mtp) |*m4| m4.deinit();
                 e.mtp = null;
                 var old_rings = e.ring_cps;
@@ -2076,12 +2027,10 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
                 e.disk_dirty = entry_dirty;
                 e.disk_restored = restored orelse e.disk_restored;
                 e.disk_written_id = null;
-                e.kv_bytes = new_kv_bytes + merged_ssm_bytes + new_dflash_bytes + new_mtp_bytes + ring_bytes;
+                e.kv_bytes = new_kv_bytes + merged_ssm_bytes + new_mtp_bytes + ring_bytes;
                 e.ssm_checkpoints = merged_cps;
                 e.ssm_checkpoints_cap = merged_cps_cap;
                 e.ssm_bytes = merged_ssm_bytes;
-                e.dflash = new_dflash;
-                e.dflash_bytes = new_dflash_bytes;
                 e.mtp = new_mtp;
                 e.mtp_bytes = new_mtp_bytes;
                 endCheckout(e);
@@ -2171,8 +2120,6 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
                 .ssm_checkpoints = eff_cps,
                 .ssm_checkpoints_cap = eff_cap,
                 .ssm_bytes = new_ssm_bytes,
-                .dflash = new_dflash,
-                .dflash_bytes = new_dflash_bytes,
                 .mtp = new_mtp,
                 .mtp_bytes = new_mtp_bytes,
                 .ring_cps = new_rings,
@@ -2257,8 +2204,7 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
             restored: ?kv_disk_cache.RestoredRows,
             prompt_len: usize,
             ssm_cps: ?[]SSMCheckpoint,
-            all_dflash: ?DflashCommit,
-            all_mtp: ?DflashCommit,
+            all_mtp: ?SpecCommit,
             ring_cps: ?[]const KVCacheSnapshot,
         ) void {
             const owned_wide = if (mlx.engine.isStream(types.arraysStream(self.arrays_on))) mlx.engine.widePhase() else null;
@@ -2294,7 +2240,6 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
                 restored,
                 prompt_len,
                 ssm_cps,
-                all_dflash,
                 all_mtp,
                 ring_cps,
             );

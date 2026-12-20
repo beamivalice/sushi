@@ -52,7 +52,7 @@ pub const PREFILL_CHUNK_FLOOR: usize = 512;
 pub fn boundedPrefillChunk(base_chunk: usize, score_head_dim: u32, n_heads: u32, total_ctx: usize, sliding_band_arch: bool, is_moe: bool, long_ctx_gated: bool) usize {
     const head_dim = score_head_dim;
     if (head_dim <= 128 or n_heads == 0 or total_ctx == 0) return base_chunk;
-    // qk 192 (mimo_v2 global layers, MLA): `sushi_attn_pd` builds no score
+    // qk 192 (asymmetric QK/V global layers, MLA): `sushi_attn_pd` builds no score
     // tensor, so the budget formula below — which would pin the floor 512 at
     // any context past ~256k — measures nothing. What still scales with the
     // chunk is the MoE gather and the ringed-SWA staging, and those are what
@@ -550,8 +550,8 @@ pub fn clearsPoolAtPrefillEnd(config: *const model_mod.ModelConfig) bool {
     return config.reservesKvCapacity();
 }
 
-/// Whether the chunk loop returns the buffer pool after a chunk: MLX's, always (handing it on lost on GLM and Qwen,
-/// glm5-perf); the engine's, only after the last: each forward's cap (`engine.budget`) trims it between chunks, and a
+/// Whether the chunk loop returns the buffer pool after a chunk: non-engine paths always;
+/// the engine's, only after the last: each forward's cap (`engine.budget`) trims it between chunks, and a
 /// pool kept for the next chunk lets its host work start without fresh Metal buffers. Decode's bill starts from what
 /// is in use, so no prefill buffer may stay free past the last chunk.
 pub fn clearsPoolAfterChunk(on_engine: bool, last: bool) bool {
@@ -776,7 +776,7 @@ test "boundedPrefillChunk: long context shrinks to the scores budget, floored an
 test "boundedPrefillChunk: qk 192 is fused; the kill switch restores its score budget" {
     // A hybrid MLA arch can declare head_dim 128 (its value width) so it fell
     // through the "fused SDPA covers it" early-out — while it scores at qk
-    // width 192, the same width mimo_v2's global layers score at. 32 heads.
+    // width 192, the same asymmetric QK/V width MLA global layers score at. 32 heads.
     //
     // `sushi_attn_pd` serves that width now: no score tensor, so the budget
     // formula measures nothing and the chunk keeps its default at every
@@ -1008,10 +1008,10 @@ test "prefill plan: the chunk loop returns MLX's pool after each chunk and the e
     try std.testing.expect(clearsPoolAfterChunk(true, true));
 }
 
-test "a given min above the model's default max raises the width the forward runs, past MiMo's qk-192 default cap" {
+test "a given min above the model's default max raises the width the forward runs, past qk-192's default cap" {
     const t = testing;
     var cfg = model_mod.ModelConfig{
-        .model_type = "mimo_v2",
+        .model_type = "synthetic_qk192",
         .num_hidden_layers = 4,
         .hidden_size = 384,
         .num_attention_heads = 4,

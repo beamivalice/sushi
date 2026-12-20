@@ -1,7 +1,7 @@
 /* Thinking effort tables (GET/POST /v1/settings `effort`): one per family, edited on the Settings page. */
 const EFFORT_WORDS = ["off", "low", "medium", "high", "xhigh", "max"];
 const EFFORT_FAMILY_LABEL = { qwen4_exp: "Qwen", qwen4_moe: "Qwen4", deepseek_v41: "DeepSeek", step5_vl: "Step-5", mistral5: "Mistral 5" };
-// A word the family has no level for (Qwen high/max, GLM medium/xhigh) that still uses a near one: accepted, served
+// A word the family has no level for (Qwen high/max, Qwen4 medium/max) that still uses a near one: accepted, served
 // as that word with a notice. Picking a value or a cap serves the word as itself; unticking refuses it.
 function effortIsFold(row, d) {
   return !!row.builtin.fold_to && d.offered && !d.own && d.sends === "" && d.cap === "";
@@ -9,7 +9,6 @@ function effortIsFold(row, d) {
 // The text the family's chat template renders for a value it receives.
 function effortTemplateText(family, sends) {
   if (family === "deepseek_v41") return `Reasoning Effort: ${sends} (range 1-100, the higher the value, the more thorough the reasoning)`;
-  if (family === "glm5_next") return `Reasoning Effort: ${String(sends).charAt(0).toUpperCase()}${String(sends).slice(1)}`;
   if (family === "qwen4_moe") return `Reasoning effort is set to ${sends}.`;
   if (family === "mistral5") return `[MODEL_SETTINGS]{"reasoning_effort":"${sends}"}[/MODEL_SETTINGS]`;
   if (sends === "low") return "Reasoning effort is set to low. Keep your thinking brief and focused, moving directly to the conclusion without unnecessary elaboration.";

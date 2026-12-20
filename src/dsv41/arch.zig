@@ -538,7 +538,7 @@ pub fn forwardMacroPrefillIds(xfm: Model, ctx: *trunk.ForwardCtx, ids: []const i
     return serving.forwardDsv41HostIds(xfm, ctx, ids);
 }
 
-// DeepSeek drafts with DSpark from its own stages and loads no DFlash drafter, so nothing projects through the shell's
+// DeepSeek drafts with DSpark from its own stages, so nothing projects through the shell's
 // empty head.
 pub const lmHeadForDraft = SampleHost.lmHeadForDraft;
 

@@ -2064,8 +2064,7 @@ test "mtp: draftTop32 matches a host top-32 reference (bf16, ties, -inf)" {
 
 test "adaptiveDepthCapForMachine names the row it applied" {
     // The cap must be nameable at runtime or an M1 Pro's depth=4 is
-    // indistinguishable from the EV controller having chosen 4 by itself —
-    // same reason `dflash.blockCapForMachine` carries a label.
+    // indistinguishable from the EV controller having chosen 4 by itself.
     try testing.expectEqualStrings("m1-pro", adaptiveDepthCapForMachine("Apple M1 Pro", 6).label);
     try testing.expectEqualStrings("m4-max", adaptiveDepthCapForMachine("Apple M4 Max", 6).label);
     try testing.expectEqualStrings("default", adaptiveDepthCapForMachine("", 6).label);

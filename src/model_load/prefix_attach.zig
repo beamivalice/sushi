@@ -1116,7 +1116,7 @@ test "rearmDiskTier: media identity distinguishes foreign vision disk entries fr
     const cfg_s = try declinedFixture(&f, true, 1 << 30, disk_placement.DISK_FREE_RESERVE + (8 << 30));
     const hc = &f.entry.prefix_cache.?;
     _ = try hc.commit(&kv, &toks_a, false);
-    _ = try hc.commitWithMediaState(&kv, &toks_a, false, 0xAAAA_BBBB_CCCC_DDDD, 0, 0, null, null, null, toks_a.len);
+    _ = try hc.commitWithMediaState(&kv, &toks_a, false, 0xAAAA_BBBB_CCCC_DDDD, 0, 0, null, null, toks_a.len);
     _ = try hc.commit(&kv, &toks_b, false);
     try testing.expectEqual(@as(usize, 3), hc.entryCount());
 

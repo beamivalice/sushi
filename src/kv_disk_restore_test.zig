@@ -75,7 +75,7 @@ test "DiskTier: failed checkpoint manifest keeps index ownership" {
     tier.allocator = accounting.allocator();
     defer tier.allocator = testing.allocator;
 
-    if (tier.appendSsmOnly(0, null, null, null, &.{}, .{ .ctx = null })) |_| {
+    if (tier.appendSsmOnly(0, null,  null, &.{}, .{ .ctx = null })) |_| {
         return error.TestExpectedError;
     } else |_| {}
 
@@ -1905,7 +1905,7 @@ test "R3S-01: loadSpecSnap declines spec_mtp with step > maxInt(c_int) instead o
         .last_used = 1,
     });
 
-    try testing.expect(tier.loadSpecSnap(0, .mtp, 1, kv_quant.KVQuantConfig.dense) == null);
+    try testing.expect(tier.loadSpecSnap(0,  1, kv_quant.KVQuantConfig.dense) == null);
 }
 
 test "R3S-02: joinGrownSegments rejects g00002 missing a growing tensor" {

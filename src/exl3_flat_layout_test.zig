@@ -551,7 +551,7 @@ test "EXL3 streaming CPU refuses invalid trellis geometry, and grouped banks out
     const geometry: expert_plan.Geometry = .{ .layers = 1, .experts = 2, .hidden = 16, .intermediate = 16, .exl3_n = 32 };
     const grouped = "language_model.model.layers.0.mlp.switch_mlp.gate_proj.g0.trellis";
     try writeIndex(std.testing.io, a, tmp.dir, &.{.{ .key = grouped, .file = "experts.safetensors" }});
-    try expectError(error.Exl3RateGroupsStreamingUnsupported, expert_quant.streamingLayoutOfDir(a, std.testing.io, "mimo_v2", path, 1, 0));
+    try expectError(error.Exl3RateGroupsStreamingUnsupported, expert_quant.streamingLayoutOfDir(a, std.testing.io, "unserved_a", path, 1, 0));
     var entries: [9]IndexSpec = undefined;
     for (EXL3_SPECS, 0..) |spec, ci| entries[ci] = .{ .key = spec.key, .file = "experts.safetensors" };
     try writeIndex(std.testing.io, a, tmp.dir, &entries);
@@ -641,7 +641,7 @@ test "EXL3 streaming CPU reads a rate-grouped layer as per-expert spans and bill
     var path_buf: [std.fs.max_path_bytes]u8 = undefined;
     const path = path_buf[0..try tmp.dir.realPath(std.testing.io, &path_buf)];
     try std.testing.expectEqual(expert_quant.Layout.exl3_k4, try expert_quant.streamingLayoutOfDir(a, std.testing.io, "qwen4_exp", path, 1, 0));
-    try expectError(error.Exl3RateGroupsStreamingUnsupported, expert_quant.streamingLayoutOfDir(a, std.testing.io, "glm5_next", path, 1, 0));
+    try expectError(error.Exl3RateGroupsStreamingUnsupported, expert_quant.streamingLayoutOfDir(a, std.testing.io, "unserved_b", path, 1, 0));
     const geometry: expert_plan.Geometry = .{ .layers = 1, .experts = 6, .hidden = hidden, .intermediate = inter, .exl3_n = 64 };
     var store = try expert_stream_store.ExpertStore.openLayout(a, path, geometry, .exl3_k4);
     defer store.deinit();

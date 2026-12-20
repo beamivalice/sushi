@@ -1193,8 +1193,7 @@ test "a model type no arch names returns ArchitectureUnsupported when meta.defau
         try std.testing.expectEqual(def, try route(""));
     } else {
         try expectError(error.ArchitectureUnsupported, route("mistral"));
-        try expectError(error.ArchitectureUnsupported, route("glm5_next"));
-        try expectError(error.ArchitectureUnsupported, route("mimo_v2"));
+        try expectError(error.ArchitectureUnsupported, route("unknown_arch"));
         try expectError(error.ArchitectureUnsupported, route(""));
     }
 }

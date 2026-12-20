@@ -110,7 +110,7 @@ pub fn gateEstimateBytes(bytes_on_disk: ?u64, num_layers: u32, hidden_size: u32)
     return bills_policy.gateEstimateBytes(bytes_on_disk, num_layers, hidden_size);
 }
 
-/// Does the pack in `model_dir` ship the head its arch drafts with: Flash-Next's MTP head, DeepSeek's DSpark stages, HY4's DFly2?
+/// Does the pack in `model_dir` ship the head its arch drafts with: Flash-Next's MTP head, DeepSeek's DSpark stages, Step-5's MTP-3?
 pub fn packShipsMtpHead(io: std.Io, allocator: std.mem.Allocator, model_type: []const u8, model_dir: []const u8) bool {
     const probe = ModelConfig{ .model_type = model_type };
     if (arch_load.shipsHead(io, allocator, &probe, model_dir)) |ships| return ships;

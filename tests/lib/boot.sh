@@ -15,12 +15,10 @@ sushi_pack() {
         *)
             case "$key" in
                 qwen4) name=Qwen3.8-Flash-Next-Sushi-STQ-2.75bpw ;;
-                glm5) name=GLM-5.3-Flash-Sushi-2.4bpw ;;
                 dsv41) name=DeepSeek-V4.1-Flash-1017-Sushi-STQ-1.75bpw ;;
-                hy4) name=Hy4-Flash-Sushi-STQ-4bpw ;;
-                mimo2) name=MiMo-V2.6-Flash-Sushi-2.3bpw ;;
+                step5) name=Step-5-VL-Sushi-STQ-4bpw ;;
+                mistral5) name=Mistral-5-Sushi-STQ-4bpw ;;
                 qwen4-bf16) name=Qwen/Qwen3.8-Flash-Next ;;
-                mimo2-src) name=MiMo-V2.6-Flash ;;
                 *) name="$key" ;;
             esac
             var="SUSHI_TEST_PACK_$(echo "$key" | tr 'a-z-' 'A-Z_')"
@@ -241,7 +239,7 @@ sushi_require() {
         mtp) ok=$(_sushi_probe /props 'd["settings"]["mtp"]["loaded"]') ;;
         vision) ok=$(_sushi_probe /props 'd["settings"]["vision"]["loaded"]') ;;
         video)
-            case "$arch" in qwen4_exp | glm5_next) ok=$(_sushi_probe /props 'd["settings"]["vision"]["loaded"]') ;; esac
+            case "$arch" in qwen4_exp | step5_vl) ok=$(_sushi_probe /props 'd["settings"]["vision"]["loaded"]') ;; esac
             ;;
         batching) ok=$(_sushi_probe /props 'd["batching"]["supported"]') ;;
         ledger) ok=$(_sushi_probe /props '"ledger" in d["memory"]') ;;

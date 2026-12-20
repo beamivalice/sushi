@@ -239,7 +239,7 @@ pub fn validateExl3LayerIndexed(source: *const SourceIndex, index: *const Exl3So
 }
 
 fn validateExl3LayerWithIndex(source: *const SourceIndex, index: ?*const Exl3SourceIndex, allocator: Allocator, config: *const model.ModelConfig, layer_prefix: []const u8) !@import("sushi_exl3").GroupLayout {
-    // The experts' own width (`expertGeometry`): Hy4-Flash's run in a latent narrower than the model.
+    // The experts' own width (`expertGeometry`).
     var plan = @import("sushi_exl3").GroupLayout.init(config.expertGeometry().hidden, config.moe_intermediate_size, config.expert_quant_rate);
     plan.rates = config.expert_quant_rates;
     const layout = arch_config.packLayout(config);

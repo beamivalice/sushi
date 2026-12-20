@@ -892,7 +892,7 @@ pub fn qsaBatchedAttn(
 }
 
 /// Whether fused QSA split-K attention may vary `nsplit` with query width `S`.
-/// Disabled whenever speculative verification (MTP, DFlash2, or an active verify/capture pass)
+/// Disabled whenever speculative verification (MTP or an active verify/capture pass)
 /// can compare multi-token verify blocks against serial `S = 1` ticks.
 pub fn qsaAdaptiveNsplit(self: *const Trunk, ctx: ?*const ForwardCtx) bool {
     if (qwen4_state.ofConst(self).mtp != null) return false;
@@ -1046,7 +1046,7 @@ test "the warm's packed tail is the narrowest past the aligned kernel, over the 
     try t.expectEqual(@as(?[2]usize, null), packedGatherTail(0, 4));
 }
 
-test "qsaAdaptiveNsplit disables width-dependent split-K for MTP, DFlash2, and active verify/capture" {
+test "qsaAdaptiveNsplit disables width-dependent split-K for MTP and active verify/capture" {
     var tr = testTrunk("qwen4_exp");
     tr.spec_capture_ssm = false;
     var cache = try KVCache.init(testing.allocator, 1);
@@ -1073,7 +1073,7 @@ test "qsaAdaptiveNsplit disables width-dependent split-K for MTP, DFlash2, and a
     try testing.expect(!qsaAdaptiveNsplit(&tr, &ctx));
     ctx.capture_ssm_seq = false;
 
-    // Legacy DFlash capture (`ctx.capture_layers != null`): width-invariant.
+    // Layer capture (`ctx.capture_layers != null`): width-invariant.
     var cap: trunk_mod.CaptureLayers = .{ .ids = &.{}, .out = &.{} };
     ctx.capture_layers = &cap;
     try testing.expect(!qsaAdaptiveNsplit(&tr, &ctx));

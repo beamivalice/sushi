@@ -1,4 +1,4 @@
-//! Engram: the n-gram hash of the reference `engram.py` (DeepSeek's, which Hy4-Flash shares), the on-disk tables it
+//! Engram: the n-gram hash of the reference `engram.py` (DeepSeek's), the on-disk tables it
 //! indexes, and their read-ahead. A table (tens of GB a module) is read from the checkpoint's shards per lookup and
 //! never loaded. An arch gives the geometry and the tables' names; the tables are fp8 rows with one e8m0 scale per 32
 //! columns. Ported from mlx-serve's `dsv41_engram.zig` (MIT).
@@ -2966,8 +2966,8 @@ test "engram: a prefetch is the next chunk's only when its grid starts there and
     while (!pf.finished()) try read.tick();
 }
 
-test "engram: a module drawn with its own hash id and a seed, as Hy4-Flash's four are" {
-    // Hy4-Flash: modules at layers 1, 11, 21, 31 hash with the 1-based ids 2, 12, 22, 32; its config lists the
+test "engram: a module drawn with its own hash id and a seed" {
+    // Modules at layers 1, 11, 21, 31 hash with the 1-based ids 2, 12, 22, 32; its config lists the
     // 16 primes of each, which are the derived ones. Multipliers: numpy over an identity map (120818 ids).
     var g: Geometry = .{ .n = 4, .layers = .{ 1, 11, 21, 31 }, .hash_ids = .{ 2, 12, 22, 32 }, .rows = .{ 164994380, 164999008, 165004086, 165008942 }, .max_ngram = 3, .vocab_size = 10312000, .heads = 8, .head_dim = 96, .pad_id = 120002, .compressed_vocab = 120818 };
     const h = try Hash.init(g, 120002);

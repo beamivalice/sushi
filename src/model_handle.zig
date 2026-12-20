@@ -22,9 +22,9 @@ const arch_state = @import("arch/handle.zig");
 // pre-refactor code. Concurrent batching (Phase 1+) constructs one ctx per
 // in-flight request so multiple slots can share a Trunk's weights while
 // owning their own caches.
-/// DFlash capture request: intermediate layer OUTPUTS, `hidden_states[i+1]`
+/// Layer-output capture request: intermediate layer OUTPUTS, `hidden_states[i+1]`
 /// semantics (the residual stream AFTER layer `ids[k]` completes, before the
-/// next layer's input norm). Standard forward path only (v1).
+/// next layer's input norm).
 pub const CaptureLayers = struct {
     /// Trunk layer indices to capture, ascending.
     ids: []const u32,
@@ -53,10 +53,7 @@ pub const ForwardCtx = struct {
     /// position only. Used by the Qwen MTP head, whose committed-history
     /// cache needs the trunk hidden at every verify/prefill position.
     capture_hidden_all: ?*mlx.mlx_array = null,
-    /// DFlash: capture the residual stream at these layer OUTPUTS (all
-    /// positions). Honored by `forwardStandardWith` only — DflashModel.bind
-    /// refuses non-standard-path targets so this can never be silently
-    /// ignored on an engaged path.
+    /// Capture the residual stream at these layer OUTPUTS (all positions).
     capture_layers: ?*CaptureLayers = null,
     /// PLD spec-decode: when true, the GatedDeltaNet trunk records per-position
     /// SSM/conv state during the verify forward (see `SSMCacheEntry.spec_*`),
@@ -294,9 +291,7 @@ pub fn forwardWith(self: *Trunk, ctx: *ForwardCtx, token_ids: mlx.mlx_array) !ml
 const grow_ahead_rows = 64;
 
 /// Project a hidden state through the trunk's lm_head, dense (no argmax
-/// prune). DFlash draft logits come from the assistant's hidden through
-/// THIS head — the reference applies the bare Linear (no softcap /
-/// output_multiplier; both are monotone, so draft argmax is unaffected).
+/// prune), used for draft-head logits (bare Linear, no softcap / output_multiplier).
 pub fn lmHeadForDraft(self: *const Trunk, x: mlx.mlx_array) !mlx.mlx_array {
     return arch_forward.lmHeadForDraft(arch_life.handleOf(@constCast(self)), x);
 }

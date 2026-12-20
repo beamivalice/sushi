@@ -1,6 +1,6 @@
 //! The EXL3 kernel microbenches `sushi-ubench` runs, never a test: `dsv41.experts` (DeepSeek's PAIR1 rate groups at the
 //! pack's own geometry), the shared decode, grouped-decode, rate-group, MoE-layer, prefill-GEMM and trunk benches, and
-//! `glm5.routed_t1`. Each rung gives the time per call on a chain of dependent calls or a batch of independent ones.
+//! `shared.routed_t1`. Each rung gives the time per call on a chain of dependent calls or a batch of independent ones.
 const std = @import("std");
 const mlx = @import("mlx_host").mlx;
 const report = @import("mlx_host").report;
@@ -1710,7 +1710,7 @@ const TRUNK_SHAPES = [_]TrunkShape{
     .{ .name = "head_tp4_k6", .out = 32384, .in = 5120, .n = 96 },
     .{ .name = "head_tp2_k6", .out = 64640, .in = 5120, .n = 96 },
     .{ .name = "engram_k5", .out = 25600, .in = 6144, .n = 80 },
-    .{ .name = "hy4_head", .out = 120832, .in = 3072, .n = 96 },
+    .{ .name = "mla_head", .out = 120832, .in = 3072, .n = 96 },
 } ++ qwenTrunkShapes();
 
 /// Flash-Next's trunk projections at the K4 (n64) and K6 (n96) a `--trunk stq` pack may hold them at.
@@ -1934,7 +1934,7 @@ fn runTrunkRows(run: *report.Run) anyerror!void {
     for (TRUNK_SHAPES) |shape| {
         if (!listed(run.axis("shape"), shape.name)) continue;
         var sh = shape;
-        if (trunk_n) |n| if (!std.mem.eql(u8, sh.name, "head") and !std.mem.eql(u8, sh.name, "hy4_head")) {
+        if (trunk_n) |n| if (!std.mem.eql(u8, sh.name, "head") and !std.mem.eql(u8, sh.name, "mla_head")) {
             sh.n = n;
         };
         var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
@@ -2077,9 +2077,9 @@ const T1_EXPERTS: usize = 288;
 const T1_PHASES = [_][]const u8{ "link", "pair_prepare", "gate_up", "mid_prepare", "down", "finish" };
 
 pub const routed_t1: report.Bench = .{
-    .name = "glm5.routed_t1",
-    .scope = .glm5,
-    .what = "GLM's one-row routed chain (E288, 4096 -> 2048, top-8, clamp 10, MCG w14) up to each phase, per layer: lane GEMVs against the one-row cooperative ones",
+    .name = "shared.routed_t1",
+    .scope = .shared,
+    .what = "One-row routed chain (E288, 4096 -> 2048, top-8, clamp 10, MCG w14) up to each phase, per layer: lane GEMVs against the one-row cooperative ones",
     .unit = .us,
     .steps = 24,
     .axes = &.{
@@ -2282,7 +2282,7 @@ const TrunkLaunchCtx = struct {
     a8_b: []const []mlx.mlx_array,
     rows: usize,
     n: usize,
-    /// The norm a Hy4 linear's rows take after it (`hy4_norm`, `thru_norm`): a bf16 weight of the output's width.
+    /// The norm a linear's rows take after it (`roundtrip_norm`, `thru_norm`): a bf16 weight of the output's width.
     norm_w: mlx.mlx_array = .{ .ctx = null },
     eps: mlx.mlx_array = .{ .ctx = null },
     arm: usize = 0,
@@ -2362,7 +2362,7 @@ fn trunkLaunchStep(c: TrunkLaunchCtx, s: mlx.mlx_stream, i: usize, x: mlx.mlx_ar
             return 1;
         },
         7 => {
-            // `hy4_stq.apply`: the f32 rows rounded to bf16, the launch, its bf16 rows widened.
+            // f32 rows rounded to bf16, the launch, its bf16 rows widened.
             var xb = mlx.mlx_array_new();
             defer _ = mlx.mlx_array_free(xb);
             try mlx.check(mlx.mlx_astype(&xb, x, .bfloat16, s));
@@ -2378,7 +2378,7 @@ fn trunkLaunchStep(c: TrunkLaunchCtx, s: mlx.mlx_stream, i: usize, x: mlx.mlx_ar
             return 1;
         },
         9 => {
-            // `hy4` and the f32 norm after it as `fwd.norm` ran it: the weight widened, then MLX's rms norm.
+            // `roundtrip` and the f32 norm after it: the weight widened, then MLX's rms norm.
             const n = try trunkLaunchStep(withArm(c, 7), s, i, x, ys);
             const plain = ys[0];
             defer _ = mlx.mlx_array_free(plain);
@@ -2421,7 +2421,7 @@ fn totalOut(sh: TrunkLaunch) usize {
     return t;
 }
 
-/// Arms whose rows enter as f32, as a Hy4 forward's do.
+/// Arms whose rows enter as f32.
 fn f32Rows(arm: usize) bool {
     return arm >= 7;
 }
@@ -2606,12 +2606,12 @@ fn runLaunchTable(run: *report.Run, table: []const TrunkLaunch) anyerror!void {
                 const smp = TrunkLaunchSample{ .s = s, .x0 = x0, .x0f = x0f, .c = ctx, .steps = steps, .link_ns = try trunkLaunchLinkNs(s, x0, steps) };
                 if (run.hasArm("exact")) {
                     const want = try trunkLaunchBytes(a, smp, 1);
-                    for ([_][]const u8{ "walk1", "unr2", "r32", "own", "hy4", "thru" }, [_]usize{ 2, 4, 5, 6, 7, 8 }) |name, arm| {
+                    for ([_][]const u8{ "walk1", "unr2", "r32", "own", "roundtrip", "thru" }, [_]usize{ 2, 4, 5, 6, 7, 8 }) |name, arm| {
                         if (run.hasArm(name) and !std.mem.eql(u32, want, try trunkLaunchBytes(a, smp, arm)))
                             run.invalid("a walk arm wrote other bytes than the served launch");
                     }
                 }
-                if (run.hasArm("hy4_norm") and run.hasArm("thru_norm") and !std.mem.eql(u32, try trunkLaunchBytes(a, smp, 9), try trunkLaunchBytes(a, smp, 10)))
+                if (run.hasArm("roundtrip_norm") and run.hasArm("thru_norm") and !std.mem.eql(u32, try trunkLaunchBytes(a, smp, 9), try trunkLaunchBytes(a, smp, 10)))
                     run.invalid("the normed arms wrote other bytes");
                 const label = try std.fmt.allocPrint(run.a, "{s} [{d}x{d}] K{s} rows {d}", .{ sh.name, out, sh.in, k_text, rows });
                 try run.interleave(label, smp, sampleTrunkLaunch);
@@ -2631,7 +2631,7 @@ pub const dense_i8_prefill: report.Bench = .{
     .unit = .us,
     .steps = 4,
     .axes = &.{
-        .{ .name = "shape", .values = &.{ "dsv41_wo_b", "dsv41_wq_b", "dsv41_shared", "qwen_qkv", "hy4_ffn" }, .numeric = false },
+        .{ .name = "shape", .values = &.{ "dsv41_wo_b", "dsv41_wq_b", "dsv41_shared", "qwen_qkv", "narrow_ffn" }, .numeric = false },
         .{ .name = "rows", .values = &.{ "256", "512", "1024", "2048", "4096", "8192" } },
     },
     .arms = &.{ "decoded_mm", "f16_nax", "i8_nax" },
@@ -2645,7 +2645,7 @@ const DENSE_I8_SHAPES = [_]DenseI8Shape{
     .{ .name = "dsv41_wq_b", .in = 1280, .out = 32768, .n = 96 },
     .{ .name = "dsv41_shared", .in = 5120, .out = 2304, .n = 96 },
     .{ .name = "qwen_qkv", .in = 2560, .out = 10240, .n = 96 },
-    .{ .name = "hy4_ffn", .in = 2560, .out = 640, .n = 96 },
+    .{ .name = "narrow_ffn", .in = 2560, .out = 640, .n = 96 },
 };
 
 const DenseI8Ctx = struct {
@@ -2920,7 +2920,7 @@ pub const exl3_row32_i8_bench: report.Bench = .{
     .unit = .us,
     .steps = 10,
     .axes = &.{
-        .{ .name = "shape", .values = &.{ "dsv41_wo_b", "dsv41_wq_b", "dsv41_shared", "qwen_qkv", "hy4_ffn", "lm_head_qwen", "lm_head_dsv41" }, .numeric = false },
+        .{ .name = "shape", .values = &.{ "dsv41_wo_b", "dsv41_wq_b", "dsv41_shared", "qwen_qkv", "narrow_ffn", "lm_head_qwen", "lm_head_dsv41" }, .numeric = false },
         .{ .name = "rate", .values = &.{ "n24", "n32", "n36", "n40", "n48", "n56", "n64" }, .numeric = false },
         .{ .name = "rows", .values = &.{ "16", "20", "24", "32" } },
     },
@@ -2935,7 +2935,7 @@ const ROW32_SHAPES = [_]Row32Shape{
     .{ .name = "dsv41_wq_b", .in = 1280, .out = 32768 },
     .{ .name = "dsv41_shared", .in = 5120, .out = 2304 },
     .{ .name = "qwen_qkv", .in = 2560, .out = 10240 },
-    .{ .name = "hy4_ffn", .in = 2560, .out = 640 },
+    .{ .name = "narrow_ffn", .in = 2560, .out = 640 },
     .{ .name = "lm_head_qwen", .in = 2560, .out = 151936 },
     .{ .name = "lm_head_dsv41", .in = 5120, .out = 129280 },
 };

@@ -651,7 +651,7 @@ pub fn gpuWarmTick(_: std.Io, _: *ModelRegistry) void {
     mlx.gpuTouch();
 }
 
-/// Writes the live restore points of one resident model that keeps any (DeepSeek/Hy4), and flushes any
+/// Writes the live restore points of one resident model that keeps any (DeepSeek/Step-5/Mistral-5), and flushes any
 /// dirty lazy-persisted RAM prefix entries to SSD (idle timeout, model unload, graceful shutdown). Inference thread.
 pub fn flushLiveState(
     entry: *LoadedModel,

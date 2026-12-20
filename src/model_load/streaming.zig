@@ -263,7 +263,7 @@ pub fn planExpertStreaming(io: std.Io, allocator: std.mem.Allocator, config: *co
     return planExpertStreamingWith(io, allocator, config, model_dir, budget_bytes, vision, 0);
 }
 
-/// `assistant_bytes` is a resident DFlash2 drafter: it comes out of the budget the expert cache is cut from.
+/// `assistant_bytes` is a resident drafter head: it comes out of the budget the expert cache is cut from.
 pub fn planExpertStreamingWith(io: std.Io, allocator: std.mem.Allocator, config: *const ModelConfig, model_dir: []const u8, budget_bytes: u64, vision: bool, assistant_bytes: u64) !streaming_budget_mod.StreamingPlan {
     const span = load_clock.beginCatalog();
     defer span.end();

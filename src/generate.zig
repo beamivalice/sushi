@@ -46,7 +46,7 @@ const Pending = spec_types.Pending;
 const isEosId = spec_types.isEosId;
 
 pub const SharedState = struct {
-    /// `--no-mtp-lookup`: no prompt-lookup drafts in MTP rounds or GLM DFlash2 chains .
+    /// `--no-mtp-lookup`: no prompt-lookup drafts in MTP rounds.
     mtp_lookup_disabled: bool = false,
     /// `--max-mtp-ctx N`: MTP stays off past N context tokens (0 = unlimited). Read by the HTTP
     /// admission gate and by `nextMtp` per round (`mtp.mtpCtxWithinLimit`).
@@ -225,7 +225,7 @@ pub const Generator = struct {
     // final-token forward and every verify forward; the MTP head's h_prev seed.
     last_hidden: mlx.mlx_array = .{},
     has_last_hidden: bool = false,
-    /// PRNG for the DFlash stochastic-verify accept test (probability-
+    /// PRNG for stochastic-verify accept tests (probability-
     /// ratio requires a uniform draw per draft step). Seeded from
     /// `sampling.seed` when set, otherwise from system time at init.
     prng: std.Random.DefaultPrng = std.Random.DefaultPrng.init(0),
@@ -244,7 +244,7 @@ pub const Generator = struct {
     drafter_block_size: u32 = 4,
 
     /// This request drafts in drafter rounds (`nextDrafterRound`) over the model's own state (DeepSeek's DSpark,
-    /// Hy4-Flash's DFly2).
+    /// Step-5's MTP-3).
     drafter_on: bool = false,
     /// Forces the verify width (the `SUSHI_DSV41_DSPARK_ROWS` diagnostic, and the tests).
     drafter_diag: drafter_rows.Diag = .off,
@@ -438,8 +438,8 @@ pub const Generator = struct {
     // ── Runtime acceptance gate ──
     // Set to true mid-request when the per-request acceptance rate
     // (`*_accepted_tokens / *_attempted`) falls below
-    // the DFlash gate threshold after its warmup attempts. When set,
-    // `nextDflash` and `nextMtp` short-circuit to `next()` for the
+    // the gate threshold after its warmup attempts. When set,
+    // `nextMtp` short-circuits to `next()` for the
     // remainder of the request — the prompt-time gate could not foresee that
     // the workload's *runtime* draft acceptance rate wasn't paying for the
     // per-step verify overhead. The flag is sticky for the rest of the
@@ -3076,52 +3076,6 @@ test "L-84: stall timeout keeps finish_reason=length and records finish_details=
     try testing.expect(gen.checkBudgetStop());
     try testing.expectEqualStrings("length", gen.finish_reason);
     try testing.expectEqual(@as(?[]const u8, null), gen.finish_details);
-}
-
-test "mtpHistoryEnd: preserves committed head history end across idempotent releaseGpuState calls" {
-    if (comptime !drafter.Drafter.has("mimo2")) return error.SkipZigTest;
-    const MimoCache = @FieldType(@FieldType(MtpCacheRef, "u"), "mimo2");
-    const MimoState = @typeInfo(@FieldType(MimoCache, "st")).pointer.child;
-
-    var xfm: Trunk = undefined;
-    const ctx: ForwardCtx = undefined;
-
-    // Inactive MTP reports 0 even with nonzero mtp_position_base, before and after release.
-    var inactive = Generator.initForTest(&xfm, ctx, &.{}, testing.io);
-    inactive.mtp_position_base = 100;
-    try testing.expectEqual(@as(usize, 0), inactive.mtpHistoryEnd());
-    inactive.releaseGpuState(testing.allocator);
-    try testing.expectEqual(@as(usize, 0), inactive.mtpHistoryEnd());
-
-    // Live MTP cache: releaseGpuState snapshots base + committed len before freeing
-    // mtp_cache and mtp_hist_stash, and a second releaseGpuState call does not clobber it.
-    const st = try testing.allocator.create(MimoState);
-    st.* = .{ .allocator = testing.allocator, .hid_base = 12, .hid_len = 500 };
-
-    var gen = Generator.initForTest(&xfm, ctx, &.{}, testing.io);
-    gen.mtp_position_base = 94;
-    gen.mtp_cache = MtpCacheRef.of("mimo2", .{ .st = st });
-    try testing.expectEqual(@as(usize, 606), gen.mtpHistoryEnd());
-
-    // A pending stash clamps committed history below the raw cache step (512 -> 506).
-    gen.mtp_hist_stash = .{
-        .ids = .{ .ctx = null },
-        .hidden = .{ .ctx = null },
-        .n = 2,
-        .off0 = 506,
-    };
-    try testing.expectEqual(@as(usize, 600), gen.mtpHistoryEnd());
-
-    gen.releaseGpuState(testing.allocator);
-    try testing.expect(gen.mtp_cache == null);
-    try testing.expect(gen.mtp_hist_stash == null);
-    try testing.expectEqual(@as(usize, 0), gen.mtpCommittedHistoryLen());
-    try testing.expectEqual(@as(usize, 600), gen.mtpHistoryEnd());
-
-    // Idempotent second release (as in Generator.deinit) must keep the recorded end.
-    gen.releaseGpuState(testing.allocator);
-    try testing.expect(gen.mtp_cache == null);
-    try testing.expectEqual(@as(usize, 600), gen.mtpHistoryEnd());
 }
 
 test "generate disabled timeout leaves the stall clock idle" {

@@ -337,7 +337,7 @@ pub fn maxSpecVerifyRowsFor(_: *const @import("../model.zig").ModelConfig) usize
 /// On standard Qwen4 geometry (kernel=4, dk=dv=128, hv%hk==0, !kda_vector_gate), solo and joined
 /// verify run `gdn_decode.stepFoldNocap` + `Replay` (0 extra state slots) across `2..mtp.MAX_DEPTH + 1`,
 /// or `gdn_decode.stepFold` (emitting `seq - 1` states) when `gdn_verify_fold_override` forces capture.
-/// When DFlash2 is loaded (`maxSpecVerifyRowsFor > gdn_decode.MAX_SEQ`), wide verify runs
+/// When wide verify rows exceed `gdn_decode.MAX_SEQ` (`maxSpecVerifyRowsFor > gdn_decode.MAX_SEQ`), wide verify runs
 /// `gated_delta_step_seq` whose trimmed capture output (`proof/ssm-gdn/SsmRollback.lean`: `stock_trim`,
 /// `trimmed_saving`) writes only rows `0..T-2` and needs `maxSpecVerifyRowsFor - 1` pre-allocated state
 /// slots so `spec_state_seq` stores into `spec_state_fixed` with zero pool asks and zero `PlanEscape`.
@@ -4820,7 +4820,7 @@ test "GDN pipelined route: Qwen default on NAX and non-NAX, eligibility" {
     defer matrix.end();
     gdn_blocked_override = true;
     try testing.expectEqual(GdnRoute.pipelined, gdnPrefillRoute("qwen4_exp", 64, 128, 128, 2, 4, false, 2).route);
-    for ([_][]const u8{ "mimo_v2", "glm5_next", "not_a_served_arch" }) |model_type| {
+    for ([_][]const u8{ "deepseek_v41", "step5_vl", "not_a_served_arch" }) |model_type| {
         try testing.expectEqual(GdnRoute.blocked, gdnPrefillRoute(model_type, 64, 128, 128, 2, 4, false, 2).route);
     }
     try testing.expectEqual(GdnRoute.pipelined, gdnPrefillRoute("qwen4_exp", 64, 128, 128, 2, 4, false, 2).route);

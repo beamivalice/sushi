@@ -1241,7 +1241,7 @@ pub fn commitOwn(
     hc.commit_restored = slot.restored_disk;
     hc.commit_media_chain = slot.media_chain;
     hc.commit_slot = @intFromPtr(slot);
-    const st = hc.commitWithMediaState(slot.cache, tokens, slot.has_tools, media.key, slot.cache_key, media_start, cps, null, null, prompt_len) catch |err| {
+    const st = hc.commitWithMediaState(slot.cache, tokens, slot.has_tools, media.key, slot.cache_key, media_start, cps, null, prompt_len) catch |err| {
         log.warn("[dsv41-prefix] kv-offload disk commit failed: {s}\n", .{mlx.settledErrorName(err)});
         return true;
     };

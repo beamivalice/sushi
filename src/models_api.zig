@@ -2189,7 +2189,7 @@ test "settingsPropsJson: /props names the effective serving settings a benchmark
     try testing.expectEqual(@as(i64, 7 << 30), pc.get("disk_written_bytes").?.integer);
     try testing.expectEqual(@as(i64, 5), pc.get("disk_entries").?.integer);
 
-    const exact = try settingsPropsJson(testing.allocator, .{ .engine = "mlx", .kv_quant = "q4", .prefill_chunk = 4096, .mtp_loaded = false, .mtp_default_on = false, .mtp_depth = 3, .mtp_adaptive = false, .max_mtp_ctx = 0, .drafter = "dflash", .max_concurrent = 1, .prefix_cache_mem_bytes = 0, .prefix_cache_disk_bytes = 4096, .prefix_cache_ram_enabled = false });
+    const exact = try settingsPropsJson(testing.allocator, .{ .engine = "mlx", .kv_quant = "q4", .prefill_chunk = 4096, .mtp_loaded = false, .mtp_default_on = false, .mtp_depth = 3, .mtp_adaptive = false, .max_mtp_ctx = 0, .drafter = "dspark", .max_concurrent = 1, .prefix_cache_mem_bytes = 0, .prefix_cache_disk_bytes = 4096, .prefix_cache_ram_enabled = false });
     defer testing.allocator.free(exact);
     var ep = try std.json.parseFromSlice(std.json.Value, testing.allocator, exact[",\"settings\":".len..], .{});
     defer ep.deinit();
@@ -3272,7 +3272,7 @@ test "models_api: /props settings.loop and /v1/models meta.loop expose loop stat
     }
 
     // 3. Non-loop arch never claims `baked_available` or `exit_supported` even when a `loop/loop.json` folder sits in its dir.
-    const unsup = stubLoopProps(io, "glm5_next", path);
+    const unsup = stubLoopProps(io, "step5_vl", path);
     try testing.expect(!unsup.supported and !unsup.exit_supported and !unsup.baked_available and !unsup.active);
 
     // 4. Pure affine Qwen3.8 pack (legacy MLX) never claims `supported` or `baked_available` even when `loop/` is present,

@@ -52,7 +52,7 @@ pub const VisionPreproc = struct {
     merge: u32 = 2,
     min_pixels: u32 = 0,
     max_pixels: u32 = 0,
-    /// glm5: the resize cap and floor are on MERGED tokens, not pixels.
+    /// Resize cap and floor are on MERGED tokens rather than raw pixels when non-zero.
     max_tokens: u32 = 0,
     max_video_tokens: u32 = 0,
     min_tokens: u32 = 0,
@@ -609,7 +609,7 @@ const no_facts: Facts = .{};
 /// What the server asks of a chat template, answered from its facts, never by searching its text: a word in a
 /// comment or an unrelated literal is not use.
 pub const asks = struct {
-    /// It reads `preserve_thinking` (Qwen3.8) or `preserved_thinking` (Hy4-Flash): only then is the switch handed over.
+    /// It reads `preserve_thinking` or `preserved_thinking`: only then is the switch handed over.
     pub fn preserveThinking(f: *const Facts) bool {
         return f.reads("preserve_thinking") or f.reads("preserved_thinking");
     }
@@ -633,7 +633,7 @@ pub const asks = struct {
     pub fn effortLadder(f: *const Facts) bool {
         return f.hasLiteral("xhigh");
     }
-    /// Hy4-Flash's words: it reads `reasoning_effort` and takes the literal 'no_think' for a turn that does not think.
+    /// Templates that read `reasoning_effort` and take the literal 'no_think' for a turn that does not think.
     pub fn noThinkWord(f: *const Facts) bool {
         return f.reads("reasoning_effort") and f.hasLiteral("no_think");
     }
@@ -1593,7 +1593,7 @@ fn probeCallDialect(allocator: std.mem.Allocator, chat_config: *const ChatConfig
     if (std.mem.indexOf(u8, before, "DSML") != null) return .dsml;
     if (std.mem.indexOf(u8, before, tool_syntax.MISTRAL_CALL_OPEN) != null) return .mistral;
     const after = rendered[name_at + probe_name.len ..];
-    // Hy4 spells GLM's tags with an `:opensource` suffix (`<arg_key:opensource>`).
+    // Some templates spell `arg_key` tags with an `:opensource` suffix (`<arg_key:opensource>`).
     if (std.mem.startsWith(u8, after, "<arg_key>") or std.mem.startsWith(u8, after, "<arg_key:opensource>")) return .arg_key;
     return null;
 }
@@ -2122,7 +2122,7 @@ const Settings = struct {
     reasoning_effort: Effort,
     thinking_mode: ?[]const u8 = null,
     preserve_thinking: ?bool = null,
-    /// Hy4-Flash's spelling of the same switch; set only for a template that reads that name.
+    /// Alternate spelling of `preserve_thinking`; set only for a template that reads that name.
     preserved_thinking: ?bool = null,
 
     const Effort = union(enum) { word: []const u8, budget: i64 };
@@ -2326,7 +2326,7 @@ fn templateSettings(allocator: std.mem.Allocator, chat_config: *const ChatConfig
         .effort_off_ladder => .{ .word = offLadderEffortFor(effort, enable_thinking) },
         // Qwen3.8's vocabulary, keyed on the literal 'xhigh': every 3.8 template raises on OpenAI's "high".
         .effort_ladder => .{ .word = ladderEffortFor(effort, enable_thinking) },
-        // Hy4-Flash's no_think|high|max: the arm's word as the effort table sends it (xhigh and max send max).
+        // no_think|high|max templates: the arm's word as the effort table sends it (xhigh and max send max).
         .no_think_word => .{ .word = if (enable_thinking) effort orelse "high" else "no_think" },
         // Both templates take the effort word directly and have no thinking-off switch.
         .reasoning_header, .model_settings_effort => .{ .word = effort orelse "high" },

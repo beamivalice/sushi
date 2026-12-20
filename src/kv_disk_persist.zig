@@ -83,7 +83,6 @@ pub const CommitParams = struct {
     tokens: []const u32,
     has_tools: bool,
     ssm_checkpoints: ?[]const trunk.SSMCheckpoint = null,
-    dflash_snap: ?SpecCommit = null,
     mtp_snap: ?SpecCommit = null,
     ring: ?RingCommit = null,
     /// The media chain the rows were computed under: its last block's key and the first
@@ -107,7 +106,6 @@ pub const PointStorage = enum { ram_held, volume };
 
 pub const SpecSidecarResult = struct {
     bytes: u64 = 0,
-    dflash: ?SpecMeta = null,
     mtp: ?SpecMeta = null,
     /// The MTP history's whole segments (owned) and how many lead as links; `written` is what this call wrote.
     segs: []SideSeg = &.{},
@@ -494,9 +492,8 @@ pub fn fullPrefixEntryIdMedia(
 /// `ssmWorkPending`'s role for the superseded no-op decision. A present
 /// spec is never "updated" at the same tokens — same tokens, same
 /// committed state.
-pub fn specWorkPending(e: *const IndexEntry, dflash: ?SpecCommit, mtp: ?SpecCommit) bool {
-    return (dflash != null and e.spec_dflash == null) or
-        (mtp != null and e.spec_mtp == null) or
+pub fn specWorkPending(e: *const IndexEntry, mtp: ?SpecCommit) bool {
+    return (mtp != null and e.spec_mtp == null) or
         // v5 upgrade: an entry persisted with a KV-only MTP snap gains the head's QSA half.
         (mtp != null and mtp.?.head_aux != null and
             (e.spec_mtp == null or e.spec_mtp.?.head == null)) or
@@ -958,7 +955,7 @@ fn writeSegmentsImpl(
     return res;
 }
 
-/// Write (or delete) the entry's ONE spec sidecar from this commit's snapshots.
+/// Write (or delete) the entry's ONE spec sidecar from this commit's MTP snapshot.
 pub fn writeSpecSidecarAt(
     allocator: std.mem.Allocator,
     fs: *const kv_disk_fs.Fs,
@@ -967,7 +964,6 @@ pub fn writeSpecSidecarAt(
     root: []const u8,
     seg_span: u32,
     dir_abs: []const u8,
-    dflash: ?SpecCommit,
     mtp: ?SpecCommit,
     s: mlx.mlx_stream,
     prev: SegPrev,
@@ -977,7 +973,7 @@ pub fn writeSpecSidecarAt(
     // drop what it set — or the next decode tick fails an unrelated request.
     const had_error = mlx.errorPending();
     errdefer mlx.dropLatchedErrorUnless(had_error);
-    if (dflash == null and mtp == null) {
+    if (mtp == null) {
         const path = try std.fmt.allocPrint(allocator, "{s}/spec.safetensors", .{dir_abs});
         defer allocator.free(path);
         // A staged copy of the old sidecar must not land after the delete.
@@ -990,8 +986,7 @@ pub fn writeSpecSidecarAt(
     defer freeNamedAlloc(allocator, &list);
     var res: SpecSidecarResult = .{};
     errdefer allocator.free(res.segs);
-    if (dflash) |dc| res.dflash = try appendSpecTensorsAlloc(allocator, &list, "d", dc, s);
-    if (mtp) |mc| res.mtp = try appendSpecTensorsAlloc(allocator, &list, "m", mc, s);
+    res.mtp = try appendSpecTensorsAlloc(allocator, &list, "m", mtp.?, s);
     const ratio: u32 = if (res.mtp) |m| if (m.head) |h| @intCast(@max(h.ratio, 1)) else 1 else 1;
     var mutated_existing = false;
     const seg = writeSegmentsImpl(allocator, fs, stats, writer, root, seg_span, dir_abs, 'p', &list, if (res.mtp) |m| m.step else 0, specGrowth, ratio, prev, .spec, s, true, &mutated_existing) catch |err| {
@@ -1010,13 +1005,12 @@ pub fn writeSpecSidecarAt(
     // The file is replaced before the manifest commits; equal-shaped windows share a byte
     // size, so the load re-checks base/step from here.
     const write_res: anyerror!u64 = blk: {
-        var stamp_buf: [2][48]u8 = undefined;
-        var meta: [2]MetaPair = undefined;
+        var stamp_buf: [48]u8 = undefined;
+        var meta: [1]MetaPair = undefined;
         var n_meta: usize = 0;
-        for ([_]?SpecMeta{ res.dflash, res.mtp }, [_][]const u8{ "d.pos", "m.pos" }) |sm_opt, key| {
-            const sm = sm_opt orelse continue;
-            meta[n_meta] = .{ .key = key, .value = std.fmt.bufPrint(&stamp_buf[n_meta], "{d}:{d}", .{ sm.base, sm.step }) catch |err| break :blk err };
-            n_meta += 1;
+        if (res.mtp) |sm| {
+            meta[0] = .{ .key = "m.pos", .value = std.fmt.bufPrint(&stamp_buf, "{d}:{d}", .{ sm.base, sm.step }) catch |err| break :blk err };
+            n_meta = 1;
         }
         const path = std.fmt.allocPrint(allocator, "{s}/spec.safetensors", .{dir_abs}) catch |err| break :blk err;
         break :blk saveNamedAt(allocator, fs, stats, writer, path, list.items, meta[0..n_meta], .spec, s);
@@ -1742,7 +1736,6 @@ pub fn Ops(comptime DiskTier: type, comptime prefix_arch: type, comptime chunkSh
             tokens: []const u32,
             has_tools: bool,
             ssm_checkpoints: ?[]const trunk.SSMCheckpoint,
-            dflash_snap: ?SpecCommit,
             mtp_snap: ?SpecCommit,
             s: mlx.mlx_stream,
         ) !PersistOutcome {
@@ -1753,7 +1746,6 @@ pub fn Ops(comptime DiskTier: type, comptime prefix_arch: type, comptime chunkSh
                 .tokens = tokens,
                 .has_tools = has_tools,
                 .ssm_checkpoints = ssm_checkpoints,
-                .dflash_snap = dflash_snap,
                 .mtp_snap = mtp_snap,
             }, s, .{});
         }
@@ -1766,7 +1758,6 @@ pub fn Ops(comptime DiskTier: type, comptime prefix_arch: type, comptime chunkSh
             tokens: []const u32,
             has_tools: bool,
             ssm_checkpoints: ?[]const trunk.SSMCheckpoint,
-            dflash_snap: ?SpecCommit,
             mtp_snap: ?SpecCommit,
             ring: ?RingCommit,
             s: mlx.mlx_stream,
@@ -1778,7 +1769,6 @@ pub fn Ops(comptime DiskTier: type, comptime prefix_arch: type, comptime chunkSh
                 .tokens = tokens,
                 .has_tools = has_tools,
                 .ssm_checkpoints = ssm_checkpoints,
-                .dflash_snap = dflash_snap,
                 .mtp_snap = mtp_snap,
                 .ring = ring,
             }, s, .{});
@@ -1792,7 +1782,6 @@ pub fn Ops(comptime DiskTier: type, comptime prefix_arch: type, comptime chunkSh
             tokens: []const u32,
             has_tools: bool,
             ssm_checkpoints: ?[]const trunk.SSMCheckpoint,
-            dflash_snap: ?SpecCommit,
             mtp_snap: ?SpecCommit,
             ring: ?RingCommit,
             s: mlx.mlx_stream,
@@ -1804,7 +1793,6 @@ pub fn Ops(comptime DiskTier: type, comptime prefix_arch: type, comptime chunkSh
                 .tokens = tokens,
                 .has_tools = has_tools,
                 .ssm_checkpoints = ssm_checkpoints,
-                .dflash_snap = dflash_snap,
                 .mtp_snap = mtp_snap,
                 .ring = ring,
             }, s, .{ .whole = true });
@@ -1864,7 +1852,6 @@ pub fn Ops(comptime DiskTier: type, comptime prefix_arch: type, comptime chunkSh
             const ring = p.ring;
             var media: CommitMedia = .{ .key = p.vision_key, .start = p.media_start };
             var tokens = all_tokens;
-            var dflash_snap = p.dflash_snap;
             var mtp_snap = p.mtp_snap;
             const had_error = mlx.errorPending();
             errdefer mlx.dropLatchedErrorUnless(had_error);
@@ -1914,14 +1901,14 @@ pub fn Ops(comptime DiskTier: type, comptime prefix_arch: type, comptime chunkSh
                 return .skipped;
             }
 
-            const spec_bytes = specFileBytes(dflash_snap) + specFileBytes(mtp_snap);
+            const spec_bytes = specFileBytes(mtp_snap);
             self.ssm_budget = pointBudget(self, kv_entries, kv_target, ssm_checkpoints, ring_srcs, spec_bytes);
 
-            var target = selectStoreTargetWithQsa(self, tokens, kv_target, has_tools, config, media, ssm_checkpoints, ssm_checkpoints, dflash_snap, mtp_snap, ring_srcs);
+            var target = selectStoreTargetWithQsa(self, tokens, kv_target, has_tools, config, media, ssm_checkpoints, ssm_checkpoints, mtp_snap, ring_srcs);
             if (target.superseded) return .persisted;
             if (self.ssd_first and index.refreshDiskBudgetIfDue(self)) {
                 self.ssm_budget = pointBudget(self, kv_entries, kv_target, ssm_checkpoints, ring_srcs, spec_bytes);
-                target = selectStoreTargetWithQsa(self, tokens, kv_target, has_tools, config, media, ssm_checkpoints, ssm_checkpoints, dflash_snap, mtp_snap, ring_srcs);
+                target = selectStoreTargetWithQsa(self, tokens, kv_target, has_tools, config, media, ssm_checkpoints, ssm_checkpoints, mtp_snap, ring_srcs);
                 if (target.superseded) return .persisted;
             }
             const fit = budgetTarget(self, kv_entries, kv_target, ssm_checkpoints, ring_srcs, spec_bytes) orelse {
@@ -1938,7 +1925,6 @@ pub fn Ops(comptime DiskTier: type, comptime prefix_arch: type, comptime chunkSh
                 tokens = all_tokens[0..fit];
                 const cut_media = prefix_policy.truncatedMediaKey(p.media_chain, media.key, if (media.start) |ms| @as(usize, ms) else null, fit);
                 media = .{ .key = cut_media.key, .start = cut_media.start };
-                dflash_snap = null;
                 mtp_snap = null;
                 filtered_cps = try filterCpsUpTo(self.allocator, ssm_checkpoints, kv_target);
                 qsa_pooled_stripped = had_qsa_pooled and (filtered_cps.slice == null or !prefix_arch.aux.checkpointListHasQsaPooled(filtered_cps.slice.?));
@@ -1949,13 +1935,13 @@ pub fn Ops(comptime DiskTier: type, comptime prefix_arch: type, comptime chunkSh
                     ring_srcs = srcs;
                 }
                 const target_qsa_cps = if (qsa_pooled_stripped) null else ssm_checkpoints;
-                target = selectStoreTargetWithQsa(self, tokens, kv_target, has_tools, config, media, ssm_checkpoints, target_qsa_cps, dflash_snap, mtp_snap, ring_srcs);
+                target = selectStoreTargetWithQsa(self, tokens, kv_target, has_tools, config, media, ssm_checkpoints, target_qsa_cps, mtp_snap, ring_srcs);
                 if (target.superseded) return .persisted;
             }
             const extend_idx = target.extend_idx;
             const ssm_only_idx = target.ssm_only_idx;
             if (self.store_declined) return .skipped;
-            if (ssm_only_idx) |i| return appendSsmOnlyImpl(self, i, ssm_checkpoints, qsa_pooled_stripped, dflash_snap, mtp_snap, ring_srcs, s);
+            if (ssm_only_idx) |i| return appendSsmOnlyImpl(self, i, ssm_checkpoints, qsa_pooled_stripped, mtp_snap, ring_srcs, s);
 
             const sw = io_util.Stopwatch.init(io_util.local(self.io));
 
@@ -2075,7 +2061,7 @@ pub fn Ops(comptime DiskTier: type, comptime prefix_arch: type, comptime chunkSh
                 kv_len;
             const old_tokens_len: usize = if (extend_idx) |i| self.entries.items[i].tokens.len else 0;
             const spec_work_pending: bool = if (extend_idx) |i|
-                chunk_complete and mod.specWorkPending(&self.entries.items[i], dflash_snap, mtp_snap)
+                chunk_complete and mod.specWorkPending(&self.entries.items[i], mtp_snap)
             else
                 false;
             const qsa_cps = if (qsa_pooled_stripped) null else ssm_checkpoints;
@@ -2119,7 +2105,7 @@ pub fn Ops(comptime DiskTier: type, comptime prefix_arch: type, comptime chunkSh
             const spec_res: mod.SpecSidecarResult = if (!chunk_complete)
                 try keepOldSpec(self.allocator, self.entries.items, extend_idx)
             else
-                writeSpecSidecar(self, dir_rel, dflash_snap, mtp_snap, s, spec_prev) catch |err| blk: {
+                writeSpecSidecar(self, dir_rel, mtp_snap, s, spec_prev) catch |err| blk: {
                     if (err == error.SpecSidecarInvalidated) {
                         log.warn("  [disk-cache] spec persist failed after segment rewrite — entry drops stale spec\n", .{});
                         break :blk .{};
@@ -2181,7 +2167,6 @@ pub fn Ops(comptime DiskTier: type, comptime prefix_arch: type, comptime chunkSh
                 .grown_span = ssm_res.grown_span,
                 .inherited_grown = inherited_grown,
                 .spec_bytes = spec_res.bytes,
-                .spec_dflash = spec_res.dflash,
                 .spec_mtp = spec_res.mtp,
                 .spec_segs = spec_res.segs,
                 .spec_segs_inherited = spec_res.segs_inherited,
@@ -2291,12 +2276,11 @@ pub fn Ops(comptime DiskTier: type, comptime prefix_arch: type, comptime chunkSh
             self: *DiskTier,
             idx: usize,
             ssm_checkpoints: ?[]const trunk.SSMCheckpoint,
-            dflash_snap: ?SpecCommit,
             mtp_snap: ?SpecCommit,
             ring_srcs: []const mod.RingSource,
             s: mlx.mlx_stream,
         ) !PersistOutcome {
-            return appendSsmOnlyImpl(self, idx, ssm_checkpoints, false, dflash_snap, mtp_snap, ring_srcs, s);
+            return appendSsmOnlyImpl(self, idx, ssm_checkpoints, false, mtp_snap, ring_srcs, s);
         }
 
         fn appendSsmOnlyImpl(
@@ -2304,7 +2288,6 @@ pub fn Ops(comptime DiskTier: type, comptime prefix_arch: type, comptime chunkSh
             idx: usize,
             ssm_checkpoints: ?[]const trunk.SSMCheckpoint,
             qsa_pooled_stripped: bool,
-            dflash_snap: ?SpecCommit,
             mtp_snap: ?SpecCommit,
             ring_srcs: []const mod.RingSource,
             s: mlx.mlx_stream,
@@ -2350,11 +2333,10 @@ pub fn Ops(comptime DiskTier: type, comptime prefix_arch: type, comptime chunkSh
 
             var spec_rewritten = false;
             errdefer if (spec_rewritten) self.allocator.free(e.spec_segs);
-            if (mod.specWorkPending(e, dflash_snap, mtp_snap)) {
+            if (mod.specWorkPending(e, mtp_snap)) {
                 const prev: mod.SegPrev = .{ .id = e.id, .own = e.spec_segs, .own_inherited = e.spec_segs_inherited };
-                if (writeSpecSidecar(self, dir_rel, dflash_snap, mtp_snap, s, prev)) |spec_res| {
+                if (writeSpecSidecar(self, dir_rel, mtp_snap, s, prev)) |spec_res| {
                     e.spec_bytes = spec_res.bytes;
-                    e.spec_dflash = spec_res.dflash;
                     e.spec_mtp = spec_res.mtp;
                     e.spec_segs = spec_res.segs;
                     e.spec_segs_inherited = spec_res.segs_inherited;
@@ -2363,7 +2345,6 @@ pub fn Ops(comptime DiskTier: type, comptime prefix_arch: type, comptime chunkSh
                     if (err == error.SpecSidecarInvalidated) {
                         log.warn("  [disk-cache] spec persist failed after segment rewrite — entry drops stale spec\n", .{});
                         e.spec_bytes = 0;
-                        e.spec_dflash = null;
                         e.spec_mtp = null;
                         e.spec_segs = &.{};
                         e.spec_segs_inherited = 0;
@@ -2423,8 +2404,8 @@ pub fn Ops(comptime DiskTier: type, comptime prefix_arch: type, comptime chunkSh
 
         // ── Spec, segment, chunk & tensor I/O forwarding wrappers ──
 
-        pub fn writeSpecSidecar(self: *DiskTier, dir_abs: []const u8, dflash: ?SpecCommit, mtp: ?SpecCommit, s: mlx.mlx_stream, prev: mod.SegPrev) !mod.SpecSidecarResult {
-            return writeSpecSidecarAt(self.allocator, &self.fs, self.stats, self.writer, self.root, self.seg_span, dir_abs, dflash, mtp, s, prev);
+        pub fn writeSpecSidecar(self: *DiskTier, dir_abs: []const u8, mtp: ?SpecCommit, s: mlx.mlx_stream, prev: mod.SegPrev) !mod.SpecSidecarResult {
+            return writeSpecSidecarAt(self.allocator, &self.fs, self.stats, self.writer, self.root, self.seg_span, dir_abs, mtp, s, prev);
         }
 
         pub fn writeSegments(self: *DiskTier, dir_abs: []const u8, letter: u8, list: *std.ArrayList(mod.NamedTensor), rows: u32, growthOf: *const fn ([]const u8, u32) ?Growth, ratio: u32, prev: mod.SegPrev, kind: write_stats.Kind, s: mlx.mlx_stream) !mod.SegResult {
@@ -2565,11 +2546,10 @@ pub fn Ops(comptime DiskTier: type, comptime prefix_arch: type, comptime chunkSh
             config: kv_quant.KVQuantConfig,
             media: CommitMedia,
             ssm_checkpoints: ?[]const trunk.SSMCheckpoint,
-            dflash_snap: ?SpecCommit,
             mtp_snap: ?SpecCommit,
             ring_srcs: []const mod.RingSource,
         ) StoreTarget {
-            return selectStoreTargetWithQsa(self, tokens, kv_target, has_tools, config, media, ssm_checkpoints, ssm_checkpoints, dflash_snap, mtp_snap, ring_srcs);
+            return selectStoreTargetWithQsa(self, tokens, kv_target, has_tools, config, media, ssm_checkpoints, ssm_checkpoints, mtp_snap, ring_srcs);
         }
 
         fn selectStoreTargetWithQsa(
@@ -2581,7 +2561,6 @@ pub fn Ops(comptime DiskTier: type, comptime prefix_arch: type, comptime chunkSh
             media: CommitMedia,
             ssm_checkpoints: ?[]const trunk.SSMCheckpoint,
             qsa_cps: ?[]const trunk.SSMCheckpoint,
-            dflash_snap: ?SpecCommit,
             mtp_snap: ?SpecCommit,
             ring_srcs: []const mod.RingSource,
         ) StoreTarget {
@@ -2599,7 +2578,7 @@ pub fn Ops(comptime DiskTier: type, comptime prefix_arch: type, comptime chunkSh
                             if (!(self.kvp_required and e.kvp_bytes == 0) and
                                 !ssmWorkPending(self, e, ssm_checkpoints, kv_target) and
                                 !qsaWorkPending(self, e, qsa_cps) and
-                                !mod.specWorkPending(e, dflash_snap, mtp_snap) and
+                                !mod.specWorkPending(e, mtp_snap) and
                                 !ringWorkPending(self, e, ring_srcs))
                             {
                                 e.last_used = index.bump(self);
@@ -3013,7 +2992,6 @@ pub fn Ops(comptime DiskTier: type, comptime prefix_arch: type, comptime chunkSh
             const i = extend orelse return .{};
             return .{
                 .bytes = entries[i].spec_bytes,
-                .dflash = entries[i].spec_dflash,
                 .mtp = entries[i].spec_mtp,
                 .segs = try alloc.dupe(SideSeg, entries[i].spec_segs),
                 .segs_inherited = entries[i].spec_segs_inherited,

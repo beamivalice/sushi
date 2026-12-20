@@ -13,8 +13,8 @@ pub const state_cell = shared_cell.Shared(State, "chip_brand_state", .{});
 
 /// Cached `machdep.cpu.brand_string` ("Apple M3 Ultra"); empty on failure, and
 /// callers then fall to their default row. THE accessor for full SKU identity
-/// (cache keys like `round_cost` and per-SKU caps such as MTP depth / DFlash
-/// block caps); for die count / Ultra-vs-Max class detection, ask
+/// (cache keys like `round_cost` and per-SKU caps such as MTP depth / block
+/// drafter caps); for die count / Ultra-vs-Max class detection, ask
 /// `device.current().isUltra()` (`class == .d`). The sysctl runs exactly once.
 pub fn chipBrand() []const u8 {
     const st = state_cell.get();

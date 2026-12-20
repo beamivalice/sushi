@@ -117,9 +117,9 @@ pub fn lazyDiskPersistActive(has_disk: bool, ram_enabled: bool, ssd_first: bool)
 }
 
 pub const PendingDiskFlush = prefix_cache_types.PendingDiskFlush;
-pub const DflashSnap = prefix_cache_types.DflashSnap;
-pub const DflashCommit = prefix_cache_types.DflashCommit;
-pub const DflashTarget = prefix_cache_types.DflashTarget;
+pub const SpecSnap = prefix_cache_types.SpecSnap;
+pub const SpecCommit = prefix_cache_types.SpecCommit;
+pub const SpecTarget = prefix_cache_types.SpecTarget;
 pub const EvictionReport = prefix_cache_types.EvictionReport;
 
 /// One model's hot cache as a connection thread may know it, published by the inference thread
@@ -254,7 +254,7 @@ pub const HotPrefixCache = struct {
     /// working KV; false keeps reusable prefixes only on the SSD tier (or in `.seats` when
     /// `seats_ram_enabled` is true).
     ram_enabled: bool = true,
-    /// True when RAM prefix retention is backed by parked model seats (`.seats`, e.g. served Hy4-Flash)
+    /// True when RAM prefix retention is backed by parked model seats (`.seats`)
     /// rather than detached copies in `entries`. `ram_enabled` stays false so `entries` holds 0 copies.
     seats_ram_enabled: bool = false,
     /// Byte cap enforced over parked seats when `seats_ram_enabled` is true (0 = uncapped).
@@ -553,7 +553,6 @@ pub const HotPrefixCache = struct {
 
     // ── Lookup, Restore & Digests (prefix_cache_index.zig) ──
     pub const restoreSpecSnap = prefix_cache_index.restoreSpecSnap;
-    pub const restoreDflash = prefix_cache_index.restoreDflash;
     pub const restoreMtp = prefix_cache_index.restoreMtp;
     pub const diskRestoreSpec = prefix_cache_index.diskRestoreSpec;
     pub const highestCheckpointAtOrBelow = prefix_cache_index.highestCheckpointAtOrBelow;
@@ -899,7 +898,7 @@ test "HotPrefixCache: insert path enforces ssm_checkpoint_max and keepNewestChec
         for (cps, 0..) |*cp, i| {
             cp.* = try trunk_mod.captureSsmCheckpoint(testing.allocator, &src, 100 + i * 100, cpu);
         }
-        _ = try hc.commitWithSsm(&cache, &tokens, false, cps, null, null);
+        _ = try hc.commitWithSsm(&cache, &tokens, false, cps, null);
         const kept = hc.entries.items[0].ssm_checkpoints.?;
         try testing.expectEqual(@as(usize, 2), kept.len);
         try testing.expectEqual(@as(usize, 100), kept[0].pos);
@@ -952,7 +951,7 @@ test "HotPrefixCache: commit insert path tracks ssm_checkpoints_cap on OOM compa
     // Allow `tokens_owned = dupe(...)` to succeed, then fail `boundCheckpointListCapAlloc`'s
     // scratch list so `commit()` compacts `eff_cps` in place and preserves `ssm_checkpoints_cap`.
     failing.fail_index = failing.alloc_index + 1;
-    const status = try hc.commitWithSsm(&cache, &tokens, false, cps, null, null);
+    const status = try hc.commitWithSsm(&cache, &tokens, false, cps, null);
     try testing.expectEqual(CommitStatus{ .ok = tokens.len }, status);
     try testing.expectEqual(@as(usize, 1), hc.entries.items.len);
     const e = &hc.entries.items[0];

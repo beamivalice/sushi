@@ -142,7 +142,7 @@ pub fn getGdnKernel(vector_gate: bool) !mlx.mlx_fast_metal_kernel {
 // MATERIALIZES a [heads, chunk, total_kv] bf16 score tensor per layer: 256
 // (a head_dim 256 trunk — 26.8 GB/layer at a 102K prompt,
 // the long-context OOM class commit 7550895 budgeted around), and the
-// asymmetric 192/128 that mimo_v2's global layers and MLA score at (32 GiB at
+// asymmetric 192/128 that MLA and asymmetric-K/V layers score at (32 GiB at
 // a 512k prompt). `BDK`/`BDV` are the two widths; see `fusedPdDims`. This kernel started as a
 // faithful self-contained port of MLX's steel attention (FA-2 online
 // softmax, float32 accumulation, exp2 softmax) specialized to BD=256; the
@@ -150,7 +150,7 @@ pub fn getGdnKernel(vector_gate: bool) !mlx.mlx_fast_metal_kernel {
 // — see the geometry comment above ATTN_PD_KERNEL_SOURCE) are our own,
 // picked by micro-bench sweep. An optional sliding-window band covers
 // sliding-window layers ("array" mask during prefill) too, and an optional
-// per-head sink column mimo_v2's sliding layers. The score tensor
+// per-head sink column for sliding-window layers. The score tensor
 // never exists — O(tile) working memory — so the three prefill OOM guards
 // (prefill_plan.boundedPrefillChunk / prefillEvalCadence / server.prefillMemoryNeeded)
 // drop their score term via `prefillHeadDimFused` when this kernel is active.

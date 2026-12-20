@@ -617,8 +617,8 @@ fn buildPrefix(comptime tag: meta.Tag, comptime Mod: type, comptime host_only: b
             }
         }.call else null,
         .restore_disk = if (has_state and pt.restore_disk != null) &struct {
-            fn call(hc: *pc.HotPrefixCache, d: *kv_disk_cache.DiskTier, raw: *anyopaque, kc: *KVCache, ram_eff: usize, ids: []const u32, tools: bool, ml: kv_disk_cache.MediaLimits, dt: ?pc.DflashTarget, st: mlx.mlx_stream) ?pc.LookupResult {
-                return pt.restore_disk.?(hc, d, @ptrCast(@alignCast(raw)), kc, ram_eff, ids, tools, ml, dt, st);
+            fn call(hc: *pc.HotPrefixCache, d: *kv_disk_cache.DiskTier, raw: *anyopaque, kc: *KVCache, ram_eff: usize, ids: []const u32, tools: bool, ml: kv_disk_cache.MediaLimits, st: mlx.mlx_stream) ?pc.LookupResult {
+                return pt.restore_disk.?(hc, d, @ptrCast(@alignCast(raw)), kc, ram_eff, ids, tools, ml, st);
             }
         }.call else null,
         .restore_entry = if (has_state and pt.restore_entry != null) &struct {

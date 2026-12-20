@@ -84,7 +84,7 @@ pub const PackedRecruitCtx = struct {
 pub const ModelRuntime = struct {
     /// Active (most recently loaded) resident model, null when headless or unloaded.
     entry: ?*LoadedModel = null,
-    /// Active model's DFlash drafter block size (0 when no drafter is bound).
+    /// Active model's drafter block size (0 when no drafter is bound).
     drafter_block_size: u32 = 0,
     /// Borrowed drafter path from the active `LoadedModel` (empty when unbound).
     drafter_path: []const u8 = "",

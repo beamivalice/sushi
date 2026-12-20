@@ -31,7 +31,6 @@ const MediaLimits = types.MediaLimits;
 const Match = types.Match;
 const HybridMatch = types.HybridMatch;
 const RingMatch = types.RingMatch;
-const SpecKind = types.SpecKind;
 const SpecMeta = types.SpecMeta;
 const Growth = types.Growth;
 const specGrowth = types.specGrowth;
@@ -1500,22 +1499,18 @@ pub fn joinSegmentsFromFs(
     return out;
 }
 
-/// Load one persisted spec snapshot from `fs` for entry `e` (caller has already drained `e`).
+/// Load the persisted MTP spec snapshot from `fs` for entry `e` (caller has already drained `e`).
 pub fn loadSpecSnapFromFs(
     allocator: std.mem.Allocator,
     fs: *const kv_disk_fs.Fs,
     root: []const u8,
     arrays_on: ?mlx.mlx_stream,
     e: *const IndexEntry,
-    which: SpecKind,
     expected_layers: usize,
     target_config: kv_quant.KVQuantConfig,
     allow_kv_in_kvp: bool,
 ) ?LoadedSpecSnap {
-    const meta = (switch (which) {
-        .dflash => e.spec_dflash,
-        .mtp => e.spec_mtp,
-    }) orelse return null;
+    const meta = e.spec_mtp orelse return null;
     if (meta.layers != expected_layers) return null;
     const step_i = std.math.cast(c_int, meta.step) orelse return null;
     if (!std.meta.eql(meta.quant, target_config)) {
@@ -1534,7 +1529,7 @@ pub fn loadSpecSnapFromFs(
     defer allocator.free(path);
     var loaded = fs.loadTensors(path, cpu) catch return null;
     defer loaded.deinit();
-    if (which == .mtp and e.spec_segs.len > 0) {
+    if (e.spec_segs.len > 0) {
         const ratio: u32 = if (meta.head) |h| @intCast(@max(h.ratio, 1)) else 1;
         const joined = joinSegmentsFromFs(allocator, fs, root, &loaded, e.id, 'p', e.spec_segs.len, specGrowth, ratio, cpu) orelse {
             log.info("  [disk-cache] spec sidecar declined (a segment is unreadable)\n", .{});
@@ -1544,10 +1539,7 @@ pub fn loadSpecSnapFromFs(
         loaded = joined;
     }
 
-    const prefix: []const u8 = switch (which) {
-        .dflash => "d",
-        .mtp => "m",
-    };
+    const prefix: []const u8 = "m";
     if (!specStampMatches(&loaded, prefix, meta)) {
         log.info("  [disk-cache] spec sidecar declined (stamp mismatch)\n", .{});
         return null;
@@ -1643,7 +1635,7 @@ pub fn loadSpecSnapFromFs(
             // retires its dense KV tensors to `e<id>.kvp` while keeping its QSA history & marks
             // in `spec.safetensors`; allow `count == 0` so `adoptSpecHead` + `restoreKvOffloadSidecar`
             // restore the full MTP head instead of starting blind.
-            if (!(allow_kv_in_kvp and which == .mtp and meta.head != null)) {
+            if (!(allow_kv_in_kvp and meta.head != null)) {
                 snap.deinit();
                 return null;
             }
@@ -2271,15 +2263,15 @@ pub fn Ops(comptime DiskTier: type, comptime prefix_arch: type) type {
             return dec.cp;
         }
 
-        /// Load one persisted spec snapshot as a transient `KVCacheSnapshot` the
+        /// Load the persisted MTP spec snapshot as a transient `KVCacheSnapshot` the
         /// caller restores from and then deinits. Best-effort in every direction.
-        pub fn loadSpecSnap(self: *DiskTier, idx: usize, which: SpecKind, expected_layers: usize, target_config: kv_quant.KVQuantConfig) ?LoadedSpecSnap {
+        pub fn loadSpecSnap(self: *DiskTier, idx: usize, expected_layers: usize, target_config: kv_quant.KVQuantConfig) ?LoadedSpecSnap {
             // Best-effort sidecar load: drop any MLX error latch this call raises so the caller's turn stays healthy.
             const had_error = mlx.errorPending();
             defer mlx.dropLatchedErrorUnless(had_error);
             index.drainEntry(self, self.entries.items[idx].id);
             const e = &self.entries.items[idx];
-            return loadSpecSnapFromFs(self.allocator, &self.fs, self.root, self.arrays_on, e, which, expected_layers, target_config, self.kvp_required);
+            return loadSpecSnapFromFs(self.allocator, &self.fs, self.root, self.arrays_on, e, expected_layers, target_config, self.kvp_required);
         }
 
         pub fn joinSegments(

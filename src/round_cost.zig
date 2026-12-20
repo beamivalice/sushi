@@ -9,7 +9,7 @@
 //! MLX — the generator feeds it and reads it, the fitted surface is the
 //! cold-start prior.
 //!
-//! Width = drafts per round (MTP depth m; DFlash block_size - 1; 0 = serial).
+//! Width = drafts per round (MTP depth m; block drafter width; 0 = serial).
 //! Buckets = KV length at the round, on the layout's grid (`Layout`).
 //! Each cell holds an EMA of round ms AND an EMA of emitted tokens — cost is
 //! never stored without the tokens it bought.
@@ -23,7 +23,7 @@ const io_util = @import("io_util.zig");
 const metallib_path = @import("metallib_path.zig");
 const depth_bounds = @import("mtp_depth_bounds.zig");
 
-/// Drafts per round the table covers (MTP depth <= 8, a DFlash block up to 16); index 0 is serial.
+/// Drafts per round the table covers (MTP depth <= 8, block drafters up to 16); index 0 is serial.
 pub const MAX_WIDTH: u32 = 16;
 /// KV buckets. The long grid splits the old unbounded `32k+` cell at 64k/128k/256k; the
 /// full-attention grid goes on to 512k and 768k.

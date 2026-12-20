@@ -985,7 +985,7 @@ fn outstandingForLedger(sch: *const Scheduler, cand_ledger: ?*const @import("bil
 }
 
 /// What a live slot was admitted to allocate and has not: its commitment less its resident
-/// cache. A DFlash2 slot reserves its capacity after prefill, so its share drains at once.
+/// cache. A slot that reserves capacity up front drains its share at once.
 pub fn outstandingGrowth(commit: u64, resident: u64) u64 {
     return commit -| resident;
 }
@@ -1175,7 +1175,7 @@ test "the pad-waste cap reads the arch's TRUE attention KV length, not cache.ste
     try testing.expectEqualSlices(u32, &[_]u32{ 1_000, 1_000, 60_000 }, &kv_lens);
 
     // Every other hybrid keeps `cache.step` (the cap stays dead there, pending a multi-stream measurement).
-    for ([_][]const u8{ "mimo_v2", "glm5_next", "not_a_served_arch" }) |mt| {
+    for ([_][]const u8{ "step5_vl", "not_a_served_arch" }) |mt| {
         var cfg = model_mod.ModelConfig{ .model_type = mt };
         for (caches[0..]) |*c| try testing.expectEqual(@as(u32, 0), batchKvLenOf(c, &cfg));
     }
@@ -1306,7 +1306,7 @@ test "a staggered admission waits for the growth an earlier request was admitted
             return .{ .needed = 9 * gb, .available = available, .commit = 6 * gb };
         }
     };
-    var cfg = ModelConfig{ .model_type = "glm5_next" };
+    var cfg = ModelConfig{ .model_type = "unserved_arch" };
     var xfm: Trunk = undefined;
     var model: LoadedModel = undefined;
     model.config = &cfg;
@@ -1386,7 +1386,7 @@ test "a request held beside the siblings admitted in its tick says what they wer
         log.closeFile();
         _ = std.c.unlink(path);
     }
-    var cfg = ModelConfig{ .model_type = "glm5_next" };
+    var cfg = ModelConfig{ .model_type = "unserved_arch" };
     var xfm: Trunk = undefined;
     var model: LoadedModel = undefined;
     model.id = "m";
@@ -1435,7 +1435,7 @@ test "a request held beside the siblings admitted in its tick says what they wer
 test "a commitment is released as the cache allocates it" {
     try testing.expectEqual(@as(u64, 6), outstandingGrowth(6, 0));
     try testing.expectEqual(@as(u64, 2), outstandingGrowth(6, 4));
-    // A DFlash2 request reserves its whole capacity after prefill.
+    // A slot that reserves its whole capacity up front drains its share at once.
     try testing.expectEqual(@as(u64, 0), outstandingGrowth(6, 6));
     try testing.expectEqual(@as(u64, 0), outstandingGrowth(6, 7));
 }
@@ -1945,7 +1945,7 @@ test "memoryAdmitCount omits ledger-reserved prefilling slots for same-ledger ca
     model_ledger.prefix_cache = null;
     model_ledger.mtp = null;
 
-    var cfg_other = ModelConfig{ .model_type = "mimo_v2", .num_hidden_layers = 0 };
+    var cfg_other = ModelConfig{ .model_type = "unserved_arch", .num_hidden_layers = 0 };
     var model_other: model_registry_mod.LoadedModel = undefined;
     model_other.config = &cfg_other;
     model_other.handle = null;
@@ -2220,7 +2220,7 @@ test "admitsWithinMemoryPerBill and memoryAdmitCount partition live_company, out
     lm_a.handle = null;
     lm_a.prefix_cache = null;
 
-    var cfg_b = ModelConfig{ .model_type = "mimo_v2", .max_position_embeddings = 65536 };
+    var cfg_b = ModelConfig{ .model_type = "unserved_arch", .max_position_embeddings = 65536 };
     var lm_b: model_registry_mod.LoadedModel = undefined;
     lm_b.id = "model-b";
     lm_b.config = &cfg_b;

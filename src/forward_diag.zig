@@ -266,7 +266,7 @@ test "moe dump waits for a real forward before writing tensors" {
     moeDumpTensor(s, "x", 1, a);
     try expectError(error.FileNotFound, tmp.dir.openFile(t.io, "L01_x_1_2_2.f32", .{}));
 
-    const config = ModelConfig{ .model_type = "mimo_v2", .num_hidden_layers = 3, .first_k_dense_replace = 1 };
+    const config = ModelConfig{ .model_type = "synthetic_moe", .num_hidden_layers = 3, .first_k_dense_replace = 1 };
     const forward = struct {
         fn run(cfg: ModelConfig, stream: mlx.mlx_stream, x: mlx.mlx_array) void {
             const dumping = moeDumpBeginForward();

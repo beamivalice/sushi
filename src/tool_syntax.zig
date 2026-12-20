@@ -425,7 +425,7 @@ fn invokeValueEndAt(text: []const u8, from: usize, at: usize) ?usize {
     return null;
 }
 
-// ── GLM / Hy4 <arg_value> boundaries ──
+// ── <arg_value> boundaries ──
 
 /// The `</arg_value>` that ends the value starting at `val_start`: the first the next key or the call's close
 /// follows (a value may spell any tag, its own close included); with none, the first close.

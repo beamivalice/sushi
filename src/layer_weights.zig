@@ -1171,7 +1171,7 @@ pub fn loadSwitchMlpBank(weights: *const Weights, buf: *[256]u8, prefix: []const
 /// all of `weights.map` per layer, and updating grouped views directly from captured value pointers.
 pub fn loadSwitchMlpBankIndexed(weights: *const Weights, buf: *[256]u8, prefix: []const u8, layer: u32, exl3: bool, config: *const ModelConfig, s: mlx.mlx_stream, exl3_index: ?*const Exl3LayerIndex) !SwitchMlpBank {
     if (exl3) {
-        // The experts' own width (`expertGeometry`): Hy4-Flash's run in a latent narrower than the model.
+        // The experts' own width (`expertGeometry`).
         var plan = sushi_exl3.GroupLayout.init(config.expertGeometry().hidden, config.moe_intermediate_size, config.expert_quant_rate);
         plan.rates = config.expert_quant_rates;
         var groups: [sushi_exl3.group_layout.max_groups]sushi_exl3.Bank = undefined;
@@ -1934,7 +1934,7 @@ test "imatrix capture on the streamed QUANTIZED MoE path keys the routing's glob
     var xfm: Trunk = undefined;
     xfm.s = s;
     xfm.config = .{
-        .model_type = "mimo_v2",
+        .model_type = "synthetic_moe",
         .num_experts = @intCast(experts),
         .num_experts_per_tok = @intCast(topk),
         .hidden_size = hidden,

@@ -42,8 +42,7 @@ test "cooler contract: a wide forward that reads out every row's logits, as `sus
             {
                 var cfg = try contract.prepareConfig(C, dir, true);
                 defer cfg.deinit(testing.allocator);
-                // On the ledger a wide forward runs in the region its load measured (`hy4 plan: a prefill chunk of every
-                // width ... runs in the region its load measured`); a `sushi kld` load is off the ledger and uncapped.
+                // On the ledger a wide forward runs in the region its load measured; a `sushi kld` load is off the ledger and uncapped.
                 try contract.requirePoolCap(&cfg);
             }
             const ld = try heldLoad(C, dir);

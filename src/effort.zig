@@ -6,8 +6,7 @@ const testing = std.testing;
 
 /// The engine's thinking-effort vocabulary. Each served arch accepts a subset
 /// (`effortArms`); a word outside it is refused. `selectEffortPick` folds Qwen
-/// `high`/`max` to `xhigh`, GLM `medium` to `high` and `xhigh` to `max`, and
-/// MiMo's thinking words to `on` (that fold is silent).
+/// `high`/`max` to `xhigh` and Qwen4 `medium` to `high` and `max` to `xhigh`.
 pub const Effort = enum { off, on, minimal, low, medium, high, xhigh, max };
 
 /// Explicit --think default for serving, CLI and later model loads.
@@ -149,7 +148,7 @@ pub const Row = struct { offered: bool, sends: Sends = .none, cap: ?i32 = null, 
 pub const Table = struct {
     rows: [table_words.len]Row,
     default: Effort,
-    /// Words outside the table a request may still name, each served at an offered row's arm (Hy4: minimal takes
+    /// Words outside the table a request may still name, each served at an offered row's arm (e.g. `minimal` taking `low`).
     /// low's, on takes high's); they follow that row as merged, operator edits included.
     aliases: []const Alias = &.{},
 
@@ -508,7 +507,7 @@ pub fn fileDefaultIn(snap: *const Snapshot, model_type: []const u8) ?Effort {
     return snap[@backingInt(Family.of(model_type) orelse return null)].default;
 }
 
-/// `none` is an alias of off. `minimal` is listed only where a table aliases it (Hy4-Flash: to `low`); inherited
+/// `none` is an alias of off. `minimal` is listed only where a table aliases it; inherited
 /// arches keep its legacy budget (`responses.effortBudget`).
 pub fn parseEffort(word: []const u8) ?Effort {
     if (std.mem.eql(u8, word, "none")) return .off;
@@ -630,47 +629,15 @@ test "selectEffort: Qwen high and max re-route to xhigh; other unknowns stay ref
     try testing.expectEqual(@as(?Effort, .xhigh), selectEffort(qwen, .max));
     try testing.expectEqual(@as(?Effort, .xhigh), selectEffort(qwen, .xhigh));
     try testing.expectEqual(@as(?Effort, null), selectEffort(qwen, .minimal));
-    const glm = effortArms("glm5_next") orelse return;
-    try testing.expectEqual(@as(?Effort, .high), selectEffort(glm, .high));
-    try testing.expectEqual(@as(?Effort, .max), selectEffort(glm, .max));
-    try testing.expectEqual(@as(?Effort, .high), selectEffort(glm, .medium));
-    try testing.expectEqual(@as(?Effort, .max), selectEffort(glm, .xhigh));
-    const mimo = effortArms("mimo_v2") orelse return;
-    try testing.expectEqual(@as(?Effort, .on), selectEffort(mimo, .high));
-    try testing.expectEqual(@as(?Effort, .on), selectEffort(mimo, .max));
-    try testing.expectEqual(@as(?Effort, .off), selectEffort(mimo, .off));
 }
 
-test "selectEffort: GLM medium re-routes to high and xhigh to max; other missing words stay refused" {
-    const glm = effortArms("glm5_next") orelse return;
-    try testing.expectEqual(@as(?Effort, .high), selectEffort(glm, .medium));
-    try testing.expectEqual(@as(?Effort, .max), selectEffort(glm, .xhigh));
-    try testing.expectEqual(Effort.medium, selectEffortPick(glm, .medium).?.rerouted_from.?);
-    try testing.expectEqual(Effort.xhigh, selectEffortPick(glm, .xhigh).?.rerouted_from.?);
-    try testing.expect(selectEffortPick(glm, .high).?.rerouted_from == null);
-    try testing.expect(selectEffortPick(glm, .max).?.rerouted_from == null);
-    try testing.expect(selectEffort(glm, .off) == null);
-    try testing.expect(selectEffort(glm, .minimal) == null);
-    try testing.expect(selectEffort(glm, .on) == null);
-    const mimo = effortArms("mimo_v2") orelse return;
-    try testing.expect(selectEffortPick(mimo, .medium).?.rerouted_from == null);
-    try testing.expect(selectEffortPick(mimo, .xhigh).?.rerouted_from == null);
-}
-
-test "selectEffortPick: only Qwen high and max carry a re-route; MiMo's on-fold stays quiet" {
+test "selectEffortPick: Qwen high and max carry a re-route notice" {
     const qwen = effortArms("qwen4_exp") orelse return;
     const high = selectEffortPick(qwen, .high).?;
     try testing.expectEqual(Effort.xhigh, high.effort);
     try testing.expectEqual(Effort.high, high.rerouted_from.?);
     try testing.expect(selectEffortPick(qwen, .xhigh).?.rerouted_from == null);
     try testing.expect(selectEffortPick(qwen, .minimal) == null);
-    const mimo = effortArms("mimo_v2") orelse return;
-    try testing.expect(selectEffortPick(mimo, .max).?.rerouted_from == null);
-    try testing.expectEqual(Effort.on, selectEffortPick(mimo, .max).?.effort);
-    const glm = effortArms("glm5_next") orelse return;
-    try testing.expect(selectEffortPick(glm, .high).?.rerouted_from == null);
-    try testing.expectEqual(Effort.max, selectEffortPick(glm, .xhigh).?.effort);
-    try testing.expectEqual(Effort.xhigh, selectEffortPick(glm, .xhigh).?.rerouted_from.?);
     const notice = try formatEffortRerouteNotice(testing.allocator, "Qwen3.8-Flash-Next", .high, .xhigh);
     defer testing.allocator.free(notice);
     try testing.expectEqualStrings("Qwen3.8-Flash-Next has no `high` effort; served at `xhigh`", notice);
@@ -686,10 +653,6 @@ test "effort table: the built-in tables are the arms each family served before t
         const before = effortArms(@tagName(f)).?;
         try testing.expectEqual(before.len, arms.len);
         for (arms.slice(), before) |a, b| try testing.expectEqualDeep(b, a);
-    }
-    if (effortArms("mimo_v2")) |fixed| {
-        try testing.expect(Family.of("mimo_v2") == null);
-        try testing.expectEqual(fixed.len, servedArms("mimo_v2").?.len);
     }
     try testing.expect(servedArms("not_a_served_arch") == null);
 }
@@ -873,12 +836,6 @@ test "effort table: only the built-in folds fold; a file's offered false refuses
     var d: Edits = .{};
     d.rows[rowIndex(.medium).?].offered = false;
     try testing.expect(resolve(merge(.deepseek_v41, d).offeredArms().slice(), .medium) == null);
-    // MiMo's on-fold stays quiet (when built).
-    if (effortArms("mimo_v2")) |mimo_arms| {
-        const mimo = resolve(mimo_arms, .high).?;
-        try testing.expectEqual(Effort.on, mimo.arm.effort);
-        try testing.expect(mimo.rerouted_from == null);
-    }
 }
 
 fn armsText(a: std.mem.Allocator, arms: []const EffortArm) ![]u8 {

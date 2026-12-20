@@ -346,7 +346,7 @@ pub const ModelConfig = struct {
     /// resident), or a resident load whose arch reads the head from the pack (`arch_load.shipsHead`).
     stream_mtp_head: bool = false,
     expert_layout: expert_quant.Layout = .bf16_fused,
-    /// The routed experts' input width when it is not `hidden_size` (Hy4-Flash's run in a 1,536-wide latent); 0 is
+    /// The routed experts' input width when it is not `hidden_size`; 0 is
     /// `hidden_size`.
     expert_hidden: u32 = 0,
     /// The fused BF16 banks' name prefix when it is not Qwen's (`expert_store.Geometry.fused_prefix`).
@@ -860,8 +860,7 @@ pub const ModelConfig = struct {
     }
 
     /// Dense bf16 bytes ONE token of layer `li`'s K and V occupy. Only correct
-    /// to bill per layer on an arch whose layers really differ (mimo_v2's
-    /// global/sliding split); `kvBytesPerToken` keeps the uniform formula
+    /// to bill per layer on an arch whose layers really differ; `kvBytesPerToken` keeps the uniform formula
     /// everywhere else so no arch's number moves without its bytes moving.
     pub fn layerKvBytes(self: *const ModelConfig, li: u32) u64 {
         if (self.fact("latent_kv")) return if (self.isKvPerTokenLayer(li)) @as(u64, self.mla_kv_lora_rank) * 2 else 0;

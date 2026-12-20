@@ -22,11 +22,9 @@ BASE=$SUSHI_URL
 WORK=$(mktemp -d /tmp/mtp_adaptive.XXXXXX)
 trap 'rm -rf "$WORK"' EXIT
 
-# The vote starts at 32k of KV, and at 64k on MiMo (MTP_ADAPTIVE_MIN_KV_MIMO): the prompt must clear it.
-case "$SUSHI_ARCH" in
-    mimo_v2) LONG_CHARS="${LONG_CHARS:-330000}"; PROMPT_TOKENS_MIN="${PROMPT_TOKENS_MIN:-66000}" ;;
-    *)       LONG_CHARS="${LONG_CHARS:-165000}"; PROMPT_TOKENS_MIN="${PROMPT_TOKENS_MIN:-30000}" ;;
-esac
+# The vote starts at 32k of KV: the prompt must clear it.
+LONG_CHARS="${LONG_CHARS:-165000}"
+PROMPT_TOKENS_MIN="${PROMPT_TOKENS_MIN:-30000}"
 # Long enough that the long cells run tens of speculative rounds: the price
 # window is 16 rounds and the serial cell needs MIN_SAMPLES ticks.
 MAX_TOKENS=200

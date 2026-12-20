@@ -487,7 +487,7 @@ pub fn logOneSessionAsk(ask: u64, ctx_tokens: u64, one: OneSession) void {
 /// the KV rows at the served width, the one pooled QSA history the entry writes, and the MTP head's KV
 /// and history where the head is on. Execution state (the QSA score bank) is
 /// RAM-only and never enters it. A recurrent state is kept on every `POINT_GRID` tokens, so its share per token
-/// is billed; DFlash2's window and MiMo's rings are fixed per entry.
+/// is billed; fixed per-entry sidecars are excluded.
 pub fn diskBytesPerToken(config: *const model_mod.ModelConfig, kv_bits: u64) u64 {
     if (billingOf(config).disk_token_bytes) |f| if (f(config, kv_bits)) |bytes| return bytes;
     const points = (config.ssmCheckpointBytes() +| kv_disk_cache.POINT_GRID - 1) / kv_disk_cache.POINT_GRID;
@@ -644,7 +644,7 @@ pub fn admissionAvailable(total_limit: u64, active_mem: u64) u64 {
     return total_limit -| active_mem;
 }
 
-/// FP8 experts compute from bf16 copies of a layer's routed slots (`glm5_stream.fp8Routed`): at most
+/// FP8 experts compute from bf16 copies of a layer's routed slots: at most
 /// every expert, plus the gathered codes when the routed slots of a cache slab are not contiguous.
 pub fn fp8ExpertScratchBytes(layout: expert_plan.quant.Layout, geometry: expert_plan.Geometry) u64 {
     if (layout != .fp8_individual) return 0;
@@ -918,11 +918,10 @@ pub const WarmPrefix = struct {
     /// is copied whole by the first append, so crediting it is an under-bill.
     will_donate: bool = false,
     mtp_on: bool = false,
-    /// KDA checkpoints a GLM request keeps for the prefix cache. Only the inference thread's
+    /// Recurrent checkpoints a request keeps for the prefix cache. Only the inference thread's
     /// admission pass bills them, and it keeps fewer rather than refuse.
     checkpoints: u32 = 0,
-    /// The prefill moves each checkpoint to SSD as it is produced and frees the RAM copy, so at most
-    /// `glm5_prefix.checkpoint_ram_held` states are in RAM at once.
+    /// The prefill moves each checkpoint to SSD as it is produced and frees the RAM copy.
     released: bool = false,
     /// The request takes a thought point mid-decode: one more checkpoint state, held to its commit.
     thought: bool = false,

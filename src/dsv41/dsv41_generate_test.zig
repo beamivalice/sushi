@@ -1816,7 +1816,7 @@ test "dsv41 generator: the restore point behind a thought's closer, written mid-
         defer all.deinit(a);
         try all.appendSlice(a, &prompt);
         try all.appendSlice(a, gen.generated_ids.items);
-        const st = try hc.commitWithRing(&cache, all.items, false, 0, 0, null, null, null, null, prompt.len, .{});
+        const st = try hc.commitWithRing(&cache, all.items, false, 0, 0, null, null,  null, prompt.len, .{});
         try testing.expect(st == .disk_only);
         hc.flushPendingDisk(s);
         hc.disk.?.drainWriter();
@@ -4807,7 +4807,7 @@ test "dsv41 engine: a write-through or a restore that fails and is handled leave
         cps[0] = (try dsv41_prefix.captureCheckpoint(a, &fx.xfm, &ctx, point, true)).?;
         dsv41_prefix.writeThroughDsv41(&hc, m, ctx.cache, prompt[0..point], false, .{}, cps, .chunk);
         try dsv41_prefix.markRows(ctx.cache, @import("dsv41_model.zig").stateStream(m));
-        _ = try hc.commitWithState(ctx.cache, prompt[0..point], false, 0, cps, null, null);
+        _ = try hc.commitWithState(ctx.cache, prompt[0..point], false, 0, cps,  null);
         hc.flushPendingDisk(fx.xfm.s);
         hc.disk.?.drainWriter();
         try testing.expectEqual(@as(usize, 1), hc.disk.?.entryCount());
@@ -4887,7 +4887,7 @@ test "dsv41 engine: a Cooler load writes a restore point to the SSD tier and res
         dsv41_prefix.writeThroughDsv41(&hc, m, ctx.cache, prompt[0..point], false, .{}, cps, .chunk);
         try testing.expect(cps[0].isReleased());
         try testing.expect(hc.disk.?.points_hold_state);
-        _ = try hc.commitWithState(ctx.cache, prompt[0..point], false, 0, cps, null, null);
+        _ = try hc.commitWithState(ctx.cache, prompt[0..point], false, 0, cps,  null);
         hc.flushPendingDisk(fx.xfm.s);
         hc.disk.?.drainWriter();
         asked[0] = try c.end("a 512-row restore point written to the SSD tier");
@@ -6085,7 +6085,7 @@ test "dsv41 engine: a RAM entry restored twice on a Cooler load continues like c
     var cache = try KVCache.initWithConfig(a, m.cfg.layers, dense);
     defer cache.deinit();
     cache.step = first.len;
-    _ = try hc.commitWithState(&cache, first, false, 0, try cps.toOwnedSlice(a), null, null);
+    _ = try hc.commitWithState(&cache, first, false, 0, try cps.toOwnedSlice(a),  null);
     var next: [40]u32 = undefined;
     partingPrompt(fx, first, &next);
     var cold = try coldContinue(a, fx, &next);

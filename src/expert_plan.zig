@@ -754,7 +754,7 @@ test "expert stream: a rate-grouped load makes its union workspace only where th
         // A workspace the bill prices none of is never made at the load.
         if (servedShape(g, grouped).union_sets == 0) try t.expect(!makesGroupedUnion(g, resident));
     };
-    // Hy4's streamed STQ load routes within its pools: no workspace, where one of every kept expert used to be made unbilled.
+    // A streamed STQ load routes within its pools: no workspace, where one of every kept expert used to be made unbilled.
     try t.expect(!makesGroupedUnion(within, false));
     try t.expect(makesGroupedUnion(wide, false));
     try t.expect(!makesGroupedUnion(wide, true));

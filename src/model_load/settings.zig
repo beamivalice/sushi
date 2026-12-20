@@ -361,7 +361,7 @@ pub fn coldLoadVision(config: *const ModelConfig, streamed: bool) bool {
 }
 
 /// Clears `keeps_tower` across the load's live `ModelConfig` copies when `VisionEncoder.init` degrades on
-/// `error.MissingVisionWeights` so ledger planning (`Hy4TowerUnbilled`) and tower billing match `vision_ptr == null`.
+/// `error.MissingVisionWeights` so ledger planning and tower billing match `vision_ptr == null`.
 pub fn clearMissingVisionTower(config: *ModelConfig, trunk_config: *ModelConfig) void {
     config.keeps_tower = false;
     trunk_config.keeps_tower = false;
@@ -536,8 +536,6 @@ test "a drafting head streams beside the experts only for the layouts its arch r
     const rows = [_]struct { model_type: []const u8, exl3: bool, mxfp4_w123: bool }{
         .{ .model_type = "qwen4_exp", .exl3 = true, .mxfp4_w123 = false },
         .{ .model_type = "deepseek_v41", .exl3 = true, .mxfp4_w123 = true },
-        .{ .model_type = "mimo_v2", .exl3 = false, .mxfp4_w123 = false },
-        .{ .model_type = "glm5_next", .exl3 = false, .mxfp4_w123 = false },
     };
     for (rows) |r| {
         if (@import("../arch/vtable.zig").ofModelType(r.model_type) == null) continue;
@@ -1000,21 +998,21 @@ test "model_load/settings: loop launch flags refuse non-loop arches end-to-end, 
     const root = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
 
     // Non-loop arch: never probes baked adapter, refuses `--loop` via launchRefusal, ignores model-settings loop.
-    if (@import("../arch/vtable.zig").ofModelType("glm5_next") != null) {
-        var glm = ModelConfig{ .model_type = "glm5_next" };
-        stampLoopAvailability(io, &glm, root);
-        try testing.expect(!glm.loop.baked_available);
+    if (@import("../arch/vtable.zig").ofModelType("step5_vl") != null) {
+        var non_loop = ModelConfig{ .model_type = "step5_vl" };
+        stampLoopAvailability(io, &non_loop, root);
+        try testing.expect(!non_loop.loop.baked_available);
 
         server_state.shared().loop_flag = .{ .enabled = true, .loop_flag_given = true };
         var buf: [384]u8 = undefined;
-        const r = launchRefusal(&buf, &glm, null, 0, false) orelse return error.TestExpectedRefusal;
+        const r = launchRefusal(&buf, &non_loop, null, 0, false) orelse return error.TestExpectedRefusal;
         try testing.expectEqual(error.LaunchFlagUnsupported, r.err);
         try testing.expect(std.mem.indexOf(u8, r.line, "--loop") != null);
 
         server_state.shared().loop_flag = .{};
-        applyModelSettings(&glm, .{ .loop = true, .loop_depth = 3 });
-        try testing.expect(!glm.loop.spec.isRequested());
-        try testing.expect(arch_flags.settingsLoopIgnoredLine(&glm) != null);
+        applyModelSettings(&non_loop, .{ .loop = true, .loop_depth = 3 });
+        try testing.expect(!non_loop.loop.spec.isRequested());
+        try testing.expect(arch_flags.settingsLoopIgnoredLine(&non_loop) != null);
     }
 
     // Loop-capable arch: probes baked adapter, stamps resolved LoopSpec from model-settings.json and launch flags.

@@ -4,7 +4,7 @@
 //! never by a test; the bytes of every arm are asserted by the tests beside the folds. `shared.exl3_trunk_prefill` times
 //! one Flash-Next trunk projection at prefill width on the sorted GEMM and the decoded path against affine 8.
 //! `shared.read_bandwidth` and `shared.gemm_peak` measure the box's own ceilings: the GPU's sustained streaming read and
-//! MLX's dense matmul at Hy4-Flash's prefill shapes.
+//! MLX's dense matmul at representative prefill shapes.
 const std = @import("std");
 const mlx = @import("mlx.zig");
 const io_util = @import("io_util.zig");
@@ -30,11 +30,11 @@ pub const FoldArm = enum { separate, fused, routed_only };
 pub const shared_expert_fold: report.Bench = .{
     .name = "shared.shared_expert_fold",
     .scope = .shared,
-    .what = "one MoE layer with the shared expert separate, folded into the routed launches, and absent: qwen4 (one bank, rate groups; the shared expert affine8 or a 6-bit trellis trunk), glm5 (one bank), dsv41 (rate groups, layer 2); dsv41 also counts launches",
+    .what = "one MoE layer with the shared expert separate, folded into the routed launches, and absent: qwen4 (one bank, rate groups; the shared expert affine8 or a 6-bit trellis trunk), dsv41 (rate groups, layer 2); dsv41 also counts launches",
     .unit = .us,
     .steps = default_layers,
     .axes = &.{
-        .{ .name = "model", .values = &.{ "qwen4", "glm5", "dsv41" }, .numeric = false },
+        .{ .name = "model", .values = &.{ "qwen4", "dsv41" }, .numeric = false },
         .{ .name = "layout", .values = &.{ "bank", "grouped" }, .numeric = false },
         .{ .name = "shared", .values = &.{ "affine", "trellis" }, .numeric = false },
         .{ .name = "rows", .values = &.{ "1", "2", "3", "4", "6", "8" } },
@@ -419,20 +419,20 @@ fn runReadBandwidth(run: *report.Run) anyerror!void {
     }
 }
 
-// ---- shared.gemm_peak: MLX's dense matmul at Hy4-Flash's prefill shapes ----
+// ---- shared.gemm_peak: MLX's dense matmul at representative prefill shapes ----
 
 const GemmShape = struct { name: []const u8, out: usize, in: usize };
 
 const GEMM_SHAPES = [_]GemmShape{
     .{ .name = "square8192", .out = 8192, .in = 8192 },
-    .{ .name = "hy4_q_a", .out = 1024, .in = 3072 },
-    .{ .name = "hy4_q_b", .out = 16384, .in = 1024 },
-    .{ .name = "hy4_gate", .out = 16384, .in = 3072 },
-    .{ .name = "hy4_o", .out = 3072, .in = 16384 },
-    .{ .name = "hy4_kv_b", .out = 28672, .in = 512 },
-    .{ .name = "hy4_shared_gate", .out = 1536, .in = 3072 },
-    .{ .name = "hy4_shared_down", .out = 3072, .in = 1536 },
-    .{ .name = "hy4_expert", .out = 1536, .in = 1536 },
+    .{ .name = "mla_q_a", .out = 1024, .in = 3072 },
+    .{ .name = "mla_q_b", .out = 16384, .in = 1024 },
+    .{ .name = "mla_gate", .out = 16384, .in = 3072 },
+    .{ .name = "mla_o", .out = 3072, .in = 16384 },
+    .{ .name = "mla_kv_b", .out = 28672, .in = 512 },
+    .{ .name = "mla_shared_gate", .out = 1536, .in = 3072 },
+    .{ .name = "mla_shared_down", .out = 3072, .in = 1536 },
+    .{ .name = "mla_expert", .out = 1536, .in = 1536 },
 };
 
 const gemm_shape_names = blk: {
@@ -444,7 +444,7 @@ const gemm_shape_names = blk: {
 pub const gemm_peak: report.Bench = .{
     .name = "shared.gemm_peak",
     .scope = .shared,
-    .what = "MLX's dense matmul (x Wᵀ, the NAX tiles where the GPU has them) at Hy4-Flash's prefill shapes and a square 8192, bf16 and f16, as TFLOP/s",
+    .what = "MLX's dense matmul (x Wᵀ, the NAX tiles where the GPU has them) at representative prefill shapes and a square 8192, bf16 and f16, as TFLOP/s",
     .unit = .us,
     .steps = 8,
     .axes = &.{

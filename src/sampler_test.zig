@@ -1703,7 +1703,7 @@ test "no block decoder commits an argmax over a suppressed id" {
     // A row whose raw argmax is a padding id past the defined vocabulary, plus a
     // flagged special: both must lose to the best legal column. Run at the block
     // widths the committing decoders verify at (MTP and the gemma drafter `1 + m`,
-    // DFlash a whole block), so a per-position axis bug cannot hide. WHICH decoders
+    // block drafter), so a per-position axis bug cannot hide. WHICH decoders
     // are covered is a compile-time property: every commit site takes a
     // `CommittedArgmax`, and only `verifyArgmax` returns one.
     const allocator = testing.allocator;

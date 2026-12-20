@@ -586,7 +586,6 @@ pub fn restoreLookup(
         slot.vision_key,
         slot.media_start,
         slot.media_chain,
-        null,
         if (target == null or target.?.takes_mtp) (if (mtp_kv) |k| .{ .cache = k, .base_pos = &lk.mtp_base, .head = mtp_head } else null) else null,
         @intFromPtr(slot.raw),
         slot.skipPrefixCache(),

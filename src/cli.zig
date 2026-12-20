@@ -388,8 +388,7 @@ pub const freeRepoFiles = hf_pull.freeRepoFiles;
 pub const parseTreeJson = hf_pull.parseTreeJson;
 
 /// Chat-default file selection (mirrors the app's `FileSelection.chatDefault`):
-/// top-level files + the `mtp/` spec-decode sidecar + GLM's DFlash2 assistant
-/// folder (the one the loader auto-detects); repo housekeeping and demo assets
+/// top-level files + the `mtp/` spec-decode sidecar; repo housekeeping and demo assets
 /// are skipped.
 /// `pytorch_model.bin` / `pytorch_model-0000N-of-0000M.bin` — the HF torch
 /// weights that sit beside the safetensors copy. Shared rule with the app's
@@ -2154,7 +2153,7 @@ pub fn resolveReplApiKey(explicit: ?[]const u8) ?[]const u8 {
     return resolveReplApiKeyWithEnv(explicit, @import("server_state.zig").g_api_key, env_val);
 }
 
-/// The one switch for the prompt-lookup drafts in MTP rounds and GLM DFlash2; `--no-mtp` is a separate flag and never implies it.
+/// The one switch for prompt-lookup drafts in MTP rounds; `--no-mtp` is a separate flag and never implies it.
 pub fn isNoMtpLookupFlag(arg: []const u8) bool {
     return std.mem.eql(u8, arg, "--no-mtp-lookup");
 }

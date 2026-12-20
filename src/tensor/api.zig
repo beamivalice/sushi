@@ -1,6 +1,6 @@
 //! Native Sushi Cooler tensor API: zero-`mlx.zig`-import surface over `src/tensor/`
 //! (`core`, `ops`, `kernel`, `stock`, `quantized`, `gather_mm`, `sort`, `dtype_rule`, `route`)
-//! for Cooler-only architectures (`step5`, `hy4flash`).
+//! for Cooler architectures (`dsv41`, `qwen4`, `step5`, `mistral5`).
 //!
 //! Eliminates the `mlx.zig` impersonation seam (no `mlx_vector_string`, no heap-allocated
 //! `mlx_vector_array` wrappers, no `mlx_fast_metal_kernel_*` C FFI indirection, no global

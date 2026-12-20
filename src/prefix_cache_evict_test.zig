@@ -79,7 +79,7 @@ fn pcCommitHybridAt(hc: *HotPrefixCache, s: mlx.mlx_stream, base: u32, n: u32, p
         defer pcFreeHybrid(&src);
         cp.* = try trunk_mod.captureSsmCheckpoint(testing.allocator, &src, pos, s);
     }
-    _ = try hc.commitWithSsm(&cache, toks, false, cps, null, null);
+    _ = try hc.commitWithSsm(&cache, toks, false, cps,  null);
 }
 
 fn pcCommitPlain(hc: *HotPrefixCache, s: mlx.mlx_stream, base: u32, n: u32) !void {
@@ -148,7 +148,7 @@ test "HotPrefixCache: a byte-budget eviction trims the idle LRU entry to the res
     var restored = pcEmptySsm();
     defer pcFreeHybrid(&restored);
     var moe_off: usize = 0;
-    const hit = try hc.lookupAndRestore(&target, &moe_off, &restored, s, &prompt, false, 0, null, null);
+    const hit = try hc.lookupAndRestore(&target, &moe_off, &restored, s, &prompt, false, 0,  null);
     try testing.expectEqual(@as(usize, 512), hit.matched);
 }
 
@@ -301,7 +301,7 @@ test "HotPrefixCache: oversized entry trims to the longest prefix that fits (#33
     var dst = try KVCache.init(testing.allocator, 2);
     defer dst.deinit();
     var moe_off: usize = 0;
-    const res = try hc.lookupAndRestore(&dst, &moe_off, null, s, &toks, false, 0, null, null);
+    const res = try hc.lookupAndRestore(&dst, &moe_off, null, s, &toks, false, 0,  null);
     try testing.expect(!res.full_match);
     try testing.expectEqual(@as(usize, 400), res.matched);
     try testing.expectEqual(@as(usize, 400), dst.step);
@@ -381,7 +381,7 @@ test "HotPrefixCache: oversized hybrid entry trims to the highest checkpoint tha
     var hc = HotPrefixCache.initWithMem(testing.allocator, 4, budget);
     hc.ssm_checkpoint_max = 8;
     defer hc.deinit();
-    _ = try hc.commitWithSsm(&c1, &toks, false, cps, null, null);
+    _ = try hc.commitWithSsm(&c1, &toks, false, cps,  null);
 
     try testing.expectEqual(@as(usize, 1), hc.entryCount());
     const e = &hc.entries.items[0];
@@ -424,7 +424,7 @@ test "HotPrefixCache: a trim priced after its checkpoint shed is retained, then 
     hc.ssm_checkpoint_max = 8;
     hc.cp_thin = .min_span_recency;
     defer hc.deinit();
-    const status = try hc.commitWithSsm(&c1, &toks, false, cps, null, null);
+    const status = try hc.commitWithSsm(&c1, &toks, false, cps,  null);
     try testing.expectEqual(std.meta.Tag(CommitStatus).ok, std.meta.activeTag(status));
     try testing.expectEqual(@as(usize, 1), hc.entryCount());
     const e = &hc.entries.items[0];
@@ -458,7 +458,7 @@ test "HotPrefixCache: oversized hybrid entry with no checkpoint under budget dec
 
     var hc = HotPrefixCache.initWithMem(testing.allocator, 4, budget);
     defer hc.deinit();
-    _ = try hc.commitWithSsm(&c1, &toks, false, cps, null, null);
+    _ = try hc.commitWithSsm(&c1, &toks, false, cps,  null);
     try testing.expectEqual(@as(usize, 0), hc.entryCount());
     try testing.expectEqual(@as(u64, 0), hc.current_kv_bytes);
 }
@@ -512,9 +512,9 @@ test "HotPrefixCache: replace path sheds inherited checkpoints instead of evicti
     var hc = HotPrefixCache.initWithMem(testing.allocator, 4, budget);
     hc.ssm_checkpoint_max = 8;
     defer hc.deinit();
-    _ = try hc.commitWithSsm(&c1, toks[0..450], false, cps1, null, null);
+    _ = try hc.commitWithSsm(&c1, toks[0..450], false, cps1,  null);
     try testing.expectEqual(@as(usize, 1), hc.entryCount());
-    _ = try hc.commitWithSsm(&c2, &toks, false, cps2, null, null);
+    _ = try hc.commitWithSsm(&c2, &toks, false, cps2,  null);
 
     try testing.expectEqual(@as(usize, 1), hc.entryCount());
     const e = &hc.entries.items[0];
@@ -544,7 +544,7 @@ test "HotPrefixCache: a failed commit still frees the checkpoints it was handed 
     const cps = try testing.allocator.alloc(SSMCheckpoint, 1);
     cps[0] = .{ .pos = 4, .layers = try testing.allocator.alloc(trunk_mod.SSMCacheEntrySnapshot, 0) };
     var toks = [_]u32{ 1, 2, 3, 4, 5, 6, 7, 8 };
-    try expectError(error.OutOfMemory, hc.commitWithMediaState(&src, &toks, false, 0, 0, null, cps, null, null, toks.len));
+    try expectError(error.OutOfMemory, hc.commitWithMediaState(&src, &toks, false, 0, 0, null, cps,  null, toks.len));
     // No frees here: the cache owns the checkpoints on every outcome.
 }
 
@@ -591,7 +591,7 @@ test "HotPrefixCache: a commit from a restored prefix inherits the donor's check
     a_cps[0] = try trunk_mod.captureSsmCheckpoint(testing.allocator, &srcs[0], 8, s);
     a_cps[1] = try trunk_mod.captureSsmCheckpoint(testing.allocator, &srcs[1], 16, s);
     a_cps[2] = try trunk_mod.captureSsmCheckpoint(testing.allocator, &srcs[2], 21, s);
-    _ = try hc.commitWithState(&a_cache, &a_tokens, false, 0, a_cps, null, null);
+    _ = try hc.commitWithState(&a_cache, &a_tokens, false, 0, a_cps,  null);
 
     // Entry B: the serial arm. It restored from A and prefilled a tail too
     // short for a backoff, so its only checkpoint sits at the prompt end.
@@ -600,7 +600,7 @@ test "HotPrefixCache: a commit from a restored prefix inherits the donor's check
     try testFillCache(&b_cache, s, 3, b_tokens.len);
     const b_cps = try testing.allocator.alloc(SSMCheckpoint, 1);
     b_cps[0] = try trunk_mod.captureSsmCheckpoint(testing.allocator, &srcs[3], 20, s);
-    _ = try hc.commitWithState(&b_cache, &b_tokens, false, 0, b_cps, null, null);
+    _ = try hc.commitWithState(&b_cache, &b_tokens, false, 0, b_cps,  null);
 
     try testing.expectEqual(@as(usize, 2), hc.entryCount());
     // B carries A's in-prompt checkpoints, and NOT the one at 21 (a position
@@ -617,7 +617,7 @@ test "HotPrefixCache: a commit from a restored prefix inherits the donor's check
     defer c_cache.deinit();
     try testFillCache(&c_cache, s, 3, 4);
     const c_tokens = [_]u32{ 90, 91, 92, 93 };
-    _ = try hc.commitWithState(&c_cache, &c_tokens, true, 0, null, null, null);
+    _ = try hc.commitWithState(&c_cache, &c_tokens, true, 0, null,  null);
     try testing.expectEqual(@as(usize, 2), hc.entryCount());
     for (hc.entries.items) |*e| {
         try testing.expect(e.tokens.len != a_tokens.len or e.tokens[20] != 200);
@@ -633,7 +633,7 @@ test "HotPrefixCache: a commit from a restored prefix inherits the donor's check
     var target_ssm = pcEmptySsm();
     defer pcFreeHybrid(&target_ssm);
     var moe_off: usize = 0;
-    const result = try hc.lookupAndRestore(&target_cache, &moe_off, &target_ssm, s, &next, false, 0, null, null);
+    const result = try hc.lookupAndRestore(&target_cache, &moe_off, &target_ssm, s, &next, false, 0,  null);
 
     try testing.expectEqual(@as(usize, 16), result.matched);
     try testing.expectEqual(@as(usize, 16), target_cache.step);
@@ -668,7 +668,7 @@ test "HotPrefixCache: dropping a disk hybrid restore poisons that disk entry" {
         const cps = try testing.allocator.alloc(SSMCheckpoint, 2);
         cps[0] = try trunk_mod.captureSsmCheckpoint(testing.allocator, &src256, 256, s);
         cps[1] = try trunk_mod.captureSsmCheckpoint(testing.allocator, &src512, 512, s);
-        _ = try hc.commitWithSsm(&cache, &tokens, false, cps, null, null);
+        _ = try hc.commitWithSsm(&cache, &tokens, false, cps,  null);
         hc.flushPendingDisk(s);
         try testing.expectEqual(@as(usize, 1), hc.disk.?.entryCount());
     }
@@ -685,7 +685,7 @@ test "HotPrefixCache: dropping a disk hybrid restore poisons that disk entry" {
     var ssm2 = pcEmptySsm();
     defer pcFreeHybrid(&ssm2);
     var moe_off: usize = 0;
-    const res = try hc2.lookupAndRestore(&cache2, &moe_off, &ssm2, s, &tokens, false, 0, null, null);
+    const res = try hc2.lookupAndRestore(&cache2, &moe_off, &ssm2, s, &tokens, false, 0,  null);
     try testing.expect(res.matched > 0);
     try testing.expect(hc2.dropLastRestored());
     try testing.expect(hc2.disk.?.entryPoisoned(disk_id));
@@ -695,7 +695,7 @@ test "HotPrefixCache: dropping a disk hybrid restore poisons that disk entry" {
     var ssm3 = pcEmptySsm();
     defer pcFreeHybrid(&ssm3);
     var moe3: usize = 0;
-    const res3 = try hc2.lookupAndRestore(&cache3, &moe3, &ssm3, s, &tokens, false, 0, null, null);
+    const res3 = try hc2.lookupAndRestore(&cache3, &moe3, &ssm3, s, &tokens, false, 0,  null);
     try testing.expectEqual(@as(usize, 0), res3.matched);
 }
 
@@ -829,7 +829,7 @@ test "evictLruToAdmit: oldest first, never the entry THIS request restored, and 
     var live_b = try KVCache.init(testing.allocator, 8);
     defer live_b.deinit();
     var moe_off: usize = 0;
-    const hit = try hc.lookupAndRestore(&live_b, &moe_off, null, s, &toks_b, false, 0, null, null);
+    const hit = try hc.lookupAndRestore(&live_b, &moe_off, null, s, &toks_b, false, 0,  null);
     try testing.expect(hit.full_match);
     try testing.expect(hc.last_restored_entry_id != 0);
 
@@ -846,7 +846,7 @@ test "evictLruToAdmit: oldest first, never the entry THIS request restored, and 
     var probe_cache = try KVCache.init(testing.allocator, 8);
     defer probe_cache.deinit();
     var off2: usize = 0;
-    const still_b = try hc.lookupAndRestore(&probe_cache, &off2, null, s, &toks_b, false, 0, null, null);
+    const still_b = try hc.lookupAndRestore(&probe_cache, &off2, null, s, &toks_b, false, 0,  null);
     try testing.expect(still_b.full_match);
     // An exclusive eviction may return MORE than it was billed (capacity rounding).
     try testing.expect(rep.bytes > 0);
@@ -899,7 +899,7 @@ test "a trivial share of a whole session is a LIEN, and the admission pass gets 
     try t.expect(hc.entries.items[0].kv_bytes > hc.restore_pin_min_bytes);
 
     var moe_off: usize = 0;
-    const hit = try hc.lookupAndRestore(&slot_cache, &moe_off, null, s, &cold, false, 0, null, null);
+    const hit = try hc.lookupAndRestore(&slot_cache, &moe_off, null, s, &cold, false, 0,  null);
 
     // Declined: eleven rows are not worth a lien on the session.
     try t.expectEqual(@as(usize, 0), hit.matched);
@@ -948,7 +948,7 @@ test "a PROPORTIONATE share still restores, and is still protected" {
     var slot_cache = try KVCache.init(testing.allocator, 8);
     defer slot_cache.deinit();
     var moe_off: usize = 0;
-    const hit = try hc.lookupAndRestore(&slot_cache, &moe_off, null, s, &warm, false, 0, null, null);
+    const hit = try hc.lookupAndRestore(&slot_cache, &moe_off, null, s, &warm, false, 0,  null);
     try t.expectEqual(@as(usize, 2048), hit.matched);
     try t.expect(hc.last_restored_entry_id != 0);
 
@@ -975,7 +975,7 @@ test "a PROPORTIONATE share still restores, and is still protected" {
     var slot2 = try KVCache.init(testing.allocator, 8);
     defer slot2.deinit();
     var off2: usize = 0;
-    const hit2 = try hc2.lookupAndRestore(&slot2, &off2, null, s, &cold, false, 0, null, null);
+    const hit2 = try hc2.lookupAndRestore(&slot2, &off2, null, s, &cold, false, 0,  null);
     try t.expectEqual(@as(usize, 11), hit2.matched);
 }
 
@@ -1010,7 +1010,7 @@ test "a 0-token outcome is not a restore: no LRU bump, no protection, and the en
     defer pcFreeHybrid(&src512);
     const cps = try testing.allocator.alloc(SSMCheckpoint, 1);
     cps[0] = try trunk_mod.captureSsmCheckpoint(testing.allocator, &src512, 512, s);
-    _ = try hc.commitWithSsm(&src, &tokens, false, cps, null, null);
+    _ = try hc.commitWithSsm(&src, &tokens, false, cps,  null);
     try t.expectEqual(@as(usize, 2), hc.entryCount());
     const hybrid_idx: usize = 1;
     const used_before = hc.entries.items[hybrid_idx].last_used;
@@ -1020,7 +1020,7 @@ test "a 0-token outcome is not a restore: no LRU bump, no protection, and the en
     var ssm = pcEmptySsm();
     defer pcFreeHybrid(&ssm);
     var moe_off: usize = 0;
-    const hit = try hc.lookupAndRestoreWithMedia(&slot_cache, &moe_off, &ssm, s, &tokens, false, 0, null, &.{}, null, null, 0xF5, false);
+    const hit = try hc.lookupAndRestoreWithMedia(&slot_cache, &moe_off, &ssm, s, &tokens, false, 0, null, &.{},  null, 0xF5, false);
 
     // The outcome: nothing delivered.
     try t.expectEqual(@as(usize, 0), hit.matched);
@@ -1065,7 +1065,7 @@ test "off SSD-first too, a 0-token hybrid outcome keeps its entry's recency: the
     defer pcFreeHybrid(&src512);
     const cps = try testing.allocator.alloc(SSMCheckpoint, 1);
     cps[0] = try trunk_mod.captureSsmCheckpoint(testing.allocator, &src512, 512, s);
-    _ = try hc.commitWithSsm(&src, &tokens, false, cps, null, null);
+    _ = try hc.commitWithSsm(&src, &tokens, false, cps,  null);
     // Another session's entry, committed after it.
     var other_ids: [600]u32 = undefined;
     for (&other_ids, 0..) |*x, i| x.* = @intCast(i + 900_007);
@@ -1081,7 +1081,7 @@ test "off SSD-first too, a 0-token hybrid outcome keeps its entry's recency: the
     var ssm = pcEmptySsm();
     defer pcFreeHybrid(&ssm);
     var moe_off: usize = 0;
-    const miss = try hc.lookupAndRestoreWithMedia(&slot_cache, &moe_off, &ssm, s, &tokens, false, 0, null, &.{}, null, null, 0xF5, false);
+    const miss = try hc.lookupAndRestoreWithMedia(&slot_cache, &moe_off, &ssm, s, &tokens, false, 0, null, &.{},  null, 0xF5, false);
     try t.expectEqual(@as(usize, 0), miss.matched);
     try t.expectEqual(used_before, hc.entries.items[0].last_used);
 
@@ -1144,7 +1144,7 @@ test "the lien weighs the share a restore DELIVERS, not the one it matched" {
     defer pcFreeHybrid(&src8);
     const cps = try testing.allocator.alloc(SSMCheckpoint, 1);
     cps[0] = try trunk_mod.captureSsmCheckpoint(testing.allocator, &src8, 8, s);
-    _ = try hc.commitWithSsm(&src, &tokens, false, cps, null, null);
+    _ = try hc.commitWithSsm(&src, &tokens, false, cps,  null);
     try t.expectEqual(@as(usize, 1), hc.entryCount());
     try t.expect(hc.entries.items[0].kv_bytes > hc.restore_pin_min_bytes);
     const used_before = hc.entries.items[0].last_used;
@@ -1159,7 +1159,7 @@ test "the lien weighs the share a restore DELIVERS, not the one it matched" {
     var ssm = pcEmptySsm();
     defer pcFreeHybrid(&ssm);
     var moe_off: usize = 0;
-    const hit = try hc.lookupAndRestore(&slot_cache, &moe_off, &ssm, s, &diverged, false, 0, null, null);
+    const hit = try hc.lookupAndRestore(&slot_cache, &moe_off, &ssm, s, &diverged, false, 0,  null);
 
     // Declined at the gate, before the bump — eight rows are not worth a lien
     // on the session.
@@ -1527,7 +1527,7 @@ test "restore by move: a full-prefix hit checks the entry out and the append don
         var slot = try KVCache.init(testing.allocator, 1);
         defer slot.deinit();
         var moe_off: usize = 0;
-        const res = try hc.lookupAndRestoreForSlot(&slot, &moe_off, null, s, &prompt, false, 0, null, null, null, 0xA11CE);
+        const res = try hc.lookupAndRestoreForSlot(&slot, &moe_off, null, s, &prompt, false, 0, null,  null, 0xA11CE);
         try testing.expectEqual(@as(usize, 600), res.matched);
         // The transfer is the scheduler's second step, taken at the last point
         // before the first write (see `donateCheckout`), and the slot adopts the buffers.
@@ -1563,7 +1563,7 @@ test "restore by move: a full-prefix hit checks the entry out and the append don
         var slot = try KVCache.init(testing.allocator, 1);
         defer slot.deinit();
         var moe_off: usize = 0;
-        const res = try hc.lookupAndRestoreForSlot(&slot, &moe_off, null, s, &prompt, false, 0, null, null, null, 0xA11CE);
+        const res = try hc.lookupAndRestoreForSlot(&slot, &moe_off, null, s, &prompt, false, 0, null,  null, 0xA11CE);
         try testing.expectEqual(@as(usize, 600), res.matched);
         const e = &hc.entries.items[0];
         try testing.expect(e.checkout == null);
@@ -1602,7 +1602,7 @@ test "a one-token prompt that hits its own entry prefills cold: a restore leaves
     var slot = try KVCache.init(testing.allocator, 1);
     defer slot.deinit();
     var moe_off: usize = 0;
-    const res = try hc.lookupAndRestoreForSlot(&slot, &moe_off, null, s, &tokens, false, 0, null, null, null, 7);
+    const res = try hc.lookupAndRestoreForSlot(&slot, &moe_off, null, s, &tokens, false, 0, null,  null, 7);
     try testing.expectEqual(@as(usize, 0), res.matched);
     try testing.expectEqual(@as(usize, 0), moe_off);
     try testing.expectEqual(@as(usize, 0), slot.step);
@@ -1629,7 +1629,7 @@ test "restore by move ON DEMAND: a share that does not fit is taken over, off SS
     var slot = try KVCache.init(testing.allocator, 1);
     defer slot.deinit();
     var moe_off: usize = 0;
-    const partial = try hc.lookupAndRestoreForSlot(&slot, &moe_off, null, s, &diverged, false, 0, null, null, null, 7);
+    const partial = try hc.lookupAndRestoreForSlot(&slot, &moe_off, null, s, &diverged, false, 0, null,  null, 7);
     try testing.expectEqual(@as(usize, 500), partial.matched);
     try testing.expect(!hc.checkoutRestored(7, false, &.{}));
     try testing.expect(hc.checkoutRestored(7, true, &.{}));
@@ -1638,7 +1638,7 @@ test "restore by move ON DEMAND: a share that does not fit is taken over, off SS
     try testing.expectEqual(@as(usize, 600), hc.entries.items[0].tokens.len);
     try testing.expect(hc.entries.items[0].snapshot.entries[0].keys.array.ctx != null);
 
-    const res = try hc.lookupAndRestoreForSlot(&slot, &moe_off, null, s, &prompt, false, 0, null, null, null, 7);
+    const res = try hc.lookupAndRestoreForSlot(&slot, &moe_off, null, s, &prompt, false, 0, null,  null, 7);
     try testing.expectEqual(@as(usize, 600), res.matched);
     try testing.expect(!res.checked_out);
     try testing.expect(hc.checkoutRestored(7, false, &.{}));
@@ -1667,7 +1667,7 @@ test "restore by move: a prompt that is exactly the entry, a full reuse, is take
         var slot = try KVCache.init(testing.allocator, 1);
         defer slot.deinit();
         var moe_off: usize = 0;
-        const res = try hc.lookupAndRestoreForSlot(&slot, &moe_off, null, s, &tokens, false, 0, null, null, null, 7);
+        const res = try hc.lookupAndRestoreForSlot(&slot, &moe_off, null, s, &tokens, false, 0, null,  null, 7);
         try testing.expectEqual(@as(usize, 599), res.matched);
         try testing.expectEqual(ssd_first, res.checked_out);
         if (!ssd_first) try testing.expect(hc.checkoutRestored(7, false, &.{}));
@@ -1696,12 +1696,12 @@ test "restore by move: a partial take refused before it donates leaves no cut, s
     var slot = try KVCache.init(testing.allocator, 1);
     defer slot.deinit();
     var moe_off: usize = 0;
-    _ = try hc.lookupAndRestoreForSlot(&slot, &moe_off, null, s, &diverged, false, 0, null, null, null, 7);
+    _ = try hc.lookupAndRestoreForSlot(&slot, &moe_off, null, s, &diverged, false, 0, null,  null, 7);
     try testing.expect(hc.checkoutRestored(7, true, &.{}));
     hc.releaseCheckout(7, "prefill refused");
 
     hc.ssd_first = true;
-    const res = try hc.lookupAndRestoreForSlot(&slot, &moe_off, null, s, &prompt, false, 0, null, null, null, 8);
+    const res = try hc.lookupAndRestoreForSlot(&slot, &moe_off, null, s, &prompt, false, 0, null,  null, 8);
     try testing.expect(res.checked_out);
     hc.donateCheckout(8);
     try testing.expectEqual(@as(usize, 600), hc.entries.items[0].tokens.len);
@@ -1727,7 +1727,7 @@ test "restore by move: a partial-prefix hit keeps the refcount-share" {
     var slot = try KVCache.init(testing.allocator, 1);
     defer slot.deinit();
     var moe_off: usize = 0;
-    const res = try hc.lookupAndRestoreForSlot(&slot, &moe_off, null, s, &prompt, false, 0, null, null, null, 7);
+    const res = try hc.lookupAndRestoreForSlot(&slot, &moe_off, null, s, &prompt, false, 0, null,  null, 7);
     try testing.expectEqual(@as(usize, 500), res.matched);
     try testing.expect(hc.entries.items[0].checkout == null);
     try testing.expect(hc.entries.items[0].snapshot.entries[0].keys.array.ctx != null);
@@ -1755,7 +1755,7 @@ test "restore by move: a refusal BEFORE the append hands the entry back INTACT" 
     var slot = try KVCache.init(testing.allocator, 1);
     defer slot.deinit();
     var moe_off: usize = 0;
-    const res = try hc.lookupAndRestoreForSlot(&slot, &moe_off, null, s, &prompt, false, 0, null, null, null, 42);
+    const res = try hc.lookupAndRestoreForSlot(&slot, &moe_off, null, s, &prompt, false, 0, null,  null, 42);
     try testing.expect(res.checked_out);
     const lru_before = hc.entries.items[0].last_used;
 
@@ -1778,7 +1778,7 @@ test "restore by move: a refusal BEFORE the append hands the entry back INTACT" 
     var slot2 = try KVCache.init(testing.allocator, 1);
     defer slot2.deinit();
     var moe_off2: usize = 0;
-    const again = try hc.lookupAndRestoreForSlot(&slot2, &moe_off2, null, s, &prompt, false, 0, null, null, null, 43);
+    const again = try hc.lookupAndRestoreForSlot(&slot2, &moe_off2, null, s, &prompt, false, 0, null,  null, 43);
     try testing.expectEqual(@as(usize, 600), again.matched);
     hc.releaseCheckout(43, "second slot ended");
 }
@@ -1802,7 +1802,7 @@ test "restore by move: a slot that ends without committing DROPS its checked-out
 
     var slot = try KVCache.init(testing.allocator, 1);
     var moe_off: usize = 0;
-    _ = try hc.lookupAndRestoreForSlot(&slot, &moe_off, null, s, &prompt, false, 0, null, null, null, 42);
+    _ = try hc.lookupAndRestoreForSlot(&slot, &moe_off, null, s, &prompt, false, 0, null,  null, 42);
     try testing.expectEqual(@as(usize, 1), hc.entries.items.len);
 
     // Admitted and about to write: the handles go over.
@@ -1837,7 +1837,7 @@ test "restore by move ON DEMAND: a partial share taken over keeps the shared pre
     var slot = try KVCache.init(testing.allocator, 1);
     defer slot.deinit();
     var moe_off: usize = 0;
-    const res = try hc.lookupAndRestoreForSlot(&slot, &moe_off, null, s, &prompt, false, 0, null, null, null, 42);
+    const res = try hc.lookupAndRestoreForSlot(&slot, &moe_off, null, s, &prompt, false, 0, null,  null, 42);
     try testing.expectEqual(@as(usize, 500), res.matched);
     try testing.expect(!res.checked_out);
     try testing.expect(hc.checkoutRestored(42, true, &.{}));
@@ -1876,7 +1876,7 @@ test "restore by move: a donation frees the record's MTP history, which nothing 
     var hist = try KVCache.init(testing.allocator, 1);
     defer hist.deinit();
     try testFillCache(&hist, s, 1, 590);
-    _ = try hc.commitWithSsm(&donor, &tokens, false, null, null, .{ .cache = &hist, .base_pos = 0 });
+    _ = try hc.commitWithSsm(&donor, &tokens, false, null,  .{ .cache = &hist, .base_pos = 0 });
     const mtp_bytes = hc.entries.items[0].mtp_bytes;
     try testing.expect(mtp_bytes > 0);
     const billed = hc.current_kv_bytes;
@@ -1884,7 +1884,7 @@ test "restore by move: a donation frees the record's MTP history, which nothing 
     var slot = try KVCache.init(testing.allocator, 1);
     defer slot.deinit();
     var moe_off: usize = 0;
-    _ = try hc.lookupAndRestoreForSlot(&slot, &moe_off, null, s, &prompt, false, 0, null, null, null, 42);
+    _ = try hc.lookupAndRestoreForSlot(&slot, &moe_off, null, s, &prompt, false, 0, null,  null, 42);
     try testing.expect(hc.checkoutRestored(42, true, &.{}));
     hc.donateCheckout(42);
     const e = &hc.entries.items[0];
@@ -1914,7 +1914,7 @@ test "restore by move: a commit RECLAIMS the checked-out entry with the grown bu
     var slot = try KVCache.init(testing.allocator, 1);
     defer slot.deinit();
     var moe_off: usize = 0;
-    _ = try hc.lookupAndRestoreForSlot(&slot, &moe_off, null, s, &prompt, false, 0, null, null, null, 42);
+    _ = try hc.lookupAndRestoreForSlot(&slot, &moe_off, null, s, &prompt, false, 0, null,  null, 42);
     try testing.expect(hc.entries.items[0].checkout != null);
     try testWriteCacheLayer(&slot, s, 0, 600, 8);
 
@@ -1930,7 +1930,7 @@ test "restore by move: a commit RECLAIMS the checked-out entry with the grown bu
     var slot2 = try KVCache.init(testing.allocator, 1);
     defer slot2.deinit();
     var moe_off2: usize = 0;
-    const res2 = try hc.lookupAndRestore(&slot2, &moe_off2, null, s, &prompt, false, 0, null, null);
+    const res2 = try hc.lookupAndRestore(&slot2, &moe_off2, null, s, &prompt, false, 0,  null);
     try testing.expectEqual(@as(usize, 607), res2.matched);
 }
 
@@ -1952,7 +1952,7 @@ test "restore by move: a checked-out entry is invisible to a second slot, to evi
     var slot = try KVCache.init(testing.allocator, 1);
     defer slot.deinit();
     var moe_off: usize = 0;
-    _ = try hc.lookupAndRestoreForSlot(&slot, &moe_off, null, s, &prompt, false, 0, null, null, null, 42);
+    _ = try hc.lookupAndRestoreForSlot(&slot, &moe_off, null, s, &prompt, false, 0, null,  null, 42);
     const billed = hc.entries.items[0].kv_bytes;
     try testing.expect(billed > 0);
 
@@ -1960,7 +1960,7 @@ test "restore by move: a checked-out entry is invisible to a second slot, to evi
     var slot2 = try KVCache.init(testing.allocator, 1);
     defer slot2.deinit();
     var moe_off2: usize = 0;
-    const res2 = try hc.lookupAndRestoreForSlot(&slot2, &moe_off2, null, s, &prompt, false, 0, null, null, null, 43);
+    const res2 = try hc.lookupAndRestoreForSlot(&slot2, &moe_off2, null, s, &prompt, false, 0, null,  null, 43);
     try testing.expectEqual(@as(usize, 0), res2.matched);
     try testing.expect(!res2.full_match);
     try testing.expectEqual(@as(usize, 0), slot2.step);
@@ -2312,7 +2312,7 @@ test "a restore names its entry, and a commit that extends it in place keeps the
     var slot = try KVCache.init(testing.allocator, 1);
     defer slot.deinit();
     var moe_off: usize = 0;
-    const res = try hc.lookupAndRestoreForSlot(&slot, &moe_off, null, s, &longer, false, 0, null, null, null, 0);
+    const res = try hc.lookupAndRestoreForSlot(&slot, &moe_off, null, s, &longer, false, 0, null,  null, 0);
     try testing.expectEqual(id, res.entry_id);
 
     try testFillCache(&slot, s, 1, longer.len);
@@ -2338,7 +2338,7 @@ test "a donated checkout names the bytes its slot now holds; a share names none"
     var slot = try KVCache.init(testing.allocator, 1);
     defer slot.deinit();
     var moe_off: usize = 0;
-    const res = try hc.lookupAndRestoreForSlot(&slot, &moe_off, null, s, &prompt, false, 0, null, null, null, 0xA11CE);
+    const res = try hc.lookupAndRestoreForSlot(&slot, &moe_off, null, s, &prompt, false, 0, null,  null, 0xA11CE);
     try testing.expect(res.checked_out);
     // Until the transfer the slot shares the entry's buffers, which the entry bills.
     try testing.expectEqual(@as(u64, 0), slot.residentBytes());
@@ -2702,7 +2702,7 @@ test "interleaved prefills: a second restore bumping last_used does not break ev
     var slot1 = try KVCache.init(testing.allocator, 1);
     defer slot1.deinit();
     var off1: usize = 0;
-    const hit1 = try hc.lookupAndRestore(&slot1, &off1, null, s, &toks_a, false, 0, null, null);
+    const hit1 = try hc.lookupAndRestore(&slot1, &off1, null, s, &toks_a, false, 0,  null);
     try testing.expect(hit1.matched > 0);
     const saved1 = hc.lastRestored();
 
@@ -2710,7 +2710,7 @@ test "interleaved prefills: a second restore bumping last_used does not break ev
     var slot2 = try KVCache.init(testing.allocator, 1);
     defer slot2.deinit();
     var off2: usize = 0;
-    const hit2 = try hc.lookupAndRestore(&slot2, &off2, null, s, &toks_a, false, 0, null, null);
+    const hit2 = try hc.lookupAndRestore(&slot2, &off2, null, s, &toks_a, false, 0,  null);
     try testing.expect(hit2.matched > 0);
 
     // Prefiller 1 restores its saved record and runs eviction: A must stay protected despite its bumped last_used!
@@ -2783,7 +2783,7 @@ test "interleaved prefills: dropLastRestored skips an entry checked out by anoth
     var slot_a = try KVCache.init(testing.allocator, 1);
     defer slot_a.deinit();
     var off_a: usize = 0;
-    const hit_a = try hc.lookupAndRestore(&slot_a, &off_a, null, s, &toks, false, 0, null, null);
+    const hit_a = try hc.lookupAndRestore(&slot_a, &off_a, null, s, &toks, false, 0,  null);
     try testing.expect(hit_a.matched > 0);
     const saved_a = hc.lastRestored();
 
@@ -2823,7 +2823,7 @@ test "interleaved prefills: replacing or trimming an entry invalidates stale Res
     var slot_a = try KVCache.init(testing.allocator, 1);
     defer slot_a.deinit();
     var off_a: usize = 0;
-    const hit_a = try hc.lookupAndRestore(&slot_a, &off_a, null, s, &toks, false, 0, null, null);
+    const hit_a = try hc.lookupAndRestore(&slot_a, &off_a, null, s, &toks, false, 0,  null);
     try testing.expect(hit_a.matched > 0);
     const saved_a = hc.lastRestored();
 
@@ -2851,7 +2851,7 @@ test "interleaved prefills: replacing or trimming an entry invalidates stale Res
     var slot_c = try KVCache.init(testing.allocator, 1);
     defer slot_c.deinit();
     var off_c: usize = 0;
-    const hit_c = try hc.lookupAndRestore(&slot_c, &off_c, null, s, &longer, false, 0, null, null);
+    const hit_c = try hc.lookupAndRestore(&slot_c, &off_c, null, s, &longer, false, 0,  null);
     try testing.expect(hit_c.matched > 0);
     const saved_c = hc.lastRestored();
     const row_b = HotPrefixCache.snapshotRowBytes(&hc.entries.items[0].snapshot);
@@ -3075,7 +3075,7 @@ test "R2P-05: retainNewEntry does not shed incoming checkpoints before declineIn
     var c_b = try KVCache.init(testing.allocator, 2);
     defer c_b.deinit();
     try testFillCache(&c_b, s, 2, 512);
-    try testing.expectEqual(pc.CommitStatus.declined, try hc.commitWithSsm(&c_b, &toks_b, false, cps, null, null));
+    try testing.expectEqual(pc.CommitStatus.declined, try hc.commitWithSsm(&c_b, &toks_b, false, cps,  null));
 
     // Declined B was lazy-spilled to SSD and must retain ALL 3 checkpoints (not gutted down to 1).
     try testing.expectEqual(@as(usize, 1), hc.disk.?.entryCount());
@@ -3221,7 +3221,7 @@ test "HotPrefixCache: evictOldestForTokens and evictOldestForTokensDeferringSpil
             var off: usize = 0;
             var q: [128]u32 = undefined;
             for (&q, 0..) |*t, i| t.* = @intCast(1000 + i);
-            const hit = try hc.lookupAndRestore(&dst, &off, null, s, &q, false, 0, null, null);
+            const hit = try hc.lookupAndRestore(&dst, &off, null, s, &q, false, 0,  null);
             try testing.expect(hit.matched > 0);
         }
         try testing.expect(hc.entries.items[0].protected);

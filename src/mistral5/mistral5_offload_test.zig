@@ -613,7 +613,7 @@ test "mistral5 offload: prefix cache .kvp sidecar save/restore (Direct-LUT & Two
     cps[0] = try m5_prefix.captureRequestForDisk(a, &off_req, pos, s);
     try testing.expect(cps[0].layers[1].conv_state.ctx == null); // KV omitted from checkpoint!
 
-    const st = try hc.commitWithMediaState(&empty_kv, &tokens, false, 0, 0, null, cps, null, null, pos + 1);
+    const st = try hc.commitWithMediaState(&empty_kv, &tokens, false, 0, 0, null, cps, null, pos + 1);
     try testing.expectEqual(pc.CommitStatus{ .disk_only = pos + 1 }, st);
     hc.flushPendingDisk(s);
     const eid = hc.disk_only_written_id orelse hc.disk.?.last_store_id orelse return error.TestExpectedEntryId;
@@ -649,7 +649,7 @@ test "mistral5 offload: prefix cache .kvp sidecar save/restore (Direct-LUT & Two
         defer dst.deinit();
         var dst_kv = try trunk.KVCache.init(a, 0);
         defer dst_kv.deinit();
-        const res = m5_prefix.restoreDisk(&hc, &hc.disk.?, &dst, &dst_kv, 0, &tokens, false, .{}, null, s) orelse return error.TestExpectedRestore;
+        const res = m5_prefix.restoreDisk(&hc, &hc.disk.?, &dst, &dst_kv, 0, &tokens, false, .{}, s) orelse return error.TestExpectedRestore;
         try testing.expectEqual(pos, res.matched);
         try testing.expectEqual(pos, dst.cache.pos);
         try testing.expect(rt.kvp_pins[dst.offload_slot.?] != null); // Two-FD base pinned!

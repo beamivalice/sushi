@@ -3947,7 +3947,7 @@ pub fn lanePairCoopWith(s: mlx.mlx_stream, xg: mlx.mlx_array, xu: mlx.mlx_array,
     return result;
 }
 
-// Kernels shared with the DFlash group-of-two expert path in coop_rows2.zig.
+// Kernels shared with the group-of-two expert path in coop_rows2.zig.
 pub const Group2Support = struct {
     pub const Slots = kernel_src.KernelSlots;
     pub const empty = kernel_src.no_kernels;

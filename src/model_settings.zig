@@ -1857,7 +1857,7 @@ test "model_settings: expert_cache_bias takes presets (off|low|medium|high|max) 
 test "model_settings: expert_cache_bias shows only for a pack whose router favours cached experts and whose experts stream" {
     const t = std.testing;
     const dsv: Fit = .{ .arch = "prefetcher", .prefetch = true, .cache_bias = true, .streams_experts = true, .has_vision = true };
-    try t.expect(applies("expert_cache_bias", .{ .arch = "hy_v4_flash", .cache_bias = true, .streams_experts = true, .has_vision = true }));
+    try t.expect(applies("expert_cache_bias", .{ .arch = "step5_vl", .cache_bias = true, .streams_experts = true, .has_vision = true }));
     try t.expect(applies("expert_cache_bias", dsv));
     var bf16_qwen = Fit{ .arch = "qwen4_moe", .cache_bias = true, .stq_experts = false, .streams_experts = true, .has_vision = true };
     try t.expect(applies("expert_cache_bias", bf16_qwen));
@@ -1868,8 +1868,8 @@ test "model_settings: expert_cache_bias shows only for a pack whose router favou
     try t.expectEqualStrings("This model does not stream its experts from SSD.", unavailable("expert_cache_bias", resident).?);
     const qwen: Fit = .{ .arch = "qwen4_exp", .cache_bias = true, .streams_experts = true, .has_vision = true };
     try t.expect(applies("expert_cache_bias", qwen));
-    const glm: Fit = .{ .arch = "glm5_next", .streams_experts = true, .has_vision = false };
-    try t.expectEqualStrings("This model's router cannot favour the experts already in memory.", unavailable("expert_cache_bias", glm).?);
+    const plain: Fit = .{ .arch = "plain_moe", .streams_experts = true, .has_vision = false };
+    try t.expectEqualStrings("This model's router cannot favour the experts already in memory.", unavailable("expert_cache_bias", plain).?);
 }
 
 test "model_settings: preserve_thinking is a bool, anything else is unset" {
@@ -2279,7 +2279,7 @@ test "model_settings: yarn_factor is 1 (or off/native), 2, or 4 in either spelli
     try expectError(error.InvalidSetting, validate(spec, .{ .string = "auto" }));
 
     const qwen: Fit = .{ .arch = "qwen4_exp", .streams_experts = false, .has_vision = false, .reads_yarn = true };
-    const other: Fit = .{ .arch = "glm5_next", .streams_experts = false, .has_vision = false, .reads_yarn = false };
+    const other: Fit = .{ .arch = "step5_vl", .streams_experts = false, .has_vision = false, .reads_yarn = false };
     try t.expect(applies("yarn_factor", qwen));
     try t.expect(!applies("yarn_factor", other));
     try t.expect(limit("yarn_factor", other).disabled);

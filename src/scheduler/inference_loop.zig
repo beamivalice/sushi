@@ -103,7 +103,7 @@ pub const FillWaitCtx = struct {
         self.hosted_ns +|= ns;
         self.hosted_ticks += 1;
         // Mark suspended decode slots epoch-moved and non-solo so intra-tick speculative round timers
-        // (DFly2/DSpark/DFlash/MTP) never record a round polluted by hosted ticks into their cost models.
+        // (DSpark/MTP) never record a round polluted by hosted ticks into their cost models.
         for (self.host_slots) |hs| hs.markHostedYield();
         return ns;
     }
@@ -1048,7 +1048,7 @@ pub fn prefillUnitWithHosted(
     var host = sch.prefillHost();
     if (host.packed_group) |group| {
         // Only hand the open packed group to an eligible unstarted slot of the lead model; ineligible
-        // (vision/M-RoPE/logprobs/dflash/long) or other-model slots must never contaminate the group.
+        // (vision/M-RoPE/logprobs/long) or other-model slots must never contaminate the group.
         if (!group.done and slot.model == sch.packed_recruit_ctx.lead and sched.packedPrefillEligible(slot)) {
             host.packed_recruit = packedRecruit;
             host.packed_recruit_ctx = &sch.packed_recruit_ctx;

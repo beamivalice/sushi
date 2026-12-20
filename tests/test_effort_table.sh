@@ -25,7 +25,7 @@ ARCH=$(sushi_arch "$MODEL")
 case "$ARCH" in
     qwen4_exp) WORD=high ROW='{"offered":true,"sends":"medium","cap":64}' NEW=medium OLD=xhigh VALUE='"medium"' FOLD=max ;;
     deepseek_v41) WORD=medium ROW='{"sends":40,"cap":64}' NEW=40 OLD=62 VALUE=40 FOLD= ;;
-    glm5_next) WORD=low ROW='{"sends":"max","cap":64}' NEW=max OLD=low VALUE='"max"' FOLD=xhigh ;;
+    mistral5) WORD=low ROW='{"sends":"max","cap":64}' NEW=max OLD=low VALUE='"max"' FOLD= ;;
     *) echo "SKIP $(basename "$0"): $ARCH has no effort table"; exit 3 ;;
 esac
 REFUSE=low

@@ -1364,7 +1364,7 @@ test "parseToolCalls: NO path emits invalid JSON args (final safety net)" {
 
 // ── GLM arg_key/arg_value tag-format tool calls ──
 
-test "parseToolCalls arg_key: Hy4's :opensource spelling inside its <tool_calls:opensource> wrapper, two calls" {
+test "parseToolCalls arg_key: :opensource spelling inside its <tool_calls:opensource> wrapper, two calls" {
     const raw = "<tool_calls:opensource><tool_call:opensource>write_file" ++
         "<arg_key:opensource>path</arg_key:opensource><arg_value:opensource>jfk.txt</arg_value:opensource>" ++
         "<arg_key:opensource>count</arg_key:opensource><arg_value:opensource>3</arg_value:opensource>" ++
@@ -1664,7 +1664,7 @@ fn expectContentValue(raw: []const u8, dialect: ?Dialect, want: []const u8) !voi
     try testing.expectEqualStrings(want, parsed.value.object.get("content").?.string);
 }
 
-test "a Hy4 value that spells the wrapper's close ships it byte for byte" {
+test "an :opensource value that spells the wrapper's close ships it byte for byte" {
     try expectContentValue(
         "<tool_calls:opensource><tool_call:opensource>write_file<arg_key:opensource>content</arg_key:opensource><arg_value:opensource>a </tool_calls:opensource> b</arg_value:opensource></tool_call:opensource></tool_calls:opensource>",
         .arg_key,
@@ -1672,7 +1672,7 @@ test "a Hy4 value that spells the wrapper's close ships it byte for byte" {
     );
 }
 
-test "a Hy4 value that spells a call's close or tags in the :opensource spelling ships them byte for byte" {
+test "an :opensource value that spells a call's close or tags ships them byte for byte" {
     try expectContentValue(
         "<tool_calls:opensource><tool_call:opensource>write_file<arg_key:opensource>content</arg_key:opensource><arg_value:opensource>print('</tool_call:opensource>')</arg_value:opensource></tool_call:opensource></tool_calls:opensource>",
         .arg_key,
@@ -1685,7 +1685,7 @@ test "a Hy4 value that spells a call's close or tags in the :opensource spelling
     );
 }
 
-test "a Hermes parameter value that spells Hy4 tags ships them byte for byte" {
+test "a Hermes parameter value that spells :opensource tags ships them byte for byte" {
     try expectContentValue(
         "<tool_call>\n<function=write_file>\n<parameter=content>\nx <tool_calls:opensource><tool_call:opensource> y </tool_call:opensource></tool_calls:opensource>\n</parameter>\n</function>\n</tool_call>",
         .function_tag,
@@ -1706,7 +1706,7 @@ test "a Hermes value that spells a special-token call opener ships it byte for b
     );
 }
 
-test "a Hy4 wrapper around plain tags, and the call after a spelling value, read as the model wrote them" {
+test "an :opensource wrapper around plain tags, and the call after a spelling value, read as the model wrote them" {
     try expectContentValue(
         "<tool_calls:opensource><tool_call>write_file<arg_key>content</arg_key><arg_value>a </tool_calls:opensource> b</arg_value></tool_call></tool_calls:opensource>",
         .arg_key,

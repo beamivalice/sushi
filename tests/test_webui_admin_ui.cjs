@@ -332,7 +332,6 @@ async function main() {
 
     for (const [id, choices, perM, expected] of [
       ['Deep-C', ['1M', '2M', '4M', '8M', '16M'], 529 * 2 ** 20, '8M (4.6 GB)'],
-      ['Hy4', ['1M', '2M', '4M', '8M'], 802 * 2 ** 20, '2M (1.7 GB)'],
       ['Qwen4-exp', ['256K', '512K', '1M', '2M', '4M'], 328.5 * 2 ** 20, '256K (0.1 GB)'],
       ['Qwen4-moe', ['256K', '512K', '1M', '2M', '4M'], 264.5 * 2 ** 20, '4M (1.1 GB)'],
     ]) {
@@ -354,7 +353,6 @@ async function main() {
       const labels = await page.locator(rows + ' .seg button:visible').allTextContents();
       assert.equal(labels.length, choices.length + 2);
       if (id === 'Deep-C') assert.equal(labels[0], 'Auto (0.57 GB)');
-      if (id === 'Hy4') assert.equal(labels[0], 'Auto (0.84 GB)');
       assert.ok(labels.includes(expected), labels.join(', '));
       assert.ok(labels.every(label => / \(.* GB\)$/.test(label)));
       await page.click(rows + ' button:text-is("' + expected + '")');

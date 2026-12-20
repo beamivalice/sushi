@@ -75,9 +75,9 @@ def main():
     base = args.url or sushi_test.url()
     output = args.output or Path(os.environ.get("SUSHI_RUN_DIR") or tempfile.gettempdir()) / f"completion-ids-{nonce}"
     output.mkdir(parents=True, exist_ok=False)
-    # GLM's template refuses thinking off (400), so it thinks briefly instead.
+    # Arches whose template refuses thinking off (400) think briefly instead.
     thinking = ({"reasoning_effort": "low", "reasoning_budget_tokens": 16}
-                if os.environ.get("SUSHI_ARCH") == "glm5_next" else {"enable_thinking": False})
+                if os.environ.get("SUSHI_ARCH") in ("step5_vl", "mistral5") else {"enable_thinking": False})
     common = dict({"model": args.model, "temperature": 0, "max_tokens": 32,
                    "enable_mtp": False, "enable_pld": False}, **thinking)
     chat = dict(common, messages=[{"role": "user", "content": f"{nonce} Explain sorting carefully with examples."}])

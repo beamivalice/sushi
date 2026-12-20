@@ -2206,7 +2206,7 @@ test "exl3 rate groups: rg_windows fans inverse and local scatter across threadg
     }
 }
 
-test "exl3 rate groups: Hy4 1536x1536 multi-row MoE engages prepared + group=2 and matches self-preparing byte for byte" {
+test "exl3 rate groups: 1536x1536 multi-row MoE engages prepared + group=2 and matches self-preparing byte for byte" {
     const t = std.testing;
     const s = mlx.gpuStream();
     if (!mlx.streamIsGpu(s)) return error.SkipZigTest;
@@ -2386,7 +2386,7 @@ test "exl3 rate groups: sortAndWindows matches groupWindows across expert counts
         mlx.engine.enabled = on_engine;
         const s = if (on_engine) mlx.engine.stream() else mlx.gpuStream();
 
-        // Boundary expert counts (1, 8, 16, 256 Qwen4, 288 GLM, 384 DS41, 512 Hy4) and group splits.
+        // Boundary expert counts (1, 8, 16, 256 Qwen4, 288, 384 DS41, 512) and group splits.
         const e_cases = [_]struct { e: u32, g: usize, n: usize, win: c_int }{
             .{ .e = 1, .g = 1, .n = 1, .win = 32 },
             .{ .e = 1, .g = 1, .n = 33, .win = 32 },
@@ -3175,7 +3175,7 @@ test "exl3 rate groups: Flash-Next standalone prepared policy keeps gatedFold ac
     const flash = std.mem.zeroInit(rg.Ragged, .{ .hidden = 2560, .inter = 640 });
     const deepseek = std.mem.zeroInit(rg.Ragged, .{ .hidden = 5120, .inter = 2304 });
     const deepseek_tp2 = std.mem.zeroInit(rg.Ragged, .{ .hidden = 5120, .inter = 1152 });
-    const hy4 = std.mem.zeroInit(rg.Ragged, .{ .hidden = 1536, .inter = 1536 });
+    const sq1536 = std.mem.zeroInit(rg.Ragged, .{ .hidden = 1536, .inter = 1536 });
     try t.expect(!rg.preparedOn(&flash));
     try t.expect(rg.preparedOnRows(&flash, 1));
     try t.expect(rg.preparedOnRows(&flash, 4));
@@ -3189,10 +3189,10 @@ test "exl3 rate groups: Flash-Next standalone prepared policy keeps gatedFold ac
     try t.expect(rg.preparedOn(&deepseek_tp2));
     try t.expect(rg.preparedOnRows(&deepseek_tp2, 1));
     try t.expect(rg.groupedOn(&deepseek_tp2));
-    try t.expect(!rg.preparedOn(&hy4));
-    try t.expect(!rg.preparedOnRows(&hy4, 1));
-    try t.expect(rg.preparedOnRows(&hy4, 2));
-    try t.expect(rg.groupedOn(&hy4));
+    try t.expect(!rg.preparedOn(&sq1536));
+    try t.expect(!rg.preparedOnRows(&sq1536, 1));
+    try t.expect(rg.preparedOnRows(&sq1536, 2));
+    try t.expect(rg.groupedOn(&sq1536));
 }
 
 test "exl3 rate groups: setPairSplitsForTest overrides dp.pair_nsplit on the ragged decode policy path" {

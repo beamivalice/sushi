@@ -472,7 +472,7 @@ pub const MTP_EV_G17_NAX_QWEN4_MIXED_4_8_GS64_COSTS: MtpEvCosts = .{
 ///   T(1..6) = 14.79 / 17.21 / 18.91 / 20.98 / 23.22 / 25.11 ms
 ///   OLS floor = 12.87 ms, slope = 2.05 ms/draft (composite 0.159, max rel err 1.43%),
 ///   draft step ~0.68 ms (0.053 of floor), completely flat across d=1..6 (no d>4 cliff).
-/// Also brackets M5 Max STQ-2.75 verify-only slope (`dflash_verify_ms`: 2.89 ms/row
+/// Also brackets M5 Max STQ-2.75 verify-only slope (`verify_ms`: 2.89 ms/row
 /// on 16.71 ms floor = 0.173 verify, + 0.053 draft = 0.226, flat to 8 verify rows).
 /// Composite 0.18 (draft=0.05 + per_pos_lo=0.13, per_pos_hi=0.14 through flat_max=6)
 /// prevents prose overshoot while letting high-acceptance code climb cleanly to d=6.

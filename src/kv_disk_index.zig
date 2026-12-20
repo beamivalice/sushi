@@ -1321,7 +1321,6 @@ pub fn loadEntryAt(allocator: std.mem.Allocator, fs: *const kv_disk_fs.Fs, root:
     // salvage), but a bad spec drops only the SPEC — a restore then
     // starts blind, which is today's v2/v3 behavior anyway.
     var spec_bytes: u64 = 0;
-    var spec_dflash: ?SpecMeta = null;
     var spec_mtp: ?SpecMeta = null;
     var spec_segs: []SideSeg = &.{};
     var spec_segs_inherited: u32 = 0;
@@ -1352,9 +1351,8 @@ pub fn loadEntryAt(allocator: std.mem.Allocator, fs: *const kv_disk_fs.Fs, root:
             total += seg_total;
             break :parse_spec;
         }
-        spec_dflash = sc.dflash;
         spec_mtp = sc.mtp;
-        if (spec_dflash == null and spec_mtp == null) {
+        if (spec_mtp == null) {
             allocator.free(spec_segs);
             spec_segs = &.{};
             spec_segs_inherited = 0;
@@ -1402,7 +1400,6 @@ pub fn loadEntryAt(allocator: std.mem.Allocator, fs: *const kv_disk_fs.Fs, root:
             .ssm_positions = ssm_positions,
             .ssm_bytes = ssm_bytes,
             .spec_bytes = spec_bytes,
-            .spec_dflash = spec_dflash,
             .spec_mtp = spec_mtp,
             .spec_segs = spec_segs,
             .spec_segs_inherited = spec_segs_inherited,
@@ -2243,7 +2240,6 @@ pub fn Ops(comptime DiskTier: type) type {
             e.spec_segs = &.{};
             e.spec_segs_inherited = 0;
             e.spec_bytes = 0;
-            e.spec_dflash = null;
             e.spec_mtp = null;
             // Trim or invalidate QSA history past `p` so stale rows from the cut tail
             // can never survive on disk and corrupt a subsequent diverged continuation.
@@ -3156,12 +3152,12 @@ test "selectStoreTarget skips extend_idx for pinned or base .kvp sidecars" {
         .kvp_bytes = 4096,
     });
     // Unpinned non-base entry may be extended.
-    const tgt_open = tier.selectStoreTarget(toks2, 6, false, .dense, .{ .key = 0, .start = null }, null, null, null, &.{});
+    const tgt_open = tier.selectStoreTarget(toks2, 6, false, .dense, .{ .key = 0, .start = null }, null, null, &.{});
     try t.expectEqual(@as(?usize, 0), tgt_open.extend_idx);
 
     // Pinned entry must NOT be extended in place.
     try tier.pinKvpEntry(1);
-    const tgt_pinned = tier.selectStoreTarget(toks2, 6, false, .dense, .{ .key = 0, .start = null }, null, null, null, &.{});
+    const tgt_pinned = tier.selectStoreTarget(toks2, 6, false, .dense, .{ .key = 0, .start = null }, null, null, &.{});
     try t.expectEqual(@as(?usize, null), tgt_pinned.extend_idx);
     tier.unpinKvpEntry(1);
 
@@ -3180,7 +3176,7 @@ test "selectStoreTarget skips extend_idx for pinned or base .kvp sidecars" {
         .kvp_bytes = 4096,
         .kvp_base = 1,
     });
-    const tgt_base = tier.selectStoreTarget(toks2, 6, false, .dense, .{ .key = 0, .start = null }, null, null, null, &.{});
+    const tgt_base = tier.selectStoreTarget(toks2, 6, false, .dense, .{ .key = 0, .start = null }, null, null, &.{});
     try t.expectEqual(@as(?usize, null), tgt_base.extend_idx);
 }
 
@@ -3208,12 +3204,12 @@ test "selectStoreTarget does not supersede kvp_required entry missing its .kvp s
         .last_used = 1,
         .kvp_bytes = 0,
     });
-    const tgt = tier.selectStoreTarget(toks, 4, false, .dense, .{ .key = 0, .start = null }, null, null, null, &.{});
+    const tgt = tier.selectStoreTarget(toks, 4, false, .dense, .{ .key = 0, .start = null }, null, null, &.{});
     try t.expect(!tgt.superseded);
     try t.expectEqual(@as(?usize, 0), tgt.ssm_only_idx);
 
     tier.entries.items[0].kvp_bytes = 4096;
-    const tgt_ok = tier.selectStoreTarget(toks, 4, false, .dense, .{ .key = 0, .start = null }, null, null, null, &.{});
+    const tgt_ok = tier.selectStoreTarget(toks, 4, false, .dense, .{ .key = 0, .start = null }, null, null, &.{});
     try t.expect(tgt_ok.superseded);
 }
 

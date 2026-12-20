@@ -1743,10 +1743,10 @@ test "only the models with per-slot head state are admitted to the MTP slot grou
     t.arch_state = .{};
     t.moe_layers = &.{};
     t.expert_stream = null;
-    for ([_][]const u8{ "qwen4_exp", "mimo_v2", "glm5_next", "deepseek_v41", "qwen3_moe", "" }) |model_type| {
+    for ([_][]const u8{ "qwen4_exp", "deepseek_v41", "step5_vl", "qwen3_moe", "" }) |model_type| {
         t.config = .{ .model_type = model_type, .full_attention_interval = 4 };
         const admitted = sched.modelBatches(&t);
-        const per_slot_head = std.mem.eql(u8, model_type, "qwen4_exp") or std.mem.eql(u8, model_type, "mimo_v2");
+        const per_slot_head = std.mem.eql(u8, model_type, "qwen4_exp");
         try testing.expectEqual(per_slot_head and registry.ofModelType(model_type) != null, admitted);
     }
 }
@@ -1769,7 +1769,7 @@ test "a fired thinking bound keeps an MTP slot speculating and the answer in MTP
     // A head that may not resume leaves `.think_bound`: plain, as before.
     gen.spec_disable_reason = .think_bound;
     try testing.expect(thinkBoundForcesPlain(&gen));
-    // DFlash2 carries no MTP head: a fired bound still decodes it plain.
+    // Without an MTP head or block drafter, a fired bound always decodes plain.
     gen.mtp = null;
     gen.drafter_on = false;
     gen.spec_disable_reason = .none;

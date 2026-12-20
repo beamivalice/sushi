@@ -63,18 +63,6 @@ PACKS = {
                               "spec": (EXACT + MTP33, ["spec"])}),
     "qwen-4bpw": dict(dir="Qwen3.8-Flash-Next-Sushi-4bpw", ids="qwen", n_ids=4, slots=SLOTS, captures={},
                       blocks={"stream": (EXACT + ["--no-mtp", "--ssd-budget-gb", "24"], ["serial", "raw"])}),
-    "glm": dict(dir="GLM-5.3-Flash-Sushi-2.4bpw", ids="text", n_ids=4, slots=SLOTS,
-                captures={"generic": []},
-                blocks={"serial": (EXACT + ["--no-drafter"], ["serial", "raw", "batch2", "batch4"]),
-                        "spec": (EXACT + ["--drafter-min-depth", "4", "--drafter-max-depth", "4"], ["spec"]),
-                        "hot": (HOT, ["hot", "image"]),
-                        "ssd": (SSD, ["ssd"])}),
-    "mimo": dict(dir="MiMo-V2.6-Flash-Sushi-2.3bpw", ids="text", n_ids=4, slots=SLOTS,
-                 captures={"kv8": ["--kv-quant", "8"]},
-                 blocks={"serial": (EXACT + ["--no-mtp"], ["serial", "raw", "batch2"]),
-                         "spec": (EXACT + MTP33, ["spec"]),
-                         "hot": (HOT, ["hot", "image"]),
-                         "ssd": (SSD, ["ssd"])}),
     "dsv41": dict(dir="DeepSeek-V4.1-Flash-1017-Sushi-STQ-1.75bpw", ids="dsv41", n_ids=2,
                   slots=["--ssd-budget-gb", "48", "--max-concurrent", "1"],
                   captures={"generic": []},
@@ -85,10 +73,7 @@ PACKS = {
 }
 QUICK = {"qwen-stq": (HOT + MTP33, ["serial", "spec", "batch", "repeat"]),
          "qwen-2bpw": (HOT + MTP33, ["serial", "spec", "batch", "repeat"]),
-         "glm": (HOT + ["--drafter-min-depth", "4", "--drafter-max-depth", "4"], ["serial", "spec", "batch", "repeat", "image"]),
-         "dsv41": (HOT + ["--vision", "--mtp-min-depth", "2", "--mtp-max-depth", "2"], ["serial", "spec", "repeat", "image"]),
-         "mimo": (["--prefix-cache-mem", "1GB", "--prefix-cache-disk", "off"] + MTP33,
-                  ["serial", "spec", "batch", "repeat"])}
+         "dsv41": (HOT + ["--vision", "--mtp-min-depth", "2", "--mtp-max-depth", "2"], ["serial", "spec", "repeat", "image"])}
 CAPTURE_IDS = ["code-python-intervalset", "math-compute-integral", "multilingual-translate-th-zh-ja-ar", "story-night-train"]
 IDS_FILE = {"qwen": "qwen38-flash-next-bf16-gdnf32-8cat-v1.prompts.jsonl",
             "text": "qwen38-flash-next-bf16-gdnf32-8cat-v1.prompts.jsonl",
@@ -154,7 +139,7 @@ NOISE = [(re.compile(r"\s+req=\d+$"), ""),
          (re.compile(r"\d+\.\d+"), "#"), (re.compile(r"\b[ep]\d+-\d+\b"), "#"), (re.compile(r"\be\d+\b"), "e#"),
          # Wall-clock counters of the spec controllers, and which of two concurrent rows committed first.
          (re.compile(r"\b(stalls|table|table_drops)=\S+"), r"\1=#"), (re.compile(r"\bentry \d+/"), "entry #/")]
-TAGS = re.compile(r"\[(cache|disk-cache|hot-cache|spec-stats|mtp-planner|kv-cache|mtp|dflash|dsv41-prefix|prefix|batched)\]")
+TAGS = re.compile(r"\[(cache|disk-cache|hot-cache|spec-stats|mtp-planner|kv-cache|mtp|dsv41-prefix|prefix|batched)\]")
 
 
 def log_lines(seg):

@@ -847,10 +847,10 @@ test "checkpoint catalog: scan_subdirs keeps subdir_shards separate from main te
         "{\"__metadata__\":{\"pack_revision\":\"2.0\"},\"model.w\":{\"dtype\":\"F32\",\"shape\":[2],\"data_offsets\":[0,8]}}",
         &@as([8]u8, @splat(0)),
     );
-    try tmp.dir.createDirPath(io, "dflash2");
+    try tmp.dir.createDirPath(io, "mtp");
     try writeRawShard(
         tmp.dir,
-        "dflash2/model.safetensors",
+        "mtp/model.safetensors",
         "{\"__metadata__\":{\"pack_revision\":\"2.0\"},\"model.w\":{\"dtype\":\"F32\",\"shape\":[4],\"data_offsets\":[0,16]}}",
         &@as([16]u8, @splat(0)),
     );
@@ -861,7 +861,7 @@ test "checkpoint catalog: scan_subdirs keeps subdir_shards separate from main te
     defer cat.deinit();
     try testing.expectEqual(@as(usize, 1), cat.shards.len);
     try testing.expectEqual(@as(usize, 1), cat.subdir_shards.len);
-    try testing.expectEqualStrings("dflash2/model.safetensors", cat.subdir_shards[0].name);
+    try testing.expectEqualStrings("mtp/model.safetensors", cat.subdir_shards[0].name);
     // Subdir tensor with identical name must not pollute main catalog's `tensors` or `by_name`.
     try testing.expectEqual(@as(usize, 1), cat.tensors.len);
     try testing.expectEqual(@as(u64, 8), cat.get("model.w").?.nbytes);
@@ -1204,8 +1204,8 @@ test "pipeline manifest: plan pack tracks dtype, addPackFromCatalog and scoped a
     try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = "{\"model_type\":\"dsv41\"}" });
     try writeShard(tmp.dir, "model-01.safetensors", 16);
     try writeShard(tmp.dir, "stray.safetensors", 32);
-    try tmp.dir.createDirPath(io, "dflash2");
-    try writeShard(tmp.dir, "dflash2/model.safetensors", 24);
+    try tmp.dir.createDirPath(io, "mtp");
+    try writeShard(tmp.dir, "mtp/model.safetensors", 24);
     try tmp.dir.symLink(io, "model-01.safetensors", "link.safetensors", .{});
     try tmp.dir.writeFile(io, .{
         .sub_path = "model.safetensors.index.json",

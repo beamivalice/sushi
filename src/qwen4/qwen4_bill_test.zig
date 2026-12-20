@@ -1058,7 +1058,7 @@ test "the advertised context does not move with the cache ask" {
 }
 
 test "prefillRequestTerms: the admission bill's new terms are qwen4_exp-only" {
-    if (!archBuilt("qwen4") or !archBuilt("glm5")) return error.SkipZigTest;
+    if (!archBuilt("qwen4")) return error.SkipZigTest;
     const qsa_fused_off = qsaScoreFusedOffGuard();
     defer qsa_fused_off.deinit();
     // The allocator side of the reservation is gated (`prefill_plan.reservedPrefillTokens`); the
@@ -1077,7 +1077,7 @@ test "prefillRequestTerms: the admission bill's new terms are qwen4_exp-only" {
 
     // Supplies the donating case so the qwen4_exp assertion below is falsifiable; the ungated loop reads 0 through `.{}`.
     const warm = WarmPrefix{ .matched_tokens = 100_000, .capacity_tokens = 400_000, .will_donate = true };
-    for ([_][]const u8{ "glm5_next", "not_a_served_arch" }) |mt| {
+    for ([_][]const u8{ "deepseek_v41", "not_a_served_arch" }) |mt| {
         var cfg = fixtures.qwen4ExpOomConfig();
         cfg.model_type = mt;
         const terms = prefillRequestTerms(&cfg, seq, max_tokens, kv_bits, chunk, warm);
@@ -3623,7 +3623,7 @@ test "qwen4 cooler: host-tier EXL3/STQ/BF16 routing, config, flags, contract, an
     const qwen4_fixtures = @import("qwen4_fixtures.zig");
 
     // 1. Format routing: EXL3 (.mcg/.mul1) and STQ (.spec1/.std1/.pair1) + BF16 run on Cooler;
-    //    pure affine/MXFP4, `.alpha`, non-STQ `trunk_quant`, and DFlash2 stay on `.mlx_gap`.
+    //    pure affine/MXFP4, `.alpha`, and non-STQ `trunk_quant` stay on `.mlx_gap`.
     var c: model_mod.ModelConfig = .{
         .model_type = "qwen4_exp",
         .num_hidden_layers = 48,

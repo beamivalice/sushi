@@ -1278,7 +1278,7 @@ fn splitKNaxKernel(c: Call, t: Tile, align_m: bool, align_n: bool, align_k: bool
 /// Worst-case FP32 split-K NAX partial buffer bytes allocated for a dense `[m, k] @ [k, n]` matmul on Class.d,
 /// covering both the `M = 4..64` small-M Split-K NAX regime and the general high-`K` Split-K NAX branch of
 /// `steelPath` for any `M >= 4` (`M <= 3` uses `gemvWide` / `gemv` with zero partials on aligned transposed weights).
-/// Used by static-ledger vision arena estimators (`hy4_ledger`, `hy4_vision`, mirrored in host math in `step5_bill`).
+/// Used by static-ledger vision arena estimators (mirrored in host math in `step5_bill`).
 pub fn splitKNaxPartialsBytesMost(m: usize, n: usize, k: usize) usize {
     if (m < 4 or n == 0 or k == 0) return 0;
     const big = @max(m, n);

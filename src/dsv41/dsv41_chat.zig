@@ -1,5 +1,5 @@
 //! DeepSeek-V4.1's chat face (`arch/chat.zig` reads it): its effort scale, the encoder-pinned template, and the
-//! pre-tokenizer its tokenizer.json spells (shared with Hy4-Flash, `tokenizer_deepseek.face`).
+//! pre-tokenizer its tokenizer.json spells (`tokenizer_deepseek.face`).
 const std = @import("std");
 const eff = @import("../effort.zig");
 const arch_chat = @import("../arch/chat.zig");

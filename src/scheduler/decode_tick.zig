@@ -368,8 +368,7 @@ pub fn runSideTick(sch: *Scheduler, all: []*Slot) anyerror!void {
         defer _ = mlx.engine.setPassPhase(prev_mtp_pp);
         mtp_tick.runMtpGroups(sch, mtp_buf[0..mtp_group_n]);
     }
-    // A DFlash2 GLM slot in company decodes as a plain row of the grouped tick (a row for another
-    // request beats a draft row, glm5-arch#concurrency); alone it drafts.
+    // A slot in company decodes as a plain row of the grouped tick; alone it runs solo.
     for (rows_buf[0..rows_n]) |slot| {
         if (sched.rowsInCompany(slot, rows_buf[0..rows_n], batchable_buf[0..batchable_n]) and batchable_n < batchable_buf.len) {
             batchable_buf[batchable_n] = slot;
@@ -493,7 +492,7 @@ pub fn loopGuardTick(sch: *Scheduler, slot: *Slot, gen: *Generator) !bool {
     }
 }
 
-/// Drive one Generator step (regular / DFlash / MTP) and push emitted
+/// Drive one Generator step (regular / drafter / MTP) and push emitted
 /// tokens into the slot's output ring. Mirrors the existing
 /// `StreamingTokenStream` adapter contract: 0..N tokens per call, with EOS
 /// stopping the slot but NOT being emitted.

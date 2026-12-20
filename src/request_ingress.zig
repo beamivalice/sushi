@@ -472,9 +472,7 @@ pub fn admitAndArm(
     );
 
     const bill_head = request_admission.requestBillsMtpHead(
-        params.enable_drafter,
         out.enable_mtp,
-        false,
         request_admission.mtpCapable(params.lm),
         .{
             .repeat_penalty = params.sampling.repeat_penalty,

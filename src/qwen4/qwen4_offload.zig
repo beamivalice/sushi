@@ -36,7 +36,7 @@ pub const max_offload_layers: usize = 64;
 pub const max_tail_frames: usize = arch_kv.max_tail_frames;
 /// Maximum consecutive QSA blocks prepared in one `appendKvSlab` launch.
 pub const max_tail_blocks: usize = 384;
-/// Keep 2 unsealed tail pages pinned per `(req_slot, layer_ord)` so unaccepted MTP / DFlash drafts write 0 SSD bytes.
+/// Keep 2 unsealed tail pages pinned per `(req_slot, layer_ord)` so unaccepted MTP drafts write 0 SSD bytes.
 pub const default_keep_unsealed_tails: u8 = arch_kv.default_keep_unsealed_tails;
 
 /// Unified invalid physical-block sentinel (`-1`, never `0` which aliases slab 0 / `packPhysBlk(0,0)`).

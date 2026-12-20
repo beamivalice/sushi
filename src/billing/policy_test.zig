@@ -444,15 +444,13 @@ test "contextKvHold names max_kv_tokens only when the cap holds the context" {
     try testing.expectEqual(@as(u64, 0), contextKvHold(&cfg));
 }
 
-test "a streamed Flash-Next load bills no expert fill peak; MiMo and GLM keep theirs" {
+test "a streamed Flash-Next load bills no expert fill peak; other archs keep theirs" {
     try test_note.needArchs(&.{"qwen4"});
     const fill: u64 = 1_848_000_000;
     const qwen = model_mod.ModelConfig{ .model_type = "qwen4_exp", .expert_streaming = true };
-    const mimo = model_mod.ModelConfig{ .model_type = "mimo_v2", .expert_streaming = true };
-    const glm = model_mod.ModelConfig{ .model_type = "glm5_next", .expert_streaming = true };
+    const other = model_mod.ModelConfig{ .model_type = "unserved_arch", .expert_streaming = true };
     try testing.expectEqual(@as(u64, 0), billedFillPeakBytes(&qwen, fill));
-    try testing.expectEqual(fill, billedFillPeakBytes(&mimo, fill));
-    try testing.expectEqual(fill, billedFillPeakBytes(&glm, fill));
+    try testing.expectEqual(fill, billedFillPeakBytes(&other, fill));
 }
 
 test "a streamed Step-5 load fills preallocated slabs in place: zero fill peak, loadStagingBytes bills workspace only" {

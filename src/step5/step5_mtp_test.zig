@@ -1892,7 +1892,7 @@ fn expectWidthExactRow(got: []const f32, want: []const f32) !void {
         if (x > got[ag]) ag = i;
         if (y > want[aw]) aw = i;
     }
-    // Strict Hy4 `1e-5 * peak` bar (backed by `step5_forward.mmByRow` + chronological sliding ring).
+    // Strict `1e-5 * peak` bar (backed by `step5_forward.mmByRow` + chronological sliding ring).
     const tol: f32 = 1e-5;
     if (worst > tol * peak or ag != aw) {
         std.debug.print("step5 stq widthExact row: worst |Δ|={e:.3} peak={e:.3} rel={e:.3} (tol={e:.1}); argmax {d} vs {d}\n", .{ worst, peak, worst / peak, tol, ag, aw });

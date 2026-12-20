@@ -1094,7 +1094,7 @@ pub fn testCase11() !void {
     kernels.setDecodeParams(dec);
 
     // Case A: in=4096, out=256, nsplit=32 (> old 24 cap), kph=1 (NAX) / kph=4 (SIMD), rows=1,3,8 (exercises gv0+gv1).
-    // Case B: in=1152, out=256, nsplit=9 (Hy4 dense_down split), kph=4 (NAX), rows=1,8.
+    // Case B: in=1152, out=256, nsplit=9 (dense_down split), kph=4 (NAX), rows=1,8.
     const shapes = [_]struct { in: c_int, out: c_int, nsplit: c_int, kph: c_int, nax: bool, rows: []const c_int }{
         .{ .in = 4096, .out = 256, .nsplit = 32, .kph = 1, .nax = true, .rows = &.{ 1, 3, 8 } },
         .{ .in = 1152, .out = 256, .nsplit = 9, .kph = 4, .nax = true, .rows = &.{ 1, 8 } },

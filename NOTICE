@@ -87,17 +87,6 @@ Apache License, Version 2.0
 ================================================================================
 
 --------------------------------------------------------------------------------
-MiMo V2 reference implementation
-https://huggingface.co/XiaomiMiMo/MiMo-V2.6-Flash-RL
-Copyright 2026 Xiaomi Corporation.
-Copyright 2026 The HuggingFace Inc. team.
-Licensed under the Apache License, Version 2.0.
-
-`src/fixtures/mimo_v26_chat_template.jinja` is the checkpoint's
-`chat_template` from tokenizer_config.json, unmodified, used as a test
-fixture; the model repository declares it under the MIT License.
-
---------------------------------------------------------------------------------
 MTPLX
 https://github.com/youssofal/mtplx
 Copyright 2026 Youssof Altoukhi
@@ -318,7 +307,7 @@ Ported after the 2026-09-17 detach; each site names its upstream pull request:
   * The SSD restore's rows credited at admission (`LookupResult.slot_owned`
     in `src/prefix_cache.zig`, its read in `src/scheduler.zig`), from
     mlx-serve #621 by Josh Bellis (@jdbellis). Modifications: the hybrid
-    restore only (MiMo's ring restore stays uncredited), proved by a live
+    restore only, proved by a live
     peak-against-bill read before landing.
   * Checked `config.json` reads (`cfgField`, `cfgInt`, `cfgF32`, `cfgObject`
     and `cfgString` in `src/model.zig`, the root and size checks in

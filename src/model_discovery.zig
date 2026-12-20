@@ -19,16 +19,6 @@ const test_note = @import("test_note.zig");
 const log = @import("log.zig");
 const pack_state = @import("pack_state.zig");
 const model_settings = @import("model_settings.zig");
-
-/// Returns true when a config.json root declares a legacy DFlash2 sidecar contract
-/// (`block_size`, `mask_token_id`, `target_layer_ids`, optionally nested under `dflash_config`).
-fn isDflashConfigJson(root: std.json.ObjectMap) bool {
-    const dc = if (root.get("dflash_config")) |v| (if (v == .object) v.object else null) else null;
-    const has_bs = root.get("block_size") != null or (dc != null and dc.?.get("block_size") != null);
-    const has_mask = root.get("mask_token_id") != null or (dc != null and dc.?.get("mask_token_id") != null);
-    const has_targets = root.get("target_layer_ids") != null or (dc != null and dc.?.get("target_layer_ids") != null);
-    return has_bs and has_mask and has_targets;
-}
 const mtp = @import("mtp.zig");
 const expert_stream_store = @import("expert_stream/store.zig");
 const ngram_store = @import("ngram_store.zig");
@@ -66,10 +56,6 @@ const ConfigPeek = union(enum) {
     supported: []const u8, // static (`arch_config.discoveredType`)
     unsupported_arch: []const u8, // owned dupe of model_type
     unsupported_quant: []const u8, // owned dupe of quantization.mode
-    /// Declares the DFlash config contract — a spec-decode sidecar whatever
-    /// its `model_type` says (DFlash2 ships a bare "qwen3" with no embed
-    /// weights; registering it as chat dies at cold load).
-    drafter,
     missing_or_unparseable,
 };
 
@@ -107,10 +93,6 @@ fn peekConfig(io: std.Io, allocator: std.mem.Allocator, dir: std.Io.Dir, entry_n
     defer parsed.deinit();
     if (parsed.value != .object) return .missing_or_unparseable;
     const root = parsed.value.object;
-    // The DFlash contract outranks model_type: a DFlash2 sidecar is
-    // config-indistinguishable from its trunk family without this probe (one
-    // predicate, shared with the loader's own detection).
-    if (isDflashConfigJson(root)) return .drafter;
     const mt_str: []const u8 = if (root.get("model_type")) |mt_val| blk: {
         if (mt_val != .string) return .missing_or_unparseable;
         break :blk mt_val.string;
@@ -442,7 +424,6 @@ pub fn classifyModelPath(io: std.Io, allocator: std.mem.Allocator, abs_path: []c
             allocator.free(mode);
             break :blk .unsupported;
         },
-        .drafter => .drafter,
         .supported => |mt| modelKindFromType(mt),
     };
 }
@@ -935,10 +916,6 @@ fn checkModelDir(
             log.info("[discovery] skip {s}: unsupported quantization mode '{s}' (supported: affine, mxfp4, mxfp8)\n", .{ log_name, mode });
             return .skipped;
         },
-        .drafter => {
-            log.info("[discovery] skip {s}: DFlash drafter sidecar, not a standalone model\n", .{log_name});
-            return .skipped;
-        },
         .supported => |mt| .{ .accepted = mt },
     };
 }
@@ -1165,7 +1142,6 @@ pub fn probeModelDir(io: std.Io, allocator: std.mem.Allocator, abs_path: []const
             allocator.free(mode);
             return error.UnsupportedQuantMode;
         },
-        .drafter => return error.UnsupportedArch,
         .supported => |mt| mt,
     };
     var sub = dir.openDir(io, base, .{ .iterate = true }) catch return .{ .model_type = model_type, .bytes_on_disk = null };
@@ -2116,16 +2092,13 @@ test "modelKindFromType labels every family (list TYPE column + run preflight)" 
     try test_note.needArchs(&.{ "qwen4", "dsv41" });
     try testing.expectEqual(ModelKind.chat, modelKindFromType("qwen4_exp"));
     try testing.expectEqual(ModelKind.chat, modelKindFromType("deepseek_v41"));
-    try testing.expectEqual(ModelKind.unsupported, modelKindFromType("mimo_v2"));
-    try testing.expectEqual(ModelKind.unsupported, modelKindFromType("glm5_next"));
     try testing.expectEqual(ModelKind.unsupported, modelKindFromType("gemma4"));
     try testing.expectEqual(ModelKind.unsupported, modelKindFromType("qwen3_5_moe"));
     // Drafter sidecars, and genuinely unsupported archs (media
     // generation included: it is no longer served).
     try testing.expectEqual(ModelKind.unsupported, modelKindFromType("flux2-klein-4b"));
-    // DFlash sidecars ride the same `*_assistant` suffix rule — never listed
-    // as primary models.
-    try testing.expectEqual(ModelKind.drafter, modelKindFromType("glm5_next_assistant"));
+    // Retired sidecars ride the `*_assistant` suffix rule — never listed as primary models.
+    try testing.expectEqual(ModelKind.drafter, modelKindFromType("legacy_assistant"));
     try testing.expectEqual(ModelKind.unsupported, modelKindFromType("vit"));
     // Labels stay column-friendly.
     try testing.expectEqualStrings("chat", ModelKind.chat.label());
@@ -2144,7 +2117,7 @@ test "classifyModelPath: drafter dirs classify; junk is null" {
     defer tmp.cleanup();
 
     try tmp.dir.createDirPath(io, "drafter");
-    try tmp.dir.writeFile(io, .{ .sub_path = "drafter/config.json", .data = "{\"model_type\":\"glm5_next_assistant\"}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "drafter/config.json", .data = "{\"model_type\":\"legacy_assistant\"}" });
     try tmp.dir.createDirPath(io, "junk");
 
     var path_buf: [std.fs.max_path_bytes]u8 = undefined;
@@ -2164,41 +2137,6 @@ test "classifyModelPath: drafter dirs classify; junk is null" {
     try testing.expect(classifyModelPath(io, allocator, junk) == null);
     try testing.expect(classifyModelPath(io, allocator, "") == null);
     try testing.expect(classifyModelPath(io, allocator, "rel/path") == null);
-}
-
-test "a DFlash2 sidecar (bare chat model_type + dflash_config) classifies as drafter, never listed" {
-    // incoai/Qwen3.8-27B-DFlash2 ships `model_type: "qwen3"` — the
-    // `*_assistant` suffix rule alone would register it as a standalone chat
-    // model and die at cold load (no embed weights). Classification consults
-    // the DFlash config contract too (dflash.isDflashConfigJson — the ONE
-    // predicate the loader itself keys on).
-    const io = std.testing.io;
-    const allocator = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{ .iterate = true });
-    defer tmp.cleanup();
-
-    const d2_config =
-        \\{"model_type":"qwen3",
-        \\ "dflash_config":{"block_size":8,"mask_token_id":248070,"target_layer_ids":[5,19],
-        \\   "conv_kernel_size":2,"conv_group_size":16,"selector_rank":256,"selector_top_k":16},
-        \\ "hidden_size":5120,"num_hidden_layers":5,"num_attention_heads":32,"head_dim":128,
-        \\ "intermediate_size":17408,"rms_norm_eps":1e-6,"sliding_window":2048,
-        \\ "layer_types":["sliding_attention","sliding_attention","sliding_attention","sliding_attention","sliding_attention"]}
-    ;
-    try tmp.dir.createDirPath(io, "d2");
-    try tmp.dir.writeFile(io, .{ .sub_path = "d2/config.json", .data = d2_config });
-
-    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const root_len = try tmp.dir.realPath(io, &path_buf);
-    const root = path_buf[0..root_len];
-    const p = try std.fmt.allocPrint(allocator, "{s}/d2", .{root});
-    defer allocator.free(p);
-    try testing.expectEqual(ModelKind.drafter, classifyModelPath(io, allocator, p).?);
-
-    // The discovery scan skips it entirely.
-    var result = try discoverModels(io, allocator, root);
-    defer result.deinit();
-    try testing.expectEqual(@as(usize, 0), result.models.len);
 }
 
 test "a .gguf path or a directory holding one is a GGUF path, refused by name" {
@@ -2252,8 +2190,6 @@ test "the supported model_type list is the served four" {
         try testing.expectEqual(@import("arch/meta.zig").ofModelType(t) != null, isSupportedModelType(t));
     }
     try testing.expectEqual(@import("arch/meta.zig").ofModelType("qwen4_exp") != null, isSupportedModelType("qwen4_exp_text"));
-    // The config parse reads `glm5_next_text`; discovery has never listed it.
-    try testing.expect(!isSupportedModelType("glm5_next_text"));
     for ([_][]const u8{ "qwen3", "qwen3_moe", "qwen3_5_moe", "gemma3_text", "gemma4", "llama", "lfm2", "lfm2_vl", "bert", "totally_made_up_arch" }) |t| {
         try testing.expect(!isSupportedModelType(t));
     }
@@ -2649,12 +2585,6 @@ test "discovery below a root skips tiny-models, test-fixtures and dot folders at
 
 test "a stub states what its arch wires: the dense prefix from moe_layer_freq, the first routed layer, video" {
     const built = @import("arch/meta.zig").ofModelType;
-    if (built("mimo_v2") != null) {
-        const mimo = parseStubMeta(testing.allocator, "{\"model_type\":\"mimo_v2\",\"num_hidden_layers\":3,\"moe_layer_freq\":[0,0,1],\"vision_config\":{},\"video_token_id\":9}", true);
-        try testing.expectEqual(@as(u32, 2), mimo.first_moe_layer);
-        try testing.expect(mimo.has_vision and !mimo.has_video);
-        try testing.expectEqual(@as(u16, 1), factsOf("mimo_v2").stub_first_moe);
-    }
     if (built("qwen4_exp") != null) {
         const qwen = parseStubMeta(testing.allocator, "{\"model_type\":\"qwen4_exp\",\"num_hidden_layers\":3,\"moe_layer_freq\":[0,0,1],\"vision_config\":{},\"video_token_id\":9}", true);
         try testing.expectEqual(@as(u32, 0), qwen.first_moe_layer);

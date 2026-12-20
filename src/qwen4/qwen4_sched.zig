@@ -102,7 +102,7 @@ pub fn plannerObservesPlainRows(xfm: *const Trunk) bool {
 ///
 /// Eligible: a text-only, unstarted, uncancelled prompt on a resident-expert qwen4 trunk with no LoopCD runtime,
 /// whose uncached suffix fits one joint chunk plus a tail. Native MTP consumes the same suffix captures
-/// after prefix reuse. Refused: vision/media/M-RoPE, DFlash, per-token logprobs, in-flight restores, streamed experts
+/// after prefix reuse. Refused: vision/media/M-RoPE, drafter, per-token logprobs, in-flight restores, streamed experts
 /// (their per-row fill engines cannot ride the joined stream), and any prompt past `PACKED_GROUP_MAX_TAIL`.
 pub fn packedPrefillEligible(slot: *const sched.SlotConstView) bool {
     const cfg = slot.model.config orelse return false;

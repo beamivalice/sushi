@@ -1,4 +1,4 @@
-//! Exact shared-expert reuse of GLM's cooperative F16 dot for DFlash verify rows.
+//! Exact shared-expert reuse of cooperative F16 dot for verify rows.
 //! Routing IDs must be valid for the supplied expert bank, as in the baseline API.
 const std = @import("std");
 const mlx = @import("mlx_host").mlx;
@@ -506,7 +506,7 @@ fn unfoldedChainMatches(dec: @import("expert_exl3.zig").Decode, rate: c_int, row
     try exact(got[1], got[0]);
 }
 
-// DFlash verify sends three rows (the three-member kernel) or four (the paired one); the small scale puts the unfolded
+// Verify sends three rows (the three-member kernel) or four (the paired one); the small scale puts the unfolded
 // inner sums below f16's normal range.
 test "GLM serves spec1 on group2's routed chain with the unfolded oracle's bytes" {
     try mlx.requireGpu();

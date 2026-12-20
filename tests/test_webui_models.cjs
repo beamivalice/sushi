@@ -403,13 +403,11 @@ async function main() {
 
   for (const [id, pick, bytes, label] of [
     ['deepseek_v41', '4M', 2218786816, '4M (2.2 GB)'],
-    ['hy_v4_flash', '2M', 1681915904, '2M (1.7 GB)'],
     ['qwen4_exp', '256K', 86114304, '256K (0.1 GB)'],
     ['qwen4_moe', '1M', 277348352, '1M (0.3 GB)'],
   ]) {
     const keys = ['engram_cache_rows'];
     const limits = { engram_cache_rows: { choices: ['off', pick], bytes: { off: 0, auto: bytes, [pick]: bytes } } };
-    if (id === 'hy_v4_flash') limits.engram_cache_rows.bytes.auto = 802 * 2 ** 20;
     if (id === 'deepseek_v41') {
       limits.engram_cache_rows.bytes.auto = 529 * 2 ** 20;
       keys.push('engram_resident_scales');
@@ -425,7 +423,7 @@ async function main() {
     const buttons = key => [...h.document.querySelectorAll('.set[data-key="' + key + '"] .seg button')].filter(b => !b.hidden);
     const list = () => buttons('engram_cache_rows');
     const click = b => b.dispatchEvent({ type: 'click', bubbles: true });
-    const autoLabel = { deepseek_v41: 'Auto (0.57 GB)', hy_v4_flash: 'Auto (0.84 GB)' }[id] || label.replace(pick, 'Auto');
+    const autoLabel = { deepseek_v41: 'Auto (0.57 GB)' }[id] || label.replace(pick, 'Auto');
     assert.deepEqual(list().map(b => b.textContent), [autoLabel, 'Off (0 GB)', id === 'deepseek_v41' ? '4M (2.3 GB)' : label]);
     assert.equal(list()[1].getAttribute('aria-pressed'), 'true');
     const scales = buttons('engram_resident_scales');
@@ -481,12 +479,12 @@ async function main() {
       }),
     };
     const unloadedModel = {
-      id: 'GLM-5-Next', object: 'model', state: 'unloaded', loaded: false,
+      id: 'Mistral-5', object: 'model', state: 'unloaded', loaded: false,
       bytes_on_disk: 54 * GiB, context_length: 131072, input_modalities: ['text'],
-      meta: { architecture: 'glm5_next', pack_update: { current: '1.0', latest: '2.0', repo: 'sushi-ml/GLM-5-Next' } },
+      meta: { architecture: 'mistral5', pack_update: { current: '1.0', latest: '2.0', repo: 'sushi-ml/Mistral-5' } },
     };
     const unloadedSettings = {
-      id: 'GLM-5-Next', path: '/models/GLM-5-Next', state: 'unloaded', bytes_on_disk: 54 * GiB,
+      id: 'Mistral-5', path: '/models/Mistral-5', state: 'unloaded', bytes_on_disk: 54 * GiB,
       keys: ['ctx_size', 'kv_quant', 'max_kv_tokens', 'max_concurrent', 'prefill_chunk_max', 'prefill_chunk_min', 'max_tokens', 'temperature', 'top_p', 'top_k', 'prefix_cache_disk_gb', 'prefix_cache_mem_gb'],
       settings: allSettings(),
     };
@@ -495,7 +493,7 @@ async function main() {
       models: [dsModel, unloadedModel],
       settingsModels: [dsSettings, unloadedSettings],
       previews: [
-        { model: 'GLM-5-Next', fits: true, already_loaded: false, unload: [{ id: 'DeepSeek-V4.1-Flash' }], cede: [] },
+        { model: 'Mistral-5', fits: true, already_loaded: false, unload: [{ id: 'DeepSeek-V4.1-Flash' }], cede: [] },
       ],
       cacheNamespaces: [
         { id: 'ns-ds41', model: 'DeepSeek-V4.1-Flash', bytes: 8 * GiB, entries: 12, newest_mtime: Date.now() / 1000 - 120, stale: false, held_by_other_process: false, tier: { used_bytes: 8 * GiB, cap_bytes: 20 * GiB, entries: 12, written_bytes: 12 * GiB } },
@@ -577,8 +575,8 @@ async function main() {
     assert.equal(h.document.querySelector('.set[data-key="ssd_budget_gb"]'), null, 'ssd_budget_gb disappears once migrated');
     assert.equal(h.document.querySelector('.set[data-key="weight_budget_gb"] input').value, '48', 'weight_budget_gb adopts migrated value');
 
-    // Switch to unloaded GLM-5-Next -> verify semantic Load Preview warn banner + Pack Update accent banner!
-    h.win.history.pushState(null, '', '/models#GLM-5-Next');
+    // Switch to unloaded Mistral-5 -> verify semantic Load Preview warn banner + Pack Update accent banner!
+    h.win.history.pushState(null, '', '/models#Mistral-5');
     h.win.dispatchEvent(new h.win.PopStateEvent('popstate'));
     await flushMicrotasks();
     await flushMicrotasks();
@@ -955,7 +953,7 @@ async function main() {
     const weirdId = 'org/model "quoted"';
     const models = [
       { id: 'constructor', object: 'model', state: 'ready', loaded: true, bytes_on_disk: 20 * GiB, bytes_resident: 22 * GiB, context_length: 65536, input_modalities: ['text'], meta: { architecture: 'qwen4_exp' } },
-      { id: weirdId, object: 'model', state: 'unloaded', loaded: false, bytes_on_disk: 40 * GiB, context_length: 131072, input_modalities: ['text'], meta: { architecture: 'glm5_next', pack_update: { current: '1.0', latest: '2.0', repo: 'org/upd' } } },
+      { id: weirdId, object: 'model', state: 'unloaded', loaded: false, bytes_on_disk: 40 * GiB, context_length: 131072, input_modalities: ['text'], meta: { architecture: 'mistral5', pack_update: { current: '1.0', latest: '2.0', repo: 'org/upd' } } },
     ];
     const settingsModels = [
       {

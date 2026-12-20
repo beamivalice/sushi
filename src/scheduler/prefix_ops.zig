@@ -232,10 +232,6 @@ pub const WriteThroughCtx = struct {
     entry_id: ?u64 = null,
 };
 
-pub fn dflashContextCoversPrefix(context_len: usize, prefix_len: usize) bool {
-    return context_len == prefix_len;
-}
-
 /// Only an all-pad generation poisons the prefix; a zero-token one still holds a real prefill.
 pub fn commitDeclinesPadOnly(n_gen: usize, all_pad: bool) bool {
     return n_gen > 0 and all_pad;
@@ -460,7 +456,7 @@ pub fn commitCancelledPrefillSlot(slot: *const PrefixSlot, hc: *prefix_cache_mod
     hc.commit_restored = slot.restored_disk.*;
     hc.commit_media_chain = slot.media_chain;
     hc.commit_slot = @intFromPtr(slot.raw);
-    const st = hc.commitWithMediaState(slot.cache, slot.full_prompt[0..len], slot.has_tools, media.key, slot.cache_key, media_start, cps, null, null, len) catch |err| {
+    const st = hc.commitWithMediaState(slot.cache, slot.full_prompt[0..len], slot.has_tools, media.key, slot.cache_key, media_start, cps, null, len) catch |err| {
         log.warn("[hot-cache] cancelled-prefill commit failed: {s}\n", .{mlx.settledErrorName(err)});
         return;
     };
@@ -534,7 +530,7 @@ pub fn commitSlotIfApplicable(host: PrefixHost, slot: *const PrefixSlot) void {
         host.hooks.publish_hot_cache_residency(host.raw);
         return;
     }
-    const mtp_commit: ?prefix_cache_mod.DflashCommit = blk: {
+    const mtp_commit: ?prefix_cache_mod.SpecCommit = blk: {
         const mc = if (gen_ptr.mtp_cache) |*m| m else break :blk null;
         if (gen_ptr.mtp_head_released) break :blk null;
         const committed = gen_ptr.mtpCommittedHistoryLen();
@@ -574,7 +570,7 @@ pub fn commitSlotIfApplicable(host: PrefixHost, slot: *const PrefixSlot) void {
     hc.commit_restored = slot.restored_disk.*;
     hc.commit_media_chain = slot.media_chain;
     hc.commit_slot = @intFromPtr(slot.raw);
-    const finish_st = hc.commitWithRing(slot.cache, total_tokens, slot.has_tools, slot.vision_key, slot.cache_key, slot.media_start, ssm_cps_opt, null, mtp_commit, slot.full_prompt.len, ring_cps) catch |err| {
+    const finish_st = hc.commitWithRing(slot.cache, total_tokens, slot.has_tools, slot.vision_key, slot.cache_key, slot.media_start, ssm_cps_opt, mtp_commit, slot.full_prompt.len, ring_cps) catch |err| {
         log.warn("[hot-cache] commit failed: {s}\n", .{mlx.settledErrorName(err)});
         return;
     };
@@ -784,13 +780,10 @@ test "prefix_ops: cancelled-prefill commit length floor, clamp, and zero" {
     try testing.expect(cancelledPrefillCommitLen(50, 50) == null);
 }
 
-test "prefix_ops: pad-only, dflash-coverage, and write-through gates" {
+test "prefix_ops: pad-only and write-through gates" {
     try testing.expect(!commitDeclinesPadOnly(0, true));
     try testing.expect(!commitDeclinesPadOnly(4, false));
     try testing.expect(commitDeclinesPadOnly(1, true));
-
-    try testing.expect(dflashContextCoversPrefix(128, 128));
-    try testing.expect(!dflashContextCoversPrefix(120, 128));
 
     try testing.expect(writeThroughSpanReached(1024, 1024));
     try testing.expect(!writeThroughSpanReached(1023, 1024));

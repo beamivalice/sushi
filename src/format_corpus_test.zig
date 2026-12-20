@@ -85,7 +85,6 @@ test "format corpus: late system notes never vanish, and a template that places 
     const qwen_tpl = @embedFile("fixtures/qwen38_flash_next_chat_template.jinja");
     const templates = [_]struct { source: []const u8, in_place: bool, model_type: ?[]const u8 = null }{
         .{ .source = qwen_tpl, .in_place = arch_fx.qwen_model_type != null, .model_type = arch_fx.qwen_model_type },
-        .{ .source = @embedFile("fixtures/mimo_v26_chat_template.jinja"), .in_place = true },
         .{ .source = @embedFile("fixtures/dsv41_chat_template.jinja"), .in_place = true },
         .{ .source = "{% for m in messages %}{% if m.role == 'system' and not loop.first %}{{ raise_exception('system must be first') }}{% endif %}{{ m.role + ':' + (m.content or '') + ';' }}{% endfor %}", .in_place = false },
     };
@@ -1122,11 +1121,11 @@ pub const corpus = [_]Expect{
         .tool_bool_value = true,
     },
     .{
-        // Hy4-Flash (decoded): the tokenizer reads its `<think:opensource>` and `<tool_call:opensource>`/`<arg_key:
-        // opensource>` tokens as GLM's plain tags; the calls' wrapper keeps its `:opensource` spelling. Thinking-on
+        // Opensource wrapper (decoded): the tokenizer reads `<think:opensource>` and `<tool_call:opensource>`/`<arg_key:
+        // opensource>` tokens as plain tags; the calls' wrapper keeps its `:opensource` spelling. Thinking-on
         // ends the prompt in the opener, so the output starts inside the thought.
-        .family = "hy4",
-        .name = "template-opened thought, then GLM's calls inside the :opensource wrapper",
+        .family = "opensource",
+        .name = "template-opened thought, then arg_key calls inside the :opensource wrapper",
         .raw = "The user wants Tokyo's weather.</think><tool_calls:opensource><tool_call>get_weather" ++
             "<arg_key>city</arg_key><arg_value>Tokyo</arg_value>" ++
             "<arg_key>celsius</arg_key><arg_value>true</arg_value></tool_call></tool_calls:opensource>",
@@ -1142,8 +1141,8 @@ pub const corpus = [_]Expect{
         .tool_bool_value = true,
     },
     .{
-        // Hy4-Flash: a reply with thinking on and no call: the thought and the answer split at the decoded closer.
-        .family = "hy4",
+        // Opensource wrapper: a reply with thinking on and no call: the thought and the answer split at the decoded closer.
+        .family = "opensource",
         .name = "template-opened thought, then an answer",
         .raw = "Paris is the capital.</think>The capital of France is Paris.",
         .thinking = true,
@@ -1153,11 +1152,11 @@ pub const corpus = [_]Expect{
         .content_exact = "The capital of France is Paris.",
     },
     .{
-        .family = "hy4",
+        .family = "opensource",
         .name = "template-opened thought, then two calls in one :opensource wrapper",
-        .raw = "Two reads are needed.</think>" ++ hy4_open ++
+        .raw = "Two reads are needed.</think>" ++ opensource_open ++
             "<tool_call>read<arg_key>path</arg_key><arg_value>a.txt</arg_value></tool_call>" ++
-            "<tool_call>read<arg_key>path</arg_key><arg_value>b.txt</arg_value></tool_call>" ++ hy4_close,
+            "<tool_call>read<arg_key>path</arg_key><arg_value>b.txt</arg_value></tool_call>" ++ opensource_close,
         .thinking = true,
         .opened_by_template = true,
         .dialect = .arg_key,
@@ -1170,9 +1169,9 @@ pub const corpus = [_]Expect{
         .last_tool_arg_value = "b.txt",
     },
     .{
-        .family = "hy4",
+        .family = "opensource",
         .name = "a call after an answer's preamble, the wrapper never in content",
-        .raw = "I'll read it.\n" ++ hy4_open ++ "<tool_call>read<arg_key>path</arg_key><arg_value>a.txt</arg_value></tool_call>" ++ hy4_close,
+        .raw = "I'll read it.\n" ++ opensource_open ++ "<tool_call>read<arg_key>path</arg_key><arg_value>a.txt</arg_value></tool_call>" ++ opensource_close,
         .dialect = .arg_key,
         .tools_json = write_read_tools_schema,
         .tool_name = "read",
@@ -1180,11 +1179,11 @@ pub const corpus = [_]Expect{
         .tool_arg_value = "a.txt",
     },
     .{
-        .family = "hy4",
+        .family = "opensource",
         .name = "every tag in its :opensource spelling, as a pack without the plain tokens decodes it",
-        .raw = hy4_open ++ "<tool_call:opensource>get_weather<arg_key:opensource>city</arg_key:opensource>" ++
+        .raw = opensource_open ++ "<tool_call:opensource>get_weather<arg_key:opensource>city</arg_key:opensource>" ++
             "<arg_value:opensource>Tokyo</arg_value:opensource><arg_key:opensource>celsius</arg_key:opensource>" ++
-            "<arg_value:opensource>true</arg_value:opensource></tool_call:opensource>" ++ hy4_close,
+            "<arg_value:opensource>true</arg_value:opensource></tool_call:opensource>" ++ opensource_close,
         .dialect = .arg_key,
         .tools_json = weather_tool_schema,
         .tool_name = "get_weather",
@@ -1194,17 +1193,17 @@ pub const corpus = [_]Expect{
         .tool_bool_value = true,
     },
     .{
-        .family = "hy4",
+        .family = "opensource",
         .name = "a call with a bare name and no arguments",
-        .raw = hy4_open ++ "<tool_call>list_files</tool_call>" ++ hy4_close,
+        .raw = opensource_open ++ "<tool_call>list_files</tool_call>" ++ opensource_close,
         .dialect = .arg_key,
         .tool_name = "list_files",
         .tool_count = 1,
     },
     .{
-        .family = "hy4",
+        .family = "opensource",
         .name = "truncated mid-arg_value recovers name + closed args, drops the fragment",
-        .raw = hy4_open ++ "<tool_call>write<arg_key>path</arg_key><arg_value>novel.txt</arg_value>" ++
+        .raw = opensource_open ++ "<tool_call>write<arg_key>path</arg_key><arg_value>novel.txt</arg_value>" ++
             "<arg_key>content</arg_key><arg_value>Chapter 1. It was a dark and stormy night and the",
         .dialect = .arg_key,
         .tools_json = write_read_tools_schema,
@@ -1214,10 +1213,10 @@ pub const corpus = [_]Expect{
         .tool_arg_absent = "content",
     },
     .{
-        .family = "hy4",
+        .family = "opensource",
         .name = "markup-bearing argument value round-trips into valid JSON args",
-        .raw = hy4_open ++ "<tool_call>write<arg_key>path</arg_key><arg_value>notes.md</arg_value>" ++
-            "<arg_key>content</arg_key><arg_value>The model closes a thought with </think> and \"quotes\" it.</arg_value></tool_call>" ++ hy4_close,
+        .raw = opensource_open ++ "<tool_call>write<arg_key>path</arg_key><arg_value>notes.md</arg_value>" ++
+            "<arg_key>content</arg_key><arg_value>The model closes a thought with </think> and \"quotes\" it.</arg_value></tool_call>" ++ opensource_close,
         .dialect = .arg_key,
         .tools_json = write_read_tools_schema,
         .tool_name = "write",
@@ -1263,7 +1262,7 @@ pub const corpus = [_]Expect{
     },
     // ── GLM arg_key form inside a bare plural `<tool_calls>` wrapper ────────
     .{
-        .family = "glm5",
+        .family = "arg_key",
         .name = "plural wrapper around newline-separated arg pairs",
         .raw = "I'll check the weather.\n<tool_calls>\n<tool_call>get_weather\n" ++
             "<arg_key>city</arg_key>\n<arg_value>Tokyo</arg_value>\n" ++
@@ -1277,7 +1276,7 @@ pub const corpus = [_]Expect{
         .tool_bool_value = true,
     },
     .{
-        .family = "glm5",
+        .family = "arg_key",
         .name = "template-opened thought, then two calls in one wrapper",
         .raw = "Two reads are needed.</think>\n<tool_calls>\n" ++
             "<tool_call>read\n<arg_key>path</arg_key>\n<arg_value>a.txt</arg_value>\n</tool_call>\n" ++
@@ -1491,7 +1490,7 @@ pub const corpus = [_]Expect{
         .tool_arg_value = "<arg_key>k</arg_key><arg_value>v</arg_value>",
     },
     .{
-        .family = "glm5",
+        .family = "arg_key",
         .name = "a value that spells arg_value's close keeps its bytes",
         .raw = "</think><tool_call>write<arg_key>path</arg_key><arg_value>notes.md</arg_value><arg_key>content</arg_key><arg_value>a </arg_value> b</arg_value></tool_call>",
         .dialect = .arg_key,
@@ -1545,7 +1544,7 @@ pub const corpus = [_]Expect{
         // LIVE capture 2026-09-14 (llmprobe agentic): a GLM
         // call to a PARAMETERLESS tool has no <arg_key>, the one signal the
         // GLM route keyed on, so it fell to the Hermes path and vanished.
-        .family = "glm5",
+        .family = "arg_key",
         .name = "GLM call with a bare name and no arguments",
         .raw = "<tool_calls>\n<tool_call>list_files\n</tool_call>\n</tool_calls>",
         .tool_name = "list_files",
@@ -2066,30 +2065,30 @@ const Dialect = struct {
     value: []const u8,
 };
 
-/// Hy4-Flash's calls as its served model writes them: GLM's `arg_key` calls inside the `:opensource` wrapper.
-const hy4_open = "<tool_calls:opensource>";
-const hy4_close = "</tool_calls:opensource>";
+/// `arg_key` calls inside the `:opensource` wrapper.
+const opensource_open = "<tool_calls:opensource>";
+const opensource_close = "</tool_calls:opensource>";
 
 pub const dialects = [_]Dialect{
     .{
-        .family = "hy4",
+        .family = "opensource",
         .dialect = "arg_key calls in the :opensource wrapper, decoded",
-        .raw = hy4_open ++ "<tool_call>write_file<arg_key>path</arg_key><arg_value>a.txt</arg_value><arg_key>content</arg_key><arg_value>hi</arg_value></tool_call>" ++ hy4_close,
+        .raw = opensource_open ++ "<tool_call>write_file<arg_key>path</arg_key><arg_value>a.txt</arg_value><arg_key>content</arg_key><arg_value>hi</arg_value></tool_call>" ++ opensource_close,
         .name = "write_file",
         .key = "path",
         .value = "a.txt",
     },
     .{
-        .family = "hy4",
+        .family = "opensource",
         .dialect = "every tag in its :opensource spelling",
-        .raw = hy4_open ++ "<tool_call:opensource>write_file<arg_key:opensource>path</arg_key:opensource><arg_value:opensource>a.txt</arg_value:opensource></tool_call:opensource>" ++ hy4_close,
+        .raw = opensource_open ++ "<tool_call:opensource>write_file<arg_key:opensource>path</arg_key:opensource><arg_value:opensource>a.txt</arg_value:opensource></tool_call:opensource>" ++ opensource_close,
         .name = "write_file",
         .key = "path",
         .value = "a.txt",
     },
     .{
         // The checkpoint's own template renders parameter values with no newline framing.
-        .family = "mimo-v2.6",
+        .family = "unframed_fn",
         .dialect = "tool_call wrapper + unframed <function=> body",
         .raw = "<tool_call><function=write_file><parameter=path>a.txt</parameter><parameter=content>hi</parameter></function></tool_call>",
         .name = "write_file",
@@ -2148,8 +2147,8 @@ test "format corpus: every dialect a family declares parses to the same call" {
 const dialect_calls = [_][]const u8{
     "<tool_call>\n<function=get_weather>\n<parameter=city>\nTokyo\n</parameter>\n</function>\n</tool_call>",
     "<tool_call>get_weather<arg_key>city</arg_key><arg_value>Tokyo</arg_value></tool_call>",
-    hy4_open ++ "<tool_call>get_weather<arg_key>city</arg_key><arg_value>Tokyo</arg_value></tool_call>" ++ hy4_close,
-    hy4_open ++ "<tool_call:opensource>get_weather<arg_key:opensource>city</arg_key:opensource><arg_value:opensource>Tokyo</arg_value:opensource></tool_call:opensource>" ++ hy4_close,
+    opensource_open ++ "<tool_call>get_weather<arg_key>city</arg_key><arg_value>Tokyo</arg_value></tool_call>" ++ opensource_close,
+    opensource_open ++ "<tool_call:opensource>get_weather<arg_key:opensource>city</arg_key:opensource><arg_value:opensource>Tokyo</arg_value:opensource></tool_call:opensource>" ++ opensource_close,
     "<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Tokyo\"}}\n</tool_call>",
     "<\u{ff5c}DSML\u{ff5c}tool_calls>\n<\u{ff5c}DSML\u{ff5c}invoke name=\"get_weather\">\n<\u{ff5c}DSML\u{ff5c}parameter name=\"city\" string=\"true\">Tokyo</\u{ff5c}DSML\u{ff5c}parameter>\n</\u{ff5c}DSML\u{ff5c}invoke>\n</\u{ff5c}DSML\u{ff5c}tool_calls>",
     "<\u{ff5c}DSML\u{ff5c}invoke name=\"get_weather\">\n<\u{ff5c}DSML\u{ff5c}parameter name=\"city\" string=\"true\">Tokyo</\u{ff5c}DSML\u{ff5c}parameter>\n</\u{ff5c}DSML\u{ff5c}invoke>",
@@ -2185,10 +2184,10 @@ fn settleCut(allocator: std.mem.Allocator, text: []const u8) !reply_mod.Settled 
     });
 }
 
-/// A call inside a wrapper that is no call of its own (Hy4's `<tool_calls:opensource>`) is whole at its own closer: a
+/// A call inside a wrapper that is no call of its own (`<tool_calls:opensource>`) is whole at its own closer: a
 /// generation cut after it, before the wrapper's close, ships it.
 fn wrapperClosed(text: []const u8, cut: usize) bool {
-    return std.mem.endsWith(u8, text, hy4_close) and cut >= text.len - hy4_close.len;
+    return std.mem.endsWith(u8, text, opensource_close) and cut >= text.len - opensource_close.len;
 }
 
 /// What a reply that ends right after a wrapped call's own close holds: that call, declining nothing, and no markup
@@ -2537,9 +2536,9 @@ const closer_in_value_calls = [_][]const u8{
     "<function=get_weather>\n<parameter=city>\nprint(\"</function>\")\n</parameter>\n</function>",
     "<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"city\": \"a </tool_call> b\"}}\n</tool_call>",
     "<tool_call>get_weather<arg_key>city</arg_key><arg_value>a </tool_call> b</arg_value></tool_call>",
-    hy4_open ++ "<tool_call>get_weather<arg_key>city</arg_key><arg_value>a </tool_call> b</arg_value></tool_call>" ++ hy4_close,
-    hy4_open ++ "<tool_call:opensource>get_weather<arg_key:opensource>city</arg_key:opensource><arg_value:opensource>a </tool_calls:opensource> b</arg_value:opensource></tool_call:opensource>" ++ hy4_close,
-    hy4_open ++ "<tool_call:opensource>get_weather<arg_key:opensource>city</arg_key:opensource><arg_value:opensource>print('</tool_call:opensource>')</arg_value:opensource></tool_call:opensource>" ++ hy4_close,
+    opensource_open ++ "<tool_call>get_weather<arg_key>city</arg_key><arg_value>a </tool_call> b</arg_value></tool_call>" ++ opensource_close,
+    opensource_open ++ "<tool_call:opensource>get_weather<arg_key:opensource>city</arg_key:opensource><arg_value:opensource>a </tool_calls:opensource> b</arg_value:opensource></tool_call:opensource>" ++ opensource_close,
+    opensource_open ++ "<tool_call:opensource>get_weather<arg_key:opensource>city</arg_key:opensource><arg_value:opensource>print('</tool_call:opensource>')</arg_value:opensource></tool_call:opensource>" ++ opensource_close,
     "<\u{ff5c}DSML\u{ff5c}tool_calls>\n<\u{ff5c}DSML\u{ff5c}invoke name=\"get_weather\">\n<\u{ff5c}DSML\u{ff5c}parameter name=\"city\" string=\"true\">a </\u{ff5c}DSML\u{ff5c}invoke> b</\u{ff5c}DSML\u{ff5c}parameter>\n</\u{ff5c}DSML\u{ff5c}invoke>\n</\u{ff5c}DSML\u{ff5c}tool_calls>",
     "<function_calls>\n<invoke name=\"get_weather\">\n<parameter name=\"city\">a </invoke> b</parameter>\n</invoke>\n</function_calls>",
     "<tool name=\"get_weather\">{\"city\": \"a </tool> b\"}</tool>",
@@ -2816,7 +2815,7 @@ test "format corpus: a parameter VALUE never decides the call" {
 }
 
 test "format corpus: a value that spells another dialect's call tags ships byte for byte in every tag dialect" {
-    // A repair or reading step changes the call structure the model wrote, never a value: the tags of Hy4's
+    // A repair or reading step changes the call structure the model wrote, never a value: the tags of the
     // `:opensource` spelling and a special token where a Hermes `<` belongs are payload inside any dialect's value.
     const allocator = testing.allocator;
     const dsml = "\u{ff5c}DSML\u{ff5c}";
@@ -2824,14 +2823,14 @@ test "format corpus: a value that spells another dialect's call tags ships byte 
     const shapes = [_]Shape{
         .{ .name = "hermes function", .pre = "<tool_call><function=write_file><parameter=path>a.txt</parameter><parameter=content>", .post = "</parameter></function></tool_call>" },
         .{ .name = "glm", .pre = "<tool_call>write_file<arg_key>path</arg_key><arg_value>a.txt</arg_value><arg_key>content</arg_key><arg_value>", .post = "</arg_value></tool_call>" },
-        .{ .name = "hy4 plain tags", .pre = hy4_open ++ "<tool_call>write_file<arg_key>path</arg_key><arg_value>a.txt</arg_value><arg_key>content</arg_key><arg_value>", .post = "</arg_value></tool_call>" ++ hy4_close },
-        .{ .name = "hy4 :opensource tags", .pre = hy4_open ++ "<tool_call:opensource>write_file<arg_key:opensource>path</arg_key:opensource><arg_value:opensource>a.txt</arg_value:opensource><arg_key:opensource>content</arg_key:opensource><arg_value:opensource>", .post = "</arg_value:opensource></tool_call:opensource>" ++ hy4_close },
+        .{ .name = "opensource plain tags", .pre = opensource_open ++ "<tool_call>write_file<arg_key>path</arg_key><arg_value>a.txt</arg_value><arg_key>content</arg_key><arg_value>", .post = "</arg_value></tool_call>" ++ opensource_close },
+        .{ .name = "opensource :opensource tags", .pre = opensource_open ++ "<tool_call:opensource>write_file<arg_key:opensource>path</arg_key:opensource><arg_value:opensource>a.txt</arg_value:opensource><arg_key:opensource>content</arg_key:opensource><arg_value:opensource>", .post = "</arg_value:opensource></tool_call:opensource>" ++ opensource_close },
         .{ .name = "dsml", .pre = "<" ++ dsml ++ "tool_calls><" ++ dsml ++ "invoke name=\"write_file\"><" ++ dsml ++ "parameter name=\"path\" string=\"true\">a.txt</" ++ dsml ++ "parameter><" ++ dsml ++ "parameter name=\"content\" string=\"true\">", .post = "</" ++ dsml ++ "parameter></" ++ dsml ++ "invoke></" ++ dsml ++ "tool_calls>" },
         .{ .name = "invoke", .pre = "<invoke name=\"write_file\"><parameter name=\"path\">a.txt</parameter><parameter name=\"content\">", .post = "</parameter></invoke>" },
     };
     const values = [_][]const u8{
-        "a " ++ hy4_close ++ " b",
-        hy4_open ++ "x",
+        "a " ++ opensource_close ++ " b",
+        opensource_open ++ "x",
         "<tool_call:opensource>",
         "print('</tool_call:opensource>')",
         "<arg_key:opensource>k</arg_key:opensource>",
@@ -3050,7 +3049,6 @@ test "format corpus: a system turn past index 0 reaches the prompt once, on ever
     const Case = struct { name: []const u8, tpl: []const u8, system_headers: usize, model_type: ?[]const u8 = null };
     const cases = [_]Case{
         .{ .name = "qwen3.8-flash-next", .tpl = @embedFile("fixtures/qwen38_flash_next_chat_template.jinja"), .system_headers = 2, .model_type = arch_fx.qwen_model_type },
-        .{ .name = "mimo-v2.6", .tpl = @embedFile("fixtures/mimo_v26_chat_template.jinja"), .system_headers = 2 },
         .{ .name = "deepseek-v4.1", .tpl = @embedFile("fixtures/dsv41_chat_template.jinja"), .system_headers = 0 },
         .{ .name = "role loop", .tpl = chatml, .system_headers = 2 },
     };
@@ -3091,7 +3089,6 @@ test "format corpus: a forced tool_choice reaches the prompt once, on every temp
     const Case = struct { name: []const u8, tpl: []const u8 };
     const cases = [_]Case{
         .{ .name = "qwen3.8-flash-next", .tpl = @embedFile("fixtures/qwen38_flash_next_chat_template.jinja") },
-        .{ .name = "mimo-v2.6", .tpl = @embedFile("fixtures/mimo_v26_chat_template.jinja") },
         .{ .name = "deepseek-v4.1", .tpl = @embedFile("fixtures/dsv41_chat_template.jinja") },
         .{ .name = "no tools (fallback injection)", .tpl = no_tools_chatml },
     };
@@ -3118,11 +3115,7 @@ test "format corpus: a forced call is the family's own call markup and parses ba
     const Case = struct { name: []const u8, tpl: []const u8, end: []const u8 = "<|im_end|>" };
     const cases = [_]Case{
         .{ .name = "qwen3.8-flash-next", .tpl = @embedFile("fixtures/qwen38_flash_next_chat_template.jinja") },
-        .{ .name = "mimo-v2.6", .tpl = @embedFile("fixtures/mimo_v26_chat_template.jinja") },
         .{ .name = "deepseek-v4.1", .tpl = @embedFile("fixtures/dsv41_chat_template.jinja"), .end = "<｜end▁of▁sentence｜>" },
-        .{ .name = "glm-5.3", .tpl = @embedFile("fixtures/glm53_chat_template.jinja"), .end = "" },
-        // Whitespace leads the tag after the name: the tails keep it, or the forced bytes are not the template's.
-        .{ .name = "glm-newline-after-name", .tpl = @embedFile("fixtures/glm_newline_call_chat_template.jinja"), .end = "" },
     };
     const calls = [_]chat.ToolCall{.{ .id = "tc_0", .name = "get_time", .arguments = "{\"timezone\": \"UTC\"}" }};
     const history = [_]chat.Message{
@@ -3177,8 +3170,6 @@ test "format corpus: a string value parses back byte-exact from each family's ow
     const Case = struct { name: []const u8, tpl: []const u8, open: []const u8 = "<tool_call>", close: []const u8 = "</tool_call>", extra: []const []const u8 = &.{} };
     const cases = [_]Case{
         .{ .name = "qwen3.8-flash-next", .tpl = @embedFile("fixtures/qwen38_flash_next_chat_template.jinja") },
-        .{ .name = "mimo-v2.6", .tpl = @embedFile("fixtures/mimo_v26_chat_template.jinja") },
-        .{ .name = "glm-5.3", .tpl = @embedFile("fixtures/glm53_chat_template.jinja") },
         .{
             .name = "deepseek-v4.1",
             .tpl = @embedFile("fixtures/dsv41_chat_template.jinja"),
@@ -3243,7 +3234,6 @@ test "format corpus: a continuation ends on the family's own rendering of the pa
     const Case = struct { name: []const u8, tpl: []const u8 };
     const cases = [_]Case{
         .{ .name = "qwen3.8-flash-next", .tpl = @embedFile("fixtures/qwen38_flash_next_chat_template.jinja") },
-        .{ .name = "mimo-v2.6", .tpl = @embedFile("fixtures/mimo_v26_chat_template.jinja") },
         .{ .name = "deepseek-v4.1", .tpl = @embedFile("fixtures/dsv41_chat_template.jinja") },
     };
     const partial = "It is half past";
@@ -3274,8 +3264,6 @@ test "format corpus: a continued turn holding only its thought ends where the fa
     const Case = struct { name: []const u8, tpl: []const u8, thinking_off_drops: bool = false };
     const cases = [_]Case{
         .{ .name = "qwen3.8-flash-next", .tpl = @embedFile("fixtures/qwen38_flash_next_chat_template.jinja") },
-        .{ .name = "glm-5.3", .tpl = @embedFile("fixtures/glm53_chat_template.jinja") },
-        .{ .name = "mimo-v2.6", .tpl = @embedFile("fixtures/mimo_v26_chat_template.jinja") },
         .{ .name = "deepseek-v4.1", .tpl = @embedFile("fixtures/dsv41_chat_template.jinja"), .thinking_off_drops = true },
     };
     const thought = "I should call the tool.";
@@ -3470,7 +3458,7 @@ test "format corpus: a stream without tools ends where the non-stream reply cuts
     const cases = [_]Case{
         .{ .raw = "Plan.\n</think>\n\nLet me check.\n\n" ++ qwen_call, .opened = true },
         .{ .raw = "Plan.</think>Let me check." ++ glm_call, .opened = true },
-        .{ .raw = "Plan.</think>Let me check." ++ hy4_open ++ glm_call ++ hy4_close, .opened = true },
+        .{ .raw = "Plan.</think>Let me check." ++ opensource_open ++ glm_call ++ opensource_close, .opened = true },
         .{ .raw = "Plan.</think>Answer.\n\n" ++ dsml_call ++ "\n\nafter", .opened = true },
         .{ .raw = "Plan " ++ glm_call ++ "</think>Done.", .opened = true },
         .{ .raw = "Plan.\n" ++ qwen_call ++ "\n</think>\n\nDone.", .opened = true },
@@ -3851,7 +3839,7 @@ test "format corpus: tokenizer rules are model-local across Unicode scripts" {
 }
 
 test "format corpus: tool traffic renders through every served template, never the generic fallback" {
-    // GLM-5.3's `m.content.0.output` (numeric member access) raised in the parser on every tool
+    // Numeric member access (`m.content.0.output`) raised in the parser on every tool
     // message and the whole class rendered in an untrained generic format. A raise is a SILENT
     // downgrade, so each family's own template must render the shapes a tool loop produces.
     var fast_gpa: std.heap.DebugAllocator(.{ .safety = true, .thread_safe = false, .stack_trace_frames = 0 }) = .init;
@@ -3869,9 +3857,7 @@ test "format corpus: tool traffic renders through every served template, never t
     const step5_fx = @import("arch/registry.zig").Fixtures("step5");
     const step5_tpl: ?[]const u8 = if (@hasDecl(step5_fx, "chat_template")) step5_fx.chat_template else null;
     const cases = [_]Case{
-        .{ .name = "glm5.3", .tpl = @embedFile("fixtures/glm53_chat_template.jinja") },
         .{ .name = "qwen3.8-flash-next", .tpl = @embedFile("fixtures/qwen38_flash_next_chat_template.jinja") },
-        .{ .name = "mimo-v2.6", .tpl = @embedFile("fixtures/mimo_v26_chat_template.jinja") },
         .{ .name = "deepseek-v4.1", .tpl = @embedFile("fixtures/dsv41_chat_template.jinja"), .media = false },
         .{ .name = "step5", .tpl = step5_tpl },
     };
@@ -3939,24 +3925,6 @@ test "format corpus: tool traffic renders through every served template, never t
     if (fast_gpa.deinit() != .ok) return error.MemoryLeakDetected;
 }
 
-test "format corpus: GLM-5.3 gives a reasoning-less assistant turn an empty think, never the earlier turn's thought" {
-    const a = testing.allocator;
-    var config = chat.ChatConfig{ .chat_template = @embedFile("fixtures/glm53_chat_template.jinja"), .bos_token = null, .eos_token = "<|endoftext|>", .add_bos_token = false, .allocator = a };
-    const calls = [_]chat.ToolCall{.{ .id = "call_1", .name = "get_weather", .arguments = "{\"city\":\"Paris\"}" }};
-    const messages = [_]chat.Message{
-        .{ .role = "user", .content = "Weather?" },
-        .{ .role = "assistant", .content = "", .tool_calls = &calls, .reasoning_content = "EARLIER_THOUGHT" },
-        .{ .role = "tool", .content = "Sunny", .tool_call_id = "call_1" },
-        .{ .role = "assistant", .content = "final answer" },
-        .{ .role = "user", .content = "Thanks" },
-    };
-    const rendered = try chat.renderChatTemplate(a, &messages, &config, null, null, true, null, false);
-    defer a.free(rendered);
-    errdefer std.debug.print("\n{s}\n", .{rendered});
-    try testing.expect(std.mem.indexOf(u8, rendered, "<think></think>final answer") != null);
-    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, rendered, "EARLIER_THOUGHT"));
-}
-
 test "format corpus: a history call whose arguments are not an object still renders its own template" {
     // A template iterates `tool_call.arguments|items`; a non-object value raises, and the raise is a
     // SILENT fallback that drops the call from the prompt.
@@ -3964,9 +3932,7 @@ test "format corpus: a history call whose arguments are not an object still rend
     const step5_fx = @import("arch/registry.zig").Fixtures("step5");
     const step5_tpl: ?[]const u8 = if (@hasDecl(step5_fx, "chat_template")) step5_fx.chat_template else null;
     const templates = [_]struct { name: []const u8, tpl: ?[]const u8 }{
-        .{ .name = "glm5.3", .tpl = @embedFile("fixtures/glm53_chat_template.jinja") },
         .{ .name = "qwen3.8-flash-next", .tpl = @embedFile("fixtures/qwen38_flash_next_chat_template.jinja") },
-        .{ .name = "mimo-v2.6", .tpl = @embedFile("fixtures/mimo_v26_chat_template.jinja") },
         .{ .name = "deepseek-v4.1", .tpl = @embedFile("fixtures/dsv41_chat_template.jinja") },
         .{ .name = "step5", .tpl = step5_tpl },
     };
@@ -3996,9 +3962,7 @@ test "format corpus: a history call whose arguments repeat a key renders the las
     const step5_fx = @import("arch/registry.zig").Fixtures("step5");
     const step5_tpl: ?[]const u8 = if (@hasDecl(step5_fx, "chat_template")) step5_fx.chat_template else null;
     const templates = [_]struct { name: []const u8, tpl: ?[]const u8 }{
-        .{ .name = "glm5.3", .tpl = @embedFile("fixtures/glm53_chat_template.jinja") },
         .{ .name = "qwen3.8-flash-next", .tpl = @embedFile("fixtures/qwen38_flash_next_chat_template.jinja") },
-        .{ .name = "mimo-v2.6", .tpl = @embedFile("fixtures/mimo_v26_chat_template.jinja") },
         .{ .name = "deepseek-v4.1", .tpl = @embedFile("fixtures/dsv41_chat_template.jinja") },
         .{ .name = "step5", .tpl = step5_tpl },
     };
@@ -4264,7 +4228,7 @@ test "format corpus: a call whose value spells another call's markup is read as 
         "<tool_call>\n{\"name\": \"write_file\", \"arguments\": {\"path\": \"a.md\", \"content\": \"" ++ json_value ++ "\"}}\n</tool_call>",
         "<tool_call>\n<function=write_file>\n<parameter=path>\na.md\n</parameter>\n<parameter=content>\n" ++ value ++ "\n</parameter>\n</function>\n</tool_call>",
         "<tool_call>write_file<arg_key>path</arg_key><arg_value>a.md</arg_value><arg_key>content</arg_key><arg_value>" ++ glm_value ++ "</arg_value></tool_call>",
-        hy4_open ++ "<tool_call>write_file<arg_key>path</arg_key><arg_value>a.md</arg_value><arg_key>content</arg_key><arg_value>" ++ glm_value ++ "</arg_value></tool_call>" ++ hy4_close,
+        opensource_open ++ "<tool_call>write_file<arg_key>path</arg_key><arg_value>a.md</arg_value><arg_key>content</arg_key><arg_value>" ++ glm_value ++ "</arg_value></tool_call>" ++ opensource_close,
         "<" ++ dsml ++ "tool_calls>\n<" ++ dsml ++ "invoke name=\"write_file\">\n<" ++ dsml ++ "parameter name=\"path\" string=\"true\">a.md</" ++ dsml ++ "parameter>\n<" ++ dsml ++ "parameter name=\"content\" string=\"true\">" ++ value ++ "</" ++ dsml ++ "parameter>\n</" ++ dsml ++ "invoke>\n</" ++ dsml ++ "tool_calls>",
     };
     for (calls, 0..) |call, k| for ([_]?tool_syntax.Dialect{ null, .function_tag, .arg_key, .dsml }) |dialect| {
@@ -4294,7 +4258,7 @@ test "format corpus: a think tag a call's value spells is the value's text, what
         "<tool_call>\n{\"name\": \"write_file\", \"arguments\": {\"path\": \"a.md\", \"content\": \"" ++ value ++ "\"}}\n</tool_call>",
         "<tool_call>\n<function=write_file>\n<parameter=path>\na.md\n</parameter>\n<parameter=content>\n" ++ value ++ "\n</parameter>\n</function>\n</tool_call>",
         "<tool_call>write_file<arg_key>path</arg_key><arg_value>a.md</arg_value><arg_key>content</arg_key><arg_value>" ++ value ++ "</arg_value></tool_call>",
-        hy4_open ++ "<tool_call>write_file<arg_key>path</arg_key><arg_value>a.md</arg_value><arg_key>content</arg_key><arg_value>" ++ value ++ "</arg_value></tool_call>" ++ hy4_close,
+        opensource_open ++ "<tool_call>write_file<arg_key>path</arg_key><arg_value>a.md</arg_value><arg_key>content</arg_key><arg_value>" ++ value ++ "</arg_value></tool_call>" ++ opensource_close,
         "<" ++ dsml ++ "tool_calls>\n<" ++ dsml ++ "invoke name=\"write_file\">\n<" ++ dsml ++ "parameter name=\"path\" string=\"true\">a.md</" ++ dsml ++ "parameter>\n<" ++ dsml ++ "parameter name=\"content\" string=\"true\">" ++ value ++ "</" ++ dsml ++ "parameter>\n</" ++ dsml ++ "invoke>\n</" ++ dsml ++ "tool_calls>",
     };
     const Lead = struct { text: []const u8, opens: bool };
@@ -4326,7 +4290,7 @@ test "format corpus: a thought closer a call's value spells never ends the thoug
     const calls = [_][]const u8{
         "<tool_call><function=write><parameter=path>" ++ value ++ "</parameter></function></tool_call>",
         "<tool_call>write<arg_key>path</arg_key><arg_value>" ++ value ++ "</arg_value></tool_call>",
-        hy4_open ++ "<tool_call>write<arg_key>path</arg_key><arg_value>" ++ value ++ "</arg_value></tool_call>" ++ hy4_close,
+        opensource_open ++ "<tool_call>write<arg_key>path</arg_key><arg_value>" ++ value ++ "</arg_value></tool_call>" ++ opensource_close,
     };
     // `ends` is the thought's real close after the call: the call then stands inside a closed thought and is its text.
     for (calls) |call| for ([_]bool{ false, true }) |ends| for ([_]bool{ false, true }) |streamed| {
@@ -4402,7 +4366,7 @@ test "r173-f-span-cut-call: a call cut after a stray backtick is declined and na
         "<tool_call>{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Tok",
         "<tool_call>\n<function=get_weather>\n<parameter=city>\nTok",
         "<tool_call>get_weather<arg_key>city</arg_key><arg_value>Tok",
-        hy4_open ++ "<tool_call>get_weather<arg_key>city</arg_key><arg_value>Tok",
+        opensource_open ++ "<tool_call>get_weather<arg_key>city</arg_key><arg_value>Tok",
         "<" ++ dsml ++ "tool_calls>\n<" ++ dsml ++ "invoke name=\"get_weather\">\n<" ++ dsml ++ "parameter name=\"city\" string=\"true\">Tok",
         "<function_calls>\n<invoke name=\"get_weather\">\n<parameter name=\"city\">Tok",
         "<tool name=\"get_weather\">{\"arguments\": {\"city\": \"Tok",
@@ -4436,7 +4400,7 @@ test "r173-f-callend-linear: a value that spells its call's closer thousands of 
         .{ .head = "<tool_call>{\"name\": \"write_file\", \"arguments\": {\"path\": \"a\", \"content\": \"", .spelled = "</tool_call> x", .tail = "\"}}</tool_call>" },
         .{ .head = "<tool_call>\n<function=write_file>\n<parameter=path>\na\n</parameter>\n<parameter=content>\n", .spelled = "</function></tool_call> x", .tail = "\n</parameter>\n</function>\n</tool_call>" },
         .{ .head = "<tool_call>write_file<arg_key>content</arg_key><arg_value>", .spelled = "</tool_call> x", .tail = "</arg_value></tool_call>" },
-        .{ .head = hy4_open ++ "<tool_call>write_file<arg_key>content</arg_key><arg_value>", .spelled = "</tool_call> x", .tail = "</arg_value></tool_call>" },
+        .{ .head = opensource_open ++ "<tool_call>write_file<arg_key>content</arg_key><arg_value>", .spelled = "</tool_call> x", .tail = "</arg_value></tool_call>" },
         .{ .head = "<" ++ dsml ++ "invoke name=\"write_file\">\n<" ++ dsml ++ "parameter name=\"content\" string=\"true\">", .spelled = "</" ++ dsml ++ "invoke> x", .tail = "</" ++ dsml ++ "parameter>\n</" ++ dsml ++ "invoke>" },
         .{ .head = "<invoke name=\"write_file\">\n<parameter name=\"content\">", .spelled = "</invoke> x", .tail = "</parameter>\n</invoke>" },
     };
@@ -4805,8 +4769,8 @@ test "format corpus: an arg_key call that lost its close, its value's or its own
         "<tool_call>read<arg_key>path</arg_key><arg_value>a.txt</arg_value>",
     };
     const next = "<tool_call>write<arg_key>path</arg_key><arg_value>b.txt</arg_value></tool_call>";
-    for (shapes) |lost| for ([_][]const u8{ "", hy4_open }) |open| for ([_][]const u8{ "stop", "length" }) |finish| {
-        const text = try std.mem.concat(allocator, u8, &.{ open, lost, next, if (open.len > 0) hy4_close else "" });
+    for (shapes) |lost| for ([_][]const u8{ "", opensource_open }) |open| for ([_][]const u8{ "stop", "length" }) |finish| {
+        const text = try std.mem.concat(allocator, u8, &.{ open, lost, next, if (open.len > 0) opensource_close else "" });
         defer allocator.free(text);
         errdefer std.debug.print("[{s}] {f}\n", .{ finish, std.zig.fmtString(text) });
         const ask: reply_mod.Ask = .{ .reading = .text, .stops = &.{}, .normalize = true, .has_tools = true, .tools_json = write_read_tools_schema, .allow_parallel = true, .dialect = .arg_key, .opens_think = false };
@@ -4828,8 +4792,8 @@ test "format corpus: a stream and the whole reply agree at every cut of two arg_
     const allocator = testing.allocator;
     const lost = "<tool_call>read<arg_key>path</arg_key><arg_value>a.txt</arg_value>";
     const next = "<tool_call>write<arg_key>path</arg_key><arg_value>b.txt</arg_value></tool_call>";
-    for ([_][]const u8{ "", hy4_open }) |open| {
-        const text = try std.mem.concat(allocator, u8, &.{ open, lost, next, if (open.len > 0) hy4_close else "" });
+    for ([_][]const u8{ "", opensource_open }) |open| {
+        const text = try std.mem.concat(allocator, u8, &.{ open, lost, next, if (open.len > 0) opensource_close else "" });
         defer allocator.free(text);
         const ask: reply_mod.Ask = .{ .reading = .text, .stops = &.{}, .normalize = true, .has_tools = true, .tools_json = write_read_tools_schema, .allow_parallel = true, .dialect = .arg_key, .opens_think = false };
         for (0..text.len + 1) |cut| {
@@ -4941,7 +4905,7 @@ const structure_cells = [_]StructureCell{
     .{ .name = "an opener quoted in a string of the thought", .readings = &token_readings, .reasoning = "Suppose the model emits \"Let me check the weather.<tool_call>\" and stops. Then the hold starts.", .content = "answer", .tokens = &.{ "Suppose the model emits \"Let me check the weather.", "<", "tool", "_call", ">", "\" and stops. Then the hold starts.", tk_close, "answer" } },
     .{ .name = "Gemma's opener quoted in a code span of the thought", .readings = &token_readings, .reasoning = "`gemmaReadsAsCall`: `text[at + \"<|tool_call\".len ..]` is the rest", .content = "answer", .tokens = &.{ "`gemmaReadsAsCall`: `text[at + \"", "<|", "tool", "_call", "\".len ..]` is the rest", tk_close, "answer" } },
     .{ .name = "a DSML opener the thought mentions and never finishes", .readings = &token_readings, .reasoning = "Next tokens start `<｜DSML｜tool_calls>` and then the invoke", .content = "answer", .tokens = &.{ "Next tokens start `", "<", "｜DSML｜", "tool_calls", ">", "` and then the invoke", tk_close, "answer" } },
-    // Hy4-Flash (#156 L4): the bare text `<tool_call` after a backtick, in a thought.
+    // (#156 L4): the bare text `<tool_call` after a backtick, in a thought.
     .{ .name = "a bare opener prefix after a backtick in the thought", .readings = &token_readings, .reasoning = "always true for `<tool_call` opener. Hmm. Potential bug `Next.findBefore`", .content = "answer", .tokens = &.{ "always true for `", "<", "tool", "_call", "` opener. Hmm. Potential bug `Next.findBefore`", tk_close, "answer" } },
     // Qwen3.8 (#156 Q1): Gemma's channel tags are prose on a model whose think tags are tokens.
     .{ .name = "a channel close quoted in the thought", .readings = &token_readings, .reasoning = "That's for close: `</think>` (8), `<channel|>` (10), this function only holds back a partial", .content = "answer", .tokens = &.{ "That's for close: `", "</", "think", ">", "` (8), `", "<", "channel", "|>", "` (10), this function only holds back a partial", tk_close, "answer" } },
@@ -4979,7 +4943,7 @@ const structure_cells = [_]StructureCell{
     .{ .name = "multi-thought: closed thought with complete own call then second closed thought (.dsml)", .readings = &.{.dsml}, .reasoning = "plan1\n\nplan2", .content = "A\nB", .tokens = &.{ "plan1 ", "<｜DSML｜tool_calls>\n<｜DSML｜invoke name=\"x\">\n<｜DSML｜parameter name=\"a\" string=\"true\">b</｜DSML｜parameter>\n</｜DSML｜invoke>\n</｜DSML｜tool_calls>", " tail1", tk_close, "A", tk_open, "plan2", tk_close, "B" } },
     .{ .name = "multi-thought: closed thought with unfinished opener then closed thought with stray closer (.call_token)", .readings = &.{.call_token}, .reasoning = "plan1 <tool_call> intro\n\nplan2 </tool_call> tail2", .content = "A\nB", .tokens = &.{ "plan1 ", tk_call, " intro", tk_close, "A", tk_open, "plan2 ", "</tool_call>", " tail2", tk_close, "B" } },
     .{ .name = "multi-thought: closed thought with unfinished opener then closed thought with stray closer (.dsml)", .readings = &.{.dsml}, .reasoning = "plan1 <｜DSML｜invoke name=\"x\"> intro\n\nplan2 </｜DSML｜invoke> tail2", .content = "A\nB", .tokens = &.{ "plan1 ", "<｜DSML｜invoke name=\"x\">", " intro", tk_close, "A", tk_open, "plan2 ", "</｜DSML｜invoke>", " tail2", tk_close, "B" } },
-    // Unfinished calls that lost their close (`c.lost == true`) and Hy4 `<tool_calls:opensource>` containers in closed thoughts.
+    // Unfinished calls that lost their close (`c.lost == true`) and `<tool_calls:opensource>` containers in closed thoughts.
     .{ .name = "closed thought with two unfinished arg_key calls (first lost at second) stays reasoning", .readings = &.{.call_token}, .reasoning = "plan <tool_call>read<arg_key>path</arg_key><arg_value>a.txt <tool_call>write<arg_key>path</arg_key><arg_value>b.txt", .content = "answer", .tokens = &.{ "plan ", tk_call, "read<arg_key>path</arg_key><arg_value>a.txt ", tk_call, "write<arg_key>path</arg_key><arg_value>b.txt", tk_close, "answer" } },
     .{ .name = "closed DSML container holding only a lost invoke before an unfinished invoke stays reasoning", .readings = &.{.dsml}, .reasoning = "plan <｜DSML｜tool_calls>\n<｜DSML｜invoke name=\"x\"><｜DSML｜parameter name=\"a\" string=\"true\">unclosed\n</｜DSML｜invoke>\n<｜DSML｜invoke name=\"y\"><｜DSML｜parameter name=\"b\" string=\"true\">unclosed\n</｜DSML｜tool_calls> done", .content = "answer", .tokens = &.{ "plan ", "<｜DSML｜tool_calls>\n", "<｜DSML｜invoke name=\"x\">", "<｜DSML｜parameter name=\"a\" string=\"true\">unclosed\n</｜DSML｜invoke>\n", "<｜DSML｜invoke name=\"y\">", "<｜DSML｜parameter name=\"b\" string=\"true\">unclosed\n", "</｜DSML｜tool_calls>", " done", tk_close, "answer" } },
     .{ .name = "closed thought quoting opensource wrapper before stray tool_call close stays reasoning", .readings = &.{.call_token}, .reasoning = "plan <tool_calls:opensource> opens a batch and </tool_call> ends one", .content = "answer", .tokens = &.{ "plan ", tk_lead ++ "<tool_calls:opensource>", " opens a batch and ", "</tool_call>", " ends one", tk_close, "answer" } },
@@ -5039,7 +5003,7 @@ const call_token_cells = [_]CallTokenCell{
     .{ .name = "two calls back to back", .dialect = .function_tag, .calls = &.{ "read_file", "read_file" }, .text = "t" ++ tk_close ++ tk_call ++ fn_read ++ "\n" ++ tk_call ++ fn_read },
     .{ .name = "two arg_key calls with nothing between them", .dialect = .arg_key, .calls = &.{ "read_file", "write_file" }, .text = "t" ++ tk_close ++ tk_call ++ "read_file<arg_key>path</arg_key><arg_value>a.txt</arg_value></tool_call>" ++ tk_call ++ "write_file<arg_key>path</arg_key><arg_value>b.txt</arg_value></tool_call>" },
     .{ .name = "an arg_key call that lost its close before the next", .dialect = .arg_key, .calls = &.{"write_file"}, .text = "t" ++ tk_close ++ tk_call ++ "read_file<arg_key>path</arg_key><arg_value>a.txt\n" ++ tk_call ++ "write_file<arg_key>path</arg_key><arg_value>b.txt</arg_value></tool_call>" },
-    .{ .name = "Hy4's wrapper around two calls", .dialect = .arg_key, .calls = &.{ "read_file", "write_file" }, .text = "t" ++ tk_close ++ tk_lead ++ "<tool_calls:opensource>\n" ++ tk_call ++ "read_file<arg_key>path</arg_key><arg_value>a.txt</arg_value></tool_call>\n" ++ tk_call ++ "write_file<arg_key>path</arg_key><arg_value>b.txt</arg_value></tool_call>\n</tool_calls:opensource>" },
+    .{ .name = "opensource wrapper around two calls", .dialect = .arg_key, .calls = &.{ "read_file", "write_file" }, .text = "t" ++ tk_close ++ tk_lead ++ "<tool_calls:opensource>\n" ++ tk_call ++ "read_file<arg_key>path</arg_key><arg_value>a.txt</arg_value></tool_call>\n" ++ tk_call ++ "write_file<arg_key>path</arg_key><arg_value>b.txt</arg_value></tool_call>\n</tool_calls:opensource>" },
     .{ .name = "a call the generation left open is declined, never shipped", .dialect = .function_tag, .calls = &.{}, .text = "t" ++ tk_close ++ "Reading." ++ tk_call ++ "\n<function=read_file>\n<parameter=path>\na.t", .content = "Reading." },
     .{ .name = "function-tag value containing literal close and bare tool_call plus function tag round-trips", .dialect = .function_tag, .calls = &.{"write_file"}, .argument = "</parameter><tool_call>x</tool_call>\\n<function=other><parameter=a>1", .text = "t" ++ tk_close ++ tk_call ++ "\n<function=write_file>\n<parameter=content>\n</parameter><tool_call>x</tool_call>\n<function=other><parameter=a>1\n</parameter>\n</function>\n</tool_call>" },
     .{ .name = "arg_key value containing literal close and bare tool_call before a real second call token round-trips", .dialect = .arg_key, .calls = &.{ "write_file", "read_file" }, .text = "t" ++ tk_close ++ tk_call ++ "write_file<arg_key>content</arg_key><arg_value></arg_value><tool_call>x</tool_call></arg_value></tool_call>" ++ tk_call ++ "read_file<arg_key>path</arg_key><arg_value>b.txt</arg_value></tool_call>" },

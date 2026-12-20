@@ -76,7 +76,7 @@ check "boot: /v1/models has no entries" \
 
 # A model lands on disk after boot (what a Model Browser download does).
 mkdir -p "$ROOT_DIR/org/late-model"
-echo '{"model_type":"glm5_next"}' > "$ROOT_DIR/org/late-model/config.json"
+echo '{"model_type":"mistral5"}' > "$ROOT_DIR/org/late-model/config.json"
 echo "stub" > "$ROOT_DIR/org/late-model/transformer.safetensors"
 
 RESCAN=$(curl -s -X POST "http://127.0.0.1:$PORT/v1/models/rescan")
@@ -96,9 +96,9 @@ check "second rescan adds nothing (got $RESCAN)" \
 mkdir -p "$ROOT_DIR/org/other" "$ROOT_DIR/tiny-models/tiny" "$ROOT_DIR/test-fixtures/legacy"
 echo '{"model_type":"llama"}' > "$ROOT_DIR/org/other/config.json"
 echo "stub" > "$ROOT_DIR/org/other/model.safetensors"
-echo '{"model_type":"glm5_next"}' > "$ROOT_DIR/tiny-models/tiny/config.json"
+echo '{"model_type":"mistral5"}' > "$ROOT_DIR/tiny-models/tiny/config.json"
 echo "stub" > "$ROOT_DIR/tiny-models/tiny/model.safetensors"
-echo '{"model_type":"glm5_next"}' > "$ROOT_DIR/test-fixtures/legacy/config.json"
+echo '{"model_type":"mistral5"}' > "$ROOT_DIR/test-fixtures/legacy/config.json"
 echo "stub" > "$ROOT_DIR/test-fixtures/legacy/model.safetensors"
 RESCAN=$(curl -s -X POST "http://127.0.0.1:$PORT/v1/models/rescan")
 check "an unserved model_type and test fixtures are not absorbed (got $RESCAN)" \

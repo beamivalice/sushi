@@ -90,7 +90,7 @@ test "dsv41 flags: loop flags are accepted on deepseek_v41, invalid combinations
     try std.testing.expectEqual(dsv41_loop.CdRef.first, mt.effectiveCdRef(.{ .enabled = true, .cd_ref = .first, .cd_ref_given = true }));
 
     // Non-DeepSeek models emit zero `[dsv41] loop:` lines; non-loop arches also refuse every --loop* flag by name.
-    for ([_][]const u8{ "qwen4_exp", "hy_v4_flash", "step5_vl", "glm5_next", "mimo_v2" }) |other| {
+    for ([_][]const u8{ "qwen4_exp", "step5_vl", "mistral5" }) |other| {
         if (meta.ofModelType(other) == null) continue;
         const cfg = model.ModelConfig{ .model_type = other };
         try std.testing.expect(dsv41_flags.loopBootLine(&cfg, .{ .loop = .{ .enabled = true } }, mt, &line_buf) == null);

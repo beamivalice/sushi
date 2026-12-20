@@ -1054,26 +1054,26 @@ test "planEvictions: auto 80% cap co-resides ledger pairs under static ceiling, 
     reg.mem_cap_binds_alone = false;
     reg.static_ceiling_bytes = 120;
 
-    // 1. Co-residing ledger pair: Qwen (bill 50, budget 120, floor 60) + incoming Hy4 (58) = 118 <= 120 static ceiling
+    // 1. Co-residing ledger pair: Qwen (bill 50, budget 120, floor 60) + incoming peer (58) = 118 <= 120 static ceiling
     //    (even though 118 > 96 auto cap) -> 0 evictions!
     const qwen = try LedgerStub.make(reg, "qwen", 50, 120);
     defer qwen.release();
     qwen.ledger.sealFloor(50, 262_144, 262_144, 60);
 
-    const hy4 = try reg.registerStub("hy4", "/tmp/hy4", 58);
+    const peer = try reg.registerStub("peer", "/tmp/peer", 58);
     reg.mutex.lockUncancelable(io);
-    try testing.expect(reg.tryBeginLoadLocked(hy4));
-    reg.reserveLoadWithLedgerLocked(hy4, 58, true);
+    try testing.expect(reg.tryBeginLoadLocked(peer));
+    reg.reserveLoadWithLedgerLocked(peer, 58, true);
     var buf: [16]*LoadedModel = undefined;
-    try testing.expectEqual(@as(?usize, 0), reg.planEvictionsLocked(hy4.id, &buf));
+    try testing.expectEqual(@as(?usize, 0), reg.planEvictionsLocked(peer.id, &buf));
 
     // Count cap (`max_resident_models = 1`) STILL applies to ledger loads and evicts LRU `qwen`.
     reg.max_resident_models = 1;
-    try testing.expectEqual(@as(?usize, 1), reg.planEvictionsLocked(hy4.id, &buf));
+    try testing.expectEqual(@as(?usize, 1), reg.planEvictionsLocked(peer.id, &buf));
     try testing.expectEqualStrings("qwen", buf[0].id);
     reg.unmarkEvictingLocked(buf[0]);
     reg.max_resident_models = 4;
-    reg.markUnloadedLocked(hy4);
+    reg.markUnloadedLocked(peer);
     reg.mutex.unlock(io);
 
     // 2. Overflowing ledger -> ledger switch: idle 100-unit floor DS4.1 + incoming 50-unit Qwen = 150 > 120 -> evicts DS4.1!
@@ -1179,7 +1179,7 @@ test "planEvictions: auto 80% cap co-resides ledger pairs under static ceiling, 
 
 test "planEvictions: explicit --max-resident-mem (mem_cap_binds_alone=true) uses post-cede floor even when parked > 0" {
     const io = std.Io.Threaded.global_single_threaded.io();
-    // Explicit 120-unit cap: donor Qwen has bill=50, budget=121, floor=60 (cedable=61); incoming Hy4 needs 58.
+    // Explicit 120-unit cap: donor Qwen has bill=50, budget=121, floor=60 (cedable=61); incoming peer needs 58.
     // Post-cede projected = 50 + postCedeUnseen(10) + 58 = 118 <= 120 -> MUST NOT evict Qwen!
     var reg = try ModelRegistry.init(testing.allocator, io, null, 10, 120, null);
     defer reg.deinit();
@@ -1190,20 +1190,20 @@ test "planEvictions: explicit --max-resident-mem (mem_cap_binds_alone=true) uses
     qwen.ledger.sealFloor(50, 262_144, 262_144, 60);
 
     // Confirm cedable helper & donor collection.
-    try testing.expectEqual(@as(u64, 61), reg.cedableLedgerBytes("hy4"));
+    try testing.expectEqual(@as(u64, 61), reg.cedableLedgerBytes("peer"));
     try testing.expectEqual(@as(u64, 0), reg.cedableLedgerBytes("qwen"));
     var donors_buf: [8]*LoadedModel = undefined;
-    const donors = reg.collectLedgerDonors("hy4", &donors_buf);
+    const donors = reg.collectLedgerDonors("peer", &donors_buf);
     try testing.expectEqual(@as(usize, 1), donors.len);
     try testing.expectEqualStrings("qwen", donors[0].id);
 
-    const hy4 = try reg.registerStub("hy4", "/tmp/hy4", 58);
+    const peer = try reg.registerStub("peer", "/tmp/peer", 58);
     reg.mutex.lockUncancelable(io);
     defer reg.mutex.unlock(io);
-    try testing.expect(reg.tryBeginLoadLocked(hy4));
-    reg.reserveLoadWithLedgerLocked(hy4, 58, true);
+    try testing.expect(reg.tryBeginLoadLocked(peer));
+    reg.reserveLoadWithLedgerLocked(peer, 58, true);
     var buf: [16]*LoadedModel = undefined;
-    try testing.expectEqual(@as(?usize, 0), reg.planEvictionsLocked(hy4.id, &buf));
+    try testing.expectEqual(@as(?usize, 0), reg.planEvictionsLocked(peer.id, &buf));
 
     // Park 10 units on Qwen (`total = 60`, `parked = 10`): `postCedeUnseen` MUST stay 10 (NOT drop to 0!),
     // so under explicit `--max-resident-mem 110`, projected is 50 + 10 + 58 = 118 > 110 -> MUST evict Qwen!
@@ -1211,16 +1211,16 @@ test "planEvictions: explicit --max-resident-mem (mem_cap_binds_alone=true) uses
     qwen.ledger.publish();
     try testing.expectEqual(@as(u64, 10), ledgerUnseenOf(qwen.entry));
     reg.max_resident_mem = 110;
-    try testing.expectEqual(@as(?usize, 1), reg.planEvictionsLocked(hy4.id, &buf));
+    try testing.expectEqual(@as(?usize, 1), reg.planEvictionsLocked(peer.id, &buf));
     try testing.expectEqualStrings("qwen", buf[0].id);
     reg.unmarkEvictingLocked(buf[0]);
 
     // At explicit cap 118 (`== floor 60 + incoming 58`), Qwen fits with 0 evictions even with parked = 10.
     reg.max_resident_mem = 118;
-    try testing.expectEqual(@as(?usize, 0), reg.planEvictionsLocked(hy4.id, &buf));
+    try testing.expectEqual(@as(?usize, 0), reg.planEvictionsLocked(peer.id, &buf));
     qwen.ledger.release(.parked, 10);
     qwen.ledger.publish();
-    reg.markUnloadedLocked(hy4);
+    reg.markUnloadedLocked(peer);
 }
 
 test "previewLoadLocked: dry-run predicts donor cede, parked flush, unload, and pinned refusal without mutating state" {
@@ -1317,14 +1317,14 @@ test "ModelRegistry: first chat-capable ready load becomes the default on a head
     defer reg.deinit();
 
     // The first chat-capable load IS promoted...
-    const chat = try reg.registerStub("mimo", "/m/mimo", 64);
+    const chat = try reg.registerStub("dsv", "/m/dsv", 64);
     var chat_cfg = model_mod.ModelConfig{};
-    chat_cfg.model_type = "mimo_v2";
+    chat_cfg.model_type = "deepseek_v41";
     chat.config = &chat_cfg;
     reg.mutex.lockUncancelable(reg.io);
     reg.markReadyLocked(chat, 64);
     reg.mutex.unlock(reg.io);
-    try testing.expectEqualStrings("mimo", reg.default_id);
+    try testing.expectEqualStrings("dsv", reg.default_id);
 
     // ...and the alias resolves to it now.
     const via_alias = try reg.ensureLoaded("sushi");
@@ -1334,7 +1334,7 @@ test "ModelRegistry: first chat-capable ready load becomes the default on a head
     // A promoted default follows the latest chat load...
     const chat2 = try reg.registerStub("qwen", "/m/qwen", 64);
     var chat2_cfg = model_mod.ModelConfig{};
-    chat2_cfg.model_type = "glm5_next";
+    chat2_cfg.model_type = "qwen4_exp";
     chat2.config = &chat2_cfg;
     reg.mutex.lockUncancelable(reg.io);
     reg.markReadyLocked(chat2, 64);
@@ -1342,11 +1342,11 @@ test "ModelRegistry: first chat-capable ready load becomes the default on a head
     try testing.expectEqualStrings("qwen", reg.default_id);
 
     // ...but an explicit default is never stolen.
-    try reg.setDefault("mimo");
+    try reg.setDefault("dsv");
     reg.mutex.lockUncancelable(reg.io);
     reg.markReadyLocked(chat2, 64);
     reg.mutex.unlock(reg.io);
-    try testing.expectEqualStrings("mimo", reg.default_id);
+    try testing.expectEqualStrings("dsv", reg.default_id);
 
     // The configs are STACK-allocated test doubles — detach them before
     // registry deinit tries to free entry-owned configs.
@@ -1355,14 +1355,14 @@ test "ModelRegistry: first chat-capable ready load becomes the default on a head
 }
 
 test "ModelRegistry: an explicit default whose model was unloaded no longer pins the alias: the next chat load takes it" {
-    // Live 2026-11-26: sushibar's Load made one Hy4 pack the explicit default, it was unloaded for another pack's
+    // Live 2026-11-26: sushibar's Load made one pack the explicit default, it was unloaded for another pack's
     // load, and every "sushi" request then loaded the unloaded default beside the model the user had loaded.
     var reg = try ModelRegistry.init(testing.allocator, std.Io.Threaded.global_single_threaded.io(), null, 8, 0, null);
     defer reg.deinit();
     var cfg_a = model_mod.ModelConfig{};
-    cfg_a.model_type = "mimo_v2";
+    cfg_a.model_type = "qwen4_exp";
     var cfg_b = model_mod.ModelConfig{};
-    cfg_b.model_type = "mimo_v2";
+    cfg_b.model_type = "qwen4_exp";
     const a = try reg.registerStub("small", "/m/small", 64);
     a.config = &cfg_a;
     const b = try reg.registerStub("large", "/m/large", 64);
@@ -1398,9 +1398,9 @@ test "ModelRegistry: an explicit default reloaded after an unload pins the alias
     var reg = try ModelRegistry.init(testing.allocator, std.Io.Threaded.global_single_threaded.io(), null, 8, 0, null);
     defer reg.deinit();
     var cfg_a = model_mod.ModelConfig{};
-    cfg_a.model_type = "mimo_v2";
+    cfg_a.model_type = "qwen4_exp";
     var cfg_b = model_mod.ModelConfig{};
-    cfg_b.model_type = "mimo_v2";
+    cfg_b.model_type = "qwen4_exp";
     const a = try reg.registerStub("small", "/m/small", 64);
     a.config = &cfg_a;
     const b = try reg.registerStub("large", "/m/large", 64);
@@ -2766,9 +2766,9 @@ test "M-57: ensureLoadedNaming and resolveEntry read default_id under mutex with
     defer tmp.cleanup();
     try tmp.dir.createDirPath(io, "alpha");
     try tmp.dir.createDirPath(io, "beta");
-    try tmp.dir.writeFile(io, .{ .sub_path = "alpha/config.json", .data = "{\"model_type\":\"glm5_next\"}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "alpha/config.json", .data = "{\"model_type\":\"qwen4_exp\"}" });
     try tmp.dir.writeFile(io, .{ .sub_path = "alpha/model.safetensors", .data = "0123" });
-    try tmp.dir.writeFile(io, .{ .sub_path = "beta/config.json", .data = "{\"model_type\":\"glm5_next\"}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "beta/config.json", .data = "{\"model_type\":\"qwen4_exp\"}" });
     try tmp.dir.writeFile(io, .{ .sub_path = "beta/model.safetensors", .data = "4567" });
     const root = try tmp.dir.realPathFileAlloc(io, ".", testing.allocator);
     defer testing.allocator.free(root);
@@ -2818,9 +2818,9 @@ test "R4M-04: retireLocked clears retired explicit default and promotes live cha
 
     try tmp.dir.createDirPath(io, "alpha");
     try tmp.dir.createDirPath(io, "beta");
-    try tmp.dir.writeFile(io, .{ .sub_path = "alpha/config.json", .data = "{\"model_type\":\"glm5_next\"}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "alpha/config.json", .data = "{\"model_type\":\"qwen4_exp\"}" });
     try tmp.dir.writeFile(io, .{ .sub_path = "alpha/model.safetensors", .data = "0123" });
-    try tmp.dir.writeFile(io, .{ .sub_path = "beta/config.json", .data = "{\"model_type\":\"glm5_next\"}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "beta/config.json", .data = "{\"model_type\":\"qwen4_exp\"}" });
     try tmp.dir.writeFile(io, .{ .sub_path = "beta/model.safetensors", .data = "4567" });
 
     var root_buf: [std.fs.max_path_bytes]u8 = undefined;
@@ -2857,7 +2857,7 @@ test "R4M-04: retireLocked clears retired explicit default and promotes live cha
     // Case 2: explicit default retired while another chat-capable model is already ready -> immediate promotion.
     {
         try tmp.dir.createDirPath(io, "alpha");
-        try tmp.dir.writeFile(io, .{ .sub_path = "alpha/config.json", .data = "{\"model_type\":\"glm5_next\"}" });
+        try tmp.dir.writeFile(io, .{ .sub_path = "alpha/config.json", .data = "{\"model_type\":\"qwen4_exp\"}" });
         try tmp.dir.writeFile(io, .{ .sub_path = "alpha/model.safetensors", .data = "0123" });
 
         const discovery = try model_discovery.discoverModels(io, testing.allocator, root);

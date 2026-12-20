@@ -38,9 +38,9 @@ sys.path.insert(0, sys.argv[4])
 import sushi_test
 
 BUDGET = 256
-# GLM refuses thinking off with a 400, so every arm that would send it sends thinking on.
-THINKING_ARMS = (True,) if ARCH == "glm5_next" else (True, False)
-OFF = ARCH != "glm5_next"
+# Arches that refuse thinking off with a 400 send thinking on.
+THINKING_ARMS = (True,) if ARCH in ("step5_vl", "mistral5") else (True, False)
+OFF = ARCH not in ("step5_vl", "mistral5")
 TOOLS = [
     ("get_time", "Current local time in a city", {"city": {"type": "string"}}),
     ("get_weather", "Current weather in a city", {"city": {"type": "string"}, "unit": {"type": "string", "enum": ["c", "f"]}}),

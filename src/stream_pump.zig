@@ -147,9 +147,7 @@ pub fn submitSurfaceSlot(
     defer if (ve_local) |d| d.deinit();
 
     const stream_mode = request_admission.pickStreamMode(
-        job.enable_drafter,
         job.enable_mtp,
-        false,
         request_admission.mtpCapable(job.lm),
         job.sampling,
     );
@@ -212,9 +210,7 @@ pub fn runNonStreaming(
     defer if (ve_local) |d| d.deinit();
 
     const spec = request_admission.requestSpecModes(
-        job.enable_drafter,
         job.enable_mtp,
-        false,
         request_admission.mtpCapable(job.lm),
         job.sampling,
     );

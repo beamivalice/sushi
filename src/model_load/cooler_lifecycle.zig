@@ -830,11 +830,11 @@ test "LoadTransaction ceded donor rollback, commit disarmament, and symmetric lo
     try testing.expectEqual(base_unseen + 71, ledger_mod.unseenBeside(null));
 
     {
-        var hy4_cfg: ModelConfig = .{};
+        var peer_cfg: ModelConfig = .{};
         var trace: LoadTransaction.RollbackTrace = .{};
-        var txn = LoadTransaction.init(a, &hy4_cfg, false);
+        var txn = LoadTransaction.init(a, &peer_cfg, false);
         txn.rollback_trace = &trace;
-        const ceded = cedeDonorsForLoad(a, reg, "hy4", &txn, 58, null);
+        const ceded = cedeDonorsForLoad(a, reg, "peer", &txn, 58, null);
         try testing.expectEqual(@as(u64, 58), ceded.given);
         try testing.expectEqual(@as(u64, 63), qwen_ledger.budget());
         try testing.expect(qwen_ledger.budget() >= qwen_ledger.floorBytes());
@@ -846,18 +846,18 @@ test "LoadTransaction ceded donor rollback, commit disarmament, and symmetric lo
         try testing.expectEqual(base_unseen + 71, ledger_mod.unseenBeside(null));
     }
 
-    const hy4_entry = try reg.registerStub("hy4", "/tmp/hy4", 58);
-    const hy4_cpu = try testStubCpuState(a, .{});
+    const peer_entry = try reg.registerStub("peer", "/tmp/peer", 58);
+    const peer_cpu = try testStubCpuState(a, .{});
     {
         var trace: LoadTransaction.RollbackTrace = .{};
-        var txn = LoadTransaction.init(a, hy4_cpu.config, false);
+        var txn = LoadTransaction.init(a, peer_cpu.config, false);
         txn.rollback_trace = &trace;
-        const ceded = cedeDonorsForLoad(a, reg, "hy4", &txn, 58, null);
+        const ceded = cedeDonorsForLoad(a, reg, "peer", &txn, 58, null);
         try testing.expectEqual(@as(u64, 58), ceded.given);
         txn.commit(.{
-            .entry = hy4_entry,
-            .tok = hy4_cpu.tok,
-            .chat_config = hy4_cpu.chat_config,
+            .entry = peer_entry,
+            .tok = peer_cpu.tok,
+            .chat_config = peer_cpu.chat_config,
             .drafter_block_size = 8,
             .mtp_enabled = false,
             .mtp_depth = 0,
@@ -868,19 +868,19 @@ test "LoadTransaction ceded donor rollback, commit disarmament, and symmetric lo
         try testing.expectEqual(@as(u64, 63), qwen_ledger.budget());
     }
 
-    var hy4_ledger: ledger_mod.Ledger = .{};
-    defer hy4_ledger.letGo();
-    hy4_ledger.terms = qwen_terms;
-    hy4_ledger.setBudget(58);
-    try hy4_ledger.reserve(.weights, 50, null);
-    hy4_ledger.context.store(ledger_mod.contextFor(8, qwen_terms, 4), .release);
-    hy4_ledger.sealFloor(50, 4, 4, 55);
-    hy4_ledger.holdWhole(50);
-    hy4_entry.config.?.static_ledger = &hy4_ledger;
+    var peer_ledger: ledger_mod.Ledger = .{};
+    defer peer_ledger.letGo();
+    peer_ledger.terms = qwen_terms;
+    peer_ledger.setBudget(58);
+    try peer_ledger.reserve(.weights, 50, null);
+    peer_ledger.context.store(ledger_mod.contextFor(8, qwen_terms, 4), .release);
+    peer_ledger.sealFloor(50, 4, 4, 55);
+    peer_ledger.holdWhole(50);
+    peer_entry.config.?.static_ledger = &peer_ledger;
     qwen_entry.config = null;
     qwen_ledger.letGo();
     reg.mutex.lockUncancelable(io);
-    reg.markReadyLocked(hy4_entry, 50);
+    reg.markReadyLocked(peer_entry, 50);
     reg.mutex.unlock(io);
     {
         var q2_cfg: ModelConfig = .{};
@@ -888,11 +888,11 @@ test "LoadTransaction ceded donor rollback, commit disarmament, and symmetric lo
         defer txn.rollback();
         const ceded = cedeDonorsForLoad(a, reg, "qwen", &txn, 10, null);
         try testing.expectEqual(@as(u64, 3), ceded.given);
-        try testing.expectEqual(@as(u64, 55), hy4_ledger.budget());
+        try testing.expectEqual(@as(u64, 55), peer_ledger.budget());
     }
-    try testing.expectEqual(@as(u64, 58), hy4_ledger.budget());
-    hy4_entry.config.?.static_ledger = null;
-    hy4_ledger.letGo();
+    try testing.expectEqual(@as(u64, 58), peer_ledger.budget());
+    peer_entry.config.?.static_ledger = null;
+    peer_ledger.letGo();
     try testing.expectEqual(base_unseen, ledger_mod.unseenBeside(null));
 }
 

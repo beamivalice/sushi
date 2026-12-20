@@ -226,7 +226,7 @@ CPU/GPU, no server), `live:<profile>` (attaches to a shared boot), `own <pack> �
 | `tests/test_prefix_cache_rearm.sh` | own default ×2 | An SSD tier that the load declined (no room) comes back when space frees. |
 | `tests/test_prefix_cache_restart.sh` | own each ×2 | SSD-only tier persists across a restart and restores. |
 | `tests/test_prefix_cache_ssd_default.sh` | own default ×3 | Default tiers: no RAM retention, SSD tier sized per model. |
-| `tests/test_prefix_cache_tiers.sh` | own glm5 ×2 | The SSD tier gets the whole entry on the commit turn, whatever the RAM tier keeps. |
+| `tests/test_prefix_cache_tiers.sh` | own qwen4 ×2 | The SSD tier gets the whole entry on the commit turn, whatever the RAM tier keeps. |
 | `tests/test_vision_prefix_cache.sh` | own default ×1 | Image conversations reuse the prefix cache. |
 
 ### Memory, loading and expert streaming (live / pack)
@@ -237,7 +237,7 @@ CPU/GPU, no server), `live:<profile>` (attaches to a shared boot), `own <pack> �
 | `tests/test_first_request_streamed.sh` | own default ×1 | First chat after a streamed load answers 200 and the load logs no `[mlx]` error. |
 | `tests/test_exl3_streaming.sh` | own default ×2 | EXL3/STQ pack resident vs streamed (`SUSHI_TEST_STREAM_BUDGET_GB`): same greedy bytes, warm cache, MTP head resident. |
 | `tests/test_sushi_memory_billing.py` | own qwen4 ×4 | Memory billing, KV override and context refusal on the default Qwen pack. |
-| `tests/test_streamed_vision.sh` | own glm5 ×2 | Vision under SSD streaming: refusal without `--vision`, billed tower, image and video answers, cold reload. |
+| `tests/test_streamed_vision.sh` | own qwen4 ×2 | Vision under SSD streaming: refusal without `--vision`, billed tower, image and video answers, cold reload. |
 | `tests/test_tokenizer_reference.sh` | pack each | Pack tokenizer JSONs against HF `tokenizers` (CPU, no server). |
 
 ### Vision and media (live)

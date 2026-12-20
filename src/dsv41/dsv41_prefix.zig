@@ -848,7 +848,7 @@ pub fn lookupAndRestoreDsv41(
     slot_id: ?usize,
     skip: bool,
 ) !pc.LookupResult {
-    return self.lookupImpl(target_cache, target_moe_seq_offset, prefix_arch.recurrent("dsv41", dsv), s, prompt_ids, has_tools, vision_key, media_start, media_chain, null, null, slot_id, skip, &.{}, .whole);
+    return self.lookupImpl(target_cache, target_moe_seq_offset, prefix_arch.recurrent("dsv41", dsv), s, prompt_ids, has_tools, vision_key, media_start, media_chain, null, slot_id, skip, &.{}, .whole);
 }
 
 /// DeepSeek: the live state rolled back in place to the deepest point of the slot's last request that this prompt
@@ -1177,10 +1177,8 @@ pub fn restoreDisk(
     prompt_ids: []const u32,
     has_tools: bool,
     media_limits: kv_disk_cache.MediaLimits,
-    dflash_target: ?pc.DflashTarget,
     _: mlx.mlx_stream,
 ) ?pc.LookupResult {
-    _ = dflash_target;
     return Ctrl.restoreDisk(self, d, m, target_cache, ram_eff, prompt_ids, has_tools, media_limits);
 }
 

@@ -2120,7 +2120,7 @@ fn thruCase(s: mlx.mlx_stream, backend: BackendKind) !void {
     var prng = std.Random.DefaultPrng.init(0x7b16);
     const rnd = prng.random();
     const dec = exl3.Decode.tabled(.spec1, .w15);
-    // Hy4's q_a and latent up (k-split finishes), a launch NAX folds (DeepSeek's tuned 1280 x 32768), a small one.
+    // q_a and latent up (k-split finishes), a launch NAX folds (DeepSeek's tuned 1280 x 32768), a small one.
     const shapes = [_]struct { in: usize, out: usize, n: u32 }{
         .{ .in = 3072, .out = 1024, .n = 96 },
         .{ .in = 1536, .out = 3072, .n = 96 },
@@ -2208,7 +2208,7 @@ test "exl3 linear: a launch through bf16 whose rows leave rms-normed gives the t
     try thruNormedCase(mlx.gpuStream(), .simd);
 }
 
-/// f32 outputs show every ulp of the norm's sums; the weight is bf16 as Hy4 stores it, or f32.
+/// f32 outputs show every ulp of the norm's sums; the weight is bf16 or f32.
 fn thruNormedCase(s: mlx.mlx_stream, backend: BackendKind) !void {
     const t = std.testing;
     const scope = if (backend == .engine) mlx.engine.enter(s) else null;
@@ -2221,7 +2221,7 @@ fn thruNormedCase(s: mlx.mlx_stream, backend: BackendKind) !void {
     var prng = std.Random.DefaultPrng.init(0x7b17);
     const rnd = prng.random();
     const dec = exl3.Decode.tabled(.spec1, .w15);
-    // Hy4's q_a (its q_a_layernorm) and a sparse layer's o (its post_proj_norm).
+    // q_a (q_a_layernorm) and a sparse layer's o (post_proj_norm).
     const shapes = [_]struct { in: usize, out: usize, n: u32 }{
         .{ .in = 3072, .out = 1024, .n = 96 },
         .{ .in = 8192, .out = 3072, .n = 96 },

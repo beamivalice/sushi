@@ -3755,8 +3755,8 @@ test "settings api: an effort save names a family and its rows, and a value its 
     try testing.expect(q.rows[effort_mod.rowIndex(.low).?] == null);
     try testing.expect(ok.effort[@backingInt(effort_mod.Family.step5_vl)].reset);
     try testing.expect(!ok.effort[@backingInt(effort_mod.Family.deepseek_v41)].named);
-    try expectRejected("{\"effort\":{\"mimo_v2\":{\"default\":\"on\"}}}", 400, "unknown_setting");
-    try expectRejected("{\"effort\":{\"glm5_next\":{\"low\":{\"cap\":64}}}}", 400, "unknown_setting");
+    try expectRejected("{\"effort\":{\"unknown_family\":{\"default\":\"on\"}}}", 400, "unknown_setting");
+    try expectRejected("{\"effort\":{\"other_family\":{\"low\":{\"cap\":64}}}}", 400, "unknown_setting");
     try expectRejected("{\"effort\":{\"qwen4_exp\":{\"ultra\":{}}}}", 400, "invalid_setting");
     try expectRejected("{\"effort\":{\"qwen4_exp\":{\"high\":{\"sends\":\"high\"}}}}", 400, "invalid_setting");
     try expectRejected("{\"effort\":{\"deepseek_v41\":{\"medium\":{\"sends\":0}}}}", 400, "invalid_setting");
@@ -3973,7 +3973,7 @@ test "settings api: yarn_factor is offered where the arch reads YaRN, carries th
     var locks: model_settings.LaunchLocks = .{};
     const rows = [_]ModelRow{
         .{ .id = "qwen", .path = "/m/a", .state = "unloaded", .bytes = 5, .rope = .{ .native = 262144, .window = 262144 }, .fit = .{ .arch = "qwen4_exp", .streams_experts = false, .has_vision = false, .reads_yarn = true } },
-        .{ .id = "glm", .path = "/m/b", .state = "unloaded", .bytes = 5, .fit = .{ .arch = "glm5_next", .streams_experts = false, .has_vision = false, .reads_yarn = false } },
+        .{ .id = "step", .path = "/m/b", .state = "unloaded", .bytes = 5, .fit = .{ .arch = "step5_vl", .streams_experts = false, .has_vision = false, .reads_yarn = false } },
     };
     const view: ServerView = .{ .default_models_dir = "/h", .boot_roots = &.{}, .ask_bytes = 20 << 30 };
     {
@@ -4004,7 +4004,7 @@ test "settings api: yarn_factor is offered where the arch reads YaRN, carries th
 }
 
 test "settings api: a save of yarn_factor for an arch that does not read YaRN is refused with the reason" {
-    const other: model_settings.Fit = .{ .arch = "glm5_next", .streams_experts = false, .has_vision = false, .reads_yarn = false };
+    const other: model_settings.Fit = .{ .arch = "step5_vl", .streams_experts = false, .has_vision = false, .reads_yarn = false };
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const text = refusalMessage(arena.allocator(), other, null, &.{.{ .key = "yarn_factor", .value = .{ .string = "4" } }}).?;
@@ -4657,14 +4657,6 @@ test "settings api: unloaded stubFit uses static hardware concurrency cap instea
         try testing.expect(refusalMessage(arena, fit, null, &.{.{ .key = "max_concurrent", .value = .{ .integer = 4 } }}) == null);
         try testing.expect(refusalMessage(arena, fit, null, &.{.{ .key = "max_concurrent", .value = .{ .integer = @intCast(tc.cap + 1) } }}) != null);
     }
-    if (arch_config.ofConfigType("glm5_next") != null) {
-        const row: ModelRow = .{ .id = "glm5", .path = root, .state = "unloaded", .bytes = 0, .fit = .{ .arch = "glm5_next", .streams_experts = false, .has_vision = false } };
-        const fit = stubFit(io, a, &row);
-        try testing.expect(!fit.exclusive_decode);
-        try testing.expectEqual(@as(u32, 4), fit.max_concurrent_cap);
-        try testing.expect(refusalMessage(arena, fit, null, &.{.{ .key = "max_concurrent", .value = .{ .integer = 4 } }}) == null);
-        try testing.expect(refusalMessage(arena, fit, null, &.{.{ .key = "max_concurrent", .value = .{ .integer = 5 } }}) != null);
-    }
 }
 
 test "settings api: server and per-model prefix_cache_disk_gb and prefix_cache_mem_gb render, validate, save, and respect flag locks" {
@@ -5242,7 +5234,7 @@ test "settings api: loop download metadata and version fields serialize only whe
 
     const rows = [_]ModelRow{
         .{ .id = "supported-model", .path = "/m/sup", .state = "unloaded", .bytes = 10, .fit = .{ .arch = "deepseek_v41", .streams_experts = true, .has_vision = false, .supports_loop = true, .loop_available = true }, .loop = dl_loop },
-        .{ .id = "unsupported-model", .path = "/m/unsup", .state = "unloaded", .bytes = 10, .fit = .{ .arch = "glm5_next", .streams_experts = false, .has_vision = false }, .loop = .{} },
+        .{ .id = "unsupported-model", .path = "/m/unsup", .state = "unloaded", .bytes = 10, .fit = .{ .arch = "step5_vl", .streams_experts = false, .has_vision = false }, .loop = .{} },
     };
     const body = try render(a, "/h/s.json", &file, &rows, &locks, .{ .default_models_dir = "/h", .boot_roots = &.{}, .ask_bytes = 20 << 30 });
     defer a.free(body);
@@ -6244,19 +6236,7 @@ test "settings api: expert_cache_bias hot-swap rescales cached ratios across pre
         try testing.expectApproxEqAbs(@as(f32, 1.00), eng.cache_bias, 1e-6);
     }
 
-    // 8. Non-auto arch (hy_v4_flash) switching to preset does NOT arm a calibrator or apply per-layer profile.
-    if (arch_config.ofConfigType("hy_v4_flash") != null) {
-        cfg.model_type = "hy_v4_flash";
-        cfg.expert_layout = .exl3_k4;
-        xfm.config = cfg;
-        const r_hy = applyModelEditsOnEntry(a, entry, &.{.{ .key = "expert_cache_bias", .value = .{ .string = "medium" } }}, &empty_locks);
-        try testing.expectEqual(@as(usize, 1), r_hy.applied);
-        try testing.expect(eng.bias_auto == null);
-        try testing.expect(eng.cache_bias_per_layer == null);
-        try testing.expectApproxEqAbs(@as(f32, 0.15), eng.cache_bias, 1e-6);
-    }
-
-    // 9. Static `SUSHI_BIAS_PROFILE` (`cache_bias_per_layer != null`, `bias_auto_ratios == null`, `bias_auto == null`)
+    // 8. Static `SUSHI_BIAS_PROFILE` (`cache_bias_per_layer != null`, `bias_auto_ratios == null`, `bias_auto == null`)
     // refuses live edits instead of destroying the env profile or claiming a switch applied.
     {
         const env_prof = try a.dupe(f32, &.{ 0.3, 0.6, 0.9, 1.2 });

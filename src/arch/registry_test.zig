@@ -95,9 +95,7 @@ test "a model type resolves to the arch that claims it" {
         if (comptime registry.selected(opts.archs, c[1])) try testing.expectEqualStrings(c[1], @tagName(registry.ofModelType(c[0]).?));
     }
     try testing.expectEqual(@as(?Tag, null), registry.ofModelType("mistral"));
-    try testing.expectEqual(@as(?Tag, null), registry.ofModelType("glm5_next"));
-    try testing.expectEqual(@as(?Tag, null), registry.ofModelType("mimo_v2"));
-    try testing.expectEqual(@as(?Tag, null), registry.ofModelType("hy_v4_flash"));
+    try testing.expectEqual(@as(?Tag, null), registry.ofModelType("unknown_arch"));
     try testing.expectEqual(@as(?Tag, null), registry.ofModelType(""));
 }
 

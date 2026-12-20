@@ -363,7 +363,7 @@ test "applyFamilySamplingDefaults: qwen family gets top_k 20 / top_p 0.95 when t
     try testing.expectEqual(@as(?f32, null), qwen.gen_temperature);
 
     // Families without a documented upstream recommendation stay null.
-    var other = ModelConfig{ .model_type = "mimo_v2" };
+    var other = ModelConfig{ .model_type = "unserved_arch" };
     other.applyFamilySamplingDefaults();
     try testing.expectEqual(@as(?u32, null), other.gen_top_k);
     try testing.expectEqual(@as(?f32, null), other.gen_top_p);
@@ -446,7 +446,7 @@ test "effortArms: every engine word on each served arch" {
             } else try testing.expect(got == null);
         }
     }
-    // `minimal` parses; a served table lists it only as its own alias (Hy4-Flash's, to `low`).
+    // `minimal` parses; a served table lists it only if explicitly aliased.
     for (served_model_types) |t| {
         if (registry.ofModelType(t) == null) continue;
         const arms = effort_mod.effortArms(t).?;
@@ -474,7 +474,7 @@ test "defaultEnableThinking: the checkpoint's own generation_config default outr
     on.gen_enable_thinking = true;
     try testing.expect(on.defaultEnableThinking());
     // And a checkpoint that declares thinking OFF turns an opted-in arch off.
-    var off = ModelConfig{ .model_type = "mimo_v2" };
+    var off = ModelConfig{ .model_type = "qwen4_exp" };
     off.gen_enable_thinking = false;
     try testing.expect(!off.defaultEnableThinking());
 }
@@ -1117,7 +1117,7 @@ test "ModelConfig.longCtxGated: the long-context blast radius is ONE predicate, 
     try t.expect(qwen4.longCtxGated());
     try t.expect(qwen4.ssdFirstCapable());
 
-    for ([_][]const u8{ "mimo_v2", "glm5_next", "deepseek_v41", "not_a_served_arch" }) |mt| {
+    for ([_][]const u8{ "deepseek_v41", "step5_vl", "not_a_served_arch" }) |mt| {
         var cfg = ModelConfig{ .model_type = mt };
         try t.expect(!cfg.longCtxGated());
         try t.expect(!cfg.ssdFirstCapable());
@@ -1128,7 +1128,7 @@ test "isExpertStreamingArch admits only implemented streaming families" {
     try test_note.needArchs(&.{"qwen4"});
     const t = std.testing;
     try t.expect(expert_quant.isExpertStreamingArch("qwen4_exp"));
-    for ([_][]const u8{ "qwen4_exp_text", "mimo_v2", "not_a_served_arch", "gguf", "" }) |mt| {
+    for ([_][]const u8{ "qwen4_exp_text", "not_a_served_arch", "gguf", "" }) |mt| {
         try t.expect(!expert_quant.isExpertStreamingArch(mt));
         var c = ModelConfig{
             .model_type = mt,
@@ -1255,11 +1255,6 @@ test "the loader refuses a model_type this build does not serve, by name, before
     const missing = "/nonexistent/sushi-arch-gate";
     const unserved = ModelConfig{ .model_type = "not_a_served_arch" };
     try expectError(error.ArchitectureUnsupported, loadWeightsForConfig(std.testing.io, std.testing.allocator, missing, &unserved, false));
-    // Retired archs are also refused cleanly.
-    for ([_][]const u8{ "glm5_next", "mimo_v2" }) |retired| {
-        const cfg = ModelConfig{ .model_type = retired };
-        try expectError(error.ArchitectureUnsupported, loadWeightsForConfig(std.testing.io, std.testing.allocator, missing, &cfg, false));
-    }
     // The served archs pass the gate and fail on the missing directory instead.
     for ([_][]const u8{ "qwen4_exp", "deepseek_v41" }) |mt| {
         const cfg = ModelConfig{ .model_type = mt };
@@ -1740,7 +1735,7 @@ test "only an architecture with serve defaults carries its own default context a
     // A checkpoint whose window is shorter caps the default.
     const short = ModelConfig{ .model_type = "deepseek_v41", .max_position_embeddings = 262_144, .serve_defaults = defaults };
     try testing.expectEqual(@as(u32, 262_144), short.defaultContext());
-    for ([_][]const u8{ "qwen4_exp", "mimo_v2", "glm5_next", "" }) |arch| {
+    for ([_][]const u8{ "qwen4_exp", "step5_vl", "" }) |arch| {
         const other = ModelConfig{ .model_type = arch, .max_position_embeddings = 1_048_576 };
         try testing.expectEqual(@as(u32, 0), other.defaultContext());
         try testing.expectEqual(@as(u32, 0), other.defaultMaxTokens());
@@ -2327,15 +2322,12 @@ test "a parsed config carries its arch tag; a hand-built one resolves it from mo
         defer config.deinit(testing.allocator);
         try testing.expectEqual(registry.ofModelType(config.model_type), config.arch.tag);
     }
-    const glm = ModelConfig{ .model_type = "glm5_next" };
-    try testing.expectEqual(registry.ofModelType("glm5_next") != null, arch_config.isOf(glm, "glm5"));
-    try testing.expect(!arch_config.isOf(glm, "qwen4") and !arch_config.isOf(glm, "dsv41") and !arch_config.isOf(glm, "mimo2"));
     const fx = registry.Fixtures("qwen4");
     if (@hasDecl(fx, "shipped")) {
         var parsed = try parseConfigFromJson(testing.allocator, fx.shipped);
         defer parsed.deinit(testing.allocator);
         try testing.expectEqual(registry.ofModelType("qwen4_exp") != null, arch_config.isOf(parsed, "qwen4"));
-        try testing.expect(!arch_config.isOf(parsed, "glm5"));
+        try testing.expect(!arch_config.isOf(parsed, "dsv41"));
     }
     try testing.expect(!arch_config.isOf(ModelConfig{ .model_type = "mistral" }, "qwen4"));
 }
@@ -2563,10 +2555,6 @@ test "ModelConfig.expertCacheBias: the launch flag, else the model setting, else
         // pick_tolerance > 0 suppresses Mistral 5 cache bias key.
         @import("expert_plan.zig").pick_tolerance = 0.25;
         try t.expect((try prefix_arch.diskLayoutKey(t.allocator, &m5_cfg, "/tmp/m5", &m5_xfm)) == null);
-    }
-    if (registry.ofModelType("hy_v4_flash") != null) {
-        const hy_bf16: ModelConfig = .{ .model_type = "hy_v4_flash", .expert_layout = .bf16_fused };
-        try t.expectEqual(@as(f32, 0), hy_bf16.expertCacheBiasLayoutKey());
     }
 }
 

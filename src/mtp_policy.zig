@@ -19,7 +19,6 @@ const arch_state = @import("arch/handle.zig");
 const arch_config = @import("arch/config.zig");
 const arch_kernels = @import("arch/config.zig");
 const model_mod = @import("model.zig");
-const registry = @import("arch/meta.zig");
 const Generator = generate_mod.Generator;
 const MtpHeadRef = generate_mod.MtpHeadRef;
 const MtpWidthTrial = round_cost.TrialSchedule;
@@ -730,7 +729,7 @@ pub fn mtpDepthPolicyAt(layout: round_cost.Layout, kv_len: u32) MtpDepthPolicy {
     return mtpDepthPolicyForModel(if (long_accept) .accept else .legacy, kv_len, long_accept);
 }
 
-/// A lookup's drafts are verify rows too, so MiMo's stop at its decode-row budget.
+/// A lookup's drafts are verify rows too, so they stop at the decode-row budget.
 pub fn mtpLookupDraftCap(config: *const model_mod.ModelConfig) u32 {
     return @min(mtp_lookup.MAX_DRAFT_STRONG, mtpVerifyDraftsMax(config));
 }
@@ -889,7 +888,7 @@ pub fn mtpMaybeReleaseModuleHead(self: *Generator) void {
     );
 }
 
-/// The heads the adaptive serial switch was calibrated for: qwen4_exp's and MiMo's; DeepSeek's
+/// The heads the adaptive serial switch was calibrated for: qwen4_exp's MTP head; DeepSeek's
 /// DSpark has a different verify surface. Not `moduleOwned()`: different question.
 pub fn mtpAdaptiveHeadEligible(kind: spec_types.Kind) bool {
     return kind == .mtp;
@@ -2770,14 +2769,13 @@ test "characterization: a sidecar boot's width-trial SCHEDULE re-reads its perio
     try testing.expectEqual(@as(?u32, 20), run(true)); // shipped: every layout
 }
 
-test "mtpAdaptiveHeadEligible: the qwen4 head and MiMo's heads switch to serial, DSpark does not" {
-    inline for (.{ .{ "qwen4", true }, .{ "mimo2", true }, .{ "dsv41", false } }) |c| {
+test "mtpAdaptiveHeadEligible: the qwen4 head switches to serial, DSpark does not" {
+    inline for (.{ .{ "qwen4", true }, .{ "dsv41", false } }) |c| {
         if (comptime MtpHeadRef.has(c[0])) try testing.expectEqual(c[1], mtpAdaptiveHeadEligible(MtpHeadRef.ofName(c[0], undefined).kind()));
     }
 }
 
 test "mtpAdaptiveMinKvFor: an arch's own floor, else the shared one" {
-    if (registry.ofModelType("mimo_v2") != null) try testing.expectEqual(@as(u32, 65536), mtpAdaptiveMinKvFor(&.{ .model_type = "mimo_v2" }));
     try testing.expectEqual(MTP_ADAPTIVE_MIN_KV, mtpAdaptiveMinKvFor(&.{ .model_type = "not_a_served_arch" }));
 }
 

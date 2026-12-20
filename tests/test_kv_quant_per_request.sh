@@ -6,15 +6,14 @@
 #   2. equivalence: the same greedy request under kv_quant 4, 6 and 8 matches kv_quant "off" for its first N
 #      tokens (30; kv4 is the lossiest and takes 20). KV quantization is lossy, so the bar catches kernel bugs (wrong dequantize, off-by-one slice
 #      update, NaN), not the float-reduction tail (docs/engine-kv-cache.md, "Byte stability").
-# A scheme the arch refuses (kv4 on GLM) is left out; DeepSeek has no KV cache to quantize. A load on the static bill
-# (Hy4-Flash) serves only the width it loaded with: its own width answers, every other one is a named 400, and there is
+# DeepSeek has no KV cache to quantize. A load on the static bill
+# (Step-5) serves only the width it loaded with: its own width answers, every other one is a named 400, and there is
 # no second width to compare against.
 set -u
 . "$(dirname "$0")/lib/boot.sh"
 sushi_attach
 case "$SUSHI_ARCH" in
     deepseek_v41) echo "SKIP $(basename "$0"): deepseek_v41 has no KV cache to quantize"; exit 3 ;;
-    glm5_next) BITS="6 8" ;;
     *) BITS="4 6 8" ;;
 esac
 

@@ -283,7 +283,7 @@ pub fn reasoningEffortFromWord(word: []const u8, template_consumes_effort: bool,
         const from: ?[]const u8 = if (pick.rerouted_from) |f| @tagName(f) else null;
         if (arm.effort == .off) return .{ .enable = false, .budget = -1, .effort = word, .rerouted_from = from, .sends = word };
         // Where the template reads the word, the word is the lever and the table's cap is dropped, unless the row
-        // sends the template another level's word (Hy4-Flash's low and medium send `high`): there the cap is what
+        // sends the template another level's word (e.g. a folded arm): there the cap is what
         // tells the level apart, and it holds.
         const cap_is_lever = switch (arm.sends) {
             .word => |w| w != arm.effort,

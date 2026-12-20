@@ -10,9 +10,8 @@ const expectError = @import("test_expect.zig").expectError;
 /// One persisted ring restore point: the ringed layers' rows `[pos - rows, pos)`.
 pub const RingFile = struct { pos: u32, rows: u32, bytes: u64 };
 
-/// v4 spec-snapshot metadata for one speculative-side cache (dflash assistant
-/// context or MTP committed history). The tensors live in the entry's ONE
-/// `spec.safetensors` file, keyed `d{layer}.*` / `m{layer}.*`.
+/// v4 spec-snapshot metadata for the MTP committed-history cache.
+/// The tensors live in the entry's ONE `spec.safetensors` file, keyed `m{layer}.*`.
 pub const SpecMeta = struct {
     /// Absolute trunk position the snapshot's index 0 represents.
     base: u64,
@@ -85,10 +84,9 @@ pub const IndexEntry = struct {
     /// The same kill -9 salvage as chunks — a size mismatch at scan drops the
     /// SPEC only (a restore then starts blind), never the entry.
     spec_bytes: u64 = 0,
-    /// v4: dflash assistant context / MTP committed history persisted in the
-    /// spec sidecar. DRAFT-side state — a missing or dropped snap costs
-    /// acceptance on the first reused turn, never a token.
-    spec_dflash: ?SpecMeta = null,
+    /// v4: MTP committed history persisted in the spec sidecar. DRAFT-side
+    /// state — a missing or dropped snap costs acceptance on the first reused
+    /// turn, never a token.
     spec_mtp: ?SpecMeta = null,
     /// v12: the MTP history's whole segments `p<j>.safetensors`, in order, ahead of the rows the sidecar keeps; the
     /// first `spec_segs_inherited` are hard links into a donor entry's, which this entry never billed. Owned.
@@ -278,11 +276,10 @@ pub fn renderMeta(a: std.mem.Allocator, out: *std.ArrayList(u8), e: IndexEntry, 
         if (e.qsa_segs.len > 0) try writeSegsJson(a, out, e.qsa_segs, e.qsa_segs_inherited);
         try out.appendSlice(a, "}");
     }
-    // v4: spec snapshots (dflash context / MTP history); a size mismatch drops only the spec.
-    if ((e.spec_bytes > 0 and (e.spec_dflash != null or e.spec_mtp != null)) or e.spec_segs.len > 0) {
+    // v4: spec snapshots (MTP history); a size mismatch drops only the spec.
+    if ((e.spec_bytes > 0 and e.spec_mtp != null) or e.spec_segs.len > 0) {
         try out.print(a, ",\"spec\":{{\"bytes\":{d}", .{e.spec_bytes});
         if (e.spec_segs.len > 0) try writeSegsJson(a, out, e.spec_segs, e.spec_segs_inherited);
-        if (e.spec_dflash) |sm| try writeSpecMetaJson(a, out, "dflash", sm);
         if (e.spec_mtp) |sm| try writeSpecMetaJson(a, out, "mtp", sm);
         try out.appendSlice(a, "}");
     }
@@ -421,8 +418,8 @@ pub const GrownMeta = struct { span: u32, bytes: []const std.json.Value, inherit
 
 pub const QsaHistoryMeta = struct { bytes: u64, rows: u32, inherited: bool, pooled: bool = true, segs: ?SegsMeta = null };
 
-/// The spec sidecar's recorded size and the two snapshots it holds; either may be null.
-pub const SpecSidecar = struct { bytes: u64, dflash: ?SpecMeta, mtp: ?SpecMeta, segs: ?SegsMeta = null };
+/// The spec sidecar's recorded size and MTP snapshot metadata; `mtp` may be null.
+pub const SpecSidecar = struct { bytes: u64, mtp: ?SpecMeta, segs: ?SegsMeta = null };
 
 pub const MediaMeta = struct { key: u64, start: u32 };
 
@@ -497,7 +494,7 @@ pub fn parseManifest(obj: std.json.ObjectMap) ?Manifest {
         if (spec_v != .object) break :spec_blk;
         const so = spec_v.object;
         const bytes = jsonU64(so, "bytes") orelse break :spec_blk;
-        spec = .{ .bytes = bytes, .dflash = parseSpecMeta(so, "dflash"), .mtp = parseSpecMeta(so, "mtp"), .segs = parseSegs(so) };
+        spec = .{ .bytes = bytes, .mtp = parseSpecMeta(so, "mtp"), .segs = parseSegs(so) };
     }
 
     // v13: a sidecar section without its size is as good as none.
@@ -563,7 +560,7 @@ pub const SsmItem = struct { pos: u64, bytes: u64 };
 pub const OwnedSegsMeta = struct { files: []const ?SideSeg, inherited: u32 };
 pub const OwnedGrownMeta = struct { span: u32, bytes: []const ?u64, inherited: ?u32 };
 pub const OwnedQsaHistoryMeta = struct { bytes: u64, rows: u32, inherited: bool, pooled: bool = true, segs: ?OwnedSegsMeta = null };
-pub const OwnedSpecSidecar = struct { bytes: u64, dflash: ?SpecMeta, mtp: ?SpecMeta, segs: ?OwnedSegsMeta = null };
+pub const OwnedSpecSidecar = struct { bytes: u64, mtp: ?SpecMeta, segs: ?OwnedSegsMeta = null };
 
 /// Result of single-pass streaming `parseManifestSlice`: owns all slices in its internal arena (zero `std.json.Value` DOM).
 pub const OwnedManifest = struct {
@@ -1156,7 +1153,6 @@ fn scanQsaHistoryObject(scanner: *std.json.Scanner, a: std.mem.Allocator) ScanEr
 
 fn scanSpecObject(scanner: *std.json.Scanner, a: std.mem.Allocator) ScanErr!?OwnedSpecSidecar {
     var bytes: ?u64 = null;
-    var dflash: ?SpecMeta = null;
     var mtp: ?SpecMeta = null;
     var segs: ?OwnedSegsMeta = null;
     var seen: SeenKeys = .{};
@@ -1169,17 +1165,8 @@ fn scanSpecObject(scanner: *std.json.Scanner, a: std.mem.Allocator) ScanErr!?Own
             const vtok = try scanNext(scanner, a);
             bytes = tokenU64(vtok);
             if (bytes == null) try scanSkipFromToken(scanner, a, vtok);
-        } else if (std.mem.eql(u8, key, "dflash")) {
-            try seen.markKnown(1);
-            const vtok = try scanNext(scanner, a);
-            if (vtok == .object_begin) {
-                dflash = try scanSpecMetaObject(scanner, a);
-            } else {
-                dflash = null;
-                try scanSkipFromToken(scanner, a, vtok);
-            }
         } else if (std.mem.eql(u8, key, "mtp")) {
-            try seen.markKnown(2);
+            try seen.markKnown(1);
             const vtok = try scanNext(scanner, a);
             if (vtok == .object_begin) {
                 mtp = try scanSpecMetaObject(scanner, a);
@@ -1188,7 +1175,7 @@ fn scanSpecObject(scanner: *std.json.Scanner, a: std.mem.Allocator) ScanErr!?Own
                 try scanSkipFromToken(scanner, a, vtok);
             }
         } else if (std.mem.eql(u8, key, "segs")) {
-            try seen.markKnown(3);
+            try seen.markKnown(2);
             const vtok = try scanNext(scanner, a);
             if (vtok == .object_begin) {
                 segs = try scanSegsObject(scanner, a);
@@ -1202,7 +1189,7 @@ fn scanSpecObject(scanner: *std.json.Scanner, a: std.mem.Allocator) ScanErr!?Own
         }
     }
     const b = bytes orelse return null;
-    return .{ .bytes = b, .dflash = dflash, .mtp = mtp, .segs = segs };
+    return .{ .bytes = b, .mtp = mtp, .segs = segs };
 }
 
 const ParsedManifestFields = struct {
@@ -1568,7 +1555,6 @@ const full_manifest =
     "\"media\":{\"key\":\"abc\",\"start\":2}," ++
     "\"qsa_history\":{\"bytes\":10,\"rows\":5,\"inherited\":true}," ++
     "\"spec\":{\"bytes\":30," ++
-    "\"dflash\":{\"base\":1,\"step\":2,\"layers\":3,\"scheme\":\"off\",\"bits\":0,\"group_size\":0}," ++
     "\"mtp\":{\"base\":9,\"step\":4,\"layers\":1,\"scheme\":\"off\",\"bits\":0,\"group_size\":0," ++
     "\"head\":{\"pos_base\":1,\"ratio\":4,\"pooled\":true,\"rows\":2,\"marks\":[64,128]}}}}";
 
@@ -1586,7 +1572,6 @@ fn fullEntry() IndexEntry {
     e.inherited_qsa = true;
     e.qsa_has_pooled = true;
     e.spec_bytes = 30;
-    e.spec_dflash = .{ .base = 1, .step = 2, .layers = 3, .quant = kv_quant.KVQuantConfig.dense };
     var head: SpecHeadMeta = .{ .pos_base = 1, .ratio = 4, .pooled = true, .rows = 2, .mark_count = 2 };
     head.marks[0] = 64;
     head.marks[1] = 128;
@@ -1623,11 +1608,8 @@ test "manifest: the lowest version that describes an entry is stamped" {
         .head = .{ .pos_base = 1, .ratio = 4, .pooled = true },
     };
     try testing.expectEqual(@as(u8, 4), metaVersionFor(e));
-    // A dflash sidecar is v4 shape too.
-    e.spec_bytes = 4096;
-    e.spec_dflash = kv_only;
-    try testing.expectEqual(@as(u8, 4), metaVersionFor(e));
     // A KV-only MTP snap is still v4; the in-checkpoint head's QSA half lifts it to v5.
+    e.spec_bytes = 4096;
     e.spec_mtp = kv_only;
     try testing.expectEqual(@as(u8, 4), metaVersionFor(e));
     e.spec_mtp = with_head;
@@ -1692,7 +1674,6 @@ test "manifest: what renderMeta writes parseManifest reads back" {
     try testing.expectEqual(MediaMeta{ .key = 0xabc, .start = 2 }, m.media.?);
     const sp = m.spec orelse return error.TestUnexpectedResult;
     try testing.expectEqual(@as(u64, 30), sp.bytes);
-    try testing.expectEqual(@as(u64, 1), sp.dflash.?.base);
     try testing.expectEqualSlices(i32, &.{ 64, 128 }, sp.mtp.?.head.?.marks[0..sp.mtp.?.head.?.mark_count]);
 }
 
@@ -1758,7 +1739,7 @@ test "manifest: a grown section with no usable inherited count is still listed, 
     try testing.expectEqual(@as(?u32, null), m.grown.?.inherited);
     try testing.expectEqual(@as(usize, 1), m.grown.?.bytes.len);
     try testing.expectEqual(@as(u64, 9), m.spec.?.bytes);
-    try testing.expect(m.spec.?.dflash == null and m.spec.?.mtp == null);
+    try testing.expect(m.spec.?.mtp == null);
 }
 
 test "spec meta json: the v5 head half round-trips and a v4 record parses without one" {
@@ -2075,7 +2056,6 @@ fn expectManifestParity(raw: []const u8) !void {
     if (dom.spec) |ds| {
         const ss = sc.spec.?;
         try testing.expectEqual(ds.bytes, ss.bytes);
-        try testing.expectEqual(ds.dflash, ss.dflash);
         try testing.expectEqual(ds.mtp, ss.mtp);
         try testing.expectEqual(ds.segs != null, ss.segs != null);
         if (ds.segs) |dseg| {
@@ -2120,7 +2100,7 @@ test "manifest: kvp sidecar bytes and base round-trip through renderMeta and bot
 test "parseManifestSlice matches DOM parseManifest bit-for-bit across v2..v12, key orders, salvage, and malformed inputs" {
     const samples = [_][]const u8{
         // Full v12 manifest with every optional section, hex media key > maxInt(i64), head marks, and unknown fields.
-        \\{"v":12,"kv_len":512,"tokens":600,"has_tools":true,"scheme":"affine","bits":8,"group_size":64,"chunk_tokens":256,"inherited_chunks":1,"bytes":99999,"extra_nested":{"a":[1,2,{"b":true}]},"chunk_bytes":[4096,4096],"ssm":[{"pos":256,"bytes":128},{"pos":"bad"},{"pos":512,"bytes":256}],"grown":{"span":256,"inherited":1,"bytes":[1024,2048]},"ring":[{"pos":256,"rows":64,"bytes":512},{"pos":512,"rows":64,"bytes":512}],"media":{"key":"fedcba9876543210","start":12},"qsa_history":{"bytes":8192,"rows":512,"inherited":true,"pooled":false,"segs":{"inherited":1,"files":[[512,"abcdef01"],[512,"12345678"]]}},"spec":{"bytes":2048,"segs":{"inherited":0,"files":[[256,"deadbeef"]]},"dflash":{"base":0,"step":16,"layers":4,"scheme":"off","bits":0,"group_size":0},"mtp":{"base":0,"step":32,"layers":2,"scheme":"affine","bits":4,"group_size":64,"head":{"pos_base":0,"ratio":4,"pooled":true,"rows":8,"marks":[16,32]}}}}
+        \\{"v":12,"kv_len":512,"tokens":600,"has_tools":true,"scheme":"affine","bits":8,"group_size":64,"chunk_tokens":256,"inherited_chunks":1,"bytes":99999,"extra_nested":{"a":[1,2,{"b":true}]},"chunk_bytes":[4096,4096],"ssm":[{"pos":256,"bytes":128},{"pos":"bad"},{"pos":512,"bytes":256}],"grown":{"span":256,"inherited":1,"bytes":[1024,2048]},"ring":[{"pos":256,"rows":64,"bytes":512},{"pos":512,"rows":64,"bytes":512}],"media":{"key":"fedcba9876543210","start":12},"qsa_history":{"bytes":8192,"rows":512,"inherited":true,"pooled":false,"segs":{"inherited":1,"files":[[512,"abcdef01"],[512,"12345678"]]}},"spec":{"bytes":2048,"segs":{"inherited":0,"files":[[256,"deadbeef"]]},"extra_spec":{"base":0,"step":16},"mtp":{"base":0,"step":32,"layers":2,"scheme":"affine","bits":4,"group_size":64,"head":{"pos_base":0,"ratio":4,"pooled":true,"rows":8,"marks":[16,32]}}}}
         ,
         // v13 page-offload sidecar: full, base omitted, bytes missing (section ignored), wrong type, unknown nested key.
         \\{"v":13,"kv_len":256,"tokens":256,"has_tools":false,"scheme":"off","chunk_tokens":256,"chunk_bytes":[1024],"kvp":{"bytes":123456,"base":7,"extra":[1]}}

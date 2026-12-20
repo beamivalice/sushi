@@ -24,7 +24,7 @@ const sliceQsaHistoryOntoCheckpoint = prefix_arch.aux.sliceQsaHistoryOntoCheckpo
 
 const Entry = types.Entry;
 const Checkout = types.Checkout;
-const DflashSnap = types.DflashSnap;
+const SpecSnap = types.SpecSnap;
 const EvictionReport = types.EvictionReport;
 const unlimited_entries = types.unlimited_entries;
 const MIN_CANCELLED_COMMIT_TOKENS = types.MIN_CANCELLED_COMMIT_TOKENS;
@@ -52,7 +52,7 @@ pub fn liveCacheBytes(cache: *const KVCache) u64 {
 }
 
 /// Resident bytes of a speculative-side snap: the KV plus an in-checkpoint head's QSA aux half.
-pub fn specSnapBytes(snap: *const DflashSnap) u64 {
+pub fn specSnapBytes(snap: *const SpecSnap) u64 {
     var total = snapshotBytes(&snap.snapshot);
     if (snap.head_aux) |a| {
         // Only the two the head owns: its `conv_state`/`ssm_state` are empty handles.
@@ -496,12 +496,6 @@ pub fn persistEntryToDisk(
     defer if (mlx.engine.isStream(s)) mlx.engine.trim();
     const tokens = e.tokens[0..text_len];
     const media = types.MediaStamp.of(e.vision_key, e.media_start);
-    const dflash_spec: ?kv_disk_cache.SpecCommit = if (e.dflash) |*df| .{
-        .entries = df.snapshot.entries,
-        .step = df.snapshot.step,
-        .config = df.snapshot.config,
-        .base_pos = df.base_pos,
-    } else null;
     const mtp_spec: ?kv_disk_cache.SpecCommit = if (e.mtp) |*mm| .{
         .entries = mm.snapshot.entries,
         .step = mm.snapshot.step,
@@ -522,7 +516,6 @@ pub fn persistEntryToDisk(
         .tokens = tokens,
         .has_tools = e.has_tools,
         .ssm_checkpoints = e.ssm_checkpoints,
-        .dflash_snap = dflash_spec,
         .mtp_snap = mtp_spec,
         .ring = ring_commit,
         .vision_key = media.key,
@@ -637,12 +630,9 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
                 c.donated = snapshotBytes(&e.snapshot);
                 e.snapshot.releaseHandles();
                 // The slot restored its draft-side history already; nothing reads a checked-out record's copy.
-                const draft = e.dflash_bytes + e.mtp_bytes;
-                if (e.dflash) |*d| d.deinit();
-                e.dflash = null;
+                const draft = e.mtp_bytes;
                 if (e.mtp) |*m| m.deinit();
                 e.mtp = null;
-                e.dflash_bytes = 0;
                 e.mtp_bytes = 0;
                 e.kv_bytes -|= draft;
                 self.current_kv_bytes -|= draft;
@@ -973,7 +963,7 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
             const old_snap_bytes = snapshotBytes(&e.snapshot);
             // Only an entry whose whole bill is rows, checkpoints and spec payloads is re-billed here.
             if (e.ring_cps != null or ringedBytes(&e.snapshot) > 0 or
-                e.kv_bytes != old_snap_bytes + e.ssm_bytes + e.dflash_bytes + e.mtp_bytes) return "state this trim does not bill";
+                e.kv_bytes != old_snap_bytes + e.ssm_bytes + e.mtp_bytes) return "state this trim does not bill";
             if (need >= e.kv_bytes) return "needs more than the entry holds";
             const allow = e.kv_bytes - need;
             const row_bytes = snapshotRowBytes(&e.snapshot);
@@ -1040,9 +1030,6 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
             e.ssm_checkpoints = new_cps;
             e.ssm_checkpoints_cap = 0;
             e.ssm_bytes = ssm;
-            if (e.dflash) |*d| d.deinit();
-            e.dflash = null;
-            e.dflash_bytes = 0;
             if (e.mtp) |*m| m.deinit();
             e.mtp = null;
             e.mtp_bytes = 0;

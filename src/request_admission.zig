@@ -33,24 +33,18 @@ pub const StreamMode = enum { regular, drafter, mtp };
 pub const RequestSpec = struct { use_mtp: bool, use_drafter: bool };
 
 /// The ONE request-level spec dispatch, shared by every surface x stream /
-/// non-stream. Priority: DFlash > MTP, mirroring `sched_policy.specInitWiring`.
-/// A grammar constraint disables every mode; a repeat or presence penalty
-/// disables only the sidecar and the drafter, since MTP shifts its verify rows for it.
+/// non-stream. A grammar constraint disables MTP; a repeat or presence penalty
+/// keeps MTP on, since MTP shifts its verify rows for it.
 pub fn requestSpecModes(
-    enable_drafter: bool,
     enable_mtp: bool,
-    dflash_loaded: bool,
     mtp_loaded: bool,
     sampling: sampler.SamplingParams,
 ) RequestSpec {
     const spec_ok = !mtp_plan.mtpUnsupported(sampling);
-    const sidecar = spec_ok and !sampler.penaltyActive(sampling) and enable_drafter and dflash_loaded;
-    const use_dflash = sidecar and dflash_loaded;
-    const use_mtp = !use_dflash and spec_ok and enable_mtp and mtp_loaded;
-    const use_drafter = use_dflash or (!use_mtp and sidecar);
+    const use_mtp = spec_ok and enable_mtp and mtp_loaded;
     return .{
         .use_mtp = use_mtp,
-        .use_drafter = use_drafter,
+        .use_drafter = false,
     };
 }
 
@@ -61,28 +55,23 @@ pub fn noteMtpRefused(enable_mtp: bool, mtp_loaded: bool, sampling: sampler.Samp
 }
 
 pub fn pickStreamMode(
-    enable_drafter: bool,
     enable_mtp: bool,
-    dflash_loaded: bool,
     mtp_loaded: bool,
     sampling: sampler.SamplingParams,
 ) StreamMode {
-    const r = requestSpecModes(enable_drafter, enable_mtp, dflash_loaded, mtp_loaded, sampling);
+    const r = requestSpecModes(enable_mtp, mtp_loaded, sampling);
     if (r.use_mtp) return .mtp;
-    if (r.use_drafter) return .drafter;
     return .regular;
 }
 
 /// Will this request build the MTP head's cache? The admission bill prices the head's KV, state and QSA ring
-/// only then: a request a DFlash2 drafter serves never allocates them.
+/// only when MTP is active for the request.
 pub fn requestBillsMtpHead(
-    enable_drafter: bool,
     enable_mtp: bool,
-    dflash_loaded: bool,
     mtp_loaded: bool,
     sampling: sampler.SamplingParams,
 ) bool {
-    return requestSpecModes(enable_drafter, enable_mtp, dflash_loaded, mtp_loaded, sampling).use_mtp;
+    return requestSpecModes(enable_mtp, mtp_loaded, sampling).use_mtp;
 }
 
 /// The per-request `enable_mtp` default, for a request that omitted the field.
@@ -339,15 +328,15 @@ const ModelRegistry = model_registry_mod.ModelRegistry;
 
 test "requestSpecModes: MTP active when requested and loaded, disabled by constraint" {
     const plain = sampler.SamplingParams{};
-    var r = requestSpecModes(true, true, false, true, plain);
+    var r = requestSpecModes(true, true, plain);
     try std.testing.expect(r.use_mtp and !r.use_drafter);
-    try std.testing.expectEqual(StreamMode.mtp, pickStreamMode(true, true, false, true, plain));
+    try std.testing.expectEqual(StreamMode.mtp, pickStreamMode(true, true, plain));
     var dummy: decode_constraints.Constraint = .{ .grammar = undefined, .token_bytes = undefined, .mask_buf = &.{} };
-    r = requestSpecModes(true, true, false, true, .{ .constraint = &dummy });
+    r = requestSpecModes(true, true, .{ .constraint = &dummy });
     try std.testing.expect(!r.use_mtp and !r.use_drafter);
-    r = requestSpecModes(true, true, false, false, plain);
+    r = requestSpecModes(true, false, plain);
     try std.testing.expect(!r.use_mtp and !r.use_drafter);
-    try std.testing.expectEqual(StreamMode.regular, pickStreamMode(true, true, false, false, plain));
+    try std.testing.expectEqual(StreamMode.regular, pickStreamMode(true, false, plain));
 }
 
 test "requestSpecModes: a repeat, presence or frequency penalty keeps MTP on" {
@@ -355,10 +344,10 @@ test "requestSpecModes: a repeat, presence or frequency penalty keeps MTP on" {
     const repeat = sampler.SamplingParams{ .repeat_penalty = 1.1 };
     const frequency = sampler.SamplingParams{ .frequency_penalty = 0.5 };
     for ([_]sampler.SamplingParams{ presence, repeat, frequency }) |sampling| {
-        var r = requestSpecModes(true, true, false, true, sampling);
+        var r = requestSpecModes(true, true, sampling);
         try std.testing.expect(r.use_mtp and !r.use_drafter);
-        try std.testing.expectEqual(StreamMode.mtp, pickStreamMode(true, true, false, true, sampling));
-        r = requestSpecModes(true, false, false, false, sampling);
+        try std.testing.expectEqual(StreamMode.mtp, pickStreamMode(true, true, sampling));
+        r = requestSpecModes(false, false, sampling);
         try std.testing.expect(!r.use_mtp and !r.use_drafter);
     }
 }
@@ -370,15 +359,15 @@ test "the bill prices the MTP head only for a request that runs it" {
     defer runtime_state.shared().server_config.default_force_mtp = saved_force;
     runtime_state.shared().server_config.default_force_mtp = false;
     const plain = sampler.SamplingParams{};
-    try t.expect(requestBillsMtpHead(false, true, false, true, plain));
-    try t.expect(requestBillsMtpHead(true, true, false, true, .{ .presence_penalty = 1.5 }));
-    try t.expect(requestBillsMtpHead(true, true, false, true, plain));
-    try t.expect(!requestBillsMtpHead(true, false, false, true, plain));
+    try t.expect(requestBillsMtpHead(true, true, plain));
+    try t.expect(requestBillsMtpHead(true, true, .{ .presence_penalty = 1.5 }));
+    try t.expect(!requestBillsMtpHead(false, true, plain));
+    try t.expect(!requestBillsMtpHead(true, false, plain));
     var cfg = fixtures.qwen4ExpOomConfig();
     cfg.overrides.mtp = null;
     const seq: u64 = 100_000;
     const plain_bill = bills.prefillRequestTerms(&cfg, seq, 4096, 8, 4096, .{ .mtp_on = false });
-    const head = bills.prefillRequestTerms(&cfg, seq, 4096, 8, 4096, .{ .mtp_on = requestBillsMtpHead(false, true, false, true, plain) });
+    const head = bills.prefillRequestTerms(&cfg, seq, 4096, 8, 4096, .{ .mtp_on = requestBillsMtpHead(true, true, plain) });
     try t.expectEqual(@as(u64, 0), plain_bill.mtp_head_kv_bytes);
     try t.expect(head.mtp_head_kv_bytes > 0);
     try t.expect(head.state_bytes > plain_bill.state_bytes);
@@ -787,7 +776,7 @@ test "respellPrompt trims max_tokens to preserve HTTP-admitted reach below effec
     try tok.id_to_token.put(99, "<|im_end|>");
     try tok.special_tokens.put("<|im_end|>", 99);
 
-    var cfg = model_mod.ModelConfig{ .model_type = "mimo_v2", .max_position_embeddings = 4096, .pinned_context = 4096 };
+    var cfg = model_mod.ModelConfig{ .model_type = "qwen4_exp", .max_position_embeddings = 4096, .pinned_context = 4096 };
     var hc = prefix_cache.HotPrefixCache.initWithMem(a, 4, 1 * GiB);
     try hc.entries.append(a, .{
         .id = 1,
@@ -800,7 +789,7 @@ test "respellPrompt trims max_tokens to preserve HTTP-admitted reach below effec
         .checkout = null,
     });
     var lm: LoadedModel = undefined;
-    lm.id = "mimo-respell";
+    lm.id = "respell-test";
     lm.config = &cfg;
     lm.handle = null;
     lm.tokenizer = &tok;

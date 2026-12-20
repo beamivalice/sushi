@@ -49,7 +49,7 @@ pub fn mtpDraftCapForRoom(room: u32) ?u32 {
 /// the speculative round that carries the closer is cut to end on it, and the state there joins the checkpoints.
 pub const ThoughtPoint = struct {
     closer: u32,
-    /// Positions a point may sit on: 1 where the recurrent state restores anywhere, the pool size on GLM.
+    /// Positions a point may sit on: 1 where the recurrent state restores anywhere, else the pool stride.
     grid: u32,
     /// A thought shorter than this is cheaper to prefill than to keep.
     min_tokens: u32,
@@ -85,8 +85,7 @@ pub fn thoughtRound(tp: ThoughtPoint, path: []const u32, anchor: usize) ThoughtR
 /// Thoughts shorter than this are cheaper to prefill than to keep a state for.
 pub const thought_point_min_tokens: u32 = 512;
 
-/// How a template writes a thought's closer back: the Qwen template trims the thought and writes `\n</think>`, GLM's
-/// writes the trimmed thought and `</think>`.
+/// How a template writes a thought's closer back: `\n</think>` vs bare `</think>`.
 pub const CloserStyle = enum { newline_before_closer, bare_closer };
 
 /// Does the next prompt repeat the generated thought? The server trims the reasoning it delivers and the template
@@ -159,10 +158,10 @@ pub fn cutMtpRound(drafts: []const u32, accepted: u32, pending: u32, keep: usize
     return .{ .accepted = @intCast(keep - 1), .pending = drafts[keep - 1] };
 }
 
-/// A speculative decode step (DFlash / MTP) cannot honor a grammar
+/// A speculative decode step (MTP / block drafter) cannot honor a grammar
 /// constraint — the drafts bypass the per-token grammar mask. The scheduler and server
-/// already select a spec mode only when it is absent, but `nextDflash` /
-/// `nextMtp` only *documented* that with `std.debug.assert`,
+/// already select a spec mode only when it is absent, but `nextMtp`
+/// only *documented* that with `std.debug.assert`,
 /// which compiles out in the ReleaseFast build users actually run (issue #97).
 /// A future dispatch bug that let a constrained request reach a spec step would
 /// then read the constrained branch's placeholder token as a real commit and
@@ -236,7 +235,7 @@ test "capAcceptedForTokenBudget keeps speculative commits inside max_tokens" {
 
 test "specDecodeUnsupported: release-enforced guard for spec + constraint (issue #97)" {
     // Speculative decode (drafter/MTP) cannot honor a grammar constraint.
-    // nextDflash/nextMtp only asserted this, which
+    // nextMtp only asserted this, which
     // compiles out in ReleaseFast (issue #97) — this is the real check they now
     // use to fail loud instead of streaming silently off-schema output.
     try testing.expect(!specDecodeUnsupported(.{})); // plain sampling → spec OK

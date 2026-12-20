@@ -305,7 +305,7 @@ pub fn fusedPdDims(qk_dim: c_int, v_dim: c_int) bool {
 /// (the effectivePrefillChunk rule).
 ///
 /// A width listed here owes a dispatch at EVERY prefill site that scores at
-/// it: 192 covers mimo_v2's global layers and MLA. mimo_v2's SLIDING layers
+/// it: 192 covers asymmetric QK/V global layers and MLA. Sliding layers
 /// (band + sinks) ride their own predicate, `slidingPrefillFused`, which
 /// `server.slidingBandScoreBytes` reads too.
 pub fn prefillHeadDimFused(head_dim: u32) bool {
@@ -2251,7 +2251,7 @@ test "fusedSdpaPrefill: qk 192 / v 128 causal parity vs fp32 truth (MiMo global 
     for (0..ATTN_PD_PARITY_SEEDS) |i| {
         const seed: u64 = 0x192a + i;
         // Ragged 64-row q tile, ragged 32-key block, chunk offset, gqa 16 —
-        // the mimo_v2 global layer's own head ratio.
+        // asymmetric global layer's head ratio.
         try attnPd192CausalCase(seed, 32, 2, 70, 193);
         try attnPd192CausalCase(seed + 1, 16, 1, 512, 512);
         try attnPd192CausalCase(seed + 2, 16, 1, 512, 4096);
@@ -2327,7 +2327,7 @@ test "fusedSdpaPrefillKv: a quantized cache is read per dispatch, never rebuilt 
     var prng = std.Random.DefaultPrng.init(0x19282);
     const rnd = prng.random();
 
-    // mimo_v2's global-layer geometry, ragged on both axes.
+    // asymmetric global-layer geometry, ragged on both axes.
     const q = try attn256RandBf16(rnd, &[_]c_int{ 1, 16, 70, 192 }, s);
     defer _ = mlx.mlx_array_free(q);
     const k = try attn256RandBf16(rnd, &[_]c_int{ 1, 2, 1993, 192 }, s);

@@ -1,15 +1,14 @@
 #!/bin/bash
-# sushi-test: tier=live boot=own pack=glm5 boots=2
+# sushi-test: tier=live boot=own pack=qwen4 boots=2
 # The SSD prefix tier gets the whole entry on the turn that commits it, whatever the RAM tier keeps
-# (docs/engine-prefix-cache.md#ssd-flush). Two boots on the GLM pack, each on a private cache root:
+# (docs/engine-prefix-cache.md#ssd-flush). Two boots on the Qwen pack, each on a private cache root:
 #   hybrid: a RAM tier smaller than the prompt (`--prefix-cache-mem $TIERS_MEM`) plus the SSD tier
 #   ssd:    `--prefix-cache-mem off` plus the SSD tier
 # Per arm:
 #  1. Every tier writes through the background writer.
 #  2. Turn 1 is whole on disk before the next request: `e<id> complete on disk: N tokens`, N within
 #     the prompt-end backoff of the prompt.
-#  3. Its identical re-issue reuses that whole prefix. On GLM the RAM tier cannot hold it, so it
-#     comes from SSD, and the answer is turn 1's byte for byte (a prompt-end restore is exact).
+#  3. Its identical re-issue reuses that whole prefix.
 #  4. An appended turn reuses at least turn 1's prompt.
 # The restart round trip lives in test_prefix_cache_restart.sh.
 #
@@ -18,10 +17,10 @@
 set -uo pipefail
 . "$(dirname "$0")/lib/boot.sh"
 command -v jq >/dev/null || { echo "needs jq"; exit 1; }
-MODEL=$(sushi_pack glm5) || exit $?
+MODEL=$(sushi_pack qwen4) || exit $?
 MEM="${TIERS_MEM:-200MB}"
 WORDS="${TIERS_WORDS:-9000}"
-# The prompt-end checkpoint backs off up to 33 tokens (GLM) from the prompt's end.
+# The prompt-end checkpoint backs off slightly from the prompt's end.
 SLACK=64
 
 boot() { # arm, flags...
@@ -66,7 +65,6 @@ whole_on_disk() {
 for ARM in ${TIERS_ARMS:-hybrid ssd}; do
     if [ $ARM = hybrid ]; then FLAGS=(--prefix-cache-mem "$MEM" --prefix-cache-disk 20GB); else FLAGS=(--prefix-cache-mem off --prefix-cache-disk 20GB); fi
     boot "$ARM" "${FLAGS[@]}"
-    GLM=0; grep -q '\[glm\] prefix cache' "$LOG" && GLM=1
     grep -q 'background writer armed' "$LOG" || fail "no background writer"
 
     T1=$(ask "$(chat "$Q1" "" "")"); need "$T1" "turn 1"
@@ -80,7 +78,7 @@ for ARM in ${TIERS_ARMS:-hybrid ssd}; do
     C2=$(field "$T2" .timings.cached_n)
     echo "[$ARM] identical re-issue: cached $C2 of $(field "$T2" .timings.prompt_n)"
     [ "$C2" -ge $((P1 - SLACK)) ] || fail "the re-issue reused $C2 of $P1"
-    if [ $GLM = 1 ]; then
+    if [ "$ARM" = ssd ]; then
         grep -q '\[disk-cache\] restored' "$LOG" || fail "the re-issue did not restore from SSD"
         [ "$(text "$T1")" = "$(text "$T2")" ] || fail "the SSD restore at the prompt end answered differently from cold"
     fi

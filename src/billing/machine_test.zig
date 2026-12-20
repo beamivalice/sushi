@@ -641,7 +641,7 @@ test "effectiveAvailableBytes is capped by the GPU working-set limit" {
 
 test "an MLX load whose free-RAM query failed is bounded by the working set; only no figure at all admits it" {
     const GB: u64 = 1024 * 1024 * 1024;
-    // The two calls GLM's BF16 DFlash2 fallback makes: the figure, then the rule.
+    // The two calls the free-RAM fallback makes: the figure, then the rule.
     try std.testing.expectEqual(@as(?u64, 36 * GB), effectiveAvailableBytes(0, 0, 36 * GB));
     try std.testing.expect(memInsufficientForLoad(30 * GB, effectiveAvailableBytes(0, 0, 36 * GB), 40 * GB));
     try std.testing.expectEqual(@as(?u64, null), effectiveAvailableBytes(0, 0, 0));
@@ -963,7 +963,7 @@ test "promisedActive avoids double-counting physically-allocated static-ledger .
     wired_limit_mb_override.* = 0;
     metrics.shared().available_mem_override = 35 * GiB;
 
-    var cfg_b = model_mod.ModelConfig{ .model_type = "mimo_v2" };
+    var cfg_b = model_mod.ModelConfig{ .model_type = "unserved_arch" };
     const promised = promisedActive(gpu_mem.activeBytes(), &cfg_b);
     const ceil = currentGpuMemoryCeiling(gpu_mem.activeBytes());
     const avail_b = ceil -| promised;

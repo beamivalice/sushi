@@ -306,7 +306,7 @@ test "supportsBatchedGdnDecode refuses every arch the batched GDN path does not 
     // a kernel that never modelled its state.
     {
         var kda = std.mem.zeroes(model_mod.ModelConfig);
-        kda.model_type = "glm5_next";
+        kda.model_type = "unserved_kda";
         kda.full_attention_interval = 4;
         kda.kda_vector_gate = true;
         try testing.expect(!qwen4_config.supportsBatchedGdnDecode(&kda));
@@ -352,21 +352,21 @@ test "admitPendingTick: per-slot exclusivity (qwen4 MTP slot) blocks only its ow
     }
 }
 
-test "admission combines Qwen and MiMo reservations in either order" {
+test "admission combines Qwen and peer-model reservations in either order" {
     const Probe = struct {
         fn numbers(cfg: *const ModelConfig, _: usize, _: u32, _: trunk_mod.KVQuantConfig, _: bool, _: bool) MemoryBill {
             return .{ .needed = if (cfg.longCtxGated()) 8 else 7, .available = 10 };
         }
     };
     var qwen_cfg = ModelConfig{ .model_type = "qwen4_exp" };
-    var mimo_cfg = ModelConfig{ .model_type = "mimo_v2" };
+    var peer_cfg = ModelConfig{ .model_type = "unserved_arch" };
     var xfm: Trunk = undefined;
     var qwen: LoadedModel = undefined;
     qwen.config = &qwen_cfg;
     qwen.handle = arch_handle.fixtureHandle(&xfm);
-    var mimo: LoadedModel = undefined;
-    mimo.config = &mimo_cfg;
-    mimo.handle = arch_handle.fixtureHandle(&xfm);
+    var peer: LoadedModel = undefined;
+    peer.config = &peer_cfg;
+    peer.handle = arch_handle.fixtureHandle(&xfm);
     var a = Slot.initForTest(std.testing.io, std.testing.allocator, &qwen);
     a.bindCtxForTest();
     a.model = &qwen;
@@ -377,7 +377,7 @@ test "admission combines Qwen and MiMo reservations in either order" {
     a.enable_mtp = false;
     a.setMemoryHoldLogged(true);
     var b = a;
-    b.model = &mimo;
+    b.model = &peer;
     var sch = Scheduler.initForTest(std.testing.io, std.testing.allocator);
     sch.services.admission.numbers = Probe.numbers;
     sch.pending = .empty;
@@ -580,7 +580,7 @@ test "releaseRequestState frees grouped Cooler slot SSM/QSA state, detaches grou
     try testing.expectEqual(@as(usize, 0), group.n);
 }
 
-test "qwen4 packed prefill admits cold and cached MTP text but rejects DFlash, LoopCD, vision and long tails" {
+test "qwen4 packed prefill admits cold and cached MTP text but rejects drafter, LoopCD, vision and long tails" {
     const qwen4_sched = @import("qwen4_sched.zig");
     const qwen4_state = @import("qwen4_state.zig");
     const arch_sched = @import("../arch/sched.zig");

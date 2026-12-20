@@ -2269,7 +2269,7 @@ test "exl3 token preparation preserves a subnormal scale on a hot BF16 channel" 
     }
 }
 
-test "mimo_v2 EXL3 arms stay finite where the SwiGLU product passes the f16 ceiling" {
+test "EXL3 arms stay finite where the SwiGLU product passes the f16 ceiling" {
     for ([_]usize{ 4, 33 }) |rows| {
         try moeArmMatchesF32(.{
             .e = 8,
@@ -2286,7 +2286,7 @@ test "mimo_v2 EXL3 arms stay finite where the SwiGLU product passes the f16 ceil
     }
 }
 
-test "mimo_v2 EXL3 prefill rows match the host SwiGLU oracle past one GEMM window" {
+test "EXL3 prefill rows match the host SwiGLU oracle past one GEMM window" {
     for ([_]usize{ 33, 40, 64, 128 }) |rows| {
         try moePrefillMatchesHost(.{
             .e = 64,
@@ -2305,7 +2305,7 @@ test "mimo_v2 EXL3 prefill rows match the host SwiGLU oracle past one GEMM windo
 // each layer's routing gives its GEMM a different window count over the one
 // cached kernel config, while a tail-bumped pack gives them different RATES:
 // the built dispatches must not read each other's.
-test "mimo_v2 EXL3 prefill layers built lazily keep their own window count and rate" {
+test "EXL3 prefill layers built lazily keep their own window count and rate" {
     const c0 = kernels.MoeCase{
         .e = 32,
         .hidden = 256,

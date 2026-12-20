@@ -744,7 +744,7 @@ test "step5 plan: joined decode, draftBatch, and joined-groups verify cover 9..1
     try testing.expectEqual(bf16_cap, step5_plan.group_probe_bf16_cap);
 
     // 1. Joined-groups verify (mtp_layers=3 -> cap_w=4, joined=32, slots=8): must pick both INT8 NAX (sum=32)
-    //    and a <=16-row BF16 NAX template (sum<=16), matching Hy4-Flash.
+    //    and a <=16-row BF16 NAX template (sum<=16).
     var templates: [step5_plan.max_group_templates][group_policy.max_rows]u16 = undefined;
     const n_tpl = step5_plan.groupWidthTemplates(3, 32, 8, &templates);
     try testing.expect(n_tpl > 0);

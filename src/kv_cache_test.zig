@@ -891,7 +891,7 @@ test "kvLenForBatching: the batched cap reads the ATTENTION layers, never layer 
     // forever; the probe is "is entry 0 initialized?", not an arch list.
     const families = [_]struct { layers: u32, first_attn: u32, len: usize }{
         .{ .layers = 48, .first_attn = 3, .len = 60_000 }, // qwen4_exp GDN
-        .{ .layers = 32, .first_attn = 7, .len = 131_072 }, // glm5_next KDA
+        .{ .layers = 32, .first_attn = 7, .len = 131_072 }, // KDA hybrid
     };
     for (families) |f| {
         var cache = try KVCache.init(testing.allocator, f.layers);
@@ -2886,7 +2886,7 @@ test "KVCache: truncate clamps to step on 0-layer and arch-owned uninitialized c
     try zero_layers.truncate(50, s);
     try testing.expectEqual(@as(usize, 7), zero_layers.step);
 
-    // Arch-owned cache (e.g. dsv41 / glm5) where KVCache entries are uninitialized and step tracks position.
+    // Arch-owned cache (e.g. dsv41) where KVCache entries are uninitialized and step tracks position.
     var arch_owned = try KVCache.initWithConfig(testing.allocator, 4, KVQuantConfig.dense);
     defer arch_owned.deinit();
     arch_owned.step = 20;

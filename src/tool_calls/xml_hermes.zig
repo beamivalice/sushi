@@ -23,7 +23,7 @@ const argValueClose = tool_syntax.argValueClose;
 const hermesValueEnd = tool_syntax.hermesValueEnd;
 const hermesParamSpanEnclosing = tool_syntax.hermesParamSpanEnclosing;
 
-/// Hy4's spelling of GLM's calls: `<tool_calls:opensource>` around `<tool_call:opensource>NAME<arg_key:opensource>K
+/// `:opensource` tag spelling: `<tool_calls:opensource>` around `<tool_call:opensource>NAME<arg_key:opensource>K
 /// </arg_key:opensource><arg_value:opensource>V</arg_value:opensource></tool_call:opensource>`. The copy in GLM's
 /// plain tags with the wrapper dropped, or null when the text has none. A value (as `argValueClose` ends it) and a call
 /// of another dialect are copied as written: the repair changes call structure, never a value's bytes.

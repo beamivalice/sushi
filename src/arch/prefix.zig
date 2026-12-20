@@ -104,7 +104,6 @@ pub fn restoreDisk(
     prompt_ids: []const u32,
     has_tools: bool,
     media_limits: kv_disk_cache.MediaLimits,
-    dflash_target: ?pc.DflashTarget,
     st: mlx.mlx_stream,
     stepped: bool,
 ) ?pc.LookupResult {
@@ -112,7 +111,7 @@ pub fn restoreDisk(
     if (pv.plan_disk_restore) |f| {
         if (stepped) return f(hc, d, s.ptr, target_cache, ram_eff, prompt_ids, has_tools, media_limits);
     }
-    return pv.restore_disk.?(hc, d, s.ptr, target_cache, ram_eff, prompt_ids, has_tools, media_limits, dflash_target, st);
+    return pv.restore_disk.?(hc, d, s.ptr, target_cache, ram_eff, prompt_ids, has_tools, media_limits, st);
 }
 
 pub fn restoreEntry(hc: *pc.HotPrefixCache, s: State, e: *pc.Entry, restore_cap: usize, prompt_ids: []const u32) !usize {
@@ -302,7 +301,7 @@ pub fn diskLayoutKey(allocator: std.mem.Allocator, config: *const model.ModelCon
     return null;
 }
 
-pub fn adoptSpecHead(xfm: *trunk.Trunk, plan: pc.SpecAdopt, snap: *const pc.DflashSnap, base_pos: *usize) ?usize {
+pub fn adoptSpecHead(xfm: *trunk.Trunk, plan: pc.SpecAdopt, snap: *const pc.SpecSnap, base_pos: *usize) ?usize {
     if (vtable.get(xfm.arch).prefix.adopt_spec_head) |f| return f(xfm, plan, snap, base_pos);
     return null;
 }

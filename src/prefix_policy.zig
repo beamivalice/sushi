@@ -379,7 +379,7 @@ pub fn positionDropIndexUsize(positions: []const usize, policy: ThinPolicy) usiz
 pub const SpecAdopt = union(enum) {
     /// Nothing to adopt: no payload, or the snap does not cover the reused range.
     skip,
-    /// A KV-only spec cache (dflash context, sidecar MTP head).
+    /// A KV-only spec cache (sidecar MTP head).
     kv_only: usize,
     /// An in-checkpoint head: KV + QSA aux together.
     head: usize,

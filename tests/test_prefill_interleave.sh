@@ -14,8 +14,8 @@ python3 - "$SUSHI_URL" "$SUSHI_NONCE" "$SUSHI_ARCH" <<'PY' || exit 1
 import hashlib, json, sys, threading, time, urllib.request
 
 base, nonce, arch = sys.argv[1:]
-# GLM-5.3's template has no thinking-off turn; its low effort thinks briefly, and thought tokens count as decode.
-think = {"reasoning_effort": "low"} if arch == "glm5_next" else {"enable_thinking": False}
+# Arches whose template has no thinking-off turn use low effort; thought tokens count as decode.
+think = {"reasoning_effort": "low"} if arch in ("step5_vl", "mistral5") else {"enable_thinking": False}
 
 
 def stream(payload, stamps, parts):

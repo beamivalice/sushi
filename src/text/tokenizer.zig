@@ -3581,9 +3581,9 @@ pub fn checkTokenizerRuleFixtures() !void {
     }
 }
 
-/// Hy4-Flash spells its reasoning and call markers `<tag:opensource>`. Where the pack has no plain `<tag>`, the token
-/// also answers to it (`specialTokenId`, a template-side encode) and decodes as it, so the reasoning split, the
-/// budget's closer and GLM's arg_key parser read Hy4's output as their own. The calls' wrapper `<tool_calls:opensource>`
+/// Alias reasoning and call markers spelled `<tag:opensource>` to `<tag>` where the pack has no plain `<tag>`,
+/// so the token also answers to `<tag>` (`specialTokenId`, template-side encode) and decodes as it, and the reasoning
+/// split, budget closer, and `arg_key` parser read them uniformly. The calls' wrapper `<tool_calls:opensource>`
 /// keeps its spelling (`tool_calls` strips it); prompt-side tags are left alone.
 const opensource_tags = [_][2][]const u8{
     .{ "<think:opensource>", "<think>" },         .{ "</think:opensource>", "</think>" },

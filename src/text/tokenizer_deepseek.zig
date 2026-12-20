@@ -1,4 +1,4 @@
-//! DeepSeek-V4.x pre-tokenizer, which Hy4-Flash's tokenizer.json spells the same: the three isolating Splits, in order, each applied to
+//! DeepSeek-V4.x pre-tokenizer: the three isolating Splits, in order, each applied to
 //! the pieces the one before left. A piece never crosses a run's edge, so a `\s+(?!\S)` at the end of a piece
 //! sees the end of input (`"x  1"` keeps its two spaces whole).
 const std = @import("std");
@@ -11,7 +11,7 @@ pub const digits_regex = "\\p{N}{1,3}";
 pub const cjk_regex = "[\u{4e00}-\u{9fa5}\u{3040}-\u{309f}\u{30a0}-\u{30ff}]+";
 pub const main_regex = "[!\"#$%&'()*+,\\-./:;<=>?@\\[\\\\\\]^_`{|}~][A-Za-z]+|[^\r\n\\p{L}\\p{P}\\p{S}]?[\\p{L}\\p{M}]+| ?[\\p{P}\\p{S}]+[\r\n]*|\\s*[\r\n]+|\\s+(?!\\S)|\\s+";
 
-/// The chat face's `pretokenizer` for every arch whose tokenizer.json spells this grammar (DeepSeek-V4.1, Hy4-Flash).
+/// The chat face's `pretokenizer` for every arch whose tokenizer.json spells this grammar (DeepSeek-V4.1).
 pub const face = struct {
     pub const name = "deepseek";
     pub const split = preTokenize;

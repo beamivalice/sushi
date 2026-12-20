@@ -251,7 +251,7 @@ pub fn PrefixTraits(comptime StateT: type, comptime CacheStateT: type) type {
         disk_checkpoint_cap: ?u32 = null,
         set_disk_grown_spec: ?*const fn (std.mem.Allocator, *const ModelConfig, *kv_disk_cache.DiskTier) err_name.Result(void) = null,
         disk_layout_key: ?*const fn (std.mem.Allocator, *const ModelConfig, []const u8, *Trunk) err_name.Result(?[]u8) = null,
-        adopt_spec_head: ?*const fn (*Trunk, pc.SpecAdopt, *const pc.DflashSnap, *usize) ?usize = null,
+        adopt_spec_head: ?*const fn (*Trunk, pc.SpecAdopt, *const pc.SpecSnap, *usize) ?usize = null,
         head_digest: ?*const fn (*Trunk, *std.crypto.hash.sha2.Sha256, mlx.mlx_stream) err_name.Result(void) = null,
 
         // State-typed hooks (non-null when StateT != void as required).
@@ -262,7 +262,7 @@ pub fn PrefixTraits(comptime StateT: type, comptime CacheStateT: type) type {
         handover: ?*const fn (*pc.HotPrefixCache, StateT, mlx.mlx_stream) void = null,
         rollback_live: ?*const fn (*pc.HotPrefixCache, StateT, *KVCache, *usize, mlx.mlx_stream, []const u32, bool, kv_disk_cache.MediaLimits, ?pc.RamMatch) ?pc.LookupResult = null,
         plan_disk_restore: ?*const fn (*pc.HotPrefixCache, *kv_disk_cache.DiskTier, StateT, *KVCache, usize, []const u32, bool, kv_disk_cache.MediaLimits) ?pc.LookupResult = null,
-        restore_disk: ?*const fn (*pc.HotPrefixCache, *kv_disk_cache.DiskTier, StateT, *KVCache, usize, []const u32, bool, kv_disk_cache.MediaLimits, ?pc.DflashTarget, mlx.mlx_stream) ?pc.LookupResult = null,
+        restore_disk: ?*const fn (*pc.HotPrefixCache, *kv_disk_cache.DiskTier, StateT, *KVCache, usize, []const u32, bool, kv_disk_cache.MediaLimits, mlx.mlx_stream) ?pc.LookupResult = null,
         restore_entry: ?*const fn (*pc.HotPrefixCache, StateT, *pc.Entry, usize, []const u32) err_name.Result(usize) = null,
 
         // CacheState-typed hooks.

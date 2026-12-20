@@ -2820,14 +2820,14 @@ test "MTP commit stops before an accepted EOS and keeps EOS pending" {
 }
 
 test "mtpRoundFinish cuts accepted EOS drafts even when mtp_planner_owned and end_point_armed are false" {
-    if (comptime !@import("arch/drafter.zig").Drafter.has("mimo2")) return error.SkipZigTest;
+    if (comptime !@import("arch/drafter.zig").Drafter.has("qwen4")) return error.SkipZigTest;
     const a = testing.allocator;
     const cpu = mlx.engine.stream();
     defer _ = mlx.mlx_stream_free(cpu);
 
     var xfm: Trunk = undefined;
-    xfm.config = .{ .model_type = "mimo_v2" };
-    xfm.arch = @import("arch/meta.zig").ofModelType("mimo_v2").?;
+    xfm.config = .{ .model_type = "qwen4_exp" };
+    xfm.arch = @import("arch/meta.zig").ofModelType("qwen4_exp").?;
     xfm.s = cpu;
     xfm.spec = .{};
     xfm.cooler_budget = .{};
@@ -2989,8 +2989,8 @@ test "cold grouped MTP head seeds the solo position and preserves valid origins"
     try testing.expectEqual(@as(c_int, 10), mtpBatchHeadPosition(1, 9));
 }
 
-test "mtpLookupAllowed: allows solo qwen4 and MiMo heads even after planner ownership, skips active batched head or disabled lookup" {
-    if (comptime !@import("arch/drafter.zig").Drafter.has("mimo2") or !@import("arch/drafter.zig").Drafter.has("qwen4")) return error.SkipZigTest;
+test "mtpLookupAllowed: allows solo qwen4 head even after planner ownership, skips active batched head or disabled lookup" {
+    if (comptime !@import("arch/drafter.zig").Drafter.has("qwen4")) return error.SkipZigTest;
     const bounds_before = depth_bounds.shared().active;
     const planner = group_planner.shared().enabled_override;
     defer {
@@ -3006,8 +3006,6 @@ test "mtpLookupAllowed: allows solo qwen4 and MiMo heads even after planner owne
     g.mtp_planner_owned = false;
     try testing.expect(mtpLookupAllowed(&g));
 
-    g.mtp = MtpHeadRef.of("mimo2", undefined);
-    try testing.expect(mtpLookupAllowed(&g));
     g.mtp = null;
     try testing.expect(!mtpLookupAllowed(&g));
     g.mtp = MtpHeadRef.of("qwen4", undefined);
@@ -3423,14 +3421,14 @@ test "the group accept block declines a mixed sampler and any seeded row" {
 }
 
 test "argmaxDraftIntoChain consumes id once and populates one-hot q_probs without double-free" {
-    if (comptime !@import("arch/drafter.zig").Drafter.has("mimo2")) return error.SkipZigTest;
+    if (comptime !@import("arch/drafter.zig").Drafter.has("qwen4")) return error.SkipZigTest;
     const a = testing.allocator;
     const cpu = mlx.engine.stream();
     defer _ = mlx.mlx_stream_free(cpu);
 
     var xfm: Trunk = undefined;
-    xfm.config = .{ .model_type = "mimo_v2" };
-    xfm.arch = @import("arch/meta.zig").ofModelType("mimo_v2").?;
+    xfm.config = .{ .model_type = "qwen4_exp" };
+    xfm.arch = @import("arch/meta.zig").ofModelType("qwen4_exp").?;
     xfm.arch_state = .{};
     xfm.s = cpu;
     xfm.spec = .{};

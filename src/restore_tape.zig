@@ -76,11 +76,9 @@ pub const Lookup = struct {
     tier: []const u8,
     source_id: u64 = 0,
     source_tokens: ?usize = null,
-    dflash: Spec = .{},
     mtp: Spec = .{},
     kv: []const Hex = &.{},
     ssm: []const Hex = &.{},
-    dflash_ctx: ?Hex = null,
     mtp_kv: ?Hex = null,
     mtp_head: ?Hex = null,
     arch: ?Hex = null,
@@ -111,14 +109,11 @@ pub fn writeLookup(w: *std.Io.Writer, l: Lookup) !void {
     try w.print(",\"source_id\":{d},\"source_tokens\":", .{l.source_id});
     try optNum(w, l.source_tokens);
     try w.print(",\"restored_pos\":{d}", .{l.matched});
-    inline for (.{ .{ "dflash", l.dflash }, .{ "mtp", l.mtp } }) |p| {
-        try w.print(",\"{s}\":{{\"base\":", .{p[0]});
-        try optNum(w, p[1].base);
-        try w.print(",\"adopted\":{}}}", .{p[1].adopted});
-    }
+    try w.writeAll(",\"mtp\":{\"base\":");
+    try optNum(w, l.mtp.base);
+    try w.print(",\"adopted\":{}}}", .{l.mtp.adopted});
     try hexList(w, "kv", l.kv);
     try hexList(w, "ssm", l.ssm);
-    try optHex(w, "dflash_ctx", l.dflash_ctx);
     try optHex(w, "mtp_kv", l.mtp_kv);
     try optHex(w, "mtp_head", l.mtp_head);
     try optHex(w, "arch", l.arch);
@@ -157,7 +152,6 @@ pub fn writeTier(w: *std.Io.Writer, allocator: std.mem.Allocator, request: u64, 
         try w.print("],\"chunks\":{d},\"inherited_chunks\":{d},\"qsa_rows\":{d},\"qsa_bytes\":{d},\"qsa_inherited\":{},\"grown\":{d},\"inherited_grown\":{d},\"vision_key\":{d},\"media_start\":", .{ e.chunk_bytes.len, e.inherited_chunks, e.qsa_history_rows, e.qsa_history_bytes, e.inherited_qsa, e.grown.len, e.inherited_grown, e.vision_key });
         try optNum(w, if (e.media_start) |m| m else null);
         try w.print(",\"has_tools\":{},\"poisoned\":{},\"spec_bytes\":{d}", .{ e.has_tools, e.poisoned, e.spec_bytes });
-        try writeSpecMeta(w, "spec_dflash", e.spec_dflash);
         try writeSpecMeta(w, "spec_mtp", e.spec_mtp);
         try w.print(",\"bytes\":{d}}}", .{e.bytes});
     }
@@ -204,7 +198,6 @@ test "a lookup row carries its fields and every digest family" {
     try std.testing.expectEqualStrings("ssd", o.get("tier").?.string);
     try std.testing.expectEqual(@as(i64, 40), o.get("source_tokens").?.integer);
     try std.testing.expect(o.get("mtp").?.object.get("adopted").?.bool);
-    try std.testing.expect(o.get("dflash").?.object.get("base").? == .null);
     try std.testing.expectEqual(@as(usize, 2), o.get("kv").?.array.items.len);
     try std.testing.expectEqualStrings(&idsHex(&.{9}), o.get("arch").?.string);
     try std.testing.expect(o.get("mtp_head").? == .null);

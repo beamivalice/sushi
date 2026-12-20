@@ -201,9 +201,8 @@ pub inline fn rmsNorm(self: *const Trunk, x: mlx.mlx_array, w: mlx.mlx_array) !m
 }
 
 /// Raw embedding-table lookup: gather + dequant — no
-/// normed-embeddings RMS norm, no emb.scale. The DFlash noise embeds are
-/// contractually the raw table rows (the reference calls `F.embedding`
-/// on the weight directly — the un-foldable embed norm is exactly what
+/// normed-embeddings RMS norm, no emb.scale. Draft embeddings use
+/// the raw table rows directly (`F.embedding` on the weight).
 /// makes this hook possible); the trunk's own forward goes through
 /// `embedding`, which layers the norm/scale on top of this. Returns
 /// `[B, L, hidden]` bf16 (MiMo dense tables retain their dtype), caller frees.

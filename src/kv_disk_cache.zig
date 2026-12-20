@@ -90,7 +90,6 @@ pub const SpecCommit = kv_disk_persist.SpecCommit;
 pub const PersistOutcome = kv_disk_types.PersistOutcome;
 pub const anyInitialized = kv_disk_persist.anyInitialized;
 pub const persistTargetLen = kv_disk_persist.persistTargetLen;
-pub const SpecKind = kv_disk_types.SpecKind;
 pub const MediaLimits = kv_disk_types.MediaLimits;
 pub const RestoredRows = kv_disk_types.RestoredRows;
 pub const Match = kv_disk_types.Match;
@@ -133,7 +132,7 @@ pub const DiskTier = struct {
     ssm_max_per_entry: usize = SSM_DISK_MAX_PER_ENTRY_LEGACY,
     /// Set by an arch whose restore points carry rows that grow with the prompt; null stores every point whole.
     grown: ?GrownSpec = null,
-    /// The loaded arch's restore points hold its whole request state (Hy4-Flash, whose trunk cache holds no rows): a
+    /// The loaded arch's restore points hold its whole request state (when the trunk cache holds no rows): a
     /// commit with no KV rows persists its points over its tokens. Elsewhere such a commit persists nothing (GLM's
     /// points hold only its KDA state; its rows persist through its own record).
     points_hold_state: bool = false,

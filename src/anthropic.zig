@@ -1571,7 +1571,6 @@ test "a late system turn keeps each turn's prompt a prefix of the next where the
     ;
     const Template = struct { tpl: []const u8, places_late_system: bool, model_type: ?[]const u8 = null };
     const templates = [_]Template{
-        .{ .tpl = @embedFile("fixtures/mimo_v26_chat_template.jinja"), .places_late_system = true },
         // Qwen's own face edits its template so the turn renders in place; without that arch it folds.
         .{ .tpl = @embedFile("fixtures/qwen38_flash_next_chat_template.jinja"), .places_late_system = arch_fx.qwen_model_type != null, .model_type = arch_fx.qwen_model_type },
         .{ .tpl = "{% for m in messages %}{% if m.role == 'system' and not loop.first %}{{ raise_exception('system must be first') }}{% endif %}{{ m.role + ':' + (m.content or '') + ';' }}{% endfor %}", .places_late_system = false },
@@ -2195,11 +2194,11 @@ test "one conversation renders the same prompt on chat, /v1/messages and /v1/res
             ,
         },
     };
-    for ([_]bool{ false, true }) |glm| {
+    {
         var cfg = chat_mod.ChatConfig{
-            .chat_template = if (glm) @embedFile("fixtures/glm53_chat_template.jinja") else @embedFile("fixtures/qwen38_flash_next_chat_template.jinja"),
+            .chat_template = @embedFile("fixtures/qwen38_flash_next_chat_template.jinja"),
             .bos_token = null,
-            .eos_token = if (glm) "<|endoftext|>" else "<|im_end|>",
+            .eos_token = "<|im_end|>",
             .add_bos_token = false,
             .allocator = a,
         };

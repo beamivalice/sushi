@@ -147,7 +147,7 @@ test "DeepSeek hot cache: an image prompt restores whole for its own images and 
     defer cache.deinit();
     const owned = try cps.toOwnedSlice(testing.allocator);
     const own_key: u64 = 0xdee5eec;
-    try testing.expectEqual(pc.CommitStatus{ .ok = prompt.len }, try hc.commitWithMediaState(&cache, prompt, false, own_key, 0, 15, owned, null, null, prompt.len));
+    try testing.expectEqual(pc.CommitStatus{ .ok = prompt.len }, try hc.commitWithMediaState(&cache, prompt, false, own_key, 0, 15, owned,  null, prompt.len));
 
     // Another image under the same ids: equal ids do not make equal rows, so only the text before it is shared.
     const other = try dsv41LookupMedia(&hc, &net, prompt, own_key ^ 1, 15);
@@ -178,7 +178,7 @@ test "DeepSeek hot cache restores the highest checkpoint under the match and con
     cache.step = first.len;
     defer cache.deinit();
     const owned = try cps.toOwnedSlice(testing.allocator);
-    try testing.expectEqual(pc.CommitStatus{ .ok = first.len }, try hc.commitWithState(&cache, first, false, 0, owned, null, null));
+    try testing.expectEqual(pc.CommitStatus{ .ok = first.len }, try hc.commitWithState(&cache, first, false, 0, owned,  null));
     const e = &hc.entries.items[0];
     var billed: u64 = 0;
     for (e.ssm_checkpoints.?) |*cp| billed += ssmCheckpointBytes(cp);
@@ -245,7 +245,7 @@ test "DeepSeek hot cache bills the held checkpoints in its residency and gives t
         var cache = try KVCache.initWithConfig(testing.allocator, net.m.cfg.layers, kv_quant.KVQuantConfig.dense);
         defer cache.deinit();
         cache.step = prompt.len;
-        _ = try hc.commitWithState(&cache, &prompt, false, 0, try cps.toOwnedSlice(testing.allocator), null, null);
+        _ = try hc.commitWithState(&cache, &prompt, false, 0, try cps.toOwnedSlice(testing.allocator),  null);
         var held: u64 = 0;
         for (hc.entries.items) |*e| for (e.ssm_checkpoints.?) |*cp| {
             held += ssmCheckpointBytes(cp);
@@ -279,7 +279,7 @@ test "DeepSeek hot cache over its byte budget keeps the entry with fewer checkpo
     var cache = try KVCache.initWithConfig(testing.allocator, net.m.cfg.layers, kv_quant.KVQuantConfig.dense);
     defer cache.deinit();
     cache.step = tokens.len;
-    _ = try hc.commitWithState(&cache, &tokens, false, 0, try cps.toOwnedSlice(testing.allocator), null, null);
+    _ = try hc.commitWithState(&cache, &tokens, false, 0, try cps.toOwnedSlice(testing.allocator),  null);
     try testing.expectEqual(@as(usize, 1), hc.entryCount());
     try testing.expect(hc.residentBytes() <= one * 2 + one / 2);
     const e = &hc.entries.items[0];
@@ -320,7 +320,7 @@ test "DeepSeek SSD tier: a checkpoint written to disk reads back as the same byt
         defer cache.deinit();
         cache.step = first.len;
         try dsv41_prefix.markRows(&cache, mlx.gpuStream());
-        const status = try hc.commitWithState(&cache, first, false, 0, try cps.toOwnedSlice(testing.allocator), null, null);
+        const status = try hc.commitWithState(&cache, first, false, 0, try cps.toOwnedSlice(testing.allocator),  null);
         try testing.expectEqual(pc.CommitStatus{ .disk_only = first.len }, status);
         try testing.expectEqual(@as(usize, 0), hc.entryCount());
         hc.flushPendingDisk(s);
@@ -410,7 +410,7 @@ test "DeepSeek SSD tier: restore points a prefill writes through leave RAM as th
         }
         cache.step = first.len;
         try dsv41_prefix.markRows(&cache, mlx.gpuStream());
-        try testing.expectEqual(pc.CommitStatus{ .disk_only = first.len }, try hc.commitWithState(&cache, first, false, 0, try cps.toOwnedSlice(testing.allocator), null, null));
+        try testing.expectEqual(pc.CommitStatus{ .disk_only = first.len }, try hc.commitWithState(&cache, first, false, 0, try cps.toOwnedSlice(testing.allocator),  null));
         hc.flushPendingDisk(s);
         hc.disk.?.drainWriter();
         try testing.expectEqual(@as(u64, 0), hc.disk.?.writeErrors());
@@ -508,7 +508,7 @@ test "DeepSeek SSD tier split: every restore point on the grid reads back the by
         defer cache.deinit();
         cache.step = first.len;
         try dsv41_prefix.markRows(&cache, mlx.gpuStream());
-        try testing.expectEqual(pc.CommitStatus{ .disk_only = first.len }, try hc.commitWithState(&cache, first, false, 0, try cps.toOwnedSlice(testing.allocator), null, null));
+        try testing.expectEqual(pc.CommitStatus{ .disk_only = first.len }, try hc.commitWithState(&cache, first, false, 0, try cps.toOwnedSlice(testing.allocator),  null));
         hc.flushPendingDisk(s);
         hc.disk.?.drainWriter();
         try testing.expectEqual(@as(u64, 0), hc.disk.?.writeErrors());
@@ -714,7 +714,7 @@ test "DeepSeek SSD tier split: an heir that restored from its donor links the do
         defer cache.deinit();
         cache.step = first.len;
         try dsv41_prefix.markRows(&cache, mlx.gpuStream());
-        _ = try hc.commitWithState(&cache, first, false, 0, try cps.toOwnedSlice(testing.allocator), null, null);
+        _ = try hc.commitWithState(&cache, first, false, 0, try cps.toOwnedSlice(testing.allocator),  null);
         hc.flushPendingDisk(s);
         hc.disk.?.drainWriter();
         try testing.expectEqual(@as(usize, 1), hc.disk.?.entryCount());
@@ -798,7 +798,7 @@ test "DeepSeek SSD tier split: an heir that restored mid-span and recomputed row
         defer cache.deinit();
         cache.step = first.len;
         try dsv41_prefix.markRows(&cache, mlx.gpuStream());
-        _ = try hc.commitWithState(&cache, first, false, 0, try cps.toOwnedSlice(testing.allocator), null, null);
+        _ = try hc.commitWithState(&cache, first, false, 0, try cps.toOwnedSlice(testing.allocator),  null);
         hc.flushPendingDisk(s);
         hc.disk.?.drainWriter();
 
@@ -893,7 +893,7 @@ test "DeepSeek decode point: a restore point taken mid-decode serves the next tu
         ram_cache.step = point;
         const ram_cps = try testing.allocator.alloc(SSMCheckpoint, 1);
         ram_cps[0] = try dsv41_prefix.capture(testing.allocator, net.m, point);
-        try testing.expectEqual(pc.CommitStatus{ .ok = point }, try ram.commitWithState(&ram_cache, &tokens, false, 0, ram_cps, null, null));
+        try testing.expectEqual(pc.CommitStatus{ .ok = point }, try ram.commitWithState(&ram_cache, &tokens, false, 0, ram_cps,  null));
 
         try dsv41_prefix.writeDecodePointDsv41(&hc, &cache, net.m, &tokens, false, .{});
         // The writer has the state; the request goes on decoding from where it stood.
@@ -905,7 +905,7 @@ test "DeepSeek decode point: a restore point taken mid-decode serves the next tu
         @memcpy(all[first_len..], &gen);
         try dsv41_prefix.markRows(&cache, mlx.gpuStream());
         // The end-of-request commit hands over the prefill's released point and adds none of its own.
-        try testing.expectEqual(pc.CommitStatus{ .disk_only = all.len }, try hc.commitWithState(&cache, &all, false, 0, try cps.toOwnedSlice(testing.allocator), null, null));
+        try testing.expectEqual(pc.CommitStatus{ .disk_only = all.len }, try hc.commitWithState(&cache, &all, false, 0, try cps.toOwnedSlice(testing.allocator),  null));
         hc.flushPendingDisk(s);
         hc.disk.?.drainWriter();
         try testing.expectEqual(@as(u64, 0), hc.disk.?.writeErrors());
@@ -983,7 +983,7 @@ fn flushTurn(net: *Dsv41Net, hc: *pc.HotPrefixCache, first: []const u32, gen: []
     @memcpy(all[flush_first_len..], gen);
     cache.step = all.len;
     try dsv41_prefix.markRows(&cache, mlx.gpuStream());
-    _ = try hc.commitWithState(&cache, &all, false, 0, try cps.toOwnedSlice(testing.allocator), null, null);
+    _ = try hc.commitWithState(&cache, &all, false, 0, try cps.toOwnedSlice(testing.allocator),  null);
     _ = try dsv41_prefix.publishLiveDsv41(hc, net.m, &all, false, .{}, cache.config);
     hc.flushPendingDisk(s);
     hc.disk.?.drainWriter();
@@ -1420,7 +1420,7 @@ test "DeepSeek live rollback: a turn that diverges inside the last turn's genera
         for (gen) |t| _ = mlx.mlx_array_free(try dsv41_model.extend(net.m, &.{t}, .last));
         cache.step = all.len;
         try dsv41_prefix.markRows(&cache, mlx.gpuStream());
-        _ = try hc.commitWithState(&cache, &all, false, 0, try cps.toOwnedSlice(testing.allocator), null, null);
+        _ = try hc.commitWithState(&cache, &all, false, 0, try cps.toOwnedSlice(testing.allocator),  null);
         _ = try dsv41_prefix.publishLiveDsv41(&hc, net.m, &all, false, .{}, cache.config);
         hc.flushPendingDisk(s);
         hc.disk.?.drainWriter();
@@ -1499,7 +1499,7 @@ test "DeepSeek live rollback: another conversation, a replaced state or a point 
             _ = mlx.mlx_array_free(try dsv41_model.extend(n.m, tokens[512..], .last));
             cache.step = tokens.len;
             try dsv41_prefix.markRows(&cache, mlx.gpuStream());
-            _ = try h.commitWithState(&cache, tokens, false, 0, try cps.toOwnedSlice(testing.allocator), null, null);
+            _ = try h.commitWithState(&cache, tokens, false, 0, try cps.toOwnedSlice(testing.allocator),  null);
             _ = try dsv41_prefix.publishLiveDsv41(h, n.m, tokens, false, .{}, kv_quant.KVQuantConfig.dense);
             h.flushPendingDisk(mlx.gpuStream());
             h.disk.?.drainWriter();
@@ -1671,7 +1671,7 @@ test "DeepSeek SSD tier: the namespace names the layout and another layout's ent
         defer cache.deinit();
         cache.step = first.len;
         try dsv41_prefix.markRows(&cache, mlx.gpuStream());
-        _ = try hc.commitWithState(&cache, first, false, 0, try cps.toOwnedSlice(testing.allocator), null, null);
+        _ = try hc.commitWithState(&cache, first, false, 0, try cps.toOwnedSlice(testing.allocator),  null);
         hc.flushPendingDisk(s);
         hc.disk.?.drainWriter();
     }
@@ -1696,7 +1696,7 @@ test "DeepSeek SSD tier: the namespace names the layout and another layout's ent
         defer cache.deinit();
         cache.step = first.len;
         try dsv41_prefix.markRows(&cache, mlx.gpuStream());
-        _ = try hc.commitWithState(&cache, first, false, 0, try cps.toOwnedSlice(testing.allocator), null, null);
+        _ = try hc.commitWithState(&cache, first, false, 0, try cps.toOwnedSlice(testing.allocator),  null);
         hc.flushPendingDisk(s);
         hc.disk.?.drainWriter();
     }
@@ -1739,7 +1739,7 @@ test "DeepSeek SSD tier: the namespace names the layout and another layout's ent
         defer cache.deinit();
         cache.step = first.len;
         try dsv41_prefix.markRows(&cache, mlx.gpuStream());
-        try testing.expectEqual(pc.CommitStatus{ .ok = first.len }, try hc.commitWithState(&cache, first, false, 0, try cps.toOwnedSlice(testing.allocator), null, null));
+        try testing.expectEqual(pc.CommitStatus{ .ok = first.len }, try hc.commitWithState(&cache, first, false, 0, try cps.toOwnedSlice(testing.allocator),  null));
         hc.flushPendingDisk(s);
         hc.disk.?.drainWriter();
         try testing.expectEqual(@as(u64, 0), hc.disk.?.writeErrors());
@@ -1774,7 +1774,7 @@ test "DeepSeek SSD tier: the namespace names the layout and another layout's ent
             defer cache.deinit();
             cache.step = first.len;
             try dsv41_prefix.markRows(&cache, mlx.gpuStream());
-            try testing.expectEqual(pc.CommitStatus{ .disk_only = first.len }, try hc.commitWithState(&cache, first, false, 0, try cps.toOwnedSlice(testing.allocator), null, null));
+            try testing.expectEqual(pc.CommitStatus{ .disk_only = first.len }, try hc.commitWithState(&cache, first, false, 0, try cps.toOwnedSlice(testing.allocator),  null));
             hc.flushPendingDisk(s);
             hc.disk.?.drainWriter();
             try testing.expectEqual(@as(u64, 0), hc.disk.?.writeErrors());
@@ -2000,10 +2000,10 @@ test "DeepSeek joined rows: each request's points reach the SSD tier and none st
 
     // Each request's end commits its own rows over the points it handed the tier.
     try dsv41_prefix.markRows(&cache_a, s);
-    try testing.expectEqual(pc.CommitStatus{ .disk_only = point }, try hc.commitWithState(&cache_a, &tokens_a, false, 0, try cps_a.toOwnedSlice(a), null, null));
+    try testing.expectEqual(pc.CommitStatus{ .disk_only = point }, try hc.commitWithState(&cache_a, &tokens_a, false, 0, try cps_a.toOwnedSlice(a),  null));
     cache_b.step = len;
     try dsv41_prefix.markRows(&cache_b, s);
-    try testing.expectEqual(pc.CommitStatus{ .disk_only = len }, try hc.commitWithState(&cache_b, turn_b, false, 0, try cps_b.toOwnedSlice(a), null, null));
+    try testing.expectEqual(pc.CommitStatus{ .disk_only = len }, try hc.commitWithState(&cache_b, turn_b, false, 0, try cps_b.toOwnedSlice(a),  null));
     hc.flushPendingDisk(s);
     hc.disk.?.drainWriter();
     try testing.expectEqual(@as(u64, 0), hc.disk.?.writeErrors());
@@ -2306,7 +2306,7 @@ test "DeepSeek joined rows: a request that restored from a stored entry links th
         defer cache.deinit();
         cache.step = first.len;
         try dsv41_prefix.markRows(&cache, s);
-        _ = try hc.commitWithState(&cache, first, false, 0, try cps.toOwnedSlice(a), null, null);
+        _ = try hc.commitWithState(&cache, first, false, 0, try cps.toOwnedSlice(a),  null);
         hc.flushPendingDisk(s);
         hc.disk.?.drainWriter();
     }

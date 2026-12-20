@@ -46,21 +46,15 @@ check() {
 LOG="$(mktemp)"
 trap 'rm -f "$LOG" "$LOG".*' EXIT
 
-# GLM refuses thinking off; a low effort is the nearest request it serves.
+# Arches whose template refuses thinking off use low effort.
 NOTHINK='"enable_thinking":false'
-[ "${SUSHI_ARCH:-}" = glm5_next ] && NOTHINK='"reasoning_effort":"low"'
+case "${SUSHI_ARCH:-}" in step5_vl | mistral5) NOTHINK='"reasoning_effort":"low"' ;; esac
 MODEL_ID="$(curl -s "$BASE/v1/models" | python3 -c 'import json,sys; print(json.load(sys.stdin)["data"][0]["id"])')"
 # A prompt whose only stable continuation is the same short cycle: the
 # period-1..8 tier convicts it within ~130 tokens, so the whole script is fast.
 LOOP_PROMPT="$SUSHI_NONCE Output the exact line 'ping pong ping pong' over and over, hundreds of times, with no other text and no ending."
 LOOP_MSGS="[{\"role\":\"user\",\"content\":\"$LOOP_PROMPT\"}]"
 LOOP_CONT=
-if [ "${SUSHI_ARCH:-}" = glm5_next ]; then
-    # GLM answers this prompt with a refusal, so the cycle is seeded as the start of its own reply.
-    PREFILL=$(python3 -c 'print("ping pong ping pong\\n" * 12, end="")')
-    LOOP_MSGS="[{\"role\":\"user\",\"content\":\"$LOOP_PROMPT\"},{\"role\":\"assistant\",\"content\":\"$PREFILL\"}]"
-    LOOP_CONT=',"continue_final_message":true'
-fi
 
 echo "Loop-stop wire contract on $MODEL_ID"
 

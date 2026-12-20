@@ -156,7 +156,6 @@ comptime {
 pub const LookupResult = struct {
     matched: usize,
     full_match: bool,
-    dflash_base: ?usize = null,
     mtp_base: ?usize = null,
     checked_out: bool = false,
     slot_owned: bool = false,
@@ -319,9 +318,7 @@ pub const Entry = struct {
     ssm_checkpoints: ?[]SSMCheckpoint = null,
     ssm_checkpoints_cap: usize = 0,
     ssm_bytes: u64 = 0,
-    dflash: ?DflashSnap = null,
-    dflash_bytes: u64 = 0,
-    mtp: ?DflashSnap = null,
+    mtp: ?SpecSnap = null,
     mtp_bytes: u64 = 0,
     ring_cps: ?[]KVCacheSnapshot = null,
     checkout: ?Checkout = null,
@@ -368,8 +365,7 @@ pub const PendingDiskFlush = struct {
     media_chain: []MediaSpan = &.{},
     ssm_cps: ?[]SSMCheckpoint = null,
     ring_cps: ?[]KVCacheSnapshot = null,
-    dflash: ?DflashSnap = null,
-    mtp: ?DflashSnap = null,
+    mtp: ?SpecSnap = null,
     restored: ?kv_disk_types.RestoredRows = null,
     /// RAM entry identity whose snapshot this pending record mirrors (`0` when `disk_only` or declined).
     ram_entry_id: u64 = 0,
@@ -386,20 +382,19 @@ pub const PendingDiskFlush = struct {
             allocator.free(cps);
         }
         if (self.ring_cps) |cps| freeRingCps(allocator, cps);
-        if (self.dflash) |*d| d.deinit();
         if (self.mtp) |*m| m.deinit();
     }
 };
 
-/// A committed speculative-side cache (DFlash assistant context or MTP committed-history cache).
-pub const DflashSnap = struct {
+/// A committed speculative-side cache (MTP committed-history cache).
+pub const SpecSnap = struct {
     snapshot: KVCacheSnapshot,
     base_pos: usize,
     head_aux: ?trunk_mod.SSMCacheEntrySnapshot = null,
     head_pos_base: c_int = 0,
     head_marks: trunk_mod.QsaHeadMarkSet = .{},
 
-    pub fn ofCommit(c: DflashCommit, snapshot: KVCacheSnapshot, s: mlx.mlx_stream) DflashSnap {
+    pub fn ofCommit(c: SpecCommit, snapshot: KVCacheSnapshot, s: mlx.mlx_stream) SpecSnap {
         const owned_wide = if (mlx.engine.isStream(s)) mlx.engine.widePhase() else null;
         defer if (owned_wide) |w| w.end();
         return .{
@@ -411,7 +406,7 @@ pub const DflashSnap = struct {
         };
     }
 
-    pub fn deinit(self: *DflashSnap) void {
+    pub fn deinit(self: *SpecSnap) void {
         self.snapshot.deinit();
         if (self.head_aux) |*a| trunk_mod.ssmSnapshotDeinit(a);
         self.head_aux = null;
@@ -419,8 +414,8 @@ pub const DflashSnap = struct {
     }
 };
 
-/// What `commitWithState` reads to build a `DflashSnap`. `head` is set only by an in-checkpoint MTP head.
-pub const DflashCommit = struct {
+/// What `commitWithState` reads to build a `SpecSnap`. `head` is set only by an in-checkpoint MTP head.
+pub const SpecCommit = struct {
     cache: *const KVCache,
     base_pos: usize,
     head: ?*const SSMCacheEntry = null,
@@ -428,8 +423,8 @@ pub const DflashCommit = struct {
     head_marks: []const trunk_mod.QsaHeadMark = &.{},
 };
 
-/// Where `lookupAndRestore` puts a restored assistant context.
-pub const DflashTarget = struct {
+/// Where `lookupAndRestore` puts a restored MTP history cache.
+pub const SpecTarget = struct {
     cache: *KVCache,
     base_pos: *usize,
     head: ?*trunk_mod.Trunk = null,
@@ -591,10 +586,6 @@ pub fn freeEntryOwnedState(allocator: std.mem.Allocator, e: *Entry) void {
         if (full.len > 0) allocator.free(full);
         e.ssm_checkpoints = null;
         e.ssm_checkpoints_cap = 0;
-    }
-    if (e.dflash) |*d| {
-        d.deinit();
-        e.dflash = null;
     }
     if (e.mtp) |*m| {
         m.deinit();

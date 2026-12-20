@@ -591,7 +591,7 @@ test "cli: shouldDownload chat-default selection" {
     try testing.expect(shouldDownload("tokenizer-compat/chat_template.jinja"));
     try testing.expect(!shouldDownload("tokenizer-compat/other.bin"));
     try testing.expect(shouldDownload("mtp/weights.safetensors"));
-    try testing.expect(!shouldDownload("dflash2/model.safetensors"));
+    try testing.expect(!shouldDownload("extra/model.safetensors"));
     try testing.expect(!shouldDownload(".gitattributes"));
     try testing.expect(!shouldDownload("README.md"));
     try testing.expect(!shouldDownload("assets/demo.png"));
@@ -706,8 +706,6 @@ test "cli: --think requires an effort word" {
 
 test "cli: /think shows, sets an accepted word, and refuses the rest" {
     const qwen = effort_mod.effortArms("qwen4_exp") orelse return;
-    const glm = effort_mod.effortArms("glm5_next") orelse return;
-    const mimo = effort_mod.effortArms("mimo_v2") orelse return;
     const qwen_listed = [_]effort_mod.Effort{ .off, .low, .medium, .xhigh };
     try testing.expectEqual(@as(?ThinkCommand, null), parseThinkCommand("/thinking about it", qwen));
     var notice: [160]u8 = undefined;
@@ -716,16 +714,6 @@ test "cli: /think shows, sets an accepted word, and refuses the rest" {
     try testing.expectEqualStrings("[effort] Qwen3.8-Flash-Next has no `high` effort; served at `xhigh`\n", nw.buffered());
     nw = .fixed(&notice);
     try testing.expect(!try writeEffortReroute(&nw, "Qwen3.8-Flash-Next", .low, qwen));
-    try testing.expect(!try writeEffortReroute(&nw, "MiMo", .high, mimo));
-    try testing.expectEqual(@as(?ThinkCommand, .{ .set = .{ .effort = .high } }), parseThinkCommand("/think medium", glm));
-    try testing.expectEqual(@as(?ThinkCommand, .{ .set = .{ .effort = .max } }), parseThinkCommand("/think xhigh", glm));
-    nw = .fixed(&notice);
-    try testing.expect(try writeEffortReroute(&nw, "GLM-5.3-Flash", .medium, glm));
-    try testing.expectEqualStrings("[effort] GLM-5.3-Flash has no `medium` effort; served at `high`\n", nw.buffered());
-    nw = .fixed(&notice);
-    try testing.expect(try writeEffortReroute(&nw, "GLM-5.3-Flash", .xhigh, glm));
-    try testing.expectEqualStrings("[effort] GLM-5.3-Flash has no `xhigh` effort; served at `max`\n", nw.buffered());
-    try testing.expect(!try writeEffortReroute(&nw, "GLM-5.3-Flash", .off, glm));
     try testing.expectEqual(@as(?ThinkCommand, null), parseThinkCommand("hello", qwen));
     try testing.expectEqual(@as(?ThinkCommand, .show), parseThinkCommand("/think", qwen));
     try testing.expectEqual(@as(?ThinkCommand, .{ .set = .{ .effort = .medium } }), parseThinkCommand("/think medium", qwen));
@@ -1406,19 +1394,10 @@ test "cli: one-shot and REPL omission keep the model default" {
     try testing.expect(parsed_repl.value.object.get("enable_thinking") == null);
 }
 
-test "thinking policy CLI: MiMo takes every thinking level as on, Qwen and GLM only their own words" {
-    const mimo = effort_mod.effortArms("mimo_v2") orelse return;
-    const glm = effort_mod.effortArms("glm5_next") orelse return;
+test "thinking policy CLI: Qwen accepts only its own words and reroutes high/max to xhigh" {
     const qwen = effort_mod.effortArms("qwen4_exp") orelse return;
     try testing.expectEqual(ThinkFlag{ .think = .{ .effort = .on }, .consumed = true }, try parseThinkFlag("on"));
     try testing.expectEqual(ThinkFlag{ .think = .{ .effort = .minimal }, .consumed = true }, try parseThinkFlag("minimal"));
-    for ([_][]const u8{ "/think on", "/think minimal", "/think low", "/think medium", "/think high", "/think xhigh", "/think max" }) |line| {
-        try testing.expectEqual(@as(?ThinkCommand, .{ .set = .{ .effort = .on } }), parseThinkCommand(line, mimo));
-    }
-    try testing.expectEqual(@as(?ThinkCommand, .{ .set = .{ .effort = .off } }), parseThinkCommand("/think none", mimo));
-    try testing.expectEqual(@as(?effort_mod.Effort, .on), acceptedEffort(.high, mimo));
-    try testing.expect(parseThinkCommand("/think off", glm).? == .refuse);
-    try testing.expect(parseThinkCommand("/think minimal", glm).? == .refuse);
     try testing.expectEqual(@as(?ThinkCommand, .{ .set = .{ .effort = .xhigh } }), parseThinkCommand("/think high", qwen));
     try testing.expectEqual(@as(?ThinkCommand, .{ .set = .{ .effort = .xhigh } }), parseThinkCommand("/think max", qwen));
     try testing.expect(parseThinkCommand("/think minimal", qwen).? == .refuse);

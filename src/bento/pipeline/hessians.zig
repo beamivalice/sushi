@@ -180,7 +180,7 @@ pub const RowsHessians = struct {
     starts: []usize,
     order: []i32,
     /// The checkpoint the source experts come from, and its SwiGLU clamp (0 = none): gate capped at the limit,
-    /// up clipped to +-limit (`post_silu_clamp` caps `silu(gate)` for Step-5; false caps `gate` pre-SiLU for DSV41/Hy4).
+    /// up clipped to +-limit (`post_silu_clamp` caps `silu(gate)` for Step-5; false caps `gate` pre-SiLU for DSV41).
     arch: source.Arch = .qwen4_exp,
     limit: f32 = 0,
     post_silu_clamp: bool = false,
@@ -861,7 +861,7 @@ pub const RowsHessians = struct {
                 const a = rh.allocator;
                 const len = rh.geom.hidden * rh.geom.inter;
                 const bytes = switch (rh.arch) {
-                    .deepseek_v41, .mimo_v2 => len / 2 + len / 32,
+                    .deepseek_v41 => len / 2 + len / 32,
                     else => len * @sizeOf(u16),
                 };
                 var local = ReaderSlot{};

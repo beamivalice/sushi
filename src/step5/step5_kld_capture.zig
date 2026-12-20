@@ -294,7 +294,7 @@ test "kld: step5 layer-major accepts lossless 1-row capture and refuses incompat
         bad.imatrix_out = "/x.safetensors";
         try expectError(error.Step5ImatrixCaptureUnsupported, accepts(&cfg, bad));
     }
-    try testing.expect(!try accepts(&model.ModelConfig{ .model_type = "hy_v4_flash" }, .{ .command = .capture, .layer_major = true, .no_template = true, .tokens = 1 }));
+    try testing.expect(!try accepts(&model.ModelConfig{ .model_type = "deepseek_v41" }, .{ .command = .capture, .layer_major = true, .no_template = true, .tokens = 1 }));
 }
 
 test "kld: step5 capture floor matches exact 2-slot-per-MoE-layer + full union workspace budget ledger (STEP5_BF16_TINY_STQ)" {

@@ -91,7 +91,7 @@ test "bills_ledger: ledgerWindow keeps serve default for auto context and honors
 }
 
 test "bills_ledger: ledgerBesideLoadBytesFor and ledgerDesiredBudgetFor are zero/held-only off the ledger" {
-    var cfg = model_mod.ModelConfig{ .model_type = "glm5_next", .max_position_embeddings = 65_536 };
+    var cfg = model_mod.ModelConfig{ .model_type = "unserved_arch", .max_position_embeddings = 65_536 };
     try testing.expect(!ledgerArch(&cfg));
     try testing.expectEqual(@as(u64, 0), ledgerBesideLoadBytesFor(&cfg, 128 << 20));
     try testing.expectEqual(@as(u64, 10 << 30), ledgerDesiredBudgetFor(&cfg, 10 << 30, 128 << 20));
@@ -172,7 +172,7 @@ test "issue #469: expertStreamingPlannedSeq honors session-pinned context on str
     cfg.overrides.prefill_chunk_min = null;
     cfg.overrides.prefill_chunk_max = 1024;
 
-    var off_ledger = model_mod.ModelConfig{ .model_type = "glm5_next", .max_position_embeddings = 65_536 };
+    var off_ledger = model_mod.ModelConfig{ .model_type = "unserved_arch", .max_position_embeddings = 65_536 };
     off_ledger.overrides.prefill_chunk_max = 2048;
     try testing.expectEqual(@as(u64, 0), chunkBeforeLoad(&off_ledger));
 

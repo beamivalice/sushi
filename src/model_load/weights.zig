@@ -266,7 +266,7 @@ pub fn applyRuntimeSetup(args: RuntimeSetupArgs) !void {
     if (args.profile.appliesWiredPolicy()) {
         switch (args.profile) {
             .serve => {
-                // Set MLX's wired limit before vision/DFlash/warmups; `doLoadOnInferenceThread` runs
+                // Set MLX's wired limit before vision/drafter/warmups; `doLoadOnInferenceThread` runs
                 // `settleWiredPin()` + `logWiredPolicy()` after `sealLedger` once every slab and arena is live.
                 const wired_t0 = load_clock.now();
                 _ = mlx.applyWiredPolicy();

@@ -167,7 +167,7 @@ pub fn tagLenAt(text: []const u8, comptime base: []const u8) ?usize {
     return base.len + 1;
 }
 
-/// `tagLenAt`, or the `base:opensource>` spelling Hy4-Flash gives a call's tags.
+/// `tagLenAt`, or the `base:opensource>` spelling for call tags.
 pub fn callTagLenAt(text: []const u8, comptime base: []const u8) ?usize {
     if (tagLenAt(text, base)) |n| return n;
     const spelled = ":opensource>";
@@ -199,7 +199,7 @@ pub fn partialTagTailLen(s: []const u8, tags: []const []const u8) usize {
     return best;
 }
 
-/// The last think closer that ends at or before `end` in a template's render, in the plain spelling, Hy4's
+/// The last think closer that ends at or before `end` in a template's render, in the plain spelling, `:opensource`
 /// `</think:opensource>`, or Mistral 5's `[/THINK]`: a render spells what the template writes, where generated text
 /// decodes to the plain tag.
 pub fn lastRenderedCloseBefore(text: []const u8, end: usize) ?TagAt {
@@ -232,7 +232,7 @@ pub const Reading = enum {
     /// A think tag is the model's special token, which the reply carries as `tag_lead` then the tag; the same bytes
     /// spelled by plain pieces are text, in a thought or in the answer. A call opener is still read as text.
     token,
-    /// `.token`, and the call opener is the model's token too (`<tool_call>` on Qwen and GLM, Hy4's `:opensource`
+    /// `.token`, and the call opener is the model's token too (`<tool_call>` on Qwen, or `:opensource`
     /// pair): a `<tool_call` opens a call only behind `tag_lead`, and plain pieces that spell one are text.
     call_token,
     /// `.token` on a model whose calls are DeepSeek's DSML: its opener is a plain `<` before the `｜DSML｜` token, so it
@@ -275,7 +275,7 @@ pub const call_opener_tokens = [_][]const u8{ "<tool_call>", "<tool_calls:openso
 const dsml_token = "｜DSML｜";
 
 /// The reading of a model's replies, from its tokenizer alone. `.text` unless both think tags are added tokens (Qwen,
-/// GLM, DeepSeek, MiMo; Hy4's `:opensource` pair aliases to them); then `.call_token` when a call opener is an added
+/// DeepSeek; `:opensource` pairs alias to them); then `.call_token` when a call opener is an added
 /// token, `.dsml` when the DSML marker is, else `.token`.
 pub fn readingOf(tok: *const Tokenizer) Reading {
     if (thinkTokens(tok) == null) return .text;
@@ -686,11 +686,11 @@ test "decodeReply: a call opener token carries the lead where the tokenizer has 
     defer a.free(sent);
     try testing.expectEqualStrings("<tool_call> <tool_call>x</tool_call>", sent);
 
-    var hy4 = try tokenizer_mod.byteTokenizerForTests(a, arena_state.allocator(), &.{ "<think:opensource>", "</think:opensource>", "<tool_calls:opensource>", "<tool_call:opensource>" });
-    defer tokenizer_mod.deinitTestTokenizer(&hy4);
-    try tokenizer_mod.aliasOpensourceTags(&hy4);
-    try testing.expectEqual(Reading.call_token, readingOf(&hy4));
-    const wrapped = try decodeReply(a, &hy4, .call_token, &.{ hy4.special_tokens.get("<tool_calls:opensource>").?, hy4.special_tokens.get("<tool_call>").? });
+    var os_tok = try tokenizer_mod.byteTokenizerForTests(a, arena_state.allocator(), &.{ "<think:opensource>", "</think:opensource>", "<tool_calls:opensource>", "<tool_call:opensource>" });
+    defer tokenizer_mod.deinitTestTokenizer(&os_tok);
+    try tokenizer_mod.aliasOpensourceTags(&os_tok);
+    try testing.expectEqual(Reading.call_token, readingOf(&os_tok));
+    const wrapped = try decodeReply(a, &os_tok, .call_token, &.{ os_tok.special_tokens.get("<tool_calls:opensource>").?, os_tok.special_tokens.get("<tool_call>").? });
     defer a.free(wrapped);
     try testing.expectEqualStrings(tag_lead ++ "<tool_calls:opensource>" ++ tag_lead ++ "<tool_call>", wrapped);
 

@@ -412,7 +412,7 @@ pub const LmHeadWeights = struct {
 /// Model-lifetime speculative-decoding cost tables, verify trace/laps, and depth cap.
 pub const SpecState = struct {
     /// Measured spec round-cost table (`round_cost.Table`): per draft
-    /// width, per KV bucket, fed by every MTP/DFlash round on this model and
+    /// width, per KV bucket, fed by every MTP / drafter round on this model and
     /// read by the EV plan in place of the fitted surface once a bucket has
     /// two measured widths. Lives on the model, not the request — a request
     /// spans only its own max_tokens. Inference thread only.
@@ -551,7 +551,7 @@ pub const Trunk = struct {
     /// their own kernels: zero GPU scalar allocations and no `TrunkCells`. Delegates to `arch/host.zig`.
     pub const initHost = arch_host.initHost;
 
-    /// The generic MoE trunk's construction, which qwen4 and mimo2 share.
+    /// The generic MoE trunk's construction.
     pub fn initTrunk(io: std.Io, allocator: std.mem.Allocator, config_in: ModelConfig, weights: *Weights, s: mlx.mlx_stream) !Trunk {
         var config = config_in;
         const prefix = config.weight_prefix;

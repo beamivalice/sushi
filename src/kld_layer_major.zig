@@ -1,5 +1,5 @@
-//! Shared layer-major KLD calibration capture scaffolding used across `hy4flash/hy4_layer_major.zig`,
-//! `step5/step5_layer_major.zig`, `dsv41/kld_capture.zig`, and `glm5/glm5_kld_capture.zig`:
+//! Shared layer-major KLD calibration capture scaffolding used across `step5/step5_layer_major.zig`
+//! and `dsv41/kld_capture.zig`:
 //! - Capture mode tags (`ModeWith`), manifest builder (`Manifest`), budget sizing (`batchWindows`, `checkBatch`),
 //!   disk space pre-check (`checkDiskSpace`), and prompt encoding/validation (`encodePrompts`).
 //! - Exact BF16-from-F32 SIMD packing (`packExactBf16FromF32Le`), double-buffered GPU Gram accumulation
@@ -532,7 +532,7 @@ pub fn syncWindowFixtureFiles(a: std.mem.Allocator, staging: []const u8, dir: []
     }
 }
 
-// ── shared batch capture loop & finalization (Hy4 & Step-5) ──────────────────────────────────────
+// ── shared batch capture loop & finalization (Step-5) ──────────────────────────────────────
 
 /// Runs every uncommitted window in `batch`-sized batches, draining folder sums, syncing calibration and fixture
 /// files with `F.FULLFSYNC`, committing `windows.jsonl`, updating `progress.json`, and logging batch throughput.

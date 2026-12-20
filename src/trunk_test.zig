@@ -1201,7 +1201,7 @@ test "Trunk.initTrunk drops transformed offset norm and cleans up cleanly on mid
     // and dropping `model.norm.weight`. errdefer must free the owned `final_norm`,
     // weights.deinit() must not double-free, and aliased weights stay intact.
     const cfg = ModelConfig{
-        .model_type = "mimo_v2",
+        .model_type = "synthetic",
         .weight_prefix = "model",
         .expert_layout = .mxfp4_individual,
         .num_hidden_layers = 1,

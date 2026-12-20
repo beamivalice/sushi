@@ -155,7 +155,7 @@ pub fn quantizedMatmulForGpu(x_in: *Tensor, w_in: *Tensor, scales_in: *Tensor, b
     if (x_in.size() == 0) return core.fresh(x_in.dtype, out_shape[0..x_in.ndim]);
 
     // float32 quantized matmul kernels are not compiled into sushi.metallib (~12.3 MiB saved);
-    // serve float32 (oracle / mixed-dtype promotion paths such as hy4_vision f32) by dequantizing
+    // serve float32 (oracle / mixed-dtype promotion paths such as f32 vision) by dequantizing
     // the weight to float32 and delegating to dense exact-FP32 matmul (never TF32, matching MLX's
     // FP32 vector/split-K precision on NAX GPUs even when MLX_ENABLE_TF32 is unset/1).
     if (x_in.dtype == .float32) {

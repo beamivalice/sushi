@@ -1924,10 +1924,9 @@ pub fn PointPrefix(comptime Spec: type) type {
             prompt_ids: []const u32,
             has_tools: bool,
             media_limits: kv_disk_cache.MediaLimits,
-            dflash_target: ?pc.DflashTarget,
             s: mlx.mlx_stream,
         ) ?pc.LookupResult {
-            _ = .{ dflash_target, s };
+            _ = s;
             return Ctrl.restoreDisk(hc, d, m, target_cache, ram_eff, prompt_ids, has_tools, media_limits);
         }
 

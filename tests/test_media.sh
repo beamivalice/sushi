@@ -4,13 +4,13 @@
 # per-arch fixture tests; this checks what only a running server shows:
 #   [1] /v1/models advertises images, and video exactly where the arch serves it;
 #   [2] the answer reads what only the pixels hold (the four quadrant colors) on chat completions, and the default
-#       speculative mode (MTP, DFlash2, DSpark or DFly2) engages on that image request;
+#       speculative mode (MTP, DSpark or DFly2) engages on that image request;
 #   [3] a stream and a non-stream answer are the same bytes;
 #   [4] a second turn recalls the image;
 #   [5] /v1/messages reads the same image as a base64 block and as a data-URL source;
 #   [6] a video_url of solid-color frames (only where video is served) names more than one color.
 # What the model says is a checkpoint expectation: every color check accepts any answer that names what is there.
-#   tests/run.sh --tier live --model <qwen4|glm5|dsv41|mimo2> --only test_media.sh
+#   tests/run.sh --tier live --model <qwen4|dsv41> --only test_media.sh
 set -u
 . "$(dirname "$0")/lib/boot.sh"
 sushi_attach
@@ -24,9 +24,9 @@ one() { sed 's/^[1-9][0-9]*$/1/'; }
 hits() { grep -ciE "$2" <<< "$1" | one; }
 colors() { local n=0 c; for c in red blue green yellow; do n=$((n + $(hits "$1" "$c"))); done; echo "$n"; }
 
-# GLM's template has no thinking-off mode, so it thinks at low effort and needs room to answer.
+# Arches whose template has no thinking-off mode think at low effort and need room to answer.
 case "$SUSHI_ARCH" in
-    glm5_next)
+    step5_vl | mistral5)
         CHAT_EXTRA='{"reasoning_effort":"low","max_tokens":1024}'
         MSG_EXTRA='{"output_config":{"effort":"low"},"max_tokens":1024}' ;;
     *)
@@ -122,13 +122,13 @@ else:
 PY
 py() { python3 -I "$WORK/m.py" "$@"; }
 post() { curl -s -m 1800 -o "$WORK/out" -w '%{http_code}' "$BASE$1" -H 'content-type: application/json' -d @-; }
-spec_lines() { sushi_log_since | grep -cE '\[spec-stats\] mode=(mtp|dflash|dspark|dfly2)' | one; }
+spec_lines() { sushi_log_since | grep -cE '\[spec-stats\] mode=(mtp|dspark|dfly2)' | one; }
 
 echo "[1] images (and video where served) are advertised"
 read -r cap_vision mod_image mod_video <<< "$(curl -s "$BASE/v1/models" | py models)"
 check "capabilities name vision" "$cap_vision" "1"
 check "input modalities name image" "$mod_image" "1"
-# Video is served by the Qwen and GLM towers only (what sushi_require video asks).
+# Video is served by the Qwen and Step-5 towers only (what sushi_require video asks).
 if (sushi_require video > /dev/null); then want_video=1; else want_video=0; fi
 check "video modality advertised exactly where served" "$mod_video" "$want_video"
 

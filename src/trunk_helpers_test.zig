@@ -352,10 +352,10 @@ pub const TestQuantView = struct {
 
 pub const SWA_TEST_WINDOW: u32 = 128;
 
-/// mimo_v2's sliding-layer attention geometry, enough for the ring and the arm.
+/// Synthetic sliding-layer attention geometry, enough for the ring and the arm.
 pub fn swaSinkTestConfig() ModelConfig {
     var c = ModelConfig{};
-    c.model_type = "mimo_v2";
+    c.model_type = "synthetic_swa";
     c.has_sliding_window = true;
     c.sliding_window = SWA_TEST_WINDOW;
     c.head_dim = 192;

@@ -686,7 +686,7 @@ pub fn keepInFixedOne(slot: *?Arr, arr: *Arr, min_cap: c_int, s: mlx.mlx_stream)
     };
 }
 
-/// Retains a `ctx.capture_layers` slice (DFlash / tap / `cl.input`) into `p.capture_layers_fixed`
+/// Retains a `ctx.capture_layers` slice (tap / `cl.input`) into `p.capture_layers_fixed`
 /// before `endExec` so arena-backed layer captures never escape with `error.PlanEscape` and an
 /// oversized capture never reallocates a ring slot inside the active scratch arena.
 pub fn keepCaptureLayer(xfm: *Trunk, p: *Plans, arr: *Arr) !void {

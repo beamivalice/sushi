@@ -489,7 +489,7 @@ pub fn sampleFromProbs(probs: mlx.mlx_array, sampling: SamplingParams, s: mlx.ml
 }
 
 /// Build a one-hot float32 row vector of shape `[1, vocab]` with 1.0 at
-/// `index` and 0.0 elsewhere. Used by the DFlash stochastic-verify reject path,
+/// `index` and 0.0 elsewhere. Used by the stochastic-verify reject path,
 /// which models the draft (an n-gram lookup, not a probabilistic model) as a
 /// degenerate one-hot distribution. Caller owns the returned array.
 pub fn pldOneHotRow(index: u32, vocab: c_int, s: mlx.mlx_stream) !mlx.mlx_array {

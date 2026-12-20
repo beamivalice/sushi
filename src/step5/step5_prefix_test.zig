@@ -304,7 +304,7 @@ test "step5 prefix: SSD write-through, restoreDisk, and stepped planDiskRestore 
     {
         var target = try KVCache.initWithConfig(testing.allocator, m.config.num_hidden_layers, .engine_default);
         defer target.deinit();
-        const res = step5_prefix.restoreDisk(&hc, d, m, &target, 0, ids[0 .. tip + 5], false, .{}, null, es) orelse return error.TestNoDiskRestore;
+        const res = step5_prefix.restoreDisk(&hc, d, m, &target, 0, ids[0 .. tip + 5], false, .{}, es) orelse return error.TestNoDiskRestore;
         try testing.expectEqual(tip, res.matched);
         try testing.expectEqual(tip, m.own.pos);
     }

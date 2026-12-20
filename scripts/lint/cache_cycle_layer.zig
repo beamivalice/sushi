@@ -40,7 +40,7 @@
 //!    - Rank 1: `src/prefix_cache_types.zig` (forbids `kv_disk_cache.zig`, `restore_dump.zig`,
 //!              `model.zig`),
 //!              `src/restore_dump.zig` (forbids `prefix_cache*`, `kv_disk_*`, `arch/*`,
-//!              `dflash.zig`, `generate.zig`, `model.zig`)
+//!              `generate.zig`, `model.zig`)
 //!    - Rank 2: `src/prefix_cache_evict.zig`
 //!    - Rank 3: `src/prefix_cache_index.zig`, `src/prefix_cache_commit.zig` (peers forbid each other)
 //!    - Rank 4: `src/prefix_cache.zig`
@@ -421,11 +421,10 @@ fn checkPrefix(
     } else if (std.mem.eql(u8, report.file, "src/restore_dump.zig")) {
         if (isPrefixCacheFile(resolved) or isKvDiskFile(resolved) or
             std.mem.startsWith(u8, resolved, "src/arch/") or
-            std.mem.eql(u8, resolved, "src/dflash.zig") or
             std.mem.eql(u8, resolved, "src/generate.zig") or
             std.mem.eql(u8, resolved, "src/model.zig"))
         {
-            try report.add(tree, tok, key, "forbidden leaf @import(\"{s}\"): restore_dump.zig cannot import prefix_cache/kv_disk/arch/dflash/generate/model", .{target});
+            try report.add(tree, tok, key, "forbidden leaf @import(\"{s}\"): restore_dump.zig cannot import prefix_cache/kv_disk/arch/generate/model", .{target});
             return true;
         }
     }

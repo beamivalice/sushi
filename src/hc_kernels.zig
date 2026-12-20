@@ -659,7 +659,7 @@ test "hc identity expand: post·y + h is the op chain's bytes" {
     }
 }
 
-test "hc identity expand into the mix: one launch writes post·y + h and its mixes, the expand's and the mix's bytes, at Hy4's streams, by tile, on MLX's stream and the engine's" {
+test "hc identity expand into the mix: one launch writes post·y + h and its mixes, the expand's and the mix's bytes, at 4 streams, by tile, on MLX's stream and the engine's" {
     try mlx.requireGpu();
     const was = mlx.engine.enabled;
     defer mlx.engine.enabled = was;

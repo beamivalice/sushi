@@ -1,6 +1,6 @@
 //! Rank 6 thin speculation lifecycle dispatch seam (replaces `src/arch/drafter_rounds.zig`,
-//! strictly zero `anytype`, strictly keeping autoregressive MTP, parallel block drafters, and
-//! legacy 1.x DFlash2 separate behind `SpecParadigm` and comptime `inline else` per-arch hooks).
+//! strictly zero `anytype`, keeping autoregressive MTP and parallel block drafters
+//! separate behind `SpecParadigm` and comptime `inline else` per-arch hooks).
 //!
 //! Never imported by `generate.zig` (Rank 3) or `src/scheduler/` leaves.
 const std = @import("std");
@@ -58,8 +58,7 @@ pub fn thinkBoundFired(gen: *const Generator) bool {
     return tb.fired;
 }
 
-/// A fired thinking bound forces plain decode unless an MTP head or block drafter resumed behind it
-/// (legacy DFlash2 always decodes plain once the bound has fired, never before).
+/// A fired thinking bound forces plain decode unless an MTP head or block drafter resumed behind it.
 pub fn thinkBoundForcesPlain(gen: *const Generator) bool {
     if (!thinkBoundFired(gen)) return false;
     if (gen.spec_disable_reason == .think_bound) return true;

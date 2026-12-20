@@ -2718,7 +2718,7 @@ test "convert cli: --capture is refused on a source whose writer does not read i
     const t = std.testing;
     var o: Options = .{};
     o.capture = "calib";
-    for ([_]source.Arch{ .qwen4_exp, .glm5_next, .mimo_v2 }) |arch|
+    for ([_]source.Arch{ .qwen4_exp, .mistral5 }) |arch|
         try t.expect(std.mem.startsWith(u8, archRefusal(o, arch) orelse return error.TestUnexpectedResult, "FlagUnsupported"));
     try t.expect(archRefusal(o, .deepseek_v41) == null);
     try t.expect(archRefusal(o, .step5_vl) == null);
@@ -2735,13 +2735,13 @@ test "convert cli: --capture is refused on a source whose writer does not read i
     try t.expect(archRefusal(o, .step5_vl) == null);
     o = .{};
     o.calib = "c.txt";
-    for ([_]source.Arch{ .glm5_next, .mimo_v2, .step5_vl }) |arch|
+    for ([_]source.Arch{ .step5_vl, .mistral5 }) |arch|
         try t.expect(std.mem.startsWith(u8, archRefusal(o, arch) orelse return error.TestUnexpectedResult, "FlagUnsupported"));
 
     // `--synthetic-codes` and `--identity-hessian` use an arch-neutral refusal code outside Step-5.
     for ([_]bool{ true, false }) |synth| {
         o = .{ .synthetic_codes = synth, .identity_hessian = !synth };
-        for ([_]source.Arch{ .qwen4_exp, .glm5_next, .mimo_v2, .deepseek_v41 }) |arch|
+        for ([_]source.Arch{ .qwen4_exp, .deepseek_v41, .mistral5 }) |arch|
             try t.expect(std.mem.startsWith(u8, archRefusal(o, arch) orelse return error.TestUnexpectedResult, "DevCodesUnsupported"));
         try t.expect(archRefusal(o, .step5_vl) == null);
     }
@@ -3052,7 +3052,7 @@ test "cli dsv41 fisher sources cannot overlap and local SwiGLU is DeepSeek only"
     const local = try expectParse(&(base ++ [_][]const u8{"--fisher-swiglu"}));
     try std.testing.expect(local.fisher_swiglu and !offline.fisher_swiglu);
     try std.testing.expect(archRefusal(local, .deepseek_v41) == null);
-    for ([_]source.Arch{ .qwen4_exp, .step5_vl, .glm5_next, .mimo_v2 }) |arch| {
+    for ([_]source.Arch{ .qwen4_exp, .step5_vl, .mistral5 }) |arch| {
         try std.testing.expect(std.mem.startsWith(u8, archRefusal(local, arch) orelse return error.TestUnexpectedResult, "FisherSwigluDsv41Only"));
     }
     try expectError(error.FisherSourceConflict, parseArgs(&(base ++ [_][]const u8{ "--fisher-swiglu", "--fisher-dir", "fish" }), null));

@@ -1,4 +1,4 @@
-//! The drafter rounds, shared by every arch whose drafter drafts a block (DeepSeek's DSpark, Hy4-Flash's DFly2): a
+//! The drafter rounds, shared by every arch whose drafter drafts a block (DeepSeek's DSpark, Step-5's MTP-3): a
 //! block drafted from the pending token, a verify chunk `[t1, drafts]` read through the trunk, the longest prefix of
 //! drafts the trunk agrees with kept, and the model cut back to the kept rows. The arch supplies the model's side as
 //! hooks (`Rounds(A)`):
@@ -3447,7 +3447,7 @@ test "drafter planner: resident loop priors scale with visits" {
 
 test "splithunt repro: drafter_round roundRows bypasses serial 3-pad stop" {
     // Anchored to `proof/spec-commit/SpecCommitRollback.lean:third_pad_bypassed`.
-    // #1107 fixed `dflash_round.zig` and `mtp_round.zig` but missed `drafter_round.zig` (DSpark).
+    // #1107 fixed `mtp_round.zig` but missed `drafter_round.zig` (DSpark).
     const DummyAdapter = struct {
         pub const Draft = struct {
             ids: []const u32 = &.{},

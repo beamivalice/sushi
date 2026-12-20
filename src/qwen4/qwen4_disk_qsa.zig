@@ -1471,7 +1471,6 @@ test "DiskTier: the qwen4 MTP head's QSA half round-trips exactly; a head-less s
         &tokens,
         false,
         null,
-        null,
         .{
             .entries = mtp.entries,
             .step = mtp.step,
@@ -1487,7 +1486,7 @@ test "DiskTier: the qwen4 MTP head's QSA half round-trips exactly; a head-less s
     var tier2 = try DiskTier.init(testing.allocator, io, base, "fp-head", 0, 128);
     defer tier2.deinit();
     const m = tier2.bestMatch(&tokens, false, kv_quant.KVQuantConfig.dense, .{}).?;
-    var loaded = tier2.loadSpecSnap(m.idx, .mtp, 1, kv_quant.KVQuantConfig.dense) orelse
+    var loaded = tier2.loadSpecSnap(m.idx, 1, kv_quant.KVQuantConfig.dense) orelse
         return error.TestExpectedSpecSnap;
     defer loaded.snap.deinit();
     try testing.expectEqual(@as(usize, 600), loaded.snap.step);
@@ -1510,12 +1509,11 @@ test "DiskTier: the qwen4 MTP head's QSA half round-trips exactly; a head-less s
         &tokens_b,
         false,
         null,
-        null,
         .{ .entries = mtp.entries, .step = mtp.step, .config = mtp.config, .base_pos = 0 },
         s,
     );
     const mb = tier2.bestMatch(&tokens_b, false, kv_quant.KVQuantConfig.dense, .{}).?;
-    var kv_only = tier2.loadSpecSnap(mb.idx, .mtp, 1, kv_quant.KVQuantConfig.dense) orelse
+    var kv_only = tier2.loadSpecSnap(mb.idx, 1, kv_quant.KVQuantConfig.dense) orelse
         return error.TestExpectedSpecSnap;
     defer kv_only.snap.deinit();
     try testing.expectEqual(@as(usize, 600), kv_only.snap.step);
@@ -1565,7 +1563,6 @@ test "DiskTier: a head snap with no raw-history tensor drops the head half and a
         &tokens,
         false,
         null,
-        null,
         .{
             .entries = mtp.entries,
             .step = mtp.step,
@@ -1583,7 +1580,7 @@ test "DiskTier: a head snap with no raw-history tensor drops the head half and a
     var tier2 = try DiskTier.init(testing.allocator, io, base, "fp-noraw", 0, 128);
     defer tier2.deinit();
     const m = tier2.bestMatch(&tokens, false, kv_quant.KVQuantConfig.dense, .{}).?;
-    var loaded = tier2.loadSpecSnap(m.idx, .mtp, 1, kv_quant.KVQuantConfig.dense) orelse
+    var loaded = tier2.loadSpecSnap(m.idx, 1, kv_quant.KVQuantConfig.dense) orelse
         return error.TestExpectedSpecSnap;
     defer loaded.snap.deinit();
     try testing.expectEqual(@as(usize, 600), loaded.snap.step);
@@ -1677,7 +1674,6 @@ test "DiskTier: MTP head QSA half round-trips a ring plus logical rows" {
         &tokens,
         false,
         null,
-        null,
         .{
             .entries = mtp.entries,
             .step = mtp.step,
@@ -1690,7 +1686,7 @@ test "DiskTier: MTP head QSA half round-trips a ring plus logical rows" {
     );
 
     const m = tier.bestMatch(&tokens, false, kv_quant.KVQuantConfig.dense, .{}).?;
-    var loaded = tier.loadSpecSnap(m.idx, .mtp, 1, kv_quant.KVQuantConfig.dense) orelse
+    var loaded = tier.loadSpecSnap(m.idx, 1, kv_quant.KVQuantConfig.dense) orelse
         return error.TestExpectedSpecSnap;
     defer loaded.snap.deinit();
     var back = loaded.head_aux orelse return error.TestExpectedHeadSnap;
@@ -1748,7 +1744,6 @@ test "DiskTier: v8 persists the head's checkpoint leftovers; a sidecar without t
         &tokens,
         false,
         null,
-        null,
         .{
             .entries = mtp.entries,
             .step = mtp.step,
@@ -1767,7 +1762,7 @@ test "DiskTier: v8 persists the head's checkpoint leftovers; a sidecar without t
     defer tier2.deinit();
     const m = tier2.bestMatch(&tokens, false, kv_quant.KVQuantConfig.dense, .{}).?;
     try testing.expectEqual(@as(u8, 8), DiskTier.metaVersionFor(tier2.entries.items[m.idx]));
-    var loaded = tier2.loadSpecSnap(m.idx, .mtp, 1, kv_quant.KVQuantConfig.dense) orelse
+    var loaded = tier2.loadSpecSnap(m.idx, 1, kv_quant.KVQuantConfig.dense) orelse
         return error.TestExpectedSpecSnap;
     defer loaded.snap.deinit();
     var back = loaded.head_aux orelse return error.TestExpectedHeadSnap;
@@ -1791,7 +1786,6 @@ test "DiskTier: v8 persists the head's checkpoint leftovers; a sidecar without t
         &tokens_b,
         false,
         null,
-        null,
         .{
             .entries = mtp.entries,
             .step = mtp.step,
@@ -1804,7 +1798,7 @@ test "DiskTier: v8 persists the head's checkpoint leftovers; a sidecar without t
     );
     const mb = tier2.bestMatch(&tokens_b, false, kv_quant.KVQuantConfig.dense, .{}).?;
     try testing.expectEqual(@as(u8, 5), DiskTier.metaVersionFor(tier2.entries.items[mb.idx]));
-    var no_marks = tier2.loadSpecSnap(mb.idx, .mtp, 1, kv_quant.KVQuantConfig.dense) orelse
+    var no_marks = tier2.loadSpecSnap(mb.idx, 1, kv_quant.KVQuantConfig.dense) orelse
         return error.TestExpectedSpecSnap;
     defer no_marks.snap.deinit();
     var nb = no_marks.head_aux orelse return error.TestExpectedHeadSnap;
@@ -2080,7 +2074,7 @@ test "upstream bugfix: DiskTier: in-place commits keep an entry's bytes equal to
     var mtp = try KVCache.init(testing.allocator, 1);
     defer mtp.deinit();
     try fillCache(&mtp, s, 1, 590, 8, 9.5, .float32);
-    _ = try tier.appendCommitWithSpec(cache.entries, 600, cache.config, tokens[0..600], false, &more, null, .{ .entries = mtp.entries, .step = mtp.step, .config = mtp.config, .base_pos = 0 }, s);
+    _ = try tier.appendCommitWithSpec(cache.entries, 600, cache.config, tokens[0..600], false, &more, .{ .entries = mtp.entries, .step = mtp.step, .config = mtp.config, .base_pos = 0 }, s);
     try testing.expect(tier.entries.items[0].spec_bytes > 0);
     try testing.expectEqual(@as(usize, 5), tier.entries.items[0].ssm_positions.len);
     try testing.expectEqual(try Owned.bytes(&tier, &tier.entries.items[0]), tier.entries.items[0].bytes);
@@ -2249,7 +2243,7 @@ test "DiskTier row groups: the MTP head's pooled bank and history rewritten with
         var snap = trunk_mod.ssmSnapshot(&head, s);
         defer trunk_mod.ssmSnapshotDeinit(&snap);
         before = storedData(&tier, .spec);
-        _ = try tier.appendCommitWithSpec(cache.entries, @intCast(rows), cache.config, tokens[0..@intCast(rows)], false, null, null, .{
+        _ = try tier.appendCommitWithSpec(cache.entries, @intCast(rows), cache.config, tokens[0..@intCast(rows)], false, null, .{
             .entries = mtp.entries,
             .step = mtp.step,
             .config = mtp.config,
@@ -2334,7 +2328,7 @@ test "DiskTier: the persisted line counts every byte a commit writes but the man
     defer for (&cps) |*cp| cp.deinit(testing.allocator);
     try qwen4_qsa_state.attachQsaHistoryToLatest(&cps, &src, s);
     const spec: kd.SpecCommit = .{ .entries = mtp.entries, .step = mtp.step, .config = mtp.config, .base_pos = 0 };
-    _ = try tier.appendCommitWithSpec(cache.entries, cache.step, cache.config, &tokens, false, &cps, null, spec, s);
+    _ = try tier.appendCommitWithSpec(cache.entries, cache.step, cache.config, &tokens, false, &cps, spec, s);
     const snap = tier.stats.snapshot();
     try testing.expect(snap.written[@backingInt(write_stats.Kind.qsa)] > 0 and snap.written[@backingInt(write_stats.Kind.spec)] > 0);
     try testing.expectEqual(snap.totalWritten() - snap.written[@backingInt(write_stats.Kind.meta)], tier.last_persist_bytes);

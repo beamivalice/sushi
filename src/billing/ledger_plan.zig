@@ -286,7 +286,7 @@ pub fn isStreamedExperts(config: *const model_mod.ModelConfig) bool {
 /// (`ArenaHost.mount(..., .within_wide)`): on the static ledger (`ledgerArch`), streaming routed experts
 /// (`isStreamedExperts`), with positive borrowable decoder cache (`expert_borrow_bytes > 0`, e.g. DSv4.1 STQ
 /// with CED split) and active cache layers (`expert_cache_bytes > 0`, `expertLayerCount() > 0`).
-/// Returns false for resident loads, non-aliasing archs (Qwen4, Hy4-Flash, Step5, FP4 DSv4.1), and zero-borrow configs.
+/// Returns false for resident loads, non-aliasing archs (Qwen4, Step5, FP4 DSv4.1), and zero-borrow configs.
 pub fn tailAliasesWideArena(config: *const model_mod.ModelConfig) bool {
     return ledgerArch(config) and
         isStreamedExperts(config) and

@@ -427,7 +427,7 @@ test "a cancel mid batched tick keeps generated_ids level with the KV rows" {
 }
 
 test "single MTP slot reaches the round entry through runDecodeTick, and its refusal fails that slot alone" {
-    if (comptime !@import("arch/drafter.zig").Drafter.has("mimo2") or !@import("arch/drafter.zig").Drafter.has("qwen4")) return error.SkipZigTest;
+    if (comptime !@import("arch/drafter.zig").Drafter.has("qwen4")) return error.SkipZigTest;
     try mlx.requireGpu();
     const round_cost = @import("round_cost.zig");
     var xfm = testTrunk("qwen4_exp");
@@ -444,9 +444,8 @@ test "single MTP slot reaches the round entry through runDecodeTick, and its ref
     gen.loop_guard_start = 0;
     gen.think_closed_by_loop = false;
     gen.mtp = Drafter.of(.qwen4, &xfm);
-    gen.mtp_cache = generate_mod.MtpCacheRef.of("mimo2", undefined);
+    gen.mtp_cache = generate_mod.MtpCacheRef.of("qwen4", undefined);
     gen.has_last_hidden = true;
-    gen.dflash = null;
     gen.done = false;
     // A forced tool call is a request a draft round cannot honour: the round entry refuses it.
     var forced = decode_constraints.CallForce{ .forced = &.{1}, .call_at = 0, .closer_id = null, .phase = .answer, .last = 0 };
@@ -540,7 +539,7 @@ test "a slot with no pipeline state is stop-checked before it joins a batch, EOS
     gen.timer = io_util.Stopwatch.init(testing.io);
     gen.done = false;
     gen.finish_reason = "length";
-    // A fresh DFlash2 slot: prefill sampled EOS synchronously and left no pending pipeline.
+    // A fresh slot: prefill sampled EOS synchronously and left no pending pipeline.
     try testing.expect(try batchEntryStops(&gen));
     try testing.expect(gen.done);
     try testing.expectEqualStrings("stop", gen.finish_reason);
@@ -3399,7 +3398,7 @@ test "interleaved prefills: prefillRestore declines up-front checkout while a si
 
     // Slot A restores E without checkout (shared_view = true on slot_a.cache).
     var off_a: usize = 0;
-    const hit_a = try model.prefix_cache.?.lookupAndRestore(&slot_a.cache, &off_a, null, s, &prompt, false, 0, null, null);
+    const hit_a = try model.prefix_cache.?.lookupAndRestore(&slot_a.cache, &off_a, null, s, &prompt, false, 0, null);
     try testing.expectEqual(toks.len, hit_a.matched);
     try testing.expect(!hit_a.checked_out);
     slot_a.restored_entry = id_e;
@@ -3449,7 +3448,7 @@ test "interleaved prefills: prefillRestore declines up-front checkout while a si
     // Re-restore A so it shares E again, then clear shared_view via first write:
     // a fresh prefillRestore by B CAN now check out E up front.
     slot_a.finished = false;
-    _ = try model.prefix_cache.?.lookupAndRestore(&slot_a.cache, &off_a, null, s, &prompt, false, 0, null, null);
+    _ = try model.prefix_cache.?.lookupAndRestore(&slot_a.cache, &off_a, null, s, &prompt, false, 0, null);
     slot_a.restored_entry = id_e;
     try testing.expect(slot_a.cache.hasSharedView());
     try prefix_cache_mod.testFillCache(&slot_a.cache, s, 1, 1);
@@ -5691,7 +5690,7 @@ test "slot_exit: postPrefillTerminalWith commits cancelled slot before releaseSh
     defer kv2.deinit();
     kv2.bound(N + 1);
     var moe_off: usize = 0;
-    const lr = try model.prefix_cache.?.lookupAndRestore(&kv2, &moe_off, null, cpu, &prompt2, false, 0, null, null);
+    const lr = try model.prefix_cache.?.lookupAndRestore(&kv2, &moe_off, null, cpu, &prompt2, false, 0, null);
     try testing.expectEqual(N, lr.matched);
     try testing.expectEqual(N, kv2.step);
     for (kv2.entries) |le| {
@@ -5776,7 +5775,7 @@ test "slot_exit: postPrefillTerminalWith commits cancelled slot before releaseSh
     defer kv3.deinit();
     kv3.bound(N + 1);
     var moe_off3: usize = 0;
-    const lr3 = try model.prefix_cache.?.lookupAndRestore(&kv3, &moe_off3, null, cpu, &prompt2, false, 0, null, null);
+    const lr3 = try model.prefix_cache.?.lookupAndRestore(&kv3, &moe_off3, null, cpu, &prompt2, false, 0, null);
     try testing.expectEqual(N, lr3.matched);
     for (kv3.entries) |le| {
         try testing.expect(le.initialized);
@@ -6390,9 +6389,9 @@ test "S2 pointRequestStamp: stable across steady-state decode (pos & version) an
     s5.logits_fixed[1] = arr_b;
     try testing.expect(pointRequestStamp(1, &s5).? != s_log_a);
 
-    // 2. Hy4-Flash shaped request (struct LayerState + point_hidden + picks_fixed[l][1] + last_picks).
+    // 2. Pooled-indexer shaped request (struct LayerState + point_hidden + picks_fixed[l][1] + last_picks).
     const MockPicks = struct { rows: DummyArr, keep: DummyArr };
-    const MockHy4Layer = struct {
+    const MockPooledLayer = struct {
         c: ?DummyArr = null,
         c_scales: ?DummyArr = null,
         c_biases: ?DummyArr = null,
@@ -6401,9 +6400,9 @@ test "S2 pointRequestStamp: stable across steady-state decode (pos & version) an
         rows: ?DummyStore = null,
         pooled: ?DummyStore = null,
     };
-    const MockHy4Model = struct { config: struct { layers: usize = 2 } = .{} };
-    const MockHy4Req = struct {
-        model: ?*const MockHy4Model = null,
+    const MockPooledModel = struct { config: struct { layers: usize = 2 } = .{} };
+    const MockPooledReq = struct {
+        model: ?*const MockPooledModel = null,
         reach: usize = 1024,
         pos: usize = 128,
         epoch: u64 = 1,
@@ -6411,7 +6410,7 @@ test "S2 pointRequestStamp: stable across steady-state decode (pos & version) an
         point_takes: u32 = 0,
         seat: ?u8 = null,
         kv: trunk.KVQuantConfig = .dense,
-        state: [2]MockHy4Layer = @splat(.{}),
+        state: [2]MockPooledLayer = @splat(.{}),
         logits_fixed: [2]?DummyArr = .{ null, null },
         last_hidden: ?DummyArr = null,
         hidden_fixed: ?DummyArr = null,
@@ -6425,28 +6424,28 @@ test "S2 pointRequestStamp: stable across steady-state decode (pos & version) an
         picks_rows: [2][2]?DummyArr = @splat(.{ null, null }),
         picks_fixed: [2][2]?DummyArr = @splat(.{ null, null }),
     };
-    const hy4_m: MockHy4Model = .{};
-    var h4: MockHy4Req = .{ .model = &hy4_m };
-    const base_h4 = pointRequestStamp(9, &h4) orelse return error.TestUnexpectedResult;
+    const pooled_m: MockPooledModel = .{};
+    var p_req: MockPooledReq = .{ .model = &pooled_m };
+    const base_p = pointRequestStamp(9, &p_req) orelse return error.TestUnexpectedResult;
     // Steady-state decode (`pos` & `version` advance) -> identical stamp.
-    h4.pos = 900;
-    h4.version += 42;
-    try testing.expectEqual(@as(?u64, base_h4), pointRequestStamp(9, &h4));
-    // Hy4-specific billed buffers all invalidate the stamp:
-    h4.state[1].pooled = .{ .n = 1, .cap = 64, .bufs = .{ .{ .array = arr_a }, .{} } };
-    try testing.expect(pointRequestStamp(9, &h4).? != base_h4);
-    h4.state[1].pooled = null;
-    h4.point_hidden[1] = arr_a;
-    try testing.expect(pointRequestStamp(9, &h4).? != base_h4);
-    h4.point_hidden[1] = null;
-    h4.picks_fixed[1][1] = arr_b;
-    try testing.expect(pointRequestStamp(9, &h4).? != base_h4);
-    h4.picks_fixed[1][1] = null;
-    h4.last_picks[1] = .{ .rows = arr_a, .keep = arr_b };
-    try testing.expect(pointRequestStamp(9, &h4).? != base_h4);
-    h4.last_picks[1] = null;
-    h4.mark_fixed[1][3] = arr_a;
-    try testing.expect(pointRequestStamp(9, &h4).? != base_h4);
+    p_req.pos = 900;
+    p_req.version += 42;
+    try testing.expectEqual(@as(?u64, base_p), pointRequestStamp(9, &p_req));
+    // All pooled billed buffers invalidate the stamp:
+    p_req.state[1].pooled = .{ .n = 1, .cap = 64, .bufs = .{ .{ .array = arr_a }, .{} } };
+    try testing.expect(pointRequestStamp(9, &p_req).? != base_p);
+    p_req.state[1].pooled = null;
+    p_req.point_hidden[1] = arr_a;
+    try testing.expect(pointRequestStamp(9, &p_req).? != base_p);
+    p_req.point_hidden[1] = null;
+    p_req.picks_fixed[1][1] = arr_b;
+    try testing.expect(pointRequestStamp(9, &p_req).? != base_p);
+    p_req.picks_fixed[1][1] = null;
+    p_req.last_picks[1] = .{ .rows = arr_a, .keep = arr_b };
+    try testing.expect(pointRequestStamp(9, &p_req).? != base_p);
+    p_req.last_picks[1] = null;
+    p_req.mark_fixed[1][3] = arr_a;
+    try testing.expect(pointRequestStamp(9, &p_req).? != base_p);
 }
 
 test "queue_ops: the decoding set's bucket keeps the two entries a slot and its neighbour hash to" {

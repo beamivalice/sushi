@@ -295,7 +295,7 @@ const history_segment = [_]TSpec{
     .{ .key = "l0.pooled", .shape = &.{ 1, 2048, 64 }, .dtype = .bfloat16, .rows = .{ .axis = 1, .pos0 = 8192, .per_row = 4 } },
     .{ .key = "l2.pooled", .shape = &.{ 1, 2048, 64 }, .dtype = .float32, .rows = .{ .axis = 1, .pos0 = 8192, .per_row = 4 } },
 };
-// `writeSpecSidecar`: the DFlash KV from its base, the MTP KV and the head's pooled bank from the rows past the
+// `writeSpecSidecar`: the MTP KV and the head's pooled bank from the rows past the
 // segments; the head's ring and marks are fixed.
 const sidecar = kvLayer(0, 600, 2, 16, .bfloat16, .{ .axis = 2, .pos0 = 77 }) ++ kvLayer(1, 600, 2, 16, .bfloat16, .{ .axis = 2, .pos0 = 77 }) ++
     [_]TSpec{

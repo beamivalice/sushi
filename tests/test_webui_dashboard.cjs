@@ -163,7 +163,7 @@ function trackTimers() {
 function specFixture() {
   const zero = { requests: 0, rounds: 0, drafted: 0, accepted: 0, plain_rounds: 0 };
   return {
-    speculative: { mtp: { requests: 4, rounds: 40, drafted: 120, accepted: 84, plain_rounds: 3 }, dflash: zero, dspark: { requests: 2, rounds: 20, drafted: 100, accepted: 60, plain_rounds: 5, rows: { 1: 5, 3: 10, 5: 5 } } },
+    speculative: { mtp: { requests: 4, rounds: 40, drafted: 120, accepted: 84, plain_rounds: 3 }, dspark: { requests: 2, rounds: 20, drafted: 100, accepted: 60, plain_rounds: 5, rows: { 1: 5, 3: 10, 5: 5 } } },
     prefix_cache_tiers: { hits: { hot: 3, held: 2, ssd: 9 }, evictions: { hot: 1, ssd: 2 }, evicted_bytes: { hot: 2 ** 20, ssd: 8 * 2 ** 20 }, hot_bytes: 2 ** 30 },
     requests: [{ request_id: 1, model: 'org/test-model', t_ms: Date.now() - 3000, prompt_tokens: 100, cached_tokens: 40, prefill_seconds: 0.1, generated_tokens: 50, decode_seconds: 1, outcome: 'ok', spec: { mode: 'mtp', rounds: 10, drafted: 30, accepted: 21 } }],
   };
@@ -758,7 +758,7 @@ async function chartExtras(browser) {
   {
     // A server that drafted nothing says so.
     const zero = { requests: 0, rounds: 0, drafted: 0, accepted: 0, plain_rounds: 0 };
-    const { page, context } = await openPage(browser, '/dashboard', { mode: 'advanced', specData: { speculative: { mtp: zero, dflash: zero, dspark: zero } }, storage: ALL_ON });
+    const { page, context } = await openPage(browser, '/dashboard', { mode: 'advanced', specData: { speculative: { mtp: zero, dspark: zero } }, storage: ALL_ON });
     await page.waitForFunction(() => (window.__axis.dashCSpec ?? []).some((t) => /No request used speculative decoding/.test(t)));
     assert.equal(await textOf(page, 'dashSpecModes'), '', 'and draws no empty method rows');
     await page.click('#dashSpecRowsDetails > summary');
@@ -1140,7 +1140,7 @@ async function dashboardV2(browser) {
     const zero = { requests: 0, rounds: 0, drafted: 0, accepted: 0, plain_rounds: 0 }, h0 = (b) => ({ count: 0, sum: 0, bounds: b, bucket_counts: Array(b.length + 1).fill(0) });
     const LAT = [0.01, 0.1, 1, 10], TOK = [32, 512, 8192];
     const specData = { histograms: { time_to_first_token_seconds: h0(LAT), e2e_request_latency_seconds: h0(LAT), prefill_time_seconds: h0(LAT), decode_time_seconds: h0(LAT), prompt_tokens: h0(TOK), output_tokens: h0(TOK) },
-      speculative: { mtp: zero, dflash: zero, dspark: zero }, prefix_cache_tiers: { hits: { hot: 0, ssd: 0 }, evictions: { hot: 0, ssd: 0 }, evicted_bytes: {}, hot_bytes: 0 }, requests: [] };
+      speculative: { mtp: zero, dspark: zero }, prefix_cache_tiers: { hits: { hot: 0, ssd: 0 }, evictions: { hot: 0, ssd: 0 }, evicted_bytes: {}, hot_bytes: 0 }, requests: [] };
     for (const width of [1280, 390]) {
       const { page, errors, context } = await openPage(browser, '/dashboard', { mode: 'advanced', specData, contextOptions: { viewport: { width, height: 900 } } });
       await live(page);

@@ -923,7 +923,7 @@ test "region: takePreferCold never fragments a narrow-headroom arena into WideFu
     try runRandomizedColdStress(a, 0x51a7_1cb1_1101, &.{ 4096, 64 << 10, 512 << 10, 2 << 20, 8 << 20, 16 << 20 }, hot, 4, false);
 
     // Case 5: >cold_limit live small tensors (>4 MiB) interleaved with large hot intermediates and a final 22 MiB
-    // ask (modeling Hy4-Flash `draftBatch` at n=8, n_use=5): overflowing the 4 MiB cold band must still keep the
+    // ask (modeling `draftBatch` at n=8, n_use=5): overflowing the 4 MiB cold band must still keep the
     // final large ask strictly within `withNarrowHeadroom`.
     {
         var r = trace_mod.Recorder.begin(a);

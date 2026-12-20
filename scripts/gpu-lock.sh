@@ -37,7 +37,7 @@ reading, a logits or byte comparison, a pilot, a build, a test. Load moves none 
 their speed.
 M5 Ultra (256 GB): before a job starts, add its planned peak to what the box holds now; when the sum stays
 30 GB under the box, it runs without the lock. A job that does not fit, or any one job of 120 GB or more
-(a resident DeepSeek STQ load, a BF16 Hy4-Flash load), takes the lock and waits for it.
+(a resident DeepSeek STQ load), takes the lock and waits for it.
 A long job that is not quiet, timed or big never holds the lock, so a conversion or a tune leaves it free
 for a KLD beside it. A timing taken beside other work is stated as contended; a quiet run waits for the
 box to empty.'

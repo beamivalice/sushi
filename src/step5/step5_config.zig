@@ -445,7 +445,7 @@ pub fn parseSlice(allocator: std.mem.Allocator, json: []const u8) (Error || std.
     return parse(root, root);
 }
 
-/// Parses a complete `config.json` using the testing allocator (mirrors `hy4_config.parseText`).
+/// Parses a complete `config.json` using the testing allocator.
 pub fn parseText(json: []const u8) !Config {
     return parseSlice(std.testing.allocator, json);
 }

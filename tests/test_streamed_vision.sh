@@ -1,6 +1,6 @@
 #!/bin/bash
-# sushi-test: tier=live boot=own pack=glm5 boots=2
-# Vision under SSD expert streaming, live on the GLM pack (GLM_STREAM_VISION_BUDGET GiB of experts, default 32):
+# sushi-test: tier=live boot=own pack=qwen4 boots=2
+# Vision under SSD expert streaming, live on the Qwen pack (STREAM_VISION_BUDGET GiB of experts, default 32):
 #   [1] a streamed boot without --vision names what the tower would cost, answers text and refuses an image with a
 #       400 naming --vision;
 #   [2] a streamed --vision boot bills the tower in the ssd budget (ledger, /props, the preflight weights rise by the
@@ -8,19 +8,19 @@
 #       image across a second turn, reads a video_url of four solid colors, then unloads the model and cold-loads it
 #       through /v1/load-model, which must bill the tower again and answer the same bytes.
 # Each boot takes the GPU lock and runs under a private HOME (no saved model settings). Speculation and the prefix
-# cache are off in both boots (--no-mtp --no-drafter --prefix-cache-mem off --prefix-cache-disk off), so the greedy bytes compare one cold
+# cache are off in both boots (--no-mtp --prefix-cache-mem off --prefix-cache-disk off), so the greedy bytes compare one cold
 # forward. STREAM_VISION_BODY='{json}' merges into each request.
 set -uo pipefail
 . "$(dirname "$0")/lib/boot.sh"
-MODEL=$(sushi_pack glm5) || exit $?
-BUDGET="${GLM_STREAM_VISION_BUDGET:-32}"
+MODEL=$(sushi_pack qwen4) || exit $?
+BUDGET="${STREAM_VISION_BUDGET:-32}"
 EXTRA="${STREAM_VISION_BODY:-}"
 [ -n "$EXTRA" ] || EXTRA='{"reasoning_effort":"low","max_tokens":1024}'
 WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
 pass=0; fail=0
 check() { if [ "$2" = "$3" ]; then echo "  ok   $1"; pass=$((pass+1)); else echo "  FAIL $1: got '$2' want '$3'"; fail=$((fail+1)); fi; }
-COMMON=(--log-level debug --no-mtp --no-drafter --prefix-cache-disk off --ctx-size 16384)
+COMMON=(--log-level debug --no-mtp --prefix-cache-disk off --ctx-size 16384)
 boot_failed() { echo "  FAIL boot ($1)"; fail=$((fail+1)); }
 one() { sed 's/^[1-9][0-9]*$/1/'; }
 

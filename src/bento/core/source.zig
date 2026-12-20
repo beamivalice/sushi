@@ -5,16 +5,13 @@ const expectError = @import("test_expect.zig").expectError;
 
 pub const Arch = enum {
     qwen4_exp,
-    mimo_v2,
-    glm5_next,
     deepseek_v41,
     step5_vl,
     mistral5,
 
     pub fn defaultTrunkBits(self: Arch) u32 {
         return switch (self) {
-            .qwen4_exp, .mimo_v2 => 8,
-            .glm5_next => 6,
+            .qwen4_exp => 8,
             .deepseek_v41 => 4,
             .step5_vl, .mistral5 => 6,
         };
@@ -22,8 +19,8 @@ pub const Arch = enum {
 
     pub fn defaultTrunkGroup(self: Arch) u32 {
         return switch (self) {
-            .qwen4_exp, .mimo_v2 => 64,
-            .glm5_next, .deepseek_v41, .step5_vl, .mistral5 => 128,
+            .qwen4_exp => 64,
+            .deepseek_v41, .step5_vl, .mistral5 => 128,
         };
     }
 };
@@ -88,8 +85,6 @@ pub fn identifyConfigJson(allocator: std.mem.Allocator, raw_json: []const u8) !A
     const mt = mt_val.string;
     if (std.mem.eql(u8, mt, "qwen4_exp") or std.mem.eql(u8, mt, "qwen4_exp_text") or
         std.mem.eql(u8, mt, "qwen4_moe") or std.mem.eql(u8, mt, "qwen4_moe_text")) return .qwen4_exp;
-    if (std.mem.eql(u8, mt, "mimo_v2")) return .mimo_v2;
-    if (std.mem.eql(u8, mt, "glm5_next") or std.mem.eql(u8, mt, "glm5_next_text")) return .glm5_next;
     if (std.mem.eql(u8, mt, "deepseek_v41")) return .deepseek_v41;
     if (std.mem.eql(u8, mt, "step5_vl") or std.mem.eql(u8, mt, "step5")) return .step5_vl;
     return error.ArchitectureUnsupported;
@@ -399,29 +394,7 @@ pub fn trunkSpecForTensor(arch: Arch, key: []const u8, dtype: []const u8, shape:
             const gs: u32 = if (shape[1] % trunk_group == 0) trunk_group else 64;
             return .{ .affine = .{ .bits = trunk_bits, .group_size = gs, .override_in_config = gs != trunk_group } };
         },
-        .glm5_next => {
-            const numel = shape[0] * shape[1];
-            if (numel <= 1048576 or
-                shape[1] % trunk_group != 0 or
-                std.mem.indexOf(u8, key, ".mlp.gate.") != null or
-                std.mem.indexOf(u8, key, ".hc_") != null or
-                std.mem.indexOf(u8, key, ".mlp.experts.") != null)
-            {
-                return .retain_source;
-            }
-            return .{ .affine = .{ .bits = trunk_bits, .group_size = trunk_group, .override_in_config = true } };
-        },
         .deepseek_v41, .step5_vl, .mistral5 => return .retain_source,
-        .mimo_v2 => {
-            if (std.mem.eql(u8, key, "lm_head.weight") or
-                std.mem.eql(u8, key, "model.embed_tokens.weight") or
-                (std.mem.startsWith(u8, key, "model.layers.") and std.mem.endsWith(u8, key, ".self_attn.o_proj.weight")))
-            {
-                if (shape[1] % trunk_group != 0) return .retain_source;
-                return .{ .affine = .{ .bits = trunk_bits, .group_size = trunk_group, .override_in_config = false } };
-            }
-            return .retain_source;
-        },
     }
 }
 
@@ -601,22 +574,6 @@ pub const SafetensorsSource = struct {
                 defer allocator.free(raw_u16);
                 try self.readRange(loc, byte_offset, std.mem.sliceAsBytes(raw_u16));
                 try publicFromBf16(raw_u16, out_dim, in_dim, dst_public);
-            },
-            .glm5_next => {
-                const key = try std.fmt.bufPrint(&key_buf, "model.language_model.layers.{d}.mlp.experts.{d}.{s}.weight", .{ layer, expert, role.suffix() });
-                const loc = self.tensors.get(key) orelse return error.MissingTensor;
-                if (!std.mem.eql(u8, loc.dtype, "BF16") or loc.shape.len != 2) return error.UnknownDtype;
-                if (loc.shape[0] != out_dim or loc.shape[1] != in_dim) return error.BadShape;
-                const raw_u16 = try allocator.alloc(u16, out_dim * in_dim);
-                defer allocator.free(raw_u16);
-                try self.readRange(loc, 0, std.mem.sliceAsBytes(raw_u16));
-                try publicFromBf16(raw_u16, out_dim, in_dim, dst_public);
-            },
-            .mimo_v2 => {
-                var skey_buf: [192]u8 = undefined;
-                const wkey = try std.fmt.bufPrint(&key_buf, "model.layers.{d}.mlp.experts.{d}.{s}.weight", .{ layer, expert, role.suffix() });
-                const skey = try std.fmt.bufPrint(&skey_buf, "model.layers.{d}.mlp.experts.{d}.{s}.weight_scale", .{ layer, expert, role.suffix() });
-                try self.readMxfp4Public(allocator, wkey, "U8", skey, "U8", out_dim, in_dim, dst_public);
             },
             .mistral5 => return error.ArchitectureUnsupported,
             .step5_vl => {
@@ -834,8 +791,7 @@ test "source: BF16 and MXFP4 readers match the reference dequant fixtures" {
 test "source: architecture identification and per-tensor trunk rules match served packs and refuse unknown sources" {
     const t = std.testing;
     try t.expectEqual(Arch.qwen4_exp, try identifyConfigJson(t.allocator, "{\"model_type\":\"qwen4_exp\"}"));
-    try t.expectEqual(Arch.mimo_v2, try identifyConfigJson(t.allocator, "{\"model_type\":\"mimo_v2\"}"));
-    try t.expectEqual(Arch.glm5_next, try identifyConfigJson(t.allocator, "{\"model_type\":\"glm5_next\"}"));
+    try t.expectEqual(Arch.deepseek_v41, try identifyConfigJson(t.allocator, "{\"model_type\":\"deepseek_v41\"}"));
     try expectError(error.ArchitectureUnsupported, identifyConfigJson(t.allocator, "{\"model_type\":\"llama\"}"));
     try expectError(error.UnknownSourceFormat, identifyConfigJson(t.allocator, "{}"));
 
@@ -848,20 +804,9 @@ test "source: architecture identification and per-tensor trunk rules match serve
     try t.expectEqual(@as(u32, 64), q_hc_up.affine.group_size);
     const q_router = trunkSpecForTensor(.qwen4_exp, "language_model.model.layers.0.mlp.gate.weight", "BF16", &.{ 512, 2560 }, 8, 64);
     try t.expect(q_router == .retain_source);
-
-    const glm_q = trunkSpecForTensor(.glm5_next, "model.language_model.layers.0.self_attn.q_proj.weight", "BF16", &.{ 4096, 4096 }, 6, 128);
-    try t.expectEqual(@as(u32, 6), glm_q.affine.bits);
-    try t.expectEqual(@as(u32, 128), glm_q.affine.group_size);
-    const glm_small = trunkSpecForTensor(.glm5_next, "model.language_model.layers.3.self_attn.indexer.wk.weight", "BF16", &.{ 128, 4096 }, 6, 128);
-    try t.expect(glm_small == .retain_source);
-
-    const mimo_o = trunkSpecForTensor(.mimo_v2, "model.layers.0.self_attn.o_proj.weight", "BF16", &.{ 4096, 12288 }, 8, 64);
-    try t.expectEqual(@as(u32, 8), mimo_o.affine.bits);
-    const mimo_qkv = trunkSpecForTensor(.mimo_v2, "model.layers.0.self_attn.qkv_proj.weight", "F8_E4M3", &.{ 14848, 4096 }, 8, 64);
-    try t.expect(mimo_qkv == .retain_source);
 }
 
-test "source: SafetensorsSource streams per-expert public weights for Qwen, GLM and MiMo and refuses GGUF" {
+test "source: SafetensorsSource streams per-expert public weights for Qwen and refuses GGUF" {
     const t = std.testing;
     const io = t.io;
     var file = try st.parse(t.allocator, st.sources);
@@ -872,29 +817,15 @@ test "source: SafetensorsSource streams per-expert public weights for Qwen, GLM 
     try tmp.dir.writeFile(io, .{ .sub_path = "model.gguf", .data = "GGUF" });
     try expectError(error.ModelFormatUnsupported, identifySourceDir(t.allocator, io, tmp.dir));
     try tmp.dir.deleteFile(io, "model.gguf");
-    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = "{\"model_type\":\"mimo_v2\"}" });
-    try t.expectEqual(Arch.mimo_v2, try identifySourceDir(t.allocator, io, tmp.dir));
+    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = "{\"model_type\":\"qwen4_exp\"}" });
+    try t.expectEqual(Arch.qwen4_exp, try identifySourceDir(t.allocator, io, tmp.dir));
 
     const bf16_raw = file.tensors.get("bf16.raw").?.bytes;
-    const mxfp4_w = file.tensors.get("mxfp4.weight").?.bytes;
-    const mxfp4_s = file.tensors.get("mxfp4.scale").?.bytes;
-    var payload = std.ArrayList(u8).empty;
-    defer payload.deinit(t.allocator);
-    try payload.appendSlice(t.allocator, bf16_raw);
-    try payload.appendSlice(t.allocator, mxfp4_w);
-    try payload.appendSlice(t.allocator, mxfp4_s);
-
-    const b_end = bf16_raw.len;
-    const mw_end = b_end + mxfp4_w.len;
-    const ms_end = mw_end + mxfp4_s.len;
     var hdr = std.ArrayList(u8).empty;
     defer hdr.deinit(t.allocator);
     try hdr.print(t.allocator,
-        \\{{"model.language_model.layers.0.mlp.experts.gate_up_proj":{{"dtype":"BF16","shape":[1,32,128],"data_offsets":[0,{d}]}},
-        \\"model.language_model.layers.3.mlp.experts.0.gate_proj.weight":{{"dtype":"BF16","shape":[32,128],"data_offsets":[0,{d}]}},
-        \\"model.layers.1.mlp.experts.0.gate_proj.weight":{{"dtype":"U8","shape":[64,64],"data_offsets":[{d},{d}]}},
-        \\"model.layers.1.mlp.experts.0.gate_proj.weight_scale":{{"dtype":"U8","shape":[64,4],"data_offsets":[{d},{d}]}}}}
-    , .{ b_end, b_end, b_end, mw_end, mw_end, ms_end });
+        \\{{"model.language_model.layers.0.mlp.experts.gate_up_proj":{{"dtype":"BF16","shape":[1,32,128],"data_offsets":[0,{d}]}}}}
+    , .{bf16_raw.len});
     while (hdr.items.len % 8 != 0) try hdr.append(t.allocator, ' ');
 
     var st_file = std.ArrayList(u8).empty;
@@ -903,7 +834,7 @@ test "source: SafetensorsSource streams per-expert public weights for Qwen, GLM 
     std.mem.writeInt(u64, &len_buf, hdr.items.len, .little);
     try st_file.appendSlice(t.allocator, &len_buf);
     try st_file.appendSlice(t.allocator, hdr.items);
-    try st_file.appendSlice(t.allocator, payload.items);
+    try st_file.appendSlice(t.allocator, bf16_raw);
     try tmp.dir.writeFile(io, .{ .sub_path = "model.safetensors", .data = st_file.items });
 
     var src = try SafetensorsSource.open(t.allocator, io, tmp.dir);
@@ -916,20 +847,11 @@ test "source: SafetensorsSource streams per-expert public weights for Qwen, GLM 
     defer t.allocator.free(qwen_up);
     try src.readExpertPublic(t.allocator, .qwen4_exp, 0, false, .up, 0, 128, 16, qwen_up);
 
-    const glm_gate = try t.allocator.alloc(f32, 128 * 32);
-    defer t.allocator.free(glm_gate);
-    try src.readExpertPublic(t.allocator, .glm5_next, 3, false, .gate, 0, 128, 32, glm_gate);
-    try t.expectEqualSlices(f32, st.slice(f32, file.tensors.get("bf16.public").?), glm_gate);
-
+    const expected = st.slice(f32, file.tensors.get("bf16.public").?);
     for (0..128) |r| {
-        try t.expectEqualSlices(f32, glm_gate[r * 32 ..][0..16], qwen_gate[r * 16 ..][0..16]);
-        try t.expectEqualSlices(f32, glm_gate[r * 32 + 16 ..][0..16], qwen_up[r * 16 ..][0..16]);
+        try t.expectEqualSlices(f32, expected[r * 32 ..][0..16], qwen_gate[r * 16 ..][0..16]);
+        try t.expectEqualSlices(f32, expected[r * 32 + 16 ..][0..16], qwen_up[r * 16 ..][0..16]);
     }
-
-    const mimo_gate = try t.allocator.alloc(f32, 128 * 64);
-    defer t.allocator.free(mimo_gate);
-    try src.readExpertPublic(t.allocator, .mimo_v2, 1, false, .gate, 0, 128, 64, mimo_gate);
-    try t.expectEqualSlices(f32, st.slice(f32, file.tensors.get("mxfp4.public").?), mimo_gate);
 }
 
 test "source: DeepSeek-V4.1 FP4 experts (I8 e2m1 pairs, F8_E8M0 per 32) read as numpy dequantizes them" {

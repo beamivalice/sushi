@@ -63,7 +63,7 @@ pub const SpecDisableReason = enum {
 
 /// Launch settings the rounds read. A generator copies them when it starts, so a round never reads a process global.
 pub const SpecRoundOpts = struct {
-    /// `--no-mtp-lookup`: no prompt-lookup drafts in MTP rounds or native DFlash2 chains.
+    /// `--no-mtp-lookup`: no prompt-lookup drafts in MTP rounds.
     lookup_disabled: bool = false,
     /// `--max-mtp-ctx N`: speculation stays off past N context tokens (0 = unlimited).
     max_mtp_ctx: u32 = 0,

@@ -41,9 +41,9 @@ def main():
     parser.add_argument("--refusals-only", action="store_true")
     args = parser.parse_args()
     models = Path(os.environ.get("SUSHI_MODELS_DIR", str(Path.home() / ".sushi/models")))
-    packs = [p for p in (b.pack("qwen4"), b.pack("mimo2", required=False)) if p is not None]
+    packs = [p for p in (b.pack("qwen4"),) if p is not None]
     out = b.run_dir()
-    common = ["--prefill-chunk-max", "512", "--prefill-chunk-min", "512", "--max-tokens", "8", "--prefix-cache-mem", "off", "--prefix-cache-disk", "off", "--no-drafter"]
+    common = ["--prefill-chunk-max", "512", "--prefill-chunk-min", "512", "--max-tokens", "8", "--prefix-cache-mem", "off", "--prefix-cache-disk", "off"]
 
     def settle():
         time.sleep(2)  # Metal unwires buffers asynchronously after a process exits

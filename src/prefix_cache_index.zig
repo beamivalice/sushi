@@ -35,8 +35,8 @@ const MediaRule = types.MediaRule;
 const MatchProbe = types.MatchProbe;
 const LookupResult = types.LookupResult;
 const DiskArm = types.DiskArm;
-const DflashSnap = types.DflashSnap;
-const DflashTarget = types.DflashTarget;
+const SpecSnap = types.SpecSnap;
+const SpecTarget = types.SpecTarget;
 const specAdoptPlan = types.specAdoptPlan;
 const mediaShareLimit = types.mediaShareLimit;
 const missKind = types.missKind;
@@ -52,14 +52,13 @@ pub const reclaimableFromDigests = types.reclaimableFromDigests;
 pub const highestCheckpointAtOrBelow = types.highestCheckpointAtOrBelow;
 pub const resetSsmEntries = types.resetSsmEntries;
 
-/// Restore a committed speculative-side cache (DFlash context or MTP
-/// history) into the caller's cache, clamped to the trunk's restored
-/// length. Returns the base position on success, null when there is
-/// nothing to restore, the snap starts PAST what the trunk actually
+/// Restore a committed MTP history cache into the caller's cache, clamped to
+/// the trunk's restored length. Returns the base position on success, null when
+/// there is nothing to restore, the snap starts PAST what the trunk actually
 /// reused, or the snap ends BEFORE it (a history with a gap right below
 /// the generation point is worse than a blind start). Best-effort by
 /// contract: a failure leaves the caller blind, never wrong.
-pub fn restoreSpecSnap(snap_opt: ?*const DflashSnap, target: ?DflashTarget, matched: usize, s: mlx.mlx_stream, what: []const u8) ?usize {
+pub fn restoreSpecSnap(snap_opt: ?*const SpecSnap, target: ?SpecTarget, matched: usize, s: mlx.mlx_stream, what: []const u8) ?usize {
     const t = target orelse return null;
     const snap = snap_opt orelse return null;
     const plan = specAdoptPlan(snap.base_pos, snap.snapshot.step, matched, t.head != null, snap.head_aux != null);
@@ -87,11 +86,7 @@ pub fn restoreSpecSnap(snap_opt: ?*const DflashSnap, target: ?DflashTarget, matc
     return snap.base_pos;
 }
 
-pub fn restoreDflash(e: *const Entry, target: ?DflashTarget, matched: usize, s: mlx.mlx_stream) ?usize {
-    return restoreSpecSnap(if (e.dflash) |*d| d else null, target, matched, s, "dflash context");
-}
-
-pub fn restoreMtp(e: *const Entry, target: ?DflashTarget, matched: usize, s: mlx.mlx_stream) ?usize {
+pub fn restoreMtp(e: *const Entry, target: ?SpecTarget, matched: usize, s: mlx.mlx_stream) ?usize {
     return restoreSpecSnap(if (e.mtp) |*m| m else null, target, matched, s, "mtp history");
 }
 
@@ -103,17 +98,16 @@ pub fn restoreMtp(e: *const Entry, target: ?DflashTarget, matched: usize, s: mlx
 pub fn diskRestoreSpec(
     d: *kv_disk_cache.DiskTier,
     idx: usize,
-    target: ?DflashTarget,
+    target: ?SpecTarget,
     matched: usize,
     s: mlx.mlx_stream,
-    which: kv_disk_cache.SpecKind,
 ) ?usize {
     const t = target orelse return null;
-    const loaded = d.loadSpecSnap(idx, which, t.cache.entries.len, t.cache.config) orelse return null;
+    const loaded = d.loadSpecSnap(idx, t.cache.entries.len, t.cache.config) orelse return null;
     // restore() refcount-shares the arrays into the target, so the
     // transient snapshot is freed right after. A pre-v5 sidecar carries no head half, so a
     // head target declines it.
-    var snap = DflashSnap{
+    var snap = SpecSnap{
         .snapshot = loaded.snap,
         .base_pos = loaded.base,
         .head_aux = loaded.head_aux,
@@ -121,10 +115,7 @@ pub fn diskRestoreSpec(
         .head_marks = loaded.head_marks,
     };
     defer snap.deinit();
-    return restoreSpecSnap(&snap, target, matched, s, switch (which) {
-        .dflash => "dflash context",
-        .mtp => "mtp history",
-    });
+    return restoreSpecSnap(&snap, target, matched, s, "mtp history");
 }
 
 /// Why a restore stops short of the match: the request that committed `e` left no point at its end, or the
@@ -418,8 +409,7 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
             prompt_ids: []const u32,
             has_tools: bool,
             vision_key: u64,
-            dflash_target: ?DflashTarget,
-            mtp_target: ?DflashTarget,
+            mtp_target: ?SpecTarget,
         ) !LookupResult {
             return lookupAndRestoreWithMedia(
                 self,
@@ -432,7 +422,6 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
                 vision_key,
                 null,
                 &.{},
-                dflash_target,
                 mtp_target,
                 null,
                 false,
@@ -450,8 +439,7 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
             has_tools: bool,
             vision_key: u64,
             media_start: ?usize,
-            dflash_target: ?DflashTarget,
-            mtp_target: ?DflashTarget,
+            mtp_target: ?SpecTarget,
             slot_id: usize,
         ) !LookupResult {
             return lookupAndRestoreWithMedia(
@@ -465,7 +453,6 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
                 vision_key,
                 media_start,
                 &.{},
-                dflash_target,
                 mtp_target,
                 slot_id,
                 false,
@@ -483,13 +470,12 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
             vision_key: u64,
             media_start: ?usize,
             media_chain: []const MediaSpan,
-            dflash_target: ?DflashTarget,
-            mtp_target: ?DflashTarget,
+            mtp_target: ?SpecTarget,
             slot_id: ?usize,
             skip: bool,
         ) !LookupResult {
             const rec: Recurrent = if (target_ssm_entries) |e| .{ .ssm = e } else .none;
-            return lookupImpl(self, target_cache, target_moe_seq_offset, rec, s, prompt_ids, has_tools, vision_key, media_start, media_chain, dflash_target, mtp_target, slot_id, skip, &.{}, .whole);
+            return lookupImpl(self, target_cache, target_moe_seq_offset, rec, s, prompt_ids, has_tools, vision_key, media_start, media_chain, mtp_target, slot_id, skip, &.{}, .whole);
         }
 
         pub fn lookupImpl(
@@ -505,8 +491,7 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
             /// The request's media blocks (`MediaSpan`); an entry holding a prefix
             /// of them restores up to the first block it lacks.
             media_chain: []const MediaSpan,
-            dflash_target: ?DflashTarget,
-            mtp_target: ?DflashTarget,
+            mtp_target: ?SpecTarget,
             /// Restore by move: non-null opts this request into the checkout (the caller promises
             /// `releaseCheckout` on every path that ends the slot).
             slot_id: ?usize,
@@ -577,7 +562,7 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
                         const cp = highestCoveringCheckpoint(cps, clampLen(m.shared, prompt_ids.len)) orelse break :blk 0;
                         break :blk cp.pos;
                     } else 0;
-                    if (prefix_arch.restoreDisk(self, d, rec.arch, target_cache, ram_eff, prompt_ids, has_tools, media_limits, dflash_target, s, disk_arm == .stepped)) |res| {
+                    if (prefix_arch.restoreDisk(self, d, rec.arch, target_cache, ram_eff, prompt_ids, has_tools, media_limits, s, disk_arm == .stepped)) |res| {
                         if (!res.pending) target_moe_seq_offset.* = res.matched;
                         return res;
                     }
@@ -605,11 +590,10 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
                     target_moe_seq_offset.* = final_len;
                     self.last_restored_disk_id = d.entries.items[rm.idx].id;
                     log.info("  [disk-cache] restored {d}/{d} tokens from SSD in {d}ms (ring@{d})\n", .{ final_len, prompt_ids.len, sw.read() / std.time.ns_per_ms, rm.pos });
-                    const disk_mtp = diskRestoreSpec(d, rm.idx, mtp_target, final_len, s, .mtp);
+                    const disk_mtp = diskRestoreSpec(d, rm.idx, mtp_target, final_len, s);
                     return .{
                         .matched = final_len,
                         .full_match = full_match,
-                        .dflash_base = diskRestoreSpec(d, rm.idx, dflash_target, final_len, s, .dflash),
                         .mtp_base = disk_mtp,
                         .disk_restore = .{ .id = d.entries.items[rm.idx].id, .rows = @intCast(final_len) },
                     };
@@ -668,13 +652,12 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
                     log.info("  [disk-cache] restored {d}/{d} tokens from {s} in {d}ms (ssm@{d}), matched {d}, lost {d}{s}\n", .{
                         restored, prompt_ids.len, if (d.last_point_held) "a held restore point (RAM)" else "SSD", ms, disk_cp, hm.usable, lost, if (lost > 0) ": no-point" else "",
                     });
-                    const disk_mtp = diskRestoreSpec(d, hm.idx, mtp_target, restored, s, .mtp);
+                    const disk_mtp = diskRestoreSpec(d, hm.idx, mtp_target, restored, s);
                     return .{
                         .matched = restored,
                         .full_match = false,
                         // The spec sidecar of the entry the TRUNK came from: `dm` ranks by raw
                         // length, `hm` by restorable checkpoint, so they routinely differ.
-                        .dflash_base = diskRestoreSpec(d, hm.idx, dflash_target, restored, s, .dflash),
                         .mtp_base = disk_mtp,
                         .slot_owned = true,
                         .disk_restore = .{ .id = d.entries.items[hm.idx].id, .rows = @intCast(restored) },
@@ -707,11 +690,10 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
                 self.last_restored_disk_id = d.entries.items[dm.idx].id;
                 const ms = sw.read() / std.time.ns_per_ms;
                 log.info("  [disk-cache] restored {d}/{d} tokens from SSD ({d} chunks) in {d}ms\n", .{ final_len, prompt_ids.len, d.chunks_loaded_last, ms });
-                const disk_mtp = diskRestoreSpec(d, dm.idx, mtp_target, final_len, s, .mtp);
+                const disk_mtp = diskRestoreSpec(d, dm.idx, mtp_target, final_len, s);
                 return .{
                     .matched = final_len,
                     .full_match = full_match,
-                    .dflash_base = diskRestoreSpec(d, dm.idx, dflash_target, final_len, s, .dflash),
                     .mtp_base = disk_mtp,
                     .slot_owned = true,
                     .disk_restore = .{ .id = d.entries.items[dm.idx].id, .rows = @intCast(final_len) },
@@ -918,7 +900,6 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
             var res: LookupResult = .{
                 .matched = matched,
                 .full_match = full_match,
-                .dflash_base = restoreDflash(e, dflash_target, matched, s),
                 .mtp_base = restoreMtp(e, mtp_target, matched, s),
                 .entry_id = e.id,
                 .whole_entry = m.shared == e.tokens.len,

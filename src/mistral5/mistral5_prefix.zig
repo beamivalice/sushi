@@ -531,7 +531,7 @@ pub fn planDiskRestore(
     return .{ .matched = 0, .full_match = false, .pending = true };
 }
 
-pub fn restoreDisk(hc: *pc.HotPrefixCache, d: *disk.DiskTier, r: State, target: *trunk.KVCache, ram: usize, ids: []const u32, tools: bool, media: disk.MediaLimits, _: ?pc.DflashTarget, s: api.Stream) ?pc.LookupResult {
+pub fn restoreDisk(hc: *pc.HotPrefixCache, d: *disk.DiskTier, r: State, target: *trunk.KVCache, ram: usize, ids: []const u32, tools: bool, media: disk.MediaLimits, s: api.Stream) ?pc.LookupResult {
     const match = d.bestHybridMatch(ids, tools, target.config, @intCast(ids.len), media) orelse return null;
     if (match.cp < ram +| disk.MIN_DISK_ADVANTAGE_TOKENS) return null;
     const old = target.step;
@@ -757,7 +757,7 @@ test "mistral5 prefix: setDiskGrownSpec enables RAM, RAM+SSD, and SSD-only round
         empty_kv.step = pos;
         const cps = try a.alloc(Checkpoint, 1);
         cps[0] = try captureRequest(a, &src, pos, s);
-        const st = try hc.commitWithMediaState(&empty_kv, tokens[0 .. pos + 1], false, 0, 0, null, cps, null, null, pos + 1);
+        const st = try hc.commitWithMediaState(&empty_kv, tokens[0 .. pos + 1], false, 0, 0, null, cps, null, pos + 1);
         try t.expectEqual(pc.CommitStatus{ .ok = pos + 1 }, st);
 
         var want = Hash.init(.{});
@@ -771,7 +771,7 @@ test "mistral5 prefix: setDiskGrownSpec enables RAM, RAM+SSD, and SSD-only round
             var dst_kv = try trunk.KVCache.init(a, 0);
             defer dst_kv.deinit();
             var offset: usize = 0;
-            const res = try hc.lookupImpl(&dst_kv, &offset, @import("../arch/prefix.zig").recurrent("mistral5", &dst), s, tokens[0 .. pos + 1], false, 0, null, &.{}, null, null, null, false, &.{}, .whole);
+            const res = try hc.lookupImpl(&dst_kv, &offset, @import("../arch/prefix.zig").recurrent("mistral5", &dst), s, tokens[0 .. pos + 1], false, 0, null, &.{}, null, null, false, &.{}, .whole);
             try t.expectEqual(pos, res.matched);
             try t.expectEqual(pos, dst_kv.step);
             try t.expectEqual(pos, offset);
@@ -792,7 +792,7 @@ test "mistral5 prefix: setDiskGrownSpec enables RAM, RAM+SSD, and SSD-only round
             var dst_kv = try trunk.KVCache.init(a, 0);
             defer dst_kv.deinit();
             var offset: usize = 0;
-            const res = try hc.lookupImpl(&dst_kv, &offset, @import("../arch/prefix.zig").recurrent("mistral5", &dst), s, tokens[0 .. pos + 1], false, 0, null, &.{}, null, null, null, false, &.{}, .whole);
+            const res = try hc.lookupImpl(&dst_kv, &offset, @import("../arch/prefix.zig").recurrent("mistral5", &dst), s, tokens[0 .. pos + 1], false, 0, null, &.{}, null, null, false, &.{}, .whole);
             try t.expectEqual(pos, res.matched);
             try t.expectEqual(pos, dst_kv.step);
             try t.expectEqual(pos, offset);
@@ -823,7 +823,7 @@ test "mistral5 prefix: setDiskGrownSpec enables RAM, RAM+SSD, and SSD-only round
         cps[0] = try captureRequest(a, &src, pos, s);
 
         hc.commit_restored = restored_disk;
-        const st = try hc.commitWithMediaState(&empty_kv, tokens[0 .. pos + 1], false, 0, 0, null, cps, null, null, pos + 1);
+        const st = try hc.commitWithMediaState(&empty_kv, tokens[0 .. pos + 1], false, 0, 0, null, cps, null, pos + 1);
         try t.expectEqual(pc.CommitStatus{ .disk_only = pos + 1 }, st);
         hc.flushPendingDisk(s);
         hc.disk.?.drainWriter();
@@ -834,7 +834,7 @@ test "mistral5 prefix: setDiskGrownSpec enables RAM, RAM+SSD, and SSD-only round
         var dst_kv = try trunk.KVCache.init(a, 0);
         defer dst_kv.deinit();
 
-        const res = restoreDisk(&hc, &hc.disk.?, &dst, &dst_kv, 0, tokens[0 .. pos + 1], false, .{}, null, s) orelse return error.TestExpectedRestore;
+        const res = restoreDisk(&hc, &hc.disk.?, &dst, &dst_kv, 0, tokens[0 .. pos + 1], false, .{}, s) orelse return error.TestExpectedRestore;
         try t.expectEqual(pos, res.matched);
         try t.expectEqual(pos, dst_kv.step);
         try t.expect(res.disk_restore != null);

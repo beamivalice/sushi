@@ -266,11 +266,11 @@ pub fn rowsThruKernelFor(g: RowsGeom, dec: exl3.Decode) !mlx.mlx_fast_metal_kern
 var rows_counted_kernels: [3][3]kernel_src.KernelSlots = @splat(@splat(kernel_src.no_kernels));
 
 /// The most rows a trunk launch finishes its own partials for (`trunk`): a block's last threadgroup finishes every row
-/// alone, a tail that past three rows outweighs the finish launch it saves (hy4-flash-arch.md).
+/// alone, a tail that past three rows outweighs the finish launch it saves.
 pub const COUNTED_ROWS_MAX: c_int = 3;
 
 /// `COUNTED_ROWS_MAX` for a launch leaving `c`: a normed launch's last block norms every row of the output alone, a
-/// tail that past one row outweighs the finish it saves (hy4-flash-arch.md).
+/// tail that past one row outweighs the finish it saves.
 pub fn countedRowsMax(c: Counted) c_int {
     return if (c == .normed) 1 else COUNTED_ROWS_MAX;
 }

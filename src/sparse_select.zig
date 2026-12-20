@@ -447,7 +447,7 @@ pub fn indexTileFits(ih: usize, ihd: usize, nb: usize) bool {
     return nb > 0 and ih >= 8 and ih <= 64 and ih % 8 == 0 and ihd >= 8 and ihd <= 128 and ihd % 8 == 0;
 }
 
-/// Threadgroup SRAM bucket for `sushi_index_scores` (`qs[QS_CAP]`), keeping Hy4 at 8 KiB and DS41/GLM-5 at 16 KiB.
+/// Threadgroup SRAM bucket for `sushi_index_scores` (`qs[QS_CAP]`), keeping small indexers at 8 KiB and DS41 at 16 KiB.
 pub fn indexScoresQsCap(ih: usize, ihd: usize) usize {
     const elems = ih * ihd;
     return if (elems <= 2048) 2048 else if (elems <= 4096) 4096 else 8192;

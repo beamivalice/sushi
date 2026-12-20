@@ -943,7 +943,7 @@ fn runResponsesGeneration(
         );
     }
 
-    // Non-streaming Responses: `requestSpecModes` (DFlash > MTP) via `stream_pump.runNonStreaming`.
+    // Non-streaming Responses: `requestSpecModes` via `stream_pump.runNonStreaming`.
     return try stream_pump.runNonStreaming(allocator, stream, job, .{ .stops = cfg.stop_sequences.items });
 }
 

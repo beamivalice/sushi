@@ -302,7 +302,7 @@ pub fn resolveVisionChunking(
 /// the job still holds: everything before `finish` returned a Generator, its scratch after.
 ///
 /// Borrowed lifetimes: the caller must keep `xfm`, `tok`, `prompt_ids`, `eos_token_ids`, `options.mtp`,
-/// `options.dflash`, the pointees of `options.ctx` (cache/SSM/vision handles), the pointees of `sampling`
+/// the pointees of `options.ctx` (cache/SSM/vision handles), the pointees of `sampling`
 /// (`constraint`, `call_force`, `think_bound`), and any `options` hook/progress/cancel pointers alive from `init`
 /// through `finish` (and keep `xfm` alive through `deinit` on an aborted job, since `mtp_cache.deinit()` releases
 /// its head state from `xfm`).
@@ -392,7 +392,7 @@ pub const PrefillJob = struct {
         const round_opts: spec_types.RoundOpts = .{ .lookup_disabled = generate_mod.shared().mtp_lookup_disabled, .max_mtp_ctx = generate_mod.shared().max_mtp_ctx };
         // Reserved-token suppression rides the sampling params from HERE —
         // the one chokepoint every init site funnels through — so every
-        // sampling path (serial, DFlash/MTP corrections, draft heads,
+        // sampling path (serial, MTP/drafter corrections, draft heads,
         // stochastic-verify filters, batched decode via `gen.sampling`)
         // inherits the model's mask without per-site wiring.
         var sampling = sampling_in;
@@ -1281,7 +1281,7 @@ pub const PrefillJob = struct {
         // cannot pipeline because grammar advancement depends on the realized id.
         if (self.sampling.constraint != null) {
             // Grammar-constrained requests never speculate; release the MTP
-            // history cache / DFlash context if dispatch enabled them anyway.
+            // history cache if dispatch enabled it anyway.
             if (self.mtp_cache) |*mc| {
                 mc.deinit();
                 self.mtp_cache = null;

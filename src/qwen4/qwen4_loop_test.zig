@@ -1104,7 +1104,7 @@ test "qwen4 loop: T=1 stock parity, T=2 default_t2 math/router/joined/MTP-rollba
                         {
                             const wp = mlx.engine.widePhase();
                             defer wp.end();
-                            _ = try hc_ram.commitWithSsm(&snap15.cache, seq24_u32[0..pos1], false, cps1, null, null);
+                            _ = try hc_ram.commitWithSsm(&snap15.cache, seq24_u32[0..pos1], false, cps1, null);
                         }
                         try testing.expectEqual(@as(usize, 1), hc_ram.entries.items.len);
 
@@ -1118,7 +1118,7 @@ test "qwen4 loop: T=1 stock parity, T=2 default_t2 math/router/joined/MTP-rollba
                         const hit = blk_lu: {
                             const wp = mlx.engine.widePhase();
                             defer wp.end();
-                            break :blk_lu try hc_ram.lookupAndRestore(&ram_latest.cache, &ram_latest.off, ram_latest.entries, ld.xfm.s, &q15_plus, false, 0, null, null);
+                            break :blk_lu try hc_ram.lookupAndRestore(&ram_latest.cache, &ram_latest.off, ram_latest.entries, ld.xfm.s, &q15_plus, false, 0,  null);
                         };
                         try testing.expectEqual(pos1, hit.matched);
                         for (0..2) |step| {
@@ -1154,7 +1154,7 @@ test "qwen4 loop: T=1 stock parity, T=2 default_t2 math/router/joined/MTP-rollba
                         {
                             const wp = mlx.engine.widePhase();
                             defer wp.end();
-                            _ = try hc_ram2.commitWithSsm(&snap24.cache, &seq24_u32, false, cps2, null, null);
+                            _ = try hc_ram2.commitWithSsm(&snap24.cache, &seq24_u32, false, cps2,  null);
                         }
                         try testing.expectEqual(@as(usize, 1), hc_ram2.entries.items.len);
 
@@ -1169,7 +1169,7 @@ test "qwen4 loop: T=1 stock parity, T=2 default_t2 math/router/joined/MTP-rollba
                         const hit = blk_lu: {
                             const wp = mlx.engine.widePhase();
                             defer wp.end();
-                            break :blk_lu try hc_ram2.lookupAndRestore(&ram_early.cache, &ram_early.off, ram_early.entries, ld.xfm.s, &q_div, false, 0, null, null);
+                            break :blk_lu try hc_ram2.lookupAndRestore(&ram_early.cache, &ram_early.off, ram_early.entries, ld.xfm.s, &q_div, false, 0,  null);
                         };
                         try testing.expectEqual(pos1, hit.matched);
                         for (0..2) |step| {
