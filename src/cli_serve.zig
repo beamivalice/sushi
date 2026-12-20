@@ -93,15 +93,15 @@ pub const ServeEnv = struct {
     mcp_server: ?*mcp_http_server.HttpMcpServer = null,
 
     pub fn deinit(self: *ServeEnv, allocator: std.mem.Allocator) void {
-        server_state.global_mcp_server = null;
+        server_state.setGlobalMcpServer(@as(?*mcp_http_server.HttpMcpServer, null));
         if (self.mcp_server) |ms| ms.stopAndDeinit();
         if (self.discovery_storage) |*d| d.deinit();
         log.closeFile();
         prompt_client = null;
         if (self.prompt_body) |body| allocator.free(body);
         if (self.mcp_root_storage) |r| {
-            if (server_state.mcp_root) |cur| {
-                if (cur.ptr == r.ptr and cur.len == r.len) server_state.mcp_root = null;
+            if (server_state.shared().mcp_root) |cur| {
+                if (cur.ptr == r.ptr and cur.len == r.len) server_state.shared().mcp_root = null;
             }
             allocator.free(r);
         }
@@ -332,21 +332,21 @@ fn startMcpHttpListener(
 
     // Commit live env & server globals only after `HttpMcpServer.start` succeeds.
     if (env.mcp_server) |old_ms| {
-        if (server_state.global_mcp_server == old_ms) server_state.global_mcp_server = null;
+        if (server_state.globalMcpServer(mcp_http_server.HttpMcpServer) == old_ms) server_state.setGlobalMcpServer(@as(?*mcp_http_server.HttpMcpServer, null));
         old_ms.stopAndDeinit();
     }
     if (env.mcp_root_storage) |old_root| {
-        if (server_state.mcp_root) |cur| {
-            if (cur.ptr == old_root.ptr and cur.len == old_root.len) server_state.mcp_root = null;
+        if (server_state.shared().mcp_root) |cur| {
+            if (cur.ptr == old_root.ptr and cur.len == old_root.len) server_state.shared().mcp_root = null;
         }
         allocator.free(old_root);
     }
     env.mcp_server = ms;
     env.mcp_root_storage = owned_root;
-    server_state.mcp_root = owned_root;
-    server_state.mcp_root_locked = launch.mcp_root != null;
+    server_state.shared().mcp_root = owned_root;
+    server_state.shared().mcp_root_locked = launch.mcp_root != null;
     server_state.mcp_root_flag = launch.mcp_root;
-    server_state.global_mcp_server = ms;
+    server_state.setGlobalMcpServer(ms);
 
     const active_port = ms.port();
     if (owned_root) |root| {
@@ -395,7 +395,7 @@ pub fn prepareServeEnv(
         repl_after_serve.* = false;
     }
     runtime_state.shared().loop_flag = launch.loop;
-    effort_mod.think_effort_flag = if (launch.run_opts.think == .effort) launch.run_opts.think.effort else null;
+    effort_mod.shared().think_effort_flag = if (launch.run_opts.think == .effort) launch.run_opts.think.effort else null;
     if (!hosted) model_settings_mod.loadEffortTables(allocator, io);
     if (launch.prompt) |text| {
         env.prompt_body = try cli_mod.buildPromptBody(allocator, text, launch.run_opts.think, .{
@@ -563,7 +563,7 @@ pub fn loadPrimaryCpuState(
     load_settings.applyModelSettings(config, model_override);
     load_settings.stampLoopAvailability(io, config, model_dir);
     if (!launch.loop.isRequested() and config.loop.spec.isRequested()) log.warnYellow(loop_spec.experimental_warning);
-    if (effort_mod.think_effort_flag) |e| if (effort_mod.servedArms(config.model_type)) |served| {
+    if (effort_mod.shared().think_effort_flag) |e| if (effort_mod.servedArms(config.model_type)) |served| {
         var choices: [std.enums.values(effort_mod.Effort).len]effort_mod.Effort = undefined;
         if (effort_mod.resolve(served.slice(), e)) |pick| {
             if (pick.rerouted_from) |from| log.info("[effort] " ++ effort_mod.effort_reroute_notice ++ "\n", .{ config.model_type, @tagName(from), @tagName(pick.arm.effort) });
@@ -997,13 +997,13 @@ test "cli_serve: startMcpHttpListener auto-creates ~/.sushi/workspace, honors sa
     }
     _ = setenv("HOME", new_home.ptr, 1);
 
-    const prev_root = server_state.mcp_root;
+    const prev_root = server_state.shared().mcp_root;
     const prev_flag = server_state.mcp_root_flag;
-    const prev_locked = server_state.mcp_root_locked;
+    const prev_locked = server_state.shared().mcp_root_locked;
     defer {
-        server_state.mcp_root = prev_root;
+        server_state.shared().mcp_root = prev_root;
         server_state.mcp_root_flag = prev_flag;
-        server_state.mcp_root_locked = prev_locked;
+        server_state.shared().mcp_root_locked = prev_locked;
     }
 
     // 1. Default auto-creates ~/.sushi/workspace and boots HttpMcpServer confined to it.
@@ -1012,14 +1012,14 @@ test "cli_serve: startMcpHttpListener auto-creates ~/.sushi/workspace, honors sa
         defer env.deinit(a);
         var launch: cli_flags.LaunchArgs = .{};
         try startMcpHttpListener(a, io, &env, &launch, 0);
-        try std.testing.expectEqualStrings(expected_default, server_state.mcp_root.?);
-        try std.testing.expect(!server_state.mcp_root_locked);
+        try std.testing.expectEqualStrings(expected_default, server_state.shared().mcp_root.?);
+        try std.testing.expect(!server_state.shared().mcp_root_locked);
         try std.testing.expect(server_state.mcp_root_flag == null);
         try std.testing.expect(env.mcp_server != null);
         try std.testing.expect(env.mcp_server.?.ctx.allow_files);
         try std.testing.expectEqualStrings(expected_default, env.mcp_server.?.root_owned);
     }
-    try std.testing.expect(server_state.mcp_root == null);
+    try std.testing.expect(server_state.shared().mcp_root == null);
 
     // 2. Persisted server.board.workspace_root overrides auto-default.
     const ms_json = try std.fmt.allocPrint(a, "{{\"server\":{{\"board\":{{\"workspace_root\":\"{s}\"}}}}}}", .{saved_ws});
@@ -1030,8 +1030,8 @@ test "cli_serve: startMcpHttpListener auto-creates ~/.sushi/workspace, honors sa
         defer env.deinit(a);
         var launch: cli_flags.LaunchArgs = .{};
         try startMcpHttpListener(a, io, &env, &launch, 0);
-        try std.testing.expectEqualStrings(saved_ws, server_state.mcp_root.?);
-        try std.testing.expect(!server_state.mcp_root_locked);
+        try std.testing.expectEqualStrings(saved_ws, server_state.shared().mcp_root.?);
+        try std.testing.expect(!server_state.shared().mcp_root_locked);
         try std.testing.expectEqualStrings(saved_ws, env.mcp_server.?.root_owned);
     }
 
@@ -1042,8 +1042,8 @@ test "cli_serve: startMcpHttpListener auto-creates ~/.sushi/workspace, honors sa
         var launch: cli_flags.LaunchArgs = .{};
         launch.mcp_root = cli_ws;
         try startMcpHttpListener(a, io, &env, &launch, 0);
-        try std.testing.expectEqualStrings(cli_ws, server_state.mcp_root.?);
-        try std.testing.expect(server_state.mcp_root_locked);
+        try std.testing.expectEqualStrings(cli_ws, server_state.shared().mcp_root.?);
+        try std.testing.expect(server_state.shared().mcp_root_locked);
         try std.testing.expectEqualStrings(cli_ws, server_state.mcp_root_flag.?);
         try std.testing.expectEqualStrings(cli_ws, env.mcp_server.?.root_owned);
 
@@ -1055,7 +1055,7 @@ test "cli_serve: startMcpHttpListener auto-creates ~/.sushi/workspace, honors sa
         try expectError(error.AddressInUse, startMcpHttpListener(a, io, &env_fail, &launch_fail, env.mcp_server.?.port()));
         try std.testing.expect(env_fail.mcp_root_storage == null);
         try std.testing.expect(env_fail.mcp_server == null);
-        try std.testing.expectEqualStrings(cli_ws, server_state.mcp_root.?);
+        try std.testing.expectEqualStrings(cli_ws, server_state.shared().mcp_root.?);
         try std.testing.expectEqualStrings(cli_ws, server_state.mcp_root_flag.?);
     }
 }

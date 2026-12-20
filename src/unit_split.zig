@@ -18,6 +18,7 @@ pub const Unit = enum {
     engine,
     engram,
     media,
+    server_api,
     cooler,
     exl3,
     qwen4,
@@ -79,9 +80,9 @@ pub const call_exl3_extern: bool = units_enabled and current != .exl3;
 /// True when this compile unit exports EXL3 C-ABI symbols (`sushi_exl3_*`).
 pub const export_exl3: bool = units_enabled and current == .exl3;
 
-/// True when this compile unit (`host.o`) calls the arch-agnostic engine via C-ABI `extern`
-/// symbols (`sushi_engine_*`) instead of compiling engine bodies locally.
-pub const call_engine_extern: bool = units_enabled and current == .host;
+/// True when this compile unit (`host.o` or `server_api.o`) calls the arch-agnostic engine via
+/// C-ABI `extern` symbols (`sushi_engine_*`) instead of compiling engine bodies locally.
+pub const call_engine_extern: bool = units_enabled and (current == .host or current == .server_api);
 
 /// True when this compile unit (`engine.o`) exports engine C-ABI symbols (`sushi_engine_*`).
 pub const export_engine: bool = units_enabled and current == .engine;
@@ -101,3 +102,15 @@ pub const call_media_extern: bool = units_enabled and current != .media;
 
 /// True when this compile unit (`media.o`) exports Media / Vision / VisionQueue C-ABI symbols.
 pub const export_media: bool = units_enabled and current == .media;
+
+/// True when this compile unit (`host.o`) calls HTTP/WebUI API handlers in `server_api.o` via
+/// C-ABI `extern` symbols (`sushi_server_api_*`) instead of compiling those 7 files locally.
+pub const call_server_api_extern: bool = units_enabled and current != .server_api;
+
+/// True when this compile unit (`server_api.o`) exports HTTP/WebUI API C-ABI symbols.
+pub const export_server_api: bool = units_enabled and current == .server_api;
+
+/// True when this compile unit (`server_api.o`) calls host-owned updater/downloader hooks
+/// (`sushi_host_api_*`) in `host.o` instead of compiling `update.zig`, `pack_update.zig`, or
+/// `loop_download.zig` locally.
+pub const call_host_extern: bool = units_enabled and current == .server_api;

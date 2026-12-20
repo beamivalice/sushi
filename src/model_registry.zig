@@ -73,7 +73,9 @@ pub fn defaultFastModelEstimateBytes(entry: *const LoadedModel, kv_reserve_bytes
 }
 
 /// Bumped every time a model becomes `.ready`; readers compare against the value they last acted on.
-pub var load_generation = std.atomic.Value(u64).init(0);
+pub inline fn loadGeneration() *std.atomic.Value(u64) {
+    return &runtime_state.shared().model_load_generation;
+}
 
 const arch_handle = @import("arch/handle.zig");
 const Weights = model_weights.Weights;
@@ -1497,8 +1499,8 @@ pub const ModelRegistry = struct {
         defer file.deinit();
         const srv = model_settings.server(&file);
         var with_file: [9][]const u8 = undefined;
-        const roots = rootsWithFileDir(&with_file, boot_roots, model_settings.launch_locks.models_dir.set, srv.models_dir);
-        const hf_on = model_settings.hfCache(model_settings.launch_locks.hf_cache.set, srv.hf_cache).value;
+        const roots = rootsWithFileDir(&with_file, boot_roots, model_settings.shared().launch_locks.models_dir.set, srv.models_dir);
+        const hf_on = model_settings.hfCache(model_settings.shared().launch_locks.hf_cache.set, srv.hf_cache).value;
         const hf_root_owned: ?[]u8 = if (hf_on and hf_root_override == null)
             model_discovery.hfHubCacheRoot(self.allocator) catch null
         else
@@ -1774,13 +1776,13 @@ pub const ModelRegistry = struct {
         defer file.deinit();
         const srv = model_settings.server(&file);
         var with_file: [10][]const u8 = undefined;
-        var roots = rootsWithFileDir(with_file[0..9], boot_roots, model_settings.launch_locks.models_dir.set, srv.models_dir);
+        var roots = rootsWithFileDir(with_file[0..9], boot_roots, model_settings.shared().launch_locks.models_dir.set, srv.models_dir);
         var default_root_buf: [std.fs.max_path_bytes]u8 = undefined;
         if (std.c.getenv("HOME")) |h| {
             const home = std.mem.span(h);
             if (home.len > 0) {
                 out.home_fid = FolderId.of(self.io, home) catch null;
-                if (roots.len == 0 and !model_settings.launch_locks.models_dir.set) {
+                if (roots.len == 0 and !model_settings.shared().launch_locks.models_dir.set) {
                     if (std.fmt.bufPrint(&default_root_buf, "{s}/.sushi/models", .{home})) |def_root| {
                         with_file[0] = def_root;
                         roots = with_file[0..1];
@@ -2686,7 +2688,7 @@ pub const ModelRegistry = struct {
     /// populated weights/transformer/etc on `entry`; this just updates
     /// the bookkeeping + state field.
     pub fn markReadyLocked(self: *ModelRegistry, entry: *LoadedModel, bytes_resident: u64) void {
-        _ = load_generation.fetchAdd(1, .monotonic);
+        _ = loadGeneration().fetchAdd(1, .monotonic);
         _ = self.residency_gen.fetchAdd(1, .monotonic);
         self.releaseReservationLocked(entry); // pending estimate → actual residency
         entry.bytes_resident = bytes_resident;

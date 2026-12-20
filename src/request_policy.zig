@@ -1192,45 +1192,6 @@ test "a request renders with its own preserve_thinking and leaves the model's co
     try std.testing.expectEqual(@as(?bool, false), renderConfigFor(&model_config, null, false, true).preserve_thinking);
 }
 
-test "format corpus: one-shot thinking reaches served templates and effort budgets" {
-    try test_note.needArchs(&.{"qwen4"});
-    const a = std.testing.allocator;
-    const cli = @import("cli.zig");
-    const families = .{
-        .{ "qwen4_exp", @embedFile("fixtures/qwen38_flash_next_chat_template.jinja") },
-    };
-    inline for (families) |family| {
-        var choices = std.ArrayList(cli.Think).empty;
-        defer choices.deinit(a);
-        try choices.appendSlice(a, &.{ .model_default, .on });
-        for (effort_mod.effortArms(family[0]).?) |arm| try choices.append(a, .{ .effort = arm.effort });
-        for (choices.items) |think| {
-            const body = try cli.buildPromptBody(a, "  literal prompt\n", think, .{});
-            defer a.free(body);
-            const parsed = try std.json.parseFromSlice(std.json.Value, a, body, .{});
-            defer parsed.deinit();
-            const root = parsed.value.object;
-            const effort = try parseReasoningEffort(root, false, effort_mod.effortArms(family[0]));
-            const enable = resolveEnableThinking(ThinkRequest.fromChat(try checkedOf(.chat, root)), effort, true);
-            try std.testing.expectEqual(think != .effort or think.effort != .off, enable);
-            if (think == .effort) {
-                try std.testing.expectEqual(@as(i32, switch (think.effort) {
-                    .low => 2048,
-                    .medium => 8192,
-                    else => -1,
-                }), effort.?.budget);
-            }
-            var cc: chat_mod.ChatConfig = .{ .chat_template = family[1], .bos_token = null, .eos_token = null, .add_bos_token = false, .allocator = a };
-            const rendered = try chat_mod.renderChatTemplate(a, &.{.{ .role = "user", .content = root.get("messages").?.array.items[0].object.get("content").?.string }}, &cc, null, null, enable, if (effort) |e| e.effort else null, false);
-            defer a.free(rendered);
-            try std.testing.expect(std.mem.indexOf(u8, rendered, "literal prompt") != null);
-            try std.testing.expectEqual(enable, think_tags.promptTailOpensThink(rendered));
-            if (think == .effort and think.effort == .xhigh)
-                try std.testing.expect(std.mem.indexOf(u8, rendered, "Reasoning effort is set to xhigh.") != null);
-        }
-    }
-}
-
 test "thinking policy HTTP: Qwen re-routes the missing graded words and DeepSeek accepts all graded words" {
     try test_note.needArchs(&.{ "qwen4", "dsv41" });
     for ([_]struct { arch: []const u8, accepted: []const effort_mod.Effort }{
@@ -1305,9 +1266,9 @@ fn charDefault(config: *const model_mod.ModelConfig) CharResolved {
 test "effort table: with no edits, every word on every family resolves and renders as before the table" {
     try test_note.needArchs(&.{ "qwen4", "dsv41" });
     const a = std.testing.allocator;
-    const saved = effort_mod.think_effort_flag;
-    defer effort_mod.think_effort_flag = saved;
-    effort_mod.think_effort_flag = null;
+    const saved = effort_mod.shared().think_effort_flag;
+    defer effort_mod.shared().think_effort_flag = saved;
+    effort_mod.shared().think_effort_flag = null;
     const families = .{
         .{ "qwen4_exp", @embedFile("fixtures/qwen38_flash_next_chat_template.jinja") },
         .{ "deepseek_v41", @embedFile("fixtures/dsv41_chat_template.jinja") },
@@ -1446,7 +1407,7 @@ const OffSurface = enum { chat, anthropic, responses };
 
 /// What `surface`'s handler resolves for `body` before the render (no `effortWordOnly` template).
 /// A test body's fields checked for `surface`: a body the table refuses is a test defect.
-fn checkedOf(comptime surface: request_fields.Surface, root: std.json.ObjectMap) error{RequestRefused}!request_fields.Checked(surface) {
+pub fn checkedOf(comptime surface: request_fields.Surface, root: std.json.ObjectMap) error{RequestRefused}!request_fields.Checked(surface) {
     var buf: [256]u8 = undefined;
     return switch (request_fields.check(surface, &buf, root)) {
         .ok => |c| c,
@@ -1484,7 +1445,7 @@ const OffDefault = enum { think_flag, table };
 
 /// `--think off`, or the family table's default `off`; the other cleared.
 fn setOffDefault(how: OffDefault, f: effort_mod.Family) void {
-    effort_mod.think_effort_flag = if (how == .think_flag) .off else null;
+    effort_mod.shared().think_effort_flag = if (how == .think_flag) .off else null;
     effort_mod.publish(f, if (how == .table) .{ .default = .off } else .{});
 }
 
@@ -1494,8 +1455,8 @@ test "effort off default: Qwen stays off on chat, Anthropic and Responses for a 
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const saved = effort_mod.think_effort_flag;
-    defer effort_mod.think_effort_flag = saved;
+    const saved = effort_mod.shared().think_effort_flag;
+    defer effort_mod.shared().think_effort_flag = saved;
     defer effort_mod.publish(.qwen4_exp, .{});
     const config = model_mod.ModelConfig{ .model_type = "qwen4_exp" };
     const cases = [_]struct { OffSurface, []const u8 }{
@@ -1531,8 +1492,8 @@ test "effort off default: a Qwen request naming an effort word or a budget still
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const saved = effort_mod.think_effort_flag;
-    defer effort_mod.think_effort_flag = saved;
+    const saved = effort_mod.shared().think_effort_flag;
+    defer effort_mod.shared().think_effort_flag = saved;
     defer effort_mod.publish(.qwen4_exp, .{});
     const config = model_mod.ModelConfig{ .model_type = "qwen4_exp" };
     // Surface, body, budget, and the word whose render it is: a budget alone thinks at low, the level silence renders.
@@ -1564,8 +1525,8 @@ test "effort off default: DeepSeek resolves and renders as before" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const saved = effort_mod.think_effort_flag;
-    defer effort_mod.think_effort_flag = saved;
+    const saved = effort_mod.shared().think_effort_flag;
+    defer effort_mod.shared().think_effort_flag = saved;
     defer effort_mod.publish(.deepseek_v41, .{});
     const ds_template = @embedFile("fixtures/dsv41_chat_template.jinja");
     const ds = model_mod.ModelConfig{ .model_type = "deepseek_v41" };
@@ -1593,9 +1554,9 @@ test "effort off default: DeepSeek resolves and renders as before" {
 
 test "effort table: a request resolves against one table while a save publishes another" {
     defer effort_mod.publish(.qwen4_exp, .{});
-    const saved = effort_mod.think_effort_flag;
-    defer effort_mod.think_effort_flag = saved;
-    effort_mod.think_effort_flag = null;
+    const saved = effort_mod.shared().think_effort_flag;
+    defer effort_mod.shared().think_effort_flag = saved;
+    effort_mod.shared().think_effort_flag = null;
     const Flipper = struct {
         fn run(stop: *std.atomic.Value(bool)) void {
             var off = true;
@@ -1623,9 +1584,9 @@ test "effort table: with off unoffered, chat, Anthropic and Responses refuse a r
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const saved = effort_mod.think_effort_flag;
-    defer effort_mod.think_effort_flag = saved;
-    effort_mod.think_effort_flag = null;
+    const saved = effort_mod.shared().think_effort_flag;
+    defer effort_mod.shared().think_effort_flag = saved;
+    effort_mod.shared().think_effort_flag = null;
     defer effort_mod.publish(.qwen4_exp, .{});
     defer effort_mod.publish(.deepseek_v41, .{});
     const asks_off = [_]struct { OffSurface, []const u8 }{
@@ -1664,9 +1625,9 @@ test "effort table: Step-5 refuses thinking off on every surface and names its 4
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const saved = effort_mod.think_effort_flag;
-    defer effort_mod.think_effort_flag = saved;
-    effort_mod.think_effort_flag = null;
+    const saved = effort_mod.shared().think_effort_flag;
+    defer effort_mod.shared().think_effort_flag = saved;
+    effort_mod.shared().think_effort_flag = null;
 
     const cfg = model_mod.ModelConfig{ .model_type = "step5_vl" };
     const snap = effort_mod.snapshot();
@@ -1725,9 +1686,9 @@ test "issue #698: chat_template_kwargs.reasoning_effort falls back behind top-le
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const saved = effort_mod.think_effort_flag;
-    defer effort_mod.think_effort_flag = saved;
-    effort_mod.think_effort_flag = null;
+    const saved = effort_mod.shared().think_effort_flag;
+    defer effort_mod.shared().think_effort_flag = saved;
+    effort_mod.shared().think_effort_flag = null;
 
     const q4_arms = effort_mod.servedArms("qwen4_moe").?;
     // 1. chat_template_kwargs.reasoning_effort resolves word, off, folds, and unknown-word refusal.
@@ -1768,12 +1729,12 @@ test "issue #698: chat_template_kwargs.reasoning_effort falls back behind top-le
     }
     // 3. Under --think off on Qwen, chat_template_kwargs.reasoning_effort still turns thinking on.
     {
-        effort_mod.think_effort_flag = .off;
+        effort_mod.shared().think_effort_flag = .off;
         const cfg = model_mod.ModelConfig{ .model_type = "qwen4_moe" };
         const t = try surfaceThinking(a, .chat, &cfg, "{\"chat_template_kwargs\":{\"reasoning_effort\":\"xhigh\"}}");
         try testing.expect(t.enable);
         try testing.expectEqualStrings("xhigh", t.template.?);
-        effort_mod.think_effort_flag = null;
+        effort_mod.shared().think_effort_flag = null;
     }
     // 4. Mid-conversation effort switch renders distinct system effort headers and distinct TokenizeCache keys.
     {

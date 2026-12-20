@@ -2996,9 +2996,9 @@ test "responses SSE characterization: created, reasoning, message, function_call
         sch.prefilling.deinit(a);
         sch.decoding.deinit(a);
     }
-    const prev_sch = server_state.global_scheduler;
-    server_state.global_scheduler = &sch;
-    defer server_state.global_scheduler = prev_sch;
+    const prev_sch = server_state.shared().global_scheduler;
+    server_state.shared().global_scheduler = &sch;
+    defer server_state.shared().global_scheduler = prev_sch;
 
     const call_json = "{\"name\":\"get_time\",\"arguments\":{}}";
     var seq_tokens = std.ArrayList(u32).empty;
@@ -3276,9 +3276,9 @@ test "responses stream arms may_continue and single-counts metrics across contin
         sch.prefilling.deinit(a);
         sch.decoding.deinit(a);
     }
-    const prev_sch = server_state.global_scheduler;
-    server_state.global_scheduler = &sch;
-    defer server_state.global_scheduler = prev_sch;
+    const prev_sch = server_state.shared().global_scheduler;
+    server_state.shared().global_scheduler = &sch;
+    defer server_state.shared().global_scheduler = prev_sch;
 
     const saved_cont = server_state.continueAfterThought();
     server_state.setContinueAfterThought(true);
@@ -3480,9 +3480,9 @@ test "responses surface_budget enforces stream and non-stream parity without dec
         sch.prefilling.deinit(a);
         sch.decoding.deinit(a);
     }
-    const prev_sch = server_state.global_scheduler;
-    server_state.global_scheduler = &sch;
-    defer server_state.global_scheduler = prev_sch;
+    const prev_sch = server_state.shared().global_scheduler;
+    server_state.shared().global_scheduler = &sch;
+    defer server_state.shared().global_scheduler = prev_sch;
 
     const seq = [_]u32{ open_id, 'a', 'b', 'c', 'd', 'e', close_id, 'o', 'k' };
 
@@ -3691,9 +3691,9 @@ test "responses stream matches non-stream on split opener and re-opened close ta
         sch.prefilling.deinit(a);
         sch.decoding.deinit(a);
     }
-    const prev_sch = server_state.global_scheduler;
-    server_state.global_scheduler = &sch;
-    defer server_state.global_scheduler = prev_sch;
+    const prev_sch = server_state.shared().global_scheduler;
+    server_state.shared().global_scheduler = &sch;
+    defer server_state.shared().global_scheduler = prev_sch;
 
     // Case 1: prompt-opened thought with split `<think>` opener across tokens + single-chunk close + re-opened thought + answer.
     {
@@ -3791,9 +3791,9 @@ test "responses stream orders late reasoning after message without output_index 
         sch.prefilling.deinit(a);
         sch.decoding.deinit(a);
     }
-    const prev_sch = server_state.global_scheduler;
-    server_state.global_scheduler = &sch;
-    defer server_state.global_scheduler = prev_sch;
+    const prev_sch = server_state.shared().global_scheduler;
+    server_state.shared().global_scheduler = &sch;
+    defer server_state.shared().global_scheduler = prev_sch;
 
     // Budget=1 exhausted by leading space before any delta streams, then message streams at 0,
     // and post-loop canonical reasoning ("a") must open at output_index=1 (never colliding at 0).
@@ -3896,9 +3896,9 @@ test "responses stream preserves delivered reasoning on UTF-8 truncation and BPE
         sch.prefilling.deinit(a);
         sch.decoding.deinit(a);
     }
-    const prev_sch = server_state.global_scheduler;
-    server_state.global_scheduler = &sch;
-    defer server_state.global_scheduler = prev_sch;
+    const prev_sch = server_state.shared().global_scheduler;
+    server_state.shared().global_scheduler = &sch;
+    defer server_state.shared().global_scheduler = prev_sch;
 
     // Case 1 (Medium #1 + #2): multi-byte UTF-8 token (€) streamed at budget=1 where tok.encode splits into 3 bytes.
     // Must close rs_ at output_index=0 with "€" and keep msg_ at output_index=1 in output[].
@@ -4168,9 +4168,9 @@ test "responses live_tool_gate: prose -> buffered think -> tool call orders [msg
         sch.prefilling.deinit(a);
         sch.decoding.deinit(a);
     }
-    const prev_sch = server_state.global_scheduler;
-    server_state.global_scheduler = &sch;
-    defer server_state.global_scheduler = prev_sch;
+    const prev_sch = server_state.shared().global_scheduler;
+    server_state.shared().global_scheduler = &sch;
+    defer server_state.shared().global_scheduler = prev_sch;
 
     const req_body =
         \\{"model":"m","input":"hi","stream":true,"store":false,"reasoning":{"effort":"none"},"tools":[{"type":"function","name":"lookup","parameters":{"type":"object","properties":{"id":{"type":"integer"}}}}]}
@@ -4798,11 +4798,7 @@ fn wsSendEnvelope(allocator: std.mem.Allocator, ws_conn: *WsConnT, envelope: htt
 
 /// How a WebSocket turn gets its model, as its HTTP twin does: `hold` routes and holds the turn's `model`, or sends
 /// the turn's refusal and gives null; `release` ends the hold when the turn ends.
-pub const TurnModels = struct {
-    controller: ?*@import("internal_mode.zig").InternalModeController = null,
-    hold: *const fn (std.mem.Allocator, *Conn, []const u8) anyerror!?*LoadedModel,
-    release: *const fn (*LoadedModel) void,
-};
+pub const TurnModels = @import("server_api_types.zig").TurnModels;
 
 /// How a Responses WebSocket ends: the close frame `handleResponsesWebSocket` sends, none when the peer is gone.
 const WsEnd = struct { code: ?u16, reason: []const u8 = "" };
@@ -4843,7 +4839,7 @@ pub fn handleResponsesWebSocket(
     stream.length_framed = true;
     log.info("WS /v1/responses connected\n", .{});
 
-    var ws_conn = WsConnT.init(stream, &server_state.max_request_bytes);
+    var ws_conn = WsConnT.init(stream, &server_state.shared().max_request_bytes);
     ws_conn.frame_limit_ms = http_conn.REQUEST_READ_LIMIT_MS;
     defer ws_conn.deinit(allocator);
     var reason_buf: [123]u8 = undefined;
@@ -4968,8 +4964,8 @@ fn wsServeTurns(allocator: std.mem.Allocator, stream: *Conn, ws_conn: *WsConnT, 
             continue;
         };
         defer if (models.controller) |ctl| ctl.leave();
-        const lm = (try models.hold(allocator, stream, model_id)) orelse continue;
-        defer models.release(lm);
+        const lm = (try models.acquire(allocator, stream, model_id)) orelse continue;
+        defer models.drop(lm);
         var kept: ?*responses_mod.StoredResponse = null;
         const turn_result = handleResponses(allocator, stream, "", lm, .{
             .prev_history = prev_history,
@@ -5062,12 +5058,12 @@ test "a generation refusal reaches the client whole: the longest of each kind, i
             var conn: Conn = undefined;
             Conn.init(&conn, .{ .socket = .{ .handle = sv[0], .address = undefined } }, t.io);
             conn.sse_headers_sent = streamed;
-            server_state.slot_memory_context_refusal = kind.context;
-            server_state.slot_forward_refusal = if (kind.forward) blk: {
+            server_state.slotRefusals().memory_context = kind.context;
+            server_state.slotRefusals().forward = if (kind.forward) blk: {
                 forward_refusal.record(&forward);
                 break :blk forward_refusal.take();
             } else null;
-            server_state.slot_media_refusal = if (kind.media) media else null;
+            server_state.slotRefusals().media = if (kind.media) media else null;
             if (surface) |s| {
                 try generation_stream.sendGenerationError(a, &conn, kind.err, s);
             } else {
@@ -5646,9 +5642,9 @@ test "WS /v1/responses exits immediately with code=null and zero follow-up write
             sch.prefilling.deinit(a);
             sch.decoding.deinit(a);
         }
-        const prev_sch = server_state.global_scheduler;
-        server_state.global_scheduler = &sch;
-        defer server_state.global_scheduler = prev_sch;
+        const prev_sch = server_state.shared().global_scheduler;
+        server_state.shared().global_scheduler = &sch;
+        defer server_state.shared().global_scheduler = prev_sch;
 
         var sv: [2]std.posix.fd_t = undefined;
         try t.expectEqual(@as(c_int, 0), std.c.socketpair(std.posix.AF.UNIX, std.posix.SOCK.STREAM, 0, &sv));

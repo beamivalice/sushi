@@ -542,7 +542,7 @@ pub fn handleNonStreamingGeneration(
             timings: []const u8,
         ) (std.Io.Writer.Error || std.mem.Allocator.Error)!void {
             try jw.beginObject();
-            try jw.fieldPrintStr("id", "chatcmpl-{d}", .{nextCompletionId(&server_state.completion_id_counter, nowMs(io))});
+            try jw.fieldPrintStr("id", "chatcmpl-{d}", .{nextCompletionId(&server_state.shared().completion_id_counter, nowMs(io))});
             try jw.fieldStr("object", "chat.completion");
             try jw.fieldInt("created", nowSecs(io));
             try jw.fieldInnerEscaped("model", model_name);
@@ -594,7 +594,7 @@ pub fn handleStreamingGeneration(
     job: stream_pump.StreamJobParams,
     include_usage: bool,
 ) !void {
-    const chat_id = nextCompletionId(&server_state.completion_id_counter, nowMs(stream.io));
+    const chat_id = nextCompletionId(&server_state.shared().completion_id_counter, nowMs(stream.io));
     var rs_opt: ?reply_stream.ReplyStream = null;
     defer if (rs_opt) |*rs| rs.deinit(allocator);
 
@@ -948,9 +948,9 @@ test "return_progress keeps cache <= processed <= total and stays monotonic when
         sch.prefilling.deinit(a);
         sch.decoding.deinit(a);
     }
-    const prev_sch = server_state.global_scheduler;
-    server_state.global_scheduler = &sch;
-    defer server_state.global_scheduler = prev_sch;
+    const prev_sch = server_state.shared().global_scheduler;
+    server_state.shared().global_scheduler = &sch;
+    defer server_state.shared().global_scheduler = prev_sch;
 
     const Driver = struct {
         sch: *scheduler_mod.Scheduler,
@@ -1157,9 +1157,9 @@ test "chat SSE characterization: reasoning, content, usage, and tool_calls wire 
         sch.prefilling.deinit(a);
         sch.decoding.deinit(a);
     }
-    const prev_sch = server_state.global_scheduler;
-    server_state.global_scheduler = &sch;
-    defer server_state.global_scheduler = prev_sch;
+    const prev_sch = server_state.shared().global_scheduler;
+    server_state.shared().global_scheduler = &sch;
+    defer server_state.shared().global_scheduler = prev_sch;
 
     const Driver = struct {
         sch: *scheduler_mod.Scheduler,
@@ -1333,9 +1333,9 @@ test "chat stream flushes unstreamed preamble before tool_calls (Bug #1)" {
         sch.prefilling.deinit(a);
         sch.decoding.deinit(a);
     }
-    const prev_sch = server_state.global_scheduler;
-    server_state.global_scheduler = &sch;
-    defer server_state.global_scheduler = prev_sch;
+    const prev_sch = server_state.shared().global_scheduler;
+    server_state.shared().global_scheduler = &sch;
+    defer server_state.shared().global_scheduler = prev_sch;
 
     const Driver = struct {
         sch: *scheduler_mod.Scheduler,
@@ -1461,9 +1461,9 @@ test "chat stream surface_budget never overshoots into split_think or post-loop 
         sch.prefilling.deinit(a);
         sch.decoding.deinit(a);
     }
-    const prev_sch = server_state.global_scheduler;
-    server_state.global_scheduler = &sch;
-    defer server_state.global_scheduler = prev_sch;
+    const prev_sch = server_state.shared().global_scheduler;
+    server_state.shared().global_scheduler = &sch;
+    defer server_state.shared().global_scheduler = prev_sch;
 
     const Driver = struct {
         sch: *scheduler_mod.Scheduler,
@@ -1609,9 +1609,9 @@ test "chat non-stream omits reasoning_content on budget=0" {
         sch.prefilling.deinit(a);
         sch.decoding.deinit(a);
     }
-    const prev_sch = server_state.global_scheduler;
-    server_state.global_scheduler = &sch;
-    defer server_state.global_scheduler = prev_sch;
+    const prev_sch = server_state.shared().global_scheduler;
+    server_state.shared().global_scheduler = &sch;
+    defer server_state.shared().global_scheduler = prev_sch;
 
     const Driver = struct {
         sch: *scheduler_mod.Scheduler,
@@ -1742,9 +1742,9 @@ test "issue #659: handleChatCompletions reports servedModelId in body and X-Sush
         sch.prefilling.deinit(a);
         sch.decoding.deinit(a);
     }
-    const prev_sch = server_state.global_scheduler;
-    server_state.global_scheduler = &sch;
-    defer server_state.global_scheduler = prev_sch;
+    const prev_sch = server_state.shared().global_scheduler;
+    server_state.shared().global_scheduler = &sch;
+    defer server_state.shared().global_scheduler = prev_sch;
 
     const Driver = struct {
         sch: *scheduler_mod.Scheduler,
@@ -1918,9 +1918,9 @@ test "issue #698: handleChatCompletions honors chat_template_kwargs.reasoning_ef
         sch.prefilling.deinit(a);
         sch.decoding.deinit(a);
     }
-    const prev_sch = server_state.global_scheduler;
-    server_state.global_scheduler = &sch;
-    defer server_state.global_scheduler = prev_sch;
+    const prev_sch = server_state.shared().global_scheduler;
+    server_state.shared().global_scheduler = &sch;
+    defer server_state.shared().global_scheduler = prev_sch;
 
     const CaptureDriver = struct {
         sch: *scheduler_mod.Scheduler,

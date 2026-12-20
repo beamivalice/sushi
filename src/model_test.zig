@@ -1481,17 +1481,17 @@ test "the GDN state checkpoint bills four bytes per element at f32 and two at bf
 
 test "thinking policy launch defaults are model-specific and preserve Step-5 high" {
     try test_note.needArchs(&.{ "qwen4", "dsv41", "step5" });
-    const saved = effort_mod.think_effort_flag;
-    defer effort_mod.think_effort_flag = saved;
+    const saved = effort_mod.shared().think_effort_flag;
+    defer effort_mod.shared().think_effort_flag = saved;
     const s5 = ModelConfig{ .model_type = "step5_vl" };
     const dsv = ModelConfig{ .model_type = "deepseek_v41" };
     const qwen = ModelConfig{ .model_type = "qwen4_exp" };
-    effort_mod.think_effort_flag = null;
+    effort_mod.shared().think_effort_flag = null;
     try testing.expectEqualStrings("high", defaultEffortWord(&dsv).?);
-    effort_mod.think_effort_flag = .low;
+    effort_mod.shared().think_effort_flag = .low;
     try testing.expectEqualStrings("low", defaultEffortWord(&dsv).?);
     try testing.expectEqualStrings("low", defaultEffortWord(&qwen).?);
-    effort_mod.think_effort_flag = .off;
+    effort_mod.shared().think_effort_flag = .off;
     try testing.expect(!qwen.defaultEnableThinking());
     try testing.expect(!dsv.defaultEnableThinking());
     try testing.expect(s5.defaultEnableThinking());
@@ -1499,26 +1499,26 @@ test "thinking policy launch defaults are model-specific and preserve Step-5 hig
 
 test "thinking policy: --think binds the models that take it, the rest keep their own default" {
     try test_note.needArchs(&.{ "qwen4", "dsv41", "step5" });
-    const saved = effort_mod.think_effort_flag;
-    defer effort_mod.think_effort_flag = saved;
+    const saved = effort_mod.shared().think_effort_flag;
+    defer effort_mod.shared().think_effort_flag = saved;
     const dsv = ModelConfig{ .model_type = "deepseek_v41" };
     const s5 = ModelConfig{ .model_type = "step5_vl" };
     const qwen = ModelConfig{ .model_type = "qwen4_exp" };
-    effort_mod.think_effort_flag = .on;
+    effort_mod.shared().think_effort_flag = .on;
     // Qwen has no `on` arm, so the flag does not bind it and it keeps its own default.
     try testing.expect(qwen.defaultEnableThinking());
     try testing.expectEqualStrings("medium", defaultEffortWord(&qwen).?);
     try testing.expectEqualStrings("high", defaultEffortWord(&dsv).?);
-    effort_mod.think_effort_flag = .minimal;
+    effort_mod.shared().think_effort_flag = .minimal;
     try testing.expectEqualStrings("medium", defaultEffortWord(&qwen).?);
-    effort_mod.think_effort_flag = .off;
+    effort_mod.shared().think_effort_flag = .off;
     try testing.expect(!qwen.defaultEnableThinking());
     try testing.expect(!dsv.defaultEnableThinking());
     try testing.expect(s5.defaultEnableThinking());
     try testing.expectEqual(@as(?effort_mod.Effort, null), effort_mod.selectEffort(effort_mod.effortArms("step5_vl").?, .off));
     try testing.expectEqual(@as(?effort_mod.Effort, null), effort_mod.selectEffort(effort_mod.effortArms("qwen4_exp").?, .minimal));
     // A model loaded on demand never fails its load over the flag.
-    effort_mod.think_effort_flag = .on;
+    effort_mod.shared().think_effort_flag = .on;
     if (loadWeightsForConfig(testing.io, testing.allocator, "/nonexistent/sushi-think-gate", &qwen, false)) |w| {
         var owned = w;
         owned.deinit();
@@ -1528,33 +1528,33 @@ test "thinking policy: --think binds the models that take it, the rest keep thei
 
 test "thinking policy: default_reasoning_effort is the word a request naming none runs at" {
     try test_note.needArchs(&.{ "qwen4", "dsv41" });
-    const saved = effort_mod.think_effort_flag;
-    defer effort_mod.think_effort_flag = saved;
+    const saved = effort_mod.shared().think_effort_flag;
+    defer effort_mod.shared().think_effort_flag = saved;
     const dsv = ModelConfig{ .model_type = "deepseek_v41" };
     const qwen = ModelConfig{ .model_type = "qwen4_exp" };
     const qwen_on = ModelConfig{ .model_type = "qwen4_exp", .gen_enable_thinking = true };
     const qwen_off = ModelConfig{ .model_type = "qwen4_exp", .gen_enable_thinking = false };
-    effort_mod.think_effort_flag = null;
+    effort_mod.shared().think_effort_flag = null;
     try testing.expectEqualStrings("high", defaultReasoningEffort(&dsv).?);
     try testing.expectEqualStrings("medium", defaultReasoningEffort(&qwen).?);
     try testing.expectEqualStrings("medium", defaultReasoningEffort(&qwen_on).?);
     try testing.expectEqualStrings("off", defaultReasoningEffort(&qwen_off).?);
     try testing.expect(defaultReasoningEffort(&ModelConfig{ .model_type = "not_a_served_arch" }) == null);
-    effort_mod.think_effort_flag = .medium;
+    effort_mod.shared().think_effort_flag = .medium;
     try testing.expectEqualStrings("medium", defaultReasoningEffort(&dsv).?);
-    effort_mod.think_effort_flag = .xhigh;
+    effort_mod.shared().think_effort_flag = .xhigh;
     try testing.expectEqualStrings("xhigh", defaultReasoningEffort(&dsv).?);
     try testing.expectEqualStrings("xhigh", defaultReasoningEffort(&qwen).?);
 }
 
 test "Qwen3.8-Flash-Next thinks at medium effort by default, under the launch flag and the checkpoint's own word" {
     try test_note.needArchs(&.{ "qwen4", "dsv41" });
-    const saved = effort_mod.think_effort_flag;
-    defer effort_mod.think_effort_flag = saved;
+    const saved = effort_mod.shared().think_effort_flag;
+    defer effort_mod.shared().think_effort_flag = saved;
     const qwen = ModelConfig{ .model_type = "qwen4_exp" };
     const qwen_off = ModelConfig{ .model_type = "qwen4_exp", .gen_enable_thinking = false };
     const dsv = ModelConfig{ .model_type = "deepseek_v41" };
-    effort_mod.think_effort_flag = null;
+    effort_mod.shared().think_effort_flag = null;
     try testing.expect(qwen.defaultEnableThinking());
     try testing.expectEqualStrings("medium", defaultEffortWord(&qwen).?);
     // medium's cap applies to silence.
@@ -1564,16 +1564,16 @@ test "Qwen3.8-Flash-Next thinks at medium effort by default, under the launch fl
     try testing.expect(defaultEffortWord(&qwen_off) == null);
     try testing.expectEqual(@as(i32, -1), defaultThinkBudget(&qwen_off));
     // --think outranks the arch default, `off` included.
-    effort_mod.think_effort_flag = .low;
+    effort_mod.shared().think_effort_flag = .low;
     try testing.expectEqualStrings("low", defaultEffortWord(&qwen).?);
     try testing.expectEqual(@as(i32, 2048), defaultThinkBudget(&qwen));
-    effort_mod.think_effort_flag = .off;
+    effort_mod.shared().think_effort_flag = .off;
     try testing.expect(!qwen.defaultEnableThinking());
-    effort_mod.think_effort_flag = .xhigh;
+    effort_mod.shared().think_effort_flag = .xhigh;
     try testing.expectEqualStrings("xhigh", defaultEffortWord(&qwen).?);
     try testing.expectEqual(@as(i32, -1), defaultThinkBudget(&qwen));
     // DeepSeek keeps its own default and uncapped budget.
-    effort_mod.think_effort_flag = null;
+    effort_mod.shared().think_effort_flag = null;
     try testing.expectEqual(@as(i32, -1), defaultThinkBudget(&dsv));
     try testing.expectEqualStrings("high", defaultEffortWord(&dsv).?);
 }
@@ -2193,10 +2193,10 @@ test "step5 parseConfig refuses pack-order and mismatched tile orders and accept
 
 test "effort table: the file's default word outranks the built-in one, --think outranks both" {
     try test_note.needArchs(&.{ "qwen4", "dsv41" });
-    const saved = effort_mod.think_effort_flag;
-    defer effort_mod.think_effort_flag = saved;
+    const saved = effort_mod.shared().think_effort_flag;
+    defer effort_mod.shared().think_effort_flag = saved;
     defer for (effort_mod.families) |f| effort_mod.publish(f, .{});
-    effort_mod.think_effort_flag = null;
+    effort_mod.shared().think_effort_flag = null;
     const qwen = ModelConfig{ .model_type = "qwen4_exp" };
     const qwen_off = ModelConfig{ .model_type = "qwen4_exp", .gen_enable_thinking = false };
     const ds = ModelConfig{ .model_type = "deepseek_v41" };
@@ -2219,7 +2219,7 @@ test "effort table: the file's default word outranks the built-in one, --think o
     try testing.expectEqualStrings("40", defaultTemplateEffort(&ds).?);
     try testing.expectEqual(@as(i32, 64), defaultThinkBudget(&ds));
     try testing.expectEqualStrings("medium", defaultReasoningEffort(&ds).?);
-    effort_mod.think_effort_flag = .max;
+    effort_mod.shared().think_effort_flag = .max;
     try testing.expectEqualStrings("max", defaultEffortWord(&ds).?);
     try testing.expectEqualStrings("100", defaultTemplateEffort(&ds).?);
     try testing.expectEqual(@as(i32, -1), defaultThinkBudget(&ds));

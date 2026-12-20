@@ -73,6 +73,18 @@ pub fn chatPageUrl(buf: []u8, host: []const u8, port: u16) []const u8 {
     return std.fmt.bufPrint(buf, "http://{s}:{d}/", .{ shown, port }) catch "http://127.0.0.1/";
 }
 
+pub fn originMatches(origin: []const u8, host: []const u8, port: u16) bool {
+    var buf: [64]u8 = undefined;
+    const exact = std.fmt.bufPrint(&buf, "http://{s}:{d}", .{ host, port }) catch return false;
+    if (std.mem.eql(u8, origin, exact)) return true;
+    if (!std.mem.eql(u8, host, "127.0.0.1") and !std.mem.eql(u8, host, "localhost")) return false;
+    for ([_][]const u8{ "127.0.0.1", "localhost" }) |h| {
+        const alt = std.fmt.bufPrint(&buf, "http://{s}:{d}", .{ h, port }) catch return false;
+        if (std.mem.eql(u8, origin, alt)) return true;
+    }
+    return false;
+}
+
 fn hexNibble(c: u8) ?u8 {
     return switch (c) {
         '0'...'9' => c - '0',

@@ -1,8 +1,8 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const http = @import("http.zig");
 const log = @import("log.zig");
 const model_registry_mod = @import("model_registry.zig");
-const update_mod = @import("update.zig");
 pub const ModelRegistry = model_registry_mod.ModelRegistry;
 const io_util = @import("io_util.zig");
 const ws_mod = @import("ws.zig");
@@ -163,7 +163,11 @@ pub const StreamHeartbeat = struct {
 /// reading with its socket open fails the write, so its request is cancelled and the model it holds is released.
 const SEND_LIMIT_MS: i64 = 30_000;
 /// `SEND_LIMIT_MS`, which a test shortens.
-pub var send_limit_ms: i64 = SEND_LIMIT_MS;
+pub var send_limit_ms: if (builtin.is_test) i64 else void = if (builtin.is_test) SEND_LIMIT_MS else {};
+
+inline fn activeSendLimitMs() i64 {
+    return if (builtin.is_test) send_limit_ms else SEND_LIMIT_MS;
+}
 
 /// `std.Io.net.Stream.Writer`'s socket writer, each send bounded by `send_limit_ms` of no progress (`err` is then
 /// `error.SendTimedOut`), which the kernel's `SO_SNDTIMEO` enforces.
@@ -174,7 +178,7 @@ pub const SocketWriter = struct {
     err: ?anyerror = null,
 
     fn init(fd: std.posix.fd_t, io: std.Io, buffer: []u8) SocketWriter {
-        const sock_ms = @max(@as(i64, 1), @min(send_limit_ms, Conn.SHUTDOWN_POLL_MS));
+        const sock_ms: i64 = @max(@as(i64, 1), @min(activeSendLimitMs(), Conn.SHUTDOWN_POLL_MS));
         const limit: std.posix.timeval = .{ .sec = @intCast(@divTrunc(sock_ms, 1000)), .usec = @intCast(@rem(sock_ms, 1000) * 1000) };
         const rc = std.posix.system.setsockopt(fd, std.posix.SOL.SOCKET, std.posix.SO.SNDTIMEO, @ptrCast(&limit), @sizeOf(std.posix.timeval));
         const err = std.posix.errno(rc);
@@ -215,7 +219,7 @@ pub const SocketWriter = struct {
     /// A send that moved some bytes returns their count; one that moved none in `send_limit_ms` fails.
     fn sendWithin(w: *SocketWriter, iov: []const std.posix.iovec_const) !usize {
         const msg: std.posix.msghdr_const = .{ .name = null, .namelen = 0, .iov = iov.ptr, .iovlen = @intCast(iov.len), .control = null, .controllen = 0, .flags = 0 };
-        const deadline = nowMsMonotonic(w.io) +| send_limit_ms;
+        const deadline = nowMsMonotonic(w.io) +| activeSendLimitMs();
         const wake = server_state.shutdownWakeReadFd();
         var fds = [_]std.posix.pollfd{
             .{ .fd = w.fd, .events = std.posix.POLL.OUT, .revents = 0 },
@@ -429,10 +433,9 @@ pub const Conn = struct {
 
     /// How often a wait for a client's bytes looks at the shutdown flag.
     const SHUTDOWN_POLL_MS: i64 = 100;
-    var awaiting_readers = std.atomic.Value(u32).init(0);
 
     pub fn awaitingReaders() u32 {
-        return awaiting_readers.load(.acquire);
+        return server_state.shared().http_awaiting_readers.load(.acquire);
     }
 
     /// Waits up to `limit_ms` (null: no limit) for bytes to read; false when none came. Every read of a connection
@@ -450,13 +453,13 @@ pub const Conn = struct {
         const nfds: usize = if (wake >= 0) 2 else 1;
         var parked = false;
         defer if (parked) {
-            _ = awaiting_readers.fetchSub(1, .acq_rel);
+            _ = server_state.shared().http_awaiting_readers.fetchSub(1, .acq_rel);
         };
         var slice_ms: i64 = 0;
         while (true) {
             if (slice_ms != 0 and !parked) {
                 parked = true;
-                _ = awaiting_readers.fetchAdd(1, .acq_rel);
+                _ = server_state.shared().http_awaiting_readers.fetchAdd(1, .acq_rel);
             }
             const n = std.posix.poll(fds[0..nfds], @intCast(slice_ms)) catch return true;
             if (n > 0) {
@@ -1058,7 +1061,7 @@ fn crossOriginRefusedCore(
     // server answers on, or at this machine's own `.local` mDNS hostname, is its own page. Arbitrary DNS
     // names remain refused because an external domain can be rebound to this Mac.
     if (isWildcardHost(host)) {
-        if (first_host) |h| if (hostHeaderIpFromValue(h)) |ip| return !update_mod.originMatches(origin, ip, port);
+        if (first_host) |h| if (hostHeaderIpFromValue(h)) |ip| return !http.originMatches(origin, ip, port);
         if (own_local_host) |own| {
             if (own.len > ".local".len and std.ascii.endsWithIgnoreCase(own, ".local")) {
                 if (unique_host) |h| if (hostHeaderNamePortFromValue(h)) |hp| {
@@ -1068,8 +1071,8 @@ fn crossOriginRefusedCore(
                 };
             }
         }
-        if (update_mod.originMatches(origin, "127.0.0.1", port)) return false;
-        if (isIpv6WildcardHost(host) and update_mod.originMatches(origin, "[::1]", port)) return false;
+        if (http.originMatches(origin, "127.0.0.1", port)) return false;
+        if (isIpv6WildcardHost(host) and http.originMatches(origin, "[::1]", port)) return false;
         return true;
     }
     var bracket_buf: [64]u8 = undefined;
@@ -1077,7 +1080,7 @@ fn crossOriginRefusedCore(
         std.fmt.bufPrint(&bracket_buf, "[{s}]", .{host}) catch host
     else
         host;
-    return !update_mod.originMatches(origin, want, port);
+    return !http.originMatches(origin, want, port);
 }
 
 /// Cross-origin guard using a pre-parsed `http_head.ParsedHead` (O(1), zero header rescans).
@@ -1531,7 +1534,7 @@ pub fn readHeadWithin(allocator: std.mem.Allocator, stream: *Conn, hdr_buf: *[MA
 /// from a validated `req_head`, enforces `max_request_bytes`, refuses an `Expect` it does not support (417),
 /// answers `Expect: 100-continue` when the body is still to come, and reads the complete request body within `limit_ms`.
 pub fn readBodyWithin(allocator: std.mem.Allocator, stream: *Conn, req_head: RequestHead, limit_ms: i64) !ReadOutcome {
-    return readBodyWithinLimit(allocator, stream, req_head, limit_ms, server_state.max_request_bytes.load(.monotonic));
+    return readBodyWithinLimit(allocator, stream, req_head, limit_ms, server_state.shared().max_request_bytes.load(.monotonic));
 }
 
 pub fn readBodyWithinLimit(allocator: std.mem.Allocator, stream: *Conn, req_head: RequestHead, limit_ms: i64, max_request_bytes: usize) !ReadOutcome {

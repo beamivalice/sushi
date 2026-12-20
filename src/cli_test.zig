@@ -2290,8 +2290,8 @@ test "dual budget CLI: --weight-budget-gb parses, composes with --memory-budget-
     const streaming_budget = @import("billing/budget.zig");
     const a = testing.allocator;
     const io = testing.io;
-    const saved_locks = model_settings.launch_locks;
-    defer model_settings.launch_locks = saved_locks;
+    const saved_locks = model_settings.shared().launch_locks;
+    defer model_settings.shared().launch_locks = saved_locks;
     const base_ctx: cli_flags.ValidationContext = .{ .in_process = false, .has_run_model_dir = false, .use_default_models_root = false };
 
     // 1. Valid --weight-budget-gb parses cleanly.
@@ -2317,25 +2317,25 @@ test "dual budget CLI: --weight-budget-gb parses, composes with --memory-budget-
 
     // 3. Composable M + W succeeds when W <= M (including equality and legacy --ssd-budget-gb).
     {
-        model_settings.launch_locks = .{};
+        model_settings.shared().launch_locks = .{};
         var p = cli_flags.tryParseLaunchArgs(a, io, &.{ "sushi", "--model", "/m", "--serve", "--memory-budget-gb", "53", "--weight-budget-gb", "40.5" }, 1).ok;
         try testing.expect(cli_flags.tryValidateAndFinalize(a, io, &p, base_ctx) == .ok);
-        try testing.expectEqualStrings("53", model_settings.launch_locks.model("memory_budget_gb").?.text());
-        try testing.expectEqualStrings("40.5", model_settings.launch_locks.model("weight_budget_gb").?.text());
-        try testing.expectEqualStrings("--weight-budget-gb 40.5", model_settings.launch_locks.model("ssd_budget_gb").?.text());
+        try testing.expectEqualStrings("53", model_settings.shared().launch_locks.model("memory_budget_gb").?.text());
+        try testing.expectEqualStrings("40.5", model_settings.shared().launch_locks.model("weight_budget_gb").?.text());
+        try testing.expectEqualStrings("--weight-budget-gb 40.5", model_settings.shared().launch_locks.model("ssd_budget_gb").?.text());
     }
     {
-        model_settings.launch_locks = .{};
+        model_settings.shared().launch_locks = .{};
         var p = cli_flags.tryParseLaunchArgs(a, io, &.{ "sushi", "--model", "/m", "--serve", "--memory-budget-gb", "45", "--weight-budget-gb", "45" }, 1).ok;
         try testing.expect(cli_flags.tryValidateAndFinalize(a, io, &p, base_ctx) == .ok);
     }
     {
-        model_settings.launch_locks = .{};
+        model_settings.shared().launch_locks = .{};
         var p = cli_flags.tryParseLaunchArgs(a, io, &.{ "sushi", "--model", "/m", "--serve", "--memory-budget-gb", "53", "--ssd-budget-gb", "40" }, 1).ok;
         try testing.expect(cli_flags.tryValidateAndFinalize(a, io, &p, base_ctx) == .ok);
-        try testing.expectEqualStrings("53", model_settings.launch_locks.model("memory_budget_gb").?.text());
-        try testing.expectEqualStrings("40", model_settings.launch_locks.model("ssd_budget_gb").?.text());
-        try testing.expectEqualStrings("--ssd-budget-gb 40", model_settings.launch_locks.model("weight_budget_gb").?.text());
+        try testing.expectEqualStrings("53", model_settings.shared().launch_locks.model("memory_budget_gb").?.text());
+        try testing.expectEqualStrings("40", model_settings.shared().launch_locks.model("ssd_budget_gb").?.text());
+        try testing.expectEqualStrings("--ssd-budget-gb 40", model_settings.shared().launch_locks.model("weight_budget_gb").?.text());
     }
 
     // 4. --weight-budget-gb + --ssd-budget-gb is refused as duplicate.
@@ -2364,22 +2364,63 @@ test "dual budget CLI: --weight-budget-gb parses, composes with --memory-budget-
     }
 
     // 6. Launch locks decouple memory_budget_gb from weight_budget_gb / ssd_budget_gb.
-    model_settings.launch_locks = .{};
+    model_settings.shared().launch_locks = .{};
     cli_flags.pinLaunchFlags(.{ .ctx_size = 0, .kv_quant = null, .mtp = null, .vision = null, .models_dir = null, .no_update_check = false, .memory_budget_tenths = 530 });
-    try testing.expect(model_settings.launch_locks.model("memory_budget_gb").?.set);
-    try testing.expectEqualStrings("53", model_settings.launch_locks.model("memory_budget_gb").?.text());
-    try testing.expect(!model_settings.launch_locks.model("weight_budget_gb").?.set);
-    try testing.expect(!model_settings.launch_locks.model("ssd_budget_gb").?.set);
+    try testing.expect(model_settings.shared().launch_locks.model("memory_budget_gb").?.set);
+    try testing.expectEqualStrings("53", model_settings.shared().launch_locks.model("memory_budget_gb").?.text());
+    try testing.expect(!model_settings.shared().launch_locks.model("weight_budget_gb").?.set);
+    try testing.expect(!model_settings.shared().launch_locks.model("ssd_budget_gb").?.set);
 
-    model_settings.launch_locks = .{};
+    model_settings.shared().launch_locks = .{};
     cli_flags.pinLaunchFlags(.{ .ctx_size = 0, .kv_quant = null, .mtp = null, .vision = null, .models_dir = null, .no_update_check = false, .weight_budget_tenths = 405 });
-    try testing.expect(!model_settings.launch_locks.model("memory_budget_gb").?.set);
-    try testing.expectEqualStrings("40.5", model_settings.launch_locks.model("weight_budget_gb").?.text());
-    try testing.expectEqualStrings("--weight-budget-gb 40.5", model_settings.launch_locks.model("ssd_budget_gb").?.text());
+    try testing.expect(!model_settings.shared().launch_locks.model("memory_budget_gb").?.set);
+    try testing.expectEqualStrings("40.5", model_settings.shared().launch_locks.model("weight_budget_gb").?.text());
+    try testing.expectEqualStrings("--weight-budget-gb 40.5", model_settings.shared().launch_locks.model("ssd_budget_gb").?.text());
 
-    model_settings.launch_locks = .{};
+    model_settings.shared().launch_locks = .{};
     cli_flags.pinLaunchFlags(.{ .ctx_size = 0, .kv_quant = null, .mtp = null, .vision = null, .models_dir = null, .no_update_check = false, .ssd_budget_bytes = 40 << 30 });
-    try testing.expect(!model_settings.launch_locks.model("memory_budget_gb").?.set);
-    try testing.expectEqualStrings("40", model_settings.launch_locks.model("ssd_budget_gb").?.text());
-    try testing.expectEqualStrings("--ssd-budget-gb 40", model_settings.launch_locks.model("weight_budget_gb").?.text());
+    try testing.expect(!model_settings.shared().launch_locks.model("memory_budget_gb").?.set);
+    try testing.expectEqualStrings("40", model_settings.shared().launch_locks.model("ssd_budget_gb").?.text());
+    try testing.expectEqualStrings("--ssd-budget-gb 40", model_settings.shared().launch_locks.model("weight_budget_gb").?.text());
+}
+
+test "format corpus: one-shot thinking reaches served templates and effort budgets" {
+    const request_policy = @import("request_policy.zig");
+    const think_tags = @import("think_tags.zig");
+    const chat_mod = @import("chat.zig");
+    try test_note.needArchs(&.{"qwen4"});
+    const a = std.testing.allocator;
+    const families = .{
+        .{ "qwen4_exp", @embedFile("fixtures/qwen38_flash_next_chat_template.jinja") },
+    };
+    inline for (families) |family| {
+        var choices = std.ArrayList(cli.Think).empty;
+        defer choices.deinit(a);
+        try choices.appendSlice(a, &.{ .model_default, .on });
+        for (effort_mod.effortArms(family[0]).?) |arm| try choices.append(a, .{ .effort = arm.effort });
+        for (choices.items) |think| {
+            const body = try cli.buildPromptBody(a, "  literal prompt\n", think, .{});
+            defer a.free(body);
+            const parsed = try std.json.parseFromSlice(std.json.Value, a, body, .{});
+            defer parsed.deinit();
+            const root = parsed.value.object;
+            const effort = try request_policy.parseReasoningEffort(root, false, effort_mod.effortArms(family[0]));
+            const enable = request_policy.resolveEnableThinking(request_policy.ThinkRequest.fromChat(try request_policy.checkedOf(.chat, root)), effort, true);
+            try std.testing.expectEqual(think != .effort or think.effort != .off, enable);
+            if (think == .effort) {
+                try std.testing.expectEqual(@as(i32, switch (think.effort) {
+                    .low => 2048,
+                    .medium => 8192,
+                    else => -1,
+                }), effort.?.budget);
+            }
+            var cc: chat_mod.ChatConfig = .{ .chat_template = family[1], .bos_token = null, .eos_token = null, .add_bos_token = false, .allocator = a };
+            const rendered = try chat_mod.renderChatTemplate(a, &.{.{ .role = "user", .content = root.get("messages").?.array.items[0].object.get("content").?.string }}, &cc, null, null, enable, if (effort) |e| e.effort else null, false);
+            defer a.free(rendered);
+            try std.testing.expect(std.mem.indexOf(u8, rendered, "literal prompt") != null);
+            try std.testing.expectEqual(enable, think_tags.promptTailOpensThink(rendered));
+            if (think == .effort and think.effort == .xhigh)
+                try std.testing.expect(std.mem.indexOf(u8, rendered, "Reasoning effort is set to xhigh.") != null);
+        }
+    }
 }

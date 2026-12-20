@@ -1298,8 +1298,8 @@ test "read: a shutdown answers a request still arriving with the shutdown error,
 }
 
 test "read: a chunked body of carriage returns alone stops at the request cap" {
-    const previous = server_state.max_request_bytes.swap(4096, .monotonic);
-    defer server_state.max_request_bytes.store(previous, .monotonic);
+    const previous = server_state.shared().max_request_bytes.swap(4096, .monotonic);
+    defer server_state.shared().max_request_bytes.store(previous, .monotonic);
     const r = try readAgainst(.{ .sent = chunked_head, .flood = "\r", .limit_ms = 30_000, .wait_ms = 3000 });
     defer freeRead(r);
     if (!r.returned or r.len != null or !(std.mem.startsWith(u8, r.reply, "HTTP/1.1 400 ") or std.mem.startsWith(u8, r.reply, "HTTP/1.1 413 "))) {
@@ -1457,8 +1457,8 @@ test "read: a HEAD refused by the reader (431, 413, 503 at a shutdown) carries n
     var bad: usize = 0;
     const big = try headOfSize(a, "HEAD /health HTTP/1.1\r\n", "", 17_000);
     defer a.free(big);
-    const previous = server_state.max_request_bytes.swap(4096, .monotonic);
-    defer server_state.max_request_bytes.store(previous, .monotonic);
+    const previous = server_state.shared().max_request_bytes.swap(4096, .monotonic);
+    defer server_state.shared().max_request_bytes.store(previous, .monotonic);
     for ([_]struct { what: []const u8, o: ReadOpts }{
         .{ .what = "431", .o = .{ .sent = big, .limit_ms = 1000 } },
         .{ .what = "413", .o = .{ .sent = "HEAD /v1/models HTTP/1.1\r\nContent-Length: 999999\r\n\r\n", .limit_ms = 1000 } },
@@ -1500,8 +1500,8 @@ test "ws: a message of exactly the cap, its last fragment empty, is read, never 
 
 test "read: chunk-size lines (extensions) count toward the request cap, so raw bytes stop near it" {
     const a = std.testing.allocator;
-    const previous = server_state.max_request_bytes.swap(4096, .monotonic);
-    defer server_state.max_request_bytes.store(previous, .monotonic);
+    const previous = server_state.shared().max_request_bytes.swap(4096, .monotonic);
+    defer server_state.shared().max_request_bytes.store(previous, .monotonic);
     // Each chunk: an 80-byte size line (1 data byte and an extension), its byte, CRLF: 85 raw bytes per decoded byte.
     const chunk = "1;" ++ @as([78]u8, @splat('e')) ++ "\r\nA\r\n";
     var sent: std.ArrayList(u8) = .empty;
@@ -1637,8 +1637,8 @@ test "read: a chunked body of exactly the cap is read whatever its chunk size" {
     // smallest server.max_request_mb.
     const a = std.testing.allocator;
     const cap: usize = 1 << 20;
-    const previous = server_state.max_request_bytes.swap(cap, .monotonic);
-    defer server_state.max_request_bytes.store(previous, .monotonic);
+    const previous = server_state.shared().max_request_bytes.swap(cap, .monotonic);
+    defer server_state.shared().max_request_bytes.store(previous, .monotonic);
     var bad: usize = 0;
     for ([_]usize{ 4096, 128, 64, 32, 16, 1 }) |chunk| {
         const sent = try chunkedBodyOf(a, chunked_head, cap - chunked_head.len, chunk);
@@ -1656,8 +1656,8 @@ test "read: a chunked body of exactly the cap is read whatever its chunk size" {
 test "read: a small chunked body in 1-byte chunks, far under the cap, is read" {
     // A 1 KiB body under a 4 KiB cap: the cap is on the decoded body (docs/server-http-apis.md).
     const a = std.testing.allocator;
-    const previous = server_state.max_request_bytes.swap(4096, .monotonic);
-    defer server_state.max_request_bytes.store(previous, .monotonic);
+    const previous = server_state.shared().max_request_bytes.swap(4096, .monotonic);
+    defer server_state.shared().max_request_bytes.store(previous, .monotonic);
     var bad: usize = 0;
     for ([_]usize{ 1024, 2048 }) |n| {
         const sent = try chunkedBodyOf(a, chunked_head, n, 1);
@@ -1940,8 +1940,8 @@ test "chunked decoder: an unterminated trailer line trips FramingOverAllowance a
 
 test "readRequest: chunked head exceeding max_request_bytes is refused 413 and expired head deadline stalls immediately" {
     const t = std.testing;
-    const prev_max = server_state.max_request_bytes.swap(32, .monotonic);
-    defer _ = server_state.max_request_bytes.swap(prev_max, .monotonic);
+    const prev_max = server_state.shared().max_request_bytes.swap(32, .monotonic);
+    defer _ = server_state.shared().max_request_bytes.swap(prev_max, .monotonic);
 
     // Chunked head > max_request_bytes (32) must be refused 413 even for an empty 0-byte body.
     {
@@ -2087,7 +2087,7 @@ fn readWholeRequestForTest(wire: []const u8) !WholeRead {
     const head_out = try readHeadWithin(t.allocator, &conn, &hdr_buf, 1000);
     const outcome: ReadOutcome = switch (head_out) {
         .head => |h| blk: {
-            const o = try readBodyWithinLimit(t.allocator, &conn, h, 1000, server_state.max_request_bytes.load(.monotonic));
+            const o = try readBodyWithinLimit(t.allocator, &conn, h, 1000, server_state.shared().max_request_bytes.load(.monotonic));
             if (o == .request) t.allocator.free(o.request.buf);
             break :blk o;
         },

@@ -1,5 +1,6 @@
 const std = @import("std");
 const log = @import("log.zig");
+const shared_cell = @import("shared_cell.zig");
 const arch_chat = @import("arch/chat.zig");
 const arch_meta = @import("arch/meta.zig");
 const testing = std.testing;
@@ -9,8 +10,18 @@ const testing = std.testing;
 /// `high`/`max` to `xhigh` and Qwen4 `medium` to `high` and `max` to `xhigh`.
 pub const Effort = enum { off, on, minimal, low, medium, high, xhigh, max };
 
-/// Explicit --think default for serving, CLI and later model loads.
-pub var think_effort_flag: ?Effort = null;
+pub const SharedState = struct {
+    /// Explicit --think default for serving, CLI and later model loads.
+    think_effort_flag: ?Effort = null,
+    builtin_arms_buf: [all_families.len]Arms = @splat(.{}),
+    builtin_arms_ready: std.atomic.Value(bool) = .init(false),
+    store_lock: std.atomic.Mutex = .unlocked,
+    store: [all_families.len]Edits = @splat(.{}),
+};
+pub const state_cell = shared_cell.Shared(SharedState, "effort_state", .{});
+pub inline fn shared() *SharedState {
+    return state_cell.get();
+}
 
 /// The arm `--think` selects on this arch from its served table; null leaves the model on its own default.
 pub fn thinkFlagArm(model_type: []const u8) ?EffortArm {
@@ -19,7 +30,7 @@ pub fn thinkFlagArm(model_type: []const u8) ?EffortArm {
 }
 
 pub fn thinkFlagArmIn(snap: *const Snapshot, model_type: []const u8) ?EffortArm {
-    const e = think_effort_flag orelse return null;
+    const e = shared().think_effort_flag orelse return null;
     const arms = servedArmsIn(snap, model_type) orelse return null;
     return armForWord(arms.slice(), @tagName(e));
 }
@@ -201,15 +212,13 @@ pub fn builtin(f: Family) Table {
     return f.spec().table;
 }
 
-var builtin_arms_buf: [all_families.len]Arms = @splat(.{});
-var builtin_arms_ready: std.atomic.Value(bool) = .init(false);
-
 fn builtinArms() *const [all_families.len]Arms {
-    if (!builtin_arms_ready.load(.acquire)) {
-        for (families) |f| builtin_arms_buf[@backingInt(f)] = builtin(f).offeredArms();
-        builtin_arms_ready.store(true, .release);
+    const st = shared();
+    if (!st.builtin_arms_ready.load(.acquire)) {
+        for (families) |f| st.builtin_arms_buf[@backingInt(f)] = builtin(f).offeredArms();
+        st.builtin_arms_ready.store(true, .release);
     }
-    return &builtin_arms_buf;
+    return &st.builtin_arms_buf;
 }
 
 /// The built-in offered arms; null = an inherited arch: its effort words keep `responses.effortBudget`.
@@ -470,33 +479,34 @@ pub fn sectionName(buf: []u8, f: Family) []const u8 {
 
 // ── The served tables ──
 
-var store_lock: std.atomic.Mutex = .unlocked;
-var store: [all_families.len]Edits = @splat(.{});
-
 fn lockStore() void {
-    while (!store_lock.tryLock()) std.atomic.spinLoopHint();
+    const st = shared();
+    while (!st.store_lock.tryLock()) std.atomic.spinLoopHint();
 }
 
 /// Makes `edits` the family's table from the next request on; the caller has checked it (`servable`).
 pub fn publish(f: Family, edits: Edits) void {
+    const st = shared();
     lockStore();
-    defer store_lock.unlock();
-    store[@backingInt(f)] = edits;
+    defer st.store_lock.unlock();
+    st.store[@backingInt(f)] = edits;
 }
 
 pub fn publishedEdits(f: Family) Edits {
+    const st = shared();
     lockStore();
-    defer store_lock.unlock();
-    return store[@backingInt(f)];
+    defer st.store_lock.unlock();
+    return st.store[@backingInt(f)];
 }
 
 /// Every family's edits in one read: a request resolves against one table throughout while a save publishes another.
 pub const Snapshot = [all_families.len]Edits;
 
 pub fn snapshot() Snapshot {
+    const st = shared();
     lockStore();
-    defer store_lock.unlock();
-    return store;
+    defer st.store_lock.unlock();
+    return st.store;
 }
 
 pub fn table(f: Family) Table {
@@ -801,10 +811,10 @@ test "effort table: a published table reaches the next lookup, and a reset bring
 
 test "effort table: --think picks its word from the served table" {
     if (!Family.qwen4_exp.built()) return;
-    const saved = think_effort_flag;
-    defer think_effort_flag = saved;
+    const saved = shared().think_effort_flag;
+    defer shared().think_effort_flag = saved;
     defer publish(.qwen4_exp, .{});
-    think_effort_flag = .high;
+    shared().think_effort_flag = .high;
     // Not offered: the old fold serves it at xhigh.
     try testing.expectEqual(Effort.xhigh, thinkFlagArm("qwen4_exp").?.effort);
     var e: Edits = .{};

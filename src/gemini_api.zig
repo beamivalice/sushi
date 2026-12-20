@@ -831,12 +831,12 @@ const GeminiFixture = struct {
         f.lm.tokenize_cache = tokenize_cache_mod.TokenizeCache.init(a, 4);
 
         f.sch = scheduler_mod.submitTestScheduler(a, 4);
-        f.prev_sch = server_state.global_scheduler;
-        server_state.global_scheduler = &f.sch;
+        f.prev_sch = server_state.shared().global_scheduler;
+        server_state.shared().global_scheduler = &f.sch;
     }
 
     fn deinit(f: *GeminiFixture) void {
-        server_state.global_scheduler = f.prev_sch;
+        server_state.shared().global_scheduler = f.prev_sch;
         f.sch.deinitCleanupQueueForTest();
         f.sch.pending.deinit(testing.allocator);
         f.sch.prefilling.deinit(testing.allocator);

@@ -33,8 +33,15 @@ pub fn check(arena: std.mem.Allocator, tree: *const Ast, report: rule.Report) !v
     };
     t = 2;
     while (t < first_test) : (t += 1) {
-        if (tree.tokenTag(t) != .identifier or tree.tokenTag(t - 1) != .period or tree.tokenTag(t - 2) != .identifier) continue;
-        if (!std.mem.eql(u8, tree.tokenSlice(t - 2), "server_state")) continue;
+        if (tree.tokenTag(t) != .identifier or tree.tokenTag(t - 1) != .period) continue;
+        const is_direct = tree.tokenTag(t - 2) == .identifier and std.mem.eql(u8, tree.tokenSlice(t - 2), "server_state");
+        const is_shared = t >= 6 and
+            tree.tokenTag(t - 2) == .r_paren and
+            tree.tokenTag(t - 3) == .l_paren and
+            tree.tokenTag(t - 4) == .identifier and std.mem.eql(u8, tree.tokenSlice(t - 4), "shared") and
+            tree.tokenTag(t - 5) == .period and
+            tree.tokenTag(t - 6) == .identifier and std.mem.eql(u8, tree.tokenSlice(t - 6), "server_state");
+        if (!is_direct and !is_shared) continue;
         const field = tree.tokenSlice(t);
         const hit = for (globals) |g| {
             if (std.mem.eql(u8, field, g)) break true;

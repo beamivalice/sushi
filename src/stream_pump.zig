@@ -159,7 +159,7 @@ pub fn submitSurfaceSlot(
 
     const slot_ve = ve_local;
     ve_local = null;
-    const sch = server_state.global_scheduler.?;
+    const sch = server_state.shared().global_scheduler.?;
     return submitStreamSlot(sch, job.tok, .{
         .request_id = job.request_id,
         .model = job.lm,
@@ -218,7 +218,7 @@ pub fn runNonStreaming(
     ve_local = null;
     return generation_stream.nonStreamingViaScheduler(
         allocator,
-        server_state.global_scheduler.?,
+        server_state.shared().global_scheduler.?,
         job.lm,
         job.tok,
         job.prompt_ids,
@@ -261,7 +261,7 @@ pub fn runSurfaceStream(
     sink: anytype,
 ) !PumpResult {
     const SinkT = @TypeOf(sink.*);
-    const sch = server_state.global_scheduler.?;
+    const sch = server_state.shared().global_scheduler.?;
     var submitted = try submitSurfaceSlot(stream, job, cfg.log_spec_label);
     defer submitted.deinit(allocator, sch);
 
@@ -310,7 +310,7 @@ pub fn runRawTokenPump(
     const SinkT = @TypeOf(sink.*);
     const has_idle_progress = comptime @hasDecl(SinkT, "onIdleProgress");
     const has_token_progress = comptime @hasDecl(SinkT, "onTokenProgress");
-    const sch = server_state.global_scheduler.?;
+    const sch = server_state.shared().global_scheduler.?;
     var submitted = try submitSurfaceSlot(stream, job, "streaming");
     defer submitted.deinit(allocator, sch);
 

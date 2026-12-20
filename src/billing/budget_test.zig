@@ -1865,16 +1865,16 @@ test "canTailAliasNow rejects sibling static ledger with unseen==0 and sibling n
     const registry_mod = @import("../model_registry.zig");
     const ledger_mod = @import("ledger.zig");
     const GiB: u64 = 1 << 30;
-    const saved_reg = server_state.global_registry;
+    const saved_reg = server_state.shared().global_registry;
     const saved_cb = bills_server_state.shared().other_ready_arena_fn;
     defer {
         bills_server_state.shared().other_ready_arena_fn = saved_cb;
-        server_state.global_registry = saved_reg;
+        server_state.shared().global_registry = saved_reg;
     }
 
     const reg = try registry_mod.ModelRegistry.init(testing.allocator, testing.io, null, 4, 0, null);
     defer reg.deinit();
-    server_state.global_registry = reg;
+    server_state.shared().global_registry = reg;
     bills_server_state.shared().other_ready_arena_fn = server_state.otherReadyArenaHoldsShared;
 
     var cfg: ModelConfig = .{
@@ -2258,7 +2258,7 @@ test "P0-1: effectiveCeilingForConfig handles single off-ledger, co-resident off
     const saved_cache = gpu_mem.shared().cache_bytes_override;
     const saved_engine_free = gpu_mem.shared().engine_free_override;
     const saved_free = status_mod.shared().available_mem_override;
-    const saved_reg = server_state.global_registry;
+    const saved_reg = server_state.shared().global_registry;
     const saved_off_cb = bills_server_state.shared().off_ledger_resident_bytes_fn;
     defer {
         bills_machine.wiredLimitMbOverride().* = saved_wired;
@@ -2268,7 +2268,7 @@ test "P0-1: effectiveCeilingForConfig handles single off-ledger, co-resident off
         gpu_mem.shared().engine_free_override = saved_engine_free;
         status_mod.shared().available_mem_override = saved_free;
         bills_server_state.shared().off_ledger_resident_bytes_fn = saved_off_cb;
-        server_state.global_registry = saved_reg;
+        server_state.shared().global_registry = saved_reg;
     }
 
     bills_machine.wiredLimitMbOverride().* = 0;
@@ -2299,7 +2299,7 @@ test "P0-1: effectiveCeilingForConfig handles single off-ledger, co-resident off
     // (b2) Co-resident off-ledger model beside another off-ledger sibling in ModelRegistry (35 GiB)
     const reg = try registry_mod.ModelRegistry.init(t.allocator, t.io, null, 4, 0, null);
     defer reg.deinit();
-    server_state.global_registry = reg;
+    server_state.shared().global_registry = reg;
     bills_server_state.shared().off_ledger_resident_bytes_fn = server_state.offLedgerResidentBytes;
     const sib_entry = try reg.registerStub("sib-off", "/tmp/sib-off", 35 * GiB);
     var sib_off_cfg = ModelConfig{ .model_type = "qwen4_exp" };

@@ -2320,6 +2320,23 @@ test "slot: finalizeSlotOnce preserves heldExclusive, record_held/may_continue, 
     }
 }
 
+/// Shared dummy `LoadedModel` for host-tier unit tests that construct a `Slot` via `initForTest`.
+pub fn testSlotModel() *LoadedModel {
+    const One = struct {
+        var model: LoadedModel = undefined;
+        var ready: bool = false;
+    };
+    if (!One.ready) {
+        One.model.id = "";
+        One.model.path = "";
+        One.model.config = null;
+        One.model.handle = null;
+        One.model.prefix_cache = null;
+        One.ready = true;
+    }
+    return &One.model;
+}
+
 test "slot: installRespelledPrompt replaces prompt and media coordinates without leaking" {
     const a = testing.allocator;
     var model = hostTestModel();

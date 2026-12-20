@@ -100,7 +100,7 @@ pub fn mtpCapable(lm: *LoadedModel) bool {
 
 /// The id of the request a handler has just read, which its log lines carry from the `POST` line on.
 pub fn takeRequestId() u64 {
-    const sch = server_state.global_scheduler orelse return 0;
+    const sch = server_state.shared().global_scheduler orelse return 0;
     return sch.takeRequestId();
 }
 
@@ -231,7 +231,7 @@ pub fn checkAttentionMemory(
     // matching `vision_queue.EncodeRun.step` so oversized images/videos return HTTP 400 rather than failing mid-stream.
     if (media) |d| {
         var media_fault = static_bill.offLedgerMediaFault(config, d);
-        if (media_fault != null) if (server_state.global_scheduler) |sch| {
+        if (media_fault != null) if (server_state.shared().global_scheduler) |sch| {
             while (media_fault != null) {
                 const gone = sch.unloadLruIdleModel(if (model) |m| m.id else "") orelse break;
                 log.info("  media encode does not fit: unloaded idle model {s} ({d} MB)\n", .{ gone.id, gone.bytes / (1024 * 1024) });
@@ -269,11 +269,11 @@ pub fn checkAttentionMemory(
         });
         return true;
     }
-    if (needed > available) if (server_state.global_scheduler) |sch| {
+    if (needed > available) if (server_state.shared().global_scheduler) |sch| {
         var unloading = IdleUnloadFit{ .sch = sch, .model = model, .bill = &bill, .config = config, .prompt_ids = prompt_ids, .max_tokens = max_tokens, .kv_override = kv_override, .unchunked_prefill = unchunked_prefill, .enable_mtp = enable_mtp };
         if (bills.fitAfterUnloadingIdle(&bill, &unloading, IdleUnloadFit.unloadOne)) return true;
     };
-    if (bill.needed > bill.available) if (server_state.global_scheduler) |sch| {
+    if (bill.needed > bill.available) if (server_state.shared().global_scheduler) |sch| {
         const live = slot_admission.liveHold(sch);
         if (live.requests > 0 and bill.fitsOnceAlone(live.bytes)) {
             const u = bills_refusal.Mem.unitOf(bill.needed, bill.available +| bill.evictionCredit() +| live.bytes);
@@ -525,9 +525,9 @@ test "admission: a prompt that fits once the running requests finish waits in th
     sch.registry = reg;
     sch.mtp = null;
     sch.digest_mu = .init;
-    const prev_sch = server_state.global_scheduler;
-    defer server_state.global_scheduler = prev_sch;
-    server_state.global_scheduler = &sch;
+    const prev_sch = server_state.shared().global_scheduler;
+    defer server_state.shared().global_scheduler = prev_sch;
+    server_state.shared().global_scheduler = &sch;
 
     const gib: u64 = 1 << 30;
     const Need = struct {
@@ -741,89 +741,4 @@ test "currentGpuMemoryCeiling and off-ledger checkAttentionMemory treat unread a
     defer wire.deinit();
     const prompt = [_]u32{ 1, 2, 3, 4 };
     try t.expect(try checkAttentionMemory(a, &wire.conn, &prompt, 16, &cfg, null, false, null, false, false, null));
-}
-
-test "respellPrompt trims max_tokens to preserve HTTP-admitted reach below effective_ctx" {
-    const t = std.testing;
-    const a = t.allocator;
-    const GiB: u64 = 1 << 30;
-    const tokenizer_mod = @import("text/tokenizer.zig");
-    const prefix_cache = @import("prefix_cache.zig");
-
-    var byte_map: [256]u21 = undefined;
-    for (0..256) |b| byte_map[b] = @intCast(b);
-    var tok: tokenizer_mod.Tokenizer = undefined;
-    tok = .{
-        .vocab = std.StringHashMap(u32).init(a),
-        .id_to_token = std.AutoHashMap(u32, []const u8).init(a),
-        .merge_ranks = @TypeOf(tok.merge_ranks).init(a),
-        .allocator = a,
-        .special_tokens = std.StringHashMap(u32).init(a),
-        .byte_to_unicode = byte_map,
-        .unicode_to_byte = std.AutoHashMap(u21, u8).init(a),
-        .bos_id = null,
-        .eos_id = null,
-        .parsed_json = null,
-        .borrowed_strings = true,
-    };
-    defer tok.deinit();
-    for (0..256) |b| try tok.unicode_to_byte.put(@intCast(b), @intCast(b));
-
-    try tok.id_to_token.put(1, "a");
-    try tok.id_to_token.put(2, "b");
-    try tok.id_to_token.put(3, "ab");
-    try tok.id_to_token.put(4, "c");
-    try tok.id_to_token.put(99, "<|im_end|>");
-    try tok.special_tokens.put("<|im_end|>", 99);
-
-    var cfg = model_mod.ModelConfig{ .model_type = "qwen4_exp", .max_position_embeddings = 4096, .pinned_context = 4096 };
-    var hc = prefix_cache.HotPrefixCache.initWithMem(a, 4, 1 * GiB);
-    try hc.entries.append(a, .{
-        .id = 1,
-        .tokens = try a.dupe(u32, &.{ 1, 2, 1, 2, 1, 2, 99 }),
-        .has_tools = false,
-        .snapshot = .{ .entries = &.{}, .step = 7, .allocator = a, .config = .dense },
-        .last_used = 1,
-        .quant_config = .dense,
-        .kv_bytes = 1024,
-        .checkout = null,
-    });
-    var lm: LoadedModel = undefined;
-    lm.id = "respell-test";
-    lm.config = &cfg;
-    lm.handle = null;
-    lm.tokenizer = &tok;
-    lm.prefix_cache = hc;
-    defer {
-        if (lm.prefix_cache) |*p| p.deinit();
-        lm.prefix_cache = null;
-    }
-
-    // 1. Prompt grows 5 -> 8 tokens with max_tokens=10 (admitted reach 15): max_tokens trims 10 -> 7 so reach stays 15.
-    const slot = try scheduler_mod.Slot.init(a, t.io, &cfg, .{
-        .prompt_ids = &.{ 3, 3, 3, 99, 4 },
-        .sampling = .{},
-        .eos_token_ids = &.{},
-        .max_tokens = 10,
-        .model = &lm,
-    }, .dense);
-    defer slot.deinit();
-    const admitted_reach = slot.full_prompt.len + slot.max_tokens;
-    @import("scheduler/queue_ops.zig").respellPrompt(slot);
-    try t.expectEqual(@as(usize, 8), slot.full_prompt.len);
-    try t.expectEqual(@as(u32, 7), slot.max_tokens);
-    try t.expectEqual(admitted_reach, slot.full_prompt.len + slot.max_tokens);
-
-    // 2. When prompt growth (+3) would consume all of max_tokens (3), respell is abandoned so at least 1 token remains.
-    const tight = try scheduler_mod.Slot.init(a, t.io, &cfg, .{
-        .prompt_ids = &.{ 3, 3, 3, 99, 4 },
-        .sampling = .{},
-        .eos_token_ids = &.{},
-        .max_tokens = 3,
-        .model = &lm,
-    }, .dense);
-    defer tight.deinit();
-    @import("scheduler/queue_ops.zig").respellPrompt(tight);
-    try t.expectEqual(@as(usize, 5), tight.full_prompt.len);
-    try t.expectEqual(@as(u32, 3), tight.max_tokens);
 }

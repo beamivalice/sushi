@@ -243,7 +243,7 @@ fn resetLaunchGlobals() void {
     runtime_state.shared().shutdown_requested.store(false, .release);
     runtime_state.shared().max_concurrent = 0;
     runtime_state.shared().max_concurrent_flag = null;
-    model_settings.launch_locks = .{};
+    model_settings.shared().launch_locks = .{};
 }
 
 fn start(o: *const abi.Open, captured_err: *[]const u8) !*State {
@@ -304,7 +304,7 @@ fn holdOpen(st: *State) void {
 }
 
 fn describe(st: *State, info: *abi.Info) !void {
-    const sch = server_state.global_scheduler orelse return error.NoScheduler;
+    const sch = server_state.shared().global_scheduler orelse return error.NoScheduler;
     const lm = try sch.ensureLoaded("", null);
     defer sch.release(lm);
     const config = lm.config.?;
@@ -426,7 +426,7 @@ fn drive(req: *Req) void {
         _ = req.emit(.{ .kind = .finished, .reason = .cancelled });
         return;
     }
-    const sch = server_state.global_scheduler orelse return fail(req, error.NoScheduler, .{ 0, 0 });
+    const sch = server_state.shared().global_scheduler orelse return fail(req, error.NoScheduler, .{ 0, 0 });
     const lm = sch.ensureLoaded("", null) catch |err| return fail(req, err, .{ 0, 0 });
     defer sch.release(lm);
     if (req.cancelled.load(.acquire)) {

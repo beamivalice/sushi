@@ -115,7 +115,7 @@ fn cacheRoot(allocator: std.mem.Allocator) ![]u8 {
 }
 
 pub fn handleList(allocator: std.mem.Allocator, stream: *http_conn.Conn) !void {
-    const registry = server_state.global_registry orelse {
+    const registry = server_state.shared().global_registry orelse {
         try http_conn.sendErrorResponse(allocator, stream, "503 Service Unavailable", "internal_error", http.not_ready_message, 503);
         return;
     };
@@ -165,7 +165,7 @@ pub fn parseScope(name: []const u8) ?Scope {
 }
 
 pub fn handleClear(allocator: std.mem.Allocator, stream: *http_conn.Conn, request_body: []const u8) !void {
-    const sch = server_state.global_scheduler orelse {
+    const sch = server_state.shared().global_scheduler orelse {
         try http_conn.sendErrorResponse(allocator, stream, "503 Service Unavailable", "internal_error", http.not_ready_message, 503);
         return;
     };

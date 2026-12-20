@@ -203,6 +203,56 @@ MEDIA_IMPL_FILES = (
     "src/media_unit.zig",
 )
 
+SERVER_API_IMPL_FILES = (
+    "src/settings_api.zig",
+    "src/responses_api.zig",
+    "src/models_api.zig",
+    "src/chat_completions.zig",
+    "src/anthropic.zig",
+    "src/gemini_api.zig",
+    "src/webui.zig",
+    "src/server_api_exports.zig",
+    "src/server_api_backend.zig",
+    "src/server_api_unit.zig",
+)
+
+SERVER_API_FORBIDDEN_HOST_PREFIXES = (
+    "src/mcp/",
+    "src/sushibar/",
+    "src/sushibar_main.zig",
+    "src/server.zig",
+    "src/cli",
+    "src/main",
+    "src/completions.zig",
+    "src/launch.zig",
+    "src/update.zig",
+    "src/pack_update.zig",
+    "src/loop_download.zig",
+    "src/downloads.zig",
+    "src/repl_",
+    "src/workspace_fs.zig",
+    "src/web_tools.zig",
+    "src/zcode_launch.zig",
+    "src/host_exports.zig",
+    "src/host_backend.zig",
+    "src/host_unit.zig",
+)
+
+SERVER_API_FORBIDDEN_ENGINE_FILES = (
+    "src/scheduler.zig",
+    "src/scheduler/inference_loop.zig",
+    "src/scheduler/decode_tick.zig",
+    "src/scheduler/model_lifecycle.zig",
+    "src/scheduler/queue_ops.zig",
+    "src/scheduler/test_harness.zig",
+    "src/model_load.zig",
+    "src/model_load/weights.zig",
+    "src/model_load/streaming.zig",
+    "src/model_load/warmup.zig",
+    "src/model_load/cooler_lifecycle.zig",
+    "src/model_load/prefix_attach.zig",
+)
+
 
 def _is_webp_impl(path):
     return path.startswith("src/webp/")
@@ -368,10 +418,26 @@ def _allow_media(path):
     return True
 
 
-def _allow_engine(path):
+def _allow_server_api(path):
     if path in COMMON_LEAVES:
         return True
     if path in ENGRAM_IMPL_FILES or path in MEDIA_IMPL_FILES or path == "src/vision_common.zig" or _is_webp_impl(path):
+        return False
+    if path == "src/arch/registry.zig":
+        return False
+    if path.startswith(ARCH_PREFIXES) or path.startswith(ARCH_KERNEL_PREFIXES):
+        return False
+    if _matches_any(path, SERVER_API_FORBIDDEN_HOST_PREFIXES):
+        return False
+    if path in SERVER_API_FORBIDDEN_ENGINE_FILES:
+        return False
+    return True
+
+
+def _allow_engine(path):
+    if path in COMMON_LEAVES:
+        return True
+    if path in ENGRAM_IMPL_FILES or path in MEDIA_IMPL_FILES or path in SERVER_API_IMPL_FILES or path == "src/vision_common.zig" or _is_webp_impl(path):
         return False
     if path.startswith(ARCH_PREFIXES) or path.startswith(ARCH_KERNEL_PREFIXES):
         return False
@@ -381,7 +447,7 @@ def _allow_engine(path):
 
 
 def _allow_host(path):
-    if path in ENGRAM_IMPL_FILES or path in MEDIA_IMPL_FILES or path == "src/vision_common.zig" or _is_webp_impl(path):
+    if path in ENGRAM_IMPL_FILES or path in MEDIA_IMPL_FILES or path in SERVER_API_IMPL_FILES or path == "src/vision_common.zig" or _is_webp_impl(path):
         return False
     if path.startswith(ARCH_PREFIXES) or path.startswith(ARCH_KERNEL_PREFIXES):
         return False
@@ -479,6 +545,11 @@ UNITS = {
         "allow": _allow_media,
         "target_note": "isolated media + vision + vision_queue + webp unit (Wave 3B)",
     },
+    "server_api": {
+        "root": "src/server_api_unit.zig",
+        "allow": _allow_server_api,
+        "target_note": "isolated HTTP/WebUI API handlers unit (Wave 3C)",
+    },
     "engine": {
         "root": "src/engine_unit.zig",
         "allow": _allow_engine,
@@ -509,6 +580,7 @@ UNIT_ORDER = (
     "bento_mistral5",
     "engram",
     "media",
+    "server_api",
     "engine",
     "host",
 )

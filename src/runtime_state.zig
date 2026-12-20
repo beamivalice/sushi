@@ -23,6 +23,8 @@ pub const DEFAULT_DISK_WRITER_PERMIT_BYTES: u64 = 1024 * 1024 * 1024;
 pub const SSM_CHECKPOINT_STRIDE_DEFAULT: u32 = 256;
 pub const WIRED_LIMIT_MARGIN_BYTES: u64 = @as(u64, model_settings.default_wired_margin_gib) << 30;
 pub const STATIC_WIRED_LIMIT_MARGIN_BYTES: u64 = @as(u64, model_settings.default_static_wired_margin_gib) << 30;
+/// Runaway-thinking watchdog: single-turn thinking budget (UTF-8 bytes) for native MCP workers.
+pub const default_thinking_watchdog_chars: usize = 64_000;
 
 const no_server_cache_file = std.math.maxInt(u32);
 const no_max_concurrent_file = std.math.maxInt(u32);
@@ -102,6 +104,9 @@ pub const SharedState = struct {
     skip_mem_preflight: std.atomic.Value(bool) = .init(false),
     prefill_decode_share: f32 = sched_policy.PREFILL_DECODE_SHARE_DEFAULT,
     prefill_decode_share_explicit: bool = false,
+    thinking_watchdog_chars: std.atomic.Value(usize) = .init(default_thinking_watchdog_chars),
+    /// Bumped every time a model becomes `.ready`; readers compare against the value they last acted on.
+    model_load_generation: std.atomic.Value(u64) = .init(0),
 };
 
 pub const state_cell = shared_cell.Shared(SharedState, "runtime_state", .{});

@@ -32,6 +32,36 @@ pub const experimental_warning = "warning: looped reasoning is an experimental f
 /// Download lifecycle state surfaced on `/v1/settings`, `/v1/models`, and `/props` `loop` metadata.
 pub const DownloadState = enum { idle, downloading, verifying, failed };
 
+/// Origin of a model's active loop configuration (launch flag, per-model setting, or default).
+pub const Source = enum { flag, model, default };
+
+/// Arch-neutral looped-decoder metadata exposed in `/props` `settings.loop`, `/v1/models` `meta.loop`, and `/v1/settings`.
+pub const LoopProps = struct {
+    supported: bool = false,
+    exit_supported: bool = false,
+    baked_available: bool = false,
+    active: bool = false,
+    depth: u32 = 1,
+    trained_passes: u32 = 1,
+    default_depth: u32 = 0,
+    cd_omega: f32 = 0,
+    default_cd_omega: f32 = 0,
+    cd_ref: CdRef = .prev,
+    exit_cos: f32 = default_exit_cos,
+    source: Source = .default,
+    download_repo: ?[]const u8 = null,
+    download_bytes: u64 = 0,
+    download_blocked_reason: ?[]const u8 = null,
+    download_state: DownloadState = .idle,
+    download_bytes_done: u64 = 0,
+    download_error: SmallText(256) = .{},
+    installed_version: SmallText(64) = .{},
+    installed_fingerprint: SmallText(64) = .{},
+    latest_version: SmallText(64) = .{},
+    latest_fingerprint: SmallText(64) = .{},
+    update_available: bool = false,
+};
+
 /// Fixed-capacity inline text buffer so `LoopProps` stays a trivially copyable value type with zero heap ownership.
 pub fn SmallText(comptime cap: usize) type {
     return struct {

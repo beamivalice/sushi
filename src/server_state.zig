@@ -2,12 +2,12 @@
 //! scheduler read. Written before `serve` accepts a connection unless a field says otherwise.
 const std = @import("std");
 const io_util = @import("io_util.zig");
+const shared_cell = @import("shared_cell.zig");
 const runtime_state = @import("runtime_state.zig");
 const model_settings = @import("model_settings.zig");
 const scheduler_mod = @import("scheduler/state.zig");
 const model_registry_mod = @import("model_registry.zig");
 const vision_queue = @import("media_state.zig");
-const mcp_http_server = @import("mcp/http_server.zig");
 const model_mod = @import("model.zig");
 const expectError = @import("test_expect.zig").expectError;
 
@@ -49,14 +49,14 @@ pub const wiredMarginBytes = runtime_state.wiredMarginBytes;
 pub const staticWiredMarginBytes = runtime_state.staticWiredMarginBytes;
 
 pub fn liveSchedulerLaunch(out: *runtime_state.LiveSchedulerLaunch) callconv(.c) bool {
-    const sch = global_scheduler orelse return false;
+    const sch = shared().global_scheduler orelse return false;
     out.* = .{ .mtp = sch.mtp, .kv_quant = sch.kv_quant, .io = sch.io };
     return true;
 }
 
 pub fn otherReadyArenaHoldsShared(cfg_ptr: *const anyopaque) callconv(.c) bool {
     const config: *const model_mod.ModelConfig = @ptrCast(@alignCast(cfg_ptr));
-    if (global_registry) |reg| {
+    if (shared().global_registry) |reg| {
         if (reg.mutex.tryLock()) {
             defer reg.mutex.unlock(reg.io);
             var it = reg.entries.valueIterator();
@@ -76,30 +76,74 @@ pub fn otherReadyArenaHoldsShared(cfg_ptr: *const anyopaque) callconv(.c) bool {
 }
 
 pub fn offLedgerResidentBytes() callconv(.c) u64 {
-    const reg = global_registry orelse return 0;
+    const reg = shared().global_registry orelse return 0;
     return reg.off_ledger_resident_bytes.load(.acquire);
 }
 
-/// Contended cross-connection completion ID counter isolated from read-mostly server globals.
-pub var completion_id_counter: std.atomic.Value(i64) align(std.atomic.cache_line) = .init(0);
+const board_unset_u8: u8 = std.math.maxInt(u8);
+const board_unset_u16: u16 = std.math.maxInt(u16);
 
-/// The cap in bytes on an HTTP request and a WebSocket message. The settings API changes it while serving; each reads it once.
-pub var max_request_bytes: std.atomic.Value(usize) align(std.atomic.cache_line) = .init(@as(usize, model_settings.default_max_request_mb) << 20);
+/// Process-wide server state shared across `host.o` and `server_api.o` via `shared_cell.Shared`.
+pub const SharedState = struct {
+    /// Contended cross-connection completion ID counter isolated from read-mostly server globals.
+    completion_id_counter: std.atomic.Value(i64) align(std.atomic.cache_line) = .init(0),
+    /// The cap in bytes on an HTTP request and a WebSocket message. The settings API changes it while serving; each reads it once.
+    max_request_bytes: std.atomic.Value(usize) align(std.atomic.cache_line) = .init(@as(usize, model_settings.default_max_request_mb) << 20),
+    /// `server.continue_after_thought`: a reply whose turn ends inside its thought is continued once after its closed think
+    /// block. The settings API changes it while serving; each request reads it once, at its turn's end.
+    continue_after_thought: std.atomic.Value(bool) = .init(true),
+    /// Tool-call ARGUMENT auto-correct (`--no-tool-autocorrect` turns it off).
+    g_tool_autocorrect: bool = true,
+    /// Continuous-batching scheduler (always non-null in serve mode).
+    global_scheduler: ?*scheduler_mod.Scheduler = null,
+    /// Model registry (always non-null in serve mode).
+    global_registry: ?*ModelRegistry = null,
+    /// Type-erased `*mcp_http_server.HttpMcpServer` published by `cli_serve.prepareServeEnv` when `--mcp-port` is active.
+    global_mcp_server_ptr: ?*anyopaque = null,
+    /// Effective active workspace root of the running MCP listener (read-only after startup).
+    mcp_root: ?[]const u8 = null,
+    /// True when `--mcp-root` was explicitly passed on the CLI, locking `server.board.workspace_root`.
+    mcp_root_locked: bool = false,
+    /// Optional `--fast-model <id>` launch flag; outranks `server.board.fast_model` when set.
+    fast_model_flag: ?[]const u8 = null,
+    board_enabled_file: std.atomic.Value(u8) = .init(board_unset_u8),
+    board_compact_pct_file: std.atomic.Value(u8) = .init(board_unset_u8),
+    board_max_turns_file: std.atomic.Value(u16) = .init(board_unset_u16),
+    board_access_file: std.atomic.Value(u8) = .init(board_unset_u8),
+    board_fast_model_mu: std.Io.Mutex = .init,
+    board_fast_model_buf: [@import("flag_value.zig").MAX_FAST_MODEL_BYTES]u8 = undefined,
+    board_fast_model_len: usize = 0,
+    http_awaiting_readers: std.atomic.Value(u32) = .init(0),
+};
 
-pub fn setMaxRequestMb(value: ?u32) void {
-    max_request_bytes.store(@as(usize, value orelse model_settings.default_max_request_mb) << 20, .monotonic);
+pub const state_cell = shared_cell.Shared(SharedState, "server_state", .{});
+pub inline fn shared() *SharedState {
+    return state_cell.get();
 }
 
-/// `server.continue_after_thought`: a reply whose turn ends inside its thought is continued once after its closed think
-/// block. The settings API changes it while serving; each request reads it once, at its turn's end.
-var continue_after_thought = std.atomic.Value(bool).init(true);
+pub fn globalMcpServer(comptime T: type) ?*T {
+    const p = shared().global_mcp_server_ptr orelse return null;
+    return @ptrCast(@alignCast(p));
+}
+
+pub fn setGlobalMcpServer(ptr: ?*anyopaque) void {
+    shared().global_mcp_server_ptr = ptr;
+}
+
+pub fn boardActive() bool {
+    return shared().global_mcp_server_ptr != null;
+}
+
+pub fn setMaxRequestMb(value: ?u32) void {
+    shared().max_request_bytes.store(@as(usize, value orelse model_settings.default_max_request_mb) << 20, .monotonic);
+}
 
 pub fn setContinueAfterThought(on: bool) void {
-    continue_after_thought.store(on, .monotonic);
+    shared().continue_after_thought.store(on, .monotonic);
 }
 
 pub fn continueAfterThought() bool {
-    return continue_after_thought.load(.monotonic);
+    return shared().continue_after_thought.load(.monotonic);
 }
 
 /// Optional global API key (`--api-key`). When set, every NON-LOOPBACK request
@@ -132,16 +176,6 @@ pub var g_api_key_strict: bool = false;
 /// When both `--api-key` and `--admin-key` are set, inference routes accept either
 /// key while admin routes require `--admin-key`.
 pub var g_admin_key: ?[]const u8 = null;
-
-/// Tool-call ARGUMENT auto-correct. When true (default), parsed tool-call
-/// arguments are coerced to the types the request's tool schema declares
-/// (`tool_schema.coerceToolArgsToSchema` — e.g. Python's `False` → JSON `false`, an
-/// `edits` array shipped as a string → a real array). `--no-tool-autocorrect`
-/// turns it OFF: arguments pass through exactly as the model emitted them (still
-/// valid JSON — the parse-repair + safety net always run; this gates ONLY the
-/// schema-type coercion, the opinionated layer). Off means a weak model's
-/// mistyped value reaches the client verbatim, which strict clients reject.
-pub var g_tool_autocorrect: bool = true;
 
 /// The bind `serve` listens on; `/v1/update` checks the page's Origin against it.
 pub var listen_host: []const u8 = default_host;
@@ -209,119 +243,83 @@ pub fn ownLocalHost() ?[]const u8 {
     }
 }
 
-/// Plan 01 Phase 2 — continuous-batching scheduler. Always non-null in
-/// serve mode (set by `serve()`); null only before `serve()` runs. Every
-/// inference request handler routes through this; the scheduler's
-/// inference thread is the single mlx-call site.
-pub var global_scheduler: ?*scheduler_mod.Scheduler = null;
-
-/// Plan 05 — model registry. Always non-null in serve mode (set by
-/// `serve()`); handleConnection resolves `model` body fields against this
-/// per request via `ensureLoaded`/`release`.
-pub var global_registry: ?*ModelRegistry = null;
-
-/// Optional loopback HTTP MCP server + centralized message board (`--mcp-port`).
-/// Published by `cli_serve.prepareServeEnv` before `serve()` starts accepting connections,
-/// and cleared by `ServeEnv.deinit` after `serve()` has drained all connection threads.
-pub var global_mcp_server: ?*mcp_http_server.HttpMcpServer = null;
-
-/// Effective active workspace root of the running MCP listener (CLI `--mcp-root`, saved
-/// `server.board.workspace_root`, or auto-created `~/.sushi/workspace`; null when MCP is off).
-/// Read-only after startup.
-pub var mcp_root: ?[]const u8 = null;
-
 /// Explicit `--mcp-root <dir>` CLI flag value (null when not passed on the command line).
 pub var mcp_root_flag: ?[]const u8 = null;
 
-/// True when `--mcp-root` was explicitly passed on the CLI, locking `server.board.workspace_root`.
-pub var mcp_root_locked: bool = false;
-
-/// Optional `--fast-model <id>` launch flag; outranks `server.board.fast_model` when set.
-pub var fast_model_flag: ?[]const u8 = null;
-
-const board_unset_u8: u8 = std.math.maxInt(u8);
-const board_unset_u16: u16 = std.math.maxInt(u16);
-var board_enabled_file = std.atomic.Value(u8).init(board_unset_u8);
-var board_compact_pct_file = std.atomic.Value(u8).init(board_unset_u8);
-var board_max_turns_file = std.atomic.Value(u16).init(board_unset_u16);
-var board_access_file = std.atomic.Value(u8).init(board_unset_u8);
-var board_fast_model_mu: std.Io.Mutex = .init;
-var board_fast_model_buf: [@import("flag_value.zig").MAX_FAST_MODEL_BYTES]u8 = undefined;
-var board_fast_model_len: usize = 0;
-
 pub fn setBoardEnabled(on: ?bool) void {
-    board_enabled_file.store(if (on) |v| @intFromBool(v) else board_unset_u8, .monotonic);
+    shared().board_enabled_file.store(if (on) |v| @intFromBool(v) else board_unset_u8, .monotonic);
 }
 
-/// True when the MCP Board listener is running in this process (`global_mcp_server != null`),
+/// True when the MCP Board listener is running in this process (`boardActive()`),
 /// or when no listener is bound yet, reflects persisted `server.board.enabled`.
 pub fn boardEnabled() bool {
-    if (global_mcp_server != null) return true;
-    const v = board_enabled_file.load(.monotonic);
+    if (boardActive()) return true;
+    const v = shared().board_enabled_file.load(.monotonic);
     return if (v == board_unset_u8) model_settings.default_board_enabled else v != 0;
 }
 
 pub fn setBoardDefaultCompactPct(pct: ?u8) void {
-    board_compact_pct_file.store(pct orelse board_unset_u8, .monotonic);
+    shared().board_compact_pct_file.store(pct orelse board_unset_u8, .monotonic);
 }
 
 pub fn boardDefaultCompactPct() u8 {
-    const v = board_compact_pct_file.load(.monotonic);
+    const v = shared().board_compact_pct_file.load(.monotonic);
     return if (v == board_unset_u8) model_settings.default_board_compact_pct else v;
 }
 
 pub fn setBoardDefaultMaxTurns(turns: ?u16) void {
-    board_max_turns_file.store(turns orelse board_unset_u16, .monotonic);
+    shared().board_max_turns_file.store(turns orelse board_unset_u16, .monotonic);
 }
 
 pub fn boardDefaultMaxTurns() u16 {
-    const v = board_max_turns_file.load(.monotonic);
+    const v = shared().board_max_turns_file.load(.monotonic);
     return if (v == board_unset_u16) model_settings.default_board_max_turns else v;
 }
 
-pub const default_thinking_watchdog_chars = @import("mcp/sse_client.zig").MAX_THINKING_CHARS_PER_TURN;
-const worker_types = @import("mcp/worker_types.zig");
+pub const default_thinking_watchdog_chars = runtime_state.default_thinking_watchdog_chars;
 
 pub fn setBoardThinkingWatchdogChars(chars: ?usize) void {
-    worker_types.thinking_watchdog_chars.store(chars orelse default_thinking_watchdog_chars, .monotonic);
+    runtime_state.shared().thinking_watchdog_chars.store(chars orelse default_thinking_watchdog_chars, .monotonic);
 }
 
 pub fn boardThinkingWatchdogChars() usize {
-    return worker_types.thinking_watchdog_chars.load(.monotonic);
+    return runtime_state.shared().thinking_watchdog_chars.load(.monotonic);
 }
 
 pub fn setBoardDefaultAccess(access: ?model_settings.BoardAccess) void {
-    board_access_file.store(if (access) |a| @backingInt(a) else board_unset_u8, .monotonic);
+    shared().board_access_file.store(if (access) |a| @backingInt(a) else board_unset_u8, .monotonic);
 }
 
 pub fn boardDefaultAccess() model_settings.BoardAccess {
-    const v = board_access_file.load(.monotonic);
+    const v = shared().board_access_file.load(.monotonic);
     return if (v == @backingInt(model_settings.BoardAccess.full_access)) .full_access else .read_only;
 }
 
 pub fn setBoardFastModelFile(io: std.Io, id: ?[]const u8) void {
-    board_fast_model_mu.lockUncancelable(io);
-    defer board_fast_model_mu.unlock(io);
+    const st = shared();
+    st.board_fast_model_mu.lockUncancelable(io);
+    defer st.board_fast_model_mu.unlock(io);
     if (id) |s| {
-        const n = @min(s.len, board_fast_model_buf.len);
-        @memcpy(board_fast_model_buf[0..n], s[0..n]);
-        board_fast_model_len = n;
+        const n = @min(s.len, st.board_fast_model_buf.len);
+        @memcpy(st.board_fast_model_buf[0..n], s[0..n]);
+        st.board_fast_model_len = n;
     } else {
-        board_fast_model_len = 0;
+        st.board_fast_model_len = 0;
     }
 }
 
 pub fn boardFastModelFile(io: std.Io, out_buf: *[@import("flag_value.zig").MAX_FAST_MODEL_BYTES]u8) ?[]const u8 {
-    board_fast_model_mu.lockUncancelable(io);
-    defer board_fast_model_mu.unlock(io);
-    if (board_fast_model_len == 0) return null;
-    @memcpy(out_buf[0..board_fast_model_len], board_fast_model_buf[0..board_fast_model_len]);
-    return out_buf[0..board_fast_model_len];
+    const st = shared();
+    st.board_fast_model_mu.lockUncancelable(io);
+    defer st.board_fast_model_mu.unlock(io);
+    if (st.board_fast_model_len == 0) return null;
+    @memcpy(out_buf[0..st.board_fast_model_len], st.board_fast_model_buf[0..st.board_fast_model_len]);
+    return out_buf[0..st.board_fast_model_len];
 }
 
 /// Effective configured fast model ID (`--fast-model` launch flag > `server.board.fast_model`), or null if unset.
 pub fn configuredFastModel(io: std.Io, out_buf: *[@import("flag_value.zig").MAX_FAST_MODEL_BYTES]u8) ?[]const u8 {
-    if (fast_model_flag) |f| if (f.len > 0) return f;
+    if (shared().fast_model_flag) |f| if (f.len > 0) return f;
     return boardFastModelFile(io, out_buf);
 }
 
@@ -338,10 +336,16 @@ pub fn applyBoardSettings(io: std.Io, board: model_settings.Board) void {
 /// Edit chip then switches them for itself.
 pub var g_web_edit: bool = false;
 
-// Numeric slot diagnostics cross to error mapping only on this connection's thread.
-pub threadlocal var slot_memory_context_refusal: ?model_registry_mod.MemoryContextRefusal = null;
-pub threadlocal var slot_media_refusal: ?vision_queue.MediaRefusal = null;
-pub threadlocal var slot_forward_refusal: ?@import("forward_refusal.zig").Text = null;
+/// Numeric slot diagnostics cross to error mapping only on this connection's thread.
+pub const SlotRefusals = struct {
+    memory_context: ?model_registry_mod.MemoryContextRefusal = null,
+    media: ?vision_queue.MediaRefusal = null,
+    forward: ?@import("forward_refusal.zig").Text = null,
+};
+pub const refusal_tls = shared_cell.SharedThreadLocal(SlotRefusals, "server_state_refusal", .{});
+pub inline fn slotRefusals() *SlotRefusals {
+    return refusal_tls.get();
+}
 
 /// Pure cadence policy for the background gauge sampler: 2 s ticks while work or scrapes are active,
 /// parking at 0 wakeups/s once idle and unscraped.
@@ -719,9 +723,9 @@ test "server_state isolates completion_id_counter from read-mostly server global
     const t = std.testing;
     const cl = std.atomic.cache_line;
 
-    const cid_addr = @intFromPtr(&completion_id_counter);
+    const cid_addr = @intFromPtr(&shared().completion_id_counter);
     const shut_addr = @intFromPtr(&runtime_state.shared().shutdown_requested);
-    const max_req_addr = @intFromPtr(&max_request_bytes);
+    const max_req_addr = @intFromPtr(&shared().max_request_bytes);
 
     try t.expectEqual(@as(usize, 0), cid_addr % cl);
     try t.expectEqual(@as(usize, 0), shut_addr % cl);

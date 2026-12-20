@@ -46,6 +46,8 @@ const moe_gqmv = @import("moe_gqmv.zig");
 const setting_source = @import("setting_source.zig");
 const settings_resolve = @import("settings_resolve.zig");
 const model_settings = @import("model_settings.zig");
+const model_discovery = @import("model_discovery.zig");
+const effort = @import("effort.zig");
 const runtime_state = @import("runtime_state.zig");
 const model = @import("model.zig");
 const model_weights = @import("model_weights.zig");
@@ -86,6 +88,7 @@ const mtp_group_planner = @import("mtp_group_planner.zig");
 const mtp_policy = @import("mtp_policy.zig");
 const mtp_round = @import("mtp_round.zig");
 const reply_tags = @import("reply_tags.zig");
+const tool_calls = @import("tool_calls.zig");
 const control_plane = @import("scheduler/control_plane.zig");
 const spec_types = @import("spec_types.zig");
 
@@ -136,6 +139,8 @@ pub const cells = .{
     setting_source.config_overrides_cell,
     settings_resolve.state_cell,
     model_settings.state_cell,
+    model_discovery.stub_meta_cache_cell,
+    effort.state_cell,
     runtime_state.state_cell,
     model.state_cell,
     model_weights.state_cell,
@@ -181,6 +186,7 @@ pub const cells = .{
     mtp_policy.state_cell,
     mtp_round.state_cell,
     reply_tags.work_tls,
+    tool_calls.tls_cell,
     control_plane.state_cell,
     spec_types.state_cell,
 };

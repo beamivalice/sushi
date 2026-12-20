@@ -133,9 +133,9 @@ fn loopTrimmedIds(ids: []const u32, start: ?usize) []const u32 {
 /// A slot that errored reports why: the MLX error latch's `error.OutOfMemory` is a memory
 /// failure the operator can act on. One helper for the three slot-drain sites.
 fn slotFailure(slot: *scheduler_mod.Slot) anyerror {
-    server_state.slot_memory_context_refusal = slot.memory_context_refusal;
-    server_state.slot_media_refusal = slot.media_refusal;
-    server_state.slot_forward_refusal = slot.forward_refusal;
+    server_state.slotRefusals().memory_context = slot.memory_context_refusal;
+    server_state.slotRefusals().media = slot.media_refusal;
+    server_state.slotRefusals().forward = slot.forward_refusal;
     if (slot.shutdown_cancelled.load(.acquire)) return error.ServerShutdown;
     if (slot.errorNameIs("MediaRefused")) return error.MediaRefused;
     // A pre-prefill admission refusal is not an abandoned generation: the client gets a 400.
@@ -183,12 +183,12 @@ pub const GenErrorWire = struct {
 /// non-streaming arms; streaming arms wrote a bare `server_error` into an SSE frame, so agents
 /// never saw the actionable 400/503. The unknown arm keeps the error name at a mapped 500.
 pub fn mapGenerationError(allocator: std.mem.Allocator, err: anyerror) !GenErrorWire {
-    const context_refusal = server_state.slot_memory_context_refusal;
-    server_state.slot_memory_context_refusal = null;
-    const media_refusal = server_state.slot_media_refusal;
-    server_state.slot_media_refusal = null;
-    const forward_refusal = server_state.slot_forward_refusal;
-    server_state.slot_forward_refusal = null;
+    const context_refusal = server_state.slotRefusals().memory_context;
+    server_state.slotRefusals().memory_context = null;
+    const media_refusal = server_state.slotRefusals().media;
+    server_state.slotRefusals().media = null;
+    const forward_refusal = server_state.slotRefusals().forward;
+    server_state.slotRefusals().forward = null;
     var said: std.Io.Writer.Allocating = .init(allocator);
     defer said.deinit();
     var wire: GenErrorWire = switch (err) {
@@ -345,9 +345,9 @@ pub const ErrorSurface = union(enum) {
 /// `message` ride the surface's terminal `error` event.
 pub fn sendGenerationError(allocator: std.mem.Allocator, stream: *Conn, err: anyerror, surface: ErrorSurface) !void {
     if (stream.write_state.err != null or stream.peer_gone or err == error.WriteFailed) {
-        server_state.slot_memory_context_refusal = null;
-        server_state.slot_media_refusal = null;
-        server_state.slot_forward_refusal = null;
+        server_state.slotRefusals().memory_context = null;
+        server_state.slotRefusals().media = null;
+        server_state.slotRefusals().forward = null;
         return;
     }
     const w = try mapGenerationError(allocator, err);
@@ -1505,7 +1505,7 @@ test "a request refused for memory with no text of its own gets the actions that
 test "a prefill chunk refused mid-request for memory answers 503 with the arch's whole text, not the admission refusal" {
     const text = "This prompt ran out of GPU memory partway through its prefill.\nIts 2048-token chunk, tokens 4096 to 6144, needs 5.00 GB, and the free memory with every expert-cache pool the prefill can borrow holds 4.50 GB: about 0.5 GB short. The chunks before it ran.\nTo serve it:\n- Lower --prefill-chunk-max to 1024, or the model's prefill chunk max in Settings: a narrower chunk needs less memory at this length.\n- Retry when other requests finish or other apps quit: the memory they hold comes back.\n- Shorten the prompt to 4096 tokens or fewer: the chunks up to there fit.";
     forward_refusal_mod.record(text);
-    server_state.slot_forward_refusal = forward_refusal_mod.take();
+    server_state.slotRefusals().forward = forward_refusal_mod.take();
     const a = std.testing.allocator;
     const w = try mapGenerationError(a, error.PrefillChunkDoesNotFit);
     defer w.deinit(a);
@@ -1802,7 +1802,7 @@ test "formatChatUsage: prompt_tokens_details.cached_tokens always present (llmpr
 
 test "a slot the transient cap failed answers a named 503, not the memory 503" {
     const t = std.testing;
-    var slot = scheduler_mod.Slot.initForTest(std.testing.io, std.testing.allocator, @import("scheduler/test_harness.zig").testSlotModel());
+    var slot = scheduler_mod.Slot.initForTest(std.testing.io, std.testing.allocator, scheduler_mod.slot_mod.testSlotModel());
     slot.bindCtxForTest();
     slot.io = t.io;
     slot.out_mu = .init;
@@ -2023,7 +2023,7 @@ fn expectSettledAfterEarlyStop(published: u32) !void {
     var sch = scheduler_mod.Scheduler.initForTest(std.testing.io, std.testing.allocator);
     sch.io = io;
     sch.queue_mu = .init;
-    var slot = scheduler_mod.Slot.initForTest(std.testing.io, std.testing.allocator, @import("scheduler/test_harness.zig").testSlotModel());
+    var slot = scheduler_mod.Slot.initForTest(std.testing.io, std.testing.allocator, scheduler_mod.slot_mod.testSlotModel());
     slot.bindCtxForTest();
     slot.io = io;
     slot.allocator = a;
@@ -2065,7 +2065,7 @@ test "a streamed stop reports the tokens it delivered, not the speculative block
     var sch = scheduler_mod.Scheduler.initForTest(std.testing.io, std.testing.allocator);
     sch.io = io;
     sch.queue_mu = .init;
-    var slot = scheduler_mod.Slot.initForTest(std.testing.io, std.testing.allocator, @import("scheduler/test_harness.zig").testSlotModel());
+    var slot = scheduler_mod.Slot.initForTest(std.testing.io, std.testing.allocator, scheduler_mod.slot_mod.testSlotModel());
     slot.bindCtxForTest();
     slot.io = io;
     slot.allocator = a;
@@ -2125,7 +2125,7 @@ test "a reply the cancel API ends mid-decode says cancelled and counts the token
         var sch = scheduler_mod.Scheduler.initForTest(std.testing.io, std.testing.allocator);
         sch.io = io;
         sch.queue_mu = .init;
-        var slot = scheduler_mod.Slot.initForTest(std.testing.io, std.testing.allocator, @import("scheduler/test_harness.zig").testSlotModel());
+        var slot = scheduler_mod.Slot.initForTest(std.testing.io, std.testing.allocator, scheduler_mod.slot_mod.testSlotModel());
         slot.bindCtxForTest();
         slot.io = io;
         slot.allocator = a;
@@ -2186,7 +2186,7 @@ test "a non-stream early stop reads usage and timing only after the tick that pu
 test "StreamingTokenStream.finalize clears cached_tokens when a request ends mid-prefill before prompt_tokens is set" {
     const a = std.testing.allocator;
     var sch = scheduler_mod.Scheduler.initForTest(std.testing.io, a);
-    var slot = scheduler_mod.Slot.initForTest(std.testing.io, a, @import("scheduler/test_harness.zig").testSlotModel());
+    var slot = scheduler_mod.Slot.initForTest(std.testing.io, a, scheduler_mod.slot_mod.testSlotModel());
     slot.io = std.testing.io;
     slot.out_mu = .init;
     slot.out_cond = .init;
@@ -2619,7 +2619,7 @@ test "a max_kv_tokens refusal answers 400 with the cap and the request's reserva
     const line = "This request reserves 9000 tokens (prompt 8000 + max_tokens 1000), above the model's max_kv_tokens 4096; lower the prompt or max_tokens, or raise max_kv_tokens";
     text.len = line.len;
     @memcpy(text.buf[0..line.len], line);
-    server_state.slot_forward_refusal = text;
+    server_state.slotRefusals().forward = text;
     const t = std.testing;
     const w = try mapGenerationError(t.allocator, error.PrefillDoesNotFit);
     defer w.deinit(t.allocator);
@@ -2651,7 +2651,7 @@ test "drainSlotTokens tags client-disconnect cancel lines with req=N" {
     Conn.init(&conn, .{ .socket = .{ .handle = sv[0], .address = undefined } }, std.testing.io);
     _ = std.c.close(sv[1]); // peer disconnects after accept
 
-    var slot = scheduler_mod.Slot.initForTest(std.testing.io, a, @import("scheduler/test_harness.zig").testSlotModel());
+    var slot = scheduler_mod.Slot.initForTest(std.testing.io, a, scheduler_mod.slot_mod.testSlotModel());
     defer slot.out_buf.deinit(a);
     slot.request_id = 42;
     slot.pushToken(7);
@@ -2837,14 +2837,14 @@ test "a queued stream gets SSE comments while it waits and its events are the sa
 test "a media encode refused after the restore reaches the client with the text and status it was given" {
     const a = std.testing.allocator;
     var refused = vision_queue.MediaRefusal.init(false, "needs ~9 MB, ~1 MB is available", .{});
-    server_state.slot_media_refusal = refused;
+    server_state.slotRefusals().media = refused;
     const wire = try mapGenerationError(a, error.MediaRefused);
     defer wire.deinit(a);
     try std.testing.expectEqual(@as(u32, 400), wire.code);
     try std.testing.expectEqualStrings("needs ~9 MB, ~1 MB is available", wire.message);
-    try std.testing.expectEqual(@as(?vision_queue.MediaRefusal, null), server_state.slot_media_refusal);
+    try std.testing.expectEqual(@as(?vision_queue.MediaRefusal, null), server_state.slotRefusals().media);
     refused.server_error = true;
-    server_state.slot_media_refusal = refused;
+    server_state.slotRefusals().media = refused;
     const failed = try mapGenerationError(a, error.MediaRefused);
     defer failed.deinit(a);
     try std.testing.expectEqual(@as(u32, 500), failed.code);
@@ -2873,12 +2873,12 @@ test "Sushi quant memory request refusal prices the actual KV width and MTP, and
     const message = try bills_mod.memoryContextRefusalMessage(std.testing.allocator, refusal);
     defer std.testing.allocator.free(message);
     try std.testing.expect(std.mem.indexOf(u8, message, "Maximum context: 64000 tokens") != null);
-    server_state.slot_memory_context_refusal = refusal;
+    server_state.slotRefusals().memory_context = refusal;
     const wire = try mapGenerationError(std.testing.allocator, error.PrefillDoesNotFit);
     defer wire.deinit(std.testing.allocator);
     try std.testing.expectEqual(@as(u32, 400), wire.code);
     try std.testing.expect(std.mem.indexOf(u8, wire.message, "Maximum context: 64000 tokens") != null);
-    try std.testing.expectEqual(@as(?model_registry_mod.MemoryContextRefusal, null), server_state.slot_memory_context_refusal);
+    try std.testing.expectEqual(@as(?model_registry_mod.MemoryContextRefusal, null), server_state.slotRefusals().memory_context);
     const bare = try mapGenerationError(std.testing.allocator, error.PrefillDoesNotFit);
     defer bare.deinit(std.testing.allocator);
     try std.testing.expectEqualStrings(PREFILL_NOFIT_MSG, bare.message);
@@ -3273,10 +3273,10 @@ test "sendGenerationError writes nothing on WriteFailed, write_state.err, or pee
                 if (case == .peer_gone) conn.peer_gone = true;
 
                 // Seed threadlocal refusal latches to confirm early return also clears them cleanly.
-                server_state.slot_media_refusal = .{ .server_error = false };
+                server_state.slotRefusals().media = .{ .server_error = false };
                 const err: anyerror = if (case == .write_failed) error.WriteFailed else error.GenerationFailed;
                 try sendGenerationError(a, conn, err, surface);
-                try t.expectEqual(@as(?vision_queue.MediaRefusal, null), server_state.slot_media_refusal);
+                try t.expectEqual(@as(?vision_queue.MediaRefusal, null), server_state.slotRefusals().media);
 
                 _ = std.c.close(sv[0]);
                 var buf: [1024]u8 = undefined;

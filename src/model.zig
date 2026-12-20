@@ -154,7 +154,7 @@ pub const LoadOverrides = struct {
 /// stamped on `ModelConfig`. Pure value type with no owned heap allocations (`spec.dir` borrows
 /// launch argv when set), so `ModelConfig.snapshot()` and `ModelConfig.deinit()` stay trivial.
 pub const LoopConfig = struct {
-    pub const Source = enum { flag, model, default };
+    pub const Source = loop_spec.Source;
 
     /// Resolved launch + per-model `LoopSpec`, stamped at load.
     spec: loop_spec.LoopSpec = .{},

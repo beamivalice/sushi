@@ -325,7 +325,7 @@ pub fn completeIds(allocator: std.mem.Allocator, lm: *LoadedModel, ids: []const 
     const enable_mtp = request_admission.admitMtpForCtx(spec_request.mtp, ids.len);
     const spec = request_admission.requestSpecModes(enable_mtp, request_admission.mtpCapable(lm), sampling);
 
-    return generation_stream.nonStreamingViaScheduler(allocator, server_state.global_scheduler.?, lm, tok, ids, ids, request_policy.clampMaxTokens(max_tokens, true, ids.len, effective_ctx), sampling, requestEosSlice(config, req), 0, false, false, spec.use_drafter, spec.use_mtp, spec_request.allow_batch_mtp, request_admission.getTimeoutNs(), null, &.{}, request_parse.requestCacheKey(root), request_parse.parseKvQuantOverride(root), null, .{ .stops = &.{}, .completion_skip_special = true, .keep_ids = true }, null, null);
+    return generation_stream.nonStreamingViaScheduler(allocator, server_state.shared().global_scheduler.?, lm, tok, ids, ids, request_policy.clampMaxTokens(max_tokens, true, ids.len, effective_ctx), sampling, requestEosSlice(config, req), 0, false, false, spec.use_drafter, spec.use_mtp, spec_request.allow_batch_mtp, request_admission.getTimeoutNs(), null, &.{}, request_parse.requestCacheKey(root), request_parse.parseKvQuantOverride(root), null, .{ .stops = &.{}, .completion_skip_special = true, .keep_ids = true }, null, null);
 }
 
 fn handleNonStreamingCompletion(
@@ -409,7 +409,7 @@ fn handleNonStreamingCompletion(
             timings: []const u8,
         ) (std.Io.Writer.Error || std.mem.Allocator.Error)!void {
             try jw.beginObject();
-            try jw.fieldPrintStr("id", "cmpl-{d}", .{io_util.nextCompletionId(&server_state.completion_id_counter, io_util.nowMs(io))});
+            try jw.fieldPrintStr("id", "cmpl-{d}", .{io_util.nextCompletionId(&server_state.shared().completion_id_counter, io_util.nowMs(io))});
             try jw.fieldStr("object", "text_completion");
             try jw.fieldInt("created", io_util.nowSecs(io));
             try jw.fieldInnerEscaped("model", model_name);
@@ -729,7 +729,7 @@ fn handleStreamingCompletion(
     skip_special: bool,
     include_usage: bool,
 ) !void {
-    const cmpl_id = io_util.nextCompletionId(&server_state.completion_id_counter, io_util.nowMs(stream.io));
+    const cmpl_id = io_util.nextCompletionId(&server_state.shared().completion_id_counter, io_util.nowMs(stream.io));
     const created_ts = io_util.nowSecs(stream.io);
     var timer = Stopwatch.init(stream.io);
 
@@ -1120,9 +1120,9 @@ test "completions return_progress keeps cache <= processed <= total and stays mo
         sch.prefilling.deinit(a);
         sch.decoding.deinit(a);
     }
-    const prev_sch = server_state.global_scheduler;
-    server_state.global_scheduler = &sch;
-    defer server_state.global_scheduler = prev_sch;
+    const prev_sch = server_state.shared().global_scheduler;
+    server_state.shared().global_scheduler = &sch;
+    defer server_state.shared().global_scheduler = prev_sch;
 
     const Driver = struct {
         sch: *scheduler_mod.Scheduler,
@@ -1603,9 +1603,9 @@ test "handleStreamingCompletion catches WriteFailed mid-stream, cancels slot, an
         sch.prefilling.deinit(a);
         sch.decoding.deinit(a);
     }
-    const prev_sch = server_state.global_scheduler;
-    server_state.global_scheduler = &sch;
-    defer server_state.global_scheduler = prev_sch;
+    const prev_sch = server_state.shared().global_scheduler;
+    server_state.shared().global_scheduler = &sch;
+    defer server_state.shared().global_scheduler = prev_sch;
 
     const Driver = struct {
         sch: *scheduler_mod.Scheduler,

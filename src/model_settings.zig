@@ -168,10 +168,15 @@ pub const SharedState = struct {
     preserve_thinking_flag: ?bool = null,
     /// `--vision` (true) / `--no-vision` (false); null = neither given.
     vision_flag: ?bool = null,
+    write_mu: std.Io.Mutex = .init,
+    launch_locks: LaunchLocks = .{},
 };
 pub const state_cell = shared_cell.Shared(SharedState, "model_settings_state", .{});
 pub inline fn shared() *SharedState {
     return state_cell.get();
+}
+pub inline fn launchLocks() *LaunchLocks {
+    return &shared().launch_locks;
 }
 /// The most `--expert-cache-bias` / `expert_cache_bias` takes, in the router's own score units.
 pub const expert_cache_bias_max = settings_schema.expert_cache_bias_max;
@@ -1255,15 +1260,13 @@ pub const Edit = struct {
     value: ?std.json.Value,
 };
 
-var write_mu: std.Io.Mutex = .init;
-
 /// Held by an edit that reads the file, merges into it and writes it (`writeSectionsLocked`), so no other write lands between.
 pub fn lockWrites(io: std.Io) void {
-    write_mu.lockUncancelable(io);
+    shared().write_mu.lockUncancelable(io);
 }
 
 pub fn unlockWrites(io: std.Io) void {
-    write_mu.unlock(io);
+    shared().write_mu.unlock(io);
 }
 
 pub const SectionEdits = struct {
@@ -1665,7 +1668,6 @@ pub const LaunchLocks = struct {
     }
 };
 
-pub var launch_locks: LaunchLocks = .{};
 
 test "model_settings: the editor accepts exactly the values the loader applies" {
     const t = std.testing;
@@ -2053,7 +2055,7 @@ test "model_settings: server.skip_mem_preflight is a boolean read from the file,
     var bad = try parse(t.allocator, "{\"server\":{\"skip_mem_preflight\":1}}");
     defer bad.deinit();
     try t.expectEqual(@as(?bool, null), server(&bad).skip_mem_preflight);
-    try t.expect(!launch_locks.skip_mem_preflight.set);
+    try t.expect(!launchLocks().skip_mem_preflight.set);
 }
 
 test "model_settings: the memory check is skipped when the flag is given or the file says so, and the flag is never overridden" {

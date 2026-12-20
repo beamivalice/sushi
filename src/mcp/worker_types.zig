@@ -4,8 +4,12 @@ const std = @import("std");
 const workspace_fs = @import("../workspace_fs.zig");
 const worker_log = @import("worker_log.zig");
 
-/// Process-wide Board setting sampled once per native worker turn.
-pub var thinking_watchdog_chars: std.atomic.Value(usize) = .init(@import("sse_client.zig").MAX_THINKING_CHARS_PER_TURN);
+const runtime_state = @import("../runtime_state.zig");
+
+/// Process-wide Board setting sampled once per native worker turn (backed by `runtime_state.state_cell`).
+pub inline fn thinkingWatchdogChars() *std.atomic.Value(usize) {
+    return &runtime_state.shared().thinking_watchdog_chars;
+}
 
 pub const MAX_RECENT_EVENTS: usize = 64;
 pub const MAX_EVENT_FIELD_BYTES: usize = 160;

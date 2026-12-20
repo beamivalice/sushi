@@ -19,8 +19,8 @@ const request_parse = @import("request_parse.zig");
 const request_arm = @import("request_arm.zig");
 const request_admission = @import("request_admission.zig");
 const web_tools = @import("web_tools.zig");
-const webui = @import("webui.zig");
-const chat_completions = @import("chat_completions.zig");
+const server_api_call = @import("server_api_call.zig");
+const server_api_types = @import("server_api_types.zig");
 const arch_flags = @import("arch/flags.zig");
 const arch_serve = @import("arch/handle.zig");
 const arch_media = @import("arch/media.zig");
@@ -44,11 +44,8 @@ const err_name = @import("err_name.zig");
 const Tokenizer = tokenizer_mod.Tokenizer;
 const ModelRegistry = model_registry_mod.ModelRegistry;
 const LoadedModel = model_registry_mod.LoadedModel;
-const anthropic = @import("anthropic.zig");
 const completions = @import("completions.zig");
 const gemini = @import("gemini.zig");
-const gemini_api = @import("gemini_api.zig");
-const responses_api = @import("responses_api.zig");
 const generation_stream = @import("generation_stream.zig");
 const http_conn = @import("http_conn.zig");
 const http_head = @import("http_head.zig");
@@ -57,14 +54,12 @@ const boot_gate = @import("boot_gate.zig");
 const fd_limits = @import("fd_limits.zig");
 const request_media = @import("media_types.zig");
 const request_policy = @import("request_policy.zig");
-const models_api = @import("models_api.zig");
 const prefix_cache_admin = @import("prefix_cache_admin.zig");
 const downloads = @import("downloads.zig");
 const loop_download = @import("loop_download.zig");
 const metrics_history = @import("metrics_history.zig");
 const expert_stats = @import("expert_stats.zig");
 const gpu_clock_live = @import("gpu_clock_live.zig");
-const settings_api = @import("settings_api.zig");
 const bills = @import("billing/root.zig");
 const bills_policy = @import("billing/policy.zig");
 const bills_ledger = @import("billing/ledger_plan.zig");
@@ -111,7 +106,7 @@ fn signalHandler(_: std.posix.SIG) callconv(.c) void {
 
 pub fn requestShutdown() void {
     server_state.requestShutdown();
-    if (server_state.global_registry) |r| r.beginShutdown();
+    if (server_state.shared().global_registry) |r| r.beginShutdown();
 }
 
 fn onTpLost() void {
@@ -125,8 +120,6 @@ fn onTpLost() void {
     server_state.wakeShutdown();
 }
 
-/// The browser chat page: assembled and validated at build time from `src/webui/` into one self-contained HTML document.
-const chat_page_html = webui.index_html;
 /// Clickjacking defenses emitted on every served Web UI HTML response.
 const webui_security_headers = "X-Frame-Options: DENY\r\nContent-Security-Policy: frame-ancestors 'none'\r\n";
 
@@ -296,11 +289,11 @@ pub fn serve(
     defer runtime_state.shared().other_ready_arena_fn = null;
     runtime_state.shared().off_ledger_resident_bytes_fn = server_state.offLedgerResidentBytes;
     defer runtime_state.shared().off_ledger_resident_bytes_fn = null;
-    server_state.global_scheduler = scheduler;
-    defer server_state.global_scheduler = null;
-    server_state.global_registry = scheduler.registry;
-    defer server_state.global_registry = null;
-    if (server_state.global_mcp_server) |ms| {
+    server_state.shared().global_scheduler = scheduler;
+    defer server_state.shared().global_scheduler = null;
+    server_state.shared().global_registry = scheduler.registry;
+    defer server_state.shared().global_registry = null;
+    if (server_state.globalMcpServer(mcp_http_server.HttpMcpServer)) |ms| {
         ms.setServerHooks(.{
             .ctx = scheduler.registry,
             .resolve_fast_model = mcpResolveFastModelHook,
@@ -309,13 +302,13 @@ pub fn serve(
             .board_defaults = mcpBoardDefaultsHook,
         });
     }
-    defer if (server_state.global_mcp_server) |ms| ms.clearServerHooks();
+    defer if (server_state.globalMcpServer(mcp_http_server.HttpMcpServer)) |ms| ms.clearServerHooks();
     adaptive_rt.initServices(scheduler);
     adaptive.currentPtr().* = adaptive_rt;
     adaptive_started = true;
     scheduler.test_skip_warm = cfg.test_skip_warm;
-    responses_api.initGlobalResponseStore(io, allocator);
-    defer if (drained) responses_api.deinitGlobalResponseStore();
+    server_api_call.initGlobalResponseStore(io, allocator);
+    defer if (drained) server_api_call.deinitGlobalResponseStore();
 
     // `stopGaugeSampler` closes the gate on exit; a process that serves again (the test binary does) re-arms it here.
     resetGaugeSampler();
@@ -617,7 +610,7 @@ pub fn maxConnThreads() u32 {
     if (comptime @import("builtin").is_test) {
         if (max_conn_threads_for_test) |cap| return cap;
     }
-    const queue_cap: u32 = if (server_state.global_scheduler) |sch| sch.queue_cap else 0;
+    const queue_cap: u32 = if (server_state.shared().global_scheduler) |sch| sch.queue_cap else 0;
     return @max(DEFAULT_MAX_CONN_THREADS, queue_cap +| 64);
 }
 
@@ -745,7 +738,7 @@ fn stopServing(io: std.Io, accept_thread: *?std.Thread, listener: *?std.Io.net.S
     requestShutdown();
     downloads.stop();
     loop_download.stop();
-    if (server_state.global_mcp_server) |ms| ms.cancelAllWaits();
+    if (server_state.globalMcpServer(mcp_http_server.HttpMcpServer)) |ms| ms.cancelAllWaits();
     if (accept_thread.*) |t| {
         t.join();
         accept_thread.* = null;
@@ -761,7 +754,7 @@ fn stopServing(io: std.Io, accept_thread: *?std.Thread, listener: *?std.Io.net.S
         }
     }
     if (@import("tp.zig").isFollower()) @import("tp.zig").cancelLink();
-    if (server_state.global_scheduler) |sch| sch.beginShutdown();
+    if (server_state.shared().global_scheduler) |sch| sch.beginShutdown();
     // The embedded client may still send after the shutdown: it ends before the drain counts the connections.
     if (listener.*) |*l| {
         http_conn.closeEmbeddedListener(io, l, client_thread.*);
@@ -788,7 +781,7 @@ fn stopServing(io: std.Io, accept_thread: *?std.Thread, listener: *?std.Io.net.S
     const waited_ms: u64 = @intCast(@max(0, io_util.nowMsMonotonic(io) - drain_start_ms));
     if (remaining > 0 or downloads_busy) {
         var held_buf: [512]u8 = undefined;
-        const held = if (server_state.global_scheduler) |sch| sch.stillHeld(&held_buf) else "nothing the scheduler knows";
+        const held = if (server_state.shared().global_scheduler) |sch| sch.stillHeld(&held_buf) else "nothing the scheduler knows";
         log.warn("shutdown: {d} connection thread(s) and {s} still active after {d}ms, holding {s}: ending without the teardown that would free it\n", .{ remaining, if (downloads_busy) "a downloads thread reading the registry" else "no downloads thread", waited_ms, held });
         if (comptime @import("builtin").is_test) std.debug.print("shutdown: {d} connection thread(s) and {s} still active after {d}ms, holding {s}\n", .{ remaining, if (downloads_busy) "a downloads thread reading the registry" else "no downloads thread", waited_ms, held });
         return false;
@@ -1094,7 +1087,7 @@ pub fn handleConnection(
         return;
     }
 
-    const registry = server_state.global_registry orelse {
+    const registry = server_state.shared().global_registry orelse {
         try http_conn.sendErrorResponse(allocator, stream, "503 Service Unavailable", "internal_error", http.not_ready_message, 503);
         return;
     };
@@ -1223,21 +1216,21 @@ pub fn handleConnection(
             return;
         },
         .chat_page => {
-            try http_conn.sendResponseQuietWithHeaders(stream, "200 OK", "text/html; charset=utf-8", chat_page_html, webui_security_headers);
+            try http_conn.sendResponseQuietWithHeaders(stream, "200 OK", "text/html; charset=utf-8", server_api_call.webuiIndexHtml(), webui_security_headers);
             return;
         },
         .models => {
             log.debug("GET  /v1/models -> 200\n", .{});
-            try models_api.handleModels(allocator, stream);
+            try server_api_call.handleModels(allocator, stream);
             return;
         },
         .models_load_preview => {
             log.debug("GET  /v1/models/load-preview -> 200\n", .{});
-            try models_api.handleModelsLoadPreview(allocator, stream, raw_path);
+            try server_api_call.handleModelsLoadPreview(allocator, stream, raw_path);
             return;
         },
         .models_item => {
-            try models_api.handleModelGet(allocator, stream, path["/v1/models/".len..]);
+            try server_api_call.handleModelGet(allocator, stream, path["/v1/models/".len..]);
             return;
         },
         .responses_item => {
@@ -1247,15 +1240,15 @@ pub fn handleConnection(
                     try http_conn.sendErrorResponse(allocator, stream, "404 Not Found", "not_found", "Only GET and DELETE /v1/responses/{id} are served: this sub-resource is not supported", 404);
                     return;
                 }
-                try responses_api.handleResponsesGet(allocator, stream, id);
+                try server_api_call.handleResponsesGet(allocator, stream, id);
             } else if (std.mem.eql(u8, method, "DELETE")) {
-                try responses_api.handleResponsesDelete(allocator, stream, id);
+                try server_api_call.handleResponsesDelete(allocator, stream, id);
             }
             return;
         },
         .responses_compact => {
             // Compaction is a pure data transformation — no model load needed.
-            try responses_api.handleResponsesCompact(allocator, stream, request_body);
+            try server_api_call.handleResponsesCompact(allocator, stream, request_body);
             return;
         },
         .load_model => {
@@ -1270,9 +1263,9 @@ pub fn handleConnection(
         },
         .settings => {
             if (is_get) {
-                try settings_api.handleGet(allocator, stream);
+                try server_api_call.handleSettingsGet(allocator, stream);
             } else if (is_post) {
-                try settings_api.handlePost(allocator, stream, request_body);
+                try server_api_call.handleSettingsPost(allocator, stream, request_body);
             }
             return;
         },
@@ -1338,7 +1331,7 @@ pub fn handleConnection(
                 try http_conn.sendErrorResponse(allocator, stream, "403 Forbidden", "permission_error", "MCP message board access from another machine requires --api-key or --admin-key", 403);
                 return;
             }
-            const ms = server_state.global_mcp_server orelse {
+            const ms = server_state.globalMcpServer(mcp_http_server.HttpMcpServer) orelse {
                 try http_conn.sendErrorResponse(allocator, stream, "503 Service Unavailable", "mcp_disabled", "MCP message board is off (start with --mcp-port 12346)", 503);
                 return;
             };
@@ -1386,7 +1379,7 @@ pub fn handleConnection(
             return;
         },
         .models_rescan => {
-            try models_api.handleModelsRescan(allocator, stream);
+            try server_api_call.handleModelsRescan(allocator, stream);
             return;
         },
         .models_delete => {
@@ -1406,7 +1399,12 @@ pub fn handleConnection(
             // routing/loading so a plain GET can never trigger `ensureLoaded` or evict models.
             if (is_get) {
                 if (parsed_head.isWsUpgrade()) {
-                    try responses_api.handleResponsesWebSocket(allocator, stream, headers, .{ .hold = &holdTurnModel, .release = &releaseTurnModel, .controller = if (adaptive.currentPtr().*) |rt| if (rt.controller.key != null) &rt.controller else null else null });
+                    const ctrl = if (adaptive.currentPtr().*) |rt| if (rt.controller.key != null) &rt.controller else null else null;
+                    const ws_models = if (comptime split.call_server_api_extern)
+                        server_api_types.cAbiTurnModels(holdTurnModel, releaseTurnModel, ctrl)
+                    else
+                        server_api_types.TurnModels{ .hold = &holdTurnModel, .release = &releaseTurnModel, .controller = ctrl };
+                    try server_api_call.handleResponsesWebSocket(allocator, stream, headers, ws_models);
                     return;
                 }
                 log.debug("GET  /v1/responses -> 426 (missing Upgrade: websocket)\n", .{});
@@ -1419,7 +1417,7 @@ pub fn handleConnection(
     };
 
     // ── Resolve target model via scheduler (`ensureLoaded`).
-    const scheduler = server_state.global_scheduler orelse {
+    const scheduler = server_state.shared().global_scheduler orelse {
         try http_conn.sendErrorResponse(allocator, stream, "503 Service Unavailable", "internal_error", http.not_ready_message, 503);
         return;
     };
@@ -1504,7 +1502,7 @@ pub fn handleConnection(
             break :blk e.state == .ready;
         } else |_| false;
         if (!resident) {
-            try models_api.handlePropsNoModel(allocator, stream);
+            try server_api_call.handlePropsNoModel(allocator, stream);
             return;
         }
     }
@@ -1524,16 +1522,16 @@ pub fn handleConnection(
     switch (matched.id) {
         .props => {
             log.debug("GET  /props -> 200\n", .{});
-            try models_api.handleProps(allocator, stream, lm);
+            try server_api_call.handleProps(allocator, stream, lm);
         },
-        .chat_completions => try chat_completions.handleChatCompletions(allocator, stream, request_body, lm),
+        .chat_completions => try server_api_call.handleChatCompletions(allocator, stream, request_body, lm),
         .completions => try completions.handleCompletions(allocator, stream, request_body, lm),
-        .messages => try anthropic.handleAnthropicMessages(allocator, stream, request_body, lm),
-        .messages_count_tokens => try anthropic.handleAnthropicCountTokens(allocator, stream, request_body, lm),
-        .gemini_models => try gemini_api.handleGemini(allocator, stream, raw_path, request_body, lm, gemini_route.?.action),
+        .messages => try server_api_call.handleAnthropicMessages(allocator, stream, request_body, lm),
+        .messages_count_tokens => try server_api_call.handleAnthropicCountTokens(allocator, stream, request_body, lm),
+        .gemini_models => try server_api_call.handleGemini(allocator, stream, raw_path, request_body, lm, gemini_route.?.action),
         .responses => {
             std.debug.assert(is_post);
-            try responses_api.handleResponses(allocator, stream, request_body, lm, .{});
+            try server_api_call.handleResponses(allocator, stream, request_body, lm);
         },
         .tokenize => try handleTokenize(allocator, stream, request_body, lm),
         .detokenize => try handleDetokenize(allocator, stream, request_body, lm),
@@ -1563,7 +1561,7 @@ fn promptTokCacheStats(registry: *ModelRegistry) prompt_tok_cache_mod.StatsSnaps
 /// Session is POD with an inline model buffer, so the copy stays valid after
 /// its slot frees. Rows carry no pointers into scheduler or registry state.
 fn liveSessions(registry: *ModelRegistry, buf: *[2 * instr.MAX_SESSIONS]instr.Session) []instr.Session {
-    const sch = server_state.global_scheduler orelse return buf[0..0];
+    const sch = server_state.shared().global_scheduler orelse return buf[0..0];
     sch.queue_mu.lockUncancelable(sch.io);
     const live = sch.live_session_count;
     @memcpy(buf[0..live], sch.live_sessions[0..live]);
@@ -1646,7 +1644,7 @@ fn sendModelRefusal(allocator: std.mem.Allocator, stream: *http_conn.Conn, sched
         // model): /props keeps answering with the live memory counters —
         // the app's tray polls it, and a 503 here read as "0 MB".
         error.NoDefaultModel => if (props)
-            try models_api.handlePropsNoModel(allocator, stream)
+            try server_api_call.handlePropsNoModel(allocator, stream)
         else
             try http_conn.sendErrorResponse(allocator, stream, "503 Service Unavailable", "no_model", http.no_model_message, 503),
         error.LoadFailed => try generation_stream.sendLoadFailedResponse(allocator, stream, report),
@@ -1691,8 +1689,8 @@ fn holdModel(allocator: std.mem.Allocator, stream: *http_conn.Conn, scheduler: *
 /// A Responses WebSocket turn's model, routed and held as `POST /v1/responses` holds its own; null once the turn's
 /// refusal is sent. The socket holds no model between turns.
 fn holdTurnModel(allocator: std.mem.Allocator, stream: *http_conn.Conn, model_id: []const u8) anyerror!?*LoadedModel {
-    const registry = server_state.global_registry orelse return error.ServerNotReady;
-    const scheduler = server_state.global_scheduler orelse return error.ServerNotReady;
+    const registry = server_state.shared().global_registry orelse return error.ServerNotReady;
+    const scheduler = server_state.shared().global_scheduler orelse return error.ServerNotReady;
     const id = (try routeModel(allocator, stream, registry, model_id)) orelse return null;
     if (adaptive.currentPtr().*) |rt| if (!rt.servesModel(id)) {
         try http_conn.sendErrorResponse(allocator, stream, "503 Service Unavailable", "unavailable", "The tensor parallel group serves a different model", 503);
@@ -1709,7 +1707,7 @@ fn holdTurnModel(allocator: std.mem.Allocator, stream: *http_conn.Conn, model_id
 }
 
 fn releaseTurnModel(lm: *LoadedModel) void {
-    server_state.global_scheduler.?.release(lm);
+    server_state.shared().global_scheduler.?.release(lm);
 }
 
 /// Facts about a request's target model that decide whether a TEXT-
@@ -1747,7 +1745,7 @@ fn textGenTargetOf(lm: *LoadedModel) TextGenTarget {
 /// caller asked for a specific id, not "anything"). Routes through
 /// scheduler.ensureLoaded so eviction/back-pressure kicks in.
 fn handleLoadModelStrict(allocator: std.mem.Allocator, stream: *http_conn.Conn, request_body: []const u8) !void {
-    const scheduler = server_state.global_scheduler orelse {
+    const scheduler = server_state.shared().global_scheduler orelse {
         try http_conn.sendErrorResponse(allocator, stream, "503 Service Unavailable", "internal_error", http.not_ready_message, 503);
         return;
     };
@@ -1796,7 +1794,7 @@ fn handleLoadModelStrict(allocator: std.mem.Allocator, stream: *http_conn.Conn, 
     // model_type + quant mode) before anything is registered; the load then
     // proceeds under the directory-basename id.
     if (std.mem.startsWith(u8, requested_id, "/")) {
-        const registry = server_state.global_registry orelse {
+        const registry = server_state.shared().global_registry orelse {
             try http_conn.sendErrorResponse(allocator, stream, "503 Service Unavailable", "internal_error", http.not_ready_message, 503);
             return;
         };
@@ -1827,7 +1825,7 @@ fn handleLoadModelStrict(allocator: std.mem.Allocator, stream: *http_conn.Conn, 
     // Promotion happens only past ensureLoaded's error switch: a load that
     // FAILED must never steal the default from a model that answers.
     if (make_default) {
-        if (server_state.global_registry) |registry| {
+        if (server_state.shared().global_registry) |registry| {
             registry.setDefault(lm.id) catch {};
             log.info("[registry] default model -> {s} (load-model request)\n", .{lm.id});
         }
@@ -1901,7 +1899,7 @@ test "an unload body naming an unrecognised key is a 400, not the default model"
 /// state (the stub stays registered so it can reload). Idempotent. Returns a
 /// small status payload confirming the model is unloaded.
 fn handleUnloadModelStrict(allocator: std.mem.Allocator, stream: *http_conn.Conn, request_body: []const u8) !void {
-    const scheduler = server_state.global_scheduler orelse {
+    const scheduler = server_state.shared().global_scheduler orelse {
         try http_conn.sendErrorResponse(allocator, stream, "503 Service Unavailable", "internal_error", http.not_ready_message, 503);
         return;
     };
@@ -1939,7 +1937,7 @@ fn handleUnloadModelStrict(allocator: std.mem.Allocator, stream: *http_conn.Conn
     }
     if (std.mem.startsWith(u8, requested_id, "/")) {
         // A discovered entry is keyed `org/name`, so the path is the only exact handle; a path no entry is at names none.
-        const by_path = if (server_state.global_registry) |r| r.peekByPath(requested_id) else null;
+        const by_path = if (server_state.shared().global_registry) |r| r.peekByPath(requested_id) else null;
         requested_id = (by_path orelse {
             try http_conn.sendErrorResponse(allocator, stream, "404 Not Found", "model_not_found", "Unknown model id", 404);
             return;
@@ -1997,7 +1995,7 @@ fn handleDeleteModelStrict(allocator: std.mem.Allocator, stream: *http_conn.Conn
         try http_conn.sendErrorResponse(allocator, stream, "403 Forbidden", "invalid_request_error", "Deleting a model from another machine needs the server started with --api-key or --admin-key", 403);
         return;
     }
-    const registry = server_state.global_registry orelse {
+    const registry = server_state.shared().global_registry orelse {
         try http_conn.sendErrorResponse(allocator, stream, "503 Service Unavailable", "internal_error", http.not_ready_message, 503);
         return;
     };
@@ -2075,7 +2073,7 @@ fn handleDeleteModelStrict(allocator: std.mem.Allocator, stream: *http_conn.Conn
             return;
         },
         .ready => {
-            const scheduler = server_state.global_scheduler orelse {
+            const scheduler = server_state.shared().global_scheduler orelse {
                 try http_conn.sendErrorResponse(allocator, stream, "409 Conflict", "model_busy", "Unload the model before deleting it", 409);
                 return;
             };
@@ -2121,13 +2119,13 @@ fn handleDeleteModelStrict(allocator: std.mem.Allocator, stream: *http_conn.Conn
 
 /// A request decoding or queued, or a model loading or evicting: an update now would cut it off.
 fn busyForUpdate(io: std.Io) bool {
-    if (server_state.global_scheduler) |sch| {
+    if (server_state.shared().global_scheduler) |sch| {
         sch.queue_mu.lockUncancelable(sch.io);
         const in_flight = sch.in_flight;
         sch.queue_mu.unlock(sch.io);
         if (in_flight > 0) return true;
     }
-    const reg = server_state.global_registry orelse return false;
+    const reg = server_state.shared().global_registry orelse return false;
     reg.mutex.lockUncancelable(io);
     defer reg.mutex.unlock(io);
     var it = reg.entries.valueIterator();
@@ -2155,7 +2153,7 @@ fn handleSlotCancel(allocator: std.mem.Allocator, stream: *http_conn.Conn, reque
         try http_conn.sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "Send {\"id\": <request_id>}", 400);
         return;
     };
-    const scheduler = server_state.global_scheduler orelse {
+    const scheduler = server_state.shared().global_scheduler orelse {
         try http_conn.sendErrorResponse(allocator, stream, "503 Service Unavailable", "server_error", "Server is not ready to process requests", 503);
         return;
     };
@@ -2498,7 +2496,7 @@ fn resetGaugeSampler() void {
 /// there first. A no-op while metrics are off, before the scheduler exists, and after shutdown began.
 fn startGaugeSampler() !void {
     const m = instr.current() orelse return;
-    const sch = server_state.global_scheduler orelse return;
+    const sch = server_state.shared().global_scheduler orelse return;
     try server_state.gauge_sampler.start(sch.io, gaugeSamplerLoop, GaugeSamplerCtx{ .metrics = m, .scheduler = sch });
 }
 
@@ -2577,18 +2575,6 @@ test "textGenRejectReason: LM-less entries rejected, chat models pass" {
     try std.testing.expect(textGenRejectReason(.{ .has_text_lm = false }) != null);
 }
 
-test "settingsPropsJson: /props reports the prefill decode share" {
-    const frag = try models_api.settingsPropsJson(testing.allocator, .{ .engine = "mlx", .kv_quant = "off", .prefill_chunk = 8192, .mtp_loaded = false, .mtp_default_on = false, .mtp_depth = 0, .mtp_adaptive = false, .max_mtp_ctx = 0, .drafter = "none", .max_concurrent = 8, .max_kv_tokens = 65_536, .reserved_tokens = 1234, .prefix_cache_mem_bytes = 0, .prefix_cache_disk_bytes = 0, .prefill_decode_share = 0.5 });
-    defer testing.allocator.free(frag);
-    var parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, frag[",\"settings\":".len..], .{});
-    defer parsed.deinit();
-    const v = parsed.value.object.get("prefill_decode_share") orelse return error.MissingShare;
-    try testing.expectApproxEqAbs(@as(f64, 0.5), v.float, 1e-6);
-    try testing.expectEqual(@as(i64, 8), parsed.value.object.get("max_concurrent").?.integer);
-    try testing.expectEqual(@as(i64, 65_536), parsed.value.object.get("max_kv_tokens").?.integer);
-    try testing.expectEqual(@as(i64, 1234), parsed.value.object.get("reserved_tokens").?.integer);
-}
-
 test "liveSessions copies the queue snapshot and stamps the effective context limit" {
     const t = std.testing;
     var sch = scheduler_mod.Scheduler.initForTest(std.testing.io, std.testing.allocator);
@@ -2611,9 +2597,9 @@ test "liveSessions copies the queue snapshot and stamps the effective context li
     sch.cached_sessions[0] = restored;
     sch.cached_sessions[1] = idle;
     sch.cached_session_count = 2;
-    const prev_sch = server_state.global_scheduler;
-    defer server_state.global_scheduler = prev_sch;
-    server_state.global_scheduler = &sch;
+    const prev_sch = server_state.shared().global_scheduler;
+    defer server_state.shared().global_scheduler = prev_sch;
+    server_state.shared().global_scheduler = &sch;
 
     const reg = try ModelRegistry.init(t.allocator, t.io, null, 1, 0, null);
     defer reg.deinit();
@@ -2647,7 +2633,7 @@ test "liveSessions copies the queue snapshot and stamps the effective context li
     try t.expectEqual(@as(u32, 0), sch.live_sessions[0].context_length);
 
     // Before `serve()` wires a scheduler: an empty slice, not a crash.
-    server_state.global_scheduler = null;
+    server_state.shared().global_scheduler = null;
     try t.expectEqual(@as(usize, 0), liveSessions(reg, &buf).len);
 }
 
@@ -2889,7 +2875,7 @@ test "serve keeps arch_serve installed until stopServing and scheduler.deinit fi
         }
         fn afterDrain() void {
             installed_during_stop = arch_serve.isInstalled();
-            scheduler_live_during_stop = server_state.global_scheduler != null;
+            scheduler_live_during_stop = server_state.shared().global_scheduler != null;
         }
     };
     Probe.installed_during_stop = false;
@@ -3038,15 +3024,15 @@ test "issue #1155: --alias routes and echoes aliased served model ID across all 
         sch.decoding.deinit(a);
     }
 
-    const prev_sch = server_state.global_scheduler;
-    const prev_reg = server_state.global_registry;
+    const prev_sch = server_state.shared().global_scheduler;
+    const prev_reg = server_state.shared().global_registry;
     const prev_ctx = runtime_state.shared().server_config.max_context_size;
-    server_state.global_scheduler = &sch;
-    server_state.global_registry = reg;
+    server_state.shared().global_scheduler = &sch;
+    server_state.shared().global_registry = reg;
     runtime_state.shared().server_config.max_context_size = 4096;
     defer {
-        server_state.global_scheduler = prev_sch;
-        server_state.global_registry = prev_reg;
+        server_state.shared().global_scheduler = prev_sch;
+        server_state.shared().global_registry = prev_reg;
         runtime_state.shared().server_config.max_context_size = prev_ctx;
     }
 
@@ -3185,13 +3171,13 @@ test "issue #1155: --alias routes and echoes aliased served model ID across all 
         var driver = Driver{ .sch = &sch };
         const th: ?std.Thread = if (needs_driver) try std.Thread.spawn(.{}, Driver.run, .{&driver}) else null;
         const call_res = switch (surf) {
-            .chat => chat_completions.handleChatCompletions(a, &conn, "{\"model\":\"openai/gpt-4o\",\"max_tokens\":8,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}", lm),
+            .chat => server_api_call.handleChatCompletions(a, &conn, "{\"model\":\"openai/gpt-4o\",\"max_tokens\":8,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}", lm),
             .completions => completions.handleCompletions(a, &conn, "{\"model\":\"openai/gpt-4o\",\"max_tokens\":8,\"prompt\":\"hi\"}", lm),
-            .messages => anthropic.handleAnthropicMessages(a, &conn, "{\"model\":\"openai/gpt-4o\",\"max_tokens\":8,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}", lm),
-            .messages_count_tokens => anthropic.handleAnthropicCountTokens(a, &conn, "{\"model\":\"openai/gpt-4o\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}", lm),
-            .responses => responses_api.handleResponses(a, &conn, "{\"model\":\"openai/gpt-4o\",\"input\":\"hi\",\"store\":false,\"max_output_tokens\":8}", lm, .{}),
-            .gemini_gen => gemini_api.handleGemini(a, &conn, "/v1beta/models/openai/gpt-4o:generateContent", "{\"contents\":[{\"role\":\"user\",\"parts\":[{\"text\":\"hi\"}]}],\"generationConfig\":{\"maxOutputTokens\":8}}", lm, .generate),
-            .gemini_count => gemini_api.handleGemini(a, &conn, "/v1beta/models/openai%2Fgpt-4o:countTokens", "{\"contents\":[{\"role\":\"user\",\"parts\":[{\"text\":\"hi\"}]}]}", lm, .count_tokens),
+            .messages => server_api_call.handleAnthropicMessages(a, &conn, "{\"model\":\"openai/gpt-4o\",\"max_tokens\":8,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}", lm),
+            .messages_count_tokens => server_api_call.handleAnthropicCountTokens(a, &conn, "{\"model\":\"openai/gpt-4o\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}", lm),
+            .responses => server_api_call.handleResponses(a, &conn, "{\"model\":\"openai/gpt-4o\",\"input\":\"hi\",\"store\":false,\"max_output_tokens\":8}", lm),
+            .gemini_gen => server_api_call.handleGemini(a, &conn, "/v1beta/models/openai/gpt-4o:generateContent", "{\"contents\":[{\"role\":\"user\",\"parts\":[{\"text\":\"hi\"}]}],\"generationConfig\":{\"maxOutputTokens\":8}}", lm, .generate),
+            .gemini_count => server_api_call.handleGemini(a, &conn, "/v1beta/models/openai%2Fgpt-4o:countTokens", "{\"contents\":[{\"role\":\"user\",\"parts\":[{\"text\":\"hi\"}]}]}", lm, .count_tokens),
         };
         if (th) |thread| {
             driver.shutdown();
@@ -3247,11 +3233,11 @@ test "issue #1155: --alias routes and echoes aliased served model ID across all 
         var driver = Driver{ .sch = &sch };
         const thread = try std.Thread.spawn(.{}, Driver.run, .{&driver});
         const call_res = switch (surf) {
-            .chat => chat_completions.handleChatCompletions(a, &conn, "{\"model\":\"org/model\\\"quoted\",\"max_tokens\":8,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}", lm),
+            .chat => server_api_call.handleChatCompletions(a, &conn, "{\"model\":\"org/model\\\"quoted\",\"max_tokens\":8,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}", lm),
             .completions => completions.handleCompletions(a, &conn, "{\"model\":\"org/model\\\"quoted\",\"max_tokens\":8,\"prompt\":\"hi\"}", lm),
-            .messages => anthropic.handleAnthropicMessages(a, &conn, "{\"model\":\"org/model\\\"quoted\",\"max_tokens\":8,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}", lm),
-            .responses => responses_api.handleResponses(a, &conn, "{\"model\":\"org/model\\\"quoted\",\"input\":\"hi\",\"store\":false,\"max_output_tokens\":8}", lm, .{}),
-            .gemini_gen => gemini_api.handleGemini(a, &conn, "/v1beta/models/org%2Fmodel%22quoted:generateContent", "{\"contents\":[{\"role\":\"user\",\"parts\":[{\"text\":\"hi\"}]}],\"generationConfig\":{\"maxOutputTokens\":8}}", lm, .generate),
+            .messages => server_api_call.handleAnthropicMessages(a, &conn, "{\"model\":\"org/model\\\"quoted\",\"max_tokens\":8,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}", lm),
+            .responses => server_api_call.handleResponses(a, &conn, "{\"model\":\"org/model\\\"quoted\",\"input\":\"hi\",\"store\":false,\"max_output_tokens\":8}", lm),
+            .gemini_gen => server_api_call.handleGemini(a, &conn, "/v1beta/models/org%2Fmodel%22quoted:generateContent", "{\"contents\":[{\"role\":\"user\",\"parts\":[{\"text\":\"hi\"}]}],\"generationConfig\":{\"maxOutputTokens\":8}}", lm, .generate),
             else => unreachable,
         };
         driver.shutdown();
@@ -3287,11 +3273,11 @@ test "GET /health returns 503 tp_lost when tp.isLost() is true and 200 OK after 
     defer tp.setOnLostHook(prev_hook);
     defer tp.deinit();
 
-    const prev_reg = server_state.global_registry;
+    const prev_reg = server_state.shared().global_registry;
     const reg = try ModelRegistry.init(t.allocator, t.io, null, 1, 0, null);
     defer reg.deinit();
-    server_state.global_registry = reg;
-    defer server_state.global_registry = prev_reg;
+    server_state.shared().global_registry = reg;
+    defer server_state.shared().global_registry = prev_reg;
 
     boot_gate.process.open(t.io);
 
@@ -3475,21 +3461,21 @@ test "POST /v1/models/delete: validates request, enforces origin/HF/root guards 
     e_out.state = .ready;
     defer e_out.state = .unloaded;
 
-    const prev_reg = server_state.global_registry;
-    const prev_sch = server_state.global_scheduler;
+    const prev_reg = server_state.shared().global_registry;
+    const prev_sch = server_state.shared().global_scheduler;
     const prev_key = server_state.g_api_key;
     const prev_admin = server_state.g_admin_key;
     const prev_host = server_state.listen_host;
     const prev_port = server_state.listen_port;
-    server_state.global_registry = reg;
-    server_state.global_scheduler = null;
+    server_state.shared().global_registry = reg;
+    server_state.shared().global_scheduler = null;
     server_state.g_api_key = null;
     server_state.g_admin_key = null;
     server_state.listen_host = "127.0.0.1";
     server_state.listen_port = 12345;
     defer {
-        server_state.global_registry = prev_reg;
-        server_state.global_scheduler = prev_sch;
+        server_state.shared().global_registry = prev_reg;
+        server_state.shared().global_scheduler = prev_sch;
         server_state.g_api_key = prev_key;
         server_state.g_admin_key = prev_admin;
         server_state.listen_host = prev_host;

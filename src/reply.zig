@@ -462,7 +462,7 @@ pub fn parseToolCallsForRequest(
     const calls = try tool_schema.parseForRequest(allocator, body, tools_json, .{
         .reading = origin.reading,
         .allow_parallel = allow_parallel,
-        .autocorrect = server_state.g_tool_autocorrect,
+        .autocorrect = server_state.shared().g_tool_autocorrect,
         .dialect = origin.dialect,
     });
     errdefer if (calls) |cs| {
@@ -528,8 +528,8 @@ test "parseToolCallsForRequest: --no-tool-autocorrect leaves args verbatim" {
     const text = "<tool_call>\n<function=Edit>\n<parameter=replace_all>\nFalse\n</parameter>\n" ++
         "<parameter=file_path>\n/tmp/x\n</parameter>\n</function>\n</tool_call>";
 
-    server_state.g_tool_autocorrect = false;
-    defer server_state.g_tool_autocorrect = true; // restore the default for other tests
+    server_state.shared().g_tool_autocorrect = false;
+    defer server_state.shared().g_tool_autocorrect = true; // restore the default for other tests
     const calls = (try parseToolCallsForRequest(allocator, text, tools, true, .{ .reading = .text, .dialect = null })).?;
     defer {
         for (calls) |tc| {
@@ -1906,13 +1906,13 @@ test "a reply whose turn is probed for a sole thought writes its cut-markup note
     const tools = "[{\"type\":\"function\",\"function\":{\"name\":\"read_file\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}}}}}]";
     const text = "<think>look at the file</think><tool_call>{\"name\": \"read_file\", \"arguments\": {\"path\": \"a";
     const ask: Ask = .{ .reading = .text, .stops = &.{}, .normalize = true, .has_tools = true, .tools_json = tools, .allow_parallel = true, .dialect = null, .opens_think = false };
-    const before = tool_calls_mod.notes_written;
+    const before = tool_calls_mod.notesWritten();
     if (try soleThought(a, text, ask)) |thought| a.free(thought);
-    try std.testing.expectEqual(before, tool_calls_mod.notes_written);
+    try std.testing.expectEqual(before, tool_calls_mod.notesWritten());
     const settled = try settle(a, .{ .text = text, .source = .whole, .finish_reason = "stop", .finish_details = null }, ask);
     defer settled.deinit(a);
     try std.testing.expect(settled.reply == null and settled.declined != null);
-    try std.testing.expectEqual(before + 1, tool_calls_mod.notes_written);
+    try std.testing.expectEqual(before + 1, tool_calls_mod.notesWritten());
 }
 
 test "closed thought quoting an opener never fabricates or hides declined bare calls, logs no cut note, and keeps bare-JSON preamble clean" {
@@ -1970,10 +1970,10 @@ test "closed thought quoting an opener never fabricates or hides declined bare c
             defer a.free(text);
             const origin: Origin = .{ .reading = reading, .dialect = null, .opens_think = prompt_opened };
             try testing.expect((try unparsedOf(a, text, origin, &.{})) == null);
-            const before = tool_calls_mod.notes_written;
+            const before = tool_calls_mod.notesWritten();
             const calls = try parseToolCallsForRequest(a, text, tools, true, origin);
             try testing.expect(calls == null);
-            try testing.expectEqual(before, tool_calls_mod.notes_written);
+            try testing.expectEqual(before, tool_calls_mod.notesWritten());
         }
 
         // Real unparsed markup AFTER the closed thought still reports its exact byte offset in `text`.

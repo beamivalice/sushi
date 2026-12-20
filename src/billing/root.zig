@@ -643,7 +643,7 @@ var admission_logged_generation = std.atomic.Value(u64).init(std.math.maxInt(u64
 
 /// Has a model become resident since the last time this returned true? Consuming, so N racing connection threads produce one line.
 fn firstRequestAfterLoad() bool {
-    const gen = model_registry_mod.load_generation.load(.monotonic);
+    const gen = model_registry_mod.loadGeneration().load(.monotonic);
     const last = admission_logged_generation.load(.monotonic);
     if (gen == last) return false;
     return admission_logged_generation.cmpxchgStrong(last, gen, .monotonic, .monotonic) == null;

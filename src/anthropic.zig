@@ -968,7 +968,7 @@ fn handleAnthropicNonStreaming(
             timings: []const u8,
         ) (std.Io.Writer.Error || std.mem.Allocator.Error)!void {
             try jw.beginObject();
-            try jw.fieldPrintStr("id", "msg_{d}", .{io_util.nextCompletionId(&server_state.completion_id_counter, io_util.nowMs(io))});
+            try jw.fieldPrintStr("id", "msg_{d}", .{io_util.nextCompletionId(&server_state.shared().completion_id_counter, io_util.nowMs(io))});
             try jw.fieldStr("type", "message");
             try jw.fieldStr("role", "assistant");
             try jw.fieldRaw("content", content_json);
@@ -1170,7 +1170,7 @@ const AnthropicSink = struct {
                 try jw.beginObject();
                 try jw.fieldStr("type", "message_start");
                 try jw.beginObjectField("message");
-                try jw.fieldPrintStr("id", "msg_{d}", .{io_util.nextCompletionId(&server_state.completion_id_counter, io_util.nowMs(io))});
+                try jw.fieldPrintStr("id", "msg_{d}", .{io_util.nextCompletionId(&server_state.shared().completion_id_counter, io_util.nowMs(io))});
                 try jw.fieldStr("type", "message");
                 try jw.fieldStr("role", "assistant");
                 try jw.fieldRaw("content", "[]");
@@ -1699,9 +1699,9 @@ test "Anthropic usage uses post-respell prompt_tokens so input_tokens does not c
         sch.prefilling.deinit(a);
         sch.decoding.deinit(a);
     }
-    const prev_sch = server_state.global_scheduler;
-    server_state.global_scheduler = &sch;
-    defer server_state.global_scheduler = prev_sch;
+    const prev_sch = server_state.shared().global_scheduler;
+    server_state.shared().global_scheduler = &sch;
+    defer server_state.shared().global_scheduler = prev_sch;
 
     const Driver = struct {
         sch: *scheduler_mod.Scheduler,
@@ -2497,9 +2497,9 @@ test "anthropic SSE characterization: message_start, thinking, text, tool_use, m
         sch.prefilling.deinit(a);
         sch.decoding.deinit(a);
     }
-    const prev_sch = server_state.global_scheduler;
-    server_state.global_scheduler = &sch;
-    defer server_state.global_scheduler = prev_sch;
+    const prev_sch = server_state.shared().global_scheduler;
+    server_state.shared().global_scheduler = &sch;
+    defer server_state.shared().global_scheduler = prev_sch;
 
     const call_json = "{\"name\":\"get_time\",\"arguments\":{}}";
     var seq = std.ArrayList(u32).empty;
@@ -2644,9 +2644,9 @@ test "anthropic stream flushes unstreamed preamble before tool_use blocks (Bug #
         sch.prefilling.deinit(a);
         sch.decoding.deinit(a);
     }
-    const prev_sch = server_state.global_scheduler;
-    server_state.global_scheduler = &sch;
-    defer server_state.global_scheduler = prev_sch;
+    const prev_sch = server_state.shared().global_scheduler;
+    server_state.shared().global_scheduler = &sch;
+    defer server_state.shared().global_scheduler = prev_sch;
 
     const Driver = struct {
         sch: *scheduler_mod.Scheduler,
@@ -2818,9 +2818,9 @@ test "anthropic stream arms may_continue and single-counts metrics across contin
         sch.prefilling.deinit(a);
         sch.decoding.deinit(a);
     }
-    const prev_sch = server_state.global_scheduler;
-    server_state.global_scheduler = &sch;
-    defer server_state.global_scheduler = prev_sch;
+    const prev_sch = server_state.shared().global_scheduler;
+    server_state.shared().global_scheduler = &sch;
+    defer server_state.shared().global_scheduler = prev_sch;
 
     const saved_cont = server_state.continueAfterThought();
     server_state.setContinueAfterThought(true);
@@ -3053,9 +3053,9 @@ test "anthropic stream emits zero empty thinking blocks on pre-delta budget exha
         sch.prefilling.deinit(a);
         sch.decoding.deinit(a);
     }
-    const prev_sch = server_state.global_scheduler;
-    server_state.global_scheduler = &sch;
-    defer server_state.global_scheduler = prev_sch;
+    const prev_sch = server_state.shared().global_scheduler;
+    server_state.shared().global_scheduler = &sch;
+    defer server_state.shared().global_scheduler = prev_sch;
 
     const Driver = struct {
         sch: *scheduler_mod.Scheduler,
@@ -3178,9 +3178,9 @@ test "anthropic non-stream emits zero empty thinking blocks on budget=0" {
         sch.prefilling.deinit(a);
         sch.decoding.deinit(a);
     }
-    const prev_sch = server_state.global_scheduler;
-    server_state.global_scheduler = &sch;
-    defer server_state.global_scheduler = prev_sch;
+    const prev_sch = server_state.shared().global_scheduler;
+    server_state.shared().global_scheduler = &sch;
+    defer server_state.shared().global_scheduler = prev_sch;
 
     const Driver = struct {
         sch: *scheduler_mod.Scheduler,

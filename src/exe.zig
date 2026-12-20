@@ -9,15 +9,23 @@ pub const sushi_unit = .link;
 const std = @import("std");
 const build_options = @import("build_options");
 const version_options = @import("version_options");
+const unit_call = @import("unit_call.zig");
 
 // Keep frame-pointer unwinding active under `-Dstrip=true` (aarch64-macos ABI preserves x29).
 pub const std_options: std.Options = .{
     .allow_stack_tracing = true,
 };
 
+extern fn sushi_server_api_entry(idx: u32) callconv(.c) ?unit_call.Entry;
+
+fn linkServerApiEntry(idx: u32) callconv(.c) ?unit_call.Entry {
+    return sushi_server_api_entry(idx);
+}
+
 comptime {
     @import("engine_digest_root.zig").exportRoot(@This(), version_options.git_sha);
     @import("arch/units_link.zig").exportFor(build_options.archs);
+    @export(&linkServerApiEntry, .{ .name = "sushi_link_server_api_entry", .visibility = .hidden });
 }
 
 extern fn sushi_host_main(argc: c_int, argv: [*]const [*:0]const u8, envp: [*:null]const ?[*:0]const u8) callconv(.c) u8;

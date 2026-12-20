@@ -22,6 +22,10 @@ pub const io_util = main_mod.io_util;
 pub const log = main_mod.log;
 pub const unit_split = @import("unit_split.zig");
 pub const unit_call = @import("unit_call.zig");
+pub const host_backend = @import("host_backend.zig");
+pub const server_api_backend = struct {};
+pub const media_backend = struct {};
+pub const engram_backend = struct {};
 pub const engine_backend = struct {};
 pub const arch_registry_test = struct {};
 
@@ -31,6 +35,9 @@ comptime {
     @export(&hostMain, .{ .name = "sushi_host_main", .visibility = .hidden });
     @export(&hostNoteActivity, .{ .name = "sushi_host_note_activity", .visibility = .hidden });
     @export(&hostLoopCloseBound, .{ .name = "sushi_host_loop_close_bound", .visibility = .hidden });
+    @import("host_exports.zig").exportAll();
+    _ = &server_state.state_cell.keep;
+    _ = &server_state.refusal_tls.keep;
     _ = engine_dylib_mod.table;
     _ = shared_all;
 }
@@ -56,6 +63,8 @@ fn hostLoopCloseBound(
 fn hostMain(argc: c_int, argv: [*][*:0]u8, envp: [*:null]?[*:0]u8) callconv(.c) u8 {
     // Force-retain every exported `Shared` / `SharedThreadLocal` accessor in ReleaseFast.
     shared_all.keep();
+    server_state.state_cell.keep();
+    server_state.refusal_tls.keep();
 
     var env_count: usize = 0;
     while (envp[env_count] != null) : (env_count += 1) {}

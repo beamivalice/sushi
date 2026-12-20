@@ -114,20 +114,8 @@ pub fn confineWriteTarget(allocator: std.mem.Allocator, io: std.Io, root: []cons
 pub const RootChange = union(enum) { ok: [:0]u8, missing: []const u8, refused: []const u8 };
 
 const refuse_no_folder = "no such folder";
-pub const FolderError = std.Io.Dir.OpenError || std.Io.File.RealPathError;
-
-/// Why a folder will not open, by name. On macOS, EPERM is the privacy control that guards external drives and
-/// protected folders per app; EACCES is the folder's own owner and mode.
-pub fn folderOpenRefusal(err: FolderError) error{Canceled}![]const u8 {
-    return switch (err) {
-        error.Canceled => error.Canceled,
-        error.FileNotFound => refuse_no_folder,
-        error.NotDir => "not a folder",
-        error.PermissionDenied => "no permission to read this folder: macOS privacy settings keep it from sushi; allow the app that runs sushi in System Settings → Privacy & Security → Files and Folders (Removable Volumes for an external drive) or Full Disk Access",
-        error.AccessDenied => "no permission to read this folder: its permissions do not let this user open it",
-        inline else => |e| "cannot open this folder: " ++ @errorName(e),
-    };
-}
+pub const FolderError = @import("io_util.zig").FolderError;
+pub const folderOpenRefusal = @import("io_util.zig").folderOpenRefusal;
 
 /// The real path of the folder `/cd <arg>` names: absolute, `~`-relative, or
 /// relative to `root`. A folder whose path names a secret store is refused.

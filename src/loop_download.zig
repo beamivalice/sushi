@@ -22,7 +22,6 @@ const loop_catalog = @import("loop_catalog.zig");
 const model_discovery = @import("model_discovery.zig");
 const model_registry_mod = @import("model_registry.zig");
 const model_settings = @import("model_settings.zig");
-const models_api = @import("models_api.zig");
 const pack_update = @import("pack_update.zig");
 const server_state = @import("server_state.zig");
 const expectError = @import("test_expect.zig").expectError;
@@ -171,7 +170,7 @@ const RegistryUse = struct {
         defer unlock();
         if (stopping) return null;
         registry_users += 1;
-        return .{ .registry = server_state.global_registry };
+        return .{ .registry = server_state.shared().global_registry };
     }
 
     fn end(_: RegistryUse) void {
@@ -722,7 +721,7 @@ fn catalogEntryForPath(
 pub fn populateLoopProps(
     allocator: Allocator,
     io: std.Io,
-    lp: *models_api.LoopProps,
+    lp: *loop_spec.LoopProps,
     model_type: []const u8,
     num_hidden_layers: u32,
     hidden_size: u32,
@@ -1323,7 +1322,7 @@ fn resolveModelForLoop(arena: Allocator, io: std.Io, registry: *ModelRegistry, m
         const spath = registry.settings_path orelse model_settings.defaultPath(&spath_buf);
         var sfile = model_settings.load(arena, io, spath);
         defer sfile.deinit();
-        const probe = models_api.stubProbeConfig(effective_arch, &sm, savedOverride(&sfile, raw_path, model_path));
+        const probe = model_discovery.stubProbeConfig(effective_arch, &sm, savedOverride(&sfile, raw_path, model_path));
         supported = arch_flags.supportsLoop(&probe);
         num_layers = sm.num_hidden_layers;
         hidden_size = sm.hidden_size;
@@ -1350,7 +1349,7 @@ fn savedOverride(sfile: *const model_settings.Settings, raw_path: []const u8, ca
 /// `POST /v1/models/loop/download {"model":"<id>"[, "update":true]}`: starts an atomic, SHA-256-verified
 /// download or rollback-safe update of the official loop adapter for a registered Cooler-eligible model.
 pub fn handleDownload(allocator: Allocator, stream: *http_conn.Conn, body: []const u8) !void {
-    const registry = server_state.global_registry orelse {
+    const registry = server_state.shared().global_registry orelse {
         return http_conn.sendErrorResponse(allocator, stream, "503 Service Unavailable", "internal_error", http.not_ready_message, 503);
     };
     if (download_progress.startRefused(http_conn.peerIsLoopback(stream), server_state.g_api_key != null or server_state.g_admin_key != null)) {
@@ -1447,7 +1446,7 @@ pub fn handleDownload(allocator: Allocator, stream: *http_conn.Conn, body: []con
 /// `POST /v1/models/loop/check` (empty body, `{}`, or `{"model":"<id>"}`): explicitly checks Hugging Face
 /// for the latest loop adapter manifest(s), bypassing the 24h TTL cache.
 pub fn handleCheck(allocator: Allocator, stream: *http_conn.Conn, body: []const u8) !void {
-    const registry = server_state.global_registry orelse {
+    const registry = server_state.shared().global_registry orelse {
         return http_conn.sendErrorResponse(allocator, stream, "503 Service Unavailable", "internal_error", http.not_ready_message, 503);
     };
     if (download_progress.startRefused(http_conn.peerIsLoopback(stream), server_state.g_api_key != null or server_state.g_admin_key != null)) {
@@ -1582,7 +1581,7 @@ test "loop_download: populateLoopProps fills catalog, hf_cache block, version fi
     const dir = pbuf[0..try tmp.dir.realPath(io, &pbuf)];
 
     // 1. Fresh model without /loop: download metadata + Tier 1 latest_version/fingerprint, update_available = false.
-    var lp: models_api.LoopProps = .{ .supported = true, .baked_available = false };
+    var lp: loop_spec.LoopProps = .{ .supported = true, .baked_available = false };
     populateLoopProps(a, io, &lp, "qwen4_moe", 40, 2048, dir, false);
     try testing.expectEqualStrings("sliderforthewin/Looped-Qwen4-35B-A3B", lp.download_repo.?);
     try testing.expectEqual(@as(u64, 23_924_759), lp.download_bytes);
@@ -1594,7 +1593,7 @@ test "loop_download: populateLoopProps fills catalog, hf_cache block, version fi
     try testing.expectEqual(loop_spec.DownloadState.idle, lp.download_state);
 
     // 2. Non-1017 DeepSeek-V4.1 checkpoint (e.g. 1214 or missing 1017 weight probe) must NOT receive the 1017 catalog entry.
-    var ds_1214: models_api.LoopProps = .{ .supported = true, .baked_available = false };
+    var ds_1214: loop_spec.LoopProps = .{ .supported = true, .baked_available = false };
     populateLoopProps(a, io, &ds_1214, "deepseek_v41", 40, 5120, dir, false);
     try testing.expect(ds_1214.download_repo == null);
     try testing.expectEqual(@as(u64, 0), ds_1214.download_bytes);
@@ -1615,7 +1614,7 @@ test "loop_download: populateLoopProps fills catalog, hf_cache block, version fi
         \\"source":{"run":"r5a","step":300}}
         ,
     });
-    var ds_old: models_api.LoopProps = .{ .supported = true, .baked_available = true };
+    var ds_old: loop_spec.LoopProps = .{ .supported = true, .baked_available = true };
     populateLoopProps(a, io, &ds_old, "deepseek_v41", 40, 5120, dir, false);
     try testing.expectEqualStrings("r5a-000300", ds_old.installed_version.slice().?);
     try testing.expectEqualStrings("v41-000060", ds_old.latest_version.slice().?);
@@ -1632,7 +1631,7 @@ test "loop_download: populateLoopProps fills catalog, hf_cache block, version fi
         \\"source":{"source":"v41_graft_train/ckpt/step-000060/loop","step":60}}
         ,
     });
-    var ds_cur: models_api.LoopProps = .{ .supported = true, .baked_available = true };
+    var ds_cur: loop_spec.LoopProps = .{ .supported = true, .baked_available = true };
     populateLoopProps(a, io, &ds_cur, "deepseek_v41", 40, 5120, dir, false);
     try testing.expectEqualStrings("v41-000060", ds_cur.installed_version.slice().?);
     try testing.expectEqualStrings("v41-000060", ds_cur.latest_version.slice().?);
@@ -1653,16 +1652,16 @@ test "loop_download: populateLoopProps fills catalog, hf_cache block, version fi
     }
 
     // 4. Read-only HF cache marks download_blocked_reason = "hf_cache".
-    var hf_lp: models_api.LoopProps = .{ .supported = true, .baked_available = false };
+    var hf_lp: loop_spec.LoopProps = .{ .supported = true, .baked_available = false };
     populateLoopProps(a, io, &hf_lp, "qwen4_exp", 48, 2560, dir, true);
     try testing.expectEqualStrings("sliderforthewin/Looped-Qwen3.8-Flash-Next", hf_lp.download_repo.?);
     try testing.expectEqualStrings("hf_cache", hf_lp.download_blocked_reason.?);
 
     // 5. Unsupported model and wrong geometry leave download_repo = null.
-    var unsup: models_api.LoopProps = .{ .supported = false };
+    var unsup: loop_spec.LoopProps = .{ .supported = false };
     populateLoopProps(a, io, &unsup, "qwen4_moe", 40, 2048, dir, false);
     try testing.expect(unsup.download_repo == null);
-    var cut: models_api.LoopProps = .{ .supported = true };
+    var cut: loop_spec.LoopProps = .{ .supported = true };
     populateLoopProps(a, io, &cut, "qwen4_moe", 4, 2048, dir, false);
     try testing.expect(cut.download_repo == null);
 }
@@ -1861,7 +1860,7 @@ test "loop_download: end-to-end loopback download, SHA-256 failure cleanup, .sus
     const inst_v2 = loop_spec.readInstalledInfo(a, io, model_dir, entry).?;
     try testing.expectEqualSlices(u8, &sha_v2, &inst_v2.fingerprint);
     try testing.expectEqualStrings("v2-test", inst_v2.version());
-    var lp_after: models_api.LoopProps = .{ .supported = true, .baked_available = true };
+    var lp_after: loop_spec.LoopProps = .{ .supported = true, .baked_available = true };
     populateLoopProps(a, io, &lp_after, "qwen4_moe", 40, 2048, model_dir, false);
     try testing.expect(!lp_after.update_available);
     try testing.expectEqualStrings("v2-test", lp_after.installed_version.slice().?);
@@ -1925,7 +1924,7 @@ test "loop_download: an empty /loop manifest reads as not installed, and a stray
     try tmp.dir.createDirPath(io, "loop");
     try tmp.dir.writeFile(io, .{ .sub_path = "loop/loop_adapter_mlx.json", .data = "" });
     try testing.expect(!loop_spec.hasBakedAdapter(io, dir));
-    var empty: models_api.LoopProps = .{ .supported = true, .baked_available = loop_spec.hasBakedAdapter(io, dir) };
+    var empty: loop_spec.LoopProps = .{ .supported = true, .baked_available = loop_spec.hasBakedAdapter(io, dir) };
     populateLoopProps(a, io, &empty, "qwen4_moe", 40, 2048, dir, false);
     try testing.expect(empty.installed_fingerprint.slice() == null);
     try testing.expectEqual(loop_spec.DownloadState.idle, empty.download_state);
@@ -1935,7 +1934,7 @@ test "loop_download: an empty /loop manifest reads as not installed, and a stray
     try tmp.dir.writeFile(io, .{ .sub_path = "loop/loop_adapter_mlx.json", .data = "{\"sha256\":\"" ++ sha ++ "\",\"num_passes\":3}" });
     try tmp.dir.writeFile(io, .{ .sub_path = "loop/loop.json", .data = "{}" });
     try testing.expect(loop_spec.hasBakedAdapter(io, dir));
-    var shadowed: models_api.LoopProps = .{ .supported = true, .baked_available = true };
+    var shadowed: loop_spec.LoopProps = .{ .supported = true, .baked_available = true };
     populateLoopProps(a, io, &shadowed, "qwen4_moe", 40, 2048, dir, false);
     try testing.expectEqualStrings(sha, shadowed.installed_fingerprint.slice().?);
     try testing.expect(shadowed.update_available);
@@ -1970,7 +1969,7 @@ test "loop_download: startDownloadIfListed refuses deleting or retired entries u
     const reg = try ModelRegistry.init(testing.allocator, io, null, 2, 0, null);
     defer reg.deinit();
     const entry = try reg.registerStub("m", model_dir, 100);
-    const cat_entry = &loop_spec.official_catalog[0];
+    const cat_entry = &loop_catalog.officialCatalog()[0];
 
     entry.deleting = true;
     try expectError(error.UnknownModelId, startDownloadIfListed(io, reg, entry, "m", model_dir, cat_entry, false));

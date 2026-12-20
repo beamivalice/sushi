@@ -121,7 +121,7 @@ const RegistryUse = struct {
         defer unlock();
         if (stopping) return null;
         registry_users += 1;
-        return .{ .registry = server_state.global_registry };
+        return .{ .registry = server_state.shared().global_registry };
     }
 
     fn end(_: RegistryUse) void {
@@ -266,7 +266,7 @@ fn currentConnections(io: std.Io, registry: ?*ModelRegistry) u8 {
 
 /// The models folder the Settings tab edits: the `--model-dir` flag, else `server.models_dir`, else the default.
 fn destRoot(buf: []u8, io: std.Io, registry: ?*ModelRegistry) Dest {
-    const locks = &model_settings.launch_locks;
+    const locks = &model_settings.shared().launch_locks;
     if (locks.models_dir.set) return .{ .path = locks.models_dir.text(), .source = "flag", .locked = true };
     var path_buf: [std.fs.max_path_bytes]u8 = undefined;
     const settings_path = settingsPath(&path_buf, registry);
@@ -346,7 +346,7 @@ fn precheckNeed(io: std.Io, dest: []const u8, size: u64, files: []const hf_pull.
 /// The id of the model in memory served from `folder`, or null. Caller holds the registry's mutex. An unloading model
 /// counts: requests still read it until its drain ends, and the unload may be refused and the model serve on.
 fn loadedModelAtLocked(allocator: Allocator, folder: *const FolderId) Allocator.Error!?[]u8 {
-    const reg = server_state.global_registry orelse return null;
+    const reg = server_state.shared().global_registry orelse return null;
     const e = reg.peekByPathLocked(folder) orelse return null;
     if (e.deleting) return try allocator.dupe(u8, e.id);
     switch (e.state) {
@@ -828,14 +828,14 @@ fn render(allocator: Allocator, io: std.Io) ![]u8 {
     }
 
     var dest_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const dest = destRoot(&dest_buf, io, server_state.global_registry);
+    const dest = destRoot(&dest_buf, io, server_state.shared().global_registry);
     var roots_buf: [9][]const u8 = undefined;
-    const rs = roots(&roots_buf, dest.path, server_state.global_registry);
+    const rs = roots(&roots_buf, dest.path, server_state.shared().global_registry);
     const volume = try disk_placement.cacheVolumeAt(allocator, dest.path, false);
     defer volume.deinit(allocator);
     const ram = status.getTotalMemBytes();
     const ram_gb = cli.installedGb(ram);
-    const conns = currentConnections(io, server_state.global_registry);
+    const conns = currentConnections(io, server_state.shared().global_registry);
 
     var out: std.Io.Writer.Allocating = .init(allocator);
     errdefer out.deinit();
@@ -901,7 +901,7 @@ fn bodyRepo(arena: Allocator, body: []const u8) ?[]const u8 {
 /// mutex spans both steps: a load checks the queue under it (`load_gate`). The folder is checked whether or not its
 /// pack looks installed: a stopped pull's folder (its `.pull-incomplete` marker) can hold a loaded model too.
 fn claimDest(arena: Allocator, io: std.Io, repo: []const u8, dest: []const u8, folder: *const FolderId, update: bool) struct { loaded_as: ?[]u8, queued: anyerror!bool } {
-    const reg = server_state.global_registry;
+    const reg = server_state.shared().global_registry;
     if (reg) |r| r.mutex.lockUncancelable(r.io);
     defer if (reg) |r| r.mutex.unlock(r.io);
     // A model whose id cannot be copied is still in memory: the claim fails, never queues over it.
@@ -937,13 +937,13 @@ pub fn handleStart(allocator: Allocator, stream: *http_conn.Conn, body: []const 
     } orelse return http_conn.sendErrorResponse(allocator, stream, "404 Not Found", "not_found", "Not a published Sushi pack; Check again refreshes the list", 404);
 
     var dest_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const root = destRoot(&dest_buf, stream.io, server_state.global_registry).path;
+    const root = destRoot(&dest_buf, stream.io, server_state.shared().global_registry).path;
     var roots_buf: [9][]const u8 = undefined;
-    const installed = installedPath(arena, stream.io, roots(&roots_buf, root, server_state.global_registry), repo);
+    const installed = installedPath(arena, stream.io, roots(&roots_buf, root, server_state.shared().global_registry), repo);
     if (installed == null and root.len == 0) {
         return http_conn.sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "HOME is not set; pass --model-dir or set server.models_dir", 400);
     }
-    const dest = installed orelse try downloadFolder(arena, stream.io, roots(&roots_buf, root, server_state.global_registry), root, repo);
+    const dest = installed orelse try downloadFolder(arena, stream.io, roots(&roots_buf, root, server_state.shared().global_registry), root, repo);
     var warning: ?[]const u8 = null;
     if (installed == null) if (size) |s| if (disk_placement.volumeSpaceNear(dest)) |v| {
         const need = precheckNeed(stream.io, dest, s, listing);
@@ -1087,9 +1087,9 @@ test "downloads: an update is refused for a model in memory, also while it loads
     const reg = try ModelRegistry.init(testing.allocator, testing.io, null, 2, 0, null);
     defer reg.deinit();
     const e = try reg.registerStub("m", "/packs/m", 10);
-    const prev = server_state.global_registry;
-    server_state.global_registry = reg;
-    defer server_state.global_registry = prev;
+    const prev = server_state.shared().global_registry;
+    server_state.shared().global_registry = reg;
+    defer server_state.shared().global_registry = prev;
     for (std.enums.values(@import("model_registry.zig").LoadState)) |state| {
         e.state = state;
         const folder = try FolderId.of(testing.io, "/packs/m/");
@@ -1291,19 +1291,19 @@ const FolderFixture = struct {
         var rb: [std.fs.max_path_bytes]u8 = undefined;
         const real = rb[0..try self.tmp.dir.realPath(io, &rb)];
         self.root = try std.fmt.bufPrint(&self.root_buf, "{s}/", .{real});
-        self.saved_locks = model_settings.launch_locks;
-        model_settings.launch_locks.models_dir.pin("{s}", .{self.root});
+        self.saved_locks = model_settings.shared().launch_locks;
+        model_settings.shared().launch_locks.models_dir.pin("{s}", .{self.root});
         const found = try md.discoverModelsMany(io, testing.allocator, &.{self.root});
         self.reg = try @import("model_registry.zig").ModelRegistry.init(testing.allocator, io, found, 2, 0, null);
         self.reg.load_gate = &loadGate;
-        self.prev_reg = server_state.global_registry;
-        server_state.global_registry = self.reg;
+        self.prev_reg = server_state.shared().global_registry;
+        server_state.shared().global_registry = self.reg;
     }
 
     fn deinit(self: *FolderFixture) void {
-        server_state.global_registry = self.prev_reg;
+        server_state.shared().global_registry = self.prev_reg;
         self.reg.deinit();
-        model_settings.launch_locks = self.saved_locks;
+        model_settings.shared().launch_locks = self.saved_locks;
         self.tmp.cleanup();
     }
 
@@ -1312,7 +1312,7 @@ const FolderFixture = struct {
         _ = self;
         var dest_buf: [std.fs.max_path_bytes]u8 = undefined;
         var roots_buf: [9][]const u8 = undefined;
-        return installedPath(arena, testing.io, roots(&roots_buf, destRoot(&dest_buf, testing.io, server_state.global_registry).path, server_state.global_registry), cli.aliases()[0].repo) orelse error.PackNotInstalled;
+        return installedPath(arena, testing.io, roots(&roots_buf, destRoot(&dest_buf, testing.io, server_state.shared().global_registry).path, server_state.shared().global_registry), cli.aliases()[0].repo) orelse error.PackNotInstalled;
     }
 };
 
@@ -1384,15 +1384,15 @@ test "downloads: a pack folder spelled in another case than the catalog's still 
     try tmp.dir.writeFile(io, .{ .sub_path = try std.fmt.bufPrint(&sb, "{s}/model.safetensors", .{lower}), .data = "0123456789" });
     var rb: [std.fs.max_path_bytes]u8 = undefined;
     const root = rb[0..try tmp.dir.realPath(io, &rb)];
-    const saved_locks = model_settings.launch_locks;
-    defer model_settings.launch_locks = saved_locks;
-    model_settings.launch_locks.models_dir.pin("{s}", .{root});
+    const saved_locks = model_settings.shared().launch_locks;
+    defer model_settings.shared().launch_locks = saved_locks;
+    model_settings.shared().launch_locks.models_dir.pin("{s}", .{root});
     const found = try md.discoverModelsMany(io, testing.allocator, &.{root});
     const reg = try ModelRegistry.init(testing.allocator, io, found, 2, 0, null);
     defer reg.deinit();
-    const prev = server_state.global_registry;
-    server_state.global_registry = reg;
-    defer server_state.global_registry = prev;
+    const prev = server_state.shared().global_registry;
+    server_state.shared().global_registry = reg;
+    defer server_state.shared().global_registry = prev;
     const e = reg.peek(lower) orelse return error.PackNotDiscovered;
     e.state = .ready;
     defer e.state = .unloaded;
@@ -1402,7 +1402,7 @@ test "downloads: a pack folder spelled in another case than the catalog's still 
     tmp.dir.access(io, name, .{}) catch return error.SkipZigTest;
     var dest_buf: [std.fs.max_path_bytes]u8 = undefined;
     var roots_buf: [9][]const u8 = undefined;
-    const installed = installedPath(arena_state.allocator(), io, roots(&roots_buf, destRoot(&dest_buf, io, server_state.global_registry).path, server_state.global_registry), repo) orelse return error.PackNotInstalled;
+    const installed = installedPath(arena_state.allocator(), io, roots(&roots_buf, destRoot(&dest_buf, io, server_state.shared().global_registry).path, server_state.shared().global_registry), repo) orelse return error.PackNotInstalled;
     reg.mutex.lockUncancelable(io);
     const loaded_as = try loadedModelAtLocked(arena_state.allocator(), &(try FolderId.of(testing.io, installed)));
     reg.mutex.unlock(io);
@@ -1436,7 +1436,7 @@ const GateFixture = struct {
     prev: ?*@import("model_registry.zig").ModelRegistry = null,
 
     fn deinit(s: *GateFixture) void {
-        server_state.global_registry = s.prev;
+        server_state.shared().global_registry = s.prev;
         s.reg.deinit();
         s.tmp.cleanup();
     }
@@ -1450,8 +1450,8 @@ test "downloads: a loaded pack folder renamed in case only still refuses an upda
     try s.tmp.dir.writeFile(io, .{ .sub_path = "beamster/Pack/model.safetensors", .data = "0123456789" });
     s.root = s.root_buf[0..try s.tmp.dir.realPath(io, &s.root_buf)];
     s.reg = try ModelRegistry.init(testing.allocator, io, try md.discoverModelsMany(io, testing.allocator, &.{s.root}), 2, 0, null);
-    s.prev = server_state.global_registry;
-    server_state.global_registry = s.reg;
+    s.prev = server_state.shared().global_registry;
+    server_state.shared().global_registry = s.reg;
     defer s.deinit();
     s.reg.load_gate = &loadGate;
     const e = s.reg.peek("beamster/Pack") orelse return error.PackNotDiscovered;
@@ -1500,8 +1500,8 @@ test "downloads: a symlinked models folder pointed at a stopped pull's copy: the
     var lb: [std.fs.max_path_bytes]u8 = undefined;
     const link_root = try std.fmt.bufPrint(&lb, "{s}/models", .{s.root});
     s.reg = try ModelRegistry.init(testing.allocator, io, try md.discoverModelsMany(io, testing.allocator, &.{link_root}), 2, 0, null);
-    s.prev = server_state.global_registry;
-    server_state.global_registry = s.reg;
+    s.prev = server_state.shared().global_registry;
+    server_state.shared().global_registry = s.reg;
     defer s.deinit();
     s.reg.load_gate = &loadGate;
     const e = s.reg.peek("beamster/P") orelse return error.PackNotDiscovered;
@@ -1529,9 +1529,9 @@ test "downloads: a pull reports done only once its pack is registered, so the on
     const reg = try ModelRegistry.init(testing.allocator, io, null, 2, 0, null);
     defer reg.deinit();
     reg.settings_path = "/nonexistent/sushi-test/model-settings.json";
-    const prev = server_state.global_registry;
-    server_state.global_registry = reg;
-    defer server_state.global_registry = prev;
+    const prev = server_state.shared().global_registry;
+    server_state.shared().global_registry = reg;
+    defer server_state.shared().global_registry = prev;
     pack_update.record(testing.io, dest, .{ .available = .{ .local = "1.0", .latest = "2.0", .command = "sushi pull x", .repo = "beamster/Fresh" } });
     defer pack_update.record(testing.io, dest, .current);
     const job = try Job.create(testing.allocator, "beamster/Fresh", dest, true);
@@ -1583,9 +1583,9 @@ test "downloads: a pull that finishes as the server stops registers its pack bef
     const reg = try ModelRegistry.init(testing.allocator, io, null, 2, 0, null);
     defer reg.deinit();
     reg.settings_path = "/nonexistent/sushi-test/model-settings.json";
-    const prev = server_state.global_registry;
-    server_state.global_registry = reg;
-    defer server_state.global_registry = prev;
+    const prev = server_state.shared().global_registry;
+    server_state.shared().global_registry = reg;
+    defer server_state.shared().global_registry = prev;
     const job = try Job.create(testing.allocator, "beamster/Late", dest, false);
     defer job.destroy();
     job.phase = .verifying;
@@ -1631,9 +1631,9 @@ test "downloads: a catalog refresh that starts after the server stopped reads no
     const reg = try ModelRegistry.init(testing.allocator, io, null, 2, 0, null);
     defer reg.deinit();
     reg.settings_path = "/nonexistent/sushi-test/model-settings.json";
-    const prev = server_state.global_registry;
-    server_state.global_registry = reg;
-    defer server_state.global_registry = prev;
+    const prev = server_state.shared().global_registry;
+    server_state.shared().global_registry = reg;
+    defer server_state.shared().global_registry = prev;
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     stop();
@@ -1647,9 +1647,9 @@ test "downloads: a pull that finishes after the server stopped registers nothing
     const reg = try ModelRegistry.init(testing.allocator, io, null, 2, 0, null);
     defer reg.deinit();
     reg.settings_path = "/nonexistent/sushi-test/model-settings.json";
-    const prev = server_state.global_registry;
-    server_state.global_registry = reg;
-    defer server_state.global_registry = prev;
+    const prev = server_state.shared().global_registry;
+    server_state.shared().global_registry = reg;
+    defer server_state.shared().global_registry = prev;
     const job = try Job.create(testing.allocator, "beamster/Never", "/nonexistent/sushi-test/beamster/Never", false);
     defer job.destroy();
     job.phase = .verifying;
@@ -1666,9 +1666,9 @@ test "downloads: a pull whose files finished as the server stops ends done and r
     const reg = try ModelRegistry.init(testing.allocator, io, null, 2, 0, null);
     defer reg.deinit();
     reg.settings_path = "/nonexistent/sushi-test/model-settings.json";
-    const prev = server_state.global_registry;
-    server_state.global_registry = reg;
-    defer server_state.global_registry = prev;
+    const prev = server_state.shared().global_registry;
+    server_state.shared().global_registry = reg;
+    defer server_state.shared().global_registry = prev;
     const dest = "/nonexistent/sushi-test/beamster/Finished";
     const job = try Job.create(testing.allocator, "beamster/Finished", dest, true);
     defer job.destroy();
@@ -1711,9 +1711,9 @@ test "downloads: a Stop sent while the finished pull's pack is being registered 
     const reg = try ModelRegistry.init(testing.allocator, io, null, 2, 0, null);
     defer reg.deinit();
     reg.settings_path = "/nonexistent/sushi-test/model-settings.json";
-    const prev = server_state.global_registry;
-    server_state.global_registry = reg;
-    defer server_state.global_registry = prev;
+    const prev = server_state.shared().global_registry;
+    server_state.shared().global_registry = reg;
+    defer server_state.shared().global_registry = prev;
     const job = try Job.create(testing.allocator, "beamster/Late", dest, false);
     job.phase = .verifying;
     lock();
@@ -1755,9 +1755,9 @@ test "downloads: a Stop that lands as the last file verifies ends the job stoppe
     const reg = try ModelRegistry.init(testing.allocator, io, null, 2, 0, null);
     defer reg.deinit();
     reg.settings_path = "/nonexistent/sushi-test/model-settings.json";
-    const prev = server_state.global_registry;
-    server_state.global_registry = reg;
-    defer server_state.global_registry = prev;
+    const prev = server_state.shared().global_registry;
+    server_state.shared().global_registry = reg;
+    defer server_state.shared().global_registry = prev;
     const job = try Job.create(testing.allocator, "beamster/Never", "/nonexistent/sushi-test/beamster/Never", false);
     defer job.destroy();
     job.phase = .verifying;

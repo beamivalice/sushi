@@ -17,6 +17,12 @@ const engram_exports = @import("engram_exports.zig");
 const media_types = @import("media_types.zig");
 const media_call = @import("media_call.zig");
 const media_exports = @import("media_exports.zig");
+const server_api_types = @import("server_api_types.zig");
+const server_api_call = @import("server_api_call.zig");
+const server_api_exports = @import("server_api_exports.zig");
+const host_call = @import("host_call.zig");
+const host_exports = @import("host_exports.zig");
+const expectError = @import("test_expect.zig").expectError;
 
 test "tp: firstLostError never falls through to foreign @errorFromInt and preserves unmapped names" {
     err_name.clearLast();
@@ -275,4 +281,60 @@ test "media cross-unit ABI: verifySigs, layout parity, and media/vision/WebP err
     try std.testing.expectEqual(@as(usize, 1), skip.images);
     try std.testing.expectEqual(@as(usize, 0), skip.videos);
     try std.testing.expectEqual(@as(usize, 4), skip.rows);
+}
+
+test "server_api cross-unit ABI: verifySigs, TurnModels C-ABI error marshaling, and HTTP/WS error names" {
+    comptime {
+        unit_call.verifySigs(server_api_call.Sigs, server_api_exports.fns);
+        unit_call.verifySigs(host_call.Sigs, host_exports.fns);
+    }
+
+    // Verify TurnModels C-ABI adapter preserves both Known errors and unmapped foreign errors via err_name.
+    const Stub = struct {
+        fn holdKnown(_: std.mem.Allocator, _: *server_api_types.Conn, _: []const u8) anyerror!?*server_api_types.LoadedModel {
+            return error.UnknownModelId;
+        }
+        fn holdUnmapped(_: std.mem.Allocator, _: *server_api_types.Conn, _: []const u8) anyerror!?*server_api_types.LoadedModel {
+            return error.CustomWsHoldFault;
+        }
+        fn releaseNoop(_: *server_api_types.LoadedModel) void {}
+    };
+    var dummy_conn: server_api_types.Conn = undefined;
+    const known_tm = server_api_types.cAbiTurnModels(Stub.holdKnown, Stub.releaseNoop, null);
+    try expectError(error.UnknownModelId, known_tm.acquire(std.testing.allocator, &dummy_conn, "m"));
+
+    err_name.clearLast();
+    const unmapped_tm = server_api_types.cAbiTurnModels(Stub.holdUnmapped, Stub.releaseNoop, null);
+    try expectError(error.EngineFailed, unmapped_tm.acquire(std.testing.allocator, &dummy_conn, "m"));
+    try std.testing.expectEqualStrings("CustomWsHoldFault", err_name.last());
+
+    // Every HTTP/WS/API error crossing `server_api.o` <-> `host.o` must survive `err_name.toError` intact.
+    for ([_]struct { name: []const u8, err: anyerror }{
+        .{ .name = "BrokenPipe", .err = error.BrokenPipe },
+        .{ .name = "ConnectionResetByPeer", .err = error.ConnectionResetByPeer },
+        .{ .name = "SendTimedOut", .err = error.SendTimedOut },
+        .{ .name = "ReadStalled", .err = error.ReadStalled },
+        .{ .name = "BadChunk", .err = error.BadChunk },
+        .{ .name = "BadFraming", .err = error.BadFraming },
+        .{ .name = "FramingOverAllowance", .err = error.FramingOverAllowance },
+        .{ .name = "UnsupportedCoding", .err = error.UnsupportedCoding },
+        .{ .name = "WsClosed", .err = error.WsClosed },
+        .{ .name = "WsFraming", .err = error.WsFraming },
+        .{ .name = "WsHandshake", .err = error.WsHandshake },
+        .{ .name = "WsProtocol", .err = error.WsProtocol },
+        .{ .name = "WsTooLarge", .err = error.WsTooLarge },
+        .{ .name = "WsVersion", .err = error.WsVersion },
+        .{ .name = "ModelDeleting", .err = error.ModelDeleting },
+        .{ .name = "ModelNotLoaded", .err = error.ModelNotLoaded },
+        .{ .name = "MissingCallId", .err = error.MissingCallId },
+        .{ .name = "MissingToolName", .err = error.MissingToolName },
+        .{ .name = "MissingToolUseId", .err = error.MissingToolUseId },
+        .{ .name = "OpenedCallMoved", .err = error.OpenedCallMoved },
+        .{ .name = "TooManyInputItems", .err = error.TooManyInputItems },
+    }) |tc| {
+        try std.testing.expectEqual(tc.err, err_name.toError(tc.name));
+    }
+
+    // Smoke-check `webui_indexHtml` through `server_api_exports.fns` directly.
+    try std.testing.expect(server_api_exports.fns.webui_indexHtml().len > 0);
 }

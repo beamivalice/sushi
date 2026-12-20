@@ -9,32 +9,40 @@ const json_repair = @import("tool_calls/json_repair.zig");
 const tag_dispatch = @import("tool_calls/tag_dispatch.zig");
 const Dialect = tool_syntax.Dialect;
 const ParsedToolCall = tool_syntax.ParsedToolCall;
+const shared_cell = @import("shared_cell.zig");
 const toolNameIsDeclared = tool_syntax.toolNameIsDeclared;
 
-/// Set around a read of the text of a generation that is still running (`reply.pendingCall`, which a stream's keepalive
-/// repeats on the growing buffer): the final read writes each `[tool-parse]` note once, so the partial one writes none.
-/// Only these notes wait; every other line a read raises still writes.
-threadlocal var partial_read_depth: u32 = 0;
+pub const TlsState = struct {
+    /// Set around a read of the text of a generation that is still running (`reply.pendingCall`, which a stream's keepalive
+    /// repeats on the growing buffer): the final read writes each `[tool-parse]` note once, so the partial one writes none.
+    /// Only these notes wait; every other line a read raises still writes.
+    partial_read_depth: u32 = 0,
+    /// `[tool-parse]` lines this thread has written: a test holds a reply to the lines its one final read writes.
+    notes_written: usize = 0,
+};
+pub const tls_cell = shared_cell.SharedThreadLocal(TlsState, "tool_calls_tls", .{});
 
 pub const PartialRead = struct {
     pub fn begin() PartialRead {
-        partial_read_depth += 1;
+        tls_cell.get().partial_read_depth += 1;
         return .{};
     }
 
     pub fn end(self: PartialRead) void {
         _ = self;
-        partial_read_depth -= 1;
+        tls_cell.get().partial_read_depth -= 1;
     }
 };
 
-/// `[tool-parse]` lines this thread has written: a test holds a reply to the lines its one final read writes.
-pub threadlocal var notes_written: usize = 0;
+pub fn notesWritten() usize {
+    return tls_cell.get().notes_written;
+}
 
 /// A `[tool-parse]` line: what the parse chain did to the text it read.
 pub fn note(level: log.Level, comptime fmt: []const u8, args: anytype) void {
-    if (partial_read_depth > 0) return;
-    notes_written += 1;
+    const tls = tls_cell.get();
+    if (tls.partial_read_depth > 0) return;
+    tls.notes_written += 1;
     log.atLevel(level, fmt, args);
 }
 

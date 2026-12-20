@@ -156,6 +156,21 @@ pub fn homeDirFrom(raw: ?[*:0]const u8) ?[]const u8 {
     return if (s.len > 0) s else null;
 }
 
+pub const FolderError = std.Io.Dir.OpenError || std.Io.File.RealPathError;
+
+/// Why a folder will not open, by name. On macOS, EPERM is the privacy control that guards external drives and
+/// protected folders per app; EACCES is the folder's own owner and mode.
+pub fn folderOpenRefusal(err: FolderError) error{Canceled}![]const u8 {
+    return switch (err) {
+        error.Canceled => error.Canceled,
+        error.FileNotFound => "no such folder",
+        error.NotDir => "not a folder",
+        error.PermissionDenied => "no permission to read this folder: macOS privacy settings keep it from sushi; allow the app that runs sushi in System Settings → Privacy & Security → Files and Folders (Removable Volumes for an external drive) or Full Disk Access",
+        error.AccessDenied => "no permission to read this folder: its permissions do not let this user open it",
+        inline else => |e| "cannot open this folder: " ++ @errorName(e),
+    };
+}
+
 /// Returns `$HOME` when set and non-empty, or null when unset/empty.
 pub fn homeDir() ?[]const u8 {
     return homeDirFrom(std.c.getenv("HOME"));

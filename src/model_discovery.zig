@@ -26,6 +26,8 @@ const expert_quant = @import("expert_quant.zig");
 const expert_io = @import("expert_io.zig");
 const sushi_exl3 = @import("sushi_exl3");
 const arch_config = @import("arch/config.zig");
+const model_mod = @import("model.zig");
+const shared_cell = @import("shared_cell.zig");
 const expectError = @import("test_expect.zig").expectError;
 
 /// Discovery silently skips any subdirectory whose `config.json` declares a `model_type` no served arch lists, so
@@ -1585,7 +1587,7 @@ pub const StubMetaCache = struct {
 };
 
 /// The process-wide memo. The empty default needs no allocator, so no `init` step.
-var stub_meta_cache: StubMetaCache = .{};
+pub const stub_meta_cache_cell = shared_cell.Shared(StubMetaCache, "model_discovery_stub_meta", .{});
 
 /// The memo's own allocator: it outlives every request arena, and `smp_allocator`
 /// keeps a cache hit off a per-thread allocator's lock.
@@ -1593,13 +1595,69 @@ const stub_meta_cache_gpa = std.heap.smp_allocator;
 
 /// The memo, for tests.
 pub fn stubMetaCache() *StubMetaCache {
-    return &stub_meta_cache;
+    return stub_meta_cache_cell.get();
 }
 
 /// Forgets every memoized stub (the entries' dirs may be gone or rewritten):
 /// `handleModelsRescan` and a settings change call this.
 pub fn clearStubMetaCache(io: std.Io) void {
-    stub_meta_cache.deinit(stub_meta_cache_gpa, io);
+    stub_meta_cache_cell.get().deinit(stub_meta_cache_gpa, io);
+}
+
+/// Copies parsed `expert_quant`, `trunk_quant`, and `mtp_quant` facts from `StubMeta` onto a probe `ModelConfig`,
+/// failing closed whenever any of those blocks was present in `config.json` but invalid/legacy so format-gated
+/// Cooler probes (`estimateForPreview`, `stubProbeConfig`) match `qwen4_cooler.formatOf`.
+pub fn applyStubQuantFields(cfg: *model_mod.ModelConfig, sm: *const StubMeta) void {
+    if (sm.expert_quant_present) {
+        if (sm.expert_quant_codebook) |cb| {
+            cfg.expert_layout = .exl3_k4;
+            cfg.expert_quant_codebook = cb;
+        } else {
+            cfg.expert_layout = .quantized_split;
+        }
+    }
+    if (sm.trunk_quant_present) {
+        if (sm.trunk_quant_codebook) |cb| {
+            cfg.trunk_quant = .{ .codebook = cb };
+            cfg.trunk_quant_rate = sm.trunk_quant_rate;
+        } else {
+            cfg.trunk_quant = .{ .codebook = .alpha };
+            cfg.expert_layout = .quantized_split;
+        }
+    }
+    if (sm.mtp_quant_present) {
+        if (sm.mtp_quant_codebook) |cb| {
+            cfg.mtp_expert_quant = .{ .rate = .{ .n = 64 }, .codebook = cb };
+        } else {
+            cfg.mtp_expert_quant = .{ .rate = .{ .n = 64 }, .codebook = .alpha };
+            cfg.expert_layout = .quantized_split;
+        }
+    }
+}
+
+/// Builds a lightweight `ModelConfig` probe from `StubMeta` and per-model settings for unloaded-stub
+/// capability checks (`/v1/models` `meta.loop` and `/v1/settings` `stubFitFrom`) so Cooler format gaps,
+/// launch opt-outs, and saved `*_cooler: false` settings gate features identically before and after load.
+pub fn stubProbeConfig(arch: []const u8, sm: *const StubMeta, override: model_settings.Override) model_mod.ModelConfig {
+    var cfg = model_mod.ModelConfig{
+        .model_type = arch,
+        .quant_bits = sm.quant_bits,
+    };
+    if (!sm.expert_quant_present) {
+        if (arch_config.factsOfType(arch)) |f| {
+            if (f.expert_source == .mxfp4_w123) {
+                cfg.expert_layout = .mxfp4_w123;
+            } else if (!sm.found) {
+                // Missing or unreadable config.json: fail closed for format-gated Cooler archs (e.g. qwen4_exp).
+                cfg.expert_layout = .quantized_split;
+            }
+        } else if (!sm.found) {
+            cfg.expert_layout = .quantized_split;
+        }
+    }
+    applyStubQuantFields(&cfg, sm);
+    _ = override;
+    return cfg;
 }
 
 /// `readStubMeta`, memoized: when the `stub_meta_files` stats match the cached
@@ -1620,13 +1678,13 @@ pub fn readStubMetaCached(io: std.Io, allocator: std.mem.Allocator, abs_path: []
     // are not reusable. A symlink to a regular file (HF Hub blobs) is memoized.
     const memoizable = fp.files[0].present or fp.files[1].present;
     if (memoizable) {
-        if (stub_meta_cache.get(io, trimmed, &fp)) |hit| return hit;
+        if (stub_meta_cache_cell.get().get(io, trimmed, &fp)) |hit| return hit;
     }
     const meta = readStubMetaInDir(io, allocator, trimmed, dir);
     // Only a readable config.json is worth memoizing; `found` is false for a
     // missing, unreadable or unparseable one, and those may heal at any moment.
     if (memoizable and meta.found) {
-        stub_meta_cache.put(stub_meta_cache_gpa, io, trimmed, fp, meta) catch {};
+        stub_meta_cache_cell.get().put(stub_meta_cache_gpa, io, trimmed, fp, meta) catch {};
     }
     return meta;
 }

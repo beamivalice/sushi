@@ -364,7 +364,7 @@ pub fn tryParseLaunchArgs(
                 .no_prevent_sleep => sleep_inhibit_mod.setEnabled(false),
                 .skip_mem_preflight => out.skip_mem_preflight = true,
                 .no_continue_after_thought => out.no_continue_after_thought = true,
-                .no_tool_autocorrect => server_state.g_tool_autocorrect = false,
+                .no_tool_autocorrect => server_state.shared().g_tool_autocorrect = false,
                 .no_mtp_lookup => generate_mod.shared().mtp_lookup_disabled = true,
                 .metrics => out.metrics_enabled = true,
                 .no_metrics => out.metrics_enabled = false,
@@ -809,10 +809,10 @@ pub fn tryValidateAndFinalize(
     }
 
     runtime_state.shared().loop_flag = parsed.loop;
-    server_state.mcp_root = parsed.mcp_root;
+    server_state.shared().mcp_root = parsed.mcp_root;
     server_state.mcp_root_flag = parsed.mcp_root;
-    server_state.mcp_root_locked = parsed.mcp_root != null;
-    server_state.fast_model_flag = parsed.fast_model_flag;
+    server_state.shared().mcp_root_locked = parsed.mcp_root != null;
+    server_state.shared().fast_model_flag = parsed.fast_model_flag;
     runtime_state.shared().ban_script_flag = parsed.ban_script_flag;
     runtime_state.shared().kv_offload_flag = parsed.kv_offload_flag;
     runtime_state.shared().kv_offload_dir_flag = parsed.kv_offload_dir_flag;
@@ -911,7 +911,7 @@ pub fn pinLaunchFlags(given: struct {
     kv_offload: ?kv_offload_types.Mode = null,
     kv_offload_dir: ?[]const u8 = null,
 }) void {
-    const locks = &model_settings_mod.launch_locks;
+    const locks = &model_settings_mod.shared().launch_locks;
     if (given.ctx_size > 0) locks.modelMut("ctx_size").pin("{d}", .{given.ctx_size});
     if (given.kv_quant) |q| locks.modelMut("kv_quant").pin("{s}", .{q});
     if (given.mtp) |m| locks.modelMut("mtp").pin("{s}", .{if (m) "on" else "off"});
@@ -1073,50 +1073,50 @@ test "launch flags: --prefix-cache-entries is gone and refuses by name, naming w
 }
 
 test "launch flags: --prefill-chunk-max and --prefill-chunk-min pin their keys, and no flag leaves them free" {
-    const saved = model_settings_mod.launch_locks;
-    defer model_settings_mod.launch_locks = saved;
+    const saved = model_settings_mod.shared().launch_locks;
+    defer model_settings_mod.shared().launch_locks = saved;
     const launch_was = settings_resolve.shared().launch;
     defer settings_resolve.shared().launch = launch_was;
-    model_settings_mod.launch_locks = .{};
+    model_settings_mod.shared().launch_locks = .{};
     settings_resolve.shared().launch = .{};
     pinLaunchFlags(.{ .ctx_size = 0, .kv_quant = null, .mtp = null, .vision = null, .models_dir = null, .no_update_check = false });
-    try std.testing.expect(!model_settings_mod.launch_locks.model("prefill_chunk_max").?.set);
-    try std.testing.expect(!model_settings_mod.launch_locks.model("prefill_chunk_min").?.set);
+    try std.testing.expect(!model_settings_mod.shared().launch_locks.model("prefill_chunk_max").?.set);
+    try std.testing.expect(!model_settings_mod.shared().launch_locks.model("prefill_chunk_min").?.set);
     settings_resolve.shared().launch = .{ .prefill_chunk_max = 4096, .prefill_chunk_min = 512 };
     pinLaunchFlags(.{ .ctx_size = 0, .kv_quant = null, .mtp = null, .vision = null, .models_dir = null, .no_update_check = false });
-    try std.testing.expectEqualStrings("4096", model_settings_mod.launch_locks.model("prefill_chunk_max").?.text());
-    try std.testing.expectEqualStrings("512", model_settings_mod.launch_locks.model("prefill_chunk_min").?.text());
+    try std.testing.expectEqualStrings("4096", model_settings_mod.shared().launch_locks.model("prefill_chunk_max").?.text());
+    try std.testing.expectEqualStrings("512", model_settings_mod.shared().launch_locks.model("prefill_chunk_min").?.text());
 }
 
 test "launch flags: --temp, --top-p and --top-k pin their keys, and no flag leaves them free" {
-    const saved = model_settings_mod.launch_locks;
-    defer model_settings_mod.launch_locks = saved;
-    model_settings_mod.launch_locks = .{};
+    const saved = model_settings_mod.shared().launch_locks;
+    defer model_settings_mod.shared().launch_locks = saved;
+    model_settings_mod.shared().launch_locks = .{};
     pinLaunchFlags(.{ .ctx_size = 0, .kv_quant = null, .mtp = null, .vision = null, .models_dir = null, .no_update_check = false });
-    try std.testing.expect(!model_settings_mod.launch_locks.model("temperature").?.set);
-    try std.testing.expect(!model_settings_mod.launch_locks.model("top_p").?.set);
-    try std.testing.expect(!model_settings_mod.launch_locks.model("top_k").?.set);
+    try std.testing.expect(!model_settings_mod.shared().launch_locks.model("temperature").?.set);
+    try std.testing.expect(!model_settings_mod.shared().launch_locks.model("top_p").?.set);
+    try std.testing.expect(!model_settings_mod.shared().launch_locks.model("top_k").?.set);
     pinLaunchFlags(.{ .ctx_size = 0, .kv_quant = null, .mtp = null, .vision = null, .models_dir = null, .no_update_check = false, .temp_flag = 0.6, .top_p_flag = 0.95, .top_k_flag = 40 });
-    try std.testing.expectEqualStrings("0.6", model_settings_mod.launch_locks.model("temperature").?.text());
-    try std.testing.expectEqualStrings("0.95", model_settings_mod.launch_locks.model("top_p").?.text());
-    try std.testing.expectEqualStrings("40", model_settings_mod.launch_locks.model("top_k").?.text());
+    try std.testing.expectEqualStrings("0.6", model_settings_mod.shared().launch_locks.model("temperature").?.text());
+    try std.testing.expectEqualStrings("0.95", model_settings_mod.shared().launch_locks.model("top_p").?.text());
+    try std.testing.expectEqualStrings("40", model_settings_mod.shared().launch_locks.model("top_k").?.text());
     // Explicit 0 flags pin too: greedy / top-k off are real values.
-    model_settings_mod.launch_locks = .{};
+    model_settings_mod.shared().launch_locks = .{};
     pinLaunchFlags(.{ .ctx_size = 0, .kv_quant = null, .mtp = null, .vision = null, .models_dir = null, .no_update_check = false, .temp_flag = 0, .top_k_flag = 0 });
-    try std.testing.expectEqualStrings("0", model_settings_mod.launch_locks.model("temperature").?.text());
-    try std.testing.expectEqualStrings("0", model_settings_mod.launch_locks.model("top_k").?.text());
+    try std.testing.expectEqualStrings("0", model_settings_mod.shared().launch_locks.model("temperature").?.text());
+    try std.testing.expectEqualStrings("0", model_settings_mod.shared().launch_locks.model("top_k").?.text());
 }
 
 test "launch flags: --port pins server.port as typed, and no flag leaves it free" {
-    const saved = model_settings_mod.launch_locks;
-    defer model_settings_mod.launch_locks = saved;
-    model_settings_mod.launch_locks = .{};
+    const saved = model_settings_mod.shared().launch_locks;
+    defer model_settings_mod.shared().launch_locks = saved;
+    model_settings_mod.shared().launch_locks = .{};
     pinLaunchFlags(.{ .ctx_size = 0, .kv_quant = null, .mtp = null, .vision = null, .models_dir = null, .no_update_check = false });
-    try std.testing.expect(!model_settings_mod.launch_locks.port.set);
-    try std.testing.expect(!model_settings_mod.launch_locks.mcp_port.set);
+    try std.testing.expect(!model_settings_mod.shared().launch_locks.port.set);
+    try std.testing.expect(!model_settings_mod.shared().launch_locks.mcp_port.set);
     pinLaunchFlags(.{ .ctx_size = 0, .kv_quant = null, .mtp = null, .vision = null, .models_dir = null, .no_update_check = false, .port = 8080, .mcp_port = 12346 });
-    try std.testing.expectEqualStrings("8080", model_settings_mod.launch_locks.port.text());
-    try std.testing.expectEqualStrings("12346", model_settings_mod.launch_locks.mcp_port.text());
+    try std.testing.expectEqualStrings("8080", model_settings_mod.shared().launch_locks.port.text());
+    try std.testing.expectEqualStrings("12346", model_settings_mod.shared().launch_locks.mcp_port.text());
     try std.testing.expectEqual(@as(?u16, 0), parseMcpPort("0"));
     try std.testing.expectEqual(@as(?u16, 0), parseMcpPort("off"));
     try std.testing.expectEqual(@as(?u16, 12346), parseMcpPort("12346"));
@@ -1124,136 +1124,136 @@ test "launch flags: --port pins server.port as typed, and no flag leaves it free
 }
 
 test "launch flags: --no-update-check pins both automatic update checks, and no flag pins neither" {
-    const saved = model_settings_mod.launch_locks;
-    defer model_settings_mod.launch_locks = saved;
-    model_settings_mod.launch_locks = .{};
+    const saved = model_settings_mod.shared().launch_locks;
+    defer model_settings_mod.shared().launch_locks = saved;
+    model_settings_mod.shared().launch_locks = .{};
     pinLaunchFlags(.{ .ctx_size = 0, .kv_quant = null, .mtp = null, .vision = null, .models_dir = null, .no_update_check = false });
-    try std.testing.expect(!model_settings_mod.launch_locks.update_check.set);
-    try std.testing.expect(!model_settings_mod.launch_locks.pack_update_check.set);
+    try std.testing.expect(!model_settings_mod.shared().launch_locks.update_check.set);
+    try std.testing.expect(!model_settings_mod.shared().launch_locks.pack_update_check.set);
     pinLaunchFlags(.{ .ctx_size = 0, .kv_quant = null, .mtp = null, .vision = null, .models_dir = null, .no_update_check = true });
-    try std.testing.expectEqualStrings("--no-update-check", model_settings_mod.launch_locks.update_check.text());
-    try std.testing.expectEqualStrings("--no-update-check", model_settings_mod.launch_locks.pack_update_check.text());
+    try std.testing.expectEqualStrings("--no-update-check", model_settings_mod.shared().launch_locks.update_check.text());
+    try std.testing.expectEqualStrings("--no-update-check", model_settings_mod.shared().launch_locks.pack_update_check.text());
 }
 
 test "launch flags: --skip-mem-preflight pins server.skip_mem_preflight, and no flag leaves it free" {
-    const saved = model_settings_mod.launch_locks;
-    defer model_settings_mod.launch_locks = saved;
-    model_settings_mod.launch_locks = .{};
+    const saved = model_settings_mod.shared().launch_locks;
+    defer model_settings_mod.shared().launch_locks = saved;
+    model_settings_mod.shared().launch_locks = .{};
     pinLaunchFlags(.{ .ctx_size = 0, .kv_quant = null, .mtp = null, .vision = null, .models_dir = null, .no_update_check = false });
-    try std.testing.expect(!model_settings_mod.launch_locks.skip_mem_preflight.set);
+    try std.testing.expect(!model_settings_mod.shared().launch_locks.skip_mem_preflight.set);
     pinLaunchFlags(.{ .ctx_size = 0, .kv_quant = null, .mtp = null, .vision = null, .models_dir = null, .no_update_check = false, .skip_mem_preflight = true });
-    try std.testing.expectEqualStrings("--skip-mem-preflight", model_settings_mod.launch_locks.skip_mem_preflight.text());
+    try std.testing.expectEqualStrings("--skip-mem-preflight", model_settings_mod.shared().launch_locks.skip_mem_preflight.text());
 }
 
 test "launch flags: --hf-cache pins server.hf_cache, and no flag leaves it free" {
-    const saved = model_settings_mod.launch_locks;
-    defer model_settings_mod.launch_locks = saved;
-    model_settings_mod.launch_locks = .{};
+    const saved = model_settings_mod.shared().launch_locks;
+    defer model_settings_mod.shared().launch_locks = saved;
+    model_settings_mod.shared().launch_locks = .{};
     pinLaunchFlags(.{ .ctx_size = 0, .kv_quant = null, .mtp = null, .vision = null, .models_dir = null, .no_update_check = false });
-    try std.testing.expect(!model_settings_mod.launch_locks.hf_cache.set);
+    try std.testing.expect(!model_settings_mod.shared().launch_locks.hf_cache.set);
     pinLaunchFlags(.{ .ctx_size = 0, .kv_quant = null, .mtp = null, .vision = null, .models_dir = null, .no_update_check = false, .hf_cache = true });
-    try std.testing.expectEqualStrings("--hf-cache", model_settings_mod.launch_locks.hf_cache.text());
+    try std.testing.expectEqualStrings("--hf-cache", model_settings_mod.shared().launch_locks.hf_cache.text());
 }
 
 test "launch flags: --wired-margin-gib pins server.wired_margin_gib to the flag's value, and no flag leaves it free" {
-    const saved = model_settings_mod.launch_locks;
+    const saved = model_settings_mod.shared().launch_locks;
     const flag_was = runtime_state.shared().wired_margin_flag_bytes;
     defer {
-        model_settings_mod.launch_locks = saved;
+        model_settings_mod.shared().launch_locks = saved;
         runtime_state.shared().wired_margin_flag_bytes = flag_was;
     }
-    model_settings_mod.launch_locks = .{};
+    model_settings_mod.shared().launch_locks = .{};
     runtime_state.shared().wired_margin_flag_bytes = null;
     pinLaunchFlags(.{ .ctx_size = 0, .kv_quant = null, .mtp = null, .vision = null, .models_dir = null, .no_update_check = false });
-    try std.testing.expect(!model_settings_mod.launch_locks.wired_margin_gib.set);
+    try std.testing.expect(!model_settings_mod.shared().launch_locks.wired_margin_gib.set);
     runtime_state.shared().wired_margin_flag_bytes = 5 << 30;
     pinLaunchFlags(.{ .ctx_size = 0, .kv_quant = null, .mtp = null, .vision = null, .models_dir = null, .no_update_check = false });
-    try std.testing.expectEqualStrings("5", model_settings_mod.launch_locks.wired_margin_gib.text());
+    try std.testing.expectEqualStrings("5", model_settings_mod.shared().launch_locks.wired_margin_gib.text());
 }
 
 test "launch flags: --max-concurrent pins the saved server key and every model's own key, and no flag leaves both free" {
-    const saved = model_settings_mod.launch_locks;
+    const saved = model_settings_mod.shared().launch_locks;
     const flag_was = runtime_state.shared().max_concurrent_flag;
     defer {
-        model_settings_mod.launch_locks = saved;
+        model_settings_mod.shared().launch_locks = saved;
         runtime_state.shared().max_concurrent_flag = flag_was;
     }
-    model_settings_mod.launch_locks = .{};
+    model_settings_mod.shared().launch_locks = .{};
     runtime_state.shared().max_concurrent_flag = null;
     pinLaunchFlags(.{ .ctx_size = 0, .kv_quant = null, .mtp = null, .vision = null, .models_dir = null, .no_update_check = false });
-    try std.testing.expect(!model_settings_mod.launch_locks.max_concurrent.set);
-    try std.testing.expect(!model_settings_mod.launch_locks.model("max_concurrent").?.set);
+    try std.testing.expect(!model_settings_mod.shared().launch_locks.max_concurrent.set);
+    try std.testing.expect(!model_settings_mod.shared().launch_locks.model("max_concurrent").?.set);
     runtime_state.shared().max_concurrent_flag = 4;
     pinLaunchFlags(.{ .ctx_size = 0, .kv_quant = null, .mtp = null, .vision = null, .models_dir = null, .no_update_check = false });
-    try std.testing.expectEqualStrings("4", model_settings_mod.launch_locks.max_concurrent.text());
-    try std.testing.expectEqualStrings("4", model_settings_mod.launch_locks.model("max_concurrent").?.text());
+    try std.testing.expectEqualStrings("4", model_settings_mod.shared().launch_locks.max_concurrent.text());
+    try std.testing.expectEqualStrings("4", model_settings_mod.shared().launch_locks.model("max_concurrent").?.text());
 }
 
 test "launch flags: --prefix-cache-disk and --prefix-cache-mem pin both the server key and every model's own key" {
-    const saved = model_settings_mod.launch_locks;
+    const saved = model_settings_mod.shared().launch_locks;
     const disk_was = runtime_state.shared().prefix_cache_disk_flag;
     const mem_was = runtime_state.shared().prefix_cache_mem_flag;
     defer {
-        model_settings_mod.launch_locks = saved;
+        model_settings_mod.shared().launch_locks = saved;
         runtime_state.shared().prefix_cache_disk_flag = disk_was;
         runtime_state.shared().prefix_cache_mem_flag = mem_was;
     }
-    model_settings_mod.launch_locks = .{};
+    model_settings_mod.shared().launch_locks = .{};
     runtime_state.shared().prefix_cache_disk_flag = null;
     runtime_state.shared().prefix_cache_mem_flag = null;
     pinLaunchFlags(.{ .ctx_size = 0, .kv_quant = null, .mtp = null, .vision = null, .models_dir = null, .no_update_check = false });
-    try std.testing.expect(!model_settings_mod.launch_locks.prefix_cache_disk_gb.set);
-    try std.testing.expect(!model_settings_mod.launch_locks.model("prefix_cache_disk_gb").?.set);
-    try std.testing.expect(!model_settings_mod.launch_locks.prefix_cache_mem_gb.set);
-    try std.testing.expect(!model_settings_mod.launch_locks.model("prefix_cache_mem_gb").?.set);
+    try std.testing.expect(!model_settings_mod.shared().launch_locks.prefix_cache_disk_gb.set);
+    try std.testing.expect(!model_settings_mod.shared().launch_locks.model("prefix_cache_disk_gb").?.set);
+    try std.testing.expect(!model_settings_mod.shared().launch_locks.prefix_cache_mem_gb.set);
+    try std.testing.expect(!model_settings_mod.shared().launch_locks.model("prefix_cache_mem_gb").?.set);
 
     runtime_state.shared().prefix_cache_disk_flag = .{ .mode = .off, .bytes = 0, .source = .flag };
     runtime_state.shared().prefix_cache_mem_flag = .{ .enabled = true, .bytes = 4 << 30, .source = .flag };
     pinLaunchFlags(.{ .ctx_size = 0, .kv_quant = null, .mtp = null, .vision = null, .models_dir = null, .no_update_check = false });
-    try std.testing.expectEqualStrings("0", model_settings_mod.launch_locks.prefix_cache_disk_gb.text());
-    try std.testing.expectEqualStrings("0", model_settings_mod.launch_locks.model("prefix_cache_disk_gb").?.text());
-    try std.testing.expectEqualStrings("4GB", model_settings_mod.launch_locks.prefix_cache_mem_gb.text());
-    try std.testing.expectEqualStrings("4GB", model_settings_mod.launch_locks.model("prefix_cache_mem_gb").?.text());
+    try std.testing.expectEqualStrings("0", model_settings_mod.shared().launch_locks.prefix_cache_disk_gb.text());
+    try std.testing.expectEqualStrings("0", model_settings_mod.shared().launch_locks.model("prefix_cache_disk_gb").?.text());
+    try std.testing.expectEqualStrings("4GB", model_settings_mod.shared().launch_locks.prefix_cache_mem_gb.text());
+    try std.testing.expectEqualStrings("4GB", model_settings_mod.shared().launch_locks.model("prefix_cache_mem_gb").?.text());
 }
 
 test "a launch margin of 0 pins the saved setting instead of leaving it free" {
-    const saved = model_settings_mod.launch_locks;
+    const saved = model_settings_mod.shared().launch_locks;
     const flag_was = runtime_state.shared().wired_margin_flag_bytes;
     defer {
-        model_settings_mod.launch_locks = saved;
+        model_settings_mod.shared().launch_locks = saved;
         runtime_state.shared().wired_margin_flag_bytes = flag_was;
     }
-    model_settings_mod.launch_locks = .{};
+    model_settings_mod.shared().launch_locks = .{};
     runtime_state.shared().wired_margin_flag_bytes = 0;
     pinLaunchFlags(.{ .ctx_size = 0, .kv_quant = null, .mtp = null, .vision = null, .models_dir = null, .no_update_check = false });
-    try std.testing.expect(model_settings_mod.launch_locks.wired_margin_gib.set);
-    try std.testing.expectEqualStrings("0", model_settings_mod.launch_locks.wired_margin_gib.text());
+    try std.testing.expect(model_settings_mod.shared().launch_locks.wired_margin_gib.set);
+    try std.testing.expectEqualStrings("0", model_settings_mod.shared().launch_locks.wired_margin_gib.text());
 }
 
 test "launch flags: --config-overrides pins yarn_factor only when it names the RoPE or the window" {
-    const saved = model_settings_mod.launch_locks;
-    defer model_settings_mod.launch_locks = saved;
+    const saved = model_settings_mod.shared().launch_locks;
+    defer model_settings_mod.shared().launch_locks = saved;
     defer model_parse.setConfigOverrides(null);
-    model_settings_mod.launch_locks = .{};
+    model_settings_mod.shared().launch_locks = .{};
     model_parse.setConfigOverrides("{\"text_config\":{\"num_experts_per_tok\":4}}");
     pinLaunchFlags(.{ .ctx_size = 0, .kv_quant = null, .mtp = null, .vision = null, .models_dir = null, .no_update_check = false });
-    try std.testing.expect(!model_settings_mod.launch_locks.model("yarn_factor").?.set);
+    try std.testing.expect(!model_settings_mod.shared().launch_locks.model("yarn_factor").?.set);
     model_parse.setConfigOverrides("{\"text_config\":{\"rope_parameters\":{\"factor\":4}}}");
     pinLaunchFlags(.{ .ctx_size = 0, .kv_quant = null, .mtp = null, .vision = null, .models_dir = null, .no_update_check = false });
-    try std.testing.expectEqualStrings("--config-overrides", model_settings_mod.launch_locks.model("yarn_factor").?.text());
+    try std.testing.expectEqualStrings("--config-overrides", model_settings_mod.shared().launch_locks.model("yarn_factor").?.text());
 }
 
 test "launch flags: --loop, --no-loop, --loop-depth, --loopcd-omega, and --loopcd-ref pin their model settings keys" {
-    const saved = model_settings_mod.launch_locks;
-    defer model_settings_mod.launch_locks = saved;
+    const saved = model_settings_mod.shared().launch_locks;
+    defer model_settings_mod.shared().launch_locks = saved;
 
-    model_settings_mod.launch_locks = .{};
+    model_settings_mod.shared().launch_locks = .{};
     pinLaunchFlags(.{ .ctx_size = 0, .kv_quant = null, .mtp = null, .vision = null, .models_dir = null, .no_update_check = false });
     for ([_][]const u8{ "loop", "loop_depth", "loop_cd_omega", "loop_cd_ref", "loop_exit_cos" }) |k| {
-        try std.testing.expect(!model_settings_mod.launch_locks.model(k).?.set);
+        try std.testing.expect(!model_settings_mod.shared().launch_locks.model(k).?.set);
     }
 
-    model_settings_mod.launch_locks = .{};
+    model_settings_mod.shared().launch_locks = .{};
     pinLaunchFlags(.{
         .ctx_size = 0,
         .kv_quant = null,
@@ -1263,13 +1263,13 @@ test "launch flags: --loop, --no-loop, --loop-depth, --loopcd-omega, and --loopc
         .no_update_check = false,
         .loop = .{ .enabled = true, .dir = "/tmp/my-loop", .loop_flag_given = true, .depth = 4, .cd_omega = 0.25, .cd_omega_given = true, .cd_ref = .first, .cd_ref_given = true, .exit_cos = 0.999, .exit_cos_given = true },
     });
-    try std.testing.expectEqualStrings("--loop /tmp/my-loop", model_settings_mod.launch_locks.model("loop").?.text());
-    try std.testing.expectEqualStrings("4", model_settings_mod.launch_locks.model("loop_depth").?.text());
-    try std.testing.expectEqualStrings("0.25", model_settings_mod.launch_locks.model("loop_cd_omega").?.text());
-    try std.testing.expectEqualStrings("first", model_settings_mod.launch_locks.model("loop_cd_ref").?.text());
-    try std.testing.expectEqualStrings("0.999", model_settings_mod.launch_locks.model("loop_exit_cos").?.text());
+    try std.testing.expectEqualStrings("--loop /tmp/my-loop", model_settings_mod.shared().launch_locks.model("loop").?.text());
+    try std.testing.expectEqualStrings("4", model_settings_mod.shared().launch_locks.model("loop_depth").?.text());
+    try std.testing.expectEqualStrings("0.25", model_settings_mod.shared().launch_locks.model("loop_cd_omega").?.text());
+    try std.testing.expectEqualStrings("first", model_settings_mod.shared().launch_locks.model("loop_cd_ref").?.text());
+    try std.testing.expectEqualStrings("0.999", model_settings_mod.shared().launch_locks.model("loop_exit_cos").?.text());
 
-    model_settings_mod.launch_locks = .{};
+    model_settings_mod.shared().launch_locks = .{};
     pinLaunchFlags(.{
         .ctx_size = 0,
         .kv_quant = null,
@@ -1279,10 +1279,10 @@ test "launch flags: --loop, --no-loop, --loop-depth, --loopcd-omega, and --loopc
         .no_update_check = false,
         .loop = .{ .no_loop = true },
     });
-    try std.testing.expectEqualStrings("--no-loop", model_settings_mod.launch_locks.model("loop").?.text());
-    try std.testing.expect(!model_settings_mod.launch_locks.model("loop_depth").?.set);
+    try std.testing.expectEqualStrings("--no-loop", model_settings_mod.shared().launch_locks.model("loop").?.text());
+    try std.testing.expect(!model_settings_mod.shared().launch_locks.model("loop_depth").?.set);
 
-    model_settings_mod.launch_locks = .{};
+    model_settings_mod.shared().launch_locks = .{};
     pinLaunchFlags(.{
         .ctx_size = 0,
         .kv_quant = null,
@@ -1292,7 +1292,7 @@ test "launch flags: --loop, --no-loop, --loop-depth, --loopcd-omega, and --loopc
         .no_update_check = false,
         .loop = .{ .no_loop = true, .loop_flag_given = true },
     });
-    try std.testing.expectEqualStrings("--loop off", model_settings_mod.launch_locks.model("loop").?.text());
+    try std.testing.expectEqualStrings("--loop off", model_settings_mod.shared().launch_locks.model("loop").?.text());
 }
 
 test "L-47: parseMaxConcurrent enforces 1..MAX_CONCURRENT_CAP so cap + 32 cannot wrap u32" {
@@ -1694,20 +1694,20 @@ test "issue #790: launch flags --wired sets wired_pin mode for auto, on, and off
 
 test "launch flags: --fast-model parses model ID and pins server.board.fast_model lock" {
     const a = std.testing.allocator;
-    const saved_locks = model_settings_mod.launch_locks;
-    const saved_fast = server_state.fast_model_flag;
-    const saved_root = server_state.mcp_root;
+    const saved_locks = model_settings_mod.shared().launch_locks;
+    const saved_fast = server_state.shared().fast_model_flag;
+    const saved_root = server_state.shared().mcp_root;
     const saved_root_flag = server_state.mcp_root_flag;
-    const saved_root_locked = server_state.mcp_root_locked;
+    const saved_root_locked = server_state.shared().mcp_root_locked;
     defer {
-        model_settings_mod.launch_locks = saved_locks;
-        server_state.fast_model_flag = saved_fast;
-        server_state.mcp_root = saved_root;
+        model_settings_mod.shared().launch_locks = saved_locks;
+        server_state.shared().fast_model_flag = saved_fast;
+        server_state.shared().mcp_root = saved_root;
         server_state.mcp_root_flag = saved_root_flag;
-        server_state.mcp_root_locked = saved_root_locked;
+        server_state.shared().mcp_root_locked = saved_root_locked;
     }
-    model_settings_mod.launch_locks = .{};
-    server_state.fast_model_flag = null;
+    model_settings_mod.shared().launch_locks = .{};
+    server_state.shared().fast_model_flag = null;
 
     const args = [_][]const u8{ "sushi", "--serve", "--fast-model", "small-4bpw" };
     var parsed = switch (parseLaunchArgs(a, std.testing.io, &args, 1)) {
@@ -1720,33 +1720,33 @@ test "launch flags: --fast-model parses model ID and pins server.board.fast_mode
         .has_run_model_dir = false,
         .use_default_models_root = false,
     });
-    try std.testing.expectEqualStrings("small-4bpw", server_state.fast_model_flag.?);
-    try std.testing.expect(model_settings_mod.launch_locks.fast_model.set);
-    try std.testing.expectEqualStrings("small-4bpw", model_settings_mod.launch_locks.fast_model.text());
+    try std.testing.expectEqualStrings("small-4bpw", server_state.shared().fast_model_flag.?);
+    try std.testing.expect(model_settings_mod.shared().launch_locks.fast_model.set);
+    try std.testing.expectEqualStrings("small-4bpw", model_settings_mod.shared().launch_locks.fast_model.text());
 
     // Without --fast-model, lock stays unset.
-    model_settings_mod.launch_locks = .{};
+    model_settings_mod.shared().launch_locks = .{};
     pinLaunchFlags(.{ .ctx_size = 0, .kv_quant = null, .mtp = null, .vision = null, .models_dir = null, .no_update_check = false });
-    try std.testing.expect(!model_settings_mod.launch_locks.fast_model.set);
-    try std.testing.expect(!model_settings_mod.launch_locks.mcp_root.set);
+    try std.testing.expect(!model_settings_mod.shared().launch_locks.fast_model.set);
+    try std.testing.expect(!model_settings_mod.shared().launch_locks.mcp_root.set);
 }
 
-test "launch flags: --mcp-root sets server_state.mcp_root_locked/flag and pins launch_locks.mcp_root" {
+test "launch flags: --mcp-root sets server_state.shared().mcp_root_locked/flag and pins launch_locks.mcp_root" {
     const a = std.testing.allocator;
-    const saved_locks = model_settings_mod.launch_locks;
-    const saved_root = server_state.mcp_root;
+    const saved_locks = model_settings_mod.shared().launch_locks;
+    const saved_root = server_state.shared().mcp_root;
     const saved_root_flag = server_state.mcp_root_flag;
-    const saved_root_locked = server_state.mcp_root_locked;
+    const saved_root_locked = server_state.shared().mcp_root_locked;
     defer {
-        model_settings_mod.launch_locks = saved_locks;
-        server_state.mcp_root = saved_root;
+        model_settings_mod.shared().launch_locks = saved_locks;
+        server_state.shared().mcp_root = saved_root;
         server_state.mcp_root_flag = saved_root_flag;
-        server_state.mcp_root_locked = saved_root_locked;
+        server_state.shared().mcp_root_locked = saved_root_locked;
     }
-    model_settings_mod.launch_locks = .{};
-    server_state.mcp_root = null;
+    model_settings_mod.shared().launch_locks = .{};
+    server_state.shared().mcp_root = null;
     server_state.mcp_root_flag = null;
-    server_state.mcp_root_locked = false;
+    server_state.shared().mcp_root_locked = false;
 
     const args = [_][]const u8{ "sushi", "--serve", "--mcp-root", "/workspace/custom" };
     var parsed = switch (parseLaunchArgs(a, std.testing.io, &args, 1)) {
@@ -1758,11 +1758,11 @@ test "launch flags: --mcp-root sets server_state.mcp_root_locked/flag and pins l
         .has_run_model_dir = false,
         .use_default_models_root = false,
     });
-    try std.testing.expectEqualStrings("/workspace/custom", server_state.mcp_root.?);
+    try std.testing.expectEqualStrings("/workspace/custom", server_state.shared().mcp_root.?);
     try std.testing.expectEqualStrings("/workspace/custom", server_state.mcp_root_flag.?);
-    try std.testing.expect(server_state.mcp_root_locked);
-    try std.testing.expect(model_settings_mod.launch_locks.mcp_root.set);
-    try std.testing.expectEqualStrings("/workspace/custom", model_settings_mod.launch_locks.mcp_root.text());
+    try std.testing.expect(server_state.shared().mcp_root_locked);
+    try std.testing.expect(model_settings_mod.shared().launch_locks.mcp_root.set);
+    try std.testing.expectEqualStrings("/workspace/custom", model_settings_mod.shared().launch_locks.mcp_root.text());
 
     // Empty `--mcp-root ""` is refused instead of silently falling through.
     const empty_args = [_][]const u8{ "sushi", "--serve", "--mcp-root", "" };
@@ -1774,10 +1774,10 @@ test "launch flags: --mcp-root sets server_state.mcp_root_locked/flag and pins l
 
 test "launch flags: --ban-script parses off|cjk, rejects invalid values, and pins server.ban_script" {
     const a = std.testing.allocator;
-    const saved_locks = model_settings_mod.launch_locks;
+    const saved_locks = model_settings_mod.shared().launch_locks;
     const saved_flag = runtime_state.shared().ban_script_flag;
     defer {
-        model_settings_mod.launch_locks = saved_locks;
+        model_settings_mod.shared().launch_locks = saved_locks;
         runtime_state.shared().ban_script_flag = saved_flag;
     }
 
@@ -1796,20 +1796,20 @@ test "launch flags: --ban-script parses off|cjk, rejects invalid values, and pin
     try std.testing.expect(r_miss == .refused);
     try std.testing.expectEqual(ParseDiagnostic.Kind.missing_value, r_miss.refused.kind);
 
-    model_settings_mod.launch_locks = .{};
+    model_settings_mod.shared().launch_locks = .{};
     pinLaunchFlags(.{ .ctx_size = 0, .kv_quant = null, .mtp = null, .vision = null, .models_dir = null, .no_update_check = false, .ban_script = .cjk });
-    try std.testing.expect(model_settings_mod.launch_locks.ban_script.set);
-    try std.testing.expectEqualStrings("cjk", model_settings_mod.launch_locks.ban_script.text());
+    try std.testing.expect(model_settings_mod.shared().launch_locks.ban_script.set);
+    try std.testing.expectEqualStrings("cjk", model_settings_mod.shared().launch_locks.ban_script.text());
 
-    model_settings_mod.launch_locks = .{};
+    model_settings_mod.shared().launch_locks = .{};
     pinLaunchFlags(.{ .ctx_size = 0, .kv_quant = null, .mtp = null, .vision = null, .models_dir = null, .no_update_check = false });
-    try std.testing.expect(!model_settings_mod.launch_locks.ban_script.set);
+    try std.testing.expect(!model_settings_mod.shared().launch_locks.ban_script.set);
 }
 
 test "launch flags: --kv-offload and --kv-offload-dir parse, reject bad values (no auto, no ram flag), and pin their server locks" {
     const a = std.testing.allocator;
-    const saved_locks = model_settings_mod.launch_locks;
-    defer model_settings_mod.launch_locks = saved_locks;
+    const saved_locks = model_settings_mod.shared().launch_locks;
+    defer model_settings_mod.shared().launch_locks = saved_locks;
 
     const r_ok = tryParseLaunchArgs(a, std.testing.io, &.{ "sushi", "--kv-offload", "on", "--kv-offload-dir", "/tmp/kvo" }, 1);
     try std.testing.expectEqual(@as(?kv_offload_types.Mode, .on), r_ok.ok.kv_offload_flag);
@@ -1840,15 +1840,15 @@ test "launch flags: --kv-offload and --kv-offload-dir parse, reject bad values (
     const gone = tryParseLaunchArgs(a, std.testing.io, &.{ "sushi", "--kv-offload-ram-gb", "1" }, 1);
     try std.testing.expect(gone == .refused);
 
-    model_settings_mod.launch_locks = .{};
+    model_settings_mod.shared().launch_locks = .{};
     pinLaunchFlags(.{ .ctx_size = 0, .kv_quant = null, .mtp = null, .vision = null, .models_dir = null, .no_update_check = false, .kv_offload = .on, .kv_offload_dir = "/tmp/kvo" });
-    try std.testing.expectEqualStrings("on", model_settings_mod.launch_locks.kv_offload.text());
-    try std.testing.expectEqualStrings("/tmp/kvo", model_settings_mod.launch_locks.kv_offload_dir.text());
+    try std.testing.expectEqualStrings("on", model_settings_mod.shared().launch_locks.kv_offload.text());
+    try std.testing.expectEqualStrings("/tmp/kvo", model_settings_mod.shared().launch_locks.kv_offload_dir.text());
 
-    model_settings_mod.launch_locks = .{};
+    model_settings_mod.shared().launch_locks = .{};
     pinLaunchFlags(.{ .ctx_size = 0, .kv_quant = null, .mtp = null, .vision = null, .models_dir = null, .no_update_check = false });
-    try std.testing.expect(!model_settings_mod.launch_locks.kv_offload.set);
-    try std.testing.expect(!model_settings_mod.launch_locks.kv_offload_dir.set);
+    try std.testing.expect(!model_settings_mod.shared().launch_locks.kv_offload.set);
+    try std.testing.expect(!model_settings_mod.shared().launch_locks.kv_offload_dir.set);
 }
 
 test "launch flags: Engram accepts explicit auto and rejects unsupported choices" {
@@ -1874,26 +1874,26 @@ test "launch flags: --guest-manifest routes to compat print without refusal" {
 test "launch flags: --alias parses valid IDs, rejects bad/missing/equals values, and validates serve/model requirements" {
     const a = std.testing.allocator;
     const io = std.testing.io;
-    const saved_locks = model_settings_mod.launch_locks;
-    defer model_settings_mod.launch_locks = saved_locks;
+    const saved_locks = model_settings_mod.shared().launch_locks;
+    defer model_settings_mod.shared().launch_locks = saved_locks;
 
     // 1. Valid serve modes: `--model --serve`, `sushi serve --model`, `sushi run <model>`.
     {
         var p = tryParseLaunchArgs(a, io, &.{ "sushi", "--model", "/models/pack", "--serve", "--alias", "gpt-4o" }, 1).ok;
         try std.testing.expectEqualStrings("gpt-4o", p.alias_flag.?);
-        model_settings_mod.launch_locks = .{};
+        model_settings_mod.shared().launch_locks = .{};
         try std.testing.expect(tryValidateAndFinalize(a, io, &p, .{ .in_process = false, .has_run_model_dir = false, .use_default_models_root = false }) == .ok);
     }
     {
         var p = tryParseLaunchArgs(a, io, &.{ "sushi", "serve", "--model", "/models/pack", "--alias", "anthropic/claude-sonnet-4-5" }, 2).ok;
         try std.testing.expectEqualStrings("anthropic/claude-sonnet-4-5", p.alias_flag.?);
-        model_settings_mod.launch_locks = .{};
+        model_settings_mod.shared().launch_locks = .{};
         try std.testing.expect(tryValidateAndFinalize(a, io, &p, .{ .in_process = false, .has_run_model_dir = false, .use_default_models_root = true }) == .ok);
     }
     {
         var p = tryParseLaunchArgs(a, io, &.{ "sushi", "run", "qwen3.8-flash-next", "--alias", "claude-opus-4-6" }, 3).ok;
         try std.testing.expectEqualStrings("claude-opus-4-6", p.alias_flag.?);
-        model_settings_mod.launch_locks = .{};
+        model_settings_mod.shared().launch_locks = .{};
         try std.testing.expect(tryValidateAndFinalize(a, io, &p, .{ .in_process = false, .has_run_model_dir = true, .use_default_models_root = true }) == .ok);
     }
     // Last --alias wins.
