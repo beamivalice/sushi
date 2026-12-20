@@ -531,11 +531,6 @@ fn lendOf(a: A) core.Error!A {
     return core.lend(t);
 }
 
-/// Zero-MLX build: MLX vector lending is permanently disabled.
-pub fn lentVector(_: []const A) V {
-    return .{};
-}
-
 var refusal_trace_env: ?bool = null;
 
 /// `SUSHI_ENGINE_REFUSAL_TRACE`: the stack of every op the engine fails or refuses, to find the call that reached it.
@@ -1722,10 +1717,6 @@ fn roundOf(x: *Tensor, decimals: c_int) core.Error!*Tensor {
     return ops.astype(unscaled, x.dtype);
 }
 
-pub fn mlx_triu(res: *A, x: A, k: c_int, _: S) c_int {
-    return op1("triu", res, x, ops.triu, .{k});
-}
-
 pub fn mlx_sum(res: *A, a: A, keepdims: bool, _: S) c_int {
     return op1("sum", res, a, sumAllOf, .{keepdims});
 }
@@ -2644,23 +2635,6 @@ pub fn configTemplate(c: mlx.mlx_fast_metal_kernel_config, name: [*:0]const u8, 
     return 0;
 }
 
-/// The kernels and configs MLX made (the engine was off, or a test turned it on later), by their MLX object's address.
-var defs: std.AutoHashMapUnmanaged(usize, *kernel.Def) = .empty;
-
-/// Records a kernel as its maker gave it, under the MLX kernel object's address.
-pub fn kernelNew(k: mlx.mlx_fast_metal_kernel, name: [*:0]const u8, input_names: mlx.mlx_vector_string, output_names: mlx.mlx_vector_string, source: [*:0]const u8, header: [*:0]const u8, ensure_row_contiguous: bool, atomic_outputs: bool) void {
-    var ins: [kernel.max_inputs][]const u8 = undefined;
-    var outs: [kernel.max_outputs][]const u8 = undefined;
-    const n_in = names(input_names, &ins) orelse return;
-    const n_out = names(output_names, &outs) orelse return;
-    const def = kernel.Def.create(std.mem.span(name), ins[0..n_in], outs[0..n_out], std.mem.span(source), std.mem.span(header), ensure_row_contiguous, atomic_outputs) catch return;
-    const prev = defs.fetchPut(gpa, @intFromPtr(k.ctx), def) catch {
-        def.destroy();
-        return;
-    };
-    if (prev) |kv| kv.value.destroy();
-}
-
 fn names(v: mlx.mlx_vector_string, out: [][]const u8) ?usize {
     if (!isStrings(v)) return null;
     const items = stringsItems(v);
@@ -2671,11 +2645,7 @@ fn names(v: mlx.mlx_vector_string, out: [][]const u8) ?usize {
 
 pub fn kernelFree(k: mlx.mlx_fast_metal_kernel) void {
     if (k.ctx == null) return;
-    if (isKernel(k)) {
-        kernelOf(k).destroy();
-        return;
-    }
-    if (defs.fetchRemove(@intFromPtr(k.ctx))) |kv| kv.value.destroy();
+    if (isKernel(k)) kernelOf(k).destroy();
 }
 
 pub fn liveKernelDefs() usize {
@@ -2683,63 +2653,6 @@ pub fn liveKernelDefs() usize {
 }
 
 var spare_configs: std.ArrayList(*kernel.Config) = .empty;
-
-/// What each MLX config holds, mirrored as it is filled: a module keeps the configs it builds, so a config made on
-/// the MLX side launches on the engine through its mirror.
-var mirrors: std.AutoHashMapUnmanaged(usize, *kernel.Config) = .empty;
-
-fn mirror(c: mlx.mlx_fast_metal_kernel_config) ?*kernel.Config {
-    const slot = mirrors.getOrPut(gpa, @intFromPtr(c.ctx)) catch return null;
-    if (!slot.found_existing) {
-        slot.value_ptr.* = spare_configs.pop() orelse (gpa.create(kernel.Config) catch {
-            _ = mirrors.remove(@intFromPtr(c.ctx));
-            return null;
-        });
-        slot.value_ptr.*.* = .{};
-    }
-    return slot.value_ptr.*;
-}
-
-pub fn noteOutput(c: mlx.mlx_fast_metal_kernel_config, dims: [*]const c_int, n: usize, dtype: mlx.mlx_dtype) void {
-    if (mirror(c)) |m| m.addOutput(dims[0..n], dtype) catch {
-        m.partial = true;
-    };
-}
-
-pub fn noteGrid(c: mlx.mlx_fast_metal_kernel_config, x: c_int, y: c_int, z: c_int) void {
-    if (mirror(c)) |m| m.grid = .{ x, y, z };
-}
-
-pub fn noteGroup(c: mlx.mlx_fast_metal_kernel_config, x: c_int, y: c_int, z: c_int) void {
-    if (mirror(c)) |m| m.group = .{ x, y, z };
-}
-
-/// Inside the engine's scope a grid or a thread group set on a config MLX made stays in its mirror, which is all a
-/// launch of the engine's reads: true when it did, and MLX's config is then behind until `caughtUp`.
-pub fn keepsBehind(c: mlx.mlx_fast_metal_kernel_config) bool {
-    if (!active) return false;
-    const m = mirrors.get(@intFromPtr(c.ctx)) orelse return false;
-    m.behind = true;
-    return true;
-}
-
-/// The grid and thread group MLX's config `c` was not given, for the launch on MLX's side that needs them now.
-pub fn caughtUp(c: mlx.mlx_fast_metal_kernel_config) ?*const kernel.Config {
-    const m = mirrors.get(@intFromPtr(c.ctx)) orelse return null;
-    if (!m.behind) return null;
-    m.behind = false;
-    return m;
-}
-
-pub fn noteTemplate(c: mlx.mlx_fast_metal_kernel_config, name: [*:0]const u8, value: kernel.TemplateValue) void {
-    if (mirror(c)) |m| m.addTemplate(std.mem.span(name), value) catch {
-        m.partial = true;
-    };
-}
-
-pub fn forgetConfig(c: mlx.mlx_fast_metal_kernel_config) void {
-    if (mirrors.fetchRemove(@intFromPtr(c.ctx))) |kv| spare_configs.append(gpa, kv.value) catch gpa.destroy(kv.value);
-}
 
 pub fn mlx_fast_metal_kernel_apply(outputs: *V, k: mlx.mlx_fast_metal_kernel, inputs: V, c: mlx.mlx_fast_metal_kernel_config, _: S) c_int {
     return applyAs("kernel_apply", outputs, k, inputs, c, .fresh);
@@ -2758,9 +2671,10 @@ pub fn kernelApplyCounted(outputs: *V, k: mlx.mlx_fast_metal_kernel, inputs: V, 
 }
 
 fn applyAs(comptime what: []const u8, outputs: *V, k: mlx.mlx_fast_metal_kernel, inputs: V, c: mlx.mlx_fast_metal_kernel_config, how: union(enum) { fresh, into: A, disjoint, counted }) c_int {
-    const def = if (isKernel(k)) kernelOf(k) else defs.get(@intFromPtr(k.ctx)) orelse return fail(what, core.refusing("the kernel was made before the engine was on", error.TensorUnsupported));
-    const cfg = if (isConfig(c)) configOf(c) else mirrors.get(@intFromPtr(c.ctx)) orelse return fail(what, core.refusing("the config was made before the engine was on", error.TensorUnsupported));
-    if (cfg.partial) return fail(what, core.refusing("the config holds more outputs or template arguments than the engine mirrors", error.TensorUnsupported));
+    if (!isKernel(k)) return fail(what, core.refusing("the kernel was made before the engine was on", error.TensorUnsupported));
+    if (!isConfig(c)) return fail(what, core.refusing("the config was made before the engine was on", error.TensorUnsupported));
+    const def = kernelOf(k);
+    const cfg = configOf(c);
     const ins = takeAll(inputs) catch |e| return fail(what, e);
     defer releaseAll(ins);
     var out_buf: [kernel.max_outputs]*Tensor = undefined;
@@ -2782,9 +2696,10 @@ fn applyAs(comptime what: []const u8, outputs: *V, k: mlx.mlx_fast_metal_kernel,
 
 /// A custom kernel's outputs written into the engine tensors `dsts` (`kernel.launchInPlace`).
 pub fn kernelApplyInPlace(k: mlx.mlx_fast_metal_kernel, inputs: V, c: mlx.mlx_fast_metal_kernel_config, dsts: []const A) c_int {
-    const def = if (isKernel(k)) kernelOf(k) else defs.get(@intFromPtr(k.ctx)) orelse return fail("kernel_apply_in_place", core.refusing("the kernel was made before the engine was on", error.TensorUnsupported));
-    const cfg = if (isConfig(c)) configOf(c) else mirrors.get(@intFromPtr(c.ctx)) orelse return fail("kernel_apply_in_place", core.refusing("the config was made before the engine was on", error.TensorUnsupported));
-    if (cfg.partial) return fail("kernel_apply_in_place", core.refusing("the config holds more outputs or template arguments than the engine mirrors", error.TensorUnsupported));
+    if (!isKernel(k)) return fail("kernel_apply_in_place", core.refusing("the kernel was made before the engine was on", error.TensorUnsupported));
+    if (!isConfig(c)) return fail("kernel_apply_in_place", core.refusing("the config was made before the engine was on", error.TensorUnsupported));
+    const def = kernelOf(k);
+    const cfg = configOf(c);
     if (dsts.len > kernel.max_outputs) return fail("kernel_apply_in_place", error.TensorShape);
     var out_buf: [kernel.max_outputs]*Tensor = undefined;
     for (dsts, 0..) |d, i| {

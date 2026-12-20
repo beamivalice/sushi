@@ -81,7 +81,6 @@ pack-state-seam src/pack_update.zig:lookWith reads the record's repo and commit 
 pack-state-seam src/model_registry_test.zig:markerGate a test gate that stands in for downloads.loadGate with the marker alone
 min-narrowed-arith src/tensor/reduce.zig:all @min(.., 1024) is a u11, which holds the 1,055 the + 31 makes
 unchecked-mlx-eval src/trunk_ops.zig:specWarmEvalFree infallible warmup helper that evaluates and frees scratch outputs
-unchecked-mlx-eval src/mlx.zig:printArray void debug-logging helper
 unchecked-mlx-eval src/model_load/warmup.zig:decodeFwdUbench optional load-time decode forward microbenchmark (SUSHI_DECODE_FWD_UBENCH)
 shared-arch-seam src/model_parse.zig:parseConfig legacy GLM-5.3 vision parse flag and Qwen4 config field error
 shared-arch-seam src/layer_weights.zig:bindLinears generic comptime reflection over Linear shadow fields (field.name ++ "_w"/"_s"/"_b")

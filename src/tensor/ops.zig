@@ -1265,33 +1265,6 @@ pub fn sumAll(t: *Tensor, keepdims: bool) Error!*Tensor {
     return wholeOf(try reduce(.sum, flat, 0, false), t, keepdims);
 }
 
-/// MLX's `triu(t, k)`: zeros elements strictly below the `k`-th diagonal of the last two axes.
-pub fn triu(t: *Tensor, k: c_int) Error!*Tensor {
-    if (t.ndim < 2) return error.TensorShape;
-    const m = t.shape[t.ndim - 2];
-    const n = t.shape[t.ndim - 1];
-    if (t.size() == 0) return contiguousCopy(t);
-    if (k >= n) return zeros(t.dims(), t.dtype);
-    if (k <= 1 - m) return contiguousCopy(t);
-    const rows = arange(0, @floatFromInt(m), 1, .int32) catch return error.TensorShape;
-    defer core.release(rows);
-    const rows_2d = try reshape(rows, &.{ m, 1 });
-    defer core.release(rows_2d);
-    const cols = arange(0, @floatFromInt(n), 1, .int32) catch return error.TensorShape;
-    defer core.release(cols);
-    const cols_2d = try reshape(cols, &.{ 1, n });
-    defer core.release(cols_2d);
-    const k_t = try core.fromHost(std.mem.asBytes(&k), .int32, &.{});
-    defer core.release(k_t);
-    const bound = try binary(.add, rows_2d, k_t);
-    defer core.release(bound);
-    const mask = try binary(.greater_equal, cols_2d, bound);
-    defer core.release(mask);
-    const z = try zeros(&.{}, t.dtype);
-    defer core.release(z);
-    return where(mask, t, z);
-}
-
 /// MLX's `max` over every axis.
 pub fn maxAll(t: *Tensor, keepdims: bool) Error!*Tensor {
     if (t.size() == 0) return core.refusing("the max of no elements", error.TensorShape);

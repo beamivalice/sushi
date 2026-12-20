@@ -2673,9 +2673,8 @@ test "exl3 a novel row count does not compile another sorted GEMM" {
     const tr = mlx.mlx_array_new_data(stacked.ptr, &[_]c_int{ @intCast(E), @intCast(tiles), @intCast(tiles), @intCast(packed_n) }, 4, .uint16);
     defer _ = mlx.mlx_array_free(tr);
     // Row counts the prefill really sees vary per chunk; only the first shape
-    // may pay a kernel compile.
+    // may pay a pipeline build.
     const counts = [_]usize{ 32, 64, 96 };
-    _ = mlx.kernel_keys.trackForTest();
     for (counts, 0..) |n, ci| {
         const xh = try alloc.alloc(u16, n * dim);
         for (xh) |*v| v.* = exl3.f32ToF16Bits(rnd.float(f32) * 0.5);
@@ -2685,11 +2684,11 @@ test "exl3 a novel row count does not compile another sorted GEMM" {
         defer _ = mlx.mlx_array_free(x_arr);
         const eid_a = mlx.mlx_array_new_data(eids.ptr, &[_]c_int{@intCast(n)}, 1, .uint32);
         defer _ = mlx.mlx_array_free(eid_a);
-        const built = mlx.kernel_keys.count();
+        const built = mlx.engine.pipelinesMade();
         const y = try kernels.innerGemmSorted(s, x_arr, tr, eid_a);
         try mlx.check(mlx.mlx_array_eval(y));
         _ = mlx.mlx_array_free(y);
-        if (ci > 0) try t.expectEqual(built, mlx.kernel_keys.count());
+        if (ci > 0) try t.expectEqual(built, mlx.engine.pipelinesMade());
     }
 }
 

@@ -12,13 +12,10 @@ const shared_cell = @import("shared_cell.zig");
 const err_name = @import("err_name.zig");
 const split = @import("unit_split.zig");
 const cooler_call = @import("cooler_call.zig");
-pub const kernel_keys = @import("mlx_kernel_keys.zig");
 
 // ── Opaque handle types ──
 pub const mlx_array = extern struct { ctx: ?*anyopaque = null };
 pub const mlx_stream = extern struct { ctx: ?*anyopaque = null };
-pub const mlx_device = extern struct { ctx: ?*anyopaque = null };
-pub const mlx_string = extern struct { ctx: ?*anyopaque = null };
 pub const mlx_vector_array = extern struct { ctx: ?*anyopaque = null };
 
 /// The engine of our own (`src/tensor`): every tensor/stream op routes here.
@@ -148,41 +145,13 @@ test "a full call tally counts what it cannot name under one entry, and writes n
     try t.expectEqualStrings(Tally.full, tally_box.names[Tally.capacity - 1]);
     try t.expectEqual(@as(u64, extra + 1), tally_box.counts[Tally.capacity - 1]);
 }
-var ops_by_name: Tally = .{};
-
-/// TEST-ONLY: counts `a` under `lend <where>` when it is a wrapped mapping of the engine's taken on MLX's side.
-pub inline fn noteWeightLend(comptime where: []const u8, a: mlx_array) void {
-    if (!engine.isMapped(a)) return;
-    if (comptime builtin.is_test) return by_name.add("lend " ++ where);
-    const Said = struct {
-        // One flag per op name: `where` is comptime, so each caller has its own.
-        var once: bool = false;
-        const op = where;
-    };
-    log.debug("[engine] weight lend: {s}\n", .{Said.op});
-    if (Said.once) return;
-    Said.once = true;
-    log.warn("[engine] {s} took a weight the engine wraps onto MLX, which wires and bills it a second time for as long as it uses it; said once an op\n", .{Said.op});
-}
 
 pub const NameCount = struct { name: []const u8, count: u64 };
-
-/// A custom kernel launched on MLX's side, counted under `kernel <name>`: which of a model's kernels a census reaches.
-pub fn noteKernelLaunch(name: []const u8) void {
-    if (comptime split.call_cooler_extern) return cooler_call.call("mlx_noteKernelLaunch", .{name});
-    if (comptime builtin.is_test) by_name.addJoined("kernel ", name) else if (callNamesTraced()) by_name.addJoined("kernel ", name);
-}
 
 /// TEST-ONLY: the calls so far, per entry point.
 pub fn callsByName(out: *std.ArrayList(NameCount), gpa: std.mem.Allocator) anyerror!void {
     if (comptime split.call_cooler_extern) return cooler_call.call("mlx_callsByName", .{ out, gpa });
     try by_name.list(out, gpa);
-}
-
-/// TEST-ONLY: the ops the seam sent to MLX so far (`engine.mlx_ops`), per entry point.
-pub fn opsByName(out: *std.ArrayList(NameCount), gpa: std.mem.Allocator) anyerror!void {
-    if (comptime split.call_cooler_extern) return cooler_call.call("mlx_opsByName", .{ out, gpa });
-    try ops_by_name.list(out, gpa);
 }
 
 const disabled_shape_sentinel: [8]c_int = @splat(0);
@@ -387,8 +356,6 @@ pub const mlx_dtype = enum(c_int) {
     bfloat16 = 12,
     complex64 = 13,
 };
-
-pub const mlx_device_type = enum(c_int) { cpu = 0, gpu = 1 };
 
 // ── Optional types ──
 pub const mlx_optional_int = extern struct {
@@ -633,8 +600,6 @@ pub const mlx_ones = routed("mlx_ones", fn (res: *mlx_array, shape: [*]const c_i
 pub const mlx_slice = routed("mlx_slice", fn (res: *mlx_array, a: mlx_array, start: [*]const c_int, start_num: usize, stop: [*]const c_int, stop_num: usize, strides: [*]const c_int, strides_num: usize, s: mlx_stream) callconv(.c) c_int);
 pub const mlx_slice_update = routed("mlx_slice_update", fn (res: *mlx_array, src: mlx_array, update: mlx_array, start: [*]const c_int, start_num: usize, stop: [*]const c_int, stop_num: usize, strides: [*]const c_int, strides_num: usize, s: mlx_stream) callconv(.c) c_int);
 
-pub const mlx_triu = routed("mlx_triu", fn (res: *mlx_array, x: mlx_array, k: c_int, s: mlx_stream) callconv(.c) c_int);
-
 pub const mlx_power = routed("mlx_power", fn (res: *mlx_array, a: mlx_array, b: mlx_array, s: mlx_stream) callconv(.c) c_int);
 pub const mlx_less = routed("mlx_less", fn (res: *mlx_array, a: mlx_array, b: mlx_array, s: mlx_stream) callconv(.c) c_int);
 pub const mlx_greater = routed("mlx_greater", fn (res: *mlx_array, a: mlx_array, b: mlx_array, s: mlx_stream) callconv(.c) c_int);
@@ -693,10 +658,6 @@ pub const mlx_fast_scaled_dot_product_attention = routed("mlx_fast_scaled_dot_pr
 
 // ── Vector of strings (for custom metal kernels) ──
 pub const mlx_vector_string = extern struct { ctx: ?*anyopaque = null };
-pub fn mlx_vector_string_new() mlx_vector_string {
-    if (comptime split.call_cooler_extern) return cooler_call.call("mlx_vector_string_new", .{});
-    return engine.stringsNew(null, 0);
-}
 pub fn mlx_vector_string_new_data(data: [*]const [*:0]const u8, size: usize) mlx_vector_string {
     if (comptime split.call_cooler_extern) return cooler_call.call("mlx_vector_string_new_data", .{ data, size });
     return engine.stringsNew(data, size);
@@ -705,20 +666,6 @@ pub fn mlx_vector_string_free(vec: mlx_vector_string) c_int {
     if (comptime split.call_cooler_extern) return cooler_call.call("mlx_vector_string_free", .{vec});
     if (engine.isStrings(vec)) engine.stringsFree(vec);
     return 0;
-}
-pub fn mlx_vector_string_size(vec: mlx_vector_string) usize {
-    if (comptime split.call_cooler_extern) return cooler_call.call("mlx_vector_string_size", .{vec});
-    return if (engine.isStrings(vec)) engine.stringsItems(vec).len else 0;
-}
-pub fn mlx_vector_string_get(res: *[*:0]u8, vec: mlx_vector_string, idx: usize) c_int {
-    if (comptime split.call_cooler_extern) return cooler_call.call("mlx_vector_string_get", .{ res, vec, idx });
-    if (engine.isStrings(vec)) {
-        const items = engine.stringsItems(vec);
-        if (idx >= items.len) return engine.refuse("mlx_vector_string_get", "an index past the list's end");
-        res.* = items[idx].ptr;
-        return 0;
-    }
-    return engine.refuse("mlx_vector_string_get", "mlx disabled in this build");
 }
 
 // ── Custom Metal kernels ──
@@ -730,12 +677,7 @@ pub fn mlx_fast_metal_kernel_config_new() mlx_fast_metal_kernel_config {
 
 pub fn mlx_fast_metal_kernel_config_free(cls: mlx_fast_metal_kernel_config) c_int {
     if (comptime split.call_cooler_extern) return cooler_call.call("mlx_fast_metal_kernel_config_free", .{cls});
-    if (engine.isConfig(cls)) {
-        engine.configFree(cls);
-        return 0;
-    }
-    engine.forgetConfig(cls);
-    kernel_keys.configFree(cls);
+    if (engine.isConfig(cls)) engine.configFree(cls);
     return 0;
 }
 pub fn mlx_fast_metal_kernel_config_add_output_arg(cls: mlx_fast_metal_kernel_config, shape: [*]const c_int, size: usize, dtype: mlx_dtype) c_int {
@@ -809,7 +751,6 @@ pub fn kernelNewSource(name: [*:0]const u8, input_names: mlx_vector_string, outp
 pub fn mlx_fast_metal_kernel_free(cls: mlx_fast_metal_kernel) c_int {
     if (comptime split.call_cooler_extern) return cooler_call.call("mlx_fast_metal_kernel_free", .{cls});
     if (cls.ctx == null) return 0;
-    kernel_keys.kernelFree(cls);
     engine.kernelFree(cls);
     return 0;
 }
@@ -906,35 +847,12 @@ pub fn mlx_reset_peak_memory() c_int {
     engine.resetPoolPeak(.process);
     return 0;
 }
-pub fn mlx_get_external_memory(res: *usize) c_int {
-    res.* = 0;
-    return 0;
-}
-pub fn mlx_get_transient_peak(res: *usize) c_int {
-    res.* = 0;
-    return 0;
-}
-pub fn mlx_reset_transient_peak() c_int {
-    return 0;
-}
-pub fn mlx_set_memory_limit(res: *usize, limit: usize) c_int {
-    res.* = limit;
-    return 0;
-}
 pub fn mlx_set_cache_limit(res: *usize, limit: usize) c_int {
     res.* = limit;
     return 0;
 }
 pub fn mlx_set_wired_limit(res: *usize, limit: usize) c_int {
     res.* = limit;
-    return 0;
-}
-pub fn mlx_set_transient_limit(res: *usize, limit: usize) c_int {
-    res.* = limit;
-    return 0;
-}
-pub fn mlx_metal_set_max_mb_per_buffer(prev: *c_int, mb: c_int) c_int {
-    prev.* = mb;
     return 0;
 }
 pub fn mlx_metal_command_buffer_count(res: *usize) c_int {
@@ -986,14 +904,6 @@ pub fn gpuStream() mlx_stream {
 pub fn gpuTouch() void {
     if (comptime split.call_cooler_extern) return cooler_call.call("mlx_gpuTouch", .{});
     engine.touch();
-}
-
-/// Print an array's shape and dtype for debugging.
-pub fn printArray(label: []const u8, arr: mlx_array) void {
-    const had_error = errorPending();
-    defer dropLatchedErrorUnless(had_error);
-    _ = mlx_array_eval(arr);
-    log.debug("{s}: dtype={t} shape={any}\n", .{ label, mlx_array_dtype(arr), getShape(arr) });
 }
 
 /// Get array shape as a Zig slice
@@ -1596,30 +1506,12 @@ pub fn mlxErrorIsTransientCap(msg: []const u8) bool {
     return std.mem.startsWith(u8, msg, transient_cap_tag) or std.mem.indexOf(u8, msg, pool_cap_tag) != null;
 }
 
-/// Cap on the bytes MLX allocates itself, imported buffers left out; 0 turns it off. Returns the previous cap.
-pub fn setTransientLimit(limit: usize) usize {
-    var prev: usize = 0;
-    _ = mlx_set_transient_limit(&prev, limit);
-    return prev;
-}
-
-/// Active bytes that are imported (no-copy) buffers.
-pub fn externalMemory() usize {
-    var n: usize = 0;
-    _ = mlx_get_external_memory(&n);
-    return n;
-}
-
-/// High-water of MLX's own active bytes since `resetTransientPeak`.
+/// High-water of legacy MLX transient bytes (always 0 in zero-MLX builds).
 pub fn transientPeak() usize {
-    var n: usize = 0;
-    _ = mlx_get_transient_peak(&n);
-    return n;
+    return 0;
 }
 
-pub fn resetTransientPeak() void {
-    _ = mlx_reset_transient_peak();
-}
+pub fn resetTransientPeak() void {}
 
 /// Memory-class latched messages become a memory 503 (`[METAL] ... Insufficient Memory`,
 /// `[malloc]`/`[metal::malloc]` failures, `Resource limit exceeded`).
@@ -2163,152 +2055,6 @@ test "takeErrorIf leaves unrelated errors latched" {
     try std.testing.expect(!errorPending());
 }
 
-const cap_test_mib: usize = 1 << 20;
-const cap_test_region_len: usize = 64 * 16384;
-
-fn capTestUnmap(data: ?*anyopaque) callconv(.c) void {
-    _ = std.c.munmap(@ptrCast(@alignCast(data.?)), cap_test_region_len);
-}
-
-fn capTestTransient() usize {
-    var active: usize = 0;
-    _ = mlx_get_active_memory(&active);
-    return active - externalMemory();
-}
-
-fn capTestCache() usize {
-    var cache: usize = 0;
-    _ = mlx_get_cache_memory(&cache);
-    return cache;
-}
-
-/// A lazy float32 array of `mib` MiB; its buffer is allocated at eval.
-fn capTestOnes(mib: usize, s: mlx_stream) !mlx_array {
-    const shape = [_]c_int{@intCast(mib * cap_test_mib / 4)};
-    var out = mlx_array_new();
-    errdefer _ = mlx_array_free(out);
-    try check(mlx_ones(&out, &shape, 1, .float32, s));
-    return out;
-}
-
-/// Frees an evaluated array and waits until its buffer is back in the pool.
-fn capTestRelease(arr: mlx_array, s: mlx_stream) void {
-    _ = mlx_array_free(arr);
-    _ = mlx_synchronize(s);
-}
-
-/// Leaves exactly one `mib`-MiB buffer parked in the pool.
-fn capTestPool(mib: usize, s: mlx_stream) !void {
-    _ = mlx_clear_cache();
-    const arr = try capTestOnes(mib, s);
-    try check(mlx_array_eval(arr));
-    capTestRelease(arr, s);
-}
-
-test "the transient cap trims the pool first, then refuses with the tagged error" {
-    if (noGpuBackend()) return error.SkipZigTest;
-    const t = std.testing;
-    var buf: [512]u8 = undefined;
-    _ = takeError(&buf);
-    const s = gpuStream();
-    defer _ = mlx_stream_free(s);
-    defer _ = setTransientLimit(0);
-
-    // Four pooled MiB, then a two-MiB request that cannot reuse them.
-    try capTestPool(4, s);
-    try t.expect(capTestCache() >= 4 * cap_test_mib);
-
-    // Control: no cap, the request is served and the pool is left alone.
-    try t.expectEqual(@as(usize, 0), setTransientLimit(0));
-    const free_run = try capTestOnes(2, s);
-    try check(mlx_array_eval(free_run));
-    capTestRelease(free_run, s);
-    try t.expect(capTestCache() >= 4 * cap_test_mib);
-
-    // Room once the pool is trimmed: served, pool released.
-    try capTestPool(4, s);
-    const fits = try capTestOnes(2, s);
-    _ = setTransientLimit(capTestTransient() + 3 * cap_test_mib);
-    try check(mlx_array_eval(fits));
-    try t.expect(capTestCache() < 4 * cap_test_mib);
-    capTestRelease(fits, s);
-
-    // No room even with an empty pool: refused, tagged, and a latched error.
-    _ = mlx_clear_cache();
-    const over = try capTestOnes(2, s);
-    _ = setTransientLimit(capTestTransient() + cap_test_mib);
-    try expectError(error.MlxError, check(mlx_array_eval(over)));
-    try t.expect(errorPending());
-    try t.expectEqualStrings("TransientCapExceeded", settledErrorName(error.MlxError));
-    try t.expect(!errorPending());
-    _ = mlx_array_free(over);
-    _ = mlx_synchronize(s);
-}
-
-test "the transient peak is the high-water of MLX's own bytes and restarts on reset" {
-    if (noGpuBackend()) return error.SkipZigTest;
-    const t = std.testing;
-    const s = gpuStream();
-    defer _ = mlx_stream_free(s);
-
-    _ = mlx_clear_cache();
-    resetTransientPeak();
-    const base = capTestTransient();
-    try t.expect(transientPeak() >= base);
-    try t.expect(transientPeak() < base + cap_test_mib);
-
-    const big = try capTestOnes(4, s);
-    try check(mlx_array_eval(big));
-    try t.expect(transientPeak() >= base + 4 * cap_test_mib);
-    capTestRelease(big, s);
-    try t.expect(transientPeak() >= base + 4 * cap_test_mib);
-
-    resetTransientPeak();
-    try t.expect(transientPeak() < base + 4 * cap_test_mib);
-}
-
-test "an op after a refused allocation is correct once the stream is drained and the latch cleared" {
-    if (noGpuBackend()) return error.SkipZigTest;
-    const t = std.testing;
-    var buf: [512]u8 = undefined;
-    _ = takeError(&buf);
-    const s = gpuStream();
-    defer _ = mlx_stream_free(s);
-    defer _ = setTransientLimit(0);
-
-    const shape = [_]c_int{4};
-    const data = [_]f32{ 1, 2, 3, 4 };
-    const x = mlx_array_new_data(@ptrCast(&data), &shape, 1, .float32);
-    defer _ = mlx_array_free(x);
-    try check(mlx_array_eval(x));
-
-    const big = try capTestOnes(2, s);
-    defer _ = mlx_array_free(big);
-    _ = mlx_clear_cache();
-    _ = setTransientLimit(capTestTransient() + cap_test_mib);
-    try expectError(error.MlxError, check(mlx_array_eval(big)));
-    _ = mlx_synchronize(s);
-    try t.expectEqualStrings("TransientCapExceeded", settledErrorName(error.MlxError));
-    _ = setTransientLimit(0);
-
-    var doubled = mlx_array_new();
-    defer _ = mlx_array_free(doubled);
-    try check(mlx_add(&doubled, x, x, s));
-    try check(mlx_array_eval(doubled));
-    const got = mlx_array_data_float32(doubled).?;
-    try t.expectEqualSlices(f32, &.{ 2, 4, 6, 8 }, got[0..4]);
-
-    // The array that failed evaluates once there is room.
-    try check(mlx_array_eval(big));
-    var sum = mlx_array_new();
-    defer _ = mlx_array_free(sum);
-    try check(mlx_sum(&sum, big, false, s));
-    var total: f32 = 0;
-    try check(mlx_array_item_float32(&total, sum));
-    try t.expectEqual(@as(f32, 2 * cap_test_mib / 4), total);
-    try t.expect(!errorPending());
-}
-
 test "requireGpu skips a test when MLX has no GPU backend" {
     const saved = no_gpu_backend_cache;
     defer no_gpu_backend_cache = saved;
@@ -2474,44 +2220,15 @@ test "mlx_fast_metal_kernel_free destroys Cooler native kernel.Def and is null-s
     try t.expectEqual(before, engine.liveKernelDefs());
 }
 
-test "Cooler routed ops: mlx_triu, mlx_sum, mlx_topk_axis, and mlx_round" {
+test "Cooler routed ops: mlx_sum, mlx_topk_axis, and mlx_round" {
     const t = std.testing;
     try requireGpu();
     const s = gpuStream();
     defer _ = mlx_stream_free(s);
 
-    // mlx_triu: k=0, k=1, k=-1, k>=n, k<=1-m
     const mat_data = [_]f32{ 1, 2, 3, 4, 5, 6, 7, 8, 9 };
     const mat = mlx_array_new_data(&mat_data, &[_]c_int{ 3, 3 }, 2, .float32);
     defer _ = mlx_array_free(mat);
-    {
-        var out = mlx_array_new();
-        defer _ = mlx_array_free(out);
-        try check(mlx_triu(&out, mat, 1, s));
-        try check(mlx_array_eval(out));
-        try t.expectEqualSlices(f32, &.{ 0, 2, 3, 0, 0, 6, 0, 0, 0 }, mlx_array_data_float32(out).?[0..9]);
-    }
-    {
-        var out = mlx_array_new();
-        defer _ = mlx_array_free(out);
-        try check(mlx_triu(&out, mat, 0, s));
-        try check(mlx_array_eval(out));
-        try t.expectEqualSlices(f32, &.{ 1, 2, 3, 0, 5, 6, 0, 0, 9 }, mlx_array_data_float32(out).?[0..9]);
-    }
-    {
-        var out = mlx_array_new();
-        defer _ = mlx_array_free(out);
-        try check(mlx_triu(&out, mat, 5, s));
-        try check(mlx_array_eval(out));
-        try t.expectEqualSlices(f32, &.{ 0, 0, 0, 0, 0, 0, 0, 0, 0 }, mlx_array_data_float32(out).?[0..9]);
-    }
-    {
-        var out = mlx_array_new();
-        defer _ = mlx_array_free(out);
-        try check(mlx_triu(&out, mat, -5, s));
-        try check(mlx_array_eval(out));
-        try t.expectEqualSlices(f32, &mat_data, mlx_array_data_float32(out).?[0..9]);
-    }
 
     // mlx_sum: full reduction, keepdims=false and keepdims=true
     {

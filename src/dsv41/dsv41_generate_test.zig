@@ -2525,7 +2525,6 @@ test "dsv41 engine: STQ load without drafter, joined rows, NAX GEMM, sampled DSp
         var buf: [48]u32 = undefined;
         const prompt = fx.prompt(&buf);
         const late = mlx.engine.latePipelines();
-        const keys = mlx.kernel_keys.trackForTest();
         for (1..17) |k| {
             try fx.xfm.resetCache();
             var ctx = fx.xfm.defaultCtx();
@@ -2551,7 +2550,6 @@ test "dsv41 engine: STQ load without drafter, joined rows, NAX GEMM, sampled DSp
             try mlx.check(mlx.mlx_array_eval(lg));
         };
         try testing.expectEqual(late, mlx.engine.latePipelines());
-        try testing.expectEqual(keys, mlx.kernel_keys.count());
     }
 
     // 2. Joined rows, first with DSpark off then on (`warmKernels` runs once per mode with `serves_rows`).
@@ -2633,7 +2631,6 @@ test "dsv41 engine: STQ load without drafter, joined rows, NAX GEMM, sampled DSp
         var late = mlx.engine.latePipelines();
 
         phase = "a forward of every width from 1 to 16 and a DSpark round";
-        const keys = mlx.kernel_keys.trackForTest();
         for (1..17) |k| {
             try xfm.resetCache();
             var ctx = xfm.defaultCtx();
@@ -2651,7 +2648,6 @@ test "dsv41 engine: STQ load without drafter, joined rows, NAX GEMM, sampled DSp
             try dsv41_serving.dsv41FinishImpl(xfm, &ctx, 0);
         }
         try testing.expectEqual(late, mlx.engine.latePipelines());
-        try testing.expectEqual(keys, mlx.kernel_keys.count());
 
         phase = "a round whose rows take two attention split counts";
         {
@@ -2911,7 +2907,6 @@ test "dsv41 engine: the release's layout (FP8 trunk, MXFP4 experts) on Sushi Coo
         var buf: [48]u32 = undefined;
         const prompt = fx.prompt(&buf);
         const late = mlx.engine.latePipelines();
-        const keys = mlx.kernel_keys.trackForTest();
         for (1..17) |k| {
             try fx.xfm.resetCache();
             var ctx = fx.xfm.defaultCtx();
@@ -2937,7 +2932,6 @@ test "dsv41 engine: the release's layout (FP8 trunk, MXFP4 experts) on Sushi Coo
             try mlx.check(mlx.mlx_array_eval(lg));
         };
         try testing.expectEqual(late, mlx.engine.latePipelines());
-        try testing.expectEqual(keys, mlx.kernel_keys.count());
     }
 
     // Streamed DSpark on the release layout asks MLX nothing and compiles nothing after warm.

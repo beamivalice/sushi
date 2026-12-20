@@ -2089,16 +2089,13 @@ test "dsv41 kernels: a new row count, pick count, split count or context width c
     defer sc.deinit();
     // The width this GPU grants, as a load finds it: no load ran in a process that runs this alone.
     try probeTopk(sc.s);
-    const keys = mlx.kernel_keys;
-    _ = keys.trackForTest();
     const freqs = try ropeFreqs(&sc);
     const Arm = enum { rope, rope_qat, rope_kv, route_split, topk, qat, pack, attn };
     for (std.enums.values(Arm)) |arm| {
-        var seen: usize = 0;
-        // The first size builds the arm's libraries; every later size must reuse them (all of 8 rows or more: MLX binds
-        // an input under 8 elements as `constant`, a second library per binding).
+        var seen: u64 = 0;
+        // The first size builds the arm's pipelines; every later size must reuse them.
         for ([_]usize{ 9, 12, 13, 20 }, 0..) |n, i| {
-            const before = keys.count();
+            const before = mlx.engine.pipelinesMade();
             const out = switch (arm) {
                 .rope => try ropeTail(&sc, try randn(&sc, &.{ ci(n), 4, 128 }, .bfloat16, 1, 1.0), freqs, try positions(&sc, 9, n, 1), 64, false, .none, null),
                 .rope_qat => try ropeTail(&sc, try randn(&sc, &.{ ci(n), 128 }, .bfloat16, 2, 1.0), freqs, try positions(&sc, 9, n, 1), 64, false, .fp4_e4m3, null),
@@ -2116,8 +2113,8 @@ test "dsv41 kernels: a new row count, pick count, split count or context width c
                 },
             };
             try mlx.check(mlx.mlx_array_eval(out));
-            if (i == 0) seen = keys.count() - before else if (keys.count() != before) {
-                std.debug.print("{t} at size {d} built {d} libraries after the first size's {d}: {s}\n", .{ arm, n, keys.count() - before, seen, keys.last() });
+            if (i == 0) seen = mlx.engine.pipelinesMade() - before else if (mlx.engine.pipelinesMade() != before) {
+                std.debug.print("{t} at size {d} built {d} pipelines after the first size's {d}\n", .{ arm, n, mlx.engine.pipelinesMade() - before, seen });
                 return error.KernelRebuilt;
             }
         }

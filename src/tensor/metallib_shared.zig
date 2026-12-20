@@ -85,11 +85,6 @@ fn hcPrefillUpMixFcFilter(targs: []const custom.RuntimeTarg) bool {
     return r > 0 and @rem(r, 64) == 0 and h > 0 and @rem(h, 16) == 0;
 }
 
-fn hcIdentFilter(vals: []const CtVal) bool {
-    // vals: [T, WT]
-    return vals[1].dtype == vals[0].dtype or vals[0].dtype == .float32;
-}
-
 fn indexScoresFcFilter(targs: []const custom.RuntimeTarg) bool {
     const qs_cap = findIntTarg(targs, "QS_CAP") orelse return false;
     const ih = findIntTarg(targs, "IH") orelse return false;
@@ -464,7 +459,7 @@ const static_specs = [_]KernelSpec{
     // ── src/tensor/matmul.zig ──
     .{
         .name = "sushi_group_splitk_accum",
-        .source = matmul.group_accum_source,
+        .source = if (custom.is_codegen) matmul.group_accum_source else "",
         .inputs = &.{.{ .name = "parts", .ty = fix(.float32) }},
         .outputs = &.{.{ .name = "out", .ty = par("OUT_T") }},
         .params = &.{
@@ -474,11 +469,11 @@ const static_specs = [_]KernelSpec{
         },
     },
 
-    // ── src/hc_kernels.zig (5 shared kernels; DSv41-only HC kernels live in src/dsv41/metallib.zig) ──
+    // ── src/hc_kernels.zig (1 shared kernel; DSv41-only HC kernels live in src/dsv41/metallib.zig) ──
     .{
         .name = "sushi_hc_mix",
-        .header = hc.HC_HEADER,
-        .source = hc.HC_MIX_SOURCE,
+        .header = if (custom.is_codegen) hc.HC_HEADER else "",
+        .source = if (custom.is_codegen) hc.HC_MIX_SOURCE else "",
         .inputs = &.{
             .{ .name = "x", .ty = par("XDT") },
             .{ .name = "fn", .ty = fix(.float32) },
@@ -493,91 +488,6 @@ const static_specs = [_]KernelSpec{
             .{ .name = "M", .kind = .fc_int, .ints = &.{ 1, 4, 8, 12 } },
             .{ .name = "HC", .kind = .fc_int, .ints = &.{ 2, 4, 8 } },
             .{ .name = "XDT", .kind = .io_dtype, .dtypes = &floats },
-        },
-        .fc_filter = hcMixFcFilter,
-    },
-    .{
-        .name = "hc_ident_norm",
-        .source = hc.HC_IDENT_NORM_SOURCE,
-        .inputs = &.{
-            .{ .name = "z", .ty = fix(.float32) },
-            .{ .name = "x", .ty = par("T") },
-            .{ .name = "w", .ty = par("WT") },
-            .{ .name = "eps", .ty = fix(.float32) },
-        },
-        .outputs = &.{
-            .{ .name = "pre", .ty = fix(.float32) },
-            .{ .name = "post", .ty = fix(.float32) },
-            .{ .name = "h_out", .ty = par("T") },
-        },
-        .params = &.{
-            .{ .name = "TG", .kind = .fc_int },
-            .{ .name = "HC", .kind = .fc_int },
-            .{ .name = "ZW", .kind = .fc_int },
-            .{ .name = "T", .kind = .ct_dtype, .dtypes = &floats },
-            .{ .name = "WT", .kind = .io_dtype, .dtypes = &floats },
-        },
-        .filter = hcIdentFilter,
-    },
-    .{
-        .name = "hc_ident_head",
-        .source = hc.HC_IDENT_HEAD_SOURCE,
-        .inputs = &.{
-            .{ .name = "z", .ty = fix(.float32) },
-            .{ .name = "x", .ty = par("T") },
-            .{ .name = "w", .ty = par("WT") },
-            .{ .name = "eps", .ty = fix(.float32) },
-        },
-        .outputs = &.{
-            .{ .name = "pre", .ty = fix(.float32) },
-            .{ .name = "h_out", .ty = par("T") },
-        },
-        .params = &.{
-            .{ .name = "TG", .kind = .fc_int },
-            .{ .name = "HC", .kind = .fc_int },
-            .{ .name = "ZW", .kind = .fc_int },
-            .{ .name = "T", .kind = .ct_dtype, .dtypes = &floats },
-            .{ .name = "WT", .kind = .io_dtype, .dtypes = &floats },
-        },
-        .filter = hcIdentFilter,
-    },
-    .{
-        .name = "hc_ident_expand",
-        .source = hc.HC_IDENT_EXPAND_SOURCE,
-        .inputs = &.{
-            .{ .name = "h", .ty = fix(.float32) },
-            .{ .name = "y", .ty = par("YDT") },
-            .{ .name = "post", .ty = fix(.float32) },
-        },
-        .outputs = &.{.{ .name = "out", .ty = fix(.float32) }},
-        .params = &.{
-            .{ .name = "HC", .kind = .fc_int },
-            .{ .name = "YDT", .kind = .io_dtype, .dtypes = &floats },
-        },
-    },
-    .{
-        .name = "hc_ident_mix_expand",
-        .header = hc.HC_HEADER,
-        .source = hc.HC_IDENT_MIX_EXPAND_SOURCE,
-        .inputs = &.{
-            .{ .name = "h", .ty = fix(.float32) },
-            .{ .name = "y", .ty = par("YDT") },
-            .{ .name = "post", .ty = fix(.float32) },
-            .{ .name = "fn", .ty = fix(.float32) },
-            .{ .name = "scale", .ty = fix(.float32) },
-            .{ .name = "base", .ty = fix(.float32) },
-            .{ .name = "eps", .ty = fix(.float32) },
-        },
-        .outputs = &.{
-            .{ .name = "m", .ty = fix(.float32) },
-            .{ .name = "z", .ty = fix(.float32) },
-        },
-        .params = &.{
-            .{ .name = "TG", .kind = .fc_int },
-            .{ .name = "R", .kind = .fc_int, .ints = &.{ 1, 2, 4 } },
-            .{ .name = "M", .kind = .fc_int, .ints = &.{ 1, 4, 8, 12 } },
-            .{ .name = "HC", .kind = .fc_int, .ints = &.{ 2, 4, 8 } },
-            .{ .name = "YDT", .kind = .io_dtype, .dtypes = &floats },
         },
         .fc_filter = hcMixFcFilter,
     },
@@ -648,8 +558,8 @@ const static_specs = [_]KernelSpec{
     // ── src/sparse_select.zig (5 shared kernels; DSv41 index_tile kernels live in src/dsv41/metallib.zig) ──
     .{
         .name = "sushi_topk",
-        .header = sparse.TOPK_HEADER,
-        .source = sparse.TOPK_SOURCE,
+        .header = if (custom.is_codegen) sparse.TOPK_HEADER else "",
+        .source = if (custom.is_codegen) sparse.TOPK_SOURCE else "",
         .inputs = &.{
             .{ .name = "x", .ty = fix(.float32) },
             .{ .name = "kk", .ty = fix(.int32) },
@@ -659,8 +569,8 @@ const static_specs = [_]KernelSpec{
     },
     .{
         .name = "sushi_topk_below",
-        .header = sparse.TOPK_HEADER,
-        .source = sparse.TOPK_BELOW_SOURCE,
+        .header = if (custom.is_codegen) sparse.TOPK_HEADER else "",
+        .source = if (custom.is_codegen) sparse.TOPK_BELOW_SOURCE else "",
         .inputs = &.{
             .{ .name = "x", .ty = fix(.float32) },
             .{ .name = "kk", .ty = fix(.int32) },
@@ -671,8 +581,8 @@ const static_specs = [_]KernelSpec{
     },
     .{
         .name = "sushi_topk_chunk",
-        .header = sparse.TOPK_HEADER,
-        .source = sparse.TOPK_CHUNK_SOURCE,
+        .header = if (custom.is_codegen) sparse.TOPK_HEADER else "",
+        .source = if (custom.is_codegen) sparse.TOPK_CHUNK_SOURCE else "",
         .inputs = &.{
             .{ .name = "x", .ty = fix(.float32) },
             .{ .name = "kk", .ty = fix(.int32) },
@@ -682,8 +592,8 @@ const static_specs = [_]KernelSpec{
     },
     .{
         .name = "sushi_topk_merge",
-        .header = sparse.TOPK_HEADER,
-        .source = sparse.TOPK_MERGE_SOURCE,
+        .header = if (custom.is_codegen) sparse.TOPK_HEADER else "",
+        .source = if (custom.is_codegen) sparse.TOPK_MERGE_SOURCE else "",
         .inputs = &.{
             .{ .name = "x", .ty = fix(.float32) },
             .{ .name = "ids", .ty = fix(.int32) },
@@ -694,7 +604,7 @@ const static_specs = [_]KernelSpec{
     },
     .{
         .name = "sushi_index_scores",
-        .source = sparse.IDX_SCORE_SOURCE,
+        .source = if (custom.is_codegen) sparse.IDX_SCORE_SOURCE else "",
         .inputs = &.{
             .{ .name = "q", .ty = fix(.float32) },
             .{ .name = "keys", .ty = par("KT") },
@@ -716,8 +626,8 @@ const static_specs = [_]KernelSpec{
     // ── src/sampler_draw.zig (7 kernels) ──
     .{
         .name = "sushi_sampler_draw",
-        .header = sampler.HEADER,
-        .source = sampler.SOURCE,
+        .header = if (custom.is_codegen) sampler.HEADER else "",
+        .source = if (custom.is_codegen) sampler.SOURCE else "",
         .inputs = &.{
             .{ .name = "logits", .ty = par("T") },
             .{ .name = "fparams", .ty = fix(.float32) },
@@ -737,8 +647,8 @@ const static_specs = [_]KernelSpec{
     },
     .{
         .name = "sushi_sd1_p1",
-        .header = sampler.SD1_HEADER,
-        .source = sampler.SD1_P1_SOURCE,
+        .header = if (custom.is_codegen) sampler.SD1_HEADER else "",
+        .source = if (custom.is_codegen) sampler.SD1_P1_SOURCE else "",
         .inputs = &.{
             .{ .name = "logits", .ty = par("T") },
             .{ .name = "fparams", .ty = fix(.float32) },
@@ -758,8 +668,8 @@ const static_specs = [_]KernelSpec{
     },
     .{
         .name = "sushi_sd1_p2",
-        .header = sampler.SD1_HEADER,
-        .source = sampler.SD1_P2_SOURCE,
+        .header = if (custom.is_codegen) sampler.SD1_HEADER else "",
+        .source = if (custom.is_codegen) sampler.SD1_P2_SOURCE else "",
         .inputs = &.{
             .{ .name = "logits", .ty = par("T") },
             .{ .name = "fparams", .ty = fix(.float32) },
@@ -780,8 +690,8 @@ const static_specs = [_]KernelSpec{
     },
     .{
         .name = "sushi_sd1_p3",
-        .header = sampler.SD1_HEADER,
-        .source = sampler.SD1_P3_SOURCE,
+        .header = if (custom.is_codegen) sampler.SD1_HEADER else "",
+        .source = if (custom.is_codegen) sampler.SD1_P3_SOURCE else "",
         .inputs = &.{
             .{ .name = "logits", .ty = par("T") },
             .{ .name = "fparams", .ty = fix(.float32) },
@@ -807,8 +717,8 @@ const static_specs = [_]KernelSpec{
     },
     .{
         .name = "sushi_sd1_p4",
-        .header = sampler.SD1_HEADER,
-        .source = sampler.SD1_P4_SOURCE,
+        .header = if (custom.is_codegen) sampler.SD1_HEADER else "",
+        .source = if (custom.is_codegen) sampler.SD1_P4_SOURCE else "",
         .inputs = &.{
             .{ .name = "logits", .ty = par("T") },
             .{ .name = "fparams", .ty = fix(.float32) },
@@ -832,8 +742,8 @@ const static_specs = [_]KernelSpec{
     },
     .{
         .name = "sushi_sd1_p5",
-        .header = sampler.SD1_HEADER,
-        .source = sampler.SD1_P5_SOURCE,
+        .header = if (custom.is_codegen) sampler.SD1_HEADER else "",
+        .source = if (custom.is_codegen) sampler.SD1_P5_SOURCE else "",
         .inputs = &.{
             .{ .name = "logits", .ty = par("T") },
             .{ .name = "fparams", .ty = fix(.float32) },
@@ -859,8 +769,8 @@ const static_specs = [_]KernelSpec{
     },
     .{
         .name = "sushi_sampler_reject",
-        .header = sampler.HEADER,
-        .source = sampler.REJECT_SOURCE,
+        .header = if (custom.is_codegen) sampler.HEADER else "",
+        .source = if (custom.is_codegen) sampler.REJECT_SOURCE else "",
         .inputs = &.{
             .{ .name = "v_logits", .ty = par("T") },
             .{ .name = "d_logits", .ty = par("T") },
@@ -881,8 +791,8 @@ const static_specs = [_]KernelSpec{
     },
     .{
         .name = "sushi_rej_p1",
-        .header = sampler.REJ_PAR_HEADER,
-        .source = sampler.REJ_P1_SOURCE,
+        .header = if (custom.is_codegen) sampler.REJ_PAR_HEADER else "",
+        .source = if (custom.is_codegen) sampler.REJ_P1_SOURCE else "",
         .inputs = &.{
             .{ .name = "v_logits", .ty = par("T") },
             .{ .name = "d_logits", .ty = par("T") },
@@ -901,8 +811,8 @@ const static_specs = [_]KernelSpec{
     },
     .{
         .name = "sushi_rej_p2",
-        .header = sampler.REJ_PAR_HEADER,
-        .source = sampler.REJ_P2_SOURCE,
+        .header = if (custom.is_codegen) sampler.REJ_PAR_HEADER else "",
+        .source = if (custom.is_codegen) sampler.REJ_P2_SOURCE else "",
         .inputs = &.{
             .{ .name = "v_logits", .ty = par("T") },
             .{ .name = "d_logits", .ty = par("T") },
@@ -924,8 +834,8 @@ const static_specs = [_]KernelSpec{
     },
     .{
         .name = "sushi_rej_p3",
-        .header = sampler.REJ_PAR_HEADER,
-        .source = sampler.REJ_P3_SOURCE,
+        .header = if (custom.is_codegen) sampler.REJ_PAR_HEADER else "",
+        .source = if (custom.is_codegen) sampler.REJ_P3_SOURCE else "",
         .inputs = &.{
             .{ .name = "v_logits", .ty = par("T") },
             .{ .name = "d_logits", .ty = par("T") },
@@ -949,8 +859,8 @@ const static_specs = [_]KernelSpec{
     },
     .{
         .name = "sushi_rej_p4",
-        .header = sampler.REJ_PAR_HEADER,
-        .source = sampler.REJ_P4_SOURCE,
+        .header = if (custom.is_codegen) sampler.REJ_PAR_HEADER else "",
+        .source = if (custom.is_codegen) sampler.REJ_P4_SOURCE else "",
         .inputs = &.{
             .{ .name = "v_logits", .ty = par("T") },
             .{ .name = "d_logits", .ty = par("T") },
@@ -972,8 +882,8 @@ const static_specs = [_]KernelSpec{
     },
     .{
         .name = "sushi_rej_p5",
-        .header = sampler.REJ_PAR_HEADER,
-        .source = sampler.REJ_P5_SOURCE,
+        .header = if (custom.is_codegen) sampler.REJ_PAR_HEADER else "",
+        .source = if (custom.is_codegen) sampler.REJ_P5_SOURCE else "",
         .inputs = &.{
             .{ .name = "v_logits", .ty = par("T") },
             .{ .name = "d_logits", .ty = par("T") },
@@ -1001,7 +911,7 @@ const static_specs = [_]KernelSpec{
     // ── src/trunk.zig (1 shared kernel; GDN step kernels live in src/qwen4/metallib.zig) ──
     .{
         .name = "sushi_swiglu",
-        .source = trunk.SWIGLU_SOURCE,
+        .source = if (custom.is_codegen) trunk.SWIGLU_SOURCE else "",
         .inputs = &.{
             .{ .name = "gate", .ty = par("T") },
             .{ .name = "up", .ty = par("T") },
@@ -1014,7 +924,7 @@ const static_specs = [_]KernelSpec{
 
     .{
         .name = "sushi_kv_quant_append",
-        .source = kv_quant.APPEND_AFFINE_SOURCE,
+        .source = if (custom.is_codegen) kv_quant.APPEND_AFFINE_SOURCE else "",
         .inputs = &.{
             .{ .name = "src_k", .ty = par("T") },
             .{ .name = "src_v", .ty = par("T") },
@@ -1038,8 +948,8 @@ const static_specs = [_]KernelSpec{
     // ── src/attn_kernels.zig (4 kernels, 1 NAX) ──
     .{
         .name = "sushi_attn_pd",
-        .header = attn.ATTN_PD_KERNEL_HEADER,
-        .source = attn.ATTN_PD_KERNEL_SOURCE,
+        .header = if (custom.is_codegen) attn.ATTN_PD_KERNEL_HEADER else "",
+        .source = if (custom.is_codegen) attn.ATTN_PD_KERNEL_SOURCE else "",
         .inputs = &attn_pd_ins,
         .outputs = &attn_pd_outs,
         .params = &.{
@@ -1071,8 +981,8 @@ const static_specs = [_]KernelSpec{
     .{
         .name = "sushi_attn_qsa256_qsplit",
         .disambig = "q",
-        .header = attn.KV_UNPACK_HEADER ++ attn.ATTN_QSA256_KERNEL_HEADER,
-        .source = attn.QSA_ATTN_Q_SOURCE,
+        .header = if (custom.is_codegen) attn.KV_UNPACK_HEADER ++ attn.ATTN_QSA256_KERNEL_HEADER else "",
+        .source = if (custom.is_codegen) attn.QSA_ATTN_Q_SOURCE else "",
         .inputs = &.{
             .{ .name = "q", .ty = par("T") },
             .{ .name = "scl", .ty = fix(.float32) },
@@ -1106,8 +1016,8 @@ const static_specs = [_]KernelSpec{
     .{
         .name = "sushi_attn_qsa256_qsplit",
         .disambig = "d",
-        .header = attn.KV_UNPACK_HEADER ++ attn.ATTN_QSA256_KERNEL_HEADER,
-        .source = attn.QSA_ATTN_Q_SOURCE,
+        .header = if (custom.is_codegen) attn.KV_UNPACK_HEADER ++ attn.ATTN_QSA256_KERNEL_HEADER else "",
+        .source = if (custom.is_codegen) attn.QSA_ATTN_Q_SOURCE else "",
         .inputs = &.{
             .{ .name = "q", .ty = par("T") },
             .{ .name = "scl", .ty = fix(.float32) },
@@ -1143,8 +1053,8 @@ const static_specs = [_]KernelSpec{
         // every slot (grid x = q_row, grid z = slot * NSPLIT + split, `meta` carries per-slot kv/capacity & qL).
         // Quantized triples only; dense batched decode keeps the solo dispatch above.
         .name = "sushi_attn_qsa256_qsplit_slots",
-        .header = attn.KV_UNPACK_HEADER ++ attn.ATTN_QSA256_KERNEL_HEADER,
-        .source = attn.QSA_ATTN_SLOTS_SOURCE,
+        .header = if (custom.is_codegen) attn.KV_UNPACK_HEADER ++ attn.ATTN_QSA256_KERNEL_HEADER else "",
+        .source = if (custom.is_codegen) attn.QSA_ATTN_SLOTS_SOURCE else "",
         .inputs = &.{
             .{ .name = "q", .ty = par("T") },
             .{ .name = "scl", .ty = fix(.float32) },
@@ -1197,8 +1107,8 @@ const static_specs = [_]KernelSpec{
     .{
         // Slot-batched (2..8 slots, equal width qL >= 1) bf16/f16 variant of the split pass.
         .name = "sushi_attn_qsa256_qsplit_bf16_slots",
-        .header = attn.KV_UNPACK_HEADER ++ attn.ATTN_QSA256_KERNEL_HEADER,
-        .source = attn.QSA_BF16_SLOTS_SOURCE,
+        .header = if (custom.is_codegen) attn.KV_UNPACK_HEADER ++ attn.ATTN_QSA256_KERNEL_HEADER else "",
+        .source = if (custom.is_codegen) attn.QSA_BF16_SLOTS_SOURCE else "",
         .inputs = &.{
             .{ .name = "q", .ty = par("T") },
             .{ .name = "scl", .ty = fix(.float32) },
@@ -1242,8 +1152,8 @@ const static_specs = [_]KernelSpec{
     },
     .{
         .name = "sushi_attn_qsa256_qmerge",
-        .header = attn.ATTN_QSA256_KERNEL_HEADER,
-        .source = attn.QSA_ATTN_MERGE_SOURCE,
+        .header = if (custom.is_codegen) attn.ATTN_QSA256_KERNEL_HEADER else "",
+        .source = if (custom.is_codegen) attn.QSA_ATTN_MERGE_SOURCE else "",
         .inputs = &.{
             .{ .name = "pacc", .ty = fix(.float32) },
             .{ .name = "pml", .ty = fix(.float32) },
@@ -1252,10 +1162,10 @@ const static_specs = [_]KernelSpec{
         .params = &.{.{ .name = "T", .kind = .ct_dtype, .dtypes = &floats }},
     },
 
-    // ── src/moe_router.zig (4 fc_dtype kernels; collapsed from 75 typed variants) ──
+    // ── src/moe_router.zig (2 fc_dtype kernels) ──
     .{
         .name = "sushi_moe_router_softmax",
-        .source = router.ROUTER_SOURCES[0],
+        .source = if (custom.is_codegen) router.ROUTER_SOURCES[0] else "",
         .inputs = &.{.{ .name = "logits", .ty = par("LT") }},
         .outputs = &.{
             .{ .name = "inds", .ty = fix(.uint32) },
@@ -1271,55 +1181,8 @@ const static_specs = [_]KernelSpec{
         },
     },
     .{
-        .name = "sushi_moe_router_sigmoid",
-        .source = router.ROUTER_SOURCES[1],
-        .inputs = &.{
-            .{ .name = "logits", .ty = par("LT") },
-            .{ .name = "bias", .ty = par("BT") },
-            .{ .name = "scale", .ty = fix(.float32), .scalar = true },
-        },
-        .outputs = &.{
-            .{ .name = "inds", .ty = fix(.uint32) },
-            .{ .name = "scores", .ty = par("TOUT") },
-        },
-        .params = &.{
-            .{ .name = "TOUT", .kind = .fc_dtype, .dtypes = &floats },
-            .{ .name = "NE", .kind = .fc_int },
-            .{ .name = "NK", .kind = .fc_int },
-            .{ .name = "TG", .kind = .fc_int },
-            .{ .name = "NORM", .kind = .fc_int },
-            .{ .name = "LT", .kind = .fc_io_dtype, .dtypes = &floats },
-            .{ .name = "BT", .kind = .fc_io_dtype, .dtypes = &floats },
-        },
-    },
-    .{
-        .name = "sushi_moe_router_sigmoid_grouped",
-        .source = router.ROUTER_SOURCES[2],
-        .inputs = &.{
-            .{ .name = "logits", .ty = par("LT") },
-            .{ .name = "bias", .ty = par("BT") },
-            .{ .name = "scale", .ty = fix(.float32), .scalar = true },
-        },
-        .outputs = &.{
-            .{ .name = "inds", .ty = fix(.uint32) },
-            .{ .name = "scores", .ty = par("TOUT") },
-        },
-        .params = &.{
-            .{ .name = "TOUT", .kind = .fc_dtype, .dtypes = &floats },
-            .{ .name = "NE", .kind = .fc_int },
-            .{ .name = "NK", .kind = .fc_int },
-            .{ .name = "TG", .kind = .fc_int },
-            .{ .name = "NORM", .kind = .fc_int },
-            .{ .name = "NG", .kind = .fc_int },
-            .{ .name = "GSZ", .kind = .fc_int },
-            .{ .name = "TOPKG", .kind = .fc_int },
-            .{ .name = "LT", .kind = .fc_io_dtype, .dtypes = &floats },
-            .{ .name = "BT", .kind = .fc_io_dtype, .dtypes = &floats },
-        },
-    },
-    .{
         .name = "sushi_moe_router_softmax_gate",
-        .source = router.ROUTER_SOURCES[3],
+        .source = if (custom.is_codegen) router.ROUTER_SOURCES[1] else "",
         .inputs = &.{
             .{ .name = "logits", .ty = par("LT") },
             .{ .name = "gx", .ty = par("TX") },
@@ -1346,7 +1209,7 @@ const static_specs = [_]KernelSpec{
     // ── src/moe_stream_compute.zig (1 kernel) ──
     .{
         .name = "sushi_expert_pick",
-        .source = stream_compute.EXPERT_PICK_SOURCE,
+        .source = if (custom.is_codegen) stream_compute.EXPERT_PICK_SOURCE else "",
         .inputs = &.{
             .{ .name = "ids", .ty = par("IND") },
             .{ .name = "logits", .ty = par("LT") },
@@ -1370,8 +1233,8 @@ const static_specs = [_]KernelSpec{
     // ── src/moe_gqmv.zig (7 kernels) ──
     .{
         .name = "sushi_moe_gather_qmv",
-        .header = gqmv.GQMV_AFFINE_HEADER,
-        .source = gqmv.GQMV_SOURCES[0],
+        .header = if (custom.is_codegen) gqmv.GQMV_AFFINE_HEADER else "",
+        .source = if (custom.is_codegen) gqmv.GQMV_SOURCES[0] else "",
         .inputs = &.{
             .{ .name = "x", .ty = par("T") },
             .{ .name = "w_q", .ty = fix(.uint32) },
@@ -1393,8 +1256,8 @@ const static_specs = [_]KernelSpec{
     },
     .{
         .name = "sushi_moe_gather_qmv_px",
-        .header = gqmv.GQMV_AFFINE_HEADER,
-        .source = gqmv.GQMV_SOURCES[1],
+        .header = if (custom.is_codegen) gqmv.GQMV_AFFINE_HEADER else "",
+        .source = if (custom.is_codegen) gqmv.GQMV_SOURCES[1] else "",
         .inputs = &.{
             .{ .name = "x", .ty = par("T") },
             .{ .name = "w_q", .ty = fix(.uint32) },
@@ -1416,8 +1279,8 @@ const static_specs = [_]KernelSpec{
     },
     .{
         .name = "sushi_moe_gather_qmv_gateup",
-        .header = gqmv.GQMV_AFFINE_HEADER,
-        .source = gqmv.GQMV_GATEUP_SOURCE,
+        .header = if (custom.is_codegen) gqmv.GQMV_AFFINE_HEADER else "",
+        .source = if (custom.is_codegen) gqmv.GQMV_GATEUP_SOURCE else "",
         .inputs = &.{
             .{ .name = "x", .ty = par("T") },
             .{ .name = "wg_q", .ty = fix(.uint32) },
@@ -1442,8 +1305,8 @@ const static_specs = [_]KernelSpec{
     },
     .{
         .name = "sushi_moe_gather_qmv_gateup_rows",
-        .header = gqmv.GQMV_AFFINE_HEADER,
-        .source = gqmv.GQMV_GATEUP_ROWS_SOURCE,
+        .header = if (custom.is_codegen) gqmv.GQMV_AFFINE_HEADER else "",
+        .source = if (custom.is_codegen) gqmv.GQMV_GATEUP_ROWS_SOURCE else "",
         .inputs = &.{
             .{ .name = "x", .ty = par("T") },
             .{ .name = "wg_q", .ty = fix(.uint32) },
@@ -1469,8 +1332,8 @@ const static_specs = [_]KernelSpec{
     },
     .{
         .name = "sushi_moe_gather_qmv_downred",
-        .header = gqmv.GQMV_AFFINE_HEADER,
-        .source = gqmv.GQMV_DOWNRED_SOURCE,
+        .header = if (custom.is_codegen) gqmv.GQMV_AFFINE_HEADER else "",
+        .source = if (custom.is_codegen) gqmv.GQMV_DOWNRED_SOURCE else "",
         .inputs = &.{
             .{ .name = "x", .ty = par("T") },
             .{ .name = "w_q", .ty = fix(.uint32) },
@@ -1495,8 +1358,8 @@ const static_specs = [_]KernelSpec{
     },
     .{
         .name = "sushi_moe_gather_qmv_downred_rows",
-        .header = gqmv.GQMV_AFFINE_HEADER,
-        .source = gqmv.GQMV_DOWNRED_ROWS_SOURCE,
+        .header = if (custom.is_codegen) gqmv.GQMV_AFFINE_HEADER else "",
+        .source = if (custom.is_codegen) gqmv.GQMV_DOWNRED_ROWS_SOURCE else "",
         .inputs = &.{
             .{ .name = "x", .ty = par("T") },
             .{ .name = "w_q", .ty = fix(.uint32) },
@@ -1521,7 +1384,7 @@ const static_specs = [_]KernelSpec{
     },
     .{
         .name = "sushi_qmv_rows",
-        .source = gqmv.SUSHI_QMV_ROWS_SOURCE,
+        .source = if (custom.is_codegen) gqmv.SUSHI_QMV_ROWS_SOURCE else "",
         .inputs = &.{
             .{ .name = "x", .ty = par("T") },
             .{ .name = "w_q", .ty = fix(.uint32) },
@@ -1543,7 +1406,7 @@ const static_specs = [_]KernelSpec{
     // ── src/expert_bf16_kernels.zig (8 kernels) ──
     .{
         .name = "sushi_expert_bf16_gateup_swiglu",
-        .source = expert_bf16.GATEUP_SOURCE,
+        .source = if (custom.is_codegen) expert_bf16.GATEUP_SOURCE else "",
         .inputs = &.{
             .{ .name = "x", .ty = par("T") },
             .{ .name = "slab", .ty = par("T") },
@@ -1563,7 +1426,7 @@ const static_specs = [_]KernelSpec{
     },
     .{
         .name = "sushi_expert_bf16_down_reduce",
-        .source = expert_bf16.DOWNRED_SOURCE,
+        .source = if (custom.is_codegen) expert_bf16.DOWNRED_SOURCE else "",
         .inputs = &.{
             .{ .name = "h", .ty = par("T") },
             .{ .name = "down", .ty = par("T") },
@@ -1585,7 +1448,7 @@ const static_specs = [_]KernelSpec{
     },
     .{
         .name = "sushi_expert_bf16_res_gateup_swiglu",
-        .source = expert_bf16.RES_GATEUP_SOURCE,
+        .source = if (custom.is_codegen) expert_bf16.RES_GATEUP_SOURCE else "",
         .inputs = &.{
             .{ .name = "x", .ty = par("T") },
             .{ .name = "gate", .ty = par("T") },
@@ -1607,7 +1470,7 @@ const static_specs = [_]KernelSpec{
     },
     .{
         .name = "sushi_expert_bf16_down_reduce_reg",
-        .source = expert_bf16.DOWNRED_REG_SOURCE,
+        .source = if (custom.is_codegen) expert_bf16.DOWNRED_REG_SOURCE else "",
         .inputs = &.{
             .{ .name = "h", .ty = par("T") },
             .{ .name = "down", .ty = par("T") },
@@ -1630,7 +1493,7 @@ const static_specs = [_]KernelSpec{
     },
     .{
         .name = "sushi_expert_bf16_route_pack",
-        .source = expert_bf16.ROUTE_PACK_SOURCE,
+        .source = if (custom.is_codegen) expert_bf16.ROUTE_PACK_SOURCE else "",
         .inputs = &.{
             .{ .name = "inds", .ty = fix(.uint32), .allow_i32_as_u32 = true },
             .{ .name = "M_size", .ty = fix(.int32), .scalar = true },
@@ -1645,7 +1508,7 @@ const static_specs = [_]KernelSpec{
     },
     .{
         .name = "sushi_expert_bf16_res_gateup_grouped",
-        .source = expert_bf16.RES_GATEUP_GROUPED_SOURCE,
+        .source = if (custom.is_codegen) expert_bf16.RES_GATEUP_GROUPED_SOURCE else "",
         .inputs = &.{
             .{ .name = "x", .ty = par("T") },
             .{ .name = "gate", .ty = par("T") },
@@ -1667,7 +1530,7 @@ const static_specs = [_]KernelSpec{
     },
     .{
         .name = "sushi_expert_bf16_res_down_grouped",
-        .source = expert_bf16.RES_DOWN_GROUPED_SOURCE,
+        .source = if (custom.is_codegen) expert_bf16.RES_DOWN_GROUPED_SOURCE else "",
         .inputs = &.{
             .{ .name = "h", .ty = par("T") },
             .{ .name = "down", .ty = par("T") },
@@ -1686,7 +1549,7 @@ const static_specs = [_]KernelSpec{
     },
     .{
         .name = "sushi_expert_bf16_weighted_sum",
-        .source = expert_bf16.WEIGHTED_SUM_SOURCE,
+        .source = if (custom.is_codegen) expert_bf16.WEIGHTED_SUM_SOURCE else "",
         .inputs = &.{
             .{ .name = "down_tmp", .ty = par("T") },
             .{ .name = "weights", .ty = par("WT") },
@@ -1704,8 +1567,8 @@ const static_specs = [_]KernelSpec{
     // ── src/fp8_block.zig (8 kernels, 2 NAX) ──
     .{
         .name = "sushi_fp8_block_gemv",
-        .header = fp8.E4M3_HEADER,
-        .source = fp8.GEMV_DIRECT_CAP ++ fp8.GEMV_HEAD ++ fp8.GEMV_DIRECT ++ fp8.GEMV_TAIL ++ fp8.GEMV_STORE_1,
+        .header = if (custom.is_codegen) fp8.E4M3_HEADER else "",
+        .source = if (custom.is_codegen) fp8.GEMV_DIRECT_CAP ++ fp8.GEMV_HEAD ++ fp8.GEMV_DIRECT ++ fp8.GEMV_TAIL ++ fp8.GEMV_STORE_1 else "",
         .inputs = &fp8_ins_x,
         .outputs = &fp8_outs_1,
         .params = &([_]ParamSpec{
@@ -1719,8 +1582,8 @@ const static_specs = [_]KernelSpec{
     },
     .{
         .name = "sushi_fp8_block_gemv3",
-        .header = fp8.E4M3_HEADER,
-        .source = fp8.GEMV_DIRECT_CAP ++ fp8.GEMV_HEAD ++ fp8.GEMV_DIRECT ++ fp8.GEMV_TAIL ++ fp8.GEMV_STORE_3,
+        .header = if (custom.is_codegen) fp8.E4M3_HEADER else "",
+        .source = if (custom.is_codegen) fp8.GEMV_DIRECT_CAP ++ fp8.GEMV_HEAD ++ fp8.GEMV_DIRECT ++ fp8.GEMV_TAIL ++ fp8.GEMV_STORE_3 else "",
         .inputs = &fp8_ins_x,
         .outputs = &fp8_outs_3,
         .params = &([_]ParamSpec{
@@ -1734,8 +1597,8 @@ const static_specs = [_]KernelSpec{
     },
     .{
         .name = "sushi_fp8_block_gemv_staged",
-        .header = fp8.E4M3_HEADER,
-        .source = fp8.GEMV_STAGED_CAP ++ fp8.GEMV_HEAD ++ fp8.GEMV_STAGED ++ fp8.GEMV_TAIL ++ fp8.GEMV_STORE_1,
+        .header = if (custom.is_codegen) fp8.E4M3_HEADER else "",
+        .source = if (custom.is_codegen) fp8.GEMV_STAGED_CAP ++ fp8.GEMV_HEAD ++ fp8.GEMV_STAGED ++ fp8.GEMV_TAIL ++ fp8.GEMV_STORE_1 else "",
         .inputs = &fp8_ins_x,
         .outputs = &fp8_outs_1,
         .params = &([_]ParamSpec{
@@ -1749,8 +1612,8 @@ const static_specs = [_]KernelSpec{
     },
     .{
         .name = "sushi_fp8_block_gemv_staged3",
-        .header = fp8.E4M3_HEADER,
-        .source = fp8.GEMV_STAGED_CAP ++ fp8.GEMV_HEAD ++ fp8.GEMV_STAGED ++ fp8.GEMV_TAIL ++ fp8.GEMV_STORE_3,
+        .header = if (custom.is_codegen) fp8.E4M3_HEADER else "",
+        .source = if (custom.is_codegen) fp8.GEMV_STAGED_CAP ++ fp8.GEMV_HEAD ++ fp8.GEMV_STAGED ++ fp8.GEMV_TAIL ++ fp8.GEMV_STORE_3 else "",
         .inputs = &fp8_ins_x,
         .outputs = &fp8_outs_3,
         .params = &([_]ParamSpec{
@@ -1764,8 +1627,8 @@ const static_specs = [_]KernelSpec{
     },
     .{
         .name = "sushi_fp8_block_dequant",
-        .header = fp8.E4M3_HEADER,
-        .source = fp8.DEQUANT_BODY ++ fp8.DEQUANT_DST_1 ++ fp8.DEQUANT_TAIL,
+        .header = if (custom.is_codegen) fp8.E4M3_HEADER else "",
+        .source = if (custom.is_codegen) fp8.DEQUANT_BODY ++ fp8.DEQUANT_DST_1 ++ fp8.DEQUANT_TAIL else "",
         .inputs = &fp8_ins_dq,
         .outputs = &fp8_outs_1,
         .params = &([_]ParamSpec{
@@ -1774,8 +1637,8 @@ const static_specs = [_]KernelSpec{
     },
     .{
         .name = "sushi_fp8_block_dequant3",
-        .header = fp8.E4M3_HEADER,
-        .source = fp8.DEQUANT_BODY ++ fp8.DEQUANT_DST_3 ++ fp8.DEQUANT_TAIL,
+        .header = if (custom.is_codegen) fp8.E4M3_HEADER else "",
+        .source = if (custom.is_codegen) fp8.DEQUANT_BODY ++ fp8.DEQUANT_DST_3 ++ fp8.DEQUANT_TAIL else "",
         .inputs = &fp8_ins_dq,
         .outputs = &fp8_outs_3,
         .params = &([_]ParamSpec{
@@ -1812,8 +1675,8 @@ const static_specs = [_]KernelSpec{
     // ── src/mtp.zig (2 kernels) ──
     .{
         .name = "sushi_mtp_top32_partial",
-        .header = mtp.TOP32_ORDINAL_HEADER,
-        .source = mtp.TOP32_PARTIAL_SRC,
+        .header = if (custom.is_codegen) mtp.TOP32_ORDINAL_HEADER else "",
+        .source = if (custom.is_codegen) mtp.TOP32_PARTIAL_SRC else "",
         .inputs = &.{.{ .name = "logits", .ty = par("LDT") }},
         .outputs = &.{
             .{ .name = "cand_ord", .ty = fix(.uint32) },
@@ -1826,7 +1689,7 @@ const static_specs = [_]KernelSpec{
     },
     .{
         .name = "sushi_mtp_top32_finalize",
-        .source = mtp.TOP32_FINAL_SRC,
+        .source = if (custom.is_codegen) mtp.TOP32_FINAL_SRC else "",
         .inputs = &.{
             .{ .name = "cand_ord", .ty = fix(.uint32) },
             .{ .name = "cand_idx", .ty = fix(.uint32) },
@@ -1837,7 +1700,7 @@ const static_specs = [_]KernelSpec{
     // ── src/mtp_dense_rows.zig (2 kernels) ──
     .{
         .name = "mtp_dense_router_rows",
-        .source = mtp_dense.ROUTER_SOURCE,
+        .source = if (custom.is_codegen) mtp_dense.ROUTER_SOURCE else "",
         .inputs = &.{
             .{ .name = "x", .ty = fix(.bfloat16) },
             .{ .name = "w", .ty = fix(.bfloat16) },
@@ -1846,7 +1709,7 @@ const static_specs = [_]KernelSpec{
     },
     .{
         .name = "mtp_dense_gate_rows",
-        .source = mtp_dense.GATE_SOURCE,
+        .source = if (custom.is_codegen) mtp_dense.GATE_SOURCE else "",
         .inputs = &.{
             .{ .name = "x", .ty = fix(.bfloat16) },
             .{ .name = "w", .ty = fix(.bfloat16) },
@@ -1857,7 +1720,7 @@ const static_specs = [_]KernelSpec{
     // ── src/mtp_qmv.zig (3 kernels) ──
     .{
         .name = "mtp_serial_qmv8_rows",
-        .source = mtp_qmv.SOURCE,
+        .source = if (custom.is_codegen) mtp_qmv.SOURCE else "",
         .inputs = &.{
             .{ .name = "x", .ty = par("T") },
             .{ .name = "w", .ty = fix(.uint32) },
@@ -1879,7 +1742,7 @@ const static_specs = [_]KernelSpec{
     },
     .{
         .name = "mtp_serial_qmv8_rows_stream",
-        .source = mtp_qmv.STREAM_SOURCE,
+        .source = if (custom.is_codegen) mtp_qmv.STREAM_SOURCE else "",
         .inputs = &.{
             .{ .name = "x", .ty = fix(.bfloat16) },
             .{ .name = "w", .ty = fix(.uint32) },
@@ -1901,7 +1764,7 @@ const static_specs = [_]KernelSpec{
     },
     .{
         .name = "mtp_serial_gemv_f32_rows",
-        .source = mtp_qmv.F32_GEMV_ROWS_SOURCE,
+        .source = if (custom.is_codegen) mtp_qmv.F32_GEMV_ROWS_SOURCE else "",
         .inputs = &.{
             .{ .name = "x", .ty = fix(.float32) },
             .{ .name = "w", .ty = fix(.float32) },
@@ -1914,7 +1777,7 @@ const static_specs = [_]KernelSpec{
     // ── src/verify_moe.zig (4 kernels) ──
     .{
         .name = "verify_expert_reuse",
-        .source = verify_moe.VERIFY_EXPERT_REUSE_SOURCE,
+        .source = if (custom.is_codegen) verify_moe.VERIFY_EXPERT_REUSE_SOURCE else "",
         .inputs = &.{
             .{ .name = "x", .ty = par("T") },
             .{ .name = "w", .ty = fix(.uint32) },
@@ -1931,7 +1794,7 @@ const static_specs = [_]KernelSpec{
     },
     .{
         .name = "verify_expert_reduce",
-        .source = verify_moe.VERIFY_EXPERT_REDUCE_SOURCE,
+        .source = if (custom.is_codegen) verify_moe.VERIFY_EXPERT_REDUCE_SOURCE else "",
         .inputs = &.{
             .{ .name = "down", .ty = par("T") },
             .{ .name = "inverse", .ty = fix(.uint32) },
@@ -1942,7 +1805,7 @@ const static_specs = [_]KernelSpec{
     },
     .{
         .name = "mtp_coarse_pairs",
-        .source = verify_moe.MTP_COARSE_PAIRS_SOURCE,
+        .source = if (custom.is_codegen) verify_moe.MTP_COARSE_PAIRS_SOURCE else "",
         .inputs = &.{
             .{ .name = "x", .ty = par("T") },
             .{ .name = "w", .ty = fix(.uint32) },
@@ -1959,7 +1822,7 @@ const static_specs = [_]KernelSpec{
     },
     .{
         .name = "verify_route_pack",
-        .source = verify_moe.VERIFY_ROUTE_PACK_SOURCE,
+        .source = if (custom.is_codegen) verify_moe.VERIFY_ROUTE_PACK_SOURCE else "",
         .inputs = &.{.{ .name = "ids", .ty = fix(.uint32) }},
         .outputs = &.{
             .{ .name = "inverse", .ty = fix(.uint32) },
@@ -2548,7 +2411,7 @@ const static_specs = [_]KernelSpec{
 pub const specs: []const KernelSpec = static_specs ++ vqmm_ks_specs ++ vqmm_msg_specs ++
     fast8_dense.metallib_specs ++ fast6_dense.metallib_specs;
 
-/// Engine / Metal / Route contract self-test kernels (6 tiny contract-specific self-tests; excluded from
+/// Engine / Metal / Route contract self-test kernels (5 tiny contract-specific self-tests; excluded from
 /// shipping `sushi.metallib` and stitched only into test/ubench metallibs when `include_test_kernels = true`).
 pub const test_specs: []const KernelSpec = &.{
     .{
@@ -2623,27 +2486,6 @@ pub const test_specs: []const KernelSpec = &.{
         .params = &.{
             .{ .name = "G", .kind = .fc_int },
             .{ .name = "CTR", .kind = .fc_int },
-        },
-    },
-    .{
-        .name = "sushi_test_engine_probe",
-        .source =
-        \\uint i = thread_position_in_grid.x;
-        \\out[i] = T(float(x[i]) * float(SCALE) + float(w[i % uint(w_shape[0])]) + bias);
-        \\tail[i] = x_ndim + int(w_strides[0]);
-        ,
-        .inputs = &.{
-            .{ .name = "x", .ty = fix(.float32) },
-            .{ .name = "w", .ty = fix(.float32) },
-            .{ .name = "bias", .ty = fix(.float32), .scalar = true },
-        },
-        .outputs = &.{
-            .{ .name = "out", .ty = par("T") },
-            .{ .name = "tail", .ty = fix(.int32) },
-        },
-        .params = &.{
-            .{ .name = "SCALE", .kind = .fc_int },
-            .{ .name = "T", .kind = .ct_dtype, .dtypes = &.{.bfloat16} },
         },
     },
 };

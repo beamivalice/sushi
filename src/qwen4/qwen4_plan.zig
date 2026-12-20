@@ -1957,7 +1957,6 @@ fn prepareSharedCaches(xfm: *Trunk, joined: usize) !void {
     if (qwen4_state.ofConst(xfm).loop) |lp| if (lp.isActive()) {
         try lp.warmPipelines(s, if (qwen4_state.ofConst(xfm).stream_f32) .float32 else .bfloat16);
     };
-    try @import("../moe_router.zig").prepareSharedCache(s, cfg.router_scaling_factor);
     if (qwen4_state.ofConst(xfm).mtp != null) {
         const seen_penalty = @import("../seen_penalty.zig");
         const vocab: c_int = @intCast(cfg.vocab_size);

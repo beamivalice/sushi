@@ -666,7 +666,6 @@ pub fn freeKernelConfig(c: *KernelConfig) void {
 /// Launches `k` directly on Cooler (`kernel.launch`) with zero `mlx_vector_array` heap traffic.
 pub fn launch(k: Kernel, inputs: []const Arr, cfg: *KernelConfig, outputs: []Arr) LaunchError!void {
     if (comptime split.call_cooler_extern) return cooler_call.call("api_launch", .{k, inputs, cfg, outputs});
-    if (cfg.partial) return core.refusing("the config holds more outputs or template arguments than the engine mirrors", error.TensorUnsupported);
     if (inputs.len > kernel.max_inputs or outputs.len != cfg.n_out or cfg.n_out > kernel.max_outputs) {
         return error.TensorShape;
     }
@@ -706,7 +705,6 @@ pub fn launch3(k: Kernel, inputs: []const Arr, cfg: *KernelConfig) LaunchError![
 /// Launches a single-output kernel writing over `into` (`kernel.launchInto`), or fresh disjoint when `into.ctx == null`.
 pub fn launchInto(k: Kernel, inputs: []const Arr, cfg: *KernelConfig, into: Arr) LaunchError!Arr {
     if (comptime split.call_cooler_extern) return cooler_call.call("api_launchInto", .{k, inputs, cfg, into});
-    if (cfg.partial) return core.refusing("the config holds more outputs or template arguments than the engine mirrors", error.TensorUnsupported);
     if (inputs.len > kernel.max_inputs or cfg.n_out != 1) return error.TensorShape;
     if (into.ctx != null and !core.isOurs(into)) {
         return core.refusing("the output to write over is not the engine's", error.TensorUnsupported);
@@ -731,7 +729,6 @@ pub fn launchInto(k: Kernel, inputs: []const Arr, cfg: *KernelConfig, into: Arr)
 /// Launches `k` writing all outputs directly into pre-allocated Cooler tensors `dsts`.
 pub fn launchInPlace(k: Kernel, inputs: []const Arr, cfg: *KernelConfig, dsts: []const Arr) LaunchError!void {
     if (comptime split.call_cooler_extern) return cooler_call.call("api_launchInPlace", .{k, inputs, cfg, dsts});
-    if (cfg.partial) return core.refusing("the config holds more outputs or template arguments than the engine mirrors", error.TensorUnsupported);
     if (inputs.len > kernel.max_inputs or dsts.len > kernel.max_outputs) return error.TensorShape;
     var dst_buf: [kernel.max_outputs]*Tensor = undefined;
     for (dsts, 0..) |d, i| {
@@ -751,7 +748,6 @@ pub fn launchInPlace(k: Kernel, inputs: []const Arr, cfg: *KernelConfig, dsts: [
 /// Launches `k` with its last output bound to Cooler's counter page (`kernel.launchCounted`).
 pub fn launchCounted(k: Kernel, inputs: []const Arr, cfg: *KernelConfig, outputs: []Arr) LaunchError!void {
     if (comptime split.call_cooler_extern) return cooler_call.call("api_launchCounted", .{k, inputs, cfg, outputs});
-    if (cfg.partial) return core.refusing("the config holds more outputs or template arguments than the engine mirrors", error.TensorUnsupported);
     if (inputs.len > kernel.max_inputs or outputs.len != cfg.n_out or cfg.n_out > kernel.max_outputs) {
         return error.TensorShape;
     }

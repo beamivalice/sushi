@@ -30,7 +30,6 @@ test {
     _ = @import("metal.zig");
     _ = @import("metal_def.zig");
     _ = @import("mlx.zig");
-    _ = @import("mlx_kernel_keys.zig");
     _ = @import("mlx_pages.zig");
     _ = @import("mlx_util.zig");
     _ = @import("moe_gqmv.zig");

@@ -8,7 +8,6 @@ const testReadF32 = test_support.testReadF32;
 const log = @import("log.zig");
 const testing = std.testing;
 const verify_moe = @import("verify_moe.zig");
-const expectError = @import("test_expect.zig").expectError;
 const qmatmulBits = verify_moe.qmatmulBits;
 const Trunk = trunk.Trunk;
 const transposeBf16Weight = mlx_util.transposeBf16Weight;
@@ -94,37 +93,25 @@ pub fn moeRoutingChainOn(router_logits: mlx.mlx_array, select: mlx.mlx_array, k:
 // result except at an exact rounding boundary.
 //
 // Engagement is LOGGED, never inferred — a declined kernel is output-identical to the chain.
-/// `sigmoid_bias_grouped` is `sigmoid_bias` with a GROUP LIMIT spliced
-/// between the bias and the top-k: the experts are split into NG equal groups,
-/// each group is scored by the SUM OF ITS TOP TWO, and every expert outside the
-/// best TOPKG groups is excluded via an eligibility mask before selection. The
-/// composed chain is ~28 dispatches per MoE layer x 41 layers,
-/// and a dispatch prices at 1.76 us on this arch (SUSHI_DISPATCH_PROBE
-/// slope over 1000 injected ops), so that chain alone is ~2 ms of a 19 ms token.
 /// `softmax_gate` is `softmax` plus the shared-expert gate's logit, a dot of each `x` row (1..32 rows)
 /// with a flat weight vector that the simdgroups sitting out the selection compute meanwhile.
 const RouterMode = shared_msl.router.RouterMode;
 
-/// Largest expert count the kernel will stage in threadgroup memory. The
-/// sigmoid arm keeps two f32 planes (key + raw weight), so 2048 experts is
-/// 16 KiB of the 32 KiB budget.
+/// Largest expert count the kernel will stage in threadgroup memory.
 const ROUTER_MAX_EXPERTS: c_int = 2048;
 
-
 pub const ROUTER_SOURCES = shared_msl.router.ROUTER_SOURCES;
-const ROUTER_NAMES = [4][*:0]const u8{ "sushi_moe_router_softmax", "sushi_moe_router_sigmoid", "sushi_moe_router_sigmoid_grouped", "sushi_moe_router_softmax_gate" };
-var router_kernels: [4]?mlx.mlx_fast_metal_kernel = @splat(null);
+const ROUTER_NAMES = [2][*:0]const u8{ "sushi_moe_router_softmax", "sushi_moe_router_softmax_gate" };
+var router_kernels: [2]?mlx.mlx_fast_metal_kernel = @splat(null);
 
 fn getMoeRouterKernel(mode: RouterMode) !mlx.mlx_fast_metal_kernel {
     const mi: usize = @backingInt(mode);
     if (router_kernels[mi]) |k| return k;
     const softmax_inputs = [_][*:0]const u8{"logits"};
     const gate_inputs = [_][*:0]const u8{ "logits", "gx", "gw" };
-    const sigmoid_inputs = [_][*:0]const u8{ "logits", "bias", "scale" };
     const input_names: []const [*:0]const u8 = switch (mode) {
         .softmax => &softmax_inputs,
         .softmax_gate => &gate_inputs,
-        .sigmoid_bias, .sigmoid_bias_grouped => &sigmoid_inputs,
     };
     const plain_outputs = [_][*:0]const u8{ "inds", "scores" };
     const gate_outputs = [_][*:0]const u8{ "inds", "scores", "glogit" };
@@ -181,9 +168,6 @@ const RouterCfgKey = struct {
     k: c_int,
     out_dtype: mlx.mlx_dtype,
     norm: bool,
-    scale: f32,
-    n_group: c_int = 0,
-    topk_group: c_int = 0,
     gate_k: c_int = 0,
     gate_dtype: mlx.mlx_dtype = .bfloat16,
 };
@@ -191,23 +175,7 @@ const RouterCfgSlot = struct {
     cfg: mlx.mlx_fast_metal_kernel_config = .{ .ctx = null },
     key: RouterCfgKey = std.mem.zeroes(RouterCfgKey),
 };
-var router_cfg_cache: [4]RouterCfgSlot = .{ .{}, .{}, .{}, .{} };
-
-var route_scales: @import("sushi_exl3").side_cache.SideCache(f32, 1) = .{};
-
-pub fn prepareSharedCache(s: mlx.mlx_stream, v: f32) !void {
-    const side: u1 = @intFromBool(mlx.engine.isStream(s));
-    if (route_scales.get(side, v) != null) return;
-    const scope = mlx.engine.enter(s);
-    defer scope.end();
-    _ = try route_scales.put(side, v, mlx.mlx_array_new_float(v));
-}
-
-/// The route scale as an array of the stream's side: a cached array belongs to the side that made it.
-fn routeScale(s: mlx.mlx_stream, v: f32) !mlx.mlx_array {
-    const side: u1 = @intFromBool(mlx.engine.isStream(s));
-    return route_scales.get(side, v) orelse route_scales.put(side, v, mlx.mlx_array_new_float(v));
-}
+var router_cfg_cache: [2]RouterCfgSlot = .{ .{}, .{} };
 
 pub var moe_router_fused_override: ?bool = null;
 var moe_router_engaged: bool = false;
@@ -251,32 +219,18 @@ pub fn moeRouterTopKGate(
     gate: ?RouterGate,
 ) !?Trunk.MoeRouting {
     if (!moeRouterFusedEnabled()) return null;
+    _ = bias;
+    _ = route_scale;
+    _ = n_group;
+    _ = topk_group;
     const mode: RouterMode = if (gate != null and mode_in == .softmax) .softmax_gate else mode_in;
-    const sigmoid_mode = mode == .sigmoid_bias or mode == .sigmoid_bias_grouped;
     const lsh = mlx.getShape(logits);
     if (lsh.len < 1 or lsh.len > 4) return null;
     const num_experts = lsh[lsh.len - 1];
     if (num_experts < k or num_experts > ROUTER_MAX_EXPERTS) return null;
     if (k < 1 or k > 32) return null;
-    // Nonnegative finite scale keeps sigmoid weights in [0, scale] and avoids NaN cache keys
-    // (proof/dsv41-route/MoeRouterInvariants.lean: negative_scale, sigmoid_route_bounds).
-    if (!std.math.isFinite(route_scale) or route_scale < 0.0) return null;
     const ldt = mlx.mlx_array_dtype(logits);
     if (ldt != .bfloat16 and ldt != .float16 and ldt != .float32) return null;
-    if (sigmoid_mode and bias.ctx == null) return null;
-    if (mode == .sigmoid_bias_grouped) {
-        // One lane per group, one bit per group in the keep mask, and a group
-        // score that is a top-2 sum. Anything outside that declines to the
-        // composed chain rather than computing a different model.
-        if (n_group <= 1 or n_group > 32) return null;
-        if (topk_group <= 0 or topk_group > n_group) return null;
-        if (@rem(num_experts, n_group) != 0) return null;
-        const group_size = @divExact(num_experts, n_group);
-        if (group_size < 2) return null;
-        // Strict group exclusion requires surviving groups to hold at least k experts
-        // (proof/dsv41-route/MoeRouterInvariants.lean: capacity_hazard, route_winner).
-        if (k > topk_group * group_size) return null;
-    }
 
     var rows: c_int = 1;
     for (lsh[0 .. lsh.len - 1]) |d| rows *= d;
@@ -311,9 +265,6 @@ pub fn moeRouterTopKGate(
         .k = k,
         .out_dtype = out_dtype,
         .norm = route_norm,
-        .scale = route_scale,
-        .n_group = n_group,
-        .topk_group = topk_group,
         .gate_k = gate_k,
         .gate_dtype = gate_dtype,
     };
@@ -341,11 +292,6 @@ pub fn moeRouterTopKGate(
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "NK", k));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "TG", tg));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "NORM", @intFromBool(route_norm)));
-        if (mode == .sigmoid_bias_grouped) {
-            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "NG", n_group));
-            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "GSZ", @divExact(num_experts, n_group)));
-            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "TOPKG", topk_group));
-        }
         if (slot.cfg.ctx != null) _ = mlx.mlx_fast_metal_kernel_config_free(slot.cfg);
         slot.* = .{ .cfg = config, .key = key };
     }
@@ -353,12 +299,9 @@ pub fn moeRouterTopKGate(
 
     const softmax_inputs = [_]mlx.mlx_array{logits};
     const gate_inputs = [_]mlx.mlx_array{ logits, if (gate) |gt| gt.x else logits, if (gate) |gt| gt.w else logits };
-    const sigmoid = mode == .sigmoid_bias or mode == .sigmoid_bias_grouped;
-    const sigmoid_inputs = [_]mlx.mlx_array{ logits, bias, if (sigmoid) try routeScale(s, route_scale) else logits };
     const inputs_arr: []const mlx.mlx_array = switch (mode) {
         .softmax => &softmax_inputs,
         .softmax_gate => &gate_inputs,
-        .sigmoid_bias, .sigmoid_bias_grouped => &sigmoid_inputs,
     };
     const inputs_vec = mlx.mlx_vector_array_new_data(inputs_arr.ptr, inputs_arr.len);
     defer _ = mlx.mlx_vector_array_free(inputs_vec);
@@ -508,7 +451,7 @@ test "fused MoE router breaks ties on the lowest expert id at every width and mo
     defer moe_router_fused_override = null;
 
     const widths = [_]c_int{ 100, 256, 512, 2048 };
-    const modes = [_]RouterMode{ .softmax, .sigmoid_bias };
+    const modes = [_]RouterMode{.softmax};
     const ROWS: c_int = 48;
     const K: c_int = 8;
     for (modes) |mode| for (widths) |E| {
@@ -773,27 +716,6 @@ test "moeRoutingChainOn picks on the selection logits and weights the picked exp
         try testing.expectApproxEqAbs(@as(f32, @floatCast(want)), w, 1e-6);
     }
     try testing.expect(ids[0] != ids[1]);
-}
-
-test "a route scale the engine's pool refuses is an error and is not kept: the next call makes it" {
-    try mlx.requireGpu();
-    const was = mlx.engine.enabled;
-    mlx.engine.enabled = true;
-    defer @import("test_support.zig").restoreEngine(was);
-    const es = mlx.engine.stream();
-    const scope = mlx.engine.enter(es);
-    defer scope.end();
-    defer route_scales.drop(1);
-    defer mlx.engine.fault.disarm();
-    var said: [256]u8 = undefined;
-    route_scales.drop(1);
-    mlx.engine.fault.arm(1);
-    try expectError(error.HostArrayRefused, routeScale(es, 2.5));
-    _ = mlx.takeError(&said);
-    mlx.engine.fault.disarm();
-    const a = try routeScale(es, 2.5);
-    try std.testing.expect(a.ctx != null);
-    try std.testing.expect(!mlx.errorPending());
 }
 
 test "softmax_gate multi-row matches mtp_dense_rows and single-row routing bit-for-bit across rows 1..16" {
@@ -1080,65 +1002,14 @@ test "register-resident softmax and softmax_gate (NE <= 256) match chain and gat
     }
 }
 
-test "fused MoE router guards capacity, losing-group penalty, all -inf softmax, and scale sign (MoeRouterInvariants.lean)" {
+test "fused MoE router guards all -inf softmax (MoeRouterInvariants.lean)" {
     try mlx.requireGpu();
-    // Proof-anchored regression test for proof/dsv41-route/MoeRouterInvariants.lean:
-    // capacity_hazard, penalty_hazard, negative_scale, sigmoid_route_bounds, and
-    // exhausted finite candidates on both NE <= 256 and NE > 256 softmax paths.
     const s = mlx.gpuStream();
     moe_router_fused_override = true;
     defer moe_router_fused_override = null;
 
-    const zeros4 = [_]f32{ 0, 0, 0, 0 };
-    const l4 = mlx.mlx_array_new_data(&zeros4, &[_]c_int{ 1, 4 }, 2, .float32);
-    defer _ = mlx.mlx_array_free(l4);
-    const b4 = mlx.mlx_array_new_data(&zeros4, &[_]c_int{4}, 1, .float32);
-    defer _ = mlx.mlx_array_free(b4);
-
-    // 1. capacity_hazard: E=4, n_group=2, topk_group=1, k=3 exceeds surviving capacity (2) -> decline.
-    try testing.expect((try moeRouterTopK(s, l4, b4, 3, .sigmoid_bias_grouped, true, 1.0, .float32, 2, 1)) == null);
-
-    // 2. negative_scale / non-finite scale -> decline; scale 0.0 -> accepted with zero weights.
-    for ([_]f32{ -1.0, std.math.nan(f32), std.math.inf(f32), -std.math.inf(f32) }) |bad_scale| {
-        try testing.expect((try moeRouterTopK(s, l4, b4, 1, .sigmoid_bias, true, bad_scale, .float32, 0, 0)) == null);
-    }
-    {
-        const z = (try moeRouterTopK(s, l4, b4, 1, .sigmoid_bias, true, 0.0, .float32, 0, 0)) orelse
-            return error.FusedRouterDeclined;
-        defer _ = mlx.mlx_array_free(z.inds);
-        defer _ = mlx.mlx_array_free(z.norm_scores);
-        var zw: [1]f32 = undefined;
-        try testReadF32(z.norm_scores, &zw, s);
-        try testing.expectEqual(@as(f32, 0.0), zw[0]);
-    }
-
-    // 3. penalty_hazard: E=4, groups=2, kept=1, bias=-10001.5 -> group 0 wins and losing group 1 never promoted.
-    {
-        const deep_bias = [_]f32{ -10001.5, -10001.5, -10001.5, -10001.5 };
-        const bd = mlx.mlx_array_new_data(&deep_bias, &[_]c_int{4}, 1, .float32);
-        defer _ = mlx.mlx_array_free(bd);
-        const r1 = (try moeRouterTopK(s, l4, bd, 1, .sigmoid_bias_grouped, true, 1.0, .float32, 2, 1)) orelse
-            return error.FusedRouterDeclined;
-        defer _ = mlx.mlx_array_free(r1.inds);
-        defer _ = mlx.mlx_array_free(r1.norm_scores);
-        var id1: [1]f32 = undefined;
-        var w1: [1]f32 = undefined;
-        try testReadF32(r1.inds, &id1, s);
-        try testReadF32(r1.norm_scores, &w1, s);
-        try testing.expectEqual(@as(f32, 0.0), id1[0]);
-        try testing.expectEqual(@as(f32, 0.5), w1[0]);
-
-        const r2 = (try moeRouterTopK(s, l4, bd, 2, .sigmoid_bias_grouped, true, 1.0, .float32, 2, 1)) orelse
-            return error.FusedRouterDeclined;
-        defer _ = mlx.mlx_array_free(r2.inds);
-        defer _ = mlx.mlx_array_free(r2.norm_scores);
-        var id2: [2]f32 = undefined;
-        try testReadF32(r2.inds, &id2, s);
-        try testing.expectEqualSlices(f32, &.{ 0.0, 1.0 }, &id2);
-    }
-
-    // 4. Exhausted finite candidates on softmax (both NE <= 256 register path and NE > 256 threadgroup path):
-    //    no NaN from -inf - (-inf) and distinct lowest-index IDs instead of repeated clamped NE-1.
+    // Exhausted finite candidates on softmax (both NE <= 256 register path and NE > 256 threadgroup path):
+    // no NaN from -inf - (-inf) and distinct lowest-index IDs instead of repeated clamped NE-1.
     const ninf = -std.math.inf(f32);
     {
         const l2_data = [_]f32{ ninf, ninf };
@@ -1242,27 +1113,7 @@ test "splithunt: fused MoE router must not blind finite experts or emit duplicat
         try testing.expectEqual(@as(f32, 32.0), ids[0]);
     }
 
-    // 4. sigmoid_bias_grouped NE=64, NG=2, TOPKG=1, K=2: bias[0]=NaN in lane 0 blinds expert 32 (in group 1 or same lane)!
-    {
-        var lg_data: [64]f32 = @splat(0.0);
-        var bg_data: [64]f32 = @splat(0.0);
-        bg_data[0] = nan;
-        bg_data[32] = 100.0;
-        lg_data[1] = 1.0;
-        const lg = mlx.mlx_array_new_data(&lg_data, &[_]c_int{ 1, 64 }, 2, .float32);
-        defer _ = mlx.mlx_array_free(lg);
-        const bg = mlx.mlx_array_new_data(&bg_data, &[_]c_int{64}, 1, .float32);
-        defer _ = mlx.mlx_array_free(bg);
-        const res = (try moeRouterTopK(s, lg, bg, 2, .sigmoid_bias, true, 1.0, .float32, 0, 0)) orelse
-            return error.FusedRouterDeclined;
-        defer _ = mlx.mlx_array_free(res.inds);
-        defer _ = mlx.mlx_array_free(res.norm_scores);
-        var ids: [2]f32 = undefined;
-        try testReadF32(res.inds, &ids, s);
-        try testing.expectEqual(@as(f32, 32.0), ids[0]);
-    }
-
-    // 5. All-NaN NE=4, K=2: fallback still emits distinct lowest unpicked IDs [0, 1] (no duplicates).
+    // 4. All-NaN NE=4, K=2: fallback still emits distinct lowest unpicked IDs [0, 1] (no duplicates).
     {
         const all_nan = [_]f32{ nan, nan, nan, nan };
         const ln = mlx.mlx_array_new_data(&all_nan, &[_]c_int{ 1, 4 }, 2, .float32);
@@ -1274,26 +1125,5 @@ test "splithunt: fused MoE router must not blind finite experts or emit duplicat
         var ids: [2]f32 = undefined;
         try testReadF32(res.inds, &ids, s);
         try testing.expectEqualSlices(f32, &.{ 0.0, 1.0 }, &ids);
-    }
-
-    // 6. Grouped top-k (NG=2, TOPKG=1, K=2): group 0 has gs[0]=+inf+(-inf)=NaN, group 1 has finite score;
-    //    group 1 must win cleanly rather than being blinded by NaN in lane 0.
-    {
-        var lg_data: [64]f32 = @splat(0.0);
-        var bg_data: [64]f32 = @splat(-std.math.inf(f32));
-        bg_data[0] = std.math.inf(f32); // group 0: m1=+inf, m2=-inf -> gs[0]=NaN
-        bg_data[32] = 10.0; // group 1: finite
-        bg_data[33] = 5.0;
-        const lg = mlx.mlx_array_new_data(&lg_data, &[_]c_int{ 1, 64 }, 2, .float32);
-        defer _ = mlx.mlx_array_free(lg);
-        const bg = mlx.mlx_array_new_data(&bg_data, &[_]c_int{64}, 1, .float32);
-        defer _ = mlx.mlx_array_free(bg);
-        const res = (try moeRouterTopK(s, lg, bg, 2, .sigmoid_bias_grouped, true, 1.0, .float32, 2, 1)) orelse
-            return error.FusedRouterDeclined;
-        defer _ = mlx.mlx_array_free(res.inds);
-        defer _ = mlx.mlx_array_free(res.norm_scores);
-        var ids: [2]f32 = undefined;
-        try testReadF32(res.inds, &ids, s);
-        try testing.expectEqualSlices(f32, &.{ 32.0, 33.0 }, &ids);
     }
 }

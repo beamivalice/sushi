@@ -230,11 +230,6 @@ pub fn refusedWide() ?WideRefusal {
     return refused_wide;
 }
 
-pub fn isDryMakes() bool {
-    if (comptime split.call_cooler_extern) return cooler_call.call("core_isDryMakes", .{});
-    return dry_makes;
-}
-
 pub fn setDryMakes(on: bool) bool {
     if (comptime split.call_cooler_extern) return cooler_call.call("core_setDryMakes", .{on});
     const prev = dry_makes;

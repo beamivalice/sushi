@@ -38,19 +38,9 @@ pub const Config = struct {
     group: [3]c_int = .{ 1, 1, 1 },
     targs: [max_template_args]TemplateArg = undefined,
     n_targs: usize = 0,
-    /// A mirror that could not hold what its MLX config was given: a launch through it is refused.
-    partial: bool = false,
-    /// A mirror of MLX's config whose grid or thread group was set inside the engine's scope: MLX's own config is
-    /// given them when it next launches on MLX's side, not before.
-    behind: bool = false,
     /// The pipeline of the last launch, for a config that outlives its launch. The outputs and template values only
     /// change through `addOutput` and `addTemplate`, which clear it; a launch checks the kernel and the inputs.
     last: ?Last = null,
-    /// Per `addOutput` and `addTemplate` call, in the order made: whether it was an output. MLX's config is filled
-    /// in this order.
-    order: [max_outputs + max_template_args]bool = undefined,
-    /// MLX's config of the same contents, made when a config of the engine's own first launches on MLX's side.
-    twin: ?*anyopaque = null,
 
     const Last = struct {
         def: u64,
@@ -62,7 +52,6 @@ pub const Config = struct {
     pub fn addOutput(c: *Config, shape: []const c_int, dtype: Dtype) core.Error!void {
         c.last = null;
         if (c.n_out == max_outputs or shape.len > core.max_dims) return error.TensorShape;
-        c.order[c.n_out + c.n_targs] = true;
         @memcpy(c.out_shapes[c.n_out][0..shape.len], shape);
         c.out_ndims[c.n_out] = @intCast(shape.len);
         c.out_dtypes[c.n_out] = dtype;
@@ -72,7 +61,6 @@ pub const Config = struct {
     pub fn addTemplate(c: *Config, name: []const u8, value: TemplateValue) core.Error!void {
         c.last = null;
         if (c.n_targs == max_template_args or name.len > 48) return error.TensorShape;
-        c.order[c.n_out + c.n_targs] = false;
         var arg: TemplateArg = .{ .value = value, .name_len = @intCast(name.len) };
         @memcpy(arg.name[0..name.len], name);
         c.targs[c.n_targs] = arg;
