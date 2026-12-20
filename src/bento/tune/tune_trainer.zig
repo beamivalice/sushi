@@ -266,7 +266,7 @@ fn manifest(a: Allocator, io: std.Io, cfg: *const Config, adapter: Adapter, plan
     if (cfg.pack_dir.len > 0) id.pack = try cwd().realPathFileAlloc(io, cfg.pack_dir, tmp);
     if (cfg.source_dir.len > 0) id.source = try cwd().realPathFileAlloc(io, cfg.source_dir, tmp);
     if (cfg.plan_dir.len > 0) id.plan = try cwd().realPathFileAlloc(io, cfg.plan_dir, tmp);
-    policy.epochs = 1; // A completed run may be extended with the same per-epoch schedule.
+    if (!cfg.eigen_swa) policy.epochs = 1; // A completed non-Eigen-SWA run may be extended with the same per-epoch schedule.
     return Manifest.encode(a, id, policy);
 }
 
@@ -296,6 +296,7 @@ fn isReservedWorkFile(name: []const u8) bool {
         "state.safetensors",
         "best.safetensors",
         "best-scored.safetensors",
+        "eigen-swa.safetensors",
         "final.safetensors",
         "PAUSE",
         "progress.json",
@@ -351,6 +352,7 @@ const Work = struct {
     state: []const u8,
     best: []const u8,
     scored: []const u8,
+    eigen_swa: []const u8,
     final: []const u8,
     pause: []const u8,
     meta: []const u8,
@@ -359,7 +361,7 @@ const Work = struct {
     fn init(a: Allocator, path: []const u8) !Work {
         var w: Work = undefined;
         w.dir_path = try a.dupe(u8, path);
-        inline for (.{ "state", "best", "scored", "final", "pause", "meta", "run" }, .{ "state.safetensors", "best.safetensors", "best-scored.safetensors", "final.safetensors", "PAUSE", "progress.json", "run.json" }) |field, name| {
+        inline for (.{ "state", "best", "scored", "eigen_swa", "final", "pause", "meta", "run" }, .{ "state.safetensors", "best.safetensors", "best-scored.safetensors", "eigen-swa.safetensors", "final.safetensors", "PAUSE", "progress.json", "run.json" }) |field, name| {
             @field(w, field) = try std.fs.path.join(a, &.{ path, name });
         }
         return w;
@@ -415,7 +417,7 @@ const Work = struct {
             defer a.free(old);
             if (!std.mem.eql(u8, json, old)) return error.TuneWorkMismatch;
         } else {
-            for ([_][]const u8{ w.state, w.meta, w.best, w.scored, w.final }) |file| if (try exists(io, file)) return error.TuneWorkMismatch;
+            for ([_][]const u8{ w.state, w.meta, w.best, w.scored, w.eigen_swa, w.final }) |file| if (try exists(io, file)) return error.TuneWorkMismatch;
             var dir = try cwd().openDir(io, path, .{ .iterate = true });
             defer dir.close(io);
             var it = dir.iterate();
@@ -560,7 +562,7 @@ fn drive(a: Allocator, io: std.Io, export_a: Allocator, cfg: *const Config, adap
         .params = params,
         .ops = gpu_ops,
     };
-    var opt = try optim.Optimizer.initWithOps(a, adapter.paramSpecs(), cfg.weight_decay, gpu_ops);
+    var opt = try optim.Optimizer.initWithOptions(a, adapter.paramSpecs(), cfg.weight_decay, gpu_ops, cfg.eigen_swa);
     defer opt.deinit();
     const p = (try trainer.train(&opt, json)) orelse return null;
     return .{
@@ -905,7 +907,7 @@ const BatchPrefetcher = struct {
 };
 
 /// Zero-copy background checkpoint writer overlapped with next step's GPU forward/backward.
-/// Safe because `params`, `opt.m`, and `opt.v` are strictly read-only until `wait()` before `opt.applyStep`.
+/// Safe because `params`, `opt.m`, `opt.v`, and `opt.ema` are strictly read-only until `wait()` before `opt.applyStep`.
 const AsyncCheckpoint = struct {
     a: Allocator,
     io: std.Io,
@@ -985,7 +987,33 @@ const Trainer = struct {
     }
 
     fn evaluate(t: Trainer, val: []const []const usize) !f64 {
-        const result = if (val.len == 0) types.EvalResult{ .kl_sum = 0, .n_tokens = 0 } else try t.adapter.evalLoss(t.params, t.plan, val, t.cfg.head_chunk);
+        return t.evaluateParams(t.params, val);
+    }
+
+    fn evaluateParams(t: Trainer, eval_params: []const Buf, val: []const []const usize) !f64 {
+        const result = if (val.len == 0) types.EvalResult{ .kl_sum = 0, .n_tokens = 0 } else try t.adapter.evalLoss(eval_params, t.plan, val, t.cfg.head_chunk);
+        var totals = [_]f64{ result.kl_sum, @floatFromInt(result.n_tokens) };
+        try t.dp.allSumScalarsF64(&totals);
+        if (totals[1] == 0 or !std.math.isFinite(totals[0])) return error.InvalidValidationLoss;
+        return totals[0] / totals[1];
+    }
+
+    /// DP-lockstep candidate evaluation: converts local numerical/folding candidate failures into a NaN
+    /// contribution before `allSumScalarsF64` so all ranks observe `error.InvalidValidationLoss` without deadlocking.
+    fn evaluateCandidate(t: Trainer, eval_params: []const Buf, val: []const []const usize) !f64 {
+        const result: types.EvalResult = if (val.len == 0)
+            .{ .kl_sum = 0, .n_tokens = 0 }
+        else
+            t.adapter.evalLoss(eval_params, t.plan, val, t.cfg.head_chunk) catch |err| switch (err) {
+                error.NonfiniteTrainingLoss,
+                error.NonFiniteLoss,
+                error.InvalidRouter,
+                error.NonFiniteParameter,
+                error.FoldSignOrZeroCorrupt,
+                error.FoldNonFinite,
+                => .{ .kl_sum = std.math.nan(f64), .n_tokens = 1 },
+                else => return err,
+            };
         var totals = [_]f64{ result.kl_sum, @floatFromInt(result.n_tokens) };
         try t.dp.allSumScalarsF64(&totals);
         if (totals[1] == 0 or !std.math.isFinite(totals[0])) return error.InvalidValidationLoss;
@@ -1000,6 +1028,7 @@ const Trainer = struct {
             if (saved.step != m.step or saved.epoch != m.epoch or saved.best != m.best_kl) return error.InvalidTuneCheckpoint;
             try t.work.publishSnapshots(t.io, saved);
             opt.steps = saved.updates;
+            opt.ema_steps = saved.ema_steps;
             p = saved;
         } else if (t.writer() and try exists(t.io, t.work.meta)) return error.InvalidTuneCheckpoint;
         if (t.dp.world == 1) return p;
@@ -1009,26 +1038,33 @@ const Trainer = struct {
         defer t.a.free(shared);
         const state = try std.json.parseFromSliceLeaky(?Progress, t.a, shared, .{}) orelse return null;
         opt.steps = state.updates;
-        const slices = try t.a.alloc([]f32, t.params.len * 3);
+        opt.ema_steps = state.ema_steps;
+        const fields: usize = if (opt.ema != null) 4 else 3;
+        const slices = try t.a.alloc([]f32, t.params.len * fields);
         defer t.a.free(slices);
         for (t.params, opt.m, opt.v, 0..) |param, m, v, i| {
-            slices[3 * i] = param.data;
-            slices[3 * i + 1] = m.data;
-            slices[3 * i + 2] = v.data;
+            slices[fields * i] = param.data;
+            slices[fields * i + 1] = m.data;
+            slices[fields * i + 2] = v.data;
+            if (opt.ema) |ema| slices[fields * i + 3] = ema[i].data;
         }
         try t.dp.broadcastF32Slices(slices);
         return state;
     }
 
     // Store folded tensors while the adapter and its coverage mask are still available.
-    fn snapshot(t: Trainer, path: []const u8, p: Progress, json: []const u8) !void {
+    fn snapshot(t: Trainer, path: []const u8, p: Progress, json: []const u8, kind: ?[]const u8) !void {
+        return t.snapshotParams(path, t.params, p, json, kind);
+    }
+
+    fn snapshotParams(t: Trainer, path: []const u8, snap_params: []const Buf, p: Progress, json: []const u8, kind: ?[]const u8) !void {
         if (!t.writer()) return;
-        const patches = try t.adapter.buildStoredPatches(t.a, t.params);
+        const patches = try t.adapter.buildStoredPatches(t.a, snap_params);
         defer types.freeOwnedPatches(t.a, patches);
         var builder = pack_io.ShardBuilder.init(t.a);
         defer builder.deinit();
         for (patches) |patch| try builder.add(patch.tensor_name, patch.dtype, patch.shape[0..patch.ndim], patch.bytes);
-        try p.flush(t.io, path, &builder, &digest(json));
+        try p.flushWithKind(t.io, path, &builder, &digest(json), kind);
     }
 
     fn checkpoint(t: Trainer, opt: *optim.Optimizer, p: Progress, run_hash: ?[]const u8) !void {
@@ -1135,11 +1171,14 @@ const Trainer = struct {
         if (p.epoch > cfg.epochs) return error.InvalidResumeEpoch;
         var async_ckpt = AsyncCheckpoint{ .a = a, .io = t.io, .work = t.work, .opt = opt, .params = t.params, .run_hash = run_hash_buf };
         defer async_ckpt.deinit();
+        var last_eval_kl: ?f64 = null;
+        if (p.epoch < cfg.epochs) p.eigen_swa_kl = null;
         while (p.epoch < cfg.epochs) {
             var epoch = std.heap.ArenaAllocator.init(a);
             defer epoch.deinit();
             const order = try batchesOpts(epoch.allocator(), t.plan, 0, end, cfg.batch_tokens, cfg.seed +% p.epoch, 0, 1, ragged);
             const total = std.math.cast(u32, if (cfg.max_steps == 0) order.len else @min(cfg.max_steps, order.len)) orelse return error.TooManyTuneSteps;
+            const total_planned_steps: u64 = @as(u64, total) * @as(u64, cfg.epochs);
             if (p.step > total) return error.InvalidTuneCheckpoint;
             var prefetcher: ?BatchPrefetcher = if (t.real_plan) |rp| BatchPrefetcher.init(a, rp, ragged) else null;
             defer if (prefetcher) |*pf| pf.deinit();
@@ -1171,7 +1210,7 @@ const Trainer = struct {
                 }
                 const ginfo = try t.gradient(ids, prefetched_view, p.target, grads, if (g_slab != null) &g_slab.? else null, names, slices);
                 const t_cw0 = std.Io.Timestamp.now(t.io, .awake);
-                // Ensure any background checkpoint from the prior step finished reading p/m/v before AdamW mutates them.
+                // Ensure any background checkpoint from the prior step finished reading p/m/v/ema before AdamW/EMA mutates them.
                 try async_ckpt.wait();
                 const ckpt_wait_s = elapsedS(t.io, t_cw0);
                 const t_opt0 = std.Io.Timestamp.now(t.io, .awake);
@@ -1185,6 +1224,16 @@ const Trainer = struct {
                 } else if (!outcome.applied) return error.TuneStepNotApplied;
                 p.step += 1;
                 p.updates = opt.steps;
+                if (cfg.eigen_swa) {
+                    const global_step: u64 = @as(u64, p.epoch) * @as(u64, total) + @as(u64, p.step);
+                    if (global_step < optim.emaStartStep(total_planned_steps)) {
+                        if (opt.ema_steps != 0) opt.resetEma();
+                        p.ema_steps = 0;
+                    } else if (outcome.applied) {
+                        opt.updateEma(t.params, global_step, total_planned_steps);
+                        p.ema_steps = opt.ema_steps;
+                    }
+                }
                 if (t.dp.rank == 0) log("epoch {d} step {d}/{d} KL {d}", .{ p.epoch + 1, p.step, total, ginfo.loss });
                 const interval: u64 = cfg.evals_per_epoch;
                 const score = p.step * interval / total != (p.step - 1) * interval / total;
@@ -1192,6 +1241,7 @@ const Trainer = struct {
                 if (score) {
                     const t_ev0 = std.Io.Timestamp.now(t.io, .awake);
                     const kl = try t.evaluate(val);
+                    last_eval_kl = kl;
                     const improved_score = p.scored == null or kl < p.scored.?;
                     p.scored = @min(p.scored orelse kl, kl);
                     if (kl < p.best) {
@@ -1201,14 +1251,14 @@ const Trainer = struct {
                         if (t.writer()) {
                             const gen_path = try t.work.bestGenPath(a, p.best_gen);
                             defer a.free(gen_path);
-                            try t.snapshot(gen_path, p, json);
+                            try t.snapshot(gen_path, p, json, "best");
                         }
                     } else if (!p.accepted and improved_score) {
                         p.scored_gen += 1;
                         if (t.writer()) {
                             const gen_path = try t.work.scoredGenPath(a, p.scored_gen);
                             defer a.free(gen_path);
-                            try t.snapshot(gen_path, p, json);
+                            try t.snapshot(gen_path, p, json, "best-scored");
                         }
                     }
                     eval_s = elapsedS(t.io, t_ev0);
@@ -1284,7 +1334,46 @@ const Trainer = struct {
             try t.checkpoint(opt, p, run_hash);
         }
         try async_ckpt.wait();
-        try t.snapshot(t.work.final, p, json);
+        if (cfg.eigen_swa and opt.ema_steps > 0 and p.eigen_swa_kl == null) {
+            // Reuse the now-idle `grads` slab/buffers to materialize `theta_eval` without mutating `t.params`.
+            try opt.computeEigenSwa(t.params, grads);
+            if (t.evaluateCandidate(grads, val)) |eigen_kl| {
+                const final_kl = last_eval_kl orelse try t.evaluate(val);
+                var cand_p = p;
+                cand_p.eigen_swa_kl = eigen_kl;
+                var saved_cand = true;
+                if (t.writer()) {
+                    t.snapshotParams(t.work.eigen_swa, grads, cand_p, json, "eigen-swa") catch |err| switch (err) {
+                        error.FoldSignOrZeroCorrupt, error.FoldNonFinite, error.NonFiniteParameter => {
+                            saved_cand = false;
+                            log("eigen-swa candidate skipped ({s}); keeping standard checkpoints", .{@errorName(err)});
+                        },
+                        else => return err,
+                    };
+                }
+                if (saved_cand) {
+                    if (t.dp.rank == 0) {
+                        if (eigen_kl < p.best) {
+                            log("eigen-swa val_kl={d} (vs final={d} best={d}) -> promoted for --which auto", .{ eigen_kl, final_kl, p.best });
+                        } else {
+                            log("eigen-swa val_kl={d} (vs final={d} best={d})", .{ eigen_kl, final_kl, p.best });
+                        }
+                    }
+                    if (t.writer()) {
+                        p.eigen_swa_kl = eigen_kl;
+                        try t.checkpoint(opt, p, run_hash);
+                    } else if (t.dp.rank == 0) {
+                        p.eigen_swa_kl = eigen_kl;
+                    }
+                }
+            } else |err| switch (err) {
+                error.InvalidValidationLoss => {
+                    if (t.dp.rank == 0) log("eigen-swa candidate skipped ({s}); keeping standard checkpoints", .{@errorName(err)});
+                },
+                else => return err,
+            }
+        }
+        try t.snapshot(t.work.final, p, json, "final");
         try t.dp.barrier();
         if (t.dp.rank != 0) return null;
         try report(a, t.io, cfg, p);
@@ -1294,10 +1383,16 @@ const Trainer = struct {
 
 fn selected(w: Work, p: Progress, which: types.ExportWhich) ![]const u8 {
     return switch (which) {
-        .auto => if (p.accepted) w.best else w.final,
+        .auto => blk: {
+            if (p.eigen_swa_kl) |ekl| {
+                if (ekl < p.best) break :blk w.eigen_swa;
+            }
+            break :blk if (p.accepted) w.best else w.final;
+        },
         .best => if (p.accepted) w.best else error.NoImprovedCheckpoint,
         .best_scored => if (p.scored == null) error.NoScoredCheckpoint else if (p.accepted) w.best else w.scored,
         .final => w.final,
+        .eigen_swa => if (p.eigen_swa_kl != null) w.eigen_swa else error.NoEigenSwaCheckpoint,
     };
 }
 
@@ -1363,7 +1458,19 @@ fn exportPack(a: Allocator, io: std.Io, cfg: *const Config, work: Work, p: Progr
     if (!std.mem.eql(u8, run_hash, &digest(json))) return error.TuneWorkMismatch;
     const loaded = try std.json.parseFromSliceLeaky(Progress, a, snapshot.metadata.get("progress") orelse return error.InvalidTuneCheckpoint, .{});
     const best_kl = try std.fmt.parseFloat(f64, snapshot.metadata.get("best_kl") orelse return error.InvalidTuneCheckpoint);
-    if (best_kl != p.best or loaded.best != p.best or (std.mem.eql(u8, canonical, work.final) and !std.meta.eql(loaded, p)) or
+    const kind = snapshot.metadata.get("tune_snapshot_kind");
+    if (std.mem.eql(u8, canonical, work.eigen_swa)) {
+        if (kind == null or !std.mem.eql(u8, kind.?, "eigen-swa")) return error.InvalidTuneCheckpoint;
+    } else if (std.mem.eql(u8, canonical, work.final)) {
+        if (kind) |k| if (!std.mem.eql(u8, k, "final")) return error.InvalidTuneCheckpoint;
+    } else if (std.mem.eql(u8, canonical, work.best)) {
+        if (kind) |k| if (!std.mem.eql(u8, k, "best")) return error.InvalidTuneCheckpoint;
+    } else if (std.mem.eql(u8, canonical, work.scored)) {
+        if (kind) |k| if (!std.mem.eql(u8, k, "best-scored")) return error.InvalidTuneCheckpoint;
+    }
+    if (best_kl != p.best or loaded.best != p.best or
+        (std.mem.eql(u8, canonical, work.final) and !std.meta.eql(loaded, p)) or
+        (std.mem.eql(u8, canonical, work.eigen_swa) and !std.meta.eql(loaded, p)) or
         (std.mem.eql(u8, canonical, work.scored) and loaded.scored != p.scored)) return error.InvalidTuneCheckpoint;
     const patches = try a.alloc(types.OwnedPatch, snapshot.tensors.count());
     defer a.free(patches);
@@ -2341,4 +2448,351 @@ test "tune_host: arch_registry registers deepseek_v41 and mistral5" {
         if (entry.arch == .mistral5) has_m5 = true;
     }
     try std.testing.expect(has_dsv41 and has_m5);
+}
+
+const EigenSwaMockArch = struct {
+    step_idx: usize = 0,
+    eval_calls: usize = 0,
+    patch_calls: usize = 0,
+    pause_on_step_idx: ?usize = null,
+    pause_work_dir: ?[]const u8 = null,
+    fail_eval_on_call: ?usize = null,
+    fail_eval_err: anyerror = error.NonfiniteTrainingLoss,
+    fail_fold_on_call: ?usize = null,
+    const specs = [_]types.ParamSpec{.{
+        .unit_idx = 0,
+        .key = "x",
+        .tensor_name = "x",
+        .group = .experts,
+        .kind = .rel_f32,
+        .shape = .{ 2, 0, 0, 0 },
+        .ndim = 1,
+        .numel = 2,
+    }};
+    const table = types.ArchVTable{
+        .deinit = noop,
+        .hiddenDim = one,
+        .numLayers = one,
+        .numExperts = one,
+        .numUnits = one,
+        .paramSpecs = params,
+        .initParams = init,
+        .setCoverageWeights = set,
+        .coveragePass = coverage,
+        .evalLoss = eval,
+        .forwardLossAndGrads = forward,
+        .buildStoredPatches = patches,
+        .preflight = preflight,
+        .teacherHeadSha256 = head,
+    };
+    fn noop(_: *anyopaque) void {}
+    fn one(_: *anyopaque) usize {
+        return 1;
+    }
+    fn head(_: *anyopaque) [32]u8 {
+        return @splat(0);
+    }
+    fn params(_: *anyopaque) []const types.ParamSpec {
+        return &specs;
+    }
+    fn init(_: *anyopaque, a: std.mem.Allocator) ![]types.ParamBuf {
+        const p = try a.alloc(types.ParamBuf, 1);
+        errdefer a.free(p);
+        p[0].data = try a.dupe(f32, &.{ 0.0, 0.0 });
+        return p;
+    }
+    fn set(_: *anyopaque, _: []const f32) !void {}
+    fn coverage(_: *anyopaque, _: types.PlanRef, ids: []const usize, _: usize, _: usize) !types.CoverageResult {
+        return .{ .counts = try std.testing.allocator.dupe(u64, &.{ids.len}), .n_layers = 1, .n_experts = 1, .train_kl = 0, .tokens_evaluated = ids.len };
+    }
+    // Held-out target is (0.0, 2.0): x[0] gets a high-curvature noisy kick on the final step (v[0] >> v[1]),
+    // while x[1] drifts steadily toward 2.0 with low curvature.
+    fn eval(ptr: *anyopaque, p: []const types.ParamBuf, _: types.PlanRef, _: []const []const usize, _: usize) !types.EvalResult {
+        const self: *EigenSwaMockArch = @ptrCast(@alignCast(ptr));
+        const call = self.eval_calls;
+        self.eval_calls += 1;
+        if (self.fail_eval_on_call) |target| {
+            if (call == target) return self.fail_eval_err;
+        }
+        const d0: f64 = @as(f64, p[0].data[0]) - 0.0;
+        const d1: f64 = @as(f64, p[0].data[1]) - 2.0;
+        return .{ .kl_sum = 40.0 * d0 * d0 + d1 * d1, .n_tokens = 1 };
+    }
+    fn forward(ptr: *anyopaque, _: []const types.ParamBuf, b: types.BatchView, _: usize, _: f32, g: []types.ParamBuf) !types.GradStepResult {
+        const self: *EigenSwaMockArch = @ptrCast(@alignCast(ptr));
+        const s = self.step_idx;
+        self.step_idx += 1;
+        if (self.pause_on_step_idx) |target| {
+            if (s == target) {
+                if (self.pause_work_dir) |wdir| {
+                    var d = try cwd().openDir(std.testing.io, wdir, .{});
+                    defer d.close(std.testing.io);
+                    try d.writeFile(std.testing.io, .{ .sub_path = "PAUSE", .data = "" });
+                }
+            }
+        }
+        // High-magnitude spike on x[0] at the final step creates v[0] >> v[1] and kicks final x[0] away from 0,
+        // while trailing ema[0] stays anchored near 0; low-curvature x[1] advances steadily toward +2.0.
+        g[0].data[0] = if (s == 7) -10.0 else 0.0;
+        g[0].data[1] = -0.01;
+        return .{ .mean_kl = 1.0, .n_tokens = b.tokens.len };
+    }
+    fn patches(ptr: *anyopaque, a: std.mem.Allocator, p: []const types.ParamBuf) ![]types.OwnedPatch {
+        const self: *EigenSwaMockArch = @ptrCast(@alignCast(ptr));
+        const call = self.patch_calls;
+        self.patch_calls += 1;
+        if (self.fail_fold_on_call) |target| {
+            if (call == target) return error.FoldSignOrZeroCorrupt;
+        }
+        const out = try a.alloc(types.OwnedPatch, 1);
+        errdefer a.free(out);
+        const name = try a.dupe(u8, "x");
+        errdefer a.free(name);
+        out[0] = .{ .tensor_name = name, .dtype = "F32", .shape = .{ 2, 0, 0, 0 }, .ndim = 1, .bytes = try a.dupe(u8, std.mem.sliceAsBytes(p[0].data)) };
+        return out;
+    }
+    fn preflight(_: *anyopaque, _: std.mem.Allocator, _: types.PlanRef, _: usize) !types.PreflightInfo {
+        return .{ .n_layers = 1, .hidden_dim = 1, .tuned_tensors_in_pack = 1, .shards_rewritten_bytes = 8 };
+    }
+    fn count(_: *const anyopaque) usize {
+        return 9; // 8 train windows + 1 val window
+    }
+    fn length(_: *const anyopaque, _: usize) usize {
+        return 1;
+    }
+    fn load(_: *const anyopaque, a: std.mem.Allocator, ids: []const usize) !types.OwnedBatch {
+        const tokens = try a.alloc(u32, ids.len);
+        errdefer a.free(tokens);
+        const top = try a.alloc(u16, ids.len);
+        @memset(tokens, 0);
+        @memset(top, 0);
+        return .{ .tokens_owned = tokens, .top_owned = top, .view = .{ .tokens = tokens, .teacher_top_bf16 = top, .hidden_dim = 1, .batch_size = ids.len, .seq_len = 1 } };
+    }
+    fn drive(self: *EigenSwaMockArch, cfg: *const types.TuneConfig) !void {
+        try runWithAdapter(std.testing.allocator, std.testing.io, cfg, .{ .ptr = self, .vtable = &table }, .{ .ptr = self, .loadBatch = load, .windowCount = count, .windowTokens = length });
+    }
+};
+
+test "tune_host: eigen-swa selection rules, end-to-end run, pause/resume parity, and export" {
+    const t = std.testing;
+    const a = t.allocator;
+
+    // 1. Unit check of selected() across all eigen-swa promotion & fallback cases.
+    {
+        var sel_arena = std.heap.ArenaAllocator.init(a);
+        defer sel_arena.deinit();
+        const w = try Work.init(sel_arena.allocator(), "work");
+        var p = Progress{ .target = 32, .best = 1.0, .accepted = true };
+        try expectError(error.NoEigenSwaCheckpoint, selected(w, p, .eigen_swa));
+        try t.expectEqualStrings(w.best, try selected(w, p, .auto));
+
+        // Strictly beats best -> promoted for auto and explicit eigen-swa.
+        p.eigen_swa_kl = 0.8;
+        try t.expectEqualStrings(w.eigen_swa, try selected(w, p, .auto));
+        try t.expectEqualStrings(w.eigen_swa, try selected(w, p, .eigen_swa));
+        try t.expectEqualStrings(w.best, try selected(w, p, .best));
+
+        // Tie or worse than best -> auto keeps best, explicit eigen-swa still selects eigen-swa.
+        p.eigen_swa_kl = 1.0;
+        try t.expectEqualStrings(w.best, try selected(w, p, .auto));
+        try t.expectEqualStrings(w.eigen_swa, try selected(w, p, .eigen_swa));
+
+        // Training never beat baseline (accepted == false), but eigen-swa beats baseline -> auto picks eigen-swa.
+        p.accepted = false;
+        p.eigen_swa_kl = 0.9;
+        try t.expectEqualStrings(w.eigen_swa, try selected(w, p, .auto));
+        // Neither beat baseline -> auto falls back to final.
+        p.eigen_swa_kl = 1.1;
+        try t.expectEqualStrings(w.final, try selected(w, p, .auto));
+        try t.expect(isReservedWorkFile("eigen-swa.safetensors"));
+    }
+
+    // 2. End-to-end run with real AdamW, val scoring, --mode write --which auto / eigen-swa / best, and pause/resume parity.
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const ta = arena.allocator();
+    const root = try tmp.dir.realPathFileAlloc(t.io, ".", ta);
+
+    try tmp.dir.createDir(t.io, "source", .default_dir);
+    try tmp.dir.createDir(t.io, "pack", .default_dir);
+    {
+        var d = try tmp.dir.openDir(t.io, "pack", .{});
+        defer d.close(t.io);
+        try d.writeFile(t.io, .{ .sub_path = "config.json", .data = "{\"model_type\":\"deepseek_v41\"}" });
+        try d.writeFile(t.io, .{ .sub_path = "model.safetensors.index.json", .data = "{}" });
+        var b = pack_io.ShardBuilder.init(a);
+        defer b.deinit();
+        const zeros = [_]f32{ 0.0, 0.0 };
+        try b.add("x", "F32", &.{2}, std.mem.sliceAsBytes(&zeros));
+        try b.flush(t.io, d, "x.safetensors", &.{});
+    }
+
+    const pack_dir = try std.fs.path.join(ta, &.{ root, "pack" });
+    const source_dir = try std.fs.path.join(ta, &.{ root, "source" });
+    const work_cont = try std.fs.path.join(ta, &.{ root, "work_cont" });
+    const work_plain = try std.fs.path.join(ta, &.{ root, "work_plain" });
+
+    var cfg = Config{
+        .pack_dir = pack_dir,
+        .source_dir = source_dir,
+        .work_dir = work_cont,
+        .val_windows = 1,
+        .batch_tokens = 1,
+        .evals_per_epoch = 4,
+        .lr = 0.05,
+        .lr_schedule = .constant,
+        .min_free_gb = 0,
+        .eigen_swa = true,
+    };
+    var mock_cont = EigenSwaMockArch{};
+    try mock_cont.drive(&cfg);
+
+    // Verify run.json records eigen_swa: true, while a default run omits it cleanly.
+    const run_eigen = try tmp.dir.readFileAlloc(t.io, "work_cont/run.json", ta, .limited(1 << 20));
+    try t.expect(std.mem.indexOf(u8, run_eigen, "\"eigen_swa\":true") != null);
+    // Extending --epochs on an Eigen-SWA work dir must be rejected with TuneWorkMismatch.
+    {
+        var cfg_ext = cfg;
+        cfg_ext.epochs = 2;
+        var mock_ext = EigenSwaMockArch{};
+        try expectError(error.TuneWorkMismatch, mock_ext.drive(&cfg_ext));
+    }
+    {
+        var cfg_plain = cfg;
+        cfg_plain.work_dir = work_plain;
+        cfg_plain.eigen_swa = false;
+        var mock_plain = EigenSwaMockArch{};
+        try mock_plain.drive(&cfg_plain);
+        const run_plain = try tmp.dir.readFileAlloc(t.io, "work_plain/run.json", ta, .limited(1 << 20));
+        try t.expect(std.mem.indexOf(u8, run_plain, "eigen_swa") == null);
+        const prog_plain = try tmp.dir.readFileAlloc(t.io, "work_plain/progress.json", ta, .limited(4096));
+        try t.expect(std.mem.indexOf(u8, prog_plain, "eigen_swa") == null);
+        try t.expect(std.mem.indexOf(u8, prog_plain, "ema_steps") == null);
+        try expectError(error.FileNotFound, tmp.dir.access(t.io, "work_plain/eigen-swa.safetensors", .{}));
+    }
+
+    // Check progress.json and eigen-swa.safetensors: Eigen-SWA strictly beats best on held-out val.
+    const prog_raw = try tmp.dir.readFileAlloc(t.io, "work_cont/progress.json", ta, .limited(4096));
+    const prog = try std.json.parseFromSliceLeaky(Progress, ta, prog_raw, .{});
+    try t.expectEqual(@as(u32, 2), prog.ema_steps);
+    try t.expect(prog.eigen_swa_kl != null);
+    try t.expect(prog.eigen_swa_kl.? < prog.best);
+
+    const eigen_snap_bytes = try tmp.dir.readFileAlloc(t.io, "work_cont/eigen-swa.safetensors", ta, .limited(64 << 10));
+    var eigen_snap = try @import("../core/safetensors.zig").parse(a, eigen_snap_bytes);
+    defer eigen_snap.deinit(a);
+    const eigen_x = eigen_snap.tensors.get("x").?.bytes;
+    try t.expectEqualStrings("eigen-swa", eigen_snap.metadata.get("tune_snapshot_kind").?);
+
+    // --mode write with default eigen_swa == false (CLI write does not require --eigen-swa):
+    // auto and eigen-swa both export eigen-swa weights; best and final export their own weights.
+    const out_auto = try std.fs.path.join(ta, &.{ root, "out_auto" });
+    const out_eigen = try std.fs.path.join(ta, &.{ root, "out_eigen" });
+    const out_best = try std.fs.path.join(ta, &.{ root, "out_best" });
+    const out_final = try std.fs.path.join(ta, &.{ root, "out_final" });
+    for ([_]struct { which: types.ExportWhich, out: []const u8, sub: []const u8 }{
+        .{ .which = .auto, .out = out_auto, .sub = "out_auto/x.safetensors" },
+        .{ .which = .eigen_swa, .out = out_eigen, .sub = "out_eigen/x.safetensors" },
+        .{ .which = .best, .out = out_best, .sub = "out_best/x.safetensors" },
+        .{ .which = .final, .out = out_final, .sub = "out_final/x.safetensors" },
+    }) |case| {
+        var wcfg = cfg;
+        wcfg.mode = .write;
+        wcfg.source_dir = "";
+        wcfg.eigen_swa = false;
+        wcfg.export_which = case.which;
+        wcfg.out_dir = case.out;
+        try run(a, t.io, &wcfg);
+        const shard_bytes = try tmp.dir.readFileAlloc(t.io, case.sub, ta, .limited(64 << 10));
+        if (case.which == .auto or case.which == .eigen_swa) {
+            try t.expect(std.mem.endsWith(u8, shard_bytes, eigen_x));
+        } else {
+            try t.expect(!std.mem.endsWith(u8, shard_bytes, eigen_x));
+        }
+    }
+
+    // Swapping eigen-swa.safetensors and final.safetensors must be rejected at export via tune_snapshot_kind.
+    {
+        const final_snap_bytes = try tmp.dir.readFileAlloc(t.io, "work_cont/final.safetensors", ta, .limited(64 << 10));
+        try tmp.dir.writeFile(t.io, .{ .sub_path = "work_cont/eigen-swa.safetensors", .data = final_snap_bytes });
+        try tmp.dir.writeFile(t.io, .{ .sub_path = "work_cont/final.safetensors", .data = eigen_snap_bytes });
+        defer {
+            tmp.dir.writeFile(t.io, .{ .sub_path = "work_cont/eigen-swa.safetensors", .data = eigen_snap_bytes }) catch {};
+            tmp.dir.writeFile(t.io, .{ .sub_path = "work_cont/final.safetensors", .data = final_snap_bytes }) catch {};
+        }
+        var wcfg_swap = cfg;
+        wcfg_swap.mode = .write;
+        wcfg_swap.source_dir = "";
+        wcfg_swap.eigen_swa = false;
+        wcfg_swap.export_which = .eigen_swa;
+        wcfg_swap.out_dir = try std.fs.path.join(ta, &.{ root, "out_swap_eigen" });
+        try expectError(error.InvalidTuneCheckpoint, run(a, t.io, &wcfg_swap));
+        wcfg_swap.export_which = .final;
+        wcfg_swap.out_dir = try std.fs.path.join(ta, &.{ root, "out_swap_final" });
+        try expectError(error.InvalidTuneCheckpoint, run(a, t.io, &wcfg_swap));
+    }
+
+    // Mid-tail pause at step 7 of 8 (ema_steps == 1) and resume reloads non-zero ema/ema_steps bit-identically.
+    {
+        const work_midtail = try std.fs.path.join(ta, &.{ root, "work_midtail" });
+        try tmp.dir.createDir(t.io, "work_midtail", .default_dir);
+        var cfg_mid = cfg;
+        cfg_mid.work_dir = work_midtail;
+        var mock_mid = EigenSwaMockArch{ .pause_on_step_idx = 6, .pause_work_dir = work_midtail };
+        try expectError(error.TunePaused, mock_mid.drive(&cfg_mid));
+        const mid_prog_raw = try tmp.dir.readFileAlloc(t.io, "work_midtail/progress.json", ta, .limited(4096));
+        const mid_prog = try std.json.parseFromSliceLeaky(Progress, ta, mid_prog_raw, .{});
+        try t.expectEqual(@as(u32, 7), mid_prog.step);
+        try t.expectEqual(@as(u32, 1), mid_prog.ema_steps);
+        try tmp.dir.deleteFile(t.io, "work_midtail/PAUSE");
+        mock_mid.pause_on_step_idx = null;
+        try mock_mid.drive(&cfg_mid);
+        const mid_snap_bytes = try tmp.dir.readFileAlloc(t.io, "work_midtail/eigen-swa.safetensors", ta, .limited(64 << 10));
+        var mid_snap = try @import("../core/safetensors.zig").parse(a, mid_snap_bytes);
+        defer mid_snap.deinit(a);
+        try t.expectEqualSlices(u8, eigen_x, mid_snap.tensors.get("x").?.bytes);
+    }
+
+    // Non-fatal fallback: candidate eval nonfinite error OR candidate fold corruption preserves state, best, and final.
+    for ([_]struct { name: []const u8, fail_eval: ?usize, fail_fold: ?usize }{
+        .{ .name = "work_eval_fail", .fail_eval = 5, .fail_fold = null },
+        .{ .name = "work_fold_fail", .fail_eval = null, .fail_fold = 3 },
+    }) |case| {
+        const wdir = try std.fs.path.join(ta, &.{ root, case.name });
+        var ccfg = cfg;
+        ccfg.work_dir = wdir;
+        var mock_fail = EigenSwaMockArch{
+            .fail_eval_on_call = case.fail_eval,
+            .fail_fold_on_call = case.fail_fold,
+        };
+        try mock_fail.drive(&ccfg);
+        const p_sub = try std.fmt.allocPrint(ta, "{s}/progress.json", .{case.name});
+        const e_sub = try std.fmt.allocPrint(ta, "{s}/eigen-swa.safetensors", .{case.name});
+        const f_sub = try std.fmt.allocPrint(ta, "{s}/final.safetensors", .{case.name});
+        const b_sub = try std.fmt.allocPrint(ta, "{s}/best.safetensors", .{case.name});
+        const s_sub = try std.fmt.allocPrint(ta, "{s}/state.safetensors", .{case.name});
+        const fp = try std.json.parseFromSliceLeaky(Progress, ta, try tmp.dir.readFileAlloc(t.io, p_sub, ta, .limited(4096)), .{});
+        try t.expectEqual(@as(?f64, null), fp.eigen_swa_kl);
+        try t.expect(fp.accepted);
+        try expectError(error.FileNotFound, tmp.dir.access(t.io, e_sub, .{}));
+        try tmp.dir.access(t.io, f_sub, .{});
+        try tmp.dir.access(t.io, b_sub, .{});
+        try tmp.dir.access(t.io, s_sub, .{});
+
+        var wcfg = ccfg;
+        wcfg.mode = .write;
+        wcfg.source_dir = "";
+        wcfg.eigen_swa = false;
+        wcfg.export_which = .auto;
+        wcfg.out_dir = try std.fs.path.join(ta, &.{ root, try std.fmt.allocPrint(ta, "{s}_out_auto", .{case.name}) });
+        try run(a, t.io, &wcfg);
+        wcfg.export_which = .final;
+        wcfg.out_dir = try std.fs.path.join(ta, &.{ root, try std.fmt.allocPrint(ta, "{s}_out_final", .{case.name}) });
+        try run(a, t.io, &wcfg);
+        wcfg.export_which = .eigen_swa;
+        wcfg.out_dir = try std.fs.path.join(ta, &.{ root, try std.fmt.allocPrint(ta, "{s}_out_eigen", .{case.name}) });
+        try expectError(error.NoEigenSwaCheckpoint, run(a, t.io, &wcfg));
+    }
 }

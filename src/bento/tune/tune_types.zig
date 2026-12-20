@@ -96,7 +96,7 @@ pub const GroupMask = packed struct(u8) {
 
 pub const LrSchedule = enum { cosine, constant };
 pub const TuneMode = enum { run, preflight, probe, write };
-pub const ExportWhich = enum { auto, best, final, best_scored };
+pub const ExportWhich = enum { auto, best, final, best_scored, eigen_swa };
 
 pub const TuneConfig = struct {
     mode: TuneMode = .run,
@@ -137,8 +137,23 @@ pub const TuneConfig = struct {
     /// null = auto (`recommendedMaxWorkingSetSize - 60 GiB`), 0 = pure streaming.
     resident_codes_gb: ?f64 = null,
     probe_window: usize = 0,
+    /// Opt-in AdamW curvature-conditioned Eigen-SWA trailing EMA evaluation/candidate.
+    eigen_swa: bool = false,
     /// Test-only: force pure-CPU reference path in `tune_ops`.
     force_cpu: bool = false,
+
+    /// Omit default `eigen_swa == false` from JSON so existing `run.json` manifests stay byte-identical.
+    pub fn jsonStringify(self: @This(), jws: anytype) !void {
+        try jws.beginObject();
+        inline for (@typeInfo(@This()).@"struct".field_names) |name| {
+            const emit = if (comptime std.mem.eql(u8, name, "eigen_swa")) self.eigen_swa else true;
+            if (emit) {
+                try jws.objectField(name);
+                try jws.write(@field(self, name));
+            }
+        }
+        try jws.endObject();
+    }
 
     pub fn lrForGroup(self: *const TuneConfig, group: ParamGroup) f32 {
         return switch (group) {
