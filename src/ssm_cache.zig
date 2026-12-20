@@ -1301,6 +1301,9 @@ pub const SSMCheckpoint = struct {
     /// low-level layer-count check) while `deinit(allocator)` still frees the allocation cleanly
     /// (`proof/ssm-gdn/CacheBoundary.lean`: `released_witness`).
     released_layers: []SSMCacheEntrySnapshot = &.{},
+    /// Its growing rows live on a newer checkpoint of the same entry (`PrefixTraits.lean_points`):
+    /// it restores only beside that one and is never written to SSD.
+    lean: bool = false,
 
     /// Frees the recurrent state, keeping the position and clearing `layers.len` to 0 so
     /// low-level layer-count checks can never accept a released checkpoint.
@@ -1329,6 +1332,7 @@ pub const SSMCheckpoint = struct {
         self.pos = 0;
         self.released_bytes = 0;
         self.released = false;
+        self.lean = false;
     }
 };
 
@@ -1594,7 +1598,7 @@ pub fn shareSsmCheckpoint(allocator: std.mem.Allocator, cp: *const SSMCheckpoint
         layers[i] = out;
         built = i + 1;
     }
-    return .{ .pos = cp.pos, .layers = layers, .released_bytes = cp.released_bytes, .released = cp.released };
+    return .{ .pos = cp.pos, .layers = layers, .released_bytes = cp.released_bytes, .released = cp.released, .lean = cp.lean };
 }
 
 /// Restore every layer of `ssm_entries` from `cp`. Mirrors the per-layer

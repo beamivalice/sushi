@@ -644,6 +644,46 @@ test "boundCheckpointListCapAlloc: an OOM on the live list still enforces ssm_ch
     try t.expectEqual(@as(usize, 400), kept[1].pos);
 }
 
+test "leanPointsCapAlloc: lean points left above every row holder are freed, the list's backing kept whole" {
+    const t = std.testing;
+    const a = t.allocator;
+    const Arch = struct {
+        // Rows on the newest point not yet lean; every point below it goes lean.
+        fn lean(cps: []SSMCheckpoint) void {
+            var i = cps.len;
+            while (i > 0 and cps[i - 1].lean) i -= 1;
+            for (cps[0..i -| 1]) |*cp| cp.lean = true;
+        }
+    };
+    const List = struct {
+        fn of(al: std.mem.Allocator, lean: []const bool) !?[]SSMCheckpoint {
+            const cps = try al.alloc(SSMCheckpoint, lean.len);
+            for (cps, lean, 0..) |*cp, l, i| cp.* = .{ .pos = 100 * (i + 1), .layers = &.{}, .lean = l };
+            return cps;
+        }
+    };
+    // No arch hook: the list is left alone.
+    var list = try List.of(a, &.{ false, false });
+    var cap: usize = 0;
+    leanPointsCapAlloc(a, null, &list, &cap);
+    try t.expect(!list.?[0].lean and cap == 0);
+    // The newest holds the rows, the one below goes lean.
+    leanPointsCapAlloc(a, Arch.lean, &list, &cap);
+    try t.expect(list.?[0].lean and !list.?[1].lean and list.?.len == 2 and cap == 0);
+    a.free(list.?);
+    // A cut dropped the holder above two lean points: they go, the one that holds rows stays.
+    list = try List.of(a, &.{ false, true, true });
+    leanPointsCapAlloc(a, Arch.lean, &list, &cap);
+    try t.expectEqual(@as(usize, 1), list.?.len);
+    try t.expectEqual(@as(usize, 3), cap);
+    a.free(disk_format.fullSlice(SSMCheckpoint, list.?, cap));
+    // Nothing holds rows: the list goes.
+    list = try List.of(a, &.{ true, true });
+    cap = 0;
+    leanPointsCapAlloc(a, Arch.lean, &list, &cap);
+    try t.expect(list == null and cap == 0);
+}
+
 test "mergeCheckpointListsCapAlloc: frees full backing slices when old and new were OOM-compacted in place" {
     const t = std.testing;
     const a = t.allocator;
@@ -816,6 +856,26 @@ pub fn takeCpsIfQsaBankCapAlloc(allocator: std.mem.Allocator, qsa_history_requir
     if (full.len > 0) allocator.free(full);
     log.info("  [hot-cache] dropped checkpoints: no QSA indexer bank\n", .{});
     return null;
+}
+
+/// Shares an owned ascending list's growing rows between its checkpoints (`lean`), then frees the lean
+/// ones left above every row holder: nothing can restore them.
+pub fn leanPointsCapAlloc(allocator: std.mem.Allocator, lean: ?prefix_arch.LeanPoints, list: *?[]SSMCheckpoint, cap: *usize) void {
+    const f = lean orelse return;
+    const cps = list.* orelse return;
+    f(cps);
+    var n = cps.len;
+    while (n > 0 and cps[n - 1].lean) n -= 1;
+    if (n == cps.len) return;
+    for (cps[n..]) |*cp| cp.deinit(allocator);
+    if (cap.* == 0) cap.* = cps.len;
+    if (n > 0) {
+        list.* = cps[0..n];
+        return;
+    }
+    allocator.free(disk_format.fullSlice(SSMCheckpoint, cps, cap.*));
+    list.* = null;
+    cap.* = 0;
 }
 
 /// Merge two OWNED checkpoint lists into one ascending, pos-deduped list (on a tie `new` wins),
@@ -1991,6 +2051,12 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
                     eff_cps = cloned;
                     eff_cap = 0;
                 }
+                leanPointsCapAlloc(self.allocator, self.lean_points, &eff_cps, &eff_cap);
+                if (eff_cps == null) {
+                    new_bytes -= new_ssm_bytes;
+                    new_ssm_bytes = 0;
+                    break :inherit;
+                }
                 if (eff_cps) |cps| {
                     if (takeCpsIfQsaBankCap(self, cps, eff_cap)) |kept| {
                         eff_cps = kept;
@@ -2110,6 +2176,7 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
                 } else {
                     boundCheckpointListCapAlloc(self.allocator, self.ssm_checkpoint_max, self.cp_thin, self.arrays_on, self.qsa_history_required, &merged_cps, &merged_cps_cap);
                 }
+                leanPointsCapAlloc(self.allocator, self.lean_points, &merged_cps, &merged_cps_cap);
                 var merged_ssm_bytes: u64 = 0;
                 if (merged_cps) |cps| {
                     for (cps) |*cp| merged_ssm_bytes += ssmCheckpointBytes(cp);
@@ -2194,6 +2261,7 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
             } else if (eff_cps != null) {
                 boundCheckpointListCapAlloc(self.allocator, self.ssm_checkpoint_max, self.cp_thin, self.arrays_on, self.qsa_history_required, &eff_cps, &eff_cap);
             }
+            leanPointsCapAlloc(self.allocator, self.lean_points, &eff_cps, &eff_cap);
             {
                 var kept_bytes: u64 = 0;
                 if (eff_cps) |cps| for (cps) |*cp| {

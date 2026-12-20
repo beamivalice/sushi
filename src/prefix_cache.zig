@@ -192,6 +192,9 @@ pub const HotPrefixCache = struct {
     /// every turn of an agent conversation — gains one checkpoint per turn for
     /// the life of the session. 0 = unlimited.
     ssm_checkpoint_max: u32 = 0,
+    /// The arch's row sharing between an entry's checkpoints (`prefix_arch.leanPoints`), run on every
+    /// list a commit gives an entry; null where each checkpoint holds its own rows.
+    lean_points: ?prefix_arch.LeanPoints = null,
     /// The next commit's `Entry.end_note`, set by the committer right before it; `takeCommitMeta` consumes it.
     commit_end_note: []const u8 = "",
     /// The next commit's SSD restore source (`LookupResult.disk_restore`); `takeCommitMeta` consumes it.

@@ -1148,6 +1148,22 @@ fn filterCpsUpTo(allocator: std.mem.Allocator, cps_opt: ?[]const trunk.SSMCheckp
     return .{ .slice = owned, .owned = owned };
 }
 
+/// `cps` without its lean points: their rows live on a newer RAM checkpoint, so they have no file to write.
+fn filterLean(allocator: std.mem.Allocator, cps_opt: ?[]const trunk.SSMCheckpoint) !FilteredCps {
+    const cps = cps_opt orelse return .{ .slice = null };
+    var lean: usize = 0;
+    for (cps) |cp| lean += @intFromBool(cp.lean);
+    if (lean == 0) return .{ .slice = cps };
+    if (lean == cps.len) return .{ .slice = null };
+    const owned = try allocator.alloc(trunk.SSMCheckpoint, cps.len - lean);
+    var n: usize = 0;
+    for (cps) |cp| if (!cp.lean) {
+        owned[n] = cp;
+        n += 1;
+    };
+    return .{ .slice = owned, .owned = owned };
+}
+
 pub fn ringFileBytes(src: RingSource) u64 {
     var n: u64 = FILE_OVERHEAD_BYTES;
     for (src.entries) |*e| {
@@ -1860,7 +1876,9 @@ pub fn Ops(comptime DiskTier: type, comptime prefix_arch: type, comptime chunkSh
             const config = p.config;
             const all_tokens = p.tokens;
             const has_tools = p.has_tools;
-            var ssm_checkpoints = p.ssm_checkpoints;
+            const full_cps = try filterLean(self.allocator, p.ssm_checkpoints);
+            defer full_cps.deinit(self.allocator);
+            var ssm_checkpoints = full_cps.slice;
             const ring = p.ring;
             var media: CommitMedia = .{ .key = p.vision_key, .start = p.media_start };
             var tokens = all_tokens;
