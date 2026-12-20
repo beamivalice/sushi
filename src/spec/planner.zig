@@ -1516,6 +1516,9 @@ test "SoloPolicy draftLimit and draftCap across fast/spiky/streamed/wide ladders
 test "EpisodeGate with SoloPolicy.gate_cfg backs off on losing trial, clears owed on retry, and recovers" {
     const t = std.testing;
 
+    const gates = initGroupGates();
+    try t.expect(gates[0].cfg.episode_reprice);
+
     var g = cost_model.EpisodeGate.init(SoloPolicy.gate_cfg);
     g.serial_ms = 10.0;
     // Drive 2 full losing windows (first sets strike=true, second enters .plain).
