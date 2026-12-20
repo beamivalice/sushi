@@ -115,6 +115,19 @@ pub const HEADER = metal_keys.HEADER ++
     \\#define SD_SHIFT(r) ((r) < 6u ? 27u - 5u * (r) : 0u)
     \\#define SD_BINS(r) ((r) < 6u ? 32u : 4u)
     \\#define SD_UP(r) ((r) < 6u ? 32u - 5u * (r) : 2u)
+    \\static inline void sushi_neumaier_add(thread float& sum, thread float& comp, float x) {
+    \\  const float t = sum + x;
+    \\  comp += (metal::fabs(sum) >= metal::fabs(x)) ? ((sum - t) + x) : ((x - t) + sum);
+    \\  sum = t;
+    \\}
+    \\static inline void sushi_neumaier_simd(thread float& sum, thread float& comp) {
+    \\  for (uint off = 16u; off > 0u; off >>= 1u) {
+    \\    const float os = metal::simd_shuffle_down(sum, off);
+    \\    const float oc = metal::simd_shuffle_down(comp, off);
+    \\    sushi_neumaier_add(sum, comp, os);
+    \\    sushi_neumaier_add(sum, comp, oc);
+    \\  }
+    \\}
     \\#define SD_BASE_P(out, expr) { uint c_ = 0u; for (uint j_ = 0u; j_ < n; ++j_) { const uint k = sushi_draw_key(SD_VAL(j_)); c_ += (expr) ? 1u : 0u; } \
     \\  const uint pre_ = metal::simd_prefix_exclusive_sum(c_); const uint tot_ = metal::simd_sum(c_); if (lane == 0u) pu[sg][32] = tot_; SD_BARRIER; \
     \\  uint b_ = pre_; for (uint g_ = 0u; g_ < sg; ++g_) b_ += pu[g_][32]; out = b_; SD_BARRIER; }
@@ -187,6 +200,8 @@ pub const SOURCE =
     \\threadgroup float* ps_z = psf + 32u;
     \\threadgroup float psr[32];
     \\threadgroup float* ps_z2 = psr;
+    \\threadgroup float ps_zc[32];
+    \\threadgroup float ps_z2c[32];
     \\threadgroup uint* ci2 = sd_p;
     \\threadgroup uint ck[SD_CACHE];
     \\threadgroup float ce2[SD_CACHE];
@@ -268,37 +283,13 @@ pub const SOURCE =
     \\    SD_BARRIER;
     \\    // The shortlist (order-independent: ties rank by ci2[q] < ci2[t] below), and for a nucleus alone the mass
     \\    // of every id left out of it.
-    \\    float rest = 0.0f;
-    \\    if (v4) {
-    \\      for (uint j = tid * 4u; j + 3u < uint(V); j += uint(TG) * 4u) {
-    \\        const vec<T, 4> q = *(const device vec<T, 4>*)(row_x + j);
-    \\        { const float v = sushi_draw_val(float(q.x) * inv_t);
-    \\          if (sushi_draw_bin(m, v) <= cut) { SD_APPEND(j + 0u); }
-    \\          else if (!do_k) rest += metal::precise::exp(v - m); }
-    \\        { const float v = sushi_draw_val(float(q.y) * inv_t);
-    \\          if (sushi_draw_bin(m, v) <= cut) { SD_APPEND(j + 1u); }
-    \\          else if (!do_k) rest += metal::precise::exp(v - m); }
-    \\        { const float v = sushi_draw_val(float(q.z) * inv_t);
-    \\          if (sushi_draw_bin(m, v) <= cut) { SD_APPEND(j + 2u); }
-    \\          else if (!do_k) rest += metal::precise::exp(v - m); }
-    \\        { const float v = sushi_draw_val(float(q.w) * inv_t);
-    \\          if (sushi_draw_bin(m, v) <= cut) { SD_APPEND(j + 3u); }
-    \\          else if (!do_k) rest += metal::precise::exp(v - m); }
-    \\      }
-    \\      for (uint j = (uint(V) & ~3u) + tid; j < uint(V); j += uint(TG)) {
-    \\        const float v = sushi_draw_val(float(row_x[j]) * inv_t);
-    \\        if (sushi_draw_bin(m, v) <= cut) { SD_APPEND(j); }
-    \\        else if (!do_k) rest += metal::precise::exp(v - m);
-    \\      }
-    \\    } else {
-    \\      for (uint j = tid; j < uint(V); j += uint(TG)) {
-    \\        const float v = sushi_draw_val(float(row_x[j]) * inv_t);
-    \\        if (sushi_draw_bin(m, v) <= cut) { SD_APPEND(j); }
-    \\        else if (!do_k) rest += metal::precise::exp(v - m);
-    \\      }
-    \\    }
-    \\    rest = metal::simd_sum(rest);
-    \\    if (lane == 0u) ps_z[sg] = rest;
+    \\    float rest_s = 0.0f, rest_c = 0.0f;
+    \\    SD_FOREACH_V4(row_x, V, tid, uint(TG), v4, v, id_, {
+    \\      if (sushi_draw_bin(m, v) <= cut) { SD_APPEND(id_); }
+    \\      else if (!do_k) sushi_neumaier_add(rest_s, rest_c, metal::precise::exp(v - m));
+    \\    });
+    \\    sushi_neumaier_simd(rest_s, rest_c);
+    \\    if (lane == 0u) { ps_z[sg] = rest_s; ps_zc[sg] = rest_c; }
     \\    SD_BARRIER;
     \\    // Thread t ranks the shortlist's t-th id: how many come before it, and their mass.
     \\    const uint t = sg * 32u + lane;
@@ -316,11 +307,20 @@ pub const SOURCE =
     \\    const bool ink = have && (!do_k || rank < top_k);
     \\    float zs = 0.0f;
     \\    if (do_p) {
-    \\      const float s = metal::simd_sum(ink ? SD_MASS(t, it) : 0.0f);
-    \\      if (lane == 0u) ps_z2[sg] = s;
+    \\      float ss = ink ? SD_MASS(t, it) : 0.0f, sc = 0.0f;
+    \\      sushi_neumaier_simd(ss, sc);
+    \\      if (lane == 0u) { ps_z2[sg] = ss; ps_z2c[sg] = sc; }
     \\      SD_BARRIER;
-    \\      for (uint g = 0u; g < NSG; ++g) zs += ps_z2[g];
-    \\      if (!do_k) for (uint g = 0u; g < NSG; ++g) zs += ps_z[g];
+    \\      float z_sum = 0.0f, z_comp = 0.0f;
+    \\      for (uint g = 0u; g < NSG; ++g) {
+    \\        sushi_neumaier_add(z_sum, z_comp, ps_z2[g]);
+    \\        sushi_neumaier_add(z_sum, z_comp, ps_z2c[g]);
+    \\      }
+    \\      if (!do_k) for (uint g = 0u; g < NSG; ++g) {
+    \\        sushi_neumaier_add(z_sum, z_comp, ps_z[g]);
+    \\        sushi_neumaier_add(z_sum, z_comp, ps_zc[g]);
+    \\      }
+    \\      zs = z_sum + z_comp;
     \\    } else { SD_BARRIER; }
     \\    if (ink && (!do_p || above < metal::max(top_p, 1.17549435e-38f) * zs) && (!do_m || sushi_draw_unkey(kt) - m >= lmp)) {
     \\      best = sushi_draw_unkey(kt) + sushi_draw_gumbel(it, key0, key1);
@@ -508,6 +508,8 @@ pub const REJECT_SOURCE =
     \\threadgroup float* ps_z = psf + 32u;
     \\threadgroup float psr[32];
     \\threadgroup float* ps_z2 = psr;
+    \\threadgroup float ps_zc[32];
+    \\threadgroup float ps_z2c[32];
     \\threadgroup uint* ci2 = sd_p;
     \\threadgroup uint ck[SD_CACHE];
     \\threadgroup float ce2[SD_CACHE];
@@ -615,49 +617,15 @@ pub const REJECT_SOURCE =
     \\          uint at = pre;
     \\          for (uint g = 0u; g < sg; ++g) at += pu[g][32];
     \\          SD_BARRIER;
-    \\          float rest = 0.0f;
-    \\          if (v4) {
-    \\            for (uint j = tid * 4u; j + 3u < uint(V); j += uint(TG) * 4u) {
-    \\              const vec<T, 4> q = *(const device vec<T, 4>*)(row_x + j);
-    \\              { const float v = sushi_draw_val(float(q.x) * inv_t);
-    \\                if (v > -INFINITY) {
-    \\                  if (sushi_draw_bin(m, v) <= cut) { SD_APPEND(j + 0u); }
-    \\                  else if (!do_k) rest += metal::precise::exp(v - m);
-    \\                } }
-    \\              { const float v = sushi_draw_val(float(q.y) * inv_t);
-    \\                if (v > -INFINITY) {
-    \\                  if (sushi_draw_bin(m, v) <= cut) { SD_APPEND(j + 1u); }
-    \\                  else if (!do_k) rest += metal::precise::exp(v - m);
-    \\                } }
-    \\              { const float v = sushi_draw_val(float(q.z) * inv_t);
-    \\                if (v > -INFINITY) {
-    \\                  if (sushi_draw_bin(m, v) <= cut) { SD_APPEND(j + 2u); }
-    \\                  else if (!do_k) rest += metal::precise::exp(v - m);
-    \\                } }
-    \\              { const float v = sushi_draw_val(float(q.w) * inv_t);
-    \\                if (v > -INFINITY) {
-    \\                  if (sushi_draw_bin(m, v) <= cut) { SD_APPEND(j + 3u); }
-    \\                  else if (!do_k) rest += metal::precise::exp(v - m);
-    \\                } }
+    \\          float rest_s = 0.0f, rest_c = 0.0f;
+    \\          SD_FOREACH_V4(row_x, V, tid, uint(TG), v4, v, id_, {
+    \\            if (v > -INFINITY) {
+    \\              if (sushi_draw_bin(m, v) <= cut) { SD_APPEND(id_); }
+    \\              else if (!do_k) sushi_neumaier_add(rest_s, rest_c, metal::precise::exp(v - m));
     \\            }
-    \\            for (uint j = (uint(V) & ~3u) + tid; j < uint(V); j += uint(TG)) {
-    \\              const float v = sushi_draw_val(float(row_x[j]) * inv_t);
-    \\              if (v > -INFINITY) {
-    \\                if (sushi_draw_bin(m, v) <= cut) { SD_APPEND(j); }
-    \\                else if (!do_k) rest += metal::precise::exp(v - m);
-    \\              }
-    \\            }
-    \\          } else {
-    \\            for (uint j = tid; j < uint(V); j += uint(TG)) {
-    \\              const float v = sushi_draw_val(float(row_x[j]) * inv_t);
-    \\              if (v > -INFINITY) {
-    \\                if (sushi_draw_bin(m, v) <= cut) { SD_APPEND(j); }
-    \\                else if (!do_k) rest += metal::precise::exp(v - m);
-    \\              }
-    \\            }
-    \\          }
-    \\          rest = metal::simd_sum(rest);
-    \\          if (lane == 0u) ps_z[sg] = rest;
+    \\          });
+    \\          sushi_neumaier_simd(rest_s, rest_c);
+    \\          if (lane == 0u) { ps_z[sg] = rest_s; ps_zc[sg] = rest_c; }
     \\          SD_BARRIER;
     \\          const uint t = sg * 32u + lane;
     \\          const bool have = t < total;
@@ -674,11 +642,20 @@ pub const REJECT_SOURCE =
     \\          const bool ink = have && (!do_k || rank < top_k);
     \\          float zs = 0.0f;
     \\          if (do_p) {
-    \\            const float s = metal::simd_sum(ink ? SD_MASS(t, it) : 0.0f);
-    \\            if (lane == 0u) ps_z2[sg] = s;
+    \\            float ss = ink ? SD_MASS(t, it) : 0.0f, sc = 0.0f;
+    \\            sushi_neumaier_simd(ss, sc);
+    \\            if (lane == 0u) { ps_z2[sg] = ss; ps_z2c[sg] = sc; }
     \\            SD_BARRIER;
-    \\            for (uint g = 0u; g < NSG; ++g) zs += ps_z2[g];
-    \\            if (!do_k) for (uint g = 0u; g < NSG; ++g) zs += ps_z[g];
+    \\            float z_sum = 0.0f, z_comp = 0.0f;
+    \\            for (uint g = 0u; g < NSG; ++g) {
+    \\              sushi_neumaier_add(z_sum, z_comp, ps_z2[g]);
+    \\              sushi_neumaier_add(z_sum, z_comp, ps_z2c[g]);
+    \\            }
+    \\            if (!do_k) for (uint g = 0u; g < NSG; ++g) {
+    \\              sushi_neumaier_add(z_sum, z_comp, ps_z[g]);
+    \\              sushi_neumaier_add(z_sum, z_comp, ps_zc[g]);
+    \\            }
+    \\            zs = z_sum + z_comp;
     \\          }
     \\          SD_BARRIER;
     \\          const bool keep = ink && (!do_p || above < metal::max(top_p, 1.17549435e-38f) * zs) && (!do_m || sushi_draw_unkey(kt) - m >= lmp);
@@ -1057,7 +1034,7 @@ fn launch(logits: Arr, temperature: f32, top_p: f32, top_k: u32, min_p: f32, key
     const key_arr = try mlx.newData(keys.ptr, &[_]c_int{ shape[0], 2 }, .uint32);
     defer _ = mlx.mlx_array_free(key_arr);
     // Keep the fixed 5-kernel graph for all rows == 1 draws at V >= sd1_min_vocab: dry-plan envelopes
-    // (`sample_arena.zig:331-333`, `dsv41_plan.zig:514-516, 2363-2365`) only probe top_k=40, top_p=0.9/0.95.
+    // (sample_arena.envelopeMixes and dsv41_plan) only probe top_k=40, top_p=0.9/0.95.
     if (shape[0] == 1 and shape[1] >= sd1_min_vocab) {
         return launchRows1(logits, shape[1], dtype, fparams, uparams, key_arr, s, tg, scope.own);
     }
@@ -1124,11 +1101,6 @@ pub const SD1_HEADER = HEADER ++ "\n" ++
     \\static inline uint sd1_bin(float m, float v) { return uint(metal::clamp((m - v) * 2.0f, 0.0f, 63.0f)); }
     \\static inline uint sd1_sub(float m, float v, uint cut) {
     \\  return uint(metal::clamp(((m - v) - float(cut) * 0.5f) * 512.0f, 0.0f, 255.0f));
-    \\}
-    \\static inline void sd1_neumaier_add(thread float& sum, thread float& comp, float x) {
-    \\  const float t = sum + x;
-    \\  comp += (metal::fabs(sum) >= metal::fabs(x)) ? ((sum - t) + x) : ((x - t) + sum);
-    \\  sum = t;
     \\}
     \\#define SD1_ARGMAX_REDUCE(best_, bi_, sm_, si_, nsg_, fb_, fi_) do { \
     \\  const float sb_ = metal::simd_max(best_); \
@@ -1265,19 +1237,14 @@ pub const SD1_P2_SOURCE =
     \\    atomic_fetch_add_explicit(&th[b], 1u, memory_order_relaxed);
     \\    if (want_m) {
     \\      const float e = metal::precise::exp(v - m);
-    \\      sd1_neumaier_add(z_sum, z_comp, e);
+    \\      sushi_neumaier_add(z_sum, z_comp, e);
     \\      const float bs = (b < 63u) ? metal::exp(float(b) * 0.5f) : 1.0f;
     \\      atomic_fetch_add_explicit(&tm[b], uint(metal::min(e * bs * SD1_SCALE, SD1_SCALE)), memory_order_relaxed);
     \\    }
     \\  }
     \\});
     \\if (want_m) {
-    \\  for (uint off = 16u; off > 0u; off >>= 1u) {
-    \\    const float os = metal::simd_shuffle_down(z_sum, off);
-    \\    const float oc = metal::simd_shuffle_down(z_comp, off);
-    \\    sd1_neumaier_add(z_sum, z_comp, os);
-    \\    sd1_neumaier_add(z_sum, z_comp, oc);
-    \\  }
+    \\  sushi_neumaier_simd(z_sum, z_comp);
     \\  if (lane == 0u) {
     \\    gz[gid * 16u + sg * 2u + 0u] = z_sum;
     \\    gz[gid * 16u + sg * 2u + 1u] = z_comp;
@@ -1360,8 +1327,8 @@ pub const SD1_P3_SOURCE =
     \\    } else {
     \\      float z_sum = 0.0f, z_comp = 0.0f;
     \\      for (uint g = 0u; g < SD1_G * 8u; ++g) {
-    \\        sd1_neumaier_add(z_sum, z_comp, gz[g * 2u + 0u]);
-    \\        sd1_neumaier_add(z_sum, z_comp, gz[g * 2u + 1u]);
+    \\        sushi_neumaier_add(z_sum, z_comp, gz[g * 2u + 0u]);
+    \\        sushi_neumaier_add(z_sum, z_comp, gz[g * 2u + 1u]);
     \\      }
     \\      const float total_z = z_sum + z_comp;
     \\      pz = metal::max(top_p, 1.17549435e-38f) * total_z;
@@ -1411,12 +1378,16 @@ pub const SD1_P3_SOURCE =
     \\    const bool ink = have && (!do_k || rank < top_k);
     \\    float lim = pz;
     \\    if (do_k && do_p) {
-    \\      const float s = metal::simd_sum(ink ? ce2[tid] : 0.0f);
-    \\      if (lane == 0u) ps_z2[sg] = s;
+    \\      float ss = ink ? ce2[tid] : 0.0f, sc = 0.0f;
+    \\      sushi_neumaier_simd(ss, sc);
+    \\      if (lane == 0u) { ps_z2[sg] = ss; ce2[tid] = sc; }
     \\      SD_BARRIER;
-    \\      float zs = 0.0f;
-    \\      for (uint g = 0u; g < NSG; ++g) zs += ps_z2[g];
-    \\      lim = metal::max(top_p, 1.17549435e-38f) * zs;
+    \\      float z_sum = 0.0f, z_comp = 0.0f;
+    \\      for (uint g = 0u; g < NSG; ++g) {
+    \\        sushi_neumaier_add(z_sum, z_comp, ps_z2[g]);
+    \\        sushi_neumaier_add(z_sum, z_comp, ce2[g * 32u]);
+    \\      }
+    \\      lim = metal::max(top_p, 1.17549435e-38f) * (z_sum + z_comp);
     \\      SD_BARRIER;
     \\    }
     \\    float best = -INFINITY; uint bi = 0xFFFFFFFFu;
@@ -3505,49 +3476,57 @@ test "sampler draw: sub-ULP tail mass agrees across single-row, batched, and rej
     const V: usize = 4096;
     const two = try a.alloc(f32, 2 * V);
     defer a.free(two);
-    @memset(two, -std.math.inf(f32));
-    for (0..2) |r| {
-        const base = r * V;
-        two[base + 0] = 0.0;
-        two[base + 1] = -17.5;
-        two[base + 2] = -17.5;
-        two[base + 3] = -17.5;
-        two[base + 4] = 0.0;
-        two[base + 5] = -17.5;
-        two[base + 6] = -17.5;
-        two[base + 7] = -17.5;
-    }
-    const one_arr = try mlx.newData(two.ptr, &[_]c_int{ 1, V }, .float32);
-    defer _ = mlx.mlx_array_free(one_arr);
-    const two_arr = try mlx.newData(two.ptr, &[_]c_int{ 2, V }, .float32);
-    defer _ = mlx.mlx_array_free(two_arr);
-    const key = [2]u32{ 0, 0 };
+    for (0..2) |layout| {
+        @memset(two, -std.math.inf(f32));
+        for (0..2) |r| {
+            const base = r * V;
+            if (layout == 0) {
+                two[base + 0] = 0.0;
+                two[base + 1] = -17.5;
+                two[base + 2] = -17.5;
+                two[base + 3] = -17.5;
+                two[base + 4] = 0.0;
+                two[base + 5] = -17.5;
+                two[base + 6] = -17.5;
+                two[base + 7] = -17.5;
+            } else {
+                two[base + 0] = 0.0;
+                two[base + 4] = 0.0;
+                for ([_]usize{ 128, 256, 384, 512, 640, 768 }) |idx| two[base + idx] = -17.5;
+            }
+        }
+        const one_arr = try mlx.newData(two.ptr, &[_]c_int{ 1, V }, .float32);
+        defer _ = mlx.mlx_array_free(one_arr);
+        const two_arr = try mlx.newData(two.ptr, &[_]c_int{ 2, V }, .float32);
+        defer _ = mlx.mlx_array_free(two_arr);
+        const key = [2]u32{ 0, 0 };
 
-    const r1 = try routed(one_arr, 1.0, 0.5, 0, 0.0, &.{key}, s);
-    defer {
-        _ = mlx.mlx_array_free(r1.tok);
-        _ = mlx.mlx_array_free(r1.route);
-    }
-    const r2 = try routed(two_arr, 1.0, 0.5, 0, 0.0, &.{ key, key }, s);
-    defer {
-        _ = mlx.mlx_array_free(r2.tok);
-        _ = mlx.mlx_array_free(r2.route);
-    }
-    try mlx.check(mlx.mlx_array_eval(r1.tok));
-    try mlx.check(mlx.mlx_array_eval(r2.tok));
-    const t1 = (try mlx.hostResult(u32, r1.tok, null))[0];
-    const t2 = try mlx.hostResult(u32, r2.tok, null);
-    try testing.expectEqual(t2[0], t1);
-    try testing.expectEqual(t2[0], t2[1]);
-    try testing.expectEqual(@as(u32, 4), t1);
+        const r1 = try routed(one_arr, 1.0, 0.5, 0, 0.0, &.{key}, s);
+        defer {
+            _ = mlx.mlx_array_free(r1.tok);
+            _ = mlx.mlx_array_free(r1.route);
+        }
+        const r2 = try routed(two_arr, 1.0, 0.5, 0, 0.0, &.{ key, key }, s);
+        defer {
+            _ = mlx.mlx_array_free(r2.tok);
+            _ = mlx.mlx_array_free(r2.route);
+        }
+        try mlx.check(mlx.mlx_array_eval(r1.tok));
+        try mlx.check(mlx.mlx_array_eval(r2.tok));
+        const t1 = (try mlx.hostResult(u32, r1.tok, null))[0];
+        const t2 = try mlx.hostResult(u32, r2.tok, null);
+        try testing.expectEqual(t2[0], t1);
+        try testing.expectEqual(t2[0], t2[1]);
+        try testing.expectEqual(@as(u32, 4), t1);
 
-    // Identical draft/target rows must accept the single-row draw on rejectionVerdict too.
-    const rj = try rejectionVerdict(two_arr, one_arr, &.{ t1, 0 }, 1, 1.0, 0.5, 0, 0.0, &.{ .{ 0, 0, 1, 2, 3, 4 }, .{ 0, 0, 1, 2, 3, 4 } }, s);
-    defer _ = mlx.mlx_array_free(rj);
-    try mlx.check(mlx.mlx_array_eval(rj));
-    const rv = try mlx.hostResult(u32, rj, null);
-    try testing.expectEqual(@as(u32, 1), rv[0]);
-    try testing.expectEqual(t1, rv[1]);
+        // Identical draft/target rows must accept the single-row draw on rejectionVerdict too.
+        const rj = try rejectionVerdict(two_arr, one_arr, &.{ t1, 0 }, 1, 1.0, 0.5, 0, 0.0, &.{ .{ 0, 0, 1, 2, 3, 4 }, .{ 0, 0, 1, 2, 3, 4 } }, s);
+        defer _ = mlx.mlx_array_free(rj);
+        try mlx.check(mlx.mlx_array_eval(rj));
+        const rv = try mlx.hostResult(u32, rj, null);
+        try testing.expectEqual(@as(u32, 1), rv[0]);
+        try testing.expectEqual(t1, rv[1]);
+    }
 }
 
 test "sampler draw: single-row SD1 covers min_p, bf16/f16, TG=512/256, and V>=65536" {
@@ -3582,7 +3561,6 @@ test "sampler draw: single-row SD1 covers min_p, bf16/f16, TG=512/256, and V>=65
 
         // Flat plateau -> route=2 -> p4/p5 with min_p > 0.
         for (0..V) |i| buf[i] = -@as(f32, @floatFromInt(i % 2000)) * 0.0001;
-        @memcpy(buf[V .. 2 * V], buf[0..V]);
         const f1_arr = try mlx.newData(buf.ptr, &[_]c_int{ 1, V }, .float32);
         defer _ = mlx.mlx_array_free(f1_arr);
         const rf = try routed(f1_arr, 1.0, 0.95, 0, 0.1, &.{key}, s);
