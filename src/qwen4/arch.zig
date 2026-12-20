@@ -447,7 +447,11 @@ pub fn planBuild(xfm: Model) !void {
     const p = qs.recorded orelse return;
     const chunk = @min(@import("../prefill_plan.zig").widestPrefillWidth(&xfm.config), p.reach);
     _ = try qwen4_plan.regionAt(xfm, p, chunk);
-    try qwen4_plan.makeArenaWithBorrowBudget(xfm, p, qwen4_plan.aliasEngineForServing(xfm.expert_stream), .within_wide);
+    const alias_eng = if (xfm.config.tail_alias_wide_arena)
+        qwen4_plan.aliasEngineForServing(xfm.expert_stream)
+    else
+        null;
+    try qwen4_plan.makeArenaWithBorrowBudget(xfm, p, alias_eng, .within_wide);
     if (p.envelope_dirty) qwen4_plan.saveEnvelope(p);
     qs.recorded = null;
     qs.plans = p;

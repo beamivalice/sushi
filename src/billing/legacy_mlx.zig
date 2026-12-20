@@ -169,7 +169,10 @@ pub fn ledgerArenaFloorBytesForChunk(config: *const model_mod.ModelConfig, chunk
     if (!bills_ledger.canTailAliasNow(config)) return unaliased;
     var bbuf: [256]u8 = undefined;
     const base_chunk: u32 = switch (bills_ledger.prefillChunkBounds(&bbuf, config)) {
-        .bounds => |b| bills_ledger.tailAliasBaseChunk(b),
+        .bounds => |b| blk: {
+            if (chunk > bills_ledger.streamedPreferredChunkCapFor(config, b)) return unaliased;
+            break :blk bills_ledger.tailAliasBaseChunk(b);
+        },
         .refused => @min(chunk, bills_policy.PREFILL_CHUNK_LADDER[bills_policy.PREFILL_CHUNK_LADDER.len - 1]),
     };
     const base_floor = if (chunk == base_chunk) unaliased else warmChunkPeakBytes(config, kv, base_chunk);

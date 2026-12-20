@@ -241,7 +241,7 @@ pub fn seal(config: *ModelConfig, b: Before, arena: bills.ArenaAt) !void {
                 min = bounds.min;
                 // When tail-aliasing replaced decoder slabs with arena tail bytes, restore the pre-alias slab
                 // total before passing `held` to `chunkHoldingContext` so candidate rungs do not double-credit.
-                const aliased_credit: u64 = if (bills_ledger.canTailAliasNow(config)) config.expert_cache_bytes -| bill.slots else 0;
+                const aliased_credit: u64 = if (config.tail_alias_wide_arena and bills_ledger.canTailAliasNow(config)) config.expert_cache_bytes -| bill.slots else 0;
                 const held = (bill.sum() - bill.arena) +| aliased_credit;
                 rung = try bills_ledger.chunkHoldingContext(config, bounds, config.static_prefill_chunk, @max(ctx.tokens, 1), held, l.budget(), arena);
             },

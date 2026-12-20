@@ -166,6 +166,13 @@ pub const StaticChunkChoice = union(enum) {
     pub const Refusal = struct { min: u32, needed: u64, free: u64, context: ContextSource };
 };
 
+pub const StaticChunkDecision = struct {
+    choice: StaticChunkChoice,
+    /// True iff `choice.chunk` required wide-arena tail-aliasing credit to fit in `room`; false whenever the
+    /// unaliased wide arena fit cleanly (so `planBuild` skips aliasing and avoids decoder-layer eviction, #1345).
+    tail_alias: bool = false,
+};
+
 /// Whether `config`'s arch bills only on its ledger (its bill answers `ledgerTerms`, and on dual-engine archs it is
 /// running on Sushi Cooler). A load of it that warms is on the ledger (`static_bill.onLedger`), whose arena its forwards
 /// run in under no pool cap; before its load a request is priced by the closed-form terms (D105); a load of it that
@@ -340,15 +347,19 @@ pub fn streamedPreferredChunkCap(b: ChunkBounds) u32 {
     return @min(b.max, @max(b.min, STREAMED_PREFERRED_CHUNK_MAX));
 }
 
-/// Widest preferred prefill chunk rung for `config` inside `b`:
-/// - Non-aliasing loads cap at `STREAMED_PREFERRED_CHUNK_MAX` (4096) so marginal expert slots are not traded
-///   away for an unaliased 8192-row arena.
-/// - Tail-aliasing loads (`tailAliasesWideArena(config)`, e.g. streamed DSv4.1 STQ with CED) share the wide
-///   arena tail with borrowable decoder expert slabs (`ArenaHost.mount(..., .within_wide)`), allowing up to
-///   `b.max` (8192) once the tail fits inside `expert_borrow_bytes` (#1207).
-pub fn streamedPreferredChunkCapFor(config: *const model_mod.ModelConfig, b: ChunkBounds) u32 {
-    if (tailAliasesWideArena(config)) return b.max;
+/// Widest preferred prefill chunk rung for `config` inside `b`: caps auto-selected streamed loads at
+/// `STREAMED_PREFERRED_CHUNK_MAX` (4096) — unless `--prefill-chunk-min` asks higher — so tail-aliasing
+/// never trades warm decoder expert layers for an 8192-row arena (#1345). An unaliased 8192-row arena
+/// still wins automatically whenever it fits in budget without tail-aliasing credit.
+pub fn streamedPreferredChunkCapFor(_: *const model_mod.ModelConfig, b: ChunkBounds) u32 {
     return streamedPreferredChunkCap(b);
+}
+
+/// Whether candidate chunk `c` may claim tail-aliasing credit: requires sole-owner aliasing eligibility,
+/// `c <= pref_cap` (never borrowing warm decoder slabs just to widen past 4096 unless `--prefill-chunk-min`
+/// explicitly asked higher, #1345), and transient mount headroom (`unaliased_arena <= mount_room`).
+fn canTailAliasChunk(can_alias: bool, c: u32, pref_cap: u32, mount_room: ?u64, unaliased_arena: u64) bool {
+    return can_alias and c <= pref_cap and (mount_room == null or unaliased_arena <= mount_room.?);
 }
 
 /// True when another model already owns the shared Cooler wide arena or has a live static ledger:
@@ -431,7 +442,7 @@ pub fn tailAliasBaseChunk(b: ChunkBounds) u32 {
 /// - Streamed loads (`isStreamedExperts`) preserve `conc * auto_conc_floor` for preferred rungs
 ///   `b.min < c <= pref_cap` so a wider chunk that eliminates extra SSD prefill forwards
 ///   is never dropped to `b.min` just to keep auto-context above `AUTO_CONC_FLOOR_TOKENS` (#1156).
-fn autoChunkReqNeed(
+pub fn autoChunkReqNeed(
     streamed: bool,
     b: ChunkBounds,
     pref_cap: u32,
@@ -467,6 +478,12 @@ fn autoChunkReqNeed(
 ///   (`budgetFor(before) -| held`), preventing OOM while eliminating phantom wide-arena double-billing (#1207).
 /// An auto context of no token refuses as a min that does not fit.
 pub fn chooseLedgerPrefillChunk(config: *const model_mod.ModelConfig, b: ChunkBounds, choice: anytype) anyerror!StaticChunkChoice {
+    return (try chooseLedgerPrefillChunkDetailed(config, b, choice)).choice;
+}
+
+/// Like `chooseLedgerPrefillChunk`, also reporting whether the winning chunk required tail-aliasing credit
+/// (`tail_alias == true`) or fit cleanly with an unaliased wide arena (`tail_alias == false`, #1345).
+pub fn chooseLedgerPrefillChunkDetailed(config: *const model_mod.ModelConfig, b: ChunkBounds, choice: anytype) anyerror!StaticChunkDecision {
     const kv = bills_policy.defaultKvBits(config);
     const room = choiceRoom(choice);
     const conc: u64 = @max(1, config.max_concurrent);
@@ -503,23 +520,25 @@ pub fn chooseLedgerPrefillChunk(config: *const model_mod.ModelConfig, b: ChunkBo
         if (fixed_ctx.source != .auto) {
             const tokens: u64 = @max(fixed_ctx.tokens, 1);
             const req_top = conc *| t_top.at(tokens);
-            if (top_arena +| req_top <= room) return .{ .chunk = c_top };
-            if (can_alias and (mount_room == null or top_arena <= mount_room.?)) {
+            if (top_arena +| req_top <= room) return .{ .choice = .{ .chunk = c_top }, .tail_alias = false };
+            if (canTailAliasChunk(can_alias, c_top, pref_cap, mount_room, top_arena)) {
                 const base_a = probed_base orelse blk: {
                     const v = try choice.arena.of(base_chunk);
                     probed_base = v;
                     break :blk v;
                 };
-                if (tailAliasedMeasuredArenaBytes(config, top_arena, base_a) +| req_top <= room) return .{ .chunk = c_top };
+                if (tailAliasedMeasuredArenaBytes(config, top_arena, base_a) +| req_top <= room) {
+                    return .{ .choice = .{ .chunk = c_top }, .tail_alias = true };
+                }
             }
         } else if (auto_window > 0) {
             const req_need_top = autoChunkReqNeed(streamed, b, pref_cap, c_top, t_top, conc, auto_window, auto_conc_floor, auto_window);
             if (top_arena +| req_need_top <= room and
                 ledger_mod.contextFor(room -| top_arena, narrow, auto_window) > 0)
             {
-                return .{ .chunk = c_top };
+                return .{ .choice = .{ .chunk = c_top }, .tail_alias = false };
             }
-            if (can_alias and (mount_room == null or top_arena <= mount_room.?)) {
+            if (canTailAliasChunk(can_alias, c_top, pref_cap, mount_room, top_arena)) {
                 const base_a = probed_base orelse blk: {
                     const v = try choice.arena.of(base_chunk);
                     probed_base = v;
@@ -529,7 +548,7 @@ pub fn chooseLedgerPrefillChunk(config: *const model_mod.ModelConfig, b: ChunkBo
                 if (eff_top +| req_need_top <= room and
                     ledger_mod.contextFor(room -| eff_top, narrow, auto_window) > 0)
                 {
-                    return .{ .chunk = c_top };
+                    return .{ .choice = .{ .chunk = c_top }, .tail_alias = true };
                 }
             }
         }
@@ -550,19 +569,21 @@ pub fn chooseLedgerPrefillChunk(config: *const model_mod.ModelConfig, b: ChunkBo
             if (c == b.min) narrow_arena = a;
             const t = if (c == b.min) narrow else ledgerTermsAt(config, kv, c).?;
             const req_need = conc *| t.at(tokens);
-            if (a +| req_need <= room) return .{ .chunk = c };
-            if (can_alias and (mount_room == null or a <= mount_room.?)) {
+            if (a +| req_need <= room) return .{ .choice = .{ .chunk = c }, .tail_alias = false };
+            if (canTailAliasChunk(can_alias, c, pref_cap, mount_room, a)) {
                 const base_a = probed_base orelse blk: {
                     const v = try choice.arena.of(base_chunk);
                     probed_base = v;
                     break :blk v;
                 };
-                if (tailAliasedMeasuredArenaBytes(config, a, base_a) +| req_need <= room) return .{ .chunk = c };
+                if (tailAliasedMeasuredArenaBytes(config, a, base_a) +| req_need <= room) {
+                    return .{ .choice = .{ .chunk = c }, .tail_alias = true };
+                }
             }
         }
         const na = narrow_arena orelse try choice.arena.of(b.min);
         if (b.min == base_chunk and probed_base == null) probed_base = na;
-        const eff_na = if (can_alias and (mount_room == null or na <= mount_room.?)) blk: {
+        const eff_na = if (canTailAliasChunk(can_alias, b.min, pref_cap, mount_room, na)) blk: {
             const base_a = probed_base orelse b2: {
                 const v = try choice.arena.of(base_chunk);
                 probed_base = v;
@@ -570,8 +591,10 @@ pub fn chooseLedgerPrefillChunk(config: *const model_mod.ModelConfig, b: ChunkBo
             };
             break :blk tailAliasedMeasuredArenaBytes(config, na, base_a);
         } else na;
-        if (conc > 1 and cands.len > 0 and eff_na +| narrow.at(tokens) <= room) return .{ .chunk = b.min };
-        return .{ .refused = .{ .min = b.min, .needed = eff_na +| narrow.at(tokens), .free = room, .context = fixed_ctx.source } };
+        if (conc > 1 and cands.len > 0 and eff_na +| narrow.at(tokens) <= room) {
+            return .{ .choice = .{ .chunk = b.min }, .tail_alias = na +| narrow.at(tokens) > room };
+        }
+        return .{ .choice = .{ .refused = .{ .min = b.min, .needed = eff_na +| narrow.at(tokens), .free = room, .context = fixed_ctx.source } } };
     }
 
     const narrow_arena = if (b.min == base_chunk and probed_base != null)
@@ -579,7 +602,7 @@ pub fn chooseLedgerPrefillChunk(config: *const model_mod.ModelConfig, b: ChunkBo
     else
         try choice.arena.of(b.min);
     if (b.min == base_chunk and probed_base == null) probed_base = narrow_arena;
-    const eff_narrow = if (can_alias and (mount_room == null or narrow_arena <= mount_room.?)) blk: {
+    const eff_narrow = if (canTailAliasChunk(can_alias, b.min, pref_cap, mount_room, narrow_arena)) blk: {
         const base_a = probed_base orelse b2: {
             const v = try choice.arena.of(base_chunk);
             probed_base = v;
@@ -602,19 +625,23 @@ pub fn chooseLedgerPrefillChunk(config: *const model_mod.ModelConfig, b: ChunkBo
             if (c == base_chunk and probed_base == null) probed_base = a;
             const t = if (c == b.min) narrow else ledgerTermsAt(config, kv, c).?;
             const req_need = autoChunkReqNeed(streamed, b, pref_cap, c, t, conc, auto_window, auto_conc_floor, tokens);
-            if (a +| req_need <= room) return .{ .chunk = c };
-            if (can_alias and (mount_room == null or a <= mount_room.?)) {
+            if (a +| req_need <= room) return .{ .choice = .{ .chunk = c }, .tail_alias = false };
+            if (canTailAliasChunk(can_alias, c, pref_cap, mount_room, a)) {
                 const base_a = probed_base orelse blk: {
                     const v = try choice.arena.of(base_chunk);
                     probed_base = v;
                     break :blk v;
                 };
-                if (tailAliasedMeasuredArenaBytes(config, a, base_a) +| req_need <= room) return .{ .chunk = c };
+                if (tailAliasedMeasuredArenaBytes(config, a, base_a) +| req_need <= room) {
+                    return .{ .choice = .{ .chunk = c }, .tail_alias = true };
+                }
             }
         }
-        if (conc > 1 and cands.len > 0 and eff_narrow +| narrow.at(tokens) <= room) return .{ .chunk = b.min };
+        if (conc > 1 and cands.len > 0 and eff_narrow +| narrow.at(tokens) <= room) {
+            return .{ .choice = .{ .chunk = b.min }, .tail_alias = narrow_arena +| narrow.at(tokens) > room };
+        }
     }
-    return .{ .refused = .{ .min = b.min, .needed = eff_narrow +| narrow.at(tokens), .free = room, .context = ctx.source } };
+    return .{ .choice = .{ .refused = .{ .min = b.min, .needed = eff_narrow +| narrow.at(tokens), .free = room, .context = ctx.source } } };
 }
 
 /// Diagnostic hint for a streamed static-bill load that landed on a chunk narrower than `b.max`:
@@ -657,12 +684,13 @@ pub fn streamedWiderChunkHint(
         conc *| t.at(@max(fixed_ctx.tokens, 1))
     else
         autoChunkReqNeed(true, b, pref_cap, wider, t, conc, auto_window, auto_conc_floor, auto_window);
-    const eff_a = if (can_alias)
+    const alias_wider = can_alias and wider <= pref_cap;
+    const eff_a = if (alias_wider)
         tailAliasedMeasuredArenaBytes(config, a, try choice.arena.of(tailAliasBaseChunk(b)))
     else
         a;
     const steady_shortfall = (eff_a +| req_need) -| room;
-    const mount_shortfall: u64 = if (can_alias) (if (mount_room) |mr| a -| mr else 0) else 0;
+    const mount_shortfall: u64 = if (alias_wider) (if (mount_room) |mr| a -| mr else 0) else 0;
     const shortfall = @max(steady_shortfall, mount_shortfall);
     if (shortfall == 0) return null;
     const per_slot = config.expert_cache_bytes / config.expert_cache_slots;
@@ -741,6 +769,7 @@ pub fn staticChunkRefusalLine(buf: []u8, min: u32, needed: u64, free: u64, conte
 pub fn chunkHoldingContext(config: *const model_mod.ModelConfig, b: ChunkBounds, chosen: u32, tokens: u64, held: u64, budget: u64, arena: anytype) anyerror!?u32 {
     const kv = bills_policy.defaultKvBits(config);
     const can_alias = canTailAliasNow(config);
+    const pref_cap = streamedPreferredChunkCapFor(config, b);
     const mount_room: ?u64 = if (config.static_ledger) |l| blk: {
         const r = l.open_mount_room orelse break :blk null;
         break :blk r -| config.kv_offload_slab_bytes;
@@ -755,7 +784,7 @@ pub fn chunkHoldingContext(config: *const model_mod.ModelConfig, b: ChunkBounds,
         else
             try arena.of(c);
         if (c == base_chunk and probed_base == null) probed_base = a;
-        const eff_a = if (can_alias and (mount_room == null or a <= mount_room.?)) blk: {
+        const eff_a = if (canTailAliasChunk(can_alias, c, pref_cap, mount_room, a)) blk: {
             const base_a = probed_base orelse b2: {
                 const v = try arena.of(base_chunk);
                 probed_base = v;

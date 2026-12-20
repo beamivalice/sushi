@@ -1995,11 +1995,11 @@ test "issue #1207: tail-aliasing safety guards (non-aliasing archs, low-borrow s
     // At base rung (512), unaliased == base_arena -> exact identity (`min_tenths` unchanged).
     try testing.expectEqual(@as(u64, 1000 * MiB), bills_ledger.tailAliasedArenaBytes(&low_cfg, 1000 * MiB, 1000 * MiB, 1000 * MiB));
 
-    // 3. Static ledger co-residency & sole-arena guards in `chooseLedgerPrefillChunk`:
-    //    - sole ledger with `open_sole_arena = true` and sufficient `open_mount_room` admits 8192;
-    //    - `open_sole_arena = false` (another model owns the wide arena) disables tail-aliasing credit;
-    //    - `open_mount_room < 7200 MiB` enforces transient mount OOM safety;
-    //    - a second active ledger (`unseenBeside(l) > 0`) disables tail-aliasing credit.
+    // 3. Static ledger co-residency, sole-arena, and #1345 auto-cap guards in `chooseLedgerPrefillChunkDetailed`:
+    //    - under default bounds (512..8192), tail-aliasing caps at 4096 (never borrowing warm decoder slabs just to
+    //      widen 4096 -> 8192, #1345), while unaliased 8192 still wins with `tail_alias == false` when room fits;
+    //    - `open_sole_arena = false` or a second live ledger (`unseenBeside > 0`) disables tail-aliasing credit;
+    //    - explicit `--prefill-chunk-min 8192` still admits tail-aliased 8192 (`tail_alias == true`) subject to `open_mount_room`.
     var alias_cfg = qcfg;
     alias_cfg.expert_borrow_bytes = 12 * GiB;
     alias_cfg.prefix_cache.stamped = true;
@@ -2007,6 +2007,7 @@ test "issue #1207: tail-aliasing safety guards (non-aliasing archs, low-borrow s
         .disk = .{ .mode = .off, .bytes = 0, .source = .flag },
         .ram = .{ .enabled = false, .bytes = 0, .source = .flag },
     };
+    try testing.expectEqual(@as(u32, 4096), bills_ledger.streamedPreferredChunkCapFor(&alias_cfg, qbounds));
     const MockArena = struct {
         fn at(_: *anyopaque, chunk: u32) anyerror!u64 {
             return switch (chunk) {
@@ -2022,11 +2023,11 @@ test "issue #1207: tail-aliasing safety guards (non-aliasing archs, low-borrow s
         const iface: bills.ArenaAt = .{ .ctx = &tok, .at = at };
     };
     const kv = bills_policy.defaultKvBits(&alias_cfg);
-    const req_8k = bills_ledger.ledgerTermsAt(&alias_cfg, kv, 8192).?.at(65_536);
-    const eff_8k = bills_ledger.tailAliasedMeasuredArenaBytes(&alias_cfg, 7200 * MiB, 1000 * MiB);
-    // Pick room that fits tail-aliased 8192 (`eff_8k + req_8k`) and unaliased 2048, but NOT unaliased 8192 (`7200 MiB + req_8k`).
-    const room = @max(eff_8k + req_8k + 128 * MiB, 2109 * MiB + req_8k + 128 * MiB);
-    try testing.expect(room < 7200 * MiB + req_8k);
+    const req_4k = bills_ledger.ledgerTermsAt(&alias_cfg, kv, 4096).?.at(65_536);
+    const eff_4k = bills_ledger.tailAliasedMeasuredArenaBytes(&alias_cfg, 3748 * MiB, 1000 * MiB);
+    // Pick room that fits tail-aliased 4096 (`eff_4k + req_4k`) and unaliased 2048, but NOT unaliased 4096 (`3748 MiB + req_4k`).
+    const room = @max(eff_4k + req_4k + 128 * MiB, 2109 * MiB + req_4k + 128 * MiB);
+    try testing.expect(room < 3748 * MiB + req_4k);
 
     var l1: ledger_mod.Ledger = .{};
     l1.setBudget(50 * GiB);
@@ -2036,33 +2037,70 @@ test "issue #1207: tail-aliasing safety guards (non-aliasing archs, low-borrow s
     alias_cfg.static_ledger = &l1;
     defer alias_cfg.static_ledger = null;
 
-    // Sole ledger + generous mount_room -> 8192 admitted via tail-aliasing.
-    const p_sole = try bills_ledger.chooseLedgerPrefillChunk(&alias_cfg, qbounds, .{ .room = room, .arena = MockArena.iface });
-    try testing.expect(p_sole == .chunk);
-    try testing.expectEqual(@as(u32, 8192), p_sole.chunk);
+    // Sole ledger + generous mount_room -> 4096 admitted via tail-aliasing (does NOT borrow slabs for 8192, #1345).
+    const p_sole = try bills_ledger.chooseLedgerPrefillChunkDetailed(&alias_cfg, qbounds, .{ .room = room, .arena = MockArena.iface });
+    try testing.expect(p_sole.choice == .chunk);
+    try testing.expectEqual(@as(u32, 4096), p_sole.choice.chunk);
+    try testing.expect(p_sole.tail_alias);
 
-    // Tight `open_mount_room` (5 GiB < 7200 MiB) -> steps down to 4096 (3748 MiB <= 5 GiB).
-    l1.open_mount_room = 5 * GiB;
-    const p_mount = try bills_ledger.chooseLedgerPrefillChunk(&alias_cfg, qbounds, .{ .room = room, .arena = MockArena.iface });
-    try testing.expect(p_mount == .chunk);
-    try testing.expectEqual(@as(u32, 4096), p_mount.chunk);
+    // Roomy host where unaliased 4096 fits (but unaliased 8192 beside full auto_window does not):
+    // chooses 4096 UNALIASED (`tail_alias == false`) so planBuild skips aliasing altogether (#1345).
+    const room_unaliased_4k = 3748 * MiB + req_4k + 128 * MiB;
+    const p_unaliased_4k = try bills_ledger.chooseLedgerPrefillChunkDetailed(&alias_cfg, qbounds, .{ .room = room_unaliased_4k, .arena = MockArena.iface });
+    try testing.expect(p_unaliased_4k.choice == .chunk);
+    try testing.expectEqual(@as(u32, 4096), p_unaliased_4k.choice.chunk);
+    try testing.expect(!p_unaliased_4k.tail_alias);
+
+    // Very roomy host where unaliased 8192 fits beside full auto_window: chooses 8192 UNALIASED (`tail_alias == false`).
+    const req_8k_full = bills_ledger.ledgerTermsAt(&alias_cfg, kv, 8192).?.at(bills_ledger.ledgerAutoWindow(&alias_cfg));
+    const p_unaliased_8k = try bills_ledger.chooseLedgerPrefillChunkDetailed(&alias_cfg, qbounds, .{ .room = 7200 * MiB + req_8k_full + 128 * MiB, .arena = MockArena.iface });
+    try testing.expect(p_unaliased_8k.choice == .chunk);
+    try testing.expectEqual(@as(u32, 8192), p_unaliased_8k.choice.chunk);
+    try testing.expect(!p_unaliased_8k.tail_alias);
+
+    // Tight `open_mount_room` (3 GiB < 3748 MiB) -> steps down to 2048 (2109 MiB <= 3 GiB).
+    l1.open_mount_room = 3 * GiB;
+    const p_mount = try bills_ledger.chooseLedgerPrefillChunkDetailed(&alias_cfg, qbounds, .{ .room = room, .arena = MockArena.iface });
+    try testing.expect(p_mount.choice == .chunk);
+    try testing.expectEqual(@as(u32, 2048), p_mount.choice.chunk);
     l1.open_mount_room = 10 * GiB;
 
-    // `open_sole_arena = false` -> disables tail-aliasing credit, drops below 8192.
+    // `open_sole_arena = false` -> disables tail-aliasing credit, drops below 4096.
     l1.open_sole_arena = false;
-    const p_shared = try bills_ledger.chooseLedgerPrefillChunk(&alias_cfg, qbounds, .{ .room = room, .arena = MockArena.iface });
-    try testing.expect(p_shared == .chunk);
-    try testing.expect(p_shared.chunk < 8192);
+    const p_shared = try bills_ledger.chooseLedgerPrefillChunkDetailed(&alias_cfg, qbounds, .{ .room = room, .arena = MockArena.iface });
+    try testing.expect(p_shared.choice == .chunk);
+    try testing.expect(p_shared.choice.chunk < 4096);
+    try testing.expect(!p_shared.tail_alias);
     l1.open_sole_arena = true;
 
-    // Second live ledger (`unseenBeside(&l1) > 0`) -> disables tail-aliasing credit, drops below 8192.
+    // Second live ledger (`unseenBeside(&l1) > 0`) -> disables tail-aliasing credit, drops below 4096.
     var l2: ledger_mod.Ledger = .{};
     l2.setBudget(20 * GiB);
     l2.holdWhole(4 * GiB);
     defer l2.letGo();
-    const p_beside = try bills_ledger.chooseLedgerPrefillChunk(&alias_cfg, qbounds, .{ .room = room, .arena = MockArena.iface });
-    try testing.expect(p_beside == .chunk);
-    try testing.expect(p_beside.chunk < 8192);
+    const p_beside = try bills_ledger.chooseLedgerPrefillChunkDetailed(&alias_cfg, qbounds, .{ .room = room, .arena = MockArena.iface });
+    try testing.expect(p_beside.choice == .chunk);
+    try testing.expect(p_beside.choice.chunk < 4096);
+    try testing.expect(!p_beside.tail_alias);
+    l2.letGo();
+
+    // Explicit `--prefill-chunk-min 8192` still claims tail-aliasing credit for 8192 when sole + mount_room allows.
+    settings_resolve.launch.prefill_chunk_min = 8192;
+    defer settings_resolve.launch.prefill_chunk_min = null;
+    const bounds_min8k = bills_ledger.prefillChunkBounds(&bbuf, &alias_cfg).bounds;
+    try testing.expectEqual(@as(u32, 8192), bills_ledger.streamedPreferredChunkCapFor(&alias_cfg, bounds_min8k));
+    const req_8k_floor = bills_ledger.ledgerTermsAt(&alias_cfg, kv, 8192).?.at(65_536);
+    const eff_8k = bills_ledger.tailAliasedMeasuredArenaBytes(&alias_cfg, 7200 * MiB, 1000 * MiB);
+    const room_min8k = eff_8k + req_8k_floor + 128 * MiB;
+    try testing.expect(room_min8k < 7200 * MiB + req_8k_floor);
+    const p_min8k = try bills_ledger.chooseLedgerPrefillChunkDetailed(&alias_cfg, bounds_min8k, .{ .room = room_min8k, .arena = MockArena.iface });
+    try testing.expect(p_min8k.choice == .chunk);
+    try testing.expectEqual(@as(u32, 8192), p_min8k.choice.chunk);
+    try testing.expect(p_min8k.tail_alias);
+    l1.open_mount_room = 5 * GiB; // < 7200 MiB transient mount ceiling -> refused cleanly
+    const p_min8k_mount = try bills_ledger.chooseLedgerPrefillChunkDetailed(&alias_cfg, bounds_min8k, .{ .room = room_min8k, .arena = MockArena.iface });
+    try testing.expect(p_min8k_mount.choice == .refused);
+    l1.open_mount_room = 10 * GiB;
 }
 
 test "resident-expert priority shrinks auto kv_offload_slab_bytes before spilling experts to SSD" {
