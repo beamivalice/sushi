@@ -1,5 +1,5 @@
 const trunk = @import("trunk.zig");
-const shared_msl = @import("kernels/shared_msl.zig");
+const msl = @import("kernels/msl/attn.zig");
 const trunk_helpers_test = @import("trunk_helpers_test.zig");
 const mlx_util = @import("mlx_util.zig");
 pub const sliceAttentionSeq = mlx_util.sliceAttentionSeq;
@@ -46,7 +46,7 @@ const swaMaxErr = trunk_helpers_test.swaMaxErr;
 const swaSinkTestConfig = trunk_helpers_test.swaSinkTestConfig;
 const swaSinkTruth = trunk_helpers_test.swaSinkTruth;
 
-pub const ATTN_PD_KERNEL_HEADER = shared_msl.attn.ATTN_PD_KERNEL_HEADER;
+pub const ATTN_PD_KERNEL_HEADER = msl.ATTN_PD_KERNEL_HEADER;
 
 // v2 tile geometry (2026-07-12 micro-bench sweep on the M4 Max, 24q/4kv
 // geometry): BQ=64 with 8 simdgroups halves the K/V staging walks
@@ -62,7 +62,7 @@ pub const ATTN_PD_KERNEL_HEADER = shared_msl.attn.ATTN_PD_KERNEL_HEADER;
 // ping-pong (per-block rescale doubles), V-from-global fragments (device
 // loads too slow), K-only double-buffer (barrier structure unchanged),
 // Q-smem BQ=32 with 2 threadgroups/core (SLC thrash at long kL).
-pub const ATTN_PD_KERNEL_SOURCE = shared_msl.attn.ATTN_PD_KERNEL_SOURCE;
+pub const ATTN_PD_KERNEL_SOURCE = msl.ATTN_PD_KERNEL_SOURCE;
 
 /// Which kernel a `sushi_attn_pd` dispatch runs: the SIMD-matrix kernel above, or
 /// `sushi_attn_pd_nax` (src/kernels/attn_pd_nax.metal) on the M5 matrix units.
@@ -479,55 +479,55 @@ fn qsaSkipTable(s: mlx.mlx_stream, mask: mlx.mlx_array) !mlx.mlx_array {
 
 /// Virtual key index -> cache position for one query's block selection:
 /// the `sel_len` tokens of its sorted blocks, then its own incomplete tail.
-pub const ATTN_QSA256_KERNEL_HEADER = shared_msl.attn.ATTN_QSA256_KERNEL_HEADER;
+pub const ATTN_QSA256_KERNEL_HEADER = msl.ATTN_QSA256_KERNEL_HEADER;
 
 /// Dequantizes chunk `c8` (8 values) of one packed row into `ev`. 4 and 8 bits fill whole uint32
 /// words; 2 bits fills half a uint32 word (16 bits); 3 and 6 bits pack into 3 and 6 bytes
 /// respectively (little-endian bitstream, `mlx_quantize`'s layout) and are read bytewise.
-pub const KV_UNPACK_HEADER = shared_msl.attn.KV_UNPACK_HEADER;
+pub const KV_UNPACK_HEADER = msl.KV_UNPACK_HEADER;
 
-pub const QSA_SCORE_KERNEL_HEADER = shared_msl.attn.QSA_SCORE_KERNEL_HEADER;
+pub const QSA_SCORE_KERNEL_HEADER = msl.QSA_SCORE_KERNEL_HEADER;
 
 /// Shared tile constants of the QSA split-K pass (solo and slot-batched variants).
 /// `NSPLIT` rides the grid z extent, never a template, so per-length split counts stay free.
-pub const QSA_ATTN_CONSTS = shared_msl.attn.QSA_ATTN_CONSTS;
+pub const QSA_ATTN_CONSTS = msl.QSA_ATTN_CONSTS;
 
 /// Solo split pass prologue: batch pinned to 1, grid z carries the split index.
-pub const QSA_ATTN_SOLO_GRID = shared_msl.attn.QSA_ATTN_SOLO_GRID;
+pub const QSA_ATTN_SOLO_GRID = msl.QSA_ATTN_SOLO_GRID;
 
 /// One query row's visible range, split bounds and block list (shared).
-pub const QSA_ATTN_ROW = shared_msl.attn.QSA_ATTN_ROW;
+pub const QSA_ATTN_ROW = msl.QSA_ATTN_ROW;
 
 /// Solo per-head bases from the bound strides.
-pub const QSA_ATTN_SOLO_BASES = shared_msl.attn.QSA_ATTN_SOLO_BASES;
+pub const QSA_ATTN_SOLO_BASES = msl.QSA_ATTN_SOLO_BASES;
 
 /// Shared split-K body: staging, Q fragments, tile loop, unnormalized partials.
 /// Reads the prologue stride arrays (`qS`/`kqS`/...) and per-head bases;
 /// the solo prologue binds them to the bound strides, the slots prologue to `meta` capacities.
-pub const QSA_ATTN_BODY = shared_msl.attn.QSA_ATTN_BODY;
+pub const QSA_ATTN_BODY = msl.QSA_ATTN_BODY;
 
-pub const QSA_ATTN_Q_SOURCE = shared_msl.attn.QSA_ATTN_Q_SOURCE;
+pub const QSA_ATTN_Q_SOURCE = msl.QSA_ATTN_Q_SOURCE;
 
 /// Slot-batched split pass prologue (2..4 slots, qL >= 1): grid x = q_row, grid z = slot * NSPLIT + split,
 /// `meta` = {Hq, Hk, KB, (kv, capacity) per slot, NSPLIT, qL}. Quantized triples only: dense
 /// batched decode keeps the per-slot solo dispatch. Slot 0 arrays rebind under the
 /// plain names; absent slots repeat slot 0 buffers and never run.
-pub const QSA_ATTN_SLOTS_GRID = shared_msl.attn.QSA_ATTN_SLOTS_GRID;
+pub const QSA_ATTN_SLOTS_GRID = msl.QSA_ATTN_SLOTS_GRID;
 
-pub const QSA_ATTN_SLOTS_SOURCE = shared_msl.attn.QSA_ATTN_SLOTS_SOURCE;
+pub const QSA_ATTN_SLOTS_SOURCE = msl.QSA_ATTN_SLOTS_SOURCE;
 
 /// Eight direct K/V pairs. QUANT=0 eliminates the shared body's unpack arm
 /// and its scale/bias aliases. Keep the packed slots ABI independent.
-pub const QSA_BF16_SLOTS_GRID = shared_msl.attn.QSA_BF16_SLOTS_GRID;
+pub const QSA_BF16_SLOTS_GRID = msl.QSA_BF16_SLOTS_GRID;
 
-pub const QSA_BF16_SLOTS_SOURCE = shared_msl.attn.QSA_BF16_SLOTS_SOURCE;
+pub const QSA_BF16_SLOTS_SOURCE = msl.QSA_BF16_SLOTS_SOURCE;
 
 /// sushi_attn_qsa256_qmerge: the split-K reduction, split across `DV / tg_n` threadgroups per
 /// (q head, query row) so wide GPUs stay occupied (`64` TGs at `DV=256, hq=16, tg_n=64`).
 /// Each split's `exp2(m_j - M)` is computed once per TG into `sw[64]` instead of per thread.
 /// Standard flash-decoding merge in the log2 domain; `l_j == 0` marks an empty split and is
 /// skipped. NSPLIT, qL and DV ride `pacc_shape`, so the config depends on nothing per token.
-pub const QSA_ATTN_MERGE_SOURCE = shared_msl.attn.QSA_ATTN_MERGE_SOURCE;
+pub const QSA_ATTN_MERGE_SOURCE = msl.QSA_ATTN_MERGE_SOURCE;
 
 var qsa_attn_merge_kernel_cached: ?mlx.mlx_fast_metal_kernel = null;
 
@@ -1393,7 +1393,7 @@ fn splitKAttnBatchedDispatchImpl(
 /// 31-buffer limit). `meta` is `[11]i32` for `B == 1` (`[0]=logical_kL, [1]=n_slabs, [2]=page_bytes,
 /// [3]=blk_bytes, [4..9]=k_q..v_b, [10]=Hk`), or `[11 + B]i32` for `B >= 2` with per-slot
 /// `logical_kL[bb]` in `meta[11 + bb]`. Reuses `sushi_attn_qsa256_qmerge` identically.
-pub const QSA_ATTN_Q_SLAB_SOURCE = shared_msl.attn.QSA_ATTN_Q_SLAB_SOURCE;
+pub const QSA_ATTN_Q_SLAB_SOURCE = msl.QSA_ATTN_Q_SLAB_SOURCE;
 
 var qsa_attn_q_slab_kernel_cached: ?mlx.mlx_fast_metal_kernel = null;
 pub var qsa_attn_slab_cfgs = QsaCfgCache(QsaAttnCfgKey, 2){};

@@ -15,7 +15,7 @@
 //! with zero runtime Metal compilation and bit-exact `L = 1..32` joined-row parity vs solo `L = 1`.
 
 const std = @import("std");
-const shared_msl = @import("../kernels/shared_msl.zig");
+const msl = @import("../kernels/msl/loop_ops.zig");
 const mlx = @import("../mlx.zig");
 const metal_def = @import("../metal_def.zig");
 const core = @import("core.zig");
@@ -129,49 +129,49 @@ pub const rmsnorm_fast_max_n: usize = 8192;
 
 /// Shared `fc_dtype` typed scalar/vec4 load/store/copy/round helpers and 1-barrier 256-thread
 /// threadgroup reductions (all dtype branches dead-code-eliminated per PSO via Metal FCs).
-pub const LOOP_HEADER = shared_msl.loop_ops.LOOP_HEADER;
+pub const LOOP_HEADER = msl.LOOP_HEADER;
 
 /// Kernel 1: Unified single-output fused loop kernel (`OP`: 0 = lora_up_add, 1 = entry_up_mix,
 /// 2 = cross_up_mix, 3 = lora_down, 4 = rms_one_plus, 5 = cd_hidden). Specialized per PSO via
 /// `OP`, `LAYOUT`, `GROUPED_W`, `TILE_M`, `T`, `WT`, `OT`, `FT` (`fc_int`/`fc_bool`/`fc_dtype`)
 /// so every PSO compiles to exact zero-branch machine code while keeping `sushi.metallib` tiny.
-pub const LOOP_PROJ_SOURCE = shared_msl.loop_ops.LOOP_PROJ_SOURCE;
+pub const LOOP_PROJ_SOURCE = msl.LOOP_PROJ_SOURCE;
 
 /// Kernel 2: Single-pass vectorized `entry_norm_concat` emitting both `cat: [L, hc, 2*D]` and
 /// `stats: [L, hc, 3]` (`[rms_s, rms_a, s_scale]`). Register-caches `vec4` loads for `D <= 8192`
 /// (1 DRAM read, 1 barrier when `norm_s_w == null`), with 2-pass fallback for `D > 8192`.
-pub const ENTRY_NORM_CONCAT_SOURCE = shared_msl.loop_ops.ENTRY_NORM_CONCAT_SOURCE;
+pub const ENTRY_NORM_CONCAT_SOURCE = msl.ENTRY_NORM_CONCAT_SOURCE;
 
 /// Kernel 3: Fused gate+up LoRA up-projection + `.trainer`/`.sushi` rounding + clamped SwiGLU
 /// in 1 dispatch (`[L, N]`). Supports separate `mid_g`/`mid_u` OR zero-slice stacked `mid` via
 /// `(mg_stride, mg_off)` / `(mu_stride, mu_off)` scalars; bit-exact to `2x loraUpAdd + clampedSwiglu`.
-pub const LORA_PAIR_SWIGLU_SOURCE = shared_msl.loop_ops.LORA_PAIR_SWIGLU_SOURCE;
+pub const LORA_PAIR_SWIGLU_SOURCE = msl.LORA_PAIR_SWIGLU_SOURCE;
 
 /// Header for Kernel 4 (`sushi_loop_lora_up_rmsnorm`): register-cached single-pass LoRA up-add + RMSNorm
 /// specialized by `CAP` (`8`/`16`/`32` floats/thread for `N <= 2048`/`4096`/`8192`).
-pub const LORA_UP_RMSNORM_HEADER = shared_msl.loop_ops.LORA_UP_RMSNORM_HEADER;
+pub const LORA_UP_RMSNORM_HEADER = msl.LORA_UP_RMSNORM_HEADER;
 
 /// Kernel 4: Fused LoRA up-add + RMSNorm (`[L, N]`, `N <= 8192`) in 1 dispatch (256 threads/row).
-pub const LORA_UP_RMSNORM_SOURCE = shared_msl.loop_ops.LORA_UP_RMSNORM_SOURCE;
+pub const LORA_UP_RMSNORM_SOURCE = msl.LORA_UP_RMSNORM_SOURCE;
 
 /// Kernel 5: Fused LoRA up-add + hyper-connection stream expand (`[L, HC, N]`, `HC in 1..8`) in
 /// 1 dispatch. Computes `y = loraUpAdd(base, mid, b, scale, round, XT)` in registers, then
 /// `out[r, i, n] = XT(fma(post[r, i], y, sum_j fma(comb[r, j, i], x[r, j, n], acc)))`.
-pub const LORA_UP_EXPAND_SOURCE = shared_msl.loop_ops.LORA_UP_EXPAND_SOURCE;
+pub const LORA_UP_EXPAND_SOURCE = msl.LORA_UP_EXPAND_SOURCE;
 
 /// Kernel 6 (`sushi_loop_up_proj_ss`): full-GPU Stage 1 of `v4` `delta_rms_match`.
 /// Launches `ceil(D/128) * hc * ceil(L/TILE_M)` threadgroups (128 threads each, coalesced along `D`)
 /// to compute `acc_out = mid @ b` (`[L, hc, D]` f32) and per-tile sum-of-squares `part_ss` (`[L, hc, n_tiles]` f32).
-pub const UP_PROJ_SS_SOURCE = shared_msl.loop_ops.UP_PROJ_SS_SOURCE;
+pub const UP_PROJ_SS_SOURCE = msl.UP_PROJ_SS_SOURCE;
 
 /// Kernel 7 (`sushi_loop_up_mix_rms`): 0-weight-read Stage 2 of `v4` `delta_rms_match` for arbitrary `D`
 /// (`MODE == 0` entry, `MODE == 1` cross-mix with in-place support; vectorized `float4` fast path).
-pub const UP_MIX_RMS_SOURCE = shared_msl.loop_ops.UP_MIX_RMS_SOURCE;
+pub const UP_MIX_RMS_SOURCE = msl.UP_MIX_RMS_SOURCE;
 
 /// Kernel 8 (`sushi_loop_lora_up_rope`): Fused 2D LoRA up-add + adjacent-pair tail-RoPE (`[L, H * head_dim]`)
 /// in 1 dispatch (128 threads/TG, `simd_shuffle_xor(yv, 1u)` partner exchange in registers; zero extra TG memory,
 /// in-place safe over `base`). Bit-exact to `loraUpAdd(..., out_dtype)` followed by `ropeTailInPlace`.
-pub const LORA_UP_ROPE_SOURCE = shared_msl.loop_ops.LORA_UP_ROPE_SOURCE;
+pub const LORA_UP_ROPE_SOURCE = msl.LORA_UP_ROPE_SOURCE;
 
 /// Kernel 9 (`sushi_loop_lora_down_splitk`): 1-dispatch counted split-K LoRA down-projection for
 /// decode, narrow verify, and joined batch (`L <= joined_rows_cap`, `K >= 1024`, `(K & 3) == 0`,
@@ -179,14 +179,14 @@ pub const LORA_UP_ROPE_SOURCE = shared_msl.loop_ops.LORA_UP_ROPE_SOURCE;
 /// (`blk = uint(gm)`, `arrivals = uint(r_blks * s_k)`), so `n_counters = G * m_blks <= 128 <= 256`
 /// unconditionally for every `R` and `L <= 32`. Split factor `S` depends strictly on `(K, G)` —
 /// never `R` — keeping both stacked vs unstacked AND joined `L = 1..32` vs solo `L = 1` 0-ULP bit-exact.
-pub const LORA_DOWN_SPLITK_SOURCE = shared_msl.loop_ops.LORA_DOWN_SPLITK_SOURCE;
+pub const LORA_DOWN_SPLITK_SOURCE = msl.LORA_DOWN_SPLITK_SOURCE;
 
 /// Kernel 10 (`sushi_loop_lora_up_rmsnorm_mt`): 1-dispatch multi-TG counted LoRA up-add + RMSNorm
 /// for Cooler stream (`L <= joined_rows_cap`, `512 <= N <= 8192`). Launches `ntg = (N + 127) / 128`
 /// threadgroups of 128 threads per row so all GPU cores read `b` in parallel with zero register spill;
 /// writes device-coherent `yv` to `out` and partial sum-of-squares to `ctr[CTR_OFF..]`; the last TG
 /// sums partials in fixed order `0..ntg-1`, normalizes `out` from L2, and self-resets `ctr[r] = 0u`.
-pub const LORA_UP_RMSNORM_MT_SOURCE = shared_msl.loop_ops.LORA_UP_RMSNORM_MT_SOURCE;
+pub const LORA_UP_RMSNORM_MT_SOURCE = msl.LORA_UP_RMSNORM_MT_SOURCE;
 
 // ── Kernel definitions ──
 

@@ -2,7 +2,7 @@
 //! launch takes a stream and returns arrays the caller frees.
 const std = @import("std");
 const shared_cell = @import("shared_cell.zig");
-const shared_msl = @import("kernels/shared_msl.zig");
+const msl = @import("kernels/msl/hc.zig");
 const mlx = @import("mlx.zig");
 const metal_def = @import("metal_def.zig");
 const nax_gate = @import("nax_gate.zig");
@@ -25,18 +25,18 @@ fn ci(v: usize) c_int {
 
 
 /// A mix's index into the three scales (pre, post, comb) the checkpoint ships.
-pub const HC_HEADER = shared_msl.hc.HC_HEADER;
+pub const HC_HEADER = msl.HC_HEADER;
 
 /// `hcMixes`' projection: per row, the mixing logits of the flattened stream, rms-scaled, times scale plus base.
 /// One threadgroup an R-row x M-mix tile, so each fn and stream load serves the tile; every (row, mix) dot keeps
 /// `HC_STAGE_SOURCE`'s order (thread tid the terms k = tid + c * TG in c order, one simd sum, the simdgroups in
 /// order), which is what makes the two agree to the bit.
-pub const HC_MIX_SOURCE = shared_msl.hc.HC_MIX_SOURCE;
+pub const HC_MIX_SOURCE = msl.HC_MIX_SOURCE;
 
 /// `HC_MIX_SOURCE` on the matrix units: a threadgroup takes 16 rows and every mix, its simdgroups a k range each of
 /// 16 rows x 32 mix columns over 16-wide k steps, `fn` split into a high and a low half so the product keeps f32's
 /// bits. The sums' order differs from the ALU kernel's.
-pub const HC_MIX_NAX_SOURCE = shared_msl.hc.HC_MIX_NAX_SOURCE;
+pub const HC_MIX_NAX_SOURCE = msl.HC_MIX_NAX_SOURCE;
 
 /// One hyper-connection stage as two kernels. The staggered collapse reads the PREVIOUS mix (`HC_PRE`), so in
 /// `HC_STAGE_SOURCE` threadgroup 0 collapses and rms-norms the stream without waiting for this stage's mixes, while
@@ -189,11 +189,11 @@ const HC_STAGE_TAIL =
 /// The hc split of the mixes `zr` (pre = sigmoid + eps, post = 2 sigmoid, Sinkhorn comb); one simdgroup a row, lane
 /// a * HC + b holding comb[a][b] and each sum gathering its HC terms in the serial order. The includer declares
 /// `lane` and `zr` and defines the stores `HC_SPLIT_PRE`, `HC_SPLIT_POST` and `HC_SPLIT_COMB`.
-pub const HC_SPLIT_BODY = shared_msl.hc.HC_SPLIT_BODY;
+pub const HC_SPLIT_BODY = msl.HC_SPLIT_BODY;
 
 /// The split of row `l` of `z` into the output arrays.
-pub const HC_SPLIT_GLOBAL = shared_msl.hc.HC_SPLIT_GLOBAL;
-pub const HC_SPLIT_SOURCE = shared_msl.hc.HC_SPLIT_SOURCE;
+pub const HC_SPLIT_GLOBAL = msl.HC_SPLIT_GLOBAL;
+pub const HC_SPLIT_SOURCE = msl.HC_SPLIT_SOURCE;
 
 /// The hc split, then the stream collapsed with `cpre` (f32, rounded to T like `hcCollapse`) and rms-normed like
 /// MLX's `rms_norm`. One threadgroup a row.

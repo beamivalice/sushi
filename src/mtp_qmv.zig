@@ -1,6 +1,6 @@
 const std = @import("std");
 const shared_cell = @import("shared_cell.zig");
-const shared_msl = @import("kernels/shared_msl.zig");
+const msl = @import("kernels/msl/mtp_qmv.zig");
 const mlx = @import("mlx.zig");
 const side_cache = @import("sushi_exl3").side_cache;
 const device = @import("sushi_device");
@@ -8,11 +8,11 @@ const dense_rows = @import("mtp_dense_rows.zig");
 const kv_quant_config = @import("kv_quant_config.zig");
 
 // Each row retains MLX qmv's lane assignment, affine dot, accumulation order and bf16 rounding.
-pub const SOURCE = shared_msl.mtp_qmv.SOURCE;
+pub const SOURCE = msl.SOURCE;
 
 // Row-streaming arm: each simdgroup processes O outputs for one input row at a time, each
 // row's per-lane block chain being qmv's. SPLIT pairs simdgroups on the same outputs, MT rows each.
-pub const STREAM_SOURCE = shared_msl.mtp_qmv.STREAM_SOURCE;
+pub const STREAM_SOURCE = msl.STREAM_SOURCE;
 
 const Arm = enum { tile, s1x4, p4x8, p2x8 };
 
@@ -308,7 +308,7 @@ pub fn denseMatmul(s: mlx.mlx_stream, x: mlx.mlx_array, w: mlx.mlx_array) !?mlx.
 }
 
 // MLX v0.32.2 `gemv` (BM1 BN8 SM1 SN32 TM4 TN4) for f32, one threadgroup layer per row.
-pub const F32_GEMV_ROWS_SOURCE = shared_msl.mtp_qmv.F32_GEMV_ROWS_SOURCE;
+pub const F32_GEMV_ROWS_SOURCE = msl.F32_GEMV_ROWS_SOURCE;
 
 var f32_gemv_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var f32_gemv_engaged = false;

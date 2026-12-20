@@ -1,7 +1,7 @@
 //! A custom Metal kernel's definition, built into its MLX kernel on first use, and its launch on a stream. Shared by
 //! every arch's fused kernels, so it is named by capability. The launch's outputs belong to the caller.
 const std = @import("std");
-const shared_msl = @import("kernels/shared_msl.zig");
+const msl = @import("kernels/msl/metal_def.zig");
 const mlx = @import("mlx.zig");
 
 pub const A = mlx.mlx_array;
@@ -370,7 +370,7 @@ pub fn launchCounted(s: mlx.mlx_stream, def: *Def, inputs: []const A, outs: []co
 }
 
 /// The fragment layout and the 16-row matrix-unit product the NAX kernels share.
-pub const NAX_HEADER = shared_msl.metal_def.NAX_HEADER;
+pub const NAX_HEADER = msl.NAX_HEADER;
 
 test "metal_def CfgCache: MRU hit, non-MRU promotion, and deinit resets last before re-acquire" {
     const t = std.testing;

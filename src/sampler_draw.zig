@@ -23,7 +23,8 @@ const log = @import("log.zig");
 const device = @import("sushi_device");
 const expectError = @import("test_expect.zig").expectError;
 const shared_cell = @import("shared_cell.zig");
-const shared_msl = @import("kernels/shared_msl.zig");
+const sampler_msl = @import("kernels/msl/sampler.zig");
+const sampler_par_msl = @import("kernels/msl/sampler_par.zig");
 
 const Arr = mlx.mlx_array;
 
@@ -79,8 +80,8 @@ pub fn settle(vocab: usize, dtype: mlx.mlx_dtype, s: mlx.mlx_stream) !void {
 }
 
 // `sushi_draw_mix` is lowbias32, ported from hash-prospector (public domain): NOTICE.
-pub const HEADER = shared_msl.sampler.HEADER;
-pub const SOURCE = shared_msl.sampler.SOURCE;
+pub const HEADER = sampler_msl.HEADER;
+pub const SOURCE = sampler_msl.SOURCE;
 
 var kernel: ?mlx.mlx_fast_metal_kernel = null;
 var reject_kernel: ?mlx.mlx_fast_metal_kernel = null;
@@ -90,7 +91,7 @@ var reject_kernel: ?mlx.mlx_fast_metal_kernel = null;
 /// `Q_r`, evaluates `u * q(d) <= p(d)` on GPU, and on rejection draws the exact residual `norm(max(0, P_r - Q_r))` via
 /// Gumbel-max (skipping residual completely on accepted rows). For point-mass suffix / bonus rows (`r >= draft_q_rows`),
 /// draws directly from `P_r`. Outputs `[rows, 2]` uint32 (`accept_flag, tok_id`).
-pub const REJECT_SOURCE = shared_msl.sampler.REJECT_SOURCE;
+pub const REJECT_SOURCE = sampler_msl.REJECT_SOURCE;
 
 const Key = struct { rows: c_int, vocab: c_int, dtype: mlx.mlx_dtype, own: bool, tg: u32 };
 const Entry = struct { key: Key, value: mlx.mlx_fast_metal_kernel_config };
@@ -225,12 +226,12 @@ const sd1_min_vocab: c_int = 4096;
 /// Upper vocab guard keeping each threadgroup's `tm` atomic mass sum (`<= (V / 64) * 16384`) below `2^31`.
 const sd1_max_vocab: c_int = 8_388_608;
 
-pub const SD1_HEADER = shared_msl.sampler.SD1_HEADER;
-pub const SD1_P1_SOURCE = shared_msl.sampler.SD1_P1_SOURCE;
-pub const SD1_P2_SOURCE = shared_msl.sampler.SD1_P2_SOURCE;
-pub const SD1_P3_SOURCE = shared_msl.sampler.SD1_P3_SOURCE;
-pub const SD1_P4_SOURCE = shared_msl.sampler.SD1_P4_SOURCE;
-pub const SD1_P5_SOURCE = shared_msl.sampler.SD1_P5_SOURCE;
+pub const SD1_HEADER = sampler_par_msl.SD1_HEADER;
+pub const SD1_P1_SOURCE = sampler_par_msl.SD1_P1_SOURCE;
+pub const SD1_P2_SOURCE = sampler_par_msl.SD1_P2_SOURCE;
+pub const SD1_P3_SOURCE = sampler_par_msl.SD1_P3_SOURCE;
+pub const SD1_P4_SOURCE = sampler_par_msl.SD1_P4_SOURCE;
+pub const SD1_P5_SOURCE = sampler_par_msl.SD1_P5_SOURCE;
 
 var sd1_kernels: [5]?mlx.mlx_fast_metal_kernel = @splat(null);
 var sd1_cfgs: [5][12]?Entry = @splat(@splat(null));
@@ -387,12 +388,12 @@ const rej_par_min_vocab: c_int = 4096;
 /// Keep per-TG `tm` atomic mass sums (`<= (V / 16) * 16384`) below `2^31`.
 const rej_par_max_vocab: c_int = 2_097_152;
 
-pub const REJ_PAR_HEADER = shared_msl.sampler.REJ_PAR_HEADER;
-pub const REJ_P1_SOURCE = shared_msl.sampler.REJ_P1_SOURCE;
-pub const REJ_P2_SOURCE = shared_msl.sampler.REJ_P2_SOURCE;
-pub const REJ_P3_SOURCE = shared_msl.sampler.REJ_P3_SOURCE;
-pub const REJ_P4_SOURCE = shared_msl.sampler.REJ_P4_SOURCE;
-pub const REJ_P5_SOURCE = shared_msl.sampler.REJ_P5_SOURCE;
+pub const REJ_PAR_HEADER = sampler_par_msl.REJ_PAR_HEADER;
+pub const REJ_P1_SOURCE = sampler_par_msl.REJ_P1_SOURCE;
+pub const REJ_P2_SOURCE = sampler_par_msl.REJ_P2_SOURCE;
+pub const REJ_P3_SOURCE = sampler_par_msl.REJ_P3_SOURCE;
+pub const REJ_P4_SOURCE = sampler_par_msl.REJ_P4_SOURCE;
+pub const REJ_P5_SOURCE = sampler_par_msl.REJ_P5_SOURCE;
 
 var rej_par_kernels: [5]?mlx.mlx_fast_metal_kernel = @splat(null);
 var rej_par_cfgs: [5][12 * max_rows]?Entry = @splat(@splat(null));

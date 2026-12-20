@@ -1,5 +1,5 @@
 const std = @import("std");
-const shared_msl = @import("kernels/shared_msl.zig");
+const msl = @import("kernels/msl/mtp_dense.zig");
 const mlx = @import("mlx.zig");
 
 /// Test hook: false takes MLX's own matmul.
@@ -13,10 +13,10 @@ pub fn enabled() bool {
 // Valid for K >= 128 (K % 128 == 0), 16 <= N < 4096 (N % 16 == 0), K < 16 * N — exact match for MLX's bm4_bn1 tile
 // (covers both qwen4_exp K=2560,N=512 and qwen4_moe K=2048,N=256). Bit-exact per row to 1-row MLX gemv.
 // Uses explicit scalar/float4 register accumulators (no runtime-indexed local arrays) to prevent thread-local stack spills.
-pub const ROUTER_SOURCE = shared_msl.mtp_dense.ROUTER_SOURCE;
+pub const ROUTER_SOURCE = msl.ROUTER_SOURCE;
 
 // MLX v0.32.2 dot_product BF16 (it32 tg512 sg16); the one-block sum is unchanged for any K <= 16384 (K % 8 == 0).
-pub const GATE_SOURCE = shared_msl.mtp_dense.GATE_SOURCE;
+pub const GATE_SOURCE = msl.GATE_SOURCE;
 
 const CfgEntry = struct {
     which: u8,

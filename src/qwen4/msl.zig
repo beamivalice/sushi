@@ -1,11 +1,10 @@
 //! Pure leaf containing Qwen4 MSL kernel source constants.
-//! Imports ONLY `std`, `../kernels/shared_msl.zig`, and `../tensor/metallib_custom.zig`.
+//! Imports ONLY `std`, `../kernels/msl/{affine_int8,fp8_int8,attn}.zig`, and `../tensor/metallib_custom.zig`.
 const std = @import("std");
-const shared_msl = @import("../kernels/shared_msl.zig");
 const custom = @import("../tensor/metallib_custom.zig");
-const affine_int8 = shared_msl.affine_int8;
-const fp8_int8 = shared_msl.fp8_int8;
-const trunk_mod = shared_msl.attn;
+const affine_int8 = @import("../kernels/msl/affine_int8.zig");
+const fp8_int8 = @import("../kernels/msl/fp8_int8.zig");
+const trunk_mod = @import("../kernels/msl/attn.zig");
 
 // ── src/qwen4/gdn_decode.zig ──
 pub const gdn_dec = struct {

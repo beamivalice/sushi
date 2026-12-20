@@ -1,5 +1,5 @@
 const trunk_helpers_test = @import("trunk_helpers_test.zig");
-const shared_msl = @import("kernels/shared_msl.zig");
+const msl = @import("kernels/msl/moe_gqmv.zig");
 const trunk = @import("trunk.zig");
 const arch_kernels = @import("arch/config.zig");
 const std = @import("std");
@@ -33,7 +33,7 @@ const swigluSigTable = trunk.swigluSigTable;
 // One packed unit of quantized values as a uint32: a word for 2/4/8-bit; at
 // 3-bit, mx.quantize packs 8 values into 3 bytes (value i at bit 3i), so the
 // unit is a byte triple and the body's `>> (i * BITS)` walk is unchanged.
-pub const GQMV_AFFINE_HEADER = shared_msl.gqmv.GQMV_AFFINE_HEADER;
+pub const GQMV_AFFINE_HEADER = msl.GQMV_AFFINE_HEADER;
 
 // ── Fused routed gate+up+SwiGLU (one kernel for what was three) ──
 //
@@ -52,7 +52,7 @@ pub const GQMV_AFFINE_HEADER = shared_msl.gqmv.GQMV_AFFINE_HEADER;
 // `fusedSwiGLU` does. No f32 shortcut through the activation.
 
 
-pub const GQMV_GATEUP_SOURCE = shared_msl.gqmv.GQMV_GATEUP_SOURCE;
+pub const GQMV_GATEUP_SOURCE = msl.GQMV_GATEUP_SOURCE;
 var gqmv_gateup_kernel: ?mlx.mlx_fast_metal_kernel = null;
 
 fn getGatherQmvGateUpKernel() !mlx.mlx_fast_metal_kernel {
@@ -189,7 +189,7 @@ pub fn gatherQmvGateUp(
 }
 
 
-pub const GQMV_GATEUP_ROWS_SOURCE = shared_msl.gqmv.GQMV_GATEUP_ROWS_SOURCE;
+pub const GQMV_GATEUP_ROWS_SOURCE = msl.GQMV_GATEUP_ROWS_SOURCE;
 var gqmv_gateup_rows_kernel: ?mlx.mlx_fast_metal_kernel = null;
 
 fn getGatherQmvGateUpRowsKernel() !mlx.mlx_fast_metal_kernel {
@@ -324,7 +324,7 @@ pub fn gatherQmvGateUpRows(
     return y;
 }
 
-pub const GQMV_SOURCES = shared_msl.gqmv.GQMV_SOURCES;
+pub const GQMV_SOURCES = msl.GQMV_SOURCES;
 const GQMV_NAMES = [2][*:0]const u8{ "sushi_moe_gather_qmv", "sushi_moe_gather_qmv_px" };
 var gqmv_kernels: [2]?mlx.mlx_fast_metal_kernel = @splat(null);
 
@@ -469,7 +469,7 @@ pub fn gatherQmv(
 // rows for it (mlxfast tuned 1-vs-4 rows per simd; 4 won). Bit-identity is
 // pinned by the "down+reduce" parity tests.
 
-pub const GQMV_DOWNRED_SOURCE = shared_msl.gqmv.GQMV_DOWNRED_SOURCE;
+pub const GQMV_DOWNRED_SOURCE = msl.GQMV_DOWNRED_SOURCE;
 var gqmv_downred_kernel: ?mlx.mlx_fast_metal_kernel = null;
 
 fn getGatherQmvDownReduceKernel() !mlx.mlx_fast_metal_kernel {
@@ -591,7 +591,7 @@ pub fn gatherQmvDownReduce(
 }
 
 
-pub const GQMV_DOWNRED_ROWS_SOURCE = shared_msl.gqmv.GQMV_DOWNRED_ROWS_SOURCE;
+pub const GQMV_DOWNRED_ROWS_SOURCE = msl.GQMV_DOWNRED_ROWS_SOURCE;
 var gqmv_downred_rows_kernel: ?mlx.mlx_fast_metal_kernel = null;
 
 fn getGatherQmvDownReduceRowsKernel() !mlx.mlx_fast_metal_kernel {
@@ -722,7 +722,7 @@ pub fn gatherQmvDownReduceRows(
     return y;
 }
 
-pub const SUSHI_QMV_ROWS_SOURCE = shared_msl.gqmv.SUSHI_QMV_ROWS_SOURCE;
+pub const SUSHI_QMV_ROWS_SOURCE = msl.SUSHI_QMV_ROWS_SOURCE;
 
 pub var sushi_qmv_rows_kernel: ?mlx.mlx_fast_metal_kernel = null;
 const MsvQmvRowsCfgKey = struct { nrows: c_int, n: c_int, k: c_int, bits: u32, gs: u32, rpt: c_int, dtype: mlx.mlx_dtype };

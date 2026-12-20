@@ -4,29 +4,29 @@
 
 const std = @import("std");
 const custom = @import("metallib_custom.zig");
-const shared_msl = @import("../kernels/shared_msl.zig");
 const fast8_dense = @import("../kernels/fast8_dense_msl.zig");
 const fast6_dense = @import("../kernels/fast6_dense_msl.zig");
-const matmul = shared_msl.matmul;
-const hc = shared_msl.hc;
-const sparse = shared_msl.sparse;
-const sampler = shared_msl.sampler;
-const trunk = shared_msl.trunk;
-const attn = shared_msl.attn;
-const router = shared_msl.router;
-const stream_compute = shared_msl.stream_compute;
-const gqmv = shared_msl.gqmv;
-const expert_bf16 = shared_msl.expert_bf16;
-const fp8 = shared_msl.fp8;
-const fp8_int8 = shared_msl.fp8_int8;
-const mtp = shared_msl.mtp;
-const mtp_dense = shared_msl.mtp_dense;
-const mtp_qmv = shared_msl.mtp_qmv;
-const verify_moe = shared_msl.verify_moe;
-const verify_qmm = shared_msl.verify_qmm;
-const affine_int8 = shared_msl.affine_int8;
-const kv_quant = shared_msl.kv_quant;
-const loop_ops = shared_msl.loop_ops;
+const matmul = @import("../kernels/msl/matmul.zig");
+const hc = @import("../kernels/msl/hc.zig");
+const sparse = @import("../kernels/msl/sparse.zig");
+const sampler = @import("../kernels/msl/sampler.zig");
+const sampler_par = @import("../kernels/msl/sampler_par.zig");
+const trunk = @import("../kernels/msl/trunk.zig");
+const attn = @import("../kernels/msl/attn.zig");
+const router = @import("../kernels/msl/moe_router.zig");
+const stream_compute = @import("../kernels/msl/moe_stream_compute.zig");
+const gqmv = @import("../kernels/msl/moe_gqmv.zig");
+const expert_bf16 = @import("../kernels/msl/expert_bf16.zig");
+const fp8 = @import("../kernels/msl/fp8_block.zig");
+const fp8_int8 = @import("../kernels/msl/fp8_int8.zig");
+const mtp = @import("../kernels/msl/mtp.zig");
+const mtp_dense = @import("../kernels/msl/mtp_dense.zig");
+const mtp_qmv = @import("../kernels/msl/mtp_qmv.zig");
+const verify_moe = @import("../kernels/msl/verify_moe.zig");
+const verify_qmm = @import("../kernels/msl/verify_qmm.zig");
+const affine_int8 = @import("../kernels/msl/affine_int8.zig");
+const kv_quant = @import("../kernels/msl/kv_quant.zig");
+const loop_ops = @import("../kernels/msl/loop_ops.zig");
 
 const KernelSpec = custom.KernelSpec;
 const ParamSpec = custom.ParamSpec;
@@ -647,8 +647,8 @@ const static_specs = [_]KernelSpec{
     },
     .{
         .name = "sushi_sd1_p1",
-        .header = if (custom.is_codegen) sampler.SD1_HEADER else "",
-        .source = if (custom.is_codegen) sampler.SD1_P1_SOURCE else "",
+        .header = if (custom.is_codegen) sampler_par.SD1_HEADER else "",
+        .source = if (custom.is_codegen) sampler_par.SD1_P1_SOURCE else "",
         .inputs = &.{
             .{ .name = "logits", .ty = par("T") },
             .{ .name = "fparams", .ty = fix(.float32) },
@@ -668,8 +668,8 @@ const static_specs = [_]KernelSpec{
     },
     .{
         .name = "sushi_sd1_p2",
-        .header = if (custom.is_codegen) sampler.SD1_HEADER else "",
-        .source = if (custom.is_codegen) sampler.SD1_P2_SOURCE else "",
+        .header = if (custom.is_codegen) sampler_par.SD1_HEADER else "",
+        .source = if (custom.is_codegen) sampler_par.SD1_P2_SOURCE else "",
         .inputs = &.{
             .{ .name = "logits", .ty = par("T") },
             .{ .name = "fparams", .ty = fix(.float32) },
@@ -690,8 +690,8 @@ const static_specs = [_]KernelSpec{
     },
     .{
         .name = "sushi_sd1_p3",
-        .header = if (custom.is_codegen) sampler.SD1_HEADER else "",
-        .source = if (custom.is_codegen) sampler.SD1_P3_SOURCE else "",
+        .header = if (custom.is_codegen) sampler_par.SD1_HEADER else "",
+        .source = if (custom.is_codegen) sampler_par.SD1_P3_SOURCE else "",
         .inputs = &.{
             .{ .name = "logits", .ty = par("T") },
             .{ .name = "fparams", .ty = fix(.float32) },
@@ -717,8 +717,8 @@ const static_specs = [_]KernelSpec{
     },
     .{
         .name = "sushi_sd1_p4",
-        .header = if (custom.is_codegen) sampler.SD1_HEADER else "",
-        .source = if (custom.is_codegen) sampler.SD1_P4_SOURCE else "",
+        .header = if (custom.is_codegen) sampler_par.SD1_HEADER else "",
+        .source = if (custom.is_codegen) sampler_par.SD1_P4_SOURCE else "",
         .inputs = &.{
             .{ .name = "logits", .ty = par("T") },
             .{ .name = "fparams", .ty = fix(.float32) },
@@ -742,8 +742,8 @@ const static_specs = [_]KernelSpec{
     },
     .{
         .name = "sushi_sd1_p5",
-        .header = if (custom.is_codegen) sampler.SD1_HEADER else "",
-        .source = if (custom.is_codegen) sampler.SD1_P5_SOURCE else "",
+        .header = if (custom.is_codegen) sampler_par.SD1_HEADER else "",
+        .source = if (custom.is_codegen) sampler_par.SD1_P5_SOURCE else "",
         .inputs = &.{
             .{ .name = "logits", .ty = par("T") },
             .{ .name = "fparams", .ty = fix(.float32) },
@@ -791,8 +791,8 @@ const static_specs = [_]KernelSpec{
     },
     .{
         .name = "sushi_rej_p1",
-        .header = if (custom.is_codegen) sampler.REJ_PAR_HEADER else "",
-        .source = if (custom.is_codegen) sampler.REJ_P1_SOURCE else "",
+        .header = if (custom.is_codegen) sampler_par.REJ_PAR_HEADER else "",
+        .source = if (custom.is_codegen) sampler_par.REJ_P1_SOURCE else "",
         .inputs = &.{
             .{ .name = "v_logits", .ty = par("T") },
             .{ .name = "d_logits", .ty = par("T") },
@@ -811,8 +811,8 @@ const static_specs = [_]KernelSpec{
     },
     .{
         .name = "sushi_rej_p2",
-        .header = if (custom.is_codegen) sampler.REJ_PAR_HEADER else "",
-        .source = if (custom.is_codegen) sampler.REJ_P2_SOURCE else "",
+        .header = if (custom.is_codegen) sampler_par.REJ_PAR_HEADER else "",
+        .source = if (custom.is_codegen) sampler_par.REJ_P2_SOURCE else "",
         .inputs = &.{
             .{ .name = "v_logits", .ty = par("T") },
             .{ .name = "d_logits", .ty = par("T") },
@@ -834,8 +834,8 @@ const static_specs = [_]KernelSpec{
     },
     .{
         .name = "sushi_rej_p3",
-        .header = if (custom.is_codegen) sampler.REJ_PAR_HEADER else "",
-        .source = if (custom.is_codegen) sampler.REJ_P3_SOURCE else "",
+        .header = if (custom.is_codegen) sampler_par.REJ_PAR_HEADER else "",
+        .source = if (custom.is_codegen) sampler_par.REJ_P3_SOURCE else "",
         .inputs = &.{
             .{ .name = "v_logits", .ty = par("T") },
             .{ .name = "d_logits", .ty = par("T") },
@@ -859,8 +859,8 @@ const static_specs = [_]KernelSpec{
     },
     .{
         .name = "sushi_rej_p4",
-        .header = if (custom.is_codegen) sampler.REJ_PAR_HEADER else "",
-        .source = if (custom.is_codegen) sampler.REJ_P4_SOURCE else "",
+        .header = if (custom.is_codegen) sampler_par.REJ_PAR_HEADER else "",
+        .source = if (custom.is_codegen) sampler_par.REJ_P4_SOURCE else "",
         .inputs = &.{
             .{ .name = "v_logits", .ty = par("T") },
             .{ .name = "d_logits", .ty = par("T") },
@@ -882,8 +882,8 @@ const static_specs = [_]KernelSpec{
     },
     .{
         .name = "sushi_rej_p5",
-        .header = if (custom.is_codegen) sampler.REJ_PAR_HEADER else "",
-        .source = if (custom.is_codegen) sampler.REJ_P5_SOURCE else "",
+        .header = if (custom.is_codegen) sampler_par.REJ_PAR_HEADER else "",
+        .source = if (custom.is_codegen) sampler_par.REJ_P5_SOURCE else "",
         .inputs = &.{
             .{ .name = "v_logits", .ty = par("T") },
             .{ .name = "d_logits", .ty = par("T") },

@@ -9,7 +9,7 @@
 //! `MtpHeadRef`.
 
 const arch_config = @import("arch/config.zig");
-const shared_msl = @import("kernels/shared_msl.zig");
+const msl = @import("kernels/msl/mtp.zig");
 const std = @import("std");
 const mlx = @import("mlx.zig");
 const mrope = @import("mrope.zig");
@@ -1144,18 +1144,18 @@ pub const MropeContext = mrope.PositionContext;
 // above every number, -0.0 == +0.0). Real values never map to 0, so the
 // zero-initialized empty slots below can never be selected while a
 // simdgroup still has real candidates (guaranteed by rows >= TILES*TG).
-pub const TOP32_ORDINAL_HEADER = shared_msl.mtp.TOP32_ORDINAL_HEADER;
+pub const TOP32_ORDINAL_HEADER = msl.TOP32_ORDINAL_HEADER;
 
 // Stage 1: TILES threadgroups partition [0, RC); each emits its local top 32
 // as (ordinal, index) pairs — TILES * 32 candidates. Selection is 32 rounds
 // of simd_max over per-thread slots with a `taken` bitmask (hence the
 // PER_THREAD <= 32 static_assert), then one simdgroup reduces the
 // threadgroup's per-simd lists the same way.
-pub const TOP32_PARTIAL_SRC = shared_msl.mtp.TOP32_PARTIAL_SRC;
+pub const TOP32_PARTIAL_SRC = msl.TOP32_PARTIAL_SRC;
 
 // Stage 2: one threadgroup reduces the TILES*32 candidates to the final 32
 // ids (written ascending by (value, index) — consumers are order-blind).
-pub const TOP32_FINAL_SRC = shared_msl.mtp.TOP32_FINAL_SRC;
+pub const TOP32_FINAL_SRC = msl.TOP32_FINAL_SRC;
 
 const TOP32_K: c_int = 32;
 const TOP32_TG: c_int = 256;

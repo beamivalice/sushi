@@ -4,10 +4,9 @@
 
 const std = @import("std");
 const custom = @import("../tensor/metallib_custom.zig");
-const shared_msl = @import("../kernels/shared_msl.zig");
 const msl = @import("msl.zig");
-const metal_def = shared_msl.metal_def;
-const hck = shared_msl.hc;
+const metal_def = @import("../kernels/msl/metal_def.zig");
+const hck = @import("../kernels/msl/hc.zig");
 const qat = msl.qat;
 const k = msl.k;
 const mj = msl.mj;

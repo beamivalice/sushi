@@ -1,7 +1,7 @@
 // Kernels, scalar/table helpers, and dispatch telemetry extracted from trunk.zig.
 
 const std = @import("std");
-const shared_msl = @import("kernels/shared_msl.zig");
+const msl = @import("kernels/msl/trunk.zig");
 const mtp_mod = @import("mtp.zig");
 const mlx = @import("mlx.zig");
 const mrope = @import("mrope.zig");
@@ -47,7 +47,7 @@ const ModelConfig = model_mod.ModelConfig;
 //     written — a partial accept reads index `accepted <= T-2` (index `T-1` would
 //     be a full accept, which keeps `state_out` via the normal flow), saving one
 //     full recurrent state matrix per layer and avoiding a redundant global write.
-pub const gdnKernelSource = shared_msl.trunk.gdnKernelSource;
+pub const gdnKernelSource = msl.gdnKernelSource;
 
 /// One compiled kernel per (vectorized, capture_seq) pair. Each comptime
 /// instantiation gets its own cache slot; the Metal name must differ per
@@ -254,12 +254,12 @@ pub fn ropeAngleRows(
     return flat;
 }
 
-pub const GDN_KERNEL_HEADER = shared_msl.trunk.GDN_KERNEL_HEADER;
+pub const GDN_KERNEL_HEADER = msl.GDN_KERNEL_HEADER;
 
 // ── Fused SwiGLU: silu(gate) * up in one dispatch ──
 // Exact bit-level lookup over all 65536 bf16/f16 sigmoid patterns (128 KB resident),
 // matching the 3-op sigmoid+multiply+multiply chain bit-for-bit.
-pub const SWIGLU_SOURCE = shared_msl.trunk.SWIGLU_SOURCE;
+pub const SWIGLU_SOURCE = msl.SWIGLU_SOURCE;
 
 /// The sigmoid of every 16-bit pattern of `dt`, made once a process on each side: an array belongs to the side that
 /// made it (MLX's streams or the engine's). Shares one `SideCache` with `affine_int8_nax` so Cooler pre-warm and

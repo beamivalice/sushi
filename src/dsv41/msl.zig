@@ -1,9 +1,8 @@
 //! Pure leaf containing DSv4.1 MSL kernel source constants.
-//! Imports ONLY `std` and `../kernels/shared_msl.zig`.
+//! Imports ONLY `std` and `../kernels/msl/{metal_def,hc}.zig`.
 const std = @import("std");
-const shared_msl = @import("../kernels/shared_msl.zig");
-const metal_def = shared_msl.metal_def;
-const hck = shared_msl.hc;
+const metal_def = @import("../kernels/msl/metal_def.zig");
+const hck = @import("../kernels/msl/hc.zig");
 
 // ── src/dsv41/dsv41_kernels.zig ──
 pub const k = struct {
