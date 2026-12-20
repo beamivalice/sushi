@@ -16,6 +16,7 @@
 //! MLX-free and arch-free; zero heap allocation after `create`.
 
 const std = @import("std");
+const builtin = @import("builtin");
 pub const types = @import("types.zig");
 pub const pool = @import("pool.zig");
 pub const store = @import("store.zig");
@@ -102,6 +103,9 @@ pub const Manager = struct {
     ring: window.Ring,
     gov: *governor_mod.Governor,
     slots: []SlotState,
+    // Under mu, invalidates background plans located before a rollback of this slot and layer.
+    layer_trunc_epoch: []u64,
+    test_before_bg_dispatch: if (builtin.is_test) ?*const fn (*Manager) Error!void else void = if (builtin.is_test) null else {},
     mu: std.Io.Mutex = .init,
     flush_cv: std.Io.Condition = .init,
     flush_inflight: u32 = 0,
@@ -118,6 +122,10 @@ pub const Manager = struct {
     miss_used: []bool,
     miss_indices: []u32,
     flush_errors: std.atomic.Value(u64) = .init(0),
+
+    fn truncEpochIdx(self: *const Manager, req_slot: u8, layer: u8) usize {
+        return @as(usize, req_slot) * self.layers + layer;
+    }
 
     fn io() std.Io {
         return std.Io.Threaded.global_single_threaded.io();
@@ -151,6 +159,9 @@ pub const Manager = struct {
         const slots = try gpa.alloc(SlotState, opts.max_slots);
         errdefer gpa.free(slots);
         @memset(slots, .{});
+        const layer_trunc_epoch = try gpa.alloc(u64, @as(usize, opts.max_slots) * opts.geometry.offloaded_layers);
+        errdefer gpa.free(layer_trunc_epoch);
+        @memset(layer_trunc_epoch, 0);
         const reqs = try gpa.alloc(io_engine.ReadReq, max_fetch);
         errdefer gpa.free(reqs);
         const crcs = try gpa.alloc(u32, max_fetch);
@@ -172,6 +183,7 @@ pub const Manager = struct {
             .ring = undefined,
             .gov = gov,
             .slots = slots,
+            .layer_trunc_epoch = layer_trunc_epoch,
             .reqs = reqs,
             .miss_crc = crcs,
             .miss_slab = miss_slab,
@@ -209,6 +221,7 @@ pub const Manager = struct {
         self.pool.deinit();
         self.st.close();
         const gpa = self.gpa;
+        gpa.free(self.layer_trunc_epoch);
         gpa.free(self.slots);
         gpa.free(self.reqs);
         gpa.free(self.miss_crc);
@@ -454,6 +467,7 @@ pub const Manager = struct {
         req_slot: u8,
         layer: u8,
         gen: u32,
+        trunc_epoch: u64,
         plan: []const BgPlanItem,
         runs: []const BgRunSpan,
         hits: std.atomic.Value(u32) = .init(0),
@@ -480,6 +494,17 @@ pub const Manager = struct {
             var i: usize = 0;
             while (i < items.len and !self.stop.load(.acquire)) {
                 var run_n: usize = 0;
+                // Rollback must either cancel this plan or see its pinned slabs during invalidation.
+                const io_ = io();
+                m.mu.lockUncancelable(io_);
+                const slot = &m.slots[self.req_slot];
+                if (!slot.active or slot.closing or slot.gen != self.gen or
+                    m.layer_trunc_epoch[m.truncEpochIdx(self.req_slot, self.layer)] != self.trunc_epoch)
+                {
+                    m.mu.unlock(io_);
+                    self.stop.store(true, .release);
+                    return;
+                }
                 while (i < items.len and run_n < run_reqs.len) {
                     const item = items[i];
                     i += 1;
@@ -489,6 +514,7 @@ pub const Manager = struct {
                             self.stop.store(true, .release);
                             break;
                         }
+                        m.mu.unlock(io_);
                         for (run_slabs[0..run_n]) |s| m.pool.fillFailed(s);
                         self.io_err.store(true, .release);
                         self.stop.store(true, .release);
@@ -510,6 +536,7 @@ pub const Manager = struct {
                     run_crcs[run_n] = item.crc;
                     run_n += 1;
                 }
+                m.mu.unlock(io_);
                 if (run_n > 0) {
                     if (!m.engine.readRunDirectBg(run_reqs[0..run_n])) {
                         for (run_slabs[0..run_n]) |s| m.pool.fillFailed(s);
@@ -527,11 +554,13 @@ pub const Manager = struct {
                             }
                         }
                     }
+                    var misses: u32 = 0;
                     for (run_slabs[0..run_n]) |s| {
                         m.pool.fillDone(s);
+                        if (!m.pool.isStale(s)) misses += 1;
                         m.pool.unpinSlab(s);
                     }
-                    _ = self.misses.fetchAdd(@intCast(run_n), .monotonic);
+                    _ = self.misses.fetchAdd(misses, .monotonic);
                 }
             }
         }
@@ -541,6 +570,7 @@ pub const Manager = struct {
     /// while a P0 read is in flight. Runs across up to `bg_max_workers` (QD=4) coalesced `preadv` runs without
     /// ever acquiring `fetch_mu` or P0's `io_engine.part_mu`, checking the governor before every run.
     pub fn prefetch(self: *Manager, req_slot: u8, layer: u8, pages: []const u32) Error!FetchResult {
+        if (layer >= self.layers) return error.InvalidSlot;
         const gen = try self.beginRead(req_slot);
         defer self.endRead();
         const tl_on = timeline.enabled();
@@ -587,7 +617,13 @@ pub const Manager = struct {
             // Locate all candidate misses in one short `self.mu` hold.
             var n_located: usize = 0;
             self.mu.lockUncancelable(io_);
-            if (self.slots[req_slot].delta) |d| {
+            const s = &self.slots[req_slot];
+            if (!s.active or s.closing or s.gen != gen) {
+                self.mu.unlock(io_);
+                return error.SlotInactive;
+            }
+            const trunc_epoch = self.layer_trunc_epoch[self.truncEpochIdx(req_slot, layer)];
+            if (s.delta) |d| {
                 for (plan_buf[0..n_plan]) |item| {
                     if (d.locate(layer, item.page)) |l| {
                         plan_buf[n_located] = .{ .page = item.page, .fd = l.fd, .offset = l.offset, .crc = l.crc };
@@ -626,9 +662,13 @@ pub const Manager = struct {
                 .req_slot = req_slot,
                 .layer = layer,
                 .gen = gen,
+                .trunc_epoch = trunc_epoch,
                 .plan = plan_buf[0..n_located],
                 .runs = run_buf[0..n_runs],
             };
+            if (builtin.is_test) {
+                if (self.test_before_bg_dispatch) |hook| try hook(self);
+            }
             self.engine.runBgParts(n_runs, &bg_ctx, BgParallelCtx.runPart);
             total.hits += bg_ctx.hits.load(.monotonic);
             total.misses += bg_ctx.misses.load(.monotonic);
@@ -825,6 +865,8 @@ pub const Manager = struct {
         defer self.mu.unlock(io_);
         const s = &self.slots[req_slot];
         if (!s.active or s.closing) return error.SlotInactive;
+        const base = self.truncEpochIdx(req_slot, 0);
+        for (0..self.layers) |l| self.layer_trunc_epoch[base + l] +%= 1;
         const dropped = self.pool.invalidateFromPage(req_slot, s.gen, keep_pages);
         const cleared = s.delta.?.truncate(keep_pages);
         if (cleared > 0) self.pool.noteSpecUnacceptedWriteBytes(@as(u64, cleared) * self.pool.page_bytes);
@@ -835,12 +877,14 @@ pub const Manager = struct {
     /// `page_id >= keep_pages`, leaving every other layer on `req_slot` completely untouched (critical when layers
     /// on the same request slot have different `page_tokens`, e.g. quantized trunk vs BF16 MTP).
     pub fn truncateLayer(self: *Manager, req_slot: u8, layer: u8, keep_pages: u32) Error!u32 {
+        if (layer >= self.layers) return error.InvalidSlot;
         if (req_slot >= self.slots.len) return error.InvalidSlot;
         const io_ = io();
         self.mu.lockUncancelable(io_);
         defer self.mu.unlock(io_);
         const s = &self.slots[req_slot];
         if (!s.active or s.closing) return error.SlotInactive;
+        self.layer_trunc_epoch[self.truncEpochIdx(req_slot, layer)] +%= 1;
         const dropped = self.pool.invalidateFromPageLayer(req_slot, s.gen, layer, keep_pages);
         const cleared = s.delta.?.truncateLayer(layer, keep_pages);
         if (cleared > 0) self.pool.noteSpecUnacceptedWriteBytes(@as(u64, cleared) * self.pool.page_bytes);
@@ -867,12 +911,16 @@ pub const Manager = struct {
         self.flush_mu.lockUncancelable(io_);
         defer self.flush_mu.unlock(io_);
         var d: *store.Delta = undefined;
+        var p: u32 = undefined;
         {
             self.mu.lockUncancelable(io_);
             defer self.mu.unlock(io_);
             const s = &self.slots[req_slot];
             if (!s.active or s.closing or s.gen != gen or s.delta == null) return error.SlotInactive;
             d = s.delta.?;
+            p = @max(first_page, d.layerBaseLimit(layer));
+            self.layer_trunc_epoch[self.truncEpochIdx(req_slot, layer)] +%= 1;
+            _ = self.pool.invalidateFromPageLayer(req_slot, gen, layer, p);
             self.flush_inflight += 1;
         }
         defer {
@@ -881,8 +929,6 @@ pub const Manager = struct {
             self.flush_cv.broadcast(io_);
             self.mu.unlock(io_);
         }
-        var p: u32 = @max(first_page, d.layerBaseLimit(layer));
-        _ = self.pool.invalidateFromPageLayer(req_slot, gen, layer, p);
         var written_bytes: u64 = 0;
         var pages: [64][]const u8 = undefined;
         var crcs: [64]u32 = undefined;
@@ -894,6 +940,8 @@ pub const Manager = struct {
             const res = d.appendPages(pages[0..n], &crcs, true) catch return error.IoFailed;
             if (res.written == 0) return error.IoFailed;
             self.mu.lockUncancelable(io_);
+            self.layer_trunc_epoch[self.truncEpochIdx(req_slot, layer)] +%= 1;
+            _ = self.pool.invalidateFromPageLayer(req_slot, gen, layer, p);
             for (0..res.written) |i| d.commit(layer, p + @as(u32, @intCast(i)), res.first_file_idx + @as(u32, @intCast(i)), crcs[i]);
             self.mu.unlock(io_);
             p += @intCast(res.written);
@@ -1878,6 +1926,8 @@ test "manager: truncateLayer drops only the targeted layer while preserving othe
     try writeTailPages(m, 0, 0, 0, 10, 1);
     try writeTailPages(m, 0, 1, 0, 20, 1);
     try testing.expect(m.flushAll(5000));
+    try expectError(error.InvalidSlot, m.prefetch(0, 2, &.{5}));
+    try expectError(error.InvalidSlot, m.truncateLayer(0, 2, 5));
     // Truncate ONLY layer 0 from page 5 onward.
     const dropped = try m.truncateLayer(0, 0, 5);
     try testing.expectEqual(@as(u32, 5), dropped);
@@ -2020,4 +2070,52 @@ test "kv_offload timeline trace emits valid P0 pread, P1 prefetch/skip, P2 flush
     try testing.expect(std.mem.indexOf(u8, data, "\"event\":\"mem.kv_pool\"") != null);
     try testing.expect(std.mem.indexOf(u8, data, "\"pf_hit\":2") != null);
     try testing.expect(std.mem.indexOf(u8, data, "\"pf_issued\":2") != null);
+}
+
+fn checkPrefetchRollback(full: bool) !void {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var rb: [std.fs.max_path_bytes]u8 = undefined;
+    var gov: governor_mod.Governor = .{};
+    const m = try Manager.create(testing.allocator, testOptions(try tmpRoot(&tmp, &rb), &gov, 48));
+    defer m.destroy();
+    try m.beginRequest(1, 7, null);
+    try writeTailPages(m, 1, 0, 0, 4, 1);
+    try testing.expect(m.flushAll(5000));
+    const seed: [page_bytes]u8 = @splat(42);
+    _ = try m.hydrateFrozenLayer(1, 1, 4, &.{&seed});
+
+    // Force rollback after locate and before the first slab acquisition.
+    const Rollback = struct {
+        fn all(manager: *Manager) Error!void {
+            _ = try manager.truncate(1, 1);
+        }
+        fn one(manager: *Manager) Error!void {
+            _ = try manager.truncateLayer(1, 1, 1);
+        }
+    };
+    m.test_before_bg_dispatch = if (full) Rollback.all else Rollback.one;
+    const pages = [_]u32{ 1, 2, 3 };
+    const result = try m.prefetch(1, 1, &pages);
+    var dst: [page_bytes]u8 = undefined;
+    var resident: [pages.len]bool = undefined;
+    _ = m.pool.residentBatch(1, 7, 1, &pages, &resident);
+    for (pages, resident) |page, present| {
+        try testing.expectEqual(Hydrated.absent, try m.hydrateBoundary(1, 1, page, &dst));
+        try testing.expect(!present);
+        try testing.expectEqual(if (full) Hydrated.absent else Hydrated.pool, try m.hydrateBoundary(1, 0, page, &dst));
+    }
+    try testing.expectEqual(Hydrated.disk, try m.hydrateBoundary(1, 1, 0, &dst));
+    try testing.expectEqualSlices(u8, &seed, &dst);
+    try testing.expectEqual(0, result.misses);
+    try testing.expect(!result.busy);
+    try m.pool.verify();
+}
+
+test "kv_offload: prefetch paused before acquirePrefetch drops stale pages after truncateLayer" {
+    try checkPrefetchRollback(false);
+}
+
+test "kv_offload: prefetch racing with full truncate never re-inserts invalidated pages" {
+    try checkPrefetchRollback(true);
 }

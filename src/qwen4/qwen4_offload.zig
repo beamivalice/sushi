@@ -901,33 +901,35 @@ pub const Runtime = struct {
         self.flushDeferredSealsForSlot(req_slot, null, null, commit_entry == null);
         // The manager closes the delta and its base even if committing fails.
         defer self.setKvpPin(req_slot, null);
-        const bytes = try self.manager.endRequest(req_slot, commit_entry);
-        const old_trunk_key = self.slot_keys[req_slot];
-        const old_mtp_key = self.mtp_keys[req_slot];
-        for (&self.pending_mtp_pairs) |*p| {
-            if ((old_trunk_key != 0 and p.trunk_key == old_trunk_key) or
-                (old_mtp_key != 0 and p.mtp_key == old_mtp_key))
-            {
-                p.* = .{};
-            }
-        }
-        self.slot_active[req_slot] = false;
-        self.slot_keys[req_slot] = 0;
-        self.mtp_keys[req_slot] = 0;
-        self.bound_mask[req_slot] = 0;
-        self.slot_teardown_census[req_slot] = null;
-        self.last_decode_layer[req_slot] = std.math.maxInt(u8);
-        if (self.last_trunk_slot == req_slot) self.last_trunk_slot = null;
-        if (self.allow_direct_lut and !self.direct_lut_active.load(.acquire) and self.manager.pool.occupiedCount() == 0) {
-            var any_active = false;
-            for (0..self.max_slots) |i| {
-                if (self.slot_active[i]) {
-                    any_active = true;
-                    break;
+        defer {
+            const old_trunk_key = self.slot_keys[req_slot];
+            const old_mtp_key = self.mtp_keys[req_slot];
+            for (&self.pending_mtp_pairs) |*p| {
+                if ((old_trunk_key != 0 and p.trunk_key == old_trunk_key) or
+                    (old_mtp_key != 0 and p.mtp_key == old_mtp_key))
+                {
+                    p.* = .{};
                 }
             }
-            if (!any_active) self.direct_lut_active.store(true, .release);
+            self.slot_active[req_slot] = false;
+            self.slot_keys[req_slot] = 0;
+            self.mtp_keys[req_slot] = 0;
+            self.bound_mask[req_slot] = 0;
+            self.slot_teardown_census[req_slot] = null;
+            self.last_decode_layer[req_slot] = std.math.maxInt(u8);
+            if (self.last_trunk_slot == req_slot) self.last_trunk_slot = null;
+            if (self.allow_direct_lut and !self.direct_lut_active.load(.acquire) and self.manager.pool.occupiedCount() == 0) {
+                var any_active = false;
+                for (0..self.max_slots) |i| {
+                    if (self.slot_active[i]) {
+                        any_active = true;
+                        break;
+                    }
+                }
+                if (!any_active) self.direct_lut_active.store(true, .release);
+            }
         }
+        const bytes = try self.manager.endRequest(req_slot, commit_entry);
         if (self.ctr.jobs_resolved.load(.acquire) > 0 or self.ctr.direct_lut_hits.load(.acquire) > 0) self.logTelemetryWithCensus("req", live_census);
         return bytes;
     }
