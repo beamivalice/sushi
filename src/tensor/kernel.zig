@@ -123,8 +123,6 @@ pub const Def = struct {
     recent: [recent_slots]Recent = undefined,
     recent_count: u8 = 0,
     recent_next: u8 = 0,
-    /// MLX's kernel of the same source, made when a kernel of the engine's own first launches on MLX's side.
-    twin: ?*anyopaque = null,
 
     pub fn create(name: []const u8, inputs: []const []const u8, outputs: []const []const u8, source: []const u8, header: []const u8, ensure_row_contiguous: bool, atomic_outputs: bool) !*Def {
         const d = try gpa.create(Def);

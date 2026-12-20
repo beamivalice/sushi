@@ -2684,11 +2684,11 @@ test "exl3 a novel row count does not compile another sorted GEMM" {
         defer _ = mlx.mlx_array_free(x_arr);
         const eid_a = mlx.mlx_array_new_data(eids.ptr, &[_]c_int{@intCast(n)}, 1, .uint32);
         defer _ = mlx.mlx_array_free(eid_a);
-        const built = mlx.engine.pipelinesMade();
+        const built = mlx.engine.pipelinesMade().count;
         const y = try kernels.innerGemmSorted(s, x_arr, tr, eid_a);
         try mlx.check(mlx.mlx_array_eval(y));
         _ = mlx.mlx_array_free(y);
-        if (ci > 0) try t.expectEqual(built, mlx.engine.pipelinesMade());
+        if (ci > 0) try t.expectEqual(built, mlx.engine.pipelinesMade().count);
     }
 }
 

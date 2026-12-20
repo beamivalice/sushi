@@ -1146,14 +1146,13 @@ test "tensor api: null/non-Cooler guards, unary/binary promotion, floor_divide, 
     const was_en = mlx.engine.enabled;
     defer test_support.restoreEngine(was_en);
 
-    // Build a genuine non-Cooler MLX array before entering Cooler scope.
-    mlx.engine.enabled = false;
-    const mlx_raw = blk: {
+    // Build a small Cooler u8 array for metadata and prefix_compat checks.
+    const u8_one = blk: {
         const v = [_]u8{7};
         break :blk try mlx.newData(&v, &.{1}, .uint8);
     };
-    defer _ = mlx.mlx_array_free(mlx_raw);
-    try testing.expect(!api.isOurs(mlx_raw));
+    defer _ = mlx.mlx_array_free(u8_one);
+    try testing.expect(api.isOurs(u8_one));
 
     mlx.engine.enabled = true;
     const es = api.stream();
@@ -1164,18 +1163,13 @@ test "tensor api: null/non-Cooler guards, unary/binary promotion, floor_divide, 
         api.engine.trim();
     }
 
-    // 1. Null and non-Cooler boundary safety.
+    // 1. Null boundary safety.
     try testing.expectEqual(@as(usize, 0), api.getShape(api.none).len);
     try testing.expectEqual(@as(usize, 0), api.ndim(api.none));
     try testing.expectEqual(@as(usize, 0), api.size(api.none));
     try testing.expect(!api.isAvailable(api.none));
-    try testing.expect(!api.isAvailable(mlx_raw));
     try expectError(error.TensorNull, api.eval(api.none));
     try expectError(error.TensorNull, api.data(f32, api.none));
-    try expectError(error.TensorUnsupported, api.eval(mlx_raw));
-    try expectError(error.TensorUnsupported, api.evalAll(&.{ api.none, mlx_raw }));
-    try expectError(error.TensorUnsupported, api.asyncEval(&.{ api.none, mlx_raw }));
-    try expectError(error.TensorUnsupported, api.data(u8, mlx_raw));
     try api.evalAll(&.{api.none});
     try api.asyncEval(&.{api.none});
 
@@ -1258,7 +1252,7 @@ test "tensor api: null/non-Cooler guards, unary/binary promotion, floor_divide, 
     try testing.expectEqual(@as(usize, 0), api.getShape(sum_drop).len);
     try testing.expectEqualSlices(i32, &.{1}, try api.data(i32, sum_drop));
 
-    // 6. fastRope validation and set self-assignment / copy / partial config refusal.
+    // 6. fastRope validation and set self-assignment / copy.
     try expectError(error.TensorUnsupported, api.fastRope(f_a, 2, false, null, 1.0, 0, api.none));
     try expectError(error.TensorUnsupported, api.fastRope(f_a, 2, false, 10000.0, 1.0, 0, f_b));
     try expectError(error.TensorShape, api.fastRope(f_a, 0, false, 10000.0, 1.0, 0, api.none));
@@ -1268,32 +1262,25 @@ test "tensor api: null/non-Cooler guards, unary/binary promotion, floor_divide, 
     try api.set(&self_arr, self_arr);
     try testing.expectEqualSlices(f32, &.{ -7.0, 7.0 }, try api.data(f32, self_arr));
 
-    var partial_cfg: api.KernelConfig = .{ .partial = true };
-    var dummy_out: [1]api.Arr = .{api.none};
-    try expectError(error.TensorUnsupported, api.launch(undefined, &.{}, &partial_cfg, &dummy_out));
-    try expectError(error.TensorUnsupported, api.launchInto(undefined, &.{}, &partial_cfg, api.none));
-    try expectError(error.TensorUnsupported, api.launchInPlace(undefined, &.{}, &partial_cfg, &.{}));
-    try expectError(error.TensorUnsupported, api.launchCounted(undefined, &.{}, &partial_cfg, &dummy_out));
-
-    // 7. prefix_compat error-latch clearing/preservation and boundary array metadata (null + foreign MLX).
+    // 7. prefix_compat error-latch clearing/preservation and boundary array metadata.
     try testing.expectEqual(@as(usize, 0), api.getShape(api.none).len);
     try testing.expectEqual(@as(usize, 0), api.ndim(api.none));
     try testing.expectEqual(api.Dtype.float32, api.dtype(api.none));
     try testing.expectEqual(@as(usize, 0), api.size(api.none));
     try testing.expectEqual(@as(usize, 0), api.itemsize(api.none));
-    try testing.expectEqualSlices(c_int, &.{1}, api.getShape(mlx_raw));
-    try testing.expectEqual(@as(usize, 1), api.ndim(mlx_raw));
-    try testing.expectEqual(api.Dtype.uint8, api.dtype(mlx_raw));
-    try testing.expectEqual(@as(usize, 1), api.size(mlx_raw));
-    try testing.expectEqual(@as(usize, 1), api.itemsize(mlx_raw));
+    try testing.expectEqualSlices(c_int, &.{1}, api.getShape(u8_one));
+    try testing.expectEqual(@as(usize, 1), api.ndim(u8_one));
+    try testing.expectEqual(api.Dtype.uint8, api.dtype(u8_one));
+    try testing.expectEqual(@as(usize, 1), api.size(u8_one));
+    try testing.expectEqual(@as(usize, 1), api.itemsize(u8_one));
 
     const P = api.prefix_compat;
     try testing.expectEqual(@as(usize, 0), P.getShape(api.none).len);
     try testing.expectEqual(@as(usize, 0), P.mlx_array_size(api.none));
     try testing.expectEqual(api.Dtype.float32, P.mlx_array_dtype(api.none));
-    try testing.expectEqual(api.Dtype.uint8, P.mlx_array_dtype(mlx_raw));
-    try testing.expectEqualSlices(c_int, &.{1}, P.getShape(mlx_raw));
-    try testing.expectEqual(@as(usize, 1), P.mlx_array_size(mlx_raw));
+    try testing.expectEqual(api.Dtype.uint8, P.mlx_array_dtype(u8_one));
+    try testing.expectEqualSlices(c_int, &.{1}, P.getShape(u8_one));
+    try testing.expectEqual(@as(usize, 1), P.mlx_array_size(u8_one));
     try testing.expectEqual(mlx.memoryRefusals(), P.memoryRefusals());
 
     try testing.expect(!P.errorPending());

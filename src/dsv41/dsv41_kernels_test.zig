@@ -2095,7 +2095,7 @@ test "dsv41 kernels: a new row count, pick count, split count or context width c
         var seen: u64 = 0;
         // The first size builds the arm's pipelines; every later size must reuse them.
         for ([_]usize{ 9, 12, 13, 20 }, 0..) |n, i| {
-            const before = mlx.engine.pipelinesMade();
+            const before = mlx.engine.pipelinesMade().count;
             const out = switch (arm) {
                 .rope => try ropeTail(&sc, try randn(&sc, &.{ ci(n), 4, 128 }, .bfloat16, 1, 1.0), freqs, try positions(&sc, 9, n, 1), 64, false, .none, null),
                 .rope_qat => try ropeTail(&sc, try randn(&sc, &.{ ci(n), 128 }, .bfloat16, 2, 1.0), freqs, try positions(&sc, 9, n, 1), 64, false, .fp4_e4m3, null),
@@ -2113,8 +2113,9 @@ test "dsv41 kernels: a new row count, pick count, split count or context width c
                 },
             };
             try mlx.check(mlx.mlx_array_eval(out));
-            if (i == 0) seen = mlx.engine.pipelinesMade() - before else if (mlx.engine.pipelinesMade() != before) {
-                std.debug.print("{t} at size {d} built {d} pipelines after the first size's {d}\n", .{ arm, n, mlx.engine.pipelinesMade() - before, seen });
+            const after = mlx.engine.pipelinesMade().count;
+            if (i == 0) seen = after - before else if (after != before) {
+                std.debug.print("{t} at size {d} built {d} pipelines after the first size's {d}\n", .{ arm, n, after - before, seen });
                 return error.KernelRebuilt;
             }
         }
