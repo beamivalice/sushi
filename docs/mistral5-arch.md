@@ -11,9 +11,9 @@ Index: [AGENTS.md](../AGENTS.md#docs-index). Related: [pack-format](pack-format.
 - **Registry (`src/arch/registry.zig`):** `mistral5`, `model_types = { "mistral5", "mistral_large5" }`, `gate_rank = 6`, `guest = false`, `metallib = src/mistral5/metallib.zig`, `config = src/mistral5/mistral5_config.zig`.
 - **Published Pack Aliases (`src/mistral5/arch.zig`):**
   - `nemochonk-nano:2bpw` — `beamster/NemoChonk-Nano-95B-A7B-Preview-Sushi-STQ-2bpw` (`32 GB` tier/rec, streamed)
-  - `nemochonk-nano:fast6` *(default)* — `beamster/NemoChonk-Nano-95B-A7B-Preview-Sushi` (`64 GB` tier/rec, streamed)
+  - `nemochonk-nano:lossless` *(default)* — `beamster/NemoChonk-Nano-95B-A7B-Preview-Sushi` (`64 GB` tier/rec, streamed)
   - `nemochonk-flash:2.4bpw` — `beamster/NemoChonk-Flash-422B-A24B-Preview-Sushi-STQ-2.4bpw` (`128 GB` tier/rec, streamed)
-  - `nemochonk-flash:fast6` *(default)* — `beamster/NemoChonk-Flash-422B-A24B-Preview-Sushi` (`128 GB` tier / `256 GB` rec, streamed)
+  - `nemochonk-flash:lossless` *(default)* — `beamster/NemoChonk-Flash-422B-A24B-Preview-Sushi` (`128 GB` tier / `256 GB` rec, streamed)
 - **Defaults (`serveDefaults`):** `.ram_budget = true`; `--expert-cache-bias` supports `low` (`0.05`), `medium` (`0.15`), `high` (`0.35`), `max` (`1.0`) plus `auto` (`cache_bias_auto = true`, disabled on `hybrid_probe`).
 
 ---
@@ -72,7 +72,7 @@ Mistral 5 checkpoints use consolidated Megatron-style sublayer indexing (`params
 | Pack Format | `expert_format` | `trunk_codec` | `output_codec` / `embedding_codec` | `vision_codec` |
 |---|---|---|---|---|
 | Raw upstream | `mxfp4` (dense) | `mxfp8` (Nano) / `bf16` (Flash) | `bf16` | `bf16` |
-| `mistral5_lossless_v1` (`fast6`) | `mxfp4` (ragged) | `fast6_g1` (default) or `fast8` | `fast8` (default), `bf16`, or `fast6_g1` | `fast8` (`bento` default) or `bf16` (omitted-field fallback) |
+| `mistral5_lossless_v1` (`lossless`) | `mxfp4` (ragged) | `fast6_g1` (default) or `fast8` | `fast8` (default), `bf16`, or `fast6_g1` | `fast8` (`bento` default) or `bf16` (omitted-field fallback) |
 | `mistral5_stq_v1` (`2bpw`/`2.4bpw`) | `pair1` (W16 `pair_major`) | `fast6_g1` (default) or `fast8` | `fast8` (default), `bf16`, or `fast6_g1` | `fast8` (`bento` default) or `bf16` (omitted-field fallback) |
 
 - `FAST6-G1` packs weights as INT32 + F32 scales (`fast6_dense.zig`), supports shared multi-projection dispatch (`fast6.linearShared`) and fused H128 rotation / pre-quantization in `mistral5_forward.zig`. When `shared` and `shortcut` alias the same unrotated `.fast6_g1`/`.fast8` tensor (Flash MTP), `canShareExpertInput` deduplicates `rotateA16Rows`/`quantizeRowsG1` via `projections()`.

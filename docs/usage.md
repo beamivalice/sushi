@@ -40,9 +40,9 @@ Browser downloads are quarantined; clear with `xattr -dr com.apple.quarantine su
 | `hy4-flash:2.25bpw` | `Hy4-Flash-Sushi-STQ-2.25bpw` | 64 GB | 48 GB (streamed) |
 | `hy4-flash` (`:4bpw`*) | `Hy4-Flash-Sushi-STQ-4bpw` | 96 GB | 96 GB |
 | `nemochonk-nano:2bpw` | `NemoChonk-Nano-95B-A7B-Preview-Sushi-STQ-2bpw` | 32 GB (streamed; resident 48 GB+) | 32 GB |
-| `nemochonk-nano` (`:fast6`*) | `NemoChonk-Nano-95B-A7B-Preview-Sushi` | 64 GB | 64 GB |
+| `nemochonk-nano` (`:lossless`*) | `NemoChonk-Nano-95B-A7B-Preview-Sushi` | 64 GB | 64 GB |
 | `nemochonk-flash:2.4bpw` | `NemoChonk-Flash-422B-A24B-Preview-Sushi-STQ-2.4bpw` | 128 GB (streamed; resident 192 GB+) | 128 GB |
-| `nemochonk-flash` (`:fast6`*) | `NemoChonk-Flash-422B-A24B-Preview-Sushi` | 128 GB (streamed; resident 256 GB+) | 256 GB |
+| `nemochonk-flash` (`:lossless`*) | `NemoChonk-Flash-422B-A24B-Preview-Sushi` | 128 GB (streamed; resident 256 GB+) | 256 GB |
 
 Download sizes include SSD-only tables (Qwen n-gram PLE, DeepSeek's 189 GiB Engram, Hy4-Flash Engram) that stay on disk and are never loaded into GPU RAM. Offline, `sushi list` shows only local models. Step-5 (`step5_vl`) is experimental with no published STQ pack yet ([step5-arch](step5-arch.md)), and MiMo-V2.6-Flash (`mimo_v2`) is unsupported (existing local packs still load, and explicit `sushi pull beamster/<repo>` still works), so neither has pull aliases or recommendations.
 
@@ -148,7 +148,7 @@ Images, video, 8-bit KV, and DFlash2 are on by default (up to `4` concurrent req
 
 ### Mistral 5 / NemoChonk (Nano-95B & Flash-422B)
 
-Apache-2.0 packs with a FAST6-G1 dense trunk, FAST8 embeddings/head/30-layer Pixtral vision tower, and either STQ `PAIR1` (`:2bpw` / `:2.4bpw`) or dead-pruned `MXFP4` (`:fast6`, default tag) experts. All four run on Sushi Cooler with MTP on by default, FP8 DSA KV cache (`--kv-quant 8` only), SSD expert streaming (vision stays on while streaming), and `--kv-offload on`.
+Apache-2.0 packs with a FAST6-G1 dense trunk, FAST8 embeddings/head/30-layer Pixtral vision tower, and either STQ `PAIR1` (`:2bpw` / `:2.4bpw`) or dead-pruned `MXFP4` (`:lossless`, default tag) experts. All four run on Sushi Cooler with MTP on by default, FP8 DSA KV cache (`--kv-quant 8` only), SSD expert streaming (vision stays on while streaming), and `--kv-offload on`.
 
 ```bash
 # Nano-95B STQ-2bpw — 26.99 GiB on disk (32 GB streamed; resident on 48 GB or 36 GB --no-vision)
