@@ -439,7 +439,6 @@ pub fn Checked(comptime surface: Surface) type {
             const n = self.whole("reasoning_budget_tokens") orelse return null;
             return @intCast(n);
         }
-
     };
 }
 
@@ -1538,4 +1537,97 @@ test "L-89: missing or empty tool_use_id, id, call_id, or name in Anthropic and 
         // Valid Responses function_call + function_call_output passes.
         .{ .surface = .responses, .body = "{\"input\":[{\"type\":\"function_call\",\"call_id\":\"c1\",\"name\":\"f\",\"arguments\":\"{}\"},{\"type\":\"function_call_output\",\"call_id\":\"c1\",\"output\":\"ok\"}]}", .field = null },
     });
+}
+
+test "parseToolChoice: type auto object with stale name stays .auto without forced instruction" {
+    const calls = @import("tool_calls.zig");
+    var buf: [320]u8 = undefined;
+    inline for (.{ "auto", "none", "any", "required" }, .{ .auto, .none, .required, .required }) |mode, expected| {
+        inline for (.{ "\"name\":\"old\"", "\"function\":{\"name\":\"old\"}" }) |stale| {
+            const body = "{\"tool_choice\":{\"type\":\"" ++ mode ++ "\"," ++ stale ++ "}}";
+            var parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, body, .{});
+            defer parsed.deinit();
+            const root = parsed.value.object;
+            try testing.expect(check(.chat, &buf, root) == .ok);
+            if (comptime !std.mem.eql(u8, mode, "required")) try testing.expect(check(.messages, &buf, root) == .ok);
+            const choice = calls.parseToolChoice(root.get("tool_choice"));
+            try testing.expect(choice == expected);
+            const instruction = try choice.instruction(testing.allocator);
+            defer if (instruction) |text| testing.allocator.free(text);
+            try testing.expectEqual(expected == .required, instruction != null);
+        }
+    }
+}
+
+test "buildOpenAIToolsJson: unwraps nested function tools accepted by messages validator" {
+    const body =
+        \\{"tools":[
+        \\  {"function":{"name":"lookup","description":"Find","input_schema":{"type":"object"}}},
+        \\  {"name":"flat","description":"List","input_schema":{"type":"object"}},
+        \\  {"function":{"name":"inner","parameters":{"type":"object"}},"input_schema":{}},
+        \\  {"function":{"name":"outer"},"parameters":{"type":"object"}},
+        \\  {"name":"fallback","input_schema":null,"parameters":{"type":"object"}},
+        \\  {"name":"empty","input_schema":null}
+        \\]}
+    ;
+    var parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, body, .{});
+    defer parsed.deinit();
+    var buf: [320]u8 = undefined;
+    const root = parsed.value.object;
+    try testing.expect(check(.messages, &buf, root) == .ok);
+    const json = try request_parse.buildOpenAIToolsJson(testing.allocator, root.get("tools").?.array);
+    defer testing.allocator.free(json);
+    const expected =
+        \\[{"type":"function","function":{"name":"lookup","description":"Find","parameters":{"type":"object"}}},
+    ++
+        \\{"type":"function","function":{"name":"flat","description":"List","parameters":{"type":"object"}}},
+    ++
+        \\{"type":"function","function":{"name":"inner","description":"","parameters":{"type":"object"}}},
+    ++
+        \\{"type":"function","function":{"name":"outer","description":"","parameters":{}}},
+    ++
+        \\{"type":"function","function":{"name":"fallback","description":"","parameters":{"type":"object"}}},
+    ++
+        \\{"type":"function","function":{"name":"empty","description":"","parameters":{}}}]
+    ;
+    try testing.expectEqualStrings(expected, json);
+}
+
+test "request_parse: parseWholeNumberString rejects nonzero fractional underflow and precision loss" {
+    const invalid = [_][]const u8{
+        "+1",                    "01",                     "1_0",          "",
+        "1e-400",                "1.00000000000000001",    "1.5",          "1e30",
+        "9223372036854775808.0", "-9223372036854775809.0", "1e2147483648", "1.e2",
+        "1e+",                   ".1e2",                   "01.0",         "1e1_0",
+    };
+    for (invalid) |s| try testing.expectEqual(@as(?i64, null), wholeNumber(.{ .number_string = s }));
+
+    const valid = [_]struct { []const u8, i64 }{
+        .{ "0", 0 },
+        .{ "0.0", 0 },
+        .{ "-0e5", 0 },
+        .{ "1e2", 100 },
+        .{ "1.5e2", 150 },
+        .{ "-42", -42 },
+        .{ "9007199254740993", 9007199254740993 },
+        .{ "9007199254740993.0", 9007199254740993 },
+        .{ "0.00120E+4", 12 },
+        .{ "100.00e-2", 1 },
+        .{ "-9223372036854775808.0", std.math.minInt(i64) },
+        .{ "9223372036854775807e0", std.math.maxInt(i64) },
+    };
+    for (valid) |case| try testing.expectEqual(@as(?i64, case[1]), wholeNumber(.{ .number_string = case[0] }));
+
+    var parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, "{\"max_tokens\":1e-400}", .{ .parse_numbers = false });
+    defer parsed.deinit();
+    var buf: [320]u8 = undefined;
+    const result = check(.chat, &buf, parsed.value.object);
+    try testing.expect(result == .fault and std.mem.indexOf(u8, result.fault, "'max_tokens'") != null);
+}
+
+test "parseWholeNumberString validates zero exponents without bounding their magnitude" {
+    for ([_][]const u8{ "0e2147483648", "-0e-2147483649" }) |s|
+        try testing.expectEqual(@as(?i64, 0), wholeNumber(.{ .number_string = s }));
+    for ([_][]const u8{ "0e+", "0e1_0" }) |s|
+        try testing.expectEqual(@as(?i64, null), wholeNumber(.{ .number_string = s }));
 }

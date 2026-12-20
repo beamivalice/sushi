@@ -106,6 +106,7 @@ pub fn parseToolChoice(value: ?std.json.Value) ToolChoice {
         .object => |obj| {
             const kind = if (obj.get("type")) |t| (if (t == .string) t.string else "") else "";
             if (std.mem.eql(u8, kind, "none")) return .none;
+            if (std.mem.eql(u8, kind, "auto")) return .auto;
             if (std.mem.eql(u8, kind, "any") or std.mem.eql(u8, kind, "required")) return .required;
             const holder = if (obj.get("function")) |f| (if (f == .object) f.object else obj) else obj;
             const name = holder.get("name") orelse return .auto;

@@ -301,45 +301,73 @@ fn appendBoundedTranscript(
     slice: []const HistoryMsg,
     max_bytes: usize,
 ) !void {
-    try out.appendSlice(allocator, "Summarize the following earlier agent conversation segment:\n\n");
-    for (slice, 0..) |msg, idx| {
-        if (out.items.len >= max_bytes) {
-            try out.print(allocator, "\n[... {d} additional earlier message(s) omitted for transcript budget ...]\n", .{slice.len - idx});
-            break;
-        }
-        const rem = max_bytes - out.items.len;
-        const item_cap = @min(TRANSCRIPT_ITEM_CAP_BYTES, @max(@as(usize, 512), rem));
-        switch (msg) {
-            .system => |s| {
-                const clipped = try worker_tools.clipHeadTail(allocator, s, item_cap / 2, item_cap / 2);
-                defer allocator.free(clipped);
-                try out.print(allocator, "[system]\n{s}\n\n", .{clipped});
-            },
-            .user => |s| {
-                const clipped = try worker_tools.clipHeadTail(allocator, s, item_cap / 2, item_cap / 2);
-                defer allocator.free(clipped);
-                try out.print(allocator, "[user]\n{s}\n\n", .{clipped});
-            },
-            .assistant => |asst| {
-                try out.appendSlice(allocator, "[assistant]\n");
-                if (asst.content) |c| if (c.len > 0) {
-                    const clipped = try worker_tools.clipHeadTail(allocator, c, item_cap / 2, item_cap / 2);
+    const intro = "Summarize the following earlier agent conversation segment:\n\n";
+    const messages_omitted = "\n[... {d} additional earlier message(s) omitted for transcript budget ...]\n";
+    const omitted = "[... {d} additional tool call(s) omitted for transcript budget ...]\n";
+    try out.appendSlice(allocator, workspace_fs.truncateUtf8(intro, max_bytes -| out.items.len));
+    var remaining = slice.len;
+    for (slice) |msg| {
+        const label = switch (msg) {
+            .system => "system",
+            .user => "user",
+            .assistant => "assistant",
+            .tool => "tool ",
+        };
+        const id = if (msg == .tool) msg.tool.tool_call_id else "";
+        const text: ?[]const u8 = switch (msg) {
+            .system => |s| s,
+            .user => |s| s,
+            .assistant => |asst| asst.content,
+            .tool => |t| t.content,
+        };
+        const rem = max_bytes -| out.items.len;
+        const framing = "[]\n\n".len + label.len + id.len;
+        const reserve = if (remaining > 1) std.fmt.count(messages_omitted, .{remaining - 1}) else 0;
+        if (rem < framing + reserve) break;
+        try out.print(allocator, "[{s}{s}]\n", .{ label, id });
+
+        // Reserve the final blank line and, for parallel calls, the largest omission count.
+        const end = max_bytes - reserve - 1;
+        const calls = if (msg == .assistant) msg.assistant.tool_calls else &.{};
+        const note_len = if (calls.len > 1) std.fmt.count(omitted, .{calls.len}) else 0;
+        const room = (end - out.items.len) -| note_len;
+        if (text) |body| {
+            if (room > 0 and (body.len > 0 or msg != .assistant)) {
+                const item_cap = @min(TRANSCRIPT_ITEM_CAP_BYTES, room - 1);
+                // The notice counts omitted bytes, so the full body length bounds its width.
+                const notice = std.fmt.count("\n...[truncated {d} bytes]...\n", .{body.len});
+                if (body.len <= item_cap or item_cap <= notice) {
+                    try out.appendSlice(allocator, workspace_fs.truncateUtf8(body, item_cap));
+                } else {
+                    const keep = item_cap - notice;
+                    const clipped = try worker_tools.clipHeadTail(allocator, body, keep / 2, keep - keep / 2);
                     defer allocator.free(clipped);
-                    try out.print(allocator, "{s}\n", .{clipped});
-                };
-                for (asst.tool_calls) |tc| {
-                    const args_clip = workspace_fs.truncateUtf8(tc.arguments, 512);
-                    try out.print(allocator, "tool_call {s}({s})\n", .{ tc.name, args_clip });
+                    try out.appendSlice(allocator, clipped);
                 }
                 try out.append(allocator, '\n');
-            },
-            .tool => |t| {
-                const clipped = try worker_tools.clipHeadTail(allocator, t.content, item_cap / 2, item_cap / 2);
-                defer allocator.free(clipped);
-                try out.print(allocator, "[tool {s}]\n{s}\n\n", .{ t.tool_call_id, clipped });
-            },
+            }
         }
+        for (calls, 0..) |tc, tc_idx| {
+            const left = calls.len - tc_idx;
+            const available = end - out.items.len;
+            const call_cap = available -| (if (left > 1) note_len else 0);
+            const overhead = "tool_call ()\n".len;
+            const name = workspace_fs.truncateUtf8(tc.name, call_cap -| overhead);
+            if (call_cap <= overhead or (tc.name.len > 0 and name.len == 0)) {
+                if (std.fmt.count(omitted, .{left}) <= available)
+                    try out.print(allocator, omitted, .{left});
+                break;
+            }
+            const rem_for_call = call_cap - overhead - name.len;
+            const args = workspace_fs.truncateUtf8(tc.arguments, @min(@as(usize, 512), rem_for_call));
+            try out.print(allocator, "tool_call {s}({s})\n", .{ name, args });
+        }
+        try out.append(allocator, '\n');
+        remaining -= 1;
+        if (out.items.len == max_bytes - reserve) break;
     }
+    if (remaining > 0 and std.fmt.count(messages_omitted, .{remaining}) <= max_bytes -| out.items.len)
+        try out.print(allocator, messages_omitted, .{remaining});
 }
 
 /// Builds the non-streaming `POST /v1/chat/completions` request JSON for compacting `middle`.
@@ -1068,4 +1096,76 @@ test "compactor: fallback truncation tracks a running token total that matches a
     try std.testing.expect(estimateHistoryTokens(history2.items) < before2);
     try std.testing.expectEqualStrings("goal", history2.items[1].user);
     try std.testing.expect(std.mem.indexOf(u8, history2.items[2].user, "compaction fallback: truncated") != null);
+}
+
+test "compactor: parallel tool calls in one assistant turn stay within transcript budget" {
+    const a = std.testing.allocator;
+    const args: [512]u8 = @splat('x');
+    const call = try makeToolCall(a, "tc", "read_file", &args);
+    defer call.deinit(a);
+    var calls: [64]worker_types.ToolCall = @splat(call);
+    const middle = [_]HistoryMsg{.{ .assistant = .{ .content = null, .tool_calls = &calls } }};
+    const json = try buildCompactionRequestJson(a, "model", 4096, null, &middle);
+    defer a.free(json);
+    const parsed = try std.json.parseFromSlice(std.json.Value, a, json, .{});
+    defer parsed.deinit();
+    const user = parsed.value.object.get("messages").?.array.items[1].object;
+    try std.testing.expectEqualStrings("user", user.get("role").?.string);
+    const transcript = user.get("content").?.string;
+    const transcript_cap = 8601;
+    try std.testing.expect(transcript.len <= transcript_cap);
+    try std.testing.expect(std.unicode.utf8ValidateSlice(transcript));
+    try std.testing.expectEqual(16, std.mem.count(u8, transcript, "tool_call read_file("));
+    try std.testing.expect(std.mem.endsWith(u8, transcript, "[... 48 additional tool call(s) omitted for transcript budget ...]\n\n"));
+}
+
+const test_intro = "Summarize the following earlier agent conversation segment:\n\n";
+
+fn expectTranscript(middle: []const HistoryMsg, cap: usize, expected: []const u8) !void {
+    const a = std.testing.allocator;
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(a);
+    try appendBoundedTranscript(a, &out, middle, cap);
+    try std.testing.expect(out.items.len <= cap);
+    try std.testing.expect(std.unicode.utf8ValidateSlice(out.items));
+    try std.testing.expectEqualStrings(expected, out.items);
+}
+
+test "compactor: tiny budgets and odd exact-fit content" {
+    var body = "a猫b".*;
+    const middle = [_]HistoryMsg{.{ .user = &body }};
+    for ([_]usize{ 0, 1, test_intro.len - 1 }) |cap|
+        try expectTranscript(&middle, cap, test_intro[0..cap]);
+    const full = test_intro ++ "[user]\na猫b\n\n";
+    try expectTranscript(&middle, full.len, full);
+}
+
+test "compactor: clipped body retains both ends" {
+    var body: [108]u8 = @splat('x');
+    @memcpy(body[0..4], "HEAD");
+    @memcpy(body[104..], "TAIL");
+    const full = test_intro ++ "[user]\nHEAD\n...[truncated 100 bytes]...\nTAIL\n\n";
+    try expectTranscript(&.{.{ .user = &body }}, full.len, full);
+}
+
+test "compactor: reserves an exact earlier message count after a long message" {
+    var body: [200]u8 = @splat('a');
+    const msg = HistoryMsg{ .user = &body };
+    const expected = test_intro ++ "[user]\naaa\n\n\n[... 2 additional earlier message(s) omitted for transcript budget ...]\n";
+    try expectTranscript(&.{ msg, msg, msg }, expected.len, expected);
+}
+
+test "compactor: empty assistant content and oversized UTF-8 tool names" {
+    const a = std.testing.allocator;
+    const call = try makeToolCall(a, "tc", "猫_oversized_tool_name", "{}");
+    defer call.deinit(a);
+    var calls: [3]worker_types.ToolCall = @splat(call);
+    const middle = [_]HistoryMsg{.{ .assistant = .{ .content = &.{}, .tool_calls = &calls } }};
+    const header = test_intro ++ "[assistant]\n";
+    const omitted = header ++ "[... 3 additional tool call(s) omitted for transcript budget ...]\n\n";
+    try expectTranscript(&middle, omitted.len + "tool_call ()\n".len + 2, omitted);
+    const retained = header ++ "tool_call 猫()\n[... 2 additional tool call(s) omitted for transcript budget ...]\n\n";
+    try expectTranscript(&middle, retained.len, retained);
+    const both = retained ++ "\n[... 1 additional earlier message(s) omitted for transcript budget ...]\n";
+    try expectTranscript(&.{ middle[0], middle[0] }, both.len, both);
 }

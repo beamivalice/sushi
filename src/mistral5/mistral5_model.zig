@@ -223,6 +223,11 @@ pub const Request = struct {
     }
 };
 
+const warm_index_rows = blk: {
+    const idx = @import("mistral5_index.zig");
+    break :blk .{ .{ 1, idx.specs[2], 32, 8 }, .{ 8, idx.specs[3], 256, 32 } };
+};
+
 fn warmIndexScore(n_heads: u32) !void {
     if (n_heads == 0 or n_heads > 64) return;
     const mlp = @import("mistral5_mlp.zig");
@@ -234,7 +239,7 @@ fn warmIndexScore(n_heads: u32) !void {
     defer api.free(keys);
     const wscale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(n_heads * 128)));
     const wbits: c_int = @bitCast(wscale);
-    inline for (.{ .{ 1, idx.specs[2], 32, 8 }, .{ 8, idx.specs[3], 128, 32 } }) |row| {
+    inline for (warm_index_rows) |row| {
         const t: c_int = row[0];
         const spec = row[1];
         const group: c_int = row[2];
@@ -759,6 +764,8 @@ pub const Model = struct {
         return @import("../disk_placement.zig").kvOffloadDir(@import("../server_state.zig").activeKvOffloadDir(io, &override_buf), buf);
     }
 
+    threadlocal var fail_warmup_for_test = false;
+
     pub fn init(a: Allocator, cfg: *const @import("../model.zig").ModelConfig, w: *trunk.Weights, s: api.Stream) !*Model {
         var c = cfg.mistral5 orelse return error.Mistral5ConfigMissing;
         if (!cfg.stream_mtp_head) c.mtp = null;
@@ -821,12 +828,6 @@ pub const Model = struct {
             }) catch |err| return @import("../disk_placement.zig").kvOffloadInitError(dir, err);
         } else null;
         errdefer if (kv_off) |rt| rt.destroy();
-        var storage = w.*;
-        for (vision_keys.items) |k| {
-            if (storage.map.fetchRemove(k)) |kv| {
-                remaining.map.putAssumeCapacityNoClobber(kv.key, kv.value);
-            }
-        }
         if (api.streamIsGpu(s)) {
             const has_g17 = @import("sushi_device").current().has(.matrix_g17);
             _ = @import("../tensor/matmul.zig").matrixUnits();
@@ -846,6 +847,15 @@ pub const Model = struct {
             }
             try warmMoeAndGdpPipelines(s, &c, &bound, has_g17, kv_off != null);
             if (kv_off) |rt| try rt.warmKernels(s);
+        } else if (@import("builtin").is_test and fail_warmup_for_test) {
+            return error.TestWarmupFailed;
+        }
+        // The shallow copy shares the caller's map until handoff. No fallible work may follow.
+        var storage = w.*;
+        for (vision_keys.items) |k| {
+            if (storage.map.fetchRemove(k)) |kv| {
+                remaining.map.putAssumeCapacityNoClobber(kv.key, kv.value);
+            }
         }
         m.* = .{
             .allocator = a,
@@ -2122,6 +2132,50 @@ test "mistral5 GDP replay commit swaps standalone post_hist only on full accept"
     replay.deinit();
     try std.testing.expectEqualSlices(f32, &post_s, try api.data(f32, cache.state));
     try std.testing.expectEqualSlices(f32, &post_h, try api.data(f32, cache.hist));
+}
+
+test "mistral5 warmIndexScore launches score_mma with 256 threads (8 SIMD groups)" {
+    const idx = @import("mistral5_index.zig");
+    const mma = warm_index_rows[1];
+    try std.testing.expectEqualStrings(idx.specs[3].name, mma[1].name);
+    try std.testing.expectEqual(256, mma[2]);
+}
+
+test "mistral5 Model.init leaves caller weight map intact on warmup failure" {
+    const a = std.testing.allocator;
+    var c = try config.Config.parseParamsJson(a, @import("mistral5_fixtures.zig").config);
+    defer c.deinit(a);
+    c.n_blocks = 0;
+    c.n_sublayers = 0;
+
+    // Binding only reads shape and dtype. Keep the tensor headers on the stack.
+    const core = @import("../tensor/core.zig");
+    var table: api.Tensor = undefined;
+    table.dtype = .bfloat16;
+    try table.setShape(&.{ @intCast(c.vocab_size), @intCast(c.dim) });
+    var norm: api.Tensor = undefined;
+    norm.dtype = .bfloat16;
+    try norm.setShape(&.{@intCast(c.dim)});
+    var read: api.Tensor = undefined;
+    read.dtype = .float32;
+    try read.setShape(&.{@intCast(c.wide_res.num_streams)});
+
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    var w = trunk.Weights.init(arena.allocator());
+    try w.map.put("tok_embeddings.weight", core.handle(&table));
+    try w.map.put("output.weight", core.handle(&table));
+    try w.map.put("norm.weight", core.handle(&norm));
+    try w.map.put("wide_residual_readout.read_logit", core.handle(&read));
+    const key = "vision_encoder.norm.weight";
+    try w.map.put(try arena.allocator().dupe(u8, key), api.none);
+    const count = w.map.count();
+
+    Model.fail_warmup_for_test = true;
+    defer Model.fail_warmup_for_test = false;
+    try expectError(error.TestWarmupFailed, Model.init(a, &.{ .model_type = "mistral5", .mistral5 = c }, &w, api.nonGpuStream()));
+    try std.testing.expect(w.map.contains(key));
+    try std.testing.expectEqual(count, w.map.count());
 }
 
 test "mistral5 fast6 warmup regnax K selects representative SPLITS" {

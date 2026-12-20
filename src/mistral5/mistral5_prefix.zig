@@ -48,17 +48,10 @@ pub const disk_checkpoint_cap: u32 = @import("../arch/prefix_controller.zig").de
 pub fn setDiskGrownSpec(allocator: Allocator, config: *const @import("../model.zig").ModelConfig, d: *disk.DiskTier) !void {
     d.points_hold_state = true;
     const c = config.mistral5 orelse return;
-    d.kvp_required = config.kv_offload_active and c.num_dsa_blocks > 0;
-    if (d.kvp_required) {
-        const gdp_n: usize = c.num_gdp_blocks;
-        const dsa_n: usize = c.num_dsa_blocks;
-        const divs = try allocator.alloc(u32, gdp_n + dsa_n);
-        defer allocator.free(divs);
-        @memset(divs[0..gdp_n], 0);
-        @memset(divs[gdp_n..], 1);
-        try d.setGrownSpec(@intCast(checkpoint_stride), divs, @import("mistral5_bill.zig").indexBytesPerToken(&c, false));
-        return;
-    }
+    const bill = @import("mistral5_bill.zig");
+    const mtp_on = config.stream_mtp_head and c.mtp != null;
+    const offloaded_layers = bill.pageGeometryFor(&c, mtp_on).offloaded_layers;
+    d.kvp_required = config.kv_offload_active and offloaded_layers > 0;
     try setRowSpan(allocator, &c, d, @intCast(checkpoint_stride));
 }
 
@@ -69,7 +62,10 @@ pub fn setRowSpan(allocator: Allocator, c: *const @import("mistral5_config.zig")
     defer allocator.free(divs);
     @memset(divs[0..gdp_n], 0);
     @memset(divs[gdp_n..], 1);
-    try d.setGrownSpec(span, divs, @import("mistral5_bill.zig").kvBytesPerToken(c));
+    // Only trunk rows fill every span. MTP trails by one row, so its index stays in each point.
+    const bill = @import("mistral5_bill.zig");
+    const row_bytes = if (d.kvp_required) bill.indexBytesPerToken(c, false) else bill.kvBytesPerToken(c);
+    try d.setGrownSpec(span, divs, row_bytes);
 }
 
 pub fn checkpointReserve(config: *const @import("../model.zig").ModelConfig, seq: u64, _: u64) u64 {
