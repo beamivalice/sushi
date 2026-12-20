@@ -4,6 +4,8 @@ const mlx = @import("mlx.zig");
 const trunk = @import("trunk.zig");
 const model_mod = @import("model.zig");
 const vision_mod = @import("vision.zig");
+const vision_emb_cache = @import("vision_emb_cache.zig");
+const encode_media = @import("tensor/plan/encode_media.zig");
 const chat_mod = @import("chat.zig");
 const model_registry_mod = @import("model_registry.zig");
 const log = @import("log.zig");
@@ -164,13 +166,25 @@ pub const MediaEncode = struct {
         const decode_ns = d.decode_ns + req.decode_ns;
         var encoded = false;
         self.logged = true;
-        defer if (encoded) log.info("  Multimodal: encoded {d} of {d} image(s) and {d} of {d} video(s), {d} of {d} soft tokens (the restored prefix holds {d}): decode {d} ms, encode {d} ms\n", .{
-            self.images.len,                     d.images.len,
-            self.videos.len,                     d.videos.len,
-            self.rows,                           self.rows + self.skip.rows,
-            self.skip.rows,                      decode_ns / std.time.ns_per_ms,
-            self.encode_ns / std.time.ns_per_ms,
-        }) else self.logFailed();
+        defer if (encoded) {
+            if (req.cached_images > 0) {
+                log.info("  Multimodal: encoded {d} of {d} image(s) ({d} cached) and {d} of {d} video(s), {d} of {d} soft tokens (the restored prefix holds {d}): decode {d} ms, encode {d} ms\n", .{
+                    self.images.len -| req.cached_images, d.images.len,
+                    req.cached_images,                    self.videos.len,
+                    d.videos.len,                         self.rows,
+                    self.rows + self.skip.rows,           self.skip.rows,
+                    decode_ns / std.time.ns_per_ms,       self.encode_ns / std.time.ns_per_ms,
+                });
+            } else {
+                log.info("  Multimodal: encoded {d} of {d} image(s) and {d} of {d} video(s), {d} of {d} soft tokens (the restored prefix holds {d}): decode {d} ms, encode {d} ms\n", .{
+                    self.images.len,                     d.images.len,
+                    self.videos.len,                     d.videos.len,
+                    self.rows,                           self.rows + self.skip.rows,
+                    self.skip.rows,                      decode_ns / std.time.ns_per_ms,
+                    self.encode_ns / std.time.ns_per_ms,
+                });
+            }
+        } else self.logFailed();
         if (self.run == null) {
             encoded = true;
             return .{ .embeddings = null, .skipped_rows = self.skip.rows };
@@ -242,6 +256,8 @@ pub fn encodeMediaAfterRestore(sch: *Scheduler, model: *LoadedModel, d: *const D
 var vision_block_test_hook: ?*const fn (VisionImagePixels) anyerror!mlx.mlx_array = null;
 /// Tests only: stands in for the tower on one temporal-patch group of a video (`grid_t` 1).
 var video_group_test_hook: ?*const fn (VisionVideoPixels) anyerror!mlx.mlx_array = null;
+/// Tests only: enables `VisionEncoder.emb_cache` alongside tower hooks for integrated `EncodeRun` cache tests.
+var vision_cache_test_allow: bool = false;
 
 pub const orphan_vision_cap = 16;
 
@@ -319,6 +335,8 @@ pub const VisionEncodeRequest = struct {
     error_name: ?[]const u8 = null,
     /// Output: which image (an index into `images`) `image_undecodable_error` names.
     failed_image: usize = 0,
+    /// Output: number of images fulfilled from the per-model host-RAM vision embedding cache.
+    cached_images: usize = 0,
     /// Output: time spent decoding `undecoded` images.
     decode_ns: u64 = 0,
     steps: EncodeSteps = .{},
@@ -360,9 +378,11 @@ pub const ImageDecodeWindow = struct {
     config: ?*const model_mod.ModelConfig,
     decode: ?ImageDecodeFn,
     images: []const VisionImagePixels,
+    emb_cache: ?*const vision_emb_cache.VisionEmbCache = null,
     first: usize = 0,
     len: usize = 0,
     slots: [decode_workers]?chat_mod.ImageData = @splat(null),
+    skipped: [decode_workers]bool = @splat(false),
     decode_ns: u64 = 0,
     /// The index of the image `view` last failed to decode.
     failed: usize = 0,
@@ -387,7 +407,13 @@ pub const ImageDecodeWindow = struct {
                 const i = self.next.fetchAdd(1, .monotonic);
                 if (i >= w.len) return;
                 const src = w.images[w.first + i];
-                if (src.undecoded) w.slots[i] = decode(w.allocator, src.pixels, config);
+                if (src.undecoded) {
+                    if (w.emb_cache) |c| if (src.grid_h > 0 and src.grid_w > 0 and c.contains(vision_emb_cache.keyEncoded(src.grid_h, src.grid_w, src.pixels))) {
+                        w.skipped[i] = true;
+                        continue;
+                    };
+                    w.slots[i] = decode(w.allocator, src.pixels, config);
+                }
             }
         }
     };
@@ -396,6 +422,7 @@ pub const ImageDecodeWindow = struct {
         const started = nowNs();
         self.deinit();
         self.first = from;
+        self.skipped = @splat(false);
         const max_len = @min(decode_workers, self.images.len - from);
         var window_len: usize = 0;
         var window_bytes: u64 = 0;
@@ -423,7 +450,16 @@ pub const ImageDecodeWindow = struct {
         const src = self.images[index];
         if (!src.undecoded) return src;
         if (index < self.first or index >= self.first + self.len) self.refill(index);
-        const img = self.slots[index - self.first] orelse {
+        const slot_idx = index - self.first;
+        if (self.slots[slot_idx] == null and self.skipped[slot_idx]) {
+            self.skipped[slot_idx] = false;
+            const started = nowNs();
+            if (self.decode) |decode| if (self.config) |config| {
+                self.slots[slot_idx] = decode(self.allocator, src.pixels, config);
+            };
+            self.decode_ns += nowNs() - started;
+        }
+        const img = self.slots[slot_idx] orelse {
             self.failed = index;
             return null;
         };
@@ -442,6 +478,7 @@ pub const ImageDecodeWindow = struct {
             if (slot.*) |img| self.allocator.free(img.pixels);
             slot.* = null;
         }
+        self.skipped = @splat(false);
         self.len = 0;
     }
 };
@@ -499,6 +536,7 @@ pub const EncodeRun = struct {
     media_row: usize = 0,
     n_vision: usize = 0,
     n_video: usize = 0,
+    cached_images: usize = 0,
     next_image: usize = 0,
     next_video: usize = 0,
     /// The video frame group the next step encodes, inside the block at the cursor.
@@ -508,7 +546,13 @@ pub const EncodeRun = struct {
     pub const Step = enum { more, done };
 
     pub fn begin(sch: *Scheduler, req: *VisionEncodeRequest) EncodeRun {
-        return .{ .sch = sch, .req = req, .window = .{ .allocator = req.allocator, .config = req.model.config, .decode = sch.services.vision.image_decode, .images = req.images } };
+        const hooked = @import("builtin").is_test and (vision_block_test_hook != null or video_group_test_hook != null);
+        const allow_cache = !hooked or (@import("builtin").is_test and vision_cache_test_allow);
+        const emb_cache: ?*const vision_emb_cache.VisionEmbCache = if (allow_cache)
+            if (req.model.vision_encoder) |ve| &ve.emb_cache else null
+        else
+            null;
+        return .{ .sch = sch, .req = req, .window = .{ .allocator = req.allocator, .config = req.model.config, .decode = sch.services.vision.image_decode, .images = req.images, .emb_cache = emb_cache } };
     }
 
     pub fn end(self: *EncodeRun) void {
@@ -619,20 +663,132 @@ pub const EncodeRun = struct {
         return .done;
     }
 
+    fn cacheMlxArray(cache: *vision_emb_cache.VisionEmbCache, key: vision_emb_cache.Key, emb: mlx.mlx_array, rows: usize) !void {
+        if (cache.max_bytes == 0 or rows == 0) return;
+        const rows_u32 = std.math.cast(u32, rows) orelse return;
+        if (mlx.engine.isOurs(emb)) {
+            if (try encode_media.readRowsBytes(cache.allocator, emb, 0, rows, cache.max_bytes)) |r| {
+                cache.putOwned(key, rows_u32, r.out_dim, r.dtype_raw, r.bytes);
+            }
+            return;
+        }
+        const sh = mlx.getShape(emb);
+        if (sh.len != 3 or sh[0] != 1 or sh[1] != @as(c_int, @intCast(rows_u32)) or sh[2] <= 0) return;
+        const out_dim: usize = @intCast(sh[2]);
+        const out_dim_u32 = std.math.cast(u32, out_dim) orelse return;
+        const dt = mlx.mlx_array_dtype(emb);
+        const eb: usize = switch (dt) {
+            .float32 => @sizeOf(f32),
+            .bfloat16, .float16 => 2,
+            else => return,
+        };
+        const n_elems = std.math.mul(usize, rows, out_dim) catch return;
+        const len = std.math.mul(usize, n_elems, eb) catch return;
+        if (len == 0 or len > cache.max_bytes) return;
+        if (mlx.mlx_array_eval(emb) != 0) return error.MlxError;
+        const st = mlx.mlx_array_strides(emb);
+        if (st[2] != 1 or (rows > 1 and st[1] != out_dim)) return;
+        const ptr: ?[*]const u8 = switch (dt) {
+            .float32 => if (mlx.mlx_array_data_float32(emb)) |p| @ptrCast(p) else null,
+            .bfloat16 => if (mlx.mlx_array_data_bfloat16(emb)) |p| @ptrCast(p) else null,
+            .float16 => if (mlx.mlx_array_data_float16(emb)) |p| @ptrCast(p) else null,
+            else => null,
+        };
+        if (ptr) |p| cache.putCopy(key, rows_u32, out_dim_u32, @intCast(@backingInt(dt)), p[0..len]);
+    }
+
+    fn applyCachedImage(self: *EncodeRun, vision_enc: *VisionEncoder, hit: vision_emb_cache.CachedImage, expected_rows: ?usize) !bool {
+        if (self.media) |*md| {
+            const rows = expected_rows orelse return false;
+            if (hit.rows != rows) return false;
+            if (!try encode_media.writeRowsBytes(md.*, self.media_row, rows, hit.out_dim, hit.dtype_raw, hit.bytes)) return false;
+            self.media_row += rows;
+            self.n_vision += rows;
+            self.cached_images += 1;
+            return true;
+        }
+        const dt_raw = std.math.cast(c_int, hit.dtype_raw) orelse return false;
+        const dt = std.enums.fromInt(mlx.mlx_dtype, dt_raw) orelse return false;
+        const eb: usize = switch (dt) {
+            .float32 => @sizeOf(f32),
+            .bfloat16, .float16 => 2,
+            else => return false,
+        };
+        const n_elems = std.math.mul(usize, hit.rows, hit.out_dim) catch return false;
+        const expected_bytes = std.math.mul(usize, n_elems, eb) catch return false;
+        if (hit.bytes.len != expected_bytes) return false;
+        const shape = [_]c_int{ 1, @intCast(hit.rows), @intCast(hit.out_dim) };
+        const emb = blk: {
+            const host = mlx.engine.enter(vision_enc.s);
+            defer host.end();
+            break :blk try mlx.newData(hit.bytes.ptr, &shape, dt);
+        };
+        self.emb_parts.append(self.req.allocator, emb) catch |err| {
+            freeVisionArray(emb);
+            return err;
+        };
+        self.n_vision += hit.rows;
+        self.cached_images += 1;
+        return true;
+    }
+
     /// Encodes the image or frame group at the cursor; the failure's name, or null.
     fn encodeStep(self: *EncodeRun, vision_enc: *VisionEncoder, is_image: bool) ?[]const u8 {
         const req = self.req;
         const media_mod = @import("arch/media.zig");
+        const hooked = @import("builtin").is_test and (vision_block_test_hook != null or video_group_test_hook != null);
+        const allow_cache = !hooked or (@import("builtin").is_test and vision_cache_test_allow);
+        var image_cache_key: ?vision_emb_cache.Key = null;
         const emb = (if (is_image) blk: {
+            const im = req.images[self.next_image];
+            const raw_key: ?vision_emb_cache.Key = if (allow_cache and vision_enc.emb_cache.max_bytes > 0 and im.undecoded and im.grid_h > 0 and im.grid_w > 0)
+                vision_emb_cache.keyEncoded(im.grid_h, im.grid_w, im.pixels)
+            else
+                null;
+            if (raw_key) |rk| {
+                const expected_rows: ?usize = if (self.media != null)
+                    media_mod.imageRows(req.model.config.?, media_mod.preproc(req.model.config.?).merge, im.grid_h, im.grid_w)
+                else
+                    null;
+                if (vision_enc.emb_cache.get(rk)) |hit| {
+                    const applied = self.applyCachedImage(vision_enc, hit, expected_rows) catch |err| return mlx.settledErrorName(err);
+                    if (applied) {
+                        self.window.release(self.next_image);
+                        return null;
+                    }
+                }
+            }
             defer req.decode_ns = self.window.decode_ns;
             const px = self.window.view(self.next_image) orelse {
                 req.failed_image = self.next_image;
                 return image_undecodable_error;
             };
             defer self.window.release(self.next_image);
+            if (allow_cache and vision_enc.emb_cache.max_bytes > 0) {
+                const use_raw = raw_key != null and px.grid_h == im.grid_h and px.grid_w == im.grid_w;
+                const key = if (use_raw) raw_key.? else vision_emb_cache.keyDecoded(px.grid_h, px.grid_w, px.pixels);
+                image_cache_key = key;
+                if (!use_raw) {
+                    const expected_rows: ?usize = if (self.media != null)
+                        media_mod.imageRows(req.model.config.?, media_mod.preproc(req.model.config.?).merge, px.grid_h, px.grid_w)
+                    else
+                        null;
+                    if (vision_enc.emb_cache.get(key)) |hit| {
+                        const applied = self.applyCachedImage(vision_enc, hit, expected_rows) catch |err| return mlx.settledErrorName(err);
+                        if (applied) return null;
+                    }
+                }
+            }
             if (self.media) |*md| {
                 const rows = media_mod.imageRows(req.model.config.?, media_mod.preproc(req.model.config.?).merge, px.grid_h, px.grid_w);
                 vision_enc.tower.?.encodeInto(@import("arch/handle.zig").trunk(req.model.handle.?), md, self.media_row, px.pixels, px.grid_h, px.grid_w) catch |err| return mlx.settledErrorName(err);
+                if (image_cache_key) |key| {
+                    if (std.math.cast(u32, rows)) |rows_u32| {
+                        if (encode_media.readRowsBytes(vision_enc.emb_cache.allocator, md.*, self.media_row, rows, vision_enc.emb_cache.max_bytes) catch |err| return mlx.settledErrorName(err)) |r| {
+                            vision_enc.emb_cache.putOwned(key, rows_u32, r.out_dim, r.dtype_raw, r.bytes);
+                        }
+                    }
+                }
                 self.media_row += rows;
                 self.n_vision += rows;
                 return null;
@@ -652,9 +808,19 @@ pub const EncodeRun = struct {
             break :blk encodeVideoGroup(vision_enc, vid, self.group);
         }) catch |err| return mlx.settledErrorName(err);
         const rows: usize = @intCast(mlx.getShape(emb)[1]);
-        if (is_image) self.n_vision += rows else self.n_video += rows;
+        if (is_image) {
+            if (image_cache_key) |key| {
+                cacheMlxArray(&vision_enc.emb_cache, key, emb, rows) catch |err| {
+                    freeVisionArray(emb);
+                    return mlx.settledErrorName(err);
+                };
+            }
+            self.n_vision += rows;
+        } else {
+            self.n_video += rows;
+        }
         self.emb_parts.append(req.allocator, emb) catch |err| {
-            _ = mlx.mlx_array_free(emb);
+            freeVisionArray(emb);
             return mlx.settledErrorName(err);
         };
         return null;
@@ -667,6 +833,7 @@ pub const EncodeRun = struct {
         req.result = result;
         req.n_vision_tokens = self.n_vision;
         req.n_video_tokens = self.n_video;
+        req.cached_images = self.cached_images;
         req.done = true;
         req.done_cond.broadcast(self.sch.io);
     }
@@ -1615,4 +1782,204 @@ test "ImageDecodeWindow.Pool isolates work-stealing next cursor on its own cache
 
     try testing.expect(@alignOf(ImageDecodeWindow.Pool) >= cl);
     try testing.expect(@offsetOf(ImageDecodeWindow.Pool, "window") / cl != @offsetOf(ImageDecodeWindow.Pool, "next") / cl);
+}
+
+test "ImageDecodeWindow skips cached undecoded images and lazily decodes if evicted before view" {
+    const Probe = struct {
+        var decode_calls = std.atomic.Value(usize).init(0);
+        fn decode(allocator: std.mem.Allocator, file: []const u8, _: *const ModelConfig) ?chat_mod.ImageData {
+            _ = decode_calls.fetchAdd(1, .monotonic);
+            const pixels = allocator.dupe(u8, file) catch return null;
+            return .{ .pixels = pixels, .width = 16, .height = 16, .grid_h = 2, .grid_w = 2 };
+        }
+    };
+    Probe.decode_calls.store(0, .monotonic);
+
+    var cache = vision_emb_cache.VisionEmbCache.init(testing.allocator, 16);
+    defer cache.deinit();
+    const k1 = vision_emb_cache.keyEncoded(2, 2, "cached-img");
+    const dummy_emb: [16]u8 = @splat(0);
+    cache.putCopy(k1, 1, 4, @intCast(@backingInt(mlx.mlx_dtype.float32)), &dummy_emb);
+
+    const cfg = ModelConfig{ .qv_patch = 16, .qv_temporal_patch = 2 };
+    const images = [_]VisionImagePixels{
+        .{ .pixels = "miss-img", .width = 16, .height = 16, .grid_h = 2, .grid_w = 2, .undecoded = true },
+        .{ .pixels = "cached-img", .width = 16, .height = 16, .grid_h = 2, .grid_w = 2, .undecoded = true },
+    };
+    var w = ImageDecodeWindow{
+        .allocator = testing.allocator,
+        .config = &cfg,
+        .decode = Probe.decode,
+        .images = &images,
+        .emb_cache = &cache,
+    };
+    defer w.deinit();
+
+    // Viewing image 0 refills window [0..2], decoding image 0 while skipping cached image 1.
+    const px0 = w.view(0) orelse return error.TestUnexpectedNull;
+    try testing.expectEqualStrings("miss-img", px0.pixels);
+    try testing.expectEqual(@as(usize, 1), Probe.decode_calls.load(.monotonic));
+    w.release(0);
+
+    // Evict k1 from cache before image 1 is viewed: view(1) must lazily decode instead of failing.
+    cache.putCopy(vision_emb_cache.keyEncoded(2, 2, "evictor"), 1, 4, @intCast(@backingInt(mlx.mlx_dtype.float32)), &dummy_emb);
+    try testing.expect(!cache.contains(k1));
+    const px1 = w.view(1) orelse return error.TestUnexpectedNull;
+    try testing.expectEqualStrings("cached-img", px1.pixels);
+    try testing.expectEqual(@as(usize, 2), Probe.decode_calls.load(.monotonic));
+    w.release(1);
+}
+
+test "encode_media readRowsBytes/writeRowsBytes round-trips Cooler Media rows through VisionEmbCache" {
+    try mlx.requireGpu();
+    @import("test_rest.zig").releaseHeld();
+    const was_enabled = mlx.engine.enabled;
+    mlx.engine.enabled = true;
+    defer mlx.engine.enabled = was_enabled;
+
+    const media_a = try encode_media.makeMedia(4, 3, .float32);
+    defer _ = mlx.mlx_array_free(media_a);
+    const media_b = try encode_media.makeMedia(4, 3, .float32);
+    defer _ = mlx.mlx_array_free(media_b);
+
+    // Seed row 1..3 of media_a via writeRowsBytes, read back, store in VisionEmbCache, and restore into media_b.
+    const src_vals = [_]f32{ 1.5, -2.25, 3.75, 4.0, 5.5, 6.25, -7.5, 8.0 };
+    const dt_raw: u32 = @intCast(@backingInt(mlx.mlx_dtype.float32));
+    try testing.expect(try encode_media.writeRowsBytes(media_a, 1, 2, 4, dt_raw, std.mem.sliceAsBytes(&src_vals)));
+
+    // Oversized max_bytes cap skips readback cleanly without error.
+    try testing.expect((try encode_media.readRowsBytes(testing.allocator, media_a, 1, 2, 8)) == null);
+
+    const read_back = (try encode_media.readRowsBytes(testing.allocator, media_a, 1, 2, 4096)) orelse return error.TestUnexpectedNull;
+    var cache = vision_emb_cache.VisionEmbCache.init(testing.allocator, 4096);
+    defer cache.deinit();
+    const k = vision_emb_cache.keyEncoded(4, 4, "test-image-bytes");
+    cache.putOwned(k, 2, read_back.out_dim, read_back.dtype_raw, read_back.bytes);
+
+    const hit = cache.get(k) orelse return error.TestUnexpectedNull;
+    try testing.expect(try encode_media.writeRowsBytes(media_b, 0, 2, hit.out_dim, hit.dtype_raw, hit.bytes));
+    // Mismatched dtype or out_dim cleanly returns false without corrupting media_b.
+    try testing.expect(!try encode_media.writeRowsBytes(media_b, 0, 2, hit.out_dim + 1, hit.dtype_raw, hit.bytes));
+    try testing.expect(!try encode_media.writeRowsBytes(media_b, 0, 2, hit.out_dim, @intCast(@backingInt(mlx.mlx_dtype.bfloat16)), hit.bytes));
+
+    const verify = (try encode_media.readRowsBytes(testing.allocator, media_b, 0, 2, 4096)) orelse return error.TestUnexpectedNull;
+    defer testing.allocator.free(verify.bytes);
+    try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(&src_vals), verify.bytes);
+}
+
+test "EncodeRun caches image embeddings across rolling, duplicate, and video-interleaved turns" {
+    try mlx.requireGpu();
+    @import("test_rest.zig").releaseHeld();
+    const was_enabled = mlx.engine.enabled;
+    mlx.engine.enabled = true;
+    defer mlx.engine.enabled = was_enabled;
+
+    const Probe = struct {
+        var img_calls: usize = 0;
+        var decode_calls = std.atomic.Value(usize).init(0);
+        fn decode(allocator: std.mem.Allocator, file: []const u8, _: *const ModelConfig) ?chat_mod.ImageData {
+            _ = decode_calls.fetchAdd(1, .monotonic);
+            const px = allocator.dupe(u8, file) catch return null;
+            return .{ .pixels = px, .width = 16, .height = 16, .grid_h = 2, .grid_w = 2 };
+        }
+        fn imgTower(img: VisionImagePixels) anyerror!mlx.mlx_array {
+            img_calls += 1;
+            const v: f32 = @floatFromInt(img.pixels[0]);
+            const data = [_]f32{ v, v + 1, v + 2, v + 3 };
+            const host = mlx.engine.enter(mlx.engine.stream());
+            defer host.end();
+            return mlx.newData(&data, &[_]c_int{ 1, 1, 4 }, .float32);
+        }
+        fn vidTower(vid: VisionVideoPixels) anyerror!mlx.mlx_array {
+            const first = std.mem.bytesAsSlice(f32, vid.pixels)[0];
+            const data = [_]f32{ first, first + 10, first + 20, first + 30 };
+            const host = mlx.engine.enter(mlx.engine.stream());
+            defer host.end();
+            return mlx.newData(&data, &[_]c_int{ 1, 1, 4 }, .float32);
+        }
+    };
+    Probe.img_calls = 0;
+    Probe.decode_calls.store(0, .monotonic);
+
+    var sch = Scheduler.initForTest(std.testing.io, std.testing.allocator);
+    sch.io = testing.io;
+    sch.allocator = testing.allocator;
+    sch.services.vision.image_decode = Probe.decode;
+
+    var cfg = ModelConfig{ .num_hidden_layers = 0, .qv_patch = 16, .qv_temporal_patch = 2 };
+    var encoder = VisionEncoder{
+        .allocator = testing.allocator,
+        .s = mlx.engine.stream(),
+        .emb_cache = vision_emb_cache.VisionEmbCache.init(testing.allocator, 65536),
+    };
+    defer encoder.emb_cache.deinit();
+
+    var model: LoadedModel = undefined;
+    model.config = &cfg;
+    model.handle = null;
+    model.vision_encoder = &encoder;
+
+    vision_block_test_hook = Probe.imgTower;
+    video_group_test_hook = Probe.vidTower;
+    vision_cache_test_allow = true;
+    defer {
+        vision_block_test_hook = null;
+        video_group_test_hook = null;
+        vision_cache_test_allow = false;
+    }
+
+    // Turn 1: two distinct undecoded images + one duplicate of image A.
+    const imgs1 = [_]chat_mod.ImageData{
+        .{ .pixels = "\x11", .width = 16, .height = 16, .grid_h = 2, .grid_w = 2, .undecoded = true },
+        .{ .pixels = "\x22", .width = 16, .height = 16, .grid_h = 2, .grid_w = 2, .undecoded = true },
+        .{ .pixels = "\x11", .width = 16, .height = 16, .grid_h = 2, .grid_w = 2, .undecoded = true },
+    };
+    const blocks1 = [_]MediaBlock{ .{ .kind = .image, .rows = 1 }, .{ .kind = .image, .rows = 1 }, .{ .kind = .image, .rows = 1 } };
+    const media1 = DeferredMedia{ .allocator = testing.allocator, .images = &imgs1, .videos = &.{}, .blocks = &blocks1 };
+    var refusal: ?MediaRefusal = null;
+    var enc1: MediaEncode = undefined;
+    try enc1.begin(&sch, &model, &media1, 0, .{});
+    defer enc1.end();
+    while (enc1.step() == .more) {}
+    const res1 = try enc1.finish(&refusal);
+    defer _ = mlx.mlx_array_free(res1.embeddings.?);
+    try testing.expectEqual(@as(usize, 2), Probe.img_calls);
+    try testing.expectEqual(@as(usize, 1), enc1.req.cached_images);
+
+    // Turn 2: rolling window drops image A, keeps image B (cached), interleaves a video, adds image C (new).
+    const decode_before_t2 = Probe.decode_calls.load(.monotonic);
+    const frames = [_]f32{ 50, 51 };
+    const imgs2 = [_]chat_mod.ImageData{
+        .{ .pixels = "\x22", .width = 16, .height = 16, .grid_h = 2, .grid_w = 2, .undecoded = true },
+        .{ .pixels = "\x33", .width = 16, .height = 16, .grid_h = 2, .grid_w = 2, .undecoded = true },
+    };
+    const vids2 = [_]chat_mod.VideoData{.{ .pixels = std.mem.sliceAsBytes(&frames), .grid_t = 1, .grid_h = 1, .grid_w = 2 }};
+    const blocks2 = [_]MediaBlock{ .{ .kind = .image, .rows = 1 }, .{ .kind = .video, .rows = 1 }, .{ .kind = .image, .rows = 1 } };
+    const media2 = DeferredMedia{ .allocator = testing.allocator, .images = &imgs2, .videos = &vids2, .blocks = &blocks2 };
+    var enc2: MediaEncode = undefined;
+    try enc2.begin(&sch, &model, &media2, 0, .{});
+    defer enc2.end();
+    while (enc2.step() == .more) {}
+    const res2 = try enc2.finish(&refusal);
+    defer _ = mlx.mlx_array_free(res2.embeddings.?);
+    try testing.expectEqual(@as(usize, 3), Probe.img_calls);
+    try testing.expectEqual(decode_before_t2 + 1, Probe.decode_calls.load(.monotonic));
+    try testing.expectEqual(@as(usize, 1), enc2.req.cached_images);
+    try testing.expectEqual(@as(usize, 2), enc2.req.n_vision_tokens);
+    try testing.expectEqual(@as(usize, 1), enc2.req.n_video_tokens);
+    const out2 = (try encode_media.readRowsBytes(testing.allocator, res2.embeddings.?, 0, 3, 4096)) orelse return error.TestUnexpectedNull;
+    defer testing.allocator.free(out2.bytes);
+    const expected_vals2 = [_]f32{ 0x22, 0x23, 0x24, 0x25, 50, 60, 70, 80, 0x33, 0x34, 0x35, 0x36 };
+    try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(&expected_vals2), out2.bytes);
+
+    // Turn 3: cancellation right after a cache hit releases all parts cleanly with no error latch.
+    var cancel = std.atomic.Value(bool).init(false);
+    var enc3: MediaEncode = undefined;
+    try enc3.begin(&sch, &model, &media2, 0, .{ .cancel = &cancel });
+    defer enc3.end();
+    try testing.expectEqual(EncodeRun.Step.more, enc3.step());
+    cancel.store(true, .release);
+    try testing.expectEqual(EncodeRun.Step.done, enc3.step());
+    try expectError(error.Cancelled, enc3.finish(&refusal));
+    try testing.expect(!mlx.errorPending());
 }

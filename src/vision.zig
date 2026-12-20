@@ -3,6 +3,7 @@ const mlx = @import("mlx.zig");
 const model_mod = @import("model.zig");
 const model_weights = @import("model_weights.zig");
 const arch_media = @import("arch/media.zig");
+const vision_emb_cache = @import("vision_emb_cache.zig");
 
 const ModelConfig = model_mod.ModelConfig;
 const Weights = model_weights.Weights;
@@ -15,13 +16,22 @@ pub const VisionEncoder = struct {
     /// brings one.
     s: mlx.mlx_stream,
     tower: ?arch_media.Tower = null,
+    /// Per-model host-RAM LRU cache for encoded image soft-token rows (inference thread only; freed on unload).
+    emb_cache: vision_emb_cache.VisionEmbCache = .{},
 
     pub fn init(allocator: std.mem.Allocator, config: ModelConfig, weights: *Weights) !VisionEncoder {
         const tower = try arch_media.Tower.init(allocator, config, weights);
-        return .{ .allocator = allocator, .s = tower.ownStream() orelse mlx.mlx_default_gpu_stream_new(), .tower = tower };
+        const budget = vision_emb_cache.defaultBudgetBytes(@import("status.zig").getTotalMemBytes());
+        return .{
+            .allocator = allocator,
+            .s = tower.ownStream() orelse mlx.mlx_default_gpu_stream_new(),
+            .tower = tower,
+            .emb_cache = vision_emb_cache.VisionEmbCache.init(allocator, budget),
+        };
     }
 
     pub fn deinit(self: *VisionEncoder) void {
+        self.emb_cache.deinit();
         if (self.tower) |*t| t.deinit();
         _ = mlx.mlx_stream_free(self.s);
     }
