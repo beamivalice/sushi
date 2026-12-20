@@ -592,19 +592,91 @@ fn attentionGroupsImpl(o: *Ops, groups: []const Group, slot: usize, x: Arr, x_ro
     var proj = try idx_mod.projectBatch(o.s, x, idxWeights(w), dsa_cfg.norm_eps, need_scores);
     defer proj.deinit();
     const out = try o.own(api.core_mod.handle(try api.core_mod.fresh(.bfloat16, api.getShape(qkv[0]))));
-    var off: usize = 0;
-    for (groups) |g| {
-        const r = g.req;
-        const end = off + g.rows;
+    var base_off: usize = 0;
+    var base_g: usize = 0;
+    while (base_g < groups.len) {
+        const end_g = @min(base_g + attn_mod.batch_wave, groups.len);
+        const sub = groups[base_g..end_g];
+        if (sub.len == 1) {
+            const g = sub[0];
+            const r = g.req;
+            const end = base_off + g.rows;
+            var tmp: Ops = .{ .s = o.s };
+            defer tmp.deinit();
+            const cache = &r.cache.dsaSlice()[slot];
+            const p: c_int = @intCast(r.cache.pos);
+            const picks = try idx_mod.selectFromBatch(o.s, &proj, @intCast(base_off), @intCast(g.rows), cache.index, p);
+            defer if (picks) |ids| api.free(ids);
+            const a = try rowViews(&tmp, qkv, base_off, end);
+            try attn_mod.attentionInto(a[0], a[1], a[2], cache.kv, p, picks, out, @intCast(base_off));
+            base_off = end;
+            base_g = end_g;
+            continue;
+        }
+        var idx_caches: [attn_mod.batch_wave]Arr = undefined;
+        var kv_caches: [attn_mod.batch_wave]Arr = undefined;
+        var positions: [attn_mod.batch_wave]c_int = undefined;
+        var row_counts: [attn_mod.batch_wave]c_int = undefined;
+        var sub_rows: usize = 0;
+        var row_bytes: c_int = 0;
+        var uniform_kv = true;
+        for (sub, 0..) |g, s| {
+            const cache = &g.req.cache.dsaSlice()[slot];
+            idx_caches[s] = cache.index;
+            kv_caches[s] = cache.kv;
+            positions[s] = @intCast(g.req.cache.pos);
+            row_counts[s] = @intCast(g.rows);
+            sub_rows += g.rows;
+            const c_shape = api.getShape(cache.kv);
+            if (c_shape.len != 2 or (c_shape[1] != attn_mod.fp8_row_bytes and c_shape[1] != attn_mod.bf16_row_bytes)) {
+                uniform_kv = false;
+            } else if (s == 0) {
+                row_bytes = c_shape[1];
+            } else if (c_shape[1] != row_bytes) {
+                uniform_kv = false;
+            }
+        }
+        if (!uniform_kv) {
+            var off = base_off;
+            for (sub) |g| {
+                const r = g.req;
+                const end = off + g.rows;
+                var tmp: Ops = .{ .s = o.s };
+                defer tmp.deinit();
+                const cache = &r.cache.dsaSlice()[slot];
+                const p: c_int = @intCast(r.cache.pos);
+                const picks = try idx_mod.selectFromBatch(o.s, &proj, @intCast(off), @intCast(g.rows), cache.index, p);
+                defer if (picks) |ids| api.free(ids);
+                const a = try rowViews(&tmp, qkv, off, end);
+                try attn_mod.attentionInto(a[0], a[1], a[2], cache.kv, p, picks, out, @intCast(off));
+                off = end;
+            }
+            base_off = off;
+            base_g = end_g;
+            continue;
+        }
+        const meta_buf = try std.heap.c_allocator.alloc(i32, sub_rows * 2);
+        defer std.heap.c_allocator.free(meta_buf);
+        var mr: usize = 0;
+        for (sub, 0..) |g, s| {
+            const p0 = positions[s];
+            for (0..g.rows) |lt| {
+                meta_buf[mr * 2 + 0] = @intCast(s);
+                meta_buf[mr * 2 + 1] = p0 + @as(c_int, @intCast(lt));
+                mr += 1;
+            }
+        }
+        const kv_meta = try api.newData(meta_buf.ptr, &.{@intCast(sub_rows * 2)}, .int32);
+        defer api.free(kv_meta);
+        var picks_arr: [attn_mod.batch_wave]?Arr = @splat(null);
+        defer for (picks_arr[0..sub.len]) |p| if (p) |ids| api.free(ids);
+        try idx_mod.selectWave(o.s, &proj, @intCast(base_off), idx_caches[0..sub.len], positions[0..sub.len], row_counts[0..sub.len], kv_meta, picks_arr[0..sub.len]);
         var tmp: Ops = .{ .s = o.s };
         defer tmp.deinit();
-        const cache = &r.cache.dsaSlice()[slot];
-        const p: c_int = @intCast(r.cache.pos);
-        const picks = try idx_mod.selectFromBatch(o.s, &proj, @intCast(off), @intCast(g.rows), cache.index, p);
-        defer if (picks) |ids| api.free(ids);
-        const a = try rowViews(&tmp, qkv, off, end);
-        try attn_mod.attentionInto(a[0], a[1], a[2], cache.kv, p, picks, out, @intCast(off));
-        off = end;
+        const a = try rowViews(&tmp, qkv, base_off, base_off + sub_rows);
+        try attn_mod.attentionWave(a[0], a[1], a[2], kv_caches[0..sub.len], positions[0..sub.len], row_counts[0..sub.len], picks_arr[0..sub.len], kv_meta, out, @intCast(base_off));
+        base_off += sub_rows;
+        base_g = end_g;
     }
     return linear(o, out, w.wo);
 }
@@ -663,7 +735,22 @@ fn canShareExpertInput(
 }
 
 fn expertsImpl(sink: anytype, o: *Ops, w: W.LatentMoeW, shared: Arr, shared_qa: ?fast6.QuantizedActivation, shortcut: Arr, shortcut_rot: ?Arr, c: *const cfg.Config, stream: ?*stream_mod.StreamEngine, shared_rotated: bool) !moe_mod.Result {
-    const logits = try o.own(try moe_mod.gateLogits(shortcut, w.gate.weight));
+    const route_opts: moe_mod.RouteOpts = .{
+        .bias_on_score = c.moe.bias_on_score,
+        .routed_scale = c.moe.routed_scale,
+        .top_k = c.moe.top_k,
+        .clamp_scale = c.clamp_scale,
+    };
+    const t_rows = api.getShape(shortcut)[0];
+    const n_exp = api.getShape(w.gate.weight)[0];
+    const fuse_router = @TypeOf(sink) == @TypeOf(null) and w.bank != .streamed and
+        t_rows >= 2 and t_rows <= 4 and moe_mod.gateRouterFits(t_rows, n_exp);
+    const logits: Arr = if (fuse_router) api.none else try o.own(try moe_mod.gateLogits(shortcut, w.gate.weight));
+    const fused_routes: ?[2]Arr = if (fuse_router) try moe_mod.gateLogitsRouter(shortcut, w.gate.weight, w.router_biases, route_opts) else null;
+    defer if (fused_routes) |r| {
+        api.free(r[0]);
+        api.free(r[1]);
+    };
     const share_input = shortcut_rot == null and canShareExpertInput(shared, shared_qa != null, shared_rotated, shortcut, w.routed_expert_down_proj, w.shared_experts.w1);
     const shared_proj = if (share_input) try projections(o, shortcut, 2, .{ w.routed_expert_down_proj, w.shared_experts.w1 }) else undefined;
     const latent = if (share_input)
@@ -672,15 +759,11 @@ fn expertsImpl(sink: anytype, o: *Ops, w: W.LatentMoeW, shared: Arr, shared_qa: 
         try linearMaybeRotated(o, sr, w.routed_expert_down_proj, true)
     else
         try linear(o, shortcut, w.routed_expert_down_proj);
-    const route_opts: moe_mod.RouteOpts = .{
-        .bias_on_score = c.moe.bias_on_score,
-        .routed_scale = c.moe.routed_scale,
-        .top_k = c.moe.top_k,
-        .clamp_scale = c.clamp_scale,
-    };
     const rot_up = w.bank != .streamed and canFuseRotate(latent, w.routed_expert_up_proj);
     const y = try o.own(if (@TypeOf(sink) != @TypeOf(null))
         try sink.routed(latent, logits, w, c.norm_eps, route_opts, rot_up)
+    else if (fused_routes) |routes|
+        try moe_mod.routedLatentFromRoutes(latent, routes, api.getShape(w.gate.weight)[0], w.bank, w.routed_expert_norm, c.norm_eps, route_opts, rot_up)
     else switch (w.bank) {
         .streamed => |moe_idx| try (stream orelse return error.MissingExpertStream).routedLatent(moe_idx, latent, logits, w.router_biases, w.routed_expert_norm, c.norm_eps, route_opts),
         .dense, .ragged, .pair1 => try moe_mod.routedLatentRotated(latent, logits, w.router_biases, w.bank, w.routed_expert_norm, c.norm_eps, route_opts, rot_up),

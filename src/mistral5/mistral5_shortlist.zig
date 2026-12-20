@@ -312,7 +312,7 @@ pub const specs = scalar ++ [_]mlp.custom.KernelSpec{
         .outputs = scalar[1].outputs,
         .params = &.{
             .{ .name = "CAP", .kind = .ct_int, .ints = &.{ 4, 8 } },
-            .{ .name = "WIDTH", .kind = .ct_int, .ints = &.{ 44, 64 } },
+            .{ .name = "WIDTH", .kind = .ct_int, .ints = &.{ 24, 44, 64 } },
             .{ .name = "ROWS", .kind = .ignored },
         },
         .source =
@@ -322,6 +322,7 @@ pub const specs = scalar ++ [_]mlp.custom.KernelSpec{
         \\threadgroup uint4 signs[CAP][WIDTH], high[CAP][WIDTH];
         \\threadgroup float peaks[CAP][4];
         \\threadgroup uint winners[CAP][4];
+        \\threadgroup int bias[CAP];
         \\for (uint r=0;r<rows;r++){
         \\    float sum=0.f;
         \\    for(uint j=sg;j<width;j+=4) sum+=abs(float(x[(r*width+j)*32+l]));
@@ -342,108 +343,46 @@ pub const specs = scalar ++ [_]mlp.custom.KernelSpec{
         \\    }
         \\}
         \\threadgroup_barrier(mem_flags::mem_threadgroup);
-        \\int bias[CAP];
-        \\float best[CAP];
-        \\uint id[CAP];
-        \\#pragma unroll
-        \\for(uint r=0;r<CAP;r++) if(r<rows){
+        \\for(uint r=sg;r<rows;r+=4){
         \\    uint extra=0;
         \\    for(uint j=l;j<width;j+=32) extra+=popcount(((threadgroup uint*)high[r])[j]);
-        \\    bias[r]=int(32*width+simd_sum(extra));
-        \\    best[r]=-INFINITY;
-        \\    id[r]=0xffffffffu;
+        \\    const int row_bias=int(32*width+simd_sum(extra));
+        \\    if(l==0){
+        \\        bias[r]=row_bias;
+        \\        for(uint s=0;s<4;s++){
+        \\            peaks[r][s]=-INFINITY;
+        \\            winners[r][s]=0xffffffffu;
+        \\        }
+        \\    }
         \\}
+        \\threadgroup_barrier(mem_flags::mem_threadgroup);
         \\const uint n=uint(codes_shape[0]);
         \\const uint step=4u*stride;
         \\const size_t row_step=size_t(step)*k;
         \\const bool active=l<k;
         \\const device uint4* W=(const device uint4*)codes;
-        \\if(k<=32){
-        \\    // Software-pipeline 2 vocab rows per iteration; keep query planes in registers for CAP<=4.
-        \\    if(CAP<=4){
-        \\        uint4 ns0[CAP], h0[CAP];
-        \\        #pragma unroll
-        \\        for(uint r=0;r<CAP;r++){
-        \\            const bool live=(r<rows)&&active;
-        \\            ns0[r]=live?signs[r][l]:uint4(0u);
-        \\            h0[r]=live?high[r][l]:uint4(0u);
-        \\        }
-        \\        for(uint v=b+sg*stride;v<n;v+=2u*step){
-        \\            const uint u=v+step;
-        \\            const bool oku=u<n;
-        \\            const float sv=float(scales[v]);
-        \\            const float su=oku?float(scales[u]):0.f;
-        \\            uint4 a0=0, a1=0;
-        \\            if(active){
-        \\                const device uint4* wptr=W+size_t(v)*k+l;
-        \\                a0=wptr[0];
-        \\                if(oku) a1=wptr[row_step];
-        \\            }
-        \\            #pragma unroll
-        \\            for(uint r=0;r<CAP;r++) if(r<rows){
-        \\                const uint4 x0=active?(a0^ns0[r]):uint4(0u);
-        \\                const uint4 c0=popcount(x0)+popcount(x0&h0[r]);
-        \\                const float s0=float(2*int(simd_sum(c0.x+c0.y+c0.z+c0.w))-bias[r])*sv;
-        \\                if(s0>best[r]){best[r]=s0;id[r]=v;}
-        \\            }
-        \\            if(oku){
-        \\                #pragma unroll
-        \\                for(uint r=0;r<CAP;r++) if(r<rows){
-        \\                    const uint4 x1=active?(a1^ns0[r]):uint4(0u);
-        \\                    const uint4 c1=popcount(x1)+popcount(x1&h0[r]);
-        \\                    const float s1=float(2*int(simd_sum(c1.x+c1.y+c1.z+c1.w))-bias[r])*su;
-        \\                    if(s1>best[r]){best[r]=s1;id[r]=u;}
-        \\                }
-        \\            }
-        \\        }
-        \\    } else {
-        \\        for(uint v=b+sg*stride;v<n;v+=2u*step){
-        \\            const uint u=v+step;
-        \\            const bool oku=u<n;
-        \\            const float sv=float(scales[v]);
-        \\            const float su=oku?float(scales[u]):0.f;
-        \\            uint4 a0=0, a1=0;
-        \\            if(active){
-        \\                const device uint4* wptr=W+size_t(v)*k+l;
-        \\                a0=wptr[0];
-        \\                if(oku) a1=wptr[row_step];
-        \\            }
-        \\            #pragma unroll
-        \\            for(uint r=0;r<CAP;r++) if(r<rows){
-        \\                const uint4 x0=active?(a0^signs[r][l]):uint4(0u);
-        \\                const uint4 h=active?high[r][l]:uint4(0u);
-        \\                const uint4 c0=popcount(x0)+popcount(x0&h);
-        \\                const float s0=float(2*int(simd_sum(c0.x+c0.y+c0.z+c0.w))-bias[r])*sv;
-        \\                if(s0>best[r]){best[r]=s0;id[r]=v;}
-        \\            }
-        \\            if(oku){
-        \\                #pragma unroll
-        \\                for(uint r=0;r<CAP;r++) if(r<rows){
-        \\                    const uint4 x1=active?(a1^signs[r][l]):uint4(0u);
-        \\                    const uint4 h=active?high[r][l]:uint4(0u);
-        \\                    const uint4 c1=popcount(x1)+popcount(x1&h);
-        \\                    const float s1=float(2*int(simd_sum(c1.x+c1.y+c1.z+c1.w))-bias[r])*su;
-        \\                    if(s1>best[r]){best[r]=s1;id[r]=u;}
-        \\                }
-        \\            }
+        \\// Stream 1 vocab row per iteration and reuse peaks/winners/bias in TG SRAM to avoid
+        \\// Apple10's 96/128-GPR cliffs (~178 GPR spill at CAP=8) and keep alloca at 0 B.
+        \\if(WIDTH<=32 || k<=32){
+        \\    const device uint4* wptr=W+size_t(b+sg*stride)*k+l;
+        \\    for(uint v=b+sg*stride;v<n;v+=step,wptr+=row_step){
+        \\        const float sv=float(scales[v]);
+        \\        const uint4 a0=active?wptr[0]:uint4(0u);
+        \\        for(uint r=0;r<rows;r++){
+        \\            const uint4 x0=active?(a0^signs[r][l]):uint4(0u);
+        \\            const uint4 c0=popcount(x0)+popcount(x0&(active?high[r][l]:uint4(0u)));
+        \\            const float s0=float(2*int(simd_sum(c0.x+c0.y+c0.z+c0.w))-bias[r])*sv;
+        \\            if(l==0 && s0>peaks[r][sg]){peaks[r][sg]=s0; winners[r][sg]=v;}
         \\        }
         \\    }
         \\} else {
         \\    const bool active1=(l+32u)<k;
-        \\    for(uint v=b+sg*stride;v<n;v+=2u*step){
-        \\        const uint u=v+step;
-        \\        const bool oku=u<n;
+        \\    const device uint4* wptr=W+size_t(b+sg*stride)*k+l;
+        \\    for(uint v=b+sg*stride;v<n;v+=step,wptr+=row_step){
         \\        const float sv=float(scales[v]);
-        \\        const float su=oku?float(scales[u]):0.f;
-        \\        const device uint4* wptr=W+size_t(v)*k+l;
-        \\        uint4 a0=wptr[0], b0=0, a1=0, b1=0;
-        \\        if(active1) b0=wptr[32];
-        \\        if(oku){
-        \\            a1=wptr[row_step];
-        \\            if(active1) b1=wptr[row_step+32];
-        \\        }
-        \\        #pragma unroll
-        \\        for(uint r=0;r<CAP;r++) if(r<rows){
+        \\        const uint4 a0=wptr[0];
+        \\        const uint4 b0=active1?wptr[32]:uint4(0u);
+        \\        for(uint r=0;r<rows;r++){
         \\            const uint4 x0=a0^signs[r][l];
         \\            uint4 c0=popcount(x0)+popcount(x0&high[r][l]);
         \\            if(active1){
@@ -451,25 +390,10 @@ pub const specs = scalar ++ [_]mlp.custom.KernelSpec{
         \\                c0+=popcount(y0)+popcount(y0&high[r][l+32u]);
         \\            }
         \\            const float s0=float(2*int(simd_sum(c0.x+c0.y+c0.z+c0.w))-bias[r])*sv;
-        \\            if(s0>best[r]){best[r]=s0;id[r]=v;}
-        \\        }
-        \\        if(oku){
-        \\            #pragma unroll
-        \\            for(uint r=0;r<CAP;r++) if(r<rows){
-        \\                const uint4 x1=a1^signs[r][l];
-        \\                uint4 c1=popcount(x1)+popcount(x1&high[r][l]);
-        \\                if(active1){
-        \\                    const uint4 y1=b1^signs[r][l+32u];
-        \\                    c1+=popcount(y1)+popcount(y1&high[r][l+32u]);
-        \\                }
-        \\                const float s1=float(2*int(simd_sum(c1.x+c1.y+c1.z+c1.w))-bias[r])*su;
-        \\                if(s1>best[r]){best[r]=s1;id[r]=u;}
-        \\            }
+        \\            if(l==0 && s0>peaks[r][sg]){peaks[r][sg]=s0; winners[r][sg]=v;}
         \\        }
         \\    }
         \\}
-        \\#pragma unroll
-        \\for(uint r=0;r<CAP;r++) if(r<rows && l==0){peaks[r][sg]=best[r]; winners[r][sg]=id[r];}
         \\threadgroup_barrier(mem_flags::mem_threadgroup);
         \\if(sg==0) for(uint r=0;r<rows;r++){
         \\    float val=peaks[r][l&3];
@@ -628,7 +552,8 @@ fn coarseBatch(x: A, pair: [2]A, groups: c_int, n: c_int) !A {
     var cfg: api.KernelConfig = .{ .grid = .{ 128 * groups, 1, 1 }, .group = .{ 128, 1, 1 } };
     try cfg.addOutput(&.{ n, groups }, .uint32);
     try cfg.addTemplate("CAP", .{ .int = if (n <= 4) 4 else 8 });
-    try cfg.addTemplate("WIDTH", .{ .int = if (api.getShape(x)[1] <= 5632) 44 else 64 });
+    const d = api.getShape(x)[1];
+    try cfg.addTemplate("WIDTH", .{ .int = if (d <= 3072) 24 else if (d <= 5632) 44 else 64 });
     return api.launch1(try mlp.kernel(specs[4]), &.{ x, pair[0], pair[1] }, &cfg);
 }
 

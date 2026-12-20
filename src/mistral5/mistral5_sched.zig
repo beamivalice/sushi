@@ -290,6 +290,107 @@ pub fn slotCopyEligible(gen: *const Generator, stream_exact: bool, layout_exact:
     return gen.prompt_ids_owned.len + gen.generated_ids.items.len >= @import("../mtp_lookup.zig").NGRAM - 1;
 }
 
+/// Model- and hardware-aware grouped cost policy.
+/// On G17 PAIR1 loads, `cliff_rows` matches `decodeTokensG17(expert_hidden_dim)`
+/// (16 on Nano <=4096, 4 on Flash 7168) so crossing the FP32 -> INT8 NAX kernel
+/// switch isolates its step jump in `cliff_ms` + `wide_row_ms` instead of spiking
+/// narrow `row_ms` and causing `plain_gain` oscillations.
+pub fn costPolicyFor(config: *const Config) group_policy.CostPolicy {
+    const c = if (config.mistral5) |*cfg| cfg else return GroupTraits.cost_policy;
+    const is_pair1 = @import("mistral5_bill.zig").isPair1(c);
+    const has_g17 = @import("sushi_device").current().has(.matrix_g17);
+    if (!is_pair1 or !has_g17) return GroupTraits.cost_policy;
+    const cliff_rows: usize = @intCast(@max(0, @import("mistral5_pair1_moe.zig").decodeTokensG17(c.moe.expert_hidden_dim)));
+    const resident: group_policy.CostPriors = if (c.moe.expert_hidden_dim <= 4096)
+        .{ .base_ms = 7.2, .row_ms = 0.9, .draft_ms = 1.5, .cliff_rows = cliff_rows, .outlier_cap_mult = 1.5 }
+    else
+        .{ .base_ms = 15.0, .row_ms = 3.5, .draft_ms = 1.5, .cliff_rows = cliff_rows, .outlier_cap_mult = 1.5 };
+    return .{
+        .resident = resident,
+        .streamed = GroupTraits.cost_policy.streamed,
+        .plain_row_drift = GroupTraits.cost_policy.plain_row_drift,
+        .require_measured_plain = true,
+        .guard_sparse_verify = true,
+        .stale_plain_rounds = 16,
+        .row_alpha = GroupTraits.cost_policy.row_alpha,
+    };
+}
+
+/// When a batch sits strictly below a measured piecewise kernel cliff (`n < cliff_rows < cap`),
+/// check whether crossing into the wide regime beats staying narrow under the slots' acceptance priors.
+/// Returns `cliff_rows / n - 1` when staying narrow wins so `draftBatch` avoids wasted draft steps.
+pub fn cliffAwareDraftWidth(
+    cost: *const group_policy.GroupCost,
+    n: usize,
+    cap: usize,
+    priors: []const f32,
+    max_d: usize,
+    any_forced: bool,
+) usize {
+    if (any_forced or max_d == 0 or n == 0 or n > max_rows or priors.len == 0) return max_d;
+    const cliff = cost.cliff_rows;
+    if (cliff == 0 or n >= cliff or cap <= cliff) return max_d;
+    if (cost.wide_samples == 0 or !std.math.isFinite(cost.cliff_ms) or cost.cliff_ms <= 0.0) return max_d;
+    const narrow_d = cliff / n -| 1;
+    if (narrow_d == 0 or max_d <= narrow_d) return max_d;
+    var synth_probs: [max_rows][mtp.depth]f32 = undefined;
+    var synth_slices: [max_rows][]const f32 = undefined;
+    const synth_min: [max_rows]usize = @splat(1);
+    var synth_max: [max_rows]usize = undefined;
+    var synth_out: [max_rows]usize = undefined;
+    const d_clamped = @min(max_d, mtp.depth);
+    for (0..n) |i| {
+        if (i < priors.len) {
+            const p = if (std.math.isFinite(priors[i])) std.math.clamp(priors[i], 0.05, 0.98) else 0.75;
+            @memset(synth_probs[i][0..d_clamped], p);
+            synth_slices[i] = synth_probs[i][0..d_clamped];
+            synth_max[i] = 1 + d_clamped;
+        } else {
+            synth_slices[i] = &.{};
+            synth_max[i] = 1;
+        }
+    }
+    group_policy.allocateGroupWidthsPiecewise(cost, n, cap, synth_min[0..n], synth_max[0..n], synth_slices[0..n], synth_out[0..n]);
+    var max_w: usize = 1;
+    for (synth_out[0..n]) |w| max_w = @max(max_w, w);
+    return if (max_w -| 1 > narrow_d) max_d else narrow_d;
+}
+
+/// Pre-draft profitability gate for batched MTP (applies to both resident and streamed loads)
+/// with periodic exploration probes so regime shifts from prose -> code recover promptly.
+pub fn shouldSkipPredraft(
+    gs: *group_policy.GroupSchedState,
+    n: usize,
+    cap: usize,
+    priors: []const f32,
+    max_d: []const usize,
+    any_forced: bool,
+) bool {
+    if (any_forced or n < 2 or n > max_rows or !gs.cost.plainReady(n) or !gs.cost.verifyReady()) {
+        gs.predraft_skip_streak = 0;
+        gs.predraft_probed = false;
+        return false;
+    }
+    if (group_policy.predraftBatchProfitable(&gs.cost, n, cap, priors, max_d, group_policy.GroupSchedState.predraft_draft_margin)) {
+        gs.predraft_skip_streak = 0;
+        gs.predraft_probed = false;
+        return false;
+    }
+    if (gs.gates[n].trial and gs.gates[n].window == 0) {
+        gs.predraft_skip_streak = 0;
+        gs.predraft_probed = true;
+        return false;
+    }
+    gs.predraft_skip_streak +|= 1;
+    if (gs.predraft_skip_streak >= group_policy.GroupSchedState.predraft_probe_interval) {
+        gs.predraft_skip_streak = 0;
+        gs.predraft_probed = true;
+        return false;
+    }
+    gs.predraft_probed = false;
+    return true;
+}
+
 const GroupTraits = struct {
     pub const Model = *model.Model;
     pub const Request = *model.Request;
@@ -477,7 +578,7 @@ const GroupTraits = struct {
         allocator: std.mem.Allocator,
         xfm: *Trunk,
         m: Model,
-        _: *group_policy.GroupSchedState,
+        gs: *group_policy.GroupSchedState,
         batch: []const *Slot,
         ctxs: []const *ForwardCtx,
         reqs: []const Request,
@@ -486,15 +587,19 @@ const GroupTraits = struct {
         copy_only: bool,
         scope: *DraftScope,
     ) !?group_policy.PlainReason {
+        gs.cost.sunk_draft_ms = 0;
         const n = batch.len;
         const copy_arm = drafter.Hooks.copyArm(xfm);
         const layout_exact = copy_arm != null;
         const stream_exact = mlx.engine.isStream(m.s) and layout_exact;
+        var greedy_slot_idx: [model.max_batch]usize = undefined;
         var greedy_reqs: [model.max_batch]*model.Request = undefined;
         var greedy_ids: [model.max_batch]u32 = undefined;
         var greedy_limits: [model.max_batch]usize = undefined;
-        var greedy_d: [model.max_batch]usize = undefined;
+        var greedy_priors: [model.max_batch]f32 = undefined;
         var greedy_n: usize = 0;
+        var max_greedy_limit: usize = 0;
+        var any_greedy_forced = false;
 
         for (batch, ctxs, reqs, wants, 0..) |slot, ctx, req, want, i| {
             if (!want) continue;
@@ -520,23 +625,33 @@ const GroupTraits = struct {
                     scope.copies[d][0] = gen.next_token_id;
                     scope.copy_len[d] = 1 + res.len;
                     scope.strong[d] = res.strong;
+                    scope.slot_draft_idx[i] = d;
+                    scope.n_drafting += 1;
+                    continue;
                 }
             }
-            if (!scope.isCopy(d)) {
-                if (copy_only) continue;
-                const width: u32 = @intCast(@min(limit, cap / n - 1));
-                if (req.cache.pos != ctx.cache.step or req.verify != null) return error.Mistral5CachePositionMismatch;
-                scope.blocks[d] = .{ .allocator = m.allocator, .ids = &.{}, .conf = &.{} };
-                greedy_reqs[greedy_n] = req;
-                greedy_ids[greedy_n] = gen.next_token_id;
-                greedy_limits[greedy_n] = width;
-                greedy_d[greedy_n] = d;
-                greedy_n += 1;
-            }
-            scope.slot_draft_idx[i] = d;
-            scope.n_drafting += 1;
+            if (copy_only) continue;
+            const width: u32 = @intCast(@min(limit, cap / n - 1));
+            if (req.cache.pos != ctx.cache.step or req.verify != null) return error.Mistral5CachePositionMismatch;
+            greedy_slot_idx[greedy_n] = i;
+            greedy_reqs[greedy_n] = req;
+            greedy_ids[greedy_n] = gen.next_token_id;
+            greedy_limits[greedy_n] = width;
+            greedy_priors[greedy_n] = gen.drafter_policy.group_accept_prior;
+            max_greedy_limit = @max(max_greedy_limit, width);
+            if (group_sched.slotForcesDraft(gen)) any_greedy_forced = true;
+            greedy_n += 1;
         }
         if (greedy_n > 0) {
+            const cliff_cap = cliffAwareDraftWidth(&gs.cost, n, cap, greedy_priors[0..greedy_n], max_greedy_limit, any_greedy_forced);
+            for (greedy_limits[0..greedy_n]) |*lim| lim.* = @min(lim.*, cliff_cap);
+            if (shouldSkipPredraft(gs, n, cap, greedy_priors[0..greedy_n], greedy_limits[0..greedy_n], any_greedy_forced)) {
+                if (scope.n_drafting == 0) {
+                    gs.tick_predraft_skip = true;
+                    return .gain;
+                }
+                return null;
+            }
             var timer = Stopwatch.init(sch.io);
             var out: [model.max_batch]mtp.Draft = undefined;
             const api_scope = api.enter(m.s);
@@ -553,10 +668,16 @@ const GroupTraits = struct {
                     greedy_limits[offset..][0..chunk],
                     out[offset..][0..chunk],
                 );
-                for (0..chunk) |j| scope.blocks[greedy_d[offset + j]] = out[offset + j];
+                for (0..chunk) |j| {
+                    const d = scope.n_drafting;
+                    scope.blocks[d] = out[offset + j];
+                    scope.slot_draft_idx[greedy_slot_idx[offset + j]] = d;
+                    scope.n_drafting += 1;
+                }
                 offset += chunk;
             }
             scope.draft_ns += timer.read();
+            gs.cost.sunk_draft_ms = @as(f64, @floatFromInt(scope.draft_ns)) / 1e6;
         }
         return if (scope.n_drafting == 0) .ineligible else null;
     }
@@ -601,11 +722,47 @@ const GroupTraits = struct {
         min_rows_slot: []const usize,
         max_rows_slot: []const usize,
         prob_slices: []const []const f32,
-        desired_rows: []const usize,
+        _: []const usize,
         perm: []usize,
         final_rows: []usize,
     ) group_sched.FinalizeWidthsDecision {
-        return group_sched.finalizeTemplateWidths(gs, n, cap, any_forced, false, &.{}, min_rows_slot, max_rows_slot, prob_slices, desired_rows, perm, final_rows, null);
+        // Both fallback and verify pay the completed draft. Keep the measured plain baseline intact.
+        var allocation = gs.cost;
+        const paid = std.math.isFinite(allocation.sunk_draft_ms) and allocation.sunk_draft_ms > 0;
+        if (paid and n > 0 and n <= max_rows) allocation.plain_ms[n] = gs.cost.plainAt(n) + allocation.sunk_draft_ms;
+        group_policy.allocateGroupWidthsPiecewise(
+            &allocation,
+            n,
+            cap,
+            min_rows_slot,
+            max_rows_slot,
+            prob_slices,
+            final_rows,
+        );
+        var any_verify = false;
+        for (final_rows[0..n]) |w| {
+            if (w >= 2) {
+                any_verify = true;
+                break;
+            }
+        }
+        if (any_verify) {
+            group_policy.sortPermByDesired(n, final_rows, prob_slices, perm);
+            gs.resetPlainGain();
+            return .proceed;
+        }
+        if (comptime !builtin.is_test) {
+            if (!any_forced and n > 0 and n <= max_rows and gs.gates[n].mode != .plain and
+                gs.maybeProbePlainGain(n, cap, max_rows_slot, prob_slices, final_rows))
+            {
+                group_policy.sortPermByDesired(n, final_rows, prob_slices, perm);
+                return .proceed;
+            }
+        }
+        return .{ .plain_fallback = .{
+            .allow_plain = !builtin.is_test and !any_forced,
+            .template_cap_blocked = false,
+        } };
     }
 
     pub const beginGroupVerify = drafter.beginGroupVerify;
@@ -730,7 +887,7 @@ pub fn batchedForward(
     const m = try model.of(xfm);
     const scope = api.enter(m.s);
     defer scope.end();
-    GroupTraits.groupSched(xfm).ensure(GroupTraits.cost_policy, !@import("mistral5_load.zig").isStreamingActive(&xfm.config));
+    GroupTraits.groupSched(xfm).ensure(costPolicyFor(&xfm.config), !@import("mistral5_load.zig").isStreamingActive(&xfm.config));
     return group_rt.batchedForward(sch, allocator, xfm, batch, next_tokens, ctxs, rope_offsets, arm, hidden_rows);
 }
 
@@ -989,4 +1146,136 @@ test "mistral5 plainGreedyBatchEligible gates fast6_g1 only with strict greedy a
     slots[1].legacy_gen.?.sampling.suppress_mask = fake_a;
     const ok = plainGreedyBatchEligible(&m, ptrs[0..2]).?;
     try std.testing.expectEqual(fake_a.ctx, ok.suppress.?.ctx);
+}
+
+test "mistral5 costPolicyFor matches Nano and Flash G17 cliffs and falls back otherwise" {
+    const device = @import("sushi_device");
+    var m5_cfg = std.mem.zeroes(@import("mistral5_config.zig").Config);
+    m5_cfg.pack = .{ .expert_format = .pair1 };
+    var cfg: Config = .{ .model_type = "mistral5", .mistral5 = m5_cfg };
+    {
+        const nax = device.withProfile(device.Profile.from("applegpu_g17s", .{ .major = 26, .minor = 4 }, false));
+        defer nax.end();
+        cfg.mistral5.?.moe.expert_hidden_dim = 4096;
+        const nano = costPolicyFor(&cfg);
+        try std.testing.expectEqual(@as(usize, 16), nano.resident.cliff_rows);
+        try std.testing.expectApproxEqAbs(@as(f64, 7.2), nano.resident.base_ms, 1e-9);
+        try std.testing.expectApproxEqAbs(@as(f64, 0.9), nano.resident.row_ms, 1e-9);
+        try std.testing.expectApproxEqAbs(@as(f64, 1.5), nano.resident.outlier_cap_mult, 1e-9);
+        try std.testing.expectEqual(@as(u8, 16), nano.stale_plain_rounds);
+
+        cfg.mistral5.?.moe.expert_hidden_dim = 7168;
+        const flash = costPolicyFor(&cfg);
+        try std.testing.expectEqual(@as(usize, 4), flash.resident.cliff_rows);
+        try std.testing.expectApproxEqAbs(@as(f64, 15.0), flash.resident.base_ms, 1e-9);
+        try std.testing.expectApproxEqAbs(@as(f64, 3.5), flash.resident.row_ms, 1e-9);
+        try std.testing.expectApproxEqAbs(@as(f64, 1.5), flash.resident.outlier_cap_mult, 1e-9);
+    }
+    {
+        const simd = device.withProfile(device.simdOnly());
+        defer simd.end();
+        cfg.mistral5.?.moe.expert_hidden_dim = 4096;
+        try std.testing.expectEqual(@as(usize, 0), costPolicyFor(&cfg).resident.cliff_rows);
+    }
+}
+
+test "mistral5 cliffAwareDraftWidth avoids wasted wide draft steps below measured cliffs" {
+    const device = @import("sushi_device");
+    const nax = device.withProfile(device.Profile.from("applegpu_g17s", .{ .major = 26, .minor = 4 }, false));
+    defer nax.end();
+    var m5_cfg = std.mem.zeroes(@import("mistral5_config.zig").Config);
+    m5_cfg.pack = .{ .expert_format = .pair1 };
+    m5_cfg.moe.expert_hidden_dim = 4096;
+    const cfg: Config = .{ .model_type = "mistral5", .mistral5 = m5_cfg };
+    var gs: group_policy.GroupSchedState = .{};
+    gs.ensure(costPolicyFor(&cfg), true);
+    gs.cost.observePlain(8, 13.8);
+    const p75: [8]f32 = @splat(0.75);
+
+    // Before wide_samples > 0, never clamp so the model can measure the wide regime.
+    try std.testing.expectEqual(@as(usize, 3), cliffAwareDraftWidth(&gs.cost, 8, 32, &p75, 3, false));
+
+    // Once wide cliff is measured as costly, Nano c=8 clamps draft width to narrow_d = 16/8 - 1 = 1.
+    gs.cost.wide_samples = 4;
+    gs.cost.cliff_ms = 10.0;
+    gs.cost.wide_row_ms = 1.1;
+    try std.testing.expectEqual(@as(usize, 1), cliffAwareDraftWidth(&gs.cost, 8, 32, &p75, 3, false));
+    // Forced runs never clamp.
+    try std.testing.expectEqual(@as(usize, 3), cliffAwareDraftWidth(&gs.cost, 8, 32, &p75, 3, true));
+
+    // High-acceptance batch with small cliff keeps full width = 3.
+    const p95: [8]f32 = @splat(0.95);
+    gs.cost.cliff_ms = 1.0;
+    gs.cost.wide_row_ms = 0.6;
+    try std.testing.expectEqual(@as(usize, 3), cliffAwareDraftWidth(&gs.cost, 8, 32, &p95, 3, false));
+
+    // Flash (cliff_rows = 4) at c=4/c=8 sits at/above the cliff so never clamps.
+    gs.cost.cliff_rows = 4;
+    gs.cost.cliff_ms = 15.0;
+    try std.testing.expectEqual(@as(usize, 7), cliffAwareDraftWidth(&gs.cost, 4, 32, p75[0..4], 7, false));
+    try std.testing.expectEqual(@as(usize, 3), cliffAwareDraftWidth(&gs.cost, 8, 32, &p75, 3, false));
+}
+
+test "mistral5 shouldSkipPredraft and finalizeWidths prevent unprofitable draft overhead and sunk-draft aborts" {
+    const device = @import("sushi_device");
+    const nax = device.withProfile(device.Profile.from("applegpu_g17s", .{ .major = 26, .minor = 4 }, false));
+    defer nax.end();
+    var m5_cfg = std.mem.zeroes(@import("mistral5_config.zig").Config);
+    m5_cfg.pack = .{ .expert_format = .pair1 };
+    m5_cfg.moe.expert_hidden_dim = 4096;
+    const nano_cfg: Config = .{ .model_type = "mistral5", .mistral5 = m5_cfg };
+    var gs: group_policy.GroupSchedState = .{};
+    gs.ensure(costPolicyFor(&nano_cfg), true);
+    gs.cost.observePlain(8, 13.8);
+    gs.cost.row_samples = 4;
+    gs.cost.draft_ms = 4.0;
+    const max_d: [8]usize = @splat(3);
+    const low_p: [8]f32 = @splat(0.45);
+    const high_p: [8]f32 = @splat(0.90);
+
+    // Unprofitable resident c=8 batch skips drafting except on periodic probe tick.
+    try std.testing.expect(shouldSkipPredraft(&gs, 8, 32, &low_p, &max_d, false));
+    // Forced runs never skip.
+    try std.testing.expect(!shouldSkipPredraft(&gs, 8, 32, &low_p, &max_d, true));
+    // High-confidence batch proceeds and resets skip streak.
+    try std.testing.expect(!shouldSkipPredraft(&gs, 8, 32, &high_p, &max_d, false));
+    // Probe tick fires every predraft_probe_interval ticks.
+    var probes: usize = 0;
+    for (0..group_policy.GroupSchedState.predraft_probe_interval) |_| {
+        if (!shouldSkipPredraft(&gs, 8, 32, &low_p, &max_d, false)) probes += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 1), probes);
+
+    // finalizeWidths charges sunk_draft_ms so borderline drafts already paid for are verified, not discarded.
+    m5_cfg.moe.expert_hidden_dim = 7168;
+    const flash_cfg: Config = .{ .model_type = "mistral5", .mistral5 = m5_cfg };
+    var fgs: group_policy.GroupSchedState = .{};
+    fgs.ensure(costPolicyFor(&flash_cfg), true);
+    fgs.cost.observePlain(4, 30.0);
+    fgs.cost.wide_samples = 4;
+    fgs.cost.cliff_ms = 4.0;
+    fgs.cost.wide_row_ms = 4.0;
+    const mins: [4]usize = @splat(1);
+    const maxs: [4]usize = @splat(4);
+    const desired: [4]usize = @splat(1);
+    // q = 0.61: beats plainAt(4)=30 + sunk_draft_ms=6 (=36ms -> q_min=0.44) + 4ms cliff,
+    // while failing against bare plainAt(4)=30ms (q_min=0.533 + cliff).
+    const p61 = [_]f32{ 0.61, 0.50, 0.40 };
+    const probs: [4][]const f32 = @splat(&p61);
+    var perm = [_]usize{ 0, 1, 2, 3 };
+    var final_rows: [4]usize = @splat(1);
+    var dummy_m: model.Model = undefined;
+
+    fgs.cost.sunk_draft_ms = 0;
+    const without_sunk = GroupTraits.finalizeWidths(&dummy_m, &fgs, 4, 32, false, &mins, &maxs, &probs, &desired, &perm, &final_rows);
+    try std.testing.expect(without_sunk == .plain_fallback);
+
+    fgs.cost.sunk_draft_ms = 12.0;
+    const with_sunk = GroupTraits.finalizeWidths(&dummy_m, &fgs, 4, 32, false, &mins, &maxs, &probs, &desired, &perm, &final_rows);
+    try std.testing.expect(with_sunk == .proceed);
+    // Pure measured plain_ms[4] must remain untouched.
+    try std.testing.expectApproxEqAbs(@as(f64, 30.0), fgs.cost.plain_ms[4], 1e-9);
+    var total_rows: usize = 0;
+    for (final_rows) |w| total_rows += w;
+    try std.testing.expect(total_rows > 4);
 }
