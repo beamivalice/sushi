@@ -268,7 +268,7 @@ const gate_source =
     \\float2 y = reinterpret_cast<const device float2*>(result)[i];
 ++ "\n" ++ gate_body;
 
-const gate_body =
+pub const gate_body =
     \\float2 g = float2(reinterpret_cast<const device bfloat2*>(wo_gate)[off]);
     \\g *= 1.f/(1.f+metal::precise::exp(-g));
     \\if (!BEFORE) y *= g;

@@ -55,8 +55,8 @@ pub const head_rows: KernelSpec = .{
     .source = mlp.linear_rows_f32_source,
 };
 
-test "mistral5 metallib catalog resolves all 79 Nano and Flash kernel specs" {
-    try std.testing.expectEqual(@as(usize, 79), specs.len);
+test "mistral5 metallib catalog resolves all 81 Nano and Flash kernel specs" {
+    try std.testing.expectEqual(@as(usize, 81), specs.len);
     const Checker = struct {
         alloc: std.mem.Allocator,
         seen: *std.StringHashMapUnmanaged(void),

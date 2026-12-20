@@ -54,13 +54,14 @@ pub const norm_source =
     \\    return;
     \\}
     \\threadgroup float red[8];
-    \\float4 buf[8], sum=0, sq=0;
+    \\bfloat4 buf[8];
+    \\float4 sum=0, sq=0;
     \\#pragma clang loop unroll(full)
     \\for(uint k=0;k<8;k++) {
     \\    uint i=tid+256*k;
     \\    if(i<n/4) {
-    \\        buf[k]=float4(reinterpret_cast<const device bfloat4*>(x+base)[i]);
-    \\        sum+=buf[k];
+    \\        buf[k]=reinterpret_cast<const device bfloat4*>(x+base)[i];
+    \\        sum+=float4(buf[k]);
     \\    }
     \\}
     \\float partial=simd_sum((sum.x+sum.y)+(sum.z+sum.w));
@@ -69,8 +70,8 @@ pub const norm_source =
     \\float mean=simd_sum(lane<8?red[lane]:0.f)/float(n);
     \\#pragma clang loop unroll(full)
     \\for(uint k=0;k<8;k++) if(tid+256*k<n/4) {
-    \\    buf[k]-=mean;
-    \\    sq=fma(buf[k],buf[k],sq);
+    \\    float4 v=float4(buf[k])-mean;
+    \\    sq=fma(v,v,sq);
     \\}
     \\partial=simd_sum((sq.x+sq.y)+(sq.z+sq.w));
     \\// All groups must finish reading the mean before reusing red.
@@ -84,7 +85,7 @@ pub const norm_source =
     \\    if(i<n/4) {
     \\        float4 scale=float4(reinterpret_cast<const device bfloat4*>(w)[i]);
     \\        float4 shift=float4(reinterpret_cast<const device bfloat4*>(bias)[i]);
-    \\        reinterpret_cast<device bfloat4*>(out+base)[i]=bfloat4(buf[k]*inv*scale+shift);
+    \\        reinterpret_cast<device bfloat4*>(out+base)[i]=bfloat4((float4(buf[k])-mean)*inv*scale+shift);
     \\    }
     \\}
 ;
@@ -148,8 +149,10 @@ const stage_keys =
     \\threadgroup float ks_s[32], qw_s[16];
     \\for(uint i=tid/32;i<32;i+=4) {
     \\    const device uchar* p=keys+size_t(min(s0+i,end_key-1))*132;
-    \\    half4 v=half4(m5_decode(reinterpret_cast<const device uchar4*>(p)[c]));
-    \\    *reinterpret_cast<threadgroup half4*>(&K_s[i][4*c])=v;
+    \\    uchar4 raw=reinterpret_cast<const device uchar4*>(p)[c];
+    \\    ushort4 m=ushort4(raw)&ushort(127);
+    \\    ushort4 bits=(m<<7)|((ushort4(raw)&ushort(128))<<8);
+    \\    *reinterpret_cast<threadgroup half4*>(&K_s[i][4*c])=select(as_type<half4>(bits)*half(256.h),half4(NAN),m==ushort(127));
     \\    if(c==0) ks_s[i]=*reinterpret_cast<const device float*>(p+128);
     \\}
 ;
@@ -158,8 +161,10 @@ const stage_query =
     \\    for(uint r=tid/32;r<16;r+=4) {
     \\        size_t id=size_t(min(t0+r,rows-1))*heads+h;
     \\        const device uchar* p=q+id*132;
-    \\        half4 v=half4(m5_decode(reinterpret_cast<const device uchar4*>(p)[c]));
-    \\        *reinterpret_cast<threadgroup half4*>(&Q_s[r][4*c])=v;
+    \\        uchar4 raw=reinterpret_cast<const device uchar4*>(p)[c];
+    \\        ushort4 m=ushort4(raw)&ushort(127);
+    \\        ushort4 bits=(m<<7)|((ushort4(raw)&ushort(128))<<8);
+    \\        *reinterpret_cast<threadgroup half4*>(&Q_s[r][4*c])=select(as_type<half4>(bits)*half(256.h),half4(NAN),m==ushort(127));
     \\        if(c==0) qw_s[r]=float(weights[id])*(*reinterpret_cast<const device float*>(p+128))*as_type<float>(WSCALE);
     \\    }
     \\    threadgroup_barrier(mem_flags::mem_threadgroup);
