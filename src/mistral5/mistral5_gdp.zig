@@ -591,7 +591,10 @@ fn apply(cache: *Cache, is_packed: bool, q: Arr, k: Arr, v: Arr, wo_gate: Arr, d
     const out_dim = dims.out_dim;
     const fused = fuse and is_packed and rows == 1;
     const prefill = @import("mistral5_gdp_prefill.zig");
-    var step: api.KernelConfig = if (rows >= 16) prefill.launch(n_heads) else .{ .grid = .{ out_dim * 32, 1, 1 }, .group = .{ 128, 1, 1 } };
+    // Non-NAX: rows 2..15 (MTP verify) also use the shared prefill step kernel (upstream already
+    // computes decay/betas once per token there), matching perf commit 93116b7f.
+    const shared_step = rows >= 16 or (rows > 1 and !@import("sushi_device").current().has(.matrix_g17));
+    var step: api.KernelConfig = if (shared_step) prefill.launch(n_heads) else .{ .grid = .{ out_dim * 32, 1, 1 }, .group = .{ 128, 1, 1 } };
     try step.addOutput(&.{ n_heads, dv, dk }, .float32);
     try step.addOutput(&.{ rows, out_dim }, if (fused) .bfloat16 else .float32);
     try addStepTemplates(&step, n_heads, cache.cold, opts.lower_bound, null);
@@ -632,7 +635,7 @@ fn apply(cache: *Cache, is_packed: bool, q: Arr, k: Arr, v: Arr, wo_gate: Arr, d
         try api.launchInPlace(try kernel(specs[0]), &.{ q, k, v, p.conv }, &conv, &.{ cache.hist, z });
 
         try step.addTemplate("PACKED", .{ .boolean = is_packed });
-        const step_k = if (rows >= 16) try kernel(prefill.specs[0]) else try kernel(specs[1]);
+        const step_k = if (shared_step) try kernel(prefill.specs[0]) else try kernel(specs[1]);
         try api.launchInPlace(step_k, &.{ z, decay, beta, p.a_log, p.dt_bias }, &step, &.{ cache.state, y });
     }
     cache.cold = false;
