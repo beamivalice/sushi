@@ -46,7 +46,7 @@ pub fn postEvictionPrefillChunk(admitted: u32, reasked: u32) PostEvictionWidth {
 /// commit priced a cold one: a restore's decode regrow starts from the capacity it holds).
 pub fn growthCommitAt(cfg: *const model_mod.ModelConfig, prompt_len: usize, max_tokens: u32, kv_bits: u64, admitted_commit: u64, decision: PostEvictionWidth, warm: @import("billing/policy.zig").WarmPrefix) u64 {
     if (!decision.widened and !decision.moved and warm.matched_tokens == 0) return admitted_commit;
-    return @import("billing/legacy_mlx.zig").admissionCommitBytes(cfg, prompt_len, max_tokens, kv_bits, decision.width, warm);
+    return @import("billing/ledger_plan.zig").admissionCommitBytes(cfg, prompt_len, max_tokens, kv_bits, decision.width, warm);
 }
 
 /// A GLM request whose prefix-cache checkpoints do not fit even with the hot cache evicted keeps

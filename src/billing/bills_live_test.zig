@@ -4,7 +4,6 @@ const arch_media = @import("../arch/media.zig");
 const bills = @import("root.zig");
 const bills_policy = @import("policy.zig");
 const bills_ledger = @import("ledger_plan.zig");
-const bills_mlx = @import("legacy_mlx.zig");
 const bills_machine = @import("machine.zig");
 const chat_mod = @import("../chat.zig");
 const launch_state = @import("../runtime_state.zig");
@@ -30,7 +29,7 @@ test "diskContextForLoad pins the served context, so the Allocating line names w
     const ctx = bills.diskContextForLoad(&cfg);
     try t.expect(cfg.pinned_context != 0);
     try t.expectEqual(@as(u64, cfg.pinned_context), ctx);
-    try t.expectEqual(@as(u64, bills_mlx.getEffectiveContextLength(&cfg)), ctx);
+    try t.expectEqual(@as(u64, bills_ledger.getEffectiveContextLength(&cfg)), ctx);
 }
 
 test "autoContextFor: the safety margin applies to MEMORY, never to the model's own max" {
@@ -50,13 +49,13 @@ test "autoContextFor: the safety margin applies to MEMORY, never to the model's 
     small.head_dim = 64;
     small.hidden_size = 512;
     small.intermediate_size = 1024;
-    try testing.expectEqual(@as(u32, 4096), bills_mlx.autoContextFor(&small));
+    try testing.expectEqual(@as(u32, 4096), bills_ledger.autoContextFor(&small));
 
     // No declared max: fall back to the margined memory ceiling.
     var unbounded = small;
     unbounded.max_position_embeddings = 0;
-    try testing.expect(bills_mlx.autoContextFor(&unbounded) > 0);
-    const memory_ctx = bills_mlx.memoryContextAt(&unbounded, 96 << 30, 40 << 30);
+    try testing.expect(bills_ledger.autoContextFor(&unbounded) > 0);
+    const memory_ctx = bills_ledger.memoryContextAt(&unbounded, 96 << 30, 40 << 30);
     try testing.expectEqual(bills_policy.safeAutoContext(memory_ctx), bills_policy.autoContextFrom(memory_ctx, unbounded.contextCap(), 0));
 }
 
@@ -64,7 +63,7 @@ test "an unpinned model with no --ctx-size still has a concrete effective contex
     const original = launch_state.shared().server_config.max_context_size;
     defer launch_state.shared().server_config.max_context_size = original;
     launch_state.shared().server_config.max_context_size = 0;
-    try testing.expect(bills_mlx.getEffectiveContextLength(&model_mod.ModelConfig{}) > 0);
+    try testing.expect(bills_ledger.getEffectiveContextLength(&model_mod.ModelConfig{}) > 0);
 }
 
 test "pinAutoContext is idempotent and a no-op under --ctx-size" {
@@ -106,13 +105,13 @@ test "getEffectiveContextLength computes safe default from GPU memory" {
     config.num_key_value_heads = 2;
     config.head_dim = 256;
     // Should compute a value based on GPU memory, not hardcoded 16K
-    const computed = bills_mlx.getEffectiveContextLength(&config);
+    const computed = bills_ledger.getEffectiveContextLength(&config);
     try testing.expect(computed > 0);
     try testing.expect(computed <= config.max_position_embeddings);
 
     // Explicit --ctx-size overrides the computed default
     launch_state.shared().server_config.max_context_size = 32768;
-    try testing.expectEqual(@as(u32, 32768), bills_mlx.getEffectiveContextLength(&config));
+    try testing.expectEqual(@as(u32, 32768), bills_ledger.getEffectiveContextLength(&config));
 }
 
 test "GPU memory readings are MLX's plus the engine's pool: tensors in use as active, free buffers as cache" {
@@ -272,7 +271,7 @@ test "the width the scheduler runs a request at is the one its admission bill wa
         const bill = bills.prefillAdmissionBill(&cfg, null, prompt, 4096, trunk.KVQuantConfig.affine(8), false, null, .{});
         const width = bills.requestPrefillChunkNow(&cfg, prompt, 4096, trunk.KVQuantConfig.affine(8), false, 0, 0, false, false);
         try testing.expectEqual(bills.admissionAvailableNow(&cfg), bill.available);
-        try testing.expectEqual(bills_mlx.requestPrefillPick(&cfg, prompt, 4096, 8, bill.available, false, .{}), width);
+        try testing.expectEqual(bills_ledger.requestPrefillPick(&cfg, prompt, 4096, 8, bill.available, false, .{}), width);
     }
 }
 
@@ -289,7 +288,7 @@ test "a model loaded while decoder pools are lent pins its auto-context and pref
         fn at(c: *const model_mod.ModelConfig) Pin {
             var fresh = c.*;
             fresh.pinned_prefill_chunk = 0;
-            return .{ .chunk = bills_mlx.pinPrefillChunk(&fresh), .context = bills_mlx.computeMemoryContext(c), .admission = bills.admissionAvailableNow(c) };
+            return .{ .chunk = bills_ledger.pinPrefillChunk(&fresh), .context = bills_ledger.computeMemoryContext(c), .admission = bills.admissionAvailableNow(c) };
         }
     }.at;
     const rest = pin(&qwen);
@@ -307,32 +306,19 @@ test "a model loaded while decoder pools are lent pins its auto-context and pref
 
 const ArchCfg = struct { name: []const u8, cfg: model_mod.ModelConfig };
 
-/// Every served arch's bill config, on each engine an arch runs on: Qwen on MLX and Cooler, MiMo, MiMo-Flash's band
-/// geometry, GLM with and without its DFlash2 assistant, DeepSeek on MLX and Cooler.
-fn everyArchConfig(fx: *const fixtures.PinFx, glm_dflash: *const model_mod.ModelConfig, out: *[9]ArchCfg) []ArchCfg {
+/// Surviving served archs' bill configs: Qwen4 and DeepSeek-V4.1.
+fn everyArchConfig(fx: *const fixtures.PinFx, out: *[5]ArchCfg) []ArchCfg {
     var n: usize = 0;
     if (fixtures.archBuilt("qwen4")) {
-        out[n] = .{ .name = "qwen-mlx", .cfg = fixtures.qwen4MeasuredTestConfig() };
+        out[n] = .{ .name = "qwen-measured", .cfg = fixtures.qwen4MeasuredTestConfig() };
         out[n + 1] = .{ .name = "qwen-cooler", .cfg = @import("../qwen4/qwen4_bill_test.zig").coolerFlashNext() };
         out[n + 2] = .{ .name = "qwen-pack", .cfg = fx.qwen };
         n += 3;
     }
-    if (fixtures.archBuilt("mimo2")) {
-        out[n] = .{ .name = "mimo", .cfg = fx.mimo };
-        out[n + 1] = .{ .name = "mimo-flash", .cfg = fixtures.mimoV2FlashBillConfig() };
-        n += 2;
-    }
-    if (fixtures.archBuilt("glm5")) {
-        out[n] = .{ .name = "glm", .cfg = fx.glm };
-        out[n + 1] = .{ .name = "glm-dflash", .cfg = glm_dflash.* };
-        n += 2;
-    }
     if (fixtures.archBuilt("dsv41")) {
-        out[n] = .{ .name = "dsv-mlx", .cfg = fx.dsv };
-        out[n].cfg.cooler.for_test = false;
-        out[n + 1] = .{ .name = "dsv-cooler", .cfg = fx.dsv };
-        out[n + 1].cfg.cooler.for_test = true;
-        n += 2;
+        out[n] = .{ .name = "dsv-cooler", .cfg = fx.dsv };
+        out[n].cfg.cooler.for_test = true;
+        n += 1;
     }
     return out[0..n];
 }
@@ -369,10 +355,8 @@ fn billSweepPoints(buf: *[96]u64, ctx: u64, chunk: u64, edge: u64) []const u64 {
 test "a request's prefill phase and its decode phase less the decode transient never fall as its prompt grows within a context, and the regrow alone falls only to nothing, every served arch on each engine, MTP on and off, the SSD tier on and off" {
     var fx = try fixtures.PinFx.init();
     defer fx.deinit();
-    var glm_dflash = try fixtures.glmAssistantFixture();
-    defer glm_dflash.deinit(testing.allocator);
-    var buf: [9]ArchCfg = undefined;
-    const cfgs = everyArchConfig(&fx, &glm_dflash, &buf);
+    var buf: [5]ArchCfg = undefined;
+    const cfgs = everyArchConfig(&fx, &buf);
     const edge = trunk.KVCache.RESERVE_MIN_TOKENS;
     var falls: u32 = 0;
     for ([_]bool{ false, true }) |tier| {
@@ -406,10 +390,10 @@ test "a request's prefill phase and its decode phase less the decode transient n
                             var prefill: u64 = undefined;
                             var common: u64 = undefined;
                             if (prices_own) {
-                                prefill = bills_mlx.prefillNeededAtChunk(&probe, p, @intCast(ctx_tokens - p), 8, chunk, warm);
+                                prefill = bills_ledger.prefillNeededAtChunk(&probe, p, @intCast(ctx_tokens - p), 8, chunk, warm);
                                 common = prefill;
                             } else {
-                                const phases = bills_mlx.requestPhasesForTerms(&probe, p, 8, chunk, warm, terms);
+                                const phases = bills_ledger.requestPhasesForTerms(&probe, p, 8, chunk, warm, terms);
                                 prefill = phases.prefill;
                                 // What the decode phase holds past the terms both phases hold: the cache's regrow.
                                 common = phases.decode - terms.decode_regrow_bytes * terms.uplift_16ths / 16;
@@ -454,10 +438,8 @@ test "a request's prefill phase and its decode phase less the decode transient n
 test "the width the max-context search prices never narrows as the context grows, every served arch on each engine" {
     var fx = try fixtures.PinFx.init();
     defer fx.deinit();
-    var glm_dflash = try fixtures.glmAssistantFixture();
-    defer glm_dflash.deinit(testing.allocator);
-    var buf: [9]ArchCfg = undefined;
-    const cfgs = everyArchConfig(&fx, &glm_dflash, &buf);
+    var buf: [5]ArchCfg = undefined;
+    const cfgs = everyArchConfig(&fx, &buf);
     var narrows: u32 = 0;
     for (cfgs) |*c| for ([_]u32{ 0, 512, 2048 }) |pin| {
         var probe = c.cfg;
@@ -524,24 +506,24 @@ test "a pinned machine's room is the one it names, whatever pool MLX holds besid
     try testing.expectEqual(@as(u64, 4 << 30), bills.admissionAvailableNow(&cfg));
 }
 
-test "a declared wired limit is the ceiling a request is admitted under on MiMo and GLM too, streamed or resident, and on an arch the engine does not serve" {
+test "a declared wired limit is the ceiling a request is admitted under across streamed, resident, and unserved archs" {
     const MiB: u64 = 1 << 20;
     const was = (Machine{ .total = 128 << 30, .wired_mb = 120_000, .margin = 1 << 30, .avail = 2 << 30, .gpu_floor = 0 }).pin();
     defer _ = was.pin();
     const floor = bills_machine.wiredLimitFloor(120_000 * MiB, 128 << 30, 1 << 30).?;
     const active: u64 = live_gpu.activeBytes();
-    var mimo = model_mod.ModelConfig{ .model_type = "mimo_v2", .expert_streaming = true };
-    var glm = model_mod.ModelConfig{ .model_type = "glm5_next", .fp8_block128_trunk = true };
+    var dsv = model_mod.ModelConfig{ .model_type = "deepseek_v41", .expert_streaming = true };
+    var mistral = model_mod.ModelConfig{ .model_type = "mistral5", .fp8_block128_trunk = true };
     const other = model_mod.ModelConfig{ .model_type = "not_a_served_arch" };
-    try testing.expect(!mimo.longCtxGated());
-    const cases = [_]*const model_mod.ModelConfig{ &mimo, &glm, &other };
+    try testing.expect(!dsv.longCtxGated());
+    const cases = [_]*const model_mod.ModelConfig{ &dsv, &mistral, &other };
     for (cases) |c| try testing.expectEqual(floor -| active, bills.admissionAvailableNow(c));
-    mimo.expert_streaming = false;
-    try testing.expectEqual(floor -| active, bills.admissionAvailableNow(&mimo));
+    dsv.expert_streaming = false;
+    try testing.expectEqual(floor -| active, bills.admissionAvailableNow(&dsv));
     // Any declared limit is the ceiling, whatever its size against the RAM.
     bills_machine.wiredLimitMbOverride().* = 98_304;
-    glm.expert_streaming = false;
-    try testing.expectEqual(bills_machine.wiredLimitFloor(98_304 * MiB, 128 << 30, 1 << 30).? -| active, bills.admissionAvailableNow(&glm));
+    mistral.expert_streaming = false;
+    try testing.expectEqual(bills_machine.wiredLimitFloor(98_304 * MiB, 128 << 30, 1 << 30).? -| active, bills.admissionAvailableNow(&mistral));
 }
 
 test "#110: under a declared wired limit a Flash-Next request on MLX is admitted up to the limit, however little free RAM other apps leave" {
@@ -631,7 +613,7 @@ test "a 64 GB Mac at a declared 59,000 MB serves the 2.75 pack at kv8 to 262,144
         const was = (Machine{ .total = 64 << 30, .wired_mb = 59_000, .margin = 1 << 30, .avail = free_mb * MiB, .gpu_floor = 340 * MiB }).pin();
         defer _ = was.pin();
         cfg.pinned_context = 0;
-        const advertised = bills_mlx.getEffectiveContextLength(&cfg);
+        const advertised = bills_ledger.getEffectiveContextLength(&cfg);
         const bill = bills.prefillAdmissionBill(&cfg, null, 124_000, 32_000, kv8, false, null, .{ .mtp_on = true });
         const image_bill = request_media.visionEncodeBill(&cfg, &shot, &.{}, shot_rows).bytes;
         errdefer std.debug.print("free {d} MB: advertised {d}; the 124K request needs {d} MB of {d} MB; the image encode needs {d} MB of {d} MB\n", .{ free_mb, advertised, bill.needed >> 20, bill.available >> 20, image_bill >> 20, request_media.visionEncodeAvailable(&cfg) >> 20 });
@@ -651,8 +633,8 @@ test "a 64 GB Mac at a declared 59,000 MB serves the 2.75 pack at kv8 to 262,144
         };
         var st_ungrown: mtp_plan.AdaptiveWidthState = .{};
         var st_reserved: mtp_plan.AdaptiveWidthState = .{ .room = .{ .hold = hold } };
-        const ungrown = bills_mlx.adaptivePrefillWidth(&cooler, 8, 0, bill.available, chunk, chunk, &st_ungrown);
-        const reserved = bills_mlx.adaptivePrefillWidth(&cooler, 8, 0, bill.available, chunk, chunk, &st_reserved);
+        const ungrown = bills_ledger.adaptivePrefillWidth(&cooler, 8, 0, bill.available, chunk, chunk, &st_ungrown);
+        const reserved = bills_ledger.adaptivePrefillWidth(&cooler, 8, 0, bill.available, chunk, chunk, &st_reserved);
         errdefer std.debug.print("free {d} MB: admitted at {d} rows, first chunk {d} without the reservation's growth, {d} with it\n", .{ free_mb, chunk, ungrown, reserved });
         try testing.expectEqual(@as(u64, 0), bills_policy.chunkGrowthBytes(&cooler, 8, chunk, 0, .{ .hold = hold }));
         try testing.expectEqual(chunk, reserved);
@@ -706,7 +688,7 @@ test "a Qwen request commits the cache its admitted width reserves, not the defa
     const bill = bills.prefillAdmissionBill(&cfg, null, seq, 4096, kv8, false, null, .{});
     try testing.expect(bill.chunk < @import("../settings_resolve.zig").chunk_rung_top);
     const nums = bills.prefillBillNumbersNow(&cfg, seq, 4096, kv8, false, false);
-    try testing.expectEqual(bills_mlx.cacheCommitBytes(&cfg, seq, 4096, 8, bill.chunk, false), nums.commit);
+    try testing.expectEqual(bills_ledger.cacheCommitBytes(&cfg, seq, 4096, 8, bill.chunk, false), nums.commit);
 }
 
 test "owner ruling: #109 at a declared limit equal to the macOS default and under it: admission reads the same room whatever free RAM moves to" {
@@ -908,7 +890,7 @@ test "a Qwen request's growth commit covers the cache it reserves at the width t
         _ = after_pin.pin();
         if (reasked <= admitted) continue;
         widened += 1;
-        const reserved = bills_mlx.cacheCommitBytes(&cfg, seq, 4096, 8, reasked, false);
+        const reserved = bills_ledger.cacheCommitBytes(&cfg, seq, 4096, 8, reasked, false);
         const commit = slot_admission.growthCommitAt(&cfg, seq, 4096, 8, nums.commit, slot_admission.postEvictionPrefillChunk(admitted, reasked), .{});
         if (commit < reserved) {
             bad += 1;
@@ -983,7 +965,7 @@ test "a served load whose memory sizes its prefill width below a given min refus
     gpu_mem.shared().cache_bytes_override = 0;
     bills_machine.staticCeilingOverride().* = 4 << 30;
     launch_state.shared().wired_margin_flag_bytes = 1 << 30;
-    const sized = bills_mlx.sizerPrefillChunkNow(&cfg);
+    const sized = bills_ledger.sizerPrefillChunkNow(&cfg);
     try t.expect(sized < b.min);
     // The refusal the load must give exists and names the min and the width that fits...
     const pick = bills_ledger.loadChunkWithin(b, sized);
@@ -1756,7 +1738,7 @@ test "bills: affine INT8 NAX zeros prefillDequantWeightBytes and bills quantized
     defer affine_int8.shared().override = saved;
 
     // NAX INT8 eliminates the decoded BF16 weight copy at all forward widths.
-    try testing.expectEqual(@as(u64, 0), bills_mlx.prefillDequantWeightBytes(&cfg));
+    try testing.expectEqual(@as(u64, 0), bills_policy.prefillDequantWeightBytes(&cfg));
     // Below MIN_M (256), no INT8 activation scratch is billed; at MIN_M (256+), activation scratch is billed.
     try testing.expectEqual(@as(u64, 0), bills_policy.affineInt8ScratchBytes(&cfg, 128));
     const scratch_256 = bills_policy.affineInt8ScratchBytes(&cfg, 256);
@@ -1767,7 +1749,7 @@ test "bills: affine INT8 NAX zeros prefillDequantWeightBytes and bills quantized
 
     // Turning INT8 NAX off restores the DQ fallback weight bill and drops INT8 scratch to 0.
     affine_int8.shared().override = false;
-    try testing.expect(bills_mlx.prefillDequantWeightBytes(&cfg) > 0);
+    try testing.expect(bills_policy.prefillDequantWeightBytes(&cfg) > 0);
     try testing.expectEqual(@as(u64, 0), bills_policy.affineInt8ScratchBytes(&cfg, 256));
 }
 
@@ -1789,25 +1771,25 @@ test "bills: Trunk-billed affine INT8 NAX covers gs={64,128} {4,5,6,8}-bit and e
 
             affine_int8.shared().override = true;
             try testing.expect(bills_policy.affineInt8NaxCoversConfig(&cfg));
-            try testing.expectEqual(@as(u64, 0), bills_mlx.prefillDequantWeightBytes(&cfg));
+            try testing.expectEqual(@as(u64, 0), bills_policy.prefillDequantWeightBytes(&cfg));
             const fwd_512 = bills_ledger.requestForwardRows(&cfg, 4096, 512, 0);
             const scratch_512 = bills_policy.affineInt8ScratchBytes(&cfg, fwd_512);
             const scratch_2048 = bills_policy.affineInt8ScratchBytes(&cfg, 2048);
             try testing.expect(scratch_512 > 0);
             try testing.expect(scratch_2048 > scratch_512);
-            const fwd_on = bills_mlx.forwardWidthBytes(&cfg, 8, fwd_512, 4096, false);
-            const need_on_512 = bills_mlx.prefillNeededAtChunk(&cfg, 4096, 0, 8, 512, .{});
-            const need_on_2048 = bills_mlx.prefillNeededAtChunk(&cfg, 4096, 256, 8, 2048, .{});
+            const fwd_on = bills_policy.forwardWidthBytes(&cfg, 8, fwd_512, 4096, false);
+            const need_on_512 = bills_ledger.prefillNeededAtChunk(&cfg, 4096, 0, 8, 512, .{});
+            const need_on_2048 = bills_ledger.prefillNeededAtChunk(&cfg, 4096, 256, 8, 2048, .{});
 
             affine_int8.shared().override = false;
             try testing.expect(!bills_policy.affineInt8NaxCoversConfig(&cfg));
-            const dq_off = bills_mlx.prefillDequantWeightBytes(&cfg);
+            const dq_off = bills_policy.prefillDequantWeightBytes(&cfg);
             try testing.expect(dq_off > scratch_2048);
             try testing.expectEqual(@as(u64, 0), bills_policy.affineInt8ScratchBytes(&cfg, fwd_512));
-            try testing.expectEqual(fwd_on - scratch_512, bills_mlx.forwardWidthBytes(&cfg, 8, fwd_512, 4096, false));
+            try testing.expectEqual(fwd_on - scratch_512, bills_policy.forwardWidthBytes(&cfg, 8, fwd_512, 4096, false));
             // Below PREFILL_DQ_GEMM_MIN_M (2048), DQ weight bytes are unbilled; at 2048+, DQ savings exceed scratch.
-            try testing.expectEqual(need_on_512 - scratch_512, bills_mlx.prefillNeededAtChunk(&cfg, 4096, 0, 8, 512, .{}));
-            try testing.expect(bills_mlx.prefillNeededAtChunk(&cfg, 4096, 256, 8, 2048, .{}) > need_on_2048);
+            try testing.expectEqual(need_on_512 - scratch_512, bills_ledger.prefillNeededAtChunk(&cfg, 4096, 0, 8, 512, .{}));
+            try testing.expect(bills_ledger.prefillNeededAtChunk(&cfg, 4096, 256, 8, 2048, .{}) > need_on_2048);
         }
     }
 
@@ -1821,36 +1803,6 @@ test "bills: Trunk-billed affine INT8 NAX covers gs={64,128} {4,5,6,8}-bit and e
         var cfg128 = cfg64;
         cfg128.quant_group_size = 128;
         try testing.expect(bills_policy.affineInt8ScratchBytes(&cfg128, 2048) < bills_policy.affineInt8ScratchBytes(&cfg64, 2048));
-    }
-
-    // MiMo-V2-Flash Trunk-billed config: (5, 128) and (6, 64) covered vs (3, 64), (2, 64), (4, 32) uncovered.
-    {
-        var mimo = fixtures.mimoV2FlashBillConfig();
-        mimo.quant_mode = .affine;
-        mimo.quant_bits = 5;
-        mimo.quant_group_size = 128;
-        affine_int8.shared().override = true;
-        try testing.expect(bills_policy.affineInt8NaxCoversConfig(&mimo));
-        try testing.expectEqual(@as(u64, 0), bills_mlx.prefillDequantWeightBytes(&mimo));
-        const mimo_scratch = bills_policy.affineInt8ScratchBytes(&mimo, 2048);
-        try testing.expect(mimo_scratch > 0);
-        const mimo_fwd = bills_mlx.forwardWidthBytes(&mimo, 8, 2048, 4096, false);
-        const mimo_need = bills_mlx.prefillNeededAtChunk(&mimo, 4096, 256, 8, 2048, .{});
-
-        for ([_]struct { bits: u32, gs: u32 }{
-            .{ .bits = 3, .gs = 64 },
-            .{ .bits = 2, .gs = 64 },
-            .{ .bits = 4, .gs = 32 },
-        }) |uncov| {
-            mimo.quant_bits = uncov.bits;
-            mimo.quant_group_size = uncov.gs;
-            try testing.expect(!bills_policy.affineInt8NaxCoversConfig(&mimo));
-            const dq = bills_mlx.prefillDequantWeightBytes(&mimo);
-            try testing.expect(dq > mimo_scratch);
-            try testing.expectEqual(@as(u64, 0), bills_policy.affineInt8ScratchBytes(&mimo, 2048));
-            try testing.expectEqual(mimo_fwd - mimo_scratch, bills_mlx.forwardWidthBytes(&mimo, 8, 2048, 4096, false));
-            try testing.expect(bills_mlx.prefillNeededAtChunk(&mimo, 4096, 256, 8, 2048, .{}) > mimo_need);
-        }
     }
 }
 
@@ -1869,14 +1821,14 @@ test "bills: prefillTransientReserve and prefillTransientReserveAtKv match forwa
 
     for ([_]u64{ 512, 1024 }) |chunk| {
         affine_int8.shared().override = false;
-        const reserve_off = bills_mlx.prefillTransientReserve(&cfg, 8, chunk);
-        const reserve_kv_off = bills_mlx.prefillTransientReserveAtKv(&cfg, 8, chunk, 65_536);
-        const fw_off = bills_mlx.forwardWidthBytes(&cfg, 8, chunk, 65_536, false);
+        const reserve_off = bills_policy.prefillTransientReserve(&cfg, 8, chunk);
+        const reserve_kv_off = bills_policy.prefillTransientReserveAtKv(&cfg, 8, chunk, 65_536);
+        const fw_off = bills_policy.forwardWidthBytes(&cfg, 8, chunk, 65_536, false);
 
         affine_int8.shared().override = true;
-        const reserve_on = bills_mlx.prefillTransientReserve(&cfg, 8, chunk);
-        const reserve_kv_on = bills_mlx.prefillTransientReserveAtKv(&cfg, 8, chunk, 65_536);
-        const fw_on = bills_mlx.forwardWidthBytes(&cfg, 8, chunk, 65_536, false);
+        const reserve_on = bills_policy.prefillTransientReserve(&cfg, 8, chunk);
+        const reserve_kv_on = bills_policy.prefillTransientReserveAtKv(&cfg, 8, chunk, 65_536);
+        const fw_on = bills_policy.forwardWidthBytes(&cfg, 8, chunk, 65_536, false);
         const expected_scratch = bills_policy.affineInt8ScratchBytes(&cfg, chunk);
 
         try testing.expect(expected_scratch > 0);
@@ -1884,7 +1836,7 @@ test "bills: prefillTransientReserve and prefillTransientReserveAtKv match forwa
         try testing.expectEqual(expected_scratch, reserve_on - reserve_off);
         try testing.expectEqual(expected_scratch, reserve_kv_on - reserve_kv_off);
         try testing.expectEqual(reserve_kv_on - fw_on, reserve_kv_off - fw_off);
-        try testing.expectEqual(reserve_on, bills_mlx.prefillTransientReserveAtKv(&cfg, 8, chunk, chunk));
+        try testing.expectEqual(reserve_on, bills_policy.prefillTransientReserveAtKv(&cfg, 8, chunk, chunk));
     }
 }
 
@@ -1932,7 +1884,7 @@ test "bills: mixed-quant 5-bit/gs=128 override is covered, 3-bit override keeps 
     const covered_cfg = try model_parse.parseConfigFromJson(testing.allocator, covered_override_json);
     try testing.expect(!covered_cfg.affine_prefill.has_dq_fallback);
     try testing.expect(bills_policy.affineInt8NaxCoversConfig(&covered_cfg));
-    try testing.expectEqual(@as(u64, 0), bills_mlx.prefillDequantWeightBytes(&covered_cfg));
+    try testing.expectEqual(@as(u64, 0), bills_policy.prefillDequantWeightBytes(&covered_cfg));
 
     // Uncovered 3-bit / gs=64 override keeps the DQ weight reserve.
     const mixed_dq_json =
@@ -1971,9 +1923,9 @@ test "bills: mixed-quant 5-bit/gs=128 override is covered, 3-bit override keeps 
     try testing.expect(!bills_policy.affineInt8NaxCoversConfig(&mixed_cfg));
     try testing.expectEqual(
         3 * bills_policy.prefillFfnWidth(&mixed_cfg) * @as(u64, mixed_cfg.hidden_size) * 2,
-        bills_mlx.prefillDequantWeightBytes(&mixed_cfg),
+        bills_policy.prefillDequantWeightBytes(&mixed_cfg),
     );
-    try testing.expect(bills_mlx.prefillDequantWeightBytes(&mixed_cfg) > 0);
+    try testing.expect(bills_policy.prefillDequantWeightBytes(&mixed_cfg) > 0);
     try testing.expect(bills_policy.affineInt8ScratchBytes(&mixed_cfg, 512) > 0);
 
     // Scanned profile uses the exact max DQ tensor size when NAX is active, and conservative full FFN when NAX is off.
@@ -1987,11 +1939,11 @@ test "bills: mixed-quant 5-bit/gs=128 override is covered, 3-bit override keeps 
         .max_dq_weight_bytes = 5120 * 2560 * 2,
     };
     try testing.expect(!bills_policy.affineInt8NaxCoversConfig(&mixed_cfg));
-    try testing.expectEqual(@as(u64, 3 * 5120 * 2560 * 2), bills_mlx.prefillDequantWeightBytes(&mixed_cfg));
+    try testing.expectEqual(@as(u64, 3 * 5120 * 2560 * 2), bills_policy.prefillDequantWeightBytes(&mixed_cfg));
     affine_int8.shared().override = false;
     try testing.expectEqual(
         3 * bills_policy.prefillFfnWidth(&mixed_cfg) * @as(u64, mixed_cfg.hidden_size) * 2,
-        bills_mlx.prefillDequantWeightBytes(&mixed_cfg),
+        bills_policy.prefillDequantWeightBytes(&mixed_cfg),
     );
     affine_int8.shared().override = true;
 
@@ -2031,7 +1983,7 @@ test "bills: mixed-quant 5-bit/gs=128 override is covered, 3-bit override keeps 
     try testing.expect(mxfp4_cfg.affine_prefill.has_int8_dense);
     try testing.expect(!mxfp4_cfg.affine_prefill.has_dq_fallback);
     try testing.expect(!bills_policy.affineInt8NaxCoversConfig(&mxfp4_cfg));
-    try testing.expectEqual(@as(u64, 0), bills_mlx.prefillDequantWeightBytes(&mxfp4_cfg));
+    try testing.expectEqual(@as(u64, 0), bills_policy.prefillDequantWeightBytes(&mxfp4_cfg));
     try testing.expect(bills_policy.affineInt8ScratchBytes(&mxfp4_cfg, 512) > 0);
 }
 
@@ -2126,7 +2078,7 @@ test "bills: Trunk.init scans per-tensor affine quant and model_load.initTrunk p
         try putOnes(&weights, "model.lm_head.biases", &.{ 512, 2 }, .bfloat16, s);
 
         var cfg = model_mod.ModelConfig{
-            .model_type = "mimo_v2",
+            .model_type = "qwen4_exp",
             .weight_prefix = "model",
             .expert_layout = .mxfp4_individual,
             .num_hidden_layers = 0,
@@ -2149,7 +2101,7 @@ test "bills: Trunk.init scans per-tensor affine quant and model_load.initTrunk p
         try testing.expectEqual(@as(u32, 64), cfg.affine_prefill.min_int8_dense_gs);
         try testing.expect(cfg.affine_prefill.int8_dense_mask != 0);
         try testing.expect(bills_policy.affineInt8NaxCoversConfig(&cfg));
-        try testing.expectEqual(@as(u64, 0), bills_mlx.prefillDequantWeightBytes(&cfg));
+        try testing.expectEqual(@as(u64, 0), bills_policy.prefillDequantWeightBytes(&cfg));
     }
 
     // Case 2: Uncovered 3-bit / gs=64 override on lm_head inside 4-bit model -> stamps has_dq_fallback and exact weight size.
@@ -2163,7 +2115,7 @@ test "bills: Trunk.init scans per-tensor affine quant and model_load.initTrunk p
         try putOnes(&weights, "model.lm_head.biases", &.{ 512, 2 }, .bfloat16, s);
 
         var cfg = model_mod.ModelConfig{
-            .model_type = "mimo_v2",
+            .model_type = "qwen4_exp",
             .weight_prefix = "model",
             .expert_layout = .mxfp4_individual,
             .num_hidden_layers = 0,
@@ -2184,7 +2136,7 @@ test "bills: Trunk.init scans per-tensor affine quant and model_load.initTrunk p
         try testing.expect(cfg.affine_prefill.has_dq_fallback);
         try testing.expectEqual(@as(u64, 512 * 128 * 2), cfg.affine_prefill.max_dq_weight_bytes);
         try testing.expect(!bills_policy.affineInt8NaxCoversConfig(&cfg));
-        try testing.expectEqual(@as(u64, 3 * 512 * 128 * 2), bills_mlx.prefillDequantWeightBytes(&cfg));
+        try testing.expectEqual(@as(u64, 3 * 512 * 128 * 2), bills_policy.prefillDequantWeightBytes(&cfg));
     }
 
     // Case 3: Wide 5-bit / gs=128 lm_head -> INT8 NAX covered with min_int8_dense_gs == 128 (halved xs billing).
@@ -2198,7 +2150,7 @@ test "bills: Trunk.init scans per-tensor affine quant and model_load.initTrunk p
         try putOnes(&weights, "model.lm_head.biases", &.{ 512, 1 }, .bfloat16, s);
 
         var cfg = model_mod.ModelConfig{
-            .model_type = "mimo_v2",
+            .model_type = "qwen4_exp",
             .weight_prefix = "model",
             .expert_layout = .mxfp4_individual,
             .num_hidden_layers = 0,
@@ -2219,7 +2171,7 @@ test "bills: Trunk.init scans per-tensor affine quant and model_load.initTrunk p
         try testing.expect(!cfg.affine_prefill.has_dq_fallback);
         try testing.expectEqual(@as(u32, 128), cfg.affine_prefill.min_int8_dense_gs);
         try testing.expect(bills_policy.affineInt8NaxCoversConfig(&cfg));
-        try testing.expectEqual(@as(u64, 0), bills_mlx.prefillDequantWeightBytes(&cfg));
+        try testing.expectEqual(@as(u64, 0), bills_policy.prefillDequantWeightBytes(&cfg));
         try testing.expectEqual(affine_int8.scratchBytesForGroup(2048, 128, 128), bills_policy.affineInt8ScratchBytes(&cfg, 2048));
     }
 }

@@ -594,7 +594,7 @@ pub fn visionEncodeArenaFloor(config: *const model_mod.ModelConfig) u64 {
     return encodeArenaBytes(c, v, g *| g);
 }
 
-/// Pre-load chunk transient floor hook (`bills_mlx.chunkCostLending` -> `warmChunkPeakBytes` / `warmFloorChunkBytes`):
+/// Pre-load chunk transient floor hook (`bills_policy.chunkCostLending` -> `warmChunkPeakBytes` / `warmFloorChunkBytes`):
 /// bounds the text prefill transient from below by `visionEncodeArenaFloor` when the vision tower is kept (`keeps_tower`).
 pub fn chunkTransientFloor(config: *const model_mod.ModelConfig) ?u64 {
     if (step5_config.ofPtr(config) == null) return null;

@@ -280,7 +280,7 @@ pub const VisionChunking = struct {
 
 /// Resolves vision chunking and initial chunk width for `PrefillJob.init`.
 /// Static-bill Cooler loads (`static_prefill_chunk != 0`) pin their arena and `idsArray` buffer at
-/// `static_prefill_chunk` (matching `bills_mlx.requestPrefillPick`), so `SUSHI_VISION_CHUNKED=0`
+/// `static_prefill_chunk` (matching `bills_ledger.requestPrefillPick`), so `SUSHI_VISION_CHUNKED=0`
 /// cannot widen `default_chunk` to `loop_end` or disable `vision_rows_consumed` splice tracking.
 pub fn resolveVisionChunking(
     has_vision: bool,

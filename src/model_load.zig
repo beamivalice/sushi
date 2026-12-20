@@ -47,7 +47,6 @@ const tp = @import("tp.zig");
 const bills = @import("billing/root.zig");
 const bills_ledger = @import("billing/ledger_plan.zig");
 const bills_policy = @import("billing/policy.zig");
-const bills_mlx = @import("billing/legacy_mlx.zig");
 const bills_machine = @import("billing/machine.zig");
 const bills_refusal = @import("billing/refusal.zig");
 const streaming_budget_mod = @import("billing/budget.zig");
@@ -598,11 +597,11 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
         {
             const mtp_for_fit = settings.mtpChoiceFor(params.mtp, params.config).on;
             const fit_need = streaming_budget_mod.expertStreamingFitNeed(params.config, 0, streaming_resident_bytes.?);
-            const min_want = @max(fit_need, bills_mlx.loadRequirementBytes(params.config, streaming_resident_bytes.?, mtp_for_fit, 0));
+            const min_want = @max(fit_need, bills_ledger.loadRequirementBytes(params.config, streaming_resident_bytes.?, mtp_for_fit, 0));
             const target_want: u64 = if (active_budget.mode == .total_memory and active_budget.bytes > 0)
                 @max(active_budget.bytes, min_want)
             else
-                min_want +| bills_mlx.ledgerBesideLoadBytes(params.config);
+                min_want +| bills_ledger.ledgerBesideLoadBytes(params.config);
             _ = cooler_lifecycle.cedeDonorsToFit(sch.allocator, sch.registry, params.entry.id, &txn, params.config, params.warmup_eager, target_want, min_want, true, donor_protect.hook());
         }
         if (params.expert_cache_fit_resolver) |fit| if (fit(params.config, streaming_resident_bytes.?)) |refused| {
@@ -653,7 +652,7 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
                 (if (params.config.expert_memory_budget_tenths > 0)
                     @max(streaming_budget_mod.memoryBudgetTenthsToBytes(params.config.expert_memory_budget_tenths), needed)
                 else
-                    @max(bills_mlx.ledgerDesiredBudget(params.config, weights_bytes), needed))
+                    @max(bills_ledger.ledgerDesiredBudget(params.config, weights_bytes), needed))
             else
                 needed;
             if (cooler_lifecycle.cedeDonorsToFit(sch.allocator, sch.registry, params.entry.id, &txn, params.config, params.warmup_eager, want_preflight, needed, false, donor_protect.hook())) {
@@ -724,7 +723,7 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
                     .weight_from_legacy_ssd = active_budget.weight_from_legacy_ssd,
                 } };
             } else if (serving) |b| {
-                const maximum: u32 = if (avail < bills_mlx.loadRequirementBytes(params.config, weights_bytes, mtp_on, 0)) 0 else b.max_context;
+                const maximum: u32 = if (avail < bills_ledger.loadRequirementBytes(params.config, weights_bytes, mtp_on, 0)) 0 else b.max_context;
                 sch.registry.mutex.lockUncancelable(sch.io);
                 const context = model_registry_mod.MemoryContextRefusal{ .requested = b.requested_context, .maximum = maximum, .needed = needed, .available = avail, .kv_bits = b.kv_bits, .chunk = b.chunk, .smaller_pack = params.config.smaller_pack };
                 params.entry.memory_context_refusal = context;
@@ -886,7 +885,7 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
         const target: u64 = if (params.config.expert_memory_budget_tenths > 0)
             streaming_budget_mod.memoryBudgetTenthsToBytes(params.config.expert_memory_budget_tenths)
         else
-            bills_mlx.ledgerDesiredBudget(params.config, txn.engine_before.heldSince());
+            bills_ledger.ledgerDesiredBudget(params.config, txn.engine_before.heldSince());
         const shortfall = static_bill.budgetShortfall(txn.engine_before, target);
         if (shortfall > 0) _ = cooler_lifecycle.cedeDonorsIdleOnly(sch.registry, params.entry.id, &txn, shortfall);
     }

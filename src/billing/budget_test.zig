@@ -8,7 +8,6 @@ const status = @import("../status.zig");
 const expert_plan = @import("../expert_plan.zig");
 const bills_policy = @import("policy.zig");
 const bills_ledger = @import("ledger_plan.zig");
-const bills_mlx = @import("legacy_mlx.zig");
 const bills_machine = @import("machine.zig");
 const bills_refusal = @import("refusal.zig");
 const admission = @import("../arch/config.zig");
@@ -367,7 +366,7 @@ test "resolveStreamedColdLoadGate: total_memory keeps ev.breakdown.total_need_by
     const total_budget: u64 = 48 * gib;
     const ev = (try solveMemoryBudgetForPack(&pack, total_budget, false, 0, false)).fits;
     try t.expect(ev.breakdown.cooler_bytes >= bills_machine.billMarginBytes());
-    try t.expectEqual(bills_mlx.ledgerBesideLoadBytes(&ev.config), ev.breakdown.cooler_bytes);
+    try t.expectEqual(bills_ledger.ledgerBesideLoadBytes(&ev.config), ev.breakdown.cooler_bytes);
 
     // (a) Under .total_memory: Stage-1 eviction estimate MUST equal ev.breakdown.total_need_bytes (including cooler_bytes).
     const gate_total = (try resolveStreamedColdLoadGate(&pack, .total_memory, total_budget, false, false, false)).gate_bytes;
@@ -379,10 +378,10 @@ test "resolveStreamedColdLoadGate: total_memory keeps ev.breakdown.total_need_by
     var planned = pack.streamed;
     applyStreamingPlan(&planned, plan, w_budget);
     const resident = plan.split.trunk +| plan.split.mtp +| plan.split.vision;
-    const want_weights = bills_mlx.loadRequirementBytes(&planned, resident, false, 0) +| bills_mlx.ledgerBesideLoadBytes(&planned);
+    const want_weights = bills_ledger.loadRequirementBytes(&planned, resident, false, 0) +| bills_ledger.ledgerBesideLoadBytes(&planned);
     const gate_weights = (try resolveStreamedColdLoadGate(&pack, .weights_only, w_budget, false, false, false)).gate_bytes;
     try t.expectEqual(want_weights, gate_weights);
-    try t.expect(gate_weights >= resident +| bills_mlx.ledgerBesideLoadBytes(&planned));
+    try t.expect(gate_weights >= resident +| bills_ledger.ledgerBesideLoadBytes(&planned));
 }
 
 test "the expert cache resolves from --ssd-budget-gb" {
@@ -784,7 +783,7 @@ test "a 64 GB Mac with no budget flag loads the pack resident where it fits, els
 test "only a model with serve defaults takes a RAM-tier default, and the load lines name the arm" {
     const t = testing;
     try t.expectEqual(@as(?RamTier, null), ramDefaultTierFor(&ModelConfig{ .model_type = "qwen4_exp" }));
-    try t.expectEqual(@as(?RamTier, null), ramDefaultTierFor(&ModelConfig{ .model_type = "glm5_next" }));
+    try t.expectEqual(@as(?RamTier, null), ramDefaultTierFor(&ModelConfig{ .model_type = "step5_vl" }));
     var buf: [160]u8 = undefined;
     const GiB: u64 = 1 << 30;
     try t.expectEqualStrings("[expert-stream] ssd budget: resident (RAM default)", budgetOriginLine(&buf, .{ .bytes = 130 * GiB, .origin = .ram_default, .setting_ignored = false }, true));
@@ -949,7 +948,7 @@ test "solveMemoryBudgetForPack: unpinned resident arm prices heldPointsBill and 
     const held_pts = bills_policy.heldPointsBill(&ev_512.config);
     try testing.expect(held_pts > 0);
     const margin = bills_machine.billMarginBytes();
-    const warm_512 = bills_mlx.warmFloorChunkBytes(&ev_512.config);
+    const warm_512 = bills_policy.warmFloorChunkBytes(&ev_512.config);
     try testing.expectEqual(margin +| held_pts +| warm_512, ev_512.breakdown.cooler_bytes);
 
     // At the exact solved budget `B = ev_512.breakdown.total_need_bytes`, `static_bill.open` subtracts
@@ -960,7 +959,7 @@ test "solveMemoryBudgetForPack: unpinned resident arm prices heldPointsBill and 
 
     // Verify `ledgerDesiredBudget` does NOT double-count `heldPointsBill` (both at resolved concurrency and at max_concurrent=4).
     const conc: u64 = @max(1, ev_512.config.max_concurrent);
-    const desired = bills_mlx.ledgerDesiredBudget(&ev_512.config, ev_512.breakdown.weights_budget_bytes);
+    const desired = bills_ledger.ledgerDesiredBudget(&ev_512.config, ev_512.breakdown.weights_budget_bytes);
     const full_req = bills_ledger.ledgerRequestBeforeLoad(&ev_512.config, bills_ledger.ledgerWindow(&ev_512.config)).?;
     try testing.expectEqual(
         ev_512.breakdown.weights_budget_bytes +| margin +| held_pts +| warm_512 +| conc *| full_req,
@@ -972,7 +971,7 @@ test "solveMemoryBudgetForPack: unpinned resident arm prices heldPointsBill and 
     try testing.expect(held_pts_4 > held_pts);
     try testing.expectEqual(
         ev_512.breakdown.weights_budget_bytes +| margin +| held_pts_4 +| warm_512 +| 4 *| full_req,
-        bills_mlx.ledgerDesiredBudget(&cfg_4, ev_512.breakdown.weights_budget_bytes),
+        bills_ledger.ledgerDesiredBudget(&cfg_4, ev_512.breakdown.weights_budget_bytes),
     );
 
     // `residentContextTradeDownLine` subtracts `cooler_bytes` (including `heldPointsBill`): at `B = total_need_bytes`
@@ -987,7 +986,7 @@ test "solveMemoryBudgetForPack: unpinned resident arm prices heldPointsBill and 
     settings_resolve.shared().launch.prefill_chunk_min = 2048;
     const ev_2048 = (try solveMemoryBudgetForPack(&pack, 120 * GiB, false, 0, false)).fits;
     try testing.expect(ev_2048.breakdown.resident);
-    const warm_2048 = bills_mlx.warmFloorChunkBytes(&ev_2048.config);
+    const warm_2048 = bills_policy.warmFloorChunkBytes(&ev_2048.config);
     try testing.expect(warm_2048 > warm_512);
     try testing.expectEqual(margin +| held_pts +| warm_2048, ev_2048.breakdown.cooler_bytes);
     const terms_2048 = bills_ledger.ledgerTermsAt(&ev_2048.config, bills_policy.defaultKvBits(&ev_2048.config), 2048).?;
@@ -1036,9 +1035,8 @@ test "bill pin: the machine-limit arithmetic" {
 
 test "bill pin: the streamed-load fit" {
     try fixtures.pinConfigs("expertStreaming", &.{
-        262144,     4026630144, 9383286272, 6174113792, 1,         0,          262144,     3384765312,
-        8682114400, 5532248960, 1,          0,          262144,    1900855808, 6803941080, 4048339456,
-        1,          0,          262144,     623771044,  623771044, 2771254692, 1,          0,
+        262144, 4026630144, 9383286272, 6174113792, 1, 0,
+        262144, 623771044,  623771044,  2771254692, 1, 0,
     }, struct {
         fn run(c: *const fixtures.PinCfg, g: *fixtures.PinGot) void {
             var s = c.*;
@@ -1048,8 +1046,8 @@ test "bill pin: the streamed-load fit" {
             s.expert_workspace_bytes = fixtures.pin_gib;
             s.expert_vision_encode_bytes = 2 * fixtures.pin_gib;
             g.add(bills_ledger.expertStreamingPlannedSeq(&s));
-            g.add(bills_mlx.expertStreamingPlannedKvBytes(&s));
-            g.add(bills_mlx.expertStreamingServingBytes(&s));
+            g.add(bills_ledger.expertStreamingPlannedKvBytes(&s));
+            g.add(bills_ledger.expertStreamingServingBytes(&s));
             g.add(expertStreamingBesideBudgetBytes(&s));
             g.add(expertStreamingConfigFits(&s, 100 * fixtures.pin_gib, 5 * fixtures.pin_gib, 20 * fixtures.pin_gib));
             g.add(expertStreamingConfigFits(&s, 20 * fixtures.pin_gib, 5 * fixtures.pin_gib, 20 * fixtures.pin_gib));
@@ -1176,7 +1174,7 @@ test "issue #469: packFromGeometry bills streamedRerankCoarseBill for Qwen4 MTP 
     try testing.expectEqual(pack_mtp.split.trunk - rerank_bill, pack_no_mtp.split.trunk);
 
     // Other streamed archs without buildDraftRerank must bill 0 for streamedRerankCoarseBill.
-    for ([_][]const u8{ "deepseek_v41", "step5_vl", "mimo_v2" }) |mt| {
+    for ([_][]const u8{ "deepseek_v41", "step5_vl", "mistral5" }) |mt| {
         var other = ModelConfig{ .model_type = mt, .vocab_size = 248_320, .hidden_size = 2560, .stream_mtp_head = true };
         try testing.expectEqual(@as(u64, 0), bills_policy.streamedRerankCoarseBill(geom.raw_split, &other));
     }
@@ -1202,7 +1200,7 @@ test "issue #469: packFromGeometry bills streamedRerankCoarseBill for Qwen4 MTP 
 
         const margin = bills_machine.billMarginBytes();
         const held_pts = bills_policy.heldPointsBill(&ev.config);
-        const warm_floor = bills_mlx.warmFloorChunkBytes(&ev.config);
+        const warm_floor = bills_policy.warmFloorChunkBytes(&ev.config);
         const bounds = bills_ledger.chunkBoundsOf(&ev.config);
         const terms_min = bills_ledger.ledgerTermsAt(&ev.config, 6, bounds.min).?;
         const open_room = budget -| ev.breakdown.weights_budget_bytes -| margin -| held_pts;
@@ -1211,7 +1209,7 @@ test "issue #469: packFromGeometry bills streamedRerankCoarseBill for Qwen4 MTP 
         const ArenaStub = struct {
             cfg: *const ModelConfig,
             pub fn of(self: @This(), rows: u32) anyerror!u64 {
-                return bills_mlx.warmChunkPeakBytes(self.cfg, 6, rows);
+                return bills_policy.warmChunkPeakBytes(self.cfg, 6, rows);
             }
         };
         const choice = try bills_ledger.chooseLedgerPrefillChunk(&ev.config, bounds, .{
@@ -1310,7 +1308,7 @@ test "issue #483: streamed --loop memory-budget-gb bills loop weights and extra 
         cfg: *const ModelConfig,
         bits: u64,
         pub fn of(self: @This(), rows: u32) anyerror!u64 {
-            return bills_mlx.warmChunkPeakBytes(self.cfg, self.bits, rows);
+            return bills_policy.warmChunkPeakBytes(self.cfg, self.bits, rows);
         }
     };
     const choice_post = try bills_ledger.chooseLedgerPrefillChunk(&post_load_cfg, bounds, .{
@@ -1441,8 +1439,8 @@ test "streamed expert budget and preflight account for kv_offload_slab_bytes exa
         expertStreamingFitNeed(&cfg_check, 0, solve1.fits.resident),
     );
     try testing.expectEqual(
-        bills_mlx.loadRequirementBytes(&cfg_no_slab, solve1.fits.resident, true, 0) + slab_1g,
-        bills_mlx.loadRequirementBytes(&cfg_check, solve1.fits.resident, true, 0),
+        bills_ledger.loadRequirementBytes(&cfg_no_slab, solve1.fits.resident, true, 0) + slab_1g,
+        bills_ledger.loadRequirementBytes(&cfg_check, solve1.fits.resident, true, 0),
     );
 }
 
@@ -2150,10 +2148,10 @@ test "off-ledger streamed arch: effectiveCeilingForConfig caps ceiling and strea
     // effectiveCeilingForConfig caps machine ceiling when expert_memory_budget_tenths > 0
     var c = pack.streamed;
     c.expert_memory_budget_tenths = 0;
-    try t.expectEqual(96 * GiB, bills_mlx.effectiveCeilingForConfig(&c, 96 * GiB));
+    try t.expectEqual(96 * GiB, bills_policy.effectiveCeilingForConfig(&c, 96 * GiB));
     c.expert_memory_budget_tenths = 530;
-    try t.expectEqual(53 * GiB, bills_mlx.effectiveCeilingForConfig(&c, 96 * GiB));
-    try t.expectEqual(48 * GiB, bills_mlx.effectiveCeilingForConfig(&c, 48 * GiB));
+    try t.expectEqual(53 * GiB, bills_policy.effectiveCeilingForConfig(&c, 96 * GiB));
+    try t.expectEqual(48 * GiB, bills_policy.effectiveCeilingForConfig(&c, 48 * GiB));
 
     // Sweep 48.0 -> 53.0 GiB in 0.5 GiB steps: reserved_chunk never decreases
     var prev_chunk: u32 = 0;
@@ -2203,7 +2201,7 @@ test "streamedLedgerArenaChunk ascending walk prevents cumulative-delta cliff sa
     var cache_gb: u64 = 2;
     while (cache_gb <= 64) : (cache_gb += 1) {
         cfg.expert_cache_bytes = cache_gb * GiB;
-        const ch = bills_mlx.streamedLedgerArenaChunk(&cfg);
+        const ch = bills_ledger.streamedLedgerArenaChunk(&cfg);
         try t.expect(ch >= prev_chunk);
         prev_chunk = ch;
     }

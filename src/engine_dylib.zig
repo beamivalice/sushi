@@ -24,7 +24,7 @@ const registry = @import("arch/meta.zig");
 const arch_vtable = @import("arch/vtable.zig");
 const err_name = @import("err_name.zig");
 const gpu_mem = @import("gpu_mem.zig");
-const bills_mlx = @import("billing/legacy_mlx.zig");
+const bills_ledger = @import("billing/ledger_plan.zig");
 const sampler = @import("sampler.zig");
 const version_mod = @import("version.zig");
 const expectError = @import("test_expect.zig").expectError;
@@ -318,7 +318,7 @@ fn describe(st: *State, info: *abi.Info) !void {
         .version = .of(version_mod.current),
         .caps = caps,
         .threading = .own_thread,
-        .context_window = bills_mlx.getEffectiveContextLength(config),
+        .context_window = bills_ledger.getEffectiveContextLength(config),
         .max_concurrent = config.max_concurrent,
         .embedding_dims = 0,
         .eos = .of(try a.dupe(u32, config.eosTokenSlice())),
@@ -438,7 +438,7 @@ fn drive(req: *Req) void {
         return;
     }
     const job = completions.idsJob(lm, req.prompt, req.max_tokens, req.sampling, req.eos, req.no_drafts) catch |err|
-        return fail(req, err, .{ req.prompt.len, bills_mlx.getEffectiveContextLength(lm.config.?) });
+        return fail(req, err, .{ req.prompt.len, bills_ledger.getEffectiveContextLength(lm.config.?) });
     if (req.cancelled.load(.acquire)) {
         _ = req.emit(.{ .kind = .finished, .reason = .cancelled });
         return;

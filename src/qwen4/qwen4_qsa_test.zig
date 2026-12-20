@@ -99,9 +99,9 @@ test "a short Flash-Next request's QSA pooled bank holds no more tokens' blocks 
     try mlx.requireGpu();
     const s = mlx.gpuStream();
     const bills_policy = @import("../billing/policy.zig");
-    const bills_mlx = @import("../billing/legacy_mlx.zig");
+    const bills_ledger = @import("../billing/ledger_plan.zig");
     const cfg = @import("../billing/fixtures_test.zig").qwen4ExpOomConfig();
-    const ctx = bills_mlx.getEffectiveContextLength(&cfg);
+    const ctx = bills_ledger.getEffectiveContextLength(&cfg);
     // A cold 300-token prompt in one chunk (no reservation), one reply token: 75 blocks of 128-wide BF16 keys, grown as
     // the engine bounds the request (`reserveQsaHistoryWithHead`).
     const seq: c_int = 300;

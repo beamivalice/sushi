@@ -724,7 +724,7 @@ test "mistral5 Nano non-NAX prefill scratch stays below 2229 MiB headroom throug
     try t.expectEqual(@as(u64, 650 * mb), prefillScratchBytes(&raw_nano, 2048));
     try t.expectEqual(@as(u64, 1300 * mb), prefillScratchBytes(&raw_nano, 4096));
 
-    // Under legacy_mlx.prefillChunkCap (headroom / 4 when hot_cache_ask == 0), 1024 fits for both MXFP4 and PAIR1.
+    // Under bills_policy.prefillChunkCap (headroom / 4 when hot_cache_ask == 0), 1024 fits for both MXFP4 and PAIR1.
     const share_cap = warm_headroom / 4;
     try t.expect(prefillScratchBytes(&raw_nano, 1024) <= share_cap);
     try t.expect(prefillScratchBytes(&pair1_nano, 1024) <= share_cap);
@@ -736,7 +736,8 @@ test "mistral5 Nano non-NAX prefill scratch stays below 2229 MiB headroom throug
 test "mistral5 prefillChunkCap unlocks 2048 on 32 GB @ 100K while stepping down under tight KV or RAM" {
     const t = std.testing;
     const dev = @import("sushi_device");
-    const bills_mlx = @import("../billing/legacy_mlx.zig");
+    const bills_policy = @import("../billing/policy.zig");
+    const bills_ledger = @import("../billing/ledger_plan.zig");
     const mb: u64 = 1 << 20;
 
     var c = try Config.parseParamsJson(t.allocator, fixtures.config);
@@ -759,27 +760,27 @@ test "mistral5 prefillChunkCap unlocks 2048 on 32 GB @ 100K while stepping down 
     const kv_50k_mtp: u64 = 50_000 * (kvBytesPerToken(&c) + drafterBytesPerToken(&c));
 
     // 32 GB M1 Max (2160 MiB headroom) @ 100K ctx: unlocks 2048, rejects 4096.
-    try t.expectEqual(@as(u32, 2048), bills_mlx.resolvePrefillChunk(&mc, 8, active + 2160 * mb, active, kv_100k_mtp, 0));
+    try t.expectEqual(@as(u32, 2048), bills_ledger.resolvePrefillChunk(&mc, 8, active + 2160 * mb, active, kv_100k_mtp, 0));
     // 32 GB M1 Max (2160 MiB headroom) @ 200K ctx: steps down safely to 1024.
-    try t.expectEqual(@as(u32, 1024), bills_mlx.resolvePrefillChunk(&mc, 8, active + 2160 * mb, active, kv_200k_mtp, 0));
+    try t.expectEqual(@as(u32, 1024), bills_ledger.resolvePrefillChunk(&mc, 8, active + 2160 * mb, active, kv_200k_mtp, 0));
     // 24 GB tight (1024 MiB headroom) @ 50K ctx: steps down safely to 512; @ 0 KV stays at 1024.
-    try t.expectEqual(@as(u32, 512), bills_mlx.resolvePrefillChunk(&mc, 8, active + 1024 * mb, active, kv_50k_mtp, 0));
-    try t.expectEqual(@as(u32, 1024), bills_mlx.resolvePrefillChunk(&mc, 8, active + 1024 * mb, active, 0, 0));
+    try t.expectEqual(@as(u32, 512), bills_ledger.resolvePrefillChunk(&mc, 8, active + 1024 * mb, active, kv_50k_mtp, 0));
+    try t.expectEqual(@as(u32, 1024), bills_ledger.resolvePrefillChunk(&mc, 8, active + 1024 * mb, active, 0, 0));
     // 36 GB (4096 MiB headroom) @ 100K ctx: admits 4096.
-    try t.expectEqual(@as(u32, 4096), bills_mlx.resolvePrefillChunk(&mc, 8, active + 4096 * mb, active, kv_100k_mtp, 0));
+    try t.expectEqual(@as(u32, 4096), bills_ledger.resolvePrefillChunk(&mc, 8, active + 4096 * mb, active, kv_100k_mtp, 0));
     // 128 GB roomy (40960 MiB headroom) @ 100K ctx: keeps 8192.
-    try t.expectEqual(@as(u32, 8192), bills_mlx.resolvePrefillChunk(&mc, 8, active + 40960 * mb, active, kv_100k_mtp, 0));
+    try t.expectEqual(@as(u32, 8192), bills_ledger.resolvePrefillChunk(&mc, 8, active + 40960 * mb, active, kv_100k_mtp, 0));
     // Verify prefillChunkCap leaves >= 512 MiB safety floor after KV + scratch on 32 GB @ 100K.
     const cap_32 = prefillChunkCap(&mc, active + 2160 * mb, active, kv_100k_mtp, 0).?;
     try t.expect(kv_100k_mtp + cap_32 + 512 * mb <= 2160 * mb);
     // Warm admission must also respect prefillChunkCap so 32 GB `--no-mtp` (~3150 MiB headroom)
     // never attempts an 8192-row warm chunk that overshoots wired memory.
     mc.stream_mtp_head = false;
-    const warm_nomtp_32 = bills_mlx.warmChunkAdmitted(&mc, 8, 8192, 3150 * mb);
+    const warm_nomtp_32 = bills_policy.warmChunkAdmitted(&mc, 8, 8192, 3150 * mb);
     try t.expect(warm_nomtp_32 >= 2048 and warm_nomtp_32 <= 4096);
     mc.stream_mtp_head = true;
-    try t.expectEqual(@as(u32, 2048), bills_mlx.warmChunkAdmitted(&mc, 8, 8192, 2160 * mb));
-    try t.expectEqual(@as(u32, 8192), bills_mlx.warmChunkAdmitted(&mc, 8, 8192, 40960 * mb));
+    try t.expectEqual(@as(u32, 2048), bills_policy.warmChunkAdmitted(&mc, 8, 8192, 2160 * mb));
+    try t.expectEqual(@as(u32, 8192), bills_policy.warmChunkAdmitted(&mc, 8, 8192, 40960 * mb));
 }
 
 test "mistral5 PAIR1 split finish holds two scattered planes and the mixed output" {

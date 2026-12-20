@@ -1,6 +1,6 @@
 //! Hot-cache, SSD-first, auto-context, launch-setting, per-token geometry, and load-sizing
 //! policy (MLX-free, host tier). Rank 3 leaf in the bills DAG: imports only `machine.zig`
-//! and `refusal.zig` (never `ledger_plan.zig`, `legacy_mlx.zig`, `budget.zig`, or `root.zig`).
+//! and `refusal.zig` (never `ledger_plan.zig`, `budget.zig`, or `root.zig`).
 const std = @import("std");
 const shared_cell = @import("../shared_cell.zig");
 const arch_config = @import("../arch/config.zig");
@@ -19,6 +19,7 @@ const prefix_cache_mod = @import("../prefix_cache.zig");
 const kv_disk_cache = @import("../kv_disk_cache.zig");
 const expert_plan = @import("../expert_plan.zig");
 const mtp_mod = @import("../mtp.zig");
+const prefill_plan = @import("../prefill_plan.zig");
 const gpu_mem = @import("../gpu_mem.zig");
 const pool_class = @import("../tensor/pool_class.zig");
 const launch_state = @import("../runtime_state.zig");
@@ -1413,4 +1414,459 @@ pub fn admissionAvailableFor(config: *const model_mod.ModelConfig, ceiling: u64,
 /// own available with no engine buffer free, the least it reads at that ceiling, less the cache's share.
 pub fn contextBudget(config: *const model_mod.ModelConfig, ceiling: u64, active: u64) u64 {
     return admissionAvailableFor(config, ceiling, active, 0) -| ctxCacheShare(ceiling, active, ctxSizingCacheReserve(config));
+}
+
+// ── Prefill / Forward Transient Scratch, Envelope, and Warm Peak Policy ──
+
+/// The chunk-independent floor every prefill pays: runtime scratch, KV capacity growth
+/// coexistence, and graph live-set intercept.
+pub const PREFILL_RUNTIME_FLOOR_BYTES: u64 = 512 * 1024 * 1024;
+
+/// How many MoE layers' gather-sort expansions coexist between eval points.
+pub const MOE_PREFILL_COEXIST: u64 = trunk.Trunk.PREFILL_EVAL_CADENCE_DEFAULT;
+
+/// The most keys a decode tick rebuilds dense, below the packed decode arms' floor.
+pub const DECODE_REBUILD_KEYS_MAX: u64 = 4095;
+
+/// How much of the post-weights serving budget a one-off prefill transient may claim before the
+/// chunk steps down.
+pub const PREFILL_RESERVE_BUDGET_SHARE: u64 = 4;
+
+/// Headroom a rung must clear beyond its own bill when the long-context gate is what widened it.
+pub const PREFILL_WIDE_RUNG_MARGIN_PCT: u64 = 22;
+
+/// Consecutive supporting probes a widening needs before stepping up a rung.
+pub const PREFILL_WIDEN_PROBES: u8 = 2;
+
+/// The composed score sheet a ringed arch's sliding layers build where `sushi_attn_pd` does not
+/// serve their band + sink attention.
+pub fn slidingBandScoreBytes(config: *const model_mod.ModelConfig, fwd: u64) u64 {
+    if (config.swaRingTokens() == 0) return 0;
+    const rows: u64 = if (trunk.slidingPrefillFused(config, fwd)) @as(u64, @intCast(trunk.FUSED256_MIN_Q_LEN)) - 1 else fwd;
+    const keys: u64 = @as(u64, config.sliding_window) +| rows -| 1;
+    return MOE_PREFILL_COEXIST *| @as(u64, config.num_attention_heads) *| rows *| keys *| 2;
+}
+
+/// Whether zero-middleman INT8 NAX prefill serves every trellis trunk linear in `config`,
+/// eliminating the decoded f16 weight scratch (`DECODED_SCRATCH_BYTES`).
+fn trunkInt8ServesConfig(config: *const model_mod.ModelConfig) bool {
+    const dec = config.trunk_quant orelse return false;
+    if (!sushi_exl3.kernels.int8PrefillActive()) return false;
+    const rate: sushi_exl3.format.Rate = config.trunk_quant_rate orelse blk: {
+        if (dec.table) |ti| if (ti < sushi_exl3.codebook_tables.tables.len) break :blk sushi_exl3.codebook_tables.tables[ti].rateOf(0);
+        break :blk .{ .n = 64 };
+    };
+    if (sushi_exl3.format.int8WeightScale(dec, rate) == null) return false;
+    const h: u64 = config.hidden_size;
+    if (h == 0 or @rem(h, 128) != 0) return false;
+    const v_hd: u64 = if (config.v_head_dim != 0) config.v_head_dim else config.head_dim;
+    const g_hd: u64 = if (config.global_head_dim != 0) config.global_head_dim else config.head_dim;
+    const g_vhd: u64 = if (config.global_v_head_dim != 0) config.global_v_head_dim else if (config.global_head_dim != 0) config.global_head_dim else v_hd;
+    const dims = [_]u64{
+        h,
+        @as(u64, config.num_attention_heads) * config.head_dim,
+        @as(u64, config.num_key_value_heads) * config.head_dim,
+        @as(u64, config.num_key_value_heads) * v_hd,
+        @as(u64, config.num_global_key_value_heads) * g_hd,
+        @as(u64, config.num_global_key_value_heads) * g_vhd,
+        if (config.intermediate_size_declared) @as(u64, config.intermediate_size) else 0,
+        config.shared_expert_intermediate_size,
+        @as(u64, config.linear_num_key_heads) * config.linear_key_head_dim,
+        @as(u64, config.linear_num_value_heads) * config.linear_value_head_dim,
+    };
+    for (dims) |d| {
+        if (d == 0) continue;
+        const dc = std.math.cast(c_int, d) orelse return false;
+        if (!sushi_exl3.kernels.int8NaxServes(dec, rate, dc)) return false;
+    }
+    return true;
+}
+
+/// The decoded weight scratch a trellis trunk linear allocates when a forward is wide enough.
+pub fn trunkDecodeScratchBytes(config: *const model_mod.ModelConfig, fwd: u64) u64 {
+    if (config.trunk_quant == null) return 0;
+    if (trunkInt8ServesConfig(config)) {
+        if (!sushi_exl3.kernels.denseI8FastEnabled()) return 0;
+        if (fwd < @as(u64, @intCast(sushi_exl3.kernels.DENSE_I8_FAST_MIN_ROWS))) return 0;
+        return sushi_exl3.trunk_gemm.DECODED_SCRATCH_BYTES;
+    }
+    if (sushi_exl3.kernels.int8PrefillActive() and sushi_exl3.kernels.denseI8FastEnabled() and
+        fwd >= @as(u64, @intCast(sushi_exl3.kernels.DENSE_I8_FAST_MIN_ROWS)) and
+        config.hidden_size != 0 and @rem(config.hidden_size, 128) == 0)
+    {
+        return sushi_exl3.trunk_gemm.DECODED_SCRATCH_BYTES;
+    }
+    if (fwd < @as(u64, @intCast(sushi_exl3.trunk_gemm.DECODED_MIN_ROWS))) return 0;
+    if (!sushi_exl3.trunk_gemm.decodedCanServe()) return 0;
+    return sushi_exl3.trunk_gemm.DECODED_SCRATCH_BYTES;
+}
+
+/// Dense bytes one layer's `KVCache.denseView` rebuild costs at this prompt length.
+pub fn kvDequantScratchBytes(config: *const model_mod.ModelConfig, seq: u64, fwd: u64) u64 {
+    if (kvRebuildRowsCap(config, fwd) == null) return 0;
+    return kvRebuildDenseBytes(config, seq, fwd);
+}
+
+/// The dense KV one layer rebuilds at a forward of `fwd` rows.
+pub fn kvRebuildDenseBytes(config: *const model_mod.ModelConfig, seq: u64, fwd: u64) u64 {
+    const seq_rows = kvRebuildRowsCap(config, fwd) orelse std.math.maxInt(u64);
+    var widest: u64 = 0;
+    var li: u32 = 0;
+    while (li < config.num_hidden_layers) : (li += 1) widest = @max(widest, kvRebuildRows(config, seq, seq_rows, li) *| config.layerKvBytes(li));
+    return widest;
+}
+
+fn kvRebuildRowsCap(config: *const model_mod.ModelConfig, fwd: u64) ?u64 {
+    const qsa_rows: ?u64 = if (billingOf(config).dense_rebuild_rows) |f| f(config, fwd) else null;
+    if (config.swaRingTokens() == 0 and qsa_rows == null) return null;
+    return if (qsa_rows) |rows| rows else if (trunk.prefillHeadDimFused(config.prefillScoreHeadDim()))
+        @max(MOE_PREFILL_COEXIST *| @as(u64, @intCast(trunk.PACKED_KV_SLICE_MAX)), DECODE_REBUILD_KEYS_MAX)
+    else
+        std.math.maxInt(u64);
+}
+
+fn kvRebuildRows(config: *const model_mod.ModelConfig, seq: u64, seq_rows: u64, li: u32) u64 {
+    return if (config.isKvPerTokenLayer(li)) @min(seq, seq_rows) else @min(seq, config.swaRingTokens());
+}
+
+/// PURE: the most KV-caching layers that fall inside one window of `window` consecutive layers.
+pub fn attnLayersPerEvalWindow(config: *const model_mod.ModelConfig, window: u32) u32 {
+    const n: u64 = config.num_hidden_layers;
+    const w: u64 = window;
+    if (w == 0 or n == 0) return 0;
+    const total = config.kvPerTokenLayerCount();
+    if (total == 0) return 0;
+    if (w >= n) return total;
+    if (config.swaRingTokens() == 0) {
+        const p: u64 = config.full_attention_interval;
+        if (p == 0) return @intCast(@min(w, total));
+        const max_in_window: u64 = (w - 1) / p + 1;
+        return @intCast(@min(max_in_window, total));
+    }
+    if (!config.has_sliding_window or config.sliding_window_pattern == 0) {
+        return @intCast(@min(w, total));
+    }
+    const pat: u64 = config.sliding_window_pattern;
+    if (!config.has_explicit_layer_types) {
+        const max_in_window: u64 = (w - 1) / pat + 1;
+        return @intCast(@min(max_in_window, total));
+    }
+    var best: u32 = 0;
+    const scan_limit: u64 = @min(n - w + 1, 128);
+    var start: u64 = 0;
+    while (start < scan_limit) : (start += 1) {
+        const end: u64 = start + w;
+        const explicit_end: u64 = @min(end, 128);
+        var count: u64 = 0;
+        var i: u64 = start;
+        while (i < explicit_end) : (i += 1) {
+            if (config.layer_is_global[@intCast(i)]) count += 1;
+        }
+        if (end > 128) {
+            count += end / pat - 128 / pat;
+        }
+        const capped: u32 = @intCast(@min(count, total));
+        if (capped > best) best = capped;
+    }
+    if (n > 128 and n - 128 >= w) {
+        const tail_hits = n / pat - 128 / pat;
+        const tail_best: u32 = @intCast(@min((w - 1) / pat + 1, tail_hits));
+        if (tail_best > best) best = tail_best;
+    }
+    return @min(best, total);
+}
+
+/// PURE: bytes of old KV buffer alive beside the new ones while a warm append grows the cache.
+pub fn growCoexistBytes(config: *const model_mod.ModelConfig, warm: WarmPrefix, seq: u64, reserved: u64, kv_per_tok: u64) u64 {
+    if (warm.grows(seq)) return oldBuffersInEvalWindow(config, warm.capacity_tokens, seq -| warm.matched_tokens, kv_per_tok);
+    if (warm.decodeOutgrows(seq, reserved)) {
+        return if (warm.will_donate) oldBuffersInEvalWindow(config, warm.capacity_tokens, 1 << 20, kv_per_tok) else 0;
+    }
+    if (diskTierOn(config) and config.swaRingTokens() > 0 and !config.longCtxGated())
+        return oldBuffersInEvalWindow(config, seq, seq, kv_per_tok);
+    return 0;
+}
+
+/// Bytes of `tokens`-row old buffers alive beside their grown copies.
+pub fn oldBuffersInEvalWindow(config: *const model_mod.ModelConfig, tokens: u64, span: u64, kv_per_tok: u64) u64 {
+    const attn = config.kvPerTokenLayerCount();
+    if (attn == 0) return 0;
+    const window: u32 = if (trunk.Trunk.prefillEvalCadenceApplies(@intCast(@min(span, 1 << 20))))
+        attnLayersPerEvalWindow(config, trunk.Trunk.MOE_EVAL_EVERY_N_LAYERS)
+    else
+        attn;
+    if (window == 0) return 0;
+    return tokens *| kv_per_tok / attn *| window;
+}
+
+/// Per-request bytes that scale with the prompt rather than the chunk.
+pub const PrefillRequestTerms = struct {
+    reserved_kv_bytes: u64 = 0,
+    state_bytes: u64 = 0,
+    checkpoint_bytes: u64 = 0,
+    shared_resident_bytes: u64 = 0,
+    grow_coexist_bytes: u64 = 0,
+    decode_regrow_bytes: u64 = 0,
+    commit_trim_bytes: u64 = 0,
+    qsa_ring_bytes: u64 = 0,
+    mtp_head_kv_bytes: u64 = 0,
+    uplift_16ths: u64 = 20,
+    dequant_scratch_bytes: u64 = 0,
+    decode_keys: u64 = 0,
+    decode_dequant_scratch_bytes: u64 = 0,
+};
+
+/// What a request holds at the peak of each of its two phases, each phase's bytes whole.
+pub const RequestPhases = struct {
+    prefill: u64,
+    decode: u64,
+
+    pub fn peak(self: RequestPhases) u64 {
+        return @max(self.prefill, self.decode);
+    }
+
+    pub fn decodeWins(self: RequestPhases) bool {
+        return self.decode > self.prefill;
+    }
+};
+
+/// Bytes added to a request's phases after the net (`PrefillRequestTerms.uplift_16ths`).
+pub const PhaseExtras = struct {
+    prefill: u64 = 0,
+    decode: u64 = 0,
+    both: u64 = 0,
+};
+
+/// The request's bill by phase, the one owner of the split.
+pub fn requestPhases(seq: u64, heads: u64, kv_heads: u64, kv_per_tok: u64, hdim: u64, score_hdim: u64, hidden: u64, ffn: u64, kv_bits: u64, chunk: u64, attn_keys: u64, stream_per_tok: u64, dequant_weights: u64, req: PrefillRequestTerms, extra: PhaseExtras) RequestPhases {
+    const fwd: u64 = @min(chunk, @max(seq, 1));
+    const kv_bytes: u64 = seq * kvBytesPerTokenAtBits(kv_per_tok, kv_bits);
+    const scores: u64 = if (!trunk.prefillHeadDimFused(@intCast(score_hdim))) heads * fwd * @min(attn_keys, seq) * 2 else 0;
+    const dequant: u64 = if (kv_bits >= 16) 0 else if (req.dequant_scratch_bytes > 0)
+        req.dequant_scratch_bytes
+    else
+        2 * seq * kv_heads * hdim * 2;
+    const mlp_row: u64 = 8 * @max(hidden, ffn) * 2;
+    const mlp: u64 = fwd * mlp_row;
+    const envelope: u64 = @max(3 * mlp, mlp + fwd * stream_per_tok);
+    const runtime_floor: u64 = PREFILL_RUNTIME_FLOOR_BYTES;
+    const dq_weights: u64 = if (fwd >= trunk.PREFILL_DQ_GEMM_MIN_M) dequant_weights else 0;
+    const decode_envelope: u64 = @max(3 * mlp_row, mlp_row + stream_per_tok);
+    const common: u64 = kv_bytes + req.reserved_kv_bytes + req.state_bytes + req.checkpoint_bytes +
+        req.qsa_ring_bytes + req.mtp_head_kv_bytes + runtime_floor;
+    const chunk_transient: u64 = req.grow_coexist_bytes + scores + dequant + envelope + dq_weights;
+    const decode_dequant: u64 = if (kv_bits >= 16) 0 else if (req.decode_dequant_scratch_bytes > 0)
+        req.decode_dequant_scratch_bytes
+    else
+        2 * @as(u64, @min(req.decode_keys, DECODE_REBUILD_KEYS_MAX)) * kv_heads * hdim * 2;
+    const decode_forward: u64 = decode_envelope + decode_dequant;
+    const phases: RequestPhases = .{
+        .prefill = (common + chunk_transient -| req.shared_resident_bytes) * req.uplift_16ths / 16 + extra.prefill + extra.both,
+        .decode = @max(
+            (common + @max(req.decode_regrow_bytes, req.commit_trim_bytes) -| req.shared_resident_bytes) * req.uplift_16ths / 16,
+            (common + decode_forward -| req.shared_resident_bytes) * req.uplift_16ths / 16 + extra.decode,
+        ) + extra.both,
+    };
+    if (log.enabled(.debug)) log.debug("[bill] prefill seq={d} fwd={d} kv={d} reserved={d} state={d} ckpt={d} coexist={d} regrow={d} trim={d} ring={d} mtpkv={d} scores={d} dequant={d} envelope={d} dq={d} floor={d} shared={d} extra={d}/{d}+{d} | prefill phase={d} decode phase={d} won={s}\n", .{
+        seq,                    fwd,                     kv_bytes,              req.reserved_kv_bytes, req.state_bytes,       req.checkpoint_bytes,
+        req.grow_coexist_bytes, req.decode_regrow_bytes, req.commit_trim_bytes, req.qsa_ring_bytes,    req.mtp_head_kv_bytes, scores,
+        dequant,                envelope,                dq_weights,            runtime_floor,         req.shared_resident_bytes, extra.prefill,
+        extra.decode,           extra.both,              phases.prefill,        phases.decode,         if (phases.decodeWins()) "decode" else "prefill",
+    });
+    return phases;
+}
+
+/// A request's bill: the larger of its two phases (`requestPhases`).
+pub fn prefillMemoryNeeded(seq: u64, heads: u64, kv_heads: u64, kv_per_tok: u64, hdim: u64, score_hdim: u64, hidden: u64, ffn: u64, kv_bits: u64, chunk: u64, attn_keys: u64, stream_per_tok: u64, dequant_weights: u64, req: PrefillRequestTerms) u64 {
+    return requestPhases(seq, heads, kv_heads, kv_per_tok, hdim, score_hdim, hidden, ffn, kv_bits, chunk, attn_keys, stream_per_tok, dequant_weights, req, .{}).peak();
+}
+
+/// Per-token bytes of prefill working set outside the MLP envelope (linear-attention streams,
+/// MoE gather-sort / rate-grouped planes, and ringed sliding staging).
+pub fn prefillStreamBytesPerToken(config: *const model_mod.ModelConfig) u64 {
+    var per_tok: u64 = 0;
+    const linear_layers: u64 = @as(u64, config.num_hidden_layers) -| config.attnCacheLayerCount();
+    if (config.linear_num_value_heads > 0 and linear_layers > 0) {
+        const qkv: u64 = 2 * @as(u64, config.linear_num_key_heads) * config.linear_key_head_dim +
+            @as(u64, config.linear_num_value_heads) * config.linear_value_head_dim;
+        const cadence_window: u64 = @as(u64, trunk.Trunk.PREFILL_EVAL_CADENCE_DEFAULT) + 1;
+        per_tok += @min(linear_layers, cadence_window) * qkv * 2;
+    }
+    if (config.isMoe()) {
+        const top_k: u64 = @max(@as(u64, config.num_experts_per_tok), 1);
+        const expansion = MOE_PREFILL_COEXIST * top_k * 2 *
+            (@as(u64, config.hidden_size) + config.moe_intermediate_size) * 2;
+        per_tok += @max(expansion, rateGroupedPrefillBytesPerRow(config));
+    }
+    per_tok += config.swaStreamBytesPerToken(
+        @as(u64, trunk.Trunk.PREFILL_EVAL_CADENCE_DEFAULT) + 1,
+    );
+    return per_tok;
+}
+
+/// What the adaptive sizer asks the headroom for a chunk of `cost`: the quarter the fitted terms
+/// were measured under.
+pub fn chunkAsk(_: *const model_mod.ModelConfig, cost: u64) u64 {
+    return cost *| 5 / 4;
+}
+
+/// The dequantized-weight working set `verify_moe.prefillDqGemm` materializes.
+pub fn prefillDequantWeightBytes(config: *const model_mod.ModelConfig) u64 {
+    if (!trunk.prefillDqGemmEnabled()) return 0;
+    const affine_int8 = @import("../affine_int8_nax.zig");
+    const fallback = 3 * prefillFfnWidth(config) * @as(u64, config.hidden_size) * 2;
+    if (config.affine_prefill.scanned) {
+        if (affineInt8NaxAvailable()) {
+            if (!config.affine_prefill.has_dq_fallback) return 0;
+            return if (config.affine_prefill.max_dq_weight_bytes > 0) 3 *| config.affine_prefill.max_dq_weight_bytes else fallback;
+        }
+        return if (config.affine_prefill.has_int8_dense or config.affine_prefill.has_dq_fallback) fallback else 0;
+    }
+    const has_any_affine = (config.quant_bits > 0 and config.quant_mode == .affine) or
+        config.affine_prefill.has_int8_dense or
+        config.affine_prefill.has_dq_fallback;
+    if (!has_any_affine) return 0;
+    if (affineInt8NaxAvailable() and !config.affine_prefill.has_dq_fallback) {
+        if (config.quant_mode != .affine or affine_int8.covers(config.quant_bits, config.quant_group_size)) return 0;
+    }
+    return fallback;
+}
+
+/// What a forward of `fwd` rows over `keys` holds past `prefillMemoryNeeded`'s terms.
+pub fn forwardWidthBytes(config: *const model_mod.ModelConfig, _: u64, fwd: u64, keys: u64, _: bool) u64 {
+    return qsaMaskBytes(config, fwd, keys) +
+        slidingBandScoreBytes(config, fwd) +
+        fp8DequantScratchBytes(config, fwd) +
+        trunkDecodeScratchBytes(config, fwd) +
+        affineInt8ScratchBytes(config, fwd);
+}
+
+/// The prefill working set that is not the KV cache, bounded by the prefill chunk.
+pub fn prefillTransientReserve(config: *const model_mod.ModelConfig, kv_bits: u64, chunk: u64) u64 {
+    return prefillTransientReserveAtKv(config, kv_bits, chunk, chunk);
+}
+
+/// `prefillTransientReserve` with the KV length made explicit.
+pub fn prefillTransientReserveAtKv(
+    config: *const model_mod.ModelConfig,
+    kv_bits: u64,
+    chunk: u64,
+    kv_len: u64,
+) u64 {
+    const seq: u64 = @max(kv_len, chunk);
+    if (billingOf(config).transient_reserve) |f| if (f(config, kv_bits, chunk, seq)) |reserve| return reserve;
+    const fwd: u64 = @min(chunk, @max(seq, 1));
+    const credit: u64 = if (billingOf(config).transient_reserve_credit) |f| (f(config, fwd) orelse 0) else 0;
+    return prefillMemoryNeeded(
+        seq,
+        config.num_attention_heads,
+        config.num_key_value_heads,
+        0,
+        config.head_dim,
+        config.prefillScoreHeadDim(),
+        config.hidden_size,
+        prefillFfnWidth(config),
+        kv_bits,
+        chunk,
+        config.prefillAttnKeys(seq),
+        prefillStreamBytesPerToken(config),
+        prefillDequantWeightBytes(config),
+        .{
+            .state_bytes = if (mtpHeadDefaultOn(config)) mtpHeadRingBytes(config) else 0,
+            .qsa_ring_bytes = slotRingBytes(config, kv_bits),
+            .dequant_scratch_bytes = kvDequantScratchBytes(config, seq, @min(chunk, seq)),
+            .uplift_16ths = billUplift16ths(config, seq),
+        },
+    ) + (forwardWidthBytes(config, kv_bits, fwd, seq, false) -| credit) +
+        (if (config.expert_streaming) config.expert_fill_peak_bytes else 0) +
+        bills_machine.cadenceInflightBytes(bills_machine.shared().mlx_mb_per_buffer);
+}
+
+/// The byte cap one prefill forward's transient may claim before stepping the chunk down.
+pub fn prefillChunkCap(
+    config: *const model_mod.ModelConfig,
+    ceiling: u64,
+    active_mem: u64,
+    ctx_kv_bytes: u64,
+    hot_cache_ask: u64,
+) u64 {
+    if (billingOf(config).prefill_chunk_cap) |f| if (f(config, ceiling, active_mem, ctx_kv_bytes, hot_cache_ask)) |cap| return cap;
+    if (!config.longCtxGated()) {
+        const spoken_for: u64 = active_mem +| hot_cache_ask;
+        return (ceiling -| spoken_for) / PREFILL_RESERVE_BUDGET_SHARE;
+    }
+    const serving_budget: u64 = ceiling -| active_mem;
+    const share_bar: u64 = serving_budget / PREFILL_RESERVE_BUDGET_SHARE;
+    const ctx_bar: u64 = (serving_budget -| ctx_kv_bytes) -| HOT_CACHE_FLOOR_BYTES;
+    return @min(share_bar, ctx_bar);
+}
+
+/// What one chunk of `width` costs beyond what is already resident: its transient envelope
+/// plus the per-token state the chunk is about to write.
+pub fn prefillChunkCost(
+    config: *const model_mod.ModelConfig,
+    kv_bits: u64,
+    width: u64,
+    kv_len: u64,
+    room: trunk.Room,
+) u64 {
+    return chunkCostLending(config, kv_bits, width, kv_len, room, lendableBytes(config));
+}
+
+fn chunkCostLending(config: *const model_mod.ModelConfig, kv_bits: u64, width: u64, kv_len: u64, room: trunk.Room, lent: u64) u64 {
+    const base = (if (billingOf(config).chunk_transient_at) |f| f(config, kv_bits, width, kv_len) else null) orelse prefillTransientReserveAtKv(config, kv_bits, width, kv_len);
+    const floor = if (billingOf(config).chunk_transient_floor) |f| (f(config) orelse 0) else 0;
+    const transient = @max(base, floor);
+    return (transient -| lent) +| chunkGrowthBytes(config, kv_bits, width, kv_len, room);
+}
+
+/// The widest ladder width, at most `top`, whose first chunk fits `headroom` with no decoder pool borrowed.
+pub fn widestChunkAdmitted(config: *const model_mod.ModelConfig, kv_bits: u64, top: u64, headroom: u64) u32 {
+    for (PREFILL_CHUNK_LADDER) |w| {
+        if (w <= top and chunkCostLending(config, kv_bits, w, 0, .{}, 0) <= headroom) return w;
+    }
+    return 0;
+}
+
+/// The dearest forward of the served warm's longest prompt at `chunk`-row chunks, lending no decoder pool.
+pub fn warmChunkPeakBytes(config: *const model_mod.ModelConfig, kv_bits: u64, chunk: u64) u64 {
+    const prefix_len: usize = @intCast(warmLongestPrompt(config, chunk) - 1);
+    var peak: u64 = 0;
+    for ([_]usize{ 0, launch_state.shared().ssm_checkpoint_stride }) |stride| {
+        var walk = prefill_plan.ForwardWalk.init(prefix_len, @intCast(chunk), stride, false);
+        var room: trunk.Room = .{};
+        while (walk.next()) |f| {
+            peak = @max(peak, chunkCostLending(config, kv_bits, f.end - f.pos, f.pos, room, 0));
+            room = roomAfter(config, f.end - f.pos, f.pos, room);
+        }
+    }
+    return peak;
+}
+
+/// The widest rung up to `top` whose served warm fits `headroom` (`warmChunkPeakBytes`); 0 when none does.
+pub fn warmChunkAdmitted(config: *const model_mod.ModelConfig, kv_bits: u64, top: u64, headroom: u64) u32 {
+    const budget: u64 = if (billingOf(config).prefill_chunk_cap) |cap|
+        cap(config, headroom, 0, 0, 0) orelse headroom
+    else
+        headroom;
+    for (PREFILL_CHUNK_LADDER) |w| {
+        if (w <= top and warmChunkPeakBytes(config, kv_bits, w) <= budget) return w;
+    }
+    return 0;
+}
+
+/// What a load's served warm needs free beside the load at its narrowest admissible chunk.
+pub fn warmFloorChunkBytes(config: *const model_mod.ModelConfig) u64 {
+    const min_chunk: u64 = switch (settings_resolve.chunkBounds(config)) {
+        .bounds => |b| b.min,
+        .refused => PREFILL_CHUNK_LADDER[PREFILL_CHUNK_LADDER.len - 1],
+    };
+    return warmChunkPeakBytes(config, defaultKvBits(config), min_chunk);
+}
+
+/// `prefillChunkCost` of the forward a chunk of `width` at `kv_len` runs, including any tail absorbed
+/// at `loop_end` (`prefill_plan.adaptiveForwardRows`).
+pub fn adaptiveChunkCost(config: *const model_mod.ModelConfig, kv_bits: u64, width: u64, kv_len: u64, room: trunk.Room, loop_end: ?usize) u64 {
+    const rows: u64 = if (loop_end) |e| prefill_plan.adaptiveForwardRows(@intCast(kv_len), e, @intCast(width)) else width;
+    return prefillChunkCost(config, kv_bits, rows, kv_len, room);
 }

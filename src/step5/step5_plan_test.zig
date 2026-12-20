@@ -670,7 +670,6 @@ test "step5 plan: joinedRowsCap matches step5_sched.coolerRows and step5_plan.jo
 }
 
 test "step5 bill: prefillChunkCost honors chunkTransientFloor on release config when keeps_tower is set" {
-    const bills_mlx = @import("../billing/legacy_mlx.zig");
     const bills_policy = @import("../billing/policy.zig");
     const step5_bill = @import("step5_bill.zig");
     const io = std.Io.Threaded.global_single_threaded.io();
@@ -680,8 +679,8 @@ test "step5 bill: prefillChunkCost honors chunkTransientFloor on release config 
 
     config.keeps_tower = false;
     try testing.expectEqual(
-        bills_mlx.prefillTransientReserveAtKv(&config, 8, 512, 0) +| bills_policy.chunkGrowthBytes(&config, 8, 512, 0, .{}),
-        bills_mlx.prefillChunkCost(&config, 8, 512, 0, .{}),
+        bills_policy.prefillTransientReserveAtKv(&config, 8, 512, 0) +| bills_policy.chunkGrowthBytes(&config, 8, 512, 0, .{}),
+        bills_policy.prefillChunkCost(&config, 8, 512, 0, .{}),
     );
 
     config.keeps_tower = true;
@@ -690,15 +689,15 @@ test "step5 bill: prefillChunkCost honors chunkTransientFloor on release config 
     // At chunk 512, the vision encode arena floor dominates the text prefill transient.
     try testing.expectEqual(
         floor +| bills_policy.chunkGrowthBytes(&config, 8, 512, 0, .{}),
-        bills_mlx.prefillChunkCost(&config, 8, 512, 0, .{}),
+        bills_policy.prefillChunkCost(&config, 8, 512, 0, .{}),
     );
     // At wider chunks (4096), total chunk cost exceeds the vision encode floor.
-    try testing.expect(bills_mlx.prefillChunkCost(&config, 8, 4096, 0, .{}) > floor);
+    try testing.expect(bills_policy.prefillChunkCost(&config, 8, 4096, 0, .{}) > floor);
 }
 
 test "step5 bill: visionEncodeArenaFloor and warmFloorChunkBytes bound the live measured D97 encode arena (STEP5_BF16_TINY)" {
     try mlx.requireGpu();
-    const bills_mlx = @import("../billing/legacy_mlx.zig");
+    const bills_policy = @import("../billing/policy.zig");
     const step5_bill = @import("step5_bill.zig");
     const s = try step5_held.acquire(.bf16_vision);
     const m = step5_state.ofConst(s.ld.xfm).model.?;
@@ -709,7 +708,7 @@ test "step5 bill: visionEncodeArenaFloor and warmFloorChunkBytes bound the live 
     const encode_arena = p.billedArenaBytesWith(p.encode);
     const chunk512_arena = p.billedArenaBytesWith(try step5_plan.regionAt(m, p, 512));
     const floor = step5_bill.visionEncodeArenaFloor(&s.ld.config);
-    const warm_floor = bills_mlx.warmFloorChunkBytes(&s.ld.config);
+    const warm_floor = bills_policy.warmFloorChunkBytes(&s.ld.config);
     errdefer std.debug.print(
         "step5 tiny vision arena: encode_arena={d} B (p.encode scratch={d} host={d}, narrow={d}), chunk512_arena={d} B, floor={d} B, warm_floor={d} B\n",
         .{ encode_arena, p.encode.scratch, p.encode.host, p.host.narrowBytes(), chunk512_arena, floor, warm_floor },

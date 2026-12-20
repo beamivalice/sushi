@@ -23,7 +23,6 @@ const runtime_state = @import("runtime_state.zig");
 const arch_flags = @import("arch/flags.zig");
 const arch_handle = @import("arch/handle.zig");
 const bills_ledger = @import("billing/ledger_plan.zig");
-const bills_mlx = @import("billing/legacy_mlx.zig");
 const static_bill = @import("billing/static_bill.zig");
 const prefix_attach = @import("model_load/prefix_attach.zig");
 const prefix_arch = @import("arch/prefix.zig");
@@ -1187,13 +1186,13 @@ fn streamingPlanFor(c: *const model_mod.ModelConfig, bytes_resident: u64) ?Strea
             .serving_bytes = total_budget_bytes -| weights_cache_bytes,
             .total_budget_bytes = total_budget_bytes,
             .prefill_chunk = c.static_prefill_chunk,
-            .context_tokens = bills_mlx.getEffectiveContextLength(c),
+            .context_tokens = bills_ledger.getEffectiveContextLength(c),
         };
     }
     const weights_cache_bytes = if (c.expert_ssd_budget_bytes > 0) c.expert_ssd_budget_bytes else bytes_resident;
     const limits = bills_machine.defaultBudgetLimitsFor(false);
     const machine_ceiling = @min(limits.ceiling -| limits.margin, limits.wireCap());
-    const total_budget_bytes = bills_mlx.effectiveCeilingForConfigWithOthers(c, machine_ceiling, 0);
+    const total_budget_bytes = bills_policy.effectiveCeilingForConfigWithOthers(c, machine_ceiling, 0);
     return .{
         .resident = c.expert_resident,
         .slots_per_layer = c.expert_cache_slots,
@@ -1203,7 +1202,7 @@ fn streamingPlanFor(c: *const model_mod.ModelConfig, bytes_resident: u64) ?Strea
         .serving_bytes = total_budget_bytes -| weights_cache_bytes,
         .total_budget_bytes = total_budget_bytes,
         .prefill_chunk = c.pinned_prefill_chunk,
-        .context_tokens = bills_mlx.getEffectiveContextLength(c),
+        .context_tokens = bills_ledger.getEffectiveContextLength(c),
     };
 }
 

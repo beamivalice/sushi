@@ -23,7 +23,6 @@ const model_registry_mod = @import("model_registry.zig");
 const model_discovery = @import("model_discovery.zig");
 const bills_ledger = @import("billing/ledger_plan.zig");
 const bills_machine = @import("billing/machine.zig");
-const bills_mlx = @import("billing/legacy_mlx.zig");
 const bills_policy = @import("billing/policy.zig");
 const bills_refusal = @import("billing/refusal.zig");
 const streaming_budget = @import("billing/budget.zig");
@@ -126,7 +125,7 @@ pub fn streamingRowPartWith(buf: []u8, candidate: bool, required: bool, memory_b
 /// `/props` for diagnostics. The context we actually SERVE is `autoContextFor`,
 /// which reserves headroom below it.
 fn computeMaxSafeContext(config: *const model_mod.ModelConfig) u32 {
-    const memory_ctx = bills_mlx.computeMemoryContext(config);
+    const memory_ctx = bills_ledger.computeMemoryContext(config);
     const max_pos = config.contextCap();
     return if (max_pos > 0) @min(memory_ctx, max_pos) else memory_ctx;
 }
@@ -458,7 +457,7 @@ const ModelRowSnapshot = union(enum) {
             const config = entry.config.?;
             const chat_config = entry.chat_config.?;
             const quantization = try modelQuantizationLabel(arena, config);
-            const ctx_len = bills_mlx.getEffectiveContextLength(config);
+            const ctx_len = bills_ledger.getEffectiveContextLength(config);
             const ctx_str = if (ctx_len > 0)
                 try std.fmt.allocPrint(arena, "{d}", .{ctx_len})
             else
@@ -1821,7 +1820,7 @@ fn transferProps(a: std.mem.Allocator, identity: ?@import("cache_transfer.zig").
 
 pub fn handleProps(allocator: std.mem.Allocator, stream: *Conn, lm: *LoadedModel) !void {
     const config = lm.config.?;
-    const ctx_len = bills_mlx.getEffectiveContextLength(config);
+    const ctx_len = bills_ledger.getEffectiveContextLength(config);
     const ctx_str = if (ctx_len > 0) blk: {
         break :blk try std.fmt.allocPrint(allocator, "{d}", .{ctx_len});
     } else try std.fmt.allocPrint(allocator, "0", .{});
@@ -3461,7 +3460,7 @@ test "L-51: /v1/models meta.engine reports cooler for Cooler-served models and m
     defer p_cooler_still.deinit();
     try testing.expectEqualStrings("cooler", p_cooler_still.value.object.get("meta").?.object.get("engine").?.string);
 
-    cfg.model_type = "legacy_mlx_only";
+    cfg.model_type = "unknown_non_cooler";
     const mlx_row = try renderModelEntry(a, io, &entry);
     defer a.free(mlx_row);
     var p_mlx = try std.json.parseFromSlice(std.json.Value, a, mlx_row, .{});

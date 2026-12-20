@@ -20,7 +20,6 @@ const bills_policy = @import("../billing/policy.zig");
 const arch_kv_offload = @import("../arch/kv_offload.zig");
 const status = @import("../status.zig");
 const bills_ledger = @import("../billing/ledger_plan.zig");
-const bills_mlx = @import("../billing/legacy_mlx.zig");
 const bills_machine = @import("../billing/machine.zig");
 const bills_refusal = @import("../billing/refusal.zig");
 const streaming_budget_mod = @import("../billing/budget.zig");
@@ -376,7 +375,7 @@ pub const PreflightServing = struct { serving: ?services_mod.LoadServingBill, ne
 pub fn preflightServing(config: *const ModelConfig, weights: u64, mtp_on: bool, avail: bills_machine.SushiAvailable, bill_fn: ?services_mod.LoadServingBillFn) PreflightServing {
     const resident = weights;
     const serving = if (bill_fn) |bill| bill(config, if (avail.bytes) |b| b -| resident else 0) else null;
-    return .{ .serving = serving, .needed = bills_mlx.loadRequirementBytes(config, weights, mtp_on, if (serving) |b| b.needed else 0) };
+    return .{ .serving = serving, .needed = bills_ledger.loadRequirementBytes(config, weights, mtp_on, if (serving) |b| b.needed else 0) };
 }
 
 /// Whether the model's family ships a smaller quantized pack than `model_dir`.

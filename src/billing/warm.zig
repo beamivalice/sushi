@@ -8,13 +8,12 @@ const model_mod = @import("../model.zig");
 const log = @import("../log.zig");
 const bills_policy = @import("policy.zig");
 const bills_ledger = @import("ledger_plan.zig");
-const bills_mlx = @import("legacy_mlx.zig");
 
 /// What the served warm's request (`cooler_warm`) needs at `chunk`: the static-bill ledger's
 /// pre-load bill when on the ledger, or the off-ledger MLX estimator otherwise.
 pub fn warmRequestBill(config: *const model_mod.ModelConfig, kv_bits: u64, chunk: u64, mtp_on: bool) u64 {
     return bills_ledger.ledgerWarmRequestBill(config, kv_bits, chunk) orelse
-        bills_mlx.offLedgerWarmRequestBill(config, kv_bits, chunk, mtp_on);
+        bills_ledger.offLedgerWarmRequestBill(config, kv_bits, chunk, mtp_on);
 }
 
 pub const WarmChunkPick = struct {
@@ -31,9 +30,9 @@ pub fn resolveWarmChunk(config: *const model_mod.ModelConfig, kv_bits: u64, top:
         return .{ .chunk = config.static_prefill_chunk, .headroom = 0, .floor_peak = 0 };
     }
     const headroom = bills_policy.headroomNow(config, 0).bound();
-    const chunk = bills_mlx.warmChunkAdmitted(config, kv_bits, top, headroom);
+    const chunk = bills_policy.warmChunkAdmitted(config, kv_bits, top, headroom);
     const floor = bills_policy.PREFILL_CHUNK_LADDER[bills_policy.PREFILL_CHUNK_LADDER.len - 1];
-    const floor_peak = if (chunk == 0) bills_mlx.warmChunkPeakBytes(config, kv_bits, floor) else 0;
+    const floor_peak = if (chunk == 0) bills_policy.warmChunkPeakBytes(config, kv_bits, floor) else 0;
     return .{ .chunk = chunk, .headroom = headroom, .floor_peak = floor_peak };
 }
 

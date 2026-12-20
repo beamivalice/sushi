@@ -2083,7 +2083,7 @@ fn requestHeldRows(cfg: *const @import("model.zig").ModelConfig, restored: c_int
 test "a Flash-Next cache restored at its rows or cold holds no more rows than its request's bill, nor than a prompt filling its context" {
     try mlx.requireGpu();
     const bills_policy = @import("billing/policy.zig");
-    const bills_mlx = @import("billing/legacy_mlx.zig");
+    const bills_ledger = @import("billing/ledger_plan.zig");
     var cfg = @import("billing/fixtures_test.zig").qwen4ExpOomConfig();
     // {context, restored, prompt, reply}: up to a chunk no reservation (`prefill_plan.reservedPrefillTokens`), so the
     // cache grows by the policy from where the restore left it; the last three end at their context.
@@ -2094,7 +2094,7 @@ test "a Flash-Next cache restored at its rows or cold holds no more rows than it
     var over: usize = 0;
     for (cases) |c| {
         cfg.pinned_context = @intCast(c[0]);
-        const ctx = bills_mlx.getEffectiveContextLength(&cfg);
+        const ctx = bills_ledger.getEffectiveContextLength(&cfg);
         const chunk: u64 = 2048;
         const held = try requestHeldRows(&cfg, c[1], c[2], c[3], chunk);
         const billed = bills_policy.cacheCapacityTokens(&cfg, @intCast(c[2]), @intCast(c[3]), chunk, ctx, 0, 8);
@@ -2220,13 +2220,13 @@ fn warmTailHeldRows(cfg: *const @import("model.zig").ModelConfig, restored: c_in
 test "a warm Flash-Next request restored at all but its last token holds no more rows than its request's bill" {
     try mlx.requireGpu();
     const bills_policy = @import("billing/policy.zig");
-    const bills_mlx = @import("billing/legacy_mlx.zig");
+    const bills_ledger = @import("billing/ledger_plan.zig");
     var cfg = @import("billing/fixtures_test.zig").qwen4ExpOomConfig();
     // {restored, prompt, reply}: a regenerate's trimmed RAM restore (off the grid, exact rows), an SSD-sized one, and a
     // 50-token tail beside them.
     const cases = [_][3]c_int{ .{ 1900, 1901, 100 }, .{ 8000, 8001, 300 }, .{ 1900, 1950, 100 } };
     for (cases) |c| {
-        const ctx = bills_mlx.getEffectiveContextLength(&cfg);
+        const ctx = bills_ledger.getEffectiveContextLength(&cfg);
         const chunk: u64 = 2048;
         const held = try warmTailHeldRows(&cfg, c[0], c[1], c[2], chunk);
         const billed = bills_policy.cacheCapacityTokens(&cfg, @intCast(c[1]), @intCast(c[2]), chunk, ctx, 0, 8);
@@ -2315,7 +2315,7 @@ test "the dearest decode regrow of a request on MLX holds beside the grown cache
     const s = mlx.gpuStream();
     var over: usize = 0;
     var regrows: usize = 0;
-    inline for (.{ .{ "qwen4", fixtures.qwen4ExpLive364kConfig }, .{ "mimo2", fixtures.mimoV2FlashBillConfig } }) |arch| for ([_]u64{ 8, 16 }) |bits| for ([_]u64{ 4096, 8192 }) |seq| for ([_]u64{ 1, 4096 }) |max_tokens| {
+    inline for (.{.{ "qwen4", fixtures.qwen4ExpLive364kConfig }}) |arch| for ([_]u64{ 8, 16 }) |bits| for ([_]u64{ 4096, 8192 }) |seq| for ([_]u64{ 1, 4096 }) |max_tokens| {
         if (!fixtures.archBuilt(arch[0])) continue;
         var cfg = arch[1]();
         const chunk: u64 = 2048;
@@ -2383,7 +2383,7 @@ test "the dearest decode regrow of the MTP head's cache on MLX holds beside the 
     try mlx.requireGpu();
     const bills = @import("billing/root.zig");
     const bills_policy = @import("billing/policy.zig");
-    const bills_mlx = @import("billing/legacy_mlx.zig");
+    const bills_ledger = @import("billing/ledger_plan.zig");
     const fixtures = @import("billing/fixtures_test.zig");
     if (!fixtures.archBuilt("qwen4")) return error.SkipZigTest;
     const s = mlx.gpuStream();
@@ -2397,7 +2397,7 @@ test "the dearest decode regrow of the MTP head's cache on MLX holds beside the 
     var over: usize = 0;
     for ([_]u64{ 4096, 8192 }) |seq| for ([_]u64{ 1, 4096 }) |max_tokens| {
         const terms = bills.prefillRequestTerms(&cfg, seq, max_tokens, 8, chunk, .{ .mtp_on = true });
-        const end = KVCache.requestEnd(seq, max_tokens, bills_mlx.getEffectiveContextLength(&cfg), bills_policy.speculativeRowsPastEnd(&cfg, .{ .mtp_on = true }));
+        const end = KVCache.requestEnd(seq, max_tokens, bills_ledger.getEffectiveContextLength(&cfg), bills_policy.speculativeRowsPastEnd(&cfg, .{ .mtp_on = true }));
         var cache = try KVCache.initWithConfig(testing.allocator, 1, KVQuantConfig.dense);
         defer cache.deinit();
         cache.reserve(@intCast(@import("prefill_plan.zig").reservedPrefillTokens(&cfg, seq, max_tokens, chunk, 0)));
@@ -2441,81 +2441,6 @@ test "the dearest decode regrow of the MTP head's cache on MLX holds beside the 
             std.debug.print("a {d}-token prompt + {d}: the head's dearest regrow holds {d} B past its grown cache, billed {d} B\n", .{ seq, max_tokens, dearest, billed });
         }
     };
-    try testing.expectEqual(@as(usize, 0), over);
-}
-
-test "the compaction of a ringed arch's sliding layers in a decode step on MLX holds beside the live rings no more than the request's bill carries, every layer's in one graph" {
-    try mlx.requireGpu();
-    const bills = @import("billing/root.zig");
-    const fixtures = @import("billing/fixtures_test.zig");
-    if (!fixtures.archBuilt("mimo2")) return error.SkipZigTest;
-    const s = mlx.gpuStream();
-    const cfg = fixtures.mimoV2FlashBillConfig();
-    const cap = @as(usize, cfg.sliding_window) + ModelConfig.SWA_RING_SLACK;
-    var over: usize = 0;
-    var compactions: usize = 0;
-    for ([_]u64{ 8, 16 }) |bits| {
-        var cache = try KVCache.initWithConfig(testing.allocator, cfg.num_hidden_layers, if (bits == 16) KVQuantConfig.dense else KVQuantConfig.affine(8));
-        defer cache.deinit();
-        cache.setSwaRing(cfg.sliding_window);
-        cache.bound(1 << 20);
-        const Step = struct {
-            cache: *KVCache,
-            cfg: *const ModelConfig,
-            add: usize,
-            s: mlx.mlx_stream,
-            // Every sliding layer takes `add` rows, as one decode step's forward builds them before it is evaluated.
-            pub fn run(self: @This()) !void {
-                var li: u32 = 0;
-                while (li < self.cfg.num_hidden_layers) : (li += 1) {
-                    if (self.cfg.isGlobalLayer(li)) continue;
-                    var k = mlx.mlx_array_new();
-                    defer _ = mlx.mlx_array_free(k);
-                    var v = mlx.mlx_array_new();
-                    defer _ = mlx.mlx_array_free(v);
-                    try mlx.check(mlx.mlx_ones(&k, &[_]c_int{ 1, @intCast(self.cfg.layerKVHeads(li)), @intCast(self.add), @intCast(self.cfg.layerHeadDim(li)) }, 4, .bfloat16, self.s));
-                    try mlx.check(mlx.mlx_ones(&v, &[_]c_int{ 1, @intCast(self.cfg.layerKVHeads(li)), @intCast(self.add), @intCast(self.cfg.layerVHeadDim(li)) }, 4, .bfloat16, self.s));
-                    var view = try self.cache.update(li, k, v, self.s, @intCast(self.cfg.sliding_window));
-                    view.deinit();
-                }
-                const vec = mlx.mlx_vector_array_new();
-                defer _ = mlx.mlx_vector_array_free(vec);
-                self.cache.appendEvalArrays(vec);
-                try mlx.check(mlx.mlx_eval(vec));
-            }
-        };
-        _ = try mlxPeakOver(s, Step, .{ .cache = &cache, .cfg = &cfg, .add = cap, .s = s });
-        var dearest: u64 = 0;
-        var rows: usize = cap;
-        const end = cap + 3 * ModelConfig.SWA_RING_SLACK;
-        while (rows < end) {
-            // Jump straight to the ring cap when headroom remains: only the 1-row step past `cap` compacts.
-            const headroom = cap -| cache.entries[1].offset;
-            if (headroom > 0) {
-                const fill = @min(headroom, end - rows);
-                try (Step{ .cache = &cache, .cfg = &cfg, .add = fill, .s = s }).run();
-                rows += fill;
-                if (rows >= end) break;
-            }
-            const before = KVCache.bufferCapacity(cache.entries[1].keys.array);
-            const peak = try mlxPeakOver(s, Step, .{ .cache = &cache, .cfg = &cfg, .add = 1, .s = s });
-            rows += 1;
-            // A step past the ring's cap compacts every sliding layer's buffers.
-            if (cache.entries[1].offset < before) {
-                compactions += 1;
-                dearest = @max(dearest, peak);
-            }
-        }
-        // Every layer's compaction in one graph is the worst MLX can hold: it frees a layer's old rings as its command buffers complete.
-        var probe = cfg;
-        probe.pinned_context = 262_144;
-        const billed = bills.prefillRequestTerms(&probe, 100, 4096, bits, 2048, .{}).decode_regrow_bytes;
-        if (dearest > billed + regrow_page_slack) {
-            over += 1;
-            std.debug.print("kv{d}: the rings' compaction holds {d} B past the live rings, billed {d} B\n", .{ bits, dearest, billed });
-        }
-    }
-    try testing.expect(compactions > 0);
     try testing.expectEqual(@as(usize, 0), over);
 }
 

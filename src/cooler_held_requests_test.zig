@@ -970,7 +970,7 @@ test "cooler contract: a cold prompt admitted at its 512-row bill holds no more 
     const dir = std.mem.span(std.c.getenv("QWEN4_TEST_MODEL") orelse return error.SkipZigTest);
     const a = testing.allocator;
     const bills_policy = @import("billing/policy.zig");
-    const bills_mlx = @import("billing/legacy_mlx.zig");
+    const bills_ledger = @import("billing/ledger_plan.zig");
     const ids = try Q.prompt(a, dir);
     defer a.free(ids);
     const ld = try heldLoad(Q, dir);
@@ -983,8 +983,8 @@ test "cooler contract: a cold prompt admitted at its 512-row bill holds no more 
     const c = &ld.config;
     const bits = bills_policy.defaultKvBits(c);
     // Admission at the edge: the memory it reads is the 512-row bill, and the width it picks there.
-    const bill = bills_mlx.prefillNeededAtChunk(c, len, n, bits, 512, .{});
-    const picked = bills_mlx.chooseRequestPrefillChunk(c, len, n, bits, bill, 0, .{});
+    const bill = bills_ledger.prefillNeededAtChunk(c, len, n, bits, 512, .{});
+    const picked = bills_ledger.chooseRequestPrefillChunk(c, len, n, bits, bill, 0, .{});
     const turn = arch_handle.turnFor(ld.h, c);
     defer turn.end();
     defer arch_sched.endRequest(c);
@@ -1995,7 +1995,7 @@ fn commitCutHoldsOneBuffer(comptime Q: type) !void {
     defer a.free(ids);
     const ld = try heldLoad(Q, dir);
     const bills_policy = @import("billing/policy.zig");
-    const bills_mlx = @import("billing/legacy_mlx.zig");
+    const bills_ledger = @import("billing/ledger_plan.zig");
     const len: usize = 4097;
     const n: u32 = 3072;
     const long = try a.alloc(u32, len);
@@ -2041,7 +2041,7 @@ fn commitCutHoldsOneBuffer(comptime Q: type) !void {
     // Billed for the request as the engine bound it, in a context that holds it.
     var wide = ld.config;
     wide.pinned_context = 1 << 20;
-    const billed = bills_mlx.commitTrimBytes(&wide, len, n, if (kv.scheme == .off) 16 else kv.bits, wide.prefillStartWidth(), .{});
+    const billed = bills_ledger.commitTrimBytes(&wide, len, n, if (kv.scheme == .off) 16 else kv.bits, wide.prefillStartWidth(), .{});
     errdefer std.debug.print("cooler contract: a cache cut to its rows held {d} B past itself, its widest buffer is {d} B, billed {d} B; the cut gave {d} B back\n", .{ over, widest, billed, freed });
     try testing.expectEqual(widest, over);
     try testing.expect(over <= billed);
@@ -2285,16 +2285,16 @@ const AdmittedBox = struct {
         const box: *AdmittedBox = @ptrCast(@alignCast(ctx));
         const used = (mlx.engine.poolTotal() - mlx.engine.poolFree()) -| box.in0;
         box.room = st.room;
-        const w = @import("billing/legacy_mlx.zig").adaptivePrefillWidth(box.cfg, box.bits, pos, box.avail -| used, cur, cap, st);
+        const w = @import("billing/ledger_plan.zig").adaptivePrefillWidth(box.cfg, box.bits, pos, box.avail -| used, cur, cap, st);
         if (box.n < box.widths.len) box.widths[box.n] = if (w != 0) w else cur;
         box.n += 1;
         return w;
     }
     fn confirm(ctx: *anyopaque, pos: usize, want: u32) bool {
         const box: *AdmittedBox = @ptrCast(@alignCast(ctx));
-        const bills_mlx = @import("billing/legacy_mlx.zig");
+        const bills_policy = @import("billing/policy.zig");
         const used = (mlx.engine.poolTotal() - mlx.engine.poolFree()) -| box.in0;
-        const fits = bills_mlx.prefillChunkCost(box.cfg, box.bits, want, pos, box.room) <= box.avail -| used;
+        const fits = bills_policy.prefillChunkCost(box.cfg, box.bits, want, pos, box.room) <= box.avail -| used;
         if (fits) box.widened += 1;
         return fits;
     }

@@ -17,7 +17,7 @@ const request_arm = @import("request_arm.zig");
 const request_policy = @import("request_policy.zig");
 const request_admission = @import("request_admission.zig");
 const request_ingress = @import("request_ingress.zig");
-const bills_mlx = @import("billing/legacy_mlx.zig");
+const bills_ledger = @import("billing/ledger_plan.zig");
 const bills_policy = @import("billing/policy.zig");
 const io_util = @import("io_util.zig");
 const sampler = @import("sampler.zig");
@@ -283,7 +283,7 @@ fn defaultMtp(config: *const model_mod.ModelConfig, mtp_loaded: bool, native_mea
 /// The memory admission is the scheduler's, which refuses the same rule the HTTP precheck does.
 pub fn idsJob(lm: *LoadedModel, ids: []const u32, max_tokens: u32, sampling: sampler.SamplingParams, eos: []const u32, no_drafts: bool) !stream_pump.StreamJobParams {
     const config = lm.config.?;
-    const effective_ctx = bills_mlx.getEffectiveContextLength(config);
+    const effective_ctx = bills_ledger.getEffectiveContextLength(config);
     if (ids.len == 0) return error.EmptyPrompt;
     if (ids.len >= effective_ctx) return error.PromptExceedsContext;
     const mtp_loaded = lm.mtp != null;
@@ -320,7 +320,7 @@ pub fn completeIds(allocator: std.mem.Allocator, lm: *LoadedModel, ids: []const 
         .ok => |c| c,
     };
 
-    const effective_ctx = bills_mlx.getEffectiveContextLength(config);
+    const effective_ctx = bills_ledger.getEffectiveContextLength(config);
     if (ids.len >= effective_ctx) return error.PromptExceedsContext;
     const sampling = requestSampling(config, req);
     const spec_request = requestSpec(config, req, false, lm.mtp != null, request_admission.nativeMeasuredMoeHead(lm));

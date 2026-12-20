@@ -1,11 +1,11 @@
 //! Top-level billing, request admission, and load-preflight orchestration surface (host tier).
-//! Delegates pure policy, static-bill ledger planning, and legacy dynamic MLX estimation downward
-//! into acyclic leaves:
-//!   Rank 0: `bills_machine.zig`  (machine ceilings, readings, settle waits)
-//!   Rank 1: `bills_refusal.zig`  (memory formatting & refusal texts)
-//!   Rank 2: `bills_policy.zig`   (hot-cache, SSD-first, auto-context & load-sizing policy)
-//!   Rank 3: `bills_ledger.zig`   (static-bill ledger sizing & chunk planner; MLX-free)
-//!   Rank 4: `bills_mlx.zig`      (isolated legacy dynamic / off-ledger MLX estimator)
+//! Delegates pure policy and static-bill ledger / context / request planning downward into
+//! acyclic leaves:
+//!   Rank 0: `ledger.zig`, `residency.zig` (pure std-only leaves)
+//!   Rank 1: `machine.zig`  (machine ceilings, readings, settle waits)
+//!   Rank 2: `refusal.zig`  (memory formatting & refusal texts)
+//!   Rank 3: `policy.zig`   (hot-cache, SSD-first, transient/warm & load-sizing policy)
+//!   Rank 4: `ledger_plan.zig` (static-bill ledger sizing, context resolution, request bills & chunk planner)
 const std = @import("std");
 const trunk = @import("../trunk.zig");
 const model_mod = @import("../model.zig");
@@ -24,7 +24,6 @@ const bills_machine = @import("machine.zig");
 const bills_refusal = @import("refusal.zig");
 const bills_policy = @import("policy.zig");
 const bills_ledger = @import("ledger_plan.zig");
-const bills_mlx = @import("legacy_mlx.zig");
 const bills_warm = @import("warm.zig");
 const ledger_mod = @import("ledger.zig");
 const billing_types = @import("types.zig");
@@ -53,15 +52,15 @@ pub fn pinAutoContextImpl(config: *model_mod.ModelConfig) u32 {
     // the admission guard bills the same frozen value, so the width has to be
     // resolved before any context is computed from it. Pinned even under an
     // explicit `--ctx-size`, because the guard reads it on every request.
-    _ = bills_mlx.pinPrefillChunk(config);
+    _ = bills_ledger.pinPrefillChunk(config);
     if (bills_policy.manualContext(config) > 0) return bills_policy.manualContext(config);
     if (config.pinned_context == 0) {
-        config.pinned_context = bills_mlx.autoContextFor(config);
+        config.pinned_context = bills_ledger.autoContextFor(config);
         const want = config.defaultContext();
         if (want > 0 and config.pinned_context < want)
-            log.warn("[context] this Mac's memory bill admits {d} tokens, below the {d} the model defaults to; serving {d}\n", .{ bills_mlx.computeMemoryContext(config), want, config.pinned_context })
+            log.warn("[context] this Mac's memory bill admits {d} tokens, below the {d} the model defaults to; serving {d}\n", .{ bills_ledger.computeMemoryContext(config), want, config.pinned_context })
         else if (config.pinned_context < bills_policy.MIN_USEFUL_AUTO_CONTEXT)
-            log.warn("[context] this Mac's memory bill admits only {d} tokens; serving {d}. Free GPU memory or check iogpu.wired_limit_mb\n", .{ bills_mlx.computeMemoryContext(config), config.pinned_context });
+            log.warn("[context] this Mac's memory bill admits only {d} tokens; serving {d}. Free GPU memory or check iogpu.wired_limit_mb\n", .{ bills_ledger.computeMemoryContext(config), config.pinned_context });
     }
     return config.pinned_context;
 }
@@ -73,7 +72,7 @@ pub fn defaultRequestBill(config: *const model_mod.ModelConfig) u64 {
     var probe = config.*;
     probe.expert_streaming = false;
     probe.expert_borrow_bytes = std.math.maxInt(u64) / 2;
-    return bills_mlx.prefillNeededAtChunk(&probe, config.defaultContext(), 0, 16, bills_policy.PREFILL_CHUNK_LADDER[bills_policy.PREFILL_CHUNK_LADDER.len - 1], .{});
+    return bills_ledger.prefillNeededAtChunk(&probe, config.defaultContext(), 0, 16, bills_policy.PREFILL_CHUNK_LADDER[bills_policy.PREFILL_CHUNK_LADDER.len - 1], .{});
 }
 
 /// Whether a refusal can name the max_tokens and the context that fit: the resident Sushi EXL3 bill, or an arch's own
@@ -96,15 +95,15 @@ pub fn requestContextRefusalImpl(config: *const model_mod.ModelConfig, prompt_le
     if (!refusalNamesFigures(config)) return null;
     const bits: u64 = if (kv.scheme == .off) 16 else kv.bits;
     const budget = bill.available +| bill.evictionCredit();
-    const ctx = bills_mlx.getEffectiveContextLength(config);
+    const ctx = bills_ledger.getEffectiveContextLength(config);
     const room: u32 = @intCast(@min(ctx -| @as(u64, @intCast(prompt_len)), std.math.maxInt(u32)));
     // With this prompt the maximum context is the prompt and the longest reply that fits, priced as the request it
     // names; a prompt that does not fit alone is told the longest prompt that does.
-    const prompt_fits = bills_mlx.prefillNeededAtChunk(config, prompt_len, 0, bits, bill.chunk, warm) <= budget;
+    const prompt_fits = bills_ledger.prefillNeededAtChunk(config, prompt_len, 0, bits, bill.chunk, warm) <= budget;
     const reply = fittingMaxTokens(config, prompt_len, room, bits, bill.chunk, warm, budget);
     return .{
         .requested = @as(u64, @intCast(prompt_len)) +| @min(max_tokens, room),
-        .maximum = if (prompt_fits) @intCast(prompt_len + reply) else bills_mlx.maxSushiContextAtWidth(config, bits, budget, bill.chunk, warm),
+        .maximum = if (prompt_fits) @intCast(prompt_len + reply) else bills_ledger.maxSushiContextAtWidth(config, bits, budget, bill.chunk, warm),
         .needed = bill.needed,
         .available = budget,
         .kv_bits = bits,
@@ -124,7 +123,7 @@ fn fittingMaxTokens(config: *const model_mod.ModelConfig, prompt_len: usize, ask
         chunk: u64,
         warm: bills_policy.WarmPrefix,
         pub fn at(n: @This(), max_tokens: u32) u64 {
-            return bills_mlx.prefillNeededAtChunk(n.config, n.prompt_len, max_tokens, n.kv_bits, n.chunk, n.warm);
+            return bills_ledger.prefillNeededAtChunk(n.config, n.prompt_len, max_tokens, n.kv_bits, n.chunk, n.warm);
         }
     };
     return fittingMaxTokensBy(asked, budget, Need{ .config = config, .prompt_len = prompt_len, .kv_bits = kv_bits, .chunk = chunk, .warm = warm });
@@ -163,7 +162,7 @@ pub fn refuseLoadChunkBelowMin(config: *const model_mod.ModelConfig) anyerror!vo
     if (config.static_prefill_chunk != 0) return;
     const b = bills_ledger.chunkBoundsOf(config);
     if (!b.min_given) return;
-    const pick = bills_ledger.loadChunkWithin(b, bills_mlx.sizerPrefillChunkNow(config));
+    const pick = bills_ledger.loadChunkWithin(b, bills_ledger.sizerPrefillChunkNow(config));
     switch (pick) {
         .chunk => {},
         .refused => |r| {
@@ -208,11 +207,11 @@ pub fn loadServingBill(config: *const model_mod.ModelConfig, budget: u64) ?servi
             };
         }
     }
-    const full = bills_mlx.sushiContextBytesAt(config, context, bits);
+    const full = bills_ledger.sushiContextBytesAt(config, context, bits);
     return .{
         .requested_context = context,
         .needed = full.bytes,
-        .max_context = bills_mlx.maxSushiContextForBudget(config, bits, budget),
+        .max_context = bills_ledger.maxSushiContextForBudget(config, bits, budget),
         .kv_bits = bits,
         .chunk = full.chunk,
     };
@@ -275,21 +274,21 @@ pub fn prefixCacheMemForLoad(config: *model_mod.ModelConfig, requested: u64, rev
     // load-time context resolver, the floor-width reserve), all measured on qwen4_exp alone.
     // Ungated is the previous `prefixCacheMemForLoad`.
     if (!config.longCtxGated()) {
-        const chunk: u64 = bills_mlx.pinPrefillChunk(config);
-        const ctx_tokens: u64 = bills_mlx.getEffectiveContextLength(config);
+        const chunk: u64 = bills_ledger.pinPrefillChunk(config);
+        const ctx_tokens: u64 = bills_ledger.getEffectiveContextLength(config);
         const ceiling = bills_policy.effectiveCeilingForConfig(config, bills_machine.currentGpuMemoryCeiling(active_mem));
         // `statePerTokenBilled` is 0 off qwen4_exp.
         const ctx_kv: u64 = (bills_policy.kvBytesPerTokenAtBits(config.kvBytesPerToken(), kv_bits) +| bills_policy.statePerTokenBilled(config)) *|
             ctx_tokens +| bills_policy.slotRingBytes(config, kv_bits);
         // Context sizing and the chunk pin read the raw ask, so neither moves with this one.
-        const one = bills_mlx.oneSessionFor(config, kv_bits, ceiling, active_mem, bills_policy.pageCacheClaims(), ctx_tokens, chunk);
+        const one = bills_ledger.oneSessionFor(config, kv_bits, ceiling, active_mem, bills_policy.pageCacheClaims(), ctx_tokens, chunk);
         const ask = bills_policy.defaultPrefixCacheAskFor(config, requested, bills_policy.ramAskFor(config).explicit(), one.ask());
         const clamped = bills_policy.clampedPrefixCacheMem(
             ask,
             ceiling,
             active_mem,
             ctx_kv,
-            bills_mlx.prefillTransientReserve(config, kv_bits, chunk),
+            bills_policy.prefillTransientReserve(config, kv_bits, chunk),
         );
         config.prefix_cache.setResolvedRamBytes(clamped);
         if (revise.quiet) return clamped;
@@ -302,29 +301,29 @@ pub fn prefixCacheMemForLoad(config: *model_mod.ModelConfig, requested: u64, rev
         return clamped;
     }
     // SSD-first takes the budget before the RAM-first plan: its resident entry IS the live KV.
-    const ssd_chunk: u64 = bills_mlx.pinPrefillChunk(config);
+    const ssd_chunk: u64 = bills_ledger.pinPrefillChunk(config);
     const planning = bills_policy.effectiveCeilingForConfig(config, bills_machine.ceilingNow().planning());
     // Not `getEffectiveContextLength`: on an auto boot it is still unpinned here.
-    const ssd_ctx_kv: u64 = bills_mlx.ssdFirstSessionKvBytes(config, kv_bits, planning, active_mem, @intCast(ssd_chunk));
+    const ssd_ctx_kv: u64 = bills_ledger.ssdFirstSessionKvBytes(config, kv_bits, planning, active_mem, @intCast(ssd_chunk));
     // Static ceiling on both arms (the budget is a property of the machine), and the clamp
     // reserve at the same width `planHotCache` reserves for: the ladder floor on an arch that
     // re-bills per request. The session is billed at the pinned width, the budget at the floor.
-    const ssd_clamp_reserve: u64 = bills_mlx.prefillTransientReserve(config, kv_bits, bills_ledger.clampReserveWidth(config, @intCast(ssd_chunk)));
+    const ssd_clamp_reserve: u64 = bills_policy.prefillTransientReserve(config, kv_bits, bills_ledger.clampReserveWidth(config, @intCast(ssd_chunk)));
     if (ssdFirstBudgetForLoad(config, requested, planning, active_mem, ssd_ctx_kv, ssd_clamp_reserve, idle_out, revise.quiet)) |b| return b;
     // Pin first, then hand the pinned width in as the override.
-    const pinned: u32 = bills_mlx.pinPrefillChunk(config);
+    const pinned: u32 = bills_ledger.pinPrefillChunk(config);
     // Not `getEffectiveContextLength`: still a placeholder on an auto boot.
-    const ctx_tokens = bills_mlx.ramFirstContextForLoad(config, kv_bits, active_mem, pinned);
+    const ctx_tokens = bills_ledger.ramFirstContextForLoad(config, kv_bits, active_mem, pinned);
     // Static ceiling, not the live one: the budget must be reproducible boot to boot.
-    const one = bills_mlx.oneSessionFor(config, kv_bits, planning, active_mem, bills_policy.pageCacheClaims(), ctx_tokens, bills_ledger.clampReserveWidth(config, pinned));
+    const one = bills_ledger.oneSessionFor(config, kv_bits, planning, active_mem, bills_policy.pageCacheClaims(), ctx_tokens, bills_ledger.clampReserveWidth(config, pinned));
     const ask = bills_policy.defaultPrefixCacheAskFor(config, requested, bills_policy.ramAskFor(config).explicit(), one.ask());
-    const plan = bills_mlx.planHotCache(
+    const plan = bills_ledger.planHotCache(
         config,
         kv_bits,
         planning,
         active_mem,
         ctx_tokens,
-        bills_mlx.sizerCtxKvBytes(config, kv_bits),
+        bills_ledger.sizerCtxKvBytes(config, kv_bits),
         ask,
         pinned,
     );
@@ -375,12 +374,12 @@ pub fn checkpointReserve(config: *const model_mod.ModelConfig, seq: u64, chunk: 
 }
 
 /// The per-request terms of the admission bill, in one place.
-pub fn prefillRequestTerms(config: *const model_mod.ModelConfig, seq: u64, max_tokens: u64, kv_bits: u64, chunk: u64, warm: bills_policy.WarmPrefix) bills_mlx.PrefillRequestTerms {
+pub fn prefillRequestTerms(config: *const model_mod.ModelConfig, seq: u64, max_tokens: u64, kv_bits: u64, chunk: u64, warm: bills_policy.WarmPrefix) bills_policy.PrefillRequestTerms {
     if (!config.reservesKvCapacity()) return .{};
     const fwd = bills_ledger.requestForwardRows(config, seq, chunk, warm.matched_tokens);
     const past = bills_policy.speculativeRowsPastEnd(config, warm);
     const mtp_on = bills_policy.headBilled(config, warm);
-    return bills_mlx.prefillRequestTermsWith(config, seq, max_tokens, kv_bits, chunk, warm, fwd, past, mtp_on, config.kvBytesPerToken());
+    return bills_ledger.prefillRequestTermsWith(config, seq, max_tokens, kv_bits, chunk, warm, fwd, past, mtp_on, config.kvBytesPerToken());
 }
 
 /// The body of the pre-flight memory 400 where `requestContextRefusal` names no figures (a bill that is not a Sushi
@@ -461,12 +460,12 @@ pub fn requestPrefillChunkNow(
     const kv_bits: u64 = if (kv_cfg.scheme == .off) 16 else kv_cfg.bits;
     const available = admissionAvailableNow(config);
     const warm = bills_policy.WarmPrefix{ .matched_tokens = warm_matched, .capacity_tokens = warm_capacity, .will_donate = warm_will_donate, .mtp_on = enable_mtp };
-    const chosen = bills_mlx.requestPrefillPick(config, seq, max_tokens, kv_bits, available, unchunked_prefill, warm);
+    const chosen = bills_ledger.requestPrefillPick(config, seq, max_tokens, kv_bits, available, unchunked_prefill, warm);
     if (chosen != pin and !unchunked_prefill and bills_ledger.perRequestPrefillChunkEnabled(config)) {
         const width: u64 = chosen;
         const terms = prefillRequestTerms(config, seq, max_tokens, kv_bits, width, warm);
         const kv_bytes: u64 = seq *| bills_policy.kvBytesPerTokenAtBits(config.kvBytesPerToken(), kv_bits) +| terms.reserved_kv_bytes;
-        log.debug("[prefill] chunk {d} for this request (reserve {d} MB beside KV {d} MB)\n", .{ width, bills_mlx.prefillTransientReserve(config, kv_bits, width) >> 20, kv_bytes >> 20 });
+        log.debug("[prefill] chunk {d} for this request (reserve {d} MB beside KV {d} MB)\n", .{ width, bills_policy.prefillTransientReserve(config, kv_bits, width) >> 20, kv_bytes >> 20 });
     }
     return chosen;
 }
@@ -501,7 +500,7 @@ pub fn adaptivePrefillWidenStillFits(
 ) bool {
     if (!bills_ledger.adaptivePrefillChunkEnabled(config)) return false;
     const headroom = prefillHeadroomNow(config, staged_host);
-    const asked: u64 = bills_mlx.chunkAsk(config, bills_mlx.adaptiveChunkCost(config, kv_bits, want, pos, room, loop_end));
+    const asked: u64 = bills_policy.chunkAsk(config, bills_policy.adaptiveChunkCost(config, kv_bits, want, pos, room, loop_end));
     if (asked <= headroom) return true;
     log.info("[prefill] widen to {d} withdrawn at pos {d} (headroom {d} MB after the decode tick, cost {d} MB)\n", .{
         want,
@@ -526,7 +525,7 @@ pub fn adaptivePrefillWidthNow(
     if (!bills_ledger.adaptivePrefillChunkEnabled(config)) return current;
     const headroom = prefillHeadroomNow(config, staged_host);
     // `pos` is the live KV this chunk will attend to (see `prefillTransientReserveAtKv`).
-    const next = bills_mlx.adaptivePrefillWidth(config, kv_bits, pos, headroom, current, cap, st);
+    const next = bills_ledger.adaptivePrefillWidth(config, kv_bits, pos, headroom, current, cap, st);
     if (next != current) {
         // Quote the number it compared: `prefillChunkCost` at this KV.
         log.info("[prefill] width {d} -> {d} at pos {d} (headroom {d} MB, cost {d} MB)\n", .{
@@ -534,7 +533,7 @@ pub fn adaptivePrefillWidthNow(
             next,
             pos,
             headroom >> 20,
-            bills_mlx.adaptiveChunkCost(config, kv_bits, next, pos, st.room, st.loop_end) >> 20,
+            bills_policy.adaptiveChunkCost(config, kv_bits, next, pos, st.room, st.loop_end) >> 20,
         });
     }
     return next;
@@ -568,7 +567,7 @@ pub fn prefillAdmissionBillImpl(config: *const model_mod.ModelConfig, model: ?*m
     // so the guard and the prefill loop cannot disagree.
     //
     // Otherwise the width comes from `requestPrefillPick`, the same rule the scheduler pins with.
-    const chosen: u32 = if (unchunked_prefill) 0 else bills_mlx.requestPrefillPick(config, seq, max_tokens, kv_bits, available, false, warm);
+    const chosen: u32 = if (unchunked_prefill) 0 else bills_ledger.requestPrefillPick(config, seq, max_tokens, kv_bits, available, false, warm);
     const chunk: u64 = if (unchunked_prefill)
         @max(seq, 1)
     else
@@ -579,7 +578,7 @@ pub fn prefillAdmissionBillImpl(config: *const model_mod.ModelConfig, model: ?*m
     // destination KV capacity that may be allocated when the restored cache
     // grows. Adding the resident entry here again would invent a third copy
     // and reject long warm prompts (and even cache misses) spuriously.
-    const needed: u64 = bills_mlx.prefillNeededAtChunk(config, seq, max_tokens, kv_bits, chunk, warm);
+    const needed: u64 = bills_ledger.prefillNeededAtChunk(config, seq, max_tokens, kv_bits, chunk, warm);
     // The requested model's published gauge, never the cache: that is inference-thread state. Stale by at most one
     // entry, which is all a hint has to be. A prefill evicts only its own model's cache, so no other is credited.
     const sch_live = launch_state.liveSchedulerLaunch();
@@ -698,7 +697,7 @@ pub fn prefillFitsNow(config: *const model_mod.ModelConfig, prompt_len: usize, m
 pub fn prefillBillNumbersNow(config: *const model_mod.ModelConfig, prompt_len: usize, max_tokens: u32, kv_cfg: trunk.KVQuantConfig, unchunked_prefill: bool, enable_mtp: bool) services_mod.MemoryBill {
     const bill = prefillAdmissionBill(config, null, prompt_len, max_tokens, kv_cfg, unchunked_prefill, null, .{ .mtp_on = enable_mtp });
     const kv_bits: u64 = if (kv_cfg.scheme == .off) 16 else kv_cfg.bits;
-    return .{ .needed = bill.needed, .available = bill.available, .commit = bills_mlx.admissionCommitBytes(config, prompt_len, max_tokens, kv_bits, bill.chunk, .{ .mtp_on = enable_mtp }), .held = bill.needed -| bills_policy.billMargin(config) };
+    return .{ .needed = bill.needed, .available = bill.available, .commit = bills_ledger.admissionCommitBytes(config, prompt_len, max_tokens, kv_bits, bill.chunk, .{ .mtp_on = enable_mtp }), .held = bill.needed -| bills_policy.billMargin(config) };
 }
 
 /// The inference thread's refusal, quoting the numbers it compared.

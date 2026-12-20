@@ -25,7 +25,6 @@ const billing_ledger = @import("billing/ledger.zig");
 const billing_policy = @import("billing/policy.zig");
 const billing_machine = @import("billing/machine.zig");
 const billing_ledger_plan = @import("billing/ledger_plan.zig");
-const billing_legacy_mlx = @import("billing/legacy_mlx.zig");
 const expert_stream_prepare = @import("expert_stream/prepare.zig");
 const expert_stream_slabs = @import("expert_stream/slabs.zig");
 const expert_stream = @import("expert_stream.zig");
@@ -116,7 +115,6 @@ pub const cells = .{
     billing_policy.pricing_ablation_tls,
     billing_machine.state_cell,
     billing_ledger_plan.state_cell,
-    billing_legacy_mlx.state_cell,
     expert_stream_prepare.active_fill_wait_hook_tls,
     expert_stream_slabs.state_cell,
     expert_stream.state_cell,

@@ -1112,7 +1112,7 @@ test "cooler contract: a served Qwen takeover turn, whole or partial, is credite
         fn run(comptime Q: type, dir: []const u8, ids: []const u32) !void {
             const a = testing.allocator;
             const bills_policy = @import("billing/policy.zig");
-            const bills_mlx = @import("billing/legacy_mlx.zig");
+            const bills_ledger = @import("billing/ledger_plan.zig");
             const ld = try heldLoad(Q, dir);
             const c = &ld.config;
             const kv = bills_policy.configuredKvQuantFor(c);
@@ -1152,9 +1152,9 @@ test "cooler contract: a served Qwen takeover turn, whole or partial, is credite
                 const warm = taken orelse return error.TestTurnNotTakenOver;
                 // The buffers the turn took hold the last turn's reservation, past the rows it shares.
                 try testing.expect(warm.capacity_tokens > warm.matched_tokens);
-                const reserved = bills_mlx.cacheStorage(c, seq, 4, kv_bits, chunk, warm).rows;
+                const reserved = bills_ledger.cacheStorage(c, seq, 4, kv_bits, chunk, warm).rows;
                 try testing.expectEqual(@min(warm.capacity_tokens, reserved), warm.creditedRows(reserved));
-                const exact = bills_mlx.requestHeldBytes(c, seq, 4, kv_bits, chunk, warm);
+                const exact = bills_ledger.requestHeldBytes(c, seq, 4, kv_bits, chunk, warm);
                 if (peak > exact + small) std.debug.print("cooler contract: {d} KB in use at the peak, {d} KB past the exact bill ({d} KB)\n", .{ peak >> 10, (peak - exact) >> 10, exact >> 10 });
                 try testing.expect(peak <= exact + small);
             }

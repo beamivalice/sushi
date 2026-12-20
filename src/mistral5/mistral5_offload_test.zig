@@ -1179,7 +1179,7 @@ test "mistral5 offload: M1 Max 32 GB keeps 512/512 experts resident by shrinking
 
     // 3. RAM-default path (`resolveRamDefaultWithKvOffload` on `.gb32` with live `FitReadings`):
     //    reproduce the exact M1 Max 32 GB ~500 MiB-above-min ceiling and verify >= 384 MiB headroom reserve!
-    const bills_mlx = @import("../billing/legacy_mlx.zig");
+    const bills_ledger = @import("../billing/ledger_plan.zig");
     const unbounded: u64 = 1 << 50;
     const p_full = try budget_mod.planFromGeometry(&geom, &cfg, unbounded, false, 0, false);
     const res_weights = p_full.split.trunk +| p_full.split.mtp;
@@ -1194,14 +1194,14 @@ test "mistral5 offload: M1 Max 32 GB keeps 512/512 experts resident by shrinking
         res_need_ram +| beside_min,
         @max(
             budget_mod.expertStreamingFitNeed(&probe_min_cfg, 0, res_weights),
-            bills_mlx.loadRequirementBytes(&probe_min_cfg, res_weights, false, 0),
+            bills_ledger.loadRequirementBytes(&probe_min_cfg, res_weights, false, 0),
         ),
     );
     const full_live_need = @max(
         res_need_ram +| beside_full,
         @max(
             budget_mod.expertStreamingFitNeed(&probe_full_cfg, 0, res_weights),
-            bills_mlx.loadRequirementBytes(&probe_full_cfg, res_weights, false, 0),
+            bills_ledger.loadRequirementBytes(&probe_full_cfg, res_weights, false, 0),
         ),
     );
     try testing.expect(full_live_need > min_live_need + headroom_above_min);

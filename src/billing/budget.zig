@@ -11,7 +11,6 @@ const status = @import("../status.zig");
 const expert_plan = @import("../expert_plan.zig");
 const bills_policy = @import("policy.zig");
 const bills_ledger = @import("ledger_plan.zig");
-const bills_mlx = @import("legacy_mlx.zig");
 const bills_machine = @import("machine.zig");
 const bills_refusal = @import("refusal.zig");
 const ledger_mod = @import("ledger.zig");
@@ -110,14 +109,14 @@ pub fn expertStreamingLoadFits(ceiling: u64, active_mem: u64, resident_bytes: u6
 /// context, the served warm's narrowest chunk (which lends no decoder pool), an image encode, and the static
 /// KV-offload slab pool (`kv_offload_slab_bytes`) when `--kv-offload on` is active.
 fn expertStreamingBesideLoadBytes(config: *const model_mod.ModelConfig) u64 {
-    const warm = if (bills_ledger.ledgerArch(config)) 0 else bills_mlx.warmFloorChunkBytes(config);
-    return @max(@max(bills_mlx.expertStreamingServingBytes(config), warm), config.expert_vision_encode_bytes) +| config.kv_offload_slab_bytes;
+    const warm = if (bills_ledger.ledgerArch(config)) 0 else bills_policy.warmFloorChunkBytes(config);
+    return @max(@max(bills_ledger.expertStreamingServingBytes(config), warm), config.expert_vision_encode_bytes) +| config.kv_offload_slab_bytes;
 }
 
 /// What a streamed load holds beside its ssd budget: the planned KV, its largest image encode under `--vision`,
 /// and the static KV-offload slab pool (`kv_offload_slab_bytes`) when `--kv-offload on` is active.
 pub fn expertStreamingBesideBudgetBytes(config: *const model_mod.ModelConfig) u64 {
-    return bills_mlx.expertStreamingPlannedKvBytes(config) +| config.expert_vision_encode_bytes +| config.kv_offload_slab_bytes;
+    return bills_ledger.expertStreamingPlannedKvBytes(config) +| config.expert_vision_encode_bytes +| config.kv_offload_slab_bytes;
 }
 
 pub const ExpertCacheRefusal = struct {
@@ -679,7 +678,7 @@ pub fn ramDefaultAtLoad(tier: RamTier, resident_need: u64, beside: u64, limits: 
 /// Reads `config.max_concurrent` after `applyStreamingPlan` so streamed candidates honor `streamedRowsCap`.
 pub fn plannedRamDefaultBeside(config: *const ModelConfig) u64 {
     const streamed_cooler: u64 = if (bills_ledger.ledgerArch(config) and bills_ledger.isStreamedExperts(config) and config.expert_cache_bytes > 0)
-        bills_mlx.ledgerBesideLoadBytes(config)
+        bills_ledger.ledgerBesideLoadBytes(config)
     else
         0;
     const budget_beside = expertStreamingBesideBudgetBytes(config);
@@ -706,7 +705,7 @@ pub fn plannedRamDefaultBeside(config: *const ModelConfig) u64 {
         probe.expert_streaming = false;
         probe.expert_borrow_bytes = std.math.maxInt(u64) / 2;
         const floor_chunk = bills_policy.PREFILL_CHUNK_LADDER[bills_policy.PREFILL_CHUNK_LADDER.len - 1];
-        const one = bills_mlx.prefillNeededAtChunk(
+        const one = bills_ledger.prefillNeededAtChunk(
             &probe,
             def_ctx,
             0,
@@ -716,7 +715,7 @@ pub fn plannedRamDefaultBeside(config: *const ModelConfig) u64 {
         );
         const slot_floor = bills_policy.sessionBytesPerToken(config, kv_bits) *| auto_conc_floor +| bills_policy.slotRingBytes(config, kv_bits);
         const conc_floor = if (conc > 1)
-            bills_mlx.prefillNeededAtChunk(&probe, auto_conc_floor, 0, kv_bits, floor_chunk, .{}) +| (conc -| 1) *| slot_floor
+            bills_ledger.prefillNeededAtChunk(&probe, auto_conc_floor, 0, kv_bits, floor_chunk, .{}) +| (conc -| 1) *| slot_floor
         else
             0;
         break :blk @max(one, conc_floor);
@@ -1198,7 +1197,7 @@ pub const TotalMemoryBreakdown = struct {
     preflight_need_bytes: u64,
     slots_per_layer: u16,
     resident: bool,
-    /// Prefill chunk rung reserved in `cooler_bytes` (`bills_mlx.streamedLedgerArenaChunk`); 0 off the ledger.
+    /// Prefill chunk rung reserved in `cooler_bytes` (`bills_ledger.streamedLedgerArenaChunk`); 0 off the ledger.
     reserved_chunk: u32 = 0,
     /// Actual arena bytes billed inside `cooler_bytes` (aliased floor or unaliased mount fallback); 0 off the ledger.
     reserved_arena_bytes: u64 = 0,
@@ -1244,12 +1243,12 @@ pub fn evaluateWeightsBudgetWith(
     const weights = resident +| beside_drafter;
     const budget_need = weights_budget_bytes +| expertStreamingBesideBudgetBytes(&planned);
     const fit_need = expertStreamingFitNeed(&planned, 0, resident);
-    const preflight_need = bills_mlx.loadRequirementBytes(&planned, weights, mtp_on, 0);
+    const preflight_need = bills_ledger.loadRequirementBytes(&planned, weights, mtp_on, 0);
     const is_ledger = bills_ledger.ledgerArch(&planned);
-    const reserved_c: u32 = if (is_ledger) bills_mlx.streamedLedgerArenaChunk(&planned) else 0;
+    const reserved_c: u32 = if (is_ledger) bills_ledger.streamedLedgerArenaChunk(&planned) else 0;
     var reserved_arena_bytes: u64 = 0;
     const cooler: u64 = if (is_ledger) blk: {
-        var arena_bytes = bills_mlx.ledgerArenaFloorBytesForChunk(&planned, reserved_c);
+        var arena_bytes = bills_ledger.ledgerArenaFloorBytesForChunk(&planned, reserved_c);
         if (constraints.machine_room_bytes) |room| {
             if (bills_ledger.canTailAliasNow(&planned)) {
                 const kv = bills_policy.defaultKvBits(&planned);
@@ -1258,7 +1257,7 @@ pub fn evaluateWeightsBudgetWith(
                 // expert cache slots to chase an unaliased 8192-row arena (whose larger tail alias hurts
                 // both cache hit rate and throughput on tight 128 GB budgets like M=114).
                 const mount_guard_c = @min(reserved_c, bills_ledger.STREAMED_PREFERRED_CHUNK_MAX);
-                const unaliased_arena = bills_mlx.warmChunkPeakBytes(&planned, kv, mount_guard_c);
+                const unaliased_arena = bills_policy.warmChunkPeakBytes(&planned, kv, mount_guard_c);
                 const est_open_mount_room = room -| weights_budget_bytes;
                 if (unaliased_arena > est_open_mount_room) {
                     arena_bytes = @max(arena_bytes, unaliased_arena);
@@ -1269,7 +1268,7 @@ pub fn evaluateWeightsBudgetWith(
         break :blk bills_ledger.ledgerBesideLoadBytesFor(&planned, arena_bytes);
     } else 0;
     const off_ledger_chunk: u32 = if (!is_ledger and planned.expert_streaming)
-        bills_mlx.streamedOffLedgerArenaChunk(&planned)
+        bills_ledger.streamedOffLedgerArenaChunk(&planned)
     else
         0;
     const off_ledger_delta: u64 = if (off_ledger_chunk > 0) blk: {
@@ -1280,7 +1279,7 @@ pub fn evaluateWeightsBudgetWith(
         };
         if (off_ledger_chunk <= billed_base) break :blk 0;
         const kv = bills_policy.defaultKvBits(&planned);
-        break :blk bills_mlx.warmChunkPeakBytes(&planned, kv, off_ledger_chunk) -| bills_mlx.warmChunkPeakBytes(&planned, kv, billed_base);
+        break :blk bills_policy.warmChunkPeakBytes(&planned, kv, off_ledger_chunk) -| bills_policy.warmChunkPeakBytes(&planned, kv, billed_base);
     } else 0;
     const reserved_chunk: u32 = if (is_ledger)
         reserved_c
@@ -1489,7 +1488,7 @@ pub fn solveMemoryBudgetForPackWith(
                     var s_floor: u64 = best.breakdown.slots_per_layer;
                     while (s_floor < max_slots) : (s_floor += 1) {
                         const probe_ev = evaluateWeightsBudgetWith(pack, fixed +| ladder.bytes(s_floor + 1), vision, beside_drafter, mtp_on, constraints) orelse break;
-                        const floor_cooler = bills_ledger.ledgerBesideLoadBytesFor(&probe_ev.config, bills_mlx.warmFloorChunkBytes(&probe_ev.config));
+                        const floor_cooler = bills_ledger.ledgerBesideLoadBytesFor(&probe_ev.config, bills_policy.warmFloorChunkBytes(&probe_ev.config));
                         const bare_dearest = @max(probe_ev.breakdown.budget_need_bytes, @max(probe_ev.breakdown.fit_need_bytes, probe_ev.breakdown.preflight_need_bytes));
                         if (bare_dearest +| floor_cooler > total_budget_bytes) break;
                     }
@@ -1613,7 +1612,7 @@ pub fn resolveStreamedColdLoadGate(
     var planned = pack.streamed;
     applyStreamingPlan(&planned, plan, budget_bytes);
     const resident = plan.split.trunk +| plan.split.mtp +| plan.split.vision;
-    return .{ .gate_bytes = bills_mlx.loadRequirementBytes(&planned, resident, mtp_on, 0) +| bills_mlx.ledgerBesideLoadBytes(&planned) };
+    return .{ .gate_bytes = bills_ledger.loadRequirementBytes(&planned, resident, mtp_on, 0) +| bills_ledger.ledgerBesideLoadBytes(&planned) };
 }
 
 /// PURE: returns true if a solved total-RAM plan passes all three live checks on `readings`, with room for what a load
@@ -1622,7 +1621,7 @@ fn totalMemoryPlanFitsReadings(eval: TotalMemoryEval, beside_drafter: u64, mtp_o
     if (expertCacheRefusal(&eval.config, eval.resident, readings) != null) return false;
     const weights = eval.resident +| beside_drafter;
     const avail = readings.preflightAvailable().bytes;
-    if (bills_machine.memInsufficientForLoad(weights, avail, bills_mlx.loadRequirementBytes(&eval.config, weights, mtp_on, 0))) return false;
+    if (bills_machine.memInsufficientForLoad(weights, avail, bills_ledger.loadRequirementBytes(&eval.config, weights, mtp_on, 0))) return false;
     // What a load on the ledger (or off-ledger chunk delta) commits beside its weights stands under the same reading.
     const dearest = @max(eval.breakdown.budget_need_bytes, @max(eval.breakdown.fit_need_bytes, eval.breakdown.preflight_need_bytes));
     if (eval.breakdown.total_need_bytes > dearest) if (avail) |a| if (eval.breakdown.total_need_bytes > a) return false;
@@ -1751,7 +1750,7 @@ pub fn memoryBudgetBreakdownLine(buf: []u8, asked_tenths: u32, plan: StreamingPl
 /// prefill chunk arena (#1156). Null for resident loads, explicit chunk pins, or when no slots were traded.
 pub fn streamedChunkTradeLine(buf: []u8, ev: TotalMemoryEval) ?[]const u8 {
     if (ev.breakdown.resident or ev.breakdown.slots_traded_for_chunk == 0 or ev.breakdown.reserved_chunk == 0) return null;
-    const billed_arena = if (ev.breakdown.reserved_arena_bytes > 0) ev.breakdown.reserved_arena_bytes else bills_mlx.ledgerArenaFloorBytes(&ev.config);
+    const billed_arena = if (ev.breakdown.reserved_arena_bytes > 0) ev.breakdown.reserved_arena_bytes else bills_ledger.ledgerArenaFloorBytes(&ev.config);
     const arena_mb = billed_arena >> 20;
     const bare_slots: u32 = @as(u32, ev.breakdown.slots_per_layer) + @as(u32, ev.breakdown.slots_traded_for_chunk);
     return std.fmt.bufPrint(buf, "[expert-stream] reserved prefill chunk {d} arena ({d} MB; {d} -> {d} slots/layer) to avoid extra SSD prefill forwards", .{
@@ -1864,7 +1863,7 @@ pub fn LoadPlannerOf(comptime Plan: type) type {
             if (expertCacheRefusal(&at.config, at.resident, r) != null) return std.math.maxInt(u64);
             const weights = at.resident +| p.plan.beside;
             const avail = r.preflightAvailable().bytes;
-            if (bills_machine.memInsufficientForLoad(weights, avail, bills_mlx.loadRequirementBytes(&at.config, weights, p.plan.mtp_on, 0))) return std.math.maxInt(u64);
+            if (bills_machine.memInsufficientForLoad(weights, avail, bills_ledger.loadRequirementBytes(&at.config, weights, p.plan.mtp_on, 0))) return std.math.maxInt(u64);
             return 0;
         }
     };
@@ -1905,7 +1904,7 @@ pub const PreparedBudgetPlanner = struct {
 
     pub fn needAt(p: PreparedBudgetPlanner, budget_bytes: u64) ?u64 {
         const at = p.planAt(budget_bytes) orelse return null;
-        return bills_mlx.loadRequirementBytes(&at.config, at.resident +| p.beside, p.mtp_on, 0);
+        return bills_ledger.loadRequirementBytes(&at.config, at.resident +| p.beside, p.mtp_on, 0);
     }
 };
 

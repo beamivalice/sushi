@@ -45,7 +45,6 @@ test {
     _ = @import("billing/refusal_test.zig");
     _ = @import("billing/policy_test.zig");
     _ = @import("billing/ledger_plan_test.zig");
-    _ = @import("billing/legacy_mlx_test.zig");
     _ = @import("billing/budget_test.zig");
     _ = @import("memory_bill.zig");
     _ = @import("memory_bill_test.zig");

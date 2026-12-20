@@ -6272,7 +6272,7 @@ test "dsv41 engine: a slot request holds the one decode state while it runs and 
     defer slot.cache.deinit();
     const scheduler = @import("../scheduler.zig");
     // DeepSeek commits no growth at admission, so a slot's outstanding growth is none either way: the bill is the total.
-    try testing.expectEqual(@as(u64, 0), @import("../billing/legacy_mlx.zig").admissionCommitBytes(&fx.config, 40, 6, 16, 2048, .{}));
+    try testing.expectEqual(@as(u64, 0), @import("../billing/ledger_plan.zig").admissionCommitBytes(&fx.config, 40, 6, 16, 2048, .{}));
     var main_running: u64 = 0;
     var main_parked: u64 = 0;
     // Main's path (no slot request) first, then the slots' over the same turns: the same bytes.

@@ -2,30 +2,29 @@
 const bills = @import("../billing/root.zig");
 const bills_policy = @import("../billing/policy.zig");
 const bills_ledger = @import("../billing/ledger_plan.zig");
-const bills_mlx = @import("../billing/legacy_mlx.zig");
 const bills_machine = @import("../billing/machine.zig");
 const bills_refusal = @import("../billing/refusal.zig");
 const streaming_budget = @import("../billing/budget.zig");
 const CTX_SIZING_CACHE_RESERVE = bills_policy.CTX_SIZING_CACHE_RESERVE;
 const PREFILL_CHUNK_LADDER = bills_policy.PREFILL_CHUNK_LADDER;
-const PREFILL_RUNTIME_FLOOR_BYTES = bills_mlx.PREFILL_RUNTIME_FLOOR_BYTES;
-const PrefillRequestTerms = bills_mlx.PrefillRequestTerms;
+const PREFILL_RUNTIME_FLOOR_BYTES = bills_policy.PREFILL_RUNTIME_FLOOR_BYTES;
+const PrefillRequestTerms = bills_policy.PrefillRequestTerms;
 const WarmPrefix = bills_policy.WarmPrefix;
 const adaptivePrefillChunkEnabled = bills_ledger.adaptivePrefillChunkEnabled;
 const adaptivePrefillWidenStillFits = bills.adaptivePrefillWidenStillFits;
-const adaptivePrefillWidth = bills_mlx.adaptivePrefillWidth;
+const adaptivePrefillWidth = bills_ledger.adaptivePrefillWidth;
 const adaptivePrefillWidthNow = bills.adaptivePrefillWidthNow;
 const admissionAvailable = bills_policy.admissionAvailable;
-const attnLayersPerEvalWindow = bills_mlx.attnLayersPerEvalWindow;
+const attnLayersPerEvalWindow = bills_policy.attnLayersPerEvalWindow;
 const autoContextFrom = bills_policy.autoContextFrom;
 const clampReserveWidth = bills_ledger.clampReserveWidth;
 const defaultKvBits = bills_policy.defaultKvBits;
 const defaultPrefixCacheAsk = bills_policy.defaultPrefixCacheAsk;
 const diskBytesPerToken = bills_policy.diskBytesPerToken;
 const expertStreamingLoadFits = streaming_budget.expertStreamingLoadFits;
-const expertStreamingPlannedKvBytes = bills_mlx.expertStreamingPlannedKvBytes;
+const expertStreamingPlannedKvBytes = bills_ledger.expertStreamingPlannedKvBytes;
 const expertStreamingPlannedSeq = bills_ledger.expertStreamingPlannedSeq;
-const expertStreamingServingBytes = bills_mlx.expertStreamingServingBytes;
+const expertStreamingServingBytes = bills_ledger.expertStreamingServingBytes;
 const chunkBoundsOf = bills_ledger.chunkBoundsOf;
 const fixtures = @import("../billing/fixtures_test.zig");
 const CheckoutCase = fixtures.CheckoutCase;
@@ -34,12 +33,12 @@ const adaptCapFor = fixtures.adaptCapFor;
 const archBuilt = fixtures.archBuilt;
 const oomBillFor = fixtures.oomBillFor;
 const forceMtpFor = bills_policy.forceMtpFor;
-const getEffectiveContextLength = bills_mlx.getEffectiveContextLength;
+const getEffectiveContextLength = bills_ledger.getEffectiveContextLength;
 const kvBytesPerTokenAtBits = bills_policy.kvBytesPerTokenAtBits;
-const kvDequantScratchBytes = bills_mlx.kvDequantScratchBytes;
+const kvDequantScratchBytes = bills_policy.kvDequantScratchBytes;
 const kv_disk_cache = @import("../kv_disk_cache.zig");
 const launch_state = @import("../runtime_state.zig");
-const memoryContextAt = bills_mlx.memoryContextAt;
+const memoryContextAt = bills_ledger.memoryContextAt;
 const memoryRefusalMessage = bills.memoryRefusalMessage;
 const model_load_settings = @import("../model_load/settings.zig");
 const model_mod = @import("../model.zig");
@@ -47,20 +46,20 @@ const model_parse = @import("../model_parse.zig");
 const model_weights = @import("../model_weights.zig");
 const mtpHeadKvBytesPerToken = bills_policy.mtpHeadKvBytesPerToken;
 const mtp_plan = @import("../mtp_plan.zig");
-const oneSessionEntryBytes = bills_mlx.oneSessionEntryBytes;
-const oneSessionFor = bills_mlx.oneSessionFor;
+const oneSessionEntryBytes = bills_ledger.oneSessionEntryBytes;
+const oneSessionFor = bills_ledger.oneSessionFor;
 const perRequestPrefillChunkEnabled = bills_ledger.perRequestPrefillChunkEnabled;
 const physicalMemoryCeiling = bills_machine.physicalMemoryCeiling;
-const planHotCache = bills_mlx.planHotCache;
-const prefillChunkCost = bills_mlx.prefillChunkCost;
-const prefillDequantWeightBytes = bills_mlx.prefillDequantWeightBytes;
+const planHotCache = bills_ledger.planHotCache;
+const prefillChunkCost = bills_policy.prefillChunkCost;
+const prefillDequantWeightBytes = bills_policy.prefillDequantWeightBytes;
 const prefillFfnWidth = bills_policy.prefillFfnWidth;
-const prefillMemoryNeeded = bills_mlx.prefillMemoryNeeded;
-const prefillNeededAtChunk = bills_mlx.prefillNeededAtChunk;
+const prefillMemoryNeeded = bills_policy.prefillMemoryNeeded;
+const prefillNeededAtChunk = bills_ledger.prefillNeededAtChunk;
 const prefillRequestTerms = bills.prefillRequestTerms;
-const prefillStreamBytesPerToken = bills_mlx.prefillStreamBytesPerToken;
-const prefillTransientReserve = bills_mlx.prefillTransientReserve;
-const prefillTransientReserveAtKv = bills_mlx.prefillTransientReserveAtKv;
+const prefillStreamBytesPerToken = bills_policy.prefillStreamBytesPerToken;
+const prefillTransientReserve = bills_policy.prefillTransientReserve;
+const prefillTransientReserveAtKv = bills_policy.prefillTransientReserveAtKv;
 const prefill_plan = @import("../prefill_plan.zig");
 const qsaMaskBytes = bills_policy.qsaMaskBytes;
 const qwen4_qsa_attn = @import("qwen4_qsa_attn.zig");
@@ -69,18 +68,18 @@ const qwen4_qsa_select = @import("qwen4_qsa_select.zig");
 const qwen4_qsa_state = @import("qwen4_qsa_state.zig");
 const request_policy = @import("../request_policy.zig");
 const reservedCacheTokens = bills_policy.reservedCacheTokens;
-const resolvePrefillChunk = bills_mlx.resolvePrefillChunk;
+const resolvePrefillChunk = bills_ledger.resolvePrefillChunk;
 const resolvedContextForLoad = bills_policy.resolvedContextForLoad;
 const retainedSsmCheckpointBytes = bills_ledger.retainedSsmCheckpointBytes;
 const safeContextForBudget = bills_policy.safeContextForBudget;
 const sessionBytesPerToken = bills_policy.sessionBytesPerToken;
 const settings_resolve = @import("../settings_resolve.zig");
-const sizerCtxKvBytes = bills_mlx.sizerCtxKvBytes;
+const sizerCtxKvBytes = bills_ledger.sizerCtxKvBytes;
 const slotRingBytes = bills_policy.slotRingBytes;
 const slot_admission = @import("../slot_admission.zig");
 const ssdFirstPrefixCacheMem = bills_policy.ssdFirstPrefixCacheMem;
-const ssdFirstSessionKvBytes = bills_mlx.ssdFirstSessionKvBytes;
-const ssdFirstSessionTokensNow = bills_mlx.ssdFirstSessionTokensNow;
+const ssdFirstSessionKvBytes = bills_ledger.ssdFirstSessionKvBytes;
+const ssdFirstSessionTokensNow = bills_ledger.ssdFirstSessionTokensNow;
 const statePerTokenBilled = bills_policy.statePerTokenBilled;
 const std = @import("std");
 const trunk = @import("../trunk.zig");
@@ -1649,7 +1648,7 @@ test "a WARM turn is not billed for the prefix it is about to SHARE (786,707 @ 1
     try t.expectEqual(reserved, warm_prefix.creditedRows(reserved));
 
     // The credit is the handed-over capacity up to the reservation the bill prices.
-    const rows = bills_mlx.cacheStorage(&cfg, seq, max_tokens, kv_bits, chunk, warm_prefix).rows;
+    const rows = bills_ledger.cacheStorage(&cfg, seq, max_tokens, kv_bits, chunk, warm_prefix).rows;
     try t.expect(rows <= capacity);
     const credit = warm_prefix.creditedRows(rows) * kv_per_tok;
     try t.expect(credit > 0 and credit < matched * (kv_per_tok + cfg.qsaHistoryBytesPerToken()));
@@ -1702,7 +1701,7 @@ test "a chain extension that OUTGROWS the resident entry is credited the rows it
     // A buffer that already covers the reservation credits the whole of it: nothing is allocated past the shared prefix.
     const roomy = WarmPrefix{ .matched_tokens = 786_707, .capacity_tokens = 1_048_576, .will_donate = true };
     try t.expectEqual(reserved, roomy.creditedRows(reserved));
-    const roomy_rows = bills_mlx.cacheStorage(&cfg, seq, max_tokens, kv_bits, chunk, roomy).rows;
+    const roomy_rows = bills_ledger.cacheStorage(&cfg, seq, max_tokens, kv_bits, chunk, roomy).rows;
     const credit = roomy.creditedRows(roomy_rows) * kvBytesPerTokenAtBits(cfg.kvBytesPerToken(), kv_bits);
     try t.expectEqual(
         prefillNeededAtChunk(&cfg, seq, max_tokens, kv_bits, chunk, .{}) - credit,
@@ -1738,7 +1737,7 @@ test "the warm KV credit fires ONLY where the restore checked its entry out" {
     const warm = prefillNeededAtChunk(&cfg, seq, max_tokens, kv_bits, chunk, donating);
     // Baseline = a shared restore of the same span, so the two credits are not folded into one comparison.
     const shared_same_span = prefillNeededAtChunk(&cfg, seq, max_tokens, kv_bits, chunk, .{ .matched_tokens = matched, .capacity_tokens = capacity });
-    const priced = bills_mlx.cacheStorage(&cfg, seq, max_tokens, kv_bits, chunk, donating).rows;
+    const priced = bills_ledger.cacheStorage(&cfg, seq, max_tokens, kv_bits, chunk, donating).rows;
     try t.expectEqual(shared_same_span - donating.creditedRows(priced) * kvBytesPerTokenAtBits(cfg.kvBytesPerToken(), kv_bits), warm);
     try t.expect(warm / mb > 4_000 and warm / mb < 8_500);
 
@@ -2053,14 +2052,14 @@ test "the adaptive width prices a candidate as the forward the loop runs at it, 
     const cfg = fixtures.qwen4ExpLive364kConfig();
     const kv_bits: u64 = 8;
     const kv: u64 = 4096;
-    const headroom = bills_mlx.prefillChunkCost(&cfg, kv_bits, 1024, kv, .{});
+    const headroom = bills_policy.prefillChunkCost(&cfg, kv_bits, 1024, kv, .{});
     // Mid-prompt a 1024-row chunk runs 1024 rows, which the headroom holds.
     var mid: State = .{ .loop_end = kv + 8192 };
-    try t.expectEqual(@as(u32, 1024), bills_mlx.adaptivePrefillWidth(&cfg, kv_bits, kv, headroom, 1024, 1024, &mid));
+    try t.expectEqual(@as(u32, 1024), bills_ledger.adaptivePrefillWidth(&cfg, kv_bits, kv, headroom, 1024, 1024, &mid));
     // 1,124 rows from the end the loop runs them as one forward (a tail under an eighth), which it does not.
     var last: State = .{ .loop_end = kv + 1124 };
-    const got = bills_mlx.adaptivePrefillWidth(&cfg, kv_bits, kv, headroom, 1024, 1024, &last);
-    errdefer std.debug.print("1,124 rows left at a 1024-row width: kept {d}, headroom {d} MB, the merged forward costs {d} MB\n", .{ got, headroom >> 20, bills_mlx.prefillChunkCost(&cfg, kv_bits, 1124, kv, .{}) >> 20 });
+    const got = bills_ledger.adaptivePrefillWidth(&cfg, kv_bits, kv, headroom, 1024, 1024, &last);
+    errdefer std.debug.print("1,124 rows left at a 1024-row width: kept {d}, headroom {d} MB, the merged forward costs {d} MB\n", .{ got, headroom >> 20, bills_policy.prefillChunkCost(&cfg, kv_bits, 1124, kv, .{}) >> 20 });
     try t.expect(got < 1024);
 }
 
@@ -2072,10 +2071,10 @@ test "a request whose tail the chunk loop absorbs is billed at the merged forwar
     const cfg = fixtures.qwen4ExpLive364kConfig();
     // The per-chunk width absorbs at most an eighth of the chunk.
     bills_ledger.shared().adaptive_chunk_override = true;
-    const split = bills_mlx.requestHeldBytes(&cfg, 1024, 16, 8, 512, .{});
+    const split = bills_ledger.requestHeldBytes(&cfg, 1024, 16, 8, 512, .{});
     // Without it (min == max pins the width) the loop absorbs a tail under 512 rows: one 1023-row forward.
     bills_ledger.shared().adaptive_chunk_override = false;
-    const merged = bills_mlx.requestHeldBytes(&cfg, 1024, 16, 8, 512, .{});
+    const merged = bills_ledger.requestHeldBytes(&cfg, 1024, 16, 8, 512, .{});
     try t.expect(merged > split);
 }
 
@@ -2159,24 +2158,24 @@ test "a restore's admission commit holds the transient its bill holds at the req
     for ([_]model_mod.ModelConfig{ coolerFlashNext(), fixtures.qwen4ExpLive364kConfig() }) |cfg| {
         const cooler = @import("../cooler_side.zig").onEngine(&cfg);
         const chunk: u64 = cfg.prefillStartWidth();
-        const stored = bills_mlx.cacheCommitBytes(&cfg, seq, max_tokens, 8, chunk, false);
+        const stored = bills_ledger.cacheCommitBytes(&cfg, seq, max_tokens, 8, chunk, false);
         const cold = prefillRequestTerms(&cfg, seq, max_tokens, 8, chunk, .{}).decode_regrow_bytes;
         // The cache the engine reserves at its last row regrows in no decode; MLX's under the floor does.
         try t.expectEqual(!cooler, cold > 0);
-        const trim = bills_mlx.commitTrimBytes(&cfg, seq, max_tokens, 8, chunk, .{});
+        const trim = bills_ledger.commitTrimBytes(&cfg, seq, max_tokens, 8, chunk, .{});
         try t.expectEqual(cooler, trim > 0);
         // Restored capacities below the request's last row (MLX: its regrow is the cold one) and at or past it.
         for ([_]struct { capacity: u64, regrow: u64 }{ .{ .capacity = 4096, .regrow = cold }, .{ .capacity = 6144, .regrow = cold }, .{ .capacity = 8192, .regrow = 0 }, .{ .capacity = 9000, .regrow = 0 } }) |c| {
             const warm: WarmPrefix = .{ .matched_tokens = 3000, .capacity_tokens = c.capacity, .will_donate = true };
             const bill = prefillRequestTerms(&cfg, seq, max_tokens, 8, chunk, warm).decode_regrow_bytes;
-            const commit = bills_mlx.admissionCommitBytes(&cfg, seq, max_tokens, 8, chunk, warm);
+            const commit = bills_ledger.admissionCommitBytes(&cfg, seq, max_tokens, 8, chunk, warm);
             errdefer std.debug.print("{s}, a restore holding {d} rows: its bill holds a {d} B regrow, its commit {d} B of {d} B stored\n", .{ if (cooler) "Cooler" else "MLX", c.capacity, bill, commit -| stored, stored });
             try t.expectEqual(c.regrow, bill);
             try t.expectEqual(stored + @max(bill, trim), commit);
         }
         // A cold request commits the transient too, and admission re-prices a restore's commit where it does not move the width.
         const held_term = @max(cold, trim);
-        try t.expectEqual(stored + held_term, bills_mlx.admissionCommitBytes(&cfg, seq, max_tokens, 8, chunk, .{}));
+        try t.expectEqual(stored + held_term, bills_ledger.admissionCommitBytes(&cfg, seq, max_tokens, 8, chunk, .{}));
         const same = slot_admission.postEvictionPrefillChunk(@intCast(chunk), @intCast(chunk));
         const held: WarmPrefix = .{ .matched_tokens = 3000, .capacity_tokens = 9000, .will_donate = true };
         try t.expectEqual(stored + held_term, slot_admission.growthCommitAt(&cfg, seq, max_tokens, 8, stored + held_term, same, .{}));
@@ -2226,14 +2225,14 @@ test "on Sushi Cooler a request's admission commit is its decode phase's cache p
     var commit: ?u64 = null;
     for ([_]u64{ 512, 2048, 4096 }) |chunk| {
         const terms = prefillRequestTerms(&cfg, seq, max_tokens, 8, chunk, .{});
-        const phases = bills_mlx.requestPhasesFor(&cfg, seq, max_tokens, 8, chunk, .{});
+        const phases = bills_ledger.requestPhasesFor(&cfg, seq, max_tokens, 8, chunk, .{});
         // The prefill phase is the bill, and the trim copy is only the decode phase's; nothing regrows.
         try t.expect(terms.commit_trim_bytes > 0);
         try t.expectEqual(@as(u64, 0), terms.decode_regrow_bytes);
         try t.expect(phases.prefill > phases.decode);
-        const got = bills_mlx.admissionCommitBytes(&cfg, seq, max_tokens, 8, chunk, .{});
-        errdefer std.debug.print("a {d}-row chunk: commit {d} B, storage {d} B, trim {d} B\n", .{ chunk, got, bills_mlx.cacheCommitBytes(&cfg, seq, max_tokens, 8, chunk, false), terms.commit_trim_bytes });
-        try t.expectEqual(bills_mlx.cacheCommitBytes(&cfg, seq, max_tokens, 8, chunk, false) + terms.commit_trim_bytes, got);
+        const got = bills_ledger.admissionCommitBytes(&cfg, seq, max_tokens, 8, chunk, .{});
+        errdefer std.debug.print("a {d}-row chunk: commit {d} B, storage {d} B, trim {d} B\n", .{ chunk, got, bills_ledger.cacheCommitBytes(&cfg, seq, max_tokens, 8, chunk, false), terms.commit_trim_bytes });
+        try t.expectEqual(bills_ledger.cacheCommitBytes(&cfg, seq, max_tokens, 8, chunk, false) + terms.commit_trim_bytes, got);
         // The commit does not follow the width the prefill transient does: the request reserves its last row at any width.
         if (commit) |c| try t.expectEqual(c, got) else commit = got;
     }
@@ -2366,7 +2365,7 @@ fn warmFits(config: *const model_mod.ModelConfig, bits: u64, chunk: u64, headroo
         var pos: usize = 0;
         while (pos < loop_end) {
             const end = pp.nextChunkEnd(pos, loop_end, @intCast(chunk), stride > 0, stride, 0, false);
-            const cost = bills_mlx.prefillChunkCost(config, bits, end - pos, pos, .{});
+            const cost = bills_policy.prefillChunkCost(config, bits, end - pos, pos, .{});
             errdefer std.debug.print("the warm at {d}-row chunks, stride {d}: its {d}-row forward at {d} costs {d} MB, the headroom is {d} MB\n", .{ chunk, stride, end - pos, pos, cost >> 20, headroom >> 20 });
             try std.testing.expect(cost <= headroom);
             pos = end;
@@ -2382,8 +2381,8 @@ test "Flash-Next: the served warm's widest forward is its longest prompt's merge
     const bits = defaultKvBits(&config);
     // 2,348 tokens at 512-row chunks: three chunks, then an 811-row one at 1,536 with the tail merged.
     try std.testing.expectEqual(@as(u64, 2348), bills_policy.warmLongestPrompt(&config, 512));
-    try std.testing.expect(bills_mlx.warmFloorChunkBytes(&config) >= bills_mlx.prefillChunkCost(&config, bits, 811, 1536, .{}));
-    try warmFits(&config, bits, 512, bills_mlx.warmFloorChunkBytes(&config));
+    try std.testing.expect(bills_policy.warmFloorChunkBytes(&config) >= bills_policy.prefillChunkCost(&config, bits, 811, 1536, .{}));
+    try warmFits(&config, bits, 512, bills_policy.warmFloorChunkBytes(&config));
 }
 
 test "Flash-Next: a streamed load the preflight and the fit admit leaves its served warm a prefill chunk" {
@@ -2402,11 +2401,11 @@ test "Flash-Next: a streamed load the preflight and the fit admit leaves its ser
     const held = bills_policy.expertStreamingGateBytes(weights, config.expert_cache_bytes, bills_policy.loadStagingBytes(&config, config.expert_fill_peak_bytes, config.expert_workspace_bytes), config.expert_bounce_bytes);
 
     const ceiling = bills_machine.wiredLimitFloor(28_000 * MiB, 32 << 30, 1 << 30).?;
-    const need = bills_mlx.loadRequirementBytes(&config, weights, true, 0);
+    const need = bills_ledger.loadRequirementBytes(&config, weights, true, 0);
     var avail = need;
     while (avail < need + (2 << 30)) : (avail += 50 * MiB) {
         const headroom = bills_policy.liveHeadroomFrom(&config, ceiling, held, 0, 0);
-        const chunk = bills_mlx.warmChunkAdmitted(&config, bits, top, headroom);
+        const chunk = bills_policy.warmChunkAdmitted(&config, bits, top, headroom);
         try t.expect(chunk > 0);
         try warmFits(&config, bits, chunk, headroom);
     }
@@ -2414,7 +2413,7 @@ test "Flash-Next: a streamed load the preflight and the fit admit leaves its ser
     while (c < 24_000 * MiB) : (c += 50 * MiB) {
         if (!streaming_budget.expertStreamingConfigFits(&config, c, 0, weights)) continue;
         const headroom = bills_policy.liveHeadroomFrom(&config, c, held, 0, 0);
-        const chunk = bills_mlx.warmChunkAdmitted(&config, bits, top, headroom);
+        const chunk = bills_policy.warmChunkAdmitted(&config, bits, top, headroom);
         try t.expect(chunk > 0);
         try warmFits(&config, bits, chunk, headroom);
     }
@@ -2436,7 +2435,7 @@ test "Flash-Next: a resident load the free-RAM preflight admits at its edge leav
     const working_set: u64 = 96 * GiB;
     // A declared limit whose floor sits above what other apps leave free (the owner's free-RAM rule), and none.
     for ([_]?u64{ null, 60 * GiB }) |floor| for ([_]bool{ false, true }) |mtp| {
-        const need = bills_mlx.loadRequirementBytes(&config, weights, mtp, 0);
+        const need = bills_ledger.loadRequirementBytes(&config, weights, mtp, 0);
         // Binary search the exact minimum `free` edge where the preflight admits the load
         // (free >= need, and monotonically non-decreasing in `free`).
         var lo: u64 = need;
@@ -2466,7 +2465,7 @@ test "Flash-Next: a resident load the free-RAM preflight admits at its edge leav
                 const reclaimable = free_bytes - w_bytes;
                 const ceiling = bills_machine.gpuCeilingWithWiredFloor(ws, w_bytes, reclaimable, fl);
                 const headroom = bills_policy.liveHeadroomFrom(cfg_ptr, ceiling, w_bytes, 0, 0);
-                return bills_mlx.warmChunkAdmitted(cfg_ptr, kv_bits, top_rung, headroom);
+                return bills_policy.warmChunkAdmitted(cfg_ptr, kv_bits, top_rung, headroom);
             }
             fn checkFree(cfg_ptr: *const model_mod.ModelConfig, kv_bits: u64, top_rung: u64, ws: u64, w_bytes: u64, need_bytes: u64, fl: ?u64, mtp_on: bool, free_bytes: u64) !void {
                 const a = bills_machine.sushiAvailable(free_bytes, 0, ws, 0, fl);
@@ -2475,8 +2474,8 @@ test "Flash-Next: a resident load the free-RAM preflight admits at its edge leav
                 const reclaimable = free_bytes - w_bytes;
                 const ceiling = bills_machine.gpuCeilingWithWiredFloor(ws, w_bytes, reclaimable, fl);
                 const headroom = bills_policy.liveHeadroomFrom(cfg_ptr, ceiling, w_bytes, 0, 0);
-                const chunk = bills_mlx.warmChunkAdmitted(cfg_ptr, kv_bits, top_rung, headroom);
-                errdefer std.debug.print("floor {d} MB, MTP {}: admitted with {d} MB free for a {d} MB need; the warm's headroom is {d} MB and its dearest forward at the narrowest chunk needs {d} MB\n", .{ (fl orelse 0) / MiB, mtp_on, free_bytes / MiB, need_bytes / MiB, headroom / MiB, bills_mlx.warmFloorChunkBytes(cfg_ptr) / MiB });
+                const chunk = bills_policy.warmChunkAdmitted(cfg_ptr, kv_bits, top_rung, headroom);
+                errdefer std.debug.print("floor {d} MB, MTP {}: admitted with {d} MB free for a {d} MB need; the warm's headroom is {d} MB and its dearest forward at the narrowest chunk needs {d} MB\n", .{ (fl orelse 0) / MiB, mtp_on, free_bytes / MiB, need_bytes / MiB, headroom / MiB, bills_policy.warmFloorChunkBytes(cfg_ptr) / MiB });
                 try t.expect(chunk > 0);
                 try warmFits(cfg_ptr, kv_bits, chunk, headroom);
             }
@@ -2514,7 +2513,7 @@ test "Flash-Next: a resident load the free-RAM preflight admits at its edge leav
 /// The bill the connection thread takes (`bills.prefillAdmissionBill` without its live read): the width
 /// `requestPrefillPick` chooses at `available`, then the bill at that width.
 fn connBillAt(cfg: *const model_mod.ModelConfig, seq: u64, max_tokens: u32, kv_bits: u64, available: u64, warm: WarmPrefix) bills.AdmissionBill {
-    const chosen = bills_mlx.requestPrefillPick(cfg, seq, max_tokens, kv_bits, available, false, warm);
+    const chosen = bills_ledger.requestPrefillPick(cfg, seq, max_tokens, kv_bits, available, false, warm);
     const chunk: u64 = prefill_plan.requestPrefillChunk(cfg.prefillScoreHeadDim(), cfg.num_attention_heads, @intCast(seq), cfg.has_sliding_window, cfg.isMoe(), cfg.longCtxGated(), chosen, chunkBoundsOf(cfg).max, chunkBoundsOf(cfg).max_given);
     return bills.creditedAdmissionBill(cfg, prefillNeededAtChunk(cfg, seq, max_tokens, kv_bits, chunk, warm), available, 0, 0, chunk);
 }
@@ -2647,7 +2646,7 @@ test "Flash-Next on Cooler: a request's bill holds every KV and state row of its
         const terms = bills.prefillRequestTerms(&cfg, seq, reply, 8, 2048, .{});
         // The prompt's raw rows `prefillMemoryNeeded` bills, and the request's terms on top of them.
         const billed = seq * kv_per_tok + terms.reserved_kv_bytes + terms.state_bytes;
-        const held = bills_mlx.cacheCommitBytes(&cfg, seq, reply, 8, 2048, false);
+        const held = bills_ledger.cacheCommitBytes(&cfg, seq, reply, 8, 2048, false);
         errdefer std.debug.print("seq {d} reply {d}: the bill holds {d} KB of cache, the pool {d} KB\n", .{ seq, reply, billed >> 10, held >> 10 });
         try t.expect(billed >= held);
     };
@@ -2663,10 +2662,10 @@ test "Flash-Next on Cooler: a drafted request's growth commit holds the MTP head
         // Every row the bill prices that grows after admission: the trunk's KV past the prompt's raw rows, the
         // histories and the head's KV; the head's fixed rings are not per row.
         const grows = seq * kvBytesPerTokenAtBits(cfg.kvBytesPerToken(), 8) + terms.reserved_kv_bytes + terms.state_bytes - bills_policy.mtpHeadQsaRingBytes(&cfg) + terms.mtp_head_kv_bytes;
-        const commit = bills_mlx.admissionCommitBytes(&cfg, @intCast(seq), n, 8, chunk, .{ .mtp_on = true });
+        const commit = bills_ledger.admissionCommitBytes(&cfg, @intCast(seq), n, 8, chunk, .{ .mtp_on = true });
         errdefer std.debug.print("seq {d} + {d}: the commit holds {d} KB, the bill's growing storage {d} KB\n", .{ seq, n, commit >> 10, grows >> 10 });
         try t.expect(commit + 4096 >= grows);
-        try t.expect(commit > bills_mlx.admissionCommitBytes(&cfg, @intCast(seq), n, 8, chunk, .{}));
+        try t.expect(commit > bills_ledger.admissionCommitBytes(&cfg, @intCast(seq), n, 8, chunk, .{}));
     };
 }
 
@@ -2678,8 +2677,8 @@ test "Flash-Next on Cooler: a load's preflight leaves its served warm the whole 
     const bill = bills.warmRequestBill(&cfg, bills_policy.defaultKvBits(&cfg), floor, bills_policy.mtpHeadDefaultOn(&cfg));
     // With S=2 capture verify on nocap + Replay (`specStateSlotsFor == 0`), the floor-chunk static ledger bill
     // drops below the non-ledger chunk peak; preflight's warmNeedBytes still covers both.
-    try t.expect(bills_mlx.warmNeedBytes(&cfg) >= bill);
-    try t.expect(bills_mlx.warmNeedBytes(&cfg) >= bills_mlx.warmFloorChunkBytes(&cfg));
+    try t.expect(bills_ledger.warmNeedBytes(&cfg) >= bill);
+    try t.expect(bills_ledger.warmNeedBytes(&cfg) >= bills_policy.warmFloorChunkBytes(&cfg));
 }
 
 test "Flash-Next on Cooler: the advertised context is admitted when asked under a declared GPU limit, however little free RAM other apps leave (#110)" {
@@ -2693,7 +2692,7 @@ test "Flash-Next on Cooler: the advertised context is admitted when asked under 
     // A 32 GB M1 under a declared limit, the streamed load's bytes in use.
     const ceiling: u64 = 28 * GiB;
     const active: u64 = 12 * GiB;
-    const ctx = bills_mlx.memoryContextAt(&cfg, ceiling, active);
+    const ctx = bills_ledger.memoryContextAt(&cfg, ceiling, active);
     var probe = cfg;
     probe.pinned_context = bills_policy.autoContextFrom(ctx, cfg.contextCap(), 0);
     const available = bills_policy.admissionAvailableFor(&probe, ceiling, active, 0);
@@ -2714,7 +2713,7 @@ fn preflightAt(cfg: *const model_mod.ModelConfig, weights: u64, a: bills_machine
 /// Whether a request of `prompt` + `reply` tokens is admitted at `available`, at the width admission picks.
 fn admittedAt(cfg: *const model_mod.ModelConfig, prompt: u64, reply: u32, available: u64) bool {
     const w: WarmPrefix = .{ .mtp_on = bills_policy.mtpHeadDefaultOn(cfg) };
-    const pick = bills_mlx.chooseRequestPrefillChunk(cfg, prompt, reply, 8, available, cfg.pinned_prefill_chunk, w);
+    const pick = bills_ledger.chooseRequestPrefillChunk(cfg, prompt, reply, 8, available, cfg.pinned_prefill_chunk, w);
     return prefillNeededAtChunk(cfg, prompt, reply, 8, pick, w) <= available;
 }
 
@@ -2726,7 +2725,7 @@ fn namedContextHolds(cfg: *const model_mod.ModelConfig, weights: u64, ws: u64, f
     const avail = a.bytes.?;
     launch_state.shared().server_config.max_context_size = 1_000_000;
     const refused = preflightAt(cfg, weights, a);
-    if (refused.needed <= avail or avail < bills_mlx.loadRequirementBytes(cfg, weights, false, 0)) return null;
+    if (refused.needed <= avail or avail < bills_ledger.loadRequirementBytes(cfg, weights, false, 0)) return null;
     const named = refused.serving.?.max_context;
     if (named < 1024) return null;
     launch_state.shared().server_config.max_context_size = named;
@@ -2785,7 +2784,7 @@ test "Flash-Next on Cooler: where the GPU limit binds, the --ctx-size at the edg
             const at = try namedContextHolds(&cfg, weights, ws, 64 * GiB, floor) orelse continue;
             named += 1;
             errdefer std.debug.print("{s} {d} MB: a refusal names {d}\n", .{ if (declared) "declared floor" else "working set", limit >> 20, at });
-            try std.testing.expectEqual(bills_mlx.maxSushiContextForBudget(&cfg, 8, limit - weights), at);
+            try std.testing.expectEqual(bills_ledger.maxSushiContextForBudget(&cfg, 8, limit - weights), at);
         }
     }
     try std.testing.expect(named > 0);
@@ -2803,9 +2802,9 @@ test "Flash-Next on MLX: a max-context search with no cap or a large one prices 
     try t.expect(!@import("../cooler_side.zig").onEngine(&cfg) and cfg.reservesKvCapacity());
     const GiB: u64 = 1 << 30;
     for ([_]u32{ 1_048_576, std.math.maxInt(u32) }) |upper| for ([_]u64{ 8 * GiB, 40 * GiB }) |budget| {
-        bills_mlx.shared().context_bills_priced.store(0, .monotonic);
-        const ctx = bills_mlx.maxSushiContextUpTo(&cfg, upper, 8, budget, null, .{});
-        const priced = bills_mlx.shared().context_bills_priced.load(.monotonic);
+        bills_ledger.shared().context_bills_priced.store(0, .monotonic);
+        const ctx = bills_ledger.maxSushiContextUpTo(&cfg, upper, 8, budget, null, .{});
+        const priced = bills_ledger.shared().context_bills_priced.load(.monotonic);
         const halvings: u64 = std.math.log2_int_ceil(u64, @as(u64, upper) + 1);
         errdefer std.debug.print("upper {d}, budget {d} GiB: context {d} priced {d} bills over {d} halvings\n", .{ upper, budget >> 30, ctx, priced, halvings });
         try t.expect(ctx > 32_768);
@@ -2863,7 +2862,7 @@ fn prefillHoldsReply(cfg: *const model_mod.ModelConfig, ctx: u64, prompt: u64, c
     const reply = ctx - prompt;
     const hold: trunk.Hold = .{
         .reserve = @import("../prefill_plan.zig").reservedPrefillTokens(&probe, prompt, reply, chunk, bills_policy.speculativeRowsPastEnd(&probe, warm)),
-        .end = @max(KV.requestEnd(prompt, reply, bills_mlx.getEffectiveContextLength(&probe), bills_policy.speculativeRowsPastEnd(&probe, warm)), prompt),
+        .end = @max(KV.requestEnd(prompt, reply, bills_ledger.getEffectiveContextLength(&probe), bills_policy.speculativeRowsPastEnd(&probe, warm)), prompt),
     };
     // On MLX a buffer's rows sit on its page grid: the codes and the scale rows of K and V at kv8, K and V dense for the head.
     var first: u32 = 0;
@@ -2895,7 +2894,7 @@ test "Flash-Next: a request's prefill phase and its decode phase less the decode
             var probe = cfg.*;
             probe.pinned_context = @intCast(ctx);
             const terms = bills.prefillRequestTerms(&probe, p, ctx - p, 8, chunk, warm);
-            const phases = bills_mlx.requestPhasesFor(&probe, p, @intCast(ctx - p), 8, chunk, warm);
+            const phases = bills_ledger.requestPhasesFor(&probe, p, @intCast(ctx - p), 8, chunk, warm);
             const regrow = terms.decode_regrow_bytes * terms.uplift_16ths / 16;
             // What the decode phase holds past the terms both phases hold: the larger of the regrow and the commit's trim copy.
             const common = phases.decode - @max(terms.decode_regrow_bytes, terms.commit_trim_bytes) * terms.uplift_16ths / 16;
@@ -2966,7 +2965,7 @@ test "Flash-Next on Cooler: a context is priced at its dearest split, which is t
                     }
                     if (!@import("../cooler_side.zig").onEngine(ctx.cfg) and bills.prefillRequestTerms(&probe, p, c_ctx - p, 8, chunk, warm).decode_regrow_bytes > 0) longest_regrowing = p;
                 }
-                const priced = bills_mlx.contextNeed(&probe, c_ctx, 8, chunk, warm);
+                const priced = bills_ledger.contextNeed(&probe, c_ctx, 8, chunk, warm);
                 const candidates = [_]u64{ c_ctx, longest_regrowing, longest_regrowing + 1, @min(c_ctx, edge - 1), @min(c_ctx, edge) };
                 var named: u64 = 0;
                 for (candidates) |cc| if (cc >= 1 and cc <= c_ctx) {
@@ -3031,7 +3030,7 @@ test "Flash-Next: the max-context search names the largest context whose every p
                 const warm: WarmPrefix = .{ .mtp_on = mtp };
                 const base = splitBill(cfg, target, target, chunk, warm);
                 const budget: u64 = @intCast(@as(i64, @intCast(base)) + nudge * (1 << 20));
-                const named = bills_mlx.maxSushiContextUpTo(cfg, std.math.maxInt(u32), 8, budget, chunk, warm);
+                const named = bills_ledger.maxSushiContextUpTo(cfg, std.math.maxInt(u32), 8, budget, chunk, warm);
                 var p: u64 = 1;
                 while (p <= named) : (p = nextSplitPrompt(p, named)) {
                     const b = splitBill(cfg, named, p, chunk, warm);

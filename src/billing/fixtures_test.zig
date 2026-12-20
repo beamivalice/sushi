@@ -1,4 +1,4 @@
-//! Fixtures and helpers the bill tests share: the served shapes as configs, tier/pin guards, and the pin fixture over all four archs.
+//! Fixtures and helpers the bill tests share: the served shapes as configs, tier/pin guards, and the pin fixture over the surviving archs.
 const std = @import("std");
 const arch_config = @import("../arch/config.zig");
 const arch_registry = @import("module_root").arch_registry_test;
@@ -6,7 +6,6 @@ const model_mod = @import("../model.zig");
 const model_parse = @import("../model_parse.zig");
 pub const PinCfg = model_mod.ModelConfig;
 const bills_policy = @import("policy.zig");
-const bills_mlx = @import("legacy_mlx.zig");
 const bills_ledger = @import("ledger_plan.zig");
 const launch_state = @import("../runtime_state.zig");
 const prefix_cache_mod = @import("../prefix_cache.zig");
@@ -124,50 +123,8 @@ pub fn qwen4ExpLive364kConfig() model_mod.ModelConfig {
     return cfg;
 }
 
-pub fn mimoV2BillConfig() model_mod.ModelConfig {
-    var c = model_mod.ModelConfig{};
-    c.model_type = "mimo_v2";
-    c.num_hidden_layers = 4;
-    c.hidden_size = 384;
-    c.num_attention_heads = 4;
-    c.has_sliding_window = true;
-    c.has_explicit_layer_types = true;
-    c.sliding_window = 128;
-    c.layer_is_global[0] = true;
-    c.layer_is_global[3] = true;
-    c.head_dim = 192;
-    c.v_head_dim = 128;
-    c.num_key_value_heads = 3;
-    c.global_head_dim = 192;
-    c.global_v_head_dim = 128;
-    c.num_global_key_value_heads = 2;
-    // Pinned as a load pins it: unpinned, the reservation's headroom follows an auto-context
-    // sized from live GPU memory and from the attention switches a test flips between bills.
-    c.pinned_context = 1 << 20;
-    return c;
-}
-
-/// The Flash geometry the band sheet scales with: 64 query heads, 39 of 48 layers sliding.
-pub fn mimoV2FlashBillConfig() model_mod.ModelConfig {
-    var cfg = mimoV2BillConfig();
-    cfg.num_hidden_layers = 48;
-    cfg.hidden_size = 4096;
-    cfg.num_attention_heads = 64;
-    cfg.num_key_value_heads = 8;
-    cfg.num_global_key_value_heads = 4;
-    cfg.layer_is_global[3] = false;
-    for ([_]u32{ 0, 5, 11, 17, 23, 29, 35, 41, 47 }) |li| cfg.layer_is_global[li] = true;
-    return cfg;
-}
-
-pub fn glmAssistantFixture() !model_mod.ModelConfig {
-    return try model_parse.parseConfigFromJson(std.testing.allocator, arch_config.fixtureConfig("glm5") orelse arch_config.unbuilt_config);
-}
-
 pub const PinFx = struct {
     qwen: PinCfg,
-    mimo: PinCfg,
-    glm: PinCfg,
     dsv: PinCfg,
     no_nax: @import("sushi_device").Scope,
 
@@ -178,10 +135,6 @@ pub const PinFx = struct {
         const a = std.testing.allocator;
         var qwen = try model_parse.parseConfigFromJson(a, @embedFile("../fixtures/model-configs/qwen4_exp.json"));
         errdefer qwen.deinit(a);
-        var mimo = try model_parse.parseConfigFromJson(a, arch_config.fixtureConfig("mimo2") orelse arch_config.unbuilt_config);
-        errdefer mimo.deinit(a);
-        var glm = try model_parse.parseConfigFromJson(a, arch_config.fixtureConfig("glm5") orelse arch_config.unbuilt_config);
-        errdefer glm.deinit(a);
         var dsv = model_mod.ModelConfig{ .model_type = "deepseek_v41", .expert_streaming = true, .stream_mtp_head = true };
         if (comptime @hasField(arch_registry.Tag, "dsv41")) {
             dsv.setOwnConfig(try arch_registry.Mod(.dsv41).releaseOwn());
@@ -189,44 +142,35 @@ pub const PinFx = struct {
         dsv.serve_defaults = arch_config.releaseServeDefaults("dsv41");
         dsv.max_position_embeddings = 1_048_576;
         // Pinned as a load pins them: unpinned, the bills read the live GPU.
-        for ([_]*PinCfg{ &qwen, &mimo, &glm, &dsv }) |c| {
+        for ([_]*PinCfg{ &qwen, &dsv }) |c| {
             c.pinned_context = 262_144;
             c.pinned_prefill_chunk = 2048;
         }
-        return .{ .qwen = qwen, .mimo = mimo, .glm = glm, .dsv = dsv, .no_nax = no_nax };
+        return .{ .qwen = qwen, .dsv = dsv, .no_nax = no_nax };
     }
 
     pub fn deinit(self: *PinFx) void {
         self.no_nax.end();
         const a = std.testing.allocator;
         self.qwen.deinit(a);
-        self.mimo.deinit(a);
-        self.glm.deinit(a);
     }
 
-    pub fn all(self: *PinFx) [4]*const PinCfg {
-        return .{ &self.qwen, &self.mimo, &self.glm, &self.dsv };
+    pub fn all(self: *PinFx) [2]*const PinCfg {
+        return .{ &self.qwen, &self.dsv };
     }
 };
 
 pub const LoadBillFixtures = struct {
     qwen: model_mod.ModelConfig,
-    mimo: model_mod.ModelConfig,
-    glm: model_mod.ModelConfig,
 
     pub fn init() !LoadBillFixtures {
         const a = std.testing.allocator;
-        var qwen = try model_parse.parseConfigFromJson(a, @embedFile("../fixtures/model-configs/qwen4_exp.json"));
-        errdefer qwen.deinit(a);
-        var mimo = try model_parse.parseConfigFromJson(a, arch_config.fixtureConfig("mimo2") orelse arch_config.unbuilt_config);
-        errdefer mimo.deinit(a);
-        return .{ .qwen = qwen, .mimo = mimo, .glm = try model_parse.parseConfigFromJson(a, arch_config.fixtureConfig("glm5") orelse arch_config.unbuilt_config) };
+        const qwen = try model_parse.parseConfigFromJson(a, @embedFile("../fixtures/model-configs/qwen4_exp.json"));
+        return .{ .qwen = qwen };
     }
 
     pub fn deinit(self: *LoadBillFixtures) void {
         self.qwen.deinit(std.testing.allocator);
-        self.mimo.deinit(std.testing.allocator);
-        self.glm.deinit(std.testing.allocator);
     }
 };
 
@@ -259,8 +203,8 @@ pub const TierGuard = struct {
 };
 
 /// The generic admission bill for `qwen4ExpOomConfig`, minus the live-memory read a unit test cannot make.
-pub fn oomBillFor(cfg: *const model_mod.ModelConfig, seq: u64, chunk: u64, terms: bills_mlx.PrefillRequestTerms) u64 {
-    return bills_mlx.prefillMemoryNeeded(seq, cfg.num_attention_heads, cfg.num_key_value_heads, cfg.kvBytesPerToken(), cfg.head_dim, cfg.prefillScoreHeadDim(), cfg.hidden_size, bills_policy.prefillFfnWidth(cfg), 8, chunk, cfg.prefillAttnKeys(seq), bills_mlx.prefillStreamBytesPerToken(cfg), bills_mlx.prefillDequantWeightBytes(cfg), terms) +
+pub fn oomBillFor(cfg: *const model_mod.ModelConfig, seq: u64, chunk: u64, terms: bills_policy.PrefillRequestTerms) u64 {
+    return bills_policy.prefillMemoryNeeded(seq, cfg.num_attention_heads, cfg.num_key_value_heads, cfg.kvBytesPerToken(), cfg.head_dim, cfg.prefillScoreHeadDim(), cfg.hidden_size, bills_policy.prefillFfnWidth(cfg), 8, chunk, cfg.prefillAttnKeys(seq), bills_policy.prefillStreamBytesPerToken(cfg), bills_policy.prefillDequantWeightBytes(cfg), terms) +
         bills_policy.qsaMaskBytes(cfg, @min(chunk, @max(seq, 1)), seq);
 }
 
@@ -339,11 +283,11 @@ pub fn pinWarms() [4]bills_policy.WarmPrefix {
     };
 }
 
-const pin_archs = [_][]const u8{ "qwen4", "mimo2", "glm5", "dsv41" };
+const pin_archs = [_][]const u8{ "qwen4", "dsv41" };
 
 /// A pin lists one run of values per served pack, in `pin_archs` order, equal runs unless `lens` says otherwise. The runs
 /// of an arch `-Darchs` leaves out are not checked; a build with none of them skips.
-fn pinRows(comptime name: []const u8, want: []const u64, lens: ?[4]usize, cfgs: [4]*const PinCfg, comptime run: fn (*const PinCfg, *PinGot) void) !void {
+fn pinRows(comptime name: []const u8, want: []const u64, lens: ?[2]usize, cfgs: [2]*const PinCfg, comptime run: fn (*const PinCfg, *PinGot) void) !void {
     try testing.expect(lens != null or want.len % pin_archs.len == 0);
     var start: usize = 0;
     var checked: usize = 0;
@@ -368,7 +312,7 @@ pub fn pinConfigs(comptime name: []const u8, want: []const u64, comptime run: fn
 }
 
 /// `pinConfigs` for a bill whose run adds a different number of values per pack.
-pub fn pinConfigsRagged(comptime name: []const u8, want: []const u64, lens: [4]usize, comptime run: fn (*const PinCfg, *PinGot) void) !void {
+pub fn pinConfigsRagged(comptime name: []const u8, want: []const u64, lens: [2]usize, comptime run: fn (*const PinCfg, *PinGot) void) !void {
     var fx = try PinFx.init();
     defer fx.deinit();
     try pinRows(name, want, lens, fx.all(), run);
@@ -381,5 +325,5 @@ pub fn pinLoadConfigs(comptime name: []const u8, want: []const u64, comptime run
     if (comptime @hasField(arch_registry.Tag, "dsv41")) {
         dsv.setOwnConfig(try arch_registry.Mod(.dsv41).releaseOwn());
     }
-    try pinRows(name, want, null, .{ &fx.qwen, &fx.mimo, &fx.glm, &dsv }, run);
+    try pinRows(name, want, null, .{ &fx.qwen, &dsv }, run);
 }

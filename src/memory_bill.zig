@@ -11,7 +11,6 @@ const model_weights = @import("model_weights.zig");
 const catalog_mod = @import("checkpoint_catalog.zig");
 const bills_policy = @import("billing/policy.zig");
 const bills_ledger = @import("billing/ledger_plan.zig");
-const bills_mlx = @import("billing/legacy_mlx.zig");
 const bills_machine = @import("billing/machine.zig");
 const bills_refusal = @import("billing/refusal.zig");
 const gpu_mem = @import("gpu_mem.zig");
@@ -1111,7 +1110,7 @@ fn arenaBytesForChunk(env: ?*const CachedEnvelope, cfg: *const ModelConfig, kv_b
             return .{ .narrow = e.narrowBytes(), .wide = w, .cached = true };
         }
     }
-    return .{ .narrow = 0, .wide = bills_mlx.warmChunkPeakBytes(cfg, kv_bits, rows), .cached = false };
+    return .{ .narrow = 0, .wide = bills_policy.warmChunkPeakBytes(cfg, kv_bits, rows), .cached = false };
 }
 
 /// Static-bill Cooler admission: closed-form ledger terms + D97 cached envelope or pre-load analytical arena bound.
@@ -1283,12 +1282,12 @@ fn sizeOffLedgerAdmission(
     report.request_points_bytes = 0;
 
     const base_weights = report.weights_and_slots_total_bytes +| report.kv_offload_slab_bytes;
-    const sizer_chunk: u32 = bills_mlx.billedPrefillChunk(
+    const sizer_chunk: u32 = bills_ledger.billedPrefillChunk(
         config,
         kv_bits,
         effective_budget,
         base_weights,
-        bills_mlx.sizerCtxKvBytes(config, kv_bits),
+        bills_ledger.sizerCtxKvBytes(config, kv_bits),
         0,
         0,
     );
@@ -1298,12 +1297,12 @@ fn sizeOffLedgerAdmission(
         .refused => 0,
     };
     const eval_chunk: u32 = if (chosen_chunk > 0) chosen_chunk else chunk_bounds.min;
-    const transient = bills_mlx.prefillTransientReserve(config, kv_bits, eval_chunk);
+    const transient = bills_policy.prefillTransientReserve(config, kv_bits, eval_chunk);
     report.wide_arena_bytes = transient;
     report.arena_total_bytes = transient;
     report.model_bill_bytes = base_weights +| transient;
 
-    const max_fits_raw = bills_mlx.memoryContextAtChunk(config, kv_bits, effective_budget, base_weights, eval_chunk);
+    const max_fits_raw = bills_ledger.memoryContextAtChunk(config, kv_bits, effective_budget, base_weights, eval_chunk);
     const room_for_kv = effective_budget -| report.model_bill_bytes;
     const max_fits_exact: u32 = if (per_tok == 0)
         report.window_tokens

@@ -4067,7 +4067,7 @@ test "dsv41 stream: the ssd budget a refused streamed load names is priced by th
     const dir = try stqDir();
     const model_parse = @import("../model_parse.zig");
     const model_load_streaming = @import("../model_load/streaming.zig");
-    const bills_mlx = @import("../billing/legacy_mlx.zig");
+    const bills_ledger = @import("../billing/ledger_plan.zig");
     const streaming_budget = @import("../billing/budget.zig");
     const io = std.Io.Threaded.global_single_threaded.io();
     var config = try model_parse.parseConfig(io, testing.allocator, dir);
@@ -4079,7 +4079,7 @@ test "dsv41 stream: the ssd budget a refused streamed load names is priced by th
     const resident = plan.split.trunk +| plan.split.mtp +| plan.split.vision;
     const planner = model_load_streaming.BudgetPlanner{ .io = io, .allocator = testing.allocator, .config = &applied, .model_dir = dir, .vision = false, .assistant = 0, .beside = 0, .mtp_on = false };
     // Planned again from the config the load applied, its own budget costs what the preflight billed.
-    try testing.expectEqual(bills_mlx.loadRequirementBytes(&applied, resident, false, 0), planner.needAt(budget).?);
+    try testing.expectEqual(bills_ledger.loadRequirementBytes(&applied, resident, false, 0), planner.needAt(budget).?);
     var b: u64 = 1;
     while (b < budget >> 30) : (b += 1) {
         const need = planner.needAt(b << 30) orelse continue;

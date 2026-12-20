@@ -17,7 +17,6 @@ const catalog_mod = @import("../checkpoint_catalog.zig");
 const cooler_side = @import("../cooler_side.zig");
 const bills_policy = @import("../billing/policy.zig");
 const bills_ledger = @import("../billing/ledger_plan.zig");
-const bills_mlx = @import("../billing/legacy_mlx.zig");
 const bills_machine = @import("../billing/machine.zig");
 const bills_refusal = @import("../billing/refusal.zig");
 const streaming_budget_mod = @import("../billing/budget.zig");
@@ -370,7 +369,7 @@ pub const BudgetPlanner = struct {
     /// The preflight's need at `budget_bytes` (the RAM default steps down by it); null where the planner refuses it.
     pub fn needAt(p: BudgetPlanner, budget_bytes: u64) ?u64 {
         const at = p.planAt(budget_bytes) orelse return null;
-        return bills_mlx.loadRequirementBytes(&at.config, at.resident +| p.beside, p.mtp_on, 0);
+        return bills_ledger.loadRequirementBytes(&at.config, at.resident +| p.beside, p.mtp_on, 0);
     }
 };
 
@@ -429,7 +428,7 @@ pub fn residentColdLoadBillBytes(io: std.Io, allocator: std.mem.Allocator, confi
         coldServingBillBytes(config, bill_fn)
     else
         0;
-    return bills_mlx.loadRequirementBytes(config, weights, mtp_on, context);
+    return bills_ledger.loadRequirementBytes(config, weights, mtp_on, context);
 }
 
 pub const StreamingBudgetRequest = struct {
@@ -731,7 +730,7 @@ test "Sushi quant memory production pack CPU header audit" {
     const all = try sushiResidentLoadBytes(io, a, path, &cfg, true, true);
     try testing.expect(all > vision);
     try testing.expect(vision > text);
-    try testing.expectEqual(bills_mlx.loadRequirementBytes(&cfg, all, true, 0), try residentColdLoadBillBytes(io, a, &cfg, path, true, true, null));
+    try testing.expectEqual(bills_ledger.loadRequirementBytes(&cfg, all, true, 0), try residentColdLoadBillBytes(io, a, &cfg, path, true, true, null));
 }
 
 test "every real streamed pack and source on this box plans a streamed load" {
@@ -1071,7 +1070,7 @@ fn syntheticQwenPackForSolverTest(io: std.Io, allocator: std.mem.Allocator, on_c
 }
 
 // Stays in the MLX/load tier because the legacy MLX arm (`on_cooler = false`) exercises
-// unpinned `bills_mlx.expertStreamingServingBytes` -> `computeMemoryContext` live GPU readings.
+// unpinned `bills_ledger.expertStreamingServingBytes` -> `computeMemoryContext` live GPU readings.
 test "solveMemoryBudgetForPack: zero gap between planner and all three checks across Cooler and legacy MLX, ctx-size, resident cap, and minimum floor" {
     try test_note.needArchs(&.{"qwen4"});
     const GiB: u64 = 1 << 30;
@@ -1170,7 +1169,7 @@ test "solveMemoryBudgetForPack: zero gap between planner and all three checks ac
                     ctx.err = e;
                     return;
                 };
-                const req = bills_mlx.loadRequirementBytes(&ev.config, ev.resident, false, 0);
+                const req = bills_ledger.loadRequirementBytes(&ev.config, ev.resident, false, 0);
                 testing.expect(!bills_machine.memInsufficientForLoad(ev.resident, B, req)) catch |e| {
                     ctx.err = e;
                     return;
@@ -1223,7 +1222,7 @@ test "solveMemoryBudgetForPack: zero gap between planner and all three checks ac
             .free = B_mid,
         };
         try testing.expect(streaming_budget_mod.expertCacheRefusal(&ctx_ev.config, ctx_ev.resident, readings_mid) == null);
-        try testing.expect(!bills_machine.memInsufficientForLoad(ctx_ev.resident, B_mid, bills_mlx.loadRequirementBytes(&ctx_ev.config, ctx_ev.resident, false, 0)));
+        try testing.expect(!bills_machine.memInsufficientForLoad(ctx_ev.resident, B_mid, bills_ledger.loadRequirementBytes(&ctx_ev.config, ctx_ev.resident, false, 0)));
 
         const at_text_min = streaming_budget_mod.memoryBudgetTenthsToBytes(min_tenths);
         const with_vis = try streaming_budget_mod.solveMemoryBudgetForPack(&pack, at_text_min, true, 0, false);
@@ -1288,7 +1287,7 @@ test "solveMemoryBudgetForPack: unpinned resident pack stays resident inside tig
             .free = tight_B,
         };
         try testing.expect(streaming_budget_mod.expertCacheRefusal(&unpinned.config, unpinned.resident, tight_readings) == null);
-        try testing.expect(!bills_machine.memInsufficientForLoad(unpinned.resident, tight_B, bills_mlx.loadRequirementBytes(&unpinned.config, unpinned.resident, false, 0)));
+        try testing.expect(!bills_machine.memInsufficientForLoad(unpinned.resident, tight_B, bills_ledger.loadRequirementBytes(&unpinned.config, unpinned.resident, false, 0)));
         var td_buf: [256]u8 = undefined;
         if (on_cooler) {
             const td = streaming_budget_mod.residentContextTradeDownLine(&td_buf, tight_tenths, tight_B, unpinned);

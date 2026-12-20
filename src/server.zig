@@ -68,7 +68,6 @@ const settings_api = @import("settings_api.zig");
 const bills = @import("billing/root.zig");
 const bills_policy = @import("billing/policy.zig");
 const bills_ledger = @import("billing/ledger_plan.zig");
-const bills_mlx = @import("billing/legacy_mlx.zig");
 const fast_model = @import("fast_model.zig");
 const flag_value = @import("flag_value.zig");
 const mcp_http_server = @import("mcp/http_server.zig");
@@ -426,7 +425,7 @@ pub fn serve(
         const ctx = model_settings.contextPick(runtime_state.shared().server_config.max_context_size, config.overrides.ctx);
         log.info("Context size: {d} tokens ({s})\n", .{ ctx.value, settings_resolve.sourceLabel(ctx.source, "--ctx-size") });
     } else {
-        const memory_ctx = bills_mlx.computeMemoryContext(config);
+        const memory_ctx = bills_ledger.computeMemoryContext(config);
         const memory_allows = bills_policy.safeAutoContext(memory_ctx);
         const rope_ctx = config.contextCap();
         if (config.defaultContext() > 0 and pinned == config.defaultContext()) {
@@ -882,7 +881,7 @@ fn mcpResolveLoadedModelHook(raw_ctx: ?*anyopaque, requested: ?[]const u8, out_i
     if (e.id.len == 0 or e.id.len > out_id_buf.len) return .model_not_loaded;
     @memcpy(out_id_buf[0..e.id.len], e.id);
     const max_ctx: ?u64 = if (e.config) |cfg| blk: {
-        const raw_len: u64 = @intCast(bills_mlx.getEffectiveContextLength(cfg));
+        const raw_len: u64 = @intCast(bills_ledger.getEffectiveContextLength(cfg));
         const capped = if (cfg.max_kv_tokens > 0)
             (if (raw_len > 0) @min(raw_len, cfg.max_kv_tokens) else cfg.max_kv_tokens)
         else
@@ -1581,7 +1580,7 @@ fn liveSessions(registry: *ModelRegistry, buf: *[2 * instr.MAX_SESSIONS]instr.Se
     for (buf[0..n]) |*s| {
         const entry = registry.peekLocked(s.model()) orelse continue;
         if (entry.state != .ready) continue;
-        if (entry.config) |cfg| s.context_length = bills_mlx.getEffectiveContextLength(cfg);
+        if (entry.config) |cfg| s.context_length = bills_ledger.getEffectiveContextLength(cfg);
     }
     return buf[0..n];
 }
@@ -2659,7 +2658,7 @@ test "a streamed --vision load proves its largest image encode beside the budget
     defer cfg.deinit(std.testing.allocator);
     if (!arch_media.claimed(&cfg)) return;
     cfg.expert_streaming = true;
-    const kv = bills_mlx.expertStreamingPlannedKvBytes(&cfg);
+    const kv = bills_ledger.expertStreamingPlannedKvBytes(&cfg);
     try std.testing.expectEqual(kv, streaming_budget.expertStreamingBesideBudgetBytes(&cfg));
     cfg.expert_vision_encode_bytes = arch_media.largestImageEncodeBytes(&cfg);
     try std.testing.expect(cfg.expert_vision_encode_bytes > 0);

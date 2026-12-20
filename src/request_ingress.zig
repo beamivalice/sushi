@@ -8,7 +8,7 @@
 //! below L7 (`http`, `http_conn`, `request_{model,parse,fields,arm,policy,media,admission}`,
 //! `generation_stream`) and is imported by the L8 API surfaces.
 const std = @import("std");
-const bills_mlx = @import("billing/legacy_mlx.zig");
+const bills_ledger = @import("billing/ledger_plan.zig");
 const bills_policy = @import("billing/policy.zig");
 const chat_mod = @import("chat.zig");
 const decode_constraints = @import("text/decode_constraints.zig");
@@ -430,7 +430,7 @@ pub fn admitAndArm(
     out.deinit(allocator);
     out.* = .{};
 
-    const effective_ctx = bills_mlx.getEffectiveContextLength(params.config);
+    const effective_ctx = bills_ledger.getEffectiveContextLength(params.config);
     out.effective_ctx = effective_ctx;
 
     if (params.messages) |msgs| {
