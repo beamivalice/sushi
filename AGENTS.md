@@ -92,7 +92,7 @@ doc for the area before changing it, and update it in the same landing. A doc ab
 | [docs/qwen4-perf.md](docs/qwen4-perf.md) | Qwen tok/s: decode/MTP ladders, GDN/QSA/HC kernel A/Bs |
 | [docs/qwen4-kld.md](docs/qwen4-kld.md) | Qwen KLD of every served pack |
 | [docs/qwen4-qsa-long-context.md](docs/qwen4-qsa-long-context.md) | QSA arms, indexer, long-context admission and bills |
-| [docs/dsv41-arch.md](docs/dsv41-arch.md) | DeepSeek-V4.1: geometry, Cooler forward, Engram, DSpark, STQ, prefix cache, images |
+| [docs/dsv41-arch.md](docs/dsv41-arch.md) | DeepSeek-V4.1: geometry, Cooler forward, Engram, DSpark, STQ, `--record-expert-usage`/`--expert-usage-ranking`, prefix cache, images |
 | [docs/dsv41-memory.md](docs/dsv41-memory.md) | DeepSeek-V4.1 ledger, per-layer cache split, 1M-token state, resident load |
 | [docs/dsv41-memory-plan.md](docs/dsv41-memory-plan.md) | DeepSeek-V4.1 phase-aware memory plan: what landed, what was dropped |
 | [docs/dsv41-64gb-mac.md](docs/dsv41-64gb-mac.md) | DeepSeek-V4.1 STQ 2.7bpw on 48/64/96 GB Macs (Samuel Reed's guide) |

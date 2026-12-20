@@ -929,6 +929,15 @@ pub fn residentLayer(ctx: MoeCtx, li: usize) bool {
     return if (hk.all_resident) |ar| ar(hk.ctx) else false;
 }
 
+/// Whether the experts hook records every route's picks (`--record-expert-usage`).
+pub fn recordsRoutes(ctx: MoeCtx) bool {
+    const hk = switch (ctx.experts.*) {
+        .hook => |hk| hk,
+        .resident => return false,
+    };
+    return if (hk.records_routes) |f| f(hk.ctx) else false;
+}
+
 /// Whether the layer's routed chain, queued from the cache map or mapped on a resident layer, writes the new
 /// hyper-connection stream itself: a trellis layer of the backbone at decode width, where `hcExpand` is the kernel and
 /// nothing reads the sum.

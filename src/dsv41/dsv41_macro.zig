@@ -272,6 +272,17 @@ pub fn canRun(m: *const Model, n: usize, vision: ?dsv41_model.VisionRows, engine
     return true;
 }
 
+/// `--record-expert-usage`: the picks and router weights of one prefill sub-batch of layer `li`, read from the
+/// buffers its router filled. A failed read never fails the prefill and leaves no error latched.
+fn recordSub(engine: *expert_stream.Engine, li: usize, experts: u32, sb: *const MacroSub, top_k: usize) void {
+    const had = mlx.errorPending();
+    defer mlx.dropLatchedErrorUnless(had);
+    const n = sb.len * top_k;
+    const ids = sc_mod.hostResultI32(sb.idx_buf.?, experts) catch return;
+    const ws: ?[]const f32 = if (sc_mod.hostResultF32(sb.wts_buf.?)) |w| w[0..n] else |_| null;
+    engine.notePicksI32(@intCast(li), ids[0..n], ws);
+}
+
 const MacroSub = struct {
     off: usize,
     len: usize,
@@ -740,6 +751,10 @@ pub fn runWithAhead(m: *Model, ids: []const u32, vision: ?dsv41_model.VisionRows
         };
         const expert_to_slot: ?[]const u16 = if (prepared_opt) |*pr| pr.remapped else null;
         ssd_wait_ns += @intCast(@max(@as(i96, 0), t_ssd.untilNow(io, .boot).nanoseconds));
+
+        if (engine.usage_recorder != null and plan.session.mode != .dry) {
+            for (subs) |*sb| recordSub(engine, li, c.experts, sb, top_k);
+        }
 
         // Sub-Phase C: Routed MoE + hcExpand across `k = 0..K-1` against the pinned bank (no extra SSD I/O).
         // When `moe_batch_max > sub_max`, merges consecutive sub-batches into one `stqRoutedEarly` call.

@@ -601,6 +601,9 @@ fn acceptLoop(allocator: std.mem.Allocator, io: std.Io, listener: ?*std.Io.net.S
         // reads tokens via `slot.waitNext`, and writes the response.
         spawnConnection(allocator, io, accepted_stream);
     }
+    // `--record-expert-usage`: the serve loop ended, so write every live session recording where it
+    // stands even if no unload runs before the process exits.
+    @import("expert_usage_record.zig").flushAll();
 }
 
 /// Concurrent HTTP connection thread cap. Scales above `DEFAULT_MAX_CONN_THREADS`

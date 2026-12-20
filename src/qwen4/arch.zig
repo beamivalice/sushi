@@ -523,7 +523,7 @@ pub const cache_bias_scale: @import("../model_settings.zig").CacheBiasScale = .{
 /// with per-layer router-gap auto calibration at every named preset (`low|medium|high|max`).
 pub fn expertStream(config: *const Config) admission.ExpertStreamTraits {
     const bf16 = config.expert_layout == .bf16_fused or config.expert_layout == .bf16_individual;
-    return .{ .drop_expert = !bf16, .stq_experts = !bf16, .cache_bias = true, .cache_bias_auto = true };
+    return .{ .drop_expert = !bf16, .stq_experts = !bf16, .cache_bias = true, .cache_bias_auto = true, .usage_ranking = config.expert_layout == .exl3_k4 };
 }
 
 pub const memory_bill = struct {

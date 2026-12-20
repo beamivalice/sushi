@@ -529,6 +529,28 @@ pub fn tryParseLaunchArgs(
                         return .{ .refused = ParseDiagnostic.fmt(.bad_value, "--expert-cache-bias: expected off, low, medium, high, max, or a number from 0 to {d}, got '{s}'", .{ expert_plan.MAX_CACHE_BIAS, args[i] }) };
                     };
                 },
+                .record_expert_usage => {
+                    i += 1;
+                    if (args[i].len == 0) {
+                        return .{ .refused = ParseDiagnostic.fmt(.bad_value, "--record-expert-usage: expected a recording name, a file prefix or a directory ending in '/'; got ''", .{}) };
+                    }
+                    model_mod.record_expert_usage = args[i];
+                },
+                .expert_usage_ranking => {
+                    i += 1;
+                    if (args[i].len == 0) {
+                        return .{ .refused = ParseDiagnostic.fmt(.bad_value, "--expert-usage-ranking: expected a recording name, a recorded usage file or a pack's expert_usage.json; got ''", .{}) };
+                    }
+                    model_mod.expert_usage_ranking = args[i];
+                },
+                .expert_usage_allround => {
+                    i += 1;
+                    const pct = flag_value.parseDigits(u8, args[i]) orelse 0;
+                    if (pct < 1 or pct > 99) {
+                        return .{ .refused = ParseDiagnostic.fmt(.bad_value, "--expert-usage-allround: expected a coverage floor percent 1..99; got '{s}'", .{args[i]}) };
+                    }
+                    model_mod.expert_usage_allround = pct;
+                },
                 .prefill_decode_share => {
                     i += 1;
                     out.decode_share_flag = args[i];
@@ -757,6 +779,9 @@ pub fn tryValidateAndFinalize(
             bills_refusal.formatTenthsGb(&wbuf, eff_w_tenths),
             bills_refusal.formatTenthsGb(&mbuf, parsed.memory_budget_tenths),
         }) };
+    }
+    if (model_mod.expert_usage_allround != 0 and model_mod.expert_usage_ranking.len == 0) {
+        return .{ .refused = ParseDiagnostic.fmt(.conflict, "--expert-usage-allround needs --expert-usage-ranking <name|path>: the recording its team is formed from", .{}) };
     }
     if (apiKeyStrictRefusal(server_state.g_api_key_strict, server_state.g_api_key orelse server_state.g_admin_key)) |why| {
         return .{ .refused = ParseDiagnostic.fmt(.conflict, "{s}", .{why}) };

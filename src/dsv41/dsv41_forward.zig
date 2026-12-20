@@ -904,7 +904,8 @@ fn passLayerRowsWithAnchor(m: *Model, ps: []Pass, joined: *Shared, li: usize, ro
 
     // Resident layer following unresolved streamed layer(s): queue resident `li` speculatively behind `li - 1`
     // without draining the GPU queue, then settle `li - 1` (rebuilding `li` and re-pinning `anchor_x` on miss).
-    if (!on and is_resident and !rows.spec_ring.isEmpty()) {
+    // A recording session settles first instead: a rebuilt layer would count its picks twice.
+    if (!on and is_resident and !rows.spec_ring.isEmpty() and !moe_mod.recordsRoutes(mctx)) {
         if (rows.spec_ring.len > 1) try drainSpecRingRowsTo(m, ps, joined, rows, total_rows, 1);
         rows.spec_gate.noteResident();
         if (rows.spec_ring.isEmpty()) {

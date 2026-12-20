@@ -52,6 +52,9 @@ pub fn parseConfig(io: std.Io, allocator: std.mem.Allocator, model_dir: []const 
     config.overrides.weight_budget_tenths = 0;
     config.gdn_state_f32 = model.qwen_gdn_f32;
     config.drop_expert = model.drop_expert;
+    config.record_expert_usage = model.record_expert_usage;
+    config.expert_usage_ranking = model.expert_usage_ranking;
+    config.expert_usage_allround = model.expert_usage_allround;
     config.ssd_prefetch = model.ssd_prefetch;
     config.engram_flags = model.engram_flags;
     config.engram_env = @import("engram_store.zig").envOverrides();

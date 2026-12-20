@@ -941,6 +941,10 @@ pub const ExpertStreamTraits = struct {
     cache_bias: bool = false,
     /// The router samples decode-width score gaps for `--expert-cache-bias auto` calibration.
     cache_bias_auto: bool = false,
+    /// `--record-expert-usage` counts every route of this pack: each streamed and resident layer reports its picks.
+    usage_record: bool = false,
+    /// `--expert-usage-ranking` and `--expert-usage-allround` rank this pack's warm preload (rate-grouped layers).
+    usage_ranking: bool = false,
 };
 
 /// Bytes a load keeps resident beside the trunk that only the arch knows of, streamed or resident; 0 where it has none.
@@ -1021,16 +1025,16 @@ test "a streamed MTP head is an arch's own declaration, and the refusal names th
 test "expert-stream traits per model type and layout" {
     const T = ExpertStreamTraits;
     const rows = [_]struct { model_type: []const u8, layout: @TypeOf(@as(model.ModelConfig, .{}).expert_layout), want: T }{
-        .{ .model_type = "deepseek_v41", .layout = .exl3_k4, .want = .{ .drop_expert = true, .prefetch = true, .tile_major = true, .cache_bias = true, .cache_bias_auto = true } },
+        .{ .model_type = "deepseek_v41", .layout = .exl3_k4, .want = .{ .drop_expert = true, .prefetch = true, .tile_major = true, .cache_bias = true, .cache_bias_auto = true, .usage_record = true, .usage_ranking = true } },
         .{ .model_type = "deepseek_v41", .layout = .mxfp4_w123, .want = .{ .drop_expert = true, .prefetch = true, .tile_major = false, .cache_bias = false } },
         .{ .model_type = "hy_v4_flash", .layout = .exl3_k4, .want = .{ .prefetch = true, .stq_experts = true, .tile_major = true, .cache_bias = true } },
         .{ .model_type = "hy_v4_flash", .layout = .bf16_fused, .want = .{ .prefetch = true, .cache_bias = false } },
         .{ .model_type = "step5_vl", .layout = .exl3_k4, .want = .{ .prefetch = true, .stq_experts = true, .tile_major = true, .cache_bias = true } },
         .{ .model_type = "step5_vl", .layout = .bf16_split, .want = .{ .prefetch = true, .cache_bias = true } },
         .{ .model_type = "glm5_next", .layout = .exl3_k4, .want = .{} },
-        .{ .model_type = "qwen4_exp", .layout = .exl3_k4, .want = .{ .drop_expert = true, .stq_experts = true, .cache_bias = true, .cache_bias_auto = true } },
+        .{ .model_type = "qwen4_exp", .layout = .exl3_k4, .want = .{ .drop_expert = true, .stq_experts = true, .cache_bias = true, .cache_bias_auto = true, .usage_ranking = true } },
         .{ .model_type = "qwen4_exp", .layout = .bf16_fused, .want = .{ .cache_bias = true, .cache_bias_auto = true } },
-        .{ .model_type = "qwen4_moe", .layout = .exl3_k4, .want = .{ .drop_expert = true, .stq_experts = true, .cache_bias = true, .cache_bias_auto = true } },
+        .{ .model_type = "qwen4_moe", .layout = .exl3_k4, .want = .{ .drop_expert = true, .stq_experts = true, .cache_bias = true, .cache_bias_auto = true, .usage_ranking = true } },
         .{ .model_type = "qwen4_moe", .layout = .quantized_split, .want = .{ .drop_expert = true, .stq_experts = true, .cache_bias = true, .cache_bias_auto = true } },
         .{ .model_type = "qwen4_moe", .layout = .bf16_fused, .want = .{ .cache_bias = true, .cache_bias_auto = true } },
         .{ .model_type = "mistral5", .layout = .mxfp4_w12, .want = .{ .cache_bias = true, .cache_bias_auto = true } },

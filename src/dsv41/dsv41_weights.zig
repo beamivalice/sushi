@@ -597,6 +597,9 @@ pub const Experts = union(enum) {
         /// Whether layer `layer`'s experts are all resident on GPU (skipping CPU `idswait` and host routing).
         /// Null: defaults to `slot_map(ctx, layer, false) != null` or `all_resident(ctx)`.
         layer_resident: ?*const fn (ctx: *anyopaque, layer: usize) bool = null,
+        /// Whether the hook counts each route's picks (`--record-expert-usage`): a resident layer is then built only
+        /// after the streamed layers before it settle, so a rolled-back speculative build never counts twice.
+        records_routes: ?*const fn (ctx: *anyopaque) bool = null,
         /// The layer's pick-score penalty (`--expert-cache-bias`), f32 `[experts]`, added to the router's bias at decode
         /// widths. Null leaves the pick exact.
         penalty: ?*const fn (ctx: *anyopaque, layer: usize) anyerror!?A = null,

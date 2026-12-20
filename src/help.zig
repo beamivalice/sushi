@@ -346,6 +346,56 @@ const shared =
     \\                        ~/.sushi/cache/bias-auto/, and clamps to [0.25x, 3x]
     \\                        of the preset mean (DSv4.1: 0.35/0.70/1.10/1.50);
     \\                        switching presets reuses cached ratios immediately.
+    \\  --record-expert-usage <name|path>
+    \\                      DeepSeek-V4.1 STQ packs: count the experts the
+    \\                        router picks during this prompting session, per
+    \\                        layer, and write two recordings. A bare <name>
+    \\                        records under ~/.sushi/expert-usage/<name>, so
+    \\                        --expert-usage-ranking <name> finds it again —
+    \\                        name one per domain (coding, reasoning). A path
+    \\                        (with a '/') records beside it: <path>.usage.json
+    \\                        — the ranking, in the pack's expert_usage.json
+    \\                        shape, usable as a drop list or a warm ranking —
+    \\                        and <path>.detail.json — per layer the pick
+    \\                        counts, summed router weights, most-used-first
+    \\                        rank and coverage curve, the data to name the
+    \\                        all-round experts for a given budget. A recording
+    \\                        is never consumed: reloads and later sessions
+    \\                        accumulate onto it, and the files are rewritten
+    \\                        every 1M picks and at unload. One recording
+    \\                        belongs to one model: another model's recording
+    \\                        is never overwritten, the load runs without
+    \\                        recording.
+    \\  --expert-usage-ranking <name|path>
+    \\                      DeepSeek-V4.1 and Qwen 4 STQ streamed loads: rank the
+    \\                        warm resident experts from
+    \\                        this recording — a name given to
+    \\                        --record-expert-usage, or a path to its
+    \\                        .usage.json or .detail.json (or any
+    \\                        expert_usage.json) — instead of the pack's
+    \\                        calibration-tuned list. Each layer starts its
+    \\                        cache holding the top n experts of the recorded
+    \\                        ranking, n what --memory-budget-gb keeps warm per
+    \\                        layer, so a session's own traffic — a coding
+    \\                        session touches fewer experts than a calibration
+    \\                        corpus — lets a big model run on a smaller
+    \\                        budget. The recording stays whole: any number of
+    \\                        loads can rank from it.
+    \\  --expert-usage-allround <pct>
+    \\                      Streamed loads, together with --expert-usage-ranking
+    \\                        <name|path>: form each pool's warm team all-round
+    \\                        instead of taking its top experts by pick count
+    \\                        alone. The weakness floor comes first — the fewest
+    \\                        most-used experts holding <pct> (1..99) of the
+    \\                        pool's recorded picks — and the pool's remaining
+    \\                        slots go to the experts carrying the most recorded
+    \\                        router weight, best-of specialists a plain count
+    \\                        ranking leaves out, so the team both keeps the
+    \\                        session's traffic in cache in most cases and
+    \\                        covers its heavy routes. Needs the recording's
+    \\                        router weight sums (every --record-expert-usage
+    \\                        recording has them; a calibration list does not,
+    \\                        and the load warns and keeps the plain ranking).
     \\  --memory-budget-gb <n[.d]>
     \\                      Total RAM budget (GiB, up to 1 decimal digit, e.g. 46
     \\                        or 45.5) for streaming routed experts from SSD

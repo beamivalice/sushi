@@ -188,6 +188,10 @@ pub fn BulkFor(comptime Engine: type) type {
                 return;
             }
             if (self.warm_usage) |u| {
+                if (self.warm_values) |v| {
+                    try plan_mod.allroundWarm(self.allocator, out, gl.groups, &gl.slots, u.counts[routed], v[routed], self.usage_allround, self.geometry.drop, layer_index);
+                    if (out.items.len != 0) return;
+                }
                 try plan_mod.rankedWarm(self.allocator, out, gl.groups, &gl.slots, u.counts[routed], self.geometry.drop, layer_index);
                 if (out.items.len != 0) return;
             }

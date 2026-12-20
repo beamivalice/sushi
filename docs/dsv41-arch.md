@@ -185,6 +185,42 @@ Packs carrying `expert_quant` and `trunk_quant` ([pack-format](pack-format.md#ds
 
 Uses the pack's `expert_usage.json` (`src/expert_usage.zig`, [pack-format](pack-format.md#expert-usage)) to drop the `n` least-used routed experts per backbone layer (`n` a multiple of 8 to align with the 8-expert router threadgroup; `0` = off). Dropped experts receive `-inf` in `gate_bias` (and `gate_bias_vl`), are never loaded, billed, or cached, and never empty a rate group (retaining the group's most-used expert if needed, or refusing with `DropEmptiesRateGroup`). DSpark stage experts are never dropped. `sushi kld compare --drop-expert n` scores pruned students; `capture` refuses it.
 
+<a id="expert-usage-session"></a>
+## Session expert-usage recording (`--record-expert-usage`, `--expert-usage-ranking`, `--expert-usage-allround`)
+
+A pack's `expert_usage.json` is a calibration corpus's list. `--record-expert-usage <name|path>` counts the experts the
+routers pick during a prompting session instead: every route a streamed layer resolves on the host
+(`dsv41_stream.recordPicks`), every layer of a macro prefill (`dsv41_macro.recordSub`), and each resident layer, read
+back once per forward in the router's own dtype (`recordResidentPicks`) while recording. A recording load never
+overlaps resident speculative layers, so a pick is counted once. A live-mode load issues no unplanned GPU kernel for it.
+Gate: DeepSeek-V4.1 STQ packs record (`ExpertStreamTraits.usage_record`); DeepSeek-V4.1 and Qwen 4 STQ packs rank
+(`usage_ranking`); every other pack refuses the flag by name (`arch/flags.zig`).
+
+`--drop-expert` reads only `<model_dir>/expert_usage.json`; a session recording feeds it by being copied there.
+
+A value names a recording by one rule (`expert_usage_record.locate`): no `/` is a name under
+`~/.sushi/expert-usage/`, a directory (existing, or ending in `/`) holds `expert_usage_session`, any other path is
+the prefix, and a `.usage.json` or `.detail.json` suffix names its own session. The session writes two files:
+
+- `<prefix>.usage.json`: per layer the pick counts, in the pack's `expert_usage.json` shape.
+- `<prefix>.detail.json`: per layer the counts, the summed router weights per expert, `ranked` (ids most-used-first,
+  ties by id) and `coverage` (the share of the layer's picks the first i of `ranked` held).
+
+Both are written every 1M picks, at unload and at server shutdown, off the inference thread, atomically through a
+per-write temp name. A recording accumulates across reloads; one it cannot read whole (another model's shape, a
+corrupt or over-size file) is never overwritten, the load runs without recording, and two live recorders never share one.
+A recording's counts are `u64` and its totals saturate; a reader takes at most 16 MiB and refuses a wrong `version`,
+a non-integer or negative count, and a non-finite weight.
+
+`--expert-usage-ranking <name|path>` ranks the warm preload from a recording (either file, or any `expert_usage.json`)
+in place of the pack's list: `warmCache` starts each rate-group pool holding the top n experts (`expert_plan.rankedWarm`),
+n what `--memory-budget-gb` keeps warm per layer. A ranking that does not fit the model falls back to the pack's list
+with a warning. `--expert-usage-allround <pct>` (needs the ranking) fills the floor first, the fewest most-used experts
+holding `pct` of the pool's picks, then the heaviest recorded router weights, placed so the LRU evicts the weakest
+first (`expert_plan.allroundWarm`); a ranking without weight sums warns and keeps the plain ranking.
+Proof: `-Dtest-filter="expert usage record"` (host) pins the shapes, accumulation, naming, refusals, concurrency
+and allocation failure at every step.
+
 <a id="prefix-cache"></a>
 ## Prefix cache
 

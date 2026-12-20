@@ -30,6 +30,24 @@ pub fn parseQwenGdn(value: []const u8) ?bool {
 /// `parseConfig` copies it into every load's config.
 pub var drop_expert: u16 = 0;
 
+/// `--record-expert-usage <path>`: where a session's routed-expert recording writes ("" = off). A launch
+/// decision like `--drop-expert`: `parseConfig` copies it into every load's config. The engine counts the
+/// picks every streamed layer resolves on the host and writes `<path>.usage.json` (the ranking, an
+/// `expert_usage.json` of the session) and `<path>.detail.json` (the data to pick the all-round experts
+/// for any budget) during the session and at unload.
+pub var record_expert_usage: []const u8 = "";
+
+/// `--expert-usage-ranking <path>`: an expert-use recording (a session's `.usage.json` or any
+/// `expert_usage.json`) that ranks the streamed warm preload, in place of the pack's KLD-tuned list: the
+/// load starts from each layer's top n experts, n what `--memory-budget-gb` keeps resident per layer.
+pub var expert_usage_ranking: []const u8 = "";
+
+/// `--expert-usage-allround <pct>`: alongside `--expert-usage-ranking`, form each streamed pool's warm team
+/// all-round instead of by pick count alone: the fewest most-used experts holding `pct` of the pool's recorded
+/// picks (the weakness floor), then its rest filled with the experts carrying the most recorded router weight
+/// (the quality team). 0 = off; needs a `--record-expert-usage` recording, which carries the router weights.
+pub var expert_usage_allround: u8 = 0;
+
 /// `--ssd-prefetch`: the percent of the SSD's read rate the expert prefetch may spend; null = not given.
 pub var ssd_prefetch: ?u8 = null;
 pub var engram_flags: flag_value.TableCacheFlags = .{};
@@ -403,6 +421,12 @@ pub const ModelConfig = struct {
     expert_cache_bytes: u64 = 0,
     /// `--drop-expert`: routed experts a layer that are never loaded or picked.
     drop_expert: u16 = 0,
+    /// `--record-expert-usage <path>`: count this session's routed picks and write its recording ("" = off).
+    record_expert_usage: []const u8 = "",
+    /// `--expert-usage-ranking <path>`: rank this load's resident warm from a recording ("" = the pack's list).
+    expert_usage_ranking: []const u8 = "",
+    /// `--expert-usage-allround <pct>`: warm-team coverage floor percent over the recorded picks (0 = off).
+    expert_usage_allround: u8 = 0,
     engram_flags: flag_value.TableCacheFlags = .{},
     engram_env: engram_store.EnvOverrides = .{},
 

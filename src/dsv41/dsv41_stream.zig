@@ -241,6 +241,42 @@ pub const StqStream = struct {
         self.bad.deinit(self.engine.allocator);
     }
 
+    /// `--record-expert-usage`: the picks this host route resolved and the router weight of each. The router pass
+    /// that wrote `idx` wrote `wts`, which the host has already waited for. A failed read never fails the forward and
+    /// leaves no error latched for the next op.
+    fn recordPicks(self: *StqStream, layer: usize, picks: []const u16, wts: A) void {
+        if (self.engine.usage_recorder == null) return;
+        if (plan_api.session.mode == .dry) return;
+        const had = mlx.errorPending();
+        defer mlx.dropLatchedErrorUnless(had);
+        const ws: ?[]const f32 = sc_mod.hostResultF32Async(wts) catch null;
+        self.engine.notePicks(@intCast(layer), picks, ws);
+    }
+
+    /// `--record-expert-usage` on a layer this load keeps fully resident: the GPU maps the picks itself, so a
+    /// recording session reads the route back once here, in the array's own dtype so no kernel is dispatched beside
+    /// the plan. The wait on the router is the recording's cost; a failed read never fails the forward.
+    fn recordResidentPicks(self: *StqStream, layer: usize, idx: A, wts: A) void {
+        if (self.engine.usage_recorder == null) return;
+        if (plan_api.session.mode == .dry) return;
+        const had = mlx.errorPending();
+        defer mlx.dropLatchedErrorUnless(had);
+        const below: u32 = @intCast(self.cfg.experts);
+        const ids: []const i32 = switch (mlx.mlx_array_dtype(idx)) {
+            .int32 => sc_mod.hostResultI32Async(idx, below) catch return,
+            .uint32 => @ptrCast(sc_mod.hostResultU32Async(idx, below) catch return),
+            else => return,
+        };
+        const host = self.fillPicks(self.engine.allocator, ids) catch return;
+        self.recordPicks(layer, host, wts);
+    }
+
+    /// Whether a session recording is on, so the model builds a resident layer only behind settled routes.
+    fn recordsOpaque(ctx: *anyopaque) bool {
+        const self: *StqStream = @ptrCast(@alignCast(ctx));
+        return self.engine.usage_recorder != null;
+    }
+
     fn fillPicks(self: *StqStream, gpa: std.mem.Allocator, ids: []const i32) ![]u16 {
         const host = try scratch(u16, &self.picks, gpa, ids.len);
         var i: usize = 0;
@@ -552,7 +588,7 @@ pub const StqStream = struct {
             .can = canQueue,
             .queue = queueOpaque,
             .settle = settleOpaque,
-        }, .penalty = penaltyOpaque, .penalty_host = penaltyHostOpaque, .has_penalty = hasPenaltyOpaque, .tight_residency = tightResidencyOpaque, .prefetch_penalty = prefetchPenaltyOpaque, .fix_spec = fixSpecOpaque, .all_resident = allResident, .layer_resident = layerResident, .gap_sample = gapSampleOpaque, .gap_sample_active = gapSampleActiveOpaque };
+        }, .penalty = penaltyOpaque, .penalty_host = penaltyHostOpaque, .has_penalty = hasPenaltyOpaque, .tight_residency = tightResidencyOpaque, .prefetch_penalty = prefetchPenaltyOpaque, .fix_spec = fixSpecOpaque, .all_resident = allResident, .layer_resident = layerResident, .records_routes = recordsOpaque, .gap_sample = gapSampleOpaque, .gap_sample_active = gapSampleActiveOpaque };
     }
 
     fn warmBanks(ctx: *anyopaque, model_ctx: *const anyopaque) anyerror!void {
@@ -674,6 +710,7 @@ pub const StqStream = struct {
         var clock = expert_metrics.Clock.init();
         const ids = try sc_mod.hostResultI32Async(idx, @intCast(self.cfg.experts));
         const host = try self.fillPicks(gpa, ids);
+        self.recordPicks(layer, host, wts);
         const dry = plan_api.session.mode == .dry;
         var prepared = if (dry) blk: {
             const missed = plan_api.choose(@src(), bool, false);
@@ -796,6 +833,7 @@ pub const StqStream = struct {
         if (!mlx.streamIsGpu(sc.s)) return error.Dsv41StreamRequiresGpu;
         // A resident layer maps the picks to slots on the GPU: no host read, so the forward is never stalled on one.
         if (self.engine.residentRoute(@intCast(layer))) |rr| {
+            self.recordResidentPicks(layer, idx, wts);
             const local = if (local_in.ctx != null) local_in else try sc.take(rr.map, try sc.astype(idx, .int32), 0);
             return moe_mod.stqRouted(sc, self.cfg.expert_dec.?, @intFromFloat(self.cfg.swiglu_limit), self.activeBank(layer, rr.bank), x, local, wts, shared);
         }
@@ -827,6 +865,7 @@ pub const StqStream = struct {
         const dry = plan_api.session.mode == .dry;
         if (!dry) self.engine.noteRoute(@intCast(layer), false, .{ .ids_wait_ns = clock.lap() });
         const host = try self.fillPicks(gpa, ids);
+        self.recordPicks(layer, host, wts);
         if (scores) |sv| {
             const svals = if (wide) try sc_mod.hostResultF32(sv) else try sc_mod.hostResultF32Async(sv);
             if (!dry) _ = try self.engine.swapGroupedMisses(@intCast(layer), host, svals, tolerance, @intCast(mlx.getShape(idx)[1]));

@@ -2464,3 +2464,44 @@ test "dual budget CLI: --weight-budget-gb parses, composes with --memory-budget-
     try testing.expectEqualStrings("40", model_settings.launch_locks.model("ssd_budget_gb").?.text());
     try testing.expectEqualStrings("--ssd-budget-gb 40", model_settings.launch_locks.model("weight_budget_gb").?.text());
 }
+
+test "expert usage CLI: the three flags borrow their value, take plain digits, and allround needs a ranking" {
+    const cli_flags = @import("cli_flags.zig");
+    const model_mod = @import("model.zig");
+    const a = testing.allocator;
+    const io = testing.io;
+    const saved = .{ model_mod.record_expert_usage, model_mod.expert_usage_ranking, model_mod.expert_usage_allround };
+    defer {
+        model_mod.record_expert_usage, model_mod.expert_usage_ranking, model_mod.expert_usage_allround = saved;
+    }
+    const base_ctx: cli_flags.ValidationContext = .{ .in_process = false, .has_run_model_dir = false, .use_default_models_root = false };
+
+    // The value is the argument itself: nothing is duplicated, so a repeated flag leaks nothing.
+    const args = [_][]const u8{ "sushi", "--model", "/m", "--serve", "--record-expert-usage", "coding", "--record-expert-usage", "again", "--expert-usage-ranking", "coding", "--expert-usage-allround", "90" };
+    var p = cli_flags.tryParseLaunchArgs(a, io, &args, 1).ok;
+    try testing.expectEqual(args[7].ptr, model_mod.record_expert_usage.ptr);
+    try testing.expectEqual(args[9].ptr, model_mod.expert_usage_ranking.ptr);
+    try testing.expectEqual(@as(u8, 90), model_mod.expert_usage_allround);
+    try testing.expect(cli_flags.tryValidateAndFinalize(a, io, &p, base_ctx) == .ok);
+
+    // A percent is 1..99 in plain digits: no sign, separator or empty value.
+    for ([_][]const u8{ "0", "100", "+50", "5_0", "-5", "", "abc", "256" }) |bad| {
+        const r = cli_flags.tryParseLaunchArgs(a, io, &.{ "sushi", "--expert-usage-allround", bad }, 1);
+        try testing.expect(r == .refused);
+        try testing.expectEqual(cli_flags.ParseDiagnostic.Kind.bad_value, r.refused.kind);
+        try testing.expect(std.mem.indexOf(u8, r.refused.message(), "--expert-usage-allround") != null);
+    }
+    for ([_][]const u8{ "--record-expert-usage", "--expert-usage-ranking" }) |flag| {
+        const r = cli_flags.tryParseLaunchArgs(a, io, &.{ "sushi", flag, "" }, 1);
+        try testing.expect(r == .refused);
+    }
+
+    // The allround team is formed from a ranking recording: without one the launch is refused.
+    model_mod.expert_usage_ranking = "";
+    model_mod.expert_usage_allround = 0;
+    var lone = cli_flags.tryParseLaunchArgs(a, io, &.{ "sushi", "--model", "/m", "--serve", "--expert-usage-allround", "50" }, 1).ok;
+    const v = cli_flags.tryValidateAndFinalize(a, io, &lone, base_ctx);
+    try testing.expect(v == .refused);
+    try testing.expectEqual(cli_flags.ParseDiagnostic.Kind.conflict, v.refused.kind);
+    try testing.expect(std.mem.indexOf(u8, v.refused.message(), "--expert-usage-ranking") != null);
+}

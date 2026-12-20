@@ -401,6 +401,82 @@ pub fn rankedWarm(allocator: std.mem.Allocator, out: *std.ArrayList(u16), groups
     }
 }
 
+/// `--expert-usage-allround <pct>`: each pool's all-round warm team instead of the plain top counts. The
+/// weakness floor comes first — the fewest most-used experts holding `floor_pct` of the pool's recorded picks,
+/// so the cache holds most of what the session actually routes — and the pool's rest goes to the experts the
+/// session weighted heaviest (`values`, the recorded router-mass sums), the best-of specialists a pure count
+/// ranking would leave out. Ties by count then id. The cache evicts the first slice entry first, so each pool appends
+/// its specialists by rising weight, then its floor by rising count: the floor, the share of traffic the cache must
+/// hold, is the last to be evicted and the hottest floor expert ends the pool's LRU.
+pub fn allroundWarm(
+    allocator: std.mem.Allocator,
+    out: *std.ArrayList(u16),
+    groups: quant.LayerGroups,
+    slots: []const u32,
+    counts: []const u64,
+    values: []const f64,
+    floor_pct: u8,
+    drop: ?*const expert_usage.Drop,
+    layer: u16,
+) !void {
+    const ByCount = struct {
+        counts: []const u64,
+        lo: u16,
+        fn less(ctx: @This(), a: u16, b: u16) bool {
+            const ca = ctx.counts[ctx.lo + a];
+            const cb = ctx.counts[ctx.lo + b];
+            return if (ca != cb) ca > cb else a < b;
+        }
+    };
+    const ByValue = struct {
+        counts: []const u64,
+        values: []const f64,
+        lo: u16,
+        fn less(ctx: @This(), a: u16, b: u16) bool {
+            const va = ctx.values[ctx.lo + a];
+            const vb = ctx.values[ctx.lo + b];
+            if (va != vb) return va > vb;
+            const by_count = ByCount{ .counts = ctx.counts, .lo = ctx.lo };
+            return by_count.less(a, b);
+        }
+    };
+    for (0..groups.count) |g| {
+        const lo: u16 = @intCast(groups.base[g]);
+        const cap: usize = slots[g];
+        if (cap == 0) continue;
+        var pool = std.ArrayList(u16).empty;
+        defer pool.deinit(allocator);
+        // Counts come from a file: a u128 sum cannot overflow however many experts a layer has.
+        var total: u128 = 0;
+        for (0..groups.experts[g]) |off| {
+            if (drop) |d| if (d.isDropped(layer, lo + @as(u16, @intCast(off)))) continue;
+            try pool.append(allocator, @intCast(off));
+            total += counts[lo + off];
+        }
+        if (pool.items.len == 0) continue;
+        std.mem.sort(u16, pool.items, ByCount{ .counts = counts, .lo = lo }, ByCount.less);
+        const need: u128 = (total * @as(u128, floor_pct) + 99) / 100;
+        var floor: usize = 0;
+        var held: u128 = 0;
+        while (floor < pool.items.len and floor < cap and held < need) : (floor += 1) {
+            held += counts[lo + pool.items[floor]];
+        }
+        const rest = pool.items[floor..];
+        std.mem.sort(u16, rest, ByValue{ .counts = counts, .values = values, .lo = lo }, ByValue.less);
+        const fill = @min(rest.len, cap -| floor);
+        var j = fill;
+        while (j > 0) {
+            j -= 1;
+            try out.append(allocator, lo + rest[j]);
+        }
+        var i = floor;
+        while (i > 0) {
+            i -= 1;
+            try out.append(allocator, lo + pool.items[i]);
+        }
+    }
+}
+
 /// The experts an unranked rate-grouped layer preloads: lowest kept expert IDs per pool, capped at each pool's
 /// `slots[g]` and `target` total so no rate group overflows its pool.
 pub fn unrankedGroupedWarm(allocator: std.mem.Allocator, out: *std.ArrayList(u16), groups: quant.LayerGroups, slots: []const u32, target: usize, drop: ?*const expert_usage.Drop, layer: u16) !void {
@@ -1134,6 +1210,44 @@ test "the warm set of a rate-grouped layer is each pool's most used experts, lea
     defer out.deinit(t.allocator);
     try rankedWarm(t.allocator, &out, groups, &slots, &counts, null, 0);
     try t.expectEqualSlices(u16, &.{ 0, 1, 4, 5, 7 }, out.items);
+}
+
+test "the all-round warm team keeps each pool's coverage floor and fills its rest with the heaviest experts" {
+    const t = std.testing;
+    var groups: quant.LayerGroups = .{ .count = 1 };
+    groups.experts[0] = 6;
+    var slots: [quant.rate_group_limit]u32 = @splat(0);
+    slots[0] = 3;
+    // Picks: e0 50, e1 40, e2 4, e3 3, e4 2, e5 1 - of 100, a 60% floor is {e0, e1}.
+    const counts = [_]u64{ 50, 40, 4, 3, 2, 1 };
+    // Router mass: e5 is picked rarely but always heavily - the specialist a count ranking drops.
+    const values = [_]f64{ 5.5, 4.0, 0.5, 0.4, 0.3, 2.0 };
+    var out: std.ArrayList(u16) = .empty;
+    defer out.deinit(t.allocator);
+    try allroundWarm(t.allocator, &out, groups, &slots, &counts, &values, 60, null, 0);
+    // The cache evicts the slice's head first: the specialist e5 leads, the floor {e1, e0} follows least-used first
+    // so the hottest expert is the freshest and the first two misses never evict the floor.
+    try t.expectEqualSlices(u16, &.{ 5, 1, 0 }, out.items);
+
+    // A floor the slots cannot hold keeps its pool's whole budget of most-used experts.
+    out.clearRetainingCapacity();
+    try allroundWarm(t.allocator, &out, groups, &slots, &counts, &values, 99, null, 0);
+    try t.expectEqualSlices(u16, &.{ 2, 1, 0 }, out.items);
+
+    // Dropped experts join neither floor nor fill: the team stays full of kept experts.
+    var rows = [_][@import("expert_drop.zig").words]u64{@splat(0)};
+    rows[0][0] = @as(u64, 1) << 0; // e0 dropped
+    const drop: expert_usage.Drop = .{ .allocator = t.allocator, .n = 1, .first_layer = 0, .rows = &rows, .source = &.{} };
+    out.clearRetainingCapacity();
+    try allroundWarm(t.allocator, &out, groups, &slots, &counts, &values, 60, &drop, 0);
+    // Kept total 50: floor {e1}; fill takes e5 then e2 by weight - appended fill rising weight, then the floor: {2, 5, 1}.
+    try t.expectEqualSlices(u16, &.{ 2, 5, 1 }, out.items);
+
+    // Counts read from a file may sum past u64: the floor still forms.
+    const huge = [_]u64{ std.math.maxInt(u64), std.math.maxInt(u64), 1, 0, 0, 0 };
+    out.clearRetainingCapacity();
+    try allroundWarm(t.allocator, &out, groups, &slots, &huge, &values, 60, null, 0);
+    try t.expectEqual(@as(usize, 3), out.items.len);
 }
 
 test "unrankedGroupedWarm caps each rate group at its pool slots and skips dropped experts" {

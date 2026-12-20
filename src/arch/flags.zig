@@ -318,6 +318,8 @@ pub fn engramKind(config: *const model.ModelConfig) EngramKind {
 pub fn archFlagRefusal(config: *const model.ModelConfig, use: LaunchFlagUse) ?[]const u8 {
     const traits = admission.expertStream(config);
     if (use.drop_expert and !traits.drop_expert) return "--drop-expert has no effect on this model: only a quantized pack whose experts stream drops them; drop the flag";
+    if (config.record_expert_usage.len != 0 and !traits.usage_record) return "--record-expert-usage has no effect on this model: only a DeepSeek-V4.1 STQ pack whose experts stream records its routes; drop the flag";
+    if ((config.expert_usage_ranking.len != 0 or config.expert_usage_allround != 0) and !traits.usage_ranking) return "--expert-usage-ranking and --expert-usage-allround have no effect on this model: only a DeepSeek-V4.1 or Qwen STQ (EXL3) pack whose experts stream ranks its warm set; drop the flags";
     if (config.engram_flags.rows != null and engramKind(config) == .none) return "--engram-cache-rows requires Engram tables";
     if (config.engram_flags.scales != null and engramKind(config) != .scaled) return "--engram-resident-scales requires Engram e8m0 scales";
     if (use.ssd_prefetch and !traits.prefetch) return "--ssd-prefetch has no effect on this model: it has no expert prefetcher; drop the flag";
@@ -763,6 +765,42 @@ test "--drop-expert is refused on every pack but a quantized one whose experts s
         const cfg = model.ModelConfig{ .model_type = arch };
         try testing.expectEqualStrings(why, archFlagRefusal(&cfg, use) orelse return error.TestExpectedRefusal);
         try testing.expect(archFlagRefusal(&cfg, .{}) == null);
+    }
+}
+
+test "the expert-usage flags are refused on every pack whose experts stream cannot record or rank them, before the weights load" {
+    const record_why = "--record-expert-usage has no effect on this model: only a DeepSeek-V4.1 STQ pack whose experts stream records its routes; drop the flag";
+    const rank_why = "--expert-usage-ranking and --expert-usage-allround have no effect on this model: only a DeepSeek-V4.1 or Qwen STQ (EXL3) pack whose experts stream ranks its warm set; drop the flags";
+    const Case = struct { cfg: model.ModelConfig, record: bool, rank: bool };
+    var cases: [5]Case = undefined;
+    var n: usize = 0;
+    if (built("deepseek_v41")) {
+        cases[n] = .{ .cfg = .{ .model_type = "deepseek_v41", .expert_layout = .exl3_k4 }, .record = true, .rank = true };
+        n += 1;
+        cases[n] = .{ .cfg = .{ .model_type = "deepseek_v41", .expert_layout = .mxfp4_w123 }, .record = false, .rank = false };
+        n += 1;
+    }
+    if (built("qwen4_exp")) {
+        cases[n] = .{ .cfg = .{ .model_type = "qwen4_exp", .expert_layout = .exl3_k4 }, .record = false, .rank = true };
+        n += 1;
+        cases[n] = .{ .cfg = .{ .model_type = "qwen4_exp", .expert_layout = .bf16_fused }, .record = false, .rank = false };
+        n += 1;
+    }
+    if (built("glm5_next")) {
+        cases[n] = .{ .cfg = .{ .model_type = "glm5_next" }, .record = false, .rank = false };
+        n += 1;
+    }
+    for (cases[0..n]) |c| {
+        var cfg = c.cfg;
+        try testing.expect(archFlagRefusal(&cfg, .{}) == null);
+        cfg.record_expert_usage = "coding";
+        if (c.record) try testing.expect(archFlagRefusal(&cfg, .{}) == null) else try testing.expectEqualStrings(record_why, archFlagRefusal(&cfg, .{}) orelse return error.TestExpectedRefusal);
+        cfg.record_expert_usage = "";
+        cfg.expert_usage_ranking = "coding";
+        if (c.rank) try testing.expect(archFlagRefusal(&cfg, .{}) == null) else try testing.expectEqualStrings(rank_why, archFlagRefusal(&cfg, .{}) orelse return error.TestExpectedRefusal);
+        cfg.expert_usage_ranking = "";
+        cfg.expert_usage_allround = 90;
+        if (c.rank) try testing.expect(archFlagRefusal(&cfg, .{}) == null) else try testing.expectEqualStrings(rank_why, archFlagRefusal(&cfg, .{}) orelse return error.TestExpectedRefusal);
     }
 }
 

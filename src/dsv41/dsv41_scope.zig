@@ -314,6 +314,16 @@ pub fn hostResultI32Async(a: A, below: ?u32) ![]const i32 {
     return mlx.hostResult(i32, a, below);
 }
 
+/// Like `hostResultI32Async` for an array a kernel left as `uint32`.
+pub fn hostResultU32Async(a: A, below: ?u32) ![]const u32 {
+    if (mlx.engine.isOurs(a)) {
+        try mlx.engine.waitWritten(a);
+    } else {
+        try mlx.check(mlx.mlx_array_eval(a));
+    }
+    return mlx.hostResult(u32, a, below);
+}
+
 test "a scope's concat of one part and astype to the same dtype give a handle of the scope's own: the input freed and its box reused, the result keeps its bytes" {
     try mlx.requireGpu();
     const was = mlx.engine.enabled;

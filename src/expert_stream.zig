@@ -9,6 +9,7 @@ pub const quant = @import("expert_quant.zig");
 const plan_mod = @import("expert_plan.zig");
 const sushi_exl3 = @import("sushi_exl3");
 const expert_usage = @import("expert_usage.zig");
+const expert_usage_record = @import("expert_usage_record.zig");
 const prefetch_plan = @import("prefetch_plan.zig");
 const catalog_mod = @import("checkpoint_catalog.zig");
 const cache_mod = @import("expert_stream/cache.zig");
@@ -86,6 +87,16 @@ pub const Options = struct {
     /// Optional visit-to-physical-layer schedule (`visit_layers[visit] = physical_layer`).
     /// When null (default), visits map 1:1 to physical layers (`0..layers.len - 1`) with zero extra allocations.
     visit_layers: ?[]const u16 = null,
+    /// `--expert-usage-ranking <path>`: a recorded expert-use ranking that ranks the warm preload in place
+    /// of the pack's `expert_usage.json`; empty = the pack's list ("").
+    usage_ranking: []const u8 = "",
+    /// `--expert-usage-allround <pct>`: warm-team coverage floor percent over the recorded picks; the rest of
+    /// each pool goes to its heaviest recorded router weights. 0 = the plain most-used ranking.
+    usage_allround: u8 = 0,
+    /// `--record-expert-usage <path>`: where this session's expert-use recording writes; empty = off ("").
+    usage_record: []const u8 = "",
+    /// The route's top-k, taken by the session recorder to turn picks into routed rows.
+    usage_top_k: u32 = 0,
 };
 
 /// Every engine's lent decoder pools (`Engine.lentOutstanding`), the process's: a promise that outlives a lease counts
@@ -204,6 +215,16 @@ pub const Engine = struct {
     drop_masks: []mlx.mlx_array = &.{},
     /// The pack's `expert_usage.json` counts, `[routed layer][expert id]`: ranks what `warmCache` preloads.
     warm_usage: ?expert_usage.Usage = null,
+    /// `--expert-usage-allround <pct>`: the per-expert summed router weights the recording saw,
+    /// `[routed layer][expert id]`; with `usage_allround` set, `warmCache` forms each pool's all-round team
+    /// (coverage floor plus heaviest specialists) from it instead of the plain count ranking. null = no
+    /// session recording with weights was ranked from, or the flag is off.
+    warm_values: ?[][]f64 = null,
+    /// The `--expert-usage-allround` coverage floor percent of this load; 0 = off.
+    usage_allround: u8 = 0,
+    /// `--record-expert-usage`: this session's pick counts; `notePicks` feeds it as layers read their routes,
+    /// and it writes the session files every `expert_usage_record.flush_every_picks` picks and in `deinit`.
+    usage_recorder: ?*expert_usage_record.Recorder = null,
     /// Kept scales already read from the SSD for every routed expert (`kept_scales_preloaded`).
     kept_scales_preloaded: bool = false,
     plan: plan_mod.CachePlan,
@@ -554,7 +575,10 @@ pub const Engine = struct {
             });
             if (d.moved != 0) log.info("[expert-drop] {d} experts kept to leave each rate group one, a less-used expert dropped in each place\n", .{d.moved});
         } else engine.drop_owned = opts.drop_owned;
-        if (!plan.resident) engine.warm_usage = plan_mod.readWarmUsage(allocator, model_dir, plan_mod.moeLayerCount(geometry), geometry.experts);
+        errdefer if (engine.warm_usage) |*u| u.deinit();
+        errdefer if (engine.warm_values) |rows| freeValueRows(allocator, rows);
+        errdefer if (engine.usage_recorder) |r| r.deinit();
+        try engine.setUpUsage(model_dir, opts);
         log.info("[expert-stream] cache {d:.3} GB, {d} slots/layer, workspace {d:.3} GB, bounce {d:.3} GB, fallback_imports={d}\n", .{
             @as(f64, @floatFromInt(plan.cache_bytes)) / 1e9,
             plan.slots_per_layer,
@@ -564,6 +588,61 @@ pub const Engine = struct {
         });
         expert_stats.process.engine(true, plan.cache_bytes);
         return engine;
+    }
+
+    fn freeValueRows(allocator: std.mem.Allocator, rows: [][]f64) void {
+        for (rows) |row| allocator.free(row);
+        allocator.free(rows);
+    }
+
+    /// `--expert-usage-ranking`, `--expert-usage-allround` and `--record-expert-usage` of this load. A flag a load
+    /// cannot act on says so in the log and leaves the load as it would be without it.
+    fn setUpUsage(self: *Engine, model_dir: []const u8, opts: Options) !void {
+        const layers = plan_mod.moeLayerCount(self.geometry);
+        const experts = self.geometry.experts;
+        if (self.plan.resident) {
+            if (opts.usage_ranking.len != 0) log.warn("[expert-usage] --expert-usage-ranking has no effect: every routed expert of this load is resident\n", .{});
+        } else {
+            var ranked = false;
+            if (opts.usage_ranking.len != 0) {
+                self.warm_usage = expert_usage_record.readRanking(self.allocator, opts.usage_ranking, layers, experts);
+                ranked = self.warm_usage != null;
+                if (ranked) {
+                    log.info("[expert-usage] warm ranking from the recording at '{s}': each layer preloads its top experts up to its slots under --memory-budget-gb\n", .{opts.usage_ranking});
+                } else log.warn("[expert-usage] --expert-usage-ranking '{s}' is not a recording that fits this model; falling back to the pack's expert_usage.json\n", .{opts.usage_ranking});
+            }
+            if (self.warm_usage == null) self.warm_usage = plan_mod.readWarmUsage(self.allocator, model_dir, layers, experts);
+            if (opts.usage_allround != 0) {
+                // The weights come only with the recording the counts came from: never calibration counts beside session weights.
+                if (ranked) self.warm_values = expert_usage_record.readTeamValues(self.allocator, opts.usage_ranking, layers, experts);
+                if (self.warm_values != null) {
+                    self.usage_allround = opts.usage_allround;
+                    log.info("[expert-usage] all-round team: each pool keeps the fewest most-used experts holding {d}% of its recorded picks, its rest the heaviest recorded router weights\n", .{opts.usage_allround});
+                } else log.warn("[expert-usage] --expert-usage-allround: no router weight sums beside a usable ranking recording; the warm preload stays the plain most-used ranking\n", .{});
+            }
+        }
+        if (opts.usage_record.len != 0) try self.startRecording(model_dir, opts);
+    }
+
+    fn startRecording(self: *Engine, model_dir: []const u8, opts: Options) !void {
+        if (self.geometry.moe_layer_count != null) {
+            log.warn("[expert-usage] --record-expert-usage needs one run of routed layers; recording is off this load\n", .{});
+            return;
+        }
+        var paths = expert_usage_record.resolve(self.allocator, opts.usage_record) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => {
+                log.warn("[expert-usage] --record-expert-usage: {s} ('{s}'); recording is off this load\n", .{ @errorName(err), opts.usage_record });
+                return;
+            },
+        };
+        self.usage_recorder = expert_usage_record.Recorder.create(self.allocator, paths, plan_mod.moeLayerCount(self.geometry), self.geometry.experts, opts.usage_top_k, model_dir) catch |err| {
+            paths.deinit();
+            if (err == error.OutOfMemory) return err;
+            log.warn("[expert-usage] cannot start the session recording at '{s}': {s}; recording is off this load\n", .{ opts.usage_record, @errorName(err) });
+            return;
+        };
+        log.info("[expert-usage] recording this session's routed picks and router weights to '{s}'\n", .{opts.usage_record});
     }
 
     fn releaseSlabs(self: *Engine) void {
@@ -714,7 +793,13 @@ pub const Engine = struct {
             d.deinit();
             self.allocator.destroy(d);
         }
+        if (self.usage_recorder) |r| {
+            if (r.flush()) log.info("[expert-usage] session recording written to '{s}' and '{s}'\n", .{ r.paths.usage_path, r.paths.detail_path });
+            r.deinit();
+            self.usage_recorder = null;
+        }
         if (self.warm_usage) |*u| u.deinit();
+        if (self.warm_values) |rows| freeValueRows(self.allocator, rows);
         if (self.kept) |*k| k.deinit(self.allocator);
         self.* = undefined;
     }
@@ -775,6 +860,24 @@ pub const Engine = struct {
         var n: u64 = 0;
         for (self.layers) |*layer| n += layer.stats.host_routes;
         return n;
+    }
+
+    /// The picks one layer of one forward resolved on the host: every top-k id of every row.
+    /// `--record-expert-usage` counts them into the session; `weights`, when given, is each pick's router
+    /// weight beside it. Callers name the physical layer; the recorder's rows are routed positions (the
+    /// `expert_usage.json` order, what `warmCache` reads back as `counts[routed]`), so a pack whose MoE starts
+    /// behind a dense prefix records at physical minus that prefix, and a non-routed layer records nothing.
+    pub fn notePicks(self: *Engine, layer: u16, picks: []const u16, weights: ?[]const f32) void {
+        const r = self.usage_recorder orelse return;
+        if (!self.geometry.isMoeLayer(layer)) return;
+        r.note(layer - self.geometry.first_moe_layer, picks, weights);
+    }
+
+    /// `notePicks` for ids a kernel or a host buffer holds as `i32`.
+    pub fn notePicksI32(self: *Engine, layer: u16, picks: []const i32, weights: ?[]const f32) void {
+        const r = self.usage_recorder orelse return;
+        if (!self.geometry.isMoeLayer(layer)) return;
+        r.noteI32(layer - self.geometry.first_moe_layer, picks, weights);
     }
 
     pub fn noteExpertCompute(self: *Engine, layer: u16, nanoseconds: u64) void {

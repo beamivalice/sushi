@@ -247,6 +247,10 @@ pub fn newExpertEngineWithOptions(
         .cache_bias_auto = if (stream_traits.cache_bias_auto) config.expertCacheBiasAuto() else false,
         .defer_resident_load = engine_opts.defer_resident_load,
         .catalog = cat,
+        .usage_ranking = config.expert_usage_ranking,
+        .usage_allround = config.expert_usage_allround,
+        .usage_record = config.record_expert_usage,
+        .usage_top_k = config.num_experts_per_tok,
     });
     return engine;
 }

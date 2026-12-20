@@ -303,6 +303,9 @@ runs across all `.exl3_k4` packs. Stored-affine shards stamp `format: affine`, `
   by count ascending, ties by expert ID. Refusals: `ExpertUsageMissing`, `ExpertUsageVersion`, `ExpertUsageShape`,
   `ExpertUsageMalformed`, `DropExpertTooMany`, `DropRouterTooWide`, `DropEmptiesRateGroup`.
 
+A session recording (`--record-expert-usage`, [dsv41-arch](dsv41-arch.md#expert-usage-session)) has this shape in its
+`.usage.json`, so it also serves as `--expert-usage-ranking`; it is never a pack file.
+
 Neither sidecar touches a shard, so adding one requires no re-stamp.
 
 ## Component packs, fixtures, quality bar, and loader invariants
