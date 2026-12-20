@@ -415,15 +415,11 @@ pub const Live = struct {
         return n;
     }
 
-    fn effectiveMediaStart(published: ?u32, pending: ?u32) ?u32 {
-        if (published) |p| return if (pending) |q| @min(p, q) else p;
-        return pending;
-    }
-
     fn preparePointSlot(self: *Live, allocator: std.mem.Allocator, n_slots: usize, pos: usize, pending_media_start: ?u32) ![]store.Slot {
         if (self.ready and !self.open) self.clear(allocator);
         prefix_controller.dropPointsAtOrPast(LivePoint, &self.points, pos, allocator, freePoint);
-        prefix_controller.trimPointsForAppend(LivePoint, &self.points, live_point_cap, self.open, self.base, effectiveMediaStart(self.media_start, pending_media_start), allocator, freePoint);
+        const eff_ms = if (self.media_start) |p| (if (pending_media_start) |q| @min(p, q) else p) else pending_media_start;
+        prefix_controller.trimPointsForAppend(LivePoint, &self.points, live_point_cap, self.open, self.base, eff_ms, allocator, freePoint);
         const slots = try allocator.alloc(store.Slot, n_slots);
         @memset(slots, store.nil_slot);
         return slots;
@@ -1519,18 +1515,18 @@ const Adapter = struct {
     fn logLiveMiss(live: *const Live, m: State, prompt: []const u32, cap: usize, variant_match: bool) void {
         if (!live.ready) return;
         const st_opt = model.currentState(m) catch null;
-        const st_id = if (st_opt) |s| s.id else 0;
+        const state_match = if (st_opt) |s| live.state_id == s.id else false;
         const st_n = if (st_opt) |s| s.n else 0;
         const shared = prefix_controller.sharedPrefixLen(live.tokens, prompt);
         const pts = live.points.items;
         const lo = if (pts.len > 0) pts[0].pos else 0;
         const hi = if (pts.len > 0) pts[pts.len - 1].pos else 0;
-        log.info("[dsv41-prefix] live miss: variant_match={any} state_match={any} shared={d} media_cap={d} live_vk=0x{x} live_ms={?d} pts={d} ({d}..{d}) prompt={d} st_n={d}\n", .{
+        log.info("[dsv41-prefix] live miss: variant_match={any} state_match={any} shared={d} media_cap={d} live_has_media={any} live_ms={?d} pts={d} ({d}..{d}) prompt={d} st_n={d}\n", .{
             variant_match,
-            live.state_id == st_id,
+            state_match,
             shared,
             cap,
-            live.vision_key,
+            live.vision_key != 0,
             live.media_start,
             pts.len,
             lo,

@@ -2948,18 +2948,15 @@ test "prefix controller primitives: evictionIndex, anchor preservation, point dr
 
     // Rollback + cancel across cap saturation with media_start between pre-media anchor and open base:
     // both 100 (sole <= media_start anchor) and 200 (open rollback base) must survive.
-    const Noop = struct {
-        fn release(_: void, _: *TestPoint) void {}
-    };
     var cancel_pts: std.ArrayList(TestPoint) = .empty;
     defer cancel_pts.deinit(a);
     try cancel_pts.append(a, .{ .pos = 100 });
     try cancel_pts.append(a, .{ .pos = 200 });
     for (3..10) |k| {
-        trimPointsForAppend(TestPoint, &cancel_pts, default_live_point_cap, true, 200, 150, {}, Noop.release);
+        trimPointsForAppend(TestPoint, &cancel_pts, default_live_point_cap, true, 200, 150, &rc, ReleaseCounter.release);
         try cancel_pts.append(a, .{ .pos = k * 100 });
     }
-    dropPointsPast(TestPoint, &cancel_pts, 200, {}, Noop.release);
+    dropPointsPast(TestPoint, &cancel_pts, 200, &rc, ReleaseCounter.release);
     try testing.expectEqual(@as(usize, 2), cancel_pts.items.len);
     try testing.expectEqual(@as(usize, 100), cancel_pts.items[0].pos);
     try testing.expectEqual(@as(usize, 200), cancel_pts.items[1].pos);
@@ -3112,6 +3109,20 @@ test "prefix controller writeThrough: grid filtering, unseated tips, base propag
         try testing.expectEqual(@as(usize, 0), disk.writes);
         try testing.expectEqual(@as(usize, 1), hc.lives.recs[0].points.items.len);
 
+        // Short write-through branch forwards media.start to keepLiveCheckpoints so the sole pre-media anchor survives.
+        const short_media_live = &hc.lives.recs[0];
+        short_media_live.clear();
+        const short_stamp: prefix_policy.MediaStamp = .{ .key = 42, .start = 5 };
+        for (1..11) |k| {
+            var cp = [_]TestCheckpoint{.{ .pos = k * 4 }};
+            Ctrl.writeThroughChain(&hc, &m, &kv, prompt[0..40], false, short_stamp, &.{}, null, &cp, .chunk, {});
+        }
+        try testing.expectEqual(@as(usize, 4), short_media_live.points.items[0].pos);
+        try testing.expectEqual(@as(usize, 40), short_media_live.points.items[short_media_live.points.items.len - 1].pos);
+        short_media_live.clear();
+        var cps_short_restore = [_]TestCheckpoint{.{ .pos = 32 }};
+        Ctrl.writeThroughChain(&hc, &m, &kv, prompt[0..32], false, .{}, &.{}, null, &cps_short_restore, .chunk, {});
+
         // Prepare error: releases cps and skips write.
         Adapter.current_fail_prepare_wt = true;
         defer Adapter.current_fail_prepare_wt = false;
@@ -3133,6 +3144,16 @@ test "prefix controller writeThrough: grid filtering, unseated tips, base propag
         // Point 128 marked on disk; point 192 stays in live RAM without disk_id.
         try testing.expect(hc.lives.recs[0].points.items[1].disk_id != null);
         try testing.expectEqual(@as(?u64, null), hc.lives.recs[0].points.items[2].disk_id);
+
+        // Normal write-through branch also forwards media.start to keepLiveCheckpoints.
+        short_media_live.clear();
+        const normal_stamp: prefix_policy.MediaStamp = .{ .key = 42, .start = 21 };
+        for (1..11) |k| {
+            var cp = [_]TestCheckpoint{.{ .pos = k * 20 }};
+            Ctrl.writeThroughChain(&hc, &m, &kv, &prompt, false, normal_stamp, &.{}, null, &cp, .chunk, {});
+        }
+        try testing.expectEqual(@as(usize, 20), short_media_live.points.items[0].pos);
+        try testing.expectEqual(@as(usize, 200), short_media_live.points.items[short_media_live.points.items.len - 1].pos);
     }
 
     // Mode 2: always-release + unseated request (off-grid tip written on prompt_end/decode, never on chunk; live dropped).

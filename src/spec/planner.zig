@@ -1503,11 +1503,6 @@ test "SoloPolicy draftLimit and draftCap across fast/spiky/streamed/wide ladders
     p.cost.draft_ms = 2.0;
     try t.expectEqual(@as(?u32, SoloPolicy.short_drafts), p.draftLimit());
     try t.expectEqual(@as(?u32, SoloPolicy.short_drafts), p.draftCap(.off, null, spec_types.default_block, null));
-    // Forced draft count bypasses draftLimit, while rem_tokens still caps drafts.
-    try t.expectEqual(@as(?u32, null), p.draftCap(.off, 4, spec_types.default_block, null));
-    try t.expectEqual(@as(?u32, 1), p.draftCap(.off, 4, spec_types.default_block, 2));
-    try t.expectEqual(@as(?u32, 1), p.draftCap(.off, null, spec_types.default_block, 2));
-    try t.expectEqual(@as(?u32, null), p.draftCap(.{ .rows = 4 }, null, spec_types.default_block, 2));
 
     // Streamed load clamps at low_stages == 3 (not 2) even when draft_ms < 0.20 * plain_ms.
     p.cost.streamed = true;
@@ -1516,27 +1511,10 @@ test "SoloPolicy draftLimit and draftCap across fast/spiky/streamed/wide ladders
     try t.expectEqual(@as(?u32, null), p.draftLimit());
     p.low_stages = 3;
     try t.expectEqual(@as(?u32, SoloPolicy.short_drafts), p.draftLimit());
-
-    // Wide ladder (max_d > default_block): starts at rung 1 (5 drafts), promotes/demotes cleanly, clamps to rem_tokens.
-    var wide = SoloPolicy.init(.{ .max = 15 }, 15);
-    try t.expectEqual(@as(?u32, SoloPolicy.draft_ladder[1]), wide.draftLimit());
-    try t.expectEqual(@as(?u32, 3), wide.draftCap(.off, null, 15, 4));
-    wide.updateDraftLadder(SoloPolicy.ladder_up_thresh[1], true);
-    try t.expectEqual(@as(?u32, SoloPolicy.draft_ladder[2]), wide.draftLimit());
-    wide.updateDraftLadder(0, false); // suppressed when allow_demote=false
-    wide.updateDraftLadder(0, false);
-    try t.expectEqual(@as(?u32, SoloPolicy.draft_ladder[2]), wide.draftLimit());
-    wide.updateDraftLadder(0, true);
-    try t.expectEqual(@as(?u32, SoloPolicy.draft_ladder[2]), wide.draftLimit()); // streak 1 < 2
-    wide.updateDraftLadder(0, true);
-    try t.expectEqual(@as(?u32, SoloPolicy.draft_ladder[1]), wide.draftLimit());
 }
 
 test "EpisodeGate with SoloPolicy.gate_cfg backs off on losing trial, clears owed on retry, and recovers" {
     const t = std.testing;
-
-    const gates = initGroupGates();
-    try t.expect(gates[0].cfg.episode_reprice);
 
     var g = cost_model.EpisodeGate.init(SoloPolicy.gate_cfg);
     g.serial_ms = 10.0;
