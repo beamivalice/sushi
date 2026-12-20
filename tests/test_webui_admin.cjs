@@ -412,8 +412,10 @@ assert.deepEqual(shown(P), { refused: {}, saveError: '', errors: {} }, 'editing 
 assert.equal(page.uiModeOf(null), 'compact');
 assert.equal(page.uiModeOf('garbage'), 'compact');
 assert.equal(page.uiModeOf('advanced'), 'advanced');
-assert.match(page.loadFailureText('Failed to load model: ExpertCacheTooSmall'), /Memory budget.*--memory-budget-gb/);
-assert.match(page.loadFailureText('Failed to load model: ConflictingBudgetSettings'), /memory_budget_gb.*ssd_budget_gb/);
+assert.match(page.loadFailureText('Failed to load model: ExpertCacheTooSmall'), /Memory budget.*Weight budget.*--memory-budget-gb.*--weight-budget-gb/);
+assert.match(page.loadFailureText('Failed to load model: SsdBudgetBelowResident'), /Weight budget.*Memory budget/);
+assert.match(page.loadFailureText('Failed to load model: ConflictingBudgetSettings'), /weight_budget_gb.*ssd_budget_gb/);
+assert.match(page.loadFailureText('Failed to load model: WeightBudgetExceedsMemoryBudget'), /Weight budget.*Memory budget/);
 assert.match(page.loadFailureText('Failed to load model: OutOfMemory'), /Not enough memory/);
 assert.equal(page.loadFailureText('out of memory: needs 61 GiB'), 'out of memory: needs 61 GiB', 'a message with words stays as the server wrote it');
 assert.match(page.loadFailureText('Failed to load model: SomethingNew'), /SomethingNew.*server log/, 'an unknown tag keeps its name and points to the log');

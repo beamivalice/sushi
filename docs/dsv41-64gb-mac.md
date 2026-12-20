@@ -96,7 +96,7 @@ Interrupted pulls resume from `.partial` checksums. Model path:
 
 ## 4. Launch profiles
 
-Current Sushi budgets total unified RAM via **`--memory-budget-gb`** (covering weights, expert cache, workspace, D97 static arena, KV/state, and vision) and **auto-budgets when omitted** on `48`, `64`, `96`, `128`, `192`, `256`, and `512 GB` Macs (`src/billing/budget.zig` `RamTier`: `96 GB -> 80 GiB`, `48`/`64 GB` pick the largest streamed budget that fits limits and free RAM). The older weights-only `--ssd-budget-gb` flag is deprecated and removed in Sushi 2.0. On default Sushi Cooler, `bills.fixStaticPrefillChunk` fixes one static prefill chunk at load (`default = 2048`, up to `--prefill-chunk-max 8192`).
+Current Sushi budgets total unified RAM via **`--memory-budget-gb`** (covering weights, expert cache, workspace, D97 static arena, KV/state, and vision) and composes with **`--weight-budget-gb`** to cap resident weights + streamed expert cache (for example, `--memory-budget-gb 53 --weight-budget-gb 42` reserves `11 GiB` for KV cache and prefill chunks; `--ssd-budget-gb` is kept as a backwards-compatible integer-GiB alias for `--weight-budget-gb`). It **auto-budgets when omitted** on `48`, `64`, `96`, `128`, `192`, `256`, and `512 GB` Macs (`src/billing/budget.zig` `RamTier`: `96 GB -> 80 GiB`, `48`/`64 GB` pick the largest streamed budget that fits limits and free RAM). On default Sushi Cooler, `bills.fixStaticPrefillChunk` fixes one static prefill chunk at load (`default = 2048`, up to `--prefill-chunk-max 8192`).
 
 ### 64 GB Mac — Profile A: Balanced quality (recommended, `bias=0.6`)
 

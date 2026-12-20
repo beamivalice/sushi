@@ -22,6 +22,7 @@ pub fn parseConfigText(io: std.Io, allocator: std.mem.Allocator, model_dir: []co
     const saved = settings.lookup(model_dir);
     var config = try parseConfigFromJsonFor(allocator, content, saved.yarn_factor);
     config.overrides.memory_budget_tenths = saved.memory_budget_gb orelse 0;
+    config.overrides.weight_budget_tenths = saved.weight_budget_gb orelse 0;
     var digest: [32]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash(content, &digest, .{});
     config.config_sha256 = digest;
@@ -48,6 +49,7 @@ pub fn parseConfig(io: std.Io, allocator: std.mem.Allocator, model_dir: []const 
     var config = try parseConfigText(io, allocator, model_dir, content);
     errdefer config.deinit(allocator);
     config.overrides.memory_budget_tenths = 0;
+    config.overrides.weight_budget_tenths = 0;
     config.gdn_state_f32 = model.qwen_gdn_f32;
     config.drop_expert = model.drop_expert;
     config.ssd_prefetch = model.ssd_prefetch;

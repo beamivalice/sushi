@@ -37,7 +37,7 @@ Storage dtypes are read from shard headers (never config compute precision): HC 
 - **Published aliases (`src/glm5/arch.zig`):**
   - `glm-5.3-flash:2.4bpw` *(default, `128 GB`)* — `beamster/GLM-5.3-Flash-Sushi-2.4bpw` (`97.8 GB`, MCG EXL3 W14: K2.25 on L3–36 + MTP, K2.5 on L37–44; affine-6 g128 trunk).
   - `glm-5.3-flash:2bpw` (`96 GB`) — `beamster/GLM-5.3-Flash-Sushi-2bpw` (K2.0 W14 experts, A5 g128 trunk, A6 `lm_head`).
-- **Loading (`glm5_load.zig`):** uploads one shard at a time (avoiding FD exhaustion), infers affine 6/8/5-bit from packed shapes, serves raw FP8 block-128 trunks via `fp8_block`, and supports `--memory-budget-gb` expert streaming (legacy `--ssd-budget-gb` deprecated/removed in 2.0; DFlash2 off, vision only with `--vision`, output bit-identical to resident). Offline tools `-Dglm-ffn-replay`, `-Dglm-trunk-cov`, and `sushi-ubench` `glm5.*` live inside `src/glm5/`.
+- **Loading (`glm5_load.zig`):** uploads one shard at a time (avoiding FD exhaustion), infers affine 6/8/5-bit from packed shapes, serves raw FP8 block-128 trunks via `fp8_block`, and supports `--memory-budget-gb` + `--weight-budget-gb` expert streaming (`--ssd-budget-gb` kept as a backwards-compatible alias; DFlash2 off, vision only with `--vision`, output bit-identical to resident). Offline tools `-Dglm-ffn-replay`, `-Dglm-trunk-cov`, and `sushi-ubench` `glm5.*` live inside `src/glm5/`.
 - **Serving loop:** prefill runs `2048`-token chunks with 2 layers in flight (stepping down to 1024/512 only when tight; chunks ending `<= 2051` use dense expanded K/V, later chunks absorbed sparse). Decode submits every 4 layers. State rides `Trunk.arch_state.glm5` (`glm5_state.State`) and `ForwardCtx.arch_ctx.glm5`.
 
 <a id="dflash2"></a>

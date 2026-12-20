@@ -111,7 +111,7 @@ Both tiers resolve per model at load via `settings_resolve.resolvePrefixCache` (
 - **Auto SSD formula (`disk_placement.resolveDiskBudget`)**: binary GiB (`1 GB = 1 GiB`),
   `min(32 × pinned_ctx × diskBytesPerToken + 2 GiB, 20 GiB, free_disk + tier_bytes - 4 GiB)`.
   `DISK_FREE_RESERVE = 4 GiB` governs load resolution, `refreshDiskBudget`, and admin reporting. `operator_cap` stores only the flag/formula/20 GiB cap (never transient free space), and the tier's own `diskBytes` count as free so restarts on full disks do not self-evict.
-- **Attach & self-rearm**: `attachPrefixCache` (`src/model_load/prefix_attach.zig`) attaches SSD before sizing RAM/bills; failure sets `prefix_cache.disk_declined` (causing `billing/policy.diskTierOn` to return false). `scheduler.rearmDeclinedTiers` probes at most once per 60 s (`REARM_PROBE_NS`, 5 s if busy) or immediately on `prefix_cache_disk_gb`/`ssd_budget_gb` save, logging `[disk-cache] re-armed (<why>): <n> GB at <dir>` on recovery.
+- **Attach & self-rearm**: `attachPrefixCache` (`src/model_load/prefix_attach.zig`) attaches SSD before sizing RAM/bills; failure sets `prefix_cache.disk_declined` (causing `billing/policy.diskTierOn` to return false). `scheduler.rearmDeclinedTiers` probes at most once per 60 s (`REARM_PROBE_NS`, 5 s if busy) or immediately on `prefix_cache_disk_gb`/`memory_budget_gb`/`weight_budget_gb`/`ssd_budget_gb` save, logging `[disk-cache] re-armed (<why>): <n> GB at <dir>` on recovery.
 - **Root & logging**: default root `~/.sushi/kv-cache`, overridden by `SUSHI_PREFIX_CACHE_DIR`. Startup logs `Allocating <N> GB SSD for the prefix cache (...) at <dir>` (and RAM line only when RAM is on); each finished turn logs `[disk-cache] usage <used> / <budget> GB, <n> entries`.
 
 <a id="ssd-first"></a>

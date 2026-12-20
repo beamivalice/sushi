@@ -10,7 +10,7 @@ Per architecture: [qwen4-perf](qwen4-perf.md), [mimo2-perf](mimo2-perf.md), [glm
 - **Boxes:** M5 Max 128 GB (`Mac17,6`, macOS 27, AC power) through `v1.7.3`; M5 Ultra 256 GB (Mac Studio, no cooldown) carries the release ladder from `v1.7.4`. Numbers compare only on the same box.
 - **Comparability:** Only same-session, same-method cells compare. Speculative cells (`mtp`, `dspark`, `dfly2`, `dflash`) move with the round mix; on the laptop, absolute numbers drift up to 15% across sessions with no code change.
 - **Tools:** Release bench `./tests/bench.sh` (`sushi bench`: one cold prefill grown in 8k restore windows, 3 greedy decode samples per rung, code + prose arms; aborts if median busy GPU clock is `<= 1100 MHz`), forward meter `SUSHI_DECODE_FWD_UBENCH` (`tests/fwd_ubench.sh`), and `sushi-ubench` ([process-ubench](process-ubench.md)). Optimization tiers (micro indicator → fast bench `--rungs 4k,8k` → release bench): [process-measurement](process-measurement.md#optimization-tiers). Releases before `v1.4.0` used `llmprobe` ladders (not comparable with `sushi bench`).
-- **Stamps & historical flags:** Every baseline row names its binary commit. Historical entries retain the flags run at their commit: `--ssd-budget-gb` is deprecated (use `--memory-budget-gb`), `--prefill-chunk` is removed (use `--prefill-chunk-min` / `--prefill-chunk-max`), and removed env meters are noted.
+- **Stamps & historical flags:** Every baseline row names its binary commit. Historical entries retain the flags run at their commit: `--ssd-budget-gb` is kept as an alias for `--weight-budget-gb` (composable with `--memory-budget-gb`), `--prefill-chunk` is removed (use `--prefill-chunk-min` / `--prefill-chunk-max`), and removed env meters are noted.
 
 ## Roofline
 

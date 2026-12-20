@@ -60,6 +60,7 @@ pub const Options = struct {
     pack: []const u8 = "",
     ctx_size: u32 = 0,
     memory_budget_tenths: u32 = 0,
+    weight_budget_tenths: u32 = 0,
     table_cache: flag_value.TableCacheFlags = .{},
     ssd_budget_bytes: u64 = 0,
     kv_quant_flag: ?kv_quant.KVQuantConfig = null,
@@ -193,8 +194,18 @@ pub fn parseArgs(args: []const []const u8) ParseResult {
     }
 
     if (opts.pack.len == 0) return .{ .err = .{ .code = error.MissingPack } };
-    if (flags.memory_budget_tenths > 0 and flags.ssd_budget_bytes > 0) {
-        return .{ .err = .{ .code = error.ConflictingFlags, .flag = "--memory-budget-gb / --ssd-budget-gb", .detail = streaming_budget.budget_flags_conflict_msg } };
+    if (flags.weight_budget_tenths > 0 and flags.ssd_budget_bytes > 0) {
+        return .{ .err = .{ .code = error.ConflictingFlags, .flag = "--weight-budget-gb / --ssd-budget-gb", .detail = streaming_budget.budget_flags_conflict_msg } };
+    }
+    const eff_w_tenths: u32 = if (flags.weight_budget_tenths > 0)
+        flags.weight_budget_tenths
+    else if (flags.ssd_budget_bytes > 0)
+        streaming_budget.bytesToMemoryBudgetTenthsCeil(flags.ssd_budget_bytes)
+    else
+        0;
+    if (flags.memory_budget_tenths > 0 and eff_w_tenths > flags.memory_budget_tenths) {
+        const wflag: []const u8 = if (flags.weight_from_legacy_ssd) "--ssd-budget-gb / --memory-budget-gb" else "--weight-budget-gb / --memory-budget-gb";
+        return .{ .err = .{ .code = error.ConflictingFlags, .flag = wflag, .detail = streaming_budget.weight_exceeds_memory_msg } };
     }
     if (flags.vision_on and flags.vision_off) {
         return .{ .err = .{ .code = error.ConflictingFlags, .flag = "--vision / --no-vision", .detail = "pass one of --vision or --no-vision" } };
@@ -207,6 +218,7 @@ pub fn parseArgs(args: []const []const u8) ParseResult {
     }
     opts.ctx_size = flags.ctx_size;
     opts.memory_budget_tenths = flags.memory_budget_tenths;
+    opts.weight_budget_tenths = flags.weight_budget_tenths;
     opts.table_cache = flags.table_cache;
     opts.ssd_budget_bytes = flags.ssd_budget_bytes;
     opts.kv_quant_flag = flags.kv_quant_flag;
@@ -351,6 +363,9 @@ pub const Report = struct {
     wired_margin_bytes: u64 = 0,
     planning_ceiling_bytes: u64 = 0,
     effective_budget_bytes: u64 = 0,
+    weight_budget_cap_bytes: u64 = 0,
+    weight_budget_cap_tenths: u32 = 0,
+    weight_from_legacy_ssd: bool = false,
 
     resident_experts: bool = true,
     streaming_layout: ?expert_quant.Layout = null,
@@ -791,10 +806,14 @@ fn planSsdBudgetStreaming(
     mtp_choice: model_settings.MtpChoice,
     early_refusal: *?[]u8,
 ) !bool {
+    const weight_cap_bytes = if (opts.weight_budget_tenths > 0)
+        streaming_budget.memoryBudgetTenthsToBytes(opts.weight_budget_tenths)
+    else
+        opts.ssd_budget_bytes;
     var chosen_plan: ?streaming_budget.StreamingPlan = null;
     var kept_resident_mtp = false;
     if (pack_res) |pr| {
-        if (streaming_budget.planFromPack(pr, opts.ssd_budget_bytes, vision_on)) |p_res| {
+        if (streaming_budget.planFromPack(pr, weight_cap_bytes, vision_on)) |p_res| {
             if (p_res.cache.resident) {
                 chosen_plan = p_res;
                 kept_resident_mtp = true;
@@ -802,16 +821,22 @@ fn planSsdBudgetStreaming(
         } else |_| {}
     }
     if (chosen_plan == null) {
-        chosen_plan = streaming_budget.planFromPack(pack, opts.ssd_budget_bytes, vision_on) catch |err| {
+        chosen_plan = streaming_budget.planFromPack(pack, weight_cap_bytes, vision_on) catch |err| {
             if (early_refusal.* == null) {
-                early_refusal.* = try std.fmt.allocPrint(allocator, "--ssd-budget-gb {d} GiB is too small ({s})", .{ opts.ssd_budget_bytes >> 30, @errorName(err) });
+                const flag_name: []const u8 = if (opts.weight_budget_tenths > 0) "--weight-budget-gb" else "--ssd-budget-gb";
+                var wbuf: [16]u8 = undefined;
+                const w_str = if (opts.weight_budget_tenths > 0)
+                    bills_refusal.formatTenthsGb(&wbuf, opts.weight_budget_tenths)
+                else
+                    std.fmt.bufPrint(&wbuf, "{d}", .{weight_cap_bytes >> 30}) catch "?";
+                early_refusal.* = try std.fmt.allocPrint(allocator, "{s} {s} GiB is too small ({s})", .{ flag_name, w_str, @errorName(err) });
             }
             return true;
         };
     }
     const p = chosen_plan.?;
     if (kept_resident_mtp) config.stream_mtp_head = true;
-    streaming_budget.applyStreamingPlan(config, p, opts.ssd_budget_bytes);
+    streaming_budget.applyStreamingPlan(config, p, weight_cap_bytes);
     if (mtp_on and !streamed_mtp_supported and !kept_resident_mtp and (!p.cache.resident or needs_resident_mtp_probe)) {
         try handleStreamedMtpFallback(allocator, report, config, mtp_choice, early_refusal);
     }
@@ -854,10 +879,14 @@ fn planMemoryBudgetStreaming(
     early_refusal: *?[]u8,
 ) !bool {
     const solve_budget = effective_budget;
+    const constraints: streaming_budget.SolveConstraints = .{
+        .max_weights_bytes = if (report.weight_budget_cap_bytes > 0) report.weight_budget_cap_bytes else null,
+        .machine_room_bytes = if (report.planning_ceiling_bytes > 0) report.planning_ceiling_bytes else null,
+    };
     var chosen_eval: ?streaming_budget.TotalMemoryEval = null;
     var kept_resident_mtp = false;
     if (pack_res) |pr| {
-        const solved_res = try streaming_budget.solveMemoryBudgetForPack(pr, solve_budget, vision_on, 0, mtp_on);
+        const solved_res = try streaming_budget.solveMemoryBudgetForPackWith(pr, solve_budget, vision_on, 0, mtp_on, constraints);
         switch (solved_res) {
             .fits => |ev_res| if (ev_res.breakdown.resident) {
                 chosen_eval = ev_res;
@@ -869,7 +898,7 @@ fn planMemoryBudgetStreaming(
     const solved: streaming_budget.TotalMemorySolve = if (chosen_eval) |ev|
         .{ .fits = ev }
     else
-        try streaming_budget.solveMemoryBudgetForPack(pack, solve_budget, vision_on, 0, mtp_on and streamed_mtp_supported);
+        try streaming_budget.solveMemoryBudgetForPackWith(pack, solve_budget, vision_on, 0, mtp_on and streamed_mtp_supported, constraints);
     switch (solved) {
         .fits => |ev| {
             config.* = ev.config;
@@ -890,7 +919,7 @@ fn planMemoryBudgetStreaming(
             return false;
         },
         .too_small => |ts| {
-            report.min_budget_tenths = ts.min_tenths;
+            report.min_budget_tenths = if (ts.below_weight_budget) ts.min_weight_tenths else ts.min_tenths;
             report.resident_experts = ts.floor.resident;
             report.weights_trunk_bytes = raw_split.trunk;
             report.weights_extra_bytes = pack.split.trunk -| raw_split.trunk;
@@ -906,19 +935,25 @@ fn planMemoryBudgetStreaming(
             }
             if (early_refusal.* == null) {
                 var min_buf: [16]u8 = undefined;
-                const min_str = bills_refusal.formatTenthsGb(&min_buf, ts.min_tenths);
-                if (ts.below_vision) {
-                    early_refusal.* = try std.fmt.allocPrint(
-                        allocator,
-                        "budget ({d} MiB) is too small with vision enabled; need at least {s} GiB (or pass --no-vision)",
-                        .{ solve_budget / MiB, min_str },
-                    );
+                if (ts.below_weight_budget) {
+                    var tbuf: [640]u8 = undefined;
+                    const text = bills_refusal.weightBudgetBelowText(&tbuf, report.weight_budget_cap_tenths, ts.min_weight_tenths, .flag);
+                    early_refusal.* = try allocator.dupe(u8, text);
                 } else {
-                    early_refusal.* = try std.fmt.allocPrint(
-                        allocator,
-                        "budget ({d} MiB) is too small for this pack; minimum is {s} GiB",
-                        .{ solve_budget / MiB, min_str },
-                    );
+                    const min_str = bills_refusal.formatTenthsGb(&min_buf, ts.min_tenths);
+                    if (ts.below_vision) {
+                        early_refusal.* = try std.fmt.allocPrint(
+                            allocator,
+                            "budget ({d} MiB) is too small with vision enabled; need at least {s} GiB (or pass --no-vision)",
+                            .{ solve_budget / MiB, min_str },
+                        );
+                    } else {
+                        early_refusal.* = try std.fmt.allocPrint(
+                            allocator,
+                            "budget ({d} MiB) is too small for this pack; minimum is {s} GiB",
+                            .{ solve_budget / MiB, min_str },
+                        );
+                    }
                 }
             }
             return true;
@@ -997,7 +1032,7 @@ fn planWeightsAndExperts(
         report.weights_vision_bytes = if (vision_on) raw_split.vision else 0;
         report.weights_resident_total_bytes = pack.split.trunk +| report.weights_mtp_bytes +| report.weights_vision_bytes;
 
-        if (opts.ssd_budget_bytes > 0) {
+        if (opts.memory_budget_tenths == 0 and (opts.weight_budget_tenths > 0 or opts.ssd_budget_bytes > 0)) {
             budget_too_small_refusal = try planSsdBudgetStreaming(
                 allocator,
                 report,
@@ -1408,29 +1443,46 @@ pub fn compute(
     );
     const planning_ceiling = ceiling.planning();
 
+    const budget_choice = try streaming_budget.resolveBudgetDual(
+        opts.memory_budget_tenths,
+        opts.weight_budget_tenths,
+        opts.ssd_budget_bytes,
+        0,
+        0,
+        0,
+        streaming_layout != null,
+    );
     const given_mem_budget = streaming_budget.memoryBudgetTenthsToBytes(opts.memory_budget_tenths);
     if (opts.memory_budget_tenths > 0) config.expert_memory_budget_tenths = opts.memory_budget_tenths;
+    config.expert_weight_budget_tenths = budget_choice.weight_cap_tenths;
     const effective_budget: u64 = if (given_mem_budget > 0)
         @min(planning_ceiling, given_mem_budget)
     else
         planning_ceiling;
 
-    const budget_source_str: []const u8 = if (given_mem_budget > 0)
+    const budget_source_str: []const u8 = if (given_mem_budget > 0 and budget_choice.weight_cap_tenths > 0)
+        (if (given_mem_budget <= planning_ceiling)
+            (if (budget_choice.weight_from_legacy_ssd) "--memory-budget-gb + --ssd-budget-gb" else "--memory-budget-gb + --weight-budget-gb")
+        else
+            (if (budget_choice.weight_from_legacy_ssd) "--memory-budget-gb (capped by machine ceiling) + --ssd-budget-gb" else "--memory-budget-gb (capped by machine ceiling) + --weight-budget-gb"))
+    else if (given_mem_budget > 0)
         (if (given_mem_budget <= planning_ceiling) "--memory-budget-gb" else "--memory-budget-gb (capped by machine ceiling)")
+    else if (opts.weight_budget_tenths > 0)
+        "--weight-budget-gb"
     else if (opts.ssd_budget_bytes > 0)
         "--ssd-budget-gb"
     else
         "machine planning ceiling";
 
     // Vision default follows serve rules: on by default unless streaming without `vision_on_streamed`.
-    const wants_stream_plan = streaming_layout != null and (opts.memory_budget_tenths > 0 or opts.ssd_budget_bytes > 0 or config.expertStreamingRequired());
+    const wants_stream_plan = streaming_layout != null and (opts.memory_budget_tenths > 0 or budget_choice.weight_cap_tenths > 0 or config.expertStreamingRequired());
     const vision_default = config.has_vision and (!wants_stream_plan or arch_config.fact(&config, "vision_on_streamed"));
     const vision_choice = model_settings.VisionChoice.resolve(opts.vision_flag, null, vision_default);
     const vision_on = config.has_vision and vision_choice.on;
     config.keeps_tower = vision_on;
     settings_resolve.resolveConcurrencyWith(&config, resolve_env);
     const available = resolve_env.total_mem_bytes orelse status.getTotalMemBytes();
-    const kv_offload_budget: u64 = if (given_mem_budget > 0) effective_budget else if (opts.ssd_budget_bytes > 0) opts.ssd_budget_bytes else effective_budget;
+    const kv_offload_budget: u64 = if (given_mem_budget > 0) effective_budget else if (budget_choice.weight_cap_bytes > 0) budget_choice.weight_cap_bytes else effective_budget;
     bill_env.planKvOffload(&config, @intCast(bills_policy.defaultKvBits(&config)), if (wants_stream_plan) @min(available, kv_offload_budget) / 4 else available);
 
     const kv_cfg = bills_policy.configuredKvQuantFor(&config);
@@ -1466,6 +1518,9 @@ pub fn compute(
         .wired_margin_bytes = wired_margin,
         .planning_ceiling_bytes = planning_ceiling,
         .effective_budget_bytes = effective_budget,
+        .weight_budget_cap_bytes = budget_choice.weight_cap_bytes,
+        .weight_budget_cap_tenths = budget_choice.weight_cap_tenths,
+        .weight_from_legacy_ssd = budget_choice.weight_from_legacy_ssd,
         .streaming_layout = streaming_layout,
         .margin_bytes = if (is_ledger) machine.margin.bytes else 0,
         .margin_source = machine.margin.source,
@@ -1652,6 +1707,13 @@ pub fn writeText(r: *const Report, w: *std.Io.Writer) !void {
         fmtSize(&b2, r.effective_budget_bytes),
         r.budget_source,
     });
+    if (r.weight_budget_cap_bytes > 0) {
+        const wflag: []const u8 = if (r.weight_from_legacy_ssd) "--ssd-budget-gb" else "--weight-budget-gb";
+        try w.print("  weight cap:  {s}  ({s}; max resident + streamed expert cache/scratch)\n", .{
+            fmtSize(&b1, r.weight_budget_cap_bytes),
+            wflag,
+        });
+    }
 
     try w.print("\nMemory Breakdown:\n", .{});
     try w.print("  weights (resident):   {s:>10}  (trunk {s}", .{
@@ -1794,6 +1856,7 @@ pub fn writeJson(r: *const Report, w: *std.Io.Writer) !void {
     try jw.fieldInt("wired_margin_bytes", r.wired_margin_bytes);
     try jw.fieldInt("planning_ceiling_bytes", r.planning_ceiling_bytes);
     try jw.fieldInt("effective_budget_bytes", r.effective_budget_bytes);
+    try jw.fieldInt("weight_budget_cap_bytes", r.weight_budget_cap_bytes);
     try jw.fieldStr("budget_source", r.budget_source);
     try jw.endObject();
 
@@ -1981,7 +2044,9 @@ test "memory-bill: parseArgs handles flags, help, missing pack, invalid values, 
     try testing.expectEqual(error.BadValue, parseArgs(&.{ "/tmp/pack", "--prefix-cache-disk", "bogus" }).err.code);
     try testing.expectEqual(error.MissingValue, parseArgs(&.{ "/tmp/pack", "--prefix-cache-mem" }).err.code);
     try testing.expectEqual(error.BadValue, parseArgs(&.{ "/tmp/pack", "--prefix-cache-mem", "bogus" }).err.code);
-    try testing.expectEqual(error.ConflictingFlags, parseArgs(&.{ "/tmp/pack", "--memory-budget-gb", "20", "--ssd-budget-gb", "16" }).err.code);
+    try testing.expectEqual(error.ConflictingFlags, parseArgs(&.{ "/tmp/pack", "--weight-budget-gb", "20", "--ssd-budget-gb", "16" }).err.code);
+    try testing.expectEqual(error.ConflictingFlags, parseArgs(&.{ "/tmp/pack", "--memory-budget-gb", "16", "--weight-budget-gb", "20" }).err.code);
+    try testing.expectEqual(error.ConflictingFlags, parseArgs(&.{ "/tmp/pack", "--memory-budget-gb", "16", "--ssd-budget-gb", "20" }).err.code);
     try testing.expectEqual(error.ConflictingFlags, parseArgs(&.{ "/tmp/pack", "--vision", "--no-vision" }).err.code);
     try testing.expectEqual(error.ConflictingFlags, parseArgs(&.{ "/tmp/pack", "--mtp", "--no-mtp" }).err.code);
     try testing.expectEqual(error.ConflictingFlags, parseArgs(&.{ "/tmp/pack", "--prefill-chunk-min", "2048", "--prefill-chunk-max", "1024" }).err.code);

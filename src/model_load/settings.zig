@@ -54,6 +54,7 @@ pub fn applyModelSettings(config: *ModelConfig, o: model_settings.Override) void
     };
     config.overrides.mtp = o.mtp;
     config.overrides.memory_budget_tenths = o.memory_budget_gb orelse 0;
+    config.overrides.weight_budget_tenths = o.weight_budget_gb orelse 0;
     config.overrides.ssd_budget_gb = o.ssd_budget_gb orelse 0;
     config.overrides.budget_settings_conflict = o.budget_conflict;
     config.overrides.ssd_prefetch = o.ssd_prefetch;
@@ -96,12 +97,23 @@ pub fn applyModelSettings(config: *ModelConfig, o: model_settings.Override) void
         config.loop.spec.exit_cos_given = false;
     }
     if (yarnFactorIgnoredLine(config, o.yarn_factor)) |line| log.warn("{s}\n", .{line});
-    if (streaming_budget_mod.resolveBudget(0, 0, config.overrides.memory_budget_tenths, config.overrides.ssd_budget_gb, config.supportsExpertStreaming()).setting_ignored) {
+    const resolved_budget = streaming_budget_mod.resolveBudgetDual(
+        0,
+        0,
+        0,
+        config.overrides.memory_budget_tenths,
+        config.overrides.weight_budget_tenths,
+        config.overrides.ssd_budget_gb,
+        config.supportsExpertStreaming(),
+    ) catch null;
+    if (resolved_budget) |rb| if (rb.setting_ignored) {
         if (config.overrides.memory_budget_tenths > 0)
             log.warn("[model-settings] memory_budget_gb ignored: this checkpoint does not stream experts from SSD\n", .{});
+        if (config.overrides.weight_budget_tenths > 0)
+            log.warn("[model-settings] weight_budget_gb ignored: this checkpoint does not stream experts from SSD\n", .{});
         if (config.overrides.ssd_budget_gb > 0)
             log.warn("[model-settings] ssd_budget_gb ignored: this checkpoint does not stream experts from SSD\n", .{});
-    }
+    };
 }
 
 /// Total load-time Metal-resident weight + expert-streaming cache/scratch bytes held before serving.

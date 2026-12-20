@@ -23,7 +23,7 @@ const Sha256 = std.crypto.hash.sha2.Sha256;
 const Arr = mlx.mlx_array;
 const testing = std.testing;
 fn captureBudgetBytes(opts: kld.Options) u64 {
-    return if (opts.memory_budget_bytes > 0) opts.memory_budget_bytes else opts.ssd_budget_bytes;
+    return if (opts.memory_budget_bytes > 0) opts.memory_budget_bytes else if (opts.weight_budget_bytes > 0) opts.weight_budget_bytes else opts.ssd_budget_bytes;
 }
 
 pub fn accepts(cfg: *const model.ModelConfig, opts: kld.Options) !bool {

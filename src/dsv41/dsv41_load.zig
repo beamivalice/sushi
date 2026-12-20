@@ -30,5 +30,5 @@ pub fn followUntilWarmDone(xfm: *trunk.Trunk) !void {
 }
 
 pub const refusals = struct {
-    pub const SsdBudgetBelowVision = "--memory-budget-gb cannot hold the vision tower (--vision, or the default on DeepSeek-V4.1) beside the minimum expert cache. Raise the budget or pass --no-vision.";
+    pub const SsdBudgetBelowVision = "--memory-budget-gb / --weight-budget-gb cannot hold the vision tower (--vision, or the default on DeepSeek-V4.1) beside the minimum expert cache. Raise the budget or pass --no-vision.";
 };
