@@ -518,7 +518,8 @@ pub fn parse(alloc: std.mem.Allocator, body: []const u8) !Settings {
 /// Missing file = empty. Unreadable or malformed = empty, logged.
 pub fn load(alloc: std.mem.Allocator, io: std.Io, path: []const u8) Settings {
     if (path.len == 0) return .{};
-    const body = std.Io.Dir.cwd().readFileAlloc(io, path, alloc, .limited(1 << 20)) catch |err| {
+    const local_io = io_util.local(io);
+    const body = std.Io.Dir.cwd().readFileAlloc(local_io, path, alloc, .limited(1 << 20)) catch |err| {
         if (err != error.FileNotFound) log.warn("[model-settings] {s}: unreadable ({s}), ignored\n", .{ path, @errorName(err) });
         return .{};
     };
@@ -595,9 +596,10 @@ pub const ResolvedMcpWorkspace = struct {
 };
 
 fn openAndRealPathDirBuf(io: std.Io, path: []const u8, buf: *[std.fs.max_path_bytes]u8) ![]const u8 {
-    var dir = try std.Io.Dir.cwd().openDir(io, path, .{});
-    defer dir.close(io);
-    const n = try dir.realPath(io, buf);
+    const local_io = io_util.local(io);
+    var dir = try std.Io.Dir.cwd().openDir(local_io, path, .{});
+    defer dir.close(local_io);
+    const n = try dir.realPath(local_io, buf);
     return buf[0..n];
 }
 
@@ -1262,11 +1264,11 @@ pub const Edit = struct {
 
 /// Held by an edit that reads the file, merges into it and writes it (`writeSectionsLocked`), so no other write lands between.
 pub fn lockWrites(io: std.Io) void {
-    shared().write_mu.lockUncancelable(io);
+    shared().write_mu.lockUncancelable(io_util.local(io));
 }
 
 pub fn unlockWrites(io: std.Io) void {
-    shared().write_mu.unlock(io);
+    shared().write_mu.unlock(io_util.local(io));
 }
 
 pub const SectionEdits = struct {
@@ -1289,14 +1291,15 @@ pub fn writeEdits(alloc: std.mem.Allocator, io: std.Io, link_path: []const u8, s
 pub fn writeSectionsLocked(alloc: std.mem.Allocator, io: std.Io, link_path: []const u8, sections: []const SectionEdits) !void {
     if (link_path.len == 0) return error.HomeNotSet;
     if (!std.fs.path.isAbsolute(link_path)) return error.InvalidSettingsPath;
+    const local_io = io_util.local(io);
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     // A rename onto a symlink replaces the link, so the write goes to the file it points at.
-    const path: []const u8 = std.Io.Dir.cwd().realPathFileAlloc(io, link_path, arena) catch link_path;
+    const path: []const u8 = std.Io.Dir.cwd().realPathFileAlloc(local_io, link_path, arena) catch link_path;
     if (!std.fs.path.isAbsolute(path)) return error.InvalidSettingsPath;
 
-    const existing = std.Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(1 << 20)) catch |err| switch (err) {
+    const existing = std.Io.Dir.cwd().readFileAlloc(local_io, path, arena, .limited(1 << 20)) catch |err| switch (err) {
         error.FileNotFound => null,
         else => return err,
     };
@@ -1343,11 +1346,11 @@ pub fn writeSectionsLocked(alloc: std.mem.Allocator, io: std.Io, link_path: []co
     }
     const out = try std.json.Stringify.valueAlloc(arena, std.json.Value{ .object = root }, .{ .whitespace = .indent_2 });
 
-    if (std.fs.path.dirname(path)) |dir| try io_util.makeDirPath(io, dir);
+    if (std.fs.path.dirname(path)) |dir| try io_util.makeDirPath(local_io, dir);
     const tmp = try std.fmt.allocPrint(arena, "{s}.tmp{d}", .{ path, std.c.getpid() });
-    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = tmp, .data = out });
-    errdefer std.Io.Dir.cwd().deleteFile(io, tmp) catch {};
-    try std.Io.Dir.renameAbsolute(tmp, path, io);
+    try std.Io.Dir.cwd().writeFile(local_io, .{ .sub_path = tmp, .data = out });
+    errdefer std.Io.Dir.cwd().deleteFile(local_io, tmp) catch {};
+    try std.Io.Dir.renameAbsolute(tmp, path, local_io);
 }
 
 /// Removes a deleted model's saved override section (matching `trimSlash(section)`) from `link_path` if present.
@@ -1357,16 +1360,17 @@ pub fn removeModelSectionIfPresent(alloc: std.mem.Allocator, io: std.Io, link_pa
     if (link_path.len == 0 or !std.fs.path.isAbsolute(link_path)) return false;
     const want = trimSlash(section);
     if (want.len == 0 or !std.fs.path.isAbsolute(want)) return false;
-    lockWrites(io);
-    defer unlockWrites(io);
+    const local_io = io_util.local(io);
+    lockWrites(local_io);
+    defer unlockWrites(local_io);
 
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const path: []const u8 = std.Io.Dir.cwd().realPathFileAlloc(io, link_path, arena) catch link_path;
+    const path: []const u8 = std.Io.Dir.cwd().realPathFileAlloc(local_io, link_path, arena) catch link_path;
     if (!std.fs.path.isAbsolute(path)) return false;
 
-    const existing = std.Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(1 << 20)) catch |err| switch (err) {
+    const existing = std.Io.Dir.cwd().readFileAlloc(local_io, path, arena, .limited(1 << 20)) catch |err| switch (err) {
         error.FileNotFound => return false,
         else => return err,
     };
@@ -1385,11 +1389,11 @@ pub fn removeModelSectionIfPresent(alloc: std.mem.Allocator, io: std.Io, link_pa
     if (!removed) return false;
 
     const out = try std.json.Stringify.valueAlloc(arena, std.json.Value{ .object = root }, .{ .whitespace = .indent_2 });
-    if (std.fs.path.dirname(path)) |dir| try io_util.makeDirPath(io, dir);
+    if (std.fs.path.dirname(path)) |dir| try io_util.makeDirPath(local_io, dir);
     const tmp = try std.fmt.allocPrint(arena, "{s}.tmp{d}", .{ path, std.c.getpid() });
-    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = tmp, .data = out });
-    errdefer std.Io.Dir.cwd().deleteFile(io, tmp) catch {};
-    try std.Io.Dir.renameAbsolute(tmp, path, io);
+    try std.Io.Dir.cwd().writeFile(local_io, .{ .sub_path = tmp, .data = out });
+    errdefer std.Io.Dir.cwd().deleteFile(local_io, tmp) catch {};
+    try std.Io.Dir.renameAbsolute(tmp, path, local_io);
     return true;
 }
 

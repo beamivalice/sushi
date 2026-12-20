@@ -344,7 +344,7 @@ pub const ErrorSurface = union(enum) {
 /// stream gets the same response its non-streaming twin would; past it the same `type` and
 /// `message` ride the surface's terminal `error` event.
 pub fn sendGenerationError(allocator: std.mem.Allocator, stream: *Conn, err: anyerror, surface: ErrorSurface) !void {
-    if (stream.write_state.err != null or stream.peer_gone or err == error.WriteFailed) {
+    if (stream.write_state.hasError() or stream.peer_gone or err == error.WriteFailed) {
         server_state.slotRefusals().memory_context = null;
         server_state.slotRefusals().media = null;
         server_state.slotRefusals().forward = null;

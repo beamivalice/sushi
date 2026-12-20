@@ -198,6 +198,13 @@ pub const Known = error{
     EngramTableSplit,
     EngramRowCacheEmpty,
     MissingScales,
+    FillOpenFailed,
+    FillReadFailed,
+    FillShortRead,
+    FillSpanPastEof,
+    FillBounceUnavailable,
+    FillCancelled,
+    FillTimeout,
     // Host / registry / settings / metallib / HTTP / WebSocket / server_api errors
     IdTaken,
     ModelDirNotFound,

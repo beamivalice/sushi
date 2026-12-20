@@ -22,6 +22,7 @@ const server_api_call = @import("server_api_call.zig");
 const server_api_exports = @import("server_api_exports.zig");
 const host_call = @import("host_call.zig");
 const host_exports = @import("host_exports.zig");
+const http_conn = @import("http_conn.zig");
 const expectError = @import("test_expect.zig").expectError;
 
 test "tp: firstLostError never falls through to foreign @errorFromInt and preserves unmapped names" {
@@ -226,6 +227,13 @@ test "engram cross-unit ABI: verifySigs, layout parity, and Engram error name ma
         .{ .name = "EngramTableSplit", .err = error.EngramTableSplit },
         .{ .name = "EngramRowCacheEmpty", .err = error.EngramRowCacheEmpty },
         .{ .name = "MissingScales", .err = error.MissingScales },
+        .{ .name = "FillOpenFailed", .err = error.FillOpenFailed },
+        .{ .name = "FillReadFailed", .err = error.FillReadFailed },
+        .{ .name = "FillShortRead", .err = error.FillShortRead },
+        .{ .name = "FillSpanPastEof", .err = error.FillSpanPastEof },
+        .{ .name = "FillBounceUnavailable", .err = error.FillBounceUnavailable },
+        .{ .name = "FillCancelled", .err = error.FillCancelled },
+        .{ .name = "FillTimeout", .err = error.FillTimeout },
     }) |tc| {
         try std.testing.expectEqual(tc.err, err_name.toError(tc.name));
     }
@@ -337,4 +345,112 @@ test "server_api cross-unit ABI: verifySigs, TurnModels C-ABI error marshaling, 
 
     // Smoke-check `webui_indexHtml` through `server_api_exports.fns` directly.
     try std.testing.expect(server_api_exports.fns.webui_indexHtml().len > 0);
+}
+
+test "WsBridge.sendTextC marshals Known and unmapped errors across units and captures terminal status" {
+    const Sink = struct {
+        calls: usize = 0,
+        last_len: usize = 0,
+
+        fn sendOk(impl: *anyopaque, data: []const u8) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(impl));
+            self.calls += 1;
+            self.last_len = data.len;
+        }
+
+        fn sendKnown(_: *anyopaque, _: []const u8) anyerror!void {
+            return error.WriteFailed;
+        }
+
+        fn sendUnmapped(_: *anyopaque, _: []const u8) anyerror!void {
+            return error.CustomWsSendFault;
+        }
+    };
+
+    var sink: Sink = .{};
+    var ok_bridge: http_conn.WsBridge = .{
+        .impl = &sink,
+        .sendTextC = http_conn.WsBridge.cAbiSendText(Sink.sendOk),
+        .allocator = std.testing.allocator,
+    };
+    defer ok_bridge.reset();
+    const terminal_frame = "{\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}";
+    try ok_bridge.sendText(terminal_frame);
+    try std.testing.expectEqual(@as(usize, 1), sink.calls);
+    try std.testing.expectEqual(terminal_frame.len, sink.last_len);
+    try std.testing.expectEqualStrings("completed", ok_bridge.captured_status.?);
+
+    var known_bridge: http_conn.WsBridge = .{
+        .impl = &sink,
+        .sendTextC = http_conn.WsBridge.cAbiSendText(Sink.sendKnown),
+    };
+    try expectError(error.WriteFailed, known_bridge.sendText("hi"));
+
+    err_name.clearLast();
+    var unmapped_bridge: http_conn.WsBridge = .{
+        .impl = &sink,
+        .sendTextC = http_conn.WsBridge.cAbiSendText(Sink.sendUnmapped),
+    };
+    try expectError(error.EngineFailed, unmapped_bridge.sendText("hi"));
+    try std.testing.expectEqualStrings("CustomWsSendFault", err_name.last());
+}
+
+test "Conn.rebindLocalIoIf rebinds io/reader/writer vtables, preserves buffer state, and translates latched errors on restore" {
+    const io = std.testing.io;
+    var sv: [2]std.posix.socket_t = undefined;
+    if (std.posix.errno(std.c.socketpair(std.posix.AF.UNIX, std.posix.SOCK.STREAM, 0, &sv)) != .SUCCESS) {
+        return error.SocketPairFailed;
+    }
+    defer _ = std.posix.system.close(sv[0]);
+    defer _ = std.posix.system.close(sv[1]);
+
+    const conn = try std.testing.allocator.create(http_conn.Conn);
+    defer std.testing.allocator.destroy(conn);
+    http_conn.Conn.init(conn, .{ .socket = .{ .handle = sv[0], .address = .{ .ip4 = .loopback(0) } } }, io);
+
+    // Simulate foreign compile unit's vtables on io, read_state, and write_state, plus buffered reader state.
+    var foreign_io_vt: std.Io.VTable = io.vtable.*;
+    const foreign_io: std.Io = .{ .userdata = io.userdata, .vtable = &foreign_io_vt };
+    var foreign_r_vt: std.Io.Reader.VTable = conn.read_state.interface.vtable.*;
+    var foreign_w_vt: std.Io.Writer.VTable = conn.write_state.interface.vtable.*;
+
+    conn.io = foreign_io;
+    conn.read_state.io = foreign_io;
+    conn.read_state.interface.vtable = &foreign_r_vt;
+    conn.read_state.interface.seek = 3;
+    conn.read_state.interface.end = 11;
+    conn.write_state.io = foreign_io;
+    conn.write_state.interface.vtable = &foreign_w_vt;
+
+    {
+        const guard = conn.rebindLocalIoIf(true);
+        defer guard.restore();
+
+        // All three vtables rebound to local unit, buffered reader offsets preserved.
+        try std.testing.expect(conn.io.vtable != &foreign_io_vt);
+        try std.testing.expectEqual(io.vtable, conn.io.vtable);
+        try std.testing.expectEqual(io.vtable, conn.read_state.io.vtable);
+        try std.testing.expect(conn.read_state.interface.vtable != &foreign_r_vt);
+        try std.testing.expectEqual(@as(usize, 3), conn.read_state.interface.seek);
+        try std.testing.expectEqual(@as(usize, 11), conn.read_state.interface.end);
+        try std.testing.expectEqual(io.vtable, conn.write_state.io.vtable);
+        try std.testing.expect(conn.write_state.interface.vtable != &foreign_w_vt);
+
+        // Simulate read & write errors latched while inside the foreign unit.
+        conn.read_state.err = error.ConnectionResetByPeer;
+        conn.write_state.err = error.BrokenPipe;
+    }
+
+    // Original vtables restored; raw foreign error IDs cleared; error names preserved safely.
+    try std.testing.expectEqual(@as(*const std.Io.VTable, &foreign_io_vt), conn.io.vtable);
+    try std.testing.expectEqual(@as(*const std.Io.VTable, &foreign_io_vt), conn.read_state.io.vtable);
+    try std.testing.expectEqual(@as(*const std.Io.Reader.VTable, &foreign_r_vt), conn.read_state.interface.vtable);
+    try std.testing.expectEqual(@as(*const std.Io.VTable, &foreign_io_vt), conn.write_state.io.vtable);
+    try std.testing.expectEqual(@as(*const std.Io.Writer.VTable, &foreign_w_vt), conn.write_state.interface.vtable);
+
+    try std.testing.expectEqual(@as(?std.Io.net.Stream.Reader.Error, null), conn.read_state.err);
+    try std.testing.expectEqualStrings("ConnectionResetByPeer", conn.readErrorName().?);
+    try std.testing.expectEqual(@as(?anyerror, null), conn.write_state.err);
+    try std.testing.expect(conn.write_state.hasError());
+    try std.testing.expectEqualStrings("BrokenPipe", conn.write_state.errorName().?);
 }

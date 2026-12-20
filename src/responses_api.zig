@@ -32,6 +32,7 @@ const stream_pump = @import("stream_pump.zig");
 const request_media = @import("media_types.zig");
 const request_policy = @import("request_policy.zig");
 const io_util = @import("io_util.zig");
+const err_name = @import("err_name.zig");
 const trunk = @import("trunk.zig");
 const reply_mod = @import("reply.zig");
 const tool_progress = @import("tool_progress.zig");
@@ -4776,6 +4777,8 @@ fn orphanFunctionCallOutputId(input_val: std.json.Value, prev_history: ?[]const 
 
 fn wsBridgeSend(impl: *anyopaque, data: []const u8) anyerror!void {
     const ws_conn: *WsConnT = @ptrCast(@alignCast(impl));
+    const guard = ws_conn.conn.rebindLocalIo();
+    defer guard.restore();
     try ws_conn.writeText(data);
 }
 
@@ -4816,7 +4819,7 @@ fn wsEndOf(err: anyerror, message_limit: usize, reason_buf: *[123]u8) WsEnd {
             break :blk .{ .code = 1009, .reason = msg };
         },
         else => blk: {
-            log.warn("WS /v1/responses ended: {s}\n", .{@errorName(err)});
+            log.warn("WS /v1/responses ended: {s}\n", .{err_name.format(err)});
             break :blk .{ .code = 1011, .reason = "internal error" };
         },
     };
@@ -4853,11 +4856,15 @@ fn wsServeTurns(allocator: std.mem.Allocator, stream: *Conn, ws_conn: *WsConnT, 
     var local_cache: WsLocalCache = .{ .gpa = allocator };
     defer local_cache.deinit();
 
-    var bridge: WsBridge = .{ .impl = ws_conn, .sendTextFn = &wsBridgeSend, .allocator = allocator };
+    var bridge: WsBridge = .{
+        .impl = ws_conn,
+        .sendTextC = WsBridge.cAbiSendText(wsBridgeSend),
+        .allocator = allocator,
+    };
     defer bridge.reset();
 
     while (true) {
-        if (stream.write_state.err != null or stream.peer_gone) return .{ .code = null };
+        if (stream.write_state.hasError() or stream.peer_gone) return .{ .code = null };
         if (runtime_state.shared().shutdown_requested.load(.acquire)) return error.Shutdown;
         const msg = try ws_conn.readMessage(allocator);
         defer allocator.free(msg.payload);
@@ -4975,14 +4982,14 @@ fn wsServeTurns(allocator: std.mem.Allocator, stream: *Conn, ws_conn: *WsConnT, 
         });
         if (kept) |sr| local_cache.put(sr) catch sr.deinit();
         turn_result catch |err| {
-            if (stream.write_state.err != null or stream.peer_gone or err == error.WriteFailed) return .{ .code = null };
-            log.warn("WS handleResponses error: {s}\n", .{@errorName(err)});
+            if (stream.write_state.hasError() or stream.peer_gone or err == error.WriteFailed) return .{ .code = null };
+            log.warn("WS handleResponses error: {s}\n", .{err_name.format(err)});
             wsGenerationErrorTurn(allocator, ws_conn, err) catch |write_err| {
-                if (write_err == error.WriteFailed or stream.write_state.err != null or stream.peer_gone) return .{ .code = null };
+                if (write_err == error.WriteFailed or stream.write_state.hasError() or stream.peer_gone) return .{ .code = null };
             };
             continue;
         };
-        if (stream.write_state.err != null or stream.peer_gone) return .{ .code = null };
+        if (stream.write_state.hasError() or stream.peer_gone) return .{ .code = null };
 
         if (prev_in_local) {
             if (wsTurnShouldEvictPrev(bridge.captured_status)) local_cache.evict(prev_id_owned.?);

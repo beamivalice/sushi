@@ -124,7 +124,8 @@ fn onTpLost() void {
 const webui_security_headers = "X-Frame-Options: DENY\r\nContent-Security-Policy: frame-ancestors 'none'\r\n";
 
 fn activeDownloadGate(io: std.Io, folder: *const FolderId) bool {
-    return downloads.hasActiveJobFor(io, folder) or loop_download.hasActiveJobFor(io, folder);
+    const local_io = io_util.local(io);
+    return downloads.hasActiveJobFor(local_io, folder) or loop_download.hasActiveJobFor(local_io, folder);
 }
 
 fn activeDownloadAny() bool {
@@ -913,20 +914,20 @@ fn handleConnectionThread(args: *http_conn.ConnThreadArgs) void {
                 // + other low-level errors. Surface the actual cause from write_state.err /
                 // read_state.err so debug logs distinguish "client hung up" from real bugs.
                 if (err == error.WriteFailed) {
-                    if (conn.write_state.err) |we| {
-                        log.debug("  -> client disconnected (write: {s})\n", .{@errorName(we)});
+                    if (conn.write_state.errorName()) |we_name| {
+                        log.debug("  -> client disconnected (write: {s})\n", .{we_name});
                     } else {
                         log.debug("  -> client disconnected (write)\n", .{});
                     }
                 } else {
-                    if (conn.read_state.err) |re| {
-                        log.debug("  -> client disconnected (read: {s})\n", .{@errorName(re)});
+                    if (conn.readErrorName()) |re_name| {
+                        log.debug("  -> client disconnected (read: {s})\n", .{re_name});
                     } else {
                         log.debug("  -> client disconnected (read)\n", .{});
                     }
                 }
             },
-            else => log.err("  -> error: {}\n", .{err}),
+            else => log.err("  -> error: {s}\n", .{err_name.format(err)}),
         }
     };
     args.allocator.destroy(args);

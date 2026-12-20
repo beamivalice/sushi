@@ -1062,7 +1062,7 @@ pub const ModelRegistry = struct {
                 const disk: DiskPresence = if (m.has_dir)
                     .{ .exists = true, .has_config = m.has_config, .has_safetensors = m.has_safetensors }
                 else
-                    probeDiskPresence(self.io, m.path);
+                    probeDiskPresence(self.localIo(), m.path);
                 const stub = try self.registerStubAt(m.id, m.path, m.folder, m.bytes_on_disk, m.model_type, m.streaming_index_complete, disk);
                 stub.bytes_linked = m.bytes_linked;
                 stub.bytes_total = m.bytes_total;
@@ -1412,7 +1412,7 @@ pub const ModelRegistry = struct {
             else => return .unknown,
         };
         if (had_safetensors and probe.bytes_on_disk == null) {
-            const disk = probeDiskPresence(self.io, path);
+            const disk = probeDiskPresence(self.localIo(), path);
             if (disk.indeterminate) return .unknown;
             if (!disk.has_safetensors) {
                 return if (self.pullWritesAt(path)) .unknown else .not_listable;
@@ -1430,12 +1430,12 @@ pub const ModelRegistry = struct {
 
     fn hasActiveDownloadFolder(self: *const ModelRegistry, folder: *const FolderId) bool {
         const gate = self.active_download_gate orelse return false;
-        return gate(self.io, folder);
+        return gate(self.localIo(), folder);
     }
 
     fn hasActiveDownloadAt(self: *const ModelRegistry, path: []const u8) bool {
         if (self.active_download_gate == null) return false;
-        const folder = FolderId.of(self.io, path) catch return self.hasAnyActiveDownload();
+        const folder = FolderId.of(self.localIo(), path) catch return self.hasAnyActiveDownload();
         return self.hasActiveDownloadFolder(&folder);
     }
 
@@ -1532,7 +1532,7 @@ pub const ModelRegistry = struct {
             // the walk already found a superseding copy of the same id (a `models_dir` pack or a newer HF snapshot).
             c.verdict = if (c.from_hf_cache and (!hf_on or c.superseded)) .not_listable else self.probeVerdict(c.copy, c.had_safetensors);
             if (c.verdict == .not_listable) {
-                c.folder = FolderId.of(self.io, c.copy) catch .unset;
+                c.folder = FolderId.of(self.localIo(), c.copy) catch .unset;
             }
         }
         self.mutex.lockUncancelable(self.localIo());
@@ -1628,7 +1628,7 @@ pub const ModelRegistry = struct {
         for (candidates) |c| {
             if (c.verdict != .not_listable or !self.mayRetireLocked(c.entry, c.at, read)) continue;
             const busy = if (c.folder.len > 0) self.hasActiveDownloadFolder(&c.folder) else blk: {
-                const f = FolderId.of(self.io, c.at) catch break :blk self.hasAnyActiveDownload();
+                const f = FolderId.of(self.localIo(), c.at) catch break :blk self.hasAnyActiveDownload();
                 break :blk self.hasActiveDownloadFolder(&f);
             };
             if (busy) continue;
@@ -1713,7 +1713,7 @@ pub const ModelRegistry = struct {
             }
         }
         e.releaseRetiredCpuState();
-        self.state_cond.broadcast(self.io);
+        self.state_cond.broadcast(self.localIo());
         log.info("[registry] {s}: its folder is gone, is no model discovery lists, or another entry holds it; dropped from the model list\n", .{e.id});
     }
 
@@ -1770,9 +1770,10 @@ pub const ModelRegistry = struct {
     };
 
     fn resolveWritableRoots(self: *ModelRegistry, allocator: std.mem.Allocator, settings_path: []const u8) WritableRoots {
+        const io = self.localIo();
         var out: WritableRoots = .{};
         const boot_roots = if (self.discovery) |d| d.roots else &.{};
-        var file = model_settings.load(self.allocator, self.io, settings_path);
+        var file = model_settings.load(self.allocator, io, settings_path);
         defer file.deinit();
         const srv = model_settings.server(&file);
         var with_file: [10][]const u8 = undefined;
@@ -1781,7 +1782,7 @@ pub const ModelRegistry = struct {
         if (std.c.getenv("HOME")) |h| {
             const home = std.mem.span(h);
             if (home.len > 0) {
-                out.home_fid = FolderId.of(self.io, home) catch null;
+                out.home_fid = FolderId.of(io, home) catch null;
                 if (roots.len == 0 and !model_settings.shared().launch_locks.models_dir.set) {
                     if (std.fmt.bufPrint(&default_root_buf, "{s}/.sushi/models", .{home})) |def_root| {
                         with_file[0] = def_root;
@@ -1793,19 +1794,19 @@ pub const ModelRegistry = struct {
         const hf_root_owned = model_discovery.hfHubCacheRoot(allocator) catch null;
         defer if (hf_root_owned) |p| allocator.free(p);
         if (hf_root_owned) |hf_root| {
-            if (std.Io.Dir.cwd().openDir(self.io, hf_root, .{})) |hd| {
+            if (std.Io.Dir.cwd().openDir(io, hf_root, .{})) |hd| {
                 var hdir = hd;
-                hdir.close(self.io);
-                out.hf_fid = FolderId.of(self.io, hf_root) catch null;
+                hdir.close(io);
+                out.hf_fid = FolderId.of(io, hf_root) catch null;
             } else |_| {}
         }
 
         // Only existing directories can serve as writable roots, and never `/`, `$HOME`, or the HF Hub cache.
         for (roots) |r| {
             if (r.len == 0 or !std.fs.path.isAbsolute(r)) continue;
-            var rd = std.Io.Dir.cwd().openDir(self.io, r, .{}) catch continue;
-            rd.close(self.io);
-            const rf = FolderId.of(self.io, r) catch continue;
+            var rd = std.Io.Dir.cwd().openDir(io, r, .{}) catch continue;
+            rd.close(io);
+            const rf = FolderId.of(io, r) catch continue;
             if (std.mem.eql(u8, rf.bytes(), "/")) continue;
             if (out.home_fid) |hf| if (rf.eql(&hf)) continue;
             if (out.hf_fid) |hcf| if (rf.eql(&hcf)) continue;
@@ -1832,6 +1833,7 @@ pub const ModelRegistry = struct {
     };
 
     fn validateDeletePath(self: *ModelRegistry, allocator: std.mem.Allocator, wr: *const WritableRoots, target_path: []const u8) DeleteError!ValidatedTarget {
+        const io = self.localIo();
         const clean_target = std.mem.trimEnd(u8, target_path, "/");
         if (clean_target.len == 0 or !std.fs.path.isAbsolute(clean_target)) return error.OutsideModelsDir;
         if (hasHfSnapshotSegment(clean_target)) return error.HfCacheReadOnly;
@@ -1845,11 +1847,11 @@ pub const ModelRegistry = struct {
         errdefer allocator.free(base_name);
 
         var missing_parent = false;
-        const canon_parent = std.Io.Dir.cwd().realPathFileAlloc(self.io, parent_path, allocator) catch |err| switch (err) {
+        const canon_parent = std.Io.Dir.cwd().realPathFileAlloc(io, parent_path, allocator) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.FileNotFound => blk: {
                 missing_parent = true;
-                const parent_fid = FolderId.of(self.io, parent_path) catch return error.OutsideModelsDir;
+                const parent_fid = FolderId.of(io, parent_path) catch return error.OutsideModelsDir;
                 break :blk try allocator.dupeSentinel(u8, parent_fid.bytes(), 0);
             },
             else => return error.OutsideModelsDir,
@@ -1859,13 +1861,13 @@ pub const ModelRegistry = struct {
         if (hasHfSnapshotSegment(canon_parent)) return error.HfCacheReadOnly;
         if (wr.hf_fid) |hcf| {
             const hf_slice = [_]FolderId{hcf};
-            if (matchAncestorRoot(self.io, canon_parent, &hf_slice) != null) return error.HfCacheReadOnly;
+            if (matchAncestorRoot(io, canon_parent, &hf_slice) != null) return error.HfCacheReadOnly;
         }
 
         if (missing_parent) {
             // The `<org>` parent was already trashed; verify containment via FolderId walk so we retire cleanly
             // instead of returning 403 OutsideModelsDir.
-            const parent_match = matchAncestorRoot(self.io, canon_parent, wr.slice()) orelse return error.OutsideModelsDir;
+            const parent_match = matchAncestorRoot(io, canon_parent, wr.slice()) orelse return error.OutsideModelsDir;
             if (parent_match.depth == 0) return error.OutsideModelsDir;
             return .{
                 .parent_dir = null,
@@ -1877,23 +1879,23 @@ pub const ModelRegistry = struct {
             };
         }
 
-        var parent_dir = std.Io.Dir.openDirAbsolute(self.io, canon_parent, .{}) catch return error.OutsideModelsDir;
-        errdefer parent_dir.close(self.io);
+        var parent_dir = std.Io.Dir.openDirAbsolute(io, canon_parent, .{}) catch return error.OutsideModelsDir;
+        errdefer parent_dir.close(io);
 
         // Stat without following symlinks so a symlinked pack folder unlinks only the link itself.
-        const target_st: ?std.Io.File.Stat = parent_dir.statFile(self.io, base_name, .{ .follow_symlinks = false }) catch |err| switch (err) {
+        const target_st: ?std.Io.File.Stat = parent_dir.statFile(io, base_name, .{ .follow_symlinks = false }) catch |err| switch (err) {
             error.FileNotFound => null,
             else => return error.DeleteFailed,
         };
         const is_symlink = if (target_st) |st| st.kind == .sym_link else false;
 
         // Verify `canon_parent` lives inside (or equals) an active writable models root.
-        const parent_match = matchAncestorRoot(self.io, canon_parent, wr.slice()) orelse return error.OutsideModelsDir;
+        const parent_match = matchAncestorRoot(io, canon_parent, wr.slice()) orelse return error.OutsideModelsDir;
         var canon_target: ?[:0]u8 = null;
         errdefer if (canon_target) |ct| allocator.free(ct);
         if (target_st != null and !is_symlink) {
             // Resolve through the already-opened `parent_dir` fd so intermediate symlinks cannot diverge.
-            const ct = parent_dir.realPathFileAlloc(self.io, base_name, allocator) catch |err| switch (err) {
+            const ct = parent_dir.realPathFileAlloc(io, base_name, allocator) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 else => return error.OutsideModelsDir,
             };
@@ -1901,14 +1903,14 @@ pub const ModelRegistry = struct {
             if (hasHfSnapshotSegment(ct)) return error.HfCacheReadOnly;
             if (wr.hf_fid) |hcf| {
                 const hf_slice = [_]FolderId{hcf};
-                if (matchAncestorRoot(self.io, ct, &hf_slice) != null) return error.HfCacheReadOnly;
+                if (matchAncestorRoot(io, ct, &hf_slice) != null) return error.HfCacheReadOnly;
             }
             if (std.mem.eql(u8, ct, "/")) return error.OutsideModelsDir;
-            const target_fid = FolderId.of(self.io, ct) catch return error.OutsideModelsDir;
+            const target_fid = FolderId.of(io, ct) catch return error.OutsideModelsDir;
             if (wr.home_fid) |hf| if (target_fid.eql(&hf)) return error.OutsideModelsDir;
             for (wr.slice()) |rf| if (target_fid.eql(&rf)) return error.OutsideModelsDir;
             const target_parent = std.fs.path.dirname(ct) orelse return error.OutsideModelsDir;
-            _ = matchAncestorRoot(self.io, target_parent, wr.slice()) orelse return error.OutsideModelsDir;
+            _ = matchAncestorRoot(io, target_parent, wr.slice()) orelse return error.OutsideModelsDir;
         }
         return .{
             .parent_dir = parent_dir,
@@ -1929,10 +1931,11 @@ pub const ModelRegistry = struct {
     }
 
     pub fn validateDeleteTargetWithSettings(self: *ModelRegistry, allocator: std.mem.Allocator, settings_path: []const u8, id: []const u8) DeleteError!void {
+        const io = self.localIo();
         const wr = self.resolveWritableRoots(allocator, settings_path);
         const path_copy: []u8 = blk: {
-            self.mutex.lockUncancelable(self.io);
-            defer self.mutex.unlock(self.io);
+            self.mutex.lockUncancelable(io);
+            defer self.mutex.unlock(io);
             const e = self.peekLocked(id) orelse return error.UnknownModelId;
             if (e.from_hf_cache) return error.HfCacheReadOnly;
             if (e.deleting or e.state == .loading or e.state == .evicting or e.refcount.load(.acquire) > 0) {
@@ -1943,7 +1946,7 @@ pub const ModelRegistry = struct {
         defer allocator.free(path_copy);
         if (self.hasActiveDownloadAt(path_copy)) return error.DownloadInProgress;
         var validated = try self.validateDeletePath(allocator, &wr, path_copy);
-        validated.deinit(self.io, allocator);
+        validated.deinit(io, allocator);
     }
 
     /// Delete an unloaded model's folder from disk and retire its registry entry (`POST /v1/models/delete`).
@@ -1955,6 +1958,7 @@ pub const ModelRegistry = struct {
     }
 
     pub fn deleteModelWithSettings(self: *ModelRegistry, allocator: std.mem.Allocator, settings_path: []const u8, id: []const u8) DeleteError!DeleteResult {
+        const io = self.localIo();
         const wr = self.resolveWritableRoots(allocator, settings_path);
 
         // Snapshot target identity and verify it is unheld under the registry mutex.
@@ -1967,8 +1971,8 @@ pub const ModelRegistry = struct {
             freed_bytes: u64,
         };
         const snap: Snapshot = blk: {
-            self.mutex.lockUncancelable(self.io);
-            defer self.mutex.unlock(self.io);
+            self.mutex.lockUncancelable(io);
+            defer self.mutex.unlock(io);
             const e = self.peekLocked(id) orelse return error.UnknownModelId;
             if (e.from_hf_cache) return error.HfCacheReadOnly;
             if (!unheldLocked(e)) return error.ModelBusy;
@@ -1990,15 +1994,15 @@ pub const ModelRegistry = struct {
         if (self.hasActiveDownloadAt(snap.path_copy)) return error.DownloadInProgress;
 
         var validated = try self.validateDeletePath(allocator, &wr, snap.path_copy);
-        defer validated.deinit(self.io, allocator);
+        defer validated.deinit(io, allocator);
 
         // Atomically re-verify, reserve retirement capacity, and claim `deleting` under mutex BEFORE touching disk
         // so no load, rescan, download, or duplicate delete can race while `deleteTree` runs, and a disk error
         // rolls back `deleting` without silently dropping an intact entry.
-        const target_folder = FolderId.of(self.io, snap.path_copy) catch FolderId.unset;
+        const target_folder = FolderId.of(io, snap.path_copy) catch FolderId.unset;
         {
-            self.mutex.lockUncancelable(self.io);
-            defer self.mutex.unlock(self.io);
+            self.mutex.lockUncancelable(io);
+            defer self.mutex.unlock(io);
             if (!self.listsLocked(snap.entry) or snap.entry.path.ptr != snap.path_ptr or snap.entry.path.len != snap.path_len) {
                 return error.UnknownModelId;
             }
@@ -2013,26 +2017,26 @@ pub const ModelRegistry = struct {
         }
         var retired_ok = false;
         defer if (!retired_ok) {
-            self.mutex.lockUncancelable(self.io);
-            defer self.mutex.unlock(self.io);
+            self.mutex.lockUncancelable(io);
+            defer self.mutex.unlock(io);
             self.retired_reserved -= 1;
             snap.entry.deleting = false;
-            self.state_cond.broadcast(self.io);
+            self.state_cond.broadcast(io);
         };
 
         var actual_freed: u64 = 0;
         if (validated.target_st != null) {
             if (validated.parent_dir) |*parent_dir| {
-                const cur_st = parent_dir.statFile(self.io, validated.base_name, .{ .follow_symlinks = false }) catch |err| switch (err) {
+                const cur_st = parent_dir.statFile(io, validated.base_name, .{ .follow_symlinks = false }) catch |err| switch (err) {
                     error.FileNotFound => null,
                     else => return error.DeleteFailed,
                 };
                 if (cur_st) |st| {
                     if (st.kind == .sym_link) {
-                        parent_dir.deleteFile(self.io, validated.base_name) catch return error.DeleteFailed;
+                        parent_dir.deleteFile(io, validated.base_name) catch return error.DeleteFailed;
                         actual_freed = 0;
                     } else {
-                        parent_dir.deleteTree(self.io, validated.base_name) catch return error.DeleteFailed;
+                        parent_dir.deleteTree(io, validated.base_name) catch return error.DeleteFailed;
                         actual_freed = snap.freed_bytes;
                     }
                 }
@@ -2040,8 +2044,8 @@ pub const ModelRegistry = struct {
         }
 
         {
-            self.mutex.lockUncancelable(self.io);
-            defer self.mutex.unlock(self.io);
+            self.mutex.lockUncancelable(io);
+            defer self.mutex.unlock(io);
             self.retired_reserved -= 1;
             snap.entry.deleting = false;
             self.retireLockedAssumeCapacity(snap.entry);
@@ -2054,24 +2058,24 @@ pub const ModelRegistry = struct {
             if (std.fs.path.dirname(validated.canon_parent)) |grandparent| {
                 const org_name = std.fs.path.basename(validated.canon_parent);
                 if (org_name.len > 0) {
-                    if (std.Io.Dir.openDirAbsolute(self.io, grandparent, .{})) |gd| {
+                    if (std.Io.Dir.openDirAbsolute(io, grandparent, .{})) |gd| {
                         var gp_dir = gd;
-                        defer gp_dir.close(self.io);
-                        gp_dir.deleteDir(self.io, org_name) catch {};
+                        defer gp_dir.close(io);
+                        gp_dir.deleteDir(io, org_name) catch {};
                     } else |_| {}
                 }
             }
         }
 
         // Clean up any saved per-model override section in model-settings.json (best-effort).
-        _ = model_settings.removeModelSectionIfPresent(self.allocator, self.io, settings_path, snap.path_copy) catch {};
+        _ = model_settings.removeModelSectionIfPresent(self.allocator, io, settings_path, snap.path_copy) catch {};
         if (validated.canon_target) |ct| {
             if (!std.mem.eql(u8, ct, snap.path_copy)) {
-                _ = model_settings.removeModelSectionIfPresent(self.allocator, self.io, settings_path, ct) catch {};
+                _ = model_settings.removeModelSectionIfPresent(self.allocator, io, settings_path, ct) catch {};
             }
         }
 
-        model_discovery.clearStubMetaCache(self.io);
+        model_discovery.clearStubMetaCache(io);
         log.info("[registry] deleted model {s} from disk ({s}, {d} bytes)\n", .{ snap.id_copy, snap.path_copy, actual_freed });
         return .{ .id = snap.id_copy, .freed_bytes = actual_freed, .folder = target_folder };
     }
@@ -2090,20 +2094,21 @@ pub const ModelRegistry = struct {
     /// to one) is present, so moving either the pack folder or its model files to Trash is detected immediately.
     fn probeDiskPresence(io: std.Io, path: []const u8) DiskPresence {
         if (path.len == 0) return .{};
-        var dir = std.Io.Dir.cwd().openDir(io, path, .{ .iterate = true }) catch |err| switch (err) {
+        const local_io = io_util.local(io);
+        var dir = std.Io.Dir.cwd().openDir(local_io, path, .{ .iterate = true }) catch |err| switch (err) {
             error.FileNotFound, error.NotDir => return .{},
             else => return .{ .indeterminate = true },
         };
-        defer dir.close(io);
+        defer dir.close(local_io);
         var cfg_err = false;
         const has_cfg = blk: {
-            if (dir.statFile(io, "config.json", .{})) |st| {
+            if (dir.statFile(local_io, "config.json", .{})) |st| {
                 if (st.kind == .file) break :blk true;
             } else |err| switch (err) {
                 error.FileNotFound, error.NotDir => {},
                 else => cfg_err = true,
             }
-            if (dir.statFile(io, "params.json", .{})) |st| {
+            if (dir.statFile(local_io, "params.json", .{})) |st| {
                 if (st.kind == .file) break :blk true;
             } else |err| switch (err) {
                 error.FileNotFound, error.NotDir => {},
@@ -2115,13 +2120,13 @@ pub const ModelRegistry = struct {
         var st_err = false;
         var it = dir.iterate();
         while (true) {
-            const ent_opt = it.next(io) catch {
+            const ent_opt = it.next(local_io) catch {
                 st_err = true;
                 break;
             };
             const ent = ent_opt orelse break;
             if (!std.mem.endsWith(u8, ent.name, ".safetensors")) continue;
-            const st = dir.statFile(io, ent.name, .{}) catch |err| switch (err) {
+            const st = dir.statFile(local_io, ent.name, .{}) catch |err| switch (err) {
                 error.FileNotFound, error.NotDir => continue,
                 else => {
                     st_err = true;
@@ -2145,7 +2150,8 @@ pub const ModelRegistry = struct {
     /// Rate-limited to at most once per second unless `force` is true, and performs all filesystem I/O outside
     /// `self.mutex`. Never retires loaded/in-flight models, synthetic non-existent stubs, or folders with an active pull.
     pub fn pruneVanishedOnDisk(self: *ModelRegistry, force: bool) u32 {
-        const now_ms = io_util.nowMsMonotonic(self.io);
+        const io = self.localIo();
+        const now_ms = io_util.nowMsMonotonic(io);
         const Cand = struct {
             entry: *LoadedModel,
             at: []const u8,
@@ -2162,8 +2168,8 @@ pub const ModelRegistry = struct {
             cands.deinit(self.allocator);
         }
         const read: u64 = blk: {
-            self.mutex.lockUncancelable(self.io);
-            defer self.mutex.unlock(self.io);
+            self.mutex.lockUncancelable(io);
+            defer self.mutex.unlock(io);
             if (!force and self.last_prune_ms != 0 and now_ms - self.last_prune_ms < 1000) return 0;
             self.last_prune_ms = now_ms;
             const r = self.beginReadLocked();
@@ -2192,10 +2198,10 @@ pub const ModelRegistry = struct {
         var any_vanished = false;
         for (cands.items) |*c| {
             if (self.pullWritesAt(c.path_copy)) continue;
-            const disk = probeDiskPresence(self.io, c.path_copy);
+            const disk = probeDiskPresence(io, c.path_copy);
             if (disk.indeterminate) continue;
             if ((c.had_dir and !disk.exists) or (c.had_config and !disk.has_config) or (c.had_safetensors and !disk.has_safetensors)) {
-                c.folder = FolderId.of(self.io, c.path_copy) catch .unset;
+                c.folder = FolderId.of(io, c.path_copy) catch .unset;
                 c.vanished = true;
                 any_vanished = true;
             }
@@ -2204,8 +2210,8 @@ pub const ModelRegistry = struct {
 
         var removed: u32 = 0;
         {
-            self.mutex.lockUncancelable(self.io);
-            defer self.mutex.unlock(self.io);
+            self.mutex.lockUncancelable(io);
+            defer self.mutex.unlock(io);
             for (cands.items) |c| {
                 if (!c.vanished) continue;
                 if (!self.mayRetireLocked(c.entry, c.at, read)) continue;
@@ -2215,7 +2221,7 @@ pub const ModelRegistry = struct {
             }
             if (removed > 0) self.walk_applied = self.beginReadLocked();
         }
-        if (removed > 0) model_discovery.clearStubMetaCache(self.io);
+        if (removed > 0) model_discovery.clearStubMetaCache(io);
         return removed;
     }
 

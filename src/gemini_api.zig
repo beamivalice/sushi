@@ -422,7 +422,7 @@ pub fn handleGemini(
             // never emit a second HTTP status line into the open JSON array. If the socket
             // is still writable, append the Gemini error envelope as the final element and
             // terminate the chunked body cleanly.
-            if (stream.write_state.err == null and !stream.peer_gone) {
+            if (!stream.write_state.hasError() and !stream.peer_gone) {
                 if (generation_stream.mapGenerationError(allocator, err)) |mapped| {
                     defer mapped.deinit(allocator);
                     if (mapped.envelope().body(allocator, .gemini)) |err_body| {

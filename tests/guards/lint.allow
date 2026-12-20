@@ -3,6 +3,8 @@ const-write src/model_handle.zig:ownsModuleDecodeState handleOf only tags the ha
 const-write src/model_handle.zig:lmHeadForDraft handleOf only tags the handle; the dispatched head projection takes *const and writes nothing
 undefined-nested-write src/qwen4/qwen4_forward_test.zig:qwen4_PLE_spec_capture_follows_the_verify_flag__streamed_or_not pleClaimSpecCapture reads only state.hash.ngram_size
 undefined-nested-write src/qwen4/qwen4_generate_test.zig:MTP_continuation_releases_its_owned_chain_when_drafting_fails mtpRoundContinue fails on the absent head after reading only gen.ctx.arch_ctx
+conn-read-unbounded src/http_conn.zig:rebindLocalIoIf swaps read_state.interface.vtable across compile units without reading from the socket
+conn-read-unbounded src/http_conn.zig:restore restores read_state.interface.vtable on cross-unit exit without reading from the socket
 std-xxhash3 src/xxh3.zig:- the short inputs (240 bytes and under) and the tests' reference values
 scope-state src/dsv41/dsv41_pipelines.zig:init a test fixture's load, in a file that is not a test file: it turns the engine on for its tests' span
 template-superlinear-std src/template/template.zig:expectLimit a test helper: finds the expected words in a diagnostic

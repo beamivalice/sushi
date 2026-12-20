@@ -69,6 +69,11 @@ pub const ShardExchange = struct {
     rank: u32,
     size: u32,
     ctx: ?*anyopaque = null,
+    /// Cross-unit invariant: in `-Dunits=true` builds, both the producer (`engram.tpShardExchange`)
+    /// and every caller (`shardVote`, `Stripe.exchangeInto`) live exclusively inside `engram.o`.
+    /// Callers outside `engram.o` (`dsv41.o`, etc.) treat `ShardExchange` as an opaque handle and
+    /// must NEVER invoke `all_gather` directly across unit boundaries (its `anyerror![]u8` return
+    /// uses `engram.o`-local `u16` error IDs).
     all_gather: *const fn (?*anyopaque, std.mem.Allocator, []const u8, usize, *[8]usize, *[8]usize) anyerror![]u8,
 };
 

@@ -82,6 +82,8 @@ pub fn cAbiTurnModels(
             err_ptr: *[*]const u8,
             err_len: *usize,
         ) callconv(.c) bool {
+            const guard = stream.rebindLocalIo();
+            defer guard.restore();
             out.* = hold_fn(alloc_ptr.*, stream, id_ptr[0..id_len]) catch |e| {
                 const ename = err_name.format(e);
                 err_ptr.* = ename.ptr;

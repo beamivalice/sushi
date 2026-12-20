@@ -3,6 +3,7 @@
 //!
 //! Every exported signature is comptime-checked against `host_call.Sigs`.
 const std = @import("std");
+const io_util = @import("io_util.zig");
 const unit_call = @import("unit_call.zig");
 const loop_spec = @import("loop_spec.zig");
 const host_call = @import("host_call.zig");
@@ -20,7 +21,7 @@ pub const fns = struct {
     }
 
     pub fn packUpdate_rowFragment(io: std.Io, allocator: std.mem.Allocator, path: []const u8) anyerror![]u8 {
-        return pack_update.rowFragment(io, allocator, path);
+        return pack_update.rowFragment(io_util.local(io), allocator, path);
     }
 
     pub fn packUpdate_setAuto(on: bool) void {
@@ -37,7 +38,7 @@ pub const fns = struct {
         model_path: []const u8,
         from_hf_cache: bool,
     ) void {
-        loop_download.populateLoopProps(allocator, io, lp, arch, num_hidden_layers, hidden_size, model_path, from_hf_cache);
+        loop_download.populateLoopProps(allocator, io_util.local(io), lp, arch, num_hidden_layers, hidden_size, model_path, from_hf_cache);
     }
 };
 

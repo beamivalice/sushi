@@ -1589,9 +1589,10 @@ pub const StubMetaCache = struct {
 /// The process-wide memo. The empty default needs no allocator, so no `init` step.
 pub const stub_meta_cache_cell = shared_cell.Shared(StubMetaCache, "model_discovery_stub_meta", .{});
 
-/// The memo's own allocator: it outlives every request arena, and `smp_allocator`
-/// keeps a cache hit off a per-thread allocator's lock.
-const stub_meta_cache_gpa = std.heap.smp_allocator;
+/// The memo's own allocator: it outlives every request arena, and `c_allocator`
+/// keeps cross-unit alloc/free between `host.o` and `server_api.o` on the single
+/// process-wide heap instead of pinning per-unit `SmpAllocator` slabs.
+const stub_meta_cache_gpa = std.heap.c_allocator;
 
 /// The memo, for tests.
 pub fn stubMetaCache() *StubMetaCache {

@@ -1311,8 +1311,9 @@ pub fn handleGet(allocator: std.mem.Allocator, stream: *http_conn.Conn) !void {
 
 /// Why `path` cannot be the models folder, by name, or null when it can be listed.
 fn modelsDirRefusal(io: std.Io, path: []const u8) error{Canceled}!?[]const u8 {
-    var d = std.Io.Dir.openDirAbsolute(io, path, .{ .iterate = true }) catch |err| return try io_util.folderOpenRefusal(err);
-    d.close(io);
+    const local_io = io_util.local(io);
+    var d = std.Io.Dir.openDirAbsolute(local_io, path, .{ .iterate = true }) catch |err| return try io_util.folderOpenRefusal(err);
+    d.close(local_io);
     return null;
 }
 
