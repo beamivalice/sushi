@@ -548,25 +548,32 @@ pub fn needSplit(gpa: std.mem.Allocator, t: *const Trace, alignment: u64, guard:
 }
 
 const HostEntry = struct { end: u64, death: u32 };
+const Place = struct { lo: u64 = 0, hi: u64 = 0 };
 
 const Walk = struct {
     gpa: std.mem.Allocator,
     t: *const Trace,
     alignment: u64,
     guard: u64,
-    places: std.AutoHashMapUnmanaged(trace_mod.Ref, [2]u64) = .empty,
+    places: []Place = &.{},
     split: Split,
     host_live: std.AutoHashMapUnmanaged(trace_mod.Ref, HostEntry) = .empty,
     host_top: u64 = 0,
     host_high: u64 = 0,
 
     fn deinit(w: *Walk) void {
-        w.places.deinit(w.gpa);
+        if (w.places.len > 0) w.gpa.free(w.places);
         w.split.deinit(w.gpa);
         w.host_live.deinit(w.gpa);
     }
 
+    const check_places = builtin.mode == .debug or builtin.mode == .safe;
+
     fn run(w: *Walk) Error!void {
+        if (w.t.asks.len > 0) {
+            w.places = try w.gpa.alloc(Place, w.t.asks.len);
+            if (comptime check_places) @memset(w.places, .{ .lo = 0, .hi = 0 });
+        }
         for (w.t.events) |ev| switch (ev) {
             .ask => |ref| try w.ask(ref),
             .free => |ref| try w.free(ref),
@@ -596,13 +603,22 @@ const Walk = struct {
         }
         const len = aligned + w.guard;
         const got = w.split.take(len);
-        try w.places.put(w.gpa, ref, .{ got.at, got.at + len });
+        w.places[ref] = .{ .lo = got.at, .hi = got.at + len };
     }
 
     fn free(w: *Walk, ref: trace_mod.Ref) Error!void {
-        if (w.host_live.remove(ref)) return;
-        const p = w.places.fetchRemove(ref) orelse return;
-        try w.split.give(w.gpa, p.value[0], p.value[1], 0);
+        const a = w.t.asks[ref];
+        if (a.external) return;
+        if (a.host) {
+            _ = w.host_live.remove(ref);
+            return;
+        }
+        const p = w.places[ref];
+        if (comptime check_places) {
+            std.debug.assert(p.hi > p.lo);
+            w.places[ref] = .{ .lo = 0, .hi = 0 };
+        }
+        try w.split.give(w.gpa, p.lo, p.hi, 0);
     }
 };
 
@@ -1822,4 +1838,43 @@ test "region: Fit.untake on overflowing primary never destroys a live cold-band 
     try f.give(gpa, a_blk.at, a_blk.at + 3072, hot + 2);
     try testing.expectEqual(@as(u64, 0), f.top);
     try testing.expectEqual(@as(usize, 0), f.gaps.items.len);
+}
+
+test "region: Walk flat places tracks mixed scratch, host, and external asks across reuse and waits" {
+    const gpa = testing.allocator;
+    const page: u64 = 4096;
+    var r = trace_mod.Recorder.begin(gpa);
+    defer r.deinit();
+
+    // External ask never touches scratch or host, and its free is ignored cleanly.
+    const ext = try r.ask(8 * page, false, true);
+    // Two scratch asks (a = 2p, b = 3p) plus a host ask (h = 1p).
+    const a = try r.ask(2 * page, false, false);
+    const h0 = try r.ask(page, true, false);
+    const b = try r.ask(3 * page, false, false);
+    // Free a, allocate c = 2p (reuses a's gap without growing high water), then free external + b + h0.
+    r.free(a);
+    const c = try r.ask(2 * page, false, false);
+    r.free(ext);
+    r.free(h0);
+    try r.wait();
+    // After wait with h0 dead, h1 reuses host offset 0.
+    const h1 = try r.ask(page, true, false);
+    r.free(b);
+    r.free(c);
+    r.free(h1);
+
+    var tr = try r.end();
+    defer tr.deinit();
+
+    const got = try need(gpa, &tr, page);
+    try testing.expectEqual(5 * page, got.scratch);
+    try testing.expectEqual(page, got.host);
+
+    // Split band places small scratch asks (<= 2p) in band and large asks (> 2p) in low.
+    const split = try needSplit(gpa, &tr, page, 0, 2 * page);
+    try testing.expectEqual(3 * page, split.low);
+    try testing.expectEqual(2 * page, split.band);
+    try testing.expectEqual(5 * page, split.scratch);
+    try testing.expectEqual(page, split.host);
 }

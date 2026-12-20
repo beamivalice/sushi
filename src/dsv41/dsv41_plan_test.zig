@@ -2258,3 +2258,116 @@ test "dsv41 plan: dry-measured unaliased wideAhead and wideState skip tail lease
     dsv41_model.resetState(m);
     try plans.releaseAliasLease();
 }
+
+test "dsv41 plan: effectiveHoistMaxNc mirrors FP4 hoist eligibility across geometry and runtime toggles" {
+    const cfg_mod = @import("dsv41_config.zig");
+    const kernels = @import("dsv41_kernels.zig");
+    const offload = @import("dsv41_offload.zig");
+
+    const saved_cap = kernels.hoist_fp4_max_nc_override;
+    const saved_qtile = kernels.attn_qtile_override;
+    defer {
+        kernels.hoist_fp4_max_nc_override = saved_cap;
+        kernels.attn_qtile_override = saved_qtile;
+    }
+    kernels.hoist_fp4_max_nc_override = null;
+    kernels.attn_qtile_override = null;
+
+    var m: dsv41_model.Model = undefined;
+    m.cfg = try cfg_mod.parseText(cfg_mod.release_config);
+    m.kv_offload = null;
+    m.qat_on = true;
+    m.pack_kv = true;
+    m.fused = true;
+    m.act = .bfloat16;
+    m.attn_nax = true;
+
+    // Real DSv4.1 geometry (`head_dim = 512`, `heads = 64`, `index_topk = 512`):
+    // 512 * 512 / 4 = 65536 (below 131072 cap); 2048 * 512 / 4 = 262144 -> clamped to 131072.
+    try testing.expectEqual(@as(usize, 65_536), dsv41_plan.effectiveHoistMaxNc(&m, 512));
+    try testing.expectEqual(kernels.default_hoist_fp4_max_nc, dsv41_plan.effectiveHoistMaxNc(&m, 2048));
+    try testing.expectEqual(@as(usize, 0), dsv41_plan.effectiveHoistMaxNc(&m, dsv41_weights.NARROW_ROWS));
+
+    // Offload, !pack_kv, !qat_on, !fused, non-bf16, and index_topk == 0 all disable hoisting.
+    var dummy_rt: offload.Runtime = undefined;
+    m.kv_offload = &dummy_rt;
+    try testing.expectEqual(@as(usize, 0), dsv41_plan.effectiveHoistMaxNc(&m, 512));
+    m.kv_offload = null;
+
+    m.pack_kv = false;
+    try testing.expectEqual(@as(usize, 0), dsv41_plan.effectiveHoistMaxNc(&m, 512));
+    m.pack_kv = true;
+
+    m.qat_on = false;
+    try testing.expectEqual(@as(usize, 0), dsv41_plan.effectiveHoistMaxNc(&m, 512));
+    m.qat_on = true;
+
+    m.fused = false;
+    try testing.expectEqual(@as(usize, 0), dsv41_plan.effectiveHoistMaxNc(&m, 512));
+    m.fused = true;
+
+    m.act = .float16;
+    try testing.expectEqual(@as(usize, 0), dsv41_plan.effectiveHoistMaxNc(&m, 512));
+    m.act = .bfloat16;
+
+    const saved_topk = m.cfg.index_topk;
+    m.cfg.index_topk = 0;
+    try testing.expectEqual(@as(usize, 0), dsv41_plan.effectiveHoistMaxNc(&m, 512));
+    m.cfg.index_topk = saved_topk;
+
+    // Tiny fixture head_dim = 128 fails both NAX (`d % 256 == 0`) and non-NAX (`d == 256 or d == 512`).
+    m.cfg.head_dim = 128;
+    try testing.expectEqual(@as(usize, 0), dsv41_plan.effectiveHoistMaxNc(&m, 512));
+    m.cfg.head_dim = 512;
+
+    // Non-NAX path with D = 512 still hoists even if attn_qtile_override is false.
+    m.attn_nax = false;
+    kernels.attn_qtile_override = false;
+    try testing.expectEqual(@as(usize, 65_536), dsv41_plan.effectiveHoistMaxNc(&m, 512));
+
+    // Explicit cap = 0 disables hoisting.
+    kernels.hoist_fp4_max_nc_override = 0;
+    try testing.expectEqual(@as(usize, 0), dsv41_plan.effectiveHoistMaxNc(&m, 512));
+}
+
+test "dsv41 plan: DryStateCache matches uncached recordOnePassWith bit-for-bit across phases (DSV41_STQ_TINY)" {
+    try mlx.requireGpu();
+    var pk = try Packed.open("DSV41_STQ_TINY", false);
+    defer pk.deinit();
+    const m = pk.mdl;
+    const reach: usize = 256;
+
+    const groups_2 = [_]u32{ 1, 1 };
+    const ns_2 = [_]usize{ 0, 32 };
+    const probes = [_]dsv41_plan.Probe{
+        .{ .phase = .forward, .rows = 1, .n = 0, .want = .last, .route_spec = m.route_spec },
+        .{ .phase = .forward, .rows = 1, .n = 48, .want = .last, .route_spec = m.route_spec },
+        .{ .phase = .wide, .rows = 24, .n = 0, .want = .last, .route_spec = false },
+        .{ .phase = .wide, .rows = 24, .n = 32, .want = .last, .route_spec = false },
+        .{ .phase = .joined, .rows = 2, .groups = &groups_2, .ns = &ns_2, .route_spec = m.route_spec },
+    };
+
+    var cached_passes: [probes.len]dsv41_plan.Passes = undefined;
+    var n_cached: usize = 0;
+    defer for (cached_passes[0..n_cached]) |*p| p.deinit();
+    {
+        var cache = try dsv41_plan.DryStateCache.init(m, testing.allocator, reach);
+        defer cache.deinit();
+        for (probes, 0..) |pr, i| {
+            cached_passes[i] = try dsv41_plan.recordPassesCached(m, testing.allocator, pr, reach, .zeros, .zeros, &cache);
+            n_cached = i + 1;
+        }
+    }
+    try testing.expectEqual(@as(usize, 0), core.dryStorePoolLen());
+
+    for (probes, 0..) |pr, i| {
+        var uncached = try dsv41_plan.recordPasses(m, testing.allocator, pr, reach, .zeros, .zeros);
+        defer uncached.deinit();
+        try testing.expectEqual(uncached.traces.len, cached_passes[i].traces.len);
+        for (uncached.traces, cached_passes[i].traces) |u, c| {
+            try testing.expectEqualSlices(@TypeOf(u.asks[0]), u.asks, c.asks);
+            try testing.expectEqualSlices(@TypeOf(u.events[0]), u.events, c.events);
+        }
+    }
+    try testing.expectEqual(@as(usize, 0), core.dryStorePoolLen());
+}

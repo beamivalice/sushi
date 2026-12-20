@@ -812,10 +812,7 @@ fn dropStore(store: *Store) void {
     const s = &state.?;
     if (recordingOn()) noteDeath(store);
     switch (store.origin) {
-        .dry => |scratch| {
-            if (scratch) |b| storage.freeDryScratch(b);
-            gpa.destroy(store);
-        },
+        .dry => if (dry_store_pool_holds > 0 or dryOn()) storage.recycleDryStore(store) else storage.freeDryStore(store),
         .pool => |class| s.pool.dropPoolStore(store, class, &s.sched, execEnv(s), &peaks, peak_trace_hook, free_cap),
         .held => {},
         .arena => |a| arena_mgr.dropArenaStore(store, a.owner, a.at, a.len, a.host, &s.sched, execEnv(s), &arena_check.inner),
@@ -1137,6 +1134,24 @@ pub fn beginRecording(how: How, recorder: *plan.Recorder) Error!void {
     }
 }
 
+/// Refcount of scopes holding `storage`'s dry `Store` free-list across multiple dry recordings.
+/// When zero, `endRecording()` drains the pool automatically so unheld callers retain zero idle stores.
+var dry_store_pool_holds: usize = 0;
+
+pub fn holdDryStorePool() void {
+    dry_store_pool_holds += 1;
+}
+
+pub fn releaseDryStorePool() void {
+    std.debug.assert(dry_store_pool_holds > 0);
+    dry_store_pool_holds -= 1;
+    if (dry_store_pool_holds == 0 and !dryOn()) storage.deinitDryStorePool();
+}
+
+pub fn dryStorePoolLen() usize {
+    return storage.dryStorePoolLen();
+}
+
 /// The recording's end.
 pub fn endRecording() Error!void {
     if (dryOn()) {
@@ -1148,6 +1163,7 @@ pub fn endRecording() Error!void {
     into_taken = null;
     recording.deinit();
     recording = .{};
+    if (dry_store_pool_holds == 0) storage.deinitDryStorePool();
 }
 
 // ── Arena lifecycle & suspend/resume orchestration ──
@@ -1701,24 +1717,39 @@ pub fn pass() Error!metal.Pass {
 pub fn bind(p: metal.Pass, t: *const Tensor, index: usize) void {
     const s = &state.?;
     const flags = s.sched.pass_flags;
-    const tail_range = if (!flags.dry_on and t.store.origin == .arena and !t.store.escaped) arena_mod.noteBindTail(t, s.sched.seq) else null;
-    s.sched.bind(p, t, index, flags.dry_on, flags.kernel_prof_on, tail_range);
+    if (flags.dry_on) return;
+    const tail_range = if (t.store.origin == .arena and !t.store.escaped) arena_mod.noteBindTail(t, s.sched.seq) else null;
+    s.sched.bind(p, t, index, false, flags.kernel_prof_on, tail_range);
 }
 
 /// `bind` for bytes the dispatch being encoded writes.
 pub fn bindOut(p: metal.Pass, t: *const Tensor, index: usize) void {
     const s = &state.?;
     const flags = s.sched.pass_flags;
-    const tail_range = if (!flags.dry_on and t.store.origin == .arena and !t.store.escaped) arena_mod.noteBindTail(t, s.sched.seq) else null;
-    s.sched.bindOut(p, t, index, flags.dry_on, flags.kernel_prof_on, tail_range);
+    if (flags.dry_on) {
+        t.store.wrote_gen = recording.gen;
+        if (t.store.origin != .dry and (s.boxes.counters == null or t.store != s.boxes.counters.?.store)) {
+            t.store.dry_written = true;
+        }
+        return;
+    }
+    const tail_range = if (t.store.origin == .arena and !t.store.escaped) arena_mod.noteBindTail(t, s.sched.seq) else null;
+    s.sched.bindOut(p, t, index, false, flags.kernel_prof_on, tail_range);
 }
 
 /// `bindOut` for a write that misses every element the dispatches before it write to `t`.
 pub fn bindOutDisjoint(p: metal.Pass, t: *const Tensor, index: usize) void {
     const s = &state.?;
     const flags = s.sched.pass_flags;
-    const tail_range = if (!flags.dry_on and t.store.origin == .arena and !t.store.escaped) arena_mod.noteBindTail(t, s.sched.seq) else null;
-    s.sched.bindOutDisjoint(p, t, index, flags.dry_on, flags.kernel_prof_on, tail_range);
+    if (flags.dry_on) {
+        t.store.wrote_gen = recording.gen;
+        if (t.store.origin != .dry and (s.boxes.counters == null or t.store != s.boxes.counters.?.store)) {
+            t.store.dry_written = true;
+        }
+        return;
+    }
+    const tail_range = if (t.store.origin == .arena and !t.store.escaped) arena_mod.noteBindTail(t, s.sched.seq) else null;
+    s.sched.bindOutDisjoint(p, t, index, false, flags.kernel_prof_on, tail_range);
 }
 
 inline fn beforeDispatch() void {
@@ -1731,8 +1762,11 @@ inline fn beforeDispatch() void {
 pub fn dispatch(p: metal.Pass, grid: metal.Size, group: metal.Size) void {
     const s = &state.?;
     const flags = s.sched.pass_flags;
+    if (flags.dry_on) {
+        dry_rec.clear();
+        return;
+    }
     beforeDispatch();
-    if (flags.dry_on) return;
     p.dispatch(grid, group);
     if (flags.doubling_on) {
         @branchHint(.unlikely);
@@ -1748,8 +1782,11 @@ pub fn dispatch(p: metal.Pass, grid: metal.Size, group: metal.Size) void {
 pub fn dispatchGroups(p: metal.Pass, grid: metal.Size, group: metal.Size) void {
     const s = &state.?;
     const flags = s.sched.pass_flags;
+    if (flags.dry_on) {
+        dry_rec.clear();
+        return;
+    }
     beforeDispatch();
-    if (flags.dry_on) return;
     p.dispatchGroups(grid, group);
     if (flags.doubling_on) {
         @branchHint(.unlikely);

@@ -4413,3 +4413,87 @@ test "arena: ops.settle refuses non-sole persistent store during narrow and wide
     const got: []const f32 = @alignCast(std.mem.bytesAsSlice(f32, try core.hostBytes(doubled)));
     try t.expectEqualSlices(f32, &.{ 2, 4, 6, 8, 10, 12, 14, 16 }, got);
 }
+
+test "dry mode: bindOut/bindOutDisjoint/dispatch stamp write markers and dry_store_pool drains on unheld endRecording or final release" {
+    const t = std.testing;
+    _ = metal.device() catch return error.SkipZigTest;
+    try core.sync();
+
+    const persistent = try core.fresh(.float32, &.{8});
+    defer core.release(persistent);
+    persistent.store.wrote_gen = 0;
+    persistent.store.dry_written = false;
+
+    const persistent2 = try core.fresh(.float32, &.{8});
+    defer core.release(persistent2);
+    persistent2.store.wrote_gen = 0;
+    persistent2.store.dry_written = false;
+
+    // 1. Unheld dry recording: bindOut / bindOutDisjoint stamp persistent stores, dispatch succeeds in dry fast path,
+    // and endRecording automatically drains dry_store_pool to 0.
+    {
+        var rec = plan.Recorder.begin(t.allocator);
+        defer rec.deinit();
+        var driver: plan.Driver = .{ .gpa = t.allocator };
+        defer driver.deinit();
+        try core.beginRecording(.{ .dry = .{ .driver = &driver } }, &rec);
+        defer core.endRecording() catch {};
+
+        const dry_t = try core.fresh(.float32, &.{8});
+        const dry_host = try core.freshForHost(.float32, &.{8});
+        const p = try core.pass();
+        core.bind(p, dry_host, 0);
+        core.bindOut(p, dry_t, 1);
+        core.bindOut(p, persistent, 2);
+        core.bindOutDisjoint(p, persistent2, 3);
+        core.dispatch(p, .{ .x = 8 }, .{ .x = 8 });
+        core.dispatchGroups(p, .{ .x = 1 }, .{ .x = 8 });
+
+        try t.expect(dry_t.store.wrote_gen != 0);
+        try t.expect(!dry_t.store.dry_written);
+        try t.expect(persistent.store.wrote_gen != 0);
+        try t.expect(persistent.store.dry_written);
+        try t.expect(persistent2.store.wrote_gen != 0);
+        try t.expect(persistent2.store.dry_written);
+
+        core.release(dry_t);
+        core.release(dry_host);
+        try t.expect(core.dryStorePoolLen() >= 2);
+    }
+    try t.expectEqual(@as(usize, 0), core.dryStorePoolLen());
+
+    // 2. Dry tensor released after an unheld endRecording frees immediately instead of leaking into dry_store_pool.
+    {
+        var survivor: *core.Tensor = undefined;
+        {
+            var rec = plan.Recorder.begin(t.allocator);
+            defer rec.deinit();
+            var driver: plan.Driver = .{ .gpa = t.allocator };
+            defer driver.deinit();
+            try core.beginRecording(.{ .dry = .{ .driver = &driver } }, &rec);
+            defer core.endRecording() catch {};
+            survivor = try core.fresh(.float32, &.{4});
+        }
+        core.release(survivor);
+        try t.expectEqual(@as(usize, 0), core.dryStorePoolLen());
+    }
+
+    // 3. Refcounted holdDryStorePool retains recycled stores across endRecording and drains when count drops to 0.
+    core.holdDryStorePool();
+    core.holdDryStorePool();
+    {
+        var rec = plan.Recorder.begin(t.allocator);
+        defer rec.deinit();
+        var driver: plan.Driver = .{ .gpa = t.allocator };
+        defer driver.deinit();
+        try core.beginRecording(.{ .dry = .{ .driver = &driver } }, &rec);
+        defer core.endRecording() catch {};
+        const a = try core.fresh(.float32, &.{16});
+        core.release(a);
+    }
+    try t.expect(core.dryStorePoolLen() >= 1);
+    core.releaseDryStorePool();
+    try t.expect(core.dryStorePoolLen() >= 1);
+    core.releaseDryStorePool();
+    try t.expectEqual(@as(usize, 0), core.dryStorePoolLen());
+}

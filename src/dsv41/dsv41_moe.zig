@@ -33,22 +33,42 @@ fn catalogDtype(dt: mlx.mlx_dtype) ?catalog.Dtype {
     };
 }
 
+fn catalogDtypeIdx(dt: catalog.Dtype) usize {
+    return switch (dt) {
+        .bfloat16 => 0,
+        .float32 => 1,
+        .float16 => 2,
+        else => unreachable,
+    };
+}
+
+var gate_nax_ready_cache: std.atomic.Value(u8) = .init(0);
+var engram_abl_ready_cache: [3][3]std.atomic.Value(u8) = @splat(@splat(.init(0)));
+var engram_pack_ready_cache: [3][3][2]std.atomic.Value(u8) = @splat(@splat(@splat(.init(0))));
+
 fn gateNaxMetallibReady() bool {
+    const cached = gate_nax_ready_cache.load(.acquire);
+    if (cached != 0) return cached == 2;
     var r: catalog.Resolved = undefined;
-    return catalog.resolve(
+    const ok = catalog.resolve(
         "dsv41_gate_logits_nax",
         &.{ .{ .name = "x", .dtype = .bfloat16 }, .{ .name = "w", .dtype = .bfloat16 } },
         &.{.float32},
         &.{},
         &r,
     );
+    gate_nax_ready_cache.store(if (ok) 2 else 1, .release);
+    return ok;
 }
 
 fn engramAblMetallibReady(x_dt: mlx.mlx_dtype, kv_dt: mlx.mlx_dtype) bool {
     const odt = catalogDtype(x_dt) orelse return false;
     const kdt = catalogDtype(kv_dt) orelse return false;
+    const slot = &engram_abl_ready_cache[catalogDtypeIdx(odt)][catalogDtypeIdx(kdt)];
+    const cached = slot.load(.acquire);
+    if (cached != 0) return cached == 2;
     var r: catalog.Resolved = undefined;
-    return catalog.resolve(
+    const ok = catalog.resolve(
         "dsv41_engram_abl",
         &.{
             .{ .name = "x", .dtype = odt },
@@ -61,11 +81,22 @@ fn engramAblMetallibReady(x_dt: mlx.mlx_dtype, kv_dt: mlx.mlx_dtype) bool {
         &.{.{ .name = "OT", .value = .{ .dtype = odt } }},
         &r,
     );
+    slot.store(if (ok) 2 else 1, .release);
+    return ok;
 }
 
 fn engramPackMetallibReady(x_dt: mlx.mlx_dtype, kv_dt: mlx.mlx_dtype, ablated: bool) bool {
     const odt = catalogDtype(x_dt) orelse return false;
     const kdt = catalogDtype(kv_dt) orelse return false;
+    const slot = &engram_pack_ready_cache[catalogDtypeIdx(odt)][catalogDtypeIdx(kdt)][@intFromBool(ablated)];
+    const cached = slot.load(.acquire);
+    if (cached != 0) return cached == 2;
+    const ok = engramPackMetallibReadyUncached(odt, kdt, ablated);
+    slot.store(if (ok) 2 else 1, .release);
+    return ok;
+}
+
+fn engramPackMetallibReadyUncached(odt: catalog.Dtype, kdt: catalog.Dtype, ablated: bool) bool {
     var r1: catalog.Resolved = undefined;
     var r2: catalog.Resolved = undefined;
     const targs = [_]catalog.RuntimeTarg{

@@ -1151,18 +1151,36 @@ fn catalogDtype(dt: mlx.mlx_dtype) ?@import("../metallib_catalog.zig").Dtype {
     };
 }
 
+const catalog = @import("../metallib_catalog.zig");
+var rope_tail_v4_cache: [5][5]std.atomic.Value(u8) = @splat(@splat(.init(0)));
+
+fn catalogDtypeIdx(dt: catalog.Dtype) usize {
+    return switch (dt) {
+        .bfloat16 => 0,
+        .float16 => 1,
+        .float32 => 2,
+        .int32 => 3,
+        .uint32 => 4,
+        else => unreachable,
+    };
+}
+
 fn ropeTailV4Ready(dt: mlx.mlx_dtype, odt: mlx.mlx_dtype) bool {
-    const catalog = @import("../metallib_catalog.zig");
     const c_dt = catalogDtype(dt) orelse return false;
     const c_odt = catalogDtype(odt) orelse return false;
+    const slot = &rope_tail_v4_cache[catalogDtypeIdx(c_dt)][catalogDtypeIdx(c_odt)];
+    const cached = slot.load(.acquire);
+    if (cached != 0) return cached == 2;
     var r: catalog.Resolved = undefined;
-    return catalog.resolve(
+    const ok = catalog.resolve(
         "dsv41_rope_tail_v4",
         &.{ .{ .name = "x", .dtype = c_dt }, .{ .name = "freqs", .dtype = .float32 }, .{ .name = "pos", .dtype = .int32 } },
         &.{c_odt},
         &.{ .{ .name = "T", .value = .{ .dtype = c_dt } }, .{ .name = "OT", .value = .{ .dtype = c_odt } } },
         &r,
     );
+    slot.store(if (ok) 2 else 1, .release);
+    return ok;
 }
 
 /// Which activation round trip follows a rotation (`Qat` of `dsv41_qat.zig`, or none).
@@ -7093,9 +7111,23 @@ var hc_rms_split_def = Def{
     .header = VEC_LOAD_HEADER,
 };
 
+var hc_pre_nax_cache: [2][65]std.atomic.Value(u8) = @splat(@splat(.init(0)));
+var hc_pre_all_nax_cache: [65]std.atomic.Value(u8) = @splat(.init(0));
+
 /// Whether the active metallib provides the fused wide NAX hyper-connection kernels.
 pub fn hcPreNaxReady(expand: bool, iters: usize) bool {
-    const catalog = @import("../metallib_catalog.zig");
+    if (iters < 65) {
+        const slot = &hc_pre_nax_cache[@intFromBool(expand)][iters];
+        const cached = slot.load(.acquire);
+        if (cached != 0) return cached == 2;
+        const ok = hcPreNaxReadyUncached(expand, iters);
+        slot.store(if (ok) 2 else 1, .release);
+        return ok;
+    }
+    return hcPreNaxReadyUncached(expand, iters);
+}
+
+fn hcPreNaxReadyUncached(expand: bool, iters: usize) bool {
     var r: catalog.Resolved = undefined;
     if (!catalog.resolve("dsv41_hc_fn_split", &.{.{ .name = "fn", .dtype = .float32 }}, &.{.float16}, &.{}, &r)) return false;
     const rms_ok = catalog.resolve(
@@ -7171,7 +7203,18 @@ fn hcRmsSplit(sc: *Scope, mix: A, col: A, rss: A, norm_w: A, eps: A, L: usize, D
 /// `#854` up+mix epilogue port) serves: the NAX OS gate, the runtime catalog (metallib or JIT), and `hcFastOn`.
 pub fn hcPreAllNaxReady(iters: usize) bool {
     if (!hcFastOn() or !nax_gate.verifyQmmNaxAvailable() or !nax_gate.qsaNaxOsOk()) return false;
-    const catalog = @import("../metallib_catalog.zig");
+    if (iters < 65) {
+        const slot = &hc_pre_all_nax_cache[iters];
+        const cached = slot.load(.acquire);
+        if (cached != 0) return cached == 2;
+        const ok = hcPreAllNaxReadyUncached(iters);
+        slot.store(if (ok) 2 else 1, .release);
+        return ok;
+    }
+    return hcPreAllNaxReadyUncached(iters);
+}
+
+fn hcPreAllNaxReadyUncached(iters: usize) bool {
     var r: catalog.Resolved = undefined;
     if (!catalog.resolve("dsv41_hc_fn_split", &.{.{ .name = "fn", .dtype = .float32 }}, &.{.float16}, &.{}, &r)) return false;
     return catalog.resolve(
