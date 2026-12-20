@@ -751,17 +751,17 @@ const PhaseProfile = struct {
                 "qb1={d:.2}s | up={d:.2}s (cpu-sum: bank={d:.2}s dec={d:.2}s qual={d:.2}s | gram2={d:.2}s) | qb2={d:.2}s | " ++
                 "down={d:.2}s (cpu-sum: bank={d:.2}s proj={d:.2}s dec={d:.2}s qual={d:.2}s) | fin={d:.2}s\n",
             .{
-                prefix,                                     self.batches,
-                s(self.rows_ns),                            s(self.prepare_ns.load(.monotonic)),
-                s(self.prep_load_ns.load(.monotonic)),      s(self.prep_gather_ns.load(.monotonic)),
-                s(self.prep_mat_ns.load(.monotonic)),       s(self.prep_scales_ns.load(.monotonic)),
-                s(self.prep_gram1_ns.load(.monotonic)),     s(self.qbatch_w1_ns),
-                s(self.up_ns.load(.monotonic)),             s(self.up_bank_ns.load(.monotonic)),
-                s(self.up_decode_ns.load(.monotonic)),      s(self.up_qual_ns.load(.monotonic)),
-                s(self.up_gram2_ns.load(.monotonic)),       s(self.qbatch_w2_ns),
-                s(self.down_ns.load(.monotonic)),           s(self.down_bank_ns.load(.monotonic)),
-                s(self.down_proj_ns.load(.monotonic)),      s(self.down_decode_ns.load(.monotonic)),
-                s(self.down_qual_ns.load(.monotonic)),      s(self.finish_ns),
+                prefix,                                 self.batches,
+                s(self.rows_ns),                        s(self.prepare_ns.load(.monotonic)),
+                s(self.prep_load_ns.load(.monotonic)),  s(self.prep_gather_ns.load(.monotonic)),
+                s(self.prep_mat_ns.load(.monotonic)),   s(self.prep_scales_ns.load(.monotonic)),
+                s(self.prep_gram1_ns.load(.monotonic)), s(self.qbatch_w1_ns),
+                s(self.up_ns.load(.monotonic)),         s(self.up_bank_ns.load(.monotonic)),
+                s(self.up_decode_ns.load(.monotonic)),  s(self.up_qual_ns.load(.monotonic)),
+                s(self.up_gram2_ns.load(.monotonic)),   s(self.qbatch_w2_ns),
+                s(self.down_ns.load(.monotonic)),       s(self.down_bank_ns.load(.monotonic)),
+                s(self.down_proj_ns.load(.monotonic)),  s(self.down_decode_ns.load(.monotonic)),
+                s(self.down_qual_ns.load(.monotonic)),  s(self.finish_ns),
             },
         );
         var buf1: [512]u8 = undefined;
@@ -1860,7 +1860,6 @@ fn portableProvenance(
     layers: []const Layer,
     rates: plan.Options,
     cfg: plan.Config,
-    flash: bool,
     recipe: QuantRecipe,
     base_shards: usize,
     dense_bytes: usize,
@@ -1919,10 +1918,10 @@ fn portableProvenance(
     sha.update(hess.gramTag());
     sha.update(std.mem.asBytes(&rates.target_tenths));
     sha.update(&.{rates.w1_bonus_n});
-    if (flash or cfg.scrub_floor) {
-        sha.update(cfg.rates);
-        sha.update(&.{@intFromBool(cfg.scrub_floor)});
-    }
+    sha.update(cfg.rateList());
+    sha.update(&.{@intFromBool(cfg.scrub_floor)});
+    const floor_frac = cfg.canonicalFloorMaxFrac();
+    sha.update(std.mem.asBytes(&floor_frac));
     recipe.updateHash(&sha);
     sha.update(std.mem.asBytes(&base_shards));
     sha.update(std.mem.asBytes(&dense_bytes));
@@ -2002,10 +2001,11 @@ pub fn packRange(gpa: Alloc, io: Io, source: Io.Dir, cap: Io.Dir, out: Io.Dir, w
     hash.update(std.mem.asBytes(&rates.target_tenths));
     hash.update(&.{rates.w1_bonus_n});
     const cfg = rates.config(flash);
-    if (flash or cfg.scrub_floor) {
-        hash.update(cfg.rates);
-        hash.update(&.{@intFromBool(cfg.scrub_floor)});
-    }
+    try cfg.validate();
+    hash.update(cfg.rateList());
+    hash.update(&.{@intFromBool(cfg.scrub_floor)});
+    const floor_frac = cfg.canonicalFloorMaxFrac();
+    hash.update(std.mem.asBytes(&floor_frac));
     // Bind effective quantization recipe (factor precision, pin_pass, WAVA, scale mode)
     // into resume identity while keeping --layer-range outside it.
     recipe.updateHash(&hash);
@@ -2024,7 +2024,6 @@ pub fn packRange(gpa: Alloc, io: Io, source: Io.Dir, cap: Io.Dir, out: Io.Dir, w
     } else {
         var iter = out.iterate();
         if (try iter.next(io) != null) return error.OutputNotEmpty;
-        try w.publish(marker, rev);
     }
     const previous = pair.i8_aware;
     defer pair.i8_aware = previous;
@@ -2062,7 +2061,8 @@ pub fn packRange(gpa: Alloc, io: Io, source: Io.Dir, cap: Io.Dir, out: Io.Dir, w
         const alloc_s = @import("../pipeline/stq_driver.zig").secondsBetween(t_alloc, Io.Timestamp.now(io, .awake));
         std.debug.print("[mistral5-stq-prof] allocate={d:.2}s base_shards={d} dense_bytes={d}\n", .{ alloc_s, base_shards, dense_bytes });
     }
-    const provenance = try portableProvenance(bg_pool, a, io, source, cap, &src, layers, rates, cfg, flash, recipe, base_shards, dense_bytes);
+    const provenance = try portableProvenance(bg_pool, a, io, source, cap, &src, layers, rates, cfg, recipe, base_shards, dense_bytes);
+    if (!resuming) try w.publish(marker, rev);
     w.provenance = provenance;
     if (layer_range == null) {
         _ = try base.nonExperts(&w, &src, dense_opt, true);
@@ -2105,9 +2105,10 @@ pub fn packRange(gpa: Alloc, io: Io, source: Io.Dir, cap: Io.Dir, out: Io.Dir, w
             const seconds = @import("../pipeline/stq_driver.zig").secondsBetween(started, Io.Timestamp.now(io, .awake));
             std.debug.print("[mistral5-stq] layer {d}/{d} {s} {s} in {d:.1}s | bpw={d:.2} (n1={d:.2} n2={d:.2}) | " ++
                 "w1_hmse={d:.4} w2_hmse={d:.4} sqrelu={d:.4} (max_w1={d:.4}@e{d} max_w2={d:.4}@e{d}) | cum_sqrelu={d:.4} cum_bpw={d:.2}\n", .{
-                i + 1, layers.len, layer.prefix, if (fresh != null) "complete" else "reused", seconds,
-                m.mean_bpw, m.n1, m.n2, m.w1_hmse, m.w2_hmse, m.sqrelu,
-                m.max_w1, m.max_w1_id, m.max_w2, m.max_w2_id, m.cum_sqrelu, m.cum_bpw,
+                i + 1,        layers.len, layer.prefix, if (fresh != null) "complete" else "reused", seconds,
+                m.mean_bpw,   m.n1,       m.n2,         m.w1_hmse,                                   m.w2_hmse,
+                m.sqrelu,     m.max_w1,   m.max_w1_id,  m.max_w2,                                    m.max_w2_id,
+                m.cum_sqrelu, m.cum_bpw,
             });
         }
     }
@@ -2305,6 +2306,43 @@ test "M5 PAIR1 CPU dead banks preserve asymmetric metadata and resume identity" 
     try expectError(error.ResumeMismatch, pack(t.allocator, io, dir, dir, out, 1, true, .{ .scrub_floor = .on, .w1_bonus_n = 16 }));
     try expectError(error.ResumeMismatch, pack(t.allocator, io, dir, dir, out, 1, true, .{ .target_tenths = 24, .w1_bonus_n = 16 }));
     try expectError(error.ResumeMismatch, pack(t.allocator, io, dir, dir, out, 1, true, .{}));
+    // Changed --floor-max-frac or --rates alone must reject resume, while explicit defaults match omitted flags.
+    try expectError(error.ResumeMismatch, pack(t.allocator, io, dir, dir, out, 1, true, .{ .w1_bonus_n = 16, .floor_max_frac = 0.25 }));
+    var alt_rates = plan.Options{ .w1_bonus_n = 16 };
+    try alt_rates.setRates(&.{ 28, 32, 36, 44 });
+    try expectError(error.ResumeMismatch, pack(t.allocator, io, dir, dir, out, 1, true, alt_rates));
+    var explicit_default = plan.Options{ .w1_bonus_n = 16, .floor_max_frac = 0.30 };
+    try explicit_default.setRates(&.{ 28, 32, 40, 44 });
+    _ = try pack(t.allocator, io, dir, dir, out, 1, true, explicit_default);
+
+    // Failed allocation (after validation succeeds) must leave --out empty so a corrected retry succeeds.
+    const live_src = try dir.createDirPathOpen(io, "live_src", .{ .open_options = .{ .iterate = true } });
+    defer live_src.close(io);
+    try tinySource(a, live_src, true);
+    const out_retry = try dir.createDirPathOpen(io, "out_retry", .{ .open_options = .{ .iterate = true } });
+    defer out_retry.close(io);
+    var over_opts = plan.Options{ .target_tenths = 20, .w1_bonus_n = 8, .floor_max_frac = 0.30 };
+    try over_opts.setRates(&.{ 32, 48 });
+    try expectError(error.OverBudget, pack(t.allocator, io, live_src, live_src, out_retry, 1, false, over_opts));
+    _ = try pack(t.allocator, io, dir, dir, out_retry, 1, false, rates);
+
+    // Portable provenance must reflect changed --rates and --floor-max-frac while treating explicit defaults as equivalent.
+    const out_alt_r = try dir.createDirPathOpen(io, "out_alt_r", .{ .open_options = .{ .iterate = true } });
+    defer out_alt_r.close(io);
+    _ = try pack(t.allocator, io, dir, dir, out_alt_r, 1, false, alt_rates);
+    const out_alt_f = try dir.createDirPathOpen(io, "out_alt_f", .{ .open_options = .{ .iterate = true } });
+    defer out_alt_f.close(io);
+    _ = try pack(t.allocator, io, dir, dir, out_alt_f, 1, false, .{ .w1_bonus_n = 16, .floor_max_frac = 0.25 });
+    const out_def = try dir.createDirPathOpen(io, "out_def", .{ .open_options = .{ .iterate = true } });
+    defer out_def.close(io);
+    _ = try pack(t.allocator, io, dir, dir, out_def, 1, false, explicit_default);
+    const p_base = (try readMetrics(a, io, out, null)).get("layers.2.experts").?.provenance.?;
+    const p_alt_r = (try readMetrics(a, io, out_alt_r, null)).get("layers.2.experts").?.provenance.?;
+    const p_alt_f = (try readMetrics(a, io, out_alt_f, null)).get("layers.2.experts").?.provenance.?;
+    const p_def = (try readMetrics(a, io, out_def, null)).get("layers.2.experts").?.provenance.?;
+    try t.expect(!std.mem.eql(u8, p_base, p_alt_r));
+    try t.expect(!std.mem.eql(u8, p_base, p_alt_f));
+    try t.expectEqualStrings(p_base, p_def);
 }
 
 test "M5 PAIR1 CPU batch limits account for routed rows and partial banks" {
