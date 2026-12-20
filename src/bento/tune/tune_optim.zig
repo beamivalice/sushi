@@ -136,6 +136,10 @@ pub const Progress = struct {
     }
 
     pub fn flush(p: Progress, io: std.Io, path: []const u8, b: *pack.ShardBuilder, run_hash: ?[]const u8) !void {
+        return p.flushWithKind(io, path, b, run_hash, null);
+    }
+
+    pub fn flushWithKind(p: Progress, io: std.Io, path: []const u8, b: *pack.ShardBuilder, run_hash: ?[]const u8, snapshot_kind: ?[]const u8) !void {
         const dir = try std.Io.Dir.cwd().openDir(io, std.fs.path.dirname(path) orelse ".", .{});
         defer dir.close(io);
         var e: [16]u8 = undefined;
@@ -143,14 +147,25 @@ pub const Progress = struct {
         var k: [48]u8 = undefined;
         const progress = try std.json.Stringify.valueAlloc(b.allocator, p, .{});
         defer b.allocator.free(progress);
-        const metadata = [_][2][]const u8{
-            .{ "progress", progress },
-            .{ "epoch", try std.fmt.bufPrint(&e, "{d}", .{p.epoch}) },
-            .{ "step", try std.fmt.bufPrint(&s, "{d}", .{p.step}) },
-            .{ "best_kl", try std.fmt.bufPrint(&k, "{e}", .{p.best}) },
-            .{ "tune_patches", run_hash orelse "" },
-        };
-        try b.flush(io, dir, std.fs.path.basename(path), metadata[0 .. metadata.len - @as(usize, @intFromBool(run_hash == null))]);
+        var meta_buf: [6][2][]const u8 = undefined;
+        var meta_len: usize = 0;
+        meta_buf[meta_len] = .{ "progress", progress };
+        meta_len += 1;
+        meta_buf[meta_len] = .{ "epoch", try std.fmt.bufPrint(&e, "{d}", .{p.epoch}) };
+        meta_len += 1;
+        meta_buf[meta_len] = .{ "step", try std.fmt.bufPrint(&s, "{d}", .{p.step}) };
+        meta_len += 1;
+        meta_buf[meta_len] = .{ "best_kl", try std.fmt.bufPrint(&k, "{e}", .{p.best}) };
+        meta_len += 1;
+        if (run_hash) |rh| {
+            meta_buf[meta_len] = .{ "tune_patches", rh };
+            meta_len += 1;
+        }
+        if (snapshot_kind) |kind| {
+            meta_buf[meta_len] = .{ "tune_snapshot_kind", kind };
+            meta_len += 1;
+        }
+        try b.flush(io, dir, std.fs.path.basename(path), meta_buf[0..meta_len]);
     }
 };
 
@@ -708,9 +723,10 @@ pub const Optimizer = struct {
             meta_len += 1;
         }
         if (self.ema != null) {
+            std.debug.assert(persisted.ema_steps == self.ema_steps);
             meta_buf[meta_len] = .{ "eigen_swa", "1" };
             meta_len += 1;
-            meta_buf[meta_len] = .{ "ema_steps", try std.fmt.bufPrint(&ema_s_buf, "{d}", .{self.ema_steps}) };
+            meta_buf[meta_len] = .{ "ema_steps", try std.fmt.bufPrint(&ema_s_buf, "{d}", .{persisted.ema_steps}) };
             meta_len += 1;
         }
         const meta_slice = meta_buf[0..meta_len];
