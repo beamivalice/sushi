@@ -1172,7 +1172,7 @@ fn streamingPlanFor(c: *const model_mod.ModelConfig, bytes_resident: u64) ?Strea
     if (!c.expert_streaming) return null;
     if (c.static_ledger) |l| {
         const snap = l.snapshot();
-        const aliased_credit = if (bills_ledger.tailAliasesWideArena(c) and l.open_sole_arena) c.expert_cache_bytes -| snap.of(.slots) else 0;
+        const aliased_credit = if (c.tail_alias_wide_arena and bills_ledger.tailAliasesWideArena(c) and l.open_sole_arena) c.expert_cache_bytes -| snap.of(.slots) else 0;
         const total_budget_bytes = snap.budget;
         const weights_cache_bytes = @min(total_budget_bytes, snap.of(.weights) +| snap.of(.slots) +| aliased_credit);
         return .{
@@ -4617,6 +4617,13 @@ test "settings api: memory_budget_gb and weight_budget_gb compose, decouple lock
         // weights (20 GiB) + slots (10 GiB) + aliased_credit (18 - 10 = 8 GiB) = 38 GiB
         try testing.expectEqual(38 * GiB, sp_sole.weights_cache_bytes);
         try testing.expectEqual(22 * GiB, sp_sole.serving_bytes);
+
+        // No aliased_credit when tail_alias_wide_arena == false (#1345 unaliased mount):
+        cfg.tail_alias_wide_arena = false;
+        const sp_unaliased = streamingPlanFor(&cfg, 30 * GiB).?;
+        try testing.expectEqual(30 * GiB, sp_unaliased.weights_cache_bytes);
+        try testing.expectEqual(30 * GiB, sp_unaliased.serving_bytes);
+        cfg.tail_alias_wide_arena = true;
 
         led.open_sole_arena = false;
         const sp_shared = streamingPlanFor(&cfg, 30 * GiB).?;

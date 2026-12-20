@@ -2547,9 +2547,10 @@ test "issue #1156: streamed DeepSeek-V4.1 2.7bpw 300 MB weight delta stays monot
     const room_40_b = budget_40 -| ev_40_b.breakdown.weights_budget_bytes -| margin;
     const chunk_40_a = (try bills_ledger.chooseLedgerPrefillChunk(&ev_40_a.config, bounds, .{ .room = room_40_a, .arena = MeasuredArena1156.iface })).chunk;
     const chunk_40_b = (try bills_ledger.chooseLedgerPrefillChunk(&ev_40_b.config, bounds, .{ .room = room_40_b, .arena = MeasuredArena1156.iface })).chunk;
-    // DSv4.1 STQ with CED tail-aliases the wide arena into borrowable decoder slabs (#1207), so both packs land on 8192.
-    try t.expectEqual(@as(u32, 8192), chunk_40_a);
-    try t.expectEqual(@as(u32, 8192), chunk_40_b);
+    // DSv4.1 STQ with CED tail-aliases the wide arena into borrowable decoder slabs (#1207), capped at
+    // STREAMED_PREFERRED_CHUNK_MAX (4096) under default bounds (#1345), so both packs land on 4096.
+    try t.expectEqual(@as(u32, 4096), chunk_40_a);
+    try t.expectEqual(@as(u32, 4096), chunk_40_b);
     // When tail-aliasing is disabled (co-resident wide arena owner), both packs fall back cleanly to 1024/2048 without dropping.
     const unaliased_40_a = (try bills_ledger.chooseLedgerPrefillChunk(&ev_40_a.config, bounds, .{ .room = room_40_a, .arena = MeasuredArena1156.iface, .can_tail_alias = false })).chunk;
     const unaliased_40_b = (try bills_ledger.chooseLedgerPrefillChunk(&ev_40_b.config, bounds, .{ .room = room_40_b, .arena = MeasuredArena1156.iface, .can_tail_alias = false })).chunk;
@@ -2557,7 +2558,7 @@ test "issue #1156: streamed DeepSeek-V4.1 2.7bpw 300 MB weight delta stays monot
 
     // 2. Default (~53 GB) on M2 Max 64 GB (`ramDefaultBudgetForPlan`): Pack A (10,323 MB), Pack B (10,023 MB),
     //    and a 1,800 MB downward sweep all stay monotonic without flipping between rungs:
-    //    - with unbounded mount room, tail-aliasing admits 8192 across the entire sweep;
+    //    - with unbounded mount room, tail-aliasing admits 4096 (default cap, #1345) across the entire sweep;
     //    - with `mount_room = ceil_53 -| def.bytes` (transient `ArenaHost.mount` peak), the guard holds a safe
     //      monotonic rung (`>= 4096`) without OOMing Metal during `Core.arenaFor`.
     const ceil_53 = 53 * GiB;
@@ -2604,7 +2605,7 @@ test "issue #1156: streamed DeepSeek-V4.1 2.7bpw 300 MB weight delta stays monot
             .arena = MeasuredArena1156.iface,
         });
         try t.expect(pick == .chunk);
-        try t.expectEqual(@as(u32, 8192), pick.chunk);
+        try t.expectEqual(@as(u32, 4096), pick.chunk);
         try t.expect(pick.chunk >= prev_53_chunk);
         prev_53_chunk = pick.chunk;
 
@@ -2928,8 +2929,9 @@ test "issue #1147: 42 GiB streamed DeepSeek-V4.1 2.7bpw keeps 2048 chunk instead
     };
     const ev_42 = (try streaming_budget.solveMemoryBudgetForPack(&pk, budget_42, false, 0, false)).fits;
     try t.expect(!ev_42.breakdown.resident);
-    // Tail-aliasing DSv4.1 STQ (CED borrow_from=20) fits chunk 8192 without trading away 5 slots (#1207).
-    try t.expectEqual(@as(u32, 8192), ev_42.breakdown.reserved_chunk);
+    // Tail-aliasing DSv4.1 STQ (CED borrow_from=20) fits chunk 4096 without trading away 5 slots (#1207),
+    // and caps auto-selected streamed chunks at 4096 rather than borrowing decoder slabs for 8192 (#1345).
+    try t.expectEqual(@as(u32, 4096), ev_42.breakdown.reserved_chunk);
 
     // Non-aliasing streamed pack (e.g. MXFP4 experts where `plannedBorrowBytes == 0`): the 12x wide ratio
     // still keeps 42 GiB at chunk 2048 instead of burning ~2.4 GB / 5 slots for 4096 (#1147).
@@ -2982,11 +2984,11 @@ test "issue #1147: 42 GiB streamed DeepSeek-V4.1 2.7bpw keeps 2048 chunk instead
         prev_res_u = ev_wu.breakdown.reserved_chunk;
     }
 
-    // Roomy 96+ GB Mac budget (80 GiB): tail-aliasing STQ reserves 8192 while non-aliasing reserves 4096 cleanly
-    // under the 12x wide ratio, and the exact 12x boundary flips 2048 -> 4096 on non-aliasing configs.
+    // Roomy 96+ GB Mac budget (80 GiB): both tail-aliasing STQ and non-aliasing reserve 4096 cleanly under
+    // default bounds (#1345 caps tail-aliasing at 4096), and the exact 12x boundary flips 2048 -> 4096 on non-aliasing configs.
     status_mod.total_mem_override = 96 * GiB;
     const ev_80 = (try streaming_budget.solveMemoryBudgetForPack(&pk, 80 * GiB, false, 0, false)).fits;
-    try t.expectEqual(@as(u32, 8192), ev_80.breakdown.reserved_chunk);
+    try t.expectEqual(@as(u32, 4096), ev_80.breakdown.reserved_chunk);
     const ev_80_u = (try streaming_budget.solveMemoryBudgetForPack(&pk_unaliased, 80 * GiB, false, 0, false)).fits;
     try t.expectEqual(@as(u32, 4096), ev_80_u.breakdown.reserved_chunk);
 
@@ -3174,9 +3176,11 @@ test "issue #1207: streamed DSv4.1 STQ tail-aliasing lets --memory-budget-gb mat
         const ev_55_min8k = (try streaming_budget.solveMemoryBudgetForPack(&pk, 55 * GiB, false, 0, false)).fits;
         settings_resolve.launch.prefill_chunk_min = null;
 
-        // Every --memory-budget-gb arm reserves chunk 8192 via tail-aliasing without sacrificing slots.
-        try t.expectEqual(@as(u32, 8192), ev_44.breakdown.reserved_chunk);
-        try t.expectEqual(@as(u32, 8192), ev_50.breakdown.reserved_chunk);
+        // Default --memory-budget-gb arms reserve chunk 4096 via tail-aliasing without sacrificing slots
+        // (#1207, capped at 4096 to avoid 8192 decoder-layer eviction thrash #1345); explicit
+        // --prefill-chunk-min 8192 still reserves 8192 via tail-aliasing without losing slots.
+        try t.expectEqual(@as(u32, 4096), ev_44.breakdown.reserved_chunk);
+        try t.expectEqual(@as(u32, 4096), ev_50.breakdown.reserved_chunk);
         try t.expectEqual(@as(u32, 8192), ev_50_min8k.breakdown.reserved_chunk);
         try t.expectEqual(@as(u32, 8192), ev_55_min8k.breakdown.reserved_chunk);
 
@@ -3185,63 +3189,109 @@ test "issue #1207: streamed DSv4.1 STQ tail-aliasing lets --memory-budget-gb mat
         try t.expectEqual(ev_50.breakdown.slots_per_layer, ev_50_min8k.breakdown.slots_per_layer);
         try t.expect(ev_55_min8k.breakdown.slots_per_layer > ev_50.breakdown.slots_per_layer);
 
-        // At openLedger, 44 GiB and 50 GiB both fit 8192 under BOTH steady-state budget AND 55.9 GiB mount ceiling,
-        // and actual post-alias steady-state bill (narrow + keep + 1-layer remainder) stays well inside budget.
+        // At openLedger, 44 GiB and 50 GiB both fit 4096 via tail-aliasing under BOTH steady-state budget AND
+        // 55.9 GiB mount ceiling, and actual post-alias steady-state bill stays well inside budget.
         for ([_]struct { budget: u64, ev: streaming_budget.TotalMemoryEval }{
             .{ .budget = 44 * GiB, .ev = ev_44 },
             .{ .budget = 50 * GiB, .ev = ev_50 },
         }) |arm| {
-            const held = arm.ev.resident +| arm.ev.breakdown.cache_bytes;
+            const held = arm.ev.breakdown.weights_budget_bytes;
             const open_room = arm.budget -| held -| margin -| bills_policy.heldPointsBill(&arm.ev.config);
             const mount_room = ceiling_64 -| held;
-            const pick = try bills_ledger.chooseLedgerPrefillChunk(&arm.ev.config, bounds, .{
+            const pick = try bills_ledger.chooseLedgerPrefillChunkDetailed(&arm.ev.config, bounds, .{
                 .room = open_room,
                 .mount_room = mount_room,
                 .arena = MeasuredArena1207.iface,
             });
-            try t.expect(pick == .chunk);
-            try t.expectEqual(@as(u32, 8192), pick.chunk);
+            try t.expect(pick.choice == .chunk);
+            try t.expectEqual(@as(u32, 4096), pick.choice.chunk);
+            try t.expect(pick.tail_alias);
 
             // Envelope chain invariant: actual_seal_net <= open_time_bound <= pre_load_reservation.
-            const raw_8k = try MeasuredArena1207.iface.of(8192);
+            const raw_4k = try MeasuredArena1207.iface.of(4096);
             const raw_512 = try MeasuredArena1207.iface.of(512);
             const avg_layer = arm.ev.config.expert_cache_bytes / layers;
             // Realistic worst-case post-alias net: narrow_arena (~300 MiB) + keep+2*h_wide (~320 MiB) + <1 layer remainder.
             const actual_seal_net = 620 * MiB + avg_layer;
-            const open_bound = bills_ledger.tailAliasedMeasuredArenaBytes(&arm.ev.config, raw_8k, raw_512);
+            const open_bound = bills_ledger.tailAliasedMeasuredArenaBytes(&arm.ev.config, raw_4k, raw_512);
             const preload_res = bills_mlx.ledgerArenaFloorBytes(&arm.ev.config);
             try t.expect(actual_seal_net <= open_bound);
             try t.expect(open_bound <= preload_res);
 
             // Steady-state seal conservation: held + actual_seal_net + margin + 256K request <= budget.
             const kv = bills_policy.defaultKvBits(&arm.ev.config);
-            const terms_8k = bills_ledger.ledgerTermsAt(&arm.ev.config, kv, 8192).?;
-            try t.expect(held + actual_seal_net + margin + terms_8k.at(262_144) <= arm.budget);
+            const terms_4k = bills_ledger.ledgerTermsAt(&arm.ev.config, kv, 4096).?;
+            try t.expect(held + actual_seal_net + margin + terms_4k.at(262_144) <= arm.budget);
+        }
+
+        // Explicit --prefill-chunk-min 8192 at 50 GiB still admits 8192 via tail-aliasing without losing slots (#1207),
+        // and a tight 55 GiB constrained solve (`machine_room_bytes = ceiling_64`) guards unaliased 8192 mount room
+        // so open-time admission agrees with pre-load solve instead of refusing on transient mount peak.
+        {
+            settings_resolve.launch.prefill_chunk_min = 8192;
+            defer settings_resolve.launch.prefill_chunk_min = null;
+            const bounds_8k = bills_ledger.prefillChunkBounds(&bbuf, &ev_50_min8k.config).bounds;
+            const held_50 = ev_50_min8k.breakdown.weights_budget_bytes;
+            const open_room_50 = 50 * GiB -| held_50 -| margin -| bills_policy.heldPointsBill(&ev_50_min8k.config);
+            const mount_room_50 = ceiling_64 -| held_50;
+            const pick_8k = try bills_ledger.chooseLedgerPrefillChunkDetailed(&ev_50_min8k.config, bounds_8k, .{
+                .room = open_room_50,
+                .mount_room = mount_room_50,
+                .arena = MeasuredArena1207.iface,
+            });
+            try t.expect(pick_8k.choice == .chunk);
+            try t.expectEqual(@as(u32, 8192), pick_8k.choice.chunk);
+            try t.expect(pick_8k.tail_alias);
+
+            const constrained = (try streaming_budget.solveMemoryBudgetForPackWith(&pk, 55 * GiB, false, 0, false, .{
+                .machine_room_bytes = ceiling_64,
+            })).fits;
+            const kv_c = bills_policy.defaultKvBits(&constrained.config);
+            const unaliased_8k = bills_mlx.warmChunkPeakBytes(&constrained.config, kv_c, 8192);
+            const held_c = constrained.breakdown.weights_budget_bytes;
+            const mount_room_c = ceiling_64 -| held_c;
+            try t.expect(mount_room_c >= unaliased_8k);
+            const open_room_c = 55 * GiB -| held_c -| margin -| bills_policy.heldPointsBill(&constrained.config);
+            const AnalyticalArena = struct {
+                cfg_ptr: *const model_mod.ModelConfig,
+                kv_bits: u64,
+                fn at(ctx: *anyopaque, chunk: u32) anyerror!u64 {
+                    const self: *const @This() = @ptrCast(@alignCast(ctx));
+                    return bills_mlx.warmChunkPeakBytes(self.cfg_ptr, self.kv_bits, chunk);
+                }
+            };
+            var aa = AnalyticalArena{ .cfg_ptr = &constrained.config, .kv_bits = kv_c };
+            const pick_c = try bills_ledger.chooseLedgerPrefillChunkDetailed(&constrained.config, bounds_8k, .{
+                .room = open_room_c,
+                .mount_room = mount_room_c,
+                .arena = bills.ArenaAt{ .ctx = &aa, .at = AnalyticalArena.at },
+            });
+            try t.expect(pick_c.choice == .chunk);
+            try t.expectEqual(@as(u32, 8192), pick_c.choice.chunk);
         }
 
         // 2. Transient mount OOM guard at --memory-budget-gb 55 when held reaches `weights_budget_bytes` near
-        //    the 55.9 GiB ceiling (`open_room <= mount_room < 7200 MiB`): even though steady-state post-alias 8192
-        //    fits inside `open_room`, `mount_room < 7200 MiB` must step down to 4096 (<= mount_room) so
+        //    the 55.9 GiB ceiling (`open_room <= mount_room < 3748 MiB`): even though steady-state post-alias 4096
+        //    fits inside `open_room`, `mount_room < 3748 MiB` must step down to 2048 (<= mount_room) so
         //    `Core.arenaFor` never OOMs Metal before `installAliasedLayers` drops old slabs.
         const ev_55 = (try streaming_budget.solveMemoryBudgetForPack(&pk, 55 * GiB, false, 0, false)).fits;
         const held_55_full = ev_55.breakdown.weights_budget_bytes;
         const open_room_55 = 55 * GiB -| held_55_full -| margin -| bills_policy.heldPointsBill(&ev_55.config);
-        const tight_mount_room = 5000 * MiB; // >= open_room_55, < 7200 MiB (8192), >= 3748 MiB (4096)
-        try t.expect(open_room_55 <= tight_mount_room);
+        const tight_mount_room = 3000 * MiB; // < 3748 MiB (4096), >= 2109 MiB (2048)
         const pick_guarded = try bills_ledger.chooseLedgerPrefillChunk(&ev_55.config, bounds, .{
             .room = open_room_55,
             .mount_room = tight_mount_room,
             .arena = MeasuredArena1207.iface,
         });
         try t.expect(pick_guarded == .chunk);
-        try t.expectEqual(@as(u32, 4096), pick_guarded.chunk);
-        // Advisory wider-chunk hint reflects the exact mount-room slot drop needed to fit 8192.
-        const hint = (try bills_ledger.streamedWiderChunkHint(&ev_55.config, bounds, 4096, .{
+        try t.expectEqual(@as(u32, 2048), pick_guarded.chunk);
+        // Advisory wider-chunk hint reflects the exact mount-room slot drop needed to fit 4096.
+        const hint = (try bills_ledger.streamedWiderChunkHint(&ev_55.config, bounds, 2048, .{
             .room = open_room_55,
             .mount_room = tight_mount_room,
             .arena = MeasuredArena1207.iface,
         })).?;
-        try t.expectEqual(@as(u32, 8192), hint.wider_chunk);
+        try t.expectEqual(@as(u32, 4096), hint.wider_chunk);
         try t.expect(hint.fits_slots < ev_55.breakdown.slots_per_layer);
 
         // 3. Multi-model co-residency guard (`can_tail_alias = false`): disables tail-aliasing credit so a second
@@ -3254,7 +3304,7 @@ test "issue #1207: streamed DSv4.1 STQ tail-aliasing lets --memory-budget-gb mat
             .arena = MeasuredArena1207.iface,
         });
         try t.expect(pick_co == .chunk);
-        try t.expect(pick_co.chunk < 8192);
+        try t.expect(pick_co.chunk < 4096);
     }
 
     // 4. Tight-budget / low-borrow guard & strict monotonicity of `total_need(s)` and `reserved_chunk(s)`
@@ -3549,4 +3599,117 @@ test "dsv41 billing: joined Cooler groups cover wide scratch across the verify b
         try t.expect(cap >= wide_cap);
         try t.expectEqual(@max(dsv41_config.cap_fixed_bytes, wide_cap), cap);
     }
+}
+
+test "dsv41 #1345: 128 GB streamed 1.75bpw (271 slots/layer) keeps unaliased chunk 4096 instead of tail-aliasing 8192" {
+    const t = std.testing;
+    const settings_resolve = @import("../settings_resolve.zig");
+    const GiB: u64 = 1 << 30;
+    const MiB: u64 = 1 << 20;
+
+    const saved_min = settings_resolve.launch.prefill_chunk_min;
+    const saved_max = settings_resolve.launch.prefill_chunk_max;
+    const saved_ctx = bills_server_state.server_config.max_context_size;
+    defer {
+        settings_resolve.launch.prefill_chunk_min = saved_min;
+        settings_resolve.launch.prefill_chunk_max = saved_max;
+        bills_server_state.server_config.max_context_size = saved_ctx;
+    }
+    settings_resolve.launch.prefill_chunk_min = null;
+    settings_resolve.launch.prefill_chunk_max = null;
+    bills_server_state.server_config.max_context_size = 0;
+
+    const c = try dsv41_config.parseText(dsv41_config.release_config);
+    var cfg = model_mod.ModelConfig{
+        .model_type = "deepseek_v41",
+        .dsv41 = c,
+        .num_hidden_layers = c.layers,
+        .num_experts = c.experts,
+        .num_experts_per_tok = c.top_k,
+        .hidden_size = c.dim,
+        .moe_intermediate_size = c.moe_inter,
+        .max_position_embeddings = 1_048_576,
+        .expert_layout = .exl3_k4,
+        .expert_quant_codebook = .pair1,
+        .expert_streaming = true,
+        .expert_resident = false,
+        .expert_cache_slots = 271,
+        .expert_cache_bytes = 88_710_000_000,
+        .expert_borrow_bytes = 44_355_000_000,
+        .max_concurrent = 1,
+        .cooler = .{ .for_test = true },
+    };
+
+    // NAX M5 Max wide arena profile (~2.5 GiB at 4096, ~4.8 GiB at 8192).
+    const NaxArena1345 = struct {
+        fn at(_: *anyopaque, chunk: u32) anyerror!u64 {
+            return switch (chunk) {
+                512 => 800 * MiB,
+                1024 => 1100 * MiB,
+                2048 => 1600 * MiB,
+                4096 => 2500 * MiB,
+                8192 => 4800 * MiB,
+                else => 9600 * MiB,
+            };
+        }
+        var tok: u8 = 0;
+        const iface: bills.ArenaAt = .{ .ctx = &tok, .at = at };
+    };
+
+    var bbuf: [256]u8 = undefined;
+    const bounds = bills_ledger.prefillChunkBounds(&bbuf, &cfg).bounds;
+    const kv = bills_policy.defaultKvBits(&cfg);
+    const auto_window = bills_ledger.ledgerAutoWindow(&cfg);
+    const req_8k_full = bills_ledger.ledgerTermsAt(&cfg, kv, 8192).?.at(auto_window);
+    // 128 GB M5 Max (96 GiB SSD budget): ~1.0 GiB short of unaliased 8192 beside full auto_window,
+    // while tail-aliased 8192 would have fit (the exact regression in #1345).
+    const room_128g = (4800 * MiB + req_8k_full) -| (1000 * MiB);
+    try t.expect(bills_ledger.tailAliasedMeasuredArenaBytes(&cfg, 4800 * MiB, 800 * MiB) + req_8k_full <= room_128g);
+
+    const pick_128g = try bills_ledger.chooseLedgerPrefillChunkDetailed(&cfg, bounds, .{
+        .room = room_128g,
+        .mount_room = 20 * GiB,
+        .arena = NaxArena1345.iface,
+    });
+    try t.expect(pick_128g.choice == .chunk);
+    try t.expectEqual(@as(u32, 4096), pick_128g.choice.chunk);
+    try t.expect(!pick_128g.tail_alias);
+
+    // `fixStaticPrefillChunk` stamps `tail_alias_wide_arena = false` so `planBuild` mounts unaliased.
+    const fixed = try bills.fixStaticPrefillChunk(&cfg, .{ .room = room_128g, .arena = NaxArena1345.iface });
+    try t.expectEqual(@as(u32, 4096), fixed);
+    try t.expect(!cfg.tail_alias_wide_arena);
+
+    // Advisory hint matches 1.11.0 ("8192 would fit with ~268 slots/layer").
+    const hint = (try bills_ledger.streamedWiderChunkHint(&cfg, bounds, 4096, .{
+        .room = room_128g,
+        .mount_room = 20 * GiB,
+        .arena = NaxArena1345.iface,
+    })).?;
+    try t.expectEqual(@as(u32, 8192), hint.wider_chunk);
+    try t.expect(hint.fits_slots < 271 and hint.fits_slots >= 265);
+
+    // On a roomy host where unaliased 8192 fits cleanly, 8192 still wins UNALIASED (`tail_alias == false`).
+    const room_roomy = 4800 * MiB + req_8k_full + 256 * MiB;
+    const pick_roomy = try bills_ledger.chooseLedgerPrefillChunkDetailed(&cfg, bounds, .{
+        .room = room_roomy,
+        .mount_room = 20 * GiB,
+        .arena = NaxArena1345.iface,
+    });
+    try t.expect(pick_roomy.choice == .chunk);
+    try t.expectEqual(@as(u32, 8192), pick_roomy.choice.chunk);
+    try t.expect(!pick_roomy.tail_alias);
+
+    // `ledgerArenaFloorBytesForChunk` stays unaliased for chunks above `pref_cap` (8192 under default bounds),
+    // and applies tail-aliasing credit only when explicit `--prefill-chunk-min 8192` lifts `pref_cap`.
+    try t.expectEqual(bills_mlx.warmChunkPeakBytes(&cfg, kv, 8192), bills_mlx.ledgerArenaFloorBytesForChunk(&cfg, 8192));
+
+    // Explicit `--prefill-chunk-min 8192` on 128 GB still uses tail-aliasing to honor the user's request.
+    settings_resolve.launch.prefill_chunk_min = 8192;
+    const bounds_min8k = bills_ledger.prefillChunkBounds(&bbuf, &cfg).bounds;
+    try t.expectEqual(@as(u32, 8192), bills_ledger.streamedPreferredChunkCapFor(&cfg, bounds_min8k));
+    try t.expect(bills_mlx.ledgerArenaFloorBytesForChunk(&cfg, 8192) < bills_mlx.warmChunkPeakBytes(&cfg, kv, 8192));
+    const fixed_min8k = try bills.fixStaticPrefillChunk(&cfg, .{ .room = room_128g, .arena = NaxArena1345.iface });
+    try t.expectEqual(@as(u32, 8192), fixed_min8k);
+    try t.expect(cfg.tail_alias_wide_arena);
 }

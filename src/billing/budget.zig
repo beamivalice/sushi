@@ -1253,13 +1253,10 @@ pub fn evaluateWeightsBudgetWith(
         if (constraints.machine_room_bytes) |room| {
             if (bills_ledger.canTailAliasNow(&planned)) {
                 const kv = bills_policy.defaultKvBits(&planned);
-                // Protect preferred chunk rungs (`<= STREAMED_PREFERRED_CHUNK_MAX`, i.e. up to 4096)
-                // against tail-alias mount-room inversions as M approaches `room`, without trading away
-                // expert cache slots to chase an unaliased 8192-row arena (whose larger tail alias hurts
-                // both cache hit rate and throughput on tight 128 GB budgets like M=114).
-                const mount_guard_c = @min(reserved_c, bills_ledger.STREAMED_PREFERRED_CHUNK_MAX);
-                const unaliased_arena = bills_mlx.warmChunkPeakBytes(&planned, kv, mount_guard_c);
-                const est_open_mount_room = room -| weights_budget_bytes;
+                // Guard the reserved chunk rung (`<= 4096` by default, or `b.min` when `--prefill-chunk-min`
+                // asks higher) against tail-alias mount-room inversions as M approaches `room`.
+                const unaliased_arena = bills_mlx.warmChunkPeakBytes(&planned, kv, reserved_c);
+                const est_open_mount_room = room -| weights_budget_bytes -| planned.kv_offload_slab_bytes;
                 if (unaliased_arena > est_open_mount_room) {
                     arena_bytes = @max(arena_bytes, unaliased_arena);
                 }
