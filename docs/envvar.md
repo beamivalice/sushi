@@ -1,6 +1,6 @@
 # Environment variables
 
-Reference for environment variables read by Sushi `1.11.1` (`src/`, `scripts/test_runner.zig`, `scripts/test_memo.zig`, `build.zig`, `build/deps_check.zig`) across all seven registered architectures (`qwen4`, `mimo2`, `glm5`, `dsv41`, `hy4flash`, `mistral5`, and experimental `step5`), `bento`, `sushibar`, and `litegpu`. Standard OS variables (`HOME`, `TMPDIR`), the variable named by `--api-key-env` / `--admin-key-env`, the `QWEN4_PROFILE_` prefix scan in `round_cost.zig`, and env vars written by `sushi launch` or exported to MCP worker subprocesses (`SUSHI_AGENT_NAME`, `SUSHI_URL`) are omitted.
+Reference for environment variables read by Sushi `1.11.1` (`src/`, `scripts/test_runner.zig`, `scripts/test_memo.zig`, `build.zig`, `build/deps_check.zig`) across all four registered architectures (`qwen4`, `dsv41`, `mistral5`, and experimental `step5`), `bento`, `sushibar`, and `litegpu`. Standard OS variables (`HOME`, `TMPDIR`), the variable named by `--api-key-env` / `--admin-key-env`, the `QWEN4_PROFILE_` prefix scan in `round_cost.zig`, and env vars written by `sushi launch` or exported to MCP worker subprocesses (`SUSHI_AGENT_NAME`, `SUSHI_URL`) are omitted.
 
 A user-facing tradeoff or hardware fit belongs on a CLI flag ([flags](flags.md)), never an env twin ([AGENTS.md](../AGENTS.md)). Temporary A/B knobs leave with their losing arm; what stays is a diagnostic, a correctness-test seam, or a lever under active tuning. Most diagnostic switches read through `diagEnvOn` / `diagEnvOnCached` (`src/io_util.zig`), where unset, empty, and a leading `0` mean off.
 
@@ -54,7 +54,7 @@ Two arms trading speed, memory, exactness, or distributed transport on the servi
 | var | where | default → effect | read |
 |---|---|---|---|
 | `MLX_MAX_OPS_PER_BUFFER`, `MLX_MAX_MB_PER_BUFFER` | MLX (`device.cpp`); mirrored by `src/gpu_mem.zig` (`resolveMlxCadence`) | MLX arch defaults (50 / 50 on Max/Ultra, 40 / 40 on base/Pro). Larger MB per buffer adds `(MB - 50) MiB × 9/8` to the admission bill | once |
-| `MLX_ENABLE_TF32` | `src/tensor/matmul.zig`, `src/qwen4/qwen4_qsa_select.zig`, `src/arch/cooler_pipelines.zig`, `src/{qwen4,dsv41,glm5,hy4flash,step5}/*kld*` | Default on: NAX FP32 matmuls and QSA score GEMMs may use TF32; `0` keeps IEEE FP32. Teacher KLD captures enforce `0` and stamp `tf32` in `baseline.json` | once |
+| `MLX_ENABLE_TF32` | `src/tensor/matmul.zig`, `src/qwen4/qwen4_qsa_select.zig`, `src/arch/cooler_pipelines.zig`, `src/{qwen4,dsv41,step5}/*kld*` | Default on: NAX FP32 matmuls and QSA score GEMMs may use TF32; `0` keeps IEEE FP32. Teacher KLD captures enforce `0` and stamp `tf32` in `baseline.json` | once |
 | `MLX_METAL_GPU_ARCH` | `src/device.zig`, `src/arch/cooler_pipelines.zig` | Overrides the detected GPU architecture name for both MLX and Cooler's device profile gates (keyed in pipeline digest) | once |
 | `SUSHI_METAL4` | `src/metal.zig` (`open`, `parseMetal4Env`) | Default `auto` (uses Metal 4 where supported); `0`/`off`/`false`/`no` forces Metal 3, `1`/`on`/`true`/`yes` forces Metal 4 probe | boot |
 | `SUSHI_METAL4_ERR_FEEDBACK` | `src/metal.zig` (`metal4ErrorFeedbackEnabled`) | Default on: attaches commit error-feedback handler to latch non-hanging GPU faults; `0`/`off`/`false`/`no` disables for A/B overhead checks | once |

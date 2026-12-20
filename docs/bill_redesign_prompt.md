@@ -12,7 +12,6 @@
 ## What remains
 
 - `mistral5` runs Cooler-only (`opt_out = null`) but is not yet wired to `billing_traits.ledger_terms` / D97 `ArenaHost` (currently billed via `src/mistral5/mistral5_bill.zig` on the Cooler pool).
-- Legacy MLX paths (`glm5`, `mimo2`, and MLX opt-outs/gaps on `dsv41`/`qwen4`) remain isolated in `src/billing/legacy_mlx.zig`.
 - S6 per-GPU margin calibration beyond `applegpu_g17s`/`applegpu_g17d` (> 32 GiB) retains the conservative 256 MiB default.
 
 ## Current docs
