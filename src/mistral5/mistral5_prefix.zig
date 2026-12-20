@@ -1087,6 +1087,70 @@ test "mistral5 prefix: a turn's point outlives a request that extends its entry"
         try t.expect(from_ssd.from_disk);
         try t.expectEqualSlices(u8, &side_digest, &from_ssd.digest);
     }
+
+    // Orphan-only fork with `max_entries = 1` and no incoming checkpoints must decline instead of evicting A.
+    {
+        var hc1 = pc.HotPrefixCache.initWithMem(a, 1, 64 << 20);
+        hc1.arrays_on = s;
+        defer hc1.deinit();
+        hc1.ssm_checkpoint_max = prefix_arch.entryCheckpointMax(&cfg, 16);
+        hc1.lean_points = prefix_arch.leanPoints(&cfg);
+
+        empty_kv.step = 560;
+        try t.expectEqual(pc.CommitStatus{ .ok = 580 }, try hc1.commitWithMediaState(&empty_kv, tokens[0..580], false, 0, 0, null, try testTurn(a, &src, 560, 1, s), null, null, 561));
+        empty_kv.step = 680;
+        try t.expectEqual(pc.CommitStatus{ .ok = 700 }, try hc1.commitWithMediaState(&empty_kv, tokens[0..700], false, 0, 0, null, try testTurn(a, &src, 680, 2, s), null, null, 681));
+        try t.expectEqual(@as(usize, 1), hc1.entryCount());
+        // `sheddableCheckpointBytes` must NOT count the 680 row holder as sheddable.
+        const e0 = &hc1.entries.items[0];
+        const e0_cps = e0.ssm_checkpoints.?;
+        const EvictOps = @import("../prefix_cache_evict.zig").Ops(pc.HotPrefixCache, struct {
+            fn enabled() bool {
+                return false;
+            }
+        }.enabled);
+        try t.expectEqual(e0.ssm_bytes - trunk.ssmCheckpointBytes(&e0_cps[e0_cps.len - 1]), EvictOps.sheddableCheckpointBytes(e0));
+
+        var fork_prompt: [620]u32 = undefined;
+        @memcpy(fork_prompt[0..600], tokens[0..600]);
+        for (fork_prompt[600..], 0..) |*tok, i| tok.* = @intCast(8000 + i);
+        empty_kv.step = 620;
+        try t.expectEqual(pc.CommitStatus.declined, try hc1.commitWithMediaState(&empty_kv, &fork_prompt, false, 0, 0, null, null, null, null, 620));
+        // Non-null empty checkpoint slice must also normalize to null and decline without evicting A.
+        try t.expectEqual(pc.CommitStatus.declined, try hc1.commitWithMediaState(&empty_kv, &fork_prompt, false, 0, 0, null, try a.alloc(Checkpoint, 0), null, null, 620));
+        try t.expectEqual(@as(usize, 1), hc1.entryCount());
+        try t.expectEqual(@as(usize, 560), (try testLookup(&hc1, &fork_prompt, s)).matched);
+        try t.expectEqual(@as(usize, 680), (try testLookup(&hc1, tokens[0..700], s)).matched);
+
+        // Capped SSD persistence of `[lean@560, full@680]` with `step = 600` must `.skipped` (no empty entry),
+        // while `step = 680` persists and restores cleanly at 680.
+        var d_cap = try disk.DiskTier.init(a, t.io, base, "m5-lean-cap", 64 << 20, 128);
+        defer d_cap.deinit();
+        d_cap.arrays_on = s;
+        d_cap.points_hold_state = true;
+        try d_cap.setGrownSpec(600, &.{ 0, 1 }, native.fp8_kv_width + native.index_width);
+        const skipped = try d_cap.appendCommitWith(.{
+            .kv_entries = empty_kv.entries,
+            .step = 600,
+            .config = empty_kv.config,
+            .tokens = tokens[0..600],
+            .has_tools = false,
+            .ssm_checkpoints = e0_cps,
+        }, s, .{});
+        try t.expectEqual(disk.PersistOutcome.skipped, skipped);
+        try t.expectEqual(@as(usize, 0), d_cap.entries.items.len);
+
+        const ok = try d_cap.appendCommitWith(.{
+            .kv_entries = empty_kv.entries,
+            .step = 680,
+            .config = empty_kv.config,
+            .tokens = tokens[0..700],
+            .has_tools = false,
+            .ssm_checkpoints = e0_cps,
+        }, s, .{});
+        try t.expectEqual(disk.PersistOutcome.persisted, ok);
+        try t.expectEqualSlices(u32, &.{680}, d_cap.entries.items[0].ssm_positions);
+    }
 }
 
 /// The SSD namespace of a Mistral 5 load: includes `-cbias<hex>` whenever cache bias is active

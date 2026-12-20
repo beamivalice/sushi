@@ -1148,6 +1148,14 @@ fn filterCpsUpTo(allocator: std.mem.Allocator, cps_opt: ?[]const trunk.SSMCheckp
     return .{ .slice = owned, .owned = owned };
 }
 
+fn hasUsableFullCheckpoint(cps_opt: ?[]const trunk.SSMCheckpoint, limit: u32) bool {
+    const cps = cps_opt orelse return false;
+    for (cps) |*cp| {
+        if (!cp.lean and !cp.isReleased() and cp.pos > 0 and cp.pos <= limit) return true;
+    }
+    return false;
+}
+
 /// `cps` without its lean points: their rows live on a newer RAM checkpoint, so they have no file to write.
 fn filterLean(allocator: std.mem.Allocator, cps_opt: ?[]const trunk.SSMCheckpoint) !FilteredCps {
     const cps = cps_opt orelse return .{ .slice = null };
@@ -1973,6 +1981,15 @@ pub fn Ops(comptime DiskTier: type, comptime prefix_arch: type, comptime chunkSh
             const extend_idx = target.extend_idx;
             const ssm_only_idx = target.ssm_only_idx;
             if (self.store_declined) return .skipped;
+            if (state_only and !hasUsableFullCheckpoint(ssm_checkpoints, kv_target)) {
+                const target_has_pos = if (ssm_only_idx) |i|
+                    self.entries.items[i].ssm_positions.len > 0
+                else if (extend_idx) |i|
+                    self.entries.items[i].ssm_positions.len > 0
+                else
+                    false;
+                if (!target_has_pos) return .skipped;
+            }
             if (ssm_only_idx) |i| return appendSsmOnlyImpl(self, i, ssm_checkpoints, qsa_pooled_stripped, dflash_snap, mtp_snap, ring_srcs, s);
 
             const sw = io_util.Stopwatch.init(self.io);
@@ -2314,7 +2331,9 @@ pub fn Ops(comptime DiskTier: type, comptime prefix_arch: type, comptime chunkSh
             ring_srcs: []const mod.RingSource,
             s: mlx.mlx_stream,
         ) !PersistOutcome {
-            return appendSsmOnlyImpl(self, idx, ssm_checkpoints, false, dflash_snap, mtp_snap, ring_srcs, s);
+            const full_cps = try filterLean(self.allocator, ssm_checkpoints);
+            defer full_cps.deinit(self.allocator);
+            return appendSsmOnlyImpl(self, idx, full_cps.slice, false, dflash_snap, mtp_snap, ring_srcs, s);
         }
 
         fn appendSsmOnlyImpl(

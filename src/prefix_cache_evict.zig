@@ -392,6 +392,33 @@ pub fn checkpointListBytes(cps: []const SSMCheckpoint) u64 {
     return bytes;
 }
 
+/// Shares an owned ascending list's growing rows between its checkpoints (`lean`), then frees any trailing
+/// lean or released points left above every row holder: nothing can restore them.
+pub fn leanPointsCapAlloc(allocator: std.mem.Allocator, lean: ?prefix_arch.LeanPoints, list: *?[]SSMCheckpoint, cap: *usize) void {
+    const f = lean orelse return;
+    const cps = list.* orelse return;
+    if (cps.len == 0) {
+        const full = disk_format.fullSlice(SSMCheckpoint, cps, cap.*);
+        if (full.len > 0) allocator.free(full);
+        list.* = null;
+        cap.* = 0;
+        return;
+    }
+    f(cps);
+    var n = cps.len;
+    while (n > 0 and (cps[n - 1].lean or cps[n - 1].isReleased())) n -= 1;
+    if (n == cps.len) return;
+    for (cps[n..]) |*cp| cp.deinit(allocator);
+    if (cap.* == 0) cap.* = cps.len;
+    if (n > 0) {
+        list.* = cps[0..n];
+        return;
+    }
+    allocator.free(disk_format.fullSlice(SSMCheckpoint, cps, cap.*));
+    list.* = null;
+    cap.* = 0;
+}
+
 /// The longest restore point of `list` (ascending) at or under `limit` and over the useful minimum
 /// whose prefix, with the checkpoints at or below it, bills at most `allow`. No checkpoint is shed or added.
 pub fn victimTrimLen(allow: u64, limit: usize, row_bytes: u64, list: []const SSMCheckpoint) ?usize {
@@ -672,9 +699,12 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
                     rebillCheckpoints(self, e, checkpointListBytes(cps));
                     return;
                 };
-                e.ssm_checkpoints = kept;
-                e.ssm_checkpoints_cap = 0;
-                rebillCheckpoints(self, e, checkpointListBytes(kept));
+                var kept_opt: ?[]SSMCheckpoint = kept;
+                var kept_cap: usize = 0;
+                leanPointsCapAlloc(self.allocator, self.lean_points, &kept_opt, &kept_cap);
+                e.ssm_checkpoints = kept_opt;
+                e.ssm_checkpoints_cap = kept_cap;
+                rebillCheckpoints(self, e, if (kept_opt) |k| checkpointListBytes(k) else 0);
             }
             self.allocator.free(e.tokens);
             e.tokens = tokens;
@@ -731,14 +761,12 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
         }
 
         /// Upper bound on bytes `shedCheckpointsToFit` can reclaim from `e` (all ring checkpoints plus
-        /// all SSM checkpoints except the smallest sole survivor).
+        /// all SSM checkpoints except the newest sole survivor, which `shedCheckpointsToFit` never drops).
         pub fn sheddableCheckpointBytes(e: *const Entry) u64 {
             const ring_shed = ringCpsBytes(e.ring_cps);
             const ssm_shed: u64 = if (e.ssm_checkpoints) |cps| blk: {
                 if (cps.len <= 1) break :blk 0;
-                var min_cp: u64 = std.math.maxInt(u64);
-                for (cps) |*cp| min_cp = @min(min_cp, ssmCheckpointBytes(cp));
-                break :blk e.ssm_bytes -| min_cp;
+                break :blk e.ssm_bytes -| ssmCheckpointBytes(&cps[cps.len - 1]);
             } else 0;
             return ring_shed +| ssm_shed;
         }
@@ -1017,6 +1045,7 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
                 return "snapshot copy failed";
             };
             var new_cps: ?[]SSMCheckpoint = null;
+            var new_cps_cap: usize = 0;
             if (e.ssm_checkpoints) |cps| {
                 new_cps = truncateCheckpointsCap(self.allocator, cps, e.ssm_checkpoints_cap, tl, types.arraysStream(self.arrays_on)) catch |err| {
                     mlx.dropLatchedErrorUnless(had_trim_err);
@@ -1026,6 +1055,7 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
                     rebillCheckpoints(self, e, checkpointListBytes(cps));
                     return @errorName(err);
                 };
+                leanPointsCapAlloc(self.allocator, self.lean_points, &new_cps, &new_cps_cap);
             }
             var ssm: u64 = 0;
             if (new_cps) |cps| for (cps) |*cp| {
@@ -1042,7 +1072,7 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
             e.snapshot = snap;
             e.snapshot_gen = types.bumpCounter(&self.counter);
             e.ssm_checkpoints = new_cps;
-            e.ssm_checkpoints_cap = 0;
+            e.ssm_checkpoints_cap = new_cps_cap;
             e.ssm_bytes = ssm;
             if (e.dflash) |*d| d.deinit();
             e.dflash = null;

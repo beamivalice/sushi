@@ -56,7 +56,6 @@ const ringTrimLen = prefix_cache_evict.ringTrimLen;
 const logTrimInputs = prefix_cache_evict.logTrimInputs;
 const truncateCheckpointsCap = prefix_cache_evict.truncateCheckpointsCap;
 const endCheckout = prefix_cache_evict.endCheckout;
-const highestCheckpointAtOrBelow = types.highestCheckpointAtOrBelow;
 
 pub const ringStepOf = types.ringStepOf;
 pub const thinRingCps = types.thinRingCps;
@@ -682,6 +681,57 @@ test "leanPointsCapAlloc: lean points left above every row holder are freed, the
     cap = 0;
     leanPointsCapAlloc(a, Arch.lean, &list, &cap);
     try t.expect(list == null and cap == 0);
+    // A trailing released checkpoint cannot serve as a row holder for a lean point below it.
+    list = try List.of(a, &.{ true, false });
+    list.?[1].released = true;
+    cap = 0;
+    leanPointsCapAlloc(a, Arch.lean, &list, &cap);
+    try t.expect(list == null and cap == 0);
+}
+
+test "bestCheckpointDonorInLean: skips lean-only donors when lean_below_pos=0, respects cap, and prefers lean below own row holder" {
+    const t = std.testing;
+    var dummy_layer = [_]trunk_mod.SSMCacheEntrySnapshot{.{ .conv_state = .{ .ctx = null }, .ssm_state = .{ .ctx = null }, .initialized = false }};
+
+    var toks: [700]u32 = undefined;
+    for (&toks, 0..) |*v, i| v.* = @intCast(i + 1);
+    var cps_a = [_]SSMCheckpoint{
+        .{ .pos = 560, .layers = &dummy_layer, .lean = true },
+        .{ .pos = 680, .layers = &dummy_layer, .lean = false },
+    };
+    var cps_b = [_]SSMCheckpoint{
+        .{ .pos = 580, .layers = &dummy_layer, .lean = false },
+    };
+    const entries = [_]Entry{
+        .{
+            .tokens = toks[0..700],
+            .tokens_hash = 0,
+            .has_tools = false,
+            .snapshot = .{ .allocator = t.allocator, .entries = &.{}, .step = 0, .config = kv_quant.KVQuantConfig.dense },
+            .last_used = 0,
+            .quant_config = kv_quant.KVQuantConfig.dense,
+            .kv_bytes = 0,
+            .ssm_checkpoints = &cps_a,
+        },
+        .{
+            .tokens = toks[0..590],
+            .tokens_hash = 0,
+            .has_tools = false,
+            .snapshot = .{ .allocator = t.allocator, .entries = &.{}, .step = 0, .config = kv_quant.KVQuantConfig.dense },
+            .last_used = 0,
+            .quant_config = kv_quant.KVQuantConfig.dense,
+            .kv_bytes = 0,
+            .ssm_checkpoints = &cps_b,
+        },
+    };
+    // With `cap = 600` and `lean_below_pos = 0`, Entry A shares 690 tokens (`full@680 > 600` is out of cap,
+    // `lean@560` is disallowed) so Entry B (`full@580 <= 600`) must win.
+    const d_cap = bestCheckpointDonorInLean(&entries, toks[0..690], false, 0, null, &.{}, kv_quant.KVQuantConfig.dense, 600, 0).?;
+    try t.expectEqual(@as(usize, 1), d_cap.idx);
+    // With `cap = 600` and `lean_below_pos = 640`, Entry B (`full@580`) still beats Entry A (`lean@560`),
+    // while with `cap = 570` Entry A (`lean@560`) wins over Entry B (no checkpoint <= 570).
+    const d_with_holder = bestCheckpointDonorInLean(&entries, toks[0..690], false, 0, null, &.{}, kv_quant.KVQuantConfig.dense, 570, 640).?;
+    try t.expectEqual(@as(usize, 0), d_with_holder.idx);
 }
 
 test "mergeCheckpointListsCapAlloc: frees full backing slices when old and new were OOM-compacted in place" {
@@ -785,7 +835,60 @@ test "oldestIdleIndexIn: the 8-lane min scan matches the scalar over edge length
     }
 }
 
+/// Highest non-lean, non-released row-holding checkpoint position in `cps_opt`, or 0 if none.
+fn maxRowHolderPos(cps_opt: ?[]const SSMCheckpoint) usize {
+    const cps = cps_opt orelse return 0;
+    var best: usize = 0;
+    for (cps) |*cp| {
+        if (!cp.lean and !cp.isReleased() and cp.layers.len > 0 and cp.pos > best) best = cp.pos;
+    }
+    return best;
+}
+
 /// The resident entry whose checkpoints a commit of `tokens` may inherit.
+/// Lean donor points are only eligible strictly below `lean_below_pos` (0 disallows lean-only donors,
+/// e.g. for SSD persistence or commits carrying no row holder of their own).
+pub fn bestCheckpointDonorInLean(
+    entries: []const Entry,
+    tokens: []const u32,
+    has_tools: bool,
+    vision_key: u64,
+    media_start: ?usize,
+    media_chain: []const MediaSpan,
+    quant_config: kv_quant.KVQuantConfig,
+    cap: usize,
+    lean_below_pos: usize,
+) ?RamMatch {
+    var best_idx: ?usize = null;
+    var best_shared: usize = 0;
+    var best_pos: usize = 0;
+    for (entries, 0..) |*e, i| {
+        if (e.checkout != null) continue;
+        const cps = e.ssm_checkpoints orelse continue;
+        const shared = donorShared(e, tokens, has_tools, vision_key, media_start, media_chain, quant_config) orelse continue;
+        const limit = @min(shared, cap);
+        const cp = blk: {
+            var j = cps.len;
+            while (j > 0) {
+                j -= 1;
+                const cand = &cps[j];
+                if (cand.pos > limit or cand.isReleased() or cand.layers.len == 0) continue;
+                if (cand.lean and cand.pos >= lean_below_pos) continue;
+                break :blk cand;
+            }
+            break :blk null;
+        } orelse continue;
+        if (cp.pos > best_pos) {
+            best_pos = cp.pos;
+            best_shared = shared;
+            best_idx = i;
+        }
+    }
+    if (best_idx) |idx| return .{ .idx = idx, .shared = best_shared };
+    return null;
+}
+
+/// The resident entry whose non-lean checkpoints a commit of `tokens` may inherit.
 pub fn bestCheckpointDonorIn(
     entries: []const Entry,
     tokens: []const u32,
@@ -795,21 +898,7 @@ pub fn bestCheckpointDonorIn(
     media_chain: []const MediaSpan,
     quant_config: kv_quant.KVQuantConfig,
 ) ?RamMatch {
-    var best_idx: ?usize = null;
-    var best_shared: usize = 0;
-    var best_pos: usize = 0;
-    for (entries, 0..) |*e, i| {
-        const cps = e.ssm_checkpoints orelse continue;
-        const shared = donorShared(e, tokens, has_tools, vision_key, media_start, media_chain, quant_config) orelse continue;
-        const cp = highestCheckpointAtOrBelow(cps, shared) orelse continue;
-        if (cp.pos > best_pos) {
-            best_pos = cp.pos;
-            best_shared = shared;
-            best_idx = i;
-        }
-    }
-    if (best_idx) |idx| return .{ .idx = idx, .shared = best_shared };
-    return null;
+    return bestCheckpointDonorInLean(entries, tokens, has_tools, vision_key, media_start, media_chain, quant_config, tokens.len, 0);
 }
 
 /// The resident entry holding the highest ring checkpoint a commit of `tokens` may inherit.
@@ -858,25 +947,7 @@ pub fn takeCpsIfQsaBankCapAlloc(allocator: std.mem.Allocator, qsa_history_requir
     return null;
 }
 
-/// Shares an owned ascending list's growing rows between its checkpoints (`lean`), then frees the lean
-/// ones left above every row holder: nothing can restore them.
-pub fn leanPointsCapAlloc(allocator: std.mem.Allocator, lean: ?prefix_arch.LeanPoints, list: *?[]SSMCheckpoint, cap: *usize) void {
-    const f = lean orelse return;
-    const cps = list.* orelse return;
-    f(cps);
-    var n = cps.len;
-    while (n > 0 and cps[n - 1].lean) n -= 1;
-    if (n == cps.len) return;
-    for (cps[n..]) |*cp| cp.deinit(allocator);
-    if (cap.* == 0) cap.* = cps.len;
-    if (n > 0) {
-        list.* = cps[0..n];
-        return;
-    }
-    allocator.free(disk_format.fullSlice(SSMCheckpoint, cps, cap.*));
-    list.* = null;
-    cap.* = 0;
-}
+pub const leanPointsCapAlloc = prefix_cache_evict.leanPointsCapAlloc;
 
 /// Merge two OWNED checkpoint lists into one ascending, pos-deduped list (on a tie `new` wins),
 /// re-apply `ssm_checkpoint_max`, and collapse to ONE QSA history. Consumes BOTH slices on every path.
@@ -1277,7 +1348,7 @@ fn buildPendingDiskRecord(
     }
     const quant = source_cache.config;
     const cap = @min(if (prompt_len == 0) text_len else prompt_len, text_len);
-    if (bestCheckpointDonorIn(entries, tokens, has_tools, vision_key, media_start, media_chain, quant)) |donor| inherit: {
+    if (bestCheckpointDonorInLean(entries, tokens, has_tools, vision_key, media_start, media_chain, quant, cap, 0)) |donor| inherit: {
         const limit = @min(donor.shared, cap);
         const donor_cps = entries[donor.idx].ssm_checkpoints.?;
         // A donor's QSA pooled bank and loop extra-pass QSA KV live only on its newest checkpoint,
@@ -1999,7 +2070,8 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
             };
 
             if (replace_idx == null) inherit: {
-                const donor = bestCheckpointDonor(self, eff_tokens, has_tools, eff_vision_key, eff_media_start, media_chain, quant_config) orelse
+                const prompt_cap = @min(if (prompt_len == 0) eff_tokens.len else prompt_len, eff_tokens.len);
+                const donor = bestCheckpointDonorInLean(self.entries.items, eff_tokens, has_tools, eff_vision_key, eff_media_start, media_chain, quant_config, prompt_cap, maxRowHolderPos(eff_cps)) orelse
                     break :inherit;
                 const budget: ?u64 = if (self.max_kv_bytes == 0)
                     null
@@ -2008,7 +2080,6 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
                 else
                     self.max_kv_bytes - new_bytes;
                 const donor_cps = self.entries.items[donor.idx].ssm_checkpoints.?;
-                const prompt_cap = @min(if (prompt_len == 0) eff_tokens.len else prompt_len, eff_tokens.len);
                 const inherit_limit = @min(donor.shared, prompt_cap);
                 // When the SSD record already captured donor checkpoints (`hot_keeps_newest`) and this turn's own
                 // live checkpoints strictly above `inherit_limit` already fill `CHECKPOINT_HOT_KEPT`, any inherited
@@ -2262,6 +2333,19 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
                 boundCheckpointListCapAlloc(self.allocator, self.ssm_checkpoint_max, self.cp_thin, self.arrays_on, self.qsa_history_required, &eff_cps, &eff_cap);
             }
             leanPointsCapAlloc(self.allocator, self.lean_points, &eff_cps, &eff_cap);
+            if (self.lean_points != null and (eff_cps == null or eff_cps.?.len == 0) and new_rows == null and new_rings == null) {
+                const any_kv_init = for (new_snap.entries) |e| {
+                    if (e.initialized) break true;
+                } else false;
+                if (!any_kv_init) {
+                    self.allocator.free(tokens_owned);
+                    var discarded_snap = new_snap;
+                    discarded_snap.deinit();
+                    if (new_dflash) |*d| d.deinit();
+                    if (new_mtp) |*m3| m3.deinit();
+                    return .declined;
+                }
+            }
             {
                 var kept_bytes: u64 = 0;
                 if (eff_cps) |cps| for (cps) |*cp| {
