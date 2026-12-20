@@ -73,7 +73,10 @@ pub fn warmKernelsFor(m: *Model, scope: WarmScope) !void {
             }
         }
     };
-    if (scope == .all or !m.onEngine()) try warmOwnGreedyHead(m);
+    if (scope == .all or !m.onEngine()) {
+        try warmOwnGreedyHead(m);
+        try warmOwnMarkovRow(m);
+    }
     var ids: [exl3.kernels.DECODE_ROWS_MAX]u32 = undefined;
     for (&ids, 0..) |*t, i| t.* = @intCast(i % m.cfg.vocab);
     if (scope == .all and canDryWarm(m)) {
@@ -801,6 +804,48 @@ pub fn warmOwnGreedyHead(m: *Model) !void {
     };
     try @import("dsv41_store.zig").writeFixed(&pick_buf, pick, &.{4}, sc.s);
     try evalAll(&.{ fast, masked, pick, pick_buf.? });
+}
+
+/// Warms the sampled-draft Markov row PSOs (`dsv41_markov_row_only` and `dsv41_markov_row_masked`)
+/// before `core.seal()`: `warmRound` drafts greedily via `markovStepWith` and never launches either
+/// row-only kernel, so without this the first sampled speculative round compiles them late.
+pub fn warmOwnMarkovRow(m: *Model) !void {
+    const ds = &(m.dspark orelse return);
+    if (!m.fused or ds.markov_head.ctx == null) return;
+    const rank = if (m.cfg.dspark.rank > 0)
+        m.cfg.dspark.rank
+    else if (mlx.mlx_array_ndim(ds.markov_head) >= 2)
+        sc_mod.dim(ds.markov_head, 1)
+    else
+        0;
+    if (rank == 0) return;
+    const was = if (m.onEngine()) dsv41_model.ownBegin(m) else m.s;
+    defer if (m.onEngine()) dsv41_model.ownEnd(m, was);
+    if (!mlx.streamIsGpu(m.s)) return;
+    const head_dt = mlx.mlx_array_dtype(ds.markov_head);
+    const embed_dt = if (m.vocabSharded() and ds.markov_embed.ctx != null)
+        mlx.mlx_array_dtype(ds.markov_embed)
+    else
+        head_dt;
+    const dts = [_]mlx.mlx_dtype{ head_dt, embed_dt };
+    const n_dts: usize = if (embed_dt != head_dt) 2 else 1;
+    const v: c_int = 256;
+    const d: c_int = 32;
+    const r: c_int = ci(rank);
+    for (dts[0..n_dts]) |dt| {
+        var sc = m.scope();
+        defer sc.deinit();
+        const logits = try sc.zeros(&.{ 1, v }, .float32);
+        const head = try sc.zeros(&.{ v, r }, dt);
+        const embed = try sc.zeros(&.{ v, r }, dt);
+        const hout = try sc.zeros(&.{ 1, d }, m.act);
+        const cw = try sc.zeros(&.{ 1, d + r }, .float32);
+        const prev = try sc.ints(&.{0}, &.{1});
+        const mask = try sc.zeros(&.{v}, .bool_);
+        const only = try kernels.markovRow(&sc, logits, head, embed, prev, hout, cw, 0);
+        const masked = try kernels.markovRowMasked(&sc, logits, head, embed, prev, hout, cw, 0, mask);
+        try evalAll(&.{ only.row, only.conf, masked.row, masked.conf });
+    }
 }
 
 /// The forwards a request runs on the engine of our own, whose pipelines are its own to compile: a one-row step and,

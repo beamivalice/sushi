@@ -1537,7 +1537,7 @@ fn draftPass(
     const fused_mask: ?A = if (draft_sample) |dsamp|
         if (fused and gpu_sample and keep_gpu_heads)
             if (dsamp.sampling.suppress_mask) |mask|
-                if (mlx.mlx_array_dtype(mask) == .bool_ and mlx.mlx_array_size(mask) >= c.vocab) mask else null
+                if (mask.ctx != null and mlx.mlx_array_dtype(mask) == .bool_ and mlx.mlx_array_size(mask) == c.vocab) mask else null
             else
                 null
         else

@@ -4777,7 +4777,7 @@ fn markovRowOnlySource(comptime has_mask: bool) [:0]const u8 {
         \\const uint lane = thread_index_in_simdgroup, sg = simdgroup_index_in_threadgroup;
         \\const int V = logits_shape[1], D = hout_shape[1], k = step[0];
         \\const device T* me = embed + size_t(prev[0]) * R;
-        \\threadgroup float t_me[512];
+        \\alignas(16) threadgroup float t_me[512];
         \\if (R <= 512) {
         \\  for (int j = int(tid); j < R; j += TG) t_me[j] = float(me[j]);
         \\  threadgroup_barrier(metal::mem_flags::mem_threadgroup);
@@ -4878,6 +4878,7 @@ fn markovRowImpl(sc: *Scope, logits: A, head: A, embed: A, prev: A, hout: A, cw:
     const tmpls = [_]Tmpl{ .{ .name = "R", .v = ci(dim(head, 1)) }, .{ .name = "TG", .v = ci(tg) } };
     const dts = [_]TDtype{ .{ .name = "T", .dt = mlx.mlx_array_dtype(head) }, .{ .name = "HT", .dt = mlx.mlx_array_dtype(hout) } };
     if (mask) |mk| {
+        if (mk.ctx == null or mlx.mlx_array_dtype(mk) != .bool_ or mlx.mlx_array_size(mk) < v) return error.TensorShape;
         try launch(sc, &markov_row_masked_def, &.{ logits, head, embed, prev, hout, cw, step_arr, mk }, &outs, .{ groups * tg, 1, 1 }, .{ tg, 1, 1 }, &tmpls, &dts, &o);
     } else {
         try launch(sc, &markov_row_only_def, &.{ logits, head, embed, prev, hout, cw, step_arr }, &outs, .{ groups * tg, 1, 1 }, .{ tg, 1, 1 }, &tmpls, &dts, &o);
