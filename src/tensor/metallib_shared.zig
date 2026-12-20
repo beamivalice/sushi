@@ -902,7 +902,7 @@ const static_specs = [_]KernelSpec{
         },
         .params = &.{
             .{ .name = "V", .kind = .fc_int },
-            .{ .name = "TG", .kind = .fc_int, .ints = &.{ 256, 512, 1024 } },
+            .{ .name = "TG", .kind = .fc_int, .ints = &.{256} },
             .{ .name = "T", .kind = .ct_dtype, .dtypes = &floats },
         },
         .fc_filter = samplerDrawFcFilter,
@@ -925,7 +925,7 @@ const static_specs = [_]KernelSpec{
         },
         .params = &.{
             .{ .name = "V", .kind = .fc_int },
-            .{ .name = "TG", .kind = .fc_int, .ints = &.{ 256, 512, 1024 } },
+            .{ .name = "TG", .kind = .fc_int, .ints = &.{256} },
             .{ .name = "T", .kind = .ct_dtype, .dtypes = &floats },
         },
         .fc_filter = samplerDrawFcFilter,
@@ -973,7 +973,7 @@ const static_specs = [_]KernelSpec{
         },
         .params = &.{
             .{ .name = "V", .kind = .fc_int },
-            .{ .name = "TG", .kind = .fc_int, .ints = &.{ 256, 512, 1024 } },
+            .{ .name = "TG", .kind = .fc_int, .ints = &.{256} },
             .{ .name = "T", .kind = .ct_dtype, .dtypes = &floats },
         },
         .fc_filter = samplerDrawFcFilter,

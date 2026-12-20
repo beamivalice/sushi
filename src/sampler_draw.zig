@@ -172,6 +172,111 @@ pub const HEADER = metal_keys.HEADER ++
     \\  } \
     \\  (out_id) = (rfi_ != 0xFFFFFFFFu) ? rfi_ : ((rni_ != 0xFFFFFFFFu) ? rni_ : 0u); \
     \\} while (false)
+    \\// Shared rejected-row residual Gumbel-max scan with deferred P_r fallback when residual mass is empty.
+    \\#define SD_REJECT_RESIDUAL_AND_FALLBACK(v_row_, d_row_, v4v_, v4d_, m_p_, iz_p_, lk_p_, li_p_, m_q_, iz_q_, lk_q_, li_q_) do { \
+    \\  float best_r_ = -INFINITY; uint bi_r_ = 0xFFFFFFFFu; \
+    \\  if ((v4v_) && (v4d_)) { \
+    \\    for (uint j_ = tid * 4u; j_ + 3u < uint(V); j_ += uint(TG) * 4u) { \
+    \\      const vec<T, 4> qv_ = *(const device vec<T, 4>*)((v_row_) + j_); \
+    \\      const vec<T, 4> qd_ = *(const device vec<T, 4>*)((d_row_) + j_); \
+    \\      for (uint c_ = 0u; c_ < 4u; ++c_) { \
+    \\        const float p_i_ = sushi_filter_prob(float(qv_[c_]), j_ + c_, inv_t, (m_p_), (iz_p_), (lk_p_), (li_p_)); \
+    \\        if (p_i_ > 0.0f) { \
+    \\          const float q_i_ = sushi_filter_prob(float(qd_[c_]), j_ + c_, inv_t, (m_q_), (iz_q_), (lk_q_), (li_q_)); \
+    \\          const float w_ = p_i_ - q_i_; \
+    \\          if (w_ > 0.0f) { \
+    \\            const float sr_ = metal::precise::log(w_) + sushi_draw_gumbel(j_ + c_, rk0, rk1); \
+    \\            if (sr_ > best_r_ || (sr_ == best_r_ && (j_ + c_) < bi_r_)) { best_r_ = sr_; bi_r_ = j_ + c_; } \
+    \\          } \
+    \\        } \
+    \\      } \
+    \\    } \
+    \\    for (uint j_ = (uint(V) & ~3u) + tid; j_ < uint(V); j_ += uint(TG)) { \
+    \\      const float p_i_ = sushi_filter_prob(float((v_row_)[j_]), j_, inv_t, (m_p_), (iz_p_), (lk_p_), (li_p_)); \
+    \\      if (p_i_ > 0.0f) { \
+    \\        const float q_i_ = sushi_filter_prob(float((d_row_)[j_]), j_, inv_t, (m_q_), (iz_q_), (lk_q_), (li_q_)); \
+    \\        const float w_ = p_i_ - q_i_; \
+    \\        if (w_ > 0.0f) { \
+    \\          const float sr_ = metal::precise::log(w_) + sushi_draw_gumbel(j_, rk0, rk1); \
+    \\          if (sr_ > best_r_ || (sr_ == best_r_ && j_ < bi_r_)) { best_r_ = sr_; bi_r_ = j_; } \
+    \\        } \
+    \\      } \
+    \\    } \
+    \\  } else { \
+    \\    for (uint j_ = tid; j_ < uint(V); j_ += uint(TG)) { \
+    \\      const float p_i_ = sushi_filter_prob(float((v_row_)[j_]), j_, inv_t, (m_p_), (iz_p_), (lk_p_), (li_p_)); \
+    \\      if (p_i_ > 0.0f) { \
+    \\        const float q_i_ = sushi_filter_prob(float((d_row_)[j_]), j_, inv_t, (m_q_), (iz_q_), (lk_q_), (li_q_)); \
+    \\        const float w_ = p_i_ - q_i_; \
+    \\        if (w_ > 0.0f) { \
+    \\          const float sr_ = metal::precise::log(w_) + sushi_draw_gumbel(j_, rk0, rk1); \
+    \\          if (sr_ > best_r_ || (sr_ == best_r_ && j_ < bi_r_)) { best_r_ = sr_; bi_r_ = j_; } \
+    \\        } \
+    \\      } \
+    \\    } \
+    \\  } \
+    \\  const float sbr_ = metal::simd_max(best_r_); \
+    \\  const uint cand_r_ = metal::simd_min(best_r_ == sbr_ ? bi_r_ : 0xFFFFFFFFu); \
+    \\  threadgroup uint* pu_r_ = (threadgroup uint*)psr; \
+    \\  if (lane == 0u) { pf[sg][32] = sbr_; pu_r_[sg] = cand_r_; } \
+    \\  SD_BARRIER; \
+    \\  uint fir_ = 0xFFFFFFFFu; \
+    \\  if (sg == 0u && lane == 0u) { \
+    \\    float fbr_ = -INFINITY; \
+    \\    for (uint g_ = 0u; g_ < NSG; ++g_) { \
+    \\      const float sr_ = pf[g_][32]; const uint cr_ = pu_r_[g_]; \
+    \\      if (cr_ != 0xFFFFFFFFu && (fir_ == 0xFFFFFFFFu || sr_ > fbr_ || (sr_ == fbr_ && cr_ < fir_))) { fbr_ = sr_; fir_ = cr_; } \
+    \\    } \
+    \\    su[0] = fir_; \
+    \\  } \
+    \\  SD_BARRIER; \
+    \\  fir_ = su[0]; \
+    \\  if (fir_ != 0xFFFFFFFFu) { \
+    \\    if (sg == 0u && lane == 0u) { out[row * 2u + 0u] = 0u; out[row * 2u + 1u] = fir_; } \
+    \\    return; \
+    \\  } \
+    \\  float best_p_ = -INFINITY; uint bi_p_ = 0xFFFFFFFFu; \
+    \\  if (v4v_) { \
+    \\    for (uint j_ = tid * 4u; j_ + 3u < uint(V); j_ += uint(TG) * 4u) { \
+    \\      const vec<T, 4> qv_ = *(const device vec<T, 4>*)((v_row_) + j_); \
+    \\      for (uint c_ = 0u; c_ < 4u; ++c_) { \
+    \\        const float p_i_ = sushi_filter_prob(float(qv_[c_]), j_ + c_, inv_t, (m_p_), (iz_p_), (lk_p_), (li_p_)); \
+    \\        if (p_i_ > 0.0f) { \
+    \\          const float sp_ = metal::precise::log(p_i_) + sushi_draw_gumbel(j_ + c_, bk0, bk1); \
+    \\          if (sp_ > best_p_ || (sp_ == best_p_ && (j_ + c_) < bi_p_)) { best_p_ = sp_; bi_p_ = j_ + c_; } \
+    \\        } \
+    \\      } \
+    \\    } \
+    \\    for (uint j_ = (uint(V) & ~3u) + tid; j_ < uint(V); j_ += uint(TG)) { \
+    \\      const float p_i_ = sushi_filter_prob(float((v_row_)[j_]), j_, inv_t, (m_p_), (iz_p_), (lk_p_), (li_p_)); \
+    \\      if (p_i_ > 0.0f) { \
+    \\        const float sp_ = metal::precise::log(p_i_) + sushi_draw_gumbel(j_, bk0, bk1); \
+    \\        if (sp_ > best_p_ || (sp_ == best_p_ && j_ < bi_p_)) { best_p_ = sp_; bi_p_ = j_; } \
+    \\      } \
+    \\    } \
+    \\  } else { \
+    \\    for (uint j_ = tid; j_ < uint(V); j_ += uint(TG)) { \
+    \\      const float p_i_ = sushi_filter_prob(float((v_row_)[j_]), j_, inv_t, (m_p_), (iz_p_), (lk_p_), (li_p_)); \
+    \\      if (p_i_ > 0.0f) { \
+    \\        const float sp_ = metal::precise::log(p_i_) + sushi_draw_gumbel(j_, bk0, bk1); \
+    \\        if (sp_ > best_p_ || (sp_ == best_p_ && j_ < bi_p_)) { best_p_ = sp_; bi_p_ = j_; } \
+    \\      } \
+    \\    } \
+    \\  } \
+    \\  const float sbp_ = metal::simd_max(best_p_); \
+    \\  const uint cand_p_ = metal::simd_min(best_p_ == sbp_ ? bi_p_ : 0xFFFFFFFFu); \
+    \\  if (lane == 0u) { ps_z[sg] = sbp_; pi[sg] = cand_p_; } \
+    \\  SD_BARRIER; \
+    \\  if (sg == 0u && lane == 0u) { \
+    \\    float fbp_ = -INFINITY; uint fip_ = 0xFFFFFFFFu; \
+    \\    for (uint g_ = 0u; g_ < NSG; ++g_) { \
+    \\      const float sp_ = ps_z[g_]; const uint cp_ = pi[g_]; \
+    \\      if (cp_ != 0xFFFFFFFFu && (fip_ == 0xFFFFFFFFu || sp_ > fbp_ || (sp_ == fbp_ && cp_ < fip_))) { fbp_ = sp_; fip_ = cp_; } \
+    \\    } \
+    \\    out[row * 2u + 0u] = 0u; \
+    \\    out[row * 2u + 1u] = (fip_ != 0xFFFFFFFFu) ? fip_ : (li_p_); \
+    \\  } \
+    \\} while (false)
 ;
 
 /// A threadgroup of `TG` threads, `TG / 32` simdgroups. One thread owns `STRIPE` consecutive ids, in simdgroup then lane
@@ -991,90 +1096,7 @@ pub const REJECT_SOURCE =
     \\}
     \\
     \\// Rejected row: exact Gumbel-max sample from norm(max(0, P_r - Q_r)); defer P_r fallback scan unless residual is empty.
-    \\float best_r = -INFINITY;
-    \\uint bi_r = 0xFFFFFFFFu;
-    \\#define SD_REJ_STEP(id_, vr_, dr_) do { \
-    \\  const float p_i = sushi_filter_prob((vr_), (id_), inv_t, m_p, inv_z_p, last_k_p, last_i_p); \
-    \\  if (p_i > 0.0f) { \
-    \\    const float q_i = sushi_filter_prob((dr_), (id_), inv_t, m_q, inv_z_q, last_k_q, last_i_q); \
-    \\    const float w = p_i - q_i; \
-    \\    if (w > 0.0f) { \
-    \\      const float sr = metal::precise::log(w) + sushi_draw_gumbel((id_), rk0, rk1); \
-    \\      if (sr > best_r || (sr == best_r && (id_) < bi_r)) { best_r = sr; bi_r = (id_); } \
-    \\    } \
-    \\  } \
-    \\} while (false)
-    \\if (v4v && v4d) {
-    \\  for (uint j = tid * 4u; j + 3u < uint(V); j += uint(TG) * 4u) {
-    \\    const vec<T, 4> qv = *(const device vec<T, 4>*)(v_row + j);
-    \\    const vec<T, 4> qd = *(const device vec<T, 4>*)(d_row + j);
-    \\    for (uint c = 0u; c < 4u; ++c) SD_REJ_STEP(j + c, float(qv[c]), float(qd[c]));
-    \\  }
-    \\  for (uint j = (uint(V) & ~3u) + tid; j < uint(V); j += uint(TG)) SD_REJ_STEP(j, float(v_row[j]), float(d_row[j]));
-    \\} else {
-    \\  for (uint j = 0u; j < n; ++j) SD_REJ_STEP(i0 + j, float(vx[j]), float(dx[j]));
-    \\}
-    \\#undef SD_REJ_STEP
-    \\{
-    \\  const float sbr = metal::simd_max(best_r);
-    \\  const uint cand_r = metal::simd_min(best_r == sbr ? bi_r : 0xFFFFFFFFu);
-    \\  threadgroup uint* pu_r = (threadgroup uint*)psr;
-    \\  if (lane == 0u) { pf[sg][32] = sbr; pu_r[sg] = cand_r; }
-    \\  SD_BARRIER;
-    \\  uint fir = 0xFFFFFFFFu;
-    \\  if (sg == 0u && lane == 0u) {
-    \\    float fbr = -INFINITY;
-    \\    for (uint g = 0u; g < NSG; ++g) {
-    \\      const float sr = pf[g][32];
-    \\      const uint cr = pu_r[g];
-    \\      if (cr != 0xFFFFFFFFu && (fir == 0xFFFFFFFFu || sr > fbr || (sr == fbr && cr < fir))) { fbr = sr; fir = cr; }
-    \\    }
-    \\    su[0] = fir;
-    \\  }
-    \\  SD_BARRIER;
-    \\  fir = su[0];
-    \\  if (fir != 0xFFFFFFFFu) {
-    \\    if (sg == 0u && lane == 0u) {
-    \\      out[row * 2u + 0u] = 0u;
-    \\      out[row * 2u + 1u] = fir;
-    \\    }
-    \\    return;
-    \\  }
-    \\  float best_p = -INFINITY;
-    \\  uint bi_p = 0xFFFFFFFFu;
-    \\  #define SD_FALLBACK_P_STEP(id_, vr_) do { \
-    \\    const float p_i = sushi_filter_prob((vr_), (id_), inv_t, m_p, inv_z_p, last_k_p, last_i_p); \
-    \\    if (p_i > 0.0f) { \
-    \\      const float sp = metal::precise::log(p_i) + sushi_draw_gumbel((id_), bk0, bk1); \
-    \\      if (sp > best_p || (sp == best_p && (id_) < bi_p)) { best_p = sp; bi_p = (id_); } \
-    \\    } \
-    \\  } while (false)
-    \\  if (v4v) {
-    \\    for (uint j = tid * 4u; j + 3u < uint(V); j += uint(TG) * 4u) {
-    \\      const vec<T, 4> qv = *(const device vec<T, 4>*)(v_row + j);
-    \\      for (uint c = 0u; c < 4u; ++c) SD_FALLBACK_P_STEP(j + c, float(qv[c]));
-    \\    }
-    \\    for (uint j = (uint(V) & ~3u) + tid; j < uint(V); j += uint(TG)) SD_FALLBACK_P_STEP(j, float(v_row[j]));
-    \\  } else {
-    \\    for (uint j = 0u; j < n; ++j) SD_FALLBACK_P_STEP(i0 + j, float(vx[j]));
-    \\  }
-    \\  #undef SD_FALLBACK_P_STEP
-    \\  const float sbp = metal::simd_max(best_p);
-    \\  const uint cand_p = metal::simd_min(best_p == sbp ? bi_p : 0xFFFFFFFFu);
-    \\  if (lane == 0u) { ps_z[sg] = sbp; pi[sg] = cand_p; }
-    \\  SD_BARRIER;
-    \\  if (sg == 0u && lane == 0u) {
-    \\    float fbp = -INFINITY;
-    \\    uint fip = 0xFFFFFFFFu;
-    \\    for (uint g = 0u; g < NSG; ++g) {
-    \\      const float sp = ps_z[g];
-    \\      const uint cp = pi[g];
-    \\      if (cp != 0xFFFFFFFFu && (fip == 0xFFFFFFFFu || sp > fbp || (sp == fbp && cp < fip))) { fbp = sp; fip = cp; }
-    \\    }
-    \\    out[row * 2u + 0u] = 0u;
-    \\    out[row * 2u + 1u] = (fip != 0xFFFFFFFFu) ? fip : last_i_p;
-    \\  }
-    \\}
+    \\SD_REJECT_RESIDUAL_AND_FALLBACK(v_row, d_row, v4v, v4d, m_p, inv_z_p, last_k_p, last_i_p, m_q, inv_z_q, last_k_q, last_i_q);
 ;
 
 const Key = struct { rows: c_int, vocab: c_int, dtype: mlx.mlx_dtype, own: bool, tg: u32 };
@@ -1909,16 +1931,20 @@ pub const SD1_P5_SOURCE =
 var sd1_kernels: [5]?mlx.mlx_fast_metal_kernel = @splat(null);
 var sd1_cfgs: [5][12]?Entry = @splat(@splat(null));
 
-fn getSd1Kernel(idx: usize, name: [:0]const u8, in_names: []const [*:0]const u8, out_names: []const [*:0]const u8, src: [:0]const u8) !mlx.mlx_fast_metal_kernel {
-    if (sd1_kernels[idx]) |k| return k;
+fn getKernelCached(slot: *?mlx.mlx_fast_metal_kernel, name: [:0]const u8, header: [:0]const u8, in_names: []const [*:0]const u8, out_names: []const [*:0]const u8, src: [:0]const u8) !mlx.mlx_fast_metal_kernel {
+    if (slot.*) |k| return k;
     const ins = mlx.mlx_vector_string_new_data(in_names.ptr, in_names.len);
     defer _ = mlx.mlx_vector_string_free(ins);
     const outs = mlx.mlx_vector_string_new_data(out_names.ptr, out_names.len);
     defer _ = mlx.mlx_vector_string_free(outs);
-    const k = mlx.mlx_fast_metal_kernel_new(name, ins, outs, src, SD1_HEADER, true, false);
+    const k = mlx.mlx_fast_metal_kernel_new(name, ins, outs, src, header, true, false);
     if (k.ctx == null) return error.MetalKernelCompileFailed;
-    sd1_kernels[idx] = k;
+    slot.* = k;
     return k;
+}
+
+fn getSd1Kernel(idx: usize, name: [:0]const u8, in_names: []const [*:0]const u8, out_names: []const [*:0]const u8, src: [:0]const u8) !mlx.mlx_fast_metal_kernel {
+    return getKernelCached(&sd1_kernels[idx], name, SD1_HEADER, in_names, out_names, src);
 }
 
 const OutSpec = struct { shape: []const c_int, dt: mlx.mlx_dtype };
@@ -1931,25 +1957,29 @@ const CfgHandle = struct {
     }
 };
 
-fn getSd1Cfg(idx: usize, key: Key, grid_x: c_int, tg_x: c_int, outs: []const OutSpec) !CfgHandle {
-    for (sd1_cfgs[idx]) |item| if (item) |entry| if (std.meta.eql(key, entry.key)) return .{ .cfg = entry.value, .owned = false };
+fn getCfgCached(cache: []?Entry, key: Key, grid_x: c_int, grid_y: c_int, tg_x: c_int, outs: []const OutSpec) !CfgHandle {
+    for (cache) |item| if (item) |entry| if (std.meta.eql(key, entry.key)) return .{ .cfg = entry.value, .owned = false };
     const cfg = mlx.mlx_fast_metal_kernel_config_new();
     var owned = true;
     errdefer if (owned) {
         _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
     };
     for (outs) |o| try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, o.shape.ptr, o.shape.len, o.dt));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, grid_x, 1, 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, grid_x, grid_y, 1));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, tg_x, 1, 1));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "V", key.vocab));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "TG", tg_x));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "T", key.dtype));
-    for (&sd1_cfgs[idx]) |*item| if (item.* == null) {
+    for (cache) |*item| if (item.* == null) {
         item.* = .{ .key = key, .value = cfg };
         owned = false;
         break;
     };
     return .{ .cfg = cfg, .owned = owned };
+}
+
+fn getSd1Cfg(idx: usize, key: Key, grid_x: c_int, tg_x: c_int, outs: []const OutSpec) !CfgHandle {
+    return getCfgCached(&sd1_cfgs[idx], key, grid_x, 1, tg_x, outs);
 }
 
 fn sd1Apply(k: mlx.mlx_fast_metal_kernel, cfg: mlx.mlx_fast_metal_kernel_config, inputs: []const Arr, comptime n_out: usize, s: mlx.mlx_stream) ![n_out]Arr {
@@ -2013,7 +2043,9 @@ fn launchRows1(logits: Arr, vocab: c_int, dtype: mlx.mlx_dtype, fparams: Arr, up
     return .{ .tok = o5[0], .route = o3[1] };
 }
 
-/// One-kernel GPU Leviathan speculative rejection sampling across `rows` verify rows.
+/// GPU Leviathan speculative rejection sampling across `rows` verify rows:
+/// dispatches the 5-kernel parallel `REJ_P1..P5` pipeline for `4096 <= vocab <= 2_097_152`,
+/// falling back to the single-kernel `sushi_sampler_reject` otherwise.
 /// Returns `[rows, 2]` uint32 (`accept_flag, tok_id`), not yet evaluated.
 pub fn rejectionVerdict(
     v_logits: Arr,
@@ -2057,6 +2089,8 @@ pub const REJ_PAR_HEADER = SD1_HEADER ++ "\n" ++
     \\#define REJ_SUB 256u
     \\#define REJ_SCALE 16384.0f
     \\#define REJ_INV_SCALE (1.0f / 16384.0f)
+    \\static_assert(2u * REJ_SUB <= 1024u, "ce2 must hold 2 * REJ_SUB");
+    \\static_assert(32u * 32u <= 1024u, "ce2 must hold 32x32 pfc_");
     \\static inline uint rej_side_row(uint sid, uint total_rows) { return (sid < total_rows) ? sid : (sid - total_rows); }
     \\static inline bool rej_is_v4(uint r, uint v, ulong addr, ulong sz4) { return ((size_t(r) * v) & 3u) == 0u && ((addr & (sz4 - 1u)) == 0u); }
     \\#define REJ_SIDE_PTR(vp_, dp_, sid_, rows_) (((sid_) < (rows_)) ? ((vp_) + size_t(sid_) * V) : ((dp_) + size_t((sid_) - (rows_)) * V))
@@ -2247,7 +2281,7 @@ pub const REJ_P3_SOURCE =
     \\threadgroup uint sd_p[1056];
     \\threadgroup uint (*pu)[33] = (threadgroup uint (*)[33])sd_p;
     \\threadgroup float (*pf)[33] = (threadgroup float (*)[33])sd_p;
-    \\threadgroup uint su[4];
+    \\threadgroup uint su[3];
     \\threadgroup float sf[2];
     \\threadgroup float psf[64];
     \\threadgroup uint* pi = (threadgroup uint*)psf;
@@ -2257,7 +2291,7 @@ pub const REJ_P3_SOURCE =
     \\threadgroup float ps_z2c[32];
     \\threadgroup uint* ci2 = sd_p;
     \\threadgroup uint ck[SD_CACHE];
-    \\threadgroup float ce2[SD_CACHE];
+    \\threadgroup float ce2[1024];
     \\
     \\float m = -INFINITY;
     \\for (uint g = 0u; g < REJ_G; ++g) m = metal::max(m, pm[sid * REJ_G + g]);
@@ -2337,8 +2371,8 @@ pub const REJ_P3_SOURCE =
     \\        if (cut_lo == 63u && (sh_s + sh_c) + pad >= c_pz) { cut_lo = b; c_tot = cc; }
     \\        if (cut_hi == 63u && (sl_s + sl_c) - pad >= c_pz) { cut_hi = b; break; }
     \\      }
-    \\      c_cut = cut_lo;
-    \\      if (!do_m && cut_lo == cut_hi && cut_lo < 63u && c_tot > SD_CAP) sub_flag = 2u;
+    \\      c_cut = (cut_lo == cut_hi) ? cut_lo : 63u;
+    \\      if (!do_m && c_cut < 63u && c_tot > SD_CAP) sub_flag = 2u;
     \\    }
     \\    su[0] = c_cut; su[1] = c_tot; su[2] = sub_flag; sf[0] = c_pz;
     \\  }
@@ -2636,8 +2670,8 @@ pub const REJ_P5_SOURCE =
     \\threadgroup uint sd_p[1056];
     \\threadgroup uint (*pu)[33] = (threadgroup uint (*)[33])sd_p;
     \\threadgroup float (*pf)[33] = (threadgroup float (*)[33])sd_p;
-    \\threadgroup uint su[4];
-    \\threadgroup float sf[3];
+    \\threadgroup uint su[2];
+    \\threadgroup float sf[2];
     \\threadgroup float psf[64];
     \\threadgroup uint* pi = (threadgroup uint*)psf;
     \\threadgroup float* ps_z = psf + 32u;
@@ -2645,7 +2679,7 @@ pub const REJ_P5_SOURCE =
     \\threadgroup float ps_zc[32];
     \\threadgroup uint* ci2 = sd_p;
     \\threadgroup uint ck[SD_CACHE];
-    \\threadgroup float ce2[SD_CACHE];
+    \\threadgroup float ce2[1024];
     \\
     \\float m_p = -INFINITY, inv_z_p = 0.0f; uint last_k_p = 0u, last_i_p = 0u;
     \\float m_q = -INFINITY, inv_z_q = 0.0f; uint last_k_q = 0u, last_i_q = 0u;
@@ -2792,15 +2826,15 @@ pub const REJ_P5_SOURCE =
     \\      if (c != 0xFFFFFFFFu && (fi == 0xFFFFFFFFu || s > fb || (s == fb && c < fi))) { fb = s; fi = c; }
     \\    }
     \\    const uint tok = (fi == 0xFFFFFFFFu) ? last_i_p : fi;
-    \\    const bool is_pm = (row >= draft_q_rows) && (row + 1u < total_rows);
+    \\    const bool is_pm = (row + 1u < total_rows);
     \\    out[row * 2u + 0u] = (is_pm && tok == d_id) ? 1u : 0u;
     \\    out[row * 2u + 1u] = tok;
     \\  }
     \\  return;
     \\}
     \\if (tid == 0u) {
-    \\  const float p_d = (d_id < uint(V)) ? sushi_filter_prob(float(v_logits[size_t(row) * V + d_id]), d_id, inv_t, m_p, inv_z_p, last_k_p, last_i_p) : 0.0f;
-    \\  const float q_d = (d_id < uint(V)) ? sushi_filter_prob(float(d_logits[size_t(row) * V + d_id]), d_id, inv_t, m_q, inv_z_q, last_k_q, last_i_q) : 0.0f;
+    \\  const float p_d = (d_id < uint(V)) ? sushi_filter_prob(float(v_row[d_id]), d_id, inv_t, m_p, inv_z_p, last_k_p, last_i_p) : 0.0f;
+    \\  const float q_d = (d_id < uint(V)) ? sushi_filter_prob(float(d_row[d_id]), d_id, inv_t, m_q, inv_z_q, last_k_q, last_i_q) : 0.0f;
     \\  const float u_acc = sushi_draw_unif(ak0, ak1);
     \\  su[0] = ((p_d > 0.0f) && (q_d <= 0.0f || u_acc * q_d <= p_d)) ? 1u : 0u;
     \\}
@@ -2809,180 +2843,58 @@ pub const REJ_P5_SOURCE =
     \\  if (tid == 0u) { out[row * 2u + 0u] = 1u; out[row * 2u + 1u] = d_id; }
     \\  return;
     \\}
-    \\float best_r = -INFINITY; uint bi_r = 0xFFFFFFFFu;
-    \\#define RP5_REJ_STEP(id_, vr_, dr_) do { \
-    \\  const float p_i = sushi_filter_prob((vr_), (id_), inv_t, m_p, inv_z_p, last_k_p, last_i_p); \
-    \\  if (p_i > 0.0f) { \
-    \\    const float q_i = sushi_filter_prob((dr_), (id_), inv_t, m_q, inv_z_q, last_k_q, last_i_q); \
-    \\    const float w = p_i - q_i; \
-    \\    if (w > 0.0f) { \
-    \\      const float sr = metal::precise::log(w) + sushi_draw_gumbel((id_), rk0, rk1); \
-    \\      if (sr > best_r || (sr == best_r && (id_) < bi_r)) { best_r = sr; bi_r = (id_); } \
-    \\    } \
-    \\  } \
-    \\} while (false)
-    \\if (v4v && v4d) {
-    \\  for (uint j = tid * 4u; j + 3u < uint(V); j += uint(TG) * 4u) {
-    \\    const vec<T, 4> qv = *(const device vec<T, 4>*)(v_row + j);
-    \\    const vec<T, 4> qd = *(const device vec<T, 4>*)(d_row + j);
-    \\    for (uint c = 0u; c < 4u; ++c) RP5_REJ_STEP(j + c, float(qv[c]), float(qd[c]));
-    \\  }
-    \\  for (uint j = (uint(V) & ~3u) + tid; j < uint(V); j += uint(TG)) RP5_REJ_STEP(j, float(v_row[j]), float(d_row[j]));
-    \\} else {
-    \\  for (uint j = tid; j < uint(V); j += uint(TG)) RP5_REJ_STEP(j, float(v_row[j]), float(d_row[j]));
-    \\}
-    \\#undef RP5_REJ_STEP
-    \\const float sbr = metal::simd_max(best_r);
-    \\const uint cand_r = metal::simd_min(best_r == sbr ? bi_r : 0xFFFFFFFFu);
-    \\threadgroup uint* pu_r = (threadgroup uint*)psr;
-    \\if (lane == 0u) { pf[sg][32] = sbr; pu_r[sg] = cand_r; }
-    \\SD_BARRIER;
-    \\uint fir = 0xFFFFFFFFu;
-    \\if (tid == 0u) {
-    \\  float fbr = -INFINITY;
-    \\  for (uint g = 0u; g < NSG; ++g) {
-    \\    const float sr = pf[g][32]; const uint cr = pu_r[g];
-    \\    if (cr != 0xFFFFFFFFu && (fir == 0xFFFFFFFFu || sr > fbr || (sr == fbr && cr < fir))) { fbr = sr; fir = cr; }
-    \\  }
-    \\  su[0] = fir;
-    \\}
-    \\SD_BARRIER;
-    \\fir = su[0];
-    \\if (fir != 0xFFFFFFFFu) {
-    \\  if (tid == 0u) { out[row * 2u + 0u] = 0u; out[row * 2u + 1u] = fir; }
-    \\  return;
-    \\}
-    \\float best_p = -INFINITY; uint bi_p = 0xFFFFFFFFu;
-    \\#define RP5_FB_STEP(id_, vr_) do { \
-    \\  const float p_i = sushi_filter_prob((vr_), (id_), inv_t, m_p, inv_z_p, last_k_p, last_i_p); \
-    \\  if (p_i > 0.0f) { \
-    \\    const float sp = metal::precise::log(p_i) + sushi_draw_gumbel((id_), bk0, bk1); \
-    \\    if (sp > best_p || (sp == best_p && (id_) < bi_p)) { best_p = sp; bi_p = (id_); } \
-    \\  } \
-    \\} while (false)
-    \\if (v4v) {
-    \\  for (uint j = tid * 4u; j + 3u < uint(V); j += uint(TG) * 4u) {
-    \\    const vec<T, 4> qv = *(const device vec<T, 4>*)(v_row + j);
-    \\    for (uint c = 0u; c < 4u; ++c) RP5_FB_STEP(j + c, float(qv[c]));
-    \\  }
-    \\  for (uint j = (uint(V) & ~3u) + tid; j < uint(V); j += uint(TG)) RP5_FB_STEP(j, float(v_row[j]));
-    \\} else {
-    \\  for (uint j = tid; j < uint(V); j += uint(TG)) RP5_FB_STEP(j, float(v_row[j]));
-    \\}
-    \\#undef RP5_FB_STEP
-    \\const float sbp = metal::simd_max(best_p);
-    \\const uint cand_p = metal::simd_min(best_p == sbp ? bi_p : 0xFFFFFFFFu);
-    \\if (lane == 0u) { ps_z[sg] = sbp; pi[sg] = cand_p; }
-    \\SD_BARRIER;
-    \\if (tid == 0u) {
-    \\  float fbp = -INFINITY; uint fip = 0xFFFFFFFFu;
-    \\  for (uint g = 0u; g < NSG; ++g) {
-    \\    const float sp = ps_z[g]; const uint cp = pi[g];
-    \\    if (cp != 0xFFFFFFFFu && (fip == 0xFFFFFFFFu || sp > fbp || (sp == fbp && cp < fip))) { fbp = sp; fip = cp; }
-    \\  }
-    \\  out[row * 2u + 0u] = 0u;
-    \\  out[row * 2u + 1u] = (fip != 0xFFFFFFFFu) ? fip : last_i_p;
-    \\}
+    \\SD_REJECT_RESIDUAL_AND_FALLBACK(v_row, d_row, v4v, v4d, m_p, inv_z_p, last_k_p, last_i_p, m_q, inv_z_q, last_k_q, last_i_q);
 ;
 
 var rej_par_kernels: [5]?mlx.mlx_fast_metal_kernel = @splat(null);
 var rej_par_cfgs: [5][12 * max_rows]?Entry = @splat(@splat(null));
 
-fn getRejParKernel(idx: usize, name: [:0]const u8, in_names: []const [*:0]const u8, out_names: []const [*:0]const u8, src: [:0]const u8) !mlx.mlx_fast_metal_kernel {
-    if (rej_par_kernels[idx]) |k| return k;
-    const ins = mlx.mlx_vector_string_new_data(in_names.ptr, in_names.len);
-    defer _ = mlx.mlx_vector_string_free(ins);
-    const outs = mlx.mlx_vector_string_new_data(out_names.ptr, out_names.len);
-    defer _ = mlx.mlx_vector_string_free(outs);
-    const k = mlx.mlx_fast_metal_kernel_new(name, ins, outs, src, REJ_PAR_HEADER, true, false);
-    if (k.ctx == null) return error.MetalKernelCompileFailed;
-    rej_par_kernels[idx] = k;
-    return k;
-}
-
-fn getRejParCfg(idx: usize, key: Key, grid_x: c_int, grid_y: c_int, tg_x: c_int, outs: []const OutSpec) !CfgHandle {
-    for (rej_par_cfgs[idx]) |item| if (item) |entry| if (std.meta.eql(key, entry.key)) return .{ .cfg = entry.value, .owned = false };
-    const cfg = mlx.mlx_fast_metal_kernel_config_new();
-    var owned = true;
-    errdefer if (owned) {
-        _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
-    };
-    for (outs) |o| try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, o.shape.ptr, o.shape.len, o.dt));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, grid_x, grid_y, 1));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, tg_x, 1, 1));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "V", key.vocab));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "TG", tg_x));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "T", key.dtype));
-    for (&rej_par_cfgs[idx]) |*item| if (item.* == null) {
-        item.* = .{ .key = key, .value = cfg };
-        owned = false;
-        break;
-    };
-    return .{ .cfg = cfg, .owned = owned };
-}
-
 fn launchRejectPar(
     v_logits: Arr,
     d_logits: Arr,
-    draft_ids: []const u32,
+    ids_arr: Arr,
+    fparams: Arr,
+    uparams: Arr,
+    key_arr: Arr,
+    total_rows: c_int,
     draft_q_rows: u32,
-    temperature: f32,
-    top_p: f32,
-    top_k: u32,
-    min_p: f32,
-    keys: []const [6]u32,
+    vocab: c_int,
+    dtype: mlx.mlx_dtype,
+    own: bool,
     s: mlx.mlx_stream,
     tg: u32,
 ) !Arr {
-    const v_sh = mlx.getShape(v_logits);
-    const dtype = mlx.mlx_array_dtype(v_logits);
-    const scope = mlx.engine.enter(s);
-    defer scope.end();
-    const total_rows: c_int = @intCast(keys.len);
     const n_sides: c_int = total_rows + @as(c_int, @intCast(draft_q_rows));
     const tg_i: c_int = @intCast(tg);
-    const key_s = Key{ .rows = n_sides, .vocab = v_sh[1], .dtype = dtype, .own = scope.own, .tg = tg };
-    const key_r = Key{ .rows = total_rows, .vocab = v_sh[1], .dtype = dtype, .own = scope.own, .tg = tg };
-    const k1 = try getRejParKernel(0, "sushi_rej_p1", &.{ "v_logits", "d_logits", "fparams", "uparams" }, &.{"pm"}, REJ_P1_SOURCE);
-    const k2 = try getRejParKernel(1, "sushi_rej_p2", &.{ "v_logits", "d_logits", "fparams", "uparams", "pm" }, &.{ "gh", "gm", "gz" }, REJ_P2_SOURCE);
-    const k3 = try getRejParKernel(2, "sushi_rej_p3", &.{ "v_logits", "d_logits", "fparams", "uparams", "pm", "gh", "gm", "gz" }, &.{ "stats", "sub_meta" }, REJ_P3_SOURCE);
-    const k4 = try getRejParKernel(3, "sushi_rej_p4", &.{ "v_logits", "d_logits", "fparams", "uparams", "sub_meta" }, &.{ "sub_c", "sub_f", "s_above" }, REJ_P4_SOURCE);
-    const k5 = try getRejParKernel(4, "sushi_rej_p5", &.{ "v_logits", "d_logits", "draft_ids", "fparams", "uparams", "keys", "stats", "sub_meta", "sub_c", "sub_f", "s_above" }, &.{"out"}, REJ_P5_SOURCE);
+    const key_s = Key{ .rows = n_sides, .vocab = vocab, .dtype = dtype, .own = own, .tg = tg };
+    const key_r = Key{ .rows = total_rows, .vocab = vocab, .dtype = dtype, .own = own, .tg = tg };
+    const k1 = try getKernelCached(&rej_par_kernels[0], "sushi_rej_p1", REJ_PAR_HEADER, &.{ "v_logits", "d_logits", "fparams", "uparams" }, &.{"pm"}, REJ_P1_SOURCE);
+    const k2 = try getKernelCached(&rej_par_kernels[1], "sushi_rej_p2", REJ_PAR_HEADER, &.{ "v_logits", "d_logits", "fparams", "uparams", "pm" }, &.{ "gh", "gm", "gz" }, REJ_P2_SOURCE);
+    const k3 = try getKernelCached(&rej_par_kernels[2], "sushi_rej_p3", REJ_PAR_HEADER, &.{ "v_logits", "d_logits", "fparams", "uparams", "pm", "gh", "gm", "gz" }, &.{ "stats", "sub_meta" }, REJ_P3_SOURCE);
+    const k4 = try getKernelCached(&rej_par_kernels[3], "sushi_rej_p4", REJ_PAR_HEADER, &.{ "v_logits", "d_logits", "fparams", "uparams", "sub_meta" }, &.{ "sub_c", "sub_f", "s_above" }, REJ_P4_SOURCE);
+    const k5 = try getKernelCached(&rej_par_kernels[4], "sushi_rej_p5", REJ_PAR_HEADER, &.{ "v_logits", "d_logits", "draft_ids", "fparams", "uparams", "keys", "stats", "sub_meta", "sub_c", "sub_f", "s_above" }, &.{"out"}, REJ_P5_SOURCE);
 
-    const c1 = try getRejParCfg(0, key_s, rej_par_g * rej_par_tg, n_sides, rej_par_tg, &.{.{ .shape = &.{n_sides * rej_par_g}, .dt = .float32 }});
+    const c1 = try getCfgCached(&rej_par_cfgs[0], key_s, rej_par_g * rej_par_tg, n_sides, rej_par_tg, &.{.{ .shape = &.{n_sides * rej_par_g}, .dt = .float32 }});
     defer c1.deinit();
-    const c2 = try getRejParCfg(1, key_s, rej_par_g * rej_par_tg, n_sides, rej_par_tg, &.{
+    const c2 = try getCfgCached(&rej_par_cfgs[1], key_s, rej_par_g * rej_par_tg, n_sides, rej_par_tg, &.{
         .{ .shape = &.{n_sides * rej_par_g * rej_par_nb}, .dt = .uint32 },
         .{ .shape = &.{n_sides * rej_par_g * rej_par_nb}, .dt = .uint32 },
         .{ .shape = &.{n_sides * rej_par_g * 16}, .dt = .float32 },
     });
     defer c2.deinit();
-    const c3 = try getRejParCfg(2, key_s, tg_i, n_sides, tg_i, &.{
+    const c3 = try getCfgCached(&rej_par_cfgs[2], key_s, tg_i, n_sides, tg_i, &.{
         .{ .shape = &.{n_sides * 4}, .dt = .uint32 },
         .{ .shape = &.{n_sides * 4}, .dt = .uint32 },
     });
     defer c3.deinit();
-    const c4 = try getRejParCfg(3, key_s, rej_par_g * rej_par_tg, n_sides, rej_par_tg, &.{
+    const c4 = try getCfgCached(&rej_par_cfgs[3], key_s, rej_par_g * rej_par_tg, n_sides, rej_par_tg, &.{
         .{ .shape = &.{n_sides * rej_par_g * rej_par_sub}, .dt = .uint32 },
         .{ .shape = &.{n_sides * rej_par_g * rej_par_sub}, .dt = .uint32 },
         .{ .shape = &.{n_sides * rej_par_g * 2}, .dt = .float32 },
     });
     defer c4.deinit();
-    const c5 = try getRejParCfg(4, key_r, total_rows * tg_i, 1, tg_i, &.{.{ .shape = &.{ total_rows, 2 }, .dt = .uint32 }});
+    const c5 = try getCfgCached(&rej_par_cfgs[4], key_r, total_rows * tg_i, 1, tg_i, &.{.{ .shape = &.{ total_rows, 2 }, .dt = .uint32 }});
     defer c5.deinit();
-
-    const q = effectiveMinP(min_p);
-    const k1_flag = top_k == 1;
-    const fp = [3]f32{ 1.0 / temperature, if (k1_flag) 1.0 else top_p, if (!k1_flag and q > 0) @log(q) else 0 };
-    const up = [4]u32{ top_k, @intFromBool(!k1_flag and q > 0), draft_q_rows, @intCast(keys.len) };
-    const ids_arr = try mlx.newData(draft_ids.ptr, &[_]c_int{total_rows}, .uint32);
-    defer _ = mlx.mlx_array_free(ids_arr);
-    const fparams = try mlx.newData(&fp, &[_]c_int{3}, .float32);
-    defer _ = mlx.mlx_array_free(fparams);
-    const uparams = try mlx.newData(&up, &[_]c_int{4}, .uint32);
-    defer _ = mlx.mlx_array_free(uparams);
-    const key_arr = try mlx.newData(keys.ptr, &[_]c_int{ total_rows, 6 }, .uint32);
-    defer _ = mlx.mlx_array_free(key_arr);
 
     const o1 = try sd1Apply(k1, c1.cfg, &.{ v_logits, d_logits, fparams, uparams }, 1, s);
     defer _ = mlx.mlx_array_free(o1[0]);
@@ -3024,65 +2936,29 @@ fn launchReject(
     if (dtype != mlx.mlx_array_dtype(d_logits) or !fits(keys.len, dtype) or !validTemperature(temperature)) return error.SamplerDrawUnsupported;
     if (tg != 256 and tg != 512 and tg != 1024) return error.SamplerDrawUnsupported;
     if (tg > grant_for_test) return error.SamplerDrawGroupRefused;
-    if (v_sh[1] >= rej_par_min_vocab and v_sh[1] <= rej_par_max_vocab) {
-        return launchRejectPar(v_logits, d_logits, draft_ids, draft_q_rows, temperature, top_p, top_k, min_p, keys, s, tg);
-    }
     const scope = mlx.engine.enter(s);
     defer scope.end();
-    if (reject_kernel == null) {
-        const ins = mlx.mlx_vector_string_new_data(&.{ "v_logits", "d_logits", "draft_ids", "fparams", "uparams", "keys" }, 6);
-        defer _ = mlx.mlx_vector_string_free(ins);
-        const outs = mlx.mlx_vector_string_new_data(&.{"out"}, 1);
-        defer _ = mlx.mlx_vector_string_free(outs);
-        const k = mlx.mlx_fast_metal_kernel_new("sushi_sampler_reject", ins, outs, REJECT_SOURCE, HEADER, true, false);
-        if (k.ctx == null) return error.MetalKernelCompileFailed;
-        reject_kernel = k;
-    }
-    const key = Key{ .rows = v_sh[0], .vocab = v_sh[1], .dtype = dtype, .own = scope.own, .tg = tg };
-    var cached: ?mlx.mlx_fast_metal_kernel_config = null;
-    for (reject_configs) |item| if (item) |entry| if (std.meta.eql(key, entry.key)) {
-        cached = entry.value;
-        break;
-    };
-    const cfg = cached orelse mlx.mlx_fast_metal_kernel_config_new();
-    var retained = cached != null;
-    defer if (!retained) {
-        _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
-    };
-    if (cached == null) {
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ key.rows, 2 }, 2, .uint32));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, key.rows * @as(c_int, @intCast(tg)), 1, 1));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, @intCast(tg), 1, 1));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "V", key.vocab));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "TG", @intCast(tg)));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "T", dtype));
-        for (&reject_configs) |*item| if (item.* == null) {
-            item.* = .{ .key = key, .value = cfg };
-            retained = true;
-            break;
-        };
-    }
     const q = effectiveMinP(min_p);
     const k1 = top_k == 1;
     const fp = [3]f32{ 1.0 / temperature, if (k1) 1.0 else top_p, if (!k1 and q > 0) @log(q) else 0 };
     const up = [4]u32{ top_k, @intFromBool(!k1 and q > 0), draft_q_rows, @intCast(keys.len) };
-    const ids_arr = try mlx.newData(draft_ids.ptr, &[_]c_int{key.rows}, .uint32);
+    const ids_arr = try mlx.newData(draft_ids.ptr, &[_]c_int{v_sh[0]}, .uint32);
     defer _ = mlx.mlx_array_free(ids_arr);
     const fparams = try mlx.newData(&fp, &[_]c_int{3}, .float32);
     defer _ = mlx.mlx_array_free(fparams);
     const uparams = try mlx.newData(&up, &[_]c_int{4}, .uint32);
     defer _ = mlx.mlx_array_free(uparams);
-    const key_arr = try mlx.newData(keys.ptr, &[_]c_int{ key.rows, 6 }, .uint32);
+    const key_arr = try mlx.newData(keys.ptr, &[_]c_int{ v_sh[0], 6 }, .uint32);
     defer _ = mlx.mlx_array_free(key_arr);
-    const ins = mlx.mlx_vector_array_new_data(&.{ v_logits, d_logits, ids_arr, fparams, uparams, key_arr }, 6);
-    defer _ = mlx.mlx_vector_array_free(ins);
-    var outs = mlx.mlx_vector_array_new();
-    defer _ = mlx.mlx_vector_array_free(outs);
-    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&outs, reject_kernel.?, ins, cfg, s));
-    var out = mlx.mlx_array_new();
-    errdefer _ = mlx.mlx_array_free(out);
-    try mlx.check(mlx.mlx_vector_array_get(&out, outs, 0));
-    return out;
+    if (v_sh[1] >= rej_par_min_vocab and v_sh[1] <= rej_par_max_vocab) {
+        return launchRejectPar(v_logits, d_logits, ids_arr, fparams, uparams, key_arr, v_sh[0], draft_q_rows, v_sh[1], dtype, scope.own, s, tg);
+    }
+    const rk = try getKernelCached(&reject_kernel, "sushi_sampler_reject", HEADER, &.{ "v_logits", "d_logits", "draft_ids", "fparams", "uparams", "keys" }, &.{"out"}, REJECT_SOURCE);
+    const key = Key{ .rows = v_sh[0], .vocab = v_sh[1], .dtype = dtype, .own = scope.own, .tg = tg };
+    const cfg = try getCfgCached(&reject_configs, key, key.rows * @as(c_int, @intCast(tg)), 1, @intCast(tg), &.{.{ .shape = &.{ key.rows, 2 }, .dt = .uint32 }});
+    defer cfg.deinit();
+    const out = try sd1Apply(rk, cfg.cfg, &.{ v_logits, d_logits, ids_arr, fparams, uparams, key_arr }, 1, s);
+    return out[0];
 }
 
 fn keyOf(x: f32) u32 {
@@ -4380,6 +4256,93 @@ test "sampler draw rejectionVerdict: V=4096 forced reject recovers residual id 1
         const res_fb = try mlx.hostResult(u32, out_fb, null);
         try testing.expectEqual(@as(u32, 0), res_fb[0]);
         try testing.expectEqual(want, res_fb[1]);
+    }
+    // Regression for REJ_P3 cut_lo != cut_hi nucleus truncation (chaos finding 1):
+    // cut_lo=0 (2 ids), cut_hi=3 (3 ids); host keeps id 2000 (prob 0.100), so drafting 2000 with P==Q must accept.
+    {
+        const Vcut: usize = 4096;
+        const inf_c = std.math.inf(f32);
+        const vp_c = try a.alloc(f32, 2 * Vcut);
+        defer a.free(vp_c);
+        @memset(vp_c, -inf_c);
+        for (0..2) |r| {
+            vp_c[r * Vcut + 7] = 0.0;
+            vp_c[r * Vcut + 100] = @log(@as(f32, 0.79995));
+            vp_c[r * Vcut + 2000] = @log(@as(f32, 0.20005));
+        }
+        const v_c = try mlx.newData(vp_c.ptr, &[_]c_int{ 2, @intCast(Vcut) }, .float32);
+        defer _ = mlx.mlx_array_free(v_c);
+        const d_c = try mlx.newData(vp_c.ptr, &[_]c_int{ 1, @intCast(Vcut) }, .float32);
+        defer _ = mlx.mlx_array_free(d_c);
+        const keys_c = [_][6]u32{
+            .{ 1, 2, 3, 4, 5, 6 },
+            .{ 1, 2, 3, 4, 5, 6 },
+        };
+        const r_c = try rejectionVerdict(v_c, d_c, &.{ 2000, 0 }, 1, 1.0, 0.9, 0, 0.0, &keys_c, s);
+        defer _ = mlx.mlx_array_free(r_c);
+        try mlx.check(mlx.mlx_array_eval(r_c));
+        const res_c = try mlx.hostResult(u32, r_c, null);
+        try testing.expectEqual(@as(u32, 1), res_c[0]);
+        try testing.expectEqual(@as(u32, 2000), res_c[1]);
+    }
+    // Regression for REJ_P3/P5 threadgroup ce2[1024] capacity & cut_lo==cut_hi soundness:
+    // >1024 logits in the top 0.5-nat bin forces go_sub (ce2[REJ_SUB+tid]) and descent fallback
+    // (pfc_[sg][d]) at both grant 1024 and grant 256.
+    {
+        const Vsub: usize = 4096;
+        const rows_s: usize = 2;
+        const vp_s = try a.alloc(f32, rows_s * Vsub);
+        defer a.free(vp_s);
+        const dp_s = try a.alloc(f32, Vsub);
+        defer a.free(dp_s);
+        const ord_s = try a.alloc(u32, Vsub);
+        defer a.free(ord_s);
+        var prng_s = std.Random.DefaultPrng.init(0xcafe_babe);
+        const rng_s = prng_s.random();
+        for (0..Vsub) |i| {
+            // 1500 logits tightly packed in [10.0, 10.4] (single 0.5-nat bin, > SD_CAP=1024).
+            vp_s[i] = if (i < 1500) (10.0 + rng_s.float(f32) * 0.4) else (-8.0 + rng_s.float(f32) * 0.5);
+            vp_s[Vsub + i] = vp_s[i];
+            dp_s[i] = vp_s[i];
+        }
+        const v_s = try mlx.newData(vp_s.ptr, &[_]c_int{ @intCast(rows_s), @intCast(Vsub) }, .float32);
+        defer _ = mlx.mlx_array_free(v_s);
+        const d_s = try mlx.newData(dp_s.ptr, &[_]c_int{ 1, @intCast(Vsub) }, .float32);
+        defer _ = mlx.mlx_array_free(d_s);
+        const bk_s = [2]u32{ 0x517cc1b7, 0x27220a95 };
+        const top_p_s: f32 = 0.55;
+        const want_s = hostDraw(vp_s[Vsub .. 2 * Vsub], ord_s, 1.0, top_p_s, 0, 0.0, bk_s).id;
+        // Row 0 uses Q == P (accepts), row 1 is bonus (draws directly from P_1 with bk_s).
+        const keys_s = [_][6]u32{
+            .{ 10, 20, 30, 40, bk_s[0], bk_s[1] },
+            .{ 10, 20, 30, 40, bk_s[0], bk_s[1] },
+        };
+        const saved_grant = grant_for_test;
+        defer {
+            grant_for_test = saved_grant;
+            reject_ladder = .{ .rungs = &.{ 1024, 512, 256 } };
+        }
+        for ([_]u32{ 1024, 256 }) |g| {
+            grant_for_test = g;
+            reject_ladder = .{ .rungs = &.{g} };
+            const r_go = try rejectionVerdict(v_s, d_s, &.{ want_s, 0 }, 1, 1.0, top_p_s, 0, 0.0, &keys_s, s);
+            defer _ = mlx.mlx_array_free(r_go);
+            try mlx.check(mlx.mlx_array_eval(r_go));
+            const res_go = try mlx.hostResult(u32, r_go, null);
+            try testing.expectEqual(@as(u32, 1), res_go[0]);
+            try testing.expectEqual(want_s, res_go[1]);
+            try testing.expectEqual(want_s, res_go[3]);
+
+            // Force descent path directly via min_p > 0 (disables go_sub).
+            const want_m = hostDraw(vp_s[Vsub .. 2 * Vsub], ord_s, 1.0, top_p_s, 0, 0.01, bk_s).id;
+            const r_dm = try rejectionVerdict(v_s, d_s, &.{ want_m, 0 }, 1, 1.0, top_p_s, 0, 0.01, &keys_s, s);
+            defer _ = mlx.mlx_array_free(r_dm);
+            try mlx.check(mlx.mlx_array_eval(r_dm));
+            const res_dm = try mlx.hostResult(u32, r_dm, null);
+            try testing.expectEqual(@as(u32, 1), res_dm[0]);
+            try testing.expectEqual(want_m, res_dm[1]);
+            try testing.expectEqual(want_m, res_dm[3]);
+        }
     }
 }
 

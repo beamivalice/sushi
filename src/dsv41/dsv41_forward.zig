@@ -1530,27 +1530,27 @@ fn draftPass(
     var picks: [cfg_mod.max_block]A = undefined;
     var rows: [cfg_mod.max_block]A = undefined;
     var confs: [cfg_mod.max_block]A = undefined;
-    const neg_inf = if (draft_sample) |dsamp|
-        (if (dsamp.sampling.suppress_mask != null) try sc.f(-std.math.inf(f32)) else none)
-    else
-        none;
+    const gpu_sample = mlx.streamIsGpu(sc.s) and sampler_draw.fits(1, .float32);
     const fixed_blocks: *[2]?A = if (m.bound) |r| &r.logits_fixed else &m.logits_fixed;
     const can_use_fixed = fixed_blocks[0] != null and m.logits_rows > 0 and B <= @as(usize, @intCast(m.logits_rows));
-    const keep_gpu_heads = draft_sample != null and
-        mlx.streamIsGpu(sc.s) and
-        sampler_draw.fits(1, .float32) and
-        (!plan_api.planned() or can_use_fixed);
+    const keep_gpu_heads = draft_sample != null and gpu_sample and (!plan_api.planned() or can_use_fixed);
+    const fused_mask: ?A = if (draft_sample) |dsamp|
+        if (fused and gpu_sample and keep_gpu_heads)
+            if (dsamp.sampling.suppress_mask) |mask|
+                if (mlx.mlx_array_dtype(mask) == .bool_ and mlx.mlx_array_size(mask) >= c.vocab) mask else null
+            else
+                null
+        else
+            null
+    else
+        null;
+    const neg_inf = if (draft_sample) |dsamp|
+        (if (dsamp.sampling.suppress_mask != null and fused_mask == null) try sc.f(-std.math.inf(f32)) else none)
+    else
+        none;
     const want_host_heads = (heads_wanted == .full and draft_sample == null) or (draft_sample != null and !keep_gpu_heads);
     for (0..B) |k| {
         if (draft_sample) |dsamp| {
-            const gpu_sample = mlx.streamIsGpu(sc.s) and sampler_draw.fits(1, .float32);
-            const fused_mask: ?A = if (fused and gpu_sample and keep_gpu_heads)
-                if (dsamp.sampling.suppress_mask) |mask|
-                    if (mlx.mlx_array_dtype(mask) == .bool_ and mlx.mlx_array_size(mask) >= c.vocab) mask else null
-                else
-                    null
-            else
-                null;
             const row = if (fused) blk: {
                 const step = if (fused_mask) |mask|
                     try kernels.markovRowMasked(&sc, logits, mhead, ds.markov_embed, cur, hout, ds.conf, k, mask)

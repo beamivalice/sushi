@@ -4866,32 +4866,35 @@ pub fn markovStepWith(sc: *Scope, logits: A, head: A, embed: A, prev: A, hout: A
     return .{ .row = r.row, .pick = pick[0], .conf = r.conf };
 }
 
-/// Token `k` of a draft block's Markov chain without launching `markov_pick` or allocating `part_val`/`part_idx`
-/// (for callers that sample from `row`).
-pub const MarkovRowOut = struct { row: A, conf: A };
+const MarkovRowOut = struct { row: A, conf: A };
 
-pub fn markovRow(sc: *Scope, logits: A, head: A, embed: A, prev: A, hout: A, cw: A, k: usize) !MarkovRowOut {
+fn markovRowImpl(sc: *Scope, logits: A, head: A, embed: A, prev: A, hout: A, cw: A, k: usize, mask: ?A) !MarkovRowOut {
     const tg: usize = 256;
     const v = dim(logits, 1);
     const groups = (v + tg - 1) / tg;
+    const step_arr = try sc.ints(&.{ci(k)}, &.{1});
     var o: [2]A = undefined;
-    try launch(sc, &markov_row_only_def, &.{ logits, head, embed, prev, hout, cw, try sc.ints(&.{ci(k)}, &.{1}) }, &.{
-        .{ .shape = &.{ 1, ci(v) }, .dt = .float32 }, .{ .shape = &.{1}, .dt = .float32 },
-    }, .{ groups * tg, 1, 1 }, .{ tg, 1, 1 }, &.{ .{ .name = "R", .v = ci(dim(head, 1)) }, .{ .name = "TG", .v = ci(tg) } }, &.{ .{ .name = "T", .dt = mlx.mlx_array_dtype(head) }, .{ .name = "HT", .dt = mlx.mlx_array_dtype(hout) } }, &o);
+    const outs = [_]OutSpec{ .{ .shape = &.{ 1, ci(v) }, .dt = .float32 }, .{ .shape = &.{1}, .dt = .float32 } };
+    const tmpls = [_]Tmpl{ .{ .name = "R", .v = ci(dim(head, 1)) }, .{ .name = "TG", .v = ci(tg) } };
+    const dts = [_]TDtype{ .{ .name = "T", .dt = mlx.mlx_array_dtype(head) }, .{ .name = "HT", .dt = mlx.mlx_array_dtype(hout) } };
+    if (mask) |mk| {
+        try launch(sc, &markov_row_masked_def, &.{ logits, head, embed, prev, hout, cw, step_arr, mk }, &outs, .{ groups * tg, 1, 1 }, .{ tg, 1, 1 }, &tmpls, &dts, &o);
+    } else {
+        try launch(sc, &markov_row_only_def, &.{ logits, head, embed, prev, hout, cw, step_arr }, &outs, .{ groups * tg, 1, 1 }, .{ tg, 1, 1 }, &tmpls, &dts, &o);
+    }
     return .{ .row = o[0], .conf = o[1] };
+}
+
+/// Token `k` of a draft block's Markov chain without launching `markov_pick` or allocating `part_val`/`part_idx`
+/// (for callers that sample from `row`).
+pub fn markovRow(sc: *Scope, logits: A, head: A, embed: A, prev: A, hout: A, cw: A, k: usize) !MarkovRowOut {
+    return markovRowImpl(sc, logits, head, embed, prev, hout, cw, k, null);
 }
 
 /// Like `markovRow`, fusing a bool `mask` (`size >= vocab`) directly into the kernel so suppressed tokens skip reading
 /// `head[v, :]` and write `-INFINITY` into `row[v]`.
 pub fn markovRowMasked(sc: *Scope, logits: A, head: A, embed: A, prev: A, hout: A, cw: A, k: usize, mask: A) !MarkovRowOut {
-    const tg: usize = 256;
-    const v = dim(logits, 1);
-    const groups = (v + tg - 1) / tg;
-    var o: [2]A = undefined;
-    try launch(sc, &markov_row_masked_def, &.{ logits, head, embed, prev, hout, cw, try sc.ints(&.{ci(k)}, &.{1}), mask }, &.{
-        .{ .shape = &.{ 1, ci(v) }, .dt = .float32 }, .{ .shape = &.{1}, .dt = .float32 },
-    }, .{ groups * tg, 1, 1 }, .{ tg, 1, 1 }, &.{ .{ .name = "R", .v = ci(dim(head, 1)) }, .{ .name = "TG", .v = ci(tg) } }, &.{ .{ .name = "T", .dt = mlx.mlx_array_dtype(head) }, .{ .name = "HT", .dt = mlx.mlx_array_dtype(hout) } }, &o);
-    return .{ .row = o[0], .conf = o[1] };
+    return markovRowImpl(sc, logits, head, embed, prev, hout, cw, k, mask);
 }
 
 fn markovRowWith(sc: *Scope, logits: A, head: A, embed: A, prev: A, hout: A, cw: A, k: usize, write_row: bool) !struct { row: A, part_val: A, part_idx: A, conf: A } {
