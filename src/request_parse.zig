@@ -216,10 +216,56 @@ pub fn exactInt(v: std.json.Value) ?i64 {
 }
 
 fn parseWholeNumberString(s: []const u8) ?i64 {
-    if (std.fmt.parseInt(i64, s, 10)) |i| return i else |_| {}
-    const f = std.fmt.parseFloat(f64, s) catch return null;
-    if (std.math.isFinite(f) and f == @floor(f) and @abs(f) < 9.0e15) return @intFromFloat(f);
-    return null;
+    if (s.len == 0) return null;
+    const negative = s[0] == '-';
+    const start: usize = @intFromBool(negative);
+    var pos = start;
+    while (pos < s.len and std.ascii.isDigit(s[pos])) pos += 1;
+    if (pos == start or (pos - start > 1 and s[start] == '0')) return null;
+    if (pos == s.len) return std.fmt.parseInt(i64, s, 10) catch null;
+    const int_digits = s[start..pos];
+    var frac_digits: []const u8 = "";
+    if (pos < s.len and s[pos] == '.') {
+        pos += 1;
+        const frac_start = pos;
+        while (pos < s.len and std.ascii.isDigit(s[pos])) pos += 1;
+        if (pos == frac_start) return null;
+        frac_digits = s[frac_start..pos];
+    }
+
+    var exponent: ?[]const u8 = null;
+    if (pos < s.len) {
+        if (s[pos] != 'e' and s[pos] != 'E') return null;
+        pos += 1;
+        const exp_start = pos;
+        if (pos < s.len and (s[pos] == '+' or s[pos] == '-')) pos += 1;
+        if (pos == s.len) return null;
+        for (s[pos..]) |c| if (!std.ascii.isDigit(c)) return null;
+        exponent = s[exp_start..];
+    }
+
+    // Zeros can cross the decimal point in either direction (100.00 or 0.001).
+    var frac = std.mem.trimEnd(u8, frac_digits, "0");
+    var whole = if (frac.len == 0) std.mem.trimEnd(u8, int_digits, "0") else int_digits;
+    const trailing = (int_digits.len - whole.len) + (frac_digits.len - frac.len);
+    whole = std.mem.trimStart(u8, whole, "0");
+    if (whole.len == 0) frac = std.mem.trimStart(u8, frac, "0");
+    if (whole.len + frac.len == 0) return 0;
+
+    const exp: i32 = if (exponent) |digits| std.fmt.parseInt(i32, digits, 10) catch return null else 0;
+    const scale = @as(i64, exp) - @as(i64, @intCast(frac_digits.len)) + @as(i64, @intCast(trailing));
+    if (scale < 0 or scale > 20) return null;
+    const zeros: usize = @intCast(scale);
+    // Even the magnitude of minInt(i64) has only 19 digits.
+    if (whole.len + frac.len + zeros > 19) return null;
+    var magnitude: i128 = 0;
+    for ([_][]const u8{ whole, frac }) |digits| {
+        for (digits) |digit| magnitude = magnitude * 10 + (digit - '0');
+    }
+    for (0..zeros) |_| magnitude *= 10;
+    const value = if (negative) -magnitude else magnitude;
+    if (value < std.math.minInt(i64) or value > std.math.maxInt(i64)) return null;
+    return @intCast(value);
 }
 
 pub fn fieldFault(buf: []u8, comptime fmt: []const u8, args: anytype) []const u8 {
@@ -399,7 +445,6 @@ test "tokenIdFault names the first entry that is no token id" {
         try testing.expect(std.mem.indexOf(u8, tokenIdFault(&buf, bad.value.array.items, 100).?, "'tokens[") != null);
     }
 }
-
 
 /// A tool name the call markup can carry: no whitespace, quote, angle bracket or control byte, at most 128 long.
 pub fn toolNameCarriable(name: []const u8) bool {
@@ -645,9 +690,9 @@ pub fn buildOpenAIToolsJson(allocator: std.mem.Allocator, tools_array: std.json.
     for (tools_array.items) |tool_val| {
         if (tool_val != .object) continue;
         if (buf.items.len > 1) try buf.append(allocator, ',');
-        const tool = tool_val.object;
-        const name = if (tool.get("name")) |v| (if (v == .string) v.string else "") else "";
-        const desc = if (tool.get("description")) |v| (if (v == .string) v.string else "") else "";
+        const holder = functionHolder(tool_val.object);
+        const name = if (holder.get("name")) |v| (if (v == .string) v.string else "") else "";
+        const desc = if (holder.get("description")) |v| (if (v == .string) v.string else "") else "";
         const esc_n = try json_text.jsonEscape(allocator, name);
         defer allocator.free(esc_n);
         const esc_d = try json_text.jsonEscape(allocator, desc);
@@ -657,8 +702,10 @@ pub fn buildOpenAIToolsJson(allocator: std.mem.Allocator, tools_array: std.json.
         try buf.appendSlice(allocator, ",\"description\":");
         try buf.appendSlice(allocator, esc_d);
         try buf.appendSlice(allocator, ",\"parameters\":");
-        if (tool.get("input_schema")) |schema_val| {
-            try json_text.appendValue(allocator, &buf, schema_val);
+        var schema = holder.get("input_schema") orelse std.json.Value.null;
+        if (schema == .null) schema = holder.get("parameters") orelse std.json.Value.null;
+        if (schema != .null) {
+            try json_text.appendValue(allocator, &buf, schema);
         } else {
             try buf.appendSlice(allocator, "{}");
         }
@@ -943,4 +990,3 @@ test "requestCacheKey hashes Gemini systemInstruction text parts" {
     try testing.expectEqual(k1, k2);
     try testing.expect(k1 != k3);
 }
-
