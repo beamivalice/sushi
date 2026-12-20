@@ -4768,7 +4768,83 @@ pub const MARKOV_PICK_SOURCE =
     \\}
 ;
 
+/// Row-only Markov step (`row` `[1, vocab]` f32 and `conf` `[1]` f32), skipping `part_val`/`part_idx` reductions and
+/// barriers on `tgx > 0`. When `has_mask` is true, fused `mask[v]` skips reading `head[v, :]` for suppressed tokens and
+/// writes `-INFINITY` directly into `row[v]`.
+fn markovRowOnlySource(comptime has_mask: bool) [:0]const u8 {
+    return (
+        \\const uint tid = thread_index_in_threadgroup, tgx = threadgroup_position_in_grid.x;
+        \\const uint lane = thread_index_in_simdgroup, sg = simdgroup_index_in_threadgroup;
+        \\const int V = logits_shape[1], D = hout_shape[1], k = step[0];
+        \\const device T* me = embed + size_t(prev[0]) * R;
+        \\threadgroup float t_me[512];
+        \\if (R <= 512) {
+        \\  for (int j = int(tid); j < R; j += TG) t_me[j] = float(me[j]);
+        \\  threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+        \\}
+        \\const int v = int(tgx) * TG + int(tid);
+        \\if (v < V) {
+        \\
+    ) ++ (if (has_mask) (
+        \\  if (mask[v]) {
+        \\    row[v] = -INFINITY;
+        \\  } else {
+        \\
+    ) else "") ++ (
+        \\  const device T* w = head + size_t(v) * R;
+        \\  float4 s = 0.0f;
+        \\  int j = 0;
+        \\  if (R <= 512) {
+        \\    if ((R & 3) == 0) {
+        \\      for (; j + 4 <= R; j += 4) {
+        \\        const metal::vec<T, 4> wv = *(const device metal::vec<T, 4>*)(w + j);
+        \\        const float4 mv = *(const threadgroup float4*)(t_me + j);
+        \\        s = metal::fma(float4(float(wv.x), float(wv.y), float(wv.z), float(wv.w)), mv, s);
+        \\      }
+        \\    } else {
+        \\      for (; j + 4 <= R; j += 4) s = metal::fma(float4(float(w[j]), float(w[j + 1]), float(w[j + 2]), float(w[j + 3])), *(const threadgroup float4*)(t_me + j), s);
+        \\      for (; j < R; ++j) s.x = metal::fma(float(w[j]), t_me[j], s.x);
+        \\    }
+        \\  } else {
+        \\    if ((R & 3) == 0) {
+        \\      for (; j + 4 <= R; j += 4) {
+        \\        const metal::vec<T, 4> wv = *(const device metal::vec<T, 4>*)(w + j);
+        \\        const metal::vec<T, 4> mv = *(const device metal::vec<T, 4>*)(me + j);
+        \\        s = metal::fma(float4(float(wv.x), float(wv.y), float(wv.z), float(wv.w)), float4(float(mv.x), float(mv.y), float(mv.z), float(mv.w)), s);
+        \\      }
+        \\    } else {
+        \\      for (; j + 4 <= R; j += 4) s = metal::fma(float4(float(w[j]), float(w[j + 1]), float(w[j + 2]), float(w[j + 3])), float4(float(me[j]), float(me[j + 1]), float(me[j + 2]), float(me[j + 3])), s);
+        \\      for (; j < R; ++j) s.x = metal::fma(float(w[j]), float(me[j]), s.x);
+        \\    }
+        \\  }
+        \\  row[v] = logits[size_t(k) * V + v] + ((s.x + s.y) + (s.z + s.w));
+        \\
+    ) ++ (if (has_mask) (
+        \\  }
+        \\
+    ) else "") ++ (
+        \\}
+        \\if (tgx == 0u) {
+        \\  threadgroup float sg_c[TG / 32];
+        \\  float c = 0.0f;
+        \\  for (int i = int(tid); i < D + R; i += TG) {
+        \\    const float xv = i < D ? float(hout[size_t(k) * D + i]) : (R <= 512 ? t_me[i - D] : float(me[i - D]));
+        \\    c = metal::fma(xv, cw[i], c);
+        \\  }
+        \\  c = metal::simd_sum(c);
+        \\  if (lane == 0u) sg_c[sg] = c;
+        \\  threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+        \\  if (sg == 0u) {
+        \\    const float cs = metal::simd_sum(lane < (TG / 32u) ? sg_c[lane] : 0.0f);
+        \\    if (lane == 0u) conf[0] = cs;
+        \\  }
+        \\}
+    );
+}
+
 var markov_row_def = Def{ .name = "dsv41_markov_row", .ins = &.{ "logits", "head", "embed", "prev", "hout", "cw", "step" }, .outs = &.{ "row", "part_val", "part_idx", "conf" }, .source = MARKOV_ROW_SOURCE };
+var markov_row_only_def = Def{ .name = "dsv41_markov_row_only", .ins = &.{ "logits", "head", "embed", "prev", "hout", "cw", "step" }, .outs = &.{ "row", "conf" }, .source = markovRowOnlySource(false) };
+var markov_row_masked_def = Def{ .name = "dsv41_markov_row_masked", .ins = &.{ "logits", "head", "embed", "prev", "hout", "cw", "step", "mask" }, .outs = &.{ "row", "conf" }, .source = markovRowOnlySource(true) };
 var markov_pick_def = Def{ .name = "dsv41_markov_pick", .ins = &.{ "part_val", "part_idx" }, .outs = &.{"pick"}, .source = MARKOV_PICK_SOURCE };
 
 /// A draft token's scores `[1, vocab]` (f32), its pick (int32 `[1]`, the first maximum) and its confidence logit (f32 `[1]`).
@@ -4790,10 +4866,32 @@ pub fn markovStepWith(sc: *Scope, logits: A, head: A, embed: A, prev: A, hout: A
     return .{ .row = r.row, .pick = pick[0], .conf = r.conf };
 }
 
-/// Token `k` of a draft block's Markov chain without launching `markov_pick` (for callers that sample from `row`).
-pub fn markovRow(sc: *Scope, logits: A, head: A, embed: A, prev: A, hout: A, cw: A, k: usize) !struct { row: A, conf: A } {
-    const r = try markovRowWith(sc, logits, head, embed, prev, hout, cw, k, true);
-    return .{ .row = r.row, .conf = r.conf };
+/// Token `k` of a draft block's Markov chain without launching `markov_pick` or allocating `part_val`/`part_idx`
+/// (for callers that sample from `row`).
+pub const MarkovRowOut = struct { row: A, conf: A };
+
+pub fn markovRow(sc: *Scope, logits: A, head: A, embed: A, prev: A, hout: A, cw: A, k: usize) !MarkovRowOut {
+    const tg: usize = 256;
+    const v = dim(logits, 1);
+    const groups = (v + tg - 1) / tg;
+    var o: [2]A = undefined;
+    try launch(sc, &markov_row_only_def, &.{ logits, head, embed, prev, hout, cw, try sc.ints(&.{ci(k)}, &.{1}) }, &.{
+        .{ .shape = &.{ 1, ci(v) }, .dt = .float32 }, .{ .shape = &.{1}, .dt = .float32 },
+    }, .{ groups * tg, 1, 1 }, .{ tg, 1, 1 }, &.{ .{ .name = "R", .v = ci(dim(head, 1)) }, .{ .name = "TG", .v = ci(tg) } }, &.{ .{ .name = "T", .dt = mlx.mlx_array_dtype(head) }, .{ .name = "HT", .dt = mlx.mlx_array_dtype(hout) } }, &o);
+    return .{ .row = o[0], .conf = o[1] };
+}
+
+/// Like `markovRow`, fusing a bool `mask` (`size >= vocab`) directly into the kernel so suppressed tokens skip reading
+/// `head[v, :]` and write `-INFINITY` into `row[v]`.
+pub fn markovRowMasked(sc: *Scope, logits: A, head: A, embed: A, prev: A, hout: A, cw: A, k: usize, mask: A) !MarkovRowOut {
+    const tg: usize = 256;
+    const v = dim(logits, 1);
+    const groups = (v + tg - 1) / tg;
+    var o: [2]A = undefined;
+    try launch(sc, &markov_row_masked_def, &.{ logits, head, embed, prev, hout, cw, try sc.ints(&.{ci(k)}, &.{1}), mask }, &.{
+        .{ .shape = &.{ 1, ci(v) }, .dt = .float32 }, .{ .shape = &.{1}, .dt = .float32 },
+    }, .{ groups * tg, 1, 1 }, .{ tg, 1, 1 }, &.{ .{ .name = "R", .v = ci(dim(head, 1)) }, .{ .name = "TG", .v = ci(tg) } }, &.{ .{ .name = "T", .dt = mlx.mlx_array_dtype(head) }, .{ .name = "HT", .dt = mlx.mlx_array_dtype(hout) } }, &o);
+    return .{ .row = o[0], .conf = o[1] };
 }
 
 fn markovRowWith(sc: *Scope, logits: A, head: A, embed: A, prev: A, hout: A, cw: A, k: usize, write_row: bool) !struct { row: A, part_val: A, part_idx: A, conf: A } {
