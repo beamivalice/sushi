@@ -26,7 +26,7 @@ const all_domain = "sushi-engine-all-v1\x00";
 /// dispatch, function-constant specialization, or D97 static-bill arena planning.
 pub const excluded_top_dirs = [_][]const u8{
     "assets",
-    "encoder",
+    "bento",
     "exl3_ubench",
     "fixtures",
     "litegpu",

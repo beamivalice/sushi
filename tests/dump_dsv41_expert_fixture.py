@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 # sushi-test: tier=tool
-"""Oracle for the encoder's DeepSeek-V4.1 routed-expert reader (`src/encoder/source.zig`, `Arch.deepseek_v41`).
+"""Oracle for the encoder's DeepSeek-V4.1 routed-expert reader (`src/bento/source.zig`, `Arch.deepseek_v41`).
 
 One tiny layer-3 expert 5 in the release's own layout: `I8` bytes holding two e2m1 nibbles (low first) per
 weight row and one `F8_E8M0` scale per 32 columns, for w1 (gate) and w3 (up) of shape [32, 64] and w2 (down) of
 shape [64, 32]. Beside each tensor sits its numpy dequantization in the reader's public [in, out] f32 layout.
 
-  python -I tests/dump_dsv41_expert_fixture.py --out src/encoder/fixtures/dsv41_expert.safetensors
+  python -I tests/dump_dsv41_expert_fixture.py --out src/bento/fixtures/dsv41_expert.safetensors
 """
 
 import argparse

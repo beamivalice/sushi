@@ -43,7 +43,10 @@ pub const model_parse = @import("model_parse.zig");
 pub const model_weights = @import("model_weights.zig");
 pub const qwen4_loop = @import("qwen4/qwen4_loop.zig");
 pub const mistral5_calib_capture = @import("mistral5/mistral5_calib_capture.zig");
-pub const mistral5_pack = @import("encoder/mistral5_lossless_pack.zig");
+
+/// Route `bento tune` through the standalone `bento_tune.o` object (`sushi_bento_tune_run`)
+/// so `src/bento/tune/*.zig` compiles in parallel with `bento` and `sushi`.
+pub const bento_tune_extern: bool = true;
 
 // Entrypoint helpers consumed by `src/bento_main.zig` (kept in `bento_host` so `src/` files
 // belong to a single Zig module).

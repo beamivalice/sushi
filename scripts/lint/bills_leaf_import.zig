@@ -105,7 +105,7 @@ const forbidden_prefixes = [_][]const u8{
 const shared_subdirs = [_][]const u8{
     "arch",
     "billing",
-    "encoder",
+    "bento",
     "exl3",
     "exl3_ubench",
     "expert_stream",

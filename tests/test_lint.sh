@@ -901,12 +901,12 @@ expect_red "a file the list names only in a comment" "\[arch-test-unlisted\] -: 
 
 # rule test-unrooted
 tree
-mkdir -p "$TMP/t/src/sub" "$TMP/t/src/encoder"
+mkdir -p "$TMP/t/src/sub" "$TMP/t/src/bento"
 printf '%s\n' 'test {' '    _ = @import("listed.zig");' '    _ = @import("sub/nested.zig");' '}' '// _ = @import("comment.zig");' > "$TMP/t/src/tests.zig"
-printf '%s\n' 'test {' '    _ = @import("own.zig");' '    _ = @import("../up.zig");' '}' > "$TMP/t/src/encoder/root.zig"
+printf '%s\n' 'test {' '    _ = @import("own.zig");' '    _ = @import("../up.zig");' '}' > "$TMP/t/src/bento/root.zig"
 printf '%s\n' 'pub fn f() void {}' 'test "listed" { f(); }' > "$TMP/t/src/listed.zig"
 printf '%s\n' 'pub fn f() void {}' 'test "nested" { f(); }' > "$TMP/t/src/sub/nested.zig"
-printf '%s\n' 'pub fn f() void {}' 'test "own" { f(); }' > "$TMP/t/src/encoder/own.zig"
+printf '%s\n' 'pub fn f() void {}' 'test "own" { f(); }' > "$TMP/t/src/bento/own.zig"
 printf '%s\n' 'pub fn f() void {}' 'test "up" { f(); }' > "$TMP/t/src/up.zig"
 printf '%s\n' 'pub fn h() void {}' > "$TMP/t/src/sub/no_tests.zig"
 expect_green "files a test root names, by a path from the root's folder, and a file with no test"
@@ -2674,12 +2674,12 @@ echo 'shared-arch-seam src/metal_def.zig:legacy_hdr legacy NAX helper' > "$TMP/t
 expect_red "declaration-scoped allowlist does not blind sibling top-level @import" 'src/metal_def.zig:2:18 \[shared-arch-seam\] evil: forbidden concrete architecture @import("dsv41/dsv41_serving.zig")'
 
 tree
-mkdir -p "$TMP/t/src/arch" "$TMP/t/src/dsv41" "$TMP/t/src/encoder"
+mkdir -p "$TMP/t/src/arch" "$TMP/t/src/dsv41" "$TMP/t/src/bento"
 printf '%s\n' 'pub const dsv41 = @import("../dsv41/arch.zig");' > "$TMP/t/src/arch/registry.zig"
 printf '%s\n' 'pub fn ok() []const u8 { return "dsv41"; }' > "$TMP/t/src/dsv41/arch.zig"
 printf '%s\n' 'pub fn ok() []const u8 { return "hy4flash"; }' > "$TMP/t/src/cooler_warm_test.zig"
 printf '%s\n' 'pub const d = @import("dsv41/arch.zig");' > "$TMP/t/src/tests_server.zig"
-printf '%s\n' 'pub fn ok() []const u8 { return "qwen4_exp"; }' > "$TMP/t/src/encoder/source.zig"
+printf '%s\n' 'pub fn ok() []const u8 { return "qwen4_exp"; }' > "$TMP/t/src/bento/source.zig"
 printf '%s\n' \
   'const serve = @import("arch/serve.zig");' \
   'const cooler = @import("arch/cooler.zig");' \
@@ -2759,12 +2759,12 @@ expect_red "arch-test-scope catches cross-arch test in wrong arch folder" 'src/m
 expect_red "arch-test-scope discovers dynamic arch folders via arch.zig" 'src/engine.zig:1:1 \[arch-test-scope\] nova7_planted_outside_its_dynamic_folder:'
 
 tree
-mkdir -p "$TMP/t/src/hy4flash" "$TMP/t/src/step5" "$TMP/t/src/encoder" "$TMP/t/src/nova7"
+mkdir -p "$TMP/t/src/hy4flash" "$TMP/t/src/step5" "$TMP/t/src/bento" "$TMP/t/src/nova7"
 printf '%s\n' 'pub const tag = 1;' > "$TMP/t/src/nova7/arch.zig"
 printf '%s\n' 'test "Hy4-Flash own folder" {}' > "$TMP/t/src/hy4flash/hy4_model.zig"
 printf '%s\n' 'test "Step-5 own folder" {}' > "$TMP/t/src/step5/step5_model.zig"
 printf '%s\n' 'test "nova7 own dynamic folder" {}' > "$TMP/t/src/nova7/model.zig"
-printf '%s\n' 'test "step5 convert in encoder" {}' > "$TMP/t/src/encoder/step5.zig"
+printf '%s\n' 'test "step5 convert in encoder" {}' > "$TMP/t/src/bento/step5.zig"
 printf '%s\n' 'test "step 5 of pipeline" {}' 'test {}' > "$TMP/t/src/engine.zig"
 expect_green "arch-test-scope allows own folders, dynamic arch folder, encoder, unnamed tests, and near misses"
 

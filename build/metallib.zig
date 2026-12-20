@@ -175,9 +175,14 @@ pub fn addSushiMetallib(
     const link_tests = b.addSystemCommand(&.{ "xcrun", "-sdk", "macosx", "metallib", "--split-module-without-linking" });
     link_tests.setName("metallib stitch sushi.metallib (tests)");
 
+    // Defer static stock shaders behind `gen_run` so their 17 short `xcrun metal` jobs (0.2s–4.8s)
+    // do not flood Wave 1 worker slots and starve heavy `.o` / executable compile jobs (`sushi`,
+    // `bento`, `bento_tune`). They still finish in ~5s alongside the generated shaders, well
+    // before `metallib stitch` runs.
     for (sushi_units) |stem| {
         const compile = b.addSystemCommand(&metal_flags);
         compile.setName(b.fmt("metal {s}.metal", .{stem}));
+        compile.step.dependOn(&gen_run.step);
         compile.addArg("-MMD");
         compile.addArg("-MF");
         _ = compile.addDepFileOutputArg2(b.fmt("sushi_{s}.d", .{stem}), .{});
@@ -206,6 +211,7 @@ pub fn addSushiMetallib(
     for (mlx_whole_files) |stem| {
         const compile = b.addSystemCommand(&metal_flags);
         compile.setName(b.fmt("metal mlx/{s}.metal", .{stem}));
+        compile.step.dependOn(&gen_run.step);
         compile.addArg("-MMD");
         compile.addArg("-MF");
         _ = compile.addDepFileOutputArg2(b.fmt("mlx_{s}.d", .{stem}), .{});

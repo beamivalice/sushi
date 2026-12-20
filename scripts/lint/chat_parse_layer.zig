@@ -85,7 +85,7 @@ const shared_subdirs = [_][]const u8{
     "tensor",
     "exl3",
     "exl3_ubench",
-    "encoder",
+    "bento",
     "kernels",
     "template",
     "text",

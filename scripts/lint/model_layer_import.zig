@@ -58,7 +58,7 @@ const shared_subdirs = [_][]const u8{
     "prefix",
     "arch",
     "assets",
-    "encoder",
+    "bento",
     "exl3",
     "exl3_ubench",
     "expert_stream",

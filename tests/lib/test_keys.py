@@ -9,7 +9,7 @@ can read is the same, and a test run then would have run the same code on the sa
       (its code and data, read as `normalized` reads it), the step's own env, `zig-out/lib/sushi.metallib` and
       `src/tensor/metallib/*.h` when the step uses it (`metallib` in the plan, defaulting to true), and what every
       step shares: the box (macOS build, chip), lib/mlx's files, tracked runtime test fixtures
-      (`src/**/fixtures/**`, `src/encoder/calib/**`, `tests/fixtures/**`), the environment's SUSHI_/MLX_/fixture
+      (`src/**/fixtures/**`, `src/bento/calib/**`, `tests/fixtures/**`), the environment's SUSHI_/MLX_/fixture
       variables and the contents of every fixture folder SUSHI_FIXTURE_ENVS names
   test_keys.py reuse <prior logs dir> <keys file> <reused log>
       the steps whose key equals the prior gate's and whose prior run ended whole (one DONE, no FAIL, its counts
@@ -100,7 +100,7 @@ def tree_sha(root):
 
 def is_runtime_fixture(path):
     """Tracked repo files that compiled test binaries may read at runtime (excluding scripts, CI, build manifests)."""
-    if path.startswith(("src/fixtures/", "src/encoder/calib/", "tests/fixtures/")):
+    if path.startswith(("src/fixtures/", "src/bento/calib/", "tests/fixtures/")):
         return True
     parts = path.split("/")
     return len(parts) >= 3 and parts[0] == "src" and "fixtures" in parts[1:-1]

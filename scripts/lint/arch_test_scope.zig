@@ -7,7 +7,7 @@
 //! `dsv41`, `hy4flash`, `step5`) plus any additional concrete `src/<arch>/` folder discovered
 //! dynamically on disk (identified by `arch.zig` or `arch_tests.zig`).
 //!
-//! Exempts `src/encoder/` (the standalone offline converter module `-Dmodel=enc`, which
+//! Exempts `src/bento/` (the standalone offline converter module `-Dmodel=enc`, which
 //! intentionally houses per-architecture converter files such as `dsv41.zig`, `hy4.zig`,
 //! and `step5.zig`).
 const std = @import("std");
@@ -128,7 +128,7 @@ fn srcRootOf(path: []const u8) []const u8 {
 
 fn isExemptPath(path: []const u8) bool {
     const folder = folderOf(path) orelse return false;
-    return std.mem.eql(u8, folder, "encoder");
+    return std.mem.eql(u8, folder, "bento");
 }
 
 fn decodeTestName(arena: std.mem.Allocator, tree: *const Ast, tok: Ast.TokenIndex) !?[]const u8 {
@@ -252,6 +252,6 @@ test "arch-test-scope supports dynamically discovered arch folders and respects 
     try t.expectEqual(@as(usize, 0), try runCase("src/hy4flash/hy4_model.zig", "test \"Hy4-Flash vision\" {}\n", &.{}));
     try t.expectEqual(@as(usize, 0), try runCase("src/step5/step5_model.zig", "test \"Step-5 video\" {}\n", &.{}));
     try t.expectEqual(@as(usize, 0), try runCase("src/qwen4/cross.zig", "test \"qwen4 vs glm5\" {}\n", &.{}));
-    try t.expectEqual(@as(usize, 0), try runCase("src/encoder/step5.zig", "test \"step5 convert\" {}\n", &.{}));
+    try t.expectEqual(@as(usize, 0), try runCase("src/bento/step5.zig", "test \"step5 convert\" {}\n", &.{}));
     try t.expectEqual(@as(usize, 0), try runCase("src/engine.zig", "test \"step 5 of pipeline\" {}\ntest {}\n", &.{}));
 }

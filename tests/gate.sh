@@ -11,7 +11,7 @@
 #   --continue <prior-ref>    reuses a prior gate run's per-test results for every test run step whose key is the
 #                             same (tests/lib/test_keys.py: its binary's code and data, its env, sushi.metallib and
 #                             src/tensor/metallib/*.h when the step uses it, the box, lib/mlx, tracked runtime test
-#                             fixtures under src/**/fixtures/**, src/encoder/calib/**, tests/fixtures/**, and external
+#                             fixtures under src/**/fixtures/**, src/bento/calib/**, tests/fixtures/**, and external
 #                             fixture folders) and that ended whole there; every other step runs, the front-end build
 #                             (install, lint, ubench, test-build, test-plan) and the guards always; the record names the reuse
 # It refuses while the GPU lock is held: a full model load owns the box, and the suite's fixture loads would join it.
