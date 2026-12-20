@@ -369,7 +369,23 @@ pub const SOURCE =
     \\    for (uint r = 0u; r < 7u; ++r) {
     \\      const uint shift = SD_SHIFT(r), nb = SD_BINS(r), up = SD_UP(r);
     \\      sushi_draw_masses bins = {};
-    \\      {
+    \\      if (!do_k && v4) {
+    \\        for (uint j = tid * 4u; j + 3u < uint(V); j += uint(TG) * 4u) {
+    \\          const vec<T, 4> q = *(const device vec<T, 4>*)(row_x + j);
+    \\          { const float v = sushi_draw_val(float(q.x) * inv_t); const uint k = sushi_draw_key(v);
+    \\            if (r == 0u || (k >> up) == (tau >> up)) bins[(k >> shift) & (nb - 1u)] += metal::precise::exp(v - m); }
+    \\          { const float v = sushi_draw_val(float(q.y) * inv_t); const uint k = sushi_draw_key(v);
+    \\            if (r == 0u || (k >> up) == (tau >> up)) bins[(k >> shift) & (nb - 1u)] += metal::precise::exp(v - m); }
+    \\          { const float v = sushi_draw_val(float(q.z) * inv_t); const uint k = sushi_draw_key(v);
+    \\            if (r == 0u || (k >> up) == (tau >> up)) bins[(k >> shift) & (nb - 1u)] += metal::precise::exp(v - m); }
+    \\          { const float v = sushi_draw_val(float(q.w) * inv_t); const uint k = sushi_draw_key(v);
+    \\            if (r == 0u || (k >> up) == (tau >> up)) bins[(k >> shift) & (nb - 1u)] += metal::precise::exp(v - m); }
+    \\        }
+    \\        for (uint j = (uint(V) & ~3u) + tid; j < uint(V); j += uint(TG)) {
+    \\          const float v = sushi_draw_val(float(row_x[j]) * inv_t); const uint k = sushi_draw_key(v);
+    \\          if (r == 0u || (k >> up) == (tau >> up)) bins[(k >> shift) & (nb - 1u)] += metal::precise::exp(v - m);
+    \\        }
+    \\      } else {
     \\        uint ko = 0u;
     \\        for (uint j = 0u; j < n; ++j) {
     \\          const float v = SD_VAL(j);
@@ -398,15 +414,28 @@ pub const SOURCE =
     \\    SD_BASE(base_p, ink && k == tau, true);
     \\  }
     \\
-    \\  uint ko = 0u, po = 0u;
-    \\  for (uint j = 0u; j < n; ++j) {
-    \\    const float v = SD_VAL(j);
-    \\    const uint k = sushi_draw_key(v);
-    \\    const bool ink = SD_INK;
-    \\    const bool keep = ink && (!nuc || k > tau || (k == tau && s_gt + float(base_p + po++) * e_tau < pz)) && (!do_m || v - m >= lmp);
-    \\    if (keep && v > -INFINITY) {
-    \\      const float s = v + sushi_draw_gumbel(i0 + j, key0, key1);
-    \\      if (s > best) { best = s; bi = i0 + j; }
+    \\  if (!do_k && !nuc && !do_m && v4) {
+    \\    for (uint j = tid * 4u; j + 3u < uint(V); j += uint(TG) * 4u) {
+    \\      const vec<T, 4> q = *(const device vec<T, 4>*)(row_x + j);
+    \\      { const float v = sushi_draw_val(float(q.x) * inv_t); if (v > -INFINITY) { const float s = v + sushi_draw_gumbel(j + 0u, key0, key1); if (s > best || (s == best && (j + 0u) < bi)) { best = s; bi = j + 0u; } } }
+    \\      { const float v = sushi_draw_val(float(q.y) * inv_t); if (v > -INFINITY) { const float s = v + sushi_draw_gumbel(j + 1u, key0, key1); if (s > best || (s == best && (j + 1u) < bi)) { best = s; bi = j + 1u; } } }
+    \\      { const float v = sushi_draw_val(float(q.z) * inv_t); if (v > -INFINITY) { const float s = v + sushi_draw_gumbel(j + 2u, key0, key1); if (s > best || (s == best && (j + 2u) < bi)) { best = s; bi = j + 2u; } } }
+    \\      { const float v = sushi_draw_val(float(q.w) * inv_t); if (v > -INFINITY) { const float s = v + sushi_draw_gumbel(j + 3u, key0, key1); if (s > best || (s == best && (j + 3u) < bi)) { best = s; bi = j + 3u; } } }
+    \\    }
+    \\    for (uint j = (uint(V) & ~3u) + tid; j < uint(V); j += uint(TG)) {
+    \\      const float v = sushi_draw_val(float(row_x[j]) * inv_t); if (v > -INFINITY) { const float s = v + sushi_draw_gumbel(j, key0, key1); if (s > best || (s == best && j < bi)) { best = s; bi = j; } }
+    \\    }
+    \\  } else {
+    \\    uint ko = 0u, po = 0u;
+    \\    for (uint j = 0u; j < n; ++j) {
+    \\      const float v = SD_VAL(j);
+    \\      const uint k = sushi_draw_key(v);
+    \\      const bool ink = SD_INK;
+    \\      const bool keep = ink && (!nuc || k > tau || (k == tau && s_gt + float(base_p + po++) * e_tau < pz)) && (!do_m || v - m >= lmp);
+    \\      if (keep && v > -INFINITY) {
+    \\        const float s = v + sushi_draw_gumbel(i0 + j, key0, key1);
+    \\        if (s > best) { best = s; bi = i0 + j; }
+    \\      }
     \\    }
     \\  }
     \\}
@@ -724,7 +753,23 @@ pub const REJECT_SOURCE =
     \\          for (uint r = 0u; r < 7u; ++r) {
     \\            const uint shift = SD_SHIFT(r), nb = SD_BINS(r), up = SD_UP(r);
     \\            sushi_draw_masses bins = {};
-    \\            {
+    \\            if (!do_k && v4) {
+    \\              for (uint j = tid * 4u; j + 3u < uint(V); j += uint(TG) * 4u) {
+    \\                const vec<T, 4> q = *(const device vec<T, 4>*)(row_x + j);
+    \\                { const float v = sushi_draw_val(float(q.x) * inv_t); const uint k = sushi_draw_key(v);
+    \\                  if (v > -INFINITY && (r == 0u || (k >> up) == (tau >> up))) bins[(k >> shift) & (nb - 1u)] += metal::precise::exp(v - m); }
+    \\                { const float v = sushi_draw_val(float(q.y) * inv_t); const uint k = sushi_draw_key(v);
+    \\                  if (v > -INFINITY && (r == 0u || (k >> up) == (tau >> up))) bins[(k >> shift) & (nb - 1u)] += metal::precise::exp(v - m); }
+    \\                { const float v = sushi_draw_val(float(q.z) * inv_t); const uint k = sushi_draw_key(v);
+    \\                  if (v > -INFINITY && (r == 0u || (k >> up) == (tau >> up))) bins[(k >> shift) & (nb - 1u)] += metal::precise::exp(v - m); }
+    \\                { const float v = sushi_draw_val(float(q.w) * inv_t); const uint k = sushi_draw_key(v);
+    \\                  if (v > -INFINITY && (r == 0u || (k >> up) == (tau >> up))) bins[(k >> shift) & (nb - 1u)] += metal::precise::exp(v - m); }
+    \\              }
+    \\              for (uint j = (uint(V) & ~3u) + tid; j < uint(V); j += uint(TG)) {
+    \\                const float v = sushi_draw_val(float(row_x[j]) * inv_t); const uint k = sushi_draw_key(v);
+    \\                if (v > -INFINITY && (r == 0u || (k >> up) == (tau >> up))) bins[(k >> shift) & (nb - 1u)] += metal::precise::exp(v - m);
+    \\              }
+    \\            } else {
     \\              uint ko = 0u;
     \\              for (uint j = 0u; j < n; ++j) {
     \\                const float v = SD_VAL(j);
@@ -805,14 +850,28 @@ pub const REJECT_SOURCE =
     \\  float best_p = -INFINITY;
     \\  uint bi_p = 0xFFFFFFFFu;
     \\  if (m_p > -INFINITY) {
-    \\    for (uint j = 0u; j < n; ++j) {
-    \\      const uint id = i0 + j;
-    \\      const float v = sushi_draw_val(float(vx[j]) * inv_t);
-    \\      if (v > -INFINITY) {
-    \\        const uint k = sushi_draw_key(v);
-    \\        if (k > last_k_p || (k == last_k_p && id <= last_i_p)) {
-    \\          const float sp = v + sushi_draw_gumbel(id, bk0, bk1);
-    \\          if (sp > best_p || (sp == best_p && id < bi_p)) { best_p = sp; bi_p = id; }
+    \\    if (v4v) {
+    \\      for (uint j = tid * 4u; j + 3u < uint(V); j += uint(TG) * 4u) {
+    \\        const vec<T, 4> q = *(const device vec<T, 4>*)(v_row + j);
+    \\        { const uint id = j + 0u; const float v = sushi_draw_val(float(q.x) * inv_t); if (v > -INFINITY) { const uint k = sushi_draw_key(v); if (k > last_k_p || (k == last_k_p && id <= last_i_p)) { const float sp = v + sushi_draw_gumbel(id, bk0, bk1); if (sp > best_p || (sp == best_p && id < bi_p)) { best_p = sp; bi_p = id; } } } }
+    \\        { const uint id = j + 1u; const float v = sushi_draw_val(float(q.y) * inv_t); if (v > -INFINITY) { const uint k = sushi_draw_key(v); if (k > last_k_p || (k == last_k_p && id <= last_i_p)) { const float sp = v + sushi_draw_gumbel(id, bk0, bk1); if (sp > best_p || (sp == best_p && id < bi_p)) { best_p = sp; bi_p = id; } } } }
+    \\        { const uint id = j + 2u; const float v = sushi_draw_val(float(q.z) * inv_t); if (v > -INFINITY) { const uint k = sushi_draw_key(v); if (k > last_k_p || (k == last_k_p && id <= last_i_p)) { const float sp = v + sushi_draw_gumbel(id, bk0, bk1); if (sp > best_p || (sp == best_p && id < bi_p)) { best_p = sp; bi_p = id; } } } }
+    \\        { const uint id = j + 3u; const float v = sushi_draw_val(float(q.w) * inv_t); if (v > -INFINITY) { const uint k = sushi_draw_key(v); if (k > last_k_p || (k == last_k_p && id <= last_i_p)) { const float sp = v + sushi_draw_gumbel(id, bk0, bk1); if (sp > best_p || (sp == best_p && id < bi_p)) { best_p = sp; bi_p = id; } } } }
+    \\      }
+    \\      for (uint j = (uint(V) & ~3u) + tid; j < uint(V); j += uint(TG)) {
+    \\        const uint id = j; const float v = sushi_draw_val(float(v_row[j]) * inv_t);
+    \\        if (v > -INFINITY) { const uint k = sushi_draw_key(v); if (k > last_k_p || (k == last_k_p && id <= last_i_p)) { const float sp = v + sushi_draw_gumbel(id, bk0, bk1); if (sp > best_p || (sp == best_p && id < bi_p)) { best_p = sp; bi_p = id; } } }
+    \\      }
+    \\    } else {
+    \\      for (uint j = 0u; j < n; ++j) {
+    \\        const uint id = i0 + j;
+    \\        const float v = sushi_draw_val(float(vx[j]) * inv_t);
+    \\        if (v > -INFINITY) {
+    \\          const uint k = sushi_draw_key(v);
+    \\          if (k > last_k_p || (k == last_k_p && id <= last_i_p)) {
+    \\            const float sp = v + sushi_draw_gumbel(id, bk0, bk1);
+    \\            if (sp > best_p || (sp == best_p && id < bi_p)) { best_p = sp; bi_p = id; }
+    \\          }
     \\        }
     \\      }
     \\    }
@@ -858,19 +917,34 @@ pub const REJECT_SOURCE =
     \\uint bi_r = 0xFFFFFFFFu;
     \\float best_p = -INFINITY;
     \\uint bi_p = 0xFFFFFFFFu;
-    \\for (uint j = 0u; j < n; ++j) {
-    \\  const uint id = i0 + j;
-    \\  const float vp_raw = float(vx[j]);
-    \\  const float p_i = sushi_filter_prob(vp_raw, id, inv_t, m_p, inv_z_p, last_k_p, last_i_p);
-    \\  if (p_i > 0.0f) {
-    \\    const float q_i = sushi_filter_prob(float(dx[j]), id, inv_t, m_q, inv_z_q, last_k_q, last_i_q);
-    \\    const float w = p_i - q_i;
-    \\    if (w > 0.0f) {
-    \\      const float sr = metal::precise::log(w) + sushi_draw_gumbel(id, rk0, rk1);
-    \\      if (sr > best_r || (sr == best_r && id < bi_r)) { best_r = sr; bi_r = id; }
+    \\if (v4v && v4d) {
+    \\  for (uint j = tid * 4u; j + 3u < uint(V); j += uint(TG) * 4u) {
+    \\    const vec<T, 4> qv = *(const device vec<T, 4>*)(v_row + j);
+    \\    const vec<T, 4> qd = *(const device vec<T, 4>*)(d_row + j);
+    \\    { const uint id = j + 0u; const float p_i = sushi_filter_prob(float(qv.x), id, inv_t, m_p, inv_z_p, last_k_p, last_i_p); if (p_i > 0.0f) { const float q_i = sushi_filter_prob(float(qd.x), id, inv_t, m_q, inv_z_q, last_k_q, last_i_q); const float w = p_i - q_i; if (w > 0.0f) { const float sr = metal::precise::log(w) + sushi_draw_gumbel(id, rk0, rk1); if (sr > best_r || (sr == best_r && id < bi_r)) { best_r = sr; bi_r = id; } } const float sp = metal::precise::log(p_i) + sushi_draw_gumbel(id, bk0, bk1); if (sp > best_p || (sp == best_p && id < bi_p)) { best_p = sp; bi_p = id; } } }
+    \\    { const uint id = j + 1u; const float p_i = sushi_filter_prob(float(qv.y), id, inv_t, m_p, inv_z_p, last_k_p, last_i_p); if (p_i > 0.0f) { const float q_i = sushi_filter_prob(float(qd.y), id, inv_t, m_q, inv_z_q, last_k_q, last_i_q); const float w = p_i - q_i; if (w > 0.0f) { const float sr = metal::precise::log(w) + sushi_draw_gumbel(id, rk0, rk1); if (sr > best_r || (sr == best_r && id < bi_r)) { best_r = sr; bi_r = id; } } const float sp = metal::precise::log(p_i) + sushi_draw_gumbel(id, bk0, bk1); if (sp > best_p || (sp == best_p && id < bi_p)) { best_p = sp; bi_p = id; } } }
+    \\    { const uint id = j + 2u; const float p_i = sushi_filter_prob(float(qv.z), id, inv_t, m_p, inv_z_p, last_k_p, last_i_p); if (p_i > 0.0f) { const float q_i = sushi_filter_prob(float(qd.z), id, inv_t, m_q, inv_z_q, last_k_q, last_i_q); const float w = p_i - q_i; if (w > 0.0f) { const float sr = metal::precise::log(w) + sushi_draw_gumbel(id, rk0, rk1); if (sr > best_r || (sr == best_r && id < bi_r)) { best_r = sr; bi_r = id; } } const float sp = metal::precise::log(p_i) + sushi_draw_gumbel(id, bk0, bk1); if (sp > best_p || (sp == best_p && id < bi_p)) { best_p = sp; bi_p = id; } } }
+    \\    { const uint id = j + 3u; const float p_i = sushi_filter_prob(float(qv.w), id, inv_t, m_p, inv_z_p, last_k_p, last_i_p); if (p_i > 0.0f) { const float q_i = sushi_filter_prob(float(qd.w), id, inv_t, m_q, inv_z_q, last_k_q, last_i_q); const float w = p_i - q_i; if (w > 0.0f) { const float sr = metal::precise::log(w) + sushi_draw_gumbel(id, rk0, rk1); if (sr > best_r || (sr == best_r && id < bi_r)) { best_r = sr; bi_r = id; } } const float sp = metal::precise::log(p_i) + sushi_draw_gumbel(id, bk0, bk1); if (sp > best_p || (sp == best_p && id < bi_p)) { best_p = sp; bi_p = id; } } }
+    \\  }
+    \\  for (uint j = (uint(V) & ~3u) + tid; j < uint(V); j += uint(TG)) {
+    \\    const uint id = j; const float p_i = sushi_filter_prob(float(v_row[j]), id, inv_t, m_p, inv_z_p, last_k_p, last_i_p);
+    \\    if (p_i > 0.0f) { const float q_i = sushi_filter_prob(float(d_row[j]), id, inv_t, m_q, inv_z_q, last_k_q, last_i_q); const float w = p_i - q_i; if (w > 0.0f) { const float sr = metal::precise::log(w) + sushi_draw_gumbel(id, rk0, rk1); if (sr > best_r || (sr == best_r && id < bi_r)) { best_r = sr; bi_r = id; } } const float sp = metal::precise::log(p_i) + sushi_draw_gumbel(id, bk0, bk1); if (sp > best_p || (sp == best_p && id < bi_p)) { best_p = sp; bi_p = id; } }
+    \\  }
+    \\} else {
+    \\  for (uint j = 0u; j < n; ++j) {
+    \\    const uint id = i0 + j;
+    \\    const float vp_raw = float(vx[j]);
+    \\    const float p_i = sushi_filter_prob(vp_raw, id, inv_t, m_p, inv_z_p, last_k_p, last_i_p);
+    \\    if (p_i > 0.0f) {
+    \\      const float q_i = sushi_filter_prob(float(dx[j]), id, inv_t, m_q, inv_z_q, last_k_q, last_i_q);
+    \\      const float w = p_i - q_i;
+    \\      if (w > 0.0f) {
+    \\        const float sr = metal::precise::log(w) + sushi_draw_gumbel(id, rk0, rk1);
+    \\        if (sr > best_r || (sr == best_r && id < bi_r)) { best_r = sr; bi_r = id; }
+    \\      }
+    \\      const float sp = metal::precise::log(p_i) + sushi_draw_gumbel(id, bk0, bk1);
+    \\      if (sp > best_p || (sp == best_p && id < bi_p)) { best_p = sp; bi_p = id; }
     \\    }
-    \\    const float sp = metal::precise::log(p_i) + sushi_draw_gumbel(id, bk0, bk1);
-    \\    if (sp > best_p || (sp == best_p && id < bi_p)) { best_p = sp; bi_p = id; }
     \\  }
     \\}
     \\{
@@ -1005,6 +1079,9 @@ fn launch(logits: Arr, temperature: f32, top_p: f32, top_k: u32, min_p: f32, key
     defer _ = mlx.mlx_array_free(uparams);
     const key_arr = try mlx.newData(keys.ptr, &[_]c_int{ key.rows, 2 }, .uint32);
     defer _ = mlx.mlx_array_free(key_arr);
+    if (key.rows == 1 and key.vocab >= sd1_min_vocab) {
+        return launchRows1(logits, key.vocab, dtype, fparams, uparams, key_arr, s, tg, scope.own);
+    }
     const ins = mlx.mlx_vector_array_new_data(&.{ logits, fparams, uparams, key_arr }, 4);
     defer _ = mlx.mlx_vector_array_free(ins);
     var outs = mlx.mlx_vector_array_new();
@@ -1017,6 +1094,860 @@ fn launch(logits: Arr, temperature: f32, top_p: f32, top_k: u32, min_p: f32, key
     errdefer _ = mlx.mlx_array_free(route);
     try mlx.check(mlx.mlx_vector_array_get(&route, outs, 1));
     return .{ .tok = tok, .route = route };
+}
+
+const sd1_g: c_int = 64;
+const sd1_tg: c_int = 256;
+const sd1_nb: c_int = 64;
+const sd1_sub: c_int = 256;
+const sd1_min_vocab: c_int = 4096;
+
+pub const SD1_HEADER = HEADER ++ "\n" ++
+    \\#define SD1_G 64u
+    \\#define SD1_TG 256u
+    \\#define SD1_NB 64u
+    \\#define SD1_SUB 256u
+    \\#define SD1_SCALE 16384.0f
+    \\#define SD1_INV_SCALE (1.0f / 16384.0f)
+    \\static inline uint sd1_bin(float m, float v) { return uint(metal::clamp((m - v) * 2.0f, 0.0f, 63.0f)); }
+    \\static inline uint sd1_sub(float m, float v, uint cut) {
+    \\  return uint(metal::clamp(((m - v) - float(cut) * 0.5f) * 512.0f, 0.0f, 255.0f));
+    \\}
+;
+
+pub const SD1_P1_SOURCE =
+    \\const uint gid = threadgroup_position_in_grid.x;
+    \\const uint sg = simdgroup_index_in_threadgroup;
+    \\const uint lane = thread_index_in_simdgroup;
+    \\const uint tid = sg * 32u + lane;
+    \\const float inv_t = fparams[0];
+    \\const float top_p = fparams[1];
+    \\const uint top_k = uparams[0];
+    \\const bool do_m = uparams[1] != 0u;
+    \\const bool do_k = top_k > 0u && top_k < uint(V);
+    \\const bool do_p = top_p < 1.0f;
+    \\const bool filtered = do_k || do_p || do_m;
+    \\const uint key0 = keys[0], key1 = keys[1];
+    \\const bool v4 = ((ulong(logits) & (ulong(sizeof(vec<T, 4>)) - 1u)) == 0u);
+    \\const uint stride = SD1_G * SD1_TG * 4u;
+    \\float best = -INFINITY;
+    \\uint bi = 0xFFFFFFFFu;
+    \\if (!filtered) {
+    \\  if (v4) {
+    \\    for (uint j = (gid * SD1_TG + tid) * 4u; j + 3u < uint(V); j += stride) {
+    \\      const vec<T, 4> q = *(const device vec<T, 4>*)(logits + j);
+    \\      { const float v = sushi_draw_val(float(q.x) * inv_t); if (v > -INFINITY) { const float s = v + sushi_draw_gumbel(j + 0u, key0, key1); if (s > best || (s == best && (j + 0u) < bi)) { best = s; bi = j + 0u; } } }
+    \\      { const float v = sushi_draw_val(float(q.y) * inv_t); if (v > -INFINITY) { const float s = v + sushi_draw_gumbel(j + 1u, key0, key1); if (s > best || (s == best && (j + 1u) < bi)) { best = s; bi = j + 1u; } } }
+    \\      { const float v = sushi_draw_val(float(q.z) * inv_t); if (v > -INFINITY) { const float s = v + sushi_draw_gumbel(j + 2u, key0, key1); if (s > best || (s == best && (j + 2u) < bi)) { best = s; bi = j + 2u; } } }
+    \\      { const float v = sushi_draw_val(float(q.w) * inv_t); if (v > -INFINITY) { const float s = v + sushi_draw_gumbel(j + 3u, key0, key1); if (s > best || (s == best && (j + 3u) < bi)) { best = s; bi = j + 3u; } } }
+    \\    }
+    \\    for (uint j = (uint(V) & ~3u) + gid * SD1_TG + tid; j < uint(V); j += SD1_G * SD1_TG) {
+    \\      const float v = sushi_draw_val(float(logits[j]) * inv_t);
+    \\      if (v > -INFINITY) { const float s = v + sushi_draw_gumbel(j, key0, key1); if (s > best || (s == best && j < bi)) { best = s; bi = j; } }
+    \\    }
+    \\  } else {
+    \\    for (uint j = gid * SD1_TG + tid; j < uint(V); j += SD1_G * SD1_TG) {
+    \\      const float v = sushi_draw_val(float(logits[j]) * inv_t);
+    \\      if (v > -INFINITY) { const float s = v + sushi_draw_gumbel(j, key0, key1); if (s > best || (s == best && j < bi)) { best = s; bi = j; } }
+    \\    }
+    \\  }
+    \\  const float sb = metal::simd_max(best);
+    \\  const uint ci = metal::simd_min(best == sb ? bi : 0xFFFFFFFFu);
+    \\  threadgroup float sm[8];
+    \\  threadgroup uint si[8];
+    \\  if (lane == 0u) { sm[sg] = sb; si[sg] = ci; }
+    \\  SD_BARRIER;
+    \\  if (tid == 0u) {
+    \\    float fb = -INFINITY; uint fi = 0xFFFFFFFFu;
+    \\    for (uint g = 0u; g < 8u; ++g) {
+    \\      const uint cg = si[g];
+    \\      if (cg != 0xFFFFFFFFu && (fi == 0xFFFFFFFFu || sm[g] > fb || (sm[g] == fb && cg < fi))) { fb = sm[g]; fi = cg; }
+    \\    }
+    \\    pm[gid] = fb; pi[gid] = fi;
+    \\  }
+    \\} else {
+    \\  if (v4) {
+    \\    for (uint j = (gid * SD1_TG + tid) * 4u; j + 3u < uint(V); j += stride) {
+    \\      const vec<T, 4> q = *(const device vec<T, 4>*)(logits + j);
+    \\      best = metal::max(best, metal::max(metal::max(sushi_draw_val(float(q.x) * inv_t), sushi_draw_val(float(q.y) * inv_t)), metal::max(sushi_draw_val(float(q.z) * inv_t), sushi_draw_val(float(q.w) * inv_t))));
+    \\    }
+    \\    for (uint j = (uint(V) & ~3u) + gid * SD1_TG + tid; j < uint(V); j += SD1_G * SD1_TG) {
+    \\      best = metal::max(best, sushi_draw_val(float(logits[j]) * inv_t));
+    \\    }
+    \\  } else {
+    \\    for (uint j = gid * SD1_TG + tid; j < uint(V); j += SD1_G * SD1_TG) {
+    \\      best = metal::max(best, sushi_draw_val(float(logits[j]) * inv_t));
+    \\    }
+    \\  }
+    \\  best = metal::simd_max(best);
+    \\  threadgroup float sm[8];
+    \\  if (lane == 0u) sm[sg] = best;
+    \\  SD_BARRIER;
+    \\  if (tid == 0u) {
+    \\    float fb = sm[0];
+    \\    for (uint g = 1u; g < 8u; ++g) fb = metal::max(fb, sm[g]);
+    \\    pm[gid] = fb; pi[gid] = 0u;
+    \\  }
+    \\}
+;
+
+pub const SD1_P2_SOURCE =
+    \\const uint gid = threadgroup_position_in_grid.x;
+    \\const uint sg = simdgroup_index_in_threadgroup;
+    \\const uint lane = thread_index_in_simdgroup;
+    \\const uint tid = sg * 32u + lane;
+    \\const float inv_t = fparams[0];
+    \\const float top_p = fparams[1];
+    \\const uint top_k = uparams[0];
+    \\const bool do_k = top_k > 0u && top_k < uint(V);
+    \\const bool do_p = top_p < 1.0f;
+    \\if (do_k || !do_p) return;
+    \\float m = -INFINITY;
+    \\for (uint g = 0u; g < SD1_G; ++g) m = metal::max(m, pm[g]);
+    \\if (!(m > -INFINITY)) return;
+    \\threadgroup atomic_uint th[SD1_NB];
+    \\threadgroup atomic_uint tm[SD1_NB];
+    \\if (tid < SD1_NB) {
+    \\  atomic_store_explicit(&th[tid], 0u, memory_order_relaxed);
+    \\  atomic_store_explicit(&tm[tid], 0u, memory_order_relaxed);
+    \\}
+    \\SD_BARRIER;
+    \\float z_acc = 0.0f;
+    \\const bool v4 = ((ulong(logits) & (ulong(sizeof(vec<T, 4>)) - 1u)) == 0u);
+    \\const uint stride = SD1_G * SD1_TG * 4u;
+    \\if (v4) {
+    \\  for (uint j = (gid * SD1_TG + tid) * 4u; j + 3u < uint(V); j += stride) {
+    \\    const vec<T, 4> q = *(const device vec<T, 4>*)(logits + j);
+    \\    { const float v = sushi_draw_val(float(q.x) * inv_t); if (v > -INFINITY) { const uint b = sd1_bin(m, v); const float e = metal::precise::exp(v - m); z_acc += e; const float bs = (b < 63u) ? metal::exp(float(b) * 0.5f) : 1.0f; atomic_fetch_add_explicit(&th[b], 1u, memory_order_relaxed); atomic_fetch_add_explicit(&tm[b], uint(metal::min(e * bs * SD1_SCALE, SD1_SCALE)), memory_order_relaxed); } }
+    \\    { const float v = sushi_draw_val(float(q.y) * inv_t); if (v > -INFINITY) { const uint b = sd1_bin(m, v); const float e = metal::precise::exp(v - m); z_acc += e; const float bs = (b < 63u) ? metal::exp(float(b) * 0.5f) : 1.0f; atomic_fetch_add_explicit(&th[b], 1u, memory_order_relaxed); atomic_fetch_add_explicit(&tm[b], uint(metal::min(e * bs * SD1_SCALE, SD1_SCALE)), memory_order_relaxed); } }
+    \\    { const float v = sushi_draw_val(float(q.z) * inv_t); if (v > -INFINITY) { const uint b = sd1_bin(m, v); const float e = metal::precise::exp(v - m); z_acc += e; const float bs = (b < 63u) ? metal::exp(float(b) * 0.5f) : 1.0f; atomic_fetch_add_explicit(&th[b], 1u, memory_order_relaxed); atomic_fetch_add_explicit(&tm[b], uint(metal::min(e * bs * SD1_SCALE, SD1_SCALE)), memory_order_relaxed); } }
+    \\    { const float v = sushi_draw_val(float(q.w) * inv_t); if (v > -INFINITY) { const uint b = sd1_bin(m, v); const float e = metal::precise::exp(v - m); z_acc += e; const float bs = (b < 63u) ? metal::exp(float(b) * 0.5f) : 1.0f; atomic_fetch_add_explicit(&th[b], 1u, memory_order_relaxed); atomic_fetch_add_explicit(&tm[b], uint(metal::min(e * bs * SD1_SCALE, SD1_SCALE)), memory_order_relaxed); } }
+    \\  }
+    \\  for (uint j = (uint(V) & ~3u) + gid * SD1_TG + tid; j < uint(V); j += SD1_G * SD1_TG) {
+    \\    const float v = sushi_draw_val(float(logits[j]) * inv_t);
+    \\    if (v > -INFINITY) { const uint b = sd1_bin(m, v); const float e = metal::precise::exp(v - m); z_acc += e; const float bs = (b < 63u) ? metal::exp(float(b) * 0.5f) : 1.0f; atomic_fetch_add_explicit(&th[b], 1u, memory_order_relaxed); atomic_fetch_add_explicit(&tm[b], uint(metal::min(e * bs * SD1_SCALE, SD1_SCALE)), memory_order_relaxed); }
+    \\  }
+    \\} else {
+    \\  for (uint j = gid * SD1_TG + tid; j < uint(V); j += SD1_G * SD1_TG) {
+    \\    const float v = sushi_draw_val(float(logits[j]) * inv_t);
+    \\    if (v > -INFINITY) { const uint b = sd1_bin(m, v); const float e = metal::precise::exp(v - m); z_acc += e; const float bs = (b < 63u) ? metal::exp(float(b) * 0.5f) : 1.0f; atomic_fetch_add_explicit(&th[b], 1u, memory_order_relaxed); atomic_fetch_add_explicit(&tm[b], uint(metal::min(e * bs * SD1_SCALE, SD1_SCALE)), memory_order_relaxed); }
+    \\  }
+    \\}
+    \\z_acc = metal::simd_sum(z_acc);
+    \\if (lane == 0u) gz[gid * 8u + sg] = z_acc;
+    \\SD_BARRIER;
+    \\if (tid < SD1_NB) {
+    \\  gh[gid * SD1_NB + tid] = atomic_load_explicit(&th[tid], memory_order_relaxed);
+    \\  gm[gid * SD1_NB + tid] = atomic_load_explicit(&tm[tid], memory_order_relaxed);
+    \\}
+;
+
+pub const SD1_P3_SOURCE =
+    \\const uint sg = simdgroup_index_in_threadgroup;
+    \\const uint lane = thread_index_in_simdgroup;
+    \\const uint tid = sg * 32u + lane;
+    \\const uint NSG = uint(TG) / 32u;
+    \\const float inv_t = fparams[0];
+    \\const float top_p = fparams[1];
+    \\const float lmp = fparams[2];
+    \\const uint top_k = uparams[0];
+    \\const bool do_m = uparams[1] != 0u;
+    \\const bool do_k = top_k > 0u && top_k < uint(V);
+    \\const bool do_p = top_p < 1.0f;
+    \\const uint key0 = keys[0], key1 = keys[1];
+    \\const device T* row_x = logits;
+    \\const bool v4 = ((ulong(row_x) & (ulong(sizeof(vec<T, 4>)) - 1u)) == 0u);
+    \\if (!do_k && !do_p && !do_m) {
+    \\  if (tid == 0u) {
+    \\    float fb = -INFINITY; uint fi = 0xFFFFFFFFu;
+    \\    for (uint g = 0u; g < SD1_G; ++g) {
+    \\      const uint cg = pi[g];
+    \\      if (cg != 0xFFFFFFFFu && (fi == 0xFFFFFFFFu || pm[g] > fb || (pm[g] == fb && cg < fi))) { fb = pm[g]; fi = cg; }
+    \\    }
+    \\    if (fi == 0xFFFFFFFFu) { SD_FALLBACK(fi, row_x); }
+    \\    tok[0] = fi; route_of[0] = 0u; meta[0] = 0u;
+    \\  }
+    \\  return;
+    \\}
+    \\float m = -INFINITY;
+    \\for (uint g = 0u; g < SD1_G; ++g) m = metal::max(m, pm[g]);
+    \\if (!(m > -INFINITY)) {
+    \\  if (tid == 0u) { uint fi = 0u; SD_FALLBACK(fi, row_x); tok[0] = fi; route_of[0] = 0u; meta[0] = 0u; }
+    \\  return;
+    \\}
+    \\threadgroup uint sd_p[1056];
+    \\threadgroup uint (*pu)[33] = (threadgroup uint (*)[33])sd_p;
+    \\threadgroup float (*pf)[33] = (threadgroup float (*)[33])sd_p;
+    \\threadgroup uint su[4];
+    \\threadgroup float sf[2];
+    \\threadgroup uint* ci2 = sd_p;
+    \\threadgroup uint ck[1024];
+    \\threadgroup float ce2[1024];
+    \\threadgroup float ps_z[32];
+    \\threadgroup float ps_z2[32];
+    \\threadgroup uint p_id[32];
+    \\if (!do_k && do_p) {
+    \\  if (tid < SD1_NB) {
+    \\    uint c = 0u; float lo = 0.0f;
+    \\    for (uint g = 0u; g < SD1_G; ++g) {
+    \\      c += gh[g * SD1_NB + tid];
+    \\      lo += float(gm[g * SD1_NB + tid]) * SD1_INV_SCALE;
+    \\    }
+    \\    const float inv_bs = (tid < 63u) ? metal::exp(-float(tid) * 0.5f) : 1.0f;
+    \\    ci2[tid] = c;
+    \\    ce2[tid] = lo * inv_bs;
+    \\    ce2[SD1_NB + tid] = (lo + float(c) * SD1_INV_SCALE) * inv_bs;
+    \\  }
+    \\  SD_BARRIER;
+    \\  if (tid == 0u) {
+    \\    float total_z = 0.0f;
+    \\    for (uint g = 0u; g < SD1_G * 8u; ++g) total_z += gz[g];
+    \\    const float pz = metal::max(top_p, 1.17549435e-38f) * total_z;
+    \\    const float pad = total_z * 1e-6f;
+    \\    uint cut_lo = 63u, cut_hi = 63u, total = 0u;
+    \\    float s_lo = 0.0f, s_hi = 0.0f;
+    \\    uint run_c = 0u;
+    \\    for (uint b = 0u; b < SD1_NB; ++b) {
+    \\      s_lo += ce2[b]; s_hi += ce2[SD1_NB + b]; run_c += ci2[b];
+    \\      if (cut_lo == 63u && s_hi + pad >= pz) cut_lo = b;
+    \\      if (cut_hi == 63u && s_lo - pad >= pz) { cut_hi = b; total = run_c; break; }
+    \\    }
+    \\    su[0] = cut_lo; su[1] = cut_hi; su[2] = total;
+    \\    sf[0] = total_z; sf[1] = pz;
+    \\  }
+    \\  SD_BARRIER;
+    \\  const uint cut_lo = su[0], cut_hi = su[1], total = su[2];
+    \\  const float total_z = sf[0], pz = sf[1];
+    \\  if (cut_hi < 63u && total > 0u && total <= uint(TG)) {
+    \\    uint mine = 0u;
+    \\    if (v4) {
+    \\      for (uint j = tid * 4u; j + 3u < uint(V); j += uint(TG) * 4u) {
+    \\        const vec<T, 4> q = *(const device vec<T, 4>*)(row_x + j);
+    \\        { const float v = sushi_draw_val(float(q.x) * inv_t); if (v > -INFINITY && sd1_bin(m, v) <= cut_hi) ++mine; }
+    \\        { const float v = sushi_draw_val(float(q.y) * inv_t); if (v > -INFINITY && sd1_bin(m, v) <= cut_hi) ++mine; }
+    \\        { const float v = sushi_draw_val(float(q.z) * inv_t); if (v > -INFINITY && sd1_bin(m, v) <= cut_hi) ++mine; }
+    \\        { const float v = sushi_draw_val(float(q.w) * inv_t); if (v > -INFINITY && sd1_bin(m, v) <= cut_hi) ++mine; }
+    \\      }
+    \\      for (uint j = (uint(V) & ~3u) + tid; j < uint(V); j += uint(TG)) {
+    \\        const float v = sushi_draw_val(float(row_x[j]) * inv_t); if (v > -INFINITY && sd1_bin(m, v) <= cut_hi) ++mine;
+    \\      }
+    \\    } else {
+    \\      for (uint j = tid; j < uint(V); j += uint(TG)) {
+    \\        const float v = sushi_draw_val(float(row_x[j]) * inv_t); if (v > -INFINITY && sd1_bin(m, v) <= cut_hi) ++mine;
+    \\      }
+    \\    }
+    \\    const uint pre = metal::simd_prefix_exclusive_sum(mine);
+    \\    const uint tot = metal::simd_sum(mine);
+    \\    if (lane == 0u) pu[sg][32] = tot;
+    \\    SD_BARRIER;
+    \\    uint at = pre;
+    \\    for (uint g = 0u; g < sg; ++g) at += pu[g][32];
+    \\    SD_BARRIER;
+    \\    if (v4) {
+    \\      for (uint j = tid * 4u; j + 3u < uint(V); j += uint(TG) * 4u) {
+    \\        const vec<T, 4> q = *(const device vec<T, 4>*)(row_x + j);
+    \\        { const float v = sushi_draw_val(float(q.x) * inv_t); if (v > -INFINITY && sd1_bin(m, v) <= cut_hi) { ci2[at] = j + 0u; ck[at] = sushi_draw_key(v); ce2[at] = metal::precise::exp(v - m); ++at; } }
+    \\        { const float v = sushi_draw_val(float(q.y) * inv_t); if (v > -INFINITY && sd1_bin(m, v) <= cut_hi) { ci2[at] = j + 1u; ck[at] = sushi_draw_key(v); ce2[at] = metal::precise::exp(v - m); ++at; } }
+    \\        { const float v = sushi_draw_val(float(q.z) * inv_t); if (v > -INFINITY && sd1_bin(m, v) <= cut_hi) { ci2[at] = j + 2u; ck[at] = sushi_draw_key(v); ce2[at] = metal::precise::exp(v - m); ++at; } }
+    \\        { const float v = sushi_draw_val(float(q.w) * inv_t); if (v > -INFINITY && sd1_bin(m, v) <= cut_hi) { ci2[at] = j + 3u; ck[at] = sushi_draw_key(v); ce2[at] = metal::precise::exp(v - m); ++at; } }
+    \\      }
+    \\      for (uint j = (uint(V) & ~3u) + tid; j < uint(V); j += uint(TG)) {
+    \\        const float v = sushi_draw_val(float(row_x[j]) * inv_t); if (v > -INFINITY && sd1_bin(m, v) <= cut_hi) { ci2[at] = j; ck[at] = sushi_draw_key(v); ce2[at] = metal::precise::exp(v - m); ++at; }
+    \\      }
+    \\    } else {
+    \\      for (uint j = tid; j < uint(V); j += uint(TG)) {
+    \\        const float v = sushi_draw_val(float(row_x[j]) * inv_t); if (v > -INFINITY && sd1_bin(m, v) <= cut_hi) { ci2[at] = j; ck[at] = sushi_draw_key(v); ce2[at] = metal::precise::exp(v - m); ++at; }
+    \\      }
+    \\    }
+    \\    SD_BARRIER;
+    \\    const bool have = tid < total;
+    \\    const uint it = have ? ci2[tid] : 0u;
+    \\    const uint kt = have ? ck[tid] : 0u;
+    \\    float above = 0.0f;
+    \\    if (have) for (uint q = 0u; q < total; ++q) {
+    \\      const uint kq = ck[q];
+    \\      if (kq > kt || (kq == kt && ci2[q] < it)) above += ce2[q];
+    \\    }
+    \\    float best = -INFINITY; uint bi = 0xFFFFFFFFu;
+    \\    if (have && above < pz && (!do_m || sushi_draw_unkey(kt) - m >= lmp)) {
+    \\      best = sushi_draw_unkey(kt) + sushi_draw_gumbel(it, key0, key1);
+    \\      bi = it;
+    \\    }
+    \\    const float sb = metal::simd_max(best);
+    \\    const uint cand = metal::simd_min(best == sb ? bi : 0xFFFFFFFFu);
+    \\    if (lane == 0u) { ps_z2[sg] = sb; p_id[sg] = cand; }
+    \\    SD_BARRIER;
+    \\    if (tid == 0u) {
+    \\      float fb = -INFINITY; uint fi = 0xFFFFFFFFu;
+    \\      for (uint g = 0u; g < NSG; ++g) {
+    \\        const uint cg = p_id[g];
+    \\        if (cg != 0xFFFFFFFFu && (fi == 0xFFFFFFFFu || ps_z2[g] > fb || (ps_z2[g] == fb && cg < fi))) { fb = ps_z2[g]; fi = cg; }
+    \\      }
+    \\      if (fi == 0xFFFFFFFFu) { SD_FALLBACK(fi, row_x); }
+    \\      tok[0] = fi; route_of[0] = 1u; meta[0] = 0u;
+    \\    }
+    \\    return;
+    \\  }
+    \\  if (cut_lo == cut_hi && cut_lo < 63u) {
+    \\    if (tid == 0u) {
+    \\      route_of[0] = 2u;
+    \\      meta[0] = 2u; meta[1] = cut_lo; meta[2] = as_type<uint>(m); meta[3] = as_type<uint>(pz);
+    \\    }
+    \\    return;
+    \\  }
+    \\  // Boundary spans >1 bin or bin 63: exact coalesced v4 radix descent inside p3.
+    \\  uint tau = 0u;
+    \\  float above = 0.0f;
+    \\  for (uint r = 0u; r < 7u; ++r) {
+    \\    const uint shift = SD_SHIFT(r), nb = SD_BINS(r), up = SD_UP(r);
+    \\    sushi_draw_masses bins = {};
+    \\    if (v4) {
+    \\      for (uint j = tid * 4u; j + 3u < uint(V); j += uint(TG) * 4u) {
+    \\        const vec<T, 4> q = *(const device vec<T, 4>*)(row_x + j);
+    \\        { const float v = sushi_draw_val(float(q.x) * inv_t); const uint k = sushi_draw_key(v); if (r == 0u || (k >> up) == (tau >> up)) bins[(k >> shift) & (nb - 1u)] += metal::precise::exp(v - m); }
+    \\        { const float v = sushi_draw_val(float(q.y) * inv_t); const uint k = sushi_draw_key(v); if (r == 0u || (k >> up) == (tau >> up)) bins[(k >> shift) & (nb - 1u)] += metal::precise::exp(v - m); }
+    \\        { const float v = sushi_draw_val(float(q.z) * inv_t); const uint k = sushi_draw_key(v); if (r == 0u || (k >> up) == (tau >> up)) bins[(k >> shift) & (nb - 1u)] += metal::precise::exp(v - m); }
+    \\        { const float v = sushi_draw_val(float(q.w) * inv_t); const uint k = sushi_draw_key(v); if (r == 0u || (k >> up) == (tau >> up)) bins[(k >> shift) & (nb - 1u)] += metal::precise::exp(v - m); }
+    \\      }
+    \\      for (uint j = (uint(V) & ~3u) + tid; j < uint(V); j += uint(TG)) {
+    \\        const float v = sushi_draw_val(float(row_x[j]) * inv_t); const uint k = sushi_draw_key(v); if (r == 0u || (k >> up) == (tau >> up)) bins[(k >> shift) & (nb - 1u)] += metal::precise::exp(v - m);
+    \\      }
+    \\    } else {
+    \\      for (uint j = tid; j < uint(V); j += uint(TG)) {
+    \\        const float v = sushi_draw_val(float(row_x[j]) * inv_t); const uint k = sushi_draw_key(v); if (r == 0u || (k >> up) == (tau >> up)) bins[(k >> shift) & (nb - 1u)] += metal::precise::exp(v - m);
+    \\      }
+    \\    }
+    \\    for (uint d = 0u; d < nb; ++d) { const float c = metal::simd_sum(bins[d]); if (lane == 0u) pf[sg][d] = c; }
+    \\    SD_BARRIER;
+    \\    if (sg == 0u) {
+    \\      float t = 0.0f;
+    \\      if (lane < nb) for (uint g = 0u; g < NSG; ++g) t += pf[g][nb - 1u - lane];
+    \\      const float exc = above + metal::simd_prefix_exclusive_sum(t);
+    \\      const uint sel = metal::min(metal::simd_min((lane < nb && exc + t >= pz) ? lane : 0xFFu), nb - 1u);
+    \\      above = metal::simd_sum(lane == sel ? exc : 0.0f);
+    \\      if (lane == 0u) { su[0] = nb - 1u - sel; sf[0] = above; }
+    \\    }
+    \\    SD_BARRIER;
+    \\    tau |= su[0] << shift;
+    \\  }
+    \\  const float s_gt = sf[0];
+    \\  const float e_tau = metal::precise::exp(sushi_draw_unkey(tau) - m);
+    \\  const uint STRIPE = (uint(V) + uint(TG) - 1u) / uint(TG);
+    \\  const uint i0 = tid * STRIPE;
+    \\  const uint n = i0 < uint(V) ? metal::min(STRIPE, uint(V) - i0) : 0u;
+    \\  const device T* x = row_x + i0;
+    \\  const uint kth = 0u, tk = 0u, base_k = 0u;
+    \\  uint base_p = 0u;
+    \\  SD_BASE(base_p, k == tau, false);
+    \\  uint po = 0u;
+    \\  float best = -INFINITY; uint bi = 0xFFFFFFFFu;
+    \\  for (uint j = 0u; j < n; ++j) {
+    \\    const float v = SD_VAL(j);
+    \\    const uint k = sushi_draw_key(v);
+    \\    const bool keep = (k > tau || (k == tau && s_gt + float(base_p + po++) * e_tau < pz)) && (!do_m || v - m >= lmp);
+    \\    if (keep && v > -INFINITY) {
+    \\      const float s = v + sushi_draw_gumbel(i0 + j, key0, key1);
+    \\      if (s > best) { best = s; bi = i0 + j; }
+    \\    }
+    \\  }
+    \\  const float sb = metal::simd_max(best);
+    \\  const uint cand = metal::simd_min(best == sb ? bi : 0xFFFFFFFFu);
+    \\  if (lane == 0u) { ps_z2[sg] = sb; p_id[sg] = cand; }
+    \\  SD_BARRIER;
+    \\  if (tid == 0u) {
+    \\    float fb = -INFINITY; uint fi = 0xFFFFFFFFu;
+    \\    for (uint g = 0u; g < NSG; ++g) {
+    \\      const uint cg = p_id[g];
+    \\      if (cg != 0xFFFFFFFFu && (fi == 0xFFFFFFFFu || ps_z2[g] > fb || (ps_z2[g] == fb && cg < fi))) { fb = ps_z2[g]; fi = cg; }
+    \\    }
+    \\    if (fi == 0xFFFFFFFFu) { SD_FALLBACK(fi, row_x); }
+    \\    tok[0] = fi; route_of[0] = 2u; meta[0] = 0u;
+    \\  }
+    \\  return;
+    \\}
+    \\// Rare do_k or do_m-only path: exact SOURCE logic (v4 coalesced where applicable).
+    \\const uint STRIPE = (uint(V) + uint(TG) - 1u) / uint(TG);
+    \\const uint i0 = tid * STRIPE;
+    \\const uint n = i0 < uint(V) ? metal::min(STRIPE, uint(V) - i0) : 0u;
+    \\const device T* x = row_x + i0;
+    \\float best = -INFINITY; uint bi = 0xFFFFFFFFu; uint route = 2u;
+    \\uint kth = 0u, tk = 0u, base_k = 0u;
+    \\if (do_k) {
+    \\  uint above = 0u;
+    \\  for (uint r = 0u; r < 7u; ++r) {
+    \\    const uint shift = SD_SHIFT(r), nb = SD_BINS(r), up = SD_UP(r);
+    \\    sushi_draw_counts bins = {};
+    \\    if (v4) {
+    \\      for (uint j = tid * 4u; j + 3u < uint(V); j += uint(TG) * 4u) {
+    \\        const vec<T, 4> q = *(const device vec<T, 4>*)(row_x + j);
+    \\        { const uint k = sushi_draw_key(sushi_draw_val(float(q.x) * inv_t)); if (r == 0u || (k >> up) == (kth >> up)) bins[(k >> shift) & (nb - 1u)] += 1u; }
+    \\        { const uint k = sushi_draw_key(sushi_draw_val(float(q.y) * inv_t)); if (r == 0u || (k >> up) == (kth >> up)) bins[(k >> shift) & (nb - 1u)] += 1u; }
+    \\        { const uint k = sushi_draw_key(sushi_draw_val(float(q.z) * inv_t)); if (r == 0u || (k >> up) == (kth >> up)) bins[(k >> shift) & (nb - 1u)] += 1u; }
+    \\        { const uint k = sushi_draw_key(sushi_draw_val(float(q.w) * inv_t)); if (r == 0u || (k >> up) == (kth >> up)) bins[(k >> shift) & (nb - 1u)] += 1u; }
+    \\      }
+    \\      for (uint j = (uint(V) & ~3u) + tid; j < uint(V); j += uint(TG)) {
+    \\        const uint k = sushi_draw_key(sushi_draw_val(float(row_x[j]) * inv_t)); if (r == 0u || (k >> up) == (kth >> up)) bins[(k >> shift) & (nb - 1u)] += 1u;
+    \\      }
+    \\    } else {
+    \\      for (uint j = tid; j < uint(V); j += uint(TG)) {
+    \\        const uint k = sushi_draw_key(sushi_draw_val(float(row_x[j]) * inv_t)); if (r == 0u || (k >> up) == (kth >> up)) bins[(k >> shift) & (nb - 1u)] += 1u;
+    \\      }
+    \\    }
+    \\    for (uint d = 0u; d < nb; ++d) { const uint c = metal::simd_sum(bins[d]); if (lane == 0u) pu[sg][d] = c; }
+    \\    SD_BARRIER;
+    \\    if (sg == 0u) {
+    \\      uint t = 0u;
+    \\      if (lane < nb) for (uint g = 0u; g < NSG; ++g) t += pu[g][nb - 1u - lane];
+    \\      const uint exc = above + metal::simd_prefix_exclusive_sum(t);
+    \\      const uint sel = metal::min(metal::simd_min((lane < nb && exc + t >= top_k) ? lane : 0xFFu), nb - 1u);
+    \\      above = metal::simd_sum(lane == sel ? exc : 0u);
+    \\      const uint eq = metal::simd_sum(lane == sel ? t : 0u);
+    \\      if (lane == 0u) { su[0] = nb - 1u - sel; su[1] = above; su[2] = eq; }
+    \\    }
+    \\    SD_BARRIER;
+    \\    kth |= su[0] << shift;
+    \\  }
+    \\  tk = top_k - su[1];
+    \\  if (tk < su[2]) SD_BASE(base_k, k == kth, false);
+    \\}
+    \\uint tau = 0u, base_p = 0u;
+    \\float s_gt = 0.0f, e_tau = 0.0f, pz = 0.0f;
+    \\if (do_p) {
+    \\  float above = 0.0f, lim = 0.0f;
+    \\  for (uint r = 0u; r < 7u; ++r) {
+    \\    const uint shift = SD_SHIFT(r), nb = SD_BINS(r), up = SD_UP(r);
+    \\    sushi_draw_masses bins = {};
+    \\    uint ko = 0u;
+    \\    for (uint j = 0u; j < n; ++j) {
+    \\      const float v = SD_VAL(j); const uint k = sushi_draw_key(v); const bool ink = SD_INK;
+    \\      if (ink && (r == 0u || (k >> up) == (tau >> up))) bins[(k >> shift) & (nb - 1u)] += metal::precise::exp(v - m);
+    \\    }
+    \\    for (uint d = 0u; d < nb; ++d) { const float c = metal::simd_sum(bins[d]); if (lane == 0u) pf[sg][d] = c; }
+    \\    SD_BARRIER;
+    \\    if (sg == 0u) {
+    \\      float t = 0.0f;
+    \\      if (lane < nb) for (uint g = 0u; g < NSG; ++g) t += pf[g][nb - 1u - lane];
+    \\      if (r == 0u) lim = metal::max(top_p, 1.17549435e-38f) * metal::simd_sum(t);
+    \\      const float exc = above + metal::simd_prefix_exclusive_sum(t);
+    \\      const uint sel = metal::min(metal::simd_min((lane < nb && exc + t >= lim) ? lane : 0xFFu), nb - 1u);
+    \\      above = metal::simd_sum(lane == sel ? exc : 0.0f);
+    \\      if (lane == 0u) { su[0] = nb - 1u - sel; sf[0] = above; sf[1] = lim; }
+    \\    }
+    \\    SD_BARRIER;
+    \\    tau |= su[0] << shift;
+    \\  }
+    \\  s_gt = sf[0]; pz = sf[1]; e_tau = metal::precise::exp(sushi_draw_unkey(tau) - m);
+    \\  SD_BASE(base_p, ink && k == tau, true);
+    \\}
+    \\uint ko = 0u, po = 0u;
+    \\for (uint j = 0u; j < n; ++j) {
+    \\  const float v = SD_VAL(j); const uint k = sushi_draw_key(v); const bool ink = SD_INK;
+    \\  const bool keep = ink && (!do_p || k > tau || (k == tau && s_gt + float(base_p + po++) * e_tau < pz)) && (!do_m || v - m >= lmp);
+    \\  if (keep && v > -INFINITY) { const float s = v + sushi_draw_gumbel(i0 + j, key0, key1); if (s > best) { best = s; bi = i0 + j; } }
+    \\}
+    \\const float sb = metal::simd_max(best);
+    \\const uint cand = metal::simd_min(best == sb ? bi : 0xFFFFFFFFu);
+    \\if (lane == 0u) { ps_z2[sg] = sb; p_id[sg] = cand; }
+    \\SD_BARRIER;
+    \\if (tid == 0u) {
+    \\  float fb = -INFINITY; uint fi = 0xFFFFFFFFu;
+    \\  for (uint g = 0u; g < NSG; ++g) {
+    \\    const uint cg = p_id[g];
+    \\    if (cg != 0xFFFFFFFFu && (fi == 0xFFFFFFFFu || ps_z2[g] > fb || (ps_z2[g] == fb && cg < fi))) { fb = ps_z2[g]; fi = cg; }
+    \\  }
+    \\  if (fi == 0xFFFFFFFFu) { SD_FALLBACK(fi, row_x); }
+    \\  tok[0] = fi; route_of[0] = route; meta[0] = 0u;
+    \\}
+;
+
+pub const SD1_P4_SOURCE =
+    \\if (meta[0] != 2u) return;
+    \\const uint gid = threadgroup_position_in_grid.x;
+    \\const uint sg = simdgroup_index_in_threadgroup;
+    \\const uint lane = thread_index_in_simdgroup;
+    \\const uint tid = sg * 32u + lane;
+    \\const uint cut = meta[1];
+    \\const float m = as_type<float>(meta[2]);
+    \\const float inv_t = fparams[0];
+    \\const float lmp = fparams[2];
+    \\const bool do_m = uparams[1] != 0u;
+    \\const uint key0 = keys[0], key1 = keys[1];
+    \\threadgroup atomic_uint th[SD1_SUB];
+    \\threadgroup atomic_uint tm[SD1_SUB];
+    \\atomic_store_explicit(&th[tid], 0u, memory_order_relaxed);
+    \\atomic_store_explicit(&tm[tid], 0u, memory_order_relaxed);
+    \\SD_BARRIER;
+    \\float s_ab = 0.0f;
+    \\float best = -INFINITY;
+    \\uint bi = 0xFFFFFFFFu;
+    \\const float b_scale = metal::exp(float(cut) * 0.5f);
+    \\const bool v4 = ((ulong(logits) & (ulong(sizeof(vec<T, 4>)) - 1u)) == 0u);
+    \\const uint stride = SD1_G * SD1_TG * 4u;
+    \\if (v4) {
+    \\  for (uint j = (gid * SD1_TG + tid) * 4u; j + 3u < uint(V); j += stride) {
+    \\    const vec<T, 4> q = *(const device vec<T, 4>*)(logits + j);
+    \\    { const float v = sushi_draw_val(float(q.x) * inv_t); if (v > -INFINITY) { const uint b = sd1_bin(m, v); if (b < cut) { s_ab += metal::precise::exp(v - m); if (!do_m || v - m >= lmp) { const float s = v + sushi_draw_gumbel(j + 0u, key0, key1); if (s > best || (s == best && (j + 0u) < bi)) { best = s; bi = j + 0u; } } } else if (b == cut) { const uint sb = sd1_sub(m, v, cut); const float e = metal::precise::exp(v - m); atomic_fetch_add_explicit(&th[sb], 1u, memory_order_relaxed); atomic_fetch_add_explicit(&tm[sb], uint(metal::min(e * b_scale * SD1_SCALE, SD1_SCALE)), memory_order_relaxed); } } }
+    \\    { const float v = sushi_draw_val(float(q.y) * inv_t); if (v > -INFINITY) { const uint b = sd1_bin(m, v); if (b < cut) { s_ab += metal::precise::exp(v - m); if (!do_m || v - m >= lmp) { const float s = v + sushi_draw_gumbel(j + 1u, key0, key1); if (s > best || (s == best && (j + 1u) < bi)) { best = s; bi = j + 1u; } } } else if (b == cut) { const uint sb = sd1_sub(m, v, cut); const float e = metal::precise::exp(v - m); atomic_fetch_add_explicit(&th[sb], 1u, memory_order_relaxed); atomic_fetch_add_explicit(&tm[sb], uint(metal::min(e * b_scale * SD1_SCALE, SD1_SCALE)), memory_order_relaxed); } } }
+    \\    { const float v = sushi_draw_val(float(q.z) * inv_t); if (v > -INFINITY) { const uint b = sd1_bin(m, v); if (b < cut) { s_ab += metal::precise::exp(v - m); if (!do_m || v - m >= lmp) { const float s = v + sushi_draw_gumbel(j + 2u, key0, key1); if (s > best || (s == best && (j + 2u) < bi)) { best = s; bi = j + 2u; } } } else if (b == cut) { const uint sb = sd1_sub(m, v, cut); const float e = metal::precise::exp(v - m); atomic_fetch_add_explicit(&th[sb], 1u, memory_order_relaxed); atomic_fetch_add_explicit(&tm[sb], uint(metal::min(e * b_scale * SD1_SCALE, SD1_SCALE)), memory_order_relaxed); } } }
+    \\    { const float v = sushi_draw_val(float(q.w) * inv_t); if (v > -INFINITY) { const uint b = sd1_bin(m, v); if (b < cut) { s_ab += metal::precise::exp(v - m); if (!do_m || v - m >= lmp) { const float s = v + sushi_draw_gumbel(j + 3u, key0, key1); if (s > best || (s == best && (j + 3u) < bi)) { best = s; bi = j + 3u; } } } else if (b == cut) { const uint sb = sd1_sub(m, v, cut); const float e = metal::precise::exp(v - m); atomic_fetch_add_explicit(&th[sb], 1u, memory_order_relaxed); atomic_fetch_add_explicit(&tm[sb], uint(metal::min(e * b_scale * SD1_SCALE, SD1_SCALE)), memory_order_relaxed); } } }
+    \\  }
+    \\  for (uint j = (uint(V) & ~3u) + gid * SD1_TG + tid; j < uint(V); j += SD1_G * SD1_TG) {
+    \\    const float v = sushi_draw_val(float(logits[j]) * inv_t);
+    \\    if (v > -INFINITY) { const uint b = sd1_bin(m, v); if (b < cut) { s_ab += metal::precise::exp(v - m); if (!do_m || v - m >= lmp) { const float s = v + sushi_draw_gumbel(j, key0, key1); if (s > best || (s == best && j < bi)) { best = s; bi = j; } } } else if (b == cut) { const uint sb = sd1_sub(m, v, cut); const float e = metal::precise::exp(v - m); atomic_fetch_add_explicit(&th[sb], 1u, memory_order_relaxed); atomic_fetch_add_explicit(&tm[sb], uint(metal::min(e * b_scale * SD1_SCALE, SD1_SCALE)), memory_order_relaxed); } }
+    \\  }
+    \\} else {
+    \\  for (uint j = gid * SD1_TG + tid; j < uint(V); j += SD1_G * SD1_TG) {
+    \\    const float v = sushi_draw_val(float(logits[j]) * inv_t);
+    \\    if (v > -INFINITY) { const uint b = sd1_bin(m, v); if (b < cut) { s_ab += metal::precise::exp(v - m); if (!do_m || v - m >= lmp) { const float s = v + sushi_draw_gumbel(j, key0, key1); if (s > best || (s == best && j < bi)) { best = s; bi = j; } } } else if (b == cut) { const uint sb = sd1_sub(m, v, cut); const float e = metal::precise::exp(v - m); atomic_fetch_add_explicit(&th[sb], 1u, memory_order_relaxed); atomic_fetch_add_explicit(&tm[sb], uint(metal::min(e * b_scale * SD1_SCALE, SD1_SCALE)), memory_order_relaxed); } }
+    \\  }
+    \\}
+    \\const float sb_s = metal::simd_sum(s_ab);
+    \\const float sg_b = metal::simd_max(best);
+    \\const uint sg_i = metal::simd_min(best == sg_b ? bi : 0xFFFFFFFFu);
+    \\threadgroup float sf_s[8]; threadgroup float sf_b[8]; threadgroup uint su_i[8];
+    \\if (lane == 0u) { sf_s[sg] = sb_s; sf_b[sg] = sg_b; su_i[sg] = sg_i; }
+    \\SD_BARRIER;
+    \\sub_c[gid * SD1_SUB + tid] = atomic_load_explicit(&th[tid], memory_order_relaxed);
+    \\sub_f[gid * SD1_SUB + tid] = atomic_load_explicit(&tm[tid], memory_order_relaxed);
+    \\if (tid == 0u) {
+    \\  float tot = 0.0f; float fb = -INFINITY; uint fi = 0xFFFFFFFFu;
+    \\  for (uint g = 0u; g < 8u; ++g) {
+    \\    tot += sf_s[g];
+    \\    const uint cg = su_i[g];
+    \\    if (cg != 0xFFFFFFFFu && (fi == 0xFFFFFFFFu || sf_b[g] > fb || (sf_b[g] == fb && cg < fi))) { fb = sf_b[g]; fi = cg; }
+    \\  }
+    \\  s_above[gid] = tot; pm_a[gid] = fb; pi_a[gid] = fi;
+    \\}
+;
+
+pub const SD1_P5_SOURCE =
+    \\const uint sg = simdgroup_index_in_threadgroup;
+    \\const uint lane = thread_index_in_simdgroup;
+    \\const uint tid = sg * 32u + lane;
+    \\const uint NSG = uint(TG) / 32u;
+    \\if (meta[0] != 2u) { if (tid == 0u) tok_out[0] = tok_in[0]; return; }
+    \\const uint cut = meta[1];
+    \\const float m = as_type<float>(meta[2]);
+    \\const float pz = as_type<float>(meta[3]);
+    \\const float inv_t = fparams[0];
+    \\const float lmp = fparams[2];
+    \\const bool do_m = uparams[1] != 0u;
+    \\const uint key0 = keys[0], key1 = keys[1];
+    \\const device T* row_x = logits;
+    \\const bool v4 = ((ulong(row_x) & (ulong(sizeof(vec<T, 4>)) - 1u)) == 0u);
+    \\threadgroup uint sd_p[1056];
+    \\threadgroup uint (*pu)[33] = (threadgroup uint (*)[33])sd_p;
+    \\threadgroup float (*pf)[33] = (threadgroup float (*)[33])sd_p;
+    \\threadgroup uint su[4];
+    \\threadgroup float sf[3];
+    \\threadgroup uint* ci2 = sd_p;
+    \\threadgroup uint ck[1024];
+    \\threadgroup float ce2[1024];
+    \\threadgroup float ps_b[32];
+    \\threadgroup uint ps_i[32];
+    \\threadgroup float ps_s[32];
+    \\uint c_sub = 0u; float lo_sub = 0.0f;
+    \\if (tid < SD1_SUB) {
+    \\  for (uint g = 0u; g < SD1_G; ++g) {
+    \\    c_sub += sub_c[g * SD1_SUB + tid];
+    \\    lo_sub += float(sub_f[g * SD1_SUB + tid]) * SD1_INV_SCALE;
+    \\  }
+    \\  const float inv_bs = metal::exp(-float(cut) * 0.5f);
+    \\  ci2[tid] = c_sub;
+    \\  ce2[tid] = lo_sub * inv_bs;
+    \\  ce2[SD1_SUB + tid] = (lo_sub + float(c_sub) * SD1_INV_SCALE) * inv_bs;
+    \\}
+    \\SD_BARRIER;
+    \\if (tid == 0u) {
+    \\  float ab = 0.0f;
+    \\  float fb = -INFINITY; uint fi = 0xFFFFFFFFu;
+    \\  for (uint g = 0u; g < SD1_G; ++g) {
+    \\    ab += s_above[g];
+    \\    const uint cg = pi_a[g];
+    \\    if (cg != 0xFFFFFFFFu && (fi == 0xFFFFFFFFu || pm_a[g] > fb || (pm_a[g] == fb && cg < fi))) { fb = pm_a[g]; fi = cg; }
+    \\  }
+    \\  const float rem_need = pz - ab;
+    \\  const float pad = pz * 1e-4f;
+    \\  uint sub_lo = 255u, sub_hi = 255u;
+    \\  float sl = 0.0f, sh = 0.0f;
+    \\  for (uint s = 0u; s < SD1_SUB; ++s) {
+    \\    sl += ce2[s]; sh += ce2[SD1_SUB + s];
+    \\    if (sub_lo == 255u && sh + pad >= rem_need) sub_lo = s;
+    \\    if (sub_hi == 255u && sl - pad >= rem_need) { sub_hi = s; break; }
+    \\  }
+    \\  if (rem_need <= 0.0f) { sub_lo = 0u; sub_hi = 0u; }
+    \\  uint span_cnt = 0u;
+    \\  for (uint s = sub_lo; s <= sub_hi; ++s) span_cnt += ci2[s];
+    \\  su[0] = sub_lo; su[1] = sub_hi; su[2] = span_cnt; su[3] = fi;
+    \\  sf[0] = ab; sf[1] = fb;
+    \\}
+    \\SD_BARRIER;
+    \\const uint sub_lo = su[0], sub_hi = su[1], span_cnt = su[2];
+    \\const float ab_tot = sf[0];
+    \\float best = sf[1]; uint bi = su[3];
+    \\if (span_cnt <= uint(TG)) {
+    \\  uint mine = 0u; float s_below = 0.0f;
+    \\  if (v4) {
+    \\    for (uint j = tid * 4u; j + 3u < uint(V); j += uint(TG) * 4u) {
+    \\      const vec<T, 4> q = *(const device vec<T, 4>*)(row_x + j);
+    \\      { const float v = sushi_draw_val(float(q.x) * inv_t); if (v > -INFINITY && sd1_bin(m, v) == cut) { const uint sb = sd1_sub(m, v, cut); if (sb < sub_lo) { s_below += metal::precise::exp(v - m); if (!do_m || v - m >= lmp) { const float s = v + sushi_draw_gumbel(j + 0u, key0, key1); if (s > best || (s == best && (j + 0u) < bi)) { best = s; bi = j + 0u; } } } else if (sb <= sub_hi) ++mine; } }
+    \\      { const float v = sushi_draw_val(float(q.y) * inv_t); if (v > -INFINITY && sd1_bin(m, v) == cut) { const uint sb = sd1_sub(m, v, cut); if (sb < sub_lo) { s_below += metal::precise::exp(v - m); if (!do_m || v - m >= lmp) { const float s = v + sushi_draw_gumbel(j + 1u, key0, key1); if (s > best || (s == best && (j + 1u) < bi)) { best = s; bi = j + 1u; } } } else if (sb <= sub_hi) ++mine; } }
+    \\      { const float v = sushi_draw_val(float(q.z) * inv_t); if (v > -INFINITY && sd1_bin(m, v) == cut) { const uint sb = sd1_sub(m, v, cut); if (sb < sub_lo) { s_below += metal::precise::exp(v - m); if (!do_m || v - m >= lmp) { const float s = v + sushi_draw_gumbel(j + 2u, key0, key1); if (s > best || (s == best && (j + 2u) < bi)) { best = s; bi = j + 2u; } } } else if (sb <= sub_hi) ++mine; } }
+    \\      { const float v = sushi_draw_val(float(q.w) * inv_t); if (v > -INFINITY && sd1_bin(m, v) == cut) { const uint sb = sd1_sub(m, v, cut); if (sb < sub_lo) { s_below += metal::precise::exp(v - m); if (!do_m || v - m >= lmp) { const float s = v + sushi_draw_gumbel(j + 3u, key0, key1); if (s > best || (s == best && (j + 3u) < bi)) { best = s; bi = j + 3u; } } } else if (sb <= sub_hi) ++mine; } }
+    \\    }
+    \\    for (uint j = (uint(V) & ~3u) + tid; j < uint(V); j += uint(TG)) {
+    \\      const float v = sushi_draw_val(float(row_x[j]) * inv_t); if (v > -INFINITY && sd1_bin(m, v) == cut) { const uint sb = sd1_sub(m, v, cut); if (sb < sub_lo) { s_below += metal::precise::exp(v - m); if (!do_m || v - m >= lmp) { const float s = v + sushi_draw_gumbel(j, key0, key1); if (s > best || (s == best && j < bi)) { best = s; bi = j; } } } else if (sb <= sub_hi) ++mine; }
+    \\    }
+    \\  } else {
+    \\    for (uint j = tid; j < uint(V); j += uint(TG)) {
+    \\      const float v = sushi_draw_val(float(row_x[j]) * inv_t); if (v > -INFINITY && sd1_bin(m, v) == cut) { const uint sb = sd1_sub(m, v, cut); if (sb < sub_lo) { s_below += metal::precise::exp(v - m); if (!do_m || v - m >= lmp) { const float s = v + sushi_draw_gumbel(j, key0, key1); if (s > best || (s == best && j < bi)) { best = s; bi = j; } } } else if (sb <= sub_hi) ++mine; }
+    \\    }
+    \\  }
+    \\  const float sb_s = metal::simd_sum(s_below);
+    \\  const uint pre = metal::simd_prefix_exclusive_sum(mine);
+    \\  const uint tot = metal::simd_sum(mine);
+    \\  if (lane == 0u) { ps_s[sg] = sb_s; pu[sg][32] = tot; }
+    \\  SD_BARRIER;
+    \\  uint at = pre; for (uint g = 0u; g < sg; ++g) at += pu[g][32];
+    \\  float s_bel_tot = ab_tot; for (uint g = 0u; g < NSG; ++g) s_bel_tot += ps_s[g];
+    \\  SD_BARRIER;
+    \\  if (v4) {
+    \\    for (uint j = tid * 4u; j + 3u < uint(V); j += uint(TG) * 4u) {
+    \\      const vec<T, 4> q = *(const device vec<T, 4>*)(row_x + j);
+    \\      { const float v = sushi_draw_val(float(q.x) * inv_t); if (v > -INFINITY && sd1_bin(m, v) == cut) { const uint sb = sd1_sub(m, v, cut); if (sb >= sub_lo && sb <= sub_hi) { ci2[at] = j + 0u; ck[at] = sushi_draw_key(v); ce2[at] = metal::precise::exp(v - m); ++at; } } }
+    \\      { const float v = sushi_draw_val(float(q.y) * inv_t); if (v > -INFINITY && sd1_bin(m, v) == cut) { const uint sb = sd1_sub(m, v, cut); if (sb >= sub_lo && sb <= sub_hi) { ci2[at] = j + 1u; ck[at] = sushi_draw_key(v); ce2[at] = metal::precise::exp(v - m); ++at; } } }
+    \\      { const float v = sushi_draw_val(float(q.z) * inv_t); if (v > -INFINITY && sd1_bin(m, v) == cut) { const uint sb = sd1_sub(m, v, cut); if (sb >= sub_lo && sb <= sub_hi) { ci2[at] = j + 2u; ck[at] = sushi_draw_key(v); ce2[at] = metal::precise::exp(v - m); ++at; } } }
+    \\      { const float v = sushi_draw_val(float(q.w) * inv_t); if (v > -INFINITY && sd1_bin(m, v) == cut) { const uint sb = sd1_sub(m, v, cut); if (sb >= sub_lo && sb <= sub_hi) { ci2[at] = j + 3u; ck[at] = sushi_draw_key(v); ce2[at] = metal::precise::exp(v - m); ++at; } } }
+    \\    }
+    \\    for (uint j = (uint(V) & ~3u) + tid; j < uint(V); j += uint(TG)) {
+    \\      const float v = sushi_draw_val(float(row_x[j]) * inv_t); if (v > -INFINITY && sd1_bin(m, v) == cut) { const uint sb = sd1_sub(m, v, cut); if (sb >= sub_lo && sb <= sub_hi) { ci2[at] = j; ck[at] = sushi_draw_key(v); ce2[at] = metal::precise::exp(v - m); ++at; } }
+    \\    }
+    \\  } else {
+    \\    for (uint j = tid; j < uint(V); j += uint(TG)) {
+    \\      const float v = sushi_draw_val(float(row_x[j]) * inv_t); if (v > -INFINITY && sd1_bin(m, v) == cut) { const uint sb = sd1_sub(m, v, cut); if (sb >= sub_lo && sb <= sub_hi) { ci2[at] = j; ck[at] = sushi_draw_key(v); ce2[at] = metal::precise::exp(v - m); ++at; } }
+    \\    }
+    \\  }
+    \\  SD_BARRIER;
+    \\  const bool have = tid < span_cnt;
+    \\  const uint it = have ? ci2[tid] : 0u;
+    \\  const uint kt = have ? ck[tid] : 0u;
+    \\  float above = 0.0f;
+    \\  if (have) for (uint q = 0u; q < span_cnt; ++q) {
+    \\    const uint kq = ck[q];
+    \\    if (kq > kt || (kq == kt && ci2[q] < it)) above += ce2[q];
+    \\  }
+    \\  if (have && s_bel_tot + above < pz && (!do_m || sushi_draw_unkey(kt) - m >= lmp)) {
+    \\    const float s = sushi_draw_unkey(kt) + sushi_draw_gumbel(it, key0, key1);
+    \\    if (s > best || (s == best && it < bi)) { best = s; bi = it; }
+    \\  }
+    \\  const float sb = metal::simd_max(best);
+    \\  const uint cand = metal::simd_min(best == sb ? bi : 0xFFFFFFFFu);
+    \\  if (lane == 0u) { ps_b[sg] = sb; ps_i[sg] = cand; }
+    \\  SD_BARRIER;
+    \\  if (tid == 0u) {
+    \\    float fb = -INFINITY; uint fi = 0xFFFFFFFFu;
+    \\    for (uint g = 0u; g < NSG; ++g) {
+    \\      const uint cg = ps_i[g];
+    \\      if (cg != 0xFFFFFFFFu && (fi == 0xFFFFFFFFu || ps_b[g] > fb || (ps_b[g] == fb && cg < fi))) { fb = ps_b[g]; fi = cg; }
+    \\    }
+    \\    if (fi == 0xFFFFFFFFu) { SD_FALLBACK(fi, row_x); }
+    \\    tok_out[0] = fi;
+    \\  }
+    \\  return;
+    \\}
+    \\// Rare >1024-way tie inside a 0.002-nat sub-bin: exact coalesced v4 tau radix fallback.
+    \\const uint top_k = 0u;
+    \\const bool do_k = false;
+    \\uint tau = 0u;
+    \\float above = 0.0f;
+    \\for (uint r = 0u; r < 7u; ++r) {
+    \\  const uint shift = SD_SHIFT(r), nb = SD_BINS(r), up = SD_UP(r);
+    \\  sushi_draw_masses bins = {};
+    \\  if (v4) {
+    \\    for (uint j = tid * 4u; j + 3u < uint(V); j += uint(TG) * 4u) {
+    \\      const vec<T, 4> q = *(const device vec<T, 4>*)(row_x + j);
+    \\      { const float v = sushi_draw_val(float(q.x) * inv_t); const uint k = sushi_draw_key(v); if (r == 0u || (k >> up) == (tau >> up)) bins[(k >> shift) & (nb - 1u)] += metal::precise::exp(v - m); }
+    \\      { const float v = sushi_draw_val(float(q.y) * inv_t); const uint k = sushi_draw_key(v); if (r == 0u || (k >> up) == (tau >> up)) bins[(k >> shift) & (nb - 1u)] += metal::precise::exp(v - m); }
+    \\      { const float v = sushi_draw_val(float(q.z) * inv_t); const uint k = sushi_draw_key(v); if (r == 0u || (k >> up) == (tau >> up)) bins[(k >> shift) & (nb - 1u)] += metal::precise::exp(v - m); }
+    \\      { const float v = sushi_draw_val(float(q.w) * inv_t); const uint k = sushi_draw_key(v); if (r == 0u || (k >> up) == (tau >> up)) bins[(k >> shift) & (nb - 1u)] += metal::precise::exp(v - m); }
+    \\    }
+    \\    for (uint j = (uint(V) & ~3u) + tid; j < uint(V); j += uint(TG)) {
+    \\      const float v = sushi_draw_val(float(row_x[j]) * inv_t); const uint k = sushi_draw_key(v); if (r == 0u || (k >> up) == (tau >> up)) bins[(k >> shift) & (nb - 1u)] += metal::precise::exp(v - m);
+    \\    }
+    \\  } else {
+    \\    for (uint j = tid; j < uint(V); j += uint(TG)) {
+    \\      const float v = sushi_draw_val(float(row_x[j]) * inv_t); const uint k = sushi_draw_key(v); if (r == 0u || (k >> up) == (tau >> up)) bins[(k >> shift) & (nb - 1u)] += metal::precise::exp(v - m);
+    \\    }
+    \\  }
+    \\  for (uint d = 0u; d < nb; ++d) { const float c = metal::simd_sum(bins[d]); if (lane == 0u) pf[sg][d] = c; }
+    \\  SD_BARRIER;
+    \\  if (sg == 0u) {
+    \\    float t = 0.0f;
+    \\    if (lane < nb) for (uint g = 0u; g < NSG; ++g) t += pf[g][nb - 1u - lane];
+    \\    const float exc = above + metal::simd_prefix_exclusive_sum(t);
+    \\    const uint sel = metal::min(metal::simd_min((lane < nb && exc + t >= pz) ? lane : 0xFFu), nb - 1u);
+    \\    above = metal::simd_sum(lane == sel ? exc : 0.0f);
+    \\    if (lane == 0u) { su[0] = nb - 1u - sel; sf[0] = above; }
+    \\  }
+    \\  SD_BARRIER;
+    \\  tau |= su[0] << shift;
+    \\}
+    \\const float s_gt = sf[0];
+    \\const float e_tau = metal::precise::exp(sushi_draw_unkey(tau) - m);
+    \\const uint STRIPE = (uint(V) + uint(TG) - 1u) / uint(TG);
+    \\const uint i0 = tid * STRIPE;
+    \\const uint n = i0 < uint(V) ? metal::min(STRIPE, uint(V) - i0) : 0u;
+    \\const device T* x = row_x + i0;
+    \\const uint kth = 0u, tk = 0u, base_k = 0u;
+    \\uint base_p = 0u;
+    \\SD_BASE(base_p, k == tau, false);
+    \\uint po = 0u;
+    \\float b2 = -INFINITY; uint bi2 = 0xFFFFFFFFu;
+    \\for (uint j = 0u; j < n; ++j) {
+    \\  const float v = SD_VAL(j); const uint k = sushi_draw_key(v);
+    \\  const bool keep = (k > tau || (k == tau && s_gt + float(base_p + po++) * e_tau < pz)) && (!do_m || v - m >= lmp);
+    \\  if (keep && v > -INFINITY) { const float s = v + sushi_draw_gumbel(i0 + j, key0, key1); if (s > b2) { b2 = s; bi2 = i0 + j; } }
+    \\}
+    \\const float sb = metal::simd_max(b2);
+    \\const uint cand = metal::simd_min(b2 == sb ? bi2 : 0xFFFFFFFFu);
+    \\if (lane == 0u) { ps_b[sg] = sb; ps_i[sg] = cand; }
+    \\SD_BARRIER;
+    \\if (tid == 0u) {
+    \\  float fb = -INFINITY; uint fi = 0xFFFFFFFFu;
+    \\  for (uint g = 0u; g < NSG; ++g) {
+    \\    const uint cg = ps_i[g];
+    \\    if (cg != 0xFFFFFFFFu && (fi == 0xFFFFFFFFu || ps_b[g] > fb || (ps_b[g] == fb && cg < fi))) { fb = ps_b[g]; fi = cg; }
+    \\  }
+    \\  if (fi == 0xFFFFFFFFu) { SD_FALLBACK(fi, row_x); }
+    \\  tok_out[0] = fi;
+    \\}
+;
+
+var sd1_kernels: [5]?mlx.mlx_fast_metal_kernel = @splat(null);
+var sd1_cfgs: [5][12]?Entry = @splat(@splat(null));
+
+fn getSd1Kernel(idx: usize, name: [:0]const u8, in_names: []const [*:0]const u8, out_names: []const [*:0]const u8, src: [:0]const u8) !mlx.mlx_fast_metal_kernel {
+    if (sd1_kernels[idx]) |k| return k;
+    const ins = mlx.mlx_vector_string_new_data(in_names.ptr, in_names.len);
+    defer _ = mlx.mlx_vector_string_free(ins);
+    const outs = mlx.mlx_vector_string_new_data(out_names.ptr, out_names.len);
+    defer _ = mlx.mlx_vector_string_free(outs);
+    const k = mlx.mlx_fast_metal_kernel_new(name, ins, outs, src, SD1_HEADER, true, false);
+    if (k.ctx == null) return error.MetalKernelCompileFailed;
+    sd1_kernels[idx] = k;
+    return k;
+}
+
+const OutSpec = struct { shape: []const c_int, dt: mlx.mlx_dtype };
+
+fn getSd1Cfg(idx: usize, key: Key, grid_x: c_int, tg_x: c_int, outs: []const OutSpec) !mlx.mlx_fast_metal_kernel_config {
+    for (sd1_cfgs[idx]) |item| if (item) |entry| if (std.meta.eql(key, entry.key)) return entry.value;
+    const cfg = mlx.mlx_fast_metal_kernel_config_new();
+    var retained = false;
+    defer if (!retained) {
+        _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
+    };
+    for (outs) |o| try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, o.shape.ptr, o.shape.len, o.dt));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, grid_x, 1, 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, tg_x, 1, 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "V", key.vocab));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "TG", tg_x));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "T", key.dtype));
+    for (&sd1_cfgs[idx]) |*item| if (item.* == null) {
+        item.* = .{ .key = key, .value = cfg };
+        retained = true;
+        break;
+    };
+    return cfg;
+}
+
+fn launchRows1(logits: Arr, vocab: c_int, dtype: mlx.mlx_dtype, fparams: Arr, uparams: Arr, key_arr: Arr, s: mlx.mlx_stream, tg: u32, own: bool) !Routed {
+    const key = Key{ .rows = 1, .vocab = vocab, .dtype = dtype, .own = own, .tg = tg };
+    const tg_i: c_int = @intCast(tg);
+    const k1 = try getSd1Kernel(0, "sushi_sd1_p1", &.{ "logits", "fparams", "uparams", "keys" }, &.{ "pm", "pi" }, SD1_P1_SOURCE);
+    const k2 = try getSd1Kernel(1, "sushi_sd1_p2", &.{ "logits", "fparams", "uparams", "pm" }, &.{ "gh", "gm", "gz" }, SD1_P2_SOURCE);
+    const k3 = try getSd1Kernel(2, "sushi_sd1_p3", &.{ "logits", "fparams", "uparams", "keys", "pm", "pi", "gh", "gm", "gz" }, &.{ "tok", "route_of", "meta" }, SD1_P3_SOURCE);
+    const k4 = try getSd1Kernel(3, "sushi_sd1_p4", &.{ "logits", "fparams", "uparams", "keys", "meta" }, &.{ "sub_c", "sub_f", "s_above", "pm_a", "pi_a" }, SD1_P4_SOURCE);
+    const k5 = try getSd1Kernel(4, "sushi_sd1_p5", &.{ "logits", "fparams", "uparams", "keys", "meta", "tok_in", "sub_c", "sub_f", "s_above", "pm_a", "pi_a" }, &.{"tok_out"}, SD1_P5_SOURCE);
+
+    const c1 = try getSd1Cfg(0, key, sd1_g * sd1_tg, sd1_tg, &.{ .{ .shape = &.{sd1_g}, .dt = .float32 }, .{ .shape = &.{sd1_g}, .dt = .uint32 } });
+    const c2 = try getSd1Cfg(1, key, sd1_g * sd1_tg, sd1_tg, &.{ .{ .shape = &.{sd1_g * sd1_nb}, .dt = .uint32 }, .{ .shape = &.{sd1_g * sd1_nb}, .dt = .uint32 }, .{ .shape = &.{sd1_g * 8}, .dt = .float32 } });
+    const c3 = try getSd1Cfg(2, key, tg_i, tg_i, &.{ .{ .shape = &.{1}, .dt = .uint32 }, .{ .shape = &.{1}, .dt = .uint32 }, .{ .shape = &.{4}, .dt = .uint32 } });
+    const c4 = try getSd1Cfg(3, key, sd1_g * sd1_tg, sd1_tg, &.{ .{ .shape = &.{sd1_g * sd1_sub}, .dt = .uint32 }, .{ .shape = &.{sd1_g * sd1_sub}, .dt = .uint32 }, .{ .shape = &.{sd1_g}, .dt = .float32 }, .{ .shape = &.{sd1_g}, .dt = .float32 }, .{ .shape = &.{sd1_g}, .dt = .uint32 } });
+    const c5 = try getSd1Cfg(4, key, tg_i, tg_i, &.{.{ .shape = &.{1}, .dt = .uint32 }});
+
+    const in1 = mlx.mlx_vector_array_new_data(&.{ logits, fparams, uparams, key_arr }, 4);
+    defer _ = mlx.mlx_vector_array_free(in1);
+    var out1 = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(out1);
+    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&out1, k1, in1, c1, s));
+    var pm = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(pm);
+    var pi = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(pi);
+    try mlx.check(mlx.mlx_vector_array_get(&pm, out1, 0));
+    try mlx.check(mlx.mlx_vector_array_get(&pi, out1, 1));
+
+    const in2 = mlx.mlx_vector_array_new_data(&.{ logits, fparams, uparams, pm }, 4);
+    defer _ = mlx.mlx_vector_array_free(in2);
+    var out2 = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(out2);
+    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&out2, k2, in2, c2, s));
+    var gh = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(gh);
+    var gm = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(gm);
+    var gz = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(gz);
+    try mlx.check(mlx.mlx_vector_array_get(&gh, out2, 0));
+    try mlx.check(mlx.mlx_vector_array_get(&gm, out2, 1));
+    try mlx.check(mlx.mlx_vector_array_get(&gz, out2, 2));
+
+    const in3 = mlx.mlx_vector_array_new_data(&.{ logits, fparams, uparams, key_arr, pm, pi, gh, gm, gz }, 9);
+    defer _ = mlx.mlx_vector_array_free(in3);
+    var out3 = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(out3);
+    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&out3, k3, in3, c3, s));
+    var tok3 = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(tok3);
+    var route = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(route);
+    var meta = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(meta);
+    try mlx.check(mlx.mlx_vector_array_get(&tok3, out3, 0));
+    try mlx.check(mlx.mlx_vector_array_get(&route, out3, 1));
+    try mlx.check(mlx.mlx_vector_array_get(&meta, out3, 2));
+
+    const in4 = mlx.mlx_vector_array_new_data(&.{ logits, fparams, uparams, key_arr, meta }, 5);
+    defer _ = mlx.mlx_vector_array_free(in4);
+    var out4 = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(out4);
+    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&out4, k4, in4, c4, s));
+    var sub_c = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(sub_c);
+    var sub_f = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(sub_f);
+    var s_above = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(s_above);
+    var pm_a = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(pm_a);
+    var pi_a = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(pi_a);
+    try mlx.check(mlx.mlx_vector_array_get(&sub_c, out4, 0));
+    try mlx.check(mlx.mlx_vector_array_get(&sub_f, out4, 1));
+    try mlx.check(mlx.mlx_vector_array_get(&s_above, out4, 2));
+    try mlx.check(mlx.mlx_vector_array_get(&pm_a, out4, 3));
+    try mlx.check(mlx.mlx_vector_array_get(&pi_a, out4, 4));
+
+    const in5 = mlx.mlx_vector_array_new_data(&.{ logits, fparams, uparams, key_arr, meta, tok3, sub_c, sub_f, s_above, pm_a, pi_a }, 11);
+    defer _ = mlx.mlx_vector_array_free(in5);
+    var out5 = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(out5);
+    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&out5, k5, in5, c5, s));
+    var tok_out = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(tok_out);
+    try mlx.check(mlx.mlx_vector_array_get(&tok_out, out5, 0));
+    return .{ .tok = tok_out, .route = route };
 }
 
 /// One-kernel GPU Leviathan speculative rejection sampling across `rows` verify rows.
