@@ -154,11 +154,7 @@ pub fn staticLedgerSsdIdleMem(config: *const model_mod.ModelConfig, requested: u
 /// each layer's token history (`l{d}.ple`, nine u32) and the file's headers.
 pub fn heldPointBytes(config: *const model_mod.ModelConfig) u64 {
     const layers: u64 = config.num_hidden_layers;
-    const ple_window: u64 = if (config.ple_layer_idx >= 0)
-        (@as(u64, config.ple_conv_kernel) -| 1) *| config.ngram_size *| config.hc_count *| config.hidden_size *| 2
-    else
-        0;
-    return config.ssmCheckpointBytes() +| ple_window +| config.qsaRingBytes() +| kv_disk_cache.FILE_OVERHEAD_BYTES +|
+    return config.ssmCheckpointBytes() +| config.pleCheckpointBytes() +| config.qsaRingBytes() +| kv_disk_cache.FILE_OVERHEAD_BYTES +|
         layers *| (5 *| kv_disk_cache.TENSOR_OVERHEAD_BYTES +| 36);
 }
 

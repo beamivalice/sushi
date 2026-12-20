@@ -1083,6 +1083,14 @@ pub const ModelConfig = struct {
         return linear_layers *| (state +| (conv *| conv_dim *| 2));
     }
 
+    /// Bytes of the per-position PLE conv window held in every SSM checkpoint when the model has a
+    /// PLE layer. Kept separate from `ssmCheckpointBytes()` so callers that already account for it
+    /// (e.g. `heldPointBytes`) do not double-count.
+    pub fn pleCheckpointBytes(self: *const ModelConfig) u64 {
+        if (self.ple_layer_idx < 0) return 0;
+        return (@as(u64, self.ple_conv_kernel) -| 1) *| self.ngram_size *| self.hc_count *| self.hidden_size *| 2;
+    }
+
     /// The one place that names the GatedDeltaNet state's storage dtype; the recurrence computes in f32 either way.
     /// Qwen's arm only: GLM's recurrent state is KDA, f32 by construction, and never reaches the GDN chain
     /// this speaks for.
