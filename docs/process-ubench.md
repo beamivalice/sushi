@@ -113,23 +113,6 @@ benches are marked (pack).
 | `dsv41.settle_redo` | a route-spec settle at layers 2 and 23: whole chain vs only the missed picks, with and without kept planes |
 | `dsv41.seg_ffn_decode` | cold-weight 40-layer decode FFN/attention entry kernels: `segFfnIn` vs `hcStageFastEx` vs `hcStageFast` vs 3 dispatches |
 | `dsv41.wo_pair` | attention output (`wo_a` G8 4096->1024, `wo_b` 8192->5120): the pair launch vs two launches |
-| `glm5.routed_t1` | GLM's one-row routed chain (E288, top-8, clamp 10, MCG w14) per phase: lane GEMVs vs cooperative one-row |
-| `glm5.verify_qmm` | verify-row projections per stored width: serial qmv rows, row-streaming kernel, row tiles |
-| `glm5.a6_trunk` | A6 g128 trunk projections at 2048 rows: qmm vs dequantize + dense NAX GEMM, with differing bf16 count |
-| `glm5.nax_arms` | NAX-shaped arms on this GPU's MLX kernels vs staged arms, with output distance |
-| `glm5.kda_prefill` | one synthetic T2048 KDA layer stage by stage, the whole reference layer and two GEMM probes |
-| `glm5.kda_post_fusion` | KDA norm-gate -> int8 before the affine GS=128 `o_proj`: unfused vs fused `postQuantAffine` + `qmatmulPreQuant` |
-| `glm5.mla_decode_attn` | one decode row's MLA attention as a dependent layer chain, cumulative stages |
-| `glm5.mla_chunk_attn` | sparse MLA attention of one short chunk on kv8: scalar, packed FP32, packed fused NAX, served |
-| `glm5.mla_chunk_stages` | a long chunk's index scores, top-512 selection and whole attention on kv8 |
-| `hy4.span_linears` | a layer's attention gate and `W_o` through trellis banks: one launch per span vs one over the chunk |
-| `hy4.attn_core` | one layer's attention core over a chunk ending at 32K keys: per-span op chain vs matrix-unit core, useful TFLOP/s |
-| `hy4.joined_decode` (pack) | resident joined decode, one prefilled state per request; stage breakdown and solo logit check |
-| `hy4.joined_shape` (pack) | resident 16-row joined forwards across request x width shapes (`16x1` .. `1x16`) |
-| `mimo2.global_decode_attn` | global-layer decode attention (64/4 heads, qk 192 / v 128) as a layer chain: dense SDPA, dequant, matmul2d, split-K |
-| `mimo2.prefill_attn` | one prefill chunk: global layer served vs pre-dequantized K/V; sliding ring band kernel vs SDPA (`--ref band`) |
-| `mimo2.fp8_gemv` | FP8 trunk linear at per-rank shapes: GEMV and tile vs bf16 and affine-8 |
-| `mimo2.vision_encode` (pack) | MiMo-ViT encode of one image on the real tower: ms and scratch peak |
 | `step5.attn_core` | GQA-16 D=192 sliding attention over SWA-512 keys: fused kernel (NAX/SIMD) vs stock ops |
 | `shared.exl3_decode_chain` | EXL3 decode chain at Flash-Next geometry: a rate vs n32, n48, n64, 1 to 4 rows |
 | `shared.exl3_grouped_decode` | decode chain at 1 to 8 rows with verify rows sharing expert reads |
@@ -140,10 +123,9 @@ benches are marked (pack).
 | `shared.exl3_row32_i8_bench` | row-16..32 dense STQ projection: BF16 M=16 x2 vs M=32 vs 3-pass, fused and prequant int8 |
 | `shared.exl3_trunk_rows` | DeepSeek-V4.1 and Flash-Next trunk linears by width over distinct banks vs NAX, indexed GEMV, mxfp8, affine-4, floor |
 | `shared.exl3_trunk_launches` | Flash-Next trellis trunk launches (K4, K6) vs affine-8 qmv per part and the one-tile NAX walk |
-| `shared.exl3_trunk_hy4` | Hy4-Flash K6 trunk launches: `hy4` (cast around the launch) vs `thru` (rounding in the launch), with and without the norm |
 | `shared.exl3_rate_groups` | rate-grouped Flash-Next MoE layer vs uniform n32 and masked `moeGroups`, decode rows and prefill chunks |
 | `shared.exl3_rate_groups_rows` | DeepSeek-V4.1 layer (384 experts, four PAIR1 groups) through the grouped prefill chain by rows per expert |
-| `shared.shared_expert_fold` | one MoE layer with the shared expert separate, folded into the routed launches, and absent (qwen4, glm5, dsv41) |
+| `shared.shared_expert_fold` | one MoE layer with the shared expert separate, folded into the routed launches, and absent (qwen4, dsv41) |
 | `shared.kernel_launch` | host us of one custom-kernel launch with a 1k or 32k header: apply alone, and apply plus share of one eval |
 | `shared.exl3_trunk_prefill` | one trunk projection at prefill width: sorted trellis GEMM and the billed path vs affine-8 and a dense bf16 ceiling |
 | `shared.read_bandwidth` | sustained streaming read of a 1, 8 or 16 GB buffer by coalesced 16-byte loads, GB/s |

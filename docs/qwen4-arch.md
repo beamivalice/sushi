@@ -134,28 +134,6 @@ affine/MXFP4 packs, and `--drafter` DFlash2 loads fall back to MLX via `qwen4_co
 - The n-gram hash uses the text config's EOS (`ngram_eos`) and enforces `MAX_NGRAM_VOCAB_BASE = 1 << 30` (plus signed `i64` row/offset bounds). `SUSHI_NGRAM_BF16_DIR=<hf checkpoint>` overrides any pack
   with the original BF16 n-gram table so `sushi kld compare` isolates PLE quantization cost.
 
-<a id="dflash2"></a>
-## DFlash2 drafter (opt-in; legacy MLX only)
-
-`incoai/Qwen3.8-Flash-Next-DFlash2` (Apache-2.0, 5 layers, block 8) drafts a block per round from five trunk taps via
-the generic `Generator.nextDflash` path. MTP is the default. **Sushi Cooler refuses `--drafter`**
-(`src/arch/flags.zig` `coolerRefusal` and `qwen4_cooler.coolerGap`), so DFlash2 requires opting out to legacy MLX via
-`--qwen-mlx-engine` or `qwen_cooler: false` (removed in Sushi 2.0). A drafter beside the pack is ignored unless
-`--drafter <dir>` is passed (and not disabled by `--no-drafter` / `enable_drafter: false`).
-
-- **Taps**: completed outputs of 0-based layers 5, 15, 25, 35, and 45, mean-pooled across the 4 HC streams
-  (`CaptureLayers.hc_mean`, 5 × 2560 features).
-- **Memory & billing**: loaded as A8 at load (no on-disk cache); `dflashRequestBytes` joins the request bill and
-  weights join the load bill (cutting streamed expert cache on streamed loads).
-- **Serving & verify**: all-sliding drafter (`sliding_serving`); target verifies `[t1, drafts]` in one forward with
-  per-position GDN capture and `ssmRollbackFromCapture` on partial accept (greedy output byte-identical to serial;
-  `tests/qwen4/test_dflash2_qwen.sh`). M-RoPE image/video requests work identically (drafter keeps 1-D sequential
-  positions over its sliding window).
-- **Adaptive rows & yield gate**: `dflash_policy.zig` selects verify width in `[--drafter-min-depth, --drafter-max-depth]`
-  (defaults 2..8) maximizing expected tokens per ladder ms. After 8 rounds, requests costing >5% more ms/token than
-  the context bucket's serial price (or missing `dflash_policy.breakEvenDrafts` at mean verified rows) drop to plain
-  ticks. See [qwen4-perf](qwen4-perf.md#dflash2) for why MTP remains default.
-
 <a id="context-extension-yarn"></a>
 ## Context extension (YaRN)
 

@@ -152,14 +152,11 @@ trip and the `[rows × 10, 2560]` f16 un-sort buffer — 210 MB at 4096 rows, 42
   launches, lifting M5 Ultra 4-row plain decode `155 → 172 tok/s` (+11%) and sampled MTP `154 → 168 tok/s`.
 
 <a id="host-cpu"></a>
-### Host CPU overhead (legacy MLX patch vs Cooler)
+### Host CPU overhead
 
-On legacy MLX (`STQ-2.75bpw`, M5 Max), one 1-row decode forward took 12.6 ms process CPU (7.7 ms on the inference
-thread) for 17.0 ms wall. The [host overhead patch](engine-mlx-gotchas.md#host-overhead) (one completion handler per CB,
-cached kernel source, lifted decode `MLX_MAX_MB_PER_BUFFER`) cut 1-row forward `16.96 → 15.48 ms` and CPU
-`12.6 → 7.1 ms` (154 → 39 CBs). Sushi Cooler eliminates MLX graph construction/encoding on served loads altogether.
+Sushi Cooler eliminates graph-construction and dynamic-encoding CPU overhead on served loads altogether (compared to the legacy MLX baseline of 12.6 ms process CPU per 1-row forward on M5 Max).
 
-## Speculative decoding: MTP, prompt lookup, coarse rerank, and DFlash2
+## Speculative decoding: MTP, prompt lookup, and coarse rerank
 
 <a id="mtp"></a>
 ### Native MTP baseline & verify cost scaling
@@ -222,21 +219,6 @@ Cooler A/B on M5 Ultra (`Qwen3.8-Flash-Next-Sushi-STQ-2bpw`, kv8, `--mtp --no-lo
 
 Fixed-depth `d = 3` draft chain dropped `2.64 → 2.21 ms/round` (-16.3% NAX) and `3.00 → 2.27 ms/round` (-24.3% non-NAX)
 with identical acceptance.
-
-<a id="dflash2"></a>
-### DFlash2 (`--drafter`, legacy MLX only) against MTP
-
-Cooler refuses `--drafter` ([qwen4-arch](qwen4-arch.md#dflash2)); DFlash2 requires `--qwen-mlx-engine` (removed in
-2.0). M5 Max, kv8, prefix cache off, decode tok/s:
-
-| rung | 2.6bpw MTP | 2.6bpw DFlash2 (2..8) | 4bpw MTP | 4bpw DFlash2 (2..8) |
-|---|---:|---:|---:|---:|
-| 4k / 16k / 64k / 128k | 92.0 / 88.3 / 79.4 / 71.3 | 97.9 / 106.0 / 87.3 / 76.0 | 95.8 / 94.2 / 80.6 / 73.0 | 98.7 / 93.8 / 83.6 / 71.0 |
-| novel prose / predictable | 81.4 / 135.3 | 83.4 / 157.4 | 87.0 / 146.3 | 77.8 (-11%) / 147.9 |
-
-- Adaptive rows (2..8) beat fixed 4 rows everywhere, winning +6–20% on 2.6bpw, but tying 4bpw and losing -11% on novel
-  prose because a DFlash2 round pays ~4–5 ms fixed overhead (drafter forward + head + context append) whereas MTP drafts
-  inside verify. That is why MTP stays the default.
 
 ## Hardware profiles & PLE residency
 
