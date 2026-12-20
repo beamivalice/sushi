@@ -5337,3 +5337,73 @@ test "fast6_dense: non-NAX BM_V=1 tg_book parity across bf16/f16/f32, bf16->f32,
         try testing.expect(cpuRelL2(ref, got) < tol);
     }
 }
+
+test "fast6_dense: non-NAX BM_V=1 NR2 parity across bf16/f16/f32, bf16->f32, and tail N >= 12288" {
+    try @import("tensor/api.zig").requireGpu();
+    const device = @import("sushi_device");
+    const was = mlx.engine.enabled;
+    mlx.engine.enabled = true;
+    defer test_support.restoreEngine(was);
+    const s = mlx.engine.stream();
+    const scope = mlx.engine.enter(s);
+    defer scope.end();
+
+    const dev_scope = device.withProfile(.from("applegpu_g13s", device.Os.parse("26.4"), false));
+    defer dev_scope.end();
+    try testing.expect(!nax_gate.verifyQmmNaxAvailable());
+
+    const resolve_cases = [_]struct { x_dt: custom.Dtype, y_dt: custom.Dtype }{
+        .{ .x_dt = .bfloat16, .y_dt = .bfloat16 },
+        .{ .x_dt = .bfloat16, .y_dt = .float32 },
+        .{ .x_dt = .float16, .y_dt = .float16 },
+        .{ .x_dt = .float32, .y_dt = .float32 },
+    };
+    for (resolve_cases) |rc| {
+        var resolved: custom.Resolved = undefined;
+        try testing.expect(custom.resolveSpecs(metallib_specs, "sushi_fast6_g1_gemv_bm1_nr2_w6a16", &.{
+            .{ .name = "x", .dtype = rc.x_dt },
+            .{ .name = "w", .dtype = .int32 },
+            .{ .name = "sc", .dtype = .float32 },
+        }, &.{rc.y_dt}, &.{
+            .{ .name = "T", .value = .{ .dtype = rc.x_dt } },
+        }, &resolved));
+    }
+
+    const al = testing.allocator;
+    const shapes = [_]struct { n: usize, k: usize, seed: u64 }{
+        .{ .n = 12288, .k = 1024, .seed = 0x9201 }, // N % 16 == 0, G = 8 (exercises g + 4 < G prefetch)
+        .{ .n = 12289, .k = 640, .seed = 0x9202 }, // odd N (N % 16 == 1, has_n1 = false on tail SG)
+        .{ .n = 12303, .k = 640, .seed = 0x9203 }, // N % 16 == 15 (odd tail on SG 7)
+    };
+    const dtypes = [_]struct { dt: mlx.mlx_dtype, out_dt: mlx.mlx_dtype }{
+        .{ .dt = .bfloat16, .out_dt = .bfloat16 },
+        .{ .dt = .bfloat16, .out_dt = .float32 },
+        .{ .dt = .float16, .out_dt = .float16 },
+        .{ .dt = .float32, .out_dt = .float32 },
+    };
+
+    for (shapes) |sh| {
+        const wt = try makeSyntheticFast6G1Weight(al, sh.n, sh.k, sh.seed);
+        defer wt.deinit(al);
+        for (dtypes, 0..) |d, di| {
+            const inp = try makeSyntheticInput(al, s, &.{ 1, @intCast(sh.k) }, d.dt, sh.seed + 17 + di);
+            defer {
+                _ = mlx.mlx_array_free(inp.arr);
+                al.free(inp.f32_host);
+            }
+            const y = if (d.dt == .bfloat16 and d.out_dt == .float32)
+                try linearF32Out(s, inp.arr, wt.w_arr, wt.sc_arr)
+            else
+                try linear(s, inp.arr, wt.w_arr, wt.sc_arr);
+            defer _ = mlx.mlx_array_free(y);
+            try testing.expectEqual(d.out_dt, mlx.mlx_array_dtype(y));
+            try testing.expectEqualSlices(c_int, &.{ 1, @intCast(sh.n) }, mlx.getShape(y));
+            const got = try test_support.evalToF32(al, y, sh.n, s);
+            defer al.free(got);
+            const ref = try cpuFast6G1RefRotated(al, inp.f32_host, wt, 1, d.dt);
+            defer al.free(ref);
+            const tol: f32 = if (d.out_dt == .bfloat16) 8.0e-3 else 1.5e-3;
+            try testing.expect(cpuRelL2(ref, got) < tol);
+        }
+    }
+}

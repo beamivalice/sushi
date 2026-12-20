@@ -638,17 +638,54 @@ fn warmMoeAndGdpPipelines(
     }
 }
 
-fn warmNonNaxLatePipelines(s: api.Stream, c: *const config.Config, fast6_head: bool) !void {
+fn isLargeFast6G1(lin: schema.DenseLin) bool {
+    if (lin.mode != .fast6_g1 or lin.weight.ctx == null) return false;
+    const sh = api.getShape(lin.weight);
+    return sh.len >= 1 and sh[0] >= 12288;
+}
+
+fn hasFast6G1LargeTrunk(bound: *const schema.ModelWeights) bool {
+    for (bound.blocks) |b| {
+        switch (b.attention) {
+            .gdp => |g| {
+                if (g.in_proj) |ip| if (isLargeFast6G1(ip)) return true;
+                for ([_]schema.DenseLin{ g.wq, g.wk, g.wv, g.wo, g.wo_gate, g.w_beta, g.w_decay }) |l| {
+                    if (isLargeFast6G1(l)) return true;
+                }
+            },
+            .dsa => |d| {
+                if (d.qkv_proj) |qkv| if (isLargeFast6G1(qkv)) return true;
+                for ([_]schema.DenseLin{ d.wq, d.wk, d.wv, d.wo, d.indexer.wq_b, d.indexer.wk, d.indexer.weights_proj }) |l| {
+                    if (isLargeFast6G1(l)) return true;
+                }
+            },
+        }
+        switch (b.ffn) {
+            .dense => |d| if (isLargeFast6G1(d.w1) or isLargeFast6G1(d.w2)) return true,
+            .moe => |m| if (isLargeFast6G1(m.shared_experts.w1) or isLargeFast6G1(m.shared_experts.w2) or isLargeFast6G1(m.routed_expert_up_proj) or isLargeFast6G1(m.routed_expert_down_proj)) return true,
+            .none => {},
+        }
+    }
+    if (bound.mtp) |mt| {
+        if (isLargeFast6G1(mt.linear)) return true;
+        if (mt.attention.qkv_proj) |qkv| if (isLargeFast6G1(qkv)) return true;
+        for ([_]schema.DenseLin{ mt.attention.wq, mt.attention.wk, mt.attention.wv, mt.attention.wo, mt.moe.shared_experts.w1, mt.moe.shared_experts.w2 }) |l| {
+            if (isLargeFast6G1(l)) return true;
+        }
+    }
+    return false;
+}
+
+fn warmNonNaxLatePipelines(s: api.Stream, c: *const config.Config, fast6_head: bool, fast6_large_trunk: bool) !void {
     const scope = api.enter(s);
     defer scope.end();
 
+    const fast6 = @import("../fast6_dense.zig");
+    const k_words: c_int = 26; // fast6_g1_tables.wordsForK(128)
     if (fast6_head) {
         const mlp = @import("mistral5_mlp.zig");
-        const fast6 = @import("../fast6_dense.zig");
-        // Dummy FAST6-G1 weight with N > 1024 so gemvG1W6A16 takes sushi_fast6_g1_gemv_w6a16
-        // (not the N <= 1024 split-K variant) for every verify/decode row width 1..rows_max,
-        // plus t=9 to warm the smat Y=f32 PSO.
-        const k_words: c_int = 26; // fast6_g1_tables.wordsForK(128)
+        // Dummy FAST6-G1 weight with N > 1024 so gemvG1W6A16 warms sushi_fast6_g1_gemv_bm1_w6a16 (t=1)
+        // and sushi_fast6_g1_gemv_w6a16 (t=2..rows_max) for smaller projections, plus t=9 to warm smat Y=f32.
         const dw = try api.zeros(&.{ 1032, k_words }, .int32);
         defer api.free(dw);
         const dsc = try api.zeros(&.{ 1, 1032 }, .float32);
@@ -662,7 +699,28 @@ fn warmNonNaxLatePipelines(s: api.Stream, c: *const config.Config, fast6_head: b
             try api.evalAll(&.{y});
         }
     }
-    try @import("../fast6_dense.zig").warmNonNaxGemmTile(s);
+    // Non-NAX t=1 with N >= 12288 routes to sushi_fast6_g1_gemv_bm1_nr2_w6a16; precompile
+    // Y=f32 (LM head) and/or Y=bf16 (large trunk projections such as Nano 12288/18528, Flash 22528/30880).
+    const warm_large_head = fast6_head and c.vocab_size >= 12288;
+    if (warm_large_head or fast6_large_trunk) {
+        const dw = try api.zeros(&.{ 12288, k_words }, .int32);
+        defer api.free(dw);
+        const dsc = try api.zeros(&.{ 1, 12288 }, .float32);
+        defer api.free(dsc);
+        const x = try api.zeros(&.{ 1, 128 }, .bfloat16);
+        defer api.free(x);
+        if (warm_large_head) {
+            const y_f32 = try fast6.linearF32Out(s, x, dw, dsc);
+            defer api.free(y_f32);
+            try api.evalAll(&.{y_f32});
+        }
+        if (fast6_large_trunk) {
+            const y_bf = try fast6.linear(s, x, dw, dsc);
+            defer api.free(y_bf);
+            try api.evalAll(&.{y_bf});
+        }
+    }
+    try fast6.warmNonNaxGemmTile(s);
 
     var trunk_heads: u32 = 0;
     for (c.layerSlice()) |l| {
@@ -843,7 +901,7 @@ pub const Model = struct {
             if (has_g17) {
                 if (bound.output.mode == .fast6_g1) try warmFast6NaxPipelines(s, c.dim);
             } else {
-                try warmNonNaxLatePipelines(s, &c, bound.output.mode == .fast6_g1);
+                try warmNonNaxLatePipelines(s, &c, bound.output.mode == .fast6_g1, hasFast6G1LargeTrunk(&bound));
             }
             try warmMoeAndGdpPipelines(s, &c, &bound, has_g17, kv_off != null);
             if (kv_off) |rt| try rt.warmKernels(s);
@@ -2289,4 +2347,43 @@ test "mistral5 RaggedWarmKey deduplicates identical FC shapes and respects capac
     }
     try std.testing.expectEqual(@as(usize, config.max_blocks + 1), full_count);
     try std.testing.expect(full_count > 64);
+}
+
+test "mistral5 warmNonNaxLatePipelines precompiles FAST6-G1 bm1_nr2 with zero late compiles" {
+    try api.requireGpu();
+    const device = @import("sushi_device");
+    const was = api.engine.enabled;
+    api.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was);
+    const s = api.stream();
+    const scope = api.enter(s);
+    defer scope.end();
+
+    const dev_scope = device.withProfile(device.simdOnly());
+    defer dev_scope.end();
+
+    const a = std.testing.allocator;
+    var c = try config.Config.parseParamsJson(a, @import("mistral5_fixtures.zig").config);
+    defer c.deinit(a);
+    c.n_blocks = 0;
+    c.n_sublayers = 0;
+    c.vocab_size = 12288;
+
+    try warmNonNaxLatePipelines(s, &c, true, true);
+
+    const fast6 = @import("../fast6_dense.zig");
+    const dw = try api.zeros(&.{ 12288, 26 }, .int32);
+    defer api.free(dw);
+    const dsc = try api.zeros(&.{ 1, 12288 }, .float32);
+    defer api.free(dsc);
+    const x = try api.zeros(&.{ 1, 128 }, .bfloat16);
+    defer api.free(x);
+
+    const before = api.engine.pipelinesMade().count;
+    const y_f32 = try fast6.linearF32Out(s, x, dw, dsc);
+    defer api.free(y_f32);
+    const y_bf = try fast6.linear(s, x, dw, dsc);
+    defer api.free(y_bf);
+    try api.evalAll(&.{ y_f32, y_bf });
+    try std.testing.expectEqual(before, api.engine.pipelinesMade().count);
 }
