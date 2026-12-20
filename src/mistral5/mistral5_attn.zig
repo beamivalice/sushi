@@ -952,7 +952,7 @@ pub fn writeKvBatch(k: A, v: A, caches: []const A, kv_meta: A, fp8: bool) !void 
     try api.launchInPlace(try mlp.kernel(specs[9]), &.{ k, v, kv_meta }, &cfg, &dsts);
 }
 
-/// Write K/V for a wave of 2..8 resident requests in one dispatch, then batch contiguous
+/// Write K/V for a wave of 1..8 resident requests in one dispatch, then batch contiguous
 /// attention runs (`split_batch` + shared `reduce`, or `single_batch`) directly into `out`.
 pub fn attentionWave(
     q: A,
@@ -966,7 +966,7 @@ pub fn attentionWave(
     out: A,
     row_off: c_int,
 ) !void {
-    if (caches.len < 2 or caches.len > batch_wave or positions.len != caches.len or row_counts.len != caches.len or picks.len != caches.len) return error.TensorShape;
+    if (caches.len == 0 or caches.len > batch_wave or positions.len != caches.len or row_counts.len != caches.len or picks.len != caches.len) return error.TensorShape;
     const qv = try validateQuery(q);
     const out_dims = api.getShape(out);
     if (out_dims.len != 2 or out_dims[1] != qv.n_heads * 256 or api.dtype(out) != .bfloat16 or row_off < 0 or row_off > out_dims[0] - qv.t) return error.TensorShape;
@@ -989,19 +989,20 @@ pub fn attentionWave(
     try mlp.check(k, .bfloat16, &.{ qv.t, 256 });
     try mlp.check(v, .bfloat16, &.{ qv.t, 256 });
     try mlp.check(kv_meta, .int32, &.{qv.t * 2});
+    if (caches.len == 1) return attentionInto(q, k, v, caches[0], positions[0], picks[0], out, row_off);
     try writeKvBatch(k, v, caches, kv_meta, fp8);
 
     const view = @import("mistral5_model.zig").rows;
     const nax = @import("sushi_device").current().has(.matrix_g17);
-    const Mode = enum { single, mma, split };
+    const Mode = enum { single, isolated, split };
     var modes: [batch_wave]Mode = undefined;
     for (0..caches.len) |i| {
         const t_i = row_counts[i];
         const p0 = positions[i];
         modes[i] = if (nax and @rem(qv.n_heads, 16) == 0 and t_i >= 16)
-            .mma
-        else if (@rem(qv.n_heads, 16) == 0 and t_i < 16 and p0 + t_i >= 256)
-            .split
+            .isolated
+        else if (usesSplit(t_i, qv.n_heads, p0))
+            (if (p0 < 255) .isolated else .split)
         else
             .single;
     }
@@ -1010,7 +1011,7 @@ pub fn attentionWave(
     while (i < caches.len) {
         const mode = modes[i];
         var j = i + 1;
-        if (mode != .mma) {
+        if (mode != .isolated) {
             while (j < caches.len and modes[j] == mode) : (j += 1) {}
         }
         const run_len = j - i;
@@ -1026,8 +1027,7 @@ pub fn attentionWave(
             const p0 = positions[i];
             const start = try api.newData(&p0, &.{1}, .int32);
             defer api.free(start);
-            const inputs = [_]A{ q_run, caches[i], picks[i] orelse start, start };
-            api.free(try dispatchAttention(1, &inputs, run_rows, qv.n_heads, fp8, p0, dst_run));
+            api.free(try dispatchCausal(false, q_run, caches[i], api.none, picks[i], start, .{p0}, run_rows, qv.n_heads, fp8, dst_run));
         } else {
             const meta_len = @as(usize, @intCast(run_rows)) * 4;
             const meta_buf = try std.heap.c_allocator.alloc(i32, meta_len);
@@ -1126,14 +1126,62 @@ fn dispatchAttention(comptime spec_base: usize, inputs: []const A, t: c_int, n_h
     }
 }
 
+// Match single-token precision on each side of the first split row. KV and the
+// page LUT stay absolute, while queries, explicit IDs and destinations are row-local.
+fn dispatchCausal(
+    comptime slab: bool,
+    q: A,
+    cache: A,
+    page_lut: A,
+    ids: ?A,
+    meta: A,
+    meta_v: [if (slab) 5 else 1]i32,
+    t: c_int,
+    n_heads: c_int,
+    fp8: bool,
+    dst: A,
+) !A {
+    const p0 = meta_v[0];
+    const spec_base = if (slab) 6 else 1;
+    if (p0 >= 255 or !usesSplit(t, n_heads, p0)) {
+        const inputs = if (slab) [_]A{ q, cache, page_lut, ids orelse meta, meta } else [_]A{ q, cache, ids orelse meta, meta };
+        return dispatchAttention(spec_base, &inputs, t, n_heads, fp8, p0, dst);
+    }
+
+    if (dst.ctx != null) try mlp.check(dst, .bfloat16, &.{ t, n_heads * 256 });
+    const t_lo: c_int = 255 - p0;
+    const t_hi: c_int = t - t_lo;
+    var hi = meta_v;
+    hi[0] = 255;
+    const meta_hi = try api.newData(&hi, &.{hi.len}, .int32);
+    defer api.free(meta_hi);
+
+    const rows = @import("mistral5_model.zig").rows;
+    var parts = [_]A{ api.none, api.none };
+    defer for (parts) |part| api.free(part);
+    for ([_]c_int{ t_lo, t_hi }, [_]A{ meta, meta_hi }, 0..) |count, start, i| {
+        const off: usize = if (i == 0) 0 else @intCast(t_lo);
+        const end = off + @as(usize, @intCast(count));
+        const query = try rows(q, off, end);
+        defer api.free(query);
+        const picks = if (ids) |a| try rows(a, off, end) else api.none;
+        defer api.free(picks);
+        const out = if (dst.ctx != null) try rows(dst, off, end) else api.none;
+        defer api.free(out);
+        const indices = if (ids != null) picks else start;
+        const inputs = if (slab) [_]A{ query, cache, page_lut, indices, start } else [_]A{ query, cache, indices, start };
+        parts[i] = try dispatchAttention(spec_base, &inputs, count, n_heads, fp8, if (i == 0) p0 else hi[0], out);
+    }
+    return if (dst.ctx != null) api.retain(dst) else api.concat(&parts, 0);
+}
+
 fn attentionImpl(q: A, k: A, v: A, cache: A, p0: c_int, picks: ?A, dst: A) !A {
     const qv = try validateQuery(q);
     if (picks) |ids| try mlp.check(ids, .int32, &.{ qv.t, idx.topk }) else if (p0 > idx.topk - qv.t) return error.MissingIndices;
     const start = try writeKvStart(k, v, cache, p0, qv.t);
     defer api.free(start);
     const fp8 = api.getShape(cache)[1] == fp8_row_bytes;
-    const inputs = [_]A{ q, cache, picks orelse start, start };
-    return dispatchAttention(1, &inputs, qv.t, qv.n_heads, fp8, p0, dst);
+    return dispatchCausal(false, q, cache, api.none, picks, start, .{p0}, qv.t, qv.n_heads, fp8, dst);
 }
 
 fn reduceConfig(cfg: *api.KernelConfig, t: c_int, n_heads: c_int) !void {
@@ -1142,9 +1190,13 @@ fn reduceConfig(cfg: *api.KernelConfig, t: c_int, n_heads: c_int) !void {
     try cfg.addTemplate("N_HEADS", .{ .int = n_heads });
 }
 
+fn usesSplit(t: c_int, n_heads: c_int, p0: c_int) bool {
+    return @rem(n_heads, 16) == 0 and t < 16 and p0 + t >= 256;
+}
+
 fn attentionConfig(cfg: *api.KernelConfig, t: c_int, n_heads: c_int, fp8: bool, p0: c_int, nax: bool) !usize {
     const mma = nax and @rem(n_heads, 16) == 0 and t >= 16;
-    const split = @rem(n_heads, 16) == 0 and t < 16 and p0 + t >= 256;
+    const split = usesSplit(t, n_heads, p0);
     if (split) {
         const splits: c_int = 16;
         // Keep max 2 heads per threadgroup so register pressure stays low for high occupancy.
@@ -1194,8 +1246,7 @@ pub fn attentionSlab(q: A, slab_pool: A, page_lut: A, ids: ?A, p0: c_int, mode: 
     const meta_v = [_]i32{ p0, mode, lut_off, max_pages, n_slabs };
     const meta_arr = try api.newData(&meta_v, &.{meta_v.len}, .int32);
     defer api.free(meta_arr);
-    const inputs = [_]A{ q, slab_pool, page_lut, ids orelse meta_arr, meta_arr };
-    return dispatchAttention(6, &inputs, qv.t, qv.n_heads, fp8, p0, dst);
+    return dispatchCausal(true, q, slab_pool, page_lut, ids, meta_arr, meta_v, qv.t, qv.n_heads, fp8, dst);
 }
 
 /// Pre-compiles and warms every paged KV-offload Metal pipeline for `n_heads` and active KV precisions
@@ -1836,4 +1887,120 @@ test "mistral5_attn attentionWave matches serial attention across mixed single, 
     for (0..4) |s_idx| {
         try std.testing.expectEqualSlices(u8, try api.data(u8, caches_ser[s_idx]), try api.data(u8, caches_wave[s_idx]));
     }
+}
+
+test "mistral5_attn: bit-identical causal rows across p0=254 t=1..4 boundary (dense, slab and wave)" {
+    try api.requireGpu();
+    const was = api.engine.enabled;
+    api.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was);
+    const scope = api.enter(api.stream());
+    defer scope.end();
+
+    const width = 16 * 256;
+    const rows = @import("mistral5_model.zig").rows;
+    // exp(-18) rounds to zero in the half softmax weights but survives the split reduction.
+    var queries: [4 * width]u16 = @splat(0);
+    queries[0] = 0x4180; // BF16 16
+    const q = try api.newData(&queries, &.{ 4, width }, .bfloat16);
+    defer api.free(q);
+    const kv = try api.zeros(&.{ 4, 256 }, .bfloat16);
+    defer api.free(kv);
+    var k: [256]f32 = @splat(0);
+    var v: [256]f32 = @splat(0);
+    k[0] = -18;
+    v[0] = 1;
+    const first = packRef(&k, &v);
+    var cache_bytes: [258 * fp8_row_bytes]u8 = @splat(0);
+    @memcpy(cache_bytes[0..fp8_row_bytes], std.mem.asBytes(&first));
+    const cache = try api.newData(&cache_bytes, &.{ 258, fp8_row_bytes }, .uint8);
+    defer api.free(cache);
+    const pages = [_]i32{ 0, 1, 2, 3, 4, 5, 6, 7, 8 };
+    var pool_bytes: [pages.len * 16384]u8 = @splat(0);
+    @memcpy(pool_bytes[0..fp8_row_bytes], std.mem.asBytes(&first));
+    const pool = try api.newData(&pool_bytes, &.{ pages.len, 16384 }, .uint8);
+    defer api.free(pool);
+    const lut = try api.newData(&pages, &.{pages.len}, .int32);
+    defer api.free(lut);
+
+    var expected: [4 * width]u16 = undefined;
+    for (0..4) |i| {
+        const query = try rows(q, i, i + 1);
+        defer api.free(query);
+        const pair = try rows(kv, i, i + 1);
+        defer api.free(pair);
+        const pos: c_int = @intCast(254 + i);
+        const dense = try attention(query, pair, pair, cache, pos, null);
+        defer api.free(dense);
+        const slab = try attentionSlab(query, pool, lut, null, pos, 0, 0, pages.len, pages.len, true, api.none);
+        defer api.free(slab);
+        const row = expected[i * width ..][0..width];
+        @memcpy(row, try api.data(u16, dense));
+        try std.testing.expectEqualSlices(u16, row, try api.data(u16, slab));
+    }
+    // Two split slots precede the boundary slot, forcing a nonzero query and output offset.
+    const left = try api.newData(&cache_bytes, &.{ 258, fp8_row_bytes }, .uint8);
+    defer api.free(left);
+    const right = try api.newData(&cache_bytes, &.{ 258, fp8_row_bytes }, .uint8);
+    defer api.free(right);
+    const prefix = try rows(q, 1, 3);
+    defer api.free(prefix);
+    const wave_q = try api.concat(&.{ prefix, q }, 0);
+    defer api.free(wave_q);
+    const wave_kv = try api.zeros(&.{ 6, 256 }, .bfloat16);
+    defer api.free(wave_kv);
+    const meta = [_]i32{ 0, 255, 1, 256, 2, 254, 2, 255, 2, 256, 2, 257 };
+    for (1..5) |t| {
+        const query = try rows(q, 0, t);
+        defer api.free(query);
+        const pair = try rows(kv, 0, t);
+        defer api.free(pair);
+        const count: c_int = @intCast(t);
+        const single = try api.zeros(&.{ count, width }, .bfloat16);
+        defer api.free(single);
+        const single_rows = [_]i32{ 0, 254, 0, 255, 0, 256, 0, 257 };
+        const single_meta = try api.newData(&single_rows, &.{count * 2}, .int32);
+        defer api.free(single_meta);
+        try attentionWave(query, pair, pair, &.{cache}, &.{254}, &.{count}, &.{null}, single_meta, single, 0);
+        try std.testing.expectEqualSlices(u16, expected[0 .. t * width], try api.data(u16, single));
+
+        const qs = try rows(wave_q, 0, t + 2);
+        defer api.free(qs);
+        const pairs = try rows(wave_kv, 0, t + 2);
+        defer api.free(pairs);
+        const kv_meta = try api.newData(&meta, &.{(count + 2) * 2}, .int32);
+        defer api.free(kv_meta);
+        const mixed = try api.zeros(&.{ count + 3, width }, .bfloat16);
+        defer api.free(mixed);
+        const picks = try api.zeros(&.{ count, idx.topk }, .int32);
+        defer api.free(picks);
+        try attentionWave(qs, pairs, pairs, &.{ left, right, cache }, &.{ 255, 256, 254 }, &.{ 1, 1, count }, &.{ null, null, picks }, kv_meta, mixed, 1);
+        const result = try api.data(u16, mixed);
+        try std.testing.expectEqualSlices(u16, expected[width .. 3 * width], result[width .. 3 * width]);
+        try std.testing.expectEqualSlices(u16, expected[0 .. t * width], result[3 * width ..]);
+
+        if (t != 2 and t != 4) continue;
+        const dense = try attention(query, pair, pair, cache, 254, null);
+        defer api.free(dense);
+        const slab = try attentionSlab(query, pool, lut, null, 254, 0, 0, pages.len, pages.len, true, api.none);
+        defer api.free(slab);
+        try std.testing.expectEqualSlices(u16, expected[0 .. t * width], try api.data(u16, dense));
+        try std.testing.expectEqualSlices(u16, expected[0 .. t * width], try api.data(u16, slab));
+    }
+
+    // Reverse each causal list so reusing the prefix IDs drops the suffix's last pick.
+    var packed_ids: [4][idx.topk]i32 = @splat(@splat(-1));
+    for (&packed_ids, 0..) |*list, i| {
+        for (0..255 + i) |j| {
+            const logical = 254 + i - j;
+            list[j] = @intCast((logical / 31) * 32 + logical % 31);
+        }
+    }
+    const ids = try api.newData(&packed_ids, &.{ 4, idx.topk }, .int32);
+    defer api.free(ids);
+    const dst = try api.zeros(&.{ 4, width }, .bfloat16);
+    defer api.free(dst);
+    const joined = try attentionSlab(q, pool, lut, ids, 254, 1, 0, pages.len, pages.len, true, dst);
+    defer api.free(joined);
+    try std.testing.expectEqualSlices(u16, &expected, try api.data(u16, dst));
 }

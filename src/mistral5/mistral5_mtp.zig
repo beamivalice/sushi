@@ -60,11 +60,21 @@ pub fn exactVerifyRowsFor(is_pair1: bool, has_g17: bool, max_h: usize) usize {
     return max_rows;
 }
 
+// G17 uses INT8 for sorted ragged routes. Stay below both triggers in needsSort.
+pub fn exactLosslessRowsG17(nax_min_rows: usize, top_k: usize) usize {
+    return @min(max_rows, nax_min_rows -| 1, 512 / @max(top_k, 1));
+}
+
 pub fn exactVerifyRows(xfm: *const Trunk) usize {
     const c = if (xfm.config.mistral5) |*cfg| cfg else return max_rows;
     const is_pair1 = @import("mistral5_bill.zig").isPair1(c);
     const has_g17 = @import("sushi_device").current().has(.matrix_g17);
-    return exactVerifyRowsFor(is_pair1, has_g17, c.moe.expert_hidden_dim);
+    var limit = exactVerifyRowsFor(is_pair1, has_g17, c.moe.expert_hidden_dim);
+    if (has_g17 and c.pack != null and (!is_pair1 or c.hybridProbe())) {
+        const lossless = @import("mistral5_lossless_kernels.zig");
+        limit = @min(limit, exactLosslessRowsG17(@intCast(lossless.naxMinRows()), c.moe.top_k));
+    }
+    return limit;
 }
 
 pub fn stageBlock(xfm: *const Trunk) u32 {

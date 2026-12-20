@@ -47,12 +47,14 @@ const scalar = [_]mlp.custom.KernelSpec{
         .source =
         \\const uint v=threadgroup_position_in_grid.x, l=thread_index_in_simdgroup;
         \\const uint d=w_shape[1], n=w_shape[0];
+        \\const device int8_t* weight_row=w+size_t(v)*size_t(d);
+        \\device uint* out_codes=codes+size_t(v)*size_t(d/32);
         \\float sum=0.f;
         \\for(uint j=0;j<d/32;j++){
-        \\    float z=float(w[v*d+32*j+l])*float(sc[(j/4)*n+v]);
+        \\    float z=float(weight_row[32*j+l])*float(sc[size_t(j/4)*size_t(n)+size_t(v)]);
         \\    sum+=abs(z);
         \\    uint word=uint(static_cast<simd_vote::vote_t>(simd_ballot(z>=0.f)));
-        \\    if(l==0) codes[v*(d/32)+j]=word;
+        \\    if(l==0) out_codes[j]=word;
         \\}
         \\float mean=simd_sum(sum)/float(d);
         \\if(l==0) scales[v]=half(mean);
@@ -194,14 +196,15 @@ const scalar = [_]mlp.custom.KernelSpec{
         .source =
         \\const uint i=threadgroup_position_in_grid.x*4+simdgroup_index_in_threadgroup;
         \\const uint l=thread_index_in_simdgroup, v=ids[i], d=w_shape[1];
+        \\const device int8_t* weight_row=w+size_t(v)*size_t(d);
         \\float acc=0.f;
         \\for(uint j=l*16;j<d;j+=512){
-        \\    const device char4* p=(const device char4*)(w+v*d+j);
+        \\    const device char4* p=(const device char4*)(weight_row+j);
         \\    const device bfloat4* a=(const device bfloat4*)(x+j);
         \\    float z=0.f;
         \\    #pragma unroll
         \\    for(uint k=0;k<4;k++) z+=dot(float4(a[k]),float4(p[k]));
-        \\    acc=fma(z,float(sc[(j/128)*uint(w_shape[0])+v]),acc);
+        \\    acc=fma(z,float(sc[size_t(j/128)*size_t(w_shape[0])+size_t(v)]),acc);
         \\}
         \\float score=simd_sum(acc);
         \\if(l==0) scores[i]=score;
@@ -230,6 +233,7 @@ const build_g1: mlp.custom.KernelSpec = .{
     \\const uint v=threadgroup_position_in_grid.x, lane=thread_index_in_simdgroup;
     \\const device uint* row=(const device uint*)(w+size_t(v)*w_shape[1]);
     \\const device ushort* meta=(const device ushort*)(row+24*G);
+    \\device uint* out_codes=codes+size_t(v)*4u*size_t(G);
     \\float sum=0.f;
     \\for(uint j=lane;j<4u*G;j+=32){
     \\    const uint g=j/4;
@@ -246,7 +250,7 @@ const build_g1: mlp.custom.KernelSpec = .{
     \\            for(uint i=0;i<4;i++) bits|=uint(z[i]>=0.f)<<(16*part+4*k+i);
     \\        }
     \\    }
-    \\    codes[v*4*G+j]=bits;
+    \\    out_codes[j]=bits;
     \\}
     \\float mean=simd_sum(sum)/float(128*G);
     \\if(lane==0) scales[v]=half(mean);
@@ -265,6 +269,7 @@ const build_bf16: mlp.custom.KernelSpec = .{
     \\const ushort l=thread_index_in_simdgroup;
     \\const uint d=w_shape[1];
     \\const device bfloat16_t* row=w+size_t(v)*d;
+    \\device uint* out_codes=codes+size_t(v)*size_t(d/32);
     \\float sum=0.f;
     \\for(uint j=0;j<d;j+=128){
     \\    const uint col=j+4*l;
@@ -274,7 +279,7 @@ const build_bf16: mlp.custom.KernelSpec = .{
     \\    bits|=simd_shuffle_xor(bits,ushort(1));
     \\    bits|=simd_shuffle_xor(bits,ushort(2));
     \\    bits|=simd_shuffle_xor(bits,ushort(4));
-    \\    if((l&7)==0) codes[size_t(v)*(d/32)+col/32]=bits;
+    \\    if((l&7)==0) out_codes[col/32]=bits;
     \\}
     \\float mean=simd_sum(sum)/float(d);
     \\if(l==0) scales[v]=half(mean);
@@ -410,9 +415,9 @@ pub const specs = scalar ++ [_]mlp.custom.KernelSpec{
         .params = &.{},
         .source =
         \\const uint row=threadgroup_position_in_grid.y;
-        \\x+=row*uint(w_shape[1]);
-        \\ids+=row*uint(ids_shape[1]);
-        \\scores+=row*uint(ids_shape[1]);
+        \\x+=size_t(row)*size_t(w_shape[1]);
+        \\ids+=size_t(row)*size_t(ids_shape[1]);
+        \\scores+=size_t(row)*size_t(ids_shape[1]);
         ++ "\n" ++ scalar[2].source,
     },
     .{
