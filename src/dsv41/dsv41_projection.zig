@@ -22,7 +22,7 @@ const DirEntry = struct {
     arr: A = .{ .ctx = null },
 };
 
-threadlocal var dir_cache: [2][4]DirEntry = @splat(@splat(.{}));
+threadlocal var dir_cache: [2][8]DirEntry = @splat(@splat(.{}));
 threadlocal var dir_cache_next: [2]usize = .{ 0, 0 };
 
 /// Frees side `side`'s cached direction arrays (0 = MLX, 1 = Cooler engine).
@@ -144,22 +144,26 @@ fn sameActive(a: ?Active, b: ?Active) bool {
     return x.hash == y.hash and x.profile_idx == y.profile_idx and x.strength == y.strength and x.direction.ptr == y.direction.ptr and x.direction.len == y.direction.len;
 }
 
-pub fn project(sc: *Scope, y: A, active: Active) !A {
-    const sh = mlx.getShape(y);
-    if (sh.len == 0 or sh[sh.len - 1] < 0 or @as(usize, @intCast(sh[sh.len - 1])) != active.direction.len)
-        return error.Dsv41ProjectionShape;
-    const dir = try directionArray(sc, active);
+fn projectWithDir(sc: *Scope, y: A, dir: A, strength: f32) !A {
     const dt = mlx.mlx_array_dtype(y);
     const kernel_ok = mlx.streamIsGpu(sc.s) and
         (dt == .bfloat16 or dt == .float16 or dt == .float32) and
         (!mlx.engine.isStream(sc.s) or ablProjReady(dt));
     if (kernel_ok) {
-        return kernels.ablProject(sc, y, dir, active.strength);
+        return kernels.ablProject(sc, y, dir, strength);
     }
     const x = try sc.astype(y, .float32);
     const dot = try sc.matmul(x, try sc.expand(dir, 1));
-    const delta = try sc.mul(try sc.mul(dot, try sc.f(active.strength)), dir);
+    const delta = try sc.mul(try sc.mul(dot, try sc.f(strength)), dir);
     return sc.astype(try sc.sub(x, delta), dt);
+}
+
+pub fn project(sc: *Scope, y: A, active: Active) !A {
+    const sh = mlx.getShape(y);
+    if (sh.len == 0 or sh[sh.len - 1] < 0 or @as(usize, @intCast(sh[sh.len - 1])) != active.direction.len)
+        return error.Dsv41ProjectionShape;
+    const dir = try directionArray(sc, active);
+    return projectWithDir(sc, y, dir, active.strength);
 }
 
 pub fn write(sc: *Scope, y: A, scalar: ?Active) !A {
@@ -181,12 +185,46 @@ pub fn write(sc: *Scope, y: A, scalar: ?Active) !A {
         }
     }
     if (uniform) return if (first) |a| project(sc, y, a) else y;
+    const dim: usize = if (sh.len > 0 and sh[sh.len - 1] >= 0) @intCast(sh[sh.len - 1]) else return error.Dsv41ProjectionShape;
+    const LocalDir = struct { ptr: usize, len: usize, hash: u64, arr: A };
+    var local_dirs: [8]LocalDir = undefined;
+    var local_n: usize = 0;
     var slices: [max_slots]A = undefined;
+    var slice_n: usize = 0;
     var row: usize = 0;
-    for (spans, slices[0..spans.len]) |span, *dst| {
-        const slice = try sc.slice(y, 0, row, row + span.rows);
-        dst.* = if (span.active) |a| try project(sc, slice, a) else slice;
-        row += span.rows;
+    var i: usize = 0;
+    while (i < spans.len) {
+        const cur = spans[i].active;
+        var run_rows = spans[i].rows;
+        i += 1;
+        while (i < spans.len and sameActive(cur, spans[i].active)) : (i += 1) {
+            run_rows += spans[i].rows;
+        }
+        const slice = try sc.slice(y, 0, row, row + run_rows);
+        if (cur) |a| {
+            if (dim != a.direction.len) return error.Dsv41ProjectionShape;
+            const ptr = @intFromPtr(a.direction.ptr);
+            var dir_opt: ?A = null;
+            for (local_dirs[0..local_n]) |ld| {
+                if (ld.ptr == ptr and ld.len == a.direction.len and ld.hash == a.hash) {
+                    dir_opt = ld.arr;
+                    break;
+                }
+            }
+            const dir = dir_opt orelse blk: {
+                const d = try directionArray(sc, a);
+                if (local_n < local_dirs.len) {
+                    local_dirs[local_n] = .{ .ptr = ptr, .len = a.direction.len, .hash = a.hash, .arr = d };
+                    local_n += 1;
+                }
+                break :blk d;
+            };
+            slices[slice_n] = try projectWithDir(sc, slice, dir, a.strength);
+        } else {
+            slices[slice_n] = slice;
+        }
+        slice_n += 1;
+        row += run_rows;
     }
-    return sc.concat(slices[0..spans.len], 0);
+    return sc.concat(slices[0..slice_n], 0);
 }

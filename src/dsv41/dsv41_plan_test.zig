@@ -2371,3 +2371,374 @@ test "dsv41 plan: DryStateCache matches uncached recordOnePassWith bit-for-bit a
     }
     try testing.expectEqual(@as(usize, 0), core.dryStorePoolLen());
 }
+
+test "dsv41 plan: ablated DryStateCache matches uncached and clears state ablation without UAF (DSV41_STQ_TINY)" {
+    try mlx.requireGpu();
+    var pk = try Packed.open("DSV41_STQ_TINY", true);
+    defer pk.deinit();
+    const m = pk.mdl;
+    const reach: usize = @min(@as(usize, m.cfg.max_pos), 96);
+
+    const groups_2 = [_]u32{ 1, 1 };
+    const ns_2 = [_]usize{ 0, 16 };
+    const dgroups_2 = [_]u32{ 2, 2 };
+    const dns_2 = [_]usize{ 4, 12 };
+    const probes = [_]dsv41_plan.Probe{
+        // Ablated single-state probe followed immediately by plain single-state probe:
+        // proves `DryStateCache`'s reused `m.dec_state` clears `st.ablation = null` before freeing `dir_a`.
+        .{ .phase = .forward, .rows = 1, .n = 16, .want = .last, .route_spec = false, .ablated = true },
+        .{ .phase = .forward, .rows = 1, .n = 16, .want = .last, .route_spec = false, .ablated = false },
+        .{ .phase = .forward, .rows = @min(@as(usize, 8), reach), .n = 8, .want = .last, .route_spec = false, .ablated = true },
+        .{ .phase = .joined, .rows = 2, .groups = &groups_2, .ns = &ns_2, .route_spec = false, .ablated = true },
+        .{ .phase = .joined, .rows = 2, .groups = &groups_2, .ns = &ns_2, .route_spec = false, .ablated = false },
+        .{ .phase = .draft_batch, .rows = 4, .groups = &dgroups_2, .ns = &dns_2, .draft_heads = .conf, .route_spec = false, .ablated = true },
+    };
+    const count: usize = if (m.dspark != null) probes.len else probes.len - 1;
+
+    var cached_passes: [probes.len]dsv41_plan.Passes = undefined;
+    var n_cached: usize = 0;
+    defer for (cached_passes[0..n_cached]) |*p| p.deinit();
+    {
+        var cache = try dsv41_plan.DryStateCache.init(m, testing.allocator, reach);
+        defer cache.deinit();
+        for (probes[0..count], 0..) |pr, i| {
+            cached_passes[i] = try dsv41_plan.recordPassesCached(m, testing.allocator, pr, reach, .zeros, .zeros, &cache);
+            n_cached = i + 1;
+        }
+    }
+    try testing.expectEqual(@as(usize, 0), core.dryStorePoolLen());
+
+    for (probes[0..count], 0..) |pr, i| {
+        var uncached = try dsv41_plan.recordPasses(m, testing.allocator, pr, reach, .zeros, .zeros);
+        defer uncached.deinit();
+        try testing.expectEqual(uncached.traces.len, cached_passes[i].traces.len);
+        for (uncached.traces, cached_passes[i].traces) |u, c| {
+            try testing.expectEqualSlices(@TypeOf(u.asks[0]), u.asks, c.asks);
+            try testing.expectEqualSlices(@TypeOf(u.events[0]), u.events, c.events);
+        }
+    }
+    try testing.expectEqual(@as(usize, 0), core.dryStorePoolLen());
+}
+
+test "dsv41 plan: ablation narrow run, draft, verify, finish, joined (uniform + mixed), and draftBatch stay on D97 arena with zero pool asks and exact parity (DSV41_STQ_TINY)" {
+    try mlx.requireGpu();
+    if (!exl3.kernels.gemmNaxOn()) return error.SkipZigTest;
+    var pack = try Packed.open("DSV41_STQ_TINY", true);
+    defer pack.deinit();
+    const m = pack.mdl;
+    const dsv41_projection = @import("dsv41_projection.zig");
+    const ablation = @import("../ablation.zig");
+    dsv41_projection.clearDirCache();
+    defer dsv41_projection.clearDirCache();
+
+    const reach: usize = @min(@as(usize, m.cfg.max_pos), 96);
+    const chunk_max: usize = @min(@as(usize, 32), reach);
+    const joined_cap: usize = @min(@as(usize, 16), reach);
+
+    const dir_a = try testing.allocator.alloc(f32, m.cfg.dim);
+    defer testing.allocator.free(dir_a);
+    @memset(dir_a, 0);
+    dir_a[0] = 0.6;
+    if (m.cfg.dim > 1) dir_a[1] = 0.8;
+    const dir_b = try testing.allocator.alloc(f32, m.cfg.dim);
+    defer testing.allocator.free(dir_b);
+    @memset(dir_b, 0);
+    dir_b[0] = -0.8;
+    if (m.cfg.dim > 1) dir_b[1] = 0.6;
+
+    const abl_a: ablation.Active = .{ .direction = dir_a, .strength = 0.75, .profile_idx = 0, .hash = 0x1111_2222_3333_4444 };
+    const abl_b: ablation.Active = .{ .direction = dir_b, .strength = 0.5, .profile_idx = 1, .hash = 0x5555_6666_7777_8888 };
+
+    const own = dsv41_model.ownBegin(m);
+    defer dsv41_model.ownEnd(m, own);
+    const serves_was = m.serves_rows;
+    m.serves_rows = true;
+    defer m.serves_rows = serves_was;
+
+    const prompt = [_]u32{ 1, 5, 9, 13, 17, 21, 25, 29, 33, 37, 41, 45, 49, 53, 57, 61, 65, 69 };
+    const step8 = [_]u32{ 3, 5, 7, 9, 11, 13, 15, 17 };
+    const prompt0 = [_]u32{ 1, 5, 9, 13, 17, 21 };
+    const prompt1 = [_]u32{ 2, 6, 10, 14 };
+    const prompt2 = [_]u32{ 3, 7, 11, 15, 19 };
+    const step_u0 = [_]u32{25};
+    const step_u1 = [_]u32{18};
+    const step_m0 = [_]u32{27};
+    const step_m1 = [_]u32{22};
+    const step_m2 = [_]u32{31};
+
+    // ── Phase A: Un-planned reference outputs ──
+    var ref_step1: []f32 = &.{};
+    defer if (ref_step1.len > 0) testing.allocator.free(ref_step1);
+    var ref_step8: []f32 = &.{};
+    defer if (ref_step8.len > 0) testing.allocator.free(ref_step8);
+    var ref_draft: ?dsv41_forward.Draft = null;
+    defer if (ref_draft) |*d| d.deinit();
+    var ref_verify: []f32 = &.{};
+    defer if (ref_verify.len > 0) testing.allocator.free(ref_verify);
+    var ref_post_fv: []f32 = &.{};
+    defer if (ref_post_fv.len > 0) testing.allocator.free(ref_post_fv);
+    {
+        const lent = dsv41_model.lendOwn(m);
+        defer lent.end();
+        defer dsv41_model.resetState(m);
+        try dsv41_model.reserveNew(m, reach);
+        (try dsv41_model.ensureState(m)).ablation = abl_a;
+        {
+            const ap = m.arm(.prefill);
+            defer ap.end();
+            _ = mlx.mlx_array_free(try dsv41_model.extendVision(m, &prompt, .last, dsv41_weights.SPAN, null));
+        }
+        {
+            const as = m.arm(.step);
+            defer as.end();
+            const lg = try dsv41_model.extendVision(m, &.{7}, .last, dsv41_weights.SPAN, null);
+            defer _ = mlx.mlx_array_free(lg);
+            ref_step1 = try testing.allocator.dupe(f32, try evalSlice(lg));
+        }
+        {
+            const as = m.arm(.step);
+            defer as.end();
+            const lg = try dsv41_model.extendVision(m, &step8, .last, dsv41_weights.SPAN, null);
+            defer _ = mlx.mlx_array_free(lg);
+            ref_step8 = try testing.allocator.dupe(f32, try evalSlice(lg));
+        }
+        if (m.dspark != null) {
+            ref_draft = try dsv41_forward.draftMeasured(m, 7, .conf, null, null);
+            const v_ids = ref_draft.?.ids[0..@min(ref_draft.?.ids.len, 3)];
+            const vlg = try dsv41_forward.verify(m, v_ids);
+            defer _ = mlx.mlx_array_free(vlg);
+            ref_verify = try testing.allocator.dupe(f32, try evalSlice(vlg));
+            try dsv41_forward.finishVerify(m, @min(v_ids.len - 1, 1));
+            const as = m.arm(.step);
+            defer as.end();
+            const lg = try dsv41_model.extendVision(m, &.{19}, .last, dsv41_weights.SPAN, null);
+            defer _ = mlx.mlx_array_free(lg);
+            ref_post_fv = try testing.allocator.dupe(f32, try evalSlice(lg));
+        }
+    }
+
+    var req_u0 = try dsv41_model.Request.init(testing.allocator, 0);
+    defer req_u0.deinit();
+    var req_u1 = try dsv41_model.Request.init(testing.allocator, 0);
+    defer req_u1.deinit();
+    req_u0.ablation = abl_a;
+    req_u1.ablation = abl_a;
+    try m.makeRequestLogits(&req_u0);
+    try m.makeRequestLogits(&req_u1);
+    const segs_u = [_]dsv41_forward.Seg{
+        .{ .request = &req_u0, .ids = &step_u0 },
+        .{ .request = &req_u1, .ids = &step_u1 },
+    };
+
+    const ref_joined_uniform = blk: {
+        for ([_]*dsv41_model.Request{ &req_u0, &req_u1 }, [_][]const u32{ &prompt0, &prompt1 }) |req, pr| {
+            const l = dsv41_model.lend(m, req);
+            defer l.end();
+            try dsv41_model.reserveNew(m, reach);
+            const ap = m.arm(.prefill);
+            defer ap.end();
+            _ = mlx.mlx_array_free(try dsv41_model.extendVision(m, pr, .last, dsv41_weights.SPAN, null));
+        }
+        const ar = m.arm(.rows);
+        defer ar.end();
+        const jlg = try dsv41_forward.extendRows(m, &segs_u);
+        defer _ = mlx.mlx_array_free(jlg);
+        break :blk try testing.allocator.dupe(f32, try evalSlice(jlg));
+    };
+    defer testing.allocator.free(ref_joined_uniform);
+    for ([_]*dsv41_model.Request{ &req_u0, &req_u1 }) |req| {
+        const l = dsv41_model.lend(m, req);
+        defer l.end();
+        dsv41_model.resetState(m);
+    }
+
+    var req_m0 = try dsv41_model.Request.init(testing.allocator, 0);
+    defer req_m0.deinit();
+    var req_m1 = try dsv41_model.Request.init(testing.allocator, 0);
+    defer req_m1.deinit();
+    var req_m2 = try dsv41_model.Request.init(testing.allocator, 0);
+    defer req_m2.deinit();
+    req_m0.ablation = null;
+    req_m1.ablation = abl_a;
+    req_m2.ablation = abl_b;
+    try m.makeRequestLogits(&req_m0);
+    try m.makeRequestLogits(&req_m1);
+    try m.makeRequestLogits(&req_m2);
+    const segs_m = [_]dsv41_forward.Seg{
+        .{ .request = &req_m0, .ids = &step_m0 },
+        .{ .request = &req_m1, .ids = &step_m1 },
+        .{ .request = &req_m2, .ids = &step_m2 },
+    };
+    const rptrs_m = [_]*dsv41_model.Request{ &req_m0, &req_m1, &req_m2 };
+    const t1s_m = [_]u32{ 27, 22, 31 };
+    const db_w: u32 = if (m.dspark != null) @min(m.cfg.dspark.block, 2) else 1;
+    const widths_m = [_]u32{ db_w, db_w, db_w };
+
+    var ref_db: [3]dsv41_forward.Draft = undefined;
+    var has_ref_db = false;
+    defer if (has_ref_db) for (&ref_db) |*d| d.deinit();
+
+    const ref_joined_mixed = blk: {
+        for (rptrs_m, [_][]const u32{ &prompt0, &prompt1, &prompt2 }) |req, pr| {
+            const l = dsv41_model.lend(m, req);
+            defer l.end();
+            try dsv41_model.reserveNew(m, reach);
+            const ap = m.arm(.prefill);
+            defer ap.end();
+            _ = mlx.mlx_array_free(try dsv41_model.extendVision(m, pr, .last, dsv41_weights.SPAN, null));
+        }
+        const ar = m.arm(.rows);
+        defer ar.end();
+        const jlg = try dsv41_forward.extendRows(m, &segs_m);
+        defer _ = mlx.mlx_array_free(jlg);
+        const dup = try testing.allocator.dupe(f32, try evalSlice(jlg));
+        errdefer testing.allocator.free(dup);
+        if (m.dspark != null) {
+            try dsv41_forward.draftBatch(m, &rptrs_m, &t1s_m, &widths_m, .conf, &ref_db);
+            has_ref_db = true;
+        }
+        break :blk dup;
+    };
+    defer testing.allocator.free(ref_joined_mixed);
+    for (rptrs_m) |req| {
+        const l = dsv41_model.lend(m, req);
+        defer l.end();
+        dsv41_model.resetState(m);
+    }
+
+    // ── Phase B: Record + makeArena + makeWarmPipelines (warms dsv41_abl_proj) ──
+    dsv41_projection.clearDirCache();
+    const plans = try dsv41_plan.record(m, testing.allocator, reach, chunk_max, joined_cap);
+    m.plans = plans;
+    try dsv41_plan.makeArena(m, plans);
+    const warmed = try dsv41_plan.makeWarmPipelines(m, testing.allocator, chunk_max, 0);
+    try testing.expect(warmed);
+
+    const pool_was = core.poolGate();
+    try core.closePool(.refuse);
+    defer core.closePool(pool_was) catch {};
+    core.arena_check.byte = 0xFF;
+    defer core.arena_check.byte = null;
+    const hits0 = core.arena_check.hits;
+
+    // ── Phase C1: Solo ablated narrow forwards (1-row cold dir_cache, 8-row cliff, draft, verify, finish_verify) ──
+    {
+        const lent = dsv41_model.lendOwn(m);
+        defer lent.end();
+        defer dsv41_model.resetState(m);
+        try dsv41_model.reserveNew(m, reach);
+        (try dsv41_model.ensureState(m)).ablation = abl_a;
+        _ = mlx.mlx_array_free(try dsv41_plan.wide(m, &prompt, .last, null));
+
+        // Simulate prefix-cache restore: dir_cache is cold entering narrow decode step 0.
+        dsv41_projection.clearDirCache();
+        try testing.expectEqual(@as(usize, 0), dsv41_projection.dirCacheCountForTest(1));
+
+        const sealed_was = core.sealed;
+        const late0 = core.pipelines_late;
+        core.sealed = true;
+        defer core.sealed = sealed_was;
+
+        {
+            const lg = try dsv41_plan.run(m, &.{7}, .last, null);
+            defer _ = mlx.mlx_array_free(lg);
+            try testing.expectEqual(@as(usize, 1), dsv41_projection.dirCacheCountForTest(1));
+            try testing.expectEqual(late0, core.pipelines_late);
+            try testing.expectEqualSlices(f32, ref_step1, try evalSlice(lg));
+        }
+
+        // Direction is now cached: all subsequent narrow operations must take 0 pool asks and 0 PlanEscape.
+        const asked0 = core.stats().pool_asked;
+        {
+            const lg = try dsv41_plan.run(m, &step8, .last, null);
+            defer _ = mlx.mlx_array_free(lg);
+            try testing.expectEqualSlices(f32, ref_step8, try evalSlice(lg));
+            try testing.expectEqual(asked0, core.stats().pool_asked);
+        }
+        if (ref_draft) |*dr| {
+            var got_d = try dsv41_plan.runDraft(m, 7, .conf, null, null);
+            defer got_d.deinit();
+            try testing.expectEqualSlices(u32, dr.ids, got_d.ids);
+            try testing.expectEqualSlices(f32, dr.conf, got_d.conf);
+            try testing.expectEqual(asked0, core.stats().pool_asked);
+
+            const v_ids = got_d.ids[0..@min(got_d.ids.len, 3)];
+            const vlg = try dsv41_plan.runVerify(m, v_ids);
+            defer _ = mlx.mlx_array_free(vlg);
+            try testing.expectEqualSlices(f32, ref_verify, try evalSlice(vlg));
+            try testing.expectEqual(asked0, core.stats().pool_asked);
+
+            try dsv41_plan.runFinishVerify(m, @min(v_ids.len - 1, 1));
+            try testing.expectEqual(asked0, core.stats().pool_asked);
+
+            const lg = try dsv41_plan.run(m, &.{19}, .last, null);
+            defer _ = mlx.mlx_array_free(lg);
+            try testing.expectEqualSlices(f32, ref_post_fv, try evalSlice(lg));
+            try testing.expectEqual(asked0, core.stats().pool_asked);
+        }
+    }
+
+    // ── Phase C2: Uniform ablated runJoined ──
+    const vocab = m.cfg.vocab;
+    {
+        for ([_]*dsv41_model.Request{ &req_u0, &req_u1 }, [_][]const u32{ &prompt0, &prompt1 }) |req, pr| {
+            const l = dsv41_model.lend(m, req);
+            defer l.end();
+            try dsv41_model.reserveNew(m, reach);
+            _ = mlx.mlx_array_free(try dsv41_plan.wide(m, pr, .last, null));
+        }
+        defer for ([_]*dsv41_model.Request{ &req_u0, &req_u1 }) |req| {
+            const l = dsv41_model.lend(m, req);
+            defer l.end();
+            dsv41_model.resetState(m);
+        };
+        const asked_u = core.stats().pool_asked;
+        var views_u: [2]mlx.mlx_array = @splat(.{ .ctx = null });
+        defer for (views_u) |v| if (v.ctx != null) {
+            _ = mlx.mlx_array_free(v);
+        };
+        try dsv41_plan.runJoined(m, &segs_u, false, &views_u);
+        try testing.expectEqual(asked_u, core.stats().pool_asked);
+        try testing.expectEqualSlices(f32, ref_joined_uniform[0..vocab], try evalSlice(views_u[0]));
+        try testing.expectEqualSlices(f32, ref_joined_uniform[vocab .. 2 * vocab], try evalSlice(views_u[1]));
+    }
+
+    // ── Phase C3: Mixed (plain + 2-profile ablated) runJoined and runDraftBatch ──
+    {
+        for (rptrs_m, [_][]const u32{ &prompt0, &prompt1, &prompt2 }) |req, pr| {
+            const l = dsv41_model.lend(m, req);
+            defer l.end();
+            try dsv41_model.reserveNew(m, reach);
+            _ = mlx.mlx_array_free(try dsv41_plan.wide(m, pr, .last, null));
+        }
+        defer for (rptrs_m) |req| {
+            const l = dsv41_model.lend(m, req);
+            defer l.end();
+            dsv41_model.resetState(m);
+        };
+        try testing.expectEqual(@as(usize, 2), dsv41_projection.dirCacheCountForTest(1));
+        const asked_m = core.stats().pool_asked;
+        var views_m: [3]mlx.mlx_array = @splat(.{ .ctx = null });
+        defer for (views_m) |v| if (v.ctx != null) {
+            _ = mlx.mlx_array_free(v);
+        };
+        try dsv41_plan.runJoined(m, &segs_m, false, &views_m);
+        try testing.expectEqual(asked_m, core.stats().pool_asked);
+        try testing.expectEqualSlices(f32, ref_joined_mixed[0..vocab], try evalSlice(views_m[0]));
+        try testing.expectEqualSlices(f32, ref_joined_mixed[vocab .. 2 * vocab], try evalSlice(views_m[1]));
+        try testing.expectEqualSlices(f32, ref_joined_mixed[2 * vocab .. 3 * vocab], try evalSlice(views_m[2]));
+
+        if (has_ref_db) {
+            var got_db: [3]dsv41_forward.Draft = undefined;
+            try dsv41_plan.runDraftBatch(m, &rptrs_m, &t1s_m, &widths_m, &got_db);
+            defer for (&got_db) |*d| d.deinit();
+            try testing.expectEqual(asked_m, core.stats().pool_asked);
+            for (0..3) |i| {
+                try testing.expectEqualSlices(u32, ref_db[i].ids, got_db[i].ids);
+                try testing.expectEqualSlices(f32, ref_db[i].conf, got_db[i].conf);
+            }
+        }
+    }
+
+    try testing.expectEqual(hits0, core.arena_check.hits);
+}
