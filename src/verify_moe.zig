@@ -330,9 +330,7 @@ pub fn verifySharedProjection(s: mlx.mlx_stream, x: mlx.mlx_array, w: mlx.mlx_ar
 }
 
 pub fn verifyJoinedProjection(s: mlx.mlx_stream, x: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, bi: mlx.mlx_array, widths: []const c_int, comptime kind: VerifyProjectionKind) !?mlx.mlx_array {
-    const on_engine = mlx.engine.isStream(s);
-    const max_slots: usize = if (on_engine) 64 else 16;
-    if (!mlx.streamIsGpu(s) or !verifySharedHardware() or widths.len < 2 or widths.len > max_slots) return null;
+    if (!mlx.streamIsGpu(s) or !verifySharedHardware() or widths.len < 2 or widths.len > 64) return null;
     if (x.ctx == null or w.ctx == null or sc.ctx == null or bi.ctx == null) return null;
     if (mlx.mlx_array_dtype(x) != .bfloat16 or mlx.mlx_array_dtype(w) != .uint32 or
         mlx.mlx_array_dtype(sc) != .bfloat16 or mlx.mlx_array_dtype(bi) != .bfloat16) return null;
@@ -361,8 +359,7 @@ pub fn verifyJoinedProjection(s: mlx.mlx_stream, x: mlx.mlx_array, w: mlx.mlx_ar
             mixedNaxShapeEnabled(8, 64, n) and width >= naxMinMForBits(8) and @mod(k, 256) == 0) return null;
         total += width;
     }
-    const max_total: c_int = if (on_engine) 64 else if (wide) 16 else 24;
-    if (total != xs[1] or total > max_total) return null;
+    if (total != xs[1] or total > 64) return null;
     const value = (try @import("mtp_qmv.zig").matmul(s, x, w, sc, bi)) orelse return error.Affine8SerialProjectionUnsupported;
     trunk.mtp_verify_kernel_calls[0] +%= 1;
     return value;
@@ -370,8 +367,7 @@ pub fn verifyJoinedProjection(s: mlx.mlx_stream, x: mlx.mlx_array, w: mlx.mlx_ar
 
 /// One row per slot's decode tick, any affine8 group size: each row is computed as the single-row qmv computes it.
 pub fn decodeRowsProjection(s: mlx.mlx_stream, x: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, bi: mlx.mlx_array, widths: []const c_int) !?mlx.mlx_array {
-    const max_slots: usize = if (mlx.engine.isStream(s)) 64 else 16;
-    if (!mlx.streamIsGpu(s) or widths.len < 2 or widths.len > max_slots) return null;
+    if (!mlx.streamIsGpu(s) or widths.len < 2 or widths.len > 64) return null;
     if (x.ctx == null or w.ctx == null or sc.ctx == null or bi.ctx == null) return null;
     const xs = mlx.getShape(x);
     const ws = mlx.getShape(w);
@@ -470,7 +466,7 @@ fn qmatmulBitsImpl(x: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, bi: ml
         const shape = mlx.getShape(x);
         if (shape.len >= 2 and shape[shape.len - 1] > 0) {
             const rows = mlx.mlx_array_size(x) / @as(usize, @intCast(shape[shape.len - 1]));
-            if (rows >= 2 and rows <= (if (mlx.engine.isStream(s)) @as(usize, 64) else @as(usize, 32)))
+            if (rows >= 2 and rows <= 64)
                 return (try @import("mtp_qmv.zig").matmul(s, x, w, sc, bi)) orelse error.Affine8SerialProjectionUnsupported;
         }
     }
@@ -713,7 +709,7 @@ test "verify shared projection preserves solo qmv values across request widths" 
             for (lengths[0..count]) |width| total += width;
             const x = try attn256RandBf16(prng.random(), &.{ 1, total, k }, s);
             defer _ = mlx.mlx_array_free(x);
-            if (total > 24) {
+            if (total > 64) {
                 try testing.expect((try verifySharedProjection(s, x, w, sc, bi, lengths[0..count])) == null);
                 continue;
             }
@@ -739,9 +735,9 @@ test "verify shared projection preserves solo qmv values across request widths" 
             try testing.expect((try verifySharedProjection(s, x, w, sc, bi, widths)) == null);
         }
         try testing.expect((try verifySharedProjection(s, x, w, sc, .{}, &.{ 4, 4 })) == null);
-        const wide = try attn256RandBf16(prng.random(), &.{ 1, 25, k }, s);
+        const wide = try attn256RandBf16(prng.random(), &.{ 1, 65, k }, s);
         defer _ = mlx.mlx_array_free(wide);
-        try testing.expect((try verifySharedProjection(s, wide, w, sc, bi, &.{ 5, 5, 5, 5, 5 })) == null);
+        try testing.expect((try verifySharedProjection(s, wide, w, sc, bi, &@as([13]c_int, @splat(5)))) == null);
         const old = verify_qmm.vqmm_mixed_plain_test_force;
         verify_qmm.vqmm_mixed_plain_test_force = true;
         defer verify_qmm.vqmm_mixed_plain_test_force = old;
@@ -775,7 +771,7 @@ test "verify GDN projections preserve solo qmv values across request widths" {
             for (lengths[0..count]) |width| total += width;
             const x = try attn256RandBf16(prng.random(), &.{ 1, total, k }, s);
             defer _ = mlx.mlx_array_free(x);
-            if (total > 16 or lengths[0] > 6) {
+            if (total > 64 or lengths[0] > 6) {
                 try testing.expect((try verifyJoinedProjection(s, x, w, sc, bi, lengths[0..count], .gdn)) == null);
                 continue;
             }
@@ -801,9 +797,9 @@ test "verify GDN projections preserve solo qmv values across request widths" {
             try testing.expect((try verifyJoinedProjection(s, x, w, sc, bi, widths, .gdn)) == null);
         }
         try testing.expect((try verifyJoinedProjection(s, x, w, sc, .{}, &.{ 4, 4 }, .gdn)) == null);
-        const wide = try attn256RandBf16(prng.random(), &.{ 1, 25, k }, s);
+        const wide = try attn256RandBf16(prng.random(), &.{ 1, 65, k }, s);
         defer _ = mlx.mlx_array_free(wide);
-        try testing.expect((try verifyJoinedProjection(s, wide, w, sc, bi, &.{ 5, 5, 5, 5, 5 }, .gdn)) == null);
+        try testing.expect((try verifyJoinedProjection(s, wide, w, sc, bi, &@as([13]c_int, @splat(5)), .gdn)) == null);
         const old = verify_qmm.vqmm_mixed_plain_test_force;
         verify_qmm.vqmm_mixed_plain_test_force = true;
         defer verify_qmm.vqmm_mixed_plain_test_force = old;
@@ -837,7 +833,7 @@ test "verify attention projections preserve solo qmv values across request width
             for (lengths[0..count]) |width| total += width;
             const x = try attn256RandBf16(prng.random(), &.{ 1, total, k }, s);
             defer _ = mlx.mlx_array_free(x);
-            if (total > 16 or lengths[0] > 6) {
+            if (total > 64 or lengths[0] > 6) {
                 try testing.expect((try verifyJoinedProjection(s, x, w, sc, bi, lengths[0..count], .attention)) == null);
                 continue;
             }
@@ -863,9 +859,9 @@ test "verify attention projections preserve solo qmv values across request width
             try testing.expect((try verifyJoinedProjection(s, x, w, sc, bi, widths, .attention)) == null);
         }
         try testing.expect((try verifyJoinedProjection(s, x, w, sc, .{}, &.{ 4, 4 }, .attention)) == null);
-        const wide = try attn256RandBf16(prng.random(), &.{ 1, 25, k }, s);
+        const wide = try attn256RandBf16(prng.random(), &.{ 1, 65, k }, s);
         defer _ = mlx.mlx_array_free(wide);
-        try testing.expect((try verifyJoinedProjection(s, wide, w, sc, bi, &.{ 5, 5, 5, 5, 5 }, .attention)) == null);
+        try testing.expect((try verifyJoinedProjection(s, wide, w, sc, bi, &@as([13]c_int, @splat(5)), .attention)) == null);
         const old = verify_qmm.vqmm_mixed_plain_test_force;
         verify_qmm.vqmm_mixed_plain_test_force = true;
         defer verify_qmm.vqmm_mixed_plain_test_force = old;
@@ -1540,39 +1536,7 @@ test "Cooler affine8 and dense projections are row-identical at 33, 48 and 64 ro
     var data: [65 * k]u16 = undefined;
     for (&data) |*v| v.* = @truncate(@as(u32, @bitCast(rng.float(f32) - 0.5)) >> 16);
 
-    // 1. Legacy MLX stream keeps its 32-row ceiling: 33/48/64 must not engage mtp_qmv or mtp_dense_rows.
-    {
-        const ms = mlx.gpuStream();
-        const mw = mlx.mlx_array_new_data(&packed_w, &.{ n, k / 4 }, 2, .uint32);
-        defer _ = mlx.mlx_array_free(mw);
-        const msc = mlx.mlx_array_new_data(&scales, &.{ n, k / 64 }, 2, .bfloat16);
-        defer _ = mlx.mlx_array_free(msc);
-        const mbi = mlx.mlx_array_new_data(&biases, &.{ n, k / 64 }, 2, .bfloat16);
-        defer _ = mlx.mlx_array_free(mbi);
-        const mraw = mlx.mlx_array_new_data(&data, &.{ n, k }, 2, .bfloat16);
-        defer _ = mlx.mlx_array_free(mraw);
-        const mdense = try transposeBf16Weight(mraw, ms);
-        defer _ = mlx.mlx_array_free(mdense);
-        for ([_]usize{ 33, 48, 64 }) |rows| {
-            const mx = mlx.mlx_array_new_data(&data, &.{ 1, @intCast(rows), k }, 3, .bfloat16);
-            defer _ = mlx.mlx_array_free(mx);
-            const qmv_before = mtp_qmv.rows_arm_calls[0];
-            const y8 = try qmatmulBits(mx, mw, msc, mbi, 8, 64, .affine, ms);
-            defer _ = mlx.mlx_array_free(y8);
-            try testing.expectEqual(qmv_before, mtp_qmv.rows_arm_calls[0]);
-            const dr_before = mtp_dense_rows.calls[0];
-            const y0 = try qmatmulBits(mx, mdense, .{}, .{}, 0, 64, .affine, ms);
-            defer _ = mlx.mlx_array_free(y0);
-            try testing.expectEqual(dr_before, mtp_dense_rows.calls[0]);
-        }
-        // MLX decodeRowsProjection keeps its 16-slot ceiling.
-        const w17: [17]c_int = @splat(1);
-        const mx17 = mlx.mlx_array_new_data(&data, &.{ 1, 17, k }, 3, .bfloat16);
-        defer _ = mlx.mlx_array_free(mx17);
-        try testing.expect((try decodeRowsProjection(ms, mx17, mw, msc, mbi, &w17)) == null);
-    }
-
-    // 2. Cooler stream widens qmatmulBits, decodeRowsProjection, and verifyJoinedProjection to 64 rows.
+    // Cooler stream widens qmatmulBits, decodeRowsProjection, and verifyJoinedProjection to 64 rows.
     const was = mlx.engine.enabled;
     mlx.engine.enabled = true;
     defer test_support.restoreEngine(was);
@@ -1883,7 +1847,6 @@ test "verify_moe: moeSharedDown .qmatmul reuses INT8 NAX across shared gate/up/d
     };
     xfm.scalars = .{};
     xfm.cells = .{};
-    xfm.closures = .{};
     xfm.spec = .{};
     xfm.spec_capture_ssm = false;
 

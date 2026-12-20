@@ -716,14 +716,14 @@ test "trunk: loading and unloading a second trunk leaves the first's cached cons
     defer a.releaseCells();
     try b.attachCells();
 
-    const before = try a.createSlidingWindowMask(6, 6, 3);
+    const before = try a.buildBatchedDecodeMask(&.{ 3, 2 }, 6, 1);
     defer _ = mlx.mlx_array_free(before);
     try testing.expect(a.cells.consts.?.mask_zero != null);
-    const theirs = try b.createSlidingWindowMask(6, 6, 3);
+    const theirs = try b.buildBatchedDecodeMask(&.{ 3, 2 }, 6, 1);
     _ = mlx.mlx_array_free(theirs);
     b.releaseCells();
 
-    const after = try a.createSlidingWindowMask(6, 6, 3);
+    const after = try a.buildBatchedDecodeMask(&.{ 3, 2 }, 6, 1);
     defer _ = mlx.mlx_array_free(after);
     var same = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(same);

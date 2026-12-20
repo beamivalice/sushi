@@ -17,7 +17,6 @@ const model_handle = @import("model_handle.zig");
 pub const CaptureLayers = model_handle.CaptureLayers;
 pub const ForwardCtx = model_handle.ForwardCtx;
 const mlx_util = @import("mlx_util.zig");
-pub const slidingDecodeMask = mlx_util.slidingDecodeMask;
 pub const ssm_cache = @import("ssm_cache.zig");
 const prefix_arch = @import("arch/prefix.zig");
 const nax_gate = @import("nax_gate.zig");
@@ -115,7 +114,6 @@ pub const fused256Enabled = attn_kernels.fused256Enabled;
 const floatDtypeTable = layer_weights.floatDtypeTable;
 pub const fusedSdpaPrefill = attn_kernels.fusedSdpaPrefill;
 pub const fusedSdpaPrefillImpl = attn_kernels.fusedSdpaPrefillImpl;
-pub const fusedSdpaPrefillKv = attn_kernels.fusedSdpaPrefillKv;
 pub const gatherQmvGateUp = moe_gqmv.gatherQmvGateUp;
 pub const gatherExpertMm = moe_stream_compute.gatherExpertMm;
 const getNamedWeight = layer_weights.getNamedWeight;
@@ -136,7 +134,6 @@ pub const mtpCoarsePairs = verify_moe.mtpCoarsePairs;
 pub const prefillDqGemmEnabled = verify_moe.prefillDqGemmEnabled;
 pub const qmatmulBits = verify_moe.qmatmulBits;
 pub const moeRouterFusedEnabled = moe_router.moeRouterFusedEnabled;
-pub const moeRouterTopK = moe_router.moeRouterTopK;
 pub const moeDecodeDispatchArm = moe_gqmv.moeDecodeDispatchArm;
 pub const msvQmvRows = moe_gqmv.msvQmvRows;
 pub const moeDumpBeginForward = forward_diag.moeDumpBeginForward;
@@ -158,7 +155,6 @@ pub const sliceAttentionSeq = mlx_util.sliceAttentionSeq;
 pub const scalarOf = mlx_util.scalarOf;
 pub const slidingTailSpan = kv_cache.slidingTailSpan;
 pub const slidingViewFor = kv_cache.slidingViewFor;
-pub const slidingPrefillAttn = attn_kernels.slidingPrefillAttn;
 pub const slidingPrefillFused = attn_kernels.slidingPrefillFused;
 pub const spanPreservingDropIndex = ssm_cache.spanPreservingDropIndex;
 pub const splitSpecCaptures = ssm_cache.splitSpecCaptures;
@@ -214,34 +210,19 @@ pub const Weights = model_weights.Weights;
 
 /// The trunk's scalar constants, made together: a refused one frees those made before it.
 pub const ScalarConsts = struct {
-    gelu_coeff: ?mlx.mlx_array = null,
-    gelu_inner: ?mlx.mlx_array = null,
-    three: ?mlx.mlx_array = null,
-    neg_one: ?mlx.mlx_array = null,
-    half: mlx.mlx_array = .{},
     one: mlx.mlx_array = .{},
     rms_eps_arr: mlx.mlx_array = .{},
 
-    pub fn make(s: mlx.mlx_stream, eps: f32, gelu: bool, silu: bool) !ScalarConsts {
+    pub fn make(s: mlx.mlx_stream, eps: f32) !ScalarConsts {
         var c: ScalarConsts = .{};
         errdefer c.free();
-        if (gelu) {
-            c.gelu_coeff = try bf16Scalar(0.7978845608028654, s);
-            c.gelu_inner = try bf16Scalar(0.044715, s);
-            c.three = try bf16Scalar(3.0, s);
-        }
-        if (silu) c.neg_one = try bf16Scalar(-1.0, s);
-        c.half = try bf16Scalar(0.5, s);
         c.one = try bf16Scalar(1.0, s);
         c.rms_eps_arr = try mlx_util.f32Scalar(eps);
         return c;
     }
 
     pub fn free(c: *const ScalarConsts) void {
-        inline for (.{ c.gelu_coeff, c.gelu_inner, c.three, c.neg_one }) |o| if (o) |a| {
-            _ = mlx.mlx_array_free(a);
-        };
-        inline for (.{ c.half, c.one, c.rms_eps_arr }) |a| if (a.ctx != null) {
+        inline for (.{ c.one, c.rms_eps_arr }) |a| if (a.ctx != null) {
             _ = mlx.mlx_array_free(a);
         };
     }
@@ -274,16 +255,11 @@ const QkAngleSlot = trunk_kernels.QkAngleSlot;
 pub const TrunkConsts = struct {
     mask_zero: ?mlx.mlx_array = null,
     mask_neg_inf: ?mlx.mlx_array = null,
-    /// 1/sqrt(2) in bf16, f16 and f32.
-    inv_sqrt2: [3]?mlx.mlx_array = @splat(null),
     /// The non-YaRN rope spectra by (dims, theta).
     rope_inv: [4]?struct { dims: c_int, theta: f32, arr: mlx.mlx_array } = @splat(null),
 
     fn deinit(self: *TrunkConsts) void {
         for ([_]?mlx.mlx_array{ self.mask_zero, self.mask_neg_inf }) |a| if (a) |arr| {
-            _ = mlx.mlx_array_free(arr);
-        };
-        for (self.inv_sqrt2) |a| if (a) |arr| {
             _ = mlx.mlx_array_free(arr);
         };
         for (self.rope_inv) |e| if (e) |entry| {
@@ -360,12 +336,6 @@ pub var swiglu_fused_override: ?bool = null;
 pub const fusedSwiGLU = trunk_kernels.fusedSwiGLU;
 pub const decodeProfReport = trunk_kernels.decodeProfReport;
 pub const initMoeLayers = trunk_moe.initMoeLayers;
-
-/// Legacy compiled closure container (no-op on Sushi Cooler; zero MLX).
-pub const CompiledClosures = struct {
-    pub fn deinit(_: *CompiledClosures) void {}
-    pub fn clear(_: *CompiledClosures) void {}
-};
 
 /// Persistence key of `round_cost` (empty = not persisted).
 pub const RoundCostKey = struct {
@@ -506,9 +476,6 @@ pub const Trunk = struct {
     // Vision: set before prefill when images are present, cleared after.
     // Shape: [B, num_image_tokens, hidden_size]. Spliced at image_token_id positions.
     vision_embeddings: ?mlx.mlx_array = null,
-
-    // Compiled closures (fuse ops into single kernels, matching mlx-lm's @mx.compile)
-    closures: CompiledClosures = .{},
 
     /// PLD spec-decode: mirrors `ForwardCtx.capture_ssm_seq` for the current
     /// forward so `gatedDeltaNet`/`conv1dWithCache` (which don't take the ctx)
@@ -676,10 +643,8 @@ pub const Trunk = struct {
         errdefer cache.deinit();
         if (config.swaRingTokens() > 0) cache.setSwaRing(config.sliding_window);
 
-        const need_gelu = config.hidden_act == .gelu_approx;
-        const need_silu = config.hidden_act == .silu;
         // Made before the weights and state: nothing after them can fail, so a refused one leaves nothing.
-        const consts = try ScalarConsts.make(s, config.rms_norm_eps, need_gelu, need_silu);
+        const consts = try ScalarConsts.make(s, config.rms_norm_eps);
         errdefer consts.free();
 
         const loaded = try initMoeLayers(allocator, config, weights, &name_buf, s);
@@ -939,10 +904,7 @@ pub const Trunk = struct {
         }
         switch (lw.attn) {
             .full => |*fa| {
-                const o_width: u32 = if (config.isMla() and config.mla_v_head_dim > 0)
-                    config.num_attention_heads *| config.mla_v_head_dim
-                else
-                    config.layerNumHeads(layer_idx) *| config.layerVHeadDim(layer_idx);
+                const o_width: u32 = config.layerNumHeads(layer_idx) *| config.layerVHeadDim(layer_idx);
                 try recordAffineLinear(config, &fa.q, hidden);
                 try recordAffineLinear(config, &fa.k, hidden);
                 try recordAffineLinear(config, &fa.v, hidden);
@@ -1068,7 +1030,6 @@ pub const Trunk = struct {
         self.flushImatrix(); // `/v1/unload-model` reaches here on the inference thread
         self.releaseCells();
         self.releaseJoinedVerifyLogits();
-        self.closures.deinit();
         self.yarn.deinit(self.allocator);
         if (self.suppress_mask) |m| _ = mlx.mlx_array_free(m);
         self.cache.deinit();
@@ -1106,8 +1067,6 @@ pub const Trunk = struct {
     }
 
     pub const ExpertStreamParts = arch_host.ExpertStreamParts;
-    pub const ExpertEngineOpts = arch_host.ExpertEngineOpts;
-    pub const newExpertEngine = arch_host.newExpertEngine;
     pub const newExpertEngineWithOptions = arch_host.newExpertEngineWithOptions;
     pub const initExpertStream = arch_host.initExpertStream;
     pub const initExpertStreamWithOptions = arch_host.initExpertStreamWithOptions;
@@ -1120,8 +1079,6 @@ pub const Trunk = struct {
         return &shared().mtp_head_kv_quant_flag;
     }
     // ── Forward ops delegations (trunk_ops.zig) ──
-    pub const compileGelu = trunk_ops.compileGelu;
-    pub const compileGeglu = trunk_ops.compileGeglu;
     pub const linearCtx = trunk_ops.linearCtx;
     pub const qmatmul = trunk_ops.qmatmul;
     pub const qmatmulJoinedTrellis = trunk_ops.qmatmulJoinedTrellis;
@@ -1145,7 +1102,6 @@ pub const Trunk = struct {
     pub const prefillEvalCadenceApplies = trunk_ops.prefillEvalCadenceApplies;
     pub const evalCadencePoint = trunk_ops.evalCadencePoint;
     pub const decodeAsyncLadderStride = trunk_ops.decodeAsyncLadderStride;
-    pub const ladderStep = trunk_ops.ladderStep;
     pub const ladderStepMulti = trunk_ops.ladderStepMulti;
     pub const prefillEvalCadence = trunk_ops.prefillEvalCadence;
     pub const prefillEvalCadenceMaxKv = trunk_ops.prefillEvalCadenceMaxKv;
@@ -1182,10 +1138,7 @@ pub const Trunk = struct {
     pub const denseMLP = trunk_ops.denseMLP;
     pub const stackedPair = trunk_ops.stackedPair;
     pub const GdnProj = trunk_ops.GdnProj;
-    pub const createSlidingWindowDecodeMask = trunk_ops.createSlidingWindowDecodeMask;
-    pub const createSlidingWindowMask = trunk_ops.createSlidingWindowMask;
     // ── MoE delegations (trunk_moe.zig) ──
-    pub const compileMoeRouting = trunk_moe.compileMoeRouting;
     pub const MoeRouting = trunk_moe.MoeRouting;
     pub const moeRoutingUncompiled = trunk_moe.moeRoutingUncompiled;
     pub const moeSharedDown = trunk_moe.moeSharedDown;
@@ -1193,7 +1146,6 @@ pub const Trunk = struct {
     pub const moeSharedGateLogit = trunk_moe.moeSharedGateLogit;
     pub const moeVerifyRows = trunk_moe.moeVerifyRows;
     pub const moeMLP = trunk_moe.moeMLP;
-    pub const moeMLPStreamed = trunk_moe.moeMLPStreamed;
     pub const StreamMoe = trunk_moe.StreamMoe;
     pub const finishStreamedMoe = trunk_moe.finishStreamedMoe;
     pub const moeMLP2 = trunk_moe.moeMLP2;

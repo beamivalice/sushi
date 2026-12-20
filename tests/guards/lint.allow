@@ -234,7 +234,6 @@ arch-test-scope src/kv_quant.zig:every_model__GLM_included__defaults_to_kv8_and_
 arch-test-scope src/kv_quant.zig:kv6_is_a_first_class_wire_value__parsed__named_and_served_by_GLM_s_latent_backend shared code tested at glm5 geometry
 arch-test-scope src/launch.zig:grok_config_toml_for_DeepSeek_V4_1__chat_completions_at_the_server__advertised_budgets__only_accepted_efforts shared code tested at dsv41 geometry
 arch-test-scope src/launch.zig:opencode_config_for_DeepSeek_V4_1__tool_calls_on__reasoning_content_round_trips__variants_are_only_the_words_accepted shared code tested at dsv41 geometry
-arch-test-scope src/layer_weights.zig:mimo_v2_fused_qkv_split_keeps_asymmetric_value_rows shared code tested at mimo2 geometry
 arch-test-scope src/layer_weights.zig:qwen4_expert_streaming_targets_only_the_trunk_bank shared code tested at qwen4 geometry
 arch-test-scope src/layer_weights.zig:sushi_coder_GPU_grouped_binders_cover_qwen_mimo_and_MTP shared code tested at qwen4 geometry
 arch-test-scope src/layer_weights.zig:sushi_coder_uniform_qwen4_and_mimo_banks_preserve_stored_handles shared code tested at qwen4 geometry

@@ -46,7 +46,6 @@ test "qwen4 queries: a decode tick through forwardQwen4With (QWEN4_TEST_MODEL)" 
     model_weights.resolveWeightPrefix(&config, &weights);
     var xfm = try Trunk.init(io, a, config, &weights);
     defer xfm.deinit();
-    xfm.compileMoeRouting();
     const slot = try Qwen4TestSlot.init(a, config.num_hidden_layers);
     defer slot.deinit(a);
     try slot.cache.reinit(config.num_hidden_layers, KVQuantConfig.affine(8));

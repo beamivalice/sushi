@@ -557,7 +557,6 @@ pub fn sharedQwen4TestModel(model_dir: []const u8) !*Trunk {
     model_weights.resolveWeightPrefix(&m.config, &m.weights);
     m.xfm = try Trunk.init(io, a, m.config, &m.weights);
     errdefer m.xfm.deinit();
-    m.xfm.compileMoeRouting();
     shared_qwen4_models[shared_qwen4_count] = m;
     shared_qwen4_count += 1;
     const test_rest = @import("../test_rest.zig");
@@ -1019,7 +1018,6 @@ test "qwen4 fixture vision: tower parity, pre-tile splice + M-RoPE prefill/decod
     defer xfm.deinit();
     try testing.expect(qwen4_state.ofConst(&xfm).model != null);
     qwen4_state.of(&xfm).stream_f32 = true;
-    xfm.compileMoeRouting();
     var qv = try qwen_vision.QwenVision.init(allocator, config, &weights);
     defer qv.deinit();
 
@@ -1241,7 +1239,6 @@ test "qwen4 fixture bf16: residual streams track a bf16 reference (QWEN4_FIXTURE
     model_weights.resolveWeightPrefix(&config, &weights);
     var xfm = try Trunk.init(io, allocator, config, &weights);
     defer xfm.deinit();
-    xfm.compileMoeRouting();
     var fx = try model_weights.loadWeightsSingleFile(allocator, std.mem.span(fixture_path));
     defer fx.deinit();
     const ids_arr = fx.get("input_ids") orelse return error.MissingFixtureTensor;

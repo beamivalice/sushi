@@ -154,7 +154,6 @@ pub const Exl3MoeHarness = struct {
         };
         h.xfm.scalars = .{ .one = one };
         h.xfm.cells = .{};
-        h.xfm.closures = .{};
         h.xfm.spec = .{};
         if (act_dtype != .float16) {
             const dense = [_]*mlx.mlx_array{ &h.owned[3], &h.owned[4], &h.owned[5], &h.owned[6], &h.owned[7], &h.owned[8] };

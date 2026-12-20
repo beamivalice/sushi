@@ -796,14 +796,8 @@ pub fn ubenchDropMark(xfm: *Trunk) void {
 }
 
 // ============================================================================
-// MoE Routing Hooks (folded from moe.zig)
+// MoE Cache-Bias Hook
 // ============================================================================
-
-pub fn routerLogits(t: *Trunk, x: mlx.mlx_array, mw: *const trunk_mod.MoeMlpWeights) !?mlx.mlx_array {
-    const tag = arch_config.tagOf(&t.config) orelse return null;
-    const f = vtable.get(tag).runtime.moe_router_logits orelse return null;
-    return try f(t, x, mw).unwrap();
-}
 
 /// Optional live cache-bias hot-update for archs whose stream engine does not live on `Trunk.expert_stream`.
 /// Returns null when the arch uses `Trunk.expert_stream`, true when updated, false when rejected (e.g. disk prefix lock).
@@ -811,18 +805,6 @@ pub fn applyCacheBias(t: *Trunk, bias: f32, label: ?[]const u8, auto: bool, has_
     const tag = arch_config.tagOf(&t.config) orelse return null;
     const f = vtable.get(tag).runtime.apply_cache_bias orelse return null;
     return f(t, bias, label, auto, has_disk_prefix);
-}
-
-pub fn biasRouting(t: *const Trunk, logits: mlx.mlx_array, bias: mlx.mlx_array) !Trunk.MoeRouting {
-    const tag = arch_config.tagOf(&t.config) orelse return error.BiasRoutingUnsupported;
-    const f = vtable.get(tag).runtime.moe_bias_routing orelse return error.BiasRoutingUnsupported;
-    return f(t, logits, bias).unwrap();
-}
-
-pub fn widensRouter(cfg: *const ModelConfig) bool {
-    const tag = arch_config.tagOf(cfg) orelse return false;
-    const f = vtable.get(tag).runtime.moe_widens_router orelse return false;
-    return f(cfg);
 }
 
 // ============================================================================

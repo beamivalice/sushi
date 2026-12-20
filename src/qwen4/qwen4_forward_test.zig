@@ -621,7 +621,6 @@ test "exl3 MTP rows wider than the decode arm refuse by Exl3MtpRowsExceedDecode"
     defer _ = mlx.mlx_array_free(xfm.scalars.one);
     xfm.arch_state = .{};
     xfm.cells = .{};
-    xfm.closures = .{};
     xfm.spec = .{};
     xfm.spec_capture_ssm = false;
     var mw: MoeMlpWeights = .{
@@ -724,7 +723,6 @@ test "exl3 MTP fused rows match N solo calls on the same kernel" {
     defer _ = mlx.mlx_array_free(xfm.scalars.one);
     xfm.arch_state = .{};
     xfm.cells = .{};
-    xfm.closures = .{};
     xfm.spec = .{};
     xfm.spec_capture_ssm = false;
     const prev_st = qwen4_common.qwen4_standin_override;
@@ -2200,7 +2198,6 @@ test "verify MoE rows preserve every value with fewer graph operations" {
     var xfm = try Trunk.init(io, allocator, config, &weights);
     defer xfm.deinit();
     try testing.expect(qwen4_state.ofConst(&xfm).model != null);
-    xfm.compileMoeRouting();
     var prng = std.Random.DefaultPrng.init(924);
     for ([_]usize{ 0, config.num_hidden_layers / 2, config.num_hidden_layers - 1 }) |layer| {
         const mw = &xfm.moe_layers.?[layer].mlp.moe;
@@ -3257,7 +3254,7 @@ test "qwen4 prefill producer -> int8 fusion: end-to-end parity across affine, fp
             .ple_embed_dim = @intCast(ple_emb_dim),
             .ple_conv_kernel = 3,
         };
-        xfm.scalars = try trunk_mod.ScalarConsts.make(s, 1e-6, false, true);
+        xfm.scalars = try trunk_mod.ScalarConsts.make(s, 1e-6);
         defer xfm.scalars.free();
 
         var prng = std.Random.DefaultPrng.init(0xF051);

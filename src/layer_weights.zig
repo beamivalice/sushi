@@ -74,10 +74,6 @@ pub const FullAttnWeights = struct {
     idx_qk_b: mlx.mlx_array = .{ .ctx = null },
     idx_q_norm: mlx.mlx_array = .{ .ctx = null },
     idx_k_norm: mlx.mlx_array = .{ .ctx = null },
-    // MiMo: learned per-head attention sinks (`self_attn.attention_sink_bias`,
-    // [n_heads]). One extra column in the softmax DENOMINATOR, letting a head
-    // attend to "nothing". Null-ctx on every other arch.
-    sinks: mlx.mlx_array = .{ .ctx = null },
     /// q, k and v as one trellis bank, for the decode widths; `q_w`.. are then views of it.
     qkv_stack: ?trunk_stq.Shared = null,
     /// Stacked affine `[q; k; v; idx_qk?]` along axis 0 for single-dispatch S=1 decode QMV.
@@ -206,12 +202,6 @@ pub const MoeMlpWeights = struct {
     shared_gate_vec: mlx.mlx_array = .{ .ctx = null },
     /// The shared expert's gate and up as one trellis bank, for the decode widths; `shared_gate_w` and `shared_up_w` are then views of it.
     shared_gate_up_stack: ?trunk_stq.Shared = null,
-    // MiMo sigmoid routing: f32 [num_experts] bias added to the sigmoid scores for
-    // top-k SELECTION only (weights come from the unbiased scores). Non-null
-    // expert_bias routes moeMLP2 through the sigmoid chain.
-    expert_bias: ?mlx.mlx_array = null,
-    route_norm: bool = true,
-    route_scale: f32 = 1.0,
     /// The folded shared expert's launch geometry per row count (index rows - 1). L-qwen4 fills it once at load, so the
     /// launches take it instead of reading the arrays again on every token; null until then.
     shared_geo: [@intCast(sushi_exl3.policy.GATED_FOLD_MAX_ROWS)]?sushi_exl3.riders_gated.Geometry = @splat(null),
@@ -723,29 +713,6 @@ fn validateQuantShapes(w: mlx.mlx_array, sc: mlx.mlx_array) error{InvalidQuantPa
     }
     const packed_bits = std.math.mul(u64, w_cols, 32) catch return invalidQuantParams("packed bit count overflow (w_cols={d})", .{w_cols});
     return .{ .w_cols = w_cols, .s_cols = s_cols, .packed_bits = packed_bits };
-}
-
-/// Detect quantization bits from weight and scales shapes: bits = (w_cols * 32) / (s_cols * group_size).
-/// Refuses non-2D+, mismatched rank/leading dims, non-float scales, zero/negative columns, unsupported group sizes,
-/// non-divisible geometry, and unsupported bit widths.
-pub fn detectQuantBits(w: mlx.mlx_array, sc: mlx.mlx_array, group_size: u32) error{InvalidQuantParams}!u32 {
-    if (!isValidAffineGroupSize(group_size)) {
-        return invalidQuantParams("unsupported affine group_size={d} (supported: 32, 64, 128)", .{group_size});
-    }
-    const dims = try validateQuantShapes(w, sc);
-    const sc_dtype = mlx.mlx_array_dtype(sc);
-    if (!floatDtypeTable(sc_dtype)) {
-        return invalidQuantParams("unsupported affine scales dtype={s}", .{@tagName(sc_dtype)});
-    }
-    const denom = std.math.mul(u64, dims.s_cols, group_size) catch return invalidQuantParams("scale denominator overflow (s_cols={d}, gs={d})", .{ dims.s_cols, group_size });
-    if (dims.packed_bits % denom != 0) {
-        return invalidQuantParams("w_cols*32 ({d}) not divisible by s_cols*gs ({d}*{d})", .{ dims.packed_bits, dims.s_cols, group_size });
-    }
-    const bits = dims.packed_bits / denom;
-    if (!isValidAffineBits(bits)) {
-        return invalidQuantParams("unsupported affine bits={d} (w_cols={d}, s_cols={d}, gs={d})", .{ bits, dims.w_cols, dims.s_cols, group_size });
-    }
-    return @intCast(bits);
 }
 
 /// Solve an unhinted affine weight from `ratio = (w_cols * 32) / s_cols = bits * group_size`.
@@ -1277,51 +1244,12 @@ pub fn loadSwitchMlpBankIndexed(weights: *const Weights, buf: *[256]u8, prefix: 
 /// guards) reads as "this weight is plain bf16". quant_bits > 0 ⇒ a genuinely
 /// quantized model, so fetch mandatorily — a missing scale stays a clear
 /// MISSING WEIGHT error rather than silently degrading to a dense path.
-pub fn getLayerScaleOrEmpty(weights: *const Weights, buf: *[256]u8, prefix: []const u8, layer: u32, suffix: []const u8, quant_bits: u32) error{ MissingWeight, NameTooLong }!mlx.mlx_array {
+fn getLayerScaleOrEmpty(weights: *const Weights, buf: *[256]u8, prefix: []const u8, layer: u32, suffix: []const u8, quant_bits: u32) error{ MissingWeight, NameTooLong }!mlx.mlx_array {
     if (quant_bits == 0) return mlx.mlx_array_new();
     return try getLayerWeight(weights, buf, prefix, layer, suffix);
 }
 
-/// Split a native fused QKV projection whose value width is independent of its
-/// key width. MiMo's `[q | k | v]` rows are `[nq*hd | nkv*hd | nkv*vhd]`;
-/// `splitFusedQkvRows` remains the symmetric compatibility wrapper.
-pub fn splitFusedQkvAsymRows(
-    arr: mlx.mlx_array,
-    q_rows: u32,
-    k_rows: u32,
-    v_rows: u32,
-    transpose: bool,
-    owned: *std.ArrayList(mlx.mlx_array),
-    allocator: std.mem.Allocator,
-    s: mlx.mlx_stream,
-) ![3]mlx.mlx_array {
-    if (arr.ctx == null) return .{ mlx.mlx_array_new(), mlx.mlx_array_new(), mlx.mlx_array_new() };
-    const shape = mlx.getShape(arr);
-    const total_rows = std.math.add(u32, q_rows, std.math.add(u32, k_rows, v_rows) catch return error.BadFusedQkvShape) catch return error.BadFusedQkvShape;
-    if (shape.len != 2 or shape[0] != @as(c_int, @intCast(total_rows))) return error.BadFusedQkvShape;
-    const bounds = [_]c_int{ 0, @intCast(q_rows), @intCast(q_rows + k_rows), shape[0] };
-    var out: [3]mlx.mlx_array = undefined;
-    for (0..3) |i| {
-        const start = [_]c_int{ bounds[i], 0 };
-        const stop = [_]c_int{ bounds[i + 1], shape[1] };
-        const strides = [_]c_int{ 1, 1 };
-        var view = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(view);
-        try mlx.check(mlx.mlx_slice(&view, arr, &start, 2, &stop, 2, &strides, 2, s));
-        var part = mlx.mlx_array_new();
-        errdefer _ = mlx.mlx_array_free(part);
-        if (transpose) {
-            part = try transposeBf16Weight(view, s);
-        } else {
-            try mlx.check(mlx.mlx_contiguous(&part, view, false, s));
-        }
-        try owned.append(allocator, part);
-        out[i] = part;
-    }
-    return out;
-}
-
-pub fn getLayerBias(weights: *const Weights, buf: *[256]u8, prefix: []const u8, layer: u32, suffix: []const u8, config: *const ModelConfig) error{ MissingWeight, NameTooLong }!mlx.mlx_array {
+fn getLayerBias(weights: *const Weights, buf: *[256]u8, prefix: []const u8, layer: u32, suffix: []const u8, config: *const ModelConfig) error{ MissingWeight, NameTooLong }!mlx.mlx_array {
     if (config.quant_bits == 0) return mlx.mlx_array_new();
     if (config.quant_mode.hasBiases()) return try getLayerWeight(weights, buf, prefix, layer, suffix);
     return getLayerWeightOpt(weights, buf, prefix, layer, suffix) orelse mlx.mlx_array_new();
@@ -1335,8 +1263,8 @@ test "initHost names its arch from birth without GPU scalar allocations or cells
     var shell = try Trunk.initHost(std.testing.allocator, .{ .model_type = "deepseek_v41" }, mlx.gpuStream());
     defer shell.deinit();
     try std.testing.expectEqual(tag, arch_handle.handleOf(&shell).tag);
-    try std.testing.expect(shell.scalars.half.ctx == null);
     try std.testing.expect(shell.scalars.one.ctx == null);
+    try std.testing.expect(shell.scalars.rms_eps_arr.ctx == null);
     try std.testing.expect(shell.cells.bits_cache == null);
     try std.testing.expect(shell.cells.consts == null);
 }
@@ -1947,7 +1875,6 @@ test "imatrix capture on the streamed QUANTIZED MoE path keys the routing's glob
     xfm.scalars = .{ .one = one };
     xfm.cells = .{};
     xfm.arch_state = .{};
-    xfm.closures = .{};
     xfm.spec = .{};
     xfm.imatrix = col;
 
@@ -2025,7 +1952,6 @@ test "exl3 shared add releases routed output study3" {
     xfm.config = .{};
     xfm.arch_state = .{};
     xfm.cells = .{};
-    xfm.closures = .{};
     xfm.spec = .{};
     xfm.spec_capture_ssm = false;
     xfm.expert_stream = null;
@@ -2086,44 +2012,6 @@ test "exl3 shared add releases routed output study3" {
         std.debug.print("[study3 ownership] before={d} after={d} retained={d}\n", .{ before, after, after -| before });
         return error.TestUnexpectedResult;
     }
-}
-
-test "mimo v2 fused qkv split keeps asymmetric value rows" {
-    try mlx.requireGpu();
-    const s = mlx.gpuStream();
-    const allocator = testing.allocator;
-    const q_rows: usize = 4 * 3;
-    const k_rows: usize = 2 * 3;
-    const v_rows: usize = 2 * 2;
-    const in_dim: usize = 5;
-    var raw_data: [((q_rows + k_rows + v_rows) * in_dim)]f32 = undefined;
-    for (&raw_data, 0..) |*v, i| v.* = @floatFromInt(i);
-    const raw = mlx.mlx_array_new_data(
-        raw_data[0..].ptr,
-        &[_]c_int{ @intCast(q_rows + k_rows + v_rows), @intCast(in_dim) },
-        2,
-        .float32,
-    );
-    defer _ = mlx.mlx_array_free(raw);
-    var owned: std.ArrayList(mlx.mlx_array) = .empty;
-    defer {
-        for (owned.items) |arr| _ = mlx.mlx_array_free(arr);
-        owned.deinit(allocator);
-    }
-
-    const parts = try splitFusedQkvAsymRows(
-        raw,
-        @intCast(q_rows),
-        @intCast(k_rows),
-        @intCast(v_rows),
-        false,
-        &owned,
-        allocator,
-        s,
-    );
-    try testing.expectEqualSlices(c_int, &[_]c_int{ @intCast(q_rows), @intCast(in_dim) }, mlx.getShape(parts[0]));
-    try testing.expectEqualSlices(c_int, &[_]c_int{ @intCast(k_rows), @intCast(in_dim) }, mlx.getShape(parts[1]));
-    try testing.expectEqualSlices(c_int, &[_]c_int{ @intCast(v_rows), @intCast(in_dim) }, mlx.getShape(parts[2]));
 }
 
 test "sushi coder uniform qwen4 and mimo banks preserve stored handles" {
@@ -2283,11 +2171,10 @@ test "the eval batch of a full-attention layer holds each live array of it once 
     fa.idx_qk_s = a[13];
     fa.idx_qk_b = a[14];
     fa.idx_q_norm = a[15];
-    fa.sinks = a[0];
     const vec2 = mlx.mlx_vector_array_new();
     defer _ = mlx.mlx_vector_array_free(vec2);
     appendFullAttnWeights(vec2, &fa);
-    try testing.expectEqual(@as(usize, 17), mlx.mlx_vector_array_size(vec2));
+    try testing.expectEqual(@as(usize, 16), mlx.mlx_vector_array_size(vec2));
 }
 
 test "the eval batch of a hyper-connection and a PLE holds each live array of them" {
@@ -2404,7 +2291,6 @@ fn routedParamsCase(bits: u32, group: u32, rows: c_int) !void {
     xfm.config = .{ .hidden_size = hidden, .moe_intermediate_size = inter, .quant_bits = 4, .quant_group_size = 64, .hidden_act = .silu, .num_experts = experts, .num_experts_per_tok = 2 };
     xfm.arch_state = .{};
     xfm.cells = .{};
-    xfm.closures = .{};
     xfm.allocator = testing.allocator;
     xfm.s = s;
     xfm.expert_stream = null;
@@ -2559,40 +2445,7 @@ test "scaleTriple leaves arrays untouched on OOM and transfers cleanly on succes
     }
 }
 
-test "splitFusedQkvAsymRows frees current split cleanly on OOM without double-free" {
-    const s = mlx.engine.stream();
-    defer _ = mlx.mlx_stream_free(s);
-    var fused = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(fused);
-    try mlx.check(mlx.mlx_zeros(&fused, &[_]c_int{ 6, 4 }, 2, .bfloat16, s));
-
-    inline for ([_]bool{ false, true }) |transpose| {
-        // OOM on first append (fail_index = 0): zero arrays in owned, part freed by errdefer.
-        {
-            var owned: std.ArrayList(mlx.mlx_array) = .empty;
-            defer {
-                for (owned.items) |a| _ = mlx.mlx_array_free(a);
-                owned.deinit(std.testing.allocator);
-            }
-            var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
-            try expectError(error.OutOfMemory, splitFusedQkvAsymRows(fused, 2, 2, 2, transpose, &owned, failing.allocator(), s));
-            try std.testing.expectEqual(@as(usize, 0), owned.items.len);
-        }
-        // Success path appends all 3 parts cleanly.
-        {
-            var owned: std.ArrayList(mlx.mlx_array) = .empty;
-            defer {
-                for (owned.items) |a| _ = mlx.mlx_array_free(a);
-                owned.deinit(std.testing.allocator);
-            }
-            const parts = try splitFusedQkvAsymRows(fused, 2, 2, 2, transpose, &owned, std.testing.allocator, s);
-            try std.testing.expectEqual(@as(usize, 3), owned.items.len);
-            for (parts, owned.items) |p, o| try std.testing.expectEqual(p.ctx, o.ctx);
-        }
-    }
-}
-
-test "computeQuantParams and detectQuantBits reject corrupt geometry instead of silently guessing" {
+test "computeQuantParams rejects corrupt geometry instead of silently guessing" {
     const s = mlx.engine.stream();
     defer _ = mlx.mlx_stream_free(s);
     const mk = struct {
@@ -2618,7 +2471,6 @@ test "computeQuantParams and detectQuantBits reject corrupt geometry instead of 
     defer _ = mlx.mlx_array_free(s1d);
     try expectError(error.InvalidQuantParams, computeQuantParams(&cfg_affine, w1d, s2d, 512));
     try expectError(error.InvalidQuantParams, computeQuantParams(&cfg_affine, w2d, s1d, 512));
-    try expectError(error.InvalidQuantParams, detectQuantBits(w1d, s2d, 64));
 
     // Zero w_cols or zero s_cols: refused.
     const w0 = try mk.arr(&.{ 4, 0 }, .uint32, s);
@@ -2627,8 +2479,6 @@ test "computeQuantParams and detectQuantBits reject corrupt geometry instead of 
     defer _ = mlx.mlx_array_free(s0);
     try expectError(error.InvalidQuantParams, computeQuantParams(&cfg_affine, w0, s2d, 512));
     try expectError(error.InvalidQuantParams, computeQuantParams(&cfg_affine, w2d, s0, 512));
-    try expectError(error.InvalidQuantParams, detectQuantBits(w0, s2d, 64));
-    try expectError(error.InvalidQuantParams, detectQuantBits(w2d, s0, 64));
 
     // Zero in_dim hint: refused.
     try expectError(error.InvalidQuantParams, computeQuantParams(&cfg_affine, w2d, s2d, 0));
@@ -2641,13 +2491,11 @@ test "computeQuantParams and detectQuantBits reject corrupt geometry instead of 
     defer _ = mlx.mlx_array_free(w7);
     try expectError(error.InvalidQuantParams, computeQuantParams(&cfg_affine, w7, s2d, 512));
     try expectError(error.InvalidQuantParams, computeQuantParams(&cfg_affine, w7, s2d, null));
-    try expectError(error.InvalidQuantParams, detectQuantBits(w7, s2d, 64));
 
     // Unsupported group size (gs=48: in_dim=384, s_cols=8, w_cols=48 -> bits=4, gs=48): refused.
     const w_gs48 = try mk.arr(&.{ 4, 48 }, .uint32, s);
     defer _ = mlx.mlx_array_free(w_gs48);
     try expectError(error.InvalidQuantParams, computeQuantParams(&cfg_affine, w_gs48, s2d, 384));
-    try expectError(error.InvalidQuantParams, detectQuantBits(w_gs48, s2d, 48));
 
     // Mismatched in_dim vs s_cols (in_dim=512, s_cols=12 -> 512 % 12 != 0): refused.
     const s_bad = try mk.arr(&.{ 4, 12 }, .bfloat16, s);
@@ -2676,7 +2524,6 @@ test "computeQuantParams and detectQuantBits reject corrupt geometry instead of 
     defer _ = mlx.mlx_array_free(s_i32);
     try expectError(error.InvalidQuantParams, computeQuantParams(&cfg_affine, w2d, s_i32, 512));
     try expectError(error.InvalidQuantParams, computeQuantParams(&cfg_affine, w2d, s_i32, null));
-    try expectError(error.InvalidQuantParams, detectQuantBits(w2d, s_i32, 64));
 
     // Mismatched leading dimensions or rank between weight and scales: refused.
     const s_bad_rows = try mk.arr(&.{ 8, 8 }, .bfloat16, s);
@@ -2685,8 +2532,6 @@ test "computeQuantParams and detectQuantBits reject corrupt geometry instead of 
     defer _ = mlx.mlx_array_free(s_3d);
     try expectError(error.InvalidQuantParams, computeQuantParams(&cfg_affine, w2d, s_bad_rows, 512));
     try expectError(error.InvalidQuantParams, computeQuantParams(&cfg_affine, w2d, s_3d, 512));
-    try expectError(error.InvalidQuantParams, detectQuantBits(w2d, s_bad_rows, 64));
-    try expectError(error.InvalidQuantParams, detectQuantBits(w2d, s_3d, 64));
 
     // Unhinted mxfp4 (ratio = 4 * 32 = 128) and mxfp8 (ratio = 8 * 32 = 256) inside an affine config
     // match the hinted branch instead of falsely rejecting mxfp4.

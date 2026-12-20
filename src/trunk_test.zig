@@ -14,7 +14,6 @@ const model_mod = @import("model.zig");
 const model_weights = @import("model_weights.zig");
 const ModelConfig = model_mod.ModelConfig;
 const trunk = @import("trunk.zig");
-const trunk_ops = @import("trunk_ops.zig");
 const trunk_kernels = @import("trunk_kernels.zig");
 const expectError = @import("test_expect.zig").expectError;
 
@@ -878,16 +877,16 @@ test "sushi coder GPU grouped layer matches the original uniform bank" {
 }
 
 test "shared expert gate tail admits the joined verifier envelope only" {
-    try testing.expect(trunk_kernels.sharedGateRowsEligible(&.{ 2, 2, 2, 2 }));
-    try testing.expect(trunk_kernels.sharedGateRowsEligible(&.{ 5, 5, 5, 5 }));
-    try testing.expect(trunk_kernels.sharedGateRowsEligible(&.{ 2, 3 }));
-    try testing.expect(trunk_kernels.sharedGateRowsEligible(&.{ 4, 4, 4, 4, 4, 4, 4, 4 }));
-    try testing.expect(trunk_kernels.sharedGateRowsEligible(&@as([32]c_int, @splat(1))));
-    try testing.expect(!trunk_kernels.sharedGateRowsEligible(&.{ 7, 7, 7, 7, 7 }));
-    try testing.expect(!trunk_kernels.sharedGateRowsEligible(&@as([33]c_int, @splat(1))));
-    try testing.expect(!trunk_kernels.sharedGateRowsEligible(&.{1}));
+    try testing.expect(trunk_kernels.sharedGateRowsEligibleFor(&.{ 2, 2, 2, 2 }, 32));
+    try testing.expect(trunk_kernels.sharedGateRowsEligibleFor(&.{ 5, 5, 5, 5 }, 32));
+    try testing.expect(trunk_kernels.sharedGateRowsEligibleFor(&.{ 2, 3 }, 32));
+    try testing.expect(trunk_kernels.sharedGateRowsEligibleFor(&.{ 4, 4, 4, 4, 4, 4, 4, 4 }, 32));
+    try testing.expect(trunk_kernels.sharedGateRowsEligibleFor(&@as([32]c_int, @splat(1)), 32));
+    try testing.expect(!trunk_kernels.sharedGateRowsEligibleFor(&.{ 7, 7, 7, 7, 7 }, 32));
+    try testing.expect(!trunk_kernels.sharedGateRowsEligibleFor(&@as([33]c_int, @splat(1)), 32));
+    try testing.expect(!trunk_kernels.sharedGateRowsEligibleFor(&.{1}, 32));
 
-    // Stream-aware ceiling: Cooler widens to 64 total rows and widths 1..9, while MLX stays at 32.
+    // Cooler ceiling: 64 total rows and widths 1..9.
     for (33..65) |rows| {
         const ones: [64]c_int = @splat(1);
         try testing.expect(trunk_kernels.sharedGateRowsEligibleFor(ones[0..rows], 64));
@@ -909,7 +908,7 @@ test "shared expert gate tail admits the joined verifier envelope only" {
     try testing.expect(!trunk_kernels.sharedGateRowsEligibleFor(&.{ 0, 1 }, 64));
 }
 
-test "Cooler joined router (dense & affine8) and shared gate tail match serial bit-exact through 64 rows with zero late pipelines and MLX 32-row cap" {
+test "Cooler joined router (dense & affine8) and shared gate tail match serial bit-exact through 64 rows with zero late pipelines" {
     const trunk_moe = @import("trunk_moe.zig");
     const mtp_dense_rows = @import("mtp_dense_rows.zig");
     const mtp_qmv = @import("mtp_qmv.zig");
@@ -923,84 +922,7 @@ test "Cooler joined router (dense & affine8) and shared gate tail match serial b
     const gs: c_int = 64;
     var rng = std.Random.DefaultPrng.init(0xB464);
 
-    // 1. Legacy MLX stream keeps its 32-row ceiling (<= 32 engages, 33/40/64 decline to null).
-    {
-        const ms = mlx.gpuStream();
-        var cache = try trunk.KVCache.init(testing.allocator, 0);
-        defer cache.deinit();
-        var t = std.mem.zeroInit(Trunk, .{ .s = ms, .allocator = testing.allocator, .cache = cache });
-        const raw = try test_support.attn256RandBf16Scaled(rng.random(), &.{ n_exp, k }, 0.1, ms);
-        defer _ = mlx.mlx_array_free(raw);
-        const gate = try test_support.attn256RandBf16Scaled(rng.random(), &.{ 1, k }, 0.1, ms);
-        defer _ = mlx.mlx_array_free(gate);
-        var router_w = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(router_w);
-        var gate_w = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(gate_w);
-        try mlx.check(mlx.mlx_transpose_axes(&router_w, raw, &.{ 1, 0 }, 2, ms));
-        try mlx.check(mlx.mlx_transpose_axes(&gate_w, gate, &.{ 1, 0 }, 2, ms));
-        try mlx.check(mlx.mlx_array_eval(router_w));
-        try mlx.check(mlx.mlx_array_eval(gate_w));
-        var wh: [n_exp * k / 4]u32 = undefined;
-        for (&wh) |*v| v.* = rng.random().int(u32);
-        const sh: [n_exp * k / gs]u16 = @splat(0x3b80);
-        const bh: [n_exp * k / gs]u16 = @splat(0xbf00);
-        const aw = mlx.mlx_array_new_data(&wh, &.{ n_exp, k / 4 }, 2, .uint32);
-        defer _ = mlx.mlx_array_free(aw);
-        const asc = mlx.mlx_array_new_data(&sh, &.{ n_exp, k / gs }, 2, .bfloat16);
-        defer _ = mlx.mlx_array_free(asc);
-        const abi = mlx.mlx_array_new_data(&bh, &.{ n_exp, k / gs }, 2, .bfloat16);
-        defer _ = mlx.mlx_array_free(abi);
-
-        const mw_dense = std.mem.zeroInit(MoeMlpWeights, .{
-            .router = Linear{ .dense = router_w },
-            .shared_expert_gate = Linear{ .dense = gate_w },
-        });
-        var aff_solved: @import("linear.zig").Affine.Solved = .{ .bits = 8, .group = gs, .mode = .affine };
-        const mw_aff = std.mem.zeroInit(MoeMlpWeights, .{
-            .router = Linear{ .affine = .{ .w = aw, .s = asc, .b = abi, .solved = &aff_solved } },
-            .shared_expert_gate = Linear{ .dense = gate_w },
-        });
-
-        const calls_saved = trunk.mtp_verify_shared_gate_rows_calls;
-        defer trunk.mtp_verify_shared_gate_rows_calls = calls_saved;
-
-        // 32 rows engages on MLX for dense router, affine8 router, and shared gate.
-        const x32 = try test_support.attn256RandBf16Scaled(rng.random(), &.{ 1, 32, k }, 1, ms);
-        defer _ = mlx.mlx_array_free(x32);
-        const dr0_b = mtp_dense_rows.calls[0];
-        const r32 = (try trunk_moe.moeJoinedRouter(&t, x32, 32, &mw_dense)) orelse return error.MlxRouterDeclined;
-        defer _ = mlx.mlx_array_free(r32);
-        try testing.expect(mtp_dense_rows.calls[0] > dr0_b);
-        const qmv_b = mtp_qmv.rows_arm_calls[0];
-        const ra32 = (try trunk_moe.moeJoinedRouter(&t, x32, 32, &mw_aff)) orelse return error.MlxAffRouterDeclined;
-        defer _ = mlx.mlx_array_free(ra32);
-        try testing.expect(mtp_qmv.rows_arm_calls[0] > qmv_b);
-        const slots4: [4]mlx.mlx_array = .{ x32, x32, x32, x32 };
-        const w4: [4]c_int = @splat(8);
-        const dr1_b = mtp_dense_rows.calls[1];
-        const sg_b = trunk.mtp_verify_shared_gate_rows_calls;
-        const g32 = (try trunk_moe.moeAddSharedGateRows(&t, x32, x32, &slots4, x32, &w4, &mw_dense)) orelse return error.MlxGateDeclined;
-        defer _ = mlx.mlx_array_free(g32);
-        try testing.expect(mtp_dense_rows.calls[1] > dr1_b);
-        try testing.expect(trunk.mtp_verify_shared_gate_rows_calls > sg_b);
-        try mlx.check(mlx.mlx_array_eval(r32));
-        try mlx.check(mlx.mlx_array_eval(ra32));
-        try mlx.check(mlx.mlx_array_eval(g32));
-
-        // 33, 40, 64 decline on MLX.
-        for ([_]c_int{ 33, 40, 64 }) |rows| {
-            const xr = try test_support.attn256RandBf16Scaled(rng.random(), &.{ 1, rows, k }, 1, ms);
-            defer _ = mlx.mlx_array_free(xr);
-            try testing.expect((try trunk_moe.moeJoinedRouter(&t, xr, @intCast(rows), &mw_dense)) == null);
-            try testing.expect((try trunk_moe.moeJoinedRouter(&t, xr, @intCast(rows), &mw_aff)) == null);
-            var wbuf: [64]c_int = @splat(1);
-            var sbuf: [64]mlx.mlx_array = @splat(xr);
-            try testing.expect((try trunk_moe.moeAddSharedGateRows(&t, xr, xr, sbuf[0..@intCast(rows)], xr, wbuf[0..@intCast(rows)], &mw_dense)) == null);
-        }
-    }
-
-    // 2. Cooler stream widens joined dense/affine8 routers & shared gate to 64 rows (widths 1..9), 0 late pipelines after seal, and declines 65.
+    // Cooler stream widens joined dense/affine8 routers & shared gate to 64 rows (widths 1..9), 0 late pipelines after seal, and declines 65.
     const was = mlx.engine.enabled;
     mlx.engine.enabled = true;
     defer test_support.restoreEngine(was);
@@ -1218,7 +1140,7 @@ test "Trunk.initTrunk drops transformed offset norm and cleans up cleanly on mid
     try t.expectEqual(@as(u32, 2), weights.count());
 }
 
-test "trunk_ops: geluErf and maskScalars never capture arena stores into TrunkConsts under planActive" {
+test "trunk_ops: maskScalars never captures arena stores into TrunkConsts under planActive" {
     try mlx.requireGpu();
     const core = @import("tensor/core.zig");
     const t = std.testing;
@@ -1235,7 +1157,7 @@ test "trunk_ops: geluErf and maskScalars never capture arena stores into TrunkCo
 
     var xfm = test_support.testTrunk("qwen4_exp");
     xfm.s = s;
-    xfm.closures = .{};
+    xfm.allocator = t.allocator;
     xfm.cells = try trunk.TrunkCells.create(t.allocator);
     defer xfm.cells.destroy(t.allocator);
     {
@@ -1243,7 +1165,7 @@ test "trunk_ops: geluErf and maskScalars never capture arena stores into TrunkCo
         defer w.end();
         const sc = mlx.engine.enter(s);
         defer sc.end();
-        xfm.scalars = try trunk.ScalarConsts.make(s, 1e-6, false, false);
+        xfm.scalars = try trunk.ScalarConsts.make(s, 1e-6);
     }
     defer xfm.scalars.free();
 
@@ -1251,20 +1173,9 @@ test "trunk_ops: geluErf and maskScalars never capture arena stores into TrunkCo
         try core.beginNarrow();
         errdefer core.abortNarrow();
         {
-            var x = mlx.mlx_array_new();
-            defer _ = mlx.mlx_array_free(x);
-            try mlx.check(mlx.mlx_zeros(&x, &[_]c_int{ 1, 4 }, 2, .bfloat16, s));
-
-            xfm.config.hidden_act = .gelu;
-            const g_out = try trunk_ops.computeGeglu(&xfm, x, x);
-            defer _ = mlx.mlx_array_free(g_out);
-            try t.expect(mlx.engine.isOurs(g_out));
-            try t.expect(xfm.cells.consts.?.inv_sqrt2[0] == null);
-
-            xfm.config.hidden_act = .relu_sq;
-            const r_out = try trunk_ops.computeGeglu(&xfm, x, x);
-            defer _ = mlx.mlx_array_free(r_out);
-            try t.expect(mlx.engine.isOurs(r_out));
+            const mask = try xfm.buildBatchedDecodeMask(&.{ 3, 2 }, 6, 1);
+            defer _ = mlx.mlx_array_free(mask);
+            try t.expect(mlx.engine.isOurs(mask));
             try t.expect(xfm.cells.consts.?.mask_zero == null);
             try t.expect(xfm.cells.consts.?.mask_neg_inf == null);
         }

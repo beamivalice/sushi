@@ -28,7 +28,6 @@ const fp8_block = @import("fp8_block.zig");
 const forward_diag = @import("forward_diag.zig");
 const arch_state_mod = @import("arch/handle.zig");
 const arch_config = @import("arch/config.zig");
-const arch_moe = @import("arch/handle.zig");
 const MAX_BATCH_ROWS = kv_cache.MAX_BATCH_ROWS;
 const ImatrixTap = moe_stream_compute.ImatrixTap;
 const MoeLayerWeights = layer_weights.MoeLayerWeights;
@@ -74,7 +73,6 @@ const routerSwapLogits = moe_stream_compute.routerSwapLogits;
 const slabMoeWeights = moe_stream_compute.slabMoeWeights;
 const scalarOf = mlx_util.scalarOf;
 const shouldStreamExpertBank = layer_weights.shouldStreamExpertBank;
-const splitFusedQkvAsymRows = layer_weights.splitFusedQkvAsymRows;
 const verifyExpertReduce = verify_moe.verifyExpertReduce;
 const verifyExpertReuse = verify_moe.verifyExpertReuse;
 const verifyIndexedExpertInput = verify_moe.verifyIndexedExpertInput;
@@ -97,8 +95,6 @@ const Trunk = trunk.Trunk;
 const trunk_kernels = @import("trunk_kernels.zig");
 const trunk_ops = @import("trunk_ops.zig");
 
-/// No-op on Sushi Cooler (zero MLX JIT closures).
-pub fn compileMoeRouting(_: *Trunk) void {}
 /// Result type for the MoE routing helpers. Both fields are owned arrays —
 /// caller is responsible for freeing them.
 pub const MoeRouting = struct { inds: mlx.mlx_array, norm_scores: mlx.mlx_array, gate_logit: mlx.mlx_array = .{ .ctx = null } };
@@ -244,7 +240,7 @@ pub fn moeJoinedRouter(self: *Trunk, joined_input: mlx.mlx_array, total_tokens: 
     // `denseMatmul`) and 8-bit affine weights with biases (`mtp_qmv.matmul`).
     // Other router kinds (4/6-bit affine, mxfp, fp8_block, trellis) and wider
     // joins keep the per-slot loop.
-    const max_rows: u64 = if (mlx.engine.isStream(self.s)) 64 else 32;
+    const max_rows: u64 = 64;
     const join_router = total_tokens >= 2 and total_tokens <= max_rows and switch (mw.router) {
         .dense => true,
         .affine => |*a| a.b.ctx != null and blk: {
@@ -258,7 +254,6 @@ pub fn moeJoinedRouter(self: *Trunk, joined_input: mlx.mlx_array, total_tokens: 
 }
 
 pub fn moeRouterLogits(self: *Trunk, router_x: mlx.mlx_array, mw: *const MoeMlpWeights) !mlx.mlx_array {
-    if (try arch_moe.routerLogits(self, router_x, mw)) |logits| return logits;
     return mw.router.apply(self.linearCtx(), router_x);
 }
 
@@ -410,8 +405,7 @@ pub fn moeAddSharedDown(self: *Trunk, expert_sum: mlx.mlx_array, expert_x: mlx.m
 }
 
 pub fn moeAddSharedGateRows(self: *Trunk, expert_sum: mlx.mlx_array, joined_input: mlx.mlx_array, inputs: []const mlx.mlx_array, down: mlx.mlx_array, widths: []const c_int, mw: *const MoeMlpWeights) !?mlx.mlx_array {
-    const max_rows: c_int = if (mlx.engine.isStream(self.s)) 64 else 32;
-    if (!trunk_kernels.sharedGateRowsEligibleFor(widths, max_rows) or inputs.len != widths.len) return null;
+    if (!trunk_kernels.sharedGateRowsEligibleFor(widths, 64) or inputs.len != widths.len) return null;
     const gate_logit = try self.qmatmul(joined_input, &mw.shared_expert_gate);
     defer _ = mlx.mlx_array_free(gate_logit);
     const result = try self.moeSharedGateTail(expert_sum, gate_logit, down);
@@ -454,12 +448,10 @@ fn moeVerifyRowsSolo(self: *Trunk, inputs: []const mlx.mlx_array, mw: *const Moe
 }
 
 pub fn moeVerifyRows(self: *Trunk, inputs: []const mlx.mlx_array, mw: *const MoeMlpWeights) ![]mlx.mlx_array {
-    const max_slots: usize = if (mlx.engine.isStream(self.s)) MAX_BATCH_ROWS else 16;
     if (!arch_state_mod.rowVerify(&self.arch_state) or !mlx.streamIsGpu(self.s) or !moeRouterFusedEnabled() or
-        inputs.len < 2 or inputs.len > max_slots or self.config.hidden_size < 32 or self.config.num_experts_per_tok >= 32 or
+        inputs.len < 2 or inputs.len > MAX_BATCH_ROWS or self.config.hidden_size < 32 or self.config.num_experts_per_tok >= 32 or
         mw.shared_expert_gate == .absent or arch_kernels.moeStandin().moe_shared or
-        self.config.num_experts == 0 or self.config.num_experts_per_tok == 0 or
-        mw.expert_bias != null)
+        self.config.num_experts == 0 or self.config.num_experts_per_tok == 0)
     {
         return moeVerifyRowsSolo(self, inputs, mw);
     }
@@ -565,10 +557,6 @@ const MoeRoutingOverride = struct {
     shared_gated: ?mlx.mlx_array = null,
 };
 
-pub fn moeMLPStreamed(self: *Trunk, ctx: *ForwardCtx, x: mlx.mlx_array, mw: *const MoeMlpWeights, layer: u16) !mlx.mlx_array {
-    return self.moeMLP2WithRouter(x, x, mw, null, false, .{ .ctx = ctx, .layer = layer }, null);
-}
-
 pub const StreamMoe = struct {
     stream_ctx: MoeStreamCtx,
     expert_x: mlx.mlx_array,
@@ -647,7 +635,7 @@ fn streamedMoeResult(self: *Trunk, stream_ctx: MoeStreamCtx, expert_x: mlx.mlx_a
     const swap_tolerance = expert_plan.shared().pick_tolerance;
     var swap_logits = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(swap_logits);
-    if (expertSwapKind(swap_tolerance, mw.expert_bias != null, self.config.moe_sigmoid_router, self.imatrix != null, mlx.getShape(inds))) |kind| if (router_logits.ctx != null) {
+    if (expertSwapKind(swap_tolerance, false, self.config.moe_sigmoid_router, self.imatrix != null, mlx.getShape(inds))) |kind| if (router_logits.ctx != null) {
         try routerSwapLogits(&swap_logits, router_logits, kind, self.s);
     };
     detail.build_ns = sync_clock.lap();
@@ -660,10 +648,7 @@ fn streamedMoeResult(self: *Trunk, stream_ctx: MoeStreamCtx, expert_x: mlx.mlx_a
         try mlx.check(mlx.mlx_take_axis(&slots, rr.map, ids_contiguous, 0, self.s));
         const none: [expert_stream_mod.quant.component_count]mlx.mlx_array = @splat(.{ .ctx = null });
         const mw_bank = moe_stream_compute.raggedMoeWeights(mw, &none, rr.bank);
-        const out = try self.moeMLP2WithRouter(expert_x, expert_x, &mw_bank, null, false, null, .{ .inds = slots, .norm_scores = norm_scores });
-        errdefer _ = mlx.mlx_array_free(out);
-        if (!mlx.engine.isStream(self.s)) try handOffStreamedResult(out, streamRows(mlx.getShape(inds)));
-        return out;
+        return try self.moeMLP2WithRouter(expert_x, expert_x, &mw_bank, null, false, null, .{ .inds = slots, .norm_scores = norm_scores });
     };
     const dry = mlx.engine.dryOn();
     if (!dry and engine.routeProbeActive()) {
@@ -1242,12 +1227,11 @@ pub fn moeMLP2WithRouterMode(self: *Trunk, router_x: mlx.mlx_array, expert_x_in:
         }
     };
 
-    // Top-K + softmax/renormalize as a single fused kernel (when compiled).
-    // expert_bias bound: sigmoid+bias selection instead of softmax.
+    // Top-K + softmax/renormalize as a single fused kernel.
     // At decode and verify widths (1..16 rows) the shared-expert gate's logit rides the softmax router kernel.
     const gate_fold: ?RouterGate = blk: {
         if (routing_override != null or router_override != null or stream_ctx != null or skip_shared) break :blk null;
-        if (mw.shared_expert_gate == .absent or mw.expert_bias != null or mw.shared_gate_vec.ctx == null or arch_kernels.moeStandin().moe_shared or arch_kernels.moeStandin().moe_router) break :blk null;
+        if (mw.shared_expert_gate == .absent or mw.shared_gate_vec.ctx == null or arch_kernels.moeStandin().moe_shared or arch_kernels.moeStandin().moe_router) break :blk null;
         const wn = mlx.mlx_array_size(mw.shared_gate_vec);
         const xs = mlx.getShape(expert_x);
         if (wn == 0 or xs.len < 2 or xs[xs.len - 1] != @as(c_int, @intCast(wn))) break :blk null;
@@ -1262,9 +1246,7 @@ pub fn moeMLP2WithRouterMode(self: *Trunk, router_x: mlx.mlx_array, expert_x_in:
         var weights = mlx.mlx_array_new();
         try mlx.check(mlx.mlx_array_set(&weights, given.norm_scores));
         break :blk .{ .inds = ids, .norm_scores = weights };
-    } else if (mw.expert_bias) |bias|
-        try arch_moe.biasRouting(self, router_logits, bias)
-    else if (try cachePenaltyOf(self, stream_ctx, router_logits)) |penalty|
+    } else if (try cachePenaltyOf(self, stream_ctx, router_logits)) |penalty|
         try cachePenalizedRouting(self, router_logits, penalty)
     else
         try computeMoeRouting(self, router_logits, gate_fold);
@@ -1743,8 +1725,6 @@ pub fn initMoeLayers(allocator: std.mem.Allocator, config: ModelConfig, weights:
         owned_bf16.deinit(allocator);
     }
     const hyper_connected = arch_config.hyperConnected(&config);
-    const qkv_split_rows = arch_config.fact(&config, "qkv_split_rows");
-    const bias_routed_moe = arch_config.fact(&config, "bias_routed_moe");
     var exl3_idx: ?layer_weights.Exl3LayerIndex = if (config.isMoe() and config.expert_layout == .exl3_k4 and !shouldStreamExpertBank(&config, prefix))
         try layer_weights.Exl3LayerIndex.build(allocator, weights, prefix)
     else
@@ -1936,96 +1916,6 @@ pub fn initMoeLayers(allocator: std.mem.Allocator, config: ModelConfig, weights:
                     }
                 }
             }
-        } else if (qkv_split_rows) {
-            // MiMo V2 supports both converter-split projections and the HF
-            // native fused QKV tensor. The latter is split by explicit row
-            // counts because K and V use different per-head widths.
-            const q_rows: u32 = config.layerNumHeads(li) * config.layerHeadDim(li);
-            const k_rows: u32 = config.layerKVHeads(li) * config.layerHeadDim(li);
-            const v_rows: u32 = config.layerKVHeads(li) * config.layerVHeadDim(li);
-            var q_w: mlx.mlx_array = undefined;
-            var q_s: mlx.mlx_array = undefined;
-            var q_b: mlx.mlx_array = undefined;
-            var k_w: mlx.mlx_array = undefined;
-            var k_s: mlx.mlx_array = undefined;
-            var k_b: mlx.mlx_array = undefined;
-            var v_w: mlx.mlx_array = undefined;
-            var v_s: mlx.mlx_array = undefined;
-            var v_b: mlx.mlx_array = undefined;
-            const fused_opt = getLayerWeightOpt(weights, name_buf, prefix, li, "self_attn.qkv_proj.weight");
-            if (fused_opt != null and mlx.mlx_array_dtype(fused_opt.?) == .uint8) {
-                // FP8 source QKV: rank-local rows the forward splits (`mimoAttnWith`).
-                q_w = fused_opt.?;
-                q_s = getLayerWeightOpt(weights, name_buf, prefix, li, "self_attn.qkv_proj.scales") orelse return error.MissingWeight;
-                q_b = mlx.mlx_array_new();
-                k_w = mlx.mlx_array_new();
-                k_s = mlx.mlx_array_new();
-                k_b = mlx.mlx_array_new();
-                v_w = mlx.mlx_array_new();
-                v_s = mlx.mlx_array_new();
-                v_b = mlx.mlx_array_new();
-            } else if (fused_opt) |fused_w| {
-                const fused_s = getLayerWeightOpt(weights, name_buf, prefix, li, "self_attn.qkv_proj.scales") orelse mlx.mlx_array_new();
-                const fused_b = getLayerWeightOpt(weights, name_buf, prefix, li, "self_attn.qkv_proj.biases") orelse mlx.mlx_array_new();
-                const own_fused_s = fused_s.ctx == null;
-                const own_fused_b = fused_b.ctx == null;
-                defer {
-                    if (own_fused_s) _ = mlx.mlx_array_free(fused_s);
-                    if (own_fused_b) _ = mlx.mlx_array_free(fused_b);
-                }
-                const fused_transpose = fused_s.ctx == null;
-                const parts_w = try splitFusedQkvAsymRows(fused_w, q_rows, k_rows, v_rows, fused_transpose, &owned_bf16, allocator, s);
-                const parts_s = try splitFusedQkvAsymRows(fused_s, q_rows, k_rows, v_rows, false, &owned_bf16, allocator, s);
-                const parts_b = try splitFusedQkvAsymRows(fused_b, q_rows, k_rows, v_rows, false, &owned_bf16, allocator, s);
-                // Drop the consumed fused QKV keys immediately; `parts_*` keep refcounted handles alive
-                // through `Trunk.initTrunk`'s batched `mlx_eval` without stalling per layer.
-                weights.drop(std.fmt.bufPrint(name_buf, "{s}.layers.{d}.self_attn.qkv_proj.weight", .{ prefix, li }) catch unreachable);
-                if (!own_fused_s) weights.drop(std.fmt.bufPrint(name_buf, "{s}.layers.{d}.self_attn.qkv_proj.scales", .{ prefix, li }) catch unreachable);
-                if (!own_fused_b) weights.drop(std.fmt.bufPrint(name_buf, "{s}.layers.{d}.self_attn.qkv_proj.biases", .{ prefix, li }) catch unreachable);
-                q_w = parts_w[0];
-                k_w = parts_w[1];
-                v_w = parts_w[2];
-                q_s = parts_s[0];
-                k_s = parts_s[1];
-                v_s = parts_s[2];
-                q_b = parts_b[0];
-                k_b = parts_b[1];
-                v_b = parts_b[2];
-            } else {
-                q_w = try getLayerWeight(weights, name_buf, prefix, li, "self_attn.q_proj.weight");
-                q_s = getLayerWeightOpt(weights, name_buf, prefix, li, "self_attn.q_proj.scales") orelse mlx.mlx_array_new();
-                q_b = getLayerWeightOpt(weights, name_buf, prefix, li, "self_attn.q_proj.biases") orelse mlx.mlx_array_new();
-                k_w = try getLayerWeight(weights, name_buf, prefix, li, "self_attn.k_proj.weight");
-                k_s = getLayerWeightOpt(weights, name_buf, prefix, li, "self_attn.k_proj.scales") orelse mlx.mlx_array_new();
-                k_b = getLayerWeightOpt(weights, name_buf, prefix, li, "self_attn.k_proj.biases") orelse mlx.mlx_array_new();
-                v_w = try getLayerWeight(weights, name_buf, prefix, li, "self_attn.v_proj.weight");
-                v_s = getLayerWeightOpt(weights, name_buf, prefix, li, "self_attn.v_proj.scales") orelse mlx.mlx_array_new();
-                v_b = getLayerWeightOpt(weights, name_buf, prefix, li, "self_attn.v_proj.biases") orelse mlx.mlx_array_new();
-                try maybeTransposeForBf16(&q_w, q_s, &owned_bf16, allocator, s);
-                try maybeTransposeForBf16(&k_w, k_s, &owned_bf16, allocator, s);
-                try maybeTransposeForBf16(&v_w, v_s, &owned_bf16, allocator, s);
-            }
-            lw.attn = .{ .full = .{
-                .q_w = q_w,
-                .q_s = q_s,
-                .q_b = q_b,
-                .k_w = k_w,
-                .k_s = k_s,
-                .k_b = k_b,
-                .v_w = v_w,
-                .v_s = v_s,
-                .v_b = v_b,
-                .o_w = try getLayerWeight(weights, name_buf, prefix, li, "self_attn.o_proj.weight"),
-                .o_s = getLayerWeightOpt(weights, name_buf, prefix, li, "self_attn.o_proj.scales") orelse mlx.mlx_array_new(),
-                .o_b = getLayerWeightOpt(weights, name_buf, prefix, li, "self_attn.o_proj.biases") orelse mlx.mlx_array_new(),
-                .q_norm = mlx.mlx_array_new(),
-                .k_norm = mlx.mlx_array_new(),
-                .sinks = if (config.layerHasAttnSinks(li))
-                    try getLayerWeight(weights, name_buf, prefix, li, "self_attn.attention_sink_bias")
-                else
-                    mlx.mlx_array_new(),
-            } };
-            try maybeTransposeForBf16(&lw.attn.full.o_w, lw.attn.full.o_s, &owned_bf16, allocator, s);
         } else {
             var q = try layerProj(weights, name_buf, &config, li, "self_attn.q_proj", .by_config, &owned_bf16, allocator, s);
             var k = try layerProj(weights, name_buf, &config, li, "self_attn.k_proj", .by_config, &owned_bf16, allocator, s);
@@ -2160,79 +2050,7 @@ pub fn initMoeLayers(allocator: std.mem.Allocator, config: ModelConfig, weights:
 
         const layer_is_moe = config.isMoe() and li >= config.first_k_dense_replace;
 
-        if (layer_is_moe and bias_routed_moe) {
-            // MiMo V2: sigmoid/noaux_tc routing with a selection-only
-            // correction bias, no shared expert, and biasless mxfp4 banks.
-            const stream_bank = shouldStreamExpertBank(&config, prefix);
-            const exl3 = config.expert_layout == .exl3_k4;
-            var switch_bank: SwitchMlpBank = if (stream_bank) .{
-                .gate_w = mlx.mlx_array_new(),
-                .gate_s = mlx.mlx_array_new(),
-                .gate_b = mlx.mlx_array_new(),
-                .up_w = mlx.mlx_array_new(),
-                .up_s = mlx.mlx_array_new(),
-                .up_b = mlx.mlx_array_new(),
-                .down_w = mlx.mlx_array_new(),
-                .down_s = mlx.mlx_array_new(),
-                .down_b = mlx.mlx_array_new(),
-            } else try layer_weights.loadSwitchMlpBankIndexed(weights, name_buf, prefix, li, exl3, &config, s, if (exl3_idx) |*idx| idx else null);
-            if (switch_bank.ragged) |*rb| {
-                errdefer rb.deinit();
-                try rb.handOff(allocator, &owned_bf16);
-            }
-            var router_w = try getLayerWeight(weights, name_buf, prefix, li, "mlp.gate.weight");
-            const router_s = getLayerWeightOpt(weights, name_buf, prefix, li, "mlp.gate.scales") orelse mlx.mlx_array_new();
-            const router_b = getLayerWeightOpt(weights, name_buf, prefix, li, "mlp.gate.biases") orelse mlx.mlx_array_new();
-            // Routing is f32 (`arch_moe.routerLogits`): widen once here rather than per forward,
-            // transposing locally so we neither pin a dead pre-widen transpose in `owned_bf16`
-            // nor retain the consumed bf16 source in `weights`.
-            if (arch_moe.widensRouter(&config) and router_s.ctx == null and mlx.mlx_array_dtype(router_w) != .float32) {
-                const w_t = try mlx_util.transposeBf16Weight(router_w, s);
-                defer _ = mlx.mlx_array_free(w_t);
-                var w32 = mlx.mlx_array_new();
-                errdefer _ = mlx.mlx_array_free(w32);
-                try mlx.check(mlx.mlx_astype(&w32, w_t, .float32, s));
-                try owned_bf16.append(allocator, w32);
-                weights.drop(std.fmt.bufPrint(name_buf, "{s}.layers.{d}.mlp.gate.weight", .{ prefix, li }) catch unreachable);
-                router_w = w32;
-            } else {
-                try maybeTransposeForBf16(&router_w, router_s, &owned_bf16, allocator, s);
-            }
-            lw.mlp = .{ .moe = .{
-                .router = try Linear.bind(&config, router_w, router_s, router_b),
-                .exl3_ragged = switch_bank.ragged,
-                .exl3_decode = if (exl3) config.expertDecode() else null,
-                .switch_gate_w = switch_bank.gate_w,
-                .switch_gate_s = switch_bank.gate_s,
-                .switch_gate_b = switch_bank.gate_b,
-                .switch_up_w = switch_bank.up_w,
-                .switch_up_s = switch_bank.up_s,
-                .switch_up_b = switch_bank.up_b,
-                .switch_down_w = switch_bank.down_w,
-                .switch_down_s = switch_bank.down_s,
-                .switch_down_b = switch_bank.down_b,
-                .shared_gate_w = mlx.mlx_array_new(),
-                .shared_gate_s = mlx.mlx_array_new(),
-                .shared_gate_b = mlx.mlx_array_new(),
-                .shared_up_w = mlx.mlx_array_new(),
-                .shared_up_s = mlx.mlx_array_new(),
-                .shared_up_b = mlx.mlx_array_new(),
-                .shared_down_w = mlx.mlx_array_new(),
-                .shared_down_s = mlx.mlx_array_new(),
-                .shared_down_b = mlx.mlx_array_new(),
-                .expert_bias = try getLayerWeight(weights, name_buf, prefix, li, "mlp.gate.e_score_correction_bias"),
-                .route_norm = config.moe_route_norm,
-                .route_scale = config.router_scaling_factor,
-            } };
-            {
-                const mw = &lw.mlp.moe;
-                if (!exl3) {
-                    try maybeTransposeForBf16(&mw.switch_gate_w, mw.switch_gate_s, &owned_bf16, allocator, s);
-                    try maybeTransposeForBf16(&mw.switch_up_w, mw.switch_up_s, &owned_bf16, allocator, s);
-                    try maybeTransposeForBf16(&mw.switch_down_w, mw.switch_down_s, &owned_bf16, allocator, s);
-                }
-            }
-        } else if (layer_is_moe) {
+        if (layer_is_moe) {
             // Each `*_s`/`*_b` is loaded optionally — a plain-bf16 router
             // (`mlp.gate`) and shared-expert gate (`mlp.shared_expert_gate`) carry
             // no scales/biases. The shared-expert WEIGHTS themselves are also

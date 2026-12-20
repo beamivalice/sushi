@@ -212,12 +212,8 @@ pub const RuntimeTraits = struct {
     load_ubench_rollback: ?*const fn (*Trunk, *ForwardCtx) err_name.Result(void) = null,
     load_ubench_drop_mark: ?*const fn (*Trunk) void = null,
 
-    // Optional MoE routing hooks.
-    moe_router_logits: ?*const fn (*Trunk, mlx.mlx_array, *const trunk.MoeMlpWeights) err_name.Result(?mlx.mlx_array) = null,
     /// Optional live cache-bias hot-update hook for archs whose stream engine does not live on `Trunk.expert_stream`.
     apply_cache_bias: ?*const fn (*Trunk, f32, ?[]const u8, bool, bool) bool = null,
-    moe_bias_routing: ?*const fn (*const Trunk, mlx.mlx_array, mlx.mlx_array) err_name.Result(Trunk.MoeRouting) = null,
-    moe_widens_router: ?*const fn (*const ModelConfig) bool = null,
 
     // Optional adaptive-serving hooks.
     adaptive_enabled: ?*const fn (*Trunk) bool = null,

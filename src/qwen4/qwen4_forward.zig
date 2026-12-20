@@ -640,7 +640,7 @@ pub fn qwen4VerifyRowsEligible(self: *Trunk, token_rows: []const mlx.mlx_array, 
     const si = qwen4Standin();
     if (si.gdn or si.attn or si.mlp or si.gdn_recur or si.gdn_proj or si.attn_qsa or si.attn_sdpa or si.hc or si.moe_shared or si.moe_router or si.moe_gateup or si.moe_down) return false;
     for (self.moe_layers.?) |lw| switch (lw.mlp) {
-        .moe => |*mw| if (mw.expert_bias != null) return false,
+        .moe => {},
         else => return false,
     };
     var total_tokens: u64 = 0;

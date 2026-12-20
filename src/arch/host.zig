@@ -138,7 +138,7 @@ pub fn initHost(allocator: std.mem.Allocator, config: ModelConfig, s: mlx.mlx_st
 }
 
 /// Tears down only the host-shell fields of an arch-owned model (no legacy trunk weights,
-/// `TrunkCells`, JIT closures, `YarnTables`, `ScalarConsts`, `ssm_entries`, or `moe_layers`).
+/// `TrunkCells`, `YarnTables`, `ScalarConsts`, `ssm_entries`, or `moe_layers`).
 pub fn deinitHost(xfm: *Trunk) void {
     mlx.engine.forgetSlot(&xfm.cooler_budget);
     xfm.flushImatrix();
@@ -343,7 +343,8 @@ test "ModelHost: init and intoTrunk leave all legacy trunk fields empty and rese
     var shell = host.intoTrunk();
     defer deinitHost(&shell);
     try std.testing.expectEqual(first_tag, shell.arch);
-    try std.testing.expect(shell.scalars.half.ctx == null);
+    try std.testing.expect(shell.scalars.one.ctx == null);
+    try std.testing.expect(shell.scalars.rms_eps_arr.ctx == null);
     try std.testing.expect(shell.cells.bits_cache == null);
     try std.testing.expect(shell.moe_layers == null);
     try std.testing.expect(shell.ssm_entries == null);
