@@ -1187,9 +1187,9 @@ test "pack: a shard of more than 2 GiB is written whole" {
     defer tmp.cleanup();
     var b = ShardBuilder.init(t.allocator);
     defer b.deinit();
-    const big = try t.allocator.alloc(u8, (2 << 30) + 4096);
-    defer t.allocator.free(big);
-    @memset(big, 7);
+    const big = try std.heap.page_allocator.alloc(u8, (2 << 30) + 4096);
+    defer std.heap.page_allocator.free(big);
+    big[big.len - 1] = 7;
     try b.add("big", "U8", &.{big.len}, big);
     const payload = b.size();
     try b.flush(io, tmp.dir, "big.safetensors", &.{});

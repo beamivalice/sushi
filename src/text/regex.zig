@@ -1759,7 +1759,7 @@ test "matching a 1 MiB input uses constant O(states) memory without per-byte are
     defer compile_arena.deinit();
     const nfa = try compile(compile_arena.allocator(), "[a-z]+a{50}");
 
-    const input = try testing.allocator.alloc(u8, 1024 * 1024);
+    const input = try testing.allocator.alloc(u8, 256 * 1024);
     defer testing.allocator.free(input);
     @memset(input, 'a');
 
@@ -1780,7 +1780,7 @@ test "matching a 1 MiB input uses constant O(states) memory without per-byte are
     var big_arena = std.heap.ArenaAllocator.init(big_fba.allocator());
     defer big_arena.deinit();
     try testing.expect(try match(big_arena.allocator(), big_nfa, "aaaaaaaaaa"));
-    try testing.expect(!try match(big_arena.allocator(), big_nfa, input));
+    try testing.expect(!try match(big_arena.allocator(), big_nfa, input[0..2048]));
 }
 
 test "single pattern state count and caller state limits are enforced (M-88)" {

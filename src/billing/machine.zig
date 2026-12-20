@@ -165,23 +165,24 @@ pub fn gpuCeilingWithWiredFloor(
 var wired_limit_mb_override_storage: ?u64 = null;
 pub const wired_limit_mb_override: *?u64 = &wired_limit_mb_override_storage;
 
-var wired_limit_bytes_cached: u64 = 0;
+var wired_limit_bytes_cached: std.atomic.Value(u64) = std.atomic.Value(u64).init(0);
 
-var wired_limit_read: bool = false;
+var wired_limit_read: std.atomic.Value(bool) = std.atomic.Value(bool).init(false);
 
 /// `iogpu.wired_limit_mb` in bytes, read ONCE per process: re-reading it per admission would
 /// let the ceiling move under a live request. 0 when the OID is absent. Read through `ceilingNow`.
 pub fn wiredLimitBytes() u64 {
     if (wired_limit_mb_override.*) |mb| return mb *| (1024 * 1024);
-    if (wired_limit_read) return wired_limit_bytes_cached;
+    if (wired_limit_read.load(.acquire)) return wired_limit_bytes_cached.load(.monotonic);
     var v: u32 = 0;
     var len: usize = @sizeOf(u32);
-    wired_limit_bytes_cached = if (sysctlbyname("iogpu.wired_limit_mb", @ptrCast(&v), &len, null, 0) == 0)
+    const bytes: u64 = if (sysctlbyname("iogpu.wired_limit_mb", @ptrCast(&v), &len, null, 0) == 0)
         @as(u64, v) * 1024 * 1024
     else
         0;
-    wired_limit_read = true;
-    return wired_limit_bytes_cached;
+    wired_limit_bytes_cached.store(bytes, .monotonic);
+    wired_limit_read.store(true, .release);
+    return bytes;
 }
 
 /// `iogpu.wired_limit_mb` as declared, in bytes; null when it is unset (the sysctl reads 0). Read through `ceilingNow`.

@@ -2638,14 +2638,15 @@ test "fp8_int8_nax: fp8_block dense & QKV RowSplit parity across bf16/f16 and un
         .{ .m = 260, .k = 256, .split = .{ .tp = 2, .parts = .{ 128, 96, 64 }, .v_scale = 1.0 } },
     };
 
-    for ([_]mlx.mlx_dtype{ .bfloat16, .float16 }) |dt| {
-        for (cases, 0..) |c, ci| {
-            const tw = try makeRandomFp8Block(s, c.split, c.k, 0xF800 + ci);
-            defer _ = mlx.mlx_array_free(tw.w);
-            defer _ = mlx.mlx_array_free(tw.sc);
+    for (cases, 0..) |c, ci| {
+        const tw = try makeRandomFp8Block(s, c.split, c.k, 0xF800 + ci);
+        defer _ = mlx.mlx_array_free(tw.w);
+        defer _ = mlx.mlx_array_free(tw.sc);
 
-            const x_bf = try test_support.attn256RandBf16Scaled(rnd, &.{ 1, c.m, c.k }, 1.0, s);
-            defer _ = mlx.mlx_array_free(x_bf);
+        const x_bf = try test_support.attn256RandBf16Scaled(rnd, &.{ 1, c.m, c.k }, 1.0, s);
+        defer _ = mlx.mlx_array_free(x_bf);
+
+        for ([_]mlx.mlx_dtype{ .bfloat16, .float16 }) |dt| {
             var x = mlx.mlx_array_new();
             defer _ = mlx.mlx_array_free(x);
             try mlx.check(mlx.mlx_astype(&x, x_bf, dt, s));

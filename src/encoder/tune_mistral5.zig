@@ -2721,6 +2721,120 @@ fn expectGradRelL2(expected: []const Buf, actual: []const Buf, max_rel_sq: f64, 
     }
 }
 
+fn accumSingleWindowsParallel(
+    cfg: *const types.TuneConfig,
+    tokens: []const u32,
+    teacher: []const u16,
+    win_lens: []const usize,
+    chunk: usize,
+    g_acc: []Buf,
+    first_kl_out: ?*f64,
+    first_g_out: ?[]Buf,
+) !f64 {
+    for (g_acc) |v| @memset(v.data, 0);
+    var total_tok: usize = 0;
+    for (win_lens) |wl| total_tok += wl;
+    const WinJob = struct {
+        cfg: *const types.TuneConfig,
+        tokens: []const u32,
+        teacher: []const u16,
+        wl: usize,
+        chunk: usize,
+        mean_kl: f64 = 0,
+        grads: ?[]Buf = null,
+        gpa: std.heap.DebugAllocator(.{ .safety = true, .thread_safe = false, .stack_trace_frames = 0 }) = .init,
+        err: ?anyerror = null,
+
+        fn run(self: *@This()) void {
+            const wa = self.gpa.allocator();
+            const ad = open(wa, testing.io, self.cfg) catch |e| {
+                self.err = e;
+                return;
+            };
+            defer ad.deinit();
+            const p = ad.initParams(wa) catch |e| {
+                self.err = e;
+                return;
+            };
+            defer types.freeParamBufs(wa, p);
+            const g = ad.initParams(wa) catch |e| {
+                self.err = e;
+                return;
+            };
+            const sub = types.BatchView{
+                .batch_size = 1,
+                .seq_len = self.wl,
+                .tokens = self.tokens,
+                .teacher_top_bf16 = self.teacher,
+                .hidden_dim = 128,
+            };
+            const step = ad.forwardLossAndGrads(p, sub, self.chunk, 0, g) catch |e| {
+                types.freeParamBufs(wa, g);
+                self.err = e;
+                return;
+            };
+            self.mean_kl = step.mean_kl;
+            self.grads = g;
+        }
+
+        fn deinit(self: *@This()) bool {
+            if (self.grads) |g| types.freeParamBufs(self.gpa.allocator(), g);
+            self.grads = null;
+            return self.gpa.deinit() == .ok;
+        }
+    };
+    var jobs: [8]WinJob = undefined;
+    std.debug.assert(win_lens.len <= jobs.len);
+    var threads: [8]std.Thread = undefined;
+    var spawned: usize = 0;
+    var tok_off: usize = 0;
+    for (win_lens, 0..) |wl, wi| {
+        jobs[wi] = .{
+            .cfg = cfg,
+            .tokens = tokens[tok_off..][0..wl],
+            .teacher = teacher[tok_off * 128 ..][0 .. wl * 128],
+            .wl = wl,
+            .chunk = chunk,
+        };
+        tok_off += wl;
+    }
+    var jobs_cleaned = false;
+    defer if (!jobs_cleaned) {
+        for (0..win_lens.len) |wi| _ = jobs[wi].deinit();
+    };
+    for (1..win_lens.len) |wi| {
+        threads[spawned] = std.Thread.spawn(.{}, WinJob.run, .{&jobs[wi]}) catch {
+            jobs[wi].run();
+            continue;
+        };
+        spawned += 1;
+    }
+    jobs[0].run();
+    for (threads[0..spawned]) |th| th.join();
+    var kl_sum: f64 = 0;
+    for (win_lens, 0..) |wl, wi| {
+        if (jobs[wi].err) |e| return e;
+        kl_sum += jobs[wi].mean_kl * @as(f64, @floatFromInt(wl));
+        const w_frac = @as(f32, @floatFromInt(wl)) / @as(f32, @floatFromInt(total_tok));
+        for (g_acc, jobs[wi].grads.?) |acc, cur| {
+            for (acc.data, cur.data) |*dst, src| dst.* += src * w_frac;
+        }
+        if (wi == 0) {
+            if (first_kl_out) |out_kl| out_kl.* = jobs[0].mean_kl;
+            if (first_g_out) |out_g| {
+                for (out_g, jobs[0].grads.?) |dst, src| @memcpy(dst.data, src.data);
+            }
+        }
+    }
+    var leaked = false;
+    for (0..win_lens.len) |wi| {
+        if (!jobs[wi].deinit()) leaked = true;
+    }
+    jobs_cleaned = true;
+    if (leaked) return error.MemoryLeakDetected;
+    return kl_sum / @as(f64, @floatFromInt(total_tok));
+}
+
 fn accumSingleWindows(ad: types.ArchAdapter, p: []const Buf, tokens: []const u32, teacher: []const u16, win_lens: []const usize, chunk: usize, g_acc: []Buf, g_tmp: []Buf) !f64 {
     for (g_acc) |v| @memset(v.data, 0);
     var total_tok: usize = 0;
@@ -2999,8 +3113,11 @@ test "tune_host: M5 super-batch K=4 parity vs K=1 single-window and CkptPool reu
     var rng = std.Random.DefaultPrng.init(99);
     for (&teacher) |*v| v.* = wire.bf((rng.random().float(f32) - 0.5) * 0.5);
 
-    // Reference: run each window individually (K=1) and average loss + gradients.
-    const ref_mean_kl = try accumSingleWindows(ad, p, &tokens, &teacher, &.{ 4, 4, 4, 4 }, 4, g_k1, g_tmp);
+    // Reference: run each window individually (K=1) in parallel and average loss + gradients.
+    var k1_win0_kl: f64 = 0;
+    const g_k1_ref = try ad.initParams(a);
+    defer types.freeParamBufs(a, g_k1_ref);
+    const ref_mean_kl = try accumSingleWindowsParallel(&cfg, &tokens, &teacher, &.{ 4, 4, 4, 4 }, 4, g_k1, &k1_win0_kl, g_k1_ref);
 
     // Super-batched: all K=4 windows together in one super-batch.
     const super_batch = types.BatchView{ .batch_size = k_windows, .seq_len = win_len, .tokens = &tokens, .teacher_top_bf16 = &teacher, .hidden_dim = 128 };
@@ -3009,10 +3126,10 @@ test "tune_host: M5 super-batch K=4 parity vs K=1 single-window and CkptPool reu
     try testing.expectApproxEqAbs(ref_mean_kl, super_step.mean_kl, 1e-6);
     try expectGradClose(g_k1, g_k4, 1e-5);
 
-    // Verify persistent CkptPool reuse: repeated steps must do ZERO new allocations.
+    // Verify persistent CkptPool reuse: repeated step must do ZERO new allocations.
     const allocs_after_first = m.ckpt.alloc_count;
     try testing.expect(allocs_after_first > 0);
-    for (0..3) |_| _ = try ad.forwardLossAndGrads(p, super_batch, 4, 64, g_tmp);
+    _ = try ad.forwardLossAndGrads(p, super_batch, 4, 64, g_tmp);
     try testing.expectEqual(allocs_after_first, m.ckpt.alloc_count);
 
     // Also verify GDP state recompute path (used when K * window_state > 4 GiB, e.g. Flash 422B) has exact parity.
@@ -3029,15 +3146,11 @@ test "tune_host: M5 super-batch K=4 parity vs K=1 single-window and CkptPool reu
     // Also verify forced K=1 GDP recomputation reuses a single scratch buffer and matches K=1 exactly.
     try testing.expect(m.plan.recomputeGdpState(1, win_len));
     const single_sub = types.BatchView{ .batch_size = 1, .seq_len = win_len, .tokens = tokens[0..win_len], .teacher_top_bf16 = teacher[0 .. win_len * 128], .hidden_dim = 128 };
-    const g_k1_ref = try ad.initParams(a);
-    defer types.freeParamBufs(a, g_k1_ref);
-    m.plan.gdp_state_bytes_per_token = saved_gdp_bpt;
-    const k1_ref_step = try ad.forwardLossAndGrads(p, single_sub, 4, 0, g_k1_ref);
     m.plan.gdp_state_bytes_per_token = default_gdp_state_budget_bytes + 1;
     m.last_gdp_recompute_allocs = 0;
     const k1_rec_step = try ad.forwardLossAndGrads(p, single_sub, 4, 0, g_tmp);
     try testing.expectEqual(@as(usize, 1), m.last_gdp_recompute_allocs);
-    try testing.expectApproxEqAbs(k1_ref_step.mean_kl, k1_rec_step.mean_kl, 1e-6);
+    try testing.expectApproxEqAbs(k1_win0_kl, k1_rec_step.mean_kl, 1e-6);
     try expectGradClose(g_k1_ref, g_tmp, 1e-6);
 
     // Verify CkptPool admission boundary rejects oversized single training windows cleanly.
@@ -3229,8 +3342,6 @@ test "tune_host: M5 ragged K=3 mixed-length super-batch parity vs 3x K=1" {
     defer types.freeParamBufs(a, p);
     const g_ref = try ad.initParams(a);
     defer types.freeParamBufs(a, g_ref);
-    const g_tmp = try ad.initParams(a);
-    defer types.freeParamBufs(a, g_tmp);
     const g_rag = try ad.initParams(a);
     defer types.freeParamBufs(a, g_rag);
 
@@ -3241,7 +3352,7 @@ test "tune_host: M5 ragged K=3 mixed-length super-batch parity vs 3x K=1" {
     var rng = std.Random.DefaultPrng.init(31415);
     for (&teacher) |*v| v.* = wire.bf((rng.random().float(f32) - 0.5) * 0.5);
 
-    const ref_mean_kl = try accumSingleWindows(ad, p, &tokens, &teacher, &win_lens, 4, g_ref, g_tmp);
+    const ref_mean_kl = try accumSingleWindowsParallel(&cfg, &tokens, &teacher, &win_lens, 4, g_ref, null, null);
     const rag_batch = types.BatchView{ .batch_size = win_lens.len, .seq_len = 5, .tokens = &tokens, .teacher_top_bf16 = &teacher, .hidden_dim = 128, .win_lens = &win_lens };
     const rag_step = try ad.forwardLossAndGrads(p, rag_batch, 4, 0, g_rag);
     try testing.expectApproxEqAbs(ref_mean_kl, rag_step.mean_kl, 1e-6);

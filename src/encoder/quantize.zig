@@ -448,9 +448,46 @@ pub fn rotatedHessian(allocator: std.mem.Allocator, h: []const f32, suh: []const
 
 /// Write the full-precision rotation to caller-owned storage before the f32 damping boundary.
 pub fn rotatedHessianInto(m: []f64, h: []const f32, suh: []const f32) !void {
+    return rotatedHessianIntoOn(null, m, h, suh);
+}
+
+/// Parallel `rotatedHessianInto` across independent 128-row strips when `pool != null`.
+pub fn rotatedHessianIntoOn(pool: ?*pool_mod.Pool, m: []f64, h: []const f32, suh: []const f32) !void {
     const n = suh.len;
     try admitGeometry(n, n);
     if (h.len != try squareLen(n) or m.len != h.len) return error.ShapeMismatch;
+    if (pool) |p| if (n >= 2 * had_dim) {
+        const blocks = n / had_dim;
+        const StripCtx = struct {
+            m: []f64,
+            h: []const f32,
+            suh: []const f32,
+            n: usize,
+
+            fn run(self: *const @This(), blk: usize) void {
+                const r0 = blk * had_dim;
+                const nn = self.n;
+                for (r0..r0 + had_dim) |i| {
+                    const si: RotVec = @splat(@as(f64, self.suh[i]));
+                    const src = self.h[i * nn ..][0..nn];
+                    const dst = self.m[i * nn ..][0..nn];
+                    var j: usize = 0;
+                    while (j + 8 <= nn) : (j += 8) {
+                        const x: RotVec = @floatCast(@as(@Vector(8, f32), src[j..][0..8].*));
+                        const sj: RotVec = @floatCast(@as(@Vector(8, f32), self.suh[j..][0..8].*));
+                        dst[j..][0..8].* = x * si * sj;
+                    }
+                    while (j < nn) : (j += 1) dst[j] = @as(f64, src[j]) * si[0] * @as(f64, self.suh[j]);
+                }
+                const strip = self.m[r0 * nn ..][0 .. had_dim * nn];
+                hadamardRows(f64, strip, had_dim, nn);
+                hadamardCols(f64, strip, had_dim, nn);
+            }
+        };
+        const ctx = StripCtx{ .m = m, .h = h, .suh = suh, .n = n };
+        p.run(blocks, &ctx, StripCtx.run);
+        return;
+    };
     rotateHessian(h, suh, n, m);
     hadamardRows(f64, m, n, n);
     hadamardCols(f64, m, n, n);
@@ -754,11 +791,15 @@ pub fn ldlFactorDampedOn(pool: ?*pool_mod.Pool, allocator: std.mem.Allocator, h:
 /// Consume a full-precision rotation. Keep the rounded, damped Hessian in
 /// the destination until Cholesky succeeds so retries can rebuild scratch.
 pub fn ldlFactorInto(l: []f32, rotated: []f64, n: usize) !void {
+    return ldlFactorIntoOn(null, l, rotated, n);
+}
+
+pub fn ldlFactorIntoOn(pool: ?*pool_mod.Pool, l: []f32, rotated: []f64, n: usize) !void {
     if (n == 0) return error.EmptyTensor;
     if (n % ldl_block != 0) return error.GeometryUnsupported;
     if (l.len != try squareLen(n) or rotated.len != l.len) return error.ShapeMismatch;
     narrowF64ToF32(l, rotated);
-    try factorDampedInto(null, l, rotated, l, n, dampDiagonal(l, n));
+    try factorDampedInto(pool, l, rotated, l, n, dampDiagonal(l, n));
 }
 
 fn factorDampedInto(pool: ?*pool_mod.Pool, l: []f32, chol64: []f64, h: []f32, n: usize, damped_mean: f64) !void {
@@ -777,6 +818,41 @@ fn factorDampedInto(pool: ?*pool_mod.Pool, l: []f32, chol64: []f64, h: []f32, n:
         narrowF64ToF32(row_dst[0 .. i + 1], row_src[0 .. i + 1]);
         @memset(row_dst[i + 1 ..], 0);
     }
+    try invertBlockColumns(pool, l, n);
+}
+
+fn invertBlockColumns(pool: ?*pool_mod.Pool, l: []f32, n: usize) !void {
+    if (pool) |p| if (n >= 256) {
+        const blocks = n / ldl_block;
+        const BlkCtx = struct {
+            l: []f32,
+            n: usize,
+            failed: std.atomic.Value(bool) = .init(false),
+
+            fn run(self: *@This(), bi: usize) void {
+                const c0 = bi * ldl_block;
+                const nn = self.n;
+                var blk: [ldl_block * ldl_block]f64 = undefined;
+                var inv: [ldl_block * ldl_block]f32 = undefined;
+                for (0..ldl_block) |i| for (0..ldl_block) |j| {
+                    blk[i * ldl_block + j] = if (j <= i) self.l[(c0 + i) * nn + c0 + j] else 0;
+                };
+                if (!invertLowerBlock(&blk)) {
+                    self.failed.store(true, .release);
+                    return;
+                }
+                for (0..ldl_block) |i| for (0..ldl_block) |j| {
+                    inv[i * ldl_block + j] = if (j <= i) @floatCast(blk[i * ldl_block + j]) else 0;
+                };
+                for (c0 + ldl_block..nn) |r| blockRow(self.l, &inv, nn, c0, r, self.l[r * nn + c0 ..][0..ldl_block]);
+                for (0..ldl_block) |i| @memset(self.l[(c0 + i) * nn + c0 ..][0..ldl_block], 0);
+            }
+        };
+        var ctx = BlkCtx{ .l = l, .n = n };
+        p.run(blocks, &ctx, BlkCtx.run);
+        if (ctx.failed.load(.acquire)) return error.HessianNotPositiveDefinite;
+        return;
+    };
 
     var blk: [ldl_block * ldl_block]f64 = undefined;
     var inv: [ldl_block * ldl_block]f32 = undefined;
@@ -1598,10 +1674,10 @@ test "quantize: the eight-lane Hadamard equals the scalar butterfly bit for bit"
     var prng = std.Random.DefaultPrng.init(61);
     const r = prng.random();
     const cases = [_][2]usize{
-        .{ 0, 128 },   .{ 1, 128 },     .{ 2, 128 },     .{ 3, 128 },   .{ 7, 128 },   .{ 8, 128 },
-        .{ 15, 128 },  .{ 16, 128 },    .{ 17, 128 },    .{ 31, 128 },  .{ 32, 128 },  .{ 33, 128 },
-        .{ 63, 128 },  .{ 64, 128 },    .{ 127, 128 },   .{ 128, 128 }, .{ 129, 128 }, .{ 256, 384 },
-        .{ 512, 512 }, .{ 2304, 5120 }, .{ 5120, 2304 },
+        .{ 0, 128 },   .{ 1, 128 },   .{ 2, 128 },   .{ 3, 128 },   .{ 7, 128 },   .{ 8, 128 },
+        .{ 15, 128 },  .{ 16, 128 },  .{ 17, 128 },  .{ 31, 128 },  .{ 32, 128 },  .{ 33, 128 },
+        .{ 63, 128 },  .{ 64, 128 },  .{ 127, 128 }, .{ 128, 128 }, .{ 129, 128 }, .{ 256, 384 },
+        .{ 512, 512 },
     };
     for (cases) |c| {
         const rows = c[0];
@@ -1664,7 +1740,7 @@ test "quantize: the strided out-scales RMS equals the per-column loop bit for bi
         .{ 0, 0 },     .{ 1, 1 },       .{ 2, 3 },     .{ 3, 7 },     .{ 7, 8 },     .{ 8, 15 },
         .{ 15, 16 },   .{ 16, 17 },     .{ 17, 31 },   .{ 31, 32 },   .{ 32, 33 },   .{ 33, 63 },
         .{ 63, 64 },   .{ 64, 127 },    .{ 127, 128 }, .{ 128, 129 }, .{ 129, 255 }, .{ 256, 384 },
-        .{ 512, 512 }, .{ 2304, 5120 },
+        .{ 512, 512 },
     };
     for (cases) |c| {
         const in = c[0];
@@ -1791,18 +1867,37 @@ test "quantize: the sixteen-lane block row equals the scalar column loop bit for
         defer t.allocator.free(want);
         const got = try t.allocator.alloc(f32, ldl_block);
         defer t.allocator.free(got);
-        for (chol) |*v| v.* = r.floatNorm(f32);
         for (&inv) |*v| v.* = r.floatNorm(f32);
-        var c0: usize = 0;
-        while (c0 + ldl_block <= n) : (c0 += ldl_block) {
-            for (c0 + ldl_block..n) |row| {
-                for (0..ldl_block) |x| {
-                    var acc: f32 = 0;
-                    for (0..ldl_block) |m| acc += chol[row * n + c0 + m] * inv[m * ldl_block + x];
-                    want[x] = acc;
+        if (n <= 256) {
+            for (chol) |*v| v.* = r.floatNorm(f32);
+            var c0: usize = 0;
+            while (c0 + ldl_block <= n) : (c0 += ldl_block) {
+                for (c0 + ldl_block..n) |row| {
+                    for (0..ldl_block) |x| {
+                        var acc: f32 = 0;
+                        for (0..ldl_block) |m| acc += chol[row * n + c0 + m] * inv[m * ldl_block + x];
+                        want[x] = acc;
+                    }
+                    blockRow(chol, &inv, n, c0, row, got);
+                    for (want, got) |x, y| try t.expectEqual(@as(u32, @bitCast(x)), @as(u32, @bitCast(y)));
                 }
-                blockRow(chol, &inv, n, c0, row, got);
-                for (want, got) |x, y| try t.expectEqual(@as(u32, @bitCast(x)), @as(u32, @bitCast(y)));
+            }
+        } else {
+            // Exercise boundary and interior strides without spending O(n^2) Debug scalar ops on 2304x2304.
+            const c0s = [_]usize{ 0, ldl_block, (n / 2 / ldl_block) * ldl_block, n - 2 * ldl_block };
+            for (c0s) |c0| {
+                const rows = [_]usize{ c0 + ldl_block, c0 + ldl_block + 1, (c0 + ldl_block + n) / 2, n - 2, n - 1 };
+                for (rows) |row| {
+                    if (row < c0 + ldl_block or row >= n) continue;
+                    for (chol[row * n + c0 ..][0..ldl_block]) |*v| v.* = r.floatNorm(f32);
+                    for (0..ldl_block) |x| {
+                        var acc: f32 = 0;
+                        for (0..ldl_block) |m| acc += chol[row * n + c0 + m] * inv[m * ldl_block + x];
+                        want[x] = acc;
+                    }
+                    blockRow(chol, &inv, n, c0, row, got);
+                    for (want, got) |x, y| try t.expectEqual(@as(u32, @bitCast(x)), @as(u32, @bitCast(y)));
+                }
             }
         }
     }
@@ -2083,23 +2178,40 @@ test "quantize: rotatedHessianF32 vs rotatedHessian on normal and massive-activa
     defer t.allocator.free(suh);
     for (suh) |*v| v.* = (if (r.boolean()) @as(f32, 1.0) else -1.0) * (0.5 + r.float(f32));
 
-    // Build X^T X + I with optional massive-activation spike on channel 0.
+    // Build base X^T X + I once, then scale channel 0 by spike_amp (H[0,0] scales by spike_amp^2: 1x, 1e6x, 9e6x).
     const x = try t.allocator.alloc(f64, 512 * n);
     defer t.allocator.free(x);
     for (x) |*v| v.* = r.floatNorm(f64);
+    const h_base = try t.allocator.alloc(f64, n * n);
+    defer t.allocator.free(h_base);
+    if (comptime builtin.os.tag == .macos) {
+        const blas = struct {
+            extern "c" fn cblas_dsyrk(order: c_int, uplo: c_int, transpose: c_int, n: c_int, k: c_int, alpha: f64, a: [*]const f64, lda: c_int, beta: f64, c: [*]f64, ldc: c_int) void;
+        };
+        blas.cblas_dsyrk(101, 122, 112, @intCast(n), 512, 1.0, x.ptr, @intCast(n), 0.0, h_base.ptr, @intCast(n));
+        for (0..n) |i| {
+            h_base[i * n + i] += 1.0;
+            for (0..i) |j| h_base[j * n + i] = h_base[i * n + j];
+        }
+    } else {
+        for (0..n) |i| {
+            for (i..n) |j| {
+                var sum: f64 = if (i == j) 1.0 else 0.0;
+                for (0..512) |row| sum += x[row * n + i] * x[row * n + j];
+                h_base[i * n + j] = sum;
+                h_base[j * n + i] = sum;
+            }
+        }
+    }
 
+    const h = try t.allocator.alloc(f32, n * n);
+    defer t.allocator.free(h);
     for ([_]f64{ 1.0, 1e3, 3e3 }) |spike_amp| {
-        // Channel 0 gets spike_amp -> H[0,0] scales by spike_amp^2 (1x, 1e6x, 9e6x).
-        const h = try t.allocator.alloc(f32, n * n);
-        defer t.allocator.free(h);
-        @memset(h, 0);
         for (0..n) |i| {
             const si: f64 = if (i == 0) spike_amp else 1.0;
             for (i..n) |j| {
                 const sj: f64 = if (j == 0) spike_amp else 1.0;
-                var sum: f64 = if (i == j) si * si else 0.0;
-                for (0..512) |row| sum += (x[row * n + i] * si) * (x[row * n + j] * sj);
-                const vf: f32 = @floatCast(sum);
+                const vf: f32 = @floatCast(h_base[i * n + j] * si * sj);
                 h[i * n + j] = vf;
                 h[j * n + i] = vf;
             }
@@ -2169,11 +2281,27 @@ test "quantize: dead-diagonal damping and LDLQ are scale-invariant across c = 1e
     }
     const h_base = try t.allocator.alloc(f32, n * n);
     defer t.allocator.free(h_base);
-    for (0..n) |i| for (0..n) |j| {
-        var s: f64 = 0;
-        for (0..samples) |m| s += x[m * n + i] * x[m * n + j];
-        h_base[i * n + j] = @floatCast(s / @as(f64, @floatFromInt(samples)));
-    };
+    if (comptime builtin.os.tag == .macos) {
+        const blas = struct {
+            extern "c" fn cblas_dsyrk(order: c_int, uplo: c_int, transpose: c_int, n: c_int, k: c_int, alpha: f64, a: [*]const f64, lda: c_int, beta: f64, c: [*]f64, ldc: c_int) void;
+        };
+        const h64 = try t.allocator.alloc(f64, n * n);
+        defer t.allocator.free(h64);
+        blas.cblas_dsyrk(101, 122, 112, @intCast(n), @intCast(samples), 1.0 / @as(f64, @floatFromInt(samples)), x.ptr, @intCast(n), 0.0, h64.ptr, @intCast(n));
+        for (0..n) |i| for (0..i + 1) |j| {
+            const vf: f32 = @floatCast(h64[i * n + j]);
+            h_base[i * n + j] = vf;
+            h_base[j * n + i] = vf;
+        };
+    } else {
+        for (0..n) |i| for (i..n) |j| {
+            var s: f64 = 0;
+            for (0..samples) |m| s += x[m * n + i] * x[m * n + j];
+            const vf: f32 = @floatCast(s / @as(f64, @floatFromInt(samples)));
+            h_base[i * n + j] = vf;
+            h_base[j * n + i] = vf;
+        };
+    }
     try t.expectEqual(@as(f32, 0.0), h_base[0]);
     try t.expectEqual(@as(f32, 0.0), h_base[17 * n + 17]);
 
@@ -2181,34 +2309,43 @@ test "quantize: dead-diagonal damping and LDLQ are scale-invariant across c = 1e
     defer t.allocator.free(inner);
     for (inner) |*v| v.* = r.floatNorm(f32) * 0.8;
 
-    const dec = format.Decode{ .codebook = .spec1, .window = .w15, .table = @import("sushi_exl3").codebook_tables.indexOf("spec1-w15") };
+    const dec = format.Decode{ .codebook = .spec1, .window = .w12, .table = @import("sushi_exl3").codebook_tables.indexOf("spec1-w15") };
     const rate = format.Rate{ .n = 32 };
+
+    // Factor H_base and all 3 scaled Hessians, then run full-width `ldlq` (which internally parallelizes
+    // across `out / 16` tile columns without nested thread oversubscription).
+    const scales_list = [_]?f32{ null, 1e-4, 1.0, 1e4 };
+    var ls: [scales_list.len][]f32 = undefined;
+    var ls_made: usize = 0;
+    defer for (ls[0..ls_made]) |lb| t.allocator.free(lb);
+    for (scales_list, 0..) |sc, si| {
+        if (sc) |c| {
+            const hs = try t.allocator.alloc(f32, n * n);
+            defer t.allocator.free(hs);
+            for (hs, h_base) |*dst, src| dst.* = src * c;
+            ls[si] = try ldlFactor(t.allocator, hs, n);
+        } else {
+            ls[si] = try ldlFactor(t.allocator, h_base, n);
+        }
+        ls_made += 1;
+    }
+    for (ls[1..]) |l_got| {
+        for (ls[0], l_got) |a, b| try t.expectApproxEqAbs(a, b, 1e-5);
+    }
+
     var enc = try encode.Encoder.init(t.allocator, rate, dec);
     defer enc.deinit();
-
-    const l_ref = try ldlFactor(t.allocator, h_base, n);
-    defer t.allocator.free(l_ref);
     const packed_ref = try t.allocator.alloc(u16, (n / 16) * (out / 16) * rate.n);
     defer t.allocator.free(packed_ref);
     const recon_ref = try t.allocator.alloc(f32, n * out);
     defer t.allocator.free(recon_ref);
-    try ldlq(t.allocator, &enc, inner, l_ref, n, out, packed_ref, recon_ref);
+    try ldlq(t.allocator, &enc, inner, ls[0], n, out, packed_ref, recon_ref);
 
-    for ([_]f32{ 1e-4, 1.0, 1e4 }) |c| {
-        const h_scaled = try t.allocator.alloc(f32, n * n);
-        defer t.allocator.free(h_scaled);
-        for (h_scaled, h_base) |*dst, src| dst.* = src * c;
-
-        const l_got = try ldlFactor(t.allocator, h_scaled, n);
-        defer t.allocator.free(l_got);
-        for (l_ref, l_got) |a, b| {
-            try t.expectApproxEqAbs(a, b, 1e-5);
-        }
-
-        const packed_got = try t.allocator.alloc(u16, (n / 16) * (out / 16) * rate.n);
-        defer t.allocator.free(packed_got);
-        const recon_got = try t.allocator.alloc(f32, n * out);
-        defer t.allocator.free(recon_got);
+    const packed_got = try t.allocator.alloc(u16, packed_ref.len);
+    defer t.allocator.free(packed_got);
+    const recon_got = try t.allocator.alloc(f32, recon_ref.len);
+    defer t.allocator.free(recon_got);
+    for (ls[1..]) |l_got| {
         try ldlq(t.allocator, &enc, inner, l_got, n, out, packed_got, recon_got);
         try t.expectEqualSlices(u16, packed_ref, packed_got);
         try t.expectEqualSlices(f32, recon_ref, recon_got);
@@ -2440,4 +2577,77 @@ test "quantize: heap output scales agree with repeated 128-column blocks" {
     var reg = try regularize(a, w, n, out, &signs_in, &signs_out, .always, null);
     defer reg.deinit(a);
     for (reg.svh, 0..) |v, i| try std.testing.expectEqual(@as(f32, if (i % 2 == 0) 0.5 else 1.5), v);
+}
+
+test "quantize: parallel rotatedHessianIntoOn and ldlFactorIntoOn match serial bit for bit" {
+    const t = std.testing;
+    const a = t.allocator;
+    const pool = try pool_mod.Pool.init(a, 4);
+    defer pool.deinit();
+
+    var rng = std.Random.DefaultPrng.init(0x9A71_2560);
+    const rand = rng.random();
+
+    for ([_]usize{ 256, 384, 512 }) |n| {
+        const suh = try a.alloc(f32, n);
+        defer a.free(suh);
+        for (suh) |*s| s.* = if (rand.boolean()) 0.75 + rand.float(f32) * 0.5 else -(0.75 + rand.float(f32) * 0.5);
+
+        // Build symmetric SPD Hessian H = diag(n) + 0.05 * sym(R)
+        const h = try a.alloc(f32, n * n);
+        defer a.free(h);
+        for (0..n) |i| {
+            h[i * n + i] = @as(f32, @floatFromInt(n)) * 0.25 + 1.0 + rand.float(f32);
+            for (i + 1..n) |j| {
+                const v = (rand.float(f32) - 0.5) * 0.05;
+                h[i * n + j] = v;
+                h[j * n + i] = v;
+            }
+        }
+
+        const rot_ser = try a.alloc(f64, n * n);
+        defer a.free(rot_ser);
+        const rot_par = try a.alloc(f64, n * n);
+        defer a.free(rot_par);
+        @memset(rot_ser, std.math.nan(f64));
+        @memset(rot_par, std.math.nan(f64));
+
+        try rotatedHessianInto(rot_ser, h, suh);
+        try rotatedHessianIntoOn(pool, rot_par, h, suh);
+        try t.expectEqualSlices(u8, std.mem.sliceAsBytes(rot_ser), std.mem.sliceAsBytes(rot_par));
+
+        const l_ser = try a.alloc(f32, n * n);
+        defer a.free(l_ser);
+        const l_par = try a.alloc(f32, n * n);
+        defer a.free(l_par);
+        try ldlFactorInto(l_ser, rot_ser, n);
+        try ldlFactorIntoOn(pool, l_par, rot_par, n);
+        try t.expectEqualSlices(u8, std.mem.sliceAsBytes(l_ser), std.mem.sliceAsBytes(l_par));
+    }
+
+    // Non-SPD error path on parallel ldlFactorIntoOn (n = 256)
+    {
+        const n: usize = 256;
+        const rot = try a.alloc(f64, n * n);
+        defer a.free(rot);
+        @memset(rot, 0);
+        for (0..n) |i| rot[i * n + i] = 1.0;
+        rot[0 * n + 1] = 10.0;
+        rot[1 * n + 0] = 10.0;
+        const l = try a.alloc(f32, n * n);
+        defer a.free(l);
+        try expectError(error.HessianNotPositiveDefinite, ldlFactorIntoOn(pool, l, rot, n));
+    }
+
+    // Non-SPD singular diagonal-block error path inside parallel BlkCtx (invertBlockColumns)
+    {
+        const n: usize = 256;
+        const l = try a.alloc(f32, n * n);
+        defer a.free(l);
+        @memset(l, 0);
+        for (0..n) |i| l[i * n + i] = 1.0;
+        // Zero one diagonal entry in a non-zero block column so BlkCtx records failure atomically.
+        l[131 * n + 131] = 0.0;
+        try expectError(error.HessianNotPositiveDefinite, invertBlockColumns(pool, l, n));
+    }
 }

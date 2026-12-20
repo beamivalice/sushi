@@ -294,8 +294,8 @@ test "qwen4 offload: bit-exact BF16/kv8/kv4 parity across split-K decode/verify,
         defer rt.destroy();
 
         try rt.beginRequest(0, 1, null);
-        // Append in small 4-token chunks so old pages seal, flush to SSD, and evict from the 6-slab pool!
-        try appendTokensToOffload(rt, 0, 0, k_all, v_all, @intCast(k_len), 4);
+        // Append in small chunks (20 % 8 = 4, 20 % 12 = 8, 20 % 28 = 20) so old pages seal, flush to SSD, and evict from the tight slab pool while exercising partial-page tails across all 3 KV formats!
+        try appendTokensToOffload(rt, 0, 0, k_all, v_all, @intCast(k_len), 20);
         const st_mid = rt.stats();
         try testing.expect(st_mid.pwrites > 0);
         try testing.expect(st_mid.evictions > 0);

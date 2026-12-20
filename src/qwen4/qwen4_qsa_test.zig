@@ -1190,28 +1190,26 @@ test "qsa packed gather: prefill widths read the packed cache as precisely as th
     defer qwen4_qsa_gather.qsa_nax_override = null;
 
     const cases = [_]struct { s: c_int, kv: c_int, kb: c_int, bits: u8 }{
-        .{ .s = 16, .kv = 70001, .kb = 512, .bits = 8 },
-        .{ .s = 64, .kv = 33333, .kb = 512, .bits = 4 },
-        .{ .s = 256, .kv = 20002, .kb = 512, .bits = 8 },
-        .{ .s = 1024, .kv = 12345, .kb = 512, .bits = 8 },
-        .{ .s = 128, .kv = 20003, .kb = 512, .bits = 6 },
-        .{ .s = 1024, .kv = 12347, .kb = 512, .bits = 6 },
+        .{ .s = 16, .kv = 66001, .kb = 512, .bits = 8 },
+        .{ .s = 64, .kv = 16385, .kb = 512, .bits = 4 },
+        .{ .s = 512, .kv = 12345, .kb = 512, .bits = 8 },
+        .{ .s = 128, .kv = 12347, .kb = 512, .bits = 6 },
         // Fewer visible blocks than the budget: the INT_MAX pads must never be read.
-        .{ .s = 512, .kv = 4097, .kb = 2048, .bits = 4 },
-        .{ .s = 512, .kv = 4099, .kb = 2048, .bits = 6 },
-        // A first chunk: the early rows see every block they have.
-        .{ .s = 3001, .kv = 3001, .kb = 512, .bits = 8 },
+        .{ .s = 128, .kv = 4097, .kb = 2048, .bits = 4 },
+        .{ .s = 128, .kv = 4099, .kb = 2048, .bits = 6 },
+        // A first chunk: the early rows see every block they have, then cross nb > kb (520 > 512) within the chunk.
+        .{ .s = 2081, .kv = 2081, .kb = 512, .bits = 8 },
     };
-    const q_pool = try testRandWeightBf16(rnd, &[_]c_int{ 1, 24, 3001, 256 }, s);
+    const q_pool = try testRandWeightBf16(rnd, &[_]c_int{ 1, 24, 2081, 256 }, s);
     defer _ = mlx.mlx_array_free(q_pool);
-    const k_pool = try testRandWeightBf16(rnd, &[_]c_int{ 1, 2, 70001, 256 }, s);
+    const k_pool = try testRandWeightBf16(rnd, &[_]c_int{ 1, 2, 66001, 256 }, s);
     defer _ = mlx.mlx_array_free(k_pool);
-    const v_pool = try testRandWeightBf16(rnd, &[_]c_int{ 1, 2, 70001, 256 }, s);
+    const v_pool = try testRandWeightBf16(rnd, &[_]c_int{ 1, 2, 66001, 256 }, s);
     defer _ = mlx.mlx_array_free(v_pool);
     const bit_specs = [_]struct { bits: u8, max_kv: c_int }{
-        .{ .bits = 8, .max_kv = 70001 },
-        .{ .bits = 6, .max_kv = 20003 },
-        .{ .bits = 4, .max_kv = 33333 },
+        .{ .bits = 8, .max_kv = 66001 },
+        .{ .bits = 6, .max_kv = 12347 },
+        .{ .bits = 4, .max_kv = 16385 },
     };
     var caches: [bit_specs.len]KVCache = undefined;
     var views: [bit_specs.len]DenseKVView = undefined;

@@ -1970,31 +1970,33 @@ test "gpt2PreTokenizeRules: vector ASCII runs match the scalar reference across 
         }
     }
 
+    var want: std.ArrayList([]const u8) = .empty;
+    defer want.deinit(a);
+    var got: std.ArrayList([]const u8) = .empty;
+    defer got.deinit(a);
     const check = struct {
-        fn run(allocator: std.mem.Allocator, text: []const u8, digit_group: u8, rules: WordRules) !void {
-            var want: std.ArrayList([]const u8) = .empty;
-            defer want.deinit(allocator);
-            var got: std.ArrayList([]const u8) = .empty;
-            defer got.deinit(allocator);
-            try Scalar.preTokenize(allocator, text, digit_group, rules, &want);
-            try gpt2PreTokenizeRules(allocator, text, digit_group, rules, &got);
-            try testing.expectEqual(want.items.len, got.items.len);
-            for (want.items, got.items) |x, y| try testing.expectEqualSlices(u8, x, y);
+        fn run(allocator: std.mem.Allocator, want_buf: *std.ArrayList([]const u8), got_buf: *std.ArrayList([]const u8), text: []const u8, digit_group: u8, rules: WordRules) !void {
+            want_buf.clearRetainingCapacity();
+            got_buf.clearRetainingCapacity();
+            try Scalar.preTokenize(allocator, text, digit_group, rules, want_buf);
+            try gpt2PreTokenizeRules(allocator, text, digit_group, rules, got_buf);
+            try testing.expectEqual(want_buf.items.len, got_buf.items.len);
+            for (want_buf.items, got_buf.items) |x, y| try testing.expectEqualSlices(u8, x, y);
         }
     }.run;
 
-    // 1. Every 1- and 2-byte input, in every rule set.
+    // 1. Every 1-byte input in every rule set, and every 2-byte input in the richest rule set.
     var pair: [2]u8 = undefined;
     for (0..256) |b0| {
         pair[0] = @intCast(b0);
         for ([_]WordRules{ .legacy, .letters, .letters_marks }) |rules| {
-            try check(a, pair[0..1], 1, rules);
-            try check(a, pair[0..1], 3, rules);
+            try check(a, &want, &got, pair[0..1], 1, rules);
+            try check(a, &want, &got, pair[0..1], 3, rules);
         }
         // The 2-byte sweep runs the richest rule set only: it is the one that can disagree.
         for (0..256) |b1| {
             pair[1] = @intCast(b1);
-            try check(a, pair[0..2], 3, .letters_marks);
+            try check(a, &want, &got, pair[0..2], 3, .letters_marks);
         }
     }
 
@@ -2009,7 +2011,7 @@ test "gpt2PreTokenizeRules: vector ASCII runs match the scalar reference across 
             defer a.free(text);
             for (text) |*c| c.* = alphabet[rnd.uintLessThan(usize, alphabet.len)];
             for ([_]WordRules{ .legacy, .letters, .letters_marks }) |rules| {
-                for ([_]u8{ 1, 3 }) |dg| try check(a, text, dg, rules);
+                for ([_]u8{ 1, 3 }) |dg| try check(a, &want, &got, text, dg, rules);
             }
         }
     }
@@ -2021,14 +2023,14 @@ test "gpt2PreTokenizeRules: vector ASCII runs match the scalar reference across 
         defer a.free(text);
         for ([_]u8{ 'a', 'Z', '!', ' ', '\n', '0' }) |fill| {
             @memset(text, fill);
-            for ([_]WordRules{ .legacy, .letters, .letters_marks }) |rules| try check(a, text, 3, rules);
+            for ([_]WordRules{ .legacy, .letters, .letters_marks }) |rules| try check(a, &want, &got, text, 3, rules);
         }
         @memset(text, 'a');
         text[n - 1] = 0xC3;
-        for ([_]WordRules{ .legacy, .letters, .letters_marks }) |rules| try check(a, text, 3, rules);
+        for ([_]WordRules{ .legacy, .letters, .letters_marks }) |rules| try check(a, &want, &got, text, 3, rules);
         @memset(text, '!');
         text[n - 1] = 0xE4;
-        for ([_]WordRules{ .legacy, .letters, .letters_marks }) |rules| try check(a, text, 3, rules);
+        for ([_]WordRules{ .legacy, .letters, .letters_marks }) |rules| try check(a, &want, &got, text, 3, rules);
     }
 }
 

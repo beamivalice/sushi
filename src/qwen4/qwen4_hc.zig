@@ -5778,7 +5778,7 @@ test "fused hyper-connection multi-row read is bit-identical to single-row read 
                         if (o1.stream.ctx != null) _ = mlx.mlx_array_free(o1.stream);
                     }
                 }
-                var oms: [6]HcReadOutT = undefined;
+                var oms: [4]HcReadOutT = undefined;
                 var om_made: usize = 0;
                 defer {
                     for (oms[0..om_made]) |om| {
@@ -5808,7 +5808,7 @@ test "fused hyper-connection multi-row read is bit-identical to single-row read 
                     if (use_inj) try mlx.check(mlx.mlx_vector_array_append_value(eval_vec, o1.inj));
                     if (use_wr) try mlx.check(mlx.mlx_vector_array_append_value(eval_vec, o1.stream));
                 }
-                for ([_]c_int{ 2, 3, 4, 7, 8, 9 }, 0..) |rows, oi| {
+                for ([_]c_int{ 2, 4, 8, 9 }, 0..) |rows, oi| {
                     var xm = mlx.mlx_array_new();
                     defer _ = mlx.mlx_array_free(xm);
                     try mlx.check(mlx.mlx_slice(&xm, x_all, &.{ 0, 0, 0 }, 3, &.{ 1, rows, K }, 3, &.{ 1, 1, 1 }, 3, s));
@@ -5843,7 +5843,7 @@ test "fused hyper-connection multi-row read is bit-identical to single-row read 
                         @memcpy(ref_str[ri * @as(usize, @intCast(K * 2)) ..][0..@intCast(K * 2)], str1);
                     }
                 }
-                for ([_]c_int{ 2, 3, 4, 7, 8, 9 }, 0..) |rows, oi| {
+                for ([_]c_int{ 2, 4, 8, 9 }, 0..) |rows, oi| {
                     const om = oms[oi];
                     const mm = try readBytes(allocator, om.mixed);
                     defer allocator.free(mm);

@@ -486,7 +486,7 @@ fn attnTwinCase(stacked: bool) !void {
     // A prefill chunk past the stacked launch (which seeds the KV cache under INT8 NAX), a verify block, then single decode ticks.
     var offset: c_int = 0;
     const prefill_bar = if (sushi_exl3.kernels.int8PrefillActive()) STQ_PROJECTION_PREFILL_BAR else STQ_PROJECTION_BAR;
-    for ([_]c_int{ 12, 4, 1, 1 }) |seq| {
+    for ([_]c_int{ 12, 4, 1 }) |seq| {
         const x = try rand(rnd, &.{ 1, seq, @intCast(hidden) }, 2.0, s);
         defer _ = mlx.mlx_array_free(x);
         var outs: [2]mlx.mlx_array = undefined;

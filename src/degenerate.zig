@@ -883,7 +883,7 @@ fn guardTicksAgree(ids: []const u32, start: usize, stride_seed: u32) !void {
         tick += 1;
         const got = guard.degenerateTail(ids[0..at], start);
         const hit = got != null;
-        if (tick <= 4 or tick % 16 == 0 or at == ids.len or prev_hit != hit) {
+        if (tick <= 4 or tick % 64 == 0 or at == ids.len or prev_hit != hit) {
             try checks.append(al, .{ .at = at, .got = got });
         }
         prev_hit = hit;

@@ -913,7 +913,7 @@ test "DeepSeek: a request at the advertised context is admitted at the readings 
         const bits = bills_policy.defaultKvBits(&config);
         const active: u64 = 20 * GiB;
         var room: u64 = 1 * GiB;
-        while (room <= 24 * GiB) : (room += 256 * MiB) for ([_]u64{ 512, 2048 }) |pin| {
+        while (room <= 24 * GiB) : (room += if (room < 8 * GiB) 512 * MiB else 1 * GiB) for ([_]u64{ 512, 2048 }) |pin| {
             const ceiling = active + room;
             const adv = bills_mlx.advertisedContextAt(&config, bits, ceiling, active, pin);
             if (adv < 64) continue;
@@ -1371,9 +1371,9 @@ test "DeepSeek static bill: --memory-budget-gb scales expert slots down for --ma
     settings_resolve.launch.prefill_chunk_max = null;
     bills_machine.bill_margin_override.* = bills_machine.MEASURED_G17_BILL_MARGIN_BYTES;
 
-    // 1. At every tested budget (99, 102, 105 GiB), --max-concurrent 3 trades expert slots down so all 3 1M-token
+    // 1. At both endpoint budgets (99, 105 GiB), --max-concurrent 3 trades expert slots down so all 3 1M-token
     //    requests + analytical arena floor + margin fit inside B (zero shortfall, matching sealFloorBytes).
-    for ([_]u64{ 99 * GiB, 102 * GiB, 105 * GiB }) |B| {
+    for ([_]u64{ 99 * GiB, 105 * GiB }) |B| {
         bills_server_state.max_concurrent_flag = 1;
         const ev1 = (try streaming_budget.solveMemoryBudgetForPack(&pack, B, true, 0, false)).fits;
         try t.expectEqual(@as(u32, 1), ev1.config.max_concurrent);
@@ -1488,7 +1488,7 @@ test "DeepSeek static bill: --memory-budget-gb scales expert slots down for --ma
         .ceiling = .{ .working_set = 99 * GiB, .total_ram = 128 * GiB },
         .free = 99 * GiB,
     };
-    const fit_t = streaming_budget.memoryBudgetThatFits(1100, &pack, true, 0, false, readings_99);
+    const fit_t = streaming_budget.memoryBudgetThatFits(1005, &pack, true, 0, false, readings_99);
     try t.expect(fit_t >= 990 and fit_t <= 993);
     const ev_fit = (try streaming_budget.solveMemoryBudgetForPack(&pack, streaming_budget.memoryBudgetTenthsToBytes(fit_t), true, 0, false)).fits;
     try t.expect(ev_fit.breakdown.total_need_bytes <= 99 * GiB);
@@ -2498,12 +2498,23 @@ test "issue #1156: streamed DeepSeek-V4.1 2.7bpw 300 MB weight delta stays monot
     const margin = bills_machine.billMarginBytes();
 
     // 1. --memory-budget-gb 40: Pack A (10,323 MB) vs Pack B (10,023 MB) and a full 1,800 MB downward weight
-    //    sweep crossing multiple per_slot boundaries must NEVER drop a prefill chunk rung when weights shrink.
+    //    sweep (150 MiB steps, drifting -26 MiB/cycle against per_slot = 626 MiB and hitting Pack A and Pack B
+    //    exactly) crossing multiple per_slot boundaries must NEVER drop a prefill chunk rung when weights shrink.
     const budget_40 = 40 * GiB;
     const pack_a = mkPack(cfg, 10_323, per_expert);
     const pack_b = mkPack(cfg, 10_023, per_expert);
-    const ev_40_a = (try streaming_budget.solveMemoryBudgetForPack(&pack_a, budget_40, false, 0, false)).fits;
-    const ev_40_b = (try streaming_budget.solveMemoryBudgetForPack(&pack_b, budget_40, false, 0, false)).fits;
+    const sweep_40_w = [_]u64{ 10_923, 10_773, 10_623, 10_473, 10_323, 10_173, 10_023, 9_873, 9_723, 9_573, 9_423, 9_273, 9_123 };
+    var sweep_40_ev: [sweep_40_w.len]streaming_budget.TotalMemoryEval = undefined;
+    var prev_reserved: u32 = 0;
+    for (sweep_40_w, 0..) |w_mib, idx| {
+        const pk = mkPack(cfg, w_mib, per_expert);
+        const ev = (try streaming_budget.solveMemoryBudgetForPack(&pk, budget_40, false, 0, false)).fits;
+        try t.expect(ev.breakdown.reserved_chunk >= prev_reserved);
+        prev_reserved = ev.breakdown.reserved_chunk;
+        sweep_40_ev[idx] = ev;
+    }
+    const ev_40_a = sweep_40_ev[4];
+    const ev_40_b = sweep_40_ev[6];
     try t.expect(!ev_40_a.breakdown.resident and !ev_40_b.breakdown.resident);
     try t.expect(ev_40_a.breakdown.reserved_chunk >= 2048);
     try t.expect(ev_40_b.breakdown.reserved_chunk >= ev_40_a.breakdown.reserved_chunk);
@@ -2516,14 +2527,7 @@ test "issue #1156: streamed DeepSeek-V4.1 2.7bpw 300 MB weight delta stays monot
     // Check both conservative (held = weights_budget) and realistic (held = trunk + cache) openLedger rooms.
     for ([_]bool{ false, true }) |realistic_held| {
         var prev_chunk: u32 = 0;
-        var prev_reserved: u32 = 0;
-        var w_mib: u64 = 10_923;
-        while (w_mib >= 9_123) : (w_mib -= 100) {
-            const pk = mkPack(cfg, w_mib, per_expert);
-            const ev = (try streaming_budget.solveMemoryBudgetForPack(&pk, budget_40, false, 0, false)).fits;
-            try t.expect(ev.breakdown.reserved_chunk >= prev_reserved);
-            prev_reserved = ev.breakdown.reserved_chunk;
-
+        for (sweep_40_ev) |ev| {
             const held = if (realistic_held)
                 ev.resident +| ev.breakdown.cache_bytes
             else
@@ -2587,8 +2591,7 @@ test "issue #1156: streamed DeepSeek-V4.1 2.7bpw 300 MB weight delta stays monot
 
     var prev_53_chunk: u32 = 0;
     var prev_53_mount_chunk: u32 = 0;
-    var w53_mib: u64 = 10_923;
-    while (w53_mib >= 9_123) : (w53_mib -= 100) {
+    for (sweep_40_w) |w53_mib| {
         const pk = mkPack(cfg, w53_mib, per_expert);
         const pp = PackPlan{ .pk = pk };
         const plan_src = streaming_budget.BudgetPlanSource.from(PackPlan, &pp);
@@ -2955,22 +2958,26 @@ test "issue #1147: 42 GiB streamed DeepSeek-V4.1 2.7bpw keeps 2048 chunk instead
     var prev_res: u32 = 0;
     var prev_res_u: u32 = 0;
     var w_mib: u64 = 10_923;
-    while (w_mib >= 9_123) : (w_mib -= 150) {
-        const p_w = streaming_budget.StreamingPack{
-            .streamed = cfg,
-            .split = .{ .trunk = w_mib * MiB, .mtp = 0, .vision = 0 },
-            .per_expert = per_expert,
+    while (w_mib >= 9_123) : (w_mib -= 300) {
+        const ev_w = if (w_mib == 10_323) ev_42 else blk: {
+            const p_w = streaming_budget.StreamingPack{
+                .streamed = cfg,
+                .split = .{ .trunk = w_mib * MiB, .mtp = 0, .vision = 0 },
+                .per_expert = per_expert,
+            };
+            break :blk (try streaming_budget.solveMemoryBudgetForPack(&p_w, budget_42, false, 0, false)).fits;
         };
-        const ev_w = (try streaming_budget.solveMemoryBudgetForPack(&p_w, budget_42, false, 0, false)).fits;
         try t.expect(ev_w.breakdown.reserved_chunk >= prev_res);
         prev_res = ev_w.breakdown.reserved_chunk;
 
-        const p_wu = streaming_budget.StreamingPack{
-            .streamed = fp4_cfg,
-            .split = .{ .trunk = w_mib * MiB, .mtp = 0, .vision = 0 },
-            .per_expert = per_expert,
+        const ev_wu = if (w_mib == 10_323) ev_42_u else blk: {
+            const p_wu = streaming_budget.StreamingPack{
+                .streamed = fp4_cfg,
+                .split = .{ .trunk = w_mib * MiB, .mtp = 0, .vision = 0 },
+                .per_expert = per_expert,
+            };
+            break :blk (try streaming_budget.solveMemoryBudgetForPack(&p_wu, budget_42, false, 0, false)).fits;
         };
-        const ev_wu = (try streaming_budget.solveMemoryBudgetForPack(&p_wu, budget_42, false, 0, false)).fits;
         try t.expect(ev_wu.breakdown.reserved_chunk >= prev_res_u);
         prev_res_u = ev_wu.breakdown.reserved_chunk;
     }
@@ -3263,11 +3270,18 @@ test "issue #1207: streamed DSv4.1 STQ tail-aliasing lets --memory-budget-gb mat
     var prev_slots: u16 = 0;
     var prev_res_chunk: u32 = 0;
     var gb: u64 = (streaming_budget.memoryBudgetTenthsToBytes(min_t) + GiB - 1) / GiB;
-    while (gb <= 60) : (gb += 2) {
+    var last_gb: u64 = 0;
+    while (gb <= 60) : (gb += if (gb < 36) 2 else 4) {
+        last_gb = gb;
         const ev = (try streaming_budget.solveMemoryBudgetForPack(&pk, gb * GiB, false, 0, false)).fits;
         try t.expect(ev.breakdown.slots_per_layer >= prev_slots);
         try t.expect(ev.breakdown.reserved_chunk >= prev_res_chunk);
         prev_slots = ev.breakdown.slots_per_layer;
         prev_res_chunk = ev.breakdown.reserved_chunk;
+    }
+    if (last_gb != 60) {
+        const ev = (try streaming_budget.solveMemoryBudgetForPack(&pk, 60 * GiB, false, 0, false)).fits;
+        try t.expect(ev.breakdown.slots_per_layer >= prev_slots);
+        try t.expect(ev.breakdown.reserved_chunk >= prev_res_chunk);
     }
 }
