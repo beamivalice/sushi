@@ -24,7 +24,8 @@ Index: [AGENTS.md](../AGENTS.md#docs-index). Related: [qwen4-arch](qwen4-arch.md
   (`qsaPackedGatherServes`), otherwise gathers over one dense rebuild (on non-NAX at `S = 4096`, `kv = 4k..32k`, one
   rebuild + dense tiled gather beats per-tile TG dequant by 22–55 ms/chunk because each cached row is staged ~137×,
   while `sushi_attn_qsa256_tiled_packed` engages automatically on low-reuse tails and past 64k). `kvDequantScratchBytes`
-  bills the rebuild per forward width (`qsaDenseRebuildRows`).
+  bills `qsaDenseRebuildRows` (`max(span, min(reuse_term, QSA_DENSE_REBUILD_MAX_KV))` with `QSA_DENSE_REBUILD_MAX_KV = 65,536`,
+  or `null` when packed arms are disabled).
 - **Prefill (`gatherQsa256`)**: on NAX rides `sushi_qsa_nax_precise` / `sushi_qsa_nax_packed`; off-NAX (`q_len >= 4`,
   `gqa in 1..16`, `32 % ratio == 0`) pairs `sushi_qsa_tile_union` with `sushi_attn_qsa256_tiled[_packed]` (`4q × gqa`,
   `NSG = ceil(4 * gqa / 8)`). SSD KV-offload loads (`src/qwen4/qwen4_offload.zig`) use the slab-backed per-row gather
@@ -112,7 +113,7 @@ is enabled for that query width (MTP-head batching retains its separate M-RoPE g
   - Reserves KV up front past 32k (`KVCache.reservedTokens`), evicts hot cache on the inference thread
     (`evictLruToAdmit`, refusing by `PrefillDoesNotFit` → 400), and picks chunk width per request/chunk
     (`chooseRequestPrefillChunk`, `adaptivePrefillWidth`).
-  - Select sheet is billed at the score-sheet budget's cells (`qsaBilledSheetCells`); load-time bills run on the
+  - Select sheet is billed at the score-sheet budget's cells (`qsaBilledSheetCells`), with selection priced from `indexer_budget / compress_ratio` (`qsaPrefillTransientBytesFor` / `qsaPrefillTransientBytesEngineFor`); load-time bills run on the
     inference thread before `Scheduler.init` returns (`CTX_SIZING_CACHE_RESERVE`, hot-cache ladder floor).
 - **Shared KV & stream rates**: KV bills per caching layer (`kvBytesPerToken` via `attnCacheLayerCount`);
   `prefillStreamBytesPerToken` adds GDN chunk-wide q/k/v and MoE `top_k` replication; the chunk-independent portion is

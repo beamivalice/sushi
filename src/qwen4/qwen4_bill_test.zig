@@ -4503,3 +4503,85 @@ test "qwen4 billing regression: dense rebuild caps the packed gather crossover" 
     cfg.indexer_budget = 131_072;
     try std.testing.expectEqual(qb.denseRebuildRows(&cfg, 1), qb.denseRebuildRows(&cfg, std.math.maxInt(u64)));
 }
+
+test "QW-20 qwen4 billing regression: pleCheckpointBytes bills +184320 B/cp without double-counting heldPointBytes" {
+    if (!archBuilt("qwen4")) return error.SkipZigTest;
+    const t = std.testing;
+    const qb = @import("qwen4_bill.zig");
+    const GiB: u64 = 1024 * 1024 * 1024;
+    const tier = TierGuard.pin(false, 20 * GiB);
+    defer tier.restore();
+    const saved_stride = launch_state.ssm_checkpoint_stride;
+    const saved_max = launch_state.ssm_checkpoint_max;
+    defer {
+        launch_state.ssm_checkpoint_stride = saved_stride;
+        launch_state.ssm_checkpoint_max = saved_max;
+    }
+    launch_state.ssm_checkpoint_stride = 4096;
+    launch_state.ssm_checkpoint_max = 16;
+
+    // Flash-Next geometry: (ple_conv_kernel - 1) * ngram_size * hc_count * hidden_size * 2
+    //                    = (4 - 1) * 3 * 4 * 2560 * 2 = 184_320 B/cp.
+    var cfg = coolerFlashNext();
+    cfg.ple_layer_idx = 1; // 1-based ple_layer_ids: [2]
+    cfg.ple_conv_kernel = 4;
+    cfg.ngram_size = 3;
+    cfg.hc_count = 4;
+    cfg.hidden_size = 2560;
+
+    var no_ple = cfg;
+    no_ple.ple_layer_idx = -1;
+
+    try t.expectEqual(@as(u64, 184_320), cfg.pleCheckpointBytes());
+    try t.expectEqual(@as(u64, 0), no_ple.pleCheckpointBytes());
+    // `ssmCheckpointBytes()` must NOT fold PLE in (otherwise `heldPointBytes` double-counts).
+    try t.expectEqual(no_ple.ssmCheckpointBytes(), cfg.ssmCheckpointBytes());
+
+    // Edge cases: kernel 0 saturates to 0; huge dims saturate to maxInt(u64).
+    var k0 = cfg;
+    k0.ple_conv_kernel = 0;
+    try t.expectEqual(@as(u64, 0), k0.pleCheckpointBytes());
+    var huge = cfg;
+    huge.ple_conv_kernel = std.math.maxInt(u32);
+    huge.ngram_size = std.math.maxInt(u32);
+    huge.hc_count = std.math.maxInt(u32);
+    huge.hidden_size = std.math.maxInt(u32);
+    try t.expectEqual(std.math.maxInt(u64), huge.pleCheckpointBytes());
+
+    // `heldPointBytes`: adds PLE exactly once (no double-count).
+    const layers: u64 = cfg.num_hidden_layers;
+    const expected_held = cfg.ssmCheckpointBytes() + 184_320 + cfg.qsaRingBytes() + kv_disk_cache.FILE_OVERHEAD_BYTES +
+        layers * (5 * kv_disk_cache.TENSOR_OVERHEAD_BYTES + 36);
+    try t.expectEqual(expected_held, bills_policy.heldPointBytes(&cfg));
+    try t.expectEqual(bills_policy.heldPointBytes(&no_ple) + 184_320, bills_policy.heldPointBytes(&cfg));
+
+    // `thoughtPoint`: includes +184_320 B.
+    const warm_thought: bills_policy.WarmPrefix = .{ .thought = true };
+    try t.expectEqual(cfg.ssmCheckpointBytes() + 184_320, qb.thoughtPoint(&cfg, warm_thought).?);
+    try t.expectEqual(qb.thoughtPoint(&no_ple, warm_thought).? + 184_320, qb.thoughtPoint(&cfg, warm_thought).?);
+
+    // `ledgerTermsWithCore` & `ledgerTermsOffloaded`: each capped checkpoint adds +184_320 B.
+    const cp_max: u64 = trunk.SSM_RESIDENT_MAX;
+    const core_with = qb.ledgerTermsWithCore(&cfg, 8, 4096, null, null).?;
+    const core_without = qb.ledgerTermsWithCore(&no_ple, 8, 4096, null, null).?;
+    try t.expectEqual(core_without.points + cp_max * 184_320, core_with.points);
+
+    cfg.kv_offload_active = true;
+    no_ple.kv_offload_active = true;
+    try t.expect(qb.slabLayoutOf(&cfg, 8) != null);
+    const off_with = qb.ledgerTermsOffloaded(&cfg, 8, 4096, null, null).?;
+    const off_without = qb.ledgerTermsOffloaded(&no_ple, 8, 4096, null, null).?;
+    try t.expectEqual(off_without.points + cp_max * 184_320, off_with.points);
+
+    // `retainedSsmCheckpointBytes`: each retained checkpoint adds +184_320 B.
+    const seq: u64 = 16_384;
+    const chunk: u64 = 4096;
+    const stride = bills_ledger.walkStride(&cfg, bills_policy.launchCheckpointStride(&cfg), chunk);
+    try t.expect(stride > 0);
+    var expected_n: u64 = @min(seq / stride + 1, launch_state.ssm_checkpoint_max);
+    if (bills_policy.ssmResidentCap(&cfg)) |cap| expected_n = @min(expected_n, cap);
+    try t.expectEqual(
+        retainedSsmCheckpointBytes(&no_ple, seq, 0, chunk) + expected_n * 184_320,
+        retainedSsmCheckpointBytes(&cfg, seq, 0, chunk),
+    );
+}

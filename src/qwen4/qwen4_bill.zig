@@ -173,7 +173,7 @@ pub fn ledgerTermsWithCore(config: *const model_mod.ModelConfig, kv_bits: u64, c
     const conv_bytes: u64 = (kernel - 1) *| conv_dim *| 2;
     const state_bytes: u64 = hv *| dv *| dk *| (if (config.gdn_state_f32) @as(u64, 4) else 2);
 
-    const per_cp = config.ssmCheckpointBytes() +| loop_extra.linear *| (conv_bytes +| state_bytes);
+    const per_cp = config.ssmCheckpointBytes() +| config.pleCheckpointBytes() +| loop_extra.linear *| (conv_bytes +| state_bytes);
     const base = bills_policy.launchCheckpointStride(config);
     const stride: u64 = bills_ledger.walkStride(config, base, chunk);
     const disk_on = stride > 0 and prefix_cache_mod.ssdFirstActive(config, bills_policy.diskTierOn(config), bills_policy.ramTierOn(config));
@@ -306,8 +306,9 @@ fn effectiveLoopCheckpointTokens(config: *const model_mod.ModelConfig) u64 {
 /// mid-decode and held to the commit (`generate.ThoughtPoint`).
 pub fn thoughtPoint(config: *const model_mod.ModelConfig, warm: bills_policy.WarmPrefix) ?u64 {
     if (!warm.thought or bills_policy.launchCheckpointStride(config) == 0) return 0;
+    const base_cp = config.ssmCheckpointBytes() +| config.pleCheckpointBytes();
     const loop_extra = loopExtraLayerCounts(config, null, null);
-    if (loop_extra.linear == 0 and loop_extra.attn == 0) return config.ssmCheckpointBytes();
+    if (loop_extra.linear == 0 and loop_extra.attn == 0) return base_cp;
     const dk: u64 = config.linear_key_head_dim;
     const dv: u64 = config.linear_value_head_dim;
     const hk: u64 = config.linear_num_key_heads;
@@ -333,7 +334,7 @@ pub fn thoughtPoint(config: *const model_mod.ModelConfig, warm: bills_policy.War
                 extra_qsa_ring +| loop_extra.attn *| (qsa_blk_row +| 64);
         }
     }
-    return config.ssmCheckpointBytes() +| extra_gdn +| extra_attn;
+    return base_cp +| extra_gdn +| extra_attn;
 }
 
 /// The most checkpoint states a request holds at once when its model runs an SSD tier: the write-through
@@ -610,7 +611,7 @@ pub fn ledgerTermsOffloaded(
     const conv_bytes: u64 = (kernel - 1) *| conv_dim *| 2;
     const state_bytes: u64 = hv *| dv *| dk *| (if (config.gdn_state_f32) @as(u64, 4) else 2);
 
-    const per_cp = config.ssmCheckpointBytes() +| loop_extra.linear *| (conv_bytes +| state_bytes);
+    const per_cp = config.ssmCheckpointBytes() +| config.pleCheckpointBytes() +| loop_extra.linear *| (conv_bytes +| state_bytes);
     const base = bills_policy.launchCheckpointStride(config);
     const stride: u64 = bills_ledger.walkStride(config, base, chunk);
     const disk_on = stride > 0 and prefix_cache_mod.ssdFirstActive(config, bills_policy.diskTierOn(config), bills_policy.ramTierOn(config));

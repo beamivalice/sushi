@@ -315,3 +315,41 @@ test "mistral5 ragged G17 verification and copy stay below the NAX cutover" {
     defer scope.end();
     try std.testing.expectEqual(8, Hooks.exactVerifyRows(&xfm));
 }
+
+test "mistral5 shortlist coarseGeometry admits v*d >= 2^32 and specs use 64-bit offsets" {
+    const shortlist = @import("mistral5_shortlist.zig");
+    try std.testing.expect(shortlist.coarseGeometry(524_289, 8192));
+
+    var saw_build = false;
+    var saw_rerank = false;
+    var saw_g1 = false;
+    var saw_bf16 = false;
+    var saw_rerank_batch = false;
+    for (shortlist.specs) |spec| {
+        try std.testing.expect(std.mem.indexOf(u8, spec.source, "w[v*d") == null);
+        try std.testing.expect(std.mem.indexOf(u8, spec.source, "w+v*d") == null);
+        try std.testing.expect(std.mem.indexOf(u8, spec.source, "codes[v*") == null);
+        if (std.mem.eql(u8, spec.name, "sushi_m5_build_coarse2")) {
+            saw_build = true;
+            try std.testing.expect(std.mem.indexOf(u8, spec.source, "size_t(v)*size_t(d)") != null);
+            try std.testing.expect(std.mem.indexOf(u8, spec.source, "size_t(v)*size_t(d/32)") != null);
+            try std.testing.expect(std.mem.indexOf(u8, spec.source, "size_t(j/4)*size_t(n)+size_t(v)") != null);
+        } else if (std.mem.eql(u8, spec.name, "sushi_m5_fast8_rerank")) {
+            saw_rerank = true;
+            try std.testing.expect(std.mem.indexOf(u8, spec.source, "size_t(v)*size_t(d)") != null);
+            try std.testing.expect(std.mem.indexOf(u8, spec.source, "size_t(j/128)*size_t(w_shape[0])+size_t(v)") != null);
+        } else if (std.mem.eql(u8, spec.name, "sushi_m5_build_coarse2_g1")) {
+            saw_g1 = true;
+            try std.testing.expect(std.mem.indexOf(u8, spec.source, "w+size_t(v)*w_shape[1]") != null);
+            try std.testing.expect(std.mem.indexOf(u8, spec.source, "size_t(v)*4u*size_t(G)") != null);
+        } else if (std.mem.eql(u8, spec.name, "sushi_m5_build_coarse2_bf16")) {
+            saw_bf16 = true;
+            try std.testing.expect(std.mem.indexOf(u8, spec.source, "w+size_t(v)*d") != null);
+            try std.testing.expect(std.mem.indexOf(u8, spec.source, "size_t(v)*size_t(d/32)") != null);
+        } else if (std.mem.eql(u8, spec.name, "sushi_m5_fast8_rerank_batch")) {
+            saw_rerank_batch = true;
+            try std.testing.expect(std.mem.indexOf(u8, spec.source, "size_t(row)*size_t(w_shape[1])") != null);
+        }
+    }
+    try std.testing.expect(saw_build and saw_rerank and saw_g1 and saw_bf16 and saw_rerank_batch);
+}
