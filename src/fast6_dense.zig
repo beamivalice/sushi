@@ -1795,6 +1795,92 @@ pub const G1_GEMV_BM1_W6A16_SOURCE: [:0]const u8 =
     \\}
 ;
 
+
+pub const G1_GEMV_BM1_NR2_W6A16_SOURCE: [:0]const u8 =
+    \\using Y = metal::remove_addrspace_t<metal::remove_reference_t<decltype(y[0])>>;
+    \\const int K = x_shape[1];
+    \\const int N = w_shape[0];
+    \\const int K_words = w_shape[1];
+    \\const int G = K >> 7;
+    \\const uint sg = simdgroup_index_in_threadgroup;
+    \\const uint lane = thread_index_in_simdgroup;
+    \\const uint tid = sg * 32u + lane;
+    \\threadgroup uint4 tg_book_u4[256];
+    \\tg_book_u4[tid] = ((const constant uint4*)FAST6_G1_BOOK_F16)[tid];
+    \\threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\const int n0 = int(threadgroup_position_in_grid.x) * 16 + int(sg) * 2;
+    \\if (n0 >= N) return;
+    \\const int n1 = min(n0 + 1, N - 1);
+    \\const bool has_n1 = (n0 + 1) < N;
+    \\const threadgroup half* tg_book = (const threadgroup half*)tg_book_u4;
+    \\const uint lk = lane & 7u;
+    \\const device uint* w_row0 = (const device uint*)(w + int64_t(n0) * K_words);
+    \\const device ushort* meta_ptr0 = (const device ushort*)(w_row0 + int64_t(G) * 24);
+    \\const device uint* w_row1 = (const device uint*)(w + int64_t(n1) * K_words);
+    \\const device ushort* meta_ptr1 = (const device ushort*)(w_row1 + int64_t(G) * 24);
+    \\float acc0 = 0.0f, acc1 = 0.0f;
+    \\int g = int(lane >> 3u);
+    \\if (g < G) {
+    \\  Fast6G1Block16 next0 = fast6_g1_load16(w_row0 + g * 24, meta_ptr0[g], lk);
+    \\  Fast6G1Block16 next1 = fast6_g1_load16(w_row1 + g * 24, meta_ptr1[g], lk);
+    \\  for (; g < G; g += 4) {
+    \\    const device T* xp = x + g * 128 + lk * 16;
+    \\    constexpr bool use_h4 = metal::is_same_v<T, half> && !metal::is_same_v<Y, float>;
+    \\    half4 xh0, xh1, xh2, xh3;
+    \\    float4 xf0, xf1, xf2, xf3;
+    \\    if constexpr (use_h4) {
+    \\      const uint4 p0 = ((const device uint4*)xp)[0];
+    \\      const uint4 p1 = ((const device uint4*)xp)[1];
+    \\      xh0 = as_type<half4>(p0.xy);
+    \\      xh1 = as_type<half4>(p0.zw);
+    \\      xh2 = as_type<half4>(p1.xy);
+    \\      xh3 = as_type<half4>(p1.zw);
+    \\    } else if constexpr (sizeof(T) == 2) {
+    \\      const uint4 p0 = ((const device uint4*)xp)[0];
+    \\      const uint4 p1 = ((const device uint4*)xp)[1];
+    \\      xf0 = float4(as_type<vec<T, 4>>(p0.xy));
+    \\      xf1 = float4(as_type<vec<T, 4>>(p0.zw));
+    \\      xf2 = float4(as_type<vec<T, 4>>(p1.xy));
+    \\      xf3 = float4(as_type<vec<T, 4>>(p1.zw));
+    \\    } else {
+    \\      xf0 = ((const device float4*)xp)[0];
+    \\      xf1 = ((const device float4*)xp)[1];
+    \\      xf2 = ((const device float4*)xp)[2];
+    \\      xf3 = ((const device float4*)xp)[3];
+    \\    }
+    \\    const Fast6G1Block16 cur0 = next0;
+    \\    const Fast6G1Block16 cur1 = next1;
+    \\    if (g + 4 < G) {
+    \\      next0 = fast6_g1_load16(w_row0 + (g + 4) * 24, meta_ptr0[g + 4], lk);
+    \\      next1 = fast6_g1_load16(w_row1 + (g + 4) * 24, meta_ptr1[g + 4], lk);
+    \\    }
+    \\    half4 q0, q1, q2, q3;
+    \\    fast6_g1_decode16_tg(cur0, tg_book, lk, q0, q1, q2, q3);
+    \\    if constexpr (use_h4) {
+    \\      acc0 += (float(dot(xh0, q0)) + float(dot(xh1, q1))) +
+    \\              (float(dot(xh2, q2)) + float(dot(xh3, q3)));
+    \\    } else {
+    \\      acc0 += (dot(xf0, float4(q0)) + dot(xf1, float4(q1))) +
+    \\              (dot(xf2, float4(q2)) + dot(xf3, float4(q3)));
+    \\    }
+    \\    fast6_g1_decode16_tg(cur1, tg_book, lk, q0, q1, q2, q3);
+    \\    if constexpr (use_h4) {
+    \\      acc1 += (float(dot(xh0, q0)) + float(dot(xh1, q1))) +
+    \\              (float(dot(xh2, q2)) + float(dot(xh3, q3)));
+    \\    } else {
+    \\      acc1 += (dot(xf0, float4(q0)) + dot(xf1, float4(q1))) +
+    \\              (dot(xf2, float4(q2)) + dot(xf3, float4(q3)));
+    \\    }
+    \\  }
+    \\}
+    \\const float sum0 = simd_sum(acc0);
+    \\const float sum1 = simd_sum(acc1);
+    \\if (lane == 0u) {
+    \\  y[n0] = Y(sum0 * sc[n0]);
+    \\  if (has_n1) y[n1] = Y(sum1 * sc[n1]);
+    \\}
+;
+
 pub const G1_GEMV_W6A16_SOURCE: [:0]const u8 =
     \\using Y = metal::remove_addrspace_t<metal::remove_reference_t<decltype(y[0])>>;
 ++ "\n" ++ g1_dot ++ "\n" ++
@@ -2419,6 +2505,15 @@ pub const metallib_specs: []const custom.KernelSpec = &.{
         .filter = gemvTypes,
     },
     .{
+        .name = "sushi_fast6_g1_gemv_bm1_nr2_w6a16",
+        .header = if (custom.is_codegen) fast6_g1_tables.MSL_GEMV_HEADER else "",
+        .source = if (custom.is_codegen) G1_GEMV_BM1_NR2_W6A16_SOURCE else "",
+        .inputs = &.{ activation, weight, row_scale },
+        .outputs = &gemv_y,
+        .params = &.{ act, .{ .name = "Y", .kind = .io_dtype, .dtypes = &floats } },
+        .filter = gemvTypes,
+    },
+    .{
         .name = "sushi_fast6_g1_gemv_w6a16_splitk",
         .header = if (custom.is_codegen) fast6_g1_tables.MSL_GEMV_HEADER else "",
         .source = if (custom.is_codegen) G1_GEMV_W6A16_SPLITK_SOURCE else "",
@@ -2556,6 +2651,7 @@ var g1_cast_x_f16_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var g1_gemm_f16_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var g1_gemm_f16_tile_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var g1_gemv_bm1_w6a16_kernel: ?mlx.mlx_fast_metal_kernel = null;
+var g1_gemv_bm1_nr2_w6a16_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var g1_gemv_w6a16_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var g1_gemv_w6a16_splitk_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var g1_w6a8_fallback_kernel: ?mlx.mlx_fast_metal_kernel = null;
@@ -3079,10 +3175,11 @@ fn gemvG1W6A16(
     const sg8x8_f16_splits: c_int = if (wi.n <= 2048 and wi.k >= 8 * 64) 8 else 4;
     const bm_v: c_int = @min(rows, 8);
     const use_bm1_w6a16 = !nax and rows == 1 and !use_splitk;
+    const use_bm1_nr2 = use_bm1_w6a16 and wi.n >= 12288;
     const threads: c_int = if (use_sg8x8) 8 * 32 else if (use_sg8x8_f16) sg8x8_f16_splits * 32 else if (use_bm1_w6a16) 256 else 128;
 
     // Both G1 GEMV kernels omit the tail path for BM_V <= 7, so these tiles must be exact.
-    const rows_per_tg: i64 = if (use_sg8x8) 8 else if (use_sg8x8_f16) @as(i64, sg8x8_f16_bn_tiles) * 8 else if (use_splitk) 4 else 8;
+    const rows_per_tg: i64 = if (use_sg8x8) 8 else if (use_sg8x8_f16) @as(i64, sg8x8_f16_bn_tiles) * 8 else if (use_bm1_nr2) 16 else if (use_splitk) 4 else 8;
     const grid_x: c_int = std.math.cast(c_int, @divTrunc(@as(i64, wi.n) + rows_per_tg - 1, rows_per_tg) * threads) orelse return error.ShapeOverflow;
     const grid_y: c_int = std.math.cast(c_int, @divTrunc(@as(i64, rows) + @as(i64, bm_v) - 1, @as(i64, bm_v))) orelse return error.ShapeOverflow;
 
@@ -3106,6 +3203,8 @@ fn gemvG1W6A16(
         try makeKernel(&g1_sg8x8_kernel, "sushi_fast6_g1_sg8x8_w6a16", &.{ "x", "w", "sc" }, &.{"y"}, G1_SG8X8_W6A16_SOURCE, fast6_g1_tables.MSL_SG8X8_HEADER)
     else if (use_sg8x8_f16)
         try makeKernel(&g1_sg8x8_f16_kernel, "sushi_fast6_g1_sg8x8_f16_w6a16", &.{ "x", "w", "sc" }, &.{"y"}, G1_SG8X8_F16_W6A16_SOURCE, fast6_g1_tables.MSL_GEMV_HEADER)
+    else if (use_bm1_nr2)
+        try makeKernel(&g1_gemv_bm1_nr2_w6a16_kernel, "sushi_fast6_g1_gemv_bm1_nr2_w6a16", &.{ "x", "w", "sc" }, &.{"y"}, G1_GEMV_BM1_NR2_W6A16_SOURCE, fast6_g1_tables.MSL_GEMV_HEADER)
     else if (use_bm1_w6a16)
         try makeKernel(&g1_gemv_bm1_w6a16_kernel, "sushi_fast6_g1_gemv_bm1_w6a16", &.{ "x", "w", "sc" }, &.{"y"}, G1_GEMV_BM1_W6A16_SOURCE, fast6_g1_tables.MSL_GEMV_HEADER)
     else if (use_splitk)
