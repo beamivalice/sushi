@@ -1200,7 +1200,7 @@ fn attentionConfig(cfg: *api.KernelConfig, t: c_int, n_heads: c_int, fp8: bool, 
     if (split) {
         const splits: c_int = 16;
         // Keep max 2 heads per threadgroup so register pressure stays low for high occupancy.
-        const group_heads: c_int = if (!fp8) 1 else 2;
+        const group_heads: c_int = if (!fp8 or (!nax and t == 1 and n_heads <= 16)) 1 else 2;
         cfg.* = .{ .grid = .{ @divExact(n_heads, group_heads) * splits * 128, t, 1 }, .group = .{ 128, 1, 1 } };
         try cfg.addOutput(&.{ t, n_heads, splits, 256 }, .float32);
         try cfg.addOutput(&.{ t, n_heads, splits, 2 }, .float32);
