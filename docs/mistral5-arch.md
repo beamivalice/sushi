@@ -8,7 +8,7 @@ Index: [AGENTS.md](../AGENTS.md#docs-index). Related: [pack-format](pack-format.
 
 ## Status & Registry
 
-- **Registry (`src/arch/registry.zig`):** `mistral5`, `model_types = { "mistral5", "mistral_large5" }`, `gate_rank = 6`, `guest = false`, `metallib = src/mistral5/metallib.zig`, `config = src/mistral5/mistral5_config.zig`.
+- **Registry (`src/arch/registry.zig`):** `mistral5`, `model_types = { "mistral5", "mistral_large5" }`, `gate_rank = 6`, `guest = true`, `metallib = src/mistral5/metallib.zig`, `config = src/mistral5/mistral5_config.zig`.
 - **Published Pack Aliases (`src/mistral5/arch.zig`):**
   - `nemochonk-nano:2bpw` — `beamster/NemoChonk-Nano-95B-A7B-Preview-Sushi-STQ-2bpw` (`32 GB` tier/rec, streamed)
   - `nemochonk-nano:lossless` *(default)* — `beamster/NemoChonk-Nano-95B-A7B-Preview-Sushi` (`64 GB` tier/rec, streamed)

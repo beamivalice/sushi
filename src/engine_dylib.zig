@@ -495,6 +495,8 @@ test "engine dylib: a host is routed only a guest model type that loads on Sushi
         } else false;
         try testing.expectEqual(guest, refusalOf(c) == null);
     }
+    const m5: model.ModelConfig = .{ .model_type = "mistral5", .cooler = .{ .for_test = true } };
+    try testing.expectEqual(registry.ofModelType("mistral5") != null, refusalOf(&m5) == null);
     const affine: model.ModelConfig = .{ .model_type = "qwen4_moe", .quant_bits = 8, .cooler = .{ .for_test = true } };
     try testing.expect(refusalOf(&affine) != null);
     for ([_][]const u8{ "glm5_next", "mimo_v2", "step5_vl", "llama" }) |t| {

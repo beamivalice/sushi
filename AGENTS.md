@@ -14,7 +14,7 @@ Seven architectures are registered in `src/arch/registry.zig` (`guest` = mlx-ser
 | `qwen4` | `qwen4_exp`, `qwen4_moe` | Cooler (`--qwen-mlx-engine` MLX opt-out, 1.x) | MTP | shipped, guest |
 | `dsv41` | `deepseek_v41` | Cooler (`--ds41-mlx-engine` MLX opt-out, 1.x) | DSpark | shipped, guest |
 | `hy4flash` | `hy_v4_flash` | Cooler only | DFly2 | shipped (1.8.0+), guest |
-| `mistral5` | `mistral5`, `mistral_large5` | Cooler only | MTP | shipped (NemoChonk, 1.11.0+) |
+| `mistral5` | `mistral5`, `mistral_large5` | Cooler only | MTP | shipped (NemoChonk, 1.11.0+), guest |
 | `glm5` | `glm5_next` | legacy MLX | DFlash2 | shipped, legacy (cut in 2.0) |
 | `step5` | `step5_vl` | Cooler only | MTP-3 | experimental, no published pack |
 | `mimo2` | `mimo_v2` | legacy MLX | MTP | unsupported from 1.5.1 (packs still load) |

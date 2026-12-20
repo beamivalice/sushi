@@ -130,7 +130,7 @@ jobs:
         run: |
           zig build -Doptimize=ReleaseFast -Dversion=${{ steps.version.outputs.version }} -Dgit-sha=${{ github.sha }}
           # mlx-serve's engine (docs/mlx-serve-integration.md): the serve path of the Cooler archs a host may route, no MLX.
-          zig build engine-dylib -Doptimize=ReleaseFast -Denable-mlx=false -Darchs=qwen4,dsv41,hy4flash -Dversion=${{ steps.version.outputs.version }} -Dgit-sha=${{ github.sha }} -p zig-out/engine
+          zig build engine-dylib -Doptimize=ReleaseFast -Denable-mlx=false -Darchs=qwen4,dsv41,hy4flash,mistral5 -Dversion=${{ steps.version.outputs.version }} -Dgit-sha=${{ github.sha }} -p zig-out/engine
 
       - name: Smoke test sushi binary
         run: |

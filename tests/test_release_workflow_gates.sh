@@ -262,11 +262,11 @@ for f in ("LICENSE", "LICENSE-APACHE-2.0", "NOTICE"):
     check(os.path.isfile(f), f"{f} exists at the repo root")
 
 # ── mlx-serve's engine rides the same tarball (its licenses, signing, notarization and dylib hygiene): built without
-# MLX for the shipped Cooler archs (qwen4, dsv41, hy4flash — never step5/glm5/mimo2), beside sushi.metallib, with
+# MLX for the shipped Cooler archs (qwen4, dsv41, hy4flash, mistral5 — never step5/glm5/mimo2), beside sushi.metallib, with
 # zero libwebp/libsharpyuv staging, its entry symbol exported, and system-only dylib linkage verified.
 build_run = str(sushi_builds[0].get("run", "")) if sushi_builds else ""
-check(re.search(r"zig build engine-dylib\b.*-Denable-mlx=false.*-Darchs=qwen4,dsv41,hy4flash\b.*-p zig-out/engine", build_run) is not None,
-      "the release builds the engine dylib without MLX for qwen4,dsv41,hy4flash into zig-out/engine")
+check(re.search(r"zig build engine-dylib\b.*-Denable-mlx=false.*-Darchs=qwen4,dsv41,hy4flash,mistral5\b.*-p zig-out/engine", build_run) is not None,
+      "the release builds the engine dylib without MLX for qwen4,dsv41,hy4flash,mistral5 into zig-out/engine")
 check('cp zig-out/engine/lib/libsushi_engine.dylib "$STAGING/lib/"' in package_run, "the engine dylib ships in lib/")
 check("libwebp" not in package_run and "libsharpyuv" not in package_run and "brew --prefix webp" not in package_run,
       "Package CLI binary stages zero libwebp/libsharpyuv dylibs and never runs brew --prefix webp")
