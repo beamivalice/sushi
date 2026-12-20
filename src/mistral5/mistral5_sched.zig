@@ -283,6 +283,29 @@ pub fn plainGreedyBatchEligible(m: *const model.Model, batch: []const *Slot) ?st
     return .{ .suppress = common_suppress };
 }
 
+/// Pure eligibility gate for fused greedy verify across `ids`:
+/// requires `scope_greedy_ok` (computed via `plainGreedyBatchEligible` across the full batch),
+/// `.fast6_g1` output mode with `greedyHeadSupported()`, `1 <= ids.len <= 8`, `2 <= total <= 8`
+/// (the single-pass `sushi_fast6_g1_greedy_multi` envelope; larger batches stay on `lmHead`'s
+/// single-pass W6A8 NAX `regnax16`/`regnax32`/`tgnax` kernels rather than re-reading `lm_head`
+/// weights multiple times), and every slot strictly verifying (`seg.len >= 2`, so no plain 1-row
+/// slot expects FP32 logits in `evalGroupVerdictsWithPlain` or `decode_tick`).
+pub fn verifyGreedyBatchEligible(
+    m: *const model.Model,
+    scope_greedy_ok: bool,
+    ids: []const []const u32,
+    total: usize,
+) bool {
+    if (!scope_greedy_ok or m.weights.output.mode != .fast6_g1 or !m.greedyHeadSupported()) return false;
+    if (ids.len == 0 or ids.len > 8 or total < 2 or total > 8) return false;
+    var sum: usize = 0;
+    for (ids) |seg| {
+        if (seg.len < 2 or seg.len > 8 - sum) return false;
+        sum += seg.len;
+    }
+    return sum == total;
+}
+
 pub fn slotCopyEligible(gen: *const Generator, stream_exact: bool, layout_exact: bool) bool {
     if (!layout_exact or !gen.drafter_copy or gen.opts.lookup_disabled) return false;
     if (gen.drafter_diag != .off and gen.drafter_diag != .log) return false;
@@ -550,6 +573,9 @@ const GroupTraits = struct {
         copy_len: [model.max_batch]usize = @splat(0),
         strong: [model.max_batch]bool = @splat(false),
         slot_draft_idx: [model.max_batch]?usize = @splat(null),
+        predraft_gated_slots: [max_rows]bool = @splat(false),
+        greedy_batch_ok: bool = false,
+        greedy_suppress: ?mlx.mlx_array = null,
         n_drafting: usize = 0,
         draft_ns: u64 = 0,
 
@@ -564,6 +590,9 @@ const GroupTraits = struct {
         pub fn allCopy(self: *const DraftScope) bool {
             for (0..self.n_drafting) |d| if (!self.isCopy(d)) return false;
             return self.n_drafting > 0;
+        }
+        pub fn predraftGated(self: *const DraftScope, slot_idx: usize) bool {
+            return slot_idx < max_rows and self.predraft_gated_slots[slot_idx];
         }
         pub fn idsFor(self: *const DraftScope, d: usize) []const u32 {
             return if (self.isCopy(d)) self.copies[d][0..self.copy_len[d]] else self.blocks[d].ids;
@@ -588,6 +617,10 @@ const GroupTraits = struct {
         scope: *DraftScope,
     ) !?group_policy.PlainReason {
         gs.cost.sunk_draft_ms = 0;
+        if (plainGreedyBatchEligible(m, batch)) |g| {
+            scope.greedy_batch_ok = true;
+            scope.greedy_suppress = g.suppress;
+        }
         const n = batch.len;
         const copy_arm = drafter.Hooks.copyArm(xfm);
         const layout_exact = copy_arm != null;
@@ -649,6 +682,9 @@ const GroupTraits = struct {
                 if (scope.n_drafting == 0) {
                     gs.tick_predraft_skip = true;
                     return .gain;
+                }
+                for (greedy_slot_idx[0..greedy_n]) |si| {
+                    if (si < max_rows) scope.predraft_gated_slots[si] = true;
                 }
                 return null;
             }
@@ -798,7 +834,7 @@ const GroupTraits = struct {
         ids: []const []const u32,
         total: usize,
         _: bool,
-        _: *const DraftScope,
+        scope: *const DraftScope,
         rollback_reset: *bool,
         views: []api.Arr,
     ) !api.Arr {
@@ -807,6 +843,20 @@ const GroupTraits = struct {
         const prev = mlx.engine.setPassPhase(.{ .kind = .mtp_verify, .active_slots = @intCast(reqs.len), .total_rows = @intCast(total), .verify_rows = @intCast(total) });
         defer _ = mlx.engine.setPassPhase(prev);
         rollback_reset.* = true;
+        if (verifyGreedyBatchEligible(m, scope.greedy_batch_ok, ids, total)) {
+            const picked = try m.forwardGroupsGreedy(groups[0..reqs.len], scope.greedy_suppress);
+            errdefer api.free(picked);
+            var off: usize = 0;
+            for (perm) |orig| {
+                const n = ids[orig].len;
+                views[orig] = if (off == 0 and n == total)
+                    try api.retain(picked)
+                else
+                    try api.slice(picked, &.{@intCast(off)}, &.{@intCast(off + n)}, &.{1});
+                off += n;
+            }
+            return picked;
+        }
         const joined = try m.forwardGroups(groups[0..reqs.len]);
         errdefer api.free(joined);
         var off: usize = 0;
@@ -1278,4 +1328,185 @@ test "mistral5 shouldSkipPredraft and finalizeWidths prevent unprofitable draft 
     var total_rows: usize = 0;
     for (final_rows) |w| total_rows += w;
     try std.testing.expect(total_rows > 4);
+}
+
+test "mistral5 verifyGreedyBatchEligible and DraftScope.predraftGated" {
+    var m: model.Model = undefined;
+    var cfg: @import("mistral5_config.zig").Config = undefined;
+    cfg.vocab_size = 262144;
+    var weights: @import("mistral5_weights.zig").ModelWeights = undefined;
+    weights.output = .{ .weight = api.none, .mode = .fast6_g1 };
+    m.config = cfg;
+    m.weights = weights;
+    m.greedy_head = true;
+
+    const seg2 = [_]u32{ 1, 2 };
+    const seg3 = [_]u32{ 1, 2, 3 };
+    const seg4 = [_]u32{ 1, 2, 3, 4 };
+    const seg1 = [_]u32{1};
+
+    // Valid single-pass greedy_multi envelopes (total in 2..8, every slot strictly verifying).
+    try std.testing.expect(verifyGreedyBatchEligible(&m, true, &.{ &seg4, &seg4 }, 8));
+    try std.testing.expect(verifyGreedyBatchEligible(&m, true, &.{ &seg2, &seg3, &seg3 }, 8));
+    try std.testing.expect(verifyGreedyBatchEligible(&m, true, &.{ &seg2, &seg2, &seg2, &seg2 }, 8));
+    try std.testing.expect(verifyGreedyBatchEligible(&m, true, &.{&seg2}, 2));
+
+    // Rejected: scope not greedy, non-fast6_g1 output, vocab unsupported, greedy_head disabled.
+    try std.testing.expect(!verifyGreedyBatchEligible(&m, false, &.{ &seg4, &seg4 }, 8));
+    m.weights.output.mode = .fast8;
+    try std.testing.expect(!verifyGreedyBatchEligible(&m, true, &.{ &seg4, &seg4 }, 8));
+    m.weights.output.mode = .fast6_g1;
+    m.greedy_head = false;
+    try std.testing.expect(!verifyGreedyBatchEligible(&m, true, &.{ &seg4, &seg4 }, 8));
+    m.greedy_head = true;
+    m.config.vocab_size = 1000;
+    try std.testing.expect(!verifyGreedyBatchEligible(&m, true, &.{ &seg4, &seg4 }, 8));
+    m.config.vocab_size = 262144;
+
+    // Rejected: mixed plain (len == 1), total > 8, empty, or mismatched total.
+    try std.testing.expect(!verifyGreedyBatchEligible(&m, true, &.{ &seg2, &seg1 }, 3));
+    try std.testing.expect(!verifyGreedyBatchEligible(&m, true, &.{ &seg3, &seg3, &seg3 }, 9));
+    try std.testing.expect(!verifyGreedyBatchEligible(&m, true, &.{}, 0));
+    try std.testing.expect(!verifyGreedyBatchEligible(&m, true, &.{ &seg2, &seg2 }, 5));
+
+    // DraftScope.predraftGated marks only gated greedy slots in mixed copy+greedy batches and bounds-checks index.
+    var scope: GroupTraits.DraftScope = .{};
+    try std.testing.expect(!scope.predraftGated(0));
+    try std.testing.expect(!scope.predraftGated(max_rows));
+    scope.predraft_gated_slots[1] = true;
+    scope.predraft_gated_slots[3] = true;
+    try std.testing.expect(!scope.predraftGated(0));
+    try std.testing.expect(scope.predraftGated(1));
+    try std.testing.expect(!scope.predraftGated(2));
+    try std.testing.expect(scope.predraftGated(3));
+    try std.testing.expect(!scope.predraftGated(max_rows + 5));
+
+    // Exercise both direct skip (.gain) and mixed copy + skipped greedy (predraftGated) in draftGroupWithCopy.
+    const device = @import("sushi_device");
+    const nax = device.withProfile(device.Profile.from("applegpu_g17s", .{ .major = 26, .minor = 4 }, false));
+    defer nax.end();
+    var xfm: Trunk = undefined;
+    xfm.arch_state = .{};
+    xfm.arch = .mistral5;
+    xfm.config = .{ .model_type = "mistral5", .mistral5 = try @import("mistral5_config.zig").Config.parseParamsJson(std.testing.allocator, @import("mistral5_fixtures.zig").config) };
+    defer xfm.config.mistral5.?.deinit(std.testing.allocator);
+    xfm.config.mistral5.?.pack = .{ .expert_format = .pair1 };
+    xfm.config.mistral5.?.moe.expert_hidden_dim = 4096;
+    var loaded: @import("../model_registry.zig").LoadedModel = undefined;
+    loaded.config = &xfm.config;
+    loaded.handle = @import("../arch/handle.zig").handleOf(&xfm);
+
+    const s0 = try std.testing.allocator.create(Slot);
+    s0.* = Slot.initForTest(std.testing.io, std.testing.allocator, &loaded);
+    defer s0.deinit();
+    const s1 = try std.testing.allocator.create(Slot);
+    s1.* = Slot.initForTest(std.testing.io, std.testing.allocator, &loaded);
+    defer s1.deinit();
+    const AllLines = struct {
+        pub fn hasNewline(_: @This(), _: u32) bool {
+            return true;
+        }
+    };
+    const copy_prompt = [_]u32{
+        10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25,
+        30, 31, 32, 33, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21,
+        22, 23, 24,
+    };
+    var g0 = Generator.initForTest(&xfm, s0.ctx, &.{}, std.testing.io);
+    g0.drafter_on = true;
+    g0.drafter_copy = true;
+    g0.prompt_ids_owned = try std.testing.allocator.dupe(u32, &copy_prompt);
+    g0.prompt_ids_alloc = std.testing.allocator;
+    var g0_installed = false;
+    errdefer if (!g0_installed) {
+        std.testing.allocator.free(g0.prompt_ids_owned);
+        g0.prompt_ids_owned = &.{};
+        g0.prompt_ids_alloc = null;
+    };
+    var idx = @import("../mtp_lookup.zig").Index.init(std.testing.allocator);
+    errdefer if (!g0_installed) idx.deinit();
+    try idx.extend(g0.prompt_ids_owned, AllLines{});
+    g0.mtp_lookup.idx = idx;
+    g0.mtp_lookup.gen = 0;
+    g0.next_token_id = 25;
+    g0.max_tokens = 32;
+    g0.completion_tokens = 0;
+    g0.drafter_policy.range = .{ .min_rows = 1, .max_rows = 4 };
+    g0.drafter_policy.group_accept_prior = 0.45;
+    g0.sampling = .{ .temperature = 0.0 };
+    var g1 = Generator.initForTest(&xfm, s1.ctx, &.{}, std.testing.io);
+    g1.drafter_on = true;
+    g1.drafter_copy = false;
+    g1.next_token_id = 99;
+    g1.max_tokens = 32;
+    g1.completion_tokens = 0;
+    g1.drafter_policy.range = .{ .min_rows = 1, .max_rows = 4 };
+    g1.drafter_policy.group_accept_prior = 0.45;
+    g1.sampling = .{ .temperature = 0.0 };
+    _ = s0.installDecodeState(g0);
+    g0_installed = true;
+    _ = s1.installDecodeState(g1);
+    var r0: model.Request = .{ .limit = 64 };
+    var r1: model.Request = .{ .limit = 64 };
+    r0.cache.pos = copy_prompt.len;
+    r1.cache.pos = copy_prompt.len;
+    s0.cache.step = copy_prompt.len;
+    s1.cache.step = copy_prompt.len;
+    s0.ctx.cache = &s0.cache;
+    s1.ctx.cache = &s1.cache;
+    var sch = Scheduler.initForTest(std.testing.io, std.testing.allocator);
+    var gs: group_policy.GroupSchedState = .{};
+    gs.ensure(costPolicyFor(&xfm.config), true);
+    gs.gates[2].trial = false;
+    gs.cost.observePlain(2, 9.0);
+    gs.cost.row_samples = 4;
+    gs.cost.draft_ms = 6.0;
+    m.s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(m.s);
+    var mixed: GroupTraits.DraftScope = .{};
+    defer mixed.deinit();
+    const mixed_res = try GroupTraits.draftGroupWithCopy(
+        &sch,
+        std.testing.allocator,
+        &xfm,
+        &m,
+        &gs,
+        &.{ s0, s1 },
+        &.{ &s0.ctx, &s1.ctx },
+        &.{ &r0, &r1 },
+        &.{ true, true },
+        32,
+        false,
+        &mixed,
+    );
+    try std.testing.expect(mixed.greedy_batch_ok);
+    try std.testing.expect(mixed.greedy_suppress == null);
+    try std.testing.expectEqual(@as(?group_policy.PlainReason, null), mixed_res);
+    try std.testing.expectEqual(@as(usize, 1), mixed.n_drafting);
+    try std.testing.expect(mixed.isCopy(0));
+    try std.testing.expect(!mixed.predraftGated(0));
+    try std.testing.expect(mixed.predraftGated(1));
+    try std.testing.expect(!gs.tick_predraft_skip);
+    // Copy-disabled s0 produces direct predraft skip (.gain) with no predraft_gated_slots marked.
+    s0.decodeState().?.drafter_copy = false;
+    var all_skipped: GroupTraits.DraftScope = .{};
+    defer all_skipped.deinit();
+    const skip_reason = try GroupTraits.draftGroupWithCopy(
+        &sch,
+        std.testing.allocator,
+        &xfm,
+        &m,
+        &gs,
+        &.{ s0, s1 },
+        &.{ &s0.ctx, &s1.ctx },
+        &.{ &r0, &r1 },
+        &.{ true, true },
+        32,
+        false,
+        &all_skipped,
+    );
+    try std.testing.expectEqual(@as(?group_policy.PlainReason, .gain), skip_reason);
+    try std.testing.expect(gs.tick_predraft_skip);
+    try std.testing.expect(!all_skipped.predraftGated(0));
+    try std.testing.expect(!all_skipped.predraftGated(1));
 }

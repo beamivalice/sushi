@@ -1029,6 +1029,14 @@ pub const Model = struct {
         return self.lmHead(h);
     }
 
+    fn greedyHead(self: *Model, h: Arr, suppress: ?Arr) !Arr {
+        const o = self.weights.output;
+        return if (o.mode == .fast6_g1)
+            try @import("../fast6_dense.zig").greedyArgmax(self.s, h, o.weight, o.scales, suppress)
+        else
+            try @import("../fast8_dense.zig").greedyArgmax(self.s, h, o.weight, o.scales, suppress);
+    }
+
     /// Plain joined decode (1 <= reqs.len <= 8) with fused greedy argmax head (`fast6_dense.greedyArgmax`
     /// or `fast8_dense.greedyArgmax` per `greedyHeadSupported()`). Runs the exact same hidden/MTP
     /// handover as `joinPlain`, bypassing the full-vocab `f32` `lmHead` + `argmax_float32` materialization.
@@ -1042,11 +1050,24 @@ pub const Model = struct {
         }
         const h = try self.joinHidden(groups[0..reqs.len], keep);
         defer api.free(h);
-        const o = self.weights.output;
-        return if (o.mode == .fast6_g1)
-            try @import("../fast6_dense.zig").greedyArgmax(self.s, h, o.weight, o.scales, suppress)
-        else
-            try @import("../fast8_dense.zig").greedyArgmax(self.s, h, o.weight, o.scales, suppress);
+        return self.greedyHead(h, suppress);
+    }
+
+    /// Joined verify forward (`1 <= total_rows <= 8`) with fused greedy argmax head
+    /// (`fast6_dense.greedyArgmax` or `fast8_dense.greedyArgmax` per `greedyHeadSupported()`).
+    /// Runs the exact same hidden/MTP history recording as `forwardGroups`, returning `[total_rows]`
+    /// `uint32` argmax token IDs and bypassing the full-vocab `f32` `lmHead` materialization.
+    pub fn forwardGroupsGreedy(self: *Model, groups: []const GroupSpec, suppress: ?Arr) !Arr {
+        if (groups.len == 0 or groups.len > 8) return error.InvalidMistral5Input;
+        if (!self.greedyHeadSupported()) return error.UnsupportedDtype;
+        var total: usize = 0;
+        for (groups) |g| {
+            if (g.ids.len == 0 or g.ids.len > 8 - total) return error.InvalidMistral5Input;
+            total += g.ids.len;
+        }
+        const h = try self.joinHidden(groups, true);
+        defer api.free(h);
+        return self.greedyHead(h, suppress);
     }
 
     fn discardHandover(r: *Request) !void {
