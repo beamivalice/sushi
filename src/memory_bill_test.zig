@@ -1663,3 +1663,27 @@ test "memory-bill: explicit --memory-budget-gb gates host-resident table cache e
     defer r_128_108.deinit(a);
     try testing.expectEqual(@as(u64, 802 * MiB) + owners, r_128_108.weights_extra_bytes);
 }
+
+test "memory_bill: dual --memory-budget-gb + --weight-budget-gb parse, validate W <= M, and reject duplicate weight flags" {
+    const dual = memory_bill.parseArgs(&.{ "/pack", "--memory-budget-gb", "53", "--weight-budget-gb", "42" });
+    try testing.expect(dual == .ok);
+    try testing.expectEqual(@as(u32, 530), dual.ok.memory_budget_tenths);
+    try testing.expectEqual(@as(u32, 420), dual.ok.weight_budget_tenths);
+
+    const alias = memory_bill.parseArgs(&.{ "/pack", "--memory-budget-gb", "53", "--ssd-budget-gb", "42" });
+    try testing.expect(alias == .ok);
+    try testing.expectEqual(@as(u32, 530), alias.ok.memory_budget_tenths);
+    try testing.expectEqual(@as(u64, 42) * GiB, alias.ok.ssd_budget_bytes);
+
+    const dup = memory_bill.parseArgs(&.{ "/pack", "--weight-budget-gb", "42", "--ssd-budget-gb", "42" });
+    try testing.expect(dup == .err);
+    try testing.expectEqual(memory_bill.ParseError.ConflictingFlags, dup.err.code);
+
+    const over = memory_bill.parseArgs(&.{ "/pack", "--memory-budget-gb", "48", "--weight-budget-gb", "50" });
+    try testing.expect(over == .err);
+    try testing.expectEqual(memory_bill.ParseError.ConflictingFlags, over.err.code);
+
+    const over_alias = memory_bill.parseArgs(&.{ "/pack", "--memory-budget-gb", "48", "--ssd-budget-gb", "50" });
+    try testing.expect(over_alias == .err);
+    try testing.expectEqual(memory_bill.ParseError.ConflictingFlags, over_alias.err.code);
+}

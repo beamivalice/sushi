@@ -315,18 +315,20 @@ test "parseMemoryBudgetGbTenths: strict 1-decimal-digit parser and exact GiB byt
     try t.expectEqualStrings("45.5", bills_refusal.formatTenthsGbDecimal(&buf, 455));
 }
 
-test "budget flags: mutual exclusion and Sushi 2.0 deprecation messages" {
+test "budget flags: duplicate weight alias exclusion and alias warning messages" {
     const t = std.testing;
     try checkBudgetFlagConflict(0, 0);
     try checkBudgetFlagConflict(460, 0);
     try checkBudgetFlagConflict(0, 41 << 30);
     try expectError(error.ConflictingBudgetFlags, checkBudgetFlagConflict(460, 41 << 30));
-    try t.expect(std.mem.indexOf(u8, budget_flags_conflict_msg, "--memory-budget-gb") != null);
+    try t.expect(std.mem.indexOf(u8, budget_flags_conflict_msg, "--weight-budget-gb") != null);
     try t.expect(std.mem.indexOf(u8, budget_flags_conflict_msg, "--ssd-budget-gb") != null);
-    try t.expect(std.mem.indexOf(u8, ssd_budget_flag_deprecated_msg, "--memory-budget-gb") != null);
-    try t.expect(std.mem.indexOf(u8, ssd_budget_flag_deprecated_msg, "Sushi 2.0") != null);
-    try t.expect(std.mem.indexOf(u8, ssd_budget_setting_deprecated_msg, "memory_budget_gb") != null);
-    try t.expect(std.mem.indexOf(u8, ssd_budget_setting_deprecated_msg, "Sushi 2.0") != null);
+    try t.expect(std.mem.indexOf(u8, budget_mod.budget_settings_conflict_msg, "weight_budget_gb") != null);
+    try t.expect(std.mem.indexOf(u8, budget_mod.budget_settings_conflict_msg, "ssd_budget_gb") != null);
+    try t.expect(std.mem.indexOf(u8, ssd_budget_flag_deprecated_msg, "--weight-budget-gb") != null);
+    try t.expect(std.mem.indexOf(u8, ssd_budget_flag_deprecated_msg, "--ssd-budget-gb") != null);
+    try t.expect(std.mem.indexOf(u8, ssd_budget_setting_deprecated_msg, "weight_budget_gb") != null);
+    try t.expect(std.mem.indexOf(u8, ssd_budget_setting_deprecated_msg, "ssd_budget_gb") != null);
 }
 
 test "resolveStreamedColdLoadGate: total_memory keeps ev.breakdown.total_need_bytes (including cooler_bytes) and weights_only uses planned config plus ledgerBesideLoadBytes" {
@@ -2385,4 +2387,421 @@ test "canTailAliasNow rejects sibling static ledger with unseen==0 and sibling n
         cooler_entry.state = .unloaded;
     }
     try testing.expect(!bills_ledger.canTailAliasNow(&cfg));
+}
+
+test "parseWeightBudgetGbTenths shares exact tenths semantics with memory budget parser" {
+    const t = testing;
+    try t.expectEqual(@as(u32, 420), try budget_mod.parseWeightBudgetGbTenths("42"));
+    try t.expectEqual(@as(u32, 425), try budget_mod.parseWeightBudgetGbTenths("42.5"));
+    try t.expectEqual(@as(u32, 5120), try budget_mod.parseWeightBudgetGbTenths("512.0"));
+    try expectError(error.InvalidWeightBudgetGb, budget_mod.parseWeightBudgetGbTenths("0"));
+    try expectError(error.InvalidWeightBudgetGb, budget_mod.parseWeightBudgetGbTenths("42.25"));
+    try expectError(error.InvalidWeightBudgetGb, budget_mod.parseWeightBudgetGbTenths("513"));
+}
+
+test "resolveBudgetDual and resolveBudgetCheckedDual: independent axes, legacy aliases, conflict override, and W > M refusal" {
+    const t = testing;
+    const GiB: u64 = 1 << 30;
+
+    // 1. M only
+    const m_only = try budget_mod.resolveBudgetDual(530, 0, 0, 0, 0, 0, true);
+    try t.expectEqual(BudgetMode.total_memory, m_only.mode);
+    try t.expectEqual(@as(u32, 530), m_only.tenths);
+    try t.expectEqual(@as(u32, 0), m_only.weight_cap_tenths);
+    try t.expectEqual(@as(u64, 0), m_only.weight_cap_bytes);
+    try t.expectEqual(SsdBudgetOrigin.none, m_only.weight_origin);
+    try t.expect(!m_only.weight_from_legacy_ssd);
+
+    // 2. W only (canonical --weight-budget-gb)
+    const w_only = try budget_mod.resolveBudgetDual(0, 425, 0, 0, 0, 0, true);
+    try t.expectEqual(BudgetMode.weights_only, w_only.mode);
+    try t.expectEqual(@as(u32, 425), w_only.tenths);
+    try t.expectEqual(@as(u32, 425), w_only.weight_cap_tenths);
+    try t.expectEqual(memoryBudgetTenthsToBytes(425), w_only.bytes);
+    try t.expectEqual(memoryBudgetTenthsToBytes(425), w_only.weight_cap_bytes);
+    try t.expectEqual(SsdBudgetOrigin.flag, w_only.weight_origin);
+    try t.expect(!w_only.weight_from_legacy_ssd);
+
+    // 3. W only (legacy --ssd-budget-gb)
+    const w_legacy = try budget_mod.resolveBudgetDual(0, 0, 42 * GiB, 0, 0, 0, true);
+    try t.expectEqual(BudgetMode.weights_only, w_legacy.mode);
+    try t.expectEqual(@as(u32, 420), w_legacy.weight_cap_tenths);
+    try t.expectEqual(42 * GiB, w_legacy.weight_cap_bytes);
+    try t.expect(w_legacy.weight_from_legacy_ssd);
+
+    // 4. M + W composed (CLI M + file W, and CLI W + file M)
+    const m_plus_w = try budget_mod.resolveBudgetDual(530, 420, 0, 0, 0, 0, true);
+    try t.expectEqual(BudgetMode.total_memory, m_plus_w.mode);
+    try t.expectEqual(@as(u32, 530), m_plus_w.tenths);
+    try t.expectEqual(@as(u32, 420), m_plus_w.weight_cap_tenths);
+    try t.expectEqual(42 * GiB, m_plus_w.weight_cap_bytes);
+    try t.expectEqual(SsdBudgetOrigin.flag, m_plus_w.origin);
+    try t.expectEqual(SsdBudgetOrigin.flag, m_plus_w.weight_origin);
+    try t.expect(!m_plus_w.weight_from_legacy_ssd);
+
+    const mixed = try budget_mod.resolveBudgetDual(530, 0, 0, 0, 420, 0, true);
+    try t.expectEqual(BudgetMode.total_memory, mixed.mode);
+    try t.expectEqual(@as(u32, 530), mixed.tenths);
+    try t.expectEqual(SsdBudgetOrigin.flag, mixed.origin);
+    try t.expectEqual(@as(u32, 420), mixed.weight_cap_tenths);
+    try t.expectEqual(SsdBudgetOrigin.model_settings, mixed.weight_origin);
+
+    // CLI M + legacy file ssd_budget_gb
+    const mixed_legacy = try budget_mod.resolveBudgetDual(530, 0, 0, 0, 0, 40, true);
+    try t.expectEqual(BudgetMode.total_memory, mixed_legacy.mode);
+    try t.expectEqual(@as(u32, 400), mixed_legacy.weight_cap_tenths);
+    try t.expect(mixed_legacy.weight_from_legacy_ssd);
+
+    // 5. W == M allowed; W > M rejected
+    const eq = try budget_mod.resolveBudgetDual(500, 500, 0, 0, 0, 0, true);
+    try t.expectEqual(@as(u32, 500), eq.weight_cap_tenths);
+    try expectError(error.WeightBudgetExceedsMemoryBudget, budget_mod.resolveBudgetDual(400, 420, 0, 0, 0, 0, true));
+    try expectError(error.WeightBudgetExceedsMemoryBudget, budget_mod.resolveBudgetDual(400, 0, 42 * GiB, 0, 0, 0, true));
+    try expectError(error.WeightBudgetExceedsMemoryBudget, budget_mod.resolveBudgetDual(400, 0, 0, 0, 450, 0, true));
+
+    // 6. Non-streaming ignores settings
+    const non_stream = try budget_mod.resolveBudgetDual(0, 0, 0, 0, 420, 0, false);
+    try t.expect(non_stream.setting_ignored);
+    try t.expectEqual(@as(u64, 0), non_stream.bytes);
+
+    // 7. resolveBudgetCheckedDual: conflict fires ONLY when CLI did not override the weight axis
+    var cfg = ModelConfig{
+        .model_type = "qwen4_exp",
+        .num_hidden_layers = 8,
+        .num_experts = 64,
+        .num_experts_per_tok = 4,
+        .hidden_size = 2048,
+        .moe_intermediate_size = 512,
+    };
+    try t.expect(cfg.supportsExpertStreaming());
+    cfg.overrides.budget_settings_conflict = true;
+    var rbuf: [640]u8 = undefined;
+    var rlen: usize = 0;
+    try expectError(error.ConflictingBudgetSettings, budget_mod.resolveBudgetCheckedDual(&cfg, 530, 0, 0, &rbuf, &rlen));
+    try t.expectEqualStrings(budget_mod.budget_settings_conflict_msg, rbuf[0..rlen]);
+
+    // CLI weight flag overrides duplicate settings conflict cleanly
+    const over = try budget_mod.resolveBudgetCheckedDual(&cfg, 530, 420, 0, &rbuf, &rlen);
+    try t.expectEqual(BudgetMode.total_memory, over.budget.mode);
+    try t.expectEqual(@as(u32, 420), over.budget.weight_cap_tenths);
+
+    // W > M writes both values into refusal buffer
+    cfg.overrides.budget_settings_conflict = false;
+    rlen = 0;
+    try expectError(error.WeightBudgetExceedsMemoryBudget, budget_mod.resolveBudgetCheckedDual(&cfg, 400, 455, 0, &rbuf, &rlen));
+    const msg = rbuf[0..rlen];
+    try t.expect(std.mem.indexOf(u8, msg, "45.5") != null);
+    try t.expect(std.mem.indexOf(u8, msg, "40") != null);
+}
+
+test "dual-budget solver: M+W preserves serving headroom, W < min_slots flags below_weight_budget, W >= w_res allows resident, M+W==M matches M only" {
+    try test_note.needArchs(&.{"qwen4"});
+    const t = testing;
+    const GiB: u64 = 1 << 30;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const pack = try syntheticQwenPack(io, t.allocator, true, true, 0);
+    var cfg_cleanup = pack.streamed;
+    defer cfg_cleanup.deinit(t.allocator);
+
+    const m_53 = 53 * GiB;
+    const w_42 = 42 * GiB;
+
+    // 1. M + W (53 + 42) caps weights <= 42 GiB and keeps >= 11 GiB serving headroom
+    const m_only = (try budget_mod.solveMemoryBudgetForPackWith(&pack, m_53, false, 0, false, .{})).fits;
+    const capped = (try budget_mod.solveMemoryBudgetForPackWith(&pack, m_53, false, 0, false, .{ .max_weights_bytes = w_42 })).fits;
+    try t.expect(capped.breakdown.weights_budget_bytes <= w_42);
+    try t.expect(m_53 -| capped.breakdown.weights_budget_bytes >= 11 * GiB);
+    try t.expect(capped.breakdown.slots_per_layer <= m_only.breakdown.slots_per_layer);
+
+    // 2. M + W == M matches M only
+    const same = (try budget_mod.solveMemoryBudgetForPackWith(&pack, m_53, false, 0, false, .{ .max_weights_bytes = m_53 })).fits;
+    try t.expectEqual(m_only.breakdown.weights_budget_bytes, same.breakdown.weights_budget_bytes);
+    try t.expectEqual(m_only.breakdown.slots_per_layer, same.breakdown.slots_per_layer);
+    try t.expectEqual(m_only.breakdown.resident, same.breakdown.resident);
+
+    // 3. W < min_slots returns below_weight_budget = true with actionable min_weight_tenths
+    const tiny_w = 1 * GiB;
+    const too_small = try budget_mod.solveMemoryBudgetForPackWith(&pack, m_53, false, 0, false, .{ .max_weights_bytes = tiny_w });
+    try t.expect(too_small == .too_small);
+    try t.expect(too_small.too_small.below_weight_budget);
+    try t.expect(too_small.too_small.min_weight_tenths > 0);
+    // memoryBudgetThatFitsWith returns 0 when weight cap is below streamed floor, and searches strictly below upper_tenths
+    const readings_53: bills_machine.FitReadings = .{
+        .ceiling = .{ .working_set = m_53, .total_ram = 128 * GiB },
+        .free = m_53,
+    };
+    try t.expectEqual(@as(u32, 0), budget_mod.memoryBudgetThatFitsWith(530, &pack, false, 0, false, readings_53, .{ .max_weights_bytes = tiny_w }));
+    const strictly_below = budget_mod.memoryBudgetThatFitsWith(530, &pack, false, 0, false, readings_53, .{ .max_weights_bytes = w_42, .machine_room_bytes = m_53 });
+    try t.expect(strictly_below > 0 and strictly_below < 530);
+
+    // Raising W to min_weight_tenths succeeds
+    const min_w_bytes = memoryBudgetTenthsToBytes(too_small.too_small.min_weight_tenths);
+    const fits_min = try budget_mod.solveMemoryBudgetForPackWith(&pack, m_53, false, 0, false, .{ .max_weights_bytes = min_w_bytes });
+    try t.expect(fits_min == .fits);
+
+    // 4. W >= w_resident allows resident when total fits in M
+    const res_m = (try budget_mod.solveMemoryBudgetForPackWith(&pack, 120 * GiB, false, 0, false, .{})).fits;
+    if (res_m.breakdown.resident) {
+        const res_capped = (try budget_mod.solveMemoryBudgetForPackWith(&pack, 120 * GiB, false, 0, false, .{ .max_weights_bytes = res_m.breakdown.weights_budget_bytes })).fits;
+        try t.expect(res_capped.breakdown.resident);
+        // One byte below w_resident forces streaming even though M = 120 GiB
+        const forced_stream = (try budget_mod.solveMemoryBudgetForPackWith(&pack, 120 * GiB, false, 0, false, .{ .max_weights_bytes = res_m.breakdown.weights_budget_bytes - 1 })).fits;
+        try t.expect(!forced_stream.breakdown.resident);
+    }
+
+    // 5. Breakdown line & origin line display both caps cleanly
+    const dual_choice = try budget_mod.resolveBudgetDual(530, 420, 0, 0, 0, 0, true);
+    var lbuf: [512]u8 = undefined;
+    const orig_line = budgetOriginLine(&lbuf, dual_choice, false);
+    try t.expect(std.mem.indexOf(u8, orig_line, "53 GiB") != null);
+    try t.expect(std.mem.indexOf(u8, orig_line, "42 GiB") != null);
+    const brk_line = budget_mod.memoryBudgetBreakdownLineDual(&lbuf, dual_choice, capped.plan, capped.breakdown);
+    try t.expect(std.mem.indexOf(u8, brk_line, "(cap 42 GiB)") != null);
+    try t.expect(std.mem.indexOf(u8, brk_line, "<= 53 GiB") != null);
+
+    // 6. resolveStreamedColdLoadGateWith applies dual weight cap
+    const gate_dual = try budget_mod.resolveStreamedColdLoadGateWith(&pack, dual_choice, false, false, false, null);
+    try t.expectEqual(capped.breakdown.total_need_bytes, gate_dual.gate_bytes);
+}
+
+test "off-ledger streamed arch: effectiveCeilingForConfig caps ceiling and streamedOffLedgerArenaChunk stays monotonic across 48 -> 53 GiB" {
+    try test_note.needArchs(&.{"qwen4"});
+    const t = testing;
+    const GiB: u64 = 1 << 30;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var pack = try syntheticQwenPack(io, t.allocator, false, true, 0);
+    defer pack.streamed.deinit(t.allocator);
+    pack.streamed.pinned_context = 65_536;
+    // Scale experts so the pack stays streamed throughout the 48.0 -> 53.0 GiB sweep (no streamed->resident cliff).
+    pack.per_expert = 2_400_000;
+    pack.streamed.expert_shape.all_bytes = @as(u64, pack.streamed.expertLayerCount()) * @as(u64, pack.streamed.keptExperts()) * pack.per_expert;
+
+    try t.expect(!bills_ledger.ledgerArch(&pack.streamed));
+
+    // effectiveCeilingForConfig caps machine ceiling when expert_memory_budget_tenths > 0
+    var c = pack.streamed;
+    c.expert_memory_budget_tenths = 0;
+    try t.expectEqual(96 * GiB, bills_mlx.effectiveCeilingForConfig(&c, 96 * GiB));
+    c.expert_memory_budget_tenths = 530;
+    try t.expectEqual(53 * GiB, bills_mlx.effectiveCeilingForConfig(&c, 96 * GiB));
+    try t.expectEqual(48 * GiB, bills_mlx.effectiveCeilingForConfig(&c, 48 * GiB));
+
+    // Sweep 48.0 -> 53.0 GiB in 0.5 GiB steps: reserved_chunk never decreases
+    var prev_chunk: u32 = 0;
+    var tenths: u32 = 480;
+    while (tenths <= 530) : (tenths += 5) {
+        const res = try budget_mod.solveMemoryBudgetForPackWith(&pack, memoryBudgetTenthsToBytes(tenths), false, 0, false, .{});
+        if (res != .fits) continue;
+        const ev = res.fits;
+        try t.expect(!ev.breakdown.resident);
+        if (ev.breakdown.reserved_chunk < prev_chunk) {
+            std.debug.print("OFF-LEDGER NON-MONOTONIC B={d}.{d}G chunk={d} < prev={d} slots={d} cache={d}MB\n", .{
+                tenths / 10, tenths % 10, ev.breakdown.reserved_chunk, prev_chunk, ev.breakdown.slots_per_layer, ev.breakdown.cache_bytes >> 20,
+            });
+        }
+        try t.expect(ev.breakdown.reserved_chunk >= prev_chunk);
+        prev_chunk = ev.breakdown.reserved_chunk;
+    }
+    try t.expect(prev_chunk > 0);
+}
+
+test "streamedLedgerArenaChunk ascending walk prevents cumulative-delta cliff sawtooth" {
+    try test_note.needArchs(&.{"qwen4"});
+    const t = testing;
+    const GiB: u64 = 1 << 30;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const pack = try syntheticQwenPack(io, t.allocator, true, true, 0);
+    var cfg = pack.streamed;
+    defer cfg.deinit(t.allocator);
+
+    const saved_min = settings_resolve.launch.prefill_chunk_min;
+    const saved_max = settings_resolve.launch.prefill_chunk_max;
+    defer {
+        settings_resolve.launch.prefill_chunk_min = saved_min;
+        settings_resolve.launch.prefill_chunk_max = saved_max;
+    }
+    settings_resolve.launch.prefill_chunk_min = null;
+    settings_resolve.launch.prefill_chunk_max = 8192;
+
+    cfg.expert_streaming = true;
+    cfg.expert_resident = false;
+    cfg.expert_borrow_bytes = 0;
+    cfg.expert_cache_slots = 40;
+
+    // Monotonicity sweep across cache sizes from 2 GiB to 64 GiB with fixed slot count
+    // (simulating shrinking weights / growing cache headroom at constant per-slot bytes).
+    var prev_chunk: u32 = 0;
+    var cache_gb: u64 = 2;
+    while (cache_gb <= 64) : (cache_gb += 1) {
+        cfg.expert_cache_bytes = cache_gb * GiB;
+        const ch = bills_mlx.streamedLedgerArenaChunk(&cfg);
+        try t.expect(ch >= prev_chunk);
+        prev_chunk = ch;
+    }
+}
+
+test "resolveBudgetDual preserves sub-GiB/exact cli_ssd_bytes and standalone fractional weight-budget-gb origin formatting" {
+    const t = testing;
+    const GiB: u64 = 1 << 30;
+    const MiB: u64 = 1 << 20;
+
+    // Sub-GiB floor (e.g. kld --layer-major capture floor): bytes preserved verbatim, mode == .weights_only
+    const sub_gib: u64 = 512 * MiB;
+    const c_sub = try budget_mod.resolveBudgetDual(0, 0, sub_gib, 0, 0, 0, true);
+    try t.expectEqual(budget_mod.BudgetMode.weights_only, c_sub.mode);
+    try t.expectEqual(sub_gib, c_sub.bytes);
+    try t.expectEqual(sub_gib, c_sub.weight_cap_bytes);
+    try t.expectEqual(budget_mod.bytesToMemoryBudgetTenthsCeil(sub_gib), c_sub.weight_cap_tenths);
+    try t.expect(c_sub.weight_from_legacy_ssd);
+
+    // Non-whole-GiB exact bytes (e.g. 4.37 GiB capture floor) preserved verbatim without >> 30 truncation
+    const exact_floor: u64 = 4 * GiB + 370 * MiB;
+    const c_exact = try budget_mod.resolveBudgetDual(0, 0, exact_floor, 0, 0, 0, true);
+    try t.expectEqual(budget_mod.BudgetMode.weights_only, c_exact.mode);
+    try t.expectEqual(exact_floor, c_exact.bytes);
+    try t.expectEqual(exact_floor, c_exact.weight_cap_bytes);
+
+    // Exact byte comparison for W > M (4.37 GiB > 4.0 GiB rejected; 4.37 GiB <= 4.5 GiB accepted)
+    try expectError(error.WeightBudgetExceedsMemoryBudget, budget_mod.resolveBudgetDual(40, 0, exact_floor, 0, 0, 0, true));
+    const c_combo = try budget_mod.resolveBudgetDual(45, 0, exact_floor, 0, 0, 0, true);
+    try t.expectEqual(budget_mod.BudgetMode.total_memory, c_combo.mode);
+    try t.expectEqual(exact_floor, c_combo.weight_cap_bytes);
+
+    // Standalone fractional --weight-budget-gb 42.5 formats with 1 decimal and --weight-budget-gb label
+    const c_frac = try budget_mod.resolveBudgetDual(0, 425, 0, 0, 0, 0, true);
+    var lbuf: [160]u8 = undefined;
+    try t.expectEqualStrings("[expert-stream] weight budget 42.5 GiB (--weight-budget-gb)", budgetOriginLine(&lbuf, c_frac, false));
+    try t.expect(!c_frac.weight_from_legacy_ssd);
+
+    // Dual budget where weight_origin == .model_settings prints (model-settings.json)
+    const c_dual_file = try budget_mod.resolveBudgetDual(530, 0, 0, 0, 405, 0, true);
+    try t.expectEqualStrings(
+        "[expert-stream] memory budget 53 GiB (--memory-budget-gb), weight cap 40.5 GiB (model-settings.json)",
+        budgetOriginLine(&lbuf, c_dual_file, false),
+    );
+    const c_dual_both_file = try budget_mod.resolveBudgetDual(0, 0, 0, 530, 405, 0, true);
+    try t.expectEqualStrings(
+        "[expert-stream] memory budget 53 GiB (model-settings.json), weight cap 40.5 GiB (model-settings.json)",
+        budgetOriginLine(&lbuf, c_dual_both_file, false),
+    );
+}
+
+test "P0-1: effectiveCeilingForConfig handles single off-ledger, co-resident off-ledger, static-ledger, and transferHeadroomNow" {
+    const t = testing;
+    const GiB: u64 = 1 << 30;
+    const gpu_mem = @import("../gpu_mem.zig");
+    const status_mod = @import("../status.zig");
+    const ledger_mod = @import("ledger.zig");
+    const registry_mod = @import("../model_registry.zig");
+
+    const saved_wired = bills_machine.wired_limit_mb_override.*;
+    const saved_ceil = bills_machine.static_ceiling_override.*;
+    const saved_active = gpu_mem.active_bytes_override;
+    const saved_cache = gpu_mem.cache_bytes_override;
+    const saved_engine_free = gpu_mem.engine_free_override;
+    const saved_free = status_mod.available_mem_override;
+    const saved_reg = bills_server_state.global_registry;
+    defer {
+        bills_machine.wired_limit_mb_override.* = saved_wired;
+        bills_machine.static_ceiling_override.* = saved_ceil;
+        gpu_mem.active_bytes_override = saved_active;
+        gpu_mem.cache_bytes_override = saved_cache;
+        gpu_mem.engine_free_override = saved_engine_free;
+        status_mod.available_mem_override = saved_free;
+        bills_server_state.global_registry = saved_reg;
+    }
+
+    bills_machine.wired_limit_mb_override.* = 0;
+    bills_machine.static_ceiling_override.* = 120 * GiB;
+    gpu_mem.cache_bytes_override = 0;
+    gpu_mem.engine_free_override = 0;
+    status_mod.available_mem_override = 120 * GiB;
+
+    // (a) Single off-ledger model with M = 50 GiB, own = 38 GiB
+    var off_cfg = ModelConfig{ .model_type = "qwen4_exp" };
+    off_cfg.expert_memory_budget_tenths = 500;
+    try t.expectEqual(50 * GiB, bills_policy.effectiveCeilingForConfig(&off_cfg, 120 * GiB));
+    gpu_mem.active_bytes_override = 38 * GiB;
+    try t.expectEqual(12 * GiB, bills_policy.headroomNow(&off_cfg, 0).live);
+
+    // (b1) Co-resident off-ledger model (M = 50 GiB, own = 38 GiB) beside static-ledger sibling (budget = 35 GiB, seen = 20 GiB)
+    var sib_ledger: ledger_mod.Ledger = .{};
+    sib_ledger.setBudget(35 * GiB);
+    sib_ledger.holdWhole(20 * GiB);
+    defer sib_ledger.letGo();
+
+    try t.expectEqual(35 * GiB, bills_policy.otherModelsPromised(&off_cfg));
+    try t.expectEqual(85 * GiB, bills_policy.effectiveCeilingForConfig(&off_cfg, 120 * GiB));
+    // Active GPU bytes = sibling seen (20 GiB) + own (38 GiB) = 58 GiB; promisedActive = 58 + unseen (15 GiB) = 73 GiB -> headroom = 85 - 73 = 12 GiB (NOT 0!)
+    gpu_mem.active_bytes_override = 58 * GiB;
+    try t.expectEqual(12 * GiB, bills_policy.headroomNow(&off_cfg, 0).live);
+
+    // (b2) Co-resident off-ledger model beside another off-ledger sibling in ModelRegistry (35 GiB)
+    const reg = try registry_mod.ModelRegistry.init(t.allocator, t.io, null, 4, 0, null);
+    defer reg.deinit();
+    bills_server_state.global_registry = reg;
+    const sib_entry = try reg.registerStub("sib-off", "/tmp/sib-off", 35 * GiB);
+    var sib_off_cfg = ModelConfig{ .model_type = "qwen4_exp" };
+    sib_entry.config = &sib_off_cfg;
+    defer sib_entry.config = null;
+    const own_entry = try reg.registerStub("own-off", "/tmp/own-off", 38 * GiB);
+    own_entry.config = &off_cfg;
+    defer own_entry.config = null;
+
+    // Release static-ledger sibling so only off-ledger sibling is present
+    sib_ledger.letGo();
+    reg.mutex.lockUncancelable(t.io);
+    reg.markReadyLocked(sib_entry, 35 * GiB);
+    reg.mutex.unlock(t.io);
+    // While own is loading (before markReadyLocked), otherModelsPromised == 35 GiB
+    try t.expectEqual(35 * GiB, bills_policy.otherModelsPromised(&off_cfg));
+    try t.expectEqual(85 * GiB, bills_policy.effectiveCeilingForConfig(&off_cfg, 120 * GiB));
+    // After own is marked ready (38 GiB), otherModelsPromised is STILL 35 GiB (not 73 GiB)
+    reg.mutex.lockUncancelable(t.io);
+    reg.markReadyLocked(own_entry, 38 * GiB);
+    reg.mutex.unlock(t.io);
+    try t.expectEqual(35 * GiB, bills_policy.otherModelsPromised(&off_cfg));
+    try t.expectEqual(85 * GiB, bills_policy.effectiveCeilingForConfig(&off_cfg, 120 * GiB));
+    gpu_mem.active_bytes_override = 73 * GiB;
+    try t.expectEqual(12 * GiB, bills_policy.headroomNow(&off_cfg, 0).live);
+    // When own allocates 10 GiB of KV cache (active = 83 GiB), headroom drops to 2 GiB (still capped at M = 50 GiB)
+    gpu_mem.active_bytes_override = 83 * GiB;
+    try t.expectEqual(2 * GiB, bills_policy.headroomNow(&off_cfg, 0).live);
+
+    // (c) Static-ledger model with M = 53 GiB: effectiveCeilingForConfig returns machine_ceiling untouched
+    var led: ledger_mod.Ledger = .{};
+    led.setBudget(53 * GiB);
+    led.holdWhole(40 * GiB);
+    defer led.letGo();
+    var led_cfg = ModelConfig{ .model_type = "qwen4_exp" };
+    led_cfg.static_ledger = &led;
+    led_cfg.expert_memory_budget_tenths = 530;
+    try t.expectEqual(120 * GiB, bills_policy.effectiveCeilingForConfig(&led_cfg, 120 * GiB));
+
+    // (d) transferHeadroomNow is NOT zeroed by M (uses global machine_ceiling, not M)
+    bills_machine.static_ceiling_override.* = 112 * GiB;
+    gpu_mem.active_bytes_override = 80 * GiB;
+    // promisedActive(80 GiB, null) = 80 GiB + led.unseen (13 GiB) = 93 GiB; global headroom = 112 - 93 = 19 GiB (NOT 0!)
+    try t.expectEqual(19 * GiB, bills_policy.transferHeadroomNow(&led_cfg, 0).live);
+    try t.expectEqual(19 * GiB, bills_policy.transferHeadroomNow(&off_cfg, 0).live);
+}
+
+test "P2-3: loadMemoryRefusalText mentions lowering weight budget when dual-budget fits_tenths < weight_cap_tenths" {
+    const t = testing;
+    const GiB: u64 = 1 << 30;
+    var buf: [2048]u8 = undefined;
+    const text = bills_refusal.loadMemoryRefusalText(&buf, .{
+        .needed = 60 * GiB,
+        .avail = .{ .bytes = 46 * GiB, .free = 46 * GiB, .gpu = 96 * GiB },
+        .wired_beside = 0,
+        .knob = .{ .memory_budget = .{
+            .tenths = 600,
+            .fits_tenths = 450,
+            .from_flag = true,
+            .weight_cap_tenths = 500,
+            .weight_from_flag = true,
+        } },
+    });
+    try t.expect(std.mem.indexOf(u8, text, "--memory-budget-gb 45") != null);
+    try t.expect(std.mem.indexOf(u8, text, "--weight-budget-gb to 45 or less (it is 50)") != null);
 }

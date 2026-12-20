@@ -98,6 +98,7 @@ pub const LoadParams = struct {
     prefix_cache_mem_resolver: ?*const fn (*model_mod.ModelConfig, u64, BudgetRevise, *u64) u64 = null,
     prefix_cache_disk_resolver: ?prefix_attach.DiskResolver = null,
     memory_budget_tenths: u32 = 0,
+    weight_budget_tenths: u32 = 0,
     ssd_budget_bytes: u64 = 0,
     expert_cache_fit_resolver: ?streaming_budget_mod.FitResolver = null,
     ssm_checkpoint_stride: u32 = 0,
@@ -497,13 +498,41 @@ fn failExpertCacheRefusal(
     refusal.smaller_pack = settings.smallerPackOf(params.model_dir);
     const ref_readings = bills_machine.FitReadings.nowForWithCedable(bills_ledger.ledgerArch(params.config), sch.registry.cedableLedgerBytes(params.entry.id));
     if (active_budget.mode == .total_memory) {
-        const fits_t = if (planned_pack) |*pk| streaming_budget_mod.memoryBudgetThatFits(active_budget.tenths, pk, load_vision, 0, settings.mtpChoiceFor(params.mtp, params.config).on, ref_readings) else 0;
-        refusal.knob = .{ .memory_budget = .{ .tenths = active_budget.tenths, .fits_tenths = fits_t, .from_flag = active_budget.origin == .flag } };
+        const fits_t: u32 = if (planned_pack) |*pk|
+            streaming_budget_mod.memoryBudgetThatFitsWith(
+                active_budget.tenths,
+                pk,
+                load_vision,
+                0,
+                settings.mtpChoiceFor(params.mtp, params.config).on,
+                ref_readings,
+                .{
+                    .max_weights_bytes = if (active_budget.weight_cap_bytes > 0) active_budget.weight_cap_bytes else null,
+                    .machine_room_bytes = if (ref_readings.ceiling.planning() > 0) ref_readings.ceiling.planning() -| ref_readings.active else null,
+                },
+            )
+        else
+            0;
+        refusal.knob = .{ .memory_budget = .{
+            .tenths = active_budget.tenths,
+            .fits_tenths = fits_t,
+            .from_flag = active_budget.origin == .flag,
+            .weight_cap_tenths = active_budget.weight_cap_tenths,
+            .weight_from_flag = active_budget.weight_origin == .flag,
+            .weight_from_legacy_ssd = active_budget.weight_from_legacy_ssd,
+        } };
     } else {
-        const asked = params.config.expert_ssd_budget_bytes;
+        const asked = if (params.config.expert_ssd_budget_bytes > 0) params.config.expert_ssd_budget_bytes else active_budget.bytes;
         if (asked > 0) {
             const plan_at = streaming.BudgetPlanner{ .io = sch.io, .allocator = sch.allocator, .config = params.config, .model_dir = params.model_dir, .vision = load_vision, .assistant = planned_assistant, .beside = 0, .mtp_on = settings.mtpChoiceFor(params.mtp, params.config).on, .geom = streaming_geom };
-            refusal.knob = .{ .ssd_budget = .{ .gb = asked >> 30, .fits_gb = streaming_budget_mod.streamedBudgetThatFits(asked, 0, streaming.LoadPlanner{ .plan = plan_at, .readings = ref_readings }), .from_flag = active_budget.origin == .flag } };
+            const lp = streaming.LoadPlanner{ .plan = plan_at, .readings = ref_readings };
+            const is_weight_budget = !active_budget.weight_from_legacy_ssd and active_budget.origin != .ram_default and (active_budget.tenths > 0 or active_budget.weight_cap_tenths > 0);
+            if (is_weight_budget) {
+                const asked_tenths: u32 = if (active_budget.weight_cap_tenths > 0) active_budget.weight_cap_tenths else active_budget.tenths;
+                refusal.knob = .{ .weight_budget = .{ .tenths = asked_tenths, .fits_tenths = streaming_budget_mod.streamedWeightBudgetTenthsThatFits(asked_tenths, 0, lp), .from_flag = active_budget.origin == .flag } };
+            } else {
+                refusal.knob = .{ .ssd_budget = .{ .gb = asked >> 30, .fits_gb = streaming_budget_mod.streamedBudgetThatFits(asked, 0, lp), .from_flag = active_budget.origin == .flag } };
+            }
         }
     }
     var text_buf: [2048]u8 = undefined;
@@ -566,9 +595,10 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
     settings.logIgnoredSettings(params.config);
     var refusal_buf: [640]u8 = undefined;
     var refusal_len: usize = 0;
-    const checked_budget = streaming_budget_mod.resolveBudgetChecked(
+    const checked_budget = streaming_budget_mod.resolveBudgetCheckedDual(
         params.config,
         params.memory_budget_tenths,
+        params.weight_budget_tenths,
         params.ssd_budget_bytes,
         &refusal_buf,
         &refusal_len,
@@ -782,8 +812,29 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
             };
             const ref_readings = bills_machine.FitReadings.nowForWithCedable(bills_ledger.ledgerArch(params.config), sch.registry.cedableLedgerBytes(params.entry.id));
             if (params.config.expert_streaming and active_budget.mode == .total_memory and active_budget.tenths > 0) {
-                const fits_t = if (planned_pack) |*pk| streaming_budget_mod.memoryBudgetThatFits(active_budget.tenths, pk, load_vision, weights_bytes -| planned_resident, mtp_on, ref_readings) else 0;
-                refusal.knob = .{ .memory_budget = .{ .tenths = active_budget.tenths, .fits_tenths = fits_t, .from_flag = active_budget.origin == .flag } };
+                const fits_t: u32 = if (planned_pack) |*pk|
+                    streaming_budget_mod.memoryBudgetThatFitsWith(
+                        active_budget.tenths,
+                        pk,
+                        load_vision,
+                        weights_bytes -| planned_resident,
+                        mtp_on,
+                        ref_readings,
+                        .{
+                            .max_weights_bytes = if (active_budget.weight_cap_bytes > 0) active_budget.weight_cap_bytes else null,
+                            .machine_room_bytes = if (ref_readings.ceiling.planning() > 0) ref_readings.ceiling.planning() -| ref_readings.active else null,
+                        },
+                    )
+                else
+                    0;
+                refusal.knob = .{ .memory_budget = .{
+                    .tenths = active_budget.tenths,
+                    .fits_tenths = fits_t,
+                    .from_flag = active_budget.origin == .flag,
+                    .weight_cap_tenths = active_budget.weight_cap_tenths,
+                    .weight_from_flag = active_budget.weight_origin == .flag,
+                    .weight_from_legacy_ssd = active_budget.weight_from_legacy_ssd,
+                } };
             } else if (serving) |b| {
                 const maximum: u32 = if (avail < bills_mlx.loadRequirementBytes(params.config, weights_bytes, mtp_on, 0)) 0 else b.max_context;
                 sch.registry.mutex.lockUncancelable(sch.io);
@@ -792,10 +843,17 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
                 if (@TypeOf(params) == *LoadRequest) params.memory_context_refusal = context;
                 sch.registry.mutex.unlock(sch.io);
                 refusal.knob = .{ .ctx_size = .{ .requested = b.requested_context, .fits = maximum, .from_flag = sch.ctx_size_flag > 0 } };
-            } else if (params.config.expert_streaming and params.config.expert_ssd_budget_bytes > 0) {
-                const budget = params.config.expert_ssd_budget_bytes;
+            } else if (params.config.expert_streaming and (params.config.expert_ssd_budget_bytes > 0 or active_budget.bytes > 0)) {
+                const budget = if (params.config.expert_ssd_budget_bytes > 0) params.config.expert_ssd_budget_bytes else active_budget.bytes;
                 const plan_at = streaming.BudgetPlanner{ .io = sch.io, .allocator = sch.allocator, .config = params.config, .model_dir = params.model_dir, .vision = load_vision, .assistant = planned_assistant, .beside = weights_bytes -| planned_resident, .mtp_on = mtp_on, .geom = if (streaming_geom) |*g| g else null };
-                refusal.knob = .{ .ssd_budget = .{ .gb = budget >> 30, .fits_gb = streaming_budget_mod.streamedBudgetThatFits(budget, 0, streaming.LoadPlanner{ .plan = plan_at, .readings = ref_readings }), .from_flag = streaming_budget.origin == .flag } };
+                const lp = streaming.LoadPlanner{ .plan = plan_at, .readings = ref_readings };
+                const is_weight_budget = !active_budget.weight_from_legacy_ssd and active_budget.origin != .ram_default and (active_budget.tenths > 0 or active_budget.weight_cap_tenths > 0);
+                if (is_weight_budget) {
+                    const asked_tenths: u32 = if (active_budget.weight_cap_tenths > 0) active_budget.weight_cap_tenths else active_budget.tenths;
+                    refusal.knob = .{ .weight_budget = .{ .tenths = asked_tenths, .fits_tenths = streaming_budget_mod.streamedWeightBudgetTenthsThatFits(asked_tenths, 0, lp), .from_flag = active_budget.origin == .flag } };
+                } else {
+                    refusal.knob = .{ .ssd_budget = .{ .gb = budget >> 30, .fits_gb = streaming_budget_mod.streamedBudgetThatFits(budget, 0, lp), .from_flag = active_budget.origin == .flag } };
+                }
             }
             if (!params.config.expert_streaming and params.config.supportsExpertStreaming()) {
                 const assistant = try streaming.streamedAssistantBytes(sch.io, sch.allocator, params.config, params.no_drafter, params.drafter_dir, params.model_dir);

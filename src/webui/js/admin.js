@@ -393,10 +393,12 @@ function downloadConnectionsValue(v, min = 1, max = 16, fallback = 2) {
       "Fewer bits fit a longer conversation in the same memory, at a small quality cost. 8-bit suits almost everyone.", ""],
     mtp: ["Speculative decoding", "The model drafts a few tokens ahead and verifies them in one step, for faster generation. Default: on where the model can.", "--mtp",
       "Usually makes generation faster at no cost to quality. Turn it off only to save a little memory or to compare speeds. It uses the model's own draft head (MTP).", ""],
-    memory_budget_gb: ["Memory budget (GiB)", "Total RAM budget for this model when streaming from SSD: resident weights, expert cache, and serving all fit inside it. Supports 1 decimal place (e.g. 45.5).", "--memory-budget-gb",
-      "Setting it makes the model run partly from the SSD within this total RAM cap, so it fits in less memory at some cost in speed. Leave it empty if the model fits in memory.", "total memory budget"],
-    ssd_budget_gb: ["Memory for SSD streaming (GiB, deprecated)", "Deprecated (removed in Sushi 2.0): weights-only SSD streaming budget. Clear this and use Memory budget (GiB) instead.", "--ssd-budget-gb",
-      "Deprecated: budgets weights only (KV and serving sit beside it). Clear this and use Memory budget (GiB) (--memory-budget-gb) instead.", "expert streaming budget (deprecated)"],
+    memory_budget_gb: ["Memory budget (GiB)", "Total RAM cap for this model (weights, expert cache, KV cache, and prefill chunks). Leave Weight budget empty to auto-split, or set Weight budget lower to reserve KV & chunk room. Supports 0.1 GiB steps.", "--memory-budget-gb",
+      "Caps total RAM for this model (--memory-budget-gb). When Weight budget is also set, the gap (Memory − Weight) stays reserved for KV cache and prefill chunks.", "total memory budget"],
+    weight_budget_gb: ["Weight budget (GiB)", "RAM cap for resident weights, expert cache, and streaming scratch only. Keeps (Memory − Weight) free for KV cache and prefill chunks; must be ≤ Memory budget. Supports 0.1 GiB steps.", "--weight-budget-gb",
+      "Caps weights + expert cache independently of KV cache and prefill chunks (--weight-budget-gb). Must be ≤ Memory budget when both are set.", "weight & expert cache budget"],
+    ssd_budget_gb: ["SSD weight budget (GiB, legacy alias)", "Legacy whole-GiB alias for Weight budget (GiB). Cannot be combined with weight_budget_gb; migrate to Weight budget (GiB) for decimal precision.", "--ssd-budget-gb",
+      "Legacy alias for Weight budget (GiB) (--weight-budget-gb). Composes with Memory budget (GiB), but cannot be set alongside weight_budget_gb.", "weight & expert cache budget (legacy alias)"],
     engram_cache_rows: ["Engram rows per table", "Auto uses 1M rows on DeepSeek (0.57 GB) and Hy4 (0.84 GB, off below 48 GiB). Qwen follows available RAM.", "--engram-cache-rows",
       "More rows reduce SSD reads. Mapped tables use the OS cache. Reload to apply.", "Engram row cache"],
     engram_resident_scales: ["Keep Engram scales in RAM", "Auto and Off read scales from SSD. On keeps losslessly compressed scales in RAM.", "--engram-resident-scales",
@@ -719,8 +721,13 @@ function downloadConnectionsValue(v, min = 1, max = 16, fallback = 2) {
     if (lim?.unset?.some((k) => isSet(m, k))) return lim.why || "Not used with the settings above.";
     return "";
   };
-  // The unsaved values worth sending: valid, for a key that is not locked or switched off.
-  const sendable = (m) => Object.fromEntries(Object.entries(per(m.id).texts).filter(([k]) => !per(m.id).errors[k] && !whyDisabled(m, k)));
+  // The unsaved values worth sending: valid, for a key that is not locked or switched off
+  // (keeping an explicit clear "" of a previously-saved file key when disabled only via `unset`).
+  const sendable = (m) => Object.fromEntries(Object.entries(per(m.id).texts).filter(([k, v]) => {
+    if (per(m.id).errors[k]) return false;
+    if (!whyDisabled(m, k)) return true;
+    return v === "" && m.settings[k]?.file != null && !m.settings[k]?.locked && !m.limits?.[k]?.disabled;
+  }));
   function dirtyKeys(idOrModel, specs = null) {
     const m = typeof idOrModel === "string" ? info(idOrModel) : idOrModel;
     if (!m) return [];
@@ -743,7 +750,7 @@ function downloadConnectionsValue(v, min = 1, max = 16, fallback = 2) {
 
   const dotOf = (m) => modelStore.pending.has(m.id) || m.state === "loading" ? "busy" : { ready: "ok", error: "err" }[m.state] ?? "off";
   // `streaming` in /v1/models means the pack can stream; it does only when it must or an SSD budget is set.
-  const streamsExperts = (m) => !!(m.streaming_required || m.memory_budget_gb || m.ssd_budget_gb);
+  const streamsExperts = (m) => !!(m.streaming_required || m.memory_budget_gb || m.weight_budget_gb || m.ssd_budget_gb);
 
   // Why the last load failed: the server's own answer for a failed model, else this session's note of a refusal.
   const loadError = (m) => m.state === "error" ? loadFailureText(m.error ?? "") : modelStore.failed.get(m.id)?.message ?? "";
@@ -1141,13 +1148,97 @@ function downloadConnectionsValue(v, min = 1, max = 16, fallback = 2) {
       },
       allow: (list) => { if (choice) for (const o of node.options) if (o.value && o.value !== "\0") { const ok = !list || list.includes(o.value), t = choiceLabel(key, o.value) + (ok ? "" : " (not for this model)"); o.disabled = !ok; if (o.textContent !== t) o.textContent = t; } } };
   }
-  function validateSet(F, S, m) {
-    const key = S.spec.name, P = per(F.id);
-    if (!(key in P.texts)) return;
-    const text = P.texts[key], badIn = !!P.badInput[key];
+  const BUDGET_KEYS = ["memory_budget_gb", "weight_budget_gb", "ssd_budget_gb"];
+  const BUDGET_KEY_SET = new Set(BUDGET_KEYS);
+  function singleFieldProblem(S, m, text, badIn) {
+    const key = S.spec.name;
     const problem = S.spec.type === "choice" || S.spec.type === "bool" ? null : (badIn ? adminProblem(S.spec, "x") : adminProblem(S.spec, text));
     const uiMax = adminUiSpec(S.spec).max;
-    P.errors[key] = problem ? (!badIn && m.limits?.[key]?.max != null && Number(text) > uiMax ? m.limits[key].why || `This model's maximum is ${uiMax}.` : problem) : "";
+    return problem ? (!badIn && m.limits?.[key]?.max != null && Number(text) > uiMax ? m.limits[key].why || `This model's maximum is ${uiMax}.` : problem) : "";
+  }
+  function parseBudgetVal(raw) {
+    const s = String(raw ?? "").trim();
+    if (!s || /^off$/i.test(s)) return null;
+    if (!/^\d+(?:\.\d+)?$/.test(s)) return null;
+    const n = Number(s);
+    return Number.isFinite(n) && n > 0 ? n : null;
+  }
+  function syncBudgetErrors(F, m) {
+    if (!F || !m) return;
+    const P = per(F.id);
+    const isLocked = (k) => Boolean(m.settings[k]?.locked);
+    const isHardDisabled = (k) => Boolean(!isLocked(k) && m.limits?.[k]?.disabled);
+    const isDisabled = (k) => Boolean(!isLocked(k) && whyDisabled(m, k));
+    const isEditable = (k) => F.sets.has(k) && !isLocked(k) && !isDisabled(k);
+    const isCross = (k) => isLocked(k) && (
+      (k === "ssd_budget_gb" && SM.isCrossLockedSsdFlag(m.settings[k]?.flag)) ||
+      (k === "weight_budget_gb" && SM.isCrossLockedWeightFlag(m.settings[k]?.flag))
+    );
+    const effRaw = (k) => {
+      if (isCross(k)) return "";
+      if (isLocked(k)) return String(m.settings[k]?.flag ?? "");
+      if (k === "ssd_budget_gb") {
+        if (isHardDisabled(k)) return "";
+        if (k in P.texts) return String(P.texts[k] ?? "");
+        const fileText = adminFileText(m.settings[k]?.file, k);
+        if (fileText !== "") return fileText;
+        return isDisabled(k) ? "" : fileText;
+      }
+      if (isDisabled(k)) return "";
+      if (k in P.texts) return String(P.texts[k] ?? "");
+      return adminFileText(m.settings[k]?.file, k);
+    };
+    const singleErr = {};
+    for (const k of BUDGET_KEYS) {
+      const S = F.sets.get(k);
+      singleErr[k] = S && (k in P.texts) ? singleFieldProblem(S, m, P.texts[k], !!P.badInput[k]) : "";
+    }
+    const crossErr = {};
+    const wtRaw = effRaw("weight_budget_gb").trim();
+    const ssdRaw = effRaw("ssd_budget_gb").trim();
+    const memRaw = effRaw("memory_budget_gb").trim();
+    const wtActive = wtRaw !== "" && !singleErr.weight_budget_gb && parseBudgetVal(wtRaw) != null;
+    const ssdActive = ssdRaw !== "" && !singleErr.ssd_budget_gb && parseBudgetVal(ssdRaw) != null;
+    const memNum = !singleErr.memory_budget_gb ? parseBudgetVal(memRaw) : null;
+    const wtNum = wtActive ? parseBudgetVal(wtRaw) : null;
+    const ssdNum = ssdActive ? parseBudgetVal(ssdRaw) : null;
+    // Rule 1: weight_budget_gb and ssd_budget_gb cannot both be set.
+    if (wtActive && ssdActive) {
+      const dupMsg = "weight_budget_gb and ssd_budget_gb cannot both be set. Clear ssd_budget_gb and keep weight_budget_gb.";
+      if (isEditable("ssd_budget_gb")) crossErr.ssd_budget_gb = dupMsg;
+      if (isEditable("weight_budget_gb")) crossErr.weight_budget_gb = dupMsg;
+    } else {
+      // Rule 2: effective weight budget cannot exceed effective memory budget (W <= M).
+      const effW = wtNum != null ? wtNum : ssdNum;
+      const effWKey = wtNum != null ? "weight_budget_gb" : "ssd_budget_gb";
+      if (memNum != null && effW != null && effW > memNum + 1e-6) {
+        if (isEditable(effWKey)) {
+          crossErr[effWKey] = isLocked("memory_budget_gb")
+            ? `Weight budget (GiB) cannot exceed Memory budget (GiB) locked at ${memNum} GiB.`
+            : `Weight budget (GiB) cannot exceed Memory budget (GiB) (${memNum} GiB). Lower Weight budget or raise Memory budget.`;
+        } else if (isEditable("memory_budget_gb")) {
+          crossErr.memory_budget_gb = isLocked(effWKey)
+            ? `Memory budget (GiB) cannot be below Weight budget (GiB) locked at ${effW} GiB.`
+            : `Memory budget (GiB) cannot be below Weight budget (GiB) (${effW} GiB). Raise Memory budget or lower Weight budget.`;
+        }
+      }
+    }
+    for (const k of BUDGET_KEYS) {
+      const S = F.sets.get(k);
+      const msg = singleErr[k] || crossErr[k] || "";
+      if (msg || k in P.texts) P.errors[k] = msg;
+      else delete P.errors[k];
+      if (S?.control?.node?.tagName === "INPUT") S.control.node.setAttribute("aria-invalid", String(!!msg));
+    }
+  }
+  function validateSet(F, S, m) {
+    const key = S.spec.name, P = per(F.id);
+    if (BUDGET_KEY_SET.has(key)) {
+      syncBudgetErrors(F, m);
+      return;
+    }
+    if (!(key in P.texts)) return;
+    P.errors[key] = singleFieldProblem(S, m, P.texts[key], !!P.badInput[key]);
     if (S.control.node.tagName === "INPUT") S.control.node.setAttribute("aria-invalid", String(!!P.errors[key]));
   }
   function makeSet(F, spec) {
@@ -1332,9 +1423,23 @@ function downloadConnectionsValue(v, min = 1, max = 16, fallback = 2) {
         h("span", { text: "Saved prompt prefixes let follow-ups skip re-reading shared context." }),
         F.cacheBtn));
     F.cacheEmpty = h("div", { class: "domain-inline-card", hidden: true }, F.cacheEmptyText = h("span"));
-    F.deprecatedSsdBtn = h("button", { class: "btn xs danger", type: "button", text: "Remove & migrate", onclick: () => removeSaved(F, "ssd_budget_gb", F.deprecatedSsdBtn) });
+    F.budgetSplitHead = h("span", { class: "budget-bar-title" });
+    F.budgetSplitDetail = h("span", { class: "budget-bar-meta num" });
+    F.budgetSplitTrack = h("div", { class: "budget-bar-track", role: "img", hidden: true });
+    F.budgetSplitLegend = h("div", { class: "budget-bar-legend", hidden: true });
+    F.budgetSplitNote = h("div", { class: "budget-bar-note", hidden: true });
+    F.budgetSplit = h("div", { class: "domain-inline-card budget-split-card", "data-budget-split": "true", "data-tone": "plan", "data-overflow": "false", role: "status", hidden: true },
+      h("div", { class: "budget-bar-head" }, F.budgetSplitHead, F.budgetSplitDetail),
+      F.budgetSplitTrack,
+      F.budgetSplitLegend,
+      F.budgetSplitNote);
+    F.budgetSplitSegs = new Map();
+    F.budgetSplitItems = new Map();
+    F.budgetSplitSig = "";
+    F.deprecatedSsdBtn = h("button", { class: "btn xs primary", type: "button", text: "Migrate to Weight budget", onclick: () => migrateSsdBudget(F) });
+    F.deprecatedSsdText = h("span", { text: "Legacy alias: ssd_budget_gb can migrate directly to Weight budget (GiB)." });
     F.deprecatedSsdNote = h("div", { class: "deprecated-note", hidden: true },
-      h("span", { text: "Deprecated: ssd_budget_gb is removed in Sushi 2.0 and conflicts with Memory budget (GiB)." }),
+      F.deprecatedSsdText,
       F.deprecatedSsdBtn);
     F.loopStatus = h("div", { class: "loop-dl" });
 
@@ -1368,6 +1473,99 @@ function downloadConnectionsValue(v, min = 1, max = 16, fallback = 2) {
       refusedKeys: pre?.refusedKeys ?? refusedKeys(m),
       advMode: modeNow() === "advanced",
     });
+  }
+
+  function syncChildOrder(parent, desired) {
+    const cur = parent.children;
+    if (cur.length === desired.length) {
+      let same = true;
+      for (let i = 0; i < desired.length; i += 1) {
+        if (cur[i] !== desired[i]) { same = false; break; }
+      }
+      if (same) return;
+    }
+    parent.replaceChildren(...desired);
+  }
+
+  function patchBudgetSplit(F, split) {
+    const bar = split?.bar || null;
+    const segs = Array.isArray(bar?.segments) ? bar.segments : [];
+    const sig = split.hidden
+      ? "hidden"
+      : `${split.tone}|${bar?.overflow ? 1 : 0}|${split.headline || ""}|${split.detail || ""}|${split.note || ""}|${bar?.ariaLabel || ""}|${segs.map((s) => `${s.key}:${s.tone}:${s.pct}:${s.label}:${s.valueText}`).join(",")}`;
+    if (F.budgetSplitSig === sig) return;
+    F.budgetSplitSig = sig;
+
+    setHidden(F.budgetSplit, split.hidden);
+    if (split.hidden) return;
+
+    UI.patchData(F.budgetSplit, "tone", split.tone);
+    UI.patchData(F.budgetSplit, "overflow", bar?.overflow ? "true" : "false");
+    UI.patchAttr(F.budgetSplit, "role", split.tone === "error" ? "alert" : "status");
+    setText(F.budgetSplitHead, split.headline || "");
+    setText(F.budgetSplitDetail, split.detail || "");
+    setHidden(F.budgetSplitDetail, !split.detail);
+    setText(F.budgetSplitNote, split.note || "");
+    setHidden(F.budgetSplitNote, !split.note);
+
+    const barSegs = bar ? segs.filter((s) => s.pct > 0) : [];
+    const hasBar = barSegs.length > 0;
+    setHidden(F.budgetSplitTrack, !hasBar);
+    if (hasBar) {
+      UI.patchAttr(F.budgetSplitTrack, "aria-label", bar.ariaLabel || split.headline || "");
+      const desiredSegs = [];
+      const seenSegs = new Set();
+      for (const s of barSegs) {
+        seenSegs.add(s.key);
+        let el = F.budgetSplitSegs.get(s.key);
+        if (!el) {
+          el = h("span", { class: "budget-bar-seg", "data-seg": s.tone, "data-key": s.key });
+          F.budgetSplitSegs.set(s.key, el);
+        }
+        UI.patchData(el, "seg", s.tone);
+        UI.patchAttr(el, "title", `${s.label}: ${s.valueText}`);
+        const w = `${s.pct}%`;
+        if (el.style.width !== w) el.style.width = w;
+        desiredSegs.push(el);
+      }
+      for (const k of [...F.budgetSplitSegs.keys()]) {
+        if (!seenSegs.has(k)) F.budgetSplitSegs.delete(k);
+      }
+      syncChildOrder(F.budgetSplitTrack, desiredSegs);
+    } else if (F.budgetSplitTrack.children.length) {
+      F.budgetSplitTrack.replaceChildren();
+      F.budgetSplitSegs.clear();
+    }
+
+    const hasLegend = Boolean(bar && segs.length > 0);
+    setHidden(F.budgetSplitLegend, !hasLegend);
+    if (hasLegend) {
+      const desiredItems = [];
+      const seenItems = new Set();
+      for (const s of segs) {
+        seenItems.add(s.key);
+        let rec = F.budgetSplitItems.get(s.key);
+        if (!rec) {
+          const swatch = h("span", { class: "budget-bar-swatch", "data-seg": s.tone, "aria-hidden": "true" });
+          const label = h("span", { class: "budget-bar-label" });
+          const val = h("span", { class: "budget-bar-val num" });
+          const el = h("span", { class: "budget-bar-item", "data-key": s.key }, swatch, label, val);
+          rec = { el, swatch, label, val };
+          F.budgetSplitItems.set(s.key, rec);
+        }
+        UI.patchData(rec.swatch, "seg", s.tone);
+        setText(rec.label, s.label);
+        setText(rec.val, s.valueText);
+        desiredItems.push(rec.el);
+      }
+      for (const k of [...F.budgetSplitItems.keys()]) {
+        if (!seenItems.has(k)) F.budgetSplitItems.delete(k);
+      }
+      syncChildOrder(F.budgetSplitLegend, desiredItems);
+    } else if (F.budgetSplitLegend.children.length) {
+      F.budgetSplitLegend.replaceChildren();
+      F.budgetSplitItems.clear();
+    }
   }
 
   function patchDomainToolbar(F, m) {
@@ -1415,6 +1613,7 @@ function downloadConnectionsValue(v, min = 1, max = 16, fallback = 2) {
         badgesEl);
 
       const bodyKids = [];
+      if (d.hasBudgetSplit) bodyKids.push(F.budgetSplit);
       if (d.hasThinkBar) bodyKids.push(F.think);
       if (d.hasCacheBox) bodyKids.push(F.cacheBox, F.cacheEmpty);
       if (d.hasLoopPanel) bodyKids.push(F.loopStatus);
@@ -1485,6 +1684,7 @@ function downloadConnectionsValue(v, min = 1, max = 16, fallback = 2) {
       if (!(S.control.focused() && S.control.badInput?.())) S.control.set(P.texts[S.spec.name]);
       validateSet(F, S, m);
     }
+    syncBudgetErrors(F, m);
   }
   const loopBlockedHint = (reason) => reason === "hf_cache"
     ? "This model is in the read-only Hugging Face Hub cache. Copy or pull it into your models folder to install a loop adapter."
@@ -1665,7 +1865,7 @@ function downloadConnectionsValue(v, min = 1, max = 16, fallback = 2) {
       F.ctxMeter.update({ hidden: !meters.context.visible, value: meters.context.value, max: meters.context.max, tone: meters.context.tone, captionLeft: meters.context.captionLeft, captionRight: meters.context.captionRight });
     }
 
-    const facts = [m.bytes_on_disk && [`${adminBytes(m.bytes_on_disk)} in-memory size`, "The weight files (*.safetensors) the engine loads and bills against memory; tables it reads from the SSD (Engram) are left out.", "bytes_on_disk"], fullSizeOf(m) && [`${adminBytes(fullSizeOf(m))} full weight size`, "Everything the pack holds, a lookup table such as ngram_table.bin included: what Hugging Face downloads.", "size_bytes (Hugging Face repo)"], m.bytes_linked > 0 && [`${adminBytes(m.bytes_linked)} linked from elsewhere`, "Bytes the pack folder reaches through links to files kept elsewhere.", "bytes_linked"], m.state === "ready" && m.bytes_resident && [`${adminBytes(m.bytes_resident)} in memory`, "Memory the loaded model holds now: its weights and caches.", "bytes_resident (MLX weights + caches)"], m.context_length && [`${adminTokens(m.context_length)} max context`, "The most text one conversation can hold, prompt and generated tokens together.", "context_length (ctx_size)"], hasVision && ["sees images", "Takes images as input: the chat shows an attach button.", "vision (input_modalities: image)"], streamsExperts(m) ? ["runs partly from SSD", "Part of this model stays on the SSD and is read as it runs, so it needs less memory than its size, at some cost in speed.", "expert streaming (streams_experts, memory_budget_gb, ssd_budget_gb)"] : m.streaming && ["can run partly from SSD", "When memory is short, part of this model can stay on the SSD. Set Memory budget (GiB) below.", "expert streaming (streams_experts, memory_budget_gb, ssd_budget_gb)"]].filter(Boolean);
+    const facts = [m.bytes_on_disk && [`${adminBytes(m.bytes_on_disk)} in-memory size`, "The weight files (*.safetensors) the engine loads and bills against memory; tables it reads from the SSD (Engram) are left out.", "bytes_on_disk"], fullSizeOf(m) && [`${adminBytes(fullSizeOf(m))} full weight size`, "Everything the pack holds, a lookup table such as ngram_table.bin included: what Hugging Face downloads.", "size_bytes (Hugging Face repo)"], m.bytes_linked > 0 && [`${adminBytes(m.bytes_linked)} linked from elsewhere`, "Bytes the pack folder reaches through links to files kept elsewhere.", "bytes_linked"], m.state === "ready" && m.bytes_resident && [`${adminBytes(m.bytes_resident)} in memory`, "Memory the loaded model holds now: its weights and caches.", "bytes_resident (MLX weights + caches)"], m.context_length && [`${adminTokens(m.context_length)} max context`, "The most text one conversation can hold, prompt and generated tokens together.", "context_length (ctx_size)"], hasVision && ["sees images", "Takes images as input: the chat shows an attach button.", "vision (input_modalities: image)"], streamsExperts(m) ? ["runs partly from SSD", "Part of this model stays on the SSD and is read as it runs, so it needs less memory than its size, at some cost in speed.", "expert streaming (streams_experts, memory_budget_gb, weight_budget_gb, ssd_budget_gb)"] : m.streaming && ["can run partly from SSD", "When memory is short, part of this model can stay on the SSD. Set Memory budget (GiB) or Weight budget (GiB) below.", "expert streaming (streams_experts, memory_budget_gb, weight_budget_gb, ssd_budget_gb)"]].filter(Boolean);
     fill(F.facts, [dotOf(m), words, ...facts.map(([t]) => t), m.path].join("|"), () => [h("span", {}, h("span", { class: `dot ${dotOf(m)}` }), words), ...facts.map(([t, tip, term]) => h("span", { class: "tip-u", tabindex: "0", "data-tip": tip, "data-term": term, text: t })), ...(m.path ? [h("span", { class: "adv mono", text: m.path })] : [])]);
 
     const stale = needsReload(m);
@@ -1750,12 +1950,31 @@ function downloadConnectionsValue(v, min = 1, max = 16, fallback = 2) {
     if (F.sig !== sig) { F.sig = sig; buildRows(F, m); }
 
     patchLoopPanel(F, m);
+    syncBudgetErrors(F, m);
     for (const k of Object.keys(P.texts)) { const S = F.sets.get(k); if (S && !P.errors[k] && P.texts[k] === adminFileText(m.settings[k]?.file, k)) delete P.texts[k]; }
     for (const S of F.sets.values()) patchSet(F, S, m);
 
+    const gpuLimitBytes = Number(A.settings?.gpu_limit?.in_use_mb) > 0
+      ? Number(A.settings.gpu_limit.in_use_mb) * 1024 * 1024
+      : Number(A.settings?.gpu_limit?.total_ram_bytes) || 0;
+    patchBudgetSplit(F, SM.computeBudgetSplitSummary(m, P.texts, gpuLimitBytes));
+
     const hasSsdBudget = F.sets.has("ssd_budget_gb");
     const ssdLocked = Boolean(m.settings.ssd_budget_gb?.locked);
+    const mig = ssdMigrationState(m, P.texts);
     setHidden(F.deprecatedSsdNote, !hasSsdBudget);
+    if (hasSsdBudget) {
+      setText(F.deprecatedSsdText, mig.canMigrate
+        ? `Legacy alias: ssd_budget_gb (${mig.value} GiB) can migrate directly to Weight budget (GiB) with decimal precision.`
+        : mig.exceedsMem
+          ? `Legacy alias: ssd_budget_gb (${mig.value} GiB) exceeds memory_budget_gb (${SM.formatGiBShort(mig.memVal)} GiB). Remove ssd_budget_gb or raise memory_budget_gb before migrating.`
+          : "Legacy alias: ssd_budget_gb cannot be set alongside weight_budget_gb. Remove ssd_budget_gb to use Weight budget (GiB).");
+      if (F.deprecatedSsdBtn.getAttribute("aria-busy") !== "true") {
+        setText(F.deprecatedSsdBtn, mig.canMigrate ? "Migrate to Weight budget" : "Remove legacy ssd_budget_gb");
+      }
+      F.deprecatedSsdBtn.classList.toggle("primary", mig.canMigrate);
+      F.deprecatedSsdBtn.classList.toggle("danger", !mig.canMigrate);
+    }
     setHidden(F.deprecatedSsdBtn, ssdLocked || m.settings.ssd_budget_gb?.file == null);
     F.deprecatedSsdBtn.disabled = deleting || savingForm || F.deprecatedSsdBtn.getAttribute("aria-busy") === "true";
 
@@ -1952,6 +2171,51 @@ function downloadConnectionsValue(v, min = 1, max = 16, fallback = 2) {
       if (row) row.settings[k] = { ...row.settings[k], file: v, source: v === null ? "default" : "file" };
     }
     A.rowsRev += 1;
+  }
+  function ssdMigrationState(m, draftTexts = {}) {
+    const ssd = m?.settings?.ssd_budget_gb;
+    const wt = m?.settings?.weight_budget_gb;
+    const ssdVal = ssd?.file != null ? Number(ssd.file) : NaN;
+    const ssdValid = Number.isInteger(ssdVal) && ssdVal >= 1 && ssdVal <= 512 && !ssd?.invalid;
+    const wtDraft = draftTexts && "weight_budget_gb" in draftTexts && String(draftTexts.weight_budget_gb).trim() !== "";
+    const wtUnset = wt?.file == null && !wt?.locked && !wt?.invalid && !wtDraft;
+    const memRaw = SM.effectiveRaw(m, "memory_budget_gb", {});
+    const memVal = memRaw !== "" && /^\d+(?:\.\d+)?$/.test(memRaw.trim()) ? Number(memRaw) : null;
+    const fitsMem = memVal == null || !Number.isFinite(memVal) || ssdVal <= memVal + 1e-6;
+    const exceedsMem = Boolean(ssdValid && !ssd?.locked && wtUnset && !fitsMem);
+    const canMigrate = Boolean(ssdValid && !ssd?.locked && wtUnset && fitsMem);
+    return { canMigrate, exceedsMem, value: ssdValid ? ssdVal : null, memVal };
+  }
+  async function migrateSsdBudget(F) {
+    const m = info(F.id);
+    if (!m || A.deleting.has(F.id) || F.saving) return;
+    const mig = ssdMigrationState(m, per(F.id).texts);
+    if (!mig.canMigrate) return removeSaved(F, "ssd_budget_gb", F.deprecatedSsdBtn);
+    let migrated = false;
+    F.saving = true;
+    try {
+      await withBusy(F.deprecatedSsdBtn, "Migrating…", async () => {
+        if (info(F.id) && A.form === F) patchDetail(info(F.id));
+        try {
+          const setPayload = { weight_budget_gb: mig.value, ssd_budget_gb: null };
+          await postJson("/v1/settings", { model: F.id, set: setPayload });
+          migrated = true;
+          noteSaved(F, setPayload);
+          const P = per(F.id);
+          for (const k of ["ssd_budget_gb", "weight_budget_gb"]) {
+            delete P.errors[k];
+            delete P.badInput[k];
+            delete P.refused[k];
+            F.sets.get(k)?.control?.node?.removeAttribute?.("aria-invalid");
+          }
+          toast(`Migrated ssd_budget_gb (${mig.value} GiB) to Weight budget (GiB).`);
+        } catch (e) { failToast("Migrate", e); }
+      });
+    } finally {
+      F.saving = false;
+      if (info(F.id) && A.form === F) patchDetail(info(F.id));
+    }
+    await invalidate({ models: true, settings: true, failures: migrated && F.id });
   }
   async function removeSaved(F, key, btnOverride = null) {
     if (A.deleting.has(F.id) || F.saving) return;
@@ -3218,7 +3482,7 @@ function downloadConnectionsValue(v, min = 1, max = 16, fallback = 2) {
   // `sushi list`'s tier words: a pack below this Mac's tier "may stream (--ssd-budget-gb)"; DeepSeek always streams.
   const tierText = (p) => p.streams_experts ? `Needs ${p.tier_gb} GB of memory, reading part of the model from the SSD as it runs; this Mac has ${D.data.ram_gb} GB.`
     : `Made for Macs with ${p.tier_gb} GB of memory or more; this Mac has ${D.data.ram_gb} GB. It may still run, more slowly, with part of it read from the SSD.`;
-  const tierTerm = (p) => p.streams_experts ? "tier_gb (expert streaming, memory_budget_gb)" : "tier_gb";
+  const tierTerm = (p) => p.streams_experts ? "tier_gb (expert streaming, memory_budget_gb, weight_budget_gb)" : "tier_gb";
   const BPW_TIP = "bpw is bits per weight: how tightly the model is compressed. Fewer bits download smaller and need less memory, at some quality cost. STQ is sushi's own compression.";
   async function startDownload(p, btn) {
     if (p.fits === false && !(await confirmAction({ title: `Download ${label(p)}?`, body: `${tierText(p)} Nothing promises it runs here.`, confirm: "Download anyway" }))) return;

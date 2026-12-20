@@ -30,7 +30,7 @@ Release payload: `1,539,795,806 B` (plus two `ScaleBuf` structs = `1,539,796,014
 
 DeepSeek-V4.1 defaults to **Sushi Cooler** (`static_ledger != null`), billed through closed-form `dsv41_bill.ledgerTerms` (`src/dsv41/dsv41_bill.zig`) and executed inside pre-allocated D97 `ArenaHost` arenas (`src/dsv41/dsv41_plan.zig`):
 
-- **Unified budget (`--memory-budget-gb`):** Single total-RAM budget covering resident trunk, DSpark stages, vision tower, Engram host RAM, expert cache, streaming workspace/bounce/kept scales, planned D97 narrow + wide arenas, and per-request KV/state (`solveMemoryBudgetForPack`). The older weights-only `--ssd-budget-gb` flag is deprecated and removed in Sushi 2.0.
+- **Unified budget (`--memory-budget-gb`) + optional weight cap (`--weight-budget-gb`):** Single total-RAM budget covering resident trunk, DSpark stages, vision tower, Engram host RAM, expert cache, streaming workspace/bounce/kept scales, planned D97 narrow + wide arenas, and per-request KV/state (`solveMemoryBudgetForPackWith`). Pass `--weight-budget-gb <n[.d]>` alongside it (`W <= M`, e.g. `--memory-budget-gb 53 --weight-budget-gb 42` reserves `11 GiB` for KV and prefill chunks) to cap weights + expert cache; `--ssd-budget-gb` is kept as a backwards-compatible alias for `--weight-budget-gb`.
 - **No dynamic pool tax on Cooler:** `dsv41_bill.billedParkedBytes` is `0` and `arch/cooler.zig` `restCap` is `0`. Streamed loads optionally tail-alias decoder layers into the wide arena (`.within_wide` via `aliasEngineForServing` / `makeArenaWithBorrowBudget`), skipping runtime `dsv41_borrow.beforeForward` / `beforeRowsForward` layer unwiring.
 - **Fixed static prefill chunk:** `bills.fixStaticPrefillChunk` fixes one chunk size at load (`perRequestPrefillChunk = false`), offering up to `ledgerWideChunkMax` (`8,192` when `--prefill-chunk-max` is unpinned, stepping down `8192 -> 4096 -> 2048 -> 1024 -> 512` to fit the static budget).
 - **Live resident component sizes (STQ packs):**
@@ -44,7 +44,7 @@ DeepSeek-V4.1 defaults to **Sushi Cooler** (`static_ledger != null`), billed thr
 
 ### Automatic RAM-tier defaults (`src/billing/budget.zig`)
 
-When neither `--memory-budget-gb` (nor deprecated `--ssd-budget-gb`) nor a `model-settings.json` budget is set, `RamTier` selects a default by physical RAM:
+When neither `--memory-budget-gb`, `--weight-budget-gb` (nor alias `--ssd-budget-gb`), nor a `model-settings.json` budget is set, `RamTier` selects a default by physical RAM:
 
 | Mac RAM | Default policy (`RamTier`) |
 |---|---|

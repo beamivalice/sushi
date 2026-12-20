@@ -1379,9 +1379,10 @@ pub fn preservedLoadRefusal(err: model_registry_mod.PreservedLoadError) LoadRefu
         error.Exl3CodebookTableLegacyConfig => .{ .type = "exl3_codebook_table_legacy_config", .message = "This pack's expert_quant names a codebook table by a digest from before the table grew (spec1-w15 2ac2594d, now 37f72431). Re-convert the pack." },
         error.Exl3CodebookTableUndecodable => .{ .type = "exl3_codebook_table_undecodable", .message = "This STQ pack's codebook table holds PAIR1 constants this build's kernels have not compiled." },
         error.ConflictingBudgetSettings => .{ .type = "conflicting_budget_settings", .message = streaming_budget.budget_settings_conflict_msg },
-        error.SsdBudgetBelowResident => .{ .type = "ssd_budget_below_resident", .message = "This model's memory budget is too small to load it: raise Memory budget (GiB) in its settings (--memory-budget-gb)." },
-        error.SsdBudgetBelowVision => .{ .type = "ssd_budget_below_vision", .message = arch_load.refusalText(.ssd_budget_below_vision) orelse "--memory-budget-gb cannot hold the vision tower (--vision) beside the minimum expert cache. Raise the budget or pass --no-vision." },
-        error.SsdBudgetExceedsWiredLimit => .{ .type = "ssd_budget_exceeds_wired_limit", .message = "Not enough memory to load this model: its SSD streaming memory and the context it plans are more than this Mac's GPU memory limit. Lower Memory budget (GiB) in its settings (--memory-budget-gb)." },
+        error.WeightBudgetExceedsMemoryBudget => .{ .type = "weight_budget_exceeds_memory_budget", .message = streaming_budget.weight_exceeds_memory_msg },
+        error.SsdBudgetBelowResident => .{ .type = "ssd_budget_below_resident", .message = "This model's memory or weight budget is too small to load it: raise Memory budget (GiB) (--memory-budget-gb) or Weight budget (GiB) (--weight-budget-gb) in its settings." },
+        error.SsdBudgetBelowVision => .{ .type = "ssd_budget_below_vision", .message = arch_load.refusalText(.ssd_budget_below_vision) orelse "--memory-budget-gb / --weight-budget-gb cannot hold the vision tower (--vision) beside the minimum expert cache. Raise the budget or pass --no-vision." },
+        error.SsdBudgetExceedsWiredLimit => .{ .type = "ssd_budget_exceeds_wired_limit", .message = "Not enough memory to load this model: its SSD streaming memory and the context it plans are more than this Mac's GPU memory limit. Lower Memory budget (GiB) (--memory-budget-gb) or Weight budget (GiB) (--weight-budget-gb) in its settings." },
     };
 }
 
@@ -1514,7 +1515,7 @@ pub fn sendNamedLoadRefusal(allocator: std.mem.Allocator, stream: *Conn, schedul
 /// The message a load refusal's answer carries: the text the load wrote when it wrote one (the memory check's names the
 /// bound and what to free or change), else the refusal's own. The caller frees it.
 pub fn loadRefusalMessage(allocator: std.mem.Allocator, err: anyerror, refusal: LoadRefusal, context: ?model_registry_mod.MemoryContextRefusal, text: ?[]const u8) ![]u8 {
-    const written = err == error.InsufficientMemory or err == error.ConflictingBudgetSettings or err == error.ContextSizeAboveWindow or err == error.ContextSizeAboveKvTokens or err == error.LaunchFlagUnsupported or err == error.PrefillChunkSettingRefused or err == error.GlmKvQuantUnsupported or
+    const written = err == error.InsufficientMemory or err == error.ConflictingBudgetSettings or err == error.WeightBudgetExceedsMemoryBudget or err == error.ContextSizeAboveWindow or err == error.ContextSizeAboveKvTokens or err == error.LaunchFlagUnsupported or err == error.PrefillChunkSettingRefused or err == error.GlmKvQuantUnsupported or
         err == error.SsdBudgetExceedsWiredLimit or err == error.ExpertCacheDoesNotFit or err == error.SsdBudgetBelowResident or err == error.SsdBudgetBelowVision or err == error.NotEnoughMemory or err == error.KvOffloadDiskInsufficient;
     if (written) if (text) |t| return allocator.dupe(u8, t);
     if (context) |c| return bills_mod.memoryContextRefusalMessage(allocator, c);
@@ -1554,7 +1555,7 @@ test "a prefill chunk refused mid-request for memory answers 503 with the arch's
 
 test "a load refused by a check that wrote its text answers with that text, as the memory preflight does" {
     const a = std.testing.allocator;
-    for ([_]anyerror{ error.SsdBudgetExceedsWiredLimit, error.ExpertCacheDoesNotFit, error.SsdBudgetBelowResident, error.NotEnoughMemory }) |e| {
+    for ([_]anyerror{ error.SsdBudgetExceedsWiredLimit, error.ExpertCacheDoesNotFit, error.SsdBudgetBelowResident, error.NotEnoughMemory, error.WeightBudgetExceedsMemoryBudget }) |e| {
         const message = try loadRefusalMessage(a, e, loadRefusalFor(e).?, null, "Not enough memory to load this model.\nIt needs 150.0 GB ...");
         defer a.free(message);
         try std.testing.expectEqualStrings("Not enough memory to load this model.\nIt needs 150.0 GB ...", message);

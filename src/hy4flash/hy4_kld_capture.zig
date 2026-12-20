@@ -66,21 +66,26 @@ pub fn accepts(config: *const model.ModelConfig, opts: kld.Options) !bool {
     return true;
 }
 
-fn applyCaptureSettings(a: std.mem.Allocator, io: std.Io, cfg: *model.ModelConfig, opts: kld.Options) streaming_budget.SsdBudgetChoice {
+fn applyCaptureSettings(a: std.mem.Allocator, io: std.Io, cfg: *model.ModelConfig, opts: kld.Options) !streaming_budget.SsdBudgetChoice {
     cfg.engram_flags = opts.engram;
     model_load_settings.applyModelSettings(cfg, model_settings.overrideFor(a, io, opts.model_dir));
-    const asked = streaming_budget.resolveBudget(opts.memory_budget_tenths, opts.ssd_budget_bytes, cfg.overrides.memory_budget_tenths, cfg.overrides.ssd_budget_gb, cfg.supportsExpertStreaming());
+    const asked = try streaming_budget.resolveBudgetDual(opts.memory_budget_tenths, opts.weight_budget_tenths, opts.ssd_budget_bytes, cfg.overrides.memory_budget_tenths, cfg.overrides.weight_budget_tenths, cfg.overrides.ssd_budget_gb, cfg.supportsExpertStreaming());
     if (asked.mode == .total_memory) cfg.expert_memory_budget_tenths = asked.tenths;
+    cfg.expert_weight_budget_tenths = asked.weight_cap_tenths;
     return asked;
 }
 
-/// Forward load options with `ssd_budget_bytes = floor` while preserving `--memory-budget-gb` so host Engram caches match capture.
-fn loadOptions(opts: kld.Options, floor: u64) kld.Options {
+/// Forward load options with `ssd_budget_bytes = floor` while preserving the effective memory budget
+/// (from CLI `--memory-budget-gb` or `model-settings.json`) so host Engram caches match capture.
+fn loadOptions(opts: kld.Options, floor: u64, effective_memory_budget_tenths: u32) kld.Options {
     var load = opts;
     load.ssd_budget_bytes = floor;
-    load.engram_memory_budget_tenths = opts.memory_budget_tenths;
+    load.engram_memory_budget_tenths = effective_memory_budget_tenths;
+    load.ignore_model_settings_budget = true;
     load.memory_budget_tenths = 0;
     load.memory_budget_bytes = 0;
+    load.weight_budget_tenths = 0;
+    load.weight_budget_bytes = 0;
     return load;
 }
 
@@ -93,14 +98,14 @@ pub fn tryRun(a: std.mem.Allocator, io: std.Io, opts: kld.Options, out: *kld.Out
     if (!try accepts(&cfg, opts)) return false;
     const c = cfg.hy4flash orelse return error.Hy4ConfigMissing;
     const mode = try layer_major.modeFromOpts(opts);
-    const asked = applyCaptureSettings(a, io, &cfg, opts);
+    const asked = try applyCaptureSettings(a, io, &cfg, opts);
     layerMajorLoad(&cfg);
     const floor = try captureFloor(io, a, &cfg, opts.model_dir);
     const chunk = kld.promptChunk(&cfg);
     const rows: u64 = try longestWindow(a, io, opts);
     var settle: bills_machine.SettleBudget = .{};
     const budget = (try model_load_streaming.withRamDefault(io, a, &cfg, opts.model_dir, asked, streaming_budget.ramDefaultTierFor(&cfg), false, 0, &settle)).bytes;
-    const loaded = try kld.loadModel(io, a, loadOptions(opts, floor));
+    const loaded = try kld.loadModel(io, a, loadOptions(opts, floor, cfg.expert_memory_budget_tenths));
     defer loaded.deinit();
     // A window's pieces are measured on the load, dry (D104): the batch is what the budget holds beside it.
     const window = try layer_major.windowBytes(loaded.xfm.arch_state.hy4flash.model orelse return error.Hy4ModelMissing, a, rows, chunk);
@@ -497,17 +502,18 @@ test "hy4 layer-major capture honors model-settings.json and preserves --memory-
     var cfg_try = try model_parse.parseConfig(io, a, dir);
     defer cfg_try.deinit(a);
     const no_flag: kld.Options = .{ .command = .capture, .layer_major = true, .model_dir = dir };
-    const asked_try = applyCaptureSettings(a, io, &cfg_try, no_flag);
+    const asked_try = try applyCaptureSettings(a, io, &cfg_try, no_flag);
     layerMajorLoad(&cfg_try);
     const floor_try_run = try captureFloor(io, a, &cfg_try, dir);
+    const forwarded_try = loadOptions(no_flag, floor_try_run, cfg_try.expert_memory_budget_tenths);
 
     var cfg_cli = try model_parse.parseConfig(io, a, dir);
     defer cfg_cli.deinit(a);
     const cli_opts: kld.Options = .{ .command = .capture, .layer_major = true, .model_dir = dir, .memory_budget_tenths = 640, .engram = .{ .rows = .@"8M" } };
-    const asked_cli = applyCaptureSettings(a, io, &cfg_cli, cli_opts);
+    const asked_cli = try applyCaptureSettings(a, io, &cfg_cli, cli_opts);
     layerMajorLoad(&cfg_cli);
     const floor_cli = try captureFloor(io, a, &cfg_cli, dir);
-    const forwarded_load = loadOptions(cli_opts, floor_cli);
+    const forwarded_load = loadOptions(cli_opts, floor_cli, cfg_cli.expert_memory_budget_tenths);
 
     var cfg_runtime = try model_parse.parseConfig(io, a, dir);
     defer cfg_runtime.deinit(a);
@@ -528,14 +534,18 @@ test "hy4 layer-major capture honors model-settings.json and preserves --memory-
     try testing.expectEqual(floor_runtime, floor_try_run);
     try testing.expectEqual(@as(u32, 320), asked_try.tenths);
     try testing.expectEqual(@as(u32, 320), cfg_try.expert_memory_budget_tenths);
+    try testing.expectEqual(@as(u32, 320), forwarded_try.engram_memory_budget_tenths);
+    try testing.expect(forwarded_try.ignore_model_settings_budget);
+    try testing.expectEqual(floor_try_run, forwarded_try.ssd_budget_bytes);
     try testing.expectEqual(floor_runtime_cli, floor_cli);
     try testing.expectEqual(@as(u32, 640), asked_cli.tenths);
     try testing.expectEqual(@as(u32, 0), forwarded_load.memory_budget_tenths);
     try testing.expectEqual(@as(u64, 0), forwarded_load.memory_budget_bytes);
     try testing.expectEqual(floor_cli, forwarded_load.ssd_budget_bytes);
     try testing.expectEqual(cli_opts.memory_budget_tenths, forwarded_load.engram_memory_budget_tenths);
-    // The load must see the two-slot floor, not the 640-tenths total-memory budget the CLI flag names.
-    const resolved = try streaming_budget.resolveBudgetChecked(&cfg_cli, forwarded_load.memory_budget_tenths, forwarded_load.ssd_budget_bytes, null, null);
+    // The load must see the exact two-slot floor, not the 640-tenths CLI flag or saved model-settings memory_budget_gb.
+    try testing.expect(forwarded_load.ignore_model_settings_budget);
+    const resolved = try kld.resolveKldBudget(&cfg_cli, forwarded_load);
     try testing.expectEqual(floor_cli, resolved.budget.bytes);
     try testing.expectEqual(streaming_budget.BudgetMode.weights_only, resolved.budget.mode);
     try testing.expectEqual(cli_opts.memory_budget_tenths, cfg_cli.expert_memory_budget_tenths);

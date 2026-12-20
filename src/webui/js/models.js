@@ -25,7 +25,7 @@
       id: "memory",
       legacyGroup: null,
       title: "Memory & SSD Streaming",
-      quick: ["memory_budget_gb", "expert_cache_bias"],
+      quick: ["memory_budget_gb", "weight_budget_gb", "expert_cache_bias"],
       tuning: ["engram_cache_rows", "engram_resident_scales", "ssd_prefetch", "ssd_budget_gb"],
     },
     {
@@ -103,11 +103,411 @@
   }
 
   function isCrossLockedSsdFlag(flag) {
-    return /^--memory-budget-gb(?:\s|$)/.test(String(flag ?? "").trim());
+    return /^--weight-budget-gb(?:\s|$)/.test(String(flag ?? "").trim());
   }
 
-  function isCrossLockedMemoryFlag(flag) {
+  function isCrossLockedWeightFlag(flag) {
     return /^--ssd-budget-gb(?:\s|$)/.test(String(flag ?? "").trim());
+  }
+
+  function parseBudgetNumber(raw) {
+    const s = String(raw ?? "").trim();
+    if (!s || /^off$/i.test(s)) return null;
+    if (!/^\d+(?:\.\d+)?$/.test(s)) return null;
+    const n = Number(s);
+    return Number.isFinite(n) && n > 0 ? n : null;
+  }
+
+  function formatGiBShort(n) {
+    const num = Number(n);
+    if (!Number.isFinite(num)) return "";
+    if (Math.abs(num - Math.round(num)) < 1e-6) return String(Math.round(num));
+    return String(Math.round(num * 10) / 10);
+  }
+
+  function sameBudget(a, b) {
+    if (a == null && b == null) return true;
+    if (a == null || b == null) return false;
+    return Math.abs(Number(a) - Number(b)) < 0.05;
+  }
+
+  function resolveEffectiveBudgets(m, draftTexts) {
+    const memRaw = effectiveRaw(m, "memory_budget_gb", draftTexts);
+    const memGb = parseBudgetNumber(memRaw);
+    const wtSetting = m?.settings?.weight_budget_gb;
+    const wtCross = Boolean(wtSetting?.locked && isCrossLockedWeightFlag(wtSetting.flag));
+    const wtRaw = wtCross ? "" : effectiveRaw(m, "weight_budget_gb", draftTexts);
+    const wtGb = parseBudgetNumber(wtRaw);
+    const ssdSetting = m?.settings?.ssd_budget_gb;
+    const ssdCross = Boolean(ssdSetting?.locked && isCrossLockedSsdFlag(ssdSetting.flag));
+    const ssdRaw = ssdCross ? "" : effectiveRaw(m, "ssd_budget_gb", draftTexts);
+    const ssdGb = parseBudgetNumber(ssdRaw);
+    const effWtGb = wtGb != null ? wtGb : ssdGb;
+    const effWtSource = wtGb != null ? "weight_budget_gb" : ssdGb != null ? "ssd_budget_gb" : null;
+    return { memGb, wtGb, ssdGb, effWtGb, effWtSource, wtCross, ssdCross };
+  }
+
+  function buildBudgetBar({ scaleBytes, scaleLabel, overflowBytes = 0, rawSegments = [], ariaLabel = "" }) {
+    const scale = Math.max(Number(scaleBytes) || 0, 1);
+    const over = Math.max(0, Number(overflowBytes) || 0);
+    const segments = [];
+    for (const seg of rawSegments) {
+      const bytes = Math.max(0, Number(seg.bytes) || 0);
+      let pct = bytes > 0 ? Math.round((bytes / scale) * 1000) / 10 : 0;
+      if (bytes > 0 && pct === 0) pct = 0.1;
+      if (pct > 100) pct = 100;
+      segments.push({
+        key: seg.key,
+        label: seg.label,
+        valueText: seg.valueText,
+        bytes,
+        pct,
+        tone: seg.tone || seg.key,
+      });
+    }
+    let totalPct = Math.round(segments.reduce((acc, s) => acc + s.pct, 0) * 10) / 10;
+    if (totalPct > 100) {
+      let excess = Math.round((totalPct - 100) * 10) / 10;
+      // Trim rounding overshoot from the largest segment(s) so percentages sum cleanly to <= 100.
+      const order = segments.map((s, idx) => ({ s, idx })).sort((a, b) => b.s.pct - a.s.pct);
+      for (const { s } of order) {
+        if (excess <= 0) break;
+        const maxTrim = Math.max(0, Math.round((s.pct - (s.bytes > 0 ? 0.1 : 0)) * 10) / 10);
+        const take = Math.min(excess, maxTrim);
+        if (take > 0) {
+          s.pct = Math.round((s.pct - take) * 10) / 10;
+          excess = Math.round((excess - take) * 10) / 10;
+        }
+      }
+    }
+    return {
+      scaleBytes: scale,
+      scaleLabel: scaleLabel || "",
+      overflowBytes: over,
+      overflow: over > 0,
+      ariaLabel: ariaLabel || scaleLabel || "",
+      segments,
+    };
+  }
+
+  function computeBudgetSplitSummary(m, draftTexts = {}, gpuLimitBytes = 0) {
+    const { memGb, effWtGb, effWtSource } = resolveEffectiveBudgets(m, draftTexts);
+    const gpuLimit = Math.max(0, Number(gpuLimitBytes) || 0);
+    const livePlan = m?.state === "ready" && m?.streaming_plan && typeof m.streaming_plan === "object" ? m.streaming_plan : null;
+    const loadedM = m?.loaded_with?.memory_budget_gb != null ? Number(m.loaded_with.memory_budget_gb) : null;
+    const loadedW = m?.loaded_with?.weight_budget_gb != null
+      ? Number(m.loaded_with.weight_budget_gb)
+      : m?.loaded_with?.ssd_budget_gb != null
+        ? Number(m.loaded_with.ssd_budget_gb)
+        : null;
+    const memMatches = Boolean(m?.settings?.memory_budget_gb?.locked) || sameBudget(memGb, loadedM);
+    const wtMatches = Boolean(m?.settings?.weight_budget_gb?.locked || m?.settings?.ssd_budget_gb?.locked) || sameBudget(effWtGb, loadedW);
+    const budgetsMatchLoaded = !m?.loaded_with || (memMatches && wtMatches);
+
+    // 1. W > M conflict takes precedence over everything else.
+    if (effWtGb != null && memGb != null && effWtGb > memGb + 1e-6) {
+      const memBytes = memGb * GiB;
+      const wtBytes = effWtGb * GiB;
+      const overBytes = Math.max(0, wtBytes - memBytes);
+      const overGb = Math.max(0, Math.round((effWtGb - memGb) * 10) / 10);
+      const memShort = formatGiBShort(memGb);
+      const wtShort = formatGiBShort(effWtGb);
+      const overShort = formatGiBShort(overGb);
+      return {
+        hidden: false,
+        tone: "error",
+        invalidWeightAboveMemory: true,
+        headline: `Weight budget (${wtShort} GiB) exceeds Memory budget (${memShort} GiB)`,
+        detail: `Error · +${overShort} GiB over`,
+        note: `Lower Weight budget to ≤ ${memShort} GiB or raise Memory budget to ≥ ${wtShort} GiB.`,
+        bar: buildBudgetBar({
+          scaleBytes: wtBytes,
+          scaleLabel: `${wtShort} GiB Weight vs ${memShort} GiB Memory`,
+          overflowBytes: overBytes,
+          ariaLabel: `Invalid budget split: Weight budget ${wtShort} GiB exceeds Memory budget ${memShort} GiB by ${overShort} GiB.`,
+          rawSegments: [
+            { key: "weights", label: "Memory budget", valueText: `${memShort} GiB`, bytes: memBytes, tone: "weights" },
+            { key: "overflow", label: "Over Memory budget", valueText: `+${overShort} GiB`, bytes: overBytes, tone: "overflow" },
+          ],
+        }),
+      };
+    }
+
+    // 2. Loaded model with live streaming_plan matching current effective budgets.
+    if (livePlan && budgetsMatchLoaded) {
+      const weightsCacheBytes = Math.max(0, Number(livePlan.weights_cache_bytes) || 0);
+      const hasExpertCache = !livePlan.resident && (Number(livePlan.expert_cache_bytes) || 0) > 0;
+      const expertCacheBytes = hasExpertCache ? Math.max(0, Number(livePlan.expert_cache_bytes) || 0) : 0;
+      const residentBytes = hasExpertCache ? Math.max(0, weightsCacheBytes - expertCacheBytes) : weightsCacheBytes;
+      const servingBytes = Math.max(0, Number(livePlan.serving_bytes) || 0);
+      const totalBudgetBytes = Math.max(0, Number(livePlan.total_budget_bytes) || 0);
+      const usedBytes = residentBytes + expertCacheBytes + servingBytes;
+      const scaleBytes = Math.max(totalBudgetBytes, usedBytes, 1);
+
+      const slotsMeta = !livePlan.resident && livePlan.total_experts > 0
+        ? `${livePlan.slots_per_layer}/${livePlan.total_experts} slots`
+        : "";
+      const chunkMeta = livePlan.prefill_chunk > 0 ? `chunk ${livePlan.prefill_chunk}` : "";
+      const ctxMeta = livePlan.context_tokens > 0 ? `${formatTokensCompact(livePlan.context_tokens)} ctx` : "";
+      const detailParts = ["Live"];
+      if (slotsMeta) detailParts.push(slotsMeta);
+      if (chunkMeta) detailParts.push(chunkMeta);
+      if (ctxMeta) detailParts.push(ctxMeta);
+
+      const rawSegments = [];
+      if (residentBytes > 0) {
+        rawSegments.push({
+          key: "resident",
+          label: "Resident weights & scratch",
+          valueText: formatBytesCompact(residentBytes),
+          bytes: residentBytes,
+          tone: "resident",
+        });
+      }
+      if (hasExpertCache) {
+        rawSegments.push({
+          key: "cache",
+          label: slotsMeta ? `Expert cache (${slotsMeta})` : "Expert cache",
+          valueText: formatBytesCompact(expertCacheBytes),
+          bytes: expertCacheBytes,
+          tone: "cache",
+        });
+      }
+      if (servingBytes > 0) {
+        rawSegments.push({
+          key: "serving",
+          label: chunkMeta ? `KV & prefill (${chunkMeta})` : "KV & prefill chunk",
+          valueText: formatBytesCompact(servingBytes),
+          bytes: servingBytes,
+          tone: "serving",
+        });
+      }
+      const unallocated = totalBudgetBytes > usedBytes ? totalBudgetBytes - usedBytes : 0;
+      if (unallocated > scaleBytes * 0.01) {
+        rawSegments.push({
+          key: "free",
+          label: "Unallocated budget",
+          valueText: formatBytesCompact(unallocated),
+          bytes: unallocated,
+          tone: "free",
+        });
+      }
+
+      const belowGpuLimit = totalBudgetBytes > 0 && gpuLimit > 0 && totalBudgetBytes < gpuLimit * 0.995;
+      const totalStr = formatBytesCompact(totalBudgetBytes || usedBytes);
+      const scaleLabel = belowGpuLimit
+        ? `${totalStr} budget of ${formatBytesCompact(gpuLimit)} GPU limit`
+        : `${totalStr} budget`;
+      const note = belowGpuLimit
+        ? `${totalStr} budget of ${formatBytesCompact(gpuLimit)} GPU limit`
+        : totalBudgetBytes > 0
+          ? `Loaded under ${totalStr} budget`
+          : "";
+      const ariaParts = rawSegments.map((s) => `${s.label} ${s.valueText}`);
+      return {
+        hidden: false,
+        tone: "live",
+        invalidWeightAboveMemory: false,
+        headline: livePlan.resident ? `Live resident split · ${totalStr}` : `Live memory split · ${totalStr}`,
+        detail: detailParts.join(" · "),
+        note,
+        bar: buildBudgetBar({
+          scaleBytes,
+          scaleLabel,
+          overflowBytes: 0,
+          ariaLabel: `Live memory split (${scaleLabel}): ${ariaParts.join(", ")}.`,
+          rawSegments,
+        }),
+      };
+    }
+
+    // 3. Dual planned split (unloaded or unsaved edit): M + W with W <= M.
+    if (memGb != null && effWtGb != null) {
+      const headroom = Math.max(0, Math.round((memGb - effWtGb) * 10) / 10);
+      const memBytes = memGb * GiB;
+      const wtBytes = effWtGb * GiB;
+      const servingBytes = Math.max(0, memBytes - wtBytes);
+      const memShort = formatGiBShort(memGb);
+      const wtShort = formatGiBShort(effWtGb);
+      const headShort = formatGiBShort(headroom);
+      const exceedsGpu = gpuLimit > 0 && memBytes > gpuLimit;
+      const overflowBytes = exceedsGpu ? memBytes - gpuLimit : 0;
+      const belowGpuLimit = gpuLimit > 0 && memBytes < gpuLimit * 0.995;
+      const note = exceedsGpu
+        ? `Exceeds GPU limit (${formatBytesCompact(gpuLimit)}). Lower Memory budget or raise the GPU wired limit.`
+        : servingBytes === 0
+          ? "Weight budget equals Memory budget (0 GiB reserved for KV & prefill chunks)."
+          : belowGpuLimit
+            ? `${memShort} GiB budget of ${formatBytesCompact(gpuLimit)} GPU limit.`
+            : "";
+      const rawSegments = [
+        { key: "weights", label: "Weights + expert cache", valueText: `≤ ${wtShort} GiB`, bytes: wtBytes, tone: "weights" },
+        { key: "serving", label: "Reserved for KV & prefill chunks", valueText: servingBytes > 0 ? `≥ ${headShort} GiB` : "0 GiB", bytes: servingBytes, tone: "serving" },
+      ];
+      return {
+        hidden: false,
+        tone: "plan",
+        invalidWeightAboveMemory: false,
+        headline: `Planned memory split · ${memShort} GiB`,
+        detail: livePlan ? "Planned · Applies on reload" : "Planned · Applies on next load",
+        note,
+        bar: buildBudgetBar({
+          scaleBytes: memBytes,
+          scaleLabel: `${memShort} GiB Memory budget`,
+          overflowBytes,
+          ariaLabel: `Planned memory split of ${memShort} GiB: Weights and expert cache up to ${wtShort} GiB, reserved for KV and prefill chunks at least ${headShort} GiB.`,
+          rawSegments,
+        }),
+      };
+    }
+
+    // 4. Memory budget only.
+    if (memGb != null) {
+      const memBytes = memGb * GiB;
+      const memShort = formatGiBShort(memGb);
+      const exceedsGpu = gpuLimit > 0 && memBytes > gpuLimit;
+      const scaleToGpu = gpuLimit > 0 && gpuLimit > memBytes;
+      const scaleBytes = scaleToGpu ? gpuLimit : memBytes;
+      const scaleLabel = scaleToGpu
+        ? `${memShort} GiB of ${formatBytesCompact(gpuLimit)} GPU limit`
+        : `${memShort} GiB Memory budget`;
+      const rawSegments = [
+        { key: "auto", label: "Auto: weights + cache + KV/chunks", valueText: `${memShort} GiB`, bytes: memBytes, tone: "auto" },
+      ];
+      if (scaleToGpu) {
+        rawSegments.push({
+          key: "free",
+          label: "Unallocated GPU RAM",
+          valueText: formatBytesCompact(gpuLimit - memBytes),
+          bytes: gpuLimit - memBytes,
+          tone: "free",
+        });
+      }
+      const tip = "Set Weight budget below Memory budget to reserve dedicated KV & prefill chunk room.";
+      const note = exceedsGpu
+        ? `Exceeds GPU limit (${formatBytesCompact(gpuLimit)}). ${tip}`
+        : tip;
+      return {
+        hidden: false,
+        tone: "plan",
+        invalidWeightAboveMemory: false,
+        headline: `Memory budget · ${memShort} GiB`,
+        detail: livePlan ? "Planned · Applies on reload" : "Planned · Applies on next load",
+        note,
+        bar: buildBudgetBar({
+          scaleBytes,
+          scaleLabel,
+          overflowBytes: exceedsGpu ? memBytes - gpuLimit : 0,
+          ariaLabel: `Memory budget ${memShort} GiB${scaleToGpu ? ` of ${formatBytesCompact(gpuLimit)} GPU limit` : ""}: auto-sized across weights, expert cache, and KV/prefill chunks.`,
+          rawSegments,
+        }),
+      };
+    }
+
+    // 5. Weight budget only.
+    if (effWtGb != null) {
+      const wtBytes = effWtGb * GiB;
+      const wtShort = formatGiBShort(effWtGb);
+      const hasGpu = gpuLimit > 0;
+      const exceedsGpu = hasGpu && wtBytes > gpuLimit;
+      const scaleBytes = hasGpu ? Math.max(gpuLimit, wtBytes) : wtBytes;
+      const servingBytes = hasGpu && gpuLimit > wtBytes ? gpuLimit - wtBytes : 0;
+      const rawSegments = exceedsGpu
+        ? [
+            { key: "weights", label: "GPU RAM limit", valueText: formatBytesCompact(gpuLimit), bytes: gpuLimit, tone: "weights" },
+            { key: "overflow", label: "Over GPU limit", valueText: `+${formatBytesCompact(wtBytes - gpuLimit)}`, bytes: wtBytes - gpuLimit, tone: "overflow" },
+          ]
+        : [
+            { key: "weights", label: "Weights + expert cache", valueText: `≤ ${wtShort} GiB`, bytes: wtBytes, tone: "weights" },
+            {
+              key: "serving",
+              label: "KV & prefill chunks",
+              valueText: servingBytes > 0 ? `up to ${formatBytesCompact(servingBytes)} (GPU limit)` : "up to GPU limit",
+              bytes: servingBytes,
+              tone: "serving",
+            },
+          ];
+      const detail = livePlan
+        ? "Planned · Applies on reload"
+        : effWtSource === "ssd_budget_gb"
+          ? "Legacy alias · Applies on next load"
+          : "Planned · Applies on next load";
+      const note = exceedsGpu
+        ? `Exceeds GPU limit (${formatBytesCompact(gpuLimit)}). Lower Weight budget below the GPU limit.`
+        : effWtSource === "ssd_budget_gb"
+          ? "Using legacy ssd_budget_gb alias. Set Memory budget to cap total RAM."
+          : hasGpu
+            ? `KV & prefill chunks grow beside weights up to ${formatBytesCompact(gpuLimit)} GPU limit.`
+            : "KV & prefill chunks sit beside weights up to the GPU limit.";
+      return {
+        hidden: false,
+        tone: "plan",
+        invalidWeightAboveMemory: false,
+        headline: `Weight budget · ≤ ${wtShort} GiB`,
+        detail,
+        note,
+        bar: buildBudgetBar({
+          scaleBytes,
+          scaleLabel: hasGpu ? `${formatBytesCompact(scaleBytes)} GPU limit` : `${wtShort} GiB Weight budget`,
+          overflowBytes: exceedsGpu ? wtBytes - gpuLimit : 0,
+          ariaLabel: `Weight budget up to ${wtShort} GiB; KV and prefill chunks use remaining RAM up to GPU limit.`,
+          rawSegments,
+        }),
+      };
+    }
+
+    // 6. Neither set on a streamable model (without a matching live streaming_plan): subtle hint card.
+    if (m?.streaming || m?.streaming_required) {
+      const packBytes = Math.max(0, Number(m?.bytes_on_disk) || 0);
+      let bar = null;
+      if (packBytes > 0 && gpuLimit > 0) {
+        if (packBytes > gpuLimit) {
+          const spillBytes = packBytes - gpuLimit;
+          bar = buildBudgetBar({
+            scaleBytes: packBytes,
+            scaleLabel: `${formatBytesCompact(packBytes)} pack vs ${formatBytesCompact(gpuLimit)} GPU limit`,
+            overflowBytes: 0,
+            ariaLabel: `Model pack ${formatBytesCompact(packBytes)} exceeds ${formatBytesCompact(gpuLimit)} GPU limit by ${formatBytesCompact(spillBytes)} and streams from SSD.`,
+            rawSegments: [
+              { key: "weights", label: "GPU RAM limit", valueText: formatBytesCompact(gpuLimit), bytes: gpuLimit, tone: "weights" },
+              { key: "free", label: "Streams from SSD", valueText: `+${formatBytesCompact(spillBytes)}`, bytes: spillBytes, tone: "free" },
+            ],
+          });
+        } else {
+          const headroom = gpuLimit - packBytes;
+          bar = buildBudgetBar({
+            scaleBytes: gpuLimit,
+            scaleLabel: `${formatBytesCompact(gpuLimit)} GPU limit`,
+            overflowBytes: 0,
+            ariaLabel: `Model pack ${formatBytesCompact(packBytes)} within ${formatBytesCompact(gpuLimit)} GPU limit.`,
+            rawSegments: [
+              { key: "weights", label: "Pack on disk", valueText: formatBytesCompact(packBytes), bytes: packBytes, tone: "weights" },
+              { key: "free", label: "Headroom to GPU limit", valueText: formatBytesCompact(headroom), bytes: headroom, tone: "free" },
+            ],
+          });
+        }
+      }
+      return {
+        hidden: false,
+        tone: "hint",
+        invalidWeightAboveMemory: false,
+        headline: m?.streaming_required ? "Auto streaming budget" : "Optional SSD streaming budgets",
+        detail: livePlan ? "Auto · Applies on reload" : (m?.streaming_required ? "Auto · Streams from SSD" : "Auto · Optional streaming"),
+        note: "Memory budget caps total RAM; Weight budget caps weights + expert cache so the gap stays free for KV & prefill chunks.",
+        bar,
+      };
+    }
+
+    // 7. Non-streaming model with neither budget set and no live streaming_plan.
+    return {
+      hidden: true,
+      tone: "none",
+      invalidWeightAboveMemory: false,
+      headline: "",
+      detail: "",
+      note: "",
+      bar: null,
+    };
   }
 
   // Resolve a boolean setting's effective On/Off state, properly decoding `cli_flags.zig` lock strings.
@@ -135,8 +535,8 @@
   }
 
   // Filter `model_keys` for one model: applies architecture gating, loop availability,
-  // deprecated `ssd_budget_gb` suppression (visible ONLY when already saved, invalid, or
-  // directly locked by `--ssd-budget-gb` — never on modern `--memory-budget-gb` cross-locks),
+  // legacy `ssd_budget_gb` suppression (visible ONLY when already saved, invalid, or
+  // directly locked by `--ssd-budget-gb` — never on `--weight-budget-gb` cross-locks),
   // and per-model min/max limit clamping.
   function filterVisibleSpecs(modelKeys, m, { loopControlsVisible = false, loopMeta = null, advMode = false } = {}) {
     const keySet = new Set(m?.keys ?? []);
@@ -148,7 +548,7 @@
       const s = settings[name];
       let visible;
       if (name === "ssd_budget_gb") {
-        // Deprecated in Sushi 2.0: surface only when already saved, invalid, or directly pinned via --ssd-budget-gb.
+        // Legacy alias: surface only when already saved, invalid, or directly pinned via --ssd-budget-gb.
         visible = Boolean(s?.file != null || s?.invalid != null || (s?.flag != null && !isCrossLockedSsdFlag(s.flag)));
       } else if (name === "loop_exit_cos") {
         visible = Boolean(
@@ -364,17 +764,46 @@
       return parts.length ? parts.join(" · ") : "Generation defaults";
     }
     if (domainId === "memory") {
-      const memRaw = eff("memory_budget_gb");
-      const memCross = m.settings?.memory_budget_gb?.locked && isCrossLockedMemoryFlag(memRaw);
-      const bud = memCross ? "" : memRaw;
-      const ssdRaw = eff("ssd_budget_gb");
-      const legacy = (m.settings?.ssd_budget_gb?.locked && isCrossLockedSsdFlag(ssdRaw)) ? "" : ssdRaw;
+      const { memGb, wtGb, ssdGb, effWtGb, effWtSource } = resolveEffectiveBudgets(m, draft);
+      const livePlan = m?.state === "ready" && m?.streaming_plan && typeof m.streaming_plan === "object" ? m.streaming_plan : null;
+      const loadedM = m?.loaded_with?.memory_budget_gb != null ? Number(m.loaded_with.memory_budget_gb) : null;
+      const loadedW = m?.loaded_with?.weight_budget_gb != null
+        ? Number(m.loaded_with.weight_budget_gb)
+        : m?.loaded_with?.ssd_budget_gb != null
+          ? Number(m.loaded_with.ssd_budget_gb)
+          : null;
+      const memMatches = Boolean(m?.settings?.memory_budget_gb?.locked) || sameBudget(memGb, loadedM);
+      const wtMatches = Boolean(m?.settings?.weight_budget_gb?.locked || m?.settings?.ssd_budget_gb?.locked) || sameBudget(effWtGb, loadedW);
+      const budgetsMatchLoaded = !m?.loaded_with || (memMatches && wtMatches);
       const bias = eff("expert_cache_bias") || "off";
       const parts = [];
-      if (bud) parts.push(`Streaming · ${formatCacheCapSummary(bud, "GiB")} RAM budget`);
-      else if (legacy) parts.push(`Legacy SSD budget: ${formatCacheCapSummary(legacy, "GiB")}`);
-      else if (m.streaming_required) parts.push("Streaming required · auto budget");
-      else parts.push("Resident in RAM · optional SSD streaming");
+      if (livePlan && budgetsMatchLoaded) {
+        if (livePlan.resident) {
+          parts.push(`Resident · ${formatBytesCompact(livePlan.weights_cache_bytes)} weights`);
+          if (livePlan.prefill_chunk > 0) parts.push(`chunk ${livePlan.prefill_chunk}`);
+        } else {
+          const capParts = [];
+          if (memGb != null) capParts.push(`${formatGiBShort(memGb)} GiB RAM`);
+          else if (livePlan.total_budget_bytes > 0) capParts.push(`${formatBytesCompact(livePlan.total_budget_bytes)} RAM`);
+          if (effWtGb != null) capParts.push(`${formatGiBShort(effWtGb)} GiB weights`);
+          else if (livePlan.weights_cache_bytes > 0) capParts.push(`${formatBytesCompact(livePlan.weights_cache_bytes)} weights`);
+          parts.push(`Streaming · ${capParts.join(" / ")}`);
+          if (livePlan.total_experts > 0) parts.push(`${livePlan.slots_per_layer}/${livePlan.total_experts} slots`);
+          if (livePlan.prefill_chunk > 0) parts.push(`chunk ${livePlan.prefill_chunk}`);
+        }
+      } else if (memGb != null && effWtGb != null) {
+        parts.push(`Streaming · ${formatGiBShort(memGb)} GiB RAM / ${formatGiBShort(effWtGb)} GiB weights`);
+      } else if (memGb != null) {
+        parts.push(`Streaming · ${formatGiBShort(memGb)} GiB RAM budget`);
+      } else if (wtGb != null) {
+        parts.push(`Streaming · ${formatGiBShort(wtGb)} GiB weight budget`);
+      } else if (ssdGb != null && effWtSource === "ssd_budget_gb") {
+        parts.push(`Legacy SSD budget: ${formatGiBShort(ssdGb)} GiB`);
+      } else if (m.streaming_required) {
+        parts.push("Streaming required · auto budget");
+      } else {
+        parts.push("Resident in RAM · optional SSD streaming");
+      }
       if (ctx.specMap.has("expert_cache_bias")) parts.push(`Bias: ${bias}`);
       return parts.join(" · ");
     }
@@ -495,12 +924,9 @@
       }
 
       const liveTag = def.id === "prompt-cache" && canLiveResizeDiskCache(m) ? "SSD live resize" : null;
-      const memRaw = effectiveRaw(m, "memory_budget_gb", ctx.draftTexts);
-      const memBudgetActive = Boolean(memRaw && !(m.settings?.memory_budget_gb?.locked && isCrossLockedMemoryFlag(memRaw)));
-      const ssdRaw = effectiveRaw(m, "ssd_budget_gb", ctx.draftTexts);
-      const ssdBudgetActive = Boolean(ssdRaw && !(m.settings?.ssd_budget_gb?.locked && isCrossLockedSsdFlag(ssdRaw)));
+      const { memGb, effWtGb } = resolveEffectiveBudgets(m, ctx.draftTexts);
       const streamingTag = def.id === "memory"
-        ? (memBudgetActive || ssdBudgetActive
+        ? (memGb != null || effWtGb != null
           ? "Streaming via budget"
           : m.streaming_required
             ? "Streaming required"
@@ -524,6 +950,7 @@
         summary: domainSummary(def.id, m, summaryCtx),
         liveTag,
         streamingTag,
+        hasBudgetSplit: def.id === "memory",
         hasThinkBar: def.id === "generation",
         hasCacheBox: def.id === "prompt-cache",
         hasLoopPanel: def.id === "loop",
@@ -641,7 +1068,9 @@
     LOOP_KEYS,
     isOffFlag,
     isCrossLockedSsdFlag,
-    isCrossLockedMemoryFlag,
+    isCrossLockedWeightFlag,
+    computeBudgetSplitSummary,
+    formatGiBShort,
     effectiveBool,
     formatCacheCapSummary,
     canLiveResizeDiskCache,

@@ -3365,3 +3365,134 @@ test "dsv41 DSpark uses plain RoPE past the last trunk ratio" {
     try std.testing.expectEqual(4, m.ratio(63));
     try std.testing.expectEqual(0, m.ratio(64));
 }
+
+test "dual-budget Fix 1B: DSv4.1 STQ 2.7bpw sweep from min_tenths to 64.0 GiB is monotonic on both 64 GB and 128 GB Macs" {
+    const t = std.testing;
+    const settings_resolve = @import("../settings_resolve.zig");
+    const status_mod = @import("../status.zig");
+    const GiB: u64 = 1 << 30;
+    const MiB: u64 = 1 << 20;
+
+    const saved_min = settings_resolve.launch.prefill_chunk_min;
+    const saved_max = settings_resolve.launch.prefill_chunk_max;
+    const saved_ctx = bills_server_state.server_config.max_context_size;
+    const saved_conc = bills_server_state.max_concurrent_flag;
+    const saved_margin = bills_machine.bill_margin_override.*;
+    const saved_total = status_mod.total_mem_override;
+    const saved_disk = bills_server_state.prefix_cache_disk_flag;
+    const saved_ram = bills_server_state.prefix_cache_mem_flag;
+    defer {
+        settings_resolve.launch.prefill_chunk_min = saved_min;
+        settings_resolve.launch.prefill_chunk_max = saved_max;
+        bills_server_state.server_config.max_context_size = saved_ctx;
+        bills_server_state.max_concurrent_flag = saved_conc;
+        bills_machine.bill_margin_override.* = saved_margin;
+        status_mod.total_mem_override = saved_total;
+        bills_server_state.prefix_cache_disk_flag = saved_disk;
+        bills_server_state.prefix_cache_mem_flag = saved_ram;
+    }
+
+    settings_resolve.launch.prefill_chunk_min = null;
+    settings_resolve.launch.prefill_chunk_max = 8192;
+    bills_server_state.server_config.max_context_size = 262_144;
+    bills_server_state.max_concurrent_flag = 1;
+    bills_machine.bill_margin_override.* = bills_machine.MEASURED_G17_BILL_MARGIN_BYTES;
+    bills_server_state.prefix_cache_disk_flag = .{ .mode = .off, .bytes = 0, .source = .flag };
+    bills_server_state.prefix_cache_mem_flag = .{ .enabled = false, .bytes = 0, .source = .flag };
+
+    var cfg = model_mod.ModelConfig{
+        .model_type = "deepseek_v41",
+        .expert_streaming = true,
+        .expert_layout = .exl3_k4,
+        .stream_mtp_head = false,
+        .has_vision = false,
+        .max_concurrent = 1,
+    };
+    cfg.dsv41 = try dsv41_config.releaseStqForTest();
+    const own = &cfg.dsv41.?;
+    cfg.num_hidden_layers = own.layers;
+    cfg.first_k_dense_replace = 0;
+    cfg.num_experts = own.experts;
+    cfg.num_experts_per_tok = own.top_k;
+    cfg.hidden_size = own.dim;
+    cfg.moe_intermediate_size = own.moe_inter;
+    cfg.expert_hidden = own.moe_inter;
+    cfg.max_position_embeddings = 1_048_576;
+    cfg.serve_defaults = dsv41_config.Config.serveDefaults(model_mod.ServeDefaults);
+    @import("../cooler_side.zig").forTest(&cfg, true);
+    defer @import("../cooler_side.zig").forTest(&cfg, false);
+
+    // 2.7bpw STQ geometry (~559 MB/slot across 40 MoE layers, trunk ~10.1 GiB).
+    const layers: u64 = cfg.expertLayerCount();
+    const experts: u64 = cfg.keptExperts();
+    const per_slot_target: u64 = 559_000_000;
+    const per_expert: u64 = per_slot_target / layers;
+    cfg.expert_shape = .{
+        .union_sets = 2,
+        .all_bytes = layers * experts * per_expert,
+        .pool_bytes = cfg.expertPoolBytes(),
+    };
+    const pk = streaming_budget.StreamingPack{
+        .streamed = cfg,
+        .split = .{ .trunk = 10_323 * MiB, .mtp = 0, .vision = 0 },
+        .per_expert = per_expert,
+    };
+
+    const AnalyticalArena = struct {
+        cfg_ptr: *const model_mod.ModelConfig,
+        kv_bits: u64,
+        fn at(ctx_ptr: *anyopaque, chunk: u32) anyerror!u64 {
+            const self: *const @This() = @ptrCast(@alignCast(ctx_ptr));
+            return bills_mlx.warmChunkPeakBytes(self.cfg_ptr, self.kv_bits, chunk);
+        }
+    };
+    var bbuf: [256]u8 = undefined;
+    const bounds = bills_ledger.prefillChunkBounds(&bbuf, &cfg).bounds;
+    const margin = bills_machine.billMarginBytes();
+
+    const machines = [_]struct { total_ram: u64, room: u64, sweep_max: u32 }{
+        .{ .total_ram = 64 * GiB, .room = (559 * GiB) / 10, .sweep_max = 560 }, // 55.9 GiB 64 GB Mac
+        .{ .total_ram = 128 * GiB, .room = 120 * GiB, .sweep_max = 1140 }, // 120 GiB 128 GB Mac up to M=114 GiB
+    };
+    const pref_cap = bills_ledger.STREAMED_PREFERRED_CHUNK_MAX;
+    for (machines) |m| {
+        status_mod.total_mem_override = m.total_ram;
+        const probe = try streaming_budget.solveMemoryBudgetForPackWith(&pk, 1 * GiB, false, 0, false, .{ .machine_room_bytes = m.room });
+        try t.expect(probe == .too_small);
+        const min_t = probe.too_small.min_tenths;
+        var prev_pref_chunk: u32 = 0;
+        var prev_reserved: u32 = 0;
+        var tenths: u32 = min_t;
+        while (tenths <= m.sweep_max) : (tenths += 5) {
+            const b_bytes = streaming_budget.memoryBudgetTenthsToBytes(tenths);
+            if (b_bytes > m.room) break;
+            const solved = try streaming_budget.solveMemoryBudgetForPackWith(&pk, b_bytes, false, 0, false, .{ .machine_room_bytes = m.room });
+            if (solved != .fits) continue;
+            const ev = solved.fits;
+            try t.expect(ev.breakdown.reserved_chunk >= prev_reserved);
+            prev_reserved = ev.breakdown.reserved_chunk;
+
+            const held = ev.breakdown.weights_budget_bytes;
+            const open_room = b_bytes -| held -| margin -| bills_policy.heldPointsBill(&ev.config);
+            const mount_room = m.room -| held;
+            const kv = bills_policy.defaultKvBits(&ev.config);
+            var aa = AnalyticalArena{ .cfg_ptr = &ev.config, .kv_bits = kv };
+            const aa_iface: bills.ArenaAt = .{ .ctx = &aa, .at = AnalyticalArena.at };
+            const pick = try bills_ledger.chooseLedgerPrefillChunk(&ev.config, bounds, .{
+                .room = open_room,
+                .mount_room = mount_room,
+                .arena = aa_iface,
+            });
+            try t.expect(pick == .chunk);
+            const eff_pref = @min(pick.chunk, pref_cap);
+            if (eff_pref < prev_pref_chunk) {
+                std.debug.print("NON-MONOTONIC ram={d}G B={d}.{d}G chunk={d} (pref={d}) < prev_pref={d} W={d}MB open_room={d}MB mount_room={d}MB reserved={d}\n", .{
+                    m.total_ram >> 30, tenths / 10, tenths % 10, pick.chunk, eff_pref, prev_pref_chunk, held >> 20, open_room >> 20, mount_room >> 20, ev.breakdown.reserved_chunk,
+                });
+            }
+            try t.expect(eff_pref >= prev_pref_chunk);
+            prev_pref_chunk = eff_pref;
+        }
+        try t.expect(prev_pref_chunk >= 2048);
+    }
+}

@@ -145,6 +145,7 @@ pub const LaunchFlag = enum {
     idle_evict_secs,
     kv_quant,
     memory_budget_gb,
+    weight_budget_gb,
     ssd_budget_gb,
     ssd_prefetch,
     engram_cache_rows,
@@ -241,6 +242,7 @@ pub fn launchFlagSpec(flag: LaunchFlag) LaunchFlagSpec {
         .idle_evict_secs => .{ .name = "--idle-evict-secs", .takes_value = true },
         .kv_quant => .{ .name = "--kv-quant", .takes_value = true },
         .memory_budget_gb => .{ .name = "--memory-budget-gb", .takes_value = true },
+        .weight_budget_gb => .{ .name = "--weight-budget-gb", .takes_value = true },
         .ssd_budget_gb => .{ .name = "--ssd-budget-gb", .takes_value = true },
         .engram_cache_rows => .{ .name = "--engram-cache-rows", .takes_value = true },
         .engram_resident_scales => .{ .name = "--engram-resident-scales", .takes_value = true },
@@ -492,6 +494,7 @@ test "flag value: LaunchFlag single source covers value flags, aliases, and key-
     const t = std.testing;
     try t.expect(isLaunchValueFlag("--think"));
     try t.expect(isLaunchValueFlag("--wired"));
+    try t.expect(isLaunchValueFlag("--weight-budget-gb"));
     try t.expect(isLaunchValueFlag("--loop-depth"));
     try t.expect(isLaunchValueFlag("--loop-exit-cos"));
     try t.expect(isLaunchValueFlag("--admin-key"));

@@ -29,8 +29,12 @@ pub fn activeBytes() usize {
     return active + engineInUse();
 }
 
+/// Tests only: stand in for the engine's free pool buffers when testing `headroomNow`/`transferHeadroomNow` on host tier.
+pub var engine_free_override: ?usize = null;
+
 /// The engine's free pool buffers: held by the process, reusable only by the engine.
 pub fn engineFree() usize {
+    if (engine_free_override) |bytes| return bytes;
     if (host_tier) return liveRead();
     return mlx.engine.poolFree();
 }

@@ -370,6 +370,8 @@ pub const LoadedModel = struct {
     /// Resident GPU bytes for this entry (weights + vision + drafter),
     /// summed at load time. Zero for non-`.ready` entries.
     bytes_resident: u64,
+    /// Exact bytes currently contributed by this entry to `ModelRegistry.off_ledger_resident_bytes` (0 for static-ledger or non-ready entries).
+    off_ledger_counted_bytes: u64 = 0,
     /// Estimated bytes reserved against `ModelRegistry.reserved_bytes` while
     /// this entry is mid-load (`.loading`). Lets concurrent loaders see this
     /// pending allocation in the budget gate so two loads can't both pass and
@@ -624,6 +626,7 @@ pub const LoadedModel = struct {
             c.pinned_prefill_chunk = 0;
             c.static_prefill_chunk = 0;
             c.interleave_prefill_chunk = 0;
+            @atomicStore(u64, &c.off_ledger_resident_bytes, 0, .release);
             @import("billing/static_bill.zig").close(c);
         }
     }
@@ -681,6 +684,7 @@ pub const ModelStatus = struct {
 pub const PreservedLoadError = error{
     InsufficientMemory,
     ConflictingBudgetSettings,
+    WeightBudgetExceedsMemoryBudget,
     ContextSizeAboveWindow,
     ContextSizeAboveKvTokens,
     LaunchFlagUnsupported,
@@ -756,7 +760,7 @@ pub fn asPreservedLoadError(err: anyerror) ?PreservedLoadError {
 
 /// Load failures a setting or the memory limit decides: the entry goes back to `.unloaded`, so the next load re-reads
 /// model-settings.json. Every other failure is the pack's and is stored.
-pub const refusals = [_][]const u8{ "InsufficientMemory", "OutOfMemory", "ConflictingBudgetSettings", "SsdBudgetExceedsWiredLimit", "SsdBudgetBelowResident", "SsdBudgetBelowVision", "ExpertCacheDoesNotFit", "ContextSizeAboveWindow", "ContextSizeAboveKvTokens", "GlmKvQuantUnsupported", "ContextDoesNotFit", "ModelBillPastBudget", "PrefillChunkDoesNotFit", "PrefillChunkSettingRefused", "WarmChunkDoesNotFit", "KvOffloadDiskInsufficient", "KvOffloadDirInvalid", "KvOffloadSlabTooSmall" };
+pub const refusals = [_][]const u8{ "InsufficientMemory", "OutOfMemory", "ConflictingBudgetSettings", "WeightBudgetExceedsMemoryBudget", "SsdBudgetExceedsWiredLimit", "SsdBudgetBelowResident", "SsdBudgetBelowVision", "ExpertCacheDoesNotFit", "ContextSizeAboveWindow", "ContextSizeAboveKvTokens", "GlmKvQuantUnsupported", "ContextDoesNotFit", "ModelBillPastBudget", "PrefillChunkDoesNotFit", "PrefillChunkSettingRefused", "WarmChunkDoesNotFit", "KvOffloadDiskInsufficient", "KvOffloadDirInvalid", "KvOffloadSlabTooSmall" };
 
 /// The name of the stored failure a request was refused with, copied while the registry held it: by the time the answer
 /// is written an explicit retry may have claimed the entry.
@@ -985,6 +989,9 @@ pub const ModelRegistry = struct {
     /// Running sum of `bytes_resident` across `.ready` entries. Updated
     /// under `mutex` on every state transition.
     current_resident_bytes: u64,
+    /// Lock-free atomic sum of `bytes_resident` across `.ready` off-ledger (`static_ledger == null`) entries,
+    /// read by `billing/policy.otherModelsPromised` without acquiring `mutex`.
+    off_ledger_resident_bytes: std.atomic.Value(u64) = .init(0),
     /// Sum of `load_estimate` across entries that are mid-load (`.loading`).
     /// Counted alongside `current_resident_bytes` in the eviction gate so an
     /// in-flight load is visible to a concurrent loader — without this, two
@@ -1656,7 +1663,20 @@ pub const ModelRegistry = struct {
         self.retireLockedAssumeCapacity(e);
     }
 
+    fn setEntryOffLedgerResidentLocked(self: *ModelRegistry, entry: *LoadedModel, bytes: u64) void {
+        const prev = entry.off_ledger_counted_bytes;
+        if (bytes > prev) {
+            _ = self.off_ledger_resident_bytes.fetchAdd(bytes - prev, .acq_rel);
+        } else if (bytes < prev) {
+            _ = self.off_ledger_resident_bytes.fetchSub(prev - bytes, .acq_rel);
+        }
+        entry.off_ledger_counted_bytes = bytes;
+        if (entry.config) |c| @atomicStore(u64, &c.off_ledger_resident_bytes, bytes, .release);
+        if (entry.handle) |h| @atomicStore(u64, &arch_handle.trunk(h).config.off_ledger_resident_bytes, bytes, .release);
+    }
+
     fn retireLockedAssumeCapacity(self: *ModelRegistry, e: *LoadedModel) void {
+        self.setEntryOffLedgerResidentLocked(e, 0);
         std.debug.assert(self.retired.capacity - self.retired.items.len > self.retired_reserved);
         self.retired.appendAssumeCapacity(e);
         _ = self.entries.remove(e.id);
@@ -2345,6 +2365,7 @@ pub const ModelRegistry = struct {
     pub fn markUnloadedLocked(self: *ModelRegistry, entry: *LoadedModel) void {
         _ = self.residency_gen.fetchAdd(1, .monotonic);
         self.releaseReservationLocked(entry);
+        self.setEntryOffLedgerResidentLocked(entry, 0);
         entry.state = .unloaded;
         entry.bytes_resident = 0;
         if (entry.error_name) |old| self.allocator.free(old);
@@ -2416,6 +2437,7 @@ pub const ModelRegistry = struct {
     /// summed-bytes accounting and flips state to `.unloaded`.
     pub fn finalizeEvictionLocked(self: *ModelRegistry, entry: *LoadedModel) void {
         _ = self.residency_gen.fetchAdd(1, .monotonic);
+        self.setEntryOffLedgerResidentLocked(entry, 0);
         // bytes_resident was zeroed by unloadResident already; we still
         // subtract its previous accounting here. Because we already
         // synced `current_resident_bytes` at markReady time, just clear.
@@ -2684,6 +2706,8 @@ pub const ModelRegistry = struct {
         // tick, undoing an explicit /v1/load-model the moment it finished.
         entry.last_used_ms.store(io_util.nowMsMonotonic(self.io), .release);
         self.current_resident_bytes += bytes_resident;
+        const on_ledger = if (entry.config) |c| c.static_ledger != null else false;
+        self.setEntryOffLedgerResidentLocked(entry, if (on_ledger) 0 else bytes_resident);
         // Headless default promotion: a server started without --model has no
         // default, so requests addressing the "sushi" alias (the app's
         // chat/avatar surfaces, Claude Code) 503 with no_model even after the
@@ -3235,6 +3259,7 @@ pub const ModelRegistry = struct {
     pub fn markErrorLocked(self: *ModelRegistry, entry: *LoadedModel, error_name: []const u8) void {
         _ = self.residency_gen.fetchAdd(1, .monotonic);
         self.releaseReservationLocked(entry);
+        self.setEntryOffLedgerResidentLocked(entry, 0);
         if (entry.error_name) |old| self.allocator.free(old);
         entry.error_name = self.allocator.dupe(u8, error_name) catch null;
         entry.state = .error_state;

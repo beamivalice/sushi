@@ -52,8 +52,9 @@ A launch flag exists for a real user tradeoff (`--kv-quant`, `--expert-pick-tole
 | `--skip-mem-preflight` | off | Bypass the conservative free-RAM preflight before model load (can OOM-crash if genuinely over-committed). Pins `server.skip_mem_preflight`. | keep |
 | `--wired <auto\|on\|off>` | `auto` | Pin loaded weights, expert slabs, and static Cooler arenas via `mlock(2)` on macOS (`auto`: best-effort + warn; `on`: fail load on `mlock` error; `off`: no pinning). | keep |
 | `--wired-margin-gib <n>` | `0` (`0..32` GiB) | Extra unplanned headroom under `iogpu.wired_limit_mb` (`0` = auto: GPU floor + 512 MiB slack). Pins `server.wired_margin_gib`. | keep |
-| `--memory-budget-gb <n[.d]>` | none (`0.1..512.0`) | Canonical total RAM budget in GiB (<= 1 decimal) for SSD expert streaming: weights + expert cache + scratch + planned KV/vision/serving all fit within budget. Mutually exclusive with `--ssd-budget-gb`. Pins `<model>.memory_budget_gb`. | keep |
-| `--ssd-budget-gb <n>` | none (`1..512`) | Legacy weights-only SSD streaming budget (KV/prefill/arena sit beside it); emits deprecation warning. Mutually exclusive with `--memory-budget-gb`. Pins `<model>.ssd_budget_gb`. | deprecated (cut in 2.0) |
+| `--memory-budget-gb <n[.d]>` | none (`0.1..512.0`) | Total RAM budget in GiB (<= 1 decimal) for SSD expert streaming: weights + expert cache + scratch + planned KV/vision/serving all fit within budget. Composable with `--weight-budget-gb` (or `--ssd-budget-gb`) when weight budget <= memory budget, e.g. `--memory-budget-gb 53 --weight-budget-gb 42` reserves `11 GiB` for KV and prefill chunks. Pins `<model>.memory_budget_gb`. | keep |
+| `--weight-budget-gb <n[.d]>` | none (`0.1..512.0`) | Caps resident weights + streamed expert cache/scratch in GiB (<= 1 decimal). Composable with `--memory-budget-gb` (`W <= M`) to keep headroom for KV cache and prefill chunks. Cannot be combined with its alias `--ssd-budget-gb`. Pins `<model>.weight_budget_gb`. | keep |
+| `--ssd-budget-gb <n>` | none (`1..512`) | Backwards-compatible alias for `--weight-budget-gb` (integer GiB); emits a preference warning. Composable with `--memory-budget-gb` (`W <= M`), mutually exclusive with `--weight-budget-gb`. Pins `<model>.ssd_budget_gb`. | alias |
 | `--engram-cache-rows <opt>` | `auto` | Rows per Engram/PLE table: `auto`, `off`/`0`, `256K`, `512K`, `1M`, `2M`, `4M`, `8M`, `16M`. Auto uses `1M` on DeepSeek-V4.1 and Hy4-Flash (off `< 48 GiB` on Hy4); Qwen4 PLE tiers by available RAM. Pins `<model>.engram_cache_rows`. | keep |
 | `--engram-resident-scales <opt>` | `auto` | Keep DeepSeek-V4.1 Engram e8m0 scales in RAM: `auto` (SSD reads), `on` (`1`/`true`), or `off` (`0`/`false`). Pins `<model>.engram_resident_scales`. | keep |
 | `--ssd-prefetch <n>` | `0` (`0..100`%) | Share of measured SSD read bandwidth for streamed expert reads + prefetch on `prefetch = true` packs (DeepSeek-V4.1, Hy4-Flash, Step-5; refused on others). `0` = off; `65` is typical on fast SSDs. Pins `<model>.ssd_prefetch`. | keep |
@@ -223,7 +224,7 @@ Pair-major in-place rewrite and pack-revision stamping (zero downloads; [pack-fo
 
 Offline dry-load memory breakdown from `config.json`, safetensors headers, and optional cached `.plan.bin` without waking MLX or GPU (`src/memory_bill.zig`, `src/settings_schema.zig`; exits `0` on fit, `1` on refusal; tested by [test_memory_bill.sh](../tests/test_memory_bill.sh)).
 
-- **Mirrored sizing flags:** `--ctx-size`, `--memory-budget-gb`, `--ssd-budget-gb`, `--engram-cache-rows`, `--engram-resident-scales`, `--kv-quant`, `--kv-offload`, `--kv-offload-dir`, `--mtp-head-kv-quant`, `--vision` / `--no-vision`, `--vision-bf16`, `--mtp` / `--no-mtp`, `--prefill-chunk-max`, `--prefill-chunk-min`, `--max-concurrent` (`1..64`), `--prefix-cache-disk`, `--prefix-cache-mem`, `--wired-margin-gib`, `--drop-expert`, `--loop [<dir\|off>]`, `--no-loop`, `--loop-depth`, `--qwen-gdn`, `--ds41-mlx-engine`, `--qwen-mlx-engine`.
+- **Mirrored sizing flags:** `--ctx-size`, `--memory-budget-gb`, `--weight-budget-gb`, `--ssd-budget-gb`, `--engram-cache-rows`, `--engram-resident-scales`, `--kv-quant`, `--kv-offload`, `--kv-offload-dir`, `--mtp-head-kv-quant`, `--vision` / `--no-vision`, `--vision-bf16`, `--mtp` / `--no-mtp`, `--prefill-chunk-max`, `--prefill-chunk-min`, `--max-concurrent` (`1..64`), `--prefix-cache-disk`, `--prefix-cache-mem`, `--wired-margin-gib`, `--drop-expert`, `--loop [<dir\|off>]`, `--no-loop`, `--loop-depth`, `--qwen-gdn`, `--ds41-mlx-engine`, `--qwen-mlx-engine`.
 - **`--plan-envelope <path>`:** read a specific checksum-verified `.plan.bin` D97 arena envelope instead of auto-discovering from the pipeline cache.
 - **`--json`:** emit machine-readable JSON instead of the text breakdown.
 
@@ -245,7 +246,7 @@ Teacher fixture capture and KLD/top-1/NLL comparison (`src/kld.zig`; see [qualit
 | `--no-template` | off | Feed raw prompt text without chat templating. |
 | `--think` / `--no-think` | off | Score with thinking on or off (passed to both chat template and `ForwardCtx.enable_thinking`). |
 | `--no-logits` | off | `capture` only: omit `logits.f32` while recording NLL, PPL, entropy, and tokens. |
-| `--ctx-size`, `--kv-quant`, `--qwen-gdn`, `--drop-expert`, `--memory-budget-gb`, `--ssd-budget-gb`, `--engram-cache-rows`, `--engram-resident-scales`, `--ssd-prefetch`, `--expert-pick-tolerance`, `--expert-cache-bias`, `--wired`, `--wired-margin-gib`, `--mtp` / `--no-mtp` | serve equivalents (`--kv-quant` defaults dense BF16; `--no-mtp` default) | Mirror serve flags; lossy flags (`--drop-expert`, `--expert-pick-tolerance`, `--expert-cache-bias`) are refused on `capture`. |
+| `--ctx-size`, `--kv-quant`, `--qwen-gdn`, `--drop-expert`, `--memory-budget-gb`, `--weight-budget-gb`, `--ssd-budget-gb`, `--engram-cache-rows`, `--engram-resident-scales`, `--ssd-prefetch`, `--expert-pick-tolerance`, `--expert-cache-bias`, `--wired`, `--wired-margin-gib`, `--mtp` / `--no-mtp` | serve equivalents (`--kv-quant` defaults dense BF16; `--no-mtp` default) | Mirror serve flags; lossy flags (`--drop-expert`, `--expert-pick-tolerance`, `--expert-cache-bias`) are refused on `capture`. |
 | `--loop [<dir\|off>]`, `--no-loop`, `--loop-depth`, `--loopcd-omega`, `--loopcd-ref`, `--loop-exit-cos` | serve equivalents | Looped-decoder options (see [Looped reasoning](#looped-reasoning)). |
 | `--loop-sweep <spec>` | none (repeatable) | Load once and evaluate comma-separated loop arms (or `@<file>`) in-place (`stock` or `[label:]d=<1..8>[:w=<0..4>][:ref=<first\|prev>][:exit=<0.95..1>][:think=<0\|1>]`). Mutually exclusive with `--layer-major`, `--no-loop`, and individual `--loop-depth`/`--loopcd-*`/`--loop-exit-cos`. |
 | `--layer-major` | off | Native GLM BF16 teacher or streamed/resident calibration capture (`--tokens 1`, resumable). |
@@ -285,7 +286,7 @@ Standalone Metal converter (`src/bento_main.zig` → `src/encoder/cli.zig`; full
 
 Candidates to delete (parse arm, `--help` line, and dead off-branch code; tests needing an off arm use a test seam or temporary env var):
 
-- **Scheduled for Sushi 2.0:** `--ds41-mlx-engine` and `--qwen-mlx-engine` (legacy MLX opt-outs, removed with `ds41_cooler`/`qwen_cooler` when MLX is removed in 2.0), `--ssd-budget-gb` (superseded by `--memory-budget-gb`), `--metrics` (no-op alias).
+- **Scheduled for Sushi 2.0:** `--ds41-mlx-engine` and `--qwen-mlx-engine` (legacy MLX opt-outs, removed with `ds41_cooler`/`qwen_cooler` when MLX is removed in 2.0), `--metrics` (no-op alias). (`--ssd-budget-gb` is kept as a backwards-compatible alias for `--weight-budget-gb`.)
 - **Bloat cuts:** `--no-tool-autocorrect` (kill switch for schema coercion), `--no-mtp-lookup` (kill switch for adopted prompt-lookup default), `--ssm-checkpoint-max` (already bounded by prefix-cache byte budgets).
 
 ## Owner calls
@@ -314,11 +315,11 @@ Removed flags fail at parse time (most as `unrecognized argument`, verified in `
 | `--no-prefix-cache-ram` | `--prefix-cache-mem off` (or `0`). |
 | `--fast` | Explicit flags (`--mtp`, `--kv-quant 8`). |
 | `--reasoning-budget`, `--logit-bias-file`, `--think-penalty` | Per-effort caps in `model-settings.json` / request body; logit bias and think penalty removed. |
-| `--expert-cache-gb` (also `kld`) | `--memory-budget-gb` (and legacy `--ssd-budget-gb`). |
+| `--expert-cache-gb` (also `kld`) | `--memory-budget-gb` and `--weight-budget-gb` (or alias `--ssd-budget-gb`). |
 | `--embedding-max-length` | Model context window. |
 | `--parent-pid`, `--guest-manifest` | Engine dylib ([mlx-serve-integration](mlx-serve-integration.md)); `--guest-manifest` stays only as a hidden compat shim. |
 
 ## Validation & help coverage
 
 - **Compile-time help parity:** `src/help.zig` checks at comptime that every `LaunchFlag` with `in_help = true` (plus short aliases `-h`, `-p`), every `arch_flags.options` entry, and every `settings_schema` CLI flag appears in `--help`. Only `--guest-manifest` (`in_help = false`) and `update --relaunch` (internal self-restart) are intentionally omitted. `kld` and `bench` enforce usage parity in unit tests.
-- **Strict argument checks:** Every value-taking flag refuses a missing value or a following `--flag` (`flag_value.follows`). Out-of-range numbers, invalid JSON in `--config-overrides`, empty `--api-key`/`--admin-key`, unset/empty `--api-key-env`/`--admin-key-env`, `--api-key-strict` without any key, conflicting pairs (`--mtp`+`--no-mtp`, `--vision`+`--no-vision`, `--memory-budget-gb`+`--ssd-budget-gb`, `--prefill-chunk-min > max`, `--mcp-port == --port`), and mode mismatches (`--tool` outside `run`, `--stream` without `--prompt`, `--alias` without `--model`/`run` or with `--prompt`) all fail before loading any model.
+- **Strict argument checks:** Every value-taking flag refuses a missing value or a following `--flag` (`flag_value.follows`). Out-of-range numbers, invalid JSON in `--config-overrides`, empty `--api-key`/`--admin-key`, unset/empty `--api-key-env`/`--admin-key-env`, `--api-key-strict` without any key, conflicting pairs (`--mtp`+`--no-mtp`, `--vision`+`--no-vision`, `--weight-budget-gb`+`--ssd-budget-gb`, weight budget > memory budget, `--prefill-chunk-min > max`, `--mcp-port == --port`), and mode mismatches (`--tool` outside `run`, `--stream` without `--prompt`, `--alias` without `--model`/`run` or with `--prompt`) all fail before loading any model.

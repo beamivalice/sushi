@@ -32,6 +32,7 @@ const ALL_SPECS = [
   { name: 'kv_quant', type: 'choice', choices: ['off', '4', '6', '8'] },
   { name: 'mtp', type: 'bool' },
   { name: 'memory_budget_gb', type: 'number', min: 0.1, max: 512, max_decimals: 1 },
+  { name: 'weight_budget_gb', type: 'number', min: 0.1, max: 512, max_decimals: 1 },
   { name: 'ssd_budget_gb', type: 'int', min: 1, max: 512 },
   { name: 'engram_cache_rows', type: 'choice', choices: ['off', '256K', '512K', '1M', '2M', '4M', '8M', '16M'] },
   { name: 'engram_resident_scales', type: 'bool' },
@@ -321,21 +322,28 @@ function bootModelsHarness({ models = [], settingsModels = [], previews = [], ca
 }
 
 async function main() {
-  // 1. 100% 29/29 Setting Coverage against `src/settings_schema.zig` (`pub const model_keys`)
+  // 1. 100% 30/30 Setting Coverage against `src/settings_schema.zig` (`pub const model_keys`)
+  let schemaKeyCount = 0;
   {
     const block = schemaZig.match(/pub const model_keys = \[_\]KeySpec\{([\s\S]*?)\n\};/);
     assert.ok(block, 'src/settings_schema.zig must define pub const model_keys');
     const schemaKeys = [...block[1].matchAll(/\.name\s*=\s*"([^"]+)"/g)].map((m) => m[1]);
-    assert.equal(schemaKeys.length, 29, `expected 29 model_keys in settings_schema.zig, found ${schemaKeys.length}`);
+    schemaKeyCount = schemaKeys.length;
+    assert.ok(schemaKeys.includes('weight_budget_gb'), 'settings_schema.zig model_keys must include weight_budget_gb');
+    assert.equal(schemaKeys.length, 30, `expected 30 model_keys in settings_schema.zig, found ${schemaKeys.length}`);
+    const expectedKeys = schemaKeys;
 
     const ctx = vm.createContext({});
     vm.runInContext(modelsCode, ctx);
     const SM = ctx.SushiModels;
     assert.equal(SM.DOMAINS.length, 6, 'Models page must define exactly 6 domains');
     assert.deepEqual([...SM.DOMAINS.map((d) => d.id)], ['context', 'generation', 'memory', 'prompt-cache', 'loop', 'runtime']);
-    assert.equal(SM.ALL_DOMAIN_KEYS.length, 29, '6 domains must cover exactly 29 keys');
-    assert.equal(new Set(SM.ALL_DOMAIN_KEYS).size, 29, 'domains must be mutually exclusive (zero duplicates)');
-    assert.deepEqual([...SM.ALL_DOMAIN_KEYS].sort(), [...schemaKeys].sort(), '100% 1:1 coverage of settings_schema.zig model_keys');
+    assert.equal(SM.ALL_DOMAIN_KEYS.length, expectedKeys.length, `6 domains must cover exactly ${expectedKeys.length} keys`);
+    assert.equal(new Set(SM.ALL_DOMAIN_KEYS).size, expectedKeys.length, 'domains must be mutually exclusive (zero duplicates)');
+    assert.deepEqual([...SM.ALL_DOMAIN_KEYS].sort(), [...expectedKeys].sort(), '100% 1:1 coverage of settings_schema.zig model_keys');
+    const memDomainDef = SM.DOMAINS.find((d) => d.id === 'memory');
+    assert.deepEqual([...memDomainDef.quick], ['memory_budget_gb', 'weight_budget_gb', 'expert_cache_bias']);
+    assert.deepEqual([...memDomainDef.tuning], ['engram_cache_rows', 'engram_resident_scales', 'ssd_prefetch', 'ssd_budget_gb']);
   }
 
   // 2. Pure Architecture Gating & Deprecated `ssd_budget_gb` Visibility
@@ -354,15 +362,16 @@ async function main() {
     const denseDomains = SM.partitionDomains(dense, denseSpecs, { loopVisible: false, streamsExperts: false });
     assert.deepEqual([...denseDomains.map((d) => d.id)], ['context', 'generation', 'prompt-cache']);
 
-    // Streaming model with UNSET ssd_budget_gb -> ssd_budget_gb is hidden even when in m.keys
+    // Streaming model with UNSET ssd_budget_gb -> ssd_budget_gb is hidden even when in m.keys; weight_budget_gb is visible
     const streamClean = {
       id: 'Stream-Clean', state: 'unloaded', streaming: true,
-      keys: ['ctx_size', 'kv_quant', 'memory_budget_gb', 'ssd_budget_gb', 'ssd_prefetch', 'expert_cache_bias', 'prefix_cache_disk_gb'],
+      keys: ['ctx_size', 'kv_quant', 'memory_budget_gb', 'weight_budget_gb', 'ssd_budget_gb', 'ssd_prefetch', 'expert_cache_bias', 'prefix_cache_disk_gb'],
       settings: allSettings(),
     };
     const cleanSpecs = SM.filterVisibleSpecs(ALL_SPECS, streamClean, {});
-    assert.equal(cleanSpecs.some((s) => s.name === 'ssd_budget_gb'), false, 'unset deprecated ssd_budget_gb must stay hidden');
+    assert.equal(cleanSpecs.some((s) => s.name === 'ssd_budget_gb'), false, 'unset legacy ssd_budget_gb must stay hidden');
     assert.equal(cleanSpecs.some((s) => s.name === 'memory_budget_gb'), true);
+    assert.equal(cleanSpecs.some((s) => s.name === 'weight_budget_gb'), true);
 
     // Streaming model with SAVED ssd_budget_gb -> surfaced in memory tuning for 1-click remove & migrate
     const streamLegacy = {
@@ -558,15 +567,17 @@ async function main() {
     assert.ok(h.requests.some((r) => r.method === 'POST' && r.url === '/v1/settings' && r.body.set.ctx_size === 65536));
     assert.deepEqual(h.state.reloaded, ['DeepSeek-V4.1-Flash'], 'Save & Reload triggers model reload after save');
 
-    // Deprecated `ssd_budget_gb` 1-click Remove & migrate
+    // Legacy `ssd_budget_gb` 1-click atomic Migrate to Weight budget
     const depNote = h.document.querySelector('.deprecated-note');
-    assert.ok(depNote && !depNote.hidden, 'deprecated ssd_budget_gb banner shown when saved');
-    const removeBtn = depNote.querySelector('button');
-    removeBtn.dispatchEvent({ type: 'click', bubbles: true });
+    assert.ok(depNote && !depNote.hidden, 'legacy ssd_budget_gb banner shown when saved');
+    const migrateBtn = depNote.querySelector('button');
+    assert.equal(migrateBtn.textContent, 'Migrate to Weight budget');
+    migrateBtn.dispatchEvent({ type: 'click', bubbles: true });
     await flushMicrotasks();
     await flushMicrotasks();
-    assert.ok(h.requests.some((r) => r.method === 'POST' && r.url === '/v1/settings' && r.body.set.ssd_budget_gb === null));
-    assert.equal(h.document.querySelector('.set[data-key="ssd_budget_gb"]'), null, 'ssd_budget_gb disappears once migrated/cleared');
+    assert.ok(h.requests.some((r) => r.method === 'POST' && r.url === '/v1/settings' && r.body.set.weight_budget_gb === 48 && r.body.set.ssd_budget_gb === null));
+    assert.equal(h.document.querySelector('.set[data-key="ssd_budget_gb"]'), null, 'ssd_budget_gb disappears once migrated');
+    assert.equal(h.document.querySelector('.set[data-key="weight_budget_gb"] input').value, '48', 'weight_budget_gb adopts migrated value');
 
     // Switch to unloaded GLM-5-Next -> verify semantic Load Preview warn banner + Pack Update accent banner!
     h.win.history.pushState(null, '', '/models#GLM-5-Next');
@@ -621,16 +632,15 @@ async function main() {
     vm.runInContext(modelsCode, ctx);
     const SM = ctx.SushiModels;
 
-    // --memory-budget-gb cross-locks ssd_budget_gb with "--memory-budget-gb 48": must NOT surface deprecated ssd_budget_gb!
+    // --memory-budget-gb locks ONLY memory_budget_gb (weight_budget_gb stays editable; ssd_budget_gb stays hidden)
     const modernFlagModel = {
       id: 'Flagged-Modern', state: 'ready', streaming: true,
-      keys: ['ctx_size', 'kv_quant', 'mtp', 'vision', 'memory_budget_gb', 'ssd_budget_gb', 'prefix_cache_disk_gb', 'prefix_cache_mem_gb', 'loop', 'loop_depth'],
+      keys: ['ctx_size', 'kv_quant', 'mtp', 'vision', 'memory_budget_gb', 'weight_budget_gb', 'ssd_budget_gb', 'prefix_cache_disk_gb', 'prefix_cache_mem_gb', 'loop', 'loop_depth'],
       loaded_with: { prefix_cache_disk_gb: 0 },
       settings: allSettings({
         mtp: keyState({ flag: 'off', locked: true, source: 'flag' }),
         vision: keyState({ flag: 'off', locked: true, source: 'flag' }),
         memory_budget_gb: keyState({ flag: '48', locked: true, source: 'flag' }),
-        ssd_budget_gb: keyState({ flag: '--memory-budget-gb 48', locked: true, source: 'flag' }),
         prefix_cache_disk_gb: keyState({ flag: '20 GB', locked: true, source: 'flag' }),
         prefix_cache_mem_gb: keyState({ flag: 'off', locked: true, source: 'flag' }),
         loop: keyState({ flag: '--loop /tmp/adapter', locked: true, source: 'flag' }),
@@ -641,14 +651,15 @@ async function main() {
       loopControlsVisible: true,
       loopMeta: { supported: true, baked_available: true, active: true },
     });
-    assert.equal(specs.some((s) => s.name === 'ssd_budget_gb'), false, '--memory-budget-gb cross-lock must NOT surface deprecated ssd_budget_gb');
+    assert.equal(specs.some((s) => s.name === 'ssd_budget_gb'), false, 'unset ssd_budget_gb stays hidden under --memory-budget-gb');
+    assert.equal(specs.some((s) => s.name === 'weight_budget_gb'), true, 'weight_budget_gb stays visible and unlocked under --memory-budget-gb');
     const doms = SM.partitionDomains(modernFlagModel, specs, {
       loopVisible: true,
       loopMeta: { supported: true, baked_available: true, active: true },
       streamsExperts: true,
     });
     const memD = doms.find((d) => d.id === 'memory');
-    assert.equal(memD.lockedCount, 1, 'only memory_budget_gb is counted locked, not hidden cross-locked ssd_budget_gb');
+    assert.equal(memD.lockedCount, 1, 'only memory_budget_gb is counted locked');
     assert.match(memD.summary, /Streaming · 48 GiB RAM budget/);
     const genD = doms.find((d) => d.id === 'generation');
     assert.match(genD.summary, /Speculative: Off/, '--no-mtp ("off") must decode as Off');
@@ -661,20 +672,241 @@ async function main() {
     const loopD = doms.find((d) => d.id === 'loop');
     assert.match(loopD.summary, /Active · T=4/, '--loop <dir> must decode as Active');
 
-    // Legacy --ssd-budget-gb 40 cross-locks memory_budget_gb = "--ssd-budget-gb 40"
+    // --weight-budget-gb 42 cross-locks ssd_budget_gb with "--weight-budget-gb 42" (hidden); memory_budget_gb stays unlocked!
+    const weightFlagModel = {
+      id: 'Flagged-Weight', state: 'unloaded', streaming: true,
+      keys: ['ctx_size', 'memory_budget_gb', 'weight_budget_gb', 'ssd_budget_gb'],
+      settings: allSettings({
+        weight_budget_gb: keyState({ flag: '42', locked: true, source: 'flag' }),
+        ssd_budget_gb: keyState({ flag: '--weight-budget-gb 42', locked: true, source: 'flag' }),
+      }),
+    };
+    const wSpecs = SM.filterVisibleSpecs(ALL_SPECS, weightFlagModel, {});
+    assert.equal(wSpecs.some((s) => s.name === 'ssd_budget_gb'), false, '--weight-budget-gb cross-lock must NOT surface legacy ssd_budget_gb');
+    assert.equal(wSpecs.some((s) => s.name === 'weight_budget_gb'), true);
+    assert.equal(wSpecs.some((s) => s.name === 'memory_budget_gb'), true);
+    const wDoms = SM.partitionDomains(weightFlagModel, wSpecs, { streamsExperts: true });
+    assert.equal(wDoms.find((d) => d.id === 'memory').lockedCount, 1);
+    assert.match(wDoms.find((d) => d.id === 'memory').summary, /Streaming · 42 GiB weight budget/);
+
+    // Legacy --ssd-budget-gb 40 cross-locks weight_budget_gb = "--ssd-budget-gb 40" (visible for lock badge); memory_budget_gb stays unlocked!
     const legacyFlagModel = {
       id: 'Flagged-Legacy', state: 'unloaded', streaming: true,
-      keys: ['ctx_size', 'memory_budget_gb', 'ssd_budget_gb'],
+      keys: ['ctx_size', 'memory_budget_gb', 'weight_budget_gb', 'ssd_budget_gb'],
       settings: allSettings({
-        memory_budget_gb: keyState({ flag: '--ssd-budget-gb 40', locked: true, source: 'flag' }),
+        weight_budget_gb: keyState({ flag: '--ssd-budget-gb 40', locked: true, source: 'flag' }),
         ssd_budget_gb: keyState({ flag: '40', locked: true, source: 'flag' }),
       }),
     };
     const lSpecs = SM.filterVisibleSpecs(ALL_SPECS, legacyFlagModel, {});
     assert.equal(lSpecs.some((s) => s.name === 'ssd_budget_gb'), true, 'direct --ssd-budget-gb lock surfaces ssd_budget_gb');
+    assert.equal(lSpecs.some((s) => s.name === 'weight_budget_gb'), true, 'cross-locked weight_budget_gb stays visible for lock badge');
+    assert.equal(SM.isCrossLockedWeightFlag('--ssd-budget-gb 40'), true);
+    assert.equal(SM.isCrossLockedSsdFlag('--weight-budget-gb 42'), true);
+    assert.equal(SM.isCrossLockedSsdFlag('--memory-budget-gb 48'), false);
     const lDoms = SM.partitionDomains(legacyFlagModel, lSpecs, { streamsExperts: true });
     assert.match(lDoms.find((d) => d.id === 'memory').summary, /Legacy SSD budget: 40 GiB/);
     assert.doesNotMatch(lDoms.find((d) => d.id === 'memory').summary, /--ssd-budget-gb/);
+
+    // All computeBudgetSplitSummary states + structured stacked bar model + domainSummary with streaming_plan
+    const sumPct = (bar) => Math.round(bar.segments.reduce((a, s) => a + s.pct, 0) * 10) / 10;
+    const plan = {
+      resident: false,
+      slots_per_layer: 47,
+      total_experts: 128,
+      weights_cache_bytes: 42 * GiB,
+      expert_cache_bytes: 23 * GiB,
+      serving_bytes: 11 * GiB,
+      total_budget_bytes: 53 * GiB,
+      prefill_chunk: 2048,
+      context_tokens: 131072,
+    };
+    // Case 7: Non-streaming model with neither budget set stays hidden with bar === null
+    const sHidden = SM.computeBudgetSplitSummary({ state: 'unloaded', settings: allSettings() }, {}, 108 * GiB);
+    assert.equal(sHidden.hidden, true);
+    assert.equal(sHidden.tone, 'none');
+    assert.equal(sHidden.bar, null);
+    assert.equal(sHidden.invalidWeightAboveMemory, false);
+
+    // Case 6: Unloaded streamable model with neither budget set renders hint card (pack > GPU limit, pack <= GPU limit, and compact no-bar guide)
+    const sHintSpill = SM.computeBudgetSplitSummary({
+      state: 'unloaded', streaming: true, streaming_required: true, bytes_on_disk: 194 * GiB, settings: allSettings(),
+    }, {}, 108 * GiB);
+    assert.equal(sHintSpill.hidden, false);
+    assert.equal(sHintSpill.tone, 'hint');
+    assert.equal(sHintSpill.invalidWeightAboveMemory, false);
+    assert.match(sHintSpill.note, /Memory budget caps total RAM; Weight budget caps weights \+ expert cache/);
+    assert.ok(sHintSpill.bar);
+    assert.equal(sHintSpill.bar.scaleBytes, 194 * GiB);
+    assert.deepEqual([...sHintSpill.bar.segments.map((s) => s.key)], ['weights', 'free']);
+    assert.ok(sumPct(sHintSpill.bar) <= 100 && sumPct(sHintSpill.bar) >= 99.9);
+
+    const sHintFit = SM.computeBudgetSplitSummary({
+      state: 'unloaded', streaming: true, bytes_on_disk: 48 * GiB, settings: allSettings(),
+    }, {}, 108 * GiB);
+    assert.equal(sHintFit.hidden, false);
+    assert.equal(sHintFit.tone, 'hint');
+    assert.equal(sHintFit.bar.scaleBytes, 108 * GiB);
+    assert.deepEqual([...sHintFit.bar.segments.map((s) => s.key)], ['weights', 'free']);
+    assert.ok(sumPct(sHintFit.bar) <= 100);
+
+    const sHintCompact = SM.computeBudgetSplitSummary({
+      state: 'unloaded', streaming: true, settings: allSettings(),
+    }, {}, 0);
+    assert.equal(sHintCompact.hidden, false);
+    assert.equal(sHintCompact.tone, 'hint');
+    assert.equal(sHintCompact.bar, null, 'streamable hint without pack/GPU sizes falls back to compact 1-line guide');
+    assert.match(sHintCompact.note, /Memory budget caps total RAM/);
+
+    // Case 4: M only (scaled to GPU limit when GPU > M, plus overflow warning when M > GPU)
+    const s4 = SM.computeBudgetSplitSummary({ state: 'unloaded', settings: allSettings({ memory_budget_gb: keyState({ file: 53, source: 'file' }) }) }, {}, 108 * GiB);
+    assert.equal(s4.hidden, false);
+    assert.equal(s4.tone, 'plan');
+    assert.match(s4.headline, /Memory budget · 53 GiB/);
+    assert.match(s4.note, /Set Weight budget below Memory budget to reserve dedicated KV & prefill chunk room/);
+    assert.equal(s4.bar.scaleBytes, 108 * GiB);
+    assert.equal(s4.bar.overflow, false);
+    assert.deepEqual([...s4.bar.segments.map((s) => s.key)], ['auto', 'free']);
+    assert.equal(s4.bar.segments[0].tone, 'auto');
+    assert.ok(sumPct(s4.bar) <= 100);
+
+    const s4Over = SM.computeBudgetSplitSummary({ state: 'unloaded', settings: allSettings({ memory_budget_gb: keyState({ file: 120, source: 'file' }) }) }, {}, 108 * GiB);
+    assert.equal(s4Over.bar.overflow, true);
+    assert.equal(s4Over.bar.overflowBytes, 12 * GiB);
+    assert.match(s4Over.note, /Exceeds GPU limit/);
+    assert.deepEqual([...s4Over.bar.segments.map((s) => s.key)], ['auto']);
+
+    // Case 5: W only (scaled to max(gpuLimit, W), with serving up to GPU limit)
+    const s5 = SM.computeBudgetSplitSummary({ state: 'unloaded', settings: allSettings({ weight_budget_gb: keyState({ file: 42, source: 'file' }) }) }, {}, 108 * GiB);
+    assert.equal(s5.hidden, false);
+    assert.equal(s5.tone, 'plan');
+    assert.match(s5.headline, /Weight budget · ≤ 42 GiB/);
+    assert.equal(s5.bar.scaleBytes, 108 * GiB);
+    assert.equal(s5.bar.overflow, false);
+    assert.deepEqual([...s5.bar.segments.map((s) => s.key)], ['weights', 'serving']);
+    assert.match(s5.bar.segments[1].valueText, /GPU limit/);
+    assert.ok(sumPct(s5.bar) <= 100);
+
+    const s5Over = SM.computeBudgetSplitSummary({ state: 'unloaded', settings: allSettings({ weight_budget_gb: keyState({ file: 120, source: 'file' }) }) }, {}, 108 * GiB);
+    assert.equal(s5Over.bar.overflow, true);
+    assert.equal(s5Over.bar.scaleBytes, 120 * GiB);
+    assert.deepEqual([...s5Over.bar.segments.map((s) => s.key)], ['weights', 'overflow']);
+
+    // Case 3: Dual planned split (M=64, W=50 -> 50 weights + 14 serving; plus M > GPU limit warning)
+    const s3 = SM.computeBudgetSplitSummary({
+      state: 'unloaded',
+      settings: allSettings({ memory_budget_gb: keyState({ file: 64, source: 'file' }) }),
+    }, { weight_budget_gb: '50' }, 108 * GiB);
+    assert.equal(s3.hidden, false);
+    assert.equal(s3.tone, 'plan');
+    assert.match(s3.headline, /Planned memory split · 64 GiB/);
+    assert.equal(s3.bar.scaleBytes, 64 * GiB);
+    assert.equal(s3.bar.overflow, false);
+    assert.deepEqual([...s3.bar.segments.map((s) => s.key)], ['weights', 'serving']);
+    assert.equal(s3.bar.segments[0].valueText, '≤ 50 GiB');
+    assert.equal(s3.bar.segments[1].valueText, '≥ 14 GiB');
+    assert.ok(sumPct(s3.bar) <= 100 && sumPct(s3.bar) >= 99.9);
+
+    const s3Over = SM.computeBudgetSplitSummary({
+      state: 'unloaded',
+      settings: allSettings({ memory_budget_gb: keyState({ file: 120, source: 'file' }) }),
+    }, { weight_budget_gb: '90' }, 108 * GiB);
+    assert.equal(s3Over.bar.overflow, true);
+    assert.match(s3Over.note, /Exceeds GPU limit/);
+
+    // Case 1: W > M conflict (including across CLI lock)
+    const s1 = SM.computeBudgetSplitSummary({
+      state: 'ready',
+      streaming_plan: plan,
+      loaded_with: { memory_budget_gb: 53, weight_budget_gb: 42 },
+      settings: allSettings({ memory_budget_gb: keyState({ flag: '48', locked: true, source: 'flag' }) }),
+    }, { weight_budget_gb: '50' }, 108 * GiB);
+    assert.equal(s1.hidden, false);
+    assert.equal(s1.tone, 'error');
+    assert.equal(s1.invalidWeightAboveMemory, true);
+    assert.match(s1.headline, /50 GiB.*48 GiB/);
+    assert.equal(s1.bar.scaleBytes, 50 * GiB);
+    assert.equal(s1.bar.overflow, true);
+    assert.equal(s1.bar.overflowBytes, 2 * GiB);
+    assert.deepEqual([...s1.bar.segments.map((s) => s.key)], ['weights', 'overflow']);
+    assert.equal(s1.bar.segments[1].tone, 'overflow');
+    assert.equal(s1.bar.segments[1].valueText, '+2 GiB');
+    assert.ok(sumPct(s1.bar) <= 100);
+
+    // Case 2: Live streaming_plan (3-way streamed split & 2-way resident split)
+    const liveStreamModel = {
+      id: 'DS-Live', state: 'ready', streaming: true,
+      keys: ['memory_budget_gb', 'weight_budget_gb', 'expert_cache_bias'],
+      streaming_plan: plan,
+      loaded_with: { memory_budget_gb: 53, weight_budget_gb: 42 },
+      settings: allSettings({
+        memory_budget_gb: keyState({ file: 53, source: 'file' }),
+        weight_budget_gb: keyState({ file: 42, source: 'file' }),
+      }),
+    };
+    const s2 = SM.computeBudgetSplitSummary(liveStreamModel, {}, 108 * GiB);
+    assert.equal(s2.hidden, false);
+    assert.equal(s2.tone, 'live');
+    assert.match(s2.headline, /Live memory split · 53\.0 GiB/);
+    assert.match(s2.detail, /Live · 47\/128 slots · chunk 2048 · 131\.1k ctx/);
+    assert.match(s2.note, /53\.0 GiB budget of 108 GiB GPU limit/);
+    assert.equal(s2.bar.scaleBytes, 53 * GiB);
+    assert.deepEqual([...s2.bar.segments.map((s) => s.key)], ['resident', 'cache', 'serving']);
+    assert.equal(s2.bar.segments[0].bytes, 19 * GiB);
+    assert.equal(s2.bar.segments[1].bytes, 23 * GiB);
+    assert.match(s2.bar.segments[1].label, /47\/128 slots/);
+    assert.equal(s2.bar.segments[2].bytes, 11 * GiB);
+    assert.match(s2.bar.segments[2].label, /chunk 2048/);
+    assert.ok(sumPct(s2.bar) <= 100 && sumPct(s2.bar) >= 99.9);
+    const liveDoms = SM.partitionDomains(liveStreamModel, SM.filterVisibleSpecs(ALL_SPECS, liveStreamModel, {}), { streamsExperts: true });
+    assert.match(liveDoms.find((d) => d.id === 'memory').summary, /Streaming · 53 GiB RAM \/ 42 GiB weights · 47\/128 slots · chunk 2048/);
+
+    // Case 2b: Resident streaming_plan (2 segments: resident + serving; NO cache segment)
+    const residentModel = {
+      ...liveStreamModel,
+      streaming_plan: { ...plan, resident: true },
+    };
+    const s2r = SM.computeBudgetSplitSummary(residentModel, {}, 108 * GiB);
+    assert.equal(s2r.tone, 'live');
+    assert.match(s2r.headline, /Live resident split · 53\.0 GiB/);
+    assert.deepEqual([...s2r.bar.segments.map((s) => s.key)], ['resident', 'serving']);
+    assert.equal(s2r.bar.segments[0].bytes, 42 * GiB);
+    assert.equal(s2r.bar.segments[1].bytes, 11 * GiB);
+    assert.ok(sumPct(s2r.bar) <= 100);
+    const resDoms = SM.partitionDomains(residentModel, SM.filterVisibleSpecs(ALL_SPECS, residentModel, {}), { streamsExperts: true });
+    assert.match(resDoms.find((d) => d.id === 'memory').summary, /Resident · 42\.0 GiB weights · chunk 2048/);
+
+    // Case 2c: CLI-locked ready model with `loaded_with: {}` still renders live streaming_plan & live summary
+    const cliLockedLiveModel = {
+      id: 'DS-CLI-Live', state: 'ready', streaming: true,
+      keys: ['memory_budget_gb', 'weight_budget_gb', 'expert_cache_bias'],
+      streaming_plan: plan,
+      loaded_with: {},
+      settings: allSettings({
+        memory_budget_gb: keyState({ flag: '53', locked: true, source: 'flag' }),
+        weight_budget_gb: keyState({ flag: '42', locked: true, source: 'flag' }),
+      }),
+    };
+    const s2cli = SM.computeBudgetSplitSummary(cliLockedLiveModel, {}, 108 * GiB);
+    assert.equal(s2cli.hidden, false);
+    assert.equal(s2cli.tone, 'live');
+    assert.deepEqual([...s2cli.bar.segments.map((s) => s.key)], ['resident', 'cache', 'serving']);
+    const cliDoms = SM.partitionDomains(cliLockedLiveModel, SM.filterVisibleSpecs(ALL_SPECS, cliLockedLiveModel, {}), { streamsExperts: true });
+    assert.match(cliDoms.find((d) => d.id === 'memory').summary, /Streaming · 53 GiB RAM \/ 42 GiB weights · 47\/128 slots · chunk 2048/);
+
+    // Case 5 with livePlan != null (unsaved weight_budget_gb-only edit): must prompt reload
+    const liveWeightOnlyModel = {
+      id: 'DS-Wt-Live', state: 'ready', streaming: true,
+      keys: ['memory_budget_gb', 'weight_budget_gb', 'expert_cache_bias'],
+      streaming_plan: plan,
+      loaded_with: { weight_budget_gb: 42 },
+      settings: allSettings({ weight_budget_gb: keyState({ file: 42, source: 'file' }) }),
+    };
+    const s5LiveEdit = SM.computeBudgetSplitSummary(liveWeightOnlyModel, { weight_budget_gb: '38.5' }, 108 * GiB);
+    assert.equal(s5LiveEdit.hidden, false);
+    assert.equal(s5LiveEdit.tone, 'plan');
+    assert.equal(s5LiveEdit.detail, 'Planned · Applies on reload');
+    assert.deepEqual([...s5LiveEdit.bar.segments.map((s) => s.key)], ['weights', 'serving']);
 
     // Corrupted saved ssd_budget_gb (`invalid != null`) surfaces so user sees the error
     const invalidSsdModel = {
@@ -1439,7 +1671,7 @@ async function main() {
     assert.doesNotMatch(redesignCss, /font-size:\s*\d+px/, 'Models 1.10 CSS must use --fs-* type scale tokens only');
   }
 
-  console.log('Web UI models (headless Node): passed (29/29 schema keys, 6 domains, cli_flags locks, live-resize/meter isolation, refusal auto-open, customized collapse persistence, installed & catalog filters, weird IDs, ARIA, hygiene)');
+  console.log(`Web UI models (headless Node): passed (${schemaKeyCount}/${schemaKeyCount} schema keys, 6 domains, cli_flags locks, live-resize/meter isolation, refusal auto-open, customized collapse persistence, installed & catalog filters, weird IDs, ARIA, hygiene)`);
 }
 
 main().catch((err) => {

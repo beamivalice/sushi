@@ -323,3 +323,16 @@ test "memoryBudgetBelowText and LoadMemoryRefusal .memory_budget knob format exa
     });
     try t.expect(std.mem.indexOf(u8, refusal_stream, "Memory budget (GiB) in this model's settings (--memory-budget-gb) to 39.5 or less") != null);
 }
+
+test "weightBudgetBelowText formats flag, setting, and minimum streamed floor cleanly" {
+    const t = std.testing;
+    var buf: [512]u8 = undefined;
+    const flag_msg = refusal.weightBudgetBelowText(&buf, 200, 285, .flag);
+    try t.expect(std.mem.indexOf(u8, flag_msg, "--weight-budget-gb 20") != null);
+    try t.expect(std.mem.indexOf(u8, flag_msg, "28.5 GiB") != null);
+    try t.expect(std.mem.indexOf(u8, flag_msg, "Restart sushi with --weight-budget-gb 28.5 or more.") != null);
+
+    const set_msg = refusal.weightBudgetBelowText(&buf, 205, 285, .setting);
+    try t.expect(std.mem.indexOf(u8, set_msg, "weight_budget_gb (20.5 GiB)") != null);
+    try t.expect(std.mem.indexOf(u8, set_msg, "Set weight_budget_gb to 28.5 or more.") != null);
+}

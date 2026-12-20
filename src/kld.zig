@@ -58,9 +58,13 @@ pub const Options = struct {
     drop_expert: u16 = 0,
     memory_budget_tenths: u32 = 0,
     memory_budget_bytes: u64 = 0,
+    weight_budget_tenths: u32 = 0,
+    weight_budget_bytes: u64 = 0,
     ssd_budget_bytes: u64 = 0,
     /// Host Engram memory-budget tier (tenths of GiB) for layer-major capture: the expert cache is pinned to `ssd_budget_bytes = floor`, so this carries the tier the host caches were sized against.
     engram_memory_budget_tenths: u32 = 0,
+    /// Layer-major capture pins `ssd_budget_bytes = floor` and must ignore any saved `model-settings.json` budget keys.
+    ignore_model_settings_budget: bool = false,
     /// A Flash-Next model reads its n-gram table from the BF16 shards of this checkpoint instead of its own table.
     ngram_bf16_dir: []const u8 = "",
     ssd_prefetch: ?u8 = null,
@@ -125,6 +129,7 @@ pub const ArgError = error{
     MissingFixture,
     ConflictingFlags,
     ConflictingBudgetFlags,
+    WeightBudgetExceedsMemoryBudget,
     TeacherMustBeLossless,
     LayerMajorFlagWithoutLayerMajor,
 };
@@ -144,6 +149,7 @@ const ValueFlag = enum {
     qwen_gdn,
     drop_expert,
     memory_budget_gb,
+    weight_budget_gb,
     ssd_budget_gb,
     ssd_prefetch,
     engram_cache_rows,
@@ -174,6 +180,7 @@ const value_flags = [_]struct { []const u8, ValueFlag }{
     .{ "--qwen-gdn", .qwen_gdn },
     .{ "--drop-expert", .drop_expert },
     .{ "--memory-budget-gb", .memory_budget_gb },
+    .{ "--weight-budget-gb", .weight_budget_gb },
     .{ "--ssd-budget-gb", .ssd_budget_gb },
     .{ "--engram-cache-rows", .engram_cache_rows },
     .{ "--engram-resident-scales", .engram_resident_scales },
@@ -263,6 +270,10 @@ pub fn parseArgs(args: []const []const u8) ArgError!Options {
                     o.memory_budget_tenths = streaming_budget.parseMemoryBudgetGbTenths(v) catch return error.BadFlagValue;
                     o.memory_budget_bytes = streaming_budget.memoryBudgetTenthsToBytes(o.memory_budget_tenths);
                 },
+                .weight_budget_gb => {
+                    o.weight_budget_tenths = streaming_budget.parseWeightBudgetGbTenths(v) catch return error.BadFlagValue;
+                    o.weight_budget_bytes = streaming_budget.memoryBudgetTenthsToBytes(o.weight_budget_tenths);
+                },
                 .ssd_budget_gb => o.ssd_budget_bytes = streaming_budget.parseSsdBudgetGb(v) catch return error.BadFlagValue,
                 .engram_cache_rows => o.engram.rows = @import("flag_value.zig").EngramRows.parse(v) orelse return error.BadFlagValue,
                 .engram_resident_scales => o.engram.scales = @import("flag_value.zig").EngramScales.parse(v) orelse return error.BadFlagValue,
@@ -284,7 +295,14 @@ pub fn parseArgs(args: []const []const u8) ArgError!Options {
             return error.UnknownFlag;
         }
     }
-    if (o.memory_budget_tenths > 0 and o.ssd_budget_bytes > 0) return error.ConflictingBudgetFlags;
+    streaming_budget.checkBudgetFlagConflict(o.weight_budget_bytes, o.ssd_budget_bytes) catch return error.ConflictingBudgetFlags;
+    const eff_w_tenths: u32 = if (o.weight_budget_tenths > 0)
+        o.weight_budget_tenths
+    else if (o.ssd_budget_bytes > 0)
+        streaming_budget.bytesToMemoryBudgetTenthsCeil(o.ssd_budget_bytes)
+    else
+        0;
+    if (o.memory_budget_tenths > 0 and eff_w_tenths > o.memory_budget_tenths) return error.WeightBudgetExceedsMemoryBudget;
     if (o.tokens == 0) return error.BadFlagValue;
     if (!o.layer_major and (o.batch_windows != 0 or o.imatrix_windows != 0 or o.pause_file.len != 0 or o.no_head_rows)) return error.LayerMajorFlagWithoutLayerMajor;
     if (o.model_dir.len == 0) return error.MissingModel;
@@ -340,8 +358,11 @@ pub const USAGE =
     \\  --memory-budget-gb <n[.d]>  total RAM budget (GiB, up to 1 decimal digit) for expert streaming: weights, cache,
     \\                        scratch and serving overhead all stay within <n[.d]> GiB. Optional, and it never changes
     \\                        the KLD: without it the load takes model-settings, else serve's RAM default.
-    \\  --ssd-budget-gb <n>   [deprecated; removed in Sushi 2.0 — use --memory-budget-gb] weights-only expert streaming
-    \\                        budget (GiB). Cannot be combined with --memory-budget-gb.
+    \\  --weight-budget-gb <n[.d]>  cap resident weights + streamed expert cache/scratch (GiB, up to 1 decimal digit).
+    \\                        Composable with --memory-budget-gb when weight budget <= memory budget to reserve
+    \\                        headroom for KV cache and prefill chunks.
+    \\  --ssd-budget-gb <n>   backwards-compatible alias for --weight-budget-gb (integer GiB).
+    \\                        Pass only one of --weight-budget-gb or --ssd-budget-gb.
     \\  --engram-cache-rows <auto|off|0|256K|512K|1M|2M|4M|8M|16M>  Rows per Engram table.
     \\  --engram-resident-scales <auto|on|off>  Keep e8m0 scales in RAM.
     \\                        DeepSeek auto uses 1M rows and disk scales (~0.57 GB).
@@ -489,6 +510,25 @@ fn applyKldModelSettings(io: std.Io, allocator: std.mem.Allocator, config: *mode
     load_settings.applyModelSettings(config, model_settings_mod.overrideFor(allocator, io, opts.model_dir));
 }
 
+/// Resolves streaming budget for a `kld` load. When `opts.ignore_model_settings_budget` is set (layer-major
+/// capture pinned to the two-slot floor), clears saved model-settings budget keys so they never leak in or conflict.
+pub fn resolveKldBudget(config: *model_mod.ModelConfig, opts: Options) !streaming_budget.CheckedBudget {
+    if (opts.ignore_model_settings_budget) {
+        config.overrides.memory_budget_tenths = 0;
+        config.overrides.weight_budget_tenths = 0;
+        config.overrides.ssd_budget_gb = 0;
+        config.overrides.budget_settings_conflict = false;
+    }
+    return streaming_budget.resolveBudgetCheckedDual(
+        config,
+        opts.memory_budget_tenths,
+        opts.weight_budget_tenths,
+        opts.ssd_budget_bytes,
+        null,
+        null,
+    );
+}
+
 pub fn loadModel(io: std.Io, allocator: std.mem.Allocator, opts: Options) !*Loaded {
     const self = try allocator.create(Loaded);
     errdefer allocator.destroy(self);
@@ -537,13 +577,7 @@ pub fn loadModel(io: std.Io, allocator: std.mem.Allocator, opts: Options) !*Load
     if (exactTeacherLine(opts.command, &self.config)) |line| log.info("{s}\n", .{line});
     self.config.overrides.ctx = model_settings_mod.contextPick(opts.ctx_size, self.config.overrides.ctx).value;
 
-    const checked_budget = try streaming_budget.resolveBudgetChecked(
-        &self.config,
-        opts.memory_budget_tenths,
-        opts.ssd_budget_bytes,
-        null,
-        null,
-    );
+    const checked_budget = try resolveKldBudget(&self.config, opts);
     // Layer-major capture buys only the two-slot floor, so the checked budget is weights_only. The CLI
     // --memory-budget-gb tier still sizes the host Engram caches, so stamp it for the plan and the trunk load.
     if (opts.engram_memory_budget_tenths > 0) self.config.expert_memory_budget_tenths = opts.engram_memory_budget_tenths;
@@ -897,7 +931,7 @@ pub fn runCaptureSummary(io: std.Io, allocator: std.mem.Allocator, l: *Loaded, o
         .kv_cache_format = kvCacheFormat(opts.kv_quant_config),
         .inference_profile = "greedy",
         .prompt_set = opts.prompts,
-        .ssd_budget_gb = capturedSsdBudgetGb(&l.config, if (opts.ssd_budget_bytes > 0) opts.ssd_budget_bytes else opts.memory_budget_bytes),
+        .ssd_budget_gb = capturedSsdBudgetGb(&l.config, if (opts.ssd_budget_bytes > 0) opts.ssd_budget_bytes else if (opts.weight_budget_bytes > 0) opts.weight_budget_bytes else opts.memory_budget_bytes),
         .tokens_per_prompt = opts.tokens,
         .top_k = opts.top_k,
         .elapsed_secs = elapsed_secs,
@@ -2086,7 +2120,7 @@ test "kld load: an --ctx-size above a saved max_kv_tokens is refused by name bef
     try expectError(error.ContextSizeAboveKvTokens, loadModel(io, t.allocator, opts));
 }
 
-test "kld: --memory-budget-gb parses 1-decimal-digit GiB and refuses combination with --ssd-budget-gb" {
+test "kld: --memory-budget-gb and --weight-budget-gb compose, keep --ssd-budget-gb alias, and reject duplicates or W > M" {
     const GiB: u64 = 1 << 30;
     const o1 = try parseArgs(&.{ "compare", "--model", "/m", "--fixture", "/f", "--memory-budget-gb", "46" });
     try testing.expectEqual(@as(u32, 460), o1.memory_budget_tenths);
@@ -2102,8 +2136,16 @@ test "kld: --memory-budget-gb parses 1-decimal-digit GiB and refuses combination
     for ([_][]const u8{ "0", "0.0", "45.25", "45.", ".5", "-1", "512.1", "abc" }) |bad| {
         try expectError(error.BadFlagValue, parseArgs(&.{ "compare", "--model", "/m", "--fixture", "/f", "--memory-budget-gb", bad }));
     }
-    try expectError(error.ConflictingBudgetFlags, parseArgs(&.{ "compare", "--model", "/m", "--fixture", "/f", "--memory-budget-gb", "46", "--ssd-budget-gb", "41" }));
-    try expectError(error.ConflictingBudgetFlags, parseArgs(&.{ "capture", "--model", "/m", "--prompts", "/p", "--out", "/o", "--ssd-budget-gb", "41", "--memory-budget-gb", "46" }));
+    const dual = try parseArgs(&.{ "compare", "--model", "/m", "--fixture", "/f", "--memory-budget-gb", "46", "--weight-budget-gb", "41.5" });
+    try testing.expectEqual(@as(u32, 460), dual.memory_budget_tenths);
+    try testing.expectEqual(@as(u32, 415), dual.weight_budget_tenths);
+    const dual_alias = try parseArgs(&.{ "capture", "--model", "/m", "--prompts", "/p", "--out", "/o", "--ssd-budget-gb", "41", "--memory-budget-gb", "46" });
+    try testing.expectEqual(@as(u32, 460), dual_alias.memory_budget_tenths);
+    try testing.expectEqual(@as(u64, 41) * GiB, dual_alias.ssd_budget_bytes);
+
+    try expectError(error.ConflictingBudgetFlags, parseArgs(&.{ "compare", "--model", "/m", "--fixture", "/f", "--weight-budget-gb", "42", "--ssd-budget-gb", "42" }));
+    try expectError(error.WeightBudgetExceedsMemoryBudget, parseArgs(&.{ "compare", "--model", "/m", "--fixture", "/f", "--memory-budget-gb", "40", "--weight-budget-gb", "42" }));
+    try expectError(error.WeightBudgetExceedsMemoryBudget, parseArgs(&.{ "compare", "--model", "/m", "--fixture", "/f", "--memory-budget-gb", "40", "--ssd-budget-gb", "42" }));
 }
 
 test "kld: stampBaselineTf32 records tf32 state in baseline.json and preserves readBaseline" {
@@ -2276,4 +2318,23 @@ test "kld: Engram flags share launch values" {
         try testing.expect(o.engram.rows == .@"8M");
         try testing.expectEqual(i < 3, o.engram.scales.?.value().?);
     }
+}
+
+test "kld resolveKldBudget with ignore_model_settings_budget isolates layer-major capture from saved model-settings" {
+    const MiB: u64 = 1 << 20;
+    const GiB: u64 = 1 << 30;
+    var cfg = model_mod.ModelConfig{ .model_type = "deepseek_v41" };
+    cfg.overrides.memory_budget_tenths = 400;
+    cfg.overrides.weight_budget_tenths = 300;
+    cfg.overrides.ssd_budget_gb = 35;
+    cfg.overrides.budget_settings_conflict = true;
+
+    const floor: u64 = 2 * GiB + 256 * MiB;
+    const res = try resolveKldBudget(&cfg, .{
+        .ssd_budget_bytes = floor,
+        .ignore_model_settings_budget = true,
+    });
+    try testing.expectEqual(streaming_budget.BudgetMode.weights_only, res.budget.mode);
+    try testing.expectEqual(floor, res.budget.bytes);
+    try testing.expect(res.streamed);
 }

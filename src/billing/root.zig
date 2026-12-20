@@ -362,7 +362,7 @@ pub fn prefixCacheMemForLoad(config: *model_mod.ModelConfig, requested: u64, rev
     if (!config.longCtxGated()) {
         const chunk: u64 = bills_mlx.pinPrefillChunk(config);
         const ctx_tokens: u64 = bills_mlx.getEffectiveContextLength(config);
-        const ceiling = bills_machine.currentGpuMemoryCeiling(active_mem);
+        const ceiling = bills_policy.effectiveCeilingForConfig(config, bills_machine.currentGpuMemoryCeiling(active_mem));
         // `statePerTokenBilled` is 0 off qwen4_exp.
         const ctx_kv: u64 = (bills_policy.kvBytesPerTokenAtBits(config.kvBytesPerToken(), kv_bits) +| bills_policy.statePerTokenBilled(config)) *|
             ctx_tokens +| bills_policy.slotRingBytes(config, kv_bits);
@@ -388,7 +388,7 @@ pub fn prefixCacheMemForLoad(config: *model_mod.ModelConfig, requested: u64, rev
     }
     // SSD-first takes the budget before the RAM-first plan: its resident entry IS the live KV.
     const ssd_chunk: u64 = bills_mlx.pinPrefillChunk(config);
-    const planning = bills_machine.ceilingNow().planning();
+    const planning = bills_policy.effectiveCeilingForConfig(config, bills_machine.ceilingNow().planning());
     // Not `getEffectiveContextLength`: on an auto boot it is still unpinned here.
     const ssd_ctx_kv: u64 = bills_mlx.ssdFirstSessionKvBytes(config, kv_bits, planning, active_mem, @intCast(ssd_chunk));
     // Static ceiling on both arms (the budget is a property of the machine), and the clamp
@@ -416,7 +416,7 @@ pub fn prefixCacheMemForLoad(config: *model_mod.ModelConfig, requested: u64, rev
     config.prefix_cache.setResolvedRamBytes(plan.budget);
     if (revise.quiet) return plan.budget;
     // With no declared limit, say so when free RAM binds below the working set right now, but do not shrink the budget.
-    const runtime: u64 = bills_machine.currentGpuMemoryCeiling(active_mem);
+    const runtime: u64 = bills_policy.effectiveCeilingForConfig(config, bills_machine.currentGpuMemoryCeiling(active_mem));
     if (runtime < planning) {
         const free_gb = @as(f64, @floatFromInt(runtime -| active_mem)) / (1024.0 * 1024.0 * 1024.0);
         log.info("[hot-cache] budget {d} MB (the working set); free at load {d:.1} GB — admission will evict as needed\n", .{ plan.budget >> 20, free_gb });
@@ -597,7 +597,7 @@ pub fn prefillHeadroomNow(config: *const model_mod.ModelConfig, staged_host: u64
 /// scheduler runs the request at (`requestPrefillChunkNow`) read this one number.
 pub fn admissionAvailableNow(config: *const model_mod.ModelConfig) u64 {
     const active_mem: usize = gpu_mem.activeBytes();
-    return bills_policy.admissionAvailableFor(config, bills_machine.currentGpuMemoryCeiling(active_mem), bills_machine.promisedActive(active_mem, config), gpu_mem.engineFree());
+    return bills_policy.admissionAvailableFor(config, bills_policy.effectiveCeilingForConfig(config, bills_machine.currentGpuMemoryCeiling(active_mem)), bills_machine.promisedActive(active_mem, config), gpu_mem.engineFree());
 }
 
 /// Does a widen the pre-tick probe chose still fit after the interleave tick allocated for
