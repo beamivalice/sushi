@@ -2591,6 +2591,25 @@ pub fn greedyArgmax(s: mlx.mlx_stream, x: mlx.mlx_array, w: mlx.mlx_array, sc: m
     return fast8_dense.greedyRows(s, mk, x, w, sc, suppress, @divExact(wi.n, 8));
 }
 
+/// Pre-warms `sushi_fast6_g1_greedy` and `sushi_dense_pick` on a tiny dummy weight so greedy
+/// decode and verifyPlain rounds incur zero late PSO compilations after sealing.
+pub fn warmGreedyHead(s: mlx.mlx_stream) !void {
+    const k_words = comptime fast6_g1_tables.wordsForK(128);
+    const z_w: [8 * k_words]i32 = @splat(0);
+    const z_sc: [8]f32 = @splat(0);
+    const z_x: [128]u16 = @splat(0);
+    const dw = try mlx.newData(&z_w, &.{ 8, @intCast(k_words) }, .int32);
+    defer _ = mlx.mlx_array_free(dw);
+    const dsc = try mlx.newData(&z_sc, &.{ 1, 8 }, .float32);
+    defer _ = mlx.mlx_array_free(dsc);
+    const x = try mlx.newData(&z_x, &.{ 1, 128 }, .bfloat16);
+    defer _ = mlx.mlx_array_free(x);
+    const mk = try makeKernel(&greedy_kernel, "sushi_fast6_g1_greedy", &.{ "x", "w", "sc", "suppress" }, &.{"pairs"}, greedy_source, fast6_g1_tables.MSL_GEMV_HEADER);
+    const ids = try fast8_dense.greedyRows(s, mk, x, dw, dsc, null, 1);
+    defer _ = mlx.mlx_array_free(ids);
+    try mlx.check(mlx.mlx_array_eval(ids));
+}
+
 const g1_dequant_min_m: c_int = 512;
 const g1_dequant_max_w16_bytes: u64 = 128 * 1024 * 1024;
 const g1_cast_max_x16_bytes: u64 = 64 * 1024 * 1024;

@@ -450,11 +450,24 @@ test "mistral5 fixture retains the Nano layout and separates MTP cache keys" {
     xfm.config = config;
     try std.testing.expectEqual(@as(?@import("../drafter_rows.zig").CostPriors, null), spec_traits.solo_cost_priors.?(&xfm));
     xfm.config.expert_resident = true;
-    const priors = spec_traits.solo_cost_priors.?(&xfm).?;
-    try std.testing.expectEqual(@as(f32, 0.7), priors.step_ms);
-    const policy = @import("../drafter_rows.zig").Policy.initWithPriors(.{}, drafter.stageBlock(&xfm), priors);
-    try std.testing.expectEqual(drafter.max_rows, Ctx.verifyRowsMax(&config));
-    try std.testing.expectEqual(8, policy.rows(&@as([drafter.depth]f32, @splat(12))));
+    const device = @import("sushi_device");
+    {
+        const nax_scope = device.withProfile(device.Profile.from("applegpu_g17s", .{ .major = 26, .minor = 4 }, false));
+        defer nax_scope.end();
+        const priors = spec_traits.solo_cost_priors.?(&xfm).?;
+        try std.testing.expectEqual(@as(f32, 0.7), priors.step_ms);
+        try std.testing.expect(!priors.streamed);
+        const policy = @import("../drafter_rows.zig").Policy.initWithPriors(.{}, drafter.stageBlock(&xfm), priors);
+        try std.testing.expectEqual(drafter.max_rows, Ctx.verifyRowsMax(&config));
+        try std.testing.expectEqual(8, policy.rows(&@as([drafter.depth]f32, @splat(12))));
+    }
+    {
+        const non_nax_scope = device.withProfile(device.simdOnly());
+        defer non_nax_scope.end();
+        const priors = spec_traits.solo_cost_priors.?(&xfm).?;
+        try std.testing.expectEqual(@as(f32, 3.0), priors.step_ms);
+        try std.testing.expect(!priors.streamed);
+    }
     try std.testing.expect(config.mistral5.?.mtp.?.dsa.fp8_kv_cache);
     config.stream_mtp_head = false;
     const plain = cacheLayoutNamespace(&config).?;
@@ -506,7 +519,21 @@ test "mistral5 parseConfig accepts Flash-422B and wires Pixtral 30L vision" {
     xfm.config = config;
     try std.testing.expectEqual(@as(?@import("../drafter_rows.zig").CostPriors, null), spec_traits.solo_cost_priors.?(&xfm));
     xfm.config.expert_resident = true;
-    try std.testing.expectEqual(@as(f32, 2.2), spec_traits.solo_cost_priors.?(&xfm).?.step_ms);
+    const device = @import("sushi_device");
+    {
+        const nax_scope = device.withProfile(device.Profile.from("applegpu_g17s", .{ .major = 26, .minor = 4 }, false));
+        defer nax_scope.end();
+        const priors = spec_traits.solo_cost_priors.?(&xfm).?;
+        try std.testing.expectEqual(@as(f32, 2.2), priors.step_ms);
+        try std.testing.expect(!priors.streamed);
+    }
+    {
+        const non_nax_scope = device.withProfile(device.simdOnly());
+        defer non_nax_scope.end();
+        const priors = spec_traits.solo_cost_priors.?(&xfm).?;
+        try std.testing.expectEqual(@as(f32, 7.5), priors.step_ms);
+        try std.testing.expect(!priors.streamed);
+    }
 }
 
 test "mistral5 params.json stub meta and consolidated index MTP advertisement" {

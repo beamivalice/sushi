@@ -3412,7 +3412,7 @@ test "drafter_round: resident drafter-round arches provide non-streamed SoloPoli
 
             xfm.config = .{ .expert_resident = true };
             const priors = drafter_arch.soloCostPriors(&xfm) orelse return error.MissingResidentSoloPriors;
-            try testing.expect(priors.step_ms < 5.0);
+            try testing.expect(!priors.streamed);
 
             var res = drafter_rows.Policy.initWithPriors(.{}, 5, priors);
             res.observePlain(priors.plain_ms);
@@ -3421,14 +3421,24 @@ test "drafter_round: resident drafter-round arches provide non-streamed SoloPoli
             try testing.expectEqual(@as(?u32, null), res.draftLimit());
             try testing.expect(!std.mem.eql(f32, &res_tail_before, &res.calib_tail.seen));
 
+            // Non-NAX resident models with high step_ms (>= 5 ms, e.g. Flash 7.5 ms) must stay on resident gating.
+            var slow_res = drafter_rows.Policy.initWithPriors(.{}, 5, .{ .plain_ms = 42.0, .step_ms = 7.5, .draft_ms = 4.5, .streamed = false });
+            slow_res.observePlain(42.0);
+            const slow_tail_before = slow_res.calib_tail.seen;
+            for (0..3) |_| slow_res.observeRound(&conf, 4, 1, 4.5, 42.0 + 7.5);
+            try testing.expect(!std.mem.eql(f32, &slow_tail_before, &slow_res.calib_tail.seen));
+            for (0..3) |_| slow_res.observeRound(&conf, 4, 0, 4.5, 42.0 + 7.5);
+            try testing.expectEqual(@as(?u32, null), slow_res.draftLimit());
+
             xfm.config = .{ .expert_resident = false };
             try testing.expectEqual(@as(?drafter_rows.CostPriors, null), drafter_arch.soloCostPriors(&xfm));
 
             var streamed = drafter_rows.Policy.initWithPriors(.{}, 5, null);
             const str_tail_before = streamed.calib_tail.seen;
             for (0..3) |_| streamed.observeRound(&conf, 4, 1, 6.0, 55.0);
-            try testing.expect(streamed.draftLimit() != null);
             try testing.expectEqualSlices(f32, &str_tail_before, &streamed.calib_tail.seen);
+            for (0..3) |_| streamed.observeRound(&conf, 4, 0, 6.0, 55.0);
+            try testing.expect(streamed.draftLimit() != null);
         }
     }
 }

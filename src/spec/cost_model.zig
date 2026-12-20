@@ -30,6 +30,7 @@ pub const SoloCostPriors = struct {
     plain_ms: f32 = SoloCost.default_plain_ms,
     step_ms: f32 = SoloCost.prior_step,
     draft_ms: f32 = SoloCost.default_draft_ms,
+    streamed: bool = false,
 
     pub fn toGroup(self: SoloCostPriors) CostPriors {
         return .{
@@ -167,6 +168,8 @@ pub const SoloCost = struct {
     draft_ms: f32 = default_draft_ms,
     /// The step `tick` drifts back to.
     prior: f32 = prior_step,
+    /// True for SSD-streamed loads (default when no resident `SoloCostPriors` were supplied).
+    streamed: bool = true,
     /// 5-sample rolling window rejecting transient streamed SSD-miss verify spikes before updating `step_ms`.
     step_recent: [5]f32 = @splat(0),
     step_recent_len: u8 = 0,
@@ -181,6 +184,7 @@ pub const SoloCost = struct {
             .step_ms = priors.step_ms,
             .prior = priors.step_ms,
             .draft_ms = priors.draft_ms,
+            .streamed = priors.streamed,
         };
     }
 
@@ -260,7 +264,7 @@ pub const SoloCost = struct {
             return;
         }
         const step = (verify_ms - self.verifyBase()) / @as(f32, @floatFromInt(rows - 1));
-        const streamed = self.prior >= 5.0;
+        const streamed = self.streamed;
         const min_step: f32 = if (streamed) 1.0 else 0.3;
         const clamped_step = @max(step, min_step);
         const eff_step = if (streamed) self.medianStep(clamped_step) else clamped_step;
