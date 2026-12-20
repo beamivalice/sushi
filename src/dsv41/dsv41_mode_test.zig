@@ -489,6 +489,7 @@ test "adaptive embedding writes match the projection oracle before hc broadcast"
     const was = mlx.engine.enabled;
     mlx.engine.enabled = true;
     defer @import("../test_support.zig").restoreEngine(was);
+    defer @import("dsv41_projection.zig").clearDirCache();
     const host = mlx.engine.enter(mlx.engine.stream());
     defer host.end();
     var sc = @import("dsv41_scope.zig").Scope.plain(std.testing.allocator, mlx.engine.stream());
@@ -526,6 +527,7 @@ test "mixed joined ablation projects only the selected row and preserves comb tr
     const was = mlx.engine.enabled;
     mlx.engine.enabled = true;
     defer @import("../test_support.zig").restoreEngine(was);
+    defer proj.clearDirCache();
     const host = mlx.engine.enter(mlx.engine.stream());
     defer host.end();
     var sc = scopes.Scope.plain(std.testing.allocator, mlx.engine.stream());
@@ -569,6 +571,670 @@ test "mixed joined ablation projects only the selected row and preserves comb tr
     var too_many: [@import("dsv41_store.zig").max_joined_slots + 1]proj.Span = @splat(.{ .active = null, .rows = 0 });
     proj.spans = &too_many;
     try expectError(error.Dsv41ProjectionShape, proj.write(&sc, emb, null));
+    proj.spans = saved;
+
+    // Fused dsv41_abl_proj kernel parity at release D=5120 (vec4 cached path) across f32/bf16/f16 with one dispatch.
+    const core = @import("../tensor/core.zig");
+    const D: usize = 5120;
+    const n_rows: usize = 4;
+    const dir_buf = try std.testing.allocator.alloc(f32, D);
+    defer std.testing.allocator.free(dir_buf);
+    @memset(dir_buf, 0);
+    const taps = [_]struct { idx: usize, val: f32 }{
+        .{ .idx = 0, .val = 0.5 },
+        .{ .idx = 1700, .val = -0.5 },
+        .{ .idx = 3400, .val = 0.5 },
+        .{ .idx = 5119, .val = -0.5 },
+    };
+    for (taps) |t| dir_buf[t.idx] = t.val;
+    const x_buf = try std.testing.allocator.alloc(f32, n_rows * D);
+    defer std.testing.allocator.free(x_buf);
+    @memset(x_buf, 0);
+    for (0..n_rows) |r| {
+        const scale: f32 = @floatFromInt(r + 1);
+        x_buf[r * D + 0] = 16.0 * scale;
+        x_buf[r * D + 1700] = -8.0 * scale;
+        x_buf[r * D + 3400] = 4.0 * scale;
+        x_buf[r * D + 5119] = -2.0 * scale;
+        x_buf[r * D + 7] = 3.0 * scale;
+    }
+    const want = try std.testing.allocator.dupe(f32, x_buf);
+    defer std.testing.allocator.free(want);
+    const act5120: abl.Active = .{ .direction = dir_buf, .strength = 0.75, .hash = 0x12345678, .profile_idx = 0 };
+    abl.projectRows(want, D, dir_buf, act5120.strength);
+    const old_prof = core.kernel_prof_hook;
+    core.kernel_prof_hook = true;
+    defer core.kernel_prof_hook = old_prof;
+    for ([_]mlx_api.mlx_dtype{ .float32, .bfloat16, .float16 }) |dt| {
+        const x_dt = try sc.astype(try sc.floats(x_buf, &.{ @intCast(n_rows), @intCast(D) }), dt);
+        try core.sync();
+        core.resetKernelProfile();
+        defer core.resetKernelProfile();
+        proj.spans = &.{ .{ .active = act5120, .rows = 2 }, .{ .active = act5120, .rows = 2 } };
+        const abl_out = try proj.write(&sc, x_dt, null);
+        proj.spans = saved;
+        const got = try scopes.hostF32(try sc.astype(abl_out, .float32));
+        try core.sync();
+        var dispatches: u64 = 0;
+        for (core.kernelProfile()) |k| {
+            if (std.mem.indexOf(u8, k.name, "dsv41_abl_proj") != null) dispatches += k.dispatches;
+        }
+        try std.testing.expectEqual(@as(u64, 1), dispatches);
+        const tol: f32 = if (dt == .float32) 1e-4 else 5e-2;
+        for (want, got) |wv, gv| try std.testing.expectApproxEqAbs(wv, gv, tol);
+    }
+
+    // Two non-null spans differing in strength or direction must project each span independently (no uniform shortcut).
+    const dir_b = try std.testing.allocator.alloc(f32, D);
+    defer std.testing.allocator.free(dir_b);
+    @memset(dir_b, 0);
+    dir_b[0] = -0.5;
+    dir_b[1700] = 0.5;
+    dir_b[3400] = -0.5;
+    dir_b[5119] = 0.5;
+    const act_strong: abl.Active = .{ .direction = dir_buf, .strength = 1.0, .hash = 0x12345678, .profile_idx = 0 };
+    const act_b: abl.Active = .{ .direction = dir_b, .strength = 0.75, .hash = 0x87654321, .profile_idx = 1 };
+    const x_f32_5120 = try sc.floats(x_buf, &.{ @intCast(n_rows), @intCast(D) });
+    for ([_]struct { a: abl.Active, b: abl.Active }{
+        .{ .a = act5120, .b = act_strong },
+        .{ .a = act5120, .b = act_b },
+    }) |pair| {
+        const want_pair = try std.testing.allocator.dupe(f32, x_buf);
+        defer std.testing.allocator.free(want_pair);
+        abl.projectRows(want_pair[0 .. 2 * D], D, pair.a.direction, pair.a.strength);
+        abl.projectRows(want_pair[2 * D ..], D, pair.b.direction, pair.b.strength);
+        proj.spans = &.{ .{ .active = pair.a, .rows = 2 }, .{ .active = pair.b, .rows = 2 } };
+        const got_pair = try scopes.hostF32(try proj.write(&sc, x_f32_5120, null));
+        proj.spans = saved;
+        for (want_pair, got_pair) |wv, gv| try std.testing.expectApproxEqAbs(wv, gv, 1e-4);
+    }
+
+    // Same-length directions keyed by hash/ptr + ring eviction across 5 distinct entries (4-slot cache).
+    var extra_dirs: [5][]f32 = undefined;
+    var extra_acts: [5]abl.Active = undefined;
+    for (&extra_dirs, &extra_acts, 0..) |*dslot, *aslot, idx| {
+        dslot.* = try std.testing.allocator.alloc(f32, D);
+        @memset(dslot.*, 0);
+        dslot.*[idx * 17] = 1.0;
+        aslot.* = .{ .direction = dslot.*, .strength = 1.0, .hash = 0x2000 + idx, .profile_idx = @intCast(idx) };
+    }
+    defer for (extra_dirs) |d| std.testing.allocator.free(d);
+    const x_evict = try std.testing.allocator.alloc(f32, D);
+    defer std.testing.allocator.free(x_evict);
+    @memset(x_evict, 0);
+    for (0..5) |idx| x_evict[idx * 17] = @floatFromInt(idx + 2);
+    const x_evict_arr = try sc.floats(x_evict, &.{ 1, @intCast(D) });
+    for (extra_acts) |a_ev| {
+        const want_ev = try std.testing.allocator.dupe(f32, x_evict);
+        defer std.testing.allocator.free(want_ev);
+        abl.projectRows(want_ev, D, a_ev.direction, a_ev.strength);
+        const got_ev = try scopes.hostF32(try proj.project(&sc, x_evict_arr, a_ev));
+        for (want_ev, got_ev) |wv, gv| try std.testing.expectApproxEqAbs(wv, gv, 1e-4);
+    }
+    // Re-query entry 0 after eviction by entry 4 to prove both lookup key and evicted-slot replacement.
+    const want_e0 = try std.testing.allocator.dupe(f32, x_evict);
+    defer std.testing.allocator.free(want_e0);
+    abl.projectRows(want_e0, D, extra_acts[0].direction, extra_acts[0].strength);
+    const got_e0 = try scopes.hostF32(try proj.project(&sc, x_evict_arr, extra_acts[0]));
+    for (want_e0, got_e0) |wv, gv| try std.testing.expectApproxEqAbs(wv, gv, 1e-4);
+}
+
+test "ablation projection kernel covers cached tail, uncached/non-vec4, 3D, 0-row, and legacy MLX GPU stream" {
+    const mlx = @import("../mlx.zig");
+    const proj = @import("dsv41_projection.zig");
+    const abl = @import("../ablation.zig");
+    const scopes = @import("dsv41_scope.zig");
+    const t = std.testing;
+    const alloc = t.allocator;
+    try mlx.requireGpu();
+
+    // (a) cached=true with extra > 0 (D = 4, 68, 5124), (b) cached=false with n_iters > 8 (D = 8196)
+    // and TG > 32, (D & 3) != 0 (D = 67), (c) 3D [L, hc, D] and 0-row [0, D] shapes on Cooler.
+    {
+        const was = mlx.engine.enabled;
+        mlx.engine.enabled = true;
+        defer @import("../test_support.zig").restoreEngine(was);
+        defer proj.clearDirCache();
+        const s = mlx.engine.stream();
+        const host = mlx.engine.enter(s);
+        defer host.end();
+        var sc = scopes.Scope.plain(alloc, s);
+        defer sc.deinit();
+
+        var prng = std.Random.DefaultPrng.init(0xab1a_1296);
+        const rand = prng.random();
+
+        const cases = [_]struct { d: usize, rows: usize }{
+            .{ .d = 4, .rows = 3 },
+            .{ .d = 68, .rows = 2 },
+            .{ .d = 5124, .rows = 2 },
+            .{ .d = 8196, .rows = 2 },
+            .{ .d = 67, .rows = 3 },
+        };
+        for (cases, 0..) |cs, ci| {
+            const dir_buf = try alloc.alloc(f32, cs.d);
+            defer alloc.free(dir_buf);
+            var norm2: f64 = 0;
+            for (dir_buf) |*v| {
+                const x = rand.floatNorm(f32);
+                v.* = x;
+                norm2 += @as(f64, x) * @as(f64, x);
+            }
+            const inv: f32 = @floatCast(1.0 / @sqrt(norm2));
+            for (dir_buf) |*v| v.* *= inv;
+
+            const x_buf = try alloc.alloc(f32, cs.rows * cs.d);
+            defer alloc.free(x_buf);
+            for (x_buf) |*v| v.* = (rand.float(f32) - 0.5) * 4.0;
+            const want = try alloc.dupe(f32, x_buf);
+            defer alloc.free(want);
+            const active: abl.Active = .{ .direction = dir_buf, .strength = 0.8, .hash = 0x3000 + ci, .profile_idx = 0 };
+            abl.projectRows(want, cs.d, dir_buf, active.strength);
+
+            for ([_]mlx.mlx_dtype{ .float32, .bfloat16 }) |dt| {
+                const x_arr = try sc.astype(try sc.floats(x_buf, &.{ @intCast(cs.rows), @intCast(cs.d) }), dt);
+                const out = try proj.project(&sc, x_arr, active);
+                try t.expectEqualSlices(c_int, &.{ @intCast(cs.rows), @intCast(cs.d) }, mlx.getShape(out));
+                try t.expectEqual(dt, mlx.mlx_array_dtype(out));
+                const got = try scopes.hostF32(try sc.astype(out, .float32));
+                const tol: f32 = if (dt == .float32) 1e-4 else 6e-2;
+                for (want, got) |wv, gv| try t.expectApproxEqAbs(wv, gv, tol);
+            }
+        }
+
+        // (c) 3D [L, hc, D] shape.
+        {
+            const L: usize = 2;
+            const hc: usize = 4;
+            const D3: usize = 68;
+            const dir3 = try alloc.alloc(f32, D3);
+            defer alloc.free(dir3);
+            @memset(dir3, 0);
+            dir3[0] = 0.6;
+            dir3[67] = -0.8;
+            const x3 = try alloc.alloc(f32, L * hc * D3);
+            defer alloc.free(x3);
+            for (x3, 0..) |*v, idx| v.* = @as(f32, @floatFromInt(@as(i32, @intCast(idx % 13)) - 6)) * 0.5;
+            const want3 = try alloc.dupe(f32, x3);
+            defer alloc.free(want3);
+            const act3: abl.Active = .{ .direction = dir3, .strength = 0.75, .hash = 0x3100, .profile_idx = 0 };
+            abl.projectRows(want3, D3, dir3, act3.strength);
+            const x3_arr = try sc.floats(x3, &.{ @intCast(L), @intCast(hc), @intCast(D3) });
+            const out3 = try proj.project(&sc, x3_arr, act3);
+            try t.expectEqualSlices(c_int, &.{ @intCast(L), @intCast(hc), @intCast(D3) }, mlx.getShape(out3));
+            const got3 = try scopes.hostF32(out3);
+            for (want3, got3) |wv, gv| try t.expectApproxEqAbs(wv, gv, 1e-4);
+        }
+
+        // (c) 0-row [0, D] shape.
+        {
+            const dir0 = [_]f32{ 1, 0, 0, 0 };
+            const act0: abl.Active = .{ .direction = &dir0, .strength = 1.0, .hash = 0x3200, .profile_idx = 0 };
+            const x0 = try sc.zeros(&.{ 0, 4 }, .bfloat16);
+            const out0 = try proj.project(&sc, x0, act0);
+            try t.expectEqualSlices(c_int, &.{ 0, 4 }, mlx.getShape(out0));
+            try t.expectEqual(mlx.mlx_dtype.bfloat16, mlx.mlx_array_dtype(out0));
+            try t.expectEqual(@as(usize, 0), mlx.mlx_array_size(out0));
+        }
+    }
+
+    // (d) Legacy MLX GPU stream at D = 4, rows = 1 (exercises VEC_LOAD_HEADER / constant address space).
+    {
+        const was = mlx.engine.enabled;
+        mlx.engine.enabled = false;
+        defer @import("../test_support.zig").restoreEngine(was);
+        defer proj.clearDirCache();
+        const s_mlx = mlx.gpuStream();
+        try t.expect(!mlx.engine.isStream(s_mlx));
+        try t.expect(mlx.streamIsGpu(s_mlx));
+        var sc_mlx = scopes.Scope.plain(alloc, s_mlx);
+        defer sc_mlx.deinit();
+
+        const dir4 = [_]f32{ 0.5, -0.5, 0.5, -0.5 };
+        const x4 = [_]f32{ 3.0, -1.0, 2.0, -4.0 };
+        var want4 = x4;
+        const act4: abl.Active = .{ .direction = &dir4, .strength = 0.75, .hash = 0x3300, .profile_idx = 0 };
+        abl.projectRows(&want4, 4, &dir4, act4.strength);
+
+        for ([_]mlx.mlx_dtype{ .float32, .bfloat16, .float16 }) |dt| {
+            const x_dt = try sc_mlx.astype(try sc_mlx.floats(&x4, &.{ 1, 4 }), dt);
+            const out = try proj.project(&sc_mlx, x_dt, act4);
+            try t.expectEqualSlices(c_int, &.{ 1, 4 }, mlx.getShape(out));
+            const got = try scopes.hostF32(try sc_mlx.astype(out, .float32));
+            const tol: f32 = if (dt == .float32) 1e-4 else 5e-2;
+            for (want4, got) |wv, gv| try t.expectApproxEqAbs(wv, gv, tol);
+        }
+    }
+}
+
+test "ablation dir_cache isolates MLX vs Cooler sides and hits read-only under narrow/wide arenas" {
+    const mlx = @import("../mlx.zig");
+    const proj = @import("dsv41_projection.zig");
+    const abl = @import("../ablation.zig");
+    const scopes = @import("dsv41_scope.zig");
+    const core = @import("../tensor/core.zig");
+    const plan_api = @import("../tensor/plan/plan_api.zig");
+    const t = std.testing;
+    const alloc = t.allocator;
+    try mlx.requireGpu();
+
+    const was = mlx.engine.enabled;
+    mlx.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was);
+    defer proj.clearDirCache();
+
+    proj.clearDirCache();
+    try t.expectEqual(@as(usize, 0), proj.dirCacheCountForTest(0));
+    try t.expectEqual(@as(usize, 0), proj.dirCacheCountForTest(1));
+
+    const dir_a = [_]f32{ 0.6, 0.8, 0.0, 0.0 };
+    const dir_b = [_]f32{ 0.0, 0.0, 0.6, 0.8 };
+    const act_a: abl.Active = .{ .direction = &dir_a, .strength = 0.5, .hash = 0x4001, .profile_idx = 0 };
+    const act_b: abl.Active = .{ .direction = &dir_b, .strength = 0.5, .hash = 0x4002, .profile_idx = 1 };
+
+    // Populate side 0 (MLX) while engine.active is false.
+    {
+        try t.expect(!mlx.engine.active);
+        const s_mlx = mlx.gpuStream();
+        var sc0 = scopes.Scope.plain(alloc, s_mlx);
+        defer sc0.deinit();
+        const d0 = try proj.directionArray(&sc0, act_a);
+        try t.expect(!mlx.engine.isOurs(d0));
+        try t.expectEqual(@as(usize, 1), proj.dirCacheCountForTest(0));
+        try t.expectEqual(@as(usize, 0), proj.dirCacheCountForTest(1));
+    }
+
+    // Populate side 1 (Cooler engine) and verify dropSide(1) never touches side 0 or triggers mlx.rest_breaks.
+    const s_eng = mlx.engine.stream();
+    {
+        const host = mlx.engine.enter(s_eng);
+        defer host.end();
+        try proj.warmDirection(s_eng, act_a);
+        try t.expectEqual(@as(usize, 1), proj.dirCacheCountForTest(0));
+        try t.expectEqual(@as(usize, 1), proj.dirCacheCountForTest(1));
+
+        const was_rest = mlx.engine.mlx_at_rest.on.swap(true, .acq_rel);
+        defer mlx.engine.mlx_at_rest.on.store(was_rest, .release);
+        const breaks0 = mlx.rest_breaks.load(.monotonic);
+        proj.dropSide(1);
+        try t.expectEqual(breaks0, mlx.rest_breaks.load(.monotonic));
+        try t.expectEqual(@as(usize, 1), proj.dirCacheCountForTest(0));
+        try t.expectEqual(@as(usize, 0), proj.dirCacheCountForTest(1));
+    }
+
+    // Re-populate side 1, then dropSide(0) and verify side 1 stays intact.
+    {
+        const host = mlx.engine.enter(s_eng);
+        defer host.end();
+        try proj.warmDirection(s_eng, act_a);
+        try t.expectEqual(@as(usize, 1), proj.dirCacheCountForTest(0));
+        try t.expectEqual(@as(usize, 1), proj.dirCacheCountForTest(1));
+    }
+    proj.dropSide(0);
+    try t.expectEqual(@as(usize, 0), proj.dirCacheCountForTest(0));
+    try t.expectEqual(@as(usize, 1), proj.dirCacheCountForTest(1));
+
+    // Under live .narrow and .wide arenas: pre-warmed act_a hits read-only (zero arena stores),
+    // uncached act_b falls back to arena allocation without inserting into dir_cache (zero PlanEscape).
+    {
+        const host = mlx.engine.enter(s_eng);
+        defer host.end();
+        try core.arenaFor(.{ .g = 4 << 20, .h = 1 << 20, .guard = 256 });
+        defer core.arenaRelease() catch {};
+
+        for ([_]plan_api.Mode{ .narrow, .wide }) |m_mode| {
+            if (m_mode == .narrow) try core.beginNarrow() else try core.beginWide();
+            var open = true;
+            errdefer if (open) {
+                if (m_mode == .narrow) core.abortNarrow() else core.abortWide();
+            };
+            {
+                var sc_a = scopes.Scope.plain(alloc, s_eng);
+                defer sc_a.deinit();
+                const st0 = core.stats();
+                const hit = try proj.directionArray(&sc_a, act_a);
+                const st1 = core.stats();
+                try t.expect(core.of(hit).store.origin == .pool);
+                try t.expectEqual(st0.arena_asks, st1.arena_asks);
+                try t.expectEqual(st0.wide_asks, st1.wide_asks);
+                try t.expectEqual(@as(usize, 1), proj.dirCacheCountForTest(1));
+
+                const miss = try proj.directionArray(&sc_a, act_b);
+                try t.expect(core.of(miss).store.origin == .arena);
+                try t.expectEqual(@as(usize, 1), proj.dirCacheCountForTest(1));
+                const got_b = try scopes.hostF32(miss);
+                try t.expectEqualSlices(f32, &dir_b, got_b);
+            }
+            open = false;
+            if (m_mode == .narrow) try core.endNarrow() else try core.endWide();
+        }
+
+        // Under .dry recording: cache is bypassed completely even for cached act_a.
+        var rec = plan_api.Recorder.begin(alloc);
+        defer rec.deinit();
+        var drv: plan_api.Driver = .{ .gpa = alloc };
+        defer drv.deinit();
+        try core.beginRecording(.{ .dry = .{ .driver = &drv, .fill = .zeros } }, &rec);
+        defer core.endRecording() catch {};
+        var sc_dry = scopes.Scope.plain(alloc, s_eng);
+        defer sc_dry.deinit();
+        const dry_dir = try proj.directionArray(&sc_dry, act_a);
+        try t.expect(core.of(dry_dir).store.origin == .dry);
+        try t.expectEqual(@as(usize, 1), proj.dirCacheCountForTest(1));
+    }
+}
+
+test "ablation RideSplit with allow_expand=false preserves TP1 decode, joined, and DSpark parity" {
+    const mlx = @import("../mlx.zig");
+    const proj = @import("dsv41_projection.zig");
+    const abl = @import("../ablation.zig");
+    const scopes = @import("dsv41_scope.zig");
+    const mla = @import("dsv41_mla.zig");
+    const kernels = @import("dsv41_kernels.zig");
+    const qat = @import("dsv41_qat.zig");
+    const store = @import("dsv41_store.zig");
+    const cfg_mod = @import("dsv41_config.zig");
+    const t = std.testing;
+    const alloc = t.allocator;
+    try mlx.requireGpu();
+
+    const was = mlx.engine.enabled;
+    mlx.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was);
+    defer proj.clearDirCache();
+    if (!mlx.engine.matrixUnits()) return error.SkipZigTest;
+    const s = mlx.engine.stream();
+    const host = mlx.engine.enter(s);
+    defer host.end();
+
+    var sc = scopes.Scope.plain(alloc, s);
+    defer sc.deinit();
+
+    const D: usize = 128;
+    const hc: usize = 4;
+    const H: usize = 16;
+    const hd: usize = 256;
+    const rd: usize = 64;
+    const og: usize = 4;
+    const q_lora: usize = 128;
+    const o_lora: usize = 128;
+    const mix_dim: usize = (2 + hc) * hc;
+
+    var prng = std.Random.DefaultPrng.init(0x51de_1296);
+    const rand = prng.random();
+
+    const mkBf16 = struct {
+        fn run(lsc: *scopes.Scope, r: std.Random, shape: []const c_int, scale: f32) !Arr {
+            var n: usize = 1;
+            for (shape) |d| n *= @intCast(d);
+            const buf = try lsc.a.alloc(f32, n);
+            defer lsc.a.free(buf);
+            for (buf) |*v| v.* = r.floatNorm(f32) * scale;
+            return lsc.astype(try lsc.floats(buf, shape), .bfloat16);
+        }
+    }.run;
+
+    // STQ wo_b (`og * o_lora = 512 -> D = 128`) so decodeOut / dsparkAttention fold hcExpand when allow_expand=true.
+    var wob_bank = try codec.synth.makeBank(rand, D, og * o_lora, .{ 64, 64, 64 }, 1, 0.25, 0.125);
+    defer codec.synth.freeBank(&wob_bank);
+
+    const wq_a = try mkBf16(&sc, rand, &.{ q_lora, D }, 0.1);
+    const wkv = try mkBf16(&sc, rand, &.{ hd, D }, 0.1);
+    const wq_b = try mkBf16(&sc, rand, &.{ H * hd, q_lora }, 0.05);
+    const wo_a = try mkBf16(&sc, rand, &.{ og, o_lora, (H * hd) / og }, 0.05);
+    const q_norm = try mkBf16(&sc, rand, &.{q_lora}, 0.2);
+    const kv_norm = try mkBf16(&sc, rand, &.{hd}, 0.2);
+    const sink_vals = try alloc.alloc(f32, H);
+    defer alloc.free(sink_vals);
+    for (sink_vals) |*v| v.* = rand.float(f32) - 0.5;
+    const sink = try sc.floats(sink_vals, &.{ 1, H, 1 });
+    const freq_vals = try alloc.alloc(f32, rd / 2);
+    defer alloc.free(freq_vals);
+    for (freq_vals, 0..) |*v, i| v.* = 1.0 / std.math.pow(f32, 10000.0, @as(f32, @floatFromInt(2 * i)) / @as(f32, @floatFromInt(rd)));
+    const freqs = try sc.floats(freq_vals, &.{rd / 2});
+
+    var ly: W.Layer = std.mem.zeroes(W.Layer);
+    ly.wq_a = .{ .w = wq_a };
+    ly.wkv = .{ .w = wkv };
+    ly.wq_b = .{ .w = wq_b };
+    ly.wo_a = .{ .w = wo_a };
+    ly.wo_b = fixtureLin(wob_bank.down);
+    ly.q_norm = q_norm;
+    ly.kv_norm = kv_norm;
+    ly.sink = sink;
+
+    var cfg: cfg_mod.Config = .{
+        .layers = 1,
+        .dim = D,
+        .hc_mult = hc,
+        .hc_iters = 4,
+        .heads = H,
+        .head_dim = hd,
+        .rope_dim = rd,
+        .o_groups = og,
+        .q_lora = q_lora,
+        .o_lora = o_lora,
+        .window = 8,
+        .eps = 1e-6,
+        .hc_eps = 1e-6,
+    };
+    const rope: W.Rope = .{ .freqs = freqs };
+    const ctx: mla.AttnCtx = .{
+        .gpa = alloc,
+        .s = s,
+        .cfg = &cfg,
+        .layers = (&ly)[0..1],
+        .rope_plain = &rope,
+        .rope_yarn = &rope,
+        .act = .bfloat16,
+        .qat_on = false,
+        .fused = true,
+        .on_engine = true,
+        .attn_f16 = false,
+        .attn_nax = true,
+        .index_nax = false,
+        .index_nax_keys = 0,
+        .index_stream_tile = 4096,
+        .attn_epilogue = true,
+        .attn_apart = false,
+        .rows = .{},
+        .prefill_int8 = false,
+        .max_joined_rows = 16,
+        .pass_fixed = null,
+        .trace = null,
+        .tap = null,
+        .profile = null,
+    };
+
+    const dir_buf = try alloc.alloc(f32, D);
+    defer alloc.free(dir_buf);
+    var norm2: f64 = 0;
+    for (dir_buf) |*v| {
+        const x = rand.floatNorm(f32);
+        v.* = x;
+        norm2 += @as(f64, x) * @as(f64, x);
+    }
+    const inv: f32 = @floatCast(1.0 / @sqrt(norm2));
+    for (dir_buf) |*v| v.* *= inv;
+    const active: abl.Active = .{ .direction = dir_buf, .strength = 0.75, .hash = 0x5001, .profile_idx = 0 };
+
+    const h2 = try mkBf16(&sc, rand, &.{ 2, D }, 0.3);
+    const x2 = try mkBf16(&sc, rand, &.{ 2, hc, D }, 0.3);
+    const z_buf = try alloc.alloc(f32, 2 * mix_dim);
+    defer alloc.free(z_buf);
+    for (z_buf) |*v| v.* = (rand.float(f32) - 0.5) * 0.5;
+    const z2 = try sc.floats(z_buf, &.{ 2, mix_dim });
+    const seed_kv = try mkBf16(&sc, rand, &.{ 3, hd }, 0.3);
+    const eps = try kernels.hcEps(&sc, cfg.eps, cfg.hc_eps);
+
+    const makeState = struct {
+        fn run(allocator: std.mem.Allocator, stream: mlx.mlx_stream, seed: Arr, head_d: usize) !store.State {
+            const ls = try allocator.alloc(store.LState, 1);
+            errdefer allocator.free(ls);
+            ls[0] = .{ .win = try store.Ring.init(16, head_d, .bfloat16, stream) };
+            errdefer ls[0].deinit();
+            try ls[0].win.write(seed, 0, stream);
+            return .{ .gpa = allocator, .layers = ls, .n = 3 };
+        }
+    }.run;
+
+    // 1. Solo decode `mla.attention` (L=1): allow_expand=true folds hcExpand, allow_expand=false rides split
+    //    without expanding and matches unfused reference (`ride = null`) after ablation projection + hcExpand.
+    {
+        const h1 = try sc.slice(h2, 0, 0, 1);
+        const x1 = try sc.slice(x2, 0, 0, 1);
+        const z1 = try sc.slice(z2, 0, 0, 1);
+
+        // Control: allow_expand = true folds hcExpand into wo_b.
+        {
+            var st = try makeState(alloc, s, seed_kv, hd);
+            defer st.deinit();
+            var sh = try W.Shared.init(alloc, 1);
+            defer sh.deinit(alloc);
+            var rode: ?qat.Split = null;
+            var expanded = false;
+            const o_ctrl = try mla.attention(&sc, ctx, &st, 0, h1, 3, &sh, 16, .{
+                .z = z1,
+                .out = &rode,
+                .x = x1,
+                .expanded = &expanded,
+                .allow_expand = true,
+            });
+            try t.expect(rode != null);
+            try t.expect(expanded);
+            try t.expectEqualSlices(c_int, &.{ 1, hc, D }, mlx.getShape(o_ctrl));
+        }
+
+        // Ablated RideSplit (allow_expand = false) vs unfused reference (ride = null).
+        var st_ride = try makeState(alloc, s, seed_kv, hd);
+        defer st_ride.deinit();
+        var sh_ride = try W.Shared.init(alloc, 1);
+        defer sh_ride.deinit(alloc);
+        var rode: ?qat.Split = null;
+        var expanded = false;
+        const o_ride = try mla.attention(&sc, ctx, &st_ride, 0, h1, 3, &sh_ride, 16, .{
+            .z = z1,
+            .out = &rode,
+            .x = x1,
+            .expanded = &expanded,
+            .allow_expand = false,
+        });
+        try t.expect(rode != null);
+        try t.expect(!expanded);
+        try t.expectEqualSlices(c_int, &.{ 1, D }, mlx.getShape(o_ride));
+        const a_ride = try proj.write(&sc, o_ride, active);
+        const out_ride = try W.hcExpand(&sc, true, x1, a_ride, rode.?.post, rode.?.comb);
+
+        var st_ref = try makeState(alloc, s, seed_kv, hd);
+        defer st_ref.deinit();
+        var sh_ref = try W.Shared.init(alloc, 1);
+        defer sh_ref.deinit(alloc);
+        const o_ref = try mla.attention(&sc, ctx, &st_ref, 0, h1, 3, &sh_ref, 16, null);
+        const sp_ref = try kernels.hcSplitZ(&sc, z1, hc, cfg.hc_iters, eps);
+        const a_ref = try proj.write(&sc, o_ref, active);
+        const out_ref = try W.hcExpand(&sc, true, x1, a_ref, sp_ref.post, sp_ref.comb);
+
+        const got_f = try scopes.hostF32(try sc.astype(out_ride, .float32));
+        const ref_f = try scopes.hostF32(try sc.astype(out_ref, .float32));
+        try t.expectEqual(ref_f.len, got_f.len);
+        for (ref_f, got_f) |want_v, got_v| try t.expectApproxEqAbs(want_v, got_v, 1e-4);
+    }
+
+    // 2. Joined decode `mla.attentionRows` (2 segments): allow_expand=false rides split without expanding
+    //    and matches unfused reference after ablation projection + hcExpand.
+    {
+        var st0_r = try makeState(alloc, s, seed_kv, hd);
+        defer st0_r.deinit();
+        var st1_r = try makeState(alloc, s, seed_kv, hd);
+        defer st1_r.deinit();
+        var sh0_r = try W.Shared.init(alloc, 1);
+        defer sh0_r.deinit(alloc);
+        var sh1_r = try W.Shared.init(alloc, 1);
+        defer sh1_r.deinit(alloc);
+        const segs_r = [_]mla.AttnSeg{
+            .{ .st = &st0_r, .p0 = 3, .sh = &sh0_r, .span = 16, .row = 0, .rows = 1 },
+            .{ .st = &st1_r, .p0 = 3, .sh = &sh1_r, .span = 16, .row = 1, .rows = 1 },
+        };
+        var rode: ?qat.Split = null;
+        var expanded = false;
+        const o_ride = try mla.attentionRows(&sc, ctx, 0, h2, &segs_r, .{
+            .z = z2,
+            .out = &rode,
+            .x = x2,
+            .expanded = &expanded,
+            .allow_expand = false,
+        });
+        try t.expect(rode != null);
+        try t.expect(!expanded);
+        try t.expectEqualSlices(c_int, &.{ 2, D }, mlx.getShape(o_ride));
+        const a_ride = try proj.write(&sc, o_ride, active);
+        const out_ride = try W.hcExpand(&sc, true, x2, a_ride, rode.?.post, rode.?.comb);
+
+        var st0_f = try makeState(alloc, s, seed_kv, hd);
+        defer st0_f.deinit();
+        var st1_f = try makeState(alloc, s, seed_kv, hd);
+        defer st1_f.deinit();
+        var sh0_f = try W.Shared.init(alloc, 1);
+        defer sh0_f.deinit(alloc);
+        var sh1_f = try W.Shared.init(alloc, 1);
+        defer sh1_f.deinit(alloc);
+        const segs_f = [_]mla.AttnSeg{
+            .{ .st = &st0_f, .p0 = 3, .sh = &sh0_f, .span = 16, .row = 0, .rows = 1 },
+            .{ .st = &st1_f, .p0 = 3, .sh = &sh1_f, .span = 16, .row = 1, .rows = 1 },
+        };
+        const o_ref = try mla.attentionRows(&sc, ctx, 0, h2, &segs_f, null);
+        const sp_ref = try kernels.hcSplitZ(&sc, z2, hc, cfg.hc_iters, eps);
+        const a_ref = try proj.write(&sc, o_ref, active);
+        const out_ref = try W.hcExpand(&sc, true, x2, a_ref, sp_ref.post, sp_ref.comb);
+
+        const got_f = try scopes.hostF32(try sc.astype(out_ride, .float32));
+        const ref_f = try scopes.hostF32(try sc.astype(out_ref, .float32));
+        for (ref_f, got_f) |want_v, got_v| try t.expectApproxEqAbs(want_v, got_v, 1e-4);
+    }
+
+    // 3. DSpark NAX `mla.dsparkAttention` (B=2): allow_expand=true folds hcExpand, allow_expand=false
+    //    rides split without expanding and matches unfused reference after ablation projection + hcExpand.
+    if (mla.dsparkNaxFits(&cfg, ctx.act, ctx.attn_nax, true)) {
+        const ds_keys: mla.DsKeys = .{ .keys = seed_kv };
+        {
+            var rode_c: ?qat.Split = null;
+            var exp_c = false;
+            const o_ctrl = try mla.dsparkAttention(&sc, ctx, 0, h2, ds_keys, 3, .{
+                .z = z2,
+                .out = &rode_c,
+                .x = x2,
+                .expanded = &exp_c,
+                .allow_expand = true,
+            });
+            try t.expect(rode_c != null);
+            try t.expect(exp_c);
+            try t.expectEqualSlices(c_int, &.{ 2, hc, D }, mlx.getShape(o_ctrl));
+        }
+
+        var rode: ?qat.Split = null;
+        var expanded = false;
+        const o_ride = try mla.dsparkAttention(&sc, ctx, 0, h2, ds_keys, 3, .{
+            .z = z2,
+            .out = &rode,
+            .x = x2,
+            .expanded = &expanded,
+            .allow_expand = false,
+        });
+        try t.expect(rode != null);
+        try t.expect(!expanded);
+        try t.expectEqualSlices(c_int, &.{ 2, D }, mlx.getShape(o_ride));
+        const a_ride = try proj.write(&sc, o_ride, active);
+        const out_ride = try W.hcExpand(&sc, true, x2, a_ride, rode.?.post, rode.?.comb);
+
+        const o_ref = try mla.dsparkAttention(&sc, ctx, 0, h2, ds_keys, 3, null);
+        const sp_ref = try kernels.hcSplitZ(&sc, z2, hc, cfg.hc_iters, eps);
+        const a_ref = try proj.write(&sc, o_ref, active);
+        const out_ref = try W.hcExpand(&sc, true, x2, a_ref, sp_ref.post, sp_ref.comb);
+
+        const got_f = try scopes.hostF32(try sc.astype(out_ride, .float32));
+        const ref_f = try scopes.hostF32(try sc.astype(out_ref, .float32));
+        for (ref_f, got_f) |want_v, got_v| try t.expectApproxEqAbs(want_v, got_v, 1e-4);
+    }
 }
 
 test "adaptive TP shards DSpark stages, STQ experts, and markov_head matching full-width bit-for-bit" {

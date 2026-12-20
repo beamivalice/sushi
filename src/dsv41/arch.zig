@@ -744,6 +744,7 @@ pub const runtime_traits: traits.RuntimeTraits = traits.make(traits.RuntimeTrait
     .forward = forward,
     .lm_head_for_draft = lmHeadForDraft,
     .owns_module_decode_state = ownsModuleDecodeState,
+    .drop_host_arrays = @import("dsv41_projection.zig").dropSide,
     .follow_loop = followLoop,
     .warm_dry_pipelines = warmDryPipelines,
     .warm_logits_dtypes = warm_logits_dtypes,
