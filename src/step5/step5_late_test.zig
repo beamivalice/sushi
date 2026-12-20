@@ -45,7 +45,7 @@ test "step5 late: after a Cooler load's served warm, image encode + splice and j
     cooler.vision = true;
     cooler.config.max_concurrent = @max(cooler.config.max_concurrent, 16);
     try cooler.load(dir);
-    var tower = @import("../vision.zig").VisionEncoder.init(a, cooler.config, &cooler.weights) catch |e| {
+    var tower = @import("../media_types.zig").VisionEncoder.init(a, cooler.config, &cooler.weights) catch |e| {
         cooler.discard();
         return e;
     };

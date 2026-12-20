@@ -10,7 +10,7 @@ const launch_state = @import("../runtime_state.zig");
 const model_mod = @import("../model.zig");
 const model_parse = @import("../model_parse.zig");
 const model_weights = @import("../model_weights.zig");
-const request_media = @import("../request_media.zig");
+const request_media = @import("../media_types.zig");
 const mtp_plan = @import("../mtp_plan.zig");
 const slot_admission = @import("../slot_admission.zig");
 const std = @import("std");
@@ -614,7 +614,7 @@ test "a 64 GB Mac at a declared 59,000 MB serves the 2.75 pack at kv8 to 262,144
         const advertised = bills_ledger.getEffectiveContextLength(&cfg);
         const bill = bills.prefillAdmissionBill(&cfg, null, 124_000, 32_000, kv8, false, null, .{ .mtp_on = true });
         const image_bill = request_media.visionEncodeBill(&cfg, &shot, &.{}, shot_rows).bytes;
-        errdefer std.debug.print("free {d} MB: advertised {d}; the 124K request needs {d} MB of {d} MB; the image encode needs {d} MB of {d} MB\n", .{ free_mb, advertised, bill.needed >> 20, bill.available >> 20, image_bill >> 20, request_media.visionEncodeAvailable(&cfg) >> 20 });
+        errdefer std.debug.print("free {d} MB: advertised {d}; the 124K request needs {d} MB of {d} MB; the image encode needs {d} MB of {d} MB\n", .{ free_mb, advertised, bill.needed >> 20, bill.available >> 20, image_bill >> 20, bills.visionEncodeAvailable(&cfg) >> 20 });
         try testing.expectEqual(bills.AdmissionVerdict.admit, bills.admissionVerdict(bill));
         try testing.expect(advertised >= 262_144);
         // The first chunk's width, asked with the headroom that admitted the request, on the pack's Cooler load: the
@@ -641,7 +641,7 @@ test "a 64 GB Mac at a declared 59,000 MB serves the 2.75 pack at kv8 to 262,144
             cfg.pinned_context = context;
             const whole = bills.prefillAdmissionBill(&cfg, null, context - 32_000, 32_000, kv8, false, null, .{ .mtp_on = true });
             try testing.expect(whole.fits());
-            try testing.expectEqual(@as(?request_media.MediaFault, null), request_media.towerFitFault(&cfg, &shot, &.{}, shot_rows, request_media.visionEncodeAvailable(&cfg)));
+            try testing.expectEqual(@as(?request_media.MediaFault, null), request_media.towerFitFault(&cfg, &shot, &.{}, shot_rows, bills.visionEncodeAvailable(&cfg)));
         }
         // The same verdict and the same figures at every reading.
         if (first) |f| {

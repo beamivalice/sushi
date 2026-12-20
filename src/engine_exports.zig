@@ -18,7 +18,7 @@ const billing_types = @import("billing/types.zig");
 const billing_ledger = @import("billing/ledger.zig");
 const static_bill = @import("billing/static_bill.zig");
 const streaming_budget = @import("billing/budget.zig");
-const request_media = @import("request_media.zig");
+const request_media = @import("media_types.zig");
 const runtime_state = @import("runtime_state.zig");
 const decode_constraints = @import("text/decode_constraints.zig");
 const model_mod = @import("model.zig");
@@ -26,7 +26,7 @@ const model_registry_mod = @import("model_registry.zig");
 const tokenizer_mod = @import("text/tokenizer.zig");
 const chat_mod = @import("chat.zig");
 const trunk = @import("trunk.zig");
-const vision_queue = @import("vision_queue.zig");
+const vision_queue = @import("media_types.zig");
 const metrics_mod = @import("metrics.zig");
 const offline_opts = @import("offline_opts.zig");
 const adaptive_serving = @import("adaptive_serving.zig");
@@ -91,7 +91,7 @@ pub fn applyServerDefaults(params_in: LoadParams) LoadParams {
             .refused_log = &bills.logPrefillRefusal,
         },
         .vision = .{
-            .encode_available = &request_media.visionEncodeAvailable,
+            .encode_available = &bills.visionEncodeAvailable,
             .image_decode = &request_media.decodeEncodedImage,
             .encode_bill = &request_media.visionEncodeBillBytes,
             .fit_fault = &request_media.towerFitFault,

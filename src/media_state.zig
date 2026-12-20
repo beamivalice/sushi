@@ -1,0 +1,162 @@
+//! Lightweight shared media state, refusal type, and vision hook signatures.
+//!
+//! Imports ONLY `std`, `shared_cell`, `log`, `model`, and `chat` so `shared_all.zig`,
+//! `scheduler/services.zig`, `server_state.zig`, `media.o`, `host.o`, `engine.o`, and `bento`
+//! never pull `request_media.zig`, `vision_queue.zig`, `scheduler/*`, or `stb`/`webp`.
+const std = @import("std");
+const shared_cell = @import("shared_cell.zig");
+const log = @import("log.zig");
+const model_mod = @import("model.zig");
+const chat_mod = @import("chat.zig");
+
+/// Most image decodes that run at once, and so most decoded images the host holds for one request.
+pub const decode_workers: usize = 8;
+
+/// Soft ceiling on decoded patch bytes held simultaneously inside one `ImageDecodeWindow`.
+pub const decode_window_max_bytes: u64 = 128 * 1024 * 1024;
+
+/// Maximum orphaned vision embedding arrays buffered for inference-thread teardown.
+pub const orphan_vision_cap: usize = 16;
+
+/// The `VisionEncodeRequest.error_name` of an encode whose bill no longer fits when its turn comes.
+pub const vision_headroom_error = "VisionHeadroomExceeded";
+
+/// The `VisionEncodeRequest.error_name` of an image whose file would not decode.
+pub const image_undecodable_error = "ImageUndecodable";
+
+/// The `VisionEncodeRequest.error_name` of an encode its `EncodeSteps.cancel` stopped.
+pub const encode_cancelled_error = "Cancelled";
+
+/// Process-wide ceiling on concurrent transient source decode bytes across all worker threads.
+pub const MAX_CONCURRENT_DECODE_BYTES: u64 = 512 * 1024 * 1024;
+
+/// Maximum concurrent `keyMedia` decode windows running before scheduler admission.
+pub const MAX_CONCURRENT_KEY_WINDOWS: usize = 2;
+
+/// Client-facing or server-side failure from multimodal validation or encoding.
+pub const MediaFault = struct {
+    server_error: bool = false,
+    buf: [640]u8 = undefined,
+    len: usize = 0,
+
+    pub fn init(server_error: bool, comptime fmt: []const u8, args: anytype) MediaFault {
+        var f: MediaFault = .{ .server_error = server_error };
+        f.len = (std.fmt.bufPrint(&f.buf, fmt, args) catch blk: {
+            log.warn("[media] a refusal of {d} bytes is past its {d}-byte store: the client reads its start\n", .{ std.fmt.count(fmt, args), f.buf.len });
+            break :blk @as([]u8, &f.buf);
+        }).len;
+        return f;
+    }
+
+    pub fn text(self: *const MediaFault) []const u8 {
+        return self.buf[0..self.len];
+    }
+
+    pub fn status(self: *const MediaFault) []const u8 {
+        return if (self.server_error) "500 Internal Server Error" else "400 Bad Request";
+    }
+
+    pub fn code(self: *const MediaFault) u16 {
+        return if (self.server_error) 500 else 400;
+    }
+
+    pub fn errorType(self: *const MediaFault) []const u8 {
+        return if (self.server_error) "server_error" else "invalid_request_error";
+    }
+};
+
+pub const MediaRefusal = MediaFault;
+
+pub const VisionEncodeAvailableFn = *const fn (config: *const model_mod.ModelConfig) u64;
+pub const VisionImageDecodeFn = *const fn (allocator: std.mem.Allocator, encoded: []const u8, config: *const model_mod.ModelConfig) ?chat_mod.ImageData;
+pub const VisionEncodeBillFn = *const fn (config: *const model_mod.ModelConfig, images: []const chat_mod.ImageData, videos: []const chat_mod.VideoData, rows: usize) u64;
+pub const VisionFitFaultFn = *const fn (config: *const model_mod.ModelConfig, images: []const chat_mod.ImageData, videos: []const chat_mod.VideoData, rows: usize, available: u64) ?MediaRefusal;
+
+/// Multimodal image decode and vision encode budget/fit hooks.
+pub const VisionHooks = struct {
+    encode_available: ?VisionEncodeAvailableFn = null,
+    image_decode: ?VisionImageDecodeFn = null,
+    encode_bill: ?VisionEncodeBillFn = null,
+    fit_fault: ?VisionFitFaultFn = null,
+
+    pub fn withDefaults(self: VisionHooks, defaults: VisionHooks) VisionHooks {
+        return .{
+            .encode_available = self.encode_available orelse defaults.encode_available,
+            .image_decode = self.image_decode orelse defaults.image_decode,
+            .encode_bill = self.encode_bill orelse defaults.encode_bill,
+            .fit_fault = self.fit_fault orelse defaults.fit_fault,
+        };
+    }
+};
+
+/// Process-wide concurrency and working-set byte gate for CPU image decoding.
+/// Keeps concurrent HTTP connection threads (before scheduler admission) and multi-worker
+/// decode windows from allocating multi-GiB RGBA/RGB buffers simultaneously.
+pub const DecodeGate = struct {
+    mu: std.Io.Mutex = .init,
+    cv: std.Io.Condition = .init,
+    active_workers: usize = 0,
+    active_bytes: u64 = 0,
+    peak_workers: usize = 0,
+    peak_bytes: u64 = 0,
+    max_workers: usize = decode_workers,
+    max_bytes: u64 = MAX_CONCURRENT_DECODE_BYTES,
+
+    pub fn acquire(self: *DecodeGate, bytes: u64) void {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        self.mu.lockUncancelable(io);
+        defer self.mu.unlock(io);
+        while (self.active_workers >= self.max_workers or
+            (self.active_workers > 0 and self.active_bytes +| bytes > self.max_bytes))
+        {
+            self.cv.waitUncancelable(io, &self.mu);
+        }
+        self.active_workers += 1;
+        self.active_bytes +|= bytes;
+        if (self.active_workers > self.peak_workers) self.peak_workers = self.active_workers;
+        if (self.active_bytes > self.peak_bytes) self.peak_bytes = self.active_bytes;
+    }
+
+    pub fn release(self: *DecodeGate, bytes: u64) void {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        self.mu.lockUncancelable(io);
+        self.active_workers -= 1;
+        self.active_bytes -|= bytes;
+        self.cv.broadcast(io);
+        self.mu.unlock(io);
+    }
+};
+
+pub const KeyWindowGate = struct {
+    mu: std.Io.Mutex = .init,
+    cv: std.Io.Condition = .init,
+    active: usize = 0,
+    max_active: usize = MAX_CONCURRENT_KEY_WINDOWS,
+
+    pub fn acquire(self: *KeyWindowGate) void {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        self.mu.lockUncancelable(io);
+        defer self.mu.unlock(io);
+        while (self.active >= self.max_active) self.cv.waitUncancelable(io, &self.mu);
+        self.active += 1;
+    }
+
+    pub fn release(self: *KeyWindowGate) void {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        self.mu.lockUncancelable(io);
+        self.active -= 1;
+        self.cv.broadcast(io);
+        self.mu.unlock(io);
+    }
+};
+
+pub const SharedState = struct {
+    media_decode_gate: DecodeGate = .{},
+    key_window_gate: KeyWindowGate = .{},
+};
+
+pub const state_cell = shared_cell.Shared(SharedState, "request_media_state", .{});
+
+pub inline fn shared() *SharedState {
+    return state_cell.get();
+}

@@ -1581,7 +1581,7 @@ test "ablation admission reserves extra workspace on the static ledger only for 
 test "a tower config without a vision block reserves the pixel-cap image, not a token budget it does not have" {
     const cfg_mod = @import("dsv41_config.zig");
     const common = @import("../vision_common.zig");
-    const request_media = @import("../request_media.zig");
+    const request_media = @import("../media_types.zig");
     const arch_media = @import("../arch/media.zig");
     const chat_mod = @import("../chat.zig");
     var cfg = arch_media.testConfig("deepseek_v41") orelse return error.SkipZigTest;

@@ -21,7 +21,7 @@ const model_registry = @import("../model_registry.zig");
 const pc = @import("../prefix_cache.zig");
 const sampler = @import("../sampler.zig");
 const scheduler = @import("../scheduler/state.zig");
-const vision_queue = @import("../vision_queue.zig");
+const vision_queue = @import("../media_types.zig");
 const static_bill = @import("../billing/static_bill.zig");
 const trunk = @import("../trunk.zig");
 

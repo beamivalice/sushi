@@ -29,7 +29,7 @@ const request_admission = @import("request_admission.zig");
 const request_ingress = @import("request_ingress.zig");
 const reply_stream = @import("reply_stream.zig");
 const stream_pump = @import("stream_pump.zig");
-const request_media = @import("request_media.zig");
+const request_media = @import("media_types.zig");
 const request_policy = @import("request_policy.zig");
 const io_util = @import("io_util.zig");
 const trunk = @import("trunk.zig");
@@ -5043,7 +5043,7 @@ test "a generation refusal reaches the client whole: the longest of each kind, i
     var forward: [@typeInfo(@FieldType(forward_refusal.Text, "buf")).array.len]u8 = @splat('f');
     forward[0] = '"';
     forward[1] = '\n';
-    var media: @import("vision_queue.zig").MediaRefusal = .{ .server_error = false };
+    var media: @import("media_state.zig").MediaRefusal = .{ .server_error = false };
     @memset(&media.buf, 'm');
     media.len = media.buf.len;
     const Kind = struct { err: anyerror, context: ?model_registry_mod.MemoryContextRefusal = null, forward: bool = false, media: bool = false };

@@ -7,6 +7,7 @@ pub const timeline = @import("timeline_trace.zig");
 pub const log = @import("log.zig");
 pub const io_util = @import("io_util.zig");
 pub const engram_backend = @import("engram_backend.zig");
+pub const media_backend = @import("media_backend.zig");
 pub const has_mistral5 = true;
 pub const mistral5_config = @import("mistral5/mistral5_config.zig");
 

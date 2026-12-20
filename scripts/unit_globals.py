@@ -25,6 +25,7 @@ DEFAULT_OWNERS = (
     "host",
     "engine",
     "engram",
+    "media",
     "cooler",
     "exl3",
     "qwen4",

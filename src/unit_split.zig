@@ -17,6 +17,7 @@ pub const Unit = enum {
     host,
     engine,
     engram,
+    media,
     cooler,
     exl3,
     qwen4,
@@ -92,3 +93,11 @@ pub const call_engram_extern: bool = units_enabled and current != .engram;
 
 /// True when this compile unit (`engram.o`) exports Engram C-ABI symbols.
 pub const export_engram: bool = units_enabled and current == .engram;
+
+/// True when this compile unit calls Media / Vision / VisionQueue via C-ABI `extern` symbols
+/// (`sushi_media_*`) instead of compiling `src/request_media.zig`, `src/vision.zig`, and
+/// `src/vision_queue.zig` locally.
+pub const call_media_extern: bool = units_enabled and current != .media;
+
+/// True when this compile unit (`media.o`) exports Media / Vision / VisionQueue C-ABI symbols.
+pub const export_media: bool = units_enabled and current == .media;

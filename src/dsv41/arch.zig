@@ -232,7 +232,7 @@ pub fn streamedResidentSplit(io: std.Io, allocator: std.mem.Allocator, model_dir
         model_dir,
         config_file.ofPtr(config).?.dspark.block > 0,
         config.has_vision,
-        @import("../vision_common.zig").shared().vision_bf16,
+        @import("../vision_common_types.zig").shared().vision_bf16,
         try config.tpSlicePlan(),
     );
 }
@@ -438,7 +438,7 @@ pub fn planRecord(xfm: Model, loaded_tower: ?*@import("../arch/media.zig").Tower
     else if (loaded_dsv41_tower) |t|
         (t.blocks.len > 0 and t.blocks[0].wqkv.q != null)
     else
-        !@import("../vision_common.zig").shared().vision_bf16;
+        !@import("../vision_common_types.zig").shared().vision_bf16;
     const max_patches: u64 = if (vision_tower_ready) @import("../arch/media.zig").maxImagePatches(media.preproc(&xfm.config)) else 0;
 
     const cooler_pipelines = @import("../arch/cooler_pipelines.zig");
@@ -581,7 +581,7 @@ pub const memory_bill = struct {
             catalog,
             want_stages,
             want_vision,
-            @import("../vision_common.zig").shared().vision_bf16,
+            @import("../vision_common_types.zig").shared().vision_bf16,
         );
     }
 };

@@ -5,7 +5,7 @@ const held_fixture = @import("../arch/held_fixture.zig");
 const contract = @import("../cooler_contract_test.zig");
 const step5_contract = @import("step5_contract.zig");
 const step5_state = @import("step5_state.zig");
-const VisionEncoder = @import("../vision.zig").VisionEncoder;
+const VisionEncoder = @import("../media_types.zig").VisionEncoder;
 
 pub const Profile = enum {
     bf16_openLight,

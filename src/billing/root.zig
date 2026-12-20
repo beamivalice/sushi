@@ -480,6 +480,11 @@ pub fn prefillHeadroomNow(config: *const model_mod.ModelConfig, staged_host: u64
     return bills_policy.headroomNow(config, staged_host).bound();
 }
 
+/// What `services.vision.encode_available` reads on the inference thread, right before an encode.
+pub fn visionEncodeAvailable(config: *const model_mod.ModelConfig) u64 {
+    return prefillHeadroomNow(config, 0);
+}
+
 /// What admission reads now (`admissionAvailableFor` over the live readings): the bill's width and the width the
 /// scheduler runs the request at (`requestPrefillChunkNow`) read this one number.
 pub fn admissionAvailableNow(config: *const model_mod.ModelConfig) u64 {

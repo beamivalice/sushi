@@ -14,6 +14,9 @@ const engram_store_types = @import("engram_store_types.zig");
 const engram_store_call = @import("engram_store_call.zig");
 const engram_call = @import("engram_call.zig");
 const engram_exports = @import("engram_exports.zig");
+const media_types = @import("media_types.zig");
+const media_call = @import("media_call.zig");
+const media_exports = @import("media_exports.zig");
 
 test "tp: firstLostError never falls through to foreign @errorFromInt and preserves unmapped names" {
     err_name.clearLast();
@@ -227,4 +230,49 @@ test "engram cross-unit ABI: verifySigs, layout parity, and Engram error name ma
     try std.testing.expectEqual(@as(usize, 16), rc.keys.len);
     try std.testing.expectEqual(@as(u32, 8), rc.wl);
     try std.testing.expectEqual(@as(u32, 0), rc.sl);
+}
+
+test "media cross-unit ABI: verifySigs, layout parity, and media/vision/WebP error name marshaling" {
+    comptime {
+        unit_call.verifySigs(media_call.Sigs, media_exports.fns);
+    }
+
+    // Every media/vision/WebP/request-field error returned across `media.o` must survive `err_name.toError` intact.
+    for ([_]struct { name: []const u8, err: anyerror }{
+        .{ .name = "ImageUndecodable", .err = error.ImageUndecodable },
+        .{ .name = "MediaLayoutUnsupported", .err = error.MediaLayoutUnsupported },
+        .{ .name = "MediaRefused", .err = error.MediaRefused },
+        .{ .name = "NoPatchGridEncoder", .err = error.NoPatchGridEncoder },
+        .{ .name = "NoVideoEncoder", .err = error.NoVideoEncoder },
+        .{ .name = "MissingVisionWeights", .err = error.MissingVisionWeights },
+        .{ .name = "UnexpectedQuantizeOutput", .err = error.UnexpectedQuantizeOutput },
+        .{ .name = "InvalidResampleCoefficients", .err = error.InvalidResampleCoefficients },
+        .{ .name = "InvalidImageDimensions", .err = error.InvalidImageDimensions },
+        .{ .name = "InvalidMessages", .err = error.InvalidMessages },
+        .{ .name = "MessageWrongShape", .err = error.MessageWrongShape },
+        .{ .name = "ContentWrongType", .err = error.ContentWrongType },
+        .{ .name = "Refused", .err = error.Refused },
+        .{ .name = "BufferTooSmall", .err = error.BufferTooSmall },
+        .{ .name = "CorruptBitstream", .err = error.CorruptBitstream },
+        .{ .name = "DimensionsTooLarge", .err = error.DimensionsTooLarge },
+        .{ .name = "Truncated", .err = error.Truncated },
+        .{ .name = "UnsupportedFormat", .err = error.UnsupportedFormat },
+    }) |tc| {
+        try std.testing.expectEqual(tc.err, err_name.toError(tc.name));
+    }
+
+    // Smoke-check value-type roundtrip through `media_types.WireMessages` & `skippedMedia` facade.
+    var wire = media_types.WireMessages.init(std.testing.allocator);
+    defer wire.deinit();
+    try std.testing.expectEqual(@as(?media_types.MediaFault, null), wire.media.refusal());
+
+    const blocks = [_]media_types.MediaBlock{
+        .{ .kind = .image, .rows = 4 },
+        .{ .kind = .video, .rows = 8 },
+    };
+    const skip = media_types.skippedMedia(&blocks, 5);
+    try std.testing.expectEqual(@as(usize, 1), skip.blocks);
+    try std.testing.expectEqual(@as(usize, 1), skip.images);
+    try std.testing.expectEqual(@as(usize, 0), skip.videos);
+    try std.testing.expectEqual(@as(usize, 4), skip.rows);
 }

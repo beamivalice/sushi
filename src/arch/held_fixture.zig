@@ -8,7 +8,7 @@ const bills_policy = @import("../billing/policy.zig");
 const arch_handle = @import("handle.zig");
 const arch_sched = @import("sched.zig");
 const contract = @import("../cooler_contract_test.zig");
-const VisionEncoder = @import("../vision.zig").VisionEncoder;
+const VisionEncoder = @import("../media_types.zig").VisionEncoder;
 
 const smp = std.heap.smp_allocator;
 

@@ -28,7 +28,7 @@ const spec_stats = @import("../spec_stats.zig");
 const static_bill = @import("../billing/static_bill.zig");
 const token_sink = @import("token_sink.zig");
 const trunk = @import("../trunk.zig");
-const vision_queue = @import("../vision_queue.zig");
+const vision_queue = @import("../media_types.zig");
 
 const LoadedModel = model_registry_mod.LoadedModel;
 const ModelConfig = model_mod.ModelConfig;

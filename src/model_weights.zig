@@ -445,10 +445,10 @@ pub fn indexedResidentSplitFromCatalog(catalog: *const CheckpointCatalog, stream
             size += expert_quant.rateGroupMetaBytes(classified.canonical, entry.shape[0]);
         }
         // A tower its arch requantizes at load (`media.quantGroupAtLoad`) is billed as the codes.
-        if (classified.role == .vision and !@import("vision_common.zig").shared().vision_bf16 and entry.ndim == 2) {
+        if (classified.role == .vision and !@import("vision_common_types.zig").shared().vision_bf16 and entry.ndim == 2) {
             const dims = [2]u64{ entry.shape[0], entry.shape[1] };
             if (towerQuantGroupAtLoad(classified.canonical, entry.wire_dtype == .bf16, &dims)) |group|
-                size = @import("vision_common.zig").quantizedHeldBytes(dims[0], dims[1], group, engine);
+                size = @import("vision_common_types.zig").quantizedHeldBytes(dims[0], dims[1], group, engine);
         }
         if (std.mem.eql(u8, classified.canonical, "language_model.lm_head.trellis")) stq_head = true;
         const bucket = switch (classified.role) {

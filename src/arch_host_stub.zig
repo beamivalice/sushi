@@ -15,7 +15,7 @@ pub const KVQuantConfig = @import("kv_quant.zig").KVQuantConfig;
 pub const SSMCacheEntry = @import("ssm_cache.zig").SSMCacheEntry;
 pub const disk_write_stats = @import("disk_write_stats.zig");
 pub const vision_common = @import("vision_common.zig");
-pub const request_media = @import("request_media.zig");
+pub const request_media = @import("media_types.zig");
 
 test "the stub declares exactly the names of the host" {
     const std = @import("std");

@@ -360,7 +360,7 @@ pub fn tryParseLaunchArgs(
                 },
                 .no_vision => out.no_vision = true,
                 .vision => out.vision = true,
-                .vision_bf16 => @import("vision_common.zig").shared().vision_bf16 = true,
+                .vision_bf16 => @import("vision_common_types.zig").shared().vision_bf16 = true,
                 .no_prevent_sleep => sleep_inhibit_mod.setEnabled(false),
                 .skip_mem_preflight => out.skip_mem_preflight = true,
                 .no_continue_after_thought => out.no_continue_after_thought = true,

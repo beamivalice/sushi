@@ -3002,7 +3002,7 @@ pub fn envelopeKeyForOffload(
         .has_mrope = cfg.mrope_section[0] != 0,
         .encode = if (tower) |t| .{
             .quantized = t.merger_fc1_q != null,
-            .bf16 = @import("../vision_common.zig").shared().vision_bf16,
+            .bf16 = @import("../vision_common_types.zig").shared().vision_bf16,
             .max_patches = max_patches,
             .depth = t.depth,
             .hidden = t.hidden,

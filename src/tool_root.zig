@@ -11,6 +11,7 @@ pub const unit_split = @import("unit_split.zig");
 pub const unit_call = @import("unit_call.zig");
 pub const engine_backend = @import("engine_backend.zig");
 pub const engram_backend = @import("engram_backend.zig");
+pub const media_backend = @import("media_backend.zig");
 pub const arch_registry_test = @import("arch/registry.zig");
 
 comptime {

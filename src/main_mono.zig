@@ -11,6 +11,7 @@ pub const unit_split = main_mod.unit_split;
 pub const unit_call = main_mod.unit_call;
 pub const engine_backend = @import("engine_backend.zig");
 pub const engram_backend = @import("engram_backend.zig");
+pub const media_backend = @import("media_backend.zig");
 pub const arch_registry_test = @import("arch/registry.zig");
 pub const std_options = main_mod.std_options;
 pub const VERSION = main_mod.VERSION;

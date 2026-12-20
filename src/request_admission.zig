@@ -24,7 +24,7 @@ const runtime_state = @import("runtime_state.zig");
 const slot_admission = @import("slot_admission.zig");
 const static_bill = @import("billing/static_bill.zig");
 const trunk = @import("trunk.zig");
-const vision_queue = @import("vision_queue.zig");
+const vision_queue = @import("media_types.zig");
 
 const LoadedModel = model_registry_mod.LoadedModel;
 

@@ -1,6 +1,5 @@
 const std = @import("std");
 const builtin = @import("builtin");
-const shared_cell = @import("shared_cell.zig");
 const test_note = @import("test_note.zig");
 const fx = @import("request_media_fixtures_test.zig");
 const tokenizer_mod = @import("text/tokenizer.zig");
@@ -13,34 +12,27 @@ const prefix_cache_mod = @import("prefix_cache.zig");
 const tokenize_cache_mod = @import("text/tokenize_cache.zig");
 const vision_queue = @import("vision_queue.zig");
 const model_load_settings = @import("model_load/settings.zig");
-const model_registry_mod = @import("model_registry.zig");
 const model_settings = @import("model_settings.zig");
 const request_parse = @import("request_parse.zig");
 const request_fields = @import("request_fields.zig");
 const json_text = @import("text/json_text.zig");
 const bills_refusal = @import("billing/refusal.zig");
+const ms = @import("media_state.zig");
+const mt = @import("media_types.zig");
 const stb = @import("stb");
 const webp = @import("webp");
 const expectError = @import("test_expect.zig").expectError;
 const Tokenizer = tokenizer_mod.Tokenizer;
-const LoadedModel = model_registry_mod.LoadedModel;
 const testing = std.testing;
-const prefillHeadroomNow = @import("billing/root.zig").prefillHeadroomNow;
 
 /// Where a request body keeps the message a media fault belongs to
 /// (`messages[3]`, `input[1]`).
-pub const WirePos = struct { list: []const u8, index: usize };
+pub const WirePos = mt.WirePos;
 
-pub const WireVocab = enum { openai, anthropic };
+pub const WireVocab = mt.WireVocab;
 
 /// One message's content array read in order.
-pub const ReadContent = struct {
-    text: []const u8 = "",
-    images: ?[]const chat_mod.ImageData = null,
-    videos: ?[]const chat_mod.VideoData = null,
-    audio: ?[]const chat_mod.AudioData = null,
-    media_parts: ?[]const chat_mod.MediaPart = null,
-};
+pub const ReadContent = mt.ReadContent;
 
 /// An Anthropic image block's source as a URL the decoder reads: base64 as a
 /// data URL, a `url` source as given. Caller frees.
@@ -293,8 +285,8 @@ pub fn towerFitFault(config: *const model_mod.ModelConfig, images: []const chat_
 }
 
 // 8x8 solid PNGs: red and blue.
-pub const test_png_red = "iVBORw0KGgoAAAANSUhEUgAAAAgAAAAICAIAAABLbSncAAAAEUlEQVR42mP4z8CAFTEMLQkAKP8/wc53yE8AAAAASUVORK5CYII=";
-pub const test_png_blue = "iVBORw0KGgoAAAANSUhEUgAAAAgAAAAICAIAAABLbSncAAAAEElEQVR42mNgYPiPAw0pCQCpcD/B/MtF/AAAAABJRU5ErkJggg==";
+pub const test_png_red = mt.test_png_red;
+pub const test_png_blue = mt.test_png_blue;
 
 pub fn testOpenAiWire(body: []const u8) !struct { parsed: std.json.Parsed(std.json.Value), wire: WireMessages } {
     // The processor is the arch's: a build without it cannot decode these images.
@@ -719,15 +711,9 @@ test "only a streamed load whose tower is off by default names --vision in its m
 
 /// A named refusal of a request's media: the status and the text the
 /// surface's error sender ships.
-pub const MediaFault = @import("scheduler/services.zig").MediaFault;
-
-pub fn imageDecodeFault(pos: WirePos, reason: []const u8) MediaFault {
-    return MediaFault.init(false, "{s}[{d}]: image could not be decoded: {s}", .{ pos.list, pos.index, reason });
-}
-
-pub fn imageCountFault(n_images: usize) MediaFault {
-    return MediaFault.init(false, "the request carries {d} images; at most {d} are accepted", .{ n_images, chat_mod.MAX_REQUEST_IMAGES });
-}
+pub const MediaFault = ms.MediaFault;
+pub const imageDecodeFault = mt.imageDecodeFault;
+pub const imageCountFault = mt.imageCountFault;
 
 inline fn base64ValidMask16(v: @Vector(16, u8)) @Vector(16, u1) {
     const V16 = @Vector(16, u8);
@@ -794,12 +780,9 @@ pub fn decodeImageUrlInto(allocator: std.mem.Allocator, list: *std.ArrayList(cha
     return appendImageUrlContentWithReason(allocator, list, url, .auto, vp);
 }
 
-pub const ImageDetailParse = union(enum) {
-    ok: chat_mod.ImageDetail,
-    invalid: []const u8,
-};
+pub const ImageDetailParse = mt.ImageDetailParse;
 
-pub const invalid_image_detail_reason = "image_url.detail must be \"low\", \"high\", or \"auto\"";
+pub const invalid_image_detail_reason = mt.invalid_image_detail_reason;
 
 pub fn parseImageDetail(val: ?std.json.Value) ImageDetailParse {
     const v = val orelse return .{ .ok = .auto };
@@ -830,18 +813,7 @@ pub fn openAiImageUrl(part: std.json.Value) ?[]const u8 {
 
 /// Every message's images and videos in the order the template renders their
 /// placeholders: message order, each message's own order within a kind.
-const FlatMedia = struct {
-    images: []chat_mod.ImageData,
-    videos: []chat_mod.VideoData,
-    order: []chat_mod.MediaPart.Kind,
-    has_audio: bool,
-
-    pub fn deinit(self: *FlatMedia, allocator: std.mem.Allocator) void {
-        allocator.free(self.images);
-        allocator.free(self.videos);
-        allocator.free(self.order);
-    }
-};
+const FlatMedia = mt.FlatMedia;
 
 pub fn flattenMedia(allocator: std.mem.Allocator, messages: []const chat_mod.Message) !FlatMedia {
     var n_images: usize = 0;
@@ -914,14 +886,14 @@ fn mediaKindRefusal(messages: []const chat_mod.Message, flat: FlatMedia, has_tow
 /// GPU bytes a request's media encode peaks at: the largest block's tower scratch
 /// (a video's block is one temporal group, `forwardVideo` evaluates each alone),
 /// every block's f32 pixels, and three bf16 copies of the soft-token rows.
-pub fn visionEncodeBill(config: *const model_mod.ModelConfig, images: []const chat_mod.ImageData, videos: []const chat_mod.VideoData, rows: usize) struct { bytes: u64, largest_group_patches: u64 } {
+pub fn visionEncodeBill(config: *const model_mod.ModelConfig, images: []const chat_mod.ImageData, videos: []const chat_mod.VideoData, rows: usize) mt.EncodeBill {
     const in = mediaInputs(config, images, videos);
     return .{ .bytes = arch_media.encodeBillFor(config, in.worst, in.input_bytes, rows), .largest_group_patches = in.worst };
 }
 
 /// The largest block's patches, and every block's f32 pixels as the host holds them for the encode (decoded, whatever
 /// the request sent).
-pub fn mediaInputs(config: *const model_mod.ModelConfig, images: []const chat_mod.ImageData, videos: []const chat_mod.VideoData) struct { worst: u64, input_bytes: u64 } {
+pub fn mediaInputs(config: *const model_mod.ModelConfig, images: []const chat_mod.ImageData, videos: []const chat_mod.VideoData) mt.MediaInputs {
     var worst: u64 = 0;
     var input_bytes: u64 = 0;
     const patch_bytes: u64 = 3 * @as(u64, config.qv_temporal_patch) * config.qv_patch * config.qv_patch * 4;
@@ -942,24 +914,10 @@ pub fn visionEncodeBillBytes(config: *const model_mod.ModelConfig, images: []con
     return visionEncodeBill(config, images, videos, rows).bytes;
 }
 
-/// What `services.vision.encode_available` reads on the inference thread, right before an encode.
-pub fn visionEncodeAvailable(config: *const model_mod.ModelConfig) u64 {
-    return prefillHeadroomNow(config, 0);
-}
-
 /// One media block of the expanded prompt, in prompt order.
 const PlacedMedia = chat_mod.PlacedMedia;
 
-const MediaPlacement = struct {
-    ids: []u32,
-    items: []PlacedMedia,
-    rows: usize,
-
-    pub fn deinit(self: *MediaPlacement, allocator: std.mem.Allocator) void {
-        allocator.free(self.ids);
-        allocator.free(self.items);
-    }
-};
+const MediaPlacement = mt.MediaPlacement;
 
 /// How many image / video placeholders the rendered prompt holds: one pad
 /// token per block, which `placeMedia` expands.
@@ -1234,28 +1192,15 @@ fn keyMedia(
 
 /// What a request's media hands its slot. Whatever the slot has not taken is
 /// freed by `deinit`.
-pub const PreparedMedia = struct {
-    deferred: ?*vision_queue.DeferredMedia = null,
-    chain: []const prefix_cache_mod.MediaSpan = &.{},
-    /// Lazy expanded tile payloads borrowed by `deferred.images` (kept alive until `ArmedRequest.deinit`).
-    owned_tiles: [][]u8 = &.{},
+pub const PreparedMedia = mt.PreparedMedia;
 
-    pub fn deinit(self: *PreparedMedia, allocator: std.mem.Allocator) void {
-        if (self.deferred) |d| d.deinit();
-        for (self.owned_tiles) |b| allocator.free(b);
-        allocator.free(self.owned_tiles);
-        allocator.free(self.chain);
-        self.* = .{};
-    }
-};
-
-const MediaOutcome = union(enum) { ready: PreparedMedia, refused: MediaFault };
+const MediaOutcome = mt.MediaOutcome;
 
 /// The CPU half of `prepareRequestMedia`: the request-shape refusals and the placeholder
 /// expansion, so count_tokens counts the rows a prefill would hold without running the tower.
-pub fn placeRequestMedia(allocator: std.mem.Allocator, lm: *LoadedModel, messages: []const chat_mod.Message, flat: FlatMedia, ids: []const u32) !union(enum) { placed: MediaPlacement, refused: MediaFault } {
-    const config = lm.config.?;
-    if (mediaKindRefusal(messages, flat, lm.vision_encoder != null, streamedTowerOffByDefault(config))) |fault| return .{ .refused = fault };
+pub fn placeRequestMediaTarget(allocator: std.mem.Allocator, target: mt.MediaTarget, messages: []const chat_mod.Message, flat: FlatMedia, ids: []const u32) !mt.PlaceOutcome {
+    const config = target.config;
+    if (mediaKindRefusal(messages, flat, target.has_vision_encoder, streamedTowerOffByDefault(config))) |fault| return .{ .refused = fault };
     const found = countMediaPlaceholders(ids, config);
     const shared_placeholder = config.video_token_id == 0 and flat.videos.len > 0 and arch_media.hasVideo(visionPreprocFromConfig(config));
     const counts_match = if (shared_placeholder)
@@ -1266,11 +1211,15 @@ pub fn placeRequestMedia(allocator: std.mem.Allocator, lm: *LoadedModel, message
         return .{ .refused = MediaFault.init(false, "the rendered prompt holds {d} image and {d} video placeholders for {d} images and {d} videos (media in a system message, or placeholder text in the content)", .{ found.images, found.videos, flat.images.len, flat.videos.len }) };
     }
     if (pastPlanRefusal(config, flat.images)) |fault| return .{ .refused = fault };
-    const placed = placeMedia(allocator, ids, config, flat.images, flat.videos, flat.order, lm.tokenizer.?) catch |err| switch (err) {
+    const placed = placeMedia(allocator, ids, config, flat.images, flat.videos, flat.order, target.tokenizer.?) catch |err| switch (err) {
         error.MediaLayoutUnsupported => return .{ .refused = MediaFault.init(false, "this model's vision tower cannot place images inside a conversation", .{}) },
         else => return err,
     };
     return .{ .placed = placed };
+}
+
+pub fn placeRequestMedia(allocator: std.mem.Allocator, lm: anytype, messages: []const chat_mod.Message, flat: FlatMedia, ids: []const u32) !mt.PlaceOutcome {
+    return placeRequestMediaTarget(allocator, mt.MediaTarget.from(lm), messages, flat, ids);
 }
 
 /// An image past the most patches the arch's encode is planned for (`arch_media.imagePastPlan`), refused by name.
@@ -1284,9 +1233,9 @@ pub fn pastPlanRefusal(config: *const model_mod.ModelConfig, images: []const cha
 /// what cannot be served and key it for the prefix cache. The slot encodes it
 /// once the prefix restore says which blocks it still needs. On `.ready`,
 /// `ids` holds the expanded prompt.
-pub fn prepareRequestMedia(
+pub fn prepareRequestMediaTarget(
     allocator: std.mem.Allocator,
-    lm: *LoadedModel,
+    target: mt.MediaTarget,
     messages: []const chat_mod.Message,
     ids: *[]u32,
     ctx_limit: usize,
@@ -1294,8 +1243,8 @@ pub fn prepareRequestMedia(
     var flat = try flattenMedia(allocator, messages);
     defer flat.deinit(allocator);
     if (flat.images.len == 0 and flat.videos.len == 0 and !flat.has_audio) return .{ .ready = .{} };
-    const config = lm.config.?;
-    var placed = switch (try placeRequestMedia(allocator, lm, messages, flat, ids.*)) {
+    const config = target.config;
+    var placed = switch (try placeRequestMediaTarget(allocator, target, messages, flat, ids.*)) {
         .placed => |p| p,
         .refused => |fault| return .{ .refused = fault },
     };
@@ -1346,6 +1295,16 @@ pub fn prepareRequestMedia(
     ids.* = placed.ids;
     placed.ids = placed.ids[0..0];
     return .{ .ready = ready };
+}
+
+pub fn prepareRequestMedia(
+    allocator: std.mem.Allocator,
+    lm: anytype,
+    messages: []const chat_mod.Message,
+    ids: *[]u32,
+    ctx_limit: usize,
+) !MediaOutcome {
+    return prepareRequestMediaTarget(allocator, mt.MediaTarget.from(lm), messages, ids, ctx_limit);
 }
 
 /// Image decode time this connection thread has spent since the last request took it.
@@ -1516,81 +1475,18 @@ const SUSHI_VIDEO_ERR_FRAME_TOO_LARGE: i32 = -3;
 const SUSHI_VIDEO_ERR_PIXEL_BUDGET: i32 = -4;
 
 /// Process-wide ceiling on concurrent transient source decode bytes across all worker threads.
-pub const MAX_CONCURRENT_DECODE_BYTES: u64 = 512 * 1024 * 1024;
+pub const MAX_CONCURRENT_DECODE_BYTES = ms.MAX_CONCURRENT_DECODE_BYTES;
 
 /// Maximum concurrent `keyMedia` decode windows running before scheduler admission.
-pub const MAX_CONCURRENT_KEY_WINDOWS: usize = 2;
+pub const MAX_CONCURRENT_KEY_WINDOWS = ms.MAX_CONCURRENT_KEY_WINDOWS;
 
 const image_oversize_reason = "image dimensions exceed the 16384 px / 64 MP limit";
 
-/// Process-wide concurrency and working-set byte gate for CPU image decoding.
-/// Keeps concurrent HTTP connection threads (before scheduler admission) and multi-worker
-/// decode windows from allocating multi-GiB RGBA/RGB buffers simultaneously.
-pub const DecodeGate = struct {
-    mu: std.Io.Mutex = .init,
-    cv: std.Io.Condition = .init,
-    active_workers: usize = 0,
-    active_bytes: u64 = 0,
-    peak_workers: usize = 0,
-    peak_bytes: u64 = 0,
-    max_workers: usize = vision_queue.decode_workers,
-    max_bytes: u64 = MAX_CONCURRENT_DECODE_BYTES,
-
-    pub fn acquire(self: *DecodeGate, bytes: u64) void {
-        const io = std.Io.Threaded.global_single_threaded.io();
-        self.mu.lockUncancelable(io);
-        defer self.mu.unlock(io);
-        while (self.active_workers >= self.max_workers or
-            (self.active_workers > 0 and self.active_bytes +| bytes > self.max_bytes))
-        {
-            self.cv.waitUncancelable(io, &self.mu);
-        }
-        self.active_workers += 1;
-        self.active_bytes +|= bytes;
-        if (self.active_workers > self.peak_workers) self.peak_workers = self.active_workers;
-        if (self.active_bytes > self.peak_bytes) self.peak_bytes = self.active_bytes;
-    }
-
-    pub fn release(self: *DecodeGate, bytes: u64) void {
-        const io = std.Io.Threaded.global_single_threaded.io();
-        self.mu.lockUncancelable(io);
-        self.active_workers -= 1;
-        self.active_bytes -|= bytes;
-        self.cv.broadcast(io);
-        self.mu.unlock(io);
-    }
-};
-
-const KeyWindowGate = struct {
-    mu: std.Io.Mutex = .init,
-    cv: std.Io.Condition = .init,
-    active: usize = 0,
-    max_active: usize = MAX_CONCURRENT_KEY_WINDOWS,
-
-    fn acquire(self: *KeyWindowGate) void {
-        const io = std.Io.Threaded.global_single_threaded.io();
-        self.mu.lockUncancelable(io);
-        defer self.mu.unlock(io);
-        while (self.active >= self.max_active) self.cv.waitUncancelable(io, &self.mu);
-        self.active += 1;
-    }
-
-    fn release(self: *KeyWindowGate) void {
-        const io = std.Io.Threaded.global_single_threaded.io();
-        self.mu.lockUncancelable(io);
-        self.active -= 1;
-        self.cv.broadcast(io);
-        self.mu.unlock(io);
-    }
-};
-
-pub const SharedState = struct {
-    media_decode_gate: DecodeGate = .{},
-    key_window_gate: KeyWindowGate = .{},
-};
-pub const state_cell = shared_cell.Shared(SharedState, "request_media_state", .{});
+pub const DecodeGate = ms.DecodeGate;
+pub const SharedState = ms.SharedState;
+pub const state_cell = ms.state_cell;
 inline fn shared() *SharedState {
-    return state_cell.get();
+    return ms.shared();
 }
 
 const ImageCodec = enum { stb, webp };
@@ -1743,14 +1639,6 @@ fn parseImageUrlContentResult(allocator: std.mem.Allocator, url: []const u8, vp:
     return .unreadable;
 }
 
-/// The one heap buffer every decoded media entry carries. `ImageData` and
-/// `VideoData` spell it `pixels`, `AudioData` spells it `samples`; a fourth
-/// modality that spells it something else fails to COMPILE here rather than
-/// leaking quietly.
-inline fn mediaBuffer(item: anytype) []const u8 {
-    return if (@hasField(@TypeOf(item), "pixels")) item.pixels else item.samples;
-}
-
 fn isDecodedImageMime(mime: []const u8) bool {
     return std.mem.startsWith(u8, mime, "data:image/") and !std.mem.eql(u8, mime, "data:image/x-mlx-pixels");
 }
@@ -1815,37 +1703,7 @@ fn imageUrlContentResult(allocator: std.mem.Allocator, url: []const u8, vp: chat
 /// One modality's decoded entries, grouped per message. Slots are INDICES, not
 /// pointers: opening another slot may grow the backing list and move every
 /// `ArrayList` header, while the buffers those headers point at stay put.
-fn MediaBag(comptime T: type) type {
-    return struct {
-        const Self = @This();
-        lists: std.ArrayList(std.ArrayList(T)) = .empty,
-
-        fn open(self: *Self, allocator: std.mem.Allocator) !usize {
-            try self.lists.append(allocator, .empty);
-            return self.lists.items.len - 1;
-        }
-
-        fn at(self: *Self, slot: usize) *std.ArrayList(T) {
-            return &self.lists.items[slot];
-        }
-
-        /// Borrowed view for a `chat_mod.Message` field. Null when nothing
-        /// decoded, so a message with no media keeps a null field rather than
-        /// an empty slice (every downstream reader tests the optional).
-        fn slice(self: *Self, slot: usize) ?[]const T {
-            const l = self.lists.items[slot];
-            return if (l.items.len == 0) null else l.items;
-        }
-
-        fn deinit(self: *Self, allocator: std.mem.Allocator) void {
-            for (self.lists.items) |*l| {
-                for (l.items) |item| allocator.free(mediaBuffer(item));
-                l.deinit(allocator);
-            }
-            self.lists.deinit(allocator);
-        }
-    };
-}
+const MediaBag = mt.MediaBag;
 
 /// Every image / video / audio buffer decoded out of ONE request body, owned in
 /// ONE place.
@@ -3437,27 +3295,11 @@ test "a media request whose prompt holds a placeholder id its media did not put 
     cfg.qv_merge = 2;
     cfg.image_token_id = 9;
     cfg.video_token_id = 8;
-    var entry = model_registry_mod.LoadedModel{
-        .allocator = std.testing.allocator,
-        .id = "m",
-        .path = "",
-        .bytes_on_disk = 0,
-        .arch_hint = .static(""),
+    var entry = mt.MediaTarget{
         .config = &cfg,
-        .weights = null,
-        .handle = null,
         .tokenizer = null,
-        .chat_config = null,
         // Only its presence is read: placement refuses before any encode.
-        .vision_encoder = @ptrFromInt(0x1000),
-        .drafter_path = "",
-        .drafter_block_size = 0,
-        .prefix_cache = null,
-        .refcount = std.atomic.Value(u32).init(0),
-        .last_used_ns = 0,
-        .bytes_resident = 0,
-        .state = .ready,
-        .error_name = null,
+        .has_vision_encoder = true,
     };
     const images = [_]chat_mod.ImageData{testGridImage(4, 4, "a")};
     const messages = [_]chat_mod.Message{.{ .role = "user", .content = "what is this", .images = &images }};
@@ -3490,26 +3332,10 @@ test "deepseek_v41: the image token spelled in a text-only prompt is text, with 
     // only attached media make an id a placeholder, and this arch serves none.
     var cfg = model_mod.ModelConfig{ .model_type = "deepseek_v41" };
     cfg.image_token_id = 129264;
-    var entry = model_registry_mod.LoadedModel{
-        .allocator = std.testing.allocator,
-        .id = "m",
-        .path = "",
-        .bytes_on_disk = 0,
-        .arch_hint = .static("deepseek_v41"),
+    var entry = mt.MediaTarget{
         .config = &cfg,
-        .weights = null,
-        .handle = null,
         .tokenizer = null,
-        .chat_config = null,
-        .vision_encoder = null,
-        .drafter_path = "",
-        .drafter_block_size = 0,
-        .prefix_cache = null,
-        .refcount = std.atomic.Value(u32).init(0),
-        .last_used_ns = 0,
-        .bytes_resident = 0,
-        .state = .ready,
-        .error_name = null,
+        .has_vision_encoder = false,
     };
     const messages = [_]chat_mod.Message{.{ .role = "user", .content = "the token <｜deepseek_image｜> is reserved" }};
     var ids = try std.testing.allocator.dupe(u32, &.{ 0, 128803, 5, 129264, 6, 128804 });
@@ -4198,26 +4024,10 @@ test "Step-5 vision serving: crops + delimiters expand into lazy tiles, detail l
     try readOpenAiMessages(&wire, parsed.value.object.get("messages").?.array.items, vp);
     try std.testing.expect(wire.media.refusal() == null);
 
-    var entry = model_registry_mod.LoadedModel{
-        .allocator = a,
-        .id = "step5",
-        .path = "",
-        .bytes_on_disk = 0,
-        .arch_hint = .static("step5_vl"),
+    var entry = mt.MediaTarget{
         .config = &cfg,
-        .weights = null,
-        .handle = null,
         .tokenizer = &tok,
-        .chat_config = null,
-        .vision_encoder = @ptrFromInt(0x1000),
-        .drafter_path = "",
-        .drafter_block_size = 0,
-        .prefix_cache = null,
-        .refcount = std.atomic.Value(u32).init(0),
-        .last_used_ns = 0,
-        .bytes_resident = 0,
-        .state = .ready,
-        .error_name = null,
+        .has_vision_encoder = true,
     };
 
     const img_tok = cfg.image_token_id;
@@ -4354,26 +4164,10 @@ test "Step-5 video_url: frames array and inline AVFoundation MP4 expand, bill, a
         try tok.special_tokens.ensureUnusedCapacity(1);
         tok.special_tokens.putAssumeCapacity(key, sp[1]);
     }
-    var entry = model_registry_mod.LoadedModel{
-        .allocator = a,
-        .id = "step5",
-        .path = "",
-        .bytes_on_disk = 0,
-        .arch_hint = .static("step5_vl"),
+    var entry = mt.MediaTarget{
         .config = &cfg,
-        .weights = null,
-        .handle = null,
         .tokenizer = &tok,
-        .chat_config = null,
-        .vision_encoder = @ptrFromInt(0x1000),
-        .drafter_path = "",
-        .drafter_block_size = 0,
-        .prefix_cache = null,
-        .refcount = std.atomic.Value(u32).init(0),
-        .last_used_ns = 0,
-        .bytes_resident = 0,
-        .state = .ready,
-        .error_name = null,
+        .has_vision_encoder = true,
     };
     const img_tok = cfg.image_token_id;
 

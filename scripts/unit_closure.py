@@ -33,6 +33,7 @@ NAMED_MODULES = {
     "sushi_mxfp8": "src/bento/codecs/mxfp8.zig",
     "sushi_bento": "src/bento/root.zig",
     "bento_host": "src/bento_host.zig",
+    "webp": "src/webp/unit.zig",
 }
 
 # Leaf utilities safe to share across units.
@@ -193,6 +194,19 @@ ENGRAM_IMPL_FILES = (
     "src/engram_unit.zig",
 )
 
+MEDIA_IMPL_FILES = (
+    "src/request_media.zig",
+    "src/vision.zig",
+    "src/vision_queue.zig",
+    "src/media_exports.zig",
+    "src/media_backend.zig",
+    "src/media_unit.zig",
+)
+
+
+def _is_webp_impl(path):
+    return path.startswith("src/webp/")
+
 
 def _make_arch_allow(arch):
     other_arches = tuple(f"src/{a}/" for a in ALL_ARCH_FOLDERS if a != arch)
@@ -203,7 +217,7 @@ def _make_arch_allow(arch):
             return True
         if path == "src/arch/registry.zig":
             return False
-        if path in ENGRAM_IMPL_FILES:
+        if path in ENGRAM_IMPL_FILES or path in MEDIA_IMPL_FILES or _is_webp_impl(path):
             return False
         if path.startswith(other_arches) or path.startswith(other_kernels):
             return False
@@ -325,6 +339,24 @@ def _make_bento_arch_allow(arch):
 def _allow_engram(path):
     if path in COMMON_LEAVES:
         return True
+    if path in MEDIA_IMPL_FILES or path == "src/vision_common.zig" or _is_webp_impl(path):
+        return False
+    if path == "src/arch/registry.zig":
+        return False
+    if path.startswith(ARCH_PREFIXES) or path.startswith(ARCH_KERNEL_PREFIXES):
+        return False
+    if _matches_any(path, HOST_ONLY_PREFIXES):
+        return False
+    if path == "src/scheduler.zig" or path.startswith("src/scheduler/"):
+        return False
+    return True
+
+
+def _allow_media(path):
+    if path in COMMON_LEAVES:
+        return True
+    if path in ENGRAM_IMPL_FILES:
+        return False
     if path == "src/arch/registry.zig":
         return False
     if path.startswith(ARCH_PREFIXES) or path.startswith(ARCH_KERNEL_PREFIXES):
@@ -339,7 +371,7 @@ def _allow_engram(path):
 def _allow_engine(path):
     if path in COMMON_LEAVES:
         return True
-    if path in ENGRAM_IMPL_FILES:
+    if path in ENGRAM_IMPL_FILES or path in MEDIA_IMPL_FILES or path == "src/vision_common.zig" or _is_webp_impl(path):
         return False
     if path.startswith(ARCH_PREFIXES) or path.startswith(ARCH_KERNEL_PREFIXES):
         return False
@@ -349,7 +381,7 @@ def _allow_engine(path):
 
 
 def _allow_host(path):
-    if path in ENGRAM_IMPL_FILES:
+    if path in ENGRAM_IMPL_FILES or path in MEDIA_IMPL_FILES or path == "src/vision_common.zig" or _is_webp_impl(path):
         return False
     if path.startswith(ARCH_PREFIXES) or path.startswith(ARCH_KERNEL_PREFIXES):
         return False
@@ -442,6 +474,11 @@ UNITS = {
         "allow": _allow_engram,
         "target_note": "isolated engram + engram_store unit (Wave 3A)",
     },
+    "media": {
+        "root": "src/media_unit.zig",
+        "allow": _allow_media,
+        "target_note": "isolated media + vision + vision_queue + webp unit (Wave 3B)",
+    },
     "engine": {
         "root": "src/engine_unit.zig",
         "allow": _allow_engine,
@@ -471,6 +508,7 @@ UNIT_ORDER = (
     "bento_step5",
     "bento_mistral5",
     "engram",
+    "media",
     "engine",
     "host",
 )

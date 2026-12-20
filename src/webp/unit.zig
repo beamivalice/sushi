@@ -4,8 +4,15 @@
 //! mutable globals and zero public dynamic-library symbol leakage.
 const std = @import("std");
 const root = @import("root.zig");
+const abi = @import("abi.zig");
 
 pub const sushi_unit = .webp;
+
+pub const Info = abi.Info;
+pub const Dims = abi.Dims;
+pub const getInfo = abi.getInfo;
+pub const decodeRgbInto = abi.decodeRgbInto;
+pub const decodeRgbaInto = abi.decodeRgbaInto;
 
 fn webpGetInfo(
     data_ptr: [*]const u8,
@@ -54,8 +61,12 @@ fn webpDecodeRgbaInto(
     return true;
 }
 
-comptime {
+pub fn exportAll() void {
     @export(&webpGetInfo, .{ .name = "sushi_webp_get_info", .visibility = .hidden });
     @export(&webpDecodeRgbInto, .{ .name = "sushi_webp_decode_rgb_into", .visibility = .hidden });
     @export(&webpDecodeRgbaInto, .{ .name = "sushi_webp_decode_rgba_into", .visibility = .hidden });
+}
+
+comptime {
+    if (@This() == @import("root")) exportAll();
 }

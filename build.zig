@@ -35,7 +35,7 @@ pub fn build(b: *std.Build) void {
     const optimize = b.standardOptimizeOption(.{});
     const strip_opt = b.option(bool, "strip", "Strip DWARF debug info (default: true for ReleaseFast/ReleaseSmall, false for Debug/ReleaseSafe)");
     const strip = resolveStrip(strip_opt, optimize);
-    const units_opt = b.option(bool, "units", "Compile host, engine, engram, cooler, exl3, per-arch, and bento as separate parallel compilation units") orelse (target.result.os.tag == .macos);
+    const units_opt = b.option(bool, "units", "Compile host, engine, engram, media, cooler, exl3, per-arch, and bento as separate parallel compilation units") orelse (target.result.os.tag == .macos);
 
     const macos_sdk = deps.resolveMacosSdk(b, target);
     const macos_sdk_frameworks: ?[]const u8 = if (macos_sdk) |sdk| b.fmt("{s}/System/Library/Frameworks", .{sdk}) else null;
@@ -166,7 +166,7 @@ pub fn build(b: *std.Build) void {
         break :blk b.addObject(.{ .name = "metallib_resolve", .root_module = mr_mod });
     } else null;
 
-    const units_step = b.step("units", "Compile host, engine, engram, cooler, exl3, per-arch, bento, and metallib_resolve `.o` units (-Dunits=true) without linking");
+    const units_step = b.step("units", "Compile host, engine, engram, media, cooler, exl3, per-arch, bento, and metallib_resolve `.o` units (-Dunits=true) without linking");
     if (shared_units) |su| {
         installSharedUnits(b, units_step, su);
         if (metallib_resolve_obj) |mr| {
@@ -199,11 +199,12 @@ pub fn build(b: *std.Build) void {
             .link_libc = true,
             .imports = link_imports,
         });
-        attachEngineDepsWithShim(b, link_mod, webp_obj, tp_shim_mod, target, macos_sdk, macos_sdk_frameworks);
+        attachEngineDepsWithShim(b, link_mod, null, tp_shim_mod, target, macos_sdk, macos_sdk_frameworks);
         const su = shared_units.?;
         link_mod.addObject(su.host);
         link_mod.addObject(su.engine);
         link_mod.addObject(su.engram);
+        link_mod.addObject(su.media);
         link_mod.addObject(su.cooler);
         link_mod.addObject(su.exl3);
         link_mod.addObject(metallib_resolve_obj.?);
@@ -290,10 +291,11 @@ pub fn build(b: *std.Build) void {
                 .link_libc = true,
                 .imports = dylib_imports,
             });
-            attachEngineDepsWithShim(b, m, webp_obj, tp_shim_mod, target, macos_sdk, macos_sdk_frameworks);
+            attachEngineDepsWithShim(b, m, null, tp_shim_mod, target, macos_sdk, macos_sdk_frameworks);
             m.addObject(su.host);
             m.addObject(su.engine);
             m.addObject(su.engram);
+            m.addObject(su.media);
             m.addObject(su.cooler);
             m.addObject(su.exl3);
             m.addObject(metallib_resolve_obj.?);
@@ -861,6 +863,7 @@ const SharedUnits = struct {
     host: *std.Build.Step.Compile,
     engine: *std.Build.Step.Compile,
     engram: *std.Build.Step.Compile,
+    media: *std.Build.Step.Compile,
     cooler: *std.Build.Step.Compile,
     exl3: *std.Build.Step.Compile,
     qwen4: ?*std.Build.Step.Compile,
@@ -991,15 +994,12 @@ fn addSharedUnits(b: *std.Build, cfg: SharedUnitsCfg) SharedUnits {
             .{ .name = "build_options", .module = unit_opts_mod },
             .{ .name = "version_options", .module = cfg.version_options_mod },
             .{ .name = "webui_generated", .module = cfg.webui_mod },
-            .{ .name = "stb", .module = cfg.stb_mod },
-            .{ .name = "webp", .module = cfg.webp_mod },
             .{ .name = "sushi_device", .module = cfg.device_mod },
             .{ .name = "sushi_exl3_spec", .module = cfg.exl3_spec_mod },
             .{ .name = "ibv_shim", .module = cfg.tp_shim_mod },
         },
     });
     host_unit_mod.addImport("module_root", host_unit_mod);
-    host_unit_mod.addIncludePath(b.path("lib"));
     host_unit_mod.addIncludePath(.{ .cwd_relative = "/opt/homebrew/include" });
     host_unit_mod.addIncludePath(b.path("src/tp"));
     if (cfg.macos_sdk) |sdk| host_unit_mod.addSystemIncludePath(.{ .cwd_relative = b.fmt("{s}/usr/include", .{sdk}) });
@@ -1014,15 +1014,12 @@ fn addSharedUnits(b: *std.Build, cfg: SharedUnitsCfg) SharedUnits {
         .link_libc = true,
         .imports = &.{
             .{ .name = "build_options", .module = unit_opts_mod },
-            .{ .name = "stb", .module = cfg.stb_mod },
-            .{ .name = "webp", .module = cfg.webp_mod },
             .{ .name = "sushi_device", .module = cfg.device_mod },
             .{ .name = "sushi_exl3_spec", .module = cfg.exl3_spec_mod },
             .{ .name = "ibv_shim", .module = cfg.tp_shim_mod },
         },
     });
     engine_unit_mod.addImport("module_root", engine_unit_mod);
-    engine_unit_mod.addIncludePath(b.path("lib"));
     engine_unit_mod.addIncludePath(.{ .cwd_relative = "/opt/homebrew/include" });
     engine_unit_mod.addIncludePath(b.path("src/tp"));
     if (cfg.macos_sdk) |sdk| engine_unit_mod.addSystemIncludePath(.{ .cwd_relative = b.fmt("{s}/usr/include", .{sdk}) });
@@ -1047,6 +1044,35 @@ fn addSharedUnits(b: *std.Build, cfg: SharedUnitsCfg) SharedUnits {
     if (cfg.macos_sdk) |sdk| engram_unit_mod.addSystemIncludePath(.{ .cwd_relative = b.fmt("{s}/usr/include", .{sdk}) });
     _ = addExl3Module(b, engram_unit_mod, cfg.device_mod, cfg.exl3_spec_mod, cfg.target, cfg.optimize, cfg.strip);
     const engram_obj = b.addObject(.{ .name = "engram", .root_module = engram_unit_mod });
+
+    const media_webp_mod = b.createModule(.{
+        .root_source_file = b.path("src/webp/unit.zig"),
+        .target = cfg.target,
+        .optimize = cfg.optimize,
+        .strip = cfg.strip,
+        .link_libc = true,
+    });
+    const media_unit_mod = b.createModule(.{
+        .root_source_file = b.path("src/media_unit.zig"),
+        .target = cfg.target,
+        .optimize = cfg.optimize,
+        .strip = cfg.strip,
+        .link_libc = true,
+        .imports = &.{
+            .{ .name = "build_options", .module = unit_opts_mod },
+            .{ .name = "stb", .module = cfg.stb_mod },
+            .{ .name = "webp", .module = media_webp_mod },
+            .{ .name = "sushi_device", .module = cfg.device_mod },
+            .{ .name = "sushi_exl3_spec", .module = cfg.exl3_spec_mod },
+            .{ .name = "ibv_shim", .module = cfg.tp_shim_mod },
+        },
+    });
+    media_unit_mod.addImport("module_root", media_unit_mod);
+    media_unit_mod.addIncludePath(b.path("lib"));
+    media_unit_mod.addIncludePath(b.path("src/tp"));
+    if (cfg.macos_sdk) |sdk| media_unit_mod.addSystemIncludePath(.{ .cwd_relative = b.fmt("{s}/usr/include", .{sdk}) });
+    _ = addExl3Module(b, media_unit_mod, cfg.device_mod, cfg.exl3_spec_mod, cfg.target, cfg.optimize, cfg.strip);
+    const media_obj = b.addObject(.{ .name = "media", .root_module = media_unit_mod });
 
     const qwen4_obj = if (hasFolder(cfg.folders, "qwen4"))
         addArchUnit(b, "qwen4", "src/qwen4_unit.zig", unit_opts_mod, cfg)
@@ -1149,6 +1175,7 @@ fn addSharedUnits(b: *std.Build, cfg: SharedUnitsCfg) SharedUnits {
         .host = host_obj,
         .engine = engine_obj,
         .engram = engram_obj,
+        .media = media_obj,
         .cooler = cooler_obj,
         .exl3 = exl3_obj,
         .qwen4 = qwen4_obj,
@@ -1181,6 +1208,7 @@ fn installSharedUnits(b: *std.Build, step: *std.Build.Step, su: SharedUnits) voi
     step.dependOn(&b.addInstallFile(su.host.getEmittedBin(), "units/host.o").step);
     step.dependOn(&b.addInstallFile(su.engine.getEmittedBin(), "units/engine.o").step);
     step.dependOn(&b.addInstallFile(su.engram.getEmittedBin(), "units/engram.o").step);
+    step.dependOn(&b.addInstallFile(su.media.getEmittedBin(), "units/media.o").step);
     step.dependOn(&b.addInstallFile(su.cooler.getEmittedBin(), "units/cooler.o").step);
     step.dependOn(&b.addInstallFile(su.exl3.getEmittedBin(), "units/exl3.o").step);
     if (su.qwen4) |o| step.dependOn(&b.addInstallFile(o.getEmittedBin(), "units/qwen4.o").step);
@@ -1200,6 +1228,7 @@ fn addSharedUnitsCheck(b: *std.Build, step: *std.Build.Step, su: SharedUnits) vo
     step.dependOn(&b.addObject(.{ .name = "host", .root_module = su.host.root_module }).step);
     step.dependOn(&b.addObject(.{ .name = "engine", .root_module = su.engine.root_module }).step);
     step.dependOn(&b.addObject(.{ .name = "engram", .root_module = su.engram.root_module }).step);
+    step.dependOn(&b.addObject(.{ .name = "media", .root_module = su.media.root_module }).step);
     step.dependOn(&b.addObject(.{ .name = "cooler", .root_module = su.cooler.root_module }).step);
     step.dependOn(&b.addObject(.{ .name = "exl3", .root_module = su.exl3.root_module }).step);
     if (su.qwen4) |o| step.dependOn(&b.addObject(.{ .name = "qwen4", .root_module = o.root_module }).step);
@@ -1425,7 +1454,7 @@ fn addUnitChecks(b: *std.Build, cfg: UnitCheckCfg) void {
     const closure_run = b.addSystemCommand(if (closure_strict)
         &.{ "python3", "scripts/unit_closure.py", "--strict" }
     else
-        &.{ "python3", "scripts/unit_closure.py", "--report", "--enforce", "sushibar,gen-metallib,cooler,exl3,qwen4,dsv41,step5,mistral5,bento,engram,engine" });
+        &.{ "python3", "scripts/unit_closure.py", "--report", "--enforce", "sushibar,gen-metallib,cooler,exl3,qwen4,dsv41,step5,mistral5,bento,engram,media,engine" });
     closure_run.setCwd(b.path("."));
     closure_run.has_side_effects = true;
     const closure_step = b.step("unit-closure", "Audit per-unit @import closures, SCCs, and cross-unit leaks (scripts/unit_closure.py)");
@@ -1502,6 +1531,7 @@ fn addUnitChecks(b: *std.Build, cfg: UnitCheckCfg) void {
     globals_run.addFileArg(su.host.getEmittedBin());
     globals_run.addFileArg(su.engine.getEmittedBin());
     globals_run.addFileArg(su.engram.getEmittedBin());
+    globals_run.addFileArg(su.media.getEmittedBin());
     globals_run.addFileArg(su.cooler.getEmittedBin());
     globals_run.addFileArg(su.exl3.getEmittedBin());
     if (su.qwen4) |o| globals_run.addFileArg(o.getEmittedBin());
@@ -1623,7 +1653,7 @@ fn linkImageIO(module: *std.Build.Module, target: std.Build.ResolvedTarget) void
 fn attachEngineDepsWithShim(
     b: *std.Build,
     mod: *std.Build.Module,
-    webp_obj: *std.Build.Step.Compile,
+    webp_obj: ?*std.Build.Step.Compile,
     tp_shim_mod: *std.Build.Module,
     target: std.Build.ResolvedTarget,
     macos_sdk: ?[]const u8,
@@ -1634,7 +1664,7 @@ fn attachEngineDepsWithShim(
     addVideoFrames(b, mod);
     linkImageIO(mod, target);
     mod.addIncludePath(b.path("lib"));
-    mod.addObject(webp_obj);
+    if (webp_obj) |wo| mod.addObject(wo);
     linkApple(mod, macos_sdk_frameworks);
     addTpShimWithMod(b, mod, tp_shim_mod, macos_sdk);
 }

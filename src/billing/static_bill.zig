@@ -19,8 +19,8 @@ const log = @import("../log.zig");
 const metrics = @import("../status.zig");
 const scheduler_mod = @import("../scheduler/slot.zig");
 const forward_refusal = @import("../forward_refusal.zig");
-const request_media = @import("../request_media.zig");
-const vision_queue = @import("../vision_queue.zig");
+const request_media = @import("../media_types.zig");
+const vision_queue = @import("../media_types.zig");
 const arch_media = @import("../arch/media.zig");
 const slot_admission = @import("../slot_admission.zig");
 const model_registry = @import("../model_registry.zig");
@@ -390,7 +390,7 @@ pub fn offLedgerMediaFault(config: *const ModelConfig, media: *const vision_queu
 pub fn offLedgerMediaFaultImpl(config: *const ModelConfig, media: *const vision_queue.DeferredMedia) ?request_media.MediaFault {
     var rows: usize = 0;
     for (media.blocks) |b| rows += b.rows;
-    return request_media.towerFitFault(config, media.images, media.videos, rows, request_media.visionEncodeAvailable(config));
+    return request_media.towerFitFault(config, media.images, media.videos, rows, bills.visionEncodeAvailable(config));
 }
 
 pub fn check(config: *const ModelConfig, prompt_len: usize, max_tokens: u32, media: ?*const vision_queue.DeferredMedia) Check {

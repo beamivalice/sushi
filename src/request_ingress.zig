@@ -23,7 +23,7 @@ const prefill_plan = @import("prefill_plan.zig");
 const request_admission = @import("request_admission.zig");
 const request_arm = @import("request_arm.zig");
 const request_fields = @import("request_fields.zig");
-const request_media = @import("request_media.zig");
+const request_media = @import("media_types.zig");
 const request_model = @import("request_model.zig");
 const request_policy = @import("request_policy.zig");
 const rp_mod = @import("reasoning_protocol.zig");
@@ -31,7 +31,7 @@ const sampler = @import("sampler.zig");
 const tokenizer_mod = @import("text/tokenizer.zig");
 const tool_calls_mod = @import("tool_calls.zig");
 const trunk = @import("trunk.zig");
-const vision_queue = @import("vision_queue.zig");
+const vision_queue = @import("media_types.zig");
 
 const Conn = http_conn.Conn;
 const LoadedModel = model_registry_mod.LoadedModel;

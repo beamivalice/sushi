@@ -55,7 +55,7 @@ const http_head = @import("http_head.zig");
 const http_routes = @import("http_routes.zig");
 const boot_gate = @import("boot_gate.zig");
 const fd_limits = @import("fd_limits.zig");
-const request_media = @import("request_media.zig");
+const request_media = @import("media_types.zig");
 const request_policy = @import("request_policy.zig");
 const models_api = @import("models_api.zig");
 const prefix_cache_admin = @import("prefix_cache_admin.zig");
@@ -177,7 +177,7 @@ pub fn serverServices() services_mod.Services {
             .refused_log = &bills.logPrefillRefusal,
         },
         .vision = .{
-            .encode_available = &request_media.visionEncodeAvailable,
+            .encode_available = &bills.visionEncodeAvailable,
             .image_decode = &request_media.decodeEncodedImage,
             .encode_bill = &request_media.visionEncodeBillBytes,
             .fit_fault = &request_media.towerFitFault,

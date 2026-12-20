@@ -54,7 +54,7 @@ const ssm_cache = @import("../ssm_cache.zig");
 const tokenizer_mod = @import("../text/tokenizer.zig");
 const tp_slice = @import("../tp/slice_plan.zig");
 const trunk = @import("../trunk.zig");
-const vision_common = @import("../vision_common.zig");
+const vision_common = @import("../vision_common_types.zig");
 
 pub const Tag = meta.Tag;
 pub const Trunk = trunk.Trunk;

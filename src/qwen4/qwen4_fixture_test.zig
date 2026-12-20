@@ -3816,7 +3816,7 @@ test "qwen vision: a video the scheduler encodes a frame group a step gives forw
     cfg.qwen_vision = true;
     var w = try qwen_vision.tinyTower();
     defer w.deinit();
-    var enc = try @import("../vision.zig").VisionEncoder.init(a, cfg, &w);
+    var enc = try @import("../media_types.zig").VisionEncoder.init(a, cfg, &w);
     defer enc.deinit();
     const grid_t: u32 = 3;
     const feat: usize = 3 * 2 * 4 * 4;
@@ -3842,7 +3842,7 @@ test "qwen vision: a video the scheduler encodes a frame group a step gives forw
     model.vision_encoder = &enc;
     var steps: usize = 1;
     const videos = [_]vision_queue.VisionVideoPixels{.{ .pixels = std.mem.sliceAsBytes(px), .grid_t = grid_t, .grid_h = 4, .grid_w = 4 }};
-    var req = vision_queue.VisionEncodeRequest{ .model = &model, .images = &.{}, .videos = &videos, .allocator = a };
+    var req = vision_queue.VisionEncodeRequest{ .model = vision_queue.EncodeTarget.from(&model), .images = &.{}, .videos = &videos, .allocator = a };
     var run = vision_queue.EncodeRun.begin(&sch, &req);
     defer run.end();
     while (run.step() == .more) steps += 1;

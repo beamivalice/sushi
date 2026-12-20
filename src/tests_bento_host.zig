@@ -6,6 +6,7 @@ pub const timeline = @import("timeline_trace.zig");
 pub const log = @import("log.zig");
 pub const io_util = @import("io_util.zig");
 pub const engram_backend = @import("engram_backend.zig");
+pub const media_backend = @import("media_backend.zig");
 pub const tokenizer = @import("text/tokenizer.zig");
 pub const kld = @import("kld.zig");
 pub const imatrix = @import("imatrix.zig");
