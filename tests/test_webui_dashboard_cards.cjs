@@ -16,7 +16,17 @@ const primSrc = html.match(/<script id="primitivesScript">([\s\S]*?)<\/script>/)
 const mainScript = html.match(/<script>([\s\S]*?)<\/script>/)[1];
 const dashSrc = html.match(/<script id="dashboardScript">([\s\S]*?)<\/script>/)[1];
 
-// Extract pure read-meter helpers from main script (readMeterText, reanchorRead, carriedRead, liveSessionPrefillRate, historyRates, nextPrefillRun, cacheVolumeText)
+// Extract pure prefill-rate helpers from admin script (historyRates, liveSessionPrefillRate, nextPrefillRun)
+const adminSrc = html.match(/<script id="adminScript">([\s\S]*?)<\/script>/)[1];
+const realRateHelpers = (() => {
+  const s = adminSrc.indexOf('function historyRates(');
+  const e = adminSrc.indexOf('function uiModeOf(', s);
+  assert.ok(s >= 0 && e > s, 'admin.js must define historyRates, liveSessionPrefillRate, nextPrefillRun');
+  const hCtx = vm.createContext({});
+  vm.runInContext(adminSrc.slice(s, e) + '\nthis.historyRates = historyRates; this.liveSessionPrefillRate = liveSessionPrefillRate; this.nextPrefillRun = nextPrefillRun;', hCtx);
+  return hCtx;
+})();
+
 function extractFn(src, startSig, endSig) {
   const s = src.indexOf(startSig);
   assert.ok(s >= 0, `could not locate ${startSig}`);
@@ -235,7 +245,7 @@ function extractFn(src, startSig, endSig) {
 }
 
 // 3. Full headless Dashboard harness for Requests panel & all 5 consolidated lower-tier cards
-function bootDashboardHarness() {
+function bootDashboardHarness(opts = {}) {
   const dashSectionMatch = html.match(/<section id="dashPanel"[\s\S]*?<\/section>\s*<section id="modelsPanel"/);
   assert.ok(dashSectionMatch, 'assembled HTML must contain #dashPanel before #modelsPanel');
   const dashHtml = dashSectionMatch[0].replace(/<section id="modelsPanel"$/, '');
@@ -359,7 +369,7 @@ function bootDashboardHarness() {
   // Instrument dashboardScript to expose internal render/sessions/update functions for deterministic unit testing
   const instrumentedDash = dashSrc.replace(
     'if (!dashActive) tick();',
-    'window.__dash = { update, render, renderCompact, renderCards, sessions, cacheTiers, modelProps, syncModels, trim, series, finished, reqs, specReqs, applyView, setFeedOffline: (v) => { feedOffline = v; }, setServerInfo: (si) => { serverInfo = si; }, getLayout: () => layout, cancelStates, HIST_META, fmtInt, syncPill, syncMeter };'
+    'window.__dash = { update, render, renderCompact, renderCards, sessions, cacheTiers, modelProps, syncModels, trim, drawAll, series, finished, reqs, specReqs, hover, charts, tip, applyView, setFeedOffline: (v) => { feedOffline = v; }, setServerInfo: (si) => { serverInfo = si; }, getLayout: () => layout, cancelStates, HIST_META, fmtInt, syncPill, syncMeter };'
   );
 
   let currentMetrics = null;
@@ -381,7 +391,7 @@ function bootDashboardHarness() {
       getItem: (k) => (storeMap.has(k) ? storeMap.get(k) : null),
       setItem: (k, v) => storeMap.set(k, String(v)),
     },
-    matchMedia: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }),
+    matchMedia: (q) => ({ matches: Boolean(opts.reducedMotion && /reduced-motion/.test(q)), addEventListener() {}, removeEventListener() {} }),
     getComputedStyle: () => ({ color: 'rgb(100, 100, 100)' }),
     requestAnimationFrame: () => 0,
     setTimeout: (fn, ms) => { const id = timers.length + 1; timers.push({ id, fn, ms, cleared: false }); return id; },
@@ -392,9 +402,9 @@ function bootDashboardHarness() {
     performance: { now: () => 1000 },
     MutationObserver: class { observe() {} disconnect() {} },
     DOMPurify: { isSupported: true, sanitize: (s) => { purifyCalls += 1; return s; } },
-    // Pure helpers normally provided by core.js
-    historyRates: () => ({ gen: 0, pre: 0 }),
-    nextPrefillRun: (run) => ({ run, rate: 0 }),
+    // Pure helpers normally provided by core.js / admin.js
+    historyRates: opts.realRates ? realRateHelpers.historyRates : () => ({ gen: 0, pre: 0 }),
+    nextPrefillRun: opts.realRates ? realRateHelpers.nextPrefillRun : (run) => ({ run, rate: 0 }),
     reanchorRead: (_prev, rep, now) => ({ ...rep, at: now }),
     carriedRead: (a) => a,
     readMeterText: (rep) => {
@@ -402,7 +412,7 @@ function bootDashboardHarness() {
       const pct = work > 0 ? Math.floor(100 * Math.max(0, rep.processed - rep.cache) / work) : 100;
       return pct >= 100 ? '100%' : `${pct}% (est. 5 s)`;
     },
-    liveSessionPrefillRate: () => 0,
+    liveSessionPrefillRate: opts.realRates ? realRateHelpers.liveSessionPrefillRate : () => 0,
     cacheVolumeText: (v) => v ? `${v.name} · 1.40 TiB free (70%)` : '',
     modelStore: {
       list: [{ id: 'org/DeepSeek-V4.1', state: 'ready' }],
@@ -1236,6 +1246,381 @@ function collectElements(root, pred, out = []) {
     assert.equal(dash8.series.bw.at(-1), 0, 'missing eff_bw_mbps defaults cleanly to 0');
     assert.equal(dash8.series.ssdBw.at(-1), 0, 'missing ssd_read_mbps defaults cleanly to 0');
     assert.equal(/\bdecode\b/i.test(d8.getElementById('dashPanel').textContent), false, 'no visible "decode" word with bandwidth chart active');
+  }
+
+  // 9. Prompt speed chart live prefill line + finished-request overlay (#1374)
+  {
+    const FIELDS = ['t_ms', 'gen_tokens', 'prefill_tokens', 'running', 'waiting', 'prefilling', 'batched', 'gpu_pct', 'memory_mb', 'mlx_active', 'mlx_cache', 'gpu_mhz'];
+    function attachRecorder(doc) {
+      const cv = doc.getElementById('dashCCpre');
+      cv.offsetWidth = 400;
+      cv.clientWidth = 400;
+      cv.clientHeight = 200;
+      cv.getBoundingClientRect = () => ({ left: 0, top: 0, right: 400, bottom: 200, width: 400, height: 200 });
+      const rec = { texts: [], strokes: [], fills: [], arcs: [], coords: [] };
+      let curPath = [];
+      let curAlpha = 1;
+      const alphaStack = [];
+      const ctx2d = {
+        get globalAlpha() { return curAlpha; },
+        set globalAlpha(v) { curAlpha = v; },
+        save() { alphaStack.push(curAlpha); },
+        restore() { curAlpha = alphaStack.length ? alphaStack.pop() : 1; },
+        setTransform() {},
+        clearRect() { rec.texts.length = 0; rec.strokes.length = 0; rec.fills.length = 0; rec.arcs.length = 0; rec.coords.length = 0; curPath = []; },
+        beginPath() { curPath = []; },
+        moveTo(x, y) { curPath.push(['M', x, y]); rec.coords.push(x, y); },
+        lineTo(x, y) { curPath.push(['L', x, y]); rec.coords.push(x, y); },
+        arc(x, y, r) { curPath.push(['A', x, y, r]); rec.arcs.push({ x, y, r, alpha: curAlpha }); rec.coords.push(x, y, r); },
+        rect() {},
+        clip() {},
+        closePath() { curPath.push(['Z']); },
+        setLineDash() {},
+        stroke() { rec.strokes.push({ path: curPath.slice(), alpha: curAlpha }); },
+        fill() { rec.fills.push({ path: curPath.slice(), alpha: curAlpha }); },
+        fillText(text, x, y) { rec.texts.push(String(text)); rec.coords.push(x, y); },
+      };
+      cv.getContext = () => ctx2d;
+      return rec;
+    }
+
+    const { document: d9, dash: dash9 } = bootDashboardHarness({ realRates: true, reducedMotion: true });
+    const rec = attachRecorder(d9);
+    const t0 = 1_700_010_000_000;
+    const sample = (dt, preTok, pref) => [t0 + dt, 0, preTok, pref ? 1 : 0, 0, pref, 0, pref ? 90 : 5, 16 * 1024, 12e9, 1e9, 1400];
+
+    // 9A. Truly empty window (no finished requests, no active prefill) renders the empty message cleanly
+    dash9.update({
+      history: { started_ms: t0 - 60_000, fields: FIELDS, samples: [sample(0, 0, 0), sample(2000, 0, 0)] },
+      gauges: { requests_running: 0, requests_prefilling: 0, requests_waiting: 0, memory_mb: 16 * 1024 },
+      counters: {}, histograms: {}, requests: [], sessions: [],
+    }, true);
+    assert.ok(rec.texts.includes('No request finished in this window yet'), 'empty window shows empty note');
+    assert.equal(d9.getElementById('dashCPreLegend').hidden, true, 'legend hidden when empty');
+    assert.equal(d9.getElementById('dashCmPreSub').hidden, false, 'subtitle visible when empty');
+    assert.equal(d9.getElementById('dashCmPreSub').textContent, 'live & finished requests');
+    assert.equal(dash9.charts['c-cpre'].len, 0);
+
+    // 9B. Active prefill with 0 finished requests: chunked history uses nextPrefillRun smoothing (341 tok/s),
+    //     matches live Prompt speed tile & card pill, plots a live line, and suppresses the empty message.
+    dash9.update({
+      history: {
+        started_ms: t0 - 60_000,
+        fields: FIELDS,
+        samples: [
+          sample(0, 0, 1),
+          sample(2000, 0, 1),
+          sample(4000, 0, 1),
+          sample(6000, 2048, 1),
+          sample(8000, 2048, 1),
+          sample(12000, 4096, 1),
+        ],
+      },
+      gauges: { requests_running: 1, requests_prefilling: 1, prefill_tokens_live: 4096, prefill_tokens_expected: 32000, memory_mb: 16 * 1024 },
+      counters: {}, histograms: {}, requests: [], sessions: [],
+    }, true);
+    assert.equal(rec.texts.includes('No request finished in this window yet'), false, 'active prefill must NOT show empty message');
+    assert.equal(d9.getElementById('dashTPre').textContent, '341 tok/s', 'tile shows smoothed nextPrefillRun rate');
+    assert.equal(d9.getElementById('dashTPreS').textContent, 'live, 4,096 / 32.0k tokens');
+    assert.equal(d9.getElementById('dashCardPillPrefill').textContent, '341 tok/s');
+    assert.equal(d9.getElementById('dashCardPillPrefill').dataset.tone, 'info');
+    assert.equal(d9.getElementById('dashCPreLegend').hidden, true, 'legend hidden when only live series is present');
+    assert.equal(d9.getElementById('dashCmPreSub').hidden, false);
+    assert.equal(d9.getElementById('dashCmPreSub').textContent, 'while reading prompt');
+    assert.equal(dash9.charts['c-cpre'].len, 3, '3 active live points (t=6s, 8s, 12s)');
+    assert.ok(rec.texts.includes('500'), `Y-axis scales nicely above 341 tok/s (${rec.texts})`);
+    const lineStrokes9B = rec.strokes.filter((s) => s.alpha === 1 && s.path.filter((p) => p[0] === 'L').length >= 2);
+    assert.equal(lineStrokes9B.length, 1, 'draws one continuous live prefill line across the 3 active samples');
+    assert.ok(rec.coords.every(Number.isFinite), 'all canvas coordinates are finite');
+
+    // Hovering a live point shows the live prefill tooltip matching the tile value
+    dash9.hover['c-cpre'] = { x: dash9.charts['c-cpre'].xAt(2), y: dash9.charts['c-cpre'].y };
+    dash9.drawAll();
+    assert.equal(dash9.tip.style.display, 'block', 'hovering live prefill line displays tooltip');
+    assert.match(dash9.tip.textContent, /Live prompt speed.*341 tokens\/s/, `live tooltip matches tile (${dash9.tip.textContent})`);
+    delete dash9.hover['c-cpre'];
+
+    // 9C. Single live sample with liveSessionPrefillRate (s.prefill) AND empty history with liveSessionPrefillRate:
+    //     both align tile and chart to exact session rate (1,024 tok/s) with no empty message.
+    dash9.update({
+      history: { started_ms: t0 - 60_000, fields: FIELDS, samples: [sample(20000, 10240, 1)] },
+      gauges: { requests_running: 1, requests_prefilling: 1, prefill_tokens_live: 10240, prefill_tokens_expected: 32000, memory_mb: 16 * 1024 },
+      counters: {}, histograms: {}, requests: [],
+      sessions: [{ request_id: 7, model: 'org/m', phase: 'prefill', context_length: 32768, prefill: { total: 32000, cache: 0, processed: 10240, time_ms: 10000 } }],
+    }, true);
+    assert.equal(d9.getElementById('dashTPre').textContent, '1,024 tok/s');
+    assert.equal(dash9.series.pre[0], 1024, 'single live history sample syncs to liveSessionPrefillRate');
+    assert.equal(rec.texts.includes('No request finished in this window yet'), false, 'single live sample suppresses empty message');
+    assert.equal(dash9.charts['c-cpre'].len, 1);
+    assert.ok(rec.arcs.some((a) => a.r === 2.5), 'single live sample renders as a visible dot');
+    assert.ok(rec.texts.includes('2k'), `Y-axis covers 1,024 tok/s (${rec.texts})`);
+
+    // Empty history samples with active session prefill still plots a live fallback point
+    dash9.update({
+      history: { started_ms: t0 - 60_000, fields: FIELDS, samples: [] },
+      gauges: { requests_running: 1, requests_prefilling: 1, prefill_tokens_live: 10240, prefill_tokens_expected: 32000, memory_mb: 16 * 1024 },
+      counters: {}, histograms: {}, requests: [],
+      sessions: [{ request_id: 7, model: 'org/m', phase: 'prefill', context_length: 32768, prefill: { total: 32000, cache: 0, processed: 10240, time_ms: 10000 } }],
+    }, true);
+    assert.equal(rec.texts.includes('No request finished in this window yet'), false, 'live session fallback suppresses empty message when history is empty');
+    assert.equal(dash9.charts['c-cpre'].len, 1);
+    assert.ok(rec.arcs.some((a) => a.r === 2.5), 'live session fallback plots a single dot');
+
+    // 9D. Mixed finished requests + active prefill: both series render, legend shows both, Y-axis covers max of both,
+    //     and hover distinguishes finished-request dots from live prefill samples.
+    dash9.update({
+      history: {
+        started_ms: t0 - 60_000,
+        fields: FIELDS,
+        samples: [
+          sample(0, 0, 0),
+          sample(2000, 1800, 1),
+          sample(4000, 3600, 1),
+          sample(6000, 5400, 1),
+        ],
+      },
+      gauges: { requests_running: 1, requests_prefilling: 1, prefill_tokens_live: 5400, prefill_tokens_expected: 32000, memory_mb: 16 * 1024 },
+      counters: {}, histograms: {},
+      requests: [{ request_id: 42, model: 'org/m', t_ms: t0 - 30000, prompt_tokens: 4800, cached_tokens: 0, prefill_seconds: 2, generated_tokens: 10, decode_seconds: 1, outcome: 'ok' }],
+      sessions: [],
+    }, true);
+    assert.equal(d9.getElementById('dashCPreLegend').hidden, false, 'legend visible when both live and finished are present');
+    assert.equal(d9.getElementById('dashCmPreSub').hidden, true, 'subtitle hidden when legend is shown');
+    assert.ok(rec.texts.includes('2.5k'), `Y-axis scales to cover 2,400 tok/s finished dot alongside 900 tok/s live line (${rec.texts})`);
+    assert.ok(rec.arcs.some((a) => a.r === 4.5), 'finished request renders lollipop dot (r=4.5)');
+    assert.ok(rec.strokes.some((s) => s.alpha === 1 && s.path.filter((p) => p[0] === 'L').length >= 2), 'live prefill renders continuous line');
+
+    // Hover finished dot (nav index 0, at t0 - 30s) vs live line (nav index 3, at t0 + 6s)
+    dash9.hover['c-cpre'] = { x: dash9.charts['c-cpre'].xAt(0), y: dash9.charts['c-cpre'].y };
+    dash9.drawAll();
+    assert.match(dash9.tip.textContent, /Prompt speed2,400 tokens\/s|Prompt speed.*2,400 tokens\/s/, `hovering finished dot shows finished speed (${dash9.tip.textContent})`);
+    dash9.hover['c-cpre'] = { x: dash9.charts['c-cpre'].xAt(dash9.charts['c-cpre'].len - 1), y: dash9.charts['c-cpre'].y };
+    dash9.drawAll();
+    assert.match(dash9.tip.textContent, /Live prompt speed.*900 tokens\/s/, `hovering live line shows live rate (${dash9.tip.textContent})`);
+    delete dash9.hover['c-cpre'];
+
+    // Reverse scale dominance: live prefill (3,200 tok/s) > finished request (500 tok/s) -> Y-axis scales to 5k
+    dash9.update({
+      history: {
+        started_ms: t0 - 60_000,
+        fields: FIELDS,
+        samples: [sample(0, 0, 0), sample(2000, 6400, 1), sample(4000, 12800, 1)],
+      },
+      gauges: { requests_running: 1, requests_prefilling: 1, prefill_tokens_live: 12800, prefill_tokens_expected: 32000, memory_mb: 16 * 1024 },
+      counters: {}, histograms: {},
+      requests: [{ request_id: 43, model: 'org/m', t_ms: t0 - 20000, prompt_tokens: 1000, cached_tokens: 0, prefill_seconds: 2, generated_tokens: 10, decode_seconds: 1, outcome: 'ok' }],
+      sessions: [],
+    }, true);
+    assert.ok(rec.texts.includes('5k'), `Y-axis covers 3,200 tok/s live prefill above 500 tok/s finished dot (${rec.texts})`);
+
+    // 9E. Idle gaps between prefills break cleanly into separate runs (no fake diagonal bridge!)
+    dash9.update({
+      history: {
+        started_ms: t0 - 60_000,
+        fields: FIELDS,
+        samples: [
+          sample(0, 0, 0),
+          sample(2000, 2000, 1),  // run 1 start (1000 tok/s)
+          sample(4000, 4000, 1),  // run 1 end
+          sample(6000, 0, 0),     // idle gap
+          sample(8000, 0, 0),     // idle gap
+          sample(10000, 1600, 1), // run 2 start (800 tok/s)
+          sample(12000, 3200, 1), // run 2 end
+        ],
+      },
+      gauges: { requests_running: 1, requests_prefilling: 1, prefill_tokens_live: 3200, prefill_tokens_expected: 16000, memory_mb: 16 * 1024 },
+      counters: {}, histograms: {}, requests: [], sessions: [],
+    }, true);
+    const gapLineStrokes = rec.strokes.filter((s) => s.alpha === 1 && s.path.filter((p) => p[0] === 'L').length === 1 && s.path[0][0] === 'M' && s.path[0][1] > 40);
+    assert.equal(gapLineStrokes.length, 2, `idle gap splits live prefill into 2 disjoint line segments, got ${gapLineStrokes.length}`);
+    assert.equal(dash9.series.pre[3], 0, 'idle sample stays 0');
+    assert.equal(dash9.series.pre[4], 0, 'idle sample stays 0');
+
+    // 9F. Edge cases: dt <= 0, counter reset / drop, server restart, NaN/Infinity never produce NaN/Infinity or bogus spikes
+    dash9.update({
+      history: {
+        started_ms: t0 - 60_000,
+        fields: FIELDS,
+        samples: [
+          sample(0, 0, 0),
+          sample(2000, 2000, 1),   // 1000 tok/s
+          sample(2000, 99999, 1),  // dt === 0 -> ignored
+          sample(1000, 99999, 1),  // dt < 0 -> ignored
+          sample(4000, 500, 1),    // counter drop (concurrent prefill finished): keeps 1000 tok/s, no spike
+          [t0 + 6000, 0, NaN, 1, 0, 1, 0, 80, 16 * 1024, 12e9, 1e9, 1400],
+          [t0 + 8000, 0, Infinity, 1, 0, 1, 0, 80, 16 * 1024, 12e9, 1e9, 1400],
+        ],
+      },
+      gauges: { requests_running: 1, requests_prefilling: 1, memory_mb: 16 * 1024 },
+      counters: {}, histograms: {}, requests: [], sessions: [],
+    }, true);
+    assert.ok([...dash9.series.pre].every((v) => Number.isFinite(v) && v >= 0 && v <= 1000.001), `no NaN/Infinity/spike in series.pre: ${dash9.series.pre}`);
+    assert.ok(rec.coords.every(Number.isFinite), 'all canvas coordinates remain finite under adversarial samples');
+
+    // Server restart resets preRun and breaks runs cleanly
+    dash9.update({
+      history: {
+        started_ms: t0 + 9_000, // new process!
+        fields: FIELDS,
+        samples: [sample(10000, 4096, 1)],
+      },
+      gauges: { requests_running: 1, requests_prefilling: 1, memory_mb: 16 * 1024 },
+      counters: {}, histograms: {}, requests: [], sessions: [],
+    }, false);
+    assert.equal(dash9.series.pre.at(-1), 0, 'first sample after server restart resets prefill run without bogus delta spike');
+
+    // 9G. Window switching (5m -> 1m) trims old live prefill samples and restores empty state cleanly
+    dash9.update({
+      history: {
+        started_ms: t0 - 300_000,
+        fields: FIELDS,
+        samples: [
+          sample(-122_000, 0, 0),
+          sample(-120_000, 2048, 1),
+          sample(-118_000, 4096, 1),
+          sample(0, 0, 0),
+        ],
+      },
+      gauges: { requests_running: 0, requests_prefilling: 0, memory_mb: 16 * 1024 },
+      counters: {}, histograms: {}, requests: [], sessions: [],
+    }, true);
+    assert.equal(rec.texts.includes('No request finished in this window yet'), false, 'historical prefill 2m ago is visible in 5m window');
+    d9.getElementById('dashWindow').value = '60';
+    dash9.trim(t0);
+    dash9.drawAll();
+    assert.ok(rec.texts.includes('No request finished in this window yet'), 'shrinking window to 1m trims 2m-old prefill and shows empty state');
+    assert.equal(d9.getElementById('dashCPreLegend').hidden, true);
+    assert.equal(d9.getElementById('dashCmPreSub').textContent, 'live & finished requests');
+
+    // 9H. Review P1/P2 regressions: keyboard vs pointer tie-breaking, post-restart empty samples,
+    //     lastRates reset on restart/full, concurrency-change overwrite guard, and navT deduplication.
+    d9.getElementById('dashWindow').value = '300';
+
+    // P1.1: Keyboard hover on a live point near a finished dot (within 6px horizontally) picks by X (not Y),
+    //       while pointer hover only uses 2D tie-breaking when BOTH points are <= 6px from cursor.
+    //       Also verifies P2.2: two finished requests with identical t_ms deduplicate to 1 navT stop.
+    dash9.update({
+      history: {
+        started_ms: t0 - 60_000,
+        fields: FIELDS,
+        samples: [
+          sample(0, 0, 0),
+          sample(2000, 4000, 1), // live point at t0 + 2s: 2,000 tok/s (top of 2k scale)
+        ],
+      },
+      gauges: { requests_running: 1, requests_prefilling: 1, memory_mb: 16 * 1024 },
+      counters: {}, histograms: {},
+      requests: [
+        // Two finished requests at identical t0 + 5s (~3.5px right of live point on 300s/352px plot), 1,000 tok/s (vertical center!)
+        { request_id: 71, model: 'org/m', t_ms: t0 + 5000, prompt_tokens: 2000, cached_tokens: 0, prefill_seconds: 2, generated_tokens: 5, decode_seconds: 1, outcome: 'ok' },
+        { request_id: 72, model: 'org/m', t_ms: t0 + 5000, prompt_tokens: 2000, cached_tokens: 0, prefill_seconds: 2, generated_tokens: 5, decode_seconds: 1, outcome: 'ok' },
+      ],
+      sessions: [],
+    }, true);
+    assert.equal(dash9.charts['c-cpre'].len, 2, 'P2.2: duplicate finished timestamps collapse into a single navT stop');
+    const liveX = dash9.charts['c-cpre'].xAt(0);
+    const finX = dash9.charts['c-cpre'].xAt(1);
+    assert.ok(finX - liveX > 0 && finX - liveX <= 6, `live and finished points sit within 6px horizontally (${finX - liveX}px)`);
+    // Keyboard hover landed on liveX (y = vertical center, right on finished dot's Y!): must STILL pick live point!
+    dash9.hover['c-cpre'] = { x: liveX, y: dash9.charts['c-cpre'].y, key: true };
+    dash9.drawAll();
+    assert.match(dash9.tip.textContent, /Live prompt speed.*2,000 tokens\/s/, `P1.1: keyboard scrub on live point must not be stolen by nearby finished dot (${dash9.tip.textContent})`);
+    // Pointer hover with BOTH <= 6px horizontally uses 2D distance: near top Y picks live (2k), near center Y picks finished (1k)
+    dash9.hover['c-cpre'] = { x: (liveX + finX) / 2, y: 12 };
+    dash9.drawAll();
+    assert.match(dash9.tip.textContent, /Live prompt speed.*2,000 tokens\/s/, `P1.1: pointer hover near live Y selects live point (${dash9.tip.textContent})`);
+    dash9.hover['c-cpre'] = { x: (liveX + finX) / 2, y: dash9.charts['c-cpre'].y };
+    dash9.drawAll();
+    assert.match(dash9.tip.textContent, /Prompt speed.*1,000 tokens\/s/, `P1.1: pointer hover near finished Y selects finished dot (${dash9.tip.textContent})`);
+    // Pointer hover where live is 8px away (> 6px) and finished is 4px away (<= 6px): must pick closer X (finished), even at top Y!
+    dash9.hover['c-cpre'] = { x: finX + 4, y: 12 };
+    dash9.drawAll();
+    assert.match(dash9.tip.textContent, /Prompt speed.*1,000 tokens\/s/, `P1.1: pointer hover with >6px horizontal separation picks closer X (${dash9.tip.textContent})`);
+    delete dash9.hover['c-cpre'];
+
+    // P1.2: Post-restart poll with empty history.samples must NOT mutate previous process's series.pre[last],
+    //       and must clamp livePrefillPoint at/past started_ms (never left of the restart marker).
+    dash9.update({
+      history: {
+        started_ms: t0 - 60_000,
+        fields: FIELDS,
+        samples: [sample(0, 0, 0), sample(2000, 2000, 1), sample(4000, 4000, 1)],
+      },
+      gauges: { requests_running: 1, requests_prefilling: 1, memory_mb: 16 * 1024 },
+      counters: {}, histograms: {}, requests: [], sessions: [],
+    }, true);
+    assert.equal(dash9.series.pre.at(-1), 1000, 'pre-restart last sample is 1000 tok/s');
+    const preRestartIdx = dash9.series.pre.length - 1;
+    dash9.update({
+      history: { started_ms: t0 + 9_000, fields: FIELDS, samples: [] },
+      gauges: { requests_running: 1, requests_prefilling: 1, prefill_tokens_live: 3000, prefill_tokens_expected: 16000, memory_mb: 16 * 1024 },
+      counters: {}, histograms: {}, requests: [],
+      sessions: [{ request_id: 2, model: 'org/m', phase: 'prefill', context_length: 32768, prefill: { total: 16000, cache: 0, processed: 3000, time_ms: 2000 } }],
+    }, false);
+    assert.equal(dash9.series.pre[preRestartIdx], 1000, 'P1.2: post-restart empty poll must not overwrite old process sample');
+    assert.equal(d9.getElementById('dashTPre').textContent, '1,500 tok/s', 'tile shows new process live session rate');
+    assert.equal(dash9.charts['c-cpre'].len, 3, '2 pre-restart live points + 1 post-restart fallback point');
+    const lastLiveX = dash9.charts['c-cpre'].xAt(2);
+    const oldLiveX = dash9.charts['c-cpre'].xAt(1);
+    assert.ok(lastLiveX > oldLiveX, `P1.2: post-restart fallback plots strictly right of old process sample (${lastLiveX} > ${oldLiveX})`);
+    dash9.hover['c-cpre'] = { x: lastLiveX, y: dash9.charts['c-cpre'].y, key: true };
+    dash9.drawAll();
+    assert.match(dash9.tip.textContent, /Live prompt speed.*1,500 tokens\/s/, `P1.2: post-restart fallback point renders 1,500 tok/s (${dash9.tip.textContent})`);
+    delete dash9.hover['c-cpre'];
+
+    // P1.3: Reset lastRates on forgetProcess() (restart) and full refresh so stale pre/gen never leak when samples are empty.
+    dash9.update({
+      history: { started_ms: t0 + 20_000, fields: FIELDS, samples: [] }, // another restart, empty samples, no session rate
+      gauges: { requests_running: 1, requests_prefilling: 1, memory_mb: 16 * 1024 },
+      counters: {}, histograms: {}, requests: [], sessions: [],
+    }, false);
+    assert.equal(d9.getElementById('dashTPre').textContent, '-', 'P1.3: restart with empty samples resets lastRates.pre');
+    assert.equal(d9.getElementById('dashCardPillPrefill').textContent, 'Idle');
+    dash9.update({
+      history: { started_ms: t0 + 20_000, fields: FIELDS, samples: [sample(22000, 0, 0), sample(24000, 2000, 1)] },
+      gauges: { requests_running: 1, requests_prefilling: 1, memory_mb: 16 * 1024 },
+      counters: {}, histograms: {}, requests: [], sessions: [],
+    }, false);
+    assert.equal(d9.getElementById('dashTPre').textContent, '1,000 tok/s');
+    dash9.update({
+      history: { started_ms: t0 + 20_000, fields: FIELDS, samples: [] },
+      gauges: { requests_running: 1, requests_prefilling: 1, memory_mb: 16 * 1024 },
+      counters: {}, histograms: {}, requests: [], sessions: [],
+    }, true);
+    assert.equal(d9.getElementById('dashTPre').textContent, '-', 'P1.3: full refresh with empty samples resets lastRates.pre');
+
+    // P1.4: Concurrency-change overwrite guard on empty-sample poll preserves historical series.pre[last].
+    dash9.update({
+      history: {
+        started_ms: t0 - 60_000,
+        fields: FIELDS,
+        samples: [sample(0, 0, 0), sample(2000, 2000, 1)], // pref = 1, rate = 1000
+      },
+      gauges: { requests_running: 1, requests_prefilling: 1, memory_mb: 16 * 1024 },
+      counters: {}, histograms: {}, requests: [],
+      sessions: [{ request_id: 1, model: 'org/m', phase: 'prefill', context_length: 32768, prefill: { total: 16000, cache: 0, processed: 2000, time_ms: 2000 } }],
+    }, true);
+    assert.equal(dash9.series.pre.at(-1), 1000);
+    // Empty-sample poll where a 2nd concurrent prefill started (requests_prefilling: 2, sesPre: 1800)
+    dash9.update({
+      history: { started_ms: t0 - 60_000, fields: FIELDS, samples: [] },
+      gauges: { requests_running: 2, requests_prefilling: 2, memory_mb: 16 * 1024 },
+      counters: {}, histograms: {}, requests: [],
+      sessions: [
+        { request_id: 1, model: 'org/m', phase: 'prefill', context_length: 32768, prefill: { total: 16000, cache: 0, processed: 2000, time_ms: 2000 } },
+        { request_id: 2, model: 'org/m', phase: 'prefill', context_length: 32768, prefill: { total: 16000, cache: 0, processed: 1600, time_ms: 2000 } },
+      ],
+    }, false);
+    assert.equal(dash9.series.pre.at(-1), 1000, 'P1.4: concurrency change on empty poll must not overwrite 1-request historical sample with 2-request sum');
+    assert.equal(d9.getElementById('dashTPre').textContent, '1,800 tok/s', 'live tile still reflects current 2-request sum');
+    // Same-concurrency empty-sample poll when series.pre[last] is already non-zero also preserves historical sample
+    dash9.update({
+      history: { started_ms: t0 - 60_000, fields: FIELDS, samples: [] },
+      gauges: { requests_running: 1, requests_prefilling: 1, memory_mb: 16 * 1024 },
+      counters: {}, histograms: {}, requests: [],
+      sessions: [{ request_id: 1, model: 'org/m', phase: 'prefill', context_length: 32768, prefill: { total: 16000, cache: 0, processed: 2400, time_ms: 2000 } }],
+    }, false);
+    assert.equal(dash9.series.pre.at(-1), 1000, 'P1.4: non-zero historical sample is not overwritten on empty-sample poll');
   }
 
   // Flush any remaining cancel timers harmlessly
