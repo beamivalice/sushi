@@ -392,12 +392,28 @@ const simd_header = pair1MetaTable() ++
     \\    const float2 v=m5_dec_pair(cw16,mult,rot,m0,m1);
     \\    acc=fma(xv.y,v.y,fma(xv.x,v.x,acc));
     \\}
+    \\__attribute__((always_inline)) static inline void m5_smac2_2(uint cw16,uint mult,uint rot,uint m0,uint m1,float2 x0,float2 x1,thread float& a0,thread float& a1) {
+    \\    const float2 v=m5_dec_pair(cw16,mult,rot,m0,m1);
+    \\    a0=fma(x0.y,v.y,fma(x0.x,v.x,a0));
+    \\    a1=fma(x1.y,v.y,fma(x1.x,v.x,a1));
+    \\}
     \\__attribute__((always_inline)) static inline void m5_pi_mac8_32(uint a,float2 xlo,float2 xhi,thread float2& lo,thread float2& hi) {
     \\    const uint v=(simd_shuffle_rotate_up(a,1u)<<16u)|a;
     \\    lo=fma(xlo,m5_dec_pair(extract_bits(v,12u,16u),M5_P1_32_MULT,M5_P1_32_ROT,M5_P1_32_M0,M5_P1_32_M1),lo);
     \\    hi=fma(xlo,m5_dec_pair(extract_bits(v,4u,16u),M5_P1_32_MULT,M5_P1_32_ROT,M5_P1_32_M0,M5_P1_32_M1),hi);
     \\    lo=fma(xhi,m5_dec_pair(extract_bits(v,8u,16u),M5_P1_32_MULT,M5_P1_32_ROT,M5_P1_32_M0,M5_P1_32_M1),lo);
     \\    hi=fma(xhi,m5_dec_pair(a,M5_P1_32_MULT,M5_P1_32_ROT,M5_P1_32_M0,M5_P1_32_M1),hi);
+    \\}
+    \\__attribute__((always_inline)) static inline void m5_pi_mac8_32_2(uint a,float2 x0l,float2 x0h,float2 x1l,float2 x1h,thread float2& lo0,thread float2& hi0,thread float2& lo1,thread float2& hi1) {
+    \\    const uint v=(simd_shuffle_rotate_up(a,1u)<<16u)|a;
+    \\    const float2 w0=m5_dec_pair(extract_bits(v,12u,16u),M5_P1_32_MULT,M5_P1_32_ROT,M5_P1_32_M0,M5_P1_32_M1);
+    \\    lo0=fma(x0l,w0,lo0); lo1=fma(x1l,w0,lo1);
+    \\    const float2 w1=m5_dec_pair(extract_bits(v,4u,16u),M5_P1_32_MULT,M5_P1_32_ROT,M5_P1_32_M0,M5_P1_32_M1);
+    \\    hi0=fma(x0l,w1,hi0); hi1=fma(x1l,w1,hi1);
+    \\    const float2 w2=m5_dec_pair(extract_bits(v,8u,16u),M5_P1_32_MULT,M5_P1_32_ROT,M5_P1_32_M0,M5_P1_32_M1);
+    \\    lo0=fma(x0h,w2,lo0); lo1=fma(x1h,w2,lo1);
+    \\    const float2 w3=m5_dec_pair(a,M5_P1_32_MULT,M5_P1_32_ROT,M5_P1_32_M0,M5_P1_32_M1);
+    \\    hi0=fma(x0h,w3,hi0); hi1=fma(x1h,w3,hi1);
     \\}
     \\__attribute__((always_inline)) static inline void m5_mac_g2(uint2 raw,bool is0,uint s,constant uint4* mp,uint m44,float2 xlo,float2 xhi,thread float& lo,thread float& hi) {
     \\    const uint4 m=*mp;
@@ -412,6 +428,19 @@ const simd_header = pair1MetaTable() ++
     \\    m5_smac2((w0>>((m.w>>5u)&31u))&0xFFFFu,m.x,rot,m.y,m.z,xhi,lo);
     \\    m5_smac2(w0&0xFFFFu,m.x,rot,m.y,m.z,xhi,hi);
     \\}
+    \\__attribute__((always_inline)) static inline void m5_mac_g2_2(uint2 raw,bool is0,uint s,constant uint4* mp,uint m44,float2 x0l,float2 x0h,float2 x1l,float2 x1h,thread float& lo0,thread float& hi0,thread float& lo1,thread float& hi1) {
+    \\    const uint4 m=*mp;
+    \\    const uint wrap=simd_broadcast(raw.y,31u);
+    \\    const uint a=is0?raw.x:raw.y;
+    \\    const uint b=is0?wrap:raw.x;
+    \\    const uint w0=uint(((ulong(b)<<32u)|ulong(a))>>s);
+    \\    const uint c0=((w0>>(m.w&31u))&0xFFFFu)|(((b>>s)<<15u)&m44);
+    \\    const uint rot=m.w>>20u;
+    \\    m5_smac2_2(c0,m.x,rot,m.y,m.z,x0l,x1l,lo0,lo1);
+    \\    m5_smac2_2((w0>>((m.w>>10u)&31u))&0xFFFFu,m.x,rot,m.y,m.z,x0l,x1l,hi0,hi1);
+    \\    m5_smac2_2((w0>>((m.w>>5u)&31u))&0xFFFFu,m.x,rot,m.y,m.z,x0h,x1h,lo0,lo1);
+    \\    m5_smac2_2(w0&0xFFFFu,m.x,rot,m.y,m.z,x0h,x1h,hi0,hi1);
+    \\}
     \\__attribute__((always_inline)) static inline void m5_mac_g3(uint2 raw,uint s,constant uint4* mp,float2 xlo,float2 xhi,thread float& lo,thread float& hi) {
     \\    const uint4 m=*mp;
     \\    const uint w0=uint(((ulong(raw.y)<<32u)|ulong(raw.x))>>s);
@@ -422,12 +451,29 @@ const simd_header = pair1MetaTable() ++
     \\    m5_smac2((w0>>((m.w>>5u)&31u))&0xFFFFu,m.x,19u,m.y,m.z,xhi,lo);
     \\    m5_smac2(w0&0xFFFFu,m.x,19u,m.y,m.z,xhi,hi);
     \\}
+    \\__attribute__((always_inline)) static inline void m5_mac_g3_2(uint2 raw,uint s,constant uint4* mp,float2 x0l,float2 x0h,float2 x1l,float2 x1h,thread float& lo0,thread float& hi0,thread float& lo1,thread float& hi1) {
+    \\    const uint4 m=*mp;
+    \\    const uint w0=uint(((ulong(raw.y)<<32u)|ulong(raw.x))>>s);
+    \\    const uint prior=simd_shuffle_rotate_up(w0,1u);
+    \\    const uint c0=((w0>>(m.w&31u))|(prior<<((m.w>>15u)&31u)))&0xFFFFu;
+    \\    m5_smac2_2(c0,m.x,19u,m.y,m.z,x0l,x1l,lo0,lo1);
+    \\    m5_smac2_2((w0>>((m.w>>10u)&31u))&0xFFFFu,m.x,19u,m.y,m.z,x0l,x1l,hi0,hi1);
+    \\    m5_smac2_2((w0>>((m.w>>5u)&31u))&0xFFFFu,m.x,19u,m.y,m.z,x0h,x1h,lo0,lo1);
+    \\    m5_smac2_2(w0&0xFFFFu,m.x,19u,m.y,m.z,x0h,x1h,hi0,hi1);
+    \\}
     \\__attribute__((always_inline)) static inline void m5_mac_g4(uint2 raw,float2 xlo,float2 xhi,thread float& lo,thread float& hi) {
     \\    const uint curr=raw.x,prev=raw.y;
     \\    m5_smac2(((prev<<8u)|(curr>>24u))&0xFFFFu,M5_P1_64_MULT,M5_P1_64_ROT,M5_P1_64_M0,M5_P1_64_M1,xlo,lo);
     \\    m5_smac2(extract_bits(curr,8u,16u),M5_P1_64_MULT,M5_P1_64_ROT,M5_P1_64_M0,M5_P1_64_M1,xlo,hi);
     \\    m5_smac2(curr>>16u,M5_P1_64_MULT,M5_P1_64_ROT,M5_P1_64_M0,M5_P1_64_M1,xhi,lo);
     \\    m5_smac2(curr&0xFFFFu,M5_P1_64_MULT,M5_P1_64_ROT,M5_P1_64_M0,M5_P1_64_M1,xhi,hi);
+    \\}
+    \\__attribute__((always_inline)) static inline void m5_mac_g4_2(uint2 raw,float2 x0l,float2 x0h,float2 x1l,float2 x1h,thread float& lo0,thread float& hi0,thread float& lo1,thread float& hi1) {
+    \\    const uint curr=raw.x,prev=raw.y;
+    \\    m5_smac2_2(((prev<<8u)|(curr>>24u))&0xFFFFu,M5_P1_64_MULT,M5_P1_64_ROT,M5_P1_64_M0,M5_P1_64_M1,x0l,x1l,lo0,lo1);
+    \\    m5_smac2_2(extract_bits(curr,8u,16u),M5_P1_64_MULT,M5_P1_64_ROT,M5_P1_64_M0,M5_P1_64_M1,x0l,x1l,hi0,hi1);
+    \\    m5_smac2_2(curr>>16u,M5_P1_64_MULT,M5_P1_64_ROT,M5_P1_64_M0,M5_P1_64_M1,x0h,x1h,lo0,lo1);
+    \\    m5_smac2_2(curr&0xFFFFu,M5_P1_64_MULT,M5_P1_64_ROT,M5_P1_64_M0,M5_P1_64_M1,x0h,x1h,hi0,hi1);
     \\}
     \\__attribute__((always_inline)) static inline void m5_reduce_store(threadgroup float* part,float2 a,float2 b,device float* y_row,uint S,uint sg,uint lane) {
     \\    a+=simd_shuffle_xor(a,1); a+=simd_shuffle_xor(a,2);
@@ -612,7 +658,39 @@ const simd =
     \\}
     \\if(W==16u) {
     \\    const device ushort* ph0=(const device ushort*)base+(lane^1u);
-    \\    for(uint row=first;row<stop;row++) {
+    \\    uint row=first;
+    \\    for(;row+1u<stop;row+=2u) {
+    \\        const device ushort* ph=ph0;
+    \\        const device float2* xp0=(const device float2*)(x+size_t(row)*pitch)+(lane&3u)+size_t(tk0)*8u;
+    \\        const device float2* xp1=(const device float2*)(x+size_t(row+1u)*pitch)+(lane&3u)+size_t(tk0)*8u;
+    \\        float2 lo0a=0.f,hi0a=0.f,lo1a=0.f,hi1a=0.f;
+    \\        float2 lo0b=0.f,hi0b=0.f,lo1b=0.f,hi1b=0.f;
+    \\        int rem_t=rem_t0;
+    \\        #pragma clang loop unroll(disable)
+    \\        for(;rem_t>1;rem_t-=int(step)) {
+    \\            const uint u=ph[0],v=ph[32u],t=ph[64u],zw=ph[96u];
+    \\            const float2 a0l=xp0[0],a0h=xp0[4],b0l=xp1[0],b0h=xp1[4];
+    \\            m5_pi_mac8_32_2(u,a0l,a0h,b0l,b0h,lo0a,hi0a,lo0b,hi0b);
+    \\            m5_pi_mac8_32_2(v,a0l,a0h,b0l,b0h,lo1a,hi1a,lo1b,hi1b);
+    \\            const float2 a1l=xp0[8],a1h=xp0[12],b1l=xp1[8],b1h=xp1[12];
+    \\            m5_pi_mac8_32_2(t,a1l,a1h,b1l,b1h,lo0a,hi0a,lo0b,hi0b);
+    \\            m5_pi_mac8_32_2(zw,a1l,a1h,b1l,b1h,lo1a,hi1a,lo1b,hi1b);
+    \\            ph+=step*64u; xp0+=step*8u; xp1+=step*8u;
+    \\        }
+    \\        if(rem_t>0) {
+    \\            const uint u=ph[0],v=ph[32u];
+    \\            const float2 a0l=xp0[0],a0h=xp0[4],b0l=xp1[0],b0h=xp1[4];
+    \\            m5_pi_mac8_32_2(u,a0l,a0h,b0l,b0h,lo0a,hi0a,lo0b,hi0b);
+    \\            m5_pi_mac8_32_2(v,a0l,a0h,b0l,b0h,lo1a,hi1a,lo1b,hi1b);
+    \\        }
+    \\        const uint dst0=DOWN?order[row]:row;
+    \\        m5_reduce_store(part,float2(lo0a.x+lo0a.y,hi0a.x+hi0a.y),float2(lo1a.x+lo1a.y,hi1a.x+hi1a.y),y+size_t(dst0)*outPitch+col,S,sg,lane);
+    \\        threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\        const uint dst1=DOWN?order[row+1u]:(row+1u);
+    \\        m5_reduce_store(part,float2(lo0b.x+lo0b.y,hi0b.x+hi0b.y),float2(lo1b.x+lo1b.y,hi1b.x+hi1b.y),y+size_t(dst1)*outPitch+col,S,sg,lane);
+    \\        if(row+2u<stop) threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\    }
+    \\    if(row<stop) {
     \\        const device ushort* ph=ph0;
     \\        const device float2* xp=(const device float2*)(x+size_t(row)*pitch)+(lane&3u)+size_t(tk0)*8u;
     \\        float2 lo0p=0.f,hi0p=0.f,lo1p=0.f,hi1p=0.f;
@@ -636,7 +714,6 @@ const simd =
     \\        }
     \\        const uint dst=DOWN?order[row]:row;
     \\        m5_reduce_store(part,float2(lo0p.x+lo0p.y,hi0p.x+hi0p.y),float2(lo1p.x+lo1p.y,hi1p.x+hi1p.y),y+size_t(dst)*outPitch+col,S,sg,lane);
-    \\        if(row+1u<stop) threadgroup_barrier(mem_flags::mem_threadgroup);
     \\    }
     \\} else if(W<=22u) {
     \\    constant uint4* mp=&m5_p1_meta[W-12u];
@@ -646,7 +723,43 @@ const simd =
     \\    const bool is0=(last==0u);
     \\    const uint s=(0u-end)&31u;
     \\    const device uint* p0=base+(is0?0u:(last-1u));
-    \\    for(uint row=first;row<stop;row++) {
+    \\    uint row=first;
+    \\    for(;row+1u<stop;row+=2u) {
+    \\        const device uint* p=p0;
+    \\        const device float2* xp0=(const device float2*)(x+size_t(row)*pitch)+(lane&3u)+size_t(tk0)*8u;
+    \\        const device float2* xp1=(const device float2*)(x+size_t(row+1u)*pitch)+(lane&3u)+size_t(tk0)*8u;
+    \\        float la=0.f,ha=0.f,mna=0.f,nna=0.f;
+    \\        float lb=0.f,hb=0.f,mnb=0.f,nnb=0.f;
+    \\        int rem_t=rem_t0;
+    \\        #pragma clang loop unroll(disable)
+    \\        for(;rem_t>1;rem_t-=int(step)) {
+    \\            const uint2 u=uint2(*(const device packed_uint2*)(p));
+    \\            const uint2 v=uint2(*(const device packed_uint2*)(p+W));
+    \\            const float2 a0l=xp0[0],a0h=xp0[4],b0l=xp1[0],b0h=xp1[4];
+    \\            m5_mac_g2_2(u,is0,s,mp,m44,a0l,a0h,b0l,b0h,la,ha,lb,hb);
+    \\            m5_mac_g2_2(v,is0,s,mp,m44,a0l,a0h,b0l,b0h,mna,nna,mnb,nnb);
+    \\            const uint2 t=uint2(*(const device packed_uint2*)(p+2u*W));
+    \\            const uint2 zw=uint2(*(const device packed_uint2*)(p+3u*W));
+    \\            const float2 a1l=xp0[8],a1h=xp0[12],b1l=xp1[8],b1h=xp1[12];
+    \\            m5_mac_g2_2(t,is0,s,mp,m44,a1l,a1h,b1l,b1h,la,ha,lb,hb);
+    \\            m5_mac_g2_2(zw,is0,s,mp,m44,a1l,a1h,b1l,b1h,mna,nna,mnb,nnb);
+    \\            p+=step*(2u*W); xp0+=step*8u; xp1+=step*8u;
+    \\        }
+    \\        if(rem_t>0) {
+    \\            const uint2 u=uint2(*(const device packed_uint2*)(p));
+    \\            const uint2 v=uint2(*(const device packed_uint2*)(p+W));
+    \\            const float2 a0l=xp0[0],a0h=xp0[4],b0l=xp1[0],b0h=xp1[4];
+    \\            m5_mac_g2_2(u,is0,s,mp,m44,a0l,a0h,b0l,b0h,la,ha,lb,hb);
+    \\            m5_mac_g2_2(v,is0,s,mp,m44,a0l,a0h,b0l,b0h,mna,nna,mnb,nnb);
+    \\        }
+    \\        const uint dst0=DOWN?order[row]:row;
+    \\        m5_reduce_store(part,float2(la,ha),float2(mna,nna),y+size_t(dst0)*outPitch+col,S,sg,lane);
+    \\        threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\        const uint dst1=DOWN?order[row+1u]:(row+1u);
+    \\        m5_reduce_store(part,float2(lb,hb),float2(mnb,nnb),y+size_t(dst1)*outPitch+col,S,sg,lane);
+    \\        if(row+2u<stop) threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\    }
+    \\    if(row<stop) {
     \\        const device uint* p=p0;
     \\        const device float2* xp=(const device float2*)(x+size_t(row)*pitch)+(lane&3u)+size_t(tk0)*8u;
     \\        float l=0.f,h=0.f,mn=0.f,nn=0.f;
@@ -674,7 +787,6 @@ const simd =
     \\        }
     \\        const uint dst=DOWN?order[row]:row;
     \\        m5_reduce_store(part,float2(l,h),float2(mn,nn),y+size_t(dst)*outPitch+col,S,sg,lane);
-    \\        if(row+1u<stop) threadgroup_barrier(mem_flags::mem_threadgroup);
     \\    }
     \\} else if(W<32u) {
     \\    constant uint4* mp=&m5_p1_meta[W-12u];
@@ -684,7 +796,44 @@ const simd =
     \\    const uint s=(0u-end)&31u;
     \\    const device uint* pl0=base+last;
     \\    const device uint* pp0=base+prev;
-    \\    for(uint row=first;row<stop;row++) {
+    \\    uint row=first;
+    \\    for(;row+1u<stop;row+=2u) {
+    \\        const device uint* pl=pl0;
+    \\        const device uint* pp=pp0;
+    \\        const device float2* xp0=(const device float2*)(x+size_t(row)*pitch)+(lane&3u)+size_t(tk0)*8u;
+    \\        const device float2* xp1=(const device float2*)(x+size_t(row+1u)*pitch)+(lane&3u)+size_t(tk0)*8u;
+    \\        float la=0.f,ha=0.f,mna=0.f,nna=0.f;
+    \\        float lb=0.f,hb=0.f,mnb=0.f,nnb=0.f;
+    \\        int rem_t=rem_t0;
+    \\        #pragma clang loop unroll(disable)
+    \\        for(;rem_t>1;rem_t-=int(step)) {
+    \\            const uint2 u=uint2(pl[0],pp[0]);
+    \\            const uint2 v=uint2(pl[W],pp[W]);
+    \\            const float2 a0l=xp0[0],a0h=xp0[4],b0l=xp1[0],b0h=xp1[4];
+    \\            m5_mac_g3_2(u,s,mp,a0l,a0h,b0l,b0h,la,ha,lb,hb);
+    \\            m5_mac_g3_2(v,s,mp,a0l,a0h,b0l,b0h,mna,nna,mnb,nnb);
+    \\            const uint2 t=uint2(pl[2u*W],pp[2u*W]);
+    \\            const uint2 zw=uint2(pl[3u*W],pp[3u*W]);
+    \\            const float2 a1l=xp0[8],a1h=xp0[12],b1l=xp1[8],b1h=xp1[12];
+    \\            m5_mac_g3_2(t,s,mp,a1l,a1h,b1l,b1h,la,ha,lb,hb);
+    \\            m5_mac_g3_2(zw,s,mp,a1l,a1h,b1l,b1h,mna,nna,mnb,nnb);
+    \\            pl+=step*(2u*W); pp+=step*(2u*W); xp0+=step*8u; xp1+=step*8u;
+    \\        }
+    \\        if(rem_t>0) {
+    \\            const uint2 u=uint2(pl[0],pp[0]);
+    \\            const uint2 v=uint2(pl[W],pp[W]);
+    \\            const float2 a0l=xp0[0],a0h=xp0[4],b0l=xp1[0],b0h=xp1[4];
+    \\            m5_mac_g3_2(u,s,mp,a0l,a0h,b0l,b0h,la,ha,lb,hb);
+    \\            m5_mac_g3_2(v,s,mp,a0l,a0h,b0l,b0h,mna,nna,mnb,nnb);
+    \\        }
+    \\        const uint dst0=DOWN?order[row]:row;
+    \\        m5_reduce_store(part,float2(la,ha),float2(mna,nna),y+size_t(dst0)*outPitch+col,S,sg,lane);
+    \\        threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\        const uint dst1=DOWN?order[row+1u]:(row+1u);
+    \\        m5_reduce_store(part,float2(lb,hb),float2(mnb,nnb),y+size_t(dst1)*outPitch+col,S,sg,lane);
+    \\        if(row+2u<stop) threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\    }
+    \\    if(row<stop) {
     \\        const device uint* pl=pl0;
     \\        const device uint* pp=pp0;
     \\        const device float2* xp=(const device float2*)(x+size_t(row)*pitch)+(lane&3u)+size_t(tk0)*8u;
@@ -713,12 +862,48 @@ const simd =
     \\        }
     \\        const uint dst=DOWN?order[row]:row;
     \\        m5_reduce_store(part,float2(l,h),float2(mn,nn),y+size_t(dst)*outPitch+col,S,sg,lane);
-    \\        if(row+1u<stop) threadgroup_barrier(mem_flags::mem_threadgroup);
     \\    }
     \\} else {
     \\    const device uint* pl0=base+lane;
     \\    const device uint* pp0=base+((lane+31u)&31u);
-    \\    for(uint row=first;row<stop;row++) {
+    \\    uint row=first;
+    \\    for(;row+1u<stop;row+=2u) {
+    \\        const device uint* pl=pl0;
+    \\        const device uint* pp=pp0;
+    \\        const device float2* xp0=(const device float2*)(x+size_t(row)*pitch)+(lane&3u)+size_t(tk0)*8u;
+    \\        const device float2* xp1=(const device float2*)(x+size_t(row+1u)*pitch)+(lane&3u)+size_t(tk0)*8u;
+    \\        float la=0.f,ha=0.f,mna=0.f,nna=0.f;
+    \\        float lb=0.f,hb=0.f,mnb=0.f,nnb=0.f;
+    \\        int rem_t=rem_t0;
+    \\        #pragma clang loop unroll(disable)
+    \\        for(;rem_t>1;rem_t-=int(step)) {
+    \\            const uint2 u=uint2(pl[0],pp[0]);
+    \\            const uint2 v=uint2(pl[32u],pp[32u]);
+    \\            const uint2 t=uint2(pl[64u],pp[64u]);
+    \\            const uint2 zw=uint2(pl[96u],pp[96u]);
+    \\            const float2 a0l=xp0[0],a0h=xp0[4],b0l=xp1[0],b0h=xp1[4];
+    \\            m5_mac_g4_2(u,a0l,a0h,b0l,b0h,la,ha,lb,hb);
+    \\            m5_mac_g4_2(v,a0l,a0h,b0l,b0h,mna,nna,mnb,nnb);
+    \\            const float2 a1l=xp0[8],a1h=xp0[12],b1l=xp1[8],b1h=xp1[12];
+    \\            m5_mac_g4_2(t,a1l,a1h,b1l,b1h,la,ha,lb,hb);
+    \\            m5_mac_g4_2(zw,a1l,a1h,b1l,b1h,mna,nna,mnb,nnb);
+    \\            pl+=step*64u; pp+=step*64u; xp0+=step*8u; xp1+=step*8u;
+    \\        }
+    \\        if(rem_t>0) {
+    \\            const uint2 u=uint2(pl[0],pp[0]);
+    \\            const uint2 v=uint2(pl[32u],pp[32u]);
+    \\            const float2 a0l=xp0[0],a0h=xp0[4],b0l=xp1[0],b0h=xp1[4];
+    \\            m5_mac_g4_2(u,a0l,a0h,b0l,b0h,la,ha,lb,hb);
+    \\            m5_mac_g4_2(v,a0l,a0h,b0l,b0h,mna,nna,mnb,nnb);
+    \\        }
+    \\        const uint dst0=DOWN?order[row]:row;
+    \\        m5_reduce_store(part,float2(la,ha),float2(mna,nna),y+size_t(dst0)*outPitch+col,S,sg,lane);
+    \\        threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\        const uint dst1=DOWN?order[row+1u]:(row+1u);
+    \\        m5_reduce_store(part,float2(lb,hb),float2(mnb,nnb),y+size_t(dst1)*outPitch+col,S,sg,lane);
+    \\        if(row+2u<stop) threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\    }
+    \\    if(row<stop) {
     \\        const device uint* pl=pl0;
     \\        const device uint* pp=pp0;
     \\        const device float2* xp=(const device float2*)(x+size_t(row)*pitch)+(lane&3u)+size_t(tk0)*8u;
@@ -747,7 +932,6 @@ const simd =
     \\        }
     \\        const uint dst=DOWN?order[row]:row;
     \\        m5_reduce_store(part,float2(l,h),float2(mn,nn),y+size_t(dst)*outPitch+col,S,sg,lane);
-    \\        if(row+1u<stop) threadgroup_barrier(mem_flags::mem_threadgroup);
     \\    }
     \\}
     \\
@@ -1085,7 +1269,7 @@ fn naxKpar(comptime kpar: u32) []const u8 {
         \\    #pragma clang loop unroll(disable)
         \\    for(uint sub=0u;sub<4u;++sub) {
         \\        const device uint* wt=blk+sub*(4u*w_u);
-        \\        #pragma clang loop unroll(disable)
+        \\        #pragma clang loop unroll(full)
         \\        for(uint t=0u;t<4u;++t) {
         \\            const uint2 v=m5_nax_read_i8(wt+t*w_u,meta);
         \\            bp[2u*t]=v.x; bp[2u*t+1u]=v.y;

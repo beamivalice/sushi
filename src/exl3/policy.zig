@@ -41,20 +41,20 @@ pub const MoeI8Schedule = enum {
     bm16_bn128,
     /// Register-direct `BM=32, BN=64` (`32x16x32`, 4 SGs, 0 B TG): `M_expert in [17..24]` (non-Ultra).
     bm32_bn64,
-    /// 4-SG (`128`t) pair-major `BM=64, BN=64`: wide 80-core M5 Ultra (`Class.d`) prefill where 8-SG (`256`t)
+    /// 4-SG (`128`t) pair-major `BM=64, BN=64`: wide 64-core M5 Ultra (`Class.d`) prefill where 8-SG (`256`t)
     /// and `BM=16 BN=128` regress prefill throughput by `-16.5%` on real DSv4.1 prompts.
     bm64_bn64_4sg,
-    /// Double-buffered `8-SG 64x64` (`16x32x32`, 8 SGs = 256t, 16 KB TG): `M_expert > 24` on M5 Max (`Class.c`).
+    /// Double-buffered `8-SG 64x64` (`16x32x32`, 8 SGs = 256t, 16 KB TG): `M_expert > 24` on M5 Max (`Class.s`).
     bm64_bn64_8sg,
     /// Fallback `BM=64, BN=32` (`16x32x32`, 4 SGs, 8 KB TG) when `out_dim` is not a multiple of 64 (or `.pack` on `Class.d`).
     bm64_bn32,
 };
 
 /// Selects the routed MoE INT8 NAX schedule strictly monotonically from `(rows, experts, topk)` for `class`:
-/// - `Class.d` (M5 Ultra, 80-core GPU): `nslots <= 16 * experts` (and `rows <= 16`) -> `.bm16_bn128`
+/// - `Class.d` (M5 Ultra, 64-core GPU): `nslots <= 16 * experts` (and `rows <= 16`) -> `.bm16_bn128`
 ///   (`+10.8%..+14.1%` on `rows/expert <= 16`); heavy prefill `> 16 * experts` -> `.bm64_bn64_4sg`
 ///   (`.tile_major`) or `.bm64_bn32` (`.pack`), preserving M5 Ultra `5.36–5.62k tok/s` prefill without BM32 dips.
-/// - Non-`Class.d` (e.g. M5 Max `Class.c`): 3-tier M-schedule (`<=16 -> .bm16_bn128`, `17..24 -> .bm32_bn64`,
+/// - Non-`Class.d` (e.g. M5 Max `Class.s`): 3-tier M-schedule (`<=16 -> .bm16_bn128`, `17..24 -> .bm32_bn64`,
 ///   `>24 -> .bm64_bn64_8sg`).
 pub fn moeI8ScheduleFor(rows: c_int, experts: u32, topk: c_int, tile_major: bool, class: device.Class) MoeI8Schedule {
     if (rows <= 0 or experts == 0 or topk <= 0) return .bm64_bn32;
@@ -67,9 +67,9 @@ pub fn moeI8ScheduleFor(rows: c_int, experts: u32, topk: c_int, tile_major: bool
     return .bm64_bn64_8sg;
 }
 
-/// Default non-Ultra (`Class.c` / M5 Max) 3-tier schedule helper.
+/// Default non-Ultra (`Class.s` / M5 Max) 3-tier schedule helper.
 pub fn moeI8Schedule(rows: c_int, experts: u32, topk: c_int, tile_major: bool) MoeI8Schedule {
-    return moeI8ScheduleFor(rows, experts, topk, tile_major, .c);
+    return moeI8ScheduleFor(rows, experts, topk, tile_major, .s);
 }
 
 /// Whether sparse `M_expert <= 16` (`nslots <= 16 * experts`) PAIR1 prefill on `Class.d` should

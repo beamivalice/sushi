@@ -487,19 +487,30 @@ pub var int8_prefill_force: ?bool = null;
 
 var int8_prefill_env: ?bool = null;
 
-const EnvBool = struct {
-    loaded: bool = false,
-    val: ?bool = null,
+pub const EnvBool = struct {
+    const NONE: u8 = 0;
+    const FALSE: u8 = 1;
+    const TRUE: u8 = 2;
+    loaded: std.atomic.Value(bool) = .init(false),
+    val: std.atomic.Value(u8) = .init(NONE),
 
-    fn get(self: *@This(), comptime name: [*:0]const u8) ?bool {
-        if (!self.loaded) {
-            self.loaded = true;
-            if (std.c.getenv(name)) |raw| {
-                const s = std.mem.span(raw);
-                if (s.len > 0) self.val = !(s[0] == '0' or s[0] == 'f' or s[0] == 'F' or s[0] == 'n' or s[0] == 'N');
-            }
+    pub fn parse(raw: ?[]const u8) u8 {
+        const s = raw orelse return NONE;
+        if (s.len == 0) return NONE;
+        return if (s[0] == '0' or s[0] == 'f' or s[0] == 'F' or s[0] == 'n' or s[0] == 'N') FALSE else TRUE;
+    }
+
+    pub fn get(self: *@This(), comptime name: [*:0]const u8) ?bool {
+        if (!self.loaded.load(.acquire)) {
+            const parsed = parse(if (std.c.getenv(name)) |raw| std.mem.span(raw) else null);
+            self.val.store(parsed, .release);
+            self.loaded.store(true, .release);
         }
-        return self.val;
+        return switch (self.val.load(.acquire)) {
+            FALSE => false,
+            TRUE => true,
+            else => null,
+        };
     }
 };
 

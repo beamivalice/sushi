@@ -67,7 +67,7 @@ Key policy constants and rules:
   non-NAX uses `sharedSmatActive` at `9..16` rows. On `Class.d` + `shared_nax` + `tile_major` with `group <= 2` and
   `isWideSgsGeometry` (`5120×2304` or TP2 `5120×1152`), `decodePolicy` selects wide-SG prepared decode (`pair_sgs = 16`,
   `pair_nsplit = 1`, `down_sgs = 6`; `NSG in {4, 6, 8, 16}` with barrier-free Part-B `sg >= 4u` guard); `group = 4`
-  (`wide_snax`) and narrower shapes remain on `NSG = 4`, `NSPLIT = 2`.
+  (`wide_snax`) keeps `pair_sgs = 4`, `pair_nsplit = 2`, `down_sgs = 6`, and narrower shapes remain on `NSG = 4`, `NSPLIT = 2`.
 - **Sorted NAX redirect (`routedNaxPrefillOn` / `routedNaxI8PrefillOn`):**
   - BF16 NAX (`routedNaxPrefillOn`): `rows >= 9` (`9..16` for `.ungated_fused`, `9..192` for `.none`),
     `nslots >= 96`, 128-aligned `(hidden, inter)`, `1..512` experts, no exactness overrides. On `Class.d` (M5 Ultra)
@@ -78,7 +78,7 @@ Key policy constants and rules:
 - **INT8 MoE schedule (`moeI8ScheduleFor`):**
   - `rows <= 16` or `nslots <= 16 * E`: `.bm16_bn128` (register-direct `16×32×32`, 4 SGs, 0 B TG).
   - `Class.d` (M5 Ultra) and `nslots > 16 * E`: `.bm64_bn64_4sg` (tile-major) or `.bm64_bn32` (pack order).
-  - Non-`Class.d` (e.g. M5 Max `Class.c`): `17..24 * E` -> `.bm32_bn64` (`32×16×32`, 4 SGs, 0 B TG);
+  - Non-`Class.d` (e.g. M5 Max `Class.s`): `17..24 * E` -> `.bm32_bn64` (`32×16×32`, 4 SGs, 0 B TG);
     `> 24 * E` -> `.bm64_bn64_8sg` (8 SGs, 16 KiB TG).
 - **Dense-rows tables:** `NAX_TUNED`, `NAX_ULTRA_K5`, `NAX_ULTRA_K6`, `SIMD_TUNED`, and `SIMD_SCALAR_TUNED` hold
   per-shape `(kph, nsplit)` pairs; shared-expert shapes stay off `NAX_TUNED`/`SIMD_TUNED` so `shared_trellis` receives

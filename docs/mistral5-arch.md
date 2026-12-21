@@ -132,7 +132,7 @@ Implemented in `src/mistral5/mistral5_mtp.zig`, `src/mistral5/mistral5_drafter.z
   - One `16 KiB` slab packs **`31` FP8 rows** (`16,368 B`, 99.9% density) or **`16` BF16 rows** (`16,384 B`, 100% density); GPU addressing uses bit-packed `phys_row = (slab_id << 5) | sub_row`.
   - Two runtime read paths: zero-event **Direct-LUT** while pages fit in the RAM slab pool, transitioning seamlessly to **Split-CB SSD** (`MTLSharedEvent`, `W_INFLIGHT = 32`, `ssd_io_governor` coordination with expert streaming) when pool headroom tightens.
   - Prefix cache persistence under offload writes DSA KV to `<tier.root>/kvp/e<id>.kvp` sidecars instead of copying KV rows back into RAM (retaining offloaded KV under RAM-only prefix cache too), with per-cache sidecar/restore bindings guarded by `slot_req_gen`. `kvp_required` and `spillBytesPerRequestFor` check `pageGeometryFor(&c, mtp_on).offloaded_layers > 0`, covering MTP-only attention configs; `setRowSpan` bills `indexBytesPerToken(c, false)` when `kvp_required`.
-  - Pipeline cache scope (`coolerPipelineScope` in `arch.zig`) hashes geometry, codecs, resolved `expert_cache_slots`, float specialization constants (`norm_eps`, `max_forget`, `dsa.norm_eps`, `routed_scale`, `mtp.dsa.norm_eps`), `SUSHI_M5_GREEDY_HEAD`, and `SUSHI_M5_NAX_MIN_ROWS`.
+  - Pipeline cache scope (`coolerPipelineScope` in `arch.zig`) hashes geometry, codecs, resolved `expert_cache_slots`, float specialization constants (`norm_eps`, `max_forget`, `dsa.norm_eps`, `routed_scale`, `mtp.dsa.norm_eps`), `SUSHI_M5_GREEDY_HEAD`, `SUSHI_M5_NAX_MIN_ROWS`, and `SUSHI_M5_P1_{UP_NSG,DOWN_NSG,SPLITK}`.
 
 ---
 

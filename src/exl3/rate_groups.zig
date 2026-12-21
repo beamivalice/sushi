@@ -859,18 +859,24 @@ pub var fused_shared_first: ?bool = null;
 pub var pair_sgs_force: ?u32 = null;
 pub var down_sgs_force: ?u32 = null;
 
-const EnvU32 = struct {
-    loaded: bool = false,
-    val: ?u32 = null,
+pub const EnvU32 = struct {
+    const NONE: u64 = std.math.maxInt(u64);
+    loaded: std.atomic.Value(bool) = .init(false),
+    val: std.atomic.Value(u64) = .init(NONE),
 
-    fn get(self: *@This(), comptime name: [*:0]const u8) ?u32 {
-        if (!self.loaded) {
-            self.loaded = true;
-            if (std.c.getenv(name)) |raw| {
-                self.val = std.fmt.parseInt(u32, std.mem.span(raw), 10) catch null;
-            }
+    pub fn parse(raw: ?[]const u8) u64 {
+        const s = raw orelse return NONE;
+        return std.fmt.parseInt(u32, s, 10) catch NONE;
+    }
+
+    pub fn get(self: *@This(), comptime name: [*:0]const u8) ?u32 {
+        if (!self.loaded.load(.acquire)) {
+            const parsed = parse(if (std.c.getenv(name)) |raw| std.mem.span(raw) else null);
+            self.val.store(parsed, .release);
+            self.loaded.store(true, .release);
         }
-        return self.val;
+        const v = self.val.load(.acquire);
+        return if (v == NONE) null else @intCast(v);
     }
 };
 
