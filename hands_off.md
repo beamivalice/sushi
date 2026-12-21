@@ -27,7 +27,7 @@ Portable handoff for testing, parity verification, and A/B benchmarking of the `
 
 ## 2. Apple M5 Ultra Reference Results (`main` `f882384d5` vs `research/pair1-kernels`)
 
-Measured back-to-back paired warm-archive on M5 Ultra (80-core GPU, `Class.d`) using `sushi bench --rungs 4k --tokens 128 --code-only`.
+Measured back-to-back paired warm-archive on M5 Ultra (64-core GPU, `Class.d`) using `sushi bench --rungs 4k --tokens 128 --code-only`.
 
 ### 2.1 NAX (Default — M5 Neural Accelerators)
 
