@@ -2318,8 +2318,10 @@ test "a non-STQ DeepSeek pack names an ssd_prefetch it ignores, from the flag or
     try std.testing.expect(prefetchIgnoredLine(&config) == null);
     config.overrides.ssd_prefetch = 30;
     try std.testing.expect(std.mem.indexOf(u8, prefetchIgnoredLine(&config).?, "model-settings.json ssd_prefetch is ignored") != null);
-    config.ssd_prefetch = 50;
-    try std.testing.expect(std.mem.indexOf(u8, prefetchIgnoredLine(&config).?, "--ssd-prefetch is ignored") != null);
+    config.ssd_prefetch = .{ .pct = 50 };
+    try std.testing.expect(std.mem.indexOf(u8, prefetchIgnoredLine(&config).?, "--ssd-prefetch (percent or auto) is ignored") != null);
+    config.ssd_prefetch = .auto;
+    try std.testing.expect(std.mem.indexOf(u8, prefetchIgnoredLine(&config).?, "--ssd-prefetch (percent or auto) is ignored") != null);
 }
 
 test "dsv41 warm: a manifest stands in for the engine's sampled verdict and wide chunks; MLX's spilled-route prefill chain is warmed only where prefill is MLX's" {

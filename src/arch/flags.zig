@@ -702,19 +702,26 @@ test "settingsFit: arch borrows the config's model_type, so a row keeps its own 
 
 test "--ssd-prefetch is refused where there is no expert prefetcher, before the weights load, and its model setting is ignored there" {
     if (!built("deepseek_v41")) return error.SkipZigTest;
-    const use = LaunchFlagUse{ .ssd_prefetch = true };
-    var dsv41 = model.ModelConfig{ .model_type = "deepseek_v41" };
-    dsv41.overrides.ssd_prefetch = 30;
-    try testing.expect(archFlagRefusal(&dsv41, use) == null);
-    try testing.expect(settingsSsdPrefetchIgnoredLine(&dsv41) == null);
-    for ([_][]const u8{ "qwen4_exp", "mimo_v2", "glm5_next" }) |arch| {
-        if (!built(arch)) continue;
-        var cfg = model.ModelConfig{ .model_type = arch };
-        try testing.expectEqualStrings("--ssd-prefetch has no effect on this model: it has no expert prefetcher; drop the flag", archFlagRefusal(&cfg, use) orelse return error.TestExpectedRefusal);
-        try testing.expect(archFlagRefusal(&cfg, .{}) == null);
-        try testing.expect(settingsSsdPrefetchIgnoredLine(&cfg) == null);
-        cfg.overrides.ssd_prefetch = 30;
-        try testing.expectEqualStrings("model-settings.json ssd_prefetch is ignored: this model has no expert prefetcher", settingsSsdPrefetchIgnoredLine(&cfg).?);
+    for ([_]model.SsdPrefetchMode{ .{ .pct = 50 }, .auto }) |mode| {
+        const use = LaunchFlagUse{ .ssd_prefetch = true };
+        var dsv41 = model.ModelConfig{ .model_type = "deepseek_v41", .ssd_prefetch = mode };
+        dsv41.overrides.ssd_prefetch = 30;
+        try testing.expect(archFlagRefusal(&dsv41, use) == null);
+        try testing.expect(settingsSsdPrefetchIgnoredLine(&dsv41) == null);
+        for ([_][]const u8{ "hy_v4_flash", "step5_vl" }) |arch| {
+            if (!built(arch)) continue;
+            var ok_cfg = model.ModelConfig{ .model_type = arch, .ssd_prefetch = mode };
+            try testing.expect(archFlagRefusal(&ok_cfg, .{ .ssd_prefetch = ok_cfg.ssd_prefetch != null }) == null);
+        }
+        for ([_][]const u8{ "qwen4_exp", "mimo_v2", "glm5_next" }) |arch| {
+            if (!built(arch)) continue;
+            var cfg = model.ModelConfig{ .model_type = arch, .ssd_prefetch = mode };
+            try testing.expectEqualStrings("--ssd-prefetch has no effect on this model: it has no expert prefetcher; drop the flag", archFlagRefusal(&cfg, .{ .ssd_prefetch = cfg.ssd_prefetch != null }) orelse return error.TestExpectedRefusal);
+            try testing.expect(archFlagRefusal(&cfg, .{}) == null);
+            try testing.expect(settingsSsdPrefetchIgnoredLine(&cfg) == null);
+            cfg.overrides.ssd_prefetch = 30;
+            try testing.expectEqualStrings("model-settings.json ssd_prefetch is ignored: this model has no expert prefetcher", settingsSsdPrefetchIgnoredLine(&cfg).?);
+        }
     }
 }
 

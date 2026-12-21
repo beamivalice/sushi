@@ -144,6 +144,9 @@ pub fn PrefetchCtlFor(comptime Engine: type) type {
             self.prefetcher = try Prefetcher.create(host, serving, credit, smallestExpertBytes(self));
             self.pfq_last_total = 0;
             self.pfq_last_nowork = 0;
+            self.pfq_last_fast = 0;
+            self.pfq_last_inflight = 0;
+            self.pfq_last_queued = 0;
         }
 
         /// Probes SSD read rate and starts the expert prefetcher at `pct`% of measured bandwidth for

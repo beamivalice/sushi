@@ -248,10 +248,12 @@ pub const Engine = struct {
     copy_bytes_total: u64 = 0,
     /// Wide routes whose fill the caller staged (`prepareHostStaged`).
     staged_routes: u64 = 0,
-    /// Last cumulative prefetch-claim counters handed to `refillCredit`; their per-forward deltas
-    /// feed the adaptive credit (`--ssd-prefetch auto`).
+    /// Last cumulative prefetch-claim counters handed to `refillCredit` and logged as per-forward `pfq=` deltas.
     pfq_last_total: u64 = 0,
     pfq_last_nowork: u64 = 0,
+    pfq_last_fast: u64 = 0,
+    pfq_last_inflight: u64 = 0,
+    pfq_last_queued: u64 = 0,
     /// The next staged route marks the ranges its stages write instead of the slabs whole (`prepareHostStagedRanged`).
     range_marks: bool = false,
     /// Defer `splitBank` until `finishPrefillSplit` so `fill_marks` clear before `concatenate` reads the scale slabs.
@@ -839,9 +841,12 @@ pub const Engine = struct {
     pub fn finishForward(self: *Engine, rows: usize) void {
         self.forward_count += 1;
         const wall_ns = self.forward_clock.lap() -| self.hosted_overshoot_ns_forward;
-        // Drop encode holds before harvesting: their unharvested parked reads are this forward's waste,
-        // and the leftover-trace fold below must see them before the next beginForward clears the traces.
-        if (self.prefetcher) |pf| pf.clearEncodeHolds();
+        // Drop encode holds and drain Phase-2 unadmitted waste before harvesting so both land in this
+        // forward's signals before the next beginForward clears the traces.
+        if (self.prefetcher) |pf| {
+            pf.clearEncodeHolds();
+            pf.drainLandedWaste();
+        }
         var acc = Breakdown{
             .forward = self.forward_count,
             .rows = rows,
@@ -876,20 +881,33 @@ pub const Engine = struct {
         const read_total = self.fillStats().bytes_read;
         expert_stats.process.recordForward(.{ .wall_ns = wall_ns, .routes = acc.union_members, .hits = acc.hits, .fill_bytes = acc.fill_bytes, .fill_ns = acc.fill_ns, .ssd_read_bytes = read_total -| self.read_reported });
         self.read_reported = read_total;
+        var pfq_fast: u64 = 0;
+        var pfq_inflight: u64 = 0;
+        var pfq_nowork: u64 = 0;
         if (self.prefetcher) |pf| {
             const claims_total_now = pf.claims_total.load(.monotonic);
             const claims_nowork_now = pf.claims_nowork.load(.monotonic);
+            const claims_fast_now = pf.claims_fast_hit.load(.monotonic);
+            const claims_inflight_now = pf.claims_hit_inflight.load(.monotonic);
+            const jobs_queued_now = pf.jobs_queued.load(.monotonic);
+            pfq_fast = claims_fast_now -| self.pfq_last_fast;
+            pfq_inflight = claims_inflight_now -| self.pfq_last_inflight;
+            pfq_nowork = claims_nowork_now -| self.pfq_last_nowork;
             if (pf.refillCredit(wall_ns, acc.fill_bytes, .{
                 .hit = acc.pf_hit,
                 .wasted = acc.pf_wasted,
                 .late = acc.pf_late,
                 .claims = claims_total_now -| self.pfq_last_total,
-                .nowork = claims_nowork_now -| self.pfq_last_nowork,
+                .nowork = pfq_nowork,
+                .jobs_queued = jobs_queued_now -| self.pfq_last_queued,
             })) |adj| {
                 log.info("[expert-stream] prefetch auto: credit {d:.0}% -> {d:.0}% (waste {d:.1}%, late {d:.2}%, cover {d:.0}%)\n", .{ adj.from, adj.to, adj.waste * 100, adj.late * 100, adj.cover * 100 });
             }
             self.pfq_last_total = claims_total_now;
             self.pfq_last_nowork = claims_nowork_now;
+            self.pfq_last_fast = claims_fast_now;
+            self.pfq_last_inflight = claims_inflight_now;
+            self.pfq_last_queued = jobs_queued_now;
         }
         // A load whose every expert is resident streams nothing: its breakdown is all zeros, shown only at debug level.
         if (!log.isDebug() and self.allResident()) return;
@@ -898,9 +916,6 @@ pub const Engine = struct {
         if (!scheduled and !acc.probe and !(rows > 64 and log.isDebug())) return;
         const fill_seconds = @as(f64, @floatFromInt(acc.fill_ns)) / 1e9;
         const fills = self.fillStats();
-        const pfq_fast: u64 = if (self.prefetcher) |pf| pf.claims_fast_hit.load(.monotonic) else 0;
-        const pfq_inflight: u64 = if (self.prefetcher) |pf| pf.claims_hit_inflight.load(.monotonic) else 0;
-        const pfq_nowork: u64 = if (self.prefetcher) |pf| pf.claims_nowork.load(.monotonic) else 0;
         log.info("[expert-stream] forward={d} rows={d} wall_ms={d:.1} route_ms={d:.1} fill_ms={d:.1} compute_ms={d:.1} other_ms={d:.1} fill_gb={d:.3} fill_gbps={d:.2} fill_bytes_per_row={d} hits={d}/{d} slab_leaks={d} copy_ms={d:.1} unions={d} staged_routes={d} bounced_gb={d:.3} reshuffled_gb={d:.3} reads={d} reads_direct={d} issued_gb={d:.3} pread_s={d:.2} fill_s={d:.2} pf={d}/{d}/{d} pfq={d}/{d}/{d}\n", .{
             acc.forward,
             acc.rows,

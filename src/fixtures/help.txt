@@ -377,6 +377,8 @@ Options:
                         DeepSeek auto uses 1M rows and disk scales (~0.57 GB).
                         Hy4 auto uses 1M rows (~0.84 GB), off below 48 GiB.
   --ssd-prefetch <n|auto>  Streamed-expert prefetch read cap (default: 0, off).
+                        `auto` starts at 65 and adapts the cap to the
+                        prefetch's observed hit/waste/late rate (range 10..100).
                         The share, in percent (0..100), of this Mac's SSD
                         read rate (measured at load) that the expert
                         reads of a streamed load may use, the reads a

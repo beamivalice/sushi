@@ -367,7 +367,7 @@ pub const USAGE =
     \\  --engram-resident-scales <auto|on|off>  Keep e8m0 scales in RAM.
     \\                        DeepSeek auto uses 1M rows and disk scales (~0.57 GB).
     \\                        Hy4 auto uses 1M rows (~0.84 GB), off below 48 GiB.
-    \\  --ssd-prefetch <n>    streamed-expert prefetch read cap: percent (0..100, default 0) of the SSD read rate; 0 = no prefetch
+    \\  --ssd-prefetch <n|auto>  streamed-expert prefetch read cap: percent (0..100, default 0) or `auto` (starts at 65, adapts 10..100); 0 = no prefetch
     \\  --mtp                 keep the MTP head resident (refused under streaming)
     \\  --no-mtp              do not keep it (the default; the teacher runs without a head)
     \\  --expert-pick-tolerance <n>  compare only, LOSSY: swap a missed streamed expert for a cached one within n (0..0.6)

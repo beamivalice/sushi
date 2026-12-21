@@ -11,13 +11,14 @@ pub const auto_max_pct: f64 = 100;
 
 /// Per-forward prefetch observations feeding the adaptive credit: routed experts a prefetch supplied
 /// (`hit`), prefetched experts no route wanted (`wasted`), prefetch reads that landed after their layer
-/// routed (`late`), and host claims with or without any prefetch work for their layer.
+/// routed (`late`), host claims with or without any prefetch work for their layer, and prefetch jobs queued.
 pub const PfSignals = struct {
     hit: u64 = 0,
     wasted: u64 = 0,
     late: u64 = 0,
     claims: u64 = 0,
     nowork: u64 = 0,
+    jobs_queued: u64 = 0,
 };
 
 /// A percent change the adaptive credit made plus the EMA snapshot behind it, so the caller can
@@ -42,17 +43,23 @@ pub const PrefetchCredit = struct {
     late_ema: f64 = 0,
     cover_ema: f64 = 0,
     cooldown: u32 = 0,
-    /// Qualifying forwards fed to `adapt` so far; the first one seeds the EMAs instead of decaying them from zero.
+    /// Qualifying forwards fed to `adapt` so far, plus per-metric sample counts so zero-denominator
+    /// forwards never poison an EMA with a fake zero observation.
     samples: u32 = 0,
+    waste_samples: u32 = 0,
+    late_samples: u32 = 0,
+    cover_samples: u32 = 0,
 
     pub fn init(pct: u8, max_bps: f64, target_layers: usize) PrefetchCredit {
         return .{ .pct = @floatFromInt(pct), .max_bps = max_bps, .target_layers = @floatFromInt(@max(target_layers, 1)) };
     }
 
     /// `init` with the adaptive controller engaged (`--ssd-prefetch auto`).
+    /// Starts with a 9-forward cooldown so the controller gathers a full 10-forward window before its first step.
     pub fn initAuto(pct: u8, max_bps: f64, target_layers: usize) PrefetchCredit {
         var c = init(pct, max_bps, target_layers);
         c.auto = true;
+        c.cooldown = 9;
         return c;
     }
 
@@ -82,28 +89,47 @@ pub const PrefetchCredit = struct {
 
     /// EMA over per-forward claim outcomes, adjusting `pct` at most once per ten qualifying forwards:
     /// cut on waste (predictions miss) or lateness (the SSD is saturated), grow while coverage stays
-    /// low with clean predictions. Forwards with too few claims to judge leave every EMA untouched.
+    /// low with clean predictions. Forwards with zero prefetch outcomes (non-prefetchable widths,
+    /// 100%-cached warmups, zero-grant rounds) or too few claims leave every EMA and cooldown untouched.
     fn adapt(self: *PrefetchCredit, sig: PfSignals) ?Adjustment {
+        const waste_denom = sig.hit + sig.wasted;
+        const late_denom = sig.hit + sig.late;
+        const observed = waste_denom + sig.late;
+        if (observed == 0) return null;
         // A flat 20-claim bar would lock out models with few streamed layers; scale it to the layer count.
         const min_claims: u64 = @intFromFloat(@min(20.0, @max(self.target_layers / 2.0, 1.0)));
         if (sig.claims < min_claims) return null;
-        const hit: f64 = @floatFromInt(sig.hit);
-        const late_f: f64 = @floatFromInt(sig.late);
-        const waste = @as(f64, @floatFromInt(sig.wasted)) / @max(hit + @as(f64, @floatFromInt(sig.wasted)), 1);
-        // Late is a share of everything the prefetch supplied (hits plus lates), so it stays inside 0..1.
-        const late = late_f / @max(hit + late_f, 1);
-        const cover = 1.0 - @as(f64, @floatFromInt(@min(sig.nowork, sig.claims))) / @as(f64, @floatFromInt(sig.claims));
         const alpha = 0.1;
-        // Seed the EMAs with the first qualifying forward: one cold round must not pin the percent
-        // (a zero-seeded cover_ema forced instant growth on any clean start).
-        if (self.samples == 0) {
-            self.waste_ema = waste;
-            self.late_ema = late;
-            self.cover_ema = cover;
-        } else {
-            self.waste_ema += alpha * (waste - self.waste_ema);
-            self.late_ema += alpha * (late - self.late_ema);
-            self.cover_ema += alpha * (cover - self.cover_ema);
+        if (waste_denom > 0) {
+            const waste = @as(f64, @floatFromInt(sig.wasted)) / @as(f64, @floatFromInt(waste_denom));
+            if (self.waste_samples == 0) {
+                self.waste_ema = waste;
+            } else {
+                self.waste_ema += alpha * (waste - self.waste_ema);
+            }
+            self.waste_samples += 1;
+        }
+        if (late_denom > 0) {
+            // Late is a share of everything the prefetch supplied (hits plus lates), so it stays inside 0..1.
+            const late = @as(f64, @floatFromInt(sig.late)) / @as(f64, @floatFromInt(late_denom));
+            if (self.late_samples == 0) {
+                self.late_ema = late;
+            } else {
+                self.late_ema += alpha * (late - self.late_ema);
+            }
+            self.late_samples += 1;
+        }
+        // Only feed coverage when this forward actively queued or supplied prefetches (never let a
+        // non-prefetchable forward carrying aborted-forward waste pull cover_ema down and ramp pct).
+        const cover_active = sig.jobs_queued > 0 or sig.hit + sig.late > 0;
+        if (cover_active) {
+            const cover = 1.0 - @as(f64, @floatFromInt(@min(sig.nowork, sig.claims))) / @as(f64, @floatFromInt(sig.claims));
+            if (self.cover_samples == 0) {
+                self.cover_ema = cover;
+            } else {
+                self.cover_ema += alpha * (cover - self.cover_ema);
+            }
+            self.cover_samples += 1;
         }
         self.samples += 1;
         if (self.cooldown > 0) {
@@ -111,11 +137,11 @@ pub const PrefetchCredit = struct {
             return null;
         }
         const from = self.pct;
-        if (self.waste_ema > 0.10) {
+        if (self.waste_samples > 0 and self.waste_ema > 0.10) {
             self.pct = @max(auto_min_pct, self.pct * 0.9);
-        } else if (self.late_ema > 0.03) {
+        } else if (self.late_samples > 0 and self.late_ema > 0.03) {
             self.pct = @max(auto_min_pct, self.pct * 0.95);
-        } else if (self.cover_ema < 0.25 and self.waste_ema < 0.05 and self.late_ema < 0.01 and self.pct < auto_max_pct) {
+        } else if (cover_active and self.cover_samples > 0 and self.waste_samples > 0 and self.late_samples > 0 and self.cover_ema < 0.25 and self.waste_ema < 0.05 and self.late_ema < 0.01 and self.pct < auto_max_pct) {
             // Hysteresis on lateness (cut above 3%, grow only below 1%) so a borderline SSD does not ping-pong.
             self.pct = @min(auto_max_pct, self.pct * 1.05);
         }
@@ -460,11 +486,59 @@ test "prefetch credit auto: lateness is a share of supply and the cut has hyster
     try std.testing.expectEqual(@as(f64, 80), c2.pct);
 }
 
-test "prefetch credit auto: adjustments land at most once per ten qualifying forwards" {
-    var c = PrefetchCredit.initAuto(50, 1e9, 40);
-    const low = PfSignals{ .hit = 10, .wasted = 0, .late = 0, .claims = 100, .nowork = 100 };
-    // The seeding forward may adjust; the next nine qualifying forwards never do.
-    _ = c.refillObserved(std.time.ns_per_s, 0, low);
+test "prefetch credit auto: cold-start forward 1 stays at 65% and adjustments land at most once per ten qualifying forwards" {
+    var c = PrefetchCredit.initAuto(auto_start_pct, 1e9, 40);
+    // Clean, under-covered cold start: forwards 1..9 gather the initial window without bumping pct.
+    const low = PfSignals{ .hit = 10, .wasted = 0, .late = 0, .claims = 100, .nowork = 95, .jobs_queued = 5 };
+    for (0..9) |_| {
+        try std.testing.expect(c.refillObserved(std.time.ns_per_s, 0, low) == null);
+        try std.testing.expectEqual(@as(f64, auto_start_pct), c.pct);
+    }
+    const first_adj = c.refillObserved(std.time.ns_per_s, 0, low) orelse return error.TestExpectedAdjustment;
+    try std.testing.expectEqual(@as(f64, auto_start_pct), first_adj.from);
+    try std.testing.expect(first_adj.to > first_adj.from);
+    // The next nine qualifying forwards stay in cooldown; the tenth may adjust again.
     for (0..9) |_| try std.testing.expect(c.refillObserved(std.time.ns_per_s, 0, low) == null);
     try std.testing.expect(c.refillObserved(std.time.ns_per_s, 0, low) != null);
+}
+
+test "prefetch credit auto: zero-activity and zero-denominator forwards never decay EMAs or ramp pct to 100%" {
+    // Non-prefetchable / all-cached / zero-grant forwards (claims > 0, nowork == claims, zero prefetch outcomes)
+    // must never ramp pct from 65% or burn cooldown.
+    var idle = PrefetchCredit.initAuto(auto_start_pct, 1e9, 40);
+    const noop = PfSignals{ .hit = 0, .wasted = 0, .late = 0, .claims = 100, .nowork = 100, .jobs_queued = 0 };
+    for (0..100) |_| {
+        try std.testing.expect(idle.refillObserved(std.time.ns_per_s, 0, noop) == null);
+    }
+    try std.testing.expectEqual(@as(f64, auto_start_pct), idle.pct);
+    try std.testing.expectEqual(@as(u32, 0), idle.samples);
+    try std.testing.expectEqual(@as(u32, 9), idle.cooldown);
+
+    // Seed real waste (50%) and lateness (20%), then feed zero-activity and zero-denominator forwards:
+    // neither waste_ema nor late_ema may decay when its denominator is zero.
+    var c = PrefetchCredit.initAuto(auto_start_pct, 1e9, 40);
+    const seed = PfSignals{ .hit = 40, .wasted = 40, .late = 10, .claims = 100, .nowork = 0, .jobs_queued = 10 };
+    _ = c.refillObserved(std.time.ns_per_s, 0, seed);
+    try std.testing.expectApproxEqAbs(@as(f64, 0.5), c.waste_ema, 1e-12);
+    try std.testing.expectApproxEqAbs(@as(f64, 0.2), c.late_ema, 1e-12);
+    try std.testing.expectEqual(@as(f64, 1.0), c.cover_ema);
+
+    for (0..50) |_| _ = c.refillObserved(std.time.ns_per_s, 0, noop);
+    try std.testing.expectApproxEqAbs(@as(f64, 0.5), c.waste_ema, 1e-12);
+    try std.testing.expectApproxEqAbs(@as(f64, 0.2), c.late_ema, 1e-12);
+    try std.testing.expectEqual(@as(f64, 1.0), c.cover_ema);
+
+    // Pure-late forward (hit + wasted == 0) must not decay waste_ema.
+    const pure_late = PfSignals{ .hit = 0, .wasted = 0, .late = 20, .claims = 100, .nowork = 0, .jobs_queued = 5 };
+    _ = c.refillObserved(std.time.ns_per_s, 0, pure_late);
+    try std.testing.expectApproxEqAbs(@as(f64, 0.5), c.waste_ema, 1e-12);
+    try std.testing.expect(c.late_ema > 0.2);
+
+    // Pure-waste forward (hit + late == 0, jobs_queued == 0) must not decay late_ema or cover_ema.
+    const late_before = c.late_ema;
+    const pure_waste = PfSignals{ .hit = 0, .wasted = 20, .late = 0, .claims = 100, .nowork = 100, .jobs_queued = 0 };
+    _ = c.refillObserved(std.time.ns_per_s, 0, pure_waste);
+    try std.testing.expectEqual(late_before, c.late_ema);
+    try std.testing.expectEqual(@as(f64, 1.0), c.cover_ema);
+    try std.testing.expect(c.waste_ema > 0.5);
 }

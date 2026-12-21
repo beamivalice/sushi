@@ -111,8 +111,8 @@ pub fn DecodeOverlapFor(comptime Deps: type) type {
             if (!canDecodeOverlap(self, layer_index)) return null;
             if (occurrences.len < 2 or occurrences.len > DecodeOverlap.max_picks) return null;
             if (self.io_pool == null or self.prefill_prep != null) return null;
-            self.prefetchWait(layer_index);
             self.drainPendingReaders();
+            self.prefetchClaimRoute(layer_index, occurrences);
 
             const layer = &self.layers[layer_index];
             if (!layer.active or layer.borrowed or layer.resident_map.ctx != null) return null;

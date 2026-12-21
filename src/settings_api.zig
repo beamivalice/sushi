@@ -2223,7 +2223,7 @@ pub fn applyModelEditsOnEntryWithResolver(
             if (xfm) |x| x.config.overrides.expert_cache_bias = val;
             out.applied += 1;
         } else if (eql(u8, e.key, "ssd_prefetch")) {
-            if (isLocked(locks, e.key) or !idle) continue;
+            if (isLocked(locks, e.key) or c.ssd_prefetch != null or !idle) continue;
             const val: ?u8 = if (e.value) |v| (std.math.cast(u8, v.integer) orelse continue) else null;
             var probe = c.snapshot();
             probe.overrides.ssd_prefetch = val;
@@ -2242,7 +2242,6 @@ pub fn applyModelEditsOnEntryWithResolver(
                         eng.prefetchQuiesce();
                         const probe_rate = eng.probeReadRate() catch continue;
                         if (probe_rate.max_bps <= 0) continue;
-                        if (c.ssdPrefetchAuto()) log.info("expert-stream: prefetch auto suspended by settings ssd_prefetch {d} until restart\n", .{new_pct});
                         const new_credit = @import("expert_stream.zig").PrefetchCredit.init(new_pct, probe_rate.max_bps, eng.prefetchTargets(lead));
                         const io = std.Io.Threaded.global_single_threaded.io();
                         pf.mu.lockUncancelable(io);
