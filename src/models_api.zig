@@ -2819,6 +2819,13 @@ test "models_api: streamingRowPartWith emits memory_budget_gb and weight_budget_
     cfg.expert_memory_budget_tenths = 530;
     cfg.expert_weight_budget_tenths = 0;
     cfg.expert_ssd_budget_bytes = 42 << 30;
+    var chat_cfg = chat_mod.ChatConfig{
+        .chat_template = "",
+        .bos_token = null,
+        .eos_token = null,
+        .add_bos_token = false,
+        .allocator = t.allocator,
+    };
     var entry = model_registry_mod.LoadedModel{
         .allocator = t.allocator,
         .id = "qwen-mem-only",
@@ -2829,7 +2836,7 @@ test "models_api: streamingRowPartWith emits memory_budget_gb and weight_budget_
         .weights = null,
         .handle = null,
         .tokenizer = null,
-        .chat_config = null,
+        .chat_config = &chat_cfg,
         .vision_encoder = null,
         .drafter_path = "",
         .drafter_block_size = 0,

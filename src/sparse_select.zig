@@ -216,11 +216,10 @@ pub const TOPK_BODY =
     \\#if TOPK_HAS_F4
     \\    if (((reinterpret_cast<size_t>(xr) & 15u) == 0u) && n >= 4) {
     \\      const int _tk_n4 = n >> 2;
-    \\      const device float4* _tk_xr4 = reinterpret_cast<const device float4*>(xr);
     \\      for (int _tk_base4 = int(sg) * 32; _tk_base4 < _tk_n4; _tk_base4 += TG) {
     \\        const int _tk_i4 = _tk_base4 + int(lane);
     \\        const bool _tk_v4 = _tk_i4 < _tk_n4;
-    \\        const float4 _tk_f4 = _tk_v4 ? _tk_xr4[_tk_i4] : float4(0.0f);
+    \\        const float4 _tk_f4 = _tk_v4 ? sushi_load_f4(xr, _tk_i4) : float4(0.0f);
     \\        _tk_add_bin(_tk_hist, _tk_v4, sushi_key(_tk_f4.x) >> 21);
     \\        _tk_add_bin(_tk_hist, _tk_v4, sushi_key(_tk_f4.y) >> 21);
     \\        _tk_add_bin(_tk_hist, _tk_v4, sushi_key(_tk_f4.z) >> 21);
@@ -431,6 +430,8 @@ pub const TOPK_MERGE_SOURCE = TOPK_PRE ++
 
 pub const TOPK_HEADER = metal_keys.HEADER ++
     \\inline uint sushi_key(float f) { return sushi_float_key_nan_high(f); }
+    \\inline float4 sushi_load_f4(const device float* p, int i) { return reinterpret_cast<const device float4*>(p)[i]; }
+    \\inline float4 sushi_load_f4(const constant float* p, int i) { return reinterpret_cast<const constant float4*>(p)[i]; }
 ;
 
 /// The indexer's scores `[L, nb]`: sum over heads of weight * relu(q_h . k_n), a weight being its projection times

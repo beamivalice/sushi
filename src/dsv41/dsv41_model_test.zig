@@ -1503,7 +1503,8 @@ test "dsv41 Engram: a chunk's rows read ahead on a thread give the bytes of the 
     defer m.deinit();
     try testing.expect(m.engrams.len > 0 and ids.len > NARROW_ROWS + 1);
     const prompt = ids[0 .. ids.len - 1];
-    var rows: [2][2][]f32 = undefined;
+    var rows: [2][2][]f32 = .{ .{ &.{}, &.{} }, .{ &.{}, &.{} } };
+    defer for (rows) |pair| for (pair) |r| testing.allocator.free(r);
     for (&rows, [_]bool{ true, false }) |*r, ahead| {
         resetState(m);
         const st = try ensureState(m);
@@ -1519,7 +1520,6 @@ test "dsv41 Engram: a chunk's rows read ahead on a thread give the bytes of the 
             out.* = try hostRows(&sc, lg);
         }
     }
-    defer for (rows) |pair| for (pair) |r| testing.allocator.free(r);
     for (rows[0], rows[1]) |a, b| try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(b), std.mem.sliceAsBytes(a));
 }
 

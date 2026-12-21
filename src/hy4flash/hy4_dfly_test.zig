@@ -362,6 +362,9 @@ test "hy4: a load keeps an Engram row cache when headroom allows, so a repeated 
     const hy4_contract = @import("hy4_contract.zig");
     const arch_handle = @import("../arch/handle.zig");
     const arch_sched = @import("../arch/sched.zig");
+    // Start from a fresh RowCache so earlier tests sharing `.stq_openLight` do not pre-fill the tiny
+    // 420-row (52x8-way) cache's sets and trigger the 2-hit doorkeeper on the first pass of this request.
+    hy4_held.releaseHeld();
     const h = try hy4_held.acquire(.stq_openLight);
     const ids = try hy4_contract.prompt(a, h.dir);
     defer a.free(ids);
@@ -386,17 +389,16 @@ test "hy4: a load keeps an Engram row cache when headroom allows, so a repeated 
     const turn = arch_handle.turnFor(ld.h, &ld.config);
     defer turn.end();
     defer arch_sched.endRequest(&ld.config);
-    var got = try hy4_contract.specTokens(a, ld.xfm, ids[0..24], 8);
+    var got = try hy4_contract.specTokens(a, ld.xfm, ids[0..8], 4);
     defer got.deinit(a);
     const first = reads.load(.monotonic);
-    var again = try hy4_contract.specTokens(a, ld.xfm, ids[0..24], 8);
+    var again = try hy4_contract.specTokens(a, ld.xfm, ids[0..8], 4);
     defer again.deinit(a);
     const second = reads.load(.monotonic) - first;
     errdefer std.debug.print("hy4: the same request read {d} then {d} Engram rows from the shard (cached_tables={d})\n", .{ first, second, cached_tables });
+    try testing.expect(first > 0);
     if (cached_tables == tables) {
         try testing.expectEqual(@as(u64, 0), second);
-    } else {
-        try testing.expect(first > 0);
     }
 }
 

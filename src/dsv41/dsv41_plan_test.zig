@@ -1606,6 +1606,11 @@ test "dsv41 plan: GroupTicks.covering collapses 3D Cartesian product to 1D ortho
 
 test "dsv41 macro: GPU run() matches chunked wideState+wideAhead for both final and state-only modes, and kv_offload disables macro (DSV41_STQ_TINY)" {
     try mlx.requireGpu();
+    // Pin MoE precision tier so sub_rows=24 (nslots<=16*E) and macro n_total=48/66 (nslots>16*E)
+    // do not straddle the F16 KPAR <-> INT8 boundary on the 256-dim tiny fixture.
+    const prev_i8 = exl3.kernels.int8_moe_force;
+    exl3.kernels.int8_moe_force = true;
+    defer exl3.kernels.int8_moe_force = prev_i8;
     const per_expert: u64 = 256 * 128 * 3 * 64 / 128;
     var pack = try Packed.openWithBudget("DSV41_STQ_TINY", false, 3 * 8 * per_expert);
     defer pack.deinit();
@@ -1800,6 +1805,9 @@ test "dsv41 macro: GPU run() matches chunked wideState+wideAhead for both final 
 
 test "dsv41 macro: GPU cross-sub-batch tail concat (last_sb.len < window) with warm odd p0 matches wideState+wideAhead (DSV41_STQ_TINY)" {
     try mlx.requireGpu();
+    const prev_i8 = exl3.kernels.int8_moe_force;
+    exl3.kernels.int8_moe_force = true;
+    defer exl3.kernels.int8_moe_force = prev_i8;
     const per_expert: u64 = 256 * 128 * 3 * 64 / 128;
     var pack = try Packed.openWithBudget("DSV41_STQ_TINY", false, 3 * 8 * per_expert);
     defer pack.deinit();
@@ -1883,6 +1891,9 @@ test "dsv41 macro: GPU cross-sub-batch tail concat (last_sb.len < window) with w
 
 test "dsv41 macro: GPU vision parity matches chunked wideState+wideAhead across boundary span, warm offset, mixed tail concat, exhausted literal, and state-only (DSV41_STQ_TINY)" {
     try mlx.requireGpu();
+    const prev_i8 = exl3.kernels.int8_moe_force;
+    exl3.kernels.int8_moe_force = true;
+    defer exl3.kernels.int8_moe_force = prev_i8;
     const per_expert: u64 = 256 * 128 * 3 * 64 / 128;
     var pack = try Packed.openWithBudget("DSV41_STQ_TINY", false, 3 * 8 * per_expert);
     defer pack.deinit();

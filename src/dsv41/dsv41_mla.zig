@@ -3155,6 +3155,7 @@ test "sparse_select full_scan, padding_example, and skip_mask (SparseSelectSound
     // padding_example (keys_end=4, r=2, q=0 -> nb=2, lens=[0] -> [-1, -1]),
     // and skip_mask (lens >= k matches raw top-k without sentinel slots).
     const s = mlx.gpuStream();
+    try kernels.probeTopk(s);
     var sc = Scope.plain(std.testing.allocator, s);
     defer sc.deinit();
 
