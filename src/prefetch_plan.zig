@@ -39,6 +39,11 @@ pub const PrefetchCredit = struct {
     reserved: f64 = 0,
     /// `--ssd-prefetch auto`: adapt `pct` to observed claim outcomes instead of holding it fixed.
     auto: bool = false,
+    /// Volume-weighted count EMAs so 1-2 expert warm-cache trickles do not swamp heavy miss bursts.
+    waste_hit_ema: f64 = 0,
+    wasted_count_ema: f64 = 0,
+    late_hit_ema: f64 = 0,
+    late_count_ema: f64 = 0,
     waste_ema: f64 = 0,
     late_ema: f64 = 0,
     cover_ema: f64 = 0,
@@ -101,22 +106,32 @@ pub const PrefetchCredit = struct {
         if (sig.claims < min_claims) return null;
         const alpha = 0.1;
         if (waste_denom > 0) {
-            const waste = @as(f64, @floatFromInt(sig.wasted)) / @as(f64, @floatFromInt(waste_denom));
+            const h: f64 = @floatFromInt(sig.hit);
+            const w: f64 = @floatFromInt(sig.wasted);
             if (self.waste_samples == 0) {
-                self.waste_ema = waste;
+                self.waste_hit_ema = h;
+                self.wasted_count_ema = w;
             } else {
-                self.waste_ema += alpha * (waste - self.waste_ema);
+                self.waste_hit_ema += alpha * (h - self.waste_hit_ema);
+                self.wasted_count_ema += alpha * (w - self.wasted_count_ema);
             }
+            const denom = self.waste_hit_ema + self.wasted_count_ema;
+            self.waste_ema = if (denom > 0) self.wasted_count_ema / denom else 0;
             self.waste_samples += 1;
         }
         if (late_denom > 0) {
-            // Late is a share of everything the prefetch supplied (hits plus lates), so it stays inside 0..1.
-            const late = @as(f64, @floatFromInt(sig.late)) / @as(f64, @floatFromInt(late_denom));
+            // Late is a volume-weighted share of everything the prefetch supplied (hits plus lates), inside 0..1.
+            const h: f64 = @floatFromInt(sig.hit);
+            const l: f64 = @floatFromInt(sig.late);
             if (self.late_samples == 0) {
-                self.late_ema = late;
+                self.late_hit_ema = h;
+                self.late_count_ema = l;
             } else {
-                self.late_ema += alpha * (late - self.late_ema);
+                self.late_hit_ema += alpha * (h - self.late_hit_ema);
+                self.late_count_ema += alpha * (l - self.late_count_ema);
             }
+            const denom = self.late_hit_ema + self.late_count_ema;
+            self.late_ema = if (denom > 0) self.late_count_ema / denom else 0;
             self.late_samples += 1;
         }
         // Only feed coverage when this forward actively queued or supplied prefetches (never let a
@@ -137,12 +152,13 @@ pub const PrefetchCredit = struct {
             return null;
         }
         const from = self.pct;
-        if (self.waste_samples > 0 and self.waste_ema > 0.10) {
+        if (self.waste_samples > 0 and self.waste_ema > 0.60) {
             self.pct = @max(auto_min_pct, self.pct * 0.9);
-        } else if (self.late_samples > 0 and self.late_ema > 0.03) {
+        } else if (self.late_samples > 0 and self.late_ema > 0.10) {
             self.pct = @max(auto_min_pct, self.pct * 0.95);
-        } else if (cover_active and self.cover_samples > 0 and self.waste_samples > 0 and self.late_samples > 0 and self.cover_ema < 0.25 and self.waste_ema < 0.05 and self.late_ema < 0.01 and self.pct < auto_max_pct) {
-            // Hysteresis on lateness (cut above 3%, grow only below 1%) so a borderline SSD does not ping-pong.
+        } else if (cover_active and self.cover_samples > 0 and self.waste_samples > 0 and self.late_samples > 0 and self.cover_ema < 0.40 and self.waste_ema < 0.40 and self.late_ema < 0.04 and self.pct < auto_max_pct) {
+            // Hysteresis on waste (cut > 60%, grow < 40%) and lateness (cut > 10%, grow < 4%) keeps productive
+            // speculative prefetch growing while cutting only when misses or SSD saturation dominate.
             self.pct = @min(auto_max_pct, self.pct * 1.05);
         }
         if (self.pct == from) return null;
@@ -439,7 +455,7 @@ test "prefetch credit auto: clean under-covered claims raise the percent, waste 
 
 test "prefetch credit auto: lateness alone pulls the percent down" {
     var c = PrefetchCredit.initAuto(80, 1e9, 40);
-    const late = PfSignals{ .hit = 90, .wasted = 0, .late = 9, .claims = 100, .nowork = 0 };
+    const late = PfSignals{ .hit = 85, .wasted = 0, .late = 15, .claims = 100, .nowork = 0 };
     var fell = false;
     for (0..40) |_| {
         if (c.refillObserved(std.time.ns_per_s, 0, late)) |adj| {
@@ -479,11 +495,22 @@ test "prefetch credit auto: lateness is a share of supply and the cut has hyster
     const all_late = PfSignals{ .hit = 0, .wasted = 0, .late = 50, .claims = 100, .nowork = 0 };
     _ = c.refillObserved(std.time.ns_per_s, 0, all_late);
     try std.testing.expectEqual(@as(f64, 1.0), c.late_ema);
-    // A 2% late share neither cuts (the cut sits at 3%) nor grows while coverage stays full.
+    // A 6% late share sits inside the [4%, 10%] dead-band: neither cuts nor grows.
     var c2 = PrefetchCredit.initAuto(80, 1e9, 40);
-    const borderline = PfSignals{ .hit = 98, .wasted = 0, .late = 2, .claims = 100, .nowork = 0 };
+    const borderline = PfSignals{ .hit = 94, .wasted = 0, .late = 6, .claims = 100, .nowork = 0 };
     for (0..20) |_| _ = c2.refillObserved(std.time.ns_per_s, 0, borderline);
     try std.testing.expectEqual(@as(f64, 80), c2.pct);
+
+    // Productive speculative prefetch (70% hit / 30% waste) with occasional 0/2 warm-cache trickles stays below
+    // the 60% cut bar because the EMA is volume-weighted by expert count rather than unweighted per-forward ratios.
+    var c3 = PrefetchCredit.initAuto(auto_start_pct, 1e9, 40);
+    const productive = PfSignals{ .hit = 9, .wasted = 4, .late = 0, .claims = 40, .nowork = 30, .jobs_queued = 4 };
+    const trickle = PfSignals{ .hit = 0, .wasted = 2, .late = 0, .claims = 40, .nowork = 39, .jobs_queued = 1 };
+    for (0..40) |i| {
+        _ = c3.refillObserved(std.time.ns_per_s, 0, if (i % 3 == 2) trickle else productive);
+    }
+    try std.testing.expect(c3.waste_ema < 0.60);
+    try std.testing.expect(c3.pct >= @as(f64, auto_start_pct));
 }
 
 test "prefetch credit auto: cold-start forward 1 stays at 65% and adjustments land at most once per ten qualifying forwards" {
