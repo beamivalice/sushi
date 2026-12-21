@@ -1,6 +1,7 @@
 const std = @import("std");
 const expert_stats = @import("expert_stats.zig");
 const mlx = @import("mlx.zig");
+const tp = @import("tp.zig");
 const gpu_mem = @import("gpu_mem.zig");
 const log = @import("log.zig");
 const bias_auto_mod = @import("expert_stream/bias_auto.zig");
@@ -81,8 +82,8 @@ pub const Options = struct {
     /// `--expert-cache-bias auto`: calibrate a per-layer penalty from the router's decode-width gaps, then apply
     /// and cache it. The scalar `cache_bias` serves until the profile lands.
     cache_bias_auto: bool = false,
-    /// `--expert-cache-bias adaptive`: walk the target mean from decode-width cache hit rates instead of pinning
-    /// the preset (see `bias_auto_mod.Adaptive`); needs `cache_bias_auto` and a positive `cache_bias` start.
+    /// `--expert-cache-bias auto`: walk the target mean from decode-width cache hit rates instead of pinning
+    /// a fixed preset (see `bias_auto_mod.Adaptive`); needs `cache_bias_auto` and a positive `cache_bias` start.
     cache_bias_adaptive: bool = false,
     /// Pre-opened checkpoint catalog to avoid re-reading `index.json` and shard headers.
     catalog: ?*const CheckpointCatalog = null,
@@ -289,8 +290,10 @@ pub const Engine = struct {
     /// Live per-layer gap calibration; null once the profile is applied, loaded from cache, or never asked.
     bias_auto: ?*bias_auto_mod.Calibrator = null,
     bias_auto_tick: u64 = 0,
-    /// `--expert-cache-bias adaptive`: live target-mean controller fed by decode-width forwards.
+    /// `--expert-cache-bias auto`: live target-mean controller fed by decode-width forwards.
     bias_adaptive: ?bias_auto_mod.Adaptive = null,
+    /// Set across load-time warmup (`model_load/warmup.zig`): synthetic warmup forwards never feed `bias_adaptive`.
+    warming: bool = false,
     /// The auto profile's cache key (`~/.sushi/cache/bias-auto/<key>.json`).
     bias_auto_key: u64 = 0,
     /// Active background load (`startAsyncResidentLoad` or `startAsyncWarmCache`); joined before use or in `deinit`.
@@ -429,10 +432,15 @@ pub const Engine = struct {
         errdefer if (engine.cache_bias_per_layer) |bl| allocator.free(bl);
         engine.bias_auto_key = biasAutoKey(model_dir, geometry.layers, geometry.experts, engine.store.perExpertBytes());
         // A static `SUSHI_BIAS_PROFILE` dominates the picks: no live controller may walk a target the frozen
-        // env profile would never follow (same refusal the hot-swap path applies).
+        // env profile would never follow (same refusal the hot-swap path applies). Under tensor parallelism,
+        // per-rank hit rates can diverge and drift routers across ranks, so keep the fixed start target.
         if (opts.cache_bias_adaptive and opts.cache_bias_auto and !plan.resident and plan_mod.pick_tolerance == 0 and engine.cache_bias > 0 and engine.cache_bias_per_layer == null) {
-            engine.bias_adaptive = bias_auto_mod.Adaptive.init(engine.cache_bias);
-            log.info("expert-stream: cache bias adaptive: start target {d:.2}, bounds [{d:.2}, {d:.2}]\n", .{ engine.bias_adaptive.?.target, engine.bias_adaptive.?.floor, engine.bias_adaptive.?.ceiling });
+            if (tp.on()) {
+                log.warn("expert-stream: cache bias adaptive disabled under tensor parallelism; keeping fixed target {d:.2}\n", .{engine.cache_bias});
+            } else {
+                engine.bias_adaptive = bias_auto_mod.Adaptive.init(engine.cache_bias);
+                log.info("expert-stream: cache bias adaptive: start target {d:.2}, bounds [{d:.2}, {d:.2}]\n", .{ engine.bias_adaptive.?.target, engine.bias_adaptive.?.floor, engine.bias_adaptive.?.ceiling });
+            }
         }
         if (engine.cache_bias_per_layer == null and opts.cache_bias_auto and !plan.resident and plan_mod.pick_tolerance == 0) {
             if (bias_auto_mod.loadProfile(allocator, engine.bias_auto_key, geometry.layers, geometry.experts)) |ratios| {
@@ -861,11 +869,11 @@ pub const Engine = struct {
         const read_total = self.fillStats().bytes_read;
         expert_stats.process.recordForward(.{ .wall_ns = wall_ns, .routes = acc.union_members, .hits = acc.hits, .fill_bytes = acc.fill_bytes, .fill_ns = acc.fill_ns, .ssd_read_bytes = read_total -| self.read_reported });
         self.read_reported = read_total;
-        // `--expert-cache-bias adaptive`: feed decode-width hit accounting (DECODE_ROWS_MAX is the decode band the
+        // `--expert-cache-bias auto`: feed decode-width hit accounting (DECODE_ROWS_MAX is the decode band the
         // bias acts on) and walk the target mean; the per-layer profile rescales in place, the scalar follows.
-        // Warm-clamped forwards route to cached slots by construction, so their rates would teach nothing real.
+        // Warmup and warm-clamped forwards are synthetic, so their rates must never mutate or log adjustments.
         if (self.bias_adaptive) |*ad| {
-            if (!self.warm_cache_only and rows <= sushi_exl3.kernels.DECODE_ROWS_MAX and acc.union_members > 0) {
+            if (!self.warming and !self.warm_cache_only and rows <= sushi_exl3.kernels.DECODE_ROWS_MAX and acc.union_members > 0) {
                 if (ad.feed(acc.hits, acc.union_members)) |new_target| {
                     if (self.cache_bias_per_layer) |bl| {
                         if (self.bias_auto_ratios) |ratios| {
@@ -1071,14 +1079,29 @@ pub const Engine = struct {
 
     /// Drops every sample synthetic warm forwards fed: user traffic restarts learning from the configured target.
     pub fn resetBiasAdaptive(self: *Engine) void {
-        if (self.bias_adaptive) |*ad| ad.reset();
+        if (self.bias_adaptive) |*ad| {
+            ad.reset();
+            self.cache_bias = ad.target;
+            if (self.cache_bias_per_layer) |bl| {
+                if (self.bias_auto_ratios) |ratios| {
+                    if (bl.len == ratios.len) bias_auto_mod.scaleProfileInto(bl, ratios, ad.target);
+                }
+            }
+        }
+    }
+
+    /// Suppresses `bias_adaptive` feeding while load-time warmup runs synthetic forwards; leaving warmup
+    /// resets the controller and per-layer profile back to the configured starting target.
+    pub fn setWarming(self: *Engine, on: bool) void {
+        self.warming = on;
+        if (!on) self.resetBiasAdaptive();
     }
 
     pub fn setWarmCacheOnly(self: *Engine, on: bool) void {
         // Leaving the warm clamp restarts the adaptive controller: warmup's decode-width rounds run on
         // synthetic prompts whose hit rates must not seed the live EMA.
         if (!on and self.warm_cache_only) {
-            if (self.bias_adaptive) |*ad| ad.reset();
+            self.resetBiasAdaptive();
         }
         prefetch_ops.setWarmCacheOnly(self, on);
     }

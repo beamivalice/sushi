@@ -526,7 +526,7 @@ pub fn tryParseLaunchArgs(
                 .expert_cache_bias => {
                     i += 1;
                     model_settings_mod.expert_cache_bias_flag = expert_plan.parseCacheBias(args[i]) catch {
-                        return .{ .refused = ParseDiagnostic.fmt(.bad_value, "--expert-cache-bias: expected off, low, medium, high, max, adaptive, or a number from 0 to {d}, got '{s}'", .{ expert_plan.MAX_CACHE_BIAS, args[i] }) };
+                        return .{ .refused = ParseDiagnostic.fmt(.bad_value, "--expert-cache-bias: expected off, low, medium, high, max, auto, or a number from 0 to {d}, got '{s}'", .{ expert_plan.MAX_CACHE_BIAS, args[i] }) };
                     };
                 },
                 .prefill_decode_share => {

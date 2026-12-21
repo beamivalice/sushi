@@ -333,10 +333,9 @@ const shared =
     \\                        Mistral 5, Hy4-Flash and Step-5 streamed packs only
     \\                        (default: off = exact routing).
     \\                        Accepts a calibrated preset (off, low, medium, high,
-    \\                        max, adaptive) or a raw flat router penalty (0..2);
-    \\                        legacy `auto` aliases to `medium`, `adaptive` starts
-    \\                        at medium and follows the live decode hit rate. At
-    \\                        decode widths the
+    \\                        max, auto) or a raw flat router penalty (0..2);
+    \\                        `auto` starts at medium and walks the target mean
+    \\                        from the live decode hit rate. At decode widths the
     \\                        router scores an uncached expert lower so a cached
     \\                        near-tie wins; routing weights stay unbiased. Ignored
     \\                        when --expert-pick-tolerance is set.

@@ -1187,7 +1187,7 @@ pub const ModelConfig = struct {
     /// The SSD prefix-cache layout discriminator for `--expert-cache-bias`: 0 where the layout does not bias picks
     /// or bias is off, `-bias` (strictly negative, in `[-2, 0)`) for auto-calibrated presets (`low|medium|high|max`)
     /// so auto profiles live in a namespace mathematically disjoint from every legal raw float in `[0, 2]`,
-    /// `-(bias + 4)` (strictly below `-4`) for `adaptive`, whose target mean moves live and must never share
+    /// `-(bias + 4)` (strictly below `-4`) for `auto`, whose target mean moves live and must never share
     /// cached picks with any pinned bracket, otherwise `+bias` (strictly positive) for explicit raw overrides.
     pub fn expertCacheBiasLayoutKey(self: *const ModelConfig) f32 {
         const traits = @import("arch/config.zig").expertStream(self);
@@ -1202,8 +1202,7 @@ pub const ModelConfig = struct {
     }
 
     /// Whether per-layer router-gap auto calibration is active: true on arches with `traits.cache_bias_auto == true`
-    /// for every active named preset (`low|medium|high|max|adaptive`; legacy `"auto"` aliases to `.medium`), false
-    /// for `off` and explicit raw float overrides (`.raw`).
+    /// for every active named preset (`low|medium|high|max|auto`), false for `off` and explicit raw float overrides (`.raw`).
     pub fn expertCacheBiasAuto(self: *const ModelConfig) bool {
         if (!@import("arch/config.zig").expertStream(self).cache_bias_auto) return false;
         return switch (self.expertCacheBiasSetting()) {
@@ -1212,12 +1211,12 @@ pub const ModelConfig = struct {
         };
     }
 
-    /// Whether the adaptive target-mean controller runs: only the `adaptive` preset on arches with
+    /// Whether the adaptive target-mean controller runs: only the `auto` preset on arches with
     /// `traits.cache_bias_auto == true`.
     pub fn expertCacheBiasAdaptive(self: *const ModelConfig) bool {
         if (!@import("arch/config.zig").expertStream(self).cache_bias_auto) return false;
         return switch (self.expertCacheBiasSetting()) {
-            .preset => |p| p == .adaptive,
+            .preset => |p| p == .auto,
             .raw => false,
         };
     }

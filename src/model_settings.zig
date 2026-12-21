@@ -54,7 +54,7 @@ pub const CacheBiasPreset = enum {
     high,
     max,
     /// Starts at `medium` and adapts the target mean from observed decode-width cache hit rates.
-    adaptive,
+    auto,
 
     pub const choices = settings_schema.cache_bias_choices;
 
@@ -64,7 +64,7 @@ pub const CacheBiasPreset = enum {
         if (std.mem.eql(u8, raw, "medium")) return .medium;
         if (std.mem.eql(u8, raw, "high")) return .high;
         if (std.mem.eql(u8, raw, "max")) return .max;
-        if (std.mem.eql(u8, raw, "adaptive")) return .adaptive;
+        if (std.mem.eql(u8, raw, "auto")) return .auto;
         return null;
     }
 
@@ -87,14 +87,14 @@ pub const CacheBiasScale = struct {
             .medium => self.medium,
             .high => self.high,
             .max => self.max,
-            // Adaptive starts at the medium target and walks it from live outcomes.
-            .adaptive => self.medium,
+            // `auto` starts at the medium target and walks it from live outcomes.
+            .auto => self.medium,
         };
     }
 };
 
 /// A user-configured `--expert-cache-bias` / `expert_cache_bias`: either a named cross-model preset
-/// (`off|low|medium|high|max|adaptive`; legacy `"auto"` aliases to `.medium`) or an explicit raw router penalty
+/// (`off|low|medium|high|max|auto`) or an explicit raw router penalty
 /// (`0..2`, stored as f64 to avoid f32->f64 JSON drift).
 pub const ExpertCacheBias = union(enum) {
     preset: CacheBiasPreset,
@@ -117,7 +117,6 @@ pub const ExpertCacheBias = union(enum) {
     }
 
     pub fn parse(raw_str: []const u8) error{InvalidCacheBias}!ExpertCacheBias {
-        if (std.mem.eql(u8, raw_str, "auto")) return .{ .preset = .medium };
         if (CacheBiasPreset.parse(raw_str)) |p| return .{ .preset = p };
         const value = std.fmt.parseFloat(f64, raw_str) catch return error.InvalidCacheBias;
         if (!std.math.isFinite(value) or value < 0 or value > expert_cache_bias_max) return error.InvalidCacheBias;
@@ -127,7 +126,7 @@ pub const ExpertCacheBias = union(enum) {
 
     pub fn fromJsonValue(v: std.json.Value) ?ExpertCacheBias {
         return switch (v) {
-            .string => |s| if (std.mem.eql(u8, s, "auto")) .{ .preset = .medium } else if (CacheBiasPreset.parse(s)) |p| .{ .preset = p } else null,
+            .string => |s| if (CacheBiasPreset.parse(s)) |p| .{ .preset = p } else null,
             .integer => |i| blk: {
                 const f: f64 = @floatFromInt(i);
                 if (f < 0 or f > expert_cache_bias_max) break :blk null;
@@ -964,9 +963,9 @@ pub fn choiceAllowed(key: []const u8, choice: []const u8, fit: Fit) bool {
         const rows = v.value() orelse return false;
         return rows == 0 or (rows >= fit.engram_geometry.min_rows and rows <= fit.engram_geometry.max_rows);
     }
-    // `adaptive` walks a per-layer profile built by auto calibration; on an arch without it the preset would
+    // `auto` walks a per-layer profile built by auto calibration; on an arch without it the preset would
     // silently pin the medium scalar, so the settings page and API refuse it instead of storing a lie.
-    if (std.mem.eql(u8, key, "expert_cache_bias") and std.mem.eql(u8, choice, "adaptive")) return fit.cache_bias_auto;
+    if (std.mem.eql(u8, key, "expert_cache_bias") and std.mem.eql(u8, choice, "auto")) return fit.cache_bias_auto;
     if (fit.kv_choices.len == 0 or !std.mem.eql(u8, key, "kv_quant")) return true;
     for (fit.kv_choices) |c| if (std.mem.eql(u8, c, choice)) return true;
     return false;
@@ -1027,6 +1026,12 @@ pub fn maxWhyFor(buf: []u8, key: []const u8, max: u32) []const u8 {
     return maxWhy(buf, max);
 }
 
+/// Explanation when a choice key's allowed set is narrowed for a model (`refuseEdits` and `settings_api.writeLimits`).
+pub fn narrowedWhy(key: []const u8) []const u8 {
+    if (std.mem.eql(u8, key, "expert_cache_bias")) return "This model's cache bias has no adaptive controller.";
+    return "This model's cache stores only these widths.";
+}
+
 pub const Refusal = struct { key: []const u8, why: []const u8 };
 
 /// The first of `edits` the model cannot honour, judged against the settings the file would hold after them. Only what an
@@ -1036,7 +1041,7 @@ pub fn refuseEdits(fit: Fit, existing: ?std.json.ObjectMap, edits: []const Edit,
         const v = e.value orelse continue;
         const lim = limit(e.key, fit);
         if (lim.disabled) return .{ .key = e.key, .why = lim.why };
-        if (v == .string and !choiceAllowed(e.key, v.string, fit)) return .{ .key = e.key, .why = if (std.mem.eql(u8, e.key, "expert_cache_bias")) "This model's cache bias has no adaptive controller." else "This model's cache cannot store that width." };
+        if (v == .string and !choiceAllowed(e.key, v.string, fit)) return .{ .key = e.key, .why = narrowedWhy(e.key) };
         if (isChunkBound(e.key) and v == .integer and !setting_source.isStaticChunkRung(@intCast(@max(v.integer, 0))))
             return .{ .key = e.key, .why = "This model's prefill chunk is one of " ++ setting_source.static_chunk_rungs_text ++ "." };
         // `max_tokens` is bounded by the window the save leaves (its `yarn_factor` applied), as `ctx_size` is.
@@ -1896,19 +1901,20 @@ test "model_settings: expert_cache_bias takes presets (off|low|medium|high|max) 
     try std.testing.expectEqual(@as(?ExpertCacheBias, .{ .preset = .medium }), s.lookup("/m/med_ok").expert_cache_bias);
     try std.testing.expectEqual(@as(?ExpertCacheBias, .{ .preset = .high }), s.lookup("/m/high").expert_cache_bias);
     try std.testing.expectEqual(@as(?ExpertCacheBias, .{ .preset = .max }), s.lookup("/m/max").expert_cache_bias);
-    try std.testing.expectEqual(ExpertCacheBias{ .preset = .medium }, try ExpertCacheBias.parse("auto"));
-    try std.testing.expectEqual(@as(?ExpertCacheBias, .{ .preset = .medium }), ExpertCacheBias.fromJsonValue(.{ .string = "auto" }));
+    try std.testing.expectEqual(ExpertCacheBias{ .preset = .auto }, try ExpertCacheBias.parse("auto"));
+    try std.testing.expectEqual(@as(?ExpertCacheBias, .{ .preset = .auto }), ExpertCacheBias.fromJsonValue(.{ .string = "auto" }));
+    try std.testing.expect(ExpertCacheBias.fromJsonValue(.{ .string = "adaptive" }) == null);
     // A value saved under the old 0 to 8 range is named when the model loads, and its row stays exact.
     var buf: [512]u8 = undefined;
     try std.testing.expectEqualStrings(
-        "[model-settings] /m/g: expert_cache_bias 8 is ignored; expected one of off, low, medium, high, max, adaptive, or a number from 0 to 2",
+        "[model-settings] /m/g: expert_cache_bias 8 is ignored; expected one of off, low, medium, high, max, auto, or a number from 0 to 2",
         rejectionLine(&buf, "/m/g", findKey(&model_keys, "expert_cache_bias").?, .{ .integer = 8 }).?,
     );
-    // Numeric 0 canonicalizes to "off", legacy "auto" to "medium", positive floats stay numeric.
+    // Numeric 0 canonicalizes to "off", "auto" stays "auto", positive floats stay numeric.
     const spec = findKey(&model_keys, "expert_cache_bias").?;
     try std.testing.expectEqualStrings("off", canonicalValue(spec, .{ .integer = 0 }).string);
     try std.testing.expectEqualStrings("off", canonicalValue(spec, .{ .float = 0.0 }).string);
-    try std.testing.expectEqualStrings("medium", canonicalValue(spec, .{ .string = "auto" }).string);
+    try std.testing.expectEqualStrings("auto", canonicalValue(spec, .{ .string = "auto" }).string);
     try validate(spec, .{ .string = "auto" });
     try std.testing.expectEqual(@as(f64, 0.6), canonicalValue(spec, .{ .float = 0.6 }).float);
 }
@@ -1929,6 +1935,20 @@ test "model_settings: expert_cache_bias shows only for a pack whose router favou
     try t.expect(applies("expert_cache_bias", qwen));
     const glm: Fit = .{ .arch = "glm5_next", .streams_experts = true, .has_vision = false };
     try t.expectEqualStrings("This model's router cannot favour the experts already in memory.", unavailable("expert_cache_bias", glm).?);
+
+    // `auto` is rejected on models with `cache_bias = true, cache_bias_auto = false` (Hy4-Flash, Step-5)
+    // and accepted on models with `cache_bias_auto = true`.
+    const step5_fit: Fit = .{ .arch = "step5_vl", .cache_bias = true, .cache_bias_auto = false, .streams_experts = true, .has_vision = true };
+    const dsv_auto: Fit = .{ .arch = "deepseek_v41", .cache_bias = true, .cache_bias_auto = true, .streams_experts = true, .has_vision = true };
+    try t.expect(!choiceAllowed("expert_cache_bias", "auto", step5_fit));
+    try t.expect(choiceAllowed("expert_cache_bias", "medium", step5_fit));
+    try t.expect(choiceAllowed("expert_cache_bias", "auto", dsv_auto));
+    var ref_buf: [192]u8 = undefined;
+    const ref_step5 = refuseEdits(step5_fit, null, &.{.{ .key = "expert_cache_bias", .value = .{ .string = "auto" } }}, &ref_buf).?;
+    try t.expectEqualStrings("expert_cache_bias", ref_step5.key);
+    try t.expectEqualStrings("This model's cache bias has no adaptive controller.", ref_step5.why);
+    try t.expect(refuseEdits(step5_fit, null, &.{.{ .key = "expert_cache_bias", .value = .{ .string = "medium" } }}, &ref_buf) == null);
+    try t.expect(refuseEdits(dsv_auto, null, &.{.{ .key = "expert_cache_bias", .value = .{ .string = "auto" } }}, &ref_buf) == null);
 }
 
 test "model_settings: preserve_thinking is a bool, anything else is unset" {

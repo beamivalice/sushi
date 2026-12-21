@@ -476,7 +476,7 @@ test "calibrator: rejects invalid geometry and handles NaN/Inf/zero/subnormal ga
     }
 }
 
-/// Adaptive target-mean controller for `--expert-cache-bias adaptive` (`--expert-cache-bias` on streamed packs).
+/// Adaptive target-mean controller for `--expert-cache-bias auto` (`--expert-cache-bias` on streamed packs).
 ///
 /// A fixed preset pins one aggressiveness for every workload, but the right one depends on the live cache hit
 /// rate: too low and decode stalls on SSD misses the cache could have covered, too high and the biased router
@@ -485,6 +485,8 @@ test "calibrator: rejects invalid geometry and handles NaN/Inf/zero/subnormal ga
 /// probing back down when the cache is nearly always hit so quality headroom returns. Adjustments are spaced
 /// by `adjust_every` eligible forwards so a bursty phase cannot oscillate the profile.
 pub const Adaptive = struct {
+    /// Configured starting target mean restored by `reset()`.
+    start: f32,
     /// Current target mean the per-layer profile is scaled to.
     target: f32,
     /// Never below `start * floor_mult`.
@@ -515,12 +517,13 @@ pub const Adaptive = struct {
 
     pub fn init(start: f32) Adaptive {
         const t = if (start > 0 and std.math.isFinite(start)) start else 0;
-        return .{ .target = t, .floor = t * floor_mult, .ceiling = t * ceiling_mult };
+        return .{ .start = t, .target = t, .floor = t * floor_mult, .ceiling = t * ceiling_mult };
     }
 
-    /// Clears the EMA and counters while keeping the current target: restart learning after the accounting
-    /// window saw synthetic traffic (warmup) whose hit rates would otherwise skew the first adjustments.
+    /// Restores the configured starting target and clears the EMA and counters: restart learning after
+    /// synthetic traffic (warmup) whose hit rates would otherwise skew the first adjustments.
     pub fn reset(self: *Adaptive) void {
+        self.target = self.start;
         self.ema = -1;
         self.forwards = 0;
         self.since_adjust = 0;
@@ -621,11 +624,31 @@ test "adaptive: small starts reach the floor, the EMA seeds as a cumulative mean
     _ = seed.feed(1, 1);
     try std.testing.expectApproxEqAbs(@as(f64, 0.75), seed.ema, 1e-12);
 
-    // Mid-band stretches saturate the cooldown instead of resetting it.
+    // Mid-band stretches starting from an interior target (0.70, not at a bound) hold the target steady
+    // and saturate the cooldown instead of resetting it.
     var cool = Adaptive.init(0.70);
     var i: u64 = 0;
     while (i < Adaptive.adjust_every * 3) : (i += 1) {
-        _ = cool.feed(98, 100);
+        try std.testing.expect(cool.feed(98, 100) == null);
     }
+    try std.testing.expectEqual(@as(f32, 0.70), cool.target);
     try std.testing.expectEqual(@as(u64, Adaptive.adjust_every), cool.since_adjust);
+
+    // A zero start remains inert even well past adjust_every forwards.
+    var dead = Adaptive.init(0);
+    for (0..Adaptive.adjust_every * 2) |_| {
+        try std.testing.expect(dead.feed(1, 2) == null);
+        try std.testing.expectEqual(@as(f32, 0), dead.target);
+    }
+
+    // `reset()` restores the configured start target alongside clearing EMA and counters.
+    var walked = Adaptive.init(0.70);
+    for (0..Adaptive.adjust_every) |_| _ = walked.feed(1, 2);
+    try std.testing.expect(walked.target > 0.70);
+    try std.testing.expect(walked.forwards == Adaptive.adjust_every);
+    walked.reset();
+    try std.testing.expectEqual(@as(f32, 0.70), walked.target);
+    try std.testing.expectEqual(@as(f64, -1), walked.ema);
+    try std.testing.expectEqual(@as(u64, 0), walked.forwards);
+    try std.testing.expectEqual(@as(u64, 0), walked.since_adjust);
 }

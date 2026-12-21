@@ -4039,3 +4039,69 @@ test "expert stream prefetch: two-phase staged prefetch supports non-contiguous 
     q.spans[idx] = orig;
     try expectReadySlotsHoldTheirExperts(eng, fx.source_file);
 }
+
+test "expert stream: finishForward rescales adaptive profile in place, warming gates it, and resetBiasAdaptive restores start" {
+    const t = std.testing;
+    const bias_auto_mod = @import("expert_stream/bias_auto.zig");
+    const a = t.allocator;
+
+    var layers = [_]@import("expert_stream/slabs.zig").LayerState{
+        .{ .cache = GroupCache.empty(a) },
+        .{ .cache = GroupCache.empty(a) },
+    };
+    const ratios = try a.dupe(f32, &.{ 0.5, 1.5 });
+    defer a.free(ratios);
+    const prof = try bias_auto_mod.scaleProfile(a, ratios, 0.70);
+    defer a.free(prof);
+
+    var eng: Engine = .{
+        .allocator = a,
+        .geometry = .{ .layers = 2, .experts = 8, .hidden = 64, .intermediate = 64 },
+        .plan = .{ .resident = false, .cache_bytes = 1, .expert_bytes = 1, .slots_per_layer = 2, .workspace_bytes = 0, .bounce_bytes = 0, .layer_bytes = 0, .prefill_peak_bytes = 0 },
+        .store = undefined,
+        .layers = &layers,
+        .s = .{ .ctx = null },
+        .forward_clock = @import("expert_stream/metrics.zig").Clock.init(),
+        .cache_bias = 0.70,
+        .cache_bias_label = "auto",
+        .cache_bias_per_layer = prof,
+        .bias_auto_ratios = ratios,
+        .bias_adaptive = bias_auto_mod.Adaptive.init(0.70),
+    };
+
+    // Synthetic warmup forwards never feed `bias_adaptive`, even when `warm_cache_only` is false.
+    eng.setWarming(true);
+    for (0..bias_auto_mod.Adaptive.adjust_every + 4) |_| {
+        eng.beginForward();
+        layers[0].stats.union_members = 10;
+        layers[0].stats.hits = 5;
+        eng.finishForward(1);
+    }
+    try t.expectEqual(@as(u64, 0), eng.bias_adaptive.?.forwards);
+    try t.expectApproxEqAbs(@as(f32, 0.70), eng.cache_bias, 1e-6);
+    eng.setWarming(false);
+
+    // 64 real decode forwards under miss pressure raise `cache_bias` and rescale `cache_bias_per_layer` in place.
+    const prof_ptr = eng.cache_bias_per_layer.?.ptr;
+    for (0..bias_auto_mod.Adaptive.adjust_every) |_| {
+        eng.beginForward();
+        layers[0].stats.union_members = 10;
+        layers[0].stats.hits = 5;
+        eng.finishForward(1);
+    }
+    const want_up: f32 = 0.70 * bias_auto_mod.Adaptive.up_mult;
+    try t.expectEqual(@as(u64, bias_auto_mod.Adaptive.adjust_every), eng.bias_adaptive.?.forwards);
+    try t.expectEqual(prof_ptr, eng.cache_bias_per_layer.?.ptr);
+    try t.expectApproxEqAbs(want_up, eng.bias_adaptive.?.target, 1e-6);
+    try t.expectApproxEqAbs(want_up, eng.cache_bias, 1e-6);
+    try t.expectApproxEqAbs(want_up * 0.5, eng.layerBias(0), 1e-6);
+    try t.expectApproxEqAbs(want_up * 1.5, eng.layerBias(1), 1e-6);
+
+    // `resetBiasAdaptive()` restores `target`, `cache_bias`, and `cache_bias_per_layer` back to `start`.
+    eng.resetBiasAdaptive();
+    try t.expectEqual(@as(u64, 0), eng.bias_adaptive.?.forwards);
+    try t.expectApproxEqAbs(@as(f32, 0.70), eng.bias_adaptive.?.target, 1e-6);
+    try t.expectApproxEqAbs(@as(f32, 0.70), eng.cache_bias, 1e-6);
+    try t.expectApproxEqAbs(@as(f32, 0.35), eng.layerBias(0), 1e-6);
+    try t.expectApproxEqAbs(@as(f32, 1.05), eng.layerBias(1), 1e-6);
+}

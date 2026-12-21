@@ -36,14 +36,13 @@ pub const wired_margin_gib_max: u32 = 32;
 /// The most `--expert-cache-bias` / `expert_cache_bias` takes, in the router's own score units.
 pub const expert_cache_bias_max: f32 = 2;
 
-/// Cross-model `--expert-cache-bias` preset names (legacy `"auto"` is accepted and aliased to `"medium"`).
-pub const cache_bias_choices = [_][]const u8{ "off", "low", "medium", "high", "max", "adaptive" };
+/// Cross-model `--expert-cache-bias` preset names (`auto` adapts the target mean from live decode hit rates).
+pub const cache_bias_choices = [_][]const u8{ "off", "low", "medium", "high", "max", "auto" };
 
-/// Normalizes string spellings for `expert_cache_bias`, keeping legacy `"auto"` as an alias for `"medium"`.
+/// Normalizes string spellings for `expert_cache_bias`.
 pub fn normalizeCacheBiasChoice(v: std.json.Value) ?[]const u8 {
     return switch (v) {
         .string => |s| {
-            if (std.mem.eql(u8, s, "auto")) return "medium";
             for (cache_bias_choices) |c| if (std.mem.eql(u8, s, c)) return c;
             return null;
         },

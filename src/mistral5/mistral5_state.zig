@@ -102,7 +102,7 @@ pub const State = struct {
         const m = self.model orelse return;
         if (m.stream) |st| {
             st.served_warm = false;
-            if (st.bias_adaptive) |*ad| ad.reset();
+            st.resetBiasAdaptive();
         }
     }
 
