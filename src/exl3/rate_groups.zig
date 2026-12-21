@@ -76,6 +76,8 @@ pub const Ragged = struct {
     rates: [max_groups][3]u32 = @splat(@splat(0)),
     count: usize = 0,
     experts: u32 = 0,
+    /// Full model expert count when this bank is a partial streamed cache (`0` = use `experts`).
+    model_experts: u32 = 0,
     hidden: c_int = 0,
     inter: c_int = 0,
     /// Channel offset in the resident expert. Group trellises keep their full shape.
@@ -93,6 +95,11 @@ pub const Ragged = struct {
         for (&o, 0..) |*v, i| v.* = @intCast(i);
         break :blk o;
     },
+
+    /// Model-level expert count for dispatch-policy thresholds (`model_experts` when set, else `experts`).
+    pub fn policyExperts(self: *const Ragged) u32 {
+        return if (self.model_experts != 0) self.model_experts else self.experts;
+    }
 
     pub fn shardMeta(self: *const Ragged, s: mlx.mlx_stream, inter_lo: u32) !mlx.mlx_array {
         if (self.hidden <= 0 or self.inter <= 0 or inter_lo >= self.inter or inter_lo % 128 != 0)
@@ -278,7 +285,13 @@ pub const Ragged = struct {
         if (overflow.len != cache.count) return error.Exl3GroupMissing;
         // A route that spills nothing needs no spill bank, which a resident pack has not made.
         for (overflow) |count| if (count > 0 and (spill.count != cache.count or spill.tile_major != cache.tile_major)) return error.Exl3GroupMissing;
-        var self: Ragged = .{ .hidden = cache.hidden, .inter = cache.inter, .prefill_only = true, .tile_major = cache.tile_major };
+        var self: Ragged = .{
+            .hidden = cache.hidden,
+            .inter = cache.inter,
+            .prefill_only = true,
+            .tile_major = cache.tile_major,
+            .model_experts = if (cache.model_experts != 0) cache.model_experts else spill.model_experts,
+        };
         errdefer self.deinit();
         var meta: std.ArrayList(u32) = .empty;
         defer meta.deinit(std.heap.page_allocator);
@@ -3021,14 +3034,15 @@ fn moePrefillFromWith(s: mlx.mlx_stream, x: mlx.mlx_array, src: PlaneSource, slo
     const n = rows * topk;
     logEngaged(.prefill, rb, 0, 0);
     const active_dec = kernels.activeDecode();
+    const policy_experts = rb.policyExperts();
     const test_i8_pin = @import("builtin").is_test and (bn128.moe_i8_bn128_force != null or kernels.int8_prefill_force != null or kernels.int8_moe_force != null or int8_bn64_force != null);
-    const use_m16_f16 = !test_i8_pin and kernels.gemmNaxOn() and policy.preferM16F16Kpar(device.current().class, active_dec.codebook == .pair1, rb.tile_major, rows, rb.experts, topk, kernels.m16F16KparForce());
+    const use_m16_f16 = !test_i8_pin and kernels.gemmNaxOn() and policy.preferM16F16Kpar(device.current().class, active_dec.codebook == .pair1, rb.tile_major, rows, policy_experts, topk, kernels.m16F16KparForce());
     const use_i8 = !force_bf16 and !use_m16_f16 and rateGroupsInt8Serves(rb, active_dec);
     const win = if (use_i8) kernels.GEMM_I8_WINDOW_MAX_ROWS else kernels.gemmWindowRows();
     var sw = try sortAndWindows(s, rb, slots, n, win);
     sw.w.f16_kpar = !use_i8 and use_m16_f16;
-    sw.w.sparse_verify = use_i8 and bn128.preferFor(rows, rb.experts, topk, if (rb.tile_major) .tile_major else .pack);
-    sw.w.moe_i8_schedule = if (use_i8) (if (sw.w.sparse_verify) .bm16_bn128 else policy.moeI8ScheduleFor(rows, rb.experts, topk, rb.tile_major, device.current().class)) else null;
+    sw.w.sparse_verify = use_i8 and bn128.preferFor(rows, policy_experts, topk, if (rb.tile_major) .tile_major else .pack);
+    sw.w.moe_i8_schedule = if (use_i8) (if (sw.w.sparse_verify) .bm16_bn128 else policy.moeI8ScheduleFor(rows, policy_experts, topk, rb.tile_major, device.current().class)) else null;
     defer sw.deinit();
     var prep0: ?PrepAct = null;
     var prep1: ?PrepAct = null;
@@ -3355,16 +3369,17 @@ fn moePrefillSharedFusedFromWith(s: mlx.mlx_stream, x: mlx.mlx_array, src: Plane
     const routed_dec = kernels.activeDecode();
     const rows = mlx.getShape(x)[0];
     const n = rows * topk;
+    const policy_experts = rb.policyExperts();
     const test_i8_pin = @import("builtin").is_test and (bn128.moe_i8_bn128_force != null or kernels.int8_prefill_force != null or kernels.int8_moe_force != null or int8_bn64_force != null);
-    const use_m16_f16 = !test_i8_pin and kernels.gemmNaxOn() and policy.preferM16F16Kpar(device.current().class, routed_dec.codebook == .pair1, rb.tile_major, rows, rb.experts, topk, kernels.m16F16KparForce());
+    const use_m16_f16 = !test_i8_pin and kernels.gemmNaxOn() and policy.preferM16F16Kpar(device.current().class, routed_dec.codebook == .pair1, rb.tile_major, rows, policy_experts, topk, kernels.m16F16KparForce());
     const shared_i8 = !force_bf16 and sharedInt8Serves(se, rb);
     const routed_i8 = !force_bf16 and !use_m16_f16 and rateGroupsInt8Serves(rb, routed_dec) and shared_i8;
     logEngaged(.prefill, rb, 0, 0);
     const win = if (routed_i8) kernels.GEMM_I8_WINDOW_MAX_ROWS else kernels.gemmWindowRows();
     var sw = try sortAndWindows(s, rb, slots, n, win);
     sw.w.f16_kpar = !routed_i8 and use_m16_f16;
-    sw.w.sparse_verify = routed_i8 and bn128.preferFor(rows, rb.experts, topk, if (rb.tile_major) .tile_major else .pack);
-    sw.w.moe_i8_schedule = if (routed_i8) (if (sw.w.sparse_verify) .bm16_bn128 else policy.moeI8ScheduleFor(rows, rb.experts, topk, rb.tile_major, device.current().class)) else null;
+    sw.w.sparse_verify = routed_i8 and bn128.preferFor(rows, policy_experts, topk, if (rb.tile_major) .tile_major else .pack);
+    sw.w.moe_i8_schedule = if (routed_i8) (if (sw.w.sparse_verify) .bm16_bn128 else policy.moeI8ScheduleFor(rows, policy_experts, topk, rb.tile_major, device.current().class)) else null;
     defer sw.deinit();
     const zeros = try zerosU32(s, rows);
     defer _ = mlx.mlx_array_free(zeros);

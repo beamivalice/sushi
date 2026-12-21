@@ -417,6 +417,7 @@ pub const GroupedLayer = struct {
         var pool_buf: [quant.rate_group_limit]rate_groups_pool = undefined;
         self.union_ragged = try Ragged.initPoolsAligned(s, self.hidden, self.inter, self.pools(true, &pool_buf), self.alignWords(), slabTriple(union_set, 0), slabTriple(union_set, 1), slabTriple(union_set, 2));
         self.union_ragged.tile_major = self.tile_major;
+        self.union_ragged.model_experts = @intCast(self.expertCount());
     }
 
     pub fn makeCacheBank(self: *const GroupedLayer, s: mlx.mlx_stream, cache: []const SlabOperand) !Ragged {
@@ -432,6 +433,7 @@ pub const GroupedLayer = struct {
         var pool_buf: [quant.rate_group_limit]rate_groups_pool = undefined;
         var bank = try Ragged.initPoolsAligned(s, self.hidden, self.inter, self.pools(false, &pool_buf), self.alignWords(), slabTriple(cache, 0), slabTriple(cache, 1), slabTriple(cache, 2));
         bank.tile_major = self.tile_major;
+        bank.model_experts = @intCast(self.expertCount());
         return bank;
     }
 

@@ -7002,6 +7002,7 @@ test "settings api: live prefix_cache_mem_gb configures and clears checkpoint st
             .linear_conv_kernel_dim = 4,
             .max_concurrent = 2,
             .static_prefill_chunk = 2048,
+            .cooler = .{ .for_test = true },
         };
         cfg.prefix_cache.stamped = true;
         cfg.prefix_cache.plan.ram = .{ .enabled = false, .bytes = 0, .source = .model_key };
@@ -7045,6 +7046,7 @@ test "settings api: live prefix_cache_mem_gb configures and clears checkpoint st
             .max_concurrent = 2,
             .static_prefill_chunk = 2048,
             .dsv41 = try arch_config.releaseOwn("dsv41"),
+            .cooler = .{ .for_test = true },
         };
         cfg.prefix_cache.stamped = true;
         cfg.prefix_cache.plan.ram = .{ .enabled = false, .bytes = 0, .source = .model_key };

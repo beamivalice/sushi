@@ -442,7 +442,7 @@ pub fn planBuild(xfm: Model) !void {
     const p = m.recorded.?;
     const chunk = @min(@import("../prefill_plan.zig").widestPrefillWidth(&xfm.config), p.reach);
     _ = try dsv41_plan.regionAt(m, p, chunk);
-    const alias_eng = if (xfm.config.tail_alias_wide_arena)
+    const alias_eng = if (xfm.config.tail_alias_wide_arena or (@import("builtin").is_test and dsv41_plan.force_alias_for_test))
         dsv41_plan.aliasEngineForServing(xfm.expert_stream)
     else
         null;

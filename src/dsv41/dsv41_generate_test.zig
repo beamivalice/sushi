@@ -1661,7 +1661,7 @@ fn expectOneTextAtEveryCost(fx: *EngineFixture, sampling: SamplingParams) !void 
             try fx.xfm.resetCache();
             var gen = try prefill_job.initWithOptions(io, a, &fx.xfm, &tok, &buf, 12, sampling, &.{}, .{ .drafter_enabled = true });
             defer gen.deinit(a);
-            gen.drafter_policy.cost = if (dear) .{ .plain_ms = 900, .step_ms = 3, .draft_ms = 1, .prior = 3 } else .{ .plain_ms = 5, .step_ms = 40, .draft_ms = 1, .prior = 40 };
+            gen.drafter_policy.cost = if (dear) .{ .plain_ms = 900, .step_ms = 3, .draft_ms = 1, .prior = 3, .streamed = false } else .{ .plain_ms = 5, .step_ms = 40, .draft_ms = 1, .prior = 40, .streamed = false };
             gen.drafter_timing = gen.drafter_policy.cost;
             while (try spec_dispatch.nextDrafterRound(&gen, a)) |r| {
                 defer a.free(r.tokens);
@@ -6390,7 +6390,7 @@ test "dsv41 engine: a seeded sampled request takes the adaptive widths and copy 
         try fx.xfm.resetCache();
         var gen = try prefill_job.initWithOptions(io, a, &fx.xfm, &tok, prompt, want, seeded, &.{}, .{ .drafter_enabled = true });
         defer gen.deinit(a);
-        gen.drafter_policy.cost = if (dear) .{ .plain_ms = 900, .step_ms = 3, .draft_ms = 1, .prior = 3 } else .{ .plain_ms = 5, .step_ms = 40, .draft_ms = 1, .prior = 40 };
+        gen.drafter_policy.cost = if (dear) .{ .plain_ms = 900, .step_ms = 3, .draft_ms = 1, .prior = 3, .streamed = false } else .{ .plain_ms = 5, .step_ms = 40, .draft_ms = 1, .prior = 40, .streamed = false };
         gen.drafter_timing = gen.drafter_policy.cost;
         var got: std.ArrayList(u32) = .empty;
         defer got.deinit(a);
