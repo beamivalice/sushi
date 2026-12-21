@@ -4,6 +4,37 @@ sushi began as a fork of [mlx-serve](https://github.com/ddalcu/mlx-serve) and wa
 mlx-serve commit `ef5e667` (two commits after mlx-serve v26.9.4). This file covers sushi's own changes since then;
 earlier history is mlx-serve's, in that project's changelog.
 
+## v1.11.2 — Adaptive Expert Streaming, Composable Budgets, PAIR1 Roofline & Sushi 2.0 Deprecations (2026-12-21)
+
+![Sushi v1.11.2 Expert Streaming WebUI](https://raw.githubusercontent.com/beamivalice/sushi/main/docs/assets/webui-expert-streaming.png)
+
+### Highlights
+
+- **Adaptive Expert Streaming & Composable Memory Budgets (`#1333`, `#1312`, `#1287`, `#1320`)**:
+  - **Composable `--weight-budget-gb` + `--memory-budget-gb`**: Separate expert-cache / weight cap from total RAM budget with a monotonic prefill-chunk solver (raising RAM never shrinks chunk size) and a **live stacked Memory Split bar** in WebUI Models/Settings showing Resident weights, Expert cache slots, and KV/prefill reservation in real time.
+  - **Closed-loop `--expert-cache-bias auto`**: Walks router cache bias dynamically from observed decode hit rates (replaces the old static `auto -> medium` alias; `-7.8%` SSD reads at higher throughput).
+  - **Adaptive `--ssd-prefetch auto`**: Dynamically regulates SSD read-ahead credit from live hit/waste/late claim outcomes.
+  - **Live Effective Memory Bandwidth chart**: New Dashboard time-series panel plotting live GB/s against SoC peak alongside SSD Read GB/s.
+- **New Pack & Unified PAIR1 / Metal 4 Kernel Roofline (`#1358`, `#1359`, `#1332`, `#1336`, `#1340`, `#1346`, `#1328`)**:
+  - **`nemochonk-nano:2.75bpw`** (`48 GB` STQ pack) added to `sushi list` / `sushi pull`; `:fast6` renamed to `:lossless` (`#1326`).
+  - **Unified 4-group PAIR1 + Metal 4 NAX kernels**: Chonk Nano 2bpw **`+12.3%` NAX prefill** (`3,348 → 3,760 tok/s` on M5 Max, `4,804 → 5,393` on M5 Ultra), Chonk Nano 2.75bpw **`+6.0%` decode / `+10.9%` prefill**, Chonk Flash 2.4bpw **`+2.7%` decode / `+13.0%` prefill**, and DSv4.1 PAIR1 unified 4-group decode + `16×32×32` F16/INT8 NAX prefill (`+1.2%` decode M5 Max, `+4.7–5.9%` prefill / `+2.6%` decode M5 Ultra, `+4.4%` non-NAX decode).
+  - **Non-NAX (M1–M4) & serving speedups**: Bit-exact non-NAX Mistral 5 speedups (`#1324`, `#1346`), batched DSA wave kernels & fused `gate_logits_router` (`#1336`), fused grouped greedy MTP verify (`#1340`), DSv4.1 parallel `rejectionVerdict` / `markovRowMasked` (`#1328`), and `23.4×` faster cold `dsv41-plan` (`#1282`).
+- **80+ Bug Fixes & Hardening (`#1329–#1343`, `#1347`, `#1349`, `#1351`, `#1353`, `#1354`, `#1356`, `#1360`)**:
+  - Full 80-bug hardening sweep across Core, Mistral 5, Qwen4, and DeepSeek-V4.1.
+  - Mistral 5 lean prefill & turn restore points (`#1351`, `#1356`), DSv4.1 sole pre-media anchor preservation (`#1353`), Vision host-RAM LRU cache (`#1354`), Qwen4 `--kv-offload` `PlanEscape` root-cause fix (`#1349`), EXL3 group-2 GPU-generation selection (`#1338`), embedded Mistral 5 guest dylib (`#1330`), live RAM prefix-cache checkpoint setup with `static_ledger` safety, and zero-late-compile Mistral 5 warmup (`#1360`).
+- **Bento Upgrades (`#1322`, `#1355`, `#1357`)**: 5-layer `src/bento` restructure with split `bento_tune.o`, `--rates` / `--floor-max-frac` full PAIR1 grid for `pack-mistral5-stq`, and `--eigen-swa` spectral tail-EMA for `bento tune`.
+
+### Deprecation Notice — Preparing for Sushi 2.0 (`#1344`)
+
+> **Heads up:** `v1.11.2` introduces deprecation warnings across the CLI, API, and WebUI for legacy MLX-backed architectures and packs that will be **removed in Sushi 2.0** as Sushi completes its move to a 100% native Cooler engine:
+> - **Deprecated model families (removing in 2.0):** `GLM-5` / `GLM-5.x`, `MiMo-V2`, `HY-V4`, and legacy `DFlash2` drafters.
+> - **Deprecated pack formats (removing in 2.0):** Legacy MLX-only affine / MXFP4 Qwen4 packs (switch to Cooler-native `STQ` packs).
+> - **Supported in Sushi 2.0 (100% native Cooler):** `Mistral 5` (NemoChonk Flash / Nano — STQ & Lossless MXFP4), `DeepSeek-V4.1`, `Qwen4` (STQ), and `Qwen3.8-Flash-Next` (STQ).
+
+- **Thanks**: `@fastumkruk`, `@STRML`, `@ViRb3`, `@nenarek`, `@GenkaOk`, `@iChema`, `@2mawi2`, and `@ddalcu`.
+
+---
+
 ## v1.11.1 — Mistral 5 STQ (`Nano 2bpw` 32 GB & `Flash 2.4bpw` 128 GB) & M1–M5 Speedups (2026-12-19)
 
 ### New Mistral 5 STQ Packs
