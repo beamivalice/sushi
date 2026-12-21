@@ -615,8 +615,11 @@ test "postPrefillTerminal commits a cancelled GLM slot before it releases its na
     if (comptime !@hasField(arch_state.Ctx, "glm5")) return error.SkipZigTest;
     var cfg = ModelConfig{ .model_type = "glm5_next" };
     var model: LoadedModel = undefined;
+    model.id = "org/glm-post-prefill";
+    model.prefix_cache = null;
     model.handle = null;
     model.config = &cfg;
+    model.reserved_tokens = .init(0);
     const Hook = struct {
         var commits: usize = 0;
         var offset_at_commit: usize = 0;
@@ -627,10 +630,24 @@ test "postPrefillTerminal commits a cancelled GLM slot before it releases its na
     };
     Hook.commits = 0;
     var sch = Scheduler.initForTest(std.testing.io, std.testing.allocator);
+    sch.current_model = null;
+    sch.io = testing.io;
+    sch.allocator = testing.allocator;
+    sch.queue_mu = .init;
+    sch.metrics = null;
+    sch.live_session_count = 0;
+    sch.decoding = .empty;
     var slots: [3]Slot = @splat(Slot.initForTest(std.testing.io, std.testing.allocator, &model));
     for (&slots) |*slot| {
         slot.bindCtxForTest();
         slot.model = &model;
+        slot.cache = .{ .entries = &.{}, .step = 0, .allocator = testing.allocator, .config = .dense };
+        slot.ssm_entries = null;
+        slot.ring_cps = .{};
+        slot.restored_entry = 0;
+        slot.restored_disk = null;
+        slot.full_prompt = &.{};
+        slot.legacy_gen = null;
         slot.state = .decoding;
         slot.finished = false;
         slot.error_code = null;
