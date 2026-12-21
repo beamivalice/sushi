@@ -165,7 +165,8 @@ pub fn handleCompletions(
     // Spec-decode flags (mirror chat-completions). Logprobs requires full exact per-token logits, so disable spec decode.
     const top_logprobs: ?u32 = if (req.whole("logprobs")) |n| @intCast(n) else null;
     if (!try request_ingress.checkMtpAllowed(allocator, stream, config, lm, req.flag("enable_mtp"), false)) return;
-    const spec_request = requestSpec(config, req, lm.dflash != null, lm.mtp != null, request_admission.nativeMeasuredMoeHead(lm));
+    const lookup_only = if (lm.mtp) |head| head.isLookupOnly() else false;
+    const spec_request = requestSpec(config, req, lm.dflash != null, lm.mtp != null, request_admission.nativeMeasuredMoeHead(lm), lookup_only);
     const enable_drafter = spec_request.drafter and top_logprobs == null;
     const allow_batch_mtp = spec_request.allow_batch_mtp;
     const enable_mtp_req = spec_request.mtp and top_logprobs == null;
@@ -262,9 +263,9 @@ fn requestSampling(config: *const model_mod.ModelConfig, req: request_fields.Che
 const SpecRequest = struct { drafter: bool, mtp: bool, allow_batch_mtp: bool };
 
 /// The speculative switches a request resolves: its own fields, else what the loaded model defaults to.
-fn requestSpec(config: *const model_mod.ModelConfig, req: request_fields.Checked(.completions), dflash_loaded: bool, mtp_loaded: bool, native_measured: bool) SpecRequest {
+fn requestSpec(config: *const model_mod.ModelConfig, req: request_fields.Checked(.completions), dflash_loaded: bool, mtp_loaded: bool, native_measured: bool, lookup_only: bool) SpecRequest {
     const drafter = req.flag("enable_drafter") orelse dflash_loaded;
-    const mtp = req.flag("enable_mtp") orelse defaultMtp(config, mtp_loaded, native_measured);
+    const mtp = req.flag("enable_mtp") orelse defaultMtp(config, mtp_loaded, native_measured, lookup_only);
     return .{
         .drafter = drafter and dflash_loaded,
         .mtp = mtp and mtp_loaded,
@@ -272,8 +273,9 @@ fn requestSpec(config: *const model_mod.ModelConfig, req: request_fields.Checked
     };
 }
 
-/// Whether a request that names no `enable_mtp` runs the loaded model's MTP head.
-fn defaultMtp(config: *const model_mod.ModelConfig, mtp_loaded: bool, native_measured: bool) bool {
+/// Whether a request that names no `enable_mtp` runs the loaded model's MTP head (or a head-less lookup-spec drafter).
+fn defaultMtp(config: *const model_mod.ModelConfig, mtp_loaded: bool, native_measured: bool, lookup_only: bool) bool {
+    if (mtp_loaded and lookup_only) return true;
     return request_admission.defaultEnableMtpForStreaming(mtp_loaded, config.isMoe(), bills_policy.forceMtpFor(config), native_measured, model_mod.isServedArch(config.model_type), config.expert_streaming and !config.stream_mtp_head);
 }
 
@@ -286,7 +288,8 @@ pub fn idsJob(lm: *LoadedModel, ids: []const u32, max_tokens: u32, sampling: sam
     if (ids.len == 0) return error.EmptyPrompt;
     if (ids.len >= effective_ctx) return error.PromptExceedsContext;
     const mtp_loaded = lm.mtp != null;
-    const mtp = !no_drafts and mtp_loaded and defaultMtp(config, mtp_loaded, request_admission.nativeMeasuredMoeHead(lm));
+    const lookup_only = if (lm.mtp) |head| head.isLookupOnly() else false;
+    const mtp = !no_drafts and mtp_loaded and defaultMtp(config, mtp_loaded, request_admission.nativeMeasuredMoeHead(lm), lookup_only);
     return .{
         .lm = lm,
         .tok = lm.tokenizer.?,
@@ -322,7 +325,8 @@ pub fn completeIds(allocator: std.mem.Allocator, lm: *LoadedModel, ids: []const 
     const effective_ctx = bills_mlx.getEffectiveContextLength(config);
     if (ids.len >= effective_ctx) return error.PromptExceedsContext;
     const sampling = requestSampling(config, req);
-    const spec_request = requestSpec(config, req, lm.dflash != null, lm.mtp != null, request_admission.nativeMeasuredMoeHead(lm));
+    const lookup_only = if (lm.mtp) |head| head.isLookupOnly() else false;
+    const spec_request = requestSpec(config, req, lm.dflash != null, lm.mtp != null, request_admission.nativeMeasuredMoeHead(lm), lookup_only);
     const enable_mtp = request_admission.admitMtpForCtx(spec_request.mtp, ids.len);
     const spec = request_admission.requestSpecModes(spec_request.drafter, enable_mtp, lm.dflash != null, request_admission.mtpCapable(lm), sampling);
 
@@ -1057,20 +1061,39 @@ test "completions spec: a request's own switches outrank the model's defaults, a
     const a = arena_state.allocator();
     var config = model_mod.ModelConfig{};
     config.model_type = "qwen4_exp";
-    const loaded = requestSpec(&config, try rootOf(a, "{}"), true, true, false);
+    const loaded = requestSpec(&config, try rootOf(a, "{}"), true, true, false, false);
     try testing.expect(loaded.drafter and loaded.mtp and loaded.allow_batch_mtp);
-    const off = requestSpec(&config, try rootOf(a, "{\"enable_drafter\":false,\"enable_mtp\":false,\"enable_batch_mtp\":false}"), true, true, false);
+    const off = requestSpec(&config, try rootOf(a, "{\"enable_drafter\":false,\"enable_mtp\":false,\"enable_batch_mtp\":false}"), true, true, false, false);
     try testing.expect(!off.drafter and !off.mtp and !off.allow_batch_mtp);
-    const asked = requestSpec(&config, try rootOf(a, "{\"enable_drafter\":true,\"enable_mtp\":true}"), false, false, false);
+    const asked = requestSpec(&config, try rootOf(a, "{\"enable_drafter\":true,\"enable_mtp\":true}"), false, false, false, false);
     try testing.expect(!asked.drafter and !asked.mtp);
     const unserved = model_mod.ModelConfig{};
-    const other = requestSpec(&unserved, try rootOf(a, "{}"), false, true, false);
+    const other = requestSpec(&unserved, try rootOf(a, "{}"), false, true, false, false);
     try testing.expect(other.mtp);
     var moe = model_mod.ModelConfig{};
     moe.model_type = "unserved_moe";
     moe.num_experts = 8;
-    try testing.expect(!requestSpec(&moe, try rootOf(a, "{}"), false, true, false).mtp);
-    try testing.expect(requestSpec(&moe, try rootOf(a, "{}"), false, true, true).mtp);
+    try testing.expect(!requestSpec(&moe, try rootOf(a, "{}"), false, true, false, false).mtp);
+    try testing.expect(requestSpec(&moe, try rootOf(a, "{}"), false, true, true, false).mtp);
+    var streamed_lookup = model_mod.ModelConfig{
+        .model_type = "deepseek_v41",
+        .expert_streaming = true,
+        .stream_mtp_head = false,
+        .num_experts = 128,
+    };
+    try testing.expect(!defaultMtp(&streamed_lookup, true, false, false));
+    try testing.expect(defaultMtp(&streamed_lookup, true, false, true));
+    try testing.expect(!defaultMtp(&streamed_lookup, false, false, true));
+    // Non-lookup streamed MoE models (e.g. qwen4/mimo2 where handle.isLookupOnly() is false) never leak enable_mtp.
+    for ([_][]const u8{ "qwen4_exp", "mimo_v2_flash" }) |mt| {
+        const other_moe = model_mod.ModelConfig{
+            .model_type = mt,
+            .expert_streaming = true,
+            .stream_mtp_head = false,
+            .num_experts = 128,
+        };
+        try testing.expect(!defaultMtp(&other_moe, true, false, false));
+    }
 }
 
 test "idsJob: a host's token ids refuse an empty or full prompt, clamp max_tokens to the context, and no_drafts keeps every head off" {

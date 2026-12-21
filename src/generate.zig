@@ -13,6 +13,7 @@ const stop_seq_mod = @import("stop_sequences.zig");
 const io_util = @import("io_util.zig");
 const sched_policy = @import("sched_policy.zig");
 const mtp_lookup = @import("mtp_lookup.zig");
+const lookup_spec = @import("lookup_spec.zig");
 const mtp_mod = @import("mtp.zig");
 const round_cost = @import("round_cost.zig");
 const spec_stats = @import("spec_stats.zig");
@@ -289,6 +290,8 @@ pub const Generator = struct {
     /// Null: the widest exactly verified block.
     drafter_copy_rows: ?usize = null,
     drafter_copy_backoff: mtp_lookup.CopyBackoff = .{},
+    /// A head-less lookup round ran for this request (`lookup_spec`): its output joins the cross-request index at `deinit`.
+    lookup_spec_used: bool = false,
 
     // ── Qwen native MTP head state ──
     // The model's own one-layer multi-token-prediction head (src/mtp.zig).
@@ -1196,6 +1199,7 @@ pub const Generator = struct {
                 head.setEvSeed(self.mtp_ev_accept, self.mtp_ev_m_lo_prev);
             }
         }
+        if (self.lookup_spec_used) lookup_spec.publishRequest(self.generated_ids.items);
         self.generated_ids.deinit(allocator);
         self.seen_counter.deinit();
         if (self.constrained_mask_alloc) |a| {

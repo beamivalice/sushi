@@ -1844,7 +1844,7 @@ fn mlxPropsSettings(lm: *LoadedModel) PropsSettings {
         .prefill_chunk = if (config.static_prefill_chunk != 0) config.static_prefill_chunk else @as(usize, bills_ledger.checkpointStrideBase(config)),
         .prefill_decode_share = scheduler_mod.prefillDecodeShare(),
         .mtp_loaded = request_admission.mtpCapable(lm),
-        .mtp_default_on = request_admission.defaultEnableMtpForStreaming(lm.mtp != null, config.isMoe(), bills_policy.forceMtpFor(config), request_admission.nativeMeasuredMoeHead(lm), model_mod.isServedArch(config.model_type), config.expert_streaming and !config.stream_mtp_head),
+        .mtp_default_on = (if (lm.mtp) |head| head.isLookupOnly() else false) or request_admission.defaultEnableMtpForStreaming(lm.mtp != null, config.isMoe(), bills_policy.forceMtpFor(config), request_admission.nativeMeasuredMoeHead(lm), model_mod.isServedArch(config.model_type), config.expert_streaming and !config.stream_mtp_head),
         .mtp_choice = bills_policy.mtpChoiceFor(config),
         .mtp_depth = lm.mtp_depth,
         .mtp_depth_source = if (mtp_depth_bounds.active.explicit()) "--mtp-min-depth/--mtp-max-depth" else "default",

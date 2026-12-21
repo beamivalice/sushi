@@ -20,6 +20,7 @@ const io_util = @import("io_util.zig");
 const log = @import("log.zig");
 const mlx = @import("mlx.zig");
 const mtp_lookup = @import("mtp_lookup.zig");
+const lookup_spec = @import("lookup_spec.zig");
 const mtp_plan = @import("mtp_plan.zig");
 const random = @import("tensor/random.zig");
 const sampler = @import("sampler.zig");
@@ -207,6 +208,50 @@ pub fn Rounds(comptime A: type) type {
                 }
             }
             return unchanged;
+        }
+
+        /// Does the arch draft with no head, from lookups alone (`Hooks.lookupOnly`)? Then a round is a lookup round
+        /// (`lookupDrafts`) or a plain one, and no stage draft is ever asked of the arch.
+        fn lookupMode(xfm: *Trunk) bool {
+            if (comptime @hasDecl(A, "lookupOnly")) return A.lookupOnly(xfm);
+            return false;
+        }
+
+        /// The head-less lookup arm (`lookup_spec`): the request's own context, and past outputs where it has no match, as
+        /// the drafts of one round, as many as the cost model says pay for their rows. `rows <= widest exact verify`, so a
+        /// draft row is the serial step's bytes. Returns the pick (`k = 0`: a plain round).
+        fn lookupDrafts(self: *Generator, allocator: std.mem.Allocator, t1: u32, drafts: []u32, think_room: ?u32) !lookup_spec.Pick {
+            const none: lookup_spec.Pick = .{};
+            const arm = A.copyArm(self.xfm) orelse return none;
+            const prm = lookup_spec.params();
+            var rows: usize = @min(@as(usize, prm.width_cap), @min(@as(usize, max_verify_rows), arm.exact_rows));
+            if (self.drafter_copy_rows) |r| rows = @min(rows, r);
+            if (suspendedNarrowCap(self.xfm)) |vmax| rows = @min(rows, vmax);
+            if (think_room) |r| rows = @min(rows, @max(@as(usize, 1), r));
+            const rem_cap: usize = if (self.max_tokens > 0) @as(usize, self.max_tokens -| self.completion_tokens) -| 1 else drafts.len;
+            const cap = @min(@min(drafts.len, rem_cap), @min(rows -| 1, @as(usize, prm.max_draft)));
+            if (cap == 0 or self.prompt_ids_owned.len + self.generated_ids.items.len < mtp_lookup.NGRAM - 1) return none;
+            const idx = try self.ensureLookupIndex(allocator);
+            if (idx.matchBest(t1, @intCast(cap))) |match| {
+                const second_agrees = idx.copyAvailable(t1, match, 0);
+                const pick_local = lookup_spec.chooseLocal(match, second_agrees);
+                if (pick_local.k > 0) {
+                    @memcpy(drafts[0..pick_local.k], match.draft[0..pick_local.k]);
+                    idx.lock(match);
+                    return pick_local;
+                }
+            }
+            // No request-local 4-gram draft pays: try cross-request 4-gram, then HSA-Spec v2 3-gram/2-gram consensus.
+            const hist: lookup_spec.History = .{ .prompt = self.prompt_ids_owned, .generated = self.generated_ids.items, .t1 = t1 };
+            var from_past: [max_drafts]u32 = undefined;
+            if (lookup_spec.globalMatch(hist, from_past[0..cap])) |gm| {
+                const c = lookup_spec.choose(.global, gm.suffix, from_past[0..gm.len]);
+                if (c.k > 0) {
+                    @memcpy(drafts[0..c.k], from_past[0..c.k]);
+                    return .{ .k = c.k, .src = .global, .m0 = gm.suffix, .surv = c.surv };
+                }
+            }
+            return lookup_spec.hsaFallbackDraft(hist, drafts, cap);
         }
 
         /// The copy arm: the context's continuation after `t1` into `drafts`, as many as a copy round verifies, or 0 for a stage
@@ -442,14 +487,24 @@ pub fn Rounds(comptime A: type) type {
             const adaptive = (diag == .off or diag == .log) and fixed_rows == null;
             var ids_buf: [max_drafts + 1]u32 = undefined;
             const copy_backoff_owed_before = self.drafter_copy_backoff.owed;
-            const copied: usize = if (self.drafter_copy and adaptive and !self.spec_disabled_runtime and (think_room orelse 2) > 1)
+            // A head-less arch drafts from lookups alone: a pick of the lookup model, or a plain round, never a stage block.
+            const lookup_mode = lookupMode(xfm);
+            var lookup_pick: lookup_spec.Pick = .{};
+            if (lookup_mode) {
+                self.lookup_spec_used = true;
+                if (self.drafter_copy and adaptive and !self.spec_disabled_runtime and (think_room orelse 2) > 1)
+                    lookup_pick = try lookupDrafts(self, allocator, t1, ids_buf[1..], think_room);
+            }
+            const copied: usize = if (lookup_mode)
+                lookup_pick.k
+            else if (self.drafter_copy and adaptive and !self.spec_disabled_runtime and (think_room orelse 2) > 1)
                 try drafterCopyDrafts(self, allocator, t1, ids_buf[1..])
             else
                 0;
             const copy_backoff_skipped = copied == 0 and self.drafter_copy_backoff.owed < copy_backoff_owed_before;
             const rem_budget: ?u32 = if (self.max_tokens > 0) self.max_tokens -| self.completion_tokens else null;
             const gated = fixed_rows == null or gate_non_exact;
-            const policy_rows: ?usize = if (copied > 0) copied + 1 else if (self.spec_disabled_runtime and self.spec_disable_reason == .max_ctx) 1 else switch (diag) {
+            const policy_rows: ?usize = if (copied > 0) copied + 1 else if (lookup_mode or (self.spec_disabled_runtime and self.spec_disable_reason == .max_ctx)) 1 else switch (diag) {
                 .off, .log => if (policy.range.max_rows <= 1 or (rem_budget != null and rem_budget.? <= 1))
                     1
                 else if (gated and policy.next() == .plain)
@@ -459,7 +514,7 @@ pub fn Rounds(comptime A: type) type {
                 .rows => |n| n,
                 .sweep => @min(drafter_sweep_rows[self.drafter_stats.rounds % drafter_sweep_rows.len], max_verify_rows),
             };
-            const wants_draft = copied == 0 and (policy_rows == null or policy_rows.? > 1) and (think_room == null or think_room.? > 1);
+            const wants_draft = copied == 0 and !lookup_mode and (policy_rows == null or policy_rows.? > 1) and (think_room == null or think_room.? > 1);
             const need_handover = wants_draft and if (comptime @hasDecl(A, "hasHandover")) !A.hasHandover(xfm, &self.ctx) else false;
             const forced: ?usize = if (need_handover or (think_room != null and think_room.? <= 1)) 1 else policy_rows;
             const has_stochastic_draft = comptime @hasDecl(A, "draftMeasuredSampled") and @hasField(A.Draft, "logits");
@@ -558,10 +613,24 @@ pub fn Rounds(comptime A: type) type {
                 (self.sampling.suppress_mask == null or self.ctx.allow_suppress) and
                 generate_mod.sameMaskHandle(self.sampling.suppress_mask, self.xfm.suppress_mask);
             defer self.ctx.argmax_only = prev_argmax;
-            const logits = if (comptime @hasDecl(A, "verifyPlain"))
-                if (next_plain) try A.verifyPlain(xfm, &self.ctx, ids_buf[0]) else try A.verify(xfm, &self.ctx, ids_buf[0..rows])
-            else
-                try A.verify(xfm, &self.ctx, ids_buf[0..rows]);
+            const lookup_verify_active = lookup_mode and rows > 1 and !rows_masked;
+            if (comptime @hasDecl(A, "beginLookupVerify")) {
+                if (lookup_verify_active) A.beginLookupVerify(xfm, rows, lookup_pick.surv[0..rows]);
+            }
+            var exact_rows: usize = rows;
+            const logits = blk_lg: {
+                errdefer if (comptime @hasDecl(A, "endLookupVerify")) {
+                    if (lookup_verify_active) _ = A.endLookupVerify(xfm, rows);
+                };
+                const out_lg = if (comptime @hasDecl(A, "verifyPlain"))
+                    if (next_plain) try A.verifyPlain(xfm, &self.ctx, ids_buf[0]) else try A.verify(xfm, &self.ctx, ids_buf[0..rows])
+                else
+                    try A.verify(xfm, &self.ctx, ids_buf[0..rows]);
+                if (comptime @hasDecl(A, "endLookupVerify")) {
+                    if (lookup_verify_active) exact_rows = A.endLookupVerify(xfm, rows);
+                }
+                break :blk_lg out_lg;
+            };
             defer _ = mlx.mlx_array_free(logits);
             if (meter) |m| m.mark(.verify);
             // An arch whose open verify holds state until `finish` gives it up if the round fails before then.
@@ -576,8 +645,8 @@ pub fn Rounds(comptime A: type) type {
                 if (stochastic_on and !rows_masked and has_draft_q and mlx.mlx_array_dtype(logits) == .float32) {
                     break :blk_v try sampleRejectionVerdict(self, allocator, logits, ids_buf[0..rows], block.?.logits, draft_gpu, vocab, stochastic_round_root, stochastic_draw_base);
                 }
-                break :blk_v try sampleVerdict(self, logits, ids_buf[0..rows], if (rows_masked) self.drafter_masks.items[0 .. rows * vocab] else null);
-            } else try sampleVerdict(self, logits, ids_buf[0..rows], if (rows_masked) self.drafter_masks.items[0 .. rows * vocab] else null);
+                break :blk_v try sampleVerdictBounded(self, logits, ids_buf[0..rows], exact_rows, if (rows_masked) self.drafter_masks.items[0 .. rows * vocab] else null);
+            } else try sampleVerdictBounded(self, logits, ids_buf[0..rows], exact_rows, if (rows_masked) self.drafter_masks.items[0 .. rows * vocab] else null);
             const accepted = verdict.accepted;
             const pending = verdict.pending;
             if (meter) |m| m.mark(.verdict);
@@ -623,6 +692,7 @@ pub fn Rounds(comptime A: type) type {
                     if (self.drafter_timing) |c| c.verifyMs(@intCast(rows)) else ms(verify_ns)
                 else
                     ms(verify_ns);
+                if (lookup_mode and self.spec_cost_solo and !epoch_moved) lookup_spec.observeRoundEx(lookup_pick, rows, exact_rows, accepted, draft_ms + verify_ms);
                 if (epoch_moved) {
                     if (!copy_round and block != null) {
                         policy.observeGroupedRound(conf_buf[0..stage_conf_len], @intCast(rows), accepted);
@@ -828,6 +898,7 @@ pub fn Rounds(comptime A: type) type {
         pub const VerdictIn = struct {
             logits: mlx.mlx_array,
             ids: []const u32,
+            exact_rows: usize = 0,
             sampling: sampler.SamplingParams,
             /// The committed ids the penalties count, when they apply.
             committed: ?[]const u32 = null,
@@ -848,9 +919,13 @@ pub fn Rounds(comptime A: type) type {
         /// The verdict on `ids` read from `logits`: on a load that plans its samples, one execution of the root its mix
         /// names (D24). A sampled verdict advances the request's draws past the rows it drew.
         pub fn sampleVerdict(self: *Generator, logits: mlx.mlx_array, ids: []const u32, masks: ?[]const bool) !Verdict {
+            return sampleVerdictBounded(self, logits, ids, ids.len, masks);
+        }
+
+        pub fn sampleVerdictBounded(self: *Generator, logits: mlx.mlx_array, ids: []const u32, exact_rows: usize, masks: ?[]const bool) !Verdict {
             const xfm = self.xfm;
             const streams: Streams = .{ .ops = xfm.outStream(), .greedy = A.verdictStream(xfm, xfm.outStream()), .draws = A.verdictStream(xfm, xfm.s) };
-            const in: VerdictIn = .{ .logits = logits, .ids = ids, .sampling = self.sampling, .committed = if (sampler.penaltyActive(self.sampling)) self.generated_ids.items else null, .counter = &self.seen_counter, .masks = masks, .streams = streams };
+            const in: VerdictIn = .{ .logits = logits, .ids = ids, .exact_rows = @min(ids.len, @max(@as(usize, 1), exact_rows)), .sampling = self.sampling, .committed = if (sampler.penaltyActive(self.sampling)) self.generated_ids.items else null, .counter = &self.seen_counter, .masks = masks, .streams = streams };
             if (mlx.mlx_array_dtype(logits) == .uint32 and mlx.mlx_array_ndim(logits) == 1) {
                 return verdictOf(in);
             }
@@ -1015,13 +1090,13 @@ pub fn Rounds(comptime A: type) type {
                 var accepted: u32 = 0;
                 if (self.pre_picked.ctx != null) {
                     const best = try mlx.hostResult(u32, self.pre_picked, null);
-                    if (self.rows == 0 or best.len < self.rows or drafts.len + 1 < self.rows) return error.SpecDecodeUnsupported;
-                    while (accepted + 1 < self.rows and best[accepted] == drafts[accepted]) accepted += 1;
+                    if (self.rows == 0 or best.len < self.rows or drafts.len + 1 > self.rows) return error.SpecDecodeUnsupported;
+                    while (accepted < drafts.len and accepted + 1 < self.rows and best[accepted] == drafts[accepted]) accepted += 1;
                     return .{ .accepted = accepted, .pending = best[accepted] };
                 }
                 if (self.greedy) {
                     const best = try self.verified.?.result(self.rows, self.vocab);
-                    while (accepted + 1 < self.rows and @as(u32, @intCast(best[accepted])) == drafts[accepted]) accepted += 1;
+                    while (accepted < drafts.len and accepted + 1 < self.rows and @as(u32, @intCast(best[accepted])) == drafts[accepted]) accepted += 1;
                     return .{ .accepted = accepted, .pending = @intCast(best[accepted]) };
                 }
                 const drawn = try mlx.hostResult(i32, self.draws, self.vocab);
@@ -1105,7 +1180,8 @@ pub fn Rounds(comptime A: type) type {
             var lv = try verdictBegin(in);
             defer lv.deinit();
             try mlx.check(mlx.mlx_array_eval(lv.lazy()));
-            return lv.read(in.ids[1..]);
+            const eff_exact = if (in.exact_rows >= 1 and in.exact_rows <= in.ids.len) in.exact_rows else in.ids.len;
+            return lv.read(in.ids[1..eff_exact]);
         }
 
         pub const DrafterResume = drafter_rows.Resume;

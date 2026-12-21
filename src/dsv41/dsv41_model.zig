@@ -302,6 +302,10 @@ pub const Model = struct {
     /// A DSpark round's trunk linears give a row the same bytes at every verify width, a one-row round included, so greedy
     /// text does not depend on the round mix (`SUSHI_DSV41_DSPARK_EXACT=0` takes the faster arms, which sum by width).
     dspark_exact: bool = true,
+    /// Head-less lookup speculation (`lookup_spec.zig`, `--no-mtp` with `SUSHI_LOOKUP_SPEC=1`): verify rounds from
+    /// lookups, no DSpark stages. Backbone window rings carry `ring_slack` (`hasVerifySlack`) so verify rolls back,
+    /// while `st.ds` and `verify_mh` stay unallocated (`dspark == null`).
+    lookup_spec: bool = false,
     /// The load joins requests as rows of one decode forward (`extendRows`), so a one-row step takes the exact arm.
     serves_rows: bool = false,
     /// Cache-aware joined row ceiling (0 = full hardware `maxJoinedRows`); set on streamed loads with partial expert caches.
@@ -427,6 +431,18 @@ pub const Model = struct {
     /// Test hook: records every logical visit index executed by `passLayer`.
     visits_built: if (builtin.is_test) ?*std.ArrayList(usize) else void = if (builtin.is_test) null else {},
 
+    /// Does this load's state carry verify rollback slack (`ring_slack` rows on backbone rings and `verify_pend_*`)?
+    /// True for both DSpark stages and head-less lookup speculation. Stage rings (`st.ds`), `verify_mh`, and
+    /// `PassFixed.targets` are gated on `m.dspark != null` alone.
+    pub fn hasVerifySlack(self: *const Model) bool {
+        return self.dspark != null or self.lookup_spec;
+    }
+
+    /// Are the stages themselves loaded and drafting? What reads a stage's weights or window asks this, not `hasVerifySlack`.
+    pub fn drafting(self: *const Model, st: *const State) bool {
+        return self.dspark != null and st.ds.len > 0;
+    }
+
     pub fn vocabSharded(self: *const Model) bool {
         return self.head_plan != null and self.head_plan.?.headShardActive();
     }
@@ -455,13 +471,13 @@ pub const Model = struct {
     pub fn rowsOf(self: *const Model, kind: Forward) exl3.project_rows.Mode {
         return switch (kind) {
             .prefill => .{},
-            .step => .{ .exact = (self.dspark != null and self.dspark_exact) or self.serves_rows, .lm_head_nax_all = self.dspark != null },
-            .verify => .{ .exact = self.dspark_exact, .wide = true, .lm_head_nax_all = self.dspark != null },
+            .step => .{ .exact = (self.hasVerifySlack() and self.dspark_exact) or self.serves_rows, .lm_head_nax_all = self.hasVerifySlack() },
+            .verify => .{ .exact = self.dspark_exact, .wide = true, .lm_head_nax_all = self.hasVerifySlack() },
             .rows => .{
                 .exact = true,
                 .wide = true,
                 .lm_head_nax = self.rows_lm_head_nax orelse !self.dspark_exact,
-                .lm_head_nax_all = self.dspark != null,
+                .lm_head_nax_all = self.hasVerifySlack(),
                 .i8_row32 = !w_mod.exact_matmul,
             },
         };
@@ -1070,6 +1086,7 @@ pub fn init(gpa: std.mem.Allocator, cfg: Config, weights: *model_weights.Weights
         .s = s,
         .cfg = cfg,
         .on_engine = opts.on_engine,
+        .lookup_spec = opts.lookup_spec and !opts.dspark,
         .adaptive_tp = opts.adaptive_tp,
         .act = opts.act,
         .qat_on = opts.qat,
@@ -1230,9 +1247,10 @@ pub fn newState(m: *const Model) !State {
     const c = &m.cfg;
     var st: State = .{ .gpa = m.gpa, .id = 0, .layers = &.{}, .ds = &.{}, .offload_rt = m.kv_offload };
     errdefer st.deinit();
-    // With DSpark on, the rings hold the rows of a verify chunk beyond the window, so a rejected row never
-    // overwrites a row a later query still reads.
-    const slack: usize = if (m.dspark != null) cfg_mod.ring_slack else 0;
+    // With DSpark or head-less lookup speculation on, the rings hold the rows of a verify chunk beyond the window,
+    // so a rejected row never overwrites a row a later query still reads.
+    const slack: usize = if (m.hasVerifySlack()) cfg_mod.ring_slack else 0;
+    st.verify_slack = m.hasVerifySlack();
     // The rings are made where the forwards write them: a ring of MLX's would be copied or written in place by the
     // engine's first step, by whether MLX had finished making it.
     const s = stateStream(m);
@@ -1726,7 +1744,7 @@ pub fn liveSlot(m: *Model) !*?State {
 /// between requests so forwards make zero state allocations).
 pub fn reserveFor(m: *Model, reach: usize) !void {
     const st = try ensureState(m);
-    try store_mod.reserveState(st, &m.cfg, m.act, m.dspark != null, m.onEngine(), reach, stateStream(m));
+    try store_mod.reserveStateWith(st, &m.cfg, m.act, m.dspark != null, m.hasVerifySlack(), m.onEngine(), reach, stateStream(m));
     if (m.bound) |r| if (m.logits_fixed[0] != null) try m.makeRequestLogits(r);
 }
 
@@ -1740,7 +1758,7 @@ pub fn reserveNew(m: *Model, reach: usize) !void {
 pub fn prepareUnboundForward(m: *Model, n: usize) !void {
     const st = try ensureState(m);
     const s = stateStream(m);
-    if (m.onEngine()) try store_mod.ensureFixedOwners(st, &m.cfg, m.act, m.dspark != null, s);
+    if (m.onEngine()) try store_mod.ensureFixedOwnersWith(st, &m.cfg, m.act, m.dspark != null, m.hasVerifySlack(), s);
     for (st.layers, 0..) |*ls, li| {
         const r = m.layers[li].ratio;
         if (r == 0) continue;
@@ -1776,7 +1794,7 @@ pub fn bindRequest(m: *Model, end: usize, fresh: bool) !void {
     const st = try ensureState(m);
     st.bound_fresh = fresh;
     if (m.onEngine()) {
-        try store_mod.reserveState(st, &m.cfg, m.act, m.dspark != null, true, end, stateStream(m));
+        try store_mod.reserveStateWith(st, &m.cfg, m.act, m.dspark != null, m.hasVerifySlack(), true, end, stateStream(m));
         if (m.bound) |r| if (m.logits_fixed[0] != null) try m.makeRequestLogits(r);
         return;
     }
@@ -1912,7 +1930,7 @@ pub fn setIndexNax(m: *Model) !void {
 
 pub fn setDsparkExact(m: *Model, on: bool) void {
     m.dspark_exact = on;
-    if (m.dspark != null and !on) log.info("[dsv41] DSpark rounds sum by width (SUSHI_DSV41_DSPARK_EXACT=0): greedy text may differ with the round mix\n", .{});
+    if (m.hasVerifySlack() and !on) log.info("[dsv41] verify rounds sum by width (SUSHI_DSV41_DSPARK_EXACT=0): greedy text may differ with the round mix\n", .{});
 }
 
 // ── single-request pass & forward ────────────────────────────────────────
@@ -3944,7 +3962,7 @@ pub fn runEncoderMicrobatch(m: *Model, p: *Pass, end_layer: usize, half: usize) 
         mb_b.sh.visit = li;
         if (comptime builtin.is_test) if (m.visits_built) |l| try l.append(gpa, li);
         const eng: ?MicroEngram = if (c.engram.layerAt(li)) |ei| .{ .ei = ei, .table = try loadMicrobatchEngram(m, p, ei), .nc = m.hash.?.cols() } else null;
-        const dspark_slot: ?usize = if (p.st.ds.len > 0) blk: {
+        const dspark_slot: ?usize = if (m.drafting(p.st)) blk: {
             for (c.dspark.targets[0..c.dspark.n_targets], 0..) |tl, t| if (tl == li) break :blk t;
             break :blk null;
         } else null;
@@ -4485,7 +4503,7 @@ pub fn layerInput(m: *Model, p: *Pass, li: usize, sc: *Scope, ev: *std.ArrayList
     }
     if (m.cfg.engram.layerAt(li)) |ei| if (ei + 1 == m.engrams.len and plan_api.session.mode != .dry) aheadEngram(m, p) catch {};
     const c = &m.cfg;
-    if (p.st.ds.len > 0) for (c.dspark.targets[0..c.dspark.n_targets], 0..) |tl, t| if (tl == li) {
+    if (m.drafting(p.st)) for (c.dspark.targets[0..c.dspark.n_targets], 0..) |tl, t| if (tl == li) {
         if (p.targets[t].ctx != null) {
             _ = mlx.mlx_array_free(p.targets[t]);
             p.targets[t] = none;
@@ -4590,7 +4608,7 @@ fn buildLayer(m: *Model, p: *Pass, li: usize) !BuildOut {
         const can_defer = tp.on() and m.loop == null and li + 1 < m.cfg.layers and !p.sh.spec_on and L >= 2 and L <= NARROW_ROWS and m.activePassFixed() == null and
             mlx.engine.isStream(m.s) and !piped and !wait and m.trace == null and m.tap == null and w_mod.width_probe == null and
             prof(m, L) == null and p.img.ctx == null and m.cfg.engram.layerAt(li + 1) == null and
-            !(p.st.ds.len > 0 and m.cfg.isDsparkTarget(li + 1)) and !(m.ced_split != null and p.tail != null and li + 1 == m.ced_split.?) and
+            !(m.drafting(p.st) and m.cfg.isDsparkTarget(li + 1)) and !(m.ced_split != null and p.tail != null and li + 1 == m.ced_split.?) and
             m.fused and dim(m.layers[li + 1].hc_attn.fn_w, 0) == (2 + m.cfg.hc_mult) * m.cfg.hc_mult and dim(p.x, 2) % 32 == 0 and
             kernels.hcStageFastFits(p.x, .{ .fn_w = m.layers[li + 1].hc_attn.fn_w, .scale = m.layers[li + 1].hc_attn.scale, .base = m.layers[li + 1].hc_attn.base });
         const dst_x: ?A = if (m.activePassFixed()) |pf| if (L <= NARROW_ROWS) pf.x[p.x_turn ^ 1] else null else null;
@@ -4692,7 +4710,7 @@ pub fn advancePass(m: *Model, p: *Pass) !void {
     const L = p.ids.len;
     reportChunk(m, if (p.report_rows != 0) p.report_rows else L);
     p.st.n = p.p0 + L;
-    if (p.st.ds.len > 0) {
+    if (m.drafting(p.st)) {
         var msc = m.scope();
         defer msc.deinit();
         const main_rows = try msc.concat(p.targets[0..c.dspark.n_targets], -1); // [L, targets * dim]

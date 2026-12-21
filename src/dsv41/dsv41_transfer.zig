@@ -35,7 +35,7 @@ fn captureSeat(lm: *Loaded, m: *model.Model, base_id: transfer.Identity, live: a
     if (st.extra_rings.len != 0) return error.UnsupportedModel;
     const media = meta.coveredMedia(live.vision_key, live.media_start, live.media_chain, st.n);
     if (media.chain_len > meta.max_media_spans) return error.UnsupportedModel;
-    const peak = m.cfg.stateFixedBytes(m.dspark != null) +| m.cfg.stateReservedBytes(true, st.n) +| live.tokens.len * 4;
+    const peak = m.cfg.stateFixedBytesWith(m.dspark != null, m.hasVerifySlack()) +| m.cfg.stateReservedBytes(true, st.n) +| live.tokens.len * 4;
     const lease = try budget.reserve(peak *| 3 +| meta.encodedHeaderBytes(media.chain_len));
     errdefer lease.release();
     const was = model.ownBegin(m);

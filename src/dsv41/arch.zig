@@ -299,6 +299,10 @@ pub fn archWarmMarker(
         d.addInt("kv offload slabs", rt.n_slabs);
     }
     d.addInt("dspark", @intFromBool(m.dspark != null));
+    if (m.lookup_spec and m.dspark == null) {
+        d.addInt("lookup spec", 1);
+        d.addInt("lookup verify max", dsv41_plan.verifyMax(m));
+    }
     if (m.dspark) |ds_w| {
         d.addInt("dspark main_proj", linRateTag(ds_w.main_proj));
         d.addInt("dspark stq", ds_w.stq.len);
@@ -855,6 +859,7 @@ pub const spec_traits: SpecTypes = traits.make(
         .kinds = &drafter.kinds,
         .head_kind = drafter.head_kind,
         .head_of = drafter.headOf,
+        .lookup_only = drafter.lookupOnly,
         .drafter_diag = drafter.drafterDiag,
         .stage_block = drafter.stageBlock,
         .solo_cost_priors = drafter.soloCostPriors,
@@ -1003,4 +1008,42 @@ fn checkLoopScheduleFailure(depth: u32, oom: bool) !void {
     try t.expectEqualDeep(before, xfm.config.loop);
     try t.expectEqualDeep(before, config.loop);
     try t.expectEqual(if (oom) @as(usize, 7) else 0, xfm.moe_seq_offset);
+}
+
+test "dsv41 archWarmMarker: toggling lookup_spec and changing width_cap invalidate the warm marker" {
+    const t = std.testing;
+    const dsv41_model = @import("dsv41_model.zig");
+    const lookup_spec = @import("../lookup_spec.zig");
+    lookup_spec.resetForTest();
+    defer lookup_spec.resetForTest();
+
+    var cfg: Config = .{ .model_type = "deepseek_v41", .dsv41 = try config_file.parseText(config_file.release_config) };
+    cfg.dsv41.?.expert_dec = .{ .codebook = .pair1, .window = .w16, .table = null };
+    cfg.dsv41.?.trunk_dec = .{ .codebook = .spec1, .window = .w16, .table = null };
+    var m: dsv41_model.Model = .{
+        .gpa = t.allocator,
+        .s = .{},
+        .cfg = cfg.dsv41.?,
+        .on_engine = true,
+        .act = .bfloat16,
+        .qat_on = false,
+        .embed = .{ .w = .{ .ctx = null }, .scales = .{ .ctx = null }, .biases = .{ .ctx = null } },
+        .head = .{ .w = .{ .ctx = null } },
+        .norm = .{ .ctx = null },
+        .layers = &.{},
+        .rope_plain = undefined,
+        .rope_yarn = undefined,
+    };
+    m.dspark = null;
+    m.lookup_spec = false;
+    const scope = "5c0pe5c0pe5c0pe5".*;
+
+    const plain_marker = archWarmMarker(scope, &cfg, &m, null, null, 2048);
+    m.lookup_spec = true;
+    const lookup8_marker = archWarmMarker(scope, &cfg, &m, null, null, 2048);
+    try t.expect(!std.mem.eql(u8, &plain_marker, &lookup8_marker));
+
+    lookup_spec.resetForTestWith(.{ .width_cap = 4, .max_draft = 3 });
+    const lookup4_marker = archWarmMarker(scope, &cfg, &m, null, null, 2048);
+    try t.expect(!std.mem.eql(u8, &lookup8_marker, &lookup4_marker));
 }

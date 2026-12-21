@@ -42,6 +42,13 @@ pub const Hooks = struct {
         return dsv41_drafter.stageBlock(xfm);
     }
 
+    /// A load with no stages whose rounds draft from lookups alone (`lookup_spec.zig`): `drafter_round` never asks it for a
+    /// stage block, and a round it does not draft for is a plain one-row verify.
+    pub fn lookupOnly(xfm: *Trunk) bool {
+        const m = dsv41_state.modelOf(xfm) orelse return false;
+        return m.lookup_spec and m.dspark == null;
+    }
+
     pub fn copyArm(xfm: *Trunk) ?drafter_round.CopyArm {
         const m = dsv41_state.modelOf(xfm) orelse return null;
         if (!m.widthExact()) return null;
@@ -57,6 +64,17 @@ pub const Hooks = struct {
     pub fn drafterWindow(xfm: *Trunk) usize {
         if (dsv41_state.modelOf(xfm)) |m| if (m.cfg.window > 0) return m.cfg.window;
         return drafter_round.default_drafter_window;
+    }
+
+    pub fn beginLookupVerify(xfm: *Trunk, rows: usize, row_surv: []const f32) void {
+        if (@import("../tp.zig").on()) return;
+        if (xfm.arch_state.dsv41.stq_experts) |stq| stq.beginVerifyRows(rows, row_surv);
+    }
+
+    pub fn endLookupVerify(xfm: *Trunk, rows: usize) usize {
+        if (@import("../tp.zig").on()) return rows;
+        if (xfm.arch_state.dsv41.stq_experts) |stq| return @min(rows, stq.endVerifyRows());
+        return rows;
     }
 };
 

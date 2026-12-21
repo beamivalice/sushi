@@ -286,8 +286,7 @@ pub fn restore(m: *model.Model, cp: *const transformer.SSMCheckpoint, ids: []con
         if (cp.layers.len >= 2 and store.present(cp.layers[0].conv_state)) {
             const w0 = store.dim(cp.layers[0].conv_state, 0);
             if (w0 == m.cfg.window) break :blk false;
-            if (w0 == m.cfg.window + cfg_mod.ring_slack) break :blk true;
-            return error.Dsv41CheckpointMismatch;
+            if (w0 != m.cfg.window + cfg_mod.ring_slack) return error.Dsv41CheckpointMismatch;
         }
         if (expected_extra) |exp_e| {
             if (total_slots == cur_base + exp_e) break :blk cur_has_ds;
@@ -296,6 +295,13 @@ pub fn restore(m: *model.Model, cp: *const transformer.SSMCheckpoint, ids: []con
         }
         if (total_slots == cur_base) break :blk cur_has_ds;
         if (m.cfg.n_mtp > 0 and total_slots == alt_base) break :blk !cur_has_ds;
+        const no_ds_base = store.slotCountFor(&m.cfg, false);
+        if (total_slots > no_ds_base) {
+            if (m.cfg.n_mtp == 0) break :blk false;
+            // With `w0 == window + ring_slack`, `extra_rings[0]` carries `ring_slack` rows while DSpark `ds[0]` is always `cfg.window` rows.
+            const first = cp.layers[2 * no_ds_base].conv_state;
+            break :blk total_slots >= no_ds_base + m.cfg.n_mtp and store.present(first) and store.dim(first, 0) == m.cfg.window;
+        }
         return error.Dsv41CheckpointMismatch;
     };
     const saved_base = store.slotCountFor(&m.cfg, saved_has_ds);
@@ -311,8 +317,15 @@ pub fn restore(m: *model.Model, cp: *const transformer.SSMCheckpoint, ids: []con
         const hi = cp.layers[2 * i + 1];
         sl.* = .{ lo.conv_state, lo.ssm_state, hi.conv_state, hi.ssm_state };
     }
-    const expected_src_extra_cap = m.extraRingWindow() + (if (saved_has_ds) cfg_mod.ring_slack else 0);
-    const expected_dst_extra_cap = m.extraRingWindow() + (if (cur_has_ds) cfg_mod.ring_slack else 0);
+    const base_extra_win = m.extraRingWindow();
+    const expected_src_extra_cap: usize = if (extra > 0) blk: {
+        const e0 = slots[saved_base][0];
+        if (!store.present(e0)) return error.Dsv41CheckpointMismatch;
+        const ew = store.dim(e0, 0);
+        if (ew != base_extra_win and ew != base_extra_win + cfg_mod.ring_slack) return error.Dsv41CheckpointMismatch;
+        break :blk ew;
+    } else base_extra_win;
+    const expected_dst_extra_cap = base_extra_win + (if (m.hasVerifySlack()) cfg_mod.ring_slack else 0);
     for (slots[saved_base..]) |sl| {
         if (!store.present(sl[0]) or store.dim(sl[0], 0) != expected_src_extra_cap or store.dim(sl[0], 1) != m.cfg.head_dim) {
             return error.Dsv41CheckpointMismatch;
@@ -326,7 +339,7 @@ pub fn restore(m: *model.Model, cp: *const transformer.SSMCheckpoint, ids: []con
         const s = model.stateStream(m);
         if (st.extra_rings.len == 0) {
             try st.initExtraRings(extra, expected_dst_extra_cap, m.cfg.head_dim, mlx.mlx_array_dtype(slots[saved_base][0]), s);
-            if (m.onEngine()) try store.ensureFixedOwners(st, &m.cfg, m.act, cur_has_ds, s);
+            if (m.onEngine()) try store.ensureFixedOwnersWith(st, &m.cfg, m.act, cur_has_ds, m.hasVerifySlack(), s);
         }
         if (expected_src_extra_cap == expected_dst_extra_cap) {
             try store.restoreExtraSlots(st, slots[saved_base..], m.onEngine(), s);
@@ -719,10 +732,15 @@ pub fn diskBytesPerToken(c: *const @import("dsv41_config.zig").Config, dspark: b
 
 /// `diskBytesPerToken` including `extra_layers` pass window rings (bit-exact identical when `extra_layers == 0`).
 pub fn diskBytesPerTokenWithExtra(c: *const @import("dsv41_config.zig").Config, dspark: bool, extra_layers: usize) u64 {
-    const slack: u64 = if (dspark) cfg_mod.ring_slack else 0;
+    return diskBytesPerTokenWithExtraSlack(c, dspark, dspark, extra_layers);
+}
+
+/// `diskBytesPerTokenWithExtra` splitting DSpark stage rings (`has_dspark`) from verify rollback slack (`has_verify_slack`).
+pub fn diskBytesPerTokenWithExtraSlack(c: *const @import("dsv41_config.zig").Config, has_dspark: bool, has_verify_slack: bool, extra_layers: usize) u64 {
+    const slack: u64 = if (has_dspark or has_verify_slack) cfg_mod.ring_slack else 0;
     const extra_win: u64 = @import("dsv41_loop.zig").extraRingWindow(c.window, @import("dsv41_loop.zig").ringWindow());
     const extra_fixed: u64 = @as(u64, extra_layers) *| (extra_win +| slack) *| @as(u64, c.head_dim) *| 2;
-    return c.stateBytesPerToken() +| (c.stateFixedBytes(dspark) +| extra_fixed +| row_span - 1) / row_span;
+    return c.stateBytesPerToken() +| (c.stateFixedBytesWith(has_dspark, has_verify_slack) +| extra_fixed +| row_span - 1) / row_span;
 }
 
 /// The SSD tier's split of this model's restore points (`kv_disk_cache.GrownSpec`): per snapshot layer the tokens
@@ -790,7 +808,7 @@ pub fn diskLayoutKeyWithLoop(allocator: std.mem.Allocator, config: *const @impor
         pl.size
     else
         1;
-    const key = try layoutKeyWithLoopOffload(allocator, config.drafterOn(), m.attn_nax, m.fused, m.dspark_exact, if (drop) |*d| d else null, @import("../expert_plan.zig").pick_tolerance, m.hc_mix_nax, config.expertCacheBiasLayoutKey(), tp_world_size, loop_key, m.kv_offload != null or config.kv_offload_active);
+    const key = try layoutKeyWithLoopOffload(allocator, m.hasVerifySlack(), m.attn_nax, m.fused, m.dspark_exact, if (drop) |*d| d else null, @import("../expert_plan.zig").pick_tolerance, m.hc_mix_nax, config.expertCacheBiasLayoutKey(), tp_world_size, loop_key, m.kv_offload != null or config.kv_offload_active);
     if (m.token_map.len == 0) return key;
     defer allocator.free(key);
     return try std.fmt.allocPrint(allocator, "{s}-map{x:0>16}", .{ key, std.hash.XxHash64.hash(0, std.mem.sliceAsBytes(m.token_map)) });
@@ -919,13 +937,6 @@ const Into = struct {
         if (self.m.cfg.n_mtp > 0 and file_layers == alt_layers) {
             self.saved_has_ds = !cur_has_ds;
             self.cross_dspark = true;
-            self.remap_src_cap = self.m.cfg.window + (if (self.saved_has_ds) cfg_mod.ring_slack else 0);
-            self.remap_extra_src_cap = self.m.extraRingWindow() + (if (self.saved_has_ds) cfg_mod.ring_slack else 0);
-            if (extra > 0) {
-                const extras = try self.m.gpa.alloc(?[]u8, extra);
-                @memset(extras, null);
-                self.remap_extra = extras;
-            }
             return;
         }
         return self.fail(error.Dsv41CheckpointMismatch);
@@ -947,22 +958,6 @@ const Into = struct {
     fn dest(ctx: *anyopaque, li: usize, field: u1, row: usize, t: @import("../prefix_vfs_tensors.zig").Named) anyerror!?[]u8 {
         const self: *Into = @ptrCast(@alignCast(ctx));
         if (t.dtype == .uint8 and t.shape.len == 1 and t.shape[0] == 1) return null;
-        if (!self.cross_dspark) {
-            const base_snap = 2 * dsv41_snapshot.slotCount(self.m);
-            if (li < base_snap) {
-                if (li >= self.counts.len) return self.fail(error.Dsv41CheckpointMismatch);
-                const out = dsv41_snapshot.restoreDest(self.m, li, field, row, t.dtype, t.shape) catch |e| return self.fail(e);
-                self.counts[li][field] += @intCast(t.shape[0]);
-                return out;
-            }
-            const st = (model.currentState(self.m) catch |e| return self.fail(e)) orelse return self.fail(error.Dsv41CheckpointMismatch);
-            const ei = li - base_snap;
-            if (ei >= st.restore_extra_counts.len) return self.fail(error.Dsv41CheckpointMismatch);
-            const out = dsv41_snapshot.restoreDest(self.m, li, field, row, t.dtype, t.shape) catch |e| return self.fail(e);
-            st.restore_extra_counts[ei][field] += @intCast(t.shape[0]);
-            return out;
-        }
-        // Cross-dspark path: remap mismatched trunk/extra window rings through host stage buffers and skip/zero ds slots.
         const c = &self.m.cfg;
         const st = (model.currentState(self.m) catch |e| return self.fail(e)) orelse return self.fail(error.Dsv41CheckpointMismatch);
         const trunk_snap = 4 * c.layers;
@@ -970,29 +965,50 @@ const Into = struct {
         if (li < trunk_snap) {
             const layer_idx = li / 4;
             const sub = li % 4;
-            if (sub == 0 and field == 0 and row == 0) {
+            if (sub == 0 and field == 0 and row == 0 and t.shape.len == 2 and t.shape[0] > 0) {
                 const ls = &st.layers[layer_idx];
-                const buf = self.allocRingStage(&self.remap_wins[layer_idx], self.remap_src_cap, t.dtype, ls.win.dt, t.shape, ls.win.width) catch |e| return self.fail(e);
-                self.counts[li][field] = ls.win.cap;
-                return buf;
+                const src_rows: usize = @intCast(t.shape[0]);
+                if (src_rows != ls.win.cap) {
+                    if (src_rows != c.window and src_rows != c.window + cfg_mod.ring_slack) return self.fail(error.Dsv41CheckpointMismatch);
+                    if (self.remap_src_cap != 0 and self.remap_src_cap != src_rows) return self.fail(error.Dsv41CheckpointMismatch);
+                    self.remap_src_cap = src_rows;
+                    const buf = self.allocRingStage(&self.remap_wins[layer_idx], src_rows, t.dtype, ls.win.dt, t.shape, ls.win.width) catch |e| return self.fail(e);
+                    self.counts[li][field] = ls.win.cap;
+                    return buf;
+                }
             }
+            if (li >= self.counts.len) return self.fail(error.Dsv41CheckpointMismatch);
             const out = dsv41_snapshot.restoreDest(self.m, li, field, row, t.dtype, t.shape) catch |e| return self.fail(e);
             self.counts[li][field] += @intCast(t.shape[0]);
             return out;
         }
         if (li < saved_base_snap) {
-            // Saved file has DSpark stage windows while current model has dspark off: skip cleanly.
-            return null;
+            if (self.m.dspark == null) return null;
+            if (li >= self.counts.len) return self.fail(error.Dsv41CheckpointMismatch);
+            const out = dsv41_snapshot.restoreDest(self.m, li, field, row, t.dtype, t.shape) catch |e| return self.fail(e);
+            self.counts[li][field] += @intCast(t.shape[0]);
+            return out;
         }
         const ei_snap = li - saved_base_snap;
         const ei = ei_snap / 2;
         if (ei >= st.extra_rings.len or ei_snap >= st.restore_extra_counts.len) return self.fail(error.Dsv41CheckpointMismatch);
-        if (ei_snap % 2 == 0 and field == 0 and row == 0) {
+        if (ei_snap % 2 == 0 and field == 0 and row == 0 and t.shape.len == 2 and t.shape[0] > 0) {
             const ls = &st.extra_rings[ei];
-            const extras = self.remap_extra orelse return self.fail(error.Dsv41CheckpointMismatch);
-            const buf = self.allocRingStage(&extras[ei], self.remap_extra_src_cap, t.dtype, ls.win.dt, t.shape, ls.win.width) catch |e| return self.fail(e);
-            st.restore_extra_counts[ei_snap][field] = ls.win.cap;
-            return buf;
+            const src_rows: usize = @intCast(t.shape[0]);
+            if (src_rows != ls.win.cap) {
+                const base_ew = self.m.extraRingWindow();
+                if (src_rows != base_ew and src_rows != base_ew + cfg_mod.ring_slack) return self.fail(error.Dsv41CheckpointMismatch);
+                if (self.remap_extra_src_cap != 0 and self.remap_extra_src_cap != src_rows) return self.fail(error.Dsv41CheckpointMismatch);
+                self.remap_extra_src_cap = src_rows;
+                if (self.remap_extra == null) {
+                    const extras = self.m.gpa.alloc(?[]u8, st.extra_rings.len) catch |e| return self.fail(e);
+                    @memset(extras, null);
+                    self.remap_extra = extras;
+                }
+                const buf = self.allocRingStage(&self.remap_extra.?[ei], src_rows, t.dtype, ls.win.dt, t.shape, ls.win.width) catch |e| return self.fail(e);
+                st.restore_extra_counts[ei_snap][field] = ls.win.cap;
+                return buf;
+            }
         }
         const cur_base_snap = 2 * dsv41_snapshot.slotCount(self.m);
         const out = dsv41_snapshot.restoreDest(self.m, cur_base_snap + ei_snap, field, row, t.dtype, t.shape) catch |e| return self.fail(e);
@@ -1083,30 +1099,28 @@ fn installDisk(d: *kv_disk_cache.DiskTier, m: State, target_cache: *KVCache, job
     const base_snap = 2 * dsv41_snapshot.slotCount(m);
     const st = (try model.currentState(m)) orelse return error.Dsv41NoLiveState;
     var counts_buf = into.counts;
-    if (into.cross_dspark) {
-        for (st.layers, 0..) |*ls, li| {
-            if (into.remap_wins[li]) |src_buf| {
+    for (st.layers, 0..) |*ls, li| {
+        if (into.remap_wins[li]) |src_buf| {
+            const dst_raw = try mlx.engine.hostWritable(ls.win.buf.array);
+            const dst_bytes: usize = @intCast(store.arrayBytes(ls.win.buf.array));
+            if (dst_raw.len < dst_bytes) return error.Dsv41CheckpointMismatch;
+            store.Ring.remapHostBytes(dst_raw[0..dst_bytes], ls.win.cap, src_buf, into.remap_src_cap, job.pos);
+        }
+    }
+    if (into.remap_extra) |extras| {
+        for (st.extra_rings, 0..) |*ls, ei| {
+            if (extras[ei]) |src_buf| {
                 const dst_raw = try mlx.engine.hostWritable(ls.win.buf.array);
                 const dst_bytes: usize = @intCast(store.arrayBytes(ls.win.buf.array));
                 if (dst_raw.len < dst_bytes) return error.Dsv41CheckpointMismatch;
-                store.Ring.remapHostBytes(dst_raw[0..dst_bytes], ls.win.cap, src_buf, into.remap_src_cap, job.pos);
+                store.Ring.remapHostBytes(dst_raw[0..dst_bytes], ls.win.cap, src_buf, into.remap_extra_src_cap, job.pos);
             }
         }
-        if (into.remap_extra) |extras| {
-            for (st.extra_rings, 0..) |*ls, ei| {
-                if (extras[ei]) |src_buf| {
-                    const dst_raw = try mlx.engine.hostWritable(ls.win.buf.array);
-                    const dst_bytes: usize = @intCast(store.arrayBytes(ls.win.buf.array));
-                    if (dst_raw.len < dst_bytes) return error.Dsv41CheckpointMismatch;
-                    store.Ring.remapHostBytes(dst_raw[0..dst_bytes], ls.win.cap, src_buf, into.remap_extra_src_cap, job.pos);
-                }
-            }
-        }
-        if (!into.saved_has_ds and m.dspark != null) {
-            for (st.ds, 0..) |*ring, si| {
-                @memset(try mlx.engine.hostWritable(ring.buf.array), 0);
-                counts_buf[2 * (2 * m.cfg.layers + si)][0] = ring.cap;
-            }
+    }
+    if (into.cross_dspark and !into.saved_has_ds and m.dspark != null) {
+        for (st.ds, 0..) |*ring, si| {
+            @memset(try mlx.engine.hostWritable(ring.buf.array), 0);
+            counts_buf[2 * (2 * m.cfg.layers + si)][0] = ring.cap;
         }
     }
     if (st.extra_rings.len == 0) {
@@ -2337,4 +2351,54 @@ test "dsv41 prefix: LoopKey early_exit_cos_bits isolates early-exit namespaces w
     const k_99 = try layoutKeyWithLoop(alloc, true, true, true, true, null, 0, true, 0, 1, lk_99);
     defer alloc.free(k_99);
     try t.expect(!std.mem.eql(u8, k_98, k_99));
+}
+
+test "dsv41 prefix: --no-mtp + lookup_spec omits st.ds from slotCount and diskLayoutKeyWithLoop while carrying verify slack" {
+    const t = std.testing;
+    const a = t.allocator;
+    const cfg_file = @import("dsv41_config.zig");
+    var cfg = @import("../model.zig").ModelConfig{
+        .model_type = "deepseek_v41",
+        .expert_streaming = true,
+        .stream_mtp_head = false,
+        .dsv41 = try cfg_file.parseText(cfg_file.release_config),
+    };
+    const dc = cfg.dsv41.?;
+    try t.expect(dc.n_mtp > 0);
+    try t.expect(!cfg.drafterOn());
+
+    var m: model.Model = undefined;
+    m.cfg = dc;
+    m.dspark = null;
+    m.lookup_spec = false;
+    m.attn_nax = true;
+    m.fused = true;
+    m.dspark_exact = true;
+    m.hc_mix_nax = true;
+    m.kv_offload = null;
+    m.token_map = &.{};
+
+    var xfm: transformer.Trunk = undefined;
+    xfm.arch_state = .{};
+    xfm.arch_state.dsv41.model = &m;
+
+    const plain_slots = dsv41_snapshot.slotCount(&m);
+    const plain_key = (try diskLayoutKeyWithLoop(a, &cfg, "", &xfm, .{})).?;
+    defer a.free(plain_key);
+
+    // Enable head-less lookup_spec on `--no-mtp`: verify slack turns on, but slotCount stays 2*layers (no st.ds)
+    // and diskLayoutKeyWithLoop matches plain `--no-mtp`.
+    m.lookup_spec = true;
+    try t.expect(m.hasVerifySlack());
+    try t.expectEqual(plain_slots, dsv41_snapshot.slotCount(&m));
+    try t.expectEqual(@as(usize, 2 * dc.layers), dsv41_snapshot.slotCount(&m));
+    const lookup_key = (try diskLayoutKeyWithLoop(a, &cfg, "", &xfm, .{})).?;
+    defer a.free(lookup_key);
+    try t.expectEqualStrings(plain_key, lookup_key);
+    // Fixed-byte billing for lookup_spec adds backbone ring_slack only, never n_mtp * window stage rings.
+    const plain_fixed = dc.stateFixedBytesWith(false, false);
+    const lookup_fixed = dc.stateFixedBytesWith(false, true);
+    const dspark_fixed = dc.stateFixedBytesWith(true, true);
+    try t.expectEqual(plain_fixed + @as(u64, dc.layers) * cfg_mod.ring_slack * dc.head_dim * cfg_mod.act_bytes, lookup_fixed);
+    try t.expectEqual(lookup_fixed + @as(u64, dc.n_mtp) * dc.window * dc.head_dim * cfg_mod.act_bytes, dspark_fixed);
 }

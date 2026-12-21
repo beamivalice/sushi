@@ -857,6 +857,9 @@ pub const Opts = struct {
     experts: bool = true,
     /// Load the DSpark drafter's stages (`mtp.*`); their experts are resident.
     dspark: bool = false,
+    /// Head-less lookup speculation (`lookup_spec.zig`): no stages are loaded, but the state is made as DSpark's (the
+    /// window rings' verify slack) so a verify of many rows rolls back to any accepted prefix.
+    lookup_spec: bool = false,
     /// `--drop-expert`: the backbone routers never pick these. Read while the layers load.
     drop: ?*const expert_usage.Drop = null,
     /// The side the load decided (`cooler_side`): the engine of our own for its whole life.
