@@ -272,7 +272,7 @@ fn captureLive(allocator: std.mem.Allocator, m: *model.Model, p: *const LivePoin
 pub fn restore(m: *model.Model, cp: *const transformer.SSMCheckpoint, ids: []const u32) !void {
     if (cp.layers.len % 2 != 0) return error.Dsv41CheckpointMismatch;
     const total_slots = cp.layers.len / 2;
-    const cur_has_ds = m.dspark != null;
+    const cur_has_ds = m.dsState();
     const expected_extra: ?usize = if (m.loop) |lp|
         lp.extraLayers()
     else if (model.currentState(m) catch null) |cur|
@@ -691,7 +691,7 @@ fn offloadIndexBytesPerToken(c: *const cfg_mod.Config) u64 {
 pub fn setDiskGrownSpecWithExtra(allocator: std.mem.Allocator, config: *const @import("../model.zig").ModelConfig, disk: *kv_disk_cache.DiskTier, extra_layers: usize) !void {
     if (@import("../cooler_side.zig").onEngine(config)) disk.points_hold_state = true;
     const c = config.dsv41 orelse return;
-    const divs = try rowDivisorsWithExtra(allocator, &c, config.drafterOn(), extra_layers);
+    const divs = try rowDivisorsWithExtra(allocator, &c, config.drafterOn() or @import("../lookup_spec.zig").requested(), extra_layers);
     defer allocator.free(divs);
     if (config.kv_offload_active) {
         // Offloaded `ls.comp` rows live in the `.kvp` sidecar, not `g*.safetensors`: zero their
@@ -790,7 +790,7 @@ pub fn diskLayoutKeyWithLoop(allocator: std.mem.Allocator, config: *const @impor
         pl.size
     else
         1;
-    const key = try layoutKeyWithLoopOffload(allocator, config.drafterOn(), m.attn_nax, m.fused, m.dspark_exact, if (drop) |*d| d else null, @import("../expert_plan.zig").pick_tolerance, m.hc_mix_nax, config.expertCacheBiasLayoutKey(), tp_world_size, loop_key, m.kv_offload != null or config.kv_offload_active);
+    const key = try layoutKeyWithLoopOffload(allocator, config.drafterOn() or @import("../lookup_spec.zig").requested(), m.attn_nax, m.fused, m.dspark_exact, if (drop) |*d| d else null, @import("../expert_plan.zig").pick_tolerance, m.hc_mix_nax, config.expertCacheBiasLayoutKey(), tp_world_size, loop_key, m.kv_offload != null or config.kv_offload_active);
     if (m.token_map.len == 0) return key;
     defer allocator.free(key);
     return try std.fmt.allocPrint(allocator, "{s}-map{x:0>16}", .{ key, std.hash.XxHash64.hash(0, std.mem.sliceAsBytes(m.token_map)) });
@@ -907,7 +907,7 @@ const Into = struct {
 
     fn onMeta(ctx: *anyopaque, file_layers: usize) anyerror!void {
         const self: *Into = @ptrCast(@alignCast(ctx));
-        const cur_has_ds = self.m.dspark != null;
+        const cur_has_ds = self.m.dsState();
         const extra = if (model.currentState(self.m) catch null) |st| st.extra_rings.len else 0;
         const cur_layers = 2 * store.slotCountWithExtra(&self.m.cfg, cur_has_ds, extra);
         if (file_layers == cur_layers) {
@@ -1009,7 +1009,7 @@ const Into = struct {
 fn altSnapshotLayers(m: *const model.Model) ?usize {
     if (m.cfg.n_mtp == 0) return null;
     const extra = if (model.currentState(m) catch null) |st| st.extra_rings.len else 0;
-    return 2 * store.slotCountWithExtra(&m.cfg, m.dspark == null, extra);
+    return 2 * store.slotCountWithExtra(&m.cfg, !m.dsState(), extra);
 }
 
 /// Per-KV-source row counts at `pos` tokens, ordinal-ordered for the offload runtime's `.kvp` calls.
@@ -1102,7 +1102,7 @@ fn installDisk(d: *kv_disk_cache.DiskTier, m: State, target_cache: *KVCache, job
                 }
             }
         }
-        if (!into.saved_has_ds and m.dspark != null) {
+        if (!into.saved_has_ds and m.dsState()) {
             for (st.ds, 0..) |*ring, si| {
                 @memset(try mlx.engine.hostWritable(ring.buf.array), 0);
                 counts_buf[2 * (2 * m.cfg.layers + si)][0] = ring.cap;

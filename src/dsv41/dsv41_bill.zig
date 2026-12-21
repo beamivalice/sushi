@@ -262,7 +262,7 @@ fn activeExtraLayers(config: *const model_mod.ModelConfig, c: *const dsv41_confi
 }
 
 fn fixedWithLoop(config: *const model_mod.ModelConfig, c: *const dsv41_config.Config) u64 {
-    const drafts = config.drafterOn();
+    const drafts = config.drafterOn() or @import("../lookup_spec.zig").requested();
     return c.stateFixedBytes(drafts) +| loopExtraRingBytesWith(c, activeExtraLayers(config, c), drafts);
 }
 
@@ -461,7 +461,8 @@ pub fn neutralChunkWidth(config: *const model_mod.ModelConfig) ?u32 {
 pub fn diskTokenBytes(config: *const model_mod.ModelConfig, kv_bits: u64) ?u64 {
     _ = kv_bits;
     const c = config.dsv41 orelse return null;
-    return dsv41_prefix.diskBytesPerTokenWithExtra(&c, config.drafterOn(), activeExtraLayers(config, &c));
+    // The state of a head-less lookup load (`lookup_spec.zig`) is DSpark-shaped: ring slack, stage rings, verify buffers.
+    return dsv41_prefix.diskBytesPerTokenWithExtra(&c, config.drafterOn() or @import("../lookup_spec.zig").requested(), activeExtraLayers(config, &c));
 }
 
 /// DeepSeek's request bill grows with the prompt (the indexer's scores), so off-ledger auto-context searches its
@@ -572,7 +573,8 @@ pub fn ledgerTerms(config: *const model_mod.ModelConfig, kv_bits: u64, chunk: u6
         if (c.isOwner(l)) store_bufs += 2;
     }
     const floors = store_bufs * pool_class.page_bytes +| rate *| dsv41_config.verify_rows;
-    const drafts = config.drafterOn();
+    // A head-less lookup load's request state is made as DSpark's (`lookup_spec.zig`), so it bills the same rings and buffers.
+    const drafts = config.drafterOn() or @import("../lookup_spec.zig").requested();
     const slack: u64 = if (drafts) dsv41_config.ring_slack else 0;
     const win_ring_bytes = pooledBufferBytes(@as(u64, c.window) +| slack, c.head_dim, dsv41_config.act_bytes);
     const ds_ring_bytes = pooledBufferBytes(c.window, c.head_dim, dsv41_config.act_bytes);

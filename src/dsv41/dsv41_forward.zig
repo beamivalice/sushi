@@ -190,7 +190,7 @@ fn captureJoinedTargets(sc: *Scope, m: *const Model, ps: []Pass, segs: []const A
     const c = &m.cfg;
     if (!c.isDsparkTarget(li)) return;
     var any = false;
-    for (ps) |*p| if (p.st.ds.len > 0) {
+    for (ps) |*p| if (m.drafting(p.st)) {
         any = true;
         break;
     };
@@ -213,7 +213,7 @@ fn captureJoinedTargets(sc: *Scope, m: *const Model, ps: []Pass, segs: []const A
             };
             continue;
         };
-        for (ps, segs) |*p, sg| if (p.st.ds.len > 0) {
+        for (ps, segs) |*p, sg| if (m.drafting(p.st)) {
             if (p.targets[ti].ctx != null) _ = mlx.mlx_array_free(p.targets[ti]);
             p.targets[ti] = sc.out(try sc.slice(mean_all, 0, sg.row, sg.row + sg.rows));
             if (!mlx.engine.isStream(m.s)) try ev.append(m.gpa, p.targets[ti]);

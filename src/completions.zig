@@ -7,6 +7,7 @@ const tokenizer_mod = @import("text/tokenizer.zig");
 const stop_seq_mod = @import("stop_sequences.zig");
 const model_mod = @import("model.zig");
 const log = @import("log.zig");
+const lookup_spec = @import("lookup_spec.zig");
 const scheduler_mod = @import("scheduler.zig");
 const generate_mod = @import("generate.zig");
 const model_registry_mod = @import("model_registry.zig");
@@ -272,8 +273,15 @@ fn requestSpec(config: *const model_mod.ModelConfig, req: request_fields.Checked
     };
 }
 
-/// Whether a request that names no `enable_mtp` runs the loaded model's MTP head.
+/// Whether a request that names no `enable_mtp` runs the loaded model's MTP head (or a head-less lookup-spec drafter).
 fn defaultMtp(config: *const model_mod.ModelConfig, mtp_loaded: bool, native_measured: bool) bool {
+    return defaultMtpWithLookup(config, mtp_loaded, native_measured, lookup_spec.requested());
+}
+
+fn defaultMtpWithLookup(config: *const model_mod.ModelConfig, mtp_loaded: bool, native_measured: bool, lookup_requested: bool) bool {
+    // Match `request_ingress.resolveSpecFlags`: a head-less lookup load (`--no-mtp` + SUSHI_DSV41_LOOKUP_SPEC=1)
+    // has a drafter handle and no head weights, so its verify rounds run unless the request turns them off.
+    if (mtp_loaded and !config.drafterOn() and lookup_requested) return true;
     return request_admission.defaultEnableMtpForStreaming(mtp_loaded, config.isMoe(), bills_policy.forceMtpFor(config), native_measured, model_mod.isServedArch(config.model_type), config.expert_streaming and !config.stream_mtp_head);
 }
 
@@ -1071,6 +1079,15 @@ test "completions spec: a request's own switches outrank the model's defaults, a
     moe.num_experts = 8;
     try testing.expect(!requestSpec(&moe, try rootOf(a, "{}"), false, true, false).mtp);
     try testing.expect(requestSpec(&moe, try rootOf(a, "{}"), false, true, true).mtp);
+    var streamed_lookup = model_mod.ModelConfig{
+        .model_type = "deepseek_v41",
+        .expert_streaming = true,
+        .stream_mtp_head = false,
+        .num_experts = 128,
+    };
+    try testing.expect(!defaultMtpWithLookup(&streamed_lookup, true, false, false));
+    try testing.expect(defaultMtpWithLookup(&streamed_lookup, true, false, true));
+    try testing.expect(!defaultMtpWithLookup(&streamed_lookup, false, false, true));
 }
 
 test "idsJob: a host's token ids refuse an empty or full prompt, clamp max_tokens to the context, and no_drafts keeps every head off" {

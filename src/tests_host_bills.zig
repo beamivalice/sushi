@@ -68,6 +68,7 @@ test {
     _ = @import("mtp_group_cost.zig");
     _ = @import("mtp_group_planner.zig");
     _ = @import("mtp_lookup.zig");
+    _ = @import("lookup_spec.zig");
     _ = @import("spec_kind.zig");
     _ = @import("spec_cost_gate.zig");
     _ = @import("spec/planner.zig");

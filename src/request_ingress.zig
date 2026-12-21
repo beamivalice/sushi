@@ -17,6 +17,7 @@ const generation_stream = @import("generation_stream.zig");
 const http = @import("http.zig");
 const http_conn = @import("http_conn.zig");
 const log = @import("log.zig");
+const lookup_spec = @import("lookup_spec.zig");
 const model_mod = @import("model.zig");
 const model_registry_mod = @import("model_registry.zig");
 const prefill_plan = @import("prefill_plan.zig");
@@ -147,14 +148,18 @@ pub fn resolveSpecFlags(
     req_batch_mtp: ?bool,
 ) SpecFlags {
     const drafter = req_drafter orelse (lm.dflash != null);
-    const mtp = req_mtp orelse request_admission.defaultEnableMtpForStreaming(
+    // A head-less lookup load (`lookup_spec.zig`: `--no-mtp` + SUSHI_DSV41_LOOKUP_SPEC=1) has a drafter handle and no head
+    // weights, so the streamed-head default (`defaultEnableMtpForStreaming`, off unless forced) does not apply: its verify
+    // rounds run unless the request turns them off.
+    const lookup_only = lm.mtp != null and !config.drafterOn() and lookup_spec.requested();
+    const mtp = req_mtp orelse (lookup_only or request_admission.defaultEnableMtpForStreaming(
         lm.mtp != null,
         config.isMoe(),
         bills_policy.forceMtpFor(config),
         request_admission.nativeMeasuredMoeHead(lm),
         model_mod.isServedArch(config.model_type),
         config.expert_streaming and !config.stream_mtp_head,
-    );
+    ));
     return .{
         .enable_drafter = drafter and lm.dflash != null,
         .enable_mtp = mtp and lm.mtp != null,

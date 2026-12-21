@@ -41,9 +41,10 @@ pub const State = struct {
         self.group_sched = .{};
     }
 
-    /// DeepSeek cuts its own rows back to the accepted prefix (`dsv41_model.finishVerify`) when it drafts with DSpark.
+    /// DeepSeek cuts its own rows back to the accepted prefix (`dsv41_model.finishVerify`) when its state is made for verify
+    /// rounds (`Model.dsState`): with DSpark's stages, or on a head-less lookup load (`lookup_spec.zig`).
     pub fn specRollsBack(self: *const State) bool {
-        return if (self.model) |m| m.dspark != null else false;
+        return if (self.model) |m| m.dsState() else false;
     }
 
     /// The stream the sampler and the token arrays run on after a forward: the engine's while decode runs there.

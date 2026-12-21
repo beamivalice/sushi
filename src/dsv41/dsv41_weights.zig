@@ -857,6 +857,9 @@ pub const Opts = struct {
     experts: bool = true,
     /// Load the DSpark drafter's stages (`mtp.*`); their experts are resident.
     dspark: bool = false,
+    /// Head-less lookup speculation (`lookup_spec.zig`): no stages are loaded, but the state is made as DSpark's (the
+    /// window rings' verify slack) so a verify of many rows rolls back to any accepted prefix.
+    lookup_spec: bool = false,
     /// `--drop-expert`: the backbone routers never pick these. Read while the layers load.
     drop: ?*const expert_usage.Drop = null,
     /// The side the load decided (`cooler_side`): the engine of our own for its whole life.
@@ -1223,13 +1226,15 @@ pub const Unresolved = struct {
     pred_layer: usize = 0,
     pred_bos: BosKind = .all,
     pred_visit: usize = 0,
+    /// The layer's own router logits, kept only for the route dump's score stage (`SUSHI_DSV41_ROUTE_DUMP_SCORES`).
+    logits: A = none,
     /// True when `queueOpaque` already submitted `idx` (and `ride`/`pred`) in a committed CB before MoE.
     early_submitted: bool = false,
     kept: exl3.rate_groups.Kept = .{},
 
     pub fn deinit(self: *Unresolved) void {
         self.kept.deinit();
-        for ([_]*A{ &self.h, &self.idx, &self.wts, &self.x1, &self.post, &self.comb, &self.pre, &self.pred }) |a| freeHandle(a);
+        for ([_]*A{ &self.h, &self.idx, &self.wts, &self.x1, &self.post, &self.comb, &self.pre, &self.pred, &self.logits }) |a| freeHandle(a);
     }
 };
 

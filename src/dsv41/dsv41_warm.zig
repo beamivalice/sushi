@@ -91,6 +91,7 @@ pub fn warmKernelsFor(m: *Model, scope: WarmScope) !void {
         // A round of one row is the plain step between drafted rounds: it takes the rows' arm of the trunk linears, which
         // a one-row forward outside a round does not. A copy round is wider than the block, up to the ring's slack.
         if (m.dspark != null) for (1..cfg_mod.ring_slack + 1) |w| try warmRound(m, ids[0], w);
+        if (m.lookup_spec and m.dspark == null) for (1..dsv41_plan.verifyMax(m) + 1) |w| try warmVerifyRound(m, ids[0], w);
     } else if (scope == .all) try warmOwn(m, ids[0], .both);
     // The prefill path: a chunk past the window runs CED and its 256 rows fill 8 GEMM windows (an input of 8 binds as a
     // device array), a narrower chunk runs every layer over 2 windows; at the context they leave a decode step's rows
@@ -899,6 +900,7 @@ fn warmOwn(m: *Model, t1: u32, schedules: enum { both, queued }) !void {
             dsv41_model.resetState(m);
         }
         if (m.dspark != null) for (1..cfg_mod.ring_slack + 1) |w| try warmRound(m, t1, w);
+        if (m.lookup_spec and m.dspark == null) for (1..dsv41_plan.verifyMax(m) + 1) |w| try warmVerifyRound(m, t1, w);
         // A round whose rows fall on two sides of an attention split step launches them apart, on pipelines that carry
         // its row count: no context of the warm reaches a step, so the rounds are told to.
         if (m.dspark != null) {
@@ -906,7 +908,20 @@ fn warmOwn(m: *Model, t1: u32, schedules: enum { both, queued }) !void {
             defer m.attn_apart = false;
             for (2..cfg_mod.ring_slack + 1) |w| try warmRound(m, t1, w);
         }
+        if (m.lookup_spec and m.dspark == null) {
+            m.attn_apart = true;
+            defer m.attn_apart = false;
+            for (2..dsv41_plan.verifyMax(m) + 1) |w| try warmVerifyRound(m, t1, w);
+        }
     }
+}
+
+/// A verify of `w` rows all kept, as a head-less lookup round makes it: `warmRound` without the stage draft.
+fn warmVerifyRound(m: *Model, t1: u32, w: usize) !void {
+    try warmBudget(m, w);
+    var round: [cfg_mod.ring_slack]u32 = @splat(t1);
+    try warmRun(try dsv41_forward.verify(m, round[0..w]));
+    try dsv41_forward.finishVerify(m, w - 1);
 }
 
 /// A DSpark draft from `t1` and a verify of `w` rows, all kept: the draft's, and past the block its last one again,

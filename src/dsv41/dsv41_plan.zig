@@ -218,7 +218,7 @@ fn reseedDryState(m: *const Model, st: *store_mod.State, n: usize) !void {
 /// Must be called inside a `.dry` recorder scope so fixed Cooler owners live on the dry recorder, never the pool.
 pub fn dryState(m: *Model, n: usize, reach: usize) !void {
     const st = try dsv41_model.ensureState(m);
-    try store_mod.reserveState(st, &m.cfg, m.act, m.dspark != null, m.onEngine(), reach, dsv41_model.stateStream(m));
+    try store_mod.reserveState(st, &m.cfg, m.act, m.dsState(), m.onEngine(), reach, dsv41_model.stateStream(m));
     try reseedDryState(m, st, n);
 }
 
@@ -250,7 +250,7 @@ fn seedDryVerify(m: *const Model, st: *store_mod.State, rows: usize) !void {
             v.pend_kv[li] = try store_mod.headRows(st.verify_pend_kv[li].?, total, s);
             v.pend_gate[li] = try store_mod.headRows(st.verify_pend_gate[li].?, total, s);
         }
-        if (st.ds.len > 0) {
+        if (m.drafting(st)) {
             if (v.mh.ctx != null) _ = mlx.mlx_array_free(v.mh);
             v.mh = .{ .ctx = null };
             if (st.verify_mh == null) {
@@ -1039,9 +1039,10 @@ fn narrowNeed(m: *Model, p: *Plans) !plan.region.Need {
         }
     }
 
-    // 2. DSpark verify, finish_verify, and draft.
-    if (m.dspark != null) {
-        const block_max: usize = @min(@as(usize, m.cfg.dspark.block), cfg_mod.ring_slack);
+    // 2. DSpark verify, finish_verify, and draft. A head-less lookup load (`m.lookup_spec`) measures the verify and
+    // finish_verify shapes only: its rounds verify up to `verifyMax` rows and cut back, with no stage draft.
+    if (m.dsState()) {
+        const block_max: usize = if (m.dspark != null) @min(@as(usize, m.cfg.dspark.block), cfg_mod.ring_slack) else 0;
         const v_max = @min(verifyMax(m), reach);
         const spec_v_max = @min(@as(usize, cfg_mod.route_spec_rows), v_max);
         if (v_max >= 2) {
@@ -2563,6 +2564,8 @@ pub var group_plan_ticks_for_test: usize = 0;
 /// and serial-exact copy rounds (`exactVerifyRows`, capped at `ring_slack`) so copy rounds never enter the wide
 /// arena and thrash tail-aliased streamed expert layers.
 pub fn verifyMax(m: *const Model) usize {
+    // A head-less lookup load verifies up to its width cap (`lookup_spec.Params.width_cap`), so its plans and arena cover that.
+    if (m.lookup_spec and m.dspark == null) return @max(@as(usize, 1), @min(@as(usize, @import("../lookup_spec.zig").params().width_cap), @min(m.exactVerifyRows(), cfg_mod.ring_slack)));
     return @min(@max(@as(usize, m.cfg.dspark.block) + 1, m.exactVerifyRows()), cfg_mod.ring_slack);
 }
 
@@ -3422,7 +3425,7 @@ pub fn makeWarmPipelines(m: *Model, gpa: std.mem.Allocator, chunk: usize, beside
                 probes += 1;
             }
         }
-        if (m.dspark != null and r >= 2 and r <= cfg_mod.ring_slack and p.reach >= r) {
+        if (m.dsState() and r >= 2 and r <= (if (m.dspark != null) cfg_mod.ring_slack else verifyMax(m)) and p.reach >= r) {
             const n_short = @min(@as(usize, 1), n_deep);
             try session.runProbe(.{ .phase = .forward, .rows = r, .n = n_short, .want = .all, .verify = true, .lazy_head = m.lazy_head, .route_spec = m.route_spec }, .spread);
             probes += 1;
@@ -3738,7 +3741,8 @@ pub fn envelopeKeyFor(
         .chunk_max = chunk_max,
         .lazy_head = m.lazy_head,
         .route_spec = m.route_spec,
-        .dspark_block = if (m.dspark != null) m.cfg.dspark.block else null,
+        // A head-less lookup load measures verify shapes up to its width cap, which a no-drafter load does not: its own key.
+        .dspark_block = if (m.dspark != null) m.cfg.dspark.block else if (m.lookup_spec) 0x10000 + @as(u32, @intCast(verifyMax(m))) else null,
         .stochastic_draft = m.dspark != null and dsv41_serving.stochasticDraftEnabled(),
         .has_vision = has_vision,
         .guarded_layers = blk: {

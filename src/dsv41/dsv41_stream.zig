@@ -234,11 +234,136 @@ pub const StqStream = struct {
     slots: std.ArrayList(i32) = .empty,
     /// The flat positions of a settle's picks that left the slot the queued chain read.
     bad: std.ArrayList(u32) = .empty,
+    /// `EV-ZMSC` active single-request lookup verify state (`SUSHI_DSV41_EV_ZMSC=0` disables).
+    verify_active: bool = false,
+    verify_rows: usize = 1,
+    verify_exact_rows: usize = 1,
+    verify_row_surv: [cfg_mod.ring_slack]f32 = ([1]f32{1.0} ++ @as([cfg_mod.ring_slack - 1]f32, @splat(0.0))),
+    ev_zmsc_clamped_rounds: u64 = 0,
+    ev_zmsc_clamped_layers: u64 = 0,
 
     pub fn deinit(self: *StqStream) void {
         self.picks.deinit(self.engine.allocator);
         self.slots.deinit(self.engine.allocator);
         self.bad.deinit(self.engine.allocator);
+    }
+
+    var ev_zmsc_cache: std.atomic.Value(u8) = .init(0);
+
+    pub fn evZmscOn() bool {
+        const cached = ev_zmsc_cache.load(.monotonic);
+        if (cached != 0) return cached == 2;
+        const on = blk: {
+            const raw = std.c.getenv("SUSHI_DSV41_EV_ZMSC") orelse break :blk true;
+            const s = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
+            break :blk !(std.mem.eql(u8, s, "0") or std.ascii.eqlIgnoreCase(s, "off") or std.ascii.eqlIgnoreCase(s, "false"));
+        };
+        ev_zmsc_cache.store(if (on) 2 else 1, .monotonic);
+        return on;
+    }
+
+    pub fn beginVerifyRows(self: *StqStream, rows: usize, surv: []const f32) void {
+        if (!evZmscOn() or rows <= 1 or rows > cfg_mod.ring_slack) {
+            self.verify_active = false;
+            self.verify_rows = rows;
+            self.verify_exact_rows = rows;
+            return;
+        }
+        self.verify_active = true;
+        self.verify_rows = rows;
+        self.verify_exact_rows = rows;
+        self.verify_row_surv = ([1]f32{1.0} ++ @as([cfg_mod.ring_slack - 1]f32, @splat(0.0)));
+        const n = @min(rows, surv.len, cfg_mod.ring_slack);
+        @memcpy(self.verify_row_surv[0..n], surv[0..n]);
+    }
+
+    var ev_zmsc_surv_bits: std.atomic.Value(u32) = .init(0);
+    var ev_zmsc_miss_cached: std.atomic.Value(u32) = .init(0);
+
+    pub fn evZmscSurv() f32 {
+        const b = ev_zmsc_surv_bits.load(.monotonic);
+        if (b != 0) return @bitCast(b);
+        var val: f32 = 0.22;
+        if (std.c.getenv("SUSHI_DSV41_EV_ZMSC_SURV")) |raw| {
+            const s = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
+            if (std.fmt.parseFloat(f32, s)) |v| {
+                if (std.math.isFinite(v) and v > 0.0 and v <= 1.0) val = v;
+            } else |_| {}
+        }
+        ev_zmsc_surv_bits.store(@bitCast(val), .monotonic);
+        return val;
+    }
+
+    pub fn evZmscMiss() usize {
+        const c = ev_zmsc_miss_cached.load(.monotonic);
+        if (c != 0) return c;
+        var val: u32 = 2;
+        if (std.c.getenv("SUSHI_DSV41_EV_ZMSC_MISS")) |raw| {
+            const s = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
+            if (std.fmt.parseInt(u32, s, 10)) |v| {
+                if (v >= 1 and v <= 8) val = v;
+            } else |_| {}
+        }
+        ev_zmsc_miss_cached.store(val, .monotonic);
+        return val;
+    }
+
+    pub fn endVerifyRows(self: *StqStream) usize {
+        const exact = if (self.verify_active) self.verify_exact_rows else self.verify_rows;
+        if (self.verify_active and exact < self.verify_rows) {
+            self.ev_zmsc_clamped_rounds += 1;
+            if (self.ev_zmsc_clamped_rounds == 1 or self.ev_zmsc_clamped_rounds % 32 == 0) {
+                log.info("[ev-zmsc] clamped_rounds={d} clamped_layers={d} last={d}->{d} surv<{d:.2} miss>={d}\n", .{
+                    self.ev_zmsc_clamped_rounds,
+                    self.ev_zmsc_clamped_layers,
+                    self.verify_rows,
+                    exact,
+                    evZmscSurv(),
+                    evZmscMiss(),
+                });
+            }
+        }
+        self.verify_active = false;
+        return @max(@as(usize, 1), exact);
+    }
+
+    /// Evaluates Confidence-Gated Causal Tail-Clamping (`EV-ZMSC`) on a layer that missed `tryConfirmSpecHit`:
+    /// only clamps speculative tail rows `r >= 1` when cumulative survival `surv[r] < evZmscSurv()` AND row `r` introduces
+    /// `>= evZmscMiss()` distinct uncached experts not already demanded by rows `0..r-1`. Overwrites dead tail picks
+    /// `host[exact_rows * k ..]` with an already-demanded pick from `host[0 .. exact_rows * k]` so tensor shapes and
+    /// `GroupCache` last-occurrence LRU order of live rows stay 100% unchanged.
+    fn clampVerifyTailOnMiss(self: *StqStream, host: []u16, k: usize, map: []const i32) void {
+        if (!self.verify_active or k == 0) return;
+        const total_rows = host.len / k;
+        if (total_rows <= 1 or total_rows != self.verify_rows) return;
+        const surv_thresh = evZmscSurv();
+        const miss_thresh = evZmscMiss();
+        var exact = @min(self.verify_exact_rows, total_rows);
+        if (exact > 1) {
+            var r: usize = 1;
+            while (r < exact) : (r += 1) {
+                if (self.verify_row_surv[r] >= surv_thresh) continue;
+                var new_misses: usize = 0;
+                const row_picks = host[r * k .. (r + 1) * k];
+                for (row_picks, 0..) |e, j| {
+                    if (e < map.len and map[e] >= 0) continue;
+                    // Skip duplicates within the same row or already missed in earlier live rows `0..r-1`.
+                    if (std.mem.indexOfScalar(u16, row_picks[0..j], e) != null) continue;
+                    if (std.mem.indexOfScalar(u16, host[0 .. r * k], e) != null) continue;
+                    new_misses += 1;
+                }
+                if (new_misses >= miss_thresh) {
+                    exact = r;
+                    self.verify_exact_rows = r;
+                    break;
+                }
+            }
+        }
+        if (exact < total_rows) {
+            self.ev_zmsc_clamped_layers += 1;
+            const fill_expert = host[exact * k - 1];
+            @memset(host[exact * k .. total_rows * k], fill_expert);
+        }
     }
 
     fn fillPicks(self: *StqStream, gpa: std.mem.Allocator, ids: []const i32) ![]u16 {
@@ -263,6 +388,8 @@ pub const StqStream = struct {
         return host;
     }
 
+    /// `SUSHI_DSV41_ROUTE_DUMP`: logs the picks as the host read them; the first decode forward after a prefill also
+    /// snapshots the layer caches (before this route resolves, so it is the state the prefill left).
     fn fillSlots(self: *StqStream, gpa: std.mem.Allocator, remapped: []const u16) ![]i32 {
         const slots = try scratch(i32, &self.slots, gpa, remapped.len);
         var i: usize = 0;
@@ -688,6 +815,13 @@ pub const StqStream = struct {
             }
             self.engine.noteRoute(@intCast(layer), false, .{ .ids_wait_ns = clock.lap() });
             if (self.engine.tryConfirmSpecHit(@intCast(layer), host, map)) return null;
+            if (self.verify_active) {
+                const k_top: usize = @intCast(mlx.getShape(idx)[1]);
+                self.clampVerifyTailOnMiss(host, k_top, map);
+                if (self.verify_exact_rows < self.verify_rows) {
+                    if (self.engine.tryConfirmSpecHit(@intCast(layer), host[0 .. self.verify_exact_rows * k_top], map)) return null;
+                }
+            }
             const p = try self.engine.prepareHost(@intCast(layer), host);
             if (expert_cache.specMatches(map, host, p.remapped, p.workspace)) {
                 var pd = p;

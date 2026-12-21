@@ -105,6 +105,8 @@ shared-arch-seam src/expert_stream.zig:stageBankOn legacy Dsv41StqLayerNotGroupe
 shared-arch-seam src/request_media.zig:glm5 test-only Processors helper struct field (only used by testOnly fn processors)
 shared-arch-seam src/request_media.zig:dsv41 test-only Processors helper struct field (only used by testOnly fn processors)
 shared-arch-seam src/request_media.zig:step5 test-only Processors helper struct field (only used by testOnly fn processors)
+shared-arch-seam src/lookup_spec.zig:env_on experiment switch name SUSHI_DSV41_LOOKUP_SPEC is an environment variable name, not arch logic (exp/lookup-spec)
+shared-arch-seam src/lookup_spec.zig:params experiment tuning env names SUSHI_DSV41_LOOKUP_* are environment variable names, not arch logic (exp/lookup-spec)
 shared-arch-seam src/trunk.zig:scanAffinePrefillProfile INT8 NAX affine prefill scan reads qwen4 mixer/mtp state
 shared-arch-seam src/kld.zig:loadModel offline KLD tool applies --ngram-bf16-dir to qwen4 checkpoints
 shared-arch-seam src/metrics.zig:renderPrometheus Prometheus gauge help string describes the qwen4 n-gram page-cache warm
@@ -281,6 +283,7 @@ arch-test-scope src/exl3/prefill_grid.zig:GLM_serves_alpha_on_the_prefill_grid_a
 arch-test-scope src/exl3/prefill_grid.zig:GLM_serves_spec1_on_the_prefill_grid_with_the_unfolded_sorted_chain_s_bytes shared code tested at glm5 geometry
 arch-test-scope src/exl3/rate_groups_test.zig:exl3_rate_groups__Hy4_1536x1536_multi_row_MoE_engages_prepared___group_2_and_matches_self_preparing_byte_for_byte shared code tested at hy4flash geometry
 arch-test-scope src/exl3/rate_groups_test.zig:exl3_rate_groups__the_shared_expert_riding_the_decode_launches_at_DeepSeek_s_geometry__1_to_6_rows shared code tested at dsv41 geometry
+arch-test-scope src/exl3/rate_groups_test.zig:dsv41_redo_vs_snax_chain_byte_identical__NAX_ shared code tested at dsv41 geometry
 arch-test-scope src/exl3/root.zig:GLM_clamped_EXL3_rejects_malformed_banks_before_kernel_dispatch shared code tested at glm5 geometry
 arch-test-scope src/expert_bf16_kernels.zig:bf16_slab_kernels_hold_parity_at_the_Qwen3_8_Flash_Next_expert_geometry shared code tested at qwen4 geometry
 arch-test-scope src/expert_plan.zig:exl3_expert_bytes_at_the_MiMo_K2_5_geometry_size_the_resident_admission shared code tested at mimo2 geometry

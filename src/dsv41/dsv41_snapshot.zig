@@ -48,7 +48,7 @@ fn hostBytesOf(arr: A, dst: []u8) !void {
 /// Slots a restore point holds: per layer the window ring with the open pooling group, then the compressed and
 /// index rows; then one per DSpark stage window.
 pub fn slotCount(m: *const Model) usize {
-    return store_mod.slotCountFor(&m.cfg, m.dspark != null);
+    return store_mod.slotCountFor(&m.cfg, m.dsState());
 }
 
 /// The request's state at `st.n` as owned copies in `out` (`slotCount` nil slots); frees them on a failure.
@@ -205,7 +205,7 @@ fn restoreRows(r: *Rows, buf: A, sbuf: A, want: usize, s: S, on_engine: bool) !v
 /// Makes the request's state the restore point `slots` at position `n`, over the first `n` of the request's
 /// token ids (the Engram history). A failure leaves the state reset.
 pub fn restoreState(m: *Model, slots: []const Slot, n: usize, ids: []const u32) !void {
-    return restoreStateWithDspark(m, slots, m.dspark != null, n, ids);
+    return restoreStateWithDspark(m, slots, m.dsState(), n, ids);
 }
 
 /// Like `restoreState`, allowing checkpoints captured under the opposite `dspark` mode (`saved_has_ds != (m.dspark != null)`):
@@ -221,7 +221,7 @@ pub fn restoreStateWithDspark(m: *Model, slots: []const Slot, saved_has_ds: bool
     errdefer dsv41_model.resetState(m);
     const st = if (m.onEngine()) blk: {
         const cur = try dsv41_model.ensureState(m);
-        try store_mod.emptyForRestore(cur, &m.cfg, m.act, m.dspark != null, true, @max(n, cur.reach), s);
+        try store_mod.emptyForRestore(cur, &m.cfg, m.act, m.dsState(), true, @max(n, cur.reach), s);
         break :blk cur;
     } else blk: {
         dsv41_model.resetState(m);
@@ -332,7 +332,7 @@ pub fn restoreBegin(m: *Model, pos: usize) !void {
     try moe_mod.pipeDrain(m.pipeCtx());
     if (!m.onEngine()) return error.Dsv41RestoreOffEngine;
     const st = try dsv41_model.ensureState(m);
-    try store_mod.emptyForRestore(st, &m.cfg, m.act, m.dspark != null, true, pos, dsv41_model.stateStream(m));
+    try store_mod.emptyForRestore(st, &m.cfg, m.act, m.dsState(), true, pos, dsv41_model.stateStream(m));
     if (m.bound) |r| if (m.logits_fixed[0] != null) try m.makeRequestLogits(r);
 }
 
@@ -473,7 +473,7 @@ pub fn unpackRestoredState(m: *Model, pos: usize, goal: usize, hist: []const u32
     defer owned.end();
     errdefer dsv41_model.resetState(m);
     const st = try dsv41_model.ensureState(m);
-    const dst_has_ds = m.dspark != null;
+    const dst_has_ds = m.dsState();
     try store_mod.emptyForRestore(st, &m.cfg, m.act, dst_has_ds, true, @max(pos, goal), s);
     if (m.bound) |r| if (m.logits_fixed[0] != null) try m.makeRequestLogits(r);
     const same_len = packedStateBytes(m, st, pos, dst_has_ds);
