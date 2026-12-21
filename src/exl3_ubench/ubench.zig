@@ -52,6 +52,21 @@ pub const LAYOUTS = [_]Layout{
     .{ .key = "R48", .name = "R48 n48 x384 top6", .topk = 6, .groups = &.{.{ .n = .{ 48, 48, 48 }, .experts = 384 }} },
     .{ .key = "R56", .name = "R56 n56 x384 top6", .topk = 6, .groups = &.{.{ .n = .{ 56, 56, 56 }, .experts = 384 }} },
     .{ .key = "R64", .name = "R64 n64 x384 top6", .topk = 6, .groups = &.{.{ .n = .{ 64, 64, 64 }, .experts = 384 }} },
+    .{ .key = "R24", .name = "R24 n24 x384 top6", .topk = 6, .groups = &.{.{ .n = .{ 24, 24, 24 }, .experts = 384 }} },
+    .{ .key = "R28", .name = "R28 n28 x384 top6", .topk = 6, .groups = &.{.{ .n = .{ 28, 28, 28 }, .experts = 384 }} },
+    // The 1.75bpw STQ pack's own layers 5 and 13 as (gate, up, down) classes (layer 13 is the closest to the pack's mix).
+    .{ .key = "P5", .name = "P5 48:5 32/32/48:18 32:13 28/28/32:86 28:7 24/24/32:11 24/24/28:146 24:98", .topk = 6, .groups = &.{
+        .{ .n = .{ 48, 48, 48 }, .experts = 5 },   .{ .n = .{ 32, 32, 48 }, .experts = 18 },
+        .{ .n = .{ 32, 32, 32 }, .experts = 13 },  .{ .n = .{ 28, 28, 32 }, .experts = 86 },
+        .{ .n = .{ 28, 28, 28 }, .experts = 7 },   .{ .n = .{ 24, 24, 32 }, .experts = 11 },
+        .{ .n = .{ 24, 24, 28 }, .experts = 146 }, .{ .n = .{ 24, 24, 24 }, .experts = 98 },
+    } },
+    .{ .key = "P13", .name = "P13 48:11 32/32/48:12 32:41 28/28/32:91 28:53 24/24/28:100 24:76", .topk = 6, .groups = &.{
+        .{ .n = .{ 48, 48, 48 }, .experts = 11 }, .{ .n = .{ 32, 32, 48 }, .experts = 12 },
+        .{ .n = .{ 32, 32, 32 }, .experts = 41 }, .{ .n = .{ 28, 28, 32 }, .experts = 91 },
+        .{ .n = .{ 28, 28, 28 }, .experts = 53 }, .{ .n = .{ 24, 24, 28 }, .experts = 100 },
+        .{ .n = .{ 24, 24, 24 }, .experts = 76 },
+    } },
 };
 
 pub const Mode = enum { uniform, highest, lowest, shared };
@@ -137,7 +152,7 @@ pub const dsv41_experts: report.Bench = .{
     .what = "384-expert PAIR1 chain at the plan's layers: decode rows, verify widths, prefill, the DSpark bank",
     .unit = .us,
     .axes = &.{
-        .{ .name = "layout", .values = &.{ "L2", "L5", "L23", "stage", "M5", "M30", "Mstage", "R32", "R40", "R48", "R56", "R64" }, .numeric = false },
+        .{ .name = "layout", .values = &.{ "L2", "L5", "L23", "stage", "M5", "M30", "Mstage", "R32", "R40", "R48", "R56", "R64", "R24", "R28", "P5", "P13" }, .numeric = false },
         .{ .name = "rows", .values = &.{ "1", "2", "3", "4", "5", "6", "16", "256" } },
         .{ .name = "mode", .values = &.{ "uniform", "highest", "lowest", "shared" }, .numeric = false },
     },
@@ -558,7 +573,7 @@ const RgSample = struct { c: *const RgRung, steps: usize };
 /// Nanoseconds of one layer call: the chain less the link floor measured beside it.
 fn rgSample(smp: RgSample, arm: usize) anyerror!f64 {
     const c = smp.c;
-    const ns = try bench.chainNs(c.s, c.x0, smp.steps, RgStep{ .c = c, .arm = @enumFromInt(arm) }, rgStep);
+    const ns = try bench.chainNs(c.s, c.x0, smp.steps, RgStep{ .c = c, .arm = @fromBackingInt(@intCast(arm)) }, rgStep);
     const floor = try bench.chainNs(c.s, c.x0, smp.steps, {}, bench.linkOnly);
     return (@as(f64, @floatFromInt(ns)) - @as(f64, @floatFromInt(floor))) / @as(f64, @floatFromInt(smp.steps));
 }
@@ -739,7 +754,7 @@ const SharedPrefillSample = struct { s: mlx.mlx_stream, x0: mlx.mlx_array, steps
 
 fn sampleSharedPrefill(smp: SharedPrefillSample, arm: usize) anyerror!f64 {
     var c = smp.c;
-    c.arm = @enumFromInt(arm);
+    c.arm = @fromBackingInt(@intCast(arm));
     const ns = try bench.chainNs(smp.s, smp.x0, smp.steps, c, sharedPrefillStep);
     const floor = try bench.chainNs(smp.s, smp.x0, smp.steps, {}, bench.linkOnly);
     return (@as(f64, @floatFromInt(ns)) - @as(f64, @floatFromInt(floor))) / @as(f64, @floatFromInt(smp.steps));
@@ -832,7 +847,7 @@ const FoldSample = struct { s: mlx.mlx_stream, x0: mlx.mlx_array, steps: usize, 
 /// Nanoseconds of one layer: the chain less the link floor measured beside it.
 fn foldSample(smp: FoldSample, arm: usize) anyerror!f64 {
     var c = smp.c;
-    c.arm = @enumFromInt(arm);
+    c.arm = @fromBackingInt(@intCast(arm));
     const ns = try bench.chainNs(smp.s, smp.x0, smp.steps, c, foldStep);
     const floor = try bench.chainNs(smp.s, smp.x0, smp.steps, {}, bench.linkOnly);
     return (@as(f64, @floatFromInt(ns)) - @as(f64, @floatFromInt(floor))) / @as(f64, @floatFromInt(smp.steps));
@@ -883,10 +898,10 @@ pub fn sharedFoldDsv41(run: *report.Run) anyerror!void {
         const smp: FoldSample = .{ .s = s, .x0 = x0, .steps = run.steps(16), .c = .{ .base = base, .bank = sbank, .dec = exl3.Decode.tabled(.spec1, .w15), .zeros = zeros, .ones = ones, .arm = .separate } };
         var launches: [3]u32 = @splat(0);
         for (&launches, 0..) |*n, arm| {
-            if (!run.hasArm(@tagName(@as(FoldArm, @enumFromInt(arm))))) continue;
+            if (!run.hasArm(@tagName(@as(FoldArm, @fromBackingInt(@intCast(arm)))))) continue;
             kernels.resetFusedDispatchCount();
             var c = smp.c;
-            c.arm = @enumFromInt(arm);
+            c.arm = @fromBackingInt(@intCast(arm));
             const y = try foldStep(c, s, 0, x0);
             try mlx.check(mlx.mlx_array_eval(y));
             _ = mlx.mlx_array_free(y);
@@ -895,7 +910,7 @@ pub fn sharedFoldDsv41(run: *report.Run) anyerror!void {
         const label = try std.fmt.allocPrint(run.a, "dsv41 grouped rows {d}", .{rows});
         try run.interleave(label, smp, foldSample);
         for (launches, 0..) |n, arm| {
-            const name = @tagName(@as(FoldArm, @enumFromInt(arm)));
+            const name = @tagName(@as(FoldArm, @fromBackingInt(@intCast(arm))));
             if (run.hasArm(name)) try run.metric(name, "launches", "n", @floatFromInt(n));
         }
     }
@@ -1077,7 +1092,7 @@ const RedoSample = struct { s: mlx.mlx_stream, x0: mlx.mlx_array, steps: usize, 
 
 fn redoSample(smp: RedoSample, arm: usize) anyerror!f64 {
     var c = smp.c;
-    c.arm = @enumFromInt(arm);
+    c.arm = @fromBackingInt(@intCast(arm));
     const ns = try bench.chainNs(smp.s, smp.x0, smp.steps, c, redoStep);
     const floor = try bench.chainNs(smp.s, smp.x0, smp.steps, {}, bench.linkOnly);
     return (@as(f64, @floatFromInt(ns)) - @as(f64, @floatFromInt(floor))) / @as(f64, @floatFromInt(smp.steps));
@@ -1145,10 +1160,10 @@ pub fn runSettleRedo(run: *report.Run) anyerror!void {
                 const smp: RedoSample = .{ .s = s, .x0 = x0, .steps = run.steps(16), .c = .{ .base = base, .se = se, .kept = kept, .host = host[0..n], .bad = bad[0..n_bad], .arm = .full } };
                 var launches: [4]u32 = @splat(0);
                 for (&launches, 0..) |*count, arm| {
-                    if (!run.hasArm(@tagName(@as(RedoArm, @enumFromInt(arm))))) continue;
+                    if (!run.hasArm(@tagName(@as(RedoArm, @fromBackingInt(@intCast(arm)))))) continue;
                     kernels.resetFusedDispatchCount();
                     var c = smp.c;
-                    c.arm = @enumFromInt(arm);
+                    c.arm = @fromBackingInt(@intCast(arm));
                     const y = try redoStep(c, s, 0, x0);
                     try mlx.check(mlx.mlx_array_eval(y));
                     _ = mlx.mlx_array_free(y);
@@ -1157,7 +1172,7 @@ pub fn runSettleRedo(run: *report.Run) anyerror!void {
                 const label = try std.fmt.allocPrint(run.a, "{s} rows {d} bad {d}", .{ lay.key, rows, n_bad });
                 try run.interleave(label, smp, redoSample);
                 for (launches, 0..) |count, arm| {
-                    const name = @tagName(@as(RedoArm, @enumFromInt(arm)));
+                    const name = @tagName(@as(RedoArm, @fromBackingInt(@intCast(arm))));
                     if (run.hasArm(name)) try run.metric(name, "launches", "n", @floatFromInt(count));
                 }
             }
@@ -1168,7 +1183,7 @@ pub fn runSettleRedo(run: *report.Run) anyerror!void {
 const MCG_W15: exl3.Decode = .{ .codebook = .mcg, .window = .w15 };
 
 const RATES_TEXT = [_][]const u8{
-    "24", "26", "28", "30", "32", "34", "36", "38", "40", "42", "44", "46", "48", "50", "52", "54",
+    "24", "26", "28", "30", "32", "34", "36", "38", "40",  "42",  "44", "46", "48", "50", "52", "54",
     "56", "58", "60", "62", "64", "72", "80", "96", "112", "128",
 };
 

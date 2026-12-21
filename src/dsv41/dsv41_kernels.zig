@@ -1810,6 +1810,31 @@ pub fn attnDecodeFits(d: usize) bool {
     return d > 0 and d % 32 == 0 and d <= 512;
 }
 
+pub var attn_smat_override: ?bool = null;
+var attn_smat_cache: std.atomic.Value(u8) = .init(0);
+
+/// Kill switch for 16-head MQA `simdgroup_matrix` decode/verify attention on non-NAX GPUs (`SUSHI_DSV41_ATTN_SMAT=0` disables).
+pub fn attnSmatOn() bool {
+    if (attn_smat_override) |v| return v;
+    const cached = attn_smat_cache.load(.monotonic);
+    if (cached != 0) return cached == 2;
+    const on = blk: {
+        const raw = std.c.getenv("SUSHI_DSV41_ATTN_SMAT") orelse break :blk true;
+        const s = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
+        break :blk !(std.mem.eql(u8, s, "0") or std.ascii.eqlIgnoreCase(s, "off") or std.ascii.eqlIgnoreCase(s, "false"));
+    };
+    attn_smat_cache.store(if (on) 2 else 1, .monotonic);
+    return on;
+}
+
+/// Whether `attnDecode` can serve Q·K and P·V over 16-head MQA tiles on `simdgroup_matrix` (`HB = 16`, `NSG = 8`, `KT = 16`).
+pub fn attnDecodeSmatFits(h: usize, d: usize, q_dt: mlx.mlx_dtype, ring_dt: mlx.mlx_dtype, packed_comp: bool, pack_group: usize) bool {
+    if (nax_gate.verifyQmmNaxAvailable() or !attnSmatOn() or h == 0 or h % 16 != 0 or d == 0 or d % (8 * 32) != 0 or d > 512) return false;
+    if (q_dt != .bfloat16 or q_dt != ring_dt) return false;
+    if (packed_comp and (pack_group < 8 or pack_group % 8 != 0 or d % pack_group != 0)) return false;
+    return true;
+}
+
 /// Whether `attnDecode` can serve Q·K and P·V on the NAX matrix units (`HB = 16`, `NSG = 8`, `KT = 16`).
 pub fn attnDecodeNaxFits(h: usize, d: usize, q_dt: mlx.mlx_dtype, ring_dt: mlx.mlx_dtype, packed_comp: bool, pack_group: usize) bool {
     if (!nax_gate.verifyQmmNaxAvailable() or h == 0 or h % 16 != 0 or d == 0 or d % (8 * 32) != 0 or d > 512) return false;
@@ -1838,7 +1863,7 @@ pub fn attnDecode(sc: *Scope, a: DecodeArgs) !A {
     const K = if (a.topk.ctx != null) dim(a.topk, 1) else 0;
     const L = dim(a.q, 0);
     const packed_comp = K > 0 and a.comp_scales.ctx != null;
-    const use_nax = a.nax and mlx.engine.isStream(sc.s) and attnDecodeNaxFits(dim(a.q, 1), dim(a.q, 2), mlx.mlx_array_dtype(a.q), mlx.mlx_array_dtype(a.ring), packed_comp, a.pack_group);
+    const use_nax = mlx.engine.isStream(sc.s) and ((a.nax and attnDecodeNaxFits(dim(a.q, 1), dim(a.q, 2), mlx.mlx_array_dtype(a.q), mlx.mlx_array_dtype(a.ring), packed_comp, a.pack_group)) or (!a.nax and attnDecodeSmatFits(dim(a.q, 1), dim(a.q, 2), mlx.mlx_array_dtype(a.q), mlx.mlx_array_dtype(a.ring), packed_comp, a.pack_group)));
     const parts = try sc.a.alloc(A, L);
     defer sc.a.free(parts);
     var np: usize = 0;
@@ -1888,6 +1913,9 @@ pub fn attnDecodeSplit(sc: *Scope, a: DecodeArgs, splits: usize) !A {
     const ride = a.mixes;
     if (a.nax and mlx.engine.isStream(sc.s) and attnDecodeNaxFits(H, D, mlx.mlx_array_dtype(a.q), kt, packed_comp, a.pack_group)) {
         return attnDecodeNaxSplit(sc, a, splits, L, H, D, kt, packed_comp, comp, ids, meta, scal, freqs, og, out_shape);
+    }
+    if (!a.nax and mlx.engine.isStream(sc.s) and attnDecodeSmatFits(H, D, mlx.mlx_array_dtype(a.q), kt, packed_comp, a.pack_group)) {
+        return attnDecodeSmatSplit(sc, a, splits, L, H, D, kt, packed_comp, comp, ids, meta, scal, freqs, og, out_shape);
     }
     const grid: Grid = .{ (H + @intFromBool(ride != null)) * attn_dec_nsg * 32, L, splits };
     const tg: Grid = .{ attn_dec_nsg * 32, 1, 1 };
@@ -3490,7 +3518,9 @@ fn attnDecodeNaxSplit(sc: *Scope, a: DecodeArgs, splits: usize, L: usize, H: usi
     if (ride) |r| if (r.hc == 0 or r.hc > 5 or r.iters == 0) return error.TensorShape;
     const head_blocks = H / hb;
     // Keep at least 16 active NAX threadgroups when splitting narrow-head TP slices (`splits > 1`).
-    const eff_splits: usize = if (splits > 1) @max(splits, @min(@as(usize, 16), (@as(usize, 16) + head_blocks - 1) / head_blocks)) else splits;
+    const active_blocks = head_blocks * @max(L, 1);
+    const min_splits: usize = (@as(usize, 32) + active_blocks - 1) / active_blocks;
+    const eff_splits: usize = if (splits > 1) @max(splits, @min(@as(usize, 16), min_splits)) else splits;
     const grid: Grid = .{ (head_blocks + @intFromBool(ride != null)) * nsg * 32, L, eff_splits };
     const tg: Grid = .{ nsg * 32, 1, 1 };
     const common = [_]Tmpl{ .{ .name = "D", .v = ci(D) }, .{ .name = "HB", .v = ci(hb) }, .{ .name = "NSG", .v = ci(nsg) }, .{ .name = "KT", .v = ci(tile_k) } };
@@ -3533,6 +3563,288 @@ fn attnDecodeNaxSplit(sc: *Scope, a: DecodeArgs, splits: usize, L: usize, H: usi
         try launch(sc, &attn_split_nax_ride_def, &.{ a.q, a.ring, comp, ids, meta, scal, r.z, r.eps }, &(part_outs ++ split_outs), grid, tg, &(common ++ rides), &.{.{ .name = "T", .dt = kt }}, &parts);
         if (a.split) |sp| sp.* = .{ .pre = parts[3], .post = parts[4], .comb = parts[5] };
     } else try launch(sc, &attn_split_nax_def, &.{ a.q, a.ring, comp, ids, meta, scal }, &part_outs, grid, tg, &common, &.{.{ .name = "T", .dt = kt }}, parts[0..3]);
+    var o: [1]A = undefined;
+    const merge_tg = (D / 2 + 31) / 32 * 32;
+    try launch(sc, &attn_merge_def, &.{ parts[0], parts[1], parts[2], a.sink, meta, freqs }, &.{.{ .shape = out_shape, .dt = a.out_dt }}, .{ merge_tg, H, L }, .{ merge_tg, 1, 1 }, &.{
+        .{ .name = "D", .v = ci(D) }, .{ .name = "RD", .v = ci(a.rd) }, .{ .name = "QAT", .v = @intFromBool(a.qat_fp8) }, .{ .name = "OG", .v = ci(og) },
+    }, &.{.{ .name = "OT", .dt = a.out_dt }}, &o);
+    return o[0];
+}
+
+/// Non-NAX `simdgroup_matrix` MQA decode/verify attention (`HB = 16` heads/TG, `NSG = 8`, `KT = 16`), cutting M4 `G16S`
+/// KV cache DRAM reads and TG count by 16x across `L = 1..16` while keeping FP32 `P * V` accumulation and `dsv41_attn_merge`.
+fn attnDecSmatSource(comptime packed_comp: bool, comptime split_k: bool, comptime ride: bool) [:0]const u8 {
+    return
+    \\alignas(16) threadgroup float sp[NSG * KT * (HB + 4)];
+    ++ "\n" ++ (if (ride)
+        \\if (threadgroup_position_in_grid.x == uint(q_shape[1] / HB)) {
+        \\#pragma clang fp contract(off)
+        \\  if (simdgroup_index_in_threadgroup != 0u || threadgroup_position_in_grid.z != 0u) return;
+        \\  const int l = threadgroup_position_in_grid.y;
+        \\  threadgroup float* t_zr = sp;
+    ++ "\n" ++ HC_SPLIT_LOAD ++ HC_SPLIT_BODY ++
+        \\  return;
+        \\}
+    else
+        "") ++ "\n" ++
+        \\const uint tid = thread_index_in_threadgroup, sg = simdgroup_index_in_threadgroup;
+        \\const ushort lane = thread_index_in_simdgroup;
+        \\const int l = threadgroup_position_in_grid.y, h0 = threadgroup_position_in_grid.x * HB;
+        \\const int p0 = meta[0], K = meta[2], window = meta[3], cap = meta[4], nc = meta[5];
+        \\const int H = q_shape[1];
+        \\const int pos = p0 + l;
+        \\const int lo = metal::max(0, pos - window + 1);
+        \\const int nw = pos - lo + 1;
+        \\const int Ki = meta[6] > 0 ? metal::min(K, (pos + 1) / meta[6]) : K;
+        \\const int S = int(threadgroups_per_grid.z), sp_idx = threadgroup_position_in_grid.z;
+        \\const int chunk = (nw + Ki + S - 1) / S;
+        \\const int t_lo = sp_idx * chunk, t_hi = metal::min(nw + Ki, t_lo + chunk);
+        \\const auto keys = ring;
+        \\constexpr int RT = HB / 8, KC = KT / 8, NT = NSG * 32, TPH = NT / HB, SP_STRIDE = HB + 4;
+        \\static_assert(NSG == 8 && KT == 16 && HB == 16);
+        \\const int DS = D / NSG, DT = DS / 8;
+        \\#ifdef SUSHI_METALLIB
+        \\constexpr int D_CAP = 512, DT_CAP = D_CAP / (NSG * 8);
+        \\#else
+        \\constexpr int D_CAP = D, DT_CAP = DT;
+        \\#endif
+        \\const int d0 = int(sg) * DS;
+        \\const short qid = short(lane) / 4;
+        \\const short fm = (qid & 4) + ((short(lane) / 2) % 4), fn = (qid & 2) * 2 + (short(lane) % 2) * 2;
+        \\alignas(16) threadgroup float pf[HB * KT];
+        \\threadgroup float cr[HB];
+    ++ (if (split_k)
+        ""
+    else
+        "\n" ++
+            \\threadgroup float rl[HB];
+    ) ++ "\n" ++
+        \\const int hh = int(tid) / TPH, sub = int(tid) % TPH;
+        \\constexpr float LOG2E = 1.4426950408889634f;
+        \\constexpr float INV_LOG2E = 0.6931471805599453f;
+    ++ (if (split_k)
+        \\float m = -INFINITY, lsum = 0.0f;
+    else
+        \\const float sink_val = float(sink[h0 + hh]) * LOG2E;
+        \\const bool sink_fin = metal::isfinite(sink_val);
+        \\float m = sink_fin ? sink_val : -INFINITY, lsum = sink_fin ? 1.0f : 0.0f;
+    ) ++ "\n" ++
+        \\const float scale = scal[0] * LOG2E;
+        \\metal::simdgroup_matrix<T, 8, 8> qt[RT][DT_CAP];
+        \\metal::simdgroup_matrix<float, 8, 8> o[RT][DT_CAP];
+        \\#pragma clang loop unroll(full)
+        \\for (int r = 0; r < RT; ++r)
+        \\  #pragma clang loop unroll(full)
+        \\  for (int d = 0; d < DT_CAP; ++d) {
+        \\    if (d >= DT) break;
+        \\    metal::simdgroup_load(qt[r][d], q + (size_t(l) * H + h0 + r * 8) * D + d0 + d * 8, D, metal::ulong2(0, 0), true);
+        \\    o[r][d] = metal::make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        \\  }
+        \\for (int t0 = t_lo; t0 < t_hi; t0 += KT) {
+        \\  const int t = t0 + int(lane % KT);
+        \\  int row_source = -1;
+        \\  if (t < t_hi) {
+        \\    if (t < nw) row_source = (lo + t) % cap;
+        \\    else {
+        \\      const int c = topk[size_t(l) * K + t - nw];
+        \\      if (c >= 0 && c < nc) row_source = -2 - c;
+        \\    }
+        \\  }
+        \\  if (!metal::simd_any(row_source != -1)) continue;
+        \\  auto source_row = [&](int j) { return metal::simd_shuffle(row_source, ushort(j)); };
+    ++ "\n" ++ (if (packed_comp) ATTN_FUSED_LOAD_FP4 else ATTN_FUSED_LOAD_ROWS) ++ "\n" ++
+        \\  #pragma clang loop unroll(full)
+        \\  for (int c = 0; c < KC; ++c)
+        \\    #pragma clang loop unroll(full)
+        \\    for (int r = 0; r < RT; ++r) {
+        \\      const auto e = s[c][r].thread_elements();
+        \\      *(threadgroup float2*)(sp + (int(sg) * KT + c * 8 + fm) * SP_STRIDE + r * 8 + fn) = float2(e[0], e[1]);
+        \\    }
+        \\  threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+        \\  float v = -INFINITY;
+        \\  if (row_source != -1) {
+        \\    float a_sum = 0.0f;
+        \\    #pragma clang loop unroll(full)
+        \\    for (int g = 0; g < NSG; ++g) a_sum += sp[(g * KT + sub) * SP_STRIDE + hh];
+        \\    v = a_sum * scale;
+        \\    if (!metal::isfinite(v)) v = -INFINITY;
+        \\  }
+        \\  float tmax = v;
+        \\  for (int off = TPH / 2; off > 0; off >>= 1) tmax = metal::max(tmax, metal::simd_shuffle_xor(tmax, ushort(off)));
+        \\  const float mn = metal::max(m, tmax), corr = (m > -INFINITY) ? metal::exp2(m - mn) : 0.0f;
+        \\  const float p = (v > -INFINITY) ? metal::exp2(v - mn) : 0.0f;
+        \\  pf[hh * KT + sub] = p;
+        \\  float psum = p;
+        \\  for (int off = TPH / 2; off > 0; off >>= 1) psum += metal::simd_shuffle_xor(psum, ushort(off));
+        \\  lsum = lsum * corr + psum;
+        \\  m = mn;
+        \\  if (sub == 0) cr[hh] = corr;
+        \\  threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+        \\  #pragma clang loop unroll(full)
+        \\  for (int r = 0; r < RT; ++r) {
+        \\    const float c_scale = cr[r * 8 + fm];
+        \\    if (metal::simd_any(c_scale != 1.0f)) {
+        \\      #pragma clang loop unroll(full)
+        \\      for (int d = 0; d < DT_CAP; ++d) {
+        \\        if (d >= DT) break;
+        \\        o[r][d].thread_elements()[0] *= c_scale;
+        \\        o[r][d].thread_elements()[1] *= c_scale;
+        \\      }
+        \\    }
+        \\  }
+        \\  #pragma clang loop unroll(full)
+        \\  for (int c = 0; c < KC; ++c) {
+        \\    metal::simdgroup_matrix<float, 8, 8> af[RT];
+        \\    #pragma clang loop unroll(full)
+        \\    for (int r = 0; r < RT; ++r) metal::simdgroup_load(af[r], pf + r * 8 * KT + c * 8, KT);
+        \\    #pragma clang loop unroll(full)
+        \\    for (int d = 0; d < DT_CAP; ++d) {
+        \\      if (d >= DT) break;
+        \\      metal::simdgroup_matrix<float, 8, 8> vf;
+        \\      vf.thread_elements()[0] = float(kv[c][d].thread_elements()[0]);
+        \\      vf.thread_elements()[1] = float(kv[c][d].thread_elements()[1]);
+        \\      #pragma clang loop unroll(full)
+        \\      for (int r = 0; r < RT; ++r) metal::simdgroup_multiply_accumulate(o[r][d], af[r], vf, o[r][d]);
+        \\    }
+        \\  }
+        \\}
+    ++ "\n" ++ (if (split_k)
+        \\if (sub == 0) {
+        \\  const size_t base = (size_t(l) * H + h0 + hh) * S + sp_idx;
+        \\  pm[base] = (m > -INFINITY) ? (m * INV_LOG2E) : -INFINITY;
+        \\  pl[base] = lsum;
+        \\}
+        \\#pragma clang loop unroll(full)
+        \\for (int r = 0; r < RT; ++r) {
+        \\  const int head = h0 + r * 8 + fm;
+        \\  const size_t base = (size_t(l) * H + head) * S + sp_idx;
+        \\  device float* dst = pacc + base * D + d0 + fn;
+        \\  #pragma clang loop unroll(full)
+        \\  for (int d = 0; d < DT_CAP; ++d) {
+        \\    if (d >= DT) break;
+        \\    const auto e = o[r][d].thread_elements();
+        \\    *(device float2*)(dst + d * 8) = float2(e[0], e[1]);
+        \\  }
+        \\}
+    else
+        \\if (sub == 0) rl[hh] = (lsum > 0.0f) ? (1.0f / lsum) : 0.0f;
+        \\threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+        \\#pragma clang loop unroll(full)
+        \\for (int r = 0; r < RT; ++r) {
+        \\  const float inv = rl[r * 8 + fm];
+        \\  const int head = h0 + r * 8 + fm;
+        \\  float v[DT_CAP][2];
+        \\  #pragma clang loop unroll(full)
+        \\  for (int d = 0; d < DT_CAP; ++d) {
+        \\    if (d >= DT) break;
+        \\    const auto e = o[r][d].thread_elements();
+        \\    v[d][0] = float(OT(e[0] * inv));
+        \\    v[d][1] = float(OT(e[1] * inv));
+        \\    const int c = d0 + d * 8 + fn;
+        \\    if (RD > 0 && c >= D - RD) dsv41_rope_pair<OT>(v[d][0], v[d][1], pos, freqs[(c - (D - RD)) / 2]);
+        \\  }
+        \\  if (QAT) {
+        \\    #pragma clang loop unroll(full)
+        \\    for (int g = 0; g < DT_CAP / 4; ++g) {
+        \\      if (g >= DT / 4) break;
+        \\      float amax = 0.0f;
+        \\      #pragma clang loop unroll(full)
+        \\      for (int d = g * 4; d < g * 4 + 4; ++d) amax = metal::max(amax, metal::max(metal::abs(v[d][0]), metal::abs(v[d][1])));
+        \\      amax = metal::max(amax, metal::simd_shuffle_xor(amax, ushort(1)));
+        \\      amax = metal::max(amax, metal::simd_shuffle_xor(amax, ushort(8)));
+        \\      float sc_q, inv_sc;
+        \\      dsv41_qat_scale0_pair(amax, sc_q, inv_sc);
+        \\      #pragma clang loop unroll(full)
+        \\      for (int d = g * 4; d < g * 4 + 4; d += 2) {
+        \\        const float4 q4 = dsv41_qat_round0_f4(float4(v[d][0], v[d][1], v[d + 1][0], v[d + 1][1]), sc_q, inv_sc);
+        \\        v[d][0] = float(static_cast<OT>(q4[0]));
+        \\        v[d][1] = float(static_cast<OT>(q4[1]));
+        \\        v[d + 1][0] = float(static_cast<OT>(q4[2]));
+        \\        v[d + 1][1] = float(static_cast<OT>(q4[3]));
+        \\      }
+        \\    }
+        \\  }
+        \\  device OT* dst_head = out + dsv41_head_at(l, head, H, meta[1], OG) * D + d0 + fn;
+        \\  #pragma clang loop unroll(full)
+        \\  for (int d = 0; d < DT_CAP; ++d) {
+        \\    if (d >= DT) break;
+        \\    *(device metal::vec<OT, 2>*)(dst_head + d * 8) = metal::vec<OT, 2>(OT(v[d][0]), OT(v[d][1]));
+        \\  }
+        \\}
+    );
+}
+
+pub const ATTN_DEC_SMAT_HEADER: [:0]const u8 = VEC_LOAD_HEADER;
+pub const ATTN_DEC_SMAT_EPI_HEADER: [:0]const u8 = VEC_LOAD_HEADER ++ "\n" ++ ATTN_EPI_HEADER ++ "\n" ++ HEAD_AT_HEADER;
+pub const ATTN_DEC_SMAT_SOURCE: [:0]const u8 = attnDecSmatSource(false, false, false);
+pub const ATTN_SPLIT_SMAT_SOURCE: [:0]const u8 = attnDecSmatSource(false, true, false);
+pub const ATTN_DEC_SMAT_RIDE_SOURCE: [:0]const u8 = attnDecSmatSource(false, false, true);
+pub const ATTN_SPLIT_SMAT_RIDE_SOURCE: [:0]const u8 = attnDecSmatSource(false, true, true);
+pub const ATTN_DEC_SMAT_PACKED_SOURCE: [:0]const u8 = attnDecSmatSource(true, false, false);
+pub const ATTN_SPLIT_SMAT_PACKED_SOURCE: [:0]const u8 = attnDecSmatSource(true, true, false);
+pub const ATTN_DEC_SMAT_PACKED_RIDE_SOURCE: [:0]const u8 = attnDecSmatSource(true, false, true);
+pub const ATTN_SPLIT_SMAT_PACKED_RIDE_SOURCE: [:0]const u8 = attnDecSmatSource(true, true, true);
+
+var attn_dec_smat_def = Def{ .name = "dsv41_attn_dec_smat", .ins = &.{ "q", "ring", "comp", "topk", "sink", "meta", "scal", "freqs" }, .outs = &.{"out"}, .source = ATTN_DEC_SMAT_SOURCE, .header = ATTN_DEC_SMAT_EPI_HEADER };
+var attn_split_smat_def = Def{ .name = "dsv41_attn_split_smat", .ins = &.{ "q", "ring", "comp", "topk", "meta", "scal" }, .outs = &.{ "pacc", "pm", "pl" }, .source = ATTN_SPLIT_SMAT_SOURCE, .header = ATTN_DEC_SMAT_HEADER };
+var attn_dec_smat_ride_def = Def{ .name = "dsv41_attn_dec_smat_ride", .ins = &.{ "q", "ring", "comp", "topk", "sink", "meta", "scal", "freqs", "z", "eps" }, .outs = &.{ "out", "pre", "post", "comb" }, .source = ATTN_DEC_SMAT_RIDE_SOURCE, .header = ATTN_DEC_SMAT_EPI_HEADER };
+var attn_split_smat_ride_def = Def{ .name = "dsv41_attn_split_smat_ride", .ins = &.{ "q", "ring", "comp", "topk", "meta", "scal", "z", "eps" }, .outs = &.{ "pacc", "pm", "pl", "pre", "post", "comb" }, .source = ATTN_SPLIT_SMAT_RIDE_SOURCE, .header = ATTN_DEC_SMAT_HEADER };
+var attn_dec_smat_packed_def = Def{ .name = "dsv41_attn_dec_smat_packed", .ins = &.{ "q", "ring", "ccodes", "cscales", "topk", "sink", "meta", "scal", "freqs" }, .outs = &.{"out"}, .source = ATTN_DEC_SMAT_PACKED_SOURCE, .header = ATTN_DEC_SMAT_EPI_HEADER ++ "\n" ++ qat_mod.PACK_HEADER };
+var attn_split_smat_packed_def = Def{ .name = "dsv41_attn_split_smat_packed", .ins = &.{ "q", "ring", "ccodes", "cscales", "topk", "meta", "scal" }, .outs = &.{ "pacc", "pm", "pl" }, .source = ATTN_SPLIT_SMAT_PACKED_SOURCE, .header = ATTN_DEC_SMAT_HEADER ++ "\n" ++ qat_mod.PACK_HEADER };
+var attn_dec_smat_packed_ride_def = Def{ .name = "dsv41_attn_dec_smat_packed_ride", .ins = &.{ "q", "ring", "ccodes", "cscales", "topk", "sink", "meta", "scal", "freqs", "z", "eps" }, .outs = &.{ "out", "pre", "post", "comb" }, .source = ATTN_DEC_SMAT_PACKED_RIDE_SOURCE, .header = ATTN_DEC_SMAT_EPI_HEADER ++ "\n" ++ qat_mod.PACK_HEADER };
+var attn_split_smat_packed_ride_def = Def{ .name = "dsv41_attn_split_smat_packed_ride", .ins = &.{ "q", "ring", "ccodes", "cscales", "topk", "meta", "scal", "z", "eps" }, .outs = &.{ "pacc", "pm", "pl", "pre", "post", "comb" }, .source = ATTN_SPLIT_SMAT_PACKED_RIDE_SOURCE, .header = ATTN_DEC_SMAT_HEADER ++ "\n" ++ qat_mod.PACK_HEADER };
+
+fn attnDecodeSmatSplit(sc: *Scope, a: DecodeArgs, splits: usize, L: usize, H: usize, D: usize, kt: mlx.mlx_dtype, packed_comp: bool, comp: A, ids: A, meta: A, scal: A, freqs: A, og: usize, out_shape: []const c_int) !A {
+    const ride = a.mixes;
+    const hb: usize = 16;
+    const nsg: usize = 8;
+    const tile_k: usize = 16;
+    if (D == 0 or D % (nsg * 32) != 0 or D > 512 or H == 0 or H % hb != 0) return error.TensorShape;
+    if (ride) |r| if (r.hc == 0 or r.hc > 5 or r.iters == 0) return error.TensorShape;
+    const head_blocks = H / hb;
+    const eff_splits: usize = if (splits > 1) @max(splits, @min(@as(usize, 16), (@as(usize, 16) + head_blocks - 1) / head_blocks)) else splits;
+    const grid: Grid = .{ (head_blocks + @intFromBool(ride != null)) * nsg * 32, L, eff_splits };
+    const tg: Grid = .{ nsg * 32, 1, 1 };
+    const common = [_]Tmpl{ .{ .name = "D", .v = ci(D) }, .{ .name = "HB", .v = ci(hb) }, .{ .name = "NSG", .v = ci(nsg) }, .{ .name = "KT", .v = ci(tile_k) } };
+    const pack_tm = [_]Tmpl{ .{ .name = "G", .v = ci(a.pack_group) }, .{ .name = "MODE", .v = qat_mod.packMode(a.pack_mode) } };
+    const hc = if (ride) |r| r.hc else 0;
+    const rides = [_]Tmpl{ .{ .name = "HC", .v = ci(hc) }, .{ .name = "ITERS", .v = ci(if (ride) |r| r.iters else 0) } };
+    const split_outs = [_]OutSpec{
+        .{ .shape = &.{ ci(L), ci(hc) }, .dt = .float32 },
+        .{ .shape = &.{ ci(L), ci(hc) }, .dt = .float32 },
+        .{ .shape = &.{ ci(L), ci(hc), ci(hc) }, .dt = .float32 },
+    };
+    if (eff_splits == 1) {
+        const tm = common ++ [_]Tmpl{ .{ .name = "RD", .v = ci(a.rd) }, .{ .name = "QAT", .v = @intFromBool(a.qat_fp8) }, .{ .name = "OG", .v = ci(og) } };
+        const dts: []const TDtype = &.{ .{ .name = "T", .dt = kt }, .{ .name = "OT", .dt = a.out_dt } };
+        const out = [_]OutSpec{.{ .shape = out_shape, .dt = a.out_dt }};
+        var o: [4]A = undefined;
+        if (packed_comp) {
+            if (ride) |r| {
+                try launch(sc, &attn_dec_smat_packed_ride_def, &.{ a.q, a.ring, a.comp, a.comp_scales, ids, a.sink, meta, scal, freqs, r.z, r.eps }, &(out ++ split_outs), grid, tg, &(tm ++ pack_tm ++ rides), dts, &o);
+                if (a.split) |sp| sp.* = .{ .pre = o[1], .post = o[2], .comb = o[3] };
+            } else try launch(sc, &attn_dec_smat_packed_def, &.{ a.q, a.ring, a.comp, a.comp_scales, ids, a.sink, meta, scal, freqs }, &out, grid, tg, &(tm ++ pack_tm), dts, o[0..1]);
+        } else if (ride) |r| {
+            try launch(sc, &attn_dec_smat_ride_def, &.{ a.q, a.ring, comp, ids, a.sink, meta, scal, freqs, r.z, r.eps }, &(out ++ split_outs), grid, tg, &(tm ++ rides), dts, &o);
+            if (a.split) |sp| sp.* = .{ .pre = o[1], .post = o[2], .comb = o[3] };
+        } else try launch(sc, &attn_dec_smat_def, &.{ a.q, a.ring, comp, ids, a.sink, meta, scal, freqs }, &out, grid, tg, &tm, dts, o[0..1]);
+        return o[0];
+    }
+    const part_outs = [_]OutSpec{
+        .{ .shape = &.{ ci(L), ci(H), ci(eff_splits), ci(D) }, .dt = .float32 },
+        .{ .shape = &.{ ci(L), ci(H), ci(eff_splits) }, .dt = .float32 },
+        .{ .shape = &.{ ci(L), ci(H), ci(eff_splits) }, .dt = .float32 },
+    };
+    var parts: [6]A = undefined;
+    if (packed_comp) {
+        if (ride) |r| {
+            try launch(sc, &attn_split_smat_packed_ride_def, &.{ a.q, a.ring, a.comp, a.comp_scales, ids, meta, scal, r.z, r.eps }, &(part_outs ++ split_outs), grid, tg, &(common ++ pack_tm ++ rides), &.{.{ .name = "T", .dt = kt }}, &parts);
+            if (a.split) |sp| sp.* = .{ .pre = parts[3], .post = parts[4], .comb = parts[5] };
+        } else try launch(sc, &attn_split_smat_packed_def, &.{ a.q, a.ring, a.comp, a.comp_scales, ids, meta, scal }, &part_outs, grid, tg, &(common ++ pack_tm), &.{.{ .name = "T", .dt = kt }}, parts[0..3]);
+    } else if (ride) |r| {
+        try launch(sc, &attn_split_smat_ride_def, &.{ a.q, a.ring, comp, ids, meta, scal, r.z, r.eps }, &(part_outs ++ split_outs), grid, tg, &(common ++ rides), &.{.{ .name = "T", .dt = kt }}, &parts);
+        if (a.split) |sp| sp.* = .{ .pre = parts[3], .post = parts[4], .comb = parts[5] };
+    } else try launch(sc, &attn_split_smat_def, &.{ a.q, a.ring, comp, ids, meta, scal }, &part_outs, grid, tg, &common, &.{.{ .name = "T", .dt = kt }}, parts[0..3]);
     var o: [1]A = undefined;
     const merge_tg = (D / 2 + 31) / 32 * 32;
     try launch(sc, &attn_merge_def, &.{ parts[0], parts[1], parts[2], a.sink, meta, freqs }, &.{.{ .shape = out_shape, .dt = a.out_dt }}, .{ merge_tg, H, L }, .{ merge_tg, 1, 1 }, &.{
@@ -4148,14 +4460,177 @@ pub const IDX_NAX_GATHER_SOURCE: [:0]const u8 =
     \\
 ++ IDX_NAX_COMMON;
 
+/// Bit-exact `simdgroup_matrix<half, 8, 8>` dyadic integer-mantissa indexer for non-NAX Apple GPUs (`G16S` M4):
+/// uses the exact `qa`/`pq`/`sqr` layout of `dsv41_index_qprep`, producing 0-ULP identical float32 bits to
+/// `dsv41_index_scores_fp4` and `dsv41_index_scores_nax` (verified by `indexNaxTrials` at model load).
+const IDX_SMAT_COMMON =
+    \\const uint sg = simdgroup_index_in_threadgroup;
+    \\const ushort lane = thread_index_in_simdgroup;
+    \\const int l0 = threadgroup_position_in_grid.y * RB;
+    \\const int L = qf_shape[0];
+    \\#ifdef SUSHI_METALLIB
+    \\constexpr int NSG_CAP = 6;
+    \\#else
+    \\constexpr int NSG_CAP = RB * SPR;
+    \\#endif
+    \\threadgroup float scr[NSG_CAP * 256];
+    \\const int rs = int(sg) / SPR, ks = int(sg) % SPR, l = l0 + rs;
+    \\if (l >= L) return;
+    \\const short qid = short(lane >> 2);
+    \\const short fm = (qid & 4) + ((short(lane) >> 1) & 3);
+    \\const short fn = (qid & 2) * 2 + (short(lane) & 1) * 2;
+    \\const float weight = (float(w[size_t(l) * 32 + lane]) * wsc[0]) * pq[size_t(l) * 32 + lane];
+    \\const int sq = sqr[l];
+    \\const int seen = (meta[0] + l + 1) / meta[1];
+    \\const int it_n = meta[2];
+    \\threadgroup float* sc = scr + sg * 256;
+    \\const int tile0 = threadgroup_position_in_grid.x * (SPR * it_n * 32);
+    \\for (int it = 0; it < it_n; ++it) {
+    \\  const int n0 = tile0 + (it * SPR + ks) * 32;
+    \\  if (n0 >= NC) break;
+    \\  const int n = n0 + int(lane);
+    \\  int mykey;
+    \\  bool myvis;
+    \\  COLUMN(n, myvis, mykey)
+    \\  if (!metal::simd_any(myvis)) {
+    \\    if (n < NC) scores[size_t(l) * NC + n] = -INFINITY;
+    \\    continue;
+    \\  }
+    \\  const uint sc_word = dsv41_load_u32(scales + size_t(mykey) * 4);
+    \\  const uint bg0 = sc_word & 255u, bg1 = (sc_word >> 8) & 255u, bg2 = (sc_word >> 16) & 255u, bg3 = sc_word >> 24;
+    \\  const uint bmin = metal::min(metal::min(bg0, bg1), metal::min(bg2, bg3));
+    \\  const uint bmax = metal::max(metal::max(bg0, bg1), metal::max(bg2, bg3));
+    \\  const bool slow = sq + int(bmax - bmin) > 9 || bmin < 88u || bmax > 168u;
+    \\  const float kscale = as_type<float>((bmax - 1u) << 23);
+    \\  const uint ps0 = ((15u - metal::min(bmax - bg0, 14u)) << 10) | ((15u - metal::min(bmax - bg1, 14u)) << 26);
+    \\  const uint ps1 = ((15u - metal::min(bmax - bg2, 14u)) << 10) | ((15u - metal::min(bmax - bg3, 14u)) << 26);
+    \\  float2 dots[2][4][2];
+    \\  #pragma clang loop unroll(full)
+    \\  for (int u = 0; u < 2; ++u) {
+    \\    int key_p[2][2];
+    \\    float kj_p[2][2];
+    \\    half sv_p[2][2][4];
+    \\    #pragma clang loop unroll(full)
+    \\    for (int kb = 0; kb < 2; ++kb) {
+    \\      #pragma clang loop unroll(full)
+    \\      for (int d = 0; d < 2; ++d) {
+    \\        const ushort col = ushort(16 * u + 8 * kb + fn + d);
+    \\        key_p[kb][d] = metal::simd_shuffle(mykey, col);
+    \\        kj_p[kb][d] = metal::simd_shuffle(kscale, col);
+    \\        const uint s0 = metal::simd_shuffle(ps0, col), s1 = metal::simd_shuffle(ps1, col);
+    \\        sv_p[kb][d][0] = as_type<half>(ushort(s0 & 0xffffu));
+    \\        sv_p[kb][d][1] = as_type<half>(ushort(s0 >> 16));
+    \\        sv_p[kb][d][2] = as_type<half>(ushort(s1 & 0xffffu));
+    \\        sv_p[kb][d][3] = as_type<half>(ushort(s1 >> 16));
+    \\      }
+    \\    }
+    \\    metal::simdgroup_matrix<float, 8, 8> c[4][2];
+    \\    #pragma clang loop unroll(full)
+    \\    for (int hb = 0; hb < 4; ++hb)
+    \\      #pragma clang loop unroll(full)
+    \\      for (int kb = 0; kb < 2; ++kb)
+    \\        c[hb][kb] = metal::make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    \\    #pragma clang loop unroll(full)
+    \\    for (int g = 0; g < 4; ++g) {
+    \\      metal::simdgroup_matrix<half, 8, 8> b[2][4];
+    \\      #pragma clang loop unroll(full)
+    \\      for (int kb = 0; kb < 2; ++kb) {
+    \\        const ushort pk0 = dsv41_load_u16(codes + size_t(key_p[kb][0]) * 64 + g * 16 + 2 * fm);
+    \\        const ushort pk1 = dsv41_load_u16(codes + size_t(key_p[kb][1]) * 64 + g * 16 + 2 * fm);
+    \\        const half4 hv0 = dsv41_e2m1x2_half4(pk0) * sv_p[kb][0][g];
+    \\        const half4 hv1 = dsv41_e2m1x2_half4(pk1) * sv_p[kb][1][g];
+    \\        b[kb][0].thread_elements()[0] = hv0.x; b[kb][0].thread_elements()[1] = hv1.x;
+    \\        b[kb][1].thread_elements()[0] = hv0.y; b[kb][1].thread_elements()[1] = hv1.y;
+    \\        b[kb][2].thread_elements()[0] = hv0.z; b[kb][2].thread_elements()[1] = hv1.z;
+    \\        b[kb][3].thread_elements()[0] = hv0.w; b[kb][3].thread_elements()[1] = hv1.w;
+    \\      }
+    \\      #pragma clang loop unroll(full)
+    \\      for (int hb = 0; hb < 4; ++hb) {
+    \\        const device half* qbase = qa + ((size_t(l) * 32 + hb * 8 + fm) * 4 + g) * 32 + fn;
+    \\        #pragma clang loop unroll(full)
+    \\        for (int kt = 0; kt < 4; ++kt) {
+    \\          const half2 qpair = *(const device half2*)(qbase + kt * 8);
+    \\          metal::simdgroup_matrix<half, 8, 8> a_mat;
+    \\          a_mat.thread_elements()[0] = qpair.x;
+    \\          a_mat.thread_elements()[1] = qpair.y;
+    \\          metal::simdgroup_multiply_accumulate(c[hb][0], a_mat, b[0][kt], c[hb][0]);
+    \\          metal::simdgroup_multiply_accumulate(c[hb][1], a_mat, b[1][kt], c[hb][1]);
+    \\        }
+    \\      }
+    \\    }
+    \\    #pragma clang loop unroll(full)
+    \\    for (int hb = 0; hb < 4; ++hb)
+    \\      #pragma clang loop unroll(full)
+    \\      for (int kb = 0; kb < 2; ++kb) {
+    \\        const auto e = c[hb][kb].thread_elements();
+    \\        dots[u][hb][kb] = float2(metal::max(e[0] * kj_p[kb][0], 0.0f), metal::max(e[1] * kj_p[kb][1], 0.0f));
+    \\      }
+    \\  }
+    \\  float s = 0.0f;
+    \\  const int swz_fm = (fm & 3) | ((fm & 4) << 2);
+    \\  #pragma clang loop unroll(full)
+    \\  for (int hb = 0; hb < 4; ++hb) {
+    \\    #pragma clang loop unroll(full)
+    \\    for (int u = 0; u < 2; ++u)
+    \\      #pragma clang loop unroll(full)
+    \\      for (int kb = 0; kb < 2; ++kb) {
+    \\        const int col0 = u * 16 + kb * 8 + fn;
+    \\        sc[fm * 32 + (col0 ^ swz_fm)] = dots[u][hb][kb].x;
+    \\        sc[fm * 32 + ((col0 + 1) ^ swz_fm)] = dots[u][hb][kb].y;
+    \\      }
+    \\    metal::simdgroup_barrier(metal::mem_flags::mem_threadgroup);
+    \\    #pragma clang loop unroll(full)
+    \\    for (int h = 0; h < 8; ++h)
+    \\      s += metal::simd_shuffle(weight, ushort(hb * 8 + h)) * sc[h * 32 + (int(lane) ^ ((h & 3) | ((h & 4) << 2)))];
+    \\    metal::simdgroup_barrier(metal::mem_flags::mem_threadgroup);
+    \\  }
+    \\  float res = -INFINITY;
+    \\  if (myvis) res = slow ? dsv41_idx_scalar(qf, codes, scales, w, wsc, l, mykey) : s;
+    \\  if (n < NC) scores[size_t(l) * NC + n] = res;
+    \\}
+;
+
+pub const IDX_SMAT_SOURCE: [:0]const u8 =
+    \\const int NC = codes_shape[0];
+    \\#define COLUMN(n, vis, key) { vis = (n) < NC && (n) < seen; key = metal::min((n), NC - 1); }
+    \\
+++ IDX_SMAT_COMMON;
+
+pub const IDX_SMAT_GATHER_SOURCE: [:0]const u8 =
+    \\const int NC = blocks_shape[1] * BS;
+    \\#define COLUMN(n, vis, key) { const int blk = (n) < NC ? blocks[size_t(l) * blocks_shape[1] + (n) / BS] : -1; const int raw_k = blk >= 0 ? blk * BS + (n) % BS : 0; vis = blk >= 0 && raw_k < seen && raw_k < codes_shape[0]; key = vis ? raw_k : 0; }
+    \\
+++ IDX_SMAT_COMMON;
+
+pub const IDX_SMAT_HEADER: [:0]const u8 = VEC_LOAD_HEADER ++ "\n" ++ IDX_NAX_HEADER;
+
 var idx_nax_prep_def = Def{ .name = "dsv41_index_qprep", .ins = &.{ "q", "w", "wsc" }, .outs = &.{ "qa", "pq", "sqr" }, .source = IDX_NAX_PREP_SOURCE };
 var idx_nax_def = Def{ .name = "dsv41_index_scores_nax", .ins = &.{ "qa", "pq", "sqr", "qf", "codes", "scales", "w", "meta", "wsc" }, .outs = &.{"scores"}, .source = IDX_NAX_SOURCE, .header = ATTN_NAX_HEADER ++ IDX_NAX_HEADER };
 var idx_nax_gather_def = Def{ .name = "dsv41_index_scores_nax_gather", .ins = &.{ "qa", "pq", "sqr", "qf", "codes", "scales", "w", "meta", "wsc", "blocks" }, .outs = &.{"scores"}, .source = IDX_NAX_GATHER_SOURCE, .header = ATTN_NAX_HEADER ++ IDX_NAX_HEADER };
+var idx_smat_def = Def{ .name = "dsv41_index_scores_smat", .ins = &.{ "qa", "pq", "sqr", "qf", "codes", "scales", "w", "meta", "wsc" }, .outs = &.{"scores"}, .source = IDX_SMAT_SOURCE, .header = IDX_SMAT_HEADER };
+var idx_smat_gather_def = Def{ .name = "dsv41_index_scores_smat_gather", .ins = &.{ "qa", "pq", "sqr", "qf", "codes", "scales", "w", "meta", "wsc", "blocks" }, .outs = &.{"scores"}, .source = IDX_SMAT_GATHER_SOURCE, .header = IDX_SMAT_HEADER };
+
+pub var index_smat_override: ?bool = null;
+var index_smat_cache: std.atomic.Value(u8) = .init(0);
+
+/// Kill switch for bit-exact `simdgroup_matrix` indexer on non-NAX GPUs (`SUSHI_DSV41_INDEX_SMAT=0` disables).
+pub fn indexSmatOn() bool {
+    if (index_smat_override) |v| return v;
+    const cached = index_smat_cache.load(.monotonic);
+    if (cached != 0) return cached == 2;
+    const on = blk: {
+        const raw = std.c.getenv("SUSHI_DSV41_INDEX_SMAT") orelse break :blk false;
+        const s = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
+        break :blk std.mem.eql(u8, s, "1") or std.ascii.eqlIgnoreCase(s, "on") or std.ascii.eqlIgnoreCase(s, "true");
+    };
+    index_smat_cache.store(if (on) 2 else 1, .monotonic);
+    return on;
+}
 
 /// Whether `indexScoresPackedNax` and `indexScoresGatherNax` serve these packed keys: the release's 32 heads of 128
-/// channels, UE8M0 scales over groups of 32, and the matrix units.
+/// channels, UE8M0 scales over groups of 32, and either the NAX matrix units or `simdgroup_matrix<half, 8, 8>`.
 pub fn indexNaxFits(mode: qat_mod.Qat, group: usize, ih: usize, ihd: usize) bool {
-    return mode == .fp4_ue8m0 and group == 32 and ih == 32 and ihd == 128 and nax_gate.verifyQmmNaxAvailable();
+    return mode == .fp4_ue8m0 and group == 32 and ih == 32 and ihd == 128 and (nax_gate.verifyQmmNaxAvailable() or indexSmatOn());
 }
 
 const NaxTiling = struct { rb: usize, spr: usize };
@@ -4209,13 +4684,15 @@ fn naxScores(sc: *Scope, def: *Def, q: A, codes: A, scales: A, w: A, wscale: f32
 /// `indexScoresPacked` on the matrix units, the same bits; `indexNaxFits` must hold and `q` be f32 `[L, 32, 128]`.
 pub fn indexScoresPackedNax(sc: *Scope, q: A, codes: A, scales: A, w: A, wscale: f32, p0: usize, ratio: usize, mode: qat_mod.Qat, group: usize) !A {
     std.debug.assert(indexNaxFits(mode, group, dim(q, 1), dim(q, 2)));
-    return naxScores(sc, &idx_nax_def, q, codes, scales, w, wscale, p0, ratio, null, 0);
+    const def: *Def = if (nax_gate.verifyQmmNaxAvailable()) &idx_nax_def else &idx_smat_def;
+    return naxScores(sc, def, q, codes, scales, w, wscale, p0, ratio, null, 0);
 }
 
 /// `indexScoresGather` on the matrix units, the same bits.
 pub fn indexScoresGatherNax(sc: *Scope, q: A, codes: A, scales: A, w: A, wscale: f32, p0: usize, ratio: usize, mode: qat_mod.Qat, group: usize, blocks: A, bs: usize) !A {
     std.debug.assert(indexNaxFits(mode, group, dim(q, 1), dim(q, 2)));
-    return naxScores(sc, &idx_nax_gather_def, q, codes, scales, w, wscale, p0, ratio, blocks, bs);
+    const def: *Def = if (nax_gate.verifyQmmNaxAvailable()) &idx_nax_gather_def else &idx_smat_gather_def;
+    return naxScores(sc, def, q, codes, scales, w, wscale, p0, ratio, blocks, bs);
 }
 
 /// Direct-FP4 wide NAX prefill indexer (`IH = 32, IHD = 128, fp4_ue8m0 G = 32`):
@@ -4511,7 +4988,7 @@ var idx_nax_wide_gather_def = Def{ .name = "dsv41_index_nax_wide_gather", .ins =
 pub var index_wide_override: ?bool = null;
 
 pub fn indexWideOn() bool {
-    return index_wide_override orelse true;
+    return (index_wide_override orelse true) and nax_gate.verifyQmmNaxAvailable();
 }
 
 /// Direct-FP4 wide NAX prefill indexer (`IH = 32, IHD = 128, fp4_ue8m0 G = 32`), scoring `codes`/`scales` starting

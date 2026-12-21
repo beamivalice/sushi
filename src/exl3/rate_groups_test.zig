@@ -1648,6 +1648,157 @@ test "exl3 rate groups: a settle recomputing only the picks that missed writes t
     });
 }
 
+/// Fails, naming where, when `got` is not `want` byte for byte (`expectEqualSlices` would print a whole plane).
+fn expectSameBytes(label: []const u8, step: RedoStep, want: []const u8, got: []const u8) !void {
+    if (std.mem.eql(u8, want, got)) return;
+    var first: ?usize = null;
+    var differ: usize = 0;
+    for (want[0..@min(want.len, got.len)], got[0..@min(want.len, got.len)], 0..) |a, b, i| {
+        if (a == b) continue;
+        differ += 1;
+        if (first == null) first = i;
+    }
+    std.debug.print("{s} ({s}, folded={any}): {d} bytes differ of {d} (got {d}), first at {d}\n", .{ label, @tagName(step.kind), step.folded, differ, want.len, got.len, first orelse 0 });
+    return error.TestExpectedEqual;
+}
+
+/// The served chain (`moeDecodeClampedSharedFusedWith` with no arm turned off: the NAX shared expert's `_snax` pair and
+/// down launches beside the grouped routed ones) over the resolved slots, against the same chain queued over `stale`
+/// slots and settled by `moeDecodeClampedSharedRedo`. Both outputs, and the planes of the picks that held, are compared
+/// byte for byte. Unlike `redoCaseSteps` the reference keeps the served arm (`routed_nax_off` is not set).
+fn redoVsServedChainCase(t: std.mem.Allocator, s: mlx.mlx_stream, f: *const Fixture, se: rg.SharedExpert, steps: []const RedoStep) !void {
+    const limit: c_int = 10;
+    const dec: exl3.Decode = .{ .codebook = .pair1, .window = .w16 };
+    const hidden = f.spec.hidden;
+    const rows = f.spec.rows;
+    const topk = f.spec.topk;
+    const xb = try rg.cast(s, f.x, .bfloat16);
+    defer _ = mlx.mlx_array_free(xb);
+    // The chain under test is the `_snax` one: refuse a geometry where the shared expert would ride the SIMD arm.
+    try std.testing.expect(rg.sharedNaxActive(@intCast(rows), &f.rb, se));
+    const n: u32 = @intCast(rows * topk);
+    const one = [_]u32{n / 2};
+    const two = [_]u32{ 0, n - 1 };
+    const three = [_]u32{ 1, n / 2, n - 2 };
+    var all: [128]u32 = undefined;
+    for (all[0..n], 0..) |*v, i| v.* = @intCast(i);
+    var host16: [128]u16 = undefined;
+    for (host16[0..n], f.slot_ids) |*h, v| h.* = @intCast(v);
+    const zeros = try t.alloc(u16, rows * 4 * hidden);
+    defer t.free(zeros);
+    @memset(zeros, 0);
+    const r: c_int = @intCast(rows);
+    const xa = try host_side.made(mlx.mlx_array_new_data(zeros.ptr, &[_]c_int{ r, 4, @intCast(hidden) }, 3, .bfloat16));
+    defer _ = mlx.mlx_array_free(xa);
+    const pa = try host_side.made(mlx.mlx_array_new_data(zeros.ptr, &[_]c_int{ r, 4 }, 2, .float32));
+    defer _ = mlx.mlx_array_free(pa);
+    const ca = try host_side.made(mlx.mlx_array_new_data(zeros.ptr, &[_]c_int{ r, 4, 4 }, 3, .float32));
+    defer _ = mlx.mlx_array_free(ca);
+    const stream_out: rg.StreamExpand = .{ .x = xa, .post = pa, .comb = ca };
+    // One reference per folded state: the chain over the resolved slots, its output and the planes it kept.
+    for ([_]bool{ false, true }) |folded| {
+        var kept_want: rg.Kept = .{};
+        defer kept_want.deinit();
+        kernels.setDecodeParams(dec);
+        const want = (try rg.moeDecodeClampedSharedFusedWith(s, xb, &f.rb, f.slots, f.scores, f.topk(), .float32, se, limit, .{ .expand = if (folded) stream_out else null, .keep = &kept_want })) orelse return error.TestUnexpectedResult;
+        defer _ = mlx.mlx_array_free(want);
+        var cw = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(cw);
+        const want_bytes = try bytesOf(s, want, &cw);
+        var cwp = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(cwp);
+        const want_planes = try bytesOf(s, kept_want.down, &cwp);
+        // A chain of zeros or NaNs would equal itself.
+        var live: usize = 0;
+        for (std.mem.bytesAsSlice(f32, want_bytes)) |v| {
+            try std.testing.expect(std.math.isFinite(v));
+            if (v != 0) live += 1;
+        }
+        try std.testing.expect(live > want_bytes.len / 8);
+        try std.testing.expectEqual(@as(usize, 0), want_planes.len % n);
+        const plane_bytes = want_planes.len / n;
+        for (steps) |step| {
+            if (step.folded != folded) continue;
+            const bad: []const u32 = switch (step.kind) {
+                .one => &one,
+                .two => &two,
+                .three => &three,
+                .all => all[0..n],
+            };
+            var stale: [128]u32 = undefined;
+            @memcpy(stale[0..n], f.slot_ids);
+            var is_bad: [128]bool = @splat(false);
+            for (bad) |p| {
+                stale[p] = (f.slot_ids[p] + 1) % f.experts;
+                is_bad[p] = true;
+            }
+            const queued = try host_side.made(mlx.mlx_array_new_data(&stale, &[_]c_int{@intCast(n)}, 1, .uint32));
+            defer _ = mlx.mlx_array_free(queued);
+            var kept: rg.Kept = .{};
+            defer kept.deinit();
+            kernels.setDecodeParams(dec);
+            const first = (try rg.moeDecodeClampedSharedFusedKeep(s, xb, &f.rb, queued, f.scores, f.topk(), .float32, se, limit, if (folded) stream_out else null, &kept)) orelse return error.TestUnexpectedResult;
+            defer _ = mlx.mlx_array_free(first);
+            try mlx.check(mlx.mlx_array_eval(first));
+            // The picks that held kept the planes the chain over the resolved slots makes for them.
+            var csp = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(csp);
+            const stale_planes = try bytesOf(s, kept.down, &csp);
+            try std.testing.expectEqual(want_planes.len, stale_planes.len);
+            for (0..@as(usize, n)) |p| {
+                if (is_bad[p]) continue;
+                try expectSameBytes("held pick plane", step, want_planes[p * plane_bytes ..][0..plane_bytes], stale_planes[p * plane_bytes ..][0..plane_bytes]);
+            }
+            kernels.setDecodeParams(dec);
+            const got = (try rg.moeDecodeClampedSharedRedo(s, xb, &f.rb, f.slots, host16[0..n], f.scores, f.topk(), .float32, se, limit, kept, bad)) orelse return error.TestUnexpectedResult;
+            defer _ = mlx.mlx_array_free(got);
+            var cg = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(cg);
+            try expectSameBytes("redo output", step, want_bytes, try bytesOf(s, got, &cg));
+        }
+    }
+}
+
+test "dsv41 redo vs snax chain byte-identical (NAX)" {
+    const t = std.testing;
+    const ms = mlx.gpuStream();
+    if (!mlx.streamIsGpu(ms) or !kernels.gemmNaxOn()) return error.SkipZigTest;
+    const was_eng = mlx.engine.enabled;
+    defer mlx.engine.enabled = was_eng;
+    mlx.engine.enabled = true;
+    const s = mlx.engine.stream();
+    const scope = mlx.engine.enter(s);
+    defer scope.end();
+    defer side_cache.dropAll(1);
+    defer kernels.setDecodeParams(.mul1);
+    defer {
+        rg.prepared_force = null;
+        rg.fused_shared_first = null;
+        rg.shared_nax_off = false;
+        rg.routed_nax_off = false;
+    }
+    const Case = struct { hidden: usize, inter: usize, rows: []const usize };
+    const rates = [_][3]u32{ .{ 24, 24, 24 }, .{ 40, 40, 40 }, .{ 32, 32, 26 } };
+    const experts = [_]u32{ 4, 3, 3 };
+    // Every pick count the chain sees: a lone row, a verify pair, a grouped block and the widest NAX shared width; the real
+    // 5120x2304 geometry and a small NAX-served one. Each is walked through every bad set, with and without the stream expand.
+    for ([_]Case{
+        .{ .hidden = 1024, .inter = 512, .rows = &.{ 1, 2, 6, 16 } },
+        .{ .hidden = 5120, .inter = 2304, .rows = &.{ 1, 2, 16 } },
+    }) |c| {
+        var arena = std.heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        var f = try sharedLayer(arena.allocator(), s, c.hidden, c.inter, &rates, &experts, 6, 0xf1 + c.inter);
+        defer f.deinit();
+        var se = try sharedOf(&f);
+        defer freeBank(&se.bank);
+        for (c.rows) |rows| {
+            try f.redraw(arena.allocator(), rows, 400, null, 0xf1 + c.inter + rows);
+            try redoVsServedChainCase(t.allocator, s, &f, se, &redo_all_steps);
+        }
+    }
+}
+
 fn sharedPrefillCase(s: mlx.mlx_stream, f: *const Fixture, se: rg.SharedExpert) !void {
     const limit: c_int = 10;
     const dec: exl3.Decode = .{ .codebook = .pair1, .window = .w16 };

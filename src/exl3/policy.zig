@@ -620,6 +620,7 @@ pub fn raggedGroup(geo: Geometry, rows: c_int, nslots: c_int, prepared: bool, ov
     if (!prepared) return 0;
     if (rows < 2 or nslots < 0 or nslots > DECODE_GROUP_MAX_SLOTS or overrides.funnel_off) return 0;
     if (overrides.group) |g| return g;
+    if (envGroupForce()) |g| return g;
     if (rows < groupedMinRows(geo)) return 0;
     if (rows > PREPARED_GROUPED_ROWS_MAX) return GROUP_BUCKETS[1];
     if (rows > @as(c_int, @intCast(DECODE_ROWS_MAX)) and !preparedGroupedWindowOn(geo, rows)) return GROUP_BUCKETS[1];
@@ -639,9 +640,60 @@ pub fn sharedNaxActive(geo: Geometry, rows: c_int, profile: device.Profile, has_
 
 /// Whether single-pass `ROWS_SMAT` runs for the non-NAX ungated shared expert (`rows` in `9..16`,
 /// `inter >= 512`, both `hidden` and `inter` 128-multiples, shared scales present).
+var smat_min_rows_cached = std.atomic.Value(i32).init(-1);
+var shared_smat_min_rows_cached = std.atomic.Value(i32).init(-1);
+var group_force_cached = std.atomic.Value(i32).init(-2);
+
+pub fn envGroupForce() ?c_int {
+    const v = group_force_cached.load(.acquire);
+    if (v >= -1) return if (v >= 0) v else null;
+    const raw = std.c.getenv("SUSHI_EXL3_GROUP_FORCE") orelse {
+        group_force_cached.store(-1, .release);
+        return null;
+    };
+    const parsed = std.fmt.parseInt(c_int, std.mem.sliceTo(raw, 0), 10) catch {
+        group_force_cached.store(-1, .release);
+        return null;
+    };
+    const valid: i32 = switch (parsed) {
+        0, 2, 4, 8, 16 => parsed,
+        else => -1,
+    };
+    group_force_cached.store(valid, .release);
+    return if (valid >= 0) valid else null;
+}
+
+pub const DiagKnobs = struct {
+    smat_min_rows: c_int,
+    shared_smat_min_rows: c_int,
+    group_force: ?c_int,
+};
+
+pub fn diagKnobs() DiagKnobs {
+    return .{
+        .smat_min_rows = envMinRows(&smat_min_rows_cached, "SUSHI_EXL3_SMAT_MIN_ROWS", PROJECT_ROWS_MAX + 1),
+        .shared_smat_min_rows = envMinRows(&shared_smat_min_rows_cached, "SUSHI_EXL3_SHARED_SMAT_MIN_ROWS", PROJECT_ROWS_MAX + 1),
+        .group_force = envGroupForce(),
+    };
+}
+
+fn envMinRows(cache: *std.atomic.Value(i32), name: [*:0]const u8, default_val: c_int) c_int {
+    const v = cache.load(.acquire);
+    if (v >= 0) return v;
+    const raw = std.c.getenv(name) orelse {
+        cache.store(default_val, .release);
+        return default_val;
+    };
+    const parsed = std.fmt.parseInt(c_int, std.mem.sliceTo(raw, 0), 10) catch default_val;
+    const clamped = if (parsed >= 1 and parsed <= ROWS_SMAT_MAX + 1) parsed else default_val;
+    cache.store(clamped, .release);
+    return clamped;
+}
+
 pub fn sharedSmatActive(geo: Geometry, rows: c_int, has_shared_scales: bool, overrides: Overrides) bool {
+    const min_r = envMinRows(&shared_smat_min_rows_cached, "SUSHI_EXL3_SHARED_SMAT_MIN_ROWS", PROJECT_ROWS_MAX + 1);
     return !overrides.shared_nax_off and
-        rows > PROJECT_ROWS_MAX and rows <= ROWS_SMAT_MAX and
+        rows >= min_r and rows <= ROWS_SMAT_MAX and
         geo.hidden > 0 and geo.inter >= 512 and
         @rem(geo.inter, 128) == 0 and @rem(geo.hidden, 128) == 0 and
         has_shared_scales;
@@ -1145,8 +1197,9 @@ pub fn rowsGeometry(
     // Off-NAX: keep scalar `ROWS_SOURCE` at `1..8` rows on trunk/head (1.2-1.7x faster than `simdgroup_matrix`
     // at `rows=1..4` and bit-identical across `1..8`), switching to `ROWS_SMAT` at `9..16` (1.8-9.2x faster than
     // `gemm_simdmat`) and on Qwen4 shared-expert banks (`1..16`, matching `shared_trellis` Part-B bit-for-bit).
+    const smat_min_r = envMinRows(&smat_min_rows_cached, "SUSHI_EXL3_SMAT_MIN_ROWS", PROJECT_ROWS_MAX + 1);
     const smat_auto = (!isVocabHeadGeometry(in_dim, out_dim, groups) or !naxAvailable(profile, overrides)) and
-        (rows > PROJECT_ROWS_MAX or isSharedExpertTrellisGeometry(in_dim, out_dim, groups)) and
+        (rows >= smat_min_r or isSharedExpertTrellisGeometry(in_dim, out_dim, groups)) and
         (nax_force orelse true);
     const smat = if (nax) false else (overrides.smat_force orelse smat_auto);
     return rowsGeometryArm(in_dim, out_dim, rows, groups, n, nax, smat, profile, geom_force);
