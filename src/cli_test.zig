@@ -278,7 +278,9 @@ test "cli: NemoChonk catalog defaults, recommendations and pull tiers" {
     try testing.expectEqualStrings("beamster/NemoChonk-Nano-95B-A7B-Preview-Sushi-STQ-2.75bpw", resolveShortName("nemochonk-nano:2.75bpw").?.repo);
     try testing.expect(recommendedAlias("nemochonk-nano", 31) == null);
     try testing.expectEqualStrings("2bpw", recommendedAlias("nemochonk-nano", 32).?.tag);
+    try testing.expectEqualStrings("2bpw", recommendedAlias("nemochonk-nano", 47).?.tag);
     try testing.expectEqualStrings("2.75bpw", recommendedAlias("nemochonk-nano", 48).?.tag);
+    try testing.expectEqualStrings("2.75bpw", recommendedAlias("nemochonk-nano", 63).?.tag);
     try testing.expectEqualStrings("lossless", recommendedAlias("nemochonk-nano", 64).?.tag);
     try testing.expect(tierWarning(&buf, "beamster/NemoChonk-Nano-95B-A7B-Preview-Sushi-STQ-2bpw", 31) != null);
     try testing.expect(tierWarning(&buf, "beamster/NemoChonk-Nano-95B-A7B-Preview-Sushi-STQ-2bpw", 32) == null);

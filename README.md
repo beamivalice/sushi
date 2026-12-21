@@ -39,6 +39,7 @@ but from 1.5.1 releases do not test, benchmark or tune it. 1.5.0 is the last rel
 
 <p align="center"><img src="docs/assets/kld-chart.png" alt="KLD vs size" width="100%"></p>
 
+* NemoChonk-Nano-95B-A7B-Preview-Sushi-STQ-2.75bpw (Eigen-SWA E2E KL-tuned) scores KLD 0.0302 (top-1 agreement 93.60%); NemoChonk-Nano-95B-A7B-Preview-Sushi-STQ-2bpw scores 0.0799 (90.04%)
 * NemoChonk-Flash-422B-A24B-Preview-Sushi-STQ-2.4bpw (E2E KL-tuned) scores KLD 0.0635 (top-1 agreement 94.1%)
 * DeepSeek-V4.1-Flash-1214-Sushi-STQ-1.75bpw (Robust Fisher + E2E + weight-space calibrated) scores to-first-EOS KLD 0.1849 (top-1 agreement 87.64%) on the eight-category Cooler reading; DeepSeek-V4.1-Flash-1214-Sushi-STQ-2.7bpw scores 0.0478 (94.22%) on Cooler
 * Qwen3.8-Flash-Next-Sushi-STQ-4bpw scores KLD 0.0111 (top-1 agreement 96.35%), Qwen3.8-Flash-Next-Sushi-STQ-2.75bpw rev 2.0 scores 0.0250 (94.73%), and Qwen3.8-Flash-Next-Sushi-STQ-2bpw scores 0.0637

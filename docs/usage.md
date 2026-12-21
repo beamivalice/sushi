@@ -40,6 +40,7 @@ Browser downloads are quarantined; clear with `xattr -dr com.apple.quarantine su
 | `hy4-flash:2.25bpw` | `Hy4-Flash-Sushi-STQ-2.25bpw` | 64 GB | 48 GB (streamed) |
 | `hy4-flash` (`:4bpw`*) | `Hy4-Flash-Sushi-STQ-4bpw` | 96 GB | 96 GB |
 | `nemochonk-nano:2bpw` | `NemoChonk-Nano-95B-A7B-Preview-Sushi-STQ-2bpw` | 32 GB (streamed; resident 48 GB+) | 32 GB |
+| `nemochonk-nano:2.75bpw` | `NemoChonk-Nano-95B-A7B-Preview-Sushi-STQ-2.75bpw` | 48 GB (resident w/ wired limit, or streamed) | 48 GB |
 | `nemochonk-nano` (`:lossless`*) | `NemoChonk-Nano-95B-A7B-Preview-Sushi` | 64 GB | 64 GB |
 | `nemochonk-flash:2.4bpw` | `NemoChonk-Flash-422B-A24B-Preview-Sushi-STQ-2.4bpw` | 128 GB (streamed; resident 192 GB+) | 128 GB |
 | `nemochonk-flash` (`:lossless`*) | `NemoChonk-Flash-422B-A24B-Preview-Sushi` | 128 GB (streamed; resident 256 GB+) | 256 GB |
@@ -150,12 +151,16 @@ Images, video, 8-bit KV, and DFlash2 are on by default (up to `4` concurrent req
 
 ### Mistral 5 / NemoChonk (Nano-95B & Flash-422B)
 
-Apache-2.0 packs with a FAST6-G1 dense trunk, FAST8 embeddings/head/30-layer Pixtral vision tower, and either STQ `PAIR1` (`:2bpw` / `:2.4bpw`) or dead-pruned `MXFP4` (`:lossless`, default tag) experts. All four run on Sushi Cooler with MTP on by default, FP8 DSA KV cache (`--kv-quant 8` only), SSD expert streaming (vision stays on while streaming), and `--kv-offload on`.
+Apache-2.0 packs with a FAST6-G1 dense trunk, FAST8/FAST6-G1 embeddings/head, FAST8 30-layer Pixtral vision tower, and either STQ `PAIR1` (`:2bpw` / `:2.75bpw` / `:2.4bpw`) or dead-pruned `MXFP4` (`:lossless`, default tag) experts. All five run on Sushi Cooler with MTP on by default, FP8 DSA KV cache (`--kv-quant 8` only), SSD expert streaming (vision stays on while streaming), and `--kv-offload on`.
 
 ```bash
 # Nano-95B STQ-2bpw — 26.99 GiB on disk (32 GB streamed; resident on 48 GB or 36 GB --no-vision)
 sushi pull nemochonk-nano:2bpw
 sushi serve --model ~/.sushi/models/beamster/NemoChonk-Nano-95B-A7B-Preview-Sushi-STQ-2bpw
+
+# Nano-95B STQ-2.75bpw — 34.73 GiB on disk (48 GB recommended: 100% resident w/ wired limit or streamed stock)
+sushi pull nemochonk-nano:2.75bpw
+sushi serve --model ~/.sushi/models/beamster/NemoChonk-Nano-95B-A7B-Preview-Sushi-STQ-2.75bpw
 
 # Nano-95B FAST6+MXFP4 — 49.05 GiB on disk (64 GB+ Macs)
 sushi pull nemochonk-nano
