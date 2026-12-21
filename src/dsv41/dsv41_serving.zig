@@ -308,8 +308,8 @@ pub fn initDsv41(allocator: std.mem.Allocator, config: ModelConfig, weights: *We
     dsv41_model.setDsparkExact(mdl, if (std.c.getenv("SUSHI_DSV41_DSPARK_EXACT")) |v| diagEnvValueOn(v) else true);
     if (mdl.lookup_spec and mdl.dspark == null) {
         const lp = @import("../lookup_spec.zig").params();
-        const extra_kb = (mdl.cfg.stateFixedBytes(true) -| mdl.cfg.stateFixedBytes(false)) >> 10;
-        log.info("[dsv41] lookup speculation on, no DSpark head (SUSHI_DSV41_LOOKUP_SPEC): rounds of up to {d} rows, {d} drafts at most, a match of {d}+ tokens; request state +{d} KB (ring slack and fixed verify buffers), past-output index up to {d} tokens{s}\n", .{
+        const extra_kb = (mdl.cfg.stateFixedBytesWith(false, true) -| mdl.cfg.stateFixedBytesWith(false, false)) >> 10;
+        log.info("[dsv41] lookup speculation on, no DSpark head (SUSHI_LOOKUP_SPEC): rounds of up to {d} rows, {d} drafts at most, a match of {d}+ tokens; request state +{d} KB (ring slack and fixed verify buffers), past-output index up to {d} tokens{s}\n", .{
             lp.width_cap,
             lp.max_draft,
             lp.min_match,
@@ -690,7 +690,7 @@ const warm_root: u64 = 1;
 /// kernel's compile here, not inside a request. A seeded and an unseeded request differ in the root only, and the
 /// filters are the kernel's inputs, so one setting warms them all.
 pub fn warmSampledVerdict(mdl: *dsv41_model.Model) !void {
-    if (!mdl.onEngine() or !mdl.dsState()) return;
+    if (!mdl.onEngine() or !mdl.hasVerifySlack()) return;
     const s = mlx.engine.stream();
     const vocab: c_int = @intCast(mdl.cfg.vocab);
     var mask = mlx.mlx_array_new();

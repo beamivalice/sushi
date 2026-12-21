@@ -1226,15 +1226,13 @@ pub const Unresolved = struct {
     pred_layer: usize = 0,
     pred_bos: BosKind = .all,
     pred_visit: usize = 0,
-    /// The layer's own router logits, kept only for the route dump's score stage (`SUSHI_DSV41_ROUTE_DUMP_SCORES`).
-    logits: A = none,
     /// True when `queueOpaque` already submitted `idx` (and `ride`/`pred`) in a committed CB before MoE.
     early_submitted: bool = false,
     kept: exl3.rate_groups.Kept = .{},
 
     pub fn deinit(self: *Unresolved) void {
         self.kept.deinit();
-        for ([_]*A{ &self.h, &self.idx, &self.wts, &self.x1, &self.post, &self.comb, &self.pre, &self.pred, &self.logits }) |a| freeHandle(a);
+        for ([_]*A{ &self.h, &self.idx, &self.wts, &self.x1, &self.post, &self.comb, &self.pre, &self.pred }) |a| freeHandle(a);
     }
 };
 

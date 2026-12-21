@@ -218,7 +218,7 @@ fn reseedDryState(m: *const Model, st: *store_mod.State, n: usize) !void {
 /// Must be called inside a `.dry` recorder scope so fixed Cooler owners live on the dry recorder, never the pool.
 pub fn dryState(m: *Model, n: usize, reach: usize) !void {
     const st = try dsv41_model.ensureState(m);
-    try store_mod.reserveState(st, &m.cfg, m.act, m.dsState(), m.onEngine(), reach, dsv41_model.stateStream(m));
+    try store_mod.reserveStateWith(st, &m.cfg, m.act, m.dspark != null, m.hasVerifySlack(), m.onEngine(), reach, dsv41_model.stateStream(m));
     try reseedDryState(m, st, n);
 }
 
@@ -1041,7 +1041,7 @@ fn narrowNeed(m: *Model, p: *Plans) !plan.region.Need {
 
     // 2. DSpark verify, finish_verify, and draft. A head-less lookup load (`m.lookup_spec`) measures the verify and
     // finish_verify shapes only: its rounds verify up to `verifyMax` rows and cut back, with no stage draft.
-    if (m.dsState()) {
+    if (m.hasVerifySlack()) {
         const block_max: usize = if (m.dspark != null) @min(@as(usize, m.cfg.dspark.block), cfg_mod.ring_slack) else 0;
         const v_max = @min(verifyMax(m), reach);
         const spec_v_max = @min(@as(usize, cfg_mod.route_spec_rows), v_max);
@@ -1242,8 +1242,8 @@ fn narrowNeed(m: *Model, p: *Plans) !plan.region.Need {
                 }
             }
         }
-        if (m.dspark != null) {
-            const block_max: usize = @min(@as(usize, m.cfg.dspark.block), cfg_mod.ring_slack);
+        if (m.hasVerifySlack()) {
+            const block_max: usize = if (m.dspark != null) @min(@as(usize, m.cfg.dspark.block), cfg_mod.ring_slack) else 0;
             const v_max = @min(verifyMax(m), reach);
             if (v_max >= 2) {
                 const max_v = reach -| v_max;
@@ -3425,7 +3425,7 @@ pub fn makeWarmPipelines(m: *Model, gpa: std.mem.Allocator, chunk: usize, beside
                 probes += 1;
             }
         }
-        if (m.dsState() and r >= 2 and r <= (if (m.dspark != null) cfg_mod.ring_slack else verifyMax(m)) and p.reach >= r) {
+        if (m.hasVerifySlack() and r >= 2 and r <= (if (m.dspark != null) cfg_mod.ring_slack else verifyMax(m)) and p.reach >= r) {
             const n_short = @min(@as(usize, 1), n_deep);
             try session.runProbe(.{ .phase = .forward, .rows = r, .n = n_short, .want = .all, .verify = true, .lazy_head = m.lazy_head, .route_spec = m.route_spec }, .spread);
             probes += 1;
@@ -3669,6 +3669,7 @@ fn modelFlagsMask(m: *const Model, cache_bias_on: bool, tight_residency: bool) u
         m.prefetch_lead_rows > 0 and dsv41_moe.prefetchRow1Early(),
         !m.attn_nax and dsv41_kernels.attnSmatOn(),
         dsv41_kernels.indexSmatOn(),
+        m.lookup_spec and m.dspark == null,
     };
     for (flags, 0..) |f, i| {
         if (f) mask |= (@as(u32, 1) << @intCast(i));
@@ -4345,4 +4346,40 @@ test "dsv41_plan moeI8Bm32WarmEdges covers both grid_yx arms of bm32_bn64 (#1104
     // Below bm32_bn64 or on Class.d (M5 Ultra skips bm32_bn64): no extra probes.
     try t.expectEqual([2]usize{ 0, 0 }, moeI8Bm32WarmEdges(1024, 384, 6, .c));
     try t.expectEqual([2]usize{ 0, 0 }, moeI8Bm32WarmEdges(2048, 384, 6, .d));
+}
+
+test "dsv41_plan envelopeKeyFor: toggling lookup_spec and changing width_cap invalidate the envelope key" {
+    const t = std.testing;
+    const lookup_spec = @import("../lookup_spec.zig");
+    lookup_spec.resetForTest();
+    defer lookup_spec.resetForTest();
+
+    var m: Model = .{
+        .gpa = t.allocator,
+        .s = .{},
+        .cfg = try cfg_mod.parseText(cfg_mod.release_config),
+        .on_engine = true,
+        .act = .bfloat16,
+        .qat_on = false,
+        .embed = undefined,
+        .head = undefined,
+        .norm = undefined,
+        .layers = &.{},
+        .rope_plain = undefined,
+        .rope_yarn = undefined,
+    };
+    m.cfg.expert_dec = .{ .codebook = .pair1, .window = .w16, .table = null };
+    m.cfg.trunk_dec = .{ .codebook = .spec1, .window = .w16, .table = null };
+    m.dspark = null;
+    m.lookup_spec = false;
+    const mk: manifest.Key = .{ .scope = "0123456789abcdef".*, .build = "fedcba9876543210".* };
+
+    const k_plain = envelopeKeyFor(mk, &m, null, 4096, 2048, 0, false, false, 0, false);
+    m.lookup_spec = true;
+    const k_lookup8 = envelopeKeyFor(mk, &m, null, 4096, 2048, 0, false, false, 0, false);
+    try t.expect(!std.mem.eql(u8, &k_plain, &k_lookup8));
+
+    lookup_spec.resetForTestWith(.{ .width_cap = 4, .max_draft = 3 });
+    const k_lookup4 = envelopeKeyFor(mk, &m, null, 4096, 2048, 0, false, false, 0, false);
+    try t.expect(!std.mem.eql(u8, &k_lookup8, &k_lookup4));
 }

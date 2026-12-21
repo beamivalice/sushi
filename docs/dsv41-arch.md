@@ -169,24 +169,11 @@ Three sliding-window stages (`mtp.0..2`, window 128, RoPE theta 10,000, no YaRN,
 - **Grouped DSpark (`dsv41_sched.zig`, `group_sched.Runtime`, `dsv41_forward.draftBatch`):** When `>= 2` slots decode concurrently (`rows_company_min = 2`), eligible slots draft in one batched pass (`attnDsparkNax` + `dsv41_markov_row_batch`), allocate verify widths via marginal-gain confidence knapsack (`group_spec_policy.allocateGroupWidthsWithCensus`, pruning low/non-finite confidence slots to 1 plain row), verify in one joined trunk forward, evaluate verdicts in one batched wait (`evalGroupVerdicts`), and commit in `finishVerifyJoined`. `dsv41_plan.GroupTicks` sizes the narrow arena and warms every grouped split/draft/finish pipeline via `core.dry_makes` with zero late compiles.
 - **Expert prefetch (`--ssd-prefetch N|auto`, default 0):** For 2–16-row streamed verify forwards when enabled (`N > 0`, or `auto` for the adaptive credit), `Engine.probeReadRate` measures NVMe bandwidth at load (pre-faulted probe slots, `k = 2/4/8`), and `PrefetchCredit` meters lead-3 (`d = 3`) router predictions (with fractional-share carry and cache-bias-aware scoring under `--expert-cache-bias`) up to `N%` of SSD rate minus demand fills.
 
-## Head-less lookup speculation (`SUSHI_DSV41_LOOKUP_SPEC=1`)
+## Head-less lookup speculation (`SUSHI_LOOKUP_SPEC=1`)
 
-On a `--no-mtp` load (the DSpark stages are not loaded) the verify path still serves rounds of many rows: `verify` and
-`finishVerify` do not read the head. The switch makes the load DSpark-shaped without the stages (`Model.lookup_spec`,
-`Model.dsState()`): the window rings carry `ring_slack` rows so a verify can roll back to any accepted prefix, the state
-has its stage rings and fixed verify buffers, and the plans, bills, prefix-cache layout key and snapshots count them
-(`config.drafterOn() or lookup_spec.requested()`). What reads a stage's weights asks `Model.drafting(st)` instead
-(`dspark != null`): no target capture, no commit of the main hidden state, no draft probes. `headOf` returns the trunk so
-the scheduler wires drafter rounds, and `Hooks.lookupOnly` makes `drafter_round.measuredRound` draft from lookups alone
-(`lookup_spec.zig`): a round is the request's own context or the cross-request index, a length the cost model picks
-(acceptance by match length and per-width verify ms, both learned at run time), or a plain one-row verify. Grouped ticks
-stay off (they need the head): slots tick solo, so serve with one request at a time. Greedy text equals the serial
-decode only on a `widthExact` layout with the expert-cache bias off; rounds stay one row elsewhere.
+On a `--no-mtp` load (no DSpark stages loaded), `SUSHI_LOOKUP_SPEC=1` enables verify-rollback slack (`Model.lookup_spec`, `Model.hasVerifySlack()`) without allocating DSpark stage rings (`st.ds` stays empty, `verify_mh` and `PassFixed.targets` stay unallocated, and prefix checkpoints write main KV rings only—restoring cleanly across `--no-mtp`, lookup-only, and `--mtp` loads). `dsv41_drafter.headOf` wires the trunk as a lookup-only drafter (`Drafter.isLookupOnly()`), so `drafter_round.measuredRound` drafts solely from `lookup_spec.zig` (4-gram request lookup + 3-gram/2-gram consensus fallback + adaptive per-width cost model) with zero stage drafts. At `c >= 2` concurrent slots, grouped DSpark stays off (`m.dspark == null`) and slots fall back cleanly to `plainBatchedForward`. On streamed verify rounds, `EV-ZMSC` (`StqStream.clampVerifyTailOnMiss`, default on, `SUSHI_EV_ZMSC=0` to disable) clamps low-survival miss-heavy dead tail rows to an unused cached expert (`map[e] >= 0` absent from live rows `0..exact-1`), keeping live rows bit-exact with zero dead-tail SSD fills. Greedy text matches serial decode on `widthExact` layouts with expert-cache bias off; other layouts stay one row.
 
-Knobs: `SUSHI_DSV41_LOOKUP_MIN_MATCH` (4), `_WIDTH` (8, rows of a round), `_MAX_DRAFT` (7), `_MARGIN` (0.0, the gain a
-draft must beat), `_GLOBAL_TOKENS` (2000000, 0 = off; about 40 bytes a token), `_LOG_EVERY` (256 rounds, the
-`[lookup-spec]` line). Memory: the ring slack (layers x 16 rows x head_dim x 2 bytes, printed at load) plus the stage
-rings and verify buffers the DSpark state carries, and the index.
+Knobs: `SUSHI_LOOKUP_SPEC` (`0`/`1`, default `0`), `SUSHI_LOOKUP_WIDTH` (`2..16`, default `8` verify rows), `SUSHI_LOOKUP_GLOBAL_TOKENS` (default `0` = cross-request corpus off; opt-in token cap), `SUSHI_EV_ZMSC` (`0`/`1`, default `1`). Memory overhead is backbone ring slack (`layers * 16 * head_dim * 2` bytes) plus `verify_pend_*` buffers (no `st.ds` stage rings and zero global `.bss`).
 
 <a id="stq"></a>
 ## STQ packs

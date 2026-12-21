@@ -48,7 +48,7 @@ fn hostBytesOf(arr: A, dst: []u8) !void {
 /// Slots a restore point holds: per layer the window ring with the open pooling group, then the compressed and
 /// index rows; then one per DSpark stage window.
 pub fn slotCount(m: *const Model) usize {
-    return store_mod.slotCountFor(&m.cfg, m.dsState());
+    return store_mod.slotCountFor(&m.cfg, m.dspark != null);
 }
 
 /// The request's state at `st.n` as owned copies in `out` (`slotCount` nil slots); frees them on a failure.
@@ -205,10 +205,10 @@ fn restoreRows(r: *Rows, buf: A, sbuf: A, want: usize, s: S, on_engine: bool) !v
 /// Makes the request's state the restore point `slots` at position `n`, over the first `n` of the request's
 /// token ids (the Engram history). A failure leaves the state reset.
 pub fn restoreState(m: *Model, slots: []const Slot, n: usize, ids: []const u32) !void {
-    return restoreStateWithDspark(m, slots, m.dsState(), n, ids);
+    return restoreStateWithDspark(m, slots, m.dspark != null, n, ids);
 }
 
-/// Like `restoreState`, allowing checkpoints captured under the opposite `dspark` mode (`saved_has_ds != (m.dspark != null)`):
+/// Like `restoreState`, allowing checkpoints captured under any `(dspark, verify_slack)` combination:
 /// remaps live trunk window rows `[n - min(n, window), n)` across `window` <-> `window + ring_slack` and ignores/zeroes
 /// optional DSpark stage rings so trunk state is 100% bit-exact.
 pub fn restoreStateWithDspark(m: *Model, slots: []const Slot, saved_has_ds: bool, n: usize, ids: []const u32) !void {
@@ -221,14 +221,21 @@ pub fn restoreStateWithDspark(m: *Model, slots: []const Slot, saved_has_ds: bool
     errdefer dsv41_model.resetState(m);
     const st = if (m.onEngine()) blk: {
         const cur = try dsv41_model.ensureState(m);
-        try store_mod.emptyForRestore(cur, &m.cfg, m.act, m.dsState(), true, @max(n, cur.reach), s);
+        try store_mod.emptyForRestoreWith(cur, &m.cfg, m.act, m.dspark != null, m.hasVerifySlack(), true, @max(n, cur.reach), s);
         break :blk cur;
     } else blk: {
         dsv41_model.resetState(m);
         break :blk try dsv41_model.ensureState(m);
     };
     if (m.bound) |r| if (m.logits_fixed[0] != null) try m.makeRequestLogits(r);
-    const expected_win_cap = m.cfg.window + (if (saved_has_ds) store_mod.ring_slack else 0);
+    const expected_win_cap: usize = if (st.layers.len > 0) blk: {
+        const a0 = slots[0][0];
+        if (!present(a0)) return error.Dsv41CheckpointMismatch;
+        const w0 = dim(a0, 0);
+        if (w0 != m.cfg.window and w0 != m.cfg.window + store_mod.ring_slack) return error.Dsv41CheckpointMismatch;
+        if (saved_has_ds and w0 != m.cfg.window + store_mod.ring_slack) return error.Dsv41CheckpointMismatch;
+        break :blk w0;
+    } else m.cfg.window;
     for (st.layers, 0..) |*ls, li| {
         const a = slots[2 * li];
         const b = slots[2 * li + 1];
@@ -332,7 +339,7 @@ pub fn restoreBegin(m: *Model, pos: usize) !void {
     try moe_mod.pipeDrain(m.pipeCtx());
     if (!m.onEngine()) return error.Dsv41RestoreOffEngine;
     const st = try dsv41_model.ensureState(m);
-    try store_mod.emptyForRestore(st, &m.cfg, m.act, m.dsState(), true, pos, dsv41_model.stateStream(m));
+    try store_mod.emptyForRestoreWith(st, &m.cfg, m.act, m.dspark != null, m.hasVerifySlack(), true, pos, dsv41_model.stateStream(m));
     if (m.bound) |r| if (m.logits_fixed[0] != null) try m.makeRequestLogits(r);
 }
 
@@ -429,8 +436,8 @@ pub fn packState(gpa: std.mem.Allocator, m: *Model, st: *const State, scrub: boo
     return out.toOwnedSlice(gpa);
 }
 
-fn packedStateBytes(m: *const Model, st: *const State, pos: usize, has_ds: bool) usize {
-    const win_cap = m.cfg.window + (if (has_ds) store_mod.ring_slack else 0);
+fn packedStateBytes(m: *const Model, st: *const State, pos: usize, has_ds: bool, has_slack: bool) usize {
+    const win_cap = m.cfg.window + (if (has_ds or has_slack) store_mod.ring_slack else 0);
     const win_row_bytes: usize = m.cfg.head_dim * @as(usize, @intCast(@import("../tensor/core.zig").itemSize(m.act)));
     var total: usize = 0;
     for (st.layers, 0..) |*ls, li| {
@@ -473,17 +480,24 @@ pub fn unpackRestoredState(m: *Model, pos: usize, goal: usize, hist: []const u32
     defer owned.end();
     errdefer dsv41_model.resetState(m);
     const st = try dsv41_model.ensureState(m);
-    const dst_has_ds = m.dsState();
-    try store_mod.emptyForRestore(st, &m.cfg, m.act, dst_has_ds, true, @max(pos, goal), s);
+    const dst_has_ds = m.dspark != null;
+    const dst_has_slack = m.hasVerifySlack();
+    try store_mod.emptyForRestoreWith(st, &m.cfg, m.act, dst_has_ds, dst_has_slack, true, @max(pos, goal), s);
     if (m.bound) |r| if (m.logits_fixed[0] != null) try m.makeRequestLogits(r);
-    const same_len = packedStateBytes(m, st, pos, dst_has_ds);
-    const src_has_ds: bool = if (src.len == same_len)
-        dst_has_ds
-    else if (src.len == packedStateBytes(m, st, pos, !dst_has_ds))
-        !dst_has_ds
-    else
+    const SrcLayout = struct { has_ds: bool, has_slack: bool };
+    const src_layout: SrcLayout = blk: {
+        if (src.len == packedStateBytes(m, st, pos, dst_has_ds, dst_has_slack)) break :blk .{ .has_ds = dst_has_ds, .has_slack = dst_has_slack };
+        inline for ([_]SrcLayout{
+            .{ .has_ds = false, .has_slack = false },
+            .{ .has_ds = false, .has_slack = true },
+            .{ .has_ds = true, .has_slack = true },
+        }) |cand| {
+            if (src.len == packedStateBytes(m, st, pos, cand.has_ds, cand.has_slack)) break :blk cand;
+        }
         return error.Dsv41CheckpointMismatch;
-    const src_win_cap = m.cfg.window + (if (src_has_ds) store_mod.ring_slack else 0);
+    };
+    const src_has_ds = src_layout.has_ds;
+    const src_win_cap = m.cfg.window + (if (src_layout.has_ds or src_layout.has_slack) store_mod.ring_slack else 0);
     const win_row_bytes: usize = m.cfg.head_dim * @as(usize, @intCast(@import("../tensor/core.zig").itemSize(m.act)));
     const src_win_bytes = src_win_cap * win_row_bytes;
     var at: usize = 0;

@@ -322,6 +322,7 @@ pub fn SpecTraits(comptime HeadT: type, comptime CacheT: type) type {
 
         // Head-typed hooks.
         head_of: ?*const fn (*Trunk, bool, ?*anyopaque) ?HeadT = null,
+        lookup_only: ?*const fn (HeadT) bool = null,
         module_owned: ?*const fn (HeadT) bool = null,
         destroy_head: ?*const fn (HeadT, std.mem.Allocator) void = null,
         make_cache: ?*const fn (HeadT, std.mem.Allocator) anyerror!CacheT = null,

@@ -228,8 +228,8 @@ pub fn Rounds(comptime A: type) type {
             if (self.drafter_copy_rows) |r| rows = @min(rows, r);
             if (suspendedNarrowCap(self.xfm)) |vmax| rows = @min(rows, vmax);
             if (think_room) |r| rows = @min(rows, @max(@as(usize, 1), r));
-            const remaining = self.max_tokens -| self.completion_tokens;
-            const cap = @min(@min(drafts.len, @as(usize, remaining) -| 1), @min(rows -| 1, @as(usize, prm.max_draft)));
+            const rem_cap: usize = if (self.max_tokens > 0) @as(usize, self.max_tokens -| self.completion_tokens) -| 1 else drafts.len;
+            const cap = @min(@min(drafts.len, rem_cap), @min(rows -| 1, @as(usize, prm.max_draft)));
             if (cap == 0 or self.prompt_ids_owned.len + self.generated_ids.items.len < mtp_lookup.NGRAM - 1) return none;
             const idx = try self.ensureLookupIndex(allocator);
             if (idx.matchBest(t1, @intCast(cap))) |match| {
@@ -613,20 +613,21 @@ pub fn Rounds(comptime A: type) type {
                 (self.sampling.suppress_mask == null or self.ctx.allow_suppress) and
                 generate_mod.sameMaskHandle(self.sampling.suppress_mask, self.xfm.suppress_mask);
             defer self.ctx.argmax_only = prev_argmax;
+            const lookup_verify_active = lookup_mode and rows > 1 and !rows_masked;
             if (comptime @hasDecl(A, "beginLookupVerify")) {
-                if (lookup_mode and rows > 1 and !rows_masked) A.beginLookupVerify(xfm, rows, lookup_pick.surv[0..rows]);
+                if (lookup_verify_active) A.beginLookupVerify(xfm, rows, lookup_pick.surv[0..rows]);
             }
             var exact_rows: usize = rows;
             const logits = blk_lg: {
                 errdefer if (comptime @hasDecl(A, "endLookupVerify")) {
-                    _ = A.endLookupVerify(xfm, rows);
+                    if (lookup_verify_active) _ = A.endLookupVerify(xfm, rows);
                 };
                 const out_lg = if (comptime @hasDecl(A, "verifyPlain"))
                     if (next_plain) try A.verifyPlain(xfm, &self.ctx, ids_buf[0]) else try A.verify(xfm, &self.ctx, ids_buf[0..rows])
                 else
                     try A.verify(xfm, &self.ctx, ids_buf[0..rows]);
                 if (comptime @hasDecl(A, "endLookupVerify")) {
-                    if (lookup_mode and rows > 1 and !rows_masked) exact_rows = A.endLookupVerify(xfm, rows);
+                    if (lookup_verify_active) exact_rows = A.endLookupVerify(xfm, rows);
                 }
                 break :blk_lg out_lg;
             };
@@ -691,7 +692,7 @@ pub fn Rounds(comptime A: type) type {
                     if (self.drafter_timing) |c| c.verifyMs(@intCast(rows)) else ms(verify_ns)
                 else
                     ms(verify_ns);
-                if (lookup_mode and !epoch_moved) lookup_spec.observeRoundEx(lookup_pick, rows, exact_rows, accepted, draft_ms + verify_ms);
+                if (lookup_mode and self.spec_cost_solo and !epoch_moved) lookup_spec.observeRoundEx(lookup_pick, rows, exact_rows, accepted, draft_ms + verify_ms);
                 if (epoch_moved) {
                     if (!copy_round and block != null) {
                         policy.observeGroupedRound(conf_buf[0..stage_conf_len], @intCast(rows), accepted);

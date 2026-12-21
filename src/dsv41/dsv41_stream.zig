@@ -234,7 +234,7 @@ pub const StqStream = struct {
     slots: std.ArrayList(i32) = .empty,
     /// The flat positions of a settle's picks that left the slot the queued chain read.
     bad: std.ArrayList(u32) = .empty,
-    /// `EV-ZMSC` active single-request lookup verify state (`SUSHI_DSV41_EV_ZMSC=0` disables).
+    /// `EV-ZMSC` active single-request lookup verify state (`SUSHI_EV_ZMSC=0` disables).
     verify_active: bool = false,
     verify_rows: usize = 1,
     verify_exact_rows: usize = 1,
@@ -249,12 +249,14 @@ pub const StqStream = struct {
     }
 
     var ev_zmsc_cache: std.atomic.Value(u8) = .init(0);
+    const ev_zmsc_surv: f32 = 0.22;
+    const ev_zmsc_miss: usize = 2;
 
     pub fn evZmscOn() bool {
         const cached = ev_zmsc_cache.load(.monotonic);
         if (cached != 0) return cached == 2;
         const on = blk: {
-            const raw = std.c.getenv("SUSHI_DSV41_EV_ZMSC") orelse break :blk true;
+            const raw = std.c.getenv("SUSHI_EV_ZMSC") orelse break :blk true;
             const s = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
             break :blk !(std.mem.eql(u8, s, "0") or std.ascii.eqlIgnoreCase(s, "off") or std.ascii.eqlIgnoreCase(s, "false"));
         };
@@ -277,37 +279,6 @@ pub const StqStream = struct {
         @memcpy(self.verify_row_surv[0..n], surv[0..n]);
     }
 
-    var ev_zmsc_surv_bits: std.atomic.Value(u32) = .init(0);
-    var ev_zmsc_miss_cached: std.atomic.Value(u32) = .init(0);
-
-    pub fn evZmscSurv() f32 {
-        const b = ev_zmsc_surv_bits.load(.monotonic);
-        if (b != 0) return @bitCast(b);
-        var val: f32 = 0.22;
-        if (std.c.getenv("SUSHI_DSV41_EV_ZMSC_SURV")) |raw| {
-            const s = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
-            if (std.fmt.parseFloat(f32, s)) |v| {
-                if (std.math.isFinite(v) and v > 0.0 and v <= 1.0) val = v;
-            } else |_| {}
-        }
-        ev_zmsc_surv_bits.store(@bitCast(val), .monotonic);
-        return val;
-    }
-
-    pub fn evZmscMiss() usize {
-        const c = ev_zmsc_miss_cached.load(.monotonic);
-        if (c != 0) return c;
-        var val: u32 = 2;
-        if (std.c.getenv("SUSHI_DSV41_EV_ZMSC_MISS")) |raw| {
-            const s = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
-            if (std.fmt.parseInt(u32, s, 10)) |v| {
-                if (v >= 1 and v <= 8) val = v;
-            } else |_| {}
-        }
-        ev_zmsc_miss_cached.store(val, .monotonic);
-        return val;
-    }
-
     pub fn endVerifyRows(self: *StqStream) usize {
         const exact = if (self.verify_active) self.verify_exact_rows else self.verify_rows;
         if (self.verify_active and exact < self.verify_rows) {
@@ -318,8 +289,8 @@ pub const StqStream = struct {
                     self.ev_zmsc_clamped_layers,
                     self.verify_rows,
                     exact,
-                    evZmscSurv(),
-                    evZmscMiss(),
+                    ev_zmsc_surv,
+                    ev_zmsc_miss,
                 });
             }
         }
@@ -327,43 +298,80 @@ pub const StqStream = struct {
         return @max(@as(usize, 1), exact);
     }
 
-    /// Evaluates Confidence-Gated Causal Tail-Clamping (`EV-ZMSC`) on a layer that missed `tryConfirmSpecHit`:
-    /// only clamps speculative tail rows `r >= 1` when cumulative survival `surv[r] < evZmscSurv()` AND row `r` introduces
-    /// `>= evZmscMiss()` distinct uncached experts not already demanded by rows `0..r-1`. Overwrites dead tail picks
-    /// `host[exact_rows * k ..]` with an already-demanded pick from `host[0 .. exact_rows * k]` so tensor shapes and
-    /// `GroupCache` last-occurrence LRU order of live rows stay 100% unchanged.
+    /// Scans `map` for a cached (`map[e] >= 0`) expert that does NOT appear anywhere in `live_picks`.
+    /// Using an unused cached expert to pad dead tail rows guarantees zero multiplicity inflation on any live
+    /// row (preserving EXL3 `p1PreparedArm` K-tile bit-exactness) and zero new SSD misses / redo entries.
+    fn findCachedUnusedExpert(live_picks: []const u16, map: []const i32) ?u16 {
+        const limit = @min(map.len, std.math.maxInt(u16) + 1);
+        for (0..limit) |e| {
+            if (map[e] < 0) continue;
+            const eid: u16 = @intCast(e);
+            if (std.mem.indexOfScalar(u16, live_picks, eid) == null) return eid;
+        }
+        return null;
+    }
+
+    /// Evaluates Confidence-Gated Causal Tail-Clamping (`EV-ZMSC`) on a layer with cache misses:
+    /// clamps speculative tail rows `r >= 1` when cumulative survival `surv[r] < ev_zmsc_surv` AND row `r` introduces
+    /// `>= ev_zmsc_miss` distinct uncached experts not already demanded by rows `0..r-1`. Overwrites dead tail picks
+    /// `host[exact * k ..]` with a cached expert absent from `host[0 .. exact * k]` so live rows stay mathematically
+    /// bit-exact and zero dead-tail SSD fills or redo projections occur. Skips clamping cleanly if no cached unused
+    /// expert exists in `map`.
     fn clampVerifyTailOnMiss(self: *StqStream, host: []u16, k: usize, map: []const i32) void {
         if (!self.verify_active or k == 0) return;
         const total_rows = host.len / k;
-        if (total_rows <= 1 or total_rows != self.verify_rows) return;
-        const surv_thresh = evZmscSurv();
-        const miss_thresh = evZmscMiss();
+        if (total_rows <= 1 or total_rows != self.verify_rows or host.len != total_rows * k) return;
         var exact = @min(self.verify_exact_rows, total_rows);
         if (exact > 1) {
             var r: usize = 1;
             while (r < exact) : (r += 1) {
-                if (self.verify_row_surv[r] >= surv_thresh) continue;
+                if (self.verify_row_surv[r] >= ev_zmsc_surv) continue;
                 var new_misses: usize = 0;
                 const row_picks = host[r * k .. (r + 1) * k];
                 for (row_picks, 0..) |e, j| {
                     if (e < map.len and map[e] >= 0) continue;
-                    // Skip duplicates within the same row or already missed in earlier live rows `0..r-1`.
                     if (std.mem.indexOfScalar(u16, row_picks[0..j], e) != null) continue;
                     if (std.mem.indexOfScalar(u16, host[0 .. r * k], e) != null) continue;
                     new_misses += 1;
                 }
-                if (new_misses >= miss_thresh) {
+                if (new_misses >= ev_zmsc_miss) {
                     exact = r;
-                    self.verify_exact_rows = r;
                     break;
                 }
             }
         }
         if (exact < total_rows) {
+            const fill_expert = findCachedUnusedExpert(host[0 .. exact * k], map) orelse return;
+            self.verify_exact_rows = exact;
             self.ev_zmsc_clamped_layers += 1;
-            const fill_expert = host[exact * k - 1];
             @memset(host[exact * k .. total_rows * k], fill_expert);
         }
+    }
+
+    /// Zero-alloc cache-map snapshot for `applyScored` (replay/cooldown layers that skip `queueOpaque`/`settleOpaque`),
+    /// so dead tail rows `exact..rows-1` never demand-fill uncached experts via `beginDecodeOverlap`/`prepareHost`.
+    fn clampVerifyTailForLayer(self: *StqStream, layer: usize, host: []u16, k: usize) void {
+        if (!self.verify_active or layer >= self.engine.layers.len) return;
+        const st = &self.engine.layers[layer];
+        if (!st.active or st.borrowed) return;
+        const gl = st.grouped orelse return;
+        const n_exp = gl.expertCount();
+        var map_stack: [1024]i32 = undefined;
+        if (n_exp == 0 or n_exp > map_stack.len) return;
+        self.engine.prefetchDetachForEncode(@intCast(layer));
+        const map = map_stack[0..n_exp];
+        @memset(map, -1);
+        for (0..gl.groups.count) |g| {
+            const cache = &gl.caches[g];
+            const base = gl.groups.base[g];
+            for (cache.expert_to_slot, 0..) |raw, local| {
+                const e = base + local;
+                if (e < map.len and raw >= 0 and cache.ready[@intCast(raw)]) {
+                    map[e] = @as(i32, @intCast(gl.slot_base[g])) + raw;
+                }
+            }
+        }
+        self.clampVerifyTailOnMiss(host, k, map);
     }
 
     fn fillPicks(self: *StqStream, gpa: std.mem.Allocator, ids: []const i32) ![]u16 {
@@ -388,8 +396,6 @@ pub const StqStream = struct {
         return host;
     }
 
-    /// `SUSHI_DSV41_ROUTE_DUMP`: logs the picks as the host read them; the first decode forward after a prefill also
-    /// snapshots the layer caches (before this route resolves, so it is the state the prefill left).
     fn fillSlots(self: *StqStream, gpa: std.mem.Allocator, remapped: []const u16) ![]i32 {
         const slots = try scratch(i32, &self.slots, gpa, remapped.len);
         var i: usize = 0;
@@ -964,6 +970,10 @@ pub const StqStream = struct {
         if (scores) |sv| {
             const svals = if (wide) try sc_mod.hostResultF32(sv) else try sc_mod.hostResultF32Async(sv);
             if (!dry) _ = try self.engine.swapGroupedMisses(@intCast(layer), host, svals, tolerance, @intCast(mlx.getShape(idx)[1]));
+        }
+        if (!dry and !wide and self.verify_active) {
+            const k_top: usize = @intCast(mlx.getShape(idx)[1]);
+            self.clampVerifyTailForLayer(layer, host, k_top);
         }
         const on_engine = mlx.engine.isStream(sc.s);
         const can_overlap = !wide and self.overlap and shared == .layer and shared.layer.expand == null and !w_mod.sharedLora(shared.layer.ly) and host.len > 1 and self.engine.canDecodeOverlap(@intCast(layer));
@@ -4471,4 +4481,50 @@ test "S9/S9b StqStream.fillPicks and fillSlots: SIMD @Vector(8) matches scalar r
             }
         }
     }
+}
+
+test "dsv41 stream: EV-ZMSC clampVerifyTailOnMiss pads dead tail with cached unused expert, stays bit-exact on live rows, and skips if none exist" {
+    var cfg: Config = .{ .experts = 8 };
+    var stq: StqStream = .{ .engine = undefined, .cfg = &cfg };
+
+    // 4 verify rows, k=2. Row 0..1 high survival; row 2 has surv=0.10 (< 0.22) and 2 new misses (experts 5, 6).
+    // Map: experts 0, 1, 2, 7 are cached (map >= 0); experts 3, 4, 5, 6 are misses (-1).
+    // Live rows 0..1 use {0, 1, 2, 3} -> expert 3 is a live miss! Unused cached expert MUST be 7 (NOT 3, NOT 2).
+    const map = [_]i32{ 10, 11, 12, -1, -1, -1, -1, 17 };
+    var host = [_]u16{
+        0, 1, // row 0 (live, hits)
+        2, 3, // row 1 (live, expert 3 is a miss)
+        5, 6, // row 2 (low surv, 2 new misses -> clamp point exact = 2)
+        4, 5, // row 3 (dead tail)
+    };
+    const live_before: [4]u16 = host[0..4].*;
+    stq.beginVerifyRows(4, &.{ 1.0, 0.80, 0.10, 0.05 });
+    stq.clampVerifyTailOnMiss(&host, 2, &map);
+
+    try testing.expectEqual(@as(usize, 2), stq.verify_exact_rows);
+    try testing.expectEqual(@as(u64, 1), stq.ev_zmsc_clamped_layers);
+    // Live rows 0..1 are bit-identical and untouched.
+    try testing.expectEqualSlices(u16, &live_before, host[0..4]);
+    // Dead tail rows 2..3 are filled with cached unused expert 7 (map[7] >= 0, absent from live rows 0..1).
+    for (host[4..8]) |e| {
+        try testing.expectEqual(@as(u16, 7), e);
+        try testing.expect(map[e] >= 0);
+        try testing.expect(std.mem.indexOfScalar(u16, host[0..4], e) == null);
+    }
+
+    // Extreme tiny-cache case: every cached expert already appears in live rows 0..1 -> skip clamping cleanly.
+    const full_live_map = [_]i32{ 10, 11, 12, -1, -1, -1, -1, -1 };
+    var host2 = [_]u16{
+        0, 1,
+        2, 3,
+        5, 6,
+        4, 5,
+    };
+    const orig2 = host2;
+    const layers_before = stq.ev_zmsc_clamped_layers;
+    stq.beginVerifyRows(4, &.{ 1.0, 0.80, 0.10, 0.05 });
+    stq.clampVerifyTailOnMiss(&host2, 2, &full_live_map);
+    try testing.expectEqual(@as(usize, 4), stq.verify_exact_rows);
+    try testing.expectEqual(layers_before, stq.ev_zmsc_clamped_layers);
+    try testing.expectEqualSlices(u16, &orig2, &host2);
 }

@@ -8002,8 +8002,9 @@ test "dsv41 generator: head-less lookup rounds keep greedy text the serial decod
     }
     try testing.expectEqual(@as(usize, want), serial.items.len);
 
-    // From here the stages are hidden: the load is `--no-mtp` with `SUSHI_DSV41_LOOKUP_SPEC=1`, the state is made DSpark's
-    // (ring slack) and the rounds draft from lookups alone. The state is rebuilt in that shape by `resetCache`.
+    // From here the stages are hidden: the load is `--no-mtp` with `SUSHI_LOOKUP_SPEC=1`, the backbone rings carry
+    // verify rollback slack (`hasVerifySlack`) with zero `st.ds` stage rings, and rounds draft from lookups alone.
+    const lookup_spec = @import("../lookup_spec.zig");
     const head = m.dspark;
     try testing.expect(head != null);
     m.dspark = null;
@@ -8011,15 +8012,19 @@ test "dsv41 generator: head-less lookup rounds keep greedy text the serial decod
     defer {
         m.dspark = head;
         m.lookup_spec = false;
+        lookup_spec.resetForTest();
         xfm.resetCache() catch {};
     }
-    try testing.expect(m.dsState());
+    try testing.expect(m.hasVerifySlack());
     try testing.expect(dsv41_drafter.headOf(xfm, false, null) != null);
-    const prm = @import("../lookup_spec.zig").params();
+    lookup_spec.resetForTest();
+    const prm = lookup_spec.params();
 
-    // One-row rounds with no head: the plain round of a lookup load is the serial decode, byte for byte.
+    // One-row rounds with no head: the plain round of a lookup load is the serial decode, byte for byte,
+    // and the rebuilt state holds zero `st.ds` stage rings.
     {
         try xfm.resetCache();
+        try testing.expectEqual(@as(usize, 0), (try @import("dsv41_model.zig").ensureState(m)).ds.len);
         var gen = try prefill_job.initWithOptions(io, a, xfm, &tok, prompt, want, greedy, &.{}, .{ .drafter_enabled = true });
         defer gen.deinit(a);
         try testing.expect(gen.drafter_on);
@@ -8035,8 +8040,9 @@ test "dsv41 generator: head-less lookup rounds keep greedy text the serial decod
 
     // Lookup rounds: the context is the prompt, the output the model is about to write, and the prompt again, so the
     // generated tail matches the output's start. `spoil` makes every n-th copied token wrong: a verify that keeps a prefix of
-    // its rows and rolls the rest back, at every width up to the cap. The last case has no context of its own (`no_ctx`):
-    // the earlier requests' outputs (published at `deinit`) are the only source, the cross-request index.
+    // its rows and rolls the rest back, at every width up to the cap. The last case opts in to `global_tokens` and has no
+    // context of its own (`no_ctx`): earlier requests' outputs (published at `deinit`) supply the cross-request index.
+    lookup_spec.resetForTestWith(.{ .global_tokens = 4096 });
     const Case = struct { spoil: usize, no_ctx: bool = false };
     for ([_]Case{
         .{ .spoil = 0 },
@@ -8076,5 +8082,61 @@ test "dsv41 generator: head-less lookup rounds keep greedy text the serial decod
         if (case.spoil == 0 and !case.no_ctx) try testing.expect(st.copy_rounds > 0 and st.copy_accepted == st.copy_drafted);
         // No round is wider than the policy's cap, and none carries more than `max_draft` drafts.
         if (prm.width_cap + 1 < st.rows_hist.len) for (st.rows_hist[prm.width_cap + 1 ..]) |n| try testing.expectEqual(@as(u32, 0), n);
+    }
+
+    // Cross-mode prefix checkpoint: capture under `--no-mtp + lookup_spec` (main KV rings only, zero `st.ds` slots)
+    // and restore cleanly onto BOTH plain `--no-mtp` (remapping `window + ring_slack -> window`) and `--mtp` (`st.ds`
+    // zeroed) with identical next-token continuation, plus TP pack/unpack round-trip across modes.
+    {
+        const dsv41_model = @import("dsv41_model.zig");
+        try xfm.resetCache();
+        const pref = try dsv41_model.extend(m, prompt, .last);
+        defer _ = mlx.mlx_array_free(pref);
+        try mlx.check(mlx.mlx_array_eval(pref));
+        const st_lookup = try dsv41_model.ensureState(m);
+        try testing.expectEqual(@as(usize, 0), st_lookup.ds.len);
+        try testing.expectEqual(@as(usize, m.cfg.window + dsv41_config.ring_slack), st_lookup.layers[0].win.cap);
+        try testing.expectEqual(@as(usize, 2 * m.cfg.layers), dsv41_snapshot.slotCount(m));
+
+        var cp = try dsv41_prefix.capture(a, m, prompt.len);
+        defer cp.deinit(a);
+        try testing.expectEqual(@as(usize, 4 * m.cfg.layers), cp.layers.len);
+
+        const packed_lookup = try dsv41_snapshot.packRestoredState(a, m, st_lookup);
+        defer a.free(packed_lookup);
+        const hist_copy = try a.dupe(u32, st_lookup.hist.items);
+        defer a.free(hist_copy);
+
+        // 1. Restore onto plain `--no-mtp` (`dspark == null, lookup_spec == false`).
+        m.dspark = null;
+        m.lookup_spec = false;
+        try xfm.resetCache();
+        try dsv41_prefix.restore(m, &cp, prompt);
+        const st_plain = try dsv41_model.ensureState(m);
+        try testing.expectEqual(@as(usize, 0), st_plain.ds.len);
+        try testing.expectEqual(@as(usize, m.cfg.window), st_plain.layers[0].win.cap);
+        const next_plain = try dsv41_model.extend(m, &.{serial.items[0]}, .last);
+        defer _ = mlx.mlx_array_free(next_plain);
+        try mlx.check(mlx.mlx_array_eval(next_plain));
+        // TP pack/unpack from lookup_spec -> plain `--no-mtp`.
+        try dsv41_snapshot.unpackRestoredState(m, prompt.len, prompt.len, hist_copy, packed_lookup);
+
+        // 2. Restore onto `--mtp` (`dspark != null, lookup_spec == false`).
+        m.dspark = head;
+        m.lookup_spec = false;
+        try xfm.resetCache();
+        try dsv41_prefix.restore(m, &cp, prompt);
+        const st_mtp = try dsv41_model.ensureState(m);
+        try testing.expectEqual(@as(usize, m.cfg.n_mtp), st_mtp.ds.len);
+        try testing.expectEqual(@as(usize, m.cfg.window + dsv41_config.ring_slack), st_mtp.layers[0].win.cap);
+        const next_mtp = try dsv41_model.extend(m, &.{serial.items[0]}, .last);
+        defer _ = mlx.mlx_array_free(next_mtp);
+        try mlx.check(mlx.mlx_array_eval(next_mtp));
+        // TP pack/unpack from lookup_spec -> `--mtp`.
+        try dsv41_snapshot.unpackRestoredState(m, prompt.len, prompt.len, hist_copy, packed_lookup);
+
+        // Restore lookup_spec state for defer cleanup.
+        m.dspark = null;
+        m.lookup_spec = true;
     }
 }

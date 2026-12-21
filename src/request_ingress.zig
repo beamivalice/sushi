@@ -17,7 +17,6 @@ const generation_stream = @import("generation_stream.zig");
 const http = @import("http.zig");
 const http_conn = @import("http_conn.zig");
 const log = @import("log.zig");
-const lookup_spec = @import("lookup_spec.zig");
 const model_mod = @import("model.zig");
 const model_registry_mod = @import("model_registry.zig");
 const prefill_plan = @import("prefill_plan.zig");
@@ -148,10 +147,10 @@ pub fn resolveSpecFlags(
     req_batch_mtp: ?bool,
 ) SpecFlags {
     const drafter = req_drafter orelse (lm.dflash != null);
-    // A head-less lookup load (`lookup_spec.zig`: `--no-mtp` + SUSHI_DSV41_LOOKUP_SPEC=1) has a drafter handle and no head
-    // weights, so the streamed-head default (`defaultEnableMtpForStreaming`, off unless forced) does not apply: its verify
-    // rounds run unless the request turns them off.
-    const lookup_only = lm.mtp != null and !config.drafterOn() and lookup_spec.requested();
+    // A head-less lookup load (`lookup_spec.zig`: `--no-mtp` + `SUSHI_LOOKUP_SPEC=1`) has a lookup-only drafter handle
+    // and no stage/head weights, so its verify rounds run unless the request turns them off. Querying the handle
+    // (`head.isLookupOnly()`) ensures non-lookup architectures are never affected by the env flag.
+    const lookup_only = if (lm.mtp) |head| head.isLookupOnly() else false;
     const mtp = req_mtp orelse (lookup_only or request_admission.defaultEnableMtpForStreaming(
         lm.mtp != null,
         config.isMoe(),
@@ -822,4 +821,53 @@ test "ablation ingress emits the selected profile on SSE and JSON, including zer
         const expected = try std.fmt.bufPrint(&header, "X-Ablation: profile=axis; strength={s}; hash=000000000000002a\r\n", .{strength});
         try testing.expectEqual(@as(usize, 1), std.mem.count(u8, wire.read(&buf), expected));
     };
+}
+
+test "resolveSpecFlags: lookup_only activates only on lookup-only handles and never leaks across other streamed MoE archs" {
+    const arch_drafter = @import("arch/drafter.zig");
+    const arch_reg = @import("arch/registry.zig");
+    // Any non-dsv41 drafter handle (e.g. qwen4/mimo2) reports isLookupOnly() == false, so streamed MoE --no-mtp stays off.
+    if (comptime arch_drafter.Drafter.has("mimo2")) {
+        var cfg: model_mod.ModelConfig = .{
+            .model_type = "mimo_v2_flash",
+            .expert_streaming = true,
+            .stream_mtp_head = false,
+            .num_experts = 256,
+        };
+        const dummy_head: @FieldType(@FieldType(arch_drafter.Drafter, "u"), "mimo2") = undefined;
+        var lm: LoadedModel = undefined;
+        lm.config = &cfg;
+        lm.handle = null;
+        lm.dflash = null;
+        lm.mtp = arch_drafter.Drafter.of("mimo2", dummy_head);
+        try testing.expect(!lm.mtp.?.isLookupOnly());
+        const flags = resolveSpecFlags(&cfg, &lm, null, null, null);
+        try testing.expect(!flags.enable_mtp);
+    }
+    if (comptime @hasField(arch_reg.Tag, "dsv41") and arch_drafter.Drafter.has("dsv41")) {
+        const dsv41_model = @import("dsv41/dsv41_model.zig");
+        var cfg: model_mod.ModelConfig = .{
+            .model_type = "deepseek_v41",
+            .expert_streaming = true,
+            .stream_mtp_head = false,
+            .num_experts = 384,
+        };
+        var m: dsv41_model.Model = undefined;
+        m.dspark = null;
+        m.lookup_spec = true;
+        var xfm: @import("trunk.zig").Trunk = undefined;
+        xfm.arch_state = .{};
+        xfm.arch_state.dsv41.model = &m;
+        var lm: LoadedModel = undefined;
+        lm.config = &cfg;
+        lm.handle = null;
+        lm.dflash = null;
+        lm.mtp = arch_drafter.Drafter.of("dsv41", &xfm);
+        try testing.expect(lm.mtp.?.isLookupOnly());
+        const flags = resolveSpecFlags(&cfg, &lm, null, null, null);
+        try testing.expect(flags.enable_mtp);
+        // Explicit request override `enable_mtp: false` still wins.
+        const off = resolveSpecFlags(&cfg, &lm, null, false, null);
+        try testing.expect(!off.enable_mtp);
+    }
 }

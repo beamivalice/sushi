@@ -302,8 +302,9 @@ pub const Model = struct {
     /// A DSpark round's trunk linears give a row the same bytes at every verify width, a one-row round included, so greedy
     /// text does not depend on the round mix (`SUSHI_DSV41_DSPARK_EXACT=0` takes the faster arms, which sum by width).
     dspark_exact: bool = true,
-    /// Head-less lookup speculation (`lookup_spec.zig`, `--no-mtp` with `SUSHI_DSV41_LOOKUP_SPEC=1`): verify rounds from
-    /// lookups, no DSpark stages. The state, the plans and the bills are DSpark's (`dsState`) so a verify rolls back.
+    /// Head-less lookup speculation (`lookup_spec.zig`, `--no-mtp` with `SUSHI_LOOKUP_SPEC=1`): verify rounds from
+    /// lookups, no DSpark stages. Backbone window rings carry `ring_slack` (`hasVerifySlack`) so verify rolls back,
+    /// while `st.ds` and `verify_mh` stay unallocated (`dspark == null`).
     lookup_spec: bool = false,
     /// The load joins requests as rows of one decode forward (`extendRows`), so a one-row step takes the exact arm.
     serves_rows: bool = false,
@@ -430,13 +431,14 @@ pub const Model = struct {
     /// Test hook: records every logical visit index executed by `passLayer`.
     visits_built: if (builtin.is_test) ?*std.ArrayList(usize) else void = if (builtin.is_test) null else {},
 
-    /// Is this load's state made for verify rounds: the window rings carry `ring_slack` rows, the state its stage rings and
-    /// fixed verify buffers? With DSpark's stages, or with the head-less lookup rounds that need the same rollback.
-    pub fn dsState(self: *const Model) bool {
+    /// Does this load's state carry verify rollback slack (`ring_slack` rows on backbone rings and `verify_pend_*`)?
+    /// True for both DSpark stages and head-less lookup speculation. Stage rings (`st.ds`), `verify_mh`, and
+    /// `PassFixed.targets` are gated on `m.dspark != null` alone.
+    pub fn hasVerifySlack(self: *const Model) bool {
         return self.dspark != null or self.lookup_spec;
     }
 
-    /// Are the stages themselves loaded and drafting? What reads a stage's weights or window asks this, not `dsState`.
+    /// Are the stages themselves loaded and drafting? What reads a stage's weights or window asks this, not `hasVerifySlack`.
     pub fn drafting(self: *const Model, st: *const State) bool {
         return self.dspark != null and st.ds.len > 0;
     }
@@ -469,13 +471,13 @@ pub const Model = struct {
     pub fn rowsOf(self: *const Model, kind: Forward) exl3.project_rows.Mode {
         return switch (kind) {
             .prefill => .{},
-            .step => .{ .exact = (self.dsState() and self.dspark_exact) or self.serves_rows, .lm_head_nax_all = self.dsState() },
-            .verify => .{ .exact = self.dspark_exact, .wide = true, .lm_head_nax_all = self.dsState() },
+            .step => .{ .exact = (self.hasVerifySlack() and self.dspark_exact) or self.serves_rows, .lm_head_nax_all = self.hasVerifySlack() },
+            .verify => .{ .exact = self.dspark_exact, .wide = true, .lm_head_nax_all = self.hasVerifySlack() },
             .rows => .{
                 .exact = true,
                 .wide = true,
                 .lm_head_nax = self.rows_lm_head_nax orelse !self.dspark_exact,
-                .lm_head_nax_all = self.dsState(),
+                .lm_head_nax_all = self.hasVerifySlack(),
                 .i8_row32 = !w_mod.exact_matmul,
             },
         };
@@ -921,7 +923,7 @@ pub const Model = struct {
         errdefer self.gpa.destroy(pf);
         var scratch_cfg = self.cfg;
         if (self.adaptive_modes) |modes| scratch_cfg.moe_inter = modes.full_inter;
-        pf.* = try store_mod.PassFixed.initWithSlots(&scratch_cfg, self.act, self.dsState(), has_spec, self.hash != null, engram_cols, n_slots, reach, stateStream(self));
+        pf.* = try store_mod.PassFixed.initWithSlots(&scratch_cfg, self.act, self.dspark != null, has_spec, self.hash != null, engram_cols, n_slots, reach, stateStream(self));
         errdefer pf.deinit();
         if (self.loop) |lp| {
             const need_coda = lp.needsCodaSelection(&self.cfg);
@@ -1245,9 +1247,10 @@ pub fn newState(m: *const Model) !State {
     const c = &m.cfg;
     var st: State = .{ .gpa = m.gpa, .id = 0, .layers = &.{}, .ds = &.{}, .offload_rt = m.kv_offload };
     errdefer st.deinit();
-    // With DSpark on, the rings hold the rows of a verify chunk beyond the window, so a rejected row never
-    // overwrites a row a later query still reads.
-    const slack: usize = if (m.dsState()) cfg_mod.ring_slack else 0;
+    // With DSpark or head-less lookup speculation on, the rings hold the rows of a verify chunk beyond the window,
+    // so a rejected row never overwrites a row a later query still reads.
+    const slack: usize = if (m.hasVerifySlack()) cfg_mod.ring_slack else 0;
+    st.verify_slack = m.hasVerifySlack();
     // The rings are made where the forwards write them: a ring of MLX's would be copied or written in place by the
     // engine's first step, by whether MLX had finished making it.
     const s = stateStream(m);
@@ -1271,7 +1274,7 @@ pub fn newState(m: *const Model) !State {
         break :blk layers;
     };
     st.ds = blk: {
-        if (!m.dsState()) break :blk &.{};
+        if (m.dspark == null) break :blk &.{};
         const ds = try m.gpa.alloc(Ring, c.n_mtp);
         var rings: usize = 0;
         errdefer {
@@ -1741,7 +1744,7 @@ pub fn liveSlot(m: *Model) !*?State {
 /// between requests so forwards make zero state allocations).
 pub fn reserveFor(m: *Model, reach: usize) !void {
     const st = try ensureState(m);
-    try store_mod.reserveState(st, &m.cfg, m.act, m.dsState(), m.onEngine(), reach, stateStream(m));
+    try store_mod.reserveStateWith(st, &m.cfg, m.act, m.dspark != null, m.hasVerifySlack(), m.onEngine(), reach, stateStream(m));
     if (m.bound) |r| if (m.logits_fixed[0] != null) try m.makeRequestLogits(r);
 }
 
@@ -1755,7 +1758,7 @@ pub fn reserveNew(m: *Model, reach: usize) !void {
 pub fn prepareUnboundForward(m: *Model, n: usize) !void {
     const st = try ensureState(m);
     const s = stateStream(m);
-    if (m.onEngine()) try store_mod.ensureFixedOwners(st, &m.cfg, m.act, m.dsState(), s);
+    if (m.onEngine()) try store_mod.ensureFixedOwnersWith(st, &m.cfg, m.act, m.dspark != null, m.hasVerifySlack(), s);
     for (st.layers, 0..) |*ls, li| {
         const r = m.layers[li].ratio;
         if (r == 0) continue;
@@ -1791,7 +1794,7 @@ pub fn bindRequest(m: *Model, end: usize, fresh: bool) !void {
     const st = try ensureState(m);
     st.bound_fresh = fresh;
     if (m.onEngine()) {
-        try store_mod.reserveState(st, &m.cfg, m.act, m.dsState(), true, end, stateStream(m));
+        try store_mod.reserveStateWith(st, &m.cfg, m.act, m.dspark != null, m.hasVerifySlack(), true, end, stateStream(m));
         if (m.bound) |r| if (m.logits_fixed[0] != null) try m.makeRequestLogits(r);
         return;
     }
@@ -1927,7 +1930,7 @@ pub fn setIndexNax(m: *Model) !void {
 
 pub fn setDsparkExact(m: *Model, on: bool) void {
     m.dspark_exact = on;
-    if (m.dspark != null and !on) log.info("[dsv41] DSpark rounds sum by width (SUSHI_DSV41_DSPARK_EXACT=0): greedy text may differ with the round mix\n", .{});
+    if (m.hasVerifySlack() and !on) log.info("[dsv41] verify rounds sum by width (SUSHI_DSV41_DSPARK_EXACT=0): greedy text may differ with the round mix\n", .{});
 }
 
 // ── single-request pass & forward ────────────────────────────────────────
