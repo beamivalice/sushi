@@ -312,7 +312,10 @@ pub fn archWarmMarker(
     d.addInt("spill pools", @intFromBool(m.cfg.spill_pools));
     if (m.cfg.non_bos_mask.has_any) d.addInt("non bos guard", 1);
     d.addInt("lent routes", @intFromBool(if (stq) |st| st.engine.borrow_from < st.engine.layers.len else false));
-    if (m.fused) d.add("hc expand", @tagName(@import("dsv41_kernels.zig").hcExpandMode()));
+    const dsv41_kernels = @import("dsv41_kernels.zig");
+    if (m.fused) d.add("hc expand", @tagName(dsv41_kernels.hcExpandMode()));
+    if (dsv41_kernels.attnSmatOn()) d.addInt("attn smat", 1);
+    if (dsv41_kernels.indexSmatOn()) d.addInt("index smat", 1);
     d.addInt("wide arms", if (m.cfg.wide_arms) |wa|
         (@as(u64, @intFromBool(wa.expand_fused)) | (@as(u64, @intFromBool(wa.engram_fused)) << 1) | (@as(u64, @intFromBool(wa.grouped_heads)) << 2))
     else
@@ -588,6 +591,24 @@ test "dsv41 arch: archWarmMarker distinguishes prefill width, joined rows, visio
     var m_guard = m;
     m_guard.cfg.non_bos_mask = config_file.NonBosMask.builtin1214();
     try std.testing.expect(!std.mem.eql(u8, &base, &archWarmMarker(scope, &cfg, &m_guard, null, null, 2048)));
+    {
+        const dsv41_kernels = @import("dsv41_kernels.zig");
+        const prev_attn = dsv41_kernels.attn_smat_override;
+        const prev_idx = dsv41_kernels.index_smat_override;
+        defer {
+            dsv41_kernels.attn_smat_override = prev_attn;
+            dsv41_kernels.index_smat_override = prev_idx;
+        }
+        dsv41_kernels.attn_smat_override = true;
+        dsv41_kernels.index_smat_override = false;
+        const mk_attn = archWarmMarker(scope, &cfg, &m, null, null, 2048);
+        try std.testing.expect(!std.mem.eql(u8, &base, &mk_attn));
+        dsv41_kernels.attn_smat_override = false;
+        dsv41_kernels.index_smat_override = true;
+        const mk_idx = archWarmMarker(scope, &cfg, &m, null, null, 2048);
+        try std.testing.expect(!std.mem.eql(u8, &base, &mk_idx));
+        try std.testing.expect(!std.mem.eql(u8, &mk_attn, &mk_idx));
+    }
 }
 
 test "dsv41 arch: residentExtra keeps the Auto Engram bill stable across --memory-budget-gb on 256/512 GiB Macs" {

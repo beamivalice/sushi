@@ -648,6 +648,19 @@ fn warmOwnBlocks(m: *Model, t1: u32) !void {
         break :blk try dsv41_model.extend(m, ctx, .last);
     };
     try warmRun(chunk);
+    // Warm matrix gather `RB=1/2` PSOs (`dsv41_index_scores_{nax,smat}_gather`) even when `few * cand_block_size < index_nax_keys`
+    // or for non-default `cand_block_size` / `W=f32`.
+    if (m.index_nax and m.index_nax_keys > 0) {
+        const saved_keys = m.index_nax_keys;
+        m.index_nax_keys = 0;
+        defer m.index_nax_keys = saved_keys;
+        const own_was = if (m.onEngine()) dsv41_model.ownBegin(m) else m.s;
+        defer if (m.onEngine()) dsv41_model.ownEnd(m, own_was);
+        try warmBudget(m, 1);
+        try warmRun(try dsv41_model.extend(m, &.{t1}, .last));
+        try warmBudget(m, 2);
+        try warmRun(try dsv41_model.extend(m, &.{ t1, t1 }, .last));
+    }
     // The indexer's kernels are the same under either schedule of the routed chains.
     try warmOwn(m, t1, .queued);
 }

@@ -21,6 +21,8 @@ const recipe_env = [_][*:0]const u8{
     "SUSHI_DSV41_HEAD_ROWS",
     "SUSHI_DSV41_STQ_ROUTER_SCALE",
     "SUSHI_DSV41_CAPTURE_LEAN",
+    "SUSHI_DSV41_ATTN_SMAT",
+    "SUSHI_DSV41_INDEX_SMAT",
     "SUSHI_LOOP_LIVE",
 };
 

@@ -6517,3 +6517,140 @@ test "dsv41 attnFused non-NAX: direct-reg FP32-PV <= 3e-5 vs FP32 ref, inline==h
         try testing.expectEqualSlices(f32, want_epi, jit_epi_fp4);
     }
 }
+
+test "dsv41 smat: attnSmatOn and indexSmatOn default off and honor overrides + profile gates" {
+    const prev_attn = kernels.attn_smat_override;
+    const prev_idx = kernels.index_smat_override;
+    defer {
+        kernels.attn_smat_override = prev_attn;
+        kernels.index_smat_override = prev_idx;
+    }
+
+    kernels.attn_smat_override = null;
+    kernels.index_smat_override = null;
+    if (std.c.getenv("SUSHI_DSV41_ATTN_SMAT") == null) try testing.expect(!kernels.attnSmatOn());
+    if (std.c.getenv("SUSHI_DSV41_INDEX_SMAT") == null) try testing.expect(!kernels.indexSmatOn());
+
+    const device = @import("sushi_device");
+    const simd_only = device.withProfile(device.simdOnly());
+    defer simd_only.end();
+
+    kernels.attn_smat_override = false;
+    kernels.index_smat_override = false;
+    try testing.expect(!kernels.attnSmatOn());
+    try testing.expect(!kernels.indexSmatOn());
+    try testing.expect(!kernels.attnDecodeSmatFits(64, 512, .bfloat16, .bfloat16, false, 0));
+    try testing.expect(!kernels.indexNaxFits(.fp4_ue8m0, 32, 32, 128));
+
+    kernels.attn_smat_override = true;
+    kernels.index_smat_override = true;
+    try testing.expect(kernels.attnSmatOn());
+    try testing.expect(kernels.indexSmatOn());
+    try testing.expect(kernels.attnDecodeSmatFits(64, 512, .bfloat16, .bfloat16, false, 0));
+    try testing.expect(kernels.attnDecodeSmatFits(32, 256, .bfloat16, .bfloat16, true, 16));
+    try testing.expect(!kernels.attnDecodeSmatFits(64, 128, .bfloat16, .bfloat16, false, 0));
+    try testing.expect(kernels.indexNaxFits(.fp4_ue8m0, 32, 32, 128));
+}
+
+test "dsv41 smat: GPU parity for ATTN_SMAT vs scalar SIMD and 0-ULP bit-exactness for INDEX_SMAT" {
+    try mlx.requireGpu();
+    const was_eng = mlx.engine.enabled;
+    mlx.engine.enabled = true;
+    defer mlx.engine.enabled = was_eng;
+
+    const device = @import("sushi_device");
+    const simd_only = device.withProfile(device.simdOnly());
+    defer simd_only.end();
+
+    const prev_attn = kernels.attn_smat_override;
+    const prev_idx = kernels.index_smat_override;
+    defer {
+        kernels.attn_smat_override = prev_attn;
+        kernels.index_smat_override = prev_idx;
+    }
+
+    const s = mlx.engine.stream();
+    var sc = Scope.plain(testing.allocator, s);
+    defer sc.deinit();
+
+    // 1. ATTN_SMAT vs scalar SIMD parity across single-split & split-K, unpacked & packed FP4,
+    //    sink/output dtype combinations (bf16 & f32 FC dtypes), and RoPE + QAT + OG epilogue.
+    const H: usize = 32;
+    const D: usize = 256;
+    const L: usize = 3;
+    const window: usize = 64;
+    const cap: usize = 80;
+    const nc: usize = 220;
+    const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(D)));
+    const q = try trialValues(&sc, &.{ L, H, D }, .bfloat16, 0x5a01, 0.7);
+    const ring = try trialValues(&sc, &.{ cap, D }, .bfloat16, 0x5a02, 0.7);
+    const comp = try trialValues(&sc, &.{ nc, D }, .bfloat16, 0x5a03, 0.7);
+    const pk_c = try qat_mod.packFp4(&sc, comp, .fp4_e4m3, 16);
+    const sink_bf = try trialValues(&sc, &.{ 1, H, 1 }, .bfloat16, 0x5a04, 0.4);
+    const sink_f32 = try sc.astype(sink_bf, .float32);
+    const freqs = try ropeFreqs(&sc);
+
+    var picks_buf: [L * 200]i32 = undefined;
+    for (&picks_buf, 0..) |*v, i| v.* = if (i % 13 == 0) -1 else @intCast((i * 11 + 3) % nc);
+    const topk_split = try sc.ints(&picks_buf, &.{ L, 200 });
+
+    const cases = [_]struct { K: usize, packed_comp: bool, sink_f32: bool, out_dt: mlx.mlx_dtype, og: usize, qat: bool }{
+        .{ .K = 0, .packed_comp = false, .sink_f32 = false, .out_dt = .bfloat16, .og = 4, .qat = true },
+        .{ .K = 0, .packed_comp = false, .sink_f32 = true, .out_dt = .float32, .og = 0, .qat = false },
+        .{ .K = 200, .packed_comp = false, .sink_f32 = true, .out_dt = .bfloat16, .og = 4, .qat = false },
+        .{ .K = 200, .packed_comp = true, .sink_f32 = false, .out_dt = .bfloat16, .og = 4, .qat = true },
+    };
+    for (cases) |tc| {
+        const args: kernels.DecodeArgs = .{
+            .q = q,
+            .ring = ring,
+            .comp = if (tc.K == 0) sc_mod.none else if (tc.packed_comp) pk_c.codes else comp,
+            .comp_scales = if (tc.K > 0 and tc.packed_comp) pk_c.scales else sc_mod.none,
+            .pack_mode = .fp4_e4m3,
+            .pack_group = if (tc.packed_comp) 16 else 0,
+            .topk = if (tc.K > 0) topk_split else sc_mod.none,
+            .sink = if (tc.sink_f32) sink_f32 else sink_bf,
+            .p0 = 100,
+            .window = window,
+            .scale = scale,
+            .freqs = freqs,
+            .rd = 64,
+            .qat_fp8 = tc.qat,
+            .out_dt = tc.out_dt,
+            .groups = tc.og,
+            .nax = false,
+        };
+        kernels.attn_smat_override = false;
+        const ref_out = try sc_mod.hostF32(try sc.astype(try kernels.attnDecode(&sc, args), .float32));
+        kernels.attn_smat_override = true;
+        const smat_out = try sc_mod.hostF32(try sc.astype(try kernels.attnDecode(&sc, args), .float32));
+        const bar: f64 = if (tc.out_dt == .float32) 1e-3 else 0.02;
+        try expectLe("ATTN_SMAT vs SIMD max_rel", maxRelDiff(smat_out, ref_out), bar);
+    }
+
+    // 2. INDEX_SMAT vs scalar indexer: 0-ULP bit-exact across full scan + gather, L = 1..4, W = bf16/f32.
+    kernels.index_smat_override = true;
+    const nb: usize = 96;
+    const bs: usize = 8;
+    const keys_raw = try trialValues(&sc, &.{ nb, 128 }, .float32, 0x5b01, 1.0);
+    const pk_k = try qat_mod.packFp4(&sc, keys_raw, .fp4_ue8m0, 32);
+    for ([_]usize{ 1, 2, 3, 4 }) |rows| {
+        const q_raw = try trialValues(&sc, &.{ ci(rows), 32, 128 }, .float32, 0x5b10 + rows, 1.0);
+        const q_fp4 = try qat_mod.qat(&sc, q_raw, .fp4_ue8m0, 32);
+        const w_f32 = try trialValues(&sc, &.{ ci(rows), 32 }, .float32, 0x5b20 + rows, 0.5);
+        const w_bf = try sc.astype(w_f32, .bfloat16);
+        var blk_h: [4 * 6]i32 = undefined;
+        for (0..rows * 6) |i| blk_h[i] = if (i % 5 == 4) -1 else @intCast((i * 3) % (nb / bs));
+        const blocks = try sc.ints(blk_h[0 .. rows * 6], &.{ ci(rows), 6 });
+
+        for ([_]A{ w_bf, w_f32 }) |wt| {
+            const ref_scan = try sc_mod.hostF32(try kernels.indexScoresPacked(&sc, q_fp4, pk_k.codes, pk_k.scales, wt, 0.25, 200, 1, .fp4_ue8m0, 32));
+            const got_scan = try sc_mod.hostF32(try kernels.indexScoresPackedNax(&sc, q_fp4, pk_k.codes, pk_k.scales, wt, 0.25, 200, 1, .fp4_ue8m0, 32));
+            try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(ref_scan), std.mem.sliceAsBytes(got_scan));
+
+            const ref_g = try sc_mod.hostF32(try kernels.indexScoresGather(&sc, q_fp4, pk_k.codes, pk_k.scales, wt, 0.25, 200, 1, .fp4_ue8m0, 32, blocks, bs));
+            const got_g = try sc_mod.hostF32(try kernels.indexScoresGatherNax(&sc, q_fp4, pk_k.codes, pk_k.scales, wt, 0.25, 200, 1, .fp4_ue8m0, 32, blocks, bs));
+            try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(ref_g), std.mem.sliceAsBytes(got_g));
+        }
+    }
+}

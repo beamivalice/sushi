@@ -694,9 +694,13 @@ pub const Model = struct {
             break :blk (nb_cs + c.cand_block_size - 1) / @max(c.cand_block_size, 1) > c.cand_blocks;
         };
         const kk = @min(c.index_topk, nb);
-        const topk_cols = if (cand_active and cs >= 0 and li > @as(usize, @intCast(cs))) c.cand_blocks * c.cand_block_size else nb;
-        const s0 = kernels.attnSplits(w + (if (r > 0) @min(c.index_topk, (p0 + 1) / r) else 0));
-        const s_last = kernels.attnSplits(w + (if (r > 0) @min(c.index_topk, (p0 + L) / r) else 0));
+        const gather_layer = cand_active and cs >= 0 and li > @as(usize, @intCast(cs));
+        const topk_cols = if (gather_layer) c.cand_blocks * c.cand_block_size else nb;
+        const idx_keys = if (gather_layer) @min(nb, topk_cols) else nb;
+        const idx_big = if (gather_layer) (L >= 3 or idx_keys >= self.index_nax_keys) else (L >= 5 or nb >= self.index_nax_keys);
+        const attn_split_fn = if (self.attn_nax or kernels.attnSmatOn()) kernels.attnNaxSplits else kernels.attnSplits;
+        const s0 = attn_split_fn(w + (if (r > 0) @min(c.index_topk, (p0 + 1) / r) else 0));
+        const s_last = attn_split_fn(w + (if (r > 0) @min(c.index_topk, (p0 + L) / r) else 0));
         return .{
             .layer = li,
             .rows = L,
@@ -713,7 +717,7 @@ pub const Model = struct {
             .arm = if (r == 0 or nb == 0) .none else if (nb <= c.index_topk) .dense else if (p0 / r < c.index_topk) .straddle else .selected,
             .cand_active = cand_active,
             .cand_pad = cs >= 0 and li == @as(usize, @intCast(cs)) and cand_active and c.cand_block_size > 1 and (nb % c.cand_block_size) != 0,
-            .index_nax = has_idx and nb > 0 and self.index_nax and self.qat_on and (L >= 5 or nb >= self.index_nax_keys),
+            .index_nax = has_idx and nb > 0 and self.index_nax and self.qat_on and idx_big,
             .topk_split = has_idx and nb > 0 and kernels.topkSplits(@intCast(L), @intCast(topk_cols), @intCast(kk)) > 1,
             .packed_scan = has_idx and nb > 0 and self.layers[li].comp == null and nb <= self.index_stream_tile,
             .attn_split = s0 > 1,

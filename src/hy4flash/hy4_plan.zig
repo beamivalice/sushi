@@ -273,7 +273,7 @@ pub fn record(m: *Model, gpa: std.mem.Allocator, reach: usize, drafter: ?*const 
     const verify_max: usize = @min(@as(usize, @intCast(fwd.verify_rows_max)), reach);
     if (drafts) {
         if (verify_max >= 2) {
-            var vrows_buf: [5]usize = undefined;
+            var vrows_buf: [plan.cliffs.verify_buf_len]usize = undefined;
             for (plan.cliffs.verifyCliffWidths(verify_max, &vrows_buf)) |vr| {
                 const n_deep = reach -| vr;
                 try measureProbe(m, p, .{ .rows = vr, .readout = .all, .keep_hidden = true, .kv = kv, .n = n_deep });
@@ -326,7 +326,7 @@ pub fn record(m: *Model, gpa: std.mem.Allocator, reach: usize, drafter: ?*const 
     // 3. Joined decode and joined-groups verify envelopes.
     if (p.joined > 1) {
         const deep = reach -| 1;
-        var plain_buf: [4]usize = undefined;
+        var plain_buf: [plan.cliffs.plain_joined_buf_len]usize = undefined;
         for (plan.cliffs.plainJoinedWidths(p.joined, hy4_config.max_concurrent_slots, &plain_buf)) |jw| {
             try measureProbe(m, p, .{ .rows = jw, .readout = .all, .keep_hidden = m.keep_hidden, .kv = kv, .n = deep, .phase = .joined });
             probes += 1;
@@ -396,7 +396,7 @@ pub fn regionAt(m: *Model, p: *Plans, rows: usize) !plan.region.Need {
     if (p.wide_cache.get(rows)) |cached| return cached;
     const t0 = @import("../load_clock.zig").now();
     const span = @min(@as(usize, @import("../prefill_plan.zig").final_span_rows), rows);
-    var widths_buf: [9]usize = undefined;
+    var widths_buf: [plan.cliffs.wide_buf_len]usize = undefined;
     const widths = plan.cliffs.wideCliffWidths(.{
         .rows = rows,
         .span_lm = span,

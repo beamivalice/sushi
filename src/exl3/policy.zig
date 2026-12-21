@@ -637,11 +637,49 @@ pub fn sharedNaxActive(geo: Geometry, rows: c_int, profile: device.Profile, has_
         has_shared_scales;
 }
 
-/// Whether single-pass `ROWS_SMAT` runs for the non-NAX ungated shared expert (`rows` in `9..16`,
+/// Optional test overrides for `SUSHI_EXL3_SMAT_MIN_ROWS` and `SUSHI_EXL3_SHARED_SMAT_MIN_ROWS`.
+pub var smat_min_rows_override: ?c_int = null;
+pub var shared_smat_min_rows_override: ?c_int = null;
+var smat_min_rows_cached = std.atomic.Value(i32).init(-1);
+var shared_smat_min_rows_cached = std.atomic.Value(i32).init(-1);
+
+fn clampMinRows(val: c_int, default_val: c_int) c_int {
+    return if (val >= 1 and val <= ROWS_SMAT_MAX + 1) val else default_val;
+}
+
+fn envMinRows(cache: *std.atomic.Value(i32), name: [*:0]const u8, default_val: c_int) c_int {
+    const v = cache.load(.acquire);
+    if (v >= 0) return v;
+    const raw = std.c.getenv(name) orelse {
+        cache.store(default_val, .release);
+        return default_val;
+    };
+    const parsed = std.fmt.parseInt(c_int, std.mem.sliceTo(raw, 0), 10) catch default_val;
+    const clamped = clampMinRows(parsed, default_val);
+    cache.store(clamped, .release);
+    return clamped;
+}
+
+/// Minimum row count where non-NAX dense `project_rows` switches from scalar SIMD to `ROWS_SMAT`
+/// (`SUSHI_EXL3_SMAT_MIN_ROWS`, default `PROJECT_ROWS_MAX + 1 = 9`, clamped to `1..ROWS_SMAT_MAX + 1`).
+pub fn smatMinRows() c_int {
+    if (smat_min_rows_override) |v| return clampMinRows(v, PROJECT_ROWS_MAX + 1);
+    return envMinRows(&smat_min_rows_cached, "SUSHI_EXL3_SMAT_MIN_ROWS", PROJECT_ROWS_MAX + 1);
+}
+
+/// Minimum row count where non-NAX ungated shared experts switch from scalar SIMD to `ROWS_SMAT`
+/// (`SUSHI_EXL3_SHARED_SMAT_MIN_ROWS`, default `PROJECT_ROWS_MAX + 1 = 9`, clamped to `1..ROWS_SMAT_MAX + 1`).
+pub fn sharedSmatMinRows() c_int {
+    if (shared_smat_min_rows_override) |v| return clampMinRows(v, PROJECT_ROWS_MAX + 1);
+    return envMinRows(&shared_smat_min_rows_cached, "SUSHI_EXL3_SHARED_SMAT_MIN_ROWS", PROJECT_ROWS_MAX + 1);
+}
+
+/// Whether single-pass `ROWS_SMAT` runs for the non-NAX ungated shared expert (`rows` in `sharedSmatMinRows()..16`,
 /// `inter >= 512`, both `hidden` and `inter` 128-multiples, shared scales present).
 pub fn sharedSmatActive(geo: Geometry, rows: c_int, has_shared_scales: bool, overrides: Overrides) bool {
+    const min_r = sharedSmatMinRows();
     return !overrides.shared_nax_off and
-        rows > PROJECT_ROWS_MAX and rows <= ROWS_SMAT_MAX and
+        rows >= min_r and rows <= ROWS_SMAT_MAX and
         geo.hidden > 0 and geo.inter >= 512 and
         @rem(geo.inter, 128) == 0 and @rem(geo.hidden, 128) == 0 and
         has_shared_scales;
@@ -1145,8 +1183,9 @@ pub fn rowsGeometry(
     // Off-NAX: keep scalar `ROWS_SOURCE` at `1..8` rows on trunk/head (1.2-1.7x faster than `simdgroup_matrix`
     // at `rows=1..4` and bit-identical across `1..8`), switching to `ROWS_SMAT` at `9..16` (1.8-9.2x faster than
     // `gemm_simdmat`) and on Qwen4 shared-expert banks (`1..16`, matching `shared_trellis` Part-B bit-for-bit).
+    const smat_min_r = smatMinRows();
     const smat_auto = (!isVocabHeadGeometry(in_dim, out_dim, groups) or !naxAvailable(profile, overrides)) and
-        (rows > PROJECT_ROWS_MAX or isSharedExpertTrellisGeometry(in_dim, out_dim, groups)) and
+        (rows >= smat_min_r or isSharedExpertTrellisGeometry(in_dim, out_dim, groups)) and
         (nax_force orelse true);
     const smat = if (nax) false else (overrides.smat_force orelse smat_auto);
     return rowsGeometryArm(in_dim, out_dim, rows, groups, n, nax, smat, profile, geom_force);
@@ -2173,4 +2212,42 @@ test "exl3 policy: DS4.1 wide-SG NSG and NSPLIT=1 dispatch, overrides, and guard
     try t.expectEqual(@as(u32, 4), p_bad.down_sgs);
     const p_tp2_bad = decodePolicy(.ungated_fused, g_tp2, 1, 6, prof_m5_ultra, true, .{ .down_sgs = 8 });
     try t.expectEqual(@as(u32, 4), p_tp2_bad.down_sgs);
+}
+
+test "exl3 policy: smatMinRows and sharedSmatMinRows defaults, overrides, clamping, and arm selection" {
+    const t = std.testing;
+    const prev_smat = smat_min_rows_override;
+    const prev_shared = shared_smat_min_rows_override;
+    defer {
+        smat_min_rows_override = prev_smat;
+        shared_smat_min_rows_override = prev_shared;
+    }
+
+    smat_min_rows_override = null;
+    shared_smat_min_rows_override = null;
+    try t.expectEqual(PROJECT_ROWS_MAX + 1, smatMinRows());
+    try t.expectEqual(PROJECT_ROWS_MAX + 1, sharedSmatMinRows());
+
+    // Valid override values lower the non-NAX scalar -> ROWS_SMAT threshold.
+    smat_min_rows_override = 5;
+    shared_smat_min_rows_override = 4;
+    try t.expectEqual(@as(c_int, 5), smatMinRows());
+    try t.expectEqual(@as(c_int, 4), sharedSmatMinRows());
+
+    const g_dense_4 = rowsGeometry(2560, 16384, 4, 1, 64, .{}, prof_m4_max, null, null, .{});
+    const g_dense_5 = rowsGeometry(2560, 16384, 5, 1, 64, .{}, prof_m4_max, null, null, .{});
+    try t.expect(!g_dense_4.smat and !g_dense_4.nax);
+    try t.expect(g_dense_5.smat and !g_dense_5.nax);
+
+    const g_shared: Geometry = .{ .hidden = 5120, .inter = 2304, .experts = 256, .topk = 8 };
+    try t.expect(!sharedSmatActive(g_shared, 3, true, .{}));
+    try t.expect(sharedSmatActive(g_shared, 4, true, .{}));
+    try t.expect(sharedSmatActive(g_shared, ROWS_SMAT_MAX, true, .{}));
+    try t.expect(!sharedSmatActive(g_shared, ROWS_SMAT_MAX + 1, true, .{}));
+
+    // Out-of-range overrides clamp safely back to default `PROJECT_ROWS_MAX + 1`.
+    smat_min_rows_override = 0;
+    shared_smat_min_rows_override = ROWS_SMAT_MAX + 2;
+    try t.expectEqual(PROJECT_ROWS_MAX + 1, smatMinRows());
+    try t.expectEqual(PROJECT_ROWS_MAX + 1, sharedSmatMinRows());
 }
