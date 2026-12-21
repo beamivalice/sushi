@@ -108,7 +108,7 @@ fi
 # and a crash each say what they were, the build runner's restart after the crash goes on logging, and each process
 # that ran a test ends on DONE with its own totals.
 mkdir -p "$TMP/scratch"
-cp scripts/test_runner.zig "$TMP/scratch/"
+cp scripts/test_runner.zig scripts/test_memo.zig "$TMP/scratch/"
 cat >"$TMP/scratch/scratch.zig" <<'EOF'
 const std = @import("std");
 test "passes" {}
