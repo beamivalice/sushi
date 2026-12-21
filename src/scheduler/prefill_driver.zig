@@ -1277,8 +1277,9 @@ pub fn SlotPrefillFor(comptime MediaEncode: type) type {
             const pv = slot.prefixSlot();
             const write_through_on = prefix_ops.writeThroughArmed(&pv, prefill_tokens.len);
             cp_max = ssmCheckpointCap(slot, cp_max, write_through_on);
-            // Lean points are a RAM-only cache's: an SSD tier takes its points whole.
-            const lean_hc: ?*prefix_cache_mod.HotPrefixCache = if (slot.model.prefix_cache) |*hc| (if (hc.disk == null) hc else null) else null;
+            // Lean prefill points are RAM-only (`hc.disk == null and hc.ram_enabled`): with an SSD tier
+            // attached (non-offload RAM+SSD or SSD-only/offload), grid points write to disk whole.
+            const lean_hc: ?*prefix_cache_mod.HotPrefixCache = if (slot.model.prefix_cache) |*hc| (if (hc.disk == null and hc.ram_enabled) hc else null) else null;
             const lean_points = if (lean_hc) |hc| hc.lean_points else null;
             const lean_max: u32 = if (lean_hc) |hc| hc.ssm_checkpoint_max else 0;
             sp.width = .{
