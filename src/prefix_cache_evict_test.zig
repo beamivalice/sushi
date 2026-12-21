@@ -2367,6 +2367,28 @@ test "prefix_cache_evict: trimLenBillingAllLower skips released checkpoints and 
     try testing.expectEqual(@as(?usize, null), HotPrefixCache.trimLenForBudgetPure(1 << 30, 1024, 1, &.{ 512, 1024 }, &.{10}, .min_span_recency, null));
 }
 
+test "prefix_cache_evict: trimLenForBudgetPure, trimLenBillingAllLower, and victimTrimLen skip lean checkpoints" {
+    var l0 = [_]trunk_mod.SSMCacheEntrySnapshot{.{ .conv_state = mlx.mlx_array_new(), .ssm_state = mlx.mlx_array_new(), .initialized = true }};
+    const cps = [_]trunk_mod.SSMCheckpoint{
+        .{ .pos = 512, .layers = &l0, .lean = true },
+        .{ .pos = 1024, .layers = &l0, .lean = false },
+    };
+    const positions = [_]usize{ 512, 1024 };
+    const cp_bytes = [_]u64{ 10, 10 };
+    // Limit below the only row holder (1024): lean@512 must NOT be chosen as a trim tail.
+    try testing.expectEqual(@as(?usize, null), HotPrefixCache.trimLenForBudgetPure(1 << 30, 900, 1, &positions, &cp_bytes, .min_span_recency, &cps));
+    try testing.expectEqual(@as(?usize, null), HotPrefixCache.trimLenBillingAllLower(1 << 30, 900, 1, &cps));
+    try testing.expectEqual(@as(?usize, null), HotPrefixCache.victimTrimLen(1 << 30, 900, 1, &cps));
+    // Budget fits 512 rows + 10 bytes but not 1024 rows: lean@512 must still be skipped.
+    try testing.expectEqual(@as(?usize, null), HotPrefixCache.trimLenForBudgetPure(600, 1024, 1, &positions, &cp_bytes, .min_span_recency, &cps));
+    try testing.expectEqual(@as(?usize, null), HotPrefixCache.trimLenBillingAllLower(600, 1024, 1, &cps));
+    try testing.expectEqual(@as(?usize, null), HotPrefixCache.victimTrimLen(600, 1024, 1, &cps));
+    // When budget and limit allow the row holder (1024), it is chosen.
+    try testing.expectEqual(@as(?usize, 1024), HotPrefixCache.trimLenForBudgetPure(2000, 1024, 1, &positions, &cp_bytes, .min_span_recency, &cps));
+    try testing.expectEqual(@as(?usize, 1024), HotPrefixCache.trimLenBillingAllLower(2000, 1024, 1, &cps));
+    try testing.expectEqual(@as(?usize, 1024), HotPrefixCache.victimTrimLen(2000, 1024, 1, &cps));
+}
+
 test "prefix_cache_evict: trimVictim handles empty ssm_checkpoints slice without underflow" {
     try mlx.requireGpu();
     const s = mlx.gpuStream();

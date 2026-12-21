@@ -175,6 +175,56 @@ pub fn thinHeldCheckpoints(allocator: std.mem.Allocator, list: *std.ArrayList(SS
     }
 }
 
+/// `thinHeldCheckpoints` for a prefill. Where the arch holds its growing rows once (`lean`, `PrefixTraits.lean_points`)
+/// every point below the newest gives them up first, so `lean_max` points cost one whole point.
+/// Returns whether any checkpoint was dropped or stripped of its growing rows (buffers freed).
+pub fn thinHeld(allocator: std.mem.Allocator, list: *std.ArrayList(SSMCheckpoint), max: u32, policy: trunk.ThinPolicy, lean: ?*const fn ([]SSMCheckpoint) void, lean_max: u32) bool {
+    const before_len = list.items.len;
+    const f = lean orelse {
+        thinHeldCheckpoints(allocator, list, max, policy);
+        return list.items.len < before_len;
+    };
+    var non_lean_before: usize = 0;
+    for (list.items) |*cp| non_lean_before += @intFromBool(!cp.lean);
+    f(list.items);
+    var non_lean_after: usize = 0;
+    for (list.items) |*cp| non_lean_after += @intFromBool(!cp.lean);
+    thinHeldCheckpoints(allocator, list, if (lean_max == 0) max else lean_max, policy);
+    return list.items.len < before_len or non_lean_after < non_lean_before;
+}
+
+test "thinHeld reports freed buffers when lean strips rows and guards lean_max == 0" {
+    const a = testing.allocator;
+    const Arch = struct {
+        fn lean(cps: []SSMCheckpoint) void {
+            var i = cps.len;
+            while (i > 0 and cps[i - 1].lean) i -= 1;
+            for (cps[0..i -| 1]) |*cp| cp.lean = true;
+        }
+    };
+    var list: std.ArrayList(SSMCheckpoint) = .empty;
+    defer list.deinit(a);
+
+    try list.append(a, .{ .pos = 256, .layers = &.{} });
+    try testing.expect(!thinHeld(a, &list, 1, .min_span_recency, Arch.lean, 4));
+    try testing.expectEqual(@as(usize, 1), list.items.len);
+    try testing.expect(!list.items[0].lean);
+
+    // Second point: `list.items.len` does not shrink, but point 0 transitions `!lean -> lean` so freed == true.
+    try list.append(a, .{ .pos = 512, .layers = &.{} });
+    try testing.expect(thinHeld(a, &list, 1, .min_span_recency, Arch.lean, 4));
+    try testing.expectEqual(@as(usize, 2), list.items.len);
+    try testing.expect(list.items[0].lean and !list.items[1].lean);
+
+    // Calling again with no new non-lean points to strip or drop reports false.
+    try testing.expect(!thinHeld(a, &list, 1, .min_span_recency, Arch.lean, 4));
+
+    // Guard `lean_max == 0`: falls back to `max` instead of unbounded.
+    try testing.expect(thinHeld(a, &list, 1, .min_span_recency, Arch.lean, 0));
+    try testing.expectEqual(@as(usize, 1), list.items.len);
+    try testing.expectEqual(@as(usize, 512), list.items[0].pos);
+}
+
 test "a capped list thins span-preserving whether or not the prompt carries media" {
     // The SSD record no longer ends at the first media row, so there is no boundary to protect:
     // a checkpoint above the media is a restore point like any other.

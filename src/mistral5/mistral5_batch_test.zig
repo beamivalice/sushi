@@ -165,8 +165,34 @@ test "mistral5 RAM-only prefix cache under kv_offload_active retains offloaded K
     cfg.prefix_cache.plan.disk.mode = .off;
     cfg.prefix_cache.plan.ram.enabled = true;
     cfg.stream_mtp_head = false;
-    const full = 2 * @import("mistral5_state.zig").bytesForConfig(&c, 128, false);
+    const state = @import("mistral5_state.zig");
+    const launch_state = @import("../server_state.zig");
+    const saved_cp_max = launch_state.ssm_checkpoint_max;
+    defer launch_state.ssm_checkpoint_max = saved_cp_max;
+    launch_state.ssm_checkpoint_max = 16;
+    // Two whole points and the fixed state of the lean ones a RAM-only prefill holds below them.
+    const full = 2 * state.bytesForConfig(&c, 128, false) + (prefix.entry_checkpoint_cap - 1) * state.Spec.fromConfig(&c).fixedBytes();
     try std.testing.expectEqual(full, prefix.checkpointReserve(&cfg, 128, 0));
+
+    // `--ssm-checkpoint-max` narrows the lean point reserve (1 => 0 lean points, 4 => 3 lean points).
+    launch_state.ssm_checkpoint_max = 1;
+    try std.testing.expectEqual(2 * state.bytesForConfig(&c, 128, false), prefix.checkpointReserve(&cfg, 128, 0));
+    launch_state.ssm_checkpoint_max = 4;
+    try std.testing.expectEqual(
+        2 * state.bytesForConfig(&c, 128, false) + 3 * state.Spec.fromConfig(&c).fixedBytes(),
+        prefix.checkpointReserve(&cfg, 128, 0),
+    );
+    launch_state.ssm_checkpoint_max = 16;
+
+    // Non-offload RAM+SSD does NOT over-bill lean prefill points when the disk tier is active;
+    // when the disk tier is declined, it falls back to RAM-only billing (including lean points).
+    var ram_ssd = cfg;
+    ram_ssd.kv_offload_active = false;
+    ram_ssd.prefix_cache.plan.disk = .{ .mode = .cap, .bytes = 20 << 30, .source = .flag };
+    ram_ssd.prefix_cache.setRamActive(true);
+    try std.testing.expectEqual(2 * state.bytesForConfig(&c, 128, false), prefix.checkpointReserve(&ram_ssd, 128, 0));
+    ram_ssd.prefix_cache.setDiskDeclined(true);
+    try std.testing.expectEqual(full, prefix.checkpointReserve(&ram_ssd, 128, 0));
 
     const api = @import("../tensor/api.zig");
     const plan = @import("../tensor/plan/plan_api.zig");
