@@ -1466,12 +1466,21 @@ test "--ssd-prefetch is an integer 0..100, the flag outranks the model setting a
     for ([_][]const u8{ "0", "65", "100", "065" }) |ok| try t.expect(parseSsdPrefetch(ok) != null);
     try t.expectEqual(@as(?u8, 65), parseSsdPrefetch("65"));
     for ([_][]const u8{ "101", "-1", "abc", "", "6.5", "+5", " 5", "1000", "256" }) |bad| try t.expectEqual(@as(?u8, null), parseSsdPrefetch(bad));
+    try t.expectEqual(model.SsdPrefetchMode.auto, model.parseSsdPrefetchMode("auto").?);
+    try t.expectEqual(@as(u8, 65), model.parseSsdPrefetchMode("65").?.pct);
+    try t.expect(model.parseSsdPrefetchMode("auto65") == null);
     var c = ModelConfig{};
     try t.expectEqual(@as(u8, 0), c.ssdPrefetchPct());
+    try t.expect(!c.ssdPrefetchAuto());
     c.overrides.ssd_prefetch = 30;
     try t.expectEqual(@as(u8, 30), c.ssdPrefetchPct());
-    c.ssd_prefetch = 0;
+    c.ssd_prefetch = .{ .pct = 0 };
     try t.expectEqual(@as(u8, 0), c.ssdPrefetchPct());
+    // `auto` outranks the model setting: the adaptive credit starts at the plan's 65%.
+    c.ssd_prefetch = .auto;
+    try t.expectEqual(@as(u8, 65), c.ssdPrefetchPct());
+    try t.expect(c.ssdPrefetchAuto());
+    try t.expect(c.ssdPrefetchOn());
 }
 
 test "--drop-expert reaches the geometry as a count of experts the bill leaves out" {

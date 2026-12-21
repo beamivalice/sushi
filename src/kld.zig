@@ -67,7 +67,7 @@ pub const Options = struct {
     ignore_model_settings_budget: bool = false,
     /// A Flash-Next model reads its n-gram table from the BF16 shards of this checkpoint instead of its own table.
     ngram_bf16_dir: []const u8 = "",
-    ssd_prefetch: ?u8 = null,
+    ssd_prefetch: ?model_mod.SsdPrefetchMode = null,
     engram: @import("flag_value.zig").TableCacheFlags = .{},
     pick_tolerance: f32 = 0,
     cache_bias: ?model_settings_mod.ExpertCacheBias = null,
@@ -277,7 +277,7 @@ pub fn parseArgs(args: []const []const u8) ArgError!Options {
                 .ssd_budget_gb => o.ssd_budget_bytes = streaming_budget.parseSsdBudgetGb(v) catch return error.BadFlagValue,
                 .engram_cache_rows => o.engram.rows = @import("flag_value.zig").EngramRows.parse(v) orelse return error.BadFlagValue,
                 .engram_resident_scales => o.engram.scales = @import("flag_value.zig").EngramScales.parse(v) orelse return error.BadFlagValue,
-                .ssd_prefetch => o.ssd_prefetch = model_mod.parseSsdPrefetch(v) orelse return error.BadFlagValue,
+                .ssd_prefetch => o.ssd_prefetch = model_mod.parseSsdPrefetchMode(v) orelse return error.BadFlagValue,
                 .expert_pick_tolerance => o.pick_tolerance = expert_plan.parsePickTolerance(v) catch return error.BadFlagValue,
                 .expert_cache_bias => o.cache_bias = expert_plan.parseCacheBias(v) catch return error.BadFlagValue,
                 .wired => o.wired_mode = wired_pin.parseMode(v) orelse return error.BadFlagValue,
@@ -367,7 +367,7 @@ pub const USAGE =
     \\  --engram-resident-scales <auto|on|off>  Keep e8m0 scales in RAM.
     \\                        DeepSeek auto uses 1M rows and disk scales (~0.57 GB).
     \\                        Hy4 auto uses 1M rows (~0.84 GB), off below 48 GiB.
-    \\  --ssd-prefetch <n>    streamed-expert prefetch read cap: percent (0..100, default 0) of the SSD read rate; 0 = no prefetch
+    \\  --ssd-prefetch <n|auto>  streamed-expert prefetch read cap: percent (0..100, default 0) or `auto` (starts at 65, adapts 10..100); 0 = no prefetch
     \\  --mtp                 keep the MTP head resident (refused under streaming)
     \\  --no-mtp              do not keep it (the default; the teacher runs without a head)
     \\  --expert-pick-tolerance <n>  compare only, LOSSY: swap a missed streamed expert for a cached one within n (0..0.6)
@@ -1892,12 +1892,13 @@ test "kld: --qwen-gdn 16 stores the GDN state in bf16, 32 is the default width" 
 }
 
 test "kld: --ssd-prefetch is an integer 0..100" {
-    try testing.expectEqual(@as(?u8, null), (try parseArgs(&.{ "compare", "--model", "/m", "--fixture", "/f" })).ssd_prefetch);
+    try testing.expectEqual(@as(?model_mod.SsdPrefetchMode, null), (try parseArgs(&.{ "compare", "--model", "/m", "--fixture", "/f" })).ssd_prefetch);
     for ([_][]const u8{ "0", "65", "100" }) |ok| {
         const o = try parseArgs(&.{ "compare", "--model", "/m", "--fixture", "/f", "--ssd-prefetch", ok });
-        try testing.expectEqual(@as(?u8, try std.fmt.parseInt(u8, ok, 10)), o.ssd_prefetch);
+        try testing.expectEqual(@as(?model_mod.SsdPrefetchMode, .{ .pct = try std.fmt.parseInt(u8, ok, 10) }), o.ssd_prefetch);
     }
-    for ([_][]const u8{ "101", "-1", "abc", "" }) |bad|
+    try testing.expectEqual(@as(?model_mod.SsdPrefetchMode, .auto), (try parseArgs(&.{ "compare", "--model", "/m", "--fixture", "/f", "--ssd-prefetch", "auto" })).ssd_prefetch);
+    for ([_][]const u8{ "101", "-1", "abc", "auto65", "" }) |bad|
         try expectError(error.BadFlagValue, parseArgs(&.{ "compare", "--model", "/m", "--fixture", "/f", "--ssd-prefetch", bad }));
 }
 

@@ -2230,7 +2230,7 @@ pub fn applyModelEditsOnEntryWithResolver(
             if (xfm) |x| x.config.overrides.expert_cache_bias = val;
             out.applied += 1;
         } else if (eql(u8, e.key, "ssd_prefetch")) {
-            if (isLocked(locks, e.key) or !idle) continue;
+            if (isLocked(locks, e.key) or c.ssd_prefetch != null or !idle) continue;
             const val: ?u8 = if (e.value) |v| (std.math.cast(u8, v.integer) orelse continue) else null;
             var probe = c.snapshot();
             probe.overrides.ssd_prefetch = val;

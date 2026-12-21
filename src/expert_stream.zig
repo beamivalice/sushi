@@ -252,6 +252,12 @@ pub const Engine = struct {
     copy_bytes_total: u64 = 0,
     /// Wide routes whose fill the caller staged (`prepareHostStaged`).
     staged_routes: u64 = 0,
+    /// Last cumulative prefetch-claim counters handed to `refillCredit` and logged as per-forward `pfq=` deltas.
+    pfq_last_total: u64 = 0,
+    pfq_last_nowork: u64 = 0,
+    pfq_last_fast: u64 = 0,
+    pfq_last_inflight: u64 = 0,
+    pfq_last_queued: u64 = 0,
     /// The next staged route marks the ranges its stages write instead of the slabs whole (`prepareHostStagedRanged`).
     range_marks: bool = false,
     /// Defer `splitBank` until `finishPrefillSplit` so `fill_marks` clear before `concatenate` reads the scale slabs.
@@ -816,8 +822,16 @@ pub const Engine = struct {
     }
 
     pub fn beginForward(self: *Engine) void {
-        if (self.prefetcher) |pf| pf.clearEncodeHolds();
-        for (self.layers) |*layer| layer.stats = .{};
+        // Reset per-forward traces before `clearEncodeHolds`: the waste an aborted forward's unharvested
+        // parked reads leave behind must land in this forward's trace, not leak from the previous one.
+        for (self.layers) |*layer| {
+            layer.stats = .{};
+            layer.route_trace = .{};
+        }
+        if (self.prefetcher) |pf| {
+            pf.clearEncodeHolds();
+            pf.resetClaimed();
+        }
         self.route_linear = .{};
         self.route_full = .{};
         self.hosted_ns_forward = 0;
@@ -846,6 +860,12 @@ pub const Engine = struct {
     pub fn finishForward(self: *Engine, rows: usize) void {
         self.forward_count += 1;
         const wall_ns = self.forward_clock.lap() -| self.hosted_overshoot_ns_forward;
+        // Drop encode holds and drain Phase-2 unadmitted waste before harvesting so both land in this
+        // forward's signals before the next beginForward clears the traces.
+        if (self.prefetcher) |pf| {
+            pf.clearEncodeHolds();
+            pf.drainLandedWaste();
+        }
         var acc = Breakdown{
             .forward = self.forward_count,
             .rows = rows,
@@ -864,6 +884,17 @@ pub const Engine = struct {
             acc.union_members += layer.stats.union_members;
             acc.copy_ns += layer.stats.copy_ns;
             acc.unions += layer.stats.unions;
+            acc.pf_hit += layer.stats.pf_hit;
+            acc.pf_wasted += layer.stats.pf_wasted;
+            acc.pf_late += layer.stats.pf_late;
+        }
+        // Anything still sitting in a route trace at forward end (unrouted layers' claims, the encode-hold
+        // waste above) belongs to this forward's prefetch signals — not to the next forward's harvest.
+        for (self.layers) |*layer| {
+            const tr = layer.route_trace.take();
+            acc.pf_hit += tr.pf_hit;
+            acc.pf_wasted += tr.pf_wasted;
+            acc.pf_late += tr.pf_late;
         }
         self.last = acc;
         const read_total = self.fillStats().bytes_read;
@@ -885,9 +916,33 @@ pub const Engine = struct {
                 }
             }
         }
+        var pfq_fast: u64 = 0;
+        var pfq_inflight: u64 = 0;
+        var pfq_nowork: u64 = 0;
         if (self.prefetcher) |pf| {
-            pf.clearEncodeHolds();
-            pf.refillCredit(wall_ns, acc.fill_bytes);
+            const claims_total_now = pf.claims_total.load(.monotonic);
+            const claims_nowork_now = pf.claims_nowork.load(.monotonic);
+            const claims_fast_now = pf.claims_fast_hit.load(.monotonic);
+            const claims_inflight_now = pf.claims_hit_inflight.load(.monotonic);
+            const jobs_queued_now = pf.jobs_queued.load(.monotonic);
+            pfq_fast = claims_fast_now -| self.pfq_last_fast;
+            pfq_inflight = claims_inflight_now -| self.pfq_last_inflight;
+            pfq_nowork = claims_nowork_now -| self.pfq_last_nowork;
+            if (pf.refillCredit(wall_ns, acc.fill_bytes, .{
+                .hit = acc.pf_hit,
+                .wasted = acc.pf_wasted,
+                .late = acc.pf_late,
+                .claims = claims_total_now -| self.pfq_last_total,
+                .nowork = pfq_nowork,
+                .jobs_queued = jobs_queued_now -| self.pfq_last_queued,
+            })) |adj| {
+                log.info("[expert-stream] prefetch auto: credit {d:.0}% -> {d:.0}% (waste {d:.1}%, late {d:.2}%, cover {d:.0}%)\n", .{ adj.from, adj.to, adj.waste * 100, adj.late * 100, adj.cover * 100 });
+            }
+            self.pfq_last_total = claims_total_now;
+            self.pfq_last_nowork = claims_nowork_now;
+            self.pfq_last_fast = claims_fast_now;
+            self.pfq_last_inflight = claims_inflight_now;
+            self.pfq_last_queued = jobs_queued_now;
         }
         // A load whose every expert is resident streams nothing: its breakdown is all zeros, shown only at debug level.
         if (!log.isDebug() and self.allResident()) return;
@@ -896,7 +951,7 @@ pub const Engine = struct {
         if (!scheduled and !acc.probe and !(rows > 64 and log.isDebug())) return;
         const fill_seconds = @as(f64, @floatFromInt(acc.fill_ns)) / 1e9;
         const fills = self.fillStats();
-        log.info("[expert-stream] forward={d} rows={d} wall_ms={d:.1} route_ms={d:.1} fill_ms={d:.1} compute_ms={d:.1} other_ms={d:.1} fill_gb={d:.3} fill_gbps={d:.2} fill_bytes_per_row={d} hits={d}/{d} slab_leaks={d} copy_ms={d:.1} unions={d} staged_routes={d} bounced_gb={d:.3} reshuffled_gb={d:.3} reads={d} reads_direct={d} issued_gb={d:.3} pread_s={d:.2} fill_s={d:.2}\n", .{
+        log.info("[expert-stream] forward={d} rows={d} wall_ms={d:.1} route_ms={d:.1} fill_ms={d:.1} compute_ms={d:.1} other_ms={d:.1} fill_gb={d:.3} fill_gbps={d:.2} fill_bytes_per_row={d} hits={d}/{d} slab_leaks={d} copy_ms={d:.1} unions={d} staged_routes={d} bounced_gb={d:.3} reshuffled_gb={d:.3} reads={d} reads_direct={d} issued_gb={d:.3} pread_s={d:.2} fill_s={d:.2} pf={d}/{d}/{d} pfq={d}/{d}/{d}\n", .{
             acc.forward,
             acc.rows,
             @as(f64, @floatFromInt(acc.wall_ns)) / 1e6,
@@ -920,6 +975,12 @@ pub const Engine = struct {
             @as(f64, @floatFromInt(fills.bytes_issued)) / 1e9,
             @as(f64, @floatFromInt(fills.pread_ns)) / 1e9,
             @as(f64, @floatFromInt(self.fill_ns_total)) / 1e9,
+            acc.pf_hit,
+            acc.pf_wasted,
+            acc.pf_late,
+            pfq_fast,
+            pfq_inflight,
+            pfq_nowork,
         });
         log.info("[expert-stream] route forward={d} rows={d} probe={} linear n={d} build_ms={d:.2} xwait_ms={d:.2} idswait_ms={d:.2} read_ms={d:.2} full n={d} build_ms={d:.2} xwait_ms={d:.2} idswait_ms={d:.2} read_ms={d:.2}\n", .{
             acc.forward,
@@ -1027,10 +1088,11 @@ pub const Engine = struct {
         self: *Engine,
         tag: []const u8,
         pct: u8,
+        auto: bool,
         lead_rows: u8,
         check_targets_zero: bool,
     ) ?ProbeReading {
-        return prefetch_ops.startPrefetchWithProbe(self, tag, pct, lead_rows, check_targets_zero);
+        return prefetch_ops.startPrefetchWithProbe(self, tag, pct, auto, lead_rows, check_targets_zero);
     }
 
     pub const logPrefetchOn = prefetch_ctl_mod.logPrefetchOn;

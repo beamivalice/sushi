@@ -342,7 +342,7 @@ pub fn initDsv41(allocator: std.mem.Allocator, config: ModelConfig, weights: *We
         ds.stq_experts = experts;
         mdl.experts = .{ .hook = experts.hook() };
         if (adaptive_tp) try @import("dsv41_mode.zig").prewarmAdaptivePsos(mdl);
-        try startExpertPrefetch(engine, mdl, config.ssdPrefetchPct());
+        try startExpertPrefetch(engine, mdl, config.ssdPrefetchPct(), config.ssdPrefetchAuto());
     } else {
         const experts = try allocator.create(dsv41_stream.Stream);
         experts.* = .{ .engine = engine, .cfg = &mdl.cfg, .act = mdl.act };
@@ -798,17 +798,17 @@ fn warmShiftRows(mdl: *dsv41_model.Model, rows: usize) !void {
 
 /// A pack without the STQ stream has no expert prefetcher: `--ssd-prefetch` or the file's `ssd_prefetch` does nothing there.
 fn prefetchIgnoredLine(config: *const ModelConfig) ?[]const u8 {
-    if (config.ssd_prefetch != null) return "[dsv41] --ssd-prefetch is ignored: this pack has no STQ experts, so there is no expert prefetcher";
+    if (config.ssd_prefetch != null) return "[dsv41] --ssd-prefetch (percent or auto) is ignored: this pack has no STQ experts, so there is no expert prefetcher";
     if (config.overrides.ssd_prefetch != null) return "[dsv41] model-settings.json ssd_prefetch is ignored: this pack has no STQ experts, so there is no expert prefetcher";
     return null;
 }
 
 /// Starts the expert prefetch at `pct` percent of the read rate the serving pool measures now, or none at 0 or on a
 /// resident load. A failure to start leaves the load without a prefetch.
-fn startExpertPrefetch(engine: *expert_stream_mod.Engine, mdl: *dsv41_model.Model, pct: u8) !void {
-    if (engine.startPrefetchWithProbe("[dsv41]", pct, prefetch_lead_rows, false)) |probe| {
+fn startExpertPrefetch(engine: *expert_stream_mod.Engine, mdl: *dsv41_model.Model, pct: u8, auto: bool) !void {
+    if (engine.startPrefetchWithProbe("[dsv41]", pct, auto, prefetch_lead_rows, false)) |probe| {
         mdl.prefetch_lead_rows = prefetch_lead_rows;
-        expert_stream_mod.Engine.logPrefetchOn("[dsv41]", pct, probe, null);
+        expert_stream_mod.Engine.logPrefetchOn("[dsv41]", pct, auto, probe, null);
     }
 }
 
@@ -2319,8 +2319,10 @@ test "a non-STQ DeepSeek pack names an ssd_prefetch it ignores, from the flag or
     try std.testing.expect(prefetchIgnoredLine(&config) == null);
     config.overrides.ssd_prefetch = 30;
     try std.testing.expect(std.mem.indexOf(u8, prefetchIgnoredLine(&config).?, "model-settings.json ssd_prefetch is ignored") != null);
-    config.ssd_prefetch = 50;
-    try std.testing.expect(std.mem.indexOf(u8, prefetchIgnoredLine(&config).?, "--ssd-prefetch is ignored") != null);
+    config.ssd_prefetch = .{ .pct = 50 };
+    try std.testing.expect(std.mem.indexOf(u8, prefetchIgnoredLine(&config).?, "--ssd-prefetch (percent or auto) is ignored") != null);
+    config.ssd_prefetch = .auto;
+    try std.testing.expect(std.mem.indexOf(u8, prefetchIgnoredLine(&config).?, "--ssd-prefetch (percent or auto) is ignored") != null);
 }
 
 test "dsv41 warm: a manifest stands in for the engine's sampled verdict and wide chunks; MLX's spilled-route prefill chain is warmed only where prefill is MLX's" {

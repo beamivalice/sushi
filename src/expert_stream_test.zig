@@ -4040,6 +4040,123 @@ test "expert stream prefetch: two-phase staged prefetch supports non-contiguous 
     try expectReadySlotsHoldTheirExperts(eng, fx.source_file);
 }
 
+test "expert stream prefetch: consumeLanded splits on-time landings into hits and waste per routed picks" {
+    const t = std.testing;
+    var fx: OneSlotPools = undefined;
+    try fx.open(t.allocator);
+    defer fx.close();
+    const eng = &fx.eng;
+    try eng.startPrefetch(PrefetchCredit.unmetered);
+    const pf = eng.prefetcher.?;
+    const layer: u16 = 1;
+
+    eng.beginForward();
+    // Both 0 (group 0) and 2 (group 1) are uncached initially ({1, 3} sit ready); both admit on time.
+    eng.prefetch(layer, &.{ 0, 2 }, &.{ 2.0, 1.0 }, 1, 2, 2);
+    eng.prefetchWait(layer);
+    try t.expectEqual(@as(u64, 1), pf.jobs_run.load(.acquire));
+
+    // Route picks {0, 3}: 0 was prefetched and routed (hit), 2 was prefetched and unused (waste).
+    var prep = try eng.prepareHost(layer, &.{ 0, 3 });
+    prep.deinit();
+    // A second claim on the same layer in the same forward must not double-count claims or landings.
+    var prep2 = try eng.prepareHost(layer, &.{ 0, 3 });
+    prep2.deinit();
+    eng.finishForward(1);
+
+    const bd = eng.breakdown();
+    try t.expectEqual(@as(u64, 1), bd.pf_hit);
+    try t.expectEqual(@as(u64, 1), bd.pf_wasted);
+    try t.expectEqual(@as(u64, 0), bd.pf_late);
+    try t.expectEqual(@as(u64, 1), pf.claims_total.load(.acquire));
+    try t.expectEqual(@as(u64, 0), pf.claims_nowork.load(.acquire));
+}
+
+test "expert stream prefetch: commitStaged partial admit publishes only admitted ids and counts unadmitted reads as waste" {
+    const t = std.testing;
+    var fx: OneSlotPools = undefined;
+    try fx.open(t.allocator);
+    defer fx.close();
+    const eng = &fx.eng;
+    try eng.startPrefetch(PrefetchCredit.unmetered);
+    const pf = eng.prefetcher.?;
+    const layer: u16 = 1;
+
+    Phase1Gate.reset();
+    pf.pool.job_hook = Phase1Gate.hook;
+    defer {
+        Phase1Gate.release.store(true, .release);
+        pf.pool.job_hook = null;
+        eng.prefetchQuiesce();
+    }
+
+    eng.beginForward();
+    eng.prefetch(layer, &.{ 0, 2 }, &.{ 2.0, 1.0 }, 1, 2, 2);
+    try Phase1Gate.waitEntered();
+
+    // While Phase 1 reads {0, 2}, mark expert 0 already ready in group 0's cache without bumping layer_gen:
+    // Phase 2 must admit only expert 2, publish only {2} into layer_landed_want, and count 0 as unadmitted waste.
+    const gl = eng.layers[layer].grouped.?;
+    {
+        var res = try gl.caches[0].resolve(t.allocator, &.{0});
+        defer res.deinit(t.allocator);
+        markResolvedReady(&gl.caches[0], &res);
+    }
+
+    Phase1Gate.release.store(true, .release);
+    eng.prefetchWait(layer);
+
+    // Routing {0, 3} picks neither admitted landing ({2}): expert 0 must NOT be credited as a hit;
+    // waste = 1 (unadmitted expert 0) + 1 (unused admitted expert 2) = 2.
+    var prep = try eng.prepareHost(layer, &.{ 0, 3 });
+    prep.deinit();
+    eng.finishForward(1);
+
+    const bd = eng.breakdown();
+    try t.expectEqual(@as(u64, 0), bd.pf_hit);
+    try t.expectEqual(@as(u64, 2), bd.pf_wasted);
+    try t.expectEqual(@as(u64, 0), bd.pf_late);
+}
+
+test "expert stream prefetch: resetClaimed epoch guard drops stale landings across forward boundary" {
+    const t = std.testing;
+    var fx: OneSlotPools = undefined;
+    try fx.open(t.allocator);
+    defer fx.close();
+    const eng = &fx.eng;
+    try eng.startPrefetch(PrefetchCredit.unmetered);
+    const pf = eng.prefetcher.?;
+    const layer: u16 = 1;
+
+    Phase1Gate.reset();
+    pf.pool.job_hook = Phase1Gate.hook;
+    defer {
+        Phase1Gate.release.store(true, .release);
+        pf.pool.job_hook = null;
+        eng.prefetchQuiesce();
+    }
+
+    eng.beginForward();
+    eng.prefetch(layer, &.{0}, &.{1.0}, 1, 1, 1);
+    try Phase1Gate.waitEntered();
+
+    // Advance into a new forward while the previous forward's job is still in flight.
+    eng.beginForward();
+    Phase1Gate.release.store(true, .release);
+    eng.prefetchWait(layer);
+
+    try t.expectEqual(@as(u64, 0), pf.jobs_run.load(.acquire));
+    try t.expectEqual(@as(u64, 1), pf.jobs_stale_dropped.load(.acquire));
+    var prep = try eng.prepareHost(layer, &.{0});
+    prep.deinit();
+    eng.finishForward(1);
+
+    const bd = eng.breakdown();
+    try t.expectEqual(@as(u64, 0), bd.pf_hit);
+    try t.expectEqual(@as(u64, 0), bd.pf_wasted);
+    try t.expectEqual(@as(u64, 1), pf.claims_nowork.load(.acquire));
+}
+
 test "expert stream: finishForward rescales adaptive profile in place, warming gates it, and resetBiasAdaptive restores start" {
     const t = std.testing;
     const bias_auto_mod = @import("expert_stream/bias_auto.zig");

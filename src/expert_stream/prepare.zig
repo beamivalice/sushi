@@ -495,10 +495,13 @@ pub fn PrepareFor(comptime Deps: type) type {
             }
             var distinct: u64 = 0;
             for (next[0..gl.groups.count]) |count| distinct += count;
+            const tr = layer.route_trace.take();
+            layer.stats.pf_hit += tr.pf_hit;
+            layer.stats.pf_wasted += tr.pf_wasted;
+            layer.stats.pf_late += tr.pf_late;
             if (tl_on) {
                 const tl_end = timeline.nowNs();
                 const dur = if (tl_end > tl_t0) tl_end - tl_t0 else 0;
-                const tr = layer.route_trace.take();
                 const mean_dlogit: f64 = if (tr.flips > 0) tr.dlogit_sum / @as(f64, @floatFromInt(tr.flips)) else 0.0;
                 timeline.recordExpertRoute(@intCast(layer_index), dur, 0, distinct, tr.flips, mean_dlogit, tr.starved, 0, tr.pf_hit, tr.pf_wasted, tr.pf_late, "union_overflow");
             }
@@ -587,10 +590,13 @@ pub fn PrepareFor(comptime Deps: type) type {
                 total_evictions += resolution.evictions;
             }
             const overlap_mode: []const u8 = if (use_union) "union_overflow" else "fallback";
+            const tr = layer.route_trace.take();
+            layer.stats.pf_hit += tr.pf_hit;
+            layer.stats.pf_wasted += tr.pf_wasted;
+            layer.stats.pf_late += tr.pf_late;
             if (tl_on) {
                 const tl_end = timeline.nowNs();
                 const dur = if (tl_end > tl_t0) tl_end - tl_t0 else 0;
-                const tr = layer.route_trace.take();
                 const mean_dlogit: f64 = if (tr.flips > 0) tr.dlogit_sum / @as(f64, @floatFromInt(tr.flips)) else 0.0;
                 timeline.recordExpertRoute(@intCast(layer_index), dur, total_hits, misses, tr.flips, mean_dlogit, tr.starved, total_evictions, tr.pf_hit, tr.pf_wasted, tr.pf_late, overlap_mode);
             }
@@ -1005,10 +1011,13 @@ pub fn PrepareFor(comptime Deps: type) type {
             const resolution = try layer.cache.resolveInto(&self.route_scratch, eff_occurrences, true);
             const use_union = resolution.workspace;
             const slab_mode: []const u8 = if (use_union) "union_overflow" else "fallback";
+            const tr = layer.route_trace.take();
+            layer.stats.pf_hit += tr.pf_hit;
+            layer.stats.pf_wasted += tr.pf_wasted;
+            layer.stats.pf_late += tr.pf_late;
             if (tl_on) {
                 const tl_end = timeline.nowNs();
                 const dur = if (tl_end > tl_t0) tl_end - tl_t0 else 0;
-                const tr = layer.route_trace.take();
                 const mean_dlogit: f64 = if (tr.flips > 0) tr.dlogit_sum / @as(f64, @floatFromInt(tr.flips)) else 0.0;
                 timeline.recordExpertRoute(@intCast(layer_index), dur, resolution.hits, resolution.misses, tr.flips, mean_dlogit, tr.starved, resolution.evictions, tr.pf_hit, tr.pf_wasted, tr.pf_late, slab_mode);
             }

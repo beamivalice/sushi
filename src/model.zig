@@ -12,6 +12,7 @@ const flag_value = @import("flag_value.zig");
 const model_settings_mod = @import("model_settings.zig");
 const effort_mod = @import("effort.zig");
 const prefix_policy = @import("prefix_policy.zig");
+const prefetch_plan = @import("prefetch_plan.zig");
 const loop_spec = @import("loop_spec.zig");
 const arch_config = @import("arch/config.zig");
 const registry = @import("arch/registry.zig");
@@ -30,8 +31,10 @@ pub fn parseQwenGdn(value: []const u8) ?bool {
 /// `parseConfig` copies it into every load's config.
 pub var drop_expert: u16 = 0;
 
-/// `--ssd-prefetch`: the percent of the SSD's read rate the expert prefetch may spend; null = not given.
-pub var ssd_prefetch: ?u8 = null;
+/// `--ssd-prefetch`: the percent of the SSD's read rate the expert prefetch may spend, or `auto`
+/// for the prefetch credit that adapts its percent to observed claim outcomes
+/// (start `prefetch_plan.auto_start_pct`, range 10..100); null = not given.
+pub var ssd_prefetch: ?SsdPrefetchMode = null;
 pub var engram_flags: flag_value.TableCacheFlags = .{};
 
 pub const default_ssd_prefetch: u8 = 0;
@@ -45,6 +48,15 @@ pub fn parseSsdPrefetch(value: []const u8) ?u8 {
     for (value) |c| if (c < '0' or c > '9') return null;
     const pct = std.fmt.parseInt(u8, value, 10) catch return null;
     return if (pct <= 100) pct else null;
+}
+
+pub const SsdPrefetchMode = union(enum) { pct: u8, auto };
+
+/// `--ssd-prefetch` value: an integer 0..100, or `auto` for the adaptive credit.
+pub fn parseSsdPrefetchMode(value: []const u8) ?SsdPrefetchMode {
+    if (std.mem.eql(u8, value, "auto")) return .auto;
+    const pct = parseSsdPrefetch(value) orelse return null;
+    return .{ .pct = pct };
 }
 
 pub const HiddenAct = enum { gelu_approx, gelu, silu, relu_sq };
@@ -407,7 +419,7 @@ pub const ModelConfig = struct {
     engram_env: engram_store.EnvOverrides = .{},
 
     /// `--ssd-prefetch` as given; `overrides.ssd_prefetch` holds the model-settings.json override (`ssdPrefetchPct`).
-    ssd_prefetch: ?u8 = null,
+    ssd_prefetch: ?SsdPrefetchMode = null,
     /// Sushi Cooler side policy and lifecycle state; `overrides.cooler` holds the model-settings.json override.
     cooler: CoolerPolicy = .{},
     /// A test load that asserts nothing of the warm skips it (read only in test builds); a served load never sets it.
@@ -1180,7 +1192,23 @@ pub const ModelConfig = struct {
 
     /// Percent of the SSD read rate the expert prefetch may use: the launch flag, else the model setting, else the default.
     pub fn ssdPrefetchPct(self: *const ModelConfig) u8 {
-        return self.ssd_prefetch orelse self.overrides.ssd_prefetch orelse default_ssd_prefetch;
+        const mode = self.ssd_prefetch orelse return self.overrides.ssd_prefetch orelse default_ssd_prefetch;
+        return switch (mode) {
+            .pct => |p| p,
+            // `auto` starts the adaptive credit at the plan's percent; the launch flag outranks the model setting.
+            .auto => prefetch_plan.auto_start_pct,
+        };
+    }
+
+    /// Whether the launch flag was `--ssd-prefetch auto` (the adaptive credit).
+    pub fn ssdPrefetchAuto(self: *const ModelConfig) bool {
+        return if (self.ssd_prefetch) |mode| mode == .auto else false;
+    }
+
+    /// Whether a streamed load runs the expert prefetch: any nonzero percent, or `--ssd-prefetch auto`
+    /// (which starts at `prefetch_plan.auto_start_pct` and adapts).
+    pub fn ssdPrefetchOn(self: *const ModelConfig) bool {
+        return self.ssdPrefetchPct() > 0;
     }
 
     /// The unresolved `--expert-cache-bias` setting: the launch flag, else the model setting, else `off`.

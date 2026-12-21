@@ -111,8 +111,8 @@ pub fn DecodeOverlapFor(comptime Deps: type) type {
             if (!canDecodeOverlap(self, layer_index)) return null;
             if (occurrences.len < 2 or occurrences.len > DecodeOverlap.max_picks) return null;
             if (self.io_pool == null or self.prefill_prep != null) return null;
-            self.prefetchWait(layer_index);
             self.drainPendingReaders();
+            self.prefetchClaimRoute(layer_index, occurrences);
 
             const layer = &self.layers[layer_index];
             if (!layer.active or layer.borrowed or layer.resident_map.ctx != null) return null;
@@ -276,10 +276,13 @@ pub fn DecodeOverlapFor(comptime Deps: type) type {
                 return null;
             }
             ov.joined = false;
+            const tr = layer.route_trace.take();
+            layer.stats.pf_hit += tr.pf_hit;
+            layer.stats.pf_wasted += tr.pf_wasted;
+            layer.stats.pf_late += tr.pf_late;
             if (tl_on) {
                 const tl_end = timeline.nowNs();
                 const dur = if (tl_end > tl_t0) tl_end - tl_t0 else 0;
-                const tr = layer.route_trace.take();
                 const mean_dlogit: f64 = if (tr.flips > 0) tr.dlogit_sum / @as(f64, @floatFromInt(tr.flips)) else 0.0;
                 timeline.recordExpertRoute(@intCast(layer_index), dur, ov.total_hits, ov.total_misses, tr.flips, mean_dlogit, tr.starved, ov.total_evictions, tr.pf_hit, tr.pf_wasted, tr.pf_late, "overlap");
             }
