@@ -302,7 +302,7 @@ pub const Model = struct {
     /// A DSpark round's trunk linears give a row the same bytes at every verify width, a one-row round included, so greedy
     /// text does not depend on the round mix (`SUSHI_DSV41_DSPARK_EXACT=0` takes the faster arms, which sum by width).
     dspark_exact: bool = true,
-    /// Head-less lookup speculation (`lookup_spec.zig`, `--no-mtp` with `SUSHI_LOOKUP_SPEC=1`): verify rounds from
+    /// Head-less lookup speculation (`lookup_spec.zig`, default on for width-exact `--no-mtp` loads): verify rounds from
     /// lookups, no DSpark stages. Backbone window rings carry `ring_slack` (`hasVerifySlack`) so verify rolls back,
     /// while `st.ds` and `verify_mh` stay unallocated (`dspark == null`).
     lookup_spec: bool = false,

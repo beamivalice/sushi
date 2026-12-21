@@ -11,7 +11,7 @@
 //!   `margin` wins; otherwise a plain 1-row round runs.
 //!
 //! Knobs (arch-neutral):
-//! - `SUSHI_LOOKUP_SPEC=1`: enable head-less lookup speculation on `--no-mtp` loads (default off).
+//! - `SUSHI_LOOKUP_SPEC=0`: disable head-less lookup speculation on width-exact `--no-mtp` loads (default on).
 //! - `SUSHI_LOOKUP_WIDTH`: max verify rows per round (`2..16`, default `8`).
 //! - `SUSHI_LOOKUP_GLOBAL_TOKENS`: cross-request output corpus size in tokens (default `0` = off; opt-in).
 //! - `SUSHI_EV_ZMSC=0`: disable confidence-gated causal tail-clamping on streamed verify rounds (default on).
@@ -26,11 +26,16 @@ pub const env_on: [:0]const u8 = "SUSHI_LOOKUP_SPEC";
 pub const env_width: [:0]const u8 = "SUSHI_LOOKUP_WIDTH";
 pub const env_global_tokens: [:0]const u8 = "SUSHI_LOOKUP_GLOBAL_TOKENS";
 
-/// Is lookup-only speculation requested via environment? Read at config and model load, never per round.
+/// Optional test override for `SUSHI_LOOKUP_SPEC`.
+pub var requested_override: ?bool = null;
+
+/// Is lookup-only speculation enabled on width-exact `--no-mtp` loads? Default on (`SUSHI_LOOKUP_SPEC=0|off|false`
+/// disables it). Read at config and model load, never per round.
 pub fn requested() bool {
-    const raw = std.c.getenv(env_on) orelse return false;
+    if (requested_override) |v| return v;
+    const raw = std.c.getenv(env_on) orelse return true;
     const s = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
-    return std.mem.eql(u8, s, "1") or std.ascii.eqlIgnoreCase(s, "on") or std.ascii.eqlIgnoreCase(s, "true");
+    return !std.mem.eql(u8, s, "0") and !std.ascii.eqlIgnoreCase(s, "off") and !std.ascii.eqlIgnoreCase(s, "false");
 }
 
 pub const Params = struct {
@@ -936,4 +941,15 @@ test "parseEnvNum rejects NaN and Inf floats; params() is thread-safe under conc
     for (0..4) |i| threads[i] = try std.Thread.spawn(.{}, Worker.run, .{&results[i]});
     for (threads) |t| t.join();
     for (results[1..]) |r| try testing.expectEqual(results[0], r);
+}
+
+test "requested: defaults on and honors requested_override" {
+    const prev = requested_override;
+    defer requested_override = prev;
+    requested_override = null;
+    if (std.c.getenv(env_on) == null) try testing.expect(requested());
+    requested_override = false;
+    try testing.expect(!requested());
+    requested_override = true;
+    try testing.expect(requested());
 }
