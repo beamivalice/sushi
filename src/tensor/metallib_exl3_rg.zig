@@ -35,33 +35,6 @@ fn alignPairPrepared(a: std.mem.Allocator, base: []const u8) ![]u8 {
     );
 }
 
-/// Keep the singleton's two-tile funnel. Wider rungs walk one K tile per step,
-/// and triples/quads finish one output tile at a time into disjoint partials
-/// before the common barrier. Each weight still feeds all members.
-fn snaxFour(comptime base: []const u8) []const u8 {
-    @setEvalBranchQuota(2000000);
-    const replace = src_f16.metalReplaceFound;
-    const start = std.mem.indexOf(u8, base, "float acc[2u]").?;
-    const head = replace(base[0..start], "(uint(GROUP) <= 2u) ? 2u : 1u", "2u");
-    // members[0] is already first. Exclude that lane so singleton leaders
-    // never enter the dynamic member insertion loop. Earlier hits still count for rank.
-    const members = replace(head, "uint members[GROUP];", "uint4 members;");
-    const seeded = replace(members, "uint m = 0u;", "uint m = 1u;");
-    const select = replace(seeded, "const bool hit = ", "const bool hit = i * 32u + lane != first && ");
-    const step = replace(base[start..], "2u * SGS", "SGS");
-    const single_k = replace(replace(step, "u < 2u", "u < 1u"), "merged[2]", "merged[1]");
-    comptime var s: []const u8 = select ++ single_k;
-    inline for (.{ "3u", "uint(GROUP)" }) |mc| {
-        const lo = std.mem.indexOf(u8, s, "float acc[" ++ mc ++ "]").?;
-        const hi = std.mem.indexOfPos(u8, s, lo, "threadgroup_barrier(").?;
-        const tile = replace(s[lo..hi], "OTPT_CAP", "1u");
-        const loads = replace(tile, " + o * PACKED_W", " + tile * PACKED_W");
-        const stores = replace(loads, "j * uint(OTPT) + o", "j * uint(OTPT) + tile");
-        s = s[0..lo] ++ "\n#pragma clang loop unroll(disable)\nfor (uint tile = 0u; tile < uint(OTPT); tile++) {\n" ++ stores ++ "}\n" ++ s[hi..];
-    }
-    return s;
-}
-
 const fc_nsg: ParamSpec = .{ .name = "NSG", .kind = .fc_int, .ints = &.{ 4, 6, 8, 16 }, .default_int = 4 };
 
 fn capPairDevicePreparedNsg(targs: []const custom.RuntimeTarg) bool {
@@ -94,7 +67,10 @@ fn buildMixedRateBody(a: std.mem.Allocator, kind: common.RgKind, group: u32, com
                 const s = if (snax) src_fused.pairPreparedGroupedSnaxSource(2) else if (lowreg) src_fused.pairPreparedGroupedLowRegSource(2) else src_fused.pairPreparedGroupedSource(2);
                 break :blk if (nsg) src_fused.withNsg(s) else s;
             },
-            4 => comptime if (snax) snaxFour(src_fused.pairPreparedGroupedSnaxSource(4)) else src_fused.pairPreparedGroupedSource(4),
+            4 => comptime blk: {
+                const s = if (snax) src_fused.pairPreparedGroupedSnaxSource(4) else src_fused.pairPreparedGroupedSource(4);
+                break :blk if (nsg) src_fused.withNsg(s) else s;
+            },
             else => unreachable,
         },
         .down_prepared => switch (group) {
@@ -102,7 +78,10 @@ fn buildMixedRateBody(a: std.mem.Allocator, kind: common.RgKind, group: u32, com
                 const s = if (snax) src_fused.downGroupedSnaxSource(2) else src_fused.downGroupedSource(2);
                 break :blk if (nsg) src_fused.withNsg(s) else s;
             },
-            4 => comptime if (snax) snaxFour(src_fused.downGroupedSnaxSource(4)) else src_fused.downGroupedSource(4),
+            4 => comptime blk: {
+                const s = if (snax) src_fused.downGroupedSnaxSource(4) else src_fused.downGroupedSource(4);
+                break :blk if (nsg) src_fused.withNsg(s) else s;
+            },
             else => unreachable,
         },
         else => unreachable,
@@ -435,33 +414,13 @@ fn hdrFzSnaxStage() ?custom.SourceFn {
     }.f;
 }
 
-fn vectorizeSnaxGrouped(a: std.mem.Allocator, body: []const u8, comptime down: bool, comptime group: u32) ![]u8 {
-    // Give each SIMD group a plane of GROUP * OTPT_CAP tiles. Adjacent
-    // float4 readers then stay contiguous across tile boundaries, with t
-    // already equal to (j * OTPT + o) * 16 + e. Sum groups in original order.
-    var s = try common.replaceOnceAlloc(a, body, "threadgroup float partial[", "constexpr uint PLANE = 16u * OTPT_CAP * uint(GROUP); alignas(16) threadgroup float partial[");
-    inline for (if (group == 4) .{ "o", "tile" } else .{"o"}) |idx| {
-        const col = "(j * uint(OTPT) + " ++ idx ++ ")";
-        s = try common.replaceAllAlloc(a, s, "partial[(" ++ col ++ " * SGS + sg) * 16u + pcol", "partial[sg * PLANE + " ++ col ++ " * 16u + pcol");
-    }
-    s = try common.replaceAllAlloc(a, s, "for (uint t = lid; t < 16u * uint(OTPT) * m; t += 128u) {", "for (uint t = lid * 4u; t < 16u * uint(OTPT) * m; t += 512u) {");
-    s = try common.replaceAllAlloc(a, s, "float sum = 0.0f;", "float4 sum = float4(0.0f);");
-    s = try common.replaceAllAlloc(a, s, "sum += partial[((j * uint(OTPT) + o) * SGS + g) * 16u + e];", "sum += *(const threadgroup float4 *)&partial[g * PLANE + t];");
-    const row = if (down) "(size_t)mj" else "(size_t)(mj * uint(NSPLIT) + split)";
-    const index = row ++ " * (size_t)(ODIM) + (ot + o) * TILE + e";
-    const scalar = if (down) "half" else "";
-    const vec = if (down) "half4" else "float4";
-    return common.replaceAllAlloc(a, s, "y[" ++ index ++ "] = " ++ scalar ++ "(exl3_out(sum));", "*(device " ++ vec ++ " *)&y[" ++ index ++ "] = " ++ vec ++ "(exl3_out(sum.x), exl3_out(sum.y), exl3_out(sum.z), exl3_out(sum.w));");
-}
-
 fn srcFzSnaxStage(comptime is_down: bool, comptime group: u32) ?custom.SourceFn {
     if (!custom.is_codegen) return null;
-    const use_nsg = group <= 2;
+    const use_nsg = group <= 4;
     return struct {
         fn f(a: std.mem.Allocator, _: usize) ![]const u8 {
             const routed = try buildMixedRateBody(a, if (is_down) .down_prepared else .pair_prepared, group, true, false, use_nsg);
-            const a_raw = if (group == 4) try vectorizeSnaxGrouped(a, routed, is_down, group) else routed;
-            const a_body = if (group > 0) try common.replaceOnceAlloc(a, a_raw, "threadgroups_per_grid.y", "FZ_AY") else a_raw;
+            const a_body = if (group > 0) try common.replaceOnceAlloc(a, routed, "threadgroups_per_grid.y", "FZ_AY") else routed;
             const split_rep = if (!is_down)
                 \\const bool upper = (threadgroup_position_in_grid.z & 1u) != 0u;
                 \\const uint split = uint(threadgroup_position_in_grid.z) >> 1u;
@@ -1441,7 +1400,7 @@ fn fzDownSmatSpec(comptime group: u32) KernelSpec {
 
 fn fzPairSnaxSpec(comptime group: u32) KernelSpec {
     const g_s = if (group == 0) "" else std.fmt.comptimePrint("_g{d}", .{group});
-    const use_nsg = group <= 2;
+    const use_nsg = group <= 4;
     const a_p = if (group == 0)
         &[_]ParamSpec{ common.fcIntIn("OTPT", &.{ 1, 2 }), common.fcInt("NSPLIT"), common.fcInt("TOPK"), common.fcInt("IDIM"), common.fcInt("ODIM"), common.fcInt("FUNNEL"), fc_nsg }
     else if (use_nsg)
@@ -1468,7 +1427,7 @@ fn fzPairSnaxSpec(comptime group: u32) KernelSpec {
 
 fn fzDownSnaxSpec(comptime group: u32) KernelSpec {
     const g_s = if (group == 0) "" else std.fmt.comptimePrint("_g{d}", .{group});
-    const use_nsg = group <= 2;
+    const use_nsg = group <= 4;
     const a_p = if (group == 0)
         &[_]ParamSpec{ common.fcIntIn("OTPT", &.{ 1, 2 }), common.fcInt("NSPLIT"), common.fcInt("IDIM"), common.fcInt("ODIM"), common.fcInt("FUNNEL"), fc_nsg }
     else if (use_nsg)

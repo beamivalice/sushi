@@ -72,6 +72,15 @@ pub fn moeI8Schedule(rows: c_int, experts: u32, topk: c_int, tile_major: bool) M
     return moeI8ScheduleFor(rows, experts, topk, tile_major, .c);
 }
 
+/// Whether sparse `M_expert <= 16` (`nslots <= 16 * experts`) PAIR1 prefill on `Class.d` should
+/// run lossless F16 `16x32x32` `KPAR=8/4` (`GEMM_NAX_KPAR_TM_SOURCE`) instead of routed INT8.
+pub fn preferM16F16Kpar(class: device.Class, is_pair1: bool, tile_major: bool, rows: c_int, experts: u32, topk: c_int, force: ?bool) bool {
+    if (!tile_major or rows <= 0 or experts == 0 or topk <= 0) return false;
+    if (force) |v| return v;
+    if (class != .d or !is_pair1) return false;
+    return @as(i64, rows) * @as(i64, topk) <= 16 * @as(i64, experts);
+}
+
 /// Representative mid-tier `rows` width in `[17 .. max_rows - 1]` that exercises `.bm32_bn64`
 /// whenever `max_rows` crosses past `.bm32_bn64` into `.bm64_bn64_8sg` on `class`.
 /// Returns `0` on `Class.d` (which skips `.bm32_bn64`) or when `max_rows` does not enter `.bm64_bn64_8sg`.
@@ -878,18 +887,19 @@ pub fn decodePolicy(
     const wide_snax = shared_nax and profile.class == .d and geo.tile_major and geo.experts >= 384 and
         geo.topk == 6 and rows >= ROUTED_NAX_MIN_ROWS and nslots < 128 and group == 2 and overrides.group == null;
     const final_group: c_int = if (wide_snax) 4 else group;
-    const nsg_pair_ok = eligible and pair_kind == .prepared and ((shared_nax and final_group <= 2) or (mode == .none and final_group == 0));
-    const nsg_down_ok = eligible and down_kind == .prepared and ((shared_nax and final_group <= 2) or (mode == .none and final_group == 0));
-    const wide_sgs_default = shared_nax and profile.class == .d and geo.tile_major and final_group <= 2 and isWideSgsGeometry(geo);
-    const allow_split1 = eligible and pair_kind == .prepared and shared_nax and final_group <= 2 and isWideSgsGeometry(geo);
-    const pair_nsplit = pairSplitCountForPrepared(geo, profile, allow_split1, wide_sgs_default, overrides.pair_splits);
+    const nsg_pair_ok = eligible and pair_kind == .prepared and ((shared_nax and final_group <= 4) or (mode == .none and final_group == 0));
+    const nsg_down_ok = eligible and down_kind == .prepared and ((shared_nax and final_group <= 4) or (mode == .none and final_group == 0));
+    const wide_sgs_pair_default = shared_nax and profile.class == .d and geo.tile_major and final_group <= 2 and isWideSgsGeometry(geo);
+    const wide_sgs_down_default = shared_nax and profile.class == .d and geo.tile_major and final_group <= 4 and isWideSgsGeometry(geo);
+    const allow_split1 = eligible and pair_kind == .prepared and shared_nax and final_group <= 4 and isWideSgsGeometry(geo);
+    const pair_nsplit = pairSplitCountForPrepared(geo, profile, allow_split1, wide_sgs_pair_default, overrides.pair_splits);
     const pair_k_tiles: c_int = if (geo.hidden > 0 and pair_nsplit > 0 and @rem(geo.hidden, @as(c_int, @intCast(pair_nsplit)) * 16) == 0)
         @divExact(geo.hidden, @as(c_int, @intCast(pair_nsplit)) * 16)
     else
         0;
     const down_k_tiles: c_int = if (geo.inter > 0 and @rem(geo.inter, 16) == 0) @divExact(geo.inter, 16) else 0;
-    const pair_sgs_ask: u32 = if (nsg_pair_ok) (overrides.pair_sgs orelse if (wide_sgs_default) 16 else 4) else 4;
-    const down_sgs_ask: u32 = if (nsg_down_ok) (overrides.down_sgs orelse if (wide_sgs_default) 6 else 4) else 4;
+    const pair_sgs_ask: u32 = if (nsg_pair_ok) (overrides.pair_sgs orelse if (wide_sgs_pair_default) 16 else 4) else 4;
+    const down_sgs_ask: u32 = if (nsg_down_ok) (overrides.down_sgs orelse if (wide_sgs_down_default) 6 else 4) else 4;
     const pair_sgs: u32 = if (nsg_pair_ok and validDecodeSgs(pair_sgs_ask, pair_k_tiles)) pair_sgs_ask else 4;
     const down_sgs: u32 = if (nsg_down_ok and validDecodeSgs(down_sgs_ask, down_k_tiles)) down_sgs_ask else 4;
     return .{
@@ -2116,14 +2126,21 @@ test "exl3 policy: DS4.1 wide-SG NSG and NSPLIT=1 dispatch, overrides, and guard
         }
     }
 
-    // rows 9..16 engage wide_snax (group=4): keep legacy NSG=4, NSPLIT=2 so snaxFour is untouched.
+    // rows 9..16 engage wide_snax (group=4): pair stays NSG=4, NSPLIT=2 (avoids 8 KiB / ~68-reg cliff), down uses NSG=6.
     for ([_]c_int{ 9, 12, 16 }) |rows| {
         const p = decodePolicy(.ungated_fused, g_ds41, rows, rows * 6, prof_m5_ultra, true, .{});
         try t.expectEqual(@as(c_int, 4), p.group);
         try t.expectEqual(@as(u32, 2), p.pair_nsplit);
         try t.expectEqual(@as(u32, 4), p.pair_sgs);
-        try t.expectEqual(@as(u32, 4), p.down_sgs);
+        try t.expectEqual(@as(u32, 6), p.down_sgs);
     }
+
+    // Track C prefill dispatch helper (Class.d PAIR1 tile_major):
+    try t.expect(preferM16F16Kpar(.d, true, true, 1024, 384, 6, null));
+    try t.expect(!preferM16F16Kpar(.d, true, true, 1025, 384, 6, null));
+    try t.expect(!preferM16F16Kpar(.c, true, true, 1024, 384, 6, null));
+    try t.expect(!preferM16F16Kpar(.d, false, true, 1024, 384, 6, null));
+    try t.expect(!preferM16F16Kpar(.d, true, true, 1024, 384, 6, false));
 
     // Non-Ultra (M5 Max), non-NAX (M4 Max), shared_nax_off, tile_major=false, and standalone .none stay at legacy NSG=4, NSPLIT=2.
     for ([_]DecodePolicy{

@@ -134,11 +134,13 @@ Moved to [glm5-clamped-experts](glm5-clamped-experts.md).
 
 ### Prefill and wide verify
 
-- **Windowed sorted GEMM:** run-aligned 32-row windows (64-row for INT8 NAX), K-generic cooperative readers, NAX
-  `16×32×16` FP16 / `16×32×32` INT8 bodies with a K4 fast branch; one compiled GEMM config is reused across window
-  counts. On `gpuWindowPrefillOn` geometries (`4096×2048` E≤256 k=8; `2560×640` E≤512 k=10), a single threadgroup
-  builds the window table and inverse sort map on GPU and finish-reduce reads through that inverse; other geometries
-  build the table on host.
+- **Windowed sorted GEMM:** run-aligned 32-row windows (64-row for INT8 NAX), K-generic cooperative readers, native
+  `16×32×32` FP16 NAX (`GEMM_NAX[_TM]_SOURCE`, plus lossless F16 `KPAR=8/4` `GEMM_NAX_KPAR[_TM]_SOURCE` on `Class.d`
+  PAIR1 `tile_major` when `nslots <= 16 * E`, overridable via `SUSHI_EXL3_M16_F16`), `uint4` 8 KiB TG + `grid_yx`
+  `16×32×32` INT8 NAX (`GEMM_NAX_I8[_TM]_SOURCE`), and shared-B `2× 16×32×32` dense INT8 NAX (`denseI8FastBody`); one
+  compiled GEMM config is reused across window counts. On `gpuWindowPrefillOn` geometries (`4096×2048` E≤256 k=8;
+  `2560×640` E≤512 k=10), a single threadgroup builds the window table and inverse sort map on GPU and finish-reduce
+  reads through that inverse; other geometries build the table on host.
 - **NAX body invariants:** `x` pointers clamp into the valid range once per run (branch-free loads), k-loop is
   unswitched on the second 16-row half and unrolled by 2.
 - **Off-NAX prefill (M1–M4):** 8×8 `simdgroup_matrix` body (`D = W^T X^T`) with compile-time block count
@@ -192,7 +194,8 @@ Moved to [glm5-clamped-experts](glm5-clamped-experts.md).
   padded rows.
 - `SUSHI_EXL3_INT8_MOE=0`, `SUSHI_EXL3_INT8_PREFILL=0`: disable INT8 NAX MoE / dense prefill.
 - `SUSHI_EXL3_ROUTED_NAX_OFF=1`: force routed narrow/verify batches back to SIMD decode.
-- `SUSHI_EXL3_PAIR_NSG`, `SUSHI_EXL3_DOWN_NSG`, `SUSHI_EXL3_PAIR_NSPLIT`: override prepared `NSG` (`4`/`6`/`8`/`16`) and pair K-splits (`rate_groups.zig`).
+- `SUSHI_EXL3_M16_F16=0|1`: override lossless F16 `16×32×32` `KPAR=8/4` prefill (`GEMM_NAX_KPAR_TM_SOURCE`, default on for `Class.d` PAIR1 `tile_major` `nslots <= 16 * E`).
+- `SUSHI_EXL3_PAIR_NSG`, `SUSHI_EXL3_DOWN_NSG`, `SUSHI_EXL3_PAIR_NSPLIT`: override prepared `NSG` (`4`/`6`/`8`/`16`) and pair K-splits (`rate_groups.zig`; defaults `16`/`6`/`1` on DS4.1 `Class.d` `group <= 2`, `4`/`6`/`2` on `group == 4`).
 - `SUSHI_EXL3_STAGE_PROFILE`, `SUSHI_EXL3_UNION_HIST`, `SUSHI_EXL3_SWIGLU_MAXABS`, `SUSHI_EXL3_PARITY_TRACE`:
   diagnostics (`sushi-ubench run shared.exl3_prefill_gemm --opt counts=<file>` replays `[exl3-counts]` logs).
 

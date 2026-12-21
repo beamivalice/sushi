@@ -717,7 +717,7 @@ pub const GEMM_NAX_FRAGS: [:0]const u8 =
     \\  return (s < 0.0f) ? (acc + ldexp(float(c) * (-s), -64)) : fma(float(c), s, acc);
     \\}
     \\template <typename Y>
-    \\static inline void nax_i8_store16(const thread float *acc, device Y *y, uint row, uint odim, uint obase, short2 origin, uint rem, float sw) {
+    \\__attribute__((always_inline)) static inline void nax_i8_store16(const thread float *acc, device Y *y, uint row, uint odim, uint obase, short2 origin, uint rem, float sw) {
     \\  const size_t o0 = (size_t)(row + uint(origin.y)) * (size_t)odim;
     \\  const size_t o1 = o0 + 8u * (size_t)odim;
     \\  const bool l0 = uint(origin.y) < rem;
@@ -745,7 +745,7 @@ pub const GEMM_NAX_FRAGS: [:0]const u8 =
     \\  }
     \\}
     \\template <typename Y>
-    \\static inline void nax_i8_store32(const thread float *acc, device Y *y, uint row, uint odim, uint obase, short2 origin, uint rem, float sw) {
+    \\__attribute__((always_inline)) static inline void nax_i8_store32(const thread float *acc, device Y *y, uint row, uint odim, uint obase, short2 origin, uint rem, float sw) {
     \\  nax_i8_store16(acc, y, row, odim, obase, origin, rem, sw);
     \\  if (rem > 16u) nax_i8_store16(acc + 16u, y, row + 16u, odim, obase, origin, rem - 16u, sw);
     \\}
@@ -811,23 +811,29 @@ pub const GEMM_NAX_REFERENCE_SOURCE: [:0]const u8 =
 
 /// The NAX body. A lane's x rows are clamped into the input, so a padded row reads a live
 /// neighbour whose product is never stored and the loads carry no bounds branch; the k loop is
-/// unswitched on the window's second 16-row block, with x loads issued ahead of weight decode to
-/// overlap activation latency with trellis ALU. Bytes equal GEMM_NAX_REFERENCE_SOURCE's.
+/// unswitched on the window's second 16-row block and uses native `16x32x32` MMA (2x M5 NAX
+/// throughput vs `16x32x16`), with a comptime-folded odd-`IT` tail for `IDIM % 32 != 0` tests.
 pub const GEMM_NAX_SOURCE: [:0]const u8 = blk: {
-    const decode_w =
-        \\  const nfrag w0 = nax_wfrag_k<N>(words, lane);
-        \\  const nfrag w1 = nax_wfrag_k<N>(words + PACKED_W, lane);
+    const decode_w2 =
+        \\  const device uint *words = wp;
+        \\  const device uint *words1 = wp + k_step;
+        \\  wp += 2u * k_step;
+        \\  const nfrag w00 = nax_wfrag_k<N>(words, lane);
+        \\  const nfrag w01 = nax_wfrag_k<N>(words + PACKED_W, lane);
+        \\  const nfrag w10 = nax_wfrag_k<N>(words1, lane);
+        \\  const nfrag w11 = nax_wfrag_k<N>(words1 + PACKED_W, lane);
         \\  for (short s = 0; s < 8; s++) {
-        \\    right[s] = w0[s];
-        \\    right[8 + s] = w1[s];
+        \\    right[s] = w00[s];
+        \\    right[8 + s] = w01[s];
+        \\    right[16 + s] = w10[s];
+        \\    right[24 + s] = w11[s];
         \\  }
         \\
     ;
     const open_loop =
-        \\#pragma clang loop unroll_count(2)
-        \\for (uint tk = 0u; tk < IT; tk++) {
-        \\  const device uint *words = wp;
-        \\  wp += (size_t)OT * PACKED_W;
+        \\#pragma clang loop unroll(disable)
+        \\for (uint tk = 0u; tk + 1u < IT; tk += 2u) {
+        \\  const uint kbase = tk * TILE;
         \\
     ;
     break :blk
@@ -845,7 +851,7 @@ pub const GEMM_NAX_SOURCE: [:0]const u8 = blk: {
     \\const uint start = wstarts[win];
     \\const uint n = wnlive[win];
     \\if (n == 0u || n > max_win) return;
-    \\constexpr auto desc = matmul2d_descriptor(16, 32, 16, false, true, true, matmul2d_descriptor::mode::multiply_accumulate);
+    \\constexpr auto desc = matmul2d_descriptor(16, 32, 32, false, true, true, matmul2d_descriptor::mode::multiply_accumulate);
     \\matmul2d<desc, execution_simdgroup> op;
     \\auto left = op.get_left_input_cooperative_tensor<half, half, float>();
     \\auto right = op.get_right_input_cooperative_tensor<half, half, float>();
@@ -854,6 +860,7 @@ pub const GEMM_NAX_SOURCE: [:0]const u8 = blk: {
     \\const short2 origin = nax_origin(lane);
     \\const uint output_base = (grid_yx ? uint(threadgroup_position_in_grid.y) : uint(threadgroup_position_in_grid.x)) * 128u + sg * 32u;
     \\const uint last_row = uint(x_shape[0]) - 1u;
+    \\const size_t k_step = (size_t)OT * PACKED_W;
     \\uint row = start;
     \\const uint end = start + n;
     \\while (row < end) {
@@ -873,28 +880,51 @@ pub const GEMM_NAX_SOURCE: [:0]const u8 = blk: {
     \\const device uint *wp = trellis_e + (size_t)(output_base / TILE) * PACKED_W;
     \\if (n_hi > 0u) {
     \\
-    ++ open_loop ++
-        \\  const half4 a0 = *(const device half4 *)(xl0 + tk * TILE);
-        \\  const half4 a1 = *(const device half4 *)(xl1 + tk * TILE);
-        \\
-    ++ decode_w ++
-        \\  for (uint c = 0u; c < 4u; c++) { left[c] = a0[c]; left[4 + c] = a1[c]; }
+    ++ open_loop ++ decode_w2 ++
+        \\  const half4 a0 = *(const device half4 *)(xl0 + kbase);
+        \\  const half4 a1 = *(const device half4 *)(xl1 + kbase);
+        \\  const half4 a2 = *(const device half4 *)(xl0 + kbase + TILE);
+        \\  const half4 a3 = *(const device half4 *)(xl1 + kbase + TILE);
+        \\  for (uint c = 0u; c < 4u; c++) { left[c] = a0[c]; left[4u + c] = a1[c]; left[8u + c] = a2[c]; left[12u + c] = a3[c]; }
         \\  op.run(left, right, destination);
-        \\  const half4 b0 = *(const device half4 *)(xh0 + tk * TILE);
-        \\  const half4 b1 = *(const device half4 *)(xh1 + tk * TILE);
-        \\  for (uint c = 0u; c < 4u; c++) { left[c] = b0[c]; left[4 + c] = b1[c]; }
+        \\  const half4 b0 = *(const device half4 *)(xh0 + kbase);
+        \\  const half4 b1 = *(const device half4 *)(xh1 + kbase);
+        \\  const half4 b2 = *(const device half4 *)(xh0 + kbase + TILE);
+        \\  const half4 b3 = *(const device half4 *)(xh1 + kbase + TILE);
+        \\  for (uint c = 0u; c < 4u; c++) { left[c] = b0[c]; left[4u + c] = b1[c]; left[8u + c] = b2[c]; left[12u + c] = b3[c]; }
         \\  op.run(left, right, dest_hi);
         \\}
         \\} else {
         \\
-    ++ open_loop ++
-        \\  const half4 a0 = *(const device half4 *)(xl0 + tk * TILE);
-        \\  const half4 a1 = *(const device half4 *)(xl1 + tk * TILE);
-        \\
-    ++ decode_w ++
-        \\  for (uint c = 0u; c < 4u; c++) { left[c] = a0[c]; left[4 + c] = a1[c]; }
+    ++ open_loop ++ decode_w2 ++
+        \\  const half4 a0 = *(const device half4 *)(xl0 + kbase);
+        \\  const half4 a1 = *(const device half4 *)(xl1 + kbase);
+        \\  const half4 a2 = *(const device half4 *)(xl0 + kbase + TILE);
+        \\  const half4 a3 = *(const device half4 *)(xl1 + kbase + TILE);
+        \\  for (uint c = 0u; c < 4u; c++) { left[c] = a0[c]; left[4u + c] = a1[c]; left[8u + c] = a2[c]; left[12u + c] = a3[c]; }
         \\  op.run(left, right, destination);
         \\}
+        \\}
+        \\if ((IT & 1u) != 0u) {
+        \\  const uint ktail = (IT - 1u) * TILE;
+        \\  const nfrag w00 = nax_wfrag_k<N>(wp, lane);
+        \\  const nfrag w01 = nax_wfrag_k<N>(wp + PACKED_W, lane);
+        \\  for (short s = 0; s < 8; s++) {
+        \\    right[s] = w00[s];
+        \\    right[8 + s] = w01[s];
+        \\    right[16 + s] = half(0.0h);
+        \\    right[24 + s] = half(0.0h);
+        \\  }
+        \\  const half4 a0 = *(const device half4 *)(xl0 + ktail);
+        \\  const half4 a1 = *(const device half4 *)(xl1 + ktail);
+        \\  for (uint c = 0u; c < 4u; c++) { left[c] = a0[c]; left[4u + c] = a1[c]; left[8u + c] = half(0.0h); left[12u + c] = half(0.0h); }
+        \\  op.run(left, right, destination);
+        \\  if (n_hi > 0u) {
+        \\    const half4 b0 = *(const device half4 *)(xh0 + ktail);
+        \\    const half4 b1 = *(const device half4 *)(xh1 + ktail);
+        \\    for (uint c = 0u; c < 4u; c++) { left[c] = b0[c]; left[4u + c] = b1[c]; left[8u + c] = half(0.0h); left[12u + c] = half(0.0h); }
+        \\    op.run(left, right, dest_hi);
+        \\  }
         \\}
         \\nax_store(destination, y, run0, uint(ODIM), output_base, origin, nlive);
         \\if (n_hi > 0u) nax_store(dest_hi, y, run0 + TILE, uint(ODIM), output_base, origin, n_hi);
@@ -905,8 +935,144 @@ pub const GEMM_NAX_SOURCE: [:0]const u8 = blk: {
 
 pub const GEMM_NAX_TM_SOURCE: [:0]const u8 = metalReplaceFound(
     metalReplaceFound(GEMM_NAX_SOURCE, "const device uint *wp = trellis_e + (size_t)(output_base / TILE) * PACKED_W;", "const device uint *wp = trellis_e + (size_t)(output_base / (2u * TILE)) * (size_t)IT * 2u * PACKED_W;"),
-    "wp += (size_t)OT * PACKED_W;",
-    "wp += 2u * PACKED_W;",
+    "const size_t k_step = (size_t)OT * PACKED_W;",
+    "const size_t k_step = 2u * PACKED_W;",
+);
+
+/// Narrow-TG K-parallel lossless F16 NAX MoE GEMM (`BN=32`, `256t` = 8 SGs, `8 KiB` TG reduction):
+/// uses native `16x32x32` MMA, dynamically selecting `KPAR=8` (`1M x 8K`) when a run chunk has `<= 16`
+/// rows and `KPAR=4` (`2M x 4K`) when `> 16` rows, avoiding INT8 quantization on low-M expert runs.
+pub const GEMM_NAX_KPAR_SOURCE: [:0]const u8 =
+    \\const bool grid_yx = (WIN >= 65536);
+    \\const uint max_win = uint(WIN & 65535);
+    \\const uint win = grid_yx ? uint(threadgroup_position_in_grid.x) : uint(threadgroup_position_in_grid.y);
+    \\const uint sg = uint(simdgroup_index_in_threadgroup);
+    \\const uint lane = uint(thread_index_in_simdgroup);
+    \\constexpr uint TILE = 16u;
+    \\constexpr uint N = uint(NHW);
+    \\constexpr uint PACKED_HW = N;
+    \\constexpr uint PACKED_W = N / 2u;
+    \\constexpr uint IT = uint(IDIM) / TILE;
+    \\constexpr uint OT = uint(ODIM) / TILE;
+    \\const uint start = wstarts[win];
+    \\const uint n = wnlive[win];
+    \\if (n == 0u || n > max_win) return;
+    \\const uint output_base = (grid_yx ? uint(threadgroup_position_in_grid.y) : uint(threadgroup_position_in_grid.x)) * 32u;
+    \\if (output_base >= uint(ODIM)) return;
+    \\const short2 origin = nax_origin(lane);
+    \\const uint last_row = uint(x_shape[0]) - 1u;
+    \\const size_t k_step = (size_t)OT * PACKED_W;
+    \\const uint pairs = IT >> 1u;
+    \\threadgroup float4 scratch[512];
+    \\constexpr auto desc = matmul2d_descriptor(16, 32, 32, false, true, true, matmul2d_descriptor::mode::multiply_accumulate);
+    \\matmul2d<desc, execution_simdgroup> op;
+    \\uint row = start;
+    \\const uint end = start + n;
+    \\while (row < end) {
+    \\  const uint run0 = row;
+    \\  const uint eid = uint(eids[row]);
+    \\  uint run_end = row + 1u;
+    \\  while (run_end < end && uint(eids[run_end]) == eid) run_end++;
+    \\  const device uint *trellis_e = (const device uint *)(trellis + ((size_t)eid * (size_t)IT * (size_t)OT) * PACKED_HW);
+    \\  const device uint *wp_base = trellis_e + (size_t)(output_base / TILE) * PACKED_W;
+    \\  uint base_r = run0;
+    \\  while (base_r < run_end) {
+    \\    const uint chunk = run_end - base_r;
+    \\    const bool k8 = (chunk <= 16u);
+    \\    const uint P = k8 ? 8u : 4u;
+    \\    const uint R = k8 ? 4u : 2u;
+    \\    const uint tile = k8 ? 0u : (sg >> 2u);
+    \\    const uint k = k8 ? sg : (sg & 3u);
+    \\    const uint m_base = base_r + tile * 16u;
+    \\    const uint m_live = min(16u, run_end - m_base);
+    \\    auto left = op.get_left_input_cooperative_tensor<half, half, float>();
+    \\    auto right = op.get_right_input_cooperative_tensor<half, half, float>();
+    \\    auto d = op.get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(left)>, metal::remove_addrspace_t<decltype(right)>, float>();
+    \\    nax_zero(d);
+    \\    const device auto *x0 = x + nax_row(m_base + uint(origin.y), last_row, uint(IDIM), origin);
+    \\    const device auto *x1 = x + nax_row(m_base + uint(origin.y) + 8u, last_row, uint(IDIM), origin);
+    \\    const device uint *wp = wp_base + (size_t)(2u * k) * k_step;
+    \\    const size_t wp_stride = (size_t)(2u * P) * k_step;
+    \\    #pragma clang loop unroll(disable)
+    \\    for (uint tk = k; tk < pairs; tk += P) {
+    \\      const uint kbase = tk * 32u;
+    \\      const nfrag w00 = nax_wfrag_k<N>(wp, lane);
+    \\      const nfrag w01 = nax_wfrag_k<N>(wp + PACKED_W, lane);
+    \\      const nfrag w10 = nax_wfrag_k<N>(wp + k_step, lane);
+    \\      const nfrag w11 = nax_wfrag_k<N>(wp + k_step + PACKED_W, lane);
+    \\      wp += wp_stride;
+    \\      for (short s = 0; s < 8; s++) {
+    \\        right[s] = w00[s];
+    \\        right[8 + s] = w01[s];
+    \\        right[16 + s] = w10[s];
+    \\        right[24 + s] = w11[s];
+    \\      }
+    \\      const half4 a0 = *(const device half4 *)(x0 + kbase);
+    \\      const half4 a1 = *(const device half4 *)(x1 + kbase);
+    \\      const half4 a2 = *(const device half4 *)(x0 + kbase + TILE);
+    \\      const half4 a3 = *(const device half4 *)(x1 + kbase + TILE);
+    \\      for (uint c = 0u; c < 4u; c++) { left[c] = a0[c]; left[4u + c] = a1[c]; left[8u + c] = a2[c]; left[12u + c] = a3[c]; }
+    \\      op.run(left, right, d);
+    \\    }
+    \\    if ((IT & 1u) != 0u && k == 0u) {
+    \\      const uint ktail = (IT - 1u) * TILE;
+    \\      const device uint *wt = wp_base + (size_t)(IT - 1u) * k_step;
+    \\      const nfrag w00 = nax_wfrag_k<N>(wt, lane);
+    \\      const nfrag w01 = nax_wfrag_k<N>(wt + PACKED_W, lane);
+    \\      for (short s = 0; s < 8; s++) {
+    \\        right[s] = w00[s];
+    \\        right[8 + s] = w01[s];
+    \\        right[16 + s] = half(0.0h);
+    \\        right[24 + s] = half(0.0h);
+    \\      }
+    \\      const half4 a0 = *(const device half4 *)(x0 + ktail);
+    \\      const half4 a1 = *(const device half4 *)(x1 + ktail);
+    \\      for (uint c = 0u; c < 4u; c++) { left[c] = a0[c]; left[4u + c] = a1[c]; left[8u + c] = half(0.0h); left[12u + c] = half(0.0h); }
+    \\      op.run(left, right, d);
+    \\    }
+    \\    const uint sbase = tile * R * 128u + lane;
+    \\    if (k >= R) {
+    \\      #pragma clang loop unroll(full)
+    \\      for (uint j = 0u; j < 4u; j++) {
+    \\        scratch[sbase + (k - R) * 128u + j * 32u] = float4(d[4u * j], d[4u * j + 1u], d[4u * j + 2u], d[4u * j + 3u]);
+    \\      }
+    \\    }
+    \\    threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\    if (k < R) {
+    \\      #pragma clang loop unroll(full)
+    \\      for (uint j = 0u; j < 4u; j++) {
+    \\        const float4 v = scratch[sbase + k * 128u + j * 32u];
+    \\        d[4u * j] += v.x; d[4u * j + 1u] += v.y; d[4u * j + 2u] += v.z; d[4u * j + 3u] += v.w;
+    \\      }
+    \\      if (k > 0u) {
+    \\        #pragma clang loop unroll(full)
+    \\        for (uint j = 0u; j < 4u; j++) {
+    \\          scratch[sbase + k * 128u + j * 32u] = float4(d[4u * j], d[4u * j + 1u], d[4u * j + 2u], d[4u * j + 3u]);
+    \\        }
+    \\      }
+    \\    }
+    \\    threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\    if (k == 0u) {
+    \\      for (uint s = 1u; s < R; s++) {
+    \\        #pragma clang loop unroll(full)
+    \\        for (uint j = 0u; j < 4u; j++) {
+    \\          const float4 v = scratch[sbase + s * 128u + j * 32u];
+    \\          d[4u * j] += v.x; d[4u * j + 1u] += v.y; d[4u * j + 2u] += v.z; d[4u * j + 3u] += v.w;
+    \\        }
+    \\      }
+    \\      nax_store(d, y, m_base, uint(ODIM), output_base, origin, m_live);
+    \\    }
+    \\    base_r += k8 ? chunk : 32u;
+    \\    if (base_r < run_end || run_end < end) threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\  }
+    \\  row = run_end;
+    \\}
+;
+
+pub const GEMM_NAX_KPAR_TM_SOURCE: [:0]const u8 = metalReplaceFound(
+    metalReplaceFound(GEMM_NAX_KPAR_SOURCE, "const device uint *wp_base = trellis_e + (size_t)(output_base / TILE) * PACKED_W;", "const device uint *wp_base = trellis_e + (size_t)(output_base / (2u * TILE)) * (size_t)IT * 2u * PACKED_W;"),
+    "const size_t k_step = (size_t)OT * PACKED_W;",
+    "const size_t k_step = 2u * PACKED_W;",
 );
 
 /// Local activation tiles keep their original MMA order. Physical pitches

@@ -487,6 +487,29 @@ pub var int8_prefill_force: ?bool = null;
 
 var int8_prefill_env: ?bool = null;
 
+const EnvBool = struct {
+    loaded: bool = false,
+    val: ?bool = null,
+
+    fn get(self: *@This(), comptime name: [*:0]const u8) ?bool {
+        if (!self.loaded) {
+            self.loaded = true;
+            if (std.c.getenv(name)) |raw| {
+                const s = std.mem.span(raw);
+                if (s.len > 0) self.val = !(s[0] == '0' or s[0] == 'f' or s[0] == 'F' or s[0] == 'n' or s[0] == 'N');
+            }
+        }
+        return self.val;
+    }
+};
+
+var env_m16_f16_kpar: EnvBool = .{};
+
+/// Runtime env override `SUSHI_EXL3_M16_F16` (`null` = policy default: ON for Class.d PAIR1 tile_major `nslots <= 16*E`).
+pub fn m16F16KparForce() ?bool {
+    return env_m16_f16_kpar.get("SUSHI_EXL3_M16_F16");
+}
+
 /// Test seam: force decode-once dense INT8 NAX GEMM (`BM=64, BN=128` unfused / `BM=32, BN=128` fused) on/off (`null` = ON).
 pub var dense_i8_fast_force: ?bool = null;
 
@@ -956,6 +979,7 @@ pub const WindowTable = struct {
     nlives: mlx.mlx_array,
     nwin: c_int,
     sparse_verify: bool = false,
+    f16_kpar: bool = false,
     moe_i8_schedule: ?policy.MoeI8Schedule = null,
 };
 
@@ -1192,11 +1216,13 @@ const ResidentGemmKey = struct {
     rows: c_int,
     win: c_int,
     inv_sw: ?u16,
+    threads: c_int = 128,
 };
 
 var resident_gemm_cfgs: kernel_src.CfgCache(ResidentGemmKey, 64) = .{};
 
 var resident_gemm_slots: [2][2]kernel_src.KernelSlots = @splat(@splat(kernel_src.no_kernels));
+var resident_gemm_kpar_slots: [2]kernel_src.KernelSlots = @splat(kernel_src.no_kernels);
 
 pub fn residentGemmVariant(comptime i8_act: bool, comptime pm: bool) struct { slots: *kernel_src.KernelSlots, name: [:0]const u8 } {
     const name = "sushi_exl3_resident_gemm" ++ (if (i8_act) "_i8" else "") ++ (if (pm) "_pm" else "");
@@ -1211,6 +1237,12 @@ fn residentGemmKernel(dec: exl3.Decode, comptime i8_act: bool, comptime pm: bool
     const ins = if (i8_act) &[_][*:0]const u8{ "x", "xs", "trellis", "eids", "wstarts", "wnlive" } else &[_][*:0]const u8{ "x", "trellis", "eids", "wstarts", "wnlive" };
     const variant = residentGemmVariant(i8_act, pm);
     return kernel_src.codebookKernelWith(variant.slots, dec, variant.name, ins, &.{"y"}, src_f16.residentGemm(raw, pm), src_f16.GEMM_NAX_INCLUDES ++ src_f16.GEMM_NAX_FRAGS);
+}
+
+fn residentGemmKparKernel(dec: exl3.Decode, comptime pm: bool) !mlx.mlx_fast_metal_kernel {
+    const raw = if (pm) src_f16.GEMM_NAX_KPAR_TM_SOURCE else src_f16.GEMM_NAX_KPAR_SOURCE;
+    const name = if (pm) "sushi_exl3_resident_gemm_kpar_pm" else "sushi_exl3_resident_gemm_kpar";
+    return kernel_src.codebookKernelWith(&resident_gemm_kpar_slots[@intFromBool(pm)], dec, name, &.{ "x", "trellis", "eids", "wstarts", "wnlive" }, &.{"y"}, src_f16.residentGemm(raw, pm), src_f16.GEMM_NAX_INCLUDES ++ src_f16.GEMM_NAX_FRAGS);
 }
 
 pub fn residentGemmSorted(
@@ -1263,6 +1295,7 @@ pub fn residentGemmSortedFor(
     };
     const allow_bn128 = !@import("builtin").is_test or bn128.moe_i8_bn128_force != false;
     const allow_bm32 = !@import("builtin").is_test or bm32.force != false;
+    const pm = order == .tile_major;
     const want_bm16 = xs != null and allow_bn128 and (tab.sparse_verify or tab.moe_i8_schedule == .bm16_bn128);
     if (xs) |scales| {
         if (want_bm16) {
@@ -1283,30 +1316,32 @@ pub fn residentGemmSortedFor(
                 return bn64.gemmSortedOrdered(s, x, scales, trellis, eids, win, tab, order, tiles, into, dec);
         }
     }
-    if (@rem(out_dim, 128) != 0) return error.BadExl3Shape;
+    const use_f16_kpar = xs == null and tab.f16_kpar and @rem(out_dim, 32) == 0;
+    if (!use_f16_kpar and @rem(out_dim, 128) != 0) return error.BadExl3Shape;
     const sparse = want_bm16 and bn128.serves(tiles, order);
-    const grid_yx = (xs == null or sparse) and gemmGridYx(sh[1], out_dim, tab.nwin, win);
+    const grid_yx = gemmGridYx(sh[1], out_dim, tab.nwin, win);
     const eff_win: c_int = if (grid_yx) win + 65536 else win;
-    const key: ResidentGemmKey = .{ .tiles = tiles, .it_stride = ts[1], .ot_stride = ts[2], .rows = sh[0], .n = rate.n, .win = eff_win, .inv_sw = inv_sw };
+    const tg_threads: c_int = if (use_f16_kpar) 256 else 128;
+    const key: ResidentGemmKey = .{ .tiles = tiles, .it_stride = ts[1], .ot_stride = ts[2], .rows = sh[0], .n = rate.n, .win = eff_win, .inv_sw = inv_sw, .threads = tg_threads };
     const cfg = resident_gemm_cfgs.get(key) orelse blk: {
         const c = mlx.mlx_fast_metal_kernel_config_new();
         errdefer _ = mlx.mlx_fast_metal_kernel_config_free(c);
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &.{ sh[0], out_dim }, 2, .float16));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(c, 128, 1, 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(c, tg_threads, 1, 1));
         inline for (.{ "NHW", "IDIM", "ODIM", "WIN", "IT_STRIDE", "OT_STRIDE", "IT_LO", "OT_LO" }, .{ @as(c_int, @intCast(rate.n)), sh[1], out_dim, eff_win, ts[1], ts[2], tiles.it_lo, tiles.ot_lo }) |name, value|
             try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, name, value));
         if (inv_sw) |bits| try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "INV_SW_H", bits));
         resident_gemm_cfgs.put(key, c);
         break :blk c;
     };
-    if (sparse or grid_yx) {
+    if (use_f16_kpar or (xs != null and !sparse)) {
+        const col_tgs = @divExact(out_dim, 32);
+        const gx = std.math.mul(c_int, if (grid_yx) tab.nwin else col_tgs, tg_threads) catch return error.BadExl3Shape;
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, gx, if (grid_yx) col_tgs else tab.nwin, 1));
+    } else {
         const dims = try bn128.grid(out_dim, tab.nwin, grid_yx);
         try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, dims[0], dims[1], 1));
-    } else {
-        const grid_x = std.math.mul(c_int, out_dim, if (xs != null) 4 else 1) catch return error.BadExl3Shape;
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, grid_x, tab.nwin, 1));
     }
-    const pm = order == .tile_major;
     if (xs) |scales| {
         const k = if (sparse) try bn128.kernel(dec, order) else if (pm) try residentGemmKernel(dec, true, true) else try residentGemmKernel(dec, true, false);
         const inputs = [_]mlx.mlx_array{ x, scales, trellis, eids, tab.starts, tab.nlives };
@@ -1320,7 +1355,12 @@ pub fn residentGemmSortedFor(
         }
         return out;
     }
-    const k = if (pm) try residentGemmKernel(dec, false, true) else try residentGemmKernel(dec, false, false);
+    const k = if (use_f16_kpar)
+        (if (pm) try residentGemmKparKernel(dec, true) else try residentGemmKparKernel(dec, false))
+    else if (pm)
+        try residentGemmKernel(dec, false, true)
+    else
+        try residentGemmKernel(dec, false, false);
     return applySortedGemm(s, k, cfg, x, trellis, eids, tab, into);
 }
 
@@ -1410,9 +1450,12 @@ fn gemmSortedI8Into(
         if (served) return residentGemmSortedFor(s, x.q, x.scales, trellis, eids, win, tab, order, tiles, into, dec);
     }
     const nk = try getGemmNaxI8KernelFor(dec, order, s);
-    const cfg = try gemmNaxI8Cfg(.{ .in_dim = in_dim, .out_dim = out_dim, .rows = n, .win = win, .n = rate.n, .inv_sw_h_bits = ws.inv_sw_h_bits });
-    const grid_x = std.math.cast(c_int, @as(i64, out_dim) * 4) orelse return error.BadExl3Shape;
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, grid_x, tab.nwin, 1));
+    const grid_yx = gemmGridYx(in_dim, out_dim, tab.nwin, win);
+    const eff_win: c_int = if (grid_yx) win + 65536 else win;
+    const cfg = try gemmNaxI8Cfg(.{ .in_dim = in_dim, .out_dim = out_dim, .rows = n, .win = eff_win, .n = rate.n, .inv_sw_h_bits = ws.inv_sw_h_bits });
+    const col_tgs = @divExact(out_dim, 32);
+    const grid_x = std.math.mul(c_int, if (grid_yx) tab.nwin else col_tgs, 128) catch return error.BadExl3Shape;
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, grid_x, if (grid_yx) col_tgs else tab.nwin, 1));
     const inputs = [_]mlx.mlx_array{ x.q, x.scales, trellis, eids, tab.starts, tab.nlives };
     const inputs_vec = mlx.mlx_vector_array_new_data(&inputs, inputs.len);
     defer _ = mlx.mlx_vector_array_free(inputs_vec);

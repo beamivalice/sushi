@@ -942,6 +942,12 @@ pub fn resolveSingleRateTyped(
     } else if (std.mem.eql(u8, parsed.base, "sushi_exl3_resident_gemm_pm")) blk: {
         if (!hasResidentGemmArgs(targs)) return false;
         break :blk "sushi_exl3_k4_gemm_nax_tm";
+    } else if (std.mem.eql(u8, parsed.base, "sushi_exl3_resident_gemm_kpar")) blk: {
+        if (!hasResidentGemmArgs(targs)) return false;
+        break :blk "sushi_exl3_k4_gemm_nax_kpar";
+    } else if (std.mem.eql(u8, parsed.base, "sushi_exl3_resident_gemm_kpar_pm")) blk: {
+        if (!hasResidentGemmArgs(targs)) return false;
+        break :blk "sushi_exl3_k4_gemm_nax_kpar_tm";
     } else if (std.mem.eql(u8, parsed.base, "sushi_exl3_resident_gemm_i8")) blk: {
         if (!hasResidentGemmArgs(targs)) return false;
         break :blk "sushi_exl3_k4_gemm_nax_i8";
@@ -2944,9 +2950,11 @@ test "metallib_exl3: NSG and NSPLIT=1 resolution on DS4.1 fz_*_snax and rg_*_pre
     p_g0_bad[6] = .{ .name = "NSG", .value = .{ .int = 6 } };
     try t.expect(!resolve("sushi_exl3_fz_pair_pair1_w16_sspec1_w15_n96_t37f72431_40x40_g0_snax_tm", &pair_in, &pair_outs, &p_g0_bad, &res));
 
-    // g2 fz_pair_g2_snax with IDIM=5120, NSPLIT=1, NSG=16
+    // g2 and g4 fz_pair_g*_snax with IDIM=5120, NSPLIT=1, NSG=16
     const p_g2_args = [_]RuntimeTarg{.{ .name = "GROUP", .value = .{ .int = 2 } }} ++ p_g0_args;
     try t.expect(resolve("sushi_exl3_fz_pair_pair1_w16_sspec1_w15_n96_t37f72431_40x40_g2_snax_tm", &pair_in, &pair_outs, &p_g2_args, &res));
+    const p_g4_args = [_]RuntimeTarg{.{ .name = "GROUP", .value = .{ .int = 4 } }} ++ p_g0_args;
+    try t.expect(resolve("sushi_exl3_fz_pair_pair1_w16_sspec1_w15_n96_t37f72431_40x40_g4_snax_tm", &pair_in, &pair_outs, &p_g4_args, &res));
 
     // g0/g2 fz_down_snax with IDIM=2304, NSG=6 passes; NSG=16 (144 % 32 != 0) rejected
     const d_g0_args = [_]RuntimeTarg{
@@ -2983,6 +2991,8 @@ test "metallib_exl3: NSG and NSPLIT=1 resolution on DS4.1 fz_*_snax and rg_*_pre
     try t.expect(resolve("sushi_exl3_fz_down_pair1_w16_sspec1_w15_n96_t37f72431_40x0_g0_snax_tm", &down_in, &down_outs, &d_g0_args, &res));
     const d_g2_args = [_]RuntimeTarg{.{ .name = "GROUP", .value = .{ .int = 2 } }} ++ d_g0_args;
     try t.expect(resolve("sushi_exl3_fz_down_pair1_w16_sspec1_w15_n96_t37f72431_40x0_g2_snax_tm", &down_in, &down_outs, &d_g2_args, &res));
+    const d_g4_args = [_]RuntimeTarg{.{ .name = "GROUP", .value = .{ .int = 4 } }} ++ d_g0_args;
+    try t.expect(resolve("sushi_exl3_fz_down_pair1_w16_sspec1_w15_n96_t37f72431_40x0_g4_snax_tm", &down_in, &down_outs, &d_g4_args, &res));
     var d_g0_bad = d_g0_args;
     d_g0_bad[5] = .{ .name = "NSG", .value = .{ .int = 16 } };
     try t.expect(!resolve("sushi_exl3_fz_down_pair1_w16_sspec1_w15_n96_t37f72431_40x0_g0_snax_tm", &down_in, &down_outs, &d_g0_bad, &res));
@@ -3007,4 +3017,25 @@ test "metallib_exl3: NSG and NSPLIT=1 resolution on DS4.1 fz_*_snax and rg_*_pre
         .{ .name = "NSG", .value = .{ .int = 6 } },
     };
     try t.expect(resolve("sushi_exl3_rg_down_prepared_pair1_w16_40x0_tm", down_in[0..4], &.{.float16}, &rg_d_args, &res));
+
+    // Lossless F16 KPAR=8/4 resident GEMM resolution (pair-major + pack)
+    const kpar_in = [_]RuntimeInput{
+        .{ .name = "x", .dtype = .float16 },
+        .{ .name = "trellis", .dtype = .uint16 },
+        .{ .name = "eids", .dtype = .uint32 },
+        .{ .name = "wstarts", .dtype = .uint32 },
+        .{ .name = "wnlive", .dtype = .uint32 },
+    };
+    const kpar_args = [_]RuntimeTarg{
+        .{ .name = "NHW", .value = .{ .int = 40 } },
+        .{ .name = "IDIM", .value = .{ .int = 5120 } },
+        .{ .name = "ODIM", .value = .{ .int = 2304 } },
+        .{ .name = "WIN", .value = .{ .int = 65568 } },
+        .{ .name = "IT_STRIDE", .value = .{ .int = 320 } },
+        .{ .name = "OT_STRIDE", .value = .{ .int = 144 } },
+        .{ .name = "IT_LO", .value = .{ .int = 0 } },
+        .{ .name = "OT_LO", .value = .{ .int = 0 } },
+    };
+    try t.expect(resolve("sushi_exl3_resident_gemm_kpar_pm_pair1", &kpar_in, &.{.float16}, &kpar_args, &res));
+    try t.expect(resolve("sushi_exl3_resident_gemm_kpar_pair1", &kpar_in, &.{.float16}, &kpar_args, &res));
 }

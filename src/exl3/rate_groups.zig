@@ -1037,7 +1037,7 @@ fn i8MidOuts(alloc: std.mem.Allocator, rows: c_int, dim: c_int) ![]const fuse.Ou
 }
 
 fn fzUsesNsg(k: FuseKey) bool {
-    return (k.stage == .pair or k.stage == .down) and k.shared_nax and k.group <= 2;
+    return (k.stage == .pair or k.stage == .down) and k.shared_nax and k.group <= 4;
 }
 
 fn routedPart(alloc: std.mem.Allocator, k: FuseKey, header_text: []const u8) !fuse.Part {
@@ -2383,6 +2383,7 @@ const GroupWindows = struct {
     per_all: c_int,
     n: c_int,
     sparse_verify: bool = false,
+    f16_kpar: bool = false,
     moe_i8_schedule: ?policy.MoeI8Schedule = null,
 
     // Both scans pack each group's live windows from its segment start, one or more slots apiece.
@@ -2756,9 +2757,9 @@ fn gemmPlaneOn(s: mlx.mlx_stream, x: PrepAct, rb: *const Ragged, pi: usize, g: u
     defer _ = mlx.mlx_array_free(nlives);
     try mlx.check(mlx.mlx_slice(&nlives, w.nlives, &[_]c_int{lo}, 1, &[_]c_int{lo + len}, 1, &[_]c_int{1}, 1, s));
     const trellis = projOf(rb.views[g], pi).trellis;
-    const tab: kernels.WindowTable = .{ .starts = starts, .nlives = nlives, .nwin = len, .sparse_verify = w.sparse_verify, .moe_i8_schedule = w.moe_i8_schedule };
+    const tab: kernels.WindowTable = .{ .starts = starts, .nlives = nlives, .nwin = len, .sparse_verify = w.sparse_verify, .f16_kpar = w.f16_kpar, .moe_i8_schedule = w.moe_i8_schedule };
     const order: kernels.TileOrder = if (rb.tile_major) .tile_major else .pack;
-    if (x == .i8 or rb.inter_lo != null) {
+    if (x == .i8 or rb.inter_lo != null or w.f16_kpar) {
         const tiles: kernels.TileView = if (rb.inter_lo) |inter_lo|
             (if (pi == 2)
                 .{ .it_lo = @divExact(inter_lo, 16), .it = @divExact(rb.inter, 16), .ot = @divExact(rb.hidden, 16) }
@@ -2817,7 +2818,7 @@ fn gemmPlaneOn(s: mlx.mlx_stream, x: PrepAct, rb: *const Ragged, pi: usize, g: u
                 .bm64_bn32 => {},
             }
         }
-        if (rb.inter_lo != null) return switch (x) {
+        if (rb.inter_lo != null or w.f16_kpar) return switch (x) {
             .f16 => |a| if (kernels.gemmNaxOn())
                 kernels.residentGemmSorted(s, a, null, trellis, w.local, win, tab, order, tiles, into)
             else blk: {
@@ -3013,9 +3014,13 @@ fn moePrefillFromWith(s: mlx.mlx_stream, x: mlx.mlx_array, src: PlaneSource, slo
     const rows = mlx.getShape(x)[0];
     const n = rows * topk;
     logEngaged(.prefill, rb, 0, 0);
-    const use_i8 = !force_bf16 and rateGroupsInt8Serves(rb, kernels.activeDecode());
+    const active_dec = kernels.activeDecode();
+    const test_i8_pin = @import("builtin").is_test and (bn128.moe_i8_bn128_force != null or kernels.int8_prefill_force != null or kernels.int8_moe_force != null or int8_bn64_force != null);
+    const use_m16_f16 = !test_i8_pin and kernels.gemmNaxOn() and policy.preferM16F16Kpar(device.current().class, active_dec.codebook == .pair1, rb.tile_major, rows, rb.experts, topk, kernels.m16F16KparForce());
+    const use_i8 = !force_bf16 and !use_m16_f16 and rateGroupsInt8Serves(rb, active_dec);
     const win = if (use_i8) kernels.GEMM_I8_WINDOW_MAX_ROWS else kernels.gemmWindowRows();
     var sw = try sortAndWindows(s, rb, slots, n, win);
+    sw.w.f16_kpar = !use_i8 and use_m16_f16;
     sw.w.sparse_verify = use_i8 and bn128.preferFor(rows, rb.experts, topk, if (rb.tile_major) .tile_major else .pack);
     sw.w.moe_i8_schedule = if (use_i8) (if (sw.w.sparse_verify) .bm16_bn128 else policy.moeI8ScheduleFor(rows, rb.experts, topk, rb.tile_major, device.current().class)) else null;
     defer sw.deinit();
@@ -3342,13 +3347,16 @@ fn moePrefillSharedFusedFromWith(s: mlx.mlx_stream, x: mlx.mlx_array, src: Plane
     if (@rem(rb.hidden, 128) != 0 or @rem(rb.inter, 128) != 0 or !sharedServed(se, rb) or rb.count > DIRECT_PLANES) return null;
     try se.dec.requireTable();
     const routed_dec = kernels.activeDecode();
-    const shared_i8 = !force_bf16 and sharedInt8Serves(se, rb);
-    const routed_i8 = !force_bf16 and rateGroupsInt8Serves(rb, routed_dec) and shared_i8;
     const rows = mlx.getShape(x)[0];
     const n = rows * topk;
+    const test_i8_pin = @import("builtin").is_test and (bn128.moe_i8_bn128_force != null or kernels.int8_prefill_force != null or kernels.int8_moe_force != null or int8_bn64_force != null);
+    const use_m16_f16 = !test_i8_pin and kernels.gemmNaxOn() and policy.preferM16F16Kpar(device.current().class, routed_dec.codebook == .pair1, rb.tile_major, rows, rb.experts, topk, kernels.m16F16KparForce());
+    const shared_i8 = !force_bf16 and sharedInt8Serves(se, rb);
+    const routed_i8 = !force_bf16 and !use_m16_f16 and rateGroupsInt8Serves(rb, routed_dec) and shared_i8;
     logEngaged(.prefill, rb, 0, 0);
     const win = if (routed_i8) kernels.GEMM_I8_WINDOW_MAX_ROWS else kernels.gemmWindowRows();
     var sw = try sortAndWindows(s, rb, slots, n, win);
+    sw.w.f16_kpar = !routed_i8 and use_m16_f16;
     sw.w.sparse_verify = routed_i8 and bn128.preferFor(rows, rb.experts, topk, if (rb.tile_major) .tile_major else .pack);
     sw.w.moe_i8_schedule = if (routed_i8) (if (sw.w.sparse_verify) .bm16_bn128 else policy.moeI8ScheduleFor(rows, rb.experts, topk, rb.tile_major, device.current().class)) else null;
     defer sw.deinit();

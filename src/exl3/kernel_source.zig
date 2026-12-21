@@ -92,143 +92,69 @@ pub const WINDOW_MACROS =
 ;
 
 /// Reusable PAIR1 4-group (`G1..G4`) M=1 loader, decoder, and MAC helpers (`N = 24..64` step 2, w16).
-/// Shared verbatim by JIT (`HELPERS_TAIL`) and AOT `mixed_rate` (`metallib_exl3_common.zig`).
-/// Guarded with `if constexpr (N >= 24u && N <= 64u && (N & 1u) == 0u)` so out-of-range rates in
-/// mixed-rate switches (`N = 16..22, 72..128`) instantiate cleanly with zero warnings.
-pub const P1_4GRP_TEMPLATE_HELPERS: [:0]const u8 =
-    \\template<uint N>
-    \\__attribute__((always_inline)) static inline uint2 exl3_p1_load(const device uint *words, uint lane) {
-    \\  if constexpr (N >= 24u && N <= 64u && (N & 1u) == 0u) {
-    \\    constexpr uint W = N / 2u;
-    \\    if constexpr (N == 32u) {
-    \\      return uint2(((const device ushort *)words)[lane ^ 1u], 0u);
-    \\    } else if constexpr (N == 64u) {
-    \\      return uint2(words[lane], words[(lane + 31u) & 31u]);
-    \\    } else if constexpr (N <= 44u) {
-    \\      const uint end = W * lane + W;
-    \\      const uint last = (end - 1u) >> 5u;
-    \\      return uint2(*(const device packed_uint2 *)(words + (last == 0u ? 0u : last - 1u)));
-    \\    } else {
-    \\      const uint end = W * lane + W;
-    \\      const uint last = (end - 1u) >> 5u;
-    \\      const uint prev = (last == 0u) ? (W - 1u) : (last - 1u);
-    \\      return uint2(words[last], words[prev]);
-    \\    }
-    \\  } else {
-    \\    return uint2(0u);
-    \\  }
-    \\}
-    \\template<uint N>
-    \\__attribute__((always_inline)) static inline uint4 exl3_p1_decode4(uint2 raw, uint lane) {
-    \\  if constexpr (N >= 24u && N <= 64u && (N & 1u) == 0u) {
-    \\    constexpr uint W = N / 2u;
-    \\    constexpr uint sh1 = exl3_lane_sh(N, 1u);
-    \\    constexpr uint sh3 = exl3_lane_sh(N, 3u);
-    \\    constexpr uint sh5 = exl3_lane_sh(N, 5u);
-    \\    constexpr uint low = W & (0u - W);
-    \\    constexpr bool pk1 = (sh1 + 16u <= 32u);
-    \\    constexpr bool full = (sh1 + 16u > 32u + (low < 32u ? low : 32u));
-    \\    if constexpr (N == 32u) {
-    \\      const uint a = raw.x;
-    \\      const uint v = (simd_shuffle_rotate_up(a, 1u) << 16u) | a;
-    \\      return uint4(extract_bits(v, 12u, 16u), extract_bits(v, 8u, 16u), extract_bits(v, 4u, 16u), a);
-    \\    } else if constexpr (N == 64u) {
-    \\      const uint curr = raw.x;
-    \\      const uint prev = raw.y;
-    \\      return uint4(((prev << 8u) | (curr >> 24u)) & 0xFFFFu, curr >> 16u, extract_bits(curr, 8u, 16u), curr & 0xFFFFu);
-    \\    } else {
-    \\      const uint end = W * lane + W;
-    \\      const uint s = (0u - end) & 31u;
-    \\      uint a, b;
-    \\      if constexpr (N <= 44u) {
-    \\        const uint last = (end - 1u) >> 5u;
-    \\        const uint wrap = simd_broadcast(raw.y, 31u);
-    \\        a = (last == 0u) ? raw.x : raw.y;
-    \\        b = (last == 0u) ? wrap : raw.x;
-    \\      } else {
-    \\        a = raw.x;
-    \\        b = raw.y;
-    \\      }
-    \\      const uint w0 = uint((((ulong)b << 32u) | (ulong)a) >> s);
-    \\      if constexpr (pk1) {
-    \\        uint c0;
-    \\        if constexpr (sh1 == 16u) c0 = w0 >> 16u;
-    \\        else c0 = extract_bits(w0, sh1, 16u);
-    \\        return uint4(c0, extract_bits(w0, sh3, 16u), extract_bits(w0, sh5, 16u), w0 & 0xFFFFu);
-    \\      } else {
-    \\        uint c0;
-    \\        if constexpr (full) {
-    \\          const uint prior = simd_shuffle_rotate_up(w0, 1u);
-    \\          c0 = (w0 >> sh1) | (extract_bits(prior, 0u, 16u - W + sh1) << (W - sh1));
-    \\        } else {
-    \\          c0 = ((w0 >> sh1) | ((b >> s) << (32u - sh1))) & 0xFFFFu;
-    \\        }
-    \\        uint c1;
-    \\        if constexpr (sh3 == 16u) c1 = w0 >> 16u;
-    \\        else c1 = extract_bits(w0, sh3, 16u);
-    \\        return uint4(c0, c1, extract_bits(w0, sh5, 16u), w0 & 0xFFFFu);
-    \\      }
-    \\    }
-    \\  } else {
-    \\    return uint4(0u);
-    \\  }
-    \\}
-    \\template<uint N, bool Exact = false>
-    \\__attribute__((always_inline)) static inline void exl3_p1_stream_mac2(uint cw16, float2 xv, thread float &acc) {
-    \\  if constexpr (Exact) {
-    \\    #pragma clang fp reassociate(off)
-    \\    const float2 v = exl3_decode2(uint2(0u, cw16));
-    \\    acc = fma(xv.y, v.y, fma(xv.x, v.x, acc));
-    \\  } else {
-    \\    const float2 v = exl3_decode2(uint2(0u, cw16));
-    \\    acc = fma(xv.y, v.y, fma(xv.x, v.x, acc));
-    \\  }
-    \\}
-    \\template<uint N, bool Exact = false>
-    \\__attribute__((always_inline)) static inline void exl3_p1_stream_mac8(uint4 c16, float4 xv, thread float &lo, thread float &hi) {
-    \\  if constexpr (N >= 24u && N <= 64u && (N & 1u) == 0u) {
-    \\    exl3_p1_stream_mac2<N, Exact>(c16.x, xv.xy, lo);
-    \\    exl3_p1_stream_mac2<N, Exact>(c16.y, xv.zw, lo);
-    \\    exl3_p1_stream_mac2<N, Exact>(c16.z, xv.xy, hi);
-    \\    exl3_p1_stream_mac2<N, Exact>(c16.w, xv.zw, hi);
-    \\  }
-    \\}
-    \\template<uint N, bool Exact = false>
-    \\__attribute__((always_inline)) static inline void exl3_p1_pi_mac2(uint cw16, float2 xv, thread float2 &acc) {
-    \\  if constexpr (Exact) {
-    \\    #pragma clang fp reassociate(off)
-    \\    const float2 v = exl3_decode2(uint2(0u, cw16));
-    \\    acc = fma(xv, v, acc);
-    \\  } else {
-    \\    const float2 v = exl3_decode2(uint2(0u, cw16));
-    \\    acc = fma(xv, v, acc);
-    \\  }
-    \\}
-    \\template<uint N, bool Exact = false>
-    \\__attribute__((always_inline)) static inline void exl3_p1_pi_mac8(uint4 c16, float4 xv, thread float2 &lo, thread float2 &hi) {
-    \\  if constexpr (N >= 24u && N <= 64u && (N & 1u) == 0u) {
-    \\    exl3_p1_pi_mac2<N, Exact>(c16.x, xv.xy, lo);
-    \\    exl3_p1_pi_mac2<N, Exact>(c16.y, xv.zw, lo);
-    \\    exl3_p1_pi_mac2<N, Exact>(c16.z, xv.xy, hi);
-    \\    exl3_p1_pi_mac2<N, Exact>(c16.w, xv.zw, hi);
-    \\  }
-    \\}
-    \\template<uint N>
-    \\__attribute__((always_inline)) static inline void exl3_p1_decode_w4(uint4 c16, thread float2 (&w)[4]) {
-    \\  if constexpr (N >= 24u && N <= 64u && (N & 1u) == 0u) {
-    \\    w[0] = exl3_decode2(uint2(0u, c16.x));
-    \\    w[1] = exl3_decode2(uint2(0u, c16.y));
-    \\    w[2] = exl3_decode2(uint2(0u, c16.z));
-    \\    w[3] = exl3_decode2(uint2(0u, c16.w));
-    \\  } else {
-    \\    w[0] = float2(0.0f);
-    \\    w[1] = float2(0.0f);
-    \\    w[2] = float2(0.0f);
-    \\    w[3] = float2(0.0f);
-    \\  }
-    \\}
-    \\
-;
+/// `fc = false`: template `<uint N>` for JIT (`HELPERS_TAIL`) and AOT `mixed_rate`.
+/// `fc = true`: function-constant `(uint N, ...)` for AOT single-rate `fc_nhw` (`metallib_exl3_common.zig`).
+pub fn p14grpHelpers(comptime fc: bool) [:0]const u8 {
+    comptime {
+        const tn = if (fc) "" else "template<uint N>\n";
+        const tex = if (fc) "template<bool Exact = false>\n" else "template<uint N, bool Exact = false>\n";
+        const sfx = if (fc) "_fc" else "";
+        const na = if (fc) "uint N, " else "";
+        const de = if (fc) ", N)" else ")";
+        const cif = if (fc) "if" else "if constexpr";
+        const cv = if (fc) "const" else "constexpr";
+        const guard = struct {
+            fn wrap(comptime fb: []const u8, comptime body: []const u8) []const u8 {
+                if (fc) return "  if (N < 24u || N > 64u || (N & 1u) != 0u) { " ++ fb ++ " }\n" ++ body;
+                return "  if constexpr (N >= 24u && N <= 64u && (N & 1u) == 0u) {\n" ++ body ++ "  } else { " ++ fb ++ " }\n";
+            }
+            fn mac8(comptime name: []const u8, comptime ty: []const u8, comptime stream: bool) []const u8 {
+                var inner: []const u8 = "";
+                for (.{ .{ "x", "xy", "lo" }, .{ "y", "zw", "lo" }, .{ "z", "xy", "hi" }, .{ "w", "zw", "hi" } }) |q| {
+                    const upd = if (stream)
+                        q[2] ++ " = fma(xv." ++ q[1] ++ ".y, v.y, fma(xv." ++ q[1] ++ ".x, v.x, " ++ q[2] ++ "));"
+                    else
+                        q[2] ++ " = fma(xv." ++ q[1] ++ ", v, " ++ q[2] ++ ");";
+                    inner = inner ++ "    { const float2 v = exl3_decode2" ++ sfx ++ "(uint2(0u, c16." ++ q[0] ++ ")" ++ de ++ "; " ++ upd ++ " }\n";
+                }
+                return tex ++ "__attribute__((always_inline)) static inline void exl3_p1_" ++ name ++ "_mac8" ++ sfx ++ "(" ++ na ++ "uint4 c16, float4 xv, thread " ++ ty ++ " &lo, thread " ++ ty ++ " &hi) {\n" ++
+                    wrap("return;", "  if constexpr (Exact) {\n    #pragma clang fp reassociate(off)\n" ++ inner ++ "  } else {\n" ++ inner ++ "  }\n") ++ "}\n";
+            }
+        };
+        return tn ++ "__attribute__((always_inline)) static inline uint2 exl3_p1_load" ++ sfx ++ "(" ++ na ++ "const device uint *words, uint lane) {\n" ++
+            guard.wrap("return uint2(0u);", "  " ++ cv ++ " uint W = N / 2u;\n" ++
+                "  " ++ cif ++ " (N == 32u) return uint2(((const device ushort *)words)[lane ^ 1u], 0u);\n" ++
+                "  else " ++ cif ++ " (N == 64u) return uint2(words[lane], words[(lane + 31u) & 31u]);\n" ++
+                "  else " ++ cif ++ " (N <= 44u) {\n    const uint last = (W * lane + W - 1u) >> 5u;\n    return uint2(*(const device packed_uint2 *)(words + (last == 0u ? 0u : last - 1u)));\n  } else {\n" ++
+                "    const uint last = (W * lane + W - 1u) >> 5u;\n    return uint2(words[last], words[last == 0u ? (W - 1u) : (last - 1u)]);\n  }\n") ++
+            "}\n" ++
+            tn ++ "__attribute__((always_inline)) static inline uint4 exl3_p1_decode4" ++ sfx ++ "(" ++ na ++ "uint2 raw, uint lane) {\n" ++
+            guard.wrap("return uint4(0u);", "  " ++ cv ++ " uint W = N / 2u;\n" ++
+                "  " ++ cif ++ " (N == 32u) {\n    const uint a = raw.x, v = (simd_shuffle_rotate_up(a, 1u) << 16u) | a;\n    return uint4(extract_bits(v, 12u, 16u), extract_bits(v, 8u, 16u), extract_bits(v, 4u, 16u), a);\n  } else " ++
+                cif ++ " (N == 64u) {\n    const uint curr = raw.x, prev = raw.y;\n    return uint4(((prev << 8u) | (curr >> 24u)) & 0xFFFFu, curr >> 16u, extract_bits(curr, 8u, 16u), curr & 0xFFFFu);\n  } else {\n" ++
+                "    " ++ cv ++ " uint sh1 = exl3_lane_sh(N, 1u), sh3 = exl3_lane_sh(N, 3u), sh5 = exl3_lane_sh(N, 5u);\n" ++
+                "    " ++ cv ++ " uint low = W & (0u - W);\n    " ++ cv ++ " bool pk1 = (sh1 + 16u <= 32u);\n" ++
+                "    " ++ cv ++ " bool full = (sh1 + 16u > 32u + (low < 32u ? low : 32u));\n" ++
+                "    const uint end = W * lane + W, s = (0u - end) & 31u;\n    uint a, b;\n" ++
+                "    " ++ cif ++ " (N <= 44u) {\n      const uint last = (end - 1u) >> 5u, wrap = simd_broadcast(raw.y, 31u);\n      a = (last == 0u) ? raw.x : raw.y; b = (last == 0u) ? wrap : raw.x;\n    } else { a = raw.x; b = raw.y; }\n" ++
+                "    const uint w0 = uint((((ulong)b << 32u) | (ulong)a) >> s);\n    uint c0;\n" ++
+                "    " ++ cif ++ " (pk1) { c0 = (sh1 == 16u) ? (w0 >> 16u) : extract_bits(w0, sh1 & 15u, 16u); }\n" ++
+                "    else " ++ cif ++ " (full) {\n      const uint prior = simd_shuffle_rotate_up(w0, 1u);\n      c0 = (w0 >> sh1) | (extract_bits(prior, 0u, (16u - W + sh1) & 31u) << ((W - sh1) & 31u));\n    } else { c0 = ((w0 >> sh1) | ((b >> s) << ((32u - sh1) & 31u))) & 0xFFFFu; }\n" ++
+                "    const uint c1 = (sh3 == 16u) ? (w0 >> 16u) : extract_bits(w0, sh3 & 15u, 16u);\n" ++
+                "    return uint4(c0, c1, extract_bits(w0, sh5 & 15u, 16u), w0 & 0xFFFFu);\n  }\n") ++
+            "}\n" ++
+            guard.mac8("stream", "float", true) ++
+            guard.mac8("pi", "float2", false) ++
+            tn ++ "__attribute__((always_inline)) static inline void exl3_p1_decode_w4" ++ sfx ++ "(" ++ na ++ "uint4 c16, thread float2 (&w)[4]) {\n" ++
+            guard.wrap("w[0] = w[1] = w[2] = w[3] = float2(0.0f);", "  w[0] = exl3_decode2" ++ sfx ++ "(uint2(0u, c16.x)" ++ de ++ ";\n" ++
+                "  w[1] = exl3_decode2" ++ sfx ++ "(uint2(0u, c16.y)" ++ de ++ ";\n" ++
+                "  w[2] = exl3_decode2" ++ sfx ++ "(uint2(0u, c16.z)" ++ de ++ ";\n" ++
+                "  w[3] = exl3_decode2" ++ sfx ++ "(uint2(0u, c16.w)" ++ de ++ ";\n") ++
+            "}\n";
+    }
+}
+
+pub const P1_4GRP_TEMPLATE_HELPERS: [:0]const u8 = p14grpHelpers(false);
 
 pub const HELPERS_TAIL: [:0]const u8 =
     \\// Eight weights span N/2 whole bits, so weight j of an eight-weight group
