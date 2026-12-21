@@ -1922,6 +1922,39 @@ fn syncPrefixCheckpointSettings(entry: *model_registry_mod.LoadedModel, c: *cons
     }
 }
 
+/// Returns false when a live RAM/disk prefix-cache tier transition on a sealed Cooler `static_ledger`
+/// model would raise any component of its sealed `RequestTerms` (requiring reload).
+fn livePrefixFitsLedger(
+    c: *const model_mod.ModelConfig,
+    new_ram: ?prefix_policy.RamCacheAsk,
+    new_disk: ?prefix_policy.DiskCacheAsk,
+) bool {
+    const l = c.static_ledger orelse return true;
+    const cur = l.terms orelse return true;
+    var probe = c.snapshot();
+    if (!probe.prefix_cache.stamped) {
+        probe.prefix_cache.plan.ram = bills_policy.ramAskFor(c);
+        probe.prefix_cache.setDiskAsk(bills_policy.diskAskFor(c));
+        probe.prefix_cache.stamped = true;
+    }
+    if (new_ram) |ram_ask| {
+        probe.prefix_cache.plan.ram = ram_ask;
+        probe.prefix_cache.setRamActive(ram_ask.enabled);
+    }
+    if (new_disk) |disk_ask| {
+        probe.prefix_cache.setDiskAsk(disk_ask);
+        if (!disk_ask.enabled()) probe.prefix_cache.setDiskDeclined(false);
+    }
+    const chunk: u64 = if (c.static_prefill_chunk != 0) c.static_prefill_chunk else bills_ledger.chunkBeforeLoad(&probe);
+    const next = bills_ledger.ledgerTermsAt(&probe, bills_policy.defaultKvBits(&probe), chunk) orelse return true;
+    if (next.per_token > cur.per_token or
+        next.fixed > cur.fixed or
+        next.points > cur.points or
+        next.copy_cap > cur.copy_cap) return false;
+    if ((next.points > 0 or next.copy_cap > 0) and next.persist_from < cur.persist_from) return false;
+    return true;
+}
+
 /// Pure, inference-thread-safe hot-reconfig engine over a ready `LoadedModel`.
 /// Never corrupts live inference state: structural knobs require `entry.refcount == 0`,
 /// Cooler-planned envelopes never exceed recorded reach/host-ring bounds, and unsupported
@@ -2302,7 +2335,7 @@ pub fn applyModelEditsOnEntryWithResolver(
                     if (ram_ask.enabled) {
                         const was_off = !hc.ram_enabled;
                         const enable_ssm_cps = bills_policy.effectiveSsmCheckpointStride(server_state.ssm_checkpoint_stride, true, if (hc.disk != null) 1 else 0) > 0;
-                        if (was_off and (!idle or !prefix_cache_mod.HotPrefixCache.shouldUse(c, enable_ssm_cps))) continue;
+                        if (was_off and (!idle or !prefix_cache_mod.HotPrefixCache.shouldUse(c, enable_ssm_cps) or !livePrefixFitsLedger(c, ram_ask, null))) continue;
                         var ssd_idle_mem: u64 = 0;
                         const budget = resolveLiveRamBudget(c, ram_ask, hc.residentBytes(), true, mem_resolver, &ssd_idle_mem);
                         hc.ram_enabled = true;
@@ -2323,7 +2356,7 @@ pub fn applyModelEditsOnEntryWithResolver(
                         c.prefix_cache.setResolvedRamBytes(ssd_idle_mem);
                         c.prefix_cache.setRamActive(true);
                     } else {
-                        if (!idle or hc.hasDirtyEntries()) continue;
+                        if (!idle or hc.hasDirtyEntries() or !livePrefixFitsLedger(c, ram_ask, null)) continue;
                         hc.clearRamEntries("prefix_cache_mem_gb disabled");
                         hc.ssd_idle_mem = 0;
                         hc.ram_enabled = false;
@@ -2336,7 +2369,7 @@ pub fn applyModelEditsOnEntryWithResolver(
                 } else if (ram_ask.enabled) {
                     const was_off = !hc.ram_enabled;
                     const enable_ssm_cps = bills_policy.effectiveSsmCheckpointStride(server_state.ssm_checkpoint_stride, true, if (hc.disk != null) 1 else 0) > 0;
-                    if (was_off and (!idle or !prefix_cache_mod.HotPrefixCache.shouldUse(c, enable_ssm_cps))) continue;
+                    if (was_off and (!idle or !prefix_cache_mod.HotPrefixCache.shouldUse(c, enable_ssm_cps) or !livePrefixFitsLedger(c, ram_ask, null))) continue;
                     var ssd_idle_mem: u64 = 0;
                     const budget = resolveLiveRamBudget(c, ram_ask, hc.residentBytes(), false, mem_resolver, &ssd_idle_mem);
                     hc.ram_enabled = true;
@@ -2356,7 +2389,7 @@ pub fn applyModelEditsOnEntryWithResolver(
                     c.prefix_cache.setResolvedRamBytes(budget);
                     c.prefix_cache.setRamActive(true);
                 } else {
-                    if (!idle or hc.hasDirtyEntries()) continue;
+                    if (!idle or hc.hasDirtyEntries() or !livePrefixFitsLedger(c, ram_ask, null)) continue;
                     hc.clearRamEntries("prefix_cache_mem_gb disabled");
                     hc.ram_enabled = false;
                     hc.max_kv_bytes = 0;
@@ -2376,7 +2409,7 @@ pub fn applyModelEditsOnEntryWithResolver(
                 static_bill.syncParked(entry);
             } else if (ram_ask.enabled) {
                 const enable_ssm_cps = bills_policy.effectiveSsmCheckpointStride(server_state.ssm_checkpoint_stride, true, 0) > 0;
-                if (!idle or !prefix_cache_mod.HotPrefixCache.shouldUse(c, enable_ssm_cps)) continue;
+                if (!idle or !prefix_cache_mod.HotPrefixCache.shouldUse(c, enable_ssm_cps) or !livePrefixFitsLedger(c, ram_ask, null)) continue;
                 const ram_backing: prefix_arch.RamBacking = if (xfm) |x| prefix_arch.ramBacking(x) else .snapshots;
                 const seats_ram = ram_backing == .seats;
                 const traits = prefix_arch.traits(c, !seats_ram);
@@ -2421,6 +2454,8 @@ pub fn applyModelEditsOnEntryWithResolver(
             if (isLocked(locks, e.key) or !idle) continue;
             const model_gb: ?u32 = if (e.value) |v| std.math.cast(u32, v.integer) else null;
             if (model_gb != @as(?u32, 0)) continue;
+            const off_ask: prefix_policy.DiskCacheAsk = .{ .mode = .off, .bytes = 0, .source = .model_key };
+            if (!livePrefixFitsLedger(c, null, off_ask)) continue;
             if (entry.prefix_cache) |*hc| {
                 if (hc.ssd_first) continue;
                 if (hc.detachDisk()) |d| {
@@ -2429,7 +2464,6 @@ pub fn applyModelEditsOnEntryWithResolver(
             }
             syncPrefixCheckpointSettings(entry, c);
             entry.disk_stats.publish(.{});
-            const off_ask: prefix_policy.DiskCacheAsk = .{ .mode = .off, .bytes = 0, .source = .model_key };
             c.prefix_cache.setDiskAsk(off_ask);
             c.prefix_cache.setModelDiskGb(0);
             c.prefix_cache.setDiskDeclined(false);
@@ -6948,6 +6982,93 @@ test "settings api: live prefix_cache_mem_gb configures and clears checkpoint st
 
         const r_off = applyModelEditsOnEntry(a, entry, &.{.{ .key = "prefix_cache_mem_gb", .value = .{ .integer = 0 } }}, &empty_locks);
         try testing.expectEqual(@as(usize, 1), r_off.applied);
+        try testing.expectEqual(@as(u32, 0), entry.ssm_checkpoint_stride);
+    }
+
+    // 3. Sealed Cooler static_ledger qwen4_exp model refuses live tier changes that raise sealed RequestTerms.
+    if (comptime arch_config.has("qwen4")) {
+        var cfg: model_mod.ModelConfig = .{
+            .model_type = "qwen4_exp",
+            .hidden_size = 2560,
+            .num_hidden_layers = 48,
+            .full_attention_interval = 4,
+            .num_attention_heads = 24,
+            .num_key_value_heads = 2,
+            .head_dim = 256,
+            .linear_num_key_heads = 16,
+            .linear_num_value_heads = 32,
+            .linear_key_head_dim = 128,
+            .linear_value_head_dim = 128,
+            .linear_conv_kernel_dim = 4,
+            .max_concurrent = 2,
+            .static_prefill_chunk = 2048,
+        };
+        cfg.prefix_cache.stamped = true;
+        cfg.prefix_cache.plan.ram = .{ .enabled = false, .bytes = 0, .source = .model_key };
+        cfg.prefix_cache.setDiskAsk(.{ .mode = .off, .bytes = 0, .source = .model_key });
+        const cur_terms = bills_ledger.ledgerTermsAt(&cfg, bills_policy.defaultKvBits(&cfg), cfg.static_prefill_chunk).?;
+        var ledger: @import("billing/ledger.zig").Ledger = .{};
+        ledger.terms = cur_terms;
+        cfg.static_ledger = &ledger;
+        defer cfg.static_ledger = null;
+
+        var reg = try model_registry_mod.ModelRegistry.init(a, testing.io, null, 2, 0, null);
+        defer reg.deinit();
+        const entry = try reg.registerStub("q4-ledger-pc", "/tmp/q4-ledger-pc", 1);
+        entry.state = .ready;
+        entry.config = &cfg;
+        defer {
+            if (entry.prefix_cache) |*hc| hc.deinit();
+            entry.prefix_cache = null;
+            entry.config = null;
+        }
+
+        // 0 -> 2 GiB raises `points` (GDN checkpoints) past sealed `cur_terms.points == 0` -> refused.
+        const r_refused = applyModelEditsOnEntry(a, entry, &.{.{ .key = "prefix_cache_mem_gb", .value = .{ .integer = 2 } }}, &empty_locks);
+        try testing.expectEqual(@as(usize, 0), r_refused.applied);
+        try testing.expect(entry.prefix_cache == null);
+        try testing.expectEqual(@as(u32, 0), entry.ssm_checkpoint_stride);
+
+        // Existing HotPrefixCache with ram_enabled=false (`was_off` branch) is also refused.
+        entry.prefix_cache = prefix_cache_mod.HotPrefixCache.initWithMem(a, 0, 0);
+        entry.prefix_cache.?.ram_enabled = false;
+        const r_was_off = applyModelEditsOnEntry(a, entry, &.{.{ .key = "prefix_cache_mem_gb", .value = .{ .integer = 2 } }}, &empty_locks);
+        try testing.expectEqual(@as(usize, 0), r_was_off.applied);
+        try testing.expect(!entry.prefix_cache.?.ram_enabled);
+        try testing.expectEqual(@as(u32, 0), entry.ssm_checkpoint_stride);
+    }
+
+    // 4. Sealed Cooler static_ledger dsv41 model refuses live 0 -> >0 RAM enable (per_token 1x -> 5x).
+    if (comptime arch_config.has("dsv41")) {
+        var cfg: model_mod.ModelConfig = .{
+            .model_type = "deepseek_v41",
+            .max_concurrent = 2,
+            .static_prefill_chunk = 2048,
+            .dsv41 = try arch_config.releaseOwn("dsv41"),
+        };
+        cfg.prefix_cache.stamped = true;
+        cfg.prefix_cache.plan.ram = .{ .enabled = false, .bytes = 0, .source = .model_key };
+        cfg.prefix_cache.setDiskAsk(.{ .mode = .off, .bytes = 0, .source = .model_key });
+        const cur_terms = bills_ledger.ledgerTermsAt(&cfg, bills_policy.defaultKvBits(&cfg), cfg.static_prefill_chunk).?;
+        var ledger: @import("billing/ledger.zig").Ledger = .{};
+        ledger.terms = cur_terms;
+        cfg.static_ledger = &ledger;
+        defer cfg.static_ledger = null;
+
+        var reg = try model_registry_mod.ModelRegistry.init(a, testing.io, null, 2, 0, null);
+        defer reg.deinit();
+        const entry = try reg.registerStub("dsv41-ledger-pc", "/tmp/dsv41-ledger-pc", 1);
+        entry.state = .ready;
+        entry.config = &cfg;
+        defer {
+            if (entry.prefix_cache) |*hc| hc.deinit();
+            entry.prefix_cache = null;
+            entry.config = null;
+        }
+
+        const r_refused = applyModelEditsOnEntry(a, entry, &.{.{ .key = "prefix_cache_mem_gb", .value = .{ .integer = 2 } }}, &empty_locks);
+        try testing.expectEqual(@as(usize, 0), r_refused.applied);
+        try testing.expect(entry.prefix_cache == null);
         try testing.expectEqual(@as(u32, 0), entry.ssm_checkpoint_stride);
     }
 }
