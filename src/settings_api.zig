@@ -6986,7 +6986,7 @@ test "settings api: live prefix_cache_mem_gb configures and clears checkpoint st
     }
 
     // 3. Sealed Cooler static_ledger qwen4_exp model refuses live tier changes that raise sealed RequestTerms.
-    if (comptime arch_config.has("qwen4")) {
+    if (comptime @hasField(@import("arch/registry.zig").Tag, "qwen4")) {
         var cfg: model_mod.ModelConfig = .{
             .model_type = "qwen4_exp",
             .hidden_size = 2560,
@@ -7039,7 +7039,7 @@ test "settings api: live prefix_cache_mem_gb configures and clears checkpoint st
     }
 
     // 4. Sealed Cooler static_ledger dsv41 model refuses live 0 -> >0 RAM enable (per_token 1x -> 5x).
-    if (comptime arch_config.has("dsv41")) {
+    if (comptime @hasField(@import("arch/registry.zig").Tag, "dsv41")) {
         var cfg: model_mod.ModelConfig = .{
             .model_type = "deepseek_v41",
             .max_concurrent = 2,

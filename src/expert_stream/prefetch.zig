@@ -1842,7 +1842,7 @@ test "prefetcher: staging cutoff precedes credit debit and stageSpanChecked guar
 
 test "prefetcher: drainLandedWaste folds unclaimed admissions and overlapping landed+active claims account hits and waste" {
     const t = std.testing;
-    var layers: [3]LayerState = @splat(.{});
+    var layers: [3]LayerState = @splat(.{ .cache = undefined });
     var gens: [3]std.atomic.Value(u32) = @splat(.init(0));
     var held: [3]bool = @splat(false);
     var claimed: [3]bool = @splat(false);
