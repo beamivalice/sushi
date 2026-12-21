@@ -1,3 +1,4 @@
+# CLI / AI agents: pass --label "enhancement" when creating this issue via gh issue create.
 name: Feature request
 description: New capability or improvement
 labels: ["enhancement"]

@@ -261,7 +261,7 @@ fn sameSuppressMask(a: ?mlx.mlx_array, b: ?mlx.mlx_array) bool {
 /// every slot strictly greedy (`temp < 0.01`, no penalties/grammar/call_force/think_bound/logprobs),
 /// and a single shared `suppress_mask` handle across all slots in `batch`.
 /// MXFP4 (`.fast8`) is intentionally excluded so it stays bit-exact on its W8A8 head.
-pub fn plainGreedyBatchEligible(m: *const model.Model, batch: []const *Slot) ?struct { suppress: ?mlx.mlx_array } {
+fn plainGreedyBatchEligible(m: *const model.Model, batch: []const *Slot) ?struct { suppress: ?mlx.mlx_array } {
     if (batch.len == 0 or batch.len > 8) return null;
     if (m.weights.output.mode != .fast6_g1 or !m.greedyHeadSupported()) return null;
     const sampler_mod = @import("../sampler.zig");
@@ -290,7 +290,7 @@ pub fn plainGreedyBatchEligible(m: *const model.Model, batch: []const *Slot) ?st
 /// single-pass W6A8 NAX `regnax16`/`regnax32`/`tgnax` kernels rather than re-reading `lm_head`
 /// weights multiple times), and every slot strictly verifying (`seg.len >= 2`, so no plain 1-row
 /// slot expects FP32 logits in `evalGroupVerdictsWithPlain` or `decode_tick`).
-pub fn verifyGreedyBatchEligible(
+fn verifyGreedyBatchEligible(
     m: *const model.Model,
     scope_greedy_ok: bool,
     ids: []const []const u32,
@@ -318,7 +318,7 @@ pub fn slotCopyEligible(gen: *const Generator, stream_exact: bool, layout_exact:
 /// (16 on Nano <=4096, 4 on Flash 7168) so crossing the FP32 -> INT8 NAX kernel
 /// switch isolates its step jump in `cliff_ms` + `wide_row_ms` instead of spiking
 /// narrow `row_ms` and causing `plain_gain` oscillations.
-pub fn costPolicyFor(config: *const Config) group_policy.CostPolicy {
+fn costPolicyFor(config: *const Config) group_policy.CostPolicy {
     const c = if (config.mistral5) |*cfg| cfg else return GroupTraits.cost_policy;
     const is_pair1 = @import("mistral5_bill.zig").isPair1(c);
     const has_g17 = @import("sushi_device").current().has(.matrix_g17);
@@ -342,7 +342,7 @@ pub fn costPolicyFor(config: *const Config) group_policy.CostPolicy {
 /// When a batch sits strictly below a measured piecewise kernel cliff (`n < cliff_rows < cap`),
 /// check whether crossing into the wide regime beats staying narrow under the slots' acceptance priors.
 /// Returns `cliff_rows / n - 1` when staying narrow wins so `draftBatch` avoids wasted draft steps.
-pub fn cliffAwareDraftWidth(
+fn cliffAwareDraftWidth(
     cost: *const group_policy.GroupCost,
     n: usize,
     cap: usize,
@@ -381,7 +381,7 @@ pub fn cliffAwareDraftWidth(
 
 /// Pre-draft profitability gate for batched MTP (applies to both resident and streamed loads)
 /// with periodic exploration probes so regime shifts from prose -> code recover promptly.
-pub fn shouldSkipPredraft(
+fn shouldSkipPredraft(
     gs: *group_policy.GroupSchedState,
     n: usize,
     cap: usize,

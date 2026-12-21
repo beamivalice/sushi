@@ -1,3 +1,4 @@
+# CLI / AI agents: pass --label ("bug", "perf", "enhancement", "user's guide", or "documentation") when creating issues via gh issue create.
 blank_issues_enabled: false
 contact_links:
   - name: Question / discussion

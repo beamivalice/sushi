@@ -612,7 +612,7 @@ test "ModelRegistry: a settings change that reaches loading forgets the stored f
     reg.markErrorLocked(a, "WeightBudgetExceedsMemoryBudget");
     reg.mutex.unlock(reg.io);
     try expectError(error.WeightBudgetExceedsMemoryBudget, reg.ensureLoaded("a"));
-    try testing.expect(ModelRegistry.isRefusal("WeightBudgetExceedsMemoryBudget"));
+    try testing.expect(sut.LoadAttempt.isRefusal(error.WeightBudgetExceedsMemoryBudget));
     reg.forgetLoadFailure(a);
     try expectError(error.NotLoaded, reg.ensureLoaded("a"));
     try expectError(error.LoadFailed, reg.ensureLoaded("b"));
@@ -3634,7 +3634,7 @@ test "ModelRegistry: markReadyLocked syncs off_ledger_resident_bytes to both ent
 
     const entry = try reg.registerStub("off-ledger-trunk", "/tmp/off-ledger-trunk", 38 * GiB);
     var entry_cfg: ModelConfig = .{ .model_type = "deepseek_v4" };
-    var xfm: Trunk = std.mem.zeroes(Trunk);
+    var xfm: Trunk = undefined;
     xfm.config = entry_cfg;
     entry.config = &entry_cfg;
     entry.handle = arch_handle.fixtureHandle(&xfm);

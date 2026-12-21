@@ -316,7 +316,7 @@ every number; raw-file paths go to `docs/private/`.
 
 **Coordinator & workers.** The coordinator reports partial work every :00/:30, relays owner rules to every live worker,
 verifies doc/index updates and merges approved PRs. Workers report progress and blockers, commit per step, never
-push/merge unless told, and update matching docs. Remote CI is `release.yml` (plus `issue-label-check.yml`); tests run
+push/merge unless told, and update matching docs. Remote CI is `release.yml`; tests run
 locally (`tests/gate.sh` on a release cut).
 
 **Agent memory.** Save nothing unless the owner asks: rules here, knowledge in `docs/`, deferred work in
