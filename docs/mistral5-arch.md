@@ -15,7 +15,7 @@ Index: [AGENTS.md](../AGENTS.md#docs-index). Related: [pack-format](pack-format.
   - `nemochonk-nano:lossless` *(default)* — `beamster/NemoChonk-Nano-95B-A7B-Preview-Sushi` (`64 GB` tier/rec, streamed)
   - `nemochonk-flash:2.4bpw` — `beamster/NemoChonk-Flash-422B-A24B-Preview-Sushi-STQ-2.4bpw` (`128 GB` tier/rec, streamed)
   - `nemochonk-flash:lossless` *(default)* — `beamster/NemoChonk-Flash-422B-A24B-Preview-Sushi` (`128 GB` tier / `256 GB` rec, streamed)
-- **Defaults (`serveDefaults`):** `.ram_budget = true`; `--expert-cache-bias` supports `low` (`0.05`), `medium` (`0.15`), `high` (`0.35`), `max` (`1.0`) plus `auto` (`cache_bias_auto = true`, disabled on `hybrid_probe`).
+- **Defaults (`serveDefaults`):** `.ram_budget = true`; `--expert-cache-bias` supports `low` (`0.05`), `medium` (`0.15`), `high` (`0.35`), `max` (`1.0`) plus `auto` (adaptive: starts at `medium` and walks the per-layer profile target mean from live decode-width hit rates; requires `cache_bias_auto = true`, disabled on `hybrid_probe`).
 
 ---
 

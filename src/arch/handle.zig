@@ -560,6 +560,8 @@ pub fn warmBegins(xfm: *Trunk) void {
 }
 
 pub fn warmEnded(xfm: *Trunk) void {
+    // The warm's verify/spec stages run before any cache clamp: no synthetic forward may seed the live EMA.
+    if (xfm.expert_stream) |eng| eng.resetBiasAdaptive();
     xfm.warm_seal = null;
     mlx.engine.seal(true);
     mlx.engine.close();
@@ -1007,11 +1009,12 @@ pub fn routerLogits(t: *Trunk, x: mlx.mlx_array, mw: *const trunk_mod.MoeMlpWeig
 }
 
 /// Optional live cache-bias hot-update for archs whose stream engine does not live on `Trunk.expert_stream`.
+/// `adaptive` marks the controller preset; `layout_key` is the probe-resolved prefix-cache layout discriminator.
 /// Returns null when the arch uses `Trunk.expert_stream`, true when updated, false when rejected (e.g. disk prefix lock).
-pub fn applyCacheBias(t: *Trunk, bias: f32, label: ?[]const u8, auto: bool, has_disk_prefix: bool) ?bool {
+pub fn applyCacheBias(t: *Trunk, bias: f32, label: ?[]const u8, auto: bool, adaptive: bool, layout_key: f32, has_disk_prefix: bool) ?bool {
     const tag = arch_config.tagOf(&t.config) orelse return null;
     return switch (tag) {
-        inline else => |g| if (comptime rt(g).apply_cache_bias) |f| f(t, bias, label, auto, has_disk_prefix) else null,
+        inline else => |g| if (comptime rt(g).apply_cache_bias) |f| f(t, bias, label, auto, adaptive, layout_key, has_disk_prefix) else null,
     };
 }
 

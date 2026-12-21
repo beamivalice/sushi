@@ -371,7 +371,7 @@ pub const USAGE =
     \\  --mtp                 keep the MTP head resident (refused under streaming)
     \\  --no-mtp              do not keep it (the default; the teacher runs without a head)
     \\  --expert-pick-tolerance <n>  compare only, LOSSY: swap a missed streamed expert for a cached one within n (0..0.6)
-    \\  --expert-cache-bias <level|n>  compare only, LOSSY, DeepSeek-V4.1, Qwen (3.8 and 35B-A3B), Mistral 5, Hy4-Flash and Step-5: preset (off|low|medium|high|max; legacy auto -> medium) or raw scalar override (0..2) at decode widths. On DeepSeek-V4.1 STQ, Qwen 4 and Mistral 5, every active preset auto-calibrates per layer from top1/top2 router gaps (v3 normalized ratios, clamped to [0.25x, 3.0x] of preset mean; reused across brackets)
+    \\  --expert-cache-bias <level|n>  compare only, LOSSY, DeepSeek-V4.1, Qwen (3.8 and 35B-A3B), Mistral 5, Hy4-Flash and Step-5: preset (off|low|medium|high|max|auto) or raw scalar override (0..2) at decode widths. On DeepSeek-V4.1 STQ, Qwen 4 and Mistral 5 (`cache_bias_auto`), every active preset auto-calibrates per layer from top1/top2 router gaps (v3 normalized ratios, clamped to [0.25x, 3.0x] of preset mean; reused across brackets), and `auto` walks the target mean from live decode-width hit rates
     \\  --wired <auto|on|off>   keep loaded model weights, expert slabs, and arenas pinned in wired RAM via mlock on macOS (default: auto)
     \\  --wired-margin-gib <n>  extra headroom under iogpu.wired_limit_mb (default: 0 = auto,
     \\                          integers

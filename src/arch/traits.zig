@@ -230,7 +230,9 @@ pub const RuntimeTraits = struct {
     // Optional MoE routing hooks.
     moe_router_logits: ?*const fn (*Trunk, mlx.mlx_array, *const trunk.MoeMlpWeights) anyerror!?mlx.mlx_array = null,
     /// Optional live cache-bias hot-update hook for archs whose stream engine does not live on `Trunk.expert_stream`.
-    apply_cache_bias: ?*const fn (*Trunk, f32, ?[]const u8, bool, bool) bool = null,
+    /// After `label`: `auto` (per-layer calibration), `adaptive` (live target-mean controller), the caller-resolved
+    /// prefix-cache layout key, and whether a disk prefix cache forbids layout changes.
+    apply_cache_bias: ?*const fn (*Trunk, f32, ?[]const u8, bool, bool, f32, bool) bool = null,
     moe_bias_routing: ?*const fn (*const Trunk, mlx.mlx_array, mlx.mlx_array) anyerror!Trunk.MoeRouting = null,
     moe_widens_router: ?*const fn (*const ModelConfig) bool = null,
 

@@ -200,10 +200,16 @@ pub fn init(_: std.Io, a: std.mem.Allocator, config: Config, weights: *trunk.Wei
     errdefer m.deinit();
     if (m.stream) |engine| {
         const st = expertStream(&config);
+        const tp_on = @import("../tp.zig").on();
+        const want_adaptive = st.cache_bias_auto and config.expertCacheBiasAdaptive();
+        if (want_adaptive and tp_on) {
+            @import("../log.zig").warn("[mistral5-stream] cache bias adaptive disabled under tensor parallelism; keeping fixed target {d:.2}\n", .{config.effectiveExpertCacheBias()});
+        }
         if (!engine.configureCacheBias(
             config.effectiveExpertCacheBias(),
             if (st.cache_bias) config.expertCacheBiasSetting().presetName() else null,
             st.cache_bias_auto and config.expertCacheBiasAuto(),
+            want_adaptive and !tp_on,
         )) return error.OutOfMemory;
     }
     shell.arch_state.mistral5 = .{ .model = m, .weights = &m.storage };
@@ -211,15 +217,14 @@ pub fn init(_: std.Io, a: std.mem.Allocator, config: Config, weights: *trunk.Wei
     return shell;
 }
 
-pub fn applyCacheBias(xfm: Model, bias: f32, label: ?[]const u8, auto: bool, has_disk_prefix: bool) bool {
+pub fn applyCacheBias(xfm: Model, bias: f32, label: ?[]const u8, auto: bool, adaptive: bool, layout_key: f32, has_disk_prefix: bool) bool {
     const m = runtime.of(xfm) catch return false;
     const engine = m.stream orelse return true;
     if (has_disk_prefix) {
         const old_key = xfm.config.expertCacheBiasLayoutKey();
-        const new_key: f32 = if (!(bias > 0)) 0 else if (auto) -bias else bias;
-        if (@as(u32, @bitCast(old_key)) != @as(u32, @bitCast(new_key))) return false;
+        if (@as(u32, @bitCast(old_key)) != @as(u32, @bitCast(layout_key))) return false;
     }
-    return engine.configureCacheBias(bias, label, auto);
+    return engine.configureCacheBias(bias, label, auto, adaptive and !@import("../tp.zig").on());
 }
 
 pub fn deinit(xfm: Model) void {
@@ -241,8 +246,14 @@ pub fn reconfigSeats(xfm: Model, n: u32) bool {
 }
 
 pub fn warmup(xfm: Model) !void {
-    try host.warmupHost(xfm);
     const m = try runtime.of(xfm);
+    const prev_warm = if (m.stream) |st| st.served_warm else false;
+    if (m.stream) |st| st.served_warm = true;
+    defer if (m.stream) |st| {
+        st.served_warm = prev_warm;
+        if (!prev_warm) st.resetBiasAdaptive();
+    };
+    try host.warmupHost(xfm);
     const scope = api.enter(m.s);
     defer scope.end();
     try @import("mistral5_mlp.zig").warmRows(@import("metallib.zig").head_rows);
