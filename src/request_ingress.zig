@@ -147,7 +147,7 @@ pub fn resolveSpecFlags(
     req_batch_mtp: ?bool,
 ) SpecFlags {
     const drafter = req_drafter orelse (lm.dflash != null);
-    // A head-less lookup load (`lookup_spec.zig`: `--no-mtp` + `SUSHI_LOOKUP_SPEC=1`) has a lookup-only drafter handle
+    // A head-less lookup load (`lookup_spec.zig`: default on for width-exact `--no-mtp` loads) has a lookup-only drafter handle
     // and no stage/head weights, so its verify rounds run unless the request turns them off. Querying the handle
     // (`head.isLookupOnly()`) ensures non-lookup architectures are never affected by the env flag.
     const lookup_only = if (lm.mtp) |head| head.isLookupOnly() else false;

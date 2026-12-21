@@ -225,7 +225,7 @@ pub fn initDsv41(allocator: std.mem.Allocator, config: ModelConfig, weights: *We
     const mdl = try dsv41_model.init(allocator, own_cfg, weights, config.expert_source_dir orelse return error.MissingExpertSourceDir, model_stream, .{
         .experts = false,
         .dspark = config.drafterOn(),
-        .lookup_spec = !config.drafterOn() and @import("../lookup_spec.zig").requested(),
+        .lookup_spec = own_cfg.lookupSpecOn(config.drafterOn()),
         .drop = engine.geometry.drop,
         .on_engine = own_decode,
         .tp_plan = tp_plan,

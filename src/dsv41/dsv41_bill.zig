@@ -263,7 +263,7 @@ fn activeExtraLayers(config: *const model_mod.ModelConfig, c: *const dsv41_confi
 
 fn fixedWithLoop(config: *const model_mod.ModelConfig, c: *const dsv41_config.Config) u64 {
     const has_dspark = config.drafterOn();
-    const has_slack = has_dspark or @import("../lookup_spec.zig").requested();
+    const has_slack = has_dspark or c.lookupSpecOn(has_dspark);
     return c.stateFixedBytesWith(has_dspark, has_slack) +| loopExtraRingBytesWith(c, activeExtraLayers(config, c), has_slack);
 }
 
@@ -463,7 +463,7 @@ pub fn diskTokenBytes(config: *const model_mod.ModelConfig, kv_bits: u64) ?u64 {
     _ = kv_bits;
     const c = config.dsv41 orelse return null;
     const has_dspark = config.drafterOn();
-    const has_slack = has_dspark or @import("../lookup_spec.zig").requested();
+    const has_slack = has_dspark or c.lookupSpecOn(has_dspark);
     return dsv41_prefix.diskBytesPerTokenWithExtraSlack(&c, has_dspark, has_slack, activeExtraLayers(config, &c));
 }
 
@@ -576,7 +576,7 @@ pub fn ledgerTerms(config: *const model_mod.ModelConfig, kv_bits: u64, chunk: u6
     }
     const floors = store_bufs * pool_class.page_bytes +| rate *| dsv41_config.verify_rows;
     const has_dspark = config.drafterOn();
-    const has_slack = has_dspark or @import("../lookup_spec.zig").requested();
+    const has_slack = has_dspark or c.lookupSpecOn(has_dspark);
     const slack: u64 = if (has_slack) dsv41_config.ring_slack else 0;
     const win_ring_bytes = pooledBufferBytes(@as(u64, c.window) +| slack, c.head_dim, dsv41_config.act_bytes);
     const ds_ring_bytes = pooledBufferBytes(c.window, c.head_dim, dsv41_config.act_bytes);

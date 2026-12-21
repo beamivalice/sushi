@@ -23,7 +23,7 @@ pub fn headOf(xfm: *Trunk, _: bool, _: ?*anyopaque) ?Head {
     return if (m.dspark != null or m.lookup_spec) xfm else null;
 }
 
-/// True when the drafter handle is a head-less lookup-only load (`--no-mtp` + `SUSHI_LOOKUP_SPEC=1`).
+/// True when the drafter handle is a head-less lookup-only load (`--no-mtp` on a width-exact pack).
 pub fn lookupOnly(xfm: *Trunk) bool {
     const m = dsv41_state.modelOf(xfm) orelse return false;
     return m.lookup_spec and m.dspark == null;

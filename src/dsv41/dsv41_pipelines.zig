@@ -109,7 +109,7 @@ pub fn scopeKey(config: *const ModelConfig) [16]u8 {
         }) |f| d.addInt(f[0], f[1]);
     }
     for (recipe_env) |name| if (std.c.getenv(name)) |v| d.add(std.mem.span(name), std.mem.span(v));
-    if (!config.drafterOn() and @import("../lookup_spec.zig").requested()) {
+    if (c.lookupSpecOn(config.drafterOn())) {
         d.addInt("lookup spec", 1);
         d.addInt("lookup width", @import("../lookup_spec.zig").params().width_cap);
     }

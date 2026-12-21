@@ -174,7 +174,7 @@ pub fn Rounds(comptime A: type) type {
             backoff_skipped: bool,
         ) !BlindAssist {
             const unchanged: BlindAssist = .{ .rows = stage_rows, .neural_drafts = block_len -| 1 };
-            if (!self.drafter_copy or self.spec_disabled_runtime or @import("mtp_depth_bounds.zig").active.explicit()) return unchanged;
+            if (!self.drafter_copy or self.opts.lookup_disabled or self.spec_disabled_runtime or @import("mtp_depth_bounds.zig").active.explicit()) return unchanged;
             if (block_len < 2 or conf.len == 0 or ids.len < 3) return unchanged;
             const arm = A.copyArm(self.xfm) orelse return unchanged;
             const window = drafterWindow(self.xfm) orelse return unchanged;
@@ -286,7 +286,7 @@ pub fn Rounds(comptime A: type) type {
         }
 
         fn extendStageWithRoom(self: *Generator, allocator: std.mem.Allocator, ids: []u32, rows: usize, block_len: usize, think_room: ?u32) !usize {
-            if (!self.drafter_copy or self.spec_disabled_runtime or @import("mtp_depth_bounds.zig").active.explicit()) return rows;
+            if (!self.drafter_copy or self.opts.lookup_disabled or self.spec_disabled_runtime or @import("mtp_depth_bounds.zig").active.explicit()) return rows;
             const arm = A.copyArm(self.xfm) orelse return rows;
             const window = drafterWindow(self.xfm);
             const full_block_ok = (rows == block_len or rows >= drafter_rows.default_block + 1) and rows > mtp_lookup.NGRAM;
@@ -492,12 +492,12 @@ pub fn Rounds(comptime A: type) type {
             var lookup_pick: lookup_spec.Pick = .{};
             if (lookup_mode) {
                 self.lookup_spec_used = true;
-                if (self.drafter_copy and adaptive and !self.spec_disabled_runtime and (think_room orelse 2) > 1)
+                if (self.drafter_copy and !self.opts.lookup_disabled and adaptive and !self.spec_disabled_runtime and (think_room orelse 2) > 1)
                     lookup_pick = try lookupDrafts(self, allocator, t1, ids_buf[1..], think_room);
             }
             const copied: usize = if (lookup_mode)
                 lookup_pick.k
-            else if (self.drafter_copy and adaptive and !self.spec_disabled_runtime and (think_room orelse 2) > 1)
+            else if (self.drafter_copy and !self.opts.lookup_disabled and adaptive and !self.spec_disabled_runtime and (think_room orelse 2) > 1)
                 try drafterCopyDrafts(self, allocator, t1, ids_buf[1..])
             else
                 0;
