@@ -41,20 +41,20 @@ pub const MoeI8Schedule = enum {
     bm16_bn128,
     /// Register-direct `BM=32, BN=64` (`32x16x32`, 4 SGs, 0 B TG): `M_expert in [17..24]` (non-Ultra).
     bm32_bn64,
-    /// 4-SG (`128`t) pair-major `BM=64, BN=64`: wide 80-core M5 Ultra (`Class.d`) prefill where 8-SG (`256`t)
+    /// 4-SG (`128`t) pair-major `BM=64, BN=64`: wide 64-core M5 Ultra (`Class.d`) prefill where 8-SG (`256`t)
     /// and `BM=16 BN=128` regress prefill throughput by `-16.5%` on real DSv4.1 prompts.
     bm64_bn64_4sg,
-    /// Double-buffered `8-SG 64x64` (`16x32x32`, 8 SGs = 256t, 16 KB TG): `M_expert > 24` on M5 Max (`Class.c`).
+    /// Double-buffered `8-SG 64x64` (`16x32x32`, 8 SGs = 256t, 16 KB TG): `M_expert > 24` on M5 Max (`Class.s`).
     bm64_bn64_8sg,
     /// Fallback `BM=64, BN=32` (`16x32x32`, 4 SGs, 8 KB TG) when `out_dim` is not a multiple of 64 (or `.pack` on `Class.d`).
     bm64_bn32,
 };
 
 /// Selects the routed MoE INT8 NAX schedule strictly monotonically from `(rows, experts, topk)` for `class`:
-/// - `Class.d` (M5 Ultra, 80-core GPU): `nslots <= 16 * experts` (and `rows <= 16`) -> `.bm16_bn128`
+/// - `Class.d` (M5 Ultra, 64-core GPU): `nslots <= 16 * experts` (and `rows <= 16`) -> `.bm16_bn128`
 ///   (`+10.8%..+14.1%` on `rows/expert <= 16`); heavy prefill `> 16 * experts` -> `.bm64_bn64_4sg`
 ///   (`.tile_major`) or `.bm64_bn32` (`.pack`), preserving M5 Ultra `5.36–5.62k tok/s` prefill without BM32 dips.
-/// - Non-`Class.d` (e.g. M5 Max `Class.c`): 3-tier M-schedule (`<=16 -> .bm16_bn128`, `17..24 -> .bm32_bn64`,
+/// - Non-`Class.d` (e.g. M5 Max `Class.s`): 3-tier M-schedule (`<=16 -> .bm16_bn128`, `17..24 -> .bm32_bn64`,
 ///   `>24 -> .bm64_bn64_8sg`).
 pub fn moeI8ScheduleFor(rows: c_int, experts: u32, topk: c_int, tile_major: bool, class: device.Class) MoeI8Schedule {
     if (rows <= 0 or experts == 0 or topk <= 0) return .bm64_bn32;
@@ -67,9 +67,18 @@ pub fn moeI8ScheduleFor(rows: c_int, experts: u32, topk: c_int, tile_major: bool
     return .bm64_bn64_8sg;
 }
 
-/// Default non-Ultra (`Class.c` / M5 Max) 3-tier schedule helper.
+/// Default non-Ultra (`Class.s` / M5 Max) 3-tier schedule helper.
 pub fn moeI8Schedule(rows: c_int, experts: u32, topk: c_int, tile_major: bool) MoeI8Schedule {
-    return moeI8ScheduleFor(rows, experts, topk, tile_major, .c);
+    return moeI8ScheduleFor(rows, experts, topk, tile_major, .s);
+}
+
+/// Whether sparse `M_expert <= 16` (`nslots <= 16 * experts`) PAIR1 prefill on `Class.d` should
+/// run lossless F16 `16x32x32` `KPAR=8/4` (`GEMM_NAX_KPAR_TM_SOURCE`) instead of routed INT8.
+pub fn preferM16F16Kpar(class: device.Class, is_pair1: bool, tile_major: bool, rows: c_int, experts: u32, topk: c_int, force: ?bool) bool {
+    if (!tile_major or rows <= 0 or experts == 0 or topk <= 0) return false;
+    if (force) |v| return v;
+    if (class != .d or !is_pair1) return false;
+    return @as(i64, rows) * @as(i64, topk) <= 16 * @as(i64, experts);
 }
 
 /// Representative mid-tier `rows` width in `[17 .. max_rows - 1]` that exercises `.bm32_bn64`
@@ -120,6 +129,8 @@ pub const DECODE_GROUP_MEMBERS: c_int = 2;
 pub const DECODE_GROUP_MAX_SLOTS: c_int = 512;
 /// Member capacities built for grouped decode kernels; buckets > 2 drop to one output tile per TG.
 pub const GROUP_BUCKETS = [_]c_int{ 2, 4, 8, 16 };
+/// Allowed simdgroup counts (`NSG` function constant) for wide-SG prepared decode kernels.
+pub const DECODE_NSG_CHOICES = [_]u32{ 4, 6, 8, 16 };
 /// Maximum `2 * (in_dim / nsplit)` half elements held by the self-preparing pair GEMV threadgroup buffer.
 pub const PAIR_PREPARED_CAP: u32 = 7680;
 /// Maximum experts served by the single-threadgroup GPU window-table builder.
@@ -185,6 +196,10 @@ pub const Overrides = struct {
     shared_first: ?bool = null,
     /// Overrides pair K-split count.
     pair_splits: ?u32 = null,
+    /// Overrides prepared pair simdgroup count (`4`, `6`, `8`, or `16`).
+    pair_sgs: ?u32 = null,
+    /// Overrides prepared down simdgroup count (`4`, `6`, `8`, or `16`).
+    down_sgs: ?u32 = null,
     /// Disables one-row cooperative GEMV.
     one_row_coop_off: bool = false,
     /// Test/bench override for the SIMD `simdgroup_matrix<half,8,8>` dense-rows arm (`null` = follow policy).
@@ -214,8 +229,12 @@ pub const DecodePolicy = struct {
     pair_layout: GemvLayout,
     /// Down GEMV `(funnel, tiles)` after member grouping.
     down_layout: GemvLayout,
-    /// H128-aligned K-split count for self-preparing / split pair kernels.
+    /// H128-aligned K-split count for self-preparing / split / prepared pair kernels.
     pair_nsplit: u32,
+    /// Simdgroup count (`NSG`) for prepared pair decode (`4`, `6`, `8`, or `16`; `4` = 128t legacy).
+    pair_sgs: u32 = 4,
+    /// Simdgroup count (`NSG`) for prepared down decode (`4`, `6`, `8`, or `16`; `4` = 128t legacy).
+    down_sgs: u32 = 4,
     /// Whether the multi-row NAX shared expert engages (`.ungated_fused` only).
     shared_nax: bool,
     /// Whether the single-pass `ROWS_SMAT` shared expert engages on non-NAX (`9..16` rows, `.ungated_fused` only).
@@ -468,6 +487,34 @@ pub fn pairSplitCountForGeo(geo: Geometry, profile: device.Profile, force: ?u32)
         return pairSplitCount(geo.hidden, 4);
     }
     return pairSplitCount(geo.hidden, null);
+}
+
+/// Whether `sgs` is a supported `NSG` choice (`4`, `6`, `8`, `16`) and cleanly tiles `k_tiles`
+/// (`4` uses the strided 4-SG loop; `> 4` uses the contiguous block-2 loop requiring `k_tiles % (2 * sgs) == 0`).
+pub fn validDecodeSgs(sgs: u32, k_tiles: c_int) bool {
+    if (k_tiles <= 0) return false;
+    if (sgs == 4) return true;
+    const ok = for (DECODE_NSG_CHOICES) |c| {
+        if (c == sgs) break true;
+    } else false;
+    if (!ok) return false;
+    return @rem(k_tiles, @as(c_int, @intCast(2 * sgs))) == 0;
+}
+
+/// Wide-SG prepared MoE geometry (`5120x2304` full or `5120x1152` TP2), where `pair_prepared`
+/// runs single-split `NSPLIT=1, NSG=16` (512t) and `down_prepared` runs `NSG=6` (192t) on wide
+/// desktop GPUs (`Class.d`), while `5120x1536` (`E=256`) and `5120x640` (TP4) stay on their tuned grids.
+pub fn isWideSgsGeometry(geo: Geometry) bool {
+    return geo.hidden == 5120 and (geo.inter == 2304 or geo.inter == 1152);
+}
+
+/// Pair-GEMV K-split count for device-prepared `NSG` paths (no threadgroup `prepared[]` buffer):
+/// admits `NSPLIT=1` on 128-multiple `hidden` when `allow_split1` is set, falling back to `pairSplitCountForGeo`.
+pub fn pairSplitCountForPrepared(geo: Geometry, profile: device.Profile, allow_split1: bool, default_split1: bool, force: ?u32) u32 {
+    if (!allow_split1) return pairSplitCountForGeo(geo, profile, force);
+    const ask: u32 = force orelse if (default_split1) 1 else return pairSplitCountForGeo(geo, profile, null);
+    if (ask == 1 and geo.hidden > 0 and @rem(geo.hidden, 128) == 0) return 1;
+    return pairSplitCountForGeo(geo, profile, ask);
 }
 
 /// Whole H128 blocks (`in_tiles % 8 == 0`) and even output tile counts (`out_tiles % 2 == 0`).
@@ -839,18 +886,36 @@ pub fn decodePolicy(
     // The wide SNAX ladder keeps both output tiles even for a lone leader.
     const wide_snax = shared_nax and profile.class == .d and geo.tile_major and geo.experts >= 384 and
         geo.topk == 6 and rows >= ROUTED_NAX_MIN_ROWS and nslots < 128 and group == 2 and overrides.group == null;
+    const final_group: c_int = if (wide_snax) 4 else group;
+    const nsg_pair_ok = eligible and pair_kind == .prepared and ((shared_nax and final_group <= 4) or (mode == .none and final_group == 0));
+    const nsg_down_ok = eligible and down_kind == .prepared and ((shared_nax and final_group <= 4) or (mode == .none and final_group == 0));
+    const wide_sgs_pair_default = shared_nax and profile.class == .d and geo.tile_major and final_group <= 2 and isWideSgsGeometry(geo);
+    const wide_sgs_down_default = shared_nax and profile.class == .d and geo.tile_major and final_group <= 4 and isWideSgsGeometry(geo);
+    const allow_split1 = eligible and pair_kind == .prepared and shared_nax and final_group <= 4 and isWideSgsGeometry(geo);
+    const pair_nsplit = pairSplitCountForPrepared(geo, profile, allow_split1, wide_sgs_pair_default, overrides.pair_splits);
+    const pair_k_tiles: c_int = if (geo.hidden > 0 and pair_nsplit > 0 and @rem(geo.hidden, @as(c_int, @intCast(pair_nsplit)) * 16) == 0)
+        @divExact(geo.hidden, @as(c_int, @intCast(pair_nsplit)) * 16)
+    else
+        0;
+    const down_k_tiles: c_int = if (geo.inter > 0 and @rem(geo.inter, 16) == 0) @divExact(geo.inter, 16) else 0;
+    const pair_sgs_ask: u32 = if (nsg_pair_ok) (overrides.pair_sgs orelse if (wide_sgs_pair_default) 16 else 4) else 4;
+    const down_sgs_ask: u32 = if (nsg_down_ok) (overrides.down_sgs orelse if (wide_sgs_down_default) 6 else 4) else 4;
+    const pair_sgs: u32 = if (nsg_pair_ok and validDecodeSgs(pair_sgs_ask, pair_k_tiles)) pair_sgs_ask else 4;
+    const down_sgs: u32 = if (nsg_down_ok and validDecodeSgs(down_sgs_ask, down_k_tiles)) down_sgs_ask else 4;
     return .{
         .eligible = eligible,
         .prepared = prepared,
         .pair_kind = pair_kind,
         .down_kind = down_kind,
         .gated_mode = gated_mode,
-        .group = if (wide_snax) 4 else group,
+        .group = final_group,
         .pair_base_layout = pair_base,
         .down_base_layout = down_base,
         .pair_layout = groupedLayout(pair_base, group),
         .down_layout = groupedLayout(down_base, group),
-        .pair_nsplit = pairSplitCountForGeo(geo, profile, overrides.pair_splits),
+        .pair_nsplit = pair_nsplit,
+        .pair_sgs = pair_sgs,
+        .down_sgs = down_sgs,
         .shared_nax = shared_nax,
         .shared_smat = shared_smat,
         .shared_pair_nsplit = if (shared_nax or shared_smat) sharedPairNsplit(geo.hidden) else 1,
@@ -1245,8 +1310,8 @@ test "exl3 policy: shared NAX guards, splits, row spans, OS floor, QA withhold, 
 
     // SIMD shared-rows span: 3 for 3/5/6/9, 4 for 4/7/8/10..16, 2 otherwise.
     for ([_]struct { r: c_int, span: c_int }{
-        .{ .r = 1, .span = 2 }, .{ .r = 2, .span = 2 }, .{ .r = 3, .span = 3 }, .{ .r = 4, .span = 4 },
-        .{ .r = 5, .span = 3 }, .{ .r = 6, .span = 3 }, .{ .r = 7, .span = 4 }, .{ .r = 8, .span = 4 },
+        .{ .r = 1, .span = 2 }, .{ .r = 2, .span = 2 },  .{ .r = 3, .span = 3 }, .{ .r = 4, .span = 4 },
+        .{ .r = 5, .span = 3 }, .{ .r = 6, .span = 3 },  .{ .r = 7, .span = 4 }, .{ .r = 8, .span = 4 },
         .{ .r = 9, .span = 3 }, .{ .r = 16, .span = 4 },
     }) |c| try t.expectEqual(c.span, sharedRowsSpan(c.r));
 }
@@ -2040,4 +2105,72 @@ test "exl3 policy: NAX_K32 KPH=2 trunk shapes pin 4KB CHUNK=128 on k_slice<=2048
     try t.expect(wqb_r9.nax and wqb_r9.kph == 2 and wqb_r9.chunk == 384);
     const head_k2 = rowsGeometry(5120, 129280, 8, 1, 96, .{ .exact = true, .wide = true, .lm_head_nax_all = true }, prof_m5_max, null, .{ .kph = 2, .nsplit = 1 }, .{});
     try t.expect(head_k2.nax and head_k2.kph == 2 and head_k2.chunk == 512);
+}
+
+test "exl3 policy: DS4.1 wide-SG NSG and NSPLIT=1 dispatch, overrides, and guards" {
+    const t = std.testing;
+    const g_ds41: Geometry = .{ .hidden = 5120, .inter = 2304, .experts = 384, .topk = 6, .tile_major = true };
+    const g_tp2: Geometry = .{ .hidden = 5120, .inter = 1152, .experts = 384, .topk = 6, .tile_major = true };
+    const g_notm: Geometry = .{ .hidden = 5120, .inter = 2304, .experts = 384, .topk = 6, .tile_major = false };
+
+    // M5 Ultra (.d) .ungated_fused with shared_nax on 5120x2304 and TP2 5120x1152:
+    // rows 1..8 (group 0 and 2) use pair_sgs=16, pair_nsplit=1, down_sgs=6 consistently.
+    for ([_]Geometry{ g_ds41, g_tp2 }) |geo| {
+        for ([_]c_int{ 1, 2, 4, 5, 8 }) |rows| {
+            const p = decodePolicy(.ungated_fused, geo, rows, rows * 6, prof_m5_ultra, true, .{});
+            try t.expect(p.eligible and p.shared_nax);
+            try t.expectEqual(@as(c_int, if (rows == 1) 0 else 2), p.group);
+            try t.expectEqual(@as(u32, 1), p.pair_nsplit);
+            try t.expectEqual(@as(u32, 16), p.pair_sgs);
+            try t.expectEqual(@as(u32, 6), p.down_sgs);
+        }
+    }
+
+    // rows 9..16 engage wide_snax (group=4): pair stays NSG=4, NSPLIT=2 (avoids 8 KiB / ~68-reg cliff), down uses NSG=6.
+    for ([_]c_int{ 9, 12, 16 }) |rows| {
+        const p = decodePolicy(.ungated_fused, g_ds41, rows, rows * 6, prof_m5_ultra, true, .{});
+        try t.expectEqual(@as(c_int, 4), p.group);
+        try t.expectEqual(@as(u32, 2), p.pair_nsplit);
+        try t.expectEqual(@as(u32, 4), p.pair_sgs);
+        try t.expectEqual(@as(u32, 6), p.down_sgs);
+    }
+
+    // Track C prefill dispatch helper (Class.d PAIR1 tile_major):
+    try t.expect(preferM16F16Kpar(.d, true, true, 1024, 384, 6, null));
+    try t.expect(!preferM16F16Kpar(.d, true, true, 1025, 384, 6, null));
+    try t.expect(!preferM16F16Kpar(.c, true, true, 1024, 384, 6, null));
+    try t.expect(!preferM16F16Kpar(.d, false, true, 1024, 384, 6, null));
+    try t.expect(!preferM16F16Kpar(.d, true, true, 1024, 384, 6, false));
+
+    // Non-Ultra (M5 Max), non-NAX (M4 Max), shared_nax_off, tile_major=false, and standalone .none stay at legacy NSG=4, NSPLIT=2.
+    for ([_]DecodePolicy{
+        decodePolicy(.ungated_fused, g_ds41, 1, 6, prof_m5_max, true, .{}),
+        decodePolicy(.ungated_fused, g_ds41, 1, 6, prof_m4_max, true, .{}),
+        decodePolicy(.ungated_fused, g_ds41, 1, 6, prof_m5_ultra, true, .{ .shared_nax_off = true }),
+        decodePolicy(.ungated_fused, g_notm, 1, 6, prof_m5_ultra, true, .{}),
+        decodePolicy(.none, g_ds41, 1, 6, prof_m5_ultra, false, .{}),
+        decodePolicy(.none, g_ds41, 4, 24, prof_m5_ultra, false, .{}),
+    }) |p| {
+        try t.expectEqual(@as(u32, 2), p.pair_nsplit);
+        try t.expectEqual(@as(u32, 4), p.pair_sgs);
+        try t.expectEqual(@as(u32, 4), p.down_sgs);
+    }
+
+    // Overrides allow zero-rebuild A/B sweeps across {4, 6, 8, 16} and {1, 2}, rejecting indivisible k_tiles cleanly.
+    const p_base = decodePolicy(.ungated_fused, g_ds41, 1, 6, prof_m5_ultra, true, .{ .pair_splits = 2, .pair_sgs = 4, .down_sgs = 4 });
+    try t.expectEqual(@as(u32, 2), p_base.pair_nsplit);
+    try t.expectEqual(@as(u32, 4), p_base.pair_sgs);
+    try t.expectEqual(@as(u32, 4), p_base.down_sgs);
+
+    const p_s8 = decodePolicy(.ungated_fused, g_ds41, 4, 24, prof_m5_ultra, true, .{ .pair_splits = 1, .pair_sgs = 8, .down_sgs = 8 });
+    try t.expectEqual(@as(u32, 1), p_s8.pair_nsplit);
+    try t.expectEqual(@as(u32, 8), p_s8.pair_sgs);
+    try t.expectEqual(@as(u32, 8), p_s8.down_sgs);
+
+    // Indivisible k_tiles fall back safely to NSG=4: 320 % 12 != 0 (pair NSG=6), 144 % 32 != 0 (down NSG=16), 72 % 16 != 0 (TP2 down NSG=8).
+    const p_bad = decodePolicy(.ungated_fused, g_ds41, 1, 6, prof_m5_ultra, true, .{ .pair_sgs = 6, .down_sgs = 16 });
+    try t.expectEqual(@as(u32, 4), p_bad.pair_sgs);
+    try t.expectEqual(@as(u32, 4), p_bad.down_sgs);
+    const p_tp2_bad = decodePolicy(.ungated_fused, g_tp2, 1, 6, prof_m5_ultra, true, .{ .down_sgs = 8 });
+    try t.expectEqual(@as(u32, 4), p_tp2_bad.down_sgs);
 }
