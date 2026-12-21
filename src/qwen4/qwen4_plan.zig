@@ -1574,7 +1574,7 @@ pub fn makeWarmPipelines(xfm: *Trunk, chunk: usize, beside: usize) !bool {
     // 3. Wide prefill chunks: QSA split-K/gather edges (`40`, `41`), `64`, `99`, `100`, `127`, `128`,
     //    active INT8/EXL3 cliffs, `beside`, and `wide_chunk`, plus QSA gather ceilings & MTP history.
     const wctx = wideProbeContext(xfm, wide_chunk, p.reach);
-    var cliffs_buf: [9]usize = undefined;
+    var cliffs_buf: [plan.cliffs.wide_buf_len]usize = undefined;
     const cliffs = wideProbeWidthsFor(xfm, wide_chunk, p.reach, &cliffs_buf);
     var wide_buf: [18]usize = undefined;
     const base_widths = coveringWarmWideWidths(narrow_cap, wide_chunk, beside_use, cliffs, &wide_buf);
@@ -2262,7 +2262,7 @@ pub fn record(xfm: *Trunk, gpa: std.mem.Allocator, reach: usize, kv: KVQuantConf
         const deep = reach -| 1;
         const v_max: usize = @min(mtp_mod.MAX_DEPTH + 1, reach);
         if (v_max >= 2) {
-            var vr_buf: [5]usize = undefined;
+            var vr_buf: [plan.cliffs.verify_buf_len]usize = undefined;
             for (verifyProbeWidths(v_max, &vr_buf)) |vr| {
                 try measureProbe(xfm, p, &p.narrow, .{
                     .kind = .verify,
@@ -2492,7 +2492,7 @@ fn preThresholdWidths(
 
 /// Deduplicated serial verify probe widths covering `2`, `6` (TP4 `wo_pair` ceiling), both sides of
 /// the non-NAX EXL3 `projectRows` (`<= PROJECT_ROWS_MAX = 8`) -> `gemm_simdmat` (`>= 9`) cliff, and `v_max`.
-pub fn verifyProbeWidths(v_max: usize, buf: *[5]usize) []const usize {
+pub fn verifyProbeWidths(v_max: usize, buf: []usize) []const usize {
     return plan.cliffs.verifyCliffWidths(v_max, buf);
 }
 
@@ -2507,7 +2507,7 @@ pub fn wideProbeWidths(
     affine_on: bool,
     fp8_block_on: bool,
     mxfp8_on: bool,
-    buf: *[9]usize,
+    buf: []usize,
 ) []const usize {
     var pre_buf: [3]usize = .{ 0, 0, 0 };
     const pre = preThresholdWidths(r_use, nax_avail, affine_on, fp8_block_on, mxfp8_on, &pre_buf);
@@ -2530,7 +2530,7 @@ pub fn lmSpanProbeWidths(
     span_lm: usize,
     no_cadence: usize,
     nax_avail: bool,
-    buf: *[5]usize,
+    buf: []usize,
 ) []const usize {
     return plan.cliffs.lmSpanCliffWidths(r_use, span_lm, no_cadence, nax_avail, buf);
 }
@@ -2593,7 +2593,7 @@ fn wideProbeContext(xfm: *const Trunk, rows: usize, reach: usize) WideProbeConte
     };
 }
 
-fn wideProbeWidthsFor(xfm: *const Trunk, rows: usize, reach: usize, buf: *[9]usize) []const usize {
+fn wideProbeWidthsFor(xfm: *const Trunk, rows: usize, reach: usize, buf: []usize) []const usize {
     const ctx = wideProbeContext(xfm, rows, reach);
     var pre_buf: [3]usize = .{ 0, 0, 0 };
     const pre = preThresholdWidths(ctx.r_use, ctx.nax_avail, ctx.affine_on, ctx.fp8_block_on, ctx.mxfp8_on, &pre_buf);
@@ -2612,7 +2612,7 @@ fn wideProbeWidthsFor(xfm: *const Trunk, rows: usize, reach: usize, buf: *[9]usi
 fn warmWideMlpRows(xfm: *Trunk, rows: usize, reach: usize) !void {
     if (rows == 0 or reach == 0) return;
     const cfg = &xfm.config;
-    var widths_buf: [9]usize = undefined;
+    var widths_buf: [plan.cliffs.wide_buf_len]usize = undefined;
     const widths = wideProbeWidthsFor(xfm, rows, reach, &widths_buf);
     const wide = core.widePhase();
     defer wide.end();
@@ -2711,7 +2711,7 @@ pub fn regionAt(xfm: *Trunk, p: *Plans, rows: usize) !plan.region.Need {
     const ctx = wideProbeContext(xfm, rows, p.reach);
     const r_use = ctx.r_use;
     const span_lm = ctx.span_lm;
-    var widths_buf: [9]usize = undefined;
+    var widths_buf: [plan.cliffs.wide_buf_len]usize = undefined;
     const widths = wideProbeWidthsFor(xfm, rows, p.reach, &widths_buf);
     try warmWideMlpRows(xfm, rows, p.reach);
     var most: plan.region.Need = .{};
@@ -2720,7 +2720,7 @@ pub fn regionAt(xfm: *Trunk, p: *Plans, rows: usize) !plan.region.Need {
         try measureProbe(xfm, p, &most, .{ .kind = .wide, .rows = r, .n = 0, .skip_lm_head = true, .capture_hidden = p.has_mtp, .capture_hidden_all = p.has_mtp });
     }
     // Final prompt span (`SSM_SNAPSHOT_BACKOFF + 1` or `cooler_warm.narrow_max`) runs with lm_head enabled.
-    var lm_spans_buf: [5]usize = undefined;
+    var lm_spans_buf: [plan.cliffs.lm_span_buf_len]usize = undefined;
     for (lmSpanProbeWidths(ctx.r_use, ctx.span_lm, ctx.no_cadence, ctx.nax_avail, &lm_spans_buf)) |sr| {
         try measureProbe(xfm, p, &most, .{ .kind = .wide, .rows = sr, .n = p.reach -| sr, .skip_lm_head = false, .capture_hidden = p.has_mtp, .capture_hidden_all = p.has_mtp });
         try measureProbe(xfm, p, &most, .{ .kind = .wide, .rows = sr, .n = 0, .skip_lm_head = false, .capture_hidden = p.has_mtp, .capture_hidden_all = p.has_mtp });
@@ -2852,7 +2852,7 @@ pub fn regionAt(xfm: *Trunk, p: *Plans, rows: usize) !plan.region.Need {
             }
             // Cover final multimodal spans (`span_lm` / `no_cadence` / non-NAX widths) with `skip_lm_head = false`
             // even when `r_use <= p.logits_rows`, plus full `r_use` tail projection when `r_use > p.logits_rows`.
-            var mrope_lm_buf: [5]usize = undefined;
+            var mrope_lm_buf: [plan.cliffs.lm_span_buf_len]usize = undefined;
             for (lmSpanProbeWidths(ctx.r_use, ctx.span_lm, ctx.no_cadence, ctx.nax_avail, &mrope_lm_buf)) |sr| {
                 if (sr <= 1) continue;
                 try measureProbe(xfm, p, &most, .{

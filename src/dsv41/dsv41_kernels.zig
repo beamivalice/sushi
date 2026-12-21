@@ -1813,15 +1813,15 @@ pub fn attnDecodeFits(d: usize) bool {
 pub var attn_smat_override: ?bool = null;
 var attn_smat_cache: std.atomic.Value(u8) = .init(0);
 
-/// Kill switch for 16-head MQA `simdgroup_matrix` decode/verify attention on non-NAX GPUs (`SUSHI_DSV41_ATTN_SMAT=0` disables).
+/// Opt-in 16-head MQA `simdgroup_matrix` decode/verify attention on non-NAX GPUs (`SUSHI_DSV41_ATTN_SMAT=1` enables; default off).
 pub fn attnSmatOn() bool {
     if (attn_smat_override) |v| return v;
     const cached = attn_smat_cache.load(.monotonic);
     if (cached != 0) return cached == 2;
     const on = blk: {
-        const raw = std.c.getenv("SUSHI_DSV41_ATTN_SMAT") orelse break :blk true;
+        const raw = std.c.getenv("SUSHI_DSV41_ATTN_SMAT") orelse break :blk false;
         const s = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
-        break :blk !(std.mem.eql(u8, s, "0") or std.ascii.eqlIgnoreCase(s, "off") or std.ascii.eqlIgnoreCase(s, "false"));
+        break :blk std.mem.eql(u8, s, "1") or std.ascii.eqlIgnoreCase(s, "on") or std.ascii.eqlIgnoreCase(s, "true");
     };
     attn_smat_cache.store(if (on) 2 else 1, .monotonic);
     return on;
@@ -3518,9 +3518,7 @@ fn attnDecodeNaxSplit(sc: *Scope, a: DecodeArgs, splits: usize, L: usize, H: usi
     if (ride) |r| if (r.hc == 0 or r.hc > 5 or r.iters == 0) return error.TensorShape;
     const head_blocks = H / hb;
     // Keep at least 16 active NAX threadgroups when splitting narrow-head TP slices (`splits > 1`).
-    const active_blocks = head_blocks * @max(L, 1);
-    const min_splits: usize = (@as(usize, 32) + active_blocks - 1) / active_blocks;
-    const eff_splits: usize = if (splits > 1) @max(splits, @min(@as(usize, 16), min_splits)) else splits;
+    const eff_splits: usize = if (splits > 1) @max(splits, @min(@as(usize, 16), (@as(usize, 16) + head_blocks - 1) / head_blocks)) else splits;
     const grid: Grid = .{ (head_blocks + @intFromBool(ride != null)) * nsg * 32, L, eff_splits };
     const tg: Grid = .{ nsg * 32, 1, 1 };
     const common = [_]Tmpl{ .{ .name = "D", .v = ci(D) }, .{ .name = "HB", .v = ci(hb) }, .{ .name = "NSG", .v = ci(nsg) }, .{ .name = "KT", .v = ci(tile_k) } };
@@ -3621,11 +3619,15 @@ fn attnDecSmatSource(comptime packed_comp: bool, comptime split_k: bool, comptim
     ) ++ "\n" ++
         \\const int hh = int(tid) / TPH, sub = int(tid) % TPH;
         \\constexpr float LOG2E = 1.4426950408889634f;
+    ++ "\n" ++ (if (split_k)
         \\constexpr float INV_LOG2E = 0.6931471805599453f;
-    ++ (if (split_k)
         \\float m = -INFINITY, lsum = 0.0f;
     else
+        \\#ifdef SUSHI_METALLIB
+        \\const float sink_val = sushi_fc_ld(sink, h0 + hh, ST_DT) * LOG2E;
+        \\#else
         \\const float sink_val = float(sink[h0 + hh]) * LOG2E;
+        \\#endif
         \\const bool sink_fin = metal::isfinite(sink_val);
         \\float m = sink_fin ? sink_val : -INFINITY, lsum = sink_fin ? 1.0f : 0.0f;
     ) ++ "\n" ++
@@ -3738,10 +3740,17 @@ fn attnDecSmatSource(comptime packed_comp: bool, comptime split_k: bool, comptim
         \\  for (int d = 0; d < DT_CAP; ++d) {
         \\    if (d >= DT) break;
         \\    const auto e = o[r][d].thread_elements();
+        \\#ifdef SUSHI_METALLIB
+        \\    v[d][0] = sushi_fc_round(e[0] * inv, OT_DT);
+        \\    v[d][1] = sushi_fc_round(e[1] * inv, OT_DT);
+        \\    const int c = d0 + d * 8 + fn;
+        \\    if (RD > 0 && c >= D - RD) dsv41_rope_pair_fc(v[d][0], v[d][1], pos, freqs[(c - (D - RD)) / 2], OT_DT);
+        \\#else
         \\    v[d][0] = float(OT(e[0] * inv));
         \\    v[d][1] = float(OT(e[1] * inv));
         \\    const int c = d0 + d * 8 + fn;
         \\    if (RD > 0 && c >= D - RD) dsv41_rope_pair<OT>(v[d][0], v[d][1], pos, freqs[(c - (D - RD)) / 2]);
+        \\#endif
         \\  }
         \\  if (QAT) {
         \\    #pragma clang loop unroll(full)
@@ -3757,18 +3766,29 @@ fn attnDecSmatSource(comptime packed_comp: bool, comptime split_k: bool, comptim
         \\      #pragma clang loop unroll(full)
         \\      for (int d = g * 4; d < g * 4 + 4; d += 2) {
         \\        const float4 q4 = dsv41_qat_round0_f4(float4(v[d][0], v[d][1], v[d + 1][0], v[d + 1][1]), sc_q, inv_sc);
+        \\#ifdef SUSHI_METALLIB
+        \\        v[d][0] = sushi_fc_round(q4[0], OT_DT);
+        \\        v[d][1] = sushi_fc_round(q4[1], OT_DT);
+        \\        v[d + 1][0] = sushi_fc_round(q4[2], OT_DT);
+        \\        v[d + 1][1] = sushi_fc_round(q4[3], OT_DT);
+        \\#else
         \\        v[d][0] = float(static_cast<OT>(q4[0]));
         \\        v[d][1] = float(static_cast<OT>(q4[1]));
         \\        v[d + 1][0] = float(static_cast<OT>(q4[2]));
         \\        v[d + 1][1] = float(static_cast<OT>(q4[3]));
+        \\#endif
         \\      }
         \\    }
         \\  }
-        \\  device OT* dst_head = out + dsv41_head_at(l, head, H, meta[1], OG) * D + d0 + fn;
+        \\  const size_t dst_off = dsv41_head_at(l, head, H, meta[1], OG) * D + d0 + fn;
         \\  #pragma clang loop unroll(full)
         \\  for (int d = 0; d < DT_CAP; ++d) {
         \\    if (d >= DT) break;
-        \\    *(device metal::vec<OT, 2>*)(dst_head + d * 8) = metal::vec<OT, 2>(OT(v[d][0]), OT(v[d][1]));
+        \\#ifdef SUSHI_METALLIB
+        \\    dsv41_fc_st2(out, dst_off + d * 8, v[d][0], v[d][1], OT_DT);
+        \\#else
+        \\    *(device metal::vec<OT, 2>*)(out + dst_off + d * 8) = metal::vec<OT, 2>(OT(v[d][0]), OT(v[d][1]));
+        \\#endif
         \\  }
         \\}
     );
@@ -4354,7 +4374,11 @@ const IDX_NAX_COMMON =
     \\      for (int j = 0; j < 4; ++j) a[g][hh][i + j] = v[j];
     \\    }
     \\  }
+    \\#ifdef SUSHI_METALLIB
+    \\const float weight = (sushi_fc_ld(w, size_t(l) * 32 + lane, W_DT) * wsc[0]) * pq[size_t(l) * 32 + lane];
+    \\#else
     \\const float weight = (float(w[size_t(l) * 32 + lane]) * wsc[0]) * pq[size_t(l) * 32 + lane];
+    \\#endif
     \\const int sq = sqr[l];
     \\const int seen = (meta[0] + l + 1) / meta[1];
     \\const int it_n = meta[2];
@@ -4443,7 +4467,11 @@ const IDX_NAX_COMMON =
     \\    metal::simdgroup_barrier(metal::mem_flags::mem_threadgroup);
     \\  }
     \\  float res = -INFINITY;
+    \\#ifdef SUSHI_METALLIB
+    \\  if (myvis) res = slow ? dsv41_idx_scalar_fc(qf, codes, scales, w, wsc, l, mykey, W_DT) : s;
+    \\#else
     \\  if (myvis) res = slow ? dsv41_idx_scalar(qf, codes, scales, w, wsc, l, mykey) : s;
+    \\#endif
     \\  if (n < NC) scores[size_t(l) * NC + n] = res;
     \\}
 ;
@@ -4479,7 +4507,11 @@ const IDX_SMAT_COMMON =
     \\const short qid = short(lane >> 2);
     \\const short fm = (qid & 4) + ((short(lane) >> 1) & 3);
     \\const short fn = (qid & 2) * 2 + (short(lane) & 1) * 2;
+    \\#ifdef SUSHI_METALLIB
+    \\const float weight = (sushi_fc_ld(w, size_t(l) * 32 + lane, W_DT) * wsc[0]) * pq[size_t(l) * 32 + lane];
+    \\#else
     \\const float weight = (float(w[size_t(l) * 32 + lane]) * wsc[0]) * pq[size_t(l) * 32 + lane];
+    \\#endif
     \\const int sq = sqr[l];
     \\const int seen = (meta[0] + l + 1) / meta[1];
     \\const int it_n = meta[2];
@@ -4585,7 +4617,11 @@ const IDX_SMAT_COMMON =
     \\    metal::simdgroup_barrier(metal::mem_flags::mem_threadgroup);
     \\  }
     \\  float res = -INFINITY;
+    \\#ifdef SUSHI_METALLIB
+    \\  if (myvis) res = slow ? dsv41_idx_scalar_fc(qf, codes, scales, w, wsc, l, mykey, W_DT) : s;
+    \\#else
     \\  if (myvis) res = slow ? dsv41_idx_scalar(qf, codes, scales, w, wsc, l, mykey) : s;
+    \\#endif
     \\  if (n < NC) scores[size_t(l) * NC + n] = res;
     \\}
 ;
@@ -4613,7 +4649,7 @@ var idx_smat_gather_def = Def{ .name = "dsv41_index_scores_smat_gather", .ins = 
 pub var index_smat_override: ?bool = null;
 var index_smat_cache: std.atomic.Value(u8) = .init(0);
 
-/// Kill switch for bit-exact `simdgroup_matrix` indexer on non-NAX GPUs (`SUSHI_DSV41_INDEX_SMAT=0` disables).
+/// Opt-in bit-exact `simdgroup_matrix` indexer on non-NAX GPUs (`SUSHI_DSV41_INDEX_SMAT=1` enables; default off).
 pub fn indexSmatOn() bool {
     if (index_smat_override) |v| return v;
     const cached = index_smat_cache.load(.monotonic);
@@ -5810,7 +5846,7 @@ pub fn globalPickU32Rows(sc: *Scope, gathered: A, rows: usize) !A {
 /// `HC` stream partials + `rsqrt` + `base` in simdgroup 0 with zero extra dispatch).
 const HC_SPLIT_GLOBAL = "threadgroup float t_zr[64];\n" ++ HC_SPLIT_LOAD;
 const HC_SPLIT_LOAD =
-    \\const uint lane = thread_index_in_simdgroup;
+    \\const int lane = int(thread_index_in_simdgroup);
     \\const int hc_mix = (2 + HC) * HC;
     \\if (z_shape[1] == (hc_mix + 1) * (HC + 1)) {
     \\  const device float* zp = z + size_t(l) * size_t(z_shape[1]);

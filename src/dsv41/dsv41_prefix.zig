@@ -818,7 +818,7 @@ pub fn layoutKeyWithLoopOffload(allocator: std.mem.Allocator, dspark: bool, attn
     var key = std.ArrayList(u8).empty;
     errdefer key.deinit(allocator);
     try key.appendSlice(allocator, namespaceTag(dspark));
-    if (!attn_nax) try key.appendSlice(allocator, "-simd");
+    if (!attn_nax) try key.appendSlice(allocator, if (@import("dsv41_kernels.zig").attnSmatOn()) "-smat" else "-simd");
     if (!hc_mix_nax) try key.appendSlice(allocator, "-hcalu");
     if (!fused) try key.appendSlice(allocator, "-composed");
     if (dspark and !dspark_exact) try key.appendSlice(allocator, "-dsparkinexact");
@@ -1796,6 +1796,18 @@ test "layoutKey: a boot that drops other experts or picks leniently has its own 
     defer a.free(k_simd_hcalu);
     try testing.expectEqualStrings("dsv41-state-v6-hcalu", k_hcalu);
     try testing.expectEqualStrings("dsv41-state-v6-simd-hcalu", k_simd_hcalu);
+    {
+        const dsv41_kernels = @import("dsv41_kernels.zig");
+        const prev = dsv41_kernels.attn_smat_override;
+        defer dsv41_kernels.attn_smat_override = prev;
+        dsv41_kernels.attn_smat_override = true;
+        const k_smat_hcalu = try layoutKey(a, false, false, true, true, null, 0, false, 0, 1);
+        defer a.free(k_smat_hcalu);
+        try testing.expectEqualStrings("dsv41-state-v6-smat-hcalu", k_smat_hcalu);
+        const k_nax_unaffected = try layoutKey(a, false, true, true, true, null, 0, true, 0, 1);
+        defer a.free(k_nax_unaffected);
+        try testing.expectEqualStrings("dsv41-state-v6", k_nax_unaffected);
+    }
     const no_dspark = try layoutKey(a, false, true, true, false, null, 0, true, 0, 1);
     defer a.free(no_dspark);
     try testing.expectEqualStrings(full, no_dspark);

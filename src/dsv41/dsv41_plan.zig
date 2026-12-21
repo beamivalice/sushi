@@ -987,7 +987,7 @@ fn narrowNeed(m: *Model, p: *Plans) !plan.region.Need {
     // 1. Decode step (L = 1) and narrow forwards (2, route_spec_rows, DECODE_ROWS_MAX).
     const max_narrow = @min(@as(usize, exl3.kernels.DECODE_ROWS_MAX), reach);
     if (max_narrow > 0) {
-        var narrow_buf: [5]usize = undefined;
+        var narrow_buf: [plan.cliffs.narrow_buf_len]usize = undefined;
         for (plan.cliffs.narrowCliffWidths(max_narrow, &narrow_buf)) |rows| {
             const max_p0 = reach -| rows;
             const pend_p0 = pendPos(max_p0, max_r);
@@ -1045,7 +1045,7 @@ fn narrowNeed(m: *Model, p: *Plans) !plan.region.Need {
         const v_max = @min(verifyMax(m), reach);
         const spec_v_max = @min(@as(usize, cfg_mod.route_spec_rows), v_max);
         if (v_max >= 2) {
-            var vrows_buf: [5]usize = undefined;
+            var vrows_buf: [plan.cliffs.verify_buf_len]usize = undefined;
             for (plan.cliffs.verifyCliffWidths(v_max, &vrows_buf)) |vrows| {
                 const max_v = reach -| vrows;
                 const pend_v = pendPos(max_v, max_r);
@@ -1116,7 +1116,7 @@ fn narrowNeed(m: *Model, p: *Plans) !plan.region.Need {
         const max_p0 = reach -| 1;
         const pend_p0 = pendPos(max_p0, max_r);
         const max_plain = @min(p.joined, store_mod.max_joined_slots);
-        var joined_buf: [4]usize = undefined;
+        var joined_buf: [plan.cliffs.plain_joined_buf_len]usize = undefined;
         for (plan.cliffs.plainJoinedWidths(p.joined, store_mod.max_joined_slots, &joined_buf)) |nrows| {
             var groups: [store_mod.max_joined_slots]u32 = @splat(1);
             var ns: [store_mod.max_joined_slots]usize = @splat(max_p0);
@@ -1216,7 +1216,7 @@ fn narrowNeed(m: *Model, p: *Plans) !plan.region.Need {
     // 5. Ablated narrow worst-case probes so ablated decode/draft/verify/joined stay on the D97 arena.
     if (m.loop == null) {
         if (max_narrow > 0) {
-            var abl_narrow_buf: [5]usize = undefined;
+            var abl_narrow_buf: [plan.cliffs.narrow_buf_len]usize = undefined;
             for (plan.cliffs.narrowCliffWidths(max_narrow, &abl_narrow_buf)) |rows| {
                 const max_p0 = reach -| rows;
                 const pend_p0 = pendPos(max_p0, max_r);
@@ -3637,6 +3637,8 @@ pub const EnvelopeKeyInput = struct {
     hoist_fp4_max_nc: u32 = dsv41_kernels.default_hoist_fp4_max_nc,
     index_wide: bool = true,
     int8_moe: bool = false,
+    attn_smat: bool = false,
+    index_smat: bool = false,
     loop: ?LoopKey = null,
 };
 
@@ -3662,6 +3664,8 @@ fn modelFlagsMask(m: *const Model, cache_bias_on: bool, tight_residency: bool) u
         m.fused and !dsv41_kernels.seg_ffn_in_off,
         m.prefetch_lead_rows > 0 and dsv41_moe.prefetchRow1OnFor(cache_bias_on, tight_residency),
         m.prefetch_lead_rows > 0 and dsv41_moe.prefetchRow1Early(),
+        !m.attn_nax and dsv41_kernels.attnSmatOn(),
+        dsv41_kernels.indexSmatOn(),
     };
     for (flags, 0..) |f, i| {
         if (f) mask |= (@as(u32, 1) << @intCast(i));
@@ -3788,6 +3792,8 @@ pub fn envelopeKeyFor(
         .hoist_fp4_max_nc = @intCast(dsv41_kernels.hoistFp4MaxNc()),
         .index_wide = dsv41_kernels.indexWideOn(),
         .int8_moe = exl3.kernels.int8MoeActive(),
+        .attn_smat = !m.attn_nax and dsv41_kernels.attnSmatOn(),
+        .index_smat = dsv41_kernels.indexSmatOn(),
         .loop = if (m.loop) |lp| .{
             .depth = @intCast(lp.depth),
             .core_start = lp.meta.core_start,
@@ -4028,6 +4034,27 @@ test "dsv41 plan: envelopeKeyFor invalidates when engine.cache_bias or expert_pl
     dsv41_serving.stochastic_draft_for_test = false;
     const k_ds_off = envelopeKeyFor(mk, &m, &eng, 4096, 1024, 4, false, false, 0, false);
     try t.expect(!std.mem.eql(u8, &k_ds_on, &k_ds_off));
+
+    // Opt-in SMAT toggles invalidate envelopeKeyFor on non-NAX paths.
+    {
+        const prev_attn = dsv41_kernels.attn_smat_override;
+        const prev_idx = dsv41_kernels.index_smat_override;
+        defer {
+            dsv41_kernels.attn_smat_override = prev_attn;
+            dsv41_kernels.index_smat_override = prev_idx;
+        }
+        dsv41_kernels.attn_smat_override = false;
+        dsv41_kernels.index_smat_override = false;
+        const k_smat_off = envelopeKeyFor(mk, &m, &eng, 4096, 1024, 4, false, false, 0, false);
+        dsv41_kernels.attn_smat_override = true;
+        const k_attn_smat = envelopeKeyFor(mk, &m, &eng, 4096, 1024, 4, false, false, 0, false);
+        try t.expect(!std.mem.eql(u8, &k_smat_off, &k_attn_smat));
+        dsv41_kernels.attn_smat_override = false;
+        dsv41_kernels.index_smat_override = true;
+        const k_idx_smat = envelopeKeyFor(mk, &m, &eng, 4096, 1024, 4, false, false, 0, false);
+        try t.expect(!std.mem.eql(u8, &k_smat_off, &k_idx_smat));
+        try t.expect(!std.mem.eql(u8, &k_attn_smat, &k_idx_smat));
+    }
 }
 
 test "dsv41 plan: per-mode fixed_sizes keeps CED-only large fixed asks from triggering moving_ask warnings" {

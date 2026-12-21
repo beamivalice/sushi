@@ -763,7 +763,7 @@ test "step5 plan: joined decode, draftBatch, and joined-groups verify cover 9..1
 
     // 2. Plain joined decode: joined=32 covers INT8 NAX (32), BF16 NAX (16), and SIMD (8) without duplicates;
     //    joined=16 covers BF16 NAX (16) and SIMD (8); joined=8 covers SIMD (8) only.
-    var plain_buf: [4]usize = undefined;
+    var plain_buf: [8]usize = undefined;
     const w32 = step5_plan.plainJoinedProbeWidths(32, fwd.max_joined_slots, &plain_buf);
     try testing.expectEqualSlices(usize, &.{ 16, 32, 8 }, w32);
     const w32_wide = step5_plan.plainJoinedProbeWidths(32, 32, &plain_buf);
