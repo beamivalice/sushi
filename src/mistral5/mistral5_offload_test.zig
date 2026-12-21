@@ -1246,3 +1246,169 @@ test "mistral5 offload: M1 Max 32 GB keeps 512/512 experts resident by shrinking
     try testing.expect(!tiny_solved.breakdown.resident);
     try testing.expectEqual(planned_slab, tiny_solved.config.kv_offload_slab_bytes);
 }
+
+test "mistral5 offload: captureDecodeEndPoint retains KV in RAM-only mode and omits KV for SSD kvp_required sidecar" {
+    var env = try GpuTestEnv.enter();
+    defer env.deinit();
+    const s = env.s;
+    const a = testing.allocator;
+    const mtp_plan = @import("../mtp_plan.zig");
+
+    var fx = try OffloadTestFixture.init(a, .{ .fp8_trunk = true, .fp8_mtp = false, .mtp_enabled = true, .allow_direct_lut = true, .max_slots = 2 });
+    defer fx.deinit();
+    const rt = fx.rt;
+
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var base_buf: [512]u8 = undefined;
+    const base = base_buf[0..try tmp.dir.realPath(testing.io, &base_buf)];
+
+    const spec: m5_state.Spec = .{
+        .gdp_count = 1,
+        .dsa_count = 2,
+        .gdp_heads = 1,
+        .trunk_fp8_kv = true,
+        .mtp_fp8_kv = false,
+    };
+    const pos: usize = 540;
+    var tokens: [pos + 20]u32 = undefined;
+    for (&tokens, 0..) |*tok, i| tok.* = @intCast(2000 + i);
+
+    var off_req = m5_model.Request{ .spec = spec, .dim = 4, .mtp_enabled = true, .limit = 1024 };
+    defer off_req.deinit();
+    off_req.offload_rt = rt;
+    _ = try off_req.attachOffload(rt);
+    try off_req.reserve(pos);
+    {
+        const g = &off_req.cache.gdpSlice()[0];
+        const h_shape = api.getShape(g.hist);
+        const s_shape = api.getShape(g.state);
+        const hd = try a.alloc(f32, @intCast(h_shape[0] * h_shape[1]));
+        defer a.free(hd);
+        for (hd, 0..) |*v, i| v.* = @as(f32, @floatFromInt((i % 19) + 1)) * 0.25;
+        const sd = try a.alloc(f32, @intCast(s_shape[0] * s_shape[1] * s_shape[2]));
+        defer a.free(sd);
+        for (sd, 0..) |*v, i| v.* = @as(f32, @floatFromInt(i % 23)) * 0.125 - 1.0;
+        const ha = try api.newData(hd.ptr, h_shape, .float32);
+        defer api.free(ha);
+        const sa = try api.newData(sd.ptr, s_shape, .float32);
+        defer api.free(sa);
+        try api.copyInto(g.hist, ha);
+        try api.copyInto(g.state, sa);
+        g.cold = false;
+        const hid_bf16 = [_]u16{ 0x3F00, 0xBF80, 0x4000, 0xBE80 };
+        off_req.hidden = try api.newData(&hid_bf16, &.{ 1, 4 }, .bfloat16);
+        for (0..3) |li| {
+            const n = if (li == 2) pos - 1 else pos;
+            const kw: usize = @intCast(off_req.cache.kvWidth(li));
+            const iw: usize = @intCast(m5_state.index_width);
+            const kv_bytes = try a.alloc(u8, n * kw);
+            defer a.free(kv_bytes);
+            const idx_bytes = try a.alloc(u8, n * iw);
+            defer a.free(idx_bytes);
+            for (kv_bytes, 0..) |*b, i| b.* = @truncate((i * (11 + li * 3) + 5) % 251);
+            for (idx_bytes, 0..) |*b, i| b.* = @truncate((i * (17 + li * 5) + 9) % 241);
+            const idxa = try api.newData(idx_bytes.ptr, &.{ @intCast(n), @intCast(iw) }, .uint8);
+            defer api.free(idxa);
+            try rt.writeRowsHost(off_req.offload_slot.?, @intCast(li), n, kv_bytes);
+            try m5_model.copyRows(off_req.cache.dsaSlice()[li].index, idxa, n);
+        }
+        off_req.cache.pos = pos;
+    }
+
+    var want_h = Hash.init(.{});
+    try m5_prefix.stateDigest(&off_req, &want_h, s);
+    const want_digest = want_h.finalResult();
+
+    var m: m5_model.Model = undefined;
+    m.s = s;
+    m.kv_offload = rt;
+    m.sidecar_slots = @splat(.{});
+
+    var c = std.mem.zeroes(m5_cfg.Config);
+    c.num_gdp_blocks = 1;
+    c.num_dsa_blocks = 2;
+    c.n_kv_heads = 1;
+    c.head_dim = 256;
+    c.dsa = .{ .topk = 2048, .head_dim = 128, .fp8_kv_cache = true, .fp8_indexer = true };
+    c.mtp = .{ .n_layers = 1, .dsa = .{ .topk = 2048, .head_dim = 128, .fp8_kv_cache = false, .fp8_indexer = true } };
+
+    var xfm: trunk.Trunk = undefined;
+    xfm.config = .{ .model_type = "mistral5", .mistral5 = c, .kv_offload_active = true, .stream_mtp_head = true };
+    xfm.config.prefix_cache.setRamActive(true);
+    xfm.arch_state = .{};
+    xfm.arch_state.mistral5.model = &m;
+
+    var empty_kv = try trunk.KVCache.init(a, 0);
+    defer empty_kv.deinit();
+    empty_kv.step = pos;
+    var moe_off: usize = 0;
+    var ctx: trunk.ForwardCtx = .{ .cache = &empty_kv, .moe_seq_offset = &moe_off, .ssm_entries = null, .capture_hidden = null, .vision_embeddings = null };
+    ctx.arch_ctx.mistral5.request = &off_req;
+
+    // 1. RAM-only with offload: to_ssd=false keeps KV inside the decode-end checkpoint so RAM restore succeeds.
+    {
+        var cps: std.ArrayList(trunk.SSMCheckpoint) = .empty;
+        errdefer {
+            for (cps.items) |*cp| cp.deinit(a);
+            cps.deinit(a);
+        }
+        try testing.expectEqual(mtp_plan.EndPoint.taken, m5_prefix.captureDecodeEndPoint(a, &xfm, &ctx, pos, false, pos, false, &cps));
+        try testing.expectEqual(@as(usize, 1), cps.items.len);
+        try testing.expect(cps.items[0].layers[1].conv_state.ctx != null);
+
+        var hc = pc.HotPrefixCache.initWithMem(a, 4, 64 << 20);
+        hc.arrays_on = s;
+        defer hc.deinit();
+        const st = try hc.commitWithMediaState(&empty_kv, tokens[0..pos], false, 0, 0, null, try cps.toOwnedSlice(a), null, null, pos - 40);
+        try testing.expectEqual(pc.CommitStatus{ .ok = pos }, st);
+
+        var dst = m5_model.Request{ .spec = spec, .dim = 4, .mtp_enabled = true, .limit = 1024 };
+        defer dst.deinit();
+        dst.offload_rt = rt;
+        _ = try dst.attachOffload(rt);
+        const restored = try m5_prefix.restoreEntry(&hc, &dst, &hc.entries.items[0], pos, tokens[0..]);
+        try testing.expectEqual(pos, restored);
+        var got_h = Hash.init(.{});
+        try m5_prefix.stateDigest(&dst, &got_h, s);
+        try testing.expectEqualSlices(u8, &want_digest, &got_h.finalResult());
+    }
+
+    // 2. SSD kvp_required with offload: to_ssd=true omits offloaded KV so DiskTier + .kvp sidecar restores decode_end cleanly.
+    {
+        var hc = pc.HotPrefixCache.initWithMem(a, 0, 0);
+        hc.arrays_on = s;
+        hc.disk = try disk.DiskTier.init(a, testing.io, base, "m5-offload-decode-end", 64 << 20, 128);
+        defer hc.deinit();
+        hc.disk.?.arrays_on = s;
+        xfm.config.prefix_cache.setRamActive(false);
+        try m5_prefix.setDiskGrownSpec(a, &xfm.config, &hc.disk.?);
+        try testing.expect(hc.disk.?.kvp_required);
+
+        var cps: std.ArrayList(trunk.SSMCheckpoint) = .empty;
+        errdefer {
+            for (cps.items) |*cp| cp.deinit(a);
+            cps.deinit(a);
+        }
+        try testing.expectEqual(mtp_plan.EndPoint.taken, m5_prefix.captureDecodeEndPoint(a, &xfm, &ctx, pos, false, pos, hc.disk.?.kvp_required, &cps));
+        try testing.expectEqual(@as(usize, 1), cps.items.len);
+        try testing.expect(cps.items[0].layers[1].conv_state.ctx == null);
+
+        const st = try hc.commitWithMediaState(&empty_kv, tokens[0..pos], false, 0, 0, null, try cps.toOwnedSlice(a), null, null, pos - 40);
+        try testing.expectEqual(pc.CommitStatus{ .disk_only = pos }, st);
+        hc.flushPendingDisk(s);
+        const eid = hc.disk_only_written_id orelse hc.disk.?.last_store_id orelse return error.TestExpectedEntryId;
+        m5_prefix.commitKvOffloadSidecar(&xfm, &empty_kv, null, 0, &hc.disk.?, eid, pos, s);
+
+        var dst = m5_model.Request{ .spec = spec, .dim = 4, .mtp_enabled = true, .limit = 1024 };
+        defer dst.deinit();
+        dst.offload_rt = rt;
+        var dst_kv = try trunk.KVCache.init(a, 0);
+        defer dst_kv.deinit();
+        const res = m5_prefix.restoreDisk(&hc, &hc.disk.?, &dst, &dst_kv, 0, tokens[0..], false, .{}, null, s) orelse return error.TestExpectedRestore;
+        try testing.expectEqual(pos, res.matched);
+        var got_h = Hash.init(.{});
+        try m5_prefix.stateDigest(&dst, &got_h, s);
+        try testing.expectEqualSlices(u8, &want_digest, &got_h.finalResult());
+    }
+}

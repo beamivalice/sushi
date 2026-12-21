@@ -289,6 +289,9 @@ const PrefixBridge = struct {
     fn publishLive(sch_raw: *anyopaque, slot_raw: *anyopaque, hc: *prefix_cache_mod.HotPrefixCache, total_tokens: []const u32) void {
         sched.publishLive(@ptrCast(@alignCast(sch_raw)), @ptrCast(@alignCast(slot_raw)), hc, total_tokens);
     }
+    fn takeDecodeEndPoint(slot_raw: *anyopaque, hc: *prefix_cache_mod.HotPrefixCache, gen: *Generator) ?@import("mtp_plan.zig").EndPoint {
+        return sched.takeDecodeEndPoint(@ptrCast(@alignCast(slot_raw)), hc, gen);
+    }
     fn commitOwn(
         hc: *prefix_cache_mod.HotPrefixCache,
         slot_raw: *anyopaque,
@@ -376,6 +379,7 @@ const prefix_hooks: prefix_ops.PrefixHooks = .{
     .prepare_commit = PrefixBridge.prepareCommit,
     .prepare_commit_label = PrefixBridge.prepareCommitLabel,
     .publish_live = PrefixBridge.publishLive,
+    .take_decode_end_point = PrefixBridge.takeDecodeEndPoint,
     .commit_own = PrefixBridge.commitOwn,
     .mtp_head_commit = PrefixBridge.mtpHeadCommit,
     .handoff_history = PrefixBridge.handoffHistory,
@@ -537,6 +541,9 @@ const PrefillBridge = struct {
     fn armArchThoughtPoint(slot_raw: *anyopaque, gen: *Generator, checkpoints_on: bool) void {
         sched.armThoughtPoint(@ptrCast(@alignCast(slot_raw)), gen, checkpoints_on);
     }
+    fn armArchDecodeEndPoint(slot_raw: *anyopaque, gen: *Generator, checkpoints_on: bool) void {
+        sched.armDecodeEndPoint(@ptrCast(@alignCast(slot_raw)), gen, checkpoints_on);
+    }
 };
 
 pub const prefill_hooks: prefill_driver.PrefillHooks = .{
@@ -568,6 +575,7 @@ pub const prefill_hooks: prefill_driver.PrefillHooks = .{
     .has_active_decoders = PrefillBridge.hasActiveDecoders,
     .thought_grid = PrefillBridge.thoughtGrid,
     .arm_arch_thought_point = PrefillBridge.armArchThoughtPoint,
+    .arm_arch_decode_end_point = PrefillBridge.armArchDecodeEndPoint,
 };
 
 fn wrapCommitHook(commit: *const fn (*Scheduler, *Slot) void) prefix_ops.CommitHook {
