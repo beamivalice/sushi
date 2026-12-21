@@ -1550,6 +1550,188 @@ async function main() {
     win.sushiBoard.show('dashboard');
   }
 
+  // 8. Board worker stale error clearing on resume/idle + preserving unrecovered error state
+  {
+    let workersPayload = [
+      {
+        worker_id: 'w-rec',
+        name: 'recover-bot',
+        flavor: 'sushi',
+        model: 'Model-A',
+        state: 'error',
+        turns: 3,
+        burst_turns: 3,
+        turn_budget: 32,
+        max_turns: 32,
+        last_error: 'tool call cut before completion: read_file',
+      },
+      {
+        worker_id: 'w-fail',
+        name: 'failed-bot',
+        flavor: 'sushi',
+        model: 'Model-A',
+        state: 'error',
+        turns: 2,
+        burst_turns: 2,
+        turn_budget: 32,
+        max_turns: 32,
+        last_error: 'tool call cut before completion: read_file',
+      },
+      {
+        worker_id: 'w-crash',
+        name: 'crashed-bot',
+        flavor: 'external',
+        model: 'Model-A',
+        state: 'exited',
+        exit_code: 1,
+        turns: 4,
+        last_error: 'fatal crash',
+      },
+    ];
+    let holdRefresh = false;
+    const { win, document } = bootBoardHarness({
+      handlers: {
+        'GET /api/board/workers': () => (holdRefresh
+          ? new Promise(() => {})
+          : makeResp(200, { workers: workersPayload })),
+        'POST /api/board/workers/resume': () => makeResp(200, { ok: true, resumed: true }),
+        'POST /api/board/workers/max-turns': () => makeResp(200, {
+          state: 'running',
+          burst_turns: 0,
+          turn_budget: 64,
+          max_turns: 64,
+          turns: 6,
+          resumed: true,
+        }),
+      },
+    });
+    win.sushiBoard.show('board');
+    await flushMicrotasks();
+    await flushMicrotasks();
+
+    const rowOf = (id) => document.querySelector(`#boardWorkers tr.bw-row[data-worker-id="${id}"]`);
+
+    // Initially all three rows show error styling and red error snippets.
+    {
+      const rRec = rowOf('w-rec');
+      assert.equal(rRec.classList.contains('has-error'), true, 'errored worker has .has-error');
+      const snip = rRec.querySelector('.bw-snippet');
+      assert.equal(snip.classList.contains('is-err'), true, 'errored worker snippet has .is-err');
+      assert.equal(snip.textContent, 'tool call cut before completion: read_file');
+      assert.match(rRec.querySelector('.bw-worker-btn').getAttribute('title'), /Error: tool call cut before completion: read_file/);
+    }
+
+    // Worker w-rec resumes cleanly (running, last_error cleared).
+    workersPayload = [
+      { ...workersPayload[0], state: 'running', turns: 4, burst_turns: 1, last_error: undefined },
+      workersPayload[1],
+      workersPayload[2],
+    ];
+    win.sushiBoard._modules.workers.render(workersPayload, true);
+    {
+      const rRec = rowOf('w-rec');
+      assert.equal(rRec.classList.contains('has-error'), false, 'resumed running worker clears .has-error');
+      assert.equal(rRec.querySelector('.bw-snippet')?.classList.contains('is-err') || false, false);
+      assert.doesNotMatch(rRec.querySelector('.bw-worker-btn').getAttribute('title'), /Error:/);
+    }
+
+    // Worker w-rec finishes cleanly (idle, no last_error); unrecovered w-fail & w-crash keep red error state.
+    workersPayload = [
+      { ...workersPayload[0], state: 'idle', turns: 5, burst_turns: 2, last_error: undefined },
+      workersPayload[1],
+      workersPayload[2],
+    ];
+    win.sushiBoard._modules.workers.render(workersPayload, true);
+    {
+      const rRec = rowOf('w-rec');
+      assert.equal(rRec.classList.contains('has-error'), false, 'recovered idle worker has no .has-error');
+      assert.equal(rRec.classList.contains('state-idle'), true, 'recovered worker has .state-idle');
+      const snip = rRec.querySelector('.bw-snippet');
+      assert.equal(snip.classList.contains('is-err'), false, 'recovered idle worker snippet is not .is-err');
+      assert.equal(snip.classList.contains('is-muted'), true, 'recovered idle worker snippet is .is-muted');
+      assert.equal(snip.textContent, 'ready', 'recovered idle worker shows ready');
+      assert.equal(snip.getAttribute('title'), null, 'recovered idle worker clears stale error tooltip on snippet');
+      assert.doesNotMatch(rRec.querySelector('.bw-worker-btn').getAttribute('title'), /Error:/);
+
+      const rFail = rowOf('w-fail');
+      assert.equal(rFail.classList.contains('has-error'), true, 'unrecovered error worker keeps .has-error');
+      assert.equal(rFail.querySelector('.bw-snippet').classList.contains('is-err'), true);
+      assert.equal(rFail.querySelector('.bw-snippet').textContent, 'tool call cut before completion: read_file');
+
+      const rCrash = rowOf('w-crash');
+      assert.equal(rCrash.classList.contains('has-error'), true, 'crashed exited worker keeps .has-error');
+      assert.equal(rCrash.querySelector('.bw-snippet').classList.contains('is-err'), true);
+      assert.equal(rCrash.querySelector('.bw-snippet').textContent, 'fatal crash');
+    }
+
+    // Client defense-in-depth: even if a payload sends stale last_error alongside state='idle', row stays clean.
+    workersPayload = [
+      {
+        ...workersPayload[0],
+        state: 'idle',
+        turns: 6,
+        last_error: 'tool call cut before completion: read_file',
+      },
+      workersPayload[1],
+      workersPayload[2],
+    ];
+    win.sushiBoard._modules.workers.render(workersPayload, true);
+    {
+      const rRec = rowOf('w-rec');
+      assert.equal(rRec.classList.contains('has-error'), false, 'idle row suppresses stale last_error .has-error');
+      const snip = rRec.querySelector('.bw-snippet');
+      assert.equal(snip.classList.contains('is-err'), false, 'idle row suppresses stale .is-err snippet');
+      assert.equal(snip.textContent, 'ready', 'idle row with stale last_error renders ready');
+      assert.doesNotMatch(rRec.querySelector('.bw-worker-btn').getAttribute('title'), /Error:/);
+    }
+
+    // Optimistic resume from paused (with last_error) clears last_error before the next poll arrives.
+    holdRefresh = true;
+    workersPayload = [
+      { ...workersPayload[0], state: 'paused', last_error: 'tool call cut before completion: read_file' },
+      workersPayload[1],
+      workersPayload[2],
+    ];
+    win.sushiBoard._modules.workers.render(workersPayload, true);
+    assert.equal(rowOf('w-rec').classList.contains('has-error'), true, 'paused worker with last_error shows .has-error');
+    rowOf('w-rec').querySelector('.bw-act-btn[data-focus-role="pause"]').click();
+    await flushMicrotasks();
+    await flushMicrotasks();
+    {
+      const rRec = rowOf('w-rec');
+      assert.equal(rRec.classList.contains('state-running'), true, 'optimistic resume flips row to running');
+      assert.equal(rRec.classList.contains('has-error'), false, 'optimistic resume clears .has-error without red flash');
+      assert.doesNotMatch(rRec.querySelector('.bw-worker-btn').getAttribute('title'), /Error:/);
+    }
+
+    // Optimistic turn-budget resume from capped idle (with stale last_error) deletes target.last_error before poll.
+    workersPayload = [
+      {
+        ...workersPayload[0],
+        state: 'idle',
+        burst_turns: 32,
+        turn_budget: 32,
+        max_turns: 32,
+        last_error: 'stale idle error',
+      },
+      workersPayload[1],
+      workersPayload[2],
+    ];
+    win.sushiBoard._modules.workers.render(workersPayload, true);
+    rowOf('w-rec').querySelector('.bw-topup-btn[data-focus-role="topup-resume"]').click();
+    await flushMicrotasks();
+    await flushMicrotasks();
+    {
+      const rRec = rowOf('w-rec');
+      assert.equal(rRec.classList.contains('state-running'), true, 'optimistic budget resume flips row to running');
+      assert.equal(rRec.classList.contains('has-error'), false, 'optimistic budget resume clears .has-error without red flash');
+      assert.doesNotMatch(rRec.querySelector('.bw-worker-btn').getAttribute('title'), /Error:/);
+    }
+    holdRefresh = false;
+
+    win.sushiBoard.show('dashboard');
+  }
+
   console.log('Web UI board (headless Node): passed (Create, Settings, Workers Table, Log compaction, 404 fallback, CSS tokens)');
 }
 

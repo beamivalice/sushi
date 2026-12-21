@@ -245,6 +245,7 @@
         const target = workersById.get(wid);
         if (target) {
           if (typeof res.state === "string") target.state = res.state;
+          if (res.resumed) delete target.last_error;
           if (typeof res.burst_turns === "number") target.burst_turns = res.burst_turns;
           if (typeof res.turn_budget === "number") target.turn_budget = res.turn_budget;
           if (typeof res.max_turns === "number") target.max_turns = res.max_turns;
@@ -336,7 +337,10 @@
             return;
           }
           const cur = workersById.get(wid);
-          if (cur) cur.state = "running";
+          if (cur) {
+            cur.state = "running";
+            delete cur.last_error;
+          }
           ctx.toast(`Resumed @${name}`, "ok");
           ctx.afterWorkerMutation(wid);
           return;
@@ -810,7 +814,9 @@
       const exitDetail = crashed
         ? (w.exit_code < 0 ? `signal ${Math.abs(w.exit_code)}` : `exit ${w.exit_code}`)
         : "";
-      const lastError = typeof w.last_error === "string" ? w.last_error.trim() : "";
+      const lastError = (state === "idle" || state === "done" || typeof w.last_error !== "string")
+        ? ""
+        : w.last_error.trim();
       const activeTool = (state === "running" || state === "working") && typeof w.active_tool === "string" ? w.active_tool.trim() : "";
       const activeLogWid = ctx.getActiveLogWid();
       const isLogActive = Boolean(activeLogWid && activeLogWid === wid);
