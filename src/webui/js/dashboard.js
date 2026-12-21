@@ -42,6 +42,16 @@ function lowerBoundT(arr, target) {
  while (lo < hi) { const mid = (lo + hi) >>> 1; if (arr[mid].t < target) lo = mid + 1; else hi = mid; }
  return lo;
 }
+function nearestByT(arr, targetT, X, hx, maxDx = 24) {
+ let near = -1, best = maxDx;
+ if (!arr.length) return { near, best };
+ const pos = lowerBoundT(arr, targetT);
+ for (let j = Math.max(0, pos - 1); j <= Math.min(arr.length - 1, pos); j++) {
+  const dx = Math.abs(X(arr[j].t) - hx);
+  if (dx < best) { best = dx; near = j; }
+ }
+ return { near, best };
+}
 const lastGen = new Map();
 const finished = [];
 const reqs = [];
@@ -49,7 +59,7 @@ const specReqs = [];
 const lastReq = { pre: null, dec: null };
 const seenReq = new Map();
 let startedMs = 0, srvNow = 0, modelsKnown = false;
-let lastHistT = 0, histPrev = null, preRun = null, lastRates = { gen: 0, pre: 0 };
+let lastHistT = 0, histPrev = null, preRun = null, lastRates = { gen: 0, pre: 0 }, livePrefillPoint = null;
 const HIST = { t: 0, gen: 1, pre: 2, run: 3, wait: 4, pref: 5, batch: 6, gpu: 7, mem: 8, act: 9, cache: 10, mhz: 11, bw: 12, ssdBw: 13 };
 const HIST_FIELD = { t: 't_ms', gen: 'gen_tokens', pre: 'prefill_tokens', run: 'running', wait: 'waiting', pref: 'prefilling', batch: 'batched', gpu: 'gpu_pct', mem: 'memory_mb', act: 'mlx_active', cache: 'mlx_cache', mhz: 'gpu_mhz', bw: 'eff_bw_mbps', ssdBw: 'ssd_read_mbps' };
 let clockMax = 0, socPeakBw = 0;
@@ -320,6 +330,7 @@ function trim(now) {
   for (const k in series) if (series[k].length) series[k].splice(0, tIdx);
   seriesVersion += 1;
  }
+ if (livePrefillPoint && livePrefillPoint.t < cut) livePrefillPoint = null;
 }
 
 function ingestRequests(list) {
@@ -352,8 +363,15 @@ function ingestRequests(list) {
  if (specAdded && specOut) specReqs.sort((a, b) => a.t - b.t);
 }
 function forgetProcess() {
- histPrev = null; preRun = null; lastGen.clear(); propsAt = 0; prevWrites = null; prevExperts = null; prevBw = null;
+ histPrev = null; preRun = null; livePrefillPoint = null; lastRates = { gen: 0, pre: 0 }; lastGen.clear(); propsAt = 0; prevWrites = null; prevExperts = null; prevBw = null;
  finished.length = 0; reqs.length = 0; specReqs.length = 0; seenReq.clear(); lastReq.pre = lastReq.dec = null;
+}
+function livePrefillRate(d, pre) {
+ const g = d?.gauges || {};
+ const sesPre = liveSessionPrefillRate(d?.sessions);
+ const rate = sesPre > 0 ? sesPre : pre;
+ const active = (g.requests_prefilling || 0) > 0 && Number.isFinite(rate) && rate > 0;
+ return { sesPre, rate: active ? rate : 0, active };
 }
 const meanRate = (c, h, tok, hist) => h[hist]?.sum > 0 && c[tok] > 0 ? { rate: c[tok] / h[hist].sum, tokens: c[tok], avg: true } : null;
 
@@ -364,14 +382,16 @@ function update(d, full) {
  if (full) {
   for (const k in series) series[k].length = 0;
   seriesVersion += 1;
-  finished.length = 0; reqs.length = 0; specReqs.length = 0; seenReq.clear(); lastHistT = 0; histPrev = null; preRun = null;
+  finished.length = 0; reqs.length = 0; specReqs.length = 0; seenReq.clear(); lastHistT = 0; histPrev = null; preRun = null; livePrefillPoint = null; lastRates = { gen: 0, pre: 0 };
  }
  if (startedMs && started && started !== startedMs) {
   restarts.push(started); forgetProcess();
   restartNote = 'Server restarted at ' + new Date(started).toLocaleTimeString(); restartAt = now;
  }
  if (started) startedMs = started;
+ const prevSeriesLen = series.t.length;
  const { gen, pre } = lastRates = ingestHistory(d.history?.samples ?? [], d.history?.fields);
+ const ingested = series.t.length > prevSeriesLen;
  clockMax = d.gauges?.gpu_clock_max_mhz || 0;
  socPeakBw = d.gauges?.soc_peak_mem_bw_gbps > 0 ? d.gauges.soc_peak_mem_bw_gbps : 0;
  const mc = d.gauges?.max_concurrent;
@@ -381,6 +401,21 @@ function update(d, full) {
  ingestRequests(d.requests ?? []);
  const lastFinT = finished.length ? finished[finished.length - 1].t : 0;
  srvNow = Math.max(lastHistT, lastFinT, 0) || now;
+ const livePre = livePrefillRate(d, pre);
+ livePrefillPoint = null;
+ if (livePre.active && livePre.sesPre > 0) {
+  const lastIdx = series.t.length - 1;
+  const livePrefN = d.gauges?.requests_prefilling || 0;
+  const sameProc = lastIdx >= 0 && (!startedMs || series.t[lastIdx] >= startedMs);
+  const sameConc = lastIdx >= 0 && (HIST.pref < 0 || series.pref[lastIdx] === livePrefN);
+  if (sameProc && (series.pref[lastIdx] > 0 || HIST.pref < 0) && srvNow - series.t[lastIdx] <= GAP_MS && sameConc && (ingested || series.pre[lastIdx] === 0)) {
+   if (series.pre[lastIdx] !== livePre.sesPre) series.pre[lastIdx] = livePre.sesPre;
+  } else {
+   const ptT = lastHistT > 0 && startedMs > srvNow ? startedMs : srvNow;
+   if (ptT > srvNow) srvNow = ptT;
+   livePrefillPoint = { t: ptT, rate: livePre.sesPre, pref: livePrefN || 1 };
+  }
+ }
  trim(srvNow);
  let onDisk = 0;
  for (const p of modelProps.values()) if (p && typeof p === 'object') onDisk += p.settings?.prefix_cache?.disk_used_bytes || 0;
@@ -396,9 +431,7 @@ function update(d, full) {
 
 function renderPrimaryCardPills(d, gen, pre, bw) {
  const c = d.counters || {}, g = d.gauges || {}, h = d.histograms || {};
- const sesPre = liveSessionPrefillRate(d.sessions);
- const livePreRate = sesPre > 0 ? sesPre : pre;
- const livePre = (g.requests_prefilling || 0) > 0 && livePreRate > 0;
+ const { rate: livePreRate, active: livePre } = livePrefillRate(d, pre);
  const lastPre = lastReq.pre || meanRate(c, h, 'prefill_tokens_total', 'prefill_time_seconds');
  syncPill($('card-pill-prefill'), livePre ? fmt(livePreRate, 0) + ' tok/s' : lastPre ? fmt(lastPre.rate, 0) + ' tok/s' : 'Idle', livePre ? 'info' : 'neutral');
 
@@ -792,15 +825,11 @@ function acceptChart(id, evs, tEnd, size) {
  charts[id] = { len: evs.length, xAt: j => X(evs[j].t), y: (padT + hgt - padB) / 2 };
  if (!evs.length) { emptyNote(f, lastData && !lastData.d.speculative ? NOT_REPORTED : 'No request used speculative decoding in this window yet'); if (tipOwner === cv.id) hideTip(); return; }
  const hv = hover[id], pct = e => 100 * e.accepted / e.drafted;
- let near = -1, best = 24;
+ let near = -1;
  if (hv) {
   const plotW = w - padL - padR;
   const targetT = plotW > 0 ? tStart + (hv.x - padL) * win / plotW : tStart;
-  const pos = lowerBoundT(evs, targetT);
-  for (let j = Math.max(0, pos - 1); j <= Math.min(evs.length - 1, pos); j++) {
-   const dx = Math.abs(X(evs[j].t) - hv.x);
-   if (dx < best) { best = dx; near = j; }
-  }
+  near = nearestByT(evs, targetT, X, hv.x).near;
  }
  const col = css('--c3'), surf = css('--surface'), y0 = Y(0);
  ctx.save(); ctx.strokeStyle = col; ctx.globalAlpha = .35; ctx.lineWidth = 2;
@@ -1404,9 +1433,7 @@ function speedTiles({ d, now, gen, pre }, decId, preId) {
  setValue($(decId), dec ? fmt(dec.rate, 1) : '-', dec ? 'tok/s' : '');
  put($(decId + '-s'), !dec ? 'nothing generated yet' : dec.live ? 'live' : dec.avg ? 'average since start' : since(dec));
  putClass($(decId + '-s'), 's' + (dec?.live ? ' live' : ''));
- const sesPre = liveSessionPrefillRate(d.sessions);
- const livePreRate = sesPre > 0 ? sesPre : pre;
- const livePre = (g.requests_prefilling || 0) > 0 && livePreRate > 0;
+ const { rate: livePreRate, active: livePre } = livePrefillRate(d, pre);
  const last = lastReq.pre || meanRate(c, h, 'prefill_tokens_total', 'prefill_time_seconds');
  setValue($(preId), livePre ? fmt(livePreRate, 0) : last ? fmt(last.rate, 0) : '-', livePre || last ? 'tok/s' : '');
  put($(preId + '-s'), livePre ? (g.prefill_tokens_expected ? `live, ${compact(g.prefill_tokens_live)} / ${compact(g.prefill_tokens_expected)} tokens` : 'live')
@@ -1566,11 +1593,15 @@ function emptyNote(f, text) {
  f.ctx.fillText(text, (f.padL + f.w - f.padR) / 2, (f.padT + f.hgt - f.padB) / 2);
 }
 
+function hasRestartBetween(a, b) {
+ for (let i = 0; i < restarts.length; i++) if (restarts[i] > a && restarts[i] <= b) return true;
+ return false;
+}
 function runsOf(s, skipZero) {
- const t = series.t, n = t.length, runs = [], ok = i => !skipZero || s[i] > 0;
+ const t = series.t, n = t.length, runs = [], ok = i => !skipZero || (Number.isFinite(s[i]) && s[i] > 0);
  for (let a = 0; a < n;) {
   if (!ok(a)) { a++; continue; }
-  let b = a; while (b + 1 < n && ok(b + 1) && t[b + 1] - t[b] <= GAP_MS) b++;
+  let b = a; while (b + 1 < n && ok(b + 1) && t[b + 1] - t[b] <= GAP_MS && !hasRestartBetween(t[b], t[b + 1])) b++;
   runs.push([a, b]); a = b + 1;
  }
  return runs;
@@ -1761,51 +1792,150 @@ $('gen-view').addEventListener('click', e => { const b = e.target.closest('[data
 syncGenView();
 
 const mostlyRestored = e => e.restored > e.tokens;
-function eventChart(id, evs, color, tEnd, size) {
- let maxRate = evs.length ? 1 : 100;
- for (let i = 0; i < evs.length; i++) if (evs[i].rate > maxRate) maxRate = evs[i].rate;
+function syncPrefillHeader(hasLive, hasEvs) {
+ const leg = $('c-pre-legend'), sub = $('cm-pre-sub');
+ const both = hasLive && hasEvs;
+ if (leg) setHidden(leg, !both);
+ if (sub) {
+  setHidden(sub, both);
+  if (!both) put(sub, hasLive ? 'while reading prompt' : hasEvs ? 'one point per finished request' : 'live & finished requests');
+ }
+}
+function prefillChart(id, evs, color, tEnd, size) {
+ const t = series.t, pre = series.pre;
+ const runs = runsOf(pre, true);
+ const livePts = [];
+ for (let ri = 0; ri < runs.length; ri++) {
+  const [a, b] = runs[ri];
+  for (let i = a; i <= b; i++) livePts.push({ t: t[i], rate: pre[i], pref: series.pref[i] || 0 });
+ }
+ const extraLive = livePrefillPoint && Number.isFinite(livePrefillPoint.rate) && livePrefillPoint.rate > 0
+  && (!livePts.length || livePrefillPoint.t > livePts[livePts.length - 1].t) ? livePrefillPoint : null;
+ if (extraLive) livePts.push(extraLive);
+ const hasLive = livePts.length > 0, hasEvs = evs.length > 0;
+ syncPrefillHeader(hasLive, hasEvs);
+
+ let maxRate = hasLive || hasEvs ? 1 : 100;
+ for (let i = 0; i < livePts.length; i++) if (livePts[i].rate > maxRate) maxRate = livePts[i].rate;
+ for (let i = 0; i < evs.length; i++) if (Number.isFinite(evs[i].rate) && evs[i].rate > maxRate) maxRate = evs[i].rate;
  const f = frame(id, niceMax(maxRate), { tEnd, size }), { cv, ctx, w, hgt, padL, padR, padT, padB, X, Y, tStart, win } = f;
- charts[id] = { len: evs.length, xAt: j => X(evs[j].t), y: (padT + hgt - padB) / 2 };
- if (!evs.length) { emptyNote(f, 'No request finished in this window yet'); if (tipOwner === cv.id) hideTip(); return; }
+
+ const navT = [];
+ let li = 0, ei = 0;
+ while (li < livePts.length || ei < evs.length) {
+  const lt = li < livePts.length ? livePts[li].t : Infinity;
+  const et = ei < evs.length ? evs[ei].t : Infinity;
+  let nextT;
+  if (lt < et) { nextT = lt; li++; }
+  else if (et < lt) { nextT = et; ei++; }
+  else { nextT = et; li++; ei++; }
+  if (!navT.length || navT[navT.length - 1] !== nextT) navT.push(nextT);
+ }
+ charts[id] = { len: navT.length, xAt: j => X(navT[j]), y: (padT + hgt - padB) / 2 };
+
+ if (!hasLive && !hasEvs) {
+  emptyNote(f, 'No request finished in this window yet');
+  if (tipOwner === cv.id) hideTip();
+  return;
+ }
+
  const hv = hover[id];
- let near = -1, best = 24;
- if (hv) {
+ let nearEv = -1, bestEv = 24, nearLive = -1, bestLive = 24;
+ if (hv && hv.x >= padL - 4) {
   const plotW = w - padL - padR;
   const targetT = plotW > 0 ? tStart + (hv.x - padL) * win / plotW : tStart;
-  const pos = lowerBoundT(evs, targetT);
-  for (let j = Math.max(0, pos - 1); j <= Math.min(evs.length - 1, pos); j++) {
-   const dx = Math.abs(X(evs[j].t) - hv.x);
-   if (dx < best) { best = dx; near = j; }
+  ({ near: nearEv, best: bestEv } = nearestByT(evs, targetT, X, hv.x));
+  ({ near: nearLive, best: bestLive } = nearestByT(livePts, targetT, X, hv.x));
+ }
+ let pickEv = false;
+ if (nearEv >= 0 && nearLive >= 0) {
+  if (!hv.key && bestEv <= 6 && bestLive <= 6) {
+   const evD = Math.hypot(X(evs[nearEv].t) - hv.x, Y(evs[nearEv].rate) - hv.y);
+   const lvD = Math.hypot(X(livePts[nearLive].t) - hv.x, Y(livePts[nearLive].rate) - hv.y);
+   pickEv = evD <= lvD + 4;
+  } else {
+   pickEv = bestEv <= bestLive;
+  }
+ } else if (nearEv >= 0) {
+  pickEv = true;
+ }
+ if (pickEv) nearLive = -1; else nearEv = -1;
+
+ const col = css(color), surf = css('--surface'), y0 = Y(0);
+ if (runs.length) {
+  ctx.save(); ctx.globalAlpha = .12; ctx.fillStyle = col;
+  for (const [a, b] of runs) {
+   if (a === b) continue;
+   ctx.beginPath(); ctx.moveTo(X(t[a]), y0);
+   for (let i = a; i <= b; i++) ctx.lineTo(X(t[i]), Y(pre[i]));
+   ctx.lineTo(X(t[b]), y0); ctx.closePath(); ctx.fill();
+  }
+  ctx.restore();
+  ctx.save(); ctx.strokeStyle = col; ctx.fillStyle = col; ctx.lineWidth = 2; ctx.lineJoin = 'round';
+  for (const [a, b] of runs) {
+   if (a === b) { ctx.beginPath(); ctx.arc(X(t[a]), Y(pre[a]), 2.5, 0, 2 * Math.PI); ctx.fill(); continue; }
+   ctx.beginPath();
+   for (let i = a; i <= b; i++) i === a ? ctx.moveTo(X(t[i]), Y(pre[i])) : ctx.lineTo(X(t[i]), Y(pre[i]));
+   ctx.stroke();
+  }
+  ctx.restore();
+ }
+ if (extraLive) {
+  ctx.save(); ctx.fillStyle = col;
+  ctx.beginPath(); ctx.arc(X(extraLive.t), Y(extraLive.rate), 2.5, 0, 2 * Math.PI); ctx.fill();
+  ctx.restore();
+ }
+
+ if (hasEvs) {
+  ctx.save(); ctx.strokeStyle = col; ctx.globalAlpha = .35; ctx.lineWidth = 2;
+  ctx.beginPath();
+  for (let i = 0; i < evs.length; i++) {
+   const x = Math.round(X(evs[i].t)) + .5;
+   ctx.moveTo(x, y0); ctx.lineTo(x, Y(evs[i].rate));
+  }
+  ctx.stroke(); ctx.restore();
+  for (let i = 0; i < evs.length; i++) {
+   const e = evs[i], x = Math.round(X(e.t)) + .5, y = Y(e.rate);
+   ctx.beginPath(); ctx.arc(x, y, i === nearEv ? 6 : 4.5, 0, 2 * Math.PI);
+   if (mostlyRestored(e)) { ctx.fillStyle = surf; ctx.fill(); ctx.strokeStyle = col; ctx.lineWidth = 2; ctx.stroke(); }
+   else { ctx.fillStyle = col; ctx.fill(); ctx.strokeStyle = surf; ctx.lineWidth = 1.5; ctx.stroke(); }
   }
  }
- const col = css(color), surf = css('--surface'), y0 = Y(0);
- ctx.save(); ctx.strokeStyle = col; ctx.globalAlpha = .35; ctx.lineWidth = 2;
- ctx.beginPath();
- for (let i = 0; i < evs.length; i++) {
-  const x = Math.round(X(evs[i].t)) + .5;
-  ctx.moveTo(x, y0); ctx.lineTo(x, Y(evs[i].rate));
+
+ if (nearEv >= 0) {
+  const e = evs[nearEv], r = cv.getBoundingClientRect();
+  const help = mostlyRestored(e) ? 'Mostly reused from the prompt cache. The time includes loading the saved part, so this is not a reading speed.'
+   : e.restored ? 'New prompt tokens divided by the time spent reading. That time includes loading the reused part, so the true speed is at least this.'
+   : 'The speed of one request: its prompt tokens divided by the time spent reading them.';
+  const rows = [];
+  if (!mostlyRestored(e)) rows.push({ label: 'Prompt speed', val: `${fmtInt(e.rate)} tokens/s`, near: true, wide: true });
+  rows.push({ label: e.restored ? 'Prompt tokens' : 'Prompt tokens read', val: e.restored ? `${fmtInt(e.tokens)} read, ${fmtInt(e.restored)} reused` : fmtInt(e.tokens), near: true, wide: true });
+  placeTip(r.left + X(e.t), r.top + hv.y, {
+   title: new Date(e.t).toLocaleTimeString(),
+   rows,
+   help,
+   term: 'prefill (tok/s)',
+  }, cv.id);
+ } else if (nearLive >= 0) {
+  const lp = livePts[nearLive], x = Math.round(X(lp.t)) + .5, r = cv.getBoundingClientRect();
+  ctx.strokeStyle = css('--text-2'); ctx.lineWidth = 1; ctx.setLineDash([3, 3]);
+  ctx.beginPath(); ctx.moveTo(x, padT); ctx.lineTo(x, hgt - padB); ctx.stroke(); ctx.setLineDash([]);
+  ctx.beginPath(); ctx.arc(x, Y(lp.rate), 4.5, 0, 2 * Math.PI);
+  ctx.fillStyle = col; ctx.fill(); ctx.strokeStyle = surf; ctx.lineWidth = 1.5; ctx.stroke();
+  const latestT = Math.max(srvNow, t[t.length - 1] ?? 0, extraLive?.t ?? 0) || lp.t;
+  const agoSec = Math.max(0, Math.round((latestT - lp.t) / 1000));
+  const rows = [{ label: 'Live prompt speed', val: `${fmtInt(lp.rate)} tokens/s`, color, near: true }];
+  if (lp.pref > 1) rows.push({ label: 'Reading prompt', val: `${fmtInt(lp.pref)} requests`, wide: true });
+  placeTip(r.left + x, r.top + hv.y, {
+   title: new Date(lp.t).toLocaleTimeString(),
+   titleSub: agoSec ? `(${agoSec}s ago)` : '(latest)',
+   rows,
+   help: LABELS.pre.help,
+   term: LABELS.pre.term,
+  }, cv.id);
+ } else if (tipOwner === cv.id) {
+  hideTip();
  }
- ctx.stroke(); ctx.restore();
- for (let i = 0; i < evs.length; i++) {
-  const e = evs[i], x = Math.round(X(e.t)) + .5, y = Y(e.rate);
-  ctx.beginPath(); ctx.arc(x, y, i === near ? 6 : 4.5, 0, 2 * Math.PI);
-  if (mostlyRestored(e)) { ctx.fillStyle = surf; ctx.fill(); ctx.strokeStyle = col; ctx.lineWidth = 2; ctx.stroke(); }
-  else { ctx.fillStyle = col; ctx.fill(); ctx.strokeStyle = surf; ctx.lineWidth = 1.5; ctx.stroke(); }
- }
- if (near < 0) { if (tipOwner === cv.id) hideTip(); return; }
- const e = evs[near], r = cv.getBoundingClientRect();
- const help = mostlyRestored(e) ? 'Mostly reused from the prompt cache. The time includes loading the saved part, so this is not a reading speed.'
-  : e.restored ? 'New prompt tokens divided by the time spent reading. That time includes loading the reused part, so the true speed is at least this.'
-  : 'The speed of one request: its prompt tokens divided by the time spent reading them.';
- const rows = [];
- if (!mostlyRestored(e)) rows.push({ label: 'Prompt speed', val: `${fmtInt(e.rate)} tokens/s`, near: true, wide: true });
- rows.push({ label: e.restored ? 'Prompt tokens' : 'Prompt tokens read', val: e.restored ? `${fmtInt(e.tokens)} read, ${fmtInt(e.restored)} reused` : fmtInt(e.tokens), near: true, wide: true });
- placeTip(r.left + X(e.t), r.top + hv.y, {
-  title: new Date(e.t).toLocaleTimeString(),
-  rows,
-  help,
-  term: 'prefill (tok/s)',
- }, cv.id);
 }
 
 const tip = document.createElement('div'); tip.id = 'dashTip'; $('panel').appendChild(tip);
@@ -1969,7 +2099,7 @@ for (const id of CHART_IDS) {
    else i = Math.abs(ch.xAt(lo - 1) - hx) <= Math.abs(ch.xAt(lo) - hx) ? lo - 1 : lo;
   }
   i = Math.max(0, Math.min(ch.len - 1, i + dir));
-  hover[id] = { x: ch.xAt(i), y: ch.y }; drawSoon(id); e.preventDefault();
+  hover[id] = { x: ch.xAt(i), y: ch.y, key: true }; drawSoon(id); e.preventDefault();
  });
 }
 
@@ -2031,8 +2161,8 @@ function drawAll(only) {
  }
  const ceil = memCeiling();
  const memOpts = ceil ? { max: ceil.gib, exact: true, dec: ceil.gib % 4 ? 1 : 0, ceiling: ceil.gib, ceilingLabel: `${fmt(ceil.gib, 0)} GiB ${ceil.machine ? 'machine memory' : 'available to sushi'}` } : { dec: 1 };
- const tEnd = eased('t', Math.max(series.t[series.t.length - 1] ?? 0, finished[finished.length - 1]?.t ?? 0, specReqs[specReqs.length - 1]?.t ?? 0) || Date.now());
- if (sizes['c-cpre']) eventChart('c-cpre', finished, '--c2', tEnd, sizes['c-cpre']);
+ const tEnd = eased('t', Math.max(series.t[series.t.length - 1] ?? 0, finished[finished.length - 1]?.t ?? 0, specReqs[specReqs.length - 1]?.t ?? 0, livePrefillPoint?.t ?? 0) || Date.now());
+ if (sizes['c-cpre']) prefillChart('c-cpre', finished, '--c2', tEnd, sizes['c-cpre']);
  if (sizes['c-cdec']) {
   if (genView === 'batch') batchChart('c-cdec', tEnd, sizes['c-cdec']);
   else chart('c-cdec', [['gen', '--c1', true]], { tEnd, smooth: true, gapZero: true, empty: 'Nothing generated in this window', size: sizes['c-cdec'] });
