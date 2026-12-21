@@ -24,6 +24,7 @@ const catalog = @import("../metallib_catalog.zig");
 const metal_def = @import("../metal_def.zig");
 const io_util = @import("../io_util.zig");
 const expectError = @import("../test_expect.zig").expectError;
+const expert_io = @import("../expert_io.zig");
 
 fn catalogDtype(dt: mlx.mlx_dtype) ?catalog.Dtype {
     return switch (dt) {
@@ -1058,6 +1059,64 @@ pub fn moe(sc: *Scope, ctx: MoeCtx, li: usize, h: A, sh: *Shared, r: kernels.Rou
 ///     with a full subsequent 2-layer CB flying on the GPU before settling the prior CB).
 ///   - Isolated single miss soft-decays `D = 4 -> D = 3` instead of collapsing subsequent layers to `D = 1`.
 /// - Independent of layer index `li`, so Loop-3 core pass wraparound (`35 -> 24`) never shrinks the budget.
+
+/// Experiment switches, all off by default (unset, or a value out of range, keeps today's behaviour), read once on first
+/// use; `announceKnobs` logs the ones set at load.
+/// - `SUSHI_DSV41_SPECGATE_DEEP=0`: `SpecGate` never enters its deepest tier (`D = 4`, `K = 2`): the ultra-hot state runs the
+///   warm tier (`D = 3`, `K = 1`) instead.
+/// - `SUSHI_DSV41_DEMAND_SPLIT_MB=<n>` (`0` = off, `1..64`): a demand fill's lone plain read longer than `n` MiB is cut into
+///   page-multiple pieces of at most `n` MiB (`expert_io.FillPlan.initDemand`), so the pool's workers share it.
+/// - `SUSHI_DSV41_REDO_OFF=1`: a settle whose queued chain missed some picks runs the whole chain again instead of
+///   recomputing only the picks that moved (`stqRoutedRedo`).
+pub const demand_split_mb_max: u32 = 64;
+
+pub const Knobs = struct {
+    specgate_deep: bool = true,
+    demand_split_mb: u32 = 0,
+    redo_off: bool = false,
+};
+
+var knobs_cached: ?Knobs = null;
+
+pub fn knobs() Knobs {
+    if (knobs_cached) |k| return k;
+    const k: Knobs = .{
+        .specgate_deep = envZeroOne("SUSHI_DSV41_SPECGATE_DEEP", true),
+        .demand_split_mb = envMbRange("SUSHI_DSV41_DEMAND_SPLIT_MB"),
+        .redo_off = envZeroOne("SUSHI_DSV41_REDO_OFF", false),
+    };
+    expert_io.setDemandSplitBytes(@as(u64, k.demand_split_mb) << 20);
+    knobs_cached = k;
+    return k;
+}
+
+pub fn announceKnobs() void {
+    const k = knobs();
+    if (!k.specgate_deep or k.demand_split_mb != 0 or k.redo_off) {
+        log.info("dsv41 knobs: specgate_deep={d} demand_split_mb={d} redo_off={d}\n", .{ @intFromBool(k.specgate_deep), k.demand_split_mb, @intFromBool(k.redo_off) });
+    }
+}
+
+fn envZeroOne(name: [:0]const u8, default: bool) bool {
+    const raw = std.c.getenv(name) orelse return default;
+    const sl = std.mem.span(raw);
+    if (std.mem.eql(u8, sl, "0")) return false;
+    if (std.mem.eql(u8, sl, "1")) return true;
+    return default;
+}
+
+fn envMbRange(name: [:0]const u8) u32 {
+    const raw = std.c.getenv(name) orelse return 0;
+    const sl = std.mem.span(raw);
+    if (sl.len == 0) return 0;
+    const n = std.fmt.parseInt(u32, sl, 10) catch return 0;
+    if (n > demand_split_mb_max) {
+        log.warn("{s}={s} is above {d}: ignored\n", .{ std.mem.span(name), sl, demand_split_mb_max });
+        return 0;
+    }
+    return n;
+}
+
 pub const SpecGate = struct {
     pub const window_len: u8 = 10;
     pub const cooldown_init: u8 = 8;
@@ -1138,7 +1197,7 @@ pub const SpecGate = struct {
         if (self.miss_streak >= burst_miss_streak) return 1;
         if (@popCount(self.window) >= burst_window_misses) return 1;
         if (self.miss_ema > warm_miss_max_q14) return 1;
-        if (self.miss_ema < hot_miss_max_q14 and self.hit_streak >= deep_streak_min) return max_spec_depth;
+        if (self.miss_ema < hot_miss_max_q14 and self.hit_streak >= deep_streak_min and knobs().specgate_deep) return max_spec_depth;
         return warm_spec_depth;
     }
 

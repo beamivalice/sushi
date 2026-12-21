@@ -246,6 +246,75 @@ fn effectiveCoalesceBound(spans: []const FillSpan, max_bytes: u64) u64 {
     return @min(max_bytes, @max(eff, largest));
 }
 
+var demand_split_bytes: std.atomic.Value(u64) = .init(0);
+
+/// Experiment: the size a demand fill's lone plain reads are cut to (`0` = never cut). Set once at load by the arch that
+/// reads the experiment switch; prefetch fills never read it.
+pub fn setDemandSplitBytes(n: u64) void {
+    demand_split_bytes.store(n, .monotonic);
+}
+
+pub fn demandSplitBytes() u64 {
+    return demand_split_bytes.load(.monotonic);
+}
+
+const SplitPlan = struct { spans: []FillSpan, jobs: []ReadJob };
+
+/// The pieces a job is cut into: one unless it is a lone plain span (no tile, no stride, no neighbour merged in) longer
+/// than `split_bytes`. The pieces are one page-multiple length (the last is what remains) of at most `split_bytes`, so a
+/// page-aligned read stays page-aligned piece by piece.
+fn splitPieceLen(spans: []const FillSpan, job: ReadJob, split_bytes: u64, page: u64) u64 {
+    if (split_bytes < page or job.count != 1 or job.len <= split_bytes) return job.len;
+    const s = spans[job.first];
+    if (s.tile != null or s.strided != null) return job.len;
+    _ = std.math.add(u64, job.offset, job.len) catch return job.len;
+    const n = std.math.divCeil(u64, job.len, split_bytes) catch return job.len;
+    const even = std.math.divCeil(u64, job.len, n) catch return job.len;
+    return @min(job.len, checkedRoundUp(even, page) catch return job.len);
+}
+
+/// Cuts each lone plain job longer than `split_bytes` into pieces (one span and one job each, in file order), so
+/// `partitionByMidpoint` can hand them to different workers; every byte keeps its file offset and destination.
+/// Null when nothing is cut (`split_bytes == 0` included): the caller keeps its spans and jobs.
+fn splitLoneJobs(allocator: std.mem.Allocator, spans: []const FillSpan, jobs: []const ReadJob, split_bytes: u64) !?SplitPlan {
+    if (split_bytes == 0) return null;
+    const page: u64 = @intCast(pageSize());
+    var extra: usize = 0;
+    for (jobs) |j| {
+        const piece = splitPieceLen(spans, j, split_bytes, page);
+        if (piece < j.len) extra += @intCast(j.len / piece - @intFromBool(j.len % piece == 0));
+    }
+    if (extra == 0) return null;
+    const out_spans = try allocator.alloc(FillSpan, spans.len + extra);
+    errdefer allocator.free(out_spans);
+    const out_jobs = try allocator.alloc(ReadJob, jobs.len + extra);
+    errdefer allocator.free(out_jobs);
+    var si: usize = 0;
+    var ji: usize = 0;
+    for (jobs) |j| {
+        const piece = splitPieceLen(spans, j, split_bytes, page);
+        if (piece >= j.len) {
+            @memcpy(out_spans[si..][0..j.count], spans[j.first..][0..j.count]);
+            out_jobs[ji] = j;
+            out_jobs[ji].first = si;
+            si += j.count;
+            ji += 1;
+            continue;
+        }
+        const s = spans[j.first];
+        var done: u64 = 0;
+        while (done < j.len) : (ji += 1) {
+            const len = @min(piece, j.len - done);
+            out_spans[si] = .{ .file = s.file, .offset = j.offset + done, .len = len, .dst = s.dst + @as(usize, @intCast(done)) };
+            out_jobs[ji] = .{ .file = j.file, .offset = j.offset + done, .len = len, .first = si, .count = 1 };
+            si += 1;
+            done += len;
+        }
+    }
+    std.debug.assert(si == out_spans.len and ji == out_jobs.len);
+    return .{ .spans = out_spans, .jobs = out_jobs };
+}
+
 pub const FillPlan = struct {
     allocator: std.mem.Allocator,
     spans: []FillSpan,
@@ -260,11 +329,41 @@ pub const FillPlan = struct {
         workers: usize,
         force_bounce: bool,
     ) !FillPlan {
-        const spans = try allocator.dupe(FillSpan, spans_in);
+        return initSplit(allocator, spans_in, max_bytes, workers, force_bounce, 0);
+    }
+
+    /// `init` for a demand fill (a miss the forward waits on): its lone plain reads are cut by `demandSplitBytes()`.
+    pub fn initDemand(
+        allocator: std.mem.Allocator,
+        spans_in: []const FillSpan,
+        max_bytes: u64,
+        workers: usize,
+        force_bounce: bool,
+    ) !FillPlan {
+        return initSplit(allocator, spans_in, max_bytes, workers, force_bounce, demandSplitBytes());
+    }
+
+    /// `init` with each lone plain read longer than `split_bytes` cut into page-multiple pieces (see
+    /// `splitLoneJobs`); `0` is `init`.
+    pub fn initSplit(
+        allocator: std.mem.Allocator,
+        spans_in: []const FillSpan,
+        max_bytes: u64,
+        workers: usize,
+        force_bounce: bool,
+        split_bytes: u64,
+    ) !FillPlan {
+        var spans = try allocator.dupe(FillSpan, spans_in);
         errdefer allocator.free(spans);
         std.mem.sort(FillSpan, spans, {}, spanLess);
-        const jobs = try coalesceSpans(allocator, spans, effectiveCoalesceBound(spans, max_bytes));
+        var jobs = try coalesceSpans(allocator, spans, effectiveCoalesceBound(spans, max_bytes));
         errdefer allocator.free(jobs);
+        if (try splitLoneJobs(allocator, spans, jobs, split_bytes)) |cut| {
+            allocator.free(spans);
+            allocator.free(jobs);
+            spans = cut.spans;
+            jobs = cut.jobs;
+        }
         const page: u64 = @intCast(pageSize());
         for (jobs) |*j| j.direct = !force_bounce and jobIsDirect(spans, j.*, page);
         const bounds = try partitionByMidpoint(allocator, jobs, workers);
@@ -1411,6 +1510,48 @@ test "expert io fill reads identical bytes for aligned and unaligned spans" {
 
     try t.expectEqualSlices(u8, file.bytes[page .. page * 3], aligned[0 .. page * 2]);
     try t.expectEqualSlices(u8, file.bytes[page * 4 + 13 .. page * 4 + 13 + 1000], unaligned[0..1000]);
+}
+
+test "expert io fill cuts a lone read into pieces and lands the same bytes" {
+    const t = std.testing;
+    const page = pageSize();
+    var file = try TestFile.make(t.allocator, "cut.bin", page * 12 + 777, 0xc07);
+    defer file.deinit(t.allocator);
+    const fd = try file.open(t.allocator);
+    defer _ = std.c.close(fd);
+
+    const aligned = try alignedDest(t.allocator, page * 5);
+    defer t.allocator.free(aligned);
+    const odd_buf = try t.allocator.alloc(u8, page * 2 + 100);
+    defer t.allocator.free(odd_buf);
+    @memset(odd_buf, 0);
+    const odd = odd_buf[5..][0 .. page * 2 + 11];
+    var left: [128]u8 = @splat(0);
+    var right: [128]u8 = @splat(0);
+    const spans = [_]FillSpan{
+        .{ .file = 0, .offset = @intCast(page), .len = @intCast(page * 5), .dst = aligned.ptr },
+        .{ .file = 0, .offset = @intCast(page * 6 + 13), .len = @intCast(page * 2 + 11), .dst = odd.ptr },
+        .{ .file = 0, .offset = @intCast(page * 10 + 64), .len = 128, .dst = &left },
+        .{ .file = 0, .offset = @intCast(page * 10 + 192), .len = 128, .dst = &right },
+    };
+    var whole = try FillPlan.init(t.allocator, &spans, 64 * 1024 * 1024, 3, false);
+    defer whole.deinit();
+    var cut = try FillPlan.initSplit(t.allocator, &spans, 64 * 1024 * 1024, 3, false, page * 2);
+    defer cut.deinit();
+    // 5 pages -> 2 + 2 + 1; 2 pages + 11 bytes -> 2 pages + 11 bytes; the coalesced pair is left whole.
+    try t.expectEqual(@as(usize, 3), whole.jobs.len);
+    try t.expectEqual(@as(usize, 6), cut.jobs.len);
+    var cut_bytes: u64 = 0;
+    for (cut.jobs) |j| cut_bytes += j.len;
+    try t.expectEqual(@as(u64, page * 7 + 11 + 256), cut_bytes);
+    const pool = try FillPool.create(t.allocator, .{ .workers = 3 });
+    defer pool.destroy();
+    try pool.run(&.{fd}, &cut);
+
+    try t.expectEqualSlices(u8, file.bytes[page .. page * 6], aligned[0 .. page * 5]);
+    try t.expectEqualSlices(u8, file.bytes[page * 6 + 13 ..][0 .. page * 2 + 11], odd);
+    try t.expectEqualSlices(u8, file.bytes[page * 10 + 64 ..][0..128], &left);
+    try t.expectEqualSlices(u8, file.bytes[page * 10 + 192 ..][0..128], &right);
 }
 
 test "expert io fill coalesces only adjacent spans up to the bound" {

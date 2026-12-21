@@ -1,6 +1,7 @@
 const trunk_mod = @import("../trunk.zig");
 const std = @import("std");
 const dsv41_model = @import("dsv41_model.zig");
+const dsv41_moe = @import("dsv41_moe.zig");
 const dsv41_weights = @import("dsv41_weights.zig");
 const dsv41_forward = @import("dsv41_forward.zig");
 const dsv41_snapshot = @import("dsv41_snapshot.zig");
@@ -315,6 +316,7 @@ pub fn initDsv41(allocator: std.mem.Allocator, config: ModelConfig, weights: *We
     if (mdl.ced_split) |split|
         log.info("[dsv41] CED: layers {d}..{d} run the last {d} rows of a prefill chunk\n", .{ split, mdl.cfg.layers - 1, mdl.cfg.window });
     log.info("[dsv41] prefill pipeline: {d} layers in flight\n", .{mdl.pipe_depth});
+    dsv41_moe.announceKnobs();
     const verify_profile = diagEnvOn("SUSHI_DSV41_VERIFY_PROFILE");
     if (verify_profile or diagEnvOn("SUSHI_DSV41_PREFILL_PROFILE")) {
         mdl.profile = try allocator.create(dsv41_weights.Profile);

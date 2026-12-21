@@ -723,7 +723,7 @@ pub const StqStream = struct {
                 bounded = plan_api.bound(n_bad, host.len - 1);
             }
         }
-        const can_redo = !prepared.workspace and n_bad < host.len and kept.down.ctx != null;
+        const can_redo = !prepared.workspace and n_bad < host.len and kept.down.ctx != null and !moe_mod.knobs().redo_off;
         const local = try sc.ints(slots, mlx.getShape(idx));
         if (can_redo) {
             if (try moe_mod.stqRoutedRedo(sc, self.cfg.expert_dec.?, @intFromFloat(self.cfg.swiglu_limit), rb, x, local, prepared.remapped, wts, shared, kept, bad[0..bounded])) |out| {
@@ -849,7 +849,7 @@ pub const StqStream = struct {
             const n_bad = host.len - 1;
             for (bad[0..n_bad], 0..) |*b, bi| b.* = @intCast(bi);
             const bounded = plan_api.bound(n_bad, host.len - 1);
-            if (kept.down.ctx != null) {
+            if (kept.down.ctx != null and !moe_mod.knobs().redo_off) {
                 if (try moe_mod.stqRoutedRedo(sc, self.cfg.expert_dec.?, @intFromFloat(self.cfg.swiglu_limit), miss_prep.ragged orelse return error.Dsv41StqLayerNotGrouped, x, miss_local, miss_prep.remapped, wts, shared, kept, bad[0..bounded])) |out| {
                     return out;
                 }
