@@ -39,12 +39,40 @@ fn caseHead(out: *std.ArrayList(u8), alloc: std.mem.Allocator, n: u32) !void {
 /// A funnel decode source reading `layout.tileMajor` tiles: the first tile of a threadgroup's K range and the strides of
 /// an iteration's k-tiles, in place of the pack order's. The non-funnel arms keep the pack order and never run.
 fn retile(alloc: std.mem.Allocator, src: []const u8) ![]u8 {
-    const stride = try replaceEvery(alloc, src, "SGS * OT * PACKED_W", "SGS * 2u * PACKED_W");
-    defer alloc.free(stride);
+    var cur = try alloc.dupe(u8, src);
+    errdefer alloc.free(cur);
+    var matched_stride = false;
+    if (std.mem.indexOf(u8, cur, "(size_t)OT * PACKED_W") != null) {
+        const next = try replaceEvery(alloc, cur, "(size_t)OT * PACKED_W", "(size_t)2u * PACKED_W");
+        alloc.free(cur);
+        cur = next;
+        matched_stride = true;
+    }
+    if (std.mem.indexOf(u8, cur, "SGS * OT * PACKED_W") != null) {
+        const next = try replaceEvery(alloc, cur, "SGS * OT * PACKED_W", "SGS * 2u * PACKED_W");
+        alloc.free(cur);
+        cur = next;
+        matched_stride = true;
+    }
+    if (!matched_stride) return error.RateGroupSourceAnchor;
     const head = "((((size_t)(ot >> 1u) * (size_t)IT + ";
     const tail = ") << 1u) + (ot & 1u)) * PACKED_W";
-    return replaceEvery(alloc, stride, "((size_t)(tk0 + sg) * (size_t)OT + ot) * PACKED_W", head ++ "(tk0 + sg)" ++ tail) catch
-        try replaceEvery(alloc, stride, "((size_t)sg * (size_t)OT + ot) * PACKED_W", head ++ "sg" ++ tail);
+    var matched_start = false;
+    inline for (.{
+        .{ "((size_t)(tk0 + tk_off) * (size_t)OT + ot) * PACKED_W", head ++ "(tk0 + tk_off)" ++ tail },
+        .{ "((size_t)tk_off * (size_t)OT + ot) * PACKED_W", head ++ "tk_off" ++ tail },
+        .{ "((size_t)(tk0 + sg) * (size_t)OT + ot) * PACKED_W", head ++ "(tk0 + sg)" ++ tail },
+        .{ "((size_t)sg * (size_t)OT + ot) * PACKED_W", head ++ "sg" ++ tail },
+    }) |pat| {
+        if (std.mem.indexOf(u8, cur, pat[0]) != null) {
+            const next = try replaceEvery(alloc, cur, pat[0], pat[1]);
+            alloc.free(cur);
+            cur = next;
+            matched_start = true;
+        }
+    }
+    if (!matched_start) return error.RateGroupSourceAnchor;
+    return cur;
 }
 
 pub const ResidentRules = struct {
@@ -71,33 +99,45 @@ pub fn residentBody(a: std.mem.Allocator, body: []const u8, rules: ResidentRules
     defer a.free(text);
     const pair_rules = .{
         .{ "(size_t)OT + ot", "(size_t)OT_STRIDE + OT_LO + ot" },
+        .{ "(size_t)OT * PACKED_W", "(size_t)OT_STRIDE * PACKED_W" },
         .{ "SGS * OT * PACKED_W", "SGS * OT_STRIDE * PACKED_W" },
         .{ "(size_t)tk0 * OT + ot0", "(size_t)tk0 * OT_STRIDE + OT_LO + ot0" },
         .{ "- tk0) * OT * PACKED_W", "- tk0) * OT_STRIDE * PACKED_W" },
     };
     const down_rules = .{
+        .{ "(size_t)IT + tk_off", "(size_t)OT_STRIDE + OT_LO + tk_off" },
+        .{ "(size_t)IT + (tk0 + tk_off)", "(size_t)OT_STRIDE + OT_LO + (tk0 + tk_off)" },
         .{ "(size_t)IT + sg", "(size_t)OT_STRIDE + OT_LO + sg" },
         .{ "(size_t)IT + (tk0 + sg)", "(size_t)OT_STRIDE + OT_LO + (tk0 + sg)" },
         .{ "(size_t)eid * (size_t)(IDIM) + base", "(size_t)eid * (size_t)(OT_STRIDE * 16u) + OT_LO * 16u + base" },
     };
     if (rules.down) {
-        const required = [_]bool{ rules.pm_down == .grouped, rules.pm_down == .ungrouped, rules.mid };
-        inline for (down_rules, required) |rule, must_match| {
+        var pm_grouped_hit = false;
+        var pm_ungrouped_hit = false;
+        inline for (down_rules, 0..) |rule, idx| {
+            const must_match = (idx == 4 and rules.mid);
             if (must_match or std.mem.indexOf(u8, text, rule[0]) != null) {
                 const next = try replaceEvery(a, text, rule[0], rule[1]);
                 a.free(text);
                 text = next;
+                if (idx == 0 or idx == 2) pm_grouped_hit = true;
+                if (idx == 1 or idx == 3) pm_ungrouped_hit = true;
             }
         }
+        if (rules.pm_down == .grouped and !pm_grouped_hit) return error.RateGroupSourceAnchor;
+        if (rules.pm_down == .ungrouped and !pm_ungrouped_hit) return error.RateGroupSourceAnchor;
     } else {
-        const required = [_]bool{ rules.pack_pair, rules.pack_pair, rules.shared_nax_pair, rules.shared_nax_pair };
-        inline for (pair_rules, required) |rule, must_match| {
+        var pack_stride_hit = false;
+        inline for (pair_rules, 0..) |rule, idx| {
+            const must_match = (idx == 0 and rules.pack_pair) or ((idx == 3 or idx == 4) and rules.shared_nax_pair);
             if (must_match or std.mem.indexOf(u8, text, rule[0]) != null) {
                 const next = try replaceEvery(a, text, rule[0], rule[1]);
                 a.free(text);
                 text = next;
+                if (idx == 1 or idx == 2) pack_stride_hit = true;
             }
         }
+        if (rules.pack_pair and !pack_stride_hit) return error.RateGroupSourceAnchor;
     }
     return a.dupeSentinel(u8, text, 0);
 }
@@ -115,33 +155,46 @@ pub fn foldResidentBody(a: std.mem.Allocator, body: []const u8, rules: ResidentR
     defer a.free(text);
     const pair_rules = .{
         .{ "(size_t)OT + ot", "(size_t)(OT_STRIDE != 0 ? uint(OT_STRIDE) : OT) + uint(OT_LO) + ot" },
+        .{ "(size_t)OT * PACKED_W", "(size_t)(OT_STRIDE != 0 ? uint(OT_STRIDE) : OT) * PACKED_W" },
+        .{ "(size_t)(FC_B13 ? 2u : OT) * PACKED_W", "(size_t)(FC_B13 ? 2u : (OT_STRIDE != 0 ? uint(OT_STRIDE) : OT)) * PACKED_W" },
         .{ "SGS * OT * PACKED_W", "SGS * (OT_STRIDE != 0 ? uint(OT_STRIDE) : OT) * PACKED_W" },
         .{ "(size_t)tk0 * OT + ot0", "(size_t)tk0 * (OT_STRIDE != 0 ? uint(OT_STRIDE) : OT) + uint(OT_LO) + ot0" },
         .{ "- tk0) * OT * PACKED_W", "- tk0) * (OT_STRIDE != 0 ? uint(OT_STRIDE) : OT) * PACKED_W" },
     };
     const down_rules = .{
+        .{ "(size_t)IT + tk_off", "(size_t)(OT_STRIDE != 0 ? uint(OT_STRIDE) : IT) + uint(OT_LO) + tk_off" },
+        .{ "(size_t)IT + (tk0 + tk_off)", "(size_t)(OT_STRIDE != 0 ? uint(OT_STRIDE) : IT) + uint(OT_LO) + (tk0 + tk_off)" },
         .{ "(size_t)IT + sg", "(size_t)(OT_STRIDE != 0 ? uint(OT_STRIDE) : IT) + uint(OT_LO) + sg" },
         .{ "(size_t)IT + (tk0 + sg)", "(size_t)(OT_STRIDE != 0 ? uint(OT_STRIDE) : IT) + uint(OT_LO) + (tk0 + sg)" },
         .{ "(size_t)eid * (size_t)(IDIM) + base", "(size_t)eid * (size_t)(OT_STRIDE != 0 ? (uint(OT_STRIDE) * 16u) : uint(IDIM)) + uint(OT_LO) * 16u + base" },
     };
     if (rules.down) {
-        const required = [_]bool{ rules.pm_down == .grouped, rules.pm_down == .ungrouped, rules.mid };
-        inline for (down_rules, required) |rule, must_match| {
+        var pm_grouped_hit = false;
+        var pm_ungrouped_hit = false;
+        inline for (down_rules, 0..) |rule, idx| {
+            const must_match = (idx == 4 and rules.mid);
             if (must_match or std.mem.indexOf(u8, text, rule[0]) != null) {
                 const next = try replaceEvery(a, text, rule[0], rule[1]);
                 a.free(text);
                 text = next;
+                if (idx == 0 or idx == 2) pm_grouped_hit = true;
+                if (idx == 1 or idx == 3) pm_ungrouped_hit = true;
             }
         }
+        if (rules.pm_down == .grouped and !pm_grouped_hit) return error.RateGroupSourceAnchor;
+        if (rules.pm_down == .ungrouped and !pm_ungrouped_hit) return error.RateGroupSourceAnchor;
     } else {
-        const required = [_]bool{ rules.pack_pair, rules.pack_pair, rules.shared_nax_pair, rules.shared_nax_pair };
-        inline for (pair_rules, required) |rule, must_match| {
+        var pack_stride_hit = false;
+        inline for (pair_rules, 0..) |rule, idx| {
+            const must_match = (idx == 0 and rules.pack_pair) or ((idx == 4 or idx == 5) and rules.shared_nax_pair);
             if (must_match or std.mem.indexOf(u8, text, rule[0]) != null) {
                 const next = try replaceEvery(a, text, rule[0], rule[1]);
                 a.free(text);
                 text = next;
+                if (idx == 1 or idx == 2 or idx == 3) pack_stride_hit = true;
             }
         }
+        if (rules.pack_pair and !pack_stride_hit) return error.RateGroupSourceAnchor;
     }
     return a.dupeSentinel(u8, text, 0);
 }
@@ -157,15 +210,22 @@ pub fn foldResidentPrefillMid(a: std.mem.Allocator, body: []const u8) ![:0]u8 {
 /// diverges), and the trellis at the expert's ragged offset. The pair kernel's case holds both
 /// projections unrolled: a switch inside its projection loop kept the loop rolled, +40% at 21 cases.
 pub fn mixedSource(alloc: std.mem.Allocator, kind: Kind, classes: []const RateClass, limit: c_int, tile_major: bool) ![:0]u8 {
+    return mixedSourceNsg(alloc, kind, classes, limit, tile_major, false);
+}
+
+pub fn mixedSourceNsg(alloc: std.mem.Allocator, kind: Kind, classes: []const RateClass, limit: c_int, tile_major: bool, nsg: bool) ![:0]u8 {
     const down = kind.isDown();
     const clamped = if (kind == .down and limit != 0) try clampSwiglu(alloc, src_fused.DOWN_FUSED_SOURCE, limit) else null;
     defer if (clamped) |c| alloc.free(c);
-    const base: []const u8 = clamped orelse switch (kind) {
+    const raw_base: []const u8 = clamped orelse switch (kind) {
         .pair, .pair_split => src_fused.PAIR_GEMV_SOURCE,
         .down => src_fused.DOWN_FUSED_SOURCE,
         .pair_prepared => src_fused.PAIR_GEMV_PREPARED_SOURCE,
         .down_prepared => src_fused.DOWN_PREPARED_SOURCE,
     };
+    const nsg_base = if (nsg) try src_fused.withNsgAlloc(alloc, raw_base) else null;
+    defer if (nsg_base) |nb| alloc.free(nb);
+    const base: []const u8 = nsg_base orelse raw_base;
     const d = std.mem.indexOf(u8, base, N_DECL) orelse return error.RateGroupSourceAnchor;
     const a = if (down) std.mem.indexOf(u8, base, "float acc[OTPT_CAP][4] = {};") orelse return error.RateGroupSourceAnchor else std.mem.indexOf(u8, base, PAIR_LOOP) orelse return error.RateGroupSourceAnchor;
     // The pair body ends with its projection loop; the down body runs to the end.
@@ -304,13 +364,20 @@ fn replaceEvery(alloc: std.mem.Allocator, base: []const u8, old: []const u8, new
 /// The expert-grouped prepared pair or down kernel with N a constant per case, as `mixedSource` makes the one-slot
 /// kernels'. An expert's members share its rate, so the switch sits after the member selection, which reads no N.
 pub fn mixedGroupedSource(alloc: std.mem.Allocator, kind: Kind, classes: []const RateClass, group: c_int, tile_major: bool, snax: bool, lowreg: bool) ![:0]u8 {
+    return mixedGroupedSourceNsg(alloc, kind, classes, group, tile_major, snax, lowreg, false);
+}
+
+pub fn mixedGroupedSourceNsg(alloc: std.mem.Allocator, kind: Kind, classes: []const RateClass, group: c_int, tile_major: bool, snax: bool, lowreg: bool, nsg: bool) ![:0]u8 {
     const down = kind == .down_prepared;
-    const base = if (snax and group == 2)
+    const raw_base = if (snax and group == 2)
         (if (down) comptime src_fused.downGroupedSnaxSource(2) else comptime src_fused.pairPreparedGroupedSnaxSource(2))
     else if (down)
         try src_fused.downPreparedGroupedText(group)
     else
         try src_fused.pairPreparedGroupedTextFor(group, !snax and lowreg);
+    const nsg_base = if (nsg) try src_fused.withNsgAlloc(alloc, raw_base) else null;
+    defer if (nsg_base) |nb| alloc.free(nb);
+    const base: []const u8 = nsg_base orelse raw_base;
     const n_decl = "constexpr uint N = uint(NHW);\nconstexpr uint PACKED_W = N / 2u;\n";
     const d = std.mem.indexOf(u8, base, n_decl) orelse return error.RateGroupSourceAnchor;
     const t = std.mem.indexOf(u8, base, "const uint prow = ") orelse return error.RateGroupSourceAnchor;
@@ -360,7 +427,11 @@ pub fn mixedGroupedSource(alloc: std.mem.Allocator, kind: Kind, classes: []const
 }
 
 pub fn mixedText(alloc: std.mem.Allocator, kind: Kind, classes: []const RateClass, limit: c_int, group: c_int, tile_major: bool, lowreg: bool) ![:0]u8 {
-    return if (group > 0) mixedGroupedSource(alloc, kind, classes, group, tile_major, false, lowreg) else mixedSource(alloc, kind, classes, limit, tile_major);
+    return mixedTextNsg(alloc, kind, classes, limit, group, tile_major, lowreg, false);
+}
+
+pub fn mixedTextNsg(alloc: std.mem.Allocator, kind: Kind, classes: []const RateClass, limit: c_int, group: c_int, tile_major: bool, lowreg: bool, nsg: bool) ![:0]u8 {
+    return if (group > 0) mixedGroupedSourceNsg(alloc, kind, classes, group, tile_major, false, lowreg, nsg) else mixedSourceNsg(alloc, kind, classes, limit, tile_major, nsg);
 }
 
 /// `REDUCE_FUSED_SOURCE` without `S_DOWN_NSPLIT`, used by `PREFILL_REDUCE_SOURCE` where both down planes are f16.
@@ -2181,3 +2252,81 @@ pub const MOE_GEMM_I8_BN64_SOURCE: [:0]const u8 =
     \\  row = run_end;
     \\}
 ;
+
+test "mixedSourceNsg, mixedGroupedSourceNsg, retile, and residentBody preserve all anchors" {
+    const t = std.testing;
+    const alloc = t.allocator;
+    const classes = [_]RateClass{
+        .{ .gate = 32, .up = 40 },
+        .{ .gate = 44, .up = 48 },
+        .{ .gate = 64, .up = 32 },
+    };
+    const down_classes = [_]RateClass{
+        .{ .gate = 32 },
+        .{ .gate = 44 },
+        .{ .gate = 64 },
+    };
+    for ([_]bool{ false, true }) |tm| {
+        for ([_]Kind{ .pair, .down, .pair_prepared, .down_prepared, .pair_split }) |kind| {
+            const cls = if (kind.isDown()) &down_classes else &classes;
+            const nsg_modes: []const bool = if (kind == .pair_prepared or kind == .down_prepared) &.{ false, true } else &.{false};
+            for (nsg_modes) |nsg| {
+                const limit: c_int = if (kind == .down) 7 else 0;
+                const src = try mixedSourceNsg(alloc, kind, cls, limit, tm, nsg);
+                defer alloc.free(src);
+                try t.expect(std.mem.indexOf(u8, src, "exl3_use_p1_4grp") != null);
+                if (nsg) try t.expect(std.mem.indexOf(u8, src, "uint(NSG)") != null);
+                const res = try residentBody(alloc, src, .mixed(kind, 0, !tm, tm));
+                defer alloc.free(res);
+                const fold = try foldResidentBody(alloc, src, .mixed(kind, 0, !tm, tm));
+                defer alloc.free(fold);
+                try t.expect(res.len > 0 and fold.len > 0);
+            }
+        }
+        for ([_]Kind{ .pair_prepared, .down_prepared }) |kind| {
+            const cls = if (kind.isDown()) &down_classes else &classes;
+            for ([_]bool{ false, true }) |nsg| {
+                const g2 = try mixedGroupedSourceNsg(alloc, kind, cls, 2, tm, true, false, nsg);
+                defer alloc.free(g2);
+                try t.expect(std.mem.indexOf(u8, g2, "exl3_use_p1_4grp") != null);
+                const res = try residentBody(alloc, g2, .mixed(kind, 2, !tm, tm));
+                defer alloc.free(res);
+                const fold = try foldResidentBody(alloc, g2, .mixed(kind, 2, !tm, tm));
+                defer alloc.free(fold);
+                try t.expect(res.len > 0 and fold.len > 0);
+            }
+            const g4 = try mixedGroupedSource(alloc, kind, cls, 4, tm, false, false);
+            defer alloc.free(g4);
+            const res4 = try residentBody(alloc, g4, .mixed(kind, 4, !tm, tm));
+            defer alloc.free(res4);
+        }
+    }
+    // Verify `residentBody` and `foldResidentBody` pair_rules index guards (`pack_pair` + `shared_nax_pair`).
+    const snax_both = "(size_t)OT + ot; (size_t)OT * PACKED_W; (size_t)tk0 * OT + ot0; (tk - tk0) * OT * PACKED_W;";
+    const res_snax = try residentBody(alloc, snax_both, .{ .pack_pair = true, .shared_nax_pair = true });
+    defer alloc.free(res_snax);
+    try t.expect(std.mem.indexOf(u8, res_snax, "OT_STRIDE + OT_LO + ot0") != null);
+    try t.expect(std.mem.indexOf(u8, res_snax, "- tk0) * OT_STRIDE * PACKED_W") != null);
+    const fold_snax = try foldResidentBody(alloc, snax_both, .{ .pack_pair = true, .shared_nax_pair = true });
+    defer alloc.free(fold_snax);
+    try t.expect(std.mem.indexOf(u8, fold_snax, "+ uint(OT_LO) + ot0") != null);
+    try t.expect(std.mem.indexOf(u8, fold_snax, "- tk0) * (OT_STRIDE != 0 ? uint(OT_STRIDE) : OT) * PACKED_W") != null);
+    const missing_stride = "(size_t)OT + ot; (size_t)tk0 * OT + ot0; (tk - tk0) * OT * PACKED_W;";
+    if (residentBody(alloc, missing_stride, .{ .pack_pair = true })) |b| {
+        alloc.free(b);
+        return error.TestUnexpectedResult;
+    } else |err| try t.expectEqual(error.RateGroupSourceAnchor, err);
+    if (foldResidentBody(alloc, missing_stride, .{ .pack_pair = true })) |b| {
+        alloc.free(b);
+        return error.TestUnexpectedResult;
+    } else |err| try t.expectEqual(error.RateGroupSourceAnchor, err);
+    const missing_snax = "(size_t)OT + ot; (size_t)OT * PACKED_W; (tk - tk0) * OT * PACKED_W;";
+    if (residentBody(alloc, missing_snax, .{ .shared_nax_pair = true })) |b| {
+        alloc.free(b);
+        return error.TestUnexpectedResult;
+    } else |err| try t.expectEqual(error.RateGroupSourceAnchor, err);
+    if (foldResidentBody(alloc, missing_snax, .{ .shared_nax_pair = true })) |b| {
+        alloc.free(b);
+        return error.TestUnexpectedResult;
+    } else |err| try t.expectEqual(error.RateGroupSourceAnchor, err);
+}

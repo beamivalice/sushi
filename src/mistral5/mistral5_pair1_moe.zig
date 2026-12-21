@@ -259,6 +259,37 @@ fn codebooks() []const u8 {
     return rows ++ "};\n";
 }
 
+// Compact per-rate metadata for the 4-Group PAIR1 decode kernel:
+// {mult, mask0, mask1, packed(sh1 | sh3<<5 | sh5<<10 | (W-sh1)<<15 | rot<<20)}.
+fn pair1MetaTable() []const u8 {
+    @setEvalBranchQuota(200000);
+    const p32 = format.pair1Pair(.{ .n = 32 }).?;
+    const p64 = format.pair1Pair(.{ .n = 64 }).?;
+    for (rates) |n| {
+        const p = format.pair1Pair(.{ .n = n }).?;
+        if (n >= 46 and n <= 62 and p.rot != 19) @compileError("M5 PAIR1 G3 rot invariant mismatch");
+    }
+    var rows: []const u8 = std.fmt.comptimePrint(
+        \\constant uint M5_P1_32_MULT={d}u,M5_P1_32_ROT={d}u,M5_P1_32_M0={d}u,M5_P1_32_M1={d}u;
+        \\constant uint M5_P1_64_MULT={d}u,M5_P1_64_ROT={d}u,M5_P1_64_M0={d}u,M5_P1_64_M1={d}u;
+        \\constant uint4 m5_p1_meta[21]={{
+    , .{
+        p32.mult, p32.rot, p32.mask0, p32.mask1,
+        p64.mult, p64.rot, p64.mask0, p64.mask1,
+    });
+    for (rates) |n| {
+        const p = format.pair1Pair(.{ .n = n }).?;
+        const w = n / 2;
+        const sh1 = w - ((2 * n) >> 4);
+        const sh3 = w - ((4 * n) >> 4);
+        const sh5 = w - ((6 * n) >> 4);
+        const rem = w - sh1;
+        const packed_sh = sh1 | (sh3 << 5) | (sh5 << 10) | (rem << 15) | (@as(u32, p.rot) << 20);
+        rows = rows ++ std.fmt.comptimePrint("{{{d}u,{d}u,{d}u,{d}u}},", .{ p.mult, p.mask0, p.mask1, packed_sh });
+    }
+    return rows ++ "};\n";
+}
+
 const gemm =
     \\uint lane=thread_index_in_simdgroup;
     \\uint col=(thread_position_in_grid.x-lane)/DIV;
@@ -362,216 +393,371 @@ fn byRate(comptime call: []const u8) []const u8 {
     return body ++ "default: break;\n}\n";
 }
 
-// One SIMD group owns a 16-column tile (higher w2 occupancy, 0 TG / 0 barriers).
-// Rates N<=42 use 32-bit read2; N=44/48 use 2-load 64-bit read2_wide; wider rates add prev2 only when needed.
-// Counts 1..8 finish in a single weight pass.
-const simd_header = window_header ++
-    \\template<uint N> inline void project(const device float* x,const device uint* tiles,const device uint* order,device float* y,
-    \\    uint first,uint stop,uint pitch,uint outPitch,uint K,uint words,uint col,uint lane,bool scatter) {
-    \\    uint W=N?N/2:words;
-    \\    constant uint* book=m5_books[W-12];
-    \\    uint fm=lane/4,fn=2*(lane%4);
-    \\    uint j1=4*lane+3;
-    \\    M5PairWindow<N> pwin(N?N:(2*W),j1);
-    \\    uint rem=stop-first;
-    \\    if(rem==1) {
-    \\        const device float2* a=(const device float2*)(x+size_t(first)*pitch+fn);
-    \\        const device uint* tile=tiles;
-    \\        float sum0=0.f,sum1=0.f;
-    \\        #pragma clang loop unroll_count(4)
-    \\        for(uint k=0;k<K;k+=16) {
-    \\            half4 h0,h1;
-    \\            if(N!=0 && N<=42) {
-    \\                pwin.read2(tile,book,h0,h1);
-    \\            } else if(N==44 || N==48) {
-    \\                pwin.template read2_wide<true>(tile,book,h0,h1);
-    \\            } else {
-    \\                pwin.template read2_wide<false>(tile,book,h0,h1);
-    \\            }
-    \\            float4 xv=float4(a[0],a[4]);
-    \\            sum0+=dot(xv,float4(h0));
-    \\            sum1+=dot(xv,float4(h1));
-    \\            tile+=2*W;
-    \\            a+=8;
-    \\        }
-    \\        sum0+=simd_shuffle_xor(sum0,1);
-    \\        sum0+=simd_shuffle_xor(sum0,2);
-    \\        sum1+=simd_shuffle_xor(sum1,1);
-    \\        sum1+=simd_shuffle_xor(sum1,2);
-    \\        if(fn==0) {
-    \\            device float* dst=y+size_t(scatter?order[first]:first)*outPitch+col+fm;
-    \\            dst[0]=sum0;
-    \\            dst[8]=sum1;
-    \\        }
-    \\        return;
+// M5 Ultra PAIR1 Grand Champion multi-SG OT2 (32 cols/TG) 4-Group decode engine:
+//   G1: N == 32           -> u16 (lane ^ 1) 4-load-first + rotate_up + extract_bits + low-reg PI MAC
+//   G2: N = 24..44, N!=32 -> packed_uint2 + simd_broadcast + stream MAC
+//   G3: N = 46..62        -> 2-scalar s2 + rotate_up + exact branchless c0 + 2-tier constant-folded MAC
+//   G4: N == 64           -> 2-scalar u64 4-load-first, zero shuffles + stream MAC
+// Deferring the exact power-of-2 *4096.0f scale to the 32-lane coalesced bank-free epilogue
+// eliminates per-tile half4 multiplies while preserving 0-ULP parity across M=1 and M>1.
+const simd_header = pair1MetaTable() ++
+    \\__attribute__((always_inline)) static inline float2 m5_dec_pair(uint cw16,uint mult,uint rot,uint m0,uint m1) {
+    \\    const uint p=cw16*mult;
+    \\    const uint q=rotate(p,rot);
+    \\    const half4 h=as_type<half4>(uint2(p&m0,q&m1));
+    \\    return float2(h.xz+h.yw);
+    \\}
+    \\__attribute__((always_inline)) static inline void m5_smac2(uint cw16,uint mult,uint rot,uint m0,uint m1,float2 xv,thread float& acc) {
+    \\    const float2 v=m5_dec_pair(cw16,mult,rot,m0,m1);
+    \\    acc=fma(xv.y,v.y,fma(xv.x,v.x,acc));
+    \\}
+    \\__attribute__((always_inline)) static inline void m5_pi_mac8_32(uint a,float2 xlo,float2 xhi,thread float2& lo,thread float2& hi) {
+    \\    const uint v=(simd_shuffle_rotate_up(a,1u)<<16u)|a;
+    \\    lo=fma(xlo,m5_dec_pair(extract_bits(v,12u,16u),M5_P1_32_MULT,M5_P1_32_ROT,M5_P1_32_M0,M5_P1_32_M1),lo);
+    \\    hi=fma(xlo,m5_dec_pair(extract_bits(v,4u,16u),M5_P1_32_MULT,M5_P1_32_ROT,M5_P1_32_M0,M5_P1_32_M1),hi);
+    \\    lo=fma(xhi,m5_dec_pair(extract_bits(v,8u,16u),M5_P1_32_MULT,M5_P1_32_ROT,M5_P1_32_M0,M5_P1_32_M1),lo);
+    \\    hi=fma(xhi,m5_dec_pair(a,M5_P1_32_MULT,M5_P1_32_ROT,M5_P1_32_M0,M5_P1_32_M1),hi);
+    \\}
+    \\__attribute__((always_inline)) static inline void m5_mac_g2(uint2 raw,bool is0,uint s,uint4 m,bool is44,const device float2* xp,thread float& lo,thread float& hi) {
+    \\    const uint wrap=simd_broadcast(raw.y,31u);
+    \\    const uint a=is0?raw.x:raw.y;
+    \\    const uint b=is0?wrap:raw.x;
+    \\    const uint w0=uint(((ulong(b)<<32u)|ulong(a))>>s);
+    \\    uint c0=(w0>>(m.w&31u))&0xFFFFu;
+    \\    if(is44) c0|=((b>>s)&1u)<<15u;
+    \\    const uint rot=m.w>>20u;
+    \\    const float2 xlo=xp[0];
+    \\    m5_smac2(c0,m.x,rot,m.y,m.z,xlo,lo);
+    \\    m5_smac2((w0>>((m.w>>10u)&31u))&0xFFFFu,m.x,rot,m.y,m.z,xlo,hi);
+    \\    const float2 xhi=xp[4];
+    \\    m5_smac2((w0>>((m.w>>5u)&31u))&0xFFFFu,m.x,rot,m.y,m.z,xhi,lo);
+    \\    m5_smac2(w0&0xFFFFu,m.x,rot,m.y,m.z,xhi,hi);
+    \\}
+    \\__attribute__((always_inline)) static inline void m5_mac_g3(uint2 raw,uint s,uint4 m,const device float2* xp,thread float& lo,thread float& hi) {
+    \\    const uint w0=uint(((ulong(raw.y)<<32u)|ulong(raw.x))>>s);
+    \\    const uint prior=simd_shuffle_rotate_up(w0,1u);
+    \\    const uint c0=((w0>>(m.w&31u))|(prior<<((m.w>>15u)&31u)))&0xFFFFu;
+    \\    const float2 xlo=xp[0];
+    \\    m5_smac2(c0,m.x,19u,m.y,m.z,xlo,lo);
+    \\    m5_smac2((w0>>((m.w>>10u)&31u))&0xFFFFu,m.x,19u,m.y,m.z,xlo,hi);
+    \\    const float2 xhi=xp[4];
+    \\    m5_smac2((w0>>((m.w>>5u)&31u))&0xFFFFu,m.x,19u,m.y,m.z,xhi,lo);
+    \\    m5_smac2(w0&0xFFFFu,m.x,19u,m.y,m.z,xhi,hi);
+    \\}
+    \\__attribute__((always_inline)) static inline void m5_mac_g4(uint2 raw,const device float2* xp,thread float& lo,thread float& hi) {
+    \\    const uint curr=raw.x,prev=raw.y;
+    \\    const float2 xlo=xp[0];
+    \\    m5_smac2(((prev<<8u)|(curr>>24u))&0xFFFFu,M5_P1_64_MULT,M5_P1_64_ROT,M5_P1_64_M0,M5_P1_64_M1,xlo,lo);
+    \\    m5_smac2(extract_bits(curr,8u,16u),M5_P1_64_MULT,M5_P1_64_ROT,M5_P1_64_M0,M5_P1_64_M1,xlo,hi);
+    \\    const float2 xhi=xp[4];
+    \\    m5_smac2(curr>>16u,M5_P1_64_MULT,M5_P1_64_ROT,M5_P1_64_M0,M5_P1_64_M1,xhi,lo);
+    \\    m5_smac2(curr&0xFFFFu,M5_P1_64_MULT,M5_P1_64_ROT,M5_P1_64_M0,M5_P1_64_M1,xhi,hi);
+    \\}
+    \\__attribute__((always_inline)) static inline void m5_reduce_store(threadgroup float* part,float2 a,float2 b,device float* y_row,uint S,uint sg,uint lane) {
+    \\    a+=simd_shuffle_xor(a,1); a+=simd_shuffle_xor(a,2);
+    \\    b+=simd_shuffle_xor(b,1); b+=simd_shuffle_xor(b,2);
+    \\    if((lane&3u)==0u) {
+    \\        threadgroup float* pt=part+sg*32u+(lane>>2u);
+    \\        pt[0]=a.x; pt[8]=a.y; pt[16]=b.x; pt[24]=b.y;
     \\    }
-    \\    size_t pf2=size_t(pitch)>>1;
-    \\    if(rem==2) {
-    \\        const device float2* a0=(const device float2*)(x+size_t(first)*pitch+fn);
-    \\        const device float2* a1=a0+pf2;
-    \\        const device uint* tile=tiles;
-    \\        float2 acc0=0.f,acc1=0.f;
-    \\        #pragma clang loop unroll_count(4)
-    \\        for(uint k=0;k<K;k+=16) {
-    \\            half4 h0,h1;
-    \\            if(N!=0 && N<=42) {
-    \\                pwin.read2(tile,book,h0,h1);
-    \\            } else if(N==44 || N==48) {
-    \\                pwin.template read2_wide<true>(tile,book,h0,h1);
-    \\            } else {
-    \\                pwin.template read2_wide<false>(tile,book,h0,h1);
-    \\            }
-    \\            float4 w0=float4(h0),w1=float4(h1);
-    \\            float4 x0=float4(a0[0],a0[4]);
-    \\            float4 x1=float4(a1[0],a1[4]);
-    \\            acc0.x+=dot(x0,w0); acc1.x+=dot(x0,w1);
-    \\            acc0.y+=dot(x1,w0); acc1.y+=dot(x1,w1);
-    \\            tile+=2*W;
-    \\            a0+=8; a1+=8;
-    \\        }
-    \\        acc0+=simd_shuffle_xor(acc0,1);
-    \\        acc0+=simd_shuffle_xor(acc0,2);
-    \\        acc1+=simd_shuffle_xor(acc1,1);
-    \\        acc1+=simd_shuffle_xor(acc1,2);
-    \\        if(fn==0) {
-    \\            device float* d0=y+size_t(scatter?order[first]:first)*outPitch+col+fm;
-    \\            device float* d1=y+size_t(scatter?order[first+1]:first+1)*outPitch+col+fm;
-    \\            d0[0]=acc0.x; d0[8]=acc1.x;
-    \\            d1[0]=acc0.y; d1[8]=acc1.y;
-    \\        }
-    \\        return;
-    \\    }
-    \\    if(rem<=4) {
-    \\        const device float2* base=(const device float2*)(x+size_t(first)*pitch+fn);
-    \\        uint o2=2u;
-    \\        uint o3=(rem==4?3u:2u);
-    \\        const device uint* tile=tiles;
-    \\        float4 acc0=0.f,acc1=0.f;
-    \\        #pragma clang loop unroll_count(1)
-    \\        for(uint k=0;k<K;k+=16) {
-    \\            half4 h0,h1;
-    \\            if(N!=0 && N<=42) {
-    \\                pwin.read2(tile,book,h0,h1);
-    \\            } else if(N==44 || N==48) {
-    \\                pwin.template read2_wide<true>(tile,book,h0,h1);
-    \\            } else {
-    \\                pwin.template read2_wide<false>(tile,book,h0,h1);
-    \\            }
-    \\            float4 w0=float4(h0),w1=float4(h1);
-    \\            float4 x0=float4(base[0],base[4]);
-    \\            acc0.x+=dot(x0,w0); acc1.x+=dot(x0,w1);
-    \\            const device float2* a1=base+pf2;
-    \\            float4 x1=float4(a1[0],a1[4]);
-    \\            acc0.y+=dot(x1,w0); acc1.y+=dot(x1,w1);
-    \\            const device float2* a2=base+o2*pf2;
-    \\            float4 x2=float4(a2[0],a2[4]);
-    \\            acc0.z+=dot(x2,w0); acc1.z+=dot(x2,w1);
-    \\            const device float2* a3=base+o3*pf2;
-    \\            float4 x3=float4(a3[0],a3[4]);
-    \\            acc0.w+=dot(x3,w0); acc1.w+=dot(x3,w1);
-    \\            tile+=2*W;
-    \\            base+=8;
-    \\        }
-    \\        acc0+=simd_shuffle_xor(acc0,1);
-    \\        acc0+=simd_shuffle_xor(acc0,2);
-    \\        acc1+=simd_shuffle_xor(acc1,1);
-    \\        acc1+=simd_shuffle_xor(acc1,2);
-    \\        if(fn==0) {
-    \\            for(uint i=0;i<rem;i++) {
-    \\                device float* dst=y+size_t(scatter?order[first+i]:first+i)*outPitch+col+fm;
-    \\                dst[0]=acc0[i];
-    \\                dst[8]=acc1[i];
-    \\            }
-    \\        }
-    \\        return;
-    \\    }
-    \\    for(uint row=first;row<stop;row+=8) {
-    \\        uint count=min(8u,stop-row);
-    \\        const device float2* base=(const device float2*)(x+size_t(row)*pitch+fn);
-    \\        const device uint* tile=tiles;
-    \\        float4 acc0a=0.f,acc0b=0.f,acc1a=0.f,acc1b=0.f;
-    \\        for(uint k=0;k<K;k+=16) {
-    \\            half4 h0,h1;
-    \\            if(N!=0 && N<=42) {
-    \\                pwin.read2(tile,book,h0,h1);
-    \\            } else if(N==44 || N==48) {
-    \\                pwin.template read2_wide<true>(tile,book,h0,h1);
-    \\            } else {
-    \\                pwin.template read2_wide<false>(tile,book,h0,h1);
-    \\            }
-    \\            float4 w0=float4(h0),w1=float4(h1);
-    \\            #pragma clang loop unroll(full)
-    \\            for(uint r=0;r<4;r++) {
-    \\                const device float2* pr=base+min(r,count-1)*pf2;
-    \\                float4 xr=float4(pr[0],pr[4]);
-    \\                acc0a[r]+=dot(xr,w0); acc1a[r]+=dot(xr,w1);
-    \\            }
-    \\            #pragma clang loop unroll(full)
-    \\            for(uint r=0;r<4;r++) {
-    \\                const device float2* pr=base+min(r+4,count-1)*pf2;
-    \\                float4 xr=float4(pr[0],pr[4]);
-    \\                acc0b[r]+=dot(xr,w0); acc1b[r]+=dot(xr,w1);
-    \\            }
-    \\            tile+=2*W;
-    \\            base+=8;
-    \\        }
-    \\        acc0a+=simd_shuffle_xor(acc0a,1); acc0a+=simd_shuffle_xor(acc0a,2);
-    \\        acc1a+=simd_shuffle_xor(acc1a,1); acc1a+=simd_shuffle_xor(acc1a,2);
-    \\        acc0b+=simd_shuffle_xor(acc0b,1); acc0b+=simd_shuffle_xor(acc0b,2);
-    \\        acc1b+=simd_shuffle_xor(acc1b,1); acc1b+=simd_shuffle_xor(acc1b,2);
-    \\        if(fn==0) {
-    \\            for(uint i=0;i<min(4u,count);i++) {
-    \\                device float* dst=y+size_t(scatter?order[row+i]:row+i)*outPitch+col+fm;
-    \\                dst[0]=acc0a[i];
-    \\                dst[8]=acc1a[i];
-    \\            }
-    \\            for(uint i=4;i<count;i++) {
-    \\                device float* dst=y+size_t(scatter?order[row+i]:row+i)*outPitch+col+fm;
-    \\                dst[0]=acc0b[i-4];
-    \\                dst[8]=acc1b[i-4];
-    \\            }
-    \\        }
+    \\    threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\    if(sg==0u) {
+    \\        const threadgroup float* pt=part+lane;
+    \\        float sum=(pt[0]+pt[32])+(pt[64]+pt[96]);
+    \\        if(S>=8u)  sum+=(pt[128]+pt[160])+(pt[192]+pt[224]);
+    \\        if(S==16u) sum+=((pt[256]+pt[288])+(pt[320]+pt[352]))+((pt[384]+pt[416])+(pt[448]+pt[480]));
+    \\        y_row[lane]=sum*4096.0f;
     \\    }
     \\}
     \\
 ;
 
-// Unsorted order aliases the single input row of ids. Sorted order has one
-// entry per route, hence at least two entries for a multi-token input.
+// OT2 (32 cols/TG) multi-SG PAIR1 decode body:
+// SINGLE=true compiles strictly the M=1 4-group block2 kernel (EstRegs ~54 LOW, 0 B alloca, 1w TG).
+// SINGLE=false runs the identical 4-group block2 schedule over each sorted window for 0-ULP M=1..16 parity.
 const simd =
-    \\bool sorted=order_shape[0]>1;
-    \\uint lane=thread_index_in_simdgroup;
-    \\uint col=threadgroup_position_in_grid.x*16u;
-    \\uint win=threadgroup_position_in_grid.y,first=win,stop=win+1;
-    \\if(sorted) {
-    \\    uint count=windows[3*win+2];
+    \\const uint S=uint(NSG);
+    \\const uint sg=simdgroup_index_in_threadgroup;
+    \\const uint lane=thread_index_in_simdgroup;
+    \\const uint col=threadgroup_position_in_grid.x*32u;
+    \\uint first=threadgroup_position_in_grid.y,stop=first+1u;
+    \\if(!SINGLE) {
+    \\    const uint count=windows[3u*first+2u];
     \\    if(!count) return;
-    \\    first=windows[3*win+1];
+    \\    first=windows[3u*first+1u];
     \\    stop=first+count;
     \\}
-    \\uint H=desc[4*first],pitch=x_shape[1],outPitch=threads_per_grid.x/2u;
-    \\uint K=DOWN?H:pitch,N=DOWN?outPitch:H;
-    \\if(col>=N) return;
-    \\uint packed=desc[4*first+(DOWN?3:2)],W=(packed&31u)+1;
-    \\const device uint *tiles=(const device uint*)trellis+(packed&~31u)+(col/32)*(K/16)*2*W+((col/16)%2)*W;
-    \\uint split_k=threadgroups_per_grid.z;
-    \\uint z=threadgroup_position_in_grid.z;
+    \\const uint H=desc[4u*first];
+    \\const uint pitch=uint(x_shape[1]);
+    \\const uint outPitch=threadgroups_per_grid.x*32u;
+    \\const uint K=DOWN?H:pitch;
+    \\const uint Ndim=DOWN?outPitch:H;
+    \\if(col>=Ndim) return;
+    \\const uint IT=K>>4u;
+    \\const uint packed=desc[4u*first+(DOWN?3u:2u)];
+    \\const uint W=(packed&31u)+1u;
+    \\uint tk_begin=0u,tk_end=IT;
+    \\const uint split_k=threadgroups_per_grid.z;
+    \\const uint z=threadgroup_position_in_grid.z;
     \\if(split_k>1u) {
     \\    y+=size_t(z)*size_t(x_shape[0])*outPitch;
     \\    if(K>=256u) {
-    \\        uint tiles_k=K>>4;
-    \\        uint chunk=(tiles_k+split_k-1u)/split_k;
-    \\        uint t0=z*chunk;
-    \\        uint t1=min(t0+chunk,tiles_k);
-    \\        x+=size_t(t0)<<4;
-    \\        tiles+=size_t(t0)*2u*W;
-    \\        K=(t1-t0)<<4;
+    \\        const uint chunk=(IT+split_k-1u)/split_k;
+    \\        tk_begin=z*chunk;
+    \\        tk_end=min(tk_begin+chunk,IT);
     \\    } else if(z>0u) {
-    \\        K=0u;
+    \\        tk_begin=IT;
+    \\        tk_end=IT;
+    \\    }
+    \\}
+    \\const uint step=2u*S;
+    \\const uint tk0=tk_begin+2u*sg;
+    \\const int rem_t0=int(tk_end)-int(tk0);
+    \\const device uint* base=(const device uint*)trellis+size_t(packed&~31u)+(size_t(col>>5u)*IT+tk0)*(2u*W);
+    \\threadgroup float part[16*32];
+    \\if(SINGLE) {
+    \\    const device float2* xp=(const device float2*)(x+size_t(first)*pitch)+(lane&3u)+size_t(tk0)*8u;
+    \\    device float* y_out=y+size_t(first)*outPitch+col;
+    \\    float2 a=0.f,b=0.f;
+    \\    int rem_t=rem_t0;
+    \\    if(W==16u) {
+    \\        float2 lo0p=0.f,hi0p=0.f,lo1p=0.f,hi1p=0.f;
+    \\        const device ushort* ph=(const device ushort*)base+(lane^1u);
+    \\        #pragma clang loop unroll(disable)
+    \\        for(;rem_t>1;rem_t-=int(step)) {
+    \\            const uint u=ph[0],v=ph[32u],t=ph[64u],zw=ph[96u];
+    \\            const float2 x0l=xp[0],x0h=xp[4];
+    \\            m5_pi_mac8_32(u,x0l,x0h,lo0p,hi0p);
+    \\            m5_pi_mac8_32(v,x0l,x0h,lo1p,hi1p);
+    \\            const float2 x1l=xp[8],x1h=xp[12];
+    \\            m5_pi_mac8_32(t,x1l,x1h,lo0p,hi0p);
+    \\            m5_pi_mac8_32(zw,x1l,x1h,lo1p,hi1p);
+    \\            ph+=step*64u; xp+=step*8u;
+    \\        }
+    \\        if(rem_t>0) {
+    \\            const uint u=ph[0],v=ph[32u];
+    \\            const float2 x0l=xp[0],x0h=xp[4];
+    \\            m5_pi_mac8_32(u,x0l,x0h,lo0p,hi0p);
+    \\            m5_pi_mac8_32(v,x0l,x0h,lo1p,hi1p);
+    \\        }
+    \\        a=float2(lo0p.x+lo0p.y,hi0p.x+hi0p.y);
+    \\        b=float2(lo1p.x+lo1p.y,hi1p.x+hi1p.y);
+    \\    } else if(W<=22u) {
+    \\        const uint4 m=m5_p1_meta[W-12u];
+    \\        const bool is44=(W==22u);
+    \\        const uint end=W*lane+W;
+    \\        const uint last=(end-1u)>>5u;
+    \\        const bool is0=(last==0u);
+    \\        const uint s=(0u-end)&31u;
+    \\        const device uint* p=base+(is0?0u:(last-1u));
+    \\        float l=0.f,h=0.f,mn=0.f,nn=0.f;
+    \\        #pragma clang loop unroll(disable)
+    \\        for(;rem_t>1;rem_t-=int(step)) {
+    \\            const uint2 u=uint2(*(const device packed_uint2*)(p));
+    \\            m5_mac_g2(u,is0,s,m,is44,xp,l,h);
+    \\            const uint2 v=uint2(*(const device packed_uint2*)(p+W));
+    \\            m5_mac_g2(v,is0,s,m,is44,xp,mn,nn);
+    \\            const uint2 t=uint2(*(const device packed_uint2*)(p+2u*W));
+    \\            m5_mac_g2(t,is0,s,m,is44,xp+8u,l,h);
+    \\            const uint2 zw=uint2(*(const device packed_uint2*)(p+3u*W));
+    \\            m5_mac_g2(zw,is0,s,m,is44,xp+8u,mn,nn);
+    \\            p+=step*(2u*W); xp+=step*8u;
+    \\        }
+    \\        if(rem_t>0) {
+    \\            const uint2 u=uint2(*(const device packed_uint2*)(p));
+    \\            m5_mac_g2(u,is0,s,m,is44,xp,l,h);
+    \\            const uint2 v=uint2(*(const device packed_uint2*)(p+W));
+    \\            m5_mac_g2(v,is0,s,m,is44,xp,mn,nn);
+    \\        }
+    \\        a=float2(l,h); b=float2(mn,nn);
+    \\    } else if(W<32u) {
+    \\        const uint4 m=m5_p1_meta[W-12u];
+    \\        const uint end=W*lane+W;
+    \\        const uint last=(end-1u)>>5u;
+    \\        const uint prev=(last==0u)?(W-1u):(last-1u);
+    \\        const uint s=(0u-end)&31u;
+    \\        const device uint* pl=base+last;
+    \\        const device uint* pp=base+prev;
+    \\        float l=0.f,h=0.f,mn=0.f,nn=0.f;
+    \\        #pragma clang loop unroll(disable)
+    \\        for(;rem_t>1;rem_t-=int(step)) {
+    \\            const uint2 u=uint2(pl[0],pp[0]);
+    \\            m5_mac_g3(u,s,m,xp,l,h);
+    \\            const uint2 v=uint2(pl[W],pp[W]);
+    \\            m5_mac_g3(v,s,m,xp,mn,nn);
+    \\            const uint2 t=uint2(pl[2u*W],pp[2u*W]);
+    \\            m5_mac_g3(t,s,m,xp+8u,l,h);
+    \\            const uint2 zw=uint2(pl[3u*W],pp[3u*W]);
+    \\            m5_mac_g3(zw,s,m,xp+8u,mn,nn);
+    \\            pl+=step*(2u*W); pp+=step*(2u*W); xp+=step*8u;
+    \\        }
+    \\        if(rem_t>0) {
+    \\            const uint2 u=uint2(pl[0],pp[0]);
+    \\            m5_mac_g3(u,s,m,xp,l,h);
+    \\            const uint2 v=uint2(pl[W],pp[W]);
+    \\            m5_mac_g3(v,s,m,xp,mn,nn);
+    \\        }
+    \\        a=float2(l,h); b=float2(mn,nn);
+    \\    } else {
+    \\        const device uint* pl=base+lane;
+    \\        const device uint* pp=base+((lane+31u)&31u);
+    \\        float l=0.f,h=0.f,mn=0.f,nn=0.f;
+    \\        #pragma clang loop unroll(disable)
+    \\        for(;rem_t>1;rem_t-=int(step)) {
+    \\            const uint2 u=uint2(pl[0],pp[0]);
+    \\            const uint2 v=uint2(pl[32u],pp[32u]);
+    \\            const uint2 t=uint2(pl[64u],pp[64u]);
+    \\            const uint2 zw=uint2(pl[96u],pp[96u]);
+    \\            m5_mac_g4(u,xp,l,h);
+    \\            m5_mac_g4(v,xp,mn,nn);
+    \\            m5_mac_g4(t,xp+8u,l,h);
+    \\            m5_mac_g4(zw,xp+8u,mn,nn);
+    \\            pl+=step*64u; pp+=step*64u; xp+=step*8u;
+    \\        }
+    \\        if(rem_t>0) {
+    \\            const uint2 u=uint2(pl[0],pp[0]);
+    \\            const uint2 v=uint2(pl[32u],pp[32u]);
+    \\            m5_mac_g4(u,xp,l,h);
+    \\            m5_mac_g4(v,xp,mn,nn);
+    \\        }
+    \\        a=float2(l,h); b=float2(mn,nn);
+    \\    }
+    \\    m5_reduce_store(part,a,b,y_out,S,sg,lane);
+    \\    return;
+    \\}
+    \\if(W==16u) {
+    \\    const device ushort* ph0=(const device ushort*)base+(lane^1u);
+    \\    for(uint row=first;row<stop;row++) {
+    \\        const device ushort* ph=ph0;
+    \\        const device float2* xp=(const device float2*)(x+size_t(row)*pitch)+(lane&3u)+size_t(tk0)*8u;
+    \\        float2 lo0p=0.f,hi0p=0.f,lo1p=0.f,hi1p=0.f;
+    \\        int rem_t=rem_t0;
+    \\        #pragma clang loop unroll(disable)
+    \\        for(;rem_t>1;rem_t-=int(step)) {
+    \\            const uint u=ph[0],v=ph[32u],t=ph[64u],zw=ph[96u];
+    \\            const float2 x0l=xp[0],x0h=xp[4];
+    \\            m5_pi_mac8_32(u,x0l,x0h,lo0p,hi0p);
+    \\            m5_pi_mac8_32(v,x0l,x0h,lo1p,hi1p);
+    \\            const float2 x1l=xp[8],x1h=xp[12];
+    \\            m5_pi_mac8_32(t,x1l,x1h,lo0p,hi0p);
+    \\            m5_pi_mac8_32(zw,x1l,x1h,lo1p,hi1p);
+    \\            ph+=step*64u; xp+=step*8u;
+    \\        }
+    \\        if(rem_t>0) {
+    \\            const uint u=ph[0],v=ph[32u];
+    \\            const float2 x0l=xp[0],x0h=xp[4];
+    \\            m5_pi_mac8_32(u,x0l,x0h,lo0p,hi0p);
+    \\            m5_pi_mac8_32(v,x0l,x0h,lo1p,hi1p);
+    \\        }
+    \\        const uint dst=DOWN?order[row]:row;
+    \\        m5_reduce_store(part,float2(lo0p.x+lo0p.y,hi0p.x+hi0p.y),float2(lo1p.x+lo1p.y,hi1p.x+hi1p.y),y+size_t(dst)*outPitch+col,S,sg,lane);
+    \\        if(row+1u<stop) threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\    }
+    \\} else if(W<=22u) {
+    \\    const uint4 m=m5_p1_meta[W-12u];
+    \\    const bool is44=(W==22u);
+    \\    const uint end=W*lane+W;
+    \\    const uint last=(end-1u)>>5u;
+    \\    const bool is0=(last==0u);
+    \\    const uint s=(0u-end)&31u;
+    \\    const device uint* p0=base+(is0?0u:(last-1u));
+    \\    for(uint row=first;row<stop;row++) {
+    \\        const device uint* p=p0;
+    \\        const device float2* xp=(const device float2*)(x+size_t(row)*pitch)+(lane&3u)+size_t(tk0)*8u;
+    \\        float l=0.f,h=0.f,mn=0.f,nn=0.f;
+    \\        int rem_t=rem_t0;
+    \\        #pragma clang loop unroll(disable)
+    \\        for(;rem_t>1;rem_t-=int(step)) {
+    \\            const uint2 u=uint2(*(const device packed_uint2*)(p));
+    \\            m5_mac_g2(u,is0,s,m,is44,xp,l,h);
+    \\            const uint2 v=uint2(*(const device packed_uint2*)(p+W));
+    \\            m5_mac_g2(v,is0,s,m,is44,xp,mn,nn);
+    \\            const uint2 t=uint2(*(const device packed_uint2*)(p+2u*W));
+    \\            m5_mac_g2(t,is0,s,m,is44,xp+8u,l,h);
+    \\            const uint2 zw=uint2(*(const device packed_uint2*)(p+3u*W));
+    \\            m5_mac_g2(zw,is0,s,m,is44,xp+8u,mn,nn);
+    \\            p+=step*(2u*W); xp+=step*8u;
+    \\        }
+    \\        if(rem_t>0) {
+    \\            const uint2 u=uint2(*(const device packed_uint2*)(p));
+    \\            m5_mac_g2(u,is0,s,m,is44,xp,l,h);
+    \\            const uint2 v=uint2(*(const device packed_uint2*)(p+W));
+    \\            m5_mac_g2(v,is0,s,m,is44,xp,mn,nn);
+    \\        }
+    \\        const uint dst=DOWN?order[row]:row;
+    \\        m5_reduce_store(part,float2(l,h),float2(mn,nn),y+size_t(dst)*outPitch+col,S,sg,lane);
+    \\        if(row+1u<stop) threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\    }
+    \\} else if(W<32u) {
+    \\    const uint4 m=m5_p1_meta[W-12u];
+    \\    const uint end=W*lane+W;
+    \\    const uint last=(end-1u)>>5u;
+    \\    const uint prev=(last==0u)?(W-1u):(last-1u);
+    \\    const uint s=(0u-end)&31u;
+    \\    const device uint* pl0=base+last;
+    \\    const device uint* pp0=base+prev;
+    \\    for(uint row=first;row<stop;row++) {
+    \\        const device uint* pl=pl0;
+    \\        const device uint* pp=pp0;
+    \\        const device float2* xp=(const device float2*)(x+size_t(row)*pitch)+(lane&3u)+size_t(tk0)*8u;
+    \\        float l=0.f,h=0.f,mn=0.f,nn=0.f;
+    \\        int rem_t=rem_t0;
+    \\        #pragma clang loop unroll(disable)
+    \\        for(;rem_t>1;rem_t-=int(step)) {
+    \\            const uint2 u=uint2(pl[0],pp[0]);
+    \\            m5_mac_g3(u,s,m,xp,l,h);
+    \\            const uint2 v=uint2(pl[W],pp[W]);
+    \\            m5_mac_g3(v,s,m,xp,mn,nn);
+    \\            const uint2 t=uint2(pl[2u*W],pp[2u*W]);
+    \\            m5_mac_g3(t,s,m,xp+8u,l,h);
+    \\            const uint2 zw=uint2(pl[3u*W],pp[3u*W]);
+    \\            m5_mac_g3(zw,s,m,xp+8u,mn,nn);
+    \\            pl+=step*(2u*W); pp+=step*(2u*W); xp+=step*8u;
+    \\        }
+    \\        if(rem_t>0) {
+    \\            const uint2 u=uint2(pl[0],pp[0]);
+    \\            m5_mac_g3(u,s,m,xp,l,h);
+    \\            const uint2 v=uint2(pl[W],pp[W]);
+    \\            m5_mac_g3(v,s,m,xp,mn,nn);
+    \\        }
+    \\        const uint dst=DOWN?order[row]:row;
+    \\        m5_reduce_store(part,float2(l,h),float2(mn,nn),y+size_t(dst)*outPitch+col,S,sg,lane);
+    \\        if(row+1u<stop) threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\    }
+    \\} else {
+    \\    const device uint* pl0=base+lane;
+    \\    const device uint* pp0=base+((lane+31u)&31u);
+    \\    for(uint row=first;row<stop;row++) {
+    \\        const device uint* pl=pl0;
+    \\        const device uint* pp=pp0;
+    \\        const device float2* xp=(const device float2*)(x+size_t(row)*pitch)+(lane&3u)+size_t(tk0)*8u;
+    \\        float l=0.f,h=0.f,mn=0.f,nn=0.f;
+    \\        int rem_t=rem_t0;
+    \\        #pragma clang loop unroll(disable)
+    \\        for(;rem_t>1;rem_t-=int(step)) {
+    \\            const uint2 u=uint2(pl[0],pp[0]);
+    \\            const uint2 v=uint2(pl[32u],pp[32u]);
+    \\            const uint2 t=uint2(pl[64u],pp[64u]);
+    \\            const uint2 zw=uint2(pl[96u],pp[96u]);
+    \\            m5_mac_g4(u,xp,l,h);
+    \\            m5_mac_g4(v,xp,mn,nn);
+    \\            m5_mac_g4(t,xp+8u,l,h);
+    \\            m5_mac_g4(zw,xp+8u,mn,nn);
+    \\            pl+=step*64u; pp+=step*64u; xp+=step*8u;
+    \\        }
+    \\        if(rem_t>0) {
+    \\            const uint2 u=uint2(pl[0],pp[0]);
+    \\            const uint2 v=uint2(pl[32u],pp[32u]);
+    \\            m5_mac_g4(u,xp,l,h);
+    \\            m5_mac_g4(v,xp,mn,nn);
+    \\        }
+    \\        const uint dst=DOWN?order[row]:row;
+    \\        m5_reduce_store(part,float2(l,h),float2(mn,nn),y+size_t(dst)*outPitch+col,S,sg,lane);
+    \\        if(row+1u<stop) threadgroup_barrier(mem_flags::mem_threadgroup);
     \\    }
     \\}
     \\
-++ byRate("(x,tiles,order,y,first,stop,pitch,outPitch,K,W,col,lane,DOWN&&sorted)");
+;
 
 // Four SIMD groups each own one 32-col super-tile over a 32-row window (BM=32, BN=128, BK=64).
 // Shared activation buffer is padded to stride 72 halves (4,608 B, 16-byte aligned).
@@ -994,7 +1180,10 @@ fn projectSpec(comptime path: Path, comptime down: bool) custom.KernelSpec {
         .nax = path == .int8,
         .inputs = &(ins ++ [_]custom.InputSlot{ input("trellis", .uint16), input("desc", .uint32), input("order", .uint32), input("windows", .uint32) }),
         .outputs = &.{output("y", .float32)},
-        .params = &.{flag("DOWN")},
+        .params = if (path == .decode)
+            &.{ flag("DOWN"), flag("SINGLE"), .{ .name = "NSG", .kind = .fc_int, .ints = &.{ 4, 8, 16 } } }
+        else
+            &.{flag("DOWN")},
     };
 }
 
@@ -1012,7 +1201,43 @@ const single_down = singleInt8Spec(true);
 pub const single_int8_rows = 512;
 
 fn projectThreads(path: Path, rows: c_int) c_int {
-    return if (path == .decode or (path == .int8 and rows <= single_int8_rows)) 32 else 128;
+    return if (path == .int8 and rows <= single_int8_rows) 32 else 128;
+}
+
+fn cachedDecodeEnv(comptime env_name: [:0]const u8) i32 {
+    const Cache = struct {
+        var loaded: std.atomic.Value(bool) = .init(false);
+        var val: std.atomic.Value(i32) = .init(0);
+    };
+    if (!Cache.loaded.load(.acquire)) {
+        const parsed: i32 = if (std.c.getenv(env_name)) |raw|
+            std.fmt.parseInt(i32, std.mem.span(raw), 10) catch 0
+        else
+            0;
+        Cache.val.store(parsed, .release);
+        Cache.loaded.store(true, .release);
+    }
+    return Cache.val.load(.acquire);
+}
+
+/// Multi-SG schedule for OT2 PAIR1 decode (`NSG in {4, 8, 16}`):
+/// - `w2` (down, long-K narrow-N): `NSG=16` (`512t / 32 cols`) for `K >= 1024` (Flash `7168`, Nano `4096`),
+///   eliminating 4-way DRAM split-K partial round-trips; `8` for `512..1023`, `4` for `< 512`.
+/// - `w1` (up, wide-N short-K): `NSG=4` (`128t / 32 cols`) by default.
+/// Env overrides `SUSHI_M5_P1_UP_NSG` / `SUSHI_M5_P1_DOWN_NSG` allow zero-rebuild A/B sweeps.
+fn decodeSgsFor(second: bool, k: c_int, up_override: i32, down_override: i32) c_int {
+    const ov = if (second) down_override else up_override;
+    if (ov == 4 or ov == 8 or ov == 16) return @intCast(ov);
+    if (second) {
+        if (k >= 1024) return 16;
+        if (k >= 512) return 8;
+        return 4;
+    }
+    return 4;
+}
+
+fn decodeSgs(second: bool, k: c_int) c_int {
+    return decodeSgsFor(second, k, cachedDecodeEnv("SUSHI_M5_P1_UP_NSG"), cachedDecodeEnv("SUSHI_M5_P1_DOWN_NSG"));
 }
 
 pub const decode_tokens = 24;
@@ -1023,17 +1248,23 @@ pub const decode_tokens = 24;
 pub fn decodeTokensG17(expert_hidden: usize) c_int {
     return if (expert_hidden <= 4096) 16 else 4;
 }
+/// Legacy split-K table retained for conservative scratch billing (`mistral5_bill.zig`)
+/// and optional `SUSHI_M5_P1_SPLITK=1` A/B overrides; OT2 + `NSG=16` runs single-pass (`parts=1`).
 pub const decode_splits = [_]struct { min_k: comptime_int, max_rows: comptime_int, parts: comptime_int }{
     .{ .min_k = 4096, .max_rows = 80, .parts = 4 },
     .{ .min_k = 256, .max_rows = 160, .parts = 2 },
 };
 
-fn decodeSplitK(path: Path, second: bool, k: c_int, rows: c_int) c_int {
-    if (path != .decode or !second or @rem(k, 128) != 0) return 1;
+fn decodeSplitKWith(path: Path, second: bool, k: c_int, rows: c_int, enable_splitk: bool) c_int {
+    if (!enable_splitk or path != .decode or !second or @rem(k, 128) != 0) return 1;
     inline for (decode_splits) |split| {
         if (k >= split.min_k and rows <= split.max_rows) return split.parts;
     }
     return 1;
+}
+
+fn decodeSplitK(path: Path, second: bool, k: c_int, rows: c_int) c_int {
+    return decodeSplitKWith(path, second, k, rows, cachedDecodeEnv("SUSHI_M5_P1_SPLITK") == 1);
 }
 
 fn splitK(path: Path, rows: c_int, max_h: c_int) bool {
@@ -1127,6 +1358,7 @@ const Run = struct {
     windows: A,
     rows: c_int,
     capacity: c_int,
+    single: bool = false,
     desc: A = api.none,
 
     fn project(r: *Run, x: A, comptime second: bool, comptime path: Path) !A {
@@ -1168,11 +1400,16 @@ const Run = struct {
         else
             1;
 
+        const nsg: c_int = if (path == .decode) decodeSgs(second, k) else 1;
         var cfg: api.KernelConfig = .{
-            .grid = .{ if (path == .decode) @divTrunc(n + 15, 16) * 32 else n, r.capacity, parts },
-            .group = .{ projectThreads(path, r.rows), 1, 1 },
+            .grid = .{ if (path == .decode) @divTrunc(n + 31, 32) * (32 * nsg) else n, r.capacity, parts },
+            .group = .{ if (path == .decode) 32 * nsg else projectThreads(path, r.rows), 1, 1 },
         };
         try cfg.addTemplate("DOWN", .{ .boolean = second });
+        if (path == .decode) {
+            try cfg.addTemplate("SINGLE", .{ .boolean = r.single });
+            try cfg.addTemplate("NSG", .{ .int = nsg });
+        }
         try cfg.addOutput(&.{ parts * r.rows, n }, .float32);
         const tail = [_]A{ w.trellis_pm, r.desc, r.order, r.windows };
         const inputs = if (path == .int8) tmp[0..2].* ++ tail else tmp[0..1].* ++ tail;
@@ -1216,7 +1453,7 @@ fn forward(latent: A, ids: A, weights: ?A, bank: Pair1MoeBank, top_k: c_int) !A 
     try check(ids, .uint32, &.{ m, top_k });
     if (weights) |w| try check(w, .float32, &.{ m, top_k });
     const rows = m * top_k;
-    var r = Run{ .bank = bank, .ids = ids, .order = ids, .windows = ids, .rows = rows, .capacity = rows };
+    var r = Run{ .bank = bank, .ids = ids, .order = ids, .windows = ids, .rows = rows, .capacity = rows, .single = (m == 1) };
     if (m == 1) return r.apply(latent, weights, .decode);
     const path = selectPath(m, @import("sushi_device").current().has(.matrix_g17), bank.max_h);
     const win: c_int = if (path == .matrix) 32 else 16;
@@ -1595,9 +1832,15 @@ test "M5 PAIR1 Flash STQ rates (34/38/42/46/52) decode windows and map into m5_b
     try testFlashNonNaxPair1();
 }
 
-test "M5 PAIR1 group width uses single-SG for decode and small-batch int8" {
-    try std.testing.expectEqual(@as(c_int, 32), projectThreads(.decode, 1));
-    try std.testing.expectEqual(@as(c_int, 32), projectThreads(.decode, 512));
+test "M5 PAIR1 group width uses multi-SG OT2 for decode and single-SG for small-batch int8" {
+    try std.testing.expectEqual(@as(c_int, 4), decodeSgsFor(false, 1536, 0, 0));
+    try std.testing.expectEqual(@as(c_int, 4), decodeSgsFor(false, 768, 0, 0));
+    try std.testing.expectEqual(@as(c_int, 16), decodeSgsFor(true, 7168, 0, 0));
+    try std.testing.expectEqual(@as(c_int, 16), decodeSgsFor(true, 4096, 0, 0));
+    try std.testing.expectEqual(@as(c_int, 8), decodeSgsFor(true, 512, 0, 0));
+    try std.testing.expectEqual(@as(c_int, 4), decodeSgsFor(true, 256, 0, 0));
+    try std.testing.expectEqual(@as(c_int, 8), decodeSgsFor(false, 1536, 8, 0));
+    try std.testing.expectEqual(@as(c_int, 8), decodeSgsFor(true, 7168, 0, 8));
     try std.testing.expectEqual(@as(c_int, 32), projectThreads(.int8, 30));
     try std.testing.expectEqual(@as(c_int, 32), projectThreads(.int8, 512));
     try std.testing.expectEqual(@as(c_int, 128), projectThreads(.int8, 513));
@@ -1606,17 +1849,125 @@ test "M5 PAIR1 group width uses single-SG for decode and small-batch int8" {
     try std.testing.expectEqualStrings("sushi_m5_p1_int8_down_single", single_down.name);
 }
 
-test "M5 PAIR1 decodeSplitK selects 4-way for large K small rows, 2-way for medium, 1 otherwise" {
-    try std.testing.expectEqual(@as(c_int, 4), decodeSplitK(.decode, true, 7168, 10));
-    try std.testing.expectEqual(@as(c_int, 4), decodeSplitK(.decode, true, 4096, 80));
-    try std.testing.expectEqual(@as(c_int, 2), decodeSplitK(.decode, true, 7168, 81));
-    try std.testing.expectEqual(@as(c_int, 2), decodeSplitK(.decode, true, 256, 10));
-    try std.testing.expectEqual(@as(c_int, 2), decodeSplitK(.decode, true, 256, 160));
-    try std.testing.expectEqual(@as(c_int, 1), decodeSplitK(.decode, true, 7168, 161));
-    try std.testing.expectEqual(@as(c_int, 1), decodeSplitK(.decode, true, 128, 10));
-    try std.testing.expectEqual(@as(c_int, 1), decodeSplitK(.decode, false, 7168, 10));
-    try std.testing.expectEqual(@as(c_int, 1), decodeSplitK(.matrix, true, 7168, 10));
-    try std.testing.expectEqual(@as(c_int, 1), decodeSplitK(.int8, true, 7168, 10));
+test "M5 PAIR1 decodeSplitK defaults to single-pass 1 with OT2 NSG=16 and honors explicit split-K override" {
+    // Default: OT2 + NSG=16 eliminates 4-way DRAM partial round-trips on w2.
+    try std.testing.expectEqual(@as(c_int, 1), decodeSplitKWith(.decode, true, 7168, 10, false));
+    try std.testing.expectEqual(@as(c_int, 1), decodeSplitKWith(.decode, true, 4096, 80, false));
+    try std.testing.expectEqual(@as(c_int, 1), decodeSplitKWith(.decode, false, 7168, 10, false));
+    // Explicit override preserves legacy split-K table for A/B sweeps.
+    try std.testing.expectEqual(@as(c_int, 4), decodeSplitKWith(.decode, true, 7168, 10, true));
+    try std.testing.expectEqual(@as(c_int, 4), decodeSplitKWith(.decode, true, 4096, 80, true));
+    try std.testing.expectEqual(@as(c_int, 2), decodeSplitKWith(.decode, true, 7168, 81, true));
+    try std.testing.expectEqual(@as(c_int, 2), decodeSplitKWith(.decode, true, 256, 10, true));
+    try std.testing.expectEqual(@as(c_int, 2), decodeSplitKWith(.decode, true, 256, 160, true));
+    try std.testing.expectEqual(@as(c_int, 1), decodeSplitKWith(.decode, true, 7168, 161, true));
+    try std.testing.expectEqual(@as(c_int, 1), decodeSplitKWith(.decode, true, 128, 10, true));
+    try std.testing.expectEqual(@as(c_int, 1), decodeSplitKWith(.decode, false, 7168, 10, true));
+    try std.testing.expectEqual(@as(c_int, 1), decodeSplitKWith(.matrix, true, 7168, 10, true));
+    try std.testing.expectEqual(@as(c_int, 1), decodeSplitKWith(.int8, true, 7168, 10, true));
+}
+
+test "M5 PAIR1 4-group decode loader matches pairWindow bit-exact across all 21 rates and 32 lanes" {
+    var words: [64]u16 = undefined;
+    for (&words, 0..) |*v, i| v.* = @truncate((i + 29) * 0x9e37 +% 0x2468);
+    for (rates) |n| {
+        const w: u32 = n / 2;
+        const sh1: u5 = @intCast(w - ((2 * n) >> 4));
+        const sh3: u5 = @intCast(w - ((4 * n) >> 4));
+        const sh5: u5 = @intCast(w - ((6 * n) >> 4));
+        const rem: u5 = @intCast(w - sh1);
+        const raw = std.mem.sliceAsBytes(words[0..n]);
+        var w0_lanes: [32]u32 = undefined;
+        var a_lanes: [32]u32 = undefined;
+        var b_lanes: [32]u32 = undefined;
+        var s_lanes: [32]u5 = undefined;
+
+        for (0..32) |lane| {
+            const l: u32 = @intCast(lane);
+            if (w == 16) {
+                a_lanes[lane] = words[l ^ 1];
+            } else if (w <= 22) {
+                const end = w * l + w;
+                const last = (end - 1) >> 5;
+                const base_idx: usize = if (last == 0) 0 else last - 1;
+                const r0 = std.mem.readInt(u32, raw[base_idx * 4 ..][0..4], .little);
+                const r1 = std.mem.readInt(u32, raw[(base_idx + 1) * 4 ..][0..4], .little);
+                a_lanes[lane] = r0;
+                b_lanes[lane] = r1;
+                s_lanes[lane] = @intCast((0 -% end) & 31);
+            } else if (w < 32) {
+                const end = w * l + w;
+                const last = (end - 1) >> 5;
+                const prev = if (last == 0) w - 1 else last - 1;
+                const a = std.mem.readInt(u32, raw[last * 4 ..][0..4], .little);
+                const b = std.mem.readInt(u32, raw[prev * 4 ..][0..4], .little);
+                const s: u6 = @intCast((0 -% end) & 31);
+                w0_lanes[lane] = @truncate(((@as(u64, b) << 32) | @as(u64, a)) >> s);
+            } else {
+                a_lanes[lane] = std.mem.readInt(u32, raw[l * 4 ..][0..4], .little);
+                b_lanes[lane] = std.mem.readInt(u32, raw[((l + 31) & 31) * 4 ..][0..4], .little);
+            }
+        }
+        const wrap = b_lanes[31];
+
+        for (0..32) |lane| {
+            const l: u32 = @intCast(lane);
+            const got: [4]u16 = if (w == 16) blk: {
+                const a = a_lanes[lane];
+                const prior = a_lanes[(lane + 31) & 31];
+                const v = (prior << 16) | a;
+                break :blk .{
+                    @truncate(v >> 12),
+                    @truncate(v >> 8),
+                    @truncate(v >> 4),
+                    @truncate(a),
+                };
+            } else if (w <= 22) blk: {
+                const end = w * l + w;
+                const is0 = ((end - 1) >> 5) == 0;
+                const a = if (is0) a_lanes[lane] else b_lanes[lane];
+                const b = if (is0) wrap else a_lanes[lane];
+                const s = s_lanes[lane];
+                const w0: u32 = @truncate(((@as(u64, b) << 32) | @as(u64, a)) >> @as(u6, s));
+                var c0: u32 = (w0 >> sh1) & 0xFFFF;
+                if (w == 22) c0 |= ((b >> s) & 1) << 15;
+                break :blk .{
+                    @truncate(c0),
+                    @truncate(w0 >> sh3),
+                    @truncate(w0 >> sh5),
+                    @truncate(w0),
+                };
+            } else if (w < 32) blk: {
+                const w0 = w0_lanes[lane];
+                const prior = w0_lanes[(lane + 31) & 31];
+                const c0 = ((w0 >> sh1) | (prior << rem)) & 0xFFFF;
+                break :blk .{
+                    @truncate(c0),
+                    @truncate(w0 >> sh3),
+                    @truncate(w0 >> sh5),
+                    @truncate(w0),
+                };
+            } else blk: {
+                const curr = a_lanes[lane];
+                const prev = b_lanes[lane];
+                break :blk .{
+                    @truncate((prev << 8) | (curr >> 24)),
+                    @truncate(curr >> 16),
+                    @truncate(curr >> 8),
+                    @truncate(curr),
+                };
+            };
+
+            const j1 = 4 * lane + 3;
+            const want = [4]u16{
+                @truncate(pairWindow(words[0..n], j1 - 3)),
+                @truncate(pairWindow(words[0..n], j1 - 2)),
+                @truncate(pairWindow(words[0..n], j1 - 1)),
+                @truncate(pairWindow(words[0..n], j1)),
+            };
+            try std.testing.expectEqualSlices(u16, &want, &got);
+        }
+    }
 }
 
 test "M5 PAIR1 read2_wide is bit-exact across all rates 24..64 including 44, 46, 48, 52" {
@@ -1812,7 +2163,7 @@ test "M5 PAIR1 BM=32 4SG matrix kernel GPU parity across window counts 1..40 and
     }
 }
 
-test "M5 PAIR1 decode 1SG read2 GPU parity across counts 1..12 and rates 24..64" {
+test "M5 PAIR1 decode OT2 4-group GPU parity across counts 1..12, NSG 4/8/16, and rates 24..64" {
     try api.requireGpu();
     const was = api.engine.enabled;
     api.engine.enabled = true;
@@ -1899,29 +2250,59 @@ test "M5 PAIR1 decode 1SG read2 GPU parity across counts 1..12 and rates 24..64"
         const desc_arr = try api.newData(desc_data.ptr, &.{ max_rows, 4 }, .uint32);
         defer api.free(desc_arr);
 
-        for (counts) |cnt| {
-            const win_data = [_]u32{ 0, 0, @intCast(cnt) };
-            const win_arr = try api.newData(&win_data, &.{ 1, 3 }, .uint32);
-            defer api.free(win_arr);
-
+        for ([_]c_int{ 4, 8, 16 }) |nsg| {
+            const grid_x: c_int = @as(c_int, @intCast(@divTrunc(n_dim + 31, 32))) * (32 * nsg);
+            // Verify SINGLE=true (M=1 fast path) matches FP32 reference and is 0-ULP identical to SINGLE=false.
+            var single_row: [n_dim]f32 = undefined;
             inline for (.{ false, true }) |down| {
-                var cfg: api.KernelConfig = .{
-                    .grid = .{ @divTrunc(n_dim + 15, 16) * 32, 1, 1 },
-                    .group = .{ projectThreads(.decode, max_rows), 1, 1 },
+                const win_one = [_]u32{ 0, 0, 1 };
+                const win_one_arr = try api.newData(&win_one, &.{ 1, 3 }, .uint32);
+                defer api.free(win_one_arr);
+                var cfg_s: api.KernelConfig = .{
+                    .grid = .{ grid_x, 1, 1 },
+                    .group = .{ 32 * nsg, 1, 1 },
                 };
-                try cfg.addTemplate("DOWN", .{ .boolean = down });
-                try cfg.addOutput(&.{ max_rows, n_dim }, .float32);
-                const out = try api.launch1(k_dec, &.{ x_arr, trellis_arr, desc_arr, order_arr, win_arr }, &cfg);
-                defer api.free(out);
-                const got = try api.data(f32, out);
+                try cfg_s.addTemplate("DOWN", .{ .boolean = down });
+                try cfg_s.addTemplate("SINGLE", .{ .boolean = true });
+                try cfg_s.addTemplate("NSG", .{ .int = nsg });
+                try cfg_s.addOutput(&.{ max_rows, n_dim }, .float32);
+                const out_s = try api.launch1(k_dec, &.{ x_arr, trellis_arr, desc_arr, order_arr, win_one_arr }, &cfg_s);
+                defer api.free(out_s);
+                const got_s = try api.data(f32, out_s);
+                for (want_all[0..n_dim], got_s[0..n_dim]) |want, actual| {
+                    try std.testing.expect(std.math.isFinite(actual));
+                    try std.testing.expectApproxEqAbs(want, actual, 1e-4 * @max(@as(f32, 1.0), @abs(want)));
+                }
+                if (!down) @memcpy(&single_row, got_s[0..n_dim]);
+            }
 
-                for (0..cnt) |r| {
-                    const out_r = if (down) order_data[r] else r;
-                    const want_row = want_all[r * n_dim ..][0..n_dim];
-                    const got_row = got[out_r * n_dim ..][0..n_dim];
-                    for (want_row, got_row) |want, actual| {
-                        try std.testing.expect(std.math.isFinite(actual));
-                        try std.testing.expectApproxEqAbs(want, actual, 1e-4 * @max(@as(f32, 1.0), @abs(want)));
+            for (counts) |cnt| {
+                const win_data = [_]u32{ 0, 0, @intCast(cnt) };
+                const win_arr = try api.newData(&win_data, &.{ 1, 3 }, .uint32);
+                defer api.free(win_arr);
+
+                inline for (.{ false, true }) |down| {
+                    var cfg: api.KernelConfig = .{
+                        .grid = .{ grid_x, 1, 1 },
+                        .group = .{ 32 * nsg, 1, 1 },
+                    };
+                    try cfg.addTemplate("DOWN", .{ .boolean = down });
+                    try cfg.addTemplate("SINGLE", .{ .boolean = false });
+                    try cfg.addTemplate("NSG", .{ .int = nsg });
+                    try cfg.addOutput(&.{ max_rows, n_dim }, .float32);
+                    const out = try api.launch1(k_dec, &.{ x_arr, trellis_arr, desc_arr, order_arr, win_arr }, &cfg);
+                    defer api.free(out);
+                    const got = try api.data(f32, out);
+
+                    for (0..cnt) |r| {
+                        const out_r = if (down) order_data[r] else r;
+                        const want_row = want_all[r * n_dim ..][0..n_dim];
+                        const got_row = got[out_r * n_dim ..][0..n_dim];
+                        for (want_row, got_row) |want, actual| {
+                            try std.testing.expect(std.math.isFinite(actual));
+                            try std.testing.expectApproxEqAbs(want, actual, 1e-4 * @max(@as(f32, 1.0), @abs(want)));
+                        }
+                        if (r == 0) try std.testing.expectEqualSlices(f32, &single_row, got_row);
                     }
                 }
             }

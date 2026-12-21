@@ -2877,3 +2877,134 @@ test "group-2 SIMD pair GEMV switches between unrolled and _lr specs by GPU gene
         try t.expect(std.mem.indexOf(u8, neg.fnName(), "_lr") == null);
     }
 }
+
+test "metallib_exl3: NSG and NSPLIT=1 resolution on DS4.1 fz_*_snax and rg_*_prepared (g0/g2)" {
+    const t = std.testing;
+    const pair_in = [_]RuntimeInput{
+        .{ .name = "prep", .dtype = .float16 },
+        .{ .name = "tg", .dtype = .uint16 },
+        .{ .name = "tu", .dtype = .uint16 },
+        .{ .name = "slots", .dtype = .uint32 },
+        .{ .name = "meta", .dtype = .uint32 },
+        .{ .name = "s_xg", .dtype = .float16 },
+        .{ .name = "s_xu", .dtype = .float16 },
+        .{ .name = "s_tg", .dtype = .uint16 },
+        .{ .name = "s_tu", .dtype = .uint16 },
+    };
+    const pair_outs = [_]Dtype{ .float32, .float32, .float32, .float32 };
+    const down_in = [_]RuntimeInput{
+        .{ .name = "middle", .dtype = .float16 },
+        .{ .name = "trellis", .dtype = .uint16 },
+        .{ .name = "slots", .dtype = .uint32 },
+        .{ .name = "meta", .dtype = .uint32 },
+        .{ .name = "s_x", .dtype = .float16 },
+        .{ .name = "s_trellis", .dtype = .uint16 },
+        .{ .name = "s_svh", .dtype = .float16 },
+    };
+    const down_outs = [_]Dtype{ .float16, .float32 };
+
+    // g0 fz_pair_snax with IDIM=5120, NSPLIT=1, NSG=16 (unblocked by capPairDevicePreparedNsg)
+    const p_g0_args = [_]RuntimeTarg{
+        .{ .name = "OTPT", .value = .{ .int = 2 } },
+        .{ .name = "NSPLIT", .value = .{ .int = 1 } },
+        .{ .name = "TOPK", .value = .{ .int = 6 } },
+        .{ .name = "IDIM", .value = .{ .int = 5120 } },
+        .{ .name = "ODIM", .value = .{ .int = 2304 } },
+        .{ .name = "FUNNEL", .value = .{ .int = 1 } },
+        .{ .name = "NSG", .value = .{ .int = 16 } },
+        .{ .name = "S_IDIM", .value = .{ .int = 5120 } },
+        .{ .name = "S_ODIM", .value = .{ .int = 2304 } },
+        .{ .name = "S_ROWS", .value = .{ .int = 1 } },
+        .{ .name = "S_GROUPS", .value = .{ .int = 1 } },
+        .{ .name = "S_TGRP", .value = .{ .int = 4 } },
+        .{ .name = "S_KPH", .value = .{ .int = 1 } },
+        .{ .name = "S_NSPLIT", .value = .{ .int = 4 } },
+        .{ .name = "S_CHUNK", .value = .{ .int = 512 } },
+        .{ .name = "S_FOLD", .value = .{ .int = 0 } },
+        .{ .name = "S_NHW", .value = .{ .int = 96 } },
+        .{ .name = "S_SB1", .value = .{ .int = 2304 } },
+        .{ .name = "S_SB2", .value = .{ .int = 2304 } },
+        .{ .name = "S_SB3", .value = .{ .int = 2304 } },
+        .{ .name = "S_UNR", .value = .{ .int = 2 } },
+        .{ .name = "S_R32", .value = .{ .int = 1 } },
+        .{ .name = "S_SW", .value = .{ .int = 1 } },
+        .{ .name = "FZ_AX", .value = .{ .int = 72 } },
+        .{ .name = "FZ_AY", .value = .{ .int = 6 } },
+        .{ .name = "FZ_BX", .value = .{ .int = 18 } },
+        .{ .name = "FZ_BY", .value = .{ .int = 1 } },
+        .{ .name = "FZ_NA", .value = .{ .int = 864 } },
+        .{ .name = "FZ_NB", .value = .{ .int = 144 } },
+        .{ .name = "FZ_B_FIRST", .value = .{ .int = 1 } },
+    };
+    var res: Resolved = .{};
+    try t.expect(resolve("sushi_exl3_fz_pair_pair1_w16_sspec1_w15_n96_t37f72431_40x40_g0_snax_tm", &pair_in, &pair_outs, &p_g0_args, &res));
+
+    // Reject indivisible pair NSG=6 on 5120/1 (320 % 12 != 0)
+    var p_g0_bad = p_g0_args;
+    p_g0_bad[6] = .{ .name = "NSG", .value = .{ .int = 6 } };
+    try t.expect(!resolve("sushi_exl3_fz_pair_pair1_w16_sspec1_w15_n96_t37f72431_40x40_g0_snax_tm", &pair_in, &pair_outs, &p_g0_bad, &res));
+
+    // g2 fz_pair_g2_snax with IDIM=5120, NSPLIT=1, NSG=16
+    const p_g2_args = [_]RuntimeTarg{.{ .name = "GROUP", .value = .{ .int = 2 } }} ++ p_g0_args;
+    try t.expect(resolve("sushi_exl3_fz_pair_pair1_w16_sspec1_w15_n96_t37f72431_40x40_g2_snax_tm", &pair_in, &pair_outs, &p_g2_args, &res));
+
+    // g0/g2 fz_down_snax with IDIM=2304, NSG=6 passes; NSG=16 (144 % 32 != 0) rejected
+    const d_g0_args = [_]RuntimeTarg{
+        .{ .name = "OTPT", .value = .{ .int = 2 } },
+        .{ .name = "NSPLIT", .value = .{ .int = 1 } },
+        .{ .name = "IDIM", .value = .{ .int = 2304 } },
+        .{ .name = "ODIM", .value = .{ .int = 5120 } },
+        .{ .name = "FUNNEL", .value = .{ .int = 1 } },
+        .{ .name = "NSG", .value = .{ .int = 6 } },
+        .{ .name = "S_IDIM", .value = .{ .int = 2304 } },
+        .{ .name = "S_ODIM", .value = .{ .int = 5120 } },
+        .{ .name = "S_ROWS", .value = .{ .int = 1 } },
+        .{ .name = "S_GROUPS", .value = .{ .int = 1 } },
+        .{ .name = "S_TGRP", .value = .{ .int = 4 } },
+        .{ .name = "S_KPH", .value = .{ .int = 1 } },
+        .{ .name = "S_NSPLIT", .value = .{ .int = 4 } },
+        .{ .name = "S_CHUNK", .value = .{ .int = 512 } },
+        .{ .name = "S_FOLD", .value = .{ .int = 0 } },
+        .{ .name = "S_NHW", .value = .{ .int = 96 } },
+        .{ .name = "S_SB1", .value = .{ .int = 5120 } },
+        .{ .name = "S_SB2", .value = .{ .int = 5120 } },
+        .{ .name = "S_SB3", .value = .{ .int = 5120 } },
+        .{ .name = "S_UNR", .value = .{ .int = 2 } },
+        .{ .name = "S_R32", .value = .{ .int = 1 } },
+        .{ .name = "S_SW", .value = .{ .int = 1 } },
+        .{ .name = "FZ_AX", .value = .{ .int = 160 } },
+        .{ .name = "FZ_AY", .value = .{ .int = 6 } },
+        .{ .name = "FZ_BX", .value = .{ .int = 40 } },
+        .{ .name = "FZ_BY", .value = .{ .int = 1 } },
+        .{ .name = "FZ_NA", .value = .{ .int = 960 } },
+        .{ .name = "FZ_NB", .value = .{ .int = 160 } },
+        .{ .name = "FZ_B_FIRST", .value = .{ .int = 1 } },
+    };
+    try t.expect(resolve("sushi_exl3_fz_down_pair1_w16_sspec1_w15_n96_t37f72431_40x0_g0_snax_tm", &down_in, &down_outs, &d_g0_args, &res));
+    const d_g2_args = [_]RuntimeTarg{.{ .name = "GROUP", .value = .{ .int = 2 } }} ++ d_g0_args;
+    try t.expect(resolve("sushi_exl3_fz_down_pair1_w16_sspec1_w15_n96_t37f72431_40x0_g2_snax_tm", &down_in, &down_outs, &d_g2_args, &res));
+    var d_g0_bad = d_g0_args;
+    d_g0_bad[5] = .{ .name = "NSG", .value = .{ .int = 16 } };
+    try t.expect(!resolve("sushi_exl3_fz_down_pair1_w16_sspec1_w15_n96_t37f72431_40x0_g0_snax_tm", &down_in, &down_outs, &d_g0_bad, &res));
+
+    // Standalone g0 rg_pair_prepared (NSPLIT=1, NSG=16) and rg_down_prepared (NSG=6) for SharedRedo parity
+    const rg_p_args = [_]RuntimeTarg{
+        .{ .name = "OTPT", .value = .{ .int = 2 } },
+        .{ .name = "NSPLIT", .value = .{ .int = 1 } },
+        .{ .name = "TOPK", .value = .{ .int = 1 } },
+        .{ .name = "IDIM", .value = .{ .int = 5120 } },
+        .{ .name = "ODIM", .value = .{ .int = 2304 } },
+        .{ .name = "FUNNEL", .value = .{ .int = 1 } },
+        .{ .name = "NSG", .value = .{ .int = 16 } },
+    };
+    try t.expect(resolve("sushi_exl3_rg_pair_prepared_pair1_w16_40x40_tm", pair_in[0..5], &.{ .float32, .float32 }, &rg_p_args, &res));
+    const rg_d_args = [_]RuntimeTarg{
+        .{ .name = "OTPT", .value = .{ .int = 2 } },
+        .{ .name = "NSPLIT", .value = .{ .int = 1 } },
+        .{ .name = "IDIM", .value = .{ .int = 2304 } },
+        .{ .name = "ODIM", .value = .{ .int = 5120 } },
+        .{ .name = "FUNNEL", .value = .{ .int = 1 } },
+        .{ .name = "NSG", .value = .{ .int = 6 } },
+    };
+    try t.expect(resolve("sushi_exl3_rg_down_prepared_pair1_w16_40x0_tm", down_in[0..4], &.{.float16}, &rg_d_args, &res));
+}

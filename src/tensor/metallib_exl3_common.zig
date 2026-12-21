@@ -528,6 +528,11 @@ pub fn buildCodecHeader(a: std.mem.Allocator, opts: CodecHeaderOpts) ![]u8 {
     try raw.appendSlice(a, kernel_src.HELPERS_TAIL[0..tpl_cut]);
     try raw.appendSlice(a, kernel_src.HELPERS_TAIL[win_at..]);
     try raw.appendSlice(a, FC_LANE_HELPERS);
+    if (opts.mixed_rate) {
+        try raw.appendSlice(a, kernel_src.P1_4GRP_TEMPLATE_HELPERS);
+    } else {
+        try raw.appendSlice(a, FC_P1_4GRP_HELPERS);
+    }
 
     if (opts.secondary) {
         const base = try raw.toOwnedSlice(a);
@@ -544,7 +549,10 @@ pub const FC_LANE_HELPERS: []const u8 =
     \\  return uint(((ulong(early) << 32u) | ulong(late)) >> s);
     \\}
     \\__attribute__((always_inline)) static inline bool exl3_use_p2(uint N) {
-    \\  return EXL3_LANE_FIRST == 1u && N >= 24u && N <= 48u;
+    \\  return EXL3_LANE_FIRST == 1u && N >= 24u && N <= 44u && N != 32u;
+    \\}
+    \\__attribute__((always_inline)) static inline bool exl3_use_p1_4grp(uint N) {
+    \\  return EXL3_LANE_FIRST == 1u && EXL3_WIDTH_N(N) == 16u && N >= 24u && N <= 64u && (N & 1u) == 0u;
     \\}
     \\__attribute__((always_inline)) static inline uint2 exl3_p2_load_fc(uint N, const device uint *words, uint lane) {
     \\  const uint W = N / 2u;
@@ -567,11 +575,23 @@ pub const FC_LANE_HELPERS: []const u8 =
     \\  const bool full = (shf + EXL3_WIDTH_N(N) > 32u + low);
     \\  if (full) {
     \\    const uint prior = simd_shuffle_rotate_up(w0, 1u);
-    \\    return uint3(w0, prior >> (32u - W), 0u);
+    \\    return uint3(w0, prior >> ((32u - W) & 31u), 0u);
     \\  }
     \\  return uint3(w0, b >> s, 0u);
     \\}
     \\__attribute__((always_inline)) static inline uint3 exl3_lane_fc(uint N, const device uint *words, uint lane) {
+    \\  if (EXL3_LANE_FIRST == 1u) {
+    \\    if (N == 32u) {
+    \\      const uint a = ((const device ushort *)words)[lane ^ 1u];
+    \\      return uint3((simd_shuffle_rotate_up(a, 1u) << 16u) | a, 0u, 0u);
+    \\    }
+    \\    if (N == 64u) {
+    \\      return uint3(words[lane], words[(lane + 31u) & 31u], 0u);
+    \\    }
+    \\    if (exl3_use_p2(N)) {
+    \\      return exl3_p2_finish_fc(N, exl3_p2_load_fc(N, words, lane), lane);
+    \\    }
+    \\  }
     \\  const uint W = N / 2u;
     \\  const uint low = W & (0u - W);
     \\  const uint end = W * lane + W;
@@ -613,12 +633,118 @@ pub const FC_LANE_HELPERS: []const u8 =
     \\}
     \\__attribute__((always_inline)) static inline uint exl3_lane_word_fc(uint N, uint3 bits, uint sh) {
     \\  if (EXL3_LANE_FIRST == 1u) {
+    \\    if (EXL3_WIDTH_N(N) == 16u && __builtin_constant_p(sh) && sh <= 16u) {
+    \\      return sh == 0u ? (bits.x & 0xFFFFu) : (sh == 16u ? (bits.x >> 16u) : extract_bits(bits.x, sh, 16u));
+    \\    }
     \\    return (sh <= 32u - EXL3_WIDTH_N(N)) ? (bits.x >> sh) : uint(as_type<ulong>(uint2(bits.x, bits.y)) >> sh);
     \\  }
     \\  return (sh <= 32u - EXL3_WIDTH_N(N)) ? (bits.x >> sh)
     \\    : (sh < 32u) ? uint(as_type<ulong>(uint2(bits.x, bits.y)) >> sh)
     \\    : (sh <= 64u - EXL3_WIDTH_N(N)) ? (bits.y >> (sh - 32u))
     \\    : uint(as_type<ulong>(uint2(bits.y, bits.z)) >> (sh - 32u));
+    \\}
+    \\
+;
+
+/// Function-constant PAIR1 4-group (`G1..G4`) helpers for single-rate `fc_nhw` kernels where `N` is an FC.
+pub const FC_P1_4GRP_HELPERS: []const u8 =
+    \\__attribute__((always_inline)) static inline uint2 exl3_p1_load_fc(uint N, const device uint *words, uint lane) {
+    \\  if (N < 24u || N > 64u || (N & 1u) != 0u) return uint2(0u);
+    \\  if (N == 32u) return uint2(((const device ushort *)words)[lane ^ 1u], 0u);
+    \\  if (N == 64u) return uint2(words[lane], words[(lane + 31u) & 31u]);
+    \\  const uint W = N / 2u;
+    \\  const uint end = W * lane + W;
+    \\  const uint last = (end - 1u) >> 5u;
+    \\  if (N <= 44u) return uint2(*(const device packed_uint2 *)(words + (last == 0u ? 0u : last - 1u)));
+    \\  const uint prev = (last == 0u) ? (W - 1u) : (last - 1u);
+    \\  return uint2(words[last], words[prev]);
+    \\}
+    \\__attribute__((always_inline)) static inline uint4 exl3_p1_decode4_fc(uint N, uint2 raw, uint lane) {
+    \\  if (N < 24u || N > 64u || (N & 1u) != 0u) return uint4(0u);
+    \\  if (N == 32u) {
+    \\    const uint a = raw.x;
+    \\    const uint v = (simd_shuffle_rotate_up(a, 1u) << 16u) | a;
+    \\    return uint4(extract_bits(v, 12u, 16u), extract_bits(v, 8u, 16u), extract_bits(v, 4u, 16u), a);
+    \\  }
+    \\  if (N == 64u) {
+    \\    const uint curr = raw.x;
+    \\    const uint prev = raw.y;
+    \\    return uint4(((prev << 8u) | (curr >> 24u)) & 0xFFFFu, curr >> 16u, extract_bits(curr, 8u, 16u), curr & 0xFFFFu);
+    \\  }
+    \\  const uint W = N / 2u;
+    \\  const uint sh1 = exl3_lane_sh(N, 1u);
+    \\  const uint sh3 = exl3_lane_sh(N, 3u);
+    \\  const uint sh5 = exl3_lane_sh(N, 5u);
+    \\  const uint end = W * lane + W;
+    \\  const uint s = (0u - end) & 31u;
+    \\  uint a, b;
+    \\  if (N <= 44u) {
+    \\    const uint last = (end - 1u) >> 5u;
+    \\    const uint wrap = simd_broadcast(raw.y, 31u);
+    \\    a = (last == 0u) ? raw.x : raw.y;
+    \\    b = (last == 0u) ? wrap : raw.x;
+    \\  } else {
+    \\    a = raw.x;
+    \\    b = raw.y;
+    \\  }
+    \\  const uint w0 = exl3_fc_funnel(a, b, s);
+    \\  if (sh1 + 16u <= 32u) {
+    \\    const uint c0 = (sh1 == 16u) ? (w0 >> 16u) : extract_bits(w0, sh1 & 15u, 16u);
+    \\    return uint4(c0, extract_bits(w0, sh3 & 15u, 16u), extract_bits(w0, sh5 & 15u, 16u), w0 & 0xFFFFu);
+    \\  }
+    \\  const uint low = W & (0u - W);
+    \\  const bool full = (sh1 + 16u > 32u + (low < 32u ? low : 32u));
+    \\  uint c0;
+    \\  if (full) {
+    \\    const uint prior = simd_shuffle_rotate_up(w0, 1u);
+    \\    c0 = (w0 >> sh1) | (extract_bits(prior, 0u, (16u - W + sh1) & 31u) << ((W - sh1) & 31u));
+    \\  } else {
+    \\    c0 = ((w0 >> sh1) | ((b >> s) << ((32u - sh1) & 31u))) & 0xFFFFu;
+    \\  }
+    \\  const uint c1 = (sh3 == 16u) ? (w0 >> 16u) : extract_bits(w0, sh3 & 15u, 16u);
+    \\  return uint4(c0, c1, extract_bits(w0, sh5 & 15u, 16u), w0 & 0xFFFFu);
+    \\}
+    \\template<bool Exact = false>
+    \\__attribute__((always_inline)) static inline void exl3_p1_stream_mac2_fc(uint N, uint cw16, float2 xv, thread float &acc) {
+    \\  if constexpr (Exact) {
+    \\    #pragma clang fp reassociate(off)
+    \\    const float2 v = exl3_decode2_fc(uint2(0u, cw16), N);
+    \\    acc = fma(xv.y, v.y, fma(xv.x, v.x, acc));
+    \\  } else {
+    \\    const float2 v = exl3_decode2_fc(uint2(0u, cw16), N);
+    \\    acc = fma(xv.y, v.y, fma(xv.x, v.x, acc));
+    \\  }
+    \\}
+    \\template<bool Exact = false>
+    \\__attribute__((always_inline)) static inline void exl3_p1_stream_mac8_fc(uint N, uint4 c16, float4 xv, thread float &lo, thread float &hi) {
+    \\  exl3_p1_stream_mac2_fc<Exact>(N, c16.x, xv.xy, lo);
+    \\  exl3_p1_stream_mac2_fc<Exact>(N, c16.y, xv.zw, lo);
+    \\  exl3_p1_stream_mac2_fc<Exact>(N, c16.z, xv.xy, hi);
+    \\  exl3_p1_stream_mac2_fc<Exact>(N, c16.w, xv.zw, hi);
+    \\}
+    \\template<bool Exact = false>
+    \\__attribute__((always_inline)) static inline void exl3_p1_pi_mac2_fc(uint N, uint cw16, float2 xv, thread float2 &acc) {
+    \\  if constexpr (Exact) {
+    \\    #pragma clang fp reassociate(off)
+    \\    const float2 v = exl3_decode2_fc(uint2(0u, cw16), N);
+    \\    acc = fma(xv, v, acc);
+    \\  } else {
+    \\    const float2 v = exl3_decode2_fc(uint2(0u, cw16), N);
+    \\    acc = fma(xv, v, acc);
+    \\  }
+    \\}
+    \\template<bool Exact = false>
+    \\__attribute__((always_inline)) static inline void exl3_p1_pi_mac8_fc(uint N, uint4 c16, float4 xv, thread float2 &lo, thread float2 &hi) {
+    \\  exl3_p1_pi_mac2_fc<Exact>(N, c16.x, xv.xy, lo);
+    \\  exl3_p1_pi_mac2_fc<Exact>(N, c16.y, xv.zw, lo);
+    \\  exl3_p1_pi_mac2_fc<Exact>(N, c16.z, xv.xy, hi);
+    \\  exl3_p1_pi_mac2_fc<Exact>(N, c16.w, xv.zw, hi);
+    \\}
+    \\__attribute__((always_inline)) static inline void exl3_p1_decode_w4_fc(uint N, uint4 c16, thread float2 (&w)[4]) {
+    \\  w[0] = exl3_decode2_fc(uint2(0u, c16.x), N);
+    \\  w[1] = exl3_decode2_fc(uint2(0u, c16.y), N);
+    \\  w[2] = exl3_decode2_fc(uint2(0u, c16.z), N);
+    \\  w[3] = exl3_decode2_fc(uint2(0u, c16.w), N);
     \\}
     \\
 ;
@@ -1168,6 +1294,7 @@ pub fn fcLaneRewrites(a: std.mem.Allocator, base: []u8) ![]u8 {
     s = try replaceOptAlloc(a, s, "exl3_p2_load<N>(", "exl3_p2_load_fc(N, ");
     s = try replaceOptAlloc(a, s, "exl3_p2_finish<N>(", "exl3_p2_finish_fc(N, ");
     s = try replaceOptAlloc(a, s, "if constexpr (exl3_use_p2(N))", "if (exl3_use_p2(N))");
+    s = try replaceOptAlloc(a, s, "if constexpr (exl3_use_p1_4grp(N))", "if (exl3_use_p1_4grp(N))");
     s = try replaceOptAlloc(a, s, "exl3_lane_word(", "exl3_lane_word_fc(N, ");
     return s;
 }
@@ -1181,6 +1308,19 @@ pub fn fcSingleRateNhw(a: std.mem.Allocator, base: []const u8) ![]u8 {
     s = try replaceOptAlloc(a, s, "constexpr uint PACKED_W = N / 2u;", "const uint PACKED_W = N / 2u;");
     s = try replaceOptAlloc(a, s, "constexpr uint sh[8] = ", "const uint sh[8] = ");
     s = try fcLaneRewrites(a, s);
+    s = try replaceOptAlloc(a, s, "exl3_p1_load<N>(", "exl3_p1_load_fc(N, ");
+    s = try replaceOptAlloc(a, s, "exl3_p1_decode4<N>(", "exl3_p1_decode4_fc(N, ");
+    s = try replaceOptAlloc(a, s, "exl3_p1_stream_mac8<N, true>(", "exl3_p1_stream_mac8_fc<true>(N, ");
+    s = try replaceOptAlloc(a, s, "exl3_p1_stream_mac8<N,true>(", "exl3_p1_stream_mac8_fc<true>(N, ");
+    s = try replaceOptAlloc(a, s, "exl3_p1_stream_mac8<N, false>(", "exl3_p1_stream_mac8_fc<false>(N, ");
+    s = try replaceOptAlloc(a, s, "exl3_p1_stream_mac8<N,false>(", "exl3_p1_stream_mac8_fc<false>(N, ");
+    s = try replaceOptAlloc(a, s, "exl3_p1_stream_mac8<N>(", "exl3_p1_stream_mac8_fc<false>(N, ");
+    s = try replaceOptAlloc(a, s, "exl3_p1_pi_mac8<N, true>(", "exl3_p1_pi_mac8_fc<true>(N, ");
+    s = try replaceOptAlloc(a, s, "exl3_p1_pi_mac8<N,true>(", "exl3_p1_pi_mac8_fc<true>(N, ");
+    s = try replaceOptAlloc(a, s, "exl3_p1_pi_mac8<N, false>(", "exl3_p1_pi_mac8_fc<false>(N, ");
+    s = try replaceOptAlloc(a, s, "exl3_p1_pi_mac8<N,false>(", "exl3_p1_pi_mac8_fc<false>(N, ");
+    s = try replaceOptAlloc(a, s, "exl3_p1_pi_mac8<N>(", "exl3_p1_pi_mac8_fc<false>(N, ");
+    s = try replaceOptAlloc(a, s, "exl3_p1_decode_w4<N>(", "exl3_p1_decode_w4_fc(N, ");
     s = try replaceOptAlloc(a, s, "smat_group<N>(", "smat_group_fc<false>(N, ");
     s = try replaceOptAlloc(a, s, "nax_wfrag_k<N, true>(", "nax_wfrag_fc<true>(N, ");
     s = try replaceOptAlloc(a, s, "nax_wfrag_k<N>(", "nax_wfrag_fc<false>(N, ");

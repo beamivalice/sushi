@@ -91,6 +91,145 @@ pub const WINDOW_MACROS =
     \\
 ;
 
+/// Reusable PAIR1 4-group (`G1..G4`) M=1 loader, decoder, and MAC helpers (`N = 24..64` step 2, w16).
+/// Shared verbatim by JIT (`HELPERS_TAIL`) and AOT `mixed_rate` (`metallib_exl3_common.zig`).
+/// Guarded with `if constexpr (N >= 24u && N <= 64u && (N & 1u) == 0u)` so out-of-range rates in
+/// mixed-rate switches (`N = 16..22, 72..128`) instantiate cleanly with zero warnings.
+pub const P1_4GRP_TEMPLATE_HELPERS: [:0]const u8 =
+    \\template<uint N>
+    \\__attribute__((always_inline)) static inline uint2 exl3_p1_load(const device uint *words, uint lane) {
+    \\  if constexpr (N >= 24u && N <= 64u && (N & 1u) == 0u) {
+    \\    constexpr uint W = N / 2u;
+    \\    if constexpr (N == 32u) {
+    \\      return uint2(((const device ushort *)words)[lane ^ 1u], 0u);
+    \\    } else if constexpr (N == 64u) {
+    \\      return uint2(words[lane], words[(lane + 31u) & 31u]);
+    \\    } else if constexpr (N <= 44u) {
+    \\      const uint end = W * lane + W;
+    \\      const uint last = (end - 1u) >> 5u;
+    \\      return uint2(*(const device packed_uint2 *)(words + (last == 0u ? 0u : last - 1u)));
+    \\    } else {
+    \\      const uint end = W * lane + W;
+    \\      const uint last = (end - 1u) >> 5u;
+    \\      const uint prev = (last == 0u) ? (W - 1u) : (last - 1u);
+    \\      return uint2(words[last], words[prev]);
+    \\    }
+    \\  } else {
+    \\    return uint2(0u);
+    \\  }
+    \\}
+    \\template<uint N>
+    \\__attribute__((always_inline)) static inline uint4 exl3_p1_decode4(uint2 raw, uint lane) {
+    \\  if constexpr (N >= 24u && N <= 64u && (N & 1u) == 0u) {
+    \\    constexpr uint W = N / 2u;
+    \\    constexpr uint sh1 = exl3_lane_sh(N, 1u);
+    \\    constexpr uint sh3 = exl3_lane_sh(N, 3u);
+    \\    constexpr uint sh5 = exl3_lane_sh(N, 5u);
+    \\    constexpr uint low = W & (0u - W);
+    \\    constexpr bool pk1 = (sh1 + 16u <= 32u);
+    \\    constexpr bool full = (sh1 + 16u > 32u + (low < 32u ? low : 32u));
+    \\    if constexpr (N == 32u) {
+    \\      const uint a = raw.x;
+    \\      const uint v = (simd_shuffle_rotate_up(a, 1u) << 16u) | a;
+    \\      return uint4(extract_bits(v, 12u, 16u), extract_bits(v, 8u, 16u), extract_bits(v, 4u, 16u), a);
+    \\    } else if constexpr (N == 64u) {
+    \\      const uint curr = raw.x;
+    \\      const uint prev = raw.y;
+    \\      return uint4(((prev << 8u) | (curr >> 24u)) & 0xFFFFu, curr >> 16u, extract_bits(curr, 8u, 16u), curr & 0xFFFFu);
+    \\    } else {
+    \\      const uint end = W * lane + W;
+    \\      const uint s = (0u - end) & 31u;
+    \\      uint a, b;
+    \\      if constexpr (N <= 44u) {
+    \\        const uint last = (end - 1u) >> 5u;
+    \\        const uint wrap = simd_broadcast(raw.y, 31u);
+    \\        a = (last == 0u) ? raw.x : raw.y;
+    \\        b = (last == 0u) ? wrap : raw.x;
+    \\      } else {
+    \\        a = raw.x;
+    \\        b = raw.y;
+    \\      }
+    \\      const uint w0 = uint((((ulong)b << 32u) | (ulong)a) >> s);
+    \\      if constexpr (pk1) {
+    \\        uint c0;
+    \\        if constexpr (sh1 == 16u) c0 = w0 >> 16u;
+    \\        else c0 = extract_bits(w0, sh1, 16u);
+    \\        return uint4(c0, extract_bits(w0, sh3, 16u), extract_bits(w0, sh5, 16u), w0 & 0xFFFFu);
+    \\      } else {
+    \\        uint c0;
+    \\        if constexpr (full) {
+    \\          const uint prior = simd_shuffle_rotate_up(w0, 1u);
+    \\          c0 = (w0 >> sh1) | (extract_bits(prior, 0u, 16u - W + sh1) << (W - sh1));
+    \\        } else {
+    \\          c0 = ((w0 >> sh1) | ((b >> s) << (32u - sh1))) & 0xFFFFu;
+    \\        }
+    \\        uint c1;
+    \\        if constexpr (sh3 == 16u) c1 = w0 >> 16u;
+    \\        else c1 = extract_bits(w0, sh3, 16u);
+    \\        return uint4(c0, c1, extract_bits(w0, sh5, 16u), w0 & 0xFFFFu);
+    \\      }
+    \\    }
+    \\  } else {
+    \\    return uint4(0u);
+    \\  }
+    \\}
+    \\template<uint N, bool Exact = false>
+    \\__attribute__((always_inline)) static inline void exl3_p1_stream_mac2(uint cw16, float2 xv, thread float &acc) {
+    \\  if constexpr (Exact) {
+    \\    #pragma clang fp reassociate(off)
+    \\    const float2 v = exl3_decode2(uint2(0u, cw16));
+    \\    acc = fma(xv.y, v.y, fma(xv.x, v.x, acc));
+    \\  } else {
+    \\    const float2 v = exl3_decode2(uint2(0u, cw16));
+    \\    acc = fma(xv.y, v.y, fma(xv.x, v.x, acc));
+    \\  }
+    \\}
+    \\template<uint N, bool Exact = false>
+    \\__attribute__((always_inline)) static inline void exl3_p1_stream_mac8(uint4 c16, float4 xv, thread float &lo, thread float &hi) {
+    \\  if constexpr (N >= 24u && N <= 64u && (N & 1u) == 0u) {
+    \\    exl3_p1_stream_mac2<N, Exact>(c16.x, xv.xy, lo);
+    \\    exl3_p1_stream_mac2<N, Exact>(c16.y, xv.zw, lo);
+    \\    exl3_p1_stream_mac2<N, Exact>(c16.z, xv.xy, hi);
+    \\    exl3_p1_stream_mac2<N, Exact>(c16.w, xv.zw, hi);
+    \\  }
+    \\}
+    \\template<uint N, bool Exact = false>
+    \\__attribute__((always_inline)) static inline void exl3_p1_pi_mac2(uint cw16, float2 xv, thread float2 &acc) {
+    \\  if constexpr (Exact) {
+    \\    #pragma clang fp reassociate(off)
+    \\    const float2 v = exl3_decode2(uint2(0u, cw16));
+    \\    acc = fma(xv, v, acc);
+    \\  } else {
+    \\    const float2 v = exl3_decode2(uint2(0u, cw16));
+    \\    acc = fma(xv, v, acc);
+    \\  }
+    \\}
+    \\template<uint N, bool Exact = false>
+    \\__attribute__((always_inline)) static inline void exl3_p1_pi_mac8(uint4 c16, float4 xv, thread float2 &lo, thread float2 &hi) {
+    \\  if constexpr (N >= 24u && N <= 64u && (N & 1u) == 0u) {
+    \\    exl3_p1_pi_mac2<N, Exact>(c16.x, xv.xy, lo);
+    \\    exl3_p1_pi_mac2<N, Exact>(c16.y, xv.zw, lo);
+    \\    exl3_p1_pi_mac2<N, Exact>(c16.z, xv.xy, hi);
+    \\    exl3_p1_pi_mac2<N, Exact>(c16.w, xv.zw, hi);
+    \\  }
+    \\}
+    \\template<uint N>
+    \\__attribute__((always_inline)) static inline void exl3_p1_decode_w4(uint4 c16, thread float2 (&w)[4]) {
+    \\  if constexpr (N >= 24u && N <= 64u && (N & 1u) == 0u) {
+    \\    w[0] = exl3_decode2(uint2(0u, c16.x));
+    \\    w[1] = exl3_decode2(uint2(0u, c16.y));
+    \\    w[2] = exl3_decode2(uint2(0u, c16.z));
+    \\    w[3] = exl3_decode2(uint2(0u, c16.w));
+    \\  } else {
+    \\    w[0] = float2(0.0f);
+    \\    w[1] = float2(0.0f);
+    \\    w[2] = float2(0.0f);
+    \\    w[3] = float2(0.0f);
+    \\  }
+    \\}
+    \\
+;
+
 pub const HELPERS_TAIL: [:0]const u8 =
     \\// Eight weights span N/2 whole bits, so weight j of an eight-weight group
     \\// ends exl3_end(N, j) bits past the group's first bit.
@@ -210,8 +349,16 @@ pub const HELPERS_TAIL: [:0]const u8 =
     \\    : (exl3_lane_sh(N, 0u) + EXL3_WIDTH_N(N) <= 32u ? 1u : 0u);
     \\}
     \\template<uint N> using exl3_lane_bits = typename exl3_lane_type<(exl3_lane_sh(N, 0u) + EXL3_WIDTH_N(N) > 64u), false, exl3_pair_kind(N)>::type;
-    \\__attribute__((always_inline)) static inline uint exl3_lane_word_impl(uint N, uint bits, uint sh) { return bits >> sh; }
+    \\__attribute__((always_inline)) static inline uint exl3_lane_word_impl(uint N, uint bits, uint sh) {
+    \\  if (EXL3_LANE_FIRST == 1u && EXL3_WIDTH_N(N) == 16u && __builtin_constant_p(sh) && sh < 16u) {
+    \\    return sh == 0u ? (bits & 0xFFFFu) : extract_bits(bits, sh, 16u);
+    \\  }
+    \\  return bits >> sh;
+    \\}
     \\__attribute__((always_inline)) static inline uint exl3_lane_word_impl(uint N, uint2 bits, uint sh) {
+    \\  if (EXL3_LANE_FIRST == 1u && EXL3_WIDTH_N(N) == 16u && __builtin_constant_p(sh) && sh <= 16u) {
+    \\    return sh == 0u ? (bits.x & 0xFFFFu) : (sh == 16u ? (bits.x >> 16u) : extract_bits(bits.x, sh, 16u));
+    \\  }
     \\  return sh <= 32u - EXL3_WIDTH_N(N) ? (bits.x >> sh) : uint(as_type<ulong>(bits) >> sh);
     \\}
     \\__attribute__((always_inline)) static inline uint exl3_lane_word_impl(uint N, ulong bits, uint sh) { return uint(bits >> sh); }
@@ -220,7 +367,10 @@ pub const HELPERS_TAIL: [:0]const u8 =
     \\}
     \\#define exl3_lane_word(bits, sh) exl3_lane_word_impl(N, bits, sh)
     \\static inline constexpr bool exl3_use_p2(uint N) {
-    \\  return EXL3_LANE_FIRST == 1u && N >= 24u && N <= 48u;
+    \\  return EXL3_LANE_FIRST == 1u && N >= 24u && N <= 44u && N != 32u;
+    \\}
+    \\static inline constexpr bool exl3_use_p1_4grp(uint N) {
+    \\  return EXL3_LANE_FIRST == 1u && EXL3_WIDTH_N(N) == 16u && N >= 24u && N <= 64u && (N & 1u) == 0u;
     \\}
     \\template<uint N>
     \\__attribute__((always_inline)) static inline uint2 exl3_p2_load(const device uint *words, uint lane) {
@@ -262,6 +412,16 @@ pub const HELPERS_TAIL: [:0]const u8 =
     \\  constexpr bool full = wide
     \\    ? (exl3_lane_sh(N, EXL3_LANE_FIRST) + EXL3_WIDTH_N(N) > 64u + (low < 32u ? low : 32u))
     \\    : (exl3_lane_sh(N, EXL3_LANE_FIRST) + EXL3_WIDTH_N(N) > 32u + (low < 32u ? low : 32u));
+    \\  if constexpr (EXL3_LANE_FIRST == 1u && N == 32u && pk == 1u) {
+    \\    const uint a = ((const device ushort *)words)[lane ^ 1u];
+    \\    return (simd_shuffle_rotate_up(a, 1u) << 16u) | a;
+    \\  }
+    \\  if constexpr (EXL3_LANE_FIRST == 1u && N == 64u && pk == 2u) {
+    \\    return uint2(words[lane], words[(lane + 31u) & 31u]);
+    \\  }
+    \\  if constexpr (exl3_use_p2(N)) {
+    \\    return exl3_p2_finish<N>(exl3_p2_load<N>(words, lane), lane);
+    \\  }
     \\  const uint end = W * lane + W;
     \\  // Whenever a PAIR1 lane needs a third word and W < 32, the W bits under its 32-bit window are
     \\  // the high W bits of the preceding lane's window, so a shuffle stands in for the third load and
@@ -273,6 +433,8 @@ pub const HELPERS_TAIL: [:0]const u8 =
     \\  }
     \\  return exl3_lane_type<wide, full, pk>::read(words, end, W, full);
     \\}
+    \\
+++ P1_4GRP_TEMPLATE_HELPERS ++
     \\// Weight t's codeword is the window ending at floor((t+1)*K), with
     \\// K = N/16; the pair (t0, t0+1) shares one 32-bit funnel read.
     \\struct exl3_win { uint i0; uint i1; uint sh; uint fresh; };
@@ -1613,5 +1775,134 @@ test "exl3 CfgCache: linear and open-addressed modes match LRU lookup, overwrite
         cache.put(k_last, repl);
         try t.expectEqual(@as(usize, cap), cache.len);
         try t.expectEqual(repl.ctx, cache.get(k_last).?.ctx);
+    }
+}
+
+test "exl3 PAIR1 4-group helpers and p2<=44 cutoff are emitted in codebookHelpers and codebookHeader" {
+    const t = std.testing;
+    const comptime_hdr = comptime codebookHelpers(.pair1, .w16);
+    try t.expect(std.mem.indexOf(u8, comptime_hdr, "N >= 24u && N <= 44u && N != 32u") != null);
+    try t.expect(std.mem.indexOf(u8, comptime_hdr, "exl3_use_p1_4grp(uint N)") != null);
+    inline for (.{
+        "exl3_p1_load(",
+        "exl3_p1_decode4(",
+        "exl3_p1_stream_mac8(",
+        "exl3_p1_pi_mac8(",
+        "exl3_p1_decode_w4(",
+    }) |needle| {
+        try t.expect(std.mem.indexOf(u8, comptime_hdr, needle) != null);
+    }
+    const rt_hdr = try codebookHeader(t.allocator, .{ .codebook = .pair1, .window = .w16 }, false, "", "");
+    defer t.allocator.free(rt_hdr);
+    try t.expectEqualStrings(comptime_hdr, rt_hdr);
+}
+
+test "exl3 PAIR1 4-group helpers match host decodePair across all 21 rates" {
+    const t = std.testing;
+    const s = mlx.gpuStream();
+    if (!mlx.streamIsGpu(s)) return error.SkipZigTest;
+
+    const source = comptime blk: {
+        @setEvalBranchQuota(5_000_000);
+        var buf: [:0]const u8 =
+            \\const uint lane = thread_position_in_grid.x % 32u;
+            \\const uint tile = thread_position_in_grid.x / 32u;
+            \\const uint row = thread_position_in_grid.y;
+            \\device uint *dst = result + row * (16u * 256u) + tile * 256u + lane * 8u;
+            \\device uint *mac_err = errs + row * (16u * 32u) + tile * 32u + lane;
+            \\uint bad = 0u;
+            \\const float4 xv = float4(0.5f, -0.25f, 0.75f, -0.125f);
+            \\switch (row) {
+            \\
+        ;
+        for (0..21) |row| {
+            const n = 24 + 2 * row;
+            buf = buf ++ std.fmt.comptimePrint(
+                \\  case {d}u: {{
+                \\    constexpr uint N = {d}u;
+                \\    const device uint *words = (const device uint *)trellis + tile * (N / 2u);
+                \\    const uint2 raw = exl3_p1_load<N>(words, lane);
+                \\    const uint4 c16 = exl3_p1_decode4<N>(raw, lane);
+                \\    float2 w4[4];
+                \\    exl3_p1_decode_w4<N>(c16, w4);
+                \\    for (uint p = 0u; p < 4u; p++) {{
+                \\      dst[2u * p] = as_type<ushort>(half(exl3_out(w4[p].x)));
+                \\      dst[2u * p + 1u] = as_type<ushort>(half(exl3_out(w4[p].y)));
+                \\    }}
+                \\    float slo = 0.0f, shi = 0.0f;
+                \\    exl3_p1_stream_mac8<N, true>(c16, xv, slo, shi);
+                \\    float ref_lo = fma(xv.w, w4[1].y, fma(xv.z, w4[1].x, fma(xv.y, w4[0].y, fma(xv.x, w4[0].x, 0.0f))));
+                \\    float ref_hi = fma(xv.w, w4[3].y, fma(xv.z, w4[3].x, fma(xv.y, w4[2].y, fma(xv.x, w4[2].x, 0.0f))));
+                \\    if (as_type<uint>(slo) != as_type<uint>(ref_lo) || as_type<uint>(shi) != as_type<uint>(ref_hi)) bad++;
+                \\    float2 plo = 0.0f, phi = 0.0f;
+                \\    exl3_p1_pi_mac8<N, true>(c16, xv, plo, phi);
+                \\    float2 ref_plo = fma(xv.zw, w4[1], fma(xv.xy, w4[0], float2(0.0f)));
+                \\    float2 ref_phi = fma(xv.zw, w4[3], fma(xv.xy, w4[2], float2(0.0f)));
+                \\    if (as_type<uint>(plo.x) != as_type<uint>(ref_plo.x) || as_type<uint>(plo.y) != as_type<uint>(ref_plo.y) ||
+                \\        as_type<uint>(phi.x) != as_type<uint>(ref_phi.x) || as_type<uint>(phi.y) != as_type<uint>(ref_phi.y)) bad++;
+                \\    const auto lb = exl3_lane<N>(words, lane);
+                \\    const uint4 lcw = uint4(
+                \\      exl3_lane_word(lb, exl3_lane_sh(N, 1u)) & 0xFFFFu,
+                \\      exl3_lane_word(lb, exl3_lane_sh(N, 3u)) & 0xFFFFu,
+                \\      exl3_lane_word(lb, exl3_lane_sh(N, 5u)) & 0xFFFFu,
+                \\      exl3_lane_word(lb, exl3_lane_sh(N, 7u)) & 0xFFFFu);
+                \\    if (any(lcw != c16)) bad++;
+                \\    break;
+                \\  }}
+                \\
+            , .{ row, n });
+        }
+        break :blk buf ++ "}\n*mac_err = bad;\n";
+    };
+
+    var slot: ?mlx.mlx_fast_metal_kernel = null;
+    const k = try kernels.getNamedKernel(&slot, "exl3_pair1_4grp_all21", &.{"trellis"}, &.{ "result", "errs" }, source, comptime codebookHelpers(.pair1, .w16));
+    defer _ = mlx.mlx_fast_metal_kernel_free(k);
+
+    const trellis_data = try t.allocator.alloc(u16, 16 * 64);
+    defer t.allocator.free(trellis_data);
+    var prng = std.Random.DefaultPrng.init(0x50414952);
+    for (trellis_data) |*v| v.* = prng.random().int(u16);
+    const tr = mlx.mlx_array_new_data(trellis_data.ptr, &.{ 16, 64 }, 2, .uint16);
+    defer _ = mlx.mlx_array_free(tr);
+
+    const cfg = mlx.mlx_fast_metal_kernel_config_new();
+    defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &.{ 21, 16, 256 }, 3, .uint32));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &.{ 21, 16, 32 }, 3, .uint32));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, 128, 1, 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, 16 * 32, 21, 1));
+    const inputs = mlx.mlx_vector_array_new_data(&.{tr}, 1);
+    defer _ = mlx.mlx_vector_array_free(inputs);
+    var outputs = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(outputs);
+    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&outputs, k, inputs, cfg, s));
+    try mlx.check(mlx.mlx_eval(outputs));
+
+    var res = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(res);
+    try mlx.check(mlx.mlx_vector_array_get(&res, outputs, 0));
+    const got = mlx.mlx_array_data_uint32(res) orelse return error.U32Unreadable;
+
+    var err_arr = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(err_arr);
+    try mlx.check(mlx.mlx_vector_array_get(&err_arr, outputs, 1));
+    const got_err = mlx.mlx_array_data_uint32(err_arr) orelse return error.U32Unreadable;
+    for (0..21 * 16 * 32) |i| try t.expectEqual(@as(u32, 0), got_err[i]);
+
+    for (0..21) |row| {
+        const n: u32 = @intCast(24 + 2 * row);
+        const pair = exl3.pair1Pair(.{ .n = n }).?;
+        for (0..16) |tile| {
+            var codes: [256]u16 = undefined;
+            exl3.unpackTile(trellis_data[tile * n ..][0..n], .{ .n = n }, &codes);
+            for (0..32) |lane| {
+                for (0..8) |j| {
+                    const weight = lane * 8 + j;
+                    const want = exl3.decodePair(codes[weight | 1], pair)[weight & 1];
+                    try t.expectEqual(@as(u32, want), got[row * (16 * 256) + tile * 256 + weight]);
+                }
+            }
+        }
     }
 }

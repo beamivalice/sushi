@@ -64,7 +64,10 @@ Key policy constants and rules:
   generations (excluding `_snax`/`_smat`).
 - **Shared NAX / SMAT:** `.ungated_fused` requires `isWidePreparedGeometry` (`hidden == 5120`, `inter >= 512`,
   `inter % 128 == 0`, guarding TP4 `576` and sub-512 slices). `sharedNaxActive` runs `1..16` rows on `.matrix_g17`;
-  non-NAX uses `sharedSmatActive` at `9..16` rows.
+  non-NAX uses `sharedSmatActive` at `9..16` rows. On `Class.d` + `shared_nax` + `tile_major` with `group <= 2` and
+  `isWideSgsGeometry` (`5120×2304` or TP2 `5120×1152`), `decodePolicy` selects wide-SG prepared decode (`pair_sgs = 16`,
+  `pair_nsplit = 1`, `down_sgs = 6`; `NSG in {4, 6, 8, 16}` with barrier-free Part-B `sg >= 4u` guard); `group = 4`
+  (`wide_snax`) and narrower shapes remain on `NSG = 4`, `NSPLIT = 2`.
 - **Sorted NAX redirect (`routedNaxPrefillOn` / `routedNaxI8PrefillOn`):**
   - BF16 NAX (`routedNaxPrefillOn`): `rows >= 9` (`9..16` for `.ungated_fused`, `9..192` for `.none`),
     `nslots >= 96`, 128-aligned `(hidden, inter)`, `1..512` experts, no exactness overrides. On `Class.d` (M5 Ultra)
@@ -92,8 +95,11 @@ Key policy constants and rules:
   `[16, 128]` (K1..K8) admits. Every reader, template (`NHW`), and cache key indexes by `n`; printed rates show `K`.
 - **Funnel readers:** compile-time bit offsets/shifts from `n` serve every admitted rate (checked by guard tests):
   - *Decode GEMV lane:* 64 bits ending at the lane's last bit, reading a third word unconditionally when a codeword can
-    straddle it (`n = 42..62` except `48`) via two 32-bit funnels (never a lane branch or 64-bit OR-shift). PAIR1 at
-    `n = 56` (K3.5) shuffles the preceding lane's bits instead.
+    straddle it (`n = 42..62` except `48`) via two 32-bit funnels (never a lane branch or 64-bit OR-shift). PAIR1 W16
+    (`exl3_use_p1_4grp`, `n = 24..64`) uses a 4-group split loader (`exl3_p1_load`/`exl3_p1_decode4`): `n = 32`
+    `ushort[lane^1]` + `rotate_up`, `n = 24..44 != 32` `packed_uint2` (`exl3_use_p2` cutoff `<= 44`), `n = 46..62`
+    2-scalar + `rotate_up` + unmasked `c0`, and `n = 64` zero-shuffle 2-scalar, with constant-offset `extract_bits`,
+    4-load-first hoisting, single-`if` tails, and a bank-free coalesced `PLANE` epilogue (`SGS > 4` uses `block2`).
   - *simdgroup-matrix group:* 1–2 32-bit funnels split at the widest weight whose first codeword still fits.
   - *NAX fragment:* 1 funnel per weight quad (`> n50` reads 64 bits from 3 words; `nax_win2` uses two 32-bit funnels
     below `n64`; `n80` builds 4 pairs from 4 adjacent words via `nax_k5_frag`). PAIR1 at every 4-multiple rate
@@ -175,7 +181,7 @@ Moved to [glm5-clamped-experts](glm5-clamped-experts.md).
     (`FC_I41`) as `256 + L` (Step-5 at `L = 7`, `signedClampLimit(.post_silu)`). Non-whole limits refuse
     (`SwigluLimitNotWhole`); out-of-range limits fail (`InvalidExl3Clamp`); distinct limits per process cap at 8.
 - **Ruled out for decode GEMVs:** 4/8 tiles per TG, software prefetch, 2 simdgroups, threadgroup LUTs, 24-bit multiply
-  splits, `half2` input reads, bitfield extracts.
+  splits, `half2` input reads, dynamic-offset bitfield extracts, `for` tail loops.
 - **Memory safety:** shared-expert adds must release the consumed routed output immediately; owned-copy hidden captures
   at chunk boundaries; drop kernel configs on error paths.
 
@@ -186,6 +192,7 @@ Moved to [glm5-clamped-experts](glm5-clamped-experts.md).
   padded rows.
 - `SUSHI_EXL3_INT8_MOE=0`, `SUSHI_EXL3_INT8_PREFILL=0`: disable INT8 NAX MoE / dense prefill.
 - `SUSHI_EXL3_ROUTED_NAX_OFF=1`: force routed narrow/verify batches back to SIMD decode.
+- `SUSHI_EXL3_PAIR_NSG`, `SUSHI_EXL3_DOWN_NSG`, `SUSHI_EXL3_PAIR_NSPLIT`: override prepared `NSG` (`4`/`6`/`8`/`16`) and pair K-splits (`rate_groups.zig`).
 - `SUSHI_EXL3_STAGE_PROFILE`, `SUSHI_EXL3_UNION_HIST`, `SUSHI_EXL3_SWIGLU_MAXABS`, `SUSHI_EXL3_PARITY_TRACE`:
   diagnostics (`sushi-ubench run shared.exl3_prefill_gemm --opt counts=<file>` replays `[exl3-counts]` logs).
 
