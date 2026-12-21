@@ -852,7 +852,7 @@ pub fn runBatchedDecodeTickInner(sch: *Scheduler, active: []*Slot) !?*Slot {
         };
         gen.advanceStep(1);
         // The tick forwarded `emit` and nothing past it: the trunk stands right behind the committed tokens.
-        if (gen.end_point_armed) gen.trunk_stands_at = gen.ctx.moe_seq_offset.*;
+        if (gen.end_point_armed) gen.trunk_stands_at = if (arm.moe_positions) gen.ctx.moe_seq_offset.* else gen.ctx.cache.step;
         var target = slot.sinkTarget();
         if (applyEmitOutcome(sch, slot, token_sink.emitBatchedRow(&target, gen, emit, sampled))) continue;
     }

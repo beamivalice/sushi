@@ -660,6 +660,7 @@ pub fn Rounds(comptime A: type) type {
             errdefer allocator.free(tokens);
             if (constraint) |c| for (tokens, self.generated_ids.items.len..) |t, index| try drafterObserve(self, c, index, t);
             try self.generated_ids.appendSlice(allocator, tokens);
+            if (self.end_point_armed) self.trunk_stands_at = self.ctx.cache.step;
             self.consecutive_pad = spec_commit_core.advanceConsecutivePad(self.consecutive_pad, tokens[1..]);
             self.advanceStep(@intCast(n_commit));
             self.next_token_id = pending;
@@ -766,6 +767,7 @@ pub fn Rounds(comptime A: type) type {
             const tokens = try allocator.dupe(u32, ids[0..n_commit]);
             errdefer allocator.free(tokens);
             try self.generated_ids.appendSlice(allocator, tokens);
+            if (self.end_point_armed) self.trunk_stands_at = self.ctx.cache.step;
             self.consecutive_pad = spec_commit_core.advanceConsecutivePad(self.consecutive_pad, tokens[1..]);
             self.advanceStep(@intCast(n_commit));
             self.next_token_id = verdict.pending;

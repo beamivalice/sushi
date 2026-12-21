@@ -757,6 +757,22 @@ pub fn armThoughtPoint(slot: *Slot, gen: *Generator, tier_takes_points: bool) vo
     }
 }
 
+/// The arch's own decode-end restore point after prefill.
+pub fn armDecodeEndPoint(slot: *Slot, gen: *Generator, checkpoints_on: bool) void {
+    const tag = tagOfSlot(slot) orelse return;
+    switch (tag) {
+        inline else => |t| if (comptime has(t, "armDecodeEndPoint")) S(t).armDecodeEndPoint(slot, gen, checkpoints_on),
+    }
+}
+
+/// Captures the arch's own decode-end restore point before commit; null falls through to the shared SSM handover.
+pub fn takeDecodeEndPoint(slot: *Slot, hc: *pc.HotPrefixCache, gen: *Generator) ?@import("../mtp_plan.zig").EndPoint {
+    const tag = tagOfSlot(slot) orelse return null;
+    return switch (tag) {
+        inline else => |t| if (comptime has(t, "takeDecodeEndPoint")) S(t).takeDecodeEndPoint(slot, hc, gen) else null,
+    };
+}
+
 /// A speculative block was published.
 pub fn afterSpecBlock(slot: *Slot, gen: *Generator, block: []const u32) void {
     const tag = tagOfSlot(slot) orelse return;
@@ -801,7 +817,7 @@ const known_hooks = [_][]const u8{
     "readyToBatch",       "coolerRows",           "sampleJoinedRows",                "observeBatchedTick",        "batchedForward",       "rowsForward",      "plannerObservesPlainRows", "tickClass",
     "mtpGroupable",       "initRequest",          "checkKvQuant",                    "coldLoadBill",              "modelStateBytes",      "parkedStateBytes", "releaseParked",            "commitsAtCull",
     "prepareCommit",      "publishLive",          "commitOwn",                       "cancelledNeedsCheckpoints", "handoffHistory",       "mtpHeadCommit",    "restoreTarget",            "restoreEnd",
-    "writeThrough",       "nativeDflashArmed",    "thoughtGrid",                     "armThoughtPoint",           "afterSpecBlock",       "endRequest",       "resetForRetry",            "flushResident",
+    "writeThrough",       "nativeDflashArmed",    "thoughtGrid",                     "armThoughtPoint",           "armDecodeEndPoint",    "takeDecodeEndPoint", "afterSpecBlock",       "endRequest",       "resetForRetry",            "flushResident",
     "logCheckpointsKept", "prepare_commit_label", "cancelled_entry_label",           "rows_company_min",          "joined_rows_min",      "parkState",        "parkedBesideLive",         "restorePause",
     "restoreResume",      "allowsHostedNarrow",   "single_request_streamed_one_row", "packedPrefillEligible", "packedMaxTokens", "forwardPrefillRows",
 };
