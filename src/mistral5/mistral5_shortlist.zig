@@ -579,6 +579,70 @@ fn pickRows(scores: A, ids: ?A, vocab: u32, out: []Pick) !void {
     for (out, tokens, conf) |*p, id, c| p.* = .{ .id = id, .conf = c };
 }
 
+/// Precompiles batched shortlist draft kernels (`coarse2_topk_batch` CAP=4/8,
+/// `fast8_rerank_batch`, and `draft_pick_batch` MAPPED=true/false) on tiny dummy tensors
+/// so multi-slot speculative drafting compiles zero pipelines after `seal(true)`.
+pub fn warmBatchPipelines(
+    s: api.Stream,
+    mode: @FieldType(@import("mistral5_weights.zig").DenseLin, "mode"),
+    vocab: u32,
+    dim: u32,
+) !void {
+    if (vocab == 0) return;
+    const scope = api.enter(s);
+    defer scope.end();
+
+    // Always warm `sushi_m5_draft_pick_batch` (MAPPED=false for full-head fallback, MAPPED=true for shortlist).
+    {
+        const scores = try api.zeros(&.{ 2, 4 }, .float32);
+        defer api.free(scores);
+        const ids = try api.zeros(&.{ 2, 4 }, .uint32);
+        defer api.free(ids);
+        var picks: [2]Pick = undefined;
+        try pickRows(scores, null, vocab, &picks);
+        try pickRows(scores, ids, vocab, &picks);
+    }
+
+    const v: c_int = std.math.cast(c_int, vocab) orelse return;
+    const d: c_int = std.math.cast(c_int, dim) orelse return;
+    if (!supportsCoarse(mode, v, d)) return;
+
+    // Warm `sushi_m5_coarse2_topk_batch` for both CAP=4 (n=2) and CAP=8 (n=5) at the model's WIDTH bucket.
+    {
+        const v_dummy: c_int = 16;
+        const groups: c_int = 4;
+        const codes = try api.zeros(&.{ v_dummy, @divExact(d, 32) }, .uint32);
+        defer api.free(codes);
+        const scales = try api.zeros(&.{v_dummy}, .float16);
+        defer api.free(scales);
+        for ([_]c_int{ 2, 5 }) |n| {
+            const x = try api.zeros(&.{ n, d }, .bfloat16);
+            defer api.free(x);
+            const ids = try coarseBatch(x, .{ codes, scales }, groups, n);
+            defer api.free(ids);
+            try api.evalAll(&.{ids});
+        }
+    }
+
+    // Warm `sushi_m5_fast8_rerank_batch` (n=2) for FAST8 heads.
+    if (mode == .fast8) {
+        const groups: c_int = 4;
+        const x = try api.zeros(&.{ 2, 128 }, .bfloat16);
+        defer api.free(x);
+        const w = try api.zeros(&.{ 4, 128 }, .int8);
+        defer api.free(w);
+        const sc = try api.zeros(&.{ 1, 4 }, .float16);
+        defer api.free(sc);
+        const ids = try api.zeros(&.{ 2, groups }, .uint32);
+        defer api.free(ids);
+        var cfg: api.KernelConfig = .{ .grid = .{ 32 * groups, 2, 1 }, .group = .{ 128, 1, 1 } };
+        try cfg.addOutput(&.{ 2, groups }, .float32);
+        const scores = try api.launch1(try mlp.kernel(specs[5]), &.{ x, w, sc, ids }, &cfg);
+        defer api.free(scores);
+        try api.evalAll(&.{scores});
+    }
+}
+
 pub fn pickDraftBatch(m: *Model, h: A, out: []Pick) !void {
     const o = m.weights.output;
     const v: c_int = @intCast(m.config.vocab_size);
