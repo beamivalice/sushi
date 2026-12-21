@@ -433,18 +433,34 @@ fn warmMoeAndGdpPipelines(
     const scope = api.enter(s);
     defer scope.end();
 
-    // Locate first pair1 MoE bank, all unique ragged MoE bank shapes, and first GDP block.
+    // Locate first pair1 MoE bank, all unique ragged MoE bank shapes, resident router expert counts, and first GDP block.
     const ragged_mod = @import("mistral5_lossless_kernels.zig");
     var first_pair1: ?@import("mistral5_pair1_moe.zig").Pair1MoeBank = null;
     var ragged_keys: [config.max_blocks + 1]RaggedWarmKey = undefined;
     var ragged_banks: [config.max_blocks + 1]ragged_mod.RaggedBank = undefined;
     var ragged_count: usize = 0;
+    var resident_exps: [4]c_int = undefined;
+    var resident_exp_count: usize = 0;
+    const addResidentExp = struct {
+        fn add(dst: *[4]c_int, count: *usize, n_exp: c_int) void {
+            if (n_exp <= 0) return;
+            for (dst[0..count.*]) |existing| if (existing == n_exp) return;
+            if (count.* < dst.len) {
+                dst[count.*] = n_exp;
+                count.* += 1;
+            }
+        }
+    }.add;
     var first_gdp: ?schema.GdpW = null;
     var has_moe = false;
     for (bound.blocks) |b| {
         switch (b.ffn) {
             .moe => |moe_w| {
                 has_moe = true;
+                if (moe_w.bank != .streamed) {
+                    const gsh = api.getShape(moe_w.gate.weight);
+                    if (gsh.len >= 1) addResidentExp(&resident_exps, &resident_exp_count, gsh[0]);
+                }
                 switch (moe_w.bank) {
                     .pair1 => |bank| if (first_pair1 == null) {
                         first_pair1 = bank;
@@ -474,6 +490,10 @@ fn warmMoeAndGdpPipelines(
     }
     if (bound.mtp) |mtp_w| {
         has_moe = true;
+        if (mtp_w.moe.bank != .streamed) {
+            const gsh = api.getShape(mtp_w.moe.gate.weight);
+            if (gsh.len >= 1) addResidentExp(&resident_exps, &resident_exp_count, gsh[0]);
+        }
         switch (mtp_w.moe.bank) {
             .pair1 => |bank| if (first_pair1 == null) {
                 first_pair1 = bank;
@@ -493,7 +513,7 @@ fn warmMoeAndGdpPipelines(
         }
     }
 
-    // 1. Router gate logits (no FC params; single tiny call warms sushi_m5_gate_logits).
+    // 1. Router gate logits + fused gate-logits-router for resident MoE banks (t=2..4).
     if (has_moe) {
         const moe_mod = @import("mistral5_moe.zig");
         const sc = try api.zeros(&.{ 1, 4 }, .bfloat16);
@@ -503,6 +523,30 @@ fn warmMoeAndGdpPipelines(
         const gl = try moe_mod.gateLogits(sc, gw);
         defer api.free(gl);
         try api.evalAll(&.{gl});
+
+        if (resident_exp_count > 0 and c.moe.top_k > 0 and c.moe.top_k <= moe_mod.max_top_k and
+            c.moe.routed_scale > 0 and std.math.isFinite(c.moe.routed_scale))
+        {
+            const route_opts: moe_mod.RouteOpts = .{
+                .bias_on_score = c.moe.bias_on_score,
+                .routed_scale = c.moe.routed_scale,
+                .top_k = c.moe.top_k,
+                .clamp_scale = c.clamp_scale,
+            };
+            const sc2 = try api.zeros(&.{ 2, 4 }, .bfloat16);
+            defer api.free(sc2);
+            for (resident_exps[0..resident_exp_count]) |n_exp| {
+                if (c.moe.top_k > @as(u32, @intCast(n_exp)) or !moe_mod.gateRouterFits(2, n_exp)) continue;
+                const rg = try api.zeros(&.{ n_exp, 4 }, .bfloat16);
+                defer api.free(rg);
+                const bias = try api.zeros(&.{n_exp}, .float32);
+                defer api.free(bias);
+                const routes = try moe_mod.gateLogitsRouter(sc2, rg, bias, route_opts);
+                defer api.free(routes[0]);
+                defer api.free(routes[1]);
+                try api.evalAll(&routes);
+            }
+        }
     }
 
     // 2. PAIR1 STQ MoE: warm decode (m=1) and NAX int8_single (m=decodeTokensG17+1).
@@ -536,19 +580,21 @@ fn warmMoeAndGdpPipelines(
         }
     }
 
-    // 3. MXFP4 ragged MoE: warm decode (m=1) and grouped decode (m=2) for every unique bank shape.
+    // 3. MXFP4 ragged MoE: warm decode (m=1), grouped decode (m=2), and sorted GEMM (m=naxMinRows) for every unique bank shape.
     if (ragged_count > 0) {
         const l: c_int = @intCast(c.moe.latent_dim);
         const topk: c_int = @intCast(c.moe.top_k);
         const ku: usize = @intCast(topk);
-        var id_buf = try std.heap.c_allocator.alloc(u32, 2 * ku);
+        const sorted_t: c_int = ragged_mod.naxMinRows();
+        const max_t: usize = @intCast(@max(2, sorted_t));
+        var id_buf = try std.heap.c_allocator.alloc(u32, max_t * ku);
         defer std.heap.c_allocator.free(id_buf);
         for (ragged_banks[0..ragged_count]) |bank| {
             const e: usize = api.size(bank.expert_h);
-            for (0..2) |row| {
+            for (0..max_t) |row| {
                 for (0..ku) |k| id_buf[row * ku + k] = @intCast(k % e);
             }
-            for ([_]c_int{ 1, 2 }) |t| {
+            for ([_]c_int{ 1, 2, sorted_t }) |t| {
                 const tu: usize = @intCast(t);
                 const latent = try api.zeros(&.{ t, l }, .bfloat16);
                 defer api.free(latent);
@@ -563,7 +609,7 @@ fn warmMoeAndGdpPipelines(
         }
     }
 
-    // 4. Batched GDP speculative trace: warm sushi_mistral5_gdp_conv_trace_batch + step_trace_batch.
+    // 4. Batched GDP speculative trace + GDP step_prefill (COLD=true and COLD=false).
     if (first_gdp) |gw| {
         const gdp = @import("mistral5_gdp.zig");
         const trace = @import("mistral5_gdp_trace.zig");
@@ -584,13 +630,23 @@ fn warmMoeAndGdpPipelines(
         const params: gdp.Params = .{ .conv = gw.conv, .a_log = gw.A_log, .dt_bias = gw.dt_bias, .o_norm = gw.o_norm };
         const caches = [_]*gdp.Cache{ &c0, &c1 };
         const packed_w: c_int = @intCast(g.projected + g.gate_dim);
-        const opts: gdp.Options = .{ .lower_bound = c.gdp.lower_bound };
+        const opts: gdp.Options = .{ .eps = c.norm_eps, .lower_bound = c.gdp.lower_bound };
+        const prefill_rows: c_int = if (has_g17) 16 else 2;
         if (gw.in_proj != null) {
             const p_in = try api.zeros(&.{ 2, packed_w }, .bfloat16);
             defer api.free(p_in);
             const y = try trace.applyPackedTraceBatch(&caches, p_in, 1, params, opts, &holds, &hist_seqs);
             defer api.free(y);
             try api.evalAll(&.{y});
+
+            const p_pf = try api.zeros(&.{ prefill_rows, packed_w }, .bfloat16);
+            defer api.free(p_pf);
+            for ([_]bool{ true, false }) |cold| {
+                c0.cold = cold;
+                const yp = try gdp.applyPacked(&c0, p_pf, params, opts);
+                defer api.free(yp);
+                try api.evalAll(&.{yp});
+            }
         } else {
             const q = try api.zeros(&.{ 2, @intCast(g.q_dim) }, .bfloat16);
             defer api.free(q);
@@ -607,27 +663,70 @@ fn warmMoeAndGdpPipelines(
             const y = try trace.applySeparateTraceBatch(&caches, 1, q, k, v, gate, decay, db, params, opts, &holds, &hist_seqs);
             defer api.free(y);
             try api.evalAll(&.{y});
+
+            const qp = try api.zeros(&.{ prefill_rows, @intCast(g.q_dim) }, .bfloat16);
+            defer api.free(qp);
+            const kp = try api.zeros(&.{ prefill_rows, @intCast(g.k_dim) }, .bfloat16);
+            defer api.free(kp);
+            const vp = try api.zeros(&.{ prefill_rows, @intCast(g.output_dim * gdp.updates) }, .bfloat16);
+            defer api.free(vp);
+            const gp = try api.zeros(&.{ prefill_rows, @intCast(g.output_dim) }, .bfloat16);
+            defer api.free(gp);
+            const dbp = try api.zeros(&.{ prefill_rows, @intCast(heads * gdp.updates) }, .bfloat16);
+            defer api.free(dbp);
+            const decp = try api.zeros(&.{ prefill_rows, @intCast(heads) }, .bfloat16);
+            defer api.free(decp);
+            for ([_]bool{ true, false }) |cold| {
+                c0.cold = cold;
+                const yp = try gdp.applySeparate(&c0, qp, kp, vp, gp, decp, dbp, params, opts);
+                defer api.free(yp);
+                try api.evalAll(&.{yp});
+            }
         }
     }
 
-    // 5. Non-slab sparse_mqa_split + reduce (when kv_offload is disabled; slab path is warmed by rt.warmKernels).
+    // 5. Non-slab DSA single + batched wave kernels (when kv_offload is disabled; slab path is warmed by rt.warmKernels).
     if (!has_kv_offload) {
         const attn_mod = @import("mistral5_attn.zig");
+        const idx_mod = @import("mistral5_index.zig");
         const fp8 = c.dsa.fp8_kv_cache;
         const row_bytes: c_int = if (fp8) attn_mod.fp8_row_bytes else attn_mod.bf16_row_bytes;
         const warmHeads = struct {
             fn run(n_heads: u32, rb: c_int) !void {
-                if (n_heads == 0 or n_heads % 16 != 0) return;
+                if (n_heads == 0 or n_heads > 128) return;
                 const h: c_int = @intCast(n_heads);
-                const cache = try api.zeros(&.{ 257, rb }, .uint8);
-                defer api.free(cache);
-                const q1 = try api.zeros(&.{ 1, h * 256 }, .bfloat16);
-                defer api.free(q1);
-                const k1 = try api.zeros(&.{ 1, 256 }, .bfloat16);
-                defer api.free(k1);
-                const y = try attn_mod.attention(q1, k1, k1, cache, 256, null);
-                defer api.free(y);
-                try api.evalAll(&.{y});
+                const c0 = try api.zeros(&.{ 257, rb }, .uint8);
+                defer api.free(c0);
+                const c1 = try api.zeros(&.{ 257, rb }, .uint8);
+                defer api.free(c1);
+                if (@rem(h, 16) == 0) {
+                    const q1 = try api.zeros(&.{ 1, h * 256 }, .bfloat16);
+                    defer api.free(q1);
+                    const k1 = try api.zeros(&.{ 1, 256 }, .bfloat16);
+                    defer api.free(k1);
+                    const y = try attn_mod.attention(q1, k1, k1, c0, 256, null);
+                    defer api.free(y);
+                    try api.evalAll(&.{y});
+                }
+                const q2 = try api.zeros(&.{ 2, h * 256 }, .bfloat16);
+                defer api.free(q2);
+                const k2 = try api.zeros(&.{ 2, 256 }, .bfloat16);
+                defer api.free(k2);
+                const out2 = try api.zeros(&.{ 2, h * 256 }, .bfloat16);
+                defer api.free(out2);
+                const caches = [_]Arr{ c0, c1 };
+                const row_counts = [_]c_int{ 1, 1 };
+                const picks = [_]?Arr{ null, null };
+                const kv_meta_0 = try api.newData(&[_]i32{ 0, 0, 1, 0 }, &.{4}, .int32);
+                defer api.free(kv_meta_0);
+                try attn_mod.attentionWave(q2, k2, k2, &caches, &.{ 0, 0 }, &row_counts, &picks, kv_meta_0, out2, 0);
+                try api.evalAll(&.{out2});
+                if (@rem(h, 16) == 0) {
+                    const kv_meta_256 = try api.newData(&[_]i32{ 0, 256, 1, 256 }, &.{4}, .int32);
+                    defer api.free(kv_meta_256);
+                    try attn_mod.attentionWave(q2, k2, k2, &caches, &.{ 256, 256 }, &row_counts, &picks, kv_meta_256, out2, 0);
+                    try api.evalAll(&.{out2});
+                }
             }
         }.run;
         try warmHeads(c.n_heads, row_bytes);
@@ -635,6 +734,47 @@ fn warmMoeAndGdpPipelines(
             const mtp_rb: c_int = if (m.dsa.fp8_kv_cache) attn_mod.fp8_row_bytes else attn_mod.bf16_row_bytes;
             if (mtp_rb != row_bytes) try warmHeads(c.n_heads, mtp_rb);
         }
+
+        const warmIndexWave = struct {
+            fn run(stream: api.Stream, idx_heads: u32) !void {
+                if (idx_heads == 0 or idx_heads > 64) return;
+                const ih: c_int = @intCast(idx_heads);
+                const p0: c_int = idx_mod.topk;
+                const ic0 = try api.zeros(&.{ p0 + 1, 132 }, .uint8);
+                defer api.free(ic0);
+                const ic1 = try api.zeros(&.{ p0 + 1, 132 }, .uint8);
+                defer api.free(ic1);
+                const kn = try api.zeros(&.{ 2, 128 }, .bfloat16);
+                defer api.free(kn);
+                const fq = try api.zeros(&.{ 2 * ih, 132 }, .uint8);
+                defer api.free(fq);
+                const iw = try api.zeros(&.{ 2, ih }, .bfloat16);
+                defer api.free(iw);
+                const kv_meta = try api.newData(&[_]i32{ 0, p0, 1, p0 }, &.{4}, .int32);
+                defer api.free(kv_meta);
+                const proj: idx_mod.BatchProj = .{ .kn = kn, .scores = .{ .fq = fq, .weights = iw } };
+                var picks_out = [_]?Arr{ null, null };
+                defer for (picks_out) |p| if (p) |a| api.free(a);
+                try idx_mod.selectWave(stream, &proj, 0, &.{ ic0, ic1 }, &.{ p0, p0 }, &.{ 1, 1 }, kv_meta, &picks_out);
+                try api.evalAll(&.{ picks_out[0].?, picks_out[1].? });
+            }
+        }.run;
+        var trunk_idx_heads: u32 = 0;
+        for (c.layerSlice()) |l| {
+            if (l.has_indexer) {
+                trunk_idx_heads = c.dsa.n_heads;
+                break;
+            }
+        }
+        if (trunk_idx_heads != 0) try warmIndexWave(s, trunk_idx_heads);
+        if (c.mtp) |m| {
+            if (m.dsa.n_heads != 0 and m.dsa.n_heads != trunk_idx_heads) try warmIndexWave(s, m.dsa.n_heads);
+        }
+    }
+
+    // 6. Batched shortlist draft kernels (coarse2_topk_batch CAP=4/8, fast8_rerank_batch, draft_pick_batch).
+    if (c.mtp != null) {
+        try @import("mistral5_shortlist.zig").warmBatchPipelines(s, bound.output.mode, c.vocab_size, c.dim);
     }
 }
 

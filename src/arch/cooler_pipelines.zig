@@ -26,6 +26,10 @@ const recipe_env = [_][*:0]const u8{
     "SUSHI_EXL3_MOE_SHAPE_GRID",
     "SUSHI_EXL3_SWIGLU_MAXABS",
     "SUSHI_EXL3_ROUTED_NAX_OFF",
+    "SUSHI_EXL3_M16_F16",
+    "SUSHI_EXL3_PAIR_NSG",
+    "SUSHI_EXL3_DOWN_NSG",
+    "SUSHI_EXL3_PAIR_NSPLIT",
     "SUSHI_FORCE_GPU_FAMILY_FALLBACK",
     "MLX_METAL_GPU_ARCH",
     "MLX_ENABLE_TF32",
@@ -2221,4 +2225,27 @@ test "addRecipeEnv invalidates manifest digest when routed_nax_off toggles" {
     try t.expect(!kernels.routedNaxOffFor("0"));
     try t.expect(kernels.routedNaxOffFor("1"));
     try t.expect(kernels.routedNaxOffFor("true"));
+
+    const env = struct {
+        extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+        extern "c" fn unsetenv(name: [*:0]const u8) c_int;
+    };
+    for ([_][*:0]const u8{
+        "SUSHI_EXL3_M16_F16",
+        "SUSHI_EXL3_PAIR_NSG",
+        "SUSHI_EXL3_DOWN_NSG",
+        "SUSHI_EXL3_PAIR_NSPLIT",
+    }) |key| {
+        const saved = if (std.c.getenv(key)) |v| try t.allocator.dupeSentinel(u8, std.mem.span(v), 0) else null;
+        defer if (saved) |v| t.allocator.free(v);
+        defer _ = if (saved) |v| env.setenv(key, v, 1) else env.unsetenv(key);
+        try t.expectEqual(@as(c_int, 0), env.setenv(key, "1", 1));
+        var d1: manifest.Digest = .{};
+        addRecipeEnv(&d1);
+        const h1 = d1.hex();
+        try t.expectEqual(@as(c_int, 0), env.setenv(key, "8", 1));
+        var d2: manifest.Digest = .{};
+        addRecipeEnv(&d2);
+        try t.expect(!std.mem.eql(u8, &h1, &d2.hex()));
+    }
 }

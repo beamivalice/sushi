@@ -144,7 +144,7 @@ pub fn publishLive(pub_ctx: PublishCtx, slot: *Slot, hc: *prefix_cache_mod.HotPr
     // A commit deferred past another request's forward would label this request's tokens with that request's points.
     const owned = dsv41_model.ownedBy(dsv, slot.cache) catch |e| return log.err("[dsv41-prefix] the request's record not published: {s}\n", .{@errorName(e)});
     if (!owned) return log.err("[dsv41-prefix] the request's record not published: Dsv41StateNotOwned (another request has moved the state since)\n", .{});
-    const kept = dsv41_prefix.keepEndPointDsv41(hc, dsv, tokens.len) catch |e| return log.err("[dsv41-prefix] the request's record not published: {s}\n", .{@errorName(e)});
+    const kept = dsv41_prefix.keepEndPointDsv41(hc, dsv, tokens.len, media.start) catch |e| return log.err("[dsv41-prefix] the request's record not published: {s}\n", .{@errorName(e)});
     if (kept) log.info("[dsv41-prefix] restore point behind the reply at {d}\n", .{tokens.len});
     hc.commit_media_chain = slot.media_chain;
     const unflushed = dsv41_prefix.publishLiveDsv41(hc, dsv, tokens, slot.has_tools, media, slot.cache.config) catch |e| return log.err("[dsv41-prefix] the request's record not published: {s}\n", .{@errorName(e)});

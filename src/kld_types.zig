@@ -47,7 +47,7 @@ pub const Options = struct {
     ignore_model_settings_budget: bool = false,
     /// A Flash-Next model reads its n-gram table from the BF16 shards of this checkpoint instead of its own table.
     ngram_bf16_dir: []const u8 = "",
-    ssd_prefetch: ?u8 = null,
+    ssd_prefetch: ?model_mod.SsdPrefetchMode = null,
     engram: flag_value.TableCacheFlags = .{},
     pick_tolerance: f32 = 0,
     cache_bias: ?model_settings_mod.ExpertCacheBias = null,

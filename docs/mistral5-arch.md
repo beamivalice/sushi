@@ -11,10 +11,11 @@ Index: [AGENTS.md](../AGENTS.md#docs-index). Related: [pack-format](pack-format.
 - **Registry (`src/arch/registry.zig`):** `mistral5`, `model_types = { "mistral5", "mistral_large5" }`, `gate_rank = 6`, `guest = true`, `metallib = src/mistral5/metallib.zig`, `config = src/mistral5/mistral5_config.zig`.
 - **Published Pack Aliases (`src/mistral5/arch.zig`):**
   - `nemochonk-nano:2bpw` — `beamster/NemoChonk-Nano-95B-A7B-Preview-Sushi-STQ-2bpw` (`32 GB` tier/rec, streamed)
+  - `nemochonk-nano:2.75bpw` — `beamster/NemoChonk-Nano-95B-A7B-Preview-Sushi-STQ-2.75bpw` (`48 GB` tier/rec, streamed)
   - `nemochonk-nano:lossless` *(default)* — `beamster/NemoChonk-Nano-95B-A7B-Preview-Sushi` (`64 GB` tier/rec, streamed)
   - `nemochonk-flash:2.4bpw` — `beamster/NemoChonk-Flash-422B-A24B-Preview-Sushi-STQ-2.4bpw` (`128 GB` tier/rec, streamed)
   - `nemochonk-flash:lossless` *(default)* — `beamster/NemoChonk-Flash-422B-A24B-Preview-Sushi` (`128 GB` tier / `256 GB` rec, streamed)
-- **Defaults (`serveDefaults`):** `.ram_budget = true`; `--expert-cache-bias` supports `low` (`0.05`), `medium` (`0.15`), `high` (`0.35`), `max` (`1.0`) plus `auto` (`cache_bias_auto = true`, disabled on `hybrid_probe`).
+- **Defaults (`serveDefaults`):** `.ram_budget = true`; `--expert-cache-bias` supports `low` (`0.05`), `medium` (`0.15`), `high` (`0.35`), `max` (`1.0`) plus `auto` (adaptive: starts at `medium` and walks the per-layer profile target mean from live decode-width hit rates; requires `cache_bias_auto = true`, disabled on `hybrid_probe`).
 
 ---
 
@@ -61,7 +62,7 @@ Mistral 5 checkpoints use consolidated Megatron-style sublayer indexing (`params
 - **Expert backends:**
   - **Raw MXFP4** (`mxfp4_w12`): FP4 E2M1 + UE8M0 block-32 scales; NAX INT8-activation path on M5 (`matrix_g17`, `rows >= 16` and 64-aligned dims), FP32-hidden SIMD path otherwise.
   - **Lossless Ragged MXFP4** (`mxfp4_w12_ragged`, `mistral5_lossless_kernels.zig`): zero-row-trimmed ragged MXFP4 banks (`sushi_mistral5_pack.format = "mistral5_lossless_v1"`). Uses branchless FP4 ALU decode (`m5_fp4_vec` / `m5_fp4_pair`, bit-exact including `-0.0`, no `m5_fp4[]` LUT). Enters NAX when sorted (`rows >= 25` via `nax_min_rows`, overridable with `SUSHI_M5_NAX_MIN_ROWS` clamped `8..64`, or `pairs > 512`). Below that cutover, `m5_mxfp4_ragged_decode_grouped` provides an `ns==1` uniform fast path plus compile-time `fc_bool ACT_ALIGNED16` 16B BF16 activation loads.
-  - **STQ `PAIR1`** (`pair1_w12`, `mistral5_pair1_moe.zig`): `pair_major` W16 `pair1-w16-v1` codebook (`byRate` specializes all 21 `rates` `24..64` in steps of 2; `sushi_mistral5_pack.format = "mistral5_stq_v1"`, `clamp_scale == 16`, `top_k <= 16`). On M5 (`matrix_g17`), `decodeTokensG17(expert_hidden)` selects exact FP32 `.decode` up to `m <= 16` for `<= 4096` (Nano STQ) and up to `m <= 4` for `> 4096` (Flash STQ), switching to double-buffered (up-only) INT8 NAX above with 8× parallelized `p1_finish`.
+  - **STQ `PAIR1`** (`pair1_w12`, `mistral5_pair1_moe.zig`): `pair_major` W16 `pair1-w16-v1` codebook (`m5_p1_meta[21]` covers all 21 `rates` `24..64` in steps of 2; `sushi_mistral5_pack.format = "mistral5_stq_v1"`, `clamp_scale == 16`, `top_k <= 16`). `sushi_m5_p1_decode` runs a 4-group OT2 (32 cols/TG) multi-SG `block2` decode (`DOWN`/`SINGLE`/`NSG in {4, 8, 16}`, bank-free coalesced FP32 epilogue with deferred `*4096.0f`; `w2` defaults to single-pass `NSG = 16` for `K >= 1024` with `decodeSplitK = 1`, `w1` to `NSG = 4`; env overrides `SUSHI_M5_P1_{UP_NSG,DOWN_NSG,SPLITK}`). On M5 (`matrix_g17`), `decodeTokensG17(expert_hidden)` selects exact FP32 `.decode` up to `m <= 16` for `<= 4096` (Nano STQ) and up to `m <= 4` for `> 4096` (Flash STQ), switching to zero-shuffle 21-rate INT8 NAX above: cooperative 4-SG `BM=64 BN=32` `8 KiB` `uint4` TG weight-shared prefill (`rows > 512`, `WIN = 64`, `grid_yx = 1`, 1 barrier/`K=128`) and register-direct `KPAR=4/8` single-pass small-batch (`rows <= 512`, `WIN = 16`, `parts = 1`), plus 8-SG `mid_int8` (`prep_group = 256`) and 8× parallelized `p1_finish`.
   - **Hybrid Probe (`hybrid_probe = true`):** STQ metadata allowing mixed `PAIR1` + MXFP4 banks in a single resident-only probe (`expertStream` forces `.resident_only = true`).
 
 ---
@@ -74,7 +75,7 @@ Mistral 5 checkpoints use consolidated Megatron-style sublayer indexing (`params
 |---|---|---|---|---|
 | Raw upstream | `mxfp4` (dense) | `mxfp8` (Nano) / `bf16` (Flash) | `bf16` | `bf16` |
 | `mistral5_lossless_v1` (`lossless`) | `mxfp4` (ragged) | `fast6_g1` (default) or `fast8` | `fast8` (default), `bf16`, or `fast6_g1` | `fast8` (`bento` default) or `bf16` (omitted-field fallback) |
-| `mistral5_stq_v1` (`2bpw`/`2.4bpw`) | `pair1` (W16 `pair_major`) | `fast6_g1` (default) or `fast8` | `fast8` (default), `bf16`, or `fast6_g1` | `fast8` (`bento` default) or `bf16` (omitted-field fallback) |
+| `mistral5_stq_v1` (`2bpw`/`2.75bpw`/`2.4bpw`) | `pair1` (W16 `pair_major`) | `fast6_g1` (default) or `fast8` | `fast8` (default), `bf16`, or `fast6_g1` | `fast8` (`bento` default) or `bf16` (omitted-field fallback) |
 
 - `FAST6-G1` packs weights as INT32 + F32 scales (`fast6_dense.zig`), supports shared multi-projection dispatch (`fast6.linearShared`), fused H128 rotation / pre-quantization in `mistral5_forward.zig`, single-pass multi-row greedy head `sushi_fast6_g1_greedy_multi` (`BM_V = 2..8`, 131k/262k vocab), `sg8x8` `splits = 8` + TG LUT, and `regnax16`/`regnax32` `uint2` + `SPLITS = 4`. When `shared` and `shortcut` alias the same unrotated `.fast6_g1`/`.fast8` tensor (Flash MTP), `canShareExpertInput` deduplicates `rotateA16Rows`/`quantizeRowsG1` via `projections()`.
 - `FAST8` stores INT8 weights + F16 per-128 scales (`fast8_dense.zig`), with wide W8A16 GEMV (`BM_V = 1..8`, `NR in {1, 2, 4}`), single-pass multi-row greedy head `sushi_fast8_greedy_rows` (`BM_V = 2..8`, `NR in {2, 4}`; `greedyVerifyEligible` supports `1..8` rows on `fast8` and `1` row on `fast6_g1`), 16B `uint4` `rotate_a16`, and load-time `warmFast8Pipelines`. Vision `fast8` quantizes all `213` eligible 2D matrices (`3.34 GiB -> 1.70 GiB` Nano; `3.39 GiB -> 1.72 GiB` Flash).
@@ -131,7 +132,7 @@ Implemented in `src/mistral5/mistral5_mtp.zig`, `src/mistral5/mistral5_drafter.z
   - One `16 KiB` slab packs **`31` FP8 rows** (`16,368 B`, 99.9% density) or **`16` BF16 rows** (`16,384 B`, 100% density); GPU addressing uses bit-packed `phys_row = (slab_id << 5) | sub_row`.
   - Two runtime read paths: zero-event **Direct-LUT** while pages fit in the RAM slab pool, transitioning seamlessly to **Split-CB SSD** (`MTLSharedEvent`, `W_INFLIGHT = 32`, `ssd_io_governor` coordination with expert streaming) when pool headroom tightens.
   - Prefix cache persistence under offload writes DSA KV to `<tier.root>/kvp/e<id>.kvp` sidecars instead of copying KV rows back into RAM (retaining offloaded KV under RAM-only prefix cache too), with per-cache sidecar/restore bindings guarded by `slot_req_gen`. `kvp_required` and `spillBytesPerRequestFor` check `pageGeometryFor(&c, mtp_on).offloaded_layers > 0`, covering MTP-only attention configs; `setRowSpan` bills `indexBytesPerToken(c, false)` when `kvp_required`.
-  - Pipeline cache scope (`coolerPipelineScope` in `arch.zig`) hashes geometry, codecs, resolved `expert_cache_slots`, float specialization constants (`norm_eps`, `max_forget`, `dsa.norm_eps`, `routed_scale`, `mtp.dsa.norm_eps`), `SUSHI_M5_GREEDY_HEAD`, and `SUSHI_M5_NAX_MIN_ROWS`.
+  - Pipeline cache scope (`coolerPipelineScope` in `arch.zig`) hashes geometry, codecs, resolved `expert_cache_slots`, float specialization constants (`norm_eps`, `max_forget`, `dsa.norm_eps`, `routed_scale`, `mtp.dsa.norm_eps`), `SUSHI_M5_GREEDY_HEAD`, `SUSHI_M5_NAX_MIN_ROWS`, and `SUSHI_M5_P1_{UP_NSG,DOWN_NSG,SPLITK}`.
 
 ---
 

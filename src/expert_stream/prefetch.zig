@@ -8,7 +8,6 @@ const std = @import("std");
 const io_mod = @import("../expert_io.zig");
 const io_util = @import("../io_util.zig");
 const err_name = @import("../err_name.zig");
-const timeline = @import("../timeline_trace.zig");
 const quant = @import("../expert_quant.zig");
 const expert_drop = @import("../expert_drop.zig");
 const prefetch_plan = @import("../prefetch_plan.zig");
@@ -339,6 +338,7 @@ pub const Prefetcher = struct {
         m: u8,
         want_len: u8 = 0,
         gen: u32 = 0,
+        epoch: u64 = 0,
         reserved: u64 = 0,
         /// Pre-ranked uncached experts captured on the host at enqueue time so Phase 1 never reads `gl.caches`.
         want: [prefetch_plan.candidates_max]u16 = undefined,
@@ -462,6 +462,23 @@ pub const Prefetcher = struct {
     /// Per-layer encode-time hold allocated to `host.layers.len` (guarded by `mu`, freed in `stop`):
     /// when true, Phase 1 finishes into `parked` instead of mutating `layer.slabs`/`gl.caches`.
     layer_held: []bool = &.{},
+    /// Per-layer "claimed this forward" dedup for the controller's coverage counters (allocated to
+    /// `host.layers.len`, freed in `stop`): without it repeated claims of one layer inflate `claims_total`.
+    /// Host-thread only (claim paths and `resetClaimed` both run on the host), cleared per forward.
+    layer_claimed: []bool = &.{},
+    /// Forward boundary counter incremented by `resetClaimed` under `mu` and stamped onto each job at
+    /// enqueue time. Worker Phase-2 landings whose `job.epoch != forward_epoch` are discarded under `mu`
+    /// so an in-flight commit across a forward boundary never resurrects stale ids into the next forward.
+    forward_epoch: u64 = 0,
+    /// Per-layer experts an on-time Phase-2 commit actually admitted this forward: count, ids, and any
+    /// Phase-1-read experts that Phase 2 did not admit (all guarded by `mu`, cleared by `resetClaimed`).
+    layer_landed_len: []u16 = &.{},
+    layer_landed_wasted: []u16 = &.{},
+    layer_landed_want: [][prefetch_plan.candidates_max]u16 = &.{},
+    /// True while a measurement-only probe (`prefetch_ctl`) runs its own claims: they must not consume
+    /// on-time landings or write the route trace, or the landing would be double-counted by the next
+    /// real claim after restore and the phantom trace would leak into the next forward's acc.
+    measuring: bool = false,
     /// Zero-copy parked Phase-1 staging slots awaiting `claimForSpec`/`claimForRoute` (buffers freed in `stop`).
     parked: [parked_max]ParkedSlot = @splat(.{}),
     parked_seq: u64 = 0,
@@ -477,6 +494,9 @@ pub const Prefetcher = struct {
     jobs_stale_dropped: std.atomic.Value(u64) = .init(0),
     /// Speculative hit checks that bypassed an in-flight or parked Phase-1 read with zero SSD wait.
     claims_fast_hit: std.atomic.Value(u64) = .init(0),
+    /// Every host claim, and the subset that found no prefetch work for the layer (coverage denominator).
+    claims_total: std.atomic.Value(u64) = .init(0),
+    claims_nowork: std.atomic.Value(u64) = .init(0),
     /// Miss claims that harvested a parked Phase-1 buffer or joined a matching in-flight Phase-1 read.
     claims_hit_inflight: std.atomic.Value(u64) = .init(0),
     /// Subset of `claims_hit_inflight` satisfied immediately from an already-parked Phase-1 buffer (0 SSD wait).
@@ -502,6 +522,17 @@ pub const Prefetcher = struct {
         const layer_held = try host.allocator.alloc(bool, host.layers.len);
         errdefer host.allocator.free(layer_held);
         @memset(layer_held, false);
+        const layer_claimed = try host.allocator.alloc(bool, host.layers.len);
+        errdefer host.allocator.free(layer_claimed);
+        @memset(layer_claimed, false);
+        const layer_landed_len = try host.allocator.alloc(u16, host.layers.len);
+        errdefer host.allocator.free(layer_landed_len);
+        @memset(layer_landed_len, 0);
+        const layer_landed_wasted = try host.allocator.alloc(u16, host.layers.len);
+        errdefer host.allocator.free(layer_landed_wasted);
+        @memset(layer_landed_wasted, 0);
+        const layer_landed_want = try host.allocator.alloc([prefetch_plan.candidates_max]u16, host.layers.len);
+        errdefer host.allocator.free(layer_landed_want);
         pf.* = .{
             .host = host,
             .pool = pool,
@@ -510,9 +541,72 @@ pub const Prefetcher = struct {
             .min_bytes = min_bytes,
             .layer_gen = layer_gen,
             .layer_held = layer_held,
+            .layer_claimed = layer_claimed,
+            .layer_landed_len = layer_landed_len,
+            .layer_landed_wasted = layer_landed_wasted,
+            .layer_landed_want = layer_landed_want,
         };
         pf.thread = try std.Thread.spawn(.{ .stack_size = 256 * 1024 }, workerMain, .{pf});
         return pf;
+    }
+
+    /// Clears per-layer claim dedup and on-time landing state at forward start, advancing `forward_epoch`
+    /// under `mu` so any worker Phase-2 commit still finishing from the previous forward is discarded cleanly
+    /// without blocking or racing on `layer_landed_want` / `layer_landed_len`.
+    pub fn resetClaimed(self: *Prefetcher) void {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        @memset(self.layer_claimed, false);
+        self.mu.lockUncancelable(io);
+        self.forward_epoch +%= 1;
+        @memset(self.layer_landed_len, 0);
+        @memset(self.layer_landed_wasted, 0);
+        self.mu.unlock(io);
+    }
+
+    /// Folds any remaining Phase-2 landings (unclaimed admissions and unadmitted reads)
+    /// into per-layer route traces at forward end (host thread).
+    pub fn drainLandedWaste(self: *Prefetcher) void {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        self.mu.lockUncancelable(io);
+        const n = @min(self.layer_landed_wasted.len, self.layer_landed_len.len);
+        for (0..n) |l| {
+            const wasted = self.layer_landed_wasted[l];
+            const unclaimed = self.layer_landed_len[l];
+            if (wasted > 0 or unclaimed > 0) {
+                self.host.layers[l].route_trace.pf_wasted += @as(u64, wasted) + unclaimed;
+                self.layer_landed_wasted[l] = 0;
+                self.layer_landed_len[l] = 0;
+            }
+        }
+        self.mu.unlock(io);
+    }
+
+    /// Claim accounting state saved around a measurement-only probe (`prefetch_ctl`): the probe's own
+    /// claims are not serving traffic and must never reach the adaptive credit or shadow a real claim
+    /// through the per-layer dedup bit. Landings need no snapshot: `measuring` keeps them untouched.
+    pub const ClaimState = struct {
+        total: u64,
+        nowork: u64,
+        claimed: []bool,
+    };
+
+    pub fn snapshotClaims(self: *Prefetcher, allocator: std.mem.Allocator) !ClaimState {
+        self.measuring = true;
+        errdefer self.measuring = false;
+        const claimed = try allocator.dupe(bool, self.layer_claimed);
+        return .{
+            .total = self.claims_total.load(.monotonic),
+            .nowork = self.claims_nowork.load(.monotonic),
+            .claimed = claimed,
+        };
+    }
+
+    pub fn restoreClaims(self: *Prefetcher, allocator: std.mem.Allocator, snap: ClaimState) void {
+        self.claims_total.store(snap.total, .monotonic);
+        self.claims_nowork.store(snap.nowork, .monotonic);
+        @memcpy(self.layer_claimed, snap.claimed);
+        allocator.free(snap.claimed);
+        self.measuring = false;
     }
 
     pub fn stop(self: *Prefetcher) void {
@@ -534,15 +628,19 @@ pub const Prefetcher = struct {
         }
         if (self.layer_gen.len != 0) self.host.allocator.free(self.layer_gen);
         if (self.layer_held.len != 0) self.host.allocator.free(self.layer_held);
+        if (self.layer_claimed.len != 0) self.host.allocator.free(self.layer_claimed);
+        if (self.layer_landed_len.len != 0) self.host.allocator.free(self.layer_landed_len);
+        if (self.layer_landed_wasted.len != 0) self.host.allocator.free(self.layer_landed_wasted);
+        if (self.layer_landed_want.len != 0) self.host.allocator.free(self.layer_landed_want);
         self.pool.destroy();
         self.host.allocator.destroy(self);
     }
 
-    pub fn refillCredit(self: *Prefetcher, wall_ns: u64, fill_bytes: u64) void {
+    pub fn refillCredit(self: *Prefetcher, wall_ns: u64, fill_bytes: u64, sig: prefetch_plan.PfSignals) ?prefetch_plan.Adjustment {
         const io = std.Io.Threaded.global_single_threaded.io();
         self.mu.lockUncancelable(io);
-        self.credit.refill(wall_ns, fill_bytes);
-        self.mu.unlock(io);
+        defer self.mu.unlock(io);
+        return self.credit.refillObserved(wall_ns, fill_bytes, sig);
     }
 
     pub fn nextAffords(self: *Prefetcher) bool {
@@ -684,6 +782,8 @@ pub const Prefetcher = struct {
         }
         for (&self.parked) |*slot| {
             if (slot.valid) {
+                // A forward that ends with a parked read unharvested wasted that read: count it before the drop.
+                self.host.layers[slot.layer].route_trace.pf_wasted += slot.want_len;
                 slot.valid = false;
                 slot.want_len = 0;
                 _ = self.live.fetchSub(1, .release);
@@ -735,10 +835,58 @@ pub const Prefetcher = struct {
         _ = self.claims_detached_encode.fetchAdd(1, .monotonic);
     }
 
+    /// Consumes this forward's on-time landings for `layer` into the route trace while holding `self.mu`:
+    /// every admitted expert the claim actually routed is a hit, the rest (plus any Phase-1-read experts
+    /// Phase 2 did not admit) is waste. Returns true when at least one admitted landing was consumed.
+    fn consumeLandedLocked(self: *Prefetcher, layer: u16, occurrences: []const u16) bool {
+        if (self.measuring) return false;
+        if (layer >= self.layer_landed_len.len) return false;
+        const n = self.layer_landed_len[layer];
+        const unadmitted = self.layer_landed_wasted[layer];
+        self.layer_landed_len[layer] = 0;
+        self.layer_landed_wasted[layer] = 0;
+        if (unadmitted > 0) self.host.layers[layer].route_trace.pf_wasted += unadmitted;
+        if (n == 0) return false;
+        var hit: u16 = 0;
+        for (self.layer_landed_want[layer][0..n]) |e| {
+            if (std.mem.indexOfScalar(u16, occurrences, e) != null) hit += 1;
+        }
+        self.host.layers[layer].route_trace.pf_hit += hit;
+        self.host.layers[layer].route_trace.pf_wasted += n - hit;
+        return true;
+    }
+
+    fn consumeLanded(self: *Prefetcher, layer: u16, occurrences: []const u16) bool {
+        if (self.measuring) return false;
+        if (layer >= self.layer_landed_len.len) return false;
+        const io = std.Io.Threaded.global_single_threaded.io();
+        self.mu.lockUncancelable(io);
+        defer self.mu.unlock(io);
+        return self.consumeLandedLocked(layer, occurrences);
+    }
+
     /// Non-blocking host claim for `tryConfirmSpecHit`: waits only for Phase-2 commit; drops/cancels on Spec HIT,
     /// and preserves matching parked or Phase-1 reads under `layer_held` for `prepareHost` on Spec MISS.
     pub fn claimForSpec(self: *Prefetcher, layer: u16, occurrences: []const u16, map: []const i32) void {
-        if (self.live.load(.acquire) == 0) return;
+        if (self.live.load(.acquire) == 0) {
+            // An on-time Phase-2 landing this forward means the prefetch supplied the layer: the claim is
+            // coverage (hit), not "no work" — the common case on archs that never park (Hy4-Flash, Step-5).
+            if (self.consumeLanded(layer, occurrences)) {
+                if (layer < self.layer_claimed.len and !self.layer_claimed[layer]) {
+                    self.layer_claimed[layer] = true;
+                    _ = self.claims_total.fetchAdd(1, .monotonic);
+                }
+                return;
+            }
+            // No prefetch reads are live: the claim had no work, and the controller must still see it —
+            // once per layer per forward — or a dead spell freezes the percent.
+            if (layer < self.layer_claimed.len and !self.layer_claimed[layer]) {
+                self.layer_claimed[layer] = true;
+                _ = self.claims_total.fetchAdd(1, .monotonic);
+                _ = self.claims_nowork.fetchAdd(1, .monotonic);
+            }
+            return;
+        }
         const io = std.Io.Threaded.global_single_threaded.io();
         self.mu.lockUncancelable(io);
         defer self.mu.unlock(io);
@@ -748,17 +896,33 @@ pub const Prefetcher = struct {
             _ = self.host_wait_ns.fetchAdd(clock.lap(), .monotonic);
         }
         if (layer >= self.layer_gen.len) return;
+        const first_claim = !self.layer_claimed[layer];
+        if (first_claim) {
+            self.layer_claimed[layer] = true;
+            _ = self.claims_total.fetchAdd(1, .monotonic);
+        }
         const parked_idx = self.findParked(layer);
         const active_reading = self.isActiveReading(layer);
         const has_work = parked_idx != null or self.touches(layer);
         if (!has_work) {
+            // An on-time Phase-2 landing this forward means the prefetch supplied the layer: the claim is
+            // coverage (hit), not "no work". Landed experts the route did not pick count as waste, like parked.
+            if (!self.consumeLandedLocked(layer, occurrences) and first_claim) {
+                // Both claim paths can run for one layer in a forward (Spec MISS): only the first
+                // claim counts toward coverage, or `cover` is biased toward 0.
+                _ = self.claims_nowork.fetchAdd(1, .monotonic);
+            }
             self.setLayerHeld(layer, false);
             return;
         }
+        if (layer < self.layer_landed_len.len and (self.layer_landed_len[layer] > 0 or self.layer_landed_wasted[layer] > 0)) {
+            _ = self.consumeLandedLocked(layer, occurrences);
+        }
         if (self.host.allSpecReady(layer, occurrences, map)) {
-            if (timeline.enabled()) {
-                if (parked_idx) |pi| self.host.layers[layer].route_trace.pf_wasted += self.parked[pi].want_len;
-            }
+            if (parked_idx) |pi| self.host.layers[layer].route_trace.pf_wasted += self.parked[pi].want_len;
+            // The cache already had everything: the in-flight Phase-1 read this claim cancels is pure waste
+            // (reads in flight are whole-expert, so each one burned or will burn its bytes).
+            if (active_reading) self.host.layers[layer].route_trace.pf_wasted += self.reading_count;
             self.setLayerHeld(layer, false);
             _ = self.dropParkedForLayer(layer, true);
             if (self.touches(layer)) {
@@ -774,13 +938,15 @@ pub const Prefetcher = struct {
                 self.setLayerHeld(layer, true);
                 return;
             }
-            if (timeline.enabled()) self.host.layers[layer].route_trace.pf_wasted += slot.want_len;
+            self.host.layers[layer].route_trace.pf_wasted += slot.want_len;
             _ = self.dropParkedForLayer(layer, true);
         }
         if (active_reading and self.host.anyMissIn(layer, occurrences, self.reading_experts[0..self.reading_count])) {
             self.setLayerHeld(layer, true);
             return;
         }
+        // The claim found nothing usable: the read it cancels never serves this route, so it is waste.
+        if (active_reading) self.host.layers[layer].route_trace.pf_wasted += self.reading_count;
         self.setLayerHeld(layer, false);
         self.bumpGen(layer);
         if (active_reading) self.pool.notifyCancelWatch();
@@ -789,7 +955,25 @@ pub const Prefetcher = struct {
     /// Host claim for `prepareHost` (called after `drainPendingReaders`): harvests a matching parked buffer or joins
     /// a matching Phase-1 read (pinning `occurrences` against eviction), else cancels non-matching work.
     pub fn claimForRoute(self: *Prefetcher, layer: u16, occurrences: []const u16) void {
-        if (self.live.load(.acquire) == 0) return;
+        if (self.live.load(.acquire) == 0) {
+            // An on-time Phase-2 landing this forward means the prefetch supplied the layer: the claim is
+            // coverage (hit), not "no work" — the common case on archs that never park (Hy4-Flash, Step-5).
+            if (self.consumeLanded(layer, occurrences)) {
+                if (layer < self.layer_claimed.len and !self.layer_claimed[layer]) {
+                    self.layer_claimed[layer] = true;
+                    _ = self.claims_total.fetchAdd(1, .monotonic);
+                }
+                return;
+            }
+            // No prefetch reads are live: the claim had no work, and the controller must still see it —
+            // once per layer per forward — or a dead spell freezes the percent.
+            if (layer < self.layer_claimed.len and !self.layer_claimed[layer]) {
+                self.layer_claimed[layer] = true;
+                _ = self.claims_total.fetchAdd(1, .monotonic);
+                _ = self.claims_nowork.fetchAdd(1, .monotonic);
+            }
+            return;
+        }
         const io = std.Io.Threaded.global_single_threaded.io();
         self.mu.lockUncancelable(io);
         if (self.committing_layer == layer) {
@@ -801,18 +985,25 @@ pub const Prefetcher = struct {
             self.mu.unlock(io);
             return;
         }
+        const first_claim = !self.layer_claimed[layer];
+        if (first_claim) {
+            self.layer_claimed[layer] = true;
+            _ = self.claims_total.fetchAdd(1, .monotonic);
+        }
 
+        // A dropped non-matching parked read was real (wasted) work, so the claim is not a no-work one.
+        var had_work = false;
         if (self.findParked(layer)) |pi| {
             const slot = &self.parked[pi];
             if (self.host.anyMissIn(layer, occurrences, slot.want[0..slot.want_len])) {
+                if (layer < self.layer_landed_len.len and (self.layer_landed_len[layer] > 0 or self.layer_landed_wasted[layer] > 0)) {
+                    _ = self.consumeLandedLocked(layer, occurrences);
+                }
                 var want_buf: [prefetch_plan.candidates_max]u16 = undefined;
                 var offsets_buf: [prefetch_plan.candidates_max][quant.component_count]u32 = undefined;
                 var lens_buf: [prefetch_plan.candidates_max][quant.component_count]u32 = undefined;
+                const slot_want_len: u64 = slot.want_len;
                 const want_len = copyMatchingStaged(slot, occurrences, &want_buf, &offsets_buf, &lens_buf);
-                if (timeline.enabled()) {
-                    self.host.layers[layer].route_trace.pf_hit += want_len;
-                    self.host.layers[layer].route_trace.pf_wasted += @as(u64, slot.want_len) -| want_len;
-                }
                 const taken_buf = slot.buf;
                 slot.valid = false;
                 slot.want_len = 0;
@@ -824,9 +1015,12 @@ pub const Prefetcher = struct {
                 _ = self.claims_parked_harvest.fetchAdd(1, .monotonic);
                 self.mu.unlock(io);
 
-                if (want_len > 0) {
-                    self.commitStaged(layer, want_buf[0..want_len], &offsets_buf, &lens_buf, taken_buf, occurrences) catch {};
-                }
+                const admitted_n: usize = if (want_len > 0)
+                    self.commitStaged(layer, want_buf[0..want_len], &offsets_buf, &lens_buf, taken_buf, occurrences, null) catch 0
+                else
+                    0;
+                self.host.layers[layer].route_trace.pf_hit += admitted_n;
+                self.host.layers[layer].route_trace.pf_wasted += slot_want_len -| admitted_n;
 
                 self.mu.lockUncancelable(io);
                 const retain_cap = @max(self.pool.opts.bounce_cap, staging_retain_cap);
@@ -838,8 +1032,9 @@ pub const Prefetcher = struct {
                 self.mu.unlock(io);
                 return;
             }
-            if (timeline.enabled()) self.host.layers[layer].route_trace.pf_wasted += slot.want_len;
+            self.host.layers[layer].route_trace.pf_wasted += slot.want_len;
             _ = self.dropParkedForLayer(layer, true);
+            had_work = true;
         }
 
         const active_reading = self.isActiveReading(layer);
@@ -849,17 +1044,17 @@ pub const Prefetcher = struct {
             var clock = Clock.init();
             while (self.isActiveReading(layer) or self.committing_layer == layer) self.cv.wait(io, &self.mu) catch {};
             _ = self.host_wait_ns.fetchAdd(clock.lap(), .monotonic);
+            if (layer < self.layer_landed_len.len and (self.layer_landed_len[layer] > 0 or self.layer_landed_wasted[layer] > 0)) {
+                _ = self.consumeLandedLocked(layer, occurrences);
+            }
 
             if (self.findParked(layer)) |pi| {
                 const slot = &self.parked[pi];
                 var want_buf: [prefetch_plan.candidates_max]u16 = undefined;
                 var offsets_buf: [prefetch_plan.candidates_max][quant.component_count]u32 = undefined;
                 var lens_buf: [prefetch_plan.candidates_max][quant.component_count]u32 = undefined;
+                const slot_want_len: u64 = slot.want_len;
                 const want_len = copyMatchingStaged(slot, occurrences, &want_buf, &offsets_buf, &lens_buf);
-                if (timeline.enabled()) {
-                    self.host.layers[layer].route_trace.pf_late += want_len;
-                    self.host.layers[layer].route_trace.pf_wasted += @as(u64, slot.want_len) -| want_len;
-                }
                 const taken_buf = slot.buf;
                 slot.valid = false;
                 slot.want_len = 0;
@@ -869,9 +1064,12 @@ pub const Prefetcher = struct {
                 self.bumpGen(layer);
                 self.mu.unlock(io);
 
-                if (want_len > 0) {
-                    self.commitStaged(layer, want_buf[0..want_len], &offsets_buf, &lens_buf, taken_buf, occurrences) catch {};
-                }
+                const admitted_n: usize = if (want_len > 0)
+                    self.commitStaged(layer, want_buf[0..want_len], &offsets_buf, &lens_buf, taken_buf, occurrences, null) catch 0
+                else
+                    0;
+                self.host.layers[layer].route_trace.pf_late += admitted_n;
+                self.host.layers[layer].route_trace.pf_wasted += slot_want_len -| admitted_n;
 
                 self.mu.lockUncancelable(io);
                 const retain_cap = @max(self.pool.opts.bounce_cap, staging_retain_cap);
@@ -891,8 +1089,22 @@ pub const Prefetcher = struct {
 
         self.setLayerHeld(layer, false);
         if (self.touches(layer)) {
+            if (layer < self.layer_landed_len.len and (self.layer_landed_len[layer] > 0 or self.layer_landed_wasted[layer] > 0)) {
+                _ = self.consumeLandedLocked(layer, occurrences);
+            }
+            // The claim cancels an in-flight read no route of this forward wanted: pure waste.
+            if (active_reading) self.host.layers[layer].route_trace.pf_wasted += self.reading_count;
             self.bumpGen(layer);
             if (active_reading) self.pool.notifyCancelWatch();
+        } else {
+            // An on-time Phase-2 landing this forward means the prefetch supplied the layer: the claim is
+            // coverage (hit), not "no work". Landed experts the route did not pick count as waste, like parked.
+            const landed_hit = self.consumeLandedLocked(layer, occurrences);
+            if (!had_work and !landed_hit and first_claim) {
+                // Both claim paths can run for one layer in a forward (Spec MISS): only the first
+                // claim counts toward coverage, or `cover` is biased toward 0.
+                _ = self.claims_nowork.fetchAdd(1, .monotonic);
+            }
         }
         self.mu.unlock(io);
     }
@@ -954,6 +1166,7 @@ pub const Prefetcher = struct {
         job.m = @intCast(@min(m, n));
         job.want_len = @intCast(ranked);
         job.gen = self.genOf(layer);
+        job.epoch = self.forward_epoch;
         job.reserved = self.min_bytes;
         @memcpy(job.want[0..ranked], want[0..ranked]);
         @memcpy(job.cand[0..cand.len], cand);
@@ -1068,8 +1281,8 @@ pub const Prefetcher = struct {
             self.head = (self.head + 1) % jobs_max;
             self.len -= 1;
 
-            // Drop jobs already superseded by a host claim before touching credit or NVMe.
-            const stale_before = job.layer >= self.layer_gen.len or job.gen != self.layer_gen[job.layer].load(.acquire);
+            // Drop jobs already superseded by a host claim or forward boundary before touching credit or NVMe.
+            const stale_before = job.epoch != self.forward_epoch or job.layer >= self.layer_gen.len or job.gen != self.layer_gen[job.layer].load(.acquire);
             if (stale_before or job.want_len == 0) {
                 if (job.reserved != 0) self.credit.unreserve(job.reserved);
                 _ = self.jobs_stale_dropped.fetchAdd(1, .monotonic);
@@ -1126,11 +1339,24 @@ pub const Prefetcher = struct {
             @memcpy(self.reading_experts[0..wanted], job.want[0..wanted]);
             self.mu.unlock(io);
 
+            var landed: Landed = .{};
             var clock = Clock.init();
-            self.fillJobStaged(&job, job.want[0..wanted], &offsets, &lens, total_stage) catch {};
+            self.fillJobStaged(&job, job.want[0..wanted], &offsets, &lens, total_stage, &landed) catch {};
             _ = self.job_ns.fetchAdd(clock.lap(), .monotonic);
 
             self.mu.lockUncancelable(io);
+            if (landed.committed and job.epoch == self.forward_epoch and job.layer < self.layer_landed_len.len) {
+                if (landed.admitted_len > 0) {
+                    const cur = self.layer_landed_len[job.layer];
+                    const room: u16 = @as(u16, prefetch_plan.candidates_max) -| cur;
+                    const n_copy: u16 = @min(room, landed.admitted_len);
+                    @memcpy(self.layer_landed_want[job.layer][cur .. cur + n_copy], landed.admitted[0..n_copy]);
+                    self.layer_landed_len[job.layer] = cur + n_copy;
+                }
+                if (landed.unadmitted > 0) {
+                    self.layer_landed_wasted[job.layer] +|= landed.unadmitted;
+                }
+            }
             self.reading_layer = -1;
             self.reading_count = 0;
             self.committing_layer = -1;
@@ -1139,6 +1365,13 @@ pub const Prefetcher = struct {
             self.mu.unlock(io);
         }
     }
+
+    const Landed = struct {
+        committed: bool = false,
+        admitted_len: u16 = 0,
+        unadmitted: u16 = 0,
+        admitted: [prefetch_plan.candidates_max]u16 = undefined,
+    };
 
     /// Two-phase staged prefetch: Phase 1 reads uncached experts into worker-private `self.staging` without touching
     /// caches or slabs; Phase 2 verifies `job.gen` and copies RAM->slab under `committing_layer` (or parks if held).
@@ -1149,6 +1382,7 @@ pub const Prefetcher = struct {
         offsets: *const [prefetch_plan.candidates_max][quant.component_count]u32,
         lens: *const [prefetch_plan.candidates_max][quant.component_count]u32,
         total_stage: usize,
+        landed: *Landed,
     ) !void {
         const io = std.Io.Threaded.global_single_threaded.io();
         const layer = &self.host.layers[job.layer];
@@ -1193,7 +1427,7 @@ pub const Prefetcher = struct {
         self.mu.lockUncancelable(io);
         self.reading_layer = -1;
         self.reading_count = 0;
-        const stale_after = job.layer >= self.layer_gen.len or job.gen != self.layer_gen[job.layer].load(.acquire);
+        const stale_after = job.epoch != self.forward_epoch or job.layer >= self.layer_gen.len or job.gen != self.layer_gen[job.layer].load(.acquire);
         if (self.quit or stale_after or !layer.active or layer.borrowed or layer.grouped == null or layer.slabs.len != n) {
             _ = self.jobs_stale_dropped.fetchAdd(1, .monotonic);
             self.trimIdleBuf(&self.staging);
@@ -1211,9 +1445,18 @@ pub const Prefetcher = struct {
         self.cv.broadcast(io);
         self.mu.unlock(io);
 
-        // Phase 2: microsecond RAM->slab commit of staged experts.
+        // Phase 2: microsecond RAM->slab commit of staged experts. Publish only the actually-admitted ids
+        // in `workerMain` under `self.mu` (checked against `forward_epoch`), and count unadmitted reads as waste.
         defer self.trimIdleBuf(&self.staging);
-        try self.commitStaged(job.layer, active_want, offsets, lens, stage, &.{});
+        const admitted_n = self.commitStaged(job.layer, active_want, offsets, lens, stage, &.{}, &landed.admitted) catch |err| {
+            landed.committed = true;
+            landed.admitted_len = 0;
+            landed.unadmitted = @intCast(@min(active_want.len, std.math.maxInt(u16)));
+            return err;
+        };
+        landed.committed = true;
+        landed.admitted_len = @intCast(@min(admitted_n, std.math.maxInt(u16)));
+        landed.unadmitted = @intCast(@min(active_want.len -| admitted_n, std.math.maxInt(u16)));
     }
 
     fn parkJob(
@@ -1286,12 +1529,13 @@ pub const Prefetcher = struct {
         lens: *const [prefetch_plan.candidates_max][quant.component_count]u32,
         stage: []const u8,
         pinned: []const u16,
-    ) !void {
+        admitted_out: ?[]u16,
+    ) !usize {
         const layer = &self.host.layers[layer_idx];
-        const gl = layer.grouped orelse return;
+        const gl = layer.grouped orelse return 0;
         const n = quant.component_count;
         const count: usize = gl.groups.count;
-        if (!layer.active or layer.borrowed or layer.slabs.len != n) return;
+        if (!layer.active or layer.borrowed or layer.slabs.len != n) return 0;
         const allocator = self.host.allocator;
 
         var txn = FillTxn.init(allocator, null);
@@ -1329,11 +1573,12 @@ pub const Prefetcher = struct {
         }
         if (admitted_experts == 0) {
             _ = txn.commit();
-            return;
+            return 0;
         }
 
         const slab_set = try txn.beginSlabs(layer.slabs, .all);
         txn.markIoStarted();
+        var written: usize = 0;
         for (resolutions[0..count], 0..) |resolution, g| {
             for (resolution.bindings) |binding| {
                 if (binding.hit) continue;
@@ -1346,6 +1591,10 @@ pub const Prefetcher = struct {
                     if (dst.len < staged_bytes.len) return error.InvalidExpertSlab;
                     io_util.fastCopy(dst[0..staged_bytes.len], staged_bytes);
                 }
+                if (admitted_out) |out| {
+                    if (written < out.len) out[written] = expert;
+                }
+                written += 1;
             }
         }
         try txn.retireSet(slab_set);
@@ -1356,7 +1605,8 @@ pub const Prefetcher = struct {
         }
         _ = txn.commit();
         _ = self.jobs_run.fetchAdd(1, .monotonic);
-        _ = self.experts_read.fetchAdd(admitted_experts, .monotonic);
+        _ = self.experts_read.fetchAdd(written, .monotonic);
+        return written;
     }
 };
 
@@ -1590,4 +1840,69 @@ test "prefetcher: staging cutoff precedes credit debit and stageSpanChecked guar
     const ok_place = try Prefetcher.stageSpanChecked(1, 128);
     try t.expectEqual(@as(u32, @intCast(io_mod.pageSize())), ok_place.off);
     try t.expectEqual(io_mod.pageSize() + 128, ok_place.end);
+}
+
+test "prefetcher: drainLandedWaste folds unclaimed admissions and overlapping landed+active claims account hits and waste" {
+    const t = std.testing;
+    var layers: [3]LayerState = @splat(.{});
+    var gens: [3]std.atomic.Value(u32) = @splat(.init(0));
+    var held: [3]bool = @splat(false);
+    var claimed: [3]bool = @splat(false);
+    var landed_len: [3]u16 = .{ 2, 2, 2 };
+    var landed_wasted: [3]u16 = .{ 1, 1, 1 };
+    var landed_want: [3][prefetch_plan.candidates_max]u16 = @splat(@splat(0));
+    landed_want[0][0] = 4;
+    landed_want[0][1] = 9;
+    landed_want[1][0] = 5;
+    landed_want[1][1] = 11;
+    landed_want[2][0] = 6;
+    landed_want[2][1] = 12;
+
+    var pf: Prefetcher = .{
+        .live = .init(2),
+        .host = .{
+            .allocator = t.allocator,
+            .store = undefined,
+            .fds = &.{},
+            .layers = &layers,
+            .drop = null,
+            .cache_snapshots = undefined,
+        },
+        .pool = undefined,
+        .thread = undefined,
+        .credit = PrefetchCredit.unmetered,
+        .layer_gen = &gens,
+        .layer_held = &held,
+        .layer_claimed = &claimed,
+        .layer_landed_len = &landed_len,
+        .layer_landed_wasted = &landed_wasted,
+        .layer_landed_want = &landed_want,
+    };
+
+    // 1. Overlapping landed + parked in claimForSpec: layer 0 has landed {4, 9} (+1 unadmitted) AND a non-matching parked read (want_len=3).
+    pf.parked[0] = .{ .valid = true, .layer = 0, .gen = 0, .want_len = 3 };
+    pf.claimForSpec(0, &.{ 4, 8 }, &.{});
+    try t.expectEqual(@as(u64, 1), layers[0].route_trace.pf_hit); // expert 4 hit
+    try t.expectEqual(@as(u64, 5), layers[0].route_trace.pf_wasted); // 1 unadmitted + 1 missed landing (9) + 3 dropped parked
+    try t.expectEqual(@as(u16, 0), landed_len[0]);
+    try t.expectEqual(@as(u16, 0), landed_wasted[0]);
+
+    // 2. Overlapping landed + parked in claimForRoute: layer 1 has landed {5, 11} (+1 unadmitted) AND a non-matching parked read (want_len=2).
+    pf.parked[1] = .{ .valid = true, .layer = 1, .gen = 0, .want_len = 2 };
+    pf.claimForRoute(1, &.{ 5, 10 });
+    try t.expectEqual(@as(u64, 1), layers[1].route_trace.pf_hit); // expert 5 hit
+    try t.expectEqual(@as(u64, 4), layers[1].route_trace.pf_wasted); // 2 dropped parked + 1 unadmitted + 1 missed landing (11)
+    try t.expectEqual(@as(u16, 0), landed_len[1]);
+    try t.expectEqual(@as(u16, 0), landed_wasted[1]);
+
+    // 3. Forward ends without claiming layer 2: drainLandedWaste folds BOTH unclaimed admissions (2) and unadmitted (1).
+    pf.drainLandedWaste();
+    try t.expectEqual(@as(u64, 0), layers[2].route_trace.pf_hit);
+    try t.expectEqual(@as(u64, 3), layers[2].route_trace.pf_wasted);
+    try t.expectEqual(@as(u16, 0), landed_len[2]);
+    try t.expectEqual(@as(u16, 0), landed_wasted[2]);
+
+    // Calling drainLandedWaste again is a no-op.
+    pf.drainLandedWaste();
+    try t.expectEqual(@as(u64, 3), layers[2].route_trace.pf_wasted);
 }

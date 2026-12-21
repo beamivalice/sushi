@@ -45,6 +45,9 @@ pub const Breakdown = struct {
     copy_ns: u64 = 0,
     unions: u64 = 0,
     hosted_ns: u64 = 0,
+    pf_hit: u64 = 0,
+    pf_wasted: u64 = 0,
+    pf_late: u64 = 0,
     route_linear: RouteClass = .{},
     route_full: RouteClass = .{},
     probe: bool = false,
@@ -72,6 +75,11 @@ pub const LayerStats = struct {
     fill_wait_ns: u64 = 0,
     compute_ns: u64 = 0,
     hosted_ns: u64 = 0,
+    /// Prefetch claim outcomes this forward: routed experts already in cache thanks to a prefetch, prefetched
+    /// experts no route wanted, and prefetches that landed after their layer routed.
+    pf_hit: u64 = 0,
+    pf_wasted: u64 = 0,
+    pf_late: u64 = 0,
 };
 
 pub const Clock = struct {

@@ -13,6 +13,7 @@ const flag_value = @import("flag_value.zig");
 const model_settings_mod = @import("model_settings.zig");
 const effort_mod = @import("effort.zig");
 const prefix_policy = @import("prefix_policy.zig");
+const prefetch_plan = @import("prefetch_plan.zig");
 const loop_spec = @import("loop_spec.zig");
 const arch_config = @import("arch/config.zig");
 const arch_handles = @import("arch/handles.zig");
@@ -21,7 +22,7 @@ const arch_meta = @import("arch/meta.zig");
 pub const SharedState = struct {
     qwen_gdn_f32: bool = true,
     drop_expert: u16 = 0,
-    ssd_prefetch: ?u8 = null,
+    ssd_prefetch: ?SsdPrefetchMode = null,
     engram_flags: flag_value.TableCacheFlags = .{},
     import_min_bytes: usize = 1 << 20,
     owned_bytes: std.atomic.Value(u64) = .init(0),
@@ -48,6 +49,15 @@ pub fn parseSsdPrefetch(value: []const u8) ?u8 {
     for (value) |c| if (c < '0' or c > '9') return null;
     const pct = std.fmt.parseInt(u8, value, 10) catch return null;
     return if (pct <= 100) pct else null;
+}
+
+pub const SsdPrefetchMode = union(enum) { pct: u8, auto };
+
+/// `--ssd-prefetch` value: an integer 0..100, or `auto` for the adaptive credit.
+pub fn parseSsdPrefetchMode(value: []const u8) ?SsdPrefetchMode {
+    if (std.mem.eql(u8, value, "auto")) return .auto;
+    const pct = parseSsdPrefetch(value) orelse return null;
+    return .{ .pct = pct };
 }
 
 pub const HiddenAct = enum { gelu_approx, gelu, silu, relu_sq };
@@ -381,7 +391,7 @@ pub const ModelConfig = struct {
     engram_env: engram_store.EnvOverrides = .{},
 
     /// `--ssd-prefetch` as given; `overrides.ssd_prefetch` holds the model-settings.json override (`ssdPrefetchPct`).
-    ssd_prefetch: ?u8 = null,
+    ssd_prefetch: ?SsdPrefetchMode = null,
     /// A test load that asserts nothing of the warm skips it (read only in test builds); a served load never sets it.
     test_skip_warm: bool = false,
     expert_ssd_budget_bytes: u64 = 0,
@@ -1127,7 +1137,23 @@ pub const ModelConfig = struct {
 
     /// Percent of the SSD read rate the expert prefetch may use: the launch flag, else the model setting, else the default.
     pub fn ssdPrefetchPct(self: *const ModelConfig) u8 {
-        return self.ssd_prefetch orelse self.overrides.ssd_prefetch orelse default_ssd_prefetch;
+        const mode = self.ssd_prefetch orelse return self.overrides.ssd_prefetch orelse default_ssd_prefetch;
+        return switch (mode) {
+            .pct => |p| p,
+            // `auto` starts the adaptive credit at the plan's percent; the launch flag outranks the model setting.
+            .auto => prefetch_plan.auto_start_pct,
+        };
+    }
+
+    /// Whether the launch flag was `--ssd-prefetch auto` (the adaptive credit).
+    pub fn ssdPrefetchAuto(self: *const ModelConfig) bool {
+        return if (self.ssd_prefetch) |mode| mode == .auto else false;
+    }
+
+    /// Whether a streamed load runs the expert prefetch: any nonzero percent, or `--ssd-prefetch auto`
+    /// (which starts at `prefetch_plan.auto_start_pct` and adapts).
+    pub fn ssdPrefetchOn(self: *const ModelConfig) bool {
+        return self.ssdPrefetchPct() > 0;
     }
 
     /// The unresolved `--expert-cache-bias` setting: the launch flag, else the model setting, else `off`.
@@ -1136,25 +1162,38 @@ pub const ModelConfig = struct {
     }
 
     /// The SSD prefix-cache layout discriminator for `--expert-cache-bias`: 0 where the layout does not bias picks
-    /// or bias is off, `-bias` (strictly negative, sign bit 1) for auto-calibrated presets (`low|medium|high|max`)
+    /// or bias is off, `-bias` (strictly negative, in `[-2, 0)`) for auto-calibrated presets (`low|medium|high|max`)
     /// so auto profiles live in a namespace mathematically disjoint from every legal raw float in `[0, 2]`,
-    /// otherwise `+bias` (strictly positive) for explicit raw scalar overrides.
+    /// `-(bias + 4)` (strictly below `-4`) for `auto`, whose target mean moves live and must never share
+    /// cached picks with any pinned bracket, otherwise `+bias` (strictly positive) for explicit raw overrides.
     pub fn expertCacheBiasLayoutKey(self: *const ModelConfig) f32 {
         const traits = @import("arch/config.zig").expertStream(self);
         if (!traits.cache_bias) return 0;
         const bias = self.expertCacheBias();
         if (!(bias > 0)) return 0;
-        if (traits.cache_bias_auto and self.expertCacheBiasAuto()) return -bias;
+        if (traits.cache_bias_auto) {
+            if (self.expertCacheBiasAdaptive()) return -(bias + 4.0);
+            if (self.expertCacheBiasAuto()) return -bias;
+        }
         return bias;
     }
 
     /// Whether per-layer router-gap auto calibration is active: true on arches with `traits.cache_bias_auto == true`
-    /// for every active named preset (`low|medium|high|max`; legacy `"auto"` aliases to `.medium`), false for `off`
-    /// and explicit raw float overrides (`.raw`).
+    /// for every active named preset (`low|medium|high|max|auto`), false for `off` and explicit raw float overrides (`.raw`).
     pub fn expertCacheBiasAuto(self: *const ModelConfig) bool {
         if (!@import("arch/config.zig").expertStream(self).cache_bias_auto) return false;
         return switch (self.expertCacheBiasSetting()) {
             .preset => |p| p != .off,
+            .raw => false,
+        };
+    }
+
+    /// Whether the adaptive target-mean controller runs: only the `auto` preset on arches with
+    /// `traits.cache_bias_auto == true`.
+    pub fn expertCacheBiasAdaptive(self: *const ModelConfig) bool {
+        if (!@import("arch/config.zig").expertStream(self).cache_bias_auto) return false;
+        return switch (self.expertCacheBiasSetting()) {
+            .preset => |p| p == .auto,
             .raw => false,
         };
     }

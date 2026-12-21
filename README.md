@@ -11,6 +11,7 @@ Which pack suits your Mac, and running a bigger one from the SSD: [Choosing a pa
 Multi-pass looped reasoning and `LoopCD-Hidden` on DeepSeek-V4.1 & Qwen4/Qwen3.8 STQ packs (Cooler-only): [Looped reasoning guide](docs/usage-loop.md).
 
 * [NemoChonk-Nano-95B-A7B-Preview-Sushi-STQ-2bpw](https://huggingface.co/beamster/NemoChonk-Nano-95B-A7B-Preview-Sushi-STQ-2bpw) (Mistral 5 Nano, 26.99 GiB on disk, 32 GB+ Macs — resident on 48 GB / 36 GB `--no-vision`, streamed on 32 GB, text and image input, `sushi pull nemochonk-nano:2bpw`)
+* [NemoChonk-Nano-95B-A7B-Preview-Sushi-STQ-2.75bpw](https://huggingface.co/beamster/NemoChonk-Nano-95B-A7B-Preview-Sushi-STQ-2.75bpw) (Mistral 5 Nano, 34.73 GiB on disk, recommended for 48 GB Macs — 100% resident with wired-limit tweak or streamed stock, Eigen-SWA E2E tuned KLD 0.0302 / 93.60% top-1, text and image input, `sushi pull nemochonk-nano:2.75bpw`)
 * [NemoChonk-Nano-95B-A7B-Preview-Sushi](https://huggingface.co/beamster/NemoChonk-Nano-95B-A7B-Preview-Sushi) (Mistral 5 Nano, 49.05 GiB on disk, recommended for 64 GB+ Macs, text and image input, `sushi pull nemochonk-nano`)
 * [NemoChonk-Flash-422B-A24B-Preview-Sushi-STQ-2.4bpw](https://huggingface.co/beamster/NemoChonk-Flash-422B-A24B-Preview-Sushi-STQ-2.4bpw) (Mistral 5 Flash, 111.77 GiB on disk, 128 GB+ Macs with SSD expert streaming, resident on 192/256 GB, E2E KL-tuned KLD 0.0635 / 94.1% top-1, text and image input, `sushi pull nemochonk-flash:2.4bpw`)
 * [NemoChonk-Flash-422B-A24B-Preview-Sushi](https://huggingface.co/beamster/NemoChonk-Flash-422B-A24B-Preview-Sushi) (Mistral 5 Flash, 179.77 GiB on disk, 128 GB with SSD expert streaming, recommended for 256 GB+ Macs, text and image input, `sushi pull nemochonk-flash`)
@@ -31,6 +32,7 @@ Multi-pass looped reasoning and `LoopCD-Hidden` on DeepSeek-V4.1 & Qwen4/Qwen3.8
 
 <p align="center"><img src="docs/assets/kld-chart.png" alt="KLD vs size" width="100%"></p>
 
+* NemoChonk-Nano-95B-A7B-Preview-Sushi-STQ-2.75bpw (Eigen-SWA E2E KL-tuned) scores KLD 0.0302 (top-1 agreement 93.60%); NemoChonk-Nano-95B-A7B-Preview-Sushi-STQ-2bpw scores 0.0799 (90.04%)
 * NemoChonk-Flash-422B-A24B-Preview-Sushi-STQ-2.4bpw (E2E KL-tuned) scores KLD 0.0635 (top-1 agreement 94.1%)
 * DeepSeek-V4.1-Flash-1214-Sushi-STQ-1.75bpw (Robust Fisher + E2E + weight-space calibrated) scores to-first-EOS KLD 0.1849 (top-1 agreement 87.64%) on the eight-category Cooler reading; DeepSeek-V4.1-Flash-1214-Sushi-STQ-2.7bpw scores 0.0478 (94.22%) on Cooler
 * Qwen3.8-Flash-Next-Sushi-STQ-4bpw scores KLD 0.0111 (top-1 agreement 96.35%), Qwen3.8-Flash-Next-Sushi-STQ-2.75bpw rev 2.0 scores 0.0250 (94.73%), and Qwen3.8-Flash-Next-Sushi-STQ-2bpw scores 0.0637

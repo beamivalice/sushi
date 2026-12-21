@@ -202,7 +202,7 @@ pub fn init(io: std.Io, allocator: std.mem.Allocator, config: Config, weights: *
 
     if (shell.expert_stream) |eng| {
         try arch_host.awaitStreamedExperts(eng);
-        try arch_host.startExpertPrefetch("[step5]", eng, st.model.?, config.ssdPrefetchPct(), prefetch_lead_rows);
+        try arch_host.startExpertPrefetch("[step5]", eng, st.model.?, config.ssdPrefetchPct(), config.ssdPrefetchAuto(), prefetch_lead_rows);
     }
     arch_host.finishCoolerBoot(&config);
     return shell;
@@ -341,7 +341,7 @@ pub fn coolerPipelineScope(config: *const Config) [16]u8 {
         .{ "expert resident", @intFromBool(config.expert_resident) },
         .{ "mtp", @intFromBool(drafterOn(config)) },
         .{ "mtp layers", if (drafterOn(config)) @min(c.num_nextn_predict_layers, step5_mtp.max_layers) else 0 },
-        .{ "ssd prefetch", @intFromBool(config.ssdPrefetchPct() > 0) },
+        .{ "ssd prefetch", @intFromBool(config.ssdPrefetchOn()) },
         .{ "kv offload", @intFromBool(config.kv_offload_active) },
         .{ "vision layers", if (c.vision_config) |v| v.layers else 0 },
         .{ "vision width", if (c.vision_config) |v| v.width else 0 },
@@ -388,7 +388,7 @@ pub fn archWarmMarkerFor(
     cooler_pipelines.addQuantConfigDigest(&d, config);
     d.addInt("expert cache", config.expert_cache_bytes);
     d.addInt("ssd budget", config.expert_ssd_budget_bytes);
-    d.addInt("ssd prefetch", @intFromBool(config.ssdPrefetchPct() > 0));
+    d.addInt("ssd prefetch", @intFromBool(config.ssdPrefetchOn()));
     d.addInt("vision mlp inter", if (c) |sc| (if (sc.vision_config) |v| v.mlp_inter else 0) else 0);
     d.addInt("vision quant bits", vq_bits);
     d.addInt("vision quant group", vq_group);
@@ -470,12 +470,12 @@ pub fn planRecord(xfm: Model, loaded_tower: ?*@import("../arch/media.zig").Tower
 
     const cooler_pipelines = @import("../arch/cooler_pipelines.zig");
     const offload_env: cooler_pipelines.EnvelopeKvOffload = if (step5_offload.runtimeForModel(m)) |rt|
-        cooler_pipelines.EnvelopeKvOffload.on(rt.geometry.page_bytes, @intFromEnum(kv_offload.policy), rt.n_slabs)
+        cooler_pipelines.EnvelopeKvOffload.on(rt.geometry.page_bytes, @backingInt(kv_offload.policy), rt.n_slabs)
     else if (xfm.config.kv_offload_active and xfm.config.kv_offload_slab_bytes > 0) blk: {
         const kv_bits: u8 = if (kv.isQuant()) kv.bits else 16;
         const g = bill.pageGeometryFor(&m.config, kv_bits);
         break :blk if (g.offloaded_layers > 0 and g.page_bytes > 0)
-            cooler_pipelines.EnvelopeKvOffload.on(g.page_bytes, @intFromEnum(kv_offload.policy), @intCast(xfm.config.kv_offload_slab_bytes / g.page_bytes))
+            cooler_pipelines.EnvelopeKvOffload.on(g.page_bytes, @backingInt(kv_offload.policy), @intCast(xfm.config.kv_offload_slab_bytes / g.page_bytes))
         else
             .off;
     } else .off;

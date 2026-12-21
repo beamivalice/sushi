@@ -508,7 +508,7 @@ pub fn tryParseLaunchArgs(
                 .expert_cache_bias => {
                     i += 1;
                     model_settings_mod.shared().expert_cache_bias_flag = expert_plan.parseCacheBias(args[i]) catch {
-                        return .{ .refused = ParseDiagnostic.fmt(.bad_value, "--expert-cache-bias: expected off, low, medium, high, max, or a number from 0 to {d}, got '{s}'", .{ expert_plan.MAX_CACHE_BIAS, args[i] }) };
+                        return .{ .refused = ParseDiagnostic.fmt(.bad_value, "--expert-cache-bias: expected off, low, medium, high, max, auto, or a number from 0 to {d}, got '{s}'", .{ expert_plan.MAX_CACHE_BIAS, args[i] }) };
                     };
                 },
                 .prefill_decode_share => {
@@ -616,8 +616,9 @@ pub fn tryParseLaunchArgs(
                 },
                 .ssd_prefetch => {
                     i += 1;
-                    model_mod.shared().ssd_prefetch = model_mod.parseSsdPrefetch(args[i]) orelse {
-                        return .{ .refused = ParseDiagnostic.fmt(.bad_value, "--ssd-prefetch: expected an integer in 0..100; got '{s}'", .{args[i]}) };
+                    // One field, so a repeated flag simply overwrites: last flag wins.
+                    model_mod.shared().ssd_prefetch = model_mod.parseSsdPrefetchMode(args[i]) orelse {
+                        return .{ .refused = ParseDiagnostic.fmt(.bad_value, "--ssd-prefetch: expected an integer in 0..100 or auto; got '{s}'", .{args[i]}) };
                     };
                 },
                 .loop, .no_loop, .loop_depth, .loopcd_omega, .loopcd_ref, .loop_exit_cos => {
@@ -932,7 +933,10 @@ pub fn pinLaunchFlags(given: struct {
     }
     if (model_mod.shared().engram_flags.rows) |r| locks.modelMut("engram_cache_rows").pin("{s}", .{@tagName(r)});
     if (model_mod.shared().engram_flags.scales) |s| locks.modelMut("engram_resident_scales").pin("{s}", .{@tagName(s)});
-    if (model_mod.shared().ssd_prefetch) |p| locks.modelMut("ssd_prefetch").pin("{d}", .{p});
+    if (model_mod.shared().ssd_prefetch) |m| switch (m) {
+        .pct => |p| locks.modelMut("ssd_prefetch").pin("{d}", .{p}),
+        .auto => locks.modelMut("ssd_prefetch").pin("auto", .{}),
+    };
     if (model_settings_mod.shared().preserve_thinking_flag) |p| locks.modelMut("preserve_thinking").pin("{s}", .{if (p) "on" else "off"});
     if (model_settings_mod.shared().expert_cache_bias_flag) |b| {
         var bias_buf: [32]u8 = undefined;
@@ -1476,8 +1480,20 @@ test "launch flags: in-process parser accepts --ssd-prefetch, key-file flags, an
             .ok => {},
             else => return error.TestUnexpectedResult,
         }
-        try std.testing.expectEqual(@as(?u8, c.want), model_mod.shared().ssd_prefetch);
+        try std.testing.expectEqual(@as(?model_mod.SsdPrefetchMode, .{ .pct = c.want }), model_mod.shared().ssd_prefetch);
     }
+
+    // Repeated flags: the last one wins, and `auto` survives as the adaptive mode.
+    switch (tryParseLaunchArgs(a, io, &.{ "sushi", "--ssd-prefetch", "auto", "--ssd-prefetch", "0" }, 1)) {
+        .ok => {},
+        else => return error.TestUnexpectedResult,
+    }
+    try std.testing.expectEqual(@as(?model_mod.SsdPrefetchMode, .{ .pct = 0 }), model_mod.shared().ssd_prefetch);
+    switch (tryParseLaunchArgs(a, io, &.{ "sushi", "--ssd-prefetch", "40", "--ssd-prefetch", "auto" }, 1)) {
+        .ok => {},
+        else => return error.TestUnexpectedResult,
+    }
+    try std.testing.expectEqual(@as(?model_mod.SsdPrefetchMode, .auto), model_mod.shared().ssd_prefetch);
 
     switch (tryParseLaunchArgs(a, io, &.{
         "sushi",

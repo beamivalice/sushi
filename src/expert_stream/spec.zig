@@ -183,10 +183,13 @@ pub fn SpecFor(comptime Engine: type) type {
             // this layer's router ids, so any deferred reader leases from an earlier missed layer are retired
             // instead of lingering in `.leased` across a streak of hits and blocking `Prefetcher.fillJob`.
             self.drainPendingReaders();
+            const tr = layer.route_trace.take();
+            layer.stats.pf_hit += tr.pf_hit;
+            layer.stats.pf_wasted += tr.pf_wasted;
+            layer.stats.pf_late += tr.pf_late;
             if (tl_on) {
                 const tl_end = timeline.nowNs();
                 const dur = if (tl_end > tl_t0) tl_end - tl_t0 else 0;
-                const tr = layer.route_trace.take();
                 const mean_dlogit: f64 = if (tr.flips > 0) tr.dlogit_sum / @as(f64, @floatFromInt(tr.flips)) else 0.0;
                 timeline.recordExpertRoute(@intCast(layer_index), dur, distinct, 0, tr.flips, mean_dlogit, tr.starved, 0, tr.pf_hit, tr.pf_wasted, tr.pf_late, "spec_hit");
             }

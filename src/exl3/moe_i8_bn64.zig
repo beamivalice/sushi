@@ -312,7 +312,7 @@ pub const RESIDENT_PACK_SOURCE: [:0]const u8 = src_f16.residentGemm(MOE_GEMM_I8_
 pub const RESIDENT_TM_SOURCE: [:0]const u8 = src_f16.residentGemm(MOE_GEMM_I8_BN64_TM_SOURCE, true);
 /// Legacy alias for pair-major resident source.
 pub const RESIDENT_SOURCE: [:0]const u8 = RESIDENT_TM_SOURCE;
-/// 4-SG (`128` threads) pair-major `BM=64, BN=64` resident source, retained for wide 80-core M5 Ultra (`Class.d`).
+/// 4-SG (`128` threads) pair-major `BM=64, BN=64` resident source, retained for wide 64-core M5 Ultra (`Class.d`).
 pub const RESIDENT_4SG_SOURCE: [:0]const u8 = src_f16.residentGemm(rg_kernels.MOE_GEMM_I8_BN64_SOURCE, true);
 
 const Key = struct {

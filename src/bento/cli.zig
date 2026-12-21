@@ -231,11 +231,11 @@ pub const USAGE =
 pub const USAGE_TUNE =
     \\usage: bento tune --pack DIR --source DIR --plan DIR [--work DIR] [--out DIR]
     \\  --mode run|preflight|probe|write   Default run requires --work. Write needs only --pack, --work and --out.
-    \\  --which auto|best|final|best-scored   Auto chooses an improvement, otherwise final.
+    \\  --which auto|best|final|best-scored|eigen-swa   Auto chooses lowest-KL improvement, otherwise final.
     \\  --groups ebnhgr   e experts, b banks, n norms/sinks, h mixes, g group scales, r router (default ebn)
     \\  --epochs N --max-steps N (per epoch, 0 unlimited) --evals-per-epoch N --seed N
     \\  --lr F --trunk-lr F --norm-lr F --group-scale-lr F --router-lr F
-    \\  --weight-decay F --lr-schedule cosine|constant --cotangent-target F
+    \\  --weight-decay F --lr-schedule cosine|constant --cotangent-target F --eigen-swa
     \\  --min-expert-tokens N --soft-coverage-tau F --coverage-stride N
     \\  --batch-tokens N --eval-batch-tokens N --val-windows N --head-chunk N
     \\  --checkpoint-every N --min-free-gb F (0 disables) --resident-codes-gb F (0 streams)
@@ -528,11 +528,14 @@ pub fn usageFor(sub: Subcommand) []const u8 {
         \\bento pack-mistral5-stq --model <source> --out <dir> --capture <calib-dir>
         \\  [--workers N] [--resume] [--embed-codec fast6_g1] [--output-codec fast6_g1]
         \\  [--trunk-codec fast6_g1] [--vision-codec fast8]
-        \\  [--target-bpw <float>] [--w1-bonus <float>] [--scrub-floor auto|on|off]
+        \\  [--target-bpw <float>] [--rates <bpw,...>] [--floor-max-frac <float>]
+        \\  [--w1-bonus <float>] [--scrub-floor auto|on|off]
         \\  [--layer-range <start>..<end>]
         \\Target averages W1 and W2 over live weights (2.00–4.00, default 2.00).
-        \\W1 bonus requests the gap above W2 (0–2.5 in 0.25 steps, default 0.5).
-        \\Rates snap to the PAIR1 grid. Use 0 for symmetric banks.
+        \\Rates accepts 2–21 strictly increasing PAIR1 grid values (1.5–4.0 in 0.125 steps).
+        \\Floor-max-frac caps the per-layer share of floor-rate experts (0–1, default 0.30).
+        \\W1 bonus requests the gap above W2 (0–2.5 in 0.25 steps, default 0.5); W1/W2 splits
+        \\snap to the PAIR1 grid while preserving each expert's mean rate. Use 0 for symmetric banks.
         \\Scrub floor defaults on for Flash 2.40 only. At >=50% or >=25% dead
         \\channels, require the highest or second-highest layer rate respectively.
         \\Layer range (1-based inclusive, e.g. 19..37 or 35) packs only those layer
@@ -652,6 +655,8 @@ fn tuneValue(comptime T: type, value: []const u8) ArgError!T {
     if (T == tune_types.ExportWhich) {
         if (std.mem.eql(u8, value, "best-scored")) return .best_scored;
         if (std.mem.eql(u8, value, "best_scored")) return error.BadFlagValue;
+        if (std.mem.eql(u8, value, "eigen-swa")) return .eigen_swa;
+        if (std.mem.eql(u8, value, "eigen_swa")) return error.BadFlagValue;
     }
     if (T == ?f64) return try tuneValue(f64, value);
     return switch (@typeInfo(T)) {
@@ -676,6 +681,10 @@ fn parseTuneArgs(args: []const []const u8, diag: ?*Diag) ArgError!Options {
         if (std.mem.eql(u8, flag, "--help") or std.mem.eql(u8, flag, "-h")) {
             opts.help = true;
             return opts;
+        }
+        if (std.mem.eql(u8, flag, "--eigen-swa")) {
+            cfg.eigen_swa = true;
+            continue :flags;
         }
         if (diag) |d| d.flag = flag;
         // Each entry names the flag, destination field and whether zero is forbidden.
@@ -813,6 +822,24 @@ fn parseMistral5(args: []const []const u8, diag: ?*Diag, sub: Subcommand) ArgErr
             const target = std.fmt.parseFloat(f64, try nextValue(args, &i, flag, diag)) catch return error.BadFlagValue;
             if (!(target >= 2 and target <= 4) or @round(target * 100) / 100 != target) return error.BadFlagValue;
             o.m5_rates.target_tenths = @round(target * 100) / 10;
+        } else if (stq and std.mem.eql(u8, flag, "--rates")) {
+            const raw = try nextValue(args, &i, flag, diag);
+            const plan_mod = @import("arch/mistral5_stq_plan.zig");
+            var buf: [plan_mod.grid.len]u8 = undefined;
+            var n_rates: usize = 0;
+            var it = std.mem.splitScalar(u8, raw, ',');
+            while (it.next()) |tok| {
+                if (tok.len == 0 or n_rates >= buf.len) return error.BadFlagValue;
+                const bpw = std.fmt.parseFloat(f64, tok) catch return error.BadFlagValue;
+                if (!(bpw >= 1.5 and bpw <= 4.0) or @round(bpw * 8) != bpw * 8) return error.BadFlagValue;
+                buf[n_rates] = @intFromFloat(@round(bpw * 16));
+                n_rates += 1;
+            }
+            o.m5_rates.setRates(buf[0..n_rates]) catch return error.BadFlagValue;
+        } else if (stq and std.mem.eql(u8, flag, "--floor-max-frac")) {
+            const frac = std.fmt.parseFloat(f64, try nextValue(args, &i, flag, diag)) catch return error.BadFlagValue;
+            if (!std.math.isFinite(frac) or std.math.signbit(frac) or frac < 0 or frac > 1) return error.BadFlagValue;
+            o.m5_rates.floor_max_frac = frac;
         } else if (stq and std.mem.eql(u8, flag, "--scrub-floor")) {
             o.m5_rates.scrub_floor = std.meta.stringToEnum(mistral5.ScrubFloor, try nextValue(args, &i, flag, diag)) orelse return error.BadFlagValue;
         } else if (stq and std.mem.eql(u8, flag, "--w1-bonus")) {
@@ -857,6 +884,18 @@ fn parseMistral5(args: []const []const u8, diag: ?*Diag, sub: Subcommand) ArgErr
     if (sub != .vision_mistral5 and o.out.len == 0) return error.MissingOut;
     if (stq and o.capture.len == 0) return error.MissingM5Capture;
     if (stq and (o.m5.embed_codec != .fast6_g1 or o.m5.output_codec != .fast6_g1 or o.m5.trunk_codec != .fast6_g1 or o.m5.vision_codec != .fast8)) return error.BadFlagValue;
+    if (stq and o.m5_rates.rates_len > 0) {
+        const cfg = o.m5_rates.config(false);
+        const r = cfg.rateList();
+        const target_units: u64 = @intFromFloat(@round(cfg.target_tenths * 10) * 16);
+        const max_units = @as(u64, r[r.len - 1]) * 100;
+        const eff_min = if (cfg.floor_max_frac == 0) r[1] else r[0];
+        const min_units = @as(u64, eff_min) * 100;
+        if (target_units > max_units or target_units < min_units or (target_units == @as(u64, r[0]) * 100 and cfg.floor_max_frac < 1.0)) {
+            if (diag) |d| d.flag = "--rates";
+            return error.BadFlagValue;
+        }
+    }
     return o;
 }
 
@@ -3131,9 +3170,20 @@ test "M5 PAIR1 CLI accepts fractional targets and validates the W1 gap" {
     try std.testing.expect(!(try expectParse(&(flash ++ [_][]const u8{"off"}))).m5_rates.config(true).scrub_floor);
     try std.testing.expect((try expectParse(&(flash ++ [_][]const u8{"on"}))).m5_rates.config(true).scrub_floor);
     try expectError(error.BadFlagValue, parseArgs(&(flash ++ [_][]const u8{"yes"}), null));
-    const set = (try expectParse(&(args ++ [_][]const u8{ "--target-bpw", "2.25", "--w1-bonus", "0.25" }))).m5_rates;
-    try std.testing.expectEqual(22.5, set.target_tenths);
+    const set = (try expectParse(&(args ++ [_][]const u8{ "--target-bpw", "2.75", "--w1-bonus", "0.25", "--rates", "2.25,2.5,3,3.5", "--floor-max-frac", "0.25" }))).m5_rates;
+    try std.testing.expectEqual(27.5, set.target_tenths);
     try std.testing.expectEqual(4, set.w1_bonus_n);
+    try std.testing.expectEqualSlices(u8, &.{ 36, 40, 48, 56 }, set.config(false).rateList());
+    try std.testing.expectEqual(0.25, set.config(false).floor_max_frac);
+    for ([_][]const u8{ "2.5", "3,2.5", "2.5,2.5", "1.0,2.0", "2.1,3.0", "2.5,4.5", "" }) |bad|
+        try expectError(error.BadFlagValue, parseArgs(&(args ++ [_][]const u8{ "--rates", bad }), null));
+    for ([_][]const u8{ "-0.1", "-0.0", "1.1", "nan" }) |bad|
+        try expectError(error.BadFlagValue, parseArgs(&(args ++ [_][]const u8{ "--floor-max-frac", bad }), null));
+    // Target must stay feasible inside custom --rates and --floor-max-frac bounds.
+    try expectError(error.BadFlagValue, parseArgs(&(args ++ [_][]const u8{ "--target-bpw", "3.75", "--rates", "2.25,2.5,3,3.5" }), null));
+    try expectError(error.BadFlagValue, parseArgs(&(args ++ [_][]const u8{ "--rates", "2.25,2.5,3,3.5" }), null));
+    try expectError(error.BadFlagValue, parseArgs(&(args ++ [_][]const u8{ "--target-bpw", "2.4", "--rates", "2.25,2.5,3,3.5", "--floor-max-frac", "0" }), null));
+    try expectError(error.BadFlagValue, parseArgs(&(args ++ [_][]const u8{ "--target-bpw", "2.25", "--rates", "2.25,2.5,3,3.5", "--floor-max-frac", "0.25" }), null));
     for ([_][]const u8{ "nan", "inf", "1.5", "4.1" }) |bad|
         try expectError(error.BadFlagValue, parseArgs(&(args ++ [_][]const u8{ "--target-bpw", bad }), null));
     try expectError(error.BadFlagValue, parseArgs(&(args ++ [_][]const u8{ "--w1-bonus", "-0.5" }), null));
@@ -3272,4 +3322,16 @@ test "tune_cli: 3-studio TB5 DP flags for Mistral 5" {
     if (parseArgs(&(tune_base ++ .{
         "--dp-world", "3", "--dp-rank", "0",
     }), null)) |_| return error.TestExpectedError else |err| try t.expectEqual(error.BadFlagValue, err);
+}
+
+test "tune_cli: --eigen-swa and --which eigen-swa" {
+    const t = std.testing;
+    try t.expect(!(try expectParse(&tune_base)).tune.eigen_swa);
+    const enabled = try expectParse(&(tune_base ++ .{ "--eigen-swa", "--which", "eigen-swa" }));
+    try t.expect(enabled.tune.eigen_swa);
+    try t.expectEqual(tune_types.ExportWhich.eigen_swa, enabled.tune.export_which);
+    const write = [_][]const u8{ "tune", "--mode", "write", "--pack", "p", "--work", "w", "--out", "o", "--which", "eigen-swa" };
+    try t.expect(skipsMetalBoot(&write));
+    try t.expectEqual(tune_types.ExportWhich.eigen_swa, (try expectParse(&write)).tune.export_which);
+    try expectError(error.BadFlagValue, parseArgs(&(tune_base ++ .{ "--which", "eigen_swa" }), null));
 }

@@ -213,7 +213,9 @@ pub const RuntimeTraits = struct {
     load_ubench_drop_mark: ?*const fn (*Trunk) void = null,
 
     /// Optional live cache-bias hot-update hook for archs whose stream engine does not live on `Trunk.expert_stream`.
-    apply_cache_bias: ?*const fn (*Trunk, f32, ?[]const u8, bool, bool) bool = null,
+    /// After `label`: `auto` (per-layer calibration), `adaptive` (live target-mean controller), the caller-resolved
+    /// prefix-cache layout key, and whether a disk prefix cache forbids layout changes.
+    apply_cache_bias: ?*const fn (*Trunk, f32, ?[]const u8, bool, bool, f32, bool) bool = null,
 
     // Optional adaptive-serving hooks.
     adaptive_enabled: ?*const fn (*Trunk) bool = null,

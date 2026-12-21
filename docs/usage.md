@@ -36,6 +36,7 @@ Browser downloads are quarantined; clear with `xattr -dr com.apple.quarantine su
 | `deepseek-v4.1-flash` (`:1.75bpw`*) | `DeepSeek-V4.1-Flash-1214-Sushi-STQ-1.75bpw` | 64 GB (streamed; resident 192 GB+) | 64 GB |
 | `deepseek-v4.1-flash:2.7bpw` | `DeepSeek-V4.1-Flash-1214-Sushi-STQ-2.7bpw` | 64 GB (streamed; resident 256 GB+) | 256 GB |
 | `nemochonk-nano:2bpw` | `NemoChonk-Nano-95B-A7B-Preview-Sushi-STQ-2bpw` | 32 GB (streamed; resident 48 GB+) | 32 GB |
+| `nemochonk-nano:2.75bpw` | `NemoChonk-Nano-95B-A7B-Preview-Sushi-STQ-2.75bpw` | 48 GB (resident w/ wired limit, or streamed) | 48 GB |
 | `nemochonk-nano` (`:lossless`*) | `NemoChonk-Nano-95B-A7B-Preview-Sushi` | 64 GB | 64 GB |
 | `nemochonk-flash:2.4bpw` | `NemoChonk-Flash-422B-A24B-Preview-Sushi-STQ-2.4bpw` | 128 GB (streamed; resident 192 GB+) | 128 GB |
 | `nemochonk-flash` (`:lossless`*) | `NemoChonk-Flash-422B-A24B-Preview-Sushi` | 128 GB (streamed; resident 256 GB+) | 256 GB |
@@ -131,12 +132,16 @@ sushi serve --model ~/.sushi/models/beamster/Qwen3.8-Flash-Next-Sushi-STQ-4bpw \
 
 ### Mistral 5 / NemoChonk (Nano-95B & Flash-422B)
 
-Apache-2.0 packs with a FAST6-G1 dense trunk, FAST8 embeddings/head/30-layer Pixtral vision tower, and either STQ `PAIR1` (`:2bpw` / `:2.4bpw`) or dead-pruned `MXFP4` (`:lossless`, default tag) experts. All four run on Sushi Cooler with MTP on by default, FP8 DSA KV cache (`--kv-quant 8` only), SSD expert streaming (vision stays on while streaming), and `--kv-offload on`.
+Apache-2.0 packs with a FAST6-G1 dense trunk, FAST8/FAST6-G1 embeddings/head, FAST8 30-layer Pixtral vision tower, and either STQ `PAIR1` (`:2bpw` / `:2.75bpw` / `:2.4bpw`) or dead-pruned `MXFP4` (`:lossless`, default tag) experts. All five run on Sushi Cooler with MTP on by default, FP8 DSA KV cache (`--kv-quant 8` only), SSD expert streaming (vision stays on while streaming), and `--kv-offload on`.
 
 ```bash
 # Nano-95B STQ-2bpw — 26.99 GiB on disk (32 GB streamed; resident on 48 GB or 36 GB --no-vision)
 sushi pull nemochonk-nano:2bpw
 sushi serve --model ~/.sushi/models/beamster/NemoChonk-Nano-95B-A7B-Preview-Sushi-STQ-2bpw
+
+# Nano-95B STQ-2.75bpw — 34.73 GiB on disk (48 GB recommended: 100% resident w/ wired limit or streamed stock)
+sushi pull nemochonk-nano:2.75bpw
+sushi serve --model ~/.sushi/models/beamster/NemoChonk-Nano-95B-A7B-Preview-Sushi-STQ-2.75bpw
 
 # Nano-95B FAST6+MXFP4 — 49.05 GiB on disk (64 GB+ Macs)
 sushi pull nemochonk-nano
@@ -185,8 +190,8 @@ DeepSeek defaults to 1,000,000-token context and 256,000 `max_tokens` (override 
 
   *One `sushi bench` run each on M5 Max 128 GB (DSpark on, `c=1`); `108` is the [v1.4.0 bench](bench/v1.4.0/DeepSeek-V4.1-Flash-1017-Sushi-STQ-1.75bpw.md).*
 - **Why user-wire limits move with GPU limit:** `vm.global_user_wire_limit` (116.8 GB default on 128 GB) caps wiring independently of `iogpu.wired_limit_mb`; exceeding it slows prefill with no error (7% at budget 111 on 128 GB).
-- **`--expert-cache-bias <off|low|medium|high|max|0..2>`:** Lossy router penalty favoring cached experts on streamed DeepSeek-V4.1, Qwen, Mistral 5, and Step-5 packs (default `off`; `auto` aliases `medium`). Active presets auto-calibrate per layer on DeepSeek-V4.1 STQ, Qwen4, and Mistral 5 (cached under `~/.sushi/cache/bias-auto/`). Ignored when `--expert-pick-tolerance` is set.
-- **`--ssd-prefetch <0..100>`:** Default `0` (off); caps total streamed-expert SSD reads (demand + prefetch) to `n%` of the measured SSD rate (`65` is tuned for fast SSDs at mid budgets). Supported on DeepSeek-V4.1 and Step-5 (`ssd_prefetch` in `model-settings.json`); refused by other models.
+- **`--expert-cache-bias <off|low|medium|high|max|auto|0..2>`:** Lossy router penalty favoring cached experts on streamed DeepSeek-V4.1, Qwen, Mistral 5, and Step-5 packs (default `off`). Active presets auto-calibrate per layer on DeepSeek-V4.1 STQ, Qwen4, and Mistral 5 (cached under `~/.sushi/cache/bias-auto/`), and `auto` starts at `medium` and adapts the target mean from live decode hit rates. Ignored when `--expert-pick-tolerance` is set.
+- **`--ssd-prefetch <0..100|auto>`:** Default `0` (off); caps total streamed-expert SSD reads (demand + prefetch) to `n%` of the measured SSD rate (`65` is tuned for fast SSDs at mid budgets). `auto` starts at `65` and adapts the percent within `10..100` from the prefetch's observed hit/waste/late outcomes. Supported on DeepSeek-V4.1 and Step-5 (`ssd_prefetch` in `model-settings.json`); refused by other models.
 - **`--drop-expert <n>`:** Multiple of `8`; skips the `n` least-used routed experts per layer from `expert_usage.json` on DeepSeek-V4.1 (~2.1–2.5 GB freed at `8`, ~4.3–5.0 GB at `16`). Lossy — score with `sushi kld compare` ([dsv41-arch](dsv41-arch.md#drop-expert)).
 - **`sushi repack <pack>`:** Converts pack-order STQ packs in place to pair-major layout ([pack-format](pack-format.md#repack)). Stop any server using the pack first; requires free disk of one shard + 1 GiB and resumes on retry. Supports `--pack-revision <id>`, `--shards <glob>`, `--unstamped <shard>`, and `--check` ([pack-format](pack-format.md#pack-revision-writer)).
 - <a id="engram-settings"></a>**Engram settings:** In **Models → Advanced → Memory & SSD Streaming**, set **Engram rows per table** (`--engram-cache-rows auto|off|0|256K|512K|1M|2M|4M|8M|16M`) or **Keep Engram scales in RAM** (`--engram-resident-scales auto|on|off`, also accepts `true`/`false`/`1`/`0`). `off`/`0` disables row caching independently of scales (`K` = 1,024, `M` = 1,048,576). DeepSeek Auto uses [1M rows + disk scales (~0.57 GB)](dsv41-memory.md#engram-host-ram) and is the only arch offering **On (1.5 GB)** for resident scales. Qwen4 with PLE offers 256K–4M ([qwen4-arch](qwen4-arch.md)). Also works with `sushi kld` and `sushi memory-bill`. Precedence: CLI flag (including explicit `auto`) > `model-settings.json` > legacy env > Auto.

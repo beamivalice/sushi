@@ -390,10 +390,24 @@ pub fn pointBelow(points: anytype, base: usize, end: usize) ?usize {
 }
 
 /// Index to evict when appending a new point to a full live point list.
-/// While a rollback is open and index 0 holds the rollback anchor (`base`), evicts index 1 instead
-/// so a cancel/retry or handover never loses the anchor point.
-pub fn evictionIndex(points: anytype, open: bool, base: usize) usize {
-    return if (open and points.len > 1 and points[0].pos == base) 1 else 0;
+/// Spares an open rollback anchor (`base`) and, when `media_start` is set, the sole remaining
+/// pre-media anchor (`<= media_start`) so post-image turns saturating `live_point_cap` cannot turn
+/// a `mediaShareLimit` clamp or a cancel/retry rollback into a cold prefill.
+pub fn evictionIndex(points: anytype, open: bool, base: usize, media_start: ?u32) usize {
+    var idx: usize = 0;
+    while (idx + 1 < points.len) {
+        const is_open_base = open and points[idx].pos == base;
+        const is_sole_media_anchor = if (media_start) |ms|
+            points[idx].pos <= ms and points[idx + 1].pos > ms
+        else
+            false;
+        if (is_open_base or is_sole_media_anchor) {
+            idx += 1;
+        } else {
+            break;
+        }
+    }
+    return idx;
 }
 
 /// Pops and releases every trailing point in `list` strictly past `pos`.
@@ -424,18 +438,19 @@ pub fn dropPointsAtOrPast(
     }
 }
 
-/// Evicts points until `list.items.len < cap`, preserving an open rollback anchor at index 0.
+/// Evicts points until `list.items.len < cap`, preserving an open rollback anchor and sole pre-media anchor.
 pub fn trimPointsForAppend(
     comptime P: type,
     list: *std.ArrayList(P),
     cap: usize,
     open: bool,
     base: usize,
+    media_start: ?u32,
     ctx: anytype,
     comptime releaseFn: fn (@TypeOf(ctx), *P) void,
 ) void {
     while (list.items.len > 0 and list.items.len >= cap) {
-        var p = list.orderedRemove(evictionIndex(list.items, open, base));
+        var p = list.orderedRemove(evictionIndex(list.items, open, base, media_start));
         releaseFn(ctx, &p);
     }
 }
@@ -1071,14 +1086,14 @@ pub fn Controller(comptime B: type, comptime A: type) type {
             if (!anyPendingCheckpoint(cps)) return;
             const live = liveFor(hc, m);
             if (prompt.len < B.min_persist_tokens) {
-                if (live) |l| if (comptime @hasDecl(A, "keepLiveCheckpoints")) A.keepLiveCheckpoints(hc, l, m, cps);
+                if (live) |l| if (comptime @hasDecl(A, "keepLiveCheckpoints")) A.keepLiveCheckpoints(hc, l, m, cps, media.start);
                 return;
             }
             defer for (cps) |*cp| cp.release();
             if (comptime @hasDecl(A, "prepareWriteThrough")) {
                 A.prepareWriteThrough(disk, cache, s) catch return;
             }
-            if (live) |l| if (comptime @hasDecl(A, "keepLiveCheckpoints")) A.keepLiveCheckpoints(hc, l, m, cps);
+            if (live) |l| if (comptime @hasDecl(A, "keepLiveCheckpoints")) A.keepLiveCheckpoints(hc, l, m, cps, media.start);
             writeThroughDisk(hc, disk, live, m, cache, prompt, has_tools, media, chain, restored, cps, stage, s);
         }
 
@@ -2671,11 +2686,11 @@ fn TestAdapter(comptime cfg: struct {
             m.activeReq().unseated_live_dropped += 1;
         }
 
-        pub fn keepLiveCheckpoints(hc: *TestCache, live: *TestLive, m: *TestModel, cps: []TestCheckpoint) void {
+        pub fn keepLiveCheckpoints(hc: *TestCache, live: *TestLive, m: *TestModel, cps: []TestCheckpoint, pending_media_start: ?u32) void {
             const r = m.activeReqConst();
             for (cps) |*cp| if (!cp.isReleased()) {
                 dropPointsAtOrPast(TestPoint, &live.points, cp.pos, {}, noopRelease);
-                trimPointsForAppend(TestPoint, &live.points, default_live_point_cap, live.open, live.base, {}, noopRelease);
+                trimPointsForAppend(TestPoint, &live.points, default_live_point_cap, live.open, live.base, pending_media_start, {}, noopRelease);
                 live.points.append(hc.allocator, .{ .pos = cp.pos }) catch unreachable;
                 live.epoch = r.epoch;
             };
@@ -2874,11 +2889,11 @@ test "prefix controller primitives: evictionIndex, anchor preservation, point dr
 
     for (0..4) |i| try list.append(a, .{ .pos = 100 + i * 100 });
     // Open rollback with anchor at index 0 (pos=100) must evict index 1 (pos=200), keeping 100.
-    try testing.expectEqual(@as(usize, 1), evictionIndex(list.items, true, 100));
-    try testing.expectEqual(@as(usize, 0), evictionIndex(list.items, false, 100));
-    try testing.expectEqual(@as(usize, 0), evictionIndex(list.items, true, 50));
+    try testing.expectEqual(@as(usize, 1), evictionIndex(list.items, true, 100, null));
+    try testing.expectEqual(@as(usize, 0), evictionIndex(list.items, false, 100, null));
+    try testing.expectEqual(@as(usize, 0), evictionIndex(list.items, true, 50, null));
 
-    trimPointsForAppend(TestPoint, &list, 4, true, 100, &rc, ReleaseCounter.release);
+    trimPointsForAppend(TestPoint, &list, 4, true, 100, null, &rc, ReleaseCounter.release);
     try testing.expectEqual(@as(usize, 1), rc.released);
     try testing.expectEqual(@as(usize, 200), rc.last_pos);
     try testing.expectEqual(@as(usize, 100), list.items[0].pos);
@@ -2901,12 +2916,52 @@ test "prefix controller primitives: evictionIndex, anchor preservation, point dr
 
     // cap == 0 must drain without underflowing or removing from an empty list.
     const before_zero_cap = rc.released;
-    trimPointsForAppend(TestPoint, &list, 0, true, 400, &rc, ReleaseCounter.release);
+    trimPointsForAppend(TestPoint, &list, 0, true, 400, null, &rc, ReleaseCounter.release);
     try testing.expectEqual(@as(usize, 0), list.items.len);
     try testing.expectEqual(before_zero_cap + 2, rc.released);
-    trimPointsForAppend(TestPoint, &list, 0, false, 0, &rc, ReleaseCounter.release);
+    trimPointsForAppend(TestPoint, &list, 0, false, 0, null, &rc, ReleaseCounter.release);
     try testing.expectEqual(@as(usize, 0), list.items.len);
     try testing.expectEqual(before_zero_cap + 2, rc.released);
+
+    // Pre-media anchor preservation: keep the deepest point <= media_start when post-image turns saturate cap=8.
+    var media_list: std.ArrayList(TestPoint) = .empty;
+    defer media_list.deinit(a);
+    try media_list.append(a, .{ .pos = 200000 });
+    try media_list.append(a, .{ .pos = 211042 });
+    const ms: u32 = 211500;
+    const post_pts = [_]usize{ 212103, 213158, 213859, 213983, 216095, 216199, 218164, 218317, 218649, 220399 };
+    for (post_pts) |pos| {
+        trimPointsForAppend(TestPoint, &media_list, default_live_point_cap, false, 0, ms, &rc, ReleaseCounter.release);
+        try media_list.append(a, .{ .pos = pos });
+    }
+    try testing.expectEqual(@as(usize, default_live_point_cap), media_list.items.len);
+    try testing.expectEqual(@as(usize, 211042), media_list.items[0].pos);
+    try testing.expectEqual(@as(usize, 220399), media_list.items[media_list.items.len - 1].pos);
+
+    // Open rollback base after pre-media anchor, base before anchor, and short 2-element boundary.
+    const quad = [_]TestPoint{ .{ .pos = 100 }, .{ .pos = 200 }, .{ .pos = 300 }, .{ .pos = 400 } };
+    try testing.expectEqual(@as(usize, 2), evictionIndex(&quad, true, 200, 150));
+    const tri = [_]TestPoint{ .{ .pos = 100 }, .{ .pos = 200 }, .{ .pos = 300 } };
+    try testing.expectEqual(@as(usize, 2), evictionIndex(&tri, true, 100, 250));
+    // Exact boundary (point.pos == media_start) is a valid pre-media anchor and must be spared.
+    try testing.expectEqual(@as(usize, 1), evictionIndex(&tri, false, 0, 100));
+    const pair = [_]TestPoint{ .{ .pos = 100 }, .{ .pos = 300 } };
+    try testing.expectEqual(@as(usize, 1), evictionIndex(&pair, true, 100, 250));
+
+    // Rollback + cancel across cap saturation with media_start between pre-media anchor and open base:
+    // both 100 (sole <= media_start anchor) and 200 (open rollback base) must survive.
+    var cancel_pts: std.ArrayList(TestPoint) = .empty;
+    defer cancel_pts.deinit(a);
+    try cancel_pts.append(a, .{ .pos = 100 });
+    try cancel_pts.append(a, .{ .pos = 200 });
+    for (3..10) |k| {
+        trimPointsForAppend(TestPoint, &cancel_pts, default_live_point_cap, true, 200, 150, &rc, ReleaseCounter.release);
+        try cancel_pts.append(a, .{ .pos = k * 100 });
+    }
+    dropPointsPast(TestPoint, &cancel_pts, 200, &rc, ReleaseCounter.release);
+    try testing.expectEqual(@as(usize, 2), cancel_pts.items.len);
+    try testing.expectEqual(@as(usize, 100), cancel_pts.items[0].pos);
+    try testing.expectEqual(@as(usize, 200), cancel_pts.items[1].pos);
 
     // Lives.forSeat must bounds-check seat indices instead of panicking.
     var lives: Lives(TestLive) = .{};
@@ -3056,6 +3111,20 @@ test "prefix controller writeThrough: grid filtering, unseated tips, base propag
         try testing.expectEqual(@as(usize, 0), disk.writes);
         try testing.expectEqual(@as(usize, 1), hc.lives.recs[0].points.items.len);
 
+        // Short write-through branch forwards media.start to keepLiveCheckpoints so the sole pre-media anchor survives.
+        const short_media_live = &hc.lives.recs[0];
+        short_media_live.clear();
+        const short_stamp: prefix_policy.MediaStamp = .{ .key = 42, .start = 5 };
+        for (1..11) |k| {
+            var cp = [_]TestCheckpoint{.{ .pos = k * 4 }};
+            Ctrl.writeThroughChain(&hc, &m, &kv, prompt[0..40], false, short_stamp, &.{}, null, &cp, .chunk, {});
+        }
+        try testing.expectEqual(@as(usize, 4), short_media_live.points.items[0].pos);
+        try testing.expectEqual(@as(usize, 40), short_media_live.points.items[short_media_live.points.items.len - 1].pos);
+        short_media_live.clear();
+        var cps_short_restore = [_]TestCheckpoint{.{ .pos = 32 }};
+        Ctrl.writeThroughChain(&hc, &m, &kv, prompt[0..32], false, .{}, &.{}, null, &cps_short_restore, .chunk, {});
+
         // Prepare error: releases cps and skips write.
         Adapter.current_fail_prepare_wt = true;
         defer Adapter.current_fail_prepare_wt = false;
@@ -3077,6 +3146,16 @@ test "prefix controller writeThrough: grid filtering, unseated tips, base propag
         // Point 128 marked on disk; point 192 stays in live RAM without disk_id.
         try testing.expect(hc.lives.recs[0].points.items[1].disk_id != null);
         try testing.expectEqual(@as(?u64, null), hc.lives.recs[0].points.items[2].disk_id);
+
+        // Normal write-through branch also forwards media.start to keepLiveCheckpoints.
+        short_media_live.clear();
+        const normal_stamp: prefix_policy.MediaStamp = .{ .key = 42, .start = 21 };
+        for (1..11) |k| {
+            var cp = [_]TestCheckpoint{.{ .pos = k * 20 }};
+            Ctrl.writeThroughChain(&hc, &m, &kv, &prompt, false, normal_stamp, &.{}, null, &cp, .chunk, {});
+        }
+        try testing.expectEqual(@as(usize, 20), short_media_live.points.items[0].pos);
+        try testing.expectEqual(@as(usize, 200), short_media_live.points.items[short_media_live.points.items.len - 1].pos);
     }
 
     // Mode 2: always-release + unseated request (off-grid tip written on prompt_end/decode, never on chunk; live dropped).

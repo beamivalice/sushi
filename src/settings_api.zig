@@ -6,6 +6,7 @@ const io_util = @import("io_util.zig");
 const http = @import("http.zig");
 const log = @import("log.zig");
 const model_settings = @import("model_settings.zig");
+const tp = @import("tp.zig");
 const bias_auto_mod = @import("expert_stream/bias_auto.zig");
 const expert_plan = @import("expert_plan.zig");
 const settings_schema = @import("settings_schema.zig");
@@ -363,7 +364,7 @@ fn writeLimits(jw: *JsonWriter, fit: model_settings.Fit) !void {
         if (l.max > 0) try jw.fieldInt("max", l.max);
         if (l.unset.len > 0) try jw.fieldValue("unset", l.unset);
         var buf: [96]u8 = undefined;
-        const why = if (l.why.len > 0) l.why else if (l.max > 0) model_settings.maxWhyFor(&buf, k.name, l.max) else "This model's cache stores only these widths.";
+        const why = if (l.why.len > 0) l.why else if (l.max > 0) model_settings.maxWhyFor(&buf, k.name, l.max) else model_settings.narrowedWhy(k.name);
         if (!rows and !scales) try jw.fieldStr("why", why);
         try jw.endObject();
     }
@@ -1861,6 +1862,52 @@ fn resolveLiveRamBudget(
     return resolve(c, ram_ask.bytes, .{ .exclude_bytes = exclude_bytes, .quiet = true }, ssd_idle_out);
 }
 
+fn syncPrefixCheckpointSettings(entry: *model_registry_mod.LoadedModel, c: *const model_mod.ModelConfig) void {
+    if (entry.prefix_cache) |*hc| {
+        const ram_on = hc.ram_enabled or hc.seats_ram_enabled;
+        const disk_bytes: u64 = if (hc.disk != null) 1 else 0;
+        entry.ssm_checkpoint_stride = bills_policy.effectiveSsmCheckpointStride(runtime_state.shared().ssm_checkpoint_stride, ram_on, disk_bytes);
+        entry.ssm_checkpoint_max = prefix_arch.checkpointMax(c, runtime_state.shared().ssm_checkpoint_max);
+        hc.ssm_checkpoint_max = prefix_arch.entryCheckpointMax(c, runtime_state.shared().ssm_checkpoint_max);
+        hc.lean_points = prefix_arch.leanPoints(c);
+    } else {
+        entry.ssm_checkpoint_stride = 0;
+    }
+}
+
+/// Returns false when a live RAM/disk prefix-cache tier transition on a sealed Cooler `static_ledger`
+/// model would raise any component of its sealed `RequestTerms` (requiring reload).
+fn livePrefixFitsLedger(
+    c: *const model_mod.ModelConfig,
+    new_ram: ?prefix_policy.RamCacheAsk,
+    new_disk: ?prefix_policy.DiskCacheAsk,
+) bool {
+    const l = c.static_ledger orelse return true;
+    const cur = l.terms orelse return true;
+    var probe = c.snapshot();
+    if (!probe.prefix_cache.stamped) {
+        probe.prefix_cache.plan.ram = bills_policy.ramAskFor(c);
+        probe.prefix_cache.setDiskAsk(bills_policy.diskAskFor(c));
+        probe.prefix_cache.stamped = true;
+    }
+    if (new_ram) |ram_ask| {
+        probe.prefix_cache.plan.ram = ram_ask;
+        probe.prefix_cache.setRamActive(ram_ask.enabled);
+    }
+    if (new_disk) |disk_ask| {
+        probe.prefix_cache.setDiskAsk(disk_ask);
+        if (!disk_ask.enabled()) probe.prefix_cache.setDiskDeclined(false);
+    }
+    const chunk: u64 = if (c.static_prefill_chunk != 0) c.static_prefill_chunk else bills_ledger.chunkBeforeLoad(&probe);
+    const next = bills_ledger.ledgerTermsAt(&probe, bills_policy.defaultKvBits(&probe), chunk) orelse return true;
+    if (next.per_token > cur.per_token or
+        next.fixed > cur.fixed or
+        next.points > cur.points or
+        next.copy_cap > cur.copy_cap) return false;
+    if ((next.points > 0 or next.copy_cap > 0) and next.persist_from < cur.persist_from) return false;
+    return true;
+}
+
 /// Pure, inference-thread-safe hot-reconfig engine over a ready `LoadedModel`.
 /// Never corrupts live inference state: structural knobs require `entry.refcount == 0`,
 /// Cooler-planned envelopes never exceed recorded reach/host-ring bounds, and unsupported
@@ -2025,6 +2072,7 @@ pub fn applyModelEditsOnEntryWithResolver(
             const new_bias = probe.effectiveExpertCacheBias();
             const new_label = if (stream_traits.cache_bias) probe.expertCacheBiasSetting().presetName() else null;
             const new_auto = stream_traits.cache_bias_auto and probe.expertCacheBiasAuto();
+            const new_adaptive = stream_traits.cache_bias_auto and probe.expertCacheBiasAdaptive() and !tp.on();
             const has_prefix = if (entry.prefix_cache) |*hc|
                 (hc.disk != null or hc.ram_enabled or hc.seats_ram_enabled)
             else
@@ -2035,7 +2083,7 @@ pub fn applyModelEditsOnEntryWithResolver(
             // prefix cache is attached; leave the edit saved for the next load instead of contaminating entries.
             if (has_prefix and @as(u32, @bitCast(old_layout_key)) != @as(u32, @bitCast(new_layout_key))) continue;
             if (xfm) |x| {
-                if (arch_handle.applyCacheBias(x, new_bias, new_label, new_auto, has_prefix)) |applied| {
+                if (arch_handle.applyCacheBias(x, new_bias, new_label, new_auto, new_adaptive, new_layout_key, has_prefix)) |applied| {
                     if (!applied) continue;
                     c.overrides.expert_cache_bias = val;
                     x.config.overrides.expert_cache_bias = val;
@@ -2072,6 +2120,7 @@ pub fn applyModelEditsOnEntryWithResolver(
                     // in-place via `scaleProfileInto` when sizes match; if an initial allocation fails, leave all
                     // live engine state untouched.
                     const old_per_layer = eng.cache_bias_per_layer;
+                    const old_adaptive = eng.bias_adaptive;
                     var new_per_layer: ?[]f32 = null;
                     var adopted_ratios: ?[]f32 = null;
                     var new_cal: ?*bias_auto_mod.Calibrator = null;
@@ -2115,6 +2164,9 @@ pub fn applyModelEditsOnEntryWithResolver(
                     eng.prefetchQuiesce();
                     eng.cache_bias = new_bias;
                     eng.cache_bias_label = new_label;
+                    // The adaptive controller only lives on the `auto` preset; any explicit pin stops it. Like at
+                    // load (`initWithOptions`), pick tolerance and tensor parallelism suppress the live controller.
+                    eng.bias_adaptive = if (new_adaptive and !tp.on() and new_bias > 0 and expert_plan.shared().pick_tolerance == 0) bias_auto_mod.Adaptive.init(new_bias) else null;
                     eng.bias_logged = false;
                     var refresh_ok = true;
                     for (eng.layers, 0..) |*layer, li| {
@@ -2147,6 +2199,7 @@ pub fn applyModelEditsOnEntryWithResolver(
                         eng.cache_bias_label = old_label;
                         eng.bias_logged = old_bias_logged;
                         eng.bias_auto_tick = old_tick;
+                        eng.bias_adaptive = old_adaptive;
                         if (!new_auto) {
                             eng.cache_bias_per_layer = detached_per_layer;
                             eng.bias_auto = detached_cal;
@@ -2176,7 +2229,7 @@ pub fn applyModelEditsOnEntryWithResolver(
             if (xfm) |x| x.config.overrides.expert_cache_bias = val;
             out.applied += 1;
         } else if (eql(u8, e.key, "ssd_prefetch")) {
-            if (isLocked(locks, e.key) or !idle) continue;
+            if (isLocked(locks, e.key) or c.ssd_prefetch != null or !idle) continue;
             const val: ?u8 = if (e.value) |v| (std.math.cast(u8, v.integer) orelse continue) else null;
             var probe = c.snapshot();
             probe.overrides.ssd_prefetch = val;
@@ -2234,7 +2287,8 @@ pub fn applyModelEditsOnEntryWithResolver(
                 } else if (hc.ssd_first) {
                     if (ram_ask.enabled) {
                         const was_off = !hc.ram_enabled;
-                        if (was_off and !idle) continue;
+                        const enable_ssm_cps = bills_policy.effectiveSsmCheckpointStride(runtime_state.shared().ssm_checkpoint_stride, true, if (hc.disk != null) 1 else 0) > 0;
+                        if (was_off and (!idle or !prefix_cache_mod.HotPrefixCache.shouldUse(c, enable_ssm_cps) or !livePrefixFitsLedger(c, ram_ask, null))) continue;
                         var ssd_idle_mem: u64 = 0;
                         const budget = resolveLiveRamBudget(c, ram_ask, hc.residentBytes(), true, mem_resolver, &ssd_idle_mem);
                         hc.ram_enabled = true;
@@ -2255,7 +2309,7 @@ pub fn applyModelEditsOnEntryWithResolver(
                         c.prefix_cache.setResolvedRamBytes(ssd_idle_mem);
                         c.prefix_cache.setRamActive(true);
                     } else {
-                        if (!idle or hc.hasDirtyEntries()) continue;
+                        if (!idle or hc.hasDirtyEntries() or !livePrefixFitsLedger(c, ram_ask, null)) continue;
                         hc.clearRamEntries("prefix_cache_mem_gb disabled");
                         hc.ssd_idle_mem = 0;
                         hc.ram_enabled = false;
@@ -2267,7 +2321,8 @@ pub fn applyModelEditsOnEntryWithResolver(
                     }
                 } else if (ram_ask.enabled) {
                     const was_off = !hc.ram_enabled;
-                    if (was_off and !idle) continue;
+                    const enable_ssm_cps = bills_policy.effectiveSsmCheckpointStride(runtime_state.shared().ssm_checkpoint_stride, true, if (hc.disk != null) 1 else 0) > 0;
+                    if (was_off and (!idle or !prefix_cache_mod.HotPrefixCache.shouldUse(c, enable_ssm_cps) or !livePrefixFitsLedger(c, ram_ask, null))) continue;
                     var ssd_idle_mem: u64 = 0;
                     const budget = resolveLiveRamBudget(c, ram_ask, hc.residentBytes(), false, mem_resolver, &ssd_idle_mem);
                     hc.ram_enabled = true;
@@ -2287,7 +2342,7 @@ pub fn applyModelEditsOnEntryWithResolver(
                     c.prefix_cache.setResolvedRamBytes(budget);
                     c.prefix_cache.setRamActive(true);
                 } else {
-                    if (!idle or hc.hasDirtyEntries()) continue;
+                    if (!idle or hc.hasDirtyEntries() or !livePrefixFitsLedger(c, ram_ask, null)) continue;
                     hc.clearRamEntries("prefix_cache_mem_gb disabled");
                     hc.ram_enabled = false;
                     hc.max_kv_bytes = 0;
@@ -2302,43 +2357,40 @@ pub fn applyModelEditsOnEntryWithResolver(
                     c.prefix_cache.setRamActive(false);
                     c.prefix_cache.clearResolvedRamBytes();
                 }
+                syncPrefixCheckpointSettings(entry, c);
                 c.prefix_cache.plan.ram = ram_ask;
                 static_bill.syncParked(entry);
             } else if (ram_ask.enabled) {
-                if (!idle or c.full_attention_interval > 0 or !prefix_cache_mod.HotPrefixCache.shouldUse(c, false)) continue;
+                const enable_ssm_cps = bills_policy.effectiveSsmCheckpointStride(runtime_state.shared().ssm_checkpoint_stride, true, 0) > 0;
+                if (!idle or !prefix_cache_mod.HotPrefixCache.shouldUse(c, enable_ssm_cps) or !livePrefixFitsLedger(c, ram_ask, null)) continue;
                 const ram_backing: prefix_arch.RamBacking = if (xfm) |x| prefix_arch.ramBacking(x) else .snapshots;
                 const seats_ram = ram_backing == .seats;
                 const traits = prefix_arch.traits(c, !seats_ram);
                 var ssd_idle_mem: u64 = 0;
                 const clamped_mem = resolveLiveRamBudget(c, ram_ask, 0, false, mem_resolver, &ssd_idle_mem);
-                if (seats_ram) {
-                    var hc = prefix_cache_mod.HotPrefixCache.initWithMem(allocator, 0, 0);
-                    hc.seats_ram_enabled = true;
-                    hc.seat_ram_cap = clamped_mem;
-                    hc.session_floor = if (c.static_ledger != null) c.max_concurrent else 1;
-                    hc.qsa_history_required = traits.qsa_history_required;
-                    hc.cp_thin = traits.ram_cp_thin;
-                    hc.arrays_on = prefix_arch.arraysOn(c);
-                    hc.ssd_idle_mem = ssd_idle_mem;
-                    entry.prefix_cache = hc;
-                } else {
-                    var hc = prefix_cache_mod.HotPrefixCache.initWithMem(
-                        allocator,
-                        scheduler.control_plane.hotCacheMaxEntries(clamped_mem, c.max_concurrent),
-                        clamped_mem,
-                    );
-                    hc.session_floor = if (c.static_ledger != null) c.max_concurrent else 1;
-                    hc.qsa_history_required = traits.qsa_history_required;
-                    hc.cp_thin = traits.ram_cp_thin;
-                    hc.arrays_on = prefix_arch.arraysOn(c);
-                    hc.ssd_idle_mem = ssd_idle_mem;
-                    entry.prefix_cache = hc;
-                }
+                var hc = if (seats_ram) blk: {
+                    var h = prefix_cache_mod.HotPrefixCache.initWithMem(allocator, 0, 0);
+                    h.seats_ram_enabled = true;
+                    h.seat_ram_cap = clamped_mem;
+                    break :blk h;
+                } else prefix_cache_mod.HotPrefixCache.initWithMem(
+                    allocator,
+                    scheduler.control_plane.hotCacheMaxEntries(clamped_mem, c.max_concurrent),
+                    clamped_mem,
+                );
+                hc.session_floor = if (c.static_ledger != null) c.max_concurrent else 1;
+                hc.qsa_history_required = traits.qsa_history_required;
+                hc.cp_thin = traits.ram_cp_thin;
+                hc.arrays_on = prefix_arch.arraysOn(c);
+                hc.ssd_idle_mem = ssd_idle_mem;
+                entry.prefix_cache = hc;
+                syncPrefixCheckpointSettings(entry, c);
                 c.prefix_cache.plan.ram = ram_ask;
                 c.prefix_cache.setResolvedRamBytes(clamped_mem);
                 c.prefix_cache.setRamActive(true);
                 static_bill.syncParked(entry);
             } else {
+                syncPrefixCheckpointSettings(entry, c);
                 c.prefix_cache.plan.ram = ram_ask;
                 c.prefix_cache.setRamActive(false);
                 c.prefix_cache.clearResolvedRamBytes();
@@ -2355,14 +2407,16 @@ pub fn applyModelEditsOnEntryWithResolver(
             if (isLocked(locks, e.key) or !idle) continue;
             const model_gb: ?u32 = if (e.value) |v| std.math.cast(u32, v.integer) else null;
             if (model_gb != @as(?u32, 0)) continue;
+            const off_ask: prefix_policy.DiskCacheAsk = .{ .mode = .off, .bytes = 0, .source = .model_key };
+            if (!livePrefixFitsLedger(c, null, off_ask)) continue;
             if (entry.prefix_cache) |*hc| {
                 if (hc.ssd_first) continue;
                 if (hc.detachDisk()) |d| {
                     out.detached_disk = d;
                 }
             }
+            syncPrefixCheckpointSettings(entry, c);
             entry.disk_stats.publish(.{});
-            const off_ask: prefix_policy.DiskCacheAsk = .{ .mode = .off, .bytes = 0, .source = .model_key };
             c.prefix_cache.setDiskAsk(off_ask);
             c.prefix_cache.setModelDiskGb(0);
             c.prefix_cache.setDiskDeclined(false);
@@ -3339,7 +3393,7 @@ test "settings api: a saved value the loader ignores is reported on its key as i
     const bad = bias.get("invalid").?.object;
     try testing.expectEqualStrings("expert_cache_bias", bad.get("key").?.string);
     try testing.expectEqual(@as(i64, 3), bad.get("value").?.integer);
-    try testing.expectEqualStrings("one of off, low, medium, high, max, or a number from 0 to 2", bad.get("expected").?.string);
+    try testing.expectEqualStrings("one of off, low, medium, high, max, auto, or a number from 0 to 2", bad.get("expected").?.string);
     try testing.expect(settings.get("kv_quant").?.object.get("invalid") == null);
     try testing.expect(settings.get("ssd_budget_gb").?.object.get("invalid") == null);
 }
@@ -5343,6 +5397,27 @@ test "settings api: writeLimits reports accurate why for max_concurrent and pref
     const m_tiny_lims = edge_parsed.value.object.get("models").?.array.items[1].object.get("limits").?.object;
     const tiny_pcm = m_tiny_lims.get("prefill_chunk_min").?.object;
     try testing.expectEqual(@as(i64, 256), tiny_pcm.get("max").?.integer);
+
+    // Narrowed `expert_cache_bias` (`cache_bias = true, cache_bias_auto = false`, e.g. Step-5 / Hy4-Flash)
+    // drops `auto` and reports the cache-bias adaptive explanation rather than KV-quant widths.
+    const bias_rows = [_]ModelRow{
+        .{ .id = "step5", .path = "/m/s5", .state = "ready", .bytes = 10, .fit = .{
+            .arch = "step5_vl",
+            .cache_bias = true,
+            .cache_bias_auto = false,
+            .streams_experts = true,
+            .has_vision = true,
+        } },
+    };
+    const bias_body = try render(a, "/h/s.json", &file, &bias_rows, &locks, .{ .default_models_dir = "/h", .boot_roots = &.{}, .ask_bytes = 20 << 30 });
+    defer a.free(bias_body);
+    var bias_parsed = try std.json.parseFromSlice(std.json.Value, a, bias_body, .{});
+    defer bias_parsed.deinit();
+    const bias_lim = bias_parsed.value.object.get("models").?.array.items[0].object.get("limits").?.object.get("expert_cache_bias").?.object;
+    try testing.expectEqualStrings("This model's cache bias has no adaptive controller.", bias_lim.get("why").?.string);
+    const bias_choices = bias_lim.get("choices").?.array.items;
+    try testing.expectEqual(@as(usize, 5), bias_choices.len);
+    for (bias_choices) |c| try testing.expect(!std.mem.eql(u8, c.string, "auto"));
     try testing.expectEqual(@as(usize, 0), tiny_pcm.get("choices").?.array.items.len);
     try testing.expectEqualStrings("This model's prefill width reaches at most 256 rows.", tiny_pcm.get("why").?.string);
 }
@@ -6136,12 +6211,12 @@ test "settings api: expert_cache_bias hot-swap rescales cached ratios across pre
     }
 
     const empty_locks: model_settings.LaunchLocks = .{};
-    // 1. Preset -> legacy "auto" (aliased to .medium) while calibrating MUST preserve live pointers and update target mean.
-    const r_same = applyModelEditsOnEntry(a, entry, &.{.{ .key = "expert_cache_bias", .value = .{ .string = "auto" } }}, &empty_locks);
+    // 1. Preset -> preset while calibrating MUST preserve live pointers and update target mean.
+    const r_same = applyModelEditsOnEntry(a, entry, &.{.{ .key = "expert_cache_bias", .value = .{ .string = "high" } }}, &empty_locks);
     try testing.expectEqual(@as(usize, 1), r_same.applied);
     try testing.expectEqual(@as(?[]const f32, prof), eng.cache_bias_per_layer);
     try testing.expectEqual(@as(?*bias_auto_mod.Calibrator, cal0), eng.bias_auto);
-    try testing.expectApproxEqAbs(@as(f32, 0.70), eng.cache_bias, 1e-6);
+    try testing.expectApproxEqAbs(@as(f32, 1.10), eng.cache_bias, 1e-6);
 
     // 2. Preset -> explicit raw float detaches and frees both profile and calibrator cleanly.
     const r_raw = applyModelEditsOnEntry(a, entry, &.{.{ .key = "expert_cache_bias", .value = .{ .float = 0.75 } }}, &empty_locks);
@@ -6229,13 +6304,14 @@ test "settings api: expert_cache_bias hot-swap rescales cached ratios across pre
         eng.cache_bias_label = "medium";
         try testing.expectEqual(@as(usize, 0), applyModelEditsOnEntry(a, entry, &.{.{ .key = "expert_cache_bias", .value = .{ .string = "max" } }}, &empty_locks).applied);
         try testing.expectEqual(@as(usize, 0), applyModelEditsOnEntry(a, entry, &.{.{ .key = "expert_cache_bias", .value = .{ .float = 0.70 } }}, &empty_locks).applied);
-        // Same layout key (medium -> legacy "auto") is still allowed live.
-        try testing.expectEqual(@as(usize, 1), applyModelEditsOnEntry(a, entry, &.{.{ .key = "expert_cache_bias", .value = .{ .string = "auto" } }}, &empty_locks).applied);
+        // Same layout key (medium -> medium) is still allowed live; medium -> auto is blocked (distinct layout key).
+        try testing.expectEqual(@as(usize, 1), applyModelEditsOnEntry(a, entry, &.{.{ .key = "expert_cache_bias", .value = .{ .string = "medium" } }}, &empty_locks).applied);
+        try testing.expectEqual(@as(usize, 0), applyModelEditsOnEntry(a, entry, &.{.{ .key = "expert_cache_bias", .value = .{ .string = "auto" } }}, &empty_locks).applied);
         // With all tiers inactive (`ram_enabled = false`, `seats_ram_enabled = false`, `disk = null`), layout change succeeds.
         entry.prefix_cache.?.ram_enabled = false;
         entry.prefix_cache.?.seats_ram_enabled = false;
         try testing.expectEqual(@as(usize, 1), applyModelEditsOnEntry(a, entry, &.{.{ .key = "expert_cache_bias", .value = .{ .string = "max" } }}, &empty_locks).applied);
-        try testing.expectApproxEqAbs(@as(f32, 1.00), eng.cache_bias, 1e-6);
+        try testing.expectApproxEqAbs(@as(f32, 1.50), eng.cache_bias, 1e-6);
     }
 
     // 8. Static `SUSHI_BIAS_PROFILE` (`cache_bias_per_layer != null`, `bias_auto_ratios == null`, `bias_auto == null`)
@@ -6273,8 +6349,8 @@ test "settings api: expert_cache_bias hot-swap rescales cached ratios across pre
             xfm.config = cfg;
             eng.layers = &.{};
         }
-        var layers = [_]@import("expert_stream.zig").LayerState{.{
-            .cache = undefined,
+        var layers = [_]@import("expert_stream/slabs.zig").LayerState{.{
+            .cache = @import("expert_stream/cache.zig").GroupCache.empty(a),
             .active = true,
             .borrowed = false,
             .spec_fixed = true,
@@ -6290,6 +6366,149 @@ test "settings api: expert_cache_bias hot-swap rescales cached ratios across pre
         try testing.expectEqual(@as(usize, 1), applyModelEditsOnEntry(a, entry, &.{.{ .key = "expert_cache_bias", .value = .{ .float = 0.5 } }}, &empty_locks).applied);
         try testing.expectApproxEqAbs(@as(f32, 0.5), eng.cache_bias, 1e-6);
         layers[0].spec_pen = .{ .ctx = null };
+    }
+
+    // 11. `auto` arms `bias_adaptive`, pinning disarms it, active prefix cache blocks `medium <-> auto`,
+    //     `refreshSpec` rollback restores `old_adaptive`, and `pick_tolerance > 0` / `tp.on()` suppress it.
+    {
+        cfg.model_type = "deepseek_v41";
+        cfg.expert_layout = .exl3_k4;
+        cfg.overrides.expert_cache_bias = .{ .preset = .medium };
+        xfm.config = cfg;
+        eng.cache_bias = 0.70;
+        eng.cache_bias_label = "medium";
+        eng.bias_adaptive = null;
+
+        // Arming `auto` initializes `bias_adaptive` at DSv4.1 `medium` (0.70) and rescales per-layer profile.
+        try testing.expectEqual(@as(usize, 1), applyModelEditsOnEntry(a, entry, &.{.{ .key = "expert_cache_bias", .value = .{ .string = "auto" } }}, &empty_locks).applied);
+        try testing.expect(eng.bias_adaptive != null);
+        try testing.expectApproxEqAbs(@as(f32, 0.70), eng.bias_adaptive.?.target, 1e-6);
+        try testing.expectApproxEqAbs(@as(f32, 0.70), eng.cache_bias, 1e-6);
+        try testing.expectEqualStrings("auto", eng.cache_bias_label.?);
+
+        // `warming` suppresses `finishForward` feeding; 64 real decode forwards rescale `cache_bias_per_layer`
+        // in place; `resetBiasAdaptive()` restores `target`, `cache_bias`, and `cache_bias_per_layer` to start.
+        {
+            var layers = [_]@import("expert_stream/slabs.zig").LayerState{.{
+                .cache = @import("expert_stream/cache.zig").GroupCache.empty(a),
+            }};
+            eng.layers = &layers;
+            defer eng.layers = &.{};
+            eng.forward_clock = @import("expert_stream/metrics.zig").Clock.init();
+            const prof_ptr = eng.cache_bias_per_layer.?.ptr;
+
+            eng.setWarming(true);
+            for (0..bias_auto_mod.Adaptive.adjust_every + 4) |_| {
+                eng.beginForward();
+                layers[0].stats.union_members = 10;
+                layers[0].stats.hits = 5;
+                eng.finishForward(1);
+            }
+            try testing.expectEqual(@as(u64, 0), eng.bias_adaptive.?.forwards);
+            try testing.expectApproxEqAbs(@as(f32, 0.70), eng.cache_bias, 1e-6);
+            eng.setWarming(false);
+
+            for (0..bias_auto_mod.Adaptive.adjust_every) |_| {
+                eng.beginForward();
+                layers[0].stats.union_members = 10;
+                layers[0].stats.hits = 5;
+                eng.finishForward(1);
+            }
+            const want_up: f32 = 0.70 * bias_auto_mod.Adaptive.up_mult;
+            try testing.expectEqual(@as(u64, bias_auto_mod.Adaptive.adjust_every), eng.bias_adaptive.?.forwards);
+            try testing.expectEqual(prof_ptr, eng.cache_bias_per_layer.?.ptr);
+            try testing.expectApproxEqAbs(want_up, eng.bias_adaptive.?.target, 1e-6);
+            try testing.expectApproxEqAbs(want_up, eng.cache_bias, 1e-6);
+            try testing.expectApproxEqAbs(want_up * 0.5, eng.layerBias(0), 1e-6);
+            try testing.expectApproxEqAbs(want_up * 1.5, eng.layerBias(3), 1e-6);
+
+            eng.resetBiasAdaptive();
+            try testing.expectEqual(@as(u64, 0), eng.bias_adaptive.?.forwards);
+            try testing.expectApproxEqAbs(@as(f32, 0.70), eng.bias_adaptive.?.target, 1e-6);
+            try testing.expectApproxEqAbs(@as(f32, 0.70), eng.cache_bias, 1e-6);
+            try testing.expectApproxEqAbs(@as(f32, 0.35), eng.layerBias(0), 1e-6);
+            try testing.expectApproxEqAbs(@as(f32, 1.05), eng.layerBias(3), 1e-6);
+        }
+
+        // `refreshSpec` failure rolls back `bias_adaptive` (preserving live EMA/forwards).
+        {
+            _ = eng.bias_adaptive.?.feed(1, 2);
+            try testing.expectEqual(@as(u64, 1), eng.bias_adaptive.?.forwards);
+            var layer_cache = try @import("expert_stream/cache.zig").GroupCache.init(a, 1, 8);
+            defer layer_cache.deinit();
+            var layers = [_]@import("expert_stream/slabs.zig").LayerState{.{
+                .cache = layer_cache,
+                .active = true,
+                .borrowed = false,
+                .spec_fixed = false,
+                .spec_slots = .{ .ctx = @ptrFromInt(0x1000) },
+            }};
+            eng.layers = &layers;
+            defer {
+                layers[0].spec_slots = .{ .ctx = null };
+                eng.layers = &.{};
+            }
+            var failing = testing.FailingAllocator.init(a, .{ .fail_index = 0 });
+            eng.allocator = failing.allocator();
+            const r_rb = applyModelEditsOnEntry(a, entry, &.{.{ .key = "expert_cache_bias", .value = .{ .string = "medium" } }}, &empty_locks);
+            eng.allocator = a;
+            try testing.expectEqual(@as(usize, 0), r_rb.applied);
+            try testing.expect(eng.bias_adaptive != null);
+            try testing.expectEqual(@as(u64, 1), eng.bias_adaptive.?.forwards);
+            try testing.expectApproxEqAbs(@as(f64, 0.5), eng.bias_adaptive.?.ema, 1e-12);
+            try testing.expectEqualStrings("auto", eng.cache_bias_label.?);
+        }
+
+        // Active prefix cache blocks both `auto -> medium` and `medium -> auto`.
+        {
+            entry.prefix_cache = prefix_cache_mod.HotPrefixCache.initWithMem(a, 4, 1024);
+            defer {
+                if (entry.prefix_cache) |*hc| hc.deinit();
+                entry.prefix_cache = null;
+            }
+            try testing.expectEqual(@as(usize, 0), applyModelEditsOnEntry(a, entry, &.{.{ .key = "expert_cache_bias", .value = .{ .string = "medium" } }}, &empty_locks).applied);
+            try testing.expect(eng.bias_adaptive != null);
+        }
+
+        // Pinning to `medium` (without active prefix cache) disarms `bias_adaptive`.
+        try testing.expectEqual(@as(usize, 1), applyModelEditsOnEntry(a, entry, &.{.{ .key = "expert_cache_bias", .value = .{ .string = "medium" } }}, &empty_locks).applied);
+        try testing.expect(eng.bias_adaptive == null);
+
+        // Active prefix cache blocks `medium -> auto` as well.
+        {
+            entry.prefix_cache = prefix_cache_mod.HotPrefixCache.initWithMem(a, 4, 1024);
+            defer {
+                if (entry.prefix_cache) |*hc| hc.deinit();
+                entry.prefix_cache = null;
+            }
+            try testing.expectEqual(@as(usize, 0), applyModelEditsOnEntry(a, entry, &.{.{ .key = "expert_cache_bias", .value = .{ .string = "auto" } }}, &empty_locks).applied);
+            try testing.expect(eng.bias_adaptive == null);
+        }
+
+        // `pick_tolerance > 0` suppresses `bias_adaptive`.
+        {
+            const saved_tol = expert_plan.shared().pick_tolerance;
+            defer expert_plan.shared().pick_tolerance = saved_tol;
+            expert_plan.shared().pick_tolerance = 0.1;
+            try testing.expectEqual(@as(usize, 1), applyModelEditsOnEntry(a, entry, &.{.{ .key = "expert_cache_bias", .value = .{ .string = "auto" } }}, &empty_locks).applied);
+            try testing.expect(eng.bias_adaptive == null);
+        }
+
+        // Tensor parallelism (`tp.on()`) suppresses `bias_adaptive`.
+        {
+            const plan_api = @import("tensor/plan/plan_api.zig");
+            const saved_mode = plan_api.current().mode;
+            const saved_planned = tp.shared().planned_size;
+            defer {
+                plan_api.current().mode = saved_mode;
+                tp.shared().planned_size = saved_planned;
+            }
+            plan_api.current().mode = .dry;
+            tp.shared().planned_size = 2;
+            try testing.expect(tp.on());
+            try testing.expectEqual(@as(usize, 1), applyModelEditsOnEntry(a, entry, &.{.{ .key = "expert_cache_bias", .value = .{ .string = "auto" } }}, &empty_locks).applied);
+            try testing.expect(eng.bias_adaptive == null);
+        }
     }
 }
 
@@ -6446,4 +6665,202 @@ test "settings api: live prefix_cache_mem_gb and disk detach respect resolver, s
     try testing.expectEqual(@as(u32, 0), bills_policy.effectiveSsmCheckpointStride(256, bills_policy.ramTierOn(&cfg), bills_policy.diskBytesFor(&cfg)));
     try testing.expectEqual(prefix_policy.DiskCacheAsk.Mode.off, xfm.config.prefix_cache.diskAsk().mode);
     try testing.expectEqual(@as(u64, 0), xfm.config.prefix_cache.diskAsk().bytes);
+}
+
+test "settings api: live prefix_cache_mem_gb configures and clears checkpoint stride, max, and lean_points on Mistral 5 and SSM" {
+    const a = testing.allocator;
+    const empty_locks: model_settings.LaunchLocks = .{};
+    const saved_stride = runtime_state.shared().ssm_checkpoint_stride;
+    const saved_max = runtime_state.shared().ssm_checkpoint_max;
+    defer {
+        runtime_state.shared().ssm_checkpoint_stride = saved_stride;
+        runtime_state.shared().ssm_checkpoint_max = saved_max;
+    }
+    runtime_state.shared().ssm_checkpoint_stride = 256;
+    runtime_state.shared().ssm_checkpoint_max = 16;
+
+    // 1. Mistral 5 (checkpointsRequired + lean_points + distinct entryCheckpointMax).
+    {
+        var cfg: model_mod.ModelConfig = .{
+            .model_type = "mistral5",
+            .max_concurrent = 2,
+        };
+        cfg.prefix_cache.stamped = true;
+        var reg = try model_registry_mod.ModelRegistry.init(a, testing.io, null, 2, 0, null);
+        defer reg.deinit();
+        const entry = try reg.registerStub("m5-live-pc", "/tmp/m5-live-pc", 1);
+        entry.state = .ready;
+        entry.config = &cfg;
+        defer {
+            if (entry.prefix_cache) |*hc| hc.deinit();
+            entry.prefix_cache = null;
+            entry.config = null;
+        }
+
+        // Disabled checkpoint stride refuses live RAM prefix cache on checkpoint-required archs.
+        runtime_state.shared().ssm_checkpoint_stride = 0;
+        const r_no_cp = applyModelEditsOnEntry(a, entry, &.{.{ .key = "prefix_cache_mem_gb", .value = .{ .integer = 2 } }}, &empty_locks);
+        try testing.expectEqual(@as(usize, 0), r_no_cp.applied);
+        try testing.expect(entry.prefix_cache == null);
+        try testing.expectEqual(@as(u32, 0), entry.ssm_checkpoint_stride);
+
+        // Live-enabling 0 -> 2 GiB initializes stride, checkpoint max, entry cap, and lean_points.
+        runtime_state.shared().ssm_checkpoint_stride = 256;
+        const r_on = applyModelEditsOnEntry(a, entry, &.{.{ .key = "prefix_cache_mem_gb", .value = .{ .integer = 2 } }}, &empty_locks);
+        try testing.expectEqual(@as(usize, 1), r_on.applied);
+        try testing.expect(entry.prefix_cache != null);
+        try testing.expectEqual(@as(u32, 256), entry.ssm_checkpoint_stride);
+        try testing.expectEqual(prefix_arch.checkpointMax(&cfg, 16), entry.ssm_checkpoint_max);
+        try testing.expectEqual(prefix_arch.entryCheckpointMax(&cfg, 16), entry.prefix_cache.?.ssm_checkpoint_max);
+        try testing.expect(entry.prefix_cache.?.lean_points != null);
+
+        // Disabling RAM back to 0 with no disk tier clears ssm_checkpoint_stride so no stale capture runs.
+        const r_off = applyModelEditsOnEntry(a, entry, &.{.{ .key = "prefix_cache_mem_gb", .value = .{ .integer = 0 } }}, &empty_locks);
+        try testing.expectEqual(@as(usize, 1), r_off.applied);
+        try testing.expect(!entry.prefix_cache.?.ram_enabled);
+        try testing.expectEqual(@as(u32, 0), entry.ssm_checkpoint_stride);
+
+        // Re-enabling RAM restores stride and keeps lean_points / entryCheckpointMax synced.
+        const r_re = applyModelEditsOnEntry(a, entry, &.{.{ .key = "prefix_cache_mem_gb", .value = .{ .integer = 2 } }}, &empty_locks);
+        try testing.expectEqual(@as(usize, 1), r_re.applied);
+        try testing.expect(entry.prefix_cache.?.ram_enabled);
+        try testing.expectEqual(@as(u32, 256), entry.ssm_checkpoint_stride);
+        try testing.expectEqual(prefix_arch.entryCheckpointMax(&cfg, 16), entry.prefix_cache.?.ssm_checkpoint_max);
+        try testing.expect(entry.prefix_cache.?.lean_points != null);
+
+        // With disk attached, disabling RAM keeps ssm_checkpoint_stride active; detaching disk clears it.
+        var fake_disk: kv_disk_cache.DiskTier = undefined;
+        fake_disk.ssd_first = false;
+        fake_disk.kvp_required = false;
+        fake_disk.writer = null;
+        entry.prefix_cache.?.disk = fake_disk;
+        errdefer entry.prefix_cache.?.disk = null;
+        const r_ram_off_disk_on = applyModelEditsOnEntry(a, entry, &.{.{ .key = "prefix_cache_mem_gb", .value = .{ .integer = 0 } }}, &empty_locks);
+        try testing.expectEqual(@as(usize, 1), r_ram_off_disk_on.applied);
+        try testing.expectEqual(@as(u32, 256), entry.ssm_checkpoint_stride);
+        entry.prefix_cache.?.ssd_first = false;
+        const r_disk_off = applyModelEditsOnEntry(a, entry, &.{.{ .key = "prefix_cache_disk_gb", .value = .{ .integer = 0 } }}, &empty_locks);
+        try testing.expectEqual(@as(usize, 1), r_disk_off.applied);
+        try testing.expect(r_disk_off.detached_disk != null);
+        try testing.expect(entry.prefix_cache.?.disk == null);
+        try testing.expectEqual(@as(u32, 0), entry.ssm_checkpoint_stride);
+    }
+
+    // 2. Hybrid SSM model (`full_attention_interval > 0`) live-enables when checkpoints are enabled and clears on disable.
+    {
+        var cfg: model_mod.ModelConfig = .{
+            .model_type = "qwen4_exp",
+            .full_attention_interval = 4,
+            .max_concurrent = 2,
+        };
+        cfg.prefix_cache.stamped = true;
+        var reg = try model_registry_mod.ModelRegistry.init(a, testing.io, null, 2, 0, null);
+        defer reg.deinit();
+        const entry = try reg.registerStub("ssm-live-pc", "/tmp/ssm-live-pc", 1);
+        entry.state = .ready;
+        entry.config = &cfg;
+        defer {
+            if (entry.prefix_cache) |*hc| hc.deinit();
+            entry.prefix_cache = null;
+            entry.config = null;
+        }
+
+        const r_on = applyModelEditsOnEntry(a, entry, &.{.{ .key = "prefix_cache_mem_gb", .value = .{ .integer = 2 } }}, &empty_locks);
+        try testing.expectEqual(@as(usize, 1), r_on.applied);
+        try testing.expect(entry.prefix_cache != null);
+        try testing.expectEqual(@as(u32, 256), entry.ssm_checkpoint_stride);
+        try testing.expectEqual(prefix_arch.checkpointMax(&cfg, 16), entry.ssm_checkpoint_max);
+        try testing.expectEqual(prefix_arch.entryCheckpointMax(&cfg, 16), entry.prefix_cache.?.ssm_checkpoint_max);
+
+        const r_off = applyModelEditsOnEntry(a, entry, &.{.{ .key = "prefix_cache_mem_gb", .value = .{ .integer = 0 } }}, &empty_locks);
+        try testing.expectEqual(@as(usize, 1), r_off.applied);
+        try testing.expectEqual(@as(u32, 0), entry.ssm_checkpoint_stride);
+    }
+
+    // 3. Sealed Cooler static_ledger qwen4_exp model refuses live tier changes that raise sealed RequestTerms.
+    if (comptime arch_config.has("qwen4")) {
+        var cfg: model_mod.ModelConfig = .{
+            .model_type = "qwen4_exp",
+            .hidden_size = 2560,
+            .num_hidden_layers = 48,
+            .full_attention_interval = 4,
+            .num_attention_heads = 24,
+            .num_key_value_heads = 2,
+            .head_dim = 256,
+            .linear_num_key_heads = 16,
+            .linear_num_value_heads = 32,
+            .linear_key_head_dim = 128,
+            .linear_value_head_dim = 128,
+            .linear_conv_kernel_dim = 4,
+            .max_concurrent = 2,
+            .static_prefill_chunk = 2048,
+        };
+        cfg.prefix_cache.stamped = true;
+        cfg.prefix_cache.plan.ram = .{ .enabled = false, .bytes = 0, .source = .model_key };
+        cfg.prefix_cache.setDiskAsk(.{ .mode = .off, .bytes = 0, .source = .model_key });
+        const cur_terms = bills_ledger.ledgerTermsAt(&cfg, bills_policy.defaultKvBits(&cfg), cfg.static_prefill_chunk).?;
+        var ledger: @import("billing/ledger.zig").Ledger = .{};
+        ledger.terms = cur_terms;
+        cfg.static_ledger = &ledger;
+        defer cfg.static_ledger = null;
+
+        var reg = try model_registry_mod.ModelRegistry.init(a, testing.io, null, 2, 0, null);
+        defer reg.deinit();
+        const entry = try reg.registerStub("q4-ledger-pc", "/tmp/q4-ledger-pc", 1);
+        entry.state = .ready;
+        entry.config = &cfg;
+        defer {
+            if (entry.prefix_cache) |*hc| hc.deinit();
+            entry.prefix_cache = null;
+            entry.config = null;
+        }
+
+        // 0 -> 2 GiB raises `points` (GDN checkpoints) past sealed `cur_terms.points == 0` -> refused.
+        const r_refused = applyModelEditsOnEntry(a, entry, &.{.{ .key = "prefix_cache_mem_gb", .value = .{ .integer = 2 } }}, &empty_locks);
+        try testing.expectEqual(@as(usize, 0), r_refused.applied);
+        try testing.expect(entry.prefix_cache == null);
+        try testing.expectEqual(@as(u32, 0), entry.ssm_checkpoint_stride);
+
+        // Existing HotPrefixCache with ram_enabled=false (`was_off` branch) is also refused.
+        entry.prefix_cache = prefix_cache_mod.HotPrefixCache.initWithMem(a, 0, 0);
+        entry.prefix_cache.?.ram_enabled = false;
+        const r_was_off = applyModelEditsOnEntry(a, entry, &.{.{ .key = "prefix_cache_mem_gb", .value = .{ .integer = 2 } }}, &empty_locks);
+        try testing.expectEqual(@as(usize, 0), r_was_off.applied);
+        try testing.expect(!entry.prefix_cache.?.ram_enabled);
+        try testing.expectEqual(@as(u32, 0), entry.ssm_checkpoint_stride);
+    }
+
+    // 4. Sealed Cooler static_ledger dsv41 model refuses live 0 -> >0 RAM enable (per_token 1x -> 5x).
+    if (comptime arch_config.has("dsv41")) {
+        var cfg: model_mod.ModelConfig = .{
+            .model_type = "deepseek_v41",
+            .max_concurrent = 2,
+            .static_prefill_chunk = 2048,
+        };
+        try arch_config.populateReleaseOwn(&cfg, "dsv41");
+        cfg.prefix_cache.stamped = true;
+        cfg.prefix_cache.plan.ram = .{ .enabled = false, .bytes = 0, .source = .model_key };
+        cfg.prefix_cache.setDiskAsk(.{ .mode = .off, .bytes = 0, .source = .model_key });
+        const cur_terms = bills_ledger.ledgerTermsAt(&cfg, bills_policy.defaultKvBits(&cfg), cfg.static_prefill_chunk).?;
+        var ledger: @import("billing/ledger.zig").Ledger = .{};
+        ledger.terms = cur_terms;
+        cfg.static_ledger = &ledger;
+        defer cfg.static_ledger = null;
+
+        var reg = try model_registry_mod.ModelRegistry.init(a, testing.io, null, 2, 0, null);
+        defer reg.deinit();
+        const entry = try reg.registerStub("dsv41-ledger-pc", "/tmp/dsv41-ledger-pc", 1);
+        entry.state = .ready;
+        entry.config = &cfg;
+        defer {
+            if (entry.prefix_cache) |*hc| hc.deinit();
+            entry.prefix_cache = null;
+            entry.config = null;
+        }
+
+        const r_refused = applyModelEditsOnEntry(a, entry, &.{.{ .key = "prefix_cache_mem_gb", .value = .{ .integer = 2 } }}, &empty_locks);
+        try testing.expectEqual(@as(usize, 0), r_refused.applied);
+        try testing.expect(entry.prefix_cache == null);
+        try testing.expectEqual(@as(u32, 0), entry.ssm_checkpoint_stride);
+    }
 }

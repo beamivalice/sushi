@@ -247,8 +247,6 @@ pub fn forward(a: Handle, ctx: *model_handle.ForwardCtx, ids: mlx.mlx_array) !ml
 }
 
 /// While set, every forward is recorded as an execution of its own on the pool (docs/bill_redesign.md, stage 1).
-
-
 pub const Recordings = struct {
     gpa: std.mem.Allocator,
     list: std.ArrayList(*Recorded) = .empty,
@@ -457,6 +455,8 @@ pub fn warmBegins(xfm: *Trunk) void {
 }
 
 pub fn warmEnded(xfm: *Trunk) void {
+    // The warm's verify/spec stages run before any cache clamp: no synthetic forward may seed the live EMA.
+    if (xfm.expert_stream) |eng| eng.resetBiasAdaptive();
     xfm.warm_seal = null;
     mlx.engine.seal(true);
     mlx.engine.close();
@@ -800,11 +800,12 @@ pub fn ubenchDropMark(xfm: *Trunk) void {
 // ============================================================================
 
 /// Optional live cache-bias hot-update for archs whose stream engine does not live on `Trunk.expert_stream`.
+/// `adaptive` marks the controller preset; `layout_key` is the probe-resolved prefix-cache layout discriminator.
 /// Returns null when the arch uses `Trunk.expert_stream`, true when updated, false when rejected (e.g. disk prefix lock).
-pub fn applyCacheBias(t: *Trunk, bias: f32, label: ?[]const u8, auto: bool, has_disk_prefix: bool) ?bool {
+pub fn applyCacheBias(t: *Trunk, bias: f32, label: ?[]const u8, auto: bool, adaptive: bool, layout_key: f32, has_disk_prefix: bool) ?bool {
     const tag = arch_config.tagOf(&t.config) orelse return null;
     const f = vtable.get(tag).runtime.apply_cache_bias orelse return null;
-    return f(t, bias, label, auto, has_disk_prefix);
+    return f(t, bias, label, auto, adaptive, layout_key, has_disk_prefix);
 }
 
 // ============================================================================

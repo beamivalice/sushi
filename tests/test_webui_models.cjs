@@ -1645,7 +1645,9 @@ async function main() {
     assert.equal(SM.computeSaveImpact(biasWithDisk, ['expert_cache_bias'], [], { expert_cache_bias: 'high' }).canSaveAndReload, true, 'Save & Reload offered when prefix cache defers bias switch');
     const biasWithRam = { state: 'ready', loaded_with: { expert_cache_bias: 'medium', prefix_cache_disk_gb: 0, prefix_cache_mem_gb: 2 } };
     assert.equal(SM.keyApplyMode(biasWithRam, 'expert_cache_bias', 'high'), 'next-load', 'bracket change with RAM prefix cache defers to next load');
-    assert.equal(SM.keyApplyMode(biasWithRam, 'expert_cache_bias', 'auto'), 'now', 'medium -> auto keeps same layout key');
+    assert.equal(SM.keyApplyMode(biasWithRam, 'expert_cache_bias', 'auto'), 'next-load', 'medium -> auto changes layout key under RAM prefix cache');
+    const biasAutoWithRam = { state: 'ready', loaded_with: { expert_cache_bias: 'auto', prefix_cache_disk_gb: 0, prefix_cache_mem_gb: 2 } };
+    assert.equal(SM.keyApplyMode(biasAutoWithRam, 'expert_cache_bias', 'auto'), 'now', 'auto -> auto keeps same layout key');
     const biasNoCache = { state: 'ready', loaded_with: { expert_cache_bias: 'low', prefix_cache_disk_gb: 0, prefix_cache_mem_gb: 0 } };
     assert.equal(SM.keyApplyMode(biasNoCache, 'expert_cache_bias', 'high'), 'now', 'bracket change with no prefix cache applies live');
     const biasUnknownCache = { state: 'ready', loaded_with: { expert_cache_bias: 'low' } };

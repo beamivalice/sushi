@@ -258,8 +258,9 @@ pub fn trimLenForBudgetPure(
         k -= 1;
         const p = positions[k];
         if (p > limit) continue;
-        // A released state restores from the SSD, not from this entry.
-        if (cps) |list| if (list[k].isReleased()) continue;
+        // A released state restores from the SSD, not from this entry; a lean point
+        // borrows its rows from a newer holder that trimming to `p` would discard.
+        if (cps) |list| if (list[k].isReleased() or list[k].lean) continue;
         if (p < MIN_CANCELLED_COMMIT_TOKENS) return null;
         const rows = @as(u64, p) *| row_bytes;
         if (rows > budget) continue;
@@ -288,7 +289,7 @@ fn trimLenBillingAllLowerMin(budget: u64, limit: usize, row_bytes: u64, list: []
     while (k > 0) {
         k -= 1;
         const p = list[k].pos;
-        if (p > limit or list[k].isReleased()) continue;
+        if (p > limit or list[k].isReleased() or list[k].lean) continue;
         if (p < min_tokens) return null;
         if (!lower_ready) {
             for (list[0..k], 0..) |*cp, j| {

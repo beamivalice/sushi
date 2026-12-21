@@ -671,6 +671,47 @@ test "leanPointsCapAlloc: lean points left above every row holder are freed, the
     try t.expect(list == null and cap == 0);
 }
 
+test "mergeCheckpointListsCapAlloc: equal-pos tie preserves non-lean row holder over incoming lean point" {
+    const t = std.testing;
+    const a = t.allocator;
+    // Equal-pos tie where old holds rows and new is lean: old wins so the entry keeps its row holder.
+    {
+        const old = try a.alloc(SSMCheckpoint, 1);
+        old[0] = .{ .pos = 560, .layers = &.{}, .lean = false };
+        const new = try a.alloc(SSMCheckpoint, 1);
+        new[0] = .{ .pos = 560, .layers = &.{}, .lean = true };
+        const merged = (try mergeCheckpointListsCapAlloc(a, 8, .min_span_recency, null, false, old, 0, new, 0)).?;
+        defer a.free(merged);
+        try t.expectEqual(@as(usize, 1), merged.len);
+        try t.expectEqual(@as(usize, 560), merged[0].pos);
+        try t.expect(!merged[0].lean);
+    }
+    // Equal-pos tie where new also carries a newer row holder above: old's row holder survives merge
+    // and `leanPointsCapAlloc` strips it cleanly afterward while keeping the newer holder.
+    {
+        const Arch = struct {
+            fn lean(cps: []SSMCheckpoint) void {
+                var i = cps.len;
+                while (i > 0 and cps[i - 1].lean) i -= 1;
+                for (cps[0..i -| 1]) |*cp| cp.lean = true;
+            }
+        };
+        const old = try a.alloc(SSMCheckpoint, 1);
+        old[0] = .{ .pos = 560, .layers = &.{}, .lean = false };
+        const new = try a.alloc(SSMCheckpoint, 2);
+        new[0] = .{ .pos = 560, .layers = &.{}, .lean = true };
+        new[1] = .{ .pos = 680, .layers = &.{}, .lean = false };
+        var merged = try mergeCheckpointListsCapAlloc(a, 8, .min_span_recency, null, false, old, 0, new, 0);
+        var cap: usize = 0;
+        defer if (merged) |m| a.free(disk_format.fullSlice(SSMCheckpoint, m, cap));
+        try t.expectEqual(@as(usize, 2), merged.?.len);
+        try t.expect(!merged.?[0].lean and !merged.?[1].lean);
+        leanPointsCapAlloc(a, Arch.lean, &merged, &cap);
+        try t.expectEqual(@as(usize, 2), merged.?.len);
+        try t.expect(merged.?[0].lean and !merged.?[1].lean);
+    }
+}
+
 test "bestCheckpointDonorInLean: skips lean-only donors when lean_below_pos=0, respects cap, and prefers lean below own row holder" {
     const t = std.testing;
     var dummy_layer = [_]trunk_mod.SSMCacheEntrySnapshot{.{ .conv_state = .{ .ctx = null }, .ssm_state = .{ .ctx = null }, .initialized = false }};
@@ -931,8 +972,9 @@ pub fn takeCpsIfQsaBankCapAlloc(allocator: std.mem.Allocator, qsa_history_requir
 
 pub const leanPointsCapAlloc = prefix_cache_evict.leanPointsCapAlloc;
 
-/// Merge two OWNED checkpoint lists into one ascending, pos-deduped list (on a tie `new` wins),
-/// re-apply `ssm_checkpoint_max`, and collapse to ONE QSA history. Consumes BOTH slices on every path.
+/// Merge two OWNED checkpoint lists into one ascending, pos-deduped list (on a tie `new` wins unless
+/// `old` holds rows and `new` is lean), re-apply `ssm_checkpoint_max`, and collapse to ONE QSA history.
+/// Consumes BOTH slices on every path.
 pub fn mergeCheckpointListsCapAlloc(
     allocator: std.mem.Allocator,
     ssm_checkpoint_max: u32,
@@ -988,6 +1030,14 @@ pub fn mergeCheckpointListsCapAlloc(
             j += 1;
             break :blk c;
         } else blk: {
+            if (!old[i].lean and new[j].lean) {
+                var dropped = new[j];
+                dropped.deinit(allocator);
+                j += 1;
+                const c = old[i];
+                i += 1;
+                break :blk c;
+            }
             var dropped = old[i];
             dropped.deinit(allocator);
             i += 1;
@@ -996,8 +1046,13 @@ pub fn mergeCheckpointListsCapAlloc(
             break :blk c;
         };
         if (merged.items.len > 0 and merged.items[merged.items.len - 1].pos == pick.pos) {
-            merged.items[merged.items.len - 1].deinit(allocator);
-            merged.items[merged.items.len - 1] = pick;
+            if (!merged.items[merged.items.len - 1].lean and pick.lean) {
+                var dropped = pick;
+                dropped.deinit(allocator);
+            } else {
+                merged.items[merged.items.len - 1].deinit(allocator);
+                merged.items[merged.items.len - 1] = pick;
+            }
         } else {
             merged.append(allocator, pick) catch |err| {
                 var owned_pick = pick;

@@ -79,6 +79,11 @@ pub fn warmLoadWith(io: std.Io, a: std.mem.Allocator, config: *const ModelConfig
     // so peer ranks parked in `followUntilWarmDone` fail fast instead of hanging in a collective.
     var tp_warm_done = false;
     errdefer if (!tp_warm_done) tp.abortWarm();
+    // Gate `bias_adaptive` off across every warmup stage (Cooler including unclamped `longest`
+    // and verify/spec) so synthetic boot forwards never mutate or log.
+    const prev_warming = if (xfm.expert_stream) |eng| eng.warming else false;
+    if (xfm.expert_stream) |eng| eng.setWarming(true);
+    defer if (xfm.expert_stream) |eng| eng.setWarming(prev_warming);
     arch_cooler.warmBegins(xfm);
     xfm.warmup() catch |err| {
         var cause: [512]u8 = undefined;

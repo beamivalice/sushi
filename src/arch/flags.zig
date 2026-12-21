@@ -241,6 +241,18 @@ pub fn archFlagRefusal(config: *const model.ModelConfig, use: LaunchFlagUse) ?[]
     if (config.engram_flags.rows != null and engramKind(config) == .none) return "--engram-cache-rows requires Engram tables";
     if (config.engram_flags.scales != null and engramKind(config) != .scaled) return "--engram-resident-scales requires Engram e8m0 scales";
     if (use.ssd_prefetch and !traits.prefetch) return "--ssd-prefetch has no effect on this model: it has no expert prefetcher; drop the flag";
+    // `--expert-cache-bias auto` walks the auto profile's target mean; on an arch without per-layer auto
+    // calibration it would silently pin the medium scalar under a live label.
+    if (!traits.cache_bias_auto) {
+        if (model_settings.shared().expert_cache_bias_flag) |f| {
+            if (f == .preset and f.preset == .auto) {
+                return if (traits.cache_bias)
+                    "--expert-cache-bias auto has no effect on this model: it has no per-layer auto calibration; pick a fixed preset or drop the flag"
+                else
+                    "--expert-cache-bias auto has no effect on this model: it has no cache-favoring pick; drop the flag";
+            }
+        }
+    }
     const tag = arch_config.tagOf(config) orelse return null;
     const vt = vtable.get(tag);
     if (loopRefusal(vt, config.model_type, use)) |r| return r;
@@ -291,6 +303,7 @@ fn settingsFitWith(config: *const model.ModelConfig, stub: bool) model_settings.
         .stq_experts = admission.expertStream(config).stq_experts,
         .prefetch = admission.expertStream(config).prefetch,
         .cache_bias = admission.expertStream(config).cache_bias,
+        .cache_bias_auto = admission.expertStream(config).cache_bias_auto,
         .kv_choices = kvQuantChoices(config),
         .context_cap = config.contextCap(),
         .prefill_chunk_ceiling = @import("../settings_resolve.zig").chunkCeiling(config),
@@ -536,19 +549,26 @@ test "settingsFit: arch borrows the config's model_type, so a row keeps its own 
 
 test "--ssd-prefetch is refused where there is no expert prefetcher, before the weights load, and its model setting is ignored there" {
     if (!built("deepseek_v41")) return error.SkipZigTest;
-    const use = LaunchFlagUse{ .ssd_prefetch = true };
-    var dsv41 = model.ModelConfig{ .model_type = "deepseek_v41" };
-    dsv41.overrides.ssd_prefetch = 30;
-    try testing.expect(archFlagRefusal(&dsv41, use) == null);
-    try testing.expect(settingsSsdPrefetchIgnoredLine(&dsv41) == null);
-    for ([_][]const u8{"qwen4_exp"}) |arch| {
-        if (!built(arch)) continue;
-        var cfg = model.ModelConfig{ .model_type = arch };
-        try testing.expectEqualStrings("--ssd-prefetch has no effect on this model: it has no expert prefetcher; drop the flag", archFlagRefusal(&cfg, use) orelse return error.TestExpectedRefusal);
-        try testing.expect(archFlagRefusal(&cfg, .{}) == null);
-        try testing.expect(settingsSsdPrefetchIgnoredLine(&cfg) == null);
-        cfg.overrides.ssd_prefetch = 30;
-        try testing.expectEqualStrings("model-settings.json ssd_prefetch is ignored: this model has no expert prefetcher", settingsSsdPrefetchIgnoredLine(&cfg).?);
+    for ([_]model.SsdPrefetchMode{ .{ .pct = 50 }, .auto }) |mode| {
+        const use = LaunchFlagUse{ .ssd_prefetch = true };
+        var dsv41 = model.ModelConfig{ .model_type = "deepseek_v41", .ssd_prefetch = mode };
+        dsv41.overrides.ssd_prefetch = 30;
+        try testing.expect(archFlagRefusal(&dsv41, use) == null);
+        try testing.expect(settingsSsdPrefetchIgnoredLine(&dsv41) == null);
+        for ([_][]const u8{"step5_vl"}) |arch| {
+            if (!built(arch)) continue;
+            var ok_cfg = model.ModelConfig{ .model_type = arch, .ssd_prefetch = mode };
+            try testing.expect(archFlagRefusal(&ok_cfg, .{ .ssd_prefetch = ok_cfg.ssd_prefetch != null }) == null);
+        }
+        for ([_][]const u8{"qwen4_exp"}) |arch| {
+            if (!built(arch)) continue;
+            var cfg = model.ModelConfig{ .model_type = arch, .ssd_prefetch = mode };
+            try testing.expectEqualStrings("--ssd-prefetch has no effect on this model: it has no expert prefetcher; drop the flag", archFlagRefusal(&cfg, .{ .ssd_prefetch = cfg.ssd_prefetch != null }) orelse return error.TestExpectedRefusal);
+            try testing.expect(archFlagRefusal(&cfg, .{}) == null);
+            try testing.expect(settingsSsdPrefetchIgnoredLine(&cfg) == null);
+            cfg.overrides.ssd_prefetch = 30;
+            try testing.expectEqualStrings("model-settings.json ssd_prefetch is ignored: this model has no expert prefetcher", settingsSsdPrefetchIgnoredLine(&cfg).?);
+        }
     }
 }
 
@@ -577,6 +597,33 @@ test "a cache bias on a model whose router has no cache-favoring pick is ignored
     if (built("deepseek_v41")) {
         const mxfp4 = model.ModelConfig{ .model_type = "deepseek_v41", .expert_layout = .mxfp4_w123, .overrides = .{ .expert_cache_bias = .{ .preset = .medium } } };
         try testing.expect(expertCacheBiasIgnoredLine(&mxfp4) != null);
+    }
+}
+
+test "--expert-cache-bias auto is refused without cache_bias_auto and tailored when cache_bias is also false" {
+    const saved = model_settings.shared().expert_cache_bias_flag;
+    defer model_settings.shared().expert_cache_bias_flag = saved;
+    model_settings.shared().expert_cache_bias_flag = .{ .preset = .auto };
+    // `cache_bias = true, cache_bias_auto = false`: suggest picking a fixed preset.
+    for ([_][]const u8{"step5_vl"}) |arch| {
+        if (!built(arch)) continue;
+        const cfg = model.ModelConfig{ .model_type = arch, .expert_layout = .exl3_k4 };
+        const why = archFlagRefusal(&cfg, .{}) orelse return error.TestExpectedRefusal;
+        try testing.expect(std.mem.indexOf(u8, why, "no per-layer auto calibration") != null);
+        try testing.expect(std.mem.indexOf(u8, why, "pick a fixed preset") != null);
+    }
+    // `cache_bias = false`: omit "pick a fixed preset".
+    if (built("deepseek_v41")) {
+        const cfg = model.ModelConfig{ .model_type = "deepseek_v41", .expert_layout = .mxfp4_w123 };
+        const why = archFlagRefusal(&cfg, .{}) orelse return error.TestExpectedRefusal;
+        try testing.expect(std.mem.indexOf(u8, why, "no cache-favoring pick") != null);
+        try testing.expect(std.mem.indexOf(u8, why, "pick a fixed preset") == null);
+    }
+    // `cache_bias_auto = true`: allowed.
+    for ([_][]const u8{ "deepseek_v41", "qwen4_exp" }) |arch| {
+        if (!built(arch)) continue;
+        const cfg = model.ModelConfig{ .model_type = arch, .expert_layout = .exl3_k4 };
+        try testing.expect(archFlagRefusal(&cfg, .{}) == null);
     }
 }
 

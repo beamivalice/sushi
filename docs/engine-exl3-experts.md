@@ -64,7 +64,10 @@ Key policy constants and rules:
   generations (excluding `_snax`/`_smat`).
 - **Shared NAX / SMAT:** `.ungated_fused` requires `isWidePreparedGeometry` (`hidden == 5120`, `inter >= 512`,
   `inter % 128 == 0`, guarding TP4 `576` and sub-512 slices). `sharedNaxActive` runs `1..16` rows on `.matrix_g17`;
-  non-NAX uses `sharedSmatActive` at `9..16` rows.
+  non-NAX uses `sharedSmatActive` at `9..16` rows. On `Class.d` + `shared_nax` + `tile_major` with `group <= 2` and
+  `isWideSgsGeometry` (`5120×2304` or TP2 `5120×1152`), `decodePolicy` selects wide-SG prepared decode (`pair_sgs = 16`,
+  `pair_nsplit = 1`, `down_sgs = 6`; `NSG in {4, 6, 8, 16}` with barrier-free Part-B `sg >= 4u` guard); `group = 4`
+  (`wide_snax`) keeps `pair_sgs = 4`, `pair_nsplit = 2`, `down_sgs = 6`, and narrower shapes remain on `NSG = 4`, `NSPLIT = 2`.
 - **Sorted NAX redirect (`routedNaxPrefillOn` / `routedNaxI8PrefillOn`):**
   - BF16 NAX (`routedNaxPrefillOn`): `rows >= 9` (`9..16` for `.ungated_fused`, `9..192` for `.none`),
     `nslots >= 96`, 128-aligned `(hidden, inter)`, `1..512` experts, no exactness overrides. On `Class.d` (M5 Ultra)
@@ -75,7 +78,7 @@ Key policy constants and rules:
 - **INT8 MoE schedule (`moeI8ScheduleFor`):**
   - `rows <= 16` or `nslots <= 16 * E`: `.bm16_bn128` (register-direct `16×32×32`, 4 SGs, 0 B TG).
   - `Class.d` (M5 Ultra) and `nslots > 16 * E`: `.bm64_bn64_4sg` (tile-major) or `.bm64_bn32` (pack order).
-  - Non-`Class.d` (e.g. M5 Max `Class.c`): `17..24 * E` -> `.bm32_bn64` (`32×16×32`, 4 SGs, 0 B TG);
+  - Non-`Class.d` (e.g. M5 Max `Class.s`): `17..24 * E` -> `.bm32_bn64` (`32×16×32`, 4 SGs, 0 B TG);
     `> 24 * E` -> `.bm64_bn64_8sg` (8 SGs, 16 KiB TG).
 - **Dense-rows tables:** `NAX_TUNED`, `NAX_ULTRA_K5`, `NAX_ULTRA_K6`, `SIMD_TUNED`, and `SIMD_SCALAR_TUNED` hold
   per-shape `(kph, nsplit)` pairs; shared-expert shapes stay off `NAX_TUNED`/`SIMD_TUNED` so `shared_trellis` receives
@@ -92,8 +95,11 @@ Key policy constants and rules:
   `[16, 128]` (K1..K8) admits. Every reader, template (`NHW`), and cache key indexes by `n`; printed rates show `K`.
 - **Funnel readers:** compile-time bit offsets/shifts from `n` serve every admitted rate (checked by guard tests):
   - *Decode GEMV lane:* 64 bits ending at the lane's last bit, reading a third word unconditionally when a codeword can
-    straddle it (`n = 42..62` except `48`) via two 32-bit funnels (never a lane branch or 64-bit OR-shift). PAIR1 at
-    `n = 56` (K3.5) shuffles the preceding lane's bits instead.
+    straddle it (`n = 42..62` except `48`) via two 32-bit funnels (never a lane branch or 64-bit OR-shift). PAIR1 W16
+    (`exl3_use_p1_4grp`, `n = 24..64`) uses a 4-group split loader (`exl3_p1_load`/`exl3_p1_decode4`): `n = 32`
+    `ushort[lane^1]` + `rotate_up`, `n = 24..44 != 32` `packed_uint2` (`exl3_use_p2` cutoff `<= 44`), `n = 46..62`
+    2-scalar + `rotate_up` + unmasked `c0`, and `n = 64` zero-shuffle 2-scalar, with constant-offset `extract_bits`,
+    4-load-first hoisting, single-`if` tails, and a bank-free coalesced `PLANE` epilogue (`SGS > 4` uses `block2`).
   - *simdgroup-matrix group:* 1–2 32-bit funnels split at the widest weight whose first codeword still fits.
   - *NAX fragment:* 1 funnel per weight quad (`> n50` reads 64 bits from 3 words; `nax_win2` uses two 32-bit funnels
     below `n64`; `n80` builds 4 pairs from 4 adjacent words via `nax_k5_frag`). PAIR1 at every 4-multiple rate
@@ -116,11 +122,13 @@ Key policy constants and rules:
 
 ### Prefill and wide verify
 
-- **Windowed sorted GEMM:** run-aligned 32-row windows (64-row for INT8 NAX), K-generic cooperative readers, NAX
-  `16×32×16` FP16 / `16×32×32` INT8 bodies with a K4 fast branch; one compiled GEMM config is reused across window
-  counts. On `gpuWindowPrefillOn` geometries (`4096×2048` E≤256 k=8; `2560×640` E≤512 k=10), a single threadgroup
-  builds the window table and inverse sort map on GPU and finish-reduce reads through that inverse; other geometries
-  build the table on host.
+- **Windowed sorted GEMM:** run-aligned 32-row windows (64-row for INT8 NAX), K-generic cooperative readers, native
+  `16×32×32` FP16 NAX (`GEMM_NAX[_TM]_SOURCE`, plus lossless F16 `KPAR=8/4` `GEMM_NAX_KPAR[_TM]_SOURCE` on `Class.d`
+  PAIR1 `tile_major` when `nslots <= 16 * E`, overridable via `SUSHI_EXL3_M16_F16`), `uint4` 8 KiB TG + `grid_yx`
+  `16×32×32` INT8 NAX (`GEMM_NAX_I8[_TM]_SOURCE`), and shared-B `2× 16×32×32` dense INT8 NAX (`denseI8FastBody`); one
+  compiled GEMM config is reused across window counts. On `gpuWindowPrefillOn` geometries (`4096×2048` E≤256 k=8;
+  `2560×640` E≤512 k=10), a single threadgroup builds the window table and inverse sort map on GPU and finish-reduce
+  reads through that inverse; other geometries build the table on host.
 - **NAX body invariants:** `x` pointers clamp into the valid range once per run (branch-free loads), k-loop is
   unswitched on the second 16-row half and unrolled by 2.
 - **Off-NAX prefill (M1–M4):** 8×8 `simdgroup_matrix` body (`D = W^T X^T`) with compile-time block count
@@ -163,7 +171,7 @@ Key policy constants and rules:
     (`FC_I41`) as `256 + L` (Step-5 at `L = 7`, `signedClampLimit(.post_silu)`). Non-whole limits refuse
     (`SwigluLimitNotWhole`); out-of-range limits fail (`InvalidExl3Clamp`); distinct limits per process cap at 8.
 - **Ruled out for decode GEMVs:** 4/8 tiles per TG, software prefetch, 2 simdgroups, threadgroup LUTs, 24-bit multiply
-  splits, `half2` input reads, bitfield extracts.
+  splits, `half2` input reads, dynamic-offset bitfield extracts, `for` tail loops.
 - **Memory safety:** shared-expert adds must release the consumed routed output immediately; owned-copy hidden captures
   at chunk boundaries; drop kernel configs on error paths.
 
@@ -174,6 +182,8 @@ Key policy constants and rules:
   padded rows.
 - `SUSHI_EXL3_INT8_MOE=0`, `SUSHI_EXL3_INT8_PREFILL=0`: disable INT8 NAX MoE / dense prefill.
 - `SUSHI_EXL3_ROUTED_NAX_OFF=1`: force routed narrow/verify batches back to SIMD decode.
+- `SUSHI_EXL3_M16_F16=0|1`: override lossless F16 `16×32×32` `KPAR=8/4` prefill (`GEMM_NAX_KPAR_TM_SOURCE`, default on for `Class.d` PAIR1 `tile_major` `nslots <= 16 * E`).
+- `SUSHI_EXL3_PAIR_NSG`, `SUSHI_EXL3_DOWN_NSG`, `SUSHI_EXL3_PAIR_NSPLIT`: override prepared `NSG` (`4`/`6`/`8`/`16`) and pair K-splits (`rate_groups.zig`; defaults `16`/`6`/`1` on DS4.1 `Class.d` `group <= 2`, `4`/`6`/`2` on `group == 4`).
 - `SUSHI_EXL3_STAGE_PROFILE`, `SUSHI_EXL3_UNION_HIST`, `SUSHI_EXL3_SWIGLU_MAXABS`, `SUSHI_EXL3_PARITY_TRACE`:
   diagnostics (`sushi-ubench run shared.exl3_prefill_gemm --opt counts=<file>` replays `[exl3-counts]` logs).
 

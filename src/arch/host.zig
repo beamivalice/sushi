@@ -244,6 +244,7 @@ pub fn newExpertEngineWithOptions(
         .cache_bias = config.effectiveExpertCacheBias(),
         .cache_bias_label = if (stream_traits.cache_bias) config.expertCacheBiasSetting().presetName() else null,
         .cache_bias_auto = if (stream_traits.cache_bias_auto) config.expertCacheBiasAuto() else false,
+        .cache_bias_adaptive = if (stream_traits.cache_bias_auto) config.expertCacheBiasAdaptive() else false,
         .defer_resident_load = engine_opts.defer_resident_load,
         .catalog = cat,
     });
@@ -306,12 +307,13 @@ pub fn startExpertPrefetch(
     engine: *expert_stream_mod.Engine,
     mdl: anytype,
     pct: u8,
+    auto: bool,
     lead_rows: u8,
 ) !void {
-    if (engine.startPrefetchWithProbe(log_tag, pct, lead_rows, true)) |probe| {
+    if (engine.startPrefetchWithProbe(log_tag, pct, auto, lead_rows, true)) |probe| {
         try mdl.initPrefetchBias();
         mdl.prefetch_lead_rows = lead_rows;
-        expert_stream_mod.Engine.logPrefetchOn(log_tag, pct, probe, lead_rows);
+        expert_stream_mod.Engine.logPrefetchOn(log_tag, pct, auto, probe, lead_rows);
     }
 }
 

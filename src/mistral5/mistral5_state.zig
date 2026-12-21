@@ -115,6 +115,20 @@ pub const State = struct {
         return self.model != null;
     }
 
+    /// The served warm's forwards are synthetic: the adaptive bias controller must not see them.
+    pub fn servedWarmBegin(self: *State) void {
+        const m = self.model orelse return;
+        if (m.stream) |st| st.served_warm = true;
+    }
+
+    pub fn servedWarmEnd(self: *State) void {
+        const m = self.model orelse return;
+        if (m.stream) |st| {
+            st.served_warm = false;
+            st.resetBiasAdaptive();
+        }
+    }
+
     pub fn specRollsBack(self: *const State) bool {
         return if (self.model) |m| m.mtp_enabled else false;
     }

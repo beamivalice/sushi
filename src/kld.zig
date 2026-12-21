@@ -200,7 +200,7 @@ pub fn parseArgs(args: []const []const u8) ArgError!Options {
                 .ssd_budget_gb => o.ssd_budget_bytes = streaming_budget.parseSsdBudgetGb(v) catch return error.BadFlagValue,
                 .engram_cache_rows => o.engram.rows = @import("flag_value.zig").EngramRows.parse(v) orelse return error.BadFlagValue,
                 .engram_resident_scales => o.engram.scales = @import("flag_value.zig").EngramScales.parse(v) orelse return error.BadFlagValue,
-                .ssd_prefetch => o.ssd_prefetch = model_mod.parseSsdPrefetch(v) orelse return error.BadFlagValue,
+                .ssd_prefetch => o.ssd_prefetch = model_mod.parseSsdPrefetchMode(v) orelse return error.BadFlagValue,
                 .expert_pick_tolerance => o.pick_tolerance = expert_plan.parsePickTolerance(v) catch return error.BadFlagValue,
                 .expert_cache_bias => o.cache_bias = expert_plan.parseCacheBias(v) catch return error.BadFlagValue,
                 .wired => o.wired_mode = wired_pin.parseMode(v) orelse return error.BadFlagValue,
@@ -289,11 +289,11 @@ pub const USAGE =
     \\  --engram-cache-rows <auto|off|0|256K|512K|1M|2M|4M|8M|16M>  Rows per Engram table.
     \\  --engram-resident-scales <auto|on|off>  Keep e8m0 scales in RAM.
     \\                        DeepSeek auto uses 1M rows and disk scales (~0.57 GB).
-    \\  --ssd-prefetch <n>    streamed-expert prefetch read cap: percent (0..100, default 0) of the SSD read rate; 0 = no prefetch
+    \\  --ssd-prefetch <n|auto>  streamed-expert prefetch read cap: percent (0..100, default 0) or `auto` (starts at 65, adapts 10..100); 0 = no prefetch
     \\  --mtp                 keep the MTP head resident (refused under streaming)
     \\  --no-mtp              do not keep it (the default; the teacher runs without a head)
     \\  --expert-pick-tolerance <n>  compare only, LOSSY: swap a missed streamed expert for a cached one within n (0..0.6)
-    \\  --expert-cache-bias <level|n>  compare only, LOSSY, DeepSeek-V4.1, Qwen (3.8 and 35B-A3B), Mistral 5 and Step-5: preset (off|low|medium|high|max; legacy auto -> medium) or raw scalar override (0..2) at decode widths. On DeepSeek-V4.1 STQ, Qwen 4 and Mistral 5, every active preset auto-calibrates per layer from top1/top2 router gaps (v3 normalized ratios, clamped to [0.25x, 3.0x] of preset mean; reused across brackets)
+    \\  --expert-cache-bias <level|n>  compare only, LOSSY, DeepSeek-V4.1, Qwen (3.8 and 35B-A3B), Mistral 5 and Step-5: preset (off|low|medium|high|max|auto) or raw scalar override (0..2) at decode widths. On DeepSeek-V4.1 STQ, Qwen 4 and Mistral 5 (`cache_bias_auto`), every active preset auto-calibrates per layer from top1/top2 router gaps (v3 normalized ratios, clamped to [0.25x, 3.0x] of preset mean; reused across brackets), and `auto` walks the target mean from live decode-width hit rates
     \\  --wired <auto|on|off>   keep loaded model weights, expert slabs, and arenas pinned in wired RAM via mlock on macOS (default: auto)
     \\  --wired-margin-gib <n>  extra headroom under iogpu.wired_limit_mb (default: 0 = auto,
     \\                          integers
@@ -1768,12 +1768,13 @@ test "kld: --qwen-gdn 16 stores the GDN state in bf16, 32 is the default width" 
 }
 
 test "kld: --ssd-prefetch is an integer 0..100" {
-    try testing.expectEqual(@as(?u8, null), (try parseArgs(&.{ "compare", "--model", "/m", "--fixture", "/f" })).ssd_prefetch);
+    try testing.expectEqual(@as(?model_mod.SsdPrefetchMode, null), (try parseArgs(&.{ "compare", "--model", "/m", "--fixture", "/f" })).ssd_prefetch);
     for ([_][]const u8{ "0", "65", "100" }) |ok| {
         const o = try parseArgs(&.{ "compare", "--model", "/m", "--fixture", "/f", "--ssd-prefetch", ok });
-        try testing.expectEqual(@as(?u8, try std.fmt.parseInt(u8, ok, 10)), o.ssd_prefetch);
+        try testing.expectEqual(@as(?model_mod.SsdPrefetchMode, .{ .pct = try std.fmt.parseInt(u8, ok, 10) }), o.ssd_prefetch);
     }
-    for ([_][]const u8{ "101", "-1", "abc", "" }) |bad|
+    try testing.expectEqual(@as(?model_mod.SsdPrefetchMode, .auto), (try parseArgs(&.{ "compare", "--model", "/m", "--fixture", "/f", "--ssd-prefetch", "auto" })).ssd_prefetch);
+    for ([_][]const u8{ "101", "-1", "abc", "auto65", "" }) |bad|
         try expectError(error.BadFlagValue, parseArgs(&.{ "compare", "--model", "/m", "--fixture", "/f", "--ssd-prefetch", bad }));
 }
 

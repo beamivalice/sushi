@@ -5875,3 +5875,31 @@ test "exl3 rate groups: non-NAX shared expert keeps 1..8 bit-exact and runs sing
         });
     }
 }
+
+test "exl3 EnvU32 parses and caches atomically with release/acquire" {
+    const t = std.testing;
+    const env = struct {
+        extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+        extern "c" fn unsetenv(name: [*:0]const u8) c_int;
+    };
+    try t.expectEqual(std.math.maxInt(u64), rg.EnvU32.parse(null));
+    try t.expectEqual(std.math.maxInt(u64), rg.EnvU32.parse(""));
+    try t.expectEqual(std.math.maxInt(u64), rg.EnvU32.parse("abc"));
+    try t.expectEqual(@as(u64, 0), rg.EnvU32.parse("0"));
+    try t.expectEqual(@as(u64, 16), rg.EnvU32.parse("16"));
+    try t.expectEqual(@as(u64, std.math.maxInt(u32)), rg.EnvU32.parse("4294967295"));
+
+    const key = "SUSHI_TEST_EXL3_ENV_U32";
+    defer _ = env.unsetenv(key);
+
+    _ = env.unsetenv(key);
+    var c_unset: rg.EnvU32 = .{};
+    try t.expectEqual(@as(?u32, null), c_unset.get(key));
+
+    try t.expectEqual(@as(c_int, 0), env.setenv(key, "16", 1));
+    var c_set: rg.EnvU32 = .{};
+    try t.expectEqual(@as(?u32, 16), c_set.get(key));
+    // Cached after first load even if env mutates.
+    try t.expectEqual(@as(c_int, 0), env.setenv(key, "8", 1));
+    try t.expectEqual(@as(?u32, 16), c_set.get(key));
+}

@@ -889,14 +889,24 @@ test "mistral5 coolerPipelineScope separates expert_cache_slots, float specializ
         extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
         extern "c" fn unsetenv(name: [*:0]const u8) c_int;
     };
-    const key = "SUSHI_M5_NAX_MIN_ROWS";
-    const saved = if (std.c.getenv(key)) |v| try t.allocator.dupeSentinel(u8, std.mem.span(v), 0) else null;
-    defer if (saved) |v| t.allocator.free(v);
-    defer _ = if (saved) |v| env.setenv(key, v, 1) else env.unsetenv(key);
-    try t.expectEqual(0, env.setenv(key, "16", 1));
-    const rows16 = scope(&config);
-    try t.expectEqual(0, env.setenv(key, "32", 1));
-    try t.expect(!std.mem.eql(u8, &rows16, &scope(&config)));
+    for ([_][*:0]const u8{
+        "SUSHI_M5_NAX_MIN_ROWS",
+        "SUSHI_M5_P1_UP_NSG",
+        "SUSHI_M5_P1_DOWN_NSG",
+        "SUSHI_M5_P1_SPLITK",
+        "SUSHI_EXL3_M16_F16",
+        "SUSHI_EXL3_PAIR_NSG",
+        "SUSHI_EXL3_DOWN_NSG",
+        "SUSHI_EXL3_PAIR_NSPLIT",
+    }) |key| {
+        const saved = if (std.c.getenv(key)) |v| try t.allocator.dupeSentinel(u8, std.mem.span(v), 0) else null;
+        defer if (saved) |v| t.allocator.free(v);
+        defer _ = if (saved) |v| env.setenv(key, v, 1) else env.unsetenv(key);
+        try t.expectEqual(0, env.setenv(key, "1", 1));
+        const v1 = scope(&config);
+        try t.expectEqual(0, env.setenv(key, "16", 1));
+        try t.expect(!std.mem.eql(u8, &v1, &scope(&config)));
+    }
 }
 
 test "mistral5 MTP-only attention config bills nonzero spill and enables kvp_required" {

@@ -2,6 +2,7 @@ const std = @import("std");
 const shared_cell = @import("shared_cell.zig");
 const expert_stats = @import("expert_stats.zig");
 const mlx = @import("mlx.zig");
+const tp = @import("tp.zig");
 const gpu_mem = @import("gpu_mem.zig");
 const log = @import("log.zig");
 const bias_auto_mod = @import("expert_stream/bias_auto.zig");
@@ -82,6 +83,9 @@ pub const Options = struct {
     /// `--expert-cache-bias auto`: calibrate a per-layer penalty from the router's decode-width gaps, then apply
     /// and cache it. The scalar `cache_bias` serves until the profile lands.
     cache_bias_auto: bool = false,
+    /// `--expert-cache-bias auto`: walk the target mean from decode-width cache hit rates instead of pinning
+    /// a fixed preset (see `bias_auto_mod.Adaptive`); needs `cache_bias_auto` and a positive `cache_bias` start.
+    cache_bias_adaptive: bool = false,
     /// Pre-opened checkpoint catalog to avoid re-reading `index.json` and shard headers.
     catalog: ?*const CheckpointCatalog = null,
     /// Optional visit-to-physical-layer schedule (`visit_layers[visit] = physical_layer`).
@@ -258,6 +262,12 @@ pub const Engine = struct {
     copy_bytes_total: u64 = 0,
     /// Wide routes whose fill the caller staged (`prepareHostStaged`).
     staged_routes: u64 = 0,
+    /// Last cumulative prefetch-claim counters handed to `refillCredit` and logged as per-forward `pfq=` deltas.
+    pfq_last_total: u64 = 0,
+    pfq_last_nowork: u64 = 0,
+    pfq_last_fast: u64 = 0,
+    pfq_last_inflight: u64 = 0,
+    pfq_last_queued: u64 = 0,
     /// The next staged route marks the ranges its stages write instead of the slabs whole (`prepareHostStagedRanged`).
     range_marks: bool = false,
     /// Defer `splitBank` until `finishPrefillSplit` so `fill_marks` clear before `concatenate` reads the scale slabs.
@@ -296,6 +306,10 @@ pub const Engine = struct {
     /// Live per-layer gap calibration; null once the profile is applied, loaded from cache, or never asked.
     bias_auto: ?*bias_auto_mod.Calibrator = null,
     bias_auto_tick: u64 = 0,
+    /// `--expert-cache-bias auto`: live target-mean controller fed by decode-width forwards.
+    bias_adaptive: ?bias_auto_mod.Adaptive = null,
+    /// Set across load-time warmup (`model_load/warmup.zig`): synthetic warmup forwards never feed `bias_adaptive`.
+    warming: bool = false,
     /// The auto profile's cache key (`~/.sushi/cache/bias-auto/<key>.json`).
     bias_auto_key: u64 = 0,
     /// Active background load (`startAsyncResidentLoad` or `startAsyncWarmCache`); joined before use or in `deinit`.
@@ -433,6 +447,17 @@ pub const Engine = struct {
         engine.cache_bias_per_layer = biasProfileFromEnv(allocator);
         errdefer if (engine.cache_bias_per_layer) |bl| allocator.free(bl);
         engine.bias_auto_key = biasAutoKey(model_dir, geometry.layers, geometry.experts, engine.store.perExpertBytes());
+        // A static `SUSHI_BIAS_PROFILE` dominates the picks: no live controller may walk a target the frozen
+        // env profile would never follow (same refusal the hot-swap path applies). Under tensor parallelism,
+        // per-rank hit rates can diverge and drift routers across ranks, so keep the fixed start target.
+        if (opts.cache_bias_adaptive and opts.cache_bias_auto and !plan.resident and plan_mod.shared().pick_tolerance == 0 and engine.cache_bias > 0 and engine.cache_bias_per_layer == null) {
+            if (tp.on()) {
+                log.warn("expert-stream: cache bias adaptive disabled under tensor parallelism; keeping fixed target {d:.2}\n", .{engine.cache_bias});
+            } else {
+                engine.bias_adaptive = bias_auto_mod.Adaptive.init(engine.cache_bias);
+                log.info("expert-stream: cache bias adaptive: start target {d:.2}, bounds [{d:.2}, {d:.2}]\n", .{ engine.bias_adaptive.?.target, engine.bias_adaptive.?.floor, engine.bias_adaptive.?.ceiling });
+            }
+        }
         if (engine.cache_bias_per_layer == null and opts.cache_bias_auto and !plan.resident and plan_mod.shared().pick_tolerance == 0) {
             if (bias_auto_mod.loadProfile(allocator, engine.bias_auto_key, geometry.layers, geometry.experts)) |ratios| {
                 engine.bias_auto_ratios = ratios;
@@ -807,8 +832,16 @@ pub const Engine = struct {
     }
 
     pub fn beginForward(self: *Engine) void {
-        if (self.prefetcher) |pf| pf.clearEncodeHolds();
-        for (self.layers) |*layer| layer.stats = .{};
+        // Reset per-forward traces before `clearEncodeHolds`: the waste an aborted forward's unharvested
+        // parked reads leave behind must land in this forward's trace, not leak from the previous one.
+        for (self.layers) |*layer| {
+            layer.stats = .{};
+            layer.route_trace = .{};
+        }
+        if (self.prefetcher) |pf| {
+            pf.clearEncodeHolds();
+            pf.resetClaimed();
+        }
         self.route_linear = .{};
         self.route_full = .{};
         self.hosted_ns_forward = 0;
@@ -837,6 +870,12 @@ pub const Engine = struct {
     pub fn finishForward(self: *Engine, rows: usize) void {
         self.forward_count += 1;
         const wall_ns = self.forward_clock.lap() -| self.hosted_overshoot_ns_forward;
+        // Drop encode holds and drain Phase-2 unadmitted waste before harvesting so both land in this
+        // forward's signals before the next beginForward clears the traces.
+        if (self.prefetcher) |pf| {
+            pf.clearEncodeHolds();
+            pf.drainLandedWaste();
+        }
         var acc = Breakdown{
             .forward = self.forward_count,
             .rows = rows,
@@ -855,14 +894,65 @@ pub const Engine = struct {
             acc.union_members += layer.stats.union_members;
             acc.copy_ns += layer.stats.copy_ns;
             acc.unions += layer.stats.unions;
+            acc.pf_hit += layer.stats.pf_hit;
+            acc.pf_wasted += layer.stats.pf_wasted;
+            acc.pf_late += layer.stats.pf_late;
+        }
+        // Anything still sitting in a route trace at forward end (unrouted layers' claims, the encode-hold
+        // waste above) belongs to this forward's prefetch signals — not to the next forward's harvest.
+        for (self.layers) |*layer| {
+            const tr = layer.route_trace.take();
+            acc.pf_hit += tr.pf_hit;
+            acc.pf_wasted += tr.pf_wasted;
+            acc.pf_late += tr.pf_late;
         }
         self.last = acc;
         const read_total = self.fillStats().bytes_read;
         expert_stats.shared().process.recordForward(.{ .wall_ns = wall_ns, .routes = acc.union_members, .hits = acc.hits, .fill_bytes = acc.fill_bytes, .fill_ns = acc.fill_ns, .ssd_read_bytes = read_total -| self.read_reported });
         self.read_reported = read_total;
+        // `--expert-cache-bias auto`: feed decode-width hit accounting (DECODE_ROWS_MAX is the decode band the
+        // bias acts on) and walk the target mean; the per-layer profile rescales in place, the scalar follows.
+        // Warmup and warm-clamped forwards are synthetic, so their rates must never mutate or log adjustments.
+        if (self.bias_adaptive) |*ad| {
+            if (!self.warming and !self.warm_cache_only and rows <= sushi_exl3.kernels.DECODE_ROWS_MAX and acc.union_members > 0) {
+                if (ad.feed(acc.hits, acc.union_members)) |new_target| {
+                    if (self.cache_bias_per_layer) |bl| {
+                        if (self.bias_auto_ratios) |ratios| {
+                            if (bl.len == ratios.len) bias_auto_mod.scaleProfileInto(bl, ratios, new_target);
+                        }
+                    }
+                    self.cache_bias = new_target;
+                    log.info("expert-stream: cache bias adaptive: target mean {d:.2} (hits EMA {d:.1}%)\n", .{ new_target, ad.ema * 100 });
+                }
+            }
+        }
+        var pfq_fast: u64 = 0;
+        var pfq_inflight: u64 = 0;
+        var pfq_nowork: u64 = 0;
         if (self.prefetcher) |pf| {
-            pf.clearEncodeHolds();
-            pf.refillCredit(wall_ns, acc.fill_bytes);
+            const claims_total_now = pf.claims_total.load(.monotonic);
+            const claims_nowork_now = pf.claims_nowork.load(.monotonic);
+            const claims_fast_now = pf.claims_fast_hit.load(.monotonic);
+            const claims_inflight_now = pf.claims_hit_inflight.load(.monotonic);
+            const jobs_queued_now = pf.jobs_queued.load(.monotonic);
+            pfq_fast = claims_fast_now -| self.pfq_last_fast;
+            pfq_inflight = claims_inflight_now -| self.pfq_last_inflight;
+            pfq_nowork = claims_nowork_now -| self.pfq_last_nowork;
+            if (pf.refillCredit(wall_ns, acc.fill_bytes, .{
+                .hit = acc.pf_hit,
+                .wasted = acc.pf_wasted,
+                .late = acc.pf_late,
+                .claims = claims_total_now -| self.pfq_last_total,
+                .nowork = pfq_nowork,
+                .jobs_queued = jobs_queued_now -| self.pfq_last_queued,
+            })) |adj| {
+                log.info("[expert-stream] prefetch auto: credit {d:.0}% -> {d:.0}% (waste {d:.1}%, late {d:.2}%, cover {d:.0}%)\n", .{ adj.from, adj.to, adj.waste * 100, adj.late * 100, adj.cover * 100 });
+            }
+            self.pfq_last_total = claims_total_now;
+            self.pfq_last_nowork = claims_nowork_now;
+            self.pfq_last_fast = claims_fast_now;
+            self.pfq_last_inflight = claims_inflight_now;
+            self.pfq_last_queued = jobs_queued_now;
         }
         // A load whose every expert is resident streams nothing: its breakdown is all zeros, shown only at debug level.
         if (!log.isDebug() and self.allResident()) return;
@@ -871,7 +961,7 @@ pub const Engine = struct {
         if (!scheduled and !acc.probe and !(rows > 64 and log.isDebug())) return;
         const fill_seconds = @as(f64, @floatFromInt(acc.fill_ns)) / 1e9;
         const fills = self.fillStats();
-        log.info("[expert-stream] forward={d} rows={d} wall_ms={d:.1} route_ms={d:.1} fill_ms={d:.1} compute_ms={d:.1} other_ms={d:.1} fill_gb={d:.3} fill_gbps={d:.2} fill_bytes_per_row={d} hits={d}/{d} slab_leaks={d} copy_ms={d:.1} unions={d} staged_routes={d} bounced_gb={d:.3} reshuffled_gb={d:.3} reads={d} reads_direct={d} issued_gb={d:.3} pread_s={d:.2} fill_s={d:.2}\n", .{
+        log.info("[expert-stream] forward={d} rows={d} wall_ms={d:.1} route_ms={d:.1} fill_ms={d:.1} compute_ms={d:.1} other_ms={d:.1} fill_gb={d:.3} fill_gbps={d:.2} fill_bytes_per_row={d} hits={d}/{d} slab_leaks={d} copy_ms={d:.1} unions={d} staged_routes={d} bounced_gb={d:.3} reshuffled_gb={d:.3} reads={d} reads_direct={d} issued_gb={d:.3} pread_s={d:.2} fill_s={d:.2} pf={d}/{d}/{d} pfq={d}/{d}/{d}\n", .{
             acc.forward,
             acc.rows,
             @as(f64, @floatFromInt(acc.wall_ns)) / 1e6,
@@ -895,6 +985,12 @@ pub const Engine = struct {
             @as(f64, @floatFromInt(fills.bytes_issued)) / 1e9,
             @as(f64, @floatFromInt(fills.pread_ns)) / 1e9,
             @as(f64, @floatFromInt(self.fill_ns_total)) / 1e9,
+            acc.pf_hit,
+            acc.pf_wasted,
+            acc.pf_late,
+            pfq_fast,
+            pfq_inflight,
+            pfq_nowork,
         });
         log.info("[expert-stream] route forward={d} rows={d} probe={} linear n={d} build_ms={d:.2} xwait_ms={d:.2} idswait_ms={d:.2} read_ms={d:.2} full n={d} build_ms={d:.2} xwait_ms={d:.2} idswait_ms={d:.2} read_ms={d:.2}\n", .{
             acc.forward,
@@ -1002,10 +1098,11 @@ pub const Engine = struct {
         self: *Engine,
         tag: []const u8,
         pct: u8,
+        auto: bool,
         lead_rows: u8,
         check_targets_zero: bool,
     ) ?ProbeReading {
-        return prefetch_ops.startPrefetchWithProbe(self, tag, pct, lead_rows, check_targets_zero);
+        return prefetch_ops.startPrefetchWithProbe(self, tag, pct, auto, lead_rows, check_targets_zero);
     }
 
     pub const logPrefetchOn = prefetch_ctl_mod.logPrefetchOn;
@@ -1052,7 +1149,32 @@ pub const Engine = struct {
         return prefetch_ops.prefetchTargets(self, lead);
     }
 
+    /// Drops every sample synthetic warm forwards fed: user traffic restarts learning from the configured target.
+    pub fn resetBiasAdaptive(self: *Engine) void {
+        if (self.bias_adaptive) |*ad| {
+            ad.reset();
+            self.cache_bias = ad.target;
+            if (self.cache_bias_per_layer) |bl| {
+                if (self.bias_auto_ratios) |ratios| {
+                    if (bl.len == ratios.len) bias_auto_mod.scaleProfileInto(bl, ratios, ad.target);
+                }
+            }
+        }
+    }
+
+    /// Suppresses `bias_adaptive` feeding while load-time warmup runs synthetic forwards; leaving warmup
+    /// resets the controller and per-layer profile back to the configured starting target.
+    pub fn setWarming(self: *Engine, on: bool) void {
+        self.warming = on;
+        if (!on) self.resetBiasAdaptive();
+    }
+
     pub fn setWarmCacheOnly(self: *Engine, on: bool) void {
+        // Leaving the warm clamp restarts the adaptive controller: warmup's decode-width rounds run on
+        // synthetic prompts whose hit rates must not seed the live EMA.
+        if (!on and self.warm_cache_only) {
+            self.resetBiasAdaptive();
+        }
         prefetch_ops.setWarmCacheOnly(self, on);
     }
 

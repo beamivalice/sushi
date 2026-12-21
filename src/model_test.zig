@@ -1415,12 +1415,21 @@ test "--ssd-prefetch is an integer 0..100, the flag outranks the model setting a
     for ([_][]const u8{ "0", "65", "100", "065" }) |ok| try t.expect(parseSsdPrefetch(ok) != null);
     try t.expectEqual(@as(?u8, 65), parseSsdPrefetch("65"));
     for ([_][]const u8{ "101", "-1", "abc", "", "6.5", "+5", " 5", "1000", "256" }) |bad| try t.expectEqual(@as(?u8, null), parseSsdPrefetch(bad));
+    try t.expectEqual(model.SsdPrefetchMode.auto, model.parseSsdPrefetchMode("auto").?);
+    try t.expectEqual(@as(u8, 65), model.parseSsdPrefetchMode("65").?.pct);
+    try t.expect(model.parseSsdPrefetchMode("auto65") == null);
     var c = ModelConfig{};
     try t.expectEqual(@as(u8, 0), c.ssdPrefetchPct());
+    try t.expect(!c.ssdPrefetchAuto());
     c.overrides.ssd_prefetch = 30;
     try t.expectEqual(@as(u8, 30), c.ssdPrefetchPct());
-    c.ssd_prefetch = 0;
+    c.ssd_prefetch = .{ .pct = 0 };
     try t.expectEqual(@as(u8, 0), c.ssdPrefetchPct());
+    // `auto` outranks the model setting: the adaptive credit starts at the plan's 65%.
+    c.ssd_prefetch = .auto;
+    try t.expectEqual(@as(u8, 65), c.ssdPrefetchPct());
+    try t.expect(c.ssdPrefetchAuto());
+    try t.expect(c.ssdPrefetchOn());
 }
 
 test "--drop-expert reaches the geometry as a count of experts the bill leaves out" {
@@ -2484,7 +2493,7 @@ test "ModelConfig.expertCacheBias: the launch flag, else the model setting, else
     // produces a strictly negative tagged layout key (`-bias`) mathematically disjoint from every legal raw float
     // in `[0, 2]` (including both `M` and `nextAfter(M, +inf)`); legacy `"auto"` aliases to `.medium`;
     // non-cache-bias layouts stay 0.
-    model_settings_mod.expert_cache_bias_flag = .{ .preset = .medium };
+    model_settings_mod.shared().expert_cache_bias_flag = .{ .preset = .medium };
     if (registry.ofModelType("deepseek_v41") != null) {
         const dsv_stq: ModelConfig = .{ .model_type = "deepseek_v41", .expert_layout = .exl3_k4 };
         const dsv_mxfp4: ModelConfig = .{ .model_type = "deepseek_v41", .expert_layout = .mxfp4_w123 };
@@ -2495,7 +2504,7 @@ test "ModelConfig.expertCacheBias: the launch flag, else the model setting, else
         // Distinct negative keys across low/medium/high/max, disjoint from raw `M` AND `nextAfter(M, +inf)`.
         var keys: [4]f32 = undefined;
         for ([_]model_settings_mod.CacheBiasPreset{ .low, .medium, .high, .max }, 0..) |p, idx| {
-            model_settings_mod.expert_cache_bias_flag = .{ .preset = p };
+            model_settings_mod.shared().expert_cache_bias_flag = .{ .preset = p };
             keys[idx] = dsv_stq.expertCacheBiasLayoutKey();
             const scalar = dsv_stq.effectiveExpertCacheBias();
             try t.expect(keys[idx] < 0);
@@ -2503,18 +2512,24 @@ test "ModelConfig.expertCacheBias: the launch flag, else the model setting, else
             try t.expect(keys[idx] != std.math.nextAfter(f32, scalar, std.math.inf(f32)));
         }
         for (0..4) |i| for (i + 1..4) |j| try t.expect(keys[i] != keys[j]);
-        model_settings_mod.expert_cache_bias_flag = .{ .raw = 0.70 };
+        model_settings_mod.shared().expert_cache_bias_flag = .{ .raw = 0.70 };
         try t.expect(!dsv_stq.expertCacheBiasAuto());
         try t.expectEqual(@as(f32, 0.70), dsv_stq.expertCacheBiasLayoutKey());
-        model_settings_mod.expert_cache_bias_flag = .{ .raw = std.math.nextAfter(f32, 0.70, std.math.inf(f32)) };
+        model_settings_mod.shared().expert_cache_bias_flag = .{ .raw = std.math.nextAfter(f32, 0.70, std.math.inf(f32)) };
         try t.expect(!dsv_stq.expertCacheBiasAuto());
         try t.expect(dsv_stq.expertCacheBiasLayoutKey() > 0);
         try t.expect(dsv_stq.expertCacheBiasLayoutKey() != keys[1]);
-        model_settings_mod.expert_cache_bias_flag = try model_settings_mod.ExpertCacheBias.parse("auto");
-        try t.expectEqual(model_settings_mod.ExpertCacheBias{ .preset = .medium }, model_settings_mod.expert_cache_bias_flag.?);
-        try t.expectEqual(keys[1], dsv_stq.expertCacheBiasLayoutKey());
+        // `auto` parses directly to `.auto` and parks strictly below `-4`: disjoint from every fixed bracket,
+        // every raw float, and `off`.
+        model_settings_mod.shared().expert_cache_bias_flag = try model_settings_mod.ExpertCacheBias.parse("auto");
+        try t.expectEqual(model_settings_mod.ExpertCacheBias{ .preset = .auto }, model_settings_mod.shared().expert_cache_bias_flag.?);
+        try t.expect(dsv_stq.expertCacheBiasAdaptive());
+        const ad_key = dsv_stq.expertCacheBiasLayoutKey();
+        try t.expectEqual(@as(f32, -(0.70 + 4.0)), ad_key);
+        try t.expect(ad_key < -4.0);
+        for (keys) |k| try t.expect(ad_key != k);
     }
-    model_settings_mod.expert_cache_bias_flag = .{ .preset = .medium };
+    model_settings_mod.shared().expert_cache_bias_flag = .{ .preset = .medium };
     if (registry.ofModelType("qwen4_exp") != null) {
         const qw: ModelConfig = .{ .model_type = "qwen4_exp", .expert_layout = .bf16_fused };
         try t.expect(qw.expertCacheBiasAuto());
@@ -2527,16 +2542,16 @@ test "ModelConfig.expertCacheBias: the launch flag, else the model setting, else
         // Verify Mistral 5 `prefix_traits.disk_layout_key` isolates exact, raw, and all 4 brackets via arch dispatch.
         const prefix_arch = @import("arch/prefix.zig");
         const trunk_mod = @import("trunk.zig");
-        const saved_pick = @import("expert_plan.zig").pick_tolerance;
-        defer @import("expert_plan.zig").pick_tolerance = saved_pick;
-        @import("expert_plan.zig").pick_tolerance = 0;
+        const saved_pick = @import("expert_plan.zig").shared().pick_tolerance;
+        defer @import("expert_plan.zig").shared().pick_tolerance = saved_pick;
+        @import("expert_plan.zig").shared().pick_tolerance = 0;
         var m5_cfg = m5;
         var m5_xfm: trunk_mod.Trunk = undefined;
         m5_xfm.arch = registry.ofModelType("mistral5").?;
         m5_xfm.config = m5_cfg;
-        model_settings_mod.expert_cache_bias_flag = .off;
+        model_settings_mod.shared().expert_cache_bias_flag = .off;
         try t.expect((try prefix_arch.diskLayoutKey(t.allocator, &m5_cfg, "/tmp/m5", &m5_xfm)) == null);
-        model_settings_mod.expert_cache_bias_flag = .{ .raw = 0.15 };
+        model_settings_mod.shared().expert_cache_bias_flag = .{ .raw = 0.15 };
         const raw_k = (try prefix_arch.diskLayoutKey(t.allocator, &m5_cfg, "/tmp/m5", &m5_xfm)) orelse return error.TestUnexpectedResult;
         defer t.allocator.free(raw_k);
         // v2 namespace isolates upgraded Mistral 5 loads from legacy v1 entries that mixed exact and biased runs.
@@ -2546,14 +2561,14 @@ test "ModelConfig.expertCacheBias: the launch flag, else the model setting, else
         var built: usize = 0;
         defer for (auto_keys[0..built]) |ak| t.allocator.free(ak);
         for ([_]model_settings_mod.CacheBiasPreset{ .low, .medium, .high, .max }, 0..) |p, idx| {
-            model_settings_mod.expert_cache_bias_flag = .{ .preset = p };
+            model_settings_mod.shared().expert_cache_bias_flag = .{ .preset = p };
             auto_keys[idx] = (try prefix_arch.diskLayoutKey(t.allocator, &m5_cfg, "/tmp/m5", &m5_xfm)) orelse return error.TestUnexpectedResult;
             built += 1;
             try t.expect(!std.mem.eql(u8, raw_k, auto_keys[idx]));
         }
         for (0..4) |i| for (i + 1..4) |j| try t.expect(!std.mem.eql(u8, auto_keys[i], auto_keys[j]));
         // pick_tolerance > 0 suppresses Mistral 5 cache bias key.
-        @import("expert_plan.zig").pick_tolerance = 0.25;
+        @import("expert_plan.zig").shared().pick_tolerance = 0.25;
         try t.expect((try prefix_arch.diskLayoutKey(t.allocator, &m5_cfg, "/tmp/m5", &m5_xfm)) == null);
     }
 }

@@ -100,17 +100,20 @@ pub fn setRowSpan(allocator: Allocator, c: *const @import("mistral5_config.zig")
 }
 
 pub fn checkpointReserve(config: *const @import("../model.zig").ModelConfig, seq: u64, _: u64) u64 {
-    if (seq == 0 or @import("../billing/policy.zig").launchCheckpointStride(config) == 0) return 0;
+    const policy = @import("../billing/policy.zig");
+    if (seq == 0 or policy.launchCheckpointStride(config) == 0) return 0;
     const c = @import("mistral5_config.zig").Config.ofPtr(config) orelse return 0;
     const head = config.stream_mtp_head and c.mtp != null;
     const last: u64 = if (head) @as(u64, c.dim) * 2 else 0;
-    const ram_only = config.prefix_cache.isRamActive() or
-        (config.prefix_cache.stamped and !config.prefix_cache.plan.disk.enabled() and config.prefix_cache.plan.ram.enabled);
+    const ram_only = !policy.diskTierOn(config) and (config.prefix_cache.isRamActive() or policy.ramTierOn(config));
     const per_cp = if (config.kv_offload_active and !ram_only)
         native.Spec.fromConfig(c).offloadedBytesFor(seq, head)
     else
         native.bytesForConfig(c, seq, head);
-    return 2 *| (per_cp +| last);
+    // A RAM-only cache's prefill also holds the lean points below its newest (`prefill_plan.thinHeld`).
+    const lean_cap = entryCheckpointMax(@import("../runtime_state.zig").shared().ssm_checkpoint_max);
+    const lean: u64 = if (ram_only) @as(u64, lean_cap -| 1) *| (native.Spec.fromConfig(c).fixedBytes() +| last) else 0;
+    return 2 *| (per_cp +| last) +| lean;
 }
 
 pub fn restorePointModel(_: *trunk.Trunk) bool {
@@ -1160,6 +1163,176 @@ test "mistral5 prefix: a turn's point outlives a request that extends its entry"
         }, s, .{});
         try t.expectEqual(disk.PersistOutcome.persisted, ok);
         try t.expectEqualSlices(u32, &.{680}, d_cap.entries.items[0].ssm_positions);
+    }
+}
+
+test "mistral5 prefix: a long prefill leaves points a prompt that parts ways before its end restores from" {
+    try api.requireGpu();
+    const t = std.testing;
+    const a = t.allocator;
+    const prefix_arch = @import("../arch/prefix.zig");
+    const prefill_plan = @import("../prefill_plan.zig");
+    const was = api.engine.enabled;
+    api.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was);
+    const s = api.stream();
+    const scope = api.enter(s);
+    defer scope.end();
+
+    var cfg: @import("../model.zig").ModelConfig = .{};
+    cfg.model_type = "mistral5";
+    var tokens: [700]u32 = undefined;
+    for (&tokens, 0..) |*tok, i| tok.* = @intCast(1000 + i);
+    var src = model.Request{ .spec = test_spec, .dim = 4, .mtp_enabled = true, .limit = 1024 };
+    defer src.deinit();
+    try testRequest(a, &src, tokens.len);
+    var empty_kv = try trunk.KVCache.init(a, 0);
+    defer empty_kv.deinit();
+    var hc = pc.HotPrefixCache.initWithMem(a, 4, 64 << 20);
+    hc.arrays_on = s;
+    defer hc.deinit();
+    hc.ssm_checkpoint_max = prefix_arch.entryCheckpointMax(&cfg, 16);
+    hc.lean_points = prefix_arch.leanPoints(&cfg);
+
+    // A cold prefill of 660 tokens: a point every 16 tokens, then its prompt-end point at 650.
+    const grid = 16;
+    const last_grid: usize = 640;
+    var held: std.ArrayList(Checkpoint) = .empty;
+    errdefer {
+        for (held.items) |*cp| cp.deinit(a);
+        held.deinit(a);
+    }
+    var grid_digest: [Hash.digest_length]u8 = undefined;
+    var pos: usize = grid;
+    while (pos <= 650) : (pos = if (pos == last_grid) 650 else pos + grid) {
+        const one = try testTurn(a, &src, pos, @intCast(pos), s);
+        defer a.free(one);
+        try held.append(a, one[0]);
+        if (pos == last_grid) {
+            var h = Hash.init(.{});
+            try stateDigest(&src, &h, s);
+            grid_digest = h.finalResult();
+        }
+        const freed = prefill_plan.thinHeld(a, &held, checkpointMax(16), .min_span_recency, hc.lean_points, hc.ssm_checkpoint_max);
+        try t.expectEqual(pos > grid, freed);
+        // One point's rows, however many points the prefill holds.
+        var holders: usize = 0;
+        for (held.items) |*cp| holders += @intFromBool(holdsRows(cp));
+        try t.expectEqual(@as(usize, 1), holders);
+    }
+    try t.expectEqual(@as(usize, hc.ssm_checkpoint_max), held.items.len);
+    empty_kv.step = 650;
+    try t.expectEqual(pc.CommitStatus{ .ok = 660 }, try hc.commitWithMediaState(&empty_kv, tokens[0..660], false, 0, 0, null, try held.toOwnedSlice(a), null, null, 651));
+    // Its reply ends at 690.
+    empty_kv.step = 690;
+    try t.expectEqual(pc.CommitStatus{ .ok = 700 }, try hc.commitWithMediaState(&empty_kv, tokens[0..700], false, 0, 0, null, try testTurn(a, &src, 690, 2, s), null, null, 691));
+    try t.expectEqual(@as(usize, 1), hc.entryCount());
+
+    // The same request sent again one turn later parts ways just below the first one's prompt end.
+    var prompt: [680]u32 = undefined;
+    @memcpy(prompt[0..645], tokens[0..645]);
+    for (prompt[645..], 0..) |*tok, i| tok.* = @intCast(9000 + i);
+    const again = try testLookup(&hc, &prompt, s);
+    try t.expectEqual(last_grid, again.matched);
+    try t.expectEqualSlices(u8, &grid_digest, &again.digest);
+}
+
+test "mistral5 prefix: oversized RAM-only commit and replace never corrupt resident entry into lean-only zombie" {
+    try api.requireGpu();
+    const t = std.testing;
+    const a = t.allocator;
+    const prefix_arch = @import("../arch/prefix.zig");
+    const prefill_plan = @import("../prefill_plan.zig");
+    const was = api.engine.enabled;
+    api.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was);
+    const s = api.stream();
+    const scope = api.enter(s);
+    defer scope.end();
+
+    var cfg: @import("../model.zig").ModelConfig = .{};
+    cfg.model_type = "mistral5";
+    var tokens: [700]u32 = undefined;
+    for (&tokens, 0..) |*tok, i| tok.* = @intCast(1000 + i);
+    var src = model.Request{ .spec = test_spec, .dim = 4, .mtp_enabled = true, .limit = 1024 };
+    defer src.deinit();
+    try testRequest(a, &src, tokens.len);
+    var empty_kv = try trunk.KVCache.init(a, 0);
+    defer empty_kv.deinit();
+
+    const makeLeanPair = struct {
+        fn build(al: Allocator, r: *model.Request, st: api.Stream, lean_fn: ?prefix_arch.LeanPoints, cap: u32) ![]Checkpoint {
+            var held: std.ArrayList(Checkpoint) = .empty;
+            errdefer {
+                for (held.items) |*cp| cp.deinit(al);
+                held.deinit(al);
+            }
+            const p1 = try testTurn(al, r, 560, 11, st);
+            defer al.free(p1);
+            try held.append(al, p1[0]);
+            _ = prefill_plan.thinHeld(al, &held, checkpointMax(16), .min_span_recency, lean_fn, cap);
+            const p2 = try testTurn(al, r, 680, 12, st);
+            defer al.free(p2);
+            try held.append(al, p2[0]);
+            _ = prefill_plan.thinHeld(al, &held, checkpointMax(16), .min_span_recency, lean_fn, cap);
+            return held.toOwnedSlice(al);
+        }
+    }.build;
+
+    // 1. Oversized replace of resident `[full@560]` with incoming `[lean@560, full@680]` when
+    //    `lean@560 <= full@560 <= max_kv_bytes < (lean@560 + full@680)`: must decline and keep `[full@560]` intact.
+    {
+        var hc = pc.HotPrefixCache.initWithMem(a, 4, 64 << 20);
+        hc.arrays_on = s;
+        defer hc.deinit();
+        hc.ssm_checkpoint_max = prefix_arch.entryCheckpointMax(&cfg, 16);
+        hc.lean_points = prefix_arch.leanPoints(&cfg);
+
+        empty_kv.step = 560;
+        try t.expectEqual(pc.CommitStatus{ .ok = 580 }, try hc.commitWithMediaState(&empty_kv, tokens[0..580], false, 0, 0, null, try testTurn(a, &src, 560, 1, s), null, null, 561));
+        var want = Hash.init(.{});
+        try stateDigest(&src, &want, s);
+        const turn_digest = want.finalResult();
+        const full_560_bytes = hc.entries.items[0].ssm_bytes;
+
+        const pair = try makeLeanPair(a, &src, s, hc.lean_points, hc.ssm_checkpoint_max);
+        const lean_560_bytes = trunk.ssmCheckpointBytes(&pair[0]);
+        const full_680_bytes = trunk.ssmCheckpointBytes(&pair[1]);
+        try t.expect(pair[0].lean and !pair[1].lean);
+        try t.expect(lean_560_bytes < full_560_bytes and full_560_bytes < full_680_bytes);
+
+        // Set budget strictly between `full_560_bytes` and `full_680_bytes` so `lean@560` would fit
+        // if erroneously chosen as trim tail, while `full@680` does not fit.
+        hc.max_kv_bytes = full_560_bytes + 1;
+        empty_kv.step = 680;
+        try t.expectEqual(pc.CommitStatus.declined, try hc.commitWithMediaState(&empty_kv, tokens[0..700], false, 0, 0, null, pair, null, null, 681));
+        try t.expectEqual(@as(usize, 1), hc.entryCount());
+        try t.expectEqual(full_560_bytes, hc.entries.items[0].ssm_bytes);
+        try t.expectEqual(full_560_bytes, hc.residentBytes());
+        const got = try testLookup(&hc, tokens[0..580], s);
+        try t.expectEqual(@as(usize, 560), got.matched);
+        try t.expectEqualSlices(u8, &turn_digest, &got.digest);
+    }
+
+    // 2. Oversized fresh commit of `[lean@560, full@680]` when `lean@560 <= max_kv_bytes < full@680`:
+    //    must decline cleanly rather than trimming to `lean@560` and leaving a 0-byte zombie entry.
+    {
+        var hc = pc.HotPrefixCache.initWithMem(a, 4, 64 << 20);
+        hc.arrays_on = s;
+        defer hc.deinit();
+        hc.ssm_checkpoint_max = prefix_arch.entryCheckpointMax(&cfg, 16);
+        hc.lean_points = prefix_arch.leanPoints(&cfg);
+
+        const pair = try makeLeanPair(a, &src, s, hc.lean_points, hc.ssm_checkpoint_max);
+        const lean_560_bytes = trunk.ssmCheckpointBytes(&pair[0]);
+        const full_680_bytes = trunk.ssmCheckpointBytes(&pair[1]);
+        try t.expect(lean_560_bytes < full_680_bytes);
+
+        hc.max_kv_bytes = lean_560_bytes + (full_680_bytes - lean_560_bytes) / 2;
+        empty_kv.step = 680;
+        try t.expectEqual(pc.CommitStatus.declined, try hc.commitWithMediaState(&empty_kv, tokens[0..700], false, 0, 0, null, pair, null, null, 681));
+        try t.expectEqual(@as(usize, 0), hc.entryCount());
+        try t.expectEqual(@as(u64, 0), hc.residentBytes());
     }
 }
 
