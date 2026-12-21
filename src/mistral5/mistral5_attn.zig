@@ -1200,7 +1200,7 @@ fn attentionConfig(cfg: *api.KernelConfig, t: c_int, n_heads: c_int, fp8: bool, 
     if (split) {
         const splits: c_int = 16;
         // Keep max 2 heads per threadgroup so register pressure stays low for high occupancy.
-        const group_heads: c_int = if (!fp8) 1 else 2;
+        const group_heads: c_int = if (!fp8 or (!nax and t == 1 and n_heads <= 16)) 1 else 2;
         cfg.* = .{ .grid = .{ @divExact(n_heads, group_heads) * splits * 128, t, 1 }, .group = .{ 128, 1, 1 } };
         try cfg.addOutput(&.{ t, n_heads, splits, 256 }, .float32);
         try cfg.addOutput(&.{ t, n_heads, splits, 2 }, .float32);
@@ -1461,6 +1461,20 @@ test "mistral5 sparse MQA Nano and Flash launch geometry and cache modes" {
                 }
             }
         }
+    }
+    // Non-NAX split-MQA launch geometry: n_heads=16, t=1, fp8=true uses group_heads=1 (16*16*128),
+    // while n_heads=32, t=1 and n_heads=16, t=2 keep group_heads=2.
+    const non_nax_cases = [_]struct { t: c_int, heads: c_int, p0: c_int, expected_grid_x: c_int }{
+        .{ .t = 1, .heads = 16, .p0 = 255, .expected_grid_x = 16 * 16 * 128 },
+        .{ .t = 1, .heads = 32, .p0 = 255, .expected_grid_x = 16 * 16 * 128 },
+        .{ .t = 2, .heads = 16, .p0 = 254, .expected_grid_x = 8 * 16 * 128 },
+    };
+    for (non_nax_cases) |c| {
+        var cfg: api.KernelConfig = .{};
+        const selected = specs[try attentionConfig(&cfg, c.t, c.heads, true, c.p0, false)];
+        try std.testing.expectEqualStrings("sushi_m5_sparse_mqa_split", selected.name);
+        try std.testing.expectEqual([3]c_int{ c.expected_grid_x, c.t, 1 }, cfg.grid);
+        try std.testing.expectEqual([3]c_int{ 128, 1, 1 }, cfg.group);
     }
 }
 

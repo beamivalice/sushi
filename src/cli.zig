@@ -35,6 +35,7 @@ const pack_update = @import("pack_update.zig");
 const download_progress = @import("download_progress.zig");
 const model_settings = @import("model_settings.zig");
 const packs = @import("arch/config.zig");
+const cooler_side = @import("cooler_side.zig");
 const flag_value = @import("flag_value.zig");
 
 // ── Unparsed-argument reporting ─────────────────────────────────────────
@@ -166,6 +167,13 @@ pub fn tierWarning(buf: []u8, repo: []const u8, ram_gb: u64) ?[]const u8 {
     const a = aliasForRepo(repo) orelse return null;
     if (verdictFor(a, ram_gb) == .fits) return null;
     return std.fmt.bufPrint(buf, "warning: {s}:{s} is below the documented {d} GB for this pack (this Mac has {d} GB); it may run with --memory-budget-gb", .{ a.name, a.tag, a.tier_gb, ram_gb }) catch null;
+}
+
+/// The warning `pull` prints when pulling a published pack whose architecture is removed in Sushi 2.0; null otherwise.
+pub fn deprecationWarning(buf: []u8, repo: []const u8) ?[]const u8 {
+    const a = aliasForRepo(repo) orelse return null;
+    if (!a.deprecated_in_v2) return null;
+    return std.fmt.bufPrint(buf, "warning: {s}:{s} is leaving in Sushi 2.0. To keep running it after upgrading, install Sushi 1 side-by-side: " ++ packs.v2_sushi1_install, .{ a.name, a.tag }) catch null;
 }
 
 /// "name:tag" → "name"; a ':' before a '/' is part of the name (a host:port).
@@ -1550,6 +1558,7 @@ pub fn ensureModelAvailableWithOptions(allocator: std.mem.Allocator, io: std.Io,
     }
     const dest = try pullFolder(io, allocator, root, resolved.repo);
     errdefer allocator.free(dest);
+    _ = warnDeprecatedPull(resolved.repo);
     warnBelowTier(resolved.repo);
     const conns = model_settings.defaultDownloadConnections(allocator, io);
     try pullRepo(allocator, io, resolved, dest, stderr_reporter, true, conns);
@@ -1567,6 +1576,43 @@ fn warnBelowTier(repo: []const u8) void {
     if (tierWarning(&buf, repo, installedGb(status.getTotalMemBytes()))) |line| log.warn("{s}\n", .{line});
 }
 
+fn warnDeprecatedPull(repo: []const u8) bool {
+    var buf: [384]u8 = undefined;
+    if (deprecationWarning(&buf, repo)) |line| {
+        log.warnYellow(line);
+        return true;
+    }
+    return false;
+}
+
+fn stubProbeOf(sm: *const model_discovery.StubMeta) cooler_side.StubProbe {
+    return .{
+        .found = sm.found,
+        .quant_bits = sm.quant_bits,
+        .expert_quant_present = sm.expert_quant_present,
+        .expert_quant_codebook = sm.expert_quant_codebook,
+        .trunk_quant_present = sm.trunk_quant_present,
+        .trunk_quant_codebook = sm.trunk_quant_codebook,
+        .mtp_quant_present = sm.mtp_quant_present,
+        .mtp_quant_codebook = sm.mtp_quant_codebook,
+    };
+}
+
+fn warnDeprecatedDir(io: std.Io, allocator: std.mem.Allocator, dir: []const u8) void {
+    if (model_discovery.classifyModelPath(io, allocator, dir) == .drafter) {
+        log.warnYellow("warning: DFlash2 drafters are MLX-only and leaving in Sushi 2.0. To keep using them after upgrading, install Sushi 1 side-by-side: " ++ packs.v2_sushi1_install);
+        return;
+    }
+    const sm = model_discovery.readStubMeta(io, allocator, dir);
+    if (!sm.found) return;
+    var buf: [384]u8 = undefined;
+    if (cooler_side.stubV2DeprecationNotice(&buf, sm.modelType(), stubProbeOf(&sm))) |notice| {
+        var wbuf: [416]u8 = undefined;
+        const line = std.fmt.bufPrint(&wbuf, "warning: {s}", .{notice}) catch notice;
+        log.warnYellow(line);
+    }
+}
+
 pub fn cmdPull(allocator: std.mem.Allocator, io: std.Io, args: PullArgs) !void {
     const name = args.model;
     const resolved = checkPullable(name) catch |err| switch (err) {
@@ -1581,9 +1627,11 @@ pub fn cmdPull(allocator: std.mem.Allocator, io: std.Io, args: PullArgs) !void {
     defer allocator.free(root);
     const dir = try pullFolder(io, allocator, root, resolved.repo);
     defer allocator.free(dir);
+    const warned_dep = warnDeprecatedPull(resolved.repo);
     if (!pack_state.of(io, dir).loadable()) warnBelowTier(resolved.repo);
     const conns = args.connections orelse model_settings.defaultDownloadConnections(allocator, io);
     try pullRepo(allocator, io, resolved, dir, stderr_reporter, true, conns);
+    if (!warned_dep) warnDeprecatedDir(io, allocator, dir);
     log.info("model at {s}\n", .{dir});
     log.info("run it: sushi run {s}\n", .{name});
 }
@@ -1641,24 +1689,30 @@ pub fn fetchCatalogSizes(ctx: *anyopaque, fetch: SizeFetch, out: *[aliases.len]F
 pub fn writeCatalog(w: *std.Io.Writer, ram_gb: u64, rows: []const CatalogRow) !void {
     try w.print("This Mac: {d} GB\n\n", .{ram_gb});
     try w.print("{s: <30} {s: >9}  {s: <10}  {s}\n", .{ "PACK", "SIZE", "DOWNLOADED", "THIS MAC" });
+    var any_deprecated = false;
     for (rows) |row| {
+        if (row.alias.deprecated_in_v2) any_deprecated = true;
         var name_buf: [64]u8 = undefined;
         const name = std.fmt.bufPrint(&name_buf, "{s}:{s}", .{ row.alias.name, row.alias.tag }) catch row.alias.name;
         var size_buf: [32]u8 = undefined;
         const size = if (row.size) |bytes| formatSize(&size_buf, bytes) else "?";
         const recommended = if (recommendedAlias(row.alias.name, ram_gb)) |r| std.mem.eql(u8, r.tag, row.alias.tag) else false;
-        try w.print("{s: <30} {s: >9}  {s: <10}  {s}{s}{s}\n", .{
+        try w.print("{s: <30} {s: >9}  {s: <10}  {s}{s}{s}{s}\n", .{
             name,
             size,
             if (row.downloaded) "yes" else "no",
             verdictFor(row.alias, ram_gb).label(),
             if (recommended) "  <- recommended" else "",
+            if (row.alias.deprecated_in_v2) "  [leaving in 2.0]" else "",
             if (row.published) "" else "  (not yet published)",
         });
         if (row.update) |u| {
             try w.writeAll("  ");
             try pack_update.listLine(w, u);
         }
+    }
+    if (any_deprecated) {
+        try w.writeAll("\nnote: packs marked [leaving in 2.0] are removed in Sushi 2.0; install Sushi 1 side-by-side: " ++ packs.v2_sushi1_install ++ "\n");
     }
 }
 
@@ -1997,14 +2051,30 @@ fn printModelRow(io: std.Io, allocator: std.mem.Allocator, w: *std.Io.Writer, di
     return printModelRowAt(io, allocator, w, dir, name, abs, check_updates);
 }
 
+fn localRowDeprecated(io: std.Io, allocator: std.mem.Allocator, abs: []const u8) bool {
+    if (model_discovery.classifyModelPath(io, allocator, abs) == .drafter) return true;
+    const sm = model_discovery.readStubMeta(io, allocator, abs);
+    if (!sm.found) return false;
+    return cooler_side.stubV2Deprecation(sm.modelType(), stubProbeOf(&sm)) != null;
+}
+
 fn printModelRowAt(io: std.Io, allocator: std.mem.Allocator, w: *std.Io.Writer, dir: *std.Io.Dir, name: []const u8, abs: []const u8, check_updates: bool) !void {
     const bytes = dirBytesOneLevel(io, dir);
     const state = pack_state.of(io, abs);
     var size_buf: [32]u8 = undefined;
-    try w.print("{s: <56} {s: <12} {s: >10}\n", .{ name, localRowType(io, allocator, abs, &state), formatSize(&size_buf, bytes) });
+    const dep = state.loadable() and localRowDeprecated(io, allocator, abs);
+    try w.print("{s: <56} {s: <12} {s: >10}{s}\n", .{
+        name,
+        localRowType(io, allocator, abs, &state),
+        formatSize(&size_buf, bytes),
+        if (dep) "  [leaving in 2.0]" else "",
+    });
     if (!state.loadable()) {
         try w.print("  {s}\n", .{state.reason()});
         return;
+    }
+    if (dep) {
+        try w.writeAll("  leaving in Sushi 2.0; install Sushi 1 side-by-side: " ++ packs.v2_sushi1_install ++ "\n");
     }
     if (!check_updates) return;
     var arena_state: std.heap.ArenaAllocator = .init(std.heap.page_allocator);

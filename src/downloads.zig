@@ -8,6 +8,7 @@ const std = @import("std");
 const test_note = @import("test_note.zig");
 const http = @import("http.zig");
 const cli = @import("cli.zig");
+const arch_config = @import("arch/config.zig");
 const dp = @import("download_progress.zig");
 const pack_update = @import("pack_update.zig");
 const pack_state = @import("pack_state.zig");
@@ -665,6 +666,7 @@ fn shellQuote(w: *std.Io.Writer, path: []const u8) !void {
 /// `sushi list` recommends, what is on disk, and for a downloaded known pack its recommended launch.
 pub fn writePack(w: *std.Io.Writer, p: PackView, ram_gb: u64) !void {
     const a = cli.aliasForRepo(p.repo);
+    const deprecated = if (a) |al| al.deprecated_in_v2 else false;
     const base = p.repo[(std.mem.indexOfScalar(u8, p.repo, '/') orelse 0) + 1 ..];
     const recommended = if (a) |al| if (cli.recommendedAlias(al.name, ram_gb)) |r| std.mem.eql(u8, r.repo, al.repo) else false else false;
     var launch_buf: [2 * std.fs.max_path_bytes]u8 = undefined;
@@ -689,6 +691,8 @@ pub fn writePack(w: *std.Io.Writer, p: PackView, ram_gb: u64) !void {
         .partial_bytes = p.partial_bytes,
         .update = if (p.update) |u| @as(?struct { current: []const u8, latest: []const u8 }, .{ .current = u.local, .latest = u.latest }) else null,
         .launch = launch,
+        .deprecated_in_v2 = deprecated,
+        .deprecation_notice = if (deprecated) @as(?[]const u8, arch_config.v2_arch_deprecation_notice) else null,
     }, .{}, w);
 }
 
@@ -1056,6 +1060,11 @@ test "downloads: a pack row carries the tier verdict, the recommended pack and i
         const nano2 = try row(arena, .{ .repo = "beamster/NemoChonk-Nano-95B-A7B-Preview-Sushi-STQ-2bpw", .size = 1 }, 32);
         try testing.expect(nano2.streams_experts and nano2.fits.? and nano2.recommended and nano2.tier_gb.? == 32);
         try testing.expectEqualStrings("nemochonk-nano", nano2.name);
+        const nano2_48 = try row(arena, .{ .repo = "beamster/NemoChonk-Nano-95B-A7B-Preview-Sushi-STQ-2bpw", .size = 1 }, 48);
+        try testing.expect(nano2_48.fits.? and !nano2_48.recommended);
+        const nano275 = try row(arena, .{ .repo = "beamster/NemoChonk-Nano-95B-A7B-Preview-Sushi-STQ-2.75bpw", .size = 1 }, 48);
+        try testing.expect(nano275.streams_experts and nano275.fits.? and nano275.recommended and nano275.tier_gb.? == 48);
+        try testing.expectEqualStrings("nemochonk-nano", nano275.name);
         const nano = try row(arena, .{ .repo = "beamster/NemoChonk-Nano-95B-A7B-Preview-Sushi", .size = 1 }, 64);
         try testing.expect(nano.streams_experts and nano.fits.? and nano.recommended and nano.tier_gb.? == 64);
         try testing.expectEqualStrings("nemochonk-nano", nano.name);
@@ -1074,6 +1083,26 @@ test "downloads: a pack row carries the tier verdict, the recommended pack and i
     const new = try row(arena, .{ .repo = "beamster/New-Sushi-3bpw", .size = 1, .installed = "/m/n" }, 128);
     try testing.expect(new.fits == null and new.tier_gb == null and !new.recommended and new.launch == null);
     try testing.expectEqualStrings("New-Sushi-3bpw", new.name);
+}
+
+test "downloads: pack rows mark v2-deprecated packs with deprecated_in_v2 and deprecation_notice" {
+    const Row = struct { repo: []const u8, deprecated_in_v2: bool, deprecation_notice: ?[]const u8 = null };
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    for (cli.aliases) |a| {
+        var buf: [4096]u8 = undefined;
+        var w = std.Io.Writer.fixed(&buf);
+        try writePack(&w, .{ .repo = a.repo, .size = 1 << 30 }, 64);
+        const parsed = try std.json.parseFromSliceLeaky(Row, arena, w.buffered(), .{ .ignore_unknown_fields = true, .allocate = .alloc_always });
+        try testing.expectEqual(a.deprecated_in_v2, parsed.deprecated_in_v2);
+        if (a.deprecated_in_v2) {
+            try testing.expect(parsed.deprecation_notice != null);
+            try testing.expect(std.mem.indexOf(u8, parsed.deprecation_notice.?, "sushi@1") != null);
+        } else {
+            try testing.expect(parsed.deprecation_notice == null);
+        }
+    }
 }
 
 test "downloads: an update is refused for a model in memory, also while it loads or unloads" {

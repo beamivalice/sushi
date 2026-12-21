@@ -40,6 +40,7 @@ Browser downloads are quarantined; clear with `xattr -dr com.apple.quarantine su
 | `hy4-flash:2.25bpw` | `Hy4-Flash-Sushi-STQ-2.25bpw` | 64 GB | 48 GB (streamed) |
 | `hy4-flash` (`:4bpw`*) | `Hy4-Flash-Sushi-STQ-4bpw` | 96 GB | 96 GB |
 | `nemochonk-nano:2bpw` | `NemoChonk-Nano-95B-A7B-Preview-Sushi-STQ-2bpw` | 32 GB (streamed; resident 48 GB+) | 32 GB |
+| `nemochonk-nano:2.75bpw` | `NemoChonk-Nano-95B-A7B-Preview-Sushi-STQ-2.75bpw` | 48 GB (resident w/ wired limit, or streamed) | 48 GB |
 | `nemochonk-nano` (`:lossless`*) | `NemoChonk-Nano-95B-A7B-Preview-Sushi` | 64 GB | 64 GB |
 | `nemochonk-flash:2.4bpw` | `NemoChonk-Flash-422B-A24B-Preview-Sushi-STQ-2.4bpw` | 128 GB (streamed; resident 192 GB+) | 128 GB |
 | `nemochonk-flash` (`:lossless`*) | `NemoChonk-Flash-422B-A24B-Preview-Sushi` | 128 GB (streamed; resident 256 GB+) | 256 GB |
@@ -47,6 +48,8 @@ Browser downloads are quarantined; clear with `xattr -dr com.apple.quarantine su
 Download sizes include SSD-only tables (Qwen n-gram PLE, DeepSeek's 189 GiB Engram, Hy4-Flash Engram) that stay on disk and are never loaded into GPU RAM. Offline, `sushi list` shows only local models. Step-5 (`step5_vl`) is experimental with no published STQ pack yet ([step5-arch](step5-arch.md)), and MiMo-V2.6-Flash (`mimo_v2`) is unsupported (existing local packs still load, and explicit `sushi pull beamster/<repo>` still works), so neither has pull aliases or recommendations.
 
 **Pack updates:** Packs carry `pack_revision.id` in `config.json` (absent = `1.0`). When Hugging Face publishes a newer revision, `sushi list` prints `update available: <new> (you have <old>) — sushi pull <alias>`. The server checks once after load and daily thereafter (cached in `~/.sushi/pack-update-check.json`), unless `--no-update-check` or Settings disables it.
+
+**Sushi 2.0 deprecation notices:** Retiring architectures (`glm5_next`, `mimo_v2`, `hy_v4_flash`) and MLX-only paths on kept architectures (`--qwen-mlx-engine`, `--ds41-mlx-engine`, `qwen_cooler`/`ds41_cooler: false`, affine/MXFP4 Qwen4 packs, and DFlash2 `--drafter`) surface `brew install beamivalice/tap/sushi@1` (`sushi1`) guidance: `sushi list` tags retiring catalog packs and retiring/MLX-only/drafter local folders `[leaving in 2.0]`, `sushi pull` (and `sushi run` auto-pull) prints a yellow warning before downloading retiring packs (and after direct pulls of retiring/MLX-only/drafter folders), model loads print a yellow warning across all retiring and MLX-only paths, `/v1/downloads` marks retiring catalog packs, and `/v1/models` + the WebUI Models page show an amber **Leaving in 2.0** badge/pill and detail banner.
 
 ### Downloading and managing models in the Web UI
 
@@ -148,12 +151,16 @@ Images, video, 8-bit KV, and DFlash2 are on by default (up to `4` concurrent req
 
 ### Mistral 5 / NemoChonk (Nano-95B & Flash-422B)
 
-Apache-2.0 packs with a FAST6-G1 dense trunk, FAST8 embeddings/head/30-layer Pixtral vision tower, and either STQ `PAIR1` (`:2bpw` / `:2.4bpw`) or dead-pruned `MXFP4` (`:lossless`, default tag) experts. All four run on Sushi Cooler with MTP on by default, FP8 DSA KV cache (`--kv-quant 8` only), SSD expert streaming (vision stays on while streaming), and `--kv-offload on`.
+Apache-2.0 packs with a FAST6-G1 dense trunk, FAST8/FAST6-G1 embeddings/head, FAST8 30-layer Pixtral vision tower, and either STQ `PAIR1` (`:2bpw` / `:2.75bpw` / `:2.4bpw`) or dead-pruned `MXFP4` (`:lossless`, default tag) experts. All five run on Sushi Cooler with MTP on by default, FP8 DSA KV cache (`--kv-quant 8` only), SSD expert streaming (vision stays on while streaming), and `--kv-offload on`.
 
 ```bash
 # Nano-95B STQ-2bpw — 26.99 GiB on disk (32 GB streamed; resident on 48 GB or 36 GB --no-vision)
 sushi pull nemochonk-nano:2bpw
 sushi serve --model ~/.sushi/models/beamster/NemoChonk-Nano-95B-A7B-Preview-Sushi-STQ-2bpw
+
+# Nano-95B STQ-2.75bpw — 34.73 GiB on disk (48 GB recommended: 100% resident w/ wired limit or streamed stock)
+sushi pull nemochonk-nano:2.75bpw
+sushi serve --model ~/.sushi/models/beamster/NemoChonk-Nano-95B-A7B-Preview-Sushi-STQ-2.75bpw
 
 # Nano-95B FAST6+MXFP4 — 49.05 GiB on disk (64 GB+ Macs)
 sushi pull nemochonk-nano
@@ -218,7 +225,7 @@ sushi serve --model ~/.sushi/models/beamster/Hy4-Flash-Sushi-STQ-4bpw --ctx-size
 
   *One `sushi bench` run each on M5 Max 128 GB (DSpark on, `c=1`); `108` is the [v1.4.0 bench](bench/v1.4.0/DeepSeek-V4.1-Flash-1017-Sushi-STQ-1.75bpw.md).*
 - **Why user-wire limits move with GPU limit:** `vm.global_user_wire_limit` (116.8 GB default on 128 GB) caps wiring independently of `iogpu.wired_limit_mb`; exceeding it slows prefill with no error (7% at budget 111 on 128 GB).
-- **`--expert-cache-bias <off|low|medium|high|max|0..2>`:** Lossy router penalty favoring cached experts on streamed DeepSeek-V4.1, Qwen, Mistral 5, Hy4-Flash, and Step-5 packs (default `off`; `auto` aliases `medium`). Active presets auto-calibrate per layer on DeepSeek-V4.1 STQ, Qwen4, and Mistral 5 (cached under `~/.sushi/cache/bias-auto/`). Ignored when `--expert-pick-tolerance` is set.
+- **`--expert-cache-bias <off|low|medium|high|max|auto|0..2>`:** Lossy router penalty favoring cached experts on streamed DeepSeek-V4.1, Qwen, Mistral 5, Hy4-Flash, and Step-5 packs (default `off`). Active presets auto-calibrate per layer on DeepSeek-V4.1 STQ, Qwen4, and Mistral 5 (cached under `~/.sushi/cache/bias-auto/`), and `auto` starts at `medium` and adapts the target mean from live decode hit rates. Ignored when `--expert-pick-tolerance` is set.
 - **`--ssd-prefetch <0..100|auto>`:** Default `0` (off); caps total streamed-expert SSD reads (demand + prefetch) to `n%` of the measured SSD rate (`65` is tuned for fast SSDs at mid budgets). `auto` starts at `65` and adapts the percent within `10..100` from the prefetch's observed hit/waste/late outcomes. Supported on DeepSeek-V4.1, Hy4-Flash, and Step-5 (`ssd_prefetch` in `model-settings.json`); refused by other models.
 - **`--drop-expert <n>`:** Multiple of `8`; skips the `n` least-used routed experts per layer from `expert_usage.json` on DeepSeek-V4.1 (~2.1–2.5 GB freed at `8`, ~4.3–5.0 GB at `16`). Lossy — score with `sushi kld compare` ([dsv41-arch](dsv41-arch.md#drop-expert)).
 - **`sushi repack <pack>`:** Converts pack-order STQ packs in place to pair-major layout ([pack-format](pack-format.md#repack)). Stop any server using the pack first; requires free disk of one shard + 1 GiB and resumes on retry. Supports `--pack-revision <id>`, `--shards <glob>`, `--unstamped <shard>`, and `--check` ([pack-format](pack-format.md#pack-revision-writer)).

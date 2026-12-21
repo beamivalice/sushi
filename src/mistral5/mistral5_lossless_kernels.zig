@@ -378,15 +378,16 @@ pub const smat_source =
     \\uint i=((lane>>2)&4)+((lane>>1)&3),j=((lane>>1)&4)+2*(lane&1);
     \\uint r0=start+min(m0+i,live-1);
     \\uint r1=start+min(m0+8+i,live-1);
-    \\size_t a0=FUSE_ACT?size_t(slots[r0]/uint(TOPK))*K:size_t(r0)*uint(PITCH);
-    \\size_t a1=FUSE_ACT?size_t(slots[r1]/uint(TOPK))*K:size_t(r1)*uint(PITCH);
     \\bool has_m1=(m0+8)<live;
     \\const device uchar *bank=w+size_t(simd_broadcast_first(offs16[e]))*16;
     \\constexpr uint W_STRIDE=40;
     \\alignas(16) threadgroup half w_tg[64][W_STRIDE];
+    \\alignas(16) threadgroup half a_tg[64][W_STRIDE];
     \\alignas(8) threadgroup float sw_tg[64];
     \\M5_HOIST_META(scale_ptr);
     \\uint wr_l=tid>>2,w_chunk=tid&3,wr_w=tile+wr_l;
+    \\uint route=start+min(wr_l,live-1);
+    \\size_t a=FUSE_ACT?size_t(slots[route]/uint(TOPK))*K:size_t(route)*uint(PITCH);
     \\uint wr_s=tile+tid;
     \\uint padding=meta.mode==2?wr_s*((4-blocks%4)%4):0;
     \\uint origin=tid<64 && blocks && meta.mode==2 && wr_s<N?row_base[meta.roff+wr_s]:0;
@@ -394,10 +395,14 @@ pub const smat_source =
     \\uint col_k=w_chunk*8;
     \\uint cur_word=0u;
     \\float cur_sw=0.0f;
+    \\half4 ac0,ac1;
     \\if(blocks>0){
     \\    if(wr_w<N) cur_word=w_ptr[0];
     \\    if(tid<64 && wr_s<N)
     \\        cur_sw=m5_load_scale(meta,wr_s*blocks,padding,origin,scale_ptr,esc_idx,esc_val);
+    \\    float4 lo=clamp(*reinterpret_cast<const device float4*>(x+a+col_k),float4(-65504.0f),float4(65504.0f));
+    \\    float4 hi=clamp(*reinterpret_cast<const device float4*>(x+a+col_k+4),float4(-65504.0f),float4(65504.0f));
+    \\    ac0=half4(lo); ac1=half4(hi);
     \\}
     \\float2 acc0[4]={},acc1[4]={};
     \\for(uint k=0;k<blocks;k++){
@@ -405,12 +410,17 @@ pub const smat_source =
     \\    half4 h1=half4(m5_fp4_vec(cur_word>>16));
     \\    *reinterpret_cast<threadgroup half4*>(&w_tg[wr_l][col_k])=h0;
     \\    *reinterpret_cast<threadgroup half4*>(&w_tg[wr_l][col_k+4])=h1;
+    \\    *reinterpret_cast<threadgroup half4*>(&a_tg[wr_l][col_k])=ac0;
+    \\    *reinterpret_cast<threadgroup half4*>(&a_tg[wr_l][col_k+4])=ac1;
     \\    if(tid<64) sw_tg[tid]=cur_sw;
     \\    threadgroup_barrier(mem_flags::mem_threadgroup);
     \\    if(k+1<blocks){
     \\        if(wr_w<N) cur_word=w_ptr[(k+1)*4];
     \\        if(tid<64 && wr_s<N)
     \\            cur_sw=m5_load_scale(meta,wr_s*blocks+k+1,padding,origin,scale_ptr,esc_idx,esc_val);
+    \\        float4 lo=clamp(*reinterpret_cast<const device float4*>(x+a+(k+1)*32+col_k),float4(-65504.0f),float4(65504.0f));
+    \\        float4 hi=clamp(*reinterpret_cast<const device float4*>(x+a+(k+1)*32+col_k+4),float4(-65504.0f),float4(65504.0f));
+    \\        ac0=half4(lo); ac1=half4(hi);
     \\    }
     \\    if(m0<live && tile+n_off<N){
     \\        simdgroup_float8x8 sum0[4],sum1[4];
@@ -421,15 +431,9 @@ pub const smat_source =
     \\        }
     \\        #pragma clang loop unroll(disable)
     \\        for(uint u=0;u<4;u++){
-    \\            float2 xv0=clamp(*reinterpret_cast<const device float2*>(x+a0+k*32+8*u+j),float2(-65504.0f),float2(65504.0f));
     \\            simdgroup_matrix<half,8,8> left0,left1;
-    \\            left0.thread_elements()[0]=half(xv0.x);
-    \\            left0.thread_elements()[1]=half(xv0.y);
-    \\            if(has_m1){
-    \\                float2 xv1=clamp(*reinterpret_cast<const device float2*>(x+a1+k*32+8*u+j),float2(-65504.0f),float2(65504.0f));
-    \\                left1.thread_elements()[0]=half(xv1.x);
-    \\                left1.thread_elements()[1]=half(xv1.y);
-    \\            }
+    \\            simdgroup_load(left0,&a_tg[m0][u*8],W_STRIDE);
+    \\            if(has_m1) simdgroup_load(left1,&a_tg[m0+8][u*8],W_STRIDE);
     \\            #pragma clang loop unroll(full)
     \\            for(uint v=0;v<4;v++){
     \\                simdgroup_matrix<half,8,8> right;
@@ -1220,10 +1224,10 @@ test "mistral5 forwardRagged matches CPU across grouped and sorted cutovers" {
     defer api.free(esc);
     const scales = Scales{ .raw = raw, .codes = raw, .scale_mode = mode, .lut = table, .row_base = raw, .row_off = offs, .esc_off = esc, .esc_idx = offs, .esc_val = mode };
     const bank = RaggedBank{ .max_h = n, .expert_h = widths, .w1_data = w, .w2_data = w, .w1_offs16 = offs, .w2_offs16 = offs, .ws1_offs = offs, .ws2_offs = offs, .ws1 = scales, .ws2 = scales };
-    var values: [33][n]f32 = @splat(@splat(8));
-    var routes: [33][k]u32 = undefined;
-    var mix: [33][k]f32 = undefined;
-    for (0..33) |r| for (0..k) |j| {
+    var values: [322][n]f32 = @splat(@splat(8));
+    var routes: [322][k]u32 = undefined;
+    var mix: [322][k]f32 = undefined;
+    for (0..322) |r| for (0..k) |j| {
         values[r][j] = @as(f32, @floatFromInt(r + j + 1)) / 16;
         routes[r][j] = @intCast((r + j) % k);
         mix[r][j] = @as(f32, @floatFromInt(j + 1)) / 64;
@@ -1231,8 +1235,8 @@ test "mistral5 forwardRagged matches CPU across grouped and sorted cutovers" {
     const dev = device.current();
     const Case = struct { profile: device.Profile, rows: []const c_int };
     const cases = [_]Case{
-        .{ .profile = dev, .rows = &.{ 1, 2, 8, 16, 17, 24, 25, 32, 33 } },
-        .{ .profile = device.simdOnly(), .rows = &.{ 24, 25, 33 } },
+        .{ .profile = dev, .rows = &.{ 1, 2, 8, 16, 17, 24, 25, 32, 33, 321 } },
+        .{ .profile = device.simdOnly(), .rows = &.{ 24, 25, 33, 321 } },
         .{ .profile = device.Profile.from("g17s", .{ .major = 26, .minor = 2 }, false), .rows = &.{ 24, 25 } },
     };
     for (cases) |case| {
@@ -1509,5 +1513,138 @@ test "mistral5 lossless K=768 LANES=8 W1 and singleton/multi-hit grouped decode 
             for (0..h_dim) |i| try std.testing.expectApproxEqAbs(cpu_h0[i], h_ref_d[i], 1e-4);
             for (0..l) |i| try std.testing.expectApproxEqAbs(cpu_y0[i], y_ref_d[i], 1e-4);
         }
+    }
+}
+
+test "mistral5 lossless non-NAX smat multi-block prefetch and non-mult-64 N bit-exact parity" {
+    try api.requireGpu();
+    const was = api.engine.enabled;
+    api.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was);
+    const scope = api.enter(api.stream());
+    defer scope.end();
+
+    const device = @import("sushi_device");
+    const dev_scope = device.withProfile(device.simdOnly());
+    defer dev_scope.end();
+
+    // L = 128 (blocks = 4 on W1) exercises the if (k + 1 < blocks) activation prefetch and
+    // loop-carried a_tg barrier; H = 96 exercises non-multiple-of-64 N on W1 and blocks = 3 on W2.
+    const l: usize = 128;
+    const h_dim: usize = 96;
+    const e_cnt: usize = 2;
+    const blocks_w1 = l / 32;
+    const blocks_w2 = h_dim / 32;
+    var rng = std.Random.DefaultPrng.init(0x51a7);
+
+    var w1_bytes: [e_cnt * h_dim * (l / 2)]u8 = undefined;
+    var w2_bytes: [e_cnt * l * (h_dim / 2)]u8 = undefined;
+    rng.random().bytes(&w1_bytes);
+    rng.random().bytes(&w2_bytes);
+    const w1 = try api.newData(&w1_bytes, &.{w1_bytes.len}, .uint8);
+    defer api.free(w1);
+    const w2 = try api.newData(&w2_bytes, &.{w2_bytes.len}, .uint8);
+    defer api.free(w2);
+
+    const w1_offs = try api.newData(&[_]u32{ 0, @intCast(h_dim * (l / 2) / 16) }, &.{e_cnt}, .uint32);
+    defer api.free(w1_offs);
+    const w2_offs = try api.newData(&[_]u32{ 0, @intCast(l * (h_dim / 2) / 16) }, &.{e_cnt}, .uint32);
+    defer api.free(w2_offs);
+    const widths = try api.newData(&[_]u32{ h_dim, h_dim }, &.{e_cnt}, .uint32);
+    defer api.free(widths);
+    const modes = try api.newData(&[_]u8{ 0, 0 }, &.{e_cnt}, .uint8);
+    defer api.free(modes);
+    var raw1_buf: [e_cnt * h_dim * blocks_w1]u8 = undefined;
+    for (&raw1_buf, 0..) |*v, i| v.* = @intCast(125 + (i % 3)); // 0.25, 0.5, 1.0
+    var raw2_buf: [e_cnt * l * blocks_w2]u8 = undefined;
+    for (&raw2_buf, 0..) |*v, i| v.* = @intCast(125 + (i % 3));
+    const raw1 = try api.newData(&raw1_buf, &.{raw1_buf.len}, .uint8);
+    defer api.free(raw1);
+    const raw2 = try api.newData(&raw2_buf, &.{raw2_buf.len}, .uint8);
+    defer api.free(raw2);
+    const ws1_offs = try api.newData(&[_]u32{ 0, @intCast(h_dim * blocks_w1) }, &.{e_cnt}, .uint32);
+    defer api.free(ws1_offs);
+    const ws2_offs = try api.newData(&[_]u32{ 0, @intCast(l * blocks_w2) }, &.{e_cnt}, .uint32);
+    defer api.free(ws2_offs);
+    const zero2 = try api.newData(&[_]u32{ 0, 0 }, &.{e_cnt}, .uint32);
+    defer api.free(zero2);
+    const esc_off = try api.newData(&[_]u32{ 0, 0, 0 }, &.{e_cnt + 1}, .uint32);
+    defer api.free(esc_off);
+    const lut = try api.newData(&@as([4 * e_cnt]u8, @splat(0)), &.{4 * e_cnt}, .uint8);
+    defer api.free(lut);
+    const esc_idx = try api.newData(&[_]u32{0}, &.{1}, .uint32);
+    defer api.free(esc_idx);
+    const esc_val = try api.newData(&[_]u8{0}, &.{1}, .uint8);
+    defer api.free(esc_val);
+
+    const ws1 = Scales{ .raw = raw1, .codes = raw1, .scale_mode = modes, .lut = lut, .row_base = raw1, .row_off = zero2, .esc_off = esc_off, .esc_idx = esc_idx, .esc_val = esc_val };
+    const ws2 = Scales{ .raw = raw2, .codes = raw2, .scale_mode = modes, .lut = lut, .row_base = raw2, .row_off = zero2, .esc_off = esc_off, .esc_idx = esc_idx, .esc_val = esc_val };
+    const bank = RaggedBank{ .max_h = h_dim, .expert_h = widths, .w1_data = w1, .w2_data = w2, .w1_offs16 = w1_offs, .w2_offs16 = w2_offs, .ws1_offs = ws1_offs, .ws2_offs = ws2_offs, .ws1 = ws1, .ws2 = ws2 };
+
+    // Test both a partial single window (t = 33 -> live = 33 per expert, exercising has_m1 true & false)
+    // and multi-window (t = 70 -> 64 + 6 rows per expert).
+    for ([_]c_int{ 33, 70 }) |t| {
+        const tu: usize = @intCast(t);
+        const topk: c_int = 2;
+        const count: usize = tu * @as(usize, @intCast(topk));
+        var routes: [70 * 2]u32 = undefined;
+        for (0..tu) |r| {
+            routes[r * 2 + 0] = @intCast(r % 2);
+            routes[r * 2 + 1] = @intCast((r + 1) % 2);
+        }
+        // Exact dyadic f32/f16 inputs in [-2.0, 2.0] (step 0.25) so half*half->f32 matmul across
+        // 4 K-blocks has zero rounding difference vs decode_source and CPU reference.
+        var x_vals: [70 * l]f32 = undefined;
+        for (0..tu) |r| for (0..l) |c_idx| {
+            const v: i32 = @as(i32, @intCast((r * 13 + c_idx * 7 + (c_idx / 32) * 5) % 17)) - 8;
+            x_vals[r * l + c_idx] = @as(f32, @floatFromInt(v)) * 0.25;
+        };
+        var h_exact_vals: [70 * 2 * h_dim]f32 = undefined;
+        for (0..count) |r| for (0..h_dim) |c_idx| {
+            const v: i32 = @as(i32, @intCast((r * 11 + c_idx * 3 + (c_idx / 32) * 7) % 17)) - 8;
+            h_exact_vals[r * h_dim + c_idx] = @as(f32, @floatFromInt(v)) * 0.25;
+        };
+
+        const ids = try api.newData(&routes, &.{ t, topk }, .uint32);
+        defer api.free(ids);
+        const x = try api.newData(&x_vals, &.{ t, l }, .float32);
+        defer api.free(x);
+        const h_exact = try api.newData(&h_exact_vals, &.{ @intCast(count), h_dim }, .float32);
+        defer api.free(h_exact);
+
+        const p_dec = Plan{ .bank = bank, .ids = ids, .l = l, .topk = topk, .rows = @intCast(count), .limit = 16 };
+        var p_smat = p_dec;
+        p_smat.routes = try mxfp4_nax.sortRoutes(specs[4], ids, @intCast(e_cnt));
+        defer for (p_smat.routes.?) |r_arr| api.free(r_arr);
+
+        // W1 (FUSE_ACT = true, K = 128 -> blocks = 4, N = 96 non-mult-64): bit-exact vs decode_source.
+        // Note smat_source writes W1 in sorted route order while decode_source writes in slot order,
+        // so scatter-compare via the sort slots permutation.
+        const h_dec = try p_dec.project(x, true);
+        defer api.free(h_dec);
+        const h_smat = try p_smat.project(x, true);
+        defer api.free(h_smat);
+        const slot_perm = try api.data(u32, p_smat.routes.?[0]);
+        const h_dec_d = try api.data(f32, h_dec);
+        const h_smat_d = try api.data(f32, h_smat);
+        for (slot_perm, 0..) |slot, sorted_row| {
+            const expected_row = h_dec_d[@as(usize, slot) * h_dim ..][0..h_dim];
+            const actual_row = h_smat_d[sorted_row * h_dim ..][0..h_dim];
+            try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(expected_row), std.mem.sliceAsBytes(actual_row));
+        }
+
+        // W2 (FUSE_ACT = false, K = 96 -> blocks = 3, N = 128): smat reads sorted h_exact and scatters
+        // directly to slot order; verify bit-exact against decode_source on the matching slot-ordered input.
+        var h_sorted_vals: [70 * 2 * h_dim]f32 = undefined;
+        for (slot_perm, 0..) |slot, sorted_row| {
+            @memcpy(h_sorted_vals[sorted_row * h_dim ..][0..h_dim], h_exact_vals[@as(usize, slot) * h_dim ..][0..h_dim]);
+        }
+        const h_sorted = try api.newData(&h_sorted_vals, &.{ @intCast(count), h_dim }, .float32);
+        defer api.free(h_sorted);
+        const y_dec = try p_dec.project(h_exact, false);
+        defer api.free(y_dec);
+        const y_smat = try p_smat.project(h_sorted, false);
+        defer api.free(y_smat);
+        try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(try api.data(f32, y_dec)), std.mem.sliceAsBytes(try api.data(f32, y_smat)));
     }
 }

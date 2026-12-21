@@ -31,6 +31,79 @@ pub fn coverageWeights(a: std.mem.Allocator, counts: []const u64, min_tokens: u6
     return out;
 }
 
+/// 1-based global step at which trailing EMA begins (last 25% of planned steps, or step 1 when `total_steps <= 4`).
+pub fn emaStartStep(total_steps: u64) u64 {
+    if (total_steps <= 4) return 1;
+    const tail_len = (total_steps + 3) / 4;
+    return total_steps - tail_len + 1;
+}
+
+/// Exponential decay factor `beta = exp(-1 / tau)` with `tau = clamp(0.15 * total_steps, 4.0, 120.0)`.
+pub fn emaBeta(total_steps: u64) f32 {
+    const tau: f64 = @min(@as(f64, 120.0), @max(@as(f64, 4.0), 0.15 * @as(f64, @floatFromInt(total_steps))));
+    return @floatCast(@exp(-1.0 / tau));
+}
+
+pub const eigen_swa_lam_min: f64 = -0.2;
+pub const eigen_swa_lam_max: f64 = 1.0;
+
+fn sigmoidF64(z: f64) f64 {
+    if (!std.math.isFinite(z)) return 0.5;
+    if (z >= 0.0) {
+        const ez = @exp(-z);
+        return 1.0 / (1.0 + ez);
+    }
+    const ez = @exp(z);
+    return ez / (1.0 + ez);
+}
+
+fn clampedLogV(vi_f32: f32, floor: f64) f64 {
+    const vi: f64 = @floatCast(vi_f32);
+    const clamped = if (std.math.isFinite(vi) and vi > floor) vi else floor;
+    return @log(clamped);
+}
+
+/// Curvature-conditioned Eigen-SWA (AdamW diagonal form) for a single parameter tensor.
+pub fn eigenSwaTensor(theta_t: []const f32, ema: []const f32, v: []const f32, out: []f32) void {
+    std.debug.assert(theta_t.len == ema.len and theta_t.len == v.len and theta_t.len == out.len);
+    if (theta_t.len == 0) return;
+
+    var max_v: f64 = 0.0;
+    for (v) |vi_f32| {
+        const vi: f64 = @floatCast(vi_f32);
+        if (std.math.isFinite(vi) and vi > max_v) max_v = vi;
+    }
+    const floor: f64 = @max(max_v, 1e-30) * 1e-12;
+    const lv0: f64 = clampedLogV(v[0], floor);
+
+    var sum_d: f64 = 0.0;
+    for (v) |vi_f32| {
+        sum_d += clampedLogV(vi_f32, floor) - lv0;
+    }
+    const n_f64: f64 = @floatFromInt(v.len);
+    const mean_d: f64 = sum_d / n_f64;
+
+    var sq_sum: f64 = 0.0;
+    for (v) |vi_f32| {
+        const centered = (clampedLogV(vi_f32, floor) - lv0) - mean_d;
+        sq_sum += centered * centered;
+    }
+    const std_dev: f64 = @sqrt(sq_sum / n_f64);
+    const denom: f64 = @max(std_dev, 1e-12);
+
+    const lam_span: f64 = eigen_swa_lam_max - eigen_swa_lam_min;
+    for (theta_t, ema, v, out) |t_f32, e_f32, vi_f32, *dst| {
+        const centered = (clampedLogV(vi_f32, floor) - lv0) - mean_d;
+        const z: f64 = centered / denom;
+        const lambda: f64 = eigen_swa_lam_min + lam_span * sigmoidF64(z);
+        const t_val: f64 = @floatCast(t_f32);
+        const e_val: f64 = @floatCast(e_f32);
+        const eval_val: f64 = t_val + lambda * (e_val - t_val);
+        const res: f32 = @floatCast(eval_val);
+        dst.* = if (std.math.isFinite(res)) res else if (std.math.isFinite(t_f32)) t_f32 else 0.0;
+    }
+}
+
 pub const Progress = struct {
     epoch: u32 = 0,
     step: u32 = 0,
@@ -41,8 +114,32 @@ pub const Progress = struct {
     accepted: bool = false,
     best_gen: u32 = 0,
     scored_gen: u32 = 0,
+    ema_steps: u32 = 0,
+    eigen_swa_kl: ?f64 = null,
+
+    /// Omit default Eigen-SWA fields so checkpoints without `--eigen-swa` stay byte-identical.
+    pub fn jsonStringify(self: @This(), jws: anytype) !void {
+        try jws.beginObject();
+        inline for (@typeInfo(@This()).@"struct".field_names) |name| {
+            const emit = if (comptime std.mem.eql(u8, name, "ema_steps"))
+                self.ema_steps != 0
+            else if (comptime std.mem.eql(u8, name, "eigen_swa_kl"))
+                self.eigen_swa_kl != null
+            else
+                true;
+            if (emit) {
+                try jws.objectField(name);
+                try jws.write(@field(self, name));
+            }
+        }
+        try jws.endObject();
+    }
 
     pub fn flush(p: Progress, io: std.Io, path: []const u8, b: *pack.ShardBuilder, run_hash: ?[]const u8) !void {
+        return p.flushWithKind(io, path, b, run_hash, null);
+    }
+
+    pub fn flushWithKind(p: Progress, io: std.Io, path: []const u8, b: *pack.ShardBuilder, run_hash: ?[]const u8, snapshot_kind: ?[]const u8) !void {
         const dir = try std.Io.Dir.cwd().openDir(io, std.fs.path.dirname(path) orelse ".", .{});
         defer dir.close(io);
         var e: [16]u8 = undefined;
@@ -50,14 +147,25 @@ pub const Progress = struct {
         var k: [48]u8 = undefined;
         const progress = try std.json.Stringify.valueAlloc(b.allocator, p, .{});
         defer b.allocator.free(progress);
-        const metadata = [_][2][]const u8{
-            .{ "progress", progress },
-            .{ "epoch", try std.fmt.bufPrint(&e, "{d}", .{p.epoch}) },
-            .{ "step", try std.fmt.bufPrint(&s, "{d}", .{p.step}) },
-            .{ "best_kl", try std.fmt.bufPrint(&k, "{e}", .{p.best}) },
-            .{ "tune_patches", run_hash orelse "" },
-        };
-        try b.flush(io, dir, std.fs.path.basename(path), metadata[0 .. metadata.len - @as(usize, @intFromBool(run_hash == null))]);
+        var meta_buf: [6][2][]const u8 = undefined;
+        var meta_len: usize = 0;
+        meta_buf[meta_len] = .{ "progress", progress };
+        meta_len += 1;
+        meta_buf[meta_len] = .{ "epoch", try std.fmt.bufPrint(&e, "{d}", .{p.epoch}) };
+        meta_len += 1;
+        meta_buf[meta_len] = .{ "step", try std.fmt.bufPrint(&s, "{d}", .{p.step}) };
+        meta_len += 1;
+        meta_buf[meta_len] = .{ "best_kl", try std.fmt.bufPrint(&k, "{e}", .{p.best}) };
+        meta_len += 1;
+        if (run_hash) |rh| {
+            meta_buf[meta_len] = .{ "tune_patches", rh };
+            meta_len += 1;
+        }
+        if (snapshot_kind) |kind| {
+            meta_buf[meta_len] = .{ "tune_snapshot_kind", kind };
+            meta_len += 1;
+        }
+        try b.flush(io, dir, std.fs.path.basename(path), meta_buf[0..meta_len]);
     }
 };
 
@@ -71,6 +179,8 @@ pub const Optimizer = struct {
     specs: []const types.ParamSpec,
     m: []types.ParamBuf,
     v: []types.ParamBuf,
+    ema: ?[]types.ParamBuf = null,
+    ema_steps: u32 = 0,
     beta1: f32 = 0.9,
     beta2: f32 = 0.999,
     eps: f32 = 1e-8,
@@ -88,10 +198,27 @@ pub const Optimizer = struct {
     unit_bad: []u32 = &.{},
 
     pub fn init(a: std.mem.Allocator, specs: []const types.ParamSpec, weight_decay: f32) !Optimizer {
-        return initWithOps(a, specs, weight_decay, null);
+        return initWithOptions(a, specs, weight_decay, null, false);
     }
 
     pub fn initWithOps(a: std.mem.Allocator, specs: []const types.ParamSpec, weight_decay: f32, ops: ?*tune_ops.Ops) !Optimizer {
+        return initWithOptions(a, specs, weight_decay, ops, false);
+    }
+
+    fn allocZeroBufs(a: std.mem.Allocator, specs: []const types.ParamSpec) ![]types.ParamBuf {
+        const bufs = try a.alloc(types.ParamBuf, specs.len);
+        errdefer a.free(bufs);
+        var done: usize = 0;
+        errdefer for (0..done) |i| bufs[i].deinit(a);
+        for (specs, 0..) |s, i| {
+            bufs[i] = .{ .data = try a.alloc(f32, s.numel) };
+            @memset(bufs[i].data, 0);
+            done = i + 1;
+        }
+        return bufs;
+    }
+
+    pub fn initWithOptions(a: std.mem.Allocator, specs: []const types.ParamSpec, weight_decay: f32, ops: ?*tune_ops.Ops, eigen_swa: bool) !Optimizer {
         const skipped = try a.alloc(bool, specs.len);
         errdefer a.free(skipped);
 
@@ -113,6 +240,9 @@ pub const Optimizer = struct {
         const unit_bad = try a.alloc(u32, n_units);
         errdefer a.free(unit_bad);
         @memset(unit_bad, 0);
+
+        const ema: ?[]types.ParamBuf = if (eigen_swa) try allocZeroBufs(a, specs) else null;
+        errdefer if (ema) |eb| types.freeParamBufs(a, eb);
 
         if (ops != null and ops.?.ctx != null and specs.len > 0) {
             var m_slab = try tune_ops.ParamSlab.init(a, ops, specs);
@@ -152,6 +282,7 @@ pub const Optimizer = struct {
                 .specs = specs,
                 .m = m_slab.bufs,
                 .v = v_slab.bufs,
+                .ema = ema,
                 .weight_decay = weight_decay,
                 .ops = ops,
                 .m_slab = m_slab,
@@ -188,6 +319,7 @@ pub const Optimizer = struct {
             .specs = specs,
             .m = m,
             .v = v,
+            .ema = ema,
             .weight_decay = weight_decay,
             .unit_map = unit_map,
             .n_units = n_units,
@@ -204,10 +336,108 @@ pub const Optimizer = struct {
             types.freeParamBufs(self.allocator, self.m);
             types.freeParamBufs(self.allocator, self.v);
         }
+        if (self.ema) |ema| types.freeParamBufs(self.allocator, ema);
         if (self.unit_map.len > 0) self.allocator.free(self.unit_map);
         if (self.descs.len > 0) self.allocator.free(self.descs);
         if (self.desc_spec_idx.len > 0) self.allocator.free(self.desc_spec_idx);
         if (self.unit_bad.len > 0) self.allocator.free(self.unit_bad);
+    }
+
+    pub fn resetEma(self: *Optimizer) void {
+        if (self.ema) |ema| {
+            for (ema) |b| @memset(b.data, 0);
+        }
+        self.ema_steps = 0;
+    }
+
+    /// Update trailing FP32 EMA when `global_step` (1-based) enters the trailing window of `total_steps`.
+    /// Initializes directly to `params` on the first update so there is zero cold-start bias.
+    pub fn updateEma(self: *Optimizer, params: []const types.ParamBuf, global_step: u64, total_steps: u64) void {
+        const ema = self.ema orelse return;
+        const start = emaStartStep(total_steps);
+        if (global_step < start) {
+            if (self.ema_steps != 0) self.resetEma();
+            return;
+        }
+        const is_init = self.ema_steps == 0;
+        const beta: f32 = emaBeta(total_steps);
+        const one_minus_beta: f32 = 1.0 - beta;
+
+        var total_numel: usize = 0;
+        for (self.specs) |s| total_numel += s.numel;
+        if (total_numel >= 524_288 and self.specs.len > 1) {
+            const workers = @min(self.specs.len, @min(@as(usize, 16), std.Thread.getCpuCount() catch 4));
+            if (workers > 1) {
+                if (Pool.init(self.allocator, workers - 1)) |pool| {
+                    defer pool.deinit();
+                    const Job = struct {
+                        ema: []types.ParamBuf,
+                        params: []const types.ParamBuf,
+                        is_init: bool,
+                        beta: f32,
+                        one_minus_beta: f32,
+                        fn run(j: *@This(), idx: usize) void {
+                            if (j.is_init) {
+                                @memcpy(j.ema[idx].data, j.params[idx].data);
+                            } else {
+                                for (j.ema[idx].data, j.params[idx].data) |*e, x| {
+                                    e.* = j.beta * e.* + j.one_minus_beta * x;
+                                }
+                            }
+                        }
+                    };
+                    var job = Job{ .ema = ema, .params = params, .is_init = is_init, .beta = beta, .one_minus_beta = one_minus_beta };
+                    pool.run(self.specs.len, &job, Job.run);
+                    self.ema_steps += 1;
+                    return;
+                } else |_| {}
+            }
+        }
+
+        for (ema, params) |e_buf, p_buf| {
+            if (is_init) {
+                @memcpy(e_buf.data, p_buf.data);
+            } else {
+                for (e_buf.data, p_buf.data) |*e, x| {
+                    e.* = beta * e.* + one_minus_beta * x;
+                }
+            }
+        }
+        self.ema_steps += 1;
+    }
+
+    /// Compute Eigen-SWA candidate weights `theta_eval` into `out` from current `params`, `ema`, and AdamW `v`.
+    pub fn computeEigenSwa(self: *const Optimizer, params: []const types.ParamBuf, out: []types.ParamBuf) !void {
+        const ema = self.ema orelse return error.EigenSwaDisabled;
+        if (self.ema_steps == 0) return error.NoEmaUpdates;
+        if (params.len != self.specs.len or out.len != self.specs.len) return error.InvalidState;
+
+        var total_numel: usize = 0;
+        for (self.specs) |s| total_numel += s.numel;
+        if (total_numel >= 524_288 and self.specs.len > 1) {
+            const workers = @min(self.specs.len, @min(@as(usize, 16), std.Thread.getCpuCount() catch 4));
+            if (workers > 1) {
+                if (Pool.init(self.allocator, workers - 1)) |pool| {
+                    defer pool.deinit();
+                    const Job = struct {
+                        params: []const types.ParamBuf,
+                        ema: []const types.ParamBuf,
+                        v: []const types.ParamBuf,
+                        out: []types.ParamBuf,
+                        fn run(j: *@This(), idx: usize) void {
+                            eigenSwaTensor(j.params[idx].data, j.ema[idx].data, j.v[idx].data, j.out[idx].data);
+                        }
+                    };
+                    var job = Job{ .params = params, .ema = ema, .v = self.v, .out = out };
+                    pool.run(self.specs.len, &job, Job.run);
+                    return;
+                } else |_| {}
+            }
+        }
+
+        for (params, ema, self.v, out) |p_buf, e_buf, v_buf, o_buf| {
+            eigenSwaTensor(p_buf.data, e_buf.data, v_buf.data, o_buf.data);
+        }
     }
 
     const Update = struct { x: f32, m: f32, v: f32 };
@@ -463,7 +693,7 @@ pub const Optimizer = struct {
     }
 
     pub fn saveState(self: *const Optimizer, io: std.Io, path: []const u8, params: []const types.ParamBuf, epoch: u32, step: u32, best_kl: f64) !void {
-        return self.saveCheckpoint(io, path, params, .{ .epoch = epoch, .step = step, .updates = step, .best = best_kl, .target = 1 }, null);
+        return self.saveCheckpoint(io, path, params, .{ .epoch = epoch, .step = step, .updates = step, .best = best_kl, .target = 1, .ema_steps = self.ema_steps }, null);
     }
 
     /// Zero-copy streaming safetensors checkpoint writer (avoids duplicating 4-5.5 GiB of p/m/v in RAM).
@@ -475,16 +705,31 @@ pub const Optimizer = struct {
         var e_buf: [16]u8 = undefined;
         var s_buf: [16]u8 = undefined;
         var k_buf: [48]u8 = undefined;
+        var ema_s_buf: [16]u8 = undefined;
         const progress_json = try std.json.Stringify.valueAlloc(a, persisted, .{});
         defer a.free(progress_json);
-        const metadata = [_][2][]const u8{
-            .{ "progress", progress_json },
-            .{ "epoch", try std.fmt.bufPrint(&e_buf, "{d}", .{persisted.epoch}) },
-            .{ "step", try std.fmt.bufPrint(&s_buf, "{d}", .{persisted.step}) },
-            .{ "best_kl", try std.fmt.bufPrint(&k_buf, "{e}", .{persisted.best}) },
-            .{ "tune_run", run_hash orelse "" },
-        };
-        const meta_slice = metadata[0 .. metadata.len - @as(usize, @intFromBool(run_hash == null))];
+        var meta_buf: [7][2][]const u8 = undefined;
+        var meta_len: usize = 0;
+        meta_buf[meta_len] = .{ "progress", progress_json };
+        meta_len += 1;
+        meta_buf[meta_len] = .{ "epoch", try std.fmt.bufPrint(&e_buf, "{d}", .{persisted.epoch}) };
+        meta_len += 1;
+        meta_buf[meta_len] = .{ "step", try std.fmt.bufPrint(&s_buf, "{d}", .{persisted.step}) };
+        meta_len += 1;
+        meta_buf[meta_len] = .{ "best_kl", try std.fmt.bufPrint(&k_buf, "{e}", .{persisted.best}) };
+        meta_len += 1;
+        if (run_hash) |rh| {
+            meta_buf[meta_len] = .{ "tune_run", rh };
+            meta_len += 1;
+        }
+        if (self.ema != null) {
+            std.debug.assert(persisted.ema_steps == self.ema_steps);
+            meta_buf[meta_len] = .{ "eigen_swa", "1" };
+            meta_len += 1;
+            meta_buf[meta_len] = .{ "ema_steps", try std.fmt.bufPrint(&ema_s_buf, "{d}", .{persisted.ema_steps}) };
+            meta_len += 1;
+        }
+        const meta_slice = meta_buf[0..meta_len];
         try head.appendSlice(a, "{\"__metadata__\":{");
         for (meta_slice, 0..) |pair, mi| {
             try head.print(a, "{s}{f}:{f}", .{ if (mi == 0) "" else ",", std.json.fmt(pair[0], .{}), std.json.fmt(pair[1], .{}) });
@@ -492,7 +737,7 @@ pub const Optimizer = struct {
         try head.append(a, '}');
 
         var payload_offset: usize = 0;
-        for (self.specs, params, self.m, self.v) |*spec, p, m, v| {
+        for (self.specs, params, self.m, self.v, 0..) |*spec, p, m, v, si| {
             if (p.data.len != spec.numel) return error.InvalidState;
             const shape = try stateShape(spec);
             for ([_][]const u8{ "p", "m", "v" }, [_]types.ParamBuf{ p, m, v }) |field, buf| {
@@ -500,6 +745,16 @@ pub const Optimizer = struct {
                 defer a.free(name);
                 payload_offset = std.mem.alignForward(usize, payload_offset, 8);
                 const byte_len = buf.data.len * @sizeOf(f32);
+                try head.print(a, ",{f}:{{\"dtype\":\"F32\",\"shape\":[", .{std.json.fmt(name, .{})});
+                for (shape, 0..) |d, di| try head.print(a, "{s}{d}", .{ if (di == 0) "" else ",", d });
+                try head.print(a, "],\"data_offsets\":[{d},{d}]}}", .{ payload_offset, payload_offset + byte_len });
+                payload_offset += byte_len;
+            }
+            if (self.ema) |ema| {
+                const name = try self.stateName(spec.*, "ema");
+                defer a.free(name);
+                payload_offset = std.mem.alignForward(usize, payload_offset, 8);
+                const byte_len = ema[si].data.len * @sizeOf(f32);
                 try head.print(a, ",{f}:{{\"dtype\":\"F32\",\"shape\":[", .{std.json.fmt(name, .{})});
                 for (shape, 0..) |d, di| try head.print(a, "{s}{d}", .{ if (di == 0) "" else ",", d });
                 try head.print(a, "],\"data_offsets\":[{d},{d}]}}", .{ payload_offset, payload_offset + byte_len });
@@ -530,7 +785,7 @@ pub const Optimizer = struct {
             try file.writeStreamingAll(io, head.items);
             const pad_zeros: [8]u8 = @splat(0);
             var written: usize = 0;
-            for (params, self.m, self.v) |p, m, v| {
+            for (params, self.m, self.v, 0..) |p, m, v, si| {
                 for ([_]types.ParamBuf{ p, m, v }) |buf| {
                     const rem = written % 8;
                     if (rem != 0) {
@@ -539,6 +794,19 @@ pub const Optimizer = struct {
                         written += pad;
                     }
                     const bytes = std.mem.sliceAsBytes(buf.data);
+                    if (bytes.len > 0) {
+                        try pack.writeAllChunked(file, io, bytes);
+                        written += bytes.len;
+                    }
+                }
+                if (self.ema) |ema| {
+                    const rem = written % 8;
+                    if (rem != 0) {
+                        const pad = 8 - rem;
+                        try file.writeStreamingAll(io, pad_zeros[0..pad]);
+                        written += pad;
+                    }
+                    const bytes = std.mem.sliceAsBytes(ema[si].data);
                     if (bytes.len > 0) {
                         try pack.writeAllChunked(file, io, bytes);
                         written += bytes.len;
@@ -569,25 +837,47 @@ pub const Optimizer = struct {
         const best = try std.fmt.parseFloat(f64, parsed.metadata.get("best_kl") orelse return error.InvalidState);
         const progress = if (parsed.metadata.get("progress")) |raw_progress| try std.json.parseFromSliceLeaky(Progress, a, raw_progress, .{}) else null;
         if (progress) |p| if (p.epoch != epoch or p.step != step or p.best != best) return error.InvalidTuneCheckpoint;
-        if (params.len != self.specs.len or parsed.tensors.count() != params.len * 3) return error.InvalidState;
+        const has_ema = self.ema != null;
+        const meta_eigen = parsed.metadata.get("eigen_swa");
+        var loaded_ema_steps: u32 = 0;
+        if (has_ema) {
+            if (meta_eigen == null or !std.mem.eql(u8, meta_eigen.?, "1")) return error.InvalidState;
+            loaded_ema_steps = try std.fmt.parseInt(u32, parsed.metadata.get("ema_steps") orelse return error.InvalidState, 10);
+            if (progress) |p| if (p.ema_steps != loaded_ema_steps) return error.InvalidTuneCheckpoint;
+        } else {
+            if (meta_eigen != null) return error.InvalidState;
+        }
+        const fields_per_param: usize = if (has_ema) 4 else 3;
+        if (params.len != self.specs.len or parsed.tensors.count() != params.len * fields_per_param) return error.InvalidState;
         // Validate the complete checkpoint before changing live state.
-        const copies = try a.alloc(struct { dst: []u8, src: []const u8 }, params.len * 3);
+        const copies = try a.alloc(struct { dst: []u8, src: []const u8 }, params.len * fields_per_param);
         defer a.free(copies);
         var i: usize = 0;
-        for (self.specs, params, self.m, self.v) |*spec, p, m, v| {
+        for (self.specs, params, self.m, self.v, 0..) |*spec, p, m, v, si| {
             if (p.data.len != spec.numel) return error.InvalidState;
+            const shape = try stateShape(spec);
             for ([_][]const u8{ "p", "m", "v" }, [_]types.ParamBuf{ p, m, v }) |field, buf| {
                 const name = try self.stateName(spec.*, field);
                 defer a.free(name);
                 const view = parsed.tensors.get(name) orelse return error.InvalidState;
                 const dst = std.mem.sliceAsBytes(buf.data);
-                if (!std.mem.eql(u8, view.dtype, "F32") or !std.mem.eql(usize, view.shape, try stateShape(spec)) or view.bytes.len != dst.len) return error.InvalidState;
+                if (!std.mem.eql(u8, view.dtype, "F32") or !std.mem.eql(usize, view.shape, shape) or view.bytes.len != dst.len) return error.InvalidState;
+                copies[i] = .{ .dst = dst, .src = view.bytes };
+                i += 1;
+            }
+            if (self.ema) |ema| {
+                const name = try self.stateName(spec.*, "ema");
+                defer a.free(name);
+                const view = parsed.tensors.get(name) orelse return error.InvalidState;
+                const dst = std.mem.sliceAsBytes(ema[si].data);
+                if (!std.mem.eql(u8, view.dtype, "F32") or !std.mem.eql(usize, view.shape, shape) or view.bytes.len != dst.len) return error.InvalidState;
                 copies[i] = .{ .dst = dst, .src = view.bytes };
                 i += 1;
             }
         }
         for (copies) |c| @memcpy(c.dst, c.src);
         self.steps = if (progress) |p| p.updates else step;
+        self.ema_steps = loaded_ema_steps;
         return .{ .epoch = epoch, .step = step, .best_kl = best, .progress = progress };
     }
 };
@@ -867,4 +1157,177 @@ test "tune_host: GPU AdamW formula parity, ParamSlab layout, and wide unscale pa
         const got = tune_ops.Ops.unscaleElemF32(x, tune_ops.Ops.decomposeUnscaleDivisor(denom));
         try t.expectEqual(@as(u32, @bitCast(want)), @as(u32, @bitCast(got)));
     }
+}
+
+test "tune_host: eigen-swa formula reference, extremes, uniform and zero/nonfinite v" {
+    const t = std.testing;
+
+    // 1. Exact hand-computed 2-element reference: v = [1.0, 1e-4] -> z = [+1.0, -1.0].
+    {
+        const theta_t = [_]f32{ 10.0, 20.0 };
+        const ema = [_]f32{ 11.0, 22.0 };
+        const v = [_]f32{ 1.0, 1e-4 };
+        var out: [2]f32 = undefined;
+        eigenSwaTensor(&theta_t, &ema, &v, &out);
+        const sig_pos = 1.0 / (1.0 + @exp(@as(f64, -1.0)));
+        const sig_neg = 1.0 / (1.0 + @exp(@as(f64, 1.0)));
+        const lam0 = -0.2 + 1.2 * sig_pos;
+        const lam1 = -0.2 + 1.2 * sig_neg;
+        try t.expectApproxEqAbs(@as(f32, @floatCast(10.0 + lam0 * 1.0)), out[0], 1e-5);
+        try t.expectApproxEqAbs(@as(f32, @floatCast(20.0 + lam1 * 2.0)), out[1], 1e-5);
+    }
+
+    // 2. High-v outlier snaps toward ema (lambda -> 1.0); low-v outlier extrapolates past theta_T (lambda -> -0.2).
+    {
+        var theta_t: [16]f32 = @splat(0.0);
+        var ema: [16]f32 = @splat(1.0);
+        var v_high_outlier: [16]f32 = @splat(1e-12);
+        v_high_outlier[0] = 1.0;
+        var out_hi: [16]f32 = undefined;
+        eigenSwaTensor(&theta_t, &ema, &v_high_outlier, &out_hi);
+        // z[0] = sqrt(15) ≈ 3.873 -> sigmoid ≈ 0.9796 -> lambda ≈ 0.9755 -> snaps tightly to ema (1.0).
+        try t.expect(out_hi[0] > 0.95 and out_hi[0] <= 1.0);
+
+        var v_low_outlier: [16]f32 = @splat(1.0);
+        v_low_outlier[0] = 1e-12;
+        var out_lo: [16]f32 = undefined;
+        eigenSwaTensor(&theta_t, &ema, &v_low_outlier, &out_lo);
+        // z[0] = -sqrt(15) ≈ -3.873 -> sigmoid ≈ 0.0204 -> lambda ≈ -0.1755 -> extrapolates past theta_T (0.0).
+        try t.expect(out_lo[0] < -0.15 and out_lo[0] >= -0.2);
+    }
+
+    // 3. Uniform v and all-zero / tiny v give exact z = 0, lambda = 0.4, with zero NaN/Inf.
+    for ([_][4]f32{
+        .{ 0.25, 0.25, 0.25, 0.25 },
+        .{ 0.0, 0.0, 0.0, 0.0 },
+        .{ 1e-35, 1e-35, 1e-35, 1e-35 },
+    }) |v_unif| {
+        const theta_t = [_]f32{ 1.0, -2.0, 3.5, 0.0 };
+        const ema = [_]f32{ 2.0, 0.0, 1.5, 10.0 };
+        var out: [4]f32 = undefined;
+        eigenSwaTensor(&theta_t, &ema, &v_unif, &out);
+        for (theta_t, ema, out) |tv, ev, got| {
+            const want: f32 = tv + 0.4 * (ev - tv);
+            try t.expect(std.math.isFinite(got));
+            try t.expectApproxEqAbs(want, got, 1e-6);
+        }
+    }
+
+    // 4. Non-finite / negative / mixed edge-case v never produces NaN/Inf.
+    {
+        const theta_t = [_]f32{ 1.0, 2.0, 3.0, 4.0, 5.0, 6.0 };
+        const ema = [_]f32{ 1.5, 2.5, 3.5, 4.5, 5.5, 6.5 };
+        const v_bad = [_]f32{ 0.0, -1.0, std.math.nan(f32), std.math.inf(f32), -std.math.inf(f32), 1e-40 };
+        var out: [6]f32 = undefined;
+        eigenSwaTensor(&theta_t, &ema, &v_bad, &out);
+        for (out) |val| try t.expect(std.math.isFinite(val));
+    }
+
+    // 5. Empty slice is a safe no-op.
+    var empty: [0]f32 = .{};
+    eigenSwaTensor(&empty, &empty, &empty, &empty);
+}
+
+test "tune_host: eigen-swa EMA schedule, zero cold-start bias, and state.safetensors resume round-trip" {
+    const t = std.testing;
+    const a = t.allocator;
+
+    // Schedule boundaries & decay scaling.
+    try t.expectEqual(@as(u64, 1), emaStartStep(1));
+    try t.expectEqual(@as(u64, 1), emaStartStep(4));
+    try t.expectEqual(@as(u64, 4), emaStartStep(5));
+    try t.expectEqual(@as(u64, 7), emaStartStep(8));
+    try t.expectEqual(@as(u64, 76), emaStartStep(100));
+    try t.expectApproxEqAbs(@as(f32, @floatCast(@exp(-1.0 / 4.0))), emaBeta(4), 1e-6);
+    try t.expectApproxEqAbs(@as(f32, @floatCast(@exp(-1.0 / 15.0))), emaBeta(100), 1e-6);
+    try t.expectApproxEqAbs(@as(f32, @floatCast(@exp(-1.0 / 120.0))), emaBeta(1000), 1e-6);
+
+    const specs = [_]types.ParamSpec{
+        .{ .unit_idx = 0, .key = "w", .tensor_name = "w", .group = .experts, .kind = .rel_f32, .shape = .{ 3, 0, 0, 0 }, .ndim = 1, .numel = 3 },
+    };
+
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    defer a.free(root);
+    const plain_path = try std.fs.path.join(a, &.{ root, "plain.safetensors" });
+    defer a.free(plain_path);
+    const eigen_path = try std.fs.path.join(a, &.{ root, "eigen.safetensors" });
+    defer a.free(eigen_path);
+
+    // Default optimizer (eigen_swa == false) allocates no EMA and writes exactly 3*N tensors without eigen_swa metadata.
+    var opt_plain = try Optimizer.init(a, &specs, 0);
+    defer opt_plain.deinit();
+    try t.expect(opt_plain.ema == null);
+    var p_vals = [_]f32{ 1.0, 2.0, 3.0 };
+    var params = [_]types.ParamBuf{.{ .data = &p_vals }};
+    try opt_plain.saveState(t.io, plain_path, &params, 0, 1, 0.5);
+    {
+        const raw = try tmp.dir.readFileAlloc(t.io, "plain.safetensors", a, .limited(64 << 10));
+        defer a.free(raw);
+        var parsed = try @import("../core/safetensors.zig").parse(a, raw);
+        defer parsed.deinit(a);
+        try t.expectEqual(@as(usize, 3), parsed.tensors.count());
+        try t.expect(parsed.metadata.get("eigen_swa") == null);
+        try t.expect(parsed.metadata.get("ema_steps") == null);
+    }
+
+    // Enabled optimizer tracks trailing EMA, persists 4*N tensors, and resumes bit-identically.
+    var opt_cont = try Optimizer.initWithOptions(a, &specs, 0, null, true);
+    defer opt_cont.deinit();
+    var opt_res = try Optimizer.initWithOptions(a, &specs, 0, null, true);
+    defer opt_res.deinit();
+    try t.expect(opt_cont.ema != null);
+
+    // Steps 1..6 of 8 are before emaStartStep(8) == 7: EMA stays inactive.
+    for (1..7) |step| {
+        p_vals = .{ @floatFromInt(step), @floatFromInt(step * 2), @floatFromInt(step * 3) };
+        opt_cont.updateEma(&params, step, 8);
+        try t.expectEqual(@as(u32, 0), opt_cont.ema_steps);
+    }
+    // Step 7 initializes EMA directly to current params (zero cold-start bias).
+    p_vals = .{ 10.0, -4.0, 0.5 };
+    opt_cont.v[0].data[0] = 1.0;
+    opt_cont.v[0].data[1] = 1e-2;
+    opt_cont.v[0].data[2] = 1e-4;
+    opt_cont.updateEma(&params, 7, 8);
+    try t.expectEqual(@as(u32, 1), opt_cont.ema_steps);
+    try t.expectEqualSlices(f32, &p_vals, opt_cont.ema.?[0].data);
+
+    // Save checkpoint at step 7 and verify cross-mode rejection.
+    try opt_cont.saveState(t.io, eigen_path, &params, 0, 7, 0.25);
+    {
+        const raw = try tmp.dir.readFileAlloc(t.io, "eigen.safetensors", a, .limited(64 << 10));
+        defer a.free(raw);
+        var parsed = try @import("../core/safetensors.zig").parse(a, raw);
+        defer parsed.deinit(a);
+        try t.expectEqual(@as(usize, 4), parsed.tensors.count());
+        try t.expectEqualStrings("1", parsed.metadata.get("eigen_swa").?);
+        try t.expectEqualStrings("1", parsed.metadata.get("ema_steps").?);
+    }
+    try expectError(error.InvalidState, opt_plain.loadState(t.io, eigen_path, &params, null));
+    try expectError(error.InvalidState, opt_res.loadState(t.io, plain_path, &params, null));
+
+    // Resume into opt_res, advance step 8 on both, and verify bit-exact parity.
+    var p_res_vals = [_]f32{ -99.0, -99.0, -99.0 };
+    var p_res = [_]types.ParamBuf{.{ .data = &p_res_vals }};
+    _ = try opt_res.loadState(t.io, eigen_path, &p_res, null);
+    try t.expectEqual(@as(u32, 1), opt_res.ema_steps);
+    try t.expectEqualSlices(f32, opt_cont.ema.?[0].data, opt_res.ema.?[0].data);
+
+    p_vals = .{ 12.0, -2.0, 2.5 };
+    p_res_vals = p_vals;
+    opt_cont.updateEma(&params, 8, 8);
+    opt_res.updateEma(&p_res, 8, 8);
+    try t.expectEqual(@as(u32, 2), opt_cont.ema_steps);
+    try t.expectEqual(@as(u32, 2), opt_res.ema_steps);
+    try t.expectEqualSlices(f32, opt_cont.ema.?[0].data, opt_res.ema.?[0].data);
+
+    var out_cont_vals = [_]f32{ 0, 0, 0 };
+    var out_res_vals = [_]f32{ 0, 0, 0 };
+    var out_cont = [_]types.ParamBuf{.{ .data = &out_cont_vals }};
+    var out_res = [_]types.ParamBuf{.{ .data = &out_res_vals }};
+    try opt_cont.computeEigenSwa(&params, &out_cont);
+    try opt_res.computeEigenSwa(&p_res, &out_res);
+    try t.expectEqualSlices(f32, &out_cont_vals, &out_res_vals);
 }

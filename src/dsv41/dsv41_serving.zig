@@ -121,6 +121,7 @@ fn newDsv41ExpertEngine(allocator: std.mem.Allocator, config: *const ModelConfig
         .cache_bias = config.effectiveExpertCacheBias(),
         .cache_bias_label = if (traits.cache_bias) config.expertCacheBiasSetting().presetName() else null,
         .cache_bias_auto = if (traits.cache_bias_auto) config.expertCacheBiasAuto() else false,
+        .cache_bias_adaptive = if (traits.cache_bias_auto) config.expertCacheBiasAdaptive() else false,
         .defer_resident_load = true,
         .catalog = cat,
         .visit_layers = visit_layers,

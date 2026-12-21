@@ -38,9 +38,40 @@ pub fn requestChunkEnd(pos: usize, prefix_len: usize, default_chunk: usize, grid
     const next_grid = ((pos + offset) / grid + 1) * grid - offset;
     return @min(pos + step, next_grid);
 }
-// A detached point includes all historical rows. Keep one plus the incoming replacement.
+// A detached point includes all historical rows. A prefill keeps one plus the incoming replacement.
 pub fn checkpointMax(_: u32) u32 {
     return 1;
+}
+
+/// Points one RAM entry keeps: the newest with the rows, the older ones lean (`leanPoints`). Eight is where
+/// thinning starts to spare the newest two, so the turn before a side request keeps its point.
+pub const entry_checkpoint_cap: u32 = 8;
+
+pub fn entryCheckpointMax(global: u32) u32 {
+    return @import("../arch/prefix_controller.zig").checkpointMaxCap(entry_checkpoint_cap, global);
+}
+
+fn holdsRows(cp: *const Checkpoint) bool {
+    return !cp.lean and !cp.isReleased() and cp.layers.len > 0;
+}
+
+/// A point's rows are a prefix of every later point's on the same tokens, so an entry holds them once: every
+/// point below the newest row holder drops its attention rows and keeps the fixed GDP state and handover.
+pub fn leanPoints(cps: []Checkpoint) void {
+    var i = cps.len;
+    while (i > 0 and !holdsRows(&cps[i - 1])) i -= 1;
+    for (cps[0..i -| 1]) |*cp| {
+        if (!holdsRows(cp)) continue;
+        for (cp.layers) |*l| {
+            if (l.ssm_state.ctx == null or api.dtype(l.ssm_state) != .uint8) continue;
+            for ([_]*api.Arr{ &l.conv_state, &l.ssm_state }) |arr| {
+                if (arr.ctx != null) api.free(arr.*);
+                arr.* = api.none;
+            }
+            l.initialized = false;
+        }
+        cp.lean = true;
+    }
 }
 
 pub const disk_checkpoint_cap: u32 = @import("../arch/prefix_controller.zig").default_disk_checkpoint_cap;
@@ -69,17 +100,20 @@ pub fn setRowSpan(allocator: Allocator, c: *const @import("mistral5_config.zig")
 }
 
 pub fn checkpointReserve(config: *const @import("../model.zig").ModelConfig, seq: u64, _: u64) u64 {
-    if (seq == 0 or @import("../billing/policy.zig").launchCheckpointStride(config) == 0) return 0;
+    const policy = @import("../billing/policy.zig");
+    if (seq == 0 or policy.launchCheckpointStride(config) == 0) return 0;
     const c = config.mistral5 orelse return 0;
     const head = config.stream_mtp_head and c.mtp != null;
     const last: u64 = if (head) @as(u64, c.dim) * 2 else 0;
-    const ram_only = config.prefix_cache.isRamActive() or
-        (config.prefix_cache.stamped and !config.prefix_cache.plan.disk.enabled() and config.prefix_cache.plan.ram.enabled);
+    const ram_only = !policy.diskTierOn(config) and (config.prefix_cache.isRamActive() or policy.ramTierOn(config));
     const per_cp = if (config.kv_offload_active and !ram_only)
         native.Spec.fromConfig(&c).offloadedBytesFor(seq, head)
     else
         native.bytesForConfig(&c, seq, head);
-    return 2 *| (per_cp +| last);
+    // A RAM-only cache's prefill also holds the lean points below its newest (`prefill_plan.thinHeld`).
+    const lean_cap = entryCheckpointMax(@import("../server_state.zig").ssm_checkpoint_max);
+    const lean: u64 = if (ram_only) @as(u64, lean_cap -| 1) *| (native.Spec.fromConfig(&c).fixedBytes() +| last) else 0;
+    return 2 *| (per_cp +| last) +| lean;
 }
 
 pub fn restorePointModel(_: *trunk.Trunk) bool {
@@ -168,8 +202,27 @@ fn check(x: api.Arr, dt: api.Dtype, shape: []const c_int) !void {
     if (x.ctx == null or api.dtype(x) != dt or !std.mem.eql(c_int, api.getShape(x), shape)) return error.Mistral5CheckpointMismatch;
 }
 
-fn install(r: State, cp: *const Checkpoint) !void {
+/// The point whose rows `cp` restores with: itself, or for a lean point the first row holder above it.
+fn rowHolder(cps: []const Checkpoint, cp: *const Checkpoint) ?*const Checkpoint {
+    if (!cp.lean) return cp;
+    for (cps) |*later| if (later.pos > cp.pos and holdsRows(later)) return later;
+    return null;
+}
+
+/// `n` rows of `width` bytes: exactly on the point that owns them, at least on the one a lean point borrows from.
+fn checkRows(x: api.Arr, n: usize, width: c_int, borrowed: bool) !void {
+    if (x.ctx == null or api.dtype(x) != .uint8) return error.Mistral5CheckpointMismatch;
+    const shape = api.getShape(x);
+    if (shape.len != 2 or shape[1] != width) return error.Mistral5CheckpointMismatch;
+    const have: usize = @intCast(shape[0]);
+    if (if (borrowed) have < n else have != n) return error.Mistral5CheckpointMismatch;
+}
+
+/// Installs `cp`, its attention rows read from `rows`: `cp` itself, or for a lean point a later row holder.
+fn install(r: State, cp: *const Checkpoint, rows: *const Checkpoint) !void {
     if (cp.isReleased() or cp.pos == 0 or cp.pos > r.limit or cp.layers.len != count(r) or r.verify != null) return error.Mistral5CheckpointMismatch;
+    const borrowed = rows != cp;
+    if (borrowed != cp.lean or !holdsRows(rows) or rows.pos < cp.pos or rows.layers.len != cp.layers.len) return error.Mistral5CheckpointMismatch;
     try r.reserve(cp.pos);
     errdefer r.reset();
     const gdp_n: usize = r.spec.gdp_count;
@@ -182,20 +235,20 @@ fn install(r: State, cp: *const Checkpoint) !void {
         try api.copyInto(g.state, l.ssm_state);
         g.cold = false;
     }
-    for (cp.layers[gdp_n..], 0..) |l, i| {
+    for (rows.layers[gdp_n..], 0..) |l, i| {
         const n = committed(cp.pos, i, dsa_n);
         if (n == 0) continue;
         if (!l.initialized) return error.Mistral5CheckpointMismatch;
-        try check(l.ssm_state, .uint8, &.{ @intCast(n), native.index_width });
+        try checkRows(l.ssm_state, n, native.index_width, borrowed);
         if (r.offload_rt) |rt| {
             if (l.conv_state.ctx != null) {
-                try check(l.conv_state, .uint8, &.{ @intCast(n), r.cache.kvWidth(i) });
+                try checkRows(l.conv_state, n, r.cache.kvWidth(i), borrowed);
                 const slot = r.offload_slot orelse return error.InvalidSlot;
                 const raw = try api.data(u8, l.conv_state);
                 try rt.writeRowsHost(slot, @intCast(i), n, raw);
             }
         } else {
-            try check(l.conv_state, .uint8, &.{ @intCast(n), r.cache.kvWidth(i) });
+            try checkRows(l.conv_state, n, r.cache.kvWidth(i), borrowed);
             try model.copyRows(r.cache.dsaSlice()[i].kv, l.conv_state, n);
         }
         try model.copyRows(r.cache.dsaSlice()[i].index, l.ssm_state, n);
@@ -211,14 +264,15 @@ pub fn restoreEntry(_: *pc.HotPrefixCache, r: State, e: *pc.Entry, cap: usize, p
     const cps = e.ssm_checkpoints orelse return 0;
     const cp = pc.HotPrefixCache.highestCheckpointAtOrBelow(cps, @min(cap, prompt.len)) orelse return 0;
     if (cp.isReleased()) return 0;
+    const rows = rowHolder(cps, cp) orelse return 0;
     if (r.offload_rt != null) {
         const gdp_n: usize = r.spec.gdp_count;
         const dsa_n: usize = r.spec.dsa_count;
-        for (cp.layers[gdp_n..], 0..) |l, i| {
+        for (rows.layers[gdp_n..], 0..) |l, i| {
             if (committed(cp.pos, i, dsa_n) > 0 and l.conv_state.ctx == null) return 0;
         }
     }
-    try install(r, cp);
+    try install(r, cp, rows);
     return cp.pos;
 }
 
@@ -539,7 +593,7 @@ pub fn restoreDisk(hc: *pc.HotPrefixCache, d: *disk.DiskTier, r: State, target: 
         return null;
     };
     defer cp.deinit(d.allocator);
-    install(r, &cp) catch {
+    install(r, &cp, &cp) catch {
         target.step = old;
         return null;
     };
@@ -880,6 +934,395 @@ test "mistral5 prefix: setDiskGrownSpec enables RAM, RAM+SSD, and SSD-only round
         try t.expect(hc.pending_restore == null and hc.disk.?.restoring == null);
         try t.expectEqual(@as(usize, 0), cancel_kv.step);
         try t.expect(!hc.disk.?.entryPoisoned(hc.disk.?.entries.items[0].id));
+    }
+}
+
+/// A request of `rows` deterministic attention rows, for the tests that commit points off it.
+fn testRequest(a: Allocator, r: *model.Request, rows: usize) !void {
+    try r.reserve(rows);
+    for (r.cache.dsaSlice(), 0..) |d, li| for ([_]api.Arr{ d.kv, d.index }, 0..) |arr, which| {
+        const width: usize = @intCast(api.getShape(arr)[1]);
+        const bytes = try a.alloc(u8, rows * width);
+        defer a.free(bytes);
+        for (bytes, 0..) |*b, i| b.* = @truncate((i * (13 + 4 * li + 2 * which) + 7) % 251);
+        const fresh = try api.newData(bytes.ptr, &.{ @intCast(rows), @intCast(width) }, .uint8);
+        defer api.free(fresh);
+        try model.copyRows(arr, fresh, rows);
+    };
+    r.cache.gdpSlice()[0].cold = false;
+}
+
+/// The one-point list of a turn that ends its prompt at `pos`, its fixed state set from `seed`.
+fn testTurn(a: Allocator, r: *model.Request, pos: usize, seed: u16, s: api.Stream) ![]Checkpoint {
+    const g = &r.cache.gdpSlice()[0];
+    for ([_]api.Arr{ g.hist, g.state }) |arr| {
+        var n: usize = 1;
+        for (api.getShape(arr)) |d| n *= @intCast(d);
+        const vals = try a.alloc(f32, n);
+        defer a.free(vals);
+        for (vals, 0..) |*v, i| v.* = @as(f32, @floatFromInt(seed)) + @as(f32, @floatFromInt(i % 29)) * 0.25;
+        const fresh = try api.newData(vals.ptr, api.getShape(arr), .float32);
+        defer api.free(fresh);
+        try api.copyInto(arr, fresh);
+    }
+    const hid = [_]u16{ 0x3F00, 0xBF80, 0x4000, seed };
+    const hidden = try api.newData(&hid, &.{ 1, 4 }, .bfloat16);
+    defer api.free(hidden);
+    try api.set(&r.hidden, hidden);
+    r.cache.pos = pos;
+    const cps = try a.alloc(Checkpoint, 1);
+    errdefer a.free(cps);
+    cps[0] = try captureRequest(a, r, pos, s);
+    return cps;
+}
+
+const test_spec: native.Spec = .{ .gdp_count = 1, .dsa_count = 1, .gdp_heads = 1, .trunk_fp8_kv = true, .mtp_fp8_kv = false };
+
+/// What a lookup of `prompt` restores, and the digest of the state it left.
+fn testLookup(hc: *pc.HotPrefixCache, prompt: []const u32, s: api.Stream) !struct { matched: usize, from_disk: bool, digest: [Hash.digest_length]u8 } {
+    var dst = model.Request{ .spec = test_spec, .dim = 4, .mtp_enabled = true, .limit = 1024 };
+    defer dst.deinit();
+    var dst_kv = try trunk.KVCache.init(std.testing.allocator, 0);
+    defer dst_kv.deinit();
+    var offset: usize = 0;
+    const res = try hc.lookupImpl(&dst_kv, &offset, @import("../arch/prefix.zig").recurrent("mistral5", &dst), s, prompt, false, 0, null, &.{}, null, null, null, false, &.{}, .whole);
+    try std.testing.expectEqual(res.matched, dst_kv.step);
+    var got = Hash.init(.{});
+    if (res.matched > 0) try stateDigest(&dst, &got, s);
+    return .{ .matched = res.matched, .from_disk = res.disk_restore != null, .digest = got.finalResult() };
+}
+
+test "mistral5 prefix: a turn's point outlives a request that extends its entry" {
+    try api.requireGpu();
+    const t = std.testing;
+    const a = t.allocator;
+    const prefix_arch = @import("../arch/prefix.zig");
+    const was = api.engine.enabled;
+    api.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was);
+    const s = api.stream();
+    const scope = api.enter(s);
+    defer scope.end();
+
+    var cfg: @import("../model.zig").ModelConfig = .{};
+    cfg.model_type = "mistral5";
+    var tokens: [700]u32 = undefined;
+    for (&tokens, 0..) |*tok, i| tok.* = @intCast(1000 + i);
+    var src = model.Request{ .spec = test_spec, .dim = 4, .mtp_enabled = true, .limit = 1024 };
+    defer src.deinit();
+    try testRequest(a, &src, tokens.len);
+    var empty_kv = try trunk.KVCache.init(a, 0);
+    defer empty_kv.deinit();
+
+    var tmp = t.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var path_buf: [512]u8 = undefined;
+    const base = path_buf[0..try tmp.dir.realPath(t.io, &path_buf)];
+
+    // RAM alone, then RAM over an SSD tier.
+    for ([_]bool{ false, true }) |with_ssd| {
+        var hc = pc.HotPrefixCache.initWithMem(a, 4, 64 << 20);
+        hc.arrays_on = s;
+        if (with_ssd) hc.disk = try disk.DiskTier.init(a, t.io, base, "m5-lean", 64 << 20, 128);
+        defer hc.deinit();
+        if (hc.disk) |*d| {
+            d.arrays_on = s;
+            d.points_hold_state = true;
+            try d.setGrownSpec(600, &.{ 0, 1 }, native.fp8_kv_width + native.index_width);
+        }
+        hc.ssm_checkpoint_max = prefix_arch.entryCheckpointMax(&cfg, 16);
+        hc.lean_points = prefix_arch.leanPoints(&cfg);
+
+        // The turn the user sees end: its prompt-end point at 560, its reply through 580.
+        const turn: usize = 560;
+        empty_kv.step = turn;
+        try t.expectEqual(pc.CommitStatus{ .ok = 580 }, try hc.commitWithMediaState(&empty_kv, tokens[0..580], false, 0, 0, null, try testTurn(a, &src, turn, 1, s), null, null, turn + 1));
+        var want = Hash.init(.{});
+        try stateDigest(&src, &want, s);
+        const turn_digest = want.finalResult();
+        const one_point = hc.entries.items[0].ssm_bytes;
+
+        // A side request appends its own message to the same conversation and moves the entry's end to 680.
+        const side: usize = 680;
+        empty_kv.step = side;
+        try t.expectEqual(pc.CommitStatus{ .ok = 700 }, try hc.commitWithMediaState(&empty_kv, tokens[0..700], false, 0, 0, null, try testTurn(a, &src, side, 2, s), null, null, side + 1));
+        want = Hash.init(.{});
+        try stateDigest(&src, &want, s);
+        const side_digest = want.finalResult();
+        try t.expectEqual(@as(usize, 1), hc.entryCount());
+        // The rows are held once: the older point keeps its fixed state alone, and the bill says so.
+        const e = &hc.entries.items[0];
+        const turn_rows: u64 = turn * (native.fp8_kv_width + native.index_width) + (turn - 1) * (native.bf16_kv_width + native.index_width);
+        const side_rows: u64 = side * (native.fp8_kv_width + native.index_width) + (side - 1) * (native.bf16_kv_width + native.index_width);
+        try t.expectEqual(2 * (one_point - turn_rows) + side_rows, e.ssm_bytes);
+        try t.expectEqual(e.ssm_bytes, hc.residentBytes());
+
+        // The user's real next message forks below the side request's end: it restores the turn's own point.
+        var prompt: [660]u32 = undefined;
+        @memcpy(prompt[0..620], tokens[0..620]);
+        for (prompt[620..], 0..) |*tok, i| tok.* = @intCast(9000 + i);
+        const forked = try testLookup(&hc, &prompt, s);
+        try t.expectEqual(turn, forked.matched);
+        try t.expect(!forked.from_disk);
+        try t.expectEqualSlices(u8, &turn_digest, &forked.digest);
+
+        if (!with_ssd) {
+            // Its own commit forks a new entry that inherits the turn's point, good after the first entry goes.
+            empty_kv.step = 640;
+            try t.expectEqual(pc.CommitStatus{ .ok = 660 }, try hc.commitWithMediaState(&empty_kv, &prompt, false, 0, 0, null, try testTurn(a, &src, 640, 3, s), null, null, 641));
+            try t.expectEqual(@as(usize, 2), hc.entryCount());
+            hc.evictAtNoSpill(0, "test");
+            var again: [620]u32 = undefined;
+            @memcpy(again[0..600], prompt[0..600]);
+            for (again[600..], 0..) |*tok, i| tok.* = @intCast(7000 + i);
+            const inherited = try testLookup(&hc, &again, s);
+            try t.expectEqual(turn, inherited.matched);
+            try t.expectEqualSlices(u8, &turn_digest, &inherited.digest);
+            continue;
+        }
+
+        // The SSD tier is given only the point that holds its rows: a lean one has no whole file to write.
+        hc.flushDirtyEntries(s, "evict");
+        try t.expectEqualSlices(u32, &.{@intCast(side)}, hc.disk.?.entries.items[0].ssm_positions);
+        hc.evictAtNoSpill(0, "test");
+        const from_ssd = try testLookup(&hc, tokens[0..700], s);
+        try t.expectEqual(side, from_ssd.matched);
+        try t.expect(from_ssd.from_disk);
+        try t.expectEqualSlices(u8, &side_digest, &from_ssd.digest);
+    }
+
+    // Orphan-only fork with `max_entries = 1` and no incoming checkpoints must decline instead of evicting A.
+    {
+        var hc1 = pc.HotPrefixCache.initWithMem(a, 1, 64 << 20);
+        hc1.arrays_on = s;
+        defer hc1.deinit();
+        hc1.ssm_checkpoint_max = prefix_arch.entryCheckpointMax(&cfg, 16);
+        hc1.lean_points = prefix_arch.leanPoints(&cfg);
+
+        empty_kv.step = 560;
+        try t.expectEqual(pc.CommitStatus{ .ok = 580 }, try hc1.commitWithMediaState(&empty_kv, tokens[0..580], false, 0, 0, null, try testTurn(a, &src, 560, 1, s), null, null, 561));
+        empty_kv.step = 680;
+        try t.expectEqual(pc.CommitStatus{ .ok = 700 }, try hc1.commitWithMediaState(&empty_kv, tokens[0..700], false, 0, 0, null, try testTurn(a, &src, 680, 2, s), null, null, 681));
+        try t.expectEqual(@as(usize, 1), hc1.entryCount());
+        // `sheddableCheckpointBytes` must NOT count the 680 row holder as sheddable.
+        const e0 = &hc1.entries.items[0];
+        const e0_cps = e0.ssm_checkpoints.?;
+        const EvictOps = @import("../prefix_cache_evict.zig").Ops(pc.HotPrefixCache, struct {
+            fn enabled() bool {
+                return false;
+            }
+        }.enabled);
+        try t.expectEqual(e0.ssm_bytes - trunk.ssmCheckpointBytes(&e0_cps[e0_cps.len - 1]), EvictOps.sheddableCheckpointBytes(e0));
+
+        var fork_prompt: [620]u32 = undefined;
+        @memcpy(fork_prompt[0..600], tokens[0..600]);
+        for (fork_prompt[600..], 0..) |*tok, i| tok.* = @intCast(8000 + i);
+        empty_kv.step = 620;
+        try t.expectEqual(pc.CommitStatus.declined, try hc1.commitWithMediaState(&empty_kv, &fork_prompt, false, 0, 0, null, null, null, null, 620));
+        // Non-null empty checkpoint slice must also normalize to null and decline without evicting A.
+        try t.expectEqual(pc.CommitStatus.declined, try hc1.commitWithMediaState(&empty_kv, &fork_prompt, false, 0, 0, null, try a.alloc(Checkpoint, 0), null, null, 620));
+        try t.expectEqual(@as(usize, 1), hc1.entryCount());
+        try t.expectEqual(@as(usize, 560), (try testLookup(&hc1, &fork_prompt, s)).matched);
+        try t.expectEqual(@as(usize, 680), (try testLookup(&hc1, tokens[0..700], s)).matched);
+
+        // Capped SSD persistence of `[lean@560, full@680]` with `step = 600` must `.skipped` (no empty entry),
+        // while `step = 680` persists and restores cleanly at 680.
+        var d_cap = try disk.DiskTier.init(a, t.io, base, "m5-lean-cap", 64 << 20, 128);
+        defer d_cap.deinit();
+        d_cap.arrays_on = s;
+        d_cap.points_hold_state = true;
+        try d_cap.setGrownSpec(600, &.{ 0, 1 }, native.fp8_kv_width + native.index_width);
+        const skipped = try d_cap.appendCommitWith(.{
+            .kv_entries = empty_kv.entries,
+            .step = 600,
+            .config = empty_kv.config,
+            .tokens = tokens[0..600],
+            .has_tools = false,
+            .ssm_checkpoints = e0_cps,
+        }, s, .{});
+        try t.expectEqual(disk.PersistOutcome.skipped, skipped);
+        try t.expectEqual(@as(usize, 0), d_cap.entries.items.len);
+
+        const ok = try d_cap.appendCommitWith(.{
+            .kv_entries = empty_kv.entries,
+            .step = 680,
+            .config = empty_kv.config,
+            .tokens = tokens[0..700],
+            .has_tools = false,
+            .ssm_checkpoints = e0_cps,
+        }, s, .{});
+        try t.expectEqual(disk.PersistOutcome.persisted, ok);
+        try t.expectEqualSlices(u32, &.{680}, d_cap.entries.items[0].ssm_positions);
+    }
+}
+
+test "mistral5 prefix: a long prefill leaves points a prompt that parts ways before its end restores from" {
+    try api.requireGpu();
+    const t = std.testing;
+    const a = t.allocator;
+    const prefix_arch = @import("../arch/prefix.zig");
+    const prefill_plan = @import("../prefill_plan.zig");
+    const was = api.engine.enabled;
+    api.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was);
+    const s = api.stream();
+    const scope = api.enter(s);
+    defer scope.end();
+
+    var cfg: @import("../model.zig").ModelConfig = .{};
+    cfg.model_type = "mistral5";
+    var tokens: [700]u32 = undefined;
+    for (&tokens, 0..) |*tok, i| tok.* = @intCast(1000 + i);
+    var src = model.Request{ .spec = test_spec, .dim = 4, .mtp_enabled = true, .limit = 1024 };
+    defer src.deinit();
+    try testRequest(a, &src, tokens.len);
+    var empty_kv = try trunk.KVCache.init(a, 0);
+    defer empty_kv.deinit();
+    var hc = pc.HotPrefixCache.initWithMem(a, 4, 64 << 20);
+    hc.arrays_on = s;
+    defer hc.deinit();
+    hc.ssm_checkpoint_max = prefix_arch.entryCheckpointMax(&cfg, 16);
+    hc.lean_points = prefix_arch.leanPoints(&cfg);
+
+    // A cold prefill of 660 tokens: a point every 16 tokens, then its prompt-end point at 650.
+    const grid = 16;
+    const last_grid: usize = 640;
+    var held: std.ArrayList(Checkpoint) = .empty;
+    errdefer {
+        for (held.items) |*cp| cp.deinit(a);
+        held.deinit(a);
+    }
+    var grid_digest: [Hash.digest_length]u8 = undefined;
+    var pos: usize = grid;
+    while (pos <= 650) : (pos = if (pos == last_grid) 650 else pos + grid) {
+        const one = try testTurn(a, &src, pos, @intCast(pos), s);
+        defer a.free(one);
+        try held.append(a, one[0]);
+        if (pos == last_grid) {
+            var h = Hash.init(.{});
+            try stateDigest(&src, &h, s);
+            grid_digest = h.finalResult();
+        }
+        const freed = prefill_plan.thinHeld(a, &held, checkpointMax(16), .min_span_recency, hc.lean_points, hc.ssm_checkpoint_max);
+        try t.expectEqual(pos > grid, freed);
+        // One point's rows, however many points the prefill holds.
+        var holders: usize = 0;
+        for (held.items) |*cp| holders += @intFromBool(holdsRows(cp));
+        try t.expectEqual(@as(usize, 1), holders);
+    }
+    try t.expectEqual(@as(usize, hc.ssm_checkpoint_max), held.items.len);
+    empty_kv.step = 650;
+    try t.expectEqual(pc.CommitStatus{ .ok = 660 }, try hc.commitWithMediaState(&empty_kv, tokens[0..660], false, 0, 0, null, try held.toOwnedSlice(a), null, null, 651));
+    // Its reply ends at 690.
+    empty_kv.step = 690;
+    try t.expectEqual(pc.CommitStatus{ .ok = 700 }, try hc.commitWithMediaState(&empty_kv, tokens[0..700], false, 0, 0, null, try testTurn(a, &src, 690, 2, s), null, null, 691));
+    try t.expectEqual(@as(usize, 1), hc.entryCount());
+
+    // The same request sent again one turn later parts ways just below the first one's prompt end.
+    var prompt: [680]u32 = undefined;
+    @memcpy(prompt[0..645], tokens[0..645]);
+    for (prompt[645..], 0..) |*tok, i| tok.* = @intCast(9000 + i);
+    const again = try testLookup(&hc, &prompt, s);
+    try t.expectEqual(last_grid, again.matched);
+    try t.expectEqualSlices(u8, &grid_digest, &again.digest);
+}
+
+test "mistral5 prefix: oversized RAM-only commit and replace never corrupt resident entry into lean-only zombie" {
+    try api.requireGpu();
+    const t = std.testing;
+    const a = t.allocator;
+    const prefix_arch = @import("../arch/prefix.zig");
+    const prefill_plan = @import("../prefill_plan.zig");
+    const was = api.engine.enabled;
+    api.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was);
+    const s = api.stream();
+    const scope = api.enter(s);
+    defer scope.end();
+
+    var cfg: @import("../model.zig").ModelConfig = .{};
+    cfg.model_type = "mistral5";
+    var tokens: [700]u32 = undefined;
+    for (&tokens, 0..) |*tok, i| tok.* = @intCast(1000 + i);
+    var src = model.Request{ .spec = test_spec, .dim = 4, .mtp_enabled = true, .limit = 1024 };
+    defer src.deinit();
+    try testRequest(a, &src, tokens.len);
+    var empty_kv = try trunk.KVCache.init(a, 0);
+    defer empty_kv.deinit();
+
+    const makeLeanPair = struct {
+        fn build(al: Allocator, r: *model.Request, st: api.Stream, lean_fn: ?prefix_arch.LeanPoints, cap: u32) ![]Checkpoint {
+            var held: std.ArrayList(Checkpoint) = .empty;
+            errdefer {
+                for (held.items) |*cp| cp.deinit(al);
+                held.deinit(al);
+            }
+            const p1 = try testTurn(al, r, 560, 11, st);
+            defer al.free(p1);
+            try held.append(al, p1[0]);
+            _ = prefill_plan.thinHeld(al, &held, checkpointMax(16), .min_span_recency, lean_fn, cap);
+            const p2 = try testTurn(al, r, 680, 12, st);
+            defer al.free(p2);
+            try held.append(al, p2[0]);
+            _ = prefill_plan.thinHeld(al, &held, checkpointMax(16), .min_span_recency, lean_fn, cap);
+            return held.toOwnedSlice(al);
+        }
+    }.build;
+
+    // 1. Oversized replace of resident `[full@560]` with incoming `[lean@560, full@680]` when
+    //    `lean@560 <= full@560 <= max_kv_bytes < (lean@560 + full@680)`: must decline and keep `[full@560]` intact.
+    {
+        var hc = pc.HotPrefixCache.initWithMem(a, 4, 64 << 20);
+        hc.arrays_on = s;
+        defer hc.deinit();
+        hc.ssm_checkpoint_max = prefix_arch.entryCheckpointMax(&cfg, 16);
+        hc.lean_points = prefix_arch.leanPoints(&cfg);
+
+        empty_kv.step = 560;
+        try t.expectEqual(pc.CommitStatus{ .ok = 580 }, try hc.commitWithMediaState(&empty_kv, tokens[0..580], false, 0, 0, null, try testTurn(a, &src, 560, 1, s), null, null, 561));
+        var want = Hash.init(.{});
+        try stateDigest(&src, &want, s);
+        const turn_digest = want.finalResult();
+        const full_560_bytes = hc.entries.items[0].ssm_bytes;
+
+        const pair = try makeLeanPair(a, &src, s, hc.lean_points, hc.ssm_checkpoint_max);
+        const lean_560_bytes = trunk.ssmCheckpointBytes(&pair[0]);
+        const full_680_bytes = trunk.ssmCheckpointBytes(&pair[1]);
+        try t.expect(pair[0].lean and !pair[1].lean);
+        try t.expect(lean_560_bytes < full_560_bytes and full_560_bytes < full_680_bytes);
+
+        // Set budget strictly between `full_560_bytes` and `full_680_bytes` so `lean@560` would fit
+        // if erroneously chosen as trim tail, while `full@680` does not fit.
+        hc.max_kv_bytes = full_560_bytes + 1;
+        empty_kv.step = 680;
+        try t.expectEqual(pc.CommitStatus.declined, try hc.commitWithMediaState(&empty_kv, tokens[0..700], false, 0, 0, null, pair, null, null, 681));
+        try t.expectEqual(@as(usize, 1), hc.entryCount());
+        try t.expectEqual(full_560_bytes, hc.entries.items[0].ssm_bytes);
+        try t.expectEqual(full_560_bytes, hc.residentBytes());
+        const got = try testLookup(&hc, tokens[0..580], s);
+        try t.expectEqual(@as(usize, 560), got.matched);
+        try t.expectEqualSlices(u8, &turn_digest, &got.digest);
+    }
+
+    // 2. Oversized fresh commit of `[lean@560, full@680]` when `lean@560 <= max_kv_bytes < full@680`:
+    //    must decline cleanly rather than trimming to `lean@560` and leaving a 0-byte zombie entry.
+    {
+        var hc = pc.HotPrefixCache.initWithMem(a, 4, 64 << 20);
+        hc.arrays_on = s;
+        defer hc.deinit();
+        hc.ssm_checkpoint_max = prefix_arch.entryCheckpointMax(&cfg, 16);
+        hc.lean_points = prefix_arch.leanPoints(&cfg);
+
+        const pair = try makeLeanPair(a, &src, s, hc.lean_points, hc.ssm_checkpoint_max);
+        const lean_560_bytes = trunk.ssmCheckpointBytes(&pair[0]);
+        const full_680_bytes = trunk.ssmCheckpointBytes(&pair[1]);
+        try t.expect(lean_560_bytes < full_680_bytes);
+
+        hc.max_kv_bytes = lean_560_bytes + (full_680_bytes - lean_560_bytes) / 2;
+        empty_kv.step = 680;
+        try t.expectEqual(pc.CommitStatus.declined, try hc.commitWithMediaState(&empty_kv, tokens[0..700], false, 0, 0, null, pair, null, null, 681));
+        try t.expectEqual(@as(usize, 0), hc.entryCount());
+        try t.expectEqual(@as(u64, 0), hc.residentBytes());
     }
 }
 

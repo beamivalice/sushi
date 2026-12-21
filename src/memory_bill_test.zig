@@ -1530,6 +1530,175 @@ test "memory-bill: static-bill model with serve_defaults.context below window de
     try testing.expect(!r_over.fits);
     try testing.expect(r_over.refusal_reason != null);
     try testing.expect(std.mem.indexOf(u8, r_over.refusal_reason.?, "1048576") != null);
+
+    // 6. Auto-context conc=2 across the unaliased 8192 threshold: offline `memory-bill` matches live
+    //    `chooseLedgerPrefillChunk` by pricing 8192 via `autoChunkReqNeed` (`max(t(auto_window), 2*t(65536))`)
+    //    rather than requiring `2 * t(auto_window)` simultaneously (#1345 parity).
+    var r_c2_8k = try compute(a, io, dir_path, .{ .pack = dir_path, .max_concurrent = 2, .vision_flag = false }, m_128);
+    defer r_c2_8k.deinit(a);
+    try testing.expect(r_c2_8k.fits);
+    try testing.expectEqual(@as(u32, 8192), r_c2_8k.admitted_chunk_rows);
+    // Construct a ceiling that fits `model_bill(8192) + 1 * t(1_000_000)` (+64 MiB slack) but NOT `2 * t(1_000_000)`.
+    const one_full = r_c2_8k.kv_per_request_bytes;
+    const mid_ceil = r_c2_8k.model_bill_bytes +| one_full +| (64 * MiB);
+    try testing.expect(mid_ceil < r_c2_8k.model_bill_bytes +| (2 * one_full));
+    const m_mid = MachineProfile.fromSynthetic("applegpu_g17s", 128 * GiB, mid_ceil, null);
+    var r_c2_mid = try compute(a, io, dir_path, .{ .pack = dir_path, .max_concurrent = 2, .vision_flag = false }, m_mid);
+    defer r_c2_mid.deinit(a);
+    try testing.expect(r_c2_mid.fits);
+    try testing.expectEqual(@as(u32, 8192), r_c2_mid.admitted_chunk_rows);
+    try testing.expect(r_c2_mid.effective_context_tokens < 1_000_000);
+    try testing.expect(r_c2_mid.total_need_bytes <= r_c2_mid.effective_budget_bytes);
+    // Stepping just below `model_bill(8192) + 1 * t(1_000_000)` drops cleanly from 8192 to 4096.
+    const low_ceil = r_c2_8k.model_bill_bytes +| one_full -| (64 * MiB);
+    const m_low = MachineProfile.fromSynthetic("applegpu_g17s", 128 * GiB, low_ceil, null);
+    var r_c2_low = try compute(a, io, dir_path, .{ .pack = dir_path, .max_concurrent = 2, .vision_flag = false }, m_low);
+    defer r_c2_low.deinit(a);
+    try testing.expect(r_c2_low.fits);
+    try testing.expectEqual(@as(u32, 4096), r_c2_low.admitted_chunk_rows);
+}
+
+test "memory-bill: streamed DSv4.1 STQ with --prefill-chunk-min 8192 and conc=2 does not overcredit tail-aliasing when unaliased 8192 fits autoChunkReqNeed" {
+    if (comptime !@hasField(arch_registry.Tag, "dsv41")) return error.SkipZigTest;
+    const a = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const base_cfg = @import("dsv41/dsv41_config.zig").release_config;
+    const dsv_cfg = try std.fmt.allocPrint(
+        a,
+        "{{\"expert_quant\":{{\"format\":\"stq\",\"k\":2.5,\"codebook\":\"pair1\",\"window\":16,\"codebook_table\":\"pair1-w16-v1\",\"codebook_digest\":\"c089b4eb\"}}," ++
+            "\"trunk_quant\":{{\"format\":\"stq\",\"k\":6,\"codebook\":\"spec1\",\"window\":15,\"codebook_table\":\"spec1-w15\",\"codebook_digest\":\"37f72431\"}},{s}",
+        .{base_cfg[1..]},
+    );
+    defer a.free(dsv_cfg);
+    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = dsv_cfg });
+
+    // Synthetic streamed DSv4.1 STQ pack (40 MoE layers, k=2.5 pair1 trellis tiles) + 5 GiB trunk.
+    const dsv_c = try @import("dsv41/dsv41_config.zig").parseText(base_cfg);
+    const trunk_bytes: u64 = 5 * GiB;
+    const packed_n: u64 = 40; // k = 2.5 bpw (40 u16s per 16x16 tile)
+    var hdr: std.Io.Writer.Allocating = .init(a);
+    defer hdr.deinit();
+    var idx: std.Io.Writer.Allocating = .init(a);
+    defer idx.deinit();
+    var off: u64 = 0;
+    try hdr.writer.writeAll("{");
+    try idx.writer.writeAll("{\"weight_map\":{");
+    try hdr.writer.print("\"model.embed_tokens.weight\":{{\"dtype\":\"BF16\",\"shape\":[1024,{d}],\"data_offsets\":[{d},{d}]}}", .{ trunk_bytes / 2 / 1024, off, off + trunk_bytes });
+    try idx.writer.writeAll("\"model.embed_tokens.weight\":\"model-00001-of-00001.safetensors\"");
+    off += trunk_bytes;
+    for (0..dsv_c.layers) |layer| {
+        for ([_]struct { name: []const u8, in_d: u64, out_d: u64 }{
+            .{ .name = "gate_proj", .in_d = dsv_c.dim, .out_d = dsv_c.moe_inter },
+            .{ .name = "up_proj", .in_d = dsv_c.dim, .out_d = dsv_c.moe_inter },
+            .{ .name = "down_proj", .in_d = dsv_c.moe_inter, .out_d = dsv_c.dim },
+        }) |p| {
+            const t_bytes = @as(u64, dsv_c.experts) * (p.in_d / 16) * (p.out_d / 16) * packed_n * 2;
+            const suh_bytes = @as(u64, dsv_c.experts) * p.in_d * 2;
+            const svh_bytes = @as(u64, dsv_c.experts) * p.out_d * 2;
+            try hdr.writer.print(",\"model.layers.{d}.mlp.switch_mlp.{s}.trellis\":{{\"dtype\":\"U16\",\"shape\":[{d},{d},{d},{d}],\"data_offsets\":[{d},{d}]}}", .{ layer, p.name, dsv_c.experts, p.in_d / 16, p.out_d / 16, packed_n, off, off + t_bytes });
+            try idx.writer.print(",\"model.layers.{d}.mlp.switch_mlp.{s}.trellis\":\"model-00001-of-00001.safetensors\"", .{ layer, p.name });
+            off += t_bytes;
+            try hdr.writer.print(",\"model.layers.{d}.mlp.switch_mlp.{s}.suh\":{{\"dtype\":\"F16\",\"shape\":[{d},{d}],\"data_offsets\":[{d},{d}]}}", .{ layer, p.name, dsv_c.experts, p.in_d, off, off + suh_bytes });
+            try idx.writer.print(",\"model.layers.{d}.mlp.switch_mlp.{s}.suh\":\"model-00001-of-00001.safetensors\"", .{ layer, p.name });
+            off += suh_bytes;
+            try hdr.writer.print(",\"model.layers.{d}.mlp.switch_mlp.{s}.svh\":{{\"dtype\":\"F16\",\"shape\":[{d},{d}],\"data_offsets\":[{d},{d}]}}", .{ layer, p.name, dsv_c.experts, p.out_d, off, off + svh_bytes });
+            try idx.writer.print(",\"model.layers.{d}.mlp.switch_mlp.{s}.svh\":\"model-00001-of-00001.safetensors\"", .{ layer, p.name });
+            off += svh_bytes;
+        }
+    }
+    try hdr.writer.writeAll("}");
+    try idx.writer.writeAll("}}");
+    try writeSparseSafetensors(io, tmp.dir, "model-00001-of-00001.safetensors", hdr.written(), off);
+    try tmp.dir.writeFile(io, .{ .sub_path = "model.safetensors.index.json", .data = idx.written() });
+
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir_path = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
+
+    // Reference roomy ceiling so unaliased 8192 fits 2 * 1,000,000 tokens cleanly.
+    const m_roomy = MachineProfile.fromSynthetic("applegpu_g17s", 128 * GiB, 110 * GiB, 110 * GiB);
+    var r_ref = try compute(a, io, dir_path, .{
+        .pack = dir_path,
+        .ssd_budget_bytes = 60 * GiB,
+        .prefill_chunk_min = 8192,
+        .max_concurrent = 2,
+        .vision_flag = false,
+        .mtp_flag = false,
+    }, m_roomy);
+    defer r_ref.deinit(a);
+    try testing.expect(r_ref.fits);
+    try testing.expect(!r_ref.resident_experts);
+    try testing.expectEqual(@as(u32, 8192), r_ref.admitted_chunk_rows);
+    try testing.expectEqual(@as(u32, 1_000_000), r_ref.effective_context_tokens);
+
+    // Boundary ceiling: holds unaliased 8192 + 1 * t(1,000,000) (+64 MiB), which satisfies live `autoChunkReqNeed`
+    // (`max(t(1_000_000), 2 * t(65_536))`), while NOT holding `2 * t(1,000,000)`. Offline `memory-bill` must
+    // keep the UNALIASED 8192 arena (matching `r_ref.arena_total_bytes`) rather than claiming tail-alias credit.
+    const one_full = r_ref.kv_per_request_bytes;
+    const mid_ceil = r_ref.model_bill_bytes +| one_full +| (64 * MiB);
+    try testing.expect(mid_ceil < r_ref.model_bill_bytes +| (2 * one_full));
+    const m_mid = MachineProfile.fromSynthetic("applegpu_g17s", 128 * GiB, mid_ceil, null);
+    var r_mid = try compute(a, io, dir_path, .{
+        .pack = dir_path,
+        .ssd_budget_bytes = 60 * GiB,
+        .prefill_chunk_min = 8192,
+        .max_concurrent = 2,
+        .vision_flag = false,
+        .mtp_flag = false,
+    }, m_mid);
+    defer r_mid.deinit(a);
+    try testing.expect(r_mid.fits);
+    try testing.expectEqual(@as(u32, 8192), r_mid.admitted_chunk_rows);
+    try testing.expectEqual(r_ref.arena_total_bytes, r_mid.arena_total_bytes);
+    try testing.expect(r_mid.effective_context_tokens < 1_000_000);
+    try testing.expect(r_mid.total_need_bytes <= r_mid.effective_budget_bytes);
+
+    // Stepping below `unaliased_8192 + one_full` engages tail-aliasing credit cleanly at `--prefill-chunk-min 8192`.
+    const low_ceil = r_ref.model_bill_bytes +| one_full -| (128 * MiB);
+    const m_low = MachineProfile.fromSynthetic("applegpu_g17s", 128 * GiB, low_ceil, null);
+    var r_low = try compute(a, io, dir_path, .{
+        .pack = dir_path,
+        .ssd_budget_bytes = 60 * GiB,
+        .prefill_chunk_min = 8192,
+        .max_concurrent = 2,
+        .vision_flag = false,
+        .mtp_flag = false,
+    }, m_low);
+    defer r_low.deinit(a);
+    try testing.expect(r_low.fits);
+    try testing.expectEqual(@as(u32, 8192), r_low.admitted_chunk_rows);
+    try testing.expect(r_low.arena_total_bytes < r_ref.arena_total_bytes);
+
+    // Tight boundary at `model_bill + 2 * (fixed + points)`: 1 slot fits tokens (`fallback_auto > 0`) while
+    // 2 concurrent slots leave 0 tokens (`target_ctx == 0`) with `total_need_bytes <= effective_budget_bytes`.
+    // Only the `target_ctx == 0` guard refuses admission (`fits == false`, `effective_context_tokens == 0`).
+    var r_min_ref = try compute(a, io, dir_path, .{
+        .pack = dir_path,
+        .ssd_budget_bytes = 60 * GiB,
+        .prefill_chunk_max = 512,
+        .max_concurrent = 2,
+        .vision_flag = false,
+        .mtp_flag = false,
+    }, m_roomy);
+    defer r_min_ref.deinit(a);
+    const single_slot_base = r_min_ref.request_fixed_bytes +| r_min_ref.request_points_bytes;
+    const tight_ceil = r_min_ref.model_bill_bytes +| (2 * single_slot_base);
+    const m_tight_c2 = MachineProfile.fromSynthetic("applegpu_g17s", 128 * GiB, tight_ceil, null);
+    var r_tight_c2 = try compute(a, io, dir_path, .{
+        .pack = dir_path,
+        .ssd_budget_bytes = 60 * GiB,
+        .prefill_chunk_max = 512,
+        .max_concurrent = 2,
+        .vision_flag = false,
+        .mtp_flag = false,
+    }, m_tight_c2);
+    defer r_tight_c2.deinit(a);
+    try testing.expect(!r_tight_c2.fits);
+    try testing.expectEqual(@as(u32, 0), r_tight_c2.effective_context_tokens);
+    try testing.expect(r_tight_c2.total_need_bytes <= r_tight_c2.effective_budget_bytes);
+    try testing.expect(r_tight_c2.refusal_reason != null);
 }
 
 test "issue #483: memory_bill parseArgs handles --loop before or after pack with trailing flags" {

@@ -823,6 +823,10 @@ pub const Generator = struct {
         /// Cap on retained checkpoints. Past it the list is thinned span-preservingly
         /// (`trunk.ssmCheckpointDropIndex`): lowest and newest always survive. 0 = unlimited.
         ssm_checkpoint_max: u32 = 16,
+        /// Strips the growing rows off every held point below the newest (`PrefixTraits.lean_points`); the prefill
+        /// then holds `lean_checkpoint_max` points. Null: `ssm_checkpoint_max` whole points.
+        lean_points: ?*const fn ([]trunk.SSMCheckpoint) void = null,
+        lean_checkpoint_max: u32 = 0,
         /// Phase 1: absolute position of the FIRST token in `prompt_ids`.
         /// On a cold prefill this is 0. On the warm path (where the
         /// scheduler restored some prefix and now forwards only the tail),

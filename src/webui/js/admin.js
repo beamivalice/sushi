@@ -421,8 +421,8 @@ function downloadConnectionsValue(v, min = 1, max = 16, fallback = 2) {
       "0.95 keeps 95% of the probability mass. Lower values cut the long tail and make output steadier. Applies at once.", ""],
     top_k: ["Top-k", "Only the k most likely next tokens are considered, when an app sets no top_k of its own. 0 turns top-k off. An app's own value wins, then the --top-k launch flag.", "--top-k",
       "20–40 is a common cap. 0 (off) leaves the choice to temperature and top-p alone. Applies at once.", ""],
-    expert_cache_bias: ["Expert cache bias", "Approximate routing for faster SSD streaming: biases the MoE router toward experts already cached in RAM instead of reading uncached experts from SSD (DeepSeek, Qwen, Mistral 5, Hy4-Flash, Step-5). On DeepSeek, Qwen, and Mistral 5, Low/Medium/High/Max automatically calibrate per layer from router confidence and reuse the cached ratio profile across brackets. Faster, but routing is not exact and quality may drop. Off is exact (default).", "--expert-cache-bias",
-      "Only useful when generation is slow because routed experts stream from SSD. Each active level (Low, Medium, High, Max) automatically calibrates per layer from router confidence on supported models (DeepSeek, Qwen, Mistral 5); switching levels reuses the cached ratios instantaneously. Leave Off for exact output or when the model fits in memory. Takes effect the next time the model loads.", "expert cache bias"],
+    expert_cache_bias: ["Expert cache bias", "Approximate routing for faster SSD streaming: biases the MoE router toward experts already cached in RAM instead of reading uncached experts from SSD (DeepSeek, Qwen, Mistral 5, Hy4-Flash, Step-5). On DeepSeek, Qwen, and Mistral 5, Low/Medium/High/Max automatically calibrate per layer from router confidence and reuse the cached ratio profile across brackets, and Auto starts at Medium and walks the target from live decode hit rates. Faster, but routing is not exact and quality may drop. Off is exact (default).", "--expert-cache-bias",
+      "Only useful when generation is slow because routed experts stream from SSD. Each active level (Low, Medium, High, Max, Auto) automatically calibrates per layer from router confidence on supported models (DeepSeek, Qwen, Mistral 5); Auto walks the target mean from live decode hit rates, and switching levels reuses the cached ratios instantaneously. Leave Off for exact output or when the model fits in memory. Takes effect the next time the model loads.", "expert cache bias"],
     yarn_factor: ["Context extension", "Stretches the model's context window with YaRN. It can lower quality on short prompts, and a longer context needs more memory.", "",
       "Use it only when you need a conversation longer than the model's own window. Leave it on Model default otherwise, or pick Off (native) to turn off a pack's built-in YaRN.", "YaRN rope scaling"],
     prefill_chunk_max: ["Widest prompt step (rows)", "The most tokens the model reads at once while it reads a prompt. A wider step reads a long prompt faster and takes more memory.", "--prefill-chunk-max",
@@ -450,7 +450,7 @@ function downloadConnectionsValue(v, min = 1, max = 16, fallback = 2) {
   };
   const CONTEXT_KEYS = ["ctx_size", "kv_quant", "max_kv_tokens", "max_concurrent"];
   const LOOP_KEYS = ["loop", "loop_depth", "loop_cd_omega", "loop_cd_ref", "loop_exit_cos"];
-  const CHOICE_LABEL = { yarn_factor: { 1: "Off (native)", 2: "YaRN ×2", 4: "YaRN ×4" }, kv_quant: { off: "16-bit (exact)", 4: "4-bit", 6: "6-bit", 8: "8-bit" }, expert_cache_bias: { off: "Off", low: "Low", medium: "Medium", high: "High", max: "Max" }, loop_cd_ref: { prev: "Previous pass (prev)", first: "First pass (first)" } };
+  const CHOICE_LABEL = { yarn_factor: { 1: "Off (native)", 2: "YaRN ×2", 4: "YaRN ×4" }, kv_quant: { off: "16-bit (exact)", 4: "4-bit", 6: "6-bit", 8: "8-bit" }, expert_cache_bias: { off: "Off", low: "Low", medium: "Medium", high: "High", max: "Max", auto: "Auto" }, loop_cd_ref: { prev: "Previous pass (prev)", first: "First pass (first)" } };
   const choiceLabel = (key, v) => CHOICE_LABEL[key]?.[v] ?? v;
   // What the server would use with the key unset, as the label of the Default choice; a bare "Default" when it cannot say.
   const defaultLabel = (m, spec) => {
@@ -823,11 +823,13 @@ function downloadConnectionsValue(v, min = 1, max = 16, fallback = 2) {
       const dirty = isDirty(m, sp);
       const reload = needsReload(m, sp);
       const update = hasUpdate(m);
+      const deprecated = Boolean(m.deprecated_in_v2);
+      const depNotice = deprecated ? (m.deprecation_notice || "") : "";
       const pending = modelStore.pending.has(m.id);
       const deleting = A.deleting.has(m.id);
       const evict = evictNote(m, readyIds);
-      rowData.set(m, { dot, meta, dirty, reload, update, saved, pending, deleting, evict });
-      stateList.push([m.id, dot, meta, m.id === A.sel, reload, update, saved, m.state, pending, deleting, evict]);
+      rowData.set(m, { dot, meta, dirty, reload, update, deprecated, depNotice, saved, pending, deleting, evict });
+      stateList.push([m.id, dot, meta, m.id === A.sel, reload, update, deprecated, depNotice, saved, m.state, pending, deleting, evict]);
     }
     const roots = rootsInUse(A.settings?.server.models_dir ?? { boot_roots: [] }).join(", ") || "the models folder";
     const item = (m) => {
@@ -835,6 +837,11 @@ function downloadConnectionsValue(v, min = 1, max = 16, fallback = 2) {
       const canLoad = (m.state === "unloaded" || m.state === "error") && !d.pending && !d.deleting;
       const open = (e) => { if (e.metaKey || e.ctrlKey || e.shiftKey) return; e.preventDefault(); trySelect(m.id); };
       const pills = [];
+      if (d.deprecated) {
+        const depPill = UI.StatusPill.create({ label: "Leaving in 2.0", tone: "warn" }).el;
+        if (d.depNotice) depPill.title = d.depNotice;
+        pills.push(depPill);
+      }
       if (d.reload) pills.push(UI.StatusPill.create({ label: "Reload", tone: "warn" }).el);
       if (d.update) pills.push(UI.StatusPill.create({ label: "Update", tone: "accent" }).el);
       return h("div", { class: `row${m.id === A.sel ? " selected" : ""}`, role: "listitem", "data-id": m.id, onclick: (e) => { if (e.target === e.currentTarget) trySelect(m.id); } },
@@ -1384,8 +1391,10 @@ function downloadConnectionsValue(v, min = 1, max = 16, fallback = 2) {
     F.update = h("div", { class: "callout ui-banner", "data-ui": "banner", "data-banner": "update", "data-tone": "accent", "data-visible": "false", role: "status", hidden: true },
       F.updateText = h("span"),
       h("button", { class: "btn sm primary", type: "button", text: "View update", onclick: () => { D.pick = F.pick; D.filter = "all"; dlFilterSeg?.setValue("all", { silent: true }); q("modelsTabAvailable").click(); } }));
+    F.deprecatedV2 = h("div", { class: "ui-banner", "data-ui": "banner", "data-banner": "deprecated-v2", "data-tone": "warn", "data-visible": "false", role: "status", hidden: true },
+      F.deprecatedV2Text = h("span"));
     F.saveErr = h("div", { class: "alert err ui-banner", "data-ui": "banner", "data-tone": "err", "data-visible": "false", role: "alert", hidden: true });
-    F.banners = h("div", { class: "model-banners", hidden: true }, F.preview, F.callout, F.update, F.alert, F.saveErr);
+    F.banners = h("div", { class: "model-banners", hidden: true }, F.deprecatedV2, F.preview, F.callout, F.update, F.alert, F.saveErr);
 
     const P = per(F.id);
     F.domainFilterSeg = UI.SegmentedControl.create({
@@ -1849,6 +1858,7 @@ function downloadConnectionsValue(v, min = 1, max = 16, fallback = 2) {
     const loopDepthLabel = SM.effectiveRaw(m, "loop_depth", P.texts) || lMeta?.default_depth || lMeta?.trained_passes || lMeta?.depth || "";
     const capsSpec = [
       [words, stateTone, dotOf(m)],
+      m.deprecated_in_v2 ? ["Leaving in 2.0", "warn", null] : null,
       hasVision ? ["Vision", "info", null] : null,
       streamsExperts(m) ? ["SSD Streaming", "warn", null] : m.streaming ? ["Streaming-capable", "neutral", null] : null,
       loopReady ? [loopOn ? `Looped${loopDepthLabel ? ` · T=${loopDepthLabel}` : ""}` : "Looped-ready", loopOn ? "accent" : "neutral", null] : null,
@@ -1933,12 +1943,18 @@ function downloadConnectionsValue(v, min = 1, max = 16, fallback = 2) {
     setHidden(F.callout, !stale);
     UI.patchData(F.callout, "visible", String(stale));
     if (F.calloutReloadBtn) F.calloutReloadBtn.disabled = deleting || savingForm || Boolean(pend) || m.state === "loading";
+    const depNotice = m.deprecated_in_v2
+      ? (m.deprecation_notice || "Leaving in Sushi 2.0. To keep running this model after upgrading, install Sushi 1 side-by-side: brew install beamivalice/tap/sushi@1 (run as sushi1).")
+      : "";
+    setHidden(F.deprecatedV2, !depNotice);
+    UI.patchData(F.deprecatedV2, "visible", String(Boolean(depNotice)));
+    if (depNotice) setText(F.deprecatedV2Text, depNotice);
     const up = m.meta?.pack_update;
     F.pick = up?.repo;
     setHidden(F.update, !up);
     UI.patchData(F.update, "visible", String(Boolean(up)));
     if (up) setText(F.updateText, `A newer version of this model (${up.latest}) is available; you have ${up.current}.`);
-    setHidden(F.banners, !showPreview && !stale && !up && !loadErrMsg && !saveErrMsg);
+    setHidden(F.banners, !depNotice && !showPreview && !stale && !up && !loadErrMsg && !saveErrMsg);
 
     const think = effortSummary(modelStore.list.find((x) => x.id === m.id));
     setHidden(F.think, !think);
@@ -3508,7 +3524,9 @@ function downloadConnectionsValue(v, min = 1, max = 16, fallback = 2) {
     const sig = JSON.stringify([{ ...p, partial_bytes: live ? null : p.partial_bytes }, j && [j.phase, j.message, j.stopping], memory]);
     const old = D.rows.get(p.repo);
     if (old?.sig === sig) return old;
+    const depTip = p.deprecation_notice || "Leaving in Sushi 2.0. To keep running this model after upgrading, install Sushi 1 side-by-side: brew install beamivalice/tap/sushi@1 (run as sushi1).";
     const badges = [
+      p.deprecated_in_v2 ? h("span", { class: "badge flag", tabindex: "0", "data-tip": depTip, text: "Leaving in 2.0" }) : null,
       p.recommended ? h("span", { class: "badge ok", tabindex: "0", "data-tip": tierText(p) + (p.size_bytes != null ? ` ${adminBytes(p.size_bytes)} to download.` : ""), "data-term": tierTerm(p), text: "Recommended for this Mac" }) : null,
       p.installed ? h("span", { class: "badge saved", text: "Downloaded" }) : null,
       p.update ? h("span", { class: "badge flag", text: `Update ${p.update.latest}` }) : null,
@@ -3516,7 +3534,7 @@ function downloadConnectionsValue(v, min = 1, max = 16, fallback = 2) {
     ];
     const meta = [p.size_bytes != null ? `${adminBytes(p.size_bytes)} full weight size` : "size unknown", memory ? `${adminBytes(memory)} in-memory size` : "", p.partial_bytes ? `${adminBytes(p.partial_bytes)} on disk, not complete` : "", p.repo].filter(Boolean).join(" · ");
     const why = j?.phase === "failed" ? `Failed: ${j.message || "the download stopped"}. The downloaded part is kept; Resume tries again.` : j?.phase === "cancelled" ? "Stopped. The downloaded part is kept; Resume continues from it."
-      : p.fits === false ? tierText(p) : "";
+      : [p.deprecated_in_v2 ? depTip : "", p.fits === false ? tierText(p) : ""].filter(Boolean).join(" ");
     const btn = (text, cls, fn, off) => { const b = h("button", { class: `btn sm ${cls}`, type: "button", text, "aria-label": `${text} ${label(p)}${fn === openInstalled ? " in Installed" : ""}`, disabled: !!off }); b.addEventListener("click", () => fn(p, b)); return b; };
     const action = live ? (j.stopping ? btn("Stopping…", "", stopDownload, true) : btn(j.phase === "queued" ? "Remove" : "Stop", "", stopDownload))
       : p.update ? btn("Update", "primary", startDownload)

@@ -230,7 +230,9 @@ pub const RuntimeTraits = struct {
     // Optional MoE routing hooks.
     moe_router_logits: ?*const fn (*Trunk, mlx.mlx_array, *const trunk.MoeMlpWeights) anyerror!?mlx.mlx_array = null,
     /// Optional live cache-bias hot-update hook for archs whose stream engine does not live on `Trunk.expert_stream`.
-    apply_cache_bias: ?*const fn (*Trunk, f32, ?[]const u8, bool, bool) bool = null,
+    /// After `label`: `auto` (per-layer calibration), `adaptive` (live target-mean controller), the caller-resolved
+    /// prefix-cache layout key, and whether a disk prefix cache forbids layout changes.
+    apply_cache_bias: ?*const fn (*Trunk, f32, ?[]const u8, bool, bool, f32, bool) bool = null,
     moe_bias_routing: ?*const fn (*const Trunk, mlx.mlx_array, mlx.mlx_array) anyerror!Trunk.MoeRouting = null,
     moe_widens_router: ?*const fn (*const ModelConfig) bool = null,
 
@@ -264,6 +266,11 @@ pub fn PrefixTraits(comptime StateT: type, comptime RowsT: type, comptime CacheS
         row_caps: ?*const fn (*Trunk, *const ForwardCtx, *@FieldType(trunk.Room, "rows")) anyerror!void = null,
         bind_rows: ?*const fn (*Trunk, *const ForwardCtx, usize) anyerror!void = null,
         checkpoint_max: ?*const fn (u32) u32 = null,
+        /// Checkpoints one RAM entry keeps when it differs from `checkpoint_max` (which then caps a prefill alone).
+        entry_checkpoint_max: ?*const fn (u32) u32 = null,
+        /// Strips the growing rows off every checkpoint of an ascending list below its newest row holder,
+        /// marking each `lean`: the list then holds those rows once.
+        lean_points: ?*const fn ([]trunk.SSMCheckpoint) void = null,
         disk_checkpoint_cap: ?u32 = null,
         set_disk_grown_spec: ?*const fn (std.mem.Allocator, *const ModelConfig, *kv_disk_cache.DiskTier) anyerror!void = null,
         disk_layout_key: ?*const fn (std.mem.Allocator, *const ModelConfig, []const u8, *Trunk) anyerror!?[]u8 = null,

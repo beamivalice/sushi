@@ -33,7 +33,7 @@ sushi kld compare --model <dir> --fixture <dir> [options]
     `--engram-cache-rows`, `--engram-resident-scales`, `--ssd-prefetch <0..100|auto>`, `--wired <auto|on|off>`,
     `--wired-margin-gib <n>`.
   - Lossy compare-only (all refused on `capture` with `TeacherMustBeLossless`): `--drop-expert <n>` (multiple of 8,
-    uses `expert_usage.json`), `--expert-pick-tolerance <0..0.6>`, `--expert-cache-bias <off|low|medium|high|max|n>`
+    uses `expert_usage.json`), `--expert-pick-tolerance <0..0.6>`, `--expert-cache-bias <off|low|medium|high|max|auto|n>`
     (DeepSeek-V4.1, Qwen4, Mistral 5, Hy4-Flash, Step-5; active presets auto-calibrate per layer on DeepSeek-V4.1 STQ,
     Qwen4, and Mistral 5).
   - Layer-major calibration (`--layer-major`, `--tokens 1`): `--batch-windows <n>`, `--imatrix-windows <n>`,

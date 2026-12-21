@@ -613,7 +613,7 @@
       const loadedDisk = m.loaded_with?.prefix_cache_disk_gb;
       const loadedMem = m.loaded_with?.prefix_cache_mem_gb;
       const noPrefixCache = loadedDisk === 0 && loadedMem === 0;
-      const normBias = (v) => (v == null || v === "" ? "" : String(v).trim() === "auto" ? "medium" : String(v).trim());
+      const normBias = (v) => (v == null || v === "" ? "" : String(v).trim());
       const sameValue = normBias(loaded) === normBias(t);
       if (loadedActive && nextActive && (noPrefixCache || sameValue)) return "now";
     }

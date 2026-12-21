@@ -57,7 +57,7 @@ Pure policy (`src/prefix_policy.zig`) and wire format (`src/disk_format.zig`) ar
 - **Seat selection (`src/arch/prefix_controller.zig`)**: `take(views)` picks the free seat continuing the prompt furthest (`Turn.ownFrom`, ties to most recently used), else an unparked seat, else the LRU parked seat (flushed to SSD before reuse). `release(views, spare)` evicts the LRU parked seat, sparing the waiting prompt's continuation seat until last.
 - **Whole-state split-row tiers (`setDiskGrownSpec`, `points_hold_state = true`)**:
   - `dsv41` (Cooler), `hy4flash`, `step5`: `row_span = 8192` (`g<n>.safetensors` append-only row segments + small per-point `s<pos>.safetensors`).
-  - `mistral5`: `checkpoint_stride = 4096` (`checkpointMax = 1` detached point + incoming), `points_hold_state = true`.
+  - `mistral5`: `checkpoint_stride = 4096`, `points_hold_state = true`; a prefill holds `checkpointMax = 1` detached point + incoming, a RAM entry up to `entry_checkpoint_cap = 8` with [lean points](#lean-points).
   - When `--kv-offload on` is active, `dsv41`, `step5`, `mistral5`, and `qwen4` set `disk.kvp_required = true`, zeroing offloaded KV row divisors in `g*` (keeping only RAM-resident indexer/state rows in `g*` / `s*`) and requiring a valid v13 `.kvp` sidecar for restore.
 
 <a id="basics"></a>
@@ -83,6 +83,9 @@ Pure policy (`src/prefix_policy.zig`) and wire format (`src/disk_format.zig`) ar
 ## Candidate ranking, trimming, and eviction
 
 - **Ranking**: hybrid entries rank by restorable checkpoint position (`findBestRestorableMatch` / `bestHybridMatch`), ringed entries by `ringRestore`. A 0-row lookup is not a use (preserves LRU recency and drops admission protection).
+- <a id="lean-points"></a>**Lean points (`SSMCheckpoint.lean`, `PrefixTraits.lean_points`, `entry_checkpoint_max`)**: where a point holds its whole state, rows included (`mistral5`), a RAM entry holds the rows once, on its newest point. Every commit strips them off the points below (`leanPointsCapAlloc`), which keep the fixed state and restore with the first row holder above them (`mistral5_prefix.restoreEntry`), so a request that extends a conversation (a client's next-message prediction, a title) does not take the only point the next real turn restores from. A RAM-only cache's prefill (`hc.disk == null and hc.ram_enabled`) keeps them too (`prefill_plan.thinHeld`): its grid points stay as lean points below the prompt-end point, so a prompt that parts ways before the end restores from the grid; when an SSD tier is attached (non-offload RAM+SSD as well as SSD-only/offload), prefill writes grid points to disk whole (`checkpointMax = 1`) and does not hold lean grid points.
+  - A lean point with no row holder above it is freed, and one is never written to SSD (`kv_disk_persist.filterLean`).
+  - Its rows may come from a later run than its fixed state: the hybrid non-bit-identity of [Core invariants](#basics) applies.
 - **Longer tier wins**: SSD beats RAM when its restorable position exceeds RAM by `MIN_DISK_ADVANTAGE_TOKENS` (256).
 - **Cooler commit shrink**: when `hc.ram_enabled` is true, `prefix_ops.shrinkForCommit` trims trunk KV (`KVCache.shrinkToRows`) and MTP head KV/QSA before QSA handoff so entries bill used rows, not reservations; skipped under default SSD-only (`!hc.ram_enabled`). QSA handoff (`attachQsaHistoryToLatestMode`) is all-or-nothing.
 - **Trimming before eviction**:
@@ -125,6 +128,7 @@ Both tiers resolve per model at load via `settings_resolve.resolvePrefixCache` (
   - `step5`: `step5-state-v1` (or `step5-state-v1-kvoff1`) + `-cbias` when non-zero.
   - `mistral5`: `mistral5-gdp-dsa[-mtp][-fp8]-v2[-kvoff1]` + `-cbias` when non-zero.
   - KV quant width is matched per manifest entry, not in the namespace.
+- **Media chain (`request_media.zig`, `prefix_policy.mediaShareLimit`)**: multimodal prompts key each entry by the cumulative content hash of its covered image/video spans plus first placeholder start (`MediaStamp`), allowing follow-up turns to reuse KV across earlier images. For images that still fall past the restored KV prefix (e.g. rolling-window pruning of an earlier image), each loaded `VisionEncoder` maintains a bounded host-RAM LRU embedding cache (`src/vision_emb_cache.zig`, 128 MiB–1 GiB scaled by system RAM, freed on unload) keyed by SHA-256 of the image payload + patch grid so unchanged images skip both encode-stage decode and GPU vision encoding with zero Metal wired-memory overhead.
 - **Stream discipline**: cache array ops run on `arraysStream` (Cooler engine stream when loaded on Cooler); lint `cache-gpu-stream` bans direct `gpuStream()` in `prefix_cache*.zig` and `ssm_cache.zig`.
 
 <a id="thought-points"></a>

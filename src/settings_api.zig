@@ -6,6 +6,7 @@ const io_util = @import("io_util.zig");
 const http = @import("http.zig");
 const log = @import("log.zig");
 const model_settings = @import("model_settings.zig");
+const tp = @import("tp.zig");
 const bias_auto_mod = @import("expert_stream/bias_auto.zig");
 const expert_plan = @import("expert_plan.zig");
 const settings_schema = @import("settings_schema.zig");
@@ -367,7 +368,7 @@ fn writeLimits(jw: *JsonWriter, fit: model_settings.Fit) !void {
         if (l.max > 0) try jw.fieldInt("max", l.max);
         if (l.unset.len > 0) try jw.fieldValue("unset", l.unset);
         var buf: [96]u8 = undefined;
-        const why = if (l.why.len > 0) l.why else if (l.max > 0) model_settings.maxWhyFor(&buf, k.name, l.max) else "This model's cache stores only these widths.";
+        const why = if (l.why.len > 0) l.why else if (l.max > 0) model_settings.maxWhyFor(&buf, k.name, l.max) else model_settings.narrowedWhy(k.name);
         if (!rows and !scales) try jw.fieldStr("why", why);
         try jw.endObject();
     }
@@ -1172,7 +1173,7 @@ fn streamingPlanFor(c: *const model_mod.ModelConfig, bytes_resident: u64) ?Strea
     if (!c.expert_streaming) return null;
     if (c.static_ledger) |l| {
         const snap = l.snapshot();
-        const aliased_credit = if (bills_ledger.tailAliasesWideArena(c) and l.open_sole_arena) c.expert_cache_bytes -| snap.of(.slots) else 0;
+        const aliased_credit = if (c.tail_alias_wide_arena and bills_ledger.tailAliasesWideArena(c) and l.open_sole_arena) c.expert_cache_bytes -| snap.of(.slots) else 0;
         const total_budget_bytes = snap.budget;
         const weights_cache_bytes = @min(total_budget_bytes, snap.of(.weights) +| snap.of(.slots) +| aliased_credit);
         return .{
@@ -2072,6 +2073,7 @@ pub fn applyModelEditsOnEntryWithResolver(
             const new_bias = probe.effectiveExpertCacheBias();
             const new_label = if (stream_traits.cache_bias) probe.expertCacheBiasSetting().presetName() else null;
             const new_auto = stream_traits.cache_bias_auto and probe.expertCacheBiasAuto();
+            const new_adaptive = stream_traits.cache_bias_auto and probe.expertCacheBiasAdaptive() and !tp.on();
             const has_prefix = if (entry.prefix_cache) |*hc|
                 (hc.disk != null or hc.ram_enabled or hc.seats_ram_enabled)
             else
@@ -2082,7 +2084,7 @@ pub fn applyModelEditsOnEntryWithResolver(
             // prefix cache is attached; leave the edit saved for the next load instead of contaminating entries.
             if (has_prefix and @as(u32, @bitCast(old_layout_key)) != @as(u32, @bitCast(new_layout_key))) continue;
             if (xfm) |x| {
-                if (arch_handle.applyCacheBias(x, new_bias, new_label, new_auto, has_prefix)) |applied| {
+                if (arch_handle.applyCacheBias(x, new_bias, new_label, new_auto, new_adaptive, new_layout_key, has_prefix)) |applied| {
                     if (!applied) continue;
                     c.overrides.expert_cache_bias = val;
                     x.config.overrides.expert_cache_bias = val;
@@ -2119,6 +2121,7 @@ pub fn applyModelEditsOnEntryWithResolver(
                     // in-place via `scaleProfileInto` when sizes match; if an initial allocation fails, leave all
                     // live engine state untouched.
                     const old_per_layer = eng.cache_bias_per_layer;
+                    const old_adaptive = eng.bias_adaptive;
                     var new_per_layer: ?[]f32 = null;
                     var adopted_ratios: ?[]f32 = null;
                     var new_cal: ?*bias_auto_mod.Calibrator = null;
@@ -2162,6 +2165,9 @@ pub fn applyModelEditsOnEntryWithResolver(
                     eng.prefetchQuiesce();
                     eng.cache_bias = new_bias;
                     eng.cache_bias_label = new_label;
+                    // The adaptive controller only lives on the `auto` preset; any explicit pin stops it. Like at
+                    // load (`initWithOptions`), pick tolerance and tensor parallelism suppress the live controller.
+                    eng.bias_adaptive = if (new_adaptive and !tp.on() and new_bias > 0 and expert_plan.pick_tolerance == 0) bias_auto_mod.Adaptive.init(new_bias) else null;
                     eng.bias_logged = false;
                     var refresh_ok = true;
                     for (eng.layers, 0..) |*layer, li| {
@@ -2194,6 +2200,7 @@ pub fn applyModelEditsOnEntryWithResolver(
                         eng.cache_bias_label = old_label;
                         eng.bias_logged = old_bias_logged;
                         eng.bias_auto_tick = old_tick;
+                        eng.bias_adaptive = old_adaptive;
                         if (!new_auto) {
                             eng.cache_bias_per_layer = detached_per_layer;
                             eng.bias_auto = detached_cal;
@@ -3389,7 +3396,7 @@ test "settings api: a saved value the loader ignores is reported on its key as i
     const bad = bias.get("invalid").?.object;
     try testing.expectEqualStrings("expert_cache_bias", bad.get("key").?.string);
     try testing.expectEqual(@as(i64, 3), bad.get("value").?.integer);
-    try testing.expectEqualStrings("one of off, low, medium, high, max, or a number from 0 to 2", bad.get("expected").?.string);
+    try testing.expectEqualStrings("one of off, low, medium, high, max, auto, or a number from 0 to 2", bad.get("expected").?.string);
     try testing.expect(settings.get("kv_quant").?.object.get("invalid") == null);
     try testing.expect(settings.get("ssd_budget_gb").?.object.get("invalid") == null);
 }
@@ -4618,6 +4625,13 @@ test "settings api: memory_budget_gb and weight_budget_gb compose, decouple lock
         try testing.expectEqual(38 * GiB, sp_sole.weights_cache_bytes);
         try testing.expectEqual(22 * GiB, sp_sole.serving_bytes);
 
+        // No aliased_credit when tail_alias_wide_arena == false (#1345 unaliased mount):
+        cfg.tail_alias_wide_arena = false;
+        const sp_unaliased = streamingPlanFor(&cfg, 30 * GiB).?;
+        try testing.expectEqual(30 * GiB, sp_unaliased.weights_cache_bytes);
+        try testing.expectEqual(30 * GiB, sp_unaliased.serving_bytes);
+        cfg.tail_alias_wide_arena = true;
+
         led.open_sole_arena = false;
         const sp_shared = streamingPlanFor(&cfg, 30 * GiB).?;
         // No aliased_credit when open_sole_arena == false: weights (20 GiB) + slots (10 GiB) = 30 GiB
@@ -5532,6 +5546,27 @@ test "settings api: writeLimits reports accurate why for max_concurrent and pref
     const m_tiny_lims = edge_parsed.value.object.get("models").?.array.items[1].object.get("limits").?.object;
     const tiny_pcm = m_tiny_lims.get("prefill_chunk_min").?.object;
     try testing.expectEqual(@as(i64, 256), tiny_pcm.get("max").?.integer);
+
+    // Narrowed `expert_cache_bias` (`cache_bias = true, cache_bias_auto = false`, e.g. Step-5 / Hy4-Flash)
+    // drops `auto` and reports the cache-bias adaptive explanation rather than KV-quant widths.
+    const bias_rows = [_]ModelRow{
+        .{ .id = "step5", .path = "/m/s5", .state = "ready", .bytes = 10, .fit = .{
+            .arch = "step5_vl",
+            .cache_bias = true,
+            .cache_bias_auto = false,
+            .streams_experts = true,
+            .has_vision = true,
+        } },
+    };
+    const bias_body = try render(a, "/h/s.json", &file, &bias_rows, &locks, .{ .default_models_dir = "/h", .boot_roots = &.{}, .ask_bytes = 20 << 30 });
+    defer a.free(bias_body);
+    var bias_parsed = try std.json.parseFromSlice(std.json.Value, a, bias_body, .{});
+    defer bias_parsed.deinit();
+    const bias_lim = bias_parsed.value.object.get("models").?.array.items[0].object.get("limits").?.object.get("expert_cache_bias").?.object;
+    try testing.expectEqualStrings("This model's cache bias has no adaptive controller.", bias_lim.get("why").?.string);
+    const bias_choices = bias_lim.get("choices").?.array.items;
+    try testing.expectEqual(@as(usize, 5), bias_choices.len);
+    for (bias_choices) |c| try testing.expect(!std.mem.eql(u8, c.string, "auto"));
     try testing.expectEqual(@as(usize, 0), tiny_pcm.get("choices").?.array.items.len);
     try testing.expectEqualStrings("This model's prefill width reaches at most 256 rows.", tiny_pcm.get("why").?.string);
 }
@@ -6325,12 +6360,12 @@ test "settings api: expert_cache_bias hot-swap rescales cached ratios across pre
     }
 
     const empty_locks: model_settings.LaunchLocks = .{};
-    // 1. Preset -> legacy "auto" (aliased to .medium) while calibrating MUST preserve live pointers and update target mean.
-    const r_same = applyModelEditsOnEntry(a, entry, &.{.{ .key = "expert_cache_bias", .value = .{ .string = "auto" } }}, &empty_locks);
+    // 1. Preset -> preset while calibrating MUST preserve live pointers and update target mean.
+    const r_same = applyModelEditsOnEntry(a, entry, &.{.{ .key = "expert_cache_bias", .value = .{ .string = "high" } }}, &empty_locks);
     try testing.expectEqual(@as(usize, 1), r_same.applied);
     try testing.expectEqual(@as(?[]const f32, prof), eng.cache_bias_per_layer);
     try testing.expectEqual(@as(?*bias_auto_mod.Calibrator, cal0), eng.bias_auto);
-    try testing.expectApproxEqAbs(@as(f32, 0.70), eng.cache_bias, 1e-6);
+    try testing.expectApproxEqAbs(@as(f32, 1.10), eng.cache_bias, 1e-6);
 
     // 2. Preset -> explicit raw float detaches and frees both profile and calibrator cleanly.
     const r_raw = applyModelEditsOnEntry(a, entry, &.{.{ .key = "expert_cache_bias", .value = .{ .float = 0.75 } }}, &empty_locks);
@@ -6418,8 +6453,9 @@ test "settings api: expert_cache_bias hot-swap rescales cached ratios across pre
         eng.cache_bias_label = "medium";
         try testing.expectEqual(@as(usize, 0), applyModelEditsOnEntry(a, entry, &.{.{ .key = "expert_cache_bias", .value = .{ .string = "max" } }}, &empty_locks).applied);
         try testing.expectEqual(@as(usize, 0), applyModelEditsOnEntry(a, entry, &.{.{ .key = "expert_cache_bias", .value = .{ .float = 0.70 } }}, &empty_locks).applied);
-        // Same layout key (medium -> legacy "auto") is still allowed live.
-        try testing.expectEqual(@as(usize, 1), applyModelEditsOnEntry(a, entry, &.{.{ .key = "expert_cache_bias", .value = .{ .string = "auto" } }}, &empty_locks).applied);
+        // Same layout key (medium -> medium) is still allowed live; medium -> auto is blocked (distinct layout key).
+        try testing.expectEqual(@as(usize, 1), applyModelEditsOnEntry(a, entry, &.{.{ .key = "expert_cache_bias", .value = .{ .string = "medium" } }}, &empty_locks).applied);
+        try testing.expectEqual(@as(usize, 0), applyModelEditsOnEntry(a, entry, &.{.{ .key = "expert_cache_bias", .value = .{ .string = "auto" } }}, &empty_locks).applied);
         // With all tiers inactive (`ram_enabled = false`, `seats_ram_enabled = false`, `disk = null`), layout change succeeds.
         entry.prefix_cache.?.ram_enabled = false;
         entry.prefix_cache.?.seats_ram_enabled = false;
@@ -6491,6 +6527,149 @@ test "settings api: expert_cache_bias hot-swap rescales cached ratios across pre
         try testing.expectEqual(@as(usize, 1), applyModelEditsOnEntry(a, entry, &.{.{ .key = "expert_cache_bias", .value = .{ .float = 0.5 } }}, &empty_locks).applied);
         try testing.expectApproxEqAbs(@as(f32, 0.5), eng.cache_bias, 1e-6);
         layers[0].spec_pen = .{ .ctx = null };
+    }
+
+    // 11. `auto` arms `bias_adaptive`, pinning disarms it, active prefix cache blocks `medium <-> auto`,
+    //     `refreshSpec` rollback restores `old_adaptive`, and `pick_tolerance > 0` / `tp.on()` suppress it.
+    {
+        cfg.model_type = "deepseek_v41";
+        cfg.expert_layout = .exl3_k4;
+        cfg.overrides.expert_cache_bias = .{ .preset = .medium };
+        xfm.config = cfg;
+        eng.cache_bias = 0.70;
+        eng.cache_bias_label = "medium";
+        eng.bias_adaptive = null;
+
+        // Arming `auto` initializes `bias_adaptive` at DSv4.1 `medium` (0.70) and rescales per-layer profile.
+        try testing.expectEqual(@as(usize, 1), applyModelEditsOnEntry(a, entry, &.{.{ .key = "expert_cache_bias", .value = .{ .string = "auto" } }}, &empty_locks).applied);
+        try testing.expect(eng.bias_adaptive != null);
+        try testing.expectApproxEqAbs(@as(f32, 0.70), eng.bias_adaptive.?.target, 1e-6);
+        try testing.expectApproxEqAbs(@as(f32, 0.70), eng.cache_bias, 1e-6);
+        try testing.expectEqualStrings("auto", eng.cache_bias_label.?);
+
+        // `warming` suppresses `finishForward` feeding; 64 real decode forwards rescale `cache_bias_per_layer`
+        // in place; `resetBiasAdaptive()` restores `target`, `cache_bias`, and `cache_bias_per_layer` to start.
+        {
+            var layers = [_]@import("expert_stream/slabs.zig").LayerState{.{
+                .cache = @import("expert_stream/cache.zig").GroupCache.empty(a),
+            }};
+            eng.layers = &layers;
+            defer eng.layers = &.{};
+            eng.forward_clock = @import("expert_stream/metrics.zig").Clock.init();
+            const prof_ptr = eng.cache_bias_per_layer.?.ptr;
+
+            eng.setWarming(true);
+            for (0..bias_auto_mod.Adaptive.adjust_every + 4) |_| {
+                eng.beginForward();
+                layers[0].stats.union_members = 10;
+                layers[0].stats.hits = 5;
+                eng.finishForward(1);
+            }
+            try testing.expectEqual(@as(u64, 0), eng.bias_adaptive.?.forwards);
+            try testing.expectApproxEqAbs(@as(f32, 0.70), eng.cache_bias, 1e-6);
+            eng.setWarming(false);
+
+            for (0..bias_auto_mod.Adaptive.adjust_every) |_| {
+                eng.beginForward();
+                layers[0].stats.union_members = 10;
+                layers[0].stats.hits = 5;
+                eng.finishForward(1);
+            }
+            const want_up: f32 = 0.70 * bias_auto_mod.Adaptive.up_mult;
+            try testing.expectEqual(@as(u64, bias_auto_mod.Adaptive.adjust_every), eng.bias_adaptive.?.forwards);
+            try testing.expectEqual(prof_ptr, eng.cache_bias_per_layer.?.ptr);
+            try testing.expectApproxEqAbs(want_up, eng.bias_adaptive.?.target, 1e-6);
+            try testing.expectApproxEqAbs(want_up, eng.cache_bias, 1e-6);
+            try testing.expectApproxEqAbs(want_up * 0.5, eng.layerBias(0), 1e-6);
+            try testing.expectApproxEqAbs(want_up * 1.5, eng.layerBias(3), 1e-6);
+
+            eng.resetBiasAdaptive();
+            try testing.expectEqual(@as(u64, 0), eng.bias_adaptive.?.forwards);
+            try testing.expectApproxEqAbs(@as(f32, 0.70), eng.bias_adaptive.?.target, 1e-6);
+            try testing.expectApproxEqAbs(@as(f32, 0.70), eng.cache_bias, 1e-6);
+            try testing.expectApproxEqAbs(@as(f32, 0.35), eng.layerBias(0), 1e-6);
+            try testing.expectApproxEqAbs(@as(f32, 1.05), eng.layerBias(3), 1e-6);
+        }
+
+        // `refreshSpec` failure rolls back `bias_adaptive` (preserving live EMA/forwards).
+        {
+            _ = eng.bias_adaptive.?.feed(1, 2);
+            try testing.expectEqual(@as(u64, 1), eng.bias_adaptive.?.forwards);
+            var layer_cache = try @import("expert_stream/cache.zig").GroupCache.init(a, 1, 8);
+            defer layer_cache.deinit();
+            var layers = [_]@import("expert_stream/slabs.zig").LayerState{.{
+                .cache = layer_cache,
+                .active = true,
+                .borrowed = false,
+                .spec_fixed = false,
+                .spec_slots = .{ .ctx = @ptrFromInt(0x1000) },
+            }};
+            eng.layers = &layers;
+            defer {
+                layers[0].spec_slots = .{ .ctx = null };
+                eng.layers = &.{};
+            }
+            var failing = testing.FailingAllocator.init(a, .{ .fail_index = 0 });
+            eng.allocator = failing.allocator();
+            const r_rb = applyModelEditsOnEntry(a, entry, &.{.{ .key = "expert_cache_bias", .value = .{ .string = "medium" } }}, &empty_locks);
+            eng.allocator = a;
+            try testing.expectEqual(@as(usize, 0), r_rb.applied);
+            try testing.expect(eng.bias_adaptive != null);
+            try testing.expectEqual(@as(u64, 1), eng.bias_adaptive.?.forwards);
+            try testing.expectApproxEqAbs(@as(f64, 0.5), eng.bias_adaptive.?.ema, 1e-12);
+            try testing.expectEqualStrings("auto", eng.cache_bias_label.?);
+        }
+
+        // Active prefix cache blocks both `auto -> medium` and `medium -> auto`.
+        {
+            entry.prefix_cache = prefix_cache_mod.HotPrefixCache.initWithMem(a, 4, 1024);
+            defer {
+                if (entry.prefix_cache) |*hc| hc.deinit();
+                entry.prefix_cache = null;
+            }
+            try testing.expectEqual(@as(usize, 0), applyModelEditsOnEntry(a, entry, &.{.{ .key = "expert_cache_bias", .value = .{ .string = "medium" } }}, &empty_locks).applied);
+            try testing.expect(eng.bias_adaptive != null);
+        }
+
+        // Pinning to `medium` (without active prefix cache) disarms `bias_adaptive`.
+        try testing.expectEqual(@as(usize, 1), applyModelEditsOnEntry(a, entry, &.{.{ .key = "expert_cache_bias", .value = .{ .string = "medium" } }}, &empty_locks).applied);
+        try testing.expect(eng.bias_adaptive == null);
+
+        // Active prefix cache blocks `medium -> auto` as well.
+        {
+            entry.prefix_cache = prefix_cache_mod.HotPrefixCache.initWithMem(a, 4, 1024);
+            defer {
+                if (entry.prefix_cache) |*hc| hc.deinit();
+                entry.prefix_cache = null;
+            }
+            try testing.expectEqual(@as(usize, 0), applyModelEditsOnEntry(a, entry, &.{.{ .key = "expert_cache_bias", .value = .{ .string = "auto" } }}, &empty_locks).applied);
+            try testing.expect(eng.bias_adaptive == null);
+        }
+
+        // `pick_tolerance > 0` suppresses `bias_adaptive`.
+        {
+            const saved_tol = expert_plan.pick_tolerance;
+            defer expert_plan.pick_tolerance = saved_tol;
+            expert_plan.pick_tolerance = 0.1;
+            try testing.expectEqual(@as(usize, 1), applyModelEditsOnEntry(a, entry, &.{.{ .key = "expert_cache_bias", .value = .{ .string = "auto" } }}, &empty_locks).applied);
+            try testing.expect(eng.bias_adaptive == null);
+        }
+
+        // Tensor parallelism (`tp.on()`) suppresses `bias_adaptive`.
+        {
+            const plan_api = @import("tensor/plan/plan_api.zig");
+            const saved_mode = plan_api.session.mode;
+            const saved_planned = tp.planned_size;
+            defer {
+                plan_api.session.mode = saved_mode;
+                tp.planned_size = saved_planned;
+            }
+            plan_api.session.mode = .dry;
+            tp.planned_size = 2;
+            try testing.expect(tp.on());
+            try testing.expectEqual(@as(usize, 1), applyModelEditsOnEntry(a, entry, &.{.{ .key = "expert_cache_bias", .value = .{ .string = "auto" } }}, &empty_locks).applied);
+            try testing.expect(eng.bias_adaptive == null);
+        }
     }
 }
 

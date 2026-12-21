@@ -442,7 +442,11 @@ pub fn planBuild(xfm: Model) !void {
     const p = m.recorded.?;
     const chunk = @min(@import("../prefill_plan.zig").widestPrefillWidth(&xfm.config), p.reach);
     _ = try dsv41_plan.regionAt(m, p, chunk);
-    try dsv41_plan.makeArenaWithBorrowBudget(m, p, dsv41_plan.aliasEngineForServing(xfm.expert_stream), .within_wide);
+    const alias_eng = if (xfm.config.tail_alias_wide_arena)
+        dsv41_plan.aliasEngineForServing(xfm.expert_stream)
+    else
+        null;
+    try dsv41_plan.makeArenaWithBorrowBudget(m, p, alias_eng, .within_wide);
     if (p.envelope_dirty) dsv41_plan.saveEnvelope(p);
     m.recorded = null;
     m.plans = p;

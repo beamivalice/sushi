@@ -642,6 +642,10 @@ pub const ModelConfig = struct {
     /// of exactly these rows and one shorter tail, and the arena is planned for it. 0 = not fixed: the chunk is chosen
     /// as before.
     static_prefill_chunk: u32 = 0,
+    /// Whether `bills.fixStaticPrefillChunk` relied on wide-arena tail-aliasing credit to fit `static_prefill_chunk`.
+    /// Defaults to `true` so direct non-ledger/test `planBuild` calls keep existing tail-alias behavior;
+    /// `fixStaticPrefillChunk` stamps `false` whenever the unaliased wide arena fits cleanly in budget (#1345).
+    tail_alias_wide_arena: bool = true,
     /// The widest chunk a prefill runs beside a decoding request, fixed with the load's chunk
     /// (`bills.fixInterleaveChunk`): how long the streams decoding wait for one chunk. 0 = a chunk keeps its width.
     interleave_prefill_chunk: u32 = 0,
@@ -1213,25 +1217,38 @@ pub const ModelConfig = struct {
     }
 
     /// The SSD prefix-cache layout discriminator for `--expert-cache-bias`: 0 where the layout does not bias picks
-    /// or bias is off, `-bias` (strictly negative, sign bit 1) for auto-calibrated presets (`low|medium|high|max`)
+    /// or bias is off, `-bias` (strictly negative, in `[-2, 0)`) for auto-calibrated presets (`low|medium|high|max`)
     /// so auto profiles live in a namespace mathematically disjoint from every legal raw float in `[0, 2]`,
-    /// otherwise `+bias` (strictly positive) for explicit raw scalar overrides.
+    /// `-(bias + 4)` (strictly below `-4`) for `auto`, whose target mean moves live and must never share
+    /// cached picks with any pinned bracket, otherwise `+bias` (strictly positive) for explicit raw overrides.
     pub fn expertCacheBiasLayoutKey(self: *const ModelConfig) f32 {
         const traits = @import("arch/config.zig").expertStream(self);
         if (!traits.cache_bias) return 0;
         const bias = self.expertCacheBias();
         if (!(bias > 0)) return 0;
-        if (traits.cache_bias_auto and self.expertCacheBiasAuto()) return -bias;
+        if (traits.cache_bias_auto) {
+            if (self.expertCacheBiasAdaptive()) return -(bias + 4.0);
+            if (self.expertCacheBiasAuto()) return -bias;
+        }
         return bias;
     }
 
     /// Whether per-layer router-gap auto calibration is active: true on arches with `traits.cache_bias_auto == true`
-    /// for every active named preset (`low|medium|high|max`; legacy `"auto"` aliases to `.medium`), false for `off`
-    /// and explicit raw float overrides (`.raw`).
+    /// for every active named preset (`low|medium|high|max|auto`), false for `off` and explicit raw float overrides (`.raw`).
     pub fn expertCacheBiasAuto(self: *const ModelConfig) bool {
         if (!@import("arch/config.zig").expertStream(self).cache_bias_auto) return false;
         return switch (self.expertCacheBiasSetting()) {
             .preset => |p| p != .off,
+            .raw => false,
+        };
+    }
+
+    /// Whether the adaptive target-mean controller runs: only the `auto` preset on arches with
+    /// `traits.cache_bias_auto == true`.
+    pub fn expertCacheBiasAdaptive(self: *const ModelConfig) bool {
+        if (!@import("arch/config.zig").expertStream(self).cache_bias_auto) return false;
+        return switch (self.expertCacheBiasSetting()) {
+            .preset => |p| p == .auto,
             .raw => false,
         };
     }

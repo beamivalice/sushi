@@ -475,3 +475,180 @@ test "calibrator: rejects invalid geometry and handles NaN/Inf/zero/subnormal ga
         try std.testing.expect(v >= 0.60 * min_ratio_mult and v <= 0.60 * max_ratio_mult);
     }
 }
+
+/// Adaptive target-mean controller for `--expert-cache-bias auto` (`--expert-cache-bias` on streamed packs).
+///
+/// A fixed preset pins one aggressiveness for every workload, but the right one depends on the live cache hit
+/// rate: too low and decode stalls on SSD misses the cache could have covered, too high and the biased router
+/// flips real picks for nothing. The controller watches the decode-width hit rate and walks the target mean
+/// inside `[start * 0.5, start * 2]` (relative bounds stay arch-agnostic), raising it on miss pressure and
+/// probing back down when the cache is nearly always hit so quality headroom returns. Adjustments are spaced
+/// by `adjust_every` eligible forwards so a bursty phase cannot oscillate the profile.
+pub const Adaptive = struct {
+    /// Configured starting target mean restored by `reset()`.
+    start: f32,
+    /// Current target mean the per-layer profile is scaled to.
+    target: f32,
+    /// Never below `start * floor_mult`.
+    floor: f32,
+    /// Never above `start * ceiling_mult`.
+    ceiling: f32,
+    /// Decode-width hit-rate EMA, `-1` until the first feed.
+    ema: f64 = -1,
+    /// Eligible forwards fed so far.
+    forwards: u64 = 0,
+    /// Forwards since the last applied adjustment.
+    since_adjust: u64 = 0,
+
+    /// EMA decay: `ema += (rate - ema) / 2^ema_shift` per eligible forward (~32-forward window).
+    pub const ema_shift = 5;
+    /// Minimum eligible forwards between two adjustments.
+    pub const adjust_every = 64;
+    /// Below this hit-rate EMA the target rises (miss pressure).
+    pub const band_lo = 0.97;
+    /// Above this hit-rate EMA the target eases (quality headroom returns).
+    pub const band_hi = 0.99;
+    /// Step multipliers per adjustment.
+    pub const up_mult = 1.25;
+    pub const down_mult = 0.875;
+    /// Bounds relative to the starting target (see the struct docs).
+    pub const floor_mult = 0.5;
+    pub const ceiling_mult = 2.0;
+
+    pub fn init(start: f32) Adaptive {
+        const t = if (start > 0 and std.math.isFinite(start)) start else 0;
+        return .{ .start = t, .target = t, .floor = t * floor_mult, .ceiling = t * ceiling_mult };
+    }
+
+    /// Restores the configured starting target and clears the EMA and counters: restart learning after
+    /// synthetic traffic (warmup) whose hit rates would otherwise skew the first adjustments.
+    pub fn reset(self: *Adaptive) void {
+        self.target = self.start;
+        self.ema = -1;
+        self.forwards = 0;
+        self.since_adjust = 0;
+    }
+
+    /// Feeds one decode-width forward's hit accounting; returns the new target when an adjustment fires,
+    /// null otherwise. Forwards with zero lookups do not move the EMA or the counters.
+    pub fn feed(self: *Adaptive, hits: u64, total: u64) ?f32 {
+        if (total == 0 or hits > total) return null;
+        const rate = @as(f64, @floatFromInt(hits)) / @as(f64, @floatFromInt(total));
+        // Seed as the cumulative mean of the first `1 << ema_shift` samples so one lucky or unlucky
+        // first forward cannot pin the EMA far from the load's real hit rate; then decay as an EMA.
+        const sample = self.forwards +| 1;
+        const div: f64 = @floatFromInt(if (sample < (1 << ema_shift)) sample else 1 << ema_shift);
+        if (self.ema < 0) {
+            self.ema = rate;
+        } else {
+            self.ema += (rate - self.ema) / div;
+        }
+        self.forwards += 1;
+        self.since_adjust += 1;
+        if (self.since_adjust < adjust_every) return null;
+        var next = self.target;
+        if (self.ema < band_lo) {
+            next = @min(self.target * up_mult, self.ceiling);
+        } else if (self.ema > band_hi) {
+            next = @max(self.target * down_mult, self.floor);
+        }
+        if (!std.math.isFinite(next)) return null;
+        // Mid-band or clamped at a bound: keep the cooldown armed (saturate, never reset) so a later
+        // band exit adjusts promptly; an absolute delta floor would strand small targets off their bounds.
+        if (next == self.target) {
+            self.since_adjust = adjust_every;
+            return null;
+        }
+        self.target = next;
+        self.since_adjust = 0;
+        return next;
+    }
+};
+
+test "adaptive: hit-rate EMA walks the target inside relative bounds and never oscillates early" {
+    var ad = Adaptive.init(0.70);
+    try std.testing.expectEqual(@as(f32, 0.35), ad.floor);
+    try std.testing.expectEqual(@as(f32, 1.4), ad.ceiling);
+    // Miss pressure: ~50% hits raises the target by up_mult every adjust_every forwards until the ceiling.
+    var fed: u64 = 0;
+    var last: f32 = ad.target;
+    while (ad.target < ad.ceiling and fed < 10000) : (fed += 1) {
+        if (ad.feed(1, 2)) |t| {
+            try std.testing.expect(t > last);
+            try std.testing.expect(t <= ad.ceiling);
+            last = t;
+            try std.testing.expectEqual(@as(u64, 0), ad.since_adjust);
+        } else {
+            try std.testing.expect(ad.since_adjust <= Adaptive.adjust_every);
+        }
+    }
+    try std.testing.expectEqual(ad.ceiling, ad.target);
+    // Near-perfect hits ease the target back down to the floor and clamp there.
+    fed = 0;
+    while (ad.target > ad.floor and fed < 10000) : (fed += 1) {
+        if (ad.feed(199, 200)) |t| {
+            try std.testing.expect(t < ad.ceiling);
+            try std.testing.expect(t >= ad.floor);
+        }
+    }
+    try std.testing.expectEqual(ad.floor, ad.target);
+    // Degenerate input never moves anything: zero lookups, hits above total.
+    const before = ad.target;
+    _ = ad.feed(0, 0);
+    _ = ad.feed(3, 2);
+    try std.testing.expectEqual(before, ad.target);
+    // Mid-band hit rate holds the target steady.
+    fed = 0;
+    while (fed < Adaptive.adjust_every * 3) : (fed += 1) {
+        try std.testing.expect(ad.feed(98, 100) == null);
+    }
+    try std.testing.expectEqual(ad.floor, ad.target);
+    // A zero start is inert instead of poisoning the profile.
+    var dead = Adaptive.init(0);
+    try std.testing.expect(dead.feed(1, 2) == null or dead.target == 0);
+}
+
+test "adaptive: small starts reach the floor, the EMA seeds as a cumulative mean, cooldown saturates" {
+    // A small target still walks down to its floor in bound-sized steps.
+    var small = Adaptive.init(0.15);
+    var fed: u64 = 0;
+    while (small.target > small.floor and fed < 10000) : (fed += 1) {
+        _ = small.feed(199, 200);
+    }
+    try std.testing.expectEqual(small.floor, small.target);
+
+    // The second sample averages with the first instead of being discounted by the full EMA window.
+    var seed = Adaptive.init(0.70);
+    _ = seed.feed(1, 2);
+    try std.testing.expectApproxEqAbs(@as(f64, 0.5), seed.ema, 1e-12);
+    _ = seed.feed(1, 1);
+    try std.testing.expectApproxEqAbs(@as(f64, 0.75), seed.ema, 1e-12);
+
+    // Mid-band stretches starting from an interior target (0.70, not at a bound) hold the target steady
+    // and saturate the cooldown instead of resetting it.
+    var cool = Adaptive.init(0.70);
+    var i: u64 = 0;
+    while (i < Adaptive.adjust_every * 3) : (i += 1) {
+        try std.testing.expect(cool.feed(98, 100) == null);
+    }
+    try std.testing.expectEqual(@as(f32, 0.70), cool.target);
+    try std.testing.expectEqual(@as(u64, Adaptive.adjust_every), cool.since_adjust);
+
+    // A zero start remains inert even well past adjust_every forwards.
+    var dead = Adaptive.init(0);
+    for (0..Adaptive.adjust_every * 2) |_| {
+        try std.testing.expect(dead.feed(1, 2) == null);
+        try std.testing.expectEqual(@as(f32, 0), dead.target);
+    }
+
+    // `reset()` restores the configured start target alongside clearing EMA and counters.
+    var walked = Adaptive.init(0.70);
+    for (0..Adaptive.adjust_every) |_| _ = walked.feed(1, 2);
+    try std.testing.expect(walked.target > 0.70);
+    try std.testing.expect(walked.forwards == Adaptive.adjust_every);
+    walked.reset();
+    try std.testing.expectEqual(@as(f32, 0.70), walked.target);
+    try std.testing.expectEqual(@as(f64, -1), walked.ema);
+    try std.testing.expectEqual(@as(u64, 0), walked.forwards);
+    try std.testing.expectEqual(@as(u64, 0), walked.since_adjust);
+}

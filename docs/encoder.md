@@ -253,11 +253,15 @@ copy-on-write on the same volume (`CloneFailed` across volumes) and stamping `vi
 - **`bento vision-mistral5 --model <pack-dir> [--workers N]`**: repacks vision matrices to FAST8 in place.
 - **`bento pack-mistral5-stq --model <source> --out <dir> --capture <calib-dir>`**: packs `mistral5_stq_v1` with
   FAST6-G1 trunk/embed/output, FAST8 vision, and PAIR1 experts (`--target-bpw 2.00..4.00`, default `2.00`;
-  `--w1-bonus 0..2.5` in `0.25` steps, default `0.5`; `--scrub-floor auto|on|off`, default `auto` enables layer dead-channel
-  floors for Flash 2.40 only: `>=50%` dead -> highest rate, `25%..<50%` -> second highest, returning `OverBudget` if
-  minima cannot fit; `--workers`, `--resume`). For Flash at `--target-bpw 2.4`, the 36 trunk MoE banks use mean rates
-  2/2.25/2.625/3 bpw (default W1/W2 split `36/28`, `40/32`, `46/38`, `52/44`) under a 120 GB cap (including padded
-  channels, signs, dense weights, metadata, and the 2 bpw MTP bank).
+  `--rates <bpw,...>` 2–21 strictly increasing PAIR1 grid values in `1.5..4.0` at `0.125` steps;
+  `--floor-max-frac 0..1`, default `0.30`; `--w1-bonus 0..2.5` in `0.25` steps, default `0.5`, splitting W1/W2 on the
+  full PAIR1 grid for both Nano and Flash while preserving each expert's mean rate; `--scrub-floor auto|on|off`,
+  default `auto` enables layer dead-channel floors for Flash 2.40 only: `>=50%` dead -> highest rate, `25%..<50%` ->
+  second highest, returning `OverBudget` if minima cannot fit; `--workers`, `--resume`). Resume markers (`.mistral5-stq`,
+  published after planning succeeds) and portable shard provenance hash the effective rate palette, `scrub_floor`, and
+  `floor_max_frac`. For Flash at `--target-bpw 2.4`, the 36 trunk MoE banks use mean rates 2/2.25/2.625/3 bpw (default
+  W1/W2 split `36/28`, `40/32`, `46/38`, `52/44`) under a 120 GB cap (including padded channels, signs, dense weights,
+  metadata, and the 2 bpw MTP bank).
   - **Multi-host layer-range sharding (`--layer-range <start>..<end>` or `<n>`, 1-based inclusive, MTP = layer `N`):**
     computes the full deterministic plan and exact `consolidated-000NN.safetensors` indices without writing non-expert
     shards, `params.json`, or the index, and records `.mistral5-stq-metrics.jsonl` (W1/W2 HMSE and clamped `sqrelu`
@@ -287,11 +291,13 @@ bento tune --mode write --pack pack --work work --which auto --out tuned
 
 - **Modes:** `preflight` (checks geometry and shard rewrites), `probe` (sweeps cotangent targets `2^16..1` in 4-bit
   steps), `run` (default; holds out last `--val-windows`; skips nonfinite units and halves `--cotangent-target`;
-  exports if `--out` given), and `write` (exports and verifies a new pack; `--which auto|best|final|best-scored`).
+  exports if `--out` given), and `write` (exports and verifies a new pack; `--which auto|best|final|best-scored|eigen-swa`).
   Add `--json-out FILE` for machine-readable output.
 - **Parameter groups (`--groups`, default `ebn`):** `e` experts (`--lr`), `b` trunk banks (`--trunk-lr`), `n` norms and
   sinks / `h` mixes (`--norm-lr`), `g` group scales (`--group-scale-lr`), `r` routers (`--router-lr`), with
-  `--weight-decay`, `--lr-schedule cosine|constant`, `--coverage-stride`, `--min-expert-tokens`, `--soft-coverage-tau`,
+  `--weight-decay`, `--lr-schedule cosine|constant`, `--eigen-swa` (opt-in AdamW curvature-conditioned trailing-EMA
+  candidate saved as `work/eigen-swa.safetensors`, scored on `--val-windows`, and promoted for `--which auto` when it
+  beats `best`), `--coverage-stride`, `--min-expert-tokens`, `--soft-coverage-tau`,
   `--batch-tokens`, `--eval-batch-tokens`, `--head-chunk`, `--seed`, `--epochs`, `--max-steps`, `--evals-per-epoch`.
 - **Resume & safety:** rerun the same command (`work/run.json` binds inputs and policy; checkpoints at evals, epoch
   boundaries, and `--checkpoint-every N`). Creating `work/PAUSE` or dropping free+inactive RAM below `--min-free-gb`
