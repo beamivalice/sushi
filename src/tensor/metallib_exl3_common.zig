@@ -528,6 +528,11 @@ pub fn buildCodecHeader(a: std.mem.Allocator, opts: CodecHeaderOpts) ![]u8 {
     try raw.appendSlice(a, kernel_src.HELPERS_TAIL[0..tpl_cut]);
     try raw.appendSlice(a, kernel_src.HELPERS_TAIL[win_at..]);
     try raw.appendSlice(a, FC_LANE_HELPERS);
+    if (opts.mixed_rate) {
+        try raw.appendSlice(a, kernel_src.P1_4GRP_TEMPLATE_HELPERS);
+    } else {
+        try raw.appendSlice(a, FC_P1_4GRP_HELPERS);
+    }
 
     if (opts.secondary) {
         const base = try raw.toOwnedSlice(a);
@@ -544,7 +549,10 @@ pub const FC_LANE_HELPERS: []const u8 =
     \\  return uint(((ulong(early) << 32u) | ulong(late)) >> s);
     \\}
     \\__attribute__((always_inline)) static inline bool exl3_use_p2(uint N) {
-    \\  return EXL3_LANE_FIRST == 1u && N >= 24u && N <= 48u;
+    \\  return EXL3_LANE_FIRST == 1u && N >= 24u && N <= 44u && N != 32u;
+    \\}
+    \\__attribute__((always_inline)) static inline bool exl3_use_p1_4grp(uint N) {
+    \\  return EXL3_LANE_FIRST == 1u && EXL3_WIDTH_N(N) == 16u && N >= 24u && N <= 64u && (N & 1u) == 0u;
     \\}
     \\__attribute__((always_inline)) static inline uint2 exl3_p2_load_fc(uint N, const device uint *words, uint lane) {
     \\  const uint W = N / 2u;
@@ -567,11 +575,23 @@ pub const FC_LANE_HELPERS: []const u8 =
     \\  const bool full = (shf + EXL3_WIDTH_N(N) > 32u + low);
     \\  if (full) {
     \\    const uint prior = simd_shuffle_rotate_up(w0, 1u);
-    \\    return uint3(w0, prior >> (32u - W), 0u);
+    \\    return uint3(w0, prior >> ((32u - W) & 31u), 0u);
     \\  }
     \\  return uint3(w0, b >> s, 0u);
     \\}
     \\__attribute__((always_inline)) static inline uint3 exl3_lane_fc(uint N, const device uint *words, uint lane) {
+    \\  if (EXL3_LANE_FIRST == 1u) {
+    \\    if (N == 32u) {
+    \\      const uint a = ((const device ushort *)words)[lane ^ 1u];
+    \\      return uint3((simd_shuffle_rotate_up(a, 1u) << 16u) | a, 0u, 0u);
+    \\    }
+    \\    if (N == 64u) {
+    \\      return uint3(words[lane], words[(lane + 31u) & 31u], 0u);
+    \\    }
+    \\    if (exl3_use_p2(N)) {
+    \\      return exl3_p2_finish_fc(N, exl3_p2_load_fc(N, words, lane), lane);
+    \\    }
+    \\  }
     \\  const uint W = N / 2u;
     \\  const uint low = W & (0u - W);
     \\  const uint end = W * lane + W;
@@ -613,6 +633,9 @@ pub const FC_LANE_HELPERS: []const u8 =
     \\}
     \\__attribute__((always_inline)) static inline uint exl3_lane_word_fc(uint N, uint3 bits, uint sh) {
     \\  if (EXL3_LANE_FIRST == 1u) {
+    \\    if (EXL3_WIDTH_N(N) == 16u && __builtin_constant_p(sh) && sh <= 16u) {
+    \\      return sh == 0u ? (bits.x & 0xFFFFu) : (sh == 16u ? (bits.x >> 16u) : extract_bits(bits.x, sh, 16u));
+    \\    }
     \\    return (sh <= 32u - EXL3_WIDTH_N(N)) ? (bits.x >> sh) : uint(as_type<ulong>(uint2(bits.x, bits.y)) >> sh);
     \\  }
     \\  return (sh <= 32u - EXL3_WIDTH_N(N)) ? (bits.x >> sh)
@@ -622,6 +645,9 @@ pub const FC_LANE_HELPERS: []const u8 =
     \\}
     \\
 ;
+
+/// Function-constant PAIR1 4-group (`G1..G4`) helpers for single-rate `fc_nhw` kernels where `N` is an FC.
+pub const FC_P1_4GRP_HELPERS: []const u8 = kernel_src.p14grpHelpers(true);
 
 /// Function-constant `simdgroup_matrix` fragment reader (`smat_group_fc`) with structural leaf arms.
 pub const FC_SMAT_FRAGS: []const u8 =
@@ -1168,6 +1194,7 @@ pub fn fcLaneRewrites(a: std.mem.Allocator, base: []u8) ![]u8 {
     s = try replaceOptAlloc(a, s, "exl3_p2_load<N>(", "exl3_p2_load_fc(N, ");
     s = try replaceOptAlloc(a, s, "exl3_p2_finish<N>(", "exl3_p2_finish_fc(N, ");
     s = try replaceOptAlloc(a, s, "if constexpr (exl3_use_p2(N))", "if (exl3_use_p2(N))");
+    s = try replaceOptAlloc(a, s, "if constexpr (exl3_use_p1_4grp(N))", "if (exl3_use_p1_4grp(N))");
     s = try replaceOptAlloc(a, s, "exl3_lane_word(", "exl3_lane_word_fc(N, ");
     return s;
 }
@@ -1181,6 +1208,17 @@ pub fn fcSingleRateNhw(a: std.mem.Allocator, base: []const u8) ![]u8 {
     s = try replaceOptAlloc(a, s, "constexpr uint PACKED_W = N / 2u;", "const uint PACKED_W = N / 2u;");
     s = try replaceOptAlloc(a, s, "constexpr uint sh[8] = ", "const uint sh[8] = ");
     s = try fcLaneRewrites(a, s);
+    inline for (.{
+        .{ "exl3_p1_load<N>(", "exl3_p1_load_fc(N, " },
+        .{ "exl3_p1_decode4<N>(", "exl3_p1_decode4_fc(N, " },
+        .{ "exl3_p1_stream_mac8<N, true>(", "exl3_p1_stream_mac8_fc<true>(N, " },
+        .{ "exl3_p1_stream_mac8<N, false>(", "exl3_p1_stream_mac8_fc<false>(N, " },
+        .{ "exl3_p1_stream_mac8<N>(", "exl3_p1_stream_mac8_fc<false>(N, " },
+        .{ "exl3_p1_pi_mac8<N, true>(", "exl3_p1_pi_mac8_fc<true>(N, " },
+        .{ "exl3_p1_pi_mac8<N, false>(", "exl3_p1_pi_mac8_fc<false>(N, " },
+        .{ "exl3_p1_pi_mac8<N>(", "exl3_p1_pi_mac8_fc<false>(N, " },
+        .{ "exl3_p1_decode_w4<N>(", "exl3_p1_decode_w4_fc(N, " },
+    }) |p| s = try replaceOptAlloc(a, s, p[0], p[1]);
     s = try replaceOptAlloc(a, s, "smat_group<N>(", "smat_group_fc<false>(N, ");
     s = try replaceOptAlloc(a, s, "nax_wfrag_k<N, true>(", "nax_wfrag_fc<true>(N, ");
     s = try replaceOptAlloc(a, s, "nax_wfrag_k<N>(", "nax_wfrag_fc<false>(N, ");
