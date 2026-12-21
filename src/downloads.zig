@@ -1060,6 +1060,11 @@ test "downloads: a pack row carries the tier verdict, the recommended pack and i
         const nano2 = try row(arena, .{ .repo = "beamster/NemoChonk-Nano-95B-A7B-Preview-Sushi-STQ-2bpw", .size = 1 }, 32);
         try testing.expect(nano2.streams_experts and nano2.fits.? and nano2.recommended and nano2.tier_gb.? == 32);
         try testing.expectEqualStrings("nemochonk-nano", nano2.name);
+        const nano2_48 = try row(arena, .{ .repo = "beamster/NemoChonk-Nano-95B-A7B-Preview-Sushi-STQ-2bpw", .size = 1 }, 48);
+        try testing.expect(nano2_48.fits.? and !nano2_48.recommended);
+        const nano275 = try row(arena, .{ .repo = "beamster/NemoChonk-Nano-95B-A7B-Preview-Sushi-STQ-2.75bpw", .size = 1 }, 48);
+        try testing.expect(nano275.streams_experts and nano275.fits.? and nano275.recommended and nano275.tier_gb.? == 48);
+        try testing.expectEqualStrings("nemochonk-nano", nano275.name);
         const nano = try row(arena, .{ .repo = "beamster/NemoChonk-Nano-95B-A7B-Preview-Sushi", .size = 1 }, 64);
         try testing.expect(nano.streams_experts and nano.fits.? and nano.recommended and nano.tier_gb.? == 64);
         try testing.expectEqualStrings("nemochonk-nano", nano.name);

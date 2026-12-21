@@ -34,6 +34,7 @@ pub const packs = struct {
     pub const product = "Mistral 5";
     pub const aliases = [_]ac.Alias{
         .{ .name = "nemochonk-nano", .tag = "2bpw", .repo = "beamster/NemoChonk-Nano-95B-A7B-Preview-Sushi-STQ-2bpw", .is_default = false, .tier_gb = 32, .recommend_gb = 32, .streams_experts = true },
+        .{ .name = "nemochonk-nano", .tag = "2.75bpw", .repo = "beamster/NemoChonk-Nano-95B-A7B-Preview-Sushi-STQ-2.75bpw", .is_default = false, .tier_gb = 48, .recommend_gb = 48, .streams_experts = true },
         .{ .name = "nemochonk-nano", .tag = "lossless", .repo = "beamster/NemoChonk-Nano-95B-A7B-Preview-Sushi", .is_default = true, .tier_gb = 64, .recommend_gb = 64, .streams_experts = true },
         .{ .name = "nemochonk-flash", .tag = "2.4bpw", .repo = "beamster/NemoChonk-Flash-422B-A24B-Preview-Sushi-STQ-2.4bpw", .is_default = false, .tier_gb = 128, .recommend_gb = 128, .streams_experts = true },
         .{ .name = "nemochonk-flash", .tag = "lossless", .repo = "beamster/NemoChonk-Flash-422B-A24B-Preview-Sushi", .is_default = true, .tier_gb = 128, .recommend_gb = 256, .streams_experts = true },

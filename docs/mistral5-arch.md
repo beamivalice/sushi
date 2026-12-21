@@ -11,6 +11,7 @@ Index: [AGENTS.md](../AGENTS.md#docs-index). Related: [pack-format](pack-format.
 - **Registry (`src/arch/registry.zig`):** `mistral5`, `model_types = { "mistral5", "mistral_large5" }`, `gate_rank = 6`, `guest = true`, `metallib = src/mistral5/metallib.zig`, `config = src/mistral5/mistral5_config.zig`.
 - **Published Pack Aliases (`src/mistral5/arch.zig`):**
   - `nemochonk-nano:2bpw` — `beamster/NemoChonk-Nano-95B-A7B-Preview-Sushi-STQ-2bpw` (`32 GB` tier/rec, streamed)
+  - `nemochonk-nano:2.75bpw` — `beamster/NemoChonk-Nano-95B-A7B-Preview-Sushi-STQ-2.75bpw` (`48 GB` tier/rec, streamed)
   - `nemochonk-nano:lossless` *(default)* — `beamster/NemoChonk-Nano-95B-A7B-Preview-Sushi` (`64 GB` tier/rec, streamed)
   - `nemochonk-flash:2.4bpw` — `beamster/NemoChonk-Flash-422B-A24B-Preview-Sushi-STQ-2.4bpw` (`128 GB` tier/rec, streamed)
   - `nemochonk-flash:lossless` *(default)* — `beamster/NemoChonk-Flash-422B-A24B-Preview-Sushi` (`128 GB` tier / `256 GB` rec, streamed)
@@ -74,7 +75,7 @@ Mistral 5 checkpoints use consolidated Megatron-style sublayer indexing (`params
 |---|---|---|---|---|
 | Raw upstream | `mxfp4` (dense) | `mxfp8` (Nano) / `bf16` (Flash) | `bf16` | `bf16` |
 | `mistral5_lossless_v1` (`lossless`) | `mxfp4` (ragged) | `fast6_g1` (default) or `fast8` | `fast8` (default), `bf16`, or `fast6_g1` | `fast8` (`bento` default) or `bf16` (omitted-field fallback) |
-| `mistral5_stq_v1` (`2bpw`/`2.4bpw`) | `pair1` (W16 `pair_major`) | `fast6_g1` (default) or `fast8` | `fast8` (default), `bf16`, or `fast6_g1` | `fast8` (`bento` default) or `bf16` (omitted-field fallback) |
+| `mistral5_stq_v1` (`2bpw`/`2.75bpw`/`2.4bpw`) | `pair1` (W16 `pair_major`) | `fast6_g1` (default) or `fast8` | `fast8` (default), `bf16`, or `fast6_g1` | `fast8` (`bento` default) or `bf16` (omitted-field fallback) |
 
 - `FAST6-G1` packs weights as INT32 + F32 scales (`fast6_dense.zig`), supports shared multi-projection dispatch (`fast6.linearShared`), fused H128 rotation / pre-quantization in `mistral5_forward.zig`, single-pass multi-row greedy head `sushi_fast6_g1_greedy_multi` (`BM_V = 2..8`, 131k/262k vocab), `sg8x8` `splits = 8` + TG LUT, and `regnax16`/`regnax32` `uint2` + `SPLITS = 4`. When `shared` and `shortcut` alias the same unrotated `.fast6_g1`/`.fast8` tensor (Flash MTP), `canShareExpertInput` deduplicates `rotateA16Rows`/`quantizeRowsG1` via `projections()`.
 - `FAST8` stores INT8 weights + F16 per-128 scales (`fast8_dense.zig`), with wide W8A16 GEMV (`BM_V = 1..8`, `NR in {1, 2, 4}`), single-pass multi-row greedy head `sushi_fast8_greedy_rows` (`BM_V = 2..8`, `NR in {2, 4}`; `greedyVerifyEligible` supports `1..8` rows on `fast8` and `1` row on `fast6_g1`), 16B `uint4` `rotate_a16`, and load-time `warmFast8Pipelines`. Vision `fast8` quantizes all `213` eligible 2D matrices (`3.34 GiB -> 1.70 GiB` Nano; `3.39 GiB -> 1.72 GiB` Flash).

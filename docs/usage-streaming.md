@@ -9,7 +9,7 @@ This page answers two questions: which pack suits your Mac, and when to stream a
 | 16 GB | Qwen4-35B-A3B STQ-2.25bpw (streamed) | |
 | 24 GB | Qwen4-35B-A3B STQ-3bpw | Qwen4-35B-A3B STQ-2.25bpw (resident, 425k context in 20 GiB `--no-vision`) |
 | 32 GB | **Qwen4-35B-A3B STQ-4bpw**, NemoChonk-Nano STQ-2bpw (streamed) | Qwen3.8 STQ-2bpw (streamed) |
-| 48 GB | Qwen3.8 STQ-2bpw, NemoChonk-Nano STQ-2bpw (resident) | Qwen4-35B-A3B STQ-4bpw (1M context); Hy4 STQ-2.25bpw (streamed) |
+| 48 GB | Qwen3.8 STQ-2bpw, **NemoChonk-Nano STQ-2.75bpw** (resident w/ wired limit, or streamed) | NemoChonk-Nano STQ-2bpw (resident stock); Qwen4-35B-A3B STQ-4bpw (1M context); Hy4 STQ-2.25bpw (streamed) |
 | 64 GB | **Qwen3.8 STQ-2.75bpw**, Hy4 STQ-2.25bpw, NemoChonk-Nano (`:lossless`) | Qwen3.8 STQ-4bpw (streamed, ~half speed); DeepSeek STQ-1.75bpw / 2.7bpw (streamed, [guide](dsv41-64gb-mac.md)) |
 | 96 GB | Qwen3.8 STQ-4bpw, GLM 2bpw, Hy4 STQ-4bpw, DeepSeek STQ-1.75bpw (streamed) | DeepSeek STQ-2.7bpw with `--expert-cache-bias` ([guide](dsv41-64gb-mac.md)) |
 | 128 GB | Any pack: GLM 2.4bpw, Hy4 STQ-4bpw, DeepSeek STQ-1.75bpw (streamed), **NemoChonk-Flash STQ-2.4bpw** (streamed, ~39 tok/s) | NemoChonk-Flash (`:lossless`, streamed) |
