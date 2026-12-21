@@ -185,7 +185,7 @@ per layer (from `expert_usage.json`) are never read, billed, cached, or picked (
 
 Both `qwen4_exp` and `qwen4_moe` support Cooler-native looped reasoning (`qwen4_flags.supports_loop = true`) for
 adapter bundles (`loop_adapter_mlx.json` + `loop_adapter_mlx.safetensors`, `format == "mlx_serve_looped_qwen4_exp_v1"`,
-plus optional `folded_trunk.safetensors` of format `sushi-qwen4-loop-folded-trunk-v1`, bypassed when `SUSHI_LOOP_LIVE`
+plus optional `folded_trunk.safetensors` of format `sushi-qwen4-loop-folded-trunk-v1` (bound to the checkpoint via unquantized `{attn,mlp}_hyper_connection.block_inject_weight.weight` anchor SHA-256 `v2`, invariant across `pack_revision`, BF16/STQ prefixes, and bitwidths, with legacy `v1` compatibility), bypassed when `SUSHI_LOOP_LIVE`
 is set). An adapter at `<model-dir>/loop/` is auto-discovered when `--loop` or per-model `loop: true` is set, or
 selected via `--loop <dir>` / `--loop-depth <T>`. Inactive or `depth == 1` takes a zero-overhead bit-exact stock bypass
 (`0 B` extra state, unchanged static bills).

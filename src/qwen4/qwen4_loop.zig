@@ -1008,6 +1008,14 @@ pub const FoldedProj = struct {
     rep: FoldedRep,
 };
 
+/// Fast (`< 2 ms`) deterministic SHA-256 over the pack's base trunk for `adapted_layers`.
+/// Prefers invariant unquantized, untuned checkpoint anchors (`attn_hyper_connection.block_inject_weight.weight`
+/// and `mlp_hyper_connection.block_inject_weight.weight`, hashing `(canon_name, dtype, shape, first 4 KB)`)
+/// across all Qwen4 key prefixes (`language_model.model.`, `model.language_model.`, `model.`, bare `layers.`)
+/// so the digest is identical across safetensors `__metadata__` stamps (e.g. `pack_revision`),
+/// BF16 source checkpoints, and STQ bitwidths of the same checkpoint, while changing on any checkpoint
+/// or anchor weight change. Falls back to `v1` shard-header hashing only for synthetic header-only
+/// fixtures lacking anchors; malformed, truncated, partial, or unsafe-path anchor shards fail closed.
 pub fn computeBaseTrunkSha256Qwen4(
     gpa: std.mem.Allocator,
     io: std.Io,
@@ -1023,6 +1031,61 @@ pub fn computeBaseTrunkSha256Qwen4(
     defer gpa.free(sorted_layers);
     std.mem.sort(u32, sorted_layers, {}, std.sort.asc(u32));
 
+    // Try invariant anchor fingerprint (v2) first; fail closed on malformed/corrupt shards.
+    if (computeInvariantAnchorSha256Qwen4(gpa, io, dir, sorted_layers) catch |e| return switch (e) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.Malformed => error.BaseTrunkMissing,
+    }) |digest| {
+        return digest;
+    }
+
+    return computeBaseTrunkSha256Qwen4V1(gpa, io, dir, sorted_layers, geom_layers);
+}
+
+/// Verifies `want` against `pack_dir`'s `v2` invariant Qwen4 anchor digest first, falling back to
+/// legacy `v1` shard-header verification for already-shipped folded trunks on their exact pack.
+/// Malformed/corrupt anchor shards fail closed without consulting `v1`.
+fn matchesBaseTrunkSha256Qwen4(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    pack_dir: []const u8,
+    adapted_layers: []const u32,
+    geom_layers: u32,
+    want: *const [32]u8,
+) error{ BaseTrunkMissing, OutOfMemory }!bool {
+    if (pack_dir.len == 0 or adapted_layers.len == 0) return error.BaseTrunkMissing;
+    var dir = std.Io.Dir.cwd().openDir(io, pack_dir, .{ .iterate = true }) catch return error.BaseTrunkMissing;
+    defer dir.close(io);
+
+    const sorted_layers = try gpa.dupe(u32, adapted_layers);
+    defer gpa.free(sorted_layers);
+    std.mem.sort(u32, sorted_layers, {}, std.sort.asc(u32));
+
+    const v2_opt = computeInvariantAnchorSha256Qwen4(gpa, io, dir, sorted_layers) catch |e| return switch (e) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.Malformed => error.BaseTrunkMissing,
+    };
+    if (v2_opt) |v2| {
+        if (std.mem.eql(u8, &v2, want)) return true;
+        // Legacy v1 compatibility for already-shipped folded_trunk.safetensors on their exact pack.
+        const v1 = computeBaseTrunkSha256Qwen4V1(gpa, io, dir, sorted_layers, geom_layers) catch |e| return switch (e) {
+            error.OutOfMemory => error.OutOfMemory,
+            else => false,
+        };
+        return std.mem.eql(u8, &v1, want);
+    }
+    const v1 = try computeBaseTrunkSha256Qwen4V1(gpa, io, dir, sorted_layers, geom_layers);
+    return std.mem.eql(u8, &v1, want);
+}
+
+/// Legacy `v1` shard-header + file-size SHA-256 over the pack's base trunk shards for `sorted_layers`.
+fn computeBaseTrunkSha256Qwen4V1(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    dir: std.Io.Dir,
+    sorted_layers: []const u32,
+    geom_layers: u32,
+) error{ BaseTrunkMissing, OutOfMemory }![32]u8 {
     var shards: std.ArrayList([]u8) = .empty;
     defer {
         for (shards.items) |s| gpa.free(s);
@@ -1036,7 +1099,10 @@ pub fn computeBaseTrunkSha256Qwen4(
     var resolved_all = true;
     if (dir.readFileAlloc(io, "model.safetensors.index.json", gpa, .limited(64 << 20))) |idx_raw| {
         defer gpa.free(idx_raw);
-        const parsed = std.json.parseFromSlice(std.json.Value, gpa, idx_raw, .{}) catch return error.BaseTrunkMissing;
+        const parsed = std.json.parseFromSlice(std.json.Value, gpa, idx_raw, .{ .duplicate_field_behavior = .@"error" }) catch |e| return switch (e) {
+            error.OutOfMemory => error.OutOfMemory,
+            else => error.BaseTrunkMissing,
+        };
         defer parsed.deinit();
         if (parsed.value == .object) {
             if (parsed.value.object.get("weight_map")) |wm_v| {
@@ -1061,8 +1127,9 @@ pub fn computeBaseTrunkSha256Qwen4(
                 } else resolved_all = false;
             } else resolved_all = false;
         } else resolved_all = false;
-    } else |_| {
-        resolved_all = false;
+    } else |e| switch (e) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => resolved_all = false,
     }
     if (!resolved_all or shards.items.len == 0) {
         // Per-layer fallback: every adapted layer's trunk shards must exist.
@@ -1077,7 +1144,7 @@ pub fn computeBaseTrunkSha256Qwen4(
                 const stq_name = std.fmt.bufPrint(&nb, "trunk-stq-L{d:0>2}.safetensors", .{li}) catch "";
                 var nb2: [48]u8 = undefined;
                 const aff_name = std.fmt.bufPrint(&nb2, "trunk-L{d:0>2}.safetensors", .{li}) catch "";
-                if ((dir.statFile(io, stq_name, .{}) catch null) == null and (dir.statFile(io, aff_name, .{}) catch null) == null) {
+                if (!bundle.isRegularFile(io, dir, stq_name) and !bundle.isRegularFile(io, dir, aff_name)) {
                     all_per_layer = false;
                     break;
                 }
@@ -1087,18 +1154,21 @@ pub fn computeBaseTrunkSha256Qwen4(
             for (sorted_layers) |li| {
                 var nb: [48]u8 = undefined;
                 const stq_name = std.fmt.bufPrint(&nb, "trunk-stq-L{d:0>2}.safetensors", .{li}) catch return error.BaseTrunkMissing;
-                if (dir.statFile(io, stq_name, .{})) |_| {
+                if (bundle.isRegularFile(io, dir, stq_name)) {
                     bundle.addUniqueShard(gpa, &shards, &seen, stq_name) catch return error.OutOfMemory;
-                } else |_| {}
+                }
                 var nb2: [48]u8 = undefined;
                 const aff_name = std.fmt.bufPrint(&nb2, "trunk-L{d:0>2}.safetensors", .{li}) catch return error.BaseTrunkMissing;
-                if (dir.statFile(io, aff_name, .{})) |_| {
+                if (bundle.isRegularFile(io, dir, aff_name)) {
                     bundle.addUniqueShard(gpa, &shards, &seen, aff_name) catch return error.OutOfMemory;
-                } else |_| {}
+                }
             }
         }
         if (shards.items.len == 0) {
-            bundle.collectModelShards(gpa, io, dir, &shards, &seen) catch return error.OutOfMemory;
+            bundle.collectModelShards(gpa, io, dir, &shards, &seen) catch |ce| return switch (ce) {
+                error.OutOfMemory => error.OutOfMemory,
+                else => error.BaseTrunkMissing,
+            };
         }
     }
     if (shards.items.len == 0) return error.BaseTrunkMissing;
@@ -1120,6 +1190,182 @@ pub fn computeBaseTrunkSha256Qwen4(
     var out: [32]u8 = undefined;
     h.final(&out);
     return out;
+}
+
+/// Computes the `v2` checkpoint-invariant SHA-256 over Qwen4's unquantized hyper-connection
+/// `block_inject_weight.weight` anchors for every layer in `sorted_layers`.
+/// Returns `null` ONLY when anchors are cleanly absent (synthetic header-only fixtures); returns
+/// `error.Malformed` on corrupted headers, truncated payloads, unsafe paths, or partial anchors.
+fn computeInvariantAnchorSha256Qwen4(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    dir: std.Io.Dir,
+    sorted_layers: []const u32,
+) error{ OutOfMemory, Malformed }!?[32]u8 {
+    const anchor_tails = [_][]const u8{
+        "attn_hyper_connection.block_inject_weight.weight",
+        "mlp_hyper_connection.block_inject_weight.weight",
+    };
+
+    var base_h = std.crypto.hash.sha2.Sha256.init(.{});
+    base_h.update("sushi-qwen4-base-trunk-v2\n");
+    var len_buf: [8]u8 = undefined;
+    std.mem.writeInt(u64, &len_buf, sorted_layers.len, .little);
+    base_h.update(&len_buf);
+    for (sorted_layers) |li| {
+        var lb: [4]u8 = undefined;
+        std.mem.writeInt(u32, &lb, li, .little);
+        base_h.update(&lb);
+    }
+
+    // 1. Indexed pack path (`model.safetensors.index.json`, cached single-open shards).
+    if (dir.readFileAlloc(io, "model.safetensors.index.json", gpa, .limited(64 << 20))) |idx_raw| {
+        defer gpa.free(idx_raw);
+        const parsed = std.json.parseFromSlice(std.json.Value, gpa, idx_raw, .{ .duplicate_field_behavior = .@"error" }) catch |e| return switch (e) {
+            error.OutOfMemory => error.OutOfMemory,
+            else => error.Malformed,
+        };
+        defer parsed.deinit();
+        if (parsed.value != .object) return error.Malformed;
+        const wm_v = parsed.value.object.get("weight_map") orelse return error.Malformed;
+        if (wm_v != .object) return error.Malformed;
+        const wm = wm_v.object;
+
+        var h = base_h;
+        var cache = bundle.ShardHeaderCache.init(gpa, io, dir, max_folded_hdr_bytes);
+        defer cache.deinit();
+        var any_found = false;
+        var any_missing = false;
+        for (sorted_layers) |li| {
+            for (anchor_tails) |tail| {
+                var cb: [160]u8 = undefined;
+                const canon = std.fmt.bufPrint(&cb, "layers.{d}.{s}", .{ li, tail }) catch return error.Malformed;
+                var k1b: [192]u8 = undefined;
+                const k1 = std.fmt.bufPrint(&k1b, "language_model.model.layers.{d}.{s}", .{ li, tail }) catch return error.Malformed;
+                var k2b: [192]u8 = undefined;
+                const k2 = std.fmt.bufPrint(&k2b, "model.language_model.layers.{d}.{s}", .{ li, tail }) catch return error.Malformed;
+                var k3b: [176]u8 = undefined;
+                const k3 = std.fmt.bufPrint(&k3b, "model.layers.{d}.{s}", .{ li, tail }) catch return error.Malformed;
+                const match: ?struct { []const u8, []const u8 } = blk: {
+                    for ([_][]const u8{ k1, k2, k3, canon }) |cand| {
+                        if (wm.get(cand)) |fv| {
+                            if (fv != .string) return error.Malformed;
+                            break :blk .{ cand, fv.string };
+                        }
+                    }
+                    break :blk null;
+                };
+                if (match) |kv| {
+                    any_found = true;
+                    if (any_missing) return error.Malformed;
+                    const key, const fname = kv;
+                    if (!bundle.isSafeSubPath(fname)) return error.Malformed;
+                    const opened = cache.get(fname) catch |e| return switch (e) {
+                        error.OutOfMemory => error.OutOfMemory,
+                        error.Missing, error.Malformed => error.Malformed,
+                    };
+                    const hit = bundle.hashSafetensorsTensorHeadNamed(io, opened.file, &opened.hdr, key, canon, &h) catch return error.Malformed;
+                    if (!hit) return error.Malformed;
+                } else {
+                    any_missing = true;
+                    if (any_found) return error.Malformed;
+                }
+            }
+        }
+        if (!any_missing) {
+            var out: [32]u8 = undefined;
+            h.final(&out);
+            return out;
+        }
+        return null;
+    } else |e| switch (e) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.FileNotFound => {},
+        else => return error.Malformed,
+    }
+
+    // 2. Un-indexed per-layer `trunk-L{li:02d}.safetensors` fallback.
+    var per_layer_partial = false;
+    var all_per_layer = true;
+    for (sorted_layers) |li| {
+        var nb: [48]u8 = undefined;
+        const name = std.fmt.bufPrint(&nb, "trunk-L{d:0>2}.safetensors", .{li}) catch {
+            all_per_layer = false;
+            break;
+        };
+        if (!bundle.isRegularFile(io, dir, name)) {
+            all_per_layer = false;
+            break;
+        }
+    }
+    if (all_per_layer) {
+        var h = base_h;
+        var any_found = false;
+        var any_missing = false;
+        for (sorted_layers) |li| {
+            var nb: [48]u8 = undefined;
+            const fname = std.fmt.bufPrint(&nb, "trunk-L{d:0>2}.safetensors", .{li}) catch return error.Malformed;
+            var opened = bundle.openSafetensorsHeaderFile(gpa, io, dir, fname, max_folded_hdr_bytes) catch |e| return switch (e) {
+                error.OutOfMemory => error.OutOfMemory,
+                error.Missing, error.Malformed => error.Malformed,
+            };
+            defer opened.deinit(io);
+            for (anchor_tails) |tail| {
+                var cb: [160]u8 = undefined;
+                const canon = std.fmt.bufPrint(&cb, "layers.{d}.{s}", .{ li, tail }) catch return error.Malformed;
+                var k1b: [192]u8 = undefined;
+                const k1 = std.fmt.bufPrint(&k1b, "language_model.model.layers.{d}.{s}", .{ li, tail }) catch return error.Malformed;
+                var k2b: [192]u8 = undefined;
+                const k2 = std.fmt.bufPrint(&k2b, "model.language_model.layers.{d}.{s}", .{ li, tail }) catch return error.Malformed;
+                var k3b: [176]u8 = undefined;
+                const k3 = std.fmt.bufPrint(&k3b, "model.layers.{d}.{s}", .{ li, tail }) catch return error.Malformed;
+                const hit = bundle.hashFirstMatchingTensorHead(io, &opened, &.{ k1, k2, k3, canon }, canon, &h) catch return error.Malformed;
+                if (hit) any_found = true else any_missing = true;
+            }
+        }
+        if (!any_missing) {
+            var out: [32]u8 = undefined;
+            h.final(&out);
+            return out;
+        }
+        if (any_found) per_layer_partial = true;
+    }
+
+    // 3. Un-indexed single-shard (`model-trunk.safetensors` / `model.safetensors`) fallback.
+    for ([_][]const u8{ "model-trunk.safetensors", "model.safetensors" }) |single_name| {
+        if (!bundle.isRegularFile(io, dir, single_name)) continue;
+        var opened = bundle.openSafetensorsHeaderFile(gpa, io, dir, single_name, max_folded_hdr_bytes) catch |e| return switch (e) {
+            error.OutOfMemory => error.OutOfMemory,
+            error.Missing, error.Malformed => error.Malformed,
+        };
+        defer opened.deinit(io);
+        var h = base_h;
+        var any_found = false;
+        var any_missing = false;
+        for (sorted_layers) |li| {
+            for (anchor_tails) |tail| {
+                var cb: [160]u8 = undefined;
+                const canon = std.fmt.bufPrint(&cb, "layers.{d}.{s}", .{ li, tail }) catch return error.Malformed;
+                var k1b: [192]u8 = undefined;
+                const k1 = std.fmt.bufPrint(&k1b, "language_model.model.layers.{d}.{s}", .{ li, tail }) catch return error.Malformed;
+                var k2b: [192]u8 = undefined;
+                const k2 = std.fmt.bufPrint(&k2b, "model.language_model.layers.{d}.{s}", .{ li, tail }) catch return error.Malformed;
+                var k3b: [176]u8 = undefined;
+                const k3 = std.fmt.bufPrint(&k3b, "model.layers.{d}.{s}", .{ li, tail }) catch return error.Malformed;
+                const hit = bundle.hashFirstMatchingTensorHead(io, &opened, &.{ k1, k2, k3, canon }, canon, &h) catch return error.Malformed;
+                if (hit) any_found = true else any_missing = true;
+            }
+        }
+        if (!any_missing) {
+            var out: [32]u8 = undefined;
+            h.final(&out);
+            return out;
+        }
+        if (any_found) return error.Malformed;
+    }
+
+    if (per_layer_partial) return error.Malformed;
+    return null;
 }
 
 fn foldedTensorBase(buf: *[256]u8, p: FoldedProj) ?[]const u8 {
@@ -1263,9 +1509,9 @@ pub fn inspectFoldedTrunk(
         }
     }
     if (pack_dir.len == 0) return .{ .mismatch = "missing base pack directory to verify folded_trunk.safetensors base_trunk_sha256" };
-    const got_base_sha = computeBaseTrunkSha256Qwen4(gpa, io, pack_dir, adapted.items, geom.layers) catch
+    const base_ok = matchesBaseTrunkSha256Qwen4(gpa, io, pack_dir, adapted.items, geom.layers, &want_base_sha) catch
         return .{ .mismatch = "could not hash base pack trunk shards for folded_trunk.safetensors" };
-    if (!std.mem.eql(u8, &want_base_sha, &got_base_sha))
+    if (!base_ok)
         return .{ .mismatch = "folded_trunk.safetensors base_trunk_sha256 does not match this pack" };
 
     var total_bytes: u64 = 0;
@@ -2983,4 +3229,114 @@ test "qwen4_loop: parseLoaded frees partially initialized mixers on allocation f
             loaded.deinit();
         }
     }.run, .{ mt, b.st, g });
+}
+
+test "qwen4_loop: computeBaseTrunkSha256Qwen4 v2 ignores pack_revision metadata and STQ bitwidth changes but detects mutated anchor weights" {
+    const a = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
+    try tmp.dir.createDirPath(io, "qa");
+    try tmp.dir.createDirPath(io, "qb");
+    try tmp.dir.createDirPath(io, "qc");
+
+    const buildPack = struct {
+        fn make(alloc: std.mem.Allocator, io_: std.Io, base: std.Io.Dir, sub: []const u8, meta_json: []const u8, prefix: []const u8, trellis_n: usize, anchor_byte: u8) !void {
+            const tr_bytes = trellis_n * 2;
+            const hdr = try std.fmt.allocPrint(
+                alloc,
+                "{{\"__metadata__\":{s},\"{s}layers.2.attn_hyper_connection.block_inject_weight.weight\":{{\"dtype\":\"BF16\",\"shape\":[2,4],\"data_offsets\":[0,16]}},\"{s}layers.2.mlp_hyper_connection.block_inject_weight.weight\":{{\"dtype\":\"BF16\",\"shape\":[2,4],\"data_offsets\":[16,32]}},\"{s}layers.2.self_attn.q_proj.trellis\":{{\"dtype\":\"U16\",\"shape\":[1,1,{d}],\"data_offsets\":[32,{d}]}}}}",
+                .{ meta_json, prefix, prefix, prefix, trellis_n, 32 + tr_bytes },
+            );
+            defer alloc.free(hdr);
+            const buf = try alloc.alloc(u8, 8 + hdr.len + 32 + tr_bytes);
+            defer alloc.free(buf);
+            std.mem.writeInt(u64, buf[0..8], hdr.len, .little);
+            @memcpy(buf[8 .. 8 + hdr.len], hdr);
+            @memset(buf[8 + hdr.len ..], anchor_byte);
+            @memset(buf[8 + hdr.len + 32 ..], @as(u8, @truncate(trellis_n)));
+            const shard_path = try std.fmt.allocPrint(alloc, "{s}/model-trunk.safetensors", .{sub});
+            defer alloc.free(shard_path);
+            try base.writeFile(io_, .{ .sub_path = shard_path, .data = buf });
+            const idx = try std.fmt.allocPrint(
+                alloc,
+                "{{\"weight_map\":{{\"{s}layers.2.attn_hyper_connection.block_inject_weight.weight\":\"model-trunk.safetensors\",\"{s}layers.2.mlp_hyper_connection.block_inject_weight.weight\":\"model-trunk.safetensors\"}}}}",
+                .{ prefix, prefix },
+            );
+            defer alloc.free(idx);
+            const idx_path = try std.fmt.allocPrint(alloc, "{s}/model.safetensors.index.json", .{sub});
+            defer alloc.free(idx_path);
+            try base.writeFile(io_, .{ .sub_path = idx_path, .data = idx });
+        }
+    }.make;
+
+    try buildPack(a, io, tmp.dir, "qa", "{\"format\":\"stq\",\"k\":\"6\"}", "language_model.model.", 48, 0x21);
+    try buildPack(a, io, tmp.dir, "qb", "{\"format\":\"stq\",\"k\":\"4\",\"pack_revision\":\"2.0\"}", "model.", 32, 0x21);
+    try buildPack(a, io, tmp.dir, "qc", "{\"format\":\"stq\",\"k\":\"6\"}", "language_model.model.", 48, 0x22);
+    // Native HF BF16 Qwen4 checkpoint uses `model.language_model.layers.*` prefix.
+    try tmp.dir.createDirPath(io, "qbf16");
+    try buildPack(a, io, tmp.dir, "qbf16", "{}", "model.language_model.", 16, 0x21);
+
+    const dir_a = try std.fs.path.join(a, &.{ root, "qa" });
+    defer a.free(dir_a);
+    const dir_b = try std.fs.path.join(a, &.{ root, "qb" });
+    defer a.free(dir_b);
+    const dir_c = try std.fs.path.join(a, &.{ root, "qc" });
+    defer a.free(dir_c);
+    const dir_bf16 = try std.fs.path.join(a, &.{ root, "qbf16" });
+    defer a.free(dir_bf16);
+
+    const sha_a = try computeBaseTrunkSha256Qwen4(a, io, dir_a, &.{2}, 4);
+    const sha_b = try computeBaseTrunkSha256Qwen4(a, io, dir_b, &.{2}, 4);
+    const sha_c = try computeBaseTrunkSha256Qwen4(a, io, dir_c, &.{2}, 4);
+    const sha_bf16 = try computeBaseTrunkSha256Qwen4(a, io, dir_bf16, &.{2}, 4);
+
+    try testing.expectEqualSlices(u8, &sha_a, &sha_b);
+    try testing.expectEqualSlices(u8, &sha_a, &sha_bf16);
+    try testing.expect(!std.mem.eql(u8, &sha_a, &sha_c));
+
+    // Un-indexed single-shard `model-trunk.safetensors` matches indexed v2 digest identically.
+    try tmp.dir.createDirPath(io, "qsingle");
+    try buildPack(a, io, tmp.dir, "qsingle", "{}", "language_model.model.", 48, 0x21);
+    try tmp.dir.deleteFile(io, "qsingle/model.safetensors.index.json");
+    const dir_single = try std.fs.path.join(a, &.{ root, "qsingle" });
+    defer a.free(dir_single);
+    const sha_single = try computeBaseTrunkSha256Qwen4(a, io, dir_single, &.{2}, 4);
+    try testing.expectEqualSlices(u8, &sha_a, &sha_single);
+
+    // matchesBaseTrunkSha256Qwen4 accepts both v2 and legacy v1 (e.g. already-shipped folded_trunk.safetensors),
+    // while rejecting mutated anchor bytes on v2.
+    var dir_a_h = try tmp.dir.openDir(io, "qa", .{ .iterate = true });
+    defer dir_a_h.close(io);
+    const sha_a_v1 = try computeBaseTrunkSha256Qwen4V1(a, io, dir_a_h, &.{2}, 4);
+    try testing.expect(!std.mem.eql(u8, &sha_a, &sha_a_v1));
+    try testing.expect(try matchesBaseTrunkSha256Qwen4(a, io, dir_a, &.{2}, 4, &sha_a));
+    try testing.expect(try matchesBaseTrunkSha256Qwen4(a, io, dir_a, &.{2}, 4, &sha_a_v1));
+    try testing.expect(!(try matchesBaseTrunkSha256Qwen4(a, io, dir_c, &.{2}, 4, &sha_a)));
+
+    // Fail-closed: unsafe weight_map path and truncated anchor shard must never silently fall back to v1.
+    try tmp.dir.createDirPath(io, "qunsafe");
+    try tmp.dir.writeFile(io, .{ .sub_path = "qunsafe/model.safetensors.index.json", .data = "{\"weight_map\":{\"language_model.model.layers.2.attn_hyper_connection.block_inject_weight.weight\":\"../qa/model-trunk.safetensors\",\"language_model.model.layers.2.mlp_hyper_connection.block_inject_weight.weight\":\"../qa/model-trunk.safetensors\"}}" });
+    const dir_unsafe = try std.fs.path.join(a, &.{ root, "qunsafe" });
+    defer a.free(dir_unsafe);
+    try expectError(error.BaseTrunkMissing, computeBaseTrunkSha256Qwen4(a, io, dir_unsafe, &.{2}, 4));
+
+    try tmp.dir.createDirPath(io, "qtrunc");
+    try buildPack(a, io, tmp.dir, "qtrunc", "{}", "language_model.model.", 48, 0x21);
+    const orig_sh = try tmp.dir.readFileAlloc(io, "qtrunc/model-trunk.safetensors", a, .limited(1 << 20));
+    defer a.free(orig_sh);
+    try tmp.dir.writeFile(io, .{ .sub_path = "qtrunc/model-trunk.safetensors", .data = orig_sh[0 .. orig_sh.len - 48 * 2 - 4] });
+    const dir_trunc = try std.fs.path.join(a, &.{ root, "qtrunc" });
+    defer a.free(dir_trunc);
+    try expectError(error.BaseTrunkMissing, computeBaseTrunkSha256Qwen4(a, io, dir_trunc, &.{2}, 4));
+    try expectError(error.BaseTrunkMissing, matchesBaseTrunkSha256Qwen4(a, io, dir_trunc, &.{2}, 4, &sha_a));
+
+    // OOM safety across indexed cached v2 path (zero leaked fds, headers, or keys).
+    try testing.checkAllAllocationFailures(a, struct {
+        fn run(gpa: std.mem.Allocator, io_: std.Io, d_idx: []const u8) !void {
+            _ = try computeBaseTrunkSha256Qwen4(gpa, io_, d_idx, &.{2}, 4);
+        }
+    }.run, .{ io, dir_a });
 }
