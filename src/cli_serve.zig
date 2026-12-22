@@ -739,17 +739,17 @@ pub fn runModelServe(
         .mtp_depth = depth_bounds.shared().active.max,
         .load_vision = load_vision,
         .kv_quant = launch.kv_quant_flag,
-        .prefix_cache_mem_resolver = if (comptime split.call_engine_extern) null else bills.prefixCacheMemForLoad,
-        .prefix_cache_disk_resolver = if (comptime split.call_engine_extern) null else bills.prefixCacheDiskForLoad,
+        .prefix_cache_mem_resolver = if (comptime split.call_model_load_billing_extern) null else bills.prefixCacheMemForLoad,
+        .prefix_cache_disk_resolver = if (comptime split.call_model_load_billing_extern) null else bills.prefixCacheDiskForLoad,
         .memory_budget_tenths = launch.memory_budget_tenths,
         .weight_budget_tenths = launch.weight_budget_tenths,
         .ssd_budget_bytes = launch.ssd_budget_bytes,
-        .expert_cache_fit_resolver = if (comptime split.call_engine_extern) null else streaming_budget.expertCacheFitForLoad,
+        .expert_cache_fit_resolver = if (comptime split.call_model_load_billing_extern) null else streaming_budget.expertCacheFitForLoad,
         .ssm_checkpoint_stride = runtime_state.shared().ssm_checkpoint_stride,
         .ssm_checkpoint_max = runtime_state.shared().ssm_checkpoint_max,
         .tokenize_cache_entries = request_policy.tokenize_cache_entries,
         .metrics = metrics_mod.current(),
-        .use_server_defaults = split.call_engine_extern,
+        .use_server_defaults = split.call_model_load_billing_extern,
     };
     const launch_serve = launch.launchServe();
     var serve_cfg = launch_serve.serverConfig();
@@ -849,17 +849,17 @@ pub fn runHeadlessServe(
         .kv_quant = launch.kv_quant_flag,
         .mtp = launch.mtp_flag,
         .mtp_head_kv_quant = trunk.Trunk.mtpHeadKvQuantFlag().*,
-        .prefix_cache_mem_resolver = if (comptime split.call_engine_extern) null else bills.prefixCacheMemForLoad,
-        .prefix_cache_disk_resolver = if (comptime split.call_engine_extern) null else bills.prefixCacheDiskForLoad,
+        .prefix_cache_mem_resolver = if (comptime split.call_model_load_billing_extern) null else bills.prefixCacheMemForLoad,
+        .prefix_cache_disk_resolver = if (comptime split.call_model_load_billing_extern) null else bills.prefixCacheDiskForLoad,
         .memory_budget_tenths = launch.memory_budget_tenths,
         .weight_budget_tenths = launch.weight_budget_tenths,
         .ssd_budget_bytes = launch.ssd_budget_bytes,
-        .expert_cache_fit_resolver = if (comptime split.call_engine_extern) null else streaming_budget.expertCacheFitForLoad,
+        .expert_cache_fit_resolver = if (comptime split.call_model_load_billing_extern) null else streaming_budget.expertCacheFitForLoad,
         .ssm_checkpoint_stride = runtime_state.shared().ssm_checkpoint_stride,
         .ssm_checkpoint_max = runtime_state.shared().ssm_checkpoint_max,
         .tokenize_cache_entries = request_policy.tokenize_cache_entries,
         .metrics = metrics_mod.current(),
-        .use_server_defaults = split.call_engine_extern,
+        .use_server_defaults = split.call_model_load_billing_extern,
     };
 
     var serve_cfg = launch_serve.serverConfig();

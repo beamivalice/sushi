@@ -8,7 +8,6 @@
 //! the dsv41 modules. `Generator` (src/generate.zig) drives them through
 //! `MtpHeadRef`.
 
-const arch_config = @import("arch/config.zig");
 const msl = @import("kernels/msl/mtp.zig");
 const std = @import("std");
 const mlx = @import("tensor.zig");
@@ -34,7 +33,8 @@ const Trunk = transformer_mod.Trunk;
 /// per-draft acceptance because the controller demotes without churn).
 /// Users can cap rounds with `--mtp-max-depth`; the Generator's adaptive
 /// controller demotes/promotes within [1, configured].
-pub const DEFAULT_DEPTH: u32 = 3;
+const mtp_depth_bounds = @import("mtp_depth_bounds.zig");
+pub const DEFAULT_DEPTH: u32 = mtp_depth_bounds.DEFAULT_DEPTH;
 const mtp_types = @import("mtp_types.zig");
 pub const MAX_DEPTH: u32 = mtp_types.MAX_DEPTH;
 
@@ -110,22 +110,11 @@ pub const QLinear = struct {
 /// property of its packed weights (`RerankCoarse.bits`), never of the
 /// environment at draft time — packed geometry implies K, so a re-read that
 /// disagrees with the build reads a different vocab entirely.
-pub fn rerankCoarseBits() u32 {
-    const p = std.c.getenv("SUSHI_MTP_DRAFT_HEAD_BITS");
-    return draftHeadBitsFrom(if (p) |v| std.mem.span(v) else null, 3);
-}
-
-/// SUSHI_MTP_DRAFT_HEAD_BITS as read against a head family's unset default.
-pub fn draftHeadBitsFrom(raw: ?[]const u8, default: u32) u32 {
-    const v = std.fmt.parseInt(u32, raw orelse return default, 10) catch return 0;
-    return switch (v) {
-        2, 3, 4, 6, 8 => v,
-        else => 0,
-    };
-}
+pub const rerankCoarseBits = mtp_depth_bounds.rerankCoarseBits;
+pub const draftHeadBitsFrom = mtp_depth_bounds.draftHeadBitsFrom;
 
 /// Group size every coarse head is packed at.
-pub const RERANK_COARSE_GROUP: u32 = 64;
+pub const RERANK_COARSE_GROUP: u32 = mtp_depth_bounds.RERANK_COARSE_GROUP;
 
 fn isValidCoarseBits(bits: u32) bool {
     return switch (bits) {
@@ -789,31 +778,6 @@ pub fn rerankSelectBatched(
 
 /// Sanity bound for index.json / safetensors headers (headers of the largest
 /// checkpoints stay well under this).
-const checkpoint_header_limit: usize = 64 * 1024 * 1024;
-
-/// Read a file under `dir` fully (bounded); null on absence or overflow.
-fn readDirFileAlloc(io: std.Io, allocator: std.mem.Allocator, dir: std.Io.Dir, sub_path: []const u8, limit: usize) ?[]u8 {
-    const f = dir.openFile(io, sub_path, .{}) catch return null;
-    defer f.close(io);
-    var rb: [8192]u8 = undefined;
-    var rs = f.reader(io, &rb);
-    return rs.interface.allocRemaining(allocator, .limited(limit)) catch null;
-}
-
-/// Advertisement probe: does the checkpoint carry a head some built arch ships in its index.
-pub fn dirAdvertisesMtp(io: std.Io, allocator: std.mem.Allocator, dir: std.Io.Dir) bool {
-    const markers = arch_config.mtpHeadMarkers();
-    if (markers.len == 0) return false;
-    const bytes = readDirFileAlloc(io, allocator, dir, "model.safetensors.index.json", checkpoint_header_limit) orelse
-        readDirFileAlloc(io, allocator, dir, "consolidated.safetensors.index.json", checkpoint_header_limit) orelse
-        return false;
-    defer allocator.free(bytes);
-    for (markers) |marker| {
-        if (std.mem.indexOf(u8, bytes, marker) != null) return true;
-    }
-    return false;
-}
-
 /// Requantize a row-quantized affine weight `(w, scales, biases)` from
 /// `(from_gs, from_bits)` to `(to_gs, to_bits)`, chunk-wise over rows so the
 /// dequantized bf16 transient stays bounded (~chunk_rows × in_features × 2 B

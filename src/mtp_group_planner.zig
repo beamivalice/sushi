@@ -793,7 +793,7 @@ pub const SharedState = struct {
     /// Test seam: `false` runs the solo-slot path the planner does not own.
     enabled_override: ?bool = null,
 };
-pub const state_cell = shared_cell.SharedOwned(.engine, SharedState, "mtp_group_planner_state", .{});
+pub const state_cell = shared_cell.SharedOwned(.scheduler, SharedState, "mtp_group_planner_state", .{});
 pub inline fn shared() *SharedState {
     return state_cell.get();
 }

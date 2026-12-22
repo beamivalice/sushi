@@ -21,7 +21,7 @@ const sampler = @import("../sampler.zig");
 const sched = @import("../arch/sched.zig");
 const sched_policy = @import("../sched_policy.zig");
 const split = @import("../unit_split.zig");
-const engine_call = @import("../engine_call.zig");
+const scheduler_call = @import("../scheduler_call.zig");
 const services_mod = @import("services.zig");
 const slot_outcome = @import("../slot_outcome.zig");
 const spec_stats = @import("../spec_stats.zig");
@@ -888,10 +888,10 @@ pub const Slot = struct {
     /// Free everything the slot owns. Safe only on the inference thread after `complete`
     /// has waited out all passes and queued the slot for cleanup.
     pub fn deinit(self: *Self) void {
-        if (comptime split.call_engine_extern) {
-            engine_call.schedulerClosePrefill(self);
+        if (comptime split.call_scheduler_extern) {
+            scheduler_call.schedulerClosePrefill(self);
         } else {
-            @import("module_root").engine_backend.scheduler.closePrefill(self);
+            @import("module_root").scheduler_backend.scheduler.closePrefill(self);
         }
         if (self.model.handle) |h| arch_handle.markTablesStale(arch_handle.trunk(h));
         if (self.legacy_gen) |*gen| gen.deinit(self.allocator);

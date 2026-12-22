@@ -8,8 +8,9 @@ const trunk = @import("../trunk.zig");
 const model_mod = @import("../model.zig");
 const model_handle = @import("../model_handle.zig");
 const tokenizer_mod = @import("../text_chat.zig").tokenizer;
-const generate_mod = @import("../generate.zig");
-const cooler_warm = @import("../cooler_warm.zig");
+const arch_drafter = @import("../arch/drafter.zig");
+const split = @import("../unit_split.zig");
+const scheduler_call = @import("../scheduler_load_call.zig");
 const gpu_mem = @import("../gpu_mem.zig");
 const io_util = @import("../io_util.zig");
 const load_clock = @import("../load_clock.zig");
@@ -111,7 +112,10 @@ pub fn warmLoadWith(io: std.Io, a: std.mem.Allocator, config: *const ModelConfig
         // The served warm runs to make pipelines: a manifest that holds the marker of a warm that ran whole under this load's
         // shape has made every one, and the warm skips its requests (`cooler_warm.warmServed`); a request that compiles one
         // late writes it in for the next load.
-        cooler_warm.warmServed(io, a, xfm, generate_mod.MtpHeadRef.fromModel(xfm, verify_cap != null, aux_head)) catch |err| {
+        (if (comptime split.call_scheduler_extern)
+            scheduler_call.coolerWarmServed(io, a, xfm, verify_cap != null, aux_head)
+        else
+            @import("module_root").scheduler_backend.cooler_warm.warmServed(io, a, xfm, arch_drafter.Drafter.fromModel(xfm, verify_cap != null, aux_head))) catch |err| {
             logWarmFailure("[warm] a served request failed", err, "a load on Sushi Cooler does not serve without it");
             return err;
         };

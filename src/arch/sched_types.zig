@@ -12,7 +12,7 @@ const generate = @import("../generate.zig");
 const pc = @import("../prefix_cache.zig");
 const kv_disk_cache = @import("../kv_disk_cache.zig");
 const prefix_policy = @import("../prefix_policy.zig");
-const sampler = @import("../sampler.zig");
+const sampler = @import("../sampler_types.zig");
 
 pub const Tag = sched_abi.Tag;
 pub const NativeRequest = sched_abi.NativeRequest;

@@ -11,7 +11,8 @@ const cli_parse = @import("cli_parse.zig");
 const cli_ops_call = @import("cli_ops_call.zig");
 const mcp_call = @import("mcp_call.zig");
 const split = @import("unit_split.zig");
-const engine_call = @import("engine_call.zig");
+const mlb_call = @import("model_load_billing_call.zig");
+const trunk_kld_call = @import("trunk_kld_call.zig");
 const help = @import("help.zig");
 const flag_value = @import("flag_value.zig");
 const arch_flags = @import("arch/flags.zig");
@@ -323,10 +324,10 @@ pub fn dispatchSubcommand(
         try cli_ops_call.launchCmdLaunch(allocator, io, initial_args[2..]);
         return .done;
     } else if (std.mem.eql(u8, cmd, "kld")) {
-        if (comptime split.call_engine_extern) {
-            try engine_call.cmdKld(allocator, io, initial_args[2..]);
+        if (comptime split.call_trunk_kld_extern) {
+            try trunk_kld_call.cmdKld(allocator, io, initial_args[2..]);
         } else {
-            try @import("module_root").engine_backend.kld.cmdKld(allocator, io, initial_args[2..]);
+            try @import("module_root").trunk_kld_backend.kld.cmdKld(allocator, io, initial_args[2..]);
         }
         return .done;
     } else if (std.mem.eql(u8, cmd, "bench")) {
@@ -347,10 +348,10 @@ pub fn dispatchSubcommand(
         try cli_ops_call.repackCmdRepack(allocator, io, initial_args[2..]);
         return .done;
     } else if (std.mem.eql(u8, cmd, "memory-bill")) {
-        if (comptime split.call_engine_extern) {
-            try engine_call.cmdMemoryBill(allocator, io, initial_args[2..]);
+        if (comptime split.call_model_load_billing_extern) {
+            try mlb_call.cmdMemoryBill(allocator, io, initial_args[2..]);
         } else {
-            try @import("module_root").engine_backend.memory_bill.cmdMemoryBill(allocator, io, initial_args[2..]);
+            try @import("module_root").model_load_billing_backend.memory_bill.cmdMemoryBill(allocator, io, initial_args[2..]);
         }
         return .done;
     } else if (std.mem.eql(u8, cmd, "update")) {

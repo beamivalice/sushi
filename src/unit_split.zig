@@ -23,7 +23,9 @@ pub const Unit = enum {
     host,
     host_cli_ops,
     mcp,
-    engine,
+    scheduler,
+    model_load_billing,
+    trunk_kld,
     engram,
     media,
     server_api,
@@ -85,12 +87,29 @@ pub const call_trellis_extern: bool = units_enabled and current != .trellis;
 /// True when this compile unit exports Trellis C-ABI symbols (`sushi_trellis_*`).
 pub const export_trellis: bool = units_enabled and current == .trellis;
 
-/// True when this compile unit (`host_http.o`, `host_cli_ops.o`, or `server_api.o`) calls the
-/// arch-agnostic engine via C-ABI `extern` symbols (`sushi_engine_*`) instead of compiling engine bodies locally.
-pub const call_engine_extern: bool = units_enabled and (current == .host or current == .host_cli_ops or current == .server_api);
+/// Non-arch, non-bento callers of `scheduler.o` (`sushi_scheduler_*`).
+/// CRITICAL: `bento` links `qwen4*.o`, `dsv41*.o`, `engram.o`, `cooler.o`, `trellis.o`,
+/// `text_chat.o`, and `shared_cells.o` WITHOUT `scheduler.o`, `model_load_billing.o`, or
+/// `trunk_kld.o` — NEVER express these flags as `current != .<unit>`.
+pub const call_scheduler_extern: bool = units_enabled and (current == .host or current == .host_cli_ops or current == .server_api or current == .model_load_billing or current == .trunk_kld);
 
-/// True when this compile unit (`engine.o`) exports engine C-ABI symbols (`sushi_engine_*`).
-pub const export_engine: bool = units_enabled and current == .engine;
+/// True when this compile unit (`scheduler.o`) exports `sushi_scheduler_*` C-ABI symbols.
+pub const export_scheduler: bool = units_enabled and current == .scheduler;
+
+/// Non-arch, non-bento callers of `model_load_billing.o` (`sushi_mlb_*`).
+pub const call_model_load_billing_extern: bool = units_enabled and (current == .host or current == .host_cli_ops or current == .server_api or current == .scheduler or current == .trunk_kld);
+
+/// True when this compile unit (`model_load_billing.o`) exports `sushi_mlb_*` C-ABI symbols.
+pub const export_model_load_billing: bool = units_enabled and current == .model_load_billing;
+
+/// Non-arch, non-bento callers of `trunk_kld.o` (`sushi_trunk_kld_*`).
+pub const call_trunk_kld_extern: bool = units_enabled and (current == .host or current == .host_cli_ops or current == .server_api or current == .scheduler or current == .model_load_billing);
+
+/// True when this compile unit (`trunk_kld.o`) exports `sushi_trunk_kld_*` C-ABI symbols.
+pub const export_trunk_kld: bool = units_enabled and current == .trunk_kld;
+
+/// Compatibility alias for `src/server.zig` (`host_http.o` / `host_cli_ops.o` / `server_api.o` calling scheduler/engine C-ABI).
+pub const call_engine_extern: bool = units_enabled and (current == .host or current == .host_cli_ops or current == .server_api);
 
 /// True when this compile unit calls Engram / EngramStore via C-ABI `extern` symbols
 /// (`sushi_engram_*`, `sushi_engram_store_*`) instead of compiling `src/engram.zig` /

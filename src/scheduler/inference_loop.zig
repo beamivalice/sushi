@@ -7,7 +7,8 @@
 //! or architecture modules. Concrete `Scheduler`, `Slot`, and hooks are supplied by
 //! `src/scheduler.zig` via `Deps`.
 const std = @import("std");
-const model_load = @import("../model_load.zig");
+const split = @import("../unit_split.zig");
+const mlb_call = @import("../model_load_billing_call.zig");
 const sched = @import("../arch/sched.zig");
 const scheduler_mod = @import("../scheduler.zig");
 const slot_outcome = @import("../slot_outcome.zig");
@@ -49,7 +50,7 @@ const SlotPrefill = scheduler_mod.SlotPrefill;
 const LoadRequest = scheduler_mod.LoadRequest;
 const AdminQueue = scheduler_mod.AdminQueue;
 const AdminCmd = scheduler_mod.AdminCmd;
-const LoadParams = model_load.LoadParams;
+const LoadParams = @import("state.zig").LoadParams;
 
 pub const ThreadCtx = struct {
     scheduler: *Scheduler,
@@ -127,6 +128,46 @@ pub fn runLoadCommand(
     return ok;
 }
 
+fn mlbSignalStarted(sch: *Scheduler) void {
+    if (comptime split.call_model_load_billing_extern) {
+        mlb_call.modelLoadSignalStarted(sch);
+    } else {
+        @import("module_root").model_load_billing_backend.model_load.signalStarted(sch);
+    }
+}
+
+fn mlbDoLoadStartup(sch: *Scheduler, params: LoadParams) !void {
+    if (comptime split.call_model_load_billing_extern) {
+        return mlb_call.modelLoadDoLoadStartup(sch, params);
+    } else {
+        return @import("module_root").model_load_billing_backend.model_load.doLoadOnInferenceThread(sch, params);
+    }
+}
+
+fn mlbRecordLoadError(sch: *Scheduler, ename: []const u8) void {
+    if (comptime split.call_model_load_billing_extern) {
+        mlb_call.modelLoadRecordLoadError(sch, ename);
+    } else {
+        @import("module_root").model_load_billing_backend.model_load.recordLoadError(sch, ename);
+    }
+}
+
+fn mlbRunLoadRequest(sch: *Scheduler, req: *LoadRequest) bool {
+    if (comptime split.call_model_load_billing_extern) {
+        return mlb_call.modelLoadRunLoadRequest(sch, req);
+    } else {
+        return @import("module_root").model_load_billing_backend.model_load.runLoadRequest(sch, req);
+    }
+}
+
+fn mlbRunUnloadRequest(sch: *Scheduler, req: *UnloadRequest) void {
+    if (comptime split.call_model_load_billing_extern) {
+        mlb_call.modelLoadRunUnloadRequest(sch, req);
+    } else {
+        @import("module_root").model_load_billing_backend.model_load.runUnloadRequest(sch, req);
+    }
+}
+
 pub fn inferenceLoop(ctx: ThreadCtx) void {
     const sch = ctx.scheduler;
     const params = ctx.params;
@@ -145,24 +186,24 @@ pub fn inferenceLoop(ctx: ThreadCtx) void {
     // app's "start headless, load gen on demand" flow.
     if (params.no_initial_load) {
         log.info("Headless: no primary model loaded; models load on demand.\n", .{});
-        model_load.signalStarted(sch);
+        mlbSignalStarted(sch);
     } else {
         // Startup load runs before the wait loop can acquire.
         sleep_inhibit.setActive(true);
         sch.beginModelLoad();
-        if (model_load.doLoadOnInferenceThread(sch, params)) |_| {
+        if (mlbDoLoadStartup(sch, params)) |_| {
             sch.syncModelRuntime();
             log.info("Model ready (loaded on inference thread).\n", .{});
-            model_load.signalStarted(sch);
+            mlbSignalStarted(sch);
             if (scheduler_mod.runTpFollowerIfNeeded(params.entry.handle)) return;
         } else |err| {
             sch.syncModelRuntime();
             const ename = err_name.format(err);
-            model_load.recordLoadError(sch, ename);
+            mlbRecordLoadError(sch, ename);
             sch.registry.mutex.lockUncancelable(sch.io);
             sch.registry.markErrorLocked(params.entry, ename);
             sch.registry.mutex.unlock(sch.io);
-            model_load.signalStarted(sch);
+            mlbSignalStarted(sch);
             return;
         }
     }
@@ -217,13 +258,13 @@ pub fn inferenceLoop(ctx: ThreadCtx) void {
         }
         const AdminHandlers = struct {
             fn runLoad(raw: *anyopaque, req: *LoadRequest) bool {
-                return runLoadCommand(@ptrCast(@alignCast(raw)), req, model_load.runLoadRequest);
+                return runLoadCommand(@ptrCast(@alignCast(raw)), req, mlbRunLoadRequest);
             }
             fn runUnload(raw: *anyopaque, req: *UnloadRequest) void {
                 const s: *Scheduler = @ptrCast(@alignCast(raw));
                 // Capture `entry` before `runUnloadRequest` signals `req.done`: `req` lives on the caller's stack.
                 const entry = req.entry;
-                model_load.runUnloadRequest(s, req);
+                mlbRunUnloadRequest(s, req);
                 s.onModelUnloaded(entry);
             }
             fn runClear(raw: *anyopaque, req: *prefix_cache_admin.ClearRequest) void {

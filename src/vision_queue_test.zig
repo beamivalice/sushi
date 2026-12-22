@@ -11,7 +11,7 @@ const log = @import("log.zig");
 const mt = @import("media_types.zig");
 const vq = @import("vision_queue.zig");
 const scheduler_state = @import("scheduler/state.zig");
-const scheduler_mod = @import("module_root").engine_backend.scheduler;
+const scheduler_mod = @import("module_root").scheduler_backend.scheduler;
 const expectError = @import("test_expect.zig").expectError;
 
 const testing = std.testing;

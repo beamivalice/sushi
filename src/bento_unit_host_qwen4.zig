@@ -10,6 +10,7 @@ pub const log = @import("log.zig");
 pub const io_util = @import("io_util.zig");
 pub const unit_split = @import("unit_split.zig");
 pub const unit_call = @import("unit_call.zig");
+pub const kld_mlb_backend = @import("kld_mlb_backend.zig");
 pub const shared_cell = @import("shared_cell.zig");
 pub const tokenizer = @import("text_chat.zig").tokenizer;
 pub const kld = @import("kld.zig");

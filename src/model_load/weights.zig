@@ -9,9 +9,9 @@ const model_weights = @import("../model_weights.zig");
 const tokenizer_mod = @import("../text_chat.zig").tokenizer;
 const chat_mod = @import("../text_chat.zig").chat;
 const vision_mod = @import("../media_types.zig");
-const round_cost_mod = @import("../round_cost.zig");
 const chip_mod = @import("../chip.zig");
-const sampler = @import("../sampler.zig");
+const split = @import("../unit_split.zig");
+const scheduler_call = @import("../scheduler_load_call.zig");
 const server_state = @import("../runtime_state.zig");
 const setting_source = @import("../setting_source.zig");
 const segment_cache_mod = @import("../text_chat.zig").segment_cache;
@@ -228,7 +228,11 @@ pub fn bindTokenizerRuntime(config: *ModelConfig, tok: *Tokenizer, chat_config: 
     try tok.enableSegmentCache(segment_cache_mod.default_budget);
     try tok.enablePromptTokCache(prompt_tok_cache_mod.DEFAULT_MAX_TOTAL_BYTES);
     const ban = server_state.activeBanScript();
-    sampler.installSuppressMaskWith(xfm, tok, config.eosTokenSlice(), ban.value, setting_source.sourceLabel(ban.source, "--ban-script"));
+    if (comptime split.call_scheduler_extern) {
+        scheduler_call.samplerInstallSuppressMaskWith(xfm, tok, config.eosTokenSlice(), ban.value, setting_source.sourceLabel(ban.source, "--ban-script"));
+    } else {
+        @import("module_root").scheduler_backend.sampler.installSuppressMaskWith(xfm, tok, config.eosTokenSlice(), ban.value, setting_source.sourceLabel(ban.source, "--ban-script"));
+    }
 }
 
 pub const RuntimeSetupArgs = struct {
@@ -303,6 +307,11 @@ pub fn restoreRoundCostTable(
     model_dir: []const u8,
     xfm: *Trunk,
 ) void {
+    if (comptime split.call_scheduler_extern) {
+        scheduler_call.roundCostRestoreTable(allocator, io, config, model_dir, xfm);
+        return;
+    }
+    const round_cost_mod = @import("module_root").scheduler_backend.round_cost;
     var quant_buf: [32]u8 = undefined;
     const quant = std.fmt.bufPrint(&quant_buf, "q{d}g{d}", .{
         config.quant_bits,

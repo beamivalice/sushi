@@ -675,10 +675,103 @@ def _allow_server_api(path):
     return True
 
 
-def _allow_engine(path):
+SCHEDULER_IMPL_FILES = (
+    "src/scheduler.zig",
+    "src/scheduler/inference_loop.zig",
+    "src/scheduler/decode_tick.zig",
+    "src/scheduler/queue_ops.zig",
+    "src/scheduler/test_harness.zig",
+    "src/prefix_cache_ops.zig",
+    "src/slot_admission.zig",
+    "src/mtp_tick.zig",
+    "src/sleep_inhibit.zig",
+    "src/adaptive_serving.zig",
+    "src/cache_rdma.zig",
+    "src/offline_runner.zig",
+    "src/cooler_warm.zig",
+    "src/scheduler_unit.zig",
+    "src/scheduler_exports.zig",
+    "src/scheduler_backend.zig",
+)
+
+TRUNK_KLD_FORBIDDEN_SCHED_FILES = (
+    "src/prefill_job.zig",
+    "src/slot_outcome.zig",
+    "src/mtp_round.zig",
+    "src/mtp_policy.zig",
+    "src/mtp_acceptance.zig",
+    "src/restore_tape_emit.zig",
+)
+
+MLB_IMPL_FILES = (
+    "src/model_load.zig",
+    "src/model_load/settings.zig",
+    "src/model_load/streaming.zig",
+    "src/model_load/weights.zig",
+    "src/model_load/prefix_attach.zig",
+    "src/model_load/cooler_lifecycle.zig",
+    "src/model_load/warmup.zig",
+    "src/scheduler/model_lifecycle.zig",
+    "src/billing/root.zig",
+    "src/billing/static_bill.zig",
+    "src/billing/warm.zig",
+    "src/memory_bill.zig",
+    "src/arch/memory_bill.zig",
+    "src/model_load_billing_unit.zig",
+    "src/model_load_billing_exports.zig",
+    "src/model_load_billing_backend.zig",
+)
+
+TRUNK_KLD_IMPL_FILES = (
+    "src/kld.zig",
+    "src/kld_fixture.zig",
+    "src/kld_calib.zig",
+    "src/kld_layer_major.zig",
+    "src/kld_capture_util.zig",
+    "src/trunk_kld_unit.zig",
+    "src/trunk_kld_exports.zig",
+    "src/trunk_kld_backend.zig",
+)
+
+
+def _allow_scheduler(path):
     if path in COMMON_LEAVES:
         return True
     if path in ENGRAM_IMPL_FILES or path in MEDIA_IMPL_FILES or path in SERVER_API_IMPL_FILES or _is_text_chat_impl(path) or path == "src/vision_common.zig" or _is_webp_impl(path):
+        return False
+    if path in MLB_IMPL_FILES or path in TRUNK_KLD_IMPL_FILES:
+        return False
+    if path.startswith(ARCH_PREFIXES) or path.startswith(ARCH_KERNEL_PREFIXES):
+        return False
+    if _matches_any(path, HOST_ONLY_PREFIXES):
+        return False
+    return True
+
+
+def _allow_model_load_billing(path):
+    if path in COMMON_LEAVES:
+        return True
+    if path in ENGRAM_IMPL_FILES or path in MEDIA_IMPL_FILES or path in SERVER_API_IMPL_FILES or _is_text_chat_impl(path) or path == "src/vision_common.zig" or _is_webp_impl(path):
+        return False
+    if path in SCHEDULER_IMPL_FILES or path in TRUNK_KLD_IMPL_FILES:
+        return False
+    if path.startswith(ARCH_PREFIXES) or path.startswith(ARCH_KERNEL_PREFIXES):
+        return False
+    if _matches_any(path, HOST_ONLY_PREFIXES):
+        return False
+    return True
+
+
+def _allow_trunk_kld(path):
+    if path in COMMON_LEAVES:
+        return True
+    if path in ENGRAM_IMPL_FILES or path in MEDIA_IMPL_FILES or path in SERVER_API_IMPL_FILES or _is_text_chat_impl(path) or path == "src/vision_common.zig" or _is_webp_impl(path):
+        return False
+    if path in SCHEDULER_IMPL_FILES or path in TRUNK_KLD_FORBIDDEN_SCHED_FILES or path in MLB_IMPL_FILES:
+        return False
+    if path in ("src/model_registry.zig", "src/model_discovery.zig") or path.startswith("src/scheduler/"):
+        return False
+    if path.startswith("src/billing/") and path != "src/billing/ledger.zig":
         return False
     if path.startswith(ARCH_PREFIXES) or path.startswith(ARCH_KERNEL_PREFIXES):
         return False
@@ -890,10 +983,20 @@ UNITS = {
         "allow": _allow_server_api,
         "target_note": "isolated HTTP/WebUI API handlers unit (Wave 3C)",
     },
-    "engine": {
-        "root": "src/engine_unit.zig",
-        "allow": _allow_engine,
-        "target_note": "arch-agnostic engine unit (Wave 3)",
+    "scheduler": {
+        "root": "src/scheduler_unit.zig",
+        "allow": _allow_scheduler,
+        "target_note": "scheduler, generate, sampler, MTP/spec, adaptive, offline runner unit (Wave C2b)",
+    },
+    "model_load_billing": {
+        "root": "src/model_load_billing_unit.zig",
+        "allow": _allow_model_load_billing,
+        "target_note": "model_load, model_lifecycle, billing, memory_bill unit (Wave C2b)",
+    },
+    "trunk_kld": {
+        "root": "src/trunk_kld_unit.zig",
+        "allow": _allow_trunk_kld,
+        "target_note": "trunk, model_weights, safetensors, imatrix, KLD unit (Wave C2b)",
     },
     "host_http": {
         "root": "src/host_http_unit.zig",
@@ -935,7 +1038,9 @@ UNIT_ORDER = (
     "engram",
     "media",
     "server_api",
-    "engine",
+    "scheduler",
+    "model_load_billing",
+    "trunk_kld",
     "host_http",
     "host_cli_ops",
     "mcp",

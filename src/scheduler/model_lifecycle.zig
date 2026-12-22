@@ -9,7 +9,6 @@ const load_settings = @import("../model_load/settings.zig");
 const load_streaming = @import("../model_load/streaming.zig");
 const model_load = @import("../model_load.zig");
 const sched = @import("../arch/sched.zig");
-const scheduler_mod = @import("../scheduler.zig");
 const static_bill = @import("../billing/static_bill.zig");
 const build_options = @import("build_options");
 const bills_policy = @import("../billing/policy.zig");
@@ -21,7 +20,7 @@ const log = @import("../log.zig");
 const model_registry_mod = @import("../model_registry.zig");
 const model_settings = @import("../model_settings.zig");
 const model_weights = @import("../model_weights.zig");
-const prefix_cache_admin = @import("../prefix_cache_ops.zig");
+const prefix_cache_admin = @import("../prefix_cache_ops_types.zig");
 const streaming_budget = @import("../billing/budget.zig");
 const trunk = @import("../trunk.zig");
 
@@ -36,8 +35,8 @@ pub const UNLOAD_DRAIN_MS = state_mod.UNLOAD_DRAIN_MS;
 pub const UnloadedIdle = state_mod.UnloadedIdle;
 pub const ModelRuntime = state_mod.ModelRuntime;
 
-const Scheduler = scheduler_mod.Scheduler;
-const LoadRequest = scheduler_mod.LoadRequest;
+const Scheduler = state_mod.Scheduler;
+const LoadRequest = state_mod.LoadRequest;
 
 /// Plan 05 Phase D: resolve `id_or_empty` ("" / "sushi" → default)
 /// to a refcounted, ready `*LoadedModel`. Cold-loads on demand: if the

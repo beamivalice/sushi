@@ -29,6 +29,12 @@ const mcp_exports = @import("mcp_exports.zig");
 const text_chat = @import("text_chat.zig");
 const text_chat_call = @import("text_chat_call.zig");
 const text_chat_exports = @import("text_chat_exports.zig");
+const scheduler_call = @import("scheduler_call.zig");
+const scheduler_exports = @import("scheduler_exports.zig");
+const mlb_call = @import("model_load_billing_call.zig");
+const mlb_exports = @import("model_load_billing_exports.zig");
+const trunk_kld_call = @import("trunk_kld_call.zig");
+const trunk_kld_exports = @import("trunk_kld_exports.zig");
 const http_conn = @import("http_conn.zig");
 const expectError = @import("test_expect.zig").expectError;
 
@@ -712,4 +718,33 @@ test "vtable_builder.buildState.ctx_for_slot does not leak foreign request_ptr o
     const foreign_ctx = ctx_for_slot(&foreign_req);
     try std.testing.expectEqual(@as(?*anyopaque, null), foreign_ctx.request_ptr);
     try std.testing.expectEqual(@as(?*DummyReq, null), foreign_ctx.get(FakeMod.Ctx).?.request);
+}
+
+test "scheduler, model_load_billing, and trunk_kld cross-unit ABI: verifySigs and error marshaling" {
+    comptime {
+        unit_call.verifySigs(scheduler_call.Sigs, scheduler_exports.fns);
+        unit_call.verifySigs(mlb_call.Sigs, mlb_exports.fns);
+        unit_call.verifySigs(trunk_kld_call.Sigs, trunk_kld_exports.fns);
+    }
+
+    for ([_]struct { name: []const u8, err: anyerror }{
+        .{ .name = "PrefillDoesNotFit", .err = error.PrefillDoesNotFit },
+        .{ .name = "WarmChunkDoesNotFit", .err = error.WarmChunkDoesNotFit },
+        .{ .name = "CaptureNeedsResidentExperts", .err = error.CaptureNeedsResidentExperts },
+        .{ .name = "InvalidWiredMargin", .err = error.InvalidWiredMargin },
+        .{ .name = "InvalidSsdBudgetGb", .err = error.InvalidSsdBudgetGb },
+        .{ .name = "InvalidMemoryBudgetGb", .err = error.InvalidMemoryBudgetGb },
+        .{ .name = "InvalidWeightBudgetGb", .err = error.InvalidWeightBudgetGb },
+        .{ .name = "ConflictingBudgetFlags", .err = error.ConflictingBudgetFlags },
+        .{ .name = "WeightBudgetExceedsMemoryBudget", .err = error.WeightBudgetExceedsMemoryBudget },
+        .{ .name = "BadFlagValue", .err = error.BadFlagValue },
+        .{ .name = "ExpertStreamingRequired", .err = error.ExpertStreamingRequired },
+        .{ .name = "ExpertStreamingMtpUnsupported", .err = error.ExpertStreamingMtpUnsupported },
+        .{ .name = "WiredPinFailed", .err = error.WiredPinFailed },
+        .{ .name = "UnknownModelId", .err = error.UnknownModelId },
+        .{ .name = "PackDownloading", .err = error.PackDownloading },
+        .{ .name = "Shutdown", .err = error.Shutdown },
+    }) |tc| {
+        try std.testing.expectEqual(tc.err, err_name.toError(tc.name));
+    }
 }

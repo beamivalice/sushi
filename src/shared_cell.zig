@@ -562,7 +562,7 @@ test "shared_cell: isUnitOwner gates on unitsEnabled and isolates decentralized 
     try std.testing.expect(isUnitOwner(.shared_cells));
     try std.testing.expect(isUnitOwner(.host));
     try std.testing.expect(isUnitOwner(.cooler));
-    try std.testing.expect(isUnitOwner(.engine));
+    try std.testing.expect(isUnitOwner(.scheduler));
     try std.testing.expect(isUnitOwner(.media));
 
     try std.testing.expect(isUnitOwnerFor(false, .cooler, .shared_cells));
@@ -573,7 +573,7 @@ test "shared_cell: isUnitOwner gates on unitsEnabled and isolates decentralized 
     try std.testing.expect(isUnitOwnerFor(true, null, .host));
     try std.testing.expect(!isUnitOwnerFor(true, null, .shared_cells));
     try std.testing.expect(!isUnitOwnerFor(true, null, .cooler));
-    try std.testing.expect(!isUnitOwnerFor(true, null, .engine));
+    try std.testing.expect(!isUnitOwnerFor(true, null, .scheduler));
 
     try std.testing.expect(isUnitOwnerFor(true, .shared_cells, .shared_cells));
     try std.testing.expect(!isUnitOwnerFor(true, .shared_cells, .host));

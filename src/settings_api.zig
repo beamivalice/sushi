@@ -37,7 +37,7 @@ const arch_config = @import("arch/config.zig");
 const arch_kv_offload = @import("arch/kv_offload.zig");
 const model_load = @import("model_load/settings.zig");
 const split = @import("unit_split.zig");
-const engine_call = @import("engine_call.zig");
+const mlb_call = @import("model_load_billing_call.zig");
 const models_api = @import("models_api.zig");
 const request_policy = @import("request_policy.zig");
 const chat = @import("text_chat.zig").chat;
@@ -1127,10 +1127,10 @@ fn readPackFacts(io: std.Io, allocator: std.mem.Allocator, row: *ModelRow, overr
         row.hidden_size = sm_buf.hidden_size;
         break :blk if (row.fit.arch.len > 0) row.fit.arch else sm_buf.modelType();
     } else row.fit.arch;
-    row.fit.mtp_head = if (comptime split.call_engine_extern)
-        engine_call.modelLoadPackShipsMtpHead(io, allocator, arch, row.path)
+    row.fit.mtp_head = if (comptime split.call_model_load_billing_extern)
+        mlb_call.modelLoadPackShipsMtpHead(io, allocator, arch, row.path)
     else
-        @import("module_root").engine_backend.model_load.packShipsMtpHead(io, allocator, arch, row.path);
+        @import("module_root").model_load_billing_backend.model_load.packShipsMtpHead(io, allocator, arch, row.path);
     if (row.fit.supports_loop) {
         const baked = loop_catalog.hasBakedAdapter(io, row.path);
         if (row.loaded == null) {

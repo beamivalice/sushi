@@ -564,7 +564,6 @@ test "mistral5 parseConfig accepts Flash-422B and wires Pixtral 30L vision" {
 
 test "mistral5 params.json stub meta and consolidated index MTP advertisement" {
     const model_discovery = @import("../model_discovery.zig");
-    const mtp = @import("../mtp.zig");
     const testing = std.testing;
     const a = testing.allocator;
     const io = testing.io;
@@ -597,7 +596,7 @@ test "mistral5 params.json stub meta and consolidated index MTP advertisement" {
     try testing.expectEqual(@as(u32, 1792), meta.moe_intermediate_size);
     try testing.expect(meta.has_vision);
     try testing.expect(meta.has_chat);
-    try testing.expect(mtp.dirAdvertisesMtp(io, a, dir));
+    try testing.expect(model_discovery.dirAdvertisesMtp(io, a, dir));
 }
 
 test "mistral5 resident calibration capture" {

@@ -1,19 +1,29 @@
-//! Arch-agnostic engine compilation unit (`engine.o`) under `-Dunits=true`.
+//! Continuous-batching scheduler, generation, sampler, MTP/speculation, adaptive serving,
+//! prefix-cache ops, and offline-runner compilation unit (`scheduler.o`) under `-Dunits=true`.
 //!
-//! Compiles in parallel with `host.o`, `cooler.o`, `exl3.o`, per-arch `.o` units, and `bento.o`.
-//! Owns the continuous-batching scheduler, model loader, prefix cache / SSD disk tier, billing,
-//! trunk, KV offload, expert streaming, MTP/drafter orchestration, KLD, offline runner, and TP
-//! runtime, exporting hidden C-ABI `sushi_engine_*` symbols consumed by `host.o`.
-pub const sushi_unit = .engine;
+//! Compiles in parallel with `model_load_billing.o`, `trunk_kld.o`, `host.o`, `server_api.o`,
+//! `text_chat.o`, `engram.o`, `media.o`, `cooler.o`, `trellis.o`, per-arch `.o` units, and `bento*.o`.
+//! Owns all `.scheduler` `SharedOwned` cells (retained via `sushi_scheduler_keep_shared`) and
+//! exports hidden C-ABI `sushi_scheduler_*` symbols.
+pub const sushi_unit = .scheduler;
 
-// What `sushi_trellis` reads from its `tensor_host` root.
+// What `sushi_trellis` and `module_root` read from this unit root.
 pub const tensor = @import("tensor.zig");
 pub const io_util = @import("io_util.zig");
 pub const log = @import("log.zig");
 pub const unit_split = @import("unit_split.zig");
 pub const unit_call = @import("unit_call.zig");
+pub const scheduler_backend = @import("scheduler_backend.zig");
+pub const model_load_billing_backend = struct {};
+pub const trunk_kld_backend = struct {};
 pub const engine_backend = @import("engine_backend.zig");
 pub const text_chat_backend = struct {};
+pub const server_api_backend = struct {};
+pub const media_backend = struct {};
+pub const engram_backend = struct {};
+pub const host_backend = struct {};
+pub const cli_ops_backend = struct {};
+pub const mcp_backend = struct {};
 pub const arch_registry_test = struct {};
 
 const shared_cell = @import("shared_cell.zig");
@@ -30,7 +40,7 @@ const mtp_policy = @import("mtp_policy.zig");
 const mtp_round = @import("mtp_round.zig");
 const disk_write_stats = @import("disk_write_stats.zig");
 
-const engine_cells = .{
+const scheduler_cells = .{
     adaptive_config.active_profiles_cell,
     adaptive_serving.current_cell,
     control_plane.state_cell,
@@ -46,14 +56,14 @@ const engine_cells = .{
 };
 
 fn keepShared() callconv(.c) void {
-    shared_cell.keepAll(engine_cells);
+    shared_cell.keepAll(scheduler_cells);
 }
 
 comptime {
-    shared_cell.validateRegistry(engine_cells);
-    for (engine_cells) |Cell| {
+    shared_cell.validateRegistry(scheduler_cells);
+    for (scheduler_cells) |Cell| {
         _ = &Cell.keep;
     }
-    @export(&keepShared, .{ .name = "sushi_engine_keep_shared", .visibility = .hidden });
-    @import("engine_exports.zig").exportAll();
+    @export(&keepShared, .{ .name = "sushi_scheduler_keep_shared", .visibility = .hidden });
+    @import("scheduler_exports.zig").exportAll();
 }
