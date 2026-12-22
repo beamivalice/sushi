@@ -35,6 +35,28 @@ pub fn layoutHash(comptime T: type) u64 {
     return h;
 }
 
+/// Lightweight cross-unit type-identity hash (`@typeName` with unit-prefix and Sema-suffix
+/// sanitization + `@sizeOf` + `@alignOf` + top-level struct field names and type names,
+/// non-recursive). Used by `OpaqueBox` to avoid deep recursive layout hashing across `.o` units
+/// while keeping identical hashes across compilation units.
+pub fn typeIdentityHash(comptime T: type) u64 {
+    var h: u64 = 0xcbf29ce484222325;
+    fnvMixTypeName(&h, @typeName(T));
+    const info = @typeInfo(T);
+    if (comptime T != anyopaque and info != .@"opaque" and info != .@"fn") {
+        fnvMixInt(&h, @sizeOf(T));
+        fnvMixInt(&h, @alignOf(T));
+    }
+    if (info == .@"struct") {
+        fnvMixInt(&h, info.@"struct".field_names.len);
+        inline for (info.@"struct".field_names, info.@"struct".field_types) |fname, ftype| {
+            fnvMixBytes(&h, fname);
+            fnvMixTypeName(&h, @typeName(ftype));
+        }
+    }
+    return h;
+}
+
 const max_hash_depth: usize = 6;
 
 fn fnvMixBytes(h: *u64, bytes: []const u8) void {
@@ -270,7 +292,7 @@ pub fn SharedThreadLocal(comptime T: type, comptime name: []const u8, comptime i
     return SharedThreadLocalImpl(T, name, init_value, in_unit);
 }
 
-fn isUnitOwner(comptime owner_tag: anytype) bool {
+pub fn isUnitOwner(comptime owner_tag: anytype) bool {
     const root = @import("root");
     if (!@hasDecl(root, "sushi_unit")) return true;
     const u = root.sushi_unit;
@@ -479,4 +501,11 @@ test "shared_cell: keepAll validates unique registry cells" {
     keepAll(.{ C1, C2 });
     try std.testing.expectEqual(@as(u32, 1), C1.get().*);
     try std.testing.expectEqual(@as(u32, 2), C2.get().*);
+}
+
+test "shared_cell: typeIdentityHash distinguishes same-size structs with different field types" {
+    const AsU32 = struct { x: u32, y: u32 };
+    const AsF32 = struct { x: f32, y: f32 };
+    try std.testing.expectEqual(@sizeOf(AsU32), @sizeOf(AsF32));
+    try std.testing.expect(typeIdentityHash(AsU32) != typeIdentityHash(AsF32));
 }

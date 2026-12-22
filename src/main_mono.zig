@@ -16,7 +16,7 @@ pub const server_api_backend = @import("server_api_backend.zig");
 pub const host_backend = @import("host_backend.zig");
 pub const arch_registry_test = @import("arch/registry.zig");
 pub const std_options = main_mod.std_options;
-pub const VERSION = main_mod.VERSION;
+pub const version = main_mod.version;
 pub const removedFlagRefusal = main_mod.removedFlagRefusal;
 
 comptime {

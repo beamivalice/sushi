@@ -22,7 +22,9 @@ pub const std_options: std.Options = .{
     .allow_stack_tracing = true,
 };
 
-pub const VERSION: []const u8 = version_mod.current;
+pub fn version() []const u8 {
+    return version_mod.current();
+}
 pub const removedFlagRefusal = cli_flags.removedFlagRefusal;
 
 /// What a load asks the device, asked once before any load: a load that is the engine's then asks MLX nothing.
@@ -103,11 +105,11 @@ pub fn serveDispatched(allocator: std.mem.Allocator, io: std.Io, dispatch: *cli_
     // ── Launch Flags & Validation ──
     var launch = switch (cli_flags.tryParseLaunchArgs(allocator, io, dispatch.args, dispatch.arg_start)) {
         .print_version => {
-            cli_dispatch.printVersion(io, VERSION);
+            cli_dispatch.printVersion(io, version());
             return;
         },
         .print_guest_manifest => {
-            cli_dispatch.printGuestManifestCompat(io, VERSION);
+            cli_dispatch.printGuestManifestCompat(io, version());
             return;
         },
         .print_help => {
@@ -141,12 +143,12 @@ pub fn serveDispatched(allocator: std.mem.Allocator, io: std.Io, dispatch: *cli_
         dispatch.hosted,
         &dispatch.repl_after_serve,
     );
-    try cli_serve.initMetalAndLogBoot(io, &launch, VERSION);
+    try cli_serve.initMetalAndLogBoot(io, &launch, version());
 
     if (launch.serve_mode and launch.model_dir.len == 0) {
         // Headless boot: `--model-dir` given, no `--model`. Start with no
         // primary model; everything (chat + media) loads on demand through the registry.
-        try cli_serve.runHeadlessServe(io, allocator, &env, &launch, VERSION);
+        try cli_serve.runHeadlessServe(io, allocator, &env, &launch, version());
         return;
     }
 

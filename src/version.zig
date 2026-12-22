@@ -1,22 +1,27 @@
 //! `sushi --version` report — the versions of the app and embedded engine,
 //! WITHOUT booting the HTTP server. Keep this a pure formatter — `cli_dispatch`
-//! gathers the build-time pins (`version_options`) and runtime NAX status and
+//! gathers the build-time pins (`version_abi`) and runtime NAX status and
 //! calls `writeReport`.
 
 const std = @import("std");
+const version_abi = @import("version_abi.zig");
 
-/// Build-time SemVer string from `build.zig.zon` (or `-Dversion=`), isolated in `version_options`
-/// so bumping `.version` only invalidates targets that read it (`sushi`, `test-host`, `test-server`).
-pub const current: []const u8 = @import("version_options").version;
+/// Build-time SemVer string from `build.zig.zon` (or `-Dversion=`), isolated via `version_abi`
+/// so bumping `.version` or clean/dirty `git_describe` flips never taint shared `.o` units.
+pub fn current() []const u8 {
+    return version_abi.current();
+}
 
 /// Build-time `git describe --tags --always --dirty` output (or `-Dgit-describe=`), empty if unavailable.
-pub const git_describe: []const u8 = @import("version_options").git_describe;
+pub fn gitDescribe() []const u8 {
+    return version_abi.gitDescribe();
+}
 
 /// Every version string surfaced by `--version`.
 pub const Info = struct {
-    /// sushi app version (`version.current`).
+    /// sushi app version (`version.current()`).
     app: []const u8,
-    /// Build-time `git describe --tags --always --dirty` output (`version.git_describe`).
+    /// Build-time `git describe --tags --always --dirty` output (`version.gitDescribe()`).
     git: []const u8 = "",
     /// Inference engine name (e.g. `"cooler"`).
     engine: []const u8,

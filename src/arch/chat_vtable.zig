@@ -5,6 +5,7 @@
 const std = @import("std");
 const err_name = @import("../err_name.zig");
 const shared_cell = @import("../shared_cell.zig");
+const unit_split = @import("../unit_split.zig");
 const meta = @import("meta.zig");
 const config_types = @import("config_types.zig");
 const effort = @import("../effort.zig");
@@ -33,7 +34,9 @@ pub const ChatVTable = struct {
 };
 
 comptime {
-    err_name.assertNoRawErrors(ChatVTable);
+    if (@import("builtin").is_test or !unit_split.units_enabled or shared_cell.isUnitOwner(.host)) {
+        err_name.assertNoRawErrors(ChatVTable);
+    }
 }
 
 pub const Table = struct {

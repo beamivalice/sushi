@@ -36,7 +36,7 @@ pub fn printUsage(io: std.Io) void {
 pub fn printVersion(io: std.Io, app_version: []const u8) void {
     const info = version_mod.Info{
         .app = app_version,
-        .git = version_mod.git_describe,
+        .git = version_mod.gitDescribe(),
         .engine = "cooler",
         .nax = trunk.naxStatus(),
     };

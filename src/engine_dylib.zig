@@ -311,14 +311,14 @@ fn describe(st: *State, info: *abi.Info) !void {
     const a = st.arena.allocator();
     info.* = .{
         .name = .of("sushi"),
-        .version = .of(version_mod.current),
+        .version = .of(version_mod.current()),
         .caps = caps,
         .threading = .own_thread,
         .context_window = bills_ledger.getEffectiveContextLength(config),
         .max_concurrent = config.max_concurrent,
         .embedding_dims = 0,
         .eos = .of(try a.dupe(u32, config.eosTokenSlice())),
-        .startup = .of(try std.fmt.allocPrint(a, "sushi {s} serves {s} on Sushi Cooler; its log: {s}", .{ version_mod.current, config.model_type, log.filePath() orelse "none" })),
+        .startup = .of(try std.fmt.allocPrint(a, "sushi {s} serves {s} on Sushi Cooler; its log: {s}", .{ version_mod.current(), config.model_type, log.filePath() orelse "none" })),
     };
 }
 

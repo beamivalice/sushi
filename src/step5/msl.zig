@@ -1,6 +1,5 @@
 //! Pure leaf containing Step-5 MSL kernel source constants.
-//! Imports ONLY `std`, `../metal_keys.zig`, and `../kernels/msl/{metal_def,sparse}.zig`.
-const std = @import("std");
+//! Imports ONLY `../metal_keys.zig` and `../kernels/msl/{metal_def,sparse}.zig`.
 const metal_keys = @import("../metal_keys.zig");
 const metal_def = @import("../kernels/msl/metal_def.zig");
 const sparse = @import("../kernels/msl/sparse.zig");
@@ -169,8 +168,18 @@ pub const step5_attn = struct {
         \\for (int i = 0; i < 16; ++i) o[i] = 0.0f;
         \\const short r0 = s5_nax_r(lane, 0), c0f = s5_nax_c(lane, 0);
         \\const size_t kv_row_stride = size_t(G) * size_t(D);
+        \\#ifdef S5_SLAB
+        \\const uint S5_PG = uint(meta[10]);
+        \\const uint S5_KO = uint(meta[11]);
+        \\const uint S5_VO = uint(meta[12]);
+        \\#define S5_KP(t) ((const device bfloat16_t*)(slab + size_t((t) >> 3) * size_t(S5_PG) + size_t(S5_KO)) + size_t((t) & 7) * kv_row_stride + size_t(g) * size_t(D) + size_t(d0))
+        \\#define S5_VP(t) ((const device bfloat16_t*)(slab + size_t((t) >> 3) * size_t(S5_PG) + size_t(S5_VO)) + size_t((t) & 7) * kv_row_stride + size_t(g) * size_t(D) + size_t(d0))
+        \\#else
         \\const device bfloat16_t* k_base = k + size_t(g) * size_t(D) + size_t(d0);
         \\const device bfloat16_t* v_base = v + size_t(g) * size_t(D) + size_t(d0);
+        \\#define S5_KP(t) (k_base + size_t(t) * kv_row_stride)
+        \\#define S5_VP(t) (v_base + size_t(t) * kv_row_stride)
+        \\#endif
         \\int iter_begin = 0, iter_end = 0, iter_step = KT;
         \\int range_c0 = 0;
         \\const int meta_row = g * T + l;
@@ -200,7 +209,11 @@ pub const step5_attn = struct {
         \\        const int phys = entry & 0xFFFFFF;
         \\        const int valid = entry >> 24;
         \\        const int cand = phys * rsize + off;
+        \\#ifdef S5_SLAB
+        \\        if (entry >= 0 && off < valid && phys < N_kv) tok = cand;
+        \\#else
         \\        if (entry >= 0 && off < valid && cand < N_kv) tok = cand;
+        \\#endif
         \\      }
         \\    } else {
         \\      const int idx = it + int(tid);
@@ -217,7 +230,7 @@ pub const step5_attn = struct {
         \\    const int src = (fg & 1) ? rb : ra;
         \\    const int ch0 = (fg >> 1) * 16 + int(c0f);
         \\    metal::vec<bfloat16_t, 4> bv = metal::vec<bfloat16_t, 4>(bfloat16_t(0.0f));
-        \\    if (src >= 0) bv = *(const device metal::vec<bfloat16_t, 4>*)(k_base + size_t(src) * kv_row_stride + size_t(ch0));
+        \\    if (src >= 0) bv = *(const device metal::vec<bfloat16_t, 4>*)(S5_KP(src) + size_t(ch0));
         \\    kf[fg * 4 + 0] = bv[0]; kf[fg * 4 + 1] = bv[1]; kf[fg * 4 + 2] = bv[2]; kf[fg * 4 + 3] = bv[3];
         \\  }
         \\  float s[8] = { 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f };
@@ -284,7 +297,7 @@ pub const step5_attn = struct {
         \\    const int src = (fg & 1) ? rb : ra;
         \\    const int ch0 = (fg >> 1) * 16 + int(c0f);
         \\    metal::vec<bfloat16_t, 4> bv = metal::vec<bfloat16_t, 4>(bfloat16_t(0.0f));
-        \\    if (src >= 0) bv = *(const device metal::vec<bfloat16_t, 4>*)(v_base + size_t(src) * kv_row_stride + size_t(ch0));
+        \\    if (src >= 0) bv = *(const device metal::vec<bfloat16_t, 4>*)(S5_VP(src) + size_t(ch0));
         \\    vf[fg * 4 + 0] = bv[0]; vf[fg * 4 + 1] = bv[1]; vf[fg * 4 + 2] = bv[2]; vf[fg * 4 + 3] = bv[3];
         \\  }
         \\  const metal::vec<bfloat16_t, 4> ah0 = *(const threadgroup metal::vec<bfloat16_t, 4>*)(ph + int(r0) * PF_STR + int(c0f));
@@ -331,6 +344,9 @@ pub const step5_attn = struct {
         \\#endif
         \\  }
         \\}
+        \\#undef S5_KP
+        \\#undef S5_VP
+        \\#undef S5_SLAB
     ;
     pub const simd_source: [:0]const u8 =
         \\constexpr int HB = 16;
@@ -389,8 +405,18 @@ pub const step5_attn = struct {
         \\  #pragma clang loop unroll(full)
         \\  for (int d = 0; d < DT; ++d) o[r][d] = float2(0.0f);
         \\const size_t kv_row_stride = size_t(G) * size_t(D);
+        \\#ifdef S5_SLAB
+        \\const uint S5_PG = uint(meta[10]);
+        \\const uint S5_KO = uint(meta[11]);
+        \\const uint S5_VO = uint(meta[12]);
+        \\#define S5_KP(t) ((const device bfloat16_t*)(slab + size_t((t) >> 3) * size_t(S5_PG) + size_t(S5_KO)) + size_t((t) & 7) * kv_row_stride + size_t(g) * size_t(D) + size_t(d0))
+        \\#define S5_VP(t) ((const device bfloat16_t*)(slab + size_t((t) >> 3) * size_t(S5_PG) + size_t(S5_VO)) + size_t((t) & 7) * kv_row_stride + size_t(g) * size_t(D) + size_t(d0))
+        \\#else
         \\const device bfloat16_t* k_base = k + size_t(g) * size_t(D) + size_t(d0);
         \\const device bfloat16_t* v_base = v + size_t(g) * size_t(D) + size_t(d0);
+        \\#define S5_KP(t) (k_base + size_t(t) * kv_row_stride)
+        \\#define S5_VP(t) (v_base + size_t(t) * kv_row_stride)
+        \\#endif
         \\int iter_begin = 0, iter_end = 0, iter_step = KT;
         \\int range_c0 = 0;
         \\const int meta_row = g * T + l;
@@ -420,7 +446,11 @@ pub const step5_attn = struct {
         \\        const int phys = entry & 0xFFFFFF;
         \\        const int valid = entry >> 24;
         \\        const int cand = phys * rsize + off;
+        \\#ifdef S5_SLAB
+        \\        if (entry >= 0 && off < valid && phys < N_kv) tok = cand;
+        \\#else
         \\        if (entry >= 0 && off < valid && cand < N_kv) tok = cand;
+        \\#endif
         \\      }
         \\    } else {
         \\      const int idx = it + int(tid);
@@ -441,8 +471,8 @@ pub const step5_attn = struct {
         \\    #pragma clang loop unroll(full)
         \\    for (int d = 0; d < DT; ++d) {
         \\      const int ch = d * 8 + fm;
-        \\      const float kv0 = (k0 >= 0) ? float(k_base[size_t(k0) * kv_row_stride + size_t(ch)]) : 0.0f;
-        \\      const float kv1 = (k1 >= 0) ? float(k_base[size_t(k1) * kv_row_stride + size_t(ch)]) : 0.0f;
+        \\      const float kv0 = (k0 >= 0) ? float(S5_KP(k0)[size_t(ch)]) : 0.0f;
+        \\      const float kv1 = (k1 >= 0) ? float(S5_KP(k1)[size_t(ch)]) : 0.0f;
         \\      const float2 kt = float2(kv0, kv1);
         \\      #pragma clang loop unroll(full)
         \\      for (int r = 0; r < RT; ++r) s5_simd_mma(sc[r][c], qf[r][d], kt);
@@ -517,7 +547,7 @@ pub const step5_attn = struct {
         \\      const int ch = d * 8 + fn;
         \\      float2 vf = float2(0.0f);
         \\      if (kv_row >= 0) {
-        \\        const uint packed2 = *(const device uint*)(v_base + size_t(kv_row) * kv_row_stride + size_t(ch));
+        \\        const uint packed2 = *(const device uint*)(S5_VP(kv_row) + size_t(ch));
         \\        vf = s5_bf16_u1_f2(packed2);
         \\      }
         \\      #pragma clang loop unroll(full)
@@ -558,6 +588,9 @@ pub const step5_attn = struct {
         \\#endif
         \\  }
         \\}
+        \\#undef S5_KP
+        \\#undef S5_VP
+        \\#undef S5_SLAB
     ;
     pub const nax_quant_source: [:0]const u8 =
         \\constexpr int HB = 16;
@@ -609,6 +642,31 @@ pub const step5_attn = struct {
         \\const int grp_idx = g * (D / 64) + (int(sg) >> 1);
         \\const size_t kv_grp_stride = size_t(G) * size_t(D / 64);
         \\const size_t kv_word_stride = (size_t(G) * size_t(D) * size_t(BITS)) >> 5;
+        \\#ifdef S5_SLAB
+        \\const uint S5_PG = uint(meta[10]);
+        \\const uint S5_KQ = uint(meta[11]), S5_KS = uint(meta[12]), S5_KB = uint(meta[13]);
+        \\const uint S5_VQ = uint(meta[14]), S5_VS = uint(meta[15]), S5_VB = uint(meta[16]);
+        \\#define S5_PAGE(t, off) (slab + size_t((t) >> 3) * size_t(S5_PG) + size_t(off))
+        \\#define S5_QP(t, off) ((const device uint32_t*)S5_PAGE(t, off) + size_t((t) & 7) * kv_word_stride)
+        \\#define S5_SP(t, off) ((const device bfloat16_t*)S5_PAGE(t, off) + size_t((t) & 7) * kv_grp_stride)
+        \\#define S5_KS_AT(t) S5_SP(t, S5_KS)[size_t(grp_idx)]
+        \\#define S5_KB_AT(t) S5_SP(t, S5_KB)[size_t(grp_idx)]
+        \\#define S5_VS_AT(t) S5_SP(t, S5_VS)[size_t(grp_idx)]
+        \\#define S5_VB_AT(t) S5_SP(t, S5_VB)[size_t(grp_idx)]
+        \\#define S5_KQ_ROW(t) S5_QP(t, S5_KQ)
+        \\#define S5_VQ_ROW(t) S5_QP(t, S5_VQ)
+        \\#define S5_KQ_DFLT S5_QP(0, S5_KQ)
+        \\#define S5_VQ_DFLT S5_QP(0, S5_VQ)
+        \\#else
+        \\#define S5_KS_AT(t) k_s[size_t(t) * kv_grp_stride + size_t(grp_idx)]
+        \\#define S5_KB_AT(t) k_b[size_t(t) * kv_grp_stride + size_t(grp_idx)]
+        \\#define S5_VS_AT(t) v_s[size_t(t) * kv_grp_stride + size_t(grp_idx)]
+        \\#define S5_VB_AT(t) v_b[size_t(t) * kv_grp_stride + size_t(grp_idx)]
+        \\#define S5_KQ_ROW(t) (k_q + size_t(t) * kv_word_stride)
+        \\#define S5_VQ_ROW(t) (v_q + size_t(t) * kv_word_stride)
+        \\#define S5_KQ_DFLT k_q
+        \\#define S5_VQ_DFLT v_q
+        \\#endif
         \\int iter_begin = 0, iter_end = 0, iter_step = KT;
         \\int range_c0 = 0;
         \\const int meta_row = g * T + l;
@@ -638,7 +696,11 @@ pub const step5_attn = struct {
         \\        const int phys = entry & 0xFFFFFF;
         \\        const int valid = entry >> 24;
         \\        const int cand = phys * rsize + off;
+        \\#ifdef S5_SLAB
+        \\        if (entry >= 0 && off < valid && phys < N_kv) tok = cand;
+        \\#else
         \\        if (entry >= 0 && off < valid && cand < N_kv) tok = cand;
+        \\#endif
         \\      }
         \\    } else {
         \\      const int idx = it + int(tid);
@@ -651,12 +713,12 @@ pub const step5_attn = struct {
         \\  }
         \\  threadgroup_barrier(metal::mem_flags::mem_threadgroup);
         \\  const int ra = rsrc[r0], rb = rsrc[r0 + 8];
-        \\  const bfloat16_t ksa = (ra >= 0) ? k_s[size_t(ra) * kv_grp_stride + size_t(grp_idx)] : bfloat16_t(0.0f);
-        \\  const bfloat16_t kba = (ra >= 0) ? k_b[size_t(ra) * kv_grp_stride + size_t(grp_idx)] : bfloat16_t(0.0f);
-        \\  const bfloat16_t ksb = (rb >= 0) ? k_s[size_t(rb) * kv_grp_stride + size_t(grp_idx)] : bfloat16_t(0.0f);
-        \\  const bfloat16_t kbb = (rb >= 0) ? k_b[size_t(rb) * kv_grp_stride + size_t(grp_idx)] : bfloat16_t(0.0f);
-        \\  const device uint32_t* kqa = (ra >= 0) ? (k_q + size_t(ra) * kv_word_stride) : k_q;
-        \\  const device uint32_t* kqb = (rb >= 0) ? (k_q + size_t(rb) * kv_word_stride) : k_q;
+        \\  const bfloat16_t ksa = (ra >= 0) ? S5_KS_AT(ra) : bfloat16_t(0.0f);
+        \\  const bfloat16_t kba = (ra >= 0) ? S5_KB_AT(ra) : bfloat16_t(0.0f);
+        \\  const bfloat16_t ksb = (rb >= 0) ? S5_KS_AT(rb) : bfloat16_t(0.0f);
+        \\  const bfloat16_t kbb = (rb >= 0) ? S5_KB_AT(rb) : bfloat16_t(0.0f);
+        \\  const device uint32_t* kqa = (ra >= 0) ? S5_KQ_ROW(ra) : S5_KQ_DFLT;
+        \\  const device uint32_t* kqb = (rb >= 0) ? S5_KQ_ROW(rb) : S5_KQ_DFLT;
         \\  bfloat16_t kf[16];
         \\  #pragma clang loop unroll(full)
         \\  for (int fg = 0; fg < 4; ++fg) {
@@ -722,12 +784,12 @@ pub const step5_attn = struct {
         \\      o[f * 8 + 4] *= cr1; o[f * 8 + 5] *= cr1; o[f * 8 + 6] *= cr1; o[f * 8 + 7] *= cr1;
         \\    }
         \\  }
-        \\  const bfloat16_t vsa = (ra >= 0) ? v_s[size_t(ra) * kv_grp_stride + size_t(grp_idx)] : bfloat16_t(0.0f);
-        \\  const bfloat16_t vba = (ra >= 0) ? v_b[size_t(ra) * kv_grp_stride + size_t(grp_idx)] : bfloat16_t(0.0f);
-        \\  const bfloat16_t vsb = (rb >= 0) ? v_s[size_t(rb) * kv_grp_stride + size_t(grp_idx)] : bfloat16_t(0.0f);
-        \\  const bfloat16_t vbb = (rb >= 0) ? v_b[size_t(rb) * kv_grp_stride + size_t(grp_idx)] : bfloat16_t(0.0f);
-        \\  const device uint32_t* vqa = (ra >= 0) ? (v_q + size_t(ra) * kv_word_stride) : v_q;
-        \\  const device uint32_t* vqb = (rb >= 0) ? (v_q + size_t(rb) * kv_word_stride) : v_q;
+        \\  const bfloat16_t vsa = (ra >= 0) ? S5_VS_AT(ra) : bfloat16_t(0.0f);
+        \\  const bfloat16_t vba = (ra >= 0) ? S5_VB_AT(ra) : bfloat16_t(0.0f);
+        \\  const bfloat16_t vsb = (rb >= 0) ? S5_VS_AT(rb) : bfloat16_t(0.0f);
+        \\  const bfloat16_t vbb = (rb >= 0) ? S5_VB_AT(rb) : bfloat16_t(0.0f);
+        \\  const device uint32_t* vqa = (ra >= 0) ? S5_VQ_ROW(ra) : S5_VQ_DFLT;
+        \\  const device uint32_t* vqb = (rb >= 0) ? S5_VQ_ROW(rb) : S5_VQ_DFLT;
         \\  bfloat16_t vf[16];
         \\  #pragma clang loop unroll(full)
         \\  for (int fg = 0; fg < 4; ++fg) {
@@ -781,6 +843,20 @@ pub const step5_attn = struct {
         \\#endif
         \\  }
         \\}
+        \\#undef S5_KS_AT
+        \\#undef S5_KB_AT
+        \\#undef S5_VS_AT
+        \\#undef S5_VB_AT
+        \\#undef S5_KQ_ROW
+        \\#undef S5_VQ_ROW
+        \\#undef S5_KQ_DFLT
+        \\#undef S5_VQ_DFLT
+        \\#ifdef S5_SLAB
+        \\#undef S5_PAGE
+        \\#undef S5_QP
+        \\#undef S5_SP
+        \\#undef S5_SLAB
+        \\#endif
     ;
     pub const simd_quant_source: [:0]const u8 =
         \\constexpr int HB = 16;
@@ -839,6 +915,31 @@ pub const step5_attn = struct {
         \\const int grp_idx = g * (D / 64) + (int(sg) >> 1);
         \\const size_t kv_grp_stride = size_t(G) * size_t(D / 64);
         \\const size_t kv_word_stride = (size_t(G) * size_t(D) * size_t(BITS)) >> 5;
+        \\#ifdef S5_SLAB
+        \\const uint S5_PG = uint(meta[10]);
+        \\const uint S5_KQ = uint(meta[11]), S5_KS = uint(meta[12]), S5_KB = uint(meta[13]);
+        \\const uint S5_VQ = uint(meta[14]), S5_VS = uint(meta[15]), S5_VB = uint(meta[16]);
+        \\#define S5_PAGE(t, off) (slab + size_t((t) >> 3) * size_t(S5_PG) + size_t(off))
+        \\#define S5_QP(t, off) ((const device uint32_t*)S5_PAGE(t, off) + size_t((t) & 7) * kv_word_stride)
+        \\#define S5_SP(t, off) ((const device bfloat16_t*)S5_PAGE(t, off) + size_t((t) & 7) * kv_grp_stride)
+        \\#define S5_KS_AT(t) S5_SP(t, S5_KS)[size_t(grp_idx)]
+        \\#define S5_KB_AT(t) S5_SP(t, S5_KB)[size_t(grp_idx)]
+        \\#define S5_VS_AT(t) S5_SP(t, S5_VS)[size_t(grp_idx)]
+        \\#define S5_VB_AT(t) S5_SP(t, S5_VB)[size_t(grp_idx)]
+        \\#define S5_KQ_ROW(t) S5_QP(t, S5_KQ)
+        \\#define S5_VQ_ROW(t) S5_QP(t, S5_VQ)
+        \\#define S5_KQ_DFLT S5_QP(0, S5_KQ)
+        \\#define S5_VQ_DFLT S5_QP(0, S5_VQ)
+        \\#else
+        \\#define S5_KS_AT(t) k_s[size_t(t) * kv_grp_stride + size_t(grp_idx)]
+        \\#define S5_KB_AT(t) k_b[size_t(t) * kv_grp_stride + size_t(grp_idx)]
+        \\#define S5_VS_AT(t) v_s[size_t(t) * kv_grp_stride + size_t(grp_idx)]
+        \\#define S5_VB_AT(t) v_b[size_t(t) * kv_grp_stride + size_t(grp_idx)]
+        \\#define S5_KQ_ROW(t) (k_q + size_t(t) * kv_word_stride)
+        \\#define S5_VQ_ROW(t) (v_q + size_t(t) * kv_word_stride)
+        \\#define S5_KQ_DFLT k_q
+        \\#define S5_VQ_DFLT v_q
+        \\#endif
         \\int iter_begin = 0, iter_end = 0, iter_step = KT;
         \\int range_c0 = 0;
         \\const int meta_row = g * T + l;
@@ -868,7 +969,11 @@ pub const step5_attn = struct {
         \\        const int phys = entry & 0xFFFFFF;
         \\        const int valid = entry >> 24;
         \\        const int cand = phys * rsize + off;
+        \\#ifdef S5_SLAB
+        \\        if (entry >= 0 && off < valid && phys < N_kv) tok = cand;
+        \\#else
         \\        if (entry >= 0 && off < valid && cand < N_kv) tok = cand;
+        \\#endif
         \\      }
         \\    } else {
         \\      const int idx = it + int(tid);
@@ -888,12 +993,12 @@ pub const step5_attn = struct {
         \\  #pragma clang loop unroll(full)
         \\  for (int c = 0; c < KC; ++c) {
         \\    const int k0 = rsrc[c * 8 + fn], k1 = rsrc[c * 8 + fn + 1];
-        \\    const bfloat16_t ks0 = (k0 >= 0) ? k_s[size_t(k0) * kv_grp_stride + size_t(grp_idx)] : bfloat16_t(0.0f);
-        \\    const bfloat16_t kb0 = (k0 >= 0) ? k_b[size_t(k0) * kv_grp_stride + size_t(grp_idx)] : bfloat16_t(0.0f);
-        \\    const bfloat16_t ks1 = (k1 >= 0) ? k_s[size_t(k1) * kv_grp_stride + size_t(grp_idx)] : bfloat16_t(0.0f);
-        \\    const bfloat16_t kb1 = (k1 >= 0) ? k_b[size_t(k1) * kv_grp_stride + size_t(grp_idx)] : bfloat16_t(0.0f);
-        \\    const device uint32_t* kq0 = (k0 >= 0) ? (k_q + size_t(k0) * kv_word_stride) : k_q;
-        \\    const device uint32_t* kq1 = (k1 >= 0) ? (k_q + size_t(k1) * kv_word_stride) : k_q;
+        \\    const bfloat16_t ks0 = (k0 >= 0) ? S5_KS_AT(k0) : bfloat16_t(0.0f);
+        \\    const bfloat16_t kb0 = (k0 >= 0) ? S5_KB_AT(k0) : bfloat16_t(0.0f);
+        \\    const bfloat16_t ks1 = (k1 >= 0) ? S5_KS_AT(k1) : bfloat16_t(0.0f);
+        \\    const bfloat16_t kb1 = (k1 >= 0) ? S5_KB_AT(k1) : bfloat16_t(0.0f);
+        \\    const device uint32_t* kq0 = (k0 >= 0) ? S5_KQ_ROW(k0) : S5_KQ_DFLT;
+        \\    const device uint32_t* kq1 = (k1 >= 0) ? S5_KQ_ROW(k1) : S5_KQ_DFLT;
         \\    #pragma clang loop unroll(full)
         \\    for (int d = 0; d < DT; ++d) {
         \\      const int col = col_base + d * 8 + fm;
@@ -961,9 +1066,9 @@ pub const step5_attn = struct {
         \\  #pragma clang loop unroll(full)
         \\  for (int c = 0; c < KC; ++c) {
         \\    const int kv_row = rsrc[c * 8 + fm];
-        \\    const bfloat16_t vs = (kv_row >= 0) ? v_s[size_t(kv_row) * kv_grp_stride + size_t(grp_idx)] : bfloat16_t(0.0f);
-        \\    const bfloat16_t vb = (kv_row >= 0) ? v_b[size_t(kv_row) * kv_grp_stride + size_t(grp_idx)] : bfloat16_t(0.0f);
-        \\    const device uint32_t* vq = (kv_row >= 0) ? (v_q + size_t(kv_row) * kv_word_stride) : v_q;
+        \\    const bfloat16_t vs = (kv_row >= 0) ? S5_VS_AT(kv_row) : bfloat16_t(0.0f);
+        \\    const bfloat16_t vb = (kv_row >= 0) ? S5_VB_AT(kv_row) : bfloat16_t(0.0f);
+        \\    const device uint32_t* vq = (kv_row >= 0) ? S5_VQ_ROW(kv_row) : S5_VQ_DFLT;
         \\    float2 pa[RT];
         \\    #pragma clang loop unroll(full)
         \\    for (int r = 0; r < RT; ++r) {
@@ -1012,6 +1117,20 @@ pub const step5_attn = struct {
         \\#endif
         \\  }
         \\}
+        \\#undef S5_KS_AT
+        \\#undef S5_KB_AT
+        \\#undef S5_VS_AT
+        \\#undef S5_VB_AT
+        \\#undef S5_KQ_ROW
+        \\#undef S5_VQ_ROW
+        \\#undef S5_KQ_DFLT
+        \\#undef S5_VQ_DFLT
+        \\#ifdef S5_SLAB
+        \\#undef S5_PAGE
+        \\#undef S5_QP
+        \\#undef S5_SP
+        \\#undef S5_SLAB
+        \\#endif
     ;
     pub const merge_source: [:0]const u8 =
         \\constexpr uint TG = 64u;
@@ -1053,94 +1172,10 @@ pub const step5_attn = struct {
         \\  dst[d] = static_cast<bfloat16_t>(acc * inv);
         \\}
     ;
-    pub fn comptimeReplace(comptime src: []const u8, comptime needle: []const u8, comptime repl: []const u8) []const u8 {
-        comptime {
-            @setEvalBranchQuota(50_000_000);
-            const n = std.mem.count(u8, src, needle);
-            if (n == 0) return src;
-            const len = src.len - n * needle.len + n * repl.len;
-            var out: [len]u8 = undefined;
-            _ = std.mem.replace(u8, src, needle, repl, &out);
-            const done = out;
-            return &done;
-        }
-    }
-    pub fn comptimeTerminated(comptime s: []const u8) [:0]const u8 {
-        comptime {
-            var buf: [s.len:0]u8 = undefined;
-            @memcpy(buf[0..s.len], s);
-            buf[s.len] = 0;
-            const done = buf;
-            return &done;
-        }
-    }
-    pub fn comptimeContains(comptime s: []const u8, comptime needle: []const u8) bool {
-        comptime {
-            @setEvalBranchQuota(50_000_000);
-            return std.mem.indexOf(u8, s, needle) != null;
-        }
-    }
-    pub const slab_bf16_prelude: []const u8 =
-        \\const uint S5_PG = uint(meta[10]);
-        \\const uint S5_KO = uint(meta[11]);
-        \\const uint S5_VO = uint(meta[12]);
-        \\#define S5_KP(t) ((const device bfloat16_t*)(slab + size_t((t) >> 3) * size_t(S5_PG) + size_t(S5_KO)) + size_t((t) & 7) * kv_row_stride + size_t(g) * size_t(D) + size_t(d0))
-        \\#define S5_VP(t) ((const device bfloat16_t*)(slab + size_t((t) >> 3) * size_t(S5_PG) + size_t(S5_VO)) + size_t((t) & 7) * kv_row_stride + size_t(g) * size_t(D) + size_t(d0))
-        \\
-    ;
-    pub const slab_quant_prelude: []const u8 =
-        \\const uint S5_PG = uint(meta[10]);
-        \\const uint S5_KQ = uint(meta[11]), S5_KS = uint(meta[12]), S5_KB = uint(meta[13]);
-        \\const uint S5_VQ = uint(meta[14]), S5_VS = uint(meta[15]), S5_VB = uint(meta[16]);
-        \\#define S5_PAGE(t, off) (slab + size_t((t) >> 3) * size_t(S5_PG) + size_t(off))
-        \\#define S5_QP(t, off) ((const device uint32_t*)S5_PAGE(t, off) + size_t((t) & 7) * kv_word_stride)
-        \\#define S5_SP(t, off) ((const device bfloat16_t*)S5_PAGE(t, off) + size_t((t) & 7) * kv_grp_stride)
-        \\
-    ;
-    pub fn slabifyBf16(comptime src: []const u8) [:0]const u8 {
-        comptime {
-            var s: []const u8 = slab_bf16_prelude ++ src;
-            s = comptimeReplace(s, "const device bfloat16_t* k_base = k + size_t(g) * size_t(D) + size_t(d0);", "");
-            s = comptimeReplace(s, "const device bfloat16_t* v_base = v + size_t(g) * size_t(D) + size_t(d0);", "");
-            s = comptimeReplace(s, "k_base + size_t(src) * kv_row_stride", "S5_KP(src)");
-            s = comptimeReplace(s, "v_base + size_t(src) * kv_row_stride", "S5_VP(src)");
-            s = comptimeReplace(s, "k_base[size_t(k0) * kv_row_stride + size_t(ch)]", "S5_KP(k0)[size_t(ch)]");
-            s = comptimeReplace(s, "k_base[size_t(k1) * kv_row_stride + size_t(ch)]", "S5_KP(k1)[size_t(ch)]");
-            s = comptimeReplace(s, "v_base + size_t(kv_row) * kv_row_stride + size_t(ch)", "S5_VP(kv_row) + size_t(ch)");
-            // Remapped entries carry slab ids, not token regions: `cand < N_kv` would silently drop every `phys >= pos / 8`.
-            s = comptimeReplace(s, "off < valid && cand < N_kv", "off < valid && phys < N_kv");
-            if (comptimeContains(s, "k_base") or comptimeContains(s, "v_base") or comptimeContains(s, "cand < N_kv")) {
-                @compileError("step5_attn: a slab kernel site still reads the RAM K/V arrays");
-            }
-            return comptimeTerminated(s);
-        }
-    }
-    pub fn slabifyQuant(comptime src: []const u8) [:0]const u8 {
-        comptime {
-            var s: []const u8 = slab_quant_prelude ++ src;
-            const vars = [_][]const u8{ "ra", "rb", "k0", "k1", "kv_row" };
-            const sb = [_][2][]const u8{ .{ "k_s", "S5_KS" }, .{ "k_b", "S5_KB" }, .{ "v_s", "S5_VS" }, .{ "v_b", "S5_VB" } };
-            for (vars) |v| {
-                for (sb) |p| {
-                    s = comptimeReplace(s, p[0] ++ "[size_t(" ++ v ++ ") * kv_grp_stride + size_t(grp_idx)]", "S5_SP(" ++ v ++ ", " ++ p[1] ++ ")[size_t(grp_idx)]");
-                }
-                s = comptimeReplace(s, "(k_q + size_t(" ++ v ++ ") * kv_word_stride)", "S5_QP(" ++ v ++ ", S5_KQ)");
-                s = comptimeReplace(s, "(v_q + size_t(" ++ v ++ ") * kv_word_stride)", "S5_QP(" ++ v ++ ", S5_VQ)");
-            }
-            s = comptimeReplace(s, ": k_q;", ": S5_QP(0, S5_KQ);");
-            s = comptimeReplace(s, ": v_q;", ": S5_QP(0, S5_VQ);");
-            s = comptimeReplace(s, "off < valid && cand < N_kv", "off < valid && phys < N_kv");
-            const left = [_][]const u8{ "k_s[", "k_b[", "v_s[", "v_b[", "k_q +", "v_q +", ": k_q", ": v_q", "cand < N_kv" };
-            for (left) |l| {
-                if (comptimeContains(s, l)) @compileError("step5_attn: a slab quant kernel site still reads the RAM planes: " ++ l);
-            }
-            return comptimeTerminated(s);
-        }
-    }
-    pub const nax_slab_source: [:0]const u8 = slabifyBf16(nax_source);
-    pub const simd_slab_source: [:0]const u8 = slabifyBf16(simd_source);
-    pub const nax_quant_slab_source: [:0]const u8 = slabifyQuant(nax_quant_source);
-    pub const simd_quant_slab_source: [:0]const u8 = slabifyQuant(simd_quant_source);
+    pub const nax_slab_source: [:0]const u8 = "#define S5_SLAB\n" ++ nax_source;
+    pub const simd_slab_source: [:0]const u8 = "#define S5_SLAB\n" ++ simd_source;
+    pub const nax_quant_slab_source: [:0]const u8 = "#define S5_SLAB\n" ++ nax_quant_source;
+    pub const simd_quant_slab_source: [:0]const u8 = "#define S5_SLAB\n" ++ simd_quant_source;
     pub const slab_append_bf16_source: [:0]const u8 =
         \\const uint col = thread_position_in_grid.x;
         \\const uint r = thread_position_in_grid.y;

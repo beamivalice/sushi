@@ -2191,10 +2191,11 @@ fn handleUpdate(allocator: std.mem.Allocator, stream: *http_conn.Conn, headers: 
         if (r.code == 401) return http_conn.sendUnauthorized(allocator, stream);
         return http_conn.sendErrorResponse(allocator, stream, r.status, r.kind, r.message, r.code);
     }
-    const body = try std.fmt.allocPrint(allocator, "{{\"status\":\"updating\",\"from\":\"{s}\",\"to\":\"{s}\"}}", .{ update_mod.version, latest.? });
+    const cur = update_mod.version();
+    const body = try std.fmt.allocPrint(allocator, "{{\"status\":\"updating\",\"from\":\"{s}\",\"to\":\"{s}\"}}", .{ cur, latest.? });
     defer allocator.free(body);
     try http_conn.sendResponse(stream, "202 Accepted", "application/json", body);
-    log.info("[update] updating {s} -> {s} from the chat page; the server restarts\n", .{ update_mod.version, latest.? });
+    log.info("[update] updating {s} -> {s} from the chat page; the server restarts\n", .{ cur, latest.? });
     update_mod.relaunch_requested.store(true, .release);
     server_state.requestShutdown();
 }
