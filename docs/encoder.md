@@ -5,7 +5,7 @@ checkpoints into Sushi STQ/FAST6/FAST8 packs, folding adapters, quantizing gener
 tuning. Organized as an acyclic 5-layer DAG under `src/bento/{core,codecs,pipeline,arch,tune}/` (verified by
 `python3 scripts/bento_dag.py --bento-dag`), with `src/bento/tune/*.zig` compiled into a standalone parallel object
 (`bento_tune.o`, C-ABI seam `sushi_bento_tune_run` in `src/bento/tune_unit.zig`) linked into `bento`. The on-disk
-contract is [pack-format](pack-format.md); the numerical core is [engine-exl3-encoder](engine-exl3-encoder.md).
+contract is [pack-format](pack-format.md); the numerical core is [engine-trellis-encoder](engine-trellis-encoder.md).
 
 Index: [AGENTS.md](../AGENTS.md#docs-index). Related: [quality-kld](quality-kld.md),
 [engine-expert-streaming](engine-expert-streaming.md), [flags](flags.md).
@@ -157,7 +157,7 @@ routed down rows), then final mixer and `lm_head`. Grams accumulate every fourth
     shifts down banks to CPU; on DeepSeek-V4.1 BF16 captures, Apple10 tries Metal 4 MPP -> BF16 SIMD -> standard Metal,
     controlled by `SUSHI_ENCODER_NO_NAX=1` and `SUSHI_ENCODER_EXACT_FP32_DOWN=1`).
 - <a id="pin-pass"></a>**Pin pass (`--pin-pass`, default `64`):** `64` positions per side of the wrap matches full-pass
-  (`128`) KLD within seed noise while speeding up search ~13%; verified against `exl3_encode_pinpass.safetensors`
+  (`128`) KLD within seed noise while speeding up search ~13%; verified against `trellis_encode_pinpass.safetensors`
   (`tests/dump_encoder_pinpass_fixture.py`). Any value `!= 128` is stamped as `pin_pass` and bound into the resume key.
 - <a id="float32-factor"></a>**Float32 factor (`--factor-precision 32`):** runs block-LDL on direct Metal (`codecs/gpu_factor.zig`,
   with diagonal retry and f64 fallback, bound into resume key). Because the default f64 host factor now runs two banks
@@ -191,7 +191,7 @@ permuted; large 128-grid trunk linears (`self_attn.{q,o}_proj`, dense `mlp.*`, `
 (default K6; `--trunk stq --trunk-k 4|5|6`), `lm_head` and `model.embed_tokens` at K6; `k`/`v`/`g_proj`, all DSA
 `sparse_indexer_*`, `ssmax_s`, off-grid linears, and norms kept BF16/F32. Optional MTP-3 layers (`92..94`) write to
 `model-mtp-LL.safetensors` (`eh_proj`, `q`/`o_proj`, `mlp.*` at `trunk_rate`; untied `shared_head.output` at K6;
-refuses `--drafter-k`). Code source: `--capture <calib dir>` (verifies source hashes, enforces `MLX_ENABLE_TF32=0`,
+refuses `--drafter-k`). Code source: `--capture <calib dir>` (verifies source hashes, enforces `SUSHI_ENABLE_TF32=0`,
 uses post-SiLU clamped SwiGLU `limit = 7` for down Hessians), `--identity-hessian`, or `--synthetic-codes`.
 `SUSHI_ENCODER_STEP5_LAYERS=<L,...>` encodes a subset. End-to-end test: `tests/test_step5_pack_recipe.sh`.
 

@@ -6,15 +6,15 @@
 
 | Group | Units | Compiler flags | Contents |
 |---|---:|---|---|
-| Lean stock MLX (`src/tensor/metallib/*.metal`) | 16 | `-fno-fast-math` | `quantized`, `quantized_nax`, `steel_gemm_splitk`, `steel_gemm_fused_nax`, `steel_gemm_fused`, `steel_gemm_splitk_nax`, `fp_quantized_nax`, `fp_quantized`, `sort`, `gemv`, `steel_attention_nax`, `stock_small_a`, `sdpa_vector`, `reduce`, `stock_small_b`, `rdma_coherent` |
-| Whole-file MLX (`src/tensor/metallib/mlx/`) | 1 | `-fno-fast-math` | `fence` (uses `#pragma METAL internals : enable`) |
+| Lean stock (`src/tensor/metallib/*.metal`) | 16 | `-fno-fast-math` | `quantized`, `quantized_nax`, `steel_gemm_splitk`, `steel_gemm_fused_nax`, `steel_gemm_fused`, `steel_gemm_splitk_nax`, `fp_quantized_nax`, `fp_quantized`, `sort`, `gemv`, `steel_attention_nax`, `stock_small_a`, `sdpa_vector`, `reduce`, `stock_small_b`, `rdma_coherent` |
+| Whole-file vendored (`src/tensor/metallib/mlx/`) | 1 | `-fno-fast-math` | `fence` (uses `#pragma METAL internals : enable`) |
 | Generated shared / Trellis / NAX / ops (`gen-metallib`) | 25 | `-fmetal-math-mode=safe` | `trellis_fz_nax` (6), `trellis_rg_simd` (5), `trellis_fz_simd` (6), `nax_small` (2), `trellis_rows_nax` (2), `shared_simd` (1), `ops_all` (1), `trellis_simd` (1), `trellis_rows_simd` (1) |
 | Generated per-arch SIMD (`src/<arch>/metallib.zig`) | 4 | `-fmetal-math-mode=safe` | `arch_dsv41_simd`, `arch_mistral5_simd`, `arch_qwen4_simd`, `arch_step5_simd` |
 | **Shipping total (`sushi.metallib`)** | **46** | — | **2,085 functions**, stitched via `xcrun metallib --split-module-without-linking` |
 | Test/ubench-only (`with_tests`) | +1 | `-fmetal-math-mode=safe` | `test_kernels` (`shared.test_specs` + arch `test_specs`), excluded from `zig-out/lib/sushi.metallib` |
 
 - `gen-metallib` also writes `zig-out/lib/sushi.metallib.manifest.json` (16 stock units, compiler flags, 1,506 generated kernel entries) for `insight air` and build tooling.
-- `build/metallib.zig:addLiteMetallib` compiles only the custom units needed by `litegpu-test` (`all`, `shared`, `dsv41`, `qwen4`), skipping all 16 heavy stock MLX units.
+- `build/metallib.zig:addLiteMetallib` compiles only the custom units needed by `litegpu-test` (`all`, `shared`, `dsv41`, `qwen4`), skipping all 16 heavy stock units.
 - Only `gen-metallib` builds with `build_options.metallib_codegen = true`; `sushi`, `sushi-ubench`, and test binaries set it `false` so build-time Metal codegen closures are not analyzed or linked.
 
 ## Policy & Invariants

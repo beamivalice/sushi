@@ -32,8 +32,8 @@ The original Stage 1–5 blueprint planned exact per-frame replay tables (`plan_
 
 | Subsystem | Live implementation (`src/`) |
 |---|---|
-| Billing & ledger DAG | `src/billing/`: `ledger.zig` (Rank 0), `residency.zig` (Rank 0), `machine.zig` (Rank 1), `refusal.zig` (Rank 2), `policy.zig` (Rank 3), `ledger_plan.zig` (Rank 4, MLX-free), `fixtures_test.zig` (Rank 5), `budget.zig` (Rank 6), `root.zig` & `static_bill.zig` (top) |
-| Offline dry-load bill | `src/memory_bill.zig` (`sushi memory-bill <pack>`) + `src/arch/memory_bill.zig` (arch-agnostic seam via `registry.Tag`, MLX-free) |
+| Billing & ledger DAG | `src/billing/`: `ledger.zig` (Rank 0), `residency.zig` (Rank 0), `machine.zig` (Rank 1), `refusal.zig` (Rank 2), `policy.zig` (Rank 3), `ledger_plan.zig` (Rank 4, host-tier), `fixtures_test.zig` (Rank 5), `budget.zig` (Rank 6), `root.zig` & `static_bill.zig` (top) |
+| Offline dry-load bill | `src/memory_bill.zig` (`sushi memory-bill <pack>`) + `src/arch/memory_bill.zig` (arch-agnostic seam via `registry.Tag`, host-tier) |
 | D97 plan & arena runtime | `src/tensor/plan/`: `plan_api.zig`, `plan_trace.zig`, `plan_region.zig`, `probe_driver.zig`, `arena_host.zig`, `dispatch.zig`, `cliffs.zig`, `envelope_hash.zig`, `fixed_ring.zig`, `sample_arena.zig`, `sample_binding.zig`, `encode_media.zig` |
 | Cached plan envelopes | `<key_hex32>.plan.bin` beside `manifest.bin` (`src/pipeline_manifest.zig`, `src/arch/cooler_pipelines.zig`) |
 | Persistent state owners | `src/row_store.zig`, `src/tensor/plan/fixed_ring.zig`, `src/tensor/plan/encode_media.zig`, plus per-arch `dsv41_store.zig`, `qwen4_store.zig`, `step5_store.zig` |
@@ -50,7 +50,7 @@ The original Stage 1–5 blueprint planned exact per-frame replay tables (`plan_
 | `slots` | Expert-streaming slabs, bounce, union workspace, kept scales (`expert_io.slab_bytes`) | Seal (`ModelBill`) |
 | `kv_slab` | SSD KV-offload slab pool (`kv_offload/types.zig` `slab_bytes`, pinned-tail + LRU frames) | Seal (`ModelBill`) |
 | `static` | Pool buffers kept past the warm (`h.pool -| b.held.pool`: tables, maps, kernel config arrays, pre-filled caches) | Seal (`ModelBill`) |
-| `pipelines` | Metal driver remainder (`Before.pipelinesSince`: `MTLDevice.currentAllocatedSize` delta minus counted engine, MLX, and aliased buffers, crediting pre-load free buffers trimmed during warm) | Seal (`ModelBill`) |
+| `pipelines` | Metal driver remainder (`Before.pipelinesSince`: `MTLDevice.currentAllocatedSize` delta minus counted engine and aliased buffers, crediting pre-load free buffers trimmed during warm) | Seal (`ModelBill`) |
 | `arena` | Exact Metal arena delta (`h.arena -| b.held.arena`: own `NarrowArena` + any shared wide arena growth) | Seal (`ModelBill`) |
 | `host` | Load-scoped host memory: Qwen4 SSD-first held restore points (`policy.heldPointsBill`); `0` on `dsv41`, `step5` | Seal (`ModelBill`) |
 | `margin` | Per-GPU S6 Metal driver/command-buffer margin (`machine.billMarginBytes()`: `128 MiB` on `applegpu_g17s`/`applegpu_g17d` with `> 32 GiB` RAM; `256 MiB` conservative default on `<= 32 GiB` or unmeasured GPUs) | Seal (`ModelBill`) |
@@ -68,7 +68,7 @@ request bill = RequestTerms.at(reach) + encode + media + projection
 ```
 
 <a id="caches"></a>
-- **Pool closure & pre-filled caches.** At `warmEnded`, Cooler sets the model's turn gate to `.refuse` (`PoolClosed`). Dynamic miss-filling caches (`exl3/side_cache.zig`, `exl3/linear.zig` input ring) refuse dry fills (`CacheFillDry`); served wide forwards scope GEMM inputs inside `exl3.linear.GemmScope`, and persistent static arrays are built before the seal.
+- **Pool closure & pre-filled caches.** At `warmEnded`, Cooler sets the model's turn gate to `.refuse` (`PoolClosed`). Dynamic miss-filling caches (`trellis/side_cache.zig`, `trellis/linear.zig` input ring) refuse dry fills (`CacheFillDry`); served wide forwards scope GEMM inputs inside `trellis.linear.GemmScope`, and persistent static arrays are built before the seal.
 - **Unseen & held-budget accounting (`unseenBeside`, `heldBudgetBeside`).** Once sealed (`Ledger.holdWhole`), a ledger publishes `unseen = limit -| seen -| parked -| min(live_seen, state)` into `unseen_total` and its full `held_budget` into `held_budget_total` (kept in sync on `setBudget`/`cede`/`restore`/`letGo`) so other models' preflights and off-ledger `policy.otherModelsPromised` count every sibling ledger's full budget `B` lock-free without double-counting already-resident allocations (`live_seen`).
 
 <a id="recorder"></a>
@@ -123,7 +123,7 @@ request bill = RequestTerms.at(reach) + encode + media + projection
 <a id="state"></a>
 ## 7. Persistent state
 
-- **Append-only rows**: `src/row_store.zig` and per-arch stores (`dsv41_store.zig`, `qwen4_store.zig`, `step5_store.zig`) reserve capacity for the request's reach before forwards run and write appends eagerly in place (`mlx_pages.InPlace.landed`), eliminating lazy-update scratch escapes.
+- **Append-only rows**: `src/row_store.zig` and per-arch stores (`dsv41_store.zig`, `qwen4_store.zig`, `step5_store.zig`) reserve capacity for the request's reach before forwards run and write appends eagerly in place (`tensor_pages.InPlace.landed`), eliminating lazy-update scratch escapes.
 - **Fixed rings (`fixed_ring.zig`)**: logits, tokens, open groups, marks, handover, and restore-point slots are pre-allocated fixed blocks written in place. `plan_api.fixedWriteAction` forbids allocating or CoW-splitting a non-sole fixed block while `plan.arenaActive()` is true (`error.FixedBlocksHeld` instead of `PlanEscape`).
 - **Media (`encode_media.zig`)**: per-request `[1, rows, out_dim]` page-aligned `Media` buffers written in place by wide vision encodes (`ArenaHost.beginWide`) and billed on `.state` beside host f32 pixels on `.media`.
 - **Direct SSD restore**: `DiskTier.beginPoint` / `PointSink` reads persisted prefix points directly into reserved state blocks without staging copies.
@@ -133,7 +133,7 @@ request bill = RequestTerms.at(reach) + encode + media + projection
 
 ### Serving load sequence (`src/model_load/cooler_lifecycle.zig`)
 
-1. `LoadTransaction.init` snapshots `static_bill.Before.now()` (engine pool/mapped/arena/free/aliased, `owned_bytes`, `slab_bytes`, `kv_slab`, Metal allocated, MLX active+cache).
+1. `LoadTransaction.init` snapshots `static_bill.Before.now()` (engine pool/mapped/arena/free/aliased, `owned_bytes`, `slab_bytes`, `kv_slab`, Metal allocated, GPU active+cache).
 2. Weights, expert slabs, and KV-offload slabs load; `openLedger` calls `static_bill.open(config, before)` (trimming load-time pool scratch, computing `B = budgetWithin(budgetFor(before), config)`).
 3. `bills.refuseStaticChunkBeforePlans` fails fast if even the narrowest chunk without an arena cannot fit `room` (D112).
 4. `arch_cooler.planRecord` loads a cached `.plan.bin` envelope or runs dry probes to measure narrow/encode/wide needs.
@@ -144,7 +144,7 @@ request bill = RequestTerms.at(reach) + encode + media + projection
 
 ### Offline dry-load bill (`src/memory_bill.zig`, `src/arch/memory_bill.zig`)
 
-`sushi memory-bill <pack> [--json] [--ctx-size ...] [--memory-budget-gb ...] [--weight-budget-gb ...] [--ssd-budget-gb ...] [--kv-quant ...] [--kv-offload on|off] [--plan-envelope <file>] ...` computes the full weight split, streaming plan, arena need, margin, context, and fit/refusal breakdown **without starting a server, waking MLX, or loading GPU weights**:
+`sushi memory-bill <pack> [--json] [--ctx-size ...] [--memory-budget-gb ...] [--weight-budget-gb ...] [--ssd-budget-gb ...] [--kv-quant ...] [--kv-offload on|off] [--plan-envelope <file>] ...` computes the full weight split, streaming plan, arena need, margin, context, and fit/refusal breakdown **without starting a server or loading GPU weights**:
 - Reads `config.json` and safetensors headers (`CheckpointCatalog`), dispatching arch-specific weight splits and CLI options through `src/arch/memory_bill.zig` (`BillEnv`, zero global mutation).
 - Reuses a matching cached `.plan.bin` envelope (`cached_plan_envelope`) when found under the pipeline manifest root (or `--plan-envelope`), falling back to `analytical_preload_bound` (or `mlx_transient_reserve` on MLX packs).
 - Supports all `--kv-offload`, `--loop`, `--drop-expert`, and per-arch flags, and runs in `zig build test-host` (`tests/test_memory_bill.sh`).

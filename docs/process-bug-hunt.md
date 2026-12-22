@@ -37,13 +37,13 @@ Rules: [AGENTS.md](../AGENTS.md#team-process). Tests and tiers: [testsuite](test
   Scratch tests may print to stderr (never stdout) and are exempt from the quiet-test rule.
 - Leave a one-line local proof marked `// SCRATCH PROOF`.
 - Exercise error paths via the fault injectors:
-  - `mlx.fault.arm(k)` fails the k-th checked MLX call (`src/mlx.zig`);
-  - `mlx.engine.fault.arm(k)` makes the Cooler pool refuse its k-th buffer (`src/tensor/core.zig`; `armEvery()` refuses
+  - `tensor.fault.arm(k)` fails the k-th checked tensor call (`src/tensor.zig`);
+  - `tensor.engine.fault.arm(k)` makes the Cooler pool refuse its k-th buffer (`src/tensor/core.zig`; `armEvery()` refuses
     every buffer until `disarm()`, for fallback paths).
-  - Sweep by site, never by guessing call numbers: `mlx.sweepPoints` or `mlx.sweepSites` (armed with `armAt`) records a
-    clean run and returns each site's first/last call; assert each armed point fired (`mlx.fault.didFire()`, or
-    `!mlx.engine.fault.armed()`).
-- Detect uninitialized reads with `mlx.engine.poison`: set `mlx.engine.poison.byte`, and call `mlx.engine.poison.free(b)`
+  - Sweep by site, never by guessing call numbers: `tensor.sweepPoints` or `tensor.sweepSites` (armed with `armAt`) records a
+    clean run and returns each site's first/last call; assert each armed point fired (`tensor.fault.didFire()`, or
+    `!tensor.engine.fault.armed()`).
+- Detect uninitialized reads with `tensor.engine.poison`: set `tensor.engine.poison.byte`, and call `tensor.engine.poison.free(b)`
   to overwrite free pool buffers; clean bytes must still come back.
 
 A hunter never commits, pushes, stashes, or edits product code, never loads a real pack, boots the `sushi` binary, uses

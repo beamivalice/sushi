@@ -52,14 +52,14 @@ Derived from `stepfun-ai/Step-5-Preview-BF16` (**2,449** tensors, `1,208,684,168
 ### 2.2 Precision Contract
 - **Attention (`step5_attn.zig`):** `Q · K^T` and online softmax run in **FP32** on both arms. NAX (`sushi_step5_attn_nax`, M5 `matrix_g17`) splits `P` into two BF16 halves (`ph`/`pl`) for `16×32×16` `matmul2d`; SIMD (`sushi_step5_attn_simd`, M1–M4) runs IEEE FP32 `simdgroup_float8x8` MMA for both `Q · K^T` and `P · V`.
 - **DSA indexer (`step5_index.zig`):** `sushi_step5_idx_score` is a single FP32 kernel; `index_q` and CSA summaries round through exact OCP FP8 E4M3fn (saturating `> 448` to `0x7E`, `NaN` to `0x7F`); `w_lin` is a BF16 matmul cast to FP32 and scaled by `hpg_idx ** -0.5`.
-- **Router & MoE FFN (`step5_forward.zig`, `step5_model.zig`):** `routeLayer` and FFN run under `mlx.engine.exactF32()` so multi-row forwards (`rows >= 2`) never downcast to TF32 on NAX. Resident (`moeStqRouted`) and streamed (`moeStqStreamed`) STQ MoE accumulate routed outputs in slot-order FP32, round once to BF16, and add ungated `share_expert` in FP32 — byte-identical to BF16 MoE.
-- **KLD capture & encoder Hessians:** enforce `MLX_ENABLE_TF32=0`.
+- **Router & MoE FFN (`step5_forward.zig`, `step5_model.zig`):** `routeLayer` and FFN run under `engine.exactF32()` so multi-row forwards (`rows >= 2`) never downcast to TF32 on NAX. Resident (`moeStqRouted`) and streamed (`moeStqStreamed`) STQ MoE accumulate routed outputs in slot-order FP32, round once to BF16, and add ungated `share_expert` in FP32 — byte-identical to BF16 MoE.
+- **KLD capture & encoder Hessians:** enforce `SUSHI_ENABLE_TF32=0`.
 
 ### 2.3 MLP, MoE & MTP-3
 - **4 Dense Layers (`0, 1, 2, 91`):** `[13824, 4096]`, post-SiLU `clamped_swiglu` (`limit = 7.0`: `(silu(gate.float()).clamp(max=7.0) * up.float().clamp(-7.0, 7.0)).to(bf16)`).
 - **88 MoE Layers (`3..90`):**
   - Router: `moe.gate` (`BF16 [352, 4096]`), `moe.router_bias` (`F32 [352]`); `scores = sigmoid(logits.float())`; top-8 on `scores + bias`, normalized `((s + b) - b) / (sum + 1e-20) * 3.0`.
-  - Routed (`352`, `top_k = 8`): `[1536, 4096]`, post-SiLU `clamped_swiglu` limit `7.0` (`POST_SILU_CLAMP_BIAS = 256`, `FC_I41 = 256 + L` in `sushi_exl3`), slot-order FP32 accumulate -> BF16.
+  - Routed (`352`, `top_k = 8`): `[1536, 4096]`, post-SiLU `clamped_swiglu` limit `7.0` (`POST_SILU_CLAMP_BIAS = 256`, `FC_I41 = 256 + L` in `sushi_trellis`), slot-order FP32 accumulate -> BF16.
   - Shared (`1` per layer): `[1536, 4096]`, post-SiLU `clamped_swiglu` limit `7.0`, ungated, added in FP32.
   - Cache-bias presets (`cache_bias_scale`, `expertStream.cache_bias = true`): `low = 0.05`, `medium = 0.15`, `high = 0.35`, `max = 1.00`.
 - **MTP-3 (`num_nextn_predict_layers = 3`, layers `92..94`):**
@@ -81,7 +81,7 @@ Derived from `stepfun-ai/Step-5-Preview-BF16` (**2,449** tensors, `1,208,684,168
 ## 3. Pack Contract, Static Memory Bill & SSD KV-Offload
 
 ### 3.1 STQ Pack Contract (`pack-format.md#step5-stq`)
-- **Routed experts (`exl3_k4`, `pair_major` only):** separate `gate_proj`, `up_proj`, `down_proj` banks (`trellis_pm` + `suh` + `svh`), with `moe.gate.weight` and `moe.router_bias` reordered to match rate groups. Pack-order `.trellis` is refused (`Exl3TileOrderUnsupported` / `Step5PackOrderRefused`); whole-number `swiglu_limits` (`7.0`) are enforced (`SwigluLimitNotWhole`).
+- **Routed experts (`trellis_k4`, `pair_major` only):** separate `gate_proj`, `up_proj`, `down_proj` banks (`trellis_pm` + `suh` + `svh`), with `moe.gate.weight` and `moe.router_bias` reordered to match rate groups. Pack-order `.trellis` is refused (`TrellisTileOrderUnsupported` / `Step5PackOrderRefused`); whole-number `swiglu_limits` (`7.0`) are enforced (`SwigluLimitNotWhole`).
 - **Trunk & optional MTP-3 (`SPEC1` pack-order):** `--trunk-k` (`K4`/`K5`/`K6`, default K6) on `H128`-divisible linears (`q/o_proj`, dense `mlp.*`, `share_expert.*`, MTP `eh_proj`/`q`/`o`/`mlp.*`); always `K6` on `lm_head`, `embed_tokens`, and untied MTP `shared_head.output`. Kept BF16/F32: `k/v/g_proj`, all `sparse_indexer_*`, `moe.gate`, `moe.router_bias`, and all norms.
 - **Vision (`vision-affine8`, `g128`):** all `191` eligible matrices quantize (`1.908 GiB` vs `3.690 GiB` BF16).
 - **BF16 checkpoint (`bf16_split`):** loads directly as lossless KLD teacher, calibration source, and tiny oracle format.
@@ -127,7 +127,7 @@ Uses shared `prefix_controller.Controller` (`src/arch/prefix_controller.zig`) wi
 
 Guarded by `tests/test_arch_drop.sh` (`step5` in `DROPPABLE`) and AST lints (`memory-bill-arch-seam`, `bills-leaf-import`, `arch-model-leaf-import`).
 
-- **Host-tier (MLX-free):** `step5_config.zig`, `step5_census.zig`, `step5_chat.zig`, `step5_flags.zig`, `step5_bill.zig`, `step5_slab_layout.zig`, `step5_fixtures.zig`.
+- **Host-tier:** `step5_config.zig`, `step5_census.zig`, `step5_chat.zig`, `step5_flags.zig`, `step5_bill.zig`, `step5_slab_layout.zig`, `step5_fixtures.zig`.
 - **Cooler Kernels (`metallib.zig`):** `step5_norm.zig`, `step5_rope.zig`, `step5_index.zig`, `step5_attn.zig`, `step5_route.zig`, `step5_kv.zig`, `step5_expert_mv.zig`, `step5_vision.zig`.
 - **Runtime & Static Bill:** `arch.zig`, `step5_model.zig`, `step5_forward.zig`, `step5_stq.zig`, `step5_embed.zig`, `step5_store.zig`, `step5_state.zig`, `step5_load.zig`, `step5_media.zig`, `step5_plan.zig`, `step5_sample_plan.zig`, `step5_encode_plan.zig`, `step5_held.zig`, `step5_prefix.zig`, `step5_offload.zig`, `step5_sched.zig`, `step5_mtp.zig`, `step5_drafter.zig`, `step5_drafter_head.zig`, `step5_contract.zig`, `ubench.zig`, `arch_tests.zig`, `step5_*_test.zig`.
 - **Calibration, KLD & Encoder:** `step5_layer_major.zig`, `step5_kld_capture.zig`, `src/bento/arch/step5.zig`, `src/bento/codecs/vision_affine.zig`, `tests/test_step5_pack_recipe.sh`.

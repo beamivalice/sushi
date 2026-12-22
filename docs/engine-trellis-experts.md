@@ -1,8 +1,8 @@
-# Engine: EXL3 / STQ trellis experts (`expert_layout == .exl3_k4`)
+# Engine: Trellis / STQ experts (`expert_layout == .trellis_k4`)
 
-How routed experts and dense trunk matrices in EXL3/STQ trellis format are decoded and multiplied: rates, codebooks,
-windows, unified dispatch policy, prefill GEMMs, decode chains, and parity bars. Read this before touching `src/exl3/`,
-`src/expert_store.zig`, or `moeExl3`.
+How routed experts and dense trunk matrices in Trellis/STQ format are decoded and multiplied: rates, codebooks,
+windows, unified dispatch policy, prefill GEMMs, decode chains, and parity bars. Read this before touching `src/trellis/`,
+`src/expert_store.zig`, or `moeTrellis`.
 
 Index: [AGENTS.md](../AGENTS.md#docs-index). Related: [pack-format](pack-format.md),
 [engine-kernels](engine-kernels.md), [engine-expert-streaming](engine-expert-streaming.md),
@@ -12,41 +12,41 @@ Index: [AGENTS.md](../AGENTS.md#docs-index). Related: [pack-format](pack-format.
 
 | File | Role |
 |---|---|
-| `src/expert_store.zig` | Expert layout detection from packed shapes (`.quantized_split` vs `.exl3_k4`); affine `(bits, group_size)` solved from geometry (`src/expert_quant.zig` re-exports) |
-| `src/device.zig` | Module `sushi_device`: GPU family/generation detection and silicon class (`Class`, `Profile`, `.matrix_g17`), imported by `sushi_exl3` |
-| `src/exl3/root.zig` | `sushi_exl3` public API: `parseExpertQuant`, `parseQuantBlock`, `moe`, `moeWithShared`, `moeWithGatedShared`, `moeClamped*`, `moePostSiluClamped*`, `moeRagged`, `dropHostArrays` |
-| `src/exl3/policy.zig` | Pure, MLX-free, host-testable dispatch policy (`SharedMode`, `Geometry`, `Overrides`, `DecodePolicy`, `UniformDecodePolicy`, `MoeI8Schedule`, `RowsMode`, `RowsGeom`, `NAX_TUNED`, `NAX_ULTRA_K5`/`K6`, `SIMD_TUNED`, `SIMD_SCALAR_TUNED`) |
-| `src/exl3/pack.zig` | Std-only EXL3/STQ pack index helpers: tensor keys (`EXL3_PREFIXES`), bank completeness, tile order, `LayerGroups`, `groupedLayerSpans` |
-| `src/exl3/layout.zig` | Rate-group constants (`max_groups = 32`, `pad_prefix = "__pad__."`, `page = 16384`), `Name`, `Layout`, `tileMajor` / `tileMajorInverse` |
-| `src/exl3/codebook_tables.zig` | STQ named codebook tables (`pair1-w16-v1`, `spec1-w15`, `spec1-w16`, `std1`), pinned digests, `resolve` and refusals |
-| `src/exl3/expert_exl3.zig` | Host reference decoders (MUL1, MCG, alpha, STD1, SPEC1, PAIR1), `Rate`, `Window`, `TileOrder`, `Decode`, fixtures |
-| `src/exl3/host_side.zig`, `side_cache.zig` | Module-side host bridge (1 side for `gen-metallib`, 2 beside MLX) and per-side GPU/host cache (`dropAll`) |
-| `src/exl3/kernels_source_{f16,i8,fused}.zig` | Pure Metal source leaves (zero `mlx_host`, policy, or arch imports, enforced by `scripts/lint/exl3_layer_import.zig`): F16 GEMM + prep/mid/reduce (`_f16`), INT8 NAX GEMM + Hadamard-to-INT8 (`_i8`), fused/grouped/lane decode (`_fused`) |
-| `src/exl3/moe_i8_{bm32,bn64,bn128}.zig` | INT8 NAX routed MoE kernel schedules (`BM=32 BN=64`, `BM=64 BN=64`, `BM=16 BN=128`) |
-| `src/exl3/kernel_source.zig` | Kernel source assembly: codebook/decode helpers, built-kernel slot table, `CfgCache` |
-| `src/exl3/expert_exl3_kernels.zig`, `*_test.zig` | Host dispatch, PSO caches, NAX probes, prefill GEMM (NAX FP16/INT8, simdmat, scalar), uniform decode chains (`moeSwigluFused`), parity tests |
-| `src/exl3/rate_groups.zig`, `*_kernels.zig`, `*_test.zig` | Rate-grouped `Ragged` banks, mixed-rate decode/verify/prefill dispatch, fused shared stages, Metal templates, GPU parity tests |
-| `src/exl3/project_rows*.zig` | Dense multi-row projections (`project_rows.zig`, `_dispatch`, `_finish`, `_i8`, `_source`, `_test`) backing `linear.zig` |
-| `src/exl3/linear.zig`, `trunk.zig`, `trunk_gemm.zig` | Dense trellis linears (`Geo`, `linearShared*`, `linearPair`, `linearExpanded`), STQ trunk wrapper (`matmul*`, `fuse`), wide decoded prefill GEMM (`>= 1024` rows) |
-| `src/exl3/stq_bank.zig`, `stq_embed.zig` | STQ bank loading/views and trellis-quantized token embedding gather |
-| `src/exl3/sorted_windows.zig`, `prefill_grid.zig` | GPU window table + sorted-inverse finish (`gpuWindowPrefillOn`) and physical grid transpose |
-| `src/exl3/fuse.zig`, `shared_trellis.zig`, `fold_{clamped,gated}.zig`, `riders_gated.zig`, `coop_rows2.zig` | Two-kernel launch fusion, trellis/affine shared-expert riders (clamped and sigmoid-gated), cooperative 2–4 row verify |
-| `src/exl3/{f32_truth,synth,geometry_5120x2304_test}.zig` | Shared f32-truth helpers, synthetic random banks, 5120×2304 rate-group parity cases |
-| `src/exl3_ubench/` | `sushi_exl3_ubench` module (`ubench.zig`, `bench_util.zig`) run by `sushi-ubench` |
+| `src/expert_store.zig` | Expert layout detection from packed shapes (`.quantized_split` vs `.trellis_k4`); affine `(bits, group_size)` solved from geometry (`src/expert_quant.zig` re-exports) |
+| `src/device.zig` | Module `sushi_device`: GPU family/generation detection and silicon class (`Class`, `Profile`, `.matrix_g17`), imported by `sushi_trellis` |
+| `src/trellis/root.zig` | `sushi_trellis` public API: `parseExpertQuant`, `parseQuantBlock`, `moe`, `moeWithShared`, `moeWithGatedShared`, `moeClamped*`, `moePostSiluClamped*`, `moeRagged`, `dropHostArrays` |
+| `src/trellis/policy.zig` | Pure, host-testable dispatch policy (`SharedMode`, `Geometry`, `Overrides`, `DecodePolicy`, `UniformDecodePolicy`, `MoeI8Schedule`, `RowsMode`, `RowsGeom`, `NAX_TUNED`, `NAX_ULTRA_K5`/`K6`, `SIMD_TUNED`, `SIMD_SCALAR_TUNED`) |
+| `src/trellis/pack.zig` | Std-only Trellis/STQ pack index helpers: tensor keys (`TRELLIS_PREFIXES`), bank completeness, tile order, `LayerGroups`, `groupedLayerSpans` |
+| `src/trellis/layout.zig` | Rate-group constants (`max_groups = 32`, `pad_prefix = "__pad__."`, `page = 16384`), `Name`, `Layout`, `tileMajor` / `tileMajorInverse` |
+| `src/trellis/codebook_tables.zig` | STQ named codebook tables (`pair1-w16-v1`, `spec1-w15`, `spec1-w16`, `std1`), pinned digests, `resolve` and refusals |
+| `src/trellis/expert_trellis.zig` | Host reference decoders (MUL1, MCG, alpha, STD1, SPEC1, PAIR1), `Rate`, `Window`, `TileOrder`, `Decode`, fixtures |
+| `src/trellis/host_side.zig`, `side_cache.zig` | Module-side host bridge (1 side for `gen-metallib`, 2 for Cooler/test) and per-side GPU/host cache (`dropAll`) |
+| `src/trellis/kernels_source_{f16,i8,fused}.zig` | Pure Metal source leaves (zero `tensor_host`, policy, or arch imports, enforced by `scripts/lint/trellis_layer_import.zig`): F16 GEMM + prep/mid/reduce (`_f16`), INT8 NAX GEMM + Hadamard-to-INT8 (`_i8`), fused/grouped/lane decode (`_fused`) |
+| `src/trellis/moe_i8_{bm32,bn64,bn128}.zig` | INT8 NAX routed MoE kernel schedules (`BM=32 BN=64`, `BM=64 BN=64`, `BM=16 BN=128`) |
+| `src/trellis/kernel_source.zig` | Kernel source assembly: codebook/decode helpers, built-kernel slot table, `CfgCache` |
+| `src/trellis/expert_trellis_kernels.zig`, `*_test.zig` | Host dispatch, PSO caches, NAX probes, prefill GEMM (NAX FP16/INT8, simdmat, scalar), uniform decode chains (`moeSwigluFused`), parity tests |
+| `src/trellis/rate_groups.zig`, `*_kernels.zig`, `*_test.zig` | Rate-grouped `Ragged` banks, mixed-rate decode/verify/prefill dispatch, fused shared stages, Metal templates, GPU parity tests |
+| `src/trellis/project_rows*.zig` | Dense multi-row projections (`project_rows.zig`, `_dispatch`, `_finish`, `_i8`, `_source`, `_test`) backing `linear.zig` |
+| `src/trellis/linear.zig`, `trunk.zig`, `trunk_gemm.zig` | Dense trellis linears (`Geo`, `linearShared*`, `linearPair`, `linearExpanded`), STQ trunk wrapper (`matmul*`, `fuse`), wide decoded prefill GEMM (`>= 1024` rows) |
+| `src/trellis/stq_bank.zig`, `stq_embed.zig` | STQ bank loading/views and trellis-quantized token embedding gather |
+| `src/trellis/sorted_windows.zig`, `prefill_grid.zig` | GPU window table + sorted-inverse finish (`gpuWindowPrefillOn`) and physical grid transpose |
+| `src/trellis/fuse.zig`, `shared_trellis.zig`, `fold_{clamped,gated}.zig`, `riders_gated.zig`, `coop_rows2.zig` | Two-kernel launch fusion, trellis/affine shared-expert riders (clamped and sigmoid-gated), cooperative 2–4 row verify |
+| `src/trellis/{f32_truth,synth,geometry_5120x2304_test}.zig` | Shared f32-truth helpers, synthetic random banks, 5120×2304 rate-group parity cases |
+| `src/trellis_ubench/` | `sushi_trellis_ubench` module (`ubench.zig`, `bench_util.zig`) run by `sushi-ubench` |
 | `src/expert_bf16_kernels.zig` | BF16 selected-expert kernels (`gateUpSwiglu`, `downReduce`) for unquantized checkpoints |
 
-**Module boundary:** `src/exl3` is the standalone `sushi_exl3` module; every Sushi root (`src/main.zig`,
-`src/engine_dylib.zig`, `src/bento_host.zig`, `src/metallib_trellis_host.zig`, `src/tests.zig`) reaches it via an
-`mlx_host` import exposing `pub const mlx`, `log`, and `io_util`. It never imports Sushi files by path.
-Tests build per area of `exl3_test_bins` in `build/test_plan.zig` (`test-exl3-experts` split into 4 steps,
-`test-exl3-trunk`, `test-exl3-format`) plus the pure-host `test-exl3-policy-host` step in `build.zig`. The NAX
+**Module boundary:** `src/trellis` is the standalone `sushi_trellis` module; every Sushi root (`src/main.zig`,
+`src/engine_dylib.zig`, `src/bento_host.zig`, `src/metallib_trellis_host.zig`, `src/tests.zig`) reaches it via a
+`tensor_host` import exposing `pub const tensor`, `log`, and `io_util`. It never imports Sushi files by path.
+Tests build per area of `trellis_test_bins` in `build/test_plan.zig` (`test-trellis-experts` split into 4 steps,
+`test-trellis-trunk`, `test-trellis-format`) plus the pure-host `test-trellis-policy-host` step in `build.zig`. The NAX
 compile-probe regression test deliberately latches dispatch off before probing the real kernel so a prior SIMD fallback
 cannot mask a broken NAX kernel.
 
-## Unified policy core (`src/exl3/policy.zig`)
+## Unified policy core (`src/trellis/policy.zig`)
 
-Every EXL3 MoE, shared-expert, and dense-rows dispatch decision lives in pure, MLX-free `src/exl3/policy.zig`
-(re-exported as `sushi_exl3.policy`, tested on host tier). Callers resolve their arm strictly from tensor `Geometry`,
+Every Trellis MoE, shared-expert, and dense-rows dispatch decision lives in pure, host-testable `src/trellis/policy.zig`
+(re-exported as `sushi_trellis.policy`, tested on host tier). Callers resolve their arm strictly from tensor `Geometry`,
 `SharedMode` (`.none`, `.ungated_fused`, `.gated_rider`), row/slot counts, `device.Profile`, and explicit `Overrides`
 — never by architecture name.
 
@@ -89,34 +89,34 @@ Key policy constants and rules:
 - **Layout:** routed experts are stacked per layer on axis 0 (`[E, IT, OT, n]` pack order or `[E, OT/2, IT, 2, n]`
   `pair_major`, 16×16 tiles, `suh`/`svh` with `H128`). `config.json` carries `expert_quant` (`format: exl3` for
   `mul1`/`mcg`/`alpha`, or `format: stq` with `std1`/`spec1`/`pair1`, named table, digest, and `window`). Per-tensor
-  rates are read from the trellis shape. `num_experts_per_tok > 32` refuses (`Exl3TopKExceedsReduceBank`).
+  rates are read from the trellis shape. `num_experts_per_tok > 32` refuses (`TrellisTopKExceedsReduceBank`).
 - **Rate `K = n / 16`:** `n` is the packed halfwords per 256-weight tile (e.g., `n = 36` is K2.25, `n = 48` is K3,
   `n = 64` is K4). Weight `t`'s codeword is the configured window ending at `((t + 1) * n) >> 4`. Every even `n` in
   `[16, 128]` (K1..K8) admits. Every reader, template (`NHW`), and cache key indexes by `n`; printed rates show `K`.
 - **Funnel readers:** compile-time bit offsets/shifts from `n` serve every admitted rate (checked by guard tests):
   - *Decode GEMV lane:* 64 bits ending at the lane's last bit, reading a third word unconditionally when a codeword can
     straddle it (`n = 42..62` except `48`) via two 32-bit funnels (never a lane branch or 64-bit OR-shift). PAIR1 W16
-    (`exl3_use_p1_4grp`, `n = 24..64`) uses a 4-group split loader (`exl3_p1_load`/`exl3_p1_decode4`): `n = 32`
-    `ushort[lane^1]` + `rotate_up`, `n = 24..44 != 32` `packed_uint2` (`exl3_use_p2` cutoff `<= 44`), `n = 46..62`
+    (`trellis_use_p1_4grp`, `n = 24..64`) uses a 4-group split loader (`trellis_p1_load`/`trellis_p1_decode4`): `n = 32`
+    `ushort[lane^1]` + `rotate_up`, `n = 24..44 != 32` `packed_uint2` (`trellis_use_p2` cutoff `<= 44`), `n = 46..62`
     2-scalar + `rotate_up` + unmasked `c0`, and `n = 64` zero-shuffle 2-scalar, with constant-offset `extract_bits`,
     4-load-first hoisting, single-`if` tails, and a bank-free coalesced `PLANE` epilogue (`SGS > 4` uses `block2`).
   - *simdgroup-matrix group:* 1–2 32-bit funnels split at the widest weight whose first codeword still fits.
   - *NAX fragment:* 1 funnel per weight quad (`> n50` reads 64 bits from 3 words; `nax_win2` uses two 32-bit funnels
     below `n64`; `n80` builds 4 pairs from 4 adjacent words via `nax_k5_frag`). PAIR1 at every 4-multiple rate
     `(N & 3) == 0` uses branch-free aligned `uint2` + scalar `uint` loads (`nax_wfrag_k` / `nax_wfrag_fc`).
-- **Codebook and window follow the model per dispatch:** `exl3.moe` calls `kernels.setDecodeParams` before each
-  dispatch so multiple EXL3/STQ packs can coexist. Kernel slots key on `(codebook, window, table)`.
+- **Codebook and window follow the model per dispatch:** `trellis.moe` calls `kernels.setDecodeParams` before each
+  dispatch so multiple Trellis/STQ packs can coexist. Kernel slots key on `(codebook, window, table)`.
   - `window`: absent = `16`; `8..16` for scalar codebooks; `16`, `18` (`n = 44..64`), or `"16+18"` (`W16` for `n < 48`,
-    `W18` for `n = 48..64`) for `pair1`. Unrecognized windows refuse (`Exl3WindowUnsupported`).
+    `W18` for `n = 48..64`) for `pair1`. Unrecognized windows refuse (`TrellisWindowUnsupported`).
   - `alpha` (`andonly` alias), `std1`, and `spec1` decode via `HashMask` (`mult`, `mask`, `scale = 4096`): `std1`/`spec1`
-    look up `exl3_hash_row_at(N)` from the pack's table (`Decode.table`). Their `2^12` rescale is folded out of GEMV
-    decodes (`exl3_decode2` divides it out; `exl3_out` reapplies it on the stored f32 sum — never after an f16 store).
-    `exl3_pairh` (MMA operand) keeps the `2^12` so matrix units never see subnormals.
+    look up `trellis_hash_row_at(N)` from the pack's table (`Decode.table`). Their `2^12` rescale is folded out of GEMV
+    decodes (`trellis_decode2` divides it out; `trellis_out` reapplies it on the stored f32 sum — never after an f16 store).
+    `trellis_pairh` (MMA operand) keeps the `2^12` so matrix units never see subnormals.
   - `pair1` decodes weights `2j` and `2j+1` from weight `2j+1`'s window (`cw.y`) using compile-time per-rate rows
-    (`exl3.pair1Pair`, `n = 24..64`). The `2^12` rescale folds like `std1`/`spec1`.
+    (`trellis.pair1Pair`, `n = 24..64`). The `2^12` rescale folds like `std1`/`spec1`.
   - Lane, one-row, cooperative-rows, and prefill-grid fast paths serve `Codebook.servesLaneFastPaths` (`mcg`, `alpha`,
     `std1`, `spec1`, `pair1`; `mul1` uses the generic reader).
-- **Shard validation:** `pack_index.validateTileOrderCatalog` validates `tile_order` across all `.exl3_k4` packs ([pack-format](pack-format.md#the-shard-stamp)).
+- **Shard validation:** `pack_index.validateTileOrderCatalog` validates `tile_order` across all `.trellis_k4` packs ([pack-format](pack-format.md#the-shard-stamp)).
 
 ## Kernels
 
@@ -124,7 +124,7 @@ Key policy constants and rules:
 
 - **Windowed sorted GEMM:** run-aligned 32-row windows (64-row for INT8 NAX), K-generic cooperative readers, native
   `16×32×32` FP16 NAX (`GEMM_NAX[_TM]_SOURCE`, plus lossless F16 `KPAR=8/4` `GEMM_NAX_KPAR[_TM]_SOURCE` on `Class.d`
-  PAIR1 `tile_major` when `nslots <= 16 * E`, overridable via `SUSHI_EXL3_M16_F16`), `uint4` 8 KiB TG + `grid_yx`
+  PAIR1 `tile_major` when `nslots <= 16 * E`, overridable via `SUSHI_TRELLIS_M16_F16`), `uint4` 8 KiB TG + `grid_yx`
   `16×32×32` INT8 NAX (`GEMM_NAX_I8[_TM]_SOURCE`), and shared-B `2× 16×32×32` dense INT8 NAX (`denseI8FastBody`); one
   compiled GEMM config is reused across window counts. On `gpuWindowPrefillOn` geometries (`4096×2048` E≤256 k=8;
   `2560×640` E≤512 k=10), a single threadgroup builds the window table and inverse sort map on GPU and finish-reduce
@@ -136,10 +136,10 @@ Key policy constants and rules:
   else falls back to scalar.
 - **Joined verify (`17..64` rows, up to `192` on ragged `.none`):** uses sorted NAX GEMMs on Cooler with `matrix_g17`
   and a healthy probe (`nslots >= 96`, 128-aligned dims, `1..512` experts). Eligible uniform and ragged projections
-  default to INT8 NAX (`WIN = 64`; opt out via `SUSHI_EXL3_INT8_MOE=0` to select FP16 NAX); ordinary uniform prefill
+  default to INT8 NAX (`WIN = 64`; opt out via `SUSHI_TRELLIS_INT8_MOE=0` to select FP16 NAX); ordinary uniform prefill
   retains FP16. `moe_i8_bn128.zig` (`BM=16, BN=128`, 4 SGs, 0 B TG) runs sparse verify (`n <= 4*E` pack / `<= 2*E`
-  pair-major on uniform; `<= 16*E` on ragged via `moeI8ScheduleFor`). Legacy MLX, unavailable NAX, or
-  `SUSHI_EXL3_ROUTED_NAX_OFF=1` or unavailable NAX keep verify on SIMD decode.
+  pair-major on uniform; `<= 16*E` on ragged via `moeI8ScheduleFor`). Unavailable NAX or
+  `SUSHI_TRELLIS_ROUTED_NAX_OFF=1` keeps verify on SIMD decode.
 - **Ruled out for NAX prefill (all slower at equal bytes):** 48/64-row FP16 windows, threadgroup double-buffered shared
   decode (prefill is MMA-bound ~72% of launch), prefetching tile `k+1` before MMA, threadgroup LUTs, unroll 4,
   per-k-step barriers, counting sort replacing argsort.
@@ -150,14 +150,14 @@ Key policy constants and rules:
   split-K pair GEMV with f32 inner planes, fused mid+down GEMV, f32 finish reduce (5 dispatches on prepared-mid
   geometries with separate `pairPrepare` + `midSwigluPrep`). Prepared pair inputs use `LANE_ORDER_SLOT` so each lane
   loads a single `half4`. Root entry points hold decode through `DECODE_ROWS_MAX` (16) and MTP rows refuse wider
-  (`Exl3MtpRowsExceedDecode`).
+  (`TrellisMtpRowsExceedDecode`).
 - **Streamed and gated shared folds:**
   - `moeWithShared`: folds an already gated shared output into the finish reduce on decode widths (rounding the routed
     sum to output dtype before adding, bit-identical to separate store+add).
-  - `moeWithGatedShared`: folds `sigmoid(gate) * down` into bf16 finish reduce on decode widths (matching MLX's bf16
+  - `moeWithGatedShared`: folds `sigmoid(gate) * down` into bf16 finish reduce on decode widths (matching bf16
     sigmoid step-by-step, removing 3 dispatches).
 - **Lane funnel arms (`gemvLayout`):** two output tiles per threadgroup, loading both k-tiles before decoding. Every
-  rate stays on the funnel (`[exl3] n<n> funnel engaged arm=<arm>`); the generic reader is ~40% slower. Time decode
+  rate stays on the funnel (`[trellis] n<n> funnel engaged arm=<arm>`); the generic reader is ~40% slower. Time decode
   rates with `sushi-ubench run shared.exl3_decode_chain`.
 - **Expert-grouped verify (`pairGroupedSource`, `downGroupedSource`):** slots sharing an expert lead buckets of 2
   (default; buckets 2/4/8/16 built up to 512 slots; buckets > 2 drop to 1 output tile/TG outside SNAX) and decode each
@@ -169,7 +169,7 @@ Key policy constants and rules:
     `L = 10`).
   - **Post-SiLU (`limit < 0`, `|limit| in 1..128`):** `min(silu(g), L) * clamp(u, -L, L)` encoded on `S_CLAMP_LIMIT`
     (`FC_I41`) as `256 + L` (Step-5 at `L = 7`, `signedClampLimit(.post_silu)`). Non-whole limits refuse
-    (`SwigluLimitNotWhole`); out-of-range limits fail (`InvalidExl3Clamp`); distinct limits per process cap at 8.
+    (`SwigluLimitNotWhole`); out-of-range limits fail (`InvalidTrellisClamp`); distinct limits per process cap at 8.
 - **Ruled out for decode GEMVs:** 4/8 tiles per TG, software prefetch, 2 simdgroups, threadgroup LUTs, 24-bit multiply
   splits, `half2` input reads, dynamic-offset bitfield extracts, `for` tail loops.
 - **Memory safety:** shared-expert adds must release the consumed routed output immediately; owned-copy hidden captures
@@ -177,22 +177,22 @@ Key policy constants and rules:
 
 ### Runtime levers and diagnostics
 
-- `SUSHI_EXL3_GEMM_WIN`, `SUSHI_EXL3_WIN_ALIGN`: prefill window geometry overrides.
-- `SUSHI_EXL3_MOE_SHAPE_GRID=0`: disable `grid_yx` (column-tile-fastest) switching on gate/up tables with `>= 32768`
+- `SUSHI_TRELLIS_GEMM_WIN`, `SUSHI_TRELLIS_WIN_ALIGN`: prefill window geometry overrides (legacy `SUSHI_EXL3_*`).
+- `SUSHI_TRELLIS_MOE_SHAPE_GRID=0`: disable `grid_yx` (column-tile-fastest) switching on gate/up tables with `>= 32768`
   padded rows.
-- `SUSHI_EXL3_INT8_MOE=0`, `SUSHI_EXL3_INT8_PREFILL=0`: disable INT8 NAX MoE / dense prefill.
-- `SUSHI_EXL3_ROUTED_NAX_OFF=1`: force routed narrow/verify batches back to SIMD decode.
-- `SUSHI_EXL3_M16_F16=0|1`: override lossless F16 `16×32×32` `KPAR=8/4` prefill (`GEMM_NAX_KPAR_TM_SOURCE`, default on for `Class.d` PAIR1 `tile_major` `nslots <= 16 * E`).
-- `SUSHI_EXL3_PAIR_NSG`, `SUSHI_EXL3_DOWN_NSG`, `SUSHI_EXL3_PAIR_NSPLIT`: override prepared `NSG` (`4`/`6`/`8`/`16`) and pair K-splits (`rate_groups.zig`; defaults `16`/`6`/`1` on DS4.1 `Class.d` `group <= 2`, `4`/`6`/`2` on `group == 4`).
-- `SUSHI_EXL3_STAGE_PROFILE`, `SUSHI_EXL3_UNION_HIST`, `SUSHI_EXL3_SWIGLU_MAXABS`, `SUSHI_EXL3_PARITY_TRACE`:
-  diagnostics (`sushi-ubench run shared.exl3_prefill_gemm --opt counts=<file>` replays `[exl3-counts]` logs).
+- `SUSHI_TRELLIS_INT8_MOE=0`, `SUSHI_TRELLIS_INT8_PREFILL=0`: disable INT8 NAX MoE / dense prefill.
+- `SUSHI_TRELLIS_ROUTED_NAX_OFF=1`: force routed narrow/verify batches back to SIMD decode.
+- `SUSHI_TRELLIS_M16_F16=0|1`: override lossless F16 `16×32×32` `KPAR=8/4` prefill (`GEMM_NAX_KPAR_TM_SOURCE`, default on for `Class.d` PAIR1 `tile_major` `nslots <= 16 * E`).
+- `SUSHI_TRELLIS_PAIR_NSG`, `SUSHI_TRELLIS_DOWN_NSG`, `SUSHI_TRELLIS_PAIR_NSPLIT`: override prepared `NSG` (`4`/`6`/`8`/`16`) and pair K-splits (`rate_groups.zig`; defaults `16`/`6`/`1` on DS4.1 `Class.d` `group <= 2`, `4`/`6`/`2` on `group == 4`).
+- `SUSHI_TRELLIS_STAGE_PROFILE`, `SUSHI_TRELLIS_UNION_HIST`, `SUSHI_TRELLIS_SWIGLU_MAXABS`, `SUSHI_TRELLIS_PARITY_TRACE`:
+  diagnostics (`sushi-ubench run shared.exl3_prefill_gemm --opt counts=<file>` replays `[trellis-counts]` logs).
 
 <a id="rate-groups"></a>
 ## Rate-grouped layers (`.gN`)
 
 - **Ragged bank (`Ragged`):** concatenates each projection's `.gN` trellises into one flat U16 buffer and six scale
   planes, indexed by a per-expert 32-byte `u32` metadata table (`[gate_n, up_n, down_n, group, offsets..., local_id]`).
-  Uniform layers do not build one; GLM refuses groups (`Exl3RateGroupsUnsupported`).
+  Uniform layers do not build one; archs without group support refuse (`TrellisRateGroupsUnsupported`).
 - **SIMD decode/verify:** one pair GEMV and one fused-mid down over all rate classes. The pair kernel switches once per
   threadgroup on the expert's `(gate_n, up_n)` class with both projections unrolled (a switch inside the projection
   loop was +40% slower; per-group dispatches lost at every group count).
@@ -208,7 +208,7 @@ Key policy constants and rules:
 - **Streaming and tile-major pools:** SSD streaming (`Ragged.initPools`, plus prefill-only `Ragged.initSplit` on
   overflow) serves Flash-Next, DeepSeek-V4.1, Hy4-Flash, and Step-5. Pair-major packs (`Ragged.tile_major`, `[OT/2][IT][2][n]`)
   stream directly into slabs (`_tm` kernels, bit-identical to pack order); `moeDecodeClamped` refuses tile-major when
-  the funnel is off (`Exl3TileMajorNeedsFunnel`).
+  the funnel is off (`TrellisTileMajorNeedsFunnel`).
 - **Benchmarks:** `sushi-ubench run shared.exl3_rate_groups`, `shared.exl3_rate_groups_rows` (`moeGroups` is a ubench-only
   masked reference, not a served path).
 
@@ -245,13 +245,13 @@ Key policy constants and rules:
   `matmulThruBf16` / `matmulThruBf16Normed` / `matmulThruBf16Stored` / `matmulThruBf16Swiglu` finish K-split partials
   via relaxed device atomics inside the main launch (1 dispatch instead of 2; used by Hy4-Flash).
 - **Wide decoded prefill (`trunk_gemm.zig`, `>= 1024` rows):** when `Opts.decoded_billed` is set (Flash-Next) and
-  `denseOrderMatches` holds (excluding MLX split-K regimes and `lm_head` > `DECODED_MAX_WEIGHTS`), decodes the one-bank
+  `denseOrderMatches` holds (excluding split-K regimes and `lm_head` > `DECODED_MAX_WEIGHTS`), decodes the one-bank
   trellis once to f16 and multiplies via GEMM (inner plane byte-identical to sorted NAX GEMM). DeepSeek keeps sorted
   GEMM on its 512–2048-row trunk chunks.
 - **Fused finishes and stacked inputs:**
   - `linearShared`: stacks up to 4 projections sharing an input along the output (128-aligned boundaries).
-  - `linearSharedNormed` (`sushi_exl3_rows_finish_rms`): fuses `rms_norm` on segment 0 (width `<= 4096`; uses `fma` to
-    match MLX `rms_norm` in f32).
+  - `linearSharedNormed` (`sushi_trellis_rows_finish_rms`): fuses `rms_norm` on segment 0 (width `<= 4096`; uses `fma` to
+    match stock `rms_norm` in f32).
   - `RowsMode.thru_bf16` (`matmulThruBf16*`): reads f32 rounded to bf16 and writes bf16-rounded f32 without cast
     dispatches (`matmulThruBf16Parts` leaves `[rows * nsplit, out]` f32 partials for downstream fusion).
   - `linearPair` (`_rows_pend` / `_rows_nax_pend`): reads the preceding launch's K-split partials directly (1-row win).
@@ -259,7 +259,7 @@ Key policy constants and rules:
     stream expand or `[rows, G * out]` transpose into the finish dispatch.
   - Grouped banks `[G, in/16, out/16, n]` (e.g. `wo_a`) ride grid `z`.
 - **Metal rule:** 0-D inputs arrive as scalars, not pointers; pass 1-element arrays for indexed constants. Always apply
-  `exl3_out` to `exl3_decode2` sums (test every new reader on `std1`/`spec1`/`pair1`, not just MCG).
+  `trellis_out` to `trellis_decode2` sums (test every new reader on `std1`/`spec1`/`pair1`, not just MCG).
 
 <a id="dsv41-stq"></a>
 ## DeepSeek-V4.1 STQ dispatch and shared-expert fusion
@@ -274,10 +274,10 @@ Key policy constants and rules:
 
 - <a id="dsv41-shared-fused"></a>**Shared expert riding routed decode (`moeDecodeClampedSharedFused`, 1–16 rows):**
   `fuse.zig` concatenates the SPEC1 shared-expert threadgroups with the PAIR1 routed threadgroups on each of the 4
-  prep/GEMV/mid launches (with renamed `s_`/`S_`/`sx_exl3_` symbols) and adds one simdgroup per threadgroup to the
+  prep/GEMV/mid launches (with renamed `s_`/`S_`/`sx_trellis_` symbols) and adds one simdgroup per threadgroup to the
   finish reduce, cutting 10 launches/layer to 5 at identical bytes. `moeDecodeClampedSharedFusedExpand` fuses the
   4-copy HC expand into the reduce; `moeDecodeClampedSharedRedo` (`Kept`) recomputes only cache-missed picks on
-  route-spec settles via `sushi_exl3_down_reduce_fused_shared_redo`.
+  route-spec settles via `sushi_trellis_down_reduce_fused_shared_redo`.
 - <a id="dsv41-shared-prefill"></a>**Shared expert riding routed prefill (`moePrefillClampedSharedFused`):** folds the
   shared expert's pair prepare, SwiGLU middle, and finish reduce (`PREFILL_REDUCE_PLANES_SOURCE`, zeroing sentinel
   slots `eid >= svh_shape[0]` before the barrier) onto the routed launches using runtime grid splits
@@ -289,14 +289,14 @@ Key policy constants and rules:
 ## Parity bars
 
 - **Quality bar:** KLD against the lossless teacher (`sushi kld capture|compare`), never byte-identity against an
-  affine pack (EXL3 kernels round once). MTP uses the chip's generic depth row ([engine-mtp](engine-mtp.md#round-cost-table)).
-- **Summand-relative GEMM/GEMV bar (`Exl3GemmParity`):** error is normalized by summand magnitude `sum |w · x|`, never
+  affine pack (Trellis kernels round once). MTP uses the chip's generic depth row ([engine-mtp](engine-mtp.md#round-cost-table)).
+- **Summand-relative GEMM/GEMV bar (`TrellisGemmParity`):** error is normalized by summand magnitude `sum |w · x|`, never
   the cancelled output magnitude. Element ceiling = 1 f16 store + f32 accumulation `in_dim` deep; whole-tensor RMS
-  `<= 3×` MLX's f16 matmul over decoded weights (`measureInnerGemmParity`), swept across `PARITY_SEEDS`.
+  `<= 3×` stock f16 matmul over decoded weights (`measureInnerGemmParity`), swept across `PARITY_SEEDS`.
 - **Wide verify bars:** finite output, relative RMS vs SIMD `< 5%` for INT8 NAX and `< 0.5%` for FP16/BF16 NAX;
   16-row decode tests compare row-by-row byte-identically against serial decode.
 - **True f32 oracle at real magnitudes:** test every arm against an f32 host oracle (not an f16-mirroring oracle) with
   finiteness checks at realistic outlier activations (`1e4..1e5`). Score Metal arms on real pack bytes (`DSV41_RT_PACK`
-  in `dsv41_exl3_real_test.zig`; `exl3_k2p5_mcg_w12_linear.safetensors` certifies window 12).
+  in `dsv41_stq_real_test.zig`; `exl3_k2p5_mcg_w12_linear.safetensors` certifies window 12).
 - **Triage rule:** if reference decoders agree on a "systematically wrong but finite" pack, inspect live-path
   activation magnitudes (overflow/clamp) or converter-side weight/Hessian scaling rather than the bit layout.

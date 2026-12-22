@@ -2,7 +2,7 @@
 
 Recorded speed numbers the team inherits: measurement method, roofline, shared EXL3/Cooler kernel timings, energy-per-token baseline, and release ladders. Before any A/B, look up the matching baseline here and inherit it (Team process in [AGENTS.md](../AGENTS.md)); every new baseline lands here with its commit, binary stamp, QoS, and lock in the same landing.
 
-Index: [AGENTS.md](../AGENTS.md#docs-index). Related: [process-measurement](process-measurement.md), [process-ubench](process-ubench.md), [quality-kld](quality-kld.md), [engine-kernels](engine-kernels.md), [engine-exl3-experts](engine-exl3-experts.md), [benchmarks.md](../benchmarks.md).
+Index: [AGENTS.md](../AGENTS.md#docs-index). Related: [process-measurement](process-measurement.md), [process-ubench](process-ubench.md), [quality-kld](quality-kld.md), [engine-kernels](engine-kernels.md), [engine-trellis-experts](engine-trellis-experts.md), [benchmarks.md](../benchmarks.md).
 Per architecture: [qwen4-perf](qwen4-perf.md), [dsv41-arch](dsv41-arch.md), [mistral5-arch](mistral5-arch.md), [step5-arch](step5-arch.md).
 
 ## How to read these tables
@@ -14,7 +14,7 @@ Per architecture: [qwen4-perf](qwen4-perf.md), [dsv41-arch](dsv41-arch.md), [mis
 
 ## Roofline
 
-M5 Max peaks (historical legacy-MLX stamp: mlx 0.32.2, `a73713d`; re-measure with `sushi-ubench run shared.read_bandwidth` and `shared.gemm_peak`; `src/exl3_ubench/bench_util.zig` uses `ROOFLINE_GBPS = 540.0`):
+M5 Max peaks (historical legacy-MLX stamp: mlx 0.32.2, `a73713d`; re-measure with `sushi-ubench run shared.read_bandwidth` and `shared.gemm_peak`; `src/trellis_ubench/bench_util.zig` uses `ROOFLINE_GBPS = 540.0`):
 
 | probe | median | best |
 |---|---|---|
@@ -36,12 +36,12 @@ All measured on M5 Max 128 GB, ReleaseFast, `taskpolicy -a`, GPU lock, interleav
 <a id="exl3-decode-layout"></a>
 ### EXL3 decode GEMV layout (two tiles per threadgroup)
 
-Lane-funnel decode GEMVs use two output tiles per threadgroup, two k-tiles per iteration with both loads issued first, and pointer bumps ([engine-exl3-experts](engine-exl3-experts.md#kernels)). 47 chained dispatches, median net of null chain (us): Flash-Next pair (`E=512`) `43.9 → 36.6` (1 row), `133.0 → 98.7` (4 rows); fused-mid down `59.2 → 44.2` (1 row), `95.4 → 65.9` (4 rows). One tile ties at 1 row (`35.7 us`) but loses at 4 rows (`107.2`) and on down (`54.1 / 86.0`). Live MCG K3 (kv off, ctx 65536, no MTP, `28d7fab → aff4f85`): decode `61.8 → 66.2`, prefill 2k `1763 → 1845` tok/s.
+Lane-funnel decode GEMVs use two output tiles per threadgroup, two k-tiles per iteration with both loads issued first, and pointer bumps ([engine-trellis-experts](engine-trellis-experts.md#kernels)). 47 chained dispatches, median net of null chain (us): Flash-Next pair (`E=512`) `43.9 → 36.6` (1 row), `133.0 → 98.7` (4 rows); fused-mid down `59.2 → 44.2` (1 row), `95.4 → 65.9` (4 rows). One tile ties at 1 row (`35.7 us`) but loses at 4 rows (`107.2`) and on down (`54.1 / 86.0`). Live MCG K3 (kv off, ctx 65536, no MTP, `28d7fab → aff4f85`): decode `61.8 → 66.2`, prefill 2k `1763 → 1845` tok/s.
 
 <a id="exl3-rate-generic"></a>
 ### EXL3 readers for every rate (Sushi-2.6bpw n42, MiMo Sushi-2.25bpw n36)
 
-Every rate below K4 takes the lane funnel ([engine-exl3-experts](engine-exl3-experts.md#format-as-the-engine-sees-it)). 2026-09-27, `7ad2f407 → 49aad597`, 47-step chain, median of 11 (us/step):
+Every rate below K4 takes the lane funnel ([engine-trellis-experts](engine-trellis-experts.md#format-as-the-engine-sees-it)). 2026-09-27, `7ad2f407 → 49aad597`, 47-step chain, median of 11 (us/step):
 
 | geometry, kernel | rows 1 | rows 2 | rows 4 | rows 8 |
 |---|---|---|---|---|

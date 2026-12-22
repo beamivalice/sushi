@@ -6,8 +6,8 @@ import Std.Tactic.BVDecide
 Formal Lean 4.37.0 verification of:
 1. `Decode.hashMask`, `codebook_tables.tableAt`, `tabledPairFor`, `Table.row`, `Rate.in`, and `Window.bits`/`fromBits`.
 2. Two real counterexample proofs:
-   - Bug in `src/exl3/expert_exl3.zig:1066-1076`: `as_spec1.hashMask` returns `none` (unwrapped via `.?`).
-   - Contract gap in `src/exl3/expert_exl3.zig:282-285`: `Rate.in` accepts odd rates rejected by `Table.row`.
+   - Bug in `src/trellis/expert_trellis.zig:1066-1076`: `as_spec1.hashMask` returns `none` (unwrapped via `.?`).
+   - Contract gap in `src/trellis/expert_trellis.zig:282-285`: `Rate.in` accepts odd rates rejected by `Table.row`.
 3. Complete bit-level verification of all 57 `spec1-w15` table rows (`codebook_tables.zig:113-173`):
    every multiplier is odd (injective over all 2^15 states and bijective mod 2^32) and every mask
    satisfies `(mask &&& 0x70007000) == 0`.
@@ -20,10 +20,10 @@ Formal Lean 4.37.0 verification of:
    (`nax_wfrag_i8_k` `0.375h` vs `1536.0h`, `kernels_source_f16.zig:585-605`).
 
 Source files modeled (read-only from `origin/main` `c64dbc6b7b`):
-- `src/exl3/codebook_tables.zig`
-- `src/exl3/expert_exl3.zig`
-- `src/exl3/kernels_source_f16.zig`
-- `src/exl3/kernels_source_i8.zig`
+- `src/trellis/codebook_tables.zig`
+- `src/trellis/expert_trellis.zig`
+- `src/trellis/kernels_source_f16.zig`
+- `src/trellis/kernels_source_i8.zig`
 -/
 
 namespace Sushi.Spec1.HashMaskTable
@@ -181,7 +181,7 @@ def TableMeta.ratesBitset (t : TableMeta) : BitVec 128 :=
     (fun acc i => acc ||| (1#128 <<< ((t.nLo + 2 * i) / 2)))
     0#128
 
-/-- `Rate.in(set)` (`expert_exl3.zig:282-285`): tests bit `n / 2` (for `n / 2 < 128`). -/
+/-- `Rate.in(set)` (`expert_trellis.zig:282-285`): tests bit `n / 2` (for `n / 2 < 128`). -/
 def rateIn (n : Nat) (set : BitVec 128) : Bool :=
   ((set >>> (n / 2)) &&& 1#128) == 1#128
 
@@ -191,7 +191,7 @@ def tableAt (which : Nat) (cb : Codebook) : Option TableMeta :=
   | none => none
   | some t => if t.codebook == cb then some t else none
 
-/-- `Decode.hashMask` row resolution (`expert_exl3.zig:237-243`, `codebook_tables.zig:269-274`). -/
+/-- `Decode.hashMask` row resolution (`expert_trellis.zig:237-243`, `codebook_tables.zig:269-274`). -/
 structure DecodeCfg where
   codebook : Codebook
   window : Window := .w16
@@ -279,7 +279,7 @@ theorem decodeHashMask_spec1_bounds (tid n : Nat) :
 
 /-! ## 2. Proved Counterexamples (Real Bug & Contract Gap in `origin/main`) -/
 
-/-- **BUG #1 (`src/exl3/expert_exl3.zig:1066-1076`)**:
+/-- **BUG #1 (`src/trellis/expert_trellis.zig:1066-1076`)**:
     The unit test `"exl3 std1 decodes as spec1 does with the same pair at every rate"` constructs
     `as_spec1 = .{ .codebook = .spec1, .window = .w15, .table = std1.table }` (`tid = 3`) and
     unwraps `as_spec1.hashMask(.{ .n = n }).?` for `n ∈ {24, 32, 40, 48, 64}`.
@@ -290,7 +290,7 @@ theorem bug_expert_exl3_1069_as_spec1_returns_none (n : Nat) :
     decodeHashMaskIdx as_spec1 n = none := by
   simp [decodeHashMaskIdx, tableAt, shippedTables]
 
-/-- **CONTRACT GAP #2 (`src/exl3/expert_exl3.zig:282-285`, `Rate.in`)**:
+/-- **CONTRACT GAP #2 (`src/trellis/expert_trellis.zig:282-285`, `Rate.in`)**:
     `Rate.in` checks `(rates >> (n / 2)) & 1 == 1` without checking `n % 2 == 0`.
     Consequently, for every odd `n ∈ {17, 19, ..., 129}`, `Rate.in(spec1_w15.rates())` returns `true`
     even though `spec1_w15.row(.{ .n = n })` returns `none`! -/

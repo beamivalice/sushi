@@ -2,13 +2,13 @@
 
 Serving MoE checkpoints whose routed experts exceed available memory by streaming experts from SSD: composable total-RAM and weight-cap budget solver, per-layer/rate-group LRU slabs, zero-copy SSD→Metal I/O, speculative route queuing, prefetch, cache bias, and imatrix/hidden capture.
 
-Index: [AGENTS.md](../AGENTS.md#docs-index). Related: [engine-exl3-experts](engine-exl3-experts.md), [engine-memory-admission](engine-memory-admission.md), [qwen4-arch](qwen4-arch.md), [dsv41-arch](dsv41-arch.md), [step5-arch](step5-arch.md), [mistral5-arch](mistral5-arch.md), [server-lifecycle](server-lifecycle.md#settings).
+Index: [AGENTS.md](../AGENTS.md#docs-index). Related: [engine-trellis-experts](engine-trellis-experts.md), [engine-memory-admission](engine-memory-admission.md), [qwen4-arch](qwen4-arch.md), [dsv41-arch](dsv41-arch.md), [step5-arch](step5-arch.md), [mistral5-arch](mistral5-arch.md), [server-lifecycle](server-lifecycle.md#settings).
 
 ## Code map
 
 | File | Role |
 |---|---|
-| `src/expert_plan.zig` | Host-tier cache plan (`CachePlan`, `BudgetLedger`), byte/bill math (`expertBytes`, `exl3ExpertBytes`, `mxfp4ExpertBytes`, `servedShape`, `makesGroupedUnion`), `CacheProfile`, `rankedWarm`/`unrankedGroupedWarm`, `substituteMisses`/`biasPenalty` |
+| `src/expert_plan.zig` | Host-tier cache plan (`CachePlan`, `BudgetLedger`), byte/bill math (`expertBytes`, `trellisExpertBytes`, `mxfp4ExpertBytes`, `servedShape`, `makesGroupedUnion`), `CacheProfile`, `rankedWarm`/`unrankedGroupedWarm`, `substituteMisses`/`biasPenalty` |
 | `src/billing/budget.zig` | Host-tier streaming budget parsers (`parseMemoryBudgetGbTenths`, `parseWeightBudgetGbTenths`, `parseSsdBudgetGb`), dual resolution (`resolveBudgetDual`, `resolveBudgetCheckedDual`), `RamTier` defaults (`ramDefaultBudget`, `ramDefaultAtLoadForPlan`), total-RAM solver (`SolveConstraints`, `evaluateWeightsBudgetWith`, `solveMemoryBudgetForPackWith`, `resolveStreamedColdLoadGateWith`, `resolveStreamedVision`, `resolveExpertCache`) |
 | `src/expert_stream.zig` | Top-level `Engine` orchestrator, `Prepared`, `FillWaitHook`, public route/prefill/borrow/warm APIs |
 | `src/expert_stream/cache.zig`, `src/expert_stream/metrics.zig` | Host-tier per-layer LRU (`GroupCache`, `RouteScratch`, `CacheUndo`, `specMatches`, `clampCacheToReady`) and timing/route telemetry (`Breakdown`, `BREAKDOWN_EVERY`) |
@@ -16,10 +16,10 @@ Index: [AGENTS.md](../AGENTS.md#docs-index). Related: [engine-exl3-experts](engi
 | `src/expert_stream/prepare.zig`, `src/expert_stream/spec.zig`, `src/expert_stream/borrow.zig`, `src/expert_stream/bulk.zig` | Host/dry/staged/split preparation; speculative cache maps, cache-bias penalties, drop masks; layer pool borrowing; bulk resident/warm loads |
 | `src/expert_stream/prefetch.zig`, `src/expert_stream/prefetch_ctl.zig`, `src/expert_stream/decode_overlap.zig` | Background SSD `Prefetcher` + `PrefillTask` (`FILL_WORKERS = 4`, `SERVE_FILL_WORKERS = 8`, `COALESCE_MAX = 16 MiB`); credit/visit control & read-rate probe; non-speculative HIT/MISS async overlap (`DecodeOverlap`) |
 | `src/expert_stream/bias_auto.zig` | Per-layer router-gap auto calibration (`samples_per_layer = 512`, `sample_stride = 8`, v3 cache `~/.sushi/cache/bias-auto/<key>.json`) |
-| `src/expert_store.zig`, `src/expert_drop.zig`, `src/expert_usage.zig` | `QuantStore` per-expert byte spans (`src/expert_quant.zig` re-export, `src/exl3/pack.zig` STQ spans), `--drop-expert` set, `expert_usage.json` ranking |
+| `src/expert_store.zig`, `src/expert_drop.zig`, `src/expert_usage.zig` | `QuantStore` per-expert byte spans (`src/expert_quant.zig` re-export, `src/trellis/pack.zig` STQ spans), `--drop-expert` set, `expert_usage.json` ranking |
 | `src/expert_io.zig`, `src/prefetch_plan.zig`, `src/expert_stats.zig` | `F_NOCACHE`/`F_RDAHEAD=0` `FillPool` (`READ_COST_BYTES = 1 MiB`), `PageSlab` epoch leases, zero-copy `importSlab`, `PrefetchCredit`/`rankWanted`, process `/metrics` counters |
 | `src/expert_bf16_kernels.zig`, `src/ngram_store.zig`, `src/cooler_warm.zig` | BF16 slab expert kernels, PLE `Bf16NgramStore`, `warmServed` cached-only clamping & dry pipeline discovery |
-| `src/mistral5/mistral5_stream.zig` | Cooler-native MLX-free `StreamEngine` for Mistral 5 (dense/ragged MXFP4 & grouped PAIR1 W12) |
+| `src/mistral5/mistral5_stream.zig` | Cooler-native `StreamEngine` for Mistral 5 (dense/ragged MXFP4 & grouped PAIR1 W12) |
 | `src/dsv41/dsv41_stream.zig`, `src/step5/step5_model.zig` | Arch-specific streamed MoE dispatch, async speculative queuing, and split prefill overlap |
 | `src/imatrix.zig`, `src/hidden_capture.zig` | GPU imatrix accumulator on streamed BF16 forwards and block-boundary residual capture |
 
@@ -29,11 +29,11 @@ Shared `expert_stream.Engine` (plus Mistral 5's Cooler-native `mistral5_stream.S
 
 | Model | Checkpoint | Layout | `serve` / `run` / `kld compare` | `kld capture` |
 |---|---|---|---|---|
-| Qwen3.8-Flash-Next / Qwen4 | Sushi STQ pack | `exl3_k4` | streams (optional) | streams |
+| Qwen3.8-Flash-Next / Qwen4 | Sushi STQ pack | `trellis_k4` | streams (optional) | streams |
 | Qwen3.8-Flash-Next / Qwen4 | BF16 source | `bf16_fused` | resident default (PLE on SSD); streams when budgeted | streams (teacher) |
-| DeepSeek-V4.1 | Sushi STQ pack (PAIR1 `.gN`) | `exl3_k4` | streams | streams (`kld compare`) |
+| DeepSeek-V4.1 | Sushi STQ pack (PAIR1 `.gN`) | `trellis_k4` | streams | streams (`kld compare`) |
 | DeepSeek-V4.1 | MXFP4 source | `mxfp4_w123` | streams (required) | streams (layer-major) |
-| Step-5 | Sushi STQ pack (PAIR1 `.gN`) | `exl3_k4` | streams | streams (`kld compare`) |
+| Step-5 | Sushi STQ pack (PAIR1 `.gN`) | `trellis_k4` | streams | streams (`kld compare`) |
 | Step-5 | BF16 source (`last_moe_layer_excl = 91`) | `bf16_split` | streams (required) | streams (incl. `--layer-major`) |
 | Mistral 5 (Nano-95B / Flash-422B) | MXFP4 / PAIR1 STQ | `mxfp4_w12`, `mxfp4_w12_ragged`, `pair1_w12` | streams (`mistral5_stream.StreamEngine`) | streams |
 
@@ -67,7 +67,7 @@ Shared `expert_stream.Engine` (plus Mistral 5's Cooler-native `mistral5_stream.S
   - `96 GB` Mac: 80 GiB; `128 GB` Mac: 96 GiB (108 GiB when `iogpu.wired_limit_mb >= 120000`).
   - `48 / 64 / 192 / 256 / 512 GB` Macs (plus `32 / 36 GB` Macs for Mistral 5 `pair1_w12`): target full resident need, stepping down to the largest fitting streamed whole-GiB budget (and shrinking `kv_offload_slab_bytes` down to `min_slab` when that preserves resident experts).
 - **Fill-peak billing (`billing/policy.billedFillPeakBytes`)**: `qwen4`, `dsv41`, `step5`, and `mistral5` (`fills_slabs_in_place` or `longCtxGated`) bill zero per-request fill peak (`loadStagingBytes` bills preallocated `workspace_bytes` once at load).
-- **MTP/drafters under streaming (`streamed_mtp_head`)**: resident by default on `qwen4` (`.exl3_k4`), `dsv41` (`.exl3_k4`, `.mxfp4_w123`), `step5` (`.exl3_k4`, `.bf16_split`), and `mistral5` (`.mxfp4_w12`, `.mxfp4_w12_ragged`, `.pair1_w12`). Other streamed packs/layouts refuse explicit `--mtp` (`ExpertStreamingMtpUnsupported`) and resolve off.
+- **MTP/drafters under streaming (`streamed_mtp_head`)**: resident by default on `qwen4` (`.trellis_k4`), `dsv41` (`.trellis_k4`, `.mxfp4_w123`), `step5` (`.trellis_k4`, `.bf16_split`), and `mistral5` (`.mxfp4_w12`, `.mxfp4_w12_ragged`, `.pair1_w12`). Other streamed packs/layouts refuse explicit `--mtp` (`ExpertStreamingMtpUnsupported`) and resolve off.
 - **Imatrix headroom**: imatrix accumulators reduce available GPU headroom read by admission.
 
 ## Cache policy, warming, borrowing, and drops
@@ -108,7 +108,7 @@ Shared `expert_stream.Engine` (plus Mistral 5's Cooler-native `mistral5_stream.S
 
 - **`FillPool`**: `F_NOCACHE` + `F_RDAHEAD = 0` positioned `pread`s, fd cache validated by `(dev, ino, size, mtime)`, sorted/coalesced up to `COALESCE_MAX = 16 MiB`, split across workers by read cost (`READ_COST_BYTES = 1 MiB` per read via `partitionByMidpoint`). Serving pool uses `SERVE_FILL_WORKERS = 8` (P0 on `ssd_io_governor`); prefetch pool uses `FILL_WORKERS = 4` (P1, yields to P0, aborts on `CancelWatch`). `BOUNCE_BYTES = 12 × 16 MiB` bills both.
 - **Pair-major direct reads**: pair-major packs store tile-major order on disk (`FillSpan.tile == null`), coalescing and landing directly into page-aligned slabs when `(offset, len, dst)` are page-aligned; legacy tile-order spans permute via bounce (`layout.tileMajor`).
-- **Slab lifecycle & import**: `PageSlab` enforces `free → filling → ready → leased → readers_complete → reclaimable` (CPU writes only in `filling`). `importSlab` wraps via `mlx_array_new_data_managed_payload` (or Cooler engine stream) and verifies pointer identity (`ExpertSlabImportCopied` refuses copies). Because MLX runs payload deleters asynchronously after `mlx_array_free`, `SlabOperand.destroy` waits for the deleter and leaks safely rather than unmapping live buffers.
+- **Slab lifecycle & import**: `PageSlab` enforces `free → filling → ready → leased → readers_complete → reclaimable` (CPU writes only in `filling`). `importSlab` wraps the mapped page slab zero-copy on Cooler (`ExpertSlabImportCopied` refuses copies), and `SlabOperand.destroy` waits for asynchronous payload release before unmapping.
 - **Diagnostics**: `[expert-stream] forward=` logs `hits`, `fill_ms`, `copy_ms`, `bounced_gb`, `reshuffled_gb`, `staged_routes` (debug-only when `Engine.allResident`).
 
 <a id="imatrix"></a>

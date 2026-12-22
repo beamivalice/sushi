@@ -4,7 +4,7 @@ How pack quality is measured: `sushi kld capture|compare`, teacher fixtures, los
 calibration captures, and release-gate KLD baselines.
 
 Index: [AGENTS.md](../AGENTS.md#docs-index). Related: [perf-baselines](perf-baselines.md),
-[pack-format](pack-format.md#quality-bar), [engine-exl3-experts](engine-exl3-experts.md#parity-bars).
+[pack-format](pack-format.md#quality-bar), [engine-trellis-experts](engine-trellis-experts.md#parity-bars).
 
 <a id="the-tool"></a>
 ## `sushi kld` (`src/kld.zig`, `src/kld_fixture.zig`, `src/arch/offline.zig`)
@@ -73,7 +73,7 @@ sushi kld compare --model <dir> --fixture <dir> [options]
 
 - Generic `capture`/`compare` supports BF16 (`off|16`) and affine group-64 `kv8`/`kv6`/`kv4`; refuses other KV widths
   (`Step5KvQuantUnsupported`), `--qwen-gdn 16`, `--hidden-out`, `SUSHI_IMATRIX_OUT`, `--expert-pick-tolerance`, and
-  `--drop-expert`. `beforeLoad` enforces `MLX_ENABLE_TF32=0` (`Step5KldNeedsTf32Off` / `Step5KldTf32AlreadyRead`).
+  `--drop-expert`. `beforeLoad` enforces `SUSHI_ENABLE_TF32=0` (`Step5KldNeedsTf32Off` / `Step5KldTf32AlreadyRead`).
   Verified end to end on `STEP5_BF16_TINY_STQ` / `STEP5_STQ_TINY` (`tests/test_step5_pack_recipe.sh`).
 - <a id="step5-capture"></a>**Layer-major calibration (`--layer-major --tokens 1 --no-template`):** runs `W <= 128`
   windows pinning each MoE layer's (`3..90`) 352-expert `bf16_split` union once per batch, writing `mlp-in-LL.{bf16,f32}`,
@@ -92,7 +92,7 @@ committed token count.
 ## Bundled four-prompt screen & standard reading
 
 ```sh
-MLX_ENABLE_TF32=0 sushi kld capture --model "$TEACHER_MODEL" --prompts standard4 \
+SUSHI_ENABLE_TF32=0 sushi kld capture --model "$TEACHER_MODEL" --prompts standard4 \
   --out teacher-standard4 --tokens 512 --no-template --kv-quant off
 sushi kld compare --model "$STUDENT_MODEL" --fixture teacher-standard4 \
   --json comparison.json --kv-quant off

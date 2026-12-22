@@ -1,6 +1,6 @@
 # DeepSeek-V4.1 against Qwen3.8-Flash-Next: serving parity
 
-Feature ledger comparing `deepseek_v41` against `qwen4_exp`. Both architectures default to **Sushi Cooler** (`static_bill` + load-fixed `static_prefill_chunk`; legacy MLX opt-outs `--ds41-mlx-engine` and `--qwen-mlx-engine` are deprecated and removed in Sushi 2.0). Architecture details: [dsv41-arch](dsv41-arch.md); memory: [dsv41-memory](dsv41-memory.md).
+Feature ledger comparing `deepseek_v41` against `qwen4_exp`. Both architectures serve exclusively on **Sushi Cooler** (`static_bill` + load-fixed `static_prefill_chunk`; legacy MLX opt-outs were removed in Sushi 2.0). Architecture details: [dsv41-arch](dsv41-arch.md); memory: [dsv41-memory](dsv41-memory.md).
 
 Index: [AGENTS.md](../AGENTS.md#docs-index). Status words: **works** (proven by named test/code), **gap** (open), **N/A** (by design), **main-wide** (applies to every served architecture).
 
@@ -14,10 +14,10 @@ Index: [AGENTS.md](../AGENTS.md#docs-index). Status words: **works** (proven by 
 | Spec decode under a thinking bound (`budget_tokens`, `reasoning_budget_tokens`) | works | Bound checked between rounds, DSpark resumes for answer (`a thinking bound that fires mid-round`) |
 | Spec decode with a forced tool call | N/A | Refused by `dsv41_dspark.drafterEligible` (same rule as MTP); decodes serially |
 | Spec decode with grammar / JSON schema | works | `row_grammar.zig` builds per-row masks over scratch grammar state ([dsv41-arch](dsv41-arch.md#dspark-grammar)) |
-| Batched decode, several slots | works (resident, and multi-request streamed with headroom) | Resident Cooler joins up to `64` slots on NAX / `16` on SIMD (`max_joined_slots = 64`, `JOINED_NARROW_ROWS = 192` verify rows on NAX); multi-request streamed Cooler (`--max-concurrent > 1`) joins up to `arch/sched.streamedRowsCap`, including Grouped DSpark (`rows_company_min = 2`); `--max-concurrent 1`, tight caches, non-width-exact checkpoints, and legacy MLX stay at `1` |
+| Batched decode, several slots | works (resident, and multi-request streamed with headroom) | Resident Cooler joins up to `64` slots on NAX / `16` on SIMD (`max_joined_slots = 64`, `JOINED_NARROW_ROWS = 192` verify rows on NAX); multi-request streamed Cooler (`--max-concurrent > 1`) joins up to `arch/sched.streamedRowsCap`, including Grouped DSpark (`rows_company_min = 2`); `--max-concurrent 1`, tight caches, and non-width-exact checkpoints stay at `1` |
 | Hot / SSD prefix cache | works | Full-state restore points, 8,192-token segments, live RAM rollback, RAM & SSD tiers, bit-identical to cold ([dsv41-arch](dsv41-arch.md#prefix-cache)) |
 | SSD KV offload | works | Host-predictive exact (`dsv41_offload.zig`, `dsv41_bill.kv_offload`, 16 KiB compressed-KV slabs, Direct LUT -> Split-CB SSD) |
-| Prefill chunk sizing | fixed at load (Cooler); ladder on legacy MLX | `bills.fixStaticPrefillChunk` fixes one chunk at load (`default = 2,048`, auto up to `8,192`, hard max `16,384`; `perRequestPrefillChunk = false`); legacy `--ds41-mlx-engine` uses per-request rung ladder |
+| Prefill chunk sizing | fixed at load | `bills.fixStaticPrefillChunk` fixes one chunk at load (`default = 2,048`, auto up to `8,192`, hard max `16,384`; `perRequestPrefillChunk = false`) |
 | Prompt-lookup / copy rounds | works | `dsv41_dspark.copyArm` + `mtp_lookup` verify verbatim context copies (`16` rows NAX, `8` without) |
 | `--mtp-min-depth` / `--mtp-max-depth` | works | Bounds DSpark verify width to `depth + 1` rows (`[spec] DSpark verifies a..b rows a round`) |
 | `--kv-quant`, `--qwen-gdn`, `--mtp-head-kv-quant` | N/A, refused | No quantizable KV cache or GDN; launch flags fail before weight load (`dsv41_flags.refusal`, `LaunchFlagUnsupported`); `kv_quant` in `model-settings.json` is ignored with one log line |

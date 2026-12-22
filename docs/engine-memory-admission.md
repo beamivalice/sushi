@@ -8,7 +8,7 @@ Index: [AGENTS.md](../AGENTS.md#docs-index). Related: [bill_redesign](bill_redes
 
 Static-bill Cooler loads (`dsv41`, `qwen4`, `step5`) serve on **Sushi Cooler's exact static ledger** (`src/billing/static_bill.zig`, `src/billing/ledger.zig`, `src/billing/ledger_plan.zig`) backed by unified D97 measured arenas (`src/tensor/plan/`, see [bill_redesign](bill_redesign.md)). Off-ledger loads (`mistral5` Cooler-only pending D97 wiring) route through `src/billing/ledger_plan.zig` and `src/billing/policy.zig`.
 
-`src/billing/` forms a strict acyclic DAG locked by `scripts/lint/bills_leaf_import.zig` (zero upward/peer/arch imports, zero legacy bridge imports, and `root.zig` carries zero forwarder shims). All leaves run in `zig build test-host` without linking MLX:
+`src/billing/` forms a strict acyclic DAG locked by `scripts/lint/bills_leaf_import.zig` (zero upward/peer/arch imports, zero legacy bridge imports, and `root.zig` carries zero forwarder shims). All leaves run in `zig build test-host`:
 
 | Rank | Module (`src/billing/`) | Ownership |
 |---:|---|---|
@@ -16,18 +16,18 @@ Static-bill Cooler loads (`dsv41`, `qwen4`, `step5`) serve on **Sushi Cooler's e
 | 1 | `machine.zig` | `Ceiling`, `RawMemoryReadings`, `FitReadings`, `wiredLimitFloor`, `gpu_floor_bytes`, `transfer_bytes`, S6 `billMarginFor`/`billMarginBytes()`, `promisedActive`, `wireLimitsCommand`, `poolFreeCapBytes`, `settleAvailableBytes` |
 | 2 | `refusal.zig` | `Mem` / `MemUnit`, `userWireWarning`, `LoadMemoryRefusal`, `loadMemoryRefusalText`, `sushiAvailableLine`, budget-below formatters (`weightBudgetBelowText`) |
 | 3 | `policy.zig` | Hot-cache / SSD-first / auto-context policy (`auto_ctx_safety_pct`, `MIN_USEFUL_AUTO_CONTEXT`, `MEASURED_NET_MAX_TOKENS`), launch settings (`kvCacheFor`, `mtpChoiceFor`, `diskAskFor`, `ramAskFor`, `heldPointsBill`), `loadWarmupBytes`, `BILL_MARGIN_BYTES`, `WarmPrefix`, `CacheStorage`, `Headroom`, `requestPhases`, `kvDequantScratchBytes`, per-model off-ledger ceiling (`effectiveCeilingForConfig`, `effectiveCeilingForConfigWithOthers`, `otherModelsPromised`, uncapped `transferHeadroomNow`) |
-| 4 | `ledger_plan.zig` | MLX-free static-bill & off-ledger chunk/reach planner (`ledgerArch`, `ledgerTermsAt`, `ledgerRequestBeforeLoad`, `planReach`, `recordReach`, `ledgerAutoWindow`, `ledgerWindow`, `chooseLedgerPrefillChunk`, `tailAliasesWideArena`, `tailAliasedMeasuredArenaBytes`, `refusedBeforePlans`, `chunkHoldingContext`, `streamedWiderChunkHint`, ascending `streamedLedgerArenaChunk` / `streamedOffLedgerArenaChunk`, `resolvePrefillChunk`, `requestPrefillPick`, `adaptivePrefillWidth`, `requestPhasesFor`) |
+| 4 | `ledger_plan.zig` | Host-tier static-bill & off-ledger chunk/reach planner (`ledgerArch`, `ledgerTermsAt`, `ledgerRequestBeforeLoad`, `planReach`, `recordReach`, `ledgerAutoWindow`, `ledgerWindow`, `chooseLedgerPrefillChunk`, `tailAliasesWideArena`, `tailAliasedMeasuredArenaBytes`, `refusedBeforePlans`, `chunkHoldingContext`, `streamedWiderChunkHint`, ascending `streamedLedgerArenaChunk` / `streamedOffLedgerArenaChunk`, `resolvePrefillChunk`, `requestPrefillPick`, `adaptivePrefillWidth`, `requestPhasesFor`) |
 | 5 | `fixtures_test.zig` | Shared served-shape configs and bill-pin test helpers |
 | 6 | `budget.zig` | `--memory-budget-gb` / `--weight-budget-gb` / alias `--ssd-budget-gb` parsers, dual resolution (`resolveBudgetDual`, `resolveBudgetCheckedDual`), `SolveConstraints`, `evaluateWeightsBudgetWith`, `expertCacheRefusal`, `RamTier` defaults, `solveMemoryBudgetForPackWith`, `resolveStreamedColdLoadGateWith`, `memoryBudgetThatFitsWith`, `streamedWeightBudgetTenthsThatFitsNeed`, `resolveRamDefaultWithKvOffload` |
 | Top | `root.zig`, `static_bill.zig` | Admission/preflight orchestration (`AdmissionBill`, `prefillAdmissionBill`, `fixStaticPrefillChunk`, `pinAutoContext`, `prefixCacheMemForLoad`, `loadServingBill`, `warmRequestBill`, `resolveWarmChunk`) and live static-ledger lifecycle (`Before`, `open`, `seal`, `Reservation`, `check`, `holdBillProtecting`, `admitProtecting`, `cedeFromDonor`, `requestEnded`, `propsJson`) |
 
 Supporting modules:
-- `src/gpu_mem.zig`: live Metal/MLX counters (panics on `host_tier` so host tests never touch the GPU).
-- `src/memory_bill.zig` & `src/arch/memory_bill.zig`: offline `sushi memory-bill <pack>` dry-load breakdown (MLX-free).
+- `src/gpu_mem.zig`: live Metal/Cooler counters (panics on `host_tier` so host tests never touch the GPU).
+- `src/memory_bill.zig` & `src/arch/memory_bill.zig`: offline `sushi memory-bill <pack>` dry-load breakdown (host-tier).
 - `src/model_load/streaming.zig` & `src/model_load/cooler_lifecycle.zig`: load-time streaming planner, preflight settling, `LoadTransaction`, ledger open/seal, and donor-cede execution.
 - Per-arch bills: `src/dsv41/dsv41_bill.zig`, `src/qwen4/qwen4_bill.zig`, `src/step5/step5_bill.zig`, `src/mistral5/mistral5_bill.zig`.
 
-`--log-level debug` prints per-term bills (`[ledger] model bill ...` on static-bill loads, `[bill] prefill ...` on legacy MLX loads).
+`--log-level debug` prints per-term bills (`[ledger] model bill ...` on static-bill loads, `[bill] prefill ...` on off-ledger loads).
 
 ## Metal OOM
 
@@ -37,7 +37,7 @@ Supporting modules:
   - `floor() = min(declared, total_ram) -| unplanned` (when `declared != null`). A declared limit leaving `floor() == 0` is refused at launch (`wiredMarginRefusal`).
   - `planning() = floor() orelse working_set` — never uses instantaneous free RAM, so load-time budgets and static ledgers stay deterministic boot to boot.
   - `runtimeWithFree(footprint, free)`: returns `floor()` when a wired limit is declared (macOS compresses/swaps other apps up to the user's declared limit); otherwise `min(working_set, footprint + free)` (physical free-RAM cap, falling back to `working_set` only if `free == null`).
-- **Non-MLX GPU floor** (`gpu_mem.measureGpuFloor`, `refreshIdleGpuFloor`): measures `AGXAccelerator` system-wide `"In use system memory"` minus MLX active+cache once at startup before any model loads, and lowers (never raises) it on idle reloads.
+- **External GPU floor** (`gpu_mem.measureGpuFloor`, `refreshIdleGpuFloor`): measures `AGXAccelerator` system-wide `"In use system memory"` minus GPU active+cache once at startup before any model loads, and lowers (never raises) it on idle reloads.
 - **User-wire sysctls** (`vm.global_user_wire_limit`, `vm.user_wire_limit`): independent of `iogpu.wired_limit_mb`; the lower cap binds silently and slows prefill. Once per process after weights/slabs map, `refusal.warnUserWireLimit` logs a `[mem] warning:` with `machine.wireLimitsCommand` (`sudo sysctl iogpu.wired_limit_mb=<M> vm.global_user_wire_limit=<B> vm.user_wire_limit=<B>`) whenever `ownedBytesTotal() + 1 GiB` exceeds the lower user-wire cap. Suggested limits cap at `total_ram - 12 GB` (`total_ram - 4 GiB` on `<= 36 GiB` Macs).
 - **Startup GPU init & buffer-pool cap** (`gpu_mem.initGpuMemory`, `applyPoolFreeCap`):
   - Measures the idle GPU floor and caches Metal's working-set limit once at startup.
@@ -48,7 +48,7 @@ Supporting modules:
 ### Available memory & settling
 
 - **`status.computeAvailableBytes`**: computes `reclaimable = (free -| speculative + external + purgeable) * page` capped by `outside = total -| (wired + compressor) * page` (`base = min(reclaimable, outside)`). Under normal macOS VM pressure (`kern.memorystatus_vm_pressure_level == 1`), credits 70% of unwired anonymous memory (`outside -| reclaimable`) up to `outside -| clamp(total / 16, 2 GiB, 6 GiB)`, floored at `base`; under Warning/Critical pressure falls back to strict `base`.
-- **`FitReadings.preflightAvailable`**: takes the lesser of free RAM (per-process `os_proc_available_memory` jetsam headroom on iOS, else host `getAvailableMemBytes()` minus `lent + unseen + transfer`), `working_set - active`, and `declared_floor - active` (for all engines, Cooler and MLX alike). An exhausted `0` refuses by name; only an unread `null` admits.
+- **`FitReadings.preflightAvailable`**: takes the lesser of free RAM (per-process `os_proc_available_memory` jetsam headroom on iOS, else host `getAvailableMemBytes()` minus `lent + unseen + transfer`), `working_set - active`, and `declared_floor - active`. An exhausted `0` refuses by name; only an unread `null` admits.
 - **Settle wait** (`machine.settleAvailableBytes`, `model_load/streaming.PreflightReader`): when free RAM (not a GPU limit) binds a short load reading, polls every `500 ms` while memory rises, stopping after `10 s` flat (`settle_stall_ms`), `60 s` total per load (`SettleBudget` shared across RAM-default and preflight), or immediately on shutdown (`SettleEnd.shutdown`).
 - **Async unwire wait**: unloads and pre-load evictions wait (`waitForUnwire`, up to `3 s`) for macOS to finish unwiring freed Metal pages before re-reading available memory.
 - **Aligned `F_NOCACHE` shard reads**: `expert_io.IoPool` / `expert_io.preadBatch` (`default_chunk = 16 MiB`, sequential offset-sorted, page-aligned `F_NOCACHE` descriptors, 1 shard open at a time) avoids filling the macOS file cache during multi-tens-of-GB loads and avoids hitting the 256-FD limit on heavily sharded checkpoints.
@@ -73,7 +73,7 @@ Supporting modules:
   - **`solveMemoryBudgetForPackWith` & `SolveConstraints`**: accepts optional `max_weights_bytes` (`W`) and `machine_room_bytes`. Checks the exact resident cap first when uncapped or `w_resident <= max_weights_bytes` (shrinking an unpinned auto KV-offload slab down to `min_slab` if that keeps all experts resident). Otherwise binary-searches the largest whole-slot expert cache up to `max_weights_bytes` whose `evaluateWeightsBudgetWith` total need fits `M`. Budgets below the 2-slot floor refuse naming the exact minimum `--memory-budget-gb <X.Y>` — or `--weight-budget-gb <X.Y>` via `refusal.weightBudgetBelowText` when `max_weights_bytes` binds.
   - **Monotonic prefill chunk solver & mount-room guard**: `ledger_plan.streamedLedgerArenaChunk` (and `streamedOffLedgerArenaChunk` for off-ledger streamed loads) walks candidate rungs **ascending** (`ascendStreamedArenaChunk`), accepting rung `c` only when `expert_cache_bytes >= streamedArenaCacheRatio(c) * total_delta` or `step_delta <= per_slot` and stopping at the first non-qualifying rung so prefill arena reservations are strictly monotonic in `W`. Inside `evaluateWeightsBudgetWith`, `SolveConstraints.machine_room_bytes` guards tail-aliasing streamed loads (`canTailAliasNow`) against mount-room inversions (`unaliased_arena > room -| W -| kv_offload_slab_bytes`) for the reserved rung (`<= 4096` by default, or `b.min` when `--prefill-chunk-min` asks higher), keeping tight 64 GB budgets monotonic without sacrificing expert cache slots to chase an unaliased 8192-row arena on 128 GB (`M = 114`).
   - `resolveStreamedColdLoadGateWith`: aligns Stage-1 registry eviction estimates with Stage-2 load requirements using the same `SolveConstraints`.
-- **Per-model off-ledger ceiling (`policy.effectiveCeilingForConfig`)**: for off-ledger models (`static_ledger == null`, e.g. `mistral5` or legacy MLX) with `expert_memory_budget_tenths > 0`, `effectiveCeilingForConfig` caps the model's ceiling to `min(machine_ceiling, otherModelsPromised(config) + M)`. `otherModelsPromised` sums sibling static ledgers' full budgets (`ledger.heldBudgetBeside`) plus lock-free `ModelRegistry.off_ledger_resident_bytes` minus `config`'s own tracked residency (`setEntryOffLedgerResidentLocked` keeps `off_ledger_resident_bytes` synced to both `entry.config` and `arch_handle.trunk(h).config` across state transitions). Global cache-transfer staging (`policy.transferHeadroomNow`) stays uncapped by any single model's `M` (using `currentGpuMemoryCeiling` and `promisedActive(..., null)`).
+- **Per-model off-ledger ceiling (`policy.effectiveCeilingForConfig`)**: for off-ledger models (`static_ledger == null`, e.g. `mistral5`) with `expert_memory_budget_tenths > 0`, `effectiveCeilingForConfig` caps the model's ceiling to `min(machine_ceiling, otherModelsPromised(config) + M)`. `otherModelsPromised` sums sibling static ledgers' full budgets (`ledger.heldBudgetBeside`) plus lock-free `ModelRegistry.off_ledger_resident_bytes` minus `config`'s own tracked residency (`setEntryOffLedgerResidentLocked` keeps `off_ledger_resident_bytes` synced to both `entry.config` and `arch_handle.trunk(h).config` across state transitions). Global cache-transfer staging (`policy.transferHeadroomNow`) stays uncapped by any single model's `M` (using `currentGpuMemoryCeiling` and `promisedActive(..., null)`).
 - **RAM tiers** (`budget.RamTier`): when no budget flag or setting is given on a pack with `serve_defaults.ram_budget`, Macs within ±3% of `48, 64, 96, 128, 192, 256, 512 GiB` (plus `32, 36 GiB` for `pair1_w12` layouts) pick a default via `ramDefaultAtLoadForPlan` / `resolveRamDefaultWithKvOffload` (48/64/192/256/512 and 32/36 `pair1_w12` aim for resident first and step down to the largest fitting streamed budget; 96/128 stream by default, with 128 GiB stepping up when `iogpu.wired_limit_mb >= 120,000 MiB`). Untiered RAM sizes refuse with `ExpertStreamingRequired`.
 
 ## Context and chunk
@@ -100,16 +100,15 @@ Supporting modules:
 
 - **SSD-first default**: RAM retention is off by default (`--prefix-cache-mem` enables it) and SSD tier is on (`--prefix-cache-disk`, default sized for `default_disk_sizing_entries = 32` entries at pinned context via `disk_placement.resolveDiskBudget`).
 - On static-ledger loads, `prefixCacheMemForLoad` leaves `--prefix-cache-mem` unclamped (as `ssd_idle_mem` under SSD-first), because parked RAM entries sit on the ledger's `.parked` line and admission evicts them as needed.
-- **Writer permit**: `kv_disk_writer.permitForRam = clamp(total_ram / 128, 128 MiB, 1 GiB)`; pageable host bytes outside the GPU ceiling, not billed by MLX admission.
+- **Writer permit**: `kv_disk_writer.permitForRam = clamp(total_ram / 128, 128 MiB, 1 GiB)`; pageable host bytes outside the GPU ceiling, not billed by GPU admission.
 - **Held off-grid restore points** (`policy.heldPointsBill`): on archs with `holds_off_grid_points` (Qwen4 SSD-first), `max_concurrent * HELD_POINTS_PER_REQUEST + 1` points are billed on the static ledger's `.host` line (`0` on `dsv41`, `step5`).
 
 <a id="bill-net"></a>
 ### Request bill net, phases, and regrow
 
-- **Cooler vs MLX net (`policy.billUplift16ths`, `billMargin`)**:
+- **Static-bill vs off-ledger net (`policy.billUplift16ths`, `billMargin`)**:
   - Static-bill Cooler loads (`ledgerArch`) price requests via `RequestTerms.at(reach)` (no per-request uplift or forward estimator; Metal overhead lives once on the load's `.margin` line).
   - Off-ledger Cooler loads (`mistral5`, or non-ledger Cooler tests) use `uplift_16ths = 16` (no percentage uplift) plus `BILL_MARGIN_BYTES` (`256 MiB`) once.
-  - Legacy MLX loads use `uplift_16ths = 20` (25% net), dropping to `16` for Qwen Flash-Next up to `MEASURED_NET_MAX_TOKENS = 86,016` tokens.
 - **Two-phase max (`policy.requestPhases` / `ledger_plan.requestPhasesFor`)**: an off-ledger request bills `max(prefill_phase, decode_phase)` rather than their sum. Cooler requests reserve their final row upfront (`decodeRegrowBytes = 0`), billing `commitTrimBytes` only when RAM prefix retention shrinks buffers on commit.
 
 <a id="bill-checkpoints"></a>
@@ -129,7 +128,7 @@ Applies whenever `static_bill.onLedger(config, warms)` is true (`warms and bills
 
 ### Open, chunk, and seal (`src/billing/static_bill.zig`, `src/model_load/cooler_lifecycle.zig`)
 
-1. **`static_bill.open(config, before)`**: trims temporary load-time Cooler pool buffers, reads `room = budgetFor(before) = ceilingNowStatic().planning() -| othersBytes(before)` (where `othersBytes` subtracts other models' `promisedActive`, MLX cache, surviving pre-load engine free pool, and active `transfer_bytes`), clamps `B = budgetWithin(room, config)` (`--memory-budget-gb`), records `open_mount_room` and `open_sole_arena`, and returns `B -| heldSince -| billMarginBytes -| heldPointsBill`.
+1. **`static_bill.open(config, before)`**: trims temporary load-time Cooler pool buffers, reads `room = budgetFor(before) = ceilingNowStatic().planning() -| othersBytes(before)` (where `othersBytes` subtracts other models' `promisedActive`, surviving pre-load engine free pool, and active `transfer_bytes`), clamps `B = budgetWithin(room, config)` (`--memory-budget-gb`), records `open_mount_room` and `open_sole_arena`, and returns `B -| heldSince -| billMarginBytes -| heldPointsBill`.
 2. **Pre-plan gate & D97 probes**: `refuseStaticChunkBeforePlans` fails fast if zero-arena `b.min` cannot fit; `planRecord` loads cached `.plan.bin` or runs dry probes; `fixStaticPrefillChunk` chooses the chunk and sets `Ledger.terms`; `planLoad` mounts `ArenaHost` before warmup.
 3. **`static_bill.seal(config, before, arena)`**:
    - Commits all 8 `ModelBill` lines (`weights`, `slots`, `kv_slab`, `static`, `pipelines`, `arena`, `host`, `margin`) atomically via `bill.reserveOn(l)` or refuses with `ModelBillPastBudget`.
@@ -168,9 +167,9 @@ Applies whenever `static_bill.onLedger(config, warms)` is true (`warms and bills
 - On static-bill loads, vision encode scratch lives in the wide D97 arena (probed when `keeps_tower` is set), while per-request output rows (`Media`) bill on `.state` and decoded f32 pixels bill on `.media`.
 
 <a id="transient-cap-billed-for-deepseek-v41"></a>
-## Transient cap (legacy `--ds41-mlx-engine` / off-ledger DeepSeek-V4.1)
+## Transient cap (off-ledger DeepSeek-V4.1)
 
-Only on legacy `--ds41-mlx-engine` (`ds41_cooler: false`) or off-ledger (`static_ledger == null`) DeepSeek-V4.1 loads: `dsv41_borrow` installs an MLX transient memory cap (`active - imported + phase_bill + decode_pool`, lifting at request end), turning an overrun into a named 503 `TransientCapExceeded` (`SUSHI_TRANSIENT_PEAK=1` logs per-phase peaks). Default Cooler DeepSeek-V4.1 runs on D97 static arenas without MLX transient caps or MLX's 1 GiB decode pool.
+Only on off-ledger (`static_ledger == null`) DeepSeek-V4.1 loads: `dsv41_borrow` installs a transient memory cap (`active + phase_bill`, lifting at request end), turning an overrun into a named 503 `TransientCapExceeded` (`SUSHI_TRANSIENT_PEAK=1` logs per-phase peaks). Default Cooler DeepSeek-V4.1 runs on D97 static arenas without transient caps.
 
 ## Observing memory
 
@@ -179,11 +178,11 @@ Only on legacy `--ds41-mlx-engine` (`ds41_cooler: false`) or off-ledger (`static
 
 ### GPU memory readers
 
-All runtime GPU memory reads go through `src/gpu_mem.zig` (raw `mlx_get_*_memory` is reserved for MLX-only transient caps and MLX allocator tests):
+All runtime GPU memory reads go through `src/gpu_mem.zig`:
 
 - **`gpu_mem.engineHeld()`**: returns `{ pool, mapped, arena, free, aliased }` from Cooler's atomics (`total() = pool + mapped + arena`; `aliased` tracks `MTLBuffer.allocatedSize()` of live `wrapMappedAliased` buffers over already-counted backing pages and is excluded from `total()` so `Before.pipelinesSince` subtracts Metal's double-count).
-- **`gpu_mem.activeBytes()`**: `mlx_get_active_memory + engineHeld().total()`.
-- **`gpu_mem.cacheBytes()`**: `mlx_get_cache_memory + engineHeld().free`.
-- **`gpu_mem.peakBytes()`**: `mlx_get_peak_memory + poolHeldPeak(.process) + mappedTotal + arenaTotal`.
-- **`gpu_mem.metalAllocatedBytes()` / `metalAllocated()`**: reads `MTLDevice.currentAllocatedSize` safely from connection threads (e.g. `/props`) without waking MLX or Cooler's command queue.
+- **`gpu_mem.activeBytes()`**: `engineHeld().total()` (`pool + mapped + arena`).
+- **`gpu_mem.cacheBytes()`**: `engineHeld().free` (`poolFree()`).
+- **`gpu_mem.peakBytes()`**: `poolHeldPeak(.process) + mappedTotal + arenaTotal`.
+- **`gpu_mem.metalAllocatedBytes()` / `metalAllocated()`**: reads `MTLDevice.currentAllocatedSize` safely from connection threads (e.g. `/props`) without waking Cooler's command queue.
 - **`machine.promisedActive(active, reader)`** (enforced by `scripts/lint/promise_active.zig`): `active + lentBytes() + ledger.unseenBeside(reader.static_ledger)`. Counts lent off-ledger decoder pools and every other sealed ledger's full budget `B` (clamping active request GPU allocations via `Ledger.live_seen` so live state is never double-counted).

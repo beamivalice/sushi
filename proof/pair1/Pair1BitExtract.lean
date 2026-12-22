@@ -5,11 +5,11 @@
 
   Verified against origin/main (commit 0ad4d62e0, including #1084 PAIR1-W18):
     - src/encoder/encode.zig            (`packStates`)
-    - src/exl3/expert_exl3.zig          (`Rate.bitEnd`, `unpackTile`, `decodeTile` W18)
-    - src/exl3/kernel_source.zig        (`exl3_end`, `exl3_window`, `exl3_lane_sh`,
+    - src/trellis/expert_trellis.zig    (`Rate.bitEnd`, `unpackTile`, `decodeTile` W18)
+    - src/trellis/kernel_source.zig     (`exl3_end`, `exl3_window`, `exl3_lane_sh`,
                                          `exl3_lane`, `exl3_lane_word`, `exl3_pair_window`)
-    - src/exl3/kernels_source_f16.zig   (`smat_group`, `nax_end`, `nax_sh`, `nax_wfrag_k`)
-    - src/tensor/metallib_exl3_common.zig (`exl3_lane_fc`, `exl3_lane_word_fc`)
+    - src/trellis/kernels_source_f16.zig (`smat_group`, `nax_end`, `nax_sh`, `nax_wfrag_k`)
+    - src/tensor/metallib_trellis_common.zig (`exl3_lane_fc`, `exl3_lane_word_fc`)
 
   Zero `sorry`, zero custom axioms, zero `native_decide`.
 -/
@@ -147,7 +147,7 @@ private theorem prev_wrap_eq (x W : Nat) (hx : x < W) :
 @[inline] def packHalfBit (p : Nat) : Nat :=
   15 - (p % 16)
 
-/-- Combine two little-endian `u16` halfwords into a `u32` (`expert_exl3.zig:wordU32`). -/
+/-- Combine two little-endian `u16` halfwords into a `u32` (`expert_trellis.zig:wordU32`). -/
 @[inline] def wordU32 (lo hi : BitVec 16) : BitVec 32 :=
   (lo.setWidth 32) ||| ((hi.setWidth 32) <<< 16)
 
@@ -583,7 +583,7 @@ theorem holdsStream_ushiftRight {w : Nat} (words : Nat → BitVec 32) (N endPos 
 -- Section 4: Universal Theorems for Host `unpackTile` & `decodeTile` W18
 -- ============================================================================
 
-/-- Host `decodeTile` W18 (`expert_exl3.zig:498-510`). -/
+/-- Host `decodeTile` W18 (`expert_trellis.zig:498-510`). -/
 def hostDecodeW18 (words : Nat → BitVec 32) (N j : Nat) : BitVec 32 :=
   let W := N / 2
   let endPos := bitEnd N (2 * j + 1)

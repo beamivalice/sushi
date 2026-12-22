@@ -75,9 +75,9 @@ Implemented in `src/ubench_main.zig` with the shared steps in `src/bench_box.zig
   `pub const ubench` in `src/<arch>/arch.zig`; its `benches` are pulled in for every built arch). A duplicate name is
   a compile error.
 - The body calls `run.interleave(label, ctx, f)` per rung, then `run.metric` / `run.invalid`. Chains of dependent calls
-  come from `src/exl3_ubench/bench_util.zig`, so launch latency counts as it does in a forward.
+  come from `src/trellis_ubench/bench_util.zig`, so launch latency counts as it does in a forward.
 - A bench file holds no `test` block: lint rule `bench-no-tests` (`scripts/lint/bench_no_tests.zig`) refuses one in
-  any `*ubench*` file or `exl3_ubench/` file; `ubench_report.zig` and `*_test.zig` keep the harness's tests. A bench's
+  any `*ubench*` file or `trellis_ubench/` file; `ubench_report.zig` and `*_test.zig` keep the harness's tests. A bench's
   correctness half (bytes against an oracle) stays a test beside the code.
 - Knobs are `--opt` flags, never env vars.
 
@@ -114,13 +114,13 @@ benches are marked (pack).
 | `dsv41.seg_ffn_decode` | cold-weight 40-layer decode FFN/attention entry kernels: `segFfnIn` vs `hcStageFastEx` vs `hcStageFast` vs 3 dispatches |
 | `dsv41.wo_pair` | attention output (`wo_a` G8 4096->1024, `wo_b` 8192->5120): the pair launch vs two launches |
 | `step5.attn_core` | GQA-16 D=192 sliding attention over SWA-512 keys: fused kernel (NAX/SIMD) vs stock ops |
-| `shared.exl3_decode_chain` | EXL3 decode chain at Flash-Next geometry: a rate vs n32, n48, n64, 1 to 4 rows |
+| `shared.exl3_decode_chain` | Trellis decode chain at Flash-Next geometry: a rate vs n32, n48, n64, 1 to 4 rows |
 | `shared.exl3_grouped_decode` | decode chain at 1 to 8 rows with verify rows sharing expert reads |
-| `shared.exl3_moe_layer` | a Flash-Next MoE layer (E512, top-10, K4) per codebook vs MLX affine-4 `gather_qmm` x3 |
+| `shared.exl3_moe_layer` | a Flash-Next MoE layer (E512, top-10, K4) per codebook vs affine-4 `gather_qmm` x3 |
 | `shared.exl3_prefill_gemm` | sorted prefill GEMM of one projection: served body vs reference, a rate vs n32 and n64 |
 | `shared.exl3_dense_i8_prefill` | dense prefill linear: f16 decoded+matmul, f16 NAX, zero-middleman int8 NAX |
 | `shared.exl3_moe_i8_prefill` | sorted MoE prefill linear: f16 NAX vs zero-middleman int8 NAX |
-| `shared.exl3_row32_i8_bench` | row-16..32 dense STQ projection: BF16 M=16 x2 vs M=32 vs 3-pass, fused and prequant int8 |
+| `shared.trellis_row32_i8_bench` | row-16..32 dense STQ projection: BF16 M=16 x2 vs M=32 vs 3-pass, fused and prequant int8 |
 | `shared.exl3_trunk_rows` | DeepSeek-V4.1 and Flash-Next trunk linears by width over distinct banks vs NAX, indexed GEMV, mxfp8, affine-4, floor |
 | `shared.exl3_trunk_launches` | Flash-Next trellis trunk launches (K4, K6) vs affine-8 qmv per part and the one-tile NAX walk |
 | `shared.exl3_rate_groups` | rate-grouped Flash-Next MoE layer vs uniform n32 and masked `moeGroups`, decode rows and prefill chunks |
@@ -129,7 +129,7 @@ benches are marked (pack).
 | `shared.kernel_launch` | host us of one custom-kernel launch with a 1k or 32k header: apply alone, and apply plus share of one eval |
 | `shared.exl3_trunk_prefill` | one trunk projection at prefill width: sorted trellis GEMM and the billed path vs affine-8 and a dense bf16 ceiling |
 | `shared.read_bandwidth` | sustained streaming read of a 1, 8 or 16 GB buffer by coalesced 16-byte loads, GB/s |
-| `shared.gemm_peak` | MLX dense matmul at Hy4-Flash prefill shapes and square 8192, bf16 and f16, TFLOP/s |
+| `shared.gemm_peak` | dense matmul at Hy4-Flash prefill shapes and square 8192, bf16 and f16, TFLOP/s |
 | `shared.fp8_int8_prefill` | prefill crossover: zero-copy int8 x int8 NAX vs baseline across fp8_block and mxfp8 shapes |
 | `shared.int8_producer_fusion` | unfused SwiGLU/RMSNorm + `quantizeRows` + int8 GEMM vs fused producer + PreQuant GEMM, latency and peak MiB |
 | `enc.factor` | block-LDL factor of a Hessian bank: f32 GPU vs f64 CPU oracle, ms per matrix |

@@ -1,14 +1,14 @@
 # Pack format — the consumer contract
 
 On-disk tensor, metadata, stamp, and revision contract that Sushi reads and `bento` ([encoder](encoder.md)) writes.
-The encoder core is [engine-exl3-encoder](engine-exl3-encoder.md). Any change here is a format change.
+The encoder core is [engine-trellis-encoder](engine-trellis-encoder.md). Any change here is a format change.
 
 Index: [AGENTS.md](../AGENTS.md#docs-index). Related: [encoder](encoder.md),
-[engine-exl3-experts](engine-exl3-experts.md), [quality-kld](quality-kld.md),
+[engine-trellis-experts](engine-trellis-experts.md), [quality-kld](quality-kld.md),
 [qwen4-arch](qwen4-arch.md), [dsv41-arch](dsv41-arch.md), [mistral5-arch](mistral5-arch.md), [step5-arch](step5-arch.md).
 
 Key readers: `src/expert_store.zig`, `src/pack_index.zig`, `src/pack_stamp.zig`, `src/trunk_stq.zig`,
-`src/exl3/{pack,root,codebook_tables,expert_exl3,layout}.zig`, `src/repack.zig`, `src/repack_stamp.zig`,
+`src/trellis/{pack,root,codebook_tables,expert_trellis,layout}.zig`, `src/repack.zig`, `src/repack_stamp.zig`,
 `src/model_weights.zig`, and per-architecture loaders (`dsv41`, `qwen4`, `step5`, `mistral5`).
 
 ## Routed-expert tensors
@@ -22,7 +22,7 @@ axis 0:
 | `<prefix>.layers.{L}.mlp.switch_mlp.{P}.suh` | `F16` | `[E, in]` |
 | `<prefix>.layers.{L}.mlp.switch_mlp.{P}.svh` | `F16` | `[E, out]` |
 
-- **Prefixes (`src/exl3/pack.zig` `EXL3_PREFIXES`):** `language_model.model` (`qwen4_exp`/`qwen4_moe`), `model`
+- **Prefixes (`src/trellis/pack.zig` `TRELLIS_PREFIXES`):** `language_model.model` (`qwen4_exp`/`qwen4_moe`), `model`
   (`deepseek_v41`, `step5_vl`).
 - **Rate `K = n / 16`:** `n` is the packed halfwords per 256-weight tile; even `n ∈ [16, 128]` (`K1..K8`) admits.
   Weight `t`'s codeword is the configured window ending at `((t + 1) * n) >> 4`. Per-tensor rates are read from the
@@ -31,7 +31,7 @@ axis 0:
 - **`suh`/`svh` and global scale:** `suh` scales inputs before `H128` and `svh` scales outputs after `H128` (both
   through f16 rounding). The per-expert global codebook scale is folded into `suh` and never stored separately.
 - **MTP bank (Qwen4):** `language_model.mtp.layers.0.mlp.switch_mlp.{P}.{trellis,suh,svh}`, read by the same decoder;
-  rides decode widths only (`Exl3MtpRowsExceedDecode` above `DECODE_ROWS_MAX`).
+  rides decode widths only (`TrellisMtpRowsExceedDecode` above `DECODE_ROWS_MAX`).
 
 <a id="tile-order"></a>
 ### Tile order: `trellis` vs `trellis_pm`
@@ -53,9 +53,9 @@ axis 0:
   and excluded from `total_size`). Off-page starts still load (only losing direct page-aligned reads).
 - **Architecture admission:** `reads_pair_major` is true for `deepseek_v41`, `hy_v4_flash`, `step5_vl`, and `mistral5`.
   `reads_pack_order` is false for `hy_v4_flash`, `step5_vl`, and `mistral5` (pack-order packs refuse with
-  `Exl3TileOrderUnsupported`; migrate Hy4/Step-5/DeepSeek packs with `sushi repack`).
-- **Refusals (`pack_index.validateTileOrderCatalog`):** `Exl3TileOrderUnsupported`, `Exl3TileOrderMixed`,
-  `Exl3TileOrderMismatch`, `Exl3GroupGeometry`, `Exl3ShardStampMismatch`, `Exl3TileOrderNeedsGroups`.
+  `TrellisTileOrderUnsupported`; migrate Hy4/Step-5/DeepSeek packs with `sushi repack`).
+- **Refusals (`pack_index.validateTileOrderCatalog`):** `TrellisTileOrderUnsupported`, `TrellisTileOrderMixed`,
+  `TrellisTileOrderMismatch`, `TrellisGroupGeometry`, `TrellisShardStampMismatch`, `TrellisTileOrderNeedsGroups`.
 
 <a id="repack"></a>
 #### `sushi repack <pack>`
@@ -66,8 +66,8 @@ packs stay pack-order). Writes `<shard>.repack-tmp` in parallel, calls `F_FULLFS
 verifies via `tileMajorInverse` + exact non-trellis/pad comparison before atomic rename + directory fsync, then updates
 the index and `config.json` last. Resumable on interruption; exits `0` if already `pair_major`.
 
-Refusals before any write: `RepackNotDownloaded`, `RepackArchitectureUnsupported`, `Exl3TileOrderUnsupported`,
-`Exl3ShardStampMismatch`, `Exl3TileOrderMixed`, `Exl3TileOrderNeedsGroups`, `RepackShardIsLink`, `RepackNoSpace`
+Refusals before any write: `RepackNotDownloaded`, `RepackArchitectureUnsupported`, `TrellisTileOrderUnsupported`,
+`TrellisShardStampMismatch`, `TrellisTileOrderMixed`, `TrellisTileOrderNeedsGroups`, `RepackShardIsLink`, `RepackNoSpace`
 (needs largest remaining shard + 1 GiB), `RepackPackLocked` (`.sushi-repack.lock` live PID), `RepackPackInUse`
 (another process holds a shard open).
 
@@ -94,11 +94,11 @@ Contiguous expert runs per layer, each with its own `(gate, up, down)` rates rea
   `max_groups = 32`. A layer never mixes grouped and ungrouped names.
 - **Router alignment:** sum of group sizes `E_g` must equal router rows; router weights (and correction bias where
   present) follow concatenated group order. `expert_quant.k` stays the ceiling rate across all groups.
-- **Refusals:** `Exl3GroupNameInvalid`, `Exl3GroupMissing`, `Exl3GroupGeometry`, `Exl3GroupDtype`,
-  `Exl3MixedGroupLayout`, `Exl3TrellisGeometry`, `Exl3RouterWidthMismatch`, `Exl3TopKExceedsExperts`,
-  `Exl3TopKExceedsReduceBank` (`top_k > 32`), `Exl3CodebookTableRateMissing`, `Exl3RaggedStreamingUnsupported`
+- **Refusals:** `TrellisGroupNameInvalid`, `TrellisGroupMissing`, `TrellisGroupGeometry`, `TrellisGroupDtype`,
+  `TrellisMixedGroupLayout`, `TrellisGeometry`, `TrellisRouterWidthMismatch`, `TrellisTopKExceedsExperts`,
+  `TrellisTopKExceedsReduceBank` (`top_k > 32`), `TrellisCodebookTableRateMissing`, `TrellisRaggedStreamingUnsupported`
   (grouped SSD streaming serves Flash-Next, DeepSeek-V4.1, Hy4-Flash, and Step-5; pruned layers require resident load),
-  `Exl3RateGroupsUnsupported` (GLM refuses groups).
+  `TrellisRateGroupsUnsupported` (archs without group support).
 
 ## `config.json`
 
@@ -109,18 +109,18 @@ Contiguous expert runs per layer, each with its own `(gate, up, down)` rates rea
 - `format`: `"exl3"` for `mul1`, `mcg`, `alpha` (`andonly` alias); `"stq"` for tabled codebooks (`std1`, `spec1`,
   `pair1`). Legacy format `"exs"`, legacy codebook names (`s1`, `dd1`, `beta`, `sushi1`, `cantona`), tabled codebooks
   under `"exl3"`, or legacy keys (`cantona_constants`, `cantona_scale`, `beta_multiplier`, `beta_mask`) refuse with
-  `Exl3CodebookTableLegacyConfig`.
+  `TrellisCodebookTableLegacyConfig`.
 - `k`: JSON number (integer or fractional `n / 16`), widest billed rate in the pack.
 - `codebook`: `mul1`, `mcg`, `alpha` (fixed `HashMask`), `std1`, `spec1`, `pair1`. Any unknown name refuses
   (`ExpertLayoutUnsupported`).
-- `tile_order`: `"pair_major"` or absent (`Exl3TileOrderUnsupported` otherwise).
+- `tile_order`: `"pair_major"` or absent (`TrellisTileOrderUnsupported` otherwise).
 - `window`: absent means `16`. Scalar codebooks admit `8..16`. `pair1` admits `16` (`n = 24..64`), `18` (`n = 44..64`),
   or `"16+18"` (`W16` for `n = 24..46`, `W18` for `n = 48..64`; single-width shards stamp their physical width, mixed
   shards stamp `"16+18"` and widest `k`; re-encode older `16+18` packs that used W18 at `n = 44/46`). Unsupported
-  widths refuse (`Exl3WindowUnsupported`, never falling back to 16).
+  widths refuse (`TrellisWindowUnsupported`, never falling back to 16).
 
 <a id="stq"></a>
-### STQ: tabled codebooks (`src/exl3/codebook_tables.zig`)
+### STQ: tabled codebooks (`src/trellis/codebook_tables.zig`)
 
 ```json
 "expert_quant": {
@@ -141,10 +141,10 @@ Contiguous expert runs per layer, each with its own `(gate, up, down)` rates rea
 - **Decode:** `std1`/`spec1` hash one codeword (`p = cw * mult`, add the two f16 halves of `p & mask` in f16, scale by
   `4096`; `std1` uses `0x840C1F37`/`0x8FFE8FD0` at every rate). `pair1` decodes weights `2j` and `2j+1` from weight
   `2j+1`'s window with `(mult, rot, mask0, mask1)` (`pair1Pair`).
-- **Refusals (`codebook_tables.resolve`):** `Exl3CodebookTableUnknown` (missing/unknown table, incl. removed
-  `*-partial`), `Exl3CodebookTableDigestMismatch`, `Exl3CodebookTableWindowMismatch`,
-  `Exl3CodebookTableCodebookMismatch`, `Exl3CodebookTableRateMissing`, `Exl3CodebookTableUndecodable`,
-  `Exl3CodebookTableLegacyConfig` (superseded digests `2ac2594d`/`753ffa03`, legacy table prefixes `s1-`/`sushi1-`/
+- **Refusals (`codebook_tables.resolve`):** `TrellisCodebookTableUnknown` (missing/unknown table, incl. removed
+  `*-partial`), `TrellisCodebookTableDigestMismatch`, `TrellisCodebookTableWindowMismatch`,
+  `TrellisCodebookTableCodebookMismatch`, `TrellisCodebookTableRateMissing`, `TrellisCodebookTableUndecodable`,
+  `TrellisCodebookTableLegacyConfig` (superseded digests `2ac2594d`/`753ffa03`, legacy table prefixes `s1-`/`sushi1-`/
   `beta-`/`dd1-`/`cantona-`, or legacy keys; update `config.json` metadata to migrate).
 - **Config validation:** wrong JSON types or out-of-range values fail with `InvalidConfigField` (`InvalidQwen4Geometry`
   for invalid Qwen4 dimensions); served configs are pinned in `src/fixtures/model-configs/`.
@@ -171,9 +171,9 @@ Contiguous expert runs per layer, each with its own `(gate, up, down)` rates rea
   `<base>.{trellis,suh,svh}` with no affine triple beside them. `suh`/`svh` stay F16. Stacked decode groups (q/k/v,
   qkv/z, gate/up) require equal rates to fuse.
 - `mtp_quant` (optional): STQ block overriding `expert_quant` for `language_model.mtp.layers.0.mlp.switch_mlp.*`
-  (omitted inherits `expert_quant`; `pair_major` refused `Exl3TileOrderUnsupported`).
+  (omitted inherits `expert_quant`; `pair_major` refused `TrellisTileOrderUnsupported`).
 - Off-grid/small tensors (`in_proj_{a,b}`, HC mixes, routers, PLE `key`/`value`, `mtp.fc_*`, `embed_tokens`, norms)
-  stay as stored. Refusals: `TrunkQuantMissing`, `TrunkStqLayout`, `Exl3CodebookTableRateMissing`.
+  stay as stored. Refusals: `TrunkQuantMissing`, `TrunkStqLayout`, `TrellisCodebookTableRateMissing`.
 
 <a id="step5-stq"></a>
 ### Step-5 STQ (`step5_vl` / `step5`)
@@ -247,7 +247,7 @@ Prevents serving folders that mix two uploads under the same model name (`src/pa
 <a id="the-shard-stamp"></a>
 ## The shard stamp
 
-Safetensors `__metadata__` string keys read by the engine (`pack_index.validateShardStamps` / `exl3.shardStampAgrees`):
+Safetensors `__metadata__` string keys read by the engine (`pack_index.validateShardStamps` / `trellis.shardStampAgrees`):
 
 | Key | Value |
 |---|---|
@@ -257,8 +257,8 @@ Safetensors `__metadata__` string keys read by the engine (`pack_index.validateS
 | `window` | Codeword width (`12`, `15`, `16`, `18`, `16+18`) |
 | `tile_order` | `pair_major` on `trellis_pm` shards; absent on pack-order shards |
 
-Disagreement refuses before upload (`Exl3ShardStampMismatch`); unstamped legacy shards are admitted. `validateTileOrderCatalog`
-runs across all `.exl3_k4` packs. Stored-affine shards stamp `format: affine`, `bits`, `group_size`.
+Disagreement refuses before upload (`TrellisShardStampMismatch`); unstamped legacy shards are admitted. `validateTileOrderCatalog`
+runs across all `.trellis_k4` packs. Stored-affine shards stamp `format: affine`, `bits`, `group_size`.
 
 <a id="expert-cache-profile"></a>
 ## Optional sidecars: `expert_cache_profile.json` and `expert_usage.json`
@@ -281,8 +281,8 @@ Neither sidecar touches a shard, so adding one requires no re-stamp.
 - **Component packs:** flat layout separating embeddings, output head, trunk shards, one routed-expert shard/layer,
   MTP, and vision with unchanged tensor names in `model.safetensors.index.json` and `ngram_table.bin` outside
   safetensors. Shared files are immutable (replace, never edit in place).
-- **Fixtures:** `src/exl3/fixtures/exl3_*_linear.safetensors` and `exl3_pair1_tiles.safetensors` are `@embedFile`d by
-  `src/exl3/expert_exl3.zig` (`exl3_k2p5_mcg_w12_linear.safetensors` pins window-12 decoding).
+- **Fixtures:** `src/trellis/fixtures/exl3_*_linear.safetensors` and `exl3_pair1_tiles.safetensors` are `@embedFile`d by
+  `src/trellis/expert_trellis.zig` (`exl3_k2p5_mcg_w12_linear.safetensors` pins window-12 decoding).
 - <a id="quality-bar"></a>**Quality bar:** judge packs by KLD vs the lossless teacher (`sushi kld capture|compare`,
   [quality-kld](quality-kld.md)), never byte-identity against an affine pack.
 - **Universal loader rules:**

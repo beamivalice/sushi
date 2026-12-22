@@ -19,7 +19,7 @@ Index: [AGENTS.md](../AGENTS.md#docs-index). Related: [engine-kv-cache](engine-k
 | `src/kv_disk_restore.zig`, `src/kv_disk_persist.zig`, `src/kv_disk_index.zig` | SSD lookup/restore; commit/chunk/sidecar/ring/held persistence & donor linking; manifest scan, poisoning, `.kvp` sidecars, budget/GC/cut |
 | `src/disk_format.zig` | Host-tier SSD wire format (`META_VERSION_MAX = 13`): safetensors header, `IndexEntry`, `meta.json` render/version/parse |
 | `src/disk_placement.zig` | Default SSD budget (`resolveDiskBudget`), cache roots, `kvOffloadDir`, volume space, model fingerprint, startup/usage lines |
-| `src/prefix/store.zig`, `src/prefix_vfs.zig`, `src/prefix_vfs_tensors.zig` | Flat CAS blob store (`FORMAT_VERSION = 2`), compatibility re-export, and row-group/fixed tensor block codec directly into Cooler/MLX buffers via `src/safetensors.zig` |
+| `src/prefix/store.zig`, `src/prefix_vfs.zig`, `src/prefix_vfs_tensors.zig` | Flat CAS blob store (`FORMAT_VERSION = 2`), compatibility re-export, and row-group/fixed tensor block codec directly into Cooler Metal buffers via `src/safetensors.zig` |
 | `src/kv_disk_fs.zig`, `src/kv_disk_writer.zig` | SSD tier CAS file ops and background FIFO writer thread (byte permit, multi-part tickets, path fencing) |
 | `src/prefix_cache_admin.zig` | Namespace listing, queued model clear, stale-root sweep, live `set_cap` |
 | `src/cache_stats.zig`, `src/disk_write_stats.zig` | Process-wide tier hit/eviction/residency atomics and per-kind SSD write/stored byte counters |
@@ -29,7 +29,7 @@ Index: [AGENTS.md](../AGENTS.md#docs-index). Related: [engine-kv-cache](engine-k
 <a id="policy-format"></a>
 ## Policy and wire format
 
-Pure policy (`src/prefix_policy.zig`) and wire format (`src/disk_format.zig`) are host-tier and MLX-free (`zig build test-host`).
+Pure policy (`src/prefix_policy.zig`) and wire format (`src/disk_format.zig`) are host-tier (`zig build test-host`).
 
 - **RAM entry cap**: equals the model's resolved `max_concurrent` (default 1; `--prefix-cache-entries` is removed and refused). `setMaxEntries` evicts immediately on shrink, sparing checked-out and live-restored entries. When `max_kv_tokens` is set, retained entries share that token pool and evict oldest-first; live/restored entries count once via `sched_policy.heldTokensFor`.
 - **Manifest versions (`META_VERSION_MAX = 13`, `src/disk_format.zig`)**: `metaVersionFor` stamps the lowest version describing the entry so older binaries only drop records using unsupported features:
@@ -50,7 +50,7 @@ Pure policy (`src/prefix_policy.zig`) and wire format (`src/disk_format.zig`) ar
 `prefix_cache*.zig`, `kv_disk_*.zig`, and `ssm_cache.zig` name no architecture; `src/arch/prefix.zig` dispatches via `inline else` over enabled `registry.Tag`s:
 
 - **`State` / `Rows` / `CacheState`**: arch restore target (`Recurrent.arch`), GLM MLA rows (`Entry.rows`), and per-cache live records (`HotPrefixCache.arch.<arch>`).
-- **`arraysOn(config)`**: stream for cached tensors (Cooler `cooler_side.stream` or MLX stream), overriding caller streams so `prefix_vfs_tensors.loadTensors` scatters verified CAS blocks directly into Cooler Metal buffers (`mlx.engine.hostFilled`) or MLX arrays (`mlx.newData`) with zero `mlx_{load,save}_safetensors` calls.
+- **`arraysOn(config)`**: Cooler stream (`cooler_side.stream`) for cached tensors, overriding caller streams so `prefix_vfs_tensors.loadTensors` scatters verified CAS blocks directly into Cooler Metal buffers (`engine.hostFilled`).
 - **`ramBacking(xfm)`**:
   - **`.snapshots`** (`qwen4`, `dsv41`, `mistral5`): detached snapshots in `HotPrefixCache.entries`, bounded by `max_kv_bytes`.
   - **`.seats`** (served `step5` via `prefix_controller.ramBacking`): parks live request state in preallocated seats (`m.seats.len == config.max_concurrent`, per-seat `Lives` table) rather than copying into `HotPrefixCache.entries`. With RAM retention enabled (even with SSD off), `attachPrefixCache` enables `hc.seats_ram_enabled` under clamped `hc.seat_ram_cap`, enforced via `releaseSeats` and reported under `hot_bytes`. With both tiers off, `entry.prefix_cache` is `null` and parked seats reset cold.
@@ -170,7 +170,7 @@ Every SSD tier file op runs through `DiskTier.fs` (`src/kv_disk_fs.zig`) onto `s
   - **Read-only admin open**: `Options.read_only = true` replays the journal and attaches packs read-only without mutating files (`AccessDenied` on writes).
 - **Row-group tensor codec (`src/prefix_vfs_tensors.zig`)**:
   - Row-mapped tensors split on absolute `GROUP_TOKENS = 256`-token boundaries (KV/latent chunks axis 2 from `c0`; rings axis 2; `spec.safetensors` / `qsa.safetensors` / `g*` segments at their own row divisors); fixed tensors split at `FIXED_PART = 8 MiB`; header block last. Rewriting identical groups stores zero new pack bytes.
-  - <a id="pack-order-reads"></a>**Pack-order scatter reads**: `Reader` (`Vfs.readRun`) sorts pinned block extents by `(pack, offset)` and issues coalesced `preadv` calls (capped at 1024 iovecs / 1 GiB) straight into destination Cooler/MLX buffers with no VFS lock held, verifying `(xxh3, wyhash)` in place. Corrupt/short blocks fail as `MlxError` and poison the entry (`poisonUnreadable`, skipped when `mlx.memoryRefusals()` moved).
+  - <a id="pack-order-reads"></a>**Pack-order scatter reads**: `Reader` (`Vfs.readRun`) sorts pinned block extents by `(pack, offset)` and issues coalesced `preadv` calls (capped at 1024 iovecs / 1 GiB) straight into destination Cooler buffers with no VFS lock held, verifying `(xxh3, wyhash)` in place. Corrupt/short blocks fail as `TensorError` and poison the entry (`poisonUnreadable`, skipped when `memoryRefusals()` moved).
 
 <a id="disk-budget"></a>
 ### SSD byte budget & eviction

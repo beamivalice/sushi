@@ -10,7 +10,7 @@ Index: [AGENTS.md](../AGENTS.md#docs-index). Related: [engine-prefix-cache](engi
 |---|---|
 | `src/kv_cache.zig` | `KVCache`, `KVCacheEntry`, `DenseKVView`, `SlidingView`, `Hold`, `nextCapacityPolicy`, `heldRows`, `reservedTokens`, `shrinkToRows`, `ringCheckpoint` |
 | `src/kv_quant_config.zig` | Pure host-tier `Scheme` (`off`, `affine`), `KVQuantConfig` (`engine_default = kv8`), `KvCacheChoice`, packed geometry (`packedWords`, `unpackedDim`) |
-| `src/kv_quant.zig` | Affine quantize/dequantize (`mlx_quantize`/`mlx_dequantize`, group 64) and fused Metal quantize-and-append kernel (`sushi_kv_quant_append`) |
+| `src/kv_quant.zig` | Affine quantize/dequantize (group 64) and fused Metal quantize-and-append kernel (`sushi_kv_quant_append`) |
 | `src/kv_offload/{mod,pool,store,io_engine,window,warmup,types}.zig` | Engine-neutral host-testable SSD KV page-offload manager, slab pool, `.kvp`/`.kvi` delta/base store, async `pread` I/O engine, encode-ahead window ring |
 | `src/arch/kv_offload.zig` | Comptime `KvOffloadTraits` dispatch for page geometry, `.kvp` spill bills, and auto-context clamping |
 | `src/billing/{policy,ledger_plan}.zig` | Static-bill `ledgerArch`, `kvDequantScratchBytes`, and cache-capacity billing |
@@ -55,9 +55,7 @@ Index: [AGENTS.md](../AGENTS.md#docs-index). Related: [engine-prefix-cache](engi
 ## Growth, reservation, and lifetime
 
 - **Growth rule**: proportional `nextCapacityPolicy` (+25%, capped at 8192) clamped never to exceed the request's bound `KVCache.bound` (`requestEnd` = prompt + clamped `max_tokens` + speculative rows). Every request binds before writing (`generate.reserveRequestCapacity`, or `Trunk.bindOwnRows` for non-request paths); unbound growth fails with `KvCacheUnbound` / `QsaHistoryUnbound`.
-- **Reservation**:
-  - **Sushi Cooler**: every request reserves `requestEnd` up front (`prefill_plan.reservedPrefillTokens`) so decode never grows a buffer. When RAM prefix retention is enabled (`hc.ram_enabled`), `prefix_ops.shrinkForCommit` trims to used rows (`KVCache.shrinkToRows`); skipped under default SSD-only.
-  - **MLX**: prompts `>= RESERVE_MIN_TOKENS` (32768) or ringed archs reserve up front (`KVCache.reservedTokens`); shorter multi-chunk prompts reserve prompt length. Grown MLX capacities snap to MLX's 16 KiB page grid (`heldRows`) so appends donate in place.
+- **Reservation**: every request reserves `requestEnd` up front (`prefill_plan.reservedPrefillTokens`) so decode never grows a buffer. When RAM prefix retention is enabled (`hc.ram_enabled`), `prefix_ops.shrinkForCommit` trims to used rows (`KVCache.shrinkToRows`); skipped under default SSD-only.
 - **Shared restore copy**: if a shared prefix buffer exceeds the request's reservation, the first append copies into a request-sized buffer (`copiesSharedRestore`); donated checkouts own buffers (`adoptRestored`) and append in place. Off-grid trimmed copies expose only held rows as `inPlaceCapacity`.
 - **Error safety**: `KVCache.reinit` builds before swapping; handles freed before fallible ops reset immediately (`updateDense`). Lazily copied side-channel states (e.g. `conv1dWithCache` tail) must be named in `evalCadencePoint`.
 

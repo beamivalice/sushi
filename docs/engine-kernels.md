@@ -2,7 +2,7 @@
 
 The inventory, gating rules, parity bars, and Metal/NAX pitfalls for custom kernels across Sushi. On **Sushi Cooler** (`dsv41`, `qwen4`, `step5`, and `mistral5`), custom kernels are registered in `src/tensor/metallib_shared.zig` (MSL sources split across 22 domain leaf files in `src/kernels/msl/*.zig`), `src/tensor/metallib_trellis.zig` (backed by `metallib_trellis_{common,dense,moe,rg}.zig`), or `src/<arch>/metallib.zig`, resolved by name through `src/metallib_catalog.zig`, and precompiled at build time into `sushi.metallib` (`build/metallib.zig`).
 
-Index: [AGENTS.md](../AGENTS.md#docs-index). Related: [engine-own-forward](engine-own-forward.md), [engine-exl3-experts](engine-exl3-experts.md), [qwen4-qsa-long-context](qwen4-qsa-long-context.md), [engine-kv-cache](engine-kv-cache.md), [perf-baselines](perf-baselines.md).
+Index: [AGENTS.md](../AGENTS.md#docs-index). Related: [engine-own-forward](engine-own-forward.md), [engine-trellis-experts](engine-trellis-experts.md), [qwen4-qsa-long-context](qwen4-qsa-long-context.md), [engine-kv-cache](engine-kv-cache.md), [perf-baselines](perf-baselines.md).
 
 ## Decode & Fusion Rules
 
@@ -23,7 +23,7 @@ Index: [AGENTS.md](../AGENTS.md#docs-index). Related: [engine-own-forward](engin
   - `qwen4` fused HC read groups verify rows (`HC_ROW_GROUP = 8`), caches configs by `(rows, inject, pending_write)` with row count specialized, and defers `hcWrite` into the next read.
   - Batched Qwen4 `S = 1` forwards submit residual + pending MLP every 4th layer (`SUSHI_DECODE_ASYNC_LADDER` overrides stride; skips ladder if a deferred host PLE leaf lacks token IDs).
 - **Split-K loader simdgroups & GPU grants:** Small grids (`QSA` decode: 32 TGs) add staging-only loader simdgroups (only at decode widths). Because M1/M2 grant `sushi_attn_qsa256_qsplit` (`BK = 16`) 384 threads while 16 SGs ask 512, `attn_kernels.grantedNsgt` probes and halves loader SGs to what the GPU grants (`qwen4_qsa_attn.settleQsaAttnWidth` settles before `qwen4_plan.record`).
-- **Two kernels in one launch (`exl3/fuse.zig`):** Runs part A's threadgroups then part B's in one launch with isolated inputs/outputs/helpers (exact standalone bytes). DeepSeek's shared expert rides the routed decode chain this way (5 launches/layer fewer; [engine-exl3-experts](engine-exl3-experts.md#dsv41-shared-fused)). At `M = 1`, the shared-expert gate dot also rides idle router simdgroups in MLX `dot_product` order (`E > 32`, `K % 8 == 0`, `K <= 16384`).
+- **Two kernels in one launch (`trellis/fuse.zig`):** Runs part A's threadgroups then part B's in one launch with isolated inputs/outputs/helpers (exact standalone bytes). DeepSeek's shared expert rides the routed decode chain this way (5 launches/layer fewer; [engine-trellis-experts](engine-trellis-experts.md#dsv41-shared-fused)). At `M = 1`, the shared-expert gate dot also rides idle router simdgroups in stock `dot_product` order (`E > 32`, `K % 8 == 0`, `K <= 16384`).
 - **Judge decode kernels on the forward meter, not isolated microbenches:** Chained in-graph GEMV/matmul microbenches hide dispatch-gap and cache interactions; verify with `SUSHI_DECODE_FWD_UBENCH` and `process CPU` (all threads + Metal submit/completion queues).
 
 ## Trunk Linears & Dense Quantized Projections
@@ -45,7 +45,7 @@ Index: [AGENTS.md](../AGENTS.md#docs-index). Related: [engine-own-forward](engin
     - `rows * topk < 40`: 2-dispatch direct path (`sushi_expert_bf16_res_gateup_swiglu` + `sushi_expert_bf16_down_reduce_reg`, 32-lane `vec<bfloat, 4>` loads, FP32 accumulators; `SSG` splits top-k at `rows <= 2`, zero-barrier `SSG = 1` at `rows >= 3`).
     - `rows * topk >= 40`: 4-dispatch GPU worklist (`sushi_expert_bf16_route_pack` sorts `M <= 512` pairs into <=4-token chunks → `res_gateup_grouped` → `res_down_grouped` → `weighted_sum`).
   - Streamed BF16 (`DOWN_KERNEL_MIN_ROWS = 1`): `downReduceStreamed` runs `sushi_expert_bf16_down_reduce_reg` directly on contiguous `[U, H, I]` slabs (`EXPERTS = 0` so normal and overflow union slabs share one PSO).
-- EXL3/STQ expert kernels: [engine-exl3-experts](engine-exl3-experts.md).
+- Trellis/STQ expert kernels: [engine-trellis-experts](engine-trellis-experts.md).
 
 ## Prefill kernels
 
@@ -72,18 +72,18 @@ Replaces BF16 weight materialization + GEMM (`fp8_block`) and stock `mlx_quantiz
   - `RMSNorm → int8` and `Add + RMSNorm → (sum, int8)` (single-pass register-resident for `K <= 4096`, multi-pass above).
   - Qwen4 prefill producers (`sushi_gdn_normgate_int8`, `sushi_qwen4_attn_gate_int8`, `sushi_qwen4_hc_mix_int8`, keyed via `int8_nax_flags` in `qwen4_plan.zig`).
 
-### DeepSeek-V4.1 Wide-Span Attention & Off-NAX EXL3
+### DeepSeek-V4.1 Wide-Span Attention & Off-NAX Trellis
 
 - **`dsv41_attn_fused` / `_fp4` / `dsv41_attn_nax` (`src/dsv41/dsv41_kernels.zig`):** 1 TG per `(query row, 16 heads)`, 8 SGs × 64 channels = 512, online f32 `exp2` softmax with sink, optional fused `Epilogue` (`attnEpilogueFits`: head width multiple of 256 — activation round, inverse tail RoPE, FP8/ue8m0 round-trip, `[og, L, H*D/og]` layout).
   - `_fp4` decodes picked FP4 rows directly into register fragments; when `L > 16` rows reuse picks `>= 4x`, `attnFusedPacked` dequantizes live rows once (`dsv41_dequant_comp_fp4`) and runs the bf16 kernel.
   - `dsv41_attn_nax` (gated by `attnNaxFits` + `arm_trial.run` `attnNaxTrial`) puts keys as scores' left operand so key fragments load once and reuse in `P * V`, splitting `P` into hi+lo bf16 parts (~16 bits; single bf16 is `2^-9`).
-- **M1–M4 EXL3 specialization (`src/exl3/kernels_source_{f16,fused}.zig`, `src/exl3/policy.zig`):** `SMAT_RUN(MB_R)` hoisted-base GEMM, halved `acc[...][4]` + `half4` loads + 32-bit pointer offsets in decode funnels, and `SIMD_SCALAR_TUNED` (`tgrp = 4, kph = 2`, 128 cols/TG) for dense trunk scalar SIMD (`!nax and !smat`) lift M1 Max PSO `maxThreads` and decode throughput without touching M5 NAX paths.
+- **M1–M4 Trellis specialization (`src/trellis/kernels_source_{f16,fused}.zig`, `src/trellis/policy.zig`):** `SMAT_RUN(MB_R)` hoisted-base GEMM, halved `acc[...][4]` + `half4` loads + 32-bit pointer offsets in decode funnels, and `SIMD_SCALAR_TUNED` (`tgrp = 4, kph = 2`, 128 cols/TG) for dense trunk scalar SIMD (`!nax and !smat`) lift M1 Max PSO `maxThreads` and decode throughput without touching M5 NAX paths.
   - **Apple M1 (`G13`) caveat:** `metal::simdgroup_barrier` does not fence `simdgroup_load` from TG memory on G13 — use `threadgroup_barrier(mem_flags::mem_threadgroup)`.
 
 ## Verify Lanes & Row-32 INT8 NAX
 
 - **`vqmmLaneFor`:** Split-K `M = 2..7` / wide tile `N >= 100K` / NAX `m16` `M = 8..64` (`naxMinMForBits`: `M >= 7` for q8, `M >= 8` for packed q4/q6). Parity is vs fp32-dequant per width (`VerifyQmmParity`), never byte-identical to stock. Sub-4-bit weights stay outside it.
-- **STQ row-32 INT8 NAX (`sushi_exl3_dense_row32_i8[_columns]`, `src/exl3/kernels_source_i8.zig`, `src/exl3/project_rows_i8.zig`, `src/exl3/project_rows.zig`):** `NAX_ROWS_MAX = 64`, single-launch `ROW32_I8_MAX = 32` (`ROWS_NAX_BF16_MAX = 16` kept trim). Routes `17..64`-row dense EXL3 projections (`17..32` across any group count, `33..64` for `groups == 1`) with `Mode.i8_row32 = true` (DeepSeek-V4.1 and Qwen3.8 Cooler joined decode/verify/`lm_head`, unless `exact_matmul = true`) through `prepareIndexedI8` (L2-resident `32 x idim` pre-quantized `(x, xs)`) + `sushi_exl3_dense_row32_i8` (8 SGs, `BN = 128`, `16x16x32` / `32x16x32` INT8 NAX `matmul2d`, 0 K-loop barriers, 8 KiB TG memory, fused `H128 * svh` epilogue at `NSPLIT == 1`, `Row32ScopeList` via `beginRow32Scope`/`endRow32Scope` slot caching). Exact-BF16 / non-INT8 calls fall back to `2x16` BF16 NAX or `ceil(rows / 8)` SIMD.
+- **STQ row-32 INT8 NAX (`sushi_trellis_dense_row32_i8[_columns]`, `src/trellis/kernels_source_i8.zig`, `src/trellis/project_rows_i8.zig`, `src/trellis/project_rows.zig`):** `NAX_ROWS_MAX = 64`, single-launch `ROW32_I8_MAX = 32` (`ROWS_NAX_BF16_MAX = 16` kept trim). Routes `17..64`-row dense Trellis projections (`17..32` across any group count, `33..64` for `groups == 1`) with `Mode.i8_row32 = true` (DeepSeek-V4.1 and Qwen3.8 Cooler joined decode/verify/`lm_head`, unless `exact_matmul = true`) through `prepareIndexedI8` (L2-resident `32 x idim` pre-quantized `(x, xs)`) + `sushi_trellis_dense_row32_i8` (8 SGs, `BN = 128`, `16x16x32` / `32x16x32` INT8 NAX `matmul2d`, 0 K-loop barriers, 8 KiB TG memory, fused `H128 * svh` epilogue at `NSPLIT == 1`, `Row32ScopeList` via `beginRow32Scope`/`endRow32Scope` slot caching). Exact-BF16 / non-INT8 calls fall back to `2x16` BF16 NAX or `ceil(rows / 8)` SIMD.
 
 ## The device profile
 
@@ -92,7 +92,7 @@ Replaces BF16 weight materialization + GEMM (`fp8_block`) and stock `mlx_quantiz
 - **`Unit` & `unit_rows`:** `simd` (every Apple GPU) and `matrix_g17` (gen >= 17 desktop / >= 18 phone, macOS >= 26.2). `unit_rows` is the only place chip generations are named; generations past `newest_known` (17) inherit the newest row (`Profile.untested()`).
 - **`Profile.chip` vs `Profile.units`:** `chip` is hardware capability; `units` drops units whose OS floor is unmet or withheld by `SUSHI_FORCE_GPU_FAMILY_FALLBACK=1`. `nax_gate.zig` reads `device.current()` (`verifyQmmNaxAvailable`, `naxSdpaPreferred`, `qsaNaxOsOk` requiring macOS 26.3 for cooperative input tensors, `naxStatus` for `--version`/Settings).
 - **`ThreadLadder`:** Register-heavy kernels whose threadgroup width M1/M2 may cap below 1024 step down rung by rung (`sampler_draw.settle`, `sparse_select.probeTopk`). Settle ladders before recording plans; tests outside a load must settle them too. Probes expecting size refusal set `mlx.expected_refusal`.
-- **Testing & rehearsals:** Override the active profile via `device.withProfile(p)` / `device.simdOnly()` / `device.forceMatrix(on)` (never set env vars in tests). Gate hardware-specific byte pins on `device.systemChip()`. Rehearse SIMD arms on M5 with `MLX_METAL_GPU_ARCH` (`tests/dsv41/test_g13_rehearsal.sh`), noting that `MLX_METAL_GPU_ARCH` does not emulate M1's real PSO `maxTotalThreadsPerThreadgroup` grants.
+- **Testing & rehearsals:** Override the active profile via `device.withProfile(p)` / `device.simdOnly()` / `device.forceMatrix(on)` (never set env vars in tests). Gate hardware-specific byte pins on `device.systemChip()`. Rehearse SIMD arms on M5 with `SUSHI_METAL_GPU_ARCH` (`tests/dsv41/test_g13_rehearsal.sh`), noting that `SUSHI_METAL_GPU_ARCH` does not emulate M1's real PSO `maxTotalThreadsPerThreadgroup` grants.
 
 ## NAX and Metal Pitfalls
 
@@ -117,7 +117,7 @@ Replaces BF16 weight materialization + GEMM (`fp8_block`) and stock `mlx_quantiz
 
 New and refactored Cooler kernels default to Metal `[[function_constant]]` specialization instead of `.ct_int` / `.ct_bool` build-time sweeps ([sushi.metallib](engine-own-forward.md#sushi-metallib)):
 
-- **Shallow leaf arms:** Dispatch rates/modes as shallow `if (N == ...)` / `if (MODE == ...)` leaf arms on FCs (`exl3_lane_fc`, `smat_group_fc`, `nax_wfrag_fc`, `FC_I46/47` rate bitfields) so PSO specialization constant-folds shifts/masks and eliminates dead arms.
+- **Shallow leaf arms:** Dispatch rates/modes as shallow `if (N == ...)` / `if (MODE == ...)` leaf arms on FCs (`trellis_lane_fc`, `smat_group_fc`, `nax_wfrag_fc`, `FC_I46/47` rate bitfields) so PSO specialization constant-folds shifts/masks and eliminates dead arms.
 - **Keep inner K-loop loads branch-free:** Replacing a 3-way lane-divergent `PAIR1` branch in `nax_wfrag_fc` with aligned `uint2 + uint` loads recovered ~2.1x NAX GEMM throughput; reuse existing sorted NAX prefill chains (`policy.routedNaxPrefillOn`) before adding new kernel families.
 - **Unroll fixed-cap register loops for SROA:** Use a compile-time upper bound with `#pragma clang loop unroll(full)` + `if (i >= FC) break;` and hoist small lookup tables outside inner loops so Metal SROAs register arrays instead of spilling.
 - **Never `break` across a `threadgroup_barrier`:** Predicate work per thread or exit outside the barriered region so every thread reaches every barrier.
@@ -127,8 +127,8 @@ New and refactored Cooler kernels default to Metal `[[function_constant]]` speci
 ## Proving, Reproducing & Timing Kernels
 
 - **Parity:** Compare against an FP32/FP64 ground-truth oracle at **real model activation magnitudes** (never synthetic unit scale only, never kernel-vs-kernel), asserting finiteness before diffing. Include an FP32 floor when comparing against a composed chain (M1's true-FP32 matmul is stricter than M5's TF32).
-- **Math modes:** Stock MLX units compile with `-fno-fast-math`; generated Cooler custom units compile with `-fmetal-math-mode=safe` to match MLX `fast::metal_kernel` transcendentals bit-for-bit (`swigluSigTable` sweeps all 16-bit inputs).
-- **Reproducing MLX ops:** Match MLX's reduction tree and accumulator:
+- **Math modes:** Stock Metal units compile with `-fno-fast-math`; generated Cooler custom units compile with `-fmetal-math-mode=safe` to match stock transcendentals bit-for-bit (`swigluSigTable` sweeps all 16-bit inputs).
+- **Reproducing stock ops:** Match the stock reduction tree and accumulator:
   - Non-last-axis mean sums in row order only for `R <= 8` (`col_reduce_small`).
   - M5 NAX f32 `matmul` is TF32-class (operands truncated to top 10 mantissa bits; `K = 4` sums `(p0 + p1) + (p2 + p3)` — gate TF32-matching fused arms with a load probe so true-f32 GPUs like M1 stay exact).
   - Virtual-lane mapping (`tid + r * TG`) reproduces single-row `simd_sum` order across different threadgroup sizes.

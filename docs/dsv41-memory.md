@@ -1,6 +1,6 @@
 # DeepSeek-V4.1 serving memory
 
-How `deepseek_v41` accounts for unified memory, Engram host RAM, vision requantization, D97 static arenas, 1M-token state, and legacy MLX caps.
+How `deepseek_v41` accounts for unified memory, Engram host RAM, vision requantization, D97 static arenas, 1M-token state, and off-ledger caps.
 
 Index: [AGENTS.md](../AGENTS.md#docs-index). Related: [dsv41-arch](dsv41-arch.md), [dsv41-64gb-mac](dsv41-64gb-mac.md), [engine-expert-streaming](engine-expert-streaming.md), [engine-memory-admission](engine-memory-admission.md).
 
@@ -85,9 +85,8 @@ The pack stores the vision tower in bf16 (266 tensors, 0.971 GB). At load, `Dsv4
 <a id="owned-weights"></a>
 ## Weight memory sushi owns
 
-Long-lived weights are loaded into sushi-owned mappings imported zero-copy by MLX/Cooler (`model.ownedRegion`, `wrapOwned`; refusal `OwnedImportCopied` prevents silent copies outside the ledger):
-- **Cooler:** maps every weight regardless of size (`model.importFloor = 0`), keeping all static weights out of the engine forward pool.
-- **Legacy MLX:** maps weights `>= 1 MiB` (f32 widenings, expanded FP8 block scales, fused shared stacks, and DSpark stage expert banks — 9 regions for STQ trellis, 6 regions for native MXFP4 — are built host-side in owned regions).
+Long-lived weights are loaded into sushi-owned mappings imported zero-copy by Cooler (`model.ownedRegion`, `wrapOwned`; refusal `OwnedImportCopied` prevents silent copies outside the ledger):
+- **Cooler:** maps every weight regardless of size (`model.importFloor = 0`), keeping all static weights out of the engine forward pool (f32 widenings, expanded FP8 block scales, fused shared stacks, and DSpark stage expert banks — 9 regions for STQ trellis, 6 regions for native MXFP4 — are built host-side in owned regions).
 - Reported separately in `/props` `memory.owned_bytes` and `[dsv41-mem]`. `dsv41_source.sumBytes` page-rounds each owned region to match exact held bytes (`dsparkHeldBytes` and trunk bill tests).
 
 ## Plans that lost

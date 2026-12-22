@@ -350,7 +350,7 @@ theorem page_split (n w : Nat) (hw : 0 < w) :
           1*w ≤ n%w+w-1) (by omega : n%w+w-1 < (1+1)*w)]
 
 -- kv_disk_restore.zig:364-376, kv_cache.zig:616,653-664,
--- mlx_pages.zig:5-24. With reserve zero and end=needed the min/max
+-- tensor_pages.zig:5-24. With reserve zero and end=needed the min/max
 -- pair gives roundToStep(needed). A stream on the engine bypasses paging.
 def roundRows (n : Nat) := (n+255)/256*256
 def grid (n : Nat) (parts : List Nat) : Bool :=

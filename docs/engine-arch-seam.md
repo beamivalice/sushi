@@ -39,13 +39,13 @@ Dispatch is `inline else` over `registry.Tag` / `Arch` (no vtables, no function 
 | `host.zig` | `ModelHost` typed host shell for arch-owned Cooler models (`initHost`, `deinitHost`, `resetHost`, `warmupHost`, `KvOffloadHandle`) with zero legacy `Trunk` allocations |
 | `cooler_kit.zig` | Shared mechanical mixins (`CoolerArchKit`: `CatalogLoader`/`CatalogWeights`, `UbenchMarks`, `SampleAndForwardHost`, `PlanHost`, `PlanExec`, `CoolerDrafter`, `CoolerSched`) |
 | `cooler_pipelines.zig` | Pipeline manifest, `MTLBinaryArchive` (`archives/`), warm markers, and `PlanEnvelope` persistence |
-| `chat.zig` | MLX-free host-tier chat face (`<arch>_chat.zig`: `model_types`, `effort`, `pin`, `pretokenizer`, `lateSystemTemplate`, `fixtures`) |
+| `chat.zig` | Host-tier chat face (`<arch>_chat.zig`: `model_types`, `effort`, `pin`, `pretokenizer`, `lateSystemTemplate`, `fixtures`) |
 | `flags.zig` | Per-arch CLI options, `--help` fragments (assembled in `src/help.zig` to match `src/fixtures/help.txt`), `--think` words, subcommands, load refusals |
 | `sched.zig` | Scheduler view (`<arch>_sched.zig`), unified row-width & streamed-cap policy (`hwJoinedRowsMax`, `streamedRowsCap`, `joinedCoolerRows`, `rowCapOverride`), `sampleJoinedRows` |
 | `prefix.zig` & `prefix_controller.zig` | Prefix-cache dispatch (`PrefixTraits`) and shared restore-point/seat controller ([engine-prefix-cache](engine-prefix-cache.md#arch-seam)) |
 | `drafter.zig` & `spec_dispatch.zig` | Trunk-level `SpecTraits` and Generator-level `SpecRoundTraits` ([engine-mtp](engine-mtp.md#the-drafter-seam)) |
 | `media.zig` | Vision tower, image processor, prompt rows, M-RoPE (`media.claims`) |
-| `memory_bill.zig` & `kv_offload.zig` | MLX-free host-tier hooks for offline dry-load memory billing (`src/memory_bill.zig`) and SSD KV-offload (`src/kv_offload/`) |
+| `memory_bill.zig` & `kv_offload.zig` | Host-tier hooks for offline dry-load memory billing (`src/memory_bill.zig`) and SSD KV-offload (`src/kv_offload/`) |
 | `offline.zig` | Offline tool overrides (`sushi kld`, imatrix, hidden-state capture) |
 | `catalog_loader.zig`, `contract_util.zig`, `held_fixture.zig`, `slice_check.zig` | Shared catalog loader, Cooler contract/fixture helpers, and `arch-slice` checker |
 
@@ -58,14 +58,14 @@ Dispatch is `inline else` over `registry.Tag` / `Arch` (no vtables, no function 
 - **Engine handle, not raw trunk.** `LoadedModel.handle` is `arch/handle.zig`'s `Handle` (`registry.Arch`); `life.init` stamps `Trunk.arch` once and `registry.handleOf` reads that tag. Modern Cooler archs use `ModelHost` (`src/arch/host.zig`) so legacy `Trunk` weight/table fields remain empty.
 - **Grouped speculation is shared, not duplicated.** Drafter-round archs (`dsv41` DSpark, `step5` MTP-3, `mistral5`) share `src/drafter_rows.zig`, `src/group_spec_policy.zig`, and `src/group_sched.zig` (`Runtime(Traits)`).
 - **Offline tools and microbenches via `build_roots.zon`.** `build/deps_check.zig` discovers `src/<arch>/build_roots.zon` at configure time (`.tools` built via `src/tool_root.zig` with `-D<option>=true`; `.benches` checked for the no-`test`-block rule and listed via `arch.zig` `ubench`).
-- **Fixtures live in `<arch>_chat.zig`'s `fixtures` (MLX-free).** Shared tests read them via `arch_config.fixtureConfig(name)` / `arch_chat.Fixtures(name)` and skip when an arch is excluded.
+- **Fixtures live in `<arch>_chat.zig`'s `fixtures` (host-tier).** Shared tests read them via `arch_config.fixtureConfig(name)` / `arch_chat.Fixtures(name)` and skip when an arch is excluded.
 
 <a id="adding-an-architecture"></a>
 ## Adding an Architecture
 
-1. Create `src/<arch>/` with `arch.zig` (all 6 trait structs via `traits.make`, `Config`, `Model`, `packs`, `flags`, optional `cooler`/`cooler_contract`/`ubench`/`tools`), `<arch>_chat.zig` (MLX-free face + `fixtures`), `<arch>_bill.zig`, `<arch>_sched.zig`, forward/state/media/prefix modules, and (for Cooler archs) `metallib.zig`.
+1. Create `src/<arch>/` with `arch.zig` (all 6 trait structs via `traits.make`, `Config`, `Model`, `packs`, `flags`, optional `cooler`/`cooler_contract`/`ubench`/`tools`), `<arch>_chat.zig` (host-tier face + `fixtures`), `<arch>_bill.zig`, `<arch>_sched.zig`, forward/state/media/prefix modules, and (for Cooler archs) `metallib.zig`.
 2. Add one `// arch:<arch>` line in `src/arch/registry.zig` (with `pub const metallib = ...` for Cooler archs; `registry_test.zig` checks required decls).
-3. List folder tests in `src/<arch>/arch_tests.zig` (`pub const tests = .{ ... }` for the arch's MLX domain root `src/tests_<arch>.zig`, and optional `pub const host_tests = .{ ... }` for MLX-free host tests, one `@import("<file>.zig"),` per line). Add `// arch:<arch>` lines in `src/tests_host_bills.zig`, `src/tests_cooler.zig`, and `src/tests_prefix_cache.zig` as applicable.
+3. List folder tests in `src/<arch>/arch_tests.zig` (`pub const tests = .{ ... }` for the arch's GPU domain root `src/tests_<arch>.zig`, and optional `pub const host_tests = .{ ... }` for host-only tests, one `@import("<file>.zig"),` per line). Add `// arch:<arch>` lines in `src/tests_host_bills.zig`, `src/tests_cooler.zig`, and `src/tests_prefix_cache.zig` as applicable.
 4. Register the arch in `build/test_plan.zig`: add its `TestModel` enum tag and its `test_domains` entry (`cooler`, `cooler-requests`, `deepseek`, `qwen`, `step5`, `mistral5`, `kernels`, `generate`, `load`, `server`, `prefix-cache`).
 5. Add pack `aliases` in `arch.zig`, tier/launch entries in [usage](usage.md) and `README.md`, `docs/<arch>-*.md` + index rows in [AGENTS.md](../AGENTS.md#docs-index), [source-map](source-map.md), [pack-format](pack-format.md), [flags](flags.md), and [envvar](envvar.md), live tests in `tests/<arch>/`, and `NOTICE` entries for any ported kernels.
 6. Add `<arch>` to `DROPPABLE` in `tests/test_arch_drop.sh` in the same landing.
@@ -84,7 +84,7 @@ A Cooler arch on the static bill ([bill_redesign](bill_redesign.md)) implements 
 
 Options: `--since <ref>` (only archs whose `src/<arch>/` changed), `--plan`, `DROP_ONLY=<arch>`, `DROP_TRY=<arch>`, `DROP_KEEP=1`. `tests/test_arch_drop_self.sh` tests the script itself with a stand-in compiler.
 
-`zig build arch-slice -Dslice-arch=<name>` compiles `src/<name>/arch.zig` as a standalone module importing only `build_options`, `sushi_exl3`, and `arch_host` (`src/arch_host_stub.zig`, parity-checked against `src/arch_host.zig`) via `src/arch/slice_check.zig`. Production `src/<arch>/arch.zig` files still hold `../` imports (S4 not yet landed), so `arch-slice` currently fails on them; `tests/test_arch_slice.sh` pins both pass and fail outcomes on probe folders.
+`zig build arch-slice -Dslice-arch=<name>` compiles `src/<name>/arch.zig` as a standalone module importing only `build_options`, `sushi_trellis`, and `arch_host` (`src/arch_host_stub.zig`, parity-checked against `src/arch_host.zig`) via `src/arch/slice_check.zig`. Production `src/<arch>/arch.zig` files still hold `../` imports (S4 not yet landed), so `arch-slice` currently fails on them; `tests/test_arch_slice.sh` pins both pass and fail outcomes on probe folders.
 
 A permanent drop commit removes:
 - `src/<arch>/`, its `// arch:<arch>` lines (`src/arch/registry.zig`, `src/tests_host_bills.zig`, `src/tests_cooler.zig`, `src/tests_prefix_cache.zig`), its `src/tests_<arch>.zig` root, any direct test imports in `src/tests_server.zig`, and its `tests/guards/lint.allow` lines;

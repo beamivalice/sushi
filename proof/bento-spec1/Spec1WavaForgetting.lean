@@ -5,7 +5,7 @@
   and Split-Fallback + multi-hop merge-closure tail-biting invariance.
 
   Source references (Sushi `origin/main` = 0ad4d62e0):
-    - `src/exl3/expert_exl3.zig:273-279`   (`Rate.bitEnd`, `Rate.freshBits`)
+    - `src/trellis/expert_trellis.zig:273-279`   (`Rate.bitEnd`, `Rate.freshBits`)
     - `src/encoder/encode.zig:11-18,363-381` (`validPinPass`, `default_pin_pass`, traceback)
     - `src/encoder/spec1_kernel.zig:65-92`  (`ksteps`, `wavaEligible`, `defaultWarmup`)
     - `src/encoder/spec1_kernel.zig:368-375,468,963-1020` (`fpWavaSource` 8-hop merge closure)
@@ -19,10 +19,10 @@ namespace BentoSpec1.WavaForgetting
 
 /-! ## 1. Exact Rate Schedule (`Rate.bitEnd`, `Rate.freshBits`, Period-8 Invariance) -/
 
-/-- Exact model of `format.Rate.bitEnd` (`src/exl3/expert_exl3.zig:273-275`). -/
+/-- Exact model of `format.Rate.bitEnd` (`src/trellis/expert_trellis.zig:273-275`). -/
 def bitEnd (n t : Nat) : Nat := ((t + 1) * n) / 16
 
-/-- Exact model of `format.Rate.freshBits` (`src/exl3/expert_exl3.zig:277-279`). -/
+/-- Exact model of `format.Rate.freshBits` (`src/trellis/expert_trellis.zig:277-279`). -/
 def freshBits (n t : Nat) : Nat :=
   bitEnd n t - if t = 0 then 0 else bitEnd n (t - 1)
 

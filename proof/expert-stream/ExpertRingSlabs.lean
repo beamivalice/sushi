@@ -243,7 +243,7 @@ theorem deinit_after_close (ok : Bool) (xs : List (Nat × Owner)) :
   rintro ⟨i,o⟩ _
   cases o <;> cases ok <;> rfl
 
--- txn.zig:122,266, slabs.zig:25-26, ../exl3/pack.zig:19.
+-- txn.zig:122,266, slabs.zig:25-26, ../trellis/pack.zig:19.
 theorem two_set_capacity {a b : Nat} (ha : a ≤ 9) (hb : b ≤ 9) :
     a+b ≤ 18 ∧ 2*(a+b) ≤ 36 := by omega
 
