@@ -3,21 +3,30 @@
 //! `bento`, the engine dylib, `gen-metallib`) serves the same code through an
 //! `tensor_host` import whose root exposes `pub const tensor`, `log` and `io_util`.
 const std = @import("std");
-const trellis_call = @import("call.zig");
-const mlx = @import("tensor_host").tensor;
+const tensor_host = @import("tensor_host");
+const types = @import("types.zig");
+const mlx = tensor_host.tensor;
 const host_side = @import("host_side.zig");
-const expectError = @import("test_expect.zig").expectError;
-pub const device = @import("sushi_device");
-pub const policy = @import("policy.zig");
-pub const format = @import("expert_trellis.zig");
+const sources = @import("sushi_trellis_sources");
+const expectError = sources.test_expect.expectError;
+
+comptime {
+    if (@hasDecl(tensor_host, "unit_split") and tensor_host.unit_split.call_trellis_extern) {
+        @compileError("remote -Dunits=true callers must wire sushi_trellis to src/trellis/client.zig");
+    }
+}
+
+pub const device = sources.device;
+pub const policy = sources.policy;
+pub const format = sources.format;
 pub const pack = @import("pack.zig");
 pub const kernels = @import("expert_trellis_kernels.zig");
 pub const moe_i8_bn128 = @import("moe_i8_bn128.zig");
 pub const moe_i8_bm32 = @import("moe_i8_bm32.zig");
 pub const moe_i8_bn64 = @import("moe_i8_bn64.zig");
-pub const kernels_source_f16 = @import("kernels_source_f16.zig");
-pub const kernels_source_i8 = @import("kernels_source_i8.zig");
-pub const kernels_source_fused = @import("kernels_source_fused.zig");
+pub const kernels_source_f16 = sources.kernels_source_f16;
+pub const kernels_source_i8 = sources.kernels_source_i8;
+pub const kernels_source_fused = sources.kernels_source_fused;
 pub const kernel_source = @import("kernel_source.zig");
 pub const sorted_windows = @import("sorted_windows.zig");
 pub const fuse = @import("fuse.zig");
@@ -28,7 +37,7 @@ pub const riders_gated = @import("riders_gated.zig");
 pub const shared_trellis = @import("shared_trellis.zig");
 pub const fold_gated = @import("fold_gated.zig");
 pub const prefill_grid = @import("prefill_grid.zig");
-pub const codebook_tables = @import("codebook_tables.zig");
+pub const codebook_tables = sources.codebook_tables;
 /// Test-only: the f32-truth helpers the geometry and real-pack parity tests share.
 pub const f32_truth = @import("f32_truth.zig");
 /// Test and bench only: synthetic random banks.
@@ -36,17 +45,11 @@ pub const synth = @import("synth.zig");
 
 /// One projection's bank, expert e on axis 0: `trellis` U16 [E, in/16, out/16, n],
 /// `suh` F16 [E, in], `svh` F16 [E, out].
-pub const Proj = struct {
-    trellis: mlx.mlx_array,
-    suh: mlx.mlx_array,
-    svh: mlx.mlx_array,
-    /// The full trellis stays resident. The output scale handle covers just these columns.
-    columns: ?kernels.TileView = null,
-};
+pub const Proj = types.Proj;
 pub const group_layout = @import("layout.zig");
 pub const GroupLayout = group_layout.Layout;
 pub const rate_groups = @import("rate_groups.zig");
-pub const rate_groups_kernels = @import("rate_groups_kernels.zig");
+pub const rate_groups_kernels = sources.rate_groups_kernels;
 pub const Ragged = rate_groups.Ragged;
 pub const linear = @import("linear.zig");
 pub const trunk_gemm = @import("trunk_gemm.zig");
@@ -54,12 +57,11 @@ pub const trunk = @import("trunk.zig");
 pub const stq_bank = @import("stq_bank.zig");
 pub const stq_embed = @import("stq_embed.zig");
 pub const side_cache = @import("side_cache.zig");
-pub const Bank = struct { gate: Proj, up: Proj, down: Proj };
+pub const Bank = types.Bank;
 
 /// Frees the arrays cached for side `side` of the host (`host_side.of`): the GEMM inputs and every `side_cache`, the
 /// host's own included. For a side no model uses any more; the next model's first asks make them again.
 pub fn dropHostArrays(side: u1) void {
-    if (comptime trellis_call.remote) return trellis_call.call("root_dropHostArrays", .{side});
     linear.dropGemmInputs(side);
     side_cache.dropAll(side);
 }
@@ -68,7 +70,6 @@ pub fn dropHostArrays(side: u1) void {
 /// returned in x's shape and dtype. Decode through 16 rows. Wider verify rows
 /// keep decode unless Cooler can run sorted NAX. Ordinary wider inputs use prefill.
 pub fn moe(s: mlx.mlx_stream, x: mlx.mlx_array, bank: Bank, inds: mlx.mlx_array, scores: mlx.mlx_array, dec: format.Decode, verify_rows: bool) anyerror!mlx.mlx_array {
-    if (comptime trellis_call.remote) return trellis_call.call("root_moe", .{s, x, bank, inds, scores, dec, verify_rows});
     return moeOutput(s, x, bank, inds, scores, dec, verify_rows, mlx.mlx_array_dtype(x), null, null);
 }
 
@@ -89,7 +90,6 @@ fn sharedGateMatchesRows(gate: mlx.mlx_array, xsh: []const c_int, rows: c_int) b
 
 /// Add an already gated shared expert, preserving the routed output's rounding.
 pub fn moeWithShared(s: mlx.mlx_stream, x: mlx.mlx_array, bank: Bank, inds: mlx.mlx_array, scores: mlx.mlx_array, dec: format.Decode, verify_rows: bool, shared: mlx.mlx_array) anyerror!mlx.mlx_array {
-    if (comptime trellis_call.remote) return trellis_call.call("root_moeWithShared", .{s, x, bank, inds, scores, dec, verify_rows, shared});
     const xsh = mlx.getShape(x);
     const d = xsh[xsh.len - 1];
     const rows = xsh[0] * xsh[1];
@@ -110,7 +110,6 @@ pub fn moeWithShared(s: mlx.mlx_stream, x: mlx.mlx_array, bank: Bank, inds: mlx.
 /// bit-identical to the Sigmoid, Multiply and Add ops it replaces; any other shape (including scalar-broadcast gate on
 /// multi-row inputs) or dtype runs those ops.
 pub fn moeWithGatedShared(s: mlx.mlx_stream, x: mlx.mlx_array, bank: Bank, inds: mlx.mlx_array, scores: mlx.mlx_array, dec: format.Decode, verify_rows: bool, down: mlx.mlx_array, gate: mlx.mlx_array) anyerror!mlx.mlx_array {
-    if (comptime trellis_call.remote) return trellis_call.call("root_moeWithGatedShared", .{s, x, bank, inds, scores, dec, verify_rows, down, gate});
     const xsh = mlx.getShape(x);
     const d = xsh[xsh.len - 1];
     const rows = xsh[0] * xsh[1];
@@ -141,41 +140,31 @@ fn moeOutput(s: mlx.mlx_stream, x: mlx.mlx_array, bank: Bank, inds: mlx.mlx_arra
 
 /// SwiGLU clamp placement: pre-SiLU (`silu(min(g, L)) * clamp(u, -L, L)`) or post-SiLU
 /// (`min(silu(g), L) * clamp(u, -L, L)`).
-pub const ClampMode = enum { pre_silu, post_silu };
+pub const ClampMode = types.ClampMode;
 
 /// Encodes `(mode, limit)` as the signed `CLAMP_LIMIT` kernel argument: `> 0` pre-SiLU,
 /// `< 0` post-SiLU (magnitude `-limit`), `0` unclamped.
-pub fn signedClampLimit(mode: ClampMode, limit: c_int) !c_int {
-    if (limit <= 0 or limit > 128) return error.InvalidTrellisClamp;
-    return switch (mode) {
-        .pre_silu => limit,
-        .post_silu => -limit,
-    };
-}
+pub const signedClampLimit = types.signedClampLimit;
 
 /// Gate is upper-clamped before SiLU and up is symmetrically clamped (`silu(min(g, limit)) * clamp(u, -limit, limit)`).
 /// Packed expert rates remain 2–4 bpw.
 pub fn moeClamped(s: mlx.mlx_stream, x: mlx.mlx_array, bank: Bank, inds: mlx.mlx_array, scores: mlx.mlx_array, dec: format.Decode, limit: c_int) anyerror!mlx.mlx_array {
-    if (comptime trellis_call.remote) return trellis_call.call("root_moeClamped", .{s, x, bank, inds, scores, dec, limit});
     return moeClampedWithShared(s, x, bank, inds, scores, dec, limit, null);
 }
 
 /// A decode row may fold an already computed shared expert (same dtype and size as the output) into the finish reduce.
 pub fn moeClampedWithShared(s: mlx.mlx_stream, x: mlx.mlx_array, bank: Bank, inds: mlx.mlx_array, scores: mlx.mlx_array, dec: format.Decode, limit: c_int, shared: ?mlx.mlx_array) anyerror!mlx.mlx_array {
-    if (comptime trellis_call.remote) return trellis_call.call("root_moeClampedWithShared", .{s, x, bank, inds, scores, dec, limit, shared});
     const signed = try signedClampLimit(.pre_silu, limit);
     return moeClampedValidated(s, x, bank, inds, scores, dec, signed, shared);
 }
 
 /// Gate is upper-clamped AFTER SiLU and up is symmetrically clamped (`min(silu(g), limit) * clamp(u, -limit, limit)`).
 pub fn moePostSiluClamped(s: mlx.mlx_stream, x: mlx.mlx_array, bank: Bank, inds: mlx.mlx_array, scores: mlx.mlx_array, dec: format.Decode, limit: c_int) anyerror!mlx.mlx_array {
-    if (comptime trellis_call.remote) return trellis_call.call("root_moePostSiluClamped", .{s, x, bank, inds, scores, dec, limit});
     return moePostSiluClampedWithShared(s, x, bank, inds, scores, dec, limit, null);
 }
 
 /// `moePostSiluClamped` with an optional pre-computed shared expert folded into a decode row's finish reduce.
 pub fn moePostSiluClampedWithShared(s: mlx.mlx_stream, x: mlx.mlx_array, bank: Bank, inds: mlx.mlx_array, scores: mlx.mlx_array, dec: format.Decode, limit: c_int, shared: ?mlx.mlx_array) anyerror!mlx.mlx_array {
-    if (comptime trellis_call.remote) return trellis_call.call("root_moePostSiluClampedWithShared", .{s, x, bank, inds, scores, dec, limit, shared});
     const signed = try signedClampLimit(.post_silu, limit);
     return moeClampedValidated(s, x, bank, inds, scores, dec, signed, shared);
 }
@@ -202,15 +191,7 @@ fn moeClampedValidated(s: mlx.mlx_stream, x: mlx.mlx_array, bank: Bank, inds: ml
     return moeOutputClamped(s, x, bank, inds, scores, dec, false, mlx.mlx_array_dtype(x), shared, null, signed_limit);
 }
 
-pub fn validateClampedProjection(p: Proj, experts: c_int, input: c_int, output: c_int) !void {
-    const sh = mlx.getShape(p.trellis);
-    if (input <= 0 or output <= 0 or @mod(input, 128) != 0 or @mod(output, 128) != 0 or
-        sh.len != 4 or sh[0] != experts or sh[1] != @divExact(input, 16) or sh[2] != @divExact(output, 16) or sh[3] < 0 or
-        format.kFromPackedDim(@intCast(sh[3])) == null or
-        !std.mem.eql(c_int, &.{ experts, input }, mlx.getShape(p.suh)) or
-        !std.mem.eql(c_int, &.{ experts, output }, mlx.getShape(p.svh))) return error.BadTrellisShape;
-    if (mlx.mlx_array_dtype(p.trellis) != .uint16 or mlx.mlx_array_dtype(p.suh) != .float16 or mlx.mlx_array_dtype(p.svh) != .float16) return error.BadTrellisDtype;
-}
+pub const validateClampedProjection = types.validateClampedProjection;
 
 // The root entry points promise serial decode order through 16 rows and on legacy MLX.
 fn wideVerifyOn(s: mlx.mlx_stream, rows: c_int) bool {
@@ -274,105 +255,19 @@ fn moeOutputClamped(s: mlx.mlx_stream, x: mlx.mlx_array, bank: Bank, inds: mlx.m
     return out;
 }
 
-pub const Spec = @import("sushi_trellis_spec").Spec;
+pub const Spec = types.Spec;
+const rateFromConfigK = types.rateFromConfigK;
 
-/// `k` is a rate, integer or fractional: admitted only when 16k is an even
-/// whole number of halfwords per tile, which is what every reader indexes by.
-fn rateFromConfigK(k_v: std.json.Value) ?format.Rate {
-    const scaled: f64 = switch (k_v) {
-        .integer => |i| @as(f64, @floatFromInt(i)) * 16.0,
-        .float => |f| f * 16.0,
-        else => return null,
-    };
-    const rounded = @round(scaled);
-    if (@abs(scaled - rounded) > 1e-6) return null;
-    if (rounded < 0 or rounded > 1024) return null;
-    return format.kFromPackedDim(@intFromFloat(rounded));
-}
-
-/// `window` is the codeword width the pack's search hashed. Absent means 16,
-/// the whole sliding window; a width this build cannot decode is refused, not
-/// rounded — the same bitstream decodes to different weights at each width.
-fn windowFromConfig(v: ?std.json.Value) ?format.Window {
-    const raw = v orelse return format.Window.w16;
-    if (raw == .string and std.mem.eql(u8, raw.string, "16+18")) return .w16_18;
-    if (raw != .integer) return null;
-    return format.Window.fromBits(raw.integer);
-}
-
-pub fn parseExpertQuant(obj: std.json.ObjectMap) !Spec {
-    const block = obj.get("expert_quant") orelse return error.ExpertLayoutUnsupported;
-    var spec = try parseQuantBlock(block);
-    if (block.object.get("tile_order")) |v| {
-        if (v != .string) return error.TrellisTileOrderUnsupported;
-        spec.tile_order = format.TileOrder.fromName(v.string) orelse return error.TrellisTileOrderUnsupported;
-    }
-    return spec;
-}
+pub const parseExpertQuant = types.parseExpertQuant;
 
 /// One `expert_quant`-shaped block (`trunk_quant` too): format, k, codebook, window and the STQ table.
-pub fn parseQuantBlock(block: std.json.Value) !Spec {
-    if (block != .object) return error.ExpertLayoutUnsupported;
-    const fmt_v = block.object.get("format") orelse return error.ExpertLayoutUnsupported;
-    if (fmt_v != .string) return error.ExpertLayoutUnsupported;
-    // `exs` is STQ's name before its rename: a pack still naming it is migrated by tool, never read.
-    if (std.mem.eql(u8, fmt_v.string, "exs")) return error.TrellisCodebookTableLegacyConfig;
-    const stq = std.mem.eql(u8, fmt_v.string, "stq");
-    if (!stq and !std.mem.eql(u8, fmt_v.string, "exl3")) return error.ExpertLayoutUnsupported;
-    const k_v = block.object.get("k") orelse return error.ExpertLayoutUnsupported;
-    const rate = rateFromConfigK(k_v) orelse return error.ExpertLayoutUnsupported;
-    const cb_v = block.object.get("codebook") orelse return error.ExpertLayoutUnsupported;
-    if (cb_v != .string) return error.ExpertLayoutUnsupported;
-    // The names these codebooks had before STD1, SPEC1 and PAIR1: a pack still naming one, or a table codebook under
-    // `exl3`, is migrated by tool, never read.
-    for ([_][]const u8{ "s1", "dd1", "beta", "sushi1", "cantona" }) |old| {
-        if (std.mem.eql(u8, cb_v.string, old)) return error.TrellisCodebookTableLegacyConfig;
-    }
-    const codebook = format.Codebook.fromName(cb_v.string) orelse return error.ExpertLayoutUnsupported;
-    const tabled = codebook.hasTable();
-    if (tabled and !stq) return error.TrellisCodebookTableLegacyConfig;
-    if (stq and !tabled) return error.ExpertLayoutUnsupported;
-    const window = windowFromConfig(block.object.get("window")) orelse return error.TrellisWindowUnsupported;
-    if ((window == .w18 or window == .w16_18) and codebook != .pair1) return error.TrellisWindowUnsupported;
-    if (!tabled) {
-        if (block.object.contains("codebook_table")) return error.TrellisCodebookTableCodebookMismatch;
-        return .{ .rate = rate, .codebook = codebook, .window = window };
-    }
-    const table = try codebook_tables.resolve(block.object, codebook, window);
-    const rates = if (window == .w18) table.rates() & (~@as(u128, 0) << 22) else table.rates();
-    if (!rate.in(rates)) return error.TrellisCodebookTableRateMissing;
-    return .{ .rate = rate, .codebook = codebook, .window = window, .rates = rates, .table = codebook_tables.index(table) };
-}
+pub const parseQuantBlock = types.parseQuantBlock;
 
 /// A shard that holds routed trellis tensors stamps the order they are stored in (`tile_order`), and nothing for the
 /// pack order; any other stamp, or one that differs from `expert_quant.tile_order`, is `TrellisShardStampMismatch`.
-pub fn shardTileOrderAgrees(order: format.TileOrder, stamp: ?[]const u8) !void {
-    const stamped: format.TileOrder = if (stamp) |v| format.TileOrder.fromName(v) orelse return error.TrellisShardStampMismatch else .pack;
-    if (stamped != order) return error.TrellisShardStampMismatch;
-}
+pub const shardTileOrderAgrees = types.shardTileOrderAgrees;
 
-pub fn shardStampAgrees(spec: Spec, k: ?[]const u8, codebook: ?[]const u8, window: ?[]const u8) !void {
-    if (codebook) |name| {
-        if (!spec.codebook.stampedAs(name)) return error.TrellisShardStampMismatch;
-    }
-    var expected = spec.window;
-    if (k) |text| {
-        const rate_k = std.fmt.parseFloat(f64, text) catch return error.TrellisShardStampMismatch;
-        if (!std.math.isFinite(rate_k)) return error.TrellisShardStampMismatch;
-        const scaled = @round(rate_k * 16.0);
-        if (@abs(rate_k * 16.0 - scaled) > 1e-6) return error.TrellisShardStampMismatch;
-        if (scaled < format.Rate.min_n or scaled > format.Rate.max_n) return error.TrellisShardStampMismatch;
-        const rate = format.kFromPackedDim(@intFromFloat(scaled)) orelse return error.TrellisShardStampMismatch;
-        // A narrower k is over-billed, not wrong; only a wider stamp refuses.
-        if (rate.n > spec.rate.n or ((spec.window == .w18 or spec.window == .w16_18) and !rate.in(spec.rates))) return error.TrellisShardStampMismatch;
-        expected = spec.window.effectiveForRate(rate);
-    }
-    if (window) |bits| {
-        if (spec.window == .w16_18 and expected != .w16 and std.mem.eql(u8, bits, "16+18")) return;
-        const parsed = std.fmt.parseInt(i64, bits, 10) catch return error.TrellisShardStampMismatch;
-        if (format.Window.fromBits(parsed) != expected) return error.TrellisShardStampMismatch;
-    }
-}
+pub const shardStampAgrees = types.shardStampAgrees;
 
 fn specFromConfigJson(allocator: std.mem.Allocator, raw: []const u8) !Spec {
     const parsed = try std.json.parseFromSlice(std.json.Value, allocator, raw, .{});
@@ -561,19 +456,9 @@ test "a table layer whose bank rate the table has no row for is refused at load"
     try expectError(error.TrellisCodebookTableRateMissing, grouped.add("up_proj.g1.trellis", &.{ 2, 8, 8, 16 }, .u16));
 }
 
-pub fn admitTopK(topk: u32) !void {
-    if (topk > kernels.REDUCE_MAX_TOPK) return error.TrellisTopKExceedsReduceBank;
-}
+pub const admitTopK = types.admitTopK;
 
-pub fn trellisAdmitted(shape: []const c_int, experts: u32, in_dim: u32, out_dim: u32, rate: format.Rate) bool {
-    if (shape.len != 4) return false;
-    for (shape) |d| if (d <= 0) return false;
-    if (in_dim % 16 != 0 or out_dim % 16 != 0) return false;
-    const want = [3]u32{ experts, in_dim / 16, out_dim / 16 };
-    for (want, 0..) |w, i| if (w != @as(u32, @intCast(shape[i]))) return false;
-    const packed_rate = format.kFromPackedDim(@intCast(shape[3])) orelse return false;
-    return packed_rate.n <= rate.n;
-}
+pub const trellisAdmitted = types.trellisAdmitted;
 
 test "exl3 top-k above reduce-bank is a named refusal" {
     try admitTopK(10);
@@ -723,7 +608,6 @@ test "sushi coder layouts refuse malformed missing mixed and unsupported groups"
 /// `shared` (with `shared_gate`: the bf16 `sigmoid(gate) * shared`) into the finish reduce where the
 /// uniform chain does (`1..DECODE_ROWS_MAX` rows); otherwise the tail runs as separate ops.
 pub fn moeRagged(s: mlx.mlx_stream, x: mlx.mlx_array, rb: *const Ragged, inds: mlx.mlx_array, scores: mlx.mlx_array, dec: format.Decode, verify_rows: bool, shared: ?mlx.mlx_array, shared_gate: ?mlx.mlx_array) anyerror!mlx.mlx_array {
-    if (comptime trellis_call.remote) return trellis_call.call("root_moeRagged", .{s, x, rb, inds, scores, dec, verify_rows, shared, shared_gate});
     try dec.requireTable();
     kernels.setDecodeParams(dec);
     const xsh = mlx.getShape(x);
@@ -790,7 +674,6 @@ pub fn moeRagged(s: mlx.mlx_stream, x: mlx.mlx_array, rb: *const Ragged, inds: m
 }
 
 pub fn moeGroups(s: mlx.mlx_stream, x: mlx.mlx_array, banks: []const Bank, inds: mlx.mlx_array, scores: mlx.mlx_array, dec: format.Decode, verify_rows: bool) anyerror!mlx.mlx_array {
-    if (comptime trellis_call.remote) return trellis_call.call("root_moeGroups", .{s, x, banks, inds, scores, dec, verify_rows});
     if (banks.len == 0) return error.TrellisGroupMissing;
     if (banks.len == 1) return moe(s, x, banks[0], inds, scores, dec, verify_rows);
     var total = mlx.mlx_array{ .ctx = null };
@@ -1052,4 +935,12 @@ test "pair1 window 16+18 resolves every admitted rate and validates layer stamps
     try shardStampAgrees(spec, null, "pair1", "16+18");
     try expectError(error.TrellisShardStampMismatch, shardStampAgrees(spec, "2.75", "pair1", "16+18"));
     try expectError(error.TrellisShardStampMismatch, shardStampAgrees(spec, "1", "pair1", "16"));
+}
+
+test {
+    _ = sources.policy;
+    _ = sources.format;
+    _ = sources.codebook_tables;
+    _ = sources.kernels_source_fused;
+    _ = sources.rate_groups_kernels;
 }

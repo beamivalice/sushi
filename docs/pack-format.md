@@ -120,7 +120,7 @@ Contiguous expert runs per layer, each with its own `(gate, up, down)` rates rea
   widths refuse (`TrellisWindowUnsupported`, never falling back to 16).
 
 <a id="stq"></a>
-### STQ: tabled codebooks (`src/trellis/codebook_tables.zig`)
+### STQ: tabled codebooks (`src/trellis/sources/codebook_tables.zig`)
 
 ```json
 "expert_quant": {
@@ -281,8 +281,8 @@ Neither sidecar touches a shard, so adding one requires no re-stamp.
 - **Component packs:** flat layout separating embeddings, output head, trunk shards, one routed-expert shard/layer,
   MTP, and vision with unchanged tensor names in `model.safetensors.index.json` and `ngram_table.bin` outside
   safetensors. Shared files are immutable (replace, never edit in place).
-- **Fixtures:** `src/trellis/fixtures/exl3_*_linear.safetensors` and `exl3_pair1_tiles.safetensors` are `@embedFile`d by
-  `src/trellis/expert_trellis.zig` (`exl3_k2p5_mcg_w12_linear.safetensors` pins window-12 decoding).
+- **Fixtures:** `src/trellis/sources/fixtures/exl3_*_linear.safetensors` and `exl3_pair1_tiles.safetensors` are `@embedFile`d by
+  `src/trellis/sources/expert_trellis.zig` (`exl3_k2p5_mcg_w12_linear.safetensors` pins window-12 decoding).
 - <a id="quality-bar"></a>**Quality bar:** judge packs by KLD vs the lossless teacher (`sushi kld capture|compare`,
   [quality-kld](quality-kld.md)), never byte-identity against an affine pack.
 - **Universal loader rules:**

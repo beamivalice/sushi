@@ -1,11 +1,12 @@
 //! Exact physical grid transpose for GLM routed prefill.
 const std = @import("std");
 const mlx = @import("tensor_host").tensor;
+const sources = @import("sushi_trellis_sources");
 const base = @import("expert_trellis_kernels.zig");
-const src_f16 = @import("kernels_source_f16.zig");
 const kernel_src = @import("kernel_source.zig");
 const log = @import("tensor_host").log;
-const api = @import("root.zig");
+const types = @import("types.zig");
+const format = sources.format;
 const support = base.PrefillGridSupport;
 const Arr = mlx.mlx_array;
 var calls: usize = 0;
@@ -15,17 +16,12 @@ pub fn dispatchCount() usize {
 pub fn resetDispatchCount() void {
     calls = 0;
 }
-fn replace(comptime source: []const u8, comptime old: []const u8, comptime value: []const u8) [:0]const u8 {
-    @setEvalBranchQuota(1000000);
-    const at = comptime std.mem.indexOf(u8, source, old).?;
-    return source[0..at] ++ value ++ source[at + old.len ..] ++ "";
-}
-pub const SOURCE = replace(replace(src_f16.GEMM_NAX_SOURCE, "const bool grid_yx = (WIN >= 65536);", "const bool grid_yx = true;"), "const uint max_win = uint(WIN & 65535);", "const uint max_win = uint(WIN);");
-var kernels: [kernel_src.SLOT_ROWS][api.format.Window.count]?mlx.mlx_fast_metal_kernel = @splat(@splat(null));
-var failed: [kernel_src.SLOT_ROWS][api.format.Window.count]bool = @splat(@splat(false));
+pub const SOURCE = sources.prefill_grid.SOURCE;
+var kernels: [kernel_src.SLOT_ROWS][format.Window.count]?mlx.mlx_fast_metal_kernel = @splat(@splat(null));
+var failed: [kernel_src.SLOT_ROWS][format.Window.count]bool = @splat(@splat(false));
 var build_attempts: usize = 0;
 var force_build_failure = false;
-fn build(dec: api.format.Decode) !mlx.mlx_fast_metal_kernel {
+fn build(dec: format.Decode) !mlx.mlx_fast_metal_kernel {
     build_attempts += 1;
     if (force_build_failure) return error.MetalKernelCompileFailed;
     return support.makeKernel(SOURCE, dec);
@@ -68,16 +64,16 @@ fn project(s: mlx.mlx_stream, kernel: mlx.mlx_fast_metal_kernel, x: Arr, bank: A
     try mlx.check(mlx.mlx_vector_array_get(&output, ov, 0));
     return output;
 }
-fn eligible(s: mlx.mlx_stream, x: Arr, bank: api.Bank, indices: Arr, scores: Arr) bool {
+fn eligible(s: mlx.mlx_stream, x: Arr, bank: types.Bank, indices: Arr, scores: Arr) bool {
     for ([_]Arr{ x, indices, scores, bank.gate.trellis, bank.gate.suh, bank.gate.svh, bank.up.trellis, bank.up.suh, bank.up.svh, bank.down.trellis, bank.down.suh, bank.down.svh }) |a| if (a.ctx == null) return false;
     if (!mlx.streamIsGpu(s) or mlx.mlx_array_dtype(x) != .bfloat16 or !std.mem.eql(c_int, mlx.getShape(x), &.{ 1, 2048, 4096 }) or !std.mem.eql(c_int, mlx.getShape(indices), &.{ 1, 2048, 8 }) or !std.mem.eql(c_int, mlx.getShape(scores), &.{ 1, 2048, 8 }) or mlx.mlx_array_dtype(indices) != .uint32 or mlx.mlx_array_dtype(scores) != .float32) return false;
     inline for (.{ .{ "gate", 4096, 2048 }, .{ "up", 4096, 2048 }, .{ "down", 2048, 4096 } }) |entry| {
         const p = @field(bank, entry[0]);
-        api.validateClampedProjection(p, 288, entry[1], entry[2]) catch return false;
+        types.validateClampedProjection(p, 288, entry[1], entry[2]) catch return false;
     }
     return true;
 }
-pub fn tryMoe(s: mlx.mlx_stream, x: Arr, bank: api.Bank, indices: Arr, scores: Arr, dec: api.format.Decode, limit: c_int) !?Arr {
+pub fn tryMoe(s: mlx.mlx_stream, x: Arr, bank: types.Bank, indices: Arr, scores: Arr, dec: format.Decode, limit: c_int) !?Arr {
     if (!dec.codebook.servesLaneFastPaths() or limit != 10 or !eligible(s, x, bank, indices, scores)) return null;
     if (base.gemmWindowRows() != 32 or !base.gemmWindowAligned()) return null;
     base.setDecodeParams(dec);
@@ -86,7 +82,7 @@ pub fn tryMoe(s: mlx.mlx_stream, x: Arr, bank: api.Bank, indices: Arr, scores: A
     if (result != null) calls += 1;
     return result;
 }
-fn kernelFor(dec: api.format.Decode) ?mlx.mlx_fast_metal_kernel {
+fn kernelFor(dec: format.Decode) ?mlx.mlx_fast_metal_kernel {
     const c = kernel_src.slotRow(dec, false);
     const w = dec.window.index();
     // A probe eval drains the GPU, so a failed kernel is declined for good.
@@ -99,7 +95,7 @@ fn kernelFor(dec: api.format.Decode) ?mlx.mlx_fast_metal_kernel {
     };
     return slot.*.?;
 }
-pub fn moe(s: mlx.mlx_stream, x: Arr, bank: api.Bank, indices: Arr, scores: Arr, dec: api.format.Decode) !?Arr {
+pub fn moe(s: mlx.mlx_stream, x: Arr, bank: types.Bank, indices: Arr, scores: Arr, dec: format.Decode) !?Arr {
     if (!dec.codebook.servesLaneFastPaths() or !eligible(s, x, bank, indices, scores)) return null;
     base.setDecodeParams(dec);
     const gate_dec = dec.effectiveForRate(try base.packedRate(mlx.getShape(bank.gate.trellis)[3]));
@@ -155,8 +151,8 @@ pub fn moe(s: mlx.mlx_stream, x: Arr, bank: api.Bank, indices: Arr, scores: Arr,
 test "GLM prefill grid declines guards before dispatch" {
     const count = dispatchCount();
     const nil = Arr{ .ctx = null };
-    const p = api.Proj{ .trellis = nil, .suh = nil, .svh = nil };
-    const bank = api.Bank{ .gate = p, .up = p, .down = p };
+    const p = types.Proj{ .trellis = nil, .suh = nil, .svh = nil };
+    const bank = types.Bank{ .gate = p, .up = p, .down = p };
     try std.testing.expect((try tryMoe(mlx.gpuStream(), nil, bank, nil, nil, .{ .codebook = .mul1, .window = .w12 }, 10)) == null);
     try std.testing.expect((try tryMoe(mlx.gpuStream(), nil, bank, nil, nil, .{ .codebook = .mcg, .window = .w12 }, 9)) == null);
     try std.testing.expect((try tryMoe(mlx.gpuStream(), nil, bank, nil, nil, .{ .codebook = .mcg, .window = .w12 }, 10)) == null);
@@ -189,7 +185,7 @@ const Owned = struct {
     }
 };
 
-fn testProj(o: *Owned, s: mlx.mlx_stream, input: c_int, output: c_int, rate: c_int, seed: u32) !api.Proj {
+fn testProj(o: *Owned, s: mlx.mlx_stream, input: c_int, output: c_int, rate: c_int, seed: u32) !types.Proj {
     const key = try o.slot();
     try mlx.check(mlx.mlx_random_key(key, seed));
     const trellis = try o.slot();
@@ -206,7 +202,7 @@ fn testProj(o: *Owned, s: mlx.mlx_stream, input: c_int, output: c_int, rate: c_i
 }
 
 /// The grid chain must return the sorted chain's bytes; `skewed` piles half the tokens on eight experts.
-fn gridMatchesSortedChain(rates: [3]c_int, skewed: bool, dec: api.format.Decode) !void {
+fn gridMatchesSortedChain(rates: [3]c_int, skewed: bool, dec: format.Decode) !void {
     const s = mlx.gpuStream();
     if (!support.available(dec)) return error.SkipZigTest;
     defer base.setDecodeParams(.mul1);
@@ -214,7 +210,7 @@ fn gridMatchesSortedChain(rates: [3]c_int, skewed: bool, dec: api.format.Decode)
     defer _ = mlx.mlx_clear_cache();
     var o: Owned = .{};
     defer o.deinit();
-    const bank = api.Bank{
+    const bank = types.Bank{
         .gate = try testProj(&o, s, 4096, 2048, rates[0], 11),
         .up = try testProj(&o, s, 4096, 2048, rates[1], 13),
         .down = try testProj(&o, s, 2048, 4096, rates[2], 17),
@@ -248,7 +244,7 @@ fn gridMatchesSortedChain(rates: [3]c_int, skewed: bool, dec: api.format.Decode)
     defer base.int8_prefill_force = was_i8;
     base.unfolded_for_test = dec.codebook.isHashMask() or dec.codebook == .pair1;
     defer base.unfolded_for_test = false;
-    const want = try o.own(try api.moeClamped(s, x.*, bank, ids.*, scores.*, dec, 10));
+    const want = try o.own(try @import("root.zig").moeClamped(s, x.*, bank, ids.*, scores.*, dec, 10));
     try mlx.check(mlx.mlx_array_eval(want.*));
     base.unfolded_for_test = false;
     const before = dispatchCount();
@@ -261,7 +257,7 @@ fn gridMatchesSortedChain(rates: [3]c_int, skewed: bool, dec: api.format.Decode)
     try std.testing.expectEqualSlices(u16, mlx.mlx_array_data_bfloat16(want.*).?[0..count], mlx.mlx_array_data_bfloat16(got.*).?[0..count]);
 }
 
-const MCG_W12: api.format.Decode = .{ .codebook = .mcg, .window = .w12 };
+const MCG_W12: format.Decode = .{ .codebook = .mcg, .window = .w12 };
 
 // A rate is the grid's reader, which the reader tests hold at every rate: the served K2.25 mixed with K2.5, three rates
 // on one layer unskewed, and K4's own NAX fragment.
@@ -272,7 +268,7 @@ test "GLM prefill grid serves mixed projections and K4 with the sorted chain's b
 
 test "GLM serves spec1 on the prefill grid with the unfolded sorted chain's bytes" {
     // Shipping per-rate `spec1-w16` table at a window other than its own: the three projections decode distinct rows of three rates.
-    const table = api.codebook_tables.indexOf("spec1-w16");
+    const table = sources.codebook_tables.indexOf("spec1-w16");
     try gridMatchesSortedChain(.{ 24, 32, 48 }, true, .{ .codebook = .spec1, .window = .w9, .table = table });
 }
 
@@ -296,7 +292,7 @@ test "GLM serves alpha on the prefill grid and probes a failing kernel once per 
     failed = @splat(@splat(false));
     var o: Owned = .{};
     defer o.deinit();
-    const bank = api.Bank{
+    const bank = types.Bank{
         .gate = try testProj(&o, s, 4096, 2048, 32, 11),
         .up = try testProj(&o, s, 4096, 2048, 32, 13),
         .down = try testProj(&o, s, 2048, 4096, 32, 17),
@@ -307,13 +303,13 @@ test "GLM serves alpha on the prefill grid and probes a failing kernel once per 
     try mlx.check(mlx.mlx_zeros(ids, &[_]c_int{ 1, 2048, 8 }, 3, .uint32, s));
     const scores = try o.own(mlx.mlx_array_new());
     try mlx.check(mlx.mlx_zeros(scores, &[_]c_int{ 1, 2048, 8 }, 3, .float32, s));
-    const dec = api.format.Decode{ .codebook = .mcg, .window = .w12 };
+    const dec = format.Decode{ .codebook = .mcg, .window = .w12 };
     try std.testing.expect((try moe(s, x.*, bank, ids.*, scores.*, dec)) == null);
     try std.testing.expect((try moe(s, x.*, bank, ids.*, scores.*, dec)) == null);
     try std.testing.expectEqual(@as(usize, 1), build_attempts);
     try std.testing.expect((try moe(s, x.*, bank, ids.*, scores.*, .{ .codebook = .mcg, .window = .w14 })) == null);
     try std.testing.expectEqual(@as(usize, 2), build_attempts);
-    for ([_]api.format.Window{ .w15, .w12 }, [_]usize{ 3, 4 }) |window, attempts| for (0..2) |_| {
+    for ([_]format.Window{ .w15, .w12 }, [_]usize{ 3, 4 }) |window, attempts| for (0..2) |_| {
         try std.testing.expect((try moe(s, x.*, bank, ids.*, scores.*, .{ .codebook = .alpha, .window = window })) == null);
         try std.testing.expectEqual(attempts, build_attempts);
     };

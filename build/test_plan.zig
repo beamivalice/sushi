@@ -300,7 +300,7 @@ pub const trellis_test_bins = [_]TrellisBin{
         },
     },
     .{ .area = "trunk", .compile_gib = 2, .run_gib = 4, .cut = true, .weight = 26, .files = &.{ "linear", "trunk", "trunk_gemm" } },
-    .{ .area = "format", .compile_gib = 2, .run_gib = 2, .metallib = true, .lane = .pso, .weight = 20, .files = &.{ "root", "policy", "kernel_source", "codebook_tables", "side_cache", "layout", "pack", "stq_bank" } },
+    .{ .area = "format", .compile_gib = 2, .run_gib = 2, .metallib = true, .lane = .pso, .weight = 20, .files = &.{ "root", "policy", "kernel_source", "kernels_source_fused", "rate_groups_kernels", "codebook_tables", "side_cache", "layout", "pack", "stq_bank" } },
 };
 
 pub fn resolveSlotCaps(
@@ -778,6 +778,11 @@ pub fn planDomainSteps(
     return out.items;
 }
 
+fn trellisFilesMatchUserFilter(b: *std.Build, paths: []const []const u8, select: []const u8, user: []const []const u8) bool {
+    return filesMatchUserFilter(b, "src/trellis", paths, select, user) or
+        filesMatchUserFilter(b, "src/trellis/sources", paths, select, user);
+}
+
 /// Plans all run steps for one Trellis area binary from `area.files` (zero `src/trellis` scraping on unfiltered runs).
 pub fn planTrellisSteps(b: *std.Build, area: TrellisBin, user: ?[]const []const u8, known: ?*TestRuns) []const PlannedStep {
     const bin_name = b.fmt("test-trellis-{s}", .{area.area});
@@ -785,7 +790,7 @@ pub fn planTrellisSteps(b: *std.Build, area: TrellisBin, user: ?[]const []const 
     if (area.steps.len == 0) {
         if (known) |r| r.registerKnown(bin_name, .{ null, null, null });
         if (user) |u| {
-            if (!filesMatchUserFilter(b, "src/trellis", area.files, "", u)) return &.{};
+            if (!trellisFilesMatchUserFilter(b, area.files, "", u)) return &.{};
         }
         planned.append(b.allocator, .{
             .name = bin_name,
@@ -820,7 +825,7 @@ pub fn planTrellisSteps(b: *std.Build, area: TrellisBin, user: ?[]const []const 
         if (step_files.items.len == 0) continue;
         if (known) |r| r.registerKnown(s.name, .{ s.group, bin_name, null });
         if (user) |u| {
-            if (!filesMatchUserFilter(b, "src/trellis", step_files.items, select_buf.items, u)) continue;
+            if (!trellisFilesMatchUserFilter(b, step_files.items, select_buf.items, u)) continue;
         }
         planned.append(b.allocator, .{
             .name = s.name,

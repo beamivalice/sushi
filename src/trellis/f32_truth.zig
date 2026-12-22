@@ -4,10 +4,10 @@ const std = @import("std");
 const mlx = @import("tensor_host").tensor;
 const host_side = @import("host_side.zig");
 const kernels = @import("expert_trellis_kernels.zig");
-const exl3 = @import("expert_trellis.zig");
+const exl3 = @import("sushi_trellis_sources").format;
 const rate_groups = @import("rate_groups.zig");
 const linear = @import("linear.zig");
-const root = @import("root.zig");
+const root = @import("types.zig");
 
 pub const LIMIT: c_int = 10;
 

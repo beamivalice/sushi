@@ -53,6 +53,7 @@ test {
     _ = @import("tensor/pool.zig");
     _ = @import("tensor/kernel_test.zig");
     _ = @import("tensor/metallib_trellis.zig");
+    _ = @import("tensor/metallib_trellis_test.zig");
     _ = @import("tensor/pipeline_cache_test.zig");
     _ = @import("tensor/pipeline_registry.zig");
     _ = @import("tensor/plan/fixed_ring.zig");

@@ -4,22 +4,23 @@
 //! the served kernels' bytes at its own rate.
 const std = @import("std");
 const host = @import("tensor_host");
-const trellis_call = @import("call.zig");
 const mlx = host.tensor;
 const host_side = @import("host_side.zig");
 const device = @import("sushi_device");
-const policy = @import("policy.zig");
+const sources = @import("sushi_trellis_sources");
+const policy = sources.policy;
 const log = @import("tensor_host").log;
-const exl3 = @import("expert_trellis.zig");
-const codebook_tables = @import("codebook_tables.zig");
+const exl3 = sources.format;
+const codebook_tables = sources.codebook_tables;
 const kernels = @import("expert_trellis_kernels.zig");
-const src_f16 = @import("kernels_source_f16.zig");
-const src_fused = @import("kernels_source_fused.zig");
-const rg_kernels = @import("rate_groups_kernels.zig");
+const src_f16 = sources.kernels_source_f16;
+const src_fused = sources.kernels_source_fused;
+const rg_kernels = sources.rate_groups_kernels;
 const kernel_src = @import("kernel_source.zig");
 const sorted_windows = @import("sorted_windows.zig");
 const group_layout = @import("layout.zig");
-const root = @import("root.zig");
+const types = @import("types.zig");
+const root = types;
 const fuse = @import("fuse.zig");
 const riders = @import("riders_gated.zig");
 const shared_trellis = @import("shared_trellis.zig");
@@ -60,7 +61,7 @@ pub fn shiftExpertMeta(meta: []u32, pair_major: bool, hidden_tiles: u32, inter_t
 }
 
 /// One rate group's slots in a streamed layer: `slots` slots at the group's gate, up and down rates.
-pub const Pool = struct { slots: u32, rates: [3]u32 };
+pub const Pool = types.Pool;
 
 /// A grouped layer's banks as one ragged trellis per projection (groups in order, each expert's
 /// tiles contiguous) and scales concatenated over all experts, so every kernel indexes the router's
@@ -104,7 +105,6 @@ pub const Ragged = struct {
     }
 
     pub fn shardMeta(self: *const Ragged, s: mlx.mlx_stream, inter_lo: u32) anyerror!mlx.mlx_array {
-        if (comptime trellis_call.remote) return trellis_call.call("rate_groups_Ragged_shardMeta", .{self, s, inter_lo});
         if (self.hidden <= 0 or self.inter <= 0 or inter_lo >= self.inter or inter_lo % 128 != 0)
             return error.BadTrellisShape;
         const len = @as(usize, self.experts) * META_WORDS;
@@ -119,7 +119,6 @@ pub const Ragged = struct {
 
     /// Builds the ragged storage from per-group banks (lazy or evaluated); the banks stay the caller's.
     pub fn init(s: mlx.mlx_stream, banks: []const root.Bank) anyerror!Ragged {
-        if (comptime trellis_call.remote) return trellis_call.call("rate_groups_Ragged_init", .{s, banks});
         if (banks.len == 0 or banks.len > max_groups) return error.TrellisGroupMissing;
         var self: Ragged = .{};
         errdefer self.deinit();
@@ -203,14 +202,12 @@ pub const Ragged = struct {
     /// `init`. `trellis[p]` is the flat U16 storage of projection p (pools back to back), `suh[p]` and `svh[p]` hold
     /// one row per slot over all pools. The handles are retained; the storage stays the caller's.
     pub fn initPools(s: mlx.mlx_stream, hidden: u32, inter: u32, pools: []const Pool, trellis: [3]mlx.mlx_array, suh: [3]mlx.mlx_array, svh: [3]mlx.mlx_array) anyerror!Ragged {
-        if (comptime trellis_call.remote) return trellis_call.call("rate_groups_Ragged_initPools", .{s, hidden, inter, pools, trellis, suh, svh});
         return initPoolsAligned(s, hidden, inter, pools, 1, trellis, suh, svh);
     }
 
     /// `initPools` with every pool's trellis starting at a multiple of `align_words` u16 elements, so a pool's first slot
     /// can take a page-aligned read.
     pub fn initPoolsAligned(s: mlx.mlx_stream, hidden: u32, inter: u32, pools: []const Pool, align_words: u64, trellis: [3]mlx.mlx_array, suh: [3]mlx.mlx_array, svh: [3]mlx.mlx_array) anyerror!Ragged {
-        if (comptime trellis_call.remote) return trellis_call.call("rate_groups_Ragged_initPoolsAligned", .{s, hidden, inter, pools, align_words, trellis, suh, svh});
         if (pools.len == 0 or pools.len > max_groups or align_words == 0 or (align_words > 1 and (align_words & 1) != 0)) return error.TrellisGroupMissing;
         var self: Ragged = .{ .align_words = align_words };
         errdefer self.deinit();
@@ -288,7 +285,6 @@ pub const Ragged = struct {
     /// the first `overflow[g]` slots of `spill`'s pool g as a pool of its own. A route's slot ids follow the pools in
     /// that order. The scales are concatenated lazily, so they read the storage when the forward runs.
     pub fn initSplit(s: mlx.mlx_stream, cache: *const Ragged, spill: *const Ragged, overflow: []const u32) anyerror!Ragged {
-        if (comptime trellis_call.remote) return trellis_call.call("rate_groups_Ragged_initSplit", .{s, cache, spill, overflow});
         if (overflow.len != cache.count) return error.TrellisGroupMissing;
         // A route that spills nothing needs no spill bank, which a resident pack has not made.
         for (overflow) |count| if (count > 0 and (spill.count != cache.count or spill.tile_major != cache.tile_major)) return error.TrellisGroupMissing;
@@ -355,7 +351,6 @@ pub const Ragged = struct {
     }
 
     pub fn deinit(self: *Ragged) void {
-        if (comptime trellis_call.remote) return trellis_call.call("rate_groups_Ragged_deinit", .{self});
         for ([_][]mlx.mlx_array{ &self.trellis, &self.suh, &self.svh }) |set| {
             for (set) |*a| freeHandle(a);
         }
@@ -372,7 +367,6 @@ pub const Ragged = struct {
 
     /// Moves every handle this bank owns onto `list`, whose owner frees them; the bank keeps borrowing.
     pub fn handOff(self: *const Ragged, alloc: std.mem.Allocator, list: *std.ArrayList(mlx.mlx_array)) anyerror!void {
-        if (comptime trellis_call.remote) return trellis_call.call("rate_groups_Ragged_handOff", .{self, alloc, list});
         try list.ensureUnusedCapacity(alloc, 10 + 9 * self.view_count);
         for (self.storage()) |a| list.appendAssumeCapacity(a);
         for (self.views[0..self.view_count]) |b| {
@@ -395,7 +389,6 @@ pub const Ragged = struct {
 
 /// `src` with every projection's trellis in tile-major order (host permute); the scales and meta are shared with `src`.
 pub fn tileMajorCopy(s: mlx.mlx_stream, src: *const Ragged) anyerror!Ragged {
-    if (comptime trellis_call.remote) return trellis_call.call("rate_groups_tileMajorCopy", .{s, src});
     if (src.tile_major or src.prefill_only) return error.TrellisGroupMissing;
     var out = src.*;
     out.view_count = 0;
@@ -853,7 +846,7 @@ var fused_reduce_expand_fp32_kernel: ?mlx.mlx_fast_metal_kernel = null;
 
 /// The hyper-connection expand a decode reduce can write its sum through: the stream `x` `[rows, 4, hidden]`, the new
 /// stream's `post` `[rows, 4]` and `comb` `[rows, 4, 4]` (f32).
-pub const StreamExpand = struct { x: mlx.mlx_array, post: mlx.mlx_array, comb: mlx.mlx_array, fp32: bool = false };
+pub const StreamExpand = types.StreamExpand;
 
 var fused_reduce_redo_kernel: ?mlx.mlx_fast_metal_kernel = null;
 
@@ -947,7 +940,6 @@ fn typedOut(alloc: std.mem.Allocator, rows: c_int, dim: c_int, dtype: mlx.mlx_dt
 }
 
 pub fn sharedDownNsplit(in_dim: c_int) c_int {
-    if (comptime trellis_call.remote) return trellis_call.call("rate_groups_sharedDownNsplit", .{in_dim});
     return policy.sharedDownNsplit(in_dim);
 }
 
@@ -1375,7 +1367,6 @@ fn unitScore(s: mlx.mlx_stream) !mlx.mlx_array {
 /// Populates the per-side constant caches (`unit_score`, `zero_slot_rows`) outside dry recording
 /// (`docs/bill_redesign.md#caches`).
 pub fn prepareSharedCaches(s: mlx.mlx_stream) anyerror!void {
-    if (comptime trellis_call.remote) return trellis_call.call("rate_groups_prepareSharedCaches", .{s});
     _ = try unitScore(s);
     const scope = host_side.enter(s);
     defer scope.end();
@@ -1521,109 +1512,21 @@ pub fn sharedRate(se: SharedExpert, rb: *const Ragged, rows: usize) ?struct { n:
 /// sum plus the shared chain's bf16 output, in `out_dtype`, with the bytes `moeDecodeClamped` gives that output as its
 /// `shared`. Null where the chain does not apply and the shared expert runs on its own.
 pub fn moeDecodeClampedSharedFused(s: mlx.mlx_stream, x: mlx.mlx_array, rb: *const Ragged, slots: mlx.mlx_array, scores: mlx.mlx_array, topk: c_int, out_dtype: mlx.mlx_dtype, se: SharedExpert, limit: c_int) anyerror!?mlx.mlx_array {
-    if (comptime trellis_call.remote) return trellis_call.call("rate_groups_moeDecodeClampedSharedFused", .{s, x, rb, slots, scores, topk, out_dtype, se, limit});
     return moeDecodeClampedSharedFusedExpand(s, x, rb, slots, scores, topk, out_dtype, se, limit, null);
 }
 
 /// The routed and the shared expert's down planes of a queued chain, held for `moeDecodeClampedSharedRedo`. The holder frees them.
-pub const Kept = struct {
-    down: mlx.mlx_array = .{ .ctx = null },
-    shared: mlx.mlx_array = .{ .ctx = null },
-    shared_nsplit: c_int = 1,
-    pre_shared: bool = false,
-
-    pub fn deinit(self: *Kept) void {
-        for ([_]mlx.mlx_array{ self.down, self.shared }) |a| if (a.ctx != null) {
-            _ = mlx.mlx_array_free(a);
-        };
-        self.* = .{};
-    }
-
-    fn hold(self: *Kept, down: mlx.mlx_array, shared: mlx.mlx_array, shared_nsplit: c_int) void {
-        var next_down = mlx.mlx_array_new();
-        var next_shared = mlx.mlx_array_new();
-        _ = mlx.mlx_array_set(&next_down, down);
-        _ = mlx.mlx_array_set(&next_shared, shared);
-        self.deinit();
-        self.down = next_down;
-        self.shared = next_shared;
-        self.shared_nsplit = shared_nsplit;
-        self.pre_shared = false;
-    }
-
-    pub fn holdPreShared(self: *Kept, down: mlx.mlx_array, shared_f32: mlx.mlx_array) void {
-        var next_down = mlx.mlx_array_new();
-        var next_shared = mlx.mlx_array_new();
-        _ = mlx.mlx_array_set(&next_down, down);
-        _ = mlx.mlx_array_set(&next_shared, shared_f32);
-        self.deinit();
-        self.down = next_down;
-        self.shared = next_shared;
-        self.shared_nsplit = 1;
-        self.pre_shared = true;
-    }
-};
+pub const Kept = types.Kept;
 
 /// Cross-unit error-safe callback result (marshals errors by `@errorName` instead of CU-local `u16` error IDs).
-pub fn CallbackResult(comptime T: type) type {
-    return struct {
-        pub const is_err_name_result: bool = true;
-
-        ok: bool,
-        value: T = undefined,
-        err_ptr: [*]const u8 = "",
-        err_len: usize = 0,
-
-        pub inline fn of(val: T) @This() {
-            return .{ .ok = true, .value = val };
-        }
-
-        pub inline fn fail(err: anyerror) @This() {
-            const name = if (comptime @hasDecl(host, "unit_call")) host.unit_call.err_name.format(err) else @errorName(err);
-            return .{ .ok = false, .value = undefined, .err_ptr = name.ptr, .err_len = name.len };
-        }
-
-        pub inline fn from(res: anyerror!T) @This() {
-            if (res) |val| return of(val) else |err| return fail(err);
-        }
-
-        pub fn unwrap(self: @This()) anyerror!T {
-            if (self.ok) return self.value;
-            const name = self.err_ptr[0..self.err_len];
-            if (comptime @hasDecl(host, "unit_call")) {
-                return host.unit_call.err_name.toError(name);
-            }
-            const Fallback = error{ OutOfMemory, TensorError, MetalCommand, MetalBuffer, MetalCompile, TensorShape, TensorDtype, CacheFillDry, PoolOverBudget, EngineFailed };
-            inline for (@typeInfo(Fallback).error_set.error_names.?) |ename| {
-                if (std.mem.eql(u8, name, ename)) return @field(Fallback, ename);
-            }
-            return error.EngineFailed;
-        }
-    };
-}
+pub const CallbackResult = types.CallbackResult;
 
 /// Host-supplied low-rank down-projection `x @ a_t^T` (`[rows, K] @ [K, r] -> [rows, r]` f32).
-pub const LoraDownFn = *const fn (s: mlx.mlx_stream, x: mlx.mlx_array, a_t: mlx.mlx_array) CallbackResult(mlx.mlx_array);
+pub const LoraDownFn = types.LoraDownFn;
 
 /// Optional active LoRA adapters on the shared expert's gate, up, and down projections.
 /// Passing `mid_g == mid_u` with `mg_off = 0, mu_off = r0` handles stacked gate+up down-projections with zero slices.
-pub const SharedLora = struct {
-    mid_g: ?mlx.mlx_array = null,
-    mid_u: ?mlx.mlx_array = null,
-    b_g: ?mlx.mlx_array = null,
-    b_u: ?mlx.mlx_array = null,
-    scale_g: f32 = 0,
-    scale_u: f32 = 0,
-    sushi_g: bool = false,
-    sushi_u: bool = false,
-    mg_off: c_int = 0,
-    mu_off: c_int = 0,
-    a_t_down: ?mlx.mlx_array = null,
-    b_down: ?mlx.mlx_array = null,
-    scale_down: f32 = 0,
-    sushi_down: bool = false,
-    down_fn: ?LoraDownFn = null,
-};
+pub const SharedLora = types.SharedLora;
 
 const ValidSharedLora = struct {
     has_g: bool,
@@ -1702,33 +1605,21 @@ fn validateSharedLora(sl: SharedLora, rb: *const Ragged, rows: c_int, out_dtype:
 }
 
 /// Per-call options for `moeDecodeClampedSharedFusedWith`.
-pub const SharedFusedOpts = struct {
-    expand: ?StreamExpand = null,
-    keep: ?*Kept = null,
-    /// Disables multi-row NAX shared-expert kernels (and `9..16`-row sorted NAX) so rows keep the one-row sum order.
-    shared_nax_off: bool = false,
-    /// Disables `9..16`-row sorted BF16 NAX routing for this call only.
-    routed_nax_off: bool = false,
-    /// Optional LoRA adapters on the shared expert's gate, up, and down projections.
-    shared_lora: ?SharedLora = null,
-};
+pub const SharedFusedOpts = types.SharedFusedOpts;
 
 /// `moeDecodeClampedSharedFused`, its sum written through `expand` into the new stream `[rows, 4, hidden]` (the sum rounded
 /// to the stream's dtype first) where given.
 pub fn moeDecodeClampedSharedFusedExpand(s: mlx.mlx_stream, x: mlx.mlx_array, rb: *const Ragged, slots: mlx.mlx_array, scores: mlx.mlx_array, topk: c_int, out_dtype: mlx.mlx_dtype, se: SharedExpert, limit: c_int, expand: ?StreamExpand) anyerror!?mlx.mlx_array {
-    if (comptime trellis_call.remote) return trellis_call.call("rate_groups_moeDecodeClampedSharedFusedExpand", .{s, x, rb, slots, scores, topk, out_dtype, se, limit, expand});
     return moeDecodeClampedSharedFusedKeep(s, x, rb, slots, scores, topk, out_dtype, se, limit, expand, null);
 }
 
 /// `moeDecodeClampedSharedFusedExpand` that also keeps the chain's down planes in `keep`.
 pub fn moeDecodeClampedSharedFusedKeep(s: mlx.mlx_stream, x: mlx.mlx_array, rb: *const Ragged, slots: mlx.mlx_array, scores: mlx.mlx_array, topk: c_int, out_dtype: mlx.mlx_dtype, se: SharedExpert, limit: c_int, expand: ?StreamExpand, keep: ?*Kept) anyerror!?mlx.mlx_array {
-    if (comptime trellis_call.remote) return trellis_call.call("rate_groups_moeDecodeClampedSharedFusedKeep", .{s, x, rb, slots, scores, topk, out_dtype, se, limit, expand, keep});
     return moeDecodeClampedSharedFusedWith(s, x, rb, slots, scores, topk, out_dtype, se, limit, .{ .expand = expand, .keep = keep });
 }
 
 /// `moeDecodeClampedSharedFused` with explicit per-call expand, plane-retention, and shared-NAX options.
 pub fn moeDecodeClampedSharedFusedWith(s: mlx.mlx_stream, x: mlx.mlx_array, rb: *const Ragged, slots: mlx.mlx_array, scores: mlx.mlx_array, topk: c_int, out_dtype: mlx.mlx_dtype, se: SharedExpert, limit: c_int, opts: SharedFusedOpts) anyerror!?mlx.mlx_array {
-    if (comptime trellis_call.remote) return trellis_call.call("rate_groups_moeDecodeClampedSharedFusedWith", .{s, x, rb, slots, scores, topk, out_dtype, se, limit, opts});
     const geo = raggedGeometry(rb, topk);
     var ov = raggedOverrides();
     if (opts.shared_nax_off) ov.shared_nax_off = true;
@@ -1944,7 +1835,6 @@ pub fn moeDecodeClampedSharedFusedWith(s: mlx.mlx_stream, x: mlx.mlx_array, rb: 
 /// the bytes of the whole chain over `slots`, as a pick's plane depends on its expert and its row's input only.
 /// Null where the whole chain would not have been this one.
 pub fn moeDecodeClampedSharedRedo(s: mlx.mlx_stream, x: mlx.mlx_array, rb: *const Ragged, slots: mlx.mlx_array, host_slots: []const u16, scores: mlx.mlx_array, topk: c_int, out_dtype: mlx.mlx_dtype, se: SharedExpert, limit: c_int, kept: Kept, bad: []const u32) anyerror!?mlx.mlx_array {
-    if (comptime trellis_call.remote) return trellis_call.call("rate_groups_moeDecodeClampedSharedRedo", .{s, x, rb, slots, host_slots, scores, topk, out_dtype, se, limit, kept, bad});
     const geo = raggedGeometry(rb, topk);
     const ov = raggedOverrides();
     if (kept.pre_shared or kept.down.ctx == null or kept.shared.ctx == null or bad.len == 0 or topk < 1 or !policy.modeAdmitsBank(.ungated_fused, geo, ov) or mlx.mlx_array_dtype(x) != .bfloat16) return null;
@@ -1994,7 +1884,6 @@ pub fn moeDecodeClampedSharedRedo(s: mlx.mlx_stream, x: mlx.mlx_array, rb: *cons
 /// and retained in `kept.shared` (`kept.pre_shared == true`): recomputes only `bad` routed picks and finishes with
 /// `downFinishReduceSharedRedo`, matching `moeDecodeClampedWith` bit-for-bit without re-running `sharedExpert`.
 pub fn moeDecodeClampedPreSharedRedo(s: mlx.mlx_stream, x: mlx.mlx_array, rb: *const Ragged, slots: mlx.mlx_array, host_slots: []const u16, scores: mlx.mlx_array, topk: c_int, out_dtype: mlx.mlx_dtype, limit: c_int, kept: Kept, bad: []const u32) anyerror!?mlx.mlx_array {
-    if (comptime trellis_call.remote) return trellis_call.call("rate_groups_moeDecodeClampedPreSharedRedo", .{ s, x, rb, slots, host_slots, scores, topk, out_dtype, limit, kept, bad });
     const geo = raggedGeometry(rb, topk);
     const ov = raggedOverrides();
     if (!kept.pre_shared or kept.down.ctx == null or kept.shared.ctx == null or bad.len == 0 or topk < 1 or limit < -128 or limit > 128 or rb.prefill_only or mlx.mlx_array_dtype(x) != .bfloat16) return null;
@@ -2168,7 +2057,6 @@ fn gatedStage(k_in: GatedFoldKey) !*const FusedStage {
 /// shared-expert gate's bf16 logit unless `sh.logit` names its bank. Null where the chain or the riders do not serve the
 /// inputs (the prepared chain, a prefill-only bank); nothing has run then.
 pub fn moeGatedSharedFolded(s: mlx.mlx_stream, x: mlx.mlx_array, rb: *const Ragged, inds: mlx.mlx_array, scores: mlx.mlx_array, dec: exl3.Decode, sh: riders.Shared, gate: ?mlx.mlx_array) anyerror!?mlx.mlx_array {
-    if (comptime trellis_call.remote) return trellis_call.call("rate_groups_moeGatedSharedFolded", .{s, x, rb, inds, scores, dec, sh, gate});
     const ov = raggedOverrides();
     if (!mlx.streamIsGpu(s) or !policy.modeAdmitsBank(.gated_rider, raggedGeometry(rb, 0), ov)) return null;
     const route = riders.Routing.of(x, inds, scores) orelse return null;
@@ -2183,7 +2071,6 @@ pub fn moeGatedSharedFolded(s: mlx.mlx_stream, x: mlx.mlx_array, rb: *const Ragg
 /// `moeGatedSharedFolded` with the shared expert's geometry given: `geo` is `riders_gated.geometry(sh, hidden, rows)`
 /// for this `sh`, hidden width and row count, read once at load. One that does not fit `x` or `sh` gives null.
 pub fn moeGatedSharedFoldedGeo(s: mlx.mlx_stream, x: mlx.mlx_array, rb: *const Ragged, inds: mlx.mlx_array, scores: mlx.mlx_array, dec: exl3.Decode, sh: riders.Shared, gate: ?mlx.mlx_array, geo: *const riders.Geometry) anyerror!?mlx.mlx_array {
-    if (comptime trellis_call.remote) return trellis_call.call("rate_groups_moeGatedSharedFoldedGeo", .{s, x, rb, inds, scores, dec, sh, gate, geo});
     const ov = raggedOverrides();
     if (!mlx.streamIsGpu(s) or !policy.modeAdmitsBank(.gated_rider, raggedGeometry(rb, 0), ov)) return null;
     const route = riders.Routing.of(x, inds, scores) orelse return null;
@@ -2367,11 +2254,9 @@ pub var prepared_force: ?bool = null;
 /// Test arm of the expert grouping: null follows the policy, 0 forces one threadgroup per slot, a bucket forces it.
 pub var group_force: ?c_int = null;
 pub fn setPreparedForce(v: ?bool) void {
-    if (comptime trellis_call.remote) return trellis_call.call("rate_groups_setPreparedForce", .{v});
     prepared_force = v;
 }
 pub fn setGroupForce(v: ?c_int) void {
-    if (comptime trellis_call.remote) return trellis_call.call("rate_groups_setGroupForce", .{v});
     group_force = v;
 }
 
@@ -2382,29 +2267,15 @@ var prepared_engaged: bool = false;
 /// every count: a dispatch costs a fixed ~10 us), then the served finish reduce, folding `shared`
 /// (with `gate`: the bf16 `sigmoid(gate) * shared`) as the uniform chain does.
 pub fn moeDecode(s: mlx.mlx_stream, x: mlx.mlx_array, rb: *const Ragged, slots: mlx.mlx_array, scores: mlx.mlx_array, topk: c_int, out_dtype: mlx.mlx_dtype, shared: ?mlx.mlx_array, gate: ?mlx.mlx_array) anyerror!mlx.mlx_array {
-    if (comptime trellis_call.remote) return trellis_call.call("rate_groups_moeDecode", .{s, x, rb, slots, scores, topk, out_dtype, shared, gate});
     return moeDecodeClamped(s, x, rb, slots, scores, topk, out_dtype, shared, gate, 0);
 }
 
 /// Per-call options for `moeDecodeClampedWith`.
-pub const DecodeOpts = struct {
-    /// Disables `9..64`-row sorted NAX routing so exact joined calls keep SIMD decode sum order.
-    routed_nax_off: bool = false,
-    /// Keep floating-point activations above DECODE_ROWS_MAX even when INT8 prefill is enabled.
-    force_bf16: bool = false,
-    /// Optional output dtype used only when the sorted NAX path fires (`null` = `out_dtype`).
-    nax_out_dtype: ?mlx.mlx_dtype = null,
-    /// Optional 4-copy hyper-connection stream expand folded into `finishSortedInverseSharedExpand` or `downFinishReduceSharedExpand` (requires `shared != null` and `gate == null`).
-    expand: ?StreamExpand = null,
-    /// Optional retention of `(down, keep_shared_f32)` for `moeDecodeClampedPreSharedRedo` on adapted streamed layers.
-    keep: ?*Kept = null,
-    keep_shared_f32: ?mlx.mlx_array = null,
-};
+pub const DecodeOpts = types.DecodeOpts;
 
 /// `moeDecode` with the SwiGLU clamped at signed `limit`: `0` unclamped, `1..128` pre-SiLU (`silu(min(g, L)) * clamp(u, -L, L)`),
 /// `-128..-1` post-SiLU (`min(silu(g), -L) * clamp(u, L, -L)`).
 pub fn moeDecodeClamped(s: mlx.mlx_stream, x: mlx.mlx_array, rb: *const Ragged, slots: mlx.mlx_array, scores: mlx.mlx_array, topk: c_int, out_dtype: mlx.mlx_dtype, shared: ?mlx.mlx_array, gate: ?mlx.mlx_array, limit: c_int) anyerror!mlx.mlx_array {
-    if (comptime trellis_call.remote) return trellis_call.call("rate_groups_moeDecodeClamped", .{s, x, rb, slots, scores, topk, out_dtype, shared, gate, limit});
     return moeDecodeClampedWith(s, x, rb, slots, scores, topk, out_dtype, shared, gate, limit, .{});
 }
 
@@ -2461,7 +2332,6 @@ pub fn sortedNaxArmFor(dp: policy.DecodePolicy, x: mlx.mlx_array, slots: mlx.mlx
 
 /// `moeDecodeClamped` with explicit per-call routed-NAX options.
 pub fn moeDecodeClampedWith(s: mlx.mlx_stream, x: mlx.mlx_array, rb: *const Ragged, slots: mlx.mlx_array, scores: mlx.mlx_array, topk: c_int, out_dtype: mlx.mlx_dtype, shared: ?mlx.mlx_array, gate: ?mlx.mlx_array, limit: c_int, opts: DecodeOpts) anyerror!mlx.mlx_array {
-    if (comptime trellis_call.remote) return trellis_call.call("rate_groups_moeDecodeClampedWith", .{s, x, rb, slots, scores, topk, out_dtype, shared, gate, limit, opts});
     if (limit < -128 or limit > 128) return error.InvalidTrellisClamp;
     if (rb.prefill_only) return error.TrellisSplitBankIsPrefillOnly;
     if (opts.expand != null and (shared == null or gate != null)) return error.BadTrellisShape;
@@ -2529,7 +2399,6 @@ pub fn moeDecodeClampedWith(s: mlx.mlx_stream, x: mlx.mlx_array, rb: *const Ragg
 
 /// `moeDecode` with post-SiLU clamped SwiGLU (`min(silu(g), limit) * clamp(u, -limit, limit)`) for positive `limit` (`1..128`).
 pub fn moeDecodePostSiluClamped(s: mlx.mlx_stream, x: mlx.mlx_array, rb: *const Ragged, slots: mlx.mlx_array, scores: mlx.mlx_array, topk: c_int, out_dtype: mlx.mlx_dtype, shared: ?mlx.mlx_array, gate: ?mlx.mlx_array, limit: c_int) anyerror!mlx.mlx_array {
-    if (comptime trellis_call.remote) return trellis_call.call("rate_groups_moeDecodePostSiluClamped", .{s, x, rb, slots, scores, topk, out_dtype, shared, gate, limit});
     return moeDecodeClampedWith(s, x, rb, slots, scores, topk, out_dtype, shared, gate, try root.signedClampLimit(.post_silu, limit), .{ .routed_nax_off = true });
 }
 
@@ -2817,7 +2686,6 @@ fn combine(s: mlx.mlx_stream, planes: []const mlx.mlx_array, sorted: mlx.mlx_arr
 /// Makes the combine kernel's pipeline for planes of `dim` columns on one row of zeros: the kernel is keyed by `dim` and
 /// the dispatch's position in a chain, never by rows, so a warm need not run a prefill chain to have it.
 pub fn warmCombine(s: mlx.mlx_stream, dim: c_int) anyerror!void {
-    if (comptime trellis_call.remote) return trellis_call.call("rate_groups_warmCombine", .{s, dim});
     var plane = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(plane);
     try mlx.check(mlx.mlx_zeros(&plane, &[_]c_int{ 1, dim }, 2, .float16, s));
@@ -2839,13 +2707,11 @@ pub const EarlyPlanes = struct {
     up: [max_groups]mlx.mlx_array = @splat(.{ .ctx = null }),
 
     pub fn deinit(self: *EarlyPlanes) void {
-        if (comptime trellis_call.remote) return trellis_call.call("rate_groups_EarlyPlanes_deinit", .{self});
         for ([_][]mlx.mlx_array{ &self.gate, &self.up }) |set| for (set) |*a| freeHandle(a);
     }
 
     /// Queues on the GPU the planes of every pool of `rb` drawn from rate group `group`, without waiting.
     pub fn start(self: *const EarlyPlanes, rb: *const Ragged, group: usize) anyerror!void {
-        if (comptime trellis_call.remote) return trellis_call.call("rate_groups_EarlyPlanes_start", .{self, rb, group});
         var pick: [2 * max_groups]mlx.mlx_array = undefined;
         var n: usize = 0;
         for (0..rb.count) |p| {
@@ -3152,38 +3018,32 @@ const GateUp = struct { gate: GroupPlanes, up: GroupPlanes };
 /// Routed SwiGLU over prefill rows `x` [rows, hidden]: the served prefill chain (token prepare, gate
 /// and up GEMMs, SwiGLU mid, down GEMM, inverse-indexed finish) with each GEMM run once per group.
 pub fn moePrefill(s: mlx.mlx_stream, x: mlx.mlx_array, rb: *const Ragged, slots: mlx.mlx_array, scores: mlx.mlx_array, topk: c_int) anyerror!mlx.mlx_array {
-    if (comptime trellis_call.remote) return trellis_call.call("rate_groups_moePrefill", .{s, x, rb, slots, scores, topk});
     return moePrefillClamped(s, x, rb, slots, scores, topk, 0);
 }
 
 /// `moePrefill` with the SwiGLU clamped at signed `limit`: `0` unclamped, `1..128` pre-SiLU, `-128..-1` post-SiLU.
 pub fn moePrefillClamped(s: mlx.mlx_stream, x: mlx.mlx_array, rb: *const Ragged, slots: mlx.mlx_array, scores: mlx.mlx_array, topk: c_int, limit: c_int) anyerror!mlx.mlx_array {
-    if (comptime trellis_call.remote) return trellis_call.call("rate_groups_moePrefillClamped", .{s, x, rb, slots, scores, topk, limit});
     return moePrefillEarly(s, x, rb, slots, scores, topk, limit, null);
 }
 
 /// `moePrefill` with post-SiLU clamped SwiGLU (`min(silu(g), limit) * clamp(u, -limit, limit)`) for positive `limit` (`1..128`).
 pub fn moePrefillPostSiluClamped(s: mlx.mlx_stream, x: mlx.mlx_array, rb: *const Ragged, slots: mlx.mlx_array, scores: mlx.mlx_array, topk: c_int, limit: c_int) anyerror!mlx.mlx_array {
-    if (comptime trellis_call.remote) return trellis_call.call("rate_groups_moePrefillPostSiluClamped", .{s, x, rb, slots, scores, topk, limit});
     return moePrefillClamped(s, x, rb, slots, scores, topk, try root.signedClampLimit(.post_silu, limit));
 }
 
 /// `moePrefillClamped`, keeping each pool's gate and up planes in `early`.
 pub fn moePrefillEarly(s: mlx.mlx_stream, x: mlx.mlx_array, rb: *const Ragged, slots: mlx.mlx_array, scores: mlx.mlx_array, topk: c_int, limit: c_int, early: ?*EarlyPlanes) anyerror!mlx.mlx_array {
-    if (comptime trellis_call.remote) return trellis_call.call("rate_groups_moePrefillEarly", .{s, x, rb, slots, scores, topk, limit, early});
     return moePrefillFrom(s, x, .{ .filled = .{ .rb = rb, .early = early } }, slots, scores, topk, limit, null);
 }
 
 /// `moePrefillEarly` returning its routed sum in `out_dtype` (the finish's reduce writes it, as the decode chain's
 /// does): f32 lets a caller that adds several routes' sums (a route split into expert groups) round once.
 pub fn moePrefillEarlyTo(s: mlx.mlx_stream, x: mlx.mlx_array, rb: *const Ragged, slots: mlx.mlx_array, scores: mlx.mlx_array, topk: c_int, limit: c_int, early: ?*EarlyPlanes, out_dtype: mlx.mlx_dtype) anyerror!mlx.mlx_array {
-    if (comptime trellis_call.remote) return trellis_call.call("rate_groups_moePrefillEarlyTo", .{s, x, rb, slots, scores, topk, limit, early, out_dtype});
     return moePrefillFrom(s, x, .{ .filled = .{ .rb = rb, .early = early } }, slots, scores, topk, limit, out_dtype);
 }
 
 /// `moePrefillEarly` with the fill read group by group (`FillStages`).
 pub fn moePrefillStaged(s: mlx.mlx_stream, x: mlx.mlx_array, slots: mlx.mlx_array, scores: mlx.mlx_array, topk: c_int, limit: c_int, stages: FillStages) anyerror!mlx.mlx_array {
-    if (comptime trellis_call.remote) return trellis_call.call("rate_groups_moePrefillStaged", .{s, x, slots, scores, topk, limit, stages});
     return moePrefillFrom(s, x, .{ .staged = stages }, slots, scores, topk, limit, null);
 }
 
@@ -3504,21 +3364,18 @@ fn sharedServed(se: SharedExpert, rb: *const Ragged) bool {
 /// of their own. Null where the layer does not apply (nothing has run then); the active decode params are the routed
 /// bank's on entry and on return.
 pub fn moePrefillClampedSharedFused(s: mlx.mlx_stream, x: mlx.mlx_array, rb: *const Ragged, slots: mlx.mlx_array, scores: mlx.mlx_array, topk: c_int, limit: c_int, se: SharedExpert) anyerror!?mlx.mlx_array {
-    if (comptime trellis_call.remote) return trellis_call.call("rate_groups_moePrefillClampedSharedFused", .{s, x, rb, slots, scores, topk, limit, se});
     return moePrefillSharedFusedEarly(s, x, rb, slots, scores, topk, limit, se, null);
 }
 
 /// `moePrefillClampedSharedFused`, keeping each pool's gate and up planes in `early` (null where the layer does not
 /// apply, with `early` untouched).
 pub fn moePrefillSharedFusedEarly(s: mlx.mlx_stream, x: mlx.mlx_array, rb: *const Ragged, slots: mlx.mlx_array, scores: mlx.mlx_array, topk: c_int, limit: c_int, se: SharedExpert, early: ?*EarlyPlanes) anyerror!?mlx.mlx_array {
-    if (comptime trellis_call.remote) return trellis_call.call("rate_groups_moePrefillSharedFusedEarly", .{s, x, rb, slots, scores, topk, limit, se, early});
     return moePrefillSharedFusedFromWith(s, x, .{ .filled = .{ .rb = rb, .early = early } }, slots, scores, topk, limit, se, false, .float32);
 }
 
 /// `moePrefillSharedFusedEarly` storing the final routed+shared sum directly as `out_dtype` (`.float32` or `.bfloat16`),
 /// bit-exact with emitting `.float32` and casting to `out_dtype`.
 pub fn moePrefillSharedFusedEarlyTo(s: mlx.mlx_stream, x: mlx.mlx_array, rb: *const Ragged, slots: mlx.mlx_array, scores: mlx.mlx_array, topk: c_int, limit: c_int, se: SharedExpert, early: ?*EarlyPlanes, out_dtype: mlx.mlx_dtype) anyerror!?mlx.mlx_array {
-    if (comptime trellis_call.remote) return trellis_call.call("rate_groups_moePrefillSharedFusedEarlyTo", .{s, x, rb, slots, scores, topk, limit, se, early, out_dtype});
     const dt: mlx.mlx_dtype = if (out_dtype == .bfloat16) .bfloat16 else .float32;
     return moePrefillSharedFusedFromWith(s, x, .{ .filled = .{ .rb = rb, .early = early } }, slots, scores, topk, limit, se, false, dt);
 }
@@ -3526,7 +3383,6 @@ pub fn moePrefillSharedFusedEarlyTo(s: mlx.mlx_stream, x: mlx.mlx_array, rb: *co
 /// `moePrefillSharedFusedEarlyTo` with the fill read group by group (`FillStages`), storing the final routed+shared
 /// sum directly as `out_dtype` (`.float32` or `.bfloat16`).
 pub fn moePrefillSharedFusedStagedTo(s: mlx.mlx_stream, x: mlx.mlx_array, slots: mlx.mlx_array, scores: mlx.mlx_array, topk: c_int, limit: c_int, se: SharedExpert, stages: FillStages, out_dtype: mlx.mlx_dtype) anyerror!?mlx.mlx_array {
-    if (comptime trellis_call.remote) return trellis_call.call("rate_groups_moePrefillSharedFusedStagedTo", .{s, x, slots, scores, topk, limit, se, stages, out_dtype});
     const dt: mlx.mlx_dtype = if (out_dtype == .bfloat16) .bfloat16 else .float32;
     return moePrefillSharedFusedFromWith(s, x, .{ .staged = stages }, slots, scores, topk, limit, se, false, dt);
 }
@@ -3805,7 +3661,6 @@ pub fn sharedPrefillSeparate(s: mlx.mlx_stream, x: mlx.mlx_array, se: SharedExpe
 
 /// `moePrefillClamped` plus `sharedPrefillSeparate` added in f32: the forward's own two-step sum, the fold's oracle.
 pub fn moePrefillClampedSharedSeparate(s: mlx.mlx_stream, x: mlx.mlx_array, rb: *const Ragged, slots: mlx.mlx_array, scores: mlx.mlx_array, topk: c_int, limit: c_int, se: SharedExpert) anyerror!mlx.mlx_array {
-    if (comptime trellis_call.remote) return trellis_call.call("rate_groups_moePrefillClampedSharedSeparate", .{s, x, rb, slots, scores, topk, limit, se});
     const routed_dec = kernels.activeDecode();
     const sy = try sharedPrefillSeparate(s, x, se, limit);
     defer _ = mlx.mlx_array_free(sy);
@@ -3820,7 +3675,6 @@ pub fn moePrefillClampedSharedSeparate(s: mlx.mlx_stream, x: mlx.mlx_array, rb: 
 }
 
 pub fn reshaped(s: mlx.mlx_stream, a: mlx.mlx_array, shape: []const c_int) anyerror!mlx.mlx_array {
-    if (comptime trellis_call.remote) return trellis_call.call("rate_groups_reshaped", .{s, a, shape});
     var out = mlx.mlx_array_new();
     errdefer _ = mlx.mlx_array_free(out);
     try mlx.check(mlx.mlx_reshape(&out, a, shape.ptr, shape.len, s));
@@ -3835,7 +3689,7 @@ pub fn cast(s: mlx.mlx_stream, a: mlx.mlx_array, dtype: mlx.mlx_dtype) !mlx.mlx_
 }
 
 test "exl3 rate groups: prefillReduceTo rejects out-of-range topk on non-fast path" {
-    const expectError = @import("test_expect.zig").expectError;
+    const expectError = sources.test_expect.expectError;
     const rb: Ragged = .{ .hidden = 128 };
     const nil: mlx.mlx_array = .{ .ctx = null };
     const downs: [DIRECT_PLANES]mlx.mlx_array = @splat(nil);

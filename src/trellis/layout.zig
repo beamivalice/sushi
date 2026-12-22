@@ -1,6 +1,7 @@
 const std = @import("std");
-const format = @import("expert_trellis.zig");
-const expectError = @import("test_expect.zig").expectError;
+const sources = @import("sushi_trellis_sources");
+const format = sources.format;
+const expectError = sources.test_expect.expectError;
 
 pub const max_groups = 32;
 /// Key prefix of the zero pad tensors a pair-major shard carries to put the next trellis on a page; they are no weight.

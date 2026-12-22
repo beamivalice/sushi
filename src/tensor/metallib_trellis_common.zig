@@ -4,12 +4,12 @@
 const std = @import("std");
 const custom = @import("metallib_custom.zig");
 const spec = @import("metallib_spec.zig");
-const trellis_mod = @import("sushi_trellis");
+const trellis_mod = @import("sushi_trellis_sources");
 const format = trellis_mod.format;
 const tables = trellis_mod.codebook_tables;
 const src_f16 = trellis_mod.kernels_source_f16;
-const kernel_src = trellis_mod.kernel_source;
-const project_rows = trellis_mod.project_rows;
+const kernel_src = trellis_mod.kernel_helpers;
+const project_rows = trellis_mod.project_rows_source;
 const Dtype = custom.Dtype;
 const KernelSpec = custom.KernelSpec;
 const ParamSpec = custom.ParamSpec;
@@ -1353,7 +1353,7 @@ pub fn foldResidentFusedSpecs(comptime list: []const KernelSpec, comptime prefil
                 fn emit(a: std.mem.Allocator, arg: usize) ![]const u8 {
                     const body = try base.source_fn.?(a, arg);
                     defer a.free(body);
-                    const patch = @import("sushi_trellis").rate_groups_kernels;
+                    const patch = trellis_mod.rate_groups_kernels;
                     return if (prefill) patch.foldResidentPrefillMid(a, body) else patch.foldResidentBody(a, body, .{
                         .down = !is_pair,
                         .pack_pair = is_pair,

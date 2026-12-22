@@ -43,12 +43,18 @@ test "exl3 PAIR1 single-rate and mixed-rate metallib headers keep vector half2 s
     try t.expect(std.mem.indexOf(u8, mixed_hdr, "return h.xz + h.yw;") != null);
     const jit_hdr = comptime exl3.kernel_source.codebookHelpers(.pair1, .w16);
     try t.expect(std.mem.indexOf(u8, jit_hdr, "return h.xz + h.yw;") != null);
+    const g2 = try exl3.kernels_source_fused.pairPreparedGroupedTextAlloc(t.allocator, 2);
+    defer t.allocator.free(g2);
+    const g2_lr = try exl3.kernels_source_fused.pairPreparedGroupedTextForAlloc(t.allocator, 2, true);
+    defer t.allocator.free(g2_lr);
+    const d2 = try exl3.kernels_source_fused.downPreparedGroupedTextAlloc(t.allocator, 2);
+    defer t.allocator.free(d2);
     for ([_][]const u8{
         exl3.kernels_source_fused.PAIR_GEMV_PREPARED_SOURCE,
         exl3.kernels_source_fused.DOWN_PREPARED_SOURCE,
-        try exl3.kernels_source_fused.pairPreparedGroupedText(2),
-        try exl3.kernels_source_fused.pairPreparedGroupedTextFor(2, true),
-        try exl3.kernels_source_fused.downPreparedGroupedText(2),
+        g2,
+        g2_lr,
+        d2,
     }) |source| {
         try t.expect(std.mem.indexOf(u8, source, "const float2 sum = fma(x, w, float2(") != null);
     }

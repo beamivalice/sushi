@@ -14,14 +14,14 @@ Index: [AGENTS.md](../AGENTS.md#docs-index). Related: [pack-format](pack-format.
 |---|---|
 | `src/expert_store.zig` | Expert layout detection from packed shapes (`.quantized_split` vs `.trellis_k4`); affine `(bits, group_size)` solved from geometry (`src/expert_quant.zig` re-exports) |
 | `src/device.zig` | Module `sushi_device`: GPU family/generation detection and silicon class (`Class`, `Profile`, `.matrix_g17`), imported by `sushi_trellis` |
-| `src/trellis/root.zig` | `sushi_trellis` public API: `parseExpertQuant`, `parseQuantBlock`, `moe`, `moeWithShared`, `moeWithGatedShared`, `moeClamped*`, `moePostSiluClamped*`, `moeRagged`, `dropHostArrays` |
-| `src/trellis/policy.zig` | Pure, host-testable dispatch policy (`SharedMode`, `Geometry`, `Overrides`, `DecodePolicy`, `UniformDecodePolicy`, `MoeI8Schedule`, `RowsMode`, `RowsGeom`, `NAX_TUNED`, `NAX_ULTRA_K5`/`K6`, `SIMD_TUNED`, `SIMD_SCALAR_TUNED`) |
+| `src/trellis/root.zig`, `client.zig`, `types.zig`, `sigs.zig`, `call.zig`, `exports.zig` | `sushi_trellis` API (`parseExpertQuant`, `parseQuantBlock`, `moe*`, `dropHostArrays`) and zero-impl `-Dunits=true` C-ABI client/export seam (`trellis.o`) |
+| `src/trellis/sources/policy.zig` | Pure, host-testable dispatch policy (`SharedMode`, `Geometry`, `Overrides`, `DecodePolicy`, `UniformDecodePolicy`, `MoeI8Schedule`, `RowsMode`, `RowsGeom`, `NAX_TUNED`, `NAX_ULTRA_K5`/`K6`, `SIMD_TUNED`, `SIMD_SCALAR_TUNED`) |
 | `src/trellis/pack.zig` | Std-only Trellis/STQ pack index helpers: tensor keys (`TRELLIS_PREFIXES`), bank completeness, tile order, `LayerGroups`, `groupedLayerSpans` |
 | `src/trellis/layout.zig` | Rate-group constants (`max_groups = 32`, `pad_prefix = "__pad__."`, `page = 16384`), `Name`, `Layout`, `tileMajor` / `tileMajorInverse` |
-| `src/trellis/codebook_tables.zig` | STQ named codebook tables (`pair1-w16-v1`, `spec1-w15`, `spec1-w16`, `std1`), pinned digests, `resolve` and refusals |
-| `src/trellis/expert_trellis.zig` | Host reference decoders (MUL1, MCG, alpha, STD1, SPEC1, PAIR1), `Rate`, `Window`, `TileOrder`, `Decode`, fixtures |
-| `src/trellis/host_side.zig`, `side_cache.zig` | Module-side host bridge (1 side for `gen-metallib`, 2 for Cooler/test) and per-side GPU/host cache (`dropAll`) |
-| `src/trellis/kernels_source_{f16,i8,fused}.zig` | Pure Metal source leaves (zero `tensor_host`, policy, or arch imports, enforced by `scripts/lint/trellis_layer_import.zig`): F16 GEMM + prep/mid/reduce (`_f16`), INT8 NAX GEMM + Hadamard-to-INT8 (`_i8`), fused/grouped/lane decode (`_fused`) |
+| `src/trellis/sources/codebook_tables.zig` | STQ named codebook tables (`pair1-w16-v1`, `spec1-w15`, `spec1-w16`, `std1`), pinned digests, `resolve` and refusals |
+| `src/trellis/sources/expert_trellis.zig` | Host reference decoders (MUL1, MCG, alpha, STD1, SPEC1, PAIR1), `Rate`, `Window`, `TileOrder`, `Decode`, fixtures |
+| `src/trellis/host_side.zig`, `side_cache.zig` | Module-side host bridge (2 sides for Cooler/test) and per-side GPU/host cache (`dropAll`) |
+| `src/trellis/sources/` (`kernels_source_{f16,i8,fused}.zig`, `rate_groups_kernels.zig`, `project_rows_source.zig`, `*_source.zig`, `moe_i8.zig`, `kernel_helpers.zig`) | Zero-host `sushi_trellis_sources` module (zero `tensor_host` or arch imports, enforced by `scripts/lint/trellis_layer_import.zig`): F16/INT8/fused MSL sources, rate-group & dense-row templates, imported directly by `gen-metallib`, `metallib_resolve.o`, and `litegpu` |
 | `src/trellis/moe_i8_{bm32,bn64,bn128}.zig` | INT8 NAX routed MoE kernel schedules (`BM=32 BN=64`, `BM=64 BN=64`, `BM=16 BN=128`) |
 | `src/trellis/kernel_source.zig` | Kernel source assembly: codebook/decode helpers, built-kernel slot table, `CfgCache` |
 | `src/trellis/expert_trellis_kernels.zig`, `*_test.zig` | Host dispatch, PSO caches, NAX probes, prefill GEMM (NAX FP16/INT8, simdmat, scalar), uniform decode chains (`moeSwigluFused`), parity tests |
@@ -35,17 +35,15 @@ Index: [AGENTS.md](../AGENTS.md#docs-index). Related: [pack-format](pack-format.
 | `src/trellis_ubench/` | `sushi_trellis_ubench` module (`ubench.zig`, `bench_util.zig`) run by `sushi-ubench` |
 | `src/expert_bf16_kernels.zig` | BF16 selected-expert kernels (`gateUpSwiglu`, `downReduce`) for unquantized checkpoints |
 
-**Module boundary:** `src/trellis` is the standalone `sushi_trellis` module; every Sushi root (`src/main.zig`,
-`src/engine_dylib.zig`, `src/bento_host.zig`, `src/metallib_trellis_host.zig`, `src/tests.zig`) reaches it via a
-`tensor_host` import exposing `pub const tensor`, `log`, and `io_util`. It never imports Sushi files by path.
+**Module boundary:** `src/trellis` is the standalone `sushi_trellis` module (`src/trellis/root.zig` in monolithic/test/`trellis.o` builds; zero-impl `src/trellis/client.zig` in `-Dunits=true` caller units), while `src/trellis/sources/root.zig` is the zero-host `sushi_trellis_sources` module consumed directly by `gen-metallib`, `metallib_resolve.o`, and `litegpu`. Every Sushi runtime root (`src/main.zig`, `src/engine_dylib.zig`, `src/bento_host.zig`, `src/trellis_unit_host.zig`, `src/tests.zig`) reaches `sushi_trellis` via a `tensor_host` import exposing `pub const tensor`, `log`, and `io_util`. It never imports Sushi files by path.
 Tests build per area of `trellis_test_bins` in `build/test_plan.zig` (`test-trellis-experts` split into 4 steps,
 `test-trellis-trunk`, `test-trellis-format`) plus the pure-host `test-trellis-policy-host` step in `build.zig`. The NAX
 compile-probe regression test deliberately latches dispatch off before probing the real kernel so a prior SIMD fallback
 cannot mask a broken NAX kernel.
 
-## Unified policy core (`src/trellis/policy.zig`)
+## Unified policy core (`src/trellis/sources/policy.zig`)
 
-Every Trellis MoE, shared-expert, and dense-rows dispatch decision lives in pure, host-testable `src/trellis/policy.zig`
+Every Trellis MoE, shared-expert, and dense-rows dispatch decision lives in pure, host-testable `src/trellis/sources/policy.zig`
 (re-exported as `sushi_trellis.policy`, tested on host tier). Callers resolve their arm strictly from tensor `Geometry`,
 `SharedMode` (`.none`, `.ungated_fused`, `.gated_rider`), row/slot counts, `device.Profile`, and explicit `Overrides`
 — never by architecture name.

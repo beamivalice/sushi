@@ -1,15 +1,16 @@
 //! EXL3 multi-row SIMD, SMAT, and NAX projection launchers, column slices, counted/pending/thru/dyn/RoPE paths.
 const std = @import("std");
-const trellis_call = @import("call.zig");
+const types = @import("types.zig");
 const device = @import("sushi_device");
-const policy = @import("policy.zig");
-const exl3 = @import("expert_trellis.zig");
+const sources = @import("sushi_trellis_sources");
+const policy = sources.policy;
+const exl3 = sources.format;
 const kernel_src = @import("kernel_source.zig");
 const mlx = @import("tensor_host").tensor;
 const host_side = @import("host_side.zig");
 const kernels = @import("expert_trellis_kernels.zig");
-const src_f16 = @import("kernels_source_f16.zig");
-const src = @import("project_rows_source.zig");
+const src_f16 = sources.kernels_source_f16;
+const src = sources.project_rows_source;
 const finish = @import("project_rows_finish.zig");
 const row32_i8 = @import("project_rows_i8.zig");
 const facade = @import("project_rows.zig");
@@ -276,16 +277,7 @@ pub fn countedRowsMax(c: Counted) c_int {
 }
 
 /// What a counted launch's finisher leaves (`launchRowsCounted`).
-pub const Counted = union(enum) {
-    /// f32 rows of each output's bf16 rounding, as `rows_finish_thru` stores them.
-    thru,
-    /// bf16 rows, as `rows_finish` stores the same launch's over the rows cast to bf16.
-    stored,
-    /// exact unrounded f32 rows from bf16 inputs (`Mode.out_f32`), as `rows_finish` stores them for f32 inputs.
-    f32_out,
-    /// `thru`'s rows rms-normed over `Norm.w` (the whole row), as `rows_finish_rms_thru` leaves them.
-    normed: Norm,
-};
+pub const Counted = types.Counted;
 
 /// Maximum rows served by direct-BF16 counted kernels (`X = .bfloat16`, `ROW_CAP = 4` in `sushi.metallib`).
 pub const COUNTED_BF16_ROWS_MAX: c_int = 4;
@@ -364,11 +356,7 @@ fn countedCfg(key: CountedKey, l: RowsLaunch, g: RowsGeom, fin_dt: mlx.mlx_dtype
 }
 
 /// Process-lifetime pinned counted configs for one-bank BF16 decode launches (`Geo.Row`), never evicted.
-pub const PinnedCounted = struct {
-    stored_cfg: ?mlx.mlx_fast_metal_kernel_config = null,
-    f32_cfg: ?mlx.mlx_fast_metal_kernel_config = null,
-    blocks: usize = 0,
-};
+pub const PinnedCounted = types.PinnedCounted;
 
 var pinned_counted: std.ArrayList(struct { key: CountedKey, cfg: mlx.mlx_fast_metal_kernel_config }) = .empty;
 
@@ -526,7 +514,6 @@ pub fn launchRowsPair(s: mlx.mlx_stream, x: mlx.mlx_array, a: [3]mlx.mlx_array, 
 }
 
 pub fn rowsKernel(g: RowsGeom) anyerror!mlx.mlx_fast_metal_kernel {
-    if (comptime trellis_call.remote) return trellis_call.call("project_rows_dispatch_rowsKernel", .{g});
     return rowsKernelFor(g, kernels.activeDecode());
 }
 
@@ -651,7 +638,6 @@ pub fn tryCountedBf16(s: mlx.mlx_stream, x: mlx.mlx_array, trellis: mlx.mlx_arra
 /// numbers, each weight decoded once for all rows. Returns `[rows, out]` in x's dtype, rounded once from the f32 sum. A bank `[G, in/16, out/16, n]` takes
 /// `x` `[G * rows, in]`, group g's rows contiguous, `suh [G, in]` and `svh [G, out]`, and returns `[G * rows, out]`.
 pub fn projectRows(s: mlx.mlx_stream, x: mlx.mlx_array, trellis: mlx.mlx_array, suh: mlx.mlx_array, svh: mlx.mlx_array, mode: Mode) anyerror!mlx.mlx_array {
-    if (comptime trellis_call.remote) return trellis_call.call("project_rows_dispatch_projectRows", .{s, x, trellis, suh, svh, mode});
     const xs = mlx.getShape(x);
     const ts = mlx.getShape(trellis);
     if (xs.len != 2 or ts.len < 3) return error.BadTrellisShape;
@@ -797,7 +783,6 @@ pub fn projectRowsSegmented(s: mlx.mlx_stream, x: mlx.mlx_array, trellis: mlx.ml
 }
 
 pub fn projectRowsWith(s: mlx.mlx_stream, x: mlx.mlx_array, trellis: mlx.mlx_array, suh: mlx.mlx_array, svh: mlx.mlx_array, g: RowsGeom, kernel: mlx.mlx_fast_metal_kernel, seg_bounds: ?[3]c_int) anyerror!mlx.mlx_array {
-    if (comptime trellis_call.remote) return trellis_call.call("project_rows_dispatch_projectRowsWith", .{s, x, trellis, suh, svh, g, kernel, seg_bounds});
     return projectRowsKernel(s, x, trellis, suh, svh, g, kernel, seg_bounds, false, false, false);
 }
 
@@ -845,7 +830,7 @@ pub fn projectRowsKernel(s: mlx.mlx_stream, x: mlx.mlx_array, trellis: mlx.mlx_a
 
 /// The configs of a launch, kept for good so a call looks neither up: the kernel's and, when its k split needs a
 /// finish, the finish kernel's.
-pub const PinnedCfg = struct { cfg: mlx.mlx_fast_metal_kernel_config, finish: ?mlx.mlx_fast_metal_kernel_config };
+pub const PinnedCfg = types.PinnedCfg;
 
 var pinned: std.ArrayList(struct { key: RowsKey, cfgs: PinnedCfg }) = .empty;
 

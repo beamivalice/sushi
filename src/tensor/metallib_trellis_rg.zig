@@ -5,11 +5,11 @@
 const std = @import("std");
 const custom = @import("metallib_custom.zig");
 const common = @import("metallib_trellis_common.zig");
-const trellis_mod = @import("sushi_trellis");
+const trellis_mod = @import("sushi_trellis_sources");
 const src_f16 = trellis_mod.kernels_source_f16;
 const src_fused = trellis_mod.kernels_source_fused;
 const rg_kernels = trellis_mod.rate_groups_kernels;
-const project_rows = trellis_mod.project_rows;
+const project_rows = trellis_mod.project_rows_source;
 const shared_trellis = trellis_mod.shared_trellis;
 const riders_gated = trellis_mod.riders_gated;
 const KernelSpec = custom.KernelSpec;
@@ -61,36 +61,28 @@ fn buildMixedRateBody(a: std.mem.Allocator, kind: common.RgKind, group: u32, com
     const split_proj = (kind == .pair_prepared or kind == .pair_split);
     const rates: []const i32 = &common.served_scalar_rates;
 
-    const raw_base: []const u8 = if (group > 0) switch (kind) {
+    const base_str: []const u8 = if (group > 0) switch (kind) {
         .pair_prepared => switch (group) {
-            2 => comptime blk: {
-                const s = if (snax) src_fused.pairPreparedGroupedSnaxSource(2) else if (lowreg) src_fused.pairPreparedGroupedLowRegSource(2) else src_fused.pairPreparedGroupedSource(2);
-                break :blk if (nsg) src_fused.withNsg(s) else s;
-            },
-            4 => comptime blk: {
-                const s = if (snax) src_fused.pairPreparedGroupedSnaxSource(4) else src_fused.pairPreparedGroupedSource(4);
-                break :blk if (nsg) src_fused.withNsg(s) else s;
-            },
+            2 => if (snax) try src_fused.pairPreparedGroupedSnaxSourceAlloc(a, 2) else if (lowreg) try src_fused.pairPreparedGroupedLowRegSourceAlloc(a, 2) else try src_fused.pairPreparedGroupedSourceAlloc(a, 2),
+            4 => if (snax) try src_fused.pairPreparedGroupedSnaxSourceAlloc(a, 4) else try src_fused.pairPreparedGroupedSourceAlloc(a, 4),
             else => unreachable,
         },
         .down_prepared => switch (group) {
-            2 => comptime blk: {
-                const s = if (snax) src_fused.downGroupedSnaxSource(2) else src_fused.downGroupedSource(2);
-                break :blk if (nsg) src_fused.withNsg(s) else s;
-            },
-            4 => comptime blk: {
-                const s = if (snax) src_fused.downGroupedSnaxSource(4) else src_fused.downGroupedSource(4);
-                break :blk if (nsg) src_fused.withNsg(s) else s;
-            },
+            2 => if (snax) try src_fused.downGroupedSnaxSourceAlloc(a, 2) else try src_fused.downGroupedSourceAlloc(a, 2),
+            4 => if (snax) try src_fused.downGroupedSnaxSourceAlloc(a, 4) else try src_fused.downGroupedSourceAlloc(a, 4),
             else => unreachable,
         },
         else => unreachable,
     } else switch (kind) {
         .pair, .pair_split => src_fused.PAIR_GEMV_SOURCE,
         .down => src_fused.DOWN_FUSED_SOURCE,
-        .pair_prepared => comptime if (nsg) src_fused.withNsg(src_fused.PAIR_GEMV_PREPARED_SOURCE) else src_fused.PAIR_GEMV_PREPARED_SOURCE,
-        .down_prepared => comptime if (nsg) src_fused.withNsg(src_fused.DOWN_PREPARED_SOURCE) else src_fused.DOWN_PREPARED_SOURCE,
+        .pair_prepared => src_fused.PAIR_GEMV_PREPARED_SOURCE,
+        .down_prepared => src_fused.DOWN_PREPARED_SOURCE,
     };
+    const raw_base: []const u8 = if (nsg and (group > 0 or kind == .pair_prepared or kind == .down_prepared))
+        try src_fused.withNsgAlloc(a, base_str)
+    else
+        base_str;
 
     var pre_clean: []const u8 = raw_base;
     if (kind == .pair_split) {

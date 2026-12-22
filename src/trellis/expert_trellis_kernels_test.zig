@@ -4,15 +4,16 @@ const mlx = @import("tensor_host").tensor;
 const host_side = @import("host_side.zig");
 const side_cache = @import("side_cache.zig");
 const device = @import("sushi_device");
-const exl3 = @import("expert_trellis.zig");
-const codebook_tables = @import("codebook_tables.zig");
+const sources = @import("sushi_trellis_sources");
+const exl3 = sources.format;
+const codebook_tables = sources.codebook_tables;
 const kernel_src = @import("kernel_source.zig");
 const sorted_windows = @import("sorted_windows.zig");
 const kernels = @import("expert_trellis_kernels.zig");
 const project_rows = @import("project_rows.zig");
-const src_f16 = @import("kernels_source_f16.zig");
-const src_fused = @import("kernels_source_fused.zig");
-const expectError = @import("test_expect.zig").expectError;
+const src_f16 = sources.kernels_source_f16;
+const src_fused = sources.kernels_source_fused;
+const expectError = sources.test_expect.expectError;
 
 test "exl3 packedRate reads n from the last dim and refuses outside K1..K8" {
     const t = std.testing;
@@ -6279,7 +6280,7 @@ fn runRow32AblationF32(
     rate_n: u32,
     nsplit: c_int,
 ) ![]f32 {
-    const src_i8 = @import("kernels_source_i8.zig");
+    const src_i8 = sources.kernels_source_i8;
     const fold: c_int = if (nsplit == 1) 1 else 0;
     const hdr = try kernel_src.codebookHeader(alloc, dec, false, "#include <metal_stdlib>\nusing namespace metal;\nusing bfloat16_t = bfloat;\n", project_rows.ROWS_NAX_FRAGS);
     defer alloc.free(hdr);
@@ -8081,7 +8082,7 @@ test "exl3 PAIR1 NAX 3-tier parity: BM=16 BN=128, BM=32 BN=64, 8-SG 64x64, and B
 
         for ([_]bool{ false, true }) |yx| {
             kernels.prefill_fast_override = yx;
-            for ([_]@import("policy.zig").MoeI8Schedule{ .bm16_bn128, .bm32_bn64, .bm64_bn64_8sg }) |sched| {
+            for ([_]sources.policy.MoeI8Schedule{ .bm16_bn128, .bm32_bn64, .bm64_bn64_8sg }) |sched| {
                 var tab = ref_tab;
                 tab.moe_i8_schedule = sched;
                 const got = try kernels.residentGemmSorted(s, x_m, xs_m, tr_m, eids_m, 64, tab, order, view_slice, null);
@@ -8095,12 +8096,19 @@ test "exl3 PAIR1 NAX 3-tier parity: BM=16 BN=128, BM=32 BN=64, 8-SG 64x64, and B
 test "exl3 PAIR1 prepared GEMV keeps adjacent half sums and paired float FMAs" {
     const header = comptime kernel_src.codebookHelpers(.pair1, .w16);
     try std.testing.expect(std.mem.indexOf(u8, header, "return h.xz + h.yw;") != null);
+    const a = std.testing.allocator;
+    const g2 = try src_fused.pairPreparedGroupedTextAlloc(a, 2);
+    defer a.free(g2);
+    const g2_lr = try src_fused.pairPreparedGroupedTextForAlloc(a, 2, true);
+    defer a.free(g2_lr);
+    const d2 = try src_fused.downPreparedGroupedTextAlloc(a, 2);
+    defer a.free(d2);
     for ([_][]const u8{
         src_fused.PAIR_GEMV_PREPARED_SOURCE,
         src_fused.DOWN_PREPARED_SOURCE,
-        try src_fused.pairPreparedGroupedText(2),
-        try src_fused.pairPreparedGroupedTextFor(2, true),
-        try src_fused.downPreparedGroupedText(2),
+        g2,
+        g2_lr,
+        d2,
     }) |source| {
         try std.testing.expect(std.mem.indexOf(u8, source, "const float2 sum = fma(x, w, float2(") != null);
     }
@@ -8149,7 +8157,7 @@ test "splithunt2: GEMM_NAX_I8_SOURCE must write ODIM%4!=0 remainder columns inst
     // `uint(ODIM) - (col + 16u) >= 4u` with NO scalar tail fallback (unlike nax_i8_store16 & nax_store).
     // With foldResidentGemm (OT_STRIDE=2, OT_LO=0) and ODIM=17, col 16 is valid (< 17) with tail=1 < 4,
     // so GEMM_NAX_I8_SOURCE leaves col 16 untouched (stale canary 7.0 instead of the computed dot product)!
-    const src_i8 = @import("kernels_source_i8.zig");
+    const src_i8 = sources.kernels_source_i8;
     const folded = comptime src_f16.foldResidentGemm(src_i8.GEMM_NAX_I8_SOURCE, false);
     const idim: usize = 128;
     const odim: usize = 17;

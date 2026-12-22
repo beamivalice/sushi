@@ -4,14 +4,15 @@
 //! separate chain; the finish reduce still adds the shared expert first, as `moeClampedWithShared` does.
 const std = @import("std");
 const mlx = @import("tensor_host").tensor;
-const exl3 = @import("expert_trellis.zig");
+const sources = @import("sushi_trellis_sources");
+const exl3 = sources.format;
 const kernels = @import("expert_trellis_kernels.zig");
-const src_fused = @import("kernels_source_fused.zig");
+const src_fused = sources.kernels_source_fused;
 const rate_groups = @import("rate_groups.zig");
-const codebook_tables = @import("codebook_tables.zig");
+const codebook_tables = sources.codebook_tables;
 const fuse = @import("fuse.zig");
 const group2 = @import("coop_rows2.zig");
-const root = @import("root.zig");
+const root = @import("types.zig");
 
 pub const Affine = struct { weight: mlx.mlx_array, scales: mlx.mlx_array, biases: mlx.mlx_array };
 

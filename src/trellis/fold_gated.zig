@@ -3,17 +3,17 @@
 //! the finish reduce, so a layer's shared gate/up, SwiGLU, down, gate logit, pair, down, reduce and sigmoid tail
 //! become three launches. Every part keeps its own statements, so the output is the bytes of the separate chain.
 const std = @import("std");
-const trellis_call = @import("call.zig");
 const mlx = @import("tensor_host").tensor;
-const exl3 = @import("expert_trellis.zig");
+const sources = @import("sushi_trellis_sources");
+const exl3 = sources.format;
 const kernels = @import("expert_trellis_kernels.zig");
-const src_fused = @import("kernels_source_fused.zig");
+const src_fused = sources.kernels_source_fused;
 const rate_groups = @import("rate_groups.zig");
-const codebook_tables = @import("codebook_tables.zig");
+const codebook_tables = sources.codebook_tables;
 const fuse = @import("fuse.zig");
 const riders = @import("riders_gated.zig");
 const shared_trellis = @import("shared_trellis.zig");
-const root = @import("root.zig");
+const types = @import("types.zig");
 
 const Stage = enum { pair, down, down_prepared };
 
@@ -46,11 +46,9 @@ var folded_layers: usize = 0;
 var folded_launches: usize = 0;
 /// Layers run folded, and the GPU launches they issued; test seams.
 pub fn foldedCount() usize {
-    if (comptime trellis_call.remote) return trellis_call.call("fold_gated_foldedCount", .{});
     return folded_layers;
 }
 pub fn launchCount() usize {
-    if (comptime trellis_call.remote) return trellis_call.call("fold_gated_launchCount", .{});
     return folded_launches;
 }
 
@@ -139,8 +137,7 @@ fn get(v: mlx.mlx_vector_array, i: usize) !mlx.mlx_array {
 /// routed chain's launches, for one to sixteen rows of `x` [1, rows, hidden]: bf16, in `x`'s shape. `gate` [rows] is the
 /// shared-expert gate's bf16 logit unless `sh.logit` names its bank. Null where the chain or the riders do not serve
 /// the inputs; nothing has run then.
-pub fn moeGatedSharedFolded(s: mlx.mlx_stream, x: mlx.mlx_array, bank: root.Bank, inds: mlx.mlx_array, scores: mlx.mlx_array, dec: exl3.Decode, sh: riders.Shared, gate: ?mlx.mlx_array) anyerror!?mlx.mlx_array {
-    if (comptime trellis_call.remote) return trellis_call.call("fold_gated_moeGatedSharedFolded", .{s, x, bank, inds, scores, dec, sh, gate});
+pub fn moeGatedSharedFolded(s: mlx.mlx_stream, x: mlx.mlx_array, bank: types.Bank, inds: mlx.mlx_array, scores: mlx.mlx_array, dec: exl3.Decode, sh: riders.Shared, gate: ?mlx.mlx_array) anyerror!?mlx.mlx_array {
     if (!mlx.streamIsGpu(s)) return null;
     const route = riders.Routing.of(x, inds, scores) orelse return null;
     const hidden = mlx.getShape(x)[2];
@@ -149,28 +146,14 @@ pub fn moeGatedSharedFolded(s: mlx.mlx_stream, x: mlx.mlx_array, bank: root.Bank
 }
 
 /// A one-bank routed layer's launch shape, read and checked once (`bankShape`).
-pub const BankShape = struct { hidden: c_int, inter: c_int, n: u32, down_n: u32 };
+pub const BankShape = types.BankShape;
 
 /// The shape the fold launches `bank` at for `hidden`-wide rows, or null where the fold does not serve it.
-pub fn bankShape(bank: root.Bank, hidden: c_int) ?BankShape {
-    const gs = mlx.getShape(bank.gate.trellis);
-    const us = mlx.getShape(bank.up.trellis);
-    const ds = mlx.getShape(bank.down.trellis);
-    if (hidden <= 0 or @mod(hidden, 128) != 0 or gs.len != 4 or us.len != 4 or ds.len != 4 or gs[2] <= 0 or gs[2] > std.math.maxInt(c_int) / 16) return null;
-    const inter = gs[2] * 16;
-    root.validateClampedProjection(bank.gate, gs[0], hidden, inter) catch return null;
-    root.validateClampedProjection(bank.up, gs[0], hidden, inter) catch return null;
-    root.validateClampedProjection(bank.down, gs[0], inter, hidden) catch return null;
-    if (gs[3] != us[3]) return null;
-    const rate = exl3.kFromPackedDim(@intCast(gs[3])) orelse return null;
-    const down_rate = exl3.kFromPackedDim(@intCast(ds[3])) orelse return null;
-    return .{ .hidden = hidden, .inter = inter, .n = rate.n, .down_n = down_rate.n };
-}
+pub const bankShape = types.bankShape;
 
 /// `moeGatedSharedFolded` with the shared expert's geometry given: `geo` is `riders_gated.geometry(sh, hidden, rows)`
 /// for this `sh`, hidden width and row count, read once at load. One that does not fit `x` or `sh` gives null.
-pub fn moeGatedSharedFoldedGeo(s: mlx.mlx_stream, x: mlx.mlx_array, bank: root.Bank, inds: mlx.mlx_array, scores: mlx.mlx_array, dec: exl3.Decode, sh: riders.Shared, gate: ?mlx.mlx_array, geo: *const riders.Geometry) anyerror!?mlx.mlx_array {
-    if (comptime trellis_call.remote) return trellis_call.call("fold_gated_moeGatedSharedFoldedGeo", .{s, x, bank, inds, scores, dec, sh, gate, geo});
+pub fn moeGatedSharedFoldedGeo(s: mlx.mlx_stream, x: mlx.mlx_array, bank: types.Bank, inds: mlx.mlx_array, scores: mlx.mlx_array, dec: exl3.Decode, sh: riders.Shared, gate: ?mlx.mlx_array, geo: *const riders.Geometry) anyerror!?mlx.mlx_array {
     if (!mlx.streamIsGpu(s)) return null;
     const route = riders.Routing.of(x, inds, scores) orelse return null;
     if (!riders.geometryFits(geo.*, sh)) return null;
@@ -179,15 +162,14 @@ pub fn moeGatedSharedFoldedGeo(s: mlx.mlx_stream, x: mlx.mlx_array, bank: root.B
 
 /// `moeGatedSharedFoldedGeo` with the routed bank's shape given too: `shape` is `bankShape(bank, hidden)` for these
 /// arrays, read once at load.
-pub fn moeGatedSharedFoldedBound(s: mlx.mlx_stream, x: mlx.mlx_array, bank: root.Bank, shape: *const BankShape, inds: mlx.mlx_array, scores: mlx.mlx_array, dec: exl3.Decode, sh: riders.Shared, gate: ?mlx.mlx_array, geo: *const riders.Geometry) anyerror!?mlx.mlx_array {
-    if (comptime trellis_call.remote) return trellis_call.call("fold_gated_moeGatedSharedFoldedBound", .{s, x, bank, shape, inds, scores, dec, sh, gate, geo});
+pub fn moeGatedSharedFoldedBound(s: mlx.mlx_stream, x: mlx.mlx_array, bank: types.Bank, shape: *const BankShape, inds: mlx.mlx_array, scores: mlx.mlx_array, dec: exl3.Decode, sh: riders.Shared, gate: ?mlx.mlx_array, geo: *const riders.Geometry) anyerror!?mlx.mlx_array {
     if (!mlx.streamIsGpu(s)) return null;
     const route = riders.Routing.of(x, inds, scores) orelse return null;
     if (!riders.geometryFits(geo.*, sh)) return null;
     return fold(s, x, bank, shape.*, inds, scores, dec, sh, gate, route, geo.*);
 }
 
-fn fold(s: mlx.mlx_stream, x: mlx.mlx_array, bank: root.Bank, shape: BankShape, inds: mlx.mlx_array, scores: mlx.mlx_array, dec: exl3.Decode, sh: riders.Shared, gate: ?mlx.mlx_array, route: riders.Routing, geo: riders.Geometry) !?mlx.mlx_array {
+fn fold(s: mlx.mlx_stream, x: mlx.mlx_array, bank: types.Bank, shape: BankShape, inds: mlx.mlx_array, scores: mlx.mlx_array, dec: exl3.Decode, sh: riders.Shared, gate: ?mlx.mlx_array, route: riders.Routing, geo: riders.Geometry) !?mlx.mlx_array {
     const rows = route.rows;
     const topk = route.topk;
     const hidden = mlx.getShape(x)[2];

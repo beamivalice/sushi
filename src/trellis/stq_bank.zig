@@ -7,27 +7,23 @@
 //! - `EmbedGather` host LRU decoded 128-id block gather with full shape validation AND exact
 //!   `+ @sizeOf(Blocks)` cache byte accounting
 const std = @import("std");
-const trellis_call = @import("call.zig");
 const builtin = @import("builtin");
 const mlx = @import("tensor_host").tensor;
 const host_side = @import("host_side.zig");
-const format = @import("expert_trellis.zig");
+const format = @import("sushi_trellis_sources").format;
 const kernels = @import("expert_trellis_kernels.zig");
 const project_rows = @import("project_rows.zig");
 const linear = @import("linear.zig");
 const trunk = @import("trunk.zig");
 const trunk_gemm = @import("trunk_gemm.zig");
 const rate_groups = @import("rate_groups.zig");
-const root = @import("root.zig");
+const types = @import("types.zig");
+const root = types;
 const Arr = mlx.mlx_array;
 
 /// What an STQ pack's `config.json` stamps: how its trunk banks and routed experts decode, and whether its codes are
 /// synthetic (`--synthetic-codes`: the format is real, the weights are not). A BF16 checkpoint has neither block.
-pub const Quant = struct {
-    trunk: ?format.Decode = null,
-    expert: ?format.Decode = null,
-    synthetic: bool = false,
-};
+pub const Quant = types.StqQuant;
 
 /// Parses a single STQ quant block (`trunk_quant` or `expert_quant`). Refuses non-tabled (EXL3) codebooks.
 pub fn stqDecode(block: std.json.Value) !format.Decode {
@@ -63,45 +59,16 @@ pub fn readQuant(io: std.Io, gpa: std.mem.Allocator, dir: []const u8) !Quant {
 }
 
 /// A one-bank trellis linear: `w` U16 `[1, in/16, out/16, n]`, `suh` F16 `[1, in]`, `svh` F16 `[1, out]`.
-pub const Bank = struct {
-    w: Arr,
-    suh: Arr,
-    svh: Arr,
-    dec: format.Decode,
-
-    pub fn inDim(self: Bank) c_int {
-        return mlx.getShape(self.w)[1] * 16;
-    }
-
-    pub fn outDim(self: Bank) c_int {
-        return mlx.getShape(self.w)[2] * 16;
-    }
-};
+pub const Bank = types.StqBank;
 
 /// A trunk linear `[out, in]`: stored dense weight (BF16 in the release) or STQ trellis bank (`stq`).
-pub const Lin = struct {
-    w: Arr = .{ .ctx = null },
-    stq: ?Bank = null,
-
-    pub fn dense(w: Arr) Lin {
-        return .{ .w = w };
-    }
-};
+pub const Lin = types.StqLin;
 
 /// Cap on a trunk bank decoded to f16 for one wide forward (128 MiB of f16).
 pub const decoded_max_weights: usize = 1 << 26;
 
 /// Policy knobs for `apply` and `applyStored`, preserving arch-specific joined-row and output-precision contracts.
-pub const ApplyOpts = struct {
-    joined_rows_max: c_int,
-    lm_head_nax: bool = false,
-    i8_row32: bool = true,
-    /// When true, `17..32`-row joined projections round input through BF16 into FP32 so `projectRowsI8` writes FP32
-    /// directly without BF16 output quantization; when false, `projectRowsI8` writes BF16 and widens to FP32.
-    row32_f32_out: bool = false,
-    /// When true, `applyWideDecoded` defers to int8 NAX prefill whenever `bankInt8Serves(b)` holds.
-    wide_decoded_skip_i8: bool = false,
-};
+pub const ApplyOpts = types.ApplyOpts;
 
 fn isEngineStream(s: mlx.mlx_stream) bool {
     return if (comptime @hasDecl(mlx, "engine")) mlx.engine.isStream(s) else false;
@@ -133,7 +100,6 @@ fn asDtype(s: mlx.mlx_stream, x: Arr, dt: mlx.mlx_dtype) !DtypeView {
 /// Whether a wide chunk's rows through the bank can take `applyInner`: past the multi-row arms, as wide as the bank,
 /// its output in whole 128-column tiles.
 pub fn wideInnerApplies(x: Arr, b: Bank, joined_rows_max: c_int) bool {
-    if (comptime trellis_call.remote) return trellis_call.call("stq_bank_wideInnerApplies", .{x, b, joined_rows_max});
     const sh = mlx.getShape(x);
     return linear.force_arm == null and sh.len == 2 and sh[0] > @max(joined_rows_max, project_rows.PROJECT_ROWS_MAX) and
         sh[1] == b.inDim() and @rem(b.outDim(), 128) == 0;
@@ -141,7 +107,6 @@ pub fn wideInnerApplies(x: Arr, b: Bank, joined_rows_max: c_int) bool {
 
 /// Whether zero-middleman `int8 x int8` NAX prefill serves `b`.
 pub fn bankInt8Serves(b: Bank) bool {
-    if (comptime trellis_call.remote) return trellis_call.call("stq_bank_bankInt8Serves", .{b});
     const sh = mlx.getShape(b.w);
     if (sh.len != 4 or @rem(b.inDim(), 128) != 0) return false;
     const rate = kernels.packedRate(sh[3]) catch return false;
@@ -155,7 +120,6 @@ fn joinedWide(x: Arr, joined_rows_max: c_int) bool {
 }
 
 pub fn joinedRow32(x: Arr, joined_rows_max: c_int) bool {
-    if (comptime trellis_call.remote) return trellis_call.call("stq_bank_joinedRow32", .{x, joined_rows_max});
     const sh = mlx.getShape(x);
     if (sh.len != 2) return false;
     return sh[0] > project_rows.ROWS_NAX_BF16_MAX and sh[0] <= joined_rows_max;
@@ -165,7 +129,6 @@ pub fn joinedRow32(x: Arr, joined_rows_max: c_int) bool {
 /// multiplied where that serves, in the sorted GEMM's K order (the fused arm where MLX would split K), else the sorted
 /// GEMM. Caller owns the returned array.
 pub fn applyPreparedInner(s: mlx.mlx_stream, prepared: Arr, b: Bank) anyerror!Arr {
-    if (comptime trellis_call.remote) return trellis_call.call("stq_bank_applyPreparedInner", .{s, prepared, b});
     const sh = mlx.getShape(prepared);
     const rows = sh[0];
     const in = sh[1];
@@ -200,7 +163,6 @@ pub fn applyPreparedInner(s: mlx.mlx_stream, prepared: Arr, b: Bank) anyerror!Ar
 
 /// `applyPreparedInner` of `x` prepared for the bank. Caller owns the returned array.
 pub fn applyInner(s: mlx.mlx_stream, x: Arr, b: Bank) anyerror!Arr {
-    if (comptime trellis_call.remote) return trellis_call.call("stq_bank_applyInner", .{s, x, b});
     try b.dec.requireTable();
     kernels.setDecodeParams(b.dec);
     const xb = try asDtype(s, x, .bfloat16);
@@ -214,7 +176,6 @@ pub fn applyInner(s: mlx.mlx_stream, x: Arr, b: Bank) anyerror!Arr {
 
 /// `applyPreparedInner` and its finish, BF16 rows. Caller owns the returned array.
 pub fn applyPreparedStored(s: mlx.mlx_stream, prepared: Arr, b: Bank) anyerror!Arr {
-    if (comptime trellis_call.remote) return trellis_call.call("stq_bank_applyPreparedStored", .{s, prepared, b});
     const inner = try applyPreparedInner(s, prepared, b);
     defer _ = mlx.mlx_array_free(inner);
     const inputs = try linear.gemmInputs(1, @intCast(mlx.getShape(prepared)[0]), kernels.gemmWindowRows());
@@ -222,13 +183,11 @@ pub fn applyPreparedStored(s: mlx.mlx_stream, prepared: Arr, b: Bank) anyerror!A
 }
 
 pub fn applyPreparedInnerI8(s: mlx.mlx_stream, prepared: kernels.PreparedI8, b: Bank) anyerror!Arr {
-    if (comptime trellis_call.remote) return trellis_call.call("stq_bank_applyPreparedInnerI8", .{s, prepared, b});
     try b.dec.requireTable();
     return kernels.innerDenseNaxI8For(s, prepared, b.w, b.dec);
 }
 
 pub fn applyInnerI8(s: mlx.mlx_stream, x: Arr, b: Bank) anyerror!Arr {
-    if (comptime trellis_call.remote) return trellis_call.call("stq_bank_applyInnerI8", .{s, x, b});
     try b.dec.requireTable();
     const xb = try asDtype(s, x, .bfloat16);
     defer xb.deinit();
@@ -240,7 +199,6 @@ pub fn applyInnerI8(s: mlx.mlx_stream, x: Arr, b: Bank) anyerror!Arr {
 }
 
 pub fn applyPreparedStoredI8(s: mlx.mlx_stream, prepared: kernels.PreparedI8, b: Bank) anyerror!Arr {
-    if (comptime trellis_call.remote) return trellis_call.call("stq_bank_applyPreparedStoredI8", .{s, prepared, b});
     const inner = try applyPreparedInnerI8(s, prepared, b);
     defer _ = mlx.mlx_array_free(inner);
     const inputs = try linear.gemmInputs(1, @intCast(mlx.getShape(prepared.q)[0]), kernels.gemmWindowRows());
@@ -251,7 +209,6 @@ pub fn applyPreparedStoredI8(s: mlx.mlx_stream, prepared: kernels.PreparedI8, b:
 /// only the fused arm keeps): `applyPreparedStored` of its prepared rows, the sorted GEMM's bytes. Null where the
 /// shared arms serve. Caller owns the returned array.
 pub fn applyWideDecoded(s: mlx.mlx_stream, x: Arr, b: Bank, skip_if_int8: bool) anyerror!?Arr {
-    if (comptime trellis_call.remote) return trellis_call.call("stq_bank_applyWideDecoded", .{s, x, b, skip_if_int8});
     if (skip_if_int8 and bankInt8Serves(b)) return null;
     if (!trunk_gemm.decodedCanServe() or linear.force_arm != null) return null;
     const sh = mlx.getShape(x);
@@ -277,7 +234,6 @@ pub fn applyWideDecoded(s: mlx.mlx_stream, x: Arr, b: Bank, skip_if_int8: bool) 
 
 /// `x · Wᵀ` through the bank as FP32. Caller owns the returned array.
 pub fn apply(s: mlx.mlx_stream, x: Arr, b: Bank, opts: ApplyOpts) anyerror!Arr {
-    if (comptime trellis_call.remote) return trellis_call.call("stq_bank_apply", .{s, x, b, opts});
     if (joinedRow32(x, opts.joined_rows_max)) {
         const lopts: linear.Opts = .{
             .rows = .{ .exact = true, .wide = true, .lm_head_nax = opts.lm_head_nax, .i8_row32 = opts.i8_row32 },
@@ -310,7 +266,6 @@ pub fn apply(s: mlx.mlx_stream, x: Arr, b: Bank, opts: ApplyOpts) anyerror!Arr {
 
 /// `apply` returning BF16 rows directly. Caller owns the returned array.
 pub fn applyStored(s: mlx.mlx_stream, x: Arr, b: Bank, opts: ApplyOpts) anyerror!Arr {
-    if (comptime trellis_call.remote) return trellis_call.call("stq_bank_applyStored", .{s, x, b, opts});
     if (joinedRow32(x, opts.joined_rows_max)) {
         const xb = try asDtype(s, x, .bfloat16);
         defer xb.deinit();
@@ -336,7 +291,6 @@ pub fn applyStored(s: mlx.mlx_stream, x: Arr, b: Bank, opts: ApplyOpts) anyerror
 /// `RMSNorm_w(apply(x, b))` with the bank's finish and the norm in one dispatch, `x` [T, in]; null where one launch
 /// does not serve it. Caller owns the returned array.
 pub fn applyNormed(s: mlx.mlx_stream, x: Arr, b: Bank, w: Arr, eps: f32) anyerror!?Arr {
-    if (comptime trellis_call.remote) return trellis_call.call("stq_bank_applyNormed", .{s, x, b, w, eps});
     if (mlx.getShape(x).len != 2) return null;
     const scope = host_side.enter(s);
     defer scope.end();
@@ -348,19 +302,16 @@ pub fn applyNormed(s: mlx.mlx_stream, x: Arr, b: Bank, w: Arr, eps: f32) anyerro
 
 /// `apply(x, b)` left as its launch's k-split partials; null where `apply` folds its finish or does not serve.
 pub fn applyParts(s: mlx.mlx_stream, x: Arr, b: Bank) anyerror!?linear.Parts {
-    if (comptime trellis_call.remote) return trellis_call.call("stq_bank_applyParts", .{s, x, b});
     return trunk.matmulThruBf16Parts(s, x, b.w, b.suh, b.svh, b.dec);
 }
 
 /// `apply(x, b)` in one launch that finishes its own partials on a stream with a counter page; null where unavailable.
 pub fn applyFinished(s: mlx.mlx_stream, x: Arr, b: Bank) anyerror!?Arr {
-    if (comptime trellis_call.remote) return trellis_call.call("stq_bank_applyFinished", .{s, x, b});
     return trunk.matmulThruBf16Counted(s, x, b.w, b.suh, b.svh, b.dec);
 }
 
 /// `silu(apply(x, gate)) · apply(x, up)` of `x` [T, in] f32 in one launch; null where unavailable.
 pub fn applySwiglu(s: mlx.mlx_stream, x: Arr, gate: Bank, up: Bank) anyerror!?Arr {
-    if (comptime trellis_call.remote) return trellis_call.call("stq_bank_applySwiglu", .{s, x, gate, up});
     if (!std.meta.eql(gate.dec, up.dec)) return null;
     return trunk.matmulThruBf16Swiglu(
         s,
@@ -389,7 +340,6 @@ pub fn makeIdentityBf16(gpa: std.mem.Allocator, s: mlx.mlx_stream, in: usize) !A
 
 /// Decodes `b` to a dense BF16 `[out, in]` using a pre-built `[in, in]` BF16 identity matrix.
 pub fn decodeDenseWithEye(s: mlx.mlx_stream, b: Bank, eye_bf16: Arr) anyerror!Arr {
-    if (comptime trellis_call.remote) return trellis_call.call("stq_bank_decodeDenseWithEye", .{s, b, eye_bf16});
     const was_i8 = kernels.int8_prefill_force;
     kernels.int8_prefill_force = false;
     defer kernels.int8_prefill_force = was_i8;
@@ -410,7 +360,6 @@ pub fn decodeDenseWithEye(s: mlx.mlx_stream, b: Bank, eye_bf16: Arr) anyerror!Ar
 
 /// Decodes `b` to a dense BF16 `[out, in]` via the identity's rows through the kernel. Caller owns the result.
 pub fn decodeDense(gpa: std.mem.Allocator, s: mlx.mlx_stream, b: Bank) anyerror!Arr {
-    if (comptime trellis_call.remote) return trellis_call.call("stq_bank_decodeDense", .{gpa, s, b});
     const eye = try makeIdentityBf16(gpa, s, @intCast(b.inDim()));
     defer _ = mlx.mlx_array_free(eye);
     return decodeDenseWithEye(s, b, eye);
@@ -430,7 +379,6 @@ pub fn routedClamped(
     out_dt: mlx.mlx_dtype,
     routed_nax: bool,
 ) anyerror!Arr {
-    if (comptime trellis_call.remote) return trellis_call.call("stq_bank_routedClamped", .{s, dec, clamp_mode, lim, rb, x, picks, weights, out_dt, routed_nax});
     const sh = mlx.getShape(picks);
     const t = sh[0];
     const k = sh[1];

@@ -3,58 +3,24 @@
 //! sorted GEMM decodes the bank again for every 32-row window. MLX's regular NAX GEMM sums each output as the sorted
 //! GEMM does (16x32x16 MMAs, k ascending, one f32 accumulator, stored f16), so the inner plane is its bytes.
 const std = @import("std");
-const trellis_call = @import("call.zig");
 const mlx = @import("tensor_host").tensor;
+const sources = @import("sushi_trellis_sources");
 const kernels = @import("expert_trellis_kernels.zig");
-const fmt = @import("expert_trellis.zig");
-const src_f16 = @import("kernels_source_f16.zig");
+const fmt = sources.format;
+const src_f16 = sources.kernels_source_f16;
 const kernel_src = @import("kernel_source.zig");
 
 /// Test and bench seam: false keeps every linear on the sorted GEMM.
 pub var enabled: bool = true;
 pub fn setEnabled(v: bool) void {
-    if (comptime trellis_call.remote) return trellis_call.call("trunk_gemm_setEnabled", .{v});
     enabled = v;
 }
 /// Inner planes taken through the decoded path, for a test.
 pub var decoded_calls: u64 = 0;
 
-/// A trellis bank `[G, in/16, out/16, n]` decoded to its f16 weight `[G, out, in]` (`[out, in]` when G == 1):
-/// the values the GEMMs' fragment reader hands their MMAs, each at its (bank, output, input) place.
-pub const DENSE_SOURCE: [:0]const u8 =
-    \\constexpr uint N = uint(NHW);
-    \\constexpr uint PACKED_W = N / 2u;
-    \\constexpr uint OT = uint(ODIM) / 16u;
-    \\const uint lane = uint(thread_index_in_simdgroup);
-    \\const uint pair = uint(threadgroup_position_in_grid.x) * 4u + uint(simdgroup_index_in_threadgroup);
-    \\if (pair >= OT / 2u) return;
-    \\const uint tk = uint(threadgroup_position_in_grid.y);
-    \\const size_t grp = size_t(threadgroup_position_in_grid.z);
-    \\const size_t bank_t = grp * (size_t(IDIM) / 16u) * (size_t)OT * PACKED_W;
-    \\const size_t bank_y = grp * (size_t)ODIM * (size_t)IDIM;
-    \\const device uint *words = (const device uint *)trellis + bank_t + ((size_t)tk * (size_t)OT + pair * 2u) * PACKED_W;
-    \\const nfrag w0 = nax_wfrag_k<N, true>(words, lane);
-    \\const nfrag w1 = nax_wfrag_k<N, true>(words + PACKED_W, lane);
-    \\const short2 o = nax_origin(lane);
-    \\const size_t k = (size_t)tk * 16u + uint(o.x);
-    \\const size_t n0 = (size_t)pair * 32u + uint(o.y);
-    \\*(device half4 *)(y + bank_y + n0 * IDIM + k) = half4(w0[0], w0[1], w0[2], w0[3]);
-    \\*(device half4 *)(y + bank_y + (n0 + 8u) * IDIM + k) = half4(w0[4], w0[5], w0[6], w0[7]);
-    \\*(device half4 *)(y + bank_y + (n0 + 16u) * IDIM + k) = half4(w1[0], w1[1], w1[2], w1[3]);
-    \\*(device half4 *)(y + bank_y + (n0 + 24u) * IDIM + k) = half4(w1[4], w1[5], w1[6], w1[7]);
-;
-
-pub const DENSE_COLUMNS_SOURCE = src_f16.metalReplaceFound(
-    src_f16.metalReplaceFound(DENSE_SOURCE, "* (size_t)OT * PACKED_W", "* (size_t)OT_STRIDE * PACKED_W"),
-    "(size_t)tk * (size_t)OT + pair * 2u",
-    "(size_t)tk * (size_t)OT_STRIDE + uint(OT_LO) + pair * 2u",
-);
-
-pub const DENSE_FOLD_COLUMNS_SOURCE = src_f16.metalReplaceFound(
-    src_f16.metalReplaceFound(DENSE_SOURCE, "* (size_t)OT * PACKED_W", "* (OT_STRIDE != 0 ? (size_t)OT_STRIDE : (size_t)(OT)) * PACKED_W"),
-    "(size_t)tk * (size_t)OT + pair * 2u",
-    "(size_t)tk * (OT_STRIDE != 0 ? (size_t)OT_STRIDE : (size_t)(OT)) + uint(OT_LO) + pair * 2u",
-);
+pub const DENSE_SOURCE = sources.trunk_gemm.DENSE_SOURCE;
+pub const DENSE_COLUMNS_SOURCE = sources.trunk_gemm.DENSE_COLUMNS_SOURCE;
+pub const DENSE_FOLD_COLUMNS_SOURCE = sources.trunk_gemm.DENSE_FOLD_COLUMNS_SOURCE;
 
 var dense_slots: kernel_src.KernelSlots = kernel_src.no_kernels;
 var dense_columns_slots: kernel_src.KernelSlots = kernel_src.no_kernels;
@@ -63,12 +29,10 @@ var dense_cfgs: kernel_src.CfgCache(DenseKey, 32) = .{};
 
 /// The bank's weight as f16 `[out, in]` (or `[G, out, in]` for G > 1) under the active decode parameters.
 pub fn decodeDense(s: mlx.mlx_stream, trellis: mlx.mlx_array) anyerror!mlx.mlx_array {
-    if (comptime trellis_call.remote) return trellis_call.call("trunk_gemm_decodeDense", .{s, trellis});
     return decodeDenseFor(s, trellis, kernels.activeDecode());
 }
 
 pub fn decodeDenseFor(s: mlx.mlx_stream, trellis: mlx.mlx_array, dec: fmt.Decode) anyerror!mlx.mlx_array {
-    if (comptime trellis_call.remote) return trellis_call.call("trunk_gemm_decodeDenseFor", .{s, trellis, dec});
     const tsh = mlx.getShape(trellis);
     if (tsh.len != 4) return error.BadTrellisShape;
     return decodeDenseColumnsFor(s, trellis, 0, tsh[2], dec);
@@ -133,7 +97,6 @@ pub const DECODED_SCRATCH_BYTES: u64 = 2 * DECODED_MAX_WEIGHTS * 2;
 /// bill holds `DECODED_SCRATCH_BYTES`.
 /// Whether a decoded weight can serve on this machine at all: the route is on and the GPU runs MLX's NAX GEMM.
 pub fn decodedCanServe() bool {
-    if (comptime trellis_call.remote) return trellis_call.call("trunk_gemm_decodedCanServe", .{});
     if (@import("builtin").is_test) if (can_serve_for_test) |v| return v;
     return enabled and kernels.gemmNaxOn();
 }
@@ -141,13 +104,11 @@ pub fn decodedCanServe() bool {
 pub var can_serve_for_test: ?bool = null;
 
 pub fn decodedServes(billed: bool, rows: c_int, in: c_int, out: c_int) bool {
-    if (comptime trellis_call.remote) return trellis_call.call("trunk_gemm_decodedServes", .{billed, rows, in, out});
     return decodedServesWith(billed, rows, in, out, 1, DECODED_MIN_ROWS, DECODED_MAX_WEIGHTS);
 }
 
 /// Generalized `decodedServes` for callers that bill a custom decoded scratch cap or grouped banks.
 pub fn decodedServesWith(billed: bool, rows: c_int, in: c_int, out: c_int, groups: usize, min_rows: c_int, max_weights: usize) bool {
-    if (comptime trellis_call.remote) return trellis_call.call("trunk_gemm_decodedServesWith", .{billed, rows, in, out, groups, min_rows, max_weights});
     return decodedCanServe() and billed and rows >= min_rows and
         groups * @as(usize, @intCast(in)) * @as(usize, @intCast(out)) <= max_weights and
         denseOrderMatches(rows, in, out);
@@ -157,21 +118,18 @@ pub fn decodedServesWith(billed: bool, rows: c_int, in: c_int, out: c_int, group
 /// one f32 accumulator per output, the sorted GEMM's order. MLX splits K (another sum order) when K is large against
 /// the output (`steel_matmul_axpby`, mlx 0.32.3).
 pub fn denseOrderMatches(rows: c_int, in: c_int, out: c_int) bool {
-    if (comptime trellis_call.remote) return trellis_call.call("trunk_gemm_denseOrderMatches", .{rows, in, out});
     const mx = @max(rows, out);
     return kernels.gemmNaxOn() and !(in >= 3 * mx or (mx <= 1024 and in > 2 * mx));
 }
 
 /// `inner`'s bytes by another road: the bank decoded to f16 once, then MLX's GEMM. Only where `denseOrderMatches`.
 pub fn innerDense(s: mlx.mlx_stream, x: mlx.mlx_array, trellis: mlx.mlx_array) anyerror!mlx.mlx_array {
-    if (comptime trellis_call.remote) return trellis_call.call("trunk_gemm_innerDense", .{s, x, trellis});
     const ts = mlx.getShape(trellis);
     if (ts.len != 4) return error.BadTrellisShape;
     return innerDenseColumns(s, x, trellis, 0, ts[2]);
 }
 
 pub fn innerDenseColumns(s: mlx.mlx_stream, x: mlx.mlx_array, trellis: mlx.mlx_array, ot_lo: c_int, ot: c_int) anyerror!mlx.mlx_array {
-    if (comptime trellis_call.remote) return trellis_call.call("trunk_gemm_innerDenseColumns", .{s, x, trellis, ot_lo, ot});
     decoded_calls += 1;
     const w = try decodeDenseColumns(s, trellis, ot_lo, ot);
     defer _ = mlx.mlx_array_free(w);
@@ -187,7 +145,6 @@ pub fn innerDenseColumns(s: mlx.mlx_stream, x: mlx.mlx_array, trellis: mlx.mlx_a
 /// `innerDense` for a G-bank grouped linear (`x` `[G * rows, in]`, `trellis` `[G, in/16, out/16, n]`): decodes all G
 /// banks in one launch and multiplies them in one batched NAX GEMM.
 pub fn innerDenseGrouped(s: mlx.mlx_stream, x: mlx.mlx_array, trellis: mlx.mlx_array, groups: c_int) anyerror!mlx.mlx_array {
-    if (comptime trellis_call.remote) return trellis_call.call("trunk_gemm_innerDenseGrouped", .{s, x, trellis, groups});
     decoded_calls += 1;
     const xsh = mlx.getShape(x);
     const rows = @divExact(xsh[0], groups);
@@ -280,7 +237,7 @@ fn fillXs(xs: []u16, rnd: std.Random) void {
         xs: []u16,
         seed: u64,
         fn run(ctx: *@This()) void {
-            const trellis_fmt = @import("expert_trellis.zig");
+            const trellis_fmt = sources.format;
             var s = ctx.seed;
             for (ctx.xs) |*v| {
                 const r = splitMix64(&s);
@@ -462,7 +419,7 @@ test "trunk gemm: a billed one-bank linear past the decoded width takes the deco
     const xs = try t.allocator.alloc(u16, @as(usize, @intCast(rows)) * in);
     defer t.allocator.free(xs);
     for (xs) |*v| v.* = @truncate(@as(u32, @bitCast(rnd.float(f32) * 2 - 1)) >> 16);
-    const p: @import("root.zig").Proj = .{
+    const p: @import("types.zig").Proj = .{
         .trellis = mlx.mlx_array_new_data(words.ptr, &[_]c_int{ 1, @intCast(in / 16), @intCast(out / 16), @intCast(n) }, 4, .uint16),
         .suh = mlx.mlx_array_new_data(suh_v.ptr, &[_]c_int{ 1, @intCast(in) }, 2, .float16),
         .svh = mlx.mlx_array_new_data(svh_v.ptr, &[_]c_int{ 1, @intCast(out) }, 2, .float16),
@@ -505,7 +462,7 @@ test "trunk gemm: real pack trunk banks, every shape the gate allows writes the 
     const dir = std.mem.span(std.c.getenv("QWEN4_TEST_MODEL") orelse return error.SkipZigTest);
     if (!kernels.gemmNaxOn()) return error.SkipZigTest;
     const linear = @import("linear.zig");
-    const trace = @import("policy.zig").trellisEnv("PARITY_TRACE") != null;
+    const trace = sources.policy.trellisEnv("PARITY_TRACE") != null;
     const s = mlx.gpuStream();
     kernels.setDecodeParams(kernels.SPEC1_W15);
     defer kernels.setDecodeParams(.mul1);
@@ -693,7 +650,7 @@ test "trunk gemm: default int8 prefill bypasses decodeDense on linearWith at M >
     const xs = try t.allocator.alloc(u16, @as(usize, @intCast(rows)) * in);
     defer t.allocator.free(xs);
     for (xs) |*v| v.* = @truncate(@as(u32, @bitCast(rnd.float(f32) * 2 - 1)) >> 16);
-    const p: @import("root.zig").Proj = .{
+    const p: @import("types.zig").Proj = .{
         .trellis = mlx.mlx_array_new_data(words.ptr, &[_]c_int{ 1, @intCast(in / 16), @intCast(out / 16), @intCast(n) }, 4, .uint16),
         .suh = mlx.mlx_array_new_data(suh_v.ptr, &[_]c_int{ 1, @intCast(in) }, 2, .float16),
         .svh = mlx.mlx_array_new_data(svh_v.ptr, &[_]c_int{ 1, @intCast(out) }, 2, .float16),

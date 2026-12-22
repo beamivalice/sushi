@@ -1,9 +1,10 @@
 //! Reading an EXL3/STQ pack's routed experts off its safetensors index: tensor keys, bank completeness, tile order and
 //! the span plan of a rate-grouped layer. Std only, so a host that streams the pack from disk can share it.
 const std = @import("std");
-const format = @import("expert_trellis.zig");
+const sources = @import("sushi_trellis_sources");
+const format = sources.format;
 const gl = @import("layout.zig");
-const expectError = @import("test_expect.zig").expectError;
+const expectError = sources.test_expect.expectError;
 
 pub const Component = enum(u4) {
     gate_w,

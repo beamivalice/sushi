@@ -27,7 +27,8 @@ IMP_RE = re.compile(r'@import\(\s*"([^"]+)"\s*\)')
 
 # Named Zig build modules mapped to their src/ entrypoints when resolving edges.
 NAMED_MODULES = {
-    "sushi_trellis": "src/trellis/root.zig",
+    "sushi_trellis": "src/trellis/client.zig",
+    "sushi_trellis_sources": "src/trellis/sources/root.zig",
     "sushi_trellis_spec": "src/trellis_spec.zig",
     "sushi_device": "src/device.zig",
     "sushi_mxfp8": "src/bento/codecs/mxfp8.zig",
@@ -131,7 +132,6 @@ def _allow_gen_metallib(path):
     if path in (
         "src/metallib_gen_main.zig",
         "src/metallib_catalog.zig",
-        "src/metallib_trellis_host.zig",
         "src/arch/meta.zig",
         "src/arch/metallib_registry.zig",
         "src/metal.zig",
@@ -140,7 +140,7 @@ def _allow_gen_metallib(path):
         "src/timeline_trace.zig",
     ):
         return True
-    if path.startswith(("src/tensor/metallib", "src/tensor/kernel", "src/kernels/", "src/trellis/")):
+    if path.startswith(("src/tensor/metallib", "src/tensor/kernel", "src/kernels/", "src/trellis/sources/")):
         return True
     if re.match(r"^src/[^/]+/(metallib|msl|.*_msl)\.zig$", path):
         return True
@@ -480,9 +480,8 @@ UNITS = {
     "gen-metallib": {
         "root": "src/metallib_gen_main.zig",
         "allow": _allow_gen_metallib,
-        "tensor_host": "src/metallib_trellis_host.zig",
-        "max_files": 100,
-        "target_note": "<= 100 files (pure MSL + trellis codegen)",
+        "max_files": 70,
+        "target_note": "<= 70 files (zero-host MSL + trellis/sources)",
     },
     "cooler": {
         "root": "src/cooler_unit.zig",
