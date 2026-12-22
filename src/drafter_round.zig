@@ -3602,6 +3602,7 @@ test "splithunt repro: drafter_round roundRows bypasses serial 3-pad stop" {
     gen.drafter_copy_backoff = .{};
     gen.drafter_pending = false;
     gen.epoch_moved = false;
+    gen.end_point_armed = false;
 
     try testing.expect(!(try gen.checkStop()));
     try testing.expectEqual(@as(u32, 0), gen.consecutive_pad);
@@ -3682,6 +3683,7 @@ test "splithunt repro: drafter_round commitVerdict misses consecutive_pad reset"
     gen.drafter_copy_backoff = .{};
     gen.drafter_pending = false;
     gen.epoch_moved = false;
+    gen.end_point_armed = false;
 
     try testing.expect(!(try gen.checkStop()));
     try testing.expectEqual(@as(u32, 2), gen.consecutive_pad);
@@ -3764,6 +3766,7 @@ test "drafter_round: roundRows carried-pad cut, EOS cut, and commitGroupedVerdic
     gen.drafter_copy_backoff = .{};
     gen.drafter_pending = false;
     gen.epoch_moved = false;
+    gen.end_point_armed = false;
 
     // EOS row is preserved as the final row of the round (matching `rowsThroughAny`).
     try testing.expectEqual(@as(usize, 3), R.roundRows(&gen, &.{ 7, 8, 2, 9 }, 4));

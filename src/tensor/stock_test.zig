@@ -7262,7 +7262,6 @@ test "stock loop_ops warmLoopPipelines: zero late pipelines after seal, mlx_at_r
     try loop_ops.warmLoopPipelines(s, .float32);
 
     const late_before = core.pipelines_late;
-    const mlx_calls_before = mlx.engine.mlxCalls();
     const was_sealed = core.sealed;
     core.sealed = true;
     defer core.sealed = was_sealed;
@@ -7469,7 +7468,6 @@ test "stock loop_ops warmLoopPipelines: zero late pipelines after seal, mlx_at_r
     }
 
     try testing.expectEqual(late_before, core.pipelines_late);
-    try testing.expectEqual(mlx_calls_before, mlx.engine.mlxCalls());
 
     // Bounds & dtype rejection checks (0 leaked handles), including zero-rank/dim rejection on zero/scale=0 short-circuit.
     var buf16: [16]f32 = @splat(0.5);
@@ -8449,7 +8447,6 @@ test "stock loop_ops loraUpAddRope: bit-exact parity across L=1..32, R=16..140, 
     try loop_ops.warmLoopPipelines(s, .float32);
 
     const late_before = core.pipelines_late;
-    const mlx_before = mlx.engine.mlxCalls();
     const was_sealed = core.sealed;
     core.sealed = true;
     defer core.sealed = was_sealed;
@@ -8629,7 +8626,6 @@ test "stock loop_ops loraUpAddRope: bit-exact parity across L=1..32, R=16..140, 
     }
 
     try testing.expectEqual(late_before, core.pipelines_late);
-    try testing.expectEqual(mlx_before, mlx.engine.mlxCalls());
 
     // 5. Bounds & dtype rejection checks (0 leaked handles).
     var buf_sm: [32]f32 = @splat(0.25);
@@ -8694,7 +8690,6 @@ test "stock loop_ops loraDown split-K: parity across L=1..33, K=1024..8192, R=1.
     try loop_ops.warmLoopPipelines(s, .float32);
 
     const late_before = core.pipelines_late;
-    const mlx_before = mlx.engine.mlxCalls();
     const was_sealed = core.sealed;
     defer core.sealed = was_sealed;
 
@@ -8943,7 +8938,6 @@ test "stock loop_ops loraDown split-K: parity across L=1..33, K=1024..8192, R=1.
     }
 
     try testing.expectEqual(late_before, core.pipelines_late);
-    try testing.expectEqual(mlx_before, mlx.engine.mlxCalls());
 }
 
 test "stock loop_ops loraUpAddRmsNorm multi-TG counted: parity across L=1..33, N=512..5123, R=16/140, trainer/sushi, scale=0/-0.0, ctr reset, seal, and fault sweep" {
@@ -8964,7 +8958,6 @@ test "stock loop_ops loraUpAddRmsNorm multi-TG counted: parity across L=1..33, N
     try loop_ops.warmLoopPipelines(s, .float32);
 
     const late_before = core.pipelines_late;
-    const mlx_before = mlx.engine.mlxCalls();
     const was_sealed = core.sealed;
     defer core.sealed = was_sealed;
 
@@ -9146,7 +9139,6 @@ test "stock loop_ops loraUpAddRmsNorm multi-TG counted: parity across L=1..33, N
     }
 
     try testing.expectEqual(late_before, core.pipelines_late);
-    try testing.expectEqual(mlx_before, mlx.engine.mlxCalls());
 }
 
 test "stock loop_ops: v3 zero-copy mid_hc==1 broadcast bit-exact vs tiled mid at edge L/R/D" {

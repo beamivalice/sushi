@@ -2422,10 +2422,8 @@ test "exl3 linear GEMM arm on Cooler stream without outer enter keeps gemmInputs
     const rate_n: usize = 32;
 
     const was_eng = mlx.engine.enabled;
-    const was_rest = mlx.engine.mlx_at_rest.on.load(.acquire);
     defer {
         dropGemmInputs(1);
-        mlx.engine.mlx_at_rest.on.store(was_rest, .release);
         mlx.engine.enabled = was_eng;
     }
     mlx.engine.enabled = true;
@@ -2465,14 +2463,11 @@ test "exl3 linear GEMM arm on Cooler stream without outer enter keeps gemmInputs
     defer off_scope.end();
     try t.expect(!mlx.engine.isActive());
     try t.expectEqual(@as(u1, 1), host_side.making());
-    mlx.engine.mlx_at_rest.on.store(true, .release);
-    const breaks_before = mlx.rest_breaks.load(.acquire);
 
     const y = try linear(es, x_e, p_e, dec);
     defer _ = mlx.mlx_array_free(y);
     try t.expect(mlx.engine.isOurs(y));
     try mlx.check(mlx.mlx_array_eval(y));
-    try t.expectEqual(breaks_before, mlx.rest_breaks.load(.acquire));
     try t.expect(gemm_cache[0].entries[0] == null);
     try t.expect(gemm_cache[1].entries[0] != null);
 }

@@ -2689,44 +2689,51 @@ test "poolStore removes candidate from free list before poisonHandOut waits, pre
     defer core.release(a_in);
     const a = try ops.unary(.negative, a_in);
     const a_store = a.store;
+
+    // Bind a page-aligned mapped tensor into the same in-flight pass so its `MappedRelease` callback runs
+    // inside `poisonHandOut` -> `sched.waitFor(a_store.seq)` -> `drainRetired`, dropping `b` with `free_cap = 0`
+    // so `evict` runs over `free[class]`. Because `a_store` is removed from `free[class]` before `poisonHandOut`,
+    // `evict` frees only `b` and never destroys `a_store` out from under `poisonHandOut`.
+    const Hook = struct {
+        var target: ?*core.Tensor = null;
+        var dropped_flag: *bool = undefined;
+
+        fn onRelease(_: ?*anyopaque) callconv(.c) void {
+            if (target) |tb| {
+                target = null;
+                const saved_cap = core.free_cap;
+                core.free_cap = 0;
+                defer core.free_cap = saved_cap;
+                core.release(tb);
+                dropped_flag.* = true;
+            }
+        }
+    };
+    const page_sz = std.heap.pageSize();
+    const mapped_raw = std.c.mmap(null, page_sz, .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0);
+    try t.expect(mapped_raw != std.c.MAP_FAILED);
+    defer _ = std.c.munmap(@alignCast(mapped_raw), page_sz);
+    defer core.sync() catch {};
+    const trigger_in = try core.wrapMapped(@ptrCast(mapped_raw), .float32, &.{16}, null, Hook.onRelease);
+    var trigger_released = false;
+    defer if (!trigger_released) core.release(trigger_in);
+    const trigger_out = try ops.unary(.negative, trigger_in);
+    defer core.release(trigger_out);
     try core.submit();
     const b = try core.fresh(.float32, &.{elems});
     var b_dropped = false;
     defer if (!b_dropped) core.release(b);
+    Hook.target = b;
+    Hook.dropped_flag = &b_dropped;
+    defer Hook.target = null;
 
-    // Return `a` to `free[class]` while its pass is still unwaited (`a_store.seq > s.sched.done`).
+    // Retire `trigger_in` (still bound by the unwaited pass) and return `a` to `free[class]`.
+    core.release(trigger_in);
+    trigger_released = true;
     core.release(a);
     try t.expect(a_store.seq > s.sched.done);
 
-    // On the second `takeBack` call (inside `poisonHandOut` -> `sched.waitFor(a_store.seq)`), drop `b` with
-    // `free_cap = 0` so `evict` runs over `free[class]`. Because `a_store` is removed from `free[class]` before
-    // `poisonHandOut`, `evict` frees only `b` and never destroys `a_store` out from under `poisonHandOut`.
-    const Hook = struct {
-        var calls: usize = 0;
-        var target: ?*core.Tensor = null;
-        var dropped_flag: *bool = undefined;
-
-        fn takeBackHook() void {
-            calls += 1;
-            if (calls == 2) {
-                if (target) |tb| {
-                    target = null;
-                    const saved_cap = core.free_cap;
-                    core.free_cap = 0;
-                    defer core.free_cap = saved_cap;
-                    core.release(tb);
-                    dropped_flag.* = true;
-                }
-            }
-            core.test_hooks.runTakeBack();
-        }
-    };
-    Hook.calls = 0;
-    Hook.target = b;
-    Hook.dropped_flag = &b_dropped;
-
-    var env = core.test_hooks.makeExecEnv(s);
-    env.take_back_fn = Hook.takeBackHook;
+    const env = core.test_hooks.makeExecEnv(s);
     var poison_skipped_local: u64 = 0;
     const got = try s.pool.poolStore(
         len,

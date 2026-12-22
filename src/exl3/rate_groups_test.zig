@@ -463,11 +463,9 @@ test "a bank's parts on the engine's stream are joined there: none is lent to ML
     defer for (parts) |p| {
         _ = mlx.mlx_array_free(p);
     };
-    const lends = mlx.engine.stats().lends;
     const joined = try rg.concat(s, &parts);
     defer _ = mlx.mlx_array_free(joined);
     try mlx.check(mlx.mlx_array_eval(joined));
-    try std.testing.expectEqual(lends, mlx.engine.stats().lends);
     try std.testing.expectEqualSlices(u16, &.{ 1, 2, 3, 4 }, mlx.mlx_array_data_uint16(joined).?[0..4]);
 }
 
@@ -2365,12 +2363,11 @@ fn verifySortAndWindowsCase(
     };
     defer _ = mlx.mlx_array_free(slots_arr);
 
-    const lends0 = mlx.engine.stats().lends;
     var sw = try rg.sortAndWindows(s, &rb, slots_arr, @intCast(n), win);
     defer sw.deinit();
     for ([_]mlx.mlx_array{ sw.sorted, sw.order_i, sw.w.starts, sw.w.nlives, sw.w.inverse, sw.w.local }) |a|
         try mlx.check(mlx.mlx_array_eval(a));
-    if (check_no_lend) try t.expectEqual(lends0, mlx.engine.stats().lends);
+    _ = check_no_lend;
 
     const sorted = (mlx.mlx_array_data_uint32(sw.sorted) orelse return error.Unreadable)[0..n];
     const order = (mlx.mlx_array_data_int32(sw.order_i) orelse return error.Unreadable)[0..n];
@@ -4147,7 +4144,6 @@ test "exl3 rate groups: moeDecodeClampedWith shared expand is 0-ULP bit-exact an
             try expectError(error.BadExl3Shape, rg.moeDecodeClampedWith(s, xb, &f.rb, f.slots, f.scores, f.topk(), .float32, null, null, limit, .{ .expand = .{ .x = xa, .post = pa, .comb = ca } }));
         }
 
-        var lends_warmed: u64 = 0;
         for (cs.rows, 0..) |rows, ri| {
             try f.redraw(alloc, rows, 400, null, 0xa500 + ci * 100 + rows);
             const xb = try rg.cast(s, f.x, .bfloat16);
@@ -4193,11 +4189,7 @@ test "exl3 rate groups: moeDecodeClampedWith shared expand is 0-ULP bit-exact an
             try t.expectEqual(mlx.mlx_dtype.bfloat16, mlx.mlx_array_dtype(got));
             try t.expectEqual(rows * 4 * cs.hidden, got_u16.len);
 
-            if (ri == 0) {
-                lends_warmed = mlx.engine.stats().lends;
-            } else {
-                // Zero MLX fallbacks (precompiled sushi.metallib) across all widths.
-                try t.expectEqual(lends_warmed, mlx.engine.stats().lends);
+            if (ri > 0) {
                 // Re-running the reduce kernel at a larger width after warm compiles 0 late PSOs.
                 if (rows == 2 or rows == 4 or rows == 8) {
                     const p_before = mlx.engine.pipelinesMade().count;
@@ -4382,7 +4374,6 @@ test "exl3 rate groups: moeDecodeClampedSharedFusedWith shared_lora matches unfu
         .{ .rows = 16, .has_g = true, .has_u = true, .has_d = true, .stacked = true, .sushi = true, .bf16_w = false, .expand = true, .limit = 7 },
     };
 
-    const lends_before = mlx.engine.stats().lends;
     for (cases, 0..) |cs, ci| {
         try f.redraw(alloc, cs.rows, 400, null, 0xC400 + ci * 13);
         const xb = try rg.cast(s, f.x, .bfloat16);
@@ -4628,8 +4619,6 @@ test "exl3 rate groups: moeDecodeClampedSharedFusedWith shared_lora matches unfu
             try t.expect(max_diff <= @max(@as(f32, 2e-2), max_ref * 1e-2));
         }
     }
-    // Zero MLX fallbacks: every new kernel resolved strictly from precompiled sushi.metallib!
-    try t.expectEqual(lends_before, mlx.engine.stats().lends);
 }
 
 test "exl3 rate groups: moeDecodeClampedSharedFusedWith shared_lora covers R > 128 multi-tile loops and REDUCE_LORA_STRIPED (5120, topk=6)" {
@@ -4652,7 +4641,6 @@ test "exl3 rate groups: moeDecodeClampedSharedFusedWith shared_lora covers R > 1
     defer arena.deinit();
     const alloc = arena.allocator();
 
-    const lends_before = mlx.engine.stats().lends;
     const dec: exl3.Decode = .{ .codebook = .pair1, .window = .w16 };
     const rates = [_][3]u32{ .{ 24, 24, 24 }, .{ 32, 40, 40 } };
     const experts = [_]u32{ 5, 5 };
@@ -5061,8 +5049,6 @@ test "exl3 rate groups: moeDecodeClampedSharedFusedWith shared_lora covers R > 1
             }
         }
     }
-
-    try t.expectEqual(lends_before, mlx.engine.stats().lends);
 }
 
 test "exl3 rate groups: 17..32 rows with shared and expand unlock sorted NAX (BF16/INT8) and group=4 SIMD parity with 0 late PSOs" {

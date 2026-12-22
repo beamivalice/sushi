@@ -981,9 +981,6 @@ pub const Manager = struct {
 
 test "arena: wide band refuses reach past aligned scratchCap without overlap or underflow" {
     const t = std.testing;
-    const noopTakeBack = struct {
-        fn f() void {}
-    }.f;
 
     var backing: [2048]u8 align(256) = @splat(0);
     var stats: Stats = .{};
@@ -1007,7 +1004,6 @@ test "arena: wide band refuses reach past aligned scratchCap without overlap or 
         .profiler = &profiler,
         .retired = &retired,
         .mapped_counters = &mapped_counters,
-        .take_back_fn = noopTakeBack,
     };
     var sched: Scheduler = .{};
     var guards: GuardCheck = .{};
@@ -1120,9 +1116,6 @@ test "arena: wide band refuses reach past aligned scratchCap without overlap or 
 
 test "arena: dropping an undispatched scratch store preserves the prior tenant's gap mark (D5-02)" {
     const t = std.testing;
-    const noopTakeBack = struct {
-        fn f() void {}
-    }.f;
 
     var backing: [2048]u8 align(256) = @splat(0);
     var stats: Stats = .{};
@@ -1146,7 +1139,6 @@ test "arena: dropping an undispatched scratch store preserves the prior tenant's
         .profiler = &profiler,
         .retired = &retired,
         .mapped_counters = &mapped_counters,
-        .take_back_fn = noopTakeBack,
     };
     var sched: Scheduler = .{};
     sched.seq = 5;
@@ -1220,9 +1212,6 @@ test "arena: dropping an undispatched scratch store preserves the prior tenant's
 
 test "arena: scratch reuse waits only for the RDMA collective that read those bytes" {
     const t = std.testing;
-    const noopTakeBack = struct {
-        fn f() void {}
-    }.f;
     const noWait = struct {
         fn f(_: *anyopaque, _: u64) @import("../err_name.zig").Result(void) {
             return .of({});
@@ -1267,7 +1256,6 @@ test "arena: scratch reuse waits only for the RDMA collective that read those by
         .profiler = &profiler,
         .retired = &retired,
         .mapped_counters = &mapped_counters,
-        .take_back_fn = noopTakeBack,
     };
     var sched: Scheduler = .{};
     sched.seq = 5;
@@ -1359,9 +1347,6 @@ test "arena: RdmaFreed overflow folds the oldest reader into the floor" {
 
 test "arena: GuardCheck.handOut waits on ar.rdma_freed after flushWait clears rdma_pending_src_rdma_seq" {
     const t = std.testing;
-    const noopTakeBack = struct {
-        fn f() void {}
-    }.f;
     const WaitTracker = struct {
         waited_seq: u64 = 0,
         calls: usize = 0,
@@ -1411,7 +1396,6 @@ test "arena: GuardCheck.handOut waits on ar.rdma_freed after flushWait clears rd
         .profiler = &profiler,
         .retired = &retired,
         .mapped_counters = &mapped_counters,
-        .take_back_fn = noopTakeBack,
     };
     var sched: Scheduler = .{};
     sched.seq = 5;
@@ -1571,9 +1555,6 @@ test "issue #790: narrowArenaCreate/Destroy unlinks failed narrow arena and pins
     var retired: std.ArrayList(*Store) = .empty;
     defer retired.deinit(gpa);
     var mapped_counters: storage.MappedCounters = .{};
-    const noopTakeBack = struct {
-        fn f() void {}
-    }.f;
     const env: ExecEnv = .{
         .dev = dev,
         .stats = &stats,
@@ -1588,7 +1569,6 @@ test "issue #790: narrowArenaCreate/Destroy unlinks failed narrow arena and pins
         .profiler = &profiler,
         .retired = &retired,
         .mapped_counters = &mapped_counters,
-        .take_back_fn = noopTakeBack,
     };
     var sched: Scheduler = .{};
     var guards: GuardCheck = .{};

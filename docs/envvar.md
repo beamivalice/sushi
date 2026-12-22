@@ -143,10 +143,9 @@ Off by default (except capture head-row flags and correctness kill switches note
 | `SUSHI_ENGINE_POOL_PEAK_TRACE` | `src/tensor/pool.zig` | `1` records call-site return addresses for engine pool allocations and logs `[engine-peak]` symbolized stacks at each high-water mark | once |
 | `SUSHI_ENGINE_REFUSAL_TRACE` | `src/tensor/route.zig` | `1` dumps the stack trace of every op the Cooler engine refuses or fails | once |
 | `SUSHI_VERIFY_PLAN` | `src/arch/cooler_pipelines.zig` | `1` forces full dry plan probes at Cooler load, bypassing cached `.same` verified plan envelopes | load |
-| `SUSHI_TRANSIENT_PEAK` | `src/transient_peak.zig` | `1` logs `[transient-peak]` per forward phase across architectures (MLX + engine pool high-water, `held_gb`, free bytes, admitted bill) | once |
+| `SUSHI_TRANSIENT_PEAK` | `src/transient_peak.zig` | `1` logs `[transient-peak]` per forward phase across architectures (engine pool high-water, `held_gb`, free bytes, admitted bill) | once |
 | `SUSHI_PREFILL_CHUNK_PEAK` | `src/prefill_job.zig` | With `--log-level debug`, resets MLX and engine pool peaks after each `[prefill-trace] mem` line so every chunk reports its own peak | per prefill |
-| `SUSHI_KERNEL_RAW_SOURCE` | `src/mlx.zig` | `1` passes unminified Metal source/headers to MLX so compiler diagnostics keep original line numbers | once |
-| `SUSHI_MLX_CALLS_TRACE` | `src/mlx.zig` | `1` tallies every `mlx-c` entry point, custom kernel, and SDPA call and logs `[mlx-calls]` at debug level after each request | once |
+| `SUSHI_KERNEL_RAW_SOURCE` | `src/mlx.zig` | `1` passes unminified Metal source/headers so compiler diagnostics keep original line numbers | once |
 | `SUSHI_DECODE_PROFILE` | `src/forward_diag.zig` | `1` arms decode sub-block profiling; `=<rows>` also times verify widths | once |
 | `SUSHI_LAYER_CAP` | `src/forward_diag.zig` | `<n>` executes only the first `n` layers to measure ms-per-layer slope (`tests/fwd_ubench.sh`) | once |
 | `SUSHI_MOE_DUMP` | `src/forward_diag.zig` | `<dir>` writes one forward's MoE tensors as raw `f32` | once |

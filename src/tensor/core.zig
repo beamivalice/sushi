@@ -1,7 +1,7 @@
 //! Tensors of our own on our own Metal queue: the handles `mlx.zig` routes here in place of MLX arrays.
 //!
 //! Top-level Cooler engine orchestration wiring the acyclic `src/tensor/` leaves:
-//! - `storage.zig` (tensor/store types, box pool, mapped/slab storage, MLX import & lend queue)
+//! - `storage.zig` (tensor/store types, box pool, mapped/slab storage)
 //! - `pass.zig` (Metal pass scheduling, dependency-level hazards, RDMA sync, profiling, late tracking)
 //! - `pool.zig` (size-class buffer pool, budget/trim/eviction, pool gate, peak tracking, fault/poison)
 //! - `arena.zig` (D97 wide/narrow arenas, first-fit region & host-ring replicas, tail lease, suspend/resume)
@@ -277,7 +277,6 @@ const State = struct {
 
 var state: ?State = null;
 var mapped_counters: storage.MappedCounters = .{};
-var lend_queue: storage.LendQueue = .{};
 var profiler: pass_mod.KernelProfiler = .{};
 var late_tracker: pass_mod.LateTracker = .{};
 var peaks: pool_mod.PeakTracker = .{};
@@ -308,7 +307,6 @@ fn execEnv(s: *State) pass_mod.ExecEnv {
         .profiler = &profiler,
         .retired = &s.mapped.retired,
         .mapped_counters = &mapped_counters,
-        .take_back_fn = takeBack,
         .release_tail_borrow_fn = releaseTailBorrow,
         .kv_offload_active = kv_offload_active,
         .ext_abort = ext_event_abort,
@@ -857,14 +855,14 @@ pub fn poolLimit() ?u64 {
 pub fn trim() void {
     if (comptime split.call_cooler_extern) return cooler_call.call("core_trim", .{});
     const s = &(state orelse return);
-    s.pool.trim(&s.sched, rdma_sync, &s.stats, &peaks, takeBack);
+    s.pool.trim(&s.sched, rdma_sync, &s.stats, &peaks);
 }
 
 /// Non-blocking: evicts already-finished idle pool buffers (largest classes first) until `pool_free <= cap`.
 pub fn trimFreeAbove(cap: u64) void {
     if (comptime split.call_cooler_extern) return cooler_call.call("core_trimFreeAbove", .{cap});
     const s = &(state orelse return);
-    s.pool.trimFreeAbove(cap, &s.sched, rdma_sync, &s.stats, &peaks, takeBack);
+    s.pool.trimFreeAbove(cap, &s.sched, rdma_sync, &s.stats, &peaks);
 }
 
 /// From here Metal holds at most `bytes` for the pool beyond the buffers of the tensors in use.
@@ -885,17 +883,17 @@ pub fn room(lens: []const usize) void {
 pub fn uncapped() Uncapped {
     if (comptime split.call_cooler_extern) return cooler_call.call("core_uncapped", .{});
     const s = &(state orelse return .{});
-    return s.pool.uncapped(&s.stats, takeBack);
+    return s.pool.uncapped(&s.stats);
 }
 
 /// The cap `uncapped` lifted, raised by the buffers that came into use since; free buffers past it go.
 pub fn capped(was: Uncapped) void {
     if (comptime split.call_cooler_extern) return cooler_call.call("core_capped", .{was});
     const s = &(state orelse return);
-    s.pool.capped(was, &s.sched, rdma_sync, &s.stats, &peaks, takeBack);
+    s.pool.capped(was, &s.sched, rdma_sync, &s.stats, &peaks);
 }
 
-// ── Store lifecycle & MLX lending ──
+// ── Store lifecycle ──
 
 fn releaseTailBorrow(owner: *storage.ArenaHandle) void {
     arena_mgr.releaseTailBorrow(owner);
@@ -925,7 +923,7 @@ fn dropStore(store: *Store) void {
         .held => {},
         .arena => |a| arena_mgr.dropArenaStore(store, a.owner, a.at, a.len, a.host, &s.sched, execEnv(s), &arena_check.inner),
         // The buffer aliases pages someone else keeps: the last pass that binds it runs before they may go.
-        .mlx, .mapped => {
+        .mapped => {
             const pending = store.rdma.get().last();
             if (store.seq > s.sched.done or pending > pass_mod.RdmaState.doneCached(rdma_sync)) {
                 s.mapped.retired.append(gpa, store) catch {
@@ -939,20 +937,6 @@ fn dropStore(store: *Store) void {
             } else freeAlias(s, store);
         },
     }
-}
-
-fn twinGone(payload: ?*anyopaque) callconv(.c) void {
-    lend_queue.pushFromCallback(@ptrCast(@alignCast(payload.?)));
-}
-
-fn takeBack() void {
-    lend_queue.drain(dropStore);
-}
-
-/// Zero-MLX build: lending to MLX is permanently disabled.
-pub fn lend(t: *Tensor) Error!mlx.mlx_array {
-    if (comptime split.call_cooler_extern) return cooler_call.call("core_lend", .{t});
-    return error.MlxAtRest;
 }
 
 // ── Tensor allocation & `into` ──
@@ -1119,7 +1103,7 @@ pub fn arenaActive() bool {
 
 /// Whether `ops.concatenate` may zero-copy alias `store` as a contiguous view:
 /// strictly transient GPU scratch matching the active Cooler mode (1-to-1 dry/real/arena parity,
-/// never aliasing persistent state owners, host rings, filling slabs, `.mlx`/`.held`/`.mapped`, or
+/// never aliasing persistent state owners, host rings, filling slabs, `.held`/`.mapped`, or
 /// sub-ranges of un-planned `.pool` buffers).
 pub fn canCoalesceStore(store: *const Store, full_span: bool) bool {
     if (comptime split.call_cooler_extern) return cooler_call.call("core_canCoalesceStore", .{store, full_span});
@@ -1335,7 +1319,6 @@ pub fn narrowArenaDestroy(na: *NarrowArena) Error!void {
 pub fn arenaFor(layout: plan.region.Layout) Error!void {
     if (comptime split.call_cooler_extern) return cooler_call.call("core_arenaFor", .{layout});
     const s = try st();
-    takeBack();
     return arena_mgr.arenaFor(layout, plan.current().mode != .off, plan.arenaActive(), &s.sched, execEnv(s), &arena_check.inner, refusal());
 }
 
@@ -1344,7 +1327,6 @@ pub fn arenaRelease() Error!void {
     if (comptime split.call_cooler_extern) return cooler_call.call("core_arenaRelease", .{});
     if (arena_mgr.isSuspended()) return refusing("the arena released while an execution is suspended", error.TensorUnsupported);
     const s = &(state orelse return);
-    takeBack();
     return arena_mgr.arenaRelease(plan.arenaActive(), &s.sched, execEnv(s), &arena_check.inner, refusal());
 }
 
@@ -1363,7 +1345,6 @@ pub fn arenaTail() ?[]align(std.heap.page_size_max) u8 {
 /// Claims exclusive ownership of the mapped arena tail for aliasing (`expert_stream.installAliasedLayers`).
 pub fn arenaBindTail() Error![]align(std.heap.page_size_max) u8 {
     if (comptime split.call_cooler_extern) return cooler_call.call("core_arenaBindTail", .{});
-    takeBack();
     return arena_mgr.arenaBindTail(refusal());
 }
 
@@ -1600,7 +1581,7 @@ fn abortRegion() void {
     into_taken = null;
 }
 
-// ── Host, mapped, slab, view, and MLX-import constructors ──
+// ── Host, mapped, slab, and view constructors ──
 
 /// `fresh` over a buffer no pass has yet to run over: the host may write it at once.
 pub fn freshHost(dtype: Dtype, shape: []const c_int) Error!*Tensor {
@@ -1711,10 +1692,6 @@ const Core = @This();
 const MoveHooks = struct {
     s: *State,
 
-    pub fn takeBack(_: MoveHooks) void {
-        Core.takeBack();
-    }
-
     pub fn done(h: MoveHooks) u64 {
         return h.s.sched.done;
     }
@@ -1773,19 +1750,13 @@ pub fn release(t: *Tensor) void {
     state.?.boxes.unbox(t);
 }
 
-/// Zero-MLX build: importing MLX arrays is permanently disabled.
-pub fn import(a: mlx.mlx_array) Error!*Tensor {
-    if (comptime split.call_cooler_extern) return cooler_call.call("core_import", .{a});
-    return error.MlxAtRest;
-}
-
-/// `a` as a tensor the caller releases: ours with one more reference, or an import of an MLX array.
+/// `a` as a tensor the caller releases: ours with one more reference.
 pub fn take(a: mlx.mlx_array) Error!*Tensor {
     if (comptime split.call_cooler_extern) return cooler_call.call("core_take", .{a});
     // An empty handle is what a maker that failed gave its caller: the op that takes it says so.
     if (a.ctx == null) return error.TensorNull;
     if (isOurs(a)) return share(try ready(a));
-    return import(a);
+    return refusing("non-Cooler handle in zero-MLX build", error.TensorUnsupported);
 }
 
 /// The tensor behind `a` with its bytes final: a slice update still pending is written first.
@@ -1812,14 +1783,12 @@ pub fn adopt(t: *Tensor, from: *Tensor) void {
 /// Whether no one else reads `store`'s bytes, so that a write into them changes nothing another holder sees.
 pub fn sole(store: *const Store) Error!bool {
     if (comptime split.call_cooler_extern) return cooler_call.call("core_sole", .{store});
-    if (store.refs != 1) takeBack();
     return storage.sole(store);
 }
 
 /// Like `sole`, allowing `extra_refs` caller-owned alias handles on `store`.
 pub fn soleWith(store: *const Store, extra_refs: u32) Error!bool {
     if (comptime split.call_cooler_extern) return cooler_call.call("core_soleWith", .{store, extra_refs});
-    if (store.refs != 1 + extra_refs) takeBack();
     return storage.soleWith(store, extra_refs);
 }
 
@@ -2134,14 +2103,6 @@ pub fn evalPoint() Error!void {
     arena_mgr.resetHostRingAfterEval();
 }
 
-/// A store over an MLX array that waits for a pass of ours is freed now, its passes waited on.
-pub fn settleMlxAliases() void {
-    if (comptime split.call_cooler_extern) return cooler_call.call("core_settleMlxAliases", .{});
-    const s = &(state orelse return);
-    if (!s.mapped.hasRetiredMlx()) return;
-    s.sched.syncState(execEnv(s)) catch {};
-}
-
 /// Ends the open pass and waits for everything submitted; nothing when the engine never ran.
 pub fn close() void {
     if (comptime split.call_cooler_extern) return cooler_call.call("core_close", .{});
@@ -2208,10 +2169,6 @@ pub const test_hooks = if (builtin.is_test) struct {
 
     pub fn runBeforeDispatch() void {
         beforeDispatch();
-    }
-
-    pub fn runTakeBack() void {
-        takeBack();
     }
 
     pub fn statePtr() *?State {

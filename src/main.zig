@@ -96,9 +96,6 @@ pub fn initProcess(io: std.Io, uses_gpu: bool) void {
     }
     // Resolve lazily-cached env reads on the main thread before other threads exist.
     @import("arch/config.zig").warmEnvCaches();
-
-    // mlx-c's default handler exits the process; latch MLX failures instead (#353).
-    mlx.installErrorHandler();
 }
 
 /// A dispatch that serves or runs a model (`sushi run|serve`, `bench --model`, the engine dylib), from its flags.
@@ -174,9 +171,7 @@ test "the device reads a load makes are asked before it: under a hold they ask M
     defer @import("test_support.zig").restoreEngine(was);
     mlx.engine.hold();
     defer @import("arch/handle.zig").engineHoldEnd();
-    const breaks = mlx.rest_breaks.load(.monotonic);
-    _ = mlx.noGpuBackend();
-    _ = mlx.maxRecommendedWorkingSet();
+    try std.testing.expect(!mlx.noGpuBackend());
+    try std.testing.expect(mlx.maxRecommendedWorkingSet() > 0);
     _ = exl3_kernels.gemmNaxOn();
-    try std.testing.expectEqual(breaks, mlx.rest_breaks.load(.monotonic));
 }

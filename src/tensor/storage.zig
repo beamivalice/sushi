@@ -1,4 +1,4 @@
-//! Cooler tensor buffer, mapped/slab storage, MLX import/lend queue, and core tensor/store types.
+//! Cooler tensor buffer, mapped/slab storage, and core tensor/store types.
 //!
 //! Strictly acyclic leaf under `src/tensor/`: never imports `core.zig`, `route.zig`, `ops.zig`,
 //! `kernel.zig`, `matmul.zig`, `stock.zig`, `pool.zig`, `arena.zig`, `pass.zig`, or architecture folders.
@@ -29,7 +29,6 @@ pub const Error = metal.Error || error{
     TensorDtype,
     TensorUnsupported,
     TensorNull,
-    MlxAtRest,
     PoolOverBudget,
     ReadsFillingSlab,
     EnvUnparsed,
@@ -159,8 +158,6 @@ pub const Store = struct {
     ptr: [*]u8,
     len: usize,
     refs: u32 = 1,
-    /// Active MLX arrays holding this store via `lend`, decremented on `twinGone`.
-    lent: std.atomic.Value(u32) = .init(0),
     /// The last pass that binds it. The host touches the bytes only once that pass has run.
     seq: u64 = 0,
     /// Pass sequence watermark tracking membership in `Scheduler.pass_binds` (preserved across
@@ -200,8 +197,6 @@ pub const Store = struct {
         dry: ?[]u8,
         /// A buffer of the pool, by size class.
         pool: u16,
-        /// The memory of an MLX array, which this handle keeps alive.
-        mlx: mlx.mlx_array,
         /// Memory its maker mapped and the engine wrapped (`wrapMapped`): `release(payload)` gives it back. `owned`: a
         /// state owner's buffer (`wrapOwned`), written in place while it is sole; else its maker's (a weight), never.
         /// When `slab` is non-null, `buffer` is owned by `slab` and released when the slab's last store dies.
@@ -239,8 +234,6 @@ pub const Tensor = struct {
     shape: [max_dims]c_int,
     /// In elements, as MLX reports strides.
     strides: [max_dims]usize,
-    /// An MLX array over the same bytes, made when an MLX op first takes this tensor (`lend`).
-    twin: mlx.mlx_array = .{},
     /// A slice update not yet written: `ops.settle` writes it before the bytes are first used.
     pending: ?*Pending = null,
     /// False once released: the box waits for its next tensor, and a second release of the same handle is refused.
@@ -366,12 +359,6 @@ pub const Stats = struct {
     /// Bytes of live `wrapMappedAliased` buffers as Metal counts them (`MTLBuffer.allocatedSize`), over pages already
     /// accounted for by another Metal buffer (such as the static arena's mapped tail).
     aliased_mapped_bytes: u64 = 0,
-    /// MLX arrays read by an op of ours.
-    imports: u64 = 0,
-    /// Tensors handed to MLX as arrays over their own bytes.
-    lends: u64 = 0,
-    /// The lends of a tensor over a wrapped mapping: MLX makes a second buffer over pages a buffer of ours wires.
-    mapped_lends: u64 = 0,
     /// Slice updates written into the base's bytes, and those that had to copy the base first.
     updates_in_place: u64 = 0,
     updates_copied: u64 = 0,
@@ -500,7 +487,6 @@ pub const BoxPool = struct {
 
     pub fn box(self: *BoxPool) Error!*Tensor {
         const t = self.boxes.pop() orelse (gpa.create(Tensor) catch return error.OutOfMemory);
-        t.twin = .{};
         t.pending = null;
         t.live = true;
         return t;
@@ -516,7 +502,6 @@ pub const BoxPool = struct {
     pub fn share(self: *BoxPool, base: *const Tensor) Error!*Tensor {
         const t = try self.box();
         t.* = base.*;
-        t.twin = .{};
         t.pending = null;
         t.store.refs += 1;
         return t;
@@ -550,7 +535,7 @@ pub fn newPending(update: *Tensor, start: []const c_int, stop: []const c_int) Er
     return p;
 }
 
-// ── Mapped & slab storage, MLX alias retirement, and cross-thread counters ──
+// ── Mapped & slab storage, alias retirement, and cross-thread counters ──
 
 pub const MappedCounters = struct {
     mapped_total: std.atomic.Value(u64) = .init(0),
@@ -568,7 +553,7 @@ pub const MappedCounters = struct {
 };
 
 pub const MappedStorage = struct {
-    /// MLX-backed and mapped stores dropped while a pass that binds them had not run: released at the next sync.
+    /// Mapped stores dropped while a pass that binds them had not run: released at the next sync.
     retired: std.ArrayList(*Store) = .empty,
 
     pub fn wrapMappedInner(
@@ -716,11 +701,8 @@ pub const MappedStorage = struct {
         if (!t.live) return refusal.refusing("a move into a mapping of a released tensor", error.TensorUnsupported);
         const store = t.store;
         if (store.origin != .pool) return refusal.refusing("a move into a mapping of a tensor not in the pool", error.TensorUnsupported);
-        if (t.twin.ctx != null or store.lent.load(.acquire) != 0 or t.pending != null)
-            return refusal.refusing("a move into a mapping of a tensor lent to MLX or with a write pending", error.TensorUnsupported);
-        // Pairs with `twinGone`'s release store of `returned_count` before `store.lent.fetchSub(1, .release)`:
-        // once `store.lent == 0` is observed, `takeBack()` is guaranteed to drain any already-queued return of `store`.
-        hooks.takeBack();
+        if (t.pending != null)
+            return refusal.refusing("a move into a mapping of a tensor with a write pending", error.TensorUnsupported);
         if (len < store.len) return refusal.refusing("a move into a mapping smaller than the tensor's store", error.TensorUnsupported);
         if (!already_synced or store.seq > hooks.done()) try hooks.sync();
         @memcpy(ptr[0..store.len], store.ptr[0..store.len]);
@@ -731,7 +713,6 @@ pub const MappedStorage = struct {
         };
         old.* = store.*;
         old.refs = 1;
-        old.lent = .init(0);
         hooks.untrackPeak(store);
         store.* = .{ .buffer = buffer, .at = 0, .ptr = ptr, .len = len, .refs = store.refs, .origin = .{ .mapped = .{ .payload = payload, .release = release_fn } } };
         stats.mapped_bytes += len;
@@ -750,11 +731,8 @@ pub const MappedStorage = struct {
         if (!t.live) return refusal.refusing("a move into a mapping of a released tensor", error.TensorUnsupported);
         const store = t.store;
         if (store.origin != .pool) return refusal.refusing("a move into a mapping of a tensor not in the pool", error.TensorUnsupported);
-        if (t.twin.ctx != null or store.lent.load(.acquire) != 0 or t.pending != null)
-            return refusal.refusing("a move into a mapping of a tensor lent to MLX or with a write pending", error.TensorUnsupported);
-        // Pairs with `twinGone`'s release store of `returned_count` before `store.lent.fetchSub(1, .release)`:
-        // once `store.lent == 0` is observed, `takeBack()` is guaranteed to drain any already-queued return of `store`.
-        hooks.takeBack();
+        if (t.pending != null)
+            return refusal.refusing("a move into a mapping of a tensor with a write pending", error.TensorUnsupported);
         const end = std.math.add(usize, offset, store.len) catch
             return refusal.refusing("a move into a mapping smaller than the tensor's store", error.TensorUnsupported);
         if (end > slab.len) return refusal.refusing("a move into a mapping smaller than the tensor's store", error.TensorUnsupported);
@@ -764,7 +742,6 @@ pub const MappedStorage = struct {
         const old = gpa.create(Store) catch return error.OutOfMemory;
         old.* = store.*;
         old.refs = 1;
-        old.lent = .init(0);
         hooks.untrackPeak(store);
         _ = slab.refs.fetchAdd(1, .monotonic);
         store.* = .{
@@ -788,7 +765,6 @@ pub const MappedStorage = struct {
         hooks.removeWriter(store);
         switch (store.origin) {
             .pool, .held, .dry, .arena => unreachable,
-            .mlx => unreachable,
             .mapped => |m| {
                 if (m.slab) |slab| {
                     releaseMappedSlab(slab, counters, stats);
@@ -811,13 +787,6 @@ pub const MappedStorage = struct {
         gpa.destroy(store);
     }
 
-    pub fn hasRetiredMlx(self: *const MappedStorage) bool {
-        for (self.retired.items) |store| {
-            if (store.origin == .mlx) return true;
-        }
-        return false;
-    }
-
     /// A pass on our queue when it keeps mappings resident (`metal.Device.touch`); nothing otherwise.
     pub fn touch(stats: *const Stats, has_tail_borrows: bool) void {
         // With nothing wrapped there is no residency to keep, only a release since the last pass to tell the driver of.
@@ -830,83 +799,9 @@ pub const MappedStorage = struct {
         if (stats.mapped_bytes == 0 and stats.aliased_mapped_bytes == 0 and !has_tail_borrows) return metal.commitResident();
         (metal.device() catch return).touchSync();
     }
-
-    /// Zero-MLX build: MLX array import is permanently disabled.
-    pub fn importMlxArray(_: *BoxPool, _: *Stats, _: mlx.mlx_array, _: []const c_int) Error!*Tensor {
-        return error.MlxAtRest;
-    }
 };
 
-// ── Tensors lent to MLX ──
-
-/// Stores whose MLX array has gone. MLX may drop an array from a Metal completion thread, so the list has a lock
-/// and the inference thread takes the stores back.
-pub const LendQueue = struct {
-    lock: std.atomic.Value(bool) = .init(false),
-    count: std.atomic.Value(usize) = .init(0),
-    items: std.ArrayList(*Store) = .empty,
-
-    fn acquire(self: *LendQueue) void {
-        while (self.lock.cmpxchgWeak(false, true, .acquire, .monotonic) != null) std.atomic.spinLoopHint();
-    }
-
-    pub fn pushFromCallback(self: *LendQueue, store: *Store) void {
-        self.acquire();
-        defer self.lock.store(false, .release);
-        self.items.append(gpa, store) catch @panic("engine: out of memory returning a lent store");
-        _ = self.count.fetchAdd(1, .release);
-        // Decrement `store.lent` AFTER publishing to `items`/`count` under the lock so a subsequent
-        // `store.lent.load(.acquire) == 0` followed by `drain()` is guaranteed to drain this return before mutating `store`.
-        _ = store.lent.fetchSub(1, .release);
-    }
-
-    pub fn drain(self: *LendQueue, drop_fn: *const fn (*Store) void) void {
-        if (self.count.load(.acquire) == 0) return;
-        var mine: std.ArrayList(*Store) = .empty;
-        {
-            self.acquire();
-            defer self.lock.store(false, .release);
-            std.mem.swap(std.ArrayList(*Store), &mine, &self.items);
-            self.count.store(0, .release);
-        }
-        defer mine.deinit(gpa);
-        for (mine.items) |store| drop_fn(store);
-    }
-};
-
-/// Whether `t` reads the whole of the MLX array `a` as `a` itself does.
-pub fn sameLayout(_: *const Tensor, _: mlx.mlx_array) bool {
-    return false;
-}
-
-/// Whether a lend of `t` is made for one call and freed after it. MLX bills and wires every buffer it wraps for as
-/// long as it holds it: a twin kept with a weight would stand, billed and wired twice, until the unload.
-pub fn lendsOnce(t: *const Tensor) bool {
-    if (!t.live or t.store.origin != .mapped or t.twin.ctx != null) return false;
-    // `route.lendOf` adopts a pool copy for sliced or non-contiguous views, so the resulting lend owns `t.twin`.
-    if (t.offset != 0 or !t.rowContiguous()) return false;
-    if (t.pending != null) {
-        const mp = t.store.origin.mapped;
-        if (!mp.owned or t.repeats() or t.store.refs != 1) return false;
-    }
-    return true;
-}
-
-/// `t` as an MLX array over the same bytes, for an op on MLX's queue: ours is waited on first. The array is `t`'s
-/// and goes with it; MLX holds the bytes until its last reference to the array goes. `t` is row-contiguous at
-/// offset 0. A wrapped mapping keeps no such array (`lendsOnce`): the one returned is the caller's to free once MLX
-/// has taken it.
-pub fn lendTensor(
-    _: *Tensor,
-    _: *Stats,
-    _: *const fn (?*anyopaque) callconv(.c) void,
-) Error!mlx.mlx_array {
-    return error.MlxAtRest;
-}
-
-/// Whether no one else reads `store`'s bytes, so that a write into them changes nothing another holder sees. For
-/// bytes MLX made this is MLX's own rule for writing in place: the kept handle is the array's and the buffer's only
-/// holder, a command buffer of MLX's still in flight counted.
+/// Whether no one else reads `store`'s bytes, so that a write into them changes nothing another holder sees.
 pub fn sole(store: *const Store) Error!bool {
     return soleWith(store, 0);
 }
@@ -916,7 +811,6 @@ pub fn soleWith(store: *const Store, extra_refs: u32) Error!bool {
     if (store.refs != 1 + extra_refs) return false;
     switch (store.origin) {
         .pool, .dry, .arena => return true,
-        .mlx => unreachable,
         // A wrapped mapping is its maker's (a weight), never written in place, but a state owner's own.
         .mapped => |mp| return mp.owned,
         .held => return false,

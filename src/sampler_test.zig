@@ -900,10 +900,8 @@ test "suppress_mask: the mask is an array of the stream it is built for, the eng
     const was_enabled = mlx.engine.enabled;
     mlx.engine.enabled = true;
     defer @import("test_support.zig").restoreEngine(was_enabled);
-    const calls = mlx.engine.mlxCalls();
     const ours = try buildSuppressMask(&[_]u32{1}, 6, 8, mlx.engine.stream());
     defer _ = mlx.mlx_array_free(ours);
-    try std.testing.expectEqual(calls, mlx.engine.mlxCalls());
     try std.testing.expect(mlx.engine.isOurs(ours));
     try std.testing.expectEqualSlices(bool, &.{ false, true, false, false, false, false, true, true }, mlx.mlx_array_data_bool(ours).?[0..8]);
 }
@@ -1085,15 +1083,13 @@ test "sampler: on the engine a sampled step, the sync sampler and a block's rows
     try applySuppressMask(&masked, block, mask, s);
     sampling.draw = first_draw;
     try mlx.check(mlx.mlx_array_eval(masked));
-    const calls = mlx.engine.mlxCalls();
     const dispatched = mlx.engine.stats().dispatches;
     const drawn = try engineDraws(masked, sampling, s);
     defer _ = mlx.mlx_array_free(drawn);
     try mlx.check(mlx.mlx_array_eval(drawn));
     try testing.expectEqualSlices(u32, &want, mlx.mlx_array_data_uint32(drawn).?[0..n]);
-    // The block's rows are one launch, and the draw asks nothing of MLX: no key, no bits, no array.
+    // The block's rows are one launch.
     try testing.expectEqual(dispatched + 1, mlx.engine.stats().dispatches);
-    try testing.expectEqual(calls, mlx.engine.mlxCalls());
 }
 
 test "suppress_mask: a suppressed id is unreachable from both samplers, everything else stays" {

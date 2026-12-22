@@ -3392,7 +3392,6 @@ test "qwen4 hc: a joined verify read on the engine's stream reads every request'
             x.* = try Make.bf16(a, &owned, rnd, s, &.{ 1, width, 10240 }, 1);
             p.* = .{ .out = try Make.bf16(a, &owned, rnd, s, &.{ 1, width, 2560 }, 1), .inj = try Make.bf16(a, &owned, rnd, s, &.{ 1, width, 4, 1 }, 1) };
         }
-        const calls = mlx.engine.mlxCalls();
         const joined = (try hcReadJoined(a, s, &inputs, w, width, 1e-6, if (with_pending) &pending else null)) orelse return error.JoinedReadDeclined;
         defer {
             for (joined) |r| inline for (.{ "mixed", "inj", "stream" }) |name| {
@@ -3400,7 +3399,6 @@ test "qwen4 hc: a joined verify read on the engine's stream reads every request'
             };
             a.free(joined);
         }
-        try testing.expectEqual(calls, mlx.engine.mlxCalls());
         for (inputs, pending, joined) |x, p, got| {
             const want = (try hcReadFused(s, x, 1, width, w.norm_w, w.down_w, w.down_s, w.down_b, w.up_w, w.up_s, w.up_b, w.inject_flat, 1e-6, 4, 2560, 8, 64, if (with_pending) p else null)) orelse return error.HcFusedDeclined;
             defer inline for (.{ "mixed", "inj", "stream" }) |name| {

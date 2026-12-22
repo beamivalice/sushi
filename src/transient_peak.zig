@@ -48,9 +48,8 @@ pub fn begin() void {
     const st = state_cell.get();
     st.depth += 1;
     if (st.depth > 1) return;
-    mlx.resetTransientPeak();
     mlx.engine.resetPoolPeak(.phase);
-    // Both high-waters restart from what is in use (the KV cache, a slot's state): the phase's own bytes are past it.
+    // High-waters restart from what is in use (the KV cache, a slot's state): the phase's own bytes are past it.
     st.in_use_at_begin = highWater();
     st.held_at_begin = mlx.engine.poolHeldPeak(.phase);
 }
@@ -66,7 +65,7 @@ pub fn end(phase: Phase, rows: usize, bill: ?u64) void {
 }
 
 fn highWater() usize {
-    return mlx.transientPeak() + mlx.engine.poolPeak(.phase);
+    return mlx.engine.poolPeak(.phase);
 }
 
 fn phaseBytes() usize {

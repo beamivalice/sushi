@@ -126,7 +126,7 @@ test "cooler contract: two served requests as rows say their solo tokens, and a 
             const a = testing.allocator;
             var ld: Load = undefined;
             try ld.openLight(Q, dir, true);
-            defer _ = ld.close();
+            defer ld.close();
             var sv: Served = undefined;
             try sv.initRamOnly(&ld, dir, 0);
             defer sv.deinit();
@@ -204,7 +204,7 @@ test "cooler contract: speculative rows failed at any checked MLX call site thei
             const a = testing.allocator;
             var ld: Load = undefined;
             try ld.openLight(Q, dir, true);
-            defer _ = ld.close();
+            defer ld.close();
             {
                 const turn = arch_handle.turnFor(ld.h, &ld.config);
                 defer turn.end();
@@ -329,7 +329,7 @@ fn unitFaultCell(comptime shape: UnitShape) fn (comptime type, []const u8, []con
                 return error.SkipZigTest;
             }
             try ld.loadLight(dir);
-            defer _ = ld.close();
+            defer ld.close();
             // The bucket path: a planner's round is one unit over every row it plans.
             const planner = @import("mtp_group_planner.zig");
             const planner_was = planner.shared().enabled_override;
@@ -420,7 +420,7 @@ test "cooler contract: a Cooler request failed at any of its checked MLX call si
             const prompt = ids[0..@min(ids.len, 9)];
             var cooler: Load = undefined;
             try cooler.openLight(C, dir, true);
-            defer _ = cooler.close();
+            defer cooler.close();
             var want = try greedy(&cooler, prompt, 3);
             defer want.deinit(testing.allocator);
             {
@@ -524,7 +524,7 @@ test "cooler contract: a served drafted request failed at any checked MLX call s
             };
             var ld: contract.Load = undefined;
             try ld.openLight(C, dir, true);
-            defer _ = ld.close();
+            defer ld.close();
             // A load with no drafter serves no drafted request.
             const head = @import("generate.zig").MtpHeadRef.fromModel(ld.xfm, true, null) orelse return error.SkipZigTest;
             const depth_bounds = @import("mtp_depth_bounds.zig");

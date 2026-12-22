@@ -230,7 +230,6 @@ pub const Pool = struct {
     /// Writes `b` over every free buffer, every pass having run. The bytes written.
     pub fn poisonFree(self: *Pool, b: u8, sched: *Scheduler, env: ExecEnv) usize {
         sched.syncState(env) catch return 0;
-        env.take_back_fn();
         var n: usize = 0;
         for (&self.free, 0..) |*list, class| for (list.items) |store| {
             @memset(store.ptr[0..classBytes(class)], b);
@@ -275,7 +274,6 @@ pub const Pool = struct {
         poison_byte: ?u8,
         poison_skipped: *u64,
     ) Error!*Store {
-        env.take_back_fn();
         if (comptime builtin.is_test) if (fault_inj.hit(fault_sites)) {
             pool_refusals.* += 1;
             return error.PoolOverBudget;
@@ -310,8 +308,8 @@ pub const Pool = struct {
         if (found) |at| {
             const store = list.items[at];
             const rseq = store.rdma.get().last();
-            // Remove from the free list BEFORE `poisonHandOut` waits: `waitFor` runs `takeBack`, which can
-            // re-enter `dropPoolStore` -> `evict` and destroy any idle store still sitting in `self.free`.
+            // Remove from the free list BEFORE `poisonHandOut` waits: `waitFor` runs `drainRetired`, whose
+            // `MappedRelease` callback can re-enter `dropPoolStore` -> `evict` and destroy idle stores in `self.free`.
             _ = list.swapRemove(at);
             env.stats.pool_free -= bytes;
             if (comptime builtin.is_test) poisonHandOut(poison_byte, poison_skipped, sched, env, store, bytes) catch |e| {
@@ -501,16 +499,14 @@ pub const Pool = struct {
     }
 
     /// Releases every free buffer no pass still binds; the budget stays as it was.
-    pub fn trim(self: *Pool, sched: *Scheduler, rdma_cfg: ?RdmaSync, stats: *Stats, peaks: *PeakTracker, take_back_fn: *const fn () void) void {
-        take_back_fn();
+    pub fn trim(self: *Pool, sched: *Scheduler, rdma_cfg: ?RdmaSync, stats: *Stats, peaks: *PeakTracker) void {
         const limit = self.pool_limit;
         _ = self.evict(0, sched, rdma_cfg, stats, peaks);
         self.pool_limit = limit;
     }
 
     /// Non-blocking: evicts already-finished idle pool buffers (largest size classes first) until `pool_free <= cap`.
-    pub fn trimFreeAbove(self: *Pool, cap: u64, sched: *Scheduler, rdma_cfg: ?RdmaSync, stats: *Stats, peaks: *PeakTracker, take_back_fn: *const fn () void) void {
-        take_back_fn();
+    pub fn trimFreeAbove(self: *Pool, cap: u64, sched: *Scheduler, rdma_cfg: ?RdmaSync, stats: *Stats, peaks: *PeakTracker) void {
         if (stats.pool_free <= cap) return;
         const excess = stats.pool_free - cap;
         _ = self.evict(stats.pool_bytes -| excess, sched, rdma_cfg, stats, peaks);
@@ -520,7 +516,6 @@ pub const Pool = struct {
     /// size rounding of what is made from here included: a forward's cap, installed as it begins. Free buffers past it
     /// go now.
     pub fn budget(self: *Pool, bytes: u64, sched: *Scheduler, env: ExecEnv, peaks: *PeakTracker) Error!void {
-        env.take_back_fn();
         self.pool_limit = (env.stats.pool_bytes - env.stats.pool_free) +| bytes;
         _ = try self.trimTo(self.pool_limit.?, sched, env, peaks);
     }
@@ -539,17 +534,15 @@ pub const Pool = struct {
     }
 
     /// No cap from here until `capped`.
-    pub fn uncapped(self: *Pool, stats: *const Stats, take_back_fn: *const fn () void) Uncapped {
-        take_back_fn();
+    pub fn uncapped(self: *Pool, stats: *const Stats) Uncapped {
         const was: Uncapped = .{ .limit = self.pool_limit, .in_use = stats.pool_bytes - stats.pool_free };
         self.pool_limit = null;
         return was;
     }
 
     /// The cap `uncapped` lifted, raised by the buffers that came into use since; free buffers past it go.
-    pub fn capped(self: *Pool, was: Uncapped, sched: *Scheduler, rdma_cfg: ?RdmaSync, stats: *Stats, peaks: *PeakTracker, take_back_fn: *const fn () void) void {
+    pub fn capped(self: *Pool, was: Uncapped, sched: *Scheduler, rdma_cfg: ?RdmaSync, stats: *Stats, peaks: *PeakTracker) void {
         const limit = was.limit orelse return;
-        take_back_fn();
         self.pool_limit = limit +| ((stats.pool_bytes - stats.pool_free) -| was.in_use);
         _ = self.evict(self.pool_limit.?, sched, rdma_cfg, stats, peaks);
     }

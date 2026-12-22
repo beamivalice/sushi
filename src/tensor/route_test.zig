@@ -474,7 +474,6 @@ test "a mapped region the engine wraps is bound by a pass without a copy or a ca
     for (values, 0..) |*v, i| v.* = @floatFromInt(i);
     Region.span = .{ @intFromPtr(ptr), len };
     try core.sync();
-    const calls = mlx.calls.load(.monotonic);
     const before = core.stats().mapped_bytes;
 
     const t = try core.wrapMapped(ptr, .float32, &.{n}, &Region.span, Region.release);
@@ -493,7 +492,6 @@ test "a mapped region the engine wraps is bound by a pass without a copy or a ca
     try core.sync();
     try t_std.expectEqual(@as(usize, 1), Region.given_back);
     try t_std.expectEqual(before, core.stats().mapped_bytes);
-    try t_std.expectEqual(calls, mlx.calls.load(.monotonic));
     // Its residency set has been told: a set that still lists the buffer would keep the pages wired with no pass to come.
     try t_std.expect(!@import("../metal.zig").residentDirty());
 }

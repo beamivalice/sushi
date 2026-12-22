@@ -59,101 +59,6 @@ inline fn faultAtEntry() bool {
     return if (comptime builtin.is_test) fault.hit() else false;
 }
 
-/// Legacy MLX call counters (always zero in zero-MLX builds; retained for Cooler assertions).
-pub var calls: std.atomic.Value(u64) = .init(0);
-pub var rest_breaks: std.atomic.Value(u64) = .init(0);
-pub var rest_swallows: std.atomic.Value(u64) = .init(0);
-
-var call_names_env: ?bool = null;
-
-/// `SUSHI_MLX_CALLS_TRACE`: trace diagnostic names in request logs.
-pub fn callNamesTraced() bool {
-    return io_util.diagEnvOnCached(&call_names_env, "SUSHI_MLX_CALLS_TRACE");
-}
-
-/// Tallies per entry point, to split a count by kind: in tests, and in a process that traces them. An op that took a wrapped mapping of the engine's (a
-/// weight) on MLX's side is also counted under `lend <op>`, which is no call.
-const Tally = struct {
-    const capacity = 1024;
-    /// Counts past a full table land here, so a census reads that it missed some instead of losing them.
-    const full = "(tally full)";
-    names: [capacity][]const u8 = undefined,
-    counts: [capacity]u64 = @splat(0),
-    used: usize = 0,
-    busy: std.atomic.Value(bool) = .init(false),
-
-    fn add(self: *Tally, name: []const u8) void {
-        while (self.busy.cmpxchgWeak(false, true, .acquire, .monotonic) != null) std.atomic.spinLoopHint();
-        defer self.busy.store(false, .release);
-        for (self.names[0..self.used], self.counts[0..self.used]) |n, *c| {
-            if (std.mem.eql(u8, n, name)) {
-                c.* += 1;
-                return;
-            }
-        }
-        self.insert(name);
-    }
-
-    fn insert(self: *Tally, name: []const u8) void {
-        if (self.used >= capacity - 1) {
-            for (self.names[0..self.used], self.counts[0..self.used]) |n, *c| if (n.ptr == full.ptr) {
-                c.* += 1;
-                return;
-            };
-            self.names[self.used] = full;
-            self.counts[self.used] = 1;
-            self.used += 1;
-            return;
-        }
-        self.names[self.used] = name;
-        self.counts[self.used] = 1;
-        self.used += 1;
-    }
-
-    /// `prefix ++ name` for a name known only at run time: copied for the process on its first count.
-    fn addJoined(self: *Tally, comptime prefix: []const u8, name: []const u8) void {
-        while (self.busy.cmpxchgWeak(false, true, .acquire, .monotonic) != null) std.atomic.spinLoopHint();
-        defer self.busy.store(false, .release);
-        for (self.names[0..self.used], self.counts[0..self.used]) |n, *c| {
-            if (n.len == prefix.len + name.len and std.mem.startsWith(u8, n, prefix) and std.mem.endsWith(u8, n, name)) {
-                c.* += 1;
-                return;
-            }
-        }
-        if (self.used >= capacity - 1) return self.insert(full);
-        self.insert(std.mem.concat(std.heap.page_allocator, u8, &.{ prefix, name }) catch full);
-    }
-
-    fn list(self: *Tally, out: *std.ArrayList(NameCount), gpa: std.mem.Allocator) !void {
-        while (self.busy.cmpxchgWeak(false, true, .acquire, .monotonic) != null) std.atomic.spinLoopHint();
-        defer self.busy.store(false, .release);
-        for (self.names[0..self.used], self.counts[0..self.used]) |n, c| try out.append(gpa, .{ .name = n, .count = c });
-    }
-};
-var by_name: Tally = .{};
-
-test "a full call tally counts what it cannot name under one entry, and writes nothing past its table" {
-    const t = std.testing;
-    const tally_box = try std.heap.page_allocator.create(Tally);
-    defer std.heap.page_allocator.destroy(tally_box);
-    tally_box.* = .{};
-    var buf: [16]u8 = undefined;
-    const extra = 77;
-    for (0..Tally.capacity - 1 + extra) |i| tally_box.addJoined("n", try std.fmt.bufPrint(&buf, "{d}", .{i}));
-    tally_box.add("one more");
-    try t.expectEqual(@as(usize, Tally.capacity), tally_box.used);
-    try t.expectEqualStrings(Tally.full, tally_box.names[Tally.capacity - 1]);
-    try t.expectEqual(@as(u64, extra + 1), tally_box.counts[Tally.capacity - 1]);
-}
-
-pub const NameCount = struct { name: []const u8, count: u64 };
-
-/// TEST-ONLY: the calls so far, per entry point.
-pub fn callsByName(out: *std.ArrayList(NameCount), gpa: std.mem.Allocator) anyerror!void {
-    if (comptime split.call_cooler_extern) return cooler_call.call("mlx_callsByName", .{ out, gpa });
-    try by_name.list(out, gpa);
-}
-
 const disabled_shape_sentinel: [8]c_int = @splat(0);
 const disabled_stride_sentinel: [8]usize = @splat(0);
 
@@ -847,28 +752,6 @@ pub fn mlx_reset_peak_memory() c_int {
     engine.resetPoolPeak(.process);
     return 0;
 }
-pub fn mlx_set_cache_limit(res: *usize, limit: usize) c_int {
-    res.* = limit;
-    return 0;
-}
-pub fn mlx_set_wired_limit(res: *usize, limit: usize) c_int {
-    res.* = limit;
-    return 0;
-}
-pub fn mlx_metal_command_buffer_count(res: *usize) c_int {
-    res.* = 0;
-    return 0;
-}
-
-pub const DecodeBuffers = struct {
-    budget_mb: c_int,
-
-    pub fn begin() DecodeBuffers {
-        return .{ .budget_mb = 0 };
-    }
-
-    pub fn end(_: DecodeBuffers) void {}
-};
 
 // ── Zig helper wrappers ──
 
@@ -1438,14 +1321,9 @@ pub fn check(ret: c_int) !void {
 }
 
 // ---------------------------------------------------------------------------
-// Wired-residency policy (mlxfast notes/47 class).
-//
-// MLX's Metal residency set has a capacity set by `mlx_set_wired_limit`. At
-// capacity 0 (MLX default) nothing is wired, and the driver re-establishes
-// residency for the whole RAM-resident model on every command buffer; the
-// policy wires up to `max_recommended_working_set_size`.
+// Metal device facts.
 
-/// What the default device says of itself. It does not change, so MLX is asked once a process (a failed query is
+/// What the default Metal device says of itself. It does not change, so it is asked once a process (a failed query is
 /// asked again).
 const DeviceFacts = struct {
     working_set: usize = 0,
@@ -1474,11 +1352,6 @@ pub fn maxRecommendedWorkingSet() usize {
     return (deviceFacts() orelse return 0).working_set;
 }
 
-/// Zero-MLX build: Cooler manages its own Metal residency sets directly.
-pub fn applyWiredPolicy() ?usize {
-    return null;
-}
-
 // mlx-c error latch. mlx-c's default error handler calls exit(-1) after the C boundary
 // already caught the exception, so a Metal working-set OOM killed the server (#353).
 // Our handler latches the message and returns; the engine raises a named error at its
@@ -1505,13 +1378,6 @@ pub const pool_cap_tag = "PoolOverBudget";
 pub fn mlxErrorIsTransientCap(msg: []const u8) bool {
     return std.mem.startsWith(u8, msg, transient_cap_tag) or std.mem.indexOf(u8, msg, pool_cap_tag) != null;
 }
-
-/// High-water of legacy MLX transient bytes (always 0 in zero-MLX builds).
-pub fn transientPeak() usize {
-    return 0;
-}
-
-pub fn resetTransientPeak() void {}
 
 /// Memory-class latched messages become a memory 503 (`[METAL] ... Insufficient Memory`,
 /// `[malloc]`/`[metal::malloc]` failures, `Resource limit exceeded`).
@@ -1570,9 +1436,6 @@ fn errorLogLevel(span: []const u8) log.Level {
     const want = expected_refusal_tls.get().* orelse return .err;
     return if (std.mem.indexOf(u8, span, want) != null) .debug else .err;
 }
-
-/// Zero-MLX build: Cooler latches errors directly via `latchError`.
-pub fn installErrorHandler() void {}
 
 /// True when an MLX call has failed since the last `takeError`.
 pub fn errorPending() bool {
@@ -1930,9 +1793,8 @@ test "a failure caught as MlxError settles the latch, so the next request's firs
     const t = std.testing;
     resetFaultChunkForTest();
     defer resetFaultChunkForTest();
-    installErrorHandler();
 
-    // The real route: an mlx-c call raises, the handler latches, `check` returns MlxError.
+    // The real route: a routed op fails, latches, and `check` returns MlxError.
     const s = gpuStream();
     defer _ = mlx_stream_free(s);
     const shape = [_]c_int{4};

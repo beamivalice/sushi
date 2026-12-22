@@ -458,8 +458,6 @@ fn warnLiveKvOffload(config: *const ModelConfig) void {
 pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
     load_clock.begin();
     defer load_clock.end();
-    generate_mod.logMlxCalls();
-    defer generate_mod.logMlxCalls();
     const had_error_at_start = mlx.errorPending();
     try model_mod.archGate(params.config);
     params.config.adaptive_tp = @import("runtime_state.zig").shared().adaptive_tp;
@@ -924,7 +922,7 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
     {
         const wired_t0 = load_clock.now();
         try weights_mod.settleWiredPin();
-        weights_mod.logWiredPolicy(mlx.applyWiredPolicy());
+        weights_mod.logWiredPolicy();
         load_clock.wiredDone(wired_t0);
     }
 
@@ -1105,7 +1103,6 @@ pub fn runLoadRequest(sch: *Scheduler, req: *LoadRequest) bool {
         @as(f64, @floatFromInt(req.entry.bytes_resident)) / 1_073_741_824.0,
     });
     if (@import("adaptive_serving.zig").currentPtr().*) |rt| rt.onModelReady(req.entry);
-    _ = mlx.applyWiredPolicy();
     finishLoadRequest(sch, req, .ok);
     return true;
 }
@@ -1149,7 +1146,7 @@ pub fn runUnloadRequest(sch: *Scheduler, req: *UnloadRequest) void {
     scheduler_mod.publishDiskStats(sch);
 
     if (left > 0) weights_mod.retryWiredPin();
-    if (!(was_cooler and left == 0)) weights_mod.logWiredPolicy(mlx.applyWiredPolicy());
+    if (!(was_cooler and left == 0)) weights_mod.logWiredPolicy();
 
     req.done_mu.lockUncancelable(sch.io);
     req.done = true;
@@ -1244,7 +1241,6 @@ test "preloadCpuState frees the parsed config when the tokenizer then fails to r
 
 test "a failed cold load drops the MLX error it latched and keeps one latched before it" {
     try mlx.requireGpu();
-    mlx.installErrorHandler();
     var reg = try ModelRegistry.init(testing.allocator, testing.io, null, 3, 0, null);
     defer reg.deinit();
     const entry = try reg.registerStub("m", "/m", 1);
@@ -1266,7 +1262,6 @@ test "a failed cold load drops the MLX error it latched and keeps one latched be
 
 test "a failed cold load hands its error over as it is, a refusal for memory or a setting and any other failure alike" {
     try mlx.requireGpu();
-    mlx.installErrorHandler();
     var reg = try ModelRegistry.init(testing.allocator, testing.io, null, 3, 0, null);
     defer reg.deinit();
     const entry = try reg.registerStub("m", "/m", 1);

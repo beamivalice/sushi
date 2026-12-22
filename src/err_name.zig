@@ -451,7 +451,6 @@ pub const Known = error{
     NotEvaluated,
     NotRowContiguous,
     TensorNull,
-    MlxAtRest,
     EnvUnparsed,
     DryReadback,
     DryHostWrite,

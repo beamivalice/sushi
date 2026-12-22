@@ -2,7 +2,7 @@
 //! `dsv41.zig:calibrateStages`, `dsv41_loop_fold.zig`).
 //!
 //! Routes exclusively through Sushi's native Cooler engine (`src/tensor/route.zig`) with ZERO
-//! `libmlxc` runtime calls (`eng.mlxCalls()` stays 0). Keeping the single engine import here
+//! `libmlxc` runtime calls. Keeping the single engine import here
 //! allows `build.zig` / `enc-decouple` to swap the import to `host.tensor_api.engine` in 1 line.
 const std = @import("std");
 const host = @import("mlx_host");

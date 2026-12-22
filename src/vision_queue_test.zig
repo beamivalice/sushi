@@ -508,12 +508,8 @@ test "an encoder on the engine's stream joins its tower's spans there, with no M
     const blocks = [_]MediaBlock{ .{ .kind = .image, .rows = 1 }, .{ .kind = .image, .rows = 1 } };
     const media = DeferredMedia{ .allocator = testing.allocator, .images = &images, .videos = &.{}, .blocks = &blocks };
     var refusal: ?MediaRefusal = null;
-    const calls_before = mlx.engine.mlxCalls();
-    const lends_before = mlx.engine.stats().lends;
     const joined = try encodeMediaAfterRestore(&sch, &model, &media, 0, .{}, &refusal);
     defer _ = mlx.mlx_array_free(joined.embeddings.?);
-    try testing.expectEqual(calls_before, mlx.engine.mlxCalls());
-    try testing.expectEqual(lends_before, mlx.engine.stats().lends);
     try testing.expect(mlx.engine.isOurs(joined.embeddings.?) and !mlx.engine.active);
     try testing.expectEqualSlices(c_int, &.{ 1, 2, 4 }, mlx.getShape(joined.embeddings.?));
 }

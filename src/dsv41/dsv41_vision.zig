@@ -1331,13 +1331,9 @@ test "dsv41 vision: the tower on the engine's stream asks no MLX op, lends nothi
         const patches = mlx.mlx_array_new_data(px.ptr, &[_]c_int{ ci(n), 48 }, 2, .float32);
         defer _ = mlx.mlx_array_free(patches);
 
-        const ops_before = mlx.engine.mlxOps();
-        const lends_before = mlx.engine.stats().lends;
         const made_before = mlx.engine.pipelinesMade().count;
         const got = try on_engine.forward(patches, grid[0], grid[1]);
         defer _ = mlx.mlx_array_free(got);
-        try testing.expectEqual(ops_before, mlx.engine.mlxOps());
-        try testing.expectEqual(lends_before, mlx.engine.stats().lends);
         try testing.expectEqual(made_before, mlx.engine.pipelinesMade().count);
 
         try testing.expect(mlx.engine.isOurs(got));
@@ -1465,10 +1461,8 @@ test "dsv41 vision: an image under every generation's vector limit runs its line
     for (&px, 0..) |*x, i| x.* = @as(f32, @floatFromInt(i % 17)) / 8 - 1;
     const patches = mlx.mlx_array_new_data(&px, &[_]c_int{ 4, 48 }, 2, .float32);
     defer _ = mlx.mlx_array_free(patches);
-    const ops_before = mlx.engine.mlxOps();
     const got = try on_engine.forward(patches, 2, 2);
     defer _ = mlx.mlx_array_free(got);
-    try testing.expectEqual(ops_before, mlx.engine.mlxOps());
     try testing.expect(mlx.engine.isOurs(got));
     try mlx.check(mlx.mlx_array_eval(got));
 }
@@ -1519,9 +1513,7 @@ test "dsv41 vision: a Cooler load refuses a tower the engine does not port by na
     defer w.deinit();
     try testing.expect(engineGap(floorless) != null);
     const cooler = configOf(floorless, tiny_dim);
-    const calls = mlx.engine.mlxCalls();
     try expectError(error.VisionTowerNotPorted, Dsv41Vision.init(testing.allocator, cooler, &w));
-    try testing.expectEqual(calls, mlx.engine.mlxCalls());
 }
 
 test "dsv41 vision: the fewest patches and aligner cells any image gives the release tower, over every thin size" {
@@ -1546,8 +1538,6 @@ test "dsv41 vision: at the release's geometry the engine's tower loads and encod
     defer mlx.engine.budget(1 << 62) catch {};
     // A load that follows a forward meets that forward's cap: here a sixth of the aligner's first codes.
     try mlx.engine.budget(8 << 20);
-    const load_ops = mlx.engine.mlxOps();
-    const load_stats = mlx.engine.stats();
     const cooler = configOf(v, 5120);
     // The model's load has sealed the engine by the time the tower loads.
     mlx.engine.seal(true);
@@ -1556,11 +1546,7 @@ test "dsv41 vision: at the release's geometry the engine's tower loads and encod
     var on_engine = try Dsv41Vision.init(testing.allocator, cooler, &we);
     defer on_engine.deinit();
     try testing.expectEqual(late, mlx.engine.latePipelines());
-    // The Cooler load requantized on the engine: nothing asked of MLX, no weight taken from it or lent to it.
     try testing.expect(mlx.engine.isOurs(on_engine.blocks[0].wqkv.q.?.w));
-    try testing.expectEqual(load_ops, mlx.engine.mlxOps());
-    try testing.expectEqual(load_stats.imports, mlx.engine.stats().imports);
-    try testing.expectEqual(load_stats.lends, mlx.engine.stats().lends);
 
     // 1 x 1 scales up to the 546 px square (1,521 patches); 5000 x 50 is the thin canvas; 2000 x 1500 a large one;
     // 561 x 2790 gives 8,200 patches, a last query chunk of 8 rows over more than 8,192 keys.
@@ -1612,21 +1598,9 @@ test "dsv41 vision: at the release's geometry the engine's tower loads and encod
         const patches = mlx.mlx_array_new_data(px.bytes.ptr, &[_]c_int{ ci(n), 588 }, 2, .float32);
         defer _ = mlx.mlx_array_free(patches);
 
-        const ops_before = mlx.engine.mlxOps();
-        const lends_before = mlx.engine.stats().lends;
         const made_before = mlx.engine.pipelinesMade().count;
-        const calls_before = mlx.calls.load(.monotonic);
-        var named_before: std.ArrayList(mlx.NameCount) = .empty;
-        defer named_before.deinit(testing.allocator);
-        try mlx.callsByName(&named_before, testing.allocator);
         const got = try on_engine.forward(patches, px.grid_h, px.grid_w);
         defer _ = mlx.mlx_array_free(got);
-        try testing.expectEqual(ops_before, mlx.engine.mlxOps());
-        try testing.expectEqual(lends_before, mlx.engine.stats().lends);
-        // One array is MLX's, this test's patches: a pass reads it 12 times (availability, bytes, buffer, shape,
-        // strides, dtype).
-        try testing.expect(mlx.calls.load(.monotonic) - calls_before < 20);
-        try expectOnlyImportReads(named_before.items);
         // The warm covers the pipelines an image of any size reaches.
         try testing.expectEqual(@as(c_int, @intCast(spanRows(px.grid_h, px.grid_w, v.downsample))), mlx.getShape(got)[1]);
         try mlx.check(mlx.mlx_array_eval(got));
@@ -1800,33 +1774,15 @@ test "dsv41 vision: the requantized tower stays within bf16's drift of the bf16 
         one.deinit();
         std.debug.print("[vision-q8] aligner.w1 quantized: active +{d} B, billed {d} B\n", .{ probe[1] - probe[0], quantizedBytes(5120, 9216) });
         for ([_]*Dsv41Vision{ &db, &dq }, [_][]const u8{ "bf16", "q8" }) |d, name| {
-            mlx.resetTransientPeak();
+            mlx.engine.resetPoolPeak(.phase);
             const o = try d.forward(patches, px.grid_h, px.grid_w);
             _ = mlx.mlx_array_free(o);
-            std.debug.print("[vision-q8] {s} encode transient peak {d:.3} GiB\n", .{ name, @as(f64, @floatFromInt(mlx.transientPeak())) / (1 << 30) });
+            std.debug.print("[vision-q8] {s} encode transient peak {d:.3} GiB\n", .{ name, @as(f64, @floatFromInt(mlx.engine.poolPeak(.phase))) / (1 << 30) });
         }
         try testing.expect(worst_cos > 0.998);
         try testing.expect(gt.cos > 0.998);
     }
     try testing.expect(gs.cos > 0.998);
-}
-
-/// The calls into mlx-c since `named_before` are the reads of imported weights and nothing else: no op, no eval.
-fn expectOnlyImportReads(named_before: []const mlx.NameCount) !void {
-    var now: std.ArrayList(mlx.NameCount) = .empty;
-    defer now.deinit(testing.allocator);
-    try mlx.callsByName(&now, testing.allocator);
-    const allowed = [_][]const u8{ "mlx_array_free", "mlx_array_ndim", "mlx_array_shape", "mlx_array_dtype", "_mlx_array_is_available", "mlx_array_data_uint8", "_mlx_array_metal_buffer", "mlx_array_strides", "mlx_array_set" };
-    for (now.items) |n| {
-        var was: u64 = 0;
-        for (named_before) |b| if (std.mem.eql(u8, b.name, n.name)) {
-            was = b.count;
-        };
-        if (n.count == was) continue;
-        for (allowed) |name| {
-            if (std.mem.eql(u8, name, n.name)) break;
-        } else return error.AnMlxCallThatIsNotAnImportRead;
-    }
 }
 
 test "dsv41 vision: letterbox clamps extreme aspect ratios to >= 1 px and preprocess rejects short buffers" {

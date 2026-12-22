@@ -9,7 +9,6 @@ const metal = @import("../metal.zig");
 const core = @import("core.zig");
 const timeline = @import("../timeline_trace.zig");
 const pool_class = @import("pool_class.zig");
-const storage = @import("storage.zig");
 const ops = @import("ops.zig");
 pub const kernel = @import("kernel.zig");
 const stock = @import("stock.zig");
@@ -31,8 +30,8 @@ const Tensor = core.Tensor;
 const gpa = std.heap.c_allocator;
 
 // ── The engine's scope ──
-// `enabled`, `active`, the holds, MLX's allocator at rest and the seal are written in this file alone (lint rule
-// `scope-state`): a span that moves one gives back what it found (`Scope`, `Makers`, `Turn`, `Seal`), on every path.
+// `enabled`, `active`, the holds, and the seal are written in this file alone (lint rule `scope-state`):
+// a span that moves one gives back what it found (`Scope`, `Makers`, `Turn`, `Seal`), on every path.
 
 /// Always on: Sushi runs exclusively on Sushi Cooler.
 pub var enabled: bool = true;
@@ -67,11 +66,6 @@ pub fn ownWeights() bool {
 pub fn setOwnWeights(on: bool) void {
     if (comptime split.call_cooler_extern) return cooler_call.call("route_setOwnWeights", .{on});
     own_weights = on;
-}
-
-pub fn mlxOps() u64 {
-    if (comptime split.call_cooler_extern) return cooler_call.call("route_mlxOps", .{});
-    return mlx_ops;
 }
 
 pub fn refusalCount() u64 {
@@ -139,26 +133,12 @@ pub const Scope = struct {
 
 var holds: u32 = 0;
 
-/// MLX's allocator as the first hold found it, its pool emptied. Nothing of MLX's is made or freed under a hold, so
-/// the readings stay true to the hold's end and the seam answers with them, on any thread, without a call.
-pub const MlxAtRest = struct {
-    on: std.atomic.Value(bool) = .init(false),
-    active: std.atomic.Value(usize) = .init(0),
-    cache: std.atomic.Value(usize) = .init(0),
-    peak: std.atomic.Value(usize) = .init(0),
-    external: std.atomic.Value(usize) = .init(0),
-};
-pub var mlx_at_rest: MlxAtRest = .{};
-
 /// A load that is the engine's alone holds the engine's scope open from its first tensor to its unload: every host
 /// array and vector made for it is the engine's, and an op on an MLX stream is refused by name.
 pub fn hold() void {
     if (comptime split.call_cooler_extern) return cooler_call.call("route_hold", .{});
     // A hold is the engine's own load: the engine exists from the first one on.
     enabled = true;
-    if (holds == 0) {
-        mlx_at_rest.on.store(true, .release);
-    }
     holds += 1;
     active = true;
 }
@@ -170,7 +150,6 @@ pub fn unhold() void {
     active = false;
     // A seal is a load's: with no load of the engine's left, the next one's pipelines are its own warm, not late.
     core.sealed = false;
-    mlx_at_rest.on.store(false, .release);
 }
 
 pub fn holding() bool {
@@ -269,11 +248,8 @@ pub fn leftByTest(w: *std.Io.Writer, kept: u32, kept_lights: usize) bool {
 }
 
 /// The inference thread turns to work for one model, a load of which is the engine's (`own`) or not. While a load
-/// holds, the engine's scope and MLX's allocator at rest are for the engine's own models alone: a turn to any other
-/// model steps out of both for its span, and `end` gives back what the turn found. A turn that changes neither (one
-/// of the engine's inside another) asks MLX nothing. MLX's allocator is read again only by the turn that woke it, with
-/// its pool left to the model that filled it; what MLX was owed while at rest is done as its turn begins. In a process
-/// no load holds, a turn is nothing.
+/// holds, the engine's scope is for the engine's own models alone: a turn to any other model steps out for its span,
+/// and `end` gives back what the turn found. In a process no load holds, a turn is nothing.
 pub fn turnTo(own: bool) Turn {
     if (comptime split.call_cooler_extern) return cooler_call.call("route_turnTo", .{own});
     return turnToModel(own, null);
@@ -310,17 +286,11 @@ pub fn turnToModel(own: bool, slot: ?*BudgetSlot) Turn {
     if (depth == frames.len) @panic("engine: turns nested past 32");
     frames[depth] = .{ .turn = turn_slot, .found = budget_slot, .gate = core.poolGate() };
     depth += 1;
-    const was: Turn = .{ .took = true, .active = active, .rest = mlx_at_rest.on.load(.acquire) };
+    const was: Turn = .{ .took = true, .active = active };
     turn_slot = if (own) slot else null;
     installCap(turn_slot);
     core.gatePool(if (turn_slot) |t| t.gate else .open);
     active = own;
-    if (own == was.rest) return was;
-    if (own) {
-        mlx_at_rest.on.store(true, .release);
-    } else {
-        mlx_at_rest.on.store(false, .release);
-    }
     return was;
 }
 
@@ -362,7 +332,6 @@ pub fn forgetSlot(slot: *BudgetSlot) void {
 pub const Turn = struct {
     took: bool = false,
     active: bool = false,
-    rest: bool = false,
 
     pub fn end(self: Turn) void {
         if (comptime split.call_cooler_extern) return cooler_call.call("route_Turn_end", .{self});
@@ -375,12 +344,6 @@ pub const Turn = struct {
         core.gatePool(found.gate);
         if (depth > 0) installCap(found.found);
         active = self.active;
-        if (self.rest == mlx_at_rest.on.load(.acquire)) return;
-        if (self.rest) {
-            mlx_at_rest.on.store(true, .release);
-            return;
-        }
-        mlx_at_rest.on.store(false, .release);
     }
 };
 
@@ -451,15 +414,6 @@ pub fn moveToMapped(a: A, ptr: [*]u8, len: usize, payload: ?*anyopaque, release:
     return true;
 }
 
-/// Ops that went to MLX while the engine is on: what a request still builds there.
-pub var mlx_ops: u64 = 0;
-
-/// Calls into mlx-c since the process started, whichever side asked (`mlx.calls`).
-pub fn mlxCalls() u64 {
-    if (comptime split.call_cooler_extern) return cooler_call.call("route_mlxCalls", .{});
-    return mlx.calls.load(.monotonic);
-}
-
 pub const Side = enum {
     mlx,
     engine,
@@ -497,38 +451,6 @@ pub fn refuseRuntime(msg: [:0]const u8) c_int {
 
 pub fn refuse(comptime name: []const u8, comptime why: []const u8) c_int {
     return refuseRuntime("[engine] " ++ name ++ ": " ++ why);
-}
-
-/// `a`, a tensor of ours, as an MLX array over the same bytes; the tensor keeps the array. A view is made
-/// row-contiguous first.
-pub fn lend(a: A) ?A {
-    if (comptime split.call_cooler_extern) return cooler_call.call("route_lend", .{a});
-    return lendOf(a) catch |e| {
-        _ = fail("lend", e);
-        return null;
-    };
-}
-
-/// Whether the array `lend(a)` gives is the caller's to free after the MLX call that takes it (`storage.lendsOnce`).
-pub fn lendsOnce(a: A) bool {
-    if (comptime split.call_cooler_extern) return cooler_call.call("route_lendsOnce", .{a});
-    return storage.lendsOnce(core.of(a));
-}
-
-fn lendOf(a: A) core.Error!A {
-    const was_once = storage.lendsOnce(core.of(a));
-    const t = try core.ready(a);
-    if (t.twin.ctx == null) {
-        // Check `core.lend` refusal preconditions before `contiguousCopy`/`adopt` so a failed
-        // lend never moves a persistent tensor onto an active arena store.
-        if (core.planActive()) return core.refusing("a tensor lent to MLX inside a recording", error.TensorUnsupported);
-        if (t.store.escaped) return core.refusing("an arena store its execution left alive, lent to MLX", error.PlanEscape);
-        if (t.store.origin == .arena) return core.refusing("an arena store lent to MLX: its bytes are an execution's", error.TensorUnsupported);
-        if (mlx.engine.mlx_at_rest.on.load(.monotonic)) return error.MlxAtRest;
-        if (t.offset != 0 or !t.rowContiguous()) core.adopt(t, try ops.contiguousCopy(t));
-    }
-    std.debug.assert(was_once == (t.store.origin == .mapped and t.twin.ctx == null));
-    return core.lend(t);
 }
 
 var refusal_trace_env: ?bool = null;
@@ -622,7 +544,7 @@ pub fn mlx_array_set(dst: *A, src: A) c_int {
             dst.ctx = null;
         }
         if (src.ctx == null) return 0;
-        return fail("array_set", error.MlxAtRest);
+        return fail("array_set", core.refusing("non-Cooler handle in zero-MLX build", error.TensorUnsupported));
     }
     const from = core.ready(src) catch |e| return fail("array_set", e);
     return put(dst, core.share(from) catch |e| return fail("array_set", e));
@@ -1061,7 +983,6 @@ pub fn setPassPhase(now: PassPhase) PassPhase {
 }
 pub const trim = core.trim;
 pub const makeCopiesAhead = ops.makeCopiesAhead;
-pub const settleMlxAliases = core.settleMlxAliases;
 
 pub const nowNs = core.nowNs;
 
@@ -1253,7 +1174,7 @@ pub fn mlx_vector_array_append_value(v: V, a: A) c_int {
 
 /// The arrays of a vector as tensors: the caller gives them to `releaseAll`.
 fn takeAll(v: V) core.Error![]*Tensor {
-    if (!isVec(v)) return error.MlxAtRest;
+    if (!isVec(v)) return core.refusing("non-Cooler vector in zero-MLX build", error.TensorUnsupported);
     const count = vecOf(v).items.items.len;
     const out = try gpa.alloc(*Tensor, count);
     errdefer gpa.free(out);
@@ -1278,7 +1199,7 @@ pub fn mlx_eval(v: V) c_int {
         for (vecOf(v).items.items) |a| {
             if (core.isOurs(a)) {
                 _ = core.ready(a) catch |e| return fail("eval", e);
-            } else return fail("eval", error.MlxAtRest);
+            } else return fail("eval", core.refusing("non-Cooler handle in zero-MLX build", error.TensorUnsupported));
         }
     }
     core.sync() catch |e| return fail("eval", e);
@@ -1292,7 +1213,7 @@ pub fn mlx_async_eval(v: V) c_int {
         for (vecOf(v).items.items) |a| {
             if (core.isOurs(a)) {
                 _ = core.ready(a) catch |e| return fail("async_eval", e);
-            } else return fail("async_eval", error.MlxAtRest);
+            } else return fail("async_eval", core.refusing("non-Cooler handle in zero-MLX build", error.TensorUnsupported));
         }
     }
     core.submit() catch |e| return fail("async_eval", e);

@@ -3581,18 +3581,15 @@ test "turnFor: postPrefillTerminalWith, cullDecodingWith, failPrefill, and QSA-g
     const Hook = struct {
         var calls: usize = 0;
         var active: bool = false;
-        var rest: bool = false;
 
         fn reset() void {
             calls = 0;
             active = false;
-            rest = false;
         }
 
         fn commit(_: *Scheduler, _: *Slot) void {
             calls += 1;
             active = mlx.engine.active;
-            rest = mlx.engine.mlx_at_rest.on.load(.acquire);
         }
     };
 
@@ -3600,7 +3597,7 @@ test "turnFor: postPrefillTerminalWith, cullDecodingWith, failPrefill, and QSA-g
     defer @import("test_support.zig").restoreEngine(was_enabled);
     mlx.engine.hold();
     defer arch_handle.engineHoldEnd();
-    try testing.expect(mlx.engine.active and mlx.engine.mlx_at_rest.on.load(.acquire));
+    try testing.expect(mlx.engine.active);
 
     // Build Cooler-side slot caches under the held Cooler scope.
     const slot_term = try sch.submit(.{ .model = &model, .prompt_ids = &.{ 1, 2 }, .sampling = .{}, .eos_token_ids = &.{}, .max_tokens = 2 });
@@ -3629,38 +3626,28 @@ test "turnFor: postPrefillTerminalWith, cullDecodingWith, failPrefill, and QSA-g
     slot_cull.cancelled.store(true, .release);
     try sch.decoding.append(allocator, slot_cull);
 
-    // 1. postPrefillTerminalWith: commit callback and releaseNativeState stay in Cooler's turn with zero rest_breaks.
+    // 1. postPrefillTerminalWith: commit callback and releaseNativeState stay in Cooler's turn.
     Hook.reset();
-    const breaks0 = mlx.rest_breaks.load(.monotonic);
     try testing.expect(postPrefillTerminalWith(&sch, slot_term, Hook.commit));
     try testing.expectEqual(@as(usize, 1), Hook.calls);
     try testing.expect(Hook.active);
-    try testing.expect(Hook.rest);
-    try testing.expectEqual(breaks0, mlx.rest_breaks.load(.monotonic));
-    try testing.expect(mlx.engine.active and mlx.engine.mlx_at_rest.on.load(.acquire));
+    try testing.expect(mlx.engine.active);
 
-    // 2. cullDecodingWith: commit callback and releaseNativeState stay in Cooler's turn with zero rest_breaks.
+    // 2. cullDecodingWith: commit callback and releaseNativeState stay in Cooler's turn.
     Hook.reset();
-    const breaks1 = mlx.rest_breaks.load(.monotonic);
     cullDecodingWith(&sch, Hook.commit);
     try testing.expectEqual(@as(usize, 1), Hook.calls);
     try testing.expect(Hook.active);
-    try testing.expect(Hook.rest);
-    try testing.expectEqual(breaks1, mlx.rest_breaks.load(.monotonic));
-    try testing.expect(mlx.engine.active and mlx.engine.mlx_at_rest.on.load(.acquire));
+    try testing.expect(mlx.engine.active);
 
-    // 3. failPrefill: releaseNativeState frees Cooler shared views inside Cooler's turn with zero rest_breaks.
-    const breaks2 = mlx.rest_breaks.load(.monotonic);
+    // 3. failPrefill: releaseNativeState frees Cooler shared views inside Cooler's turn.
     failPrefill(slot_fail, error.OutOfMemory);
-    try testing.expectEqual(breaks2, mlx.rest_breaks.load(.monotonic));
-    try testing.expect(mlx.engine.active and mlx.engine.mlx_at_rest.on.load(.acquire));
+    try testing.expect(mlx.engine.active);
 
-    // 4. QSA-gap retry: cache.truncate / resetTables / resetForRetry stay in Cooler's turn with zero rest_breaks.
-    const breaks3 = mlx.rest_breaks.load(.monotonic);
+    // 4. QSA-gap retry: cache.truncate / resetTables / resetForRetry stay in Cooler's turn.
     const sv_retry = sched_hooks.slotPrefillView(slot_retry);
     sp_retry.retryQsaHistoryGap(&sv_retry, &sched_hooks.prefill_hooks);
-    try testing.expectEqual(breaks3, mlx.rest_breaks.load(.monotonic));
-    try testing.expect(mlx.engine.active and mlx.engine.mlx_at_rest.on.load(.acquire));
+    try testing.expect(mlx.engine.active);
 }
 
 test "QSA-gap retry clears restored_entry, restored_disk, sp.restored, and ring_cps.fork on the slot" {

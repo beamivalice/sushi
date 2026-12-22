@@ -49,7 +49,7 @@ test "step5 late: after a Cooler load's served warm, image encode + splice and j
         cooler.discard();
         return e;
     };
-    defer _ = cooler.close();
+    defer cooler.close();
     defer tower.deinit();
     try cooler.serve();
 

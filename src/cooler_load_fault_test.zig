@@ -115,7 +115,7 @@ test "cooler contract: a Cooler load refused at a pool buffer where its cleanup 
             {
                 var first: Load = undefined;
                 try first.openLight(C, dir, true);
-                defer _ = first.close();
+                defer first.close();
                 try ManifestCache.markLoaded(dir);
                 want = try greedy(&first, prompt, 8);
             }
@@ -141,7 +141,7 @@ test "cooler contract: a Cooler load refused at a pool buffer where its cleanup 
                 };
                 const c0 = mlx.engine.fault.count();
                 try counted.load(dir);
-                defer _ = counted.close();
+                defer counted.close();
                 const c1 = mlx.engine.fault.count();
                 if (check_serve) {
                     try counted.serve();
@@ -184,7 +184,7 @@ test "cooler contract: a Cooler load refused at a pool buffer where its cleanup 
                 mlx.engine.fault.disarm();
                 errdefer std.debug.print("cooler contract: the load refused at pool buffer {d} of {d} ({s}) left {any} -> {any}\n", .{ k, asks[0] + asks[1], if (r) |_| "it loaded" else |_| "it failed", base, Sheet.now() });
                 if (r) |_| {
-                    _ = fx.close();
+                    fx.close();
                     try testing.expect(!mlx.errorPending());
                 } else |_| _ = mlx.takeError(&msg);
                 try testing.expect(fired);
@@ -198,7 +198,7 @@ test "cooler contract: a Cooler load refused at a pool buffer where its cleanup 
             }
             var after: Load = undefined;
             try after.openLight(C, dir, true);
-            defer _ = after.close();
+            defer after.close();
             var got = try greedy(&after, prompt, 8);
             defer got.deinit(testing.allocator);
             try testing.expectEqualSlices(u32, want.items, got.items);
@@ -224,7 +224,7 @@ test "cooler contract: a Cooler warm's image splice refused at any of its pool b
                 return error.SkipZigTest;
             }
             try ld.loadLight(dir);
-            defer _ = ld.close();
+            defer ld.close();
             // The splice is a step of the warm, which asks the pool by design (D64); the sealed load's gate opens as a warm's does.
             @import("arch/handle.zig").warmBegins(ld.xfm);
             var seen: std.AutoHashMapUnmanaged(u64, void) = .empty;
@@ -273,7 +273,7 @@ test "cooler contract: a Cooler load failed at the first checked MLX call of any
                     if (phase == .load and !ManifestCache.wasLoaded(dir)) {
                         var light: Load = undefined;
                         try light.openLight(C, dir, true);
-                        _ = light.close();
+                        light.close();
                         try ManifestCache.markLoaded(dir);
                     } else if (phase == .serve) {
                         have_manifest = try ManifestCache.seed(dir, tmp.dir);
@@ -284,7 +284,7 @@ test "cooler contract: a Cooler load failed at the first checked MLX call of any
                             mlx.engine.pipeline_registry.resetForTest();
                             var warm: Load = undefined;
                             try warm.open(C, dir, true);
-                            _ = warm.close();
+                            warm.close();
                             try ManifestCache.markLoaded(dir);
                             try ManifestCache.capture(dir, tmp.dir);
                             // Re-seed `tmp.dir` with the filtered manifest (keeping only the `"served warm"` marker)
@@ -349,7 +349,7 @@ test "cooler contract: a second Cooler load beside a sealed one whose warm fails
             defer mlx.engine.fault.disarm();
             var first: Load = undefined;
             try first.openLight(C, dir, true);
-            defer _ = first.close();
+            defer first.close();
             try testing.expect(mlx.engine.sealed());
             // Beside a load on the ledger the second is refused by name (D90), and the first stays sealed.
             if (first.config.static_ledger != null) {
@@ -364,7 +364,7 @@ test "cooler contract: a second Cooler load beside a sealed one whose warm fails
             const r = fx.serve();
             mlx.engine.fault.disarm();
             if (r) |_| {
-                _ = fx.close();
+                fx.close();
                 return error.SkipZigTest;
             } else |_| {}
             var msg: [300]u8 = undefined;
@@ -401,7 +401,7 @@ fn faultedLoad(comptime C: type, dir: []const u8, phase: Phase, k: u64) !Faulted
     } else |e| e;
     const fired = mlx.fault.didFire();
     if (r) {
-        _ = fx.close();
+        fx.close();
     } else |_| {
         var msg: [300]u8 = undefined;
         _ = mlx.takeError(&msg);

@@ -1788,7 +1788,7 @@ test "PrefillJob.init on Qwen4 Cooler keeps another slot MTP head QSA hold intac
             const io = std.Io.Threaded.global_single_threaded.io();
             var ld: contract.Load = undefined;
             try ld.openLight(C, dir, true);
-            defer _ = ld.close();
+            defer ld.close();
             const turn = arch_handle.turnFor(ld.h, &ld.config);
             defer turn.end();
             defer arch_sched.endRequest(&ld.config);

@@ -174,7 +174,7 @@ fn warmEnteredOpts(comptime C: type, dir: []const u8, opts: WarmOpts) !WarmEnter
     try cooler.prepare(C, dir, true);
     opts.apply(&cooler.config);
     try cooler.load(dir);
-    defer _ = cooler.close();
+    defer cooler.close();
 
     const job = cooler_lifecycle.JobTurn.begin(cooler.h, &cooler.config);
     defer job.end();
@@ -228,7 +228,7 @@ test "cooler contract: a pipeline a Cooler request compiles late is written to t
             mlx.engine.pipeline_registry.resetForTest();
             var cooler: Load = undefined;
             try cooler.open(C, dir, true);
-            defer _ = cooler.close();
+            defer cooler.close();
             const key = shared.writtenKey() orelse return error.NoManifestWritten;
             // Capture the clean default-shape manifest before any request runs (so `SeedCache` can never capture a
             // late-rewritten manifest or the synthetic late op below), then record its warmed tokens.
@@ -284,7 +284,7 @@ fn warmRunsOpts(comptime C: type, dir: []const u8, opts: WarmOpts, out_key: ?*?@
     if (opts.chunk != 0) settings.shared().launch = .{ .prefill_chunk_max = opts.chunk, .prefill_chunk_min = opts.chunk };
     defer settings.shared().launch = was;
     try cooler.loadServed(dir);
-    defer _ = cooler.close();
+    defer cooler.close();
     if (out_key) |k| k.* = @import("arch/cooler_pipelines.zig").writtenKey();
     return cooler_warm.runs_for_test - before;
 }
@@ -357,7 +357,7 @@ test "cooler contract: a load that fails after its manifest settled leaves the n
             const before = cooler_warm.runs_for_test;
             var cooler: Load = undefined;
             try cooler.open(C, dir, true);
-            defer _ = cooler.close();
+            defer cooler.close();
             const again = cooler_warm.runs_for_test - before;
             errdefer std.debug.print("served warms that ran: first={d} again={d}\n", .{ first, again });
             try testing.expectEqual(@as(u32, 1), first);
@@ -398,7 +398,7 @@ test "cooler contract: a marker recorded while a load's weights loaded lands in 
             {
                 var cooler: Load = undefined;
                 try cooler.open(C, dir, true);
-                defer _ = cooler.close();
+                defer cooler.close();
                 key = shared.writtenKey() orelse return error.NoManifestWritten;
             }
             try testing.expect(try holdsMarker(tmp.dir, key, "tower/this-load"));
@@ -643,7 +643,7 @@ test "cooler contract: a manifest's served-warm marker written under one MTP set
                 setMtpSettings(null);
                 var first: Load = undefined;
                 try first.open(Q, dir, true);
-                defer _ = first.close();
+                defer first.close();
                 try SeedCache.capture(dir, .{ .chunk = 512, .mtp_written = true }, written.dir, null, null);
                 // A load with no drafter: its warm reads no MTP setting, so there is nothing for its marker to keep apart.
                 if (@import("generate.zig").MtpHeadRef.fromModel(first.xfm, true, null) == null) return error.SkipZigTest;
@@ -662,7 +662,7 @@ test "cooler contract: a manifest's served-warm marker written under one MTP set
             const before = cooler_warm.runs_for_test;
             var cooler: Load = undefined;
             try cooler.open(Q, dir, true);
-            defer _ = cooler.close();
+            defer cooler.close();
             const control_runs = cooler_warm.runs_for_test - before;
             const drafter = @import("generate.zig").MtpHeadRef.fromModel(cooler.xfm, cooler.mtpOn(), null);
             const control_drafts = drafter != null;
@@ -741,7 +741,7 @@ test "cooler contract: a Cooler load whose manifest holds a served warm of anoth
                 const asked = if (cooler_warm.longest_for_test) |l| l.asked else null;
                 try SeedCache.capture(dir, opts, tmp.dir, asked, null);
             }
-            defer _ = cooler.close();
+            defer cooler.close();
             // The manifest of another scope: the build stays, what selects the pack's kernels does not.
             var it = tmp.dir.iterate();
             var from: [dir_len]u8 = undefined;
@@ -782,7 +782,7 @@ test "cooler contract: a reload of a pack in its own scope skips its served warm
                 } else {
                     var cooler: Load = undefined;
                     try cooler.openLight(C, dir, true);
-                    defer _ = cooler.close();
+                    defer cooler.close();
                     var sv: Served = undefined;
                     try sv.init(&cooler, dir);
                     defer sv.deinit();
@@ -793,7 +793,7 @@ test "cooler contract: a reload of a pack in its own scope skips its served warm
                 var cooler: Load = undefined;
                 const before = cooler_warm.runs_for_test;
                 try cooler.open(C, dir, true);
-                defer _ = cooler.close();
+                defer cooler.close();
                 try testing.expectEqual(@as(u32, 1), cooler_warm.runs_for_test - before);
                 var sv: Served = undefined;
                 try sv.init(&cooler, dir);
@@ -806,7 +806,7 @@ test "cooler contract: a reload of a pack in its own scope skips its served warm
             var cooler: Load = undefined;
             const before = cooler_warm.runs_for_test;
             try cooler.open(C, dir, true);
-            defer _ = cooler.close();
+            defer cooler.close();
             try testing.expectEqual(@as(u32, 0), cooler_warm.runs_for_test - before);
             {
                 const late = mlx.engine.latePipelines();

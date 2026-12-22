@@ -372,7 +372,6 @@ fn ringMarksCapture(kv_cfg: KVQuantConfig) !void {
 /// `mlx_metal_is_available` is true for a Metal-enabled build with no usable
 /// GPU, so this probes a real stream plus a 1x1 zeros+eval instead.
 fn mlxDeviceUsable() bool {
-    mlx.installErrorHandler();
     var trash: [256]u8 = undefined;
     if (mlx.errorPending()) _ = mlx.takeError(&trash);
     if (mlx.noGpuBackend()) return false;
@@ -1396,10 +1395,8 @@ test "batched KV append on Cooler: appendFromStacked uses fused sushi_kv_quant_a
         const stacked_v = try kvAppendPacked(3, 1, 0x7702, s);
         defer _ = mlx.mlx_array_free(stacked_v);
 
-        const mlx_before = mlx.engine.mlxCalls();
         try KVCache.appendFromStacked(stacked_k, stacked_v, &solo_ptrs, 0, s, 0, false);
         try KVCache.appendFromStacked(stacked_k, stacked_v, &batched_ptrs, 0, s, 0, true);
-        try testing.expectEqual(mlx_before, mlx.engine.mlxCalls());
 
         for (0..3) |i| {
             try testing.expectEqual(solo[i].entries[0].offset, batched[i].entries[0].offset);

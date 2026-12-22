@@ -160,17 +160,9 @@ pub fn settleWiredPin() error{WiredPinFailed}!void {
     }
 }
 
-pub fn logWiredPolicy(limit: ?usize) void {
+pub fn logWiredPolicy() void {
     const snap = wired_pin.snapshot();
-    if (limit) |bytes| {
-        if (snap.mode == .off) {
-            log.info("[wired] limit={d} MB, pin=off\n", .{bytes >> 20});
-        } else if (snap.pinned_bytes > 0 or snap.unpinned_bytes > 0) {
-            log.info("[wired] limit={d} MB, pin={s} locked={d} MB\n", .{ bytes >> 20, snap.mode.label(), bytesToMbCeil(snap.pinned_bytes) });
-        } else {
-            log.info("[wired] limit={d} MB\n", .{bytes >> 20});
-        }
-    } else if (snap.mode == .off) {
+    if (snap.mode == .off) {
         if (snap.supported and !mlx.noGpuBackend()) {
             log.info("[wired] pin=off (engine; macOS may compress idle pages)\n", .{});
         } else {
@@ -179,7 +171,7 @@ pub fn logWiredPolicy(limit: ?usize) void {
     } else if (snap.pinned_bytes > 0 or snap.unpinned_bytes > 0) {
         log.info("[wired] pin={s} locked={d} MB (engine)\n", .{ snap.mode.label(), bytesToMbCeil(snap.pinned_bytes) });
     } else {
-        log.debug("[wired] MLX's limit left as it is (no GPU, or the load is the engine's)\n", .{});
+        log.debug("[wired] pin={s} (no wired bytes locked)\n", .{snap.mode.label()});
     }
     warnUnpinnedIfAuto(snap);
 }
@@ -266,19 +258,15 @@ pub fn applyRuntimeSetup(args: RuntimeSetupArgs) !void {
     if (args.profile.appliesWiredPolicy()) {
         switch (args.profile) {
             .serve => {
-                // Set MLX's wired limit before vision/drafter/warmups; `doLoadOnInferenceThread` runs
-                // `settleWiredPin()` + `logWiredPolicy()` after `sealLedger` once every slab and arena is live.
-                const wired_t0 = load_clock.now();
-                _ = mlx.applyWiredPolicy();
-                load_clock.wiredDone(wired_t0);
+                // `doLoadOnInferenceThread` runs `settleWiredPin()` + `logWiredPolicy()` after `sealLedger`
+                // once every slab and arena is live.
             },
             .offline => {
                 try settleWiredPin();
-                logWiredPolicy(mlx.applyWiredPolicy());
+                logWiredPolicy();
             },
             .kld => {
                 try settleWiredPin();
-                _ = mlx.applyWiredPolicy();
                 warnUnpinnedIfAuto(wired_pin.snapshot());
             },
             .contract_test => {},
@@ -376,7 +364,6 @@ test "an MLX error latched during a load is named in the log and does not reach 
         log.closeFile();
         _ = std.c.unlink(path);
     }
-    mlx.installErrorHandler();
     var scratch: [512]u8 = undefined;
     _ = mlx.takeError(&scratch);
 

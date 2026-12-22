@@ -115,7 +115,9 @@ fn buildForwardCtx(
         .vision_embeddings = vision_embeddings,
         .capture_hidden = null,
     };
-    if (cfg) |c| arch_handle.setMrope(c, &ctx.arch_ctx, mrope.pos, mrope.total, mrope.delta);
+    if (mrope.pos != null or ctx.arch_ctx.tag != null) {
+        if (cfg) |c| arch_handle.setMrope(c, &ctx.arch_ctx, mrope.pos, mrope.total, mrope.delta);
+    }
     return ctx;
 }
 
@@ -133,7 +135,9 @@ fn bindForwardCtx(
     ctx.ssm_entries = ssm_entries;
     ctx.vision_embeddings = vision_embeddings;
     ctx.capture_hidden = null;
-    if (cfg) |c| arch_handle.setMrope(c, &ctx.arch_ctx, mrope.pos, mrope.total, mrope.delta);
+    if (mrope.pos != null or ctx.arch_ctx.tag != null) {
+        if (cfg) |c| arch_handle.setMrope(c, &ctx.arch_ctx, mrope.pos, mrope.total, mrope.delta);
+    }
 }
 
 /// The error name latched when the real one cannot be copied; `Slot.deinit` must not free it.
@@ -1766,7 +1770,8 @@ pub const Slot = struct {
     }
 
     pub fn bindCtxForTest(self: *Self) void {
-        bindForwardCtx(self.model.config, &self.ctx, &self.cache, &self.moe_seq_offset, self.ssm_entries, self.vision_embeddings, self.mrope);
+        const cfg = if (self.mrope.pos != null or self.ctx.arch_ctx.tag != null) self.model.config else null;
+        bindForwardCtx(cfg, &self.ctx, &self.cache, &self.moe_seq_offset, self.ssm_entries, self.vision_embeddings, self.mrope);
     }
 };
 

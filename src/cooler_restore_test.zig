@@ -76,7 +76,7 @@ test "cooler contract: a DeepSeek request cancelled as its prefill ends, its cle
             const a = testing.allocator;
             var ld: Load = undefined;
             try ld.openLight(D, dir, true);
-            defer _ = ld.close();
+            defer ld.close();
             try testing.expectEqual(@as(usize, 1), arch_sched.rowCap(&ld.config) orelse 1);
             var long: [1300]u32 = undefined;
             var other: [600]u32 = undefined;
@@ -116,7 +116,7 @@ test "cooler contract: a DeepSeek request committed after another took the state
             const scheduler = Served.scheduler;
             var ld: Load = undefined;
             try ld.openLight(D, dir, true);
-            defer _ = ld.close();
+            defer ld.close();
             var long: [1300]u32 = undefined;
             var other: [600]u32 = undefined;
             var cont: [1340]u32 = undefined;
@@ -155,7 +155,7 @@ test "cooler contract: a one-row request cancelled in its decode and cleaned up 
             const static_bill = @import("billing/static_bill.zig");
             var ld: Load = undefined;
             try ld.openLight(D, dir, true);
-            defer _ = ld.close();
+            defer ld.close();
             var long: [1300]u32 = undefined;
             var other: [600]u32 = undefined;
             var cont: [1340]u32 = undefined;
@@ -288,7 +288,7 @@ test "cooler contract: a served Qwen takeover turn refused at each pool site it 
             const a = testing.allocator;
             var ld: Load = undefined;
             try ld.openLight(Q, dir, true);
-            defer _ = ld.close();
+            defer ld.close();
             var seen: std.AutoHashMapUnmanaged(u64, void) = .empty;
             defer seen.deinit(a);
             a.free(try firstAsks(a, &seen, Q, @This(){ .ld = &ld, .dir = dir, .ids = ids, .ram = 1 << 30, .plain_turn3 = true }, go));
@@ -352,7 +352,7 @@ test "cooler contract: a streamed Qwen Cooler load decodes one row per forward, 
                 try testing.expect(ld.config.expert_streaming and !ld.config.expert_resident);
             }
             try ld.loadLight(dir);
-            defer _ = ld.close();
+            defer ld.close();
             try testing.expect(ld.isCoolerStream());
             // The gate: one row per forward, so no tick joins two requests and no group goes live.
             try testing.expectEqual(@as(?usize, 1), arch_sched.rowCap(&ld.config));
@@ -508,7 +508,7 @@ test "cooler contract: a Qwen turn that ends on a padded joined tick, its recurr
             var ld: Load = undefined;
             try ld.prepare(Q, dir, true);
             try ld.loadLight(dir);
-            defer _ = ld.close();
+            defer ld.close();
             if (!arch_sched.modelBatches(ld.xfm)) return error.ArmDoesNotBatch;
             var bufs: [2][700]u32 = undefined;
             for (&bufs, 0..) |*b, r| for (b, 0..) |*t, i| {

@@ -355,8 +355,6 @@ pub fn decodeFwdUbench(allocator: std.mem.Allocator, xfm_ptr: *Trunk) !void {
         const verify_rows = rows > 1 and rows <= (arch_state.verifyRowsMax(&xfm_ptr.config) orelse 0);
         arch_state.setVerifyRows(&xfm_ptr.config, &ctx.arch_ctx, verify_rows);
         log.info("[fwd-ubench] rows={d} capture={} verify_rows={}\n", .{ tok_slice.len, ctx.capture_ssm_seq, verify_rows });
-        const tick: ?mlx.DecodeBuffers = if (rows <= 16) mlx.DecodeBuffers.begin() else null;
-        defer if (tick) |k| k.end();
         for (0..3) |_| {
             const ti = try mlx.newData(tok, &tsh, .int32);
             defer _ = mlx.mlx_array_free(ti);
@@ -374,8 +372,6 @@ pub fn decodeFwdUbench(allocator: std.mem.Allocator, xfm_ptr: *Trunk) !void {
         const proc_cpu0 = processCpuNs();
         const engine0 = mlx.engine.stats();
         mlx.engine.resetKernelProfile();
-        var buffers0: usize = 0;
-        _ = mlx.mlx_metal_command_buffer_count(&buffers0);
         gpu_mem.resetPeak();
         const active0 = gpu_mem.activeBytes();
         for (0..n) |_| {
@@ -402,16 +398,13 @@ pub fn decodeFwdUbench(allocator: std.mem.Allocator, xfm_ptr: *Trunk) !void {
             done += 1;
         }
         const proc_cpu_ns = processCpuNs() - proc_cpu0;
-        var buffers1: usize = 0;
-        _ = mlx.mlx_metal_command_buffer_count(&buffers1);
         const peak1 = gpu_mem.peakBytes();
         const dn: f64 = @floatFromInt(@max(done, 1));
         const ms = @as(f64, @floatFromInt(sw.read())) / 1.0e6 / dn;
-        log.info("[fwd-ubench] {d} decode forwards, eval-per-step: {d:.3} ms/forward, process CPU {d:.3} ms/forward on every thread, {d:.0} command buffers/forward, peak {d} MB over the start (build {d:.3} ms CPU + eval {d:.3} ms GPU of which submit {d:.3} ms ({d:.3} ms thread CPU), {d:.0} ops/forward)\n", .{
+        log.info("[fwd-ubench] {d} decode forwards, eval-per-step: {d:.3} ms/forward, process CPU {d:.3} ms/forward on every thread, peak {d} MB over the start (build {d:.3} ms CPU + eval {d:.3} ms GPU of which submit {d:.3} ms ({d:.3} ms thread CPU), {d:.0} ops/forward)\n", .{
             done,
             ms,
             @as(f64, @floatFromInt(proc_cpu_ns)) / 1.0e6 / dn,
-            @as(f64, @floatFromInt(buffers1 - buffers0)) / dn,
             (peak1 -| active0) >> 20,
             @as(f64, @floatFromInt(build_ns)) / 1.0e6 / dn,
             @as(f64, @floatFromInt(eval_ns)) / 1.0e6 / dn,
@@ -421,13 +414,11 @@ pub fn decodeFwdUbench(allocator: std.mem.Allocator, xfm_ptr: *Trunk) !void {
         });
         if (mlx.engine.isEnabled()) {
             const e = mlx.engine.stats();
-            log.info("[fwd-ubench] engine: {d:.0} dispatches behind {d:.0} barriers, {d:.1} command buffers, {d:.1} waits, {d:.0} imports, {d:.1} lends per forward; slice updates {d} in place, {d} copied; pool {d} MB; GPU waits {d:.3} ms, commits {d:.3} ms per forward; GPU busy {d:.3} ms and idle between passes {d:.3} ms per forward ({d} buffers untimed); pauses per forward under 20 us / 100 us / 1 ms / longer: {d:.1} ({d:.3} ms) / {d:.1} ({d:.3} ms) / {d:.1} ({d:.3} ms) / {d:.1} ({d:.3} ms)\n", .{
+            log.info("[fwd-ubench] engine: {d:.0} dispatches behind {d:.0} barriers, {d:.1} command buffers, {d:.1} waits per forward; slice updates {d} in place, {d} copied; pool {d} MB; GPU waits {d:.3} ms, commits {d:.3} ms per forward; GPU busy {d:.3} ms and idle between passes {d:.3} ms per forward ({d} buffers untimed); pauses per forward under 20 us / 100 us / 1 ms / longer: {d:.1} ({d:.3} ms) / {d:.1} ({d:.3} ms) / {d:.1} ({d:.3} ms) / {d:.1} ({d:.3} ms)\n", .{
                 @as(f64, @floatFromInt(e.dispatches - engine0.dispatches)) / dn,
                 @as(f64, @floatFromInt(e.barriers - engine0.barriers)) / dn,
                 @as(f64, @floatFromInt(e.submits - engine0.submits)) / dn,
                 @as(f64, @floatFromInt(e.waits - engine0.waits)) / dn,
-                @as(f64, @floatFromInt(e.imports - engine0.imports)) / dn,
-                @as(f64, @floatFromInt(e.lends - engine0.lends)) / dn,
                 e.updates_in_place - engine0.updates_in_place,
                 e.updates_copied - engine0.updates_copied,
                 e.pool_bytes >> 20,
