@@ -137,10 +137,10 @@ pub fn expertPickGpu(ids: mlx.mlx_array, logits: mlx.mlx_array, map: mlx.mlx_arr
 }
 
 /// `slabMoeWeights` over a rate-grouped layer's `bank`, which the expert GEMMs index by global slot.
-pub fn raggedMoeWeights(mw: *const MoeMlpWeights, raw: *const [expert_plan.quant.component_count]mlx.mlx_array, bank: *const @import("sushi_exl3").Ragged) MoeMlpWeights {
+pub fn raggedMoeWeights(mw: *const MoeMlpWeights, raw: *const [expert_plan.quant.component_count]mlx.mlx_array, bank: *const @import("sushi_trellis").Ragged) MoeMlpWeights {
     var out = slabMoeWeights(mw, raw);
     const first = bank.views[0];
-    out.exl3_ragged = bank.*;
+    out.trellis_ragged = bank.*;
     out.switch_gate_w = first.gate.trellis;
     out.switch_gate_s = first.gate.suh;
     out.switch_gate_b = first.gate.svh;

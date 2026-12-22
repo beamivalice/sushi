@@ -9,7 +9,7 @@ const bias_auto_mod = @import("expert_stream/bias_auto.zig");
 const io_mod = @import("expert_io.zig");
 pub const quant = @import("expert_quant.zig");
 const plan_mod = @import("expert_plan.zig");
-const sushi_exl3 = @import("sushi_exl3");
+const sushi_trellis = @import("sushi_trellis");
 const expert_usage = @import("expert_usage.zig");
 const prefetch_plan = @import("prefetch_plan.zig");
 const catalog_mod = @import("checkpoint_catalog.zig");
@@ -28,7 +28,7 @@ const borrow_mod = @import("expert_stream/borrow.zig");
 
 const CheckpointCatalog = catalog_mod.CheckpointCatalog;
 pub const PrefetchCredit = prefetch_plan.PrefetchCredit;
-const Ragged = sushi_exl3.Ragged;
+const Ragged = sushi_trellis.Ragged;
 pub const Geometry = quant.Geometry;
 pub const GroupCache = cache_mod.GroupCache;
 pub const GroupResolution = cache_mod.GroupResolution;
@@ -429,7 +429,7 @@ pub const Engine = struct {
             try ExpertStore.openLayout(allocator, model_dir, geometry, opts.layout);
         errdefer store.deinit();
         // Pair-major tiles are the pools' tile-major order; the pack order's pools cannot take them without a reshuffle back.
-        if (store.quantized) |q| if (q.tile_order == .pair_major and !opts.tile_major) return error.Exl3TileOrderNeedsTileMajor;
+        if (store.quantized) |q| if (q.tile_order == .pair_major and !opts.tile_major) return error.TrellisTileOrderNeedsTileMajor;
         var sized = geometry;
         if (store.quantized) |*q| sized.shape = q.shape();
         const plan = try plan_mod.cachePlanBytesForGeometry(requested_bytes, sized, store.perExpertBytes());
@@ -914,7 +914,7 @@ pub const Engine = struct {
         // bias acts on) and walk the target mean; the per-layer profile rescales in place, the scalar follows.
         // Warmup and warm-clamped forwards are synthetic, so their rates must never mutate or log adjustments.
         if (self.bias_adaptive) |*ad| {
-            if (!self.warming and !self.warm_cache_only and rows <= sushi_exl3.kernels.DECODE_ROWS_MAX and acc.union_members > 0) {
+            if (!self.warming and !self.warm_cache_only and rows <= sushi_trellis.kernels.DECODE_ROWS_MAX and acc.union_members > 0) {
                 if (ad.feed(acc.hits, acc.union_members)) |new_target| {
                     if (self.cache_bias_per_layer) |bl| {
                         if (self.bias_auto_ratios) |ratios| {

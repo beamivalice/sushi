@@ -4,7 +4,7 @@
 //! change last, so a run cut short leaves a pack the loader refuses and a rerun finishes.
 const std = @import("std");
 const io_util = @import("io_util.zig");
-const exl3 = @import("sushi_exl3");
+const exl3 = @import("sushi_trellis");
 const gl = exl3.group_layout;
 const expert_io = @import("expert_io.zig");
 const cli = @import("cli.zig");
@@ -197,10 +197,10 @@ fn stateOf(marker: []const u8, info: Info) !State {
     for (info.entries) |e| {
         const r = routedOf(marker, e.key) orelse continue;
         if (r.name.part != 0) continue;
-        if (!r.name.grouped) return error.Exl3TileOrderNeedsGroups;
+        if (!r.name.grouped) return error.TrellisTileOrderNeedsGroups;
         if (r.name.pair_major) major = true else legacy = true;
     }
-    if (legacy and major) return error.Exl3TileOrderMixed;
+    if (legacy and major) return error.TrellisTileOrderMixed;
     return if (major) .pair_major else if (legacy) .legacy else .plain;
 }
 
@@ -209,14 +209,14 @@ fn stampsAgree(spec: exl3.Spec, info: Info) !void {
 }
 
 fn tilesOf(e: Entry, order: exl3.format.TileOrder) !gl.TileDims {
-    if (!std.mem.eql(u8, e.dtype, "U16")) return error.Exl3GroupGeometry;
-    const dims = gl.tileDims(order, e.shape) orelse return error.Exl3GroupGeometry;
+    if (!std.mem.eql(u8, e.dtype, "U16")) return error.TrellisGroupGeometry;
+    const dims = gl.tileDims(order, e.shape) orelse return error.TrellisGroupGeometry;
     // Every factor is a header value: a product that overflows is a corrupt shard, not a geometry.
-    const per_expert = std.math.mul(u64, dims.it, dims.ot) catch return error.Exl3GroupGeometry;
-    const per_expert_n = std.math.mul(u64, per_expert, dims.n) catch return error.Exl3GroupGeometry;
-    const per_expert_bytes = std.math.mul(u64, per_expert_n, 2) catch return error.Exl3GroupGeometry;
-    const bytes = std.math.mul(u64, e.shape[0], per_expert_bytes) catch return error.Exl3GroupGeometry;
-    if (dims.it == 0 or dims.ot == 0 or dims.ot % 2 != 0 or dims.n == 0 or e.shape[0] == 0 or bytes != e.end - e.start) return error.Exl3GroupGeometry;
+    const per_expert = std.math.mul(u64, dims.it, dims.ot) catch return error.TrellisGroupGeometry;
+    const per_expert_n = std.math.mul(u64, per_expert, dims.n) catch return error.TrellisGroupGeometry;
+    const per_expert_bytes = std.math.mul(u64, per_expert_n, 2) catch return error.TrellisGroupGeometry;
+    const bytes = std.math.mul(u64, e.shape[0], per_expert_bytes) catch return error.TrellisGroupGeometry;
+    if (dims.it == 0 or dims.ot == 0 or dims.ot % 2 != 0 or dims.n == 0 or e.shape[0] == 0 or bytes != e.end - e.start) return error.TrellisGroupGeometry;
     return dims;
 }
 
@@ -238,7 +238,7 @@ fn checkPairMajor(a: std.mem.Allocator, marker: []const u8, fd: std.c.fd_t, spec
             for (zeros) |b| if (b != 0) return error.RepackShardInvalid;
         } else if (routedOf(marker, e.key)) |r| {
             if (r.name.part != 0) continue;
-            if (!r.name.pair_major) return error.Exl3TileOrderMixed;
+            if (!r.name.pair_major) return error.TrellisTileOrderMixed;
             _ = tilesOf(e, .pair_major) catch return error.RepackShardInvalid;
             if ((info.data_start + e.start) % page != 0) return error.RepackShardInvalid;
         }
@@ -632,13 +632,13 @@ pub fn repackPack(gpa: std.mem.Allocator, io: std.Io, dir: []const u8, opts: Opt
     if (model_type != .string) return error.RepackArchitectureUnsupported;
     const seam = arch_config.repackOf(model_type.string) orelse return error.RepackArchitectureUnsupported;
     const marker = seam.routed_marker;
-    const quant = config.object.get("expert_quant") orelse return error.Exl3TileOrderUnsupported;
-    if (quant != .object) return error.Exl3TileOrderUnsupported;
-    const format = quant.object.get("format") orelse return error.Exl3TileOrderUnsupported;
-    if (format != .string or !std.mem.eql(u8, format.string, "stq")) return error.Exl3TileOrderUnsupported;
+    const quant = config.object.get("expert_quant") orelse return error.TrellisTileOrderUnsupported;
+    if (quant != .object) return error.TrellisTileOrderUnsupported;
+    const format = quant.object.get("format") orelse return error.TrellisTileOrderUnsupported;
+    if (format != .string or !std.mem.eql(u8, format.string, "stq")) return error.TrellisTileOrderUnsupported;
     if (quant.object.get("tile_order")) |order| {
         if (order == .string and exl3.format.TileOrder.fromName(order.string) == .pair_major) return .already_pair_major;
-        return error.Exl3TileOrderUnsupported;
+        return error.TrellisTileOrderUnsupported;
     }
     const spec = try exl3.parseExpertQuant(config.object);
     const text = if (config.object.get("text_config")) |t| (if (t == .object) t.object else config.object) else config.object;
@@ -666,7 +666,7 @@ pub fn repackPack(gpa: std.mem.Allocator, io: std.Io, dir: []const u8, opts: Opt
             if (state == .legacy) {
                 try exl3.shardTileOrderAgrees(.pack, info.stamp("tile_order"));
                 remaining = @max(remaining, info.file_size);
-            } else checkPairMajor(a, marker, fd, spec) catch |err| return if (err == error.RepackShardInvalid) error.Exl3TileOrderMixed else err;
+            } else checkPairMajor(a, marker, fd, spec) catch |err| return if (err == error.RepackShardInvalid) error.TrellisTileOrderMixed else err;
         }
         try shards.append(a, .{ .name = name, .state = state, .size = info.file_size });
     }
@@ -727,18 +727,18 @@ fn validateRepacked(gpa: std.mem.Allocator, io: std.Io, dir: []const u8, marker:
     defer arena_state.deinit();
     const a = arena_state.allocator();
     const config = std.json.parseFromSliceLeaky(std.json.Value, a, try readSmall(io, a, dir, "config.json"), .{}) catch return error.InvalidConfig;
-    if (config != .object or (try exl3.parseExpertQuant(config.object)).tile_order != .pair_major) return error.Exl3TileOrderMismatch;
+    if (config != .object or (try exl3.parseExpertQuant(config.object)).tile_order != .pair_major) return error.TrellisTileOrderMismatch;
     const index = std.json.parseFromSliceLeaky(std.json.Value, a, try readSmall(io, a, dir, index_name), .{}) catch return error.InvalidSafetensorsIndex;
     const map = if (index == .object) index.object.get("weight_map") orelse return error.InvalidSafetensorsIndex else return error.InvalidSafetensorsIndex;
     if (map != .object) return error.InvalidSafetensorsIndex;
     for (map.object.keys()) |key| if (routedOf(marker, key)) |r| {
-        if (r.name.part == 0 and !r.name.pair_major) return error.Exl3TileOrderMismatch;
+        if (r.name.part == 0 and !r.name.pair_major) return error.TrellisTileOrderMismatch;
     };
     for (shards) |s| {
         if (s.state == .plain) continue;
         const fd = try openFd(try pathZ(a, dir, s.name), false);
         defer _ = std.c.close(fd);
-        checkPairMajor(a, marker, fd, spec) catch |err| return if (err == error.RepackShardInvalid) error.Exl3TileOrderMixed else err;
+        checkPairMajor(a, marker, fd, spec) catch |err| return if (err == error.RepackShardInvalid) error.TrellisTileOrderMixed else err;
         for ((try Info.read(a, fd)).entries) |e| {
             const r = routedOf(marker, e.key) orelse continue;
             if (r.name.part != 0) continue;
@@ -769,10 +769,10 @@ fn explain(err: anyerror) ?[]const u8 {
         error.UnknownModel => "unknown pack name",
         error.RepackNotAPack => "no config.json or model.safetensors.index.json there",
         error.RepackArchitectureUnsupported => "this architecture's packs have no pair-major layout",
-        error.Exl3TileOrderUnsupported => "only an STQ pack in the pack order can be repacked",
-        error.Exl3TileOrderMixed => "a shard holds both orders, or a pair-major shard is not one this command wrote",
-        error.Exl3TileOrderNeedsGroups => "a routed layer without rate groups cannot be pair-major",
-        error.Exl3ShardStampMismatch => "a shard's stamp (k, codebook, window, tile_order) disagrees with config.json",
+        error.TrellisTileOrderUnsupported => "only an STQ pack in the pack order can be repacked",
+        error.TrellisTileOrderMixed => "a shard holds both orders, or a pair-major shard is not one this command wrote",
+        error.TrellisTileOrderNeedsGroups => "a routed layer without rate groups cannot be pair-major",
+        error.TrellisShardStampMismatch => "a shard's stamp (k, codebook, window, tile_order) disagrees with config.json",
         error.RepackShardIsLink => "a shard that holds routed experts is a symlink; replace it with a real file first",
         error.RepackShardMissing => "a shard the index lists is missing",
         error.RepackNoSpace => "free disk is under the largest shard plus 1 GiB",
@@ -808,7 +808,7 @@ test "repack: tilesOf refuses a tile grid whose byte count overflows" {
     // Each factor is a header value: their product overflows u64 before the expert count is applied.
     const huge = [_]u64{ 1, 1 << 32, 1 << 32, 1 << 32 };
     const e = Entry{ .key = "x", .dtype = "U16", .shape = &huge, .start = 0, .end = 0 };
-    try expectError(error.Exl3GroupGeometry, tilesOf(e, .pack));
+    try expectError(error.TrellisGroupGeometry, tilesOf(e, .pack));
     // A grid whose product fits still reads its span.
     const ok_shape = [_]u64{ 2, 4, 8, 16 };
     const ok = Entry{ .key = "x", .dtype = "U16", .shape = &ok_shape, .start = 0, .end = 2 * 4 * 8 * 16 * 2 };

@@ -140,19 +140,19 @@ pub fn addSushiMetallib(
         .target = host,
         .optimize = .Debug,
     });
-    const gen_exl3_spec_mod = b.createModule(.{
-        .root_source_file = b.path("src/exl3_spec.zig"),
+    const gen_trellis_spec_mod = b.createModule(.{
+        .root_source_file = b.path("src/trellis_spec.zig"),
         .target = host,
         .optimize = .Debug,
     });
-    const exl3_gen_mod = b.createModule(.{
-        .root_source_file = b.path("src/exl3/root.zig"),
+    const trellis_gen_mod = b.createModule(.{
+        .root_source_file = b.path("src/trellis/root.zig"),
         .target = host,
         .optimize = .Debug,
         .imports = &.{
             .{ .name = "mlx_host", .module = exl3_host_stub },
             .{ .name = "sushi_device", .module = gen_device_mod },
-            .{ .name = "sushi_exl3_spec", .module = gen_exl3_spec_mod },
+            .{ .name = "sushi_trellis_spec", .module = gen_trellis_spec_mod },
         },
     });
     const gen_options = b.addOptions();
@@ -168,7 +168,7 @@ pub fn addSushiMetallib(
             .optimize = .Debug,
             .imports = &.{
                 .{ .name = "build_options", .module = gen_options.createModule() },
-                .{ .name = "sushi_exl3", .module = exl3_gen_mod },
+                .{ .name = "sushi_trellis", .module = trellis_gen_mod },
                 .{ .name = "sushi_device", .module = gen_device_mod },
             },
         }),

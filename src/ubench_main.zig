@@ -1,11 +1,11 @@
 //! `sushi-ubench`: the microbench binary. It owns the registry, the CLI and the quiet-box steps; the bench bodies
-//! are `exl3_ubench/ubench.zig` and its siblings, and the pure half (tables, JSON, compare) is ubench_report.zig. A bench
+//! are `trellis_ubench/ubench.zig` and its siblings, and the pure half (tables, JSON, compare) is ubench_report.zig. A bench
 //! is never a test: the exit code says whether it measured, never how fast.
 //! Docs: process-ubench.md.
 const std = @import("std");
 const builtin = @import("builtin");
 const stamp = @import("ubench_stamp");
-// pub: src/exl3 and src/exl3_ubench reach mlx, log, io_util and the bench types through this host root.
+// pub: src/trellis and src/trellis_ubench reach mlx, log, io_util and the bench types through this host root.
 pub const mlx = @import("mlx.zig");
 pub const metal = @import("metal.zig");
 pub const timeline = @import("timeline_trace.zig");
@@ -16,7 +16,7 @@ pub const engram_backend = @import("engram_backend.zig");
 pub const arch_registry_test = @import("arch/registry.zig");
 pub const report = @import("ubench_report.zig");
 const box = @import("bench_box.zig");
-const exl3_ubench = @import("sushi_exl3_ubench").ubench;
+const trellis_ubench = @import("sushi_trellis_ubench").ubench;
 const shared = @import("ubench_shared.zig");
 const encoder = @import("sushi_bento");
 const arch_registry = @import("arch/registry.zig");
@@ -75,24 +75,24 @@ const arch_shared_folds = blk: {
 };
 
 const registry = [_]report.Bench{
-    exl3_ubench.dsv41_experts,
-    exl3_ubench.dsv41_tail_routed,
-    exl3_ubench.dsv41_shared_prefill,
+    trellis_ubench.dsv41_experts,
+    trellis_ubench.dsv41_tail_routed,
+    trellis_ubench.dsv41_shared_prefill,
 } ++ arch_benches ++ [_]report.Bench{
-    exl3_ubench.decode_chain,
-    exl3_ubench.grouped_decode,
-    exl3_ubench.moe_layer,
-    exl3_ubench.prefill_gemm,
-    exl3_ubench.dense_i8_prefill,
-    exl3_ubench.moe_i8_prefill,
-    exl3_ubench.exl3_row32_i8_bench,
-    exl3_ubench.trunk_rows,
-    exl3_ubench.wo_pair,
-    exl3_ubench.trunk_launches,
-    exl3_ubench.routed_t1,
+    trellis_ubench.decode_chain,
+    trellis_ubench.grouped_decode,
+    trellis_ubench.moe_layer,
+    trellis_ubench.prefill_gemm,
+    trellis_ubench.dense_i8_prefill,
+    trellis_ubench.moe_i8_prefill,
+    trellis_ubench.trellis_row32_i8_bench,
+    trellis_ubench.trunk_rows,
+    trellis_ubench.wo_pair,
+    trellis_ubench.trunk_launches,
+    trellis_ubench.routed_t1,
 } ++ [_]report.Bench{
-    exl3_ubench.exl3_rate_groups,
-    exl3_ubench.exl3_rate_groups_rows,
+    trellis_ubench.exl3_rate_groups,
+    trellis_ubench.exl3_rate_groups_rows,
     encoder.ubench.factor,
     encoder.ubench.search,
     encoder.ubench.pair1,

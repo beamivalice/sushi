@@ -738,8 +738,8 @@ test "every real streamed pack and source on this box plans a streamed load" {
     var planned: usize = 0;
     const Case = struct { name: []const u8, layout: expert_plan.quant.Layout, tower: u64 };
     for ([_]Case{
-        .{ .name = "Qwen3.8-Flash-Next-Sushi-2.6bpw", .layout = .exl3_k4, .tower = 597_327_776 },
-        .{ .name = "Qwen3.8-Flash-Next-Sushi-4bpw", .layout = .exl3_k4, .tower = 597_327_776 },
+        .{ .name = "Qwen3.8-Flash-Next-Sushi-2.6bpw", .layout = .trellis_k4, .tower = 597_327_776 },
+        .{ .name = "Qwen3.8-Flash-Next-Sushi-4bpw", .layout = .trellis_k4, .tower = 597_327_776 },
         .{ .name = "Qwen/Qwen3.8-Flash-Next", .layout = .bf16_fused, .tower = 597_327_776 },
     }) |case| {
         var path_buf: [std.fs.max_path_bytes]u8 = undefined;
@@ -1049,7 +1049,7 @@ fn syntheticQwenPackForSolverTest(io: std.Io, allocator: std.mem.Allocator, with
     var path_buf: [std.fs.max_path_bytes]u8 = undefined;
     const root = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
     var cfg = try model_parse.parseConfig(io, allocator, root);
-    cfg.expert_layout = .exl3_k4;
+    cfg.expert_layout = .trellis_k4;
     cfg.expert_quant_codebook = .spec1;
     cfg.has_vision = vision_bytes > 0;
     const layers: u64 = cfg.expertLayerCount();

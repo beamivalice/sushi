@@ -21,7 +21,7 @@ const plan = @import("../tensor/plan/plan_api.zig");
 const sample_arena = @import("../tensor/plan/sample_arena.zig");
 const sampler = @import("../sampler.zig");
 const sampler_draw = @import("../sampler_draw.zig");
-const sushi_exl3 = @import("sushi_exl3");
+const sushi_trellis = @import("sushi_trellis");
 const tokenizer_mod = @import("../text/tokenizer.zig");
 const transient_peak = @import("../transient_peak.zig");
 const trunk_mod = @import("../trunk.zig");
@@ -97,7 +97,7 @@ pub fn prefetchLeadRows(h: Handle) u8 {
 
 /// The process-wide arrays of side `side` (1 the engine's, 0 MLX's): the EXL3 module's and the trunk's.
 fn dropHostArrays(side: u1) void {
-    sushi_exl3.dropHostArrays(side);
+    sushi_trellis.dropHostArrays(side);
     @import("../mtp_qmv.zig").dropSide(side);
     for (vtable.all()) |vt| {
         if (vt.runtime.drop_host_arrays) |f| f(side);
@@ -755,7 +755,7 @@ pub fn refusalText(kind: RefusalKind) ?[]const u8 {
         const refs = vt.runtime.load_refusals;
         const text = switch (kind) {
             .expert_streaming_unsupported_layout => refs.expert_streaming_unsupported_layout,
-            .exl3_rate_groups_unsupported => refs.exl3_rate_groups_unsupported,
+            .trellis_rate_groups_unsupported => refs.trellis_rate_groups_unsupported,
             .ssd_budget_below_vision => refs.ssd_budget_below_vision,
         };
         if (text) |msg| return msg;

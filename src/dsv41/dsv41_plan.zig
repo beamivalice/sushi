@@ -30,7 +30,7 @@ const expert_stream = @import("../expert_stream.zig");
 const manifest = @import("../pipeline_manifest.zig");
 const cooler_pipelines = @import("../arch/cooler_pipelines.zig");
 const sampler_draw = @import("../sampler_draw.zig");
-const exl3 = @import("sushi_exl3");
+const exl3 = @import("sushi_trellis");
 const GemmScope = exl3.linear.GemmScope;
 
 const Model = dsv41_model.Model;
@@ -4002,7 +4002,7 @@ test "dsv41 plan: envelopeKeyFor invalidates when engine.cache_bias or expert_pl
     m.adaptive_tp = false;
     m.prefetch_lead_rows = 3;
     try t.expect(!std.mem.eql(u8, &k_base, &envelopeKeyFor(mk, &m, &eng, 4096, 1024, 4, false, false, 0, false)));
-    const nax = @import("sushi_exl3").kernels.gemmNaxOn();
+    const nax = @import("sushi_trellis").kernels.gemmNaxOn();
     try t.expect(dsv41_moe.isTightResidency(31, 64));
     try t.expect(!dsv41_moe.isTightResidency(32, 64));
     try t.expect(!dsv41_moe.isTightResidency(234, 384));

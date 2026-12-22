@@ -836,7 +836,7 @@ test "batching per model type: what batches, and the rows one forward carries" {
         var cooler_q4 = ModelConfig{
             .model_type = "qwen4_exp",
             .full_attention_interval = 4,
-            .expert_layout = .exl3_k4,
+            .expert_layout = .trellis_k4,
             .expert_quant_codebook = .spec1,
         };
         try std.testing.expect(batches(&cooler_q4));
@@ -881,7 +881,7 @@ test "Cooler rows: singleRequestStreamedOneRow scopes strictly to opted-in strea
         var qwen_cfg = ModelConfig{
             .model_type = "qwen4_exp",
             .full_attention_interval = 4,
-            .expert_layout = .exl3_k4,
+            .expert_layout = .trellis_k4,
             .expert_quant_codebook = .spec1,
             .max_concurrent = 1,
         };
@@ -978,7 +978,7 @@ test "an arch with no request state restores into the SSM entries and commits th
 }
 
 test "row-width policy: hwJoinedRowsMax matches matrix-unit capability" {
-    const exl3 = @import("sushi_exl3");
+    const exl3 = @import("sushi_trellis");
     try std.testing.expectEqual(@as(usize, @intCast(exl3.project_rows.rowsMax(.{ .exact = true, .wide = true }))), hwJoinedRowsMax());
     {
         const scope = exl3.device.forceMatrix(false);

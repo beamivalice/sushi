@@ -5,7 +5,7 @@ const std = @import("std");
 const mlx = @import("mlx.zig");
 const model = @import("model.zig");
 const model_weights = @import("model_weights.zig");
-const exl3 = @import("sushi_exl3");
+const exl3 = @import("sushi_trellis");
 const expectError = @import("test_expect.zig").expectError;
 
 const A = mlx.mlx_array;
@@ -274,8 +274,8 @@ fn gridOf(order: exl3.format.TileOrder, shape: []const c_int) ?exl3.group_layout
 /// projection's trellis and scales are the groups' bytes back to back. `order` is how the trellis arrays are shaped.
 pub fn raggedOwned(s: mlx.mlx_stream, banks: []const exl3.Bank, order: exl3.format.TileOrder, release: ?Release) !exl3.Ragged {
     const max_groups = exl3.group_layout.max_groups;
-    if (banks.len == 0 or banks.len > max_groups) return error.Exl3GroupMissing;
-    const g0 = gridOf(order, mlx.getShape(banks[0].gate.trellis)) orelse return error.BadExl3Shape;
+    if (banks.len == 0 or banks.len > max_groups) return error.TrellisGroupMissing;
+    const g0 = gridOf(order, mlx.getShape(banks[0].gate.trellis)) orelse return error.BadTrellisShape;
     const hidden: usize = @intCast(g0.it * 16);
     const inter: usize = @intCast(g0.ot * 16);
     var pools: [max_groups]exl3.rate_groups.Pool = undefined;
@@ -290,11 +290,11 @@ pub fn raggedOwned(s: mlx.mlx_stream, banks: []const exl3.Bank, order: exl3.form
             const sh = mlx.getShape(p.trellis);
             const ss = mlx.getShape(p.suh);
             const sv = mlx.getShape(p.svh);
-            const grid = gridOf(order, sh) orelse return error.BadExl3Shape;
+            const grid = gridOf(order, sh) orelse return error.BadTrellisShape;
             if (sh[0] != e or grid.it * 16 != in or grid.ot * 16 != out or mlx.mlx_array_dtype(p.trellis) != .uint16 or
                 ss.len != 2 or ss[0] != e or ss[1] != in or sv.len != 2 or sv[0] != e or sv[1] != out or
-                mlx.mlx_array_dtype(p.suh) != .float16 or mlx.mlx_array_dtype(p.svh) != .float16) return error.BadExl3Shape;
-            pools[g].rates[pi] = (exl3.format.kFromPackedDim(@intCast(grid.n)) orelse return error.BadExl3Shape).n;
+                mlx.mlx_array_dtype(p.suh) != .float16 or mlx.mlx_array_dtype(p.svh) != .float16) return error.BadTrellisShape;
+            pools[g].rates[pi] = (exl3.format.kFromPackedDim(@intCast(grid.n)) orelse return error.BadTrellisShape).n;
             trellis_bytes[pi] += mlx.mlx_array_size(p.trellis) * 2;
         }
         rows += @intCast(e);

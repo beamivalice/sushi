@@ -4,10 +4,10 @@ const std = @import("std");
 const test_note = @import("test_note.zig");
 const expert_stream_fixtures = @import("expert_stream_fixtures_test.zig");
 const imatrix_capture = @import("imatrix.zig");
-const sushi_exl3 = @import("sushi_exl3");
+const sushi_trellis = @import("sushi_trellis");
 const mlx = @import("mlx.zig");
 const test_support = @import("test_support.zig");
-const Exl3MoeHarness = test_support.Exl3MoeHarness;
+const TrellisMoeHarness = test_support.TrellisMoeHarness;
 const mlxSettledActiveBytes = test_support.mlxSettledActiveBytes;
 const testReadF32 = test_support.testReadF32;
 const model_mod = @import("model.zig");
@@ -825,7 +825,7 @@ test "sushi coder GPU grouped layer matches the original uniform bank" {
     const s = mlx.gpuStream();
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
-    var h = try Exl3MoeHarness.init(arena.allocator(), s, 1, 181);
+    var h = try TrellisMoeHarness.init(arena.allocator(), s, 1, 181);
     defer h.deinit();
     h.xfm.config.num_experts = 512;
     h.xfm.config.num_experts_per_tok = 4;
@@ -836,10 +836,10 @@ test "sushi coder GPU grouped layer matches the original uniform bank" {
     defer for (slices[0..built]) |a| {
         _ = mlx.mlx_array_free(a);
     };
-    var banks: [2]sushi_exl3.Bank = undefined;
+    var banks: [2]sushi_trellis.Bank = undefined;
     for (0..2) |group| {
         const bank = &banks[group];
-        for ([_]*sushi_exl3.Proj{ &bank.gate, &bank.up, &bank.down }) |proj| {
+        for ([_]*sushi_trellis.Proj{ &bank.gate, &bank.up, &bank.down }) |proj| {
             for ([_]mlx.mlx_array{ h.mw.switch_gate_w, h.mw.switch_gate_s, h.mw.switch_gate_b }, 0..) |a, part| {
                 const sh = mlx.getShape(a);
                 var starts: [4]c_int = @splat(0);
@@ -860,8 +860,8 @@ test "sushi coder GPU grouped layer matches the original uniform bank" {
             }
         }
     }
-    h.mw.exl3_ragged = try sushi_exl3.Ragged.init(s, &banks);
-    defer h.mw.exl3_ragged.?.deinit();
+    h.mw.trellis_ragged = try sushi_trellis.Ragged.init(s, &banks);
+    defer h.mw.trellis_ragged.?.deinit();
     const grouped = try h.xfm.moeMLP(h.x, &h.mw);
     defer _ = mlx.mlx_array_free(grouped);
     // Both groups carry the uniform bank's rate, so the grouped layer is the uniform one to the byte.

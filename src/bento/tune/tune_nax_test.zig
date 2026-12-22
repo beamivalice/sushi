@@ -5,7 +5,7 @@ const testing = std.testing;
 const metal_ctx = @import("../core/metal_ctx.zig");
 const tune_nax = @import("tune_nax.zig");
 const tune_ops = @import("tune_ops.zig");
-const exl3 = @import("sushi_exl3");
+const exl3 = @import("sushi_trellis");
 const fmt = exl3.format;
 
 fn fillRandF32(dst: []f32, seed: u64, scale: f32) void {

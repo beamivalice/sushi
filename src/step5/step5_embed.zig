@@ -1,6 +1,6 @@
 //! Step-5-Preview STQ embedding gather on GPU: thin re-export of shared `exl3.stq_embed`
 //! (includes the fused single-token in-register Hadamard `Gather.rowFromId` kernel).
-const stq_embed = @import("sushi_exl3").stq_embed;
+const stq_embed = @import("sushi_trellis").stq_embed;
 
 pub const group_blocks = stq_embed.group_blocks;
 pub const launchBlocks = stq_embed.launchBlocks;

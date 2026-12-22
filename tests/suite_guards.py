@@ -90,7 +90,7 @@ PACK_MARKS = ("SkipZigTest", "getenv", "packPath")
 def folders_of(root):
     rows = [
         ("src", "shared (every model)"),
-        ("src/exl3", "shared (the sushi_exl3 module)"),
+        ("src/trellis", "shared (the sushi_trellis module)"),
         ("src/bento", "shared (bento, `-Dmodel=enc`)"),
     ]
     src_dir = os.path.join(root, "src")

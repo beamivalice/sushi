@@ -1,5 +1,5 @@
 const std = @import("std");
-const format = @import("sushi_exl3").format;
+const format = @import("sushi_trellis").format;
 const st = @import("safetensors.zig");
 const expectError = @import("test_expect.zig").expectError;
 

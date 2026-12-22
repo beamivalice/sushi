@@ -51,7 +51,7 @@ pub fn allSlotsUnseededNonGreedy(batch: []const *Slot) bool {
 /// requires model eligibility, hardware NAX support, `total_rows > PROJECT_ROWS_MAX`, and every slot
 /// in `batch` being unseeded non-greedy.
 pub fn batchAllowsLmHeadNax(model_eligible: bool, batch: []const *Slot, total_rows: usize) bool {
-    const exl3 = @import("sushi_exl3");
+    const exl3 = @import("sushi_trellis");
     if (!model_eligible or !exl3.kernels.gemmNaxOn()) return false;
     if (total_rows <= @as(usize, @intCast(exl3.project_rows.PROJECT_ROWS_MAX))) return false;
     return allSlotsUnseededNonGreedy(batch);
@@ -918,7 +918,7 @@ pub fn SeatedPrefix(comptime H: type) type {
 /// accounting, optional NAX LM-head override, and per-request logits block writes.
 pub fn JoinedForward(comptime H: type) type {
     const ArenaHost = @import("tensor/plan/arena_host.zig").ArenaHost;
-    const GemmScope = @import("sushi_exl3").linear.GemmScope;
+    const GemmScope = @import("sushi_trellis").linear.GemmScope;
     return struct {
         fn rowsIntoRequests(
             allocator: std.mem.Allocator,
@@ -2177,7 +2177,7 @@ test "group_sched: a tick that keeps any plain slot defers its verify observatio
 }
 
 test "group_sched: routed NAX pre-check refuses gated, clamped, and narrow shared calls before any dtype query" {
-    const exl3 = @import("sushi_exl3");
+    const exl3 = @import("sushi_trellis");
     const dp: exl3.policy.DecodePolicy = .{
         .eligible = true,
         .prepared = false,
@@ -2218,7 +2218,7 @@ test "group_sched: routed NAX pre-check refuses gated, clamped, and narrow share
 }
 
 test "group_sched: batchAllowsLmHeadNax gates on model eligibility, NAX profile, > PROJECT_ROWS_MAX, and unseeded non-greedy slots" {
-    const exl3 = @import("sushi_exl3");
+    const exl3 = @import("sushi_trellis");
     const prof = exl3.device.withProfile(exl3.device.Profile.from("g17d", .{ .major = 26, .minor = 2 }, false));
     defer prof.end();
 

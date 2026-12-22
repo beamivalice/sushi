@@ -120,4 +120,4 @@ Shared `expert_stream.Engine` (plus Mistral 5's Cooler-native `mistral5_stream.S
 
 ## Guards
 
-`tests/test_exl3_streaming.sh`, `tests/test_streamed_vision.sh`, `tests/qwen4/test_bf16_streaming.sh`, `tests/test_cold_load.sh`, `zig build test-host` (`expert_plan.zig`, `billing/budget_test.zig`, `expert_stream/cache.zig`, `expert_stream/bias_auto.zig`, `prefetch_plan.zig`).
+`tests/test_trellis_streaming.sh`, `tests/test_streamed_vision.sh`, `tests/qwen4/test_bf16_streaming.sh`, `tests/test_cold_load.sh`, `zig build test-host` (`expert_plan.zig`, `billing/budget_test.zig`, `expert_stream/cache.zig`, `expert_stream/bias_auto.zig`, `prefetch_plan.zig`).

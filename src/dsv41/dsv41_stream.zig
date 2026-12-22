@@ -21,7 +21,7 @@ const log = @import("../log.zig");
 const A = sc_mod.A;
 const Scope = sc_mod.Scope;
 const Config = cfg_mod.Config;
-const exl3 = @import("sushi_exl3");
+const exl3 = @import("sushi_trellis");
 const expert_usage = @import("../expert_usage.zig");
 const PrefetchCredit = @import("../prefetch_plan.zig").PrefetchCredit;
 const plan_api = @import("../tensor/plan/plan_api.zig");
@@ -209,7 +209,7 @@ pub fn drySplitOverflow(
     return out[0..count];
 }
 
-/// The routed experts of an STQ pack (`expert_quant`) over the shared expert cache, built with `layout = .exl3_k4`:
+/// The routed experts of an STQ pack (`expert_quant`) over the shared expert cache, built with `layout = .trellis_k4`:
 /// each layer's rate groups are slot pools, and the picks run on the grouped trellis chain with the clamped SwiGLU.
 pub const StqStream = struct {
     engine: *stream.Engine,
@@ -1466,7 +1466,7 @@ const StqServed = struct {
         const model_parse = @import("../model_parse.zig");
         var config = try model_parse.parseConfig(io, testing.allocator, dir);
         defer config.deinit(testing.allocator);
-        try testing.expectEqual(@import("../expert_quant.zig").Layout.exl3_k4, config.expert_layout);
+        try testing.expectEqual(@import("../expert_quant.zig").Layout.trellis_k4, config.expert_layout);
         try testing.expectEqual(@as(u32, 256), config.hidden_size);
         try testing.expectEqual(@as(u32, 128), config.moe_intermediate_size);
         try testing.expectEqual(@as(u32, 8), config.num_hidden_layers);
@@ -1476,7 +1476,7 @@ const StqServed = struct {
             geom.drop = d;
         };
         self.engine = try stream.Engine.initWithOptions(testing.allocator, dir, geom, budget_bytes, s, .{
-            .layout = .exl3_k4,
+            .layout = .trellis_k4,
             .io_workers = 2,
             .bounce_size = 1 << 20,
             .tile_major = true,
@@ -2880,7 +2880,7 @@ test "dsv41 stq shell: the transformer loads an STQ pack through the one loader 
     var config = try model_parse.parseConfig(io, testing.allocator, dir);
     defer config.deinit(testing.allocator);
     try testing.expect(arch_config.isOf(config, "dsv41") and config.expertStreamingRequired());
-    try testing.expectEqual(@import("../expert_quant.zig").Layout.exl3_k4, config.expert_layout);
+    try testing.expectEqual(@import("../expert_quant.zig").Layout.trellis_k4, config.expert_layout);
     config.expert_streaming = true;
     config.expert_cache_bytes = 64 << 20;
     config.expert_source_dir = try testing.allocator.dupe(u8, dir);
@@ -3975,7 +3975,7 @@ test "dsv41 stq: applyScored steady-state hit route makes zero caller-scratch al
     defer config.deinit(testing.allocator);
     const per_expert: u64 = 256 * 128 * 3 * 64 / 128;
     var engine = try stream.Engine.initWithOptions(failing.allocator(), dir, config.expertGeometry(), 4 * 8 * per_expert, s, .{
-        .layout = .exl3_k4,
+        .layout = .trellis_k4,
         .io_workers = 2,
         .bounce_size = 1 << 20,
         .tile_major = true,
@@ -4209,7 +4209,7 @@ test "dsv41 pair-major: a pack-order pool cannot take pair-major tiles, and a un
     var config = try @import("../model_parse.zig").parseConfig(io, testing.allocator, pm.path);
     defer config.deinit(testing.allocator);
     try testing.expectEqual(exl3.format.TileOrder.pair_major, config.expert_tile_order);
-    try expectError(error.Exl3TileOrderNeedsTileMajor, stream.Engine.initWithOptions(testing.allocator, pm.path, config.expertGeometry(), 1 << 30, mlx.gpuStream(), .{ .layout = .exl3_k4, .tile_major = false }));
+    try expectError(error.TrellisTileOrderNeedsTileMajor, stream.Engine.initWithOptions(testing.allocator, pm.path, config.expertGeometry(), 1 << 30, mlx.gpuStream(), .{ .layout = .trellis_k4, .tile_major = false }));
 }
 
 test "dsv41 pair-major: a pack whose order the config, the index, the shapes or the shard stamps disagree on is refused by name before a weight loads (DSV41_STQ_TINY)" {
@@ -4225,12 +4225,12 @@ test "dsv41 pair-major: a pack whose order the config, the index, the shapes or 
     };
     const cases = [_]Case{
         .{ .fault = .none },
-        .{ .fault = .bad_order_value, .config = error.Exl3TileOrderUnsupported },
-        .{ .fault = .mixed_keys, .config = error.Exl3TileOrderMixed },
-        .{ .fault = .config_without_keys, .config = error.Exl3TileOrderMismatch },
-        .{ .fault = .shape_mismatch, .validate = error.Exl3GroupGeometry },
-        .{ .fault = .stamp_missing, .validate = error.Exl3ShardStampMismatch },
-        .{ .fault = .stamp_on_legacy, .validate = error.Exl3ShardStampMismatch },
+        .{ .fault = .bad_order_value, .config = error.TrellisTileOrderUnsupported },
+        .{ .fault = .mixed_keys, .config = error.TrellisTileOrderMixed },
+        .{ .fault = .config_without_keys, .config = error.TrellisTileOrderMismatch },
+        .{ .fault = .shape_mismatch, .validate = error.TrellisGroupGeometry },
+        .{ .fault = .stamp_missing, .validate = error.TrellisShardStampMismatch },
+        .{ .fault = .stamp_on_legacy, .validate = error.TrellisShardStampMismatch },
     };
     for (cases) |c| {
         var pm = try PmDir.make(dir, c.fault);
@@ -4251,15 +4251,15 @@ test "dsv41 pair-major: the expert store refuses a swapped grid and an unstamped
     const dir = try stqDir();
     const io = std.Io.Threaded.global_single_threaded.io();
     for ([_]struct { fault: pm_pack.Fault, want: anyerror }{
-        .{ .fault = .shape_mismatch, .want = error.Exl3GroupGeometry },
-        .{ .fault = .stamp_missing, .want = error.Exl3ShardStampMismatch },
-        .{ .fault = .stamp_on_legacy, .want = error.Exl3ShardStampMismatch },
+        .{ .fault = .shape_mismatch, .want = error.TrellisGroupGeometry },
+        .{ .fault = .stamp_missing, .want = error.TrellisShardStampMismatch },
+        .{ .fault = .stamp_on_legacy, .want = error.TrellisShardStampMismatch },
     }) |c| {
         var pm = try PmDir.make(dir, c.fault);
         defer pm.deinit();
         var config = try @import("../model_parse.zig").parseConfig(io, testing.allocator, pm.path);
         defer config.deinit(testing.allocator);
-        try expectError(c.want, stream.Engine.initWithOptions(testing.allocator, pm.path, config.expertGeometry(), 1 << 30, mlx.gpuStream(), .{ .layout = .exl3_k4, .tile_major = true }));
+        try expectError(c.want, stream.Engine.initWithOptions(testing.allocator, pm.path, config.expertGeometry(), 1 << 30, mlx.gpuStream(), .{ .layout = .trellis_k4, .tile_major = true }));
     }
 }
 

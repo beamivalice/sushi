@@ -21,8 +21,8 @@ const dsv41_flags = @import("dsv41_flags.zig");
 const loop_ops = @import("../tensor/loop_ops.zig");
 const expert_stream_mod = @import("../expert_stream.zig");
 const expert_metrics = @import("../expert_stream/metrics.zig");
-const sushi_exl3 = @import("sushi_exl3");
-const expert_exl3_kernels = sushi_exl3.kernels;
+const sushi_trellis = @import("sushi_trellis");
+const expert_trellis_kernels = sushi_trellis.kernels;
 const expert_quant_mod = @import("../expert_quant.zig");
 const mlx = @import("../mlx.zig");
 const model_mod = @import("../model.zig");
@@ -137,7 +137,7 @@ fn offloadSlots(cfg: *const dsv41_config.Config, bytes: u64, requested: u32) !u8
 
 pub fn initDsv41(allocator: std.mem.Allocator, config: ModelConfig, weights: *Weights, _: mlx.mlx_stream) !Trunk {
     const stq = dsv41_config.ofPtr(&config).?.expert_dec != null;
-    if (!config.expert_streaming or config.expert_layout != (if (stq) expert_quant_mod.Layout.exl3_k4 else .mxfp4_w123)) return error.ExpertStreamingRequired;
+    if (!config.expert_streaming or config.expert_layout != (if (stq) expert_quant_mod.Layout.trellis_k4 else .mxfp4_w123)) return error.ExpertStreamingRequired;
     const tp_plan_check = try config.tpSlicePlan();
     const adaptive_tp = config.adaptive_tp;
     if (adaptive_tp and (!stq or config.loop.spec.isRequested())) return error.Dsv41AdaptiveRequiresResidentStq;
@@ -192,10 +192,10 @@ pub fn initDsv41(allocator: std.mem.Allocator, config: ModelConfig, weights: *We
     {
         const dsv41 = dsv41_config.ofPtr(&config).?;
         if (dsv41.expert_dec) |dec| {
-            try expert_exl3_kernels.prepareGemmNax(dec, if (config.expert_tile_order == .pair_major) .tile_major else .pack, model_stream);
-            try @import("sushi_exl3").rate_groups.prepareSharedCaches(model_stream);
+            try expert_trellis_kernels.prepareGemmNax(dec, if (config.expert_tile_order == .pair_major) .tile_major else .pack, model_stream);
+            try @import("sushi_trellis").rate_groups.prepareSharedCaches(model_stream);
         }
-        if (dsv41.trunk_dec) |dec| try expert_exl3_kernels.prepareGemmNax(dec, .pack, model_stream);
+        if (dsv41.trunk_dec) |dec| try expert_trellis_kernels.prepareGemmNax(dec, .pack, model_stream);
     }
     // The pools a route makes follow the plan this load runs under, whatever the config said before it.
     var own_cfg = dsv41_config.of(&config).?;
@@ -440,10 +440,10 @@ fn warmForwards(self: *Trunk, mdl: *dsv41_model.Model, stq: ?*dsv41_stream.StqSt
         try warmSerialSampler(mdl);
     }
     if (scope == .all) if (stq) |st| {
-        const warm_rows: usize = if (mdl.servedJoinedRows() > expert_exl3_kernels.DECODE_ROWS_MAX)
-            expert_exl3_kernels.DECODE_ROWS_MAX + 1
+        const warm_rows: usize = if (mdl.servedJoinedRows() > expert_trellis_kernels.DECODE_ROWS_MAX)
+            expert_trellis_kernels.DECODE_ROWS_MAX + 1
         else
-            expert_exl3_kernels.DECODE_ROWS_MAX;
+            expert_trellis_kernels.DECODE_ROWS_MAX;
         if (!on_ledger) dsv41_borrow.enterWarm(warm_rows, warm_rows, &mdl.cfg);
         try st.warmDecodeFallback(mdl);
     };
@@ -509,10 +509,10 @@ pub fn warmWide(self: *Trunk, m: *dsv41_model.Model, stq: ?*dsv41_stream.StqStre
     var plan_list: std.ArrayList([2]usize) = .empty;
     defer plan_list.deinit(m.gpa);
     try plan_list.appendSlice(m.gpa, base_plans);
-    const moe_cut = sushi_exl3.policy.moeI8CutoverWarmRowsFor(eff_width, m.cfg.experts, @intCast(m.cfg.top_k), sushi_exl3.device.current().class);
+    const moe_cut = sushi_trellis.policy.moeI8CutoverWarmRowsFor(eff_width, m.cfg.experts, @intCast(m.cfg.top_k), sushi_trellis.device.current().class);
     for (moe_cut) |cw| if (cw > 0) try plan_list.append(m.gpa, .{ cw, 0 });
-    if (expert_exl3_kernels.gemmNaxOn()) {
-        const moe_bm32 = dsv41_plan.moeI8Bm32WarmEdges(eff_width, m.cfg.experts, @intCast(m.cfg.top_k), sushi_exl3.device.current().class);
+    if (expert_trellis_kernels.gemmNaxOn()) {
+        const moe_bm32 = dsv41_plan.moeI8Bm32WarmEdges(eff_width, m.cfg.experts, @intCast(m.cfg.top_k), sushi_trellis.device.current().class);
         for (moe_bm32) |bw| {
             if (bw == 0) continue;
             var dup = false;
@@ -1134,7 +1134,7 @@ fn forwardDsv41Host(self: *Trunk, ctx: *ForwardCtx, m: *dsv41_model.Model, host:
     }
     armed.lazyHead(ctx.lazy_logits and n == 1 and !budget.wasUncapped());
     _ = dsv41_model.ownBegin(m);
-    const forwarded = if (host.len > expert_exl3_kernels.DECODE_ROWS_MAX or ahead.len > 0)
+    const forwarded = if (host.len > expert_trellis_kernels.DECODE_ROWS_MAX or ahead.len > 0)
         dsv41_plan.wideAhead(m, host, .last, vision, ahead)
     else
         dsv41_plan.run(m, host, .last, vision);

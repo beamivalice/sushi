@@ -8,9 +8,9 @@ const expert_usage = @import("expert_usage.zig");
 const catalog_mod = @import("checkpoint_catalog.zig");
 const expectError = @import("test_expect.zig").expectError;
 const CheckpointCatalog = catalog_mod.CheckpointCatalog;
-pub const expert_exl3 = @import("sushi_exl3").format;
-const pack = @import("sushi_exl3").pack;
-const gl = @import("sushi_exl3").group_layout;
+pub const expert_trellis = @import("sushi_trellis").format;
+const pack = @import("sushi_trellis").pack;
+const gl = @import("sushi_trellis").group_layout;
 
 /// The per-expert rate and offset table a rate-grouped layer keeps beside its stored banks. A group's gate trellis
 /// carries it, with the group's expert count as its leading dimension.
@@ -61,16 +61,16 @@ pub const Geometry = struct {
     /// default; some models use `model.layers.`).
     fused_prefix: []const u8 = "model.language_model.layers.",
     /// EXL3 halfwords per packed tile (K = n/16); ignored by every other layout.
-    exl3_n: u32 = 64,
-    /// The bank rates the config names decoders for (`Spec.rates`); null admits any up to `exl3_n`.
-    exl3_rates: ?u128 = null,
+    trellis_n: u32 = 64,
+    /// The bank rates the config names decoders for (`Spec.rates`); null admits any up to `trellis_n`.
+    trellis_rates: ?u128 = null,
     shape: StoreShape = .{},
     /// `--drop-expert`: experts a layer left unloaded, and which they are (`drop.n == drop_n`; the store refuses one
     /// without the other).
     drop_n: u16 = 0,
     drop: ?*const expert_drop.DropSet = null,
     /// `expert_quant.tile_order`: the order the pack's routed trellis tensors are stored in.
-    tile_order: expert_exl3.TileOrder = .pack,
+    tile_order: expert_trellis.TileOrder = .pack,
     /// When set, the shard holds unsplit routed experts and the store slices `[lo, hi)` of `grains` on the fly.
     tp_moe_slice: ?TpMoeSlice = null,
 
@@ -131,7 +131,7 @@ pub fn isExpertStreamingArch(model_type: []const u8) bool {
 /// with routed experts in every layer.
 /// `mxfp4_w12` and `mxfp4_w12_ragged` are two-matrix MXFP4 routed experts (`layers.S.experts.E.w{1,2}.weight`
 /// or compacted ragged `layers.S.experts.expert_h` + `.offsets`).
-pub const Layout = enum { bf16_individual, bf16_fused, bf16_split, quantized_split, exl3_k4, mxfp4_split, mxfp4_individual, mxfp4_w123, mxfp4_w12, mxfp4_w12_ragged, fp8_individual, pair1_w12 };
+pub const Layout = enum { bf16_individual, bf16_fused, bf16_split, quantized_split, trellis_k4, mxfp4_split, mxfp4_individual, mxfp4_w123, mxfp4_w12, mxfp4_w12_ragged, fp8_individual, pair1_w12 };
 
 pub const Component = pack.Component;
 pub const component_count = pack.component_count;
@@ -155,8 +155,8 @@ pub fn tensorKey(buf: []u8, layer: u16, c: Component) ![]const u8 {
     });
 }
 
-pub const exl3TensorKey = pack.exl3TensorKey;
-const exl3TensorKeyWithPrefix = pack.exl3TensorKeyWithPrefix;
+pub const trellisTensorKey = pack.trellisTensorKey;
+const trellisTensorKeyWithPrefix = pack.trellisTensorKeyWithPrefix;
 
 /// Concrete read-only view over either a parsed JSON `weight_map` (`std.json.ObjectMap`)
 /// or a `CheckpointCatalog`'s `weight_map` (`std.StringHashMapUnmanaged([]const u8)`).
@@ -221,7 +221,7 @@ fn stringAt(map: WeightMap, key: []const u8) bool {
     return map.getString(key) != null;
 }
 
-fn rejectExl3RateGroups(map: WeightMap) !void {
+fn rejectTrellisRateGroups(map: WeightMap) !void {
     var it = map.iterator();
     while (it.next()) |entry| {
         const key = entry.key;
@@ -229,7 +229,7 @@ fn rejectExl3RateGroups(map: WeightMap) !void {
         var parts = std.mem.splitScalar(u8, key, '.');
         while (parts.next()) |part| {
             if (part.len > 1 and part[0] == 'g' and decimalU16(part[1..]) != null)
-                return error.Exl3RateGroupsStreamingUnsupported;
+                return error.TrellisRateGroupsStreamingUnsupported;
         }
     }
 }
@@ -242,7 +242,7 @@ pub fn streamingLayoutOfCatalogRange(catalog: *const CheckpointCatalog, model_ty
     if (!catalog.has_index) return if (catalog.index_raw != null) error.InvalidSafetensorsIndex else error.FileNotFound;
     const wm = WeightMap.fromCatalog(&catalog.weight_map);
     if (!(arch_config.servedFactsOfType(model_type) orelse arch_config.Facts{}).streams_rate_groups)
-        try rejectExl3RateGroups(wm);
+        try rejectTrellisRateGroups(wm);
     return layoutOfWeightMapRange(model_type, wm, layers, first_moe_layer, last_moe_layer_excl) orelse
         error.ExpertStreamingUnsupportedLayout;
 }
@@ -268,7 +268,7 @@ pub fn streamingLayoutOfDirRange(allocator: std.mem.Allocator, io: std.Io, model
     const map = parsed.value.object.get("weight_map") orelse return error.InvalidSafetensorsIndex;
     if (map != .object) return error.InvalidSafetensorsIndex;
     const wm = WeightMap.fromJson(&map.object);
-    if (!(arch_config.servedFactsOfType(model_type) orelse arch_config.Facts{}).streams_rate_groups) try rejectExl3RateGroups(wm);
+    if (!(arch_config.servedFactsOfType(model_type) orelse arch_config.Facts{}).streams_rate_groups) try rejectTrellisRateGroups(wm);
     return layoutOfWeightMapRange(model_type, wm, layers, first_moe_layer, last_moe_layer_excl) orelse error.ExpertStreamingUnsupportedLayout;
 }
 
@@ -561,7 +561,7 @@ pub fn isRoutedExpertKey(layout: Layout, key: []const u8) bool {
                 std.mem.endsWith(u8, key, ".moe.down_proj.weight")),
         .quantized_split => std.mem.startsWith(u8, key, AFFINE_PREFIX) and
             std.mem.indexOf(u8, key, ".mlp.switch_mlp.") != null,
-        .exl3_k4 => (std.mem.startsWith(u8, key, "language_model.model.layers.") or
+        .trellis_k4 => (std.mem.startsWith(u8, key, "language_model.model.layers.") or
             std.mem.startsWith(u8, key, "language_model.mtp.") or
             std.mem.startsWith(u8, key, "model.language_model.layers.") or
             std.mem.startsWith(u8, key, "model.layers.")) and
@@ -609,7 +609,7 @@ fn hasAnySplitBf16Key(map: WeightMap) bool {
     return false;
 }
 
-fn hasStrayExl3OutsideRange(map: WeightMap, prefix: []const u8, layers: u16, first_moe_layer: u16, moe_end: u16) bool {
+fn hasStrayTrellisOutsideRange(map: WeightMap, prefix: []const u8, layers: u16, first_moe_layer: u16, moe_end: u16) bool {
     var it = map.iterator();
     while (it.next()) |entry| {
         const key = entry.key;
@@ -724,9 +724,9 @@ fn mxfp4IndividualBankCompleteFromFirst(
     return true;
 }
 
-const EXL3_PREFIXES = pack.EXL3_PREFIXES;
+const TRELLIS_PREFIXES = pack.TRELLIS_PREFIXES;
 
-fn exl3BankCompleteAny(map: WeightMap, prefix: []const u8, first_moe_layer: u16, layers: u16) bool {
+fn trellisBankCompleteAny(map: WeightMap, prefix: []const u8, first_moe_layer: u16, layers: u16) bool {
     if (first_moe_layer >= layers) return false;
     for (first_moe_layer..layers) |layer| {
         var buf: [192]u8 = undefined;
@@ -751,11 +751,11 @@ fn exl3BankCompleteAny(map: WeightMap, prefix: []const u8, first_moe_layer: u16,
     return true;
 }
 
-fn hasAnyExl3KeyAny(map: WeightMap) bool {
+fn hasAnyTrellisKeyAny(map: WeightMap) bool {
     var it = map.iterator();
     while (it.next()) |entry| {
         const key = entry.key;
-        for (EXL3_PREFIXES) |prefix| {
+        for (TRELLIS_PREFIXES) |prefix| {
             if (!std.mem.startsWith(u8, key, prefix)) continue;
             const at = std.mem.indexOf(u8, key, ".mlp.switch_mlp.") orelse continue;
             _ = gl.Name.parse(key[at + ".mlp.switch_mlp.".len ..]) catch continue;
@@ -765,7 +765,7 @@ fn hasAnyExl3KeyAny(map: WeightMap) bool {
     return false;
 }
 
-fn exl3LayerGroupedAny(map: WeightMap, prefix: []const u8, layer: u16) bool {
+fn trellisLayerGroupedAny(map: WeightMap, prefix: []const u8, layer: u16) bool {
     var buf: [192]u8 = undefined;
     for ([_][]const u8{ "trellis", "trellis_pm" }) |leaf| {
         const key = std.fmt.bufPrint(&buf, "{s}{d}.mlp.switch_mlp.gate_proj.g0.{s}", .{ prefix, layer, leaf }) catch return false;
@@ -774,7 +774,7 @@ fn exl3LayerGroupedAny(map: WeightMap, prefix: []const u8, layer: u16) bool {
     return false;
 }
 
-fn tileOrderOfAny(map: WeightMap) !expert_exl3.TileOrder {
+fn tileOrderOfAny(map: WeightMap) !expert_trellis.TileOrder {
     const marker = ".mlp.switch_mlp.";
     var seen_pack = false;
     var seen_major = false;
@@ -786,7 +786,7 @@ fn tileOrderOfAny(map: WeightMap) !expert_exl3.TileOrder {
         if (name.part != 0) continue;
         if (name.pair_major) seen_major = true else seen_pack = true;
     }
-    if (seen_pack and seen_major) return error.Exl3TileOrderMixed;
+    if (seen_pack and seen_major) return error.TrellisTileOrderMixed;
     return if (seen_major) .pair_major else .pack;
 }
 
@@ -848,7 +848,7 @@ fn hasAnyAlternativeExpertKey(map: WeightMap, layers: u16, include_mxfp4_split: 
             if (map.contains(key)) return true;
         }
     }
-    return hasAnyExl3KeyAny(map);
+    return hasAnyTrellisKeyAny(map);
 }
 
 fn layoutFromWeightMapWithFirstMoe(map: WeightMap, layers: u16, first_moe_layer: u16, mimo: bool) ?Layout {
@@ -884,10 +884,10 @@ fn layoutFromWeightMapWithFirstMoe(map: WeightMap, layers: u16, first_moe_layer:
     if (fused) return .bf16_fused;
     // The nesting is the ARCH's: a pack the loader cannot address is not a pack.
     const exl3_ok = if (mimo)
-        exl3BankCompleteAny(map, EXL3_PREFIXES[1], first_moe_layer, layers)
+        trellisBankCompleteAny(map, TRELLIS_PREFIXES[1], first_moe_layer, layers)
     else
-        exl3BankCompleteAny(map, EXL3_PREFIXES[0], 0, layers);
-    if (exl3_ok) return if (hasAnyAffineOrMxfp4ExpertKey(map, layers)) null else .exl3_k4;
+        trellisBankCompleteAny(map, TRELLIS_PREFIXES[0], 0, layers);
+    if (exl3_ok) return if (hasAnyAffineOrMxfp4ExpertKey(map, layers)) null else .trellis_k4;
     if (mimo or !affineBankComplete(map, layers)) return null;
     return .quantized_split;
 }
@@ -931,20 +931,20 @@ pub fn layoutOfWeightMapForSource(source: arch_config.ExpertSource, map: WeightM
     const moe_end = last_moe_layer_excl orelse layers;
     if (moe_end > layers) return null;
     if (source == .individual_source) {
-        if (exl3BankCompleteAny(map, EXL3_PREFIXES[2], first_moe_layer, moe_end)) {
+        if (trellisBankCompleteAny(map, TRELLIS_PREFIXES[2], first_moe_layer, moe_end)) {
             var it = map.iterator();
             while (it.next()) |entry| {
                 const key = entry.key;
                 if (parseBf16IndividualKey(key) != .not_family) return null;
-                if (std.mem.startsWith(u8, key, EXL3_PREFIXES[2]) and std.mem.indexOf(u8, key, ".mlp.switch_mlp.") != null) {
-                    const rest = key[EXL3_PREFIXES[2].len..];
+                if (std.mem.startsWith(u8, key, TRELLIS_PREFIXES[2]) and std.mem.indexOf(u8, key, ".mlp.switch_mlp.") != null) {
+                    const rest = key[TRELLIS_PREFIXES[2].len..];
                     const dot = std.mem.indexOfScalar(u8, rest, '.') orelse return null;
                     const layer = std.fmt.parseInt(u32, rest[0..dot], 10) catch return null;
                     if (layer < first_moe_layer or (layer >= moe_end and layer < layers) or std.mem.endsWith(u8, key, ".weight") or
                         std.mem.endsWith(u8, key, ".scales") or std.mem.endsWith(u8, key, ".biases")) return null;
                 }
             }
-            return .exl3_k4;
+            return .trellis_k4;
         }
         const fp8 = hasFp8ScaleKey(map);
         validateBf16IndividualMap(map, layers, first_moe_layer, moe_end, null, fp8) catch return null;
@@ -953,13 +953,13 @@ pub fn layoutOfWeightMapForSource(source: arch_config.ExpertSource, map: WeightM
     if (source == .mxfp4_w123) {
         // An STQ pack's trellis banks under the routed nesting, or the release's own e2m1 experts in every layer, and
         // no other routed bank beside them.
-        if (exl3BankCompleteAny(map, EXL3_PREFIXES[1], first_moe_layer, moe_end)) return .exl3_k4;
+        if (trellisBankCompleteAny(map, TRELLIS_PREFIXES[1], first_moe_layer, moe_end)) return .trellis_k4;
         if (!mxfp4IndividualBankCompleteFromFirst(.mxfp4_w123, map, moe_end, null, first_moe_layer)) return null;
         return .mxfp4_w123;
     }
     if (source == .fused_banks) {
         // An STQ pack's rate-group trellis banks under the routed nesting, or the release's fused banks.
-        if (exl3BankCompleteAny(map, EXL3_PREFIXES[1], first_moe_layer, moe_end)) return .exl3_k4;
+        if (trellisBankCompleteAny(map, TRELLIS_PREFIXES[1], first_moe_layer, moe_end)) return .trellis_k4;
         if (first_moe_layer >= moe_end) return null;
         var key_buf: [96]u8 = undefined;
         for (first_moe_layer..moe_end) |l| for ([_][]const u8{ "gate_up_proj", "down_proj" }) |part| {
@@ -970,12 +970,12 @@ pub fn layoutOfWeightMapForSource(source: arch_config.ExpertSource, map: WeightM
     }
     if (source == .split_bf16_banks) {
         // An STQ pack's trellis banks under `model.layers.`, or three separate 3D BF16 banks per routed layer.
-        if (exl3BankCompleteAny(map, EXL3_PREFIXES[1], first_moe_layer, moe_end)) {
-            if (hasAnySplitBf16Key(map) or hasStrayExl3OutsideRange(map, EXL3_PREFIXES[1], layers, first_moe_layer, moe_end)) return null;
-            return .exl3_k4;
+        if (trellisBankCompleteAny(map, TRELLIS_PREFIXES[1], first_moe_layer, moe_end)) {
+            if (hasAnySplitBf16Key(map) or hasStrayTrellisOutsideRange(map, TRELLIS_PREFIXES[1], layers, first_moe_layer, moe_end)) return null;
+            return .trellis_k4;
         }
         if (!splitBf16BankComplete(map, layers, first_moe_layer, moe_end)) return null;
-        if (hasAnyExl3KeyAny(map)) return null;
+        if (hasAnyTrellisKeyAny(map)) return null;
         return .bf16_split;
     }
     if (source == .mxfp4_w12) {
@@ -987,7 +987,7 @@ pub fn layoutOfWeightMapForSource(source: arch_config.ExpertSource, map: WeightM
         return if (mimo) layout else null;
     }
     // EXL3 banks serve on both arches, each under its own nesting.
-    if (layout == .exl3_k4) return layout;
+    if (layout == .trellis_k4) return layout;
     return if (mimo) null else layout;
 }
 
@@ -1041,11 +1041,11 @@ pub fn layoutOfDirRange(
     return layoutFromIndexJsonRange(allocator, model_type, raw, layers, first_moe_layer, last_moe_layer_excl);
 }
 
-pub fn hasGroupedExl3Catalog(catalog: *const CheckpointCatalog) bool {
+pub fn hasGroupedTrellisCatalog(catalog: *const CheckpointCatalog) bool {
     var it = catalog.weight_map.keyIterator();
     while (it.next()) |key_ptr| {
         const key = key_ptr.*;
-        for (EXL3_PREFIXES) |prefix| {
+        for (TRELLIS_PREFIXES) |prefix| {
             if (!std.mem.startsWith(u8, key, prefix)) continue;
             for ([_][]const u8{ ".mlp.switch_mlp.gate_proj.g", ".mlp.switch_mlp.up_proj.g", ".mlp.switch_mlp.down_proj.g" }) |marker| {
                 if (std.mem.indexOf(u8, key, marker) != null) return true;
@@ -1055,9 +1055,9 @@ pub fn hasGroupedExl3Catalog(catalog: *const CheckpointCatalog) bool {
     return false;
 }
 
-pub fn hasGroupedExl3Index(allocator: std.mem.Allocator, io: std.Io, model_dir: []const u8) bool {
-    if (CheckpointCatalog.currentFor(model_dir)) |cat| return hasGroupedExl3Catalog(cat);
-    return pack.hasGroupedExl3Index(allocator, io, model_dir);
+pub fn hasGroupedTrellisIndex(allocator: std.mem.Allocator, io: std.Io, model_dir: []const u8) bool {
+    if (CheckpointCatalog.currentFor(model_dir)) |cat| return hasGroupedTrellisCatalog(cat);
+    return pack.hasGroupedTrellisIndex(allocator, io, model_dir);
 }
 
 pub fn layoutOfDir(allocator: std.mem.Allocator, io: std.Io, model_type: []const u8, model_dir: []const u8, layers: u16) ?Layout {
@@ -1333,7 +1333,7 @@ pub fn mxfp4W12BillFromCatalog(allocator: std.mem.Allocator, catalog: *const Che
 /// to per-expert byte spans. Per-tensor geometry comes from PACKED shapes and
 /// dtypes against the activation dim, never from a model-wide quantization hint.
 pub const rate_group_limit = pack.rate_group_limit;
-const rate_group_meta_bytes: u64 = @import("sushi_exl3").rate_groups.META_WORDS * 4;
+const rate_group_meta_bytes: u64 = @import("sushi_trellis").rate_groups.META_WORDS * 4;
 pub const LayerGroups = pack.LayerGroups;
 
 pub const QuantStore = struct {
@@ -1351,7 +1351,7 @@ pub const QuantStore = struct {
     /// One entry per layer; `count` 0 is a uniform layer.
     layer_groups: []LayerGroups = &.{},
     /// The order the source trellis tiles lie in, which a fill must land in the pools' own.
-    tile_order: expert_exl3.TileOrder = .pack,
+    tile_order: expert_trellis.TileOrder = .pack,
 
     pub fn groupsOf(self: *const QuantStore, layer: u16) ?*const LayerGroups {
         if (layer >= self.layer_groups.len or self.layer_groups[layer].count == 0) return null;
@@ -1507,7 +1507,7 @@ pub const QuantStore = struct {
         const first_layer = geometry.first_moe_layer;
         const moe_end = geometry.moeEnd();
         const exl3_prefix = blk: {
-            for (EXL3_PREFIXES) |prefix| if (exl3BankCompleteAny(WeightMap.fromCatalog(weight_map), prefix, first_layer, moe_end)) break :blk prefix;
+            for (TRELLIS_PREFIXES) |prefix| if (trellisBankCompleteAny(WeightMap.fromCatalog(weight_map), prefix, first_layer, moe_end)) break :blk prefix;
             break :blk AFFINE_PREFIX;
         };
         if (chosen == .mxfp4_split) {
@@ -1538,22 +1538,22 @@ pub const QuantStore = struct {
             try populateMxfp4IndividualStore(allocator, catalog, &files_list, &store, open_fds);
         } else {
             var metadata_ready = false;
-            if (chosen == .exl3_k4) {
+            if (chosen == .trellis_k4) {
                 store.tile_order = try tileOrderOfAny(WeightMap.fromCatalog(weight_map));
-                if (store.tile_order != geometry.tile_order) return error.Exl3TileOrderMismatch;
+                if (store.tile_order != geometry.tile_order) return error.TrellisTileOrderMismatch;
             }
             for (first_layer..moe_end) |layer_usize| {
                 const layer: u16 = @intCast(layer_usize);
-                if (chosen == .exl3_k4 and exl3LayerGroupedAny(WeightMap.fromCatalog(weight_map), exl3_prefix, layer)) {
+                if (chosen == .trellis_k4 and trellisLayerGroupedAny(WeightMap.fromCatalog(weight_map), exl3_prefix, layer)) {
                     if (store.layer_groups.len == 0) {
                         store.layer_groups = try allocator.alloc(LayerGroups, geometry.layers);
                         @memset(store.layer_groups, .{});
                     }
-                    try populateExl3GroupedLayer(allocator, catalog, &files_list, &store, exl3_prefix, layer, metadata_ready, open_fds);
+                    try populateTrellisGroupedLayer(allocator, catalog, &files_list, &store, exl3_prefix, layer, metadata_ready, open_fds);
                     metadata_ready = true;
                     continue;
                 }
-                if (store.tile_order == .pair_major) return error.Exl3TileOrderNeedsGroups;
+                if (store.tile_order == .pair_major) return error.TrellisTileOrderNeedsGroups;
                 for (0..component_count) |ci| {
                     const c: Component = @fromBackingInt(@intCast(ci));
                     if (chosen == .mxfp4_split and partOf(c) == .biases) {
@@ -1566,31 +1566,31 @@ pub const QuantStore = struct {
                     }
                     const key = if (chosen == .mxfp4_split)
                         mxfp4TensorKey(&key_buf, layer, projectionOf(c), partOf(c)) catch return error.InvalidExpertGeometry
-                    else if (chosen == .exl3_k4)
-                        exl3TensorKeyWithPrefix(&key_buf, exl3_prefix, layer, c) catch return error.InvalidExpertGeometry
+                    else if (chosen == .trellis_k4)
+                        trellisTensorKeyWithPrefix(&key_buf, exl3_prefix, layer, c) catch return error.InvalidExpertGeometry
                     else
                         tensorKey(&key_buf, layer, c) catch return error.InvalidExpertGeometry;
                     const shard_name = weight_map.get(key) orelse return error.MissingExpertTensor;
                     const file = try openSource(allocator, &files_list, catalog, shard_name, open_fds);
                     var region = try catalogTensorRegion(catalog, shard_name, key);
-                    if (chosen == .exl3_k4) {
+                    if (chosen == .trellis_k4) {
                         const in_dim: u64 = if (projectionOf(c) == .down) geometry.intermediate else geometry.hidden;
                         const out_dim: u64 = if (projectionOf(c) == .down) geometry.hidden else geometry.intermediate;
                         if (region.shape[0] != geometry.experts or in_dim % 16 != 0 or out_dim % 16 != 0)
-                            return error.Exl3TrellisGeometry;
+                            return error.TrellisGeometry;
                         if (partOf(c) == .weight) {
-                            const rate = expert_exl3.kFromPackedDim(@intCast(region.shape[3])) orelse return error.Exl3TrellisGeometry;
+                            const rate = expert_trellis.kFromPackedDim(@intCast(region.shape[3])) orelse return error.TrellisGeometry;
                             if (region.rank != 4 or region.dtype != .u16 or region.shape[1] != in_dim / 16 or
-                                region.shape[2] != out_dim / 16 or rate.n > geometry.exl3_n)
-                                return error.Exl3TrellisGeometry;
-                            if (!rate.in(geometry.exl3_rates)) return error.Exl3CodebookTableRateMissing;
+                                region.shape[2] != out_dim / 16 or rate.n > geometry.trellis_n)
+                                return error.TrellisGeometry;
+                            if (!rate.in(geometry.trellis_rates)) return error.TrellisCodebookTableRateMissing;
                             store.packed_n[ci] = @max(store.packed_n[ci], rate.n);
                             region.shape[2] *= rate.n;
                             region.shape[3] = 0;
                         } else {
                             const width = if (partOf(c) == .scales) in_dim else out_dim;
                             if (region.rank != 2 or region.dtype != .f16 or region.shape[1] != width)
-                                return error.Exl3TrellisGeometry;
+                                return error.TrellisGeometry;
                             region.shape[1] = 1;
                             region.shape[2] = width;
                         }
@@ -1615,7 +1615,7 @@ pub const QuantStore = struct {
                         store.cols[ci] = @intCast(region.shape[2]);
                         store.dtypes[ci] = region.dtype;
                         store.slot_bytes[ci] = per_expert;
-                    } else if (chosen == .exl3_k4 and partOf(c) == .weight) {
+                    } else if (chosen == .trellis_k4 and partOf(c) == .weight) {
                         store.cols[ci] = @max(store.cols[ci], @as(u32, @intCast(region.shape[2])));
                         store.slot_bytes[ci] = @max(store.slot_bytes[ci], per_expert);
                     } else if (store.rows[ci] != region.shape[1] or store.cols[ci] != region.shape[2] or
@@ -1641,7 +1641,7 @@ pub const QuantStore = struct {
             if (!metadata_ready) return error.MissingExpertTensor;
         }
         for ([_]Projection{ .gate, .up, .down }) |p| {
-            if (chosen == .exl3_k4 or chosen == .bf16_individual or chosen == .bf16_split or chosen == .fp8_individual) continue;
+            if (chosen == .trellis_k4 or chosen == .bf16_individual or chosen == .bf16_split or chosen == .fp8_individual) continue;
             const in_dim: u64 = if (p == .down) geometry.intermediate else geometry.hidden;
             const out_rows: u64 = if (p == .down) geometry.hidden else geometry.intermediate;
             const w = weightOf(p);
@@ -1680,11 +1680,11 @@ pub const QuantStore = struct {
             }
         }
 
-        if (chosen == .exl3_k4) {
+        if (chosen == .trellis_k4) {
             for (first_layer..moe_end) |layer| {
                 if (store.groupsOf(@intCast(layer)) != null) continue;
                 if (store.span(@intCast(layer), 0, .gate_w).len != store.span(@intCast(layer), 0, .up_w).len)
-                    return error.Exl3GateUpRateMismatch;
+                    return error.TrellisGateUpRateMismatch;
             }
         }
 
@@ -1809,7 +1809,7 @@ fn catalogTensorRegion(catalog: *const CheckpointCatalog, shard_name: []const u8
 /// A rate-grouped layer's tensors (`<proj>_proj.gN.<trellis|suh|svh>`) as one span per expert and component, the
 /// groups in order. The component metadata is the widest rate's and the average expert's bytes, which is what the
 /// ledger bills; a grouped layer is cut into per-group slot pools by `LayerGroups`, never by `slot_bytes`.
-fn populateExl3GroupedLayer(
+fn populateTrellisGroupedLayer(
     allocator: std.mem.Allocator,
     catalog: *const CheckpointCatalog,
     files_list: *std.ArrayList(SourceFile),
@@ -1820,8 +1820,8 @@ fn populateExl3GroupedLayer(
     open_fds: bool,
 ) !void {
     const geometry = store.geometry;
-    var plan = gl.Layout.init(geometry.hidden, geometry.intermediate, .{ .n = geometry.exl3_n });
-    plan.rates = geometry.exl3_rates;
+    var plan = gl.Layout.init(geometry.hidden, geometry.intermediate, .{ .n = geometry.trellis_n });
+    plan.rates = geometry.trellis_rates;
     var pieces: pack.GroupPieces = @splat(@splat(.{}));
     var start_buf: [192]u8 = undefined;
     const start = std.fmt.bufPrint(&start_buf, "{s}{d}.mlp.switch_mlp.", .{ prefix, layer }) catch return error.InvalidExpertGeometry;
@@ -1834,7 +1834,7 @@ fn populateExl3GroupedLayer(
         const file = try openSource(allocator, files_list, catalog, shard_name, open_fds);
         if (name.part == 0) {
             const shard = catalog.shardByName(shard_name) orelse return error.MissingExpertShard;
-            try @import("sushi_exl3").shardTileOrderAgrees(store.tile_order, shard.metaValue("tile_order"));
+            try @import("sushi_trellis").shardTileOrderAgrees(store.tile_order, shard.metaValue("tile_order"));
         }
         const region = try catalogTensorRegion(catalog, shard_name, key);
         const dtype: gl.Dtype = switch (region.dtype) {
@@ -2170,10 +2170,10 @@ test "routed expert layout is read off the weight map" {
     const exl3 =
         \\{"weight_map":{"language_model.model.layers.0.mlp.switch_mlp.gate_proj.trellis":"a","language_model.model.layers.0.mlp.switch_mlp.gate_proj.suh":"a","language_model.model.layers.0.mlp.switch_mlp.gate_proj.svh":"a","language_model.model.layers.0.mlp.switch_mlp.up_proj.trellis":"a","language_model.model.layers.0.mlp.switch_mlp.up_proj.suh":"a","language_model.model.layers.0.mlp.switch_mlp.up_proj.svh":"a","language_model.model.layers.0.mlp.switch_mlp.down_proj.trellis":"a","language_model.model.layers.0.mlp.switch_mlp.down_proj.suh":"a","language_model.model.layers.0.mlp.switch_mlp.down_proj.svh":"a"}}
     ;
-    try t.expectEqual(Layout.exl3_k4, layoutFromIndexJson(t.allocator, "qwen4_exp", exl3, 1).?);
-    try t.expect(isRoutedExpertKey(.exl3_k4, "language_model.model.layers.3.mlp.switch_mlp.gate_proj.trellis"));
-    try t.expect(isRoutedExpertKey(.exl3_k4, "language_model.mtp.layers.0.mlp.switch_mlp.down_proj.suh"));
-    try t.expect(!isRoutedExpertKey(.exl3_k4, "language_model.model.layers.3.mlp.shared_expert.down_proj.weight"));
+    try t.expectEqual(Layout.trellis_k4, layoutFromIndexJson(t.allocator, "qwen4_exp", exl3, 1).?);
+    try t.expect(isRoutedExpertKey(.trellis_k4, "language_model.model.layers.3.mlp.switch_mlp.gate_proj.trellis"));
+    try t.expect(isRoutedExpertKey(.trellis_k4, "language_model.mtp.layers.0.mlp.switch_mlp.down_proj.suh"));
+    try t.expect(!isRoutedExpertKey(.trellis_k4, "language_model.model.layers.3.mlp.shared_expert.down_proj.weight"));
 }
 
 // An STQ pack's constants live in the codebook table config.json's expert_quant names (`parseExpertQuant`), never as
@@ -2187,8 +2187,8 @@ test "an EXL3 index is the EXL3 layout when the codebook table is named in confi
     const per_tensor =
         \\{"weight_map":{"language_model.model.layers.0.mlp.switch_mlp.gate_proj.trellis":"a","language_model.model.layers.0.mlp.switch_mlp.gate_proj.suh":"a","language_model.model.layers.0.mlp.switch_mlp.gate_proj.svh":"a","language_model.model.layers.0.mlp.switch_mlp.gate_proj.s1":"a","language_model.model.layers.0.mlp.switch_mlp.gate_proj.beta_mask":"a","language_model.model.layers.0.mlp.switch_mlp.up_proj.trellis":"a","language_model.model.layers.0.mlp.switch_mlp.up_proj.suh":"a","language_model.model.layers.0.mlp.switch_mlp.up_proj.svh":"a","language_model.model.layers.0.mlp.switch_mlp.up_proj.s1":"a","language_model.model.layers.0.mlp.switch_mlp.up_proj.beta_mask":"a","language_model.model.layers.0.mlp.switch_mlp.down_proj.trellis":"a","language_model.model.layers.0.mlp.switch_mlp.down_proj.suh":"a","language_model.model.layers.0.mlp.switch_mlp.down_proj.svh":"a","language_model.model.layers.0.mlp.switch_mlp.down_proj.s1":"a","language_model.model.layers.0.mlp.switch_mlp.down_proj.beta_mask":"a"}}
     ;
-    try t.expectEqual(Layout.exl3_k4, layoutFromIndexJson(t.allocator, "qwen4_exp", served, 1).?);
-    try t.expect(layoutFromIndexJson(t.allocator, "qwen4_exp", per_tensor, 1) != Layout.exl3_k4);
+    try t.expectEqual(Layout.trellis_k4, layoutFromIndexJson(t.allocator, "qwen4_exp", served, 1).?);
+    try t.expect(layoutFromIndexJson(t.allocator, "qwen4_exp", per_tensor, 1) != Layout.trellis_k4);
 }
 
 test "layout resolution is qwen4_exp only: the same index declares nothing for another arch" {

@@ -6,11 +6,11 @@ const mlx = @import("../mlx.zig");
 const report = @import("../ubench_report.zig");
 const dsv_w = @import("dsv41_weights.zig");
 const sc_mod = @import("dsv41_scope.zig");
-const exl3 = @import("sushi_exl3");
+const exl3 = @import("sushi_trellis");
 const kernels = exl3.kernels;
 const rate_groups = exl3.rate_groups;
 const linear = exl3.linear;
-const exl3_bench = @import("sushi_exl3_ubench").bench_util;
+const trellis_bench = @import("sushi_trellis_ubench").bench_util;
 
 pub const bench: report.Bench = .{
     .name = "dsv41.experts_hist",
@@ -237,8 +237,8 @@ fn sampleArm(smp: *Sample, arm: usize) anyerror!f64 {
         smp.routed_disp[arm] = d.routed;
         smp.total_disp[arm] = d.total;
     }
-    const ns = try exl3_bench.chainNs(smp.s, smp.x0, smp.steps, ctx, step);
-    const floor = try exl3_bench.chainNs(smp.s, smp.x0, smp.steps, {}, exl3_bench.linkOnly);
+    const ns = try trellis_bench.chainNs(smp.s, smp.x0, smp.steps, ctx, step);
+    const floor = try trellis_bench.chainNs(smp.s, smp.x0, smp.steps, {}, trellis_bench.linkOnly);
     return (@as(f64, @floatFromInt(ns)) - @as(f64, @floatFromInt(floor))) / @as(f64, @floatFromInt(smp.steps));
 }
 
@@ -257,8 +257,8 @@ fn runExpertsHist(run: *report.Run) anyerror!void {
     kernels.setDecodeParams(.{ .codebook = .pair1, .window = .w16 });
 
     var shared_prng = std.Random.DefaultPrng.init(0xd54f);
-    var shared = try exl3_bench.makeBank(shared_prng.random(), HIDDEN, INTER, @splat(SHARED_N), 1, 0.02, 0.9);
-    defer exl3_bench.freeBank(&shared);
+    var shared = try trellis_bench.makeBank(shared_prng.random(), HIDDEN, INTER, @splat(SHARED_N), 1, 0.02, 0.9);
+    defer trellis_bench.freeBank(&shared);
     try evalStorage(s, &.{
         shared.gate.trellis, shared.gate.suh, shared.gate.svh,
         shared.up.trellis,   shared.up.suh,   shared.up.svh,
@@ -271,16 +271,16 @@ fn runExpertsHist(run: *report.Run) anyerror!void {
         if (!listed(run.axis("layout"), lay.key)) continue;
         var banks: [8]exl3.Bank = undefined;
         var made: usize = 0;
-        errdefer for (banks[0..made]) |*b| exl3_bench.freeBank(b);
+        errdefer for (banks[0..made]) |*b| trellis_bench.freeBank(b);
         for (lay.groups, 0..) |g, i| {
-            banks[i] = try exl3_bench.makeBank(rnd, HIDDEN, INTER, g.n, g.experts, 0.02, 0.9);
+            banks[i] = try trellis_bench.makeBank(rnd, HIDDEN, INTER, g.n, g.experts, 0.02, 0.9);
             made += 1;
         }
         var rb = try rate_groups.Ragged.init(s, banks[0..made]);
         defer rb.deinit();
         const st = rb.storage();
         try evalStorage(s, &st);
-        for (banks[0..made]) |*b| exl3_bench.freeBank(b);
+        for (banks[0..made]) |*b| trellis_bench.freeBank(b);
         made = 0;
 
         for (run.axis("rows")) |rows_text| {
@@ -324,7 +324,7 @@ fn runExpertsHist(run: *report.Run) anyerror!void {
                     try run.metric(arm, "routed disp", "", @floatFromInt(smp.routed_disp[i]));
                     try run.metric(arm, "total disp", "", @floatFromInt(smp.total_disp[i]));
                     try run.metric(arm, "MB read", "MB", read / 1e6);
-                    try run.metric(arm, "GB/s", "GB/s", exl3_bench.gbps(read, us));
+                    try run.metric(arm, "GB/s", "GB/s", trellis_bench.gbps(read, us));
                     try run.metric(arm, "unique experts", "", rs.unique_experts);
                     try run.metric(arm, "max mult", "", rs.max_mult);
                     try run.metric(arm, "mean mult", "", total_picks / rs.unique_experts);

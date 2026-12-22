@@ -154,8 +154,8 @@ pub fn loadSourceIndex(io: std.Io, allocator: Allocator, model_dir: []const u8) 
 }
 
 pub fn validateShardStamps(source: *const SourceIndex, config: *const model.ModelConfig) !void {
-    if (config.expert_layout != .exl3_k4) return;
-    const spec = @import("sushi_exl3").Spec{
+    if (config.expert_layout != .trellis_k4) return;
+    const spec = @import("sushi_trellis").Spec{
         .rate = config.expert_quant_rate,
         .codebook = config.expert_quant_codebook,
         .window = config.expert_quant_window,
@@ -163,7 +163,7 @@ pub fn validateShardStamps(source: *const SourceIndex, config: *const model.Mode
     };
     var it = source.stamps.valueIterator();
     while (it.next()) |stamp| {
-        try @import("sushi_exl3").shardStampAgrees(spec, stamp.k, stamp.codebook, stamp.window);
+        try @import("sushi_trellis").shardStampAgrees(spec, stamp.k, stamp.codebook, stamp.window);
     }
 }
 
@@ -191,8 +191,8 @@ pub fn payloadBytes(meta: TensorMeta, expected_dtype: ?DType) !u64 {
 }
 
 /// Single O(T) layer-bucketed index over `source.tensors` for `.mlp.switch_mlp.` entries,
-/// eliminating repeated O(L * T) full map scans across `validateExl3Layer` calls.
-pub const Exl3SourceIndex = struct {
+/// eliminating repeated O(L * T) full map scans across `validateTrellisLayer` calls.
+pub const TrellisSourceIndex = struct {
     pub const Entry = struct {
         suffix: []const u8,
         meta: TensorMeta,
@@ -201,8 +201,8 @@ pub const Exl3SourceIndex = struct {
     allocator: Allocator,
     buckets: std.StringHashMapUnmanaged(std.ArrayList(Entry)) = .empty,
 
-    pub fn build(allocator: Allocator, source: *const SourceIndex) !Exl3SourceIndex {
-        var self: Exl3SourceIndex = .{ .allocator = allocator };
+    pub fn build(allocator: Allocator, source: *const SourceIndex) !TrellisSourceIndex {
+        var self: TrellisSourceIndex = .{ .allocator = allocator };
         errdefer self.deinit();
         const marker = ".mlp.switch_mlp.";
         var it = source.tensors.iterator();
@@ -218,29 +218,29 @@ pub const Exl3SourceIndex = struct {
         return self;
     }
 
-    pub fn deinit(self: *Exl3SourceIndex) void {
+    pub fn deinit(self: *TrellisSourceIndex) void {
         var it = self.buckets.valueIterator();
         while (it.next()) |list| list.deinit(self.allocator);
         self.buckets.deinit(self.allocator);
     }
 
-    pub fn layerEntries(self: *const Exl3SourceIndex, layer_prefix: []const u8) []const Entry {
+    pub fn layerEntries(self: *const TrellisSourceIndex, layer_prefix: []const u8) []const Entry {
         const list = self.buckets.get(layer_prefix) orelse return &.{};
         return list.items;
     }
 };
 
-pub fn validateExl3Layer(source: *const SourceIndex, allocator: Allocator, config: *const model.ModelConfig, layer_prefix: []const u8) !@import("sushi_exl3").GroupLayout {
-    return validateExl3LayerWithIndex(source, null, allocator, config, layer_prefix);
+pub fn validateTrellisLayer(source: *const SourceIndex, allocator: Allocator, config: *const model.ModelConfig, layer_prefix: []const u8) !@import("sushi_trellis").GroupLayout {
+    return validateTrellisLayerWithIndex(source, null, allocator, config, layer_prefix);
 }
 
-pub fn validateExl3LayerIndexed(source: *const SourceIndex, index: *const Exl3SourceIndex, allocator: Allocator, config: *const model.ModelConfig, layer_prefix: []const u8) !@import("sushi_exl3").GroupLayout {
-    return validateExl3LayerWithIndex(source, index, allocator, config, layer_prefix);
+pub fn validateTrellisLayerIndexed(source: *const SourceIndex, index: *const TrellisSourceIndex, allocator: Allocator, config: *const model.ModelConfig, layer_prefix: []const u8) !@import("sushi_trellis").GroupLayout {
+    return validateTrellisLayerWithIndex(source, index, allocator, config, layer_prefix);
 }
 
-fn validateExl3LayerWithIndex(source: *const SourceIndex, index: ?*const Exl3SourceIndex, allocator: Allocator, config: *const model.ModelConfig, layer_prefix: []const u8) !@import("sushi_exl3").GroupLayout {
+fn validateTrellisLayerWithIndex(source: *const SourceIndex, index: ?*const TrellisSourceIndex, allocator: Allocator, config: *const model.ModelConfig, layer_prefix: []const u8) !@import("sushi_trellis").GroupLayout {
     // The experts' own width (`expertGeometry`).
-    var plan = @import("sushi_exl3").GroupLayout.init(config.expertGeometry().hidden, config.moe_intermediate_size, config.expert_quant_rate);
+    var plan = @import("sushi_trellis").GroupLayout.init(config.expertGeometry().hidden, config.moe_intermediate_size, config.expert_quant_rate);
     plan.rates = config.expert_quant_rates;
     const layout = arch_config.packLayout(config);
     plan.streams_groups = layout.streams_groups;
@@ -253,7 +253,7 @@ fn validateExl3LayerWithIndex(source: *const SourceIndex, index: ?*const Exl3Sou
         break :blk s;
     };
     const router = source.tensors.get(router_key) orelse return error.MissingPackRequiredTensor;
-    if (router.shape.len != 2 or router.shape[0] > std.math.maxInt(u32)) return error.Exl3RouterWidthMismatch;
+    if (router.shape.len != 2 or router.shape[0] > std.math.maxInt(u32)) return error.TrellisRouterWidthMismatch;
     if (index) |idx| {
         for (idx.layerEntries(layer_prefix)) |entry| {
             _ = try plan.add(entry.suffix, entry.meta.shape, switch (entry.meta.dtype) {
@@ -279,8 +279,8 @@ fn validateExl3LayerWithIndex(source: *const SourceIndex, index: ?*const Exl3Sou
         }
     }
     try plan.finish(@intCast(router.shape[0]), config.num_experts_per_tok, config.expert_streaming, config.num_experts);
-    if (config.moe_n_group > 1 and (plan.grouped.? or router.shape[0] != config.num_experts)) return error.Exl3RouterGroupsUnsupported;
-    if (plan.grouped.? and layout.refuses_rate_groups) return error.Exl3RateGroupsUnsupported;
+    if (config.moe_n_group > 1 and (plan.grouped.? or router.shape[0] != config.num_experts)) return error.TrellisRouterGroupsUnsupported;
+    if (plan.grouped.? and layout.refuses_rate_groups) return error.TrellisRateGroupsUnsupported;
     return plan;
 }
 
@@ -399,14 +399,14 @@ test "EXL3 shard stamp rejects invalid and nonfinite rates" {
     source.stamps = std.StringHashMap(ShardStamp).init(std.testing.allocator);
     defer source.stamps.deinit();
     var config: model.ModelConfig = undefined;
-    config.expert_layout = .exl3_k4;
+    config.expert_layout = .trellis_k4;
     config.expert_quant_rate = .{ .n = 64 };
     config.expert_quant_codebook = .mul1;
     config.expert_quant_window = .w16;
     config.expert_quant_rates = null;
     for ([_][]const u8{ "0", "0.5", "2.0625", "4.5", "nan", "inf", "-inf" }) |k| {
         try source.stamps.put("expert.safetensors", .{ .k = k });
-        try expectError(error.Exl3ShardStampMismatch, validateShardStamps(&source, &config));
+        try expectError(error.TrellisShardStampMismatch, validateShardStamps(&source, &config));
     }
     for ([_][]const u8{ "1", "1.5", "2", "2.125", "2.5", "3", "4" }) |k| {
         try source.stamps.put("expert.safetensors", .{ .k = k });
@@ -415,13 +415,13 @@ test "EXL3 shard stamp rejects invalid and nonfinite rates" {
 }
 
 test "EXL3 shard stamp enforces W18 rate floor and W16+18 mixed stamps" {
-    const exl3 = @import("sushi_exl3");
+    const exl3 = @import("sushi_trellis");
     var source: SourceIndex = undefined;
     source.stamps = std.StringHashMap(ShardStamp).init(std.testing.allocator);
     defer source.stamps.deinit();
 
     var config: model.ModelConfig = undefined;
-    config.expert_layout = .exl3_k4;
+    config.expert_layout = .trellis_k4;
     config.expert_quant_rate = .{ .n = 64 };
     config.expert_quant_codebook = .pair1;
     config.expert_quant_window = .w18;
@@ -431,7 +431,7 @@ test "EXL3 shard stamp enforces W18 rate floor and W16+18 mixed stamps" {
     try source.stamps.put("expert.safetensors", .{ .k = "2.75", .codebook = "pair1", .window = "18" });
     try validateShardStamps(&source, &config);
     try source.stamps.put("expert.safetensors", .{ .k = "2.625", .codebook = "pair1", .window = "18" });
-    try expectError(error.Exl3ShardStampMismatch, validateShardStamps(&source, &config));
+    try expectError(error.TrellisShardStampMismatch, validateShardStamps(&source, &config));
 
     config.expert_quant_window = .w16_18;
     config.expert_quant_rates = pair_rates;
@@ -442,9 +442,9 @@ test "EXL3 shard stamp enforces W18 rate floor and W16+18 mixed stamps" {
     try source.stamps.put("expert.safetensors", .{ .k = "4", .codebook = "pair1", .window = "16+18" });
     try validateShardStamps(&source, &config);
     try source.stamps.put("expert.safetensors", .{ .k = "2.75", .codebook = "pair1", .window = "16+18" });
-    try expectError(error.Exl3ShardStampMismatch, validateShardStamps(&source, &config));
+    try expectError(error.TrellisShardStampMismatch, validateShardStamps(&source, &config));
     try source.stamps.put("expert.safetensors", .{ .k = "1.25", .codebook = "pair1", .window = "16" });
-    try expectError(error.Exl3ShardStampMismatch, validateShardStamps(&source, &config));
+    try expectError(error.TrellisShardStampMismatch, validateShardStamps(&source, &config));
 }
 
 test "pack_index preadExact rejects off_t overflows and maps short reads" {
@@ -474,8 +474,8 @@ test "pack_index preadExact rejects off_t overflows and maps short reads" {
 
 /// Refuses a pack whose routed trellis tensors disagree with the config's tile order: mixed orders, a grid off its
 /// projection's, or a shard's `tile_order` stamp missing or another order. Pure in-memory over `catalog`.
-pub fn validateTileOrderCatalog(catalog: *const CheckpointCatalog, order: @import("sushi_exl3").format.TileOrder, hidden: u32, inter: u32) !void {
-    const exl3 = @import("sushi_exl3");
+pub fn validateTileOrderCatalog(catalog: *const CheckpointCatalog, order: @import("sushi_trellis").format.TileOrder, hidden: u32, inter: u32) !void {
+    const exl3 = @import("sushi_trellis");
     const marker = ".mlp.switch_mlp.";
     var seen_pack = false;
     var seen_major = false;
@@ -488,9 +488,9 @@ pub fn validateTileOrderCatalog(catalog: *const CheckpointCatalog, order: @impor
             if (parsed.part != 0) continue;
             holds = true;
             if (parsed.pair_major) seen_major = true else seen_pack = true;
-            if (seen_major and seen_pack) return error.Exl3TileOrderMixed;
-            if (parsed.tileOrder() != order) return error.Exl3TileOrderMismatch;
-            if (entry.ndim > 5) return error.Exl3GroupGeometry;
+            if (seen_major and seen_pack) return error.TrellisTileOrderMixed;
+            if (parsed.tileOrder() != order) return error.TrellisTileOrderMismatch;
+            if (entry.ndim > 5) return error.TrellisGroupGeometry;
             _ = try exl3.group_layout.trellisRate(order, entry.shapeSlice(), if (parsed.projection == 2) inter else hidden, if (parsed.projection == 2) hidden else inter);
         }
         if (holds) try exl3.shardTileOrderAgrees(order, shard.metaValue("tile_order"));
@@ -499,7 +499,7 @@ pub fn validateTileOrderCatalog(catalog: *const CheckpointCatalog, order: @impor
 
 /// Refuses a pack whose routed trellis tensors disagree with the config's tile order: mixed orders, a grid off its
 /// projection's, or a shard's `tile_order` stamp missing or another order.
-pub fn validateTileOrder(io: std.Io, allocator: Allocator, dir_path: []const u8, order: @import("sushi_exl3").format.TileOrder, hidden: u32, inter: u32) !void {
+pub fn validateTileOrder(io: std.Io, allocator: Allocator, dir_path: []const u8, order: @import("sushi_trellis").format.TileOrder, hidden: u32, inter: u32) !void {
     if (CheckpointCatalog.currentFor(dir_path)) |cat| {
         return validateTileOrderCatalog(cat, order, hidden, inter);
     }
@@ -508,41 +508,41 @@ pub fn validateTileOrder(io: std.Io, allocator: Allocator, dir_path: []const u8,
     return validateTileOrderCatalog(&cat, order, hidden, inter);
 }
 
-pub fn validateExl3Catalog(catalog: *const CheckpointCatalog, allocator: Allocator, config: *const model.ModelConfig) !void {
+pub fn validateTrellisCatalog(catalog: *const CheckpointCatalog, allocator: Allocator, config: *const model.ModelConfig) !void {
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
     const alloc = arena.allocator();
     const source = try sourceIndexFromCatalog(alloc, catalog);
-    try validateExl3Source(&source, alloc, config);
+    try validateTrellisSource(&source, alloc, config);
 }
 
-pub fn validateExl3Pack(io: std.Io, allocator: Allocator, model_dir: []const u8, config: *const model.ModelConfig) !void {
+pub fn validateTrellisPack(io: std.Io, allocator: Allocator, model_dir: []const u8, config: *const model.ModelConfig) !void {
     if (CheckpointCatalog.currentFor(model_dir)) |cat| {
-        return validateExl3Catalog(cat, allocator, config);
+        return validateTrellisCatalog(cat, allocator, config);
     }
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
     const alloc = arena.allocator();
     const source = try loadSourceIndex(io, alloc, model_dir);
-    try validateExl3Source(&source, alloc, config);
+    try validateTrellisSource(&source, alloc, config);
 }
 
-pub fn validateExl3Source(source: *const SourceIndex, alloc: Allocator, config: *const model.ModelConfig) !void {
+pub fn validateTrellisSource(source: *const SourceIndex, alloc: Allocator, config: *const model.ModelConfig) !void {
     const layout = arch_config.packLayout(config);
     if (layout.stamped) try validateShardStamps(source, config);
-    var exl3_idx = try Exl3SourceIndex.build(alloc, source);
-    defer exl3_idx.deinit();
+    var trellis_idx = try TrellisSourceIndex.build(alloc, source);
+    defer trellis_idx.deinit();
     const prefix = layout.prefix;
     const geo = config.expertGeometry();
     for (geo.first_moe_layer..geo.moeEnd()) |layer| {
         const base = try std.fmt.allocPrint(alloc, "{s}.layers.{d}", .{ prefix, layer });
-        _ = try validateExl3LayerIndexed(source, &exl3_idx, alloc, config, base);
+        _ = try validateTrellisLayerIndexed(source, &trellis_idx, alloc, config, base);
     }
     switch (layout.head) {
         .none => {},
         .trailing => {
             const layer_end = @as(u64, config.num_hidden_layers) + arch_config.trailingPackLayers(config);
-            var keys = exl3_idx.buckets.keyIterator();
+            var keys = trellis_idx.buckets.keyIterator();
             const start = try std.fmt.allocPrint(alloc, "{s}.layers.", .{prefix});
             while (keys.next()) |lp| {
                 if (!std.mem.startsWith(u8, lp.*, start)) continue;
@@ -553,8 +553,8 @@ pub fn validateExl3Source(source: *const SourceIndex, alloc: Allocator, config: 
             }
             for (config.num_hidden_layers..@intCast(layer_end)) |layer| {
                 const base = try std.fmt.allocPrint(alloc, "{s}.layers.{d}", .{ prefix, layer });
-                if (exl3_idx.layerEntries(base).len > 0) {
-                    _ = try validateExl3LayerIndexed(source, &exl3_idx, alloc, config, base);
+                if (trellis_idx.layerEntries(base).len > 0) {
+                    _ = try validateTrellisLayerIndexed(source, &trellis_idx, alloc, config, base);
                 }
             }
         },
@@ -564,7 +564,7 @@ pub fn validateExl3Source(source: *const SourceIndex, alloc: Allocator, config: 
             while (it.next()) |key| {
                 if (std.mem.startsWith(u8, key.*, probe)) {
                     const head_cfg = config.withMtpExpertQuant();
-                    _ = try validateExl3LayerIndexed(source, &exl3_idx, alloc, &head_cfg, head);
+                    _ = try validateTrellisLayerIndexed(source, &trellis_idx, alloc, &head_cfg, head);
                     break;
                 }
             }
@@ -572,7 +572,7 @@ pub fn validateExl3Source(source: *const SourceIndex, alloc: Allocator, config: 
     }
 }
 
-test "L7 differential parity: Exl3SourceIndex + validateExl3LayerIndexed matches unindexed validateExl3Layer" {
+test "L7 differential parity: TrellisSourceIndex + validateTrellisLayerIndexed matches unindexed validateTrellisLayer" {
     const t = std.testing;
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
@@ -630,17 +630,17 @@ test "L7 differential parity: Exl3SourceIndex + validateExl3LayerIndexed matches
         .expert_quant_rate = .{ .n = 64 },
     };
 
-    var idx = try Exl3SourceIndex.build(alloc, &source);
+    var idx = try TrellisSourceIndex.build(alloc, &source);
     defer idx.deinit();
 
-    const ref_plan = try validateExl3Layer(&source, alloc, &cfg, "model.layers.2");
-    const got_plan = try validateExl3LayerIndexed(&source, &idx, alloc, &cfg, "model.layers.2");
+    const ref_plan = try validateTrellisLayer(&source, alloc, &cfg, "model.layers.2");
+    const got_plan = try validateTrellisLayerIndexed(&source, &idx, alloc, &cfg, "model.layers.2");
     try t.expectEqual(ref_plan.count, got_plan.count);
     try t.expectEqual(ref_plan.grouped, got_plan.grouped);
 
     // Missing layer returns identical error.
     try t.expectEqual(
-        validateExl3Layer(&source, alloc, &cfg, "model.layers.5"),
-        validateExl3LayerIndexed(&source, &idx, alloc, &cfg, "model.layers.5"),
+        validateTrellisLayer(&source, alloc, &cfg, "model.layers.5"),
+        validateTrellisLayerIndexed(&source, &idx, alloc, &cfg, "model.layers.5"),
     );
 }

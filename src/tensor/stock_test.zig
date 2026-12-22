@@ -746,7 +746,7 @@ test "stock metallib: all 57 admitted scalar rates and 21 PAIR1 rates resolve to
 test "stock metallib: precompiled FC_NHW readers match host bit-for-bit across scalar and PAIR1 leaf arms" {
     try @import("../mlx.zig").requireGpu();
     const kernel_mod = @import("kernel.zig");
-    const exl3_mod = @import("sushi_exl3");
+    const exl3_mod = @import("sushi_trellis");
     const format = exl3_mod.format;
     const has_nax = device.current().has(.matrix_g17);
 
@@ -2249,7 +2249,7 @@ test "stock metallib: fused EXL3 FC resolution, slot disjointness, PSO headroom,
     // 2. Live GPU bit-for-bit decode verification on converted fused Part B (SIMD lane/one/shared_rows + NAX snax)
     //    and single-rate Part A (`gated_fold_down`).
     const kernel_mod = @import("kernel.zig");
-    const exl3_mod = @import("sushi_exl3");
+    const exl3_mod = @import("sushi_trellis");
     const format = exl3_mod.format;
 
     // Lane-ordered [16, 128] identity prefix: row r places 1.0h at `lane_slot(r)` in k-tile 0.

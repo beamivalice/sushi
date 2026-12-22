@@ -10,7 +10,7 @@ const api = @import("../tensor/api.zig");
 const log = @import("../log.zig");
 const Ops = @import("../mlx_ops.zig").Ops;
 const model_weights = @import("../model_weights.zig");
-const exl3 = @import("sushi_exl3");
+const exl3 = @import("sushi_trellis");
 const stq_bank = exl3.stq_bank;
 const trunk_stq = @import("../trunk_stq.zig");
 const step5_config = @import("step5_config.zig");
@@ -257,7 +257,7 @@ test "step5 stq: EmbedGather enforces vocab % 128 == 0 and rejects any OOB token
     defer api.free(bad_suh);
     const bad_svh = try api.zeros(&.{ 1, 64 }, .float16);
     defer api.free(bad_svh);
-    try expectError(error.BadExl3Shape, EmbedGather.ofWith(testing.allocator, .{
+    try expectError(error.BadTrellisShape, EmbedGather.ofWith(testing.allocator, .{
         .w = bad_w,
         .suh = bad_suh,
         .svh = bad_svh,
@@ -271,7 +271,7 @@ test "step5 stq: EmbedGather enforces vocab % 128 == 0 and rejects any OOB token
     defer api.free(bad_dim_suh);
     const ok_svh = try api.zeros(&.{ 1, 128 }, .float16);
     defer api.free(ok_svh);
-    try expectError(error.BadExl3Shape, EmbedGather.ofWith(testing.allocator, .{
+    try expectError(error.BadTrellisShape, EmbedGather.ofWith(testing.allocator, .{
         .w = bad_dim_w,
         .suh = bad_dim_suh,
         .svh = ok_svh,
@@ -281,7 +281,7 @@ test "step5 stq: EmbedGather enforces vocab % 128 == 0 and rejects any OOB token
     // Invalid packed rate (n = 7) and short scales must be refused.
     const bad_n_w = try api.zeros(&.{ 1, 8, 8, 7 }, .uint16);
     defer api.free(bad_n_w);
-    try expectError(error.BadExl3Shape, EmbedGather.ofWith(testing.allocator, .{
+    try expectError(error.BadTrellisShape, EmbedGather.ofWith(testing.allocator, .{
         .w = bad_n_w,
         .suh = bad_suh,
         .svh = ok_svh,
@@ -291,7 +291,7 @@ test "step5 stq: EmbedGather enforces vocab % 128 == 0 and rejects any OOB token
     // Valid multiple-of-128 dim & vocab (8 * 16 = 128), k=4 -> n=64: OOB ID in non-first position must be rejected.
     const ok_w = try api.zeros(&.{ 1, 8, 8, 64 }, .uint16);
     defer api.free(ok_w);
-    try expectError(error.BadExl3Shape, EmbedGather.ofWith(testing.allocator, .{
+    try expectError(error.BadTrellisShape, EmbedGather.ofWith(testing.allocator, .{
         .w = ok_w,
         .suh = bad_dim_suh,
         .svh = ok_svh,
@@ -299,7 +299,7 @@ test "step5 stq: EmbedGather enforces vocab % 128 == 0 and rejects any OOB token
     }, 0));
     const bad_dt_suh = try api.zeros(&.{ 1, 128 }, .float32);
     defer api.free(bad_dt_suh);
-    try expectError(error.BadExl3Shape, EmbedGather.ofWith(testing.allocator, .{
+    try expectError(error.BadTrellisShape, EmbedGather.ofWith(testing.allocator, .{
         .w = ok_w,
         .suh = bad_dt_suh,
         .svh = ok_svh,
@@ -414,7 +414,7 @@ test "step5 stq: step5_embed.Gather uses shared butterfly Hadamard rowFromId wit
     // Wrong scale dtype and OOB token ID must be rejected upfront on GPU Gather too.
     const bad_suh_f32 = try o.zeros(&.{ 1, @intCast(dim) }, .float32);
     const bad_gpu: step5_embed.Gather = .{ .bank = .{ .w = w, .suh = bad_suh_f32, .svh = svh, .dec = dec } };
-    try expectError(error.BadExl3Shape, bad_gpu.rows(a, es, &.{0}));
+    try expectError(error.BadTrellisShape, bad_gpu.rows(a, es, &.{0}));
     try expectError(error.TokenOutOfRange, gpu.rows(a, es, &.{ 0, vocab }));
 }
 
@@ -665,7 +665,7 @@ test "step5 stq: streamed STQ matches resident STQ byte-for-byte across decode, 
 
     // 2. Streamed STQ geometry & per-expert byte size (`Model.initWith` mutates its weights map on pack/drop).
     cfg.expert_streaming = true;
-    const per_exp = (try expert_plan.expertBillFor(a, dir, cfg.expertGeometry(), .exl3_k4)).expert_bytes;
+    const per_exp = (try expert_plan.expertBillFor(a, dir, cfg.expertGeometry(), .trellis_k4)).expert_bytes;
 
     const runLogitsBits = struct {
         fn run(alloc: std.mem.Allocator, mdl: *step5_model.Model, eng: ?*expert_stream.Engine, ids: []const u32) ![]u32 {
@@ -701,7 +701,7 @@ test "step5 stq: streamed STQ matches resident STQ byte-for-byte across decode, 
         var w_str = (try step5_load.weights(io, a, dir, &cfg, false)) orelse return error.Step5ExpertLayout;
         defer w_str.deinit();
         const cache_bytes = 4 * @as(u64, cfg.expertLayerCount()) * per_exp;
-        var eng = try expert_stream.Engine.initWithOptions(a, dir, cfg.expertGeometry(), cache_bytes, es, .{ .layout = .exl3_k4, .tile_major = true });
+        var eng = try expert_stream.Engine.initWithOptions(a, dir, cfg.expertGeometry(), cache_bytes, es, .{ .layout = .trellis_k4, .tile_major = true });
         defer eng.deinit();
         try testing.expect(!eng.plan.resident);
         var m_str = try step5_model.Model.initWith(a, own, &w_str, es, .{ .experts = &eng, .quant = quant });
@@ -721,7 +721,7 @@ test "step5 stq: streamed STQ matches resident STQ byte-for-byte across decode, 
         var w_str = (try step5_load.weights(io, a, dir, &cfg, false)) orelse return error.Step5ExpertLayout;
         defer w_str.deinit();
         const cache_bytes = 2 * @as(u64, cfg.expertLayerCount()) * per_exp;
-        var eng = try expert_stream.Engine.initWithOptions(a, dir, cfg.expertGeometry(), cache_bytes, es, .{ .layout = .exl3_k4, .tile_major = true });
+        var eng = try expert_stream.Engine.initWithOptions(a, dir, cfg.expertGeometry(), cache_bytes, es, .{ .layout = .trellis_k4, .tile_major = true });
         defer eng.deinit();
         try testing.expect(!eng.plan.resident);
         try testing.expect(eng.slotsPerLayer() <= 2);
@@ -839,7 +839,7 @@ test "step5 stq: 17..32-row applyStored and applyWith route through projectRowsI
         }
     }
 
-    // Verify clean chunked BF16/SIMD fallback when INT8 prefill is disabled (0 BadExl3Shape).
+    // Verify clean chunked BF16/SIMD fallback when INT8 prefill is disabled (0 BadTrellisShape).
     if (on_nax) {
         const prev_i8 = exl3.kernels.int8_prefill_force;
         exl3.kernels.int8_prefill_force = false;

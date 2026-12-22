@@ -188,7 +188,7 @@ test "defaultChunkMaxForMem widens static-bill Cooler defaults on >= 384 GiB hos
     if (arch_config.ofConfigType("qwen4_exp") != null) {
         var qwen4 = model_mod.ModelConfig{
             .model_type = "qwen4_exp",
-            .expert_layout = .exl3_k4,
+            .expert_layout = .trellis_k4,
             .expert_quant_codebook = .spec1,
         };
         try testing.expect(cooler_side.formatGap(&qwen4) == null);

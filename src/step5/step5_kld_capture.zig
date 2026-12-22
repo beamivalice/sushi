@@ -157,7 +157,7 @@ pub fn captureFloor(io: std.Io, a: std.mem.Allocator, cfg: *const model.ModelCon
     return layer_major.floorBudget(c, split.trunk, bill.expert_bytes, shape);
 }
 
-/// Standalone floor computation directly from `step5_config.Config` and checkpoint directory (`bf16_split` or `exl3_k4`).
+/// Standalone floor computation directly from `step5_config.Config` and checkpoint directory (`bf16_split` or `trellis_k4`).
 pub fn captureFloorForConfig(io: std.Io, a: std.mem.Allocator, c: *const step5_config.Config, model_dir: []const u8, resident_bytes: u64) !struct { floor: u64, per_expert: u64, layout: expert_store.Layout, shape: expert_plan.quant.StoreShape } {
     var dir = try std.Io.Dir.openDirAbsolute(io, model_dir, .{});
     defer dir.close(io);
@@ -177,7 +177,7 @@ pub fn captureFloorForConfig(io: std.Io, a: std.mem.Allocator, c: *const step5_c
         @intCast(c.moeLayerEndExcl()),
     ) orelse return error.ExpertStreamingUnsupportedLayout;
     var is_pair_major = false;
-    if (layout == .exl3_k4) {
+    if (layout == .trellis_k4) {
         for (map.keys()) |k| {
             if (std.mem.endsWith(u8, k, ".trellis_pm")) {
                 is_pair_major = true;
@@ -193,7 +193,7 @@ pub fn captureFloorForConfig(io: std.Io, a: std.mem.Allocator, c: *const step5_c
         .first_moe_layer = @intCast(c.firstMoeLayer()),
         .last_moe_layer_excl = @intCast(c.moeLayerEndExcl()),
         .union_within_cache = false,
-        .exl3_n = 128,
+        .trellis_n = 128,
         .tile_order = if (is_pair_major) .pair_major else .pack,
     };
     const bill = try expert_plan.expertBillFor(a, model_dir, geo, layout);
@@ -356,7 +356,7 @@ test "kld: step5 capture floor matches exact 2-slot-per-MoE-layer + full union w
     ));
 }
 
-test "kld: step5 captureFloorForConfig on grouped STQ (exl3_k4) pack bills union_meta_bytes and layer_floor_bytes" {
+test "kld: step5 captureFloorForConfig on grouped STQ (trellis_k4) pack bills union_meta_bytes and layer_floor_bytes" {
     const a = testing.allocator;
     const io = std.Io.Threaded.global_single_threaded.io();
     var tmp = testing.tmpDir(.{});
@@ -434,7 +434,7 @@ test "kld: step5 captureFloorForConfig on grouped STQ (exl3_k4) pack bills union
 
     const resident: u64 = 64 << 20;
     const got = try captureFloorForConfig(io, a, &c, root, resident);
-    try testing.expectEqual(expert_store.Layout.exl3_k4, got.layout);
+    try testing.expectEqual(expert_store.Layout.trellis_k4, got.layout);
     try testing.expect(got.shape.union_meta_bytes > 0);
     try testing.expect(got.shape.layer_floor_bytes > 2 * got.per_expert);
 

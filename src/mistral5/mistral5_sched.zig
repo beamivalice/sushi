@@ -56,7 +56,7 @@ pub fn coolerRows(config: *const Config) sched.CoolerRows {
         .streamed_why = "expert cache too small for joined decode",
         .mlx_why = "Mistral 5 requires Cooler",
     });
-    if (resident and @import("sushi_exl3").kernels.gemmNaxOn()) result.rows = row_cap_override.rows;
+    if (resident and @import("sushi_trellis").kernels.gemmNaxOn()) result.rows = row_cap_override.rows;
     return result;
 }
 
@@ -1009,7 +1009,7 @@ pub fn restoreEnd(slot: *Slot, xfm: *Trunk) void {
 
 test "mistral5 joined decode resident and streamed row limits" {
     const fixtures = @import("mistral5_fixtures.zig");
-    const matrix = @import("sushi_exl3").device.forceMatrix(true);
+    const matrix = @import("sushi_trellis").device.forceMatrix(true);
     defer matrix.end();
     for ([_][]const u8{ fixtures.config, fixtures.flash_config }, [_][]const u8{ "mistral5", "mistral_large5" }) |json, name| {
         const c = try M5Config.parseParamsJson(std.testing.allocator, json);
@@ -1027,7 +1027,7 @@ test "mistral5 joined decode resident and streamed row limits" {
         try std.testing.expectEqual(sched.streamedRowsCap(c.moe.num_experts, c.moe.top_k, 128, sched.hwJoinedRowsMax()), coolerRows(&config).rows);
         config.expert_resident = true;
         try std.testing.expectEqual(@as(usize, 128), coolerRows(&config).rows);
-        const simd = @import("sushi_exl3").device.forceMatrix(false);
+        const simd = @import("sushi_trellis").device.forceMatrix(false);
         defer simd.end();
         try std.testing.expectEqual(@as(usize, 16), coolerRows(&config).rows);
         try std.testing.expectEqual(@as(?usize, 16), rowCap(&config));
@@ -1142,7 +1142,7 @@ test "mistral5 packed dispatch rejects empty input" {
 
 test "mistral5 joined draft budget stays independent of plain slots" {
     var m: model.Model = undefined;
-    const matrix = @import("sushi_exl3").device.forceMatrix(true);
+    const matrix = @import("sushi_trellis").device.forceMatrix(true);
     defer matrix.end();
     var xfm: Trunk = undefined;
     xfm.config = .{ .model_type = "mistral5", .expert_resident = true };

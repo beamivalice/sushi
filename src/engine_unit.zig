@@ -6,7 +6,7 @@
 //! runtime, exporting hidden C-ABI `sushi_engine_*` symbols consumed by `host.o`.
 pub const sushi_unit = .engine;
 
-// What `sushi_exl3` reads from its `mlx_host` root.
+// What `sushi_trellis` reads from its `mlx_host` root.
 pub const mlx = @import("mlx.zig");
 pub const io_util = @import("io_util.zig");
 pub const log = @import("log.zig");

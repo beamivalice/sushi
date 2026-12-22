@@ -343,11 +343,11 @@ pub fn coldLoadBill(load: sched.ColdLoad) !?u64 {
 }
 
 test "qwen4_sched: Cooler joins up to 64 rows on NAX (16 on SIMD)" {
-    const exl3 = @import("sushi_exl3");
+    const exl3 = @import("sushi_trellis");
     const cooler_cfg = ModelConfig{
         .model_type = "qwen4_exp",
         .full_attention_interval = 4,
-        .expert_layout = .exl3_k4,
+        .expert_layout = .trellis_k4,
         .expert_quant_codebook = .spec1,
     };
     {

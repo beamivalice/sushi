@@ -4559,7 +4559,7 @@ test "dsv41 hcStageFast & hcStageFastEx: L=17, 24, 32 parity against wide fallba
 }
 
 test "dsv41 moe: joinedDecodeMoeRow gates 17..192 joined .rows cleanly without touching solo prefill" {
-    const exl3 = @import("sushi_exl3");
+    const exl3 = @import("sushi_trellis");
     const prefill_mode: exl3.project_rows.Mode = .{};
     const rows_mode: exl3.project_rows.Mode = .{ .exact = true, .wide = true, .i8_row32 = true };
     // <= 16 and > JOINED_NARROW_ROWS (192) stay off joinedDecodeMoeRow.
@@ -4597,7 +4597,7 @@ test "dsv41 moe: joinedDecodeMoeRow gates 17..192 joined .rows cleanly without t
 }
 
 test "dsv41 moe: joinedDecodeMoeDispatch selects sorted NAX + shared-expand on M5 and group=4 SIMD fallback off-NAX for rows=17,24,32" {
-    const exl3 = @import("sushi_exl3");
+    const exl3 = @import("sushi_trellis");
     const rows_mode: exl3.project_rows.Mode = .{ .exact = true, .wide = true, .i8_row32 = true };
     const prefill_mode: exl3.project_rows.Mode = .{};
     const ok_os: exl3.device.Os = .{ .major = 26, .minor = 4 };

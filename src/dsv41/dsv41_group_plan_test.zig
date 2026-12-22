@@ -9,7 +9,7 @@ const dsv41_model = @import("dsv41_model.zig");
 test "dsv41 DSpark x64 reserves one base row per lane before drafting" {
     const t = std.testing;
     try t.expect(group_policy.max_rows >= 64 and sched.max_concurrent_slots >= 16);
-    try t.expect(@import("sushi_exl3").kernels.DECODE_GROUP_MAX_SLOTS >= 64 * 6);
+    try t.expect(@import("sushi_trellis").kernels.DECODE_GROUP_MAX_SLOTS >= 64 * 6);
     const release = try cfg.parseText(cfg.release_config);
     inline for (.{ 1, 2, 3, 4, 8, 16 }) |n| {
         const block = if (n <= 4) release.dspark.block else 7;

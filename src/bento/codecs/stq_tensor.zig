@@ -7,7 +7,7 @@
 //! shapes, padding, orientation, codebook, table, window, and rate for lossless round-trip decoding.
 const std = @import("std");
 const builtin = @import("builtin");
-const api = @import("sushi_exl3");
+const api = @import("sushi_trellis");
 const format = api.format;
 const codebook_tables = api.codebook_tables;
 const host = @import("mlx_host");
@@ -78,7 +78,7 @@ pub fn resolveDecodeSpec(rate: format.Rate, cb: format.Codebook, table_name: []c
     if (cb != .pair1 and cb != .spec1) return error.CodebookUnsupported;
     var table: ?*const codebook_tables.Table = null;
     if (table_name.len > 0) {
-        table = codebook_tables.lookup(table_name) orelse return error.Exl3CodebookTableUnknown;
+        table = codebook_tables.lookup(table_name) orelse return error.TrellisCodebookTableUnknown;
     }
     var win: format.Window = window_opt orelse .w16;
     if (cb == .pair1) {
@@ -470,20 +470,20 @@ const StqTensorMeta = struct {
         if (self.codebook == .pair1 and self.window != .w16 and !(self.window == .w18 and self.n >= 44)) return error.Pair1WindowNot16;
         const rate: format.Rate = .{ .n = self.n };
         const tid: ?u8 = if (self.table_name.len > 0) blk: {
-            const tb = codebook_tables.lookup(self.table_name) orelse return error.Exl3CodebookTableUnknown;
-            if (tb.codebook != self.codebook) return error.Exl3CodebookTableCodebookMismatch;
-            if (!tb.admits(self.window)) return error.Exl3CodebookTableWindowMismatch;
-            if (tb.row(rate) == null) return error.Exl3CodebookTableRateMissing;
+            const tb = codebook_tables.lookup(self.table_name) orelse return error.TrellisCodebookTableUnknown;
+            if (tb.codebook != self.codebook) return error.TrellisCodebookTableCodebookMismatch;
+            if (!tb.admits(self.window)) return error.TrellisCodebookTableWindowMismatch;
+            if (tb.row(rate) == null) return error.TrellisCodebookTableRateMissing;
             break :blk codebook_tables.index(tb);
         } else null;
         const dec: format.Decode = .{ .codebook = self.codebook, .window = self.window, .table = tid };
         switch (self.codebook) {
             .spec1 => {
-                if (tid == null) return error.Exl3CodebookTableUnknown;
-                if (dec.hashMask(rate) == null) return error.Exl3CodebookTableRateMissing;
+                if (tid == null) return error.TrellisCodebookTableUnknown;
+                if (dec.hashMask(rate) == null) return error.TrellisCodebookTableRateMissing;
             },
             .pair1 => {
-                if (self.codebook.pair(rate) == null) return error.Exl3CodebookTableRateMissing;
+                if (self.codebook.pair(rate) == null) return error.TrellisCodebookTableRateMissing;
             },
             .std1, .mcg, .mul1, .alpha => unreachable,
         }

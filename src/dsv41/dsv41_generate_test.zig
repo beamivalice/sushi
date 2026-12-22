@@ -681,7 +681,7 @@ fn wideChunkProof(dir: []const u8, plans: []const []const usize, cache_bytes: u6
                 try testing.expectEqual(scope_was, mlx.engine.active);
                 try testing.expect(std.mem.indexOf(u8, said, name) != null);
                 // A refused launch is its own failure: the kernel arm it used stays on for the process.
-                try testing.expect(!@import("sushi_exl3").kernels.gemm_nax_failed);
+                try testing.expect(!@import("sushi_trellis").kernels.gemm_nax_failed);
                 return;
             }
             const want = &wants.items[pi];
@@ -2034,7 +2034,7 @@ test "dsv41 engine: a Cooler load that fails beside a resident Cooler model leav
 
 test "dsv41 engine: a NAX GEMM kernel that cannot be proven on the engine is the load's error, and the arm is not declined for the process" {
     try mlx.requireGpu();
-    const exl3 = @import("sushi_exl3");
+    const exl3 = @import("sushi_trellis");
     if (!mlx.engine.matrixUnits() or !exl3.kernels.gemmNaxOn()) return error.SkipZigTest;
     const s = mlx.engine.stream();
     const host = mlx.engine.enter(s);
@@ -2345,7 +2345,7 @@ test "dsv41 serving: a load hands the wide arms it serves to the config the call
     const dir = std.mem.span(std.c.getenv("DSV41_TINY") orelse return error.SkipZigTest);
     const kernels = @import("dsv41_kernels.zig");
     // The parse guesses the expand arm from the GPU class; the load serves what its probe says, here the other arm.
-    const probed = !@import("sushi_exl3").kernels.gemmNaxOn();
+    const probed = !@import("sushi_trellis").kernels.gemmNaxOn();
     kernels.shared().hc_expand_probe_override = probed;
     defer kernels.shared().hc_expand_probe_override = null;
     var fx: EngineFixture = undefined;
@@ -2561,7 +2561,7 @@ test "dsv41 engine: STQ load without drafter, joined rows, NAX GEMM, sampled DSp
         fx.xfm.config.static_prefill_chunk = 0;
         const xfm = &fx.xfm;
         const m = fx.model();
-        try testing.expect(!@import("sushi_exl3").kernels.gemm_nax_failed);
+        try testing.expect(!@import("sushi_trellis").kernels.gemm_nax_failed);
         try testing.expect(m.dspark != null);
         var phase: []const u8 = "the load";
         errdefer std.debug.print("failed at: {s}\n", .{phase});
@@ -3196,7 +3196,7 @@ test "dsv41 engine: the widest joined head keeps every request's solo logits and
         defer for (joined) |*r| r.deinit();
         // Replay the same INT8 rows in the opposite order, moving every request across the tile
         // boundary. A slot or stride error must fail even when the solo route picks different experts.
-        const wide = n > @import("sushi_exl3").kernels.DECODE_ROWS_MAX;
+        const wide = n > @import("sushi_trellis").kernels.DECODE_ROWS_MAX;
         const replay = try testing.allocator.alloc(dsv.Request, if (wide) n else 0);
         defer testing.allocator.free(replay);
         @memset(replay, .{});
@@ -3325,7 +3325,7 @@ test "dsv41 engine: the widest joined head keeps every request's solo logits and
 
 test "dsv41 engine: 24-row and 32-row joined verify and draftBatch run on projectRowsI8 with 0 late pipelines (DSV41_STQ_TINY)" {
     try mlx.requireGpu();
-    if (!@import("sushi_exl3").kernels.gemmNaxOn()) return error.SkipZigTest;
+    if (!@import("sushi_trellis").kernels.gemmNaxOn()) return error.SkipZigTest;
     const dsv = @import("dsv41_model.zig");
     const fx = try heldStqWarmed();
     const m = fx.model();
@@ -3399,7 +3399,7 @@ test "dsv41 engine: 24-row and 32-row joined verify and draftBatch run on projec
 
 test "dsv41 engine: planned 24-row and 32-row runDraftBatch, runJoined, and runFinishVerifyJoined run on D97 narrow arena with 0 PlanEscape and 0 late pipelines (DSV41_STQ_TINY)" {
     try mlx.requireGpu();
-    if (!@import("sushi_exl3").kernels.gemmNaxOn()) return error.SkipZigTest;
+    if (!@import("sushi_trellis").kernels.gemmNaxOn()) return error.SkipZigTest;
     const dir = std.mem.span(std.c.getenv("DSV41_STQ_TINY") orelse return error.SkipZigTest);
     const dsv = @import("dsv41_model.zig");
     const dsv41_plan = @import("dsv41_plan.zig");
@@ -4147,7 +4147,7 @@ test "dsv41 engine: grouped DSpark multi-row verify + finishVerifyJoined reprodu
     }
     // Off-NAX SIMD (`exactVerifyRows() == 8 < maxJoinedRows() == 16`): also exercise 9-row and 12-row `ROWS_SMAT`
     // grouped verify + finishVerifyJoined on fresh requests, verifying exact positions, 0 late pipelines, and high cosine.
-    if (m.maxJoinedRows() > m.exactVerifyRows() and !@import("sushi_exl3").kernels.gemmNaxOn()) {
+    if (m.maxJoinedRows() > m.exactVerifyRows() and !@import("sushi_trellis").kernels.gemmNaxOn()) {
         var solo_smat: [n]dsv41_model.Request = @splat(.{});
         defer for (&solo_smat) |*r| r.deinit();
         var join_smat: [n]dsv41_model.Request = @splat(.{});
@@ -4913,7 +4913,7 @@ test "dsv41 engine: a prompt's tokens and the logits after them do not depend on
     // key-window alignment on this 2-head op-chain fixture and matches bit-for-bit; narrower cuts (`33`) shift `w0`
     // across `p @ kw` K-tiles (1 f32 ULP in the 2-head op chain, which can cross an INT8 rounding midpoint), so the
     // short `{1024, 129, 128, 127, 33}` ladder is pinned to `int8_prefill_force = false` (matching `dsv41_stream.zig`).
-    const exl3 = @import("sushi_exl3");
+    const exl3 = @import("sushi_trellis");
     const Case = struct { prompt: []const u32, widths: []const usize, force_f16: bool };
     const cases = [_]Case{
         .{ .prompt = long, .widths = &.{ 16384, 8192, 4096, 2048, 1024, 512 }, .force_f16 = false },
@@ -4963,7 +4963,7 @@ test "dsv41 engine: GEMM inputs the pool refused are an error, nothing of them i
     try mlx.requireGpu();
     _ = try heldStq();
     defer mlx.engine.fault.disarm();
-    const lin = @import("sushi_exl3").linear;
+    const lin = @import("sushi_trellis").linear;
     // Three host arrays a key no warm made: each refused in turn.
     for (1..4) |k| {
         mlx.engine.fault.arm(k);
@@ -6836,14 +6836,14 @@ test "dsv41 engine: a full stage block found in history verifies its continuatio
 
 test "planned serving runs ablated wide and narrow passes, verification and mixed DSpark ticks under their bills (DSV41_STQ_TINY)" {
     try mlx.requireGpu();
-    if (!@import("sushi_exl3").kernels.gemmNaxOn()) return error.SkipZigTest;
+    if (!@import("sushi_trellis").kernels.gemmNaxOn()) return error.SkipZigTest;
     const dir = std.mem.span(std.c.getenv("DSV41_STQ_TINY") orelse return error.SkipZigTest);
     try checkPlannedAblation(dir, false);
 }
 
 test "adaptive real plan probes and full-width ablated TP2 draft (DSV41_STQ_TINY_ADAPTIVE)" {
     try mlx.requireGpu();
-    if (!@import("sushi_exl3").kernels.gemmNaxOn()) return error.SkipZigTest;
+    if (!@import("sushi_trellis").kernels.gemmNaxOn()) return error.SkipZigTest;
     const dir = std.mem.span(std.c.getenv("DSV41_STQ_TINY_ADAPTIVE") orelse return error.SkipZigTest);
     std.Io.Dir.cwd().access(std.Io.Threaded.global_single_threaded.io(), dir, .{}) catch return error.SkipZigTest;
     try checkPlannedAblation(dir, true);
@@ -7102,7 +7102,7 @@ fn checkPlannedAblation(dir: []const u8, adaptive: bool) !void {
 
 test "dsv41 serving: 64-slot joined decode executes B=20, B=32, B=64 via forwardRowsDeferred, forwardRowsViews, draftBatch, and finishGroupVerify without Dsv41RowsWidth, and caps at 16 on SIMD (DSV41_STQ_TINY)" {
     try mlx.requireGpu();
-    const exl3 = @import("sushi_exl3");
+    const exl3 = @import("sushi_trellis");
     if (!exl3.kernels.gemmNaxOn()) return error.SkipZigTest;
     const dsv = @import("dsv41_model.zig");
     const dsv41_plan = @import("dsv41_plan.zig");

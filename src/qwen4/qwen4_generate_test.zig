@@ -376,7 +376,7 @@ test "qwen4: the spec warm-up runs a prefill-shaped forward through the grouped 
     const xfm = try sharedQwen4TestModel(std.mem.span(model_dir));
     if (qwen4_state.ofConst(xfm).mtp == null) return error.SkipZigTest;
     // A rate-group pack prefills through its grouped chains, a uniform one through the grouped GEMM.
-    const api = @import("sushi_exl3");
+    const api = @import("sushi_trellis");
     const before = api.rate_groups.prefill_chains + api.kernels.prefill_calls;
     try @import("qwen4_load.zig").warmVerify(&xfm.config, xfm, 1, @import("../kv_quant.zig").KVQuantConfig.engine_default);
     try testing.expect(api.rate_groups.prefill_chains + api.kernels.prefill_calls > before);
@@ -388,17 +388,17 @@ test "Generator rounds preserve acceptance and next-round stashes at N=4" {
     const predraft = mtp_round.shared().mtp_predraft_enabled;
     const bounds_before = depth_bounds.shared().active;
     const planner = group_planner.shared().enabled_override;
-    const exl3_kernels = @import("sushi_exl3").kernels;
-    const prev_routed_nax_off = exl3_kernels.routed_nax_off_override;
+    const trellis_kernels = @import("sushi_trellis").kernels;
+    const prev_routed_nax_off = trellis_kernels.routed_nax_off_override;
     defer {
-        exl3_kernels.routed_nax_off_override = prev_routed_nax_off;
+        trellis_kernels.routed_nax_off_override = prev_routed_nax_off;
         mtp_round.shared().mtp_predraft_enabled = predraft;
         depth_bounds.shared().active = bounds_before;
         group_planner.shared().enabled_override = planner;
     }
     // Keep EXL3 routed MoE on its serial-order decode arm when `N=4, depth=4` reaches 20 rows (> 16)
     // so grouped verify matches solo `5`-row verify byte-for-byte.
-    exl3_kernels.routed_nax_off_override = true;
+    trellis_kernels.routed_nax_off_override = true;
     // Observe the completed-round stash before any successor consumes it.
     mtp_round.shared().mtp_predraft_enabled = false;
     group_planner.shared().enabled_override = true;
@@ -1029,9 +1029,9 @@ test "a Qwen round below 8192 KV prices widths by realized tokens and follows th
 }
 
 test "a Qwen STQ round drafts no wider than the rows its trellis trunk keeps at their decode bits, read each round" {
-    const sushi_exl3 = @import("sushi_exl3");
+    const sushi_trellis = @import("sushi_trellis");
     var xfm = testTrunk("qwen4_exp");
-    xfm.config.trunk_quant = sushi_exl3.format.Decode.tabled(.spec1, .w15);
+    xfm.config.trunk_quant = sushi_trellis.format.Decode.tabled(.spec1, .w15);
     var prompt: [1000]u32 = @splat(0);
     var gen = Generator{
         .opts = .{},
@@ -1059,10 +1059,10 @@ test "a Qwen STQ round drafts no wider than the rows its trellis trunk keeps at 
         .spec_cost_solo = false,
     };
     // The wide arm lost after the load, as a failed first launch leaves it: the load's own clamp read the wider cap.
-    const previous = sushi_exl3.kernels.gemm_nax_failed;
-    defer sushi_exl3.kernels.gemm_nax_failed = previous;
-    sushi_exl3.kernels.gemm_nax_failed = true;
-    const rows: u32 = @intCast(sushi_exl3.project_rows.exactRowsMax());
+    const previous = sushi_trellis.kernels.gemm_nax_failed;
+    defer sushi_trellis.kernels.gemm_nax_failed = previous;
+    sushi_trellis.kernels.gemm_nax_failed = true;
+    const rows: u32 = @intCast(sushi_trellis.project_rows.exactRowsMax());
     try testing.expect(rows < mtp_mod.MAX_DEPTH + 1);
     const plan = mtp_policy.mtpRoundPlan(&gen);
     try testing.expectEqual(rows - 1, plan.m_lo);

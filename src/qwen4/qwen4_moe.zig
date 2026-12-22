@@ -2,7 +2,7 @@
 //! dense-row MLP helper, and deferred streamed-expert verification & rollback state.
 //! Disjoint from `qwen4_attn.zig` and `qwen4_mtp.zig`.
 
-const sushi_exl3 = @import("sushi_exl3");
+const sushi_trellis = @import("sushi_trellis");
 const mlx = @import("../mlx.zig");
 const loop_ops = @import("../tensor/loop_ops.zig");
 const trunk_mod = @import("../trunk.zig");
@@ -15,7 +15,7 @@ const MoeLayerWeights = trunk_mod.MoeLayerWeights;
 const MoeMlpWeights = trunk_mod.MoeMlpWeights;
 const SSMCacheEntry = trunk_mod.SSMCacheEntry;
 const HcPending = qwen4_hc.HcPending;
-const expert_exl3_kernels = sushi_exl3.kernels;
+const expert_trellis_kernels = sushi_trellis.kernels;
 const log = trunk_mod.log;
 const standinRef = trunk_mod.standinRef;
 const qwen4Standin = qwen4_common.qwen4Standin;
@@ -41,9 +41,9 @@ pub fn sharedGateTailRows(self: *Trunk, expert_sum: mlx.mlx_array, gate_logit: m
 }
 
 pub fn mtpMoeRows(self: *Trunk, x: mlx.mlx_array, mw: *const MoeMlpWeights) !mlx.mlx_array {
-    if (self.config.expert_layout == .exl3_k4) {
-        if (expert_exl3_kernels.usesPrefillArm(expert_exl3_kernels.rowsOfShape(mlx.getShape(x))))
-            return error.Exl3MtpRowsExceedDecode;
+    if (self.config.expert_layout == .trellis_k4) {
+        if (expert_trellis_kernels.usesPrefillArm(expert_trellis_kernels.rowsOfShape(mlx.getShape(x))))
+            return error.TrellisMtpRowsExceedDecode;
     }
     if (mw.shared_expert_gate == .absent or qwen4Standin().moe_shared) return self.moeMLP(x, mw);
     var routed = mw.*;
@@ -129,9 +129,9 @@ fn moeMlpWithLoraMode(
     if (!has_shared_lora) return routed_out;
     defer _ = mlx.mlx_array_free(routed_out);
 
-    const joined_was = if (verify_rows) sushi_exl3.trunk.joinedRows(true) else false;
+    const joined_was = if (verify_rows) sushi_trellis.trunk.joinedRows(true) else false;
     defer if (verify_rows) {
-        _ = sushi_exl3.trunk.joinedRows(joined_was);
+        _ = sushi_trellis.trunk.joinedRows(joined_was);
     };
 
     const stacked = try self.stackedPair(x, mw.shared_gate_up_stack);

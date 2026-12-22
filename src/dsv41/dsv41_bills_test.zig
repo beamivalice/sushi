@@ -1056,7 +1056,7 @@ test "DeepSeek static bill: --memory-budget-gb scales expert slots down for --ma
     var cfg = model_mod.ModelConfig{
         .model_type = "deepseek_v41",
         .expert_streaming = true,
-        .expert_layout = .exl3_k4,
+        .expert_layout = .trellis_k4,
         .stream_mtp_head = false,
         .has_vision = true,
         .keeps_tower = true,
@@ -1244,7 +1244,7 @@ test "DeepSeek RAM default: per-candidate concurrency honors streamedRowsCap and
     var cfg = model_mod.ModelConfig{
         .model_type = "deepseek_v41",
         .expert_streaming = true,
-        .expert_layout = .exl3_k4,
+        .expert_layout = .trellis_k4,
         .stream_mtp_head = false,
         .has_vision = true,
         .keeps_tower = true,
@@ -1267,7 +1267,7 @@ test "DeepSeek RAM default: per-candidate concurrency honors streamedRowsCap and
     const experts: u64 = cfg.keptExperts();
     const per_expert: u64 = 9_600_000;
     const geom: streaming_budget.StreamingGeometry = .{
-        .layout = .exl3_k4,
+        .layout = .trellis_k4,
         .raw_split = .{ .trunk = 5_460_000_000, .mtp = 0, .vision = 973_000_000 },
         .bill = .{
             .expert_bytes = per_expert,
@@ -1470,7 +1470,7 @@ test "DeepSeek static bill: explicit --ctx-size 1048576 harmonizes with --memory
     var cfg = model_mod.ModelConfig{
         .model_type = "deepseek_v41",
         .expert_streaming = true,
-        .expert_layout = .exl3_k4,
+        .expert_layout = .trellis_k4,
         .stream_mtp_head = false,
         .has_vision = true,
         .keeps_tower = true,
@@ -1828,7 +1828,7 @@ test "DeepSeek: ledgerTerms with kv_offload_active drops the compressed rows per
 test "DSv4.1 64-slot resident bill: 1.75bpw (C=16,24) and 2.7bpw (C=8,16) stay 100% resident without streaming demotion or PassFixed bloat" {
     const t = std.testing;
     const status = @import("../status.zig");
-    const exl3 = @import("sushi_exl3");
+    const exl3 = @import("sushi_trellis");
     const store = @import("dsv41_store.zig");
     const GiB: u64 = 1 << 30;
 
@@ -1849,7 +1849,7 @@ test "DSv4.1 64-slot resident bill: 1.75bpw (C=16,24) and 2.7bpw (C=8,16) stay 1
     var base_cfg = (model_mod.ModelConfig{
         .model_type = "deepseek_v41",
         .expert_streaming = true,
-        .expert_layout = .exl3_k4,
+        .expert_layout = .trellis_k4,
         .stream_mtp_head = false,
         .has_vision = true,
         .keeps_tower = true,
@@ -1903,7 +1903,7 @@ test "DSv4.1 64-slot resident bill: 1.75bpw (C=16,24) and 2.7bpw (C=8,16) stay 1
     const experts: u64 = base_cfg.keptExperts();
     for (cases) |tc| {
         const geom: streaming_budget.StreamingGeometry = .{
-            .layout = .exl3_k4,
+            .layout = .trellis_k4,
             .raw_split = .{ .trunk = tc.trunk, .mtp = 0, .vision = tc.vision },
             .bill = .{
                 .expert_bytes = tc.per_expert,
@@ -1976,7 +1976,7 @@ test "DSv4.1 64-slot resident bill: 1.75bpw (C=16,24) and 2.7bpw (C=8,16) stay 1
 test "DeepSeek CE-2 hoist monotonicity: ablationWorkspace and requestBillWith cover earlier chunks and joined verify at hoist cliff" {
     // Regression witnesses for `JoinedVerifyAndMonotonicity.repairedHoistRawBytes_mono_and_covers` & `ablationWorkspace_hoist_cliff_counterexample`.
     // The joined-width witnesses cross the 16-row SIMD ceiling.
-    const profile = @import("sushi_exl3").device.forceMatrix(true);
+    const profile = @import("sushi_trellis").device.forceMatrix(true);
     defer profile.end();
     const t = std.testing;
     var config: model_mod.ModelConfig = .{
@@ -2012,7 +2012,7 @@ test "DeepSeek CE-2 hoist monotonicity: ablationWorkspace and requestBillWith co
 test "DeepSeek CE-5 & Opts 4-5: ablationWorkspace clamps eff_block <= max_block, respects !drafterOn(), and uses tight O(1) spans" {
     // Anchor witnesses for `JoinedVerifyAndMonotonicity.ablation_loop_upper_bounds_all_splits_at_max_seq` & `PoolClass.spans_overcount_savings_32`.
     // The joined-width witnesses cross the 16-row SIMD ceiling.
-    const profile = @import("sushi_exl3").device.forceMatrix(true);
+    const profile = @import("sushi_trellis").device.forceMatrix(true);
     defer profile.end();
     const t = std.testing;
     const dsv41_flags = @import("dsv41_flags.zig");
@@ -2063,7 +2063,7 @@ test "DeepSeek CE-5 & Opts 4-5: ablationWorkspace clamps eff_block <= max_block,
 // (so 2 slots can run `[16, 1]` (17 rows), `[11, 11]` (22 rows), or `[16, 16]` (32 rows)!).
 test "splithunt #1095: ablationWorkspace covers grouped copy-draft verify batches on stock dspark.block=5" {
     // The joined-width witnesses cross the 16-row SIMD ceiling.
-    const profile = @import("sushi_exl3").device.forceMatrix(true);
+    const profile = @import("sushi_trellis").device.forceMatrix(true);
     defer profile.end();
     const t = std.testing;
     var config: model_mod.ModelConfig = .{
@@ -2097,7 +2097,7 @@ test "splithunt #1095: ablationWorkspace covers grouped copy-draft verify batche
 }
 
 test "dsv41 bill: resident NAX ablationWorkspace covers 192-row joined verify" {
-    const profile = @import("sushi_exl3").device.forceMatrix(true);
+    const profile = @import("sushi_trellis").device.forceMatrix(true);
     defer profile.end();
     const t = std.testing;
     var config: model_mod.ModelConfig = .{
@@ -2159,7 +2159,7 @@ test "issue #1156: streamed DeepSeek-V4.1 2.7bpw 300 MB weight delta stays monot
     var cfg = model_mod.ModelConfig{
         .model_type = "deepseek_v41",
         .expert_streaming = true,
-        .expert_layout = .exl3_k4,
+        .expert_layout = .trellis_k4,
         .stream_mtp_head = false,
         .has_vision = false,
     };
@@ -2430,7 +2430,7 @@ test "issue #1156: tight-budget per_slot sawtooth, layer_floor_bytes floor invar
     var cfg = model_mod.ModelConfig{
         .model_type = "deepseek_v41",
         .expert_streaming = true,
-        .expert_layout = .exl3_k4,
+        .expert_layout = .trellis_k4,
         .stream_mtp_head = false,
         .has_vision = false,
     };
@@ -2613,7 +2613,7 @@ test "issue #1147: 42 GiB streamed DeepSeek-V4.1 2.7bpw keeps 2048 chunk instead
     var cfg = model_mod.ModelConfig{
         .model_type = "deepseek_v41",
         .expert_streaming = true,
-        .expert_layout = .exl3_k4,
+        .expert_layout = .trellis_k4,
         .stream_mtp_head = false,
         .has_vision = false,
     };
@@ -2792,7 +2792,7 @@ test "issue #1207: streamed DSv4.1 STQ tail-aliasing lets --memory-budget-gb mat
     const status_mod = @import("../status.zig");
     const GiB: u64 = 1 << 30;
     const MiB: u64 = 1 << 20;
-    const sushi_exl3 = @import("sushi_exl3");
+    const sushi_trellis = @import("sushi_trellis");
 
     const saved_min = settings_resolve.shared().launch.prefill_chunk_min;
     const saved_max = settings_resolve.shared().launch.prefill_chunk_max;
@@ -2822,7 +2822,7 @@ test "issue #1207: streamed DSv4.1 STQ tail-aliasing lets --memory-budget-gb mat
     var cfg = model_mod.ModelConfig{
         .model_type = "deepseek_v41",
         .expert_streaming = true,
-        .expert_layout = .exl3_k4,
+        .expert_layout = .trellis_k4,
         .stream_mtp_head = false,
         .has_vision = false,
         .max_concurrent = 1,
@@ -2884,7 +2884,7 @@ test "issue #1207: streamed DSv4.1 STQ tail-aliasing lets --memory-budget-gb mat
 
     // 1. Both NAX (M5) and non-NAX (M2) modes: --memory-budget-gb 44, 50, 50 + min 8192, and 55 + min 8192.
     for ([_]bool{ true, false }) |nax| {
-        const nax_scope = sushi_exl3.device.forceMatrix(nax);
+        const nax_scope = sushi_trellis.device.forceMatrix(nax);
         defer nax_scope.end();
 
         const ev_44 = (try streaming_budget.solveMemoryBudgetForPack(&pk, 44 * GiB, false, 0, false)).fits;
@@ -3170,7 +3170,7 @@ test "dual-budget Fix 1B: DSv4.1 STQ 2.7bpw sweep from min_tenths to 64.0 GiB is
     var cfg = model_mod.ModelConfig{
         .model_type = "deepseek_v41",
         .expert_streaming = true,
-        .expert_layout = .exl3_k4,
+        .expert_layout = .trellis_k4,
         .stream_mtp_head = false,
         .has_vision = false,
         .max_concurrent = 1,
@@ -3413,7 +3413,7 @@ test "dsv41 #1345: 128 GB streamed 1.75bpw (271 slots/layer) keeps unaliased chu
         .hidden_size = c.dim,
         .moe_intermediate_size = c.moe_inter,
         .max_position_embeddings = 1_048_576,
-        .expert_layout = .exl3_k4,
+        .expert_layout = .trellis_k4,
         .expert_quant_codebook = .pair1,
         .expert_streaming = true,
         .expert_resident = false,

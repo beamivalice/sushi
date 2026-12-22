@@ -5,7 +5,7 @@ const expert_plan = @import("expert_plan.zig");
 const expert_stream_mod = @import("expert_stream.zig");
 const expert_cache = @import("expert_stream/cache.zig");
 const expert_metrics = @import("expert_stream/metrics.zig");
-const sushi_exl3 = @import("sushi_exl3");
+const sushi_trellis = @import("sushi_trellis");
 const chains = @import("tensor/chains.zig");
 const mlx = @import("mlx.zig");
 const arch_kernels = @import("arch/config.zig");
@@ -178,7 +178,7 @@ fn cachePenaltyOf(self: *const Trunk, stream_ctx: ?MoeStreamCtx, router_logits: 
     const sc = stream_ctx orelse return null;
     const engine = self.expert_stream orelse return null;
     if (self.imatrix != null or router_logits.ctx == null) return null;
-    if (streamRows(mlx.getShape(router_logits)) > sushi_exl3.kernels.DECODE_ROWS_MAX) return null;
+    if (streamRows(mlx.getShape(router_logits)) > sushi_trellis.kernels.DECODE_ROWS_MAX) return null;
     sampleRouterGaps(self, engine, sc.layer, router_logits);
     return engine.cachePenalty(sc.layer);
 }
@@ -319,9 +319,9 @@ pub fn moeSharedDown(self: *Trunk, comptime proj: trunk_kernels.SharedProjKind, 
     var total: c_int = 0;
     for (widths) |w| total += w;
     // Joined rows run every count through one dynamic-row pipeline on trellis banks.
-    const joined_was: ?bool = if (proj == .verify_rows) @import("sushi_exl3").trunk.joinedRows(widths.len >= 2) else null;
+    const joined_was: ?bool = if (proj == .verify_rows) @import("sushi_trellis").trunk.joinedRows(widths.len >= 2) else null;
     defer if (joined_was) |was| {
-        _ = @import("sushi_exl3").trunk.joinedRows(was);
+        _ = @import("sushi_trellis").trunk.joinedRows(was);
     };
     const stacked = try self.stackedPair(x, mw.shared_gate_up_stack);
     if (proj == .verify_rows and mw.shared_gate_up_stack != null and stacked == null) return null;
@@ -631,7 +631,7 @@ fn streamedMoeResult(self: *Trunk, stream_ctx: MoeStreamCtx, expert_x: mlx.mlx_a
     defer if (shared_early) |value| {
         _ = mlx.mlx_array_free(value);
     };
-    const shared_eligible = streamSharedEarlyApplies(self.config.expert_layout == .exl3_k4 and mw.shared_expert_gate != .absent and !arch_kernels.moeStandin().moe_shared, mlx.getShape(inds));
+    const shared_eligible = streamSharedEarlyApplies(self.config.expert_layout == .trellis_k4 and mw.shared_expert_gate != .absent and !arch_kernels.moeStandin().moe_shared, mlx.getShape(inds));
     const swap_tolerance = expert_plan.shared().pick_tolerance;
     var swap_logits = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(swap_logits);
@@ -641,7 +641,7 @@ fn streamedMoeResult(self: *Trunk, stream_ctx: MoeStreamCtx, expert_x: mlx.mlx_a
     detail.build_ns = sync_clock.lap();
     // A resident rate-grouped layer maps a decode's picks to slots on the GPU: no host read stalls the forward on it.
     // A wider route keeps the host's, which stages its experts' work rather than run every row at once.
-    const decode_rows = streamRows(mlx.getShape(inds)) <= sushi_exl3.kernels.DECODE_ROWS_MAX;
+    const decode_rows = streamRows(mlx.getShape(inds)) <= sushi_trellis.kernels.DECODE_ROWS_MAX;
     if (decode_rows and swap_logits.ctx == null and self.imatrix == null) if (engine.residentRoute(stream_ctx.layer)) |rr| {
         var slots = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(slots);
@@ -1109,20 +1109,20 @@ fn moeDecodeGatherQmvRows(
 /// MoE MLP with separate router and expert inputs.
 /// router_x: input for routing (raw hidden states).
 /// expert_x: input for expert computation (possibly normalized).
-fn moeExl3(self: *Trunk, expert_x: mlx.mlx_array, mw: *const MoeMlpWeights, inds: mlx.mlx_array, scores: mlx.mlx_array, verify_rows: bool, shared: ?mlx.mlx_array, shared_gate: ?mlx.mlx_array) !mlx.mlx_array {
+fn moeTrellis(self: *Trunk, expert_x: mlx.mlx_array, mw: *const MoeMlpWeights, inds: mlx.mlx_array, scores: mlx.mlx_array, verify_rows: bool, shared: ?mlx.mlx_array, shared_gate: ?mlx.mlx_array) !mlx.mlx_array {
     if (verify_rows) trunk.mtp_verify_expert_rows_calls +%= 1;
-    const dec = mw.exl3_decode orelse self.config.expertDecode();
-    if (mw.exl3_ragged) |*rb| return sushi_exl3.moeRagged(self.s, expert_x, rb, inds, scores, dec, verify_rows, shared, shared_gate);
-    const bank = sushi_exl3.Bank{
+    const dec = mw.trellis_decode orelse self.config.expertDecode();
+    if (mw.trellis_ragged) |*rb| return sushi_trellis.moeRagged(self.s, expert_x, rb, inds, scores, dec, verify_rows, shared, shared_gate);
+    const bank = sushi_trellis.Bank{
         .gate = .{ .trellis = mw.switch_gate_w, .suh = mw.switch_gate_s, .svh = mw.switch_gate_b },
         .up = .{ .trellis = mw.switch_up_w, .suh = mw.switch_up_s, .svh = mw.switch_up_b },
         .down = .{ .trellis = mw.switch_down_w, .suh = mw.switch_down_s, .svh = mw.switch_down_b },
     };
     if (shared) |value| {
-        if (shared_gate) |logit| return sushi_exl3.moeWithGatedShared(self.s, expert_x, bank, inds, scores, dec, verify_rows, value, logit);
-        return sushi_exl3.moeWithShared(self.s, expert_x, bank, inds, scores, dec, verify_rows, value);
+        if (shared_gate) |logit| return sushi_trellis.moeWithGatedShared(self.s, expert_x, bank, inds, scores, dec, verify_rows, value, logit);
+        return sushi_trellis.moeWithShared(self.s, expert_x, bank, inds, scores, dec, verify_rows, value);
     }
-    return sushi_exl3.moe(self.s, expert_x, bank, inds, scores, dec, verify_rows);
+    return sushi_trellis.moe(self.s, expert_x, bank, inds, scores, dec, verify_rows);
 }
 
 pub fn moeMLP2(self: *Trunk, router_x: mlx.mlx_array, expert_x_in: mlx.mlx_array, mw: *const MoeMlpWeights) !mlx.mlx_array {
@@ -1309,7 +1309,7 @@ pub fn moeMLP2WithRouterMode(self: *Trunk, router_x: mlx.mlx_array, expert_x_in:
         moeDumpTensor(self.s, "ids", forward_diag.moe_dump_layer, inds);
         moeDumpTensor(self.s, "w", forward_diag.moe_dump_layer, norm_scores);
     }
-    if (cfg.expert_layout == .exl3_k4) {
+    if (cfg.expert_layout == .trellis_k4) {
         if (routing_override) |given| if (given.imatrix) |tap| {
             const xs = mlx.getShape(expert_x);
             try tap.observeInput(self.s, expert_x, xs[0] * xs[1], xs[xs.len - 1]);
@@ -1327,7 +1327,7 @@ pub fn moeMLP2WithRouterMode(self: *Trunk, router_x: mlx.mlx_array, expert_x_in:
             defer if (made_logit) {
                 _ = mlx.mlx_array_free(fold_logit);
             };
-            const dec = mw.exl3_decode orelse self.config.expertDecode();
+            const dec = mw.trellis_decode orelse self.config.expertDecode();
             if (try @import("moe_shared_fold.zig").folded(self.s, expert_x, mw, inds, norm_scores, dec, self.config.trunk_quant, fold_logit)) |folded| return folded;
             const down = (try self.moeSharedDown(.qmatmul, expert_x, mw, &.{})).?;
             defer _ = mlx.mlx_array_free(down);
@@ -1336,9 +1336,9 @@ pub fn moeMLP2WithRouterMode(self: *Trunk, router_x: mlx.mlx_array, expert_x_in:
             defer if (own_logit) {
                 _ = mlx.mlx_array_free(logit);
             };
-            return moeExl3(self, expert_x, mw, inds, norm_scores, false, down, logit);
+            return moeTrellis(self, expert_x, mw, inds, norm_scores, false, down, logit);
         }
-        const y = try moeExl3(self, expert_x, mw, inds, norm_scores, verify_rows, if (fold_shared) shared else null, null);
+        const y = try moeTrellis(self, expert_x, mw, inds, norm_scores, verify_rows, if (fold_shared) shared else null, null);
         if (moeDumpDir() != null) {
             moeDumpTensor(self.s, "y", forward_diag.moe_dump_layer, y);
         }
@@ -1725,11 +1725,11 @@ pub fn initMoeLayers(allocator: std.mem.Allocator, config: ModelConfig, weights:
         owned_bf16.deinit(allocator);
     }
     const hyper_connected = arch_config.hyperConnected(&config);
-    var exl3_idx: ?layer_weights.Exl3LayerIndex = if (config.isMoe() and config.expert_layout == .exl3_k4 and !shouldStreamExpertBank(&config, prefix))
-        try layer_weights.Exl3LayerIndex.build(allocator, weights, prefix)
+    var trellis_idx: ?layer_weights.TrellisLayerIndex = if (config.isMoe() and config.expert_layout == .trellis_k4 and !shouldStreamExpertBank(&config, prefix))
+        try layer_weights.TrellisLayerIndex.build(allocator, weights, prefix)
     else
         null;
-    defer if (exl3_idx) |*idx| idx.deinit();
+    defer if (trellis_idx) |*idx| idx.deinit();
 
     for (0..config.num_hidden_layers) |i| {
         const li: u32 = @intCast(i);
@@ -2062,7 +2062,7 @@ pub fn initMoeLayers(allocator: std.mem.Allocator, config: ModelConfig, weights:
             // `[out, in]` → `[in, out]` so `qmatmulBits` can dispatch to plain
             // `mlx_matmul`; they no-op on already-quantized AND on empty handles.
             const stream_bank = shouldStreamExpertBank(&config, prefix);
-            const exl3 = config.expert_layout == .exl3_k4;
+            const exl3 = config.expert_layout == .trellis_k4;
             var switch_bank: SwitchMlpBank = if (stream_bank) .{
                 .gate_w = mlx.mlx_array_new(),
                 .gate_s = mlx.mlx_array_new(),
@@ -2073,7 +2073,7 @@ pub fn initMoeLayers(allocator: std.mem.Allocator, config: ModelConfig, weights:
                 .down_w = mlx.mlx_array_new(),
                 .down_s = mlx.mlx_array_new(),
                 .down_b = mlx.mlx_array_new(),
-            } else try layer_weights.loadSwitchMlpBankIndexed(weights, name_buf, prefix, li, exl3, &config, s, if (exl3_idx) |*idx| idx else null);
+            } else try layer_weights.loadSwitchMlpBankIndexed(weights, name_buf, prefix, li, exl3, &config, s, if (trellis_idx) |*idx| idx else null);
             if (switch_bank.ragged) |*rb| {
                 errdefer rb.deinit();
                 try rb.handOff(allocator, &owned_bf16);
@@ -2106,8 +2106,8 @@ pub fn initMoeLayers(allocator: std.mem.Allocator, config: ModelConfig, weights:
             lw.mlp = .{ .moe = .{
                 .shared_gate_up_stack = sh_stack,
                 .router = try Linear.bind(&config, router_w, router_s, router_b),
-                .exl3_ragged = switch_bank.ragged,
-                .exl3_decode = if (exl3) config.expertDecode() else null,
+                .trellis_ragged = switch_bank.ragged,
+                .trellis_decode = if (exl3) config.expertDecode() else null,
                 .switch_gate_w = switch_bank.gate_w,
                 .switch_gate_s = switch_bank.gate_s,
                 .switch_gate_b = switch_bank.gate_b,

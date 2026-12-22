@@ -3922,7 +3922,7 @@ test "qsa score fused: unsupported indexer geometry falls back to the composed c
     qwen4_state.of(&xfm).qsa_score_bank_builds = 0;
     const saved_fused = qwen4_qsa_select.qsa_score_fused_override;
     const saved_sheet = qwen4_qsa_select.qsa_score_sheet_mb_override;
-    const matrix = @import("sushi_exl3").device.forceMatrix(null);
+    const matrix = @import("sushi_trellis").device.forceMatrix(null);
     defer {
         qwen4_qsa_select.qsa_score_fused_override = saved_fused;
         matrix.end();

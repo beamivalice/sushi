@@ -147,7 +147,7 @@ test "step5 load: release resident bytes across all 2,449 tensors match census (
     try std.testing.expect(tower > 3_900_000_000 and tower < 4_000_000_000);
 }
 
-test "step5 load: streamed load keeps vision on by default and supports streamed MTP-3 on bf16_split and exl3_k4" {
+test "step5 load: streamed load keeps vision on by default and supports streamed MTP-3 on bf16_split and trellis_k4" {
     const model_load_settings = @import("../model_load/settings.zig");
     const admission = @import("../arch/config.zig");
     const config = ModelConfig{ .model_type = "step5_vl", .has_vision = true };
@@ -155,7 +155,7 @@ test "step5 load: streamed load keeps vision on by default and supports streamed
     try std.testing.expect(model_load_settings.coldLoadVision(&config, true));
     try std.testing.expect(!config.fact("no_mtp_head"));
     try std.testing.expect(config.fact("skips_mtp_weights_when_off"));
-    try std.testing.expect(admission.streamedMtpHead(&config, .exl3_k4));
+    try std.testing.expect(admission.streamedMtpHead(&config, .trellis_k4));
     try std.testing.expect(admission.streamedMtpHead(&config, .bf16_split));
     try std.testing.expect(!admission.streamedMtpHead(&config, .mxfp4_individual));
 }

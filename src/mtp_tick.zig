@@ -2779,12 +2779,12 @@ test "planner math guards NaN/Inf/zero/negative inputs and respects unfused mixe
 
 test "groupLookupDraftMax honors rowCap, probe suppression, lookup_disabled, and think bounds" {
     if (comptime !@import("arch/drafter.zig").Drafter.has("qwen4")) return error.SkipZigTest;
-    const exl3 = @import("sushi_exl3");
+    const exl3 = @import("sushi_trellis");
     var xfm: Trunk = undefined;
     xfm.config = .{
         .model_type = "qwen4_exp",
         .full_attention_interval = 4,
-        .expert_layout = .exl3_k4,
+        .expert_layout = .trellis_k4,
         .expert_quant_codebook = .spec1,
     };
 

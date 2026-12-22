@@ -168,7 +168,7 @@ test "qwen4 pick tolerance: a lossy pick keeps its states out of the exact names
         .cache_bias = 0,
     };
     xfm.expert_stream = &engine;
-    const cfg = model_mod.ModelConfig{ .model_type = "qwen4_exp", .expert_layout = .exl3_k4 };
+    const cfg = model_mod.ModelConfig{ .model_type = "qwen4_exp", .expert_layout = .trellis_k4 };
 
     expert_plan.shared().pick_tolerance = 0;
     try testing.expect((try prefix_arch.diskLayoutKey(a, &cfg, "", &xfm)) == null);

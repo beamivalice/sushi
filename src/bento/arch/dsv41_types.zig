@@ -3,7 +3,7 @@
 //! Deliberately imports ONLY `core/`, `codecs/types.zig`, and `pipeline/rate_plan.zig` —
 //! never `dsv41.zig`, `dsv41_loop_fold.zig`, `dsv41_dspark_fold.zig`, or `host.dsv41_model` —
 //! so `bento.o` parses CLI flags without pulling DeepSeek-V4.1 codegen.
-const api = @import("sushi_exl3");
+const api = @import("sushi_trellis");
 const format = api.format;
 const codebook_tables = api.codebook_tables;
 const codecs_types = @import("../codecs/types.zig");

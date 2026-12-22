@@ -59,13 +59,13 @@ pub const LoadLogInfo = struct {
 /// Typed load-refusal overrides an arch may provide for shared HTTP refusal messages.
 pub const LoadRefusals = struct {
     expert_streaming_unsupported_layout: ?[]const u8 = null,
-    exl3_rate_groups_unsupported: ?[]const u8 = null,
+    trellis_rate_groups_unsupported: ?[]const u8 = null,
     ssd_budget_below_vision: ?[]const u8 = null,
 };
 
 pub const RefusalKind = enum {
     expert_streaming_unsupported_layout,
-    exl3_rate_groups_unsupported,
+    trellis_rate_groups_unsupported,
     ssd_budget_below_vision,
 };
 
@@ -570,5 +570,5 @@ test "traits: make validates defaults, exact pass-through, widens non-optional r
     try expectError(error.Boom, d.f.?(&t));
     try testing.expectEqual(@as(?u64, 7), try d.g.?(&cfg));
     try testing.expectEqualStrings("low budget", d.refs.ssd_budget_below_vision.?);
-    try testing.expectEqual(@as(?[]const u8, null), d.refs.exl3_rate_groups_unsupported);
+    try testing.expectEqual(@as(?[]const u8, null), d.refs.trellis_rate_groups_unsupported);
 }

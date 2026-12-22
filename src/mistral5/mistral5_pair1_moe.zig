@@ -2,7 +2,7 @@
 //! One prefix per disk group expands to per-route offsets during input WHT.
 const std = @import("std");
 const expectError = @import("../test_expect.zig").expectError;
-const format = @import("sushi_exl3").format;
+const format = @import("sushi_trellis").format;
 const pair1_msl = @import("mistral5_pair1_msl.zig");
 pub const rates = pair1_msl.rates;
 

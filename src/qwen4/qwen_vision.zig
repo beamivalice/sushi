@@ -1661,7 +1661,7 @@ fn servedTowerConfig(depth: u32, hidden: u32, heads: u32, inter: u32, out_hidden
     cfg.qv_num_pos_emb = num_pos;
     cfg.qv_out_hidden = out_hidden;
     cfg.model_type = "qwen4_exp";
-    cfg.expert_layout = .exl3_k4;
+    cfg.expert_layout = .trellis_k4;
     cfg.expert_quant_codebook = .spec1;
     return cfg;
 }
@@ -1892,7 +1892,7 @@ test "qwen vision: on Sushi Cooler the tower, requantized and bf16, asks nothing
         defer we.deinit();
         var cfg = tinyConfig();
         cfg.model_type = "qwen4_exp";
-        cfg.expert_layout = .exl3_k4;
+        cfg.expert_layout = .trellis_k4;
         cfg.expert_quant_codebook = .spec1;
             var on_engine = try QwenVision.initWith(a, cfg, &we, quantize);
         defer on_engine.deinit();
@@ -1950,7 +1950,7 @@ test "qwen vision: an encode on the engine, image or video, refused at a checked
     defer w.deinit();
     var cfg = tinyConfig();
     cfg.model_type = "qwen4_exp";
-    cfg.expert_layout = .exl3_k4;
+    cfg.expert_layout = .trellis_k4;
     cfg.expert_quant_codebook = .spec1;
     var tower = try QwenVision.initWith(a, cfg, &w, true);
     defer tower.deinit();
@@ -2048,7 +2048,7 @@ test "qwen vision: a tower load on the engine refused at a checked call or a poo
     }.f;
     var cfg = tinyConfig();
     cfg.model_type = "qwen4_exp";
-    cfg.expert_layout = .exl3_k4;
+    cfg.expert_layout = .trellis_k4;
     cfg.expert_quant_codebook = .spec1;
     for ([_]bool{ false, true }) |pool| {
         // One clean load records the site of every checked call, or pool ask; each site is refused at its first.
@@ -2314,7 +2314,7 @@ test "qwen vision: attention by chunks of query rows gives the whole-sheet atten
         defer w.deinit();
         var cfg = tinyConfig();
         cfg.model_type = "qwen4_exp";
-        cfg.expert_layout = .exl3_k4;
+        cfg.expert_layout = .trellis_k4;
         cfg.expert_quant_codebook = .spec1;
         var tower = try QwenVision.init(a, cfg, &w);
         defer tower.deinit();
@@ -2429,7 +2429,7 @@ test "qwen vision: qwen4_encode_plan.run acquires the wide-arena tail lease when
     defer we.deinit();
     var cfg = tinyConfig();
     cfg.model_type = "qwen4_exp";
-    cfg.expert_layout = .exl3_k4;
+    cfg.expert_layout = .trellis_k4;
     cfg.expert_quant_codebook = .spec1;
     var tower = try QwenVision.initWith(a, cfg, &we, false);
     defer tower.deinit();

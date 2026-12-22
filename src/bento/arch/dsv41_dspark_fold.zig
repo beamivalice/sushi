@@ -13,7 +13,7 @@
 //! 5. Writing `<loop_dir>/folded_dspark.safetensors` atomically with self-verifying `__metadata__`.
 const std = @import("std");
 const host = @import("mlx_host");
-const api = @import("sushi_exl3");
+const api = @import("sushi_trellis");
 const format = api.format;
 const dsv41 = @import("dsv41.zig");
 const dsv41_loop_fold = @import("dsv41_loop_fold.zig");

@@ -4,7 +4,7 @@ const expectError = @import("../test_expect.zig").expectError;
 
 test "adaptive trunk columns match physically split STQ projections on Cooler" {
     const mlx = @import("../mlx.zig");
-    const exl3 = @import("sushi_exl3");
+    const exl3 = @import("sushi_trellis");
     try mlx.requireGpu();
     if (!mlx.engine.matrixUnits()) return error.SkipZigTest;
     const s = mlx.engine.stream();
@@ -80,7 +80,7 @@ test "adaptive TP geometry partitions all weights at static shard boundaries" {
 }
 
 const mlx_api = @import("../mlx.zig");
-const codec = @import("sushi_exl3");
+const codec = @import("sushi_trellis");
 const W = @import("dsv41_weights.zig");
 const M = @import("dsv41_model.zig").Model;
 const Arr = mlx_api.mlx_array;

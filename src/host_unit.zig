@@ -16,7 +16,7 @@ const model_registry_mod = @import("model_registry.zig");
 const tokenizer_mod = @import("text/tokenizer.zig");
 const decode_constraints = @import("text/decode_constraints.zig");
 
-// What `sushi_exl3` reads from its `mlx_host` root, matching `main.zig`.
+// What `sushi_trellis` reads from its `mlx_host` root, matching `main.zig`.
 pub const mlx = main_mod.mlx;
 pub const io_util = main_mod.io_util;
 pub const log = main_mod.log;

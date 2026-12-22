@@ -2,7 +2,7 @@ const std = @import("std");
 const timeline = @import("mlx_host").timeline;
 const metal_ctx = @import("../core/metal_ctx.zig");
 const metal = metal_ctx.metal;
-const format = @import("sushi_exl3").format;
+const format = @import("sushi_trellis").format;
 const encode = @import("encode.zig");
 const quantize = @import("quantize.zig");
 const st = @import("../core/safetensors.zig");
@@ -4699,7 +4699,7 @@ pub fn quantizeNamed(
 
 test "metal_search: invalid rate, window or slice length is refused by name" {
     const t = std.testing;
-    const spec1_w15: format.Decode = .{ .codebook = .spec1, .window = .w15, .table = @import("sushi_exl3").codebook_tables.indexOf("spec1-w15") };
+    const spec1_w15: format.Decode = .{ .codebook = .spec1, .window = .w15, .table = @import("sushi_trellis").codebook_tables.indexOf("spec1-w15") };
     var tile: [tile_len]f32 = @splat(0);
     var out: [32]u16 = undefined;
     try expectError(error.RateUnsupported, encodeTiles(t.allocator, .{ .n = 22 }, spec1_w15, &tile, out[0..22], null, encode.full_pin_pass));
@@ -4712,7 +4712,7 @@ test "metal_search: invalid rate, window or slice length is refused by name" {
     for ([_]format.Decode{
         .{ .codebook = .mcg, .window = .w15 },
         .{ .codebook = .mul1, .window = .w15 },
-        .{ .codebook = .std1, .window = .w15, .table = @import("sushi_exl3").codebook_tables.indexOf("std1") },
+        .{ .codebook = .std1, .window = .w15, .table = @import("sushi_trellis").codebook_tables.indexOf("std1") },
         .{ .codebook = .alpha, .window = .w15 },
     }) |retired| {
         try expectError(error.CodebookUnsupported, encodeTiles(t.allocator, .{ .n = 32 }, retired, &tile, &out, null, encode.full_pin_pass));
@@ -4730,8 +4730,8 @@ test "metal_search: every admitted rate and window matches the CPU search code f
     @memset(tiles[tile_len * 2 .. tile_len * 3], 0);
     for (tile_len * 3..tile_len * 4) |i| tiles[i] = r.floatNorm(f32) * (if (i % 7 == 0) @as(f32, 3.0) else @as(f32, 0.5));
 
-    const spec1 = @import("sushi_exl3").codebook_tables.indexOf("spec1-w15");
-    const spec1_16 = @import("sushi_exl3").codebook_tables.indexOf("spec1-w16");
+    const spec1 = @import("sushi_trellis").codebook_tables.indexOf("spec1-w15");
+    const spec1_16 = @import("sushi_trellis").codebook_tables.indexOf("spec1-w16");
     const Case = struct { dec: format.Decode, n: u32 };
     const cases = [_]Case{
         // All 5 windows across SPEC1: pairs (w15, n=24), 256-thread (w13/w14), global_costs (w16), and n=128.
@@ -4873,7 +4873,7 @@ test "metal_search: every admitted rate and window matches the CPU search code f
 
 test "metal_search: the 1024-thread single-cost plan needs 1024 threads and a lower pipeline limit plans another" {
     const t = std.testing;
-    const dec = format.Decode{ .codebook = .spec1, .window = .w15, .table = @import("sushi_exl3").codebook_tables.indexOf("spec1-w15") };
+    const dec = format.Decode{ .codebook = .spec1, .window = .w15, .table = @import("sushi_trellis").codebook_tables.indexOf("spec1-w15") };
     // K2 runs the single-cost plan and K1.5 its paired steps; both need all 1024 threads.
     for ([_]u32{ 32, 24 }) |n| {
         const rate = format.Rate{ .n = n };
@@ -4899,7 +4899,7 @@ test "metal_search: a pipeline limit below the launch size searches the same cod
     const n_tiles = 3;
     var tiles: [n_tiles * tile_len]f32 = undefined;
     for (&tiles) |*v| v.* = r.floatNorm(f32);
-    const spec1 = @import("sushi_exl3").codebook_tables.indexOf("spec1-w15");
+    const spec1 = @import("sushi_trellis").codebook_tables.indexOf("spec1-w15");
     const Case = struct { n: u32, dec: format.Decode, pin_pass: u32 = encode.full_pin_pass };
     const cases = [_]Case{
         .{ .n = 32, .dec = .{ .codebook = .spec1, .window = .w15, .table = spec1 } },
@@ -5029,7 +5029,7 @@ test "metal_search: full tensor LDLQ and global scale match the CPU quantizer co
     defer t.allocator.free(h_full);
     for (h_full, h_raw) |*o, v| o.* = @floatCast(v);
 
-    const spec1_tid = @import("sushi_exl3").codebook_tables.indexOf("spec1-w15");
+    const spec1_tid = @import("sushi_trellis").codebook_tables.indexOf("spec1-w15");
     const Config = struct { dec: format.Decode, n: u32, rows: usize, mode: quantize.OutScales };
     const configs = [_]Config{
         .{ .dec = .{ .codebook = .spec1, .window = .w12, .table = spec1_tid }, .n = 32, .rows = 256, .mode = .auto },
@@ -5161,7 +5161,7 @@ test "metal_search: a Flash-Next sized tensor quantizes near its source at K1.5 
         defer alloc.free(h);
         @memset(h, 0);
         for (0..in) |i| h[i * in + i] = 1;
-        const dec = format.Decode{ .codebook = .spec1, .window = .w12, .table = @import("sushi_exl3").codebook_tables.indexOf("spec1-w15") };
+        const dec = format.Decode{ .codebook = .spec1, .window = .w12, .table = @import("sushi_trellis").codebook_tables.indexOf("spec1-w15") };
         const both = try quantize.signs(alloc, 7, "language_model.model.layers.0.mlp.switch_mlp.gate_proj.e0", in + out);
         defer alloc.free(both);
         const jobs = [_]TensorJob{.{ .w = w, .h = h, .sign_in = both[0..in], .sign_out = both[in..] }};
@@ -5266,7 +5266,7 @@ test "metal_search: a batch of tensors quantizes to the same bytes as one tensor
     };
 
     const rate = format.Rate{ .n = 32 };
-    const dec = format.Decode{ .codebook = .spec1, .window = .w12, .table = @import("sushi_exl3").codebook_tables.indexOf("spec1-w15") };
+    const dec = format.Decode{ .codebook = .spec1, .window = .w12, .table = @import("sushi_trellis").codebook_tables.indexOf("spec1-w15") };
     var got: [batch]quantize.Quantized = undefined;
     try quantizeBatch(t.allocator, &jobs, in, out, rate, dec, .auto, null, &got);
     defer for (&got) |*q| q.deinit(t.allocator);
@@ -5561,7 +5561,7 @@ test "metal_search: parallel CPU reference helper matches quantize.quantizeNamed
     @memset(h, 0);
     for (0..in) |i| h[i * in + i] = 1.0 + 0.01 * @as(f32, @floatFromInt(i % 7));
     const rate = format.Rate{ .n = 32 };
-    const dec = format.Decode{ .codebook = .spec1, .window = .w12, .table = comptime @import("sushi_exl3").codebook_tables.indexOf("spec1-w15") };
+    const dec = format.Decode{ .codebook = .spec1, .window = .w12, .table = comptime @import("sushi_trellis").codebook_tables.indexOf("spec1-w15") };
     const SerialJob = struct {
         alloc: std.mem.Allocator,
         w: []const f32,
@@ -5631,7 +5631,7 @@ test "metal_search: a tensor of several 128-row chunks quantizes to the CPU quan
         };
     }
     const rate_spec1 = format.Rate{ .n = 32 };
-    const dec_spec1 = format.Decode{ .codebook = .spec1, .window = .w12, .table = comptime @import("sushi_exl3").codebook_tables.indexOf("spec1-w15") };
+    const dec_spec1 = format.Decode{ .codebook = .spec1, .window = .w12, .table = comptime @import("sushi_trellis").codebook_tables.indexOf("spec1-w15") };
     // Run the pure-CPU reference quantization concurrently while the main thread runs GPU SPEC1 and PAIR1 checks.
     const RefJob = struct {
         alloc: std.mem.Allocator,
@@ -5656,7 +5656,7 @@ test "metal_search: a tensor of several 128-row chunks quantizes to the CPU quan
     var got_spec1 = try quantizeNamed(t.allocator, w, h, in, out, 5, "chunks", rate_spec1, dec_spec1, .auto, null);
     defer got_spec1.deinit(t.allocator);
 
-    const pair1: format.Decode = .{ .codebook = .pair1, .window = .w16, .table = @import("sushi_exl3").codebook_tables.indexOf("pair1-w16-v1") };
+    const pair1: format.Decode = .{ .codebook = .pair1, .window = .w16, .table = @import("sushi_trellis").codebook_tables.indexOf("pair1-w16-v1") };
     const n_tiles = pair_search.fixture_tiles;
     const per_rate = n_tiles * (tile_len * 4 + pair_search.pairs * 2 + tile_len * 4);
     var perm: [tile_len]usize = undefined;
@@ -5746,7 +5746,7 @@ test "metal_search: a float32 GPU factor quantizes as well as the float64 factor
     defer t.allocator.free(both);
     const jobs = [_]TensorJob{.{ .w = w, .h = h, .sign_in = both[0..in], .sign_out = both[in..] }};
     const rate = format.Rate{ .n = 32 };
-    const dec = format.Decode{ .codebook = .spec1, .window = .w12, .table = @import("sushi_exl3").codebook_tables.indexOf("spec1-w15") };
+    const dec = format.Decode{ .codebook = .spec1, .window = .w12, .table = @import("sushi_trellis").codebook_tables.indexOf("spec1-w15") };
 
     var want: [1]quantize.Quantized = undefined;
     try quantizeBatch(t.allocator, &jobs, in, out, rate, dec, .auto, null, &want);
@@ -5794,7 +5794,7 @@ test "metal_search: a shortened pin pass picks the reference search's codes, cod
 
 test "metal_search: a pin pass outside the admitted set is refused by name" {
     const t = std.testing;
-    const spec1_w15: format.Decode = .{ .codebook = .spec1, .window = .w15, .table = @import("sushi_exl3").codebook_tables.indexOf("spec1-w15") };
+    const spec1_w15: format.Decode = .{ .codebook = .spec1, .window = .w15, .table = @import("sushi_trellis").codebook_tables.indexOf("spec1-w15") };
     var tile: [tile_len]f32 = @splat(0);
     var out: [32]u16 = undefined;
     for ([_]u32{ 0, 8, 24, 144 }) |a| {
@@ -5820,7 +5820,7 @@ test "metal_search: a shortened pin pass reaches the global scale and the LDLQ s
     defer t.allocator.free(both);
     const jobs = [_]TensorJob{.{ .w = w, .h = h, .sign_in = both[0..in], .sign_out = both[in..] }};
     const rate = format.Rate{ .n = 32 };
-    const dec = format.Decode{ .codebook = .spec1, .window = .w12, .table = @import("sushi_exl3").codebook_tables.indexOf("spec1-w15") };
+    const dec = format.Decode{ .codebook = .spec1, .window = .w12, .table = @import("sushi_trellis").codebook_tables.indexOf("spec1-w15") };
 
     var results: [2]quantize.Quantized = undefined;
     for ([_]u32{ encode.full_pin_pass, 32 }, &results) |a, *r| {
@@ -5874,8 +5874,8 @@ test "metal_search: parallel argmin and backward decode match CPU oracle on tied
     @memset(tiles[tile_len * 2 .. tile_len * 3], 1000.0);
     for (tile_len * 3..tile_len * 4) |i| tiles[i] = if (i % 2 == 0) 500.0 else -500.0;
 
-    const spec1_w15 = @import("sushi_exl3").codebook_tables.indexOf("spec1-w15");
-    const spec1_w16 = @import("sushi_exl3").codebook_tables.indexOf("spec1-w16");
+    const spec1_w15 = @import("sushi_trellis").codebook_tables.indexOf("spec1-w15");
+    const spec1_w16 = @import("sushi_trellis").codebook_tables.indexOf("spec1-w16");
     const Case = struct { dec: format.Decode, n: u32 };
     const cases = [_]Case{
         // single_costs 1024t (alias_costs), pairs 1024t, plain 256t (alias_costs), plain 16t (<1 simdgroup, sh_scratch), global_costs 256t (sh_scratch).
@@ -6012,7 +6012,7 @@ test "metal_search: pair_plan_override keeps PAIR1 codes byte-identical and refu
     pair_sphere_override = false;
     defer pair_sphere_override = null;
 
-    const pair1: format.Decode = .{ .codebook = .pair1, .window = .w16, .table = @import("sushi_exl3").codebook_tables.indexOf("pair1-w16-v1") };
+    const pair1: format.Decode = .{ .codebook = .pair1, .window = .w16, .table = @import("sushi_trellis").codebook_tables.indexOf("pair1-w16-v1") };
     const n_tiles: usize = 4;
     var tiles: [n_tiles * tile_len]f32 = undefined;
     var prng = std.Random.DefaultPrng.init(0x814_0030);
@@ -6093,7 +6093,7 @@ test "metal_search: PAIR1 beam search emits valid tail-biting tiles and tracks e
     var prng = std.Random.DefaultPrng.init(0xB3A0_1214);
     const rng = prng.random();
     for (&tiles) |*v| v.* = @floatCast(rng.floatNorm(f64) * 0.85);
-    const dec = format.Decode{ .codebook = .pair1, .window = .w16, .table = @import("sushi_exl3").codebook_tables.indexOf("pair1-w16-v1") };
+    const dec = format.Decode{ .codebook = .pair1, .window = .w16, .table = @import("sushi_trellis").codebook_tables.indexOf("pair1-w16-v1") };
 
     // Prewarm all 20 (n, beam) + 5 WAVA + 5 exact PAIR1 pipelines in parallel across threads.
     {
@@ -6344,7 +6344,7 @@ test "metal_search: prepareBatch cleans up without double-free on non-SPD Hessia
 test "metal_search: PAIR1 beam search handles cold rates n=32,34,38 and extreme outlier saturation bit-exact" {
     try metal_ctx.requireGpu();
     const t = std.testing;
-    const dec = format.Decode{ .codebook = .pair1, .window = .w16, .table = @import("sushi_exl3").codebook_tables.indexOf("pair1-w16-v1") };
+    const dec = format.Decode{ .codebook = .pair1, .window = .w16, .table = @import("sushi_trellis").codebook_tables.indexOf("pair1-w16-v1") };
 
     // Prewarm all cold & outlier (n, beam) beam kernels in parallel across threads.
     {
@@ -6451,7 +6451,7 @@ test "metal_search: PAIR1 beam search handles cold rates n=32,34,38 and extreme 
 test "metal_search: PAIR1 beam high-concurrency stress (4096 tiles) is 100% bit-exact" {
     try metal_ctx.requireGpu();
     const t = std.testing;
-    const dec = format.Decode{ .codebook = .pair1, .window = .w16, .table = @import("sushi_exl3").codebook_tables.indexOf("pair1-w16-v1") };
+    const dec = format.Decode{ .codebook = .pair1, .window = .w16, .table = @import("sushi_trellis").codebook_tables.indexOf("pair1-w16-v1") };
     const n_tiles: usize = 4096;
     const tiles = try t.allocator.alloc(f32, n_tiles * tile_len);
     defer t.allocator.free(tiles);
@@ -6560,7 +6560,7 @@ test "metal_search: activePairBeam COLD=0 override and envEnabled parse 0/empty/
 test "metal_search: PAIR1 fp16 inner loop scaled-tile (4x and 8x) MSE measurement" {
     try metal_ctx.requireGpu();
     const t = std.testing;
-    const dec = format.Decode{ .codebook = .pair1, .window = .w16, .table = @import("sushi_exl3").codebook_tables.indexOf("pair1-w16-v1") };
+    const dec = format.Decode{ .codebook = .pair1, .window = .w16, .table = @import("sushi_trellis").codebook_tables.indexOf("pair1-w16-v1") };
     const n_tiles: usize = 16;
     var tiles: [n_tiles * tile_len]f32 = undefined;
     for ([_]f64{ 4.0, 8.0 }) |scale| {
@@ -6636,7 +6636,7 @@ test "metal_search: factor_owner dedup shares Cholesky factors cleanly on exact 
     for (0..in) |i| h[i * in + i] = 1.0 + @as(f32, @floatFromInt(i % 5)) * 0.25;
 
     const rate = format.Rate{ .n = 32 };
-    const dec = format.Decode{ .codebook = .spec1, .window = .w12, .table = @import("sushi_exl3").codebook_tables.indexOf("spec1-w15") };
+    const dec = format.Decode{ .codebook = .spec1, .window = .w12, .table = @import("sushi_trellis").codebook_tables.indexOf("spec1-w15") };
 
     // 1. Default mode: identical (h.ptr, w, sign_in) deduplicates factor_owner[1] == 0.
     {
@@ -6785,7 +6785,7 @@ test "metal_search: PAIR1 beam=16 group=8 RingSlot padding, aliased growth, and 
 test "metal_search: PAIR1 FP-WAVA + pair1_fb128 + scale128 emit 0 BadTB across rates, ragged tails, and outliers" {
     try metal_ctx.requireGpu();
     const t = std.testing;
-    const dec = format.Decode{ .codebook = .pair1, .window = .w16, .table = @import("sushi_exl3").codebook_tables.indexOf("pair1-w16-v1") };
+    const dec = format.Decode{ .codebook = .pair1, .window = .w16, .table = @import("sushi_trellis").codebook_tables.indexOf("pair1-w16-v1") };
 
     // 1. 64 mixed Gaussian + heavy-tail tiles across uniform & mixed-ks rates: 0 BadTB + MSE parity vs TB32.
     {
@@ -6950,7 +6950,7 @@ test "metal_search: PAIR1 FP-WAVA + pair1_fb128 + scale128 emit 0 BadTB across r
 test "metal_search: PAIR1 Polar 24x24 Sphere-Pruned + FP-WAVA emits 0 BadTB, handles outliers/NaN/Inf, and matches TB32 MSRE" {
     try metal_ctx.requireGpu();
     const t = std.testing;
-    const dec = format.Decode{ .codebook = .pair1, .window = .w16, .table = @import("sushi_exl3").codebook_tables.indexOf("pair1-w16-v1") };
+    const dec = format.Decode{ .codebook = .pair1, .window = .w16, .table = @import("sushi_trellis").codebook_tables.indexOf("pair1-w16-v1") };
 
     // Prewarm sphere WAVA, sphere scale, exact TB32, and fallback pipelines in parallel.
     {
@@ -7112,7 +7112,7 @@ test "metal_search: SPEC1 FP-WAVA + spec1_fb256 + scale256 emit 0 BadTB, match T
     spec1_pull_override = false;
     defer spec1_pull_override = null;
     const t = std.testing;
-    const codebook_tables = @import("sushi_exl3").codebook_tables;
+    const codebook_tables = @import("sushi_trellis").codebook_tables;
     const decs = [_]format.Decode{
         .{ .codebook = .spec1, .window = .w15, .table = codebook_tables.indexOf("spec1-w15") },
         .{ .codebook = .spec1, .window = .w16, .table = codebook_tables.indexOf("spec1-w16") },
@@ -7316,7 +7316,7 @@ test "metal_search: SPEC1 FP-WAVA + spec1_fb256 + scale256 emit 0 BadTB, match T
 test "metal_search: SPEC1 1D Sorted Pull + FP-WAVA + scale256 emit 0 BadTB, match TB64 MSRE <= 0.05%, and handle outliers/LDLQ" {
     try metal_ctx.requireGpu();
     const t = std.testing;
-    const codebook_tables = @import("sushi_exl3").codebook_tables;
+    const codebook_tables = @import("sushi_trellis").codebook_tables;
     const decs = [_]format.Decode{
         .{ .codebook = .spec1, .window = .w15, .table = codebook_tables.indexOf("spec1-w15") },
         .{ .codebook = .spec1, .window = .w16, .table = codebook_tables.indexOf("spec1-w16") },
@@ -7638,7 +7638,7 @@ test "metal_search: timeline trace emits bento.search on gpu lane when enabled" 
     const n_tiles: usize = 2;
     var tiles: [n_tiles * tile_len]f32 = @splat(0.25);
     const rate = format.Rate{ .n = 32 };
-    const dec = format.Decode{ .codebook = .pair1, .window = .w16, .table = @import("sushi_exl3").codebook_tables.indexOf("pair1-w16-v1") };
+    const dec = format.Decode{ .codebook = .pair1, .window = .w16, .table = @import("sushi_trellis").codebook_tables.indexOf("pair1-w16-v1") };
     var packed_out: [n_tiles * 32]u16 = undefined;
 
     // Disabled run leaves trace unpopulated.
@@ -7687,7 +7687,7 @@ test "convert: staggered LDLQ lanes match serial CPU Viterbi across deferred chu
     const cols = 32;
     const stride = 16 * cols;
     const rate = format.Rate{ .n = 16 };
-    const dec = format.Decode{ .codebook = .spec1, .window = .w12, .table = @import("sushi_exl3").codebook_tables.indexOf("spec1-w15") };
+    const dec = format.Decode{ .codebook = .spec1, .window = .w12, .table = @import("sushi_trellis").codebook_tables.indexOf("spec1-w15") };
     var enc = try encode.Encoder.initPinned(a, rate, dec, 16);
     defer enc.deinit();
     // Use real CPU paths and reconstructions in place of a Metal command buffer.
@@ -7814,7 +7814,7 @@ test "convert: Batch.run drains async feedDeferred pool on side error and matche
     const cols = 32;
     const stride = 16 * cols;
     const rate = format.Rate{ .n = 16 };
-    const dec = format.Decode{ .codebook = .spec1, .window = .w12, .table = @import("sushi_exl3").codebook_tables.indexOf("spec1-w15") };
+    const dec = format.Decode{ .codebook = .spec1, .window = .w12, .table = @import("sushi_trellis").codebook_tables.indexOf("spec1-w15") };
     var enc = try encode.Encoder.initPinned(a, rate, dec, 16);
     defer enc.deinit();
     const Host = struct {
@@ -7969,8 +7969,8 @@ test "convert: Batch.run drains async feedDeferred pool on side error and matche
 test "metal_search: PAIR1-W18 FP-WAVA + W18 fallback emit 0 BadTB, match TB32 MSE, and handle NaN/Inf/outliers" {
     try metal_ctx.requireGpu();
     const t = std.testing;
-    const dec_w18 = format.Decode{ .codebook = .pair1, .window = .w18, .table = @import("sushi_exl3").codebook_tables.indexOf("pair1-w16-v1") };
-    const dec_mix = format.Decode{ .codebook = .pair1, .window = .w16_18, .table = @import("sushi_exl3").codebook_tables.indexOf("pair1-w16-v1") };
+    const dec_w18 = format.Decode{ .codebook = .pair1, .window = .w18, .table = @import("sushi_trellis").codebook_tables.indexOf("pair1-w16-v1") };
+    const dec_mix = format.Decode{ .codebook = .pair1, .window = .w16_18, .table = @import("sushi_trellis").codebook_tables.indexOf("pair1-w16-v1") };
 
     // Verify Lean-certified warmup schedule across W16 and W18.
     try t.expectEqual(@as(u32, 24), defaultPairWavaWarm(24, .w16));
@@ -8073,7 +8073,7 @@ test "metal_search: beamSource exact H_edge tail trim and sphereScale NaN/Inf gu
     try metal_ctx.requireGpu();
     const t = std.testing;
     const ctx = try metal_ctx.default();
-    const dec = format.Decode{ .codebook = .pair1, .window = .w16, .table = @import("sushi_exl3").codebook_tables.indexOf("pair1-w16-v1") };
+    const dec = format.Decode{ .codebook = .pair1, .window = .w16, .table = @import("sushi_trellis").codebook_tables.indexOf("pair1-w16-v1") };
 
     // 1. Direct GPU execution of beamSource across odd (3, 1) and even (2) H_edge tail lengths + NaN/Inf/high-variance tiles.
     var perm: [tile_len]usize = undefined;
@@ -8190,7 +8190,7 @@ test "metal_search: beamSource exact H_edge tail trim and sphereScale NaN/Inf gu
 test "splithunt: warpBeamSource preserves valid tail-biting when pi=0 target is a huge finite outlier (1e20f)" {
     try metal_ctx.requireGpu();
     const t = std.testing;
-    const dec = format.Decode{ .codebook = .pair1, .window = .w16, .table = @import("sushi_exl3").codebook_tables.indexOf("pair1-w16-v1") };
+    const dec = format.Decode{ .codebook = .pair1, .window = .w16, .table = @import("sushi_trellis").codebook_tables.indexOf("pair1-w16-v1") };
     const rate = format.Rate{ .n = 48 };
 
     var tiles: [tile_len]f32 = @splat(0.25);
@@ -8261,7 +8261,7 @@ test "splithunt2: SPEC1 pullScaleSource (K=7) must sanitize NaN/Inf and clamp fi
 
     // SPEC1 pullScaleSource (K=7, w16) neither sanitizes NaN/Inf nor clamps finite outliers ->
     // a single NaN / +Inf / 1e20f at step 0 kills every state to INF (65504)!
-    const dec = format.Decode{ .codebook = .spec1, .window = .w16, .table = @import("sushi_exl3").codebook_tables.indexOf("spec1-w16") };
+    const dec = format.Decode{ .codebook = .spec1, .window = .w16, .table = @import("sushi_trellis").codebook_tables.indexOf("spec1-w16") };
     const rate = format.Rate{ .n = 112 }; // K=7 -> pullScaleSource
     const hm = (encode.Code.of(dec, rate) orelse return error.CodebookUnsupported).hash_mask;
     const pipe = try getSpec1PullScaleKernel(t.allocator, ctx, rate, dec.window);
@@ -8402,7 +8402,7 @@ test "metal_search: PAIR1 indirect fallback matches host recovery across ragged 
     const t = std.testing;
     const ctx = try metal_ctx.default();
     const rate = format.Rate{ .n = 24 };
-    const dec = format.Decode{ .codebook = .pair1, .window = .w16, .table = @import("sushi_exl3").codebook_tables.indexOf("pair1-w16-v1") };
+    const dec = format.Decode{ .codebook = .pair1, .window = .w16, .table = @import("sushi_trellis").codebook_tables.indexOf("pair1-w16-v1") };
     const plan = pair_kernel.Plan{ .tiles = 1, .threads = 1024, .table_rows = 256 };
     const prev_fp16 = pair_fp16_override;
     const prev_mode = pair_search.i8_aware;
@@ -8648,7 +8648,7 @@ test "shard: quantizeNamed written and loaded matches its reconstruction and sta
         for (0..16) |m| s += weight[i * out + m] * weight[j * out + m];
         hessian[i * in + j] = s;
     };
-    const dec = format.Decode{ .codebook = .spec1, .window = .w12, .table = @import("sushi_exl3").codebook_tables.indexOf("spec1-w15") };
+    const dec = format.Decode{ .codebook = .spec1, .window = .w12, .table = @import("sushi_trellis").codebook_tables.indexOf("spec1-w15") };
     const rate = format.Rate{ .n = 32 };
     try metal_ctx.requireGpu();
     var q = try quantizeNamed(t.allocator, weight, hessian, in, out, 3, "language_model.model.layers.0.mlp.switch_mlp.gate_proj.e0", rate, dec, .never, null);

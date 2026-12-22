@@ -3,7 +3,7 @@
 //!
 //! Kept strictly acyclic under `src/expert_stream/`: imports only lower `expert_stream/`
 //! leaves (`cache`, `metrics`, `slabs`, `txn`, `prefetch`) and shared low-level modules
-//! (`mlx`, `tensor/core`, `fill_marks`, `expert_io`, `expert_quant`, `sushi_exl3`). Never
+//! (`mlx`, `tensor/core`, `fill_marks`, `expert_io`, `expert_quant`, `sushi_trellis`). Never
 //! imports `expert_stream.zig`, runtime/server callers, or architecture modules.
 const std = @import("std");
 const shared_cell = @import("../shared_cell.zig");
@@ -13,7 +13,7 @@ const mlx = @import("../mlx.zig");
 const core = @import("../tensor/core.zig");
 const io_mod = @import("../expert_io.zig");
 const quant = @import("../expert_quant.zig");
-const sushi_exl3 = @import("sushi_exl3");
+const sushi_trellis = @import("sushi_trellis");
 const cache_mod = @import("cache.zig");
 const metrics = @import("metrics.zig");
 const slabs_mod = @import("slabs.zig");
@@ -31,7 +31,7 @@ const HELD_MAX = slabs_mod.HELD_MAX;
 const Staged = txn_mod.Staged;
 const FillTxn = txn_mod.FillTxn;
 const PrefillTask = prefetch_mod.PrefillTask;
-const Ragged = sushi_exl3.Ragged;
+const Ragged = sushi_trellis.Ragged;
 
 /// Cooperative fill-wait yield hook armed by the scheduler around a streamed model's prefill or decode forward.
 /// When an SSD fill is in flight and another resident model has ready narrow decoding slots, the inference thread
@@ -311,15 +311,15 @@ pub fn PrepareFor(comptime Deps: type) type {
         fn yieldWhileTaskRuns(self: *Engine, task: *PrefillTask, hook: FillWaitHook, layer_index: ?u16) u64 {
             if (mlx.errorPending()) return 0;
             const saved_exec = core.suspendExecution() catch return 0;
-            const saved_gemm = sushi_exl3.linear.GemmScope.suspendScope();
-            const saved_decode = sushi_exl3.kernels.activeDecode();
+            const saved_gemm = sushi_trellis.linear.GemmScope.suspendScope();
+            const saved_decode = sushi_trellis.kernels.activeDecode();
             const saved_hook = active_fill_wait_hook_tls.get().*;
             active_fill_wait_hook_tls.get().* = null;
             defer {
                 active_fill_wait_hook_tls.get().* = saved_hook;
                 if (core.hasOpenPass()) core.submit() catch core.close();
-                sushi_exl3.kernels.setDecodeParams(saved_decode);
-                sushi_exl3.linear.GemmScope.resumeScope(saved_gemm);
+                sushi_trellis.kernels.setDecodeParams(saved_decode);
+                sushi_trellis.linear.GemmScope.resumeScope(saved_gemm);
                 core.resumeExecution(saved_exec);
             }
 

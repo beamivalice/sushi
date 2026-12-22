@@ -3,7 +3,7 @@
 //! quantization parameters. A `Linear` borrows the arrays it holds: whoever loaded them frees them.
 const std = @import("std");
 const mlx = @import("mlx.zig");
-const sushi_exl3 = @import("sushi_exl3");
+const sushi_trellis = @import("sushi_trellis");
 const fp8_block = @import("fp8_block.zig");
 const fp8_int8_nax = @import("fp8_int8_nax.zig");
 const layer_weights = @import("layer_weights.zig");
@@ -14,7 +14,7 @@ const affine_int8_nax = @import("affine_int8_nax.zig");
 const nax_gate = @import("nax_gate.zig");
 const expectError = @import("test_expect.zig").expectError;
 
-const exl3_trunk = sushi_exl3.trunk;
+const trellis_trunk = sushi_trellis.trunk;
 const ModelConfig = model_mod.ModelConfig;
 const QuantMode = model_mod.QuantMode;
 
@@ -55,8 +55,8 @@ pub const Trellis = struct {
     w: mlx.mlx_array,
     suh: mlx.mlx_array,
     svh: mlx.mlx_array,
-    dec: sushi_exl3.format.Decode,
-    geo: *const sushi_exl3.linear.Geo,
+    dec: sushi_trellis.format.Decode,
+    geo: *const sushi_trellis.linear.Geo,
 };
 
 /// What a projection needs of the engine, per call.
@@ -171,7 +171,7 @@ pub const Linear = union(enum) {
                 .suh = s,
                 .svh = b,
                 .dec = config.trunk_quant orelse return error.TrunkQuantMissing,
-                .geo = try sushi_exl3.linear.Geo.get(w, null, .{ .exact = true }),
+                .geo = try sushi_trellis.linear.Geo.get(w, null, .{ .exact = true }),
             } },
             else => {},
         }
@@ -229,15 +229,15 @@ pub const Linear = union(enum) {
         const in_dim = sh[sh.len - 1];
         var rows: c_int = 1;
         for (sh[0 .. sh.len - 1]) |d| rows *= d;
-        const mode: sushi_exl3.project_rows.Mode = .{ .exact = true, .wide = true, .i8_row32 = true };
-        if (rows <= sushi_exl3.project_rows.ROWS_NAX_BF16_MAX or rows > sushi_exl3.project_rows.rowsMax(mode)) {
+        const mode: sushi_trellis.project_rows.Mode = .{ .exact = true, .wide = true, .i8_row32 = true };
+        if (rows <= sushi_trellis.project_rows.ROWS_NAX_BF16_MAX or rows > sushi_trellis.project_rows.rowsMax(mode)) {
             return self.apply(ctx, x);
         }
         var flat = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(flat);
         try mlx.check(mlx.mlx_reshape(&flat, x, &[_]c_int{ rows, in_dim }, 2, ctx.s));
-        if (!sushi_exl3.project_rows.projectRowsI8ServesFor(flat, t.w, t.suh, t.svh, mode, t.dec)) return self.apply(ctx, x);
-        const y = try sushi_exl3.linear.linearWith(
+        if (!sushi_trellis.project_rows.projectRowsI8ServesFor(flat, t.w, t.suh, t.svh, mode, t.dec)) return self.apply(ctx, x);
+        const y = try sushi_trellis.linear.linearWith(
             ctx.s,
             flat,
             .{ .trellis = t.w, .suh = t.suh, .svh = t.svh },
@@ -247,7 +247,7 @@ pub const Linear = union(enum) {
         defer _ = mlx.mlx_array_free(y);
         var out_shape: [8]c_int = undefined;
         @memcpy(out_shape[0..sh.len], sh);
-        out_shape[sh.len - 1] = @intCast(exl3_trunk.outDim(t.w));
+        out_shape[sh.len - 1] = @intCast(trellis_trunk.outDim(t.w));
         var out = mlx.mlx_array_new();
         errdefer _ = mlx.mlx_array_free(out);
         try mlx.check(mlx.mlx_reshape(&out, y, &out_shape, sh.len, ctx.s));
@@ -259,7 +259,7 @@ pub const Linear = union(enum) {
             .absent => return error.LinearUnbound,
             .dense => |w| return verify_moe.qmatmulBits(x, w, .{}, .{}, 0, 64, .affine, ctx.s),
             .fp8_block => |f| return fp8_block.linearServing(ctx.s, x, f.w, f.s),
-            .trellis => |*t| return exl3_trunk.matmulGeo(ctx.s, x, t.w, t.suh, t.svh, t.geo, t.dec, ctx.wide),
+            .trellis => |*t| return trellis_trunk.matmulGeo(ctx.s, x, t.w, t.suh, t.svh, t.geo, t.dec, ctx.wide),
             .affine => |*a| {
                 const qp = if (in_hint) |hint| try a.solve(ctx.config, hint) else try a.params(ctx, x);
                 return if (check_prefill)
@@ -634,12 +634,12 @@ pub const Linear = union(enum) {
     pub fn scratchBytes(self: *const Linear, ctx: Ctx, rows: u64, in: u64, out: u64) u64 {
         const pool = @import("tensor/pool_class.zig").poolBytes;
         return switch (self.*) {
-            .trellis => |*t| if (exl3_trunk.gemmRows(rows, ctx.wide)) blk: {
+            .trellis => |*t| if (trellis_trunk.gemmRows(rows, ctx.wide)) blk: {
                 const tsh = mlx.getShape(t.w);
                 const out_c = std.math.cast(c_int, out) orelse break :blk pool(rows * in * 2) + pool(rows * out * 2);
                 if (@rem(in, 128) == 0 and tsh.len == 4) {
-                    if (sushi_exl3.kernels.packedRate(tsh[3])) |rate| {
-                        if (sushi_exl3.kernels.int8NaxServes(t.dec, rate, out_c)) {
+                    if (sushi_trellis.kernels.packedRate(tsh[3])) |rate| {
+                        if (sushi_trellis.kernels.int8NaxServes(t.dec, rate, out_c)) {
                             break :blk pool(rows * in) + pool(rows * (in / 32)) + pool(rows * out * 2);
                         }
                     } else |_| {}
@@ -676,7 +676,7 @@ pub const Linear = union(enum) {
 };
 
 const testing = std.testing;
-const expert_exl3 = sushi_exl3.format;
+const expert_trellis = sushi_trellis.format;
 
 const test_rows = [_]c_int{ 1, 2, 5, 8 };
 
@@ -697,7 +697,7 @@ fn bitsEqual(s: mlx.mlx_stream, a: mlx.mlx_array, b: mlx.mlx_array) !bool {
 /// parameters solved from the weight and the activation.
 fn tripleOracle(s: mlx.mlx_stream, config: *const ModelConfig, x: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, bi: mlx.mlx_array) !mlx.mlx_array {
     if (mlx.mlx_array_dtype(w) == .uint8) return fp8_block.linearServing(s, x, w, sc);
-    if (mlx.mlx_array_dtype(w) == .uint16) return exl3_trunk.matmul(s, x, w, sc, bi, config.trunk_quant.?, false);
+    if (mlx.mlx_array_dtype(w) == .uint16) return trellis_trunk.matmul(s, x, w, sc, bi, config.trunk_quant.?, false);
     if (sc.ctx == null) return verify_moe.qmatmulBits(x, w, sc, bi, config.quant_bits, config.quant_group_size, config.quant_mode, s);
     const qp = try layer_weights.computeQuantParams(config, w, sc, mlx_util.lastDim(x));
     return verify_moe.qmatmulBits(x, w, sc, bi, qp.bits, qp.group_size, qp.mode, s);
@@ -803,8 +803,8 @@ fn trellisCase(n: u32) !void {
     var prng = std.Random.DefaultPrng.init(0x11a7 + n);
     const rnd = prng.random();
     var config = ModelConfig{};
-    config.trunk_quant = expert_exl3.Decode.tabled(.spec1, .w15);
-    const bank = try exl3_trunk.TestBank.init(arena.allocator(), rnd, 256, 384, n);
+    config.trunk_quant = expert_trellis.Decode.tabled(.spec1, .w15);
+    const bank = try trellis_trunk.TestBank.init(arena.allocator(), rnd, 256, 384, n);
     const t = try bank.triple(s);
     defer for ([_]mlx.mlx_array{ t.w, t.s, t.b }) |a| {
         _ = mlx.mlx_array_free(a);
@@ -857,12 +857,12 @@ test "linear: a decode projection of each kind costs its activation's queries an
     var prng = std.Random.DefaultPrng.init(0x11c1);
     const rnd = prng.random();
     var config = ModelConfig{ .quant_bits = 4, .quant_group_size = 64 };
-    config.trunk_quant = expert_exl3.Decode.tabled(.spec1, .w15);
+    config.trunk_quant = expert_trellis.Decode.tabled(.spec1, .w15);
     const x = try randBf16(rnd, &.{ 1, 1, 256 }, 2.0, s);
     defer _ = mlx.mlx_array_free(x);
     var got: [5]u64 = undefined;
 
-    const bank = try exl3_trunk.TestBank.init(arena.allocator(), rnd, 256, 384, 64);
+    const bank = try trellis_trunk.TestBank.init(arena.allocator(), rnd, 256, 384, 64);
     const t = try bank.triple(s);
     defer for ([_]mlx.mlx_array{ t.w, t.s, t.b }) |a| {
         _ = mlx.mlx_array_free(a);
@@ -875,18 +875,18 @@ test "linear: a decode projection of each kind costs its activation's queries an
         for (held.items) |a| _ = mlx.mlx_array_free(a);
         held.deinit(testing.allocator);
     }
-    var parts: [2]exl3_trunk.Triple = undefined;
-    for (&parts, [_]usize{ 256, 128 }) |*p, w| p.* = try (try exl3_trunk.TestBank.init(arena.allocator(), rnd, 256, w, 64)).triple(s);
+    var parts: [2]trellis_trunk.Triple = undefined;
+    for (&parts, [_]usize{ 256, 128 }) |*p, w| p.* = try (try trellis_trunk.TestBank.init(arena.allocator(), rnd, 256, w, 64)).triple(s);
     const orig = parts;
     defer for (orig) |o| for ([_]mlx.mlx_array{ o.w, o.s, o.b }) |a| {
         _ = mlx.mlx_array_free(a);
     };
-    const stack = (try exl3_trunk.fuse(&.{ &parts[0], &parts[1] }, &held, testing.allocator, s)).?;
+    const stack = (try trellis_trunk.fuse(&.{ &parts[0], &parts[1] }, &held, testing.allocator, s)).?;
     {
         var outs: [2]mlx.mlx_array = undefined;
         for (0..2) |i| {
             const before = mlx.query_count;
-            try testing.expect(try exl3_trunk.sharedProject(s, x, stack, config.trunk_quant.?, &outs, false));
+            try testing.expect(try trellis_trunk.sharedProject(s, x, stack, config.trunk_quant.?, &outs, false));
             for (outs) |a| _ = mlx.mlx_array_free(a);
             if (i == 1) got[1] = mlx.query_count - before;
         }
@@ -930,13 +930,13 @@ test "linear: a decode projection of each kind costs its activation's queries an
         var outs: [2]mlx.mlx_array = undefined;
         for (0..2) |i| {
             const before = mlx.query_count;
-            try testing.expect(try exl3_trunk.sharedProject(s, x, bare, config.trunk_quant.?, &outs, false));
+            try testing.expect(try trellis_trunk.sharedProject(s, x, bare, config.trunk_quant.?, &outs, false));
             for (outs) |a| _ = mlx.mlx_array_free(a);
             if (i == 1) old[0] = mlx.query_count - before;
         }
         for (0..2) |i| {
             const before = mlx.query_count;
-            const y = try exl3_trunk.matmul(s, x, t.w, t.s, t.b, config.trunk_quant.?, false);
+            const y = try trellis_trunk.matmul(s, x, t.w, t.s, t.b, config.trunk_quant.?, false);
             _ = mlx.mlx_array_free(y);
             if (i == 1) old[1] = mlx.query_count - before;
         }

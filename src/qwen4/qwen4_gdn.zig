@@ -21,7 +21,7 @@ const affine_int8 = @import("../affine_int8_nax.zig");
 const fp8_int8 = @import("../fp8_int8_nax.zig");
 const nax_gate = @import("../nax_gate.zig");
 const bindLinears = @import("../layer_weights.zig").bindLinears;
-const sushi_exl3 = @import("sushi_exl3");
+const sushi_trellis = @import("sushi_trellis");
 const testing = std.testing;
 const test_support = @import("../test_support.zig");
 const expectError = @import("../test_expect.zig").expectError;
@@ -35,7 +35,7 @@ const qkvExpectBitsEqual = test_support.qkvExpectBitsEqual;
 /// one-row arm only to `exactRowsMax` rows (`16` NAX, `8` SIMD); an affine trunk's, at every width.
 pub fn verifyRowsMax(config: *const model.ModelConfig) ?usize {
     if (config.trunk_quant == null) return null;
-    const rows = sushi_exl3.project_rows.exactRowsMax();
+    const rows = sushi_trellis.project_rows.exactRowsMax();
     return @min(mtp_mod.MAX_DEPTH + 1, @as(usize, @intCast(rows)));
 }
 
@@ -2505,9 +2505,9 @@ fn gdnRecurLayerCase(wide: bool, projs: []const GdnProjections) !void {
         if (proj == .stacked) has_stacked = true;
     }
     var banks: [3]trunk_stq.Triple = undefined;
-    var stack: ?sushi_exl3.linear.Shared = null;
+    var stack: ?sushi_trellis.linear.Shared = null;
     if (has_trellis) {
-        xfm.config.trunk_quant = sushi_exl3.format.Decode.tabled(.spec1, .w15);
+        xfm.config.trunk_quant = sushi_trellis.format.Decode.tabled(.spec1, .w15);
         const dims = [3][2]usize{ .{ @intCast(hidden), @intCast(c_dim) }, .{ @intCast(hidden), @intCast(hv * 128) }, .{ @intCast(hv * 128), @intCast(hidden) } };
         for (dims, &banks) |d, *slot| {
             slot.* = try (try trunk_stq.TestBank.init(arena.allocator(), rnd, d[0], d[1], 48)).triple(s);
@@ -3801,7 +3801,7 @@ const GdnRecurCfgKey = struct {
     spec_capture: bool,
 };
 var gdn_recur_cfgs = QsaCfgCache(GdnRecurCfgKey, 1){};
-var gdn_seq_scalars: @import("sushi_exl3").side_cache.SideCache(c_int, 8) = .{};
+var gdn_seq_scalars: @import("sushi_trellis").side_cache.SideCache(c_int, 8) = .{};
 
 const CachedScalar = struct {
     arr: mlx.mlx_array,
@@ -4824,7 +4824,7 @@ test "GDN vectorized-gate kernel: a per-channel gate that is UNIFORM per head eq
 test "GDN pipelined route: Qwen default on NAX and non-NAX, eligibility" {
     const saved_blocked = gdn_blocked_override;
     defer gdn_blocked_override = saved_blocked;
-    var matrix = @import("sushi_exl3").device.forceMatrix(true);
+    var matrix = @import("sushi_trellis").device.forceMatrix(true);
     defer matrix.end();
     gdn_blocked_override = true;
     try testing.expectEqual(GdnRoute.pipelined, gdnPrefillRoute("qwen4_exp", 64, 128, 128, 2, 4, false, 2).route);
@@ -4833,10 +4833,10 @@ test "GDN pipelined route: Qwen default on NAX and non-NAX, eligibility" {
     }
     try testing.expectEqual(GdnRoute.pipelined, gdnPrefillRoute("qwen4_exp", 64, 128, 128, 2, 4, false, 2).route);
     matrix.end();
-    matrix = @import("sushi_exl3").device.forceMatrix(false);
+    matrix = @import("sushi_trellis").device.forceMatrix(false);
     try testing.expectEqual(GdnRoute.pipelined, gdnPrefillRoute("qwen4_exp", 64, 128, 128, 2, 4, false, 2).route);
     matrix.end();
-    matrix = @import("sushi_exl3").device.forceMatrix(true);
+    matrix = @import("sushi_trellis").device.forceMatrix(true);
     try testing.expectEqual(GdnRoute.pipelined, gdnPrefillRoute("qwen4_exp", 64, 128, 128, 2, 4, false, 2).route);
     for ([_]c_int{ 1, 2, 8, 63 }) |seq_len| {
         try testing.expectEqual(GdnRoute.stock, gdnPrefillRoute("qwen4_exp", seq_len, 128, 128, 2, 4, false, 2).route);
@@ -5616,7 +5616,7 @@ test "GDN norm-gate -> int8: bit-exact parity across affine/fp8/mxfp8, swish/sig
             try testing.expect((try gdnNormGatePreQuant(s, y, z, z_off, z_stride, norm_w, eps_arr, false, hv, 64, batch, seq, .affine_g64)) == null);
             try testing.expect((try gdnNormGatePreQuant(s, y, z, z_off, z_stride, norm_w, eps_arr, false, hv, dv, batch, seq, .none)) == null);
             {
-                const no_nax = sushi_exl3.device.forceMatrix(false);
+                const no_nax = sushi_trellis.device.forceMatrix(false);
                 defer no_nax.end();
                 try testing.expect((try gdnNormGatePreQuant(s, y, z, z_off, z_stride, norm_w, eps_arr, false, hv, dv, batch, seq, .affine_g64)) == null);
             }

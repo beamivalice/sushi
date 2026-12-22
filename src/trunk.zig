@@ -933,7 +933,7 @@ pub const Trunk = struct {
                 try recordAffineLinear(config, &mw.shared_gate, hidden);
                 try recordAffineLinear(config, &mw.shared_up, hidden);
                 try recordAffineLinear(config, &mw.shared_down, dimHint(config.shared_expert_intermediate_size));
-                if (config.expert_layout != .exl3_k4) {
+                if (config.expert_layout != .trellis_k4) {
                     if (mw.switch_qp) |qps| {
                         const expert_in = dimHint(if (config.expert_hidden != 0) config.expert_hidden else config.hidden_size);
                         const inter_in = dimHint(config.moe_intermediate_size);

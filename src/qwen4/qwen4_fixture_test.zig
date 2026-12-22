@@ -2614,7 +2614,7 @@ test "row-axis verify: every row of a group verify is byte-identical to its solo
     const allocator = testing.allocator;
     const s = mlx.gpuStream();
     // Keep wide verify (>16 rows) on EXL3's serial-order decode arm so 9+9=18 matches solo byte-for-byte.
-    const exl3_k = @import("sushi_exl3").kernels;
+    const exl3_k = @import("sushi_trellis").kernels;
     const prev_routed_off = exl3_k.routed_nax_off_override;
     exl3_k.routed_nax_off_override = true;
     defer exl3_k.routed_nax_off_override = prev_routed_off;
@@ -2846,7 +2846,7 @@ test "N=4 rollback: rejects, partial accepts and full accept restore solo states
     const allocator = testing.allocator;
     const s = mlx.gpuStream();
     // Keep N=4 * S=5 = 20 rows on EXL3's serial-order decode arm so group verify matches solo byte-for-byte before & after rollback.
-    const exl3_k = @import("sushi_exl3").kernels;
+    const exl3_k = @import("sushi_trellis").kernels;
     const prev_routed_off = exl3_k.routed_nax_off_override;
     exl3_k.routed_nax_off_override = true;
     defer exl3_k.routed_nax_off_override = prev_routed_off;
@@ -3390,10 +3390,10 @@ test "qwen4 plan: non-NAX without MTP routes multi-row forwards (2..9) to wide a
     const core = @import("../tensor/core.zig");
     const qwen4_arch = @import("arch.zig");
     const qwen4_plan = @import("qwen4_plan.zig");
-    const sushi_exl3 = @import("sushi_exl3");
+    const sushi_trellis = @import("sushi_trellis");
     try contract.servedOn("qwen4", &.{"QWEN4_STQ_TINY"}, struct {
         fn run(comptime C: type, dir: []const u8, ids: []const u32) !void {
-            const no_nax = sushi_exl3.device.forceMatrix(false);
+            const no_nax = sushi_trellis.device.forceMatrix(false);
             defer no_nax.end();
 
             var ld: contract.Load = undefined;

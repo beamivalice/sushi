@@ -3,7 +3,7 @@
 //! carried between steps, `fma(d1, d1, fma(d0, d0, prev))`, the lowest candidate at a strict minimum, the lowest
 //! state at pass 0's closing minimum, and the tail-biting pin of the scalar search.
 const std = @import("std");
-const format = @import("sushi_exl3").format;
+const format = @import("sushi_trellis").format;
 const encode_common = @import("encode_common.zig");
 
 pub const tile_len = encode_common.tile_len;

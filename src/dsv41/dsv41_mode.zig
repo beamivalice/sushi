@@ -41,7 +41,7 @@ fn channels(grains: slicing.GrainRange) slicing.GrainRange {
 const std = @import("std");
 const model = @import("dsv41_model.zig");
 const weights = @import("dsv41_weights.zig");
-const exl3 = @import("sushi_exl3");
+const exl3 = @import("sushi_trellis");
 const mlx = @import("../mlx.zig");
 const Ragged = exl3.Ragged;
 const A = mlx.mlx_array;

@@ -41,7 +41,7 @@ pub fn headLoaded(xfm: *Trunk) bool {
     return step5_state.ofConst(xfm).drafter != null;
 }
 
-pub const specIsGreedy = contract_util.isExl3K4;
+pub const specIsGreedy = contract_util.isTrellisK4;
 
 pub fn specTokens(a: std.mem.Allocator, xfm: *Trunk, ids: []const u32, n: u32) !std.ArrayList(u32) {
     return specTokensWith(a, xfm, ids, n, .{ .temperature = 0.0 });

@@ -15,7 +15,7 @@
 #
 # and no Build Summary, while exiting 0. That is indistinguishable from a real
 # failure at a glance and has been read as one. So: benchmark and diagnostic
-# lines in a test ride an env switch (SUSHI_EXL3_PARITY_TRACE for the EXL3
+# lines in a test ride an env switch (SUSHI_TRELLIS_PARITY_TRACE for the Trellis
 # ones); only a test that is about to FAIL may print.
 #
 # Usage: ./tests/test_test_runner_quiet.sh [test-filter]   (default: the whole suite)
@@ -35,7 +35,7 @@ fi
 # The run step is cached on success, so a second invocation would prove nothing.
 # Drop the manifests that name a test binary; every other step stays cached.
 # Zig 0.17 manifests are binary files with NUL-terminated paths and no extension.
-LC_ALL=C grep -l -a -E 'o/[0-9a-f]+/(exl3-)?test' .zig-cache/h/* 2>/dev/null | xargs rm -f 2>/dev/null
+LC_ALL=C grep -l -a -E 'o/[0-9a-f]+/(trellis-)?test' .zig-cache/h/* 2>/dev/null | xargs rm -f 2>/dev/null
 
 TMP=$(mktemp -d)
 trap 'rm -rf "$TMP"' EXIT
@@ -78,7 +78,7 @@ if [ $USE_COMBINED_LOG -eq 1 ]; then
   LOG_OUT=""
   LOG_RC=$RC
 else
-  LC_ALL=C grep -l -a -E 'o/[0-9a-f]+/(exl3-)?test' .zig-cache/h/* 2>/dev/null | xargs rm -f 2>/dev/null
+  LC_ALL=C grep -l -a -E 'o/[0-9a-f]+/(trellis-)?test' .zig-cache/h/* 2>/dev/null | xargs rm -f 2>/dev/null
   LOG_OUT=$("$ZIG" build test-host -Doptimize=ReleaseFast -Dtest-filter="format corpus" -Dtest-log="$TMP/host.tsv" 2>&1)
   LOG_RC=$?
 fi

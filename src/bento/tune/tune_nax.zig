@@ -14,7 +14,7 @@ const expectError = @import("../core/test_expect.zig").expectError;
 const metal_ctx = @import("../core/metal_ctx.zig");
 const common = @import("tune_metal_common.zig");
 const metal = metal_ctx.metal;
-const exl3 = @import("sushi_exl3");
+const exl3 = @import("sushi_trellis");
 const fmt = exl3.format;
 
 pub const Bound = common.Bound;

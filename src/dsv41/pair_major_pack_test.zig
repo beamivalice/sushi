@@ -1,7 +1,7 @@
 //! A pair-major copy of a rate-grouped EXL3/STQ pack, built from the legacy one by permuting its routed trellis tensors
 //! in memory, and the faults a bad copy can carry. The tiny pack tests start from it.
 const std = @import("std");
-const exl3 = @import("sushi_exl3");
+const exl3 = @import("sushi_trellis");
 
 const tile_layout = exl3.group_layout;
 

@@ -4,7 +4,7 @@ const std = @import("std");
 const mlx = @import("../mlx.zig");
 const io_util = @import("../io_util.zig");
 const report = @import("../ubench_report.zig");
-const api = @import("sushi_exl3");
+const api = @import("sushi_trellis");
 const shared = @import("../ubench_shared.zig");
 const qwen = @import("qwen4_shared.zig");
 

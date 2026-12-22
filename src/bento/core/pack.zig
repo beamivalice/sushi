@@ -2,7 +2,7 @@ const std = @import("std");
 const source = @import("source.zig");
 const shard_mod = @import("shard.zig");
 const io_util = @import("mlx_host").io_util;
-const exl3 = @import("sushi_exl3");
+const exl3 = @import("sushi_trellis");
 const expectError = @import("test_expect.zig").expectError;
 
 pub const Error = error{ UnknownSourceTensor, TrunkShapeUnsupported } || std.mem.Allocator.Error;

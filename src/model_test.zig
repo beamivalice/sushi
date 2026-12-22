@@ -2145,7 +2145,7 @@ test "a pair-major pack is refused by name by an architecture that reads only th
         try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = c.config });
         var buf: [std.fs.max_path_bytes]u8 = undefined;
         const n = try tmp.dir.realPath(io, &buf);
-        try expectError(error.Exl3TileOrderUnsupported, parseConfig(io, testing.allocator, buf[0..n]));
+        try expectError(error.TrellisTileOrderUnsupported, parseConfig(io, testing.allocator, buf[0..n]));
     }
 }
 
@@ -2155,9 +2155,9 @@ test "step5 parseConfig refuses pack-order and mismatched tile orders and accept
     const base = registry.Mod(.step5).step5_config.tiny_oracle_config;
     const prefix = base[0 .. base.len - 1];
 
-    // 1. Pack-order expert_quant + pack-order `.trellis` index -> Exl3TileOrderUnsupported (reads_pack_order = false).
-    // 2. Pair-major expert_quant + pack-order `.trellis` index -> Exl3TileOrderMismatch.
-    // 3. Pair-major expert_quant + pair-major `.trellis_pm` index -> succeeds with `.exl3_k4` + `.pair_major`.
+    // 1. Pack-order expert_quant + pack-order `.trellis` index -> TrellisTileOrderUnsupported (reads_pack_order = false).
+    // 2. Pair-major expert_quant + pack-order `.trellis` index -> TrellisTileOrderMismatch.
+    // 3. Pair-major expert_quant + pair-major `.trellis_pm` index -> succeeds with `.trellis_k4` + `.pair_major`.
     const Case = struct {
         eq: []const u8,
         leaf: []const u8,
@@ -2167,12 +2167,12 @@ test "step5 parseConfig refuses pack-order and mismatched tile orders and accept
         .{
             .eq = ",\"expert_quant\":{\"format\":\"stq\",\"k\":2,\"codebook\":\"pair1\",\"window\":16,\"codebook_table\":\"pair1-w16-v1\",\"codebook_digest\":\"c089b4eb\",\"tile_order\":\"pack\"}",
             .leaf = "trellis",
-            .want_err = error.Exl3TileOrderUnsupported,
+            .want_err = error.TrellisTileOrderUnsupported,
         },
         .{
             .eq = ",\"expert_quant\":{\"format\":\"stq\",\"k\":2,\"codebook\":\"pair1\",\"window\":16,\"codebook_table\":\"pair1-w16-v1\",\"codebook_digest\":\"c089b4eb\",\"tile_order\":\"pair_major\"}",
             .leaf = "trellis",
-            .want_err = error.Exl3TileOrderMismatch,
+            .want_err = error.TrellisTileOrderMismatch,
         },
         .{
             .eq = ",\"expert_quant\":{\"format\":\"stq\",\"k\":2,\"codebook\":\"pair1\",\"window\":16,\"codebook_table\":\"pair1-w16-v1\",\"codebook_digest\":\"c089b4eb\",\"tile_order\":\"pair_major\"}",
@@ -2203,7 +2203,7 @@ test "step5 parseConfig refuses pack-order and mismatched tile orders and accept
         } else {
             var got = try parseConfig(io, testing.allocator, buf[0..n]);
             defer got.deinit(testing.allocator);
-            try testing.expectEqual(@import("expert_quant.zig").Layout.exl3_k4, got.expert_layout);
+            try testing.expectEqual(@import("expert_quant.zig").Layout.trellis_k4, got.expert_layout);
             try testing.expectEqual(@as(@TypeOf(got.expert_tile_order), .pair_major), got.expert_tile_order);
         }
     }
@@ -2489,7 +2489,7 @@ test "ModelConfig.expertCacheBias: the launch flag, else the model setting, else
     if (registry.ofModelType("deepseek_v41") != null) {
         model_settings_mod.shared().expert_cache_bias_flag = .{ .preset = .medium };
         try t.expectEqual(@as(f32, 0.70), c.expertCacheBias());
-        const dsv_stq: ModelConfig = .{ .model_type = "deepseek_v41", .expert_layout = .exl3_k4 };
+        const dsv_stq: ModelConfig = .{ .model_type = "deepseek_v41", .expert_layout = .trellis_k4 };
         const dsv_mxfp4: ModelConfig = .{ .model_type = "deepseek_v41", .expert_layout = .mxfp4_w123 };
         try t.expectEqual(@as(f32, 0.70), dsv_stq.effectiveExpertCacheBias());
         try t.expectEqual(@as(f32, 0), dsv_mxfp4.effectiveExpertCacheBias());
@@ -2518,7 +2518,7 @@ test "ModelConfig.expertCacheBias: the launch flag, else the model setting, else
     // non-cache-bias layouts stay 0.
     model_settings_mod.shared().expert_cache_bias_flag = .{ .preset = .medium };
     if (registry.ofModelType("deepseek_v41") != null) {
-        const dsv_stq: ModelConfig = .{ .model_type = "deepseek_v41", .expert_layout = .exl3_k4 };
+        const dsv_stq: ModelConfig = .{ .model_type = "deepseek_v41", .expert_layout = .trellis_k4 };
         const dsv_mxfp4: ModelConfig = .{ .model_type = "deepseek_v41", .expert_layout = .mxfp4_w123 };
         try t.expect(dsv_stq.expertCacheBiasAuto());
         try t.expectEqual(@as(f32, -0.70), dsv_stq.expertCacheBiasLayoutKey());

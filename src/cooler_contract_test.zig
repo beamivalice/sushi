@@ -561,7 +561,7 @@ fn layoutKey(config: *const model_mod.ModelConfig) u3 {
     const pair_major = config.expert_tile_order == .pair_major;
     const bf16 = config.quant_bits == 0 and switch (config.expert_layout) {
         .bf16_fused, .bf16_individual, .bf16_split => true,
-        .quantized_split, .exl3_k4, .mxfp4_split, .mxfp4_individual, .mxfp4_w123, .mxfp4_w12, .mxfp4_w12_ragged, .pair1_w12, .fp8_individual => false,
+        .quantized_split, .trellis_k4, .mxfp4_split, .mxfp4_individual, .mxfp4_w123, .mxfp4_w12, .mxfp4_w12_ragged, .pair1_w12, .fp8_individual => false,
     };
     return @as(u3, @intFromBool(streamed)) |
         (@as(u3, @intFromBool(pair_major)) << 1) |
@@ -676,8 +676,8 @@ test "cooler contract runner: a pair runs when the selection names either arch's
 }
 
 test "cooler contract runner: dense BF16, pack-order EXL3, pair-major EXL3 and streamed layouts stay distinct" {
-    const res_exl3 = layoutKey(&.{ .expert_layout = .exl3_k4, .expert_tile_order = .pack });
-    const res_pm = layoutKey(&.{ .expert_layout = .exl3_k4, .expert_tile_order = .pair_major });
+    const res_exl3 = layoutKey(&.{ .expert_layout = .trellis_k4, .expert_tile_order = .pack });
+    const res_pm = layoutKey(&.{ .expert_layout = .trellis_k4, .expert_tile_order = .pair_major });
     const res_bf16 = layoutKey(&.{ .expert_layout = .bf16_fused, .quant_bits = 0 });
     const stream_mxfp4 = layoutKey(&.{ .expert_layout = .mxfp4_w123, .expert_streaming = true });
     const stream_bf16 = layoutKey(&.{ .expert_layout = .bf16_fused, .quant_bits = 0, .expert_streaming = true });

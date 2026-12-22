@@ -9,7 +9,7 @@ const io_mod = @import("expert_io.zig");
 const kernels = @import("expert_bf16_kernels.zig");
 const quant = @import("expert_quant.zig");
 const plan_mod = @import("expert_plan.zig");
-const sushi_exl3 = @import("sushi_exl3");
+const sushi_trellis = @import("sushi_trellis");
 const cache_mod = @import("expert_stream/cache.zig");
 const slabs_mod = @import("expert_stream/slabs.zig");
 const sut = @import("expert_stream.zig");
@@ -863,7 +863,7 @@ test "expert stream quantized slabs alias the nine pack tensors and remap ids" {
     for (handles, 0..) |handle, ci| try t.expectEqual(handle, again.quantOperand(@fromBackingInt(@intCast(ci))).ctx);
 }
 
-fn writeMimoExl3StreamFixture(dir: std.Io.Dir) !void {
+fn writeMimoTrellisStreamFixture(dir: std.Io.Dir) !void {
     const a = std.testing.allocator;
     var header: std.ArrayList(u8) = .empty;
     defer header.deinit(a);
@@ -903,23 +903,23 @@ fn writeMimoExl3StreamFixture(dir: std.Io.Dir) !void {
     try dir.writeFile(std.testing.io, .{ .sub_path = "model.safetensors.index.json", .data = index.items });
 }
 
-fn checkMimoExl3Streaming(model_type: []const u8, runtime: bool) !void {
+fn checkMimoTrellisStreaming(model_type: []const u8, runtime: bool) !void {
     const t = std.testing;
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
-    try writeMimoExl3StreamFixture(tmp.dir);
+    try writeMimoTrellisStreamFixture(tmp.dir);
     var buf: [std.fs.max_path_bytes]u8 = undefined;
     const len = try tmp.dir.realPath(t.io, &buf);
     const path = buf[0..len];
-    const geometry: Geometry = .{ .layers = 3, .experts = 4, .hidden = 128, .intermediate = 128, .first_moe_layer = 1, .exl3_n = 64 };
-    try t.expectEqual(quant.Layout.exl3_k4, try quant.streamingLayoutOfDir(t.allocator, t.io, model_type, path, 3, 1));
-    const per = try plan_mod.expertBytesFor(t.allocator, path, geometry, .exl3_k4);
-    try t.expectEqual(try plan_mod.exl3ExpertBytes(geometry), per);
+    const geometry: Geometry = .{ .layers = 3, .experts = 4, .hidden = 128, .intermediate = 128, .first_moe_layer = 1, .trellis_n = 64 };
+    try t.expectEqual(quant.Layout.trellis_k4, try quant.streamingLayoutOfDir(t.allocator, t.io, model_type, path, 3, 1));
+    const per = try plan_mod.expertBytesFor(t.allocator, path, geometry, .trellis_k4);
+    try t.expectEqual(try plan_mod.trellisExpertBytes(geometry), per);
     const fixed = (1 << 20) + 4 * per + 2 * per + plan_mod.BOUNCE_BYTES;
     const ledger = try plan_mod.budgetLedger(fixed + 4 * per, 1 << 20, 0, 0, plan_mod.moeLayerCount(geometry), 4, 2, per, plan_mod.BOUNCE_BYTES, .{});
     try t.expectEqual(@as(u16, 2), ledger.slots_per_layer);
     try t.expectEqual(fixed + ledger.cache_bytes, ledger.budget_bytes);
-    var store = try ExpertStore.openLayout(t.allocator, path, geometry, .exl3_k4);
+    var store = try ExpertStore.openLayout(t.allocator, path, geometry, .trellis_k4);
     defer store.deinit();
     try t.expect(!store.hasExpertLayer(0));
     const source_file = try tmp.dir.readFileAlloc(t.io, "experts.safetensors", t.allocator, .limited(1 << 20));
@@ -947,7 +947,7 @@ fn checkMimoExl3Streaming(model_type: []const u8, runtime: bool) !void {
     if (!runtime) return;
     const s = mlx.engine.stream();
     defer _ = mlx.mlx_stream_free(s);
-    var engine = try Engine.initWithOptions(t.allocator, path, geometry, ledger.cache_bytes, s, .{ .layout = .exl3_k4, .bounce_size = 1 << 20 });
+    var engine = try Engine.initWithOptions(t.allocator, path, geometry, ledger.cache_bytes, s, .{ .layout = .trellis_k4, .bounce_size = 1 << 20 });
     defer engine.deinit();
     try t.expect(!engine.layers[0].active);
     try t.expectEqual(@as(usize, 0), engine.layers[0].slabs.len);
@@ -1000,11 +1000,11 @@ fn expectCacheIs(want: *const CacheSnapshot, cache: *const GroupCache) !void {
     try t.expectEqual(want.tick, cache.tick);
 }
 
-fn writeGroupedExl3Fixture(dir: std.Io.Dir) !void {
-    try writeGroupedExl3FixtureWith(dir, 2);
+fn writeGroupedTrellisFixture(dir: std.Io.Dir) !void {
+    try writeGroupedTrellisFixtureWith(dir, 2);
 }
 
-fn writeGroupedExl3FixtureWith(dir: std.Io.Dir, experts_per_group: usize) !void {
+fn writeGroupedTrellisFixtureWith(dir: std.Io.Dir, experts_per_group: usize) !void {
     const a = std.testing.allocator;
     var header: std.ArrayList(u8) = .empty;
     defer header.deinit(a);
@@ -1067,18 +1067,18 @@ test "expert stream bulkFillGrouped: resident and async warm fill byte-identical
     const t = std.testing;
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
-    try writeGroupedExl3Fixture(tmp.dir);
+    try writeGroupedTrellisFixture(tmp.dir);
     var buf: [std.fs.max_path_bytes]u8 = undefined;
     const path = buf[0..try tmp.dir.realPath(t.io, &buf)];
     const source_file = try tmp.dir.readFileAlloc(t.io, "grouped.safetensors", t.allocator, .limited(1 << 20));
     defer t.allocator.free(source_file);
 
-    const geometry: Geometry = .{ .layers = 3, .experts = 4, .hidden = 128, .intermediate = 128, .first_moe_layer = 1, .exl3_n = 48 };
+    const geometry: Geometry = .{ .layers = 3, .experts = 4, .hidden = 128, .intermediate = 128, .first_moe_layer = 1, .trellis_n = 48 };
     const s = mlx.engine.stream();
     defer _ = mlx.mlx_stream_free(s);
 
     // 1. Deferred async resident load via bulkFillGrouped.
-    var eng = try Engine.initWithOptions(t.allocator, path, geometry, 64 << 20, s, .{ .layout = .exl3_k4, .defer_resident_load = true });
+    var eng = try Engine.initWithOptions(t.allocator, path, geometry, 64 << 20, s, .{ .layout = .trellis_k4, .defer_resident_load = true });
     defer eng.deinit();
     try t.expect(eng.plan.resident);
     try t.expect(eng.canBulkFillGrouped());
@@ -1105,7 +1105,7 @@ test "expert stream bulkFillGrouped: resident and async warm fill byte-identical
 
     // 2. Async warmCache on a streamed budget with keepScales enabled.
     const streamed_budget = eng.plan.cache_bytes / 2;
-    var streamed = try Engine.initWithOptions(t.allocator, path, geometry, streamed_budget, s, .{ .layout = .exl3_k4 });
+    var streamed = try Engine.initWithOptions(t.allocator, path, geometry, streamed_budget, s, .{ .layout = .trellis_k4 });
     defer streamed.deinit();
     try t.expect(!streamed.plan.resident);
     try streamed.keepScales();
@@ -1120,16 +1120,16 @@ test "expert stream: a streamed warm preloads every routed expert's kept scales,
     const t = std.testing;
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
-    try writeGroupedExl3Fixture(tmp.dir);
+    try writeGroupedTrellisFixture(tmp.dir);
     var buf: [std.fs.max_path_bytes]u8 = undefined;
     const path = buf[0..try tmp.dir.realPath(t.io, &buf)];
 
-    const geometry: Geometry = .{ .layers = 3, .experts = 4, .hidden = 128, .intermediate = 128, .first_moe_layer = 1, .exl3_n = 48 };
+    const geometry: Geometry = .{ .layers = 3, .experts = 4, .hidden = 128, .intermediate = 128, .first_moe_layer = 1, .trellis_n = 48 };
     const s = mlx.engine.stream();
     defer _ = mlx.mlx_stream_free(s);
 
     // 1. Resident pack: preloadKeptScales is a strict no-op even if keepScales() was called.
-    var full = try Engine.initWithOptions(t.allocator, path, geometry, 64 << 20, s, .{ .layout = .exl3_k4, .defer_resident_load = true });
+    var full = try Engine.initWithOptions(t.allocator, path, geometry, 64 << 20, s, .{ .layout = .trellis_k4, .defer_resident_load = true });
     const streamed_budget = full.plan.cache_bytes / 2;
     try t.expect(full.plan.resident);
     try full.keepScales();
@@ -1143,7 +1143,7 @@ test "expert stream: a streamed warm preloads every routed expert's kept scales,
     defer t.allocator.free(source_file);
 
     // 2. Async streamed warm preloads every routed expert's scales inside the background warm thread.
-    var async_streamed = try Engine.initWithOptions(t.allocator, path, geometry, streamed_budget, s, .{ .layout = .exl3_k4 });
+    var async_streamed = try Engine.initWithOptions(t.allocator, path, geometry, streamed_budget, s, .{ .layout = .trellis_k4 });
     defer async_streamed.deinit();
     try t.expect(!async_streamed.plan.resident);
     try async_streamed.keepScales();
@@ -1153,7 +1153,7 @@ test "expert stream: a streamed warm preloads every routed expert's kept scales,
     try t.expectEqual(@as(u64, 8), async_streamed.kept.?.read);
 
     // 3. Sync streamed warm preloads byte-identical scales, and a second call is an idempotent no-op.
-    var streamed = try Engine.initWithOptions(t.allocator, path, geometry, streamed_budget, s, .{ .layout = .exl3_k4 });
+    var streamed = try Engine.initWithOptions(t.allocator, path, geometry, streamed_budget, s, .{ .layout = .trellis_k4 });
     defer streamed.deinit();
     try t.expect(!streamed.plan.resident);
     try streamed.keepScales();
@@ -1184,7 +1184,7 @@ test "expert stream: a streamed warm preloads every routed expert's kept scales,
 
     // 4. OOM sweep across every allocation in preloadKeptScales: zero double-frees, zero leaks, atomic rollback.
     var failing = std.testing.FailingAllocator.init(t.allocator, .{});
-    var oom_eng = try Engine.initWithOptions(failing.allocator(), path, geometry, streamed_budget, s, .{ .layout = .exl3_k4 });
+    var oom_eng = try Engine.initWithOptions(failing.allocator(), path, geometry, streamed_budget, s, .{ .layout = .trellis_k4 });
     defer oom_eng.deinit();
     try oom_eng.keepScales();
     var k: usize = 0;
@@ -1217,15 +1217,15 @@ test "awaitAsyncWarmCache charges load_clock.cache_ns without double-counting wa
     const load_clock = @import("load_clock.zig");
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
-    try writeGroupedExl3Fixture(tmp.dir);
+    try writeGroupedTrellisFixture(tmp.dir);
     var buf: [std.fs.max_path_bytes]u8 = undefined;
     const path = buf[0..try tmp.dir.realPath(t.io, &buf)];
 
-    const geometry: Geometry = .{ .layers = 3, .experts = 4, .hidden = 128, .intermediate = 128, .first_moe_layer = 1, .exl3_n = 48 };
+    const geometry: Geometry = .{ .layers = 3, .experts = 4, .hidden = 128, .intermediate = 128, .first_moe_layer = 1, .trellis_n = 48 };
     const s = mlx.engine.stream();
     defer _ = mlx.mlx_stream_free(s);
 
-    var full = try Engine.initWithOptions(t.allocator, path, geometry, 64 << 20, s, .{ .layout = .exl3_k4, .defer_resident_load = true });
+    var full = try Engine.initWithOptions(t.allocator, path, geometry, 64 << 20, s, .{ .layout = .trellis_k4, .defer_resident_load = true });
     const streamed_budget = full.plan.cache_bytes / 2;
     full.deinit();
 
@@ -1233,7 +1233,7 @@ test "awaitAsyncWarmCache charges load_clock.cache_ns without double-counting wa
     defer load_clock.shared().load = saved;
 
     // 1. awaitAsyncWarmCache charges load_clock.cache_ns when joining an active async warm task.
-    var eng1 = try Engine.initWithOptions(t.allocator, path, geometry, streamed_budget, s, .{ .layout = .exl3_k4 });
+    var eng1 = try Engine.initWithOptions(t.allocator, path, geometry, streamed_budget, s, .{ .layout = .trellis_k4 });
     defer eng1.deinit();
     load_clock.begin();
     try eng1.startAsyncWarmCache();
@@ -1249,7 +1249,7 @@ test "awaitAsyncWarmCache charges load_clock.cache_ns without double-counting wa
     try t.expectEqual(@as(u64, 0), load_clock.shared().load.cache_ns);
 
     // 3. warmCache() itself uses the untimed join so callers wrapping warmCache() in load_clock.cacheDone do not double-count.
-    var eng2 = try Engine.initWithOptions(t.allocator, path, geometry, streamed_budget, s, .{ .layout = .exl3_k4 });
+    var eng2 = try Engine.initWithOptions(t.allocator, path, geometry, streamed_budget, s, .{ .layout = .trellis_k4 });
     defer eng2.deinit();
     load_clock.begin();
     try eng2.startAsyncWarmCache();
@@ -1285,20 +1285,20 @@ const OneSlotPools = struct {
         const t = std.testing;
         self.tmp = t.tmpDir(.{});
         errdefer self.tmp.cleanup();
-        try writeGroupedExl3Fixture(self.tmp.dir);
+        try writeGroupedTrellisFixture(self.tmp.dir);
         var buf: [std.fs.max_path_bytes]u8 = undefined;
         const path = buf[0..try self.tmp.dir.realPath(t.io, &buf)];
         self.source_file = try self.tmp.dir.readFileAlloc(t.io, "grouped.safetensors", t.allocator, .limited(1 << 20));
         errdefer t.allocator.free(self.source_file);
-        const geometry: Geometry = .{ .layers = 3, .experts = 4, .hidden = 128, .intermediate = 128, .first_moe_layer = 1, .exl3_n = 48 };
+        const geometry: Geometry = .{ .layers = 3, .experts = 4, .hidden = 128, .intermediate = 128, .first_moe_layer = 1, .trellis_n = 48 };
         self.s = mlx.engine.stream();
         errdefer _ = mlx.mlx_stream_free(self.s);
         const whole = blk: {
-            var resident = try Engine.initWithOptions(t.allocator, path, geometry, 64 << 20, self.s, .{ .layout = .exl3_k4, .defer_resident_load = true });
+            var resident = try Engine.initWithOptions(t.allocator, path, geometry, 64 << 20, self.s, .{ .layout = .trellis_k4, .defer_resident_load = true });
             defer resident.deinit();
             break :blk resident.plan.cache_bytes;
         };
-        self.eng = try Engine.initWithOptions(allocator, path, geometry, whole / 2, self.s, .{ .layout = .exl3_k4 });
+        self.eng = try Engine.initWithOptions(allocator, path, geometry, whole / 2, self.s, .{ .layout = .trellis_k4 });
         errdefer self.eng.deinit();
         for ([_]u16{ 1, 2 }) |li| {
             const gl = self.eng.layers[li].grouped.?;
@@ -1325,7 +1325,7 @@ test "expert stream: multi-rate-group routeMayOverflow reads only active caches,
     {
         var tmp = t.tmpDir(.{});
         defer tmp.cleanup();
-        try writeGroupedExl3Fixture(tmp.dir);
+        try writeGroupedTrellisFixture(tmp.dir);
         var buf: [std.fs.max_path_bytes]u8 = undefined;
         const path = buf[0..try tmp.dir.realPath(t.io, &buf)];
         const s = mlx.engine.stream();
@@ -1336,15 +1336,15 @@ test "expert stream: multi-rate-group routeMayOverflow reads only active caches,
             .hidden = 128,
             .intermediate = 128,
             .first_moe_layer = 1,
-            .exl3_n = 48,
+            .trellis_n = 48,
             .union_within_cache = true,
         };
         const whole = blk: {
-            var resident = try Engine.initWithOptions(t.allocator, path, geometry, 64 << 20, s, .{ .layout = .exl3_k4, .defer_resident_load = true });
+            var resident = try Engine.initWithOptions(t.allocator, path, geometry, 64 << 20, s, .{ .layout = .trellis_k4, .defer_resident_load = true });
             defer resident.deinit();
             break :blk resident.plan.cache_bytes;
         };
-        var eng = try Engine.initWithOptions(t.allocator, path, geometry, whole / 2, s, .{ .layout = .exl3_k4 });
+        var eng = try Engine.initWithOptions(t.allocator, path, geometry, whole / 2, s, .{ .layout = .trellis_k4 });
         defer eng.deinit();
 
         try t.expectEqual(@as(usize, 0), eng.grouped_union.len);
@@ -2140,7 +2140,7 @@ test "expert stream: unranked warmCache and probeReadRate fit within rate-group 
     const t = std.testing;
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
-    try writeGroupedExl3FixtureWith(tmp.dir, 4);
+    try writeGroupedTrellisFixtureWith(tmp.dir, 4);
     var buf: [std.fs.max_path_bytes]u8 = undefined;
     const path = buf[0..try tmp.dir.realPath(t.io, &buf)];
     const source_file = try tmp.dir.readFileAlloc(t.io, "grouped.safetensors", t.allocator, .limited(2 << 20));
@@ -2154,11 +2154,11 @@ test "expert stream: unranked warmCache and probeReadRate fit within rate-group 
         .hidden = 128,
         .intermediate = 128,
         .first_moe_layer = 1,
-        .exl3_n = 48,
+        .trellis_n = 48,
         .union_within_cache = true,
     };
     const whole = blk: {
-        var resident = try Engine.initWithOptions(t.allocator, path, geometry, 64 << 20, s, .{ .layout = .exl3_k4, .defer_resident_load = true });
+        var resident = try Engine.initWithOptions(t.allocator, path, geometry, 64 << 20, s, .{ .layout = .trellis_k4, .defer_resident_load = true });
         defer resident.deinit();
         break :blk resident.plan.cache_bytes;
     };
@@ -2166,7 +2166,7 @@ test "expert stream: unranked warmCache and probeReadRate fit within rate-group 
 
     // 1. Bulk warm path (sync warmCache + probeReadRate before warm): warm_count (3) > gl.slots[0] (2) and probe width (8) > gl.slots[g].
     {
-        var eng = try Engine.initWithOptions(t.allocator, path, geometry, streamed_budget, s, .{ .layout = .exl3_k4 });
+        var eng = try Engine.initWithOptions(t.allocator, path, geometry, streamed_budget, s, .{ .layout = .trellis_k4 });
         defer eng.deinit();
         try t.expect(eng.warm_usage == null);
         try t.expect(eng.canBulkFillGrouped());
@@ -2203,7 +2203,7 @@ test "expert stream: unranked warmCache and probeReadRate fit within rate-group 
 
     // 2. Async bulk warm path (startAsyncWarmCache + warmCache).
     {
-        var eng = try Engine.initWithOptions(t.allocator, path, geometry, streamed_budget, s, .{ .layout = .exl3_k4 });
+        var eng = try Engine.initWithOptions(t.allocator, path, geometry, streamed_budget, s, .{ .layout = .trellis_k4 });
         defer eng.deinit();
         try eng.startAsyncWarmCache();
         try eng.warmCache();
@@ -2213,7 +2213,7 @@ test "expert stream: unranked warmCache and probeReadRate fit within rate-group 
 
     // 3. Per-layer warmCache fallback loop (canBulkFillGrouped() == false via tile_major on a non-pair-major fixture).
     {
-        var eng = try Engine.initWithOptions(t.allocator, path, geometry, streamed_budget, s, .{ .layout = .exl3_k4, .tile_major = true });
+        var eng = try Engine.initWithOptions(t.allocator, path, geometry, streamed_budget, s, .{ .layout = .trellis_k4, .tile_major = true });
         defer eng.deinit();
         try t.expect(!eng.canBulkFillGrouped());
         try eng.warmCache();
@@ -2231,7 +2231,7 @@ test "expert stream: warm_cache_only clamps uncached picks per rate group with z
     const t = std.testing;
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
-    try writeGroupedExl3FixtureWith(tmp.dir, 4);
+    try writeGroupedTrellisFixtureWith(tmp.dir, 4);
     var buf: [std.fs.max_path_bytes]u8 = undefined;
     const path = buf[0..try tmp.dir.realPath(t.io, &buf)];
     const source_file = try tmp.dir.readFileAlloc(t.io, "grouped.safetensors", t.allocator, .limited(2 << 20));
@@ -2245,11 +2245,11 @@ test "expert stream: warm_cache_only clamps uncached picks per rate group with z
         .hidden = 128,
         .intermediate = 128,
         .first_moe_layer = 1,
-        .exl3_n = 48,
+        .trellis_n = 48,
         .union_within_cache = true,
     };
     const whole = blk: {
-        var resident = try Engine.initWithOptions(t.allocator, path, geometry, 64 << 20, s, .{ .layout = .exl3_k4, .defer_resident_load = true });
+        var resident = try Engine.initWithOptions(t.allocator, path, geometry, 64 << 20, s, .{ .layout = .trellis_k4, .defer_resident_load = true });
         defer resident.deinit();
         break :blk resident.plan.cache_bytes;
     };
@@ -2257,7 +2257,7 @@ test "expert stream: warm_cache_only clamps uncached picks per rate group with z
 
     // 1. Grouped union_within_cache engine: clamping keeps every pick inside its rate-group pool with 0 SSD reads.
     {
-        var eng = try Engine.initWithOptions(t.allocator, path, geometry, streamed_budget, s, .{ .layout = .exl3_k4 });
+        var eng = try Engine.initWithOptions(t.allocator, path, geometry, streamed_budget, s, .{ .layout = .trellis_k4 });
         defer eng.deinit();
         try eng.warmCache();
 
@@ -2325,7 +2325,7 @@ test "expert stream: warm_cache_only clamps uncached picks per rate group with z
     {
         var geo_union = geometry;
         geo_union.union_within_cache = false;
-        var eng = try Engine.initWithOptions(t.allocator, path, geo_union, streamed_budget, s, .{ .layout = .exl3_k4 });
+        var eng = try Engine.initWithOptions(t.allocator, path, geo_union, streamed_budget, s, .{ .layout = .trellis_k4 });
         defer eng.deinit();
         try eng.warmCache();
 
@@ -2365,7 +2365,7 @@ test "expert stream: warm_cache_only clamps uncached picks per rate group with z
 
     // 3. Unwarmed (empty) cache under warm_cache_only falls back cleanly to normal fill without panic.
     {
-        var eng = try Engine.initWithOptions(t.allocator, path, geometry, streamed_budget, s, .{ .layout = .exl3_k4 });
+        var eng = try Engine.initWithOptions(t.allocator, path, geometry, streamed_budget, s, .{ .layout = .trellis_k4 });
         defer eng.deinit();
         eng.setWarmCacheOnly(true);
         defer eng.setWarmCacheOnly(false);
@@ -2408,7 +2408,7 @@ test "expert stream: FillWaitHook bypasses when idle and yields hosted ticks dur
     try mlx.requireGpu();
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
-    try writeGroupedExl3FixtureWith(tmp.dir, 4);
+    try writeGroupedTrellisFixtureWith(tmp.dir, 4);
     var buf: [std.fs.max_path_bytes]u8 = undefined;
     const path = buf[0..try tmp.dir.realPath(t.io, &buf)];
     const source_file = try tmp.dir.readFileAlloc(t.io, "grouped.safetensors", t.allocator, .limited(2 << 20));
@@ -2427,15 +2427,15 @@ test "expert stream: FillWaitHook bypasses when idle and yields hosted ticks dur
         .hidden = 128,
         .intermediate = 128,
         .first_moe_layer = 1,
-        .exl3_n = 48,
+        .trellis_n = 48,
         .union_within_cache = true,
     };
     const whole = blk: {
-        var resident = try Engine.initWithOptions(t.allocator, path, geometry, 64 << 20, s, .{ .layout = .exl3_k4, .defer_resident_load = true });
+        var resident = try Engine.initWithOptions(t.allocator, path, geometry, 64 << 20, s, .{ .layout = .trellis_k4, .defer_resident_load = true });
         defer resident.deinit();
         break :blk resident.plan.cache_bytes;
     };
-    var eng = try Engine.initWithOptions(t.allocator, path, geometry, whole / 2, s, .{ .layout = .exl3_k4 });
+    var eng = try Engine.initWithOptions(t.allocator, path, geometry, whole / 2, s, .{ .layout = .trellis_k4 });
     defer eng.deinit();
 
     // Mount a tiny shared wide arena so `core.beginWide()` is suspendable during fill waits.
@@ -2513,13 +2513,13 @@ test "expert stream: FillWaitHook bypasses when idle and yields hosted ticks dur
             if (!core.isSuspended()) self.saw_suspended = false;
             if (activeFillWaitHook() != null) self.saw_hook_cleared = false;
             // Opening a fresh GemmScope inside hosted tick succeeds only because suspended GemmScope was detached!
-            if (sushi_exl3.linear.GemmScope.begin()) |gs| {
+            if (sushi_trellis.linear.GemmScope.begin()) |gs| {
                 gs.end();
             } else |_| {
                 self.saw_gemm_detached = false;
             }
             // Mutate decode params inside hosted tick; outer decode params must be restored on resume.
-            sushi_exl3.kernels.setDecodeParams(.{ .codebook = .pair1, .window = .w16 });
+            sushi_trellis.kernels.setDecodeParams(.{ .codebook = .pair1, .window = .w16 });
             self.ticks += 1;
             if (self.ticks >= self.max_ticks) gate_release.store(true, .release);
             if (tick_sleep_ms > 0) {
@@ -2551,15 +2551,15 @@ test "expert stream: FillWaitHook bypasses when idle and yields hosted ticks dur
     });
     defer guard.end();
 
-    const outer_decode: @TypeOf(sushi_exl3.kernels.activeDecode()) = .{ .codebook = .alpha, .window = .w15 };
-    sushi_exl3.kernels.setDecodeParams(outer_decode);
-    defer sushi_exl3.kernels.setDecodeParams(.mul1);
+    const outer_decode: @TypeOf(sushi_trellis.kernels.activeDecode()) = .{ .codebook = .alpha, .window = .w15 };
+    sushi_trellis.kernels.setDecodeParams(outer_decode);
+    defer sushi_trellis.kernels.setDecodeParams(.mul1);
 
     eng.beginForward();
     try core.beginWide();
     {
         defer core.abortWide();
-        const outer_gs = try sushi_exl3.linear.GemmScope.begin();
+        const outer_gs = try sushi_trellis.linear.GemmScope.begin();
         defer outer_gs.end();
         // Evict/miss experts 2, 3 on layer 1 to force an SSD fill through `runFill`.
         var prep = try eng.prepareHost(1, &.{ 2, 3 });
@@ -2567,7 +2567,7 @@ test "expert stream: FillWaitHook bypasses when idle and yields hosted ticks dur
         // Verify suspended context, GemmScope, decode params, and hook are restored intact.
         try t.expect(!core.isSuspended());
         try t.expect(activeFillWaitHook() != null);
-        try t.expectEqual(outer_decode, sushi_exl3.kernels.activeDecode());
+        try t.expectEqual(outer_decode, sushi_trellis.kernels.activeDecode());
     }
     eng.finishForward(4);
 
@@ -3054,14 +3054,14 @@ test "expert stream: loop visit_layers allotment promotes core layer to per-laye
     const io = t.io;
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
-    try writeGroupedExl3FixtureWith(tmp.dir, 4);
+    try writeGroupedTrellisFixtureWith(tmp.dir, 4);
     var path_buf: [std.fs.max_path_bytes]u8 = undefined;
     const path = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
 
     const s = mlx.gpuStream();
-    const geometry: Geometry = .{ .layers = 3, .experts = 8, .hidden = 128, .intermediate = 128, .first_moe_layer = 1, .exl3_n = 48 };
+    const geometry: Geometry = .{ .layers = 3, .experts = 8, .hidden = 128, .intermediate = 128, .first_moe_layer = 1, .trellis_n = 48 };
     const resident_bytes = blk: {
-        var full = try Engine.initWithOptions(t.allocator, path, geometry, 64 << 20, s, .{ .layout = .exl3_k4, .defer_resident_load = true });
+        var full = try Engine.initWithOptions(t.allocator, path, geometry, 64 << 20, s, .{ .layout = .trellis_k4, .defer_resident_load = true });
         defer full.deinit();
         try t.expect(full.plan.resident);
         break :blk full.plan.cache_bytes;
@@ -3070,7 +3070,7 @@ test "expert stream: loop visit_layers allotment promotes core layer to per-laye
 
     // 1. Non-loop (`visit_layers == null`): uniform split keeps both active layers partial and non-resident.
     {
-        var non_loop = try Engine.initWithOptions(t.allocator, path, geometry, streamed_budget, s, .{ .layout = .exl3_k4 });
+        var non_loop = try Engine.initWithOptions(t.allocator, path, geometry, streamed_budget, s, .{ .layout = .trellis_k4 });
         defer non_loop.deinit();
         try t.expect(!non_loop.plan.resident);
         try t.expect(!non_loop.layerFitsAll(1));
@@ -3087,7 +3087,7 @@ test "expert stream: loop visit_layers allotment promotes core layer to per-laye
     for ([_]bool{ false, true }) |use_async| {
         const leaks0 = slabs_mod.shared().slab_release_timeouts.load(.monotonic);
         var eng = try Engine.initWithOptions(t.allocator, path, geometry, streamed_budget, s, .{
-            .layout = .exl3_k4,
+            .layout = .trellis_k4,
             .visit_layers = &visit_sched,
         });
         defer {
@@ -3144,24 +3144,24 @@ test "expert stream: non-loop profiled allotment includes padBytes and triggers 
     const t = std.testing;
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
-    try writeGroupedExl3Fixture(tmp.dir);
+    try writeGroupedTrellisFixture(tmp.dir);
     try tmp.dir.writeFile(t.io, .{
         .sub_path = plan_mod.cache_profile_file,
         .data = "{\"version\":1,\"layers\":[[1000,1000,1000,1000,0],[10,1,0,0,0]]}",
     });
     var buf: [std.fs.max_path_bytes]u8 = undefined;
     const path = buf[0..try tmp.dir.realPath(t.io, &buf)];
-    const geometry: Geometry = .{ .layers = 3, .experts = 4, .hidden = 128, .intermediate = 128, .first_moe_layer = 1, .exl3_n = 48 };
+    const geometry: Geometry = .{ .layers = 3, .experts = 4, .hidden = 128, .intermediate = 128, .first_moe_layer = 1, .trellis_n = 48 };
     const s = mlx.engine.stream();
     defer _ = mlx.mlx_stream_free(s);
 
-    var full = try Engine.initWithOptions(t.allocator, path, geometry, 64 << 20, s, .{ .layout = .exl3_k4, .defer_resident_load = true });
+    var full = try Engine.initWithOptions(t.allocator, path, geometry, 64 << 20, s, .{ .layout = .trellis_k4, .defer_resident_load = true });
     const full_bytes = full.plan.cache_bytes;
     full.deinit();
 
     // 75% streamed budget with visit_layers = null (non-loop): skewed profile promotes layer 1 to 100% resident.
     const streamed_budget = full_bytes * 3 / 4;
-    var eng = try Engine.initWithOptions(t.allocator, path, geometry, streamed_budget, s, .{ .layout = .exl3_k4 });
+    var eng = try Engine.initWithOptions(t.allocator, path, geometry, streamed_budget, s, .{ .layout = .trellis_k4 });
     defer eng.deinit();
     try t.expect(!eng.plan.resident);
     try t.expect(eng.layerFitsAll(1));
@@ -3516,17 +3516,17 @@ test "expert stream: resident ensureUnionFrom initializes union_ragged below bor
     const t = std.testing;
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
-    try writeGroupedExl3Fixture(tmp.dir);
+    try writeGroupedTrellisFixture(tmp.dir);
     var buf: [std.fs.max_path_bytes]u8 = undefined;
     const path = buf[0..try tmp.dir.realPath(t.io, &buf)];
 
-    const geometry: Geometry = .{ .layers = 3, .experts = 4, .hidden = 128, .intermediate = 128, .first_moe_layer = 1, .exl3_n = 48 };
+    const geometry: Geometry = .{ .layers = 3, .experts = 4, .hidden = 128, .intermediate = 128, .first_moe_layer = 1, .trellis_n = 48 };
     const s = mlx.engine.stream();
     defer _ = mlx.mlx_stream_free(s);
 
     // 1. Default borrow_from (maxInt(u16)) on a resident engine: borrowing layer 1 must build layer 1's union_ragged.
     {
-        var eng = try Engine.initWithOptions(t.allocator, path, geometry, 64 << 20, s, .{ .layout = .exl3_k4 });
+        var eng = try Engine.initWithOptions(t.allocator, path, geometry, 64 << 20, s, .{ .layout = .trellis_k4 });
         defer eng.deinit();
         try t.expect(eng.plan.resident);
         try t.expectEqual(std.math.maxInt(u16), eng.borrow_from);
@@ -3546,7 +3546,7 @@ test "expert stream: resident ensureUnionFrom initializes union_ragged below bor
     // 2. Borrow layer 2 first (building union_ragged only for [2..)), check prepareDry(1, ..., true) refuses
     //    uninitialized union_ragged, then borrow layer 1 (expanding downward) and verify layer 1 works cleanly.
     {
-        var eng = try Engine.initWithOptions(t.allocator, path, geometry, 64 << 20, s, .{ .layout = .exl3_k4 });
+        var eng = try Engine.initWithOptions(t.allocator, path, geometry, 64 << 20, s, .{ .layout = .trellis_k4 });
         defer eng.deinit();
         eng.borrow_from = 2;
 

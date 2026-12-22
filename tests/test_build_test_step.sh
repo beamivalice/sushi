@@ -48,8 +48,8 @@ else
     ran=$(cut -f2 "$TMP/skip-host.log" | sort -u | tr '\n' ' ')
     echo "  FAIL: test-host -Dtest-skip-step=test-host still ran: $ran"; FAIL=$((FAIL + 1))
   fi
-  if grep -q "compile test test-exl3-policy-host" "$TMP/out"; then
-    echo "  FAIL: test-host -Dtest-skip-step=test-host compiled test-exl3-policy-host"; FAIL=$((FAIL + 1))
+  if grep -q "compile test test-trellis-policy-host" "$TMP/out"; then
+    echo "  FAIL: test-host -Dtest-skip-step=test-host compiled test-trellis-policy-host"; FAIL=$((FAIL + 1))
   fi
 fi
 
@@ -66,8 +66,8 @@ need = [
     "test-qwen-core", "test-qwen-shared", "test-qwen-qsa",
     "test-kernels-core", "test-kernels-stock", "test-kernels-nax",
     "test-kernels-route",
-    "test-exl3-experts-kernels", "test-exl3-experts-kernels-nax",
-    "test-exl3-experts-groups", "test-exl3-experts-groups-rows",
+    "test-trellis-experts-kernels", "test-trellis-experts-kernels-nax",
+    "test-trellis-experts-groups", "test-trellis-experts-groups-rows",
     "cooler-requests-fault-spec", "cooler-requests-fault-rows",
     "cooler-load-fault-mlx", "cooler-load-fault-pool",
 ]
@@ -84,8 +84,8 @@ yes_mlib = ["test-server", "test-encoder", "cooler-load", "test-deepseek-core", 
             "test-qwen-core", "test-qwen-shared", "test-qwen-qsa",
             "test-kernels-core", "test-kernels-stock", "test-kernels-nax",
             "test-kernels-route",
-            "test-exl3-experts-kernels", "test-exl3-experts-kernels-nax",
-            "test-exl3-experts-groups", "test-exl3-experts-groups-rows", "test-exl3-trunk", "test-exl3-format"]
+            "test-trellis-experts-kernels", "test-trellis-experts-kernels-nax",
+            "test-trellis-experts-groups", "test-trellis-experts-groups-rows", "test-trellis-trunk", "test-trellis-format"]
 bad_yes = [s for s in yes_mlib if plan[s].get("metallib") is not True]
 if bad_yes:
     print(f"  FAIL: expected metallib=true for {bad_yes}")
@@ -114,9 +114,9 @@ for args in \
   "-Dmodel=step5 -Dtest-step=test-step5" \
   "-Dmodel=mistral5 -Dtest-step=test-mistral5" \
   "-Dtest-step=test-kernels" \
-  "-Dmodel=exl3 -Dtest-step=test-exl3-experts" \
-  "-Dmodel=exl3 -Dtest-step=test-exl3-experts-kernels" \
-  "-Dmodel=exl3 -Dtest-step=test-exl3-experts-groups" \
+  "-Dmodel=trellis -Dtest-step=test-trellis-experts" \
+  "-Dmodel=trellis -Dtest-step=test-trellis-experts-kernels" \
+  "-Dmodel=trellis -Dtest-step=test-trellis-experts-groups" \
   "-Dtest-step=test-cooler" \
   "-Dtest-step=test-cooler-requests" \
   "-Dtest-step=cooler-requests-fault" \

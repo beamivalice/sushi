@@ -26,8 +26,8 @@ pub fn prepareStreamed(
 }
 
 /// True when the pack uses trellis trunk weights with EXL3 K=4 experts (exact verify-row parity).
-pub fn isExl3K4(config: *const model_mod.ModelConfig) bool {
-    return config.trunk_quant_rate != null and config.expert_layout == .exl3_k4;
+pub fn isTrellisK4(config: *const model_mod.ModelConfig) bool {
+    return config.trunk_quant_rate != null and config.expert_layout == .trellis_k4;
 }
 
 /// Reads `oracle.safetensors`'s int32 `"ids"` tensor on CPU (capped to `max_len` when set),

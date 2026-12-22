@@ -2,7 +2,7 @@
 //! the fold against the separate chain.
 const std = @import("std");
 const mlx = @import("../mlx.zig");
-const api = @import("sushi_exl3");
+const api = @import("sushi_trellis");
 const trunk_mod = @import("../trunk.zig");
 const trunk_stq = @import("../trunk_stq.zig");
 const Arr = mlx.mlx_array;
@@ -143,7 +143,7 @@ pub fn weights(ops: *Ops, a: std.mem.Allocator, rnd: std.Random, s: mlx.mlx_stre
 pub const Chain = union(enum) { bank: api.Bank, ragged: *const api.Ragged };
 
 /// Today's chain for the layer: the shared projections as `moeSharedDown` and `moeSharedGateLogit` run them, then the
-/// routed experts with the gated shared add as `moeExl3` runs them.
+/// routed experts with the gated shared add as `moeTrellis` runs them.
 pub fn separate(ops: *Ops, x: Arr, w: Weights, chain: Chain, ids: Arr, scores: Arr, dec: api.format.Decode) !Arr {
     if (w.trellis) |t| return t.separate(ops, x, chain, ids, scores, dec);
     if (w.shared_trellis) |t| return t.separate(ops, x, chain, ids, scores, dec);
@@ -753,7 +753,7 @@ fn layerOf(w: Weights, chain: Chain, dense_gate: bool) MoeMlpWeights {
         mw.shared_down_b = w.shared.down.biases;
     }
     switch (chain) {
-        .ragged => |rb| mw.exl3_ragged = rb.*,
+        .ragged => |rb| mw.trellis_ragged = rb.*,
         .bank => |b| {
             mw.switch_gate_w = b.gate.trellis;
             mw.switch_gate_s = b.gate.suh;
@@ -806,7 +806,7 @@ fn storedLayer(ops: *Ops, a: std.mem.Allocator, rnd: std.Random, s: mlx.mlx_stre
         else => unreachable,
     };
     const trunk_dec: ?api.format.Decode = if (c.trellis_bits != 0) api.format.Decode.tabled(.spec1, .w15) else null;
-    var cfg: ModelConfig = .{ .hidden_size = hidden, .trunk_quant = trunk_dec, .expert_layout = .exl3_k4 };
+    var cfg: ModelConfig = .{ .hidden_size = hidden, .trunk_quant = trunk_dec, .expert_layout = .trellis_k4 };
     var mw = layerOf(w, if (c.ragged) .{ .ragged = rb } else .{ .bank = bank }, c.dense_gate);
     try layer_weights.bindSharedGeometry(&mw, &cfg, s);
     var geo_only = mw;

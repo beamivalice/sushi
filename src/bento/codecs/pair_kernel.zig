@@ -4,7 +4,7 @@
 //! candidates (lowest candidate at the strict minimum) instead of storing back-pointers. Its codewords are
 //! `pair_search.Search.run`'s, byte for byte.
 const std = @import("std");
-const format = @import("sushi_exl3").format;
+const format = @import("sushi_trellis").format;
 const pair_search = @import("pair_search.zig");
 const expectError = @import("../core/test_expect.zig").expectError;
 

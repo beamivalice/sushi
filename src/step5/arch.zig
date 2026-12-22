@@ -99,11 +99,11 @@ fn joinsNoRows(config: *const @import("../model.zig").ModelConfig) bool {
     return step5_plan.joinedRows(config) <= 1;
 }
 
-/// Step-5 MTP-3 stays resident beside streamed experts in both `bf16_split` and STQ (`exl3_k4`) packs.
+/// Step-5 MTP-3 stays resident beside streamed experts in both `bf16_split` and STQ (`trellis_k4`) packs.
 pub const streamed_mtp_head = struct {
     pub const phrase = "a Step-5 pack that ships MTP";
     pub fn supported(layout: @import("../expert_quant.zig").Layout) bool {
-        return layout == .bf16_split or layout == .exl3_k4;
+        return layout == .bf16_split or layout == .trellis_k4;
     }
 };
 
@@ -118,7 +118,7 @@ pub const serveDefaults = config_file.Config.serveDefaults;
 
 pub fn parseConfig(config: anytype, root: std.json.ObjectMap, cfg_obj: std.json.ObjectMap) !void {
     try config_file.parseFamily(config, root, cfg_obj);
-    if (root.get("trunk_quant")) |b| config.trunk_quant_rate = (try @import("sushi_exl3").parseQuantBlock(b)).rate;
+    if (root.get("trunk_quant")) |b| config.trunk_quant_rate = (try @import("sushi_trellis").parseQuantBlock(b)).rate;
 }
 
 pub fn releaseOwn() !OwnConfig {
@@ -581,8 +581,8 @@ pub const cache_bias_scale: @import("../model_settings.zig").CacheBiasScale = .{
 pub fn expertStream(config: *const Config) admission.ExpertStreamTraits {
     return .{
         .prefetch = true,
-        .stq_experts = config.expert_layout == .exl3_k4,
-        .tile_major = config.expert_layout == .exl3_k4,
+        .stq_experts = config.expert_layout == .trellis_k4,
+        .tile_major = config.expert_layout == .trellis_k4,
         .cache_bias = true,
     };
 }

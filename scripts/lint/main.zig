@@ -75,7 +75,7 @@ const rules = .{
     @import("expert_stream_leaf_import.zig"),
     @import("kv_offload_leaf_import.zig"),
     @import("qwen4_forward_leaf_import.zig"),
-    @import("exl3_layer_import.zig"),
+    @import("trellis_layer_import.zig"),
     @import("bills_leaf_import.zig"),
     @import("model_load_leaf_import.zig"),
     @import("server_ingress_layer.zig"),

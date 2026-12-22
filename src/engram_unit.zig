@@ -7,7 +7,7 @@
 //! all other units.
 pub const sushi_unit = .engram;
 
-// What `sushi_exl3` (via `expert_io.zig`) and `module_root` read from this unit root.
+// What `sushi_trellis` (via `expert_io.zig`) and `module_root` read from this unit root.
 pub const mlx = @import("mlx.zig");
 pub const io_util = @import("io_util.zig");
 pub const log = @import("log.zig");

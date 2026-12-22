@@ -105,7 +105,7 @@ pub fn expertBillFromCatalog(allocator: std.mem.Allocator, catalog: *const Check
             const b = try quant.mxfp4W12BillFromCatalog(allocator, catalog, geometry, layout);
             return .{ .expert_bytes = b.expert_bytes, .shape = b.shape };
         },
-        .bf16_split, .bf16_individual, .fp8_individual, .quantized_split, .mxfp4_split, .mxfp4_individual, .mxfp4_w123, .exl3_k4 => {
+        .bf16_split, .bf16_individual, .fp8_individual, .quantized_split, .mxfp4_split, .mxfp4_individual, .mxfp4_w123, .trellis_k4 => {
             var store = try quant.QuantStore.openForLayoutFromCatalogWithMode(allocator, catalog, geometry, layout, false);
             defer store.deinit();
             return .{ .expert_bytes = store.expertBytes(), .shape = store.shape() };
@@ -126,7 +126,7 @@ pub fn expertBillFor(allocator: std.mem.Allocator, model_dir: []const u8, geomet
             defer cat.deinit();
             return expertBillFromCatalog(allocator, &cat, geometry, layout);
         },
-        .bf16_split, .bf16_individual, .fp8_individual, .quantized_split, .mxfp4_split, .mxfp4_individual, .mxfp4_w123, .exl3_k4 => {
+        .bf16_split, .bf16_individual, .fp8_individual, .quantized_split, .mxfp4_split, .mxfp4_individual, .mxfp4_w123, .trellis_k4 => {
             if (CheckpointCatalog.currentFor(model_dir)) |cat| {
                 return expertBillFromCatalog(allocator, cat, geometry, layout);
             }
@@ -137,12 +137,12 @@ pub fn expertBillFor(allocator: std.mem.Allocator, model_dir: []const u8, geomet
     }
 }
 
-pub fn exl3ExpertBytes(geometry: Geometry) !u64 {
+pub fn trellisExpertBytes(geometry: Geometry) !u64 {
     const h: u64 = geometry.hidden;
     const i: u64 = geometry.intermediate;
     if (h == 0 or i == 0 or h % 16 != 0 or i % 16 != 0) return error.InvalidExpertGeometry;
-    if (quant.expert_exl3.kFromPackedDim(geometry.exl3_n) == null) return error.InvalidExpertGeometry;
-    const tile_words: u64 = geometry.exl3_n;
+    if (quant.expert_trellis.kFromPackedDim(geometry.trellis_n) == null) return error.InvalidExpertGeometry;
+    const tile_words: u64 = geometry.trellis_n;
     const gate_up = (h / 16) * (i / 16) * tile_words * 2 + h * 2 + i * 2;
     const down = (i / 16) * (h / 16) * tile_words * 2 + i * 2 + h * 2;
     const both = std.math.mul(u64, gate_up, 2) catch return error.InvalidExpertGeometry;
@@ -765,13 +765,13 @@ test "exl3 expert bytes bill the pack's own halfwords per tile" {
     const h: u64 = 2560;
     const i: u64 = 640;
     for ([_]u32{ 16, 24, 32, 36, 40, 48, 64, 80, 104, 128 }) |n| {
-        const b = try exl3ExpertBytes(.{ .layers = 48, .experts = 512, .hidden = h, .intermediate = i, .exl3_n = n });
+        const b = try trellisExpertBytes(.{ .layers = 48, .experts = 512, .hidden = h, .intermediate = i, .trellis_n = n });
         const tile: u64 = n;
         const gate_up = (h / 16) * (i / 16) * tile * 2 + h * 2 + i * 2;
         const down = (i / 16) * (h / 16) * tile * 2 + i * 2 + h * 2;
         try t.expectEqual(gate_up * 2 + down, b);
     }
-    try expectError(error.InvalidExpertGeometry, exl3ExpertBytes(.{ .layers = 48, .experts = 512, .hidden = h, .intermediate = i, .exl3_n = 41 }));
+    try expectError(error.InvalidExpertGeometry, trellisExpertBytes(.{ .layers = 48, .experts = 512, .hidden = h, .intermediate = i, .trellis_n = 41 }));
 }
 
 test "exl3 expert bytes at the MiMo K2.5 geometry size the resident admission" {
@@ -782,9 +782,9 @@ test "exl3 expert bytes at the MiMo K2.5 geometry size the resident admission" {
         .hidden = 4096,
         .intermediate = 2048,
         .first_moe_layer = 1,
-        .exl3_n = 40,
+        .trellis_n = 40,
     };
-    const per_expert = try exl3ExpertBytes(geometry);
+    const per_expert = try trellisExpertBytes(geometry);
     try t.expectEqual(@as(u64, 7_901_184), per_expert);
     const routed_layers: u64 = geometry.layers - geometry.first_moe_layer;
     try t.expectEqual(@as(u64, 95_067_045_888), per_expert * geometry.experts * routed_layers);
@@ -975,7 +975,7 @@ test "expert stream: under streaming an MTP on by flag refuses, a settings mtp i
 
 test "exl3 Sushi CPU expert bytes at K1 and K8 include all three scale pairs" {
     for ([_]u32{ 16, 128 }) |n| {
-        const got = try exl3ExpertBytes(.{ .layers = 48, .experts = 256, .hidden = 4096, .intermediate = 2048, .exl3_n = n });
+        const got = try trellisExpertBytes(.{ .layers = 48, .experts = 256, .hidden = 4096, .intermediate = 2048, .trellis_n = n });
         const packed_bytes: u64 = if (n == 16) 3 * 1048576 else 3 * 8388608;
         try std.testing.expectEqual(packed_bytes + 3 * (4096 + 2048) * 2, got);
     }

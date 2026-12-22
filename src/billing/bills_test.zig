@@ -81,7 +81,7 @@ test "Sushi quant memory rejects an oversized context with an exact maximum at K
     launch_state.shared().configured_mtp = false;
     settings_resolve.shared().launch = .{ .prefill_chunk_max = 2048, .prefill_chunk_min = 2048 };
     var cfg = fixtures.qwen4RequestTestConfig();
-    cfg.expert_layout = .exl3_k4;
+    cfg.expert_layout = .trellis_k4;
     const budget = bills_ledger.sushiContextBytesAt(&cfg, 128000, 8).bytes;
     const bill = bills.loadServingBill(&cfg, budget).?;
     try std.testing.expectEqual(@as(u64, 8), bill.kv_bits);
@@ -107,7 +107,7 @@ test "Sushi quant memory rejects an oversized context with an exact maximum at K
     try std.testing.expectEqual(@as(u64, 8), bills.loadServingBill(&cfg, budget).?.kv_bits);
     cfg.expert_layout = .mxfp4_individual;
     try std.testing.expectEqual(@as(?@import("../scheduler/services.zig").LoadServingBill, null), bills.loadServingBill(&cfg, budget));
-    cfg.expert_layout = .exl3_k4;
+    cfg.expert_layout = .trellis_k4;
     cfg.expert_streaming = true;
     try std.testing.expectEqual(@as(?@import("../scheduler/services.zig").LoadServingBill, null), bills.loadServingBill(&cfg, budget));
 }
@@ -815,7 +815,7 @@ test "the 64 GB Sushi-STQ-2.75bpw recipe's bills at both GDN widths: 250000 cont
     const mb: u64 = 1024 * 1024;
     var cfg = try model_parse.parseConfigFromJson(t.allocator, @embedFile("../fixtures/model-configs/qwen4_exp.json"));
     defer cfg.deinit(t.allocator);
-    cfg.expert_layout = .exl3_k4;
+    cfg.expert_layout = .trellis_k4;
     const saved_head = trunk.Trunk.mtpHeadKvQuantFlag().*;
     defer trunk.Trunk.mtpHeadKvQuantFlag().* = saved_head;
     trunk.Trunk.mtpHeadKvQuantFlag().* = true;
@@ -1204,7 +1204,7 @@ test "bill pin: loadServingBill" {
     }, .{ 7, 2 }, struct {
         fn run(c: *const fixtures.PinCfg, g: *fixtures.PinGot) void {
             var exl3 = c.*;
-            exl3.expert_layout = .exl3_k4;
+            exl3.expert_layout = .trellis_k4;
             for ([_]*const fixtures.PinCfg{ c, &exl3 }) |cfg| {
                 const bill = bills.loadServingBill(cfg, 40 * fixtures.pin_gib);
                 g.add(bill != null);
@@ -1493,7 +1493,7 @@ test "bill: a checkpoint's pooled-bank copy is priced at any row count the max-c
 test "bill: commitTrimBytesForHold prices MTP head QSA serially with trunk QSA handoff" {
     if (!fixtures.archBuilt("qwen4")) return error.SkipZigTest;
     var cfg = fixtures.qwen4ExpLive364kConfig();
-    cfg.expert_layout = .exl3_k4;
+    cfg.expert_layout = .trellis_k4;
     cfg.expert_quant_codebook = .spec1;
     cfg.trunk_quant = null;
     cfg.quant_bits = 0;
@@ -1674,7 +1674,7 @@ test "a memory refusal names a max_tokens and a maximum context its own request 
     const served_cfgs = [_]*const model_mod.ModelConfig{ &fx.qwen, &fx.dsv };
     for (served_cfgs) |cfg| {
         var c = cfg.*;
-        c.expert_layout = .exl3_k4;
+        c.expert_layout = .trellis_k4;
         const seq: u64 = 64;
         const asked: u32 = 90_000;
         const needed = bills_ledger.prefillNeededAtChunk(&c, seq, asked, 8, 1024, .{});
@@ -1700,7 +1700,7 @@ test "bill pin: requestContextRefusal" {
     }, .{ 7, 7 }, struct {
         fn run(c: *const fixtures.PinCfg, g: *fixtures.PinGot) void {
             var exl3 = c.*;
-            exl3.expert_layout = .exl3_k4;
+            exl3.expert_layout = .trellis_k4;
             const bill = bills.AdmissionBill{ .needed = 30 * fixtures.pin_gib, .available = 20 * fixtures.pin_gib, .reclaimable = fixtures.pin_gib, .chunk = 1024 };
             const r = bills.requestContextRefusal(&exl3, 90_000, 4096, trunk.KVQuantConfig.affine(8), bill, .{});
             g.add(r != null);
@@ -1815,7 +1815,7 @@ test "the Sushi resident bill prices affine, dense BF16, and trellis coarse rera
 test "on a Cooler load the coarse rerank head is billed as the pool holds it, each buffer at its size class" {
     if (!fixtures.archBuilt("qwen4")) return error.SkipZigTest;
     // The Qwen STQ head: its 227 MiB of 3-bit packed rows take a 232 MiB class.
-    var config = model_mod.ModelConfig{ .model_type = "qwen4_exp", .expert_layout = .exl3_k4, .expert_quant_codebook = .spec1 };
+    var config = model_mod.ModelConfig{ .model_type = "qwen4_exp", .expert_layout = .trellis_k4, .expert_quant_codebook = .spec1 };
     config.vocab_size = 248320;
     config.hidden_size = 2560;
     config.quant_bits = 8;
@@ -2039,7 +2039,7 @@ test "a request refusal offers a smaller pack only when the load found one, and 
     var fx = try fixtures.PinFx.init();
     defer fx.deinit();
     var c = fx.all()[0].*;
-    c.expert_layout = .exl3_k4;
+    c.expert_layout = .trellis_k4;
     for ([_]bool{ false, true }) |smaller| {
         c.smaller_pack = smaller;
         const bill = bills.creditedAdmissionBill(&c, 636 * mib, 635 * mib, 0, 0, 1024);

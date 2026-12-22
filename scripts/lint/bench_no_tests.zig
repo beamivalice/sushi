@@ -4,7 +4,7 @@
 //!
 //! Replaces the old `guardBenchFiles` substring scan in `build/deps_check.zig` with a real
 //! `std.zig.Ast` `.test_decl` check (catching unnamed `test {}`, identifier tests, tabs,
-//! nested container tests, and every `*ubench*` / `exl3_ubench/` / `build_roots.zon` bench
+//! nested container tests, and every `*ubench*` / `trellis_ubench/` / `build_roots.zon` bench
 //! file while ignoring comments and strings).
 const std = @import("std");
 const Ast = std.zig.Ast;
@@ -102,7 +102,7 @@ test "bench-no-tests catches named, unnamed, identifier, tabbed, and nested test
     try t.expectEqual(@as(usize, 1), try runCase("src/hy4flash/ubench.zig", "const S = struct { test \"nested\" {} };\n"));
     try t.expectEqual(@as(usize, 1), try runCase("src/step5/ubench.zig", "test \"step5\" {}\n"));
     try t.expectEqual(@as(usize, 1), try runCase("src/glm5/glm5_rows_ubench.zig", "test {}\n"));
-    try t.expectEqual(@as(usize, 1), try runCase("src/exl3_ubench/bench_util.zig", "test \"util\" {}\n"));
+    try t.expectEqual(@as(usize, 1), try runCase("src/trellis_ubench/bench_util.zig", "test \"util\" {}\n"));
 }
 
 test "bench-no-tests allows ubench_report, test files, regular files, and comments/strings in benches" {

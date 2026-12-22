@@ -1,7 +1,7 @@
 //! `sushi repack` against synthetic legacy packs generated here, and against a copy of the tiny STQ fixture.
 const std = @import("std");
 const testing = std.testing;
-const exl3 = @import("sushi_exl3");
+const exl3 = @import("sushi_trellis");
 const repack = @import("../repack.zig");
 const model_parse = @import("../model_parse.zig");
 const dsv41_source = @import("dsv41_source.zig");
@@ -482,7 +482,7 @@ test "repack: an interrupted run leaves a pack the loader refuses by name, and t
     var config = try model_parse.parseConfig(io(), testing.allocator, cut.path);
     defer config.deinit(testing.allocator);
     const refused = dsv41_source.validateTileOrder(io(), testing.allocator, cut.path, config.expert_tile_order, config.hidden_size, config.moe_intermediate_size);
-    try testing.expect(refused == error.Exl3TileOrderMixed or refused == error.Exl3TileOrderMismatch);
+    try testing.expect(refused == error.TrellisTileOrderMixed or refused == error.TrellisTileOrderMismatch);
 
     try testing.expectEqual(repack.Outcome.repacked, try repack.repackPack(testing.allocator, io(), cut.path, runOpts()));
     try expectRepacked(a, legacy, cut.path);
@@ -509,12 +509,12 @@ test "repack: every refusal is named and happens before a byte of the pack chang
     const a = arena.allocator();
     const cases = [_]Refusal{
         .{ .name = "other architecture", .fault = .{ .model_type = "qwen4_exp" }, .want = error.RepackArchitectureUnsupported },
-        .{ .name = "not stq", .fault = .{ .format = "exl3" }, .want = error.Exl3TileOrderUnsupported },
-        .{ .name = "unknown tile order", .fault = .{ .quant_extra = ", \"tile_order\": \"rowmajor\"" }, .want = error.Exl3TileOrderUnsupported },
-        .{ .name = "stamp codebook", .fault = .{ .stamp_codebook = "mcg" }, .want = error.Exl3ShardStampMismatch },
-        .{ .name = "stamp k wider", .fault = .{ .stamp_k = "8" }, .want = error.Exl3ShardStampMismatch },
-        .{ .name = "legacy shard stamps an order", .fault = .{ .legacy_stamp = true }, .want = error.Exl3ShardStampMismatch },
-        .{ .name = "shard mixes both names", .fault = .{ .mixed = true }, .want = error.Exl3TileOrderMixed },
+        .{ .name = "not stq", .fault = .{ .format = "exl3" }, .want = error.TrellisTileOrderUnsupported },
+        .{ .name = "unknown tile order", .fault = .{ .quant_extra = ", \"tile_order\": \"rowmajor\"" }, .want = error.TrellisTileOrderUnsupported },
+        .{ .name = "stamp codebook", .fault = .{ .stamp_codebook = "mcg" }, .want = error.TrellisShardStampMismatch },
+        .{ .name = "stamp k wider", .fault = .{ .stamp_k = "8" }, .want = error.TrellisShardStampMismatch },
+        .{ .name = "legacy shard stamps an order", .fault = .{ .legacy_stamp = true }, .want = error.TrellisShardStampMismatch },
+        .{ .name = "shard mixes both names", .fault = .{ .mixed = true }, .want = error.TrellisTileOrderMixed },
         .{ .name = "shard is a link", .fault = .{ .link = true }, .want = error.RepackShardIsLink },
     };
     for (cases) |c| {

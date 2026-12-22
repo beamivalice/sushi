@@ -12,8 +12,8 @@ pub const reason = "an engine's host maker can be refused; an unchecked empty ha
 
 const makers = [_][]const u8{ "mlx_array_new_data", "mlx_array_new_int", "mlx_array_new_float", "mlx_array_new_bool" };
 const checked_by = [_][]const u8{ "made", "put" };
-/// Code a Cooler load runs: the archs on the engine, the EXL3 module and the shared files at `src/` and `src/arch/`.
-const cooler_dirs = [_][]const u8{ "src/qwen4/", "src/dsv41/", "src/exl3/", "src/arch/" };
+/// Code a Cooler load runs: the archs on the engine, the Trellis module and the shared files at `src/` and `src/arch/`.
+const cooler_dirs = [_][]const u8{ "src/qwen4/", "src/dsv41/", "src/trellis/", "src/arch/" };
 const exempt = [_][]const u8{ "src/mlx.zig", "src/test_support.zig", "src/ubench_shared.zig" };
 
 pub fn check(arena: std.mem.Allocator, tree: *const Ast, report: rule.Report) !void {

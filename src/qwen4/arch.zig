@@ -38,7 +38,7 @@ pub const packs = struct { // slot:packs (S2h)
 pub const streamed_mtp_head = struct {
     pub const phrase = "a Sushi EXL3 Qwen3.8-Flash-Next pack";
     pub fn supported(layout: @import("../expert_quant.zig").Layout) bool {
-        return layout == .exl3_k4;
+        return layout == .trellis_k4;
     }
 };
 
@@ -117,14 +117,14 @@ test {
 pub fn init(io: std.Io, allocator: std.mem.Allocator, config: Config, weights: *trunk.Weights, s: mlx.mlx_stream) !Trunk {
     @import("../log.zig").info("[qwen4] forwards: on Sushi Cooler, the engine of our own\n", .{});
     {
-        const exl3_kernels = @import("sushi_exl3").kernels;
-        if (config.expert_layout == .exl3_k4) {
-            try exl3_kernels.prepareGemmNax(config.expertDecode(), if (config.expert_tile_order == .pair_major) .tile_major else .pack, s);
+        const trellis_kernels = @import("sushi_trellis").kernels;
+        if (config.expert_layout == .trellis_k4) {
+            try trellis_kernels.prepareGemmNax(config.expertDecode(), if (config.expert_tile_order == .pair_major) .tile_major else .pack, s);
             if (config.mtp_expert_quant) |m| {
-                try exl3_kernels.prepareGemmNax(config.mtpExpertDecode(), if (m.tile_order == .pair_major) .tile_major else .pack, s);
+                try trellis_kernels.prepareGemmNax(config.mtpExpertDecode(), if (m.tile_order == .pair_major) .tile_major else .pack, s);
             }
         }
-        if (config.trunk_quant) |dec| try exl3_kernels.prepareGemmNax(dec, .pack, s);
+        if (config.trunk_quant) |dec| try trellis_kernels.prepareGemmNax(dec, .pack, s);
     }
     if (config.indexer_budget != 0) {
         try qwen4_qsa_select.qsaScoreFusedArm(s);
@@ -797,7 +797,7 @@ test "issue #483: qwen4 coolerPipelineScope invalidates across in-place loop ada
         .linear_value_head_dim = 16,
         .num_experts = 8,
         .shared_expert_intermediate_size = 64,
-        .expert_layout = .exl3_k4,
+        .expert_layout = .trellis_k4,
         .expert_quant_codebook = .spec1,
     };
     model_cfg.loop.spec = .{ .enabled = true, .depth = 2 };
@@ -892,7 +892,7 @@ test "qwen4 coolerPipelineScope distinguishes EXL3 (.mcg/.mul1), STQ, windows, a
         .hidden_size = 2560,
         .num_experts = 512,
         .moe_intermediate_size = 640,
-        .expert_layout = .exl3_k4,
+        .expert_layout = .trellis_k4,
         .expert_quant_codebook = .mcg,
         .expert_quant_window = .w15,
         .expert_quant_rate = .{ .n = 32 },
@@ -1037,7 +1037,7 @@ test "qwen4 residentExtra bills NgramRowCache host RAM and honors memory-budget-
     try t.expectEqual(@as(u64, 0), residentExtra(&moe));
 }
 
-fn writeGroupedExl3TestFixture(dir: std.Io.Dir) !void {
+fn writeGroupedTrellisTestFixture(dir: std.Io.Dir) !void {
     const t = std.testing;
     const a = t.allocator;
     const quant = @import("../expert_quant.zig");
@@ -1101,7 +1101,7 @@ test "issue #1071: qwen4 settleExpertStream joins async warm/resident loads befo
 
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
-    try writeGroupedExl3TestFixture(tmp.dir);
+    try writeGroupedTrellisTestFixture(tmp.dir);
     var path_buf: [std.fs.max_path_bytes]u8 = undefined;
     const dir = path_buf[0..try tmp.dir.realPath(t.io, &path_buf)];
 
@@ -1111,7 +1111,7 @@ test "issue #1071: qwen4 settleExpertStream joins async warm/resident loads befo
         .hidden = 128,
         .intermediate = 128,
         .first_moe_layer = 1,
-        .exl3_n = 48,
+        .trellis_n = 48,
     };
     const s = mlx.engine.stream();
     var cfg: Config = .{
@@ -1135,12 +1135,12 @@ test "issue #1071: qwen4 settleExpertStream joins async warm/resident loads befo
     defer qwen4_state.of(&xfm).loop = null;
 
     // 1. Streamed grouped EXL3 with active async warm-cache task (exact #1071 repro path).
-    var full_probe = try expert_stream.Engine.initWithOptions(a, dir, geometry, 64 << 20, s, .{ .layout = .exl3_k4, .defer_resident_load = true });
+    var full_probe = try expert_stream.Engine.initWithOptions(a, dir, geometry, 64 << 20, s, .{ .layout = .trellis_k4, .defer_resident_load = true });
     const streamed_budget = full_probe.plan.cache_bytes / 2;
     full_probe.deinit();
 
     {
-        var streamed = try expert_stream.Engine.initWithOptions(a, dir, geometry, streamed_budget, s, .{ .layout = .exl3_k4 });
+        var streamed = try expert_stream.Engine.initWithOptions(a, dir, geometry, streamed_budget, s, .{ .layout = .trellis_k4 });
         defer {
             xfm.expert_stream = null;
             streamed.deinit();
@@ -1190,7 +1190,7 @@ test "issue #1071: qwen4 settleExpertStream joins async warm/resident loads befo
     // 2. Resident grouped EXL3 with active async resident-load task.
     lp.depth = 2;
     {
-        var resident = try expert_stream.Engine.initWithOptions(a, dir, geometry, 64 << 20, s, .{ .layout = .exl3_k4, .defer_resident_load = true });
+        var resident = try expert_stream.Engine.initWithOptions(a, dir, geometry, 64 << 20, s, .{ .layout = .trellis_k4, .defer_resident_load = true });
         defer {
             xfm.expert_stream = null;
             resident.deinit();

@@ -6,7 +6,7 @@ const mlx = @import("../mlx.zig");
 const model_mod = @import("../model.zig");
 const model_parse = @import("../model_parse.zig");
 const model_weights = @import("../model_weights.zig");
-const sushi_exl3 = @import("sushi_exl3");
+const sushi_trellis = @import("sushi_trellis");
 const qwen4_exp = @import("qwen4_exp.zig");
 const ModelConfig = model_mod.ModelConfig;
 const fixtures = @import("qwen4_fixtures.zig");
@@ -166,18 +166,18 @@ pub fn parseFamily(config: *ModelConfig, root: std.json.ObjectMap, cfg_obj: std.
         }
     }
     if (cfgField(root, "trunk_quant")) |block| {
-        const spec = sushi_exl3.parseQuantBlock(block) catch return error.InvalidQwen4ConfigField;
+        const spec = sushi_trellis.parseQuantBlock(block) catch return error.InvalidQwen4ConfigField;
         if (!spec.codebook.hasTable()) return error.InvalidQwen4ConfigField;
         config.trunk_quant = .{ .codebook = spec.codebook, .window = spec.window, .table = spec.table };
         config.trunk_quant_rate = spec.rate;
     }
     if (cfgField(root, "mtp_quant")) |block| {
-        var spec = sushi_exl3.parseQuantBlock(block) catch return error.InvalidQwen4ConfigField;
+        var spec = sushi_trellis.parseQuantBlock(block) catch return error.InvalidQwen4ConfigField;
         if (!spec.codebook.hasTable() and spec.codebook != .mcg and spec.codebook != .mul1) return error.InvalidQwen4ConfigField;
         if (block.object.get("tile_order")) |v| {
-            if (v != .string) return error.Exl3TileOrderUnsupported;
-            spec.tile_order = sushi_exl3.format.TileOrder.fromName(v.string) orelse return error.Exl3TileOrderUnsupported;
-            if (spec.tile_order == .pair_major) return error.Exl3TileOrderUnsupported;
+            if (v != .string) return error.TrellisTileOrderUnsupported;
+            spec.tile_order = sushi_trellis.format.TileOrder.fromName(v.string) orelse return error.TrellisTileOrderUnsupported;
+            if (spec.tile_order == .pair_major) return error.TrellisTileOrderUnsupported;
         }
         config.mtp_expert_quant = spec;
     }
@@ -877,10 +877,10 @@ test "qwen4_exp config: trunk_quant names the STQ codebook the stored trellis tr
     const doc = qwen4CaseJson(QWEN4_GOOD_FIELDS ++ ",\"trunk_quant\":{\"format\":\"stq\",\"k\":6,\"codebook\":\"spec1\",\"window\":15," ++
         "\"codebook_table\":\"spec1-w15\",\"codebook_digest\":\"37f72431\"}");
     const c = try parseConfigFromJson(testing.allocator, doc);
-    try testing.expectEqual(sushi_exl3.format.Codebook.spec1, c.trunk_quant.?.codebook);
-    try testing.expectEqual(sushi_exl3.format.Window.w15, c.trunk_quant.?.window);
+    try testing.expectEqual(sushi_trellis.format.Codebook.spec1, c.trunk_quant.?.codebook);
+    try testing.expectEqual(sushi_trellis.format.Window.w15, c.trunk_quant.?.window);
     try testing.expect(c.trunk_quant.?.table != null);
-    try testing.expectEqual(@as(?sushi_exl3.format.Decode, null), (try parseConfigFromJson(testing.allocator, qwen4CaseJson(QWEN4_GOOD_FIELDS))).trunk_quant);
+    try testing.expectEqual(@as(?sushi_trellis.format.Decode, null), (try parseConfigFromJson(testing.allocator, qwen4CaseJson(QWEN4_GOOD_FIELDS))).trunk_quant);
     // An EXL3 codebook or a malformed block is no STQ trunk.
     inline for ([_][]const u8{
         ",\"trunk_quant\":{\"format\":\"exl3\",\"k\":4,\"codebook\":\"mcg\"}",
@@ -1028,31 +1028,31 @@ test "qwen4_exp config: optional mtp_quant parses STQ and EXL3 (.mcg/.mul1) spec
     const c = try parseConfigFromJson(t.allocator, ok_json);
     const mq = c.mtp_expert_quant orelse return error.TestUnexpectedResult;
     try t.expectEqual(@as(u32, 64), mq.rate.n);
-    try t.expectEqual(sushi_exl3.format.Codebook.spec1, mq.codebook);
-    try t.expectEqual(sushi_exl3.format.Window.w15, mq.window);
+    try t.expectEqual(sushi_trellis.format.Codebook.spec1, mq.codebook);
+    try t.expectEqual(sushi_trellis.format.Window.w15, mq.window);
     try t.expect(mq.table != null);
-    try t.expectEqual(sushi_exl3.format.TileOrder.pack, mq.tile_order);
+    try t.expectEqual(sushi_trellis.format.TileOrder.pack, mq.tile_order);
     const mcfg = c.withMtpExpertQuant();
     try t.expectEqual(@as(u32, 64), mcfg.expert_quant_rate.n);
-    try t.expectEqual(sushi_exl3.format.Codebook.spec1, mcfg.expert_quant_codebook);
+    try t.expectEqual(sushi_trellis.format.Codebook.spec1, mcfg.expert_quant_codebook);
 
     const ok_mcg = "{" ++ base ++ ",\"mtp_quant\":{\"format\":\"exl3\",\"k\":4,\"codebook\":\"mcg\",\"window\":15}}";
     const c_mcg = try parseConfigFromJson(t.allocator, ok_mcg);
     const mq_mcg = c_mcg.mtp_expert_quant orelse return error.TestUnexpectedResult;
-    try t.expectEqual(sushi_exl3.format.Codebook.mcg, mq_mcg.codebook);
-    try t.expectEqual(sushi_exl3.format.Window.w15, mq_mcg.window);
+    try t.expectEqual(sushi_trellis.format.Codebook.mcg, mq_mcg.codebook);
+    try t.expectEqual(sushi_trellis.format.Window.w15, mq_mcg.window);
     try t.expectEqual(@as(?u8, null), mq_mcg.table);
 
     const ok_mul1 = "{" ++ base ++ ",\"mtp_quant\":{\"format\":\"exl3\",\"k\":3,\"codebook\":\"mul1\",\"window\":16}}";
     const c_mul1 = try parseConfigFromJson(t.allocator, ok_mul1);
-    try t.expectEqual(sushi_exl3.format.Codebook.mul1, c_mul1.mtp_expert_quant.?.codebook);
+    try t.expectEqual(sushi_trellis.format.Codebook.mul1, c_mul1.mtp_expert_quant.?.codebook);
     try t.expectEqual(@as(u32, 48), c_mul1.mtp_expert_quant.?.rate.n);
 
     const bad_alpha = "{" ++ base ++ ",\"mtp_quant\":{\"format\":\"exl3\",\"k\":4,\"codebook\":\"alpha\",\"window\":15}}";
     try expectError(error.InvalidQwen4ConfigField, parseConfigFromJson(t.allocator, bad_alpha));
 
     const bad_pm = "{" ++ base ++ ",\"mtp_quant\":{\"format\":\"stq\",\"k\":4,\"codebook\":\"spec1\",\"window\":15,\"codebook_table\":\"spec1-w15\",\"codebook_digest\":\"37f72431\",\"tile_order\":\"pair_major\"}}";
-    try expectError(error.Exl3TileOrderUnsupported, parseConfigFromJson(t.allocator, bad_pm));
+    try expectError(error.TrellisTileOrderUnsupported, parseConfigFromJson(t.allocator, bad_pm));
 }
 
 test "parseConfigFromJson: qwen4_moe reads indexed_attention, derives cadence, parses output_gate_type, and allows optional PLE" {

@@ -3,7 +3,7 @@
 //! Deliberately imports ONLY `core/`, `codecs/types.zig`, and `pipeline/rate_plan.zig` —
 //! never `qwen4.zig`, `qwen4_capture.zig`, `qwen4_trunk.zig`, `qwen4_trunk_stq.zig`, or
 //! `qwen4_loop_fold.zig` — so `bento.o` parses CLI flags without pulling Qwen4 codegen.
-const api = @import("sushi_exl3");
+const api = @import("sushi_trellis");
 const format = api.format;
 const codebook_tables = api.codebook_tables;
 const codecs_types = @import("../codecs/types.zig");

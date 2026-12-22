@@ -9,7 +9,7 @@ const TestIndexEntry = pack_index.TestIndexEntry;
 const testBf16Bytes = pack_index.testBf16Bytes;
 const writeTestShard = pack_index.writeTestShard;
 const writeTestIndex = pack_index.writeTestIndex;
-const validateExl3Pack = pack_index.validateExl3Pack;
+const validateTrellisPack = pack_index.validateTrellisPack;
 
 /// A two-group Flash-Next pack: trunk layers 0 and 1, then the MTP head, with a router `layer_experts[i]` wide each.
 fn writeRaggedQwenFixture(io: std.Io, alloc: Allocator, dir: std.Io.Dir, layer_experts: [3]u64) !void {
@@ -53,13 +53,13 @@ test "sushi coder qwen trunk and MTP preflight use each router width" {
     try writeRaggedQwenFixture(t.io, alloc, tmp.dir, .{ 3, 2, 3 });
     var buf: [std.fs.max_path_bytes]u8 = undefined;
     const len = try tmp.dir.realPath(t.io, &buf);
-    var cfg = model.ModelConfig{ .model_type = "qwen4_exp", .expert_layout = .exl3_k4, .num_hidden_layers = 2, .num_experts = 512, .num_experts_per_tok = 2, .hidden_size = 128, .moe_intermediate_size = 128 };
-    try validateExl3Pack(t.io, alloc, buf[0..len], &cfg);
+    var cfg = model.ModelConfig{ .model_type = "qwen4_exp", .expert_layout = .trellis_k4, .num_hidden_layers = 2, .num_experts = 512, .num_experts_per_tok = 2, .hidden_size = 128, .moe_intermediate_size = 128 };
+    try validateTrellisPack(t.io, alloc, buf[0..len], &cfg);
     cfg.num_experts_per_tok = 3;
-    try expectError(error.Exl3TopKExceedsExperts, validateExl3Pack(t.io, alloc, buf[0..len], &cfg));
+    try expectError(error.TrellisTopKExceedsExperts, validateTrellisPack(t.io, alloc, buf[0..len], &cfg));
     cfg.num_experts_per_tok = 2;
     cfg.expert_streaming = true;
-    try expectError(error.Exl3RaggedStreamingUnsupported, validateExl3Pack(t.io, alloc, buf[0..len], &cfg));
+    try expectError(error.TrellisRaggedStreamingUnsupported, validateTrellisPack(t.io, alloc, buf[0..len], &cfg));
 }
 
 test "sushi coder a rate-grouped Flash-Next pack passes the streaming preflight, a pruned one does not" {
@@ -72,15 +72,15 @@ test "sushi coder a rate-grouped Flash-Next pack passes the streaming preflight,
     try writeRaggedQwenFixture(t.io, alloc, tmp.dir, .{ 3, 3, 3 });
     var buf: [std.fs.max_path_bytes]u8 = undefined;
     const len = try tmp.dir.realPath(t.io, &buf);
-    var cfg = model.ModelConfig{ .model_type = "qwen4_exp", .expert_layout = .exl3_k4, .num_hidden_layers = 2, .num_experts = 3, .num_experts_per_tok = 2, .hidden_size = 128, .moe_intermediate_size = 128, .expert_streaming = true };
-    try validateExl3Pack(t.io, alloc, buf[0..len], &cfg);
+    var cfg = model.ModelConfig{ .model_type = "qwen4_exp", .expert_layout = .trellis_k4, .num_hidden_layers = 2, .num_experts = 3, .num_experts_per_tok = 2, .hidden_size = 128, .moe_intermediate_size = 128, .expert_streaming = true };
+    try validateTrellisPack(t.io, alloc, buf[0..len], &cfg);
     cfg.num_experts = 512;
-    try expectError(error.Exl3RaggedStreamingUnsupported, validateExl3Pack(t.io, alloc, buf[0..len], &cfg));
+    try expectError(error.TrellisRaggedStreamingUnsupported, validateTrellisPack(t.io, alloc, buf[0..len], &cfg));
 }
 
 test "sushi coder qwen mtp_expert_quant validates an MTP head wider than trunk expert_quant" {
     const t = std.testing;
-    const exl3 = @import("sushi_exl3");
+    const exl3 = @import("sushi_trellis");
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const alloc = arena.allocator();
@@ -118,7 +118,7 @@ test "sushi coder qwen mtp_expert_quant validates an MTP head wider than trunk e
     const len = try tmp.dir.realPath(t.io, &buf);
     var cfg = model.ModelConfig{
         .model_type = "qwen4_exp",
-        .expert_layout = .exl3_k4,
+        .expert_layout = .trellis_k4,
         .expert_quant_rate = .{ .n = 40 },
         .expert_quant_codebook = .pair1,
         .expert_quant_window = .w16,
@@ -128,7 +128,7 @@ test "sushi coder qwen mtp_expert_quant validates an MTP head wider than trunk e
         .hidden_size = 128,
         .moe_intermediate_size = 128,
     };
-    try expectError(error.Exl3TrellisGeometry, validateExl3Pack(t.io, alloc, buf[0..len], &cfg));
+    try expectError(error.TrellisGeometry, validateTrellisPack(t.io, alloc, buf[0..len], &cfg));
     cfg.mtp_expert_quant = .{
         .rate = .{ .n = 64 },
         .codebook = .spec1,
@@ -136,5 +136,5 @@ test "sushi coder qwen mtp_expert_quant validates an MTP head wider than trunk e
         .table = exl3.codebook_tables.indexOf("spec1-w15"),
         .rates = exl3.codebook_tables.lookup("spec1-w15").?.rates(),
     };
-    try validateExl3Pack(t.io, alloc, buf[0..len], &cfg);
+    try validateTrellisPack(t.io, alloc, buf[0..len], &cfg);
 }

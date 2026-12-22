@@ -3,13 +3,13 @@
 //!
 //! Kept strictly acyclic under `src/expert_stream/`: imports only lower `expert_stream/`
 //! leaves (`cache`, `metrics`, `slabs`, `txn`, `prefetch`) and shared low-level modules
-//! (`expert_io`, `expert_quant`, `sushi_exl3`). Never imports `expert_stream.zig`,
+//! (`expert_io`, `expert_quant`, `sushi_trellis`). Never imports `expert_stream.zig`,
 //! runtime/server callers, or architecture modules.
 const std = @import("std");
 const io_mod = @import("../expert_io.zig");
 const timeline = @import("../timeline_trace.zig");
 const quant = @import("../expert_quant.zig");
-const sushi_exl3 = @import("sushi_exl3");
+const sushi_trellis = @import("sushi_trellis");
 const cache_mod = @import("cache.zig");
 const metrics = @import("metrics.zig");
 const slabs_mod = @import("slabs.zig");
@@ -22,7 +22,7 @@ const ScaleRead = slabs_mod.ScaleRead;
 const GroupedLayer = slabs_mod.GroupedLayer;
 const FillTxn = txn_mod.FillTxn;
 const PrefillTask = prefetch_mod.PrefillTask;
-const Ragged = sushi_exl3.Ragged;
+const Ragged = sushi_trellis.Ragged;
 
 /// In-flight non-speculative decode HIT/MISS overlap state (`beginDecodeOverlap` -> GPU HITs on `cache_ragged`
 /// -> `finishDecodeOverlap` -> GPU MISS redo on `union_ragged`). Keeps `layer.slabs` completely unmarked while

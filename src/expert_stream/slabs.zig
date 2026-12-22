@@ -12,7 +12,7 @@ const log = @import("../log.zig");
 const io_mod = @import("../expert_io.zig");
 const quant = @import("../expert_quant.zig");
 const plan_mod = @import("../expert_plan.zig");
-const sushi_exl3 = @import("sushi_exl3");
+const sushi_trellis = @import("sushi_trellis");
 const cache_mod = @import("cache.zig");
 const metrics = @import("metrics.zig");
 const store_mod = @import("store.zig");
@@ -21,7 +21,7 @@ const expectError = @import("../test_expect.zig").expectError;
 const GroupCache = cache_mod.GroupCache;
 const ExpertStore = store_mod.ExpertStore;
 const SourceSpan = quant.SourceSpan;
-const Ragged = sushi_exl3.Ragged;
+const Ragged = sushi_trellis.Ragged;
 
 /// Leases one prepared route holds: a split route leases its layer's cache and the union workspace.
 pub const HELD_MAX: usize = 2 * quant.component_count;
@@ -237,7 +237,7 @@ pub const KeptScales = struct {
     }
 };
 
-pub const rate_groups_pool = sushi_exl3.rate_groups.Pool;
+pub const rate_groups_pool = sushi_trellis.rate_groups.Pool;
 
 /// The arrays of part `part` (0 trellis, 1 suh, 2 svh) of the three projections.
 pub fn slabTriple(set: []const SlabOperand, part: usize) [3]mlx.mlx_array {

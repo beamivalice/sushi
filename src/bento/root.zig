@@ -1,4 +1,4 @@
-//! The STQ/EXL3 encoder behind `bento`. Imports `sushi_exl3` for the codebooks and decoders.
+//! The STQ/EXL3 encoder behind `bento`. Imports `sushi_trellis` for the codebooks and decoders.
 // Top-level entrypoints
 pub const cli = @import("cli.zig");
 /// The microbench bodies `sushi-ubench` runs; its host root supplies `report`.

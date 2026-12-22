@@ -28,7 +28,7 @@ const spec_kind = @import("spec_kind.zig");
 const spec_types = @import("spec_types.zig");
 const arch_vtable = @import("arch/vtable.zig");
 const generate_mod = @import("generate.zig");
-const exl3 = @import("sushi_exl3");
+const exl3 = @import("sushi_trellis");
 const expectError = @import("test_expect.zig").expectError;
 
 const Trunk = trunk.Trunk;

@@ -1,7 +1,7 @@
 //! Shared trellis tile-packing and vectorized argmin primitives used by both
 //! `pair_search.zig` and `encode.zig` (leaf module; breaks the `encode ↔ pair_search` cycle).
 const std = @import("std");
-const format = @import("sushi_exl3").format;
+const format = @import("sushi_trellis").format;
 
 pub const tile_len = format.TILE_VALUES;
 

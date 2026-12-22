@@ -115,7 +115,7 @@ pub const RowCapOverride = struct {
 /// Hardware ceiling on joined decode rows:
 /// 64 with matrix units (NAX; EXL3 chunks 17..64 over its 16-row BF16 / 32-row INT8 arms), 16 without (SIMD).
 pub fn hwJoinedRowsMax() usize {
-    return @intCast(@import("sushi_exl3").project_rows.rowsMax(.{ .exact = true, .wide = true }));
+    return @intCast(@import("sushi_trellis").project_rows.rowsMax(.{ .exact = true, .wide = true }));
 }
 
 /// Extra working-set headroom multiplier for uncached experts on streamed MoE caches.

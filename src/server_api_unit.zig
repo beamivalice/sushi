@@ -7,7 +7,7 @@
 //! exporting hidden C-ABI `sushi_server_api_*` symbols consumed by `host.o` via `src/exe.zig`.
 pub const sushi_unit = .server_api;
 
-// What `sushi_exl3` and `module_root` read from this unit root.
+// What `sushi_trellis` and `module_root` read from this unit root.
 pub const mlx = @import("mlx.zig");
 pub const io_util = @import("io_util.zig");
 pub const log = @import("log.zig");

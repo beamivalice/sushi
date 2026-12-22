@@ -32,7 +32,7 @@ const qwen4_state = @import("qwen4_state.zig");
 const qwen_vision = @import("qwen_vision.zig");
 const manifest = @import("../pipeline_manifest.zig");
 const cooler_pipelines = @import("../arch/cooler_pipelines.zig");
-const exl3 = @import("sushi_exl3");
+const exl3 = @import("sushi_trellis");
 const expectError = @import("../test_expect.zig").expectError;
 
 const Trunk = trunk_mod.Trunk;
@@ -520,7 +520,7 @@ fn runOneDryProbe(xfm: *Trunk, p: *Plans, gpa: std.mem.Allocator, probe: Probe, 
         }
         if (probe.kind == .rollback) {
             // Prepare spec capture arrays by seeding verify first
-            const gs = try @import("sushi_exl3").linear.GemmScope.begin();
+            const gs = try @import("sushi_trellis").linear.GemmScope.begin();
             defer gs.end();
             slots[0].ctx.capture_ssm_seq = true;
             defer slots[0].ctx.capture_ssm_seq = false;
@@ -550,7 +550,7 @@ fn runOneDryProbe(xfm: *Trunk, p: *Plans, gpa: std.mem.Allocator, probe: Probe, 
         defer core.endRecording() catch {};
         qwen4_plan_exec.ownExecCaches(xfm);
         defer clearExecCaches(xfm);
-        const gs = try @import("sushi_exl3").linear.GemmScope.begin();
+        const gs = try @import("sushi_trellis").linear.GemmScope.begin();
         defer gs.end();
         try execDryProbeBody(xfm, p, gpa, probe, slots[0..n_slots], tok_ids_arr, mtp_stream_in, vision_emb, mrope_ctx);
     }
@@ -1111,7 +1111,7 @@ const DryWarmSession = struct {
                         try mlx.check(mlx.engine.freshArray(st.mtp_stream_in, &[_]c_int{ 1, @intCast(pr.rows), @intCast(cfg.hc_count * cfg.hidden_size) }, .bfloat16));
                     }
                     if (pr.kind == .rollback) {
-                        const gs = try @import("sushi_exl3").linear.GemmScope.begin();
+                        const gs = try @import("sushi_trellis").linear.GemmScope.begin();
                         defer gs.end();
                         sess.slots[0].ctx.capture_ssm_seq = true;
                         defer sess.slots[0].ctx.capture_ssm_seq = false;
@@ -1151,7 +1151,7 @@ const DryWarmSession = struct {
                 es.xfm.moe_seq_offset = es.probe.n;
                 qwen4_plan_exec.ownExecCaches(es.xfm);
                 defer clearExecCaches(es.xfm);
-                const gs = try @import("sushi_exl3").linear.GemmScope.begin();
+                const gs = try @import("sushi_trellis").linear.GemmScope.begin();
                 defer gs.end();
                 try execDryProbeBody(es.xfm, es.p, es.gpa, es.probe, es.slots, es.tok_ids_arr, es.mtp_stream_in, es.vision_emb, es.mrope_ctx);
             }
@@ -1882,7 +1882,7 @@ fn prepareSharedCaches(xfm: *Trunk, joined: usize) !void {
     const cfg = &xfm.config;
     const scope = mlx.engine.enter(s);
     defer scope.end();
-    try @import("sushi_exl3").rate_groups.prepareSharedCaches(s);
+    try @import("sushi_trellis").rate_groups.prepareSharedCaches(s);
     _ = try @import("../hc_prefill.zig").sigmoidTable(s);
     _ = try trunk_mod.swigluSigTable(s, .bfloat16, xfm.allocator);
     _ = try trunk_mod.swigluSigTable(s, .float16, xfm.allocator);

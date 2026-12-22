@@ -411,7 +411,7 @@ pub fn qwen4ProducerFusionSavedBytes(config: *const model_mod.ModelConfig, fwd: 
     } else {
         const base_int8 = (config.quant_mode == .affine and affine_int8.covers(config.quant_bits, config.quant_group_size)) or config.affine_prefill.has_int8_dense;
         dense_possible = base_int8;
-        moe_possible = base_int8 and config.isMoe() and !config.expert_streaming and config.expert_layout != .exl3_k4;
+        moe_possible = base_int8 and config.isMoe() and !config.expert_streaming and config.expert_layout != .trellis_k4;
         if (dense_possible) dense_in = bills_policy.maxDenseAffineInDim(config);
         if (moe_possible) moe_in = @max(@max(@as(u64, config.hidden_size), @as(u64, config.expert_hidden)), @as(u64, config.moe_intermediate_size));
     }

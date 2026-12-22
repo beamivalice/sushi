@@ -4,14 +4,14 @@ const mlx = @import("../mlx.zig");
 const ModelConfig = @import("../model.zig").ModelConfig;
 const qwen4_state = @import("qwen4_state.zig");
 
-const sushi_exl3 = @import("sushi_exl3");
+const sushi_trellis = @import("sushi_trellis");
 const expectError = @import("../test_expect.zig").expectError;
 
-fn isExl3Codebook(cb: sushi_exl3.format.Codebook) bool {
+fn isExl3Codebook(cb: sushi_trellis.format.Codebook) bool {
     return cb == .mcg or cb == .mul1;
 }
 
-fn isTrellisCodebook(cb: sushi_exl3.format.Codebook) bool {
+fn isTrellisCodebook(cb: sushi_trellis.format.Codebook) bool {
     return cb.hasTable() or isExl3Codebook(cb);
 }
 
@@ -25,14 +25,14 @@ fn trunkAndMtpCoolerOk(config: *const ModelConfig) bool {
 /// An STQ pack: its routed experts are trellis banks of an STQ codebook (`std1`, `spec1`, `pair1`), its trunk affine
 /// or STQ banks, and its optional `mtp_quant` an STQ or EXL3 (`mcg`, `mul1`) codebook.
 pub fn isStq(config: *const ModelConfig) bool {
-    if (config.expert_layout != .exl3_k4 or !config.expert_quant_codebook.hasTable()) return false;
+    if (config.expert_layout != .trellis_k4 or !config.expert_quant_codebook.hasTable()) return false;
     return trunkAndMtpCoolerOk(config);
 }
 
 /// An EXL3 trellis pack: its routed experts are trellis banks of `.mcg` or `.mul1`, its trunk affine (or STQ banks),
 /// and its optional `mtp_quant` an EXL3 or STQ codebook.
 pub fn isExl3(config: *const ModelConfig) bool {
-    if (config.expert_layout != .exl3_k4 or !isExl3Codebook(config.expert_quant_codebook)) return false;
+    if (config.expert_layout != .trellis_k4 or !isExl3Codebook(config.expert_quant_codebook)) return false;
     return trunkAndMtpCoolerOk(config);
 }
 
@@ -64,7 +64,7 @@ pub fn coolerGap(config: *const ModelConfig) ?[]const u8 {
 
 test "qwen4 cooler: STQ/EXL3 packs and the BF16 checkpoint take the engine, no other format" {
     const cooler_side = @import("../cooler_side.zig");
-    var c: ModelConfig = .{ .model_type = "qwen4_exp", .expert_layout = .exl3_k4, .expert_quant_codebook = .spec1 };
+    var c: ModelConfig = .{ .model_type = "qwen4_exp", .expert_layout = .trellis_k4, .expert_quant_codebook = .spec1 };
     try std.testing.expectEqual(@as(?Format, .stq), formatOf(&c));
     try std.testing.expect(cooler_side.formatGap(&c) == null);
     c.trunk_quant = .{ .codebook = .spec1 };
@@ -116,7 +116,7 @@ test "qwen4 cooler: STQ/EXL3 packs and the BF16 checkpoint take the engine, no o
     c.quant_bits = 0;
     c.expert_layout = .mxfp4_split;
     try std.testing.expect(cooler_side.formatGap(&c) != null);
-    c.expert_layout = .exl3_k4;
+    c.expert_layout = .trellis_k4;
     try std.testing.expect(cooler_side.formatGap(&c) == null);
 }
 
@@ -844,7 +844,7 @@ test "issue #483: qwen4_cooler ownBuiltWeights moves loop adapter weights into m
     xfm.config.linear_value_head_dim = 16;
     xfm.config.num_experts = 4;
     xfm.config.shared_expert_intermediate_size = 32;
-    xfm.config.expert_layout = .exl3_k4;
+    xfm.config.expert_layout = .trellis_k4;
     xfm.config.expert_quant_codebook = .spec1;
 
     const geom: qwen4_loop.Geometry = .{

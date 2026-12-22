@@ -21,7 +21,7 @@ const catalog_mod = @import("../checkpoint_catalog.zig");
 const meta = @import("meta.zig");
 const arch_state_mod = @import("handle.zig");
 const arch_admission = @import("config.zig");
-const exl3 = @import("sushi_exl3");
+const exl3 = @import("sushi_trellis");
 const expectError = @import("../test_expect.zig").expectError;
 
 const KVCache = kv_cache.KVCache;

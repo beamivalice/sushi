@@ -3,8 +3,8 @@
 //! never by a test.
 const std = @import("std");
 const report = @import("mlx_host").report;
-const format = @import("sushi_exl3").format;
-const codebook_tables = @import("sushi_exl3").codebook_tables;
+const format = @import("sushi_trellis").format;
+const codebook_tables = @import("sushi_trellis").codebook_tables;
 const encode = @import("codecs/encode.zig");
 const gpu_factor = @import("codecs/gpu_factor.zig");
 const metal_search = @import("codecs/metal_search.zig");

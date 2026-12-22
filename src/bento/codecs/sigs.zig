@@ -4,7 +4,7 @@
 //! `codecs/exports.zig` (callee side, verified via `unit_call.verifySigs`). Every signature
 //! uses an explicit return type (never inferred `!T`).
 const std = @import("std");
-const format = @import("sushi_exl3").format;
+const format = @import("sushi_trellis").format;
 const metal_ctx = @import("../core/metal_ctx.zig");
 const pool_mod = @import("../core/pool.zig");
 const stages_mod = @import("../core/stages.zig");

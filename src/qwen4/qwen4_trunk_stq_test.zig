@@ -9,12 +9,12 @@ const trunk_stq = @import("../trunk_stq.zig");
 const mtp_mod = @import("../mtp.zig");
 const model_mod = @import("../model.zig");
 const model_weights = @import("../model_weights.zig");
-const sushi_exl3 = @import("sushi_exl3");
+const sushi_trellis = @import("sushi_trellis");
 const qwen4_attn = @import("qwen4_attn.zig");
 const test_support = @import("../test_support.zig");
 const qwen4_test_support = @import("qwen4_test_support.zig");
 const testing = std.testing;
-const expert_exl3 = sushi_exl3.format;
+const expert_trellis = sushi_trellis.format;
 const attn256RandBf16Scaled = test_support.attn256RandBf16Scaled;
 const qwen4ReadF32 = test_support.qwen4ReadF32;
 const FullAttnWeights = trunk_mod.FullAttnWeights;
@@ -37,7 +37,7 @@ pub const STQ_PROJECTION_BAR: f64 = 1e-2;
 const STQ_PROJECTION_PREFILL_BAR: f64 = 2.2e-2;
 
 fn barForRows(rows: c_int) f64 {
-    return if (rows > sushi_exl3.project_rows.PROJECT_ROWS_MAX and sushi_exl3.kernels.int8PrefillActive())
+    return if (rows > sushi_trellis.project_rows.PROJECT_ROWS_MAX and sushi_trellis.kernels.int8PrefillActive())
         STQ_PROJECTION_PREFILL_BAR
     else
         STQ_PROJECTION_BAR;
@@ -78,7 +78,7 @@ test "trunk STQ: qmatmul serves a trellis triple as its decoded dense twin and r
     var cache = try KVCache.init(testing.allocator, 0);
     defer cache.deinit();
     var xfm = bareTransformer(s, cache);
-    const dec = expert_exl3.Decode.tabled(.spec1, .w15);
+    const dec = expert_trellis.Decode.tabled(.spec1, .w15);
     xfm.config.trunk_quant = dec;
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
@@ -196,7 +196,7 @@ test "trunk STQ: the 1-D F16 scales of a bank survive the safetensors loader as 
         for (owned.items) |a| _ = mlx.mlx_array_free(a);
         owned.deinit(testing.allocator);
     }
-    const dec = expert_exl3.Decode.tabled(.spec1, .w15);
+    const dec = expert_trellis.Decode.tabled(.spec1, .w15);
     const t = (try trunk_stq.load(&weights, "model.layers.0.self_attn.q_proj", dec, &owned, testing.allocator, cpu)).?;
     try testing.expectEqualSlices(c_int, &.{ 1, 8, 16, 48 }, mlx.getShape(t.w));
     try testing.expectEqual(mlx.mlx_dtype.float16, mlx.mlx_array_dtype(t.s));
@@ -236,7 +236,7 @@ test "trunk STQ: a layer loads each projection as the pack stores it, trellis be
     defer arena.deinit();
     var prng = std.Random.DefaultPrng.init(0x7a13);
     const rnd = prng.random();
-    const dec = expert_exl3.Decode.tabled(.spec1, .w15);
+    const dec = expert_trellis.Decode.tabled(.spec1, .w15);
     var weights = try layerWeights(s);
     defer weights.deinit();
     // q and the gate are trellis banks, v and up stay affine, down is a plain bf16 weight; k and o are trellis too.
@@ -285,7 +285,7 @@ test "trunk STQ: a trellis lm_head reads through the full head and keeps no coar
     var cache = try KVCache.init(testing.allocator, 0);
     defer cache.deinit();
     var xfm = bareTransformer(s, cache);
-    const dec = expert_exl3.Decode.tabled(.spec1, .w15);
+    const dec = expert_trellis.Decode.tabled(.spec1, .w15);
     xfm.config.trunk_quant = dec;
     xfm.config.hidden_size = 128;
     xfm.config.vocab_size = 1024;
@@ -350,7 +350,7 @@ test "trunk STQ: a layer stacks the projections that share an input and drops th
     defer arena.deinit();
     var prng = std.Random.DefaultPrng.init(0x7a15);
     const rnd = prng.random();
-    const dec = expert_exl3.Decode.tabled(.spec1, .w15);
+    const dec = expert_trellis.Decode.tabled(.spec1, .w15);
     var weights = try layerWeights(s);
     defer weights.deinit();
     const bases = [_][]const u8{ "self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj", "mlp.gate_proj", "mlp.up_proj" };
@@ -429,7 +429,7 @@ fn attnTwinCase(stacked: bool) !void {
     defer cache.deinit();
     cache.bound(test_request_end);
     var xfm = bareTransformer(s, cache);
-    const dec = expert_exl3.Decode.tabled(.spec1, .w15);
+    const dec = expert_trellis.Decode.tabled(.spec1, .w15);
     const hidden: usize = 128;
     xfm.config.trunk_quant = dec;
     xfm.config.hidden_size = hidden;
@@ -486,7 +486,7 @@ fn attnTwinCase(stacked: bool) !void {
     defer for (slots) |sl| sl.deinit(testing.allocator);
     // A prefill chunk past the stacked launch (which seeds the KV cache under INT8 NAX), a verify block, then single decode ticks.
     var offset: c_int = 0;
-    const prefill_bar = if (sushi_exl3.kernels.int8PrefillActive()) STQ_PROJECTION_PREFILL_BAR else STQ_PROJECTION_BAR;
+    const prefill_bar = if (sushi_trellis.kernels.int8PrefillActive()) STQ_PROJECTION_PREFILL_BAR else STQ_PROJECTION_BAR;
     for ([_]c_int{ 12, 4, 1 }) |seq| {
         const x = try rand(rnd, &.{ 1, seq, @intCast(hidden) }, 2.0, s);
         defer _ = mlx.mlx_array_free(x);
@@ -542,7 +542,7 @@ fn gdnTwinCase(stacked: bool) !void {
     defer inline for (.{ &qwen4_state.of(&xfm).gdn_q_scale, &qwen4_state.of(&xfm).gdn_k_scale, &qwen4_state.of(&xfm).gdn_eps }) |p| {
         if (p.*) |arr| _ = mlx.mlx_array_free(arr);
     };
-    const dec = expert_exl3.Decode.tabled(.spec1, .w15);
+    const dec = expert_trellis.Decode.tabled(.spec1, .w15);
     const hk: c_int = 16;
     const hv: c_int = 48;
     const hidden: c_int = 128;
@@ -741,8 +741,8 @@ test "trunk: loading and unloading a second trunk leaves the first's cached cons
 
 test "trunk STQ: a Qwen verify plans no more rows than the trellis trunk keeps at each row's decode bits; an affine trunk plans the full depth" {
     try mlx.requireGpu();
-    const stq = ModelConfig{ .model_type = "qwen4_exp", .trunk_quant = expert_exl3.Decode.tabled(.spec1, .w15) };
-    const exact_rows: u32 = @intCast(sushi_exl3.project_rows.exactRowsMax());
+    const stq = ModelConfig{ .model_type = "qwen4_exp", .trunk_quant = expert_trellis.Decode.tabled(.spec1, .w15) };
+    const exact_rows: u32 = @intCast(sushi_trellis.project_rows.exactRowsMax());
     const drafts = mtp_policy.mtpVerifyDraftsMax(&stq);
     try testing.expect(drafts + 1 <= exact_rows);
     try testing.expectEqual(@min(mtp_mod.MAX_DEPTH, exact_rows - 1), drafts);
@@ -753,7 +753,7 @@ test "trunk STQ: a Qwen verify plans no more rows than the trellis trunk keeps a
 test "trunk STQ: Linear.applyJoinedTrellis routes Cooler 17..32 rows via projectRowsI8 while keeping <=16 exact" {
     try mlx.requireGpu();
 
-    const dec = expert_exl3.Decode.tabled(.spec1, .w15);
+    const dec = expert_trellis.Decode.tabled(.spec1, .w15);
     var cfg = ModelConfig{ .model_type = "qwen4_exp", .trunk_quant = dec };
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
@@ -768,7 +768,7 @@ test "trunk STQ: Linear.applyJoinedTrellis routes Cooler 17..32 rows via project
         const s = mlx.engine.stream();
         const scope = mlx.engine.enter(s);
         defer scope.end();
-        const gs = try sushi_exl3.linear.GemmScope.begin();
+        const gs = try sushi_trellis.linear.GemmScope.begin();
         defer gs.end();
         const tr = try bank.triple(s);
         defer free(tr);
@@ -781,8 +781,8 @@ test "trunk STQ: Linear.applyJoinedTrellis routes Cooler 17..32 rows via project
         for ([_]c_int{ 16, 17, 24, 32 }) |rows| {
             const x = try rand(rnd, &.{ 1, rows, @intCast(in_dim) }, 2.0, s);
             defer _ = mlx.mlx_array_free(x);
-            const joined_was = sushi_exl3.trunk.joinedRows(true);
-            defer _ = sushi_exl3.trunk.joinedRows(joined_was);
+            const joined_was = sushi_trellis.trunk.joinedRows(true);
+            defer _ = sushi_trellis.trunk.joinedRows(joined_was);
             const got = try lin.applyJoinedTrellis(ctx, x);
             defer _ = mlx.mlx_array_free(got);
             try testing.expectEqualSlices(c_int, &.{ 1, rows, @intCast(out_dim) }, mlx.getShape(got));
@@ -790,7 +790,7 @@ test "trunk STQ: Linear.applyJoinedTrellis routes Cooler 17..32 rows via project
             const want = try lin_twin.apply(ctx, x);
             defer _ = mlx.mlx_array_free(want);
             const rms = try relRms(s, got, want);
-            if (rows <= sushi_exl3.project_rows.ROWS_NAX_BF16_MAX) {
+            if (rows <= sushi_trellis.project_rows.ROWS_NAX_BF16_MAX) {
                 const exact = try lin.apply(ctx, x);
                 defer _ = mlx.mlx_array_free(exact);
                 try testing.expect(try relRms(s, got, exact) == 0.0);
@@ -800,13 +800,13 @@ test "trunk STQ: Linear.applyJoinedTrellis routes Cooler 17..32 rows via project
                 var x2 = mlx.mlx_array_new();
                 defer _ = mlx.mlx_array_free(x2);
                 try mlx.check(mlx.mlx_reshape(&x2, x, &.{ rows, @intCast(in_dim) }, 2, s));
-                const prev_dyn = sushi_exl3.trunk.joinedRows(false);
-                defer _ = sushi_exl3.trunk.joinedRows(prev_dyn);
+                const prev_dyn = sushi_trellis.trunk.joinedRows(false);
+                defer _ = sushi_trellis.trunk.joinedRows(prev_dyn);
                 try dec.requireTable();
-                sushi_exl3.kernels.setDecodeParams(dec);
-                const mode: sushi_exl3.project_rows.Mode = .{ .exact = true, .wide = true, .i8_row32 = true };
-                if (sushi_exl3.project_rows.projectRowsI8Serves(x2, tr.w, tr.s, tr.b, mode)) {
-                    const direct2 = try sushi_exl3.project_rows.projectRowsI8(s, x2, tr.w, tr.s, tr.b, null);
+                sushi_trellis.kernels.setDecodeParams(dec);
+                const mode: sushi_trellis.project_rows.Mode = .{ .exact = true, .wide = true, .i8_row32 = true };
+                if (sushi_trellis.project_rows.projectRowsI8Serves(x2, tr.w, tr.s, tr.b, mode)) {
+                    const direct2 = try sushi_trellis.project_rows.projectRowsI8(s, x2, tr.w, tr.s, tr.b, null);
                     defer _ = mlx.mlx_array_free(direct2);
                     var direct = mlx.mlx_array_new();
                     defer _ = mlx.mlx_array_free(direct);

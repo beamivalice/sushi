@@ -14,7 +14,7 @@ const kernels = @import("dsv41_kernels.zig");
 const w_mod = @import("dsv41_weights.zig");
 const mla = @import("dsv41_mla.zig");
 const store_mod = @import("dsv41_store.zig");
-const exl3_ubench = @import("sushi_exl3_ubench").ubench;
+const trellis_ubench = @import("sushi_trellis_ubench").ubench;
 
 const ubench_joined = @import("ubench_joined.zig");
 
@@ -1254,7 +1254,7 @@ pub const reduce_expand: report.Bench = .{
     .axes = &.{.{ .name = "rows", .values = &.{ "1", "2", "4", "8" } }},
     .arms = &.{ "reduce_cast_expand", "reduce_expand", "reduce" },
     .ref = "reduce_cast_expand",
-    .run = exl3_ubench.runReduceExpand,
+    .run = trellis_ubench.runReduceExpand,
 };
 
 pub const settle_redo: report.Bench = .{
@@ -1269,7 +1269,7 @@ pub const settle_redo: report.Bench = .{
     },
     .arms = &.{ "full", "redo", "queued", "queued_keep" },
     .ref = "full",
-    .run = exl3_ubench.runSettleRedo,
+    .run = trellis_ubench.runSettleRedo,
 };
 
 // ── dsv41.seg_ffn_decode ────────────────────────────────────────────────

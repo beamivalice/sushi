@@ -102,7 +102,7 @@ pub const ExpertStore = struct {
                 .bf16, .f16, .u16 => 2,
                 .other => 0,
             };
-            return .{ .rows = q.rowsOf(c), .cols = q.colsOf(c), .dtype = dtype, .elem_bytes = elem, .slot_bytes = q.slotBytes(c), .exl3 = q.layout == .exl3_k4, .packed_n = q.packed_n[ci] };
+            return .{ .rows = q.rowsOf(c), .cols = q.colsOf(c), .dtype = dtype, .elem_bytes = elem, .slot_bytes = q.slotBytes(c), .exl3 = q.layout == .trellis_k4, .packed_n = q.packed_n[ci] };
         }
         const rows: u32 = if (ci == 0) 2 * self.geometry.intermediate else self.geometry.hidden;
         const cols: u32 = if (ci == 0) self.geometry.hidden else self.geometry.intermediate;
@@ -495,12 +495,12 @@ test "expert stream MXFP4 header spans and fills preserve native bytes" {
 
 test "a uniform EXL3 layout reaches its shards: only grouped or pruned packs refuse streaming" {
     const t = std.testing;
-    const opened = ExpertStore.openLayout(t.allocator, "/missing-sushi-coder-pack", .{ .layers = 2, .experts = 4, .hidden = 128, .intermediate = 128 }, .exl3_k4);
+    const opened = ExpertStore.openLayout(t.allocator, "/missing-sushi-coder-pack", .{ .layers = 2, .experts = 4, .hidden = 128, .intermediate = 128 }, .trellis_k4);
     if (opened) |store| {
         var s = store;
         s.deinit();
         return error.TestUnexpectedResult;
-    } else |err| try t.expect(err != error.Exl3RaggedStreamingUnsupported and err != error.Exl3RateGroupsStreamingUnsupported);
+    } else |err| try t.expect(err != error.TrellisRaggedStreamingUnsupported and err != error.TrellisRateGroupsStreamingUnsupported);
 }
 
 test "expert stream profiledAllotForVisits: non-loop full layer includes padBytes within total budget" {
@@ -532,7 +532,7 @@ test "expert stream profiledAllotForVisits: non-loop full layer includes padByte
     const qstore: quant.QuantStore = .{
         .allocator = t.allocator,
         .geometry = geometry,
-        .layout = .exl3_k4,
+        .layout = .trellis_k4,
         .files = &.{},
         .spans = &.{},
         .slot_bytes = @splat(0),

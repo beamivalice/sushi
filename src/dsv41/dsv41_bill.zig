@@ -510,7 +510,7 @@ fn coolerJoinedMax(config: *const model_mod.ModelConfig) u64 {
     if (!c.widthExactLayout()) return 1;
     const hw_max = sched.hwJoinedRowsMax();
     if (config.expert_resident) {
-        const exl3 = @import("sushi_exl3");
+        const exl3 = @import("sushi_trellis");
         const w_mod = @import("dsv41_weights.zig");
         if (hw_max > 1 and !w_mod.shared().exact_matmul and exl3.kernels.gemmNaxOn()) return w_mod.JOINED_NARROW_ROWS;
         return hw_max;

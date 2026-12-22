@@ -28,7 +28,7 @@ DEFAULT_OWNERS = (
     "engram",
     "media",
     "cooler",
-    "exl3",
+    "trellis",
     "qwen4",
     "dsv41",
     "step5",

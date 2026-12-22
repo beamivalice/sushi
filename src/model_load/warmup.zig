@@ -22,7 +22,7 @@ const arch_state = @import("../arch/handle.zig");
 const arch_cooler = @import("../arch/handle.zig");
 const cooler_pipelines = @import("../arch/cooler_pipelines.zig");
 
-const exl3_kernels = @import("sushi_exl3").kernels;
+const trellis_kernels = @import("sushi_trellis").kernels;
 const ModelConfig = model_mod.ModelConfig;
 const Trunk = trunk.Trunk;
 const Tokenizer = tokenizer_mod.Tokenizer;
@@ -221,8 +221,8 @@ pub fn runPrefillUbench(alloc: std.mem.Allocator, xfm: *Trunk, tok: ?*Tokenizer,
         if (enc.len == 0) break :blk;
         for (ids, 0..) |*v, i| v.* = @intCast(enc[i % enc.len]);
     };
-    defer exl3_kernels.setNaxReferenceOverride(false);
-    defer @import("sushi_exl3").trunk_gemm.setEnabled(true);
+    defer trellis_kernels.setNaxReferenceOverride(false);
+    defer @import("sushi_trellis").trunk_gemm.setEnabled(true);
     const had_error = mlx.errorPending();
     defer xfm.resetCache() catch {};
     const shape = [_]c_int{ 1, @intCast(rows) };
@@ -244,9 +244,9 @@ pub fn runPrefillUbench(alloc: std.mem.Allocator, xfm: *Trunk, tok: ?*Tokenizer,
     }
     for (opts.arms) |arm| {
         if (opts.decoded_lever)
-            @import("sushi_exl3").trunk_gemm.setEnabled(if (arm) |a| a else true)
+            @import("sushi_trellis").trunk_gemm.setEnabled(if (arm) |a| a else true)
         else
-            exl3_kernels.setNaxReferenceOverride(if (arm) |a| !a else false);
+            trellis_kernels.setNaxReferenceOverride(if (arm) |a| !a else false);
         var engine0 = mlx.engine.stats();
         for (0..n + 1) |iter| {
             if (opts.kv == 0) {
