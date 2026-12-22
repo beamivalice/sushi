@@ -54,13 +54,16 @@ fi
 registered=$(grep -o '// arch:[a-z0-9_][a-z0-9_]*' "$REGISTRY" | sed 's#// arch:##')
 FAIL=0
 
-# Each registered arch is one marked line, or a later drop cannot delete it.
+# Each registered arch is one marked line in every arch registry, or a later drop cannot delete it.
+ARCH_REGISTRIES=("$REGISTRY" src/arch/meta.zig src/arch/chat_registry.zig src/arch/metallib_registry.zig)
 for arch in $registered; do
-  n=$(grep -c "// arch:$arch\$" "$REGISTRY")
-  if [ "$n" -ne 1 ]; then
-    echo "  FAIL: $REGISTRY has $n lines marked '// arch:$arch', want 1"
-    FAIL=1
-  fi
+  for reg in "${ARCH_REGISTRIES[@]}"; do
+    n=$(grep -c "// arch:$arch\$" "$reg")
+    if [ "$n" -ne 1 ]; then
+      echo "  FAIL: $reg has $n lines marked '// arch:$arch', want 1"
+      FAIL=1
+    fi
+  done
   if [ ! -d "src/$arch" ]; then
     echo "  FAIL: $REGISTRY registers $arch but src/$arch/ is missing"
     FAIL=1

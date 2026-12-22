@@ -15,13 +15,21 @@ pub fn check(arena: std.mem.Allocator, tree: *const Ast, report: rule.Report) !v
     for (allowed) |f| if (std.mem.eql(u8, report.file, f)) return;
     if (rule.testFile(report.file)) return;
     const owners = try rule.owners(arena, tree);
-    var t: u32 = 1;
-    while (t + 1 < tree.tokens.len) : (t += 1) {
-        if (tree.tokenTag(t) != .identifier or tree.tokenTag(t - 1) != .period or tree.tokenTag(t + 1) != .l_paren) continue;
+    const test_only = try rule.testOnly(arena, tree, owners.items);
+    for (0..tree.tokens.len) |i| {
+        const t: u32 = @intCast(i);
+        if (tree.tokenTag(t) != .identifier) continue;
         const word = tree.tokenSlice(t);
         if (!std.mem.eql(u8, word, "mlx_random_categorical") and !std.mem.eql(u8, word, "random_categorical")) continue;
-        const owner = rule.ownerOf(owners.items, t) orelse continue;
-        if (owner.is_test) continue;
-        try report.add(tree, t, owner.key, "a categorical draw outside src/sampler.zig: call sampler.drawRowsLogProbs", .{});
+        if (rule.inTest(owners.items, t)) continue;
+        const owner = rule.ownerOf(owners.items, t);
+        if (owner) |o| if (onlyTests(owners.items, test_only, o)) continue;
+        const key = if (owner) |o| o.key else "-";
+        try report.add(tree, t, key, "a categorical draw outside src/sampler.zig: call sampler.drawRowsLogProbs", .{});
     }
+}
+
+fn onlyTests(list: []const rule.Owner, marked: []const bool, o: rule.Owner) bool {
+    for (list, marked) |c, only| if (c.first == o.first and c.last == o.last) return only;
+    return false;
 }

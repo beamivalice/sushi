@@ -233,7 +233,7 @@ pub fn testOnly(arena: std.mem.Allocator, tree: *const Ast, list: []const Owner)
     while (changed) {
         changed = false;
         for (list, marked) |o, *m| {
-            if (m.* or o.first == 0 or tree.tokenTag(o.first) != .keyword_fn) continue;
+            if (m.* or tree.tokenTag(o.first) != .keyword_fn) continue;
             var used = false;
             var only_tests = true;
             for (uses.get(o.key).?.items) |t| {
