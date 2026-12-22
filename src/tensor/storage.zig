@@ -614,6 +614,16 @@ pub const MappedStorage = struct {
         return t;
     }
 
+    pub const PendingUnmap = struct {
+        release: MappedRelease,
+        payload: ?*anyopaque,
+    };
+
+    pub const DetachedAlias = struct {
+        unmap: ?PendingUnmap = null,
+        released_buffer: bool = false,
+    };
+
     pub fn createMappedSlab(
         counters: *MappedCounters,
         stats: *Stats,
@@ -626,6 +636,7 @@ pub const MappedStorage = struct {
         const buffer = try (try metal.device()).wrap(ptr, len);
         const slab = gpa.create(MappedSlab) catch {
             buffer.release();
+            metal.commitResident();
             return error.OutOfMemory;
         };
         slab.* = .{
@@ -640,19 +651,27 @@ pub const MappedStorage = struct {
         return slab;
     }
 
-    /// Drops one reference on `slab`; when the last reference dies (after every GPU pass binding any tensor
-    /// in `slab` has completed), releases its single `metal.Buffer`, subtracts `mapped_bytes`, and invokes `release_fn`.
-    pub fn releaseMappedSlab(slab: *MappedSlab, counters: *MappedCounters, stats_opt: ?*Stats) void {
-        if (slab.refs.fetchSub(1, .acq_rel) != 1) return;
+    /// Decrements `slab`'s refcount; when the last reference dies, releases its `metal.Buffer`, subtracts
+    /// `mapped_bytes`, destroys `slab`, and returns the deferred unmap callback to invoke AFTER `metal.commitResident()`.
+    fn detachMappedSlab(slab: *MappedSlab, counters: *MappedCounters, stats_opt: ?*Stats) ?PendingUnmap {
+        if (slab.refs.fetchSub(1, .acq_rel) != 1) return null;
         slab.buffer.release();
         if (stats_opt) |stats| {
             stats.mapped_bytes -= slab.len;
             counters.mapped_total.store(stats.mapped_bytes, .monotonic);
         }
-        const payload = slab.payload;
-        const release_fn = slab.release_fn;
+        const pending: PendingUnmap = .{ .release = slab.release_fn, .payload = slab.payload };
         gpa.destroy(slab);
-        release_fn(payload);
+        return pending;
+    }
+
+    /// Drops one reference on `slab`; when the last reference dies (after every GPU pass binding any tensor
+    /// in `slab` has completed), releases its single `metal.Buffer`, commits residency removal so
+    /// `IOGPUMetalResidencySet` drops its strong ref before host pages unmap, and invokes `release_fn`.
+    pub fn releaseMappedSlab(slab: *MappedSlab, counters: *MappedCounters, stats_opt: ?*Stats) void {
+        const pending = detachMappedSlab(slab, counters, stats_opt) orelse return;
+        metal.commitResident();
+        pending.release(pending.payload);
     }
 
     /// A tensor over `[offset .. offset + nbytes]` inside an existing `MappedSlab`: shares `slab`'s single
@@ -709,6 +728,7 @@ pub const MappedStorage = struct {
         const buffer = try (try metal.device()).wrap(ptr, len);
         const old = gpa.create(Store) catch {
             buffer.release();
+            metal.commitResident();
             return error.OutOfMemory;
         };
         old.* = store.*;
@@ -755,22 +775,28 @@ pub const MappedStorage = struct {
         hooks.dropStore(old);
     }
 
-    /// The end of a store over memory the pool does not own, once no pass binds it.
-    pub fn freeAlias(
+    /// Phase 1 of releasing a mapped store: detaches its writer entry and `metal.Buffer` (or slab ref / tail borrow),
+    /// updates mapped byte counters, and destroys `store`, returning any host unmap callback so callers can batch
+    /// `metal.commitResident()` strictly before unmapping `NoCopy` host pages.
+    pub fn detachAlias(
         counters: *MappedCounters,
         stats: *Stats,
         store: *Store,
         hooks: anytype,
-    ) void {
+    ) DetachedAlias {
         hooks.removeWriter(store);
+        var out: DetachedAlias = .{};
         switch (store.origin) {
             .pool, .held, .dry, .arena => unreachable,
             .mapped => |m| {
                 if (m.slab) |slab| {
-                    releaseMappedSlab(slab, counters, stats);
+                    if (detachMappedSlab(slab, counters, stats)) |pending| {
+                        out.unmap = pending;
+                        out.released_buffer = true;
+                    }
                 } else if (m.tail_owner) |owner| {
                     hooks.releaseTailBorrow(owner);
-                    m.release(m.payload);
+                    out.unmap = .{ .release = m.release, .payload = m.payload };
                 } else {
                     store.buffer.release();
                     if (m.aliased_metal) |aliased_bytes| {
@@ -780,11 +806,27 @@ pub const MappedStorage = struct {
                         stats.mapped_bytes -= store.len;
                         counters.mapped_total.store(stats.mapped_bytes, .monotonic);
                     }
-                    m.release(m.payload);
+                    out.unmap = .{ .release = m.release, .payload = m.payload };
+                    out.released_buffer = true;
                 }
             },
         }
         gpa.destroy(store);
+        return out;
+    }
+
+    /// The end of a store over memory the pool does not own, once no pass binds it.
+    /// Commits residency removal before invoking the host unmap callback so `IOGPUMetalResidencySet`
+    /// never retains a `NoCopy` `MTLBuffer` past `munmap` / `free`.
+    pub fn freeAlias(
+        counters: *MappedCounters,
+        stats: *Stats,
+        store: *Store,
+        hooks: anytype,
+    ) void {
+        const detached = detachAlias(counters, stats, store, hooks);
+        if (detached.released_buffer) metal.commitResident();
+        if (detached.unmap) |u| u.release(u.payload);
     }
 
     /// A pass on our queue when it keeps mappings resident (`metal.Device.touch`); nothing otherwise.

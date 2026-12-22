@@ -840,6 +840,10 @@ pub const Scheduler = struct {
     seq: u64 = 1,
     /// Every pass up to this one has run.
     done: u64 = 0,
+    /// Upper bound on `done` while a timed-out Metal 4 pass may still be executing on the GPU (`null` when clear).
+    /// Prevents `drainRetired` and `Pool.evictFor` from freeing buffers bound by an in-flight timed-out pass until
+    /// `!metal.hasInFlightTimeout()`.
+    timeout_done_cap: ?u64 = null,
     /// The stores the dispatch being encoded reads and writes, which give its level (`dispatchLevel`).
     next_in: InlineStoreSet = .empty,
     next_out: InlineStoreSet = .empty,
@@ -1770,10 +1774,50 @@ pub const Scheduler = struct {
         }
     }
 
+    const DoneAdvance = struct {
+        done: u64,
+        timeout_cap: ?u64,
+        has_uncompleted_timeout: bool,
+    };
+
+    /// Computes how far `self.done` may safely advance after `waitUpto`:
+    /// - When a Metal 4 pass timed out and its GPU `done_event` has not yet signaled (`first_uncompleted_timeout_seq`),
+    ///   `done` is capped at `first_uncompleted_timeout_seq - 1` and latched in `timeout_cap` so neither `drainRetired`
+    ///   nor `Pool.evictFor` can free/unmap buffers still bound by the in-flight GPU pass.
+    /// - Once `!metal.hasInFlightTimeout()`, the caller clears `timeout_cap` before invoking this helper.
+    fn computeDoneAdvance(
+        cur_done: u64,
+        cur_timeout_cap: ?u64,
+        seq: u64,
+        done_to: u64,
+        failed: bool,
+        first_uncompleted_timeout_seq: ?u64,
+    ) DoneAdvance {
+        const has_uncompleted_timeout = failed and first_uncompleted_timeout_seq != null;
+        const raw_done: u64 = if (!failed)
+            done_to
+        else if (first_uncompleted_timeout_seq) |tseq|
+            @max(cur_done, tseq -| 1)
+        else
+            @max(cur_done, seq - 1);
+        const next_cap: ?u64 = if (has_uncompleted_timeout)
+            (if (cur_timeout_cap) |cap| @min(cap, raw_done) else raw_done)
+        else
+            cur_timeout_cap;
+        const capped_done = if (next_cap) |cap| @min(raw_done, cap) else raw_done;
+        return .{
+            .done = @max(cur_done, capped_done),
+            .timeout_cap = next_cap,
+            .has_uncompleted_timeout = has_uncompleted_timeout,
+        };
+    }
+
     fn drainRetired(self: *Scheduler, env: ExecEnv) void {
         if (env.retired.items.len == 0) return;
         var kept: usize = 0;
-        var freed_any = false;
+        var batch: [64]storage.MappedStorage.PendingUnmap = undefined;
+        var batch_len: usize = 0;
+        var released_any = false;
         const WriterRemover = struct {
             writers: *std.AutoHashMapUnmanaged(*Store, Flying),
             release_tail_borrow_fn: ?*const fn (*storage.ArenaHandle) void,
@@ -1791,13 +1835,28 @@ pub const Scheduler = struct {
             if (store.seq > self.done or (pending > 0 and pending > rdma_done)) {
                 env.retired.items[kept] = store;
                 kept += 1;
-            } else {
-                storage.MappedStorage.freeAlias(env.mapped_counters, env.stats, store, remover);
-                freed_any = true;
+                continue;
+            }
+            const detached = storage.MappedStorage.detachAlias(env.mapped_counters, env.stats, store, remover);
+            if (detached.released_buffer) released_any = true;
+            if (detached.unmap) |u| {
+                if (batch_len == batch.len) {
+                    if (released_any) {
+                        metal.commitResident();
+                        released_any = false;
+                    }
+                    for (batch[0..batch_len]) |p| p.release(p.payload);
+                    batch_len = 0;
+                }
+                batch[batch_len] = u;
+                batch_len += 1;
             }
         }
         env.retired.shrinkRetainingCapacity(kept);
-        if (freed_any) metal.commitResident();
+        // Commit residency removals BEFORE invoking host unmap callbacks so `IOGPUMetalResidencySet`
+        // drops every `NoCopy` `MTLBuffer` strong reference before its pages are unmapped.
+        if (released_any) metal.commitResident();
+        for (batch[0..batch_len]) |p| p.release(p.payload);
     }
 
     pub fn syncState(self: *Scheduler, env: ExecEnv) Error!void {
@@ -1845,6 +1904,9 @@ pub const Scheduler = struct {
             }
         }
         const upto = @min(upto_in, self.seq - 1);
+        if (self.timeout_done_cap != null and !metal.hasInFlightTimeout()) {
+            self.timeout_done_cap = null;
+        }
         if (upto <= self.done) {
             if (!keep_warm and self.idle()) self.resetKickAfter();
             self.drainRetired(env);
@@ -1910,13 +1972,32 @@ pub const Scheduler = struct {
             if (env.counters) |c| @memset(c.store.ptr[0 .. storage.counter_words * 4], 0);
         }
         env.stats.wait_ns += nowNs() - t0;
-        self.done = if (failed == null) done_to else self.seq - 1;
+        var first_uncompleted_timeout_seq: ?u64 = null;
+        if (failed != null) {
+            for (self.flying.items) |f| {
+                if (f.cmd.timedOut() and !f.cmd.gpuCompleted()) {
+                    first_uncompleted_timeout_seq = f.seq;
+                    break;
+                }
+            }
+        }
+        const adv = computeDoneAdvance(
+            self.done,
+            self.timeout_done_cap,
+            self.seq,
+            done_to,
+            failed != null,
+            first_uncompleted_timeout_seq,
+        );
+        self.done = adv.done;
+        self.timeout_done_cap = adv.timeout_cap;
         // Reclaim previously retired fences before retiring this batch so peak retiring_len stays <= 254.
         self.reclaimRetiringFences();
-        const still_flying = self.flying.items.len > 0 and self.flying.items[self.flying.items.len - 1].seq > self.done;
+        const release_to = if (failed == null) done_to else self.seq - 1;
+        const still_flying = (failed == null and self.flying.items.len > 0 and self.flying.items[self.flying.items.len - 1].seq > release_to) or adv.has_uncompleted_timeout;
         var kept: usize = 0;
         for (self.flying.items) |f| {
-            if (f.seq > self.done) {
+            if (failed == null and f.seq > release_to) {
                 self.flying.items[kept] = f;
                 kept += 1;
                 continue;
@@ -3027,4 +3108,151 @@ test "pass Scheduler recovers a stalled wait, drains timing, and switches to Met
     try t.expect(sched.flying.items[0].fence.raw != null);
     try sched.syncState(env);
     try t.expectEqual(@as(usize, 1), sched.free_fences_n);
+}
+
+test "NoCopy commit-before-unmap: freeAlias, releaseMappedSlab, and batched drainRetired commit residency before unmap" {
+    const t = std.testing;
+    const Ev = enum { commit, unmap };
+    const Log = struct {
+        var events: [16]Ev = undefined;
+        var len: usize = 0;
+        fn reset() void {
+            len = 0;
+        }
+        fn onCommit() void {
+            if (len < events.len) {
+                events[len] = .commit;
+                len += 1;
+            }
+        }
+        fn onUnmap(_: ?*anyopaque) callconv(.c) void {
+            if (len < events.len) {
+                events[len] = .unmap;
+                len += 1;
+            }
+        }
+    };
+    const prev_hook = metal.setCommitResidentHookForTest(&Log.onCommit);
+    defer _ = metal.setCommitResidentHookForTest(prev_hook);
+
+    const NoopHooks = struct {
+        pub fn removeWriter(_: @This(), _: *Store) void {}
+        pub fn releaseTailBorrow(_: @This(), _: *storage.ArenaHandle) void {}
+    };
+
+    var counters: storage.MappedCounters = .{};
+    var stats: Stats = .{};
+    var dummy_byte: u8 = 0;
+
+    // 1. Direct `freeAlias`: must commit residency removal BEFORE calling unmap.
+    Log.reset();
+    stats.mapped_bytes = 4096;
+    const st1 = try gpa.create(Store);
+    st1.* = .{
+        .buffer = .{ .raw = null },
+        .at = 0,
+        .ptr = @ptrCast(&dummy_byte),
+        .len = 4096,
+        .origin = .{ .mapped = .{ .payload = null, .release = &Log.onUnmap } },
+    };
+    storage.MappedStorage.freeAlias(&counters, &stats, st1, NoopHooks{});
+    try t.expectEqualSlices(Ev, &.{ .commit, .unmap }, Log.events[0..Log.len]);
+    try t.expectEqual(@as(u64, 0), stats.mapped_bytes);
+
+    // 2. `releaseMappedSlab`: non-final ref does nothing; final ref commits BEFORE unmap.
+    Log.reset();
+    stats.mapped_bytes = 8192;
+    const slab = try gpa.create(storage.MappedSlab);
+    slab.* = .{
+        .buffer = .{ .raw = null },
+        .ptr = @ptrCast(&dummy_byte),
+        .len = 8192,
+        .payload = null,
+        .release_fn = &Log.onUnmap,
+        .refs = .init(2),
+    };
+    storage.MappedStorage.releaseMappedSlab(slab, &counters, &stats);
+    try t.expectEqual(@as(usize, 0), Log.len);
+    storage.MappedStorage.releaseMappedSlab(slab, &counters, &stats);
+    try t.expectEqualSlices(Ev, &.{ .commit, .unmap }, Log.events[0..Log.len]);
+    try t.expectEqual(@as(u64, 0), stats.mapped_bytes);
+
+    // 3. `Scheduler.drainRetired`: batches 3 ready aliases into ONE `commitResident()` BEFORE all 3 unmaps,
+    // while keeping 1 still-live alias (`seq > sched.done`) retired and un-freed.
+    Log.reset();
+    var sched: Scheduler = .{ .done = 5, .seq = 7 };
+    var profiler: KernelProfiler = .{};
+    var refused_fill: RefusedFill = .{};
+    var retired: std.ArrayList(*Store) = .empty;
+    defer {
+        for (retired.items) |st| gpa.destroy(st);
+        retired.deinit(gpa);
+        sched.writers.deinit(gpa);
+    }
+    var fake_dev: metal.Device = .{ .raw = null, .queue = null };
+    const env: ExecEnv = .{
+        .dev = &fake_dev,
+        .stats = &stats,
+        .narrow_mode = false,
+        .pass_bounds = .{},
+        .phase = 0,
+        .rdma_cfg = null,
+        .use_input_coherent = false,
+        .rdma_cb_stride = 0,
+        .refused_fill = &refused_fill,
+        .counters = null,
+        .profiler = &profiler,
+        .retired = &retired,
+        .mapped_counters = &counters,
+    };
+    stats.mapped_bytes = 4 * 4096;
+    for ([_]u64{ 3, 4, 6, 5 }) |seq_val| {
+        const st = try gpa.create(Store);
+        st.* = .{
+            .buffer = .{ .raw = null },
+            .at = 0,
+            .ptr = @ptrCast(&dummy_byte),
+            .len = 4096,
+            .seq = seq_val,
+            .origin = .{ .mapped = .{ .payload = null, .release = &Log.onUnmap } },
+        };
+        try retired.append(gpa, st);
+    }
+    sched.drainRetired(env);
+    try t.expectEqualSlices(Ev, &.{ .commit, .unmap, .unmap, .unmap }, Log.events[0..Log.len]);
+    try t.expectEqual(@as(usize, 1), retired.items.len);
+    try t.expectEqual(@as(u64, 6), retired.items[0].seq);
+    try t.expectEqual(@as(u64, 4096), stats.mapped_bytes);
+}
+
+test "waitUpto timeout safety: computeDoneAdvance never advances done past uncompleted timed-out pass" {
+    const t = std.testing;
+    // 1. Normal completion advances `done` to `done_to`.
+    const ok = Scheduler.computeDoneAdvance(0, null, 4, 3, false, null);
+    try t.expectEqual(@as(u64, 3), ok.done);
+    try t.expectEqual(@as(?u64, null), ok.timeout_cap);
+    try t.expect(!ok.has_uncompleted_timeout);
+
+    // 2. GPU error where all flying passes actually completed advances `done` to `seq - 1`.
+    const err_completed = Scheduler.computeDoneAdvance(0, null, 4, 1, true, null);
+    try t.expectEqual(@as(u64, 3), err_completed.done);
+    try t.expectEqual(@as(?u64, null), err_completed.timeout_cap);
+    try t.expect(!err_completed.has_uncompleted_timeout);
+
+    // 3. Uncompleted Metal 4 timeout on pass 2 (passes 1..3 flying): `done` MUST stop at 1 and latch `timeout_cap = 1`.
+    const timed_out = Scheduler.computeDoneAdvance(0, null, 4, 1, true, 2);
+    try t.expectEqual(@as(u64, 1), timed_out.done);
+    try t.expectEqual(@as(?u64, 1), timed_out.timeout_cap);
+    try t.expect(timed_out.has_uncompleted_timeout);
+
+    // 4. Subsequent sync/wait while `timeout_cap = 1` is still active MUST keep `done` clamped at 1.
+    const still_wedged = Scheduler.computeDoneAdvance(timed_out.done, timed_out.timeout_cap, 6, 5, false, null);
+    try t.expectEqual(@as(u64, 1), still_wedged.done);
+    try t.expectEqual(@as(?u64, 1), still_wedged.timeout_cap);
+    try t.expect(!still_wedged.has_uncompleted_timeout);
+
+    // 5. Once `timeout_cap` clears (`!metal.hasInFlightTimeout()`), `done` advances normally.
+    const cleared = Scheduler.computeDoneAdvance(still_wedged.done, null, 6, 5, false, null);
+    try t.expectEqual(@as(u64, 5), cleared.done);
+    try t.expectEqual(@as(?u64, null), cleared.timeout_cap);
 }
