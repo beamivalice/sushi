@@ -1408,8 +1408,24 @@ expect_red "tensor arena forbidden import of ../mlx.zig" 'src/tensor/arena.zig:1
 
 tree
 mkdir -p "$TMP/t/src/tensor"
+printf '%s\n' 'const mlx = @import("../mlx.zig");' 'pub fn f() void { _ = mlx; }' > "$TMP/t/src/tensor/storage.zig"
+expect_red "tensor storage import of ../mlx.zig" 'src/tensor/storage.zig:1:13 \[tensor-leaf-import\] -: forbidden leaf @import("../mlx.zig")'
+
+tree
+mkdir -p "$TMP/t/src/tensor"
+printf '%s\n' 'const std = @import("std");' 'pub fn f() usize { return @sizeOf(std.mem.Allocator); }' > "$TMP/t/src/tensor/types.zig"
+expect_red "tensor types import of std" 'src/tensor/types.zig:1:13 \[tensor-leaf-import\] -: forbidden leaf @import("std")'
+
+tree
+mkdir -p "$TMP/t/src/tensor"
+printf '%s\n' 'const pc = @import("pool_class.zig");' 'pub fn f() void { _ = pc; }' > "$TMP/t/src/tensor/types.zig"
+expect_red "tensor types import of pool_class.zig" 'src/tensor/types.zig:1:12 \[tensor-leaf-import\] -: forbidden leaf @import("pool_class.zig")'
+
+tree
+mkdir -p "$TMP/t/src/tensor"
+printf '%s\n' 'pub const Array = extern struct { ctx: ?*anyopaque = null };' > "$TMP/t/src/tensor/types.zig"
 printf '%s\n' 'const std = @import("std");' 'pub fn ok() usize { return @sizeOf(std.mem.Allocator); }' > "$TMP/t/src/tensor/pool_class.zig"
-printf '%s\n' 'const pc = @import("pool_class.zig");' 'const pt = @import("plan/plan_trace.zig");' 'const mlx = @import("../mlx.zig");' 'pub fn ok() void { _ = pc; _ = pt; _ = mlx; }' > "$TMP/t/src/tensor/storage.zig"
+printf '%s\n' 'const types = @import("types.zig");' 'const pc = @import("pool_class.zig");' 'const pt = @import("plan/plan_trace.zig");' 'pub fn ok() void { _ = types; _ = pc; _ = pt; }' > "$TMP/t/src/tensor/storage.zig"
 printf '%s\n' 'const storage = @import("storage.zig");' 'const metal = @import("../metal.zig");' 'pub fn ok() void { _ = storage; _ = metal; }' > "$TMP/t/src/tensor/pass.zig"
 printf '%s\n' 'const pass_mod = @import("pass.zig");' 'const mlx = @import("../mlx.zig");' 'pub fn ok() void { _ = pass_mod; _ = mlx; }' > "$TMP/t/src/tensor/pool.zig"
 printf '%s\n' 'const pass_mod = @import("pass.zig");' 'const pr = @import("plan/plan_region.zig");' 'pub fn ok() void { _ = pass_mod; _ = pr; }' > "$TMP/t/src/tensor/arena.zig"

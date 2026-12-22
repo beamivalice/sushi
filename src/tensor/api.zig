@@ -20,14 +20,15 @@ const split = @import("../unit_split.zig");
 const cooler_call = @import("../cooler_call.zig");
 const sorting = @import("sort.zig");
 const stock = @import("stock.zig");
+const types = @import("types.zig");
 
 const gpa = std.heap.c_allocator;
 
-// ── Core types (derived from `src/tensor/`, zero `mlx.zig` import) ───────────────────────────────
+// ── Core types (shared leaf `src/tensor/types.zig`, zero `mlx.zig` import) ───────────────────────
 
-pub const Arr = @typeInfo(@TypeOf(core.handle)).@"fn".return_type.?;
-pub const Stream = @typeInfo(@TypeOf(core.stream)).@"fn".return_type.?;
-pub const Dtype = core.Dtype;
+pub const Arr = types.Array;
+pub const Stream = types.Stream;
+pub const Dtype = types.Dtype;
 pub const Tensor = core.Tensor;
 pub const Error = core.Error;
 pub const LaunchError = kernel.LaunchError;

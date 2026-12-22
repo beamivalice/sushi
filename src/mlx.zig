@@ -12,34 +12,208 @@ const shared_cell = @import("shared_cell.zig");
 const err_name = @import("err_name.zig");
 const split = @import("unit_split.zig");
 const cooler_call = @import("cooler_call.zig");
+const types = @import("tensor/types.zig");
 
-// ── Opaque handle types ──
-pub const mlx_array = extern struct { ctx: ?*anyopaque = null };
-pub const mlx_stream = extern struct { ctx: ?*anyopaque = null };
-pub const mlx_vector_array = extern struct { ctx: ?*anyopaque = null };
+// ── Opaque handle types (shared zero-import leaf `src/tensor/types.zig`) ──
+pub const mlx_array = types.Array;
+pub const mlx_stream = types.Stream;
+pub const mlx_vector_array = types.ArrayVec;
 
 /// The engine of our own (`src/tensor`): every tensor/stream op routes here.
 pub const engine = @import("tensor/route.zig");
 
+/// Explicit declaration table of every `routed(...)` op exported under `-Dunits=true`
+/// (`src/cooler_unit.zig`). Kept explicit instead of scanning `mlx_*` prefixes so renames
+/// can never silently drop a `sushi_cooler_r_*` C-ABI symbol.
+pub const routed_ops = [_][:0]const u8{
+    "_mlx_array_is_available",
+    "mlx_array_free",
+    "mlx_array_strides",
+    "mlx_array_itemsize",
+    "mlx_array_data_bool",
+    "mlx_array_data_float32",
+    "mlx_array_data_float16",
+    "mlx_array_data_bfloat16",
+    "mlx_array_data_int32",
+    "mlx_array_data_uint16",
+    "mlx_array_data_uint32",
+    "mlx_array_data_uint8",
+    "mlx_vector_array_free",
+    "mlx_vector_array_size",
+    "mlx_vector_array_get",
+    "mlx_add",
+    "mlx_subtract",
+    "mlx_multiply",
+    "mlx_divide",
+    "mlx_floor_divide",
+    "mlx_negative",
+    "mlx_maximum",
+    "mlx_floor",
+    "mlx_round",
+    "mlx_sign",
+    "mlx_minimum",
+    "mlx_matmul",
+    "mlx_square",
+    "mlx_sqrt",
+    "mlx_rsqrt",
+    "mlx_exp",
+    "mlx_log",
+    "mlx_abs",
+    "mlx_tanh",
+    "mlx_cos",
+    "mlx_sin",
+    "mlx_erf",
+    "mlx_reshape",
+    "mlx_transpose",
+    "mlx_transpose_axes",
+    "mlx_expand_dims",
+    "mlx_squeeze",
+    "mlx_broadcast_to",
+    "mlx_take",
+    "mlx_take_axis",
+    "mlx_concatenate_axis",
+    "mlx_pad",
+    "mlx_softmax_axis",
+    "mlx_argmax_axis",
+    "mlx_copy",
+    "mlx_view",
+    "mlx_sort_axis",
+    "mlx_argsort_axis",
+    "mlx_topk_axis",
+    "mlx_cumsum",
+    "mlx_mean_axis",
+    "mlx_astype",
+    "mlx_equal",
+    "mlx_array_equal",
+    "mlx_remainder",
+    "mlx_where",
+    "mlx_arange",
+    "mlx_full",
+    "mlx_zeros",
+    "mlx_ones",
+    "mlx_slice",
+    "mlx_slice_update",
+    "mlx_power",
+    "mlx_less",
+    "mlx_greater",
+    "mlx_greater_equal",
+    "mlx_less_equal",
+    "mlx_quantized_matmul",
+    "mlx_gather_qmm",
+    "mlx_gather_mm",
+    "mlx_dequantize",
+    "mlx_quantize",
+    "mlx_sigmoid",
+    "mlx_sum_axis",
+    "mlx_max_axis",
+    "mlx_sum",
+    "mlx_conv1d",
+    "mlx_random_normal",
+    "mlx_argpartition_axis",
+    "mlx_take_along_axis",
+    "mlx_put_along_axis",
+    "mlx_logical_and",
+    "mlx_logical_or",
+    "mlx_repeat_axis",
+    "mlx_tile",
+    "mlx_log1p",
+    "mlx_logaddexp",
+    "mlx_stack_axis",
+    "mlx_split",
+    "mlx_fast_rms_norm",
+    "mlx_fast_layer_norm",
+    "mlx_fast_rope",
+    "mlx_fast_rope_dynamic",
+    "mlx_fast_scaled_dot_product_attention",
+    "mlx_any_axes",
+    "mlx_random_categorical",
+    "mlx_random_uniform",
+    "mlx_random_bits",
+    "mlx_random_randint",
+    "mlx_logsumexp_axis",
+    "mlx_all",
+    "mlx_isfinite",
+    "mlx_contiguous",
+    "mlx_max",
+};
+
+fn isListedRoutedOp(comptime name: []const u8) bool {
+    @setEvalBranchQuota(10_000);
+    for (routed_ops) |op_name| {
+        if (std.mem.eql(u8, op_name, name)) return true;
+    }
+    return false;
+}
+
 /// `name` routed directly to Sushi Cooler (`src/tensor/route.zig`).
 /// Under `-Dunits=true`: `cooler.o` exports `sushi_cooler_r_<name>`; all other units call it via `@extern`.
 fn routed(comptime name: [:0]const u8, comptime F: type) Spread(F, Routed(name, F).go).Fn {
+    if (comptime !isListedRoutedOp(name)) {
+        @compileError("routed: '" ++ name ++ "' is not listed in routed_ops");
+    }
     if (comptime split.export_cooler) {
         @export(&Routed(name, F).exportRun, .{ .name = "sushi_cooler_r_" ++ name, .visibility = .hidden });
     }
     return Spread(F, Routed(name, F).go).pick();
 }
 
+/// Comptime check that `routed_ops` has zero duplicates and every entry is a real declaration
+/// backed by `engine`.
+fn validateRoutedOps() void {
+    comptime {
+        @setEvalBranchQuota(100_000);
+        for (routed_ops, 0..) |op_name, i| {
+            for (routed_ops[0..i]) |prev| {
+                if (std.mem.eql(u8, prev, op_name)) {
+                    @compileError("routed_ops: duplicate entry '" ++ op_name ++ "'");
+                }
+            }
+            if (!@hasDecl(@This(), op_name)) {
+                @compileError("routed_ops: unknown declaration '" ++ op_name ++ "'");
+            }
+            if (!@hasDecl(engine, op_name)) {
+                @compileError("routed_ops: engine missing '" ++ op_name ++ "'");
+            }
+        }
+    }
+}
+
 /// Called from `src/cooler_unit.zig` under `-Dunits=true` to force-export every `routed(...)` symbol.
 pub fn exportAllRouted() void {
     comptime {
-        @setEvalBranchQuota(100_000);
-        for (std.meta.declarations(@This())) |decl_name| {
-            if (std.mem.startsWith(u8, decl_name, "mlx_") or std.mem.startsWith(u8, decl_name, "_mlx_")) {
-                _ = @field(@This(), decl_name);
+        validateRoutedOps();
+        for (routed_ops) |op_name| {
+            if (std.mem.eql(u8, op_name, "mlx_array_free")) {
+                _ = mlx_array_free_routed;
+            } else {
+                _ = @field(@This(), op_name);
             }
         }
-        _ = routed("mlx_array_free", fn (arr: mlx_array) callconv(.c) c_int);
+    }
+}
+
+/// Comptime check that every `routed(...)` declaration in `mlx.zig` is listed in `routed_ops`,
+/// `routed_ops` has zero duplicates or missing entries, and all shared C-ABI types match `tensor/types.zig`.
+pub fn verifyRoutedOps() void {
+    comptime {
+        @setEvalBranchQuota(100_000);
+        for (std.meta.declarations(@This())) |decl_name| {
+            _ = &@field(@This(), decl_name);
+        }
+        _ = &mlx_array_free_routed;
+        validateRoutedOps();
+
+        if (mlx_array != types.Array) @compileError("mlx_array != types.Array");
+        if (mlx_stream != types.Stream) @compileError("mlx_stream != types.Stream");
+        if (mlx_vector_array != types.ArrayVec) @compileError("mlx_vector_array != types.ArrayVec");
+        if (mlx_vector_string != types.StringVec) @compileError("mlx_vector_string != types.StringVec");
+        if (mlx_fast_metal_kernel != types.MetalKernel) @compileError("mlx_fast_metal_kernel != types.MetalKernel");
+        if (mlx_fast_metal_kernel_config != types.MetalKernelConfig) @compileError("mlx_fast_metal_kernel_config != types.MetalKernelConfig");
+        if (mlx_dtype != types.Dtype) @compileError("mlx_dtype != types.Dtype");
+        if (mlx_optional_int != types.OptionalInt) @compileError("mlx_optional_int != types.OptionalInt");
+        if (mlx_optional_float != types.OptionalFloat) @compileError("mlx_optional_float != types.OptionalFloat");
+        if (mlx_optional_dtype != types.OptionalDtype) @compileError("mlx_optional_dtype != types.OptionalDtype");
+        if (@typeInfo(types.Dtype).@"enum".tag_type != c_int) @compileError("types.Dtype tag_type != c_int");
     }
 }
 
@@ -245,47 +419,11 @@ fn Spread(comptime F: type, comptime go: anytype) type {
 }
 
 // ── Enums ──
-pub const mlx_dtype = enum(c_int) {
-    bool_ = 0,
-    uint8 = 1,
-    uint16 = 2,
-    uint32 = 3,
-    uint64 = 4,
-    int8 = 5,
-    int16 = 6,
-    int32 = 7,
-    int64 = 8,
-    float16 = 9,
-    float32 = 10,
-    float64 = 11,
-    bfloat16 = 12,
-    complex64 = 13,
-};
+pub const mlx_dtype = types.Dtype;
 
 // ── Optional types ──
-pub const mlx_optional_int = extern struct {
-    value: c_int = 0,
-    has_value: bool = false,
-
-    pub fn none() mlx_optional_int {
-        return .{ .value = 0, .has_value = false };
-    }
-    pub fn some(v: c_int) mlx_optional_int {
-        return .{ .value = v, .has_value = true };
-    }
-};
-
-pub const mlx_optional_float = extern struct {
-    value: f32 = 0,
-    has_value: bool = false,
-
-    pub fn none() mlx_optional_float {
-        return .{ .value = 0, .has_value = false };
-    }
-    pub fn some(v: f32) mlx_optional_float {
-        return .{ .value = v, .has_value = true };
-    }
-};
+pub const mlx_optional_int = types.OptionalInt;
+pub const mlx_optional_float = types.OptionalFloat;
 
 // ── Stream ──
 pub const mlx_stream_new = emptyHandle(mlx_stream);
@@ -343,9 +481,11 @@ pub fn newFloat(val: f32) HostArrayRefused!mlx_array {
 pub fn newBool(val: bool) HostArrayRefused!mlx_array {
     return made(mlx_array_new_bool(val));
 }
+const mlx_array_free_routed = routed("mlx_array_free", fn (arr: mlx_array) callconv(.c) c_int);
+
 /// An empty handle holds nothing.
 pub fn mlx_array_free(arr: mlx_array) c_int {
-    return if (arr.ctx == null) 0 else routed("mlx_array_free", fn (arr: mlx_array) callconv(.c) c_int)(arr);
+    return if (arr.ctx == null) 0 else mlx_array_free_routed(arr);
 }
 pub fn mlx_array_set(arr: *mlx_array, src: mlx_array) c_int {
     if (comptime split.call_cooler_extern) return cooler_call.call("mlx_array_set", .{ arr, src });
@@ -547,10 +687,7 @@ pub const mlx_logaddexp = routed("mlx_logaddexp", fn (res: *mlx_array, a: mlx_ar
 pub const mlx_stack_axis = routed("mlx_stack_axis", fn (res: *mlx_array, arrays: mlx_vector_array, axis: c_int, s: mlx_stream) callconv(.c) c_int);
 pub const mlx_split = routed("mlx_split", fn (res: *mlx_vector_array, a: mlx_array, num_splits: c_int, axis: c_int, s: mlx_stream) callconv(.c) c_int);
 
-pub const mlx_optional_dtype = extern struct {
-    value: mlx_dtype = .float32,
-    has_value: bool = false,
-};
+pub const mlx_optional_dtype = types.OptionalDtype;
 
 // ── Fast ops ──
 pub const mlx_fast_rms_norm = routed("mlx_fast_rms_norm", fn (res: *mlx_array, x: mlx_array, weight: mlx_array, eps: f32, s: mlx_stream) callconv(.c) c_int);
@@ -562,7 +699,7 @@ pub const mlx_fast_rope_dynamic = routed("mlx_fast_rope_dynamic", fn (res: *mlx_
 pub const mlx_fast_scaled_dot_product_attention = routed("mlx_fast_scaled_dot_product_attention", fn (res: *mlx_array, queries: mlx_array, keys: mlx_array, values: mlx_array, scale: f32, mask_mode: [*:0]const u8, mask_arr: mlx_array, sinks: mlx_array, force_fused: bool, s: mlx_stream) callconv(.c) c_int);
 
 // ── Vector of strings (for custom metal kernels) ──
-pub const mlx_vector_string = extern struct { ctx: ?*anyopaque = null };
+pub const mlx_vector_string = types.StringVec;
 pub fn mlx_vector_string_new_data(data: [*]const [*:0]const u8, size: usize) mlx_vector_string {
     if (comptime split.call_cooler_extern) return cooler_call.call("mlx_vector_string_new_data", .{ data, size });
     return engine.stringsNew(data, size);
@@ -574,7 +711,7 @@ pub fn mlx_vector_string_free(vec: mlx_vector_string) c_int {
 }
 
 // ── Custom Metal kernels ──
-pub const mlx_fast_metal_kernel_config = extern struct { ctx: ?*anyopaque = null };
+pub const mlx_fast_metal_kernel_config = types.MetalKernelConfig;
 pub fn mlx_fast_metal_kernel_config_new() mlx_fast_metal_kernel_config {
     if (comptime split.call_cooler_extern) return cooler_call.call("mlx_fast_metal_kernel_config_new", .{});
     return engine.configNew();
@@ -623,7 +760,7 @@ pub fn mlx_fast_metal_kernel_config_add_template_arg_bool(cls: mlx_fast_metal_ke
     return engine.refuse("mlx_fast_metal_kernel_config_add_template_arg_bool", "mlx disabled in this build");
 }
 
-pub const mlx_fast_metal_kernel = extern struct { ctx: ?*anyopaque = null };
+pub const mlx_fast_metal_kernel = types.MetalKernel;
 var raw_source_env: ?bool = null;
 
 /// Every custom kernel enters the engine with its source and header minified once, the header without unused helpers.
@@ -2140,4 +2277,9 @@ test "mlx_random_randint strictly stays in [low, high) with no float32 rounding 
             try t.expect(v < c.hi);
         }
     }
+}
+
+test "routed_ops table matches every routed declaration and shared tensor/types ABI" {
+    verifyRoutedOps();
+    try std.testing.expectEqual(@as(usize, 109), routed_ops.len);
 }
