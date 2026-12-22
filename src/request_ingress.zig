@@ -854,7 +854,7 @@ test "resolveSpecFlags: lookup_only activates only on lookup-only handles and ne
         m.lookup_spec = true;
         var xfm: @import("trunk.zig").Trunk = undefined;
         xfm.arch_state = .{};
-        xfm.arch_state.initAs(.dsv41, dsv41_state.State).* = .{ .model = &m };
+        xfm.arch_state.ensure(.dsv41, dsv41_state.State).* = .{ .model = &m };
         var lm: LoadedModel = undefined;
         lm.config = &cfg;
         lm.handle = null;

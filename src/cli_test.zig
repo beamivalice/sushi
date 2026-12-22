@@ -1425,7 +1425,7 @@ test "list: a downloaded pack with a newer published revision gets an update lin
     try writeCatalog(&w, 96, rows[0..list.len]);
     const out = w.buffered();
     var name_buf: [64]u8 = undefined;
-    const last = aliases[aliases.len - 1];
+    const last = list[list.len - 1];
     const last_prefix = try std.fmt.bufPrint(&name_buf, "{s}:{s} ", .{ last.name, last.tag });
     var lines = std.mem.splitScalar(u8, out, '\n');
     var saw_row = false;

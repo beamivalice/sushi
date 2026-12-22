@@ -138,7 +138,7 @@ const known_sched_hooks = [_][]const u8{
     "readyToBatch",       "coolerRows",           "sampleJoinedRows",                "observeBatchedTick",        "batchedForward",       "rowsForward",      "plannerObservesPlainRows", "tickClass",
     "mtpGroupable",       "initRequest",          "checkKvQuant",                    "coldLoadBill",              "modelStateBytes",      "parkedStateBytes", "releaseParked",            "commitsAtCull",
     "prepareCommit",      "publishLive",          "commitOwn",                       "cancelledNeedsCheckpoints", "handoffHistory",       "mtpHeadCommit",    "restoreTarget",            "restoreEnd",
-    "writeThrough",       "thoughtGrid",          "armThoughtPoint",                 "afterSpecBlock",            "endRequest",           "resetForRetry",    "flushResident",            "logCheckpointsKept",
+    "writeThrough",       "thoughtGrid",          "armThoughtPoint",                 "armDecodeEndPoint",       "takeDecodeEndPoint",   "afterSpecBlock",   "endRequest",               "resetForRetry",    "flushResident",            "logCheckpointsKept",
     "prepare_commit_label", "cancelled_entry_label", "rows_company_min",             "joined_rows_min",           "parkState",            "parkedBesideLive", "restorePause",             "restoreResume",
     "allowsHostedNarrow", "single_request_streamed_one_row", "packedPrefillEligible", "packedMaxTokens",          "forwardPrefillRows",
 };
@@ -148,6 +148,8 @@ const internal_sched_exports = [_][]const u8{
     "groupBudget",
     "allocateDraftWidthsWithFloor",
     "groupCostPolicy",
+    "PackedLayout",
+    "slotCopyEligible",
 };
 
 fn isKnownSchedDecl(comptime name: []const u8) bool {
