@@ -9,6 +9,7 @@
 //! 5. Billing (`pageGeometryFor`, `ledgerTermsOffloaded`, `arch/kv_offload`), `coolerPipelineScope`,
 //!    `envelopeKey`, `reconfigSeats` static `N_SLABS` pin-headroom gate, and `plan.Mode.dry` no-op.
 const std = @import("std");
+const err_name = @import("../err_name.zig");
 const testing = std.testing;
 const mlx = @import("../tensor.zig");
 const api = @import("../tensor/api.zig");
@@ -690,10 +691,11 @@ test "qwen4 offload: Looped SSMCheckpoint packs 24-byte LOOP_OFFLOAD_MAGIC with 
 
     const Counter = struct {
         var truncated_to: usize = 0;
-        fn trunc(_: *anyopaque, _: u8, _: u8, keep_pos: usize) anyerror!void {
+        fn trunc(_: *anyopaque, _: u8, _: u8, keep_pos: usize) err_name.Result(void) {
             truncated_to = keep_pos;
+            return .of({});
         }
-        fn rel(_: *anyopaque, _: u8, _: u8) void {}
+        fn rel(_: *anyopaque, _: u8, _: u8) callconv(.c) void {}
     };
     Counter.truncated_to = 0;
     const vt: qwen4_qsa_state.OffloadVTable = .{ .truncate = Counter.trunc, .release = Counter.rel };

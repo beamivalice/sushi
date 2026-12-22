@@ -6,6 +6,7 @@ const arch_msl = @import("msl.zig");
 const kv_cache = @import("../kv_cache.zig");
 const ssm_cache = @import("../ssm_cache.zig");
 const std = @import("std");
+const err_name = @import("../err_name.zig");
 const mlx = @import("../tensor.zig");
 const mlx_pages = @import("../tensor_pages.zig");
 const prefix_aux_types = @import("../arch/prefix_aux_types.zig");
@@ -45,8 +46,12 @@ pub const markPosOf = prefix_aux_types.markPosOf;
 /// Callback table binding a live `QsaEntryAccel` to a `qwen4_offload.Runtime` layer slot
 /// without introducing a circular import between `qwen4_qsa_state` (Tier 0) and `qwen4_offload`.
 pub const OffloadVTable = struct {
-    truncate: *const fn (ctx: *anyopaque, req_slot: u8, layer_ord: u8, keep_pos: usize) anyerror!void,
-    release: *const fn (ctx: *anyopaque, req_slot: u8, layer_ord: u8) void,
+    truncate: *const fn (ctx: *anyopaque, req_slot: u8, layer_ord: u8, keep_pos: usize) err_name.Result(void),
+    release: *const fn (ctx: *anyopaque, req_slot: u8, layer_ord: u8) callconv(.c) void,
+
+    comptime {
+        err_name.assertNoRawErrors(@This());
+    }
 };
 
 /// QSA-owned live accelerator state stored inline inside `SSMCacheEntry.aux_ext`.
@@ -95,7 +100,7 @@ pub const QsaEntryAccel = struct {
         if (!self.offload_bound) return;
         const ctx = self.offload_ctx orelse return;
         const vt = self.offload_vt orelse return;
-        try vt.truncate(ctx, self.offload_slot, self.offload_ord, keep_pos);
+        try vt.truncate(ctx, self.offload_slot, self.offload_ord, keep_pos).unwrap();
     }
 
     pub fn freeBuffers(self: *QsaEntryAccel) void {

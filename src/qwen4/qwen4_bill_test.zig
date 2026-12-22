@@ -4491,3 +4491,72 @@ test "QW-20 qwen4 billing regression: pleCheckpointBytes bills +184320 B/cp with
         retainedSsmCheckpointBytes(&cfg, seq, 0, chunk),
     );
 }
+
+test "qwen4 cross-unit seam: OffloadVTable uses err_name.Result / C-ABI and qwen4_offload carries no dead trunk_reg" {
+    const err_name = @import("../err_name.zig");
+    const qwen4_offload = @import("qwen4_offload.zig");
+    const t = std.testing;
+
+    // 1. OffloadVTable.truncate must marshal errors via err_name.Result(void), never raw Zig error_union across units.
+    const TruncFn = @typeInfo(@FieldType(qwen4_qsa_state.OffloadVTable, "truncate")).pointer.child;
+    const TruncRet = @typeInfo(TruncFn).@"fn".return_type.?;
+    try t.expect(err_name.isResultType(TruncRet));
+
+    // 2. OffloadVTable.release crosses engine.o / qwen4.o / qwen4_forward.o and must use C calling convention.
+    const RelFn = @typeInfo(@FieldType(qwen4_qsa_state.OffloadVTable, "release")).pointer.child;
+    try t.expectEqual(std.builtin.CallingConvention.c, @typeInfo(RelFn).@"fn".attrs.@"callconv");
+
+    // Behavioral round-trip: QsaEntryAccel.truncateOffload unwraps Known & unmapped errors via err_name.Result(void),
+    // and QsaEntryAccel.freeBuffers invokes C-ABI release and clears the binding.
+    const MockOffload = struct {
+        mode: enum { ok, invalid_slot, unmapped } = .ok,
+        last_keep: usize = 0,
+        released: usize = 0,
+        released_slot: u8 = 0,
+        released_ord: u8 = 0,
+
+        fn truncate(raw: *anyopaque, _: u8, _: u8, keep_pos: usize) err_name.Result(void) {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.last_keep = keep_pos;
+            return switch (self.mode) {
+                .ok => .of({}),
+                .invalid_slot => .fail(error.InvalidSlot),
+                .unmapped => .fail(error.CustomOffloadTrap),
+            };
+        }
+        fn release(raw: *anyopaque, req_slot: u8, layer_ord: u8) callconv(.c) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.released += 1;
+            self.released_slot = req_slot;
+            self.released_ord = layer_ord;
+        }
+    };
+    const vt: qwen4_qsa_state.OffloadVTable = .{
+        .truncate = MockOffload.truncate,
+        .release = MockOffload.release,
+    };
+    var mock: MockOffload = .{};
+    var acc: qwen4_qsa_state.QsaEntryAccel = .{};
+    acc.bindOffload(&mock, &vt, 3, 7);
+
+    try acc.truncateOffload(128);
+    try t.expectEqual(@as(usize, 128), mock.last_keep);
+
+    mock.mode = .invalid_slot;
+    try expectError(error.InvalidSlot, acc.truncateOffload(64));
+
+    mock.mode = .unmapped;
+    try expectError(error.EngineFailed, acc.truncateOffload(32));
+    try t.expectEqualStrings("CustomOffloadTrap", err_name.last());
+
+    acc.freeBuffers();
+    try t.expectEqual(@as(usize, 1), mock.released);
+    try t.expectEqual(@as(u8, 3), mock.released_slot);
+    try t.expectEqual(@as(u8, 7), mock.released_ord);
+    try t.expect(!acc.offload_bound);
+
+    // 3. Dead split-brain module-level trunk_reg registry must not exist on qwen4_offload.
+    try t.expect(!@hasDecl(qwen4_offload, "registerForTrunk"));
+    try t.expect(!@hasDecl(qwen4_offload, "runtimeForTrunk"));
+    try t.expect(!@hasDecl(qwen4_offload, "unregisterForTrunk"));
+}
