@@ -6,15 +6,15 @@ const request_fields = @import("request_fields.zig");
 const request_arm = @import("request_arm.zig");
 const json_text = @import("text/json_text.zig");
 const trunk = @import("trunk.zig");
-const tokenizer_mod = @import("text/tokenizer.zig");
-const tokenize_cache_mod = @import("text/tokenize_cache.zig");
-const chat_mod = @import("chat.zig");
-const think_tags = @import("think_tags.zig");
+const tokenizer_mod = @import("text_chat.zig").tokenizer;
+const tokenize_cache_mod = @import("text_chat.zig").tokenize_cache;
+const chat_mod = @import("text_chat.zig").chat;
+const think_tags = @import("text_chat.zig").think_tags;
 const model_mod = @import("model.zig");
 const arch_config = @import("arch/config.zig");
 const effort_mod = @import("effort.zig");
 const log = @import("log.zig");
-const tool_calls_mod = @import("tool_calls.zig");
+const tool_calls_mod = @import("text_chat.zig").tool_calls;
 const responses_mod = @import("responses.zig");
 const model_registry_mod = @import("model_registry.zig");
 const Tokenizer = tokenizer_mod.Tokenizer;
@@ -112,7 +112,7 @@ pub fn cachedFormatChat(
 ) ![]u32 {
     const cache_ptr: ?*tokenize_cache_mod.TokenizeCache = if (lm.tokenize_cache) |*tc| tc else null;
     const key_opt: ?tokenize_cache_mod.TokenizeCache.Key = if (cache_ptr) |cache|
-        try tokenize_cache_mod.TokenizeCache.keyForCapped(allocator, messages, tools_json, tool_choice_instruction, enable_thinking, reasoning_effort, continue_final, chat_config.preserve_thinking, @min(cache.max_entry_bytes, cache.max_key_bytes))
+        try tokenize_cache_mod.TokenizeCache.keyForCapped(allocator, messages, tools_json, tool_choice_instruction, enable_thinking, reasoning_effort, continue_final, chat_config.preserve_thinking, cache.maxKeyBytes())
     else
         null;
     defer if (key_opt) |key| allocator.free(key.bytes);
@@ -1806,7 +1806,7 @@ test "tool_choice none on any surface: the template's one-token opener is a stop
     var config = chat_mod.ChatConfig{ .chat_template = @embedFile("fixtures/qwen38_flash_next_chat_template.jinja"), .bos_token = null, .eos_token = "<|im_end|>", .add_bos_token = false, .allocator = a };
     try config.compile();
     defer config.dropCompiled();
-    const opener = tok.special_tokens.get("<tool_call>").?;
+    const opener = tok.specialTokenId("<tool_call>").?;
     const eos = [_]u32{ 5, 6 };
 
     const stop = try noneEndFor(a, true, &tok, &config, .none, &eos);
@@ -1879,14 +1879,14 @@ test "M-47: cachedFormatChat does not insert over-context prompts into TokenizeC
     const ok_msgs = [_]chat_mod.Message{.{ .role = "user", .content = "hi" }};
     const ok_ids = try cachedFormatChat(a, io, &lm, &tok, &chat_cfg, &ok_msgs, null, null, false, null, false);
     defer a.free(ok_ids);
-    try std.testing.expectEqual(@as(usize, 1), lm.tokenize_cache.?.entries.items.len);
+    try std.testing.expectEqual(@as(usize, 1), lm.tokenize_cache.?.entryCount());
 
     const over_msgs = [_]chat_mod.Message{.{ .role = "user", .content = "this prompt is way longer than 8 tokens" }};
     const over_ids = try cachedFormatChat(a, io, &lm, &tok, &chat_cfg, &over_msgs, null, null, false, null, false);
     defer a.free(over_ids);
     try std.testing.expect(over_ids.len > 8);
     // Over-context prompt must NOT be cached.
-    try std.testing.expectEqual(@as(usize, 1), lm.tokenize_cache.?.entries.items.len);
+    try std.testing.expectEqual(@as(usize, 1), lm.tokenize_cache.?.entryCount());
 }
 
 test "samplingMinP applies model gen_min_p default and honors explicit 0 override" {

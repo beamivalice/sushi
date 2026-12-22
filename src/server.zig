@@ -1,10 +1,10 @@
 const std = @import("std");
 const trunk = @import("trunk.zig");
-const tokenizer_mod = @import("text/tokenizer.zig");
-const prompt_tok_cache_mod = @import("text/prompt_tok_cache.zig");
+const tokenizer_mod = @import("text_chat.zig").tokenizer;
+const prompt_tok_cache_mod = @import("text_chat.zig").prompt_tok_cache;
 const generate_mod = @import("generate.zig");
-const chat_mod = @import("chat.zig");
-const decode_constraints = @import("text/decode_constraints.zig");
+const chat_mod = @import("text_chat.zig").chat;
+const decode_constraints = @import("text_chat.zig").decode_constraints;
 const model_mod = @import("model.zig");
 const model_parse = @import("model_parse.zig");
 const log = @import("log.zig");
@@ -1550,7 +1550,7 @@ fn promptTokCacheStats(registry: *ModelRegistry) prompt_tok_cache_mod.StatsSnaps
         const entry = entry_ptr.*;
         if (entry.state != .ready) continue;
         if (entry.tokenizer) |tok| {
-            if (tok.prompt_tok_cache) |cache| total.add(cache.statsSnapshot());
+            if (tok.promptTokCacheStats()) |st| total.add(st);
         }
     }
     return total;

@@ -15,6 +15,7 @@ pub const unit_split = @import("unit_split.zig");
 pub const unit_call = @import("unit_call.zig");
 pub const server_api_backend = @import("server_api_backend.zig");
 pub const host_backend = struct {};
+pub const text_chat_backend = struct {};
 pub const media_backend = struct {};
 pub const engram_backend = struct {};
 pub const engine_backend = struct {};

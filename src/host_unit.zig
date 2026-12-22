@@ -14,8 +14,8 @@ const shared_all = @import("shared_all.zig");
 const server_state = @import("server_state.zig");
 const request_arm = @import("request_arm.zig");
 const model_registry_mod = @import("model_registry.zig");
-const tokenizer_mod = @import("text/tokenizer.zig");
-const decode_constraints = @import("text/decode_constraints.zig");
+const tokenizer_mod = @import("text_chat.zig").tokenizer;
+const decode_constraints = @import("text_chat.zig").decode_constraints;
 
 const host_cells = engine_dylib_mod.host_cells;
 
@@ -26,6 +26,7 @@ pub const log = main_mod.log;
 pub const unit_split = @import("unit_split.zig");
 pub const unit_call = @import("unit_call.zig");
 pub const host_backend = @import("host_backend.zig");
+pub const text_chat_backend = struct {};
 pub const server_api_backend = struct {};
 pub const media_backend = struct {};
 pub const engram_backend = struct {};

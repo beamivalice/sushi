@@ -469,9 +469,9 @@ pub fn replyEndTurn(ld: *Load, dir: []const u8, reqs: []const Group.Req, from: u
     try sv.init(ld, dir);
     defer sv.deinit();
     // The reply's edges read as text the template keeps, and its stop as the template's end of turn.
-    try sv.tok.id_to_token.put(said.items[0], "a");
-    try sv.tok.id_to_token.put(said.items[at - 1], "b");
-    try sv.tok.special_tokens.put(try a.dupe(u8, "<|im_end|>"), eos[0]);
+    try sv.tok.addTestIdToToken(said.items[0], "a");
+    try sv.tok.addTestIdToToken(said.items[at - 1], "b");
+    try sv.tok.addTestSpecial(try a.dupe(u8, "<|im_end|>"), eos[0]);
     var ending: [8]Group.Req = @splat(reqs[0]);
     @memcpy(ending[0..reqs.len], reqs);
     ending[0].eos = &eos;

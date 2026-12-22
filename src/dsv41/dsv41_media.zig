@@ -2,7 +2,7 @@
 //! Images only, no M-RoPE. The rows are spliced inside the model's own pass.
 const std = @import("std");
 const arch_config = @import("../arch/config.zig");
-const chat = @import("../chat.zig");
+const chat = @import("../text_chat.zig").chat;
 const log = @import("../log.zig");
 const model = @import("../model.zig");
 const model_parse = @import("../model_parse.zig");

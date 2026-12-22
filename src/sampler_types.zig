@@ -7,7 +7,7 @@
 const std = @import("std");
 const mlx = @import("tensor.zig");
 const seen_penalty = @import("seen_penalty.zig");
-const decode_constraints = @import("text/decode_constraints.zig");
+const decode_constraints = @import("text_chat.zig").decode_constraints;
 
 pub const CallForce = decode_constraints.CallForce;
 pub const Constraint = decode_constraints.Constraint;

@@ -75,7 +75,7 @@ fn checkLateFixture(comptime C: type, dir: []const u8, ids: []const u32) !void {
     const a = testing.allocator;
     const mtp_policy = @import("mtp_policy.zig");
     const prefill_job = @import("prefill_job.zig");
-    const Tokenizer = @import("text/tokenizer.zig").Tokenizer;
+    const Tokenizer = @import("text_chat.zig").tokenizer.Tokenizer;
     var cooler: Load = undefined;
     try cooler.prepare(C, dir, true);
     // This contract test exercises concurrent joined rounds and image splicing after `warmServed`;
@@ -467,7 +467,7 @@ fn checkLateDenseFollowUp(comptime C: type, dir: []const u8, ids: []const u32) !
     const turn = arch_handle.turnFor(cooler.h, &cooler.config);
     defer turn.end();
     defer arch_sched.endRequest(&cooler.config);
-    var tok = @import("text/tokenizer.zig").Tokenizer.initEmpty(a);
+    var tok = @import("text_chat.zig").tokenizer.Tokenizer.initEmpty(a);
     defer tok.deinit();
     try cooler.xfm.resetCache();
     var job = try @import("prefill_job.zig").PrefillJob.init(io, a, cooler.xfm, &tok, prompt, 2, .{ .temperature = 0 }, &.{}, .{ .pinned_prefill_chunk = chunk });

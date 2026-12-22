@@ -1,11 +1,11 @@
 //! Reading a request: query parameters, sampling and budget fields, cache key,
 //! content parts and tool definitions. Pure functions of the bytes, so the host tier tests them.
-const chat_mod = @import("chat.zig");
+const chat_mod = @import("text_chat.zig").chat;
 const log = @import("log.zig");
 const std = @import("std");
 const json_text = @import("text/json_text.zig");
 const trunk = @import("trunk.zig");
-const json_schema = @import("text/json_schema.zig");
+const json_schema = @import("text_chat.zig").json_schema;
 const testing = std.testing;
 
 /// Hard cap on the number of items in a Responses `input` array (and expanded compaction items).
@@ -416,12 +416,12 @@ pub fn strictSchemaFault(allocator: std.mem.Allocator, holder: SchemaHolder, has
     }
     const schema = holder.obj.get("schema") orelse return null;
     var detail: json_schema.Detail = .{};
-    var parsed = json_schema.parseExplained(allocator, schema, &detail) catch |err| {
+    const relaxed_opt = json_schema.validateExplained(allocator, schema, &detail) catch |err| {
         const what = if (detail.len > 0) detail.text() else @errorName(err);
         return std.fmt.allocPrint(allocator, "{s}.schema cannot be enforced as a strict schema: {s}", .{ holder.path, what }) catch null;
     };
-    defer parsed.deinit();
-    const relaxed = parsed.relaxed orelse return null;
+    const relaxed = relaxed_opt orelse return null;
+    defer allocator.free(relaxed);
     return std.fmt.allocPrint(allocator, "{s}.schema cannot be enforced as a strict schema: {s}", .{ holder.path, relaxed }) catch null;
 }
 

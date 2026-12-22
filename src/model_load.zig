@@ -23,15 +23,15 @@ const arch_cooler = @import("arch/handle.zig");
 const mlx = @import("tensor.zig");
 const metal = @import("metal.zig");
 const trunk = @import("trunk.zig");
-const tokenizer_mod = @import("text/tokenizer.zig");
+const tokenizer_mod = @import("text_chat.zig").tokenizer;
 const generate_mod = @import("generate.zig");
 const mtp_policy = @import("mtp_policy.zig");
 const spec_kind = @import("spec_kind.zig");
 const model_mod = @import("model.zig");
 const model_parse = @import("model_parse.zig");
 const model_weights = @import("model_weights.zig");
-const chat_mod = @import("chat.zig");
-const tokenize_cache_mod = @import("text/tokenize_cache.zig");
+const chat_mod = @import("text_chat.zig").chat;
+const tokenize_cache_mod = @import("text_chat.zig").tokenize_cache;
 const model_registry_mod = @import("model_registry.zig");
 const model_settings = @import("model_settings.zig");
 const model_discovery = @import("model_discovery.zig");
@@ -158,14 +158,14 @@ pub const CpuState = @import("model_load/params.zig").CpuState;
 /// Merges chat-template EOS, `<|endoftext|>`, and non-zero `<pad>` stop IDs from `tok`/`cc` into `config`.
 pub fn mergeTokenizerEos(config: *ModelConfig, tok: *const Tokenizer, cc: *const ChatConfig) void {
     if (cc.eos_token) |eos_str| {
-        if (tok.special_tokens.get(eos_str)) |eos_id| {
+        if (tok.specialTokenId(eos_str)) |eos_id| {
             if (!config.isEosToken(eos_id)) config.addEosToken(eos_id);
         }
     }
-    if (tok.special_tokens.get("<|endoftext|>")) |eot_id| {
+    if (tok.specialTokenId("<|endoftext|>")) |eot_id| {
         if (!config.isEosToken(eot_id)) config.addEosToken(eot_id);
     }
-    if (tok.special_tokens.get("<pad>")) |pad_id| {
+    if (tok.specialTokenId("<pad>")) |pad_id| {
         if (pad_id > 0 and !config.isEosToken(pad_id)) {
             config.addEosToken(pad_id);
         }
@@ -1343,8 +1343,8 @@ test "L6 differential parity: AsyncCpuPreload produces identical CpuState and EO
     try testing.expect(async_state.config.isEosToken(2));
     try testing.expect(async_state.config.isEosToken(3));
     try testing.expect(async_state.config.isEosToken(4));
-    try testing.expectEqual(sync_state.tok.vocab.count(), async_state.tok.vocab.count());
-    try testing.expectEqual(sync_state.tok.special_tokens.count(), async_state.tok.special_tokens.count());
+    try testing.expectEqual(sync_state.tok.vocabCount(), async_state.tok.vocabCount());
+    try testing.expectEqual(sync_state.tok.specialCount(), async_state.tok.specialCount());
 
     // Error path: invalid tokenizer.json must fail cleanly on awaitAndMerge / finish without leaking config or wrapper.
     try tmp.dir.writeFile(io, .{ .sub_path = "tokenizer.json", .data = "not json" });

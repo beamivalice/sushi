@@ -19,6 +19,7 @@ const build_options = @import("build_options");
 pub const Unit = enum {
     monolithic,
     shared_cells,
+    text_chat,
     host,
     engine,
     engram,
@@ -116,6 +117,14 @@ pub const export_server_api: bool = units_enabled and current == .server_api;
 /// (`sushi_host_api_*`) in `host.o` instead of compiling `update.zig`, `pack_update.zig`, or
 /// `loop_download.zig` locally.
 pub const call_host_extern: bool = units_enabled and current == .server_api;
+
+/// True when this compile unit calls pure-CPU `text_chat.o` via C-ABI `extern` symbols
+/// (`sushi_text_chat_*`) instead of compiling `text/tokenizer*`, `template/*`, `chat.zig`,
+/// `text/json_grammar*`, `tool_calls/*`, `reply*`, or `<arch>_chat.zig` bodies locally.
+pub const call_text_chat_extern: bool = units_enabled and current != .text_chat;
+
+/// True when this compile unit (`text_chat.o`) exports `sushi_text_chat_*` C-ABI symbols.
+pub const export_text_chat: bool = units_enabled and current == .text_chat;
 
 /// True when a test binary or `sushi-ubench` links precompiled `metallib_resolve_test.o`.
 pub const call_metallib_extern: bool = optBool("unit_extern_metallib", false);

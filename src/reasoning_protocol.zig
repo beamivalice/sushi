@@ -9,54 +9,24 @@ const std = @import("std");
 const json_grammar = @import("text/json_grammar.zig");
 const token_mask = @import("text/token_mask.zig");
 const reply_tags = @import("reply_tags.zig");
+const abi = @import("text_chat_abi.zig");
 
 /// Bound for a delimiter or a complete assistant header.
-pub const MAX_MARKER_BYTES = 128;
+pub const MAX_MARKER_BYTES = abi.MAX_MARKER_BYTES;
 /// Canonical token encoding of the longest delimiter.
-pub const MAX_FORCED_TOKENS = MAX_MARKER_BYTES;
+pub const MAX_FORCED_TOKENS = abi.MAX_FORCED_TOKENS;
 /// Recovery: remaining header + close delimiter + final header.
-pub const MAX_TRANSITION_TOKENS = 3 * MAX_FORCED_TOKENS;
+pub const MAX_TRANSITION_TOKENS = abi.MAX_TRANSITION_TOKENS;
 /// Flat storage for one delimiter's per-suffix canonical encodings (the
 /// remainder after each possible partial match). Worst case every suffix
 /// needs the full token budget.
-pub const SUFFIX_TABLE_BYTES = MAX_MARKER_BYTES * MAX_FORCED_TOKENS;
+pub const SUFFIX_TABLE_BYTES = abi.SUFFIX_TABLE_BYTES;
 
-pub const SuffixRun = struct { offset: u32, len: u8 };
-const empty_suffix: [MAX_MARKER_BYTES]SuffixRun = @splat(.{ .offset = 0, .len = 0 });
+pub const SuffixRun = abi.SuffixRun;
 
-/// Where the constrained JSON payload begins in the generated stream, for
-/// response routing: `token_index` is the index of the generated token that
-/// carries the first payload byte, `byte_offset` the offset within that
-/// token's decoded text. Generation is authoritative — response emitters use
-/// this instead of re-parsing marker text that may legitimately appear inside
-/// JSON string data.
-pub const ConstraintSpan = struct { token_index: u32, byte_offset: u32 };
-
-/// Byte offset of the payload start within the token that carried it: the
-/// token's own byte length minus the payload suffix it carried. Special
-/// tokens have no bytes — the caller passes null and the payload begins
-/// AFTER the token (the caller expresses that in the token index).
-pub fn payloadByteOffset(token_bytes: ?[]const u8, suffix: []const u8) u32 {
-    const b = token_bytes orelse return 0;
-    std.debug.assert(suffix.len <= b.len);
-    return @intCast(b.len - suffix.len);
-}
-
-/// Whether `bytes` can extend or complete `opener` from SOME cursor: the
-/// production candidate predicate. A token qualifies when it is a prefix of
-/// some opener suffix (continuation) or some opener suffix is a prefix of it
-/// (completion, possibly with payload). Shared by the model-level candidate
-/// builder and the tests so the two can never drift.
-pub fn openerCandidateBytesMatch(opener: []const u8, bytes: []const u8) bool {
-    if (bytes.len == 0) return false;
-    const without_lead = std.mem.trimStart(u8, bytes, " \t\r\n");
-    if (without_lead.len > 0 and (std.mem.startsWith(u8, opener, without_lead) or std.mem.startsWith(u8, without_lead, opener))) return true;
-    for (0..opener.len) |k| {
-        const rest = opener[k..];
-        if (std.mem.startsWith(u8, rest, bytes) or std.mem.startsWith(u8, bytes, rest)) return true;
-    }
-    return false;
-}
+pub const ConstraintSpan = abi.ConstraintSpan;
+pub const payloadByteOffset = abi.payloadByteOffset;
+pub const openerCandidateBytesMatch = abi.openerCandidateBytesMatch;
 
 fn isJsonWhitespaceRun(bytes: []const u8) bool {
     for (bytes) |c| {
@@ -71,289 +41,11 @@ fn isJsonWhitespaceRun(bytes: []const u8) bool {
 pub const BARE_THINK_OPENER = "<think>";
 pub const BARE_THINK_CLOSER = "</think>";
 
-pub const Header = struct {
-    text: []const u8,
-    target: Phase,
-    candidates: []const u32 = &.{},
-    suffix: []const SuffixRun = &empty_suffix,
-    tokens: []const u32 = &.{},
-};
-pub const Special = struct { id: u32, text: []const u8 };
-
-pub const Protocol = struct {
-    headers: [16]Header = undefined,
-    header_len: u8 = 0,
-    specials: [16]Special = undefined,
-    special_len: u8 = 0,
-    initial_phase: ?Phase = null,
-    initial_cursor: u8 = 0,
-    initial_candidates: u32 = 0,
-    /// Special-token id whose text equals the opener, when the tokenizer has
-    /// one. Special tokens keep their identity: `TokenBytes.bytes` is null
-    /// for them by design, so they never ride the ordinary-byte candidates.
-    opener_atomic: ?u32 = null,
-    /// Atomic id for the close delimiter, when one exists.
-    closer_atomic: ?u32 = null,
-    /// Model-level candidate index (borrowed from `LoadedModel`): ordinary
-    /// tokens whose bytes are a prefix of the opener or complete it. Only
-    /// consulted in the choice phase.
-    opener_candidates: []const u32 = &.{},
-
-    opener_buf: [MAX_MARKER_BYTES]u8 = undefined,
-    opener_len: u8 = 0,
-    closer_buf: [MAX_MARKER_BYTES]u8 = undefined,
-    closer_len: u8 = 0,
-    forced_buf: [MAX_FORCED_TOKENS]u32 = undefined,
-    forced_len: u8 = 0,
-    /// Canonical remainder encodings per partial-match length: entry k spells
-    /// `closer_buf[k..]` in ordinary bytes. `len == 0` marks an unencodable
-    /// suffix — forced recovery from that partial state is refused (safe
-    /// stop), never approximated.
-    closer_suffix: []const SuffixRun = &empty_suffix,
-    closer_suffix_buf: []const u32 = &.{},
-    /// Same for the opener (choice state): entry k spells `opener_buf[k..]`.
-    opener_suffix: []const SuffixRun = &empty_suffix,
-    opener_suffix_buf: []const u32 = &.{},
-    /// Model-level candidate set (borrowed from `LoadedModel`): ordinary
-    /// tokens whose bytes CONTAIN the full close delimiter — the only tokens
-    /// that can complete the close from match state 0. The reasoning-phase
-    /// mask validates their payload suffixes before they can be sampled.
-    closer_span_candidates: []const u32 = &.{},
-
-    pub fn jsonOnly() Protocol {
-        var p = Protocol{ .initial_phase = .json_body };
-        _ = p.setCloser(BARE_THINK_CLOSER);
-        return p;
-    }
-
-    /// Keep the rendered prefix but make reasoning unreachable. If a
-    /// template already committed analysis, finish its structural header,
-    /// close the empty segment, and enter a final header under the mask.
-    /// The caller interns the temporary rule text in its model cache.
-    pub fn finalOnly(self: *Protocol, buffer: []u8) bool {
-        const state = self.startState();
-        if (state.phase == .json_body) return true;
-        if (state.phase == .choice) {
-            self.initial_phase = .json_body;
-            return true;
-        }
-        var final: []const u8 = "";
-        for (self.headers[0..self.header_len]) |rule| {
-            if (rule.target == .json_body) {
-                final = rule.text;
-                break;
-            }
-        }
-        if (state.phase == .header) {
-            var finals: u32 = 0;
-            for (self.headers[0..self.header_len], 0..) |rule, i| {
-                if (rule.target == .json_body) finals |= @as(u32, 1) << @intCast(i);
-            }
-            if (state.header_candidates & finals != 0) {
-                self.initial_candidates = state.header_candidates & finals;
-                return true;
-            }
-        }
-        var prefix: []const u8 = "";
-        if (state.phase == .header) {
-            for (self.headers[0..self.header_len], 0..) |rule, i| {
-                if (state.header_candidates & (@as(u32, 1) << @intCast(i)) != 0) {
-                    prefix = rule.text;
-                    break;
-                }
-            }
-        }
-        const text = std.fmt.bufPrint(buffer, "{s}{s}{s}", .{ prefix, self.closerText(), final }) catch return false;
-        self.header_len = 0;
-        self.addHeader(text, .json_body);
-        self.initial_phase = .header;
-        self.initial_cursor = if (state.phase == .header) state.header_cursor else 0;
-        self.initial_candidates = 1;
-        return true;
-    }
-
-    fn addHeader(self: *Protocol, text: []const u8, target: Phase) void {
-        std.debug.assert(self.header_len < self.headers.len and text.len <= MAX_MARKER_BYTES);
-        self.headers[self.header_len] = .{ .text = text, .target = target };
-        self.header_len += 1;
-    }
-
-    fn allHeaders(self: *const Protocol) u32 {
-        return (@as(u32, 1) << @intCast(self.header_len)) - 1;
-    }
-
-    pub fn startState(self: *const Protocol) State {
-        if (self.initial_phase) |phase| return .{
-            .phase = phase,
-            .header_cursor = self.initial_cursor,
-            .header_candidates = self.initial_candidates,
-        };
-        return if (self.openerText() == null) State.initPromptOpened() else State.initChoice();
-    }
-
-    pub fn tokenText(self: *const Protocol, id: u32, ordinary: ?[]const u8) ?[]const u8 {
-        if (ordinary) |bytes| return bytes;
-        for (self.specials[0..self.special_len]) |special| {
-            if (id == special.id) return special.text;
-        }
-        return null;
-    }
-
-    /// The opener literal; null when the prompt already opened the block and
-    /// generation starts inside reasoning. Delimiters live in this struct's
-    /// own buffers and are read through accessors, so the struct survives a
-    /// copy (init must still run where the struct will live, or the caller
-    /// must copy BEFORE the accessor-derived slices matter — everything here
-    /// re-derives, so both are safe).
-    pub fn openerText(self: *const Protocol) ?[]const u8 {
-        if (self.opener_len == 0) return null;
-        return self.opener_buf[0..self.opener_len];
-    }
-
-    pub fn closerText(self: *const Protocol) []const u8 {
-        return self.closer_buf[0..self.closer_len];
-    }
-
-    pub fn forcedIds(self: *const Protocol) []const u32 {
-        return self.forced_buf[0..self.forced_len];
-    }
-
-    /// Store `text` into `buf` and return the slice. Caller-bounded: text
-    /// longer than the buffer cannot be a supported delimiter.
-    fn storeMarker(buf: *[MAX_MARKER_BYTES]u8, len: *u8, text: []const u8) bool {
-        if (text.len == 0 or text.len > MAX_MARKER_BYTES) return false;
-        @memcpy(buf[0..text.len], text);
-        len.* = @intCast(text.len);
-        return true;
-    }
-
-    pub fn setOpener(self: *Protocol, text: []const u8) bool {
-        return storeMarker(&self.opener_buf, &self.opener_len, text);
-    }
-
-    pub fn setCloser(self: *Protocol, text: []const u8) bool {
-        return storeMarker(&self.closer_buf, &self.closer_len, text);
-    }
-
-    pub fn setForced(self: *Protocol, ids: []const u32) bool {
-        if (ids.len == 0 or ids.len > MAX_FORCED_TOKENS) return false;
-        @memcpy(self.forced_buf[0..ids.len], ids);
-        self.forced_len = @intCast(ids.len);
-        return true;
-    }
-
-    /// Tokens the forced transition still needs: the whole canonical
-    /// sequence, or nothing when the close rides its atomic id. One entry per
-    /// scheduler tick while draining.
-    pub fn recoveryRemaining(self: *const Protocol) []const u32 {
-        if (self.closer_atomic != null) return &.{};
-        return self.forcedIds();
-    }
-
-    pub fn recoveryTokenCount(self: *const Protocol) usize {
-        if (self.closer_atomic != null) return 1;
-        return self.forced_len;
-    }
-
-    /// Compose the whole remaining forced transition into `out`: the opener
-    /// remainder when choice-state opener bytes are in flight, then the close
-    /// delimiter — its byte remainder after a partial match, else the atomic
-    /// id, else the full canonical sequence. Returns the composed token count,
-    /// or null when a needed suffix is unencodable (recovery is refused;
-    /// delimiter bytes are never approximated).
-    pub fn planRecovery(self: *const Protocol, state: *const State, out: *[MAX_TRANSITION_TOKENS]u32) ?usize {
-        var n: usize = 0;
-        if (state.phase == .header) {
-            var selected: ?usize = null;
-            for (self.headers[0..self.header_len], 0..) |rule, i| {
-                if (state.header_candidates & (@as(u32, 1) << @intCast(i)) == 0) continue;
-                if (selected == null or rule.target == .json_body) selected = i;
-                if (rule.target == .json_body) break;
-            }
-            const rule = self.headers[selected orelse return null];
-            n = appendRecovery(rule.suffix, rule.tokens, state.header_cursor, out, n) orelse return null;
-            if (rule.target == .json_body) return n;
-        }
-        if (state.phase == .choice and state.open_cursor > 0) {
-            const cursor: usize = state.open_cursor;
-            if (cursor < self.opener_len) {
-                const run = self.opener_suffix[cursor];
-                if (run.len == 0) return null;
-                if (n + run.len > out.len) return null;
-                @memcpy(out[n..][0..run.len], self.opener_suffix_buf[run.offset..][0..run.len]);
-                n += run.len;
-            }
-        }
-        if (state.close_match > 0 and state.close_match < self.closer_len) {
-            const run = self.closer_suffix[state.close_match];
-            if (run.len == 0) return null;
-            if (n + run.len > out.len) return null;
-            @memcpy(out[n..][0..run.len], self.closer_suffix_buf[run.offset..][0..run.len]);
-            n += run.len;
-        } else if (self.closer_atomic) |aid| {
-            if (n + 1 > out.len) return null;
-            out[n] = aid;
-            n += 1;
-        } else {
-            const full = self.forcedIds();
-            if (n + full.len > out.len) return null;
-            @memcpy(out[n..][0..full.len], full);
-            n += full.len;
-        }
-        if (self.header_len > 0) {
-            for (self.headers[0..self.header_len]) |rule| {
-                if (rule.target == .json_body) {
-                    return appendRecovery(rule.suffix, rule.tokens, 0, out, n);
-                }
-            }
-            return null;
-        }
-        return n;
-    }
-};
-
-fn appendRecovery(table: []const SuffixRun, tokens: []const u32, cursor: usize, out: []u32, n: usize) ?usize {
-    if (cursor >= table.len) return null;
-    const run = table[cursor];
-    if (run.len == 0 or n + run.len > out.len) return null;
-    @memcpy(out[n..][0..run.len], tokens[run.offset..][0..run.len]);
-    return n + run.len;
-}
-
-pub const Phase = enum { choice, header, reasoning, json_body };
-
-/// Mutable per-request state. Bounded: memory does not grow with reasoning
-/// length (the close matcher keeps only the last `MAX_MARKER_BYTES` bytes).
-pub const State = struct {
-    phase: Phase = .json_body,
-    header_cursor: u8 = 0,
-    header_candidates: u32 = 0,
-    invalid: bool = false,
-    /// Bytes of the opener matched so far (choice phase).
-    open_cursor: u8 = 0,
-    /// Trailing bytes currently matching a prefix of the closer (reasoning).
-    close_match: u8 = 0,
-    /// Last `MAX_MARKER_BYTES` generated bytes — what close-match resets
-    /// re-scan, so no full-text rescans ever happen.
-    tail: [MAX_MARKER_BYTES]u8 = undefined,
-    tail_len: u8 = 0,
-    /// A forced transition (loop/EOS/padding recovery) is being drained: one
-    /// canonical token per scheduler tick through the live forward path. The
-    /// composed sequence (opener remainder + close delimiter) is planned once
-    /// and consumed by cursor.
-    recovering: bool = false,
-    forced_cursor: u16 = 0,
-    pending_len: u16 = 0,
-    pending: [MAX_TRANSITION_TOKENS]u32 = undefined,
-
-    pub fn initPromptOpened() State {
-        return .{ .phase = .reasoning };
-    }
-
-    pub fn initChoice() State {
-        return .{ .phase = .choice };
-    }
-};
+pub const Header = abi.Header;
+pub const Special = abi.Special;
+pub const Protocol = abi.Protocol;
+pub const Phase = abi.Phase;
+pub const State = abi.ProtocolState;
 
 // ── Choice-phase opener predicates ───────────────────────────────────────────
 
@@ -379,16 +71,7 @@ pub fn openerCompletedBy(p: *const Protocol, cursor: u8, bytes: []const u8) bool
 }
 
 /// One sampled token's effect on the choice phase.
-pub const ChoiceOutcome = union(enum) {
-    /// Token continued the opener; still ambiguous.
-    progress,
-    /// Token completed the opener; everything after it is reasoning.
-    opened,
-    /// The opener and closer completed in this token; only this suffix is JSON.
-    payload: []const u8,
-    /// Token is ordinary JSON: ALL its bytes are grammar input.
-    json,
-};
+pub const ChoiceOutcome = abi.ChoiceOutcome;
 
 pub fn observeChoice(p: *const Protocol, state: *State, token_id: u32, bytes: ?[]const u8) ChoiceOutcome {
     if (p.opener_atomic) |aid| {

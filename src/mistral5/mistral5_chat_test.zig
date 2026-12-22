@@ -3,11 +3,11 @@ const std = @import("std");
 const testing = std.testing;
 
 test "Mistral v15 serving reply.settle and ReplyStream parse Tekken [THINK] and parallel [TOOL_CALLS]" {
-    const reply_tags = @import("../reply_tags.zig");
-    const think_tags = @import("../think_tags.zig");
-    const reply = @import("../reply.zig");
-    const reply_stream = @import("../reply_stream.zig");
-    const tokenizer_mod = @import("../text/tokenizer.zig");
+    const reply_tags = @import("../text_chat.zig").reply_tags;
+    const think_tags = @import("../text_chat.zig").think_tags;
+    const reply = @import("../text_chat.zig").reply;
+    const reply_stream = @import("../text_chat.zig").reply_stream;
+    const tokenizer_mod = @import("../text_chat.zig").tokenizer;
     const a = testing.allocator;
 
     var arena = std.heap.ArenaAllocator.init(a);
@@ -20,11 +20,11 @@ test "Mistral v15 serving reply.settle and ReplyStream parse Tekken [THINK] and 
     const reading = reply_tags.readingOf(&tok);
     try testing.expectEqual(reply_tags.Reading.call_token, reading);
 
-    const think_open_id = tok.special_tokens.get("[THINK]").?;
-    const think_close_id = tok.special_tokens.get("[/THINK]").?;
-    const call_open_id = tok.special_tokens.get("[TOOL_CALLS]").?;
-    const call_id_tok = tok.special_tokens.get("[CALL_ID]").?;
-    const args_tok = tok.special_tokens.get("[ARGS]").?;
+    const think_open_id = tok.specialTokenId("[THINK]").?;
+    const think_close_id = tok.specialTokenId("[/THINK]").?;
+    const call_open_id = tok.specialTokenId("[TOOL_CALLS]").?;
+    const call_id_tok = tok.specialTokenId("[CALL_ID]").?;
+    const args_tok = tok.specialTokenId("[ARGS]").?;
 
     // Build a realistic token stream:
     //   [THINK]plan with [TOOL_CALLS] prose[/THINK]Sure, checking.[TOOL_CALLS]find[CALL_ID]abc[ARGS]{"s":"}[TOOL_CALLS]"}[TOOL_CALLS]next[ARGS]{"n":1}
@@ -83,7 +83,7 @@ test "Mistral v15 serving reply.settle and ReplyStream parse Tekken [THINK] and 
     try testing.expectEqualStrings("{\"n\":1}", tr.calls[1].arguments);
 
     // 2. Token-by-token streaming ReplyStream path.
-    var rs = reply_stream.ReplyStream.init(.{
+    var rs = try reply_stream.ReplyStream.init(a, .{
         .reading = reading,
         .prompt_opened_think = false,
         .enable_thinking = true,
@@ -127,7 +127,7 @@ test "Mistral v15 serving reply.settle and ReplyStream parse Tekken [THINK] and 
     try testing.expectEqualStrings("Sure, checking.", no_tools_split.content);
 }
 
-const chat = @import("../chat.zig");
+const chat = @import("../text_chat.zig").chat;
 fn testChatConfig() !chat.ChatConfig {
     const io = testing.io;
     var tmp = testing.tmpDir(.{});
@@ -138,9 +138,9 @@ fn testChatConfig() !chat.ChatConfig {
 }
 
 test "mistral5 prompt-opened reasoning uses the bracket closer" {
-    const tokenizer_mod = @import("../text/tokenizer.zig");
+    const tokenizer_mod = @import("../text_chat.zig").tokenizer;
     const request_arm = @import("../request_arm.zig");
-    const rp_mod = @import("../reasoning_protocol.zig");
+    const rp_mod = @import("../text_chat.zig").reasoning_protocol;
     const a = testing.allocator;
     const io = testing.io;
     var arena = std.heap.ArenaAllocator.init(a);
@@ -153,9 +153,9 @@ test "mistral5 prompt-opened reasoning uses the bracket closer" {
     var cfg = try testChatConfig();
     defer cfg.deinit();
 
-    const think_open_id = tok.special_tokens.get("[THINK]").?;
-    const think_close_id = tok.special_tokens.get("[/THINK]").?;
-    const prompt_ids = [_]u32{ tok.special_tokens.get("<s>").?, tok.special_tokens.get("[INST]").?, 'h', 'i', tok.special_tokens.get("[/INST]").?, think_open_id };
+    const think_open_id = tok.specialTokenId("[THINK]").?;
+    const think_close_id = tok.specialTokenId("[/THINK]").?;
+    const prompt_ids = [_]u32{ tok.specialTokenId("<s>").?, tok.specialTokenId("[INST]").?, 'h', 'i', tok.specialTokenId("[/INST]").?, think_open_id };
 
     try testing.expect(request_arm.promptOpensThink(a, &tok, &prompt_ids));
 

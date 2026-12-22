@@ -1,11 +1,11 @@
 //! Shared server-tier streaming pump driving scheduler token delivery, stop gates, idle/progress keepalives,
 //! client-disconnect cancellation, and two-phase `ReplyStream` teardown (`drainTail` BEFORE `finalize*`).
 const std = @import("std");
-const tokenizer_mod = @import("text/tokenizer.zig");
+const tokenizer_mod = @import("text_chat.zig").tokenizer;
 const Tokenizer = tokenizer_mod.Tokenizer;
-const decode_constraints = @import("text/decode_constraints.zig");
-const reply_tags = @import("reply_tags.zig");
-const stop_seq_mod = @import("stop_sequences.zig");
+const decode_constraints = @import("text_chat.zig").decode_constraints;
+const reply_tags = @import("text_chat.zig").reply_tags;
+const stop_seq_mod = @import("text_chat.zig").stop_sequences;
 const scheduler_mod = @import("scheduler/state.zig");
 const slot_admission = @import("slot_admission.zig");
 const server_state = @import("server_state.zig");
@@ -15,17 +15,17 @@ const request_admission = @import("request_admission.zig");
 const request_arm = @import("request_arm.zig");
 const generation_stream = @import("generation_stream.zig");
 const StreamingTokenStream = generation_stream.StreamingTokenStream;
-const reply_stream = @import("reply_stream.zig");
+const reply_stream = @import("text_chat.zig").reply_stream;
 const ReplyStream = reply_stream.ReplyStream;
-const tool_progress = @import("tool_progress.zig");
-const tool_syntax = @import("tool_syntax.zig");
+const tool_progress = @import("text_chat.zig").tool_progress;
+const tool_syntax = @import("text_chat.zig").tool_syntax;
 const generate_mod = @import("generate.zig");
 const sampler = @import("sampler.zig");
 const trunk = @import("trunk.zig");
 const vision_queue = @import("media_types.zig");
 const prefix_cache_mod = @import("prefix_cache.zig");
 const model_registry_mod = @import("model_registry.zig");
-const chat_mod = @import("chat.zig");
+const chat_mod = @import("text_chat.zig").chat;
 const io_util = @import("io_util.zig");
 const log = @import("log.zig");
 const expectError = @import("test_expect.zig").expectError;
@@ -270,7 +270,7 @@ pub fn runSurfaceStream(
     }
 
     const rctx = cfg.reply_ctx orelse try SurfaceReplyContext.fromJob(allocator, job);
-    rs_out.* = ReplyStream.init(.{
+    rs_out.* = try ReplyStream.init(allocator, .{
         .reading = rctx.reading,
         .prompt_opened_think = rctx.opens_think,
         .enable_thinking = job.enable_thinking,
@@ -541,9 +541,9 @@ pub fn run(
     const has_idle_progress = comptime @hasDecl(SinkT, "onIdleProgress");
     const has_token_progress = comptime @hasDecl(SinkT, "onTokenProgress");
 
-    var stop_gate = stop_seq_mod.Gate{ .stops = rs.cfg.stop_sequences };
+    var stop_gate = stop_seq_mod.Gate{ .stops = rs.cfg().stop_sequences };
     defer stop_gate.deinit(allocator);
-    var reply_dec: reply_tags.ReplyDecoder = .{ .reading = rs.cfg.reading };
+    var reply_dec: reply_tags.ReplyDecoder = .{ .reading = rs.cfg().reading };
     var raw_buf: std.ArrayList(u8) = .empty;
     defer raw_buf.deinit(allocator);
     var tok_buf: std.ArrayList(u8) = .empty;
@@ -620,7 +620,7 @@ pub fn run(
             break;
         }
 
-        if (cfg.keepalive_style != .none and stream.ws_mode == null and rs.gated_stream and stream.keepaliveDue()) {
+        if (cfg.keepalive_style != .none and stream.ws_mode == null and rs.gatedStream() and stream.keepaliveDue()) {
             const beat_evs = try rs.onKeepalive(allocator, stream.io, cfg.tok);
             if (beat_evs.len > 0) {
                 if (try emitOrDisconnect(sink, beat_evs, ts, cfg.request_id, "keepalive write failed (client disconnected)")) {
@@ -779,7 +779,7 @@ test "StreamPump.run handles null ts.slot, stop sequence truncation, and client 
         var ts = StreamingTokenStream{ .mode = .regular, .eos_token_ids = &.{} };
         defer ts.deinit(a);
         try ts.pending_buf.appendSlice(a, &.{ 'h', 'i', '!' });
-        var rs = ReplyStream.init(.{ .reading = .text, .prompt_opened_think = false });
+        var rs = try ReplyStream.init(a, .{ .reading = .text, .prompt_opened_think = false });
         defer rs.deinit(a);
         var sink = Sink{ .a = a };
         defer sink.content.deinit(a);
@@ -808,7 +808,7 @@ test "StreamPump.run handles null ts.slot, stop sequence truncation, and client 
         for ("alphaSTOPbeta") |ch| sub.slot.pushToken(ch);
         sub.slot.markFinished("stop");
 
-        var rs = ReplyStream.init(.{ .reading = .text, .prompt_opened_think = false, .stop_sequences = &.{"STOP"} });
+        var rs = try ReplyStream.init(a, .{ .reading = .text, .prompt_opened_think = false, .stop_sequences = &.{"STOP"} });
         defer rs.deinit(a);
         var sink = Sink{ .a = a };
         defer sink.content.deinit(a);
@@ -837,7 +837,7 @@ test "StreamPump.run handles null ts.slot, stop sequence truncation, and client 
         sub.slot.pushToken('x');
         sub.slot.markFinished("stop");
 
-        var rs = ReplyStream.init(.{ .reading = .text, .prompt_opened_think = false });
+        var rs = try ReplyStream.init(a, .{ .reading = .text, .prompt_opened_think = false });
         defer rs.deinit(a);
         var sink = Sink{ .a = a };
         defer sink.content.deinit(a);
@@ -860,10 +860,8 @@ test "StreamPump.run dynamically follows ts.slot across thought continuation" {
     const eos = [_]u32{eos_id};
     const think_open_id: u32 = 300;
     const think_close_id: u32 = 301;
-    try tok.vocab.put("<think>", think_open_id);
-    try tok.id_to_token.put(think_open_id, "<think>");
-    try tok.vocab.put("</think>", think_close_id);
-    try tok.id_to_token.put(think_close_id, "</think>");
+    try tok.addTestToken(think_open_id, "<think>");
+    try tok.addTestToken(think_close_id, "</think>");
 
     const tpl = "{% for m in messages %}{{ m.role }}:{% if m.reasoning_content %}<think>{{ m.reasoning_content }}</think>{% endif %}{{ m.content }}{% endfor %}";
     var chat_cfg = chat_mod.ChatConfig{ .chat_template = tpl, .bos_token = null, .eos_token = "<|im_end|>", .add_bos_token = false, .allocator = a };
@@ -986,7 +984,7 @@ test "StreamPump.run dynamically follows ts.slot across thought continuation" {
     defer sink.content.deinit(a);
     defer sink.reasoning.deinit(a);
 
-    var rs = ReplyStream.init(.{ .reading = .text, .prompt_opened_think = false });
+    var rs = try ReplyStream.init(a, .{ .reading = .text, .prompt_opened_think = false });
     defer rs.deinit(a);
     var pr = run(a, &conn, &sub.ts, &rs, .{ .request_id = 4, .tok = &tok, .sch = &sch }, &sink) catch |err| {
         driver.shutdown();
@@ -1035,7 +1033,7 @@ test "sendStreamIdleFor dispatches sse_comment and anthropic_ping styles cleanly
 
 test "M-17: 33 simultaneous streaming thought-ending requests at max_concurrent=1 never deadlock" {
     const a = testing.allocator;
-    const reply_mod = @import("reply.zig");
+    const reply_mod = @import("text_chat.zig").reply;
     var arena_state = std.heap.ArenaAllocator.init(a);
     defer arena_state.deinit();
     var tok = try tokenizer_mod.byteTokenizerForTests(a, arena_state.allocator(), &.{"<|im_end|>"});
@@ -1044,10 +1042,8 @@ test "M-17: 33 simultaneous streaming thought-ending requests at max_concurrent=
     const eos = [_]u32{eos_id};
     const think_open_id: u32 = 300;
     const think_close_id: u32 = 301;
-    try tok.vocab.put("<think>", think_open_id);
-    try tok.id_to_token.put(think_open_id, "<think>");
-    try tok.vocab.put("</think>", think_close_id);
-    try tok.id_to_token.put(think_close_id, "</think>");
+    try tok.addTestToken(think_open_id, "<think>");
+    try tok.addTestToken(think_close_id, "</think>");
 
     const tpl = "{% for m in messages %}{{ m.role }}:{% if m.reasoning_content %}<think>{{ m.reasoning_content }}</think>{% endif %}{{ m.content }}{% endfor %}";
     var chat_cfg = chat_mod.ChatConfig{ .chat_template = tpl, .bos_token = null, .eos_token = "<|im_end|>", .add_bos_token = false, .allocator = a };
@@ -1302,7 +1298,7 @@ test "H1-01: mid-stream and tail emitEvents write failures classify as client_di
         for ("abcd") |ch| sub.slot.pushToken(ch);
         sub.slot.markFinished("stop");
 
-        var rs = ReplyStream.init(.{ .reading = .text, .prompt_opened_think = false });
+        var rs = try ReplyStream.init(a, .{ .reading = .text, .prompt_opened_think = false });
         defer rs.deinit(a);
         var sink = FailingSink{ .fail_on_call = 2, .fail_err = error.WriteFailed };
         var pr = try run(a, &conn, &sub.ts, &rs, .{ .request_id = 101, .tok = &tok, .sch = &sch }, &sink);
@@ -1330,7 +1326,7 @@ test "H1-01: mid-stream and tail emitEvents write failures classify as client_di
         for ("<thin") |ch| sub.slot.pushToken(ch);
         sub.slot.markFinished("stop");
 
-        var rs = ReplyStream.init(.{ .reading = .text, .prompt_opened_think = false });
+        var rs = try ReplyStream.init(a, .{ .reading = .text, .prompt_opened_think = false });
         defer rs.deinit(a);
         var sink = FailingSink{ .fail_on_call = 1, .fail_err = error.WriteFailed };
         var pr = try run(a, &conn, &sub.ts, &rs, .{ .request_id = 102, .tok = &tok, .sch = &sch }, &sink);
@@ -1356,7 +1352,7 @@ test "H1-01: mid-stream and tail emitEvents write failures classify as client_di
         sub.slot.pushToken('z');
         sub.slot.markFinished("stop");
 
-        var rs = ReplyStream.init(.{ .reading = .text, .prompt_opened_think = false });
+        var rs = try ReplyStream.init(a, .{ .reading = .text, .prompt_opened_think = false });
         defer rs.deinit(a);
         var sink = FailingSink{ .fail_on_call = 1, .fail_err = error.OutOfMemory };
         try expectError(error.OutOfMemory, run(a, &conn, &sub.ts, &rs, .{ .request_id = 103, .tok = &tok, .sch = &sch }, &sink));
@@ -1410,8 +1406,8 @@ test "StreamPump.run: O(1) steady-state allocations over 1,000 streamed tokens w
     defer arena_state.deinit();
     var tok = try tokenizer_mod.byteTokenizerForTests(a, arena_state.allocator(), &.{ "<|im_end|>", "<think>", "</think>" });
     defer tokenizer_mod.deinitTestTokenizer(&tok);
-    const open_id = tok.special_tokens.get("<think>").?;
-    const close_id = tok.special_tokens.get("</think>").?;
+    const open_id = tok.specialTokenId("<think>").?;
+    const close_id = tok.specialTokenId("</think>").?;
 
     var sch = scheduler_mod.submitTestScheduler(a, 4);
     defer {
@@ -1459,7 +1455,7 @@ test "StreamPump.run: O(1) steady-state allocations over 1,000 streamed tokens w
         for (0..1000) |i| try ts.pending_buf.append(a, body[i % body.len]);
 
         var counter = CountingAllocator{ .child = a };
-        var rs = ReplyStream.init(.{
+        var rs = try ReplyStream.init(counter.allocator(), .{
             .reading = .token,
             .prompt_opened_think = false,
             .stop_sequences = stops,
@@ -1530,7 +1526,7 @@ test "StreamPump.run propagates OutOfMemory from onTokenProgress while classifyi
         sub.slot.pushToken('x');
         sub.slot.markFinished("stop");
 
-        var rs = ReplyStream.init(.{ .reading = .text, .prompt_opened_think = false });
+        var rs = try ReplyStream.init(a, .{ .reading = .text, .prompt_opened_think = false });
         defer rs.deinit(a);
         var sink = ProgressFailSink{ .fail_err = error.OutOfMemory };
         try expectError(error.OutOfMemory, run(a, &conn, &sub.ts, &rs, .{ .request_id = 301, .tok = &tok, .sch = &sch }, &sink));
@@ -1553,7 +1549,7 @@ test "StreamPump.run propagates OutOfMemory from onTokenProgress while classifyi
         sub.slot.pushToken('x');
         sub.slot.markFinished("stop");
 
-        var rs = ReplyStream.init(.{ .reading = .text, .prompt_opened_think = false });
+        var rs = try ReplyStream.init(a, .{ .reading = .text, .prompt_opened_think = false });
         defer rs.deinit(a);
         var sink = ProgressFailSink{ .fail_err = error.WriteFailed };
         var pr = try run(a, &conn, &sub.ts, &rs, .{ .request_id = 302, .tok = &tok, .sch = &sch }, &sink);

@@ -5,8 +5,8 @@ const std = @import("std");
 const kld_abi = @import("kld_abi.zig");
 const model_mod = @import("model.zig");
 const model_weights = @import("model_weights.zig");
-const chat_mod = @import("chat.zig");
-const tokenizer_mod = @import("text/tokenizer.zig");
+const chat_mod = @import("text_chat.zig").chat;
+const tokenizer_mod = @import("text_chat.zig").tokenizer;
 const trunk = @import("trunk.zig");
 
 pub const LoadedOpaque = kld_abi.LoadedOpaque;

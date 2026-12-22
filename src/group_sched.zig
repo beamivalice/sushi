@@ -2479,7 +2479,7 @@ test "group_sched: allowsHostedNarrow, slotMaxDrafts, and finalizeTemplateWidths
 }
 
 test "group_sched: canFusePlainSlot and plainFusionAllowed enforce D97 slot-count and constraint/penalty gates" {
-    const decode_constraints = @import("text/decode_constraints.zig");
+    const decode_constraints = @import("text_chat.zig").decode_constraints;
     var box: TestSlotBox = .{};
     var slot = box.view();
     try testing.expect(!canFusePlainSlot(&slot, false));

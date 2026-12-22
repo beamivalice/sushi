@@ -2,12 +2,12 @@ const std = @import("std");
 const media_state = @import("../media_state.zig");
 const model_mod = @import("../model.zig");
 const model_registry = @import("../model_registry.zig");
-const decode_constraints = @import("../text/decode_constraints.zig");
+const decode_constraints = @import("../text_chat.zig").decode_constraints;
 const generate_mod = @import("../generate.zig");
 const mtp_plan = @import("../mtp_plan.zig");
 const prefix_policy = @import("../prefix_policy.zig");
 const spec_kind = @import("../spec_kind.zig");
-const tokenizer_mod = @import("../text/tokenizer.zig");
+const tokenizer_mod = @import("../text_chat.zig").tokenizer;
 const trunk = @import("../trunk.zig");
 
 /// Prefill chunk width chosen after the eviction-to-admit pass re-asks live memory.

@@ -3,7 +3,7 @@ const std = @import("std");
 const vision = @import("mistral5_vision.zig");
 const api = @import("../tensor/api.zig");
 const model = @import("../model.zig");
-const chat = @import("../chat.zig");
+const chat = @import("../text_chat.zig").chat;
 const arch_media = @import("../arch/media.zig");
 const buffers = @import("../tensor/plan/encode_media.zig");
 const expectError = @import("../test_expect.zig").expectError;
@@ -113,7 +113,7 @@ pub fn expand(a: Allocator, out: *std.ArrayList(u32), h: u32, w: u32) !usize {
     }
     return rows;
 }
-pub fn expandImage(a: Allocator, out: *std.ArrayList(u32), items: anytype, _: *const model.ModelConfig, _: ?*const @import("../text/tokenizer.zig").Tokenizer, im: chat.ImageData, token: u32) !usize {
+pub fn expandImage(a: Allocator, out: *std.ArrayList(u32), items: anytype, _: *const model.ModelConfig, _: ?*const @import("../text_chat.zig").tokenizer.Tokenizer, im: chat.ImageData, token: u32) !usize {
     if (token != vision.image_id) return error.MediaLayoutUnsupported;
     const start = out.items.len;
     const rows = try expand(a, out, im.grid_h, im.grid_w);

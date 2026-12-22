@@ -14,7 +14,6 @@ pub const Model = *trunk.Trunk;
 pub const State = native.State;
 pub const Ctx = native.Ctx;
 pub const flags = @import("mistral5_flags.zig");
-pub const chat = @import("mistral5_chat.zig");
 pub const media = @import("mistral5_media.zig");
 pub const drafter = @import("mistral5_mtp.zig");
 pub const spec_rounds = @import("mistral5_drafter.zig");
@@ -25,10 +24,15 @@ pub const kv_offload = bill.kv_offload;
 pub const load = @import("mistral5_load.zig");
 pub const kld = @import("mistral5_calib_capture.zig");
 pub const cooler_contract = @import("mistral5_contract.zig");
-pub const model_types = chat.model_types;
+pub const model_types = @import("../arch/meta.zig").archs.mistral5.model_types;
 pub const config_types = model_types;
 pub const discovery_types = model_types;
-pub const samplingDefaults = chat.samplingDefaults;
+pub const sampling_defaults = .{ .temperature = 1.0, .top_p = 1.0, .min_p = 0.005 };
+pub fn samplingDefaults(config: anytype) void {
+    if (config.gen_temperature == null) config.gen_temperature = sampling_defaults.temperature;
+    if (config.gen_top_p == null) config.gen_top_p = sampling_defaults.top_p;
+    if (@hasField(@TypeOf(config.*), "gen_min_p") and config.gen_min_p == null) config.gen_min_p = sampling_defaults.min_p;
+}
 pub const packs = struct {
     pub const product = "Mistral 5";
     pub const aliases = [_]ac.Alias{
@@ -458,7 +462,7 @@ pub const spec_round_traits = traits.make(traits.SpecRoundTraits, .{
 });
 
 test "mistral5 fixture retains the Nano layout and separates MTP cache keys" {
-    const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, chat.fixtures.config, .{});
+    const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, @import("mistral5_fixtures.zig").config, .{});
     defer parsed.deinit();
     var config: Config = .{};
     try parseConfig(&config, parsed.value.object, parsed.value.object);
@@ -521,7 +525,7 @@ test "mistral5 fixture retains the Nano layout and separates MTP cache keys" {
 }
 
 test "mistral5 parseConfig accepts Flash-422B and wires Pixtral 30L vision" {
-    const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, chat.fixtures.flash_config, .{});
+    const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, @import("mistral5_fixtures.zig").flash_config, .{});
     defer parsed.deinit();
     var config: Config = .{};
     try parseConfig(&config, parsed.value.object, parsed.value.object);
@@ -605,7 +609,7 @@ test "mistral5 resident calibration capture" {
 }
 
 test "mistral5 coolerPipelineScope distinguishes geometry, codecs, MTP, streaming, and vision" {
-    const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, chat.fixtures.config, .{});
+    const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, @import("mistral5_fixtures.zig").config, .{});
     defer parsed.deinit();
     var base: Config = .{};
     try parseConfig(&base, parsed.value.object, parsed.value.object);

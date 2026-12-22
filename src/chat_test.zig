@@ -2698,7 +2698,8 @@ test "chat: Qwen's late-system edit reaches only a Qwen-typed config, never anot
 
 test "chat: the shared Qwen test config places a late system turn as a Qwen load does" {
     const a = testing.allocator;
-    var fixture = (try arch_fx.qwenChatConfig(a)) orelse return error.SkipZigTest;
+    const raw_fixture = (try arch_fx.qwenChatConfig(a)) orelse return error.SkipZigTest;
+    var fixture = @import("text_chat_abi.zig").bitReinterpret(ChatConfig, raw_fixture);
     defer fixture.dropCompiled();
     try testing.expect(fixture.compiled.?.late_system != null);
     const msgs = [_]Message{

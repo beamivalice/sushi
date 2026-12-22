@@ -9,7 +9,7 @@ const trunk = @import("trunk.zig");
 const generate_mod = @import("generate.zig");
 const spec_types = @import("spec_types.zig");
 const mtp_depth_bounds = @import("mtp_depth_bounds.zig");
-const chat_mod = @import("chat.zig");
+const chat_mod = @import("text_chat.zig").chat;
 const model_mod = @import("model.zig");
 const model_parse = @import("model_parse.zig");
 const model_weights = @import("model_weights.zig");
@@ -1787,7 +1787,7 @@ pub fn handleProps(allocator: std.mem.Allocator, stream: *Conn, lm: *LoadedModel
     defer allocator.free(settings_json);
     const update_json = try host_call.updatePropsJson(allocator);
     defer allocator.free(update_json);
-    const fallbacks_json = try templateFallbacksPropsJson(allocator, chat_mod.shared().template_fallbacks.load(.monotonic));
+    const fallbacks_json = try templateFallbacksPropsJson(allocator, chat_mod.templateFallbacks());
     defer allocator.free(fallbacks_json);
     const revision_json = try packRevisionJson(allocator, config);
     defer allocator.free(revision_json);

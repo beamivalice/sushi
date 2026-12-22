@@ -6,8 +6,8 @@ Zig keys compilation cache invalidation on every source file reachable through
 stay within its allowed import closure so single-unit edits recompile only that
 unit instead of pulling the monolithic graph.
 
-Enforced units (22):
-  shared_cells, sushibar, gen-metallib, cooler, trellis, engram, media,
+Enforced units (23):
+  shared_cells, sushibar, gen-metallib, cooler, trellis, text_chat, engram, media,
   qwen4_forward, qwen4, dsv41_forward, dsv41, step5, mistral5,
   bento_core, bento_codecs, bento_qwen4, bento_dsv41, bento_step5,
   bento_mistral5, bento_cli, engine, server_api, host (+ metallib_resolve)
@@ -223,6 +223,72 @@ MEDIA_IMPL_FILES = (
     "src/media_unit.zig",
 )
 
+TEXT_CHAT_IMPL_FILES = (
+    "src/chat.zig",
+    "src/reply.zig",
+    "src/reply_stream.zig",
+    "src/reply_tags.zig",
+    "src/think_tags.zig",
+    "src/tool_syntax.zig",
+    "src/tool_calls.zig",
+    "src/tool_schema.zig",
+    "src/tool_reading.zig",
+    "src/tool_progress.zig",
+    "src/stop_sequences.zig",
+    "src/reasoning_protocol.zig",
+    "src/arch/chat_registry.zig",
+    "src/text_chat_exports.zig",
+    "src/text_chat_backend.zig",
+    "src/text_chat_unit.zig",
+)
+
+TEXT_CHAT_SHARED_TEXT_LEAVES = (
+    "src/text/tokenizer_types.zig",
+    "src/text/tag_lead.zig",
+    "src/text/chat_format.zig",
+    "src/text/json_text.zig",
+    "src/text/utf8_seq.zig",
+)
+
+
+def _is_text_chat_impl(path):
+    if path in TEXT_CHAT_IMPL_FILES:
+        return True
+    if path.startswith("src/template/") and path != "src/template/origin.zig":
+        return True
+    if path.startswith("src/tool_calls/"):
+        return True
+    if path.startswith("src/text/") and path not in TEXT_CHAT_SHARED_TEXT_LEAVES:
+        return True
+    if re.match(r"^src/[^/]+/[^/]+_chat\.zig$", path):
+        return True
+    return False
+
+
+def _allow_text_chat(path):
+    if path in COMMON_LEAVES:
+        return True
+    if _is_text_chat_impl(path):
+        return True
+    if path in (
+        "src/text_chat.zig",
+        "src/text_chat_abi.zig",
+        "src/text_chat_call.zig",
+        "src/chat_types.zig",
+        "src/chat_json_test.zig",
+        "src/effort.zig",
+        "src/effort_types.zig",
+        "src/cache_stats.zig",
+        "src/prefix_policy.zig",
+        "src/template/origin.zig",
+        "src/arch/meta.zig",
+        "src/arch/chat.zig",
+        "src/arch/chat_vtable.zig",
+    ) or path in TEXT_CHAT_SHARED_TEXT_LEAVES or re.match(r"^src/[^/]+/[^/]+_fixtures\.zig$", path):
+        return True
+    # Pure-CPU invariant: forbid GPU, Metal, Cooler, Trellis, MLX, scheduler, server, model, bento, engram, media.
+    return False
+
 SERVER_API_IMPL_FILES = (
     "src/settings_api.zig",
     "src/responses_api.zig",
@@ -384,7 +450,7 @@ def _make_arch_allow(arch, forbidden_own=()):
             return False
         if path == "src/arch/registry.zig":
             return False
-        if path in ENGRAM_IMPL_FILES or path in MEDIA_IMPL_FILES or _is_webp_impl(path):
+        if path in ENGRAM_IMPL_FILES or path in MEDIA_IMPL_FILES or _is_text_chat_impl(path) or _is_webp_impl(path):
             return False
         if path.startswith(other_arches) or path.startswith(other_kernels):
             return False
@@ -418,7 +484,7 @@ BENTO_ARCH_CLI_ALLOW = {
 def _allow_bento(path):
     if path in COMMON_LEAVES:
         return True
-    if path == "src/arch/registry.zig":
+    if path == "src/arch/registry.zig" or _is_text_chat_impl(path):
         return False
     if _matches_any(path, HOST_ONLY_PREFIXES):
         return False
@@ -448,7 +514,7 @@ def _allow_bento(path):
 def _allow_bento_tune(path):
     if path in COMMON_LEAVES:
         return True
-    if path == "src/arch/registry.zig":
+    if path == "src/arch/registry.zig" or _is_text_chat_impl(path):
         return False
     if _matches_any(path, HOST_ONLY_PREFIXES):
         return False
@@ -463,7 +529,7 @@ def _allow_bento_tune(path):
 def _allow_bento_codecs(path):
     if path in COMMON_LEAVES:
         return True
-    if path == "src/arch/registry.zig":
+    if path == "src/arch/registry.zig" or _is_text_chat_impl(path):
         return False
     if _matches_any(path, HOST_ONLY_PREFIXES):
         return False
@@ -514,9 +580,9 @@ def _make_bento_arch_allow(arch):
 def _allow_engram(path):
     if path in COMMON_LEAVES:
         return True
-    if path in MEDIA_IMPL_FILES or path == "src/vision_common.zig" or _is_webp_impl(path):
+    if path in MEDIA_IMPL_FILES or _is_text_chat_impl(path) or path == "src/vision_common.zig" or _is_webp_impl(path):
         return False
-    if path == "src/arch/registry.zig":
+    if path == "src/arch/registry.zig" or _is_text_chat_impl(path):
         return False
     if path.startswith(ARCH_PREFIXES) or path.startswith(ARCH_KERNEL_PREFIXES):
         return False
@@ -530,9 +596,9 @@ def _allow_engram(path):
 def _allow_media(path):
     if path in COMMON_LEAVES:
         return True
-    if path in ENGRAM_IMPL_FILES:
+    if path in ENGRAM_IMPL_FILES or _is_text_chat_impl(path):
         return False
-    if path == "src/arch/registry.zig":
+    if path == "src/arch/registry.zig" or _is_text_chat_impl(path):
         return False
     if path.startswith(ARCH_PREFIXES) or path.startswith(ARCH_KERNEL_PREFIXES):
         return False
@@ -546,9 +612,9 @@ def _allow_media(path):
 def _allow_server_api(path):
     if path in COMMON_LEAVES:
         return True
-    if path in ENGRAM_IMPL_FILES or path in MEDIA_IMPL_FILES or path == "src/vision_common.zig" or _is_webp_impl(path):
+    if path in ENGRAM_IMPL_FILES or path in MEDIA_IMPL_FILES or _is_text_chat_impl(path) or path == "src/vision_common.zig" or _is_webp_impl(path):
         return False
-    if path == "src/arch/registry.zig":
+    if path == "src/arch/registry.zig" or _is_text_chat_impl(path):
         return False
     if path.startswith(ARCH_PREFIXES) or path.startswith(ARCH_KERNEL_PREFIXES):
         return False
@@ -562,7 +628,7 @@ def _allow_server_api(path):
 def _allow_engine(path):
     if path in COMMON_LEAVES:
         return True
-    if path in ENGRAM_IMPL_FILES or path in MEDIA_IMPL_FILES or path in SERVER_API_IMPL_FILES or path == "src/vision_common.zig" or _is_webp_impl(path):
+    if path in ENGRAM_IMPL_FILES or path in MEDIA_IMPL_FILES or path in SERVER_API_IMPL_FILES or _is_text_chat_impl(path) or path == "src/vision_common.zig" or _is_webp_impl(path):
         return False
     if path.startswith(ARCH_PREFIXES) or path.startswith(ARCH_KERNEL_PREFIXES):
         return False
@@ -574,7 +640,7 @@ def _allow_engine(path):
 def _allow_host(path):
     if path in COMMON_LEAVES:
         return True
-    if path in ENGRAM_IMPL_FILES or path in MEDIA_IMPL_FILES or path in SERVER_API_IMPL_FILES or path == "src/vision_common.zig" or _is_webp_impl(path):
+    if path in ENGRAM_IMPL_FILES or path in MEDIA_IMPL_FILES or path in SERVER_API_IMPL_FILES or _is_text_chat_impl(path) or path == "src/vision_common.zig" or _is_webp_impl(path):
         return False
     if path.startswith(ARCH_PREFIXES) or path.startswith(ARCH_KERNEL_PREFIXES):
         return False
@@ -614,6 +680,11 @@ UNITS = {
         "allow": _allow_trellis,
         "tensor_host": "src/trellis_unit_host.zig",
         "target_note": "trellis/ + cooler ABI (Wave 2B)",
+    },
+    "text_chat": {
+        "root": "src/text_chat_unit.zig",
+        "allow": _allow_text_chat,
+        "target_note": "pure-CPU text, template, tokenizer, grammar, tool-call, and chat unit (Wave B2b-2a)",
     },
     "qwen4": {
         "root": "src/qwen4/unit.zig",
@@ -726,6 +797,7 @@ UNIT_ORDER = (
     "gen-metallib",
     "cooler",
     "trellis",
+    "text_chat",
     "qwen4",
     "qwen4_forward",
     "dsv41",

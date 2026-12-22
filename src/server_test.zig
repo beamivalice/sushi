@@ -6289,34 +6289,18 @@ test "respellPrompt trims max_tokens to preserve HTTP-admitted reach below effec
     const t = std.testing;
     const a = t.allocator;
     const GiB: u64 = 1 << 30;
-    const tokenizer_mod = @import("text/tokenizer.zig");
+    const tokenizer_mod = @import("text_chat.zig").tokenizer;
     const prefix_cache = @import("prefix_cache.zig");
 
-    var byte_map: [256]u21 = undefined;
-    for (0..256) |b| byte_map[b] = @intCast(b);
-    var tok: tokenizer_mod.Tokenizer = undefined;
-    tok = .{
-        .vocab = std.StringHashMap(u32).init(a),
-        .id_to_token = std.AutoHashMap(u32, []const u8).init(a),
-        .merge_ranks = @TypeOf(tok.merge_ranks).init(a),
-        .allocator = a,
-        .special_tokens = std.StringHashMap(u32).init(a),
-        .byte_to_unicode = byte_map,
-        .unicode_to_byte = std.AutoHashMap(u21, u8).init(a),
-        .bos_id = null,
-        .eos_id = null,
-        .parsed_json = null,
-        .borrowed_strings = true,
-    };
-    defer tok.deinit();
-    for (0..256) |b| try tok.unicode_to_byte.put(@intCast(b), @intCast(b));
+    var tok = tokenizer_mod.Tokenizer.initEmpty(a);
+    defer tokenizer_mod.deinitTestTokenizer(&tok);
 
-    try tok.id_to_token.put(1, "a");
-    try tok.id_to_token.put(2, "b");
-    try tok.id_to_token.put(3, "ab");
-    try tok.id_to_token.put(4, "c");
-    try tok.id_to_token.put(99, "<|im_end|>");
-    try tok.special_tokens.put("<|im_end|>", 99);
+    try tok.addTestIdToToken(1, "a");
+    try tok.addTestIdToToken(2, "b");
+    try tok.addTestIdToToken(3, "ab");
+    try tok.addTestIdToToken(4, "c");
+    try tok.addTestIdToToken(99, "<|im_end|>");
+    try tok.addTestSpecial("<|im_end|>", 99);
 
     var cfg = model_mod.ModelConfig{ .model_type = "qwen4_exp", .max_position_embeddings = 4096, .pinned_context = 4096 };
     var hc = prefix_cache.HotPrefixCache.initWithMem(a, 4, 1 * GiB);
@@ -6374,7 +6358,7 @@ test "models row: meta.pack_update appears only for a pack with a newer publishe
     const t = std.testing;
     const models_api = @import("models_api.zig");
     const pack_update = @import("pack_update.zig");
-    const chat_mod = @import("chat.zig");
+    const chat_mod = @import("text_chat.zig").chat;
     var cfg = model_mod.ModelConfig{ .model_type = "example_arch", .quant_bits = 8 };
     var chat_cfg = chat_mod.ChatConfig{ .chat_template = "", .bos_token = null, .eos_token = null, .add_bos_token = false, .allocator = t.allocator };
     var entry = LoadedModel{

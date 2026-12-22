@@ -5,7 +5,7 @@
 //! value-type layout is comptime-checked field-for-field via `media_types.assertIdenticalLayout`.
 const std = @import("std");
 const mlx = @import("tensor.zig");
-const chat_mod = @import("chat.zig");
+const chat_mod = @import("text_chat.zig").chat;
 const model_mod = @import("model.zig");
 const model_weights = @import("model_weights.zig");
 const unit_call = @import("unit_call.zig");

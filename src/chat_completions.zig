@@ -13,19 +13,19 @@ const request_admission = @import("request_admission.zig");
 const request_ingress = @import("request_ingress.zig");
 const generation_stream = @import("generation_stream.zig");
 const stream_pump = @import("stream_pump.zig");
-const reply_mod = @import("reply.zig");
-const reply_stream = @import("reply_stream.zig");
-const tool_progress = @import("tool_progress.zig");
+const reply_mod = @import("text_chat.zig").reply;
+const reply_stream = @import("text_chat.zig").reply_stream;
+const tool_progress = @import("text_chat.zig").tool_progress;
 const effort_mod = @import("effort.zig");
-const decode_constraints = @import("text/decode_constraints.zig");
-const rp_mod = @import("reasoning_protocol.zig");
-const think_tags = @import("think_tags.zig");
-const tool_calls_mod = @import("tool_calls.zig");
-const chat_mod = @import("chat.zig");
+const decode_constraints = @import("text_chat.zig").decode_constraints;
+const rp_mod = @import("text_chat.zig").reasoning_protocol;
+const think_tags = @import("text_chat.zig").think_tags;
+const tool_calls_mod = @import("text_chat.zig").tool_calls;
+const chat_mod = @import("text_chat.zig").chat;
 const model_mod = @import("model.zig");
 const model_settings = @import("model_settings.zig");
 const model_registry_mod = @import("model_registry.zig");
-const tokenizer_mod = @import("text/tokenizer.zig");
+const tokenizer_mod = @import("text_chat.zig").tokenizer;
 const scheduler_mod = @import("scheduler/state.zig");
 const json_text = @import("text/json_text.zig");
 const io_util = @import("io_util.zig");
@@ -623,12 +623,12 @@ pub fn handleStreamingGeneration(
                 .reasoning_delta => |d| try sendSSEChunk(self.allocator, self.stream, self.chat_id, self.model_name, .{ .role = null, .content = null, .reasoning_content = d }, null, null, null),
                 .content_delta => |d| try sendSSEChunk(self.allocator, self.stream, self.chat_id, self.model_name, .{ .role = null, .content = d }, null, null, null),
                 .tool_beat => |tb| {
-                    const delta = try tool_progress.chatBeat(self.allocator, &rs.tool_stream, tb.beat);
+                    const delta = try tool_progress.chatBeat(self.allocator, rs.toolStreamConst(), tb.beat);
                     defer self.allocator.free(delta);
                     try sendSSEChunk(self.allocator, self.stream, self.chat_id, self.model_name, .{ .role = null, .content = null, .tool_calls_json = delta }, null, null, null);
                 },
                 .reasoning_close => {},
-                .budget_exhausted => log.info("  reasoning budget exhausted ({d})\n", .{rs.cfg.surface_budget}),
+                .budget_exhausted => log.info("  reasoning budget exhausted ({d})\n", .{rs.cfg().surface_budget}),
             };
         }
 
@@ -672,12 +672,12 @@ pub fn handleStreamingGeneration(
         declined_field = try reply_mod.detailsField(allocator, "finish_details", declined, "");
         if (gs.settled) |s| if (s.reply) |tool_reply| {
             for (tool_reply.calls, 0..) |tc, i| {
-                const first_delta = try tool_progress.chatEnd(allocator, stream.io, &rs.tool_stream, i, tc);
+                const first_delta = try tool_progress.chatEnd(allocator, stream.io, rs.toolStreamConst(), i, tc);
                 defer allocator.free(first_delta);
                 try sendSSEChunk(allocator, stream, chat_id, job.model_name, .{ .role = null, .content = null, .tool_calls_json = first_delta }, null, null, null);
             }
         };
-        try endCutCall(allocator, stream, chat_id, job.model_name, &rs.tool_stream);
+        try endCutCall(allocator, stream, chat_id, job.model_name, rs.toolStreamConst());
     }
 
     const total_prompt = pr.prompt_tokens;
@@ -685,7 +685,7 @@ pub fn handleStreamingGeneration(
         try sendSSEChunk(allocator, stream, chat_id, job.model_name, .{ .role = null, .content = null }, .{ .reason = finish_reason, .details = pr.finish_details, .declined_field = if (declined_field.len > 0) declined_field else null }, null, null);
 
         if (include_usage) {
-            const details = try generation_stream.formatReasoningDetails(allocator, job.tok, rs.cfg.reading, rs.cfg.prompt_opened_think, pr.generated_ids.items, rs.delivered_reasoning.items);
+            const details = try generation_stream.formatReasoningDetails(allocator, job.tok, rs.cfg().reading, rs.cfg().prompt_opened_think, pr.generated_ids.items, rs.deliveredReasoning());
             defer allocator.free(details);
             const usage_json = try generation_stream.formatChatUsage(allocator, total_prompt, pr.completion_tokens, pr.cached_tokens, details);
             defer allocator.free(usage_json);
@@ -1434,12 +1434,9 @@ test "chat stream surface_budget never overshoots into split_think or post-loop 
     const think_id: u32 = 300;
     const cdefg_close_id: u32 = 301;
     const cdefg_id: u32 = 302;
-    try tok.vocab.put("<think>", think_id);
-    try tok.id_to_token.put(think_id, "<think>");
-    try tok.vocab.put("cdefg</think>", cdefg_close_id);
-    try tok.id_to_token.put(cdefg_close_id, "cdefg</think>");
-    try tok.vocab.put("cdefg", cdefg_id);
-    try tok.id_to_token.put(cdefg_id, "cdefg");
+    try tok.addTestToken(think_id, "<think>");
+    try tok.addTestToken(cdefg_close_id, "cdefg</think>");
+    try tok.addTestToken(cdefg_id, "cdefg");
 
     var cfg = model_mod.ModelConfig{ .num_hidden_layers = 0 };
     var chat_cfg = chat_mod.ChatConfig{ .chat_template = "", .bos_token = null, .eos_token = "<|im_end|>", .add_bos_token = false, .allocator = a };

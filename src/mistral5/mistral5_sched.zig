@@ -965,7 +965,8 @@ pub fn takeDecodeEndPoint(slot: *Slot, hc: *@import("../prefix_cache.zig").HotPr
     const generated = gen.generated_ids.items;
     if (generated.len == 0) return .not_eos;
     const tok = slot.model.tokenizer orelse return .edges;
-    if (!@import("mistral5_chat.zig").replyEdgesSurvive(slot.allocator, tok, slot.full_prompt, generated, stop, slot.has_tools)) return .edges;
+    const check_edges = @import("../arch/chat_vtable.zig").get(.mistral5).reply_edges_survive orelse return .edges;
+    if (!check_edges(slot.allocator, tok.toOpaqueConst(), slot.full_prompt, generated, stop, slot.has_tools)) return .edges;
     const xfm = slot.model.trunk orelse return .failed;
     const a = gen.ssm_checkpoint_alloc orelse return .failed;
     const to_ssd = if (hc.disk) |*d| d.kvp_required else false;

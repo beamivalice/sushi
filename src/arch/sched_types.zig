@@ -93,6 +93,9 @@ pub const BatchCtx = struct {
     pub inline fn toOpaqueConst(self: *const BatchCtx) *const BatchCtxOpaque {
         return @ptrCast(self);
     }
+    pub inline fn fromOpaqueConst(p: *const BatchCtxOpaque) *const BatchCtx {
+        return @ptrCast(@alignCast(p));
+    }
 
     io: std.Io,
     sch_raw: ?*anyopaque = null,
@@ -110,12 +113,15 @@ pub const LoadedView = struct {
     pub inline fn toOpaqueConst(self: *const LoadedView) *const LoadedViewOpaque {
         return @ptrCast(self);
     }
+    pub inline fn fromOpaqueConst(p: *const LoadedViewOpaque) *const LoadedView {
+        return @ptrCast(@alignCast(p));
+    }
 
     raw: ?*anyopaque = null,
     config: ?*const model.ModelConfig = null,
     trunk: ?*trunk.Trunk = null,
     prefix_cache: ?*pc.HotPrefixCache = null,
-    tokenizer: ?*const @import("../text/tokenizer.zig").Tokenizer = null,
+    tokenizer: ?*const @import("../text_chat.zig").tokenizer.Tokenizer = null,
     sync_parked_fn: ?*const fn (*anyopaque) void = null,
 
     pub fn syncParked(self: LoadedView) void {
@@ -131,6 +137,9 @@ pub const LoadedView = struct {
 pub const SlotView = struct {
     pub inline fn toOpaque(self: *SlotView) *SlotViewOpaque {
         return @ptrCast(self);
+    }
+    pub inline fn fromOpaque(p: *SlotViewOpaque) *SlotView {
+        return @ptrCast(@alignCast(p));
     }
     /// Underlying `*Slot` pointer (opaque identity for checkout/owner comparison).
     raw: *anyopaque,
@@ -237,6 +246,9 @@ pub const SlotView = struct {
 pub const SlotConstView = struct {
     pub inline fn toOpaqueConst(self: *const SlotConstView) *const SlotConstViewOpaque {
         return @ptrCast(self);
+    }
+    pub inline fn fromOpaqueConst(p: *const SlotConstViewOpaque) *const SlotConstView {
+        return @ptrCast(@alignCast(p));
     }
     orig_idx: u16 = 0,
     model: LoadedView = .{},

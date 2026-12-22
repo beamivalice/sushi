@@ -3551,7 +3551,7 @@ test "qwen4 BF16 loads resident by default with PLE on SSD, matches streamed BF1
             const logits_f32 = try qwen4ReadF32(alloc, last_logits, xfm.s);
             errdefer alloc.free(logits_f32);
 
-            var tok = @import("../text/tokenizer.zig").Tokenizer.initEmpty(alloc);
+            var tok = @import("../text_chat.zig").tokenizer.Tokenizer.initEmpty(alloc);
             defer tok.deinit();
             var gen = try @import("../prefill_job.zig").init(io_arg, alloc, &xfm, &tok, ids, n, .{ .temperature = 0.0 }, &.{});
             defer gen.deinit(alloc);

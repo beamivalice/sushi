@@ -28,7 +28,7 @@ const help = @import("help.zig");
 const flag_value = @import("flag_value.zig");
 const loop_spec = @import("loop_spec.zig");
 const wired_pin = @import("wired_pin.zig");
-const script_ban = @import("text/script_ban.zig");
+const script_ban = @import("text_chat.zig").script_ban;
 const kv_offload_types = @import("kv_offload/types.zig");
 const log = @import("log.zig");
 const sleep_inhibit_mod = @import("sleep_inhibit.zig");
@@ -364,7 +364,7 @@ pub fn tryParseLaunchArgs(
                 .no_prevent_sleep => sleep_inhibit_mod.setEnabled(false),
                 .skip_mem_preflight => out.skip_mem_preflight = true,
                 .no_continue_after_thought => out.no_continue_after_thought = true,
-                .no_tool_autocorrect => server_state.shared().g_tool_autocorrect = false,
+                .no_tool_autocorrect => @import("text_chat.zig").reply.setToolAutocorrect(false),
                 .no_mtp_lookup => generate_mod.shared().mtp_lookup_disabled = true,
                 .metrics => out.metrics_enabled = true,
                 .no_metrics => out.metrics_enabled = false,

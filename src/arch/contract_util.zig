@@ -9,7 +9,7 @@ const generate = @import("../generate.zig");
 const sampler = @import("../sampler.zig");
 const drafter_rows = @import("../drafter_rows.zig");
 const row_store = @import("../row_store.zig");
-const Tokenizer = @import("../text/tokenizer.zig").Tokenizer;
+const Tokenizer = @import("../text_chat.zig").tokenizer.Tokenizer;
 
 /// Configures a streamed expert test load on `config` with optional drafter head retention.
 pub fn prepareStreamed(

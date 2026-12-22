@@ -16,7 +16,7 @@ const static_bill = @import("../billing/static_bill.zig");
 const sampler = @import("../sampler.zig");
 const Generator = @import("../generate.zig").Generator;
 const prefill_job = @import("../prefill_job.zig");
-const Tokenizer = @import("../text/tokenizer.zig").Tokenizer;
+const Tokenizer = @import("../text_chat.zig").tokenizer.Tokenizer;
 const arch_handle = @import("../arch/handle.zig");
 const arch_sched = @import("../arch/sched.zig");
 const spec_dispatch = @import("../arch/spec_dispatch.zig");
@@ -1217,7 +1217,7 @@ fn dsv41CullScaffold(sch: *@import("../scheduler.zig").Scheduler, model: *@impor
 }
 
 test "a fired thinking bound keeps a DSpark slot in DSpark ticks, unless the close left it disabled" {
-    const decode_constraints = @import("../text/decode_constraints.zig");
+    const decode_constraints = @import("../text_chat.zig").decode_constraints;
     const sched_policy = @import("../sched_policy.zig");
     const scheduler_mod = @import("../scheduler.zig");
     var forced = [_]u32{7};
@@ -1584,7 +1584,7 @@ test "a tower config without a vision block reserves the pixel-cap image, not a 
     const common = @import("../vision_common.zig");
     const request_media = @import("../media_types.zig");
     const arch_media = @import("../arch/media.zig");
-    const chat_mod = @import("../chat.zig");
+    const chat_mod = @import("../text_chat.zig").chat;
     var cfg = arch_media.testConfig("deepseek_v41") orelse return error.SkipZigTest;
     cfg_mod.ofMut(&cfg).?.vision = null;
     const vp = request_media.visionPreprocFromConfig(&cfg);

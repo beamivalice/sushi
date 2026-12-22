@@ -1,8 +1,8 @@
 // Unit tests extracted from src/sampler.zig.
 const std = @import("std");
 const mlx = @import("tensor.zig");
-const tokenizer_mod = @import("text/tokenizer.zig");
-const script_ban = @import("text/script_ban.zig");
+const tokenizer_mod = @import("text_chat.zig").tokenizer;
+const script_ban = @import("text_chat.zig").script_ban;
 const mtp_mod = @import("mtp.zig");
 const mtp_acceptance = @import("mtp_acceptance.zig");
 const seen_penalty = @import("seen_penalty.zig");

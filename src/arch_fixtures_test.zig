@@ -1,7 +1,7 @@
 //! Arch data for tests of shared code, read through each arch's chat face (`arch/chat.zig` `Fixtures`). A value is
 //! null (or empty) where the build left its arch out, so the test skips.
 const arch_chat = @import("arch/chat.zig");
-const chat = @import("chat.zig");
+const chat = @import("text_chat.zig").chat;
 const model_mod = @import("model.zig");
 const std = @import("std");
 

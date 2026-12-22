@@ -22,6 +22,7 @@
 
 const std = @import("std");
 const regex = @import("regex.zig");
+const tokenizer_types = @import("tokenizer_types.zig");
 
 pub const Kind = enum {
     any,
@@ -104,11 +105,11 @@ pub const Schema = struct {
 };
 
 /// Deepest schema-within-schema nesting `parse` accepts.
-pub const max_schema_depth: usize = 64;
+pub const max_schema_depth: usize = tokenizer_types.max_schema_depth;
 /// Maximum total schema nodes visited in one parse or tool-schema traversal.
-pub const max_schema_visits: usize = 4096;
+pub const max_schema_visits: usize = tokenizer_types.max_schema_visits;
 /// Maximum raw entries accepted in a `"type": [...]` list before deduplication.
-pub const max_type_list_len: usize = 16;
+pub const max_type_list_len: usize = tokenizer_types.max_type_list_len;
 /// Maximum compiled regex `pattern` constraints per schema.
 pub const max_schema_patterns: usize = 64;
 /// Maximum cumulative compiled NFA states across all `pattern`s in one schema.
@@ -117,20 +118,7 @@ pub const max_schema_regex_states: usize = 8192;
 /// Shared global node-visit budget for JSON Schema traversal (`json_schema.zig` and `tool_schema.zig`).
 /// Caps total visited schema nodes across branching (`anyOf`/`oneOf`/`allOf`), `$ref` hops,
 /// `type` lists, object properties, and array items so adversarial DAGs fail closed in bounded time.
-pub const SchemaVisitBudget = struct {
-    visited: usize = 0,
-    limit: usize = max_schema_visits,
-
-    pub fn consume(self: *SchemaVisitBudget) bool {
-        if (self.visited >= self.limit) return false;
-        self.visited += 1;
-        return true;
-    }
-
-    pub fn exhausted(self: *const SchemaVisitBudget) bool {
-        return self.visited >= self.limit;
-    }
-};
+pub const SchemaVisitBudget = tokenizer_types.SchemaVisitBudget;
 
 pub const ParseError = error{
     InvalidSchema,
@@ -140,18 +128,7 @@ pub const ParseError = error{
 };
 
 /// What `parseExplained` could not enforce, in words a client can act on.
-pub const Detail = struct {
-    buf: [128]u8 = undefined,
-    len: usize = 0,
-
-    pub fn text(self: *const Detail) []const u8 {
-        return self.buf[0..self.len];
-    }
-
-    fn set(self: *Detail, comptime fmt: []const u8, args: anytype) void {
-        self.len = if (std.fmt.bufPrint(&self.buf, fmt, args)) |written| written.len else |_| self.buf.len;
-    }
-};
+pub const Detail = tokenizer_types.SchemaDetail;
 
 /// Parse a `std.json.Value` into a `Schema`. The returned schema owns its memory.
 pub fn parse(gpa: std.mem.Allocator, value: std.json.Value) ParseError!Schema {

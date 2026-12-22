@@ -91,7 +91,7 @@ fn checkpointsTakenAndBilled(ld: *Load, dir: []const u8, ids: []const u32, launc
     const turn = arch_handle.turnFor(ld.h, &ld.config);
     defer turn.end();
     defer arch_sched.endRequest(&ld.config);
-    var tok = @import("text/tokenizer.zig").Tokenizer.initEmpty(a);
+    var tok = @import("text_chat.zig").tokenizer.Tokenizer.initEmpty(a);
     defer tok.deinit();
     try ld.xfm.resetCache();
     var gen = try @import("prefill_job.zig").initWithOptions(io, a, ld.xfm, &tok, &long, 1, .{ .temperature = 0.0 }, &.{}, .{

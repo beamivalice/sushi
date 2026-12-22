@@ -12,7 +12,7 @@ const model_settings = @import("model_settings.zig");
 const kv_quant_config = @import("kv_quant_config.zig");
 const prefix_policy = @import("prefix_policy.zig");
 const loop_spec = @import("loop_spec.zig");
-const script_ban = @import("text/script_ban.zig");
+const script_ban = @import("text_chat.zig").script_ban;
 const kv_offload_types = @import("kv_offload/types.zig");
 const sched_policy = @import("sched_policy.zig");
 

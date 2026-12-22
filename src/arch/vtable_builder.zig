@@ -37,7 +37,7 @@ const sampler_types = @import("../sampler_types.zig");
 const spec_kind = @import("../spec_kind.zig");
 const spec_types = @import("../spec_types.zig");
 const ssm_cache = @import("../ssm_cache.zig");
-const tokenizer_mod = @import("../text/tokenizer.zig");
+const tokenizer_mod = @import("../text_chat.zig").tokenizer;
 const tokenizer_types = @import("../text/tokenizer_types.zig");
 const tp_slice = @import("../tp/slice_plan.zig");
 const trunk = @import("../trunk.zig");
@@ -887,7 +887,13 @@ fn buildMedia(comptime tag: meta.Tag, comptime Mod: type, comptime host_only: bo
         .max_image_patches = if (@hasDecl(M, "maxImagePatches")) &M.maxImagePatches else null,
         .max_image_rows = if (@hasDecl(M, "maxImageRows")) &M.maxImageRows else null,
         .image_rows = if (@hasDecl(M, "imageRows")) &M.imageRows else null,
-        .expand_video = if (@hasDecl(M, "expandVideo")) adapt(*const fn (std.mem.Allocator, *std.ArrayList(u32), *const ModelConfig, ?*const tokenizer_types.TokenizerOpaque, chat.VideoData, usize) err_name.Result(void), M.expandVideo) else null,
+        .expand_video = if (@hasDecl(M, "expandVideo")) &struct {
+            fn call(a: std.mem.Allocator, out: *std.ArrayList(u32), cfg: *const ModelConfig, tok: ?*const tokenizer_types.TokenizerOpaque, v: chat.VideoData, count: usize) err_name.Result(void) {
+                const tok_handle: ?tokenizer_mod.Tokenizer = if (tok) |t| .{ .ptr = @constCast(t) } else null;
+                const concrete_tok: ?*const tokenizer_mod.Tokenizer = if (tok_handle) |*h| h else null;
+                return .from(M.expandVideo(a, out, cfg, concrete_tok, v, count));
+            }
+        }.call else null,
         .mrope_positions = if (@hasDecl(M, "mropePositions")) adapt(*const fn (std.mem.Allocator, []const u32, []const chat.ImageData, []const chat.VideoData, *const ModelConfig) err_name.Result(config_types.Mrope), M.mropePositions) else null,
         .plan_image = if (@hasDecl(M, "planImage")) &M.planImage else null,
         .resize = if (@hasDecl(M, "resize")) &M.resize else null,
@@ -900,7 +906,8 @@ fn buildMedia(comptime tag: meta.Tag, comptime Mod: type, comptime host_only: bo
         .quant_group_at_load = if (@hasDecl(M, "quantGroupAtLoad")) &M.quantGroupAtLoad else null,
         .expand_image = if (@hasDecl(M, "expandImage")) &struct {
             fn call(a: std.mem.Allocator, out: *std.ArrayList(u32), items: *std.ArrayList(chat.PlacedMedia), cfg: *const ModelConfig, tok: ?*const tokenizer_types.TokenizerOpaque, im: chat.ImageData, token: u32) err_name.Result(usize) {
-                const concrete_tok = if (tok) |t| tokenizer_mod.Tokenizer.fromOpaqueConst(t) else null;
+                const tok_handle: ?tokenizer_mod.Tokenizer = if (tok) |t| .{ .ptr = @constCast(t) } else null;
+                const concrete_tok: ?*const tokenizer_mod.Tokenizer = if (tok_handle) |*h| h else null;
                 return .from(M.expandImage(a, out, items, cfg, concrete_tok, im, token));
             }
         }.call else null,
