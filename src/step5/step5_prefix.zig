@@ -246,7 +246,13 @@ fn snapshotSlot(rt: *step5_offload.Runtime, tier: *kv_disk_cache.DiskTier, slot:
     try rt.flushEpoch(api.stream());
     const g = rt.geometry;
     const pages: u32 = @intCast((pos + g.page_tokens - 1) / g.page_tokens);
-    var store = try Store.open(rt.gpa, tier.root, .{ .page_bytes = g.page_bytes, .layers = g.offloaded_layers, .max_pages = pages, .gov = rt.gov });
+    var store = try Store.open(rt.gpa, tier.root, .{
+        .page_bytes = g.page_bytes,
+        .layers = g.offloaded_layers,
+        .max_pages = pages,
+        .gov = rt.gov,
+        .live_instance_id = @import("../kv_offload/store.zig").nextLiveInstanceId(),
+    });
     defer store.close();
     // Reserve a filename outside the live slot range even if both directories coincide.
     const delta = try store.createDelta(std.math.maxInt(u8), 1, null, 0);

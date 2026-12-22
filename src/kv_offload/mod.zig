@@ -143,6 +143,10 @@ pub const Manager = struct {
 
         const self = try gpa.create(Manager);
         errdefer gpa.destroy(self);
+        const dir_owned = try gpa.dupe(u8, dir);
+        errdefer gpa.free(dir_owned);
+        var owned_opts = opts;
+        owned_opts.dir = dir_owned;
         var p = if (opts.backing) |b| try pool.Pool.initExternal(gpa, b, opts.geometry.page_bytes) else try pool.Pool.init(gpa, .{ .n_slabs = opts.n_slabs, .page_bytes = opts.geometry.page_bytes });
         errdefer p.deinit();
         p.setOffloadedLayers(if (opts.offloaded_layers != 0) opts.offloaded_layers else opts.geometry.offloaded_layers);
@@ -152,8 +156,10 @@ pub const Manager = struct {
             .max_pages = opts.max_pages,
             .gov = gov,
             .verify_reads = opts.verify_reads,
+            .live_instance_id = store.nextLiveInstanceId(),
         });
         errdefer st.close();
+        _ = st.sweepDeadLive();
         const engine = try io_engine.IoEngine.create(gpa, .{ .w_max = opts.w_max, .gov = gov });
         errdefer engine.destroy();
         const slots = try gpa.alloc(SlotState, opts.max_slots);
@@ -175,7 +181,7 @@ pub const Manager = struct {
         @memset(miss_used, false);
         self.* = .{
             .gpa = gpa,
-            .opts = opts,
+            .opts = owned_opts,
             .layers = opts.geometry.offloaded_layers,
             .pool = p,
             .st = st,
@@ -221,6 +227,7 @@ pub const Manager = struct {
         self.pool.deinit();
         self.st.close();
         const gpa = self.gpa;
+        if (self.opts.dir) |d| gpa.free(d);
         gpa.free(self.layer_trunc_epoch);
         gpa.free(self.slots);
         gpa.free(self.reqs);
@@ -2118,4 +2125,68 @@ test "kv_offload: prefetch paused before acquirePrefetch drops stale pages after
 
 test "kv_offload: prefetch racing with full truncate never re-inserts invalidated pages" {
     try checkPrefetchRollback(true);
+}
+
+test "issue 1388: managers sharing kv_offload dir survive stranded live_r0_g1.kvp and concurrent multi-model slot 0 gen 1" {
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var rb: [std.fs.max_path_bytes]u8 = undefined;
+    const root = try tmpRoot(&tmp, &rb);
+    var gov: governor_mod.Governor = .{};
+
+    // Simulate a stranded legacy `live_r0_g1.kvp` left behind in `<kv_offload_dir>/kvp/` by a prior crash.
+    {
+        var raw_st = try store.Store.open(testing.allocator, root, .{
+            .page_bytes = page_bytes,
+            .layers = 2,
+            .max_pages = 32,
+            .gov = &gov,
+        });
+        defer raw_st.close();
+        const stranded = try raw_st.createDelta(0, 1, null, 0);
+        stranded.destroy(); // leaked without abandon
+    }
+
+    // Two concurrent Managers (simulating `--max-resident-models 3` in `sushi serve --kv-offload on`)
+    // share the exact same `kv_offload` directory and both start at `(req_slot=0, req_gen=1)`.
+    const m1 = try Manager.create(testing.allocator, testOptions(root, &gov, 48));
+    defer m1.destroy();
+    const m2 = try Manager.create(testing.allocator, testOptions(root, &gov, 48));
+    defer m2.destroy();
+
+    try m1.beginRequest(0, 1, null);
+    try m2.beginRequest(0, 1, null);
+    try writeTailPages(m1, 0, 0, 0, 2, 11);
+    try writeTailPages(m2, 0, 0, 0, 2, 22);
+    try testing.expect(m1.flushAll(5000));
+    try testing.expect(m2.flushAll(5000));
+
+    var out1: [page_bytes]u8 = undefined;
+    var out2: [page_bytes]u8 = undefined;
+    try testing.expectEqual(Hydrated.pool, try m1.hydrateBoundary(0, 0, 0, &out1));
+    try testing.expectEqual(Hydrated.pool, try m2.hydrateBoundary(0, 0, 0, &out2));
+    try testing.expect(!std.mem.eql(u8, &out1, &out2));
+
+    _ = try m1.endRequest(0, null);
+    _ = try m2.endRequest(0, null);
+}
+
+fn createManagerFromStackDir(gpa: std.mem.Allocator, root: []const u8, gov: *governor_mod.Governor) !*Manager {
+    var stack_buf: [std.fs.max_path_bytes]u8 = undefined;
+    @memcpy(stack_buf[0..root.len], root);
+    const dir_slice = stack_buf[0..root.len];
+    const m = try Manager.create(gpa, testOptions(dir_slice, gov, 48));
+    @memset(stack_buf[0..root.len], 'X');
+    return m;
+}
+
+test "kv_offload: Manager.create owns a heap copy of opts.dir past caller stack lifetime" {
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var rb: [std.fs.max_path_bytes]u8 = undefined;
+    const root = try tmpRoot(&tmp, &rb);
+    var gov: governor_mod.Governor = .{};
+    const m = try createManagerFromStackDir(testing.allocator, root, &gov);
+    defer m.destroy();
+    try testing.expectEqualStrings(root, m.opts.dir.?);
 }
