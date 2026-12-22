@@ -130,8 +130,7 @@ pub const cooler_contract = @import("dsv41_contract.zig");
 
 /// Does this load keep the DSpark stages resident? They are its MTP head: `--mtp` under streaming.
 pub fn drafterOn(config: *const Config) bool {
-    const c = config_file.ofPtr(config) orelse return false;
-    return config.stream_mtp_head and c.dspark.block > 0;
+    return config_file.drafterOn(config);
 }
 
 pub const load = @import("dsv41_load.zig");
@@ -1096,4 +1095,212 @@ test "dsv41 archWarmMarker: toggling lookup_spec and changing width_cap invalida
     lookup_spec.resetForTestWith(.{ .width_cap = 4, .max_draft = 3 });
     const lookup4_marker = archWarmMarker(scope, &cfg, &m, null, null, 2048);
     try t.expect(!std.mem.eql(u8, &lookup8_marker, &lookup4_marker));
+}
+
+test "a TP follower adopts media and provisions existing and fresh request blocks with the pool sealed" {
+    try mlx.requireGpu();
+    const core = @import("../tensor/core.zig");
+    const dsv41_model = @import("dsv41_model.zig");
+    const dsv41_weights = @import("dsv41_weights.zig");
+    const t = std.testing;
+    const host = mlx.engine.enter(mlx.engine.stream());
+    defer host.end();
+    var m: dsv41_model.Model = undefined;
+    m.cfg = .{ .vocab = 128, .dim = 2, .image_token_id = 3 };
+    m.gpa = t.allocator;
+    m.adaptive_tp = true;
+    var mounted: @import("dsv41_plan.zig").Plans = .{ .gpa = t.allocator, .reach = 20 };
+    m.plans = &mounted;
+    defer mounted.deinit();
+    var layers: [1]dsv41_weights.Layer = undefined;
+    layers[0].gate_bias_vl = .{ .ctx = null };
+    m.layers = &layers;
+    try t.expectEqual(@as(usize, 0), @import("dsv41_plan.zig").followerMediaCapacity(&m, &mounted, 20));
+    layers[0].gate_bias_vl = try mlx.newData(&[_]f32{0}, &.{1}, .float32);
+    defer _ = mlx.mlx_array_free(layers[0].gate_bias_vl);
+    const capacity = @import("dsv41_plan.zig").followerMediaCapacity(&m, &mounted, 20);
+    try t.expectEqual(@as(usize, 20 * 2 * 8), capacity);
+    try mounted.wide_cache.put(t.allocator, 20, .{});
+    var shell: Trunk = undefined;
+    shell.arch_state = .{};
+    dsv41_state.of(&shell).model = &m;
+    m.recorded = null;
+    const priced = (try planArena(&shell, 20)).?;
+    try t.expectEqual(mounted.billedArenaBytesWith(.{}) + @import("../tensor/pool_class.zig").poolBytes(capacity), priced);
+    mounted.follower_media = (try @import("../tensor_pages.zig").ringBuffer(&.{@intCast(capacity)}, .uint8, mlx.engine.stream())).array;
+    m.logits_rows = 2;
+    m.logits_fixed = .{ null, null };
+    m.pick_fixed = .{ null, null };
+    var map: std.AutoHashMapUnmanaged(u64, *dsv41_model.Request) = .empty;
+    defer {
+        var it = map.valueIterator();
+        while (it.next()) |p| {
+            p.*.deinit();
+            t.allocator.destroy(p.*);
+        }
+        map.deinit(t.allocator);
+    }
+    const early = (try serving.resolveFollowerReq(t.allocator, &m, &map, 1)).?;
+    try t.expect(early.logits_fixed[0] == null);
+    try m.makeLogitsBlocks();
+    defer m.freeLogitsBlocks();
+    const gate = core.poolGate();
+    try core.closePool(.refuse);
+    defer core.closePool(gate) catch {};
+    for ([_]u64{ 1, 2 }) |rid| {
+        const r = (try serving.resolveFollowerReq(t.allocator, &m, &map, rid)).?;
+        for (r.logits_fixed) |v| try t.expect(v != null);
+        for (r.pick_fixed) |v| try t.expect(v != null);
+        if (rid == 1) try t.expect(r == early);
+    }
+    const prior = core.uncapped();
+    defer {
+        _ = core.uncapped();
+        core.capped(prior);
+    }
+    try core.budget(0);
+    const expected = [_]f32{ 9, 12 };
+    const tensor = try serving.followerMedia(&m, std.mem.asBytes(&expected), 1, .float32);
+    defer _ = mlx.mlx_array_free(tensor);
+    const values = mlx.mlx_array_data_float32(tensor) orelse return error.Unreadable;
+    try t.expectEqualSlices(f32, &expected, values[0..2]);
+    try t.expectEqualSlices(c_int, &.{ 1, 2 }, mlx.getShape(tensor));
+    try t.expectEqual(@as(core.PoolGate, .refuse), core.poolGate());
+}
+
+test "dsv41 pipelines: coolerPipelineScope distinguishes DSpark, residency, expert drop, tile order, layout and quant rates" {
+    const testing = std.testing;
+    const scopeKey = @import("dsv41_pipelines.zig").scopeKey;
+    const base_own = try config_file.parseText(config_file.release_config);
+    const base: Config = (Config{
+        .model_type = "deepseek_v41",
+        .expert_streaming = true,
+        .expert_layout = .trellis_k4,
+        .expert_tile_order = .pair_major,
+        .expert_resident = true,
+        .stream_mtp_head = true,
+        .drop_expert = 0,
+    }).withOwnConfig(base_own);
+    const s0 = coolerPipelineScope(&base);
+    try testing.expectEqualSlices(u8, &s0, &scopeKey(&base));
+
+    var no_dspark = base;
+    no_dspark.stream_mtp_head = false;
+    try testing.expect(!std.mem.eql(u8, &s0, &coolerPipelineScope(&no_dspark)));
+
+    var streamed = base;
+    streamed.expert_resident = false;
+    try testing.expect(!std.mem.eql(u8, &s0, &coolerPipelineScope(&streamed)));
+
+    var dropped = base;
+    dropped.drop_expert = 4;
+    // Non-shader runtime knobs (`drop_expert`, `max_pos`, `yarn_factor`, `prefillStartWidth`) share compiled MSL kernels.
+    try testing.expectEqualSlices(u8, &s0, &coolerPipelineScope(&dropped));
+
+    var pack_order = base;
+    pack_order.expert_tile_order = .pack;
+    try testing.expect(!std.mem.eql(u8, &s0, &coolerPipelineScope(&pack_order)));
+
+    var mxfp4 = base;
+    mxfp4.expert_layout = .mxfp4_w123;
+    try testing.expect(!std.mem.eql(u8, &s0, &coolerPipelineScope(&mxfp4)));
+
+    var other_rate = base;
+    other_rate.expert_quant_rate = .{ .n = 44 };
+    try testing.expect(!std.mem.eql(u8, &s0, &coolerPipelineScope(&other_rate)));
+
+    var other_rates = base;
+    other_rates.expert_quant_rates = (@as(u128, 1) << 70) | 3;
+    try testing.expect(!std.mem.eql(u8, &s0, &coolerPipelineScope(&other_rates)));
+
+    var other_norm = base;
+    config_file.ofMut(&other_norm).?.norm_topk = !config_file.ofPtr(&base).?.norm_topk;
+    try testing.expect(!std.mem.eql(u8, &s0, &coolerPipelineScope(&other_norm)));
+
+    var other_targets = base;
+    config_file.ofMut(&other_targets).?.dspark.targets[0] ^= 1;
+    try testing.expect(!std.mem.eql(u8, &s0, &coolerPipelineScope(&other_targets)));
+
+    // Loop early-exit salting activates at depth >= 3 via spec (< 1.0) and matches pre-load vs active; `1.0` stays unsalted.
+    var loop_d3 = base;
+    loop_d3.loop.spec = .{ .enabled = true, .depth = 3 };
+    loop_d3.loop.probed = true;
+    loop_d3.loop.depth = 3;
+    const s_d3 = scopeKey(&loop_d3);
+
+    var loop_d3_one = loop_d3;
+    loop_d3_one.loop.spec.exit_cos = 1.0;
+    loop_d3_one.loop.spec.exit_cos_given = true;
+    try testing.expectEqualSlices(u8, &s_d3, &scopeKey(&loop_d3_one));
+
+    var loop_d3_exit = loop_d3;
+    loop_d3_exit.loop.spec.exit_cos = 0.98;
+    const s_d3_exit_pre = scopeKey(&loop_d3_exit);
+    try testing.expect(!std.mem.eql(u8, &s_d3, &s_d3_exit_pre));
+
+    var loop_d3_exit_active = loop_d3_exit;
+    loop_d3_exit_active.loop.active = true;
+    loop_d3_exit_active.loop.exit_cos = 0.98;
+    try testing.expectEqualSlices(u8, &s_d3_exit_pre, &scopeKey(&loop_d3_exit_active));
+
+    // At depth 2, exit_cos stays inactive and does not change the scope key.
+    var loop_d2 = base;
+    loop_d2.loop.spec = .{ .enabled = true, .depth = 2 };
+    loop_d2.loop.probed = true;
+    loop_d2.loop.depth = 2;
+    var loop_d2_exit = loop_d2;
+    loop_d2_exit.loop.spec.exit_cos = 0.98;
+    try testing.expectEqualSlices(u8, &scopeKey(&loop_d2), &scopeKey(&loop_d2_exit));
+
+    // Under TP (`tp.on()`), exit_cos stays inactive in both pre-load and active scope keys.
+    {
+        const plan_api = @import("../tensor/plan/plan_api.zig");
+        const prev_mode = plan_api.current().mode;
+        const prev_planned = tp.shared().planned_size;
+        defer {
+            plan_api.current().mode = prev_mode;
+            tp.shared().planned_size = prev_planned;
+        }
+        plan_api.current().mode = .dry;
+        tp.shared().planned_size = 2;
+        try testing.expectEqualSlices(u8, &scopeKey(&loop_d3), &scopeKey(&loop_d3_exit));
+        try testing.expectEqualSlices(u8, &scopeKey(&loop_d3), &scopeKey(&loop_d3_exit_active));
+    }
+
+    // `delta_rms_match` salting isolates `true` from `false`.
+    var loop_base = base;
+    loop_base.loop.spec = .{ .enabled = true, .depth = 3 };
+    loop_base.loop.probed = true;
+    loop_base.loop.depth = 3;
+    loop_base.loop.trained_passes = 3;
+    const s_loop_false = coolerPipelineScope(&loop_base);
+    var loop_drm = loop_base;
+    loop_drm.loop.delta_rms_match = true;
+    const s_loop_true = coolerPipelineScope(&loop_drm);
+    try testing.expect(!std.mem.eql(u8, &s_loop_false, &s_loop_true));
+
+    // Multi-pass loop (`depth >= 2`) compiles windowed-indexer pipelines skipped at `depth == 1`,
+    // so `depth == 1` MUST isolate from `depth >= 2`, while `depth == 2`, `3`, `4` share one scope.
+    var loop_d1 = loop_base;
+    loop_d1.loop.depth = 1;
+    loop_d1.loop.spec.depth = 1;
+    try testing.expect(!std.mem.eql(u8, &s_loop_false, &coolerPipelineScope(&loop_d1)));
+
+    var loop_d2_same = loop_base;
+    loop_d2_same.loop.depth = 2;
+    loop_d2_same.loop.spec.depth = 2;
+    try testing.expectEqualSlices(u8, &s_loop_false, &coolerPipelineScope(&loop_d2_same));
+
+    // Non-shader runtime knobs (`max_pos`, `yarn_factor`, `prefillStartWidth`, `loop.depth >= 2`, `loop.cd_omega`, `loop.spec.dir`)
+    // share the exact same `coolerPipelineScope`.
+    var runtime_tweak = loop_base;
+    config_file.ofMut(&runtime_tweak).?.max_pos = config_file.ofPtr(&base).?.max_pos / 2;
+    config_file.ofMut(&runtime_tweak).?.yarn_factor = 4.0;
+    runtime_tweak.drop_expert = 8;
+    runtime_tweak.loop.depth = 4;
+    runtime_tweak.loop.spec.depth = 4;
+    runtime_tweak.loop.cd_omega = 0.35;
+    runtime_tweak.loop.spec.cd_omega = 0.35;
+    runtime_tweak.loop.spec.dir = "/alt/loop/path";
+    try testing.expectEqualSlices(u8, &s_loop_false, &coolerPipelineScope(&runtime_tweak));
 }

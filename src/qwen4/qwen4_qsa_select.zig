@@ -9,7 +9,6 @@ const moe_gqmv = @import("../moe_gqmv.zig");
 const std = @import("std");
 const mlx = @import("../tensor.zig");
 const arm_trial = @import("../arm_trial.zig");
-const mrope = @import("../mrope.zig");
 const model_mod = @import("../model.zig");
 const log = @import("../log.zig");
 const testing = std.testing;
@@ -1337,111 +1336,11 @@ pub fn qsaScoreRowsPerChunk(n_idx: u64, nb: u64, rows: u64, idx_hd: u64) u64 {
 /// is never dereferenced. The owner slot frees that table only after
 /// `markQsaPooledRopeStale`, so a same-address table cannot hit. Connection threads write
 /// only the atomic `stale`; the inference thread frees.
-pub const QsaPooledRope = struct {
-    base: c_int = 0,
-    step: c_int = 0,
-    n: c_int = 0,
-    dtype: mlx.mlx_dtype = .float32,
-    mrope: bool = false,
-    mrope_pos: ?[]const i32 = null,
-    mrope_total: usize = 0,
-    mrope_delta: i32 = 0,
-    mrope_base: usize = 0,
-    cos: mlx.mlx_array = .{ .ctx = null },
-    sin: mlx.mlx_array = .{ .ctx = null },
-    /// Rebuild counter.
-    builds: usize = 0,
-    stale: std.atomic.Value(bool) = .init(false),
-
-    pub fn deinit(self: *QsaPooledRope) void {
-        if (self.cos.ctx != null) _ = mlx.mlx_array_free(self.cos);
-        if (self.sin.ctx != null) _ = mlx.mlx_array_free(self.sin);
-        self.cos = .{ .ctx = null };
-        self.sin = .{ .ctx = null };
-        self.mrope_pos = null;
-        self.stale.store(false, .monotonic);
-    }
-};
+pub const QsaPooledRope = qwen4_state.QsaPooledRope;
 
 /// The nb-keyed constants of the QSA block selection, built once per (nb, ratio) instead of
 /// once per full-attention layer. A key mismatch rebuilds.
-pub const QsaBlockConsts = struct {
-    nb: c_int = 0,
-    ratio: c_int = 0,
-    /// int32 `[1, nb]`: the last cache position of each complete block.
-    blk_end2: mlx.mlx_array = .{ .ctx = null },
-    /// f32 `[nb]`: `b * 1e-7`, the index-descending bias reproducing torch.topk's lower-index-wins.
-    tie_bias: mlx.mlx_array = .{ .ctx = null },
-    /// Rebuild counter.
-    builds: usize = 0,
-
-    pub fn deinit(self: *QsaBlockConsts) void {
-        if (self.blk_end2.ctx != null) _ = mlx.mlx_array_free(self.blk_end2);
-        if (self.tie_bias.ctx != null) _ = mlx.mlx_array_free(self.tie_bias);
-        self.blk_end2 = .{ .ctx = null };
-        self.tie_bias = .{ .ctx = null };
-        self.nb = 0;
-        self.ratio = 0;
-    }
-
-    pub const Temp = struct {
-        blk_end2: mlx.mlx_array,
-        tie_bias: mlx.mlx_array,
-        owned: bool,
-
-        pub fn deinit(t: Temp) void {
-            if (!t.owned) return;
-            if (t.blk_end2.ctx != null) _ = mlx.mlx_array_free(t.blk_end2);
-            if (t.tie_bias.ctx != null) _ = mlx.mlx_array_free(t.tie_bias);
-        }
-    };
-
-    /// Returns `{ blk_end2, tie_bias }` cached when `transient == false`, or freshly built
-    /// temporary arrays that `Temp.deinit` frees inside the current scope when `transient == true`.
-    pub fn acquire(self: *QsaBlockConsts, s: mlx.mlx_stream, nb: c_int, ratio: c_int, transient: bool) !Temp {
-        if (!transient) {
-            try self.ensure(s, nb, ratio);
-            return .{ .blk_end2 = self.blk_end2, .tie_bias = self.tie_bias, .owned = false };
-        }
-        var blk_end = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(blk_end);
-        try mlx.check(mlx.mlx_arange(&blk_end, @floatFromInt(ratio - 1), @floatFromInt(nb * ratio), @floatFromInt(ratio), .int32, s));
-        var blk_end2 = mlx.mlx_array_new();
-        errdefer _ = mlx.mlx_array_free(blk_end2);
-        try mlx.check(mlx.mlx_reshape(&blk_end2, blk_end, &[_]c_int{ 1, nb }, 2, s));
-        var blk_idx_f = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(blk_idx_f);
-        try mlx.check(mlx.mlx_arange(&blk_idx_f, 0, @floatFromInt(nb), 1.0, .float32, s));
-        const tie_eps = try mlx.newFloat(1e-7);
-        defer _ = mlx.mlx_array_free(tie_eps);
-        var tie_bias = mlx.mlx_array_new();
-        errdefer _ = mlx.mlx_array_free(tie_bias);
-        try mlx.check(mlx.mlx_multiply(&tie_bias, blk_idx_f, tie_eps, s));
-        return .{ .blk_end2 = blk_end2, .tie_bias = tie_bias, .owned = true };
-    }
-
-    /// After this returns, `blk_end2`/`tie_bias` are borrowed handles valid until the next `ensure` with a different key.
-    pub fn ensure(self: *QsaBlockConsts, s: mlx.mlx_stream, nb: c_int, ratio: c_int) !void {
-        if (self.blk_end2.ctx != null and self.nb == nb and self.ratio == ratio) return;
-        self.deinit();
-        errdefer self.deinit();
-        var blk_end = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(blk_end);
-        try mlx.check(mlx.mlx_arange(&blk_end, @floatFromInt(ratio - 1), @floatFromInt(nb * ratio), @floatFromInt(ratio), .int32, s));
-        self.blk_end2 = mlx.mlx_array_new();
-        try mlx.check(mlx.mlx_reshape(&self.blk_end2, blk_end, &[_]c_int{ 1, nb }, 2, s));
-        var blk_idx_f = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(blk_idx_f);
-        try mlx.check(mlx.mlx_arange(&blk_idx_f, 0, @floatFromInt(nb), 1.0, .float32, s));
-        const tie_eps = try mlx.newFloat(1e-7);
-        defer _ = mlx.mlx_array_free(tie_eps);
-        self.tie_bias = mlx.mlx_array_new();
-        try mlx.check(mlx.mlx_multiply(&self.tie_bias, blk_idx_f, tie_eps, s));
-        self.nb = nb;
-        self.ratio = ratio;
-        self.builds += 1;
-    }
-};
+pub const QsaBlockConsts = qwen4_state.QsaBlockConsts;
 
 /// Fused launches since the fwd-ubench last zeroed it: an A/B arm's proof of engagement.
 pub var qsa_pool_rope_dispatches: usize = 0;

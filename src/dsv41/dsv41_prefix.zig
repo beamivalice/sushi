@@ -730,12 +730,7 @@ pub fn diskBytesPerTokenWithExtra(c: *const @import("dsv41_config.zig").Config, 
 }
 
 /// `diskBytesPerTokenWithExtra` splitting DSpark stage rings (`has_dspark`) from verify rollback slack (`has_verify_slack`).
-pub fn diskBytesPerTokenWithExtraSlack(c: *const @import("dsv41_config.zig").Config, has_dspark: bool, has_verify_slack: bool, extra_layers: usize) u64 {
-    const slack: u64 = if (has_dspark or has_verify_slack) cfg_mod.ring_slack else 0;
-    const extra_win: u64 = @import("dsv41_loop.zig").extraRingWindow(c.window, @import("dsv41_loop.zig").ringWindow());
-    const extra_fixed: u64 = @as(u64, extra_layers) *| (extra_win +| slack) *| @as(u64, c.head_dim) *| 2;
-    return c.stateBytesPerToken() +| (c.stateFixedBytesWith(has_dspark, has_verify_slack) +| extra_fixed +| row_span - 1) / row_span;
-}
+pub const diskBytesPerTokenWithExtraSlack = @import("dsv41_bill.zig").diskBytesPerTokenWithExtraSlack;
 
 /// The SSD tier's split of this model's restore points (`kv_disk_cache.GrownSpec`): per snapshot layer the tokens
 /// per row of the rows it holds, 0 for a layer of fixed arrays. Caller frees.

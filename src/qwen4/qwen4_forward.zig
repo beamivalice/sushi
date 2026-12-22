@@ -21,7 +21,6 @@ const qwen4_common = @import("qwen4_common.zig");
 const qwen4_attn = @import("qwen4_attn.zig");
 const qwen4_offload = @import("qwen4_offload.zig");
 const qwen4_moe = @import("qwen4_moe.zig");
-const qwen4_config = @import("qwen4_config.zig");
 const qwen4_gdn = @import("qwen4_gdn.zig");
 const qwen4_state = @import("qwen4_state.zig");
 const qwen4_hc = @import("qwen4_hc.zig");
@@ -65,8 +64,8 @@ const standinRef = trunk_mod.standinRef;
 const Qwen4AttnProf = qwen4_common.Qwen4AttnProf;
 const Qwen4FwdProf = qwen4_common.Qwen4FwdProf;
 const Qwen4Trace = qwen4_common.Qwen4Trace;
-const beginMropeChunk = qwen4_common.beginMropeChunk;
-const endMropeChunk = qwen4_common.endMropeChunk;
+const beginMropeChunk = qwen4_state.beginMropeChunk;
+const endMropeChunk = qwen4_state.endMropeChunk;
 const hcStreamMean = qwen4_common.hcStreamMean;
 const qwen4Standin = qwen4_common.qwen4Standin;
 const verifyLmHeadProjection = qwen4_common.verifyLmHeadProjection;
@@ -623,7 +622,7 @@ fn verifyRowsJoinedMixed(
 
 /// Plain decode rows of one forward, each byte-identical to its solo tick (`forwardQwen4DecodeRows`).
 pub fn supportsBatchedQwen4Rows(self: *const Trunk) bool {
-    return qwen4_state.ofConst(self).model != null and self.moe_layers != null and self.expert_stream == null and qwen4_config.supportsBatchedRows(&self.config);
+    return qwen4_state.ofConst(self).model != null and self.moe_layers != null and self.expert_stream == null and qwen4_common.supportsBatchedRows(&self.config);
 }
 
 pub fn qwen4VerifyRowsEligible(self: *Trunk, token_rows: []const mlx.mlx_array, ctxs: []const *ForwardCtx) bool {
@@ -2701,7 +2700,7 @@ pub fn batchedGdnReady(self: *const Trunk, ctxs: []const *ForwardCtx) bool {
 
 pub fn supportsBatchedGdnDecode(self: *const Trunk) bool {
     // Share the architecture gate with the server's concurrency clamp.
-    if (!qwen4_config.supportsBatchedGdnDecode(&self.config)) return false;
+    if (!qwen4_common.supportsBatchedGdnDecode(&self.config)) return false;
     // The loaded trunk must supply MoE layers and per-slot GDN state.
     if (self.moe_layers == null) return false;
     if (arch_state_mod.runsOwnModel(&self.arch_state)) return false;

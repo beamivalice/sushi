@@ -19,7 +19,6 @@ const attn256MaxDiff = test_support.attn256MaxDiff;
 const attn256RandBf16 = test_support.attn256RandBf16;
 const KVCache = trunk_mod.KVCache;
 const Hold = trunk_mod.Hold;
-const FUSED256_MIN_Q_LEN = trunk_mod.FUSED256_MIN_Q_LEN;
 const SSMCacheEntry = ssm_cache.SSMCacheEntry;
 const SSMCacheEntrySnapshot = ssm_cache.SSMCacheEntrySnapshot;
 const SSMCheckpoint = ssm_cache.SSMCheckpoint;
@@ -2076,15 +2075,11 @@ pub const OneShotBits = struct {
 };
 
 /// Which arm served one qwen4_exp full-attention call.
-pub const QsaArm = enum(u2) { mask = 0, decode_gather = 1, verify_gather = 2, prefill_gather = 3 };
+pub const QsaArm = qwen4_state.QsaArm;
 
 /// Query-width bucket: decode (1), verify (2 .. FUSED256_MIN_Q_LEN-1),
 /// prefill (>= FUSED256_MIN_Q_LEN).
-pub fn qsaWidthBucket(seq_len: c_int) u2 {
-    if (seq_len <= 1) return 0;
-    if (seq_len < FUSED256_MIN_Q_LEN) return 1;
-    return 2;
-}
+pub const qsaWidthBucket = qwen4_state.qsaWidthBucket;
 
 /// Why a gather arm handed the call back to the dense mask.
 pub const QsaDeclineReason = enum(u5) {
@@ -2131,59 +2126,7 @@ pub const QsaDecline = struct {
 };
 
 /// Per-request tally of which arm served each full-attention call.
-pub const QsaArmCounts = struct {
-    mask: u32 = 0,
-    decode: u32 = 0,
-    verify: u32 = 0,
-    prefill: u32 = 0,
-
-    pub fn note(self: *QsaArmCounts, arm: QsaArm) void {
-        switch (arm) {
-            .mask => self.mask +|= 1,
-            .decode_gather => self.decode +|= 1,
-            .verify_gather => self.verify +|= 1,
-            .prefill_gather => self.prefill +|= 1,
-        }
-    }
-    /// A gather served the call: which gather is the query WIDTH's business.
-    pub fn noteGather(self: *QsaArmCounts, seq_len: c_int) void {
-        self.note(switch (qsaWidthBucket(seq_len)) {
-            0 => .decode_gather,
-            1 => .verify_gather,
-            else => .prefill_gather,
-        });
-    }
-    pub fn total(self: QsaArmCounts) u32 {
-        return self.mask +| self.decode +| self.verify +| self.prefill;
-    }
-    pub fn take(self: *QsaArmCounts) ?QsaArmCounts {
-        const c = self.*;
-        self.reset();
-        if (c.total() == 0) return null;
-        return c;
-    }
-    pub fn majority(self: QsaArmCounts) ?QsaArm {
-        if (self.total() == 0) return null;
-        var best: QsaArm = .mask;
-        var best_n: u32 = self.mask;
-        if (self.decode >= best_n) {
-            best = .decode_gather;
-            best_n = self.decode;
-        }
-        if (self.verify >= best_n) {
-            best = .verify_gather;
-            best_n = self.verify;
-        }
-        if (self.prefill >= best_n) {
-            best = .prefill_gather;
-            best_n = self.prefill;
-        }
-        return best;
-    }
-    pub fn reset(self: *QsaArmCounts) void {
-        self.* = .{};
-    }
-};
+pub const QsaArmCounts = qwen4_state.QsaArmCounts;
 
 /// Engagement meters, one-shot per (arm, width bucket): bit = arm*4 + bucket.
 pub var qsa_engaged_bits: OneShotBits = .{};
@@ -2826,14 +2769,7 @@ fn qsaRingTail(src: mlx.mlx_array, s: mlx.mlx_stream) !mlx.mlx_array {
 }
 
 /// Free and null a live entry's whole QSA state: the history, its capacity buffer and the pooled bank move together.
-pub fn ssmFreeQsaState(e: *SSMCacheEntry) void {
-    if (e.aux_state.ctx != null) _ = mlx.mlx_array_free(e.aux_state);
-    if (e.qsa_pooled.ctx != null) _ = mlx.mlx_array_free(e.qsa_pooled);
-    e.aux_ext.freeState();
-    e.aux_state = .{ .ctx = null };
-    e.qsa_hist_rows = 0;
-    e.qsa_pooled = .{ .ctx = null };
-}
+pub const ssmFreeQsaState = qwen4_state.ssmFreeQsaState;
 
 /// Where the next `add` rows of QSA raw-key history go, and how big the capacity buffer must
 /// be. `cap == 0` = no buffer yet. Growth is the KV cache's proportional policy.

@@ -9,13 +9,22 @@ const builtin = @import("builtin");
 const log = @import("../log.zig");
 const mlx = @import("../tensor.zig");
 const sc_mod = @import("dsv41_scope.zig");
-const w_mod = @import("dsv41_weights.zig");
 const qat_mod = @import("dsv41_qat.zig");
 const nax_gate = @import("../nax_gate.zig");
 const device = @import("sushi_device");
 const metal_def = @import("../metal_def.zig");
 pub const hck = @import("../hc_kernels.zig");
 pub const sel = @import("../sparse_select.zig");
+
+pub const NARROW_ROWS: usize = 16;
+
+/// `out[k] = post[k] * y + sum_j comb[j, k] * x[j]` — the new stream.
+pub fn hcExpandOps(sc: *Scope, x: A, y: A, post: A, comb: A) !A {
+    const xf = try sc.astype(x, .float32);
+    const branch = try sc.mul(try sc.expand(post, 2), try sc.expand(try sc.astype(y, .float32), 1));
+    const resid = try sc.matmul(try sc.transpose(comb, &.{ 0, 2, 1 }), xf);
+    return sc.astype(try sc.add(branch, resid), mlx.mlx_array_dtype(x));
+}
 
 const A = sc_mod.A;
 const Scope = sc_mod.Scope;
@@ -4672,7 +4681,7 @@ fn hcExpandFp32NarrowOn() bool {
 
 pub fn hcExpandServes(x: A) bool {
     const st = shared();
-    const fp32_ok = st.hc_expand_fp32 and (@import("../tp.zig").on() or hcExpandFp32NarrowOn() or (hcFastOn() and dim(x, 0) > w_mod.NARROW_ROWS));
+    const fp32_ok = st.hc_expand_fp32 and (@import("../tp.zig").on() or hcExpandFp32NarrowOn() or (hcFastOn() and dim(x, 0) > NARROW_ROWS));
     return (st.hc_expand_tf32 or fp32_ok) and dim(x, 1) == 4;
 }
 
@@ -4818,7 +4827,7 @@ fn hcExpandFusedDefInto(sc: *Scope, dst: A, x: A, y: A, post: A, comb: A, fp32: 
     if (!(mlx.engine.sole(dst) catch false)) return false;
     const def = if (fp32) &hc_expand_v4_fp32_def else &hc_expand_v4_def;
     const chunks: usize = if (fp32) (D + 7) / 8 else D / 4;
-    const tg: usize = if (fp32 and L <= w_mod.NARROW_ROWS) 32 else 256;
+    const tg: usize = if (fp32 and L <= NARROW_ROWS) 32 else 256;
     return metal_def.launchInPlace(sc.s, def, &.{ x, y, post, comb }, &.{.{ .shape = sh, .dt = dt }}, .{ (chunks + tg - 1) / tg * tg, L, 1 }, .{ tg, 1, 1 }, &.{}, &.{.{ .name = "T", .dt = dt }}, &.{dst});
 }
 
@@ -4832,7 +4841,7 @@ fn hcExpandFusedDef(sc: *Scope, x: A, y: A, post: A, comb: A, fp32: bool) !A {
             var o: [1]A = undefined;
             const def = if (fp32) &hc_expand_v4_fp32_def else &hc_expand_v4_def;
             const chunks: usize = if (fp32) (D + 7) / 8 else D / 4;
-            const tg: usize = if (fp32 and L <= w_mod.NARROW_ROWS) 32 else 256;
+            const tg: usize = if (fp32 and L <= NARROW_ROWS) 32 else 256;
             try launch(sc, def, &.{ x, y, post, comb }, &.{.{ .shape = sh, .dt = dt }}, .{ (chunks + tg - 1) / tg * tg, L, 1 }, .{ tg, 1, 1 }, &.{}, &.{.{ .name = "T", .dt = dt }}, &o);
             return o[0];
         }
@@ -4952,7 +4961,7 @@ fn probeHcExpandIn(sc: *Scope, D: usize, fp32: bool) !bool {
         const y = try sc.astype(try probeValues(sc, &.{ L, d }, 172, 1.0), dt);
         const post = try probeValues(sc, &.{ L, 4 }, 173, 0.7);
         const comb = try probeValues(sc, &.{ L, 4, 4 }, 174, 0.5);
-        const want = try sc_mod.hostF32(try sc.astype(try w_mod.hcExpandOps(sc, x, y, post, comb), .float32));
+        const want = try sc_mod.hostF32(try sc.astype(try hcExpandOps(sc, x, y, post, comb), .float32));
         const got = try sc_mod.hostF32(try sc.astype(try hcExpandFusedDef(sc, x, y, post, comb, fp32), .float32));
         if (fp32) {
             const rel = maxRelDiff(got, want);

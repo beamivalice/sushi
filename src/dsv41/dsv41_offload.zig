@@ -29,7 +29,7 @@ const SlabId = kv_offload.SlabId;
 const ci = sc_mod.ci;
 const dim = sc_mod.dim;
 
-pub const max_slots_cap: usize = @import("dsv41_store.zig").max_joined_slots;
+pub const max_slots_cap: usize = dsv41_config.max_joined_slots;
 pub const max_kv_sources: usize = 16;
 pub const max_tail_frames: usize = arch_kv.max_tail_frames;
 pub const max_batch_pages: usize = arch_kv.max_batch_pages;

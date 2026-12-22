@@ -11,10 +11,10 @@ const sushi_trellis = @import("sushi_trellis");
 const Linear = @import("../linear.zig").Linear;
 const kv_quant = @import("../kv_quant.zig");
 const moe_gqmv = @import("../moe_gqmv.zig");
-const qwen4_state = @import("qwen4_state.zig");
+const arch_config = @import("../arch/config.zig");
+const ModelConfig = @import("../model.zig").ModelConfig;
 
 const Trunk = trunk_mod.Trunk;
-const ForwardCtx = trunk_mod.ForwardCtx;
 const KVCache = trunk_mod.KVCache;
 const SSMCacheEntry = trunk_mod.SSMCacheEntry;
 const KVQuantConfig = kv_quant.KVQuantConfig;
@@ -88,6 +88,17 @@ pub fn qwen4MtpHeadKvConfig(trunk: KVQuantConfig) KVQuantConfig {
     return KVQuantConfig.dense;
 }
 
+/// Flash-Next decodes concurrent slots as per-row decode ticks of one forward (`forwardQwen4DecodeRows`); a streamed load keeps the padded batch.
+pub fn supportsBatchedRows(config: *const ModelConfig) bool {
+    return arch_config.is(config, "qwen4") and !config.expert_streaming;
+}
+
+/// Pure-config half of "can this arch ride the batched GatedDeltaNet decode kernel?" (`Trunk.forwardMoeBatchedDecode`):
+/// a dense GDN trunk with periodic full attention. The server and the scheduler both read it.
+pub fn supportsBatchedGdnDecode(config: *const ModelConfig) bool {
+    return arch_config.is(config, "qwen4") and config.full_attention_interval > 0;
+}
+
 // ── MLX closure helpers ──
 
 pub fn closureIn(input: mlx.mlx_vector_array, i: usize) ?mlx.mlx_array {
@@ -96,27 +107,7 @@ pub fn closureIn(input: mlx.mlx_vector_array, i: usize) ?mlx.mlx_array {
     return a;
 }
 
-// ── M-RoPE / YaRN / RoPE & stream helpers ──
-
-/// Per-prefill-chunk M-RoPE cos/sin on the ctx, built once per forward (freed by `endMropeChunk`). Forwards past
-/// the explicit position table (decode, multi-token spec verify) leave them null and take the scalar
-/// `offset + delta` path.
-pub fn beginMropeChunk(self: *Trunk, ctx: *ForwardCtx, offset: usize, seq_len: usize, dtype: mlx.mlx_dtype) !void {
-    const q = qwen4_state.ctxOf(ctx);
-    const positions = q.mrope() orelse return;
-    if (seq_len <= 1 or positions.base + offset + seq_len > positions.total) return;
-    const cs = try self.mropeCosSinAt(positions, offset, 1, seq_len, dtype);
-    q.mrope_cos_cur = cs.cos;
-    q.mrope_sin_cur = cs.sin;
-}
-
-pub fn endMropeChunk(ctx: *ForwardCtx) void {
-    const q = qwen4_state.ctxOf(ctx);
-    if (q.mrope_cos_cur) |c| _ = mlx.mlx_array_free(c);
-    if (q.mrope_sin_cur) |sn| _ = mlx.mlx_array_free(sn);
-    q.mrope_cos_cur = null;
-    q.mrope_sin_cur = null;
-}
+// ── YaRN / RoPE & stream helpers ──
 
 /// Average `[B, L, hc*H]` over its `hc` streams into a bf16 `[B, L, H]` tap.
 pub fn hcStreamMean(s: mlx.mlx_stream, h: mlx.mlx_array, hc: u32) !mlx.mlx_array {

@@ -18,7 +18,6 @@ const engram = @import("dsv41_engram.zig");
 const engram_core = @import("../engram_types.zig");
 const engram_store = @import("../engram_store_types.zig");
 const status = @import("../status.zig");
-const source = @import("dsv41_source.zig");
 const owned_mod = @import("../owned_weights.zig");
 const model_mod = @import("../model.zig");
 const model_weights = @import("../model_weights.zig");
@@ -1595,17 +1594,7 @@ pub fn adoptFixedUnresolved(pass_fixed: ?*store_mod.PassFixed, turn: *u1, u: *Un
     }
 }
 
-pub const BosKind = enum {
-    none,
-    all,
-    mixed,
-
-    pub fn classify(ids: []const u32, bos: u32) BosKind {
-        var count: usize = 0;
-        for (ids) |id| count += @intFromBool(id == bos);
-        return if (count == ids.len) .all else if (count == 0) .none else .mixed;
-    }
-};
+pub const BosKind = cfg_mod.BosKind;
 
 pub const BosBias = struct {
     kind: BosKind = .all,
@@ -1812,12 +1801,7 @@ pub fn hcExpandIntoFixed(sc: *Scope, fused: bool, dst: ?A, x: A, y: A, post: A, 
 }
 
 /// `out[k] = post[k] * y + sum_j comb[j, k] * x[j]` — the new stream.
-pub fn hcExpandOps(sc: *Scope, x: A, y: A, post: A, comb: A) !A {
-    const xf = try sc.astype(x, .float32);
-    const branch = try sc.mul(try sc.expand(post, 2), try sc.expand(try sc.astype(y, .float32), 1));
-    const resid = try sc.matmul(try sc.transpose(comb, &.{ 0, 2, 1 }), xf);
-    return sc.astype(try sc.add(branch, resid), mlx.mlx_array_dtype(x));
-}
+pub const hcExpandOps = kernels.hcExpandOps;
 
 /// The pre / post / comb coefficients of the stream `x`, from one projection of its flattened,
 /// rms-normalized copies.
@@ -2041,8 +2025,8 @@ pub fn loadLin(lc: *LoadCtx, w: *model_weights.Weights, base: []const u8, dense:
     const sname = try key(&b2, "{s}.scale", .{base});
     const wt = try getW(w, wname);
     defer {
-        source.drop(w, wname);
-        source.drop(w, sname);
+        sc_mod.dropWeight(w, wname);
+        sc_mod.dropWeight(w, sname);
     }
     if (w.get(sname)) |scales| {
         if (mlx.mlx_array_dtype(wt) != .uint8 or mlx.mlx_array_dtype(scales) != .uint8) {
@@ -2089,7 +2073,7 @@ pub fn loadEmbed(lc: *LoadCtx, w: *model_weights.Weights) !Embed {
         try expectRank(try getW(w, "embed.weight"), 2);
         return .{ .w = try loadDense(lc, w, "embed.weight", lc.act) };
     };
-    defer for ([_][]const u8{ "embed.weight", "embed.scales", "embed.biases" }) |n| source.drop(w, n);
+    defer for ([_][]const u8{ "embed.weight", "embed.scales", "embed.biases" }) |n| sc_mod.dropWeight(w, n);
     const wt = try getW(w, "embed.weight");
     const biases = try getW(w, "embed.biases");
     const d: usize = lc.cfg.dim;
@@ -2125,7 +2109,7 @@ pub fn loadStq(lc: *LoadCtx, w: *model_weights.Weights, base: []const u8) !?Stq 
     const uname = try key(&bu, "{s}.suh", .{base});
     const vname = try key(&bv, "{s}.svh", .{base});
     const tr = w.get(tname) orelse return null;
-    defer for ([_][]const u8{ tname, uname, vname }) |n| source.drop(w, n);
+    defer for ([_][]const u8{ tname, uname, vname }) |n| sc_mod.dropWeight(w, n);
     const dec = lc.cfg.trunk_dec orelse {
         log.err("deepseek_v41: {s} is a trellis bank and config.json has no trunk_quant\n", .{base});
         return error.Dsv41WeightLayout;
@@ -2166,7 +2150,7 @@ pub fn loadStq(lc: *LoadCtx, w: *model_weights.Weights, base: []const u8) !?Stq 
 
 pub fn loadDense(lc: *LoadCtx, w: *model_weights.Weights, name: []const u8, dt: mlx.mlx_dtype) !A {
     const x = try lc.ownCast(try getW(w, name), dt);
-    source.drop(w, name);
+    sc_mod.dropWeight(w, name);
     return x;
 }
 
@@ -2229,8 +2213,8 @@ pub fn loadBank(lc: *LoadCtx, w: *model_weights.Weights, pfx: []const u8, id: us
     for (0..experts) |e| {
         var b1: NameBuf = undefined;
         var b2: NameBuf = undefined;
-        source.drop(w, try key(&b1, "{s}.{d}.ffn.experts.{d}." ++ proj ++ ".weight", .{ pfx, id, e }));
-        source.drop(w, try key(&b2, "{s}.{d}.ffn.experts.{d}." ++ proj ++ ".scale", .{ pfx, id, e }));
+        sc_mod.dropWeight(w, try key(&b1, "{s}.{d}.ffn.experts.{d}." ++ proj ++ ".weight", .{ pfx, id, e }));
+        sc_mod.dropWeight(w, try key(&b2, "{s}.{d}.ffn.experts.{d}." ++ proj ++ ".scale", .{ pfx, id, e }));
     }
     return out;
 }
@@ -2535,7 +2519,7 @@ pub fn sharedApplyF32Out(sc: *Scope, sh: exl3.linear.Shared, dec: exl3.format.De
 /// Never widens into a sushi-owned region (the temporary is only used to compute a derived tensor and then freed).
 pub fn tempCast(lc: *LoadCtx, w: *model_weights.Weights, name: []const u8, dt: mlx.mlx_dtype) !A {
     const x = try getW(w, name);
-    defer source.drop(w, name);
+    defer sc_mod.dropWeight(w, name);
     if (mlx.mlx_array_dtype(x) == dt and mlx.engine.isOurs(x)) {
         var made = mlx.mlx_array_new();
         errdefer _ = mlx.mlx_array_free(made);
@@ -2812,7 +2796,7 @@ pub fn loadStqExperts(lc: *LoadCtx, w: *model_weights.Weights, si: usize) !exl3.
     var names: [exl3.group_layout.max_groups * 9]NameBuf = undefined;
     var lens: [exl3.group_layout.max_groups * 9]usize = undefined;
     var named: usize = 0;
-    defer for (names[0..named], lens[0..named]) |*b, n| source.drop(w, b[0..n]);
+    defer for (names[0..named], lens[0..named]) |*b, n| sc_mod.dropWeight(w, b[0..n]);
     var probe: NameBuf = undefined;
     const major = w.get(try key(&probe, "mtp.{d}.mlp.switch_mlp.gate_proj.g0.trellis_pm", .{si})) != null or
         w.get(try key(&probe, "mtp.{d}.mlp.switch_mlp.gate_proj.trellis_pm", .{si})) != null;
@@ -2841,7 +2825,7 @@ pub fn loadStqExperts(lc: *LoadCtx, w: *model_weights.Weights, si: usize) !exl3.
         const Ctx = struct { w: *model_weights.Weights, names: []const NameBuf, lens: []const usize };
         fn run(raw: ?*anyopaque, g: usize) void {
             const ctx: *const Ctx = @ptrCast(@alignCast(raw.?));
-            for (ctx.names[g * 9 ..][0..9], ctx.lens[g * 9 ..][0..9]) |*b, n| source.drop(ctx.w, b[0..n]);
+            for (ctx.names[g * 9 ..][0..9], ctx.lens[g * 9 ..][0..9]) |*b, n| sc_mod.dropWeight(ctx.w, b[0..n]);
         }
     };
     var drop_ctx: drop_group.Ctx = .{ .w = w, .names = names[0 .. count * 9], .lens = lens[0 .. count * 9] };
@@ -2934,4 +2918,75 @@ pub fn logMemory(gpa: std.mem.Allocator, owned: []const A, dspark: ?*const Dspar
         gb(a.mlx_bytes),                            a.mlx_arrays,                     a.mlx_large,      gb(a.pool_bytes),  a.pool_arrays,
         model_mod.shared().refused_imports.load(.monotonic),
     });
+}
+
+test "L4 differential parity: EngramPreload async loadResidentScales matches synchronous openTable+loadResidentScales byte-for-byte" {
+    const testing = std.testing;
+    const a = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const rows: usize = 64;
+    const head_dim: u32 = 64; // sdim = 2
+    const w_bytes = rows * head_dim;
+    const s_bytes = rows * (head_dim / 32);
+    const data = try a.alloc(u8, (w_bytes + s_bytes) * 2);
+    defer a.free(data);
+    var rng = std.Random.DefaultPrng.init(0xe46a_0004);
+    rng.random().bytes(data);
+
+    const hdr = std.fmt.comptimePrint(
+        "{{\"layers.1.engram.embed.weight\":{{\"dtype\":\"F8_E4M3\",\"shape\":[64,64],\"data_offsets\":[0,{d}]}},\"layers.1.engram.embed.scale\":{{\"dtype\":\"F8_E8M0\",\"shape\":[64,2],\"data_offsets\":[{d},{d}]}},\"layers.14.engram.embed.weight\":{{\"dtype\":\"F8_E4M3\",\"shape\":[64,64],\"data_offsets\":[{d},{d}]}},\"layers.14.engram.embed.scale\":{{\"dtype\":\"F8_E8M0\",\"shape\":[64,2],\"data_offsets\":[{d},{d}]}}}}",
+        .{ w_bytes, w_bytes, w_bytes + s_bytes, w_bytes + s_bytes, 2 * w_bytes + s_bytes, 2 * w_bytes + s_bytes, 2 * (w_bytes + s_bytes) },
+    );
+    const raw = try a.alloc(u8, 8 + hdr.len + data.len);
+    defer a.free(raw);
+    std.mem.writeInt(u64, raw[0..8], hdr.len, .little);
+    @memcpy(raw[8..][0..hdr.len], hdr);
+    @memcpy(raw[8 + hdr.len ..], data);
+    try tmp.dir.writeFile(io, .{ .sub_path = "model.safetensors", .data = raw });
+
+    var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = dir_buf[0..try tmp.dir.realPath(io, &dir_buf)];
+
+    var geom: engram_core.Geometry = .{
+        .n = 2,
+        .head_dim = head_dim,
+        .compressed_vocab = 64,
+        .pad_id = 0,
+    };
+    geom.layers[0] = 1;
+    geom.layers[1] = 14;
+    geom.rows[0] = rows;
+    geom.rows[1] = rows;
+
+    const forced_plan: engram_core.HostPlan = .{
+        .cache_rows_per_table = rows,
+        .resident_scales = true,
+        .row_cache_bytes = 0,
+        .scale_bytes = s_bytes * 2,
+    };
+    const preload = try EngramPreload.startWithPlan(a, geom, dir, forced_plan, true);
+    defer preload.deinit();
+    preload.join();
+    try testing.expect(preload.open_err == null);
+    try testing.expect(preload.scale_err == null);
+
+    for (0..2) |i| {
+        var sync_tab = try engram.openTable(a, dir, geom.layers[i], rows, head_dim);
+        defer sync_tab.close();
+        try sync_tab.loadResidentScales(a);
+        const async_tab = preload.tables[i].?;
+        try testing.expect(sync_tab.hasResidentScales());
+        try testing.expectEqual(sync_tab.hasResidentScales(), async_tab.hasResidentScales());
+        try testing.expectEqual(sync_tab.residentScaleBytes(), async_tab.residentScaleBytes());
+        try testing.expectEqualSlices(u8, sync_tab.scales_buf.?.data, async_tab.scales_buf.?.data);
+    }
+
+    var bad_geom = geom;
+    bad_geom.layers[1] = 99;
+    const bad = try EngramPreload.startWithPlan(a, bad_geom, dir, forced_plan, true);
+    defer bad.deinit();
+    try testing.expect(bad.open_err != null);
 }

@@ -44,28 +44,7 @@ pub fn facts(config: *const ModelConfig) sched.Facts {
 /// exact-arm overhead on 1-row SIMD GEMV, grouped-DSpark warmup, and extra host-ring arena.
 pub const single_request_streamed_one_row: bool = true;
 
-pub fn coolerRows(config: *const ModelConfig) sched.CoolerRows {
-    const c = dsv41_config.ofPtr(config);
-    var r = sched.joinedCoolerRows(.{
-        .expert_resident = config.expert_resident,
-        .experts = if (c) |d| d.experts else 0,
-        .top_k = if (c) |d| d.top_k else 0,
-        .cache_slots = config.expert_cache_slots,
-        .on_engine = true,
-        .width_exact = if (c) |d| d.widthExactLayout() else true,
-        .width_exact_why = "its FP8 trunk or FP4 experts give a row other bytes beside other rows",
-        .resident_note = "steps run the exact arm (+~0.6 ms a step on NAX); a conversation's state stays live for its next turn",
-        .streamed_note = "streamed expert cache holds working-set headroom for >= 2 rows; joined rows amortize dense trunk and coalesce SSD fills",
-        .streamed_why = "its routed experts stream from SSD (the expert cache is one request's working set)",
-        .mlx_why = "its decode runs on MLX",
-    });
-    const exl3 = @import("sushi_trellis");
-    const w_mod = @import("dsv41_weights.zig");
-    if (config.expert_resident and r.rows > 1 and !w_mod.shared().exact_matmul and exl3.kernels.gemmNaxOn()) {
-        r.rows = w_mod.JOINED_NARROW_ROWS;
-    }
-    return r;
-}
+pub const coolerRows = @import("dsv41_bill.zig").coolerRows;
 
 /// The rows the load joins; 1 for a streamed load.
 fn joinedRows(config: *const ModelConfig) usize {

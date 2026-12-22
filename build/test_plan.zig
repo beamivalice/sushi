@@ -185,7 +185,7 @@ pub const test_domains = [_]TestDomain{
             .{ .name = "test-deepseek-generate-kld", .group = "test-deepseek-generate", .files = &.{"dsv41/kld_capture"}, .run_gib = 3, .weight = 33 },
             .{ .name = "test-deepseek-core-model", .group = "test-deepseek-core", .files = &.{ "dsv41/dsv41_model_test", "dsv41/dsv41_kernels_test", "dsv41/dsv41_vision" }, .run_gib = 9, .weight = 34 },
             .{ .name = "test-deepseek-core", .group = "test-deepseek-core", .rest = true, .run_gib = 3, .weight = 36 },
-            .{ .name = "test-deepseek-stream", .files = &.{"dsv41/dsv41_stream"}, .run_gib = 3, .weight = 25 },
+            .{ .name = "test-deepseek-stream", .files = &.{"dsv41/dsv41_stream_test"}, .run_gib = 3, .weight = 25 },
         },
     },
     .{
@@ -204,7 +204,7 @@ pub const test_domains = [_]TestDomain{
                 .files = &.{
                     "qwen4/qwen4_qsa",       "qwen4/qwen4_qsa_attn",  "qwen4/qwen4_qsa_gather", "qwen4/qwen4_qsa_select",
                     "qwen4/qwen4_qsa_state", "qwen4/qwen4_qsa_test",  "qwen4/qwen4_gdn",        "qwen4/gdn_decode",
-                    "qwen4/qwen_vision",     "qwen4/qwen4_ssm_group",
+                    "qwen4/qwen_vision",     "qwen4/qwen4_encode_plan", "qwen4/qwen4_ssm_group",
                 },
                 .holds_cut = false,
                 .run_gib = 4,
@@ -271,7 +271,7 @@ pub const alone_tests = [_]AloneTest{
     .{ .step = "step5-late-bf16-served", .domain = "cooler", .holds_cut = false, .run_gib = 5, .weight = 5, .env = step5_tf32_off, .file = "step5/step5_late_test", .name = "step5 late: after a Cooler load's served warm" },
     .{ .step = "qwen-late-gdn-captured-verify", .domain = "qwen", .holds_cut = false, .file = "qwen4/gdn_decode", .name = "gdn recur: on the engine before the seal a captured verify" },
     .{ .step = "qwen-late-gdn-final-state", .domain = "qwen", .holds_cut = false, .file = "qwen4/gdn_decode", .name = "gdn recur: on the engine before the seal a verify that keeps only" },
-    .{ .step = "qwen-late-vision-tower", .domain = "qwen", .holds_cut = false, .weight = 2, .file = "qwen4/qwen_vision", .name = "qwen vision: a Cooler load's tower warms before the seal" },
+    .{ .step = "qwen-late-vision-tower", .domain = "qwen", .holds_cut = false, .weight = 2, .file = "qwen4/qwen4_media", .name = "qwen vision: a Cooler load's tower warms before the seal" },
     .{ .step = "qwen-late-qsa-split", .domain = "qwen", .holds_cut = false, .file = "qwen4/qwen4_qsa_select", .name = "qsa select on the engine before the seal makes the split" },
     .{ .step = "qwen-late-qsa-row-class", .domain = "qwen", .holds_cut = false, .file = "qwen4/qwen4_qsa_select", .name = "qsa select before the seal, at the one row class" },
     .{ .step = "kernels-late-f32-simd", .domain = "kernels", .file = "tensor/route_test", .name = "engine f32 matmul on the SIMD tiles:" },

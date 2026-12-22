@@ -9,7 +9,15 @@ const qwen4_state = @import("qwen4_state.zig");
 const qwen4_sched = @import("qwen4_sched.zig");
 const qwen4_qsa_select = @import("qwen4_qsa_select.zig");
 const qwen4_qsa_gather = @import("qwen4_qsa_gather.zig");
+const qwen4_qsa_state = @import("qwen4_qsa_state.zig");
+const qwen4_mtp = @import("qwen4_mtp.zig");
+const qwen4_hc = @import("qwen4_hc.zig");
 const qwen4_ssm_group = @import("qwen4_ssm_group.zig");
+const unit_call = @import("../unit_call.zig");
+const layer_weights = @import("../layer_weights.zig");
+const kv_quant = @import("../kv_quant.zig");
+const mtp_mod = @import("../mtp.zig");
+const log = @import("../log.zig");
 const admission = @import("../arch/config.zig");
 const arch_meta = @import("../arch/meta.zig");
 const arch_handle = @import("../arch/handle.zig");
@@ -22,6 +30,206 @@ pub const Config = @import("../model.zig").ModelConfig;
 pub const Model = *Trunk;
 pub const State = qwen4_state.State;
 pub const Ctx = qwen4_state.Ctx;
+
+const StateHooks = struct {
+    pub fn init(self: *State, args: arch_handle.InitArgs) anyerror!?Trunk.ExpertStreamParts {
+        return loadState(self, args);
+    }
+
+    pub fn verifyRowsGrouped(t: *Trunk, token_rows: []const mlx.mlx_array, ctxs: []const *trunk.ForwardCtx) bool {
+        return qwen4_forward.qwen4VerifyRowsEligible(t, token_rows, ctxs);
+    }
+
+    pub fn forwardVerifyRowsGrouped(t: *Trunk, token_rows: []const mlx.mlx_array, ctxs: []const *trunk.ForwardCtx, out_logits: []mlx.mlx_array, out_last: []mlx.mlx_array, out_all: []mlx.mlx_array) anyerror!void {
+        return qwen4_forward.forwardQwen4VerifyRows(t, token_rows, ctxs, out_logits, out_last, out_all);
+    }
+
+    pub fn applyHeadKvQuant(t: *Trunk, kv: kv_quant.KVQuantConfig) anyerror!void {
+        return qwen4_mtp.qwen4MtpApplyKvQuant(t, kv);
+    }
+
+    pub fn buildDraftRerank(t: *Trunk) anyerror!bool {
+        return qwen4_mtp.qwen4BuildDraftRerank(t);
+    }
+
+    pub fn draftShortlists(t: *Trunk, x: mlx.mlx_array, suppress: ?mlx.mlx_array, out: []mtp_mod.Shortlist) anyerror!bool {
+        return qwen4_mtp.qwen4DraftShortlistsBatched(t, x, suppress, out);
+    }
+
+    pub fn markHeadCheckpoint(t: *Trunk, row: usize) anyerror!void {
+        return qwen4_mtp.qwen4MtpMarkQsaLeftover(t, row);
+    }
+
+    pub fn releaseGroup(t: *Trunk, ctx: *trunk.ForwardCtx) anyerror!void {
+        return qwen4_ssm_group.ssmGroupRelease(t, ctx);
+    }
+
+    pub fn dropGroup(t: *Trunk, entries: []trunk.SSMCacheEntry) anyerror!void {
+        return qwen4_ssm_group.ssmGroupDrop(t, entries);
+    }
+
+    pub fn warmDraftTokens(t: *Trunk, ctxs: []const *trunk.ForwardCtx, tokens: []const []const u32) void {
+        qwen4_hc.warmDraftPle(t, ctxs, tokens);
+    }
+};
+
+comptime {
+    unit_call.verifySigs(qwen4_state.HookSigs, StateHooks);
+    if (!@import("build_options").host_tier) {
+        unit_call.exportAll("sushi_qwen4_state_", StateHooks);
+    }
+}
+
+fn loadState(self: *State, args: arch_handle.InitArgs) anyerror!?Trunk.ExpertStreamParts {
+    const allocator = args.allocator;
+    const config = args.config.*;
+    const weights = args.weights;
+    const weight_prefix = args.prefix;
+    const name_buf = args.name_buf;
+    const s = args.s;
+    const owned_bf16 = args.owned_bf16;
+    var extra: std.ArrayList(mlx.mlx_array) = .empty;
+    defer extra.deinit(allocator);
+    var extra_taken = false;
+    errdefer if (!extra_taken) for (extra.items) |a| {
+        _ = mlx.mlx_array_free(a);
+    };
+    var mb: [160]u8 = undefined;
+    var mixer = try layer_weights.loadHcWeights(weights, &config, std.fmt.bufPrint(&mb, "{s}.hyper_connection_mixer", .{weight_prefix}) catch unreachable, false, config.hc_count, config.hidden_size, &extra, allocator, s);
+    try layer_weights.bindHcLinears(&mixer, &config);
+    if (extra.items.len > 0) {
+        const eval_vec = mlx.mlx_vector_array_new_data(extra.items.ptr, extra.items.len);
+        defer _ = mlx.mlx_vector_array_free(eval_vec);
+        try mlx.check(mlx.mlx_eval(eval_vec));
+        const old = owned_bf16.* orelse &[_]mlx.mlx_array{};
+        const merged = try std.mem.concat(allocator, mlx.mlx_array, &.{ old, extra.items });
+        if (owned_bf16.*) |o| allocator.free(o);
+        owned_bf16.* = merged;
+        extra_taken = true;
+    }
+    if (config.indexer_n_heads > 0 or config.indexer_budget > 0) {
+        try qwen4_qsa_state.checkQsaCompressRatio(config.indexer_compress_ratio);
+    }
+    const eos: u32 = config.ngram_eos;
+    const st = try allocator.create(qwen4_exp.Qwen4State);
+    {
+        errdefer allocator.destroy(st);
+        if (config.ple_layer_idx >= 0) {
+            const cache_ram_bytes = qwen4_exp.ngramCacheRamBytes(&config);
+            const cap: qwen4_exp.NgramTable.CacheLimit = .{
+                .rows = qwen4_exp.ngramRowCacheCapRowsWithEnv(cache_ram_bytes, config.engramOptions().pins),
+                .bytes = qwen4_exp.ngramRowCacheBytes(&config),
+            };
+            st.* = .{
+                .hash = try qwen4_exp.NgramHash.init(config.vocab_size, config.ngram_size, config.heads_per_ngram, config.ngram_vocab_base, config.ngram_vocab_divisor, config.ngram_seed, 0, eos),
+                .table = switch (config.ngramTableSource()) {
+                    .bf16_override => blk: {
+                        const dir = config.ngram_bf16_dir.?;
+                        log.info("[qwen4] ngram table from the bf16 shards in {s} (SUSHI_NGRAM_BF16_DIR)\n", .{dir});
+                        break :blk try qwen4_exp.NgramTable.openBf16WithCap(allocator, dir, cache_ram_bytes, cap);
+                    },
+                    .bf16_streamed => try qwen4_exp.NgramTable.openBf16WithCap(allocator, config.expert_source_dir orelse return error.MissingExpertSourceDir, cache_ram_bytes, cap),
+                    .quantized => blk: {
+                        const model_dir = config.expert_source_dir orelse if (config.ngram_table_path) |p| std.fs.path.dirname(p) else null;
+                        if (model_dir) |dir| {
+                            if (config.ngram_sharded) {
+                                break :blk try qwen4_exp.NgramTable.openBf16WithCap(allocator, dir, cache_ram_bytes, cap);
+                            }
+                        }
+                        break :blk try qwen4_exp.NgramTable.openWithCap(config.ngram_table_path orelse return error.MissingNgramTable, cache_ram_bytes, cap);
+                    },
+                },
+            };
+        } else {
+            st.* = .{
+                .hash = .{
+                    .ngram_size = 2,
+                    .heads_per_ngram = 0,
+                    .n_heads = 0,
+                    .eos = eos,
+                    .multipliers = @splat(0),
+                    .vocab = @splat(0),
+                    .offsets = @splat(0),
+                    .total_rows = 0,
+                },
+                .table = qwen4_exp.NgramTable.empty(),
+            };
+        }
+    }
+    errdefer {
+        st.deinit();
+        allocator.destroy(st);
+    }
+    if (config.ple_layer_idx >= 0) {
+        if (st.table.rows != st.hash.total_rows or st.table.dim * st.hash.n_heads != config.ple_embed_dim) {
+            log.err("[qwen4] ngram_table.bin geometry {d}x{d} does not match the config ({d} rows, {d} heads x dim)\n", .{ st.table.rows, st.table.dim, st.hash.total_rows, st.hash.n_heads });
+            return error.NgramTableMismatch;
+        }
+    }
+    const skip_warm = if (comptime @import("builtin").is_test) config.test_skip_warm else false;
+    var stream: ?Trunk.ExpertStreamParts = null;
+    errdefer if (stream) |parts| {
+        parts.engine.deinit();
+        allocator.destroy(parts.engine);
+        if (parts.imatrix) |c| c.deinit();
+    };
+    if (config.expert_streaming) {
+        stream = try Trunk.initExpertStreamWithOptions(allocator, &config, s, .{ .defer_resident_load = true });
+        const eng = stream.?.engine;
+        if (eng.plan.resident) {
+            try eng.startAsyncResidentLoad();
+        } else if (!skip_warm) {
+            try eng.startAsyncWarmCache();
+        }
+    }
+    var mtp = try qwen4_mtp.loadQwen4Mtp(allocator, config, weights, name_buf, s);
+    errdefer if (mtp) |*m| m.deinit(allocator);
+    if (config.expert_streaming) {
+        if (mtp) |*mtp_head| try qwen4_mtp.evalQwen4MtpResident(mtp_head);
+    }
+    var ones_hidden: ?mlx.mlx_array = null;
+    errdefer if (ones_hidden) |o| {
+        _ = mlx.mlx_array_free(o);
+    };
+    if (arch_config.hyperConnected(&config)) {
+        const one_val = try trunk.bf16Scalar(1.0, s);
+        defer _ = mlx.mlx_array_free(one_val);
+        const h_shape = [_]c_int{@intCast(config.hidden_size)};
+        ones_hidden = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_full(&ones_hidden.?, &h_shape, 1, one_val, .bfloat16, s));
+    }
+    if (config.ple_layer_idx >= 0) {
+        log.info("[qwen4] n-gram table {d} rows x {d} ({d}-bit, {s}), PLE at layer {d}, QSA budget {d}/{d}\n", .{ st.table.rows, st.table.dim, st.table.bits, if (st.table.bf16 != null) "sharded pread" else "direct pread", config.ple_layer_idx, config.indexer_budget, config.indexer_compress_ratio });
+        if (stream) |parts| {
+            const p = parts.engine.plan;
+            st.table.enforcePageCacheHeadroom(
+                p.cache_bytes +| p.workspace_bytes +| p.bounce_bytes,
+                qwen4_exp.ngramCacheRamBytes(&config),
+            );
+        }
+        const store = @import("../engram_store_types.zig");
+        const rc = st.table.row_cache;
+        const bytes = if (rc) |r| store.RowCache.bytesFor(r.keys.len, r.wl, r.sl) else 0;
+        var label: [96]u8 = undefined;
+        log.info("[engram] N-gram total={d:.2} GB RAM, row_cache={s}, mode={s}, config={s}, tune via --engram-cache-rows or WebUI Advanced\n", .{
+            @as(f64, @floatFromInt(bytes)) / 1e9,                                                    store.cacheLabel(&label, if (rc) |r| r.keys.len else 0, bytes),
+            if (st.table.isMapped()) "mmap+page_cache" else if (rc != null) "RowCache" else "pread", @tagName(config.engramOptions().rows_source),
+        });
+        if (!skip_warm) st.table.startWarm();
+    } else {
+        log.info("[qwen4] PLE disabled, QSA budget {d}/{d}\n", .{ config.indexer_budget, config.indexer_compress_ratio });
+    }
+    self.* = .{
+        .model = st,
+        .mixer = mixer,
+        .mtp = mtp,
+        .decode_async_ladder = qwen4_common.qwen4DecodeLadderStride(
+            if (std.c.getenv("SUSHI_DECODE_ASYNC_LADDER")) |v| std.mem.span(v) else null,
+        ),
+        .ones_hidden = ones_hidden,
+    };
+    return stream;
+}
 
 pub const packs = struct { // slot:packs (S2h)
     pub const product = "Qwen3.8-Flash-Next";
@@ -267,7 +475,7 @@ fn settleExpertStream(allocator: std.mem.Allocator, xfm: *Trunk) !void {
     try eng.awaitAsyncResidentLoad();
     try eng.awaitAsyncWarmCache();
     if (qwen4_state.ofConst(xfm).loop) |rt| if (rt.isActive()) {
-        try @import("qwen4_loop_rt.zig").syncVisitSchedule(allocator, xfm);
+        try @import("qwen4_loop_rt.zig").syncVisitScheduleWith(allocator, xfm, rt);
     };
 }
 
@@ -639,7 +847,7 @@ pub fn reconfigLoopParams(
         lp.depth = eff_depth;
         lp.cd_omega = if (eff_depth > 1) eff_omega else 0;
         lp.cd_ref = eff_ref;
-        @import("qwen4_loop_rt.zig").syncVisitSchedule(allocator, xfm) catch {
+        @import("qwen4_loop_rt.zig").syncVisitScheduleWith(allocator, xfm, qwen4_state.ofConst(xfm).loop) catch {
             lp.depth = prev_depth;
             lp.cd_omega = prev_omega;
             lp.cd_ref = prev_ref;
@@ -1152,7 +1360,7 @@ test "issue #1071: qwen4 settleExpertStream joins async warm/resident loads befo
         try streamed.startAsyncWarmCache();
         try t.expect(streamed.async_task != null);
         // Calling setVisitSchedule before joining async_task reproduces #1071.
-        try expectError(error.AsyncLoadActive, qwen4_loop_rt.syncVisitSchedule(a, &xfm));
+        try expectError(error.AsyncLoadActive, qwen4_loop_rt.syncVisitScheduleWith(a, &xfm, qwen4_state.ofConst(&xfm).loop));
         // settleExpertStream joins async warm-cache first, then installs [0, 1, 1, 2].
         try settleExpertStream(a, &xfm);
         try t.expect(streamed.async_task == null);
@@ -1201,7 +1409,7 @@ test "issue #1071: qwen4 settleExpertStream joins async warm/resident loads befo
 
         try resident.startAsyncResidentLoad();
         try t.expect(resident.async_task != null);
-        try expectError(error.AsyncLoadActive, qwen4_loop_rt.syncVisitSchedule(a, &xfm));
+        try expectError(error.AsyncLoadActive, qwen4_loop_rt.syncVisitScheduleWith(a, &xfm, qwen4_state.ofConst(&xfm).loop));
         try settleExpertStream(a, &xfm);
         try t.expect(resident.async_task == null);
         try t.expect(resident.allResident());
@@ -1275,4 +1483,39 @@ test "qwen4 reconfigLoopParams refreshes live and folded digests and refuses non
         try t.expectEqual(spec.cd_omega, lp.cd_omega);
     }
     try t.expect(!reconfigLoopParams(a, &xfm, &cfg, 2, 0.25, null, std.math.nan(f64)));
+}
+
+test "qwen4_state: dense Qwen4 load accepts a disabled indexer with zero compression ratio" {
+    const a = std.testing.allocator;
+    try mlx.requireGpu();
+    const s = mlx.engine.stream();
+    defer _ = mlx.mlx_stream_free(s);
+    var weights = @import("../model_weights.zig").Weights.init(a);
+    defer weights.deinit();
+    inline for (.{ "input_mix_weight_down", "input_mix_weight_up", "hc_norm" }) |part| {
+        var w = mlx.mlx_array_new();
+        errdefer _ = mlx.mlx_array_free(w);
+        try mlx.check(mlx.mlx_zeros(&w, &[_]c_int{ 1, 1 }, 2, .bfloat16, s));
+        const name = try a.dupe(u8, "model.hyper_connection_mixer." ++ part ++ ".weight");
+        errdefer a.free(name);
+        try weights.map.put(name, w);
+    }
+    var owned: ?[]mlx.mlx_array = null;
+    defer if (owned) |arrays| {
+        for (arrays) |arr| _ = mlx.mlx_array_free(arr);
+        a.free(arrays);
+    };
+    var state: State = .{};
+    defer state.deinit(a);
+    var buf: [256]u8 = undefined;
+    _ = try state.init(.{
+        .allocator = a,
+        .config = &.{ .hidden_size = 1, .hc_count = 1, .ple_layer_idx = -1, .indexer_n_heads = 0, .indexer_budget = 0, .indexer_compress_ratio = 0 },
+        .weights = &weights,
+        .prefix = "model",
+        .name_buf = &buf,
+        .s = s,
+        .owned_bf16 = &owned,
+    });
+    try std.testing.expect(state.model != null);
 }

@@ -102,3 +102,32 @@ pub fn mropePositions(allocator: std.mem.Allocator, prompt_ids: []const u32, ima
     log.info("  M-RoPE: {d} images, {d} videos, position ids over {d} tokens, decode delta {d}\n", .{ image_grids.items.len, video_grids.items.len, total, ri.delta });
     return .{ .pos = flat, .total = total, .delta = ri.delta };
 }
+
+test "qwen vision: a Cooler load's tower warms before the seal, so images and videos of any grid compile nothing inside a request" {
+    const mlx = @import("../tensor.zig");
+    try mlx.requireGpu();
+    const a = std.testing.allocator;
+    const cfg = qwen_vision.servedTowerConfig(1, 1152, 16, 4304, 2560, 2304);
+    var w = try qwen_vision.servedTower(cfg);
+    defer w.deinit();
+    var tower = try initTower(a, cfg, &w);
+    defer tower.deinit();
+    mlx.engine.seal(true);
+    defer mlx.engine.seal(false);
+    const late = mlx.engine.latePipelines();
+    mlx.engine.late_names.clear();
+    for ([_][3]u32{ .{ 1, 2, 2 }, .{ 1, 4, 4 }, .{ 1, 8, 6 }, .{ 1, 6, 10 }, .{ 1, 16, 16 }, .{ 1, 30, 34 }, .{ 1, 46, 40 }, .{ 1, 64, 128 }, .{ 1, 92, 90 }, .{ 2, 4, 4 }, .{ 3, 8, 6 }, .{ 4, 2, 2 }, .{ 5, 2, 2 } }) |g| {
+        const n: usize = @as(usize, g[0]) * g[1] * g[2];
+        const patches = blk: {
+            const scope = mlx.engine.enter(mlx.engine.stream());
+            defer scope.end();
+            break :blk try qwen_vision.servedPatches(n, n);
+        };
+        defer _ = mlx.mlx_array_free(patches);
+        const out = if (g[0] > 1) try tower.forwardVideo(patches, g[0], g[1], g[2]) else try tower.forward(patches, g[1], g[2]);
+        defer _ = mlx.mlx_array_free(out);
+        try mlx.check(mlx.mlx_array_eval(out));
+    }
+    errdefer std.debug.print("qwen vision: compiled after the seal:\n{f}", .{mlx.engine.late_names.snapshot()});
+    try std.testing.expectEqual(late, mlx.engine.latePipelines());
+}

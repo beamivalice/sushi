@@ -7,7 +7,7 @@ const mlx = @import("../tensor.zig");
 const model = @import("../model.zig");
 const model_weights = @import("../model_weights.zig");
 const expert_io = @import("../expert_io.zig");
-const vision = @import("dsv41_vision.zig");
+const cfg_mod = @import("dsv41_config.zig");
 const exl3 = @import("sushi_trellis");
 const weights_where = @import("../weights_where.zig");
 const catalog_mod = @import("../checkpoint_catalog.zig");
@@ -268,7 +268,7 @@ pub fn streamedSplitFromCatalogWithPlan(allocator: std.mem.Allocator, catalog: *
             };
             const bytes = stored *| f32FromEntry(entry, pooled.items);
             if (mine == .vision and !keep_bf16) if (requantizedShapeEntry(entry)) |shape| {
-                totals[si_idx] +|= vision.quantizedHeldBytes(shape[0], shape[1]);
+                totals[si_idx] +|= cfg_mod.visionQuantizedHeldBytes(shape[0], shape[1]);
                 continue;
             };
             if (raggedSlot(key)) |slot| {
@@ -355,7 +355,7 @@ fn sumBytes(io: std.Io, allocator: std.mem.Allocator, dir_path: []const u8, sect
 fn requantizedShapeEntry(entry: *const catalog_mod.TensorEntry) ?[2]u64 {
     if (entry.ndim != 2) return null;
     const dims = [2]u64{ entry.shape[0], entry.shape[1] };
-    return if (vision.quantizesAtLoad(entry.name, entry.wire_dtype == .bf16, &dims)) dims else null;
+    return if (cfg_mod.visionQuantizesAtLoad(entry.name, entry.wire_dtype == .bf16, &dims)) dims else null;
 }
 
 /// Bytes a stored tensor holds once built. From the load's `floor` it lives in its own page-rounded mapping, built
@@ -429,12 +429,7 @@ fn widening(key: []const u8) u64 {
 }
 
 /// Removes `name` from the map and frees its handle (an array views of it keep their buffer).
-pub fn drop(w: *model_weights.Weights, name: []const u8) void {
-    if (w.map.fetchRemove(name)) |kv| {
-        _ = mlx.mlx_array_free(kv.value);
-        w.allocator.free(kv.key);
-    }
-}
+pub const drop = @import("dsv41_scope.zig").dropWeight;
 
 const testing = std.testing;
 
@@ -551,7 +546,7 @@ test "dsv41 source: the tower's bill counts the matrices the load requantizes as
     var path_buf: [std.fs.max_path_bytes]u8 = undefined;
     const root = path_buf[0..try tmp.dir.realPath(testing.io, &path_buf)];
     // Only the bf16 wqkv matrix of whole groups is requantized; its bias, an f32 matrix and the 588-wide patch embedding stay as stored.
-    const expect = vision.quantizedHeldBytes(384, 256) + expert_io.pageRoundUp(768) + expert_io.pageRoundUp(65536) + expert_io.pageRoundUp(301056);
+    const expect = cfg_mod.visionQuantizedHeldBytes(384, 256) + expert_io.pageRoundUp(768) + expert_io.pageRoundUp(65536) + expert_io.pageRoundUp(301056);
     try testing.expectEqual(expect, try visionBytes(testing.io, testing.allocator, root, false));
 }
 
@@ -567,7 +562,7 @@ test "dsv41 source: --vision-bf16 bills the tower's matrices as stored" {
     try tmp.dir.writeFile(testing.io, .{ .sub_path = "model-a.safetensors", .data = &file });
     var path_buf: [std.fs.max_path_bytes]u8 = undefined;
     const root = path_buf[0..try tmp.dir.realPath(testing.io, &path_buf)];
-    try testing.expectEqual(vision.quantizedHeldBytes(384, 256), try visionBytes(testing.io, testing.allocator, root, false));
+    try testing.expectEqual(cfg_mod.visionQuantizedHeldBytes(384, 256), try visionBytes(testing.io, testing.allocator, root, false));
     try testing.expectEqual(expert_io.pageRoundUp(196608), try visionBytes(testing.io, testing.allocator, root, true));
 }
 

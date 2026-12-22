@@ -623,8 +623,8 @@ test "repack: the tiny STQ fixture repacks to the committed bytes, and the fixtu
 }
 
 test "dsv41 pair-major: `sushi repack` of a copy of the tiny pack gives a pack that serves the pack-order pack's bytes (DSV41_STQ_TINY)" {
-    const dsv41_stream = @import("dsv41_stream.zig");
-    const dir = try dsv41_stream.stqDir();
+    const dsv41_stream_test = @import("dsv41_stream_test.zig");
+    const dir = try dsv41_stream_test.stqDir();
     const test_io = io();
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -641,6 +641,6 @@ test "dsv41 pair-major: `sushi repack` of a copy of the tiny pack gives a pack t
         try tmp.dir.writeFile(test_io, .{ .sub_path = entry.name, .data = bytes });
     }
     try testing.expectEqual(@import("../repack.zig").Outcome.repacked, try @import("../repack.zig").repackPack(testing.allocator, test_io, copy, .{ .workers = 2 }));
-    try dsv41_stream.expectPmParity(dir, copy, 0, &.{8});
+    try dsv41_stream_test.expectPmParity(dir, copy, 0, &.{8});
 }
 

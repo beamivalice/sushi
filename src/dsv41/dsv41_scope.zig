@@ -18,6 +18,14 @@ pub fn ci(v: usize) c_int {
     return @intCast(v);
 }
 
+/// Removes `name` from the map and frees its handle (array views of it keep their buffer).
+pub fn dropWeight(w: *@import("../model_weights.zig").Weights, name: []const u8) void {
+    if (w.map.fetchRemove(name)) |kv| {
+        _ = mlx.mlx_array_free(kv.value);
+        w.allocator.free(kv.key);
+    }
+}
+
 pub const Scope = struct {
     a: std.mem.Allocator,
     s: S,

@@ -398,8 +398,8 @@ pub const Model = struct {
     ids_fixed: ?A = null,
     placeholder: ?A = null,
     pass_fixed: ?*store_mod.PassFixed = null,
-    plans: ?*@import("dsv41_plan.zig").Plans = null,
-    recorded: ?*@import("dsv41_plan.zig").Plans = null,
+    plans: ?*store_mod.Plans = null,
+    recorded: ?*store_mod.Plans = null,
     /// Transient batching/indexing state alive only during `init` (null once `init` returns).
     init_batch: ?*InitBatch = null,
     /// Tensor-parallel head sharding and greedy argmax/logprobs state.
@@ -3076,6 +3076,12 @@ pub fn attachLoopWithFolded(
     }
     c.setLoopStats(@intCast(lp.extraLayers()), resident_bytes);
     m.loop = lp;
+}
+
+pub fn verifyMax(m: *const Model) usize {
+    // A head-less lookup load verifies up to its width cap (`lookup_spec.Params.width_cap`), so its plans and arena cover that.
+    if (m.lookup_spec and m.dspark == null) return @max(@as(usize, 1), @min(@as(usize, @import("../lookup_spec.zig").params().width_cap), @min(m.exactVerifyRows(), cfg_mod.ring_slack)));
+    return @min(@max(@as(usize, m.cfg.dspark.block) + 1, m.exactVerifyRows()), cfg_mod.ring_slack);
 }
 
 /// Reconfigures an already-attached loop adapter in place (`depth`, `cd_omega`, `cd_ref`, `early_exit_cos`)

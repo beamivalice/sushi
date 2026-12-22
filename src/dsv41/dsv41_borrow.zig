@@ -55,7 +55,7 @@ pub var warm_budget: bool = false;
 pub var warm_budget_override: ?u64 = null;
 
 /// Whether a warm forward installed a budget, which `endWarm` lifts.
-var warm_budget_set: bool = false;
+pub var warm_budget_set: bool = false;
 
 /// The load line of a pack whose decode is on the engine: its prefill chunks run there too, at every width.
 pub const prefill_line = "[dsv41] prefill chunks wider than 16 rows: on Sushi Cooler, the engine of our own";
@@ -803,20 +803,6 @@ test "dsv41 borrow: a DeepSeek load runs on Sushi Cooler in tests" {
     defer cfg.deinit(a);
     model_load_settings.applyModelSettings(&cfg, .{});
     try testing.expect(cooler_side.formatGap(&cfg) == null);
-}
-
-test "dsv41 borrow: a load's served warm runs its forwards under the warm budget, which its end lifts" {
-    const arch_state = @import("../arch/handle.zig");
-    defer {
-        warm_budget = false;
-        warm_budget_set = false;
-    }
-    var s: arch_state.State = .{};
-    _ = s.ensure(.dsv41, @import("dsv41_state.zig").State);
-    arch_state.servedWarmBegin(&s);
-    try testing.expect(warm_budget);
-    arch_state.servedWarmEnd(&s);
-    try testing.expect(!warm_budget);
 }
 
 test "dsv41 borrow: a forward refused mid-prefill names its chunk, the shortfall and the narrower chunk that fits, never the admission refusal" {
